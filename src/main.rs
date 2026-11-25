@@ -21,6 +21,8 @@ mod elf_parser;
 mod fw;
 mod loader;
 mod uapi;
+mod vpux_hpi;
+mod vpux_loader;
 mod workload;
 
 use bo::{Bo, BoUsage};
