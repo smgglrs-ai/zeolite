@@ -38,6 +38,15 @@ const PATTERN: u8 = 0xCD;
 const TIMEOUT_MS: u64 = 60_000;
 
 fn main() {
+    // L0 Driver::initializeLogging (level_zero_driver/source/driver.cpp:
+    // 61-74): ZE_INTEL_NPU_LOGLEVEL + ZE_INTEL_NPU_LOGMASK feed
+    // VPU::setLogLevel/setLogMask. The L0 layer itself is Stage 7; until it
+    // exists the binary performs the same initialization at entry (the
+    // env-var names and parse behavior are the C++'s, log.cpp:39-51 and
+    // :84-96). ZE_INTEL_NPU_COMPILER_LOGLEVEL targets the compiler
+    // component, which has no translation yet.
+    initialize_logging();
+
     let args: Vec<String> = std::env::args().collect();
     let mode = args.get(1).map(|s| s.as_str()).unwrap_or("all");
     match mode {
@@ -227,6 +236,19 @@ fn main() {
 
 fn ok_str(ok: bool) -> &'static str {
     if ok { "PASS" } else { "FAIL" }
+}
+
+/// level_zero_driver/source/driver.cpp:61-74 Driver::initializeLogging —
+/// verbatim env handling: ZE_INTEL_NPU_LOGLEVEL maps through
+/// VPU::setLogLevel(string) (log.cpp:39-51) and ZE_INTEL_NPU_LOGMASK
+/// through VPU::setLogMask (log.cpp:84-96). Unset env vars pass "" (the
+/// C++ default-constructs the string_view), which setLogLevel maps to
+/// UMD_LOGLEVEL (QUIET) and setLogMask ignores.
+fn initialize_logging() {
+    let umd_log_level = std::env::var("ZE_INTEL_NPU_LOGLEVEL").unwrap_or_default();
+    let umd_log_mask = std::env::var("ZE_INTEL_NPU_LOGMASK").unwrap_or_default();
+    vpu::log::set_log_level_str(&umd_log_level);
+    vpu::log::set_log_mask(&umd_log_mask);
 }
 
 /// info2 dump: the same fields as `dump_device_info`, read through the

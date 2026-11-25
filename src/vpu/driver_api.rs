@@ -30,6 +30,7 @@ use std::sync::Arc;
 
 use crate::log_e;
 use crate::log_m;
+use crate::trace_event;
 use crate::uapi::*;
 use crate::vpu::log::LOGM_DEVICE;
 use crate::vpu::log::LOGM_FSYS;
@@ -75,29 +76,35 @@ impl VpuDriverApi {
 
     /// vpu_driver_api.cpp:78-84 openDevice — O_RDWR|O_CLOEXEC|O_NOFOLLOW.
     fn open_device(&self) -> bool {
-        self.vpu_fd.store(
-            self.os_infc
-                .osi_open(&self.dev_path, libc::O_RDWR | libc::O_CLOEXEC | libc::O_NOFOLLOW, 0),
-            Ordering::Relaxed,
-        );
-        if self.vpu_fd.load(Ordering::Relaxed) < 0 {
-            log_m!(LOGM_FSYS, "Failed to open '{}'", self.dev_path);
-        }
-        self.vpu_fd.load(Ordering::Relaxed) >= 0
+        // vpu_driver_api.cpp:79 TRACE_EVENT("SYS", "open").
+        trace_event!("SYS", "open", {
+            self.vpu_fd.store(
+                self.os_infc
+                    .osi_open(&self.dev_path, libc::O_RDWR | libc::O_CLOEXEC | libc::O_NOFOLLOW, 0),
+                Ordering::Relaxed,
+            );
+            if self.vpu_fd.load(Ordering::Relaxed) < 0 {
+                log_m!(LOGM_FSYS, "Failed to open '{}'", self.dev_path);
+            }
+            self.vpu_fd.load(Ordering::Relaxed) >= 0
+        })
     }
 
     /// vpu_driver_api.cpp:86-97 closeDevice
     pub fn close_device(&self) -> bool {
-        let mut ret = 0;
-        let fd = self.vpu_fd.load(Ordering::Relaxed);
-        if fd > 0 {
-            ret = self.os_infc.osi_close(fd);
-        }
-        if ret != 0 {
-            log_e!("Failed to close '{}' fd", fd);
-        }
-        self.vpu_fd.store(-1, Ordering::Relaxed);
-        ret == 0
+        // vpu_driver_api.cpp:88 TRACE_EVENT("SYS", "close").
+        trace_event!("SYS", "close", {
+            let mut ret = 0;
+            let fd = self.vpu_fd.load(Ordering::Relaxed);
+            if fd > 0 {
+                ret = self.os_infc.osi_close(fd);
+            }
+            if ret != 0 {
+                log_e!("Failed to close '{}' fd", fd);
+            }
+            self.vpu_fd.store(-1, Ordering::Relaxed);
+            ret == 0
+        })
     }
 
     /// vpu_driver_api.hpp:42 getFd
@@ -115,26 +122,48 @@ impl VpuDriverApi {
             return -(libc::EINVAL);
         }
 
-        let mut ret;
-        loop {
-            ret = self.os_infc.osi_ioctl(fd, request, arg);
-            // vpu_driver_api.cpp:59 — errno is positive on Linux, so this
-            // condition is false exactly as in the C++; the loop runs once.
-            if ret != -1 {
+        // vpu_driver_api.cpp:54-55 — TRACE_EVENT("SYS", request name) +
+        // the pre-ioctl dump of the argument struct.
+        trace_event!("SYS", crate::vpu::trace::ioctl_trace::driver_ioctl_request_str(request), {
+            log_m!(
+                LOGM_IOCTL,
+                "ioctl({})..",
+                crate::vpu::trace::ioctl_trace::driver_ioctl_trace(fd, request, arg)
+            );
+            let mut ret;
+            loop {
+                ret = self.os_infc.osi_ioctl(fd, request, arg);
+                // vpu_driver_api.cpp:59 — errno is positive on Linux, so this
+                // condition is false exactly as in the C++; the loop runs once.
+                if ret != -1 {
+                    break;
+                }
+                let err = errno();
+                if err == -(libc::EAGAIN) || err == -(libc::EINTR) {
+                    continue;
+                }
                 break;
             }
-            let err = errno();
-            if err == -(libc::EAGAIN) || err == -(libc::EINTR) {
-                continue;
+
+            // vpu_driver_api.cpp:61 — the post-ioctl dump (arg structs the
+            // kernel fills are printed with their output values).
+            log_m!(
+                LOGM_IOCTL,
+                "ioctl({}) = {}",
+                crate::vpu::trace::ioctl_trace::driver_ioctl_trace(fd, request, arg),
+                ret
+            );
+            // vpu_driver_api.cpp:62-63.
+            if ret != 0 {
+                log_m!(
+                    LOGM_IOCTL,
+                    "ioctl -> errno:{}, strerror:{:?}",
+                    errno(),
+                    io::Error::from_raw_os_error(errno())
+                );
             }
-            break;
-        }
-
-        if ret != 0 {
-            log_m!(LOGM_IOCTL, "ioctl -> errno:{}, strerror:{:?}", errno(), io::Error::from_raw_os_error(errno()));
-        }
-
-        ret
+            ret
+        })
     }
 
     /// vpu_driver_api.cpp:99-137 isVpuDevice — DRM_IOCTL_VERSION major must
@@ -462,15 +491,25 @@ impl VpuDriverApi {
 
     /// vpu_driver_api.cpp:361-370 mmap — nullptr on MAP_FAILED.
     pub fn mmap(&self, size: usize, offset: libc::off_t) -> *mut c_void {
-        let ptr = self.os_infc.osi_mmap(
-            std::ptr::null_mut(),
-            size,
-            libc::PROT_READ | libc::PROT_WRITE,
-            libc::MAP_SHARED,
-            self.vpu_fd.load(Ordering::Relaxed),
-            offset,
-        );
-        if ptr as usize == libc::MAP_FAILED as usize {
+        // vpu_driver_api.cpp:362 TRACE_EVENT("SYS", "mmap"). (The failure
+        // `return` is kept outside the traced block so the end event is
+        // still emitted with the feature on.)
+        let ptr = trace_event!("SYS", "mmap", {
+            let ptr = self.os_infc.osi_mmap(
+                std::ptr::null_mut(),
+                size,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                self.vpu_fd.load(Ordering::Relaxed),
+                offset,
+            );
+            if ptr as usize == libc::MAP_FAILED as usize {
+                std::ptr::null_mut()
+            } else {
+                ptr
+            }
+        });
+        if ptr.is_null() {
             log_e!("Failed to mmap the memory using offset received from KMD");
             return std::ptr::null_mut();
         }
@@ -480,7 +519,10 @@ impl VpuDriverApi {
 
     /// vpu_driver_api.cpp:372-375 unmap
     pub fn unmap(&self, ptr: *mut c_void, size: usize) -> c_int {
-        self.os_infc.osi_munmap(ptr, size)
+        // vpu_driver_api.cpp:373 TRACE_EVENT("SYS", "munmap").
+        trace_event!("SYS", "munmap", {
+            self.os_infc.osi_munmap(ptr, size)
+        })
     }
 
     /// vpu_driver_api.cpp:377-379 metricStreamerStart

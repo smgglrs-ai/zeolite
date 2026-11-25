@@ -18,3 +18,4 @@ pub mod hw_info;
 pub mod log;
 pub mod null_interface;
 pub mod os_interface;
+pub mod trace;

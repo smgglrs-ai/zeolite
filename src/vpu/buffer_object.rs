@@ -115,6 +115,12 @@ impl VpuBufferObject {
         vpu_addr: u64,
     ) -> VpuBufferObject {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
+        // vpu_buffer_object.cpp:44-47 — track only non-external memory
+        // (isExternalMemory: location & externalMemMask, cpp:66-68).
+        if (location.bits() & EXTERNAL_MEM_MASK) == 0 {
+            crate::vpu::trace::perfetto::NPU_MEMORY_BUFFER_COUNTER.add(1);
+            crate::vpu::trace::perfetto::NPU_MEMORY_ALLOCATED_BYTE_COUNTER.add(aligned_size as usize);
+        }
         VpuBufferObject {
             drv_api,
             location: std::cell::Cell::new(location),
@@ -444,8 +450,14 @@ impl Drop for VpuBufferObject {
             log_e!("Failed to unmap handle {}", self.handle);
         }
 
-        if !self.is_external_memory() && self.drv_api.close_buffer(self.handle) != 0 {
-            log_e!("Failed to close handle {}", self.handle);
+        // vpu_buffer_object.cpp:56-58 — untrack before closing the handle.
+        if !self.is_external_memory() {
+            crate::vpu::trace::perfetto::NPU_MEMORY_BUFFER_COUNTER.sub(1);
+            crate::vpu::trace::perfetto::NPU_MEMORY_ALLOCATED_BYTE_COUNTER.sub(self.aligned_size as usize);
+
+            if self.drv_api.close_buffer(self.handle) != 0 {
+                log_e!("Failed to close handle {}", self.handle);
+            }
         }
     }
 }

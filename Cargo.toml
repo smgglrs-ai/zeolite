@@ -8,5 +8,12 @@ license = "MIT"
 [dependencies]
 libc = "0.2"
 
+# Stage 6: ENABLE_NPU_PERFETTO_BUILD — TRACE_EVENT/TRACE_COUNTER and the
+# BO counters (vpu_driver/source/utilities/trace_perfetto.{hpp,cpp}).
+# Off by default: the perfetto-less C++ build, all trace hooks are
+# compile-time no-ops.
+[features]
+tracing = []
+
 [profile.release]
 debug = true

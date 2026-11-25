@@ -125,6 +125,9 @@ impl ScratchCacheFactory {
 
         self.buffer_counter.fetch_add(1, Ordering::Relaxed);
         self.byte_counter.fetch_add(bo.get_alloc_size() as u64, Ordering::Relaxed);
+        // vpu_device_context.cpp:360-361.
+        crate::vpu::trace::perfetto::SCRATCH_CACHE_BUFFER_COUNTER.add(1);
+        crate::vpu::trace::perfetto::SCRATCH_CACHE_BYTE_COUNTER.add(bo.get_alloc_size());
 
         log_m!(
             LOGM_CONTEXT,
@@ -150,6 +153,9 @@ impl ScratchCacheFactory {
                 if remove {
                     self.buffer_counter.fetch_sub(1, Ordering::Relaxed);
                     self.byte_counter.fetch_sub(bo.get_alloc_size() as u64, Ordering::Relaxed);
+                    // vpu_device_context.cpp:388-389.
+                    crate::vpu::trace::perfetto::SCRATCH_CACHE_BUFFER_COUNTER.sub(1);
+                    crate::vpu::trace::perfetto::SCRATCH_CACHE_BYTE_COUNTER.sub(bo.get_alloc_size());
                 }
                 !remove
             });
@@ -169,6 +175,9 @@ impl ScratchCacheFactory {
                 if remove {
                     self.buffer_counter.fetch_sub(1, Ordering::Relaxed);
                     self.byte_counter.fetch_sub(bo.get_alloc_size() as u64, Ordering::Relaxed);
+                    // vpu_device_context.cpp:414-415.
+                    crate::vpu::trace::perfetto::SCRATCH_CACHE_BUFFER_COUNTER.sub(1);
+                    crate::vpu::trace::perfetto::SCRATCH_CACHE_BYTE_COUNTER.sub(bo.get_alloc_size());
                 }
                 !remove
             });
@@ -248,6 +257,9 @@ impl PreemptionCacheFactory {
 
         self.buffer_counter.fetch_add(1, Ordering::Relaxed);
         self.byte_counter.fetch_add(bo.get_alloc_size() as u64, Ordering::Relaxed);
+        // vpu_device_context.cpp:450-451.
+        crate::vpu::trace::perfetto::PREEMPTION_CACHE_BUFFER_COUNTER.add(1);
+        crate::vpu::trace::perfetto::PREEMPTION_CACHE_BYTE_COUNTER.add(bo.get_alloc_size());
 
         log_m!(
             LOGM_CONTEXT,
@@ -278,6 +290,9 @@ impl PreemptionCacheFactory {
                 num_queues_to_remove -= 1;
                 self.buffer_counter.fetch_sub(1, Ordering::Relaxed);
                 self.byte_counter.fetch_sub(bo.get_alloc_size() as u64, Ordering::Relaxed);
+                // vpu_device_context.cpp:480-481.
+                crate::vpu::trace::perfetto::PREEMPTION_CACHE_BUFFER_COUNTER.sub(1);
+                crate::vpu::trace::perfetto::PREEMPTION_CACHE_BYTE_COUNTER.sub(bo.get_alloc_size());
             }
             !remove
         });
