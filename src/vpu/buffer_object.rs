@@ -23,7 +23,7 @@ use crate::vpu::driver_api::VpuDriverApi;
 /// vpu_buffer_object.hpp:21-38 enum class Type — exact DRM_IVPU_BO_* flag
 /// combinations; kept as a plain u32 newtype because the driver does
 /// bitwise arithmetic on these values (e.g. cpp:157, hpp:175-188).
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 pub struct BoType(pub u32);
 
 impl BoType {

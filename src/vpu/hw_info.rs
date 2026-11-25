@@ -1,16 +1,22 @@
 //! VPUHwInfo + getHwInfoByDeviceId dispatch, translated 1:1 from
 //! vpu_driver/source/device/hw_info.hpp (102 lines).
-//!
-//! Judgment call: the C++ struct carries `getCopyCommand` /
-//! `printCopyDescriptor` function pointers into the command layer
-//! (hw_info.hpp:31-32, 67-68, filled by copy_command.hpp templates). The
-//! command layer is Stage 2; these two fields are added there, not here.
 
 #![allow(dead_code)]
 
+use std::os::raw::c_void;
 use std::sync::Arc;
 
+use crate::fw::VpuCmdHeader;
+use crate::vpu::command::VpuDescriptor;
 use crate::vpu::hw::{get_hw_info37xx, get_hw_info40xx, get_hw_info50xx, get_hw_info60xx};
+
+/// hw_info.hpp:31 `using GetCopyCommand = bool(uint64_t, uint64_t, size_t,
+/// VPUDescriptor &);` — filled with the copy_command layer templates
+/// (vpu_hw_40xx.cpp:42-43 etc., wired in Stage 2).
+pub type GetCopyCommand = fn(u64, u64, usize, &mut VpuDescriptor) -> bool;
+/// hw_info.hpp:32 `using PrintCopyDescriptor = void(void *,
+/// vpu_cmd_header_t *);`
+pub type PrintCopyDescriptor = fn(*mut c_void, *mut VpuCmdHeader);
 
 /// hw_info.hpp:24
 pub const INTEL_PCI_VENDOR_ID: u16 = 0x8086;
@@ -98,6 +104,12 @@ pub struct VpuHwInfo {
     pub fw_mapped_inference_index: u32,
     pub fw_jsm_cmd_api_ver_index: u32,
     pub fw_jsm_api_ver_index: u32,
+
+    /// hw_info.hpp:67-68 — arch-specific copy descriptor builders, filled
+    /// by the hw tables (vpu_hw_37xx.cpp:42-43, vpu_hw_40xx.cpp:42-43,
+    /// vpu_hw_50xx.cpp:31-32, vpu_hw_60xx.cpp:30-31).
+    pub get_copy_command: Option<GetCopyCommand>,
+    pub print_copy_descriptor: Option<PrintCopyDescriptor>,
 }
 
 impl Default for VpuHwInfo {
@@ -133,6 +145,8 @@ impl Default for VpuHwInfo {
             fw_mapped_inference_index: u32::MAX,
             fw_jsm_cmd_api_ver_index: u32::MAX,
             fw_jsm_api_ver_index: u32::MAX,
+            get_copy_command: None,
+            print_copy_descriptor: None,
         }
     }
 }

@@ -7,6 +7,7 @@
 #![allow(dead_code)]
 
 pub mod buffer_object;
+pub mod command;
 pub mod device;
 pub mod device_factory;
 pub mod driver_api;

@@ -74,6 +74,28 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        "copy2" => {
+            // Stage-2 gate: the Phase A copy+fence test through the 1:1
+            // translated command layer (VPUJob -> VPUCommandBuffer ->
+            // VPUCopyCommand + VPUEventSignalCommand -> closeCommands),
+            // submitted via the LEGACY ioctl path (the queue layer is
+            // Stage 3; VPUDeviceQueueLegacy::submitCommandBuffer +
+            // submitWithWait are inlined here, vpu_command_queue.cpp:30-130).
+            let ok = catch_bool(|| run_copy2(false));
+            println!("copy2: {}", ok_str(ok));
+            if !ok {
+                std::process::exit(1);
+            }
+        }
+        "cmdbuf-dump" => {
+            // Stage-2 gate: dump the copy2 command buffer and verify the
+            // hardware-validated CommandHeader layout.
+            let ok = catch_bool(|| run_copy2(true));
+            println!("cmdbuf-dump: {}", ok_str(ok));
+            if !ok {
+                std::process::exit(1);
+            }
+        }
         "blob" => {
             let path = args
                 .get(2)
@@ -715,3 +737,317 @@ fn run_blob(dev: &Device, blob: &[u8]) -> bool {
         Ok(false) | Err(_) => false,
     }
 }
+
+// ---------------------------------------------------------------------------
+// Stage 2: the command layer end-to-end (copy2 / cmdbuf-dump)
+// ---------------------------------------------------------------------------
+
+fn catch_bool<F: FnOnce() -> bool + std::panic::UnwindSafe>(f: F) -> bool {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(true) => true,
+        Ok(false) | Err(_) => false,
+    }
+}
+
+fn monotonic_ns() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as i64)
+        .unwrap_or(0)
+}
+
+/// VpuDeviceContext impl over the Stage-1 driver api + device caps. The real
+/// VPUDeviceContext (tracked buffers, scratch cache, resident set) is Stage
+/// 3; this carries exactly the pieces the command layer touches for the
+/// copy+fence workload (untracked BOs, no scratch, empty resident set).
+struct Copy2Context {
+    drv_api: std::sync::Arc<vpu::driver_api::VpuDriverApi>,
+    hw_info: vpu::hw_info::VpuHwInfo,
+}
+
+impl vpu::command::VpuDeviceContext for Copy2Context {
+    fn find_buffer_object(&self, _ptr: *const std::os::raw::c_void) -> Option<std::sync::Arc<vpu::buffer_object::VpuBufferObject>> {
+        None
+    }
+    fn get_copy_command_descriptor(&self, src: u64, dst: u64, size: usize, desc: &mut vpu::command::VpuDescriptor) -> bool {
+        match self.hw_info.get_copy_command {
+            Some(f) => f(src, dst, size, desc),
+            None => {
+                eprintln!("Failed to get copy descriptor");
+                false
+            }
+        }
+    }
+    fn print_copy_descriptor(&self, desc: *mut std::os::raw::c_void, cmd: *mut fw::VpuCmdHeader) {
+        if let Some(f) = self.hw_info.print_copy_descriptor {
+            f(desc, cmd);
+        }
+    }
+    fn create_untracked_buffer_object(&self, size: usize, range: vpu::buffer_object::BoType) -> Option<std::sync::Arc<vpu::buffer_object::VpuBufferObject>> {
+        vpu::command::create_untracked_bo(&self.drv_api, &self.hw_info, size, range)
+    }
+    fn get_device_capabilities(&self) -> vpu::hw_info::VpuHwInfo {
+        self.hw_info.clone()
+    }
+    fn get_extra_dma_descriptor_size(&self) -> u32 {
+        self.hw_info.extra_dma_descriptor_size
+    }
+    fn get_resident_set(&self) -> std::collections::HashSet<u32> {
+        std::collections::HashSet::new()
+    }
+    fn scratch_cache_acquire(&self, _size: usize, _ty: vpu::buffer_object::BoType) -> Option<std::sync::Arc<vpu::buffer_object::VpuBufferObject>> {
+        None
+    }
+    fn get_driver_api(&self) -> &std::sync::Arc<vpu::driver_api::VpuDriverApi> {
+        &self.drv_api
+    }
+    fn get_cpu_tsc_freq_mhz(&self) -> u32 {
+        // vpu_device_context.cpp:34-54 getCpuTscFreqMHz — rdtsc/steady-clock
+        // calibration, cached in a static.
+        use std::sync::OnceLock;
+        static FREQ: OnceLock<u32> = OnceLock::new();
+        *FREQ.get_or_init(|| {
+            #[cfg(target_arch = "x86_64")]
+            {
+                let hw_start = unsafe { std::arch::x86_64::_rdtsc() };
+                let os_start = std::time::Instant::now();
+                for _ in 0..200 {
+                    std::hint::spin_loop();
+                }
+                let delta_hw = unsafe { std::arch::x86_64::_rdtsc() } - hw_start;
+                let delta_os = os_start.elapsed().as_nanos() as f64;
+                ((delta_hw as f64 / delta_os) * 1000.0) as u32
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                1000
+            }
+        })
+    }
+}
+
+/// copy2: the Phase A copy+fence workload through the translated
+/// VPUJob/VPUCommandBuffer/VPUCopyCommand/VPUEventSignalCommand stack,
+/// legacy-submitted (DRM_IOCTL_IVPU_SUBMIT, COMPUTE engine).
+fn run_copy2(dump: bool) -> bool {
+    use std::os::raw::c_void;
+    use std::sync::Arc;
+
+    use vpu::command::copy_command::VpuCopyCommand;
+    use vpu::command::event_command::{VpuEventCommand, STATE_DEVICE_SIGNAL, STATE_EVENT_INITIAL};
+    use vpu::command::job::VpuJob;
+
+    // Stage-1 device enumeration (the same entry info2 uses).
+    let osi: Arc<dyn vpu::os_interface::OsInterface> = Arc::new(vpu::os_interface::OsInterfaceImp);
+    let mut devices = vpu::device_factory::DeviceFactory::create_devices(osi.clone());
+    if devices.is_empty() {
+        eprintln!("copy2: no VPU device found");
+        return false;
+    }
+    let hw_info = devices[0].get_hw_info().clone();
+    let drv_api = vpu::driver_api::VpuDriverApi::open_driver_api("/dev/accel/accel0".to_string(), osi)
+        .expect("copy2: open driver api");
+    let ctx = Arc::new(Copy2Context {
+        drv_api: drv_api.clone(),
+        hw_info,
+    });
+
+    // BOs with the Phase A flag shapes: src WC|mappable (InputLow), dst and
+    // the fence heap cached|mappable (OutputLow / FenceHeap).
+    let src = vpu::buffer_object::VpuBufferObject::create(
+        &drv_api,
+        vpu::buffer_object::Location::Internal,
+        vpu::buffer_object::BoType::WRITE_COMBINE_FW,
+        COPY_SIZE,
+    )
+    .expect("copy2: src alloc");
+    let dst = vpu::buffer_object::VpuBufferObject::create(
+        &drv_api,
+        vpu::buffer_object::Location::Internal,
+        vpu::buffer_object::BoType::CACHED_FW,
+        COPY_SIZE,
+    )
+    .expect("copy2: dst alloc");
+    let event_bo = vpu::buffer_object::VpuBufferObject::create(
+        &drv_api,
+        vpu::buffer_object::Location::Internal,
+        vpu::buffer_object::BoType::CACHED_FW,
+        4096,
+    )
+    .expect("copy2: event heap alloc");
+    let event_heap_ptr = event_bo.get_base_pointer() as *mut u64;
+
+    unsafe {
+        std::ptr::write_bytes(src.get_base_pointer(), PATTERN, COPY_SIZE);
+        std::ptr::write_bytes(dst.get_base_pointer(), 0, COPY_SIZE);
+        std::ptr::write_bytes(event_bo.get_base_pointer(), 0, 4096);
+    }
+    let _ = STATE_EVENT_INITIAL;
+
+    // The UMD shape: job with [copy, event-signal], closeCommands.
+    let copy_cmd = VpuCopyCommand::create(
+        ctx.as_ref(),
+        src.get_base_pointer() as *const c_void,
+        &src,
+        dst.get_base_pointer() as *mut c_void,
+        &dst,
+        COPY_SIZE,
+    )
+    .expect("copy2: VPUCopyCommand::create");
+    let signal_cmd = VpuEventCommand::create_signal(event_heap_ptr, event_bo.clone())
+        .expect("copy2: VPUEventSignalCommand::create");
+
+    let mut job = VpuJob::new(ctx.clone());
+    assert!(job.append_command(copy_cmd));
+    assert!(job.append_command(signal_cmd));
+    assert!(job.close_commands());
+    assert_eq!(job.get_command_buffers().len(), 1);
+
+    if dump {
+        dump_command_buffer(job.get_command_buffers()[0].get_buffer().as_ref(), &src, &dst, &event_bo);
+    }
+
+    // VPUDeviceQueueLegacy::submitCommandBuffer (vpu_command_queue.cpp:110-130)
+    // + submitWithWait (:30-67) — the EBUSY retry loop with the 2s TDR poll.
+    for cmd_buffer in job.get_command_buffers() {
+        let handles = cmd_buffer.get_buffer_handles();
+        let mut exec = DrmIvpuSubmit {
+            buffers_ptr: handles.as_ptr() as u64,
+            buffer_count: handles.len() as u32,
+            engine: DRM_IVPU_ENGINE_COMPUTE,
+            flags: 0,
+            commands_offset: cmd_buffer.get_command_buffer_offset(),
+            priority: DRM_IVPU_JOB_PRIORITY_DEFAULT,
+            reserved: 0,
+        };
+
+        let timeout_point = monotonic_ns() + 2_000_000_000;
+        loop {
+            let ret = drv_api.submit_command_buffer(&mut exec);
+            if ret >= 0 {
+                break;
+            }
+            let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            if err != libc::EBUSY {
+                eprintln!("copy2: IVPU_SUBMIT failed, ret {ret}, errno {err}");
+                return false;
+            }
+            if monotonic_ns() > timeout_point {
+                eprintln!("copy2: timed out waiting for driver to submit a job");
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_micros(100));
+        }
+    }
+
+    let t0 = std::time::Instant::now();
+    let deadline = monotonic_ns() + (TIMEOUT_MS as i64) * 1_000_000;
+    assert!(job.wait_for_completion(deadline), "copy2: waitForCompletion failed");
+    let dt = t0.elapsed();
+    assert!(job.is_success(), "copy2: job status {}", job.get_status());
+
+    // Pattern + fence verification (Phase A semantics).
+    let copied = unsafe {
+        std::slice::from_raw_parts(src.get_base_pointer(), COPY_SIZE)
+            == std::slice::from_raw_parts(dst.get_base_pointer(), COPY_SIZE)
+    };
+    let fence_val = unsafe { event_heap_ptr.read_volatile() };
+    assert!(copied, "copy2: copy mismatch");
+    assert_eq!(fence_val, STATE_DEVICE_SIGNAL, "copy2: fence not signalled: {fence_val}");
+    println!(
+        "  copy2: {COPY_SIZE} B via VPUJob/VPUCommandBuffer, {dt:?} end-to-end, fence=0x{fence_val:x}, handles={}",
+        job.get_command_buffers()[0].get_buffer_handles().len()
+    );
+    true
+}
+
+/// cmdbuf-dump gate: hex-dump the first 512 bytes of the command-buffer BO
+/// and assert the hardware-validated layout (zeros through 128, header at
+/// 128 with cmd_offset=96 / cmd_buffer_size=96+cmdsize / api_version
+/// (4<<16)|17 / csa=bo+0, commands from 224, trailing fence-sized NOP).
+fn dump_command_buffer(
+    bo: &vpu::buffer_object::VpuBufferObject,
+    src: &vpu::buffer_object::VpuBufferObject,
+    dst: &vpu::buffer_object::VpuBufferObject,
+    event_bo: &vpu::buffer_object::VpuBufferObject,
+) {
+    use vpu::command::command_buffer::{CommandHeader, OFF_COMMAND_LIST, OFF_FENCE_VALUE, OFF_HEADER};
+
+    let base = bo.get_base_pointer();
+    let bytes: &[u8] = unsafe { std::slice::from_raw_parts(base, 512) };
+
+    for row in (0..512).step_by(16) {
+        let hex: String = bytes[row..row + 16]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        println!("{row:04x}: {hex}");
+    }
+
+    let mut pass = true;
+    let mut check = |name: &str, ok: bool| {
+        println!("  [{}] {name}", if ok { "PASS" } else { "FAIL" });
+        pass &= ok;
+    };
+
+    // zeros through 128 (csa + fenceValue + reserved; initHeader memsets).
+    check(
+        "bytes 0..128 are zero",
+        bytes[..OFF_HEADER].iter().all(|&b| b == 0),
+    );
+
+    let hdr = unsafe { &*(base.add(OFF_HEADER) as *const fw::VpuCmdBufferHeader) };
+    check("header@128 cmd_offset == 96", hdr.cmd_offset == 96);
+    // cmdSize = copy(24) + signal(24) + trailing nop(24) = 72
+    check("header@128 cmd_buffer_size == 96 + 72", hdr.cmd_buffer_size == 96 + 72);
+    check(
+        "header@128 api_version == (4<<16)|17",
+        hdr.api_version == (fw::VPU_JSM_JOB_CMD_API_VER_MAJOR << 16) | fw::VPU_JSM_JOB_CMD_API_VER_MINOR,
+    );
+    check(
+        "header@128 csa == bo vpu addr + 0",
+        hdr.context_save_area_address == bo.get_vpu_addr(),
+    );
+
+    let cmd16 = |off: usize| u16::from_ne_bytes(bytes[off..off + 2].try_into().unwrap());
+    check(
+        "command@224 is VPU_CMD_COPY (0x0302)",
+        cmd16(OFF_COMMAND_LIST) == fw::VPU_CMD_COPY,
+    );
+    check(
+        "command@248 is VPU_CMD_FENCE_SIGNAL (0x0102)",
+        cmd16(OFF_COMMAND_LIST + 24) == fw::VPU_CMD_FENCE_SIGNAL,
+    );
+    check(
+        "trailing NOP@272 is VPU_CMD_NOP (0x0001), fence-sized (24)",
+        cmd16(OFF_COMMAND_LIST + 48) == fw::VPU_CMD_NOP
+            && u16::from_ne_bytes(bytes[OFF_COMMAND_LIST + 50..OFF_COMMAND_LIST + 52].try_into().unwrap()) == 24,
+    );
+    // the copy descriptor landed at the 64-aligned command-list end (320)
+    // and patchDescriptorAddress wrote the BO vpu address into the command.
+    let desc_off = u64::from_ne_bytes(
+        bytes[OFF_COMMAND_LIST + 8..OFF_COMMAND_LIST + 16].try_into().unwrap(),
+    );
+    check(
+        "copy desc_start_offset == bo vpu addr + 320",
+        desc_off == bo.get_vpu_addr() + 320,
+    );
+    let d = unsafe { &*(base.add(320) as *const fw::VpuCmdCopyDescriptor40xx) };
+    check(
+        "descriptor@320 src/dst point at the src/dst BOs",
+        d.src_address == src.get_vpu_addr() && d.dst_address == dst.get_vpu_addr() && d.size as usize == COPY_SIZE,
+    );
+    // the fence signal command targets the event heap.
+    let sig = unsafe { &*(base.add(OFF_COMMAND_LIST + 24) as *const fw::VpuCmdFence) };
+    check(
+        "signal fence offset == event heap vpu addr",
+        sig.offset == event_bo.get_vpu_addr() && sig.value == 4,
+    );
+    let _ = OFF_FENCE_VALUE;
+    let _ = std::mem::size_of::<CommandHeader>();
+
+    assert!(pass, "cmdbuf-dump: layout verification FAILED");
+    println!("  cmdbuf-dump: all layout checks PASS");
+}
+

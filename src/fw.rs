@@ -140,6 +140,30 @@ pub struct VpuCmdBarrier {
     pub reserved_0: u32,
 }
 
+/// Timestamp command (:470-484). Address alignment: 64B on 37xx, 8B on 40xx+.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct VpuCmdTimestamp {
+    pub header: VpuCmdHeader,
+    /// @see vpu_time_type (VPU_TIME_RAW / VPU_TIME_SYSTIME).
+    pub type_: u32,
+    pub timestamp_address: u64,
+}
+
+/// Metric query command (:546-561). metric_data_address points at the
+/// hostAddressArrayMemoryLayout_t table of metric buffer pointers.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct VpuCmdMetricQuery {
+    pub header: VpuCmdHeader,
+    /// Metric-enabling bitmask (vpu_metric_group_bit indexes).
+    pub metric_group_type: u32,
+    pub metric_data_address: u64,
+}
+
+/// Fence flags (:489-493).
+pub const VPU_CMD_FENCE_SIGNAL_INCREMENT_BY_N_MASK: u32 = 1 << 0;
+
 /// Context Save Area size in bytes (:56).
 pub const VPU_CONTEXT_SAVE_AREA_SIZE: usize = 64;
 /// All command-buffer data must be 64B aligned (kmd_test.h:143).
@@ -165,5 +189,8 @@ mod tests {
         assert_eq!(size_of::<VpuCmdInferenceExecute>(), 32);
         assert_eq!(size_of::<VpuCmdFence>(), 24);
         assert_eq!(size_of::<VpuCmdBarrier>(), 8);
+        assert_eq!(size_of::<VpuCmdTimestamp>(), 16);
+        assert_eq!(size_of::<VpuCmdMetricQuery>(), 16);
+        assert_eq!(VPU_CMD_FENCE_SIGNAL_INCREMENT_BY_N_MASK, 0x1);
     }
 }
