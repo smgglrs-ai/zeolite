@@ -21,6 +21,7 @@ mod elf_parser;
 mod fw;
 mod loader;
 mod uapi;
+mod vpu;
 mod vpux_hpi;
 mod vpux_loader;
 mod workload;
@@ -42,6 +43,27 @@ fn main() {
         "info" => {
             let dev = Device::open(0).expect("failed to open intel_vpu device");
             dump_device_info(&dev);
+        }
+        "info2" => {
+            // Stage-1 gate: the same device dump through the 1:1 translated
+            // vpu_driver leaf layer (factory + VPUDevice::init +
+            // initializeCaps + fresh VPUDriverApi param reads, exactly the
+            // C++ per-call pattern in vpu_device.cpp).
+            use std::sync::Arc;
+            let osi: Arc<dyn vpu::os_interface::OsInterface> = Arc::new(vpu::os_interface::OsInterfaceImp);
+            let mut devices = vpu::device_factory::DeviceFactory::create_devices(osi.clone());
+            if devices.is_empty() {
+                eprintln!("info2: no VPU device found");
+                std::process::exit(1);
+            }
+            let dev = &mut devices[0];
+            println!(
+                "  device node    {} (platform {}, arch {:?})",
+                "/dev/accel/accel0",
+                dev.get_hw_info().platform_name,
+                dev.get_hw_info().npu_arch
+            );
+            dump_device_info_vpu(dev);
         }
         "copy" => {
             let dev = Device::open(0).expect("failed to open intel_vpu device");
@@ -176,6 +198,60 @@ fn main() {
 
 fn ok_str(ok: bool) -> &'static str {
     if ok { "PASS" } else { "FAIL" }
+}
+
+/// info2 dump: the same fields as `dump_device_info`, read through the
+/// Stage-1 vpu_driver translation (VPUDevice::initializeCaps results plus
+/// fresh VPUDriverApi param reads, mirroring vpu_device.cpp:31-78 and the
+/// per-call openDriverApi pattern).
+fn dump_device_info_vpu(dev: &vpu::device::VpuDevice) {
+    use std::sync::Arc;
+    let hw = dev.get_hw_info();
+    let drv_api = vpu::driver_api::VpuDriverApi::open_driver_api(
+        "/dev/accel/accel0".to_string(),
+        Arc::new(vpu::os_interface::OsInterfaceImp) as Arc<dyn vpu::os_interface::OsInterface>,
+    )
+    .expect("open driver api");
+
+    println!(
+        "  device_id      0x{:04x} ({})",
+        hw.device_id,
+        if hw.device_id == 0x643e { "Lunar Lake NPU 4000" } else { "unknown" }
+    );
+    println!("  revision       {}", hw.device_revision);
+    println!("  core clock     {} MHz", hw.core_clock_rate / 1_000_000);
+    println!(
+        "  context id     {} / {} contexts",
+        drv_api
+            .get_device_param_or_default(DRM_IVPU_PARAM_CONTEXT_ID, 0, 0),
+        hw.max_hardware_contexts
+    );
+    let tile_config = drv_api.get_device_param_or_default(DRM_IVPU_PARAM_TILE_CONFIG, 0, 0) as u32;
+    println!(
+        "  tile config    raw 0x{tile_config:x} -> {} tiles enabled (fuse-off mask inverted, vpu_device.cpp:48)",
+        hw.tile_config.count_ones()
+    );
+    println!(
+        "  sku            {}",
+        drv_api.get_device_param_or_default(DRM_IVPU_PARAM_SKU, 0, 0)
+    );
+    println!(
+        "  capabilities   metric_streamer={} dma_range={} manage_cmdq={} cmdq_priority={} userptr={} prime={}",
+        hw.metric_streamer_capability,
+        hw.dma_memory_range_capability,
+        hw.cmd_queue_creation_capability,
+        hw.cmd_queue_set_priority_capability,
+        hw.user_ptr_capability,
+        hw.prime_buffers_capability
+    );
+    println!("  preempt buf    {} bytes", hw.fw_preempt_buf_size);
+    for idx in 0..4u32 {
+        println!("  fw api[{idx}]       {}", drv_api.get_fw_component_version(idx));
+    }
+    println!(
+        "  fw versions    jsm={} jsm_cmd={} mapped_inference={}",
+        dev.jsm_api_version, dev.jsm_cmd_api_version, dev.mapped_inference_version
+    );
 }
 
 fn dump_device_info(dev: &Device) {
