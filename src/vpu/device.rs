@@ -184,6 +184,20 @@ impl VpuDevice {
         }
     }
 
+    /// vpu_device.cpp:375-383 createDeviceContext — every L0 Context gets
+    /// its own VPUDriverApi + VPUDeviceContext over this device's node.
+    pub fn create_device_context(
+        &self,
+    ) -> Option<std::sync::Arc<crate::vpu::device_context::VpuDeviceContext>> {
+        let drv_api = VpuDriverApi::open_driver_api(self.dev_path.clone(), self.os_infc.clone())?;
+        Some(std::sync::Arc::new(
+            crate::vpu::device_context::VpuDeviceContext::new(
+                drv_api,
+                self.hw_info.clone(),
+            ),
+        ))
+    }
+
     /// vpu_device.cpp:328-345 init — open the driver api, check it is an
     /// intel_vpu/intel_npu device, initialize caps.
     pub fn init(&mut self) -> bool {

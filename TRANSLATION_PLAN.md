@@ -138,6 +138,16 @@ behind a no-op default; the trace formatters translate exactly.
 Gates: `--feature tracing` builds; default build unchanged.
 
 ### Stage 7 — L0 surface (18,440 l C++, the product)
+**7a LANDED (2026-11-26).** The CORE Level-Zero surface (api+source for
+driver/driver_handle, device, context, memory, cmdqueue, cmdlist incl.
+immediate, event/eventpool/fence) is translated 1:1 under src/l0/; the
+crate is lib+bin and tools/zeolite-l0 builds libzeolite_l0.so exporting
+all 30 ze* + zesGetGlobalProcAddrTable ProcAddrTables. Layout/value pins
+against the driver's level-zero 1.18 headers; C smoke test drives the
+full object lifecycle + a real NPU memory copy through the cdylib
+(PASS). The graph extension, zet metrics, zes sysman, the DiskCache and
+the vcl compiler remain for 7b (see the 7a report for the deferral
+list).
 Sources: `DRIVER/umd/level_zero_driver/api/*.cpp` + `source/*.cpp` (non-trace
 first): ze_driver, ze_device, ze_context, ze_memory, ze_cmdqueue, ze_cmdlist,
 ze_event(+pool/fence), ze_graph ext, source/{driver, device, context, memory,

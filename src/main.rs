@@ -13,25 +13,14 @@
 // Complete API mirrors intentionally carry unexercised items.
 #![allow(dead_code)]
 
-mod bo;
-mod cmd;
-mod device;
-mod elf;
-mod elf_parser;
-mod fw;
-mod uapi;
-mod vpu;
-mod vpux_hpi;
-mod vpux_loader;
-mod workload;
-
+// Stage 7a: the crate is lib+bin; the binary consumes the library.
 use std::sync::Arc;
 
-use bo::{Bo, BoUsage};
-use cmd::CmdBuffer;
-use device::Device;
-use uapi::*;
-use workload::{build_one_dma_blob, DTYPE_U8, OneDmaConfig};
+use zeolite::bo::{Bo, BoUsage};
+use zeolite::cmd::CmdBuffer;
+use zeolite::device::Device;
+use zeolite::uapi::*;
+use zeolite::workload::{build_one_dma_blob, DTYPE_U8, OneDmaConfig};
 
 const COPY_SIZE: usize = 4096;
 const PATTERN: u8 = 0xCD;
@@ -45,7 +34,9 @@ fn main() {
     // env-var names and parse behavior are the C++'s, log.cpp:39-51 and
     // :84-96). ZE_INTEL_NPU_COMPILER_LOGLEVEL targets the compiler
     // component, which has no translation yet.
-    initialize_logging();
+    // driver.cpp:61-74 — the L0 Driver singleton's initializeLogging
+    // (moved here from the Stage-6 main.rs stand-in per its note).
+    zeolite::l0::driver::initialize_logging();
 
     let args: Vec<String> = std::env::args().collect();
     let mode = args.get(1).map(|s| s.as_str()).unwrap_or("all");
@@ -151,28 +142,28 @@ fn main() {
             // driven through the driver's DriverBufferManager /
             // DriverAccessManager over the real VPUDeviceContext — the exact
             // C++ wiring of ElfParser::getElfParser (elf_parser.cpp:520-533).
-            let blob_container = Arc::new(elf_parser::BlobContainer::new_borrowed(blob.clone()));
-            let buffer_manager = Arc::new(elf_parser::DriverBufferManager::new(ctx.clone()));
+            let blob_container = Arc::new(zeolite::elf_parser::BlobContainer::new_borrowed(blob.clone()));
+            let buffer_manager = Arc::new(zeolite::elf_parser::DriverBufferManager::new(ctx.clone()));
             let access_manager =
-                elf_parser::DriverAccessManager::new(blob_container, buffer_manager.clone());
+                zeolite::elf_parser::DriverAccessManager::new(blob_container, buffer_manager.clone());
             let caps = ctx.get_device_capabilities();
-            let dd = vpux_hpi::DeviceDescriptor {
-                size: std::mem::size_of::<vpux_hpi::DeviceDescriptor>() as u64,
+            let dd = zeolite::vpux_hpi::DeviceDescriptor {
+                size: std::mem::size_of::<zeolite::vpux_hpi::DeviceDescriptor>() as u64,
                 device_id: caps.device_id,
                 revision: caps.device_revision,
                 // initializeCaps inverted the KMD fuse-off mask already.
                 tile_count: caps.tile_config.count_ones(),
             };
-            let configs = vpux_hpi::HpiConfigs {
+            let configs = zeolite::vpux_hpi::HpiConfigs {
                 // Driver's compiled-in fw MI version (vpu_nnrt_api_ver.h 11.15.2).
-                nn_version: vpux_hpi::Version::new(11, 15, 2),
-                arch_kind: vpux_hpi::arch_from_device_id(caps.device_id),
+                nn_version: zeolite::vpux_hpi::Version::new(11, 15, 2),
+                arch_kind: zeolite::vpux_hpi::arch_from_device_id(caps.device_id),
             };
             println!(
                 "translated gates: device_id 0x{:x} arch {:?} tiles {}",
                 caps.device_id, configs.arch_kind, dd.tile_count
             );
-            match vpux_hpi::HostParsedInference::new(
+            match zeolite::vpux_hpi::HostParsedInference::new(
                 buffer_manager,
                 &access_manager,
                 configs,
@@ -238,19 +229,6 @@ fn ok_str(ok: bool) -> &'static str {
     if ok { "PASS" } else { "FAIL" }
 }
 
-/// level_zero_driver/source/driver.cpp:61-74 Driver::initializeLogging —
-/// verbatim env handling: ZE_INTEL_NPU_LOGLEVEL maps through
-/// VPU::setLogLevel(string) (log.cpp:39-51) and ZE_INTEL_NPU_LOGMASK
-/// through VPU::setLogMask (log.cpp:84-96). Unset env vars pass "" (the
-/// C++ default-constructs the string_view), which setLogLevel maps to
-/// UMD_LOGLEVEL (QUIET) and setLogMask ignores.
-fn initialize_logging() {
-    let umd_log_level = std::env::var("ZE_INTEL_NPU_LOGLEVEL").unwrap_or_default();
-    let umd_log_mask = std::env::var("ZE_INTEL_NPU_LOGMASK").unwrap_or_default();
-    vpu::log::set_log_level_str(&umd_log_level);
-    vpu::log::set_log_mask(&umd_log_mask);
-}
-
 /// info2 dump: the same fields as `dump_device_info`, read through the
 /// Stage-1 vpu_driver translation (VPUDevice::initializeCaps results plus
 /// fresh VPUDriverApi param reads, mirroring vpu_device.cpp:31-78 and the
@@ -259,8 +237,8 @@ fn initialize_logging() {
 /// device factory and print the VPUDevice::initializeCaps results plus fresh
 /// VPUDriverApi param reads (vpu_device.cpp:31-78).
 fn dump_vpu_device_info() {
-    let osi: Arc<dyn vpu::os_interface::OsInterface> = Arc::new(vpu::os_interface::OsInterfaceImp);
-    let mut devices = vpu::device_factory::DeviceFactory::create_devices(osi.clone());
+    let osi: Arc<dyn zeolite::vpu::os_interface::OsInterface> = Arc::new(zeolite::vpu::os_interface::OsInterfaceImp);
+    let mut devices = zeolite::vpu::device_factory::DeviceFactory::create_devices(osi.clone());
     if devices.is_empty() {
         eprintln!("no VPU device found");
         std::process::exit(1);
@@ -275,12 +253,12 @@ fn dump_vpu_device_info() {
     dump_device_info_vpu(dev);
 }
 
-fn dump_device_info_vpu(dev: &vpu::device::VpuDevice) {
+fn dump_device_info_vpu(dev: &zeolite::vpu::device::VpuDevice) {
     use std::sync::Arc;
     let hw = dev.get_hw_info();
-    let drv_api = vpu::driver_api::VpuDriverApi::open_driver_api(
+    let drv_api = zeolite::vpu::driver_api::VpuDriverApi::open_driver_api(
         "/dev/accel/accel0".to_string(),
-        Arc::new(vpu::os_interface::OsInterfaceImp) as Arc<dyn vpu::os_interface::OsInterface>,
+        Arc::new(zeolite::vpu::os_interface::OsInterfaceImp) as Arc<dyn zeolite::vpu::os_interface::OsInterface>,
     )
     .expect("open driver api");
 
@@ -422,7 +400,7 @@ fn managed_cmdq_copy(dev: &Device) -> bool {
 /// Structured dump of a workload blob: sections, notes, mapped inference,
 /// first DMA task, metadata chain.
 fn dump_blob(blob: &[u8]) {
-    let elf = elf::ElfFile::parse(blob).expect("parse");
+    let elf = zeolite::elf::ElfFile::parse(blob).expect("parse");
     println!("sections ({}):", elf.sections.len());
     for s in &elf.sections {
         println!(
@@ -435,7 +413,7 @@ fn dump_blob(blob: &[u8]) {
             s.data.len()
         );
     }
-    for s in elf.sections.iter().filter(|s| s.shdr.sh_type == crate::elf::SHT_NOTE) {
+    for s in elf.sections.iter().filter(|s| s.shdr.sh_type == zeolite::elf::SHT_NOTE) {
         let v = loader_note_version(&s.data);
         println!(
             "note {}: type 0x{:x} version {:?}",
@@ -536,24 +514,24 @@ fn loader_note_version(data: &[u8]) -> Option<(u32, u32, u32)> {
 /// sections) so they land at the bottom of the DMA window like the traced
 /// run. The DMA engine can only access the separate DMA memory range; non-
 /// DMA_MEM buffers fault the job.
-fn run_blob(ctx: &Arc<vpu::device_context::VpuDeviceContext>, blob: &[u8]) -> bool {
+fn run_blob(ctx: &Arc<zeolite::vpu::device_context::VpuDeviceContext>, blob: &[u8]) -> bool {
     use std::os::raw::c_void;
 
-    use vpu::command::inference_execute::VpuInferenceExecute;
-    use vpu::command::job::VpuJob;
-    use vpu::command_queue::{self, Priority};
+    use zeolite::vpu::command::inference_execute::VpuInferenceExecute;
+    use zeolite::vpu::command::job::VpuJob;
+    use zeolite::vpu::command_queue::{self, Priority};
 
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         // User IO buffers first (the DMA_MEM lesson, see the doc comment).
         let input_ptr = ctx.create_mem_alloc(
             COPY_SIZE,
-            vpu::buffer_object::BoType::CACHED_DMA,
-            vpu::buffer_object::Location::Internal,
+            zeolite::vpu::buffer_object::BoType::CACHED_DMA,
+            zeolite::vpu::buffer_object::Location::Internal,
         );
         let output_ptr = ctx.create_mem_alloc(
             COPY_SIZE,
-            vpu::buffer_object::BoType::CACHED_DMA,
-            vpu::buffer_object::Location::Internal,
+            zeolite::vpu::buffer_object::BoType::CACHED_DMA,
+            zeolite::vpu::buffer_object::Location::Internal,
         );
         assert!(!input_ptr.is_null() && !output_ptr.is_null(), "user buffer alloc failed");
         unsafe {
@@ -562,15 +540,15 @@ fn run_blob(ctx: &Arc<vpu::device_context::VpuDeviceContext>, blob: &[u8]) -> bo
         }
 
         // Graph::initialize (graph.cpp:803-858).
-        let mut graph = elf_parser::Graph::new(
+        let mut graph = zeolite::elf_parser::Graph::new(
             ctx.clone(),
-            elf_parser::GraphDesc {
-                format: elf_parser::ZeGraphFormat::Native,
+            zeolite::elf_parser::GraphDesc {
+                format: zeolite::elf_parser::ZeGraphFormat::Native,
                 flags: 0,
                 input: blob.to_vec(),
             },
         );
-        let factory: elf_parser::HostParsedInferenceFactory = vpux_hpi::hpi_factory;
+        let factory: zeolite::elf_parser::HostParsedInferenceFactory = zeolite::vpux_hpi::hpi_factory;
         let mut log = String::new();
         graph
             .initialize(&mut log, &factory)
@@ -581,7 +559,7 @@ fn run_blob(ctx: &Arc<vpu::device_context::VpuDeviceContext>, blob: &[u8]) -> bo
             .argument_properties()
             .iter()
             .map(|prop| {
-                if prop.type_ == elf_parser::ZeGraphArgumentType::Input {
+                if prop.type_ == zeolite::elf_parser::ZeGraphArgumentType::Input {
                     input_ptr as usize
                 } else {
                     output_ptr as usize
@@ -709,18 +687,18 @@ fn run_blob(ctx: &Arc<vpu::device_context::VpuDeviceContext>, blob: &[u8]) -> bo
 
 /// The translated VPU::VPUDeviceContext over /dev/accel (Stage 3): device
 /// factory enumeration + VPUDriverApi + the tracked/untracked registries.
-fn open_vpu_context(who: &str) -> Arc<vpu::device_context::VpuDeviceContext> {
-    let osi: Arc<dyn vpu::os_interface::OsInterface> = Arc::new(vpu::os_interface::OsInterfaceImp);
-    let devices = vpu::device_factory::DeviceFactory::create_devices(osi.clone());
+fn open_vpu_context(who: &str) -> Arc<zeolite::vpu::device_context::VpuDeviceContext> {
+    let osi: Arc<dyn zeolite::vpu::os_interface::OsInterface> = Arc::new(zeolite::vpu::os_interface::OsInterfaceImp);
+    let devices = zeolite::vpu::device_factory::DeviceFactory::create_devices(osi.clone());
     if devices.is_empty() {
         eprintln!("{who}: no VPU device found");
         std::process::exit(1);
     }
     let hw_info = devices[0].get_hw_info().clone();
     let drv_api =
-        vpu::driver_api::VpuDriverApi::open_driver_api("/dev/accel/accel0".to_string(), osi)
+        zeolite::vpu::driver_api::VpuDriverApi::open_driver_api("/dev/accel/accel0".to_string(), osi)
             .expect("open driver api");
-    Arc::new(vpu::device_context::VpuDeviceContext::new(drv_api, hw_info))
+    Arc::new(zeolite::vpu::device_context::VpuDeviceContext::new(drv_api, hw_info))
 }
 
 // ---------------------------------------------------------------------------
@@ -751,45 +729,45 @@ fn run_copy2(dump: bool) -> bool {
     use std::os::raw::c_void;
     use std::sync::Arc;
 
-    use vpu::command::copy_command::VpuCopyCommand;
-    use vpu::command::event_command::{VpuEventCommand, STATE_DEVICE_SIGNAL, STATE_EVENT_INITIAL};
-    use vpu::command::job::VpuJob;
-    use vpu::command_queue::{Priority, VpuDeviceQueue, VpuDeviceQueueLegacy};
+    use zeolite::vpu::command::copy_command::VpuCopyCommand;
+    use zeolite::vpu::command::event_command::{VpuEventCommand, STATE_DEVICE_SIGNAL, STATE_EVENT_INITIAL};
+    use zeolite::vpu::command::job::VpuJob;
+    use zeolite::vpu::command_queue::{Priority, VpuDeviceQueue, VpuDeviceQueueLegacy};
 
     // Stage-1 device enumeration (the same entry info2 uses).
-    let osi: Arc<dyn vpu::os_interface::OsInterface> = Arc::new(vpu::os_interface::OsInterfaceImp);
-    let devices = vpu::device_factory::DeviceFactory::create_devices(osi.clone());
+    let osi: Arc<dyn zeolite::vpu::os_interface::OsInterface> = Arc::new(zeolite::vpu::os_interface::OsInterfaceImp);
+    let devices = zeolite::vpu::device_factory::DeviceFactory::create_devices(osi.clone());
     if devices.is_empty() {
         eprintln!("copy2: no VPU device found");
         return false;
     }
     let hw_info = devices[0].get_hw_info().clone();
-    let drv_api = vpu::driver_api::VpuDriverApi::open_driver_api("/dev/accel/accel0".to_string(), osi)
+    let drv_api = zeolite::vpu::driver_api::VpuDriverApi::open_driver_api("/dev/accel/accel0".to_string(), osi)
         .expect("copy2: open driver api");
     // The real context (Stage 3): tracked/untracked registries, scratch and
     // preemption caches, the Stage-2 command-layer trait implemented.
-    let ctx = Arc::new(vpu::device_context::VpuDeviceContext::new(drv_api.clone(), hw_info));
+    let ctx = Arc::new(zeolite::vpu::device_context::VpuDeviceContext::new(drv_api.clone(), hw_info));
 
     // BOs with the Phase A flag shapes: src WC|mappable (InputLow), dst and
     // the fence heap cached|mappable (OutputLow / FenceHeap).
-    let src = vpu::buffer_object::VpuBufferObject::create(
+    let src = zeolite::vpu::buffer_object::VpuBufferObject::create(
         &drv_api,
-        vpu::buffer_object::Location::Internal,
-        vpu::buffer_object::BoType::WRITE_COMBINE_FW,
+        zeolite::vpu::buffer_object::Location::Internal,
+        zeolite::vpu::buffer_object::BoType::WRITE_COMBINE_FW,
         COPY_SIZE,
     )
     .expect("copy2: src alloc");
-    let dst = vpu::buffer_object::VpuBufferObject::create(
+    let dst = zeolite::vpu::buffer_object::VpuBufferObject::create(
         &drv_api,
-        vpu::buffer_object::Location::Internal,
-        vpu::buffer_object::BoType::CACHED_FW,
+        zeolite::vpu::buffer_object::Location::Internal,
+        zeolite::vpu::buffer_object::BoType::CACHED_FW,
         COPY_SIZE,
     )
     .expect("copy2: dst alloc");
-    let event_bo = vpu::buffer_object::VpuBufferObject::create(
+    let event_bo = zeolite::vpu::buffer_object::VpuBufferObject::create(
         &drv_api,
-        vpu::buffer_object::Location::Internal,
-        vpu::buffer_object::BoType::CACHED_FW,
+        zeolite::vpu::buffer_object::Location::Internal,
+        zeolite::vpu::buffer_object::BoType::CACHED_FW,
         4096,
     )
     .expect("copy2: event heap alloc");
@@ -867,33 +845,33 @@ fn run_copy3(dump_ctx: bool) -> bool {
     use std::os::raw::c_void;
     use std::sync::Arc;
 
-    use vpu::command::copy_command::VpuCopyCommand;
-    use vpu::command::event_command::{VpuEventCommand, STATE_DEVICE_SIGNAL};
-    use vpu::command::job::VpuJob;
-    use vpu::command_queue::{self, Priority};
+    use zeolite::vpu::command::copy_command::VpuCopyCommand;
+    use zeolite::vpu::command::event_command::{VpuEventCommand, STATE_DEVICE_SIGNAL};
+    use zeolite::vpu::command::job::VpuJob;
+    use zeolite::vpu::command_queue::{self, Priority};
 
-    let osi: Arc<dyn vpu::os_interface::OsInterface> = Arc::new(vpu::os_interface::OsInterfaceImp);
-    let devices = vpu::device_factory::DeviceFactory::create_devices(osi.clone());
+    let osi: Arc<dyn zeolite::vpu::os_interface::OsInterface> = Arc::new(zeolite::vpu::os_interface::OsInterfaceImp);
+    let devices = zeolite::vpu::device_factory::DeviceFactory::create_devices(osi.clone());
     if devices.is_empty() {
         eprintln!("copy3: no VPU device found");
         return false;
     }
     let hw_info = devices[0].get_hw_info().clone();
-    let drv_api = vpu::driver_api::VpuDriverApi::open_driver_api("/dev/accel/accel0".to_string(), osi)
+    let drv_api = zeolite::vpu::driver_api::VpuDriverApi::open_driver_api("/dev/accel/accel0".to_string(), osi)
         .expect("copy3: open driver api");
-    let ctx = Arc::new(vpu::device_context::VpuDeviceContext::new(drv_api.clone(), hw_info));
+    let ctx = Arc::new(zeolite::vpu::device_context::VpuDeviceContext::new(drv_api.clone(), hw_info));
 
     // Tracked BOs through the context (createMemAlloc,
     // vpu_device_context.hpp:73-79): src WC|mappable, dst + event heap
     // cached|mappable — the Phase A flag shapes.
     let src = ctx
-        .create_buffer_object(COPY_SIZE, vpu::buffer_object::BoType::WRITE_COMBINE_FW, vpu::buffer_object::Location::Internal)
+        .create_buffer_object(COPY_SIZE, zeolite::vpu::buffer_object::BoType::WRITE_COMBINE_FW, zeolite::vpu::buffer_object::Location::Internal)
         .expect("copy3: src alloc");
     let dst = ctx
-        .create_buffer_object(COPY_SIZE, vpu::buffer_object::BoType::CACHED_FW, vpu::buffer_object::Location::Internal)
+        .create_buffer_object(COPY_SIZE, zeolite::vpu::buffer_object::BoType::CACHED_FW, zeolite::vpu::buffer_object::Location::Internal)
         .expect("copy3: dst alloc");
     let event_bo = ctx
-        .create_buffer_object(4096, vpu::buffer_object::BoType::CACHED_FW, vpu::buffer_object::Location::Internal)
+        .create_buffer_object(4096, zeolite::vpu::buffer_object::BoType::CACHED_FW, zeolite::vpu::buffer_object::Location::Internal)
         .expect("copy3: event heap alloc");
     let event_heap_ptr = event_bo.get_base_pointer() as *mut u64;
 
@@ -1005,12 +983,12 @@ fn run_copy3(dump_ctx: bool) -> bool {
 /// 128 with cmd_offset=96 / cmd_buffer_size=96+cmdsize / api_version
 /// (4<<16)|17 / csa=bo+0, commands from 224, trailing fence-sized NOP).
 fn dump_command_buffer(
-    bo: &vpu::buffer_object::VpuBufferObject,
-    src: &vpu::buffer_object::VpuBufferObject,
-    dst: &vpu::buffer_object::VpuBufferObject,
-    event_bo: &vpu::buffer_object::VpuBufferObject,
+    bo: &zeolite::vpu::buffer_object::VpuBufferObject,
+    src: &zeolite::vpu::buffer_object::VpuBufferObject,
+    dst: &zeolite::vpu::buffer_object::VpuBufferObject,
+    event_bo: &zeolite::vpu::buffer_object::VpuBufferObject,
 ) {
-    use vpu::command::command_buffer::{CommandHeader, OFF_COMMAND_LIST, OFF_FENCE_VALUE, OFF_HEADER};
+    use zeolite::vpu::command::command_buffer::{CommandHeader, OFF_COMMAND_LIST, OFF_FENCE_VALUE, OFF_HEADER};
 
     let base = bo.get_base_pointer();
     let bytes: &[u8] = unsafe { std::slice::from_raw_parts(base, 512) };
@@ -1036,13 +1014,13 @@ fn dump_command_buffer(
         bytes[..OFF_HEADER].iter().all(|&b| b == 0),
     );
 
-    let hdr = unsafe { &*(base.add(OFF_HEADER) as *const fw::VpuCmdBufferHeader) };
+    let hdr = unsafe { &*(base.add(OFF_HEADER) as *const zeolite::fw::VpuCmdBufferHeader) };
     check("header@128 cmd_offset == 96", hdr.cmd_offset == 96);
     // cmdSize = copy(24) + signal(24) + trailing nop(24) = 72
     check("header@128 cmd_buffer_size == 96 + 72", hdr.cmd_buffer_size == 96 + 72);
     check(
         "header@128 api_version == (4<<16)|17",
-        hdr.api_version == (fw::VPU_JSM_JOB_CMD_API_VER_MAJOR << 16) | fw::VPU_JSM_JOB_CMD_API_VER_MINOR,
+        hdr.api_version == (zeolite::fw::VPU_JSM_JOB_CMD_API_VER_MAJOR << 16) | zeolite::fw::VPU_JSM_JOB_CMD_API_VER_MINOR,
     );
     check(
         "header@128 csa == bo vpu addr + 0",
@@ -1052,15 +1030,15 @@ fn dump_command_buffer(
     let cmd16 = |off: usize| u16::from_ne_bytes(bytes[off..off + 2].try_into().unwrap());
     check(
         "command@224 is VPU_CMD_COPY (0x0302)",
-        cmd16(OFF_COMMAND_LIST) == fw::VPU_CMD_COPY,
+        cmd16(OFF_COMMAND_LIST) == zeolite::fw::VPU_CMD_COPY,
     );
     check(
         "command@248 is VPU_CMD_FENCE_SIGNAL (0x0102)",
-        cmd16(OFF_COMMAND_LIST + 24) == fw::VPU_CMD_FENCE_SIGNAL,
+        cmd16(OFF_COMMAND_LIST + 24) == zeolite::fw::VPU_CMD_FENCE_SIGNAL,
     );
     check(
         "trailing NOP@272 is VPU_CMD_NOP (0x0001), fence-sized (24)",
-        cmd16(OFF_COMMAND_LIST + 48) == fw::VPU_CMD_NOP
+        cmd16(OFF_COMMAND_LIST + 48) == zeolite::fw::VPU_CMD_NOP
             && u16::from_ne_bytes(bytes[OFF_COMMAND_LIST + 50..OFF_COMMAND_LIST + 52].try_into().unwrap()) == 24,
     );
     // the copy descriptor landed at the 64-aligned command-list end (320)
@@ -1072,13 +1050,13 @@ fn dump_command_buffer(
         "copy desc_start_offset == bo vpu addr + 320",
         desc_off == bo.get_vpu_addr() + 320,
     );
-    let d = unsafe { &*(base.add(320) as *const fw::VpuCmdCopyDescriptor40xx) };
+    let d = unsafe { &*(base.add(320) as *const zeolite::fw::VpuCmdCopyDescriptor40xx) };
     check(
         "descriptor@320 src/dst point at the src/dst BOs",
         d.src_address == src.get_vpu_addr() && d.dst_address == dst.get_vpu_addr() && d.size as usize == COPY_SIZE,
     );
     // the fence signal command targets the event heap.
-    let sig = unsafe { &*(base.add(OFF_COMMAND_LIST + 24) as *const fw::VpuCmdFence) };
+    let sig = unsafe { &*(base.add(OFF_COMMAND_LIST + 24) as *const zeolite::fw::VpuCmdFence) };
     check(
         "signal fence offset == event heap vpu addr",
         sig.offset == event_bo.get_vpu_addr() && sig.value == 4,

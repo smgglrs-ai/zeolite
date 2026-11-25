@@ -1,0 +1,12 @@
+[package]
+name = "zeolite-l0"
+version = "0.1.0"
+edition = "2021"
+description = "The zeolite Level-Zero driver cdylib — a drop-in libze_intel_npu.so.1 exporting the L0 DDI ProcAddrTables (Stage 7a: core surface)"
+license = "MIT"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+zeolite = { path = "../.." }

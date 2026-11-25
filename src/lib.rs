@@ -1,0 +1,16 @@
+//! zeolite library surface (Stage 7a): the crate is lib+bin so the
+//! `zeolite-l0` cdylib (tools/zeolite-l0) can link the translated L0 API
+//! layer. src/main.rs is the CLI consumer of this library.
+
+pub mod bo;
+pub mod cmd;
+pub mod device;
+pub mod elf;
+pub mod elf_parser;
+pub mod fw;
+pub mod l0;
+pub mod uapi;
+pub mod vpu;
+pub mod vpux_hpi;
+pub mod vpux_loader;
+pub mod workload;
