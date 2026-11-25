@@ -1880,6 +1880,42 @@ impl<'a> HostParsedInference<'a> {
         vct
     }
 
+    /// Debug: bytes of an allocated section by name (test/diagnostic use).
+    pub fn debug_section_bytes(&self, name: &str) -> Option<Vec<u8>> {
+        for loader in &self.loaders {
+            for sec in &loader.elf.sections {
+                if sec.name == name {
+                    return loader
+                        .section_bos
+                        .get(sec.index)
+                        .and_then(|b| b.as_ref())
+                        .map(|b| b.as_slice().to_vec());
+                }
+            }
+        }
+        None
+    }
+
+    /// GEM handles of every allocated section buffer plus the parsed
+    /// inference — the zeolite counterpart of the driver's
+    /// createInferenceExecuteCommand collecting BOs via findBuffer
+    /// (elf_parser.cpp:1075-1088).
+    pub fn allocated_bo_handles(&self) -> Vec<u32> {
+        let mut handles = Vec::new();
+        for loader in &self.loaders {
+            for bo in loader.section_bos.iter().flatten() {
+                handles.push(bo.handle);
+            }
+        }
+        if let Some(entries) = &self.entries {
+            handles.push(entries.handle);
+        }
+        if let Some(ParsedInference::Allocated(bo)) = &self.parsed_inference {
+            handles.push(bo.handle);
+        }
+        handles
+    }
+
     /// getInputBuffers (vpux_hpi.cpp:466-468).
     pub fn get_input_buffers(&self) -> Vec<(u64, usize)> {
         self.loaders[0].user_buffers(VPU_SHF_USERINPUT)

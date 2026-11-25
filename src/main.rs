@@ -78,6 +78,48 @@ fn main() {
                 .unwrap_or_else(|| "one-dma.blob".into());
             let blob = std::fs::read(&path).expect("read blob");
             let dev = Device::open(0).expect("failed to open intel_vpu device");
+
+            // Gate check with the 1:1 translated HostParsedInference ctor.
+            let device_id = dev.get_param(DRM_IVPU_PARAM_DEVICE_ID, 0).unwrap_or(0) as u32;
+            let revision = dev.get_param(DRM_IVPU_PARAM_DEVICE_REVISION, 0).unwrap_or(0) as u16;
+            let tile_config = dev.get_param(DRM_IVPU_PARAM_TILE_CONFIG, 0).unwrap_or(0);
+            // vpu_device.cpp:48-49: the KMD param is a fuse-off mask — invert
+            // and mask with the 40xx tile fuse mask (vpu_hw_40xx.cpp: 0x3F).
+            let hw_tiles = (!tile_config & 0x3f).count_ones();
+            let dd = vpux_hpi::DeviceDescriptor {
+                size: std::mem::size_of::<vpux_hpi::DeviceDescriptor>() as u64,
+                device_id,
+                revision,
+                tile_count: hw_tiles,
+            };
+            let configs = vpux_hpi::HpiConfigs {
+                // Driver's compiled-in fw MI version (vpu_nnrt_api_ver.h 11.15.2).
+                nn_version: vpux_hpi::Version::new(11, 15, 2),
+                arch_kind: vpux_hpi::arch_from_device_id(device_id),
+            };
+            println!(
+                "translated gates: device_id 0x{device_id:x} arch {:?} tiles {} (cfg 0x{tile_config:x})",
+                configs.arch_kind, dd.tile_count
+            );
+            match vpux_hpi::HostParsedInference::new(&dev, &blob, configs, Some(&dd)) {
+                Ok(mut hpi) => {
+                    println!("translated gates: ctor PASS");
+                    match hpi.load() {
+                        Ok(()) => println!(
+                            "translated load: PASS, parsed inference at {:?}, {} allocated buffers",
+                            hpi.get_parsed_inference().ok(),
+                            hpi.get_allocated_buffers().len()
+                        ),
+                        Err(e) => println!("translated load: FAIL {e}"),
+                    }
+                }
+                Err(e) => println!("translated gates: ctor FAIL {e}"),
+            }
+
+            // Full 1:1 VPUXLoader with a device-backed BufferManager — the
+            // exact section-dispatch/relocation path the real driver runs.
+            full_loader_check(&dev, &blob);
+
             let ok = run_blob(&dev, &blob);
             println!("run-blob: {}", ok_str(ok));
             if !ok {
@@ -127,7 +169,7 @@ fn dump_device_info(dev: &Device) {
     let device_id = dev.get_param(DRM_IVPU_PARAM_DEVICE_ID, 0).unwrap_or(0);
     let tile_config = dev.get_param(DRM_IVPU_PARAM_TILE_CONFIG, 0).unwrap_or(0);
     let caps = dev.get_param(DRM_IVPU_PARAM_CAPABILITIES, 0).unwrap_or(0);
-    let tiles = tile_config.count_ones();
+
     println!(
         "  device_id      0x{device_id:04x} ({})",
         if device_id == 0x643e { "Lunar Lake NPU 4000" } else { "unknown" }
@@ -145,7 +187,10 @@ fn dump_device_info(dev: &Device) {
         dev.get_param(DRM_IVPU_PARAM_CONTEXT_ID, 0).unwrap_or(0),
         dev.get_param(DRM_IVPU_PARAM_NUM_CONTEXTS, 0).unwrap_or(0)
     );
-    println!("  tile config    0x{tile_config:x} ({tiles} tiles)");
+    println!(
+        "  tile config    raw 0x{tile_config:x} -> {hw_tiles} tiles enabled (fuse-off mask inverted, vpu_device.cpp:48)",
+        hw_tiles = (!tile_config & 0x3f).count_ones()
+    );
     println!("  sku            {}", dev.get_param(DRM_IVPU_PARAM_SKU, 0).unwrap_or(0));
     println!("  capabilities   0x{caps:x} (MANAGE_CMDQ={})", dev.has_managed_cmdq());
     println!(
@@ -353,21 +398,150 @@ fn loader_note_version(data: &[u8]) -> Option<(u32, u32, u32)> {
     ))
 }
 
-/// Phase B+C gate: emit a one-DMA blob, load it with our mini-loader,
-/// execute it via VPU_CMD_INFERENCE_EXECUTE, and verify the NPU copied the
-/// input pattern to the output buffer.
+/// Full 1:1 VPUXLoader diagnostic with a device-backed BufferManager —
+/// the exact section-dispatch/relocation path the real driver runs.
+fn full_loader_check(dev: &Device, blob: &[u8]) {
+    let bm = DevBufferManager::new(dev);
+    let mut loader = match vpux_loader::VpuxLoader::from_blob(blob.to_vec(), &bm) {
+        Ok(l) => l,
+        Err(e) => {
+            println!("full 1:1 loader: ctor FAIL {e}");
+            return;
+        }
+    };
+    let arch_hpi = vpux_hpi::HostParsedInference4000::new(vpux_hpi::ArchKind::Npu4000);
+    let symtab = arch_hpi.get_symbol_table(0);
+    let section_types = arch_hpi.get_symbol_section_types();
+    match loader.load(&symtab, true, &section_types, true) {
+        Ok(()) => {
+            let entry = loader.get_entry().ok();
+            println!(
+                "full 1:1 loader: PASS, entry {:?}, {} in / {} out descriptors",
+                entry.map(|e| (e.vpu_addr(), e.size())),
+                loader.get_input_buffers().len(),
+                loader.get_output_buffers().len()
+            );
+        }
+        Err(e) => println!("full 1:1 loader: FAIL {e}"),
+    }
+}
+
+/// Device-backed elf::BufferManager for the full translated VPUXLoader —
+/// the counterpart of the driver's DriverBufferManager (elf_parser.cpp:68+),
+/// keyed by vpu_addr so DeviceBuffer values can map back to live Bos.
+struct DevBufferManager<'d> {
+    dev: &'d Device,
+    bos: std::cell::RefCell<std::collections::BTreeMap<u64, Bo>>,
+}
+
+impl<'d> DevBufferManager<'d> {
+    fn new(dev: &'d Device) -> DevBufferManager<'d> {
+        DevBufferManager {
+            dev,
+            bos: std::cell::RefCell::new(std::collections::BTreeMap::new()),
+        }
+    }
+}
+
+impl vpux_loader::BufferManager for DevBufferManager<'_> {
+    fn allocate(
+        &self,
+        specs: &vpux_loader::BufferSpecs,
+    ) -> Result<vpux_loader::DeviceBuffer, vpux_loader::LoaderError> {
+        // getBufferType (elf_parser.cpp:73-84).
+        let usage = if specs.proc_flags & crate::elf::SHF_EXECINSTR != 0 {
+            BoUsage::InputLow // WriteCombineFw
+        } else if specs.proc_flags & crate::elf::VPU_SHF_PROC_SHAVE != 0 {
+            BoUsage::InputHigh // WriteCombineShave
+        } else {
+            BoUsage::InputDma // WriteCombineDma
+        };
+        let size = specs.size.max(1) as usize;
+        let mut bo = Bo::create(self.dev, size, usage).map_err(|e| vpux_loader::LoaderError {
+            kind: vpux_loader::ErrorKind::Alloc,
+            message: e.to_string(),
+        })?;
+        let db = vpux_loader::DeviceBuffer::new(
+            bo.as_mut_slice().as_mut_ptr(),
+            bo.vpu_addr,
+            bo.size,
+        );
+        self.bos.borrow_mut().insert(bo.vpu_addr, bo);
+        Ok(db)
+    }
+
+    fn deallocate(&self, dev_address: &mut vpux_loader::DeviceBuffer) {
+        self.bos.borrow_mut().remove(&dev_address.vpu_addr());
+    }
+
+    fn lock(&self, _dev_address: &vpux_loader::DeviceBuffer) {}
+    fn unlock(&self, _dev_address: &vpux_loader::DeviceBuffer) {}
+
+    fn copy(
+        &self,
+        to: &mut vpux_loader::DeviceBuffer,
+        from: &[u8],
+    ) -> Result<usize, vpux_loader::LoaderError> {
+        let n = from.len().min(to.size());
+        unsafe {
+            std::ptr::copy_nonoverlapping(from.as_ptr(), to.cpu_addr(), n);
+        }
+        Ok(n)
+    }
+}
+
+/// Phase B+C gate: emit a one-DMA blob, load it with the 1:1 translated
+/// HostParsedInference stack, execute it via VPU_CMD_INFERENCE_EXECUTE, and
+/// verify the NPU copied the input pattern to the output buffer.
 fn run_blob(dev: &Device, blob: &[u8]) -> bool {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let mut graph = loader::LoadedGraph::load(dev, blob).expect("blob load failed");
-        println!(
-            "  blob: input '{}' ({} B), output '{}' ({} B)",
-            graph.input_name, graph.input_size, graph.output_name, graph.output_size
-        );
+        let device_id = dev.get_param(DRM_IVPU_PARAM_DEVICE_ID, 0).unwrap_or(0) as u32;
+        let tile_config = dev.get_param(DRM_IVPU_PARAM_TILE_CONFIG, 0).unwrap_or(0);
+        let dd = vpux_hpi::DeviceDescriptor {
+            size: std::mem::size_of::<vpux_hpi::DeviceDescriptor>() as u64,
+            device_id,
+            revision: dev.get_param(DRM_IVPU_PARAM_DEVICE_REVISION, 0).unwrap_or(0) as u16,
+            tile_count: (!tile_config & 0x3f).count_ones(),
+        };
+        let configs = vpux_hpi::HpiConfigs {
+            nn_version: vpux_hpi::Version::new(11, 15, 2),
+            arch_kind: vpux_hpi::arch_from_device_id(device_id),
+        };
+        let mut hpi = vpux_hpi::HostParsedInference::new(dev, blob, configs, Some(&dd))
+            .expect("translated ctor gates failed");
+        hpi.load().expect("translated load failed");
+        let (hpi_addr, _hpi_alloc_size) = hpi.get_parsed_inference().expect("no parsed inference");
+        // VPUInferenceExecute ctor: width = the HPI's requested size
+        // (alignUp(sizeof(VpuHostParsedInference)=384, 64)), NOT the
+        // page-rounded BO size (inference_execute.cpp:44).
+        let hpi_width = 384u32;
+        println!("  blob: loaded via translated stack, HPI at 0x{hpi_addr:x}");
 
         let mut input = Bo::create(dev, COPY_SIZE, BoUsage::InputLow).unwrap();
         let mut output = Bo::create(dev, COPY_SIZE, BoUsage::OutputLow).unwrap();
         input.as_mut_slice()[..COPY_SIZE].fill(PATTERN ^ 0x5a);
         output.as_mut_slice()[..COPY_SIZE].fill(0);
+
+        // applyInputOutputs -> applyJitRelocations (vpux_hpi.cpp:486-493).
+        hpi.apply_input_output(&[input.vpu_addr], &[output.vpu_addr], &[])
+            .expect("apply_input_output failed");
+
+        // Debug: the patched DMA task and mapped inference.
+        if let Some(dma) = hpi.debug_section_bytes(".text.dmaTasks") {
+            let src = u64::from_le_bytes(dma[40..48].try_into().unwrap());
+            let dst = u64::from_le_bytes(dma[48..56].try_into().unwrap());
+            let cfg = u64::from_le_bytes(dma[16..24].try_into().unwrap());
+            let width = u32::from_le_bytes(dma[24..28].try_into().unwrap());
+            println!(
+                "  dma task: cfg 0x{cfg:016x} width {width} src 0x{src:x} dst 0x{dst:x} (input 0x{:x} output 0x{:x})",
+                input.vpu_addr, output.vpu_addr
+            );
+        }
+        if let Some(mi) = hpi.debug_section_bytes(".text.mappedInference") {
+            let list_addr = u64::from_le_bytes(mi[88..96].try_into().unwrap());
+            let list_cnt = u64::from_le_bytes(mi[96..104].try_into().unwrap());
+            println!("  mapped inference: dma_tasks_ddr[0] addr 0x{list_addr:x} count {list_cnt}");
+        }
 
         let cmdq_id = if dev.has_managed_cmdq() {
             dev.create_cmdq(DRM_IVPU_JOB_PRIORITY_DEFAULT, 0).ok()
@@ -376,14 +550,27 @@ fn run_blob(dev: &Device, blob: &[u8]) -> bool {
         };
         let mut cb = CmdBuffer::create(dev, 4096).unwrap();
 
+        let inference_id = dev
+            .try_get_param(DRM_IVPU_PARAM_UNIQUE_INFERENCE_ID, 0)
+            .unwrap_or(1);
+        cb.add_inference_execute_cmd(inference_id, hpi_addr, hpi_width);
+        for handle in hpi.allocated_bo_handles() {
+            cb.add_handle(handle);
+        }
+        cb.add_handle(input.handle);
+        cb.add_handle(output.handle);
+
         let t0 = std::time::Instant::now();
-        let status = graph
-            .execute(dev, &input, &output, &mut cb, cmdq_id)
-            .expect("inference execute failed");
+        match cmdq_id {
+            Some(id) => cb.cmdq_submit(dev, id),
+            None => cb.submit(dev, DRM_IVPU_ENGINE_COMPUTE, DRM_IVPU_JOB_PRIORITY_DEFAULT),
+        }
+        .expect("inference execute failed");
         let dt = t0.elapsed();
         if let Some(id) = cmdq_id {
             dev.destroy_cmdq(id).ok();
         }
+        let status = cb.wait(dev, 60_000).expect("BO_WAIT failed");
         let copied = input.as_slice()[..COPY_SIZE] == output.as_slice()[..COPY_SIZE];
         println!(
             "  inference: {COPY_SIZE} B DMA via own blob, {dt:?} end-to-end, status {status}, copied={copied}"
