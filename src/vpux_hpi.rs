@@ -12,32 +12,38 @@
 //!   core/include/vpux_elf/utils/version.hpp + core/src/utils/version.cpp
 //!   loader/include/vpux_headers/platform.hpp + loader/src/platform.cpp
 //!
-//! Reuses the shared zeolite types (elf.rs, bo.rs, device.rs) and the
-//! workload.rs firmware structs (VpuHostParsedInference, VpuPerformanceMetrics,
-//! VpuResourceRequirements, TensorRef, SerialDescriptor). Everything else is
-//! self-contained. C++ throws map to Result<_, HpiError>.
+//! Reuses the shared zeolite types (elf.rs) and the workload.rs firmware
+//! structs (VpuHostParsedInference, VpuPerformanceMetrics,
+//! VpuResourceRequirements, TensorRef, SerialDescriptor). The VPUXLoader is
+//! crate::vpux_loader's full 1:1 translation, driven through the
+//! elf::BufferManager / elf::AccessManager implemented by crate::elf_parser's
+//! DriverBufferManager / DriverAccessManager over the translated
+//! VPU::VPUDeviceContext — exactly the C++ wiring (vpux_hpi.cpp:231-232
+//! constructs VPUXLoader(AccessManager*, BufferManager*)). C++ throws map to
+//! Result<_, HpiError>.
 //!
-//! Mapping notes (see the session summary for the full list):
-//!   - BufferManager*/AccessManager* collapse to (&Device, blob bytes): the
-//!     blob is owned by HostParsedInference (the AccessManager role) and every
-//!     AllocatedDeviceBuffer is a zeolite Bo allocated on that Device.
-//!   - VPUXLoader is modeled by the private VpuxLoader below: it caches the
-//!     parsed sections, allocates SHF_ALLOC sections and applies non-JIT
-//!     relocations (mirroring loader.rs, which is the reference for this
-//!     behavior in this repo).
+//! Mapping notes:
 //!   - Only the NPU4000 arch HPI is translated; get_arch_specific_hpi models
 //!     the #ifdef CONFIG_TARGET_SOC_4000/HOST_BUILD dispatch and takes the
 //!     default (throw) path for every other arch.
+//!   - The C++ HostParsedInference is shared (L0 holds it via shared_ptr and
+//!     the ElfParser can hand out copies); the Rust port is Send + Sync with
+//!     the loaders/parsed-inference behind Mutex so it can live in
+//!     Arc<dyn elf_parser::HostParsedInference>.
 
 #![allow(dead_code)]
 
 use std::collections::BTreeMap;
 use std::fmt;
 use std::mem::size_of;
+use std::sync::{Arc, Mutex};
 
-use crate::bo::{Bo, BoUsage};
-use crate::device::Device;
 use crate::elf::*;
+use crate::elf_parser::{
+    DriverAccessManager, DriverBufferManager, ElfParserError, ElfParserErrorKind,
+    HostParsedInference as HostParsedInferenceBoundary,
+};
+use crate::vpux_loader::{BufferSpecs, DeviceBuffer, LoaderError, ManagedBuffer, VpuxLoader};
 use crate::workload::{
     SerialDescriptor, TensorRef, VpuHostParsedInference, VpuPerformanceMetrics,
     VpuResourceRequirements, IDENTIFICATION_SIZE, RESOURCE_REQUIREMENTS_SIZE, TENSOR_REF_SIZE,
@@ -323,7 +329,7 @@ pub fn arch_from_device_id(device_id: u32) -> ArchKind {
 
 /// For documentation see vcl_device_desc_t in Driver/Plugin/VCL
 /// (vpux_hpi.hpp:26-31).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 #[repr(C)]
 pub struct DeviceDescriptor {
     pub size: u64,
@@ -369,13 +375,9 @@ pub const VPU_METADATA_STORAGE_ADDR: u64 = 0x4020_0000 + (1 * 1024 + 14 * 1024);
 pub const VPU_WORKSPACE_ADDR: u64 = 0x4020_0000 + (15 * 1024 + 81 * 1024);
 
 /// BufferSpecs as used by getParsedInferenceBufferSpecs/getEntryBufferSpecs
-/// (hpi_common_interface.hpp:35-40).
-#[derive(Debug, Clone, Copy, Default)]
-pub struct BufferSpecs {
-    pub alignment: u64,
-    pub size: u64,
-    pub flags: u64,
-}
+/// (hpi_common_interface.hpp:35-40) — the shared elf::BufferSpecs
+/// (crate::vpux_loader::BufferSpecs, buffer_specs.hpp:15-28); re-exported
+/// here as the HPI surface.
 
 fn align_up(value: u64, alignment: u64) -> u64 {
     if alignment == 0 {
@@ -453,7 +455,7 @@ impl HostParsedInference4000 {
         BufferSpecs {
             alignment: DEFAULT_ALIGN,
             size: align_up(size_of::<VpuHostParsedInference>() as u64, DEFAULT_ALIGN),
-            flags: SHF_EXECINSTR,
+            proc_flags: SHF_EXECINSTR,
         }
     }
 
@@ -600,7 +602,7 @@ impl ArchSpecificHpi {
                 dev_buffer,
                 mapped_entry,
                 res_req,
-                perf_metrics,
+                perf_metrics.as_deref(),
                 version,
                 perf_section_size,
             ),
@@ -728,6 +730,23 @@ impl Default for OvNode {
 
 /// metadata.hpp:18-28 — NetworkMetadata. TensorRef/VpuResourceRequirements are
 /// the shared workload.rs structs (same layouts as the C++ ones).
+impl Default for NetworkMetadata {
+    fn default() -> Self {
+        NetworkMetadata {
+            m_identification: Identification::default(),
+            m_resource_requirements: VpuResourceRequirements::default(),
+            m_net_inputs: Vec::new(),
+            m_net_outputs: Vec::new(),
+            m_in_tensor_descriptors: Vec::new(),
+            m_out_tensor_descriptors: Vec::new(),
+            m_profiling_outputs: Vec::new(),
+            m_preprocessing_info: Vec::new(),
+            m_ov_parameters: Vec::new(),
+            m_ov_results: Vec::new(),
+        }
+    }
+}
+
 pub struct NetworkMetadata {
     pub m_identification: Identification,
     pub m_resource_requirements: VpuResourceRequirements,
@@ -1381,270 +1400,78 @@ pub fn check_compatibility_string(
     Ok(())
 }
 
-// --- the loader stand-in (VPUXLoader) ----------------------------------------------
-
-/// Stand-in for VPUXLoader (vpux_loader.hpp): caches the parsed sections,
-/// allocates SHF_ALLOC sections into device buffers, applies the non-JIT
-/// relocations and records the JIT ones, and resolves the VPU_STT_ENTRY
-/// symbol's section as the entry. The allocation/relocation behavior mirrors
-/// loader.rs (this repo's reference for the driver's ElfParser path).
-///
-/// Sections listed in symbol_section_types (the arch CMX section types) live
-/// at fixed CMX addresses given by the arch symbol table and are not
-/// allocated; relocations against SHN_UNDEF symbols with a nonzero st_value
-/// resolve to that absolute address (the VPU_METADATA_STORAGE_ADDR /
-/// VPU_WORKSPACE_ADDR symbols of hpi_4000.cpp:158-182).
-struct VpuxLoader {
-    elf: ElfFile,
-    /// Allocated section buffers, keyed by section index.
-    section_bos: Vec<Option<Bo>>,
-    /// JIT relocations recorded at load: (target section index, offset, flags).
-    jit_relocs: Vec<(usize, u64, u64)>,
-    /// The VPU_STT_ENTRY symbol's section index.
-    entry_section: Option<usize>,
-    inferences_may_be_run_in_parallel: bool,
-}
-
-impl VpuxLoader {
-    /// VPUXLoader ctor: parse the ELF and cache the sections.
-    fn new(blob: &[u8]) -> Result<VpuxLoader, HpiError> {
-        let elf = ElfFile::parse(blob).map_err(runtime_err)?;
-        let section_bos = (0..elf.sections.len()).map(|_| None).collect();
-        Ok(VpuxLoader {
-            elf,
-            section_bos,
-            jit_relocs: Vec::new(),
-            entry_section: None,
-            inferences_may_be_run_in_parallel: true,
-        })
-    }
-
-    /// getSectionsOfType (vpux_loader.hpp:84).
-    fn get_sections_of_type(&self, ty: u32) -> Vec<&SectionView> {
-        self.elf.find_by_type(ty)
-    }
-
-    /// getHPISection (vpux_loader.hpp:74) — the VPU_SHT_HPI section index.
-    fn get_hpi_section(&self) -> Option<usize> {
-        self.get_sections_of_type(VPU_SHT_HPI).first().map(|s| s.index)
-    }
-
-    fn section_bo(&self, index: usize) -> Option<&Bo> {
-        self.section_bos.get(index).and_then(|b| b.as_ref())
-    }
-
-    fn section_data_len(&self, index: usize) -> Option<usize> {
-        self.elf.sections.get(index).map(|s| s.data.len())
-    }
-
-    /// VPUXLoader::load(symbolTable, symTabOverrideMode, symbolSectionTypes,
-    /// explicitAllocationsEnabled). The arch symbol table carries nameless
-    /// absolute-address symbols, so the override is realized by the
-    /// absolute-symbol resolution rule documented on the struct.
-    fn load(
-        &mut self,
-        device: &Device,
-        _symbol_table: &[Sym64],
-        _sym_tab_override_mode: bool,
-        symbol_section_types: &[u32],
-        _explicit_allocations_enabled: bool,
-    ) -> Result<(), HpiError> {
-        // Allocate the SHF_ALLOC sections (elf_parser.cpp getBufferType: both
-        // WC classes map to BoUsage::InputLow here, as in loader.rs).
-        for sec in self.elf.sections.iter() {
-            let ty = sec.shdr.sh_type;
-            if sec.shdr.sh_flags & SHF_ALLOC != 0
-                && (ty == SHT_PROGBITS || ty == VPU_SHT_HPI)
-                && !sec.data.is_empty()
-                && !symbol_section_types.contains(&ty)
-            {
-                let mut bo = Bo::create(device, sec.data.len(), BoUsage::InputLow)
-                    .map_err(|e| runtime_err(format!("section allocation failed: {e}")))?;
-                bo.as_mut_slice()[..sec.data.len()].copy_from_slice(&sec.data);
-                self.section_bos[sec.index] = Some(bo);
-            }
-        }
-
-        // Apply the non-JIT relocations; record the JIT ones.
-        for sec in self.elf.sections.iter().filter(|s| s.shdr.sh_type == SHT_RELA) {
-            let target = sec.shdr.sh_info as usize;
-            let is_jit = sec.shdr.sh_flags & VPU_SHF_JIT != 0;
-            let symtab_idx = sec.shdr.sh_link as usize;
-            for rela in self.elf.relas(sec) {
-                let rtype = (rela.r_info & 0xffff_ffff) as u32;
-                let sym_idx = (rela.r_info >> 32) as usize;
-                if rtype != R_VPU_64 {
-                    return Err(runtime_err(format!("unsupported reloc type {rtype}")));
-                }
-                if is_jit {
-                    self.jit_relocs.push((target, rela.r_offset, sec.shdr.sh_flags));
-                    continue;
-                }
-                // S = sym.st_value + vpu_addr(symbol's section), or the
-                // absolute CMX address for SHN_UNDEF arch symbols.
-                let symtab_sec = self
-                    .elf
-                    .sections
-                    .get(symtab_idx)
-                    .ok_or_else(|| runtime_err("symbol table out of range"))?;
-                let symbols = self.elf.symbols(symtab_sec);
-                let s = symbols
-                    .get(sym_idx)
-                    .ok_or_else(|| runtime_err("symbol index out of range"))?;
-                let value = if s.st_shndx == 0 {
-                    s.st_value
-                } else {
-                    let sym_bo = self
-                        .section_bo(s.st_shndx as usize)
-                        .ok_or_else(|| runtime_err("reloc against unallocated section"))?;
-                    s.st_value + sym_bo.vpu_addr
-                } + rela.r_addend as u64;
-                let tgt = self
-                    .section_bos
-                    .get_mut(target)
-                    .and_then(|b| b.as_mut())
-                    .ok_or_else(|| runtime_err("reloc target unallocated"))?;
-                let off = rela.r_offset as usize;
-                if off + 8 > tgt.size {
-                    return Err(runtime_err("reloc offset out of bounds"));
-                }
-                tgt.as_mut_slice()[off..off + 8].copy_from_slice(&value.to_le_bytes());
-            }
-        }
-
-        // The entry is the section referenced by the VPU_STT_ENTRY symbol.
-        for sec in self.elf.sections.iter().filter(|s| s.shdr.sh_type == SHT_SYMTAB) {
-            for s in self.elf.symbols(sec) {
-                if s.st_info & 0xf == VPU_STT_ENTRY && s.st_shndx != 0 {
-                    self.entry_section = Some(s.st_shndx as usize);
-                }
-            }
-        }
-        if self.entry_section.is_none() {
-            return Err(section_err("VPU_STT_ENTRY symbol not found"));
-        }
-        Ok(())
-    }
-
-    /// getEntry (vpux_loader.hpp:74).
-    fn get_entry(&self) -> Result<&Bo, HpiError> {
-        let idx = self
-            .entry_section
-            .ok_or_else(|| section_err("VPU_STT_ENTRY symbol not found"))?;
-        self.section_bo(idx)
-            .ok_or_else(|| runtime_err("entry section unallocated"))
-    }
-
-    /// applyJitRelocations (vpux_loader.hpp:77): patch the JIT relocations
-    /// with the user buffers' VPU addresses.
-    fn apply_jit_relocations(
-        &mut self,
-        inputs: &[u64],
-        outputs: &[u64],
-        profiling: &[u64],
-    ) -> Result<(), HpiError> {
-        for i in 0..self.jit_relocs.len() {
-            let (target, offset, flags) = self.jit_relocs[i];
-            let addr = if flags & VPU_SHF_USERINPUT != 0 {
-                *inputs.first().ok_or_else(|| args_err("no input buffers provided"))?
-            } else if flags & VPU_SHF_USEROUTPUT != 0 {
-                *outputs.first().ok_or_else(|| args_err("no output buffers provided"))?
-            } else if flags & VPU_SHF_PROFOUTPUT != 0 {
-                *profiling.first().ok_or_else(|| args_err("no profiling buffers provided"))?
-            } else {
-                return Err(runtime_err("jit relocation without a user buffer class"));
-            };
-            let tgt = self
-                .section_bos
-                .get_mut(target)
-                .and_then(|b| b.as_mut())
-                .ok_or_else(|| runtime_err("jit target unallocated"))?;
-            let off = offset as usize;
-            if off + 8 > tgt.size {
-                return Err(runtime_err("jit offset out of bounds"));
-            }
-            tgt.as_mut_slice()[off..off + 8].copy_from_slice(&addr.to_le_bytes());
-        }
-        Ok(())
-    }
-
-    /// getAllocatedBuffers (vpux_loader.hpp:80) as (vpu_addr, size) pairs.
-    fn get_allocated_buffers(&self) -> Vec<(u64, usize)> {
-        self.section_bos
-            .iter()
-            .filter_map(|b| b.as_ref())
-            .map(|b| (b.vpu_addr, b.size))
-            .collect()
-    }
-
-    /// getInputBuffers/getOutputBuffers/getProfBuffers
-    /// (vpux_loader.hpp:81-83) — the sections flagged with the corresponding
-    /// VPU user flag.
-    fn user_buffers(&self, flag: u64) -> Vec<(u64, usize)> {
-        let mut vct = Vec::new();
-        for sec in self.elf.sections.iter() {
-            if sec.shdr.sh_flags & flag != 0 {
-                if let Some(bo) = self.section_bo(sec.index) {
-                    vct.push((bo.vpu_addr, bo.size));
-                }
-            }
-        }
-        vct
-    }
-
-    /// setInferencesMayBeRunInParallel (vpux_loader.hpp:85).
-    fn set_inferences_may_be_run_in_parallel(&mut self, value: bool) {
-        self.inferences_may_be_run_in_parallel = value;
-    }
-
-    /// updateSharedScratchBuffers (vpux_loader.hpp:87). The self-contained
-    /// loader has no VPU_SHT_DMA_SYMBOLS/shared-scratch machinery (the
-    /// NPU4000 blobs on this path carry none), so this is a recorded no-op.
-    fn update_shared_scratch_buffers(&mut self, _buffers: &[(u64, usize)]) {}
-}
-
 // --- HostParsedInference (vpux_hpi.cpp) ---------------------------------------------
+
+/// elf::ManagedBuffer bytes: the CPU view of the buffer. Safe while the
+/// ManagedBuffer is alive (Static points into the blob, Dynamic owns the Vec,
+/// Allocated points at the mapped BO).
+fn managed_bytes_mut(buffer: &mut ManagedBuffer) -> &mut [u8] {
+    let dev_buffer = buffer.get_buffer();
+    if dev_buffer.cpu_addr().is_null() {
+        return &mut [];
+    }
+    unsafe { std::slice::from_raw_parts_mut(dev_buffer.cpu_addr(), dev_buffer.size()) }
+}
+
+fn managed_bytes(buffer: &ManagedBuffer) -> &[u8] {
+    let dev_buffer = buffer.get_buffer();
+    if dev_buffer.cpu_addr().is_null() {
+        return &[];
+    }
+    unsafe { std::slice::from_raw_parts(dev_buffer.cpu_addr(), dev_buffer.size()) }
+}
 
 /// Where the parsed inference lives: taken from the blob's VPU_SHT_HPI section
 /// (vpux_hpi.cpp:188-194) or freshly allocated and synthesized
 /// (vpux_hpi.cpp:196-209).
 enum ParsedInference {
-    /// The loader's allocated VPU_SHT_HPI section (owned by the loader).
-    Section { section_index: usize },
+    /// The loader's allocated VPU_SHT_HPI section (owned by the loader's
+    /// buffer container; queried through getHPISection each time).
+    Section,
     /// An AllocatedDeviceBuffer owned here.
-    Allocated(Bo),
+    Allocated(ManagedBuffer),
 }
 
 /// elf::HostParsedInference (vpux_hpi.hpp:53-107, vpux_hpi.cpp:212-498).
-/// BufferManager*/AccessManager* are collapsed to the Device reference plus
-/// the owned blob; every DeviceBuffer surface is a (vpu_addr, size) pair.
-pub struct HostParsedInference<'a> {
-    device: &'a Device,
-    /// The AccessManager's blob, kept so extra loaders can be created
-    /// (vpux_hpi.cpp:304).
-    blob: Vec<u8>,
+/// Drives crate::vpux_loader::VpuxLoader exactly as the C++ drives VPUXLoader
+/// (ctor at vpux_hpi.cpp:231-232, load at :276-322). The C++ shared_ptr
+/// semantics map to Send + Sync + Mutex-guarded mutable state so the struct
+/// can sit behind Arc<dyn elf_parser::HostParsedInference>.
+pub struct HostParsedInference {
+    /// BufferManager* bufferManager (vpux_hpi.hpp:60).
+    buffer_manager: Arc<DriverBufferManager>,
+    /// AccessManager* accessManager (vpux_hpi.hpp:61). Judgment call: the C++
+    /// shares one object by pointer between the ElfParser and every loader's
+    /// Reader; the Rust DriverAccessManager is a cheap Clone handle over the
+    /// same Arc<BlobContainer>/Arc<DriverBufferManager>, so each loader's
+    /// Reader gets its own handle to the same state.
+    access_manager: DriverAccessManager,
+    /// The ctor inputs, kept for the C++ copy constructor (copy_hpi).
+    hpi_configs: HpiConfigs,
+    device_descriptor: Option<DeviceDescriptor>,
     /// current platform.
     arch_kind: ArchKind,
     mi_version: Version,
-    metadata: NetworkMetadata,
+    metadata: Arc<NetworkMetadata>,
     platform_info: PlatformInfo,
     /// The VPU_SHT_PERF_METRICS section contents (shared_ptr<ManagedBuffer>).
-    perf_metrics: Option<Vec<u8>>,
-    loaders: Vec<VpuxLoader>,
-    parsed_inference: Option<ParsedInference>,
+    perf_metrics: Mutex<Option<Vec<u8>>>,
+    /// std::vector<std::unique_ptr<VPUXLoader>> loaders (vpux_hpi.hpp:64).
+    loaders: Mutex<Vec<VpuxLoader>>,
+    parsed_inference: Mutex<Option<ParsedInference>>,
     /// shared_ptr<AllocatedDeviceBuffer> entries — NPU3720 multi-entry only.
-    entries: Option<Bo>,
+    entries: Mutex<Option<ManagedBuffer>>,
 }
 
-impl<'a> HostParsedInference<'a> {
+impl HostParsedInference {
     /// HostParsedInference ctor (vpux_hpi.cpp:212-274) — the validation gates
     /// in order.
     pub fn new(
-        device: &'a Device,
-        blob: &[u8],
+        buffer_manager: Arc<DriverBufferManager>,
+        access_manager: &DriverAccessManager,
         hpi_configs: HpiConfigs,
         device_descriptor: Option<&DeviceDescriptor>,
-    ) -> Result<HostParsedInference<'a>, HpiError> {
+    ) -> Result<HostParsedInference, HpiError> {
         // vpux_hpi.cpp:215-221 (NRELEASE forced-compatibility-error hook)
         if let Ok(value) = std::env::var("ELF_THROW_COMPATIBILITY_ERROR") {
             if value == "1" {
@@ -1665,7 +1492,12 @@ impl<'a> HostParsedInference<'a> {
         };
 
         // vpux_hpi.cpp:231-232 — create the loader object to cache sections
-        let loader = VpuxLoader::new(blob)?;
+        // (VPUXLoader(accessManager, bufferManager)).
+        let loader = VpuxLoader::new(
+            Box::new(access_manager.clone()),
+            buffer_manager.clone(),
+        )
+        .map_err(hpi_err_from_loader)?;
 
         // vpux_hpi.cpp:234-236 — Check ELF Library ABI Compatibility
         let lib_elf_version = get_arch_specific_hpi(arch_kind)?.get_elf_lib_abi_version();
@@ -1715,17 +1547,19 @@ impl<'a> HostParsedInference<'a> {
 
         check_tile_count_compatibility(blob_tile_count, hw_tile_count)?;
 
-        let mut this = HostParsedInference {
-            device,
-            blob: blob.to_vec(),
+        let this = HostParsedInference {
+            buffer_manager,
+            access_manager: access_manager.clone(),
+            hpi_configs,
+            device_descriptor: device_descriptor.copied(),
             arch_kind,
             mi_version,
-            metadata,
+            metadata: Arc::new(metadata),
             platform_info,
-            perf_metrics: None,
-            loaders: vec![loader],
-            parsed_inference: None,
-            entries: None,
+            perf_metrics: Mutex::new(None),
+            loaders: Mutex::new(vec![loader]),
+            parsed_inference: Mutex::new(None),
+            entries: Mutex::new(None),
         };
 
         // vpux_hpi.cpp:270-273
@@ -1733,7 +1567,12 @@ impl<'a> HostParsedInference<'a> {
             && arch_kind != ArchKind::Vpux30xx
             && arch_kind != ArchKind::Npu3720
         {
-            this.loaders[0].set_inferences_may_be_run_in_parallel(false);
+            this.loaders
+                .lock()
+                .unwrap()
+                .first_mut()
+                .unwrap()
+                .set_inferences_may_be_run_in_parallel(false);
         }
 
         Ok(this)
@@ -1744,37 +1583,45 @@ impl<'a> HostParsedInference<'a> {
     /// readPerfMetrics (vpux_hpi.cpp:93-103). The C++ "No performance metrics.
     /// Default to be used!" warning has no logging equivalent here.
     fn read_perf_metrics_from(loader: &VpuxLoader) -> Result<Option<Vec<u8>>, HpiError> {
-        let sections = loader.get_sections_of_type(VPU_SHT_PERF_METRICS);
+        let sections = loader
+            .get_sections_of_type(VPU_SHT_PERF_METRICS)
+            .map_err(hpi_err_from_loader)?;
         if sections.len() > 1 {
             return Err(range_err("Expected only a single section of performance metrics."));
         }
         if sections.len() == 1 {
-            return Ok(Some(sections[0].data.clone()));
+            return Ok(Some(managed_bytes(&sections[0]).to_vec()));
         }
         Ok(None)
     }
 
     /// readMetadata (vpux_hpi.cpp:105-113).
     fn read_metadata_from(loader: &VpuxLoader) -> Result<NetworkMetadata, HpiError> {
-        let sections = loader.get_sections_of_type(VPU_SHT_NETDESC);
+        let sections = loader
+            .get_sections_of_type(VPU_SHT_NETDESC)
+            .map_err(hpi_err_from_loader)?;
         if sections.len() != 1 {
             return Err(range_err("Expected only one metadata section."));
         }
-        deserialize_network_metadata(&sections[0].data)
+        deserialize_network_metadata(managed_bytes(&sections[0]))
     }
 
     /// readPlatformInfo (vpux_hpi.cpp:115-123).
     fn read_platform_info_from(loader: &VpuxLoader) -> Result<PlatformInfo, HpiError> {
-        let sections = loader.get_sections_of_type(VPU_SHT_PLATFORM_INFO);
+        let sections = loader
+            .get_sections_of_type(VPU_SHT_PLATFORM_INFO)
+            .map_err(hpi_err_from_loader)?;
         if sections.len() != 1 {
             return Err(range_err("Expected only one Platform Info section."));
         }
-        deserialize_platform_info(&sections[0].data)
+        deserialize_platform_info(managed_bytes(&sections[0]))
     }
 
     /// checkCompilerHash (vpux_hpi.cpp:125-128).
     fn check_compiler_hash_from(loader: &VpuxLoader) -> Result<(), HpiError> {
-        let sections = loader.get_sections_of_type(VPU_SHT_COMPILER_HASH);
+        let sections = loader
+            .get_sections_of_type(VPU_SHT_COMPILER_HASH)
+            .map_err(hpi_err_from_loader)?;
         if sections.len() > 1 {
             return Err(range_err("Expected only one Compiler Hash section."));
         }
@@ -1783,14 +1630,17 @@ impl<'a> HostParsedInference<'a> {
 
     /// readVersioningInfo (vpux_hpi.cpp:149-164).
     fn read_versioning_info_from(loader: &VpuxLoader, version_type: u32) -> Result<Version, HpiError> {
-        let note_sections = loader.get_sections_of_type(SHT_NOTE);
-        for section in note_sections {
-            if section.data.len() != VERSION_NOTE_SIZE {
+        let note_sections = loader
+            .get_sections_of_type(SHT_NOTE)
+            .map_err(hpi_err_from_loader)?;
+        for section in &note_sections {
+            let data = managed_bytes(section);
+            if data.len() != VERSION_NOTE_SIZE {
                 return Err(section_err("Wrong Versioning Note size"));
             }
-            let n_type = u32::from_le_bytes(section.data[8..12].try_into().unwrap());
+            let n_type = u32::from_le_bytes(data[8..12].try_into().unwrap());
             if n_type == version_type {
-                return Ok(Version::from_note(&section.data));
+                return Ok(Version::from_note(data));
             }
         }
         // "Could not retrieve versioning info of type %x" is logged in C++
@@ -1801,7 +1651,7 @@ impl<'a> HostParsedInference<'a> {
 
     /// getElfABIVersion (vpux_hpi.cpp:166-168).
     pub fn get_elf_abi_version(&self) -> Result<Version, HpiError> {
-        Self::read_versioning_info_from(&self.loaders[0], NT_GNU_ABI_TAG)
+        Self::read_versioning_info_from(&self.loaders.lock().unwrap()[0], NT_GNU_ABI_TAG)
     }
 
     /// getMIVersion (vpux_hpi.cpp:170-172).
@@ -1829,14 +1679,16 @@ impl<'a> HostParsedInference<'a> {
     /// readCompatibilityString (vpux_hpi.cpp:130-147) — None if the blob
     /// predates the section.
     pub fn read_compatibility_string(&self) -> Result<Option<String>, HpiError> {
-        let sections = self.loaders[0].get_sections_of_type(VPU_SHT_COMPATIBILITY_STRING);
+        let sections = self.loaders.lock().unwrap()[0]
+            .get_sections_of_type(VPU_SHT_COMPATIBILITY_STRING)
+            .map_err(hpi_err_from_loader)?;
         if sections.is_empty() {
             return Ok(None);
         }
         if sections.len() > 1 {
             return Err(range_err("Expected at most one compatibility string section"));
         }
-        let data = &sections[0].data;
+        let data = managed_bytes(&sections[0]);
         if data.is_empty() {
             return Err(range_err("Compatibility string section size is zero"));
         }
@@ -1845,174 +1697,182 @@ impl<'a> HostParsedInference<'a> {
         Ok(Some(String::from_utf8_lossy(&data[..len]).into_owned()))
     }
 
-    /// getParsedInference (vpux_hpi.cpp:443-445) as (vpu_addr, size).
-    pub fn get_parsed_inference(&self) -> Result<(u64, usize), HpiError> {
-        match &self.parsed_inference {
-            Some(ParsedInference::Section { section_index }) => {
-                let bo = self.loaders[0]
-                    .section_bo(*section_index)
-                    .ok_or_else(|| runtime_err("VPU_SHT_HPI section unallocated"))?;
-                Ok((bo.vpu_addr, bo.size))
-            }
-            Some(ParsedInference::Allocated(bo)) => Ok((bo.vpu_addr, bo.size)),
+    /// getParsedInference (vpux_hpi.cpp:443-445) — the loader's
+    /// DeviceBuffer.
+    pub fn get_parsed_inference(&self) -> Result<DeviceBuffer, HpiError> {
+        match &*self.parsed_inference.lock().unwrap() {
+            Some(ParsedInference::Section) => self.loaders.lock().unwrap()[0]
+                .get_hpi_section()
+                .map_err(hpi_err_from_loader)?
+                .ok_or_else(|| section_err("VPU_SHT_HPI section missing")),
+            Some(ParsedInference::Allocated(buffer)) => Ok(buffer.get_buffer()),
             None => Err(runtime_err("parsed inference not created (call load() first)")),
         }
     }
 
-    /// getAllocatedBuffers (vpux_hpi.cpp:447-464) as (vpu_addr, size) pairs.
-    pub fn get_allocated_buffers(&self) -> Vec<(u64, usize)> {
+    /// getAllocatedBuffers (vpux_hpi.cpp:447-464).
+    pub fn get_allocated_buffers(&self) -> Vec<DeviceBuffer> {
         let mut vct = Vec::new();
-        for loader in &self.loaders {
-            vct.extend(loader.get_allocated_buffers());
+        {
+            let loaders = self.loaders.lock().unwrap();
+            for loader in loaders.iter() {
+                vct.extend(loader.get_allocated_buffers());
+            }
         }
-        if let Some(entries) = &self.entries {
-            vct.push((entries.vpu_addr, entries.size));
+        if let Some(entries) = &*self.entries.lock().unwrap() {
+            vct.push(entries.get_buffer());
         }
         // vpux_hpi.cpp:458-461 — the parsed inference is only listed when it
         // is not the loader's own VPU_SHT_HPI section.
         let parsed_inference_owned_by_loader =
-            matches!(&self.parsed_inference, Some(ParsedInference::Section { .. }));
+            matches!(&*self.parsed_inference.lock().unwrap(), Some(ParsedInference::Section));
         if !parsed_inference_owned_by_loader {
-            if let Ok((addr, size)) = self.get_parsed_inference() {
-                vct.push((addr, size));
+            if let Ok(buffer) = self.get_parsed_inference() {
+                vct.push(buffer);
             }
         }
         vct
     }
 
-    /// Debug: bytes of an allocated section by name (test/diagnostic use).
+    /// Debug: bytes of an allocated section by name (test/diagnostic use,
+    /// through VPUXLoader's Reader surface). Prefer the LIVE allocated
+    /// buffer (relocations applied); fall back to the raw file bytes for
+    /// sections without an allocated buffer.
     pub fn debug_section_bytes(&self, name: &str) -> Option<Vec<u8>> {
-        for loader in &self.loaders {
-            for sec in &loader.elf.sections {
-                if sec.name == name {
-                    return loader
-                        .section_bos
-                        .get(sec.index)
-                        .and_then(|b| b.as_ref())
-                        .map(|b| b.as_slice().to_vec());
+        let loaders = self.loaders.lock().unwrap();
+        for loader in loaders.iter() {
+            if let Some(dev_buffer) = loader.get_section_buffer_by_name(name) {
+                if !dev_buffer.cpu_addr().is_null() && dev_buffer.size() > 0 {
+                    return Some(unsafe {
+                        std::slice::from_raw_parts(dev_buffer.cpu_addr(), dev_buffer.size())
+                            .to_vec()
+                    });
                 }
+            }
+            if let Some(bytes) = loader.get_section_data_by_name(name) {
+                return Some(bytes);
             }
         }
         None
     }
 
-    /// GEM handles of every allocated section buffer plus the parsed
-    /// inference — the zeolite counterpart of the driver's
-    /// createInferenceExecuteCommand collecting BOs via findBuffer
-    /// (elf_parser.cpp:1075-1088).
-    pub fn allocated_bo_handles(&self) -> Vec<u32> {
-        let mut handles = Vec::new();
-        for loader in &self.loaders {
-            for bo in loader.section_bos.iter().flatten() {
-                handles.push(bo.handle);
-            }
-        }
-        if let Some(entries) = &self.entries {
-            handles.push(entries.handle);
-        }
-        if let Some(ParsedInference::Allocated(bo)) = &self.parsed_inference {
-            handles.push(bo.handle);
-        }
-        handles
-    }
-
     /// getInputBuffers (vpux_hpi.cpp:466-468).
-    pub fn get_input_buffers(&self) -> Vec<(u64, usize)> {
-        self.loaders[0].user_buffers(VPU_SHF_USERINPUT)
+    pub fn get_input_buffers(&self) -> Vec<DeviceBuffer> {
+        self.loaders.lock().unwrap()[0].get_input_buffers()
     }
 
     /// getOutputBuffers (vpux_hpi.cpp:470-472).
-    pub fn get_output_buffers(&self) -> Vec<(u64, usize)> {
-        self.loaders[0].user_buffers(VPU_SHF_USEROUTPUT)
+    pub fn get_output_buffers(&self) -> Vec<DeviceBuffer> {
+        self.loaders.lock().unwrap()[0].get_output_buffers()
     }
 
     /// getProfBuffers (vpux_hpi.cpp:474-476).
-    pub fn get_prof_buffers(&self) -> Vec<(u64, usize)> {
-        self.loaders[0].user_buffers(VPU_SHF_PROFOUTPUT)
+    pub fn get_prof_buffers(&self) -> Vec<DeviceBuffer> {
+        self.loaders.lock().unwrap()[0].get_prof_buffers()
     }
 
     /// getMetadata (vpux_hpi.cpp:478-480).
-    pub fn get_metadata(&self) -> &NetworkMetadata {
-        &self.metadata
+    pub fn get_metadata(&self) -> Arc<NetworkMetadata> {
+        self.metadata.clone()
     }
 
     /// getPlatformInfo (vpux_hpi.cpp:482-484).
-    pub fn get_platform_info(&self) -> &PlatformInfo {
-        &self.platform_info
+    pub fn get_platform_info(&self) -> PlatformInfo {
+        self.platform_info
     }
 
     /// applyInputOutput (vpux_hpi.cpp:486-493): apply same relocation for all
     /// the copies as at this point in time we don't know which one would be
     /// used.
     pub fn apply_input_output(
-        &mut self,
-        inputs: &[u64],
-        outputs: &[u64],
-        profiling: &[u64],
+        &self,
+        inputs: &[DeviceBuffer],
+        outputs: &[DeviceBuffer],
+        profiling: &[DeviceBuffer],
     ) -> Result<(), HpiError> {
-        for loader in &mut self.loaders {
-            loader.apply_jit_relocations(inputs, outputs, profiling)?;
+        let loaders = self.loaders.lock().unwrap();
+        for loader in loaders.iter() {
+            loader
+                .apply_jit_relocations(inputs, outputs, profiling)
+                .map_err(hpi_err_from_loader)?;
         }
         Ok(())
     }
 
     /// updateSharedScratchBuffers (vpux_hpi.cpp:495-498).
-    pub fn update_shared_scratch_buffers(&mut self, buffers: &[(u64, usize)]) {
-        self.loaders[0].update_shared_scratch_buffers(buffers);
+    pub fn update_shared_scratch_buffers(
+        &self,
+        buffers: &[DeviceBuffer],
+    ) -> Result<(), HpiError> {
+        let mut loaders = self.loaders.lock().unwrap();
+        for loader in loaders.iter_mut() {
+            loader
+                .update_shared_scratch_buffers(buffers)
+                .map_err(hpi_err_from_loader)?;
+        }
+        Ok(())
     }
 
     // --- load path (vpux_hpi.cpp:186-322) ---
 
     /// createParsedInference (vpux_hpi.cpp:186-210).
     fn create_parsed_inference(
-        &mut self,
+        &self,
         arch_specific_hpi: &ArchSpecificHpi,
         entries_vct: &[u64],
         refresh_perf_metrics: bool,
     ) -> Result<(), HpiError> {
-        if let Some(section_index) = self.loaders[0].get_hpi_section() {
+        let hpi_section = {
+            let loaders = self.loaders.lock().unwrap();
+            loaders[0]
+                .get_hpi_section()
+                .map_err(hpi_err_from_loader)?
+        };
+        if let Some(section_buffer) = hpi_section {
             // vpux_hpi.cpp:188-194
             let expected_size = arch_specific_hpi.get_parsed_inference_buffer_specs().size;
             // the allocated size should be at least the size of the
             // HostParsedInference struct.
-            let actual_size = self.loaders[0]
-                .section_bo(section_index)
-                .map(|b| b.size as u64)
-                .or_else(|| self.loaders[0].section_data_len(section_index).map(|l| l as u64))
-                .ok_or_else(|| section_err("VPU_SHT_HPI section missing"))?;
+            let actual_size = section_buffer.size() as u64;
             if actual_size < expected_size {
                 return Err(section_err("VPU_SHT_HPI section size is smaller than expected."));
             }
-            self.parsed_inference = Some(ParsedInference::Section { section_index });
+            *self.parsed_inference.lock().unwrap() = Some(ParsedInference::Section);
         } else {
             // vpux_hpi.cpp:196-209
             let specs = arch_specific_hpi.get_parsed_inference_buffer_specs();
-            // SHF_EXECINSTR in the specs -> WriteCombineFw (WC | MAPPABLE).
-            let mut bo = Bo::create(self.device, specs.size as usize, BoUsage::InputLow)
-                .map_err(|e| runtime_err(format!("HPI buffer allocation failed: {e}")))?;
+            // std::make_shared<elf::AllocatedDeviceBuffer>(bufferManager, specs)
+            // — SHF_EXECINSTR in the specs -> WriteCombineFw (WC | MAPPABLE).
+            let mut buffer =
+                ManagedBuffer::allocated_new(self.buffer_manager.as_ref(), specs)
+                    .map_err(hpi_err_from_loader)?;
 
             if refresh_perf_metrics {
-                self.perf_metrics = Self::read_perf_metrics_from(&self.loaders[0])?;
+                let loaders = self.loaders.lock().unwrap();
+                *self.perf_metrics.lock().unwrap() = Self::read_perf_metrics_from(&loaders[0])?;
             }
-            let (perf_metrics, perf_section_size) = match &self.perf_metrics {
-                Some(v) => (Some(v.as_slice()), v.len() as u64),
-                None => (None, 0),
+            let (perf_metrics, perf_section_size) = {
+                let pm = self.perf_metrics.lock().unwrap();
+                match pm.as_ref() {
+                    Some(v) => (Some(v.clone()), v.len() as u64),
+                    None => (None, 0),
+                }
             };
             arch_specific_hpi.set_host_parsed_inference(
-                bo.as_mut_slice(),
+                managed_bytes_mut(&mut buffer),
                 entries_vct,
                 &self.metadata.m_resource_requirements,
-                perf_metrics,
+                perf_metrics.as_deref(),
                 &self.mi_version,
                 perf_section_size,
             )?;
-            self.parsed_inference = Some(ParsedInference::Allocated(bo));
+            *self.parsed_inference.lock().unwrap() = Some(ParsedInference::Allocated(buffer));
         }
         Ok(())
     }
 
     /// load() (vpux_hpi.cpp:276-322).
-    pub fn load(&mut self) -> Result<(), HpiError> {
+    pub fn load(&self) -> Result<(), HpiError> {
         // vpux_hpi.cpp:277
         let arch_specific_hpi = get_arch_specific_hpi(self.platform_info.m_arch_kind)?;
 
@@ -2022,85 +1882,219 @@ impl<'a> HostParsedInference<'a> {
         let explicit_allocations_enabled = arch_specific_hpi.get_explicit_allocations_enabled();
 
         let mut entries_vct: Vec<u64> = Vec::new();
-        if self.platform_info.m_arch_kind == ArchKind::Npu3720
-            && (self.metadata.m_resource_requirements.nn_slice_count as u32)
-                < arch_specific_hpi.get_arch_tiles_count()
         {
-            // vpux_hpi.cpp:284-314 — the NPU3720 multi-entry branch, translated
-            // 1:1. It is only reachable for NPU3720 blobs, for which
-            // get_arch_specific_hpi currently takes the throw path (only the
-            // 4000 HPI is translated); kept for fidelity.
-            let tile_count = arch_specific_hpi.get_arch_tiles_count() as usize;
-            let entry_specs = arch_specific_hpi.get_entry_buffer_specs(tile_count);
-            self.entries = Some(
-                Bo::create(self.device, entry_specs.size as usize, BoUsage::BatchBuffer)
-                    .map_err(|e| runtime_err(format!("entries buffer allocation failed: {e}")))?,
-            );
+            let mut loaders = self.loaders.lock().unwrap();
+            if self.platform_info.m_arch_kind == ArchKind::Npu3720
+                && (self.metadata.m_resource_requirements.nn_slice_count as u32)
+                    < arch_specific_hpi.get_arch_tiles_count()
+            {
+                // vpux_hpi.cpp:284-314 — the NPU3720 multi-entry branch,
+                // translated 1:1. It is only reachable for NPU3720 blobs, for
+                // which get_arch_specific_hpi currently takes the throw path
+                // (only the 4000 HPI is translated); kept for fidelity.
+                let tile_count = arch_specific_hpi.get_arch_tiles_count() as usize;
+                let entry_specs = arch_specific_hpi.get_entry_buffer_specs(tile_count);
+                let entries = ManagedBuffer::allocated_new(
+                    self.buffer_manager.as_ref(),
+                    entry_specs,
+                )
+                .map_err(hpi_err_from_loader)?;
+                *self.entries.lock().unwrap() = Some(entries);
 
-            // entrySize = entries->getBufferSpecs().size / archTilesCount
-            let entry_size = entry_specs.size / tile_count as u64;
-            let entries_vpu_addr = self.entries.as_ref().unwrap().vpu_addr;
+                // entrySize = entries->getBufferSpecs().size / archTilesCount
+                let entry_size = entry_specs.size / tile_count as u64;
+                let entries_vpu_addr = self.entries.lock().unwrap().as_ref().unwrap().get_buffer().vpu_addr();
 
-            entries_vct.reserve(self.loaders.len());
-            for idx in 0..tile_count {
-                // vpux_hpi.cpp:296-305
-                let symbol_table = arch_specific_hpi.get_symbol_table(idx as u8);
-                if idx == 0 {
-                    // first loader is created.
-                    self.loaders[0].load(
-                        self.device,
-                        &symbol_table,
-                        sym_tab_override_mode,
-                        &symbol_section_types,
-                        explicit_allocations_enabled,
-                    )?;
-                } else {
-                    // create other loaders using the first one that has been
-                    // initialized. Pass the symbol table to override the
-                    // symbols from the previous loader. (The C++ copy-ctors
-                    // from loaders.front(); here the loader is re-created
-                    // from the blob and re-loaded with the new symbol table.)
-                    let mut loader = VpuxLoader::new(&self.blob)?;
-                    loader.load(
-                        self.device,
-                        &symbol_table,
-                        sym_tab_override_mode,
-                        &symbol_section_types,
-                        explicit_allocations_enabled,
-                    )?;
-                    self.loaders.push(loader);
-                }
+                entries_vct.reserve(loaders.len());
+                for idx in 0..tile_count {
+                    // vpux_hpi.cpp:296-305
+                    let symbol_table = arch_specific_hpi.get_symbol_table(idx as u8);
+                    if idx == 0 {
+                        // first loader is created.
+                        loaders[0].load(
+                            &symbol_table,
+                            sym_tab_override_mode,
+                            &symbol_section_types,
+                            explicit_allocations_enabled,
+                        ).map_err(hpi_err_from_loader)?;
+                    } else {
+                        // create other loaders using the first one that has
+                        // been initialized. Pass the symbol table to override
+                        // the symbols from the previous loader. (The C++
+                        // copy-ctors clone from loaders.front(); the Rust
+                        // port re-creates the loader from the same
+                        // AccessManager and re-loads it with the new symbol
+                        // table.)
+                        let mut loader = VpuxLoader::new(
+                            Box::new(self.access_manager.clone()),
+                            self.buffer_manager.clone(),
+                        )
+                        .map_err(hpi_err_from_loader)?;
+                        loader.load(
+                            &symbol_table,
+                            sym_tab_override_mode,
+                            &symbol_section_types,
+                            explicit_allocations_enabled,
+                        ).map_err(hpi_err_from_loader)?;
+                        loaders.push(loader);
+                    }
 
-                // vpux_hpi.cpp:306-314
-                let entry_bytes;
-                {
-                    let entry_device_buffer = self.loaders[idx].get_entry()?;
-                    if (entry_device_buffer.size as u64) < entry_size {
+                    // vpux_hpi.cpp:306-314
+                    let entry_device_buffer = loaders[idx].get_entry().map_err(hpi_err_from_loader)?;
+                    if (entry_device_buffer.size() as u64) < entry_size {
                         return Err(section_err("Entry section is smaller than VpuMappedInference"));
                     }
-                    entry_bytes = entry_device_buffer.as_slice()[..entry_size as usize].to_vec();
+                    let entry_bytes = unsafe {
+                        std::slice::from_raw_parts(
+                            entry_device_buffer.cpu_addr(),
+                            entry_size as usize,
+                        )
+                    }
+                    .to_vec();
+                    let entries_bo = self.entries.lock().unwrap();
+                    let entries_bo = entries_bo.as_ref().unwrap();
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            entry_bytes.as_ptr(),
+                            entries_bo.get_buffer().cpu_addr().add(idx * entry_size as usize),
+                            entry_size as usize,
+                        );
+                    }
+                    entries_vct.push(entries_vpu_addr + (idx as u64) * entry_size);
                 }
-                let entries_bo = self.entries.as_mut().unwrap();
-                let esz = entry_size as usize;
-                entries_bo.as_mut_slice()[idx * esz..(idx + 1) * esz].copy_from_slice(&entry_bytes);
-                entries_vct.push(entries_vpu_addr + (idx as u64) * entry_size);
+            } else {
+                // vpux_hpi.cpp:315-319
+                let symbol_table = arch_specific_hpi
+                    .get_symbol_table(self.metadata.m_resource_requirements.nn_slice_count as u8);
+                loaders[0].load(
+                    &symbol_table,
+                    sym_tab_override_mode,
+                    &symbol_section_types,
+                    explicit_allocations_enabled,
+                ).map_err(hpi_err_from_loader)?;
+                entries_vct.push(loaders[0].get_entry().map_err(hpi_err_from_loader)?.vpu_addr());
             }
-        } else {
-            // vpux_hpi.cpp:315-319
-            let symbol_table = arch_specific_hpi
-                .get_symbol_table(self.metadata.m_resource_requirements.nn_slice_count as u8);
-            self.loaders[0].load(
-                self.device,
-                &symbol_table,
-                sym_tab_override_mode,
-                &symbol_section_types,
-                explicit_allocations_enabled,
-            )?;
-            entries_vct.push(self.loaders[0].get_entry()?.vpu_addr);
         }
 
         // vpux_hpi.cpp:321
         self.create_parsed_inference(&arch_specific_hpi, &entries_vct, true)
+    }
+}
+
+/// HpiError <- LoaderError (the elf exceptions the loader throws).
+fn hpi_err_from_loader(e: LoaderError) -> HpiError {
+    HpiError::new(HpiErrorKind::RuntimeError, e.message)
+}
+
+/// The HostParsedInferenceFactory for ElfParser::getElfParser: wraps the
+/// translated ctor and converts HpiError into the driver's error kinds
+/// (elf_parser.cpp:401-428 catch chain).
+pub fn hpi_factory(
+    buffer: Arc<DriverBufferManager>,
+    access: &DriverAccessManager,
+    config: HpiConfigs,
+    dev_desc: &DeviceDescriptor,
+) -> Result<Arc<dyn HostParsedInferenceBoundary>, ElfParserError> {
+    let hpi = HostParsedInference::new(buffer, access, config, Some(dev_desc)).map_err(|e| {
+        let kind = match e.kind {
+            HpiErrorKind::CompatibilityError => ElfParserErrorKind::Compatibility,
+            _ => ElfParserErrorKind::Runtime,
+        };
+        ElfParserError::new(kind, e.message)
+    })?;
+    Ok(Arc::new(hpi))
+}
+
+/// elf_parser::HostParsedInference boundary impl: the vpux_hpi translation
+/// behind the ElfParser/Graph/VPUInferenceExecute machinery.
+impl HostParsedInferenceBoundary for HostParsedInference {
+    /// elf::HostParsedInference::load (vpux_hpi.cpp:276-322).
+    fn load(&self) -> Result<(), ElfParserError> {
+        HostParsedInference::load(self).map_err(|e| {
+            let kind = match e.kind {
+                HpiErrorKind::CompatibilityError => ElfParserErrorKind::Compatibility,
+                _ => ElfParserErrorKind::Runtime,
+            };
+            ElfParserError::new(kind, e.message)
+        })
+    }
+
+    fn get_metadata(&self) -> Option<Arc<NetworkMetadata>> {
+        Some(HostParsedInference::get_metadata(self))
+    }
+
+    fn get_parsed_inference(&self) -> DeviceBuffer {
+        HostParsedInference::get_parsed_inference(self).unwrap_or_default()
+    }
+
+    fn get_input_buffers(&self) -> Vec<DeviceBuffer> {
+        HostParsedInference::get_input_buffers(self)
+    }
+
+    fn get_output_buffers(&self) -> Vec<DeviceBuffer> {
+        HostParsedInference::get_output_buffers(self)
+    }
+
+    fn get_prof_buffers(&self) -> Vec<DeviceBuffer> {
+        HostParsedInference::get_prof_buffers(self)
+    }
+
+    fn get_allocated_buffers(&self) -> Vec<DeviceBuffer> {
+        HostParsedInference::get_allocated_buffers(self)
+    }
+
+    /// applyInputOutput (vpux_hpi.cpp:486-493).
+    fn apply_input_output(
+        &self,
+        inputs: Vec<DeviceBuffer>,
+        outputs: Vec<DeviceBuffer>,
+        profiling: Vec<DeviceBuffer>,
+    ) -> Result<(), ElfParserError> {
+        HostParsedInference::apply_input_output(self, &inputs, &outputs, &profiling).map_err(
+            |e| {
+                let kind = match e.kind {
+                    HpiErrorKind::CompatibilityError => ElfParserErrorKind::Compatibility,
+                    _ => ElfParserErrorKind::Runtime,
+                };
+                ElfParserError::new(kind, e.message)
+            },
+        )
+    }
+
+    fn update_shared_scratch_buffers(&self, buffers: Vec<DeviceBuffer>) -> Result<(), ElfParserError> {
+        HostParsedInference::update_shared_scratch_buffers(self, &buffers).map_err(|e| {
+            let kind = match e.kind {
+                HpiErrorKind::CompatibilityError => ElfParserErrorKind::Compatibility,
+                _ => ElfParserErrorKind::Runtime,
+            };
+            ElfParserError::new(kind, e.message)
+        })
+    }
+
+    /// HostParsedInference(const HostParsedInference&) copy constructor
+    /// (vpux_hpi.cpp:330-360): fresh loaders over the same
+    /// BufferManager/AccessManager, re-loaded with the same symbol tables.
+    /// Judgment call: the C++ clone-ctors copy the parsed sections from the
+    /// original loader tree; the Rust port re-runs the ctor + load over the
+    /// same blob (same sections, same relocations, fresh allocations).
+    fn copy_hpi(&self) -> Result<Arc<dyn HostParsedInferenceBoundary>, ElfParserError> {
+        let copy = HostParsedInference::new(
+            self.buffer_manager.clone(),
+            &self.access_manager,
+            self.hpi_configs,
+            self.device_descriptor.as_ref(),
+        )
+        .map_err(|e| ElfParserError::new(ElfParserErrorKind::Runtime, e.message))?;
+        copy.load().map_err(|e| {
+            ElfParserError::new(ElfParserErrorKind::Runtime, e.message)
+        })?;
+        Ok(Arc::new(copy))
+    }
+
+    /// zeolite diagnostic extension: section bytes through VPUXLoader's
+    /// Reader surface.
+    fn debug_section_bytes(&self, name: &str) -> Option<Vec<u8>> {
+        HostParsedInference::debug_section_bytes(self, name)
     }
 }
 
@@ -2113,6 +2107,43 @@ mod tests {
         build_one_dma_blob, OneDmaConfig, DTYPE_U8, NPU4000_NN_SLICE_COUNT,
         NPU4000_NN_SLICE_LENGTH,
     };
+
+    /// Host-side elf::BufferManager for the loader-path tests: carves
+    /// 64-aligned buffers out of an arena with fake VPU addresses.
+    struct FakeBm;
+
+    impl crate::vpux_loader::BufferManager for FakeBm {
+        fn allocate(
+            &self,
+            specs: &crate::vpux_loader::BufferSpecs,
+        ) -> Result<crate::vpux_loader::DeviceBuffer, crate::vpux_loader::LoaderError> {
+            static CURSOR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            static ARENA: std::sync::Mutex<Option<Vec<u8>>> = std::sync::Mutex::new(None);
+            let mut cursor = CURSOR.load(std::sync::atomic::Ordering::Relaxed);
+            cursor = (cursor + 63) & !63;
+            let size = specs.size as usize;
+            let base = cursor;
+            cursor += size.max(64);
+            CURSOR.store(cursor, std::sync::atomic::Ordering::Relaxed);
+            let mut arena = ARENA.lock().unwrap();
+            if arena.is_none() {
+                *arena = Some(vec![0u8; 1 << 22]);
+            }
+            let cpu = unsafe { arena.as_ref().unwrap().as_ptr().add(base) as *mut u8 };
+            Ok(crate::vpux_loader::DeviceBuffer::new(cpu, 0x1_0000_0000 + base as u64, size))
+        }
+        fn deallocate(&self, _dev: &mut crate::vpux_loader::DeviceBuffer) {}
+        fn lock(&self, _dev: &crate::vpux_loader::DeviceBuffer) {}
+        fn unlock(&self, _dev: &crate::vpux_loader::DeviceBuffer) {}
+        fn copy(
+            &self,
+            to: &mut crate::vpux_loader::DeviceBuffer,
+            from: &[u8],
+        ) -> Result<usize, crate::vpux_loader::LoaderError> {
+            unsafe { std::ptr::copy_nonoverlapping(from.as_ptr(), to.cpu_addr(), from.len()) };
+            Ok(from.len())
+        }
+    }
 
     fn tensor_bytes(t: &TensorRef) -> [u8; TENSOR_REF_SIZE] {
         unsafe { std::ptr::read_unaligned(t as *const TensorRef as *const [u8; TENSOR_REF_SIZE]) }
@@ -2392,7 +2423,7 @@ mod tests {
     #[test]
     fn constructor_gates_on_blob() {
         let blob = one_dma_blob();
-        let loader = VpuxLoader::new(&blob).unwrap();
+        let loader = VpuxLoader::from_blob(blob.clone(), std::sync::Arc::new(FakeBm)).unwrap();
 
         // ABI note check (vpux_hpi.cpp:234-236): the blob's GNU ABI tag note
         // is 1.4.0, the NPU4000 lib is 1.4.0.

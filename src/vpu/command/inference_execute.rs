@@ -1,17 +1,17 @@
 //! VPUInferenceExecute, translated 1:1 from
 //! vpu_driver/source/command/inference_execute.{hpp,cpp} (100 + 196 lines).
 //!
-//! TRAIT BOUNDARIES (Stage 4 wires the real implementations):
+//! TRAIT BOUNDARIES (wired in Stage 4):
 //! - `ElfParser` — the C++ holds shared_ptr<L0::ElfParser>
 //!   (inference_execute.hpp:38, 83) and calls applyInputOutputs
 //!   (elf_parser.hpp:118-127), getSharedScratchSize (:88),
-//!   updateSharedScratchBuffers (:114-117) and getBlobName (:128). The real
-//!   implementation lives in the Level-Zero layer (Stage 7) over the
-//!   translated elf_parser.rs machinery.
+//!   updateSharedScratchBuffers (:114-117) and getBlobName (:128);
+//!   implemented by crate::elf_parser::ElfParser.
 //! - `GraphProfilingQuery` — L0::GraphProfilingQuery (inference_execute.hpp:29,
-//!   46, 89) is an opaque pointer here; Stage 4+ supplies the type.
-//! - `elf::HostParsedInference` — reused from the existing translated
-//!   boundary trait crate::elf_parser::HostParsedInference (Arc<dyn _>).
+//!   46, 89); the graph.hpp shape (bo, queryPtr, size).
+//! - `elf::HostParsedInference` — reused from the translated boundary trait
+//!   crate::elf_parser::HostParsedInference (Arc<dyn _>), implemented by
+//!   crate::vpux_hpi::HostParsedInference.
 
 #![allow(dead_code)]
 
@@ -44,8 +44,10 @@ pub trait ElfParser {
         user_bos: &mut Vec<Arc<VpuBufferObject>>,
     ) -> bool;
 
-    /// elf_parser.hpp:88 getSharedScratchSize.
-    fn get_shared_scratch_size(&self) -> &HashMap<BoType, usize>;
+    /// elf_parser.hpp:88 getSharedScratchSize. The C++ returns a const
+    /// reference to the parser's map; the Rust port returns an owned copy
+    /// (the driver-side map lives behind a mutex).
+    fn get_shared_scratch_size(&self) -> HashMap<BoType, usize>;
 
     /// elf_parser.hpp:114-117 updateSharedScratchBuffers.
     fn update_shared_scratch_buffers(
@@ -58,9 +60,29 @@ pub trait ElfParser {
     fn get_blob_name(&self) -> &str;
 }
 
-/// L0::GraphProfilingQuery boundary — opaque until the L0 layer lands.
+/// L0::GraphProfilingQuery (graph.hpp) — the query buffer the L0 layer
+/// allocates for profiling-enabled graphs; applyInputOutputs reads its BO,
+/// query pointer and size (elf_parser.cpp:1015-1031).
+#[derive(Clone)]
 pub struct GraphProfilingQuery {
-    _private: (),
+    pub bo: Option<Arc<VpuBufferObject>>,
+    pub query_ptr: usize,
+    pub size: u64,
+}
+
+impl GraphProfilingQuery {
+    /// graph.hpp getBo.
+    pub fn get_bo(&self) -> Option<Arc<VpuBufferObject>> {
+        self.bo.clone()
+    }
+    /// graph.hpp getQueryPtr.
+    pub fn get_query_ptr(&self) -> usize {
+        self.query_ptr
+    }
+    /// graph.hpp getSize.
+    pub fn get_size(&self) -> u64 {
+        self.size
+    }
 }
 
 pub struct VpuInferenceExecute {
@@ -257,7 +279,7 @@ impl VpuInferenceExecute {
     }
 
     /// inference_execute.cpp:172-175 getSharedScratchSize.
-    pub fn get_shared_scratch_size(&self) -> &HashMap<BoType, usize> {
+    pub fn get_shared_scratch_size(&self) -> HashMap<BoType, usize> {
         self.parser.get_shared_scratch_size()
     }
 

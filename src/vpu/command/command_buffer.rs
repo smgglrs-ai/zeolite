@@ -325,8 +325,8 @@ impl VpuCommandBuffer {
             if let Some(inference) = cmd.as_any().downcast_ref::<VpuInferenceExecute>() {
                 for (ty, size) in inference.get_shared_scratch_size() {
                     let mut scratch = self.inference_scratch_size.borrow_mut();
-                    let e = scratch.entry(*ty).or_insert(0);
-                    *e = (*e).max(*size);
+                    let e = scratch.entry(ty).or_insert(0);
+                    *e = (*e).max(size);
                 }
             }
         }

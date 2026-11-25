@@ -19,12 +19,13 @@ mod device;
 mod elf;
 mod elf_parser;
 mod fw;
-mod loader;
 mod uapi;
 mod vpu;
 mod vpux_hpi;
 mod vpux_loader;
 mod workload;
+
+use std::sync::Arc;
 
 use bo::{Bo, BoUsage};
 use cmd::CmdBuffer;
@@ -41,29 +42,10 @@ fn main() {
     let mode = args.get(1).map(|s| s.as_str()).unwrap_or("all");
     match mode {
         "info" => {
-            let dev = Device::open(0).expect("failed to open intel_vpu device");
-            dump_device_info(&dev);
-        }
-        "info2" => {
-            // Stage-1 gate: the same device dump through the 1:1 translated
-            // vpu_driver leaf layer (factory + VPUDevice::init +
-            // initializeCaps + fresh VPUDriverApi param reads, exactly the
-            // C++ per-call pattern in vpu_device.cpp).
-            use std::sync::Arc;
-            let osi: Arc<dyn vpu::os_interface::OsInterface> = Arc::new(vpu::os_interface::OsInterfaceImp);
-            let mut devices = vpu::device_factory::DeviceFactory::create_devices(osi.clone());
-            if devices.is_empty() {
-                eprintln!("info2: no VPU device found");
-                std::process::exit(1);
-            }
-            let dev = &mut devices[0];
-            println!(
-                "  device node    {} (platform {}, arch {:?})",
-                "/dev/accel/accel0",
-                dev.get_hw_info().platform_name,
-                dev.get_hw_info().npu_arch
-            );
-            dump_device_info_vpu(dev);
+            // The 1:1 translated vpu_driver leaf layer (factory +
+            // VPUDevice::init + initializeCaps + fresh VPUDriverApi param
+            // reads, exactly the C++ per-call pattern in vpu_device.cpp).
+            dump_vpu_device_info();
         }
         "copy" => {
             let dev = Device::open(0).expect("failed to open intel_vpu device");
@@ -141,8 +123,8 @@ fn main() {
                 .cloned()
                 .unwrap_or_else(|| "one-dma.blob".into());
             let blob = std::fs::read(&path).expect("read blob");
-            let dev = Device::open(0).expect("failed to open intel_vpu device");
-            let ok = run_blob(&dev, &blob);
+            let ctx = open_vpu_context("exec");
+            let ok = run_blob(&ctx, &blob);
             println!("run-blob: {}", ok_str(ok));
             if !ok {
                 std::process::exit(1);
@@ -154,37 +136,45 @@ fn main() {
                 .cloned()
                 .unwrap_or_else(|| "one-dma.blob".into());
             let blob = std::fs::read(&path).expect("read blob");
-            let dev = Device::open(0).expect("failed to open intel_vpu device");
+            let ctx = open_vpu_context("run");
 
-            // Gate check with the 1:1 translated HostParsedInference ctor.
-            let device_id = dev.get_param(DRM_IVPU_PARAM_DEVICE_ID, 0).unwrap_or(0) as u32;
-            let revision = dev.get_param(DRM_IVPU_PARAM_DEVICE_REVISION, 0).unwrap_or(0) as u16;
-            let tile_config = dev.get_param(DRM_IVPU_PARAM_TILE_CONFIG, 0).unwrap_or(0);
-            // vpu_device.cpp:48-49: the KMD param is a fuse-off mask — invert
-            // and mask with the 40xx tile fuse mask (vpu_hw_40xx.cpp: 0x3F).
-            let hw_tiles = (!tile_config & 0x3f).count_ones();
+            // Gate check with the 1:1 translated HostParsedInference ctor,
+            // driven through the driver's DriverBufferManager /
+            // DriverAccessManager over the real VPUDeviceContext — the exact
+            // C++ wiring of ElfParser::getElfParser (elf_parser.cpp:520-533).
+            let blob_container = Arc::new(elf_parser::BlobContainer::new_borrowed(blob.clone()));
+            let buffer_manager = Arc::new(elf_parser::DriverBufferManager::new(ctx.clone()));
+            let access_manager =
+                elf_parser::DriverAccessManager::new(blob_container, buffer_manager.clone());
+            let caps = ctx.get_device_capabilities();
             let dd = vpux_hpi::DeviceDescriptor {
                 size: std::mem::size_of::<vpux_hpi::DeviceDescriptor>() as u64,
-                device_id,
-                revision,
-                tile_count: hw_tiles,
+                device_id: caps.device_id,
+                revision: caps.device_revision,
+                // initializeCaps inverted the KMD fuse-off mask already.
+                tile_count: caps.tile_config.count_ones(),
             };
             let configs = vpux_hpi::HpiConfigs {
                 // Driver's compiled-in fw MI version (vpu_nnrt_api_ver.h 11.15.2).
                 nn_version: vpux_hpi::Version::new(11, 15, 2),
-                arch_kind: vpux_hpi::arch_from_device_id(device_id),
+                arch_kind: vpux_hpi::arch_from_device_id(caps.device_id),
             };
             println!(
-                "translated gates: device_id 0x{device_id:x} arch {:?} tiles {} (cfg 0x{tile_config:x})",
-                configs.arch_kind, dd.tile_count
+                "translated gates: device_id 0x{:x} arch {:?} tiles {}",
+                caps.device_id, configs.arch_kind, dd.tile_count
             );
-            match vpux_hpi::HostParsedInference::new(&dev, &blob, configs, Some(&dd)) {
-                Ok(mut hpi) => {
+            match vpux_hpi::HostParsedInference::new(
+                buffer_manager,
+                &access_manager,
+                configs,
+                Some(&dd),
+            ) {
+                Ok(hpi) => {
                     println!("translated gates: ctor PASS");
                     match hpi.load() {
                         Ok(()) => println!(
-                            "translated load: PASS, parsed inference at {:?}, {} allocated buffers",
-                            hpi.get_parsed_inference().ok(),
+                            "translated load: PASS, parsed inference at 0x{:x}, {} allocated buffers",
+                            hpi.get_parsed_inference().unwrap().vpu_addr(),
                             hpi.get_allocated_buffers().len()
                         ),
                         Err(e) => println!("translated load: FAIL {e}"),
@@ -193,11 +183,7 @@ fn main() {
                 Err(e) => println!("translated gates: ctor FAIL {e}"),
             }
 
-            // Full 1:1 VPUXLoader with a device-backed BufferManager — the
-            // exact section-dispatch/relocation path the real driver runs.
-            full_loader_check(&dev, &blob);
-
-            let ok = run_blob(&dev, &blob);
+            let ok = run_blob(&ctx, &blob);
             println!("run-blob: {}", ok_str(ok));
             if !ok {
                 std::process::exit(1);
@@ -209,7 +195,7 @@ fn main() {
                 "opened /dev/accel/accel{} (driver {}, version {}.{})",
                 dev.minor, dev.driver_name, dev.driver_version.0, dev.driver_version.1
             );
-            dump_device_info(&dev);
+            dump_vpu_device_info();
 
             let fence_ok = legacy_copy_and_fence(&dev);
             println!("legacy submit (DRM_IOCTL_IVPU_SUBMIT): {}", ok_str(fence_ok));
@@ -223,7 +209,8 @@ fn main() {
                 input_name: "input",
                 output_name: "output",
             });
-            let blob_ok = run_blob(&dev, &blob);
+            let ctx = open_vpu_context("spike");
+            let blob_ok = run_blob(&ctx, &blob);
             println!("own-emitted blob (INFERENCE_EXECUTE): {}", ok_str(blob_ok));
 
             if fence_ok && cmdq_ok && blob_ok {
@@ -246,6 +233,26 @@ fn ok_str(ok: bool) -> &'static str {
 /// Stage-1 vpu_driver translation (VPUDevice::initializeCaps results plus
 /// fresh VPUDriverApi param reads, mirroring vpu_device.cpp:31-78 and the
 /// per-call openDriverApi pattern).
+/// `info` / default-mode device dump: enumerate through the translated
+/// device factory and print the VPUDevice::initializeCaps results plus fresh
+/// VPUDriverApi param reads (vpu_device.cpp:31-78).
+fn dump_vpu_device_info() {
+    let osi: Arc<dyn vpu::os_interface::OsInterface> = Arc::new(vpu::os_interface::OsInterfaceImp);
+    let mut devices = vpu::device_factory::DeviceFactory::create_devices(osi.clone());
+    if devices.is_empty() {
+        eprintln!("no VPU device found");
+        std::process::exit(1);
+    }
+    let dev = &mut devices[0];
+    println!(
+        "  device node    {} (platform {}, arch {:?})",
+        "/dev/accel/accel0",
+        dev.get_hw_info().platform_name,
+        dev.get_hw_info().npu_arch
+    );
+    dump_device_info_vpu(dev);
+}
+
 fn dump_device_info_vpu(dev: &vpu::device::VpuDevice) {
     use std::sync::Arc;
     let hw = dev.get_hw_info();
@@ -294,45 +301,6 @@ fn dump_device_info_vpu(dev: &vpu::device::VpuDevice) {
         "  fw versions    jsm={} jsm_cmd={} mapped_inference={}",
         dev.jsm_api_version, dev.jsm_cmd_api_version, dev.mapped_inference_version
     );
-}
-
-fn dump_device_info(dev: &Device) {
-    let device_id = dev.get_param(DRM_IVPU_PARAM_DEVICE_ID, 0).unwrap_or(0);
-    let tile_config = dev.get_param(DRM_IVPU_PARAM_TILE_CONFIG, 0).unwrap_or(0);
-    let caps = dev.get_param(DRM_IVPU_PARAM_CAPABILITIES, 0).unwrap_or(0);
-
-    println!(
-        "  device_id      0x{device_id:04x} ({})",
-        if device_id == 0x643e { "Lunar Lake NPU 4000" } else { "unknown" }
-    );
-    println!(
-        "  revision       {}",
-        dev.get_param(DRM_IVPU_PARAM_DEVICE_REVISION, 0).unwrap_or(0)
-    );
-    println!(
-        "  core clock     {} MHz",
-        dev.get_param(DRM_IVPU_PARAM_CORE_CLOCK_RATE, 0).unwrap_or(0) / 1_000_000
-    );
-    println!(
-        "  context id     {} / {} contexts",
-        dev.get_param(DRM_IVPU_PARAM_CONTEXT_ID, 0).unwrap_or(0),
-        dev.get_param(DRM_IVPU_PARAM_NUM_CONTEXTS, 0).unwrap_or(0)
-    );
-    println!(
-        "  tile config    raw 0x{tile_config:x} -> {hw_tiles} tiles enabled (fuse-off mask inverted, vpu_device.cpp:48)",
-        hw_tiles = (!tile_config & 0x3f).count_ones()
-    );
-    println!("  sku            {}", dev.get_param(DRM_IVPU_PARAM_SKU, 0).unwrap_or(0));
-    println!("  capabilities   0x{caps:x} (MANAGE_CMDQ={})", dev.has_managed_cmdq());
-    println!(
-        "  preempt buf    {} bytes",
-        dev.get_param(DRM_IVPU_PARAM_PREEMPT_BUFFER_SIZE, 0).unwrap_or(0)
-    );
-    for idx in 0..4 {
-        if let Ok(v) = dev.fw_api_version(idx) {
-            println!("  fw api[{idx}]       {}.{}", v.major, v.minor);
-        }
-    }
 }
 
 /// test_copy.cpp CopySystem2Local2System / Pattern(VPU_CMD_COPY) + fence:
@@ -529,151 +497,110 @@ fn loader_note_version(data: &[u8]) -> Option<(u32, u32, u32)> {
     ))
 }
 
-/// Full 1:1 VPUXLoader diagnostic with a device-backed BufferManager —
-/// the exact section-dispatch/relocation path the real driver runs.
-fn full_loader_check(dev: &Device, blob: &[u8]) {
-    let bm = DevBufferManager::new(dev);
-    let mut loader = match vpux_loader::VpuxLoader::from_blob(blob.to_vec(), &bm) {
-        Ok(l) => l,
-        Err(e) => {
-            println!("full 1:1 loader: ctor FAIL {e}");
-            return;
-        }
-    };
-    let arch_hpi = vpux_hpi::HostParsedInference4000::new(vpux_hpi::ArchKind::Npu4000);
-    let symtab = arch_hpi.get_symbol_table(0);
-    let section_types = arch_hpi.get_symbol_section_types();
-    match loader.load(&symtab, true, &section_types, true) {
-        Ok(()) => {
-            let entry = loader.get_entry().ok();
-            println!(
-                "full 1:1 loader: PASS, entry {:?}, {} in / {} out descriptors",
-                entry.map(|e| (e.vpu_addr(), e.size())),
-                loader.get_input_buffers().len(),
-                loader.get_output_buffers().len()
-            );
-        }
-        Err(e) => println!("full 1:1 loader: FAIL {e}"),
-    }
-}
+/// Phase B+C gate: emit a one-DMA blob and execute it through the FULL
+/// translated driver path, in the C++ order:
+///   Graph::initialize (blob container, checkMagic, getElfParser, parse;
+///   graph.cpp:803-858) -> parserInitialize / HPI load (elf_parser.cpp:1134+
+///   -> vpux_hpi.cpp:276-322 -> vpux_loader) -> createInferenceExecuteCommand
+///   (elf_parser.cpp:1052-1104: acquire HPI, collect section BOs via
+///   findBuffer, applyInputOutputs with the user buffers found via
+///   findBufferObject) -> VPUInferenceExecute (inference_execute.cpp:68-103)
+///   -> VPUJob -> VPUDeviceQueueManaged::submit (cmdqueue.cpp:290-333) ->
+///   synchronize -> teardown.
+/// The user IO buffers are allocated through the context as CachedDma
+/// (zeMemAllocShared's CACHED | MAPPABLE | DMA_MEM, ze_memory.cpp:30-41)
+/// BEFORE the graph sections load (the real driver's flow: allocShared
+/// happens at L0 graph-argument setup, before zeGraphInitialize loads the
+/// sections) so they land at the bottom of the DMA window like the traced
+/// run. The DMA engine can only access the separate DMA memory range; non-
+/// DMA_MEM buffers fault the job.
+fn run_blob(ctx: &Arc<vpu::device_context::VpuDeviceContext>, blob: &[u8]) -> bool {
+    use std::os::raw::c_void;
 
-/// Device-backed elf::BufferManager for the full translated VPUXLoader —
-/// the counterpart of the driver's DriverBufferManager (elf_parser.cpp:68+),
-/// keyed by vpu_addr so DeviceBuffer values can map back to live Bos.
-struct DevBufferManager<'d> {
-    dev: &'d Device,
-    bos: std::cell::RefCell<std::collections::BTreeMap<u64, Bo>>,
-}
+    use vpu::command::inference_execute::VpuInferenceExecute;
+    use vpu::command::job::VpuJob;
+    use vpu::command_queue::{self, Priority};
 
-impl<'d> DevBufferManager<'d> {
-    fn new(dev: &'d Device) -> DevBufferManager<'d> {
-        DevBufferManager {
-            dev,
-            bos: std::cell::RefCell::new(std::collections::BTreeMap::new()),
-        }
-    }
-}
-
-impl vpux_loader::BufferManager for DevBufferManager<'_> {
-    fn allocate(
-        &self,
-        specs: &vpux_loader::BufferSpecs,
-    ) -> Result<vpux_loader::DeviceBuffer, vpux_loader::LoaderError> {
-        // getBufferType (elf_parser.cpp:73-84).
-        let usage = if specs.proc_flags & crate::elf::SHF_EXECINSTR != 0 {
-            BoUsage::InputLow // WriteCombineFw
-        } else if specs.proc_flags & crate::elf::VPU_SHF_PROC_SHAVE != 0 {
-            BoUsage::InputHigh // WriteCombineShave
-        } else {
-            BoUsage::InputDma // WriteCombineDma
-        };
-        let size = specs.size.max(1) as usize;
-        let mut bo = Bo::create(self.dev, size, usage).map_err(|e| vpux_loader::LoaderError {
-            kind: vpux_loader::ErrorKind::Alloc,
-            message: e.to_string(),
-        })?;
-        let db = vpux_loader::DeviceBuffer::new(
-            bo.as_mut_slice().as_mut_ptr(),
-            bo.vpu_addr,
-            bo.size,
-        );
-        self.bos.borrow_mut().insert(bo.vpu_addr, bo);
-        Ok(db)
-    }
-
-    fn deallocate(&self, dev_address: &mut vpux_loader::DeviceBuffer) {
-        self.bos.borrow_mut().remove(&dev_address.vpu_addr());
-    }
-
-    fn lock(&self, _dev_address: &vpux_loader::DeviceBuffer) {}
-    fn unlock(&self, _dev_address: &vpux_loader::DeviceBuffer) {}
-
-    fn copy(
-        &self,
-        to: &mut vpux_loader::DeviceBuffer,
-        from: &[u8],
-    ) -> Result<usize, vpux_loader::LoaderError> {
-        let n = from.len().min(to.size());
-        unsafe {
-            std::ptr::copy_nonoverlapping(from.as_ptr(), to.cpu_addr(), n);
-        }
-        Ok(n)
-    }
-}
-
-/// Phase B+C gate: emit a one-DMA blob, load it with the 1:1 translated
-/// HostParsedInference stack, execute it via VPU_CMD_INFERENCE_EXECUTE, and
-/// verify the NPU copied the input pattern to the output buffer.
-fn run_blob(dev: &Device, blob: &[u8]) -> bool {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let device_id = dev.get_param(DRM_IVPU_PARAM_DEVICE_ID, 0).unwrap_or(0) as u32;
-        let tile_config = dev.get_param(DRM_IVPU_PARAM_TILE_CONFIG, 0).unwrap_or(0);
-        let dd = vpux_hpi::DeviceDescriptor {
-            size: std::mem::size_of::<vpux_hpi::DeviceDescriptor>() as u64,
-            device_id,
-            revision: dev.get_param(DRM_IVPU_PARAM_DEVICE_REVISION, 0).unwrap_or(0) as u16,
-            tile_count: (!tile_config & 0x3f).count_ones(),
-        };
-        let configs = vpux_hpi::HpiConfigs {
-            nn_version: vpux_hpi::Version::new(11, 15, 2),
-            arch_kind: vpux_hpi::arch_from_device_id(device_id),
-        };
-        // User IO buffers must be CachedDma (CACHED | MAPPABLE | DMA_MEM) —
-        // zeMemAllocShared's default (ze_memory.cpp:30-41). The DMA engine
-        // can only access the separate DMA memory range
-        // (DRM_IVPU_CAP_DMA_MEMORY_RANGE); non-DMA_MEM buffers fault the job.
-        // Allocated BEFORE the graph sections (the real driver's flow: the
-        // sections load lazily at graph initialize, after allocShared) so
-        // they land at the bottom of the DMA window like the traced run.
-        let mut input = Bo::create(dev, COPY_SIZE, BoUsage::InputOutputDma).unwrap();
-        let mut output = Bo::create(dev, COPY_SIZE, BoUsage::InputOutputDma).unwrap();
+        // User IO buffers first (the DMA_MEM lesson, see the doc comment).
+        let input_ptr = ctx.create_mem_alloc(
+            COPY_SIZE,
+            vpu::buffer_object::BoType::CACHED_DMA,
+            vpu::buffer_object::Location::Internal,
+        );
+        let output_ptr = ctx.create_mem_alloc(
+            COPY_SIZE,
+            vpu::buffer_object::BoType::CACHED_DMA,
+            vpu::buffer_object::Location::Internal,
+        );
+        assert!(!input_ptr.is_null() && !output_ptr.is_null(), "user buffer alloc failed");
+        unsafe {
+            std::ptr::write_bytes(input_ptr as *mut u8, PATTERN ^ 0x5a, COPY_SIZE);
+            std::ptr::write_bytes(output_ptr as *mut u8, 0, COPY_SIZE);
+        }
 
-        let mut hpi = vpux_hpi::HostParsedInference::new(dev, blob, configs, Some(&dd))
-            .expect("translated ctor gates failed");
-        hpi.load().expect("translated load failed");
-        let (hpi_addr, _hpi_alloc_size) = hpi.get_parsed_inference().expect("no parsed inference");
-        // VPUInferenceExecute ctor: width = the HPI's requested size
-        // (alignUp(sizeof(VpuHostParsedInference)=384, 64)), NOT the
-        // page-rounded BO size (inference_execute.cpp:44).
-        let hpi_width = 384u32;
-        println!("  blob: loaded via translated stack, HPI at 0x{hpi_addr:x}");
+        // Graph::initialize (graph.cpp:803-858).
+        let mut graph = elf_parser::Graph::new(
+            ctx.clone(),
+            elf_parser::GraphDesc {
+                format: elf_parser::ZeGraphFormat::Native,
+                flags: 0,
+                input: blob.to_vec(),
+            },
+        );
+        let factory: elf_parser::HostParsedInferenceFactory = vpux_hpi::hpi_factory;
+        let mut log = String::new();
+        graph
+            .initialize(&mut log, &factory)
+            .expect("graph initialize failed");
 
-        input.as_mut_slice()[..COPY_SIZE].fill(PATTERN ^ 0x5a);
-        output.as_mut_slice()[..COPY_SIZE].fill(0);
+        // zeGraphSetArgumentProperties: store the user pointers.
+        let arg_ptrs: Vec<usize> = graph
+            .argument_properties()
+            .iter()
+            .map(|prop| {
+                if prop.type_ == elf_parser::ZeGraphArgumentType::Input {
+                    input_ptr as usize
+                } else {
+                    output_ptr as usize
+                }
+            })
+            .collect();
+        for (i, ptr) in arg_ptrs.iter().enumerate() {
+            graph.set_argument_property(i as u32, *ptr);
+        }
 
-        // applyInputOutputs -> applyJitRelocations (vpux_hpi.cpp:486-493).
-        hpi.apply_input_output(&[input.vpu_addr], &[output.vpu_addr], &[])
-            .expect("apply_input_output failed");
+        // parserInitialize (graph.cpp:860-862 -> ElfParser::initialize ->
+        // HostParsedInferenceManager::load -> HPI load -> VPUXLoader::load:
+        // the sections land in NPU memory here, AFTER the user buffers).
+        graph.parser_initialize().expect("parser initialize failed");
 
-        // Debug: the patched DMA task and mapped inference.
+        // createInferenceExecuteCommand (elf_parser.cpp:1052-1104) +
+        // VPUInferenceExecute::create (inference_execute.cpp:68-103): acquire
+        // the HPI, collect the section BOs, applyInputOutputs (JIT
+        // relocations patched with the user buffers' VPU addresses).
+        let cmd: Arc<VpuInferenceExecute> = graph
+            .allocate_graph_execute_command(None)
+            .expect("createInferenceExecuteCommand failed");
+
+        // Debug prints: the patched DMA task and mapped inference, through
+        // the HPI's VPUXLoader Reader surface.
+        let hpi = graph.parser().unwrap().hpi_head();
+        let input_vpu = ctx
+            .find_buffer_object(input_ptr)
+            .expect("input BO")
+            .get_vpu_addr_of(input_ptr);
+        let output_vpu = ctx
+            .find_buffer_object(output_ptr)
+            .expect("output BO")
+            .get_vpu_addr_of(output_ptr);
         if let Some(dma) = hpi.debug_section_bytes(".text.dmaTasks") {
             let src = u64::from_le_bytes(dma[40..48].try_into().unwrap());
             let dst = u64::from_le_bytes(dma[48..56].try_into().unwrap());
             let cfg = u64::from_le_bytes(dma[16..24].try_into().unwrap());
             let width = u32::from_le_bytes(dma[24..28].try_into().unwrap());
             println!(
-                "  dma task: cfg 0x{cfg:016x} width {width} src 0x{src:x} dst 0x{dst:x} (input 0x{:x} output 0x{:x})",
-                input.vpu_addr, output.vpu_addr
+                "  dma task: cfg 0x{cfg:016x} width {width} src 0x{src:x} dst 0x{dst:x} (input 0x{input_vpu:x} output 0x{output_vpu:x})"
             );
         }
         if let Some(mi) = hpi.debug_section_bytes(".text.mappedInference") {
@@ -699,63 +626,79 @@ fn run_blob(dev: &Device, blob: &[u8]) -> bool {
             println!("  work item[0]: desc 0x{desc:x} type {} unit {} sub {}", wi[8], wi[9], wi[10]);
         }
 
-        let cmdq_id = if dev.has_managed_cmdq() {
-            dev.create_cmdq(DRM_IVPU_JOB_PRIORITY_DEFAULT, 0).ok()
-        } else {
-            None
-        };
-        // The real driver submits with a REAL preemption buffer BO
-        // (drm_ivpu_cmdq_submit preempt_buffer_index = 10 in the traced
-        // run); wire the same here (BoUsage::PreemptLow = WC, untracked).
-        let preempt_size = dev
-            .get_param(DRM_IVPU_PARAM_PREEMPT_BUFFER_SIZE, 0)
-            .unwrap_or(0) as usize;
-        let preempt = if preempt_size > 0 {
-            Some(Bo::create(dev, preempt_size, BoUsage::PreemptLow).unwrap())
-        } else {
-            None
-        };
-        let mut cb = CmdBuffer::create(dev, 4096).unwrap();
-        if let Some(p) = &preempt {
-            cb.set_preempt_buffer(p);
-        }
+        // VPUJob + VPUDeviceQueueManaged (the L0 commandqueueExecuteCommandLists
+        // flow, cmdqueue.cpp:290-333).
+        let mut job = VpuJob::new(ctx.clone());
+        assert!(job.append_command(cmd));
+        assert!(job.close_commands());
 
-        let inference_id = dev
-            .try_get_param(DRM_IVPU_PARAM_UNIQUE_INFERENCE_ID, 0)
-            .unwrap_or(1);
-        cb.add_inference_execute_cmd(inference_id, hpi_addr, hpi_width);
-        for handle in hpi.allocated_bo_handles() {
-            cb.add_handle(handle);
+        let mut queue = command_queue::create(
+            ctx.as_ref(),
+            Priority::Normal,
+            command_queue::mode_flags::DEFAULT,
+        )
+        .expect("VPUDeviceQueue::create failed");
+        let queue_is_managed = ctx.get_device_capabilities().cmd_queue_creation_capability;
+
+        let preemption_buffer = if ctx.is_preemption_buffer_supported() {
+            ctx.preemption_cache_acquire()
+        } else {
+            None
+        };
+        assert!(job.update_on_submit());
+        if let Some(preempt) = &preemption_buffer {
+            job.add_preemption_buffer(preempt);
         }
-        cb.add_handle(input.handle);
-        cb.add_handle(output.handle);
 
         let t0 = std::time::Instant::now();
-        match cmdq_id {
-            Some(id) => cb.cmdq_submit(dev, id),
-            None => cb.submit(dev, DRM_IVPU_ENGINE_COMPUTE, DRM_IVPU_JOB_PRIORITY_DEFAULT),
+        if !queue.submit(&mut job) {
+            eprintln!("run-blob: queue submit failed");
+            return false;
         }
-        .expect("inference execute failed");
+
+        // Synchronize FIRST — queue teardown with an in-flight job makes the
+        // KMD abort it (the destroy-before-wait lesson; the C++ destroys
+        // queues only at L0 context teardown, cmdqueue.cpp:75).
+        let deadline = monotonic_ns() + (TIMEOUT_MS as i64) * 1_000_000;
+        assert!(job.wait_for_completion(deadline), "waitForCompletion failed");
         let dt = t0.elapsed();
-        // BO_WAIT FIRST — destroying the command queue with an in-flight job
-        // makes the KMD abort it (the real driver destroys queues only at
-        // teardown; our ioctl trace showed SUBMIT -> DESTROY -> WAIT).
-        let status = cb.wait(dev, 60_000).expect("BO_WAIT failed");
-        if let Some(id) = cmdq_id {
-            dev.destroy_cmdq(id).ok();
-        }
-        let copied = input.as_slice()[..COPY_SIZE] == output.as_slice()[..COPY_SIZE];
+        assert!(job.is_success(), "run-blob: job status {}", job.get_status());
+
+        let copied = unsafe {
+            std::slice::from_raw_parts(input_ptr as *const u8, COPY_SIZE)
+                == std::slice::from_raw_parts(output_ptr as *const u8, COPY_SIZE)
+        };
         println!(
-            "  inference: {COPY_SIZE} B DMA via own blob, {dt:?} end-to-end, status {status}, copied={copied}"
+            "  inference: {COPY_SIZE} B DMA via Graph->ElfParser->HPI->VPUXLoader->VPUInferenceExecute->{} queue, {dt:?} end-to-end, copied={copied}",
+            if queue_is_managed { "managed" } else { "legacy" }
         );
-        assert_eq!(status, DRM_IVPU_JOB_STATUS_SUCCESS, "job status {status}");
         assert!(copied, "blob copy mismatch");
+
+        // Teardown: free the user buffers through the context (freeMemAlloc).
+        assert!(ctx.free_mem_alloc_by_ptr(input_ptr as *mut c_void));
+        assert!(ctx.free_mem_alloc_by_ptr(output_ptr as *mut c_void));
         true
     }));
     match result {
         Ok(true) => true,
         Ok(false) | Err(_) => false,
     }
+}
+
+/// The translated VPU::VPUDeviceContext over /dev/accel (Stage 3): device
+/// factory enumeration + VPUDriverApi + the tracked/untracked registries.
+fn open_vpu_context(who: &str) -> Arc<vpu::device_context::VpuDeviceContext> {
+    let osi: Arc<dyn vpu::os_interface::OsInterface> = Arc::new(vpu::os_interface::OsInterfaceImp);
+    let devices = vpu::device_factory::DeviceFactory::create_devices(osi.clone());
+    if devices.is_empty() {
+        eprintln!("{who}: no VPU device found");
+        std::process::exit(1);
+    }
+    let hw_info = devices[0].get_hw_info().clone();
+    let drv_api =
+        vpu::driver_api::VpuDriverApi::open_driver_api("/dev/accel/accel0".to_string(), osi)
+            .expect("open driver api");
+    Arc::new(vpu::device_context::VpuDeviceContext::new(drv_api, hw_info))
 }
 
 // ---------------------------------------------------------------------------

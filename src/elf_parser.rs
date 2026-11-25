@@ -5,24 +5,34 @@
 //! graph.cpp pieces it interacts with (Graph::initialize/parserInitialize at
 //! :803-877, allocateGraphExecuteCommand at :868-877).
 //!
-//! The vpux_elf / vpux_hpi types the C++ links against (BufferManager,
-//! AccessManager, HostParsedInference, ...) are modeled here as Rust trait
-//! boundaries so the parallel translations of those components can plug in;
-//! each boundary is marked `// TRAIT BOUNDARY`. The L0 types (ze_result_t,
-//! ze_graph_argument_* / GraphArgumentProperties) are plain Rust enums/structs
-//! named after the L0 concepts.
+//! The vpux_elf / vpux_hpi types the C++ links against come from the parallel
+//! translations: elf::BufferManager / elf::AccessManager / DeviceBuffer /
+//! BufferSpecs / ManagedBuffer from crate::vpux_loader (the npu_compiler_elf
+//! core), elf::HostParsedInference from crate::vpux_hpi, the metadata types
+//! from crate::vpux_hpi as well. This module supplies the driver-side
+//! implementations: DriverBufferManager (elf_parser.cpp:68-253) and
+//! DriverAccessManager (elf_parser.cpp:255-329) over the translated
+//! VPU::VPUDeviceContext (crate::vpu::device_context). The L0 types
+//! (ze_result_t, ze_graph_argument_* / GraphArgumentProperties) are plain
+//! Rust enums/structs named after the L0 concepts.
 
 #![allow(dead_code)]
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::os::raw::c_void;
 use std::sync::{Arc, Mutex};
 
-use crate::bo::{Bo, BoUsage};
-use crate::device::Device;
 use crate::elf::{ELF_MAGIC, SHF_ALLOC, SHF_EXECINSTR, VPU_SHF_PROC_DMA, VPU_SHF_PROC_SHAVE};
-use crate::uapi::*;
+use crate::vpux_hpi::{ArchKind, DeviceDescriptor, HpiConfigs, NetworkMetadata, OvNode, Version};
+use crate::vpux_loader::{
+    AccessManager, BufferManager, BufferSpecs, DeviceBuffer, LoaderError, ManagedBuffer,
+};
+use crate::vpu::buffer_object::{BoType, VpuBufferObject};
+use crate::vpu::command::inference_execute::{
+    ElfParser as CommandElfParser, GraphProfilingQuery, VpuInferenceExecute,
+};
+use crate::vpu::device_context::VpuDeviceContext;
 use crate::workload::TensorRef;
 
 // ---------------------------------------------------------------------------
@@ -113,6 +123,23 @@ impl fmt::Display for ElfParserError {
 }
 
 impl std::error::Error for ElfParserError {}
+
+/// LoaderError -> ElfParserError for the vpux_loader trait boundaries.
+impl From<LoaderError> for ElfParserError {
+    fn from(e: LoaderError) -> Self {
+        use crate::vpux_loader::ErrorKind as L;
+        let kind = match e.kind {
+            L::Alloc => ElfParserErrorKind::Alloc,
+            L::Access => ElfParserErrorKind::Access,
+            L::Reloc => ElfParserErrorKind::Reloc,
+            L::Range | L::Sequence | L::ImplausibleState | L::Header | L::Section => {
+                ElfParserErrorKind::Logic
+            }
+            L::Args | L::Runtime => ElfParserErrorKind::Runtime,
+        };
+        ElfParserError::new(kind, e.message)
+    }
+}
 
 // ---------------------------------------------------------------------------
 // L0 graph argument types (ze_graph_ext.h enums + graph.hpp:57-72 struct).
@@ -280,8 +307,10 @@ impl Default for ZeGraphArgumentMetadata {
     }
 }
 
-/// std::map<uint32_t, DeviceBufferStrides> (graph.hpp ArgumentStridesMap).
-pub type ArgumentStridesMap = BTreeMap<u32, [u32; 5]>;
+/// std::map<uint32_t, DeviceBufferStrides> (graph.hpp ArgumentStridesMap) —
+/// the command layer's type (vpu/command/command.rs:62), shared so the L0
+/// surface and the commands agree on one map type.
+pub use crate::vpu::command::command::ArgumentStridesMap;
 
 /// memcpy(dst, src, sizeof(dst) - 1) for the fixed-size L0 name fields.
 fn copy_bytes<const N: usize>(dst: &mut [u8; N], src: &[u8; N]) {
@@ -294,8 +323,7 @@ fn cstr_to_string(bytes: &[u8]) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// vpux_elf contract types (TRAIT BOUNDARY: shared with the vpux_elf/HPI
-// translation; defined here as plain Rust data).
+// vpux_elf contract types shared with the HPI/loader translations.
 // ---------------------------------------------------------------------------
 
 /// elf::DType (metadata_primitives.hpp:46-73). Values are wire values.
@@ -359,7 +387,9 @@ impl DType {
     }
 }
 
-/// elf::OVNodeType (metadata_primitives.hpp).
+/// elf::OVNodeType (metadata_primitives.hpp). The vpux_hpi OvNode carries the
+/// raw 4-byte enum value (node_type); this converts it for the comparisons in
+/// get_argument_metadata.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
 pub enum OVNodeType {
@@ -383,133 +413,35 @@ pub enum OVNodeType {
     U64 = 17,
 }
 
+impl OVNodeType {
+    pub fn from_u32(v: u32) -> OVNodeType {
+        match v {
+            1 => OVNodeType::Dynamic,
+            2 => OVNodeType::Boolean,
+            3 => OVNodeType::Bf16,
+            4 => OVNodeType::F16,
+            5 => OVNodeType::F32,
+            6 => OVNodeType::F64,
+            7 => OVNodeType::I4,
+            8 => OVNodeType::I8,
+            9 => OVNodeType::I16,
+            10 => OVNodeType::I32,
+            11 => OVNodeType::I64,
+            12 => OVNodeType::U1,
+            13 => OVNodeType::U4,
+            14 => OVNodeType::U8,
+            15 => OVNodeType::U16,
+            16 => OVNodeType::U32,
+            17 => OVNodeType::U64,
+            _ => OVNodeType::Undefined,
+        }
+    }
+}
+
 /// metadata_primitives.hpp: MAX_METADATA_IO.
 pub const MAX_METADATA_IO: usize = 32;
 pub const MAX_STRING_LEN: usize = 256;
 pub const TENSOR_REF_FLAG_DYNAMIC_STRIDES_SUPPORT: u8 = 0x1;
-
-/// elf::Identification (metadata_primitives.hpp:118-131).
-#[derive(Clone)]
-pub struct Identification {
-    pub arch_name: [u8; MAX_STRING_LEN],
-    pub blob_name: [u8; MAX_STRING_LEN],
-}
-
-impl Default for Identification {
-    fn default() -> Self {
-        Identification {
-            arch_name: [0; MAX_STRING_LEN],
-            blob_name: [0; MAX_STRING_LEN],
-        }
-    }
-}
-
-/// elf::ResourceRequirements (metadata_primitives.hpp, 12 bytes on the wire).
-#[derive(Debug, Clone, Copy, Default)]
-pub struct ResourceRequirements {
-    pub nn_slice_length: u32,
-    pub nn_slice_count: u8,
-    pub nn_barriers: u8,
-}
-
-/// elf::PreprocessingInfo (metadata_primitives.hpp).
-#[derive(Clone)]
-pub struct PreprocessingInfo {
-    pub input_name: [u8; MAX_STRING_LEN],
-    pub input_format: u32,
-    pub output_format: u32,
-    pub algorithm: u32,
-}
-
-impl Default for PreprocessingInfo {
-    fn default() -> Self {
-        PreprocessingInfo {
-            input_name: [0; MAX_STRING_LEN],
-            input_format: 0,
-            output_format: 0,
-            algorithm: 0,
-        }
-    }
-}
-
-/// elf::OVNode (metadata_primitives.hpp, 8784 bytes on the wire).
-#[derive(Clone)]
-pub struct OVNode {
-    pub tensor_names: [[u8; MAX_STRING_LEN]; MAX_METADATA_IO],
-    pub shape: [u64; ZE_MAX_GRAPH_TENSOR_REF_DIMS],
-    pub friendly_name: [u8; MAX_STRING_LEN],
-    pub input_name: [u8; MAX_STRING_LEN],
-    pub type_: OVNodeType,
-    pub shape_size: u32,
-    pub tensor_names_count: u32,
-}
-
-impl Default for OVNode {
-    fn default() -> Self {
-        OVNode {
-            tensor_names: [[0; MAX_STRING_LEN]; MAX_METADATA_IO],
-            shape: [0; ZE_MAX_GRAPH_TENSOR_REF_DIMS],
-            friendly_name: [0; MAX_STRING_LEN],
-            input_name: [0; MAX_STRING_LEN],
-            type_: OVNodeType::Undefined,
-            shape_size: 0,
-            tensor_names_count: 0,
-        }
-    }
-}
-
-/// elf::NetworkMetadata (metadata.hpp:18-28). TensorRef is reused from
-/// workload.rs (same 384-byte vpux_elf struct).
-pub struct NetworkMetadata {
-    pub m_identification: Identification,
-    pub m_resource_requirements: ResourceRequirements,
-    pub m_net_inputs: Vec<TensorRef>,
-    pub m_net_outputs: Vec<TensorRef>,
-    pub m_in_tensor_descriptors: Vec<TensorRef>,
-    pub m_out_tensor_descriptors: Vec<TensorRef>,
-    pub m_profiling_outputs: Vec<TensorRef>,
-    pub m_preprocessing_info: Vec<PreprocessingInfo>,
-    pub m_ov_parameters: Vec<OVNode>,
-    pub m_ov_results: Vec<OVNode>,
-}
-
-impl Default for NetworkMetadata {
-    fn default() -> Self {
-        NetworkMetadata {
-            m_identification: Identification::default(),
-            m_resource_requirements: ResourceRequirements::default(),
-            m_net_inputs: Vec::new(),
-            m_net_outputs: Vec::new(),
-            m_in_tensor_descriptors: Vec::new(),
-            m_out_tensor_descriptors: Vec::new(),
-            m_profiling_outputs: Vec::new(),
-            m_preprocessing_info: Vec::new(),
-            m_ov_parameters: Vec::new(),
-            m_ov_results: Vec::new(),
-        }
-    }
-}
-
-/// elf::platform::ArchKind (platform.hpp:19-27).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u64)]
-pub enum ArchKind {
-    Unknown = 0,
-    Vpux30xx = 1,
-    Npu3720 = 3,
-    Npu4000 = 4,
-    Npu5010 = 5,
-    Npu5020 = 5020,
-    Npu6010 = 6010,
-}
-
-/// elf::Version.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct ElfVersion {
-    pub major: u32,
-    pub minor: u32,
-    pub patch: u32,
-}
 
 // PCI device ids (vpu_hw_37xx/40xx/50xx/60xx.hpp).
 pub const PCI_DEVICE_ID_MTL: u32 = 0x7d1d;
@@ -519,129 +451,11 @@ pub const PCI_DEVICE_ID_PTL_P: u32 = 0xb03e;
 pub const PCI_DEVICE_ID_WCL: u32 = 0xfd3e;
 pub const PCI_DEVICE_ID_NVL: u32 = 0xd71d;
 
-/// elf::HPIConfigs (vpux_hpi.hpp:37-40).
-#[derive(Debug, Clone, Copy)]
-pub struct HpiConfigs {
-    pub nn_version: ElfVersion,
-    pub arch_kind: ArchKind,
-}
+// ---------------------------------------------------------------------------
+// elf::HostParsedInference boundary (vpux_hpi.hpp:53+): implemented by the
+// vpux_hpi translation. The C++ copy constructor maps to copy_hpi().
+// ---------------------------------------------------------------------------
 
-impl Default for HpiConfigs {
-    fn default() -> Self {
-        HpiConfigs {
-            nn_version: ElfVersion::default(),
-            arch_kind: ArchKind::Unknown,
-        }
-    }
-}
-
-/// elf::DeviceDescriptor (vpux_hpi.hpp:26-31).
-#[derive(Debug, Clone, Copy, Default)]
-pub struct DeviceDescriptor {
-    pub size: u64,
-    pub device_id: u32,
-    pub revision: u16,
-    pub tile_count: u32,
-}
-
-/// elf::VersionsProvider (vpux_hpi.hpp:42-51). TRAIT BOUNDARY: the real
-/// implementation lives in the vpux_elf translation; modeled as the arch it
-/// was constructed with.
-#[derive(Debug, Clone, Copy)]
-pub struct VersionsProvider {
-    pub arch_kind: ArchKind,
-}
-
-/// elf::BufferSpecs (buffer_specs.hpp:21-33).
-#[derive(Debug, Clone, Copy, Default)]
-pub struct BufferSpecs {
-    pub alignment: u64,
-    pub size: u64,
-    pub proc_flags: u64,
-}
-
-/// buffer_specs.hpp:15 — the sharable bit lives above the ELF proc flags.
-pub const SHARABLE_BUFFER_ENABLED: u64 = 1u64 << 32;
-
-impl BufferSpecs {
-    pub fn new(alignment: u64, size: u64, proc_flags: u64) -> Self {
-        BufferSpecs {
-            alignment,
-            size,
-            proc_flags,
-        }
-    }
-    pub fn is_sharable(&self) -> bool {
-        self.proc_flags & SHARABLE_BUFFER_ENABLED != 0
-    }
-}
-
-/// elf::DeviceBuffer (device_buffer.hpp). cpu_addr is modeled as a usize
-/// (0 == nullptr) so the value stays Copy/Send.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct DeviceBuffer {
-    cpu_addr: usize,
-    vpu_addr: u64,
-    size: u64,
-    user_strides: Option<[u32; 5]>,
-}
-
-impl DeviceBuffer {
-    pub fn new(cpu_addr: usize, vpu_addr: u64, size: u64) -> Self {
-        DeviceBuffer {
-            cpu_addr,
-            vpu_addr,
-            size,
-            user_strides: None,
-        }
-    }
-    pub fn cpu_addr(&self) -> usize {
-        self.cpu_addr
-    }
-    pub fn vpu_addr(&self) -> u64 {
-        self.vpu_addr
-    }
-    pub fn size(&self) -> u64 {
-        self.size
-    }
-    pub fn set_user_strides(&mut self, strides: [u32; 5]) {
-        self.user_strides = Some(strides);
-    }
-    pub fn get_user_strides(&self) -> Option<[u32; 5]> {
-        self.user_strides
-    }
-    /// resetBuffer (used by StaticBuffer to assign the NPU VA).
-    pub fn reset_buffer(&mut self, buffer: DeviceBuffer) {
-        *self = buffer;
-    }
-}
-
-/// elf::ManagedBuffer. TRAIT BOUNDARY.
-pub trait ElfManagedBuffer {
-    fn get_buffer(&self) -> DeviceBuffer;
-}
-
-/// elf::BufferManager (buffer_manager.hpp:22-38). TRAIT BOUNDARY: the loader
-/// (vpux_loader translation) allocates/frees through this.
-pub trait ElfBufferManager {
-    fn allocate(&self, specs: &BufferSpecs) -> Result<DeviceBuffer, ElfParserError>;
-    fn deallocate(&self, dev_address: &mut DeviceBuffer);
-    /// elf_parser.cpp:182-187 — the driver's lock/unlock are no-ops.
-    fn lock(&self, dev_address: &mut DeviceBuffer);
-    fn unlock(&self, dev_address: &mut DeviceBuffer);
-    fn copy(&self, to: &mut DeviceBuffer, from: &[u8], count: usize) -> usize;
-}
-
-/// elf::AccessManager. TRAIT BOUNDARY.
-pub trait ElfAccessManager {
-    fn get_size(&self) -> usize;
-    fn read_internal(&mut self, offset: usize, specs: &BufferSpecs)
-        -> Result<Box<dyn ElfManagedBuffer>, ElfParserError>;
-    fn read_external(&mut self, offset: usize, buffer: &mut DeviceBuffer) -> Result<(), ElfParserError>;
-}
-
-/// elf::HostParsedInference (vpux_hpi.hpp:53+). TRAIT BOUNDARY: implemented
-/// by the vpux_hpi translation. The C++ copy constructor maps to copy_hpi().
 pub trait HostParsedInference: Send + Sync {
     /// elf::HostParsedInference::load (throws on failure).
     fn load(&self) -> Result<(), ElfParserError>;
@@ -661,206 +475,42 @@ pub trait HostParsedInference: Send + Sync {
     fn update_shared_scratch_buffers(&self, buffers: Vec<DeviceBuffer>) -> Result<(), ElfParserError>;
     /// HostParsedInference(const HostParsedInference&) copy constructor.
     fn copy_hpi(&self) -> Result<Arc<dyn HostParsedInference>, ElfParserError>;
+    /// zeolite diagnostic extension (not a C++ API): the bytes of an
+    /// allocated/known section by name, through VPUXLoader's Reader surface.
+    fn debug_section_bytes(&self, _name: &str) -> Option<Vec<u8>> {
+        None
+    }
 }
 
-/// Factory standing in for `std::make_shared<elf::HostParsedInference>(buffer,
-/// access, config, &devDesc)` — the vpux_hpi translation provides it.
+/// Factory standing in for `std::make_shared<elf::HostParsedInference>(
+/// bufferManager, accessManager, config, &devDesc)` — the vpux_hpi
+/// translation provides it. Judgment call: the C++ passes the concrete
+/// DriverBufferManager*/DriverAccessManager* pointers; the Rust factory takes
+/// them by their concrete types so the HPI can construct VPUXLoaders over the
+/// same objects without trait-object downcasts.
 pub type HostParsedInferenceFactory = fn(
-    buffer: &dyn ElfBufferManager,
-    access: &mut dyn ElfAccessManager,
+    buffer: Arc<DriverBufferManager>,
+    access: &DriverAccessManager,
     config: HpiConfigs,
     dev_desc: &DeviceDescriptor,
 ) -> Result<Arc<dyn HostParsedInference>, ElfParserError>;
 
 // ---------------------------------------------------------------------------
-// Device-context boundary (VPU::VPUDeviceContext, vpu_device_context.hpp).
-// TRAIT BOUNDARY: the surface used by elf_parser.cpp + graph.cpp.
+// Bo helpers (VPUBufferObject methods used by elf_parser.cpp)
 // ---------------------------------------------------------------------------
 
-/// VPU::VPUBufferObject::Type subset used here (vpu_buffer_object.hpp).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum VpuBoType {
-    WriteCombineFw,
-    WriteCombineShave,
-    WriteCombineDma,
-    UnmappedWriteCombineFw,
-    UnmappedWriteCombineShave,
-    UnmappedWriteCombineDma,
+fn bo_base_ptr(bo: &VpuBufferObject) -> usize {
+    bo.get_base_pointer() as usize
 }
 
-impl VpuBoType {
-    /// VPU::VPUBufferObject::convertToUnmappable.
-    pub fn convert_to_unmappable(self) -> VpuBoType {
-        match self {
-            VpuBoType::WriteCombineFw => VpuBoType::UnmappedWriteCombineFw,
-            VpuBoType::WriteCombineShave => VpuBoType::UnmappedWriteCombineShave,
-            VpuBoType::WriteCombineDma => VpuBoType::UnmappedWriteCombineDma,
-            t => t,
-        }
-    }
-
-    /// Judgment call: the driver's Location/MemoryType matrix collapsed onto
-    /// the KMD usage flags zeolite's bo.rs exposes. WC + mappable for the
-    /// tracked ranges, WC only for the unmapped (unmappable) ones.
-    fn bo_usage(self) -> BoUsage {
-        match self {
-            VpuBoType::WriteCombineFw | VpuBoType::WriteCombineShave => BoUsage::InputLow,
-            VpuBoType::WriteCombineDma => BoUsage::InputDma,
-            VpuBoType::UnmappedWriteCombineFw
-            | VpuBoType::UnmappedWriteCombineShave
-            | VpuBoType::UnmappedWriteCombineDma => BoUsage::PreemptLow,
-        }
-    }
-}
-
-/// VPU::VPUDeviceCapabilities subset (hw_info.hpp).
-#[derive(Debug, Clone, Copy, Default)]
-pub struct DeviceCapabilities {
-    pub device_id: u32,
-    pub device_revision: u16,
-    pub tile_config: u32,
-}
-
-pub trait VpuDeviceContext: Send + Sync {
-    fn create_untracked_buffer_object(&self, size: u64, ty: VpuBoType) -> Option<Arc<Mutex<Bo>>>;
-    /// Wraps a user host pointer as a device BO (dma-buf import in the real
-    /// driver; the KMD ioctl path cannot do this, so zeolite returns None and
-    /// the callers take their fallback branches).
-    fn create_untracked_buffer_object_from_user_ptr(
-        &self,
-        ptr: usize,
-        size: usize,
-        allow_user_ptr: bool,
-    ) -> Option<Arc<Mutex<Bo>>>;
-    fn find_buffer_object(&self, ptr: usize) -> Option<Arc<Mutex<Bo>>>;
-    fn scratch_cache_preload(&self, size: u64, ty: VpuBoType);
-    fn scratch_cache_prune(&self, size: u64, ty: VpuBoType);
-    fn get_unique_inference_id(&self) -> Option<u64>;
-    fn get_fw_mapped_inference_version(&self) -> u64;
-    fn get_pci_dev_id(&self) -> u32;
-    fn get_device_capabilities(&self) -> DeviceCapabilities;
-}
-
-/// zeolite's VpuDeviceContext impl over the /dev/accel Device. User IO
-/// buffers must be registered via import_buffer to be findable (the L0
-/// context tracks zeMemAlloc allocations the same way).
-pub struct ZeoliteDeviceContext {
-    device: Arc<Device>,
-    imported: Mutex<Vec<Arc<Mutex<Bo>>>>,
-    unique_id_fallback: AtomicU64,
-}
-
-impl ZeoliteDeviceContext {
-    pub fn new(device: Arc<Device>) -> Self {
-        ZeoliteDeviceContext {
-            device,
-            imported: Mutex::new(Vec::new()),
-            unique_id_fallback: AtomicU64::new(1),
-        }
-    }
-
-    /// Registers a user buffer (L0 equivalent: zeMemAlloc tracking).
-    pub fn import_buffer(&self, bo: Bo) -> Arc<Mutex<Bo>> {
-        let bo = Arc::new(Mutex::new(bo));
-        self.imported.lock().unwrap().push(bo.clone());
-        bo
-    }
-}
-
-impl VpuDeviceContext for ZeoliteDeviceContext {
-    fn create_untracked_buffer_object(&self, size: u64, ty: VpuBoType) -> Option<Arc<Mutex<Bo>>> {
-        let bo = Bo::create(&self.device, size as usize, ty.bo_usage()).ok()?;
-        Some(Arc::new(Mutex::new(bo)))
-    }
-
-    fn create_untracked_buffer_object_from_user_ptr(
-        &self,
-        _ptr: usize,
-        _size: usize,
-        _allow_user_ptr: bool,
-    ) -> Option<Arc<Mutex<Bo>>> {
-        // No dma-buf import over the KMD ioctl path; callers fall back.
-        None
-    }
-
-    fn find_buffer_object(&self, ptr: usize) -> Option<Arc<Mutex<Bo>>> {
-        self.imported
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|bo| bo_is_in_range(&bo.lock().unwrap(), ptr))
-            .cloned()
-    }
-
-    fn scratch_cache_preload(&self, _size: u64, _ty: VpuBoType) {
-        // No scratch cache in zeolite (VPUDeviceContext::scratchCachePreload).
-    }
-
-    fn scratch_cache_prune(&self, _size: u64, _ty: VpuBoType) {
-        // No scratch cache in zeolite (VPUDeviceContext::scratchCachePrune).
-    }
-
-    fn get_unique_inference_id(&self) -> Option<u64> {
-        self.device
-            .try_get_param(DRM_IVPU_PARAM_UNIQUE_INFERENCE_ID, 0)
-            .or_else(|| {
-                // Judgment call: the KMD param can fail; mirror the driver's
-                // guarantee of a unique id with a process-local counter.
-                Some(self.unique_id_fallback.fetch_add(1, Ordering::Relaxed))
-            })
-    }
-
-    fn get_fw_mapped_inference_version(&self) -> u64 {
-        // VPUDeviceContext::getFwMappedInferenceVersion reads hwInfo; the
-        // KMD-equivalent source is the FW API version. Judgment call: index 0.
-        self.device
-            .fw_api_version(0)
-            .ok()
-            .map(|v| ((v.major as u64) << 16) | v.minor as u64)
-            .unwrap_or(0)
-    }
-
-    fn get_pci_dev_id(&self) -> u32 {
-        self.device
-            .try_get_param(DRM_IVPU_PARAM_DEVICE_ID, 0)
-            .unwrap_or(0) as u32
-    }
-
-    fn get_device_capabilities(&self) -> DeviceCapabilities {
-        DeviceCapabilities {
-            device_id: self.device.try_get_param(DRM_IVPU_PARAM_DEVICE_ID, 0).unwrap_or(0) as u32,
-            device_revision: self
-                .device
-                .try_get_param(DRM_IVPU_PARAM_DEVICE_REVISION, 0)
-                .unwrap_or(0) as u16,
-            tile_config: self.device.try_get_param(DRM_IVPU_PARAM_TILE_CONFIG, 0).unwrap_or(0) as u32,
-        }
-    }
-}
-
-// --- Bo helpers (VPUBufferObject methods used by elf_parser.cpp) -----------
-
-fn bo_base_ptr(bo: &Bo) -> usize {
-    bo.as_slice().as_ptr() as usize
-}
-
-fn bo_is_in_range(bo: &Bo, ptr: usize) -> bool {
+fn bo_is_in_range(bo: &VpuBufferObject, ptr: usize) -> bool {
     let base = bo_base_ptr(bo);
-    ptr >= base && ptr < base + bo.size
+    ptr >= base && ptr < base + bo.get_alloc_size()
 }
 
 /// VPUBufferObject::getVPUAddr(const void *ptr).
-fn bo_vpu_addr_at(bo: &Bo, ptr: usize) -> u64 {
-    bo.vpu_addr + (ptr - bo_base_ptr(bo)) as u64
-}
-
-/// VPUBufferObject::copyToBuffer(from, count, offset).
-fn bo_copy_to_buffer(bo: &mut Bo, from: &[u8], count: usize, offset: usize) -> bool {
-    if offset + count > bo.size || count > from.len() {
-        return false;
-    }
-    bo.as_mut_slice()[offset..offset + count].copy_from_slice(&from[..count]);
-    true
+fn bo_vpu_addr_at(bo: &VpuBufferObject, ptr: usize) -> u64 {
+    bo.get_vpu_addr_of(ptr as *const c_void)
 }
 
 fn align_up(v: u64, a: u64) -> u64 {
@@ -876,7 +526,7 @@ fn align_up(v: u64, a: u64) -> u64 {
 pub struct BlobContainer {
     blob: Vec<u8>,
     backing_store: bool,
-    npu_bo: Option<Arc<Mutex<Bo>>>,
+    npu_bo: Option<Arc<VpuBufferObject>>,
     pub compatibility_string: String,
 }
 
@@ -902,7 +552,7 @@ impl BlobContainer {
     }
 
     /// BlobContainer(ptr, size, shared_ptr<VPUBufferObject>).
-    pub fn with_npu_buffer(bytes: Vec<u8>, bo: Arc<Mutex<Bo>>) -> Self {
+    pub fn with_npu_buffer(bytes: Vec<u8>, bo: Arc<VpuBufferObject>) -> Self {
         BlobContainer {
             blob: bytes,
             backing_store: false,
@@ -929,47 +579,47 @@ impl BlobContainer {
         self.backing_store || self.npu_bo.is_some()
     }
 
-    pub fn get_npu_buffer(&self) -> Option<Arc<Mutex<Bo>>> {
+    pub fn get_npu_buffer(&self) -> Option<Arc<VpuBufferObject>> {
         self.npu_bo.clone()
     }
 
-    pub fn set_npu_buffer(&mut self, bo: Arc<Mutex<Bo>>) {
+    pub fn set_npu_buffer(&mut self, bo: Arc<VpuBufferObject>) {
         self.npu_bo = Some(bo);
     }
 }
 
 // ---------------------------------------------------------------------------
-// DriverBufferManager (elf_parser.cpp:68-253).
+// DriverBufferManager (elf_parser.cpp:68-253): the driver's elf::BufferManager.
 // ---------------------------------------------------------------------------
 
 /// Finalized scratch memory slice within the shared scratch allocation
 /// (elf_parser.cpp:58-63).
 #[derive(Debug, Clone, Copy)]
 pub struct ScratchSlice {
-    type_: VpuBoType,
-    offset: u64,
-    size: u64,
+    pub type_: BoType,
+    pub offset: u64,
+    pub size: u64,
 }
 
 struct DriverBufferManagerInner {
     /// std::map<const void *, shared_ptr, std::greater> — keyed by the CPU
     /// base pointer; ordered ascending so `range(..=ptr).next_back()` mirrors
     /// lower_bound under std::greater.
-    traced_elf_parser_buffers: BTreeMap<usize, Arc<Mutex<Bo>>>,
-    shared_scratch_size: HashMap<VpuBoType, u64>,
+    traced_elf_parser_buffers: BTreeMap<usize, Arc<VpuBufferObject>>,
+    shared_scratch_size: HashMap<BoType, usize>,
     scratch_slices: Vec<ScratchSlice>,
     scratch_collected: bool,
 }
 
 pub struct DriverBufferManager {
-    ctx: Arc<dyn VpuDeviceContext>,
+    ctx: Arc<VpuDeviceContext>,
     // Judgment call: the C++ guards only the map with a mutex and leaves the
     // scratch bookkeeping unguarded; one inner mutex covers both here.
     inner: Mutex<DriverBufferManagerInner>,
 }
 
 impl DriverBufferManager {
-    pub fn new(ctx: Arc<dyn VpuDeviceContext>) -> Self {
+    pub fn new(ctx: Arc<VpuDeviceContext>) -> Self {
         DriverBufferManager {
             ctx,
             inner: Mutex::new(DriverBufferManagerInner {
@@ -982,24 +632,24 @@ impl DriverBufferManager {
     }
 
     // elf_parser.cpp:74-82
-    pub fn get_buffer_type(flag: u64) -> VpuBoType {
+    pub fn get_buffer_type(flag: u64) -> BoType {
         if flag & SHF_EXECINSTR != 0 {
-            return VpuBoType::WriteCombineFw;
+            return BoType::WRITE_COMBINE_FW;
         }
 
         if flag & VPU_SHF_PROC_SHAVE != 0 {
-            return VpuBoType::WriteCombineShave;
+            return BoType::WRITE_COMBINE_SHAVE;
         }
 
-        VpuBoType::WriteCombineDma
+        BoType::WRITE_COMBINE_DMA
     }
 
     // elf_parser.cpp:217-230
-    pub fn find_buffer(&self, ptr: usize) -> Option<Arc<Mutex<Bo>>> {
+    pub fn find_buffer(&self, ptr: usize) -> Option<Arc<VpuBufferObject>> {
         let inner = self.inner.lock().unwrap();
         // lower_bound on a std::greater-ordered map = greatest key <= ptr.
         let (_, bo) = inner.traced_elf_parser_buffers.range(..=ptr).next_back()?;
-        if !bo_is_in_range(&bo.lock().unwrap(), ptr) {
+        if !bo_is_in_range(bo, ptr) {
             return None;
         }
 
@@ -1007,8 +657,8 @@ impl DriverBufferManager {
     }
 
     // elf_parser.cpp:232-241
-    pub fn append(&self, bo: Arc<Mutex<Bo>>) -> Result<(), ElfParserError> {
-        let ptr = bo_base_ptr(&bo.lock().unwrap());
+    pub fn append(&self, bo: Arc<VpuBufferObject>) -> Result<(), ElfParserError> {
+        let ptr = bo_base_ptr(&bo);
         if self.find_buffer(ptr).is_some() {
             return Ok(());
         }
@@ -1022,7 +672,7 @@ impl DriverBufferManager {
     }
 
     // elf_parser.cpp:897-900 (ElfParser::getSharedScratchSize)
-    pub fn shared_scratch_size(&self) -> HashMap<VpuBoType, u64> {
+    pub fn shared_scratch_size(&self) -> HashMap<BoType, usize> {
         self.inner.lock().unwrap().shared_scratch_size.clone()
     }
 
@@ -1036,9 +686,13 @@ impl DriverBufferManager {
     }
 }
 
-impl ElfBufferManager for DriverBufferManager {
+impl BufferManager for DriverBufferManager {
     // elf_parser.cpp:84-154
-    fn allocate(&self, buff_specs: &BufferSpecs) -> Result<DeviceBuffer, ElfParserError> {
+    fn allocate(&self, buff_specs: &BufferSpecs) -> Result<DeviceBuffer, LoaderError> {
+        let alloc_err = |m: &str| LoaderError {
+            kind: crate::vpux_loader::ErrorKind::Alloc,
+            message: m.to_string(),
+        };
         let range = Self::get_buffer_type(buff_specs.proc_flags);
 
         // If zero-sized buffer is requested, return only NPU address from
@@ -1048,17 +702,17 @@ impl ElfBufferManager for DriverBufferManager {
             const ALLOC_SIZE: u64 = 1;
             let bo = self
                 .ctx
-                .create_untracked_buffer_object(ALLOC_SIZE, range.convert_to_unmappable())
-                .ok_or_else(|| ElfParserError::alloc("Failed to get zero-sized buffer"))?;
+                .create_untracked_buffer_object(ALLOC_SIZE as usize, VpuBufferObject::convert_to_unmappable(range))
+                .ok_or_else(|| alloc_err("Failed to get zero-sized buffer"))?;
 
-            return Ok(DeviceBuffer::new(0, bo.lock().unwrap().vpu_addr, buff_specs.size));
+            return Ok(DeviceBuffer::new(std::ptr::null_mut(), bo.get_vpu_addr(), buff_specs.size as usize));
         }
 
         // If buffer is sharable, return empty DeviceBuffer. We only keep
         // track of the shared scratch size for this inference here. The
         // buffer will be added on submission (elf_parser.cpp:106-136).
         if buff_specs.is_sharable()
-            && (range == VpuBoType::WriteCombineDma || range == VpuBoType::WriteCombineShave)
+            && (range == BoType::WRITE_COMBINE_DMA || range == BoType::WRITE_COMBINE_SHAVE)
         {
             let mut inner = self.inner.lock().unwrap();
             if inner.scratch_collected {
@@ -1066,16 +720,18 @@ impl ElfBufferManager for DriverBufferManager {
                 return Ok(DeviceBuffer::default());
             }
 
-            let buffer_type = range.convert_to_unmappable();
+            let buffer_type = VpuBufferObject::convert_to_unmappable(range);
             let align = if buff_specs.alignment != 0 {
                 buff_specs.alignment
             } else {
                 1
             };
-            let current = inner.shared_scratch_size.get(&buffer_type).copied().unwrap_or(0);
+            let current = inner.shared_scratch_size.get(&buffer_type).copied().unwrap_or(0) as u64;
             let aligned = align_up(current, align);
             let offset = aligned;
-            inner.shared_scratch_size.insert(buffer_type, aligned + buff_specs.size);
+            inner
+                .shared_scratch_size
+                .insert(buffer_type, (aligned + buff_specs.size) as usize);
             inner.scratch_slices.push(ScratchSlice {
                 type_: buffer_type,
                 offset,
@@ -1084,141 +740,84 @@ impl ElfBufferManager for DriverBufferManager {
 
             let total = aligned + buff_specs.size;
             drop(inner);
-            self.ctx.scratch_cache_preload(total, buffer_type);
+            self.ctx.scratch_cache_preload(total as usize, buffer_type);
 
             return Ok(DeviceBuffer::default());
         }
 
         let bo = self
             .ctx
-            .create_untracked_buffer_object(buff_specs.size, range)
-            .ok_or_else(|| ElfParserError::alloc("Failed to allocate device buffer"))?;
+            .create_untracked_buffer_object(buff_specs.size as usize, range)
+            .ok_or_else(|| alloc_err("Failed to allocate device buffer"))?;
 
-        let ptr = bo_base_ptr(&bo.lock().unwrap());
-        let vpu_addr = bo.lock().unwrap().vpu_addr;
+        let ptr = bo_base_ptr(&bo);
+        let vpu_addr = bo.get_vpu_addr();
         let mut inner = self.inner.lock().unwrap();
         if inner.traced_elf_parser_buffers.contains_key(&ptr) {
             // emplace failed (:148-149).
-            return Err(ElfParserError::alloc("Failed to trace new device buffer"));
+            return Err(alloc_err("Failed to trace new device buffer"));
         }
         inner.traced_elf_parser_buffers.insert(ptr, bo);
 
-        Ok(DeviceBuffer::new(ptr, vpu_addr, buff_specs.size))
+        Ok(DeviceBuffer::new(
+            ptr as *mut u8,
+            vpu_addr,
+            buff_specs.size as usize,
+        ))
     }
 
     // elf_parser.cpp:156-180
     fn deallocate(&self, dev_address: &mut DeviceBuffer) {
         // Check if shared scratch buffer (:164-167).
-        if dev_address.cpu_addr() == 0 {
+        if dev_address.cpu_addr().is_null() {
             return;
         }
 
         let mut inner = self.inner.lock().unwrap();
-        if inner.traced_elf_parser_buffers.remove(&dev_address.cpu_addr()).is_none() {
+        if inner
+            .traced_elf_parser_buffers
+            .remove(&(dev_address.cpu_addr() as usize))
+            .is_none()
+        {
             // "Could not find a buffer to deallocate" (:171-177).
-            return;
         }
     }
 
     // elf_parser.cpp:182-184
-    fn lock(&self, _dev_address: &mut DeviceBuffer) {}
+    fn lock(&self, _dev_address: &DeviceBuffer) {}
 
     // elf_parser.cpp:185-187
-    fn unlock(&self, _dev_address: &mut DeviceBuffer) {}
+    fn unlock(&self, _dev_address: &DeviceBuffer) {}
 
     // elf_parser.cpp:189-215
-    fn copy(&self, to: &mut DeviceBuffer, from: &[u8], count: usize) -> usize {
+    fn copy(&self, to: &mut DeviceBuffer, from: &[u8]) -> Result<usize, LoaderError> {
+        let count = from.len();
         if count == 0 {
-            return 0;
+            return Ok(0);
         }
 
-        let Some(bo) = self.find_buffer(to.cpu_addr()) else {
-            return 0; // "Failed to find a buffer" (:204-207).
+        let Some(bo) = self.find_buffer(to.cpu_addr() as usize) else {
+            return Ok(0); // "Failed to find a buffer" (:204-207).
         };
 
-        if !bo_copy_to_buffer(&mut bo.lock().unwrap(), from, count, 0) {
-            return 0; // "Failed to copy a buffer" (:209-212).
+        let base = bo.get_base_pointer();
+        let offset = to.cpu_addr() as usize - bo_base_ptr(&bo);
+        if offset + count > bo.get_alloc_size() {
+            return Ok(0); // "Failed to copy a buffer" (:209-212).
         }
-
-        count
+        unsafe {
+            std::ptr::copy_nonoverlapping(from.as_ptr(), base.add(offset), count);
+        }
+        Ok(count)
     }
 }
 
 // ---------------------------------------------------------------------------
-// DriverAccessManager (elf_parser.cpp:255-329) + the ManagedBuffer wrappers.
+// DriverAccessManager (elf_parser.cpp:255-329): the driver's elf::AccessManager
+// over the BlobContainer (the DDRStandardEmplace path).
 // ---------------------------------------------------------------------------
 
-/// elf::StaticBuffer — a wrapper over a raw pointer (:298-300).
-pub struct StaticBuffer {
-    buffer: DeviceBuffer,
-}
-
-impl StaticBuffer {
-    pub fn new(start: usize, specs: &BufferSpecs) -> Self {
-        StaticBuffer {
-            buffer: DeviceBuffer::new(start, 0, specs.size),
-        }
-    }
-
-    /// StaticBuffer::resetBuffer — assign the NPU VA (:281-282).
-    pub fn reset_buffer(&mut self, buffer: DeviceBuffer) {
-        self.buffer.reset_buffer(buffer);
-    }
-}
-
-impl ElfManagedBuffer for StaticBuffer {
-    fn get_buffer(&self) -> DeviceBuffer {
-        self.buffer
-    }
-}
-
-/// elf::AllocatedDeviceBuffer — a wrapper over a buffer allocated by
-/// DriverBufferManager (:290-294). Judgment call: the C++ object deallocates
-/// through its stored BufferManager* on destruction; the Rust model keeps the
-/// BO alive in the manager's traced map until the manager drops.
-pub struct AllocatedDeviceBuffer {
-    buffer: DeviceBuffer,
-}
-
-impl AllocatedDeviceBuffer {
-    pub fn new(
-        manager: &dyn ElfBufferManager,
-        specs: &BufferSpecs,
-    ) -> Result<Self, ElfParserError> {
-        Ok(AllocatedDeviceBuffer {
-            buffer: manager.allocate(specs)?,
-        })
-    }
-}
-
-impl ElfManagedBuffer for AllocatedDeviceBuffer {
-    fn get_buffer(&self) -> DeviceBuffer {
-        self.buffer
-    }
-}
-
-/// elf::DynamicBuffer — a wrapper over a std::vector (:303-308). The C++
-/// memcpys through devBuffer.cpu_addr() after construction; the copy is
-/// folded into the constructor here (same bytes, same length).
-pub struct DynamicBuffer {
-    data: Vec<u8>,
-}
-
-impl DynamicBuffer {
-    pub fn new(specs: &BufferSpecs, from: &[u8]) -> Self {
-        let mut data = vec![0u8; specs.size as usize];
-        let n = (specs.size as usize).min(from.len());
-        data[..n].copy_from_slice(&from[..n]);
-        DynamicBuffer { data }
-    }
-}
-
-impl ElfManagedBuffer for DynamicBuffer {
-    fn get_buffer(&self) -> DeviceBuffer {
-        DeviceBuffer::new(self.data.as_ptr() as usize, 0, self.data.len() as u64)
-    }
-}
-
+#[derive(Clone)]
 pub struct DriverAccessManager {
     buffer_manager: Arc<DriverBufferManager>,
     blob_container: Arc<BlobContainer>,
@@ -1236,25 +835,43 @@ impl DriverAccessManager {
         }
     }
 
-    // elf_parser.cpp:322-325
+    // elf_parser.cpp:322-325 — note the driver's variant also treats
+    // SHF_ALLOC as NPU access (unlike the loader-side utils::hasNPUAccess).
     fn has_npu_access(flags: u64) -> bool {
         flags & (SHF_EXECINSTR | VPU_SHF_PROC_DMA | VPU_SHF_PROC_SHAVE | SHF_ALLOC) != 0
     }
 }
 
-impl ElfAccessManager for DriverAccessManager {
-    fn get_size(&self) -> usize {
+impl AccessManager for DriverAccessManager {
+    fn size(&self) -> usize {
         self.size
+    }
+
+    /// DDRAccessManagerBase::read / readExternal (elf_parser.cpp:311-319).
+    fn read(&self, offset: usize, buf: &mut [u8]) -> Result<(), LoaderError> {
+        let access_err = |m: &str| LoaderError {
+            kind: crate::vpux_loader::ErrorKind::Access,
+            message: m.to_string(),
+        };
+        if offset > self.size || buf.len() > self.size - offset {
+            return Err(access_err("Read request out of bounds"));
+        }
+        buf.copy_from_slice(&self.blob_container.bytes()[offset..offset + buf.len()]);
+        Ok(())
     }
 
     // elf_parser.cpp:268-309
     fn read_internal(
-        &mut self,
+        &self,
+        bm: &dyn BufferManager,
         offset: usize,
         specs: &BufferSpecs,
-    ) -> Result<Box<dyn ElfManagedBuffer>, ElfParserError> {
+    ) -> Result<ManagedBuffer, LoaderError> {
         if specs.size > self.size as u64 || offset > self.size - specs.size as usize {
-            return Err(ElfParserError::access("Read request out of bounds"));
+            return Err(LoaderError {
+                kind: crate::vpux_loader::ErrorKind::Access,
+                message: "Read request out of bounds".into(),
+            });
         }
 
         let blob = self.blob_container.clone();
@@ -1264,51 +881,47 @@ impl ElfAccessManager for DriverAccessManager {
             if let Some(bo) = blob.get_npu_buffer() {
                 // StaticBuffer stores CPU VA only, using "resetBuffer" we can
                 // assign NPU VA to it (:280-285).
-                let mut npu_buffer = StaticBuffer::new(start, specs);
-                let vpu_addr = bo_vpu_addr_at(&bo.lock().unwrap(), start);
-                npu_buffer.reset_buffer(DeviceBuffer::new(start, vpu_addr, specs.size));
+                let mut npu_buffer = ManagedBuffer::static_new(start as *mut u8, *specs);
+                let vpu_addr = bo_vpu_addr_at(&bo, start);
+                npu_buffer.reset_buffer(DeviceBuffer::new(start as *mut u8, vpu_addr, specs.size as usize));
 
-                self.buffer_manager.append(bo)?;
-                return Ok(Box::new(npu_buffer));
+                self.buffer_manager.append(bo).map_err(|e| LoaderError {
+                    kind: crate::vpux_loader::ErrorKind::Alloc,
+                    message: e.message,
+                })?;
+                return Ok(npu_buffer);
             }
         }
 
         if Self::has_npu_access(specs.proc_flags) {
             // AllocatedDeviceBuffer is a wrapper over a buffer allocated by
             // DriverBufferManager (:289-295).
-            let buffer = AllocatedDeviceBuffer::new(self.buffer_manager.as_ref(), specs)?;
+            let buffer = ManagedBuffer::allocated_new(bm, *specs)?;
             let mut dev_buffer = buffer.get_buffer();
-            let count = dev_buffer.size() as usize;
-            self.buffer_manager
-                .copy(&mut dev_buffer, &blob.bytes()[offset..offset + count], count);
-            return Ok(Box::new(buffer));
+            let count = dev_buffer.size();
+            bm.copy(
+                &mut dev_buffer,
+                &blob.bytes()[offset..offset + count],
+            )?;
+            return Ok(buffer);
         }
 
         if blob.has_backing_store() {
             // StaticBuffer is a wrapper over a raw pointer (:297-301).
-            return Ok(Box::new(StaticBuffer::new(start, specs)));
+            return Ok(ManagedBuffer::static_new(start as *mut u8, *specs));
         }
 
-        // DynamicBuffer is a wrapper over a std::vector (:303-308).
-        Ok(Box::new(DynamicBuffer::new(specs, &blob.bytes()[offset..])))
-    }
-
-    // elf_parser.cpp:311-319
-    fn read_external(&mut self, offset: usize, buffer: &mut DeviceBuffer) -> Result<(), ElfParserError> {
-        let size = buffer.size() as usize;
-        if size > self.size || offset > self.size - size {
-            return Err(ElfParserError::access("Read request out of bounds"));
-        }
-
-        // memcpy(devBuffer.cpu_addr(), blobContainer->ptr + offset, size).
+        // DynamicBuffer is a wrapper over a std::vector (:303-308); the C++
+        // memcpys the section bytes in after construction.
+        let buffer = ManagedBuffer::dynamic_new(*specs)?;
         unsafe {
             std::ptr::copy_nonoverlapping(
                 self.blob_container.bytes().as_ptr().add(offset),
-                buffer.cpu_addr() as *mut u8,
-                buffer.size() as usize,
+                buffer.get_buffer().cpu_addr(),
+                specs.size as usize,
             );
         }
-        Ok(())
+        Ok(buffer)
     }
 }
 
@@ -1329,21 +942,17 @@ fn to_arch_kind(device_id: u32) -> ArchKind {
 }
 
 // elf_parser.hpp:143-153 (toVersion<elf::Version>)
-fn to_version(ver: u64) -> ElfVersion {
+fn to_version(ver: u64) -> Version {
     let major = (ver >> 16) & u64::from(u16::MAX);
     let minor = ver & u64::from(u16::MAX);
-    ElfVersion {
-        major: major as u32,
-        minor: minor as u32,
-        patch: 0,
-    }
+    Version::new(major as u32, minor as u32, 0)
 }
 
 // elf_parser.cpp:381-429
 fn create_host_parsed_inference(
-    buffer: &dyn ElfBufferManager,
-    access: &mut dyn ElfAccessManager,
-    ctx: &dyn VpuDeviceContext,
+    ctx: &VpuDeviceContext,
+    buffer_manager: &Arc<DriverBufferManager>,
+    access: &DriverAccessManager,
     error_msg: &mut String,
     factory: &HostParsedInferenceFactory,
 ) -> Result<Option<Arc<dyn HostParsedInference>>, ElfParserError> {
@@ -1357,10 +966,11 @@ fn create_host_parsed_inference(
     let caps = ctx.get_device_capabilities();
     dev_desc.device_id = caps.device_id;
     dev_desc.revision = caps.device_revision;
-    // std::bitset<32>(tileConfig).count() (:395-396).
+    // std::bitset<32>(tileConfig).count() (:395-396). initializeCaps already
+    // inverted the KMD fuse-off mask, so tile_config counts ENABLED tiles.
     dev_desc.tile_count = caps.tile_config.count_ones();
 
-    match factory(buffer, access, config, &dev_desc) {
+    match factory(buffer_manager.clone(), access, config, &dev_desc) {
         Ok(hpi) => Ok(Some(hpi)),
         // catch (const elf::AllocError &) -> ZE_RESULT_ERROR_OUT_OF_HOST_MEMORY (:401-405).
         Err(e) if e.kind == ElfParserErrorKind::Alloc => {
@@ -1703,7 +1313,7 @@ fn fill_network_properties(net_tensor: &TensorRef, prop: &mut GraphArgumentPrope
 }
 
 // elf_parser.cpp:717-734
-fn fill_ov_node_properties(node: &OVNode, prop: &mut GraphArgumentProperties) {
+fn fill_ov_node_properties(node: &OvNode, prop: &mut GraphArgumentProperties) {
     copy_bytes(&mut prop.debug_friendly_name, &node.friendly_name);
 
     let mut tensor_names_count = node.tensor_names_count;
@@ -1805,7 +1415,7 @@ fn get_argument_metadata(
 
     // The convert lambda (:806-844).
     fn convert(
-        node: &OVNode,
+        node: &OvNode,
         type_: ZeGraphArgumentType,
         arg: &mut ZeGraphArgumentMetadata,
     ) -> bool {
@@ -1814,8 +1424,9 @@ fn get_argument_metadata(
 
         copy_bytes(&mut arg.friendly_name, &node.friendly_name);
 
-        for (node_type, metadata_type) in TO_METADATA_TYPE {
-            if node_type == node.type_ {
+        let node_type = OVNodeType::from_u32(node.node_type);
+        for (ov_type, metadata_type) in TO_METADATA_TYPE {
+            if ov_type == node_type {
                 arg.data_type = metadata_type;
                 break;
             }
@@ -1826,7 +1437,8 @@ fn get_argument_metadata(
             return false;
         }
         let shape_size = node.shape_size as usize;
-        arg.shape[..shape_size].copy_from_slice(&node.shape[..shape_size]);
+        let shape: [u64; 8] = node.shape;
+        arg.shape[..shape_size].copy_from_slice(&shape[..shape_size]);
         arg.shape_size = node.shape_size;
 
         if node.tensor_names_count > ZE_MAX_GRAPH_TENSOR_NAMES_SIZE as u32 {
@@ -1877,87 +1489,11 @@ fn get_argument_metadata(
 }
 
 // ---------------------------------------------------------------------------
-// Profiling query + command placeholders (graph.cpp / inference_execute.cpp
-// boundaries).
-// ---------------------------------------------------------------------------
-
-/// GraphProfilingQuery (graph.hpp) subset used by applyInputOutputs.
-#[derive(Default)]
-pub struct GraphProfilingQuery {
-    pub bo: Option<Arc<Mutex<Bo>>>,
-    pub query_ptr: usize,
-    pub size: u64,
-}
-
-impl GraphProfilingQuery {
-    pub fn get_bo(&self) -> Option<Arc<Mutex<Bo>>> {
-        self.bo.clone()
-    }
-    pub fn get_query_ptr(&self) -> usize {
-        self.query_ptr
-    }
-    pub fn get_size(&self) -> u64 {
-        self.size
-    }
-}
-
-/// VPU::VPUCommand placeholder — the zeolite CmdBuffer (cmd.rs) is the real
-/// command representation; this only models the nullability of the C++
-/// shared_ptr returns.
-#[derive(Debug, Default)]
-pub struct VpuCommand;
-
-/// VPU::VPUInferenceExecute (inference_execute.cpp) — the command object
-/// produced by ElfParser::createInferenceExecuteCommand. TRAIT BOUNDARY: the
-/// actual command-buffer emission lives in cmd.rs
-/// (CmdBuffer::add_inference_execute_cmd).
-pub struct VpuInferenceExecute {
-    pub cmd_hpi: Arc<dyn HostParsedInference>,
-    pub input_ptrs: Vec<usize>,
-    pub output_ptrs: Vec<usize>,
-    pub input_strides: ArgumentStridesMap,
-    pub output_strides: ArgumentStridesMap,
-    pub profiling_query: Option<GraphProfilingQuery>,
-    pub inference_id: u64,
-    pub bos: Vec<Arc<Mutex<Bo>>>,
-    pub optimize_for_dynamic_shapes: bool,
-}
-
-impl VpuInferenceExecute {
-    /// VPUInferenceExecute::create (inference_execute.cpp) — shared_from_this
-    /// becomes the &ElfParser parameter.
-    pub fn create(
-        _parser: &ElfParser,
-        cmd_hpi: Arc<dyn HostParsedInference>,
-        input_ptrs: &[usize],
-        output_ptrs: &[usize],
-        input_strides: &ArgumentStridesMap,
-        output_strides: &ArgumentStridesMap,
-        profiling_query: Option<GraphProfilingQuery>,
-        inference_id: u64,
-        bos: Vec<Arc<Mutex<Bo>>>,
-        optimize_for_dynamic_shapes: bool,
-    ) -> Option<VpuInferenceExecute> {
-        Some(VpuInferenceExecute {
-            cmd_hpi,
-            input_ptrs: input_ptrs.to_vec(),
-            output_ptrs: output_ptrs.to_vec(),
-            input_strides: input_strides.clone(),
-            output_strides: output_strides.clone(),
-            profiling_query,
-            inference_id,
-            bos,
-            optimize_for_dynamic_shapes,
-        })
-    }
-}
-
-// ---------------------------------------------------------------------------
 // ElfParser (elf_parser.cpp:331-1196, elf_parser.hpp:69-141).
 // ---------------------------------------------------------------------------
 
 pub struct ElfParser {
-    ctx: Arc<dyn VpuDeviceContext>,
+    ctx: Arc<VpuDeviceContext>,
     buffer_manager: Arc<DriverBufferManager>,
     access_manager: DriverAccessManager,
     hpi_manager: HostParsedInferenceManager,
@@ -1968,14 +1504,15 @@ pub struct ElfParser {
 impl ElfParser {
     // elf_parser.cpp:331-342
     pub fn new(
-        ctx: Arc<dyn VpuDeviceContext>,
+        ctx: Arc<VpuDeviceContext>,
         buffer: Arc<DriverBufferManager>,
         access: DriverAccessManager,
         hpi: Arc<dyn HostParsedInference>,
     ) -> Result<ElfParser, ElfParserError> {
-        let Some(inference_id) = ctx.get_unique_inference_id() else {
+        let mut inference_id = 0u64;
+        if !ctx.get_unique_inference_id(&mut inference_id) {
             return Err(ElfParserError::ze(ZeResult::ErrorUnknown, "getUniqueInferenceId failed"));
-        };
+        }
         Ok(ElfParser {
             hpi_manager: HostParsedInferenceManager::new(hpi, buffer.clone()),
             ctx,
@@ -2003,37 +1540,32 @@ impl ElfParser {
     }
 
     // elf_parser.cpp:520-533. Graph::initialize's nullptr check (graph.cpp:840)
-    // is folded into the Err for the None case.
+    // is folded into the Err for the None case. Returns the parser unwrapped
+    // (Graph::initialize still needs &mut for parse() before sharing it).
     pub fn get_elf_parser(
-        ctx: &Arc<dyn VpuDeviceContext>,
+        ctx: &Arc<VpuDeviceContext>,
         blob: &Arc<BlobContainer>,
         log_buffer: &mut String,
         factory: &HostParsedInferenceFactory,
     ) -> Result<ElfParser, ElfParserError> {
         let buffer_manager = Arc::new(DriverBufferManager::new(ctx.clone()));
-        let mut access_manager = DriverAccessManager::new(blob.clone(), buffer_manager.clone());
+        let access_manager = DriverAccessManager::new(blob.clone(), buffer_manager.clone());
         let hpi = create_host_parsed_inference(
-            buffer_manager.as_ref(),
-            &mut access_manager,
             ctx.as_ref(),
+            &buffer_manager,
+            &access_manager,
             log_buffer,
             factory,
         )?;
         if let Some(hpi) = hpi {
-            return ElfParser::new(ctx.clone(), buffer_manager, access_manager, hpi);
+            let parser = ElfParser::new(ctx.clone(), buffer_manager, access_manager, hpi)?;
+            return Ok(parser);
         }
 
         Err(ElfParserError::ze(
             ZeResult::ErrorInvalidArgument,
             "Failed to get parser",
         ))
-    }
-
-    // elf_parser.cpp:535-537
-    pub fn get_elf_ver(device_id: u32) -> VersionsProvider {
-        VersionsProvider {
-            arch_kind: to_arch_kind(device_id),
-        }
     }
 
     // elf_parser.cpp:875-889
@@ -2054,12 +1586,12 @@ impl ElfParser {
     }
 
     // elf_parser.cpp:891-895
-    pub fn find_buffer(&self, ptr: usize) -> Option<Arc<Mutex<Bo>>> {
+    pub fn find_buffer(&self, ptr: usize) -> Option<Arc<VpuBufferObject>> {
         self.buffer_manager.find_buffer(ptr)
     }
 
     // elf_parser.cpp:897-900
-    pub fn get_shared_scratch_size(&self) -> HashMap<VpuBoType, u64> {
+    pub fn get_shared_scratch_size(&self) -> HashMap<BoType, usize> {
         self.buffer_manager.shared_scratch_size()
     }
 
@@ -2067,7 +1599,7 @@ impl ElfParser {
     pub fn update_shared_scratch_buffers(
         &self,
         cmd_hpi: &Arc<dyn HostParsedInference>,
-        scratch_buffers: &HashMap<VpuBoType, Arc<Mutex<Bo>>>,
+        scratch_buffers: &HashMap<BoType, Arc<VpuBufferObject>>,
     ) -> Result<(), ElfParserError> {
         let mut buffers: Vec<DeviceBuffer> = Vec::new();
 
@@ -2079,10 +1611,12 @@ impl ElfParser {
             let base_vpu_addr = scratch_buffers
                 .get(&s.type_)
                 .expect("scratch buffer for collected slice") // std::map::at
-                .lock()
-                .unwrap()
-                .vpu_addr;
-            buffers.push(DeviceBuffer::new(0, base_vpu_addr + s.offset, 0));
+                .get_vpu_addr();
+            buffers.push(DeviceBuffer::new(
+                std::ptr::null_mut(),
+                base_vpu_addr + s.offset,
+                0,
+            ));
         }
 
         // The C++ catch chain (:950-958) converts every failure into
@@ -2105,13 +1639,13 @@ impl ElfParser {
         output_ptrs: &[usize],
         input_strides: &ArgumentStridesMap,
         output_strides: &ArgumentStridesMap,
-        profiling_query: Option<&mut GraphProfilingQuery>,
-        bos: &mut Vec<Arc<Mutex<Bo>>>,
+        profiling_query: Option<&GraphProfilingQuery>,
+        bos: &mut Vec<Arc<VpuBufferObject>>,
     ) -> bool {
         // getDeviceBuffers lambda (:969-992).
         let get_device_buffers = |ptrs: &[usize],
                                   buffers: &mut Vec<DeviceBuffer>,
-                                  bos: &mut Vec<Arc<Mutex<Bo>>>|
+                                  bos: &mut Vec<Arc<VpuBufferObject>>|
          -> bool {
             buffers.reserve(ptrs.len());
 
@@ -2120,14 +1654,14 @@ impl ElfParser {
             }
 
             for i in 0..ptrs.len() {
-                let Some(bo) = self.ctx.find_buffer_object(ptrs[i]) else {
+                let Some(bo) = self.ctx.find_buffer_object(ptrs[i] as *const c_void) else {
                     return false; // "Failed to find a user buffer" (:979-981).
                 };
 
                 bos.push(bo.clone());
 
-                let vpu_addr = bo_vpu_addr_at(&bo.lock().unwrap(), ptrs[i]);
-                buffers[i] = DeviceBuffer::new(ptrs[i], vpu_addr, 0);
+                let vpu_addr = bo_vpu_addr_at(&bo, ptrs[i]);
+                buffers[i] = DeviceBuffer::new(ptrs[i] as *mut u8, vpu_addr, 0);
             }
 
             true
@@ -2160,12 +1694,9 @@ impl ElfParser {
             }
 
             profiling_device_buffers.push(DeviceBuffer::new(
-                profiling_mem_ptr,
-                bo_vpu_addr_at(
-                    &profiling_bo.as_ref().unwrap().lock().unwrap(),
-                    profiling_mem_ptr,
-                ),
-                profiling_query.get_size(),
+                profiling_mem_ptr as *mut u8,
+                bo_vpu_addr_at(profiling_bo.as_ref().unwrap(), profiling_mem_ptr),
+                profiling_query.get_size() as usize,
             ));
             bos.push(profiling_bo.unwrap());
         }
@@ -2182,22 +1713,24 @@ impl ElfParser {
         }
     }
 
-    // elf_parser.cpp:1052-1104
+    // elf_parser.cpp:1052-1104 (createInferenceExecuteCommand) + the
+    // VPUInferenceExecute::create call (inference_execute.cpp:68-103).
+    // shared_from_this() becomes self: &Arc<Self>.
     pub fn create_inference_execute_command(
-        &self,
+        self: &Arc<Self>,
         input_ptrs: &[usize],
         output_ptrs: &[usize],
         input_strides: &ArgumentStridesMap,
         output_strides: &ArgumentStridesMap,
-        profiling_query: Option<&mut GraphProfilingQuery>,
+        profiling_query: Option<&GraphProfilingQuery>,
         optimize_for_dynamic_shapes: bool,
-    ) -> Option<VpuInferenceExecute> {
+    ) -> Option<Arc<VpuInferenceExecute>> {
         let cmd_hpi = self.hpi_manager.acquire()?;
         // "Failed to acquire HostParsedInference" (:1060-1063) — None above.
 
-        let mut bos: Vec<Arc<Mutex<Bo>>> = Vec::new();
+        let mut bos: Vec<Arc<VpuBufferObject>> = Vec::new();
         let hpi_buffer = cmd_hpi.get_parsed_inference();
-        let bo = self.find_buffer(hpi_buffer.cpu_addr())?; // (:1067-1071)
+        let bo = self.find_buffer(hpi_buffer.cpu_addr() as usize)?; // (:1067-1071)
         bos.push(bo);
 
         for buffer in cmd_hpi.get_allocated_buffers() {
@@ -2208,21 +1741,24 @@ impl ElfParser {
                 continue;
             }
 
-            let bo = self.find_buffer(buffer.cpu_addr())?; // (:1081-1085)
+            let bo = self.find_buffer(buffer.cpu_addr() as usize)?; // (:1081-1085)
             bos.push(bo);
         }
 
-        // shared_from_this() becomes &self (:1090-1099).
+        let input_c: Vec<*const c_void> = input_ptrs.iter().map(|&p| p as *const c_void).collect();
+        let output_c: Vec<*const c_void> = output_ptrs.iter().map(|&p| p as *const c_void).collect();
+
+        // inference_execute.cpp:68-103 create — applyInputOutputs then ctor.
         VpuInferenceExecute::create(
-            self,
-            cmd_hpi,
-            input_ptrs,
-            output_ptrs,
+            self.clone(),
+            &cmd_hpi,
+            &input_c,
+            &output_c,
             input_strides,
             output_strides,
-            profiling_query.map(|q| std::mem::take(q)),
+            profiling_query.cloned(),
             self.inference_id,
-            bos,
+            &bos,
             optimize_for_dynamic_shapes,
         )
     }
@@ -2273,37 +1809,72 @@ impl ElfParser {
         self.hpi_manager.load()
     }
 
-    // elf_parser.cpp:1145-1151
-    pub fn allocate_init_command(&self, _ctx: &dyn VpuDeviceContext) -> Option<VpuCommand> {
-        self.initialize().ok()?;
-        // No initialize command for elf, return empty command that will be
-        // ignored (:1149-1150).
-        Some(VpuCommand)
-    }
-
-    // elf_parser.cpp:1153-1166
-    pub fn allocate_execute_command(
-        &self,
-        input_args: &[usize],
-        output_args: &[usize],
-        input_strides: &ArgumentStridesMap,
-        output_strides: &ArgumentStridesMap,
-        profiling_query: Option<&mut GraphProfilingQuery>,
-        optimize_for_dynamic_shapes: bool,
-    ) -> Option<VpuInferenceExecute> {
-        self.create_inference_execute_command(
-            input_args,
-            output_args,
-            input_strides,
-            output_strides,
-            profiling_query,
-            optimize_for_dynamic_shapes,
-        )
+    // elf_parser.cpp:1145-1151 — no initialize command for elf, an empty
+    // command would be returned and ignored; the Rust port makes the
+    // no-command explicit.
+    pub fn allocate_init_command(&self) -> Result<(), ElfParserError> {
+        self.initialize()
     }
 
     // elf_parser.hpp:128
     pub fn get_blob_name(&self) -> &str {
         &self.blob_name
+    }
+
+    /// Access to the HPI manager head (graph.cpp:860-866 parserInitialize is
+    /// load(); this exposes the parsed inference for diagnostics).
+    pub fn hpi_head(&self) -> Arc<dyn HostParsedInference> {
+        self.hpi_manager.head()
+    }
+}
+
+/// The L0::ElfParser surface VPUInferenceExecute calls
+/// (inference_execute.hpp:88-128), implemented by the translated ElfParser.
+impl CommandElfParser for ElfParser {
+    /// elf_parser.hpp:118-127 applyInputOutputs.
+    fn apply_input_outputs(
+        &self,
+        hpi: &Arc<dyn HostParsedInference>,
+        inputs: &[*const c_void],
+        outputs: &[*const c_void],
+        input_strides: &ArgumentStridesMap,
+        output_strides: &ArgumentStridesMap,
+        profiling_query: Option<&GraphProfilingQuery>,
+        user_bos: &mut Vec<Arc<VpuBufferObject>>,
+    ) -> bool {
+        let input_ptrs: Vec<usize> = inputs.iter().map(|p| *p as usize).collect();
+        let output_ptrs: Vec<usize> = outputs.iter().map(|p| *p as usize).collect();
+        ElfParser::apply_input_outputs(
+            self,
+            hpi,
+            &input_ptrs,
+            &output_ptrs,
+            input_strides,
+            output_strides,
+            profiling_query,
+            user_bos,
+        )
+    }
+
+    /// elf_parser.hpp:88 getSharedScratchSize (owned copy; the C++ returns a
+    /// const reference to the parser's map).
+    fn get_shared_scratch_size(&self) -> HashMap<BoType, usize> {
+        ElfParser::get_shared_scratch_size(self)
+    }
+
+    /// elf_parser.hpp:114-117 updateSharedScratchBuffers.
+    fn update_shared_scratch_buffers(
+        &self,
+        hpi: &Arc<dyn HostParsedInference>,
+        scratch_buffers: &HashMap<BoType, Arc<VpuBufferObject>>,
+    ) {
+        // The C++ swallows the DriverError thrown on failure here.
+        let _ = ElfParser::update_shared_scratch_buffers(self, hpi, scratch_buffers);
+    }
+
+    /// elf_parser.hpp:128 getBlobName.
+    fn get_blob_name(&self) -> &str {
+        ElfParser::get_blob_name(self)
     }
 }
 
@@ -2312,7 +1883,7 @@ impl ElfParser {
 impl Drop for ElfParser {
     fn drop(&mut self) {
         for (type_, size) in self.get_shared_scratch_size() {
-            self.ctx.scratch_cache_prune(size, type_);
+            self.ctx.scratch_cache_prune_type(size, type_);
         }
     }
 }
@@ -2335,10 +1906,10 @@ pub struct GraphDesc {
 }
 
 pub struct Graph {
-    ctx: Arc<dyn VpuDeviceContext>,
+    ctx: Arc<VpuDeviceContext>,
     desc: GraphDesc,
     blob: Option<Arc<BlobContainer>>,
-    parser: Option<ElfParser>,
+    parser: Option<Arc<ElfParser>>,
     argument_properties: Vec<GraphArgumentProperties>,
     argument_metadata: Vec<ZeGraphArgumentMetadata>,
     profiling_output_size: u32,
@@ -2351,7 +1922,7 @@ pub struct Graph {
 }
 
 impl Graph {
-    pub fn new(ctx: Arc<dyn VpuDeviceContext>, desc: GraphDesc) -> Graph {
+    pub fn new(ctx: Arc<VpuDeviceContext>, desc: GraphDesc) -> Graph {
         Graph {
             ctx,
             desc,
@@ -2376,7 +1947,10 @@ impl Graph {
         self.prop_flags |= ZE_GRAPH_PROPERTIES_FLAG_PRE_COMPILED;
         if self.desc.flags & ZE_GRAPH_FLAG_INPUT_GRAPH_PERSISTENT != 0 {
             // Check if buffer is allocated in NPU address space (:705-715).
-            if let Some(bo) = self.ctx.find_buffer_object(self.desc.input.as_ptr() as usize) {
+            if let Some(bo) = self
+                .ctx
+                .find_buffer_object(self.desc.input.as_ptr() as *const c_void)
+            {
                 return Arc::new(BlobContainer::with_npu_buffer(
                     std::mem::take(&mut self.desc.input),
                     bo,
@@ -2384,7 +1958,7 @@ impl Graph {
             }
             // Try to create buffer from user ptr (:716-727).
             if let Some(bo) = self.ctx.create_untracked_buffer_object_from_user_ptr(
-                self.desc.input.as_ptr() as usize,
+                self.desc.input.as_ptr() as *mut c_void,
                 self.desc.input.len(),
                 true,
             ) {
@@ -2465,7 +2039,7 @@ impl Graph {
             self.prop_flags |= ZE_GRAPH_PROPERTIES_FLAG_PROFILING_ENABLED;
         }
 
-        self.parser = Some(parser);
+        self.parser = Some(Arc::new(parser));
         Ok(())
     }
 
@@ -2474,17 +2048,13 @@ impl Graph {
         self.parser.as_ref().expect("parser").initialize()
     }
 
-    // graph.cpp:864-866
-    pub fn allocate_graph_init_command(&mut self, ctx: &dyn VpuDeviceContext) -> Option<VpuCommand> {
-        self.parser.as_ref().expect("parser").allocate_init_command(ctx)
-    }
-
-    // graph.cpp:868-877
+    // graph.cpp:868-877 (allocateGraphExecuteCommand ->
+    // parser->allocateExecuteCommand -> createInferenceExecuteCommand).
     pub fn allocate_graph_execute_command(
         &mut self,
-        profiling_query: Option<&mut GraphProfilingQuery>,
-    ) -> Option<VpuInferenceExecute> {
-        self.parser.as_ref().expect("parser").allocate_execute_command(
+        profiling_query: Option<&GraphProfilingQuery>,
+    ) -> Option<Arc<VpuInferenceExecute>> {
+        self.parser.as_ref().expect("parser").create_inference_execute_command(
             &self.input_args,
             &self.output_args,
             &self.input_strides,
@@ -2492,6 +2062,17 @@ impl Graph {
             profiling_query,
             self.desc.flags & ZE_GRAPH_FLAG_OPTIMIZE_FOR_DYNAMIC_SHAPES != 0,
         )
+    }
+
+    /// IGraph::setArgumentProperties (graph.cpp) — zeGraphSetArgumentProperties
+    /// stores the user pointers in inputArgs/outputArgs before execution.
+    pub fn set_argument_property(&mut self, index: u32, ptr: usize) {
+        let num_inputs = self.input_args.len() as u32;
+        if index < num_inputs {
+            self.input_args[index as usize] = ptr;
+        } else if (index - num_inputs) < self.output_args.len() as u32 {
+            self.output_args[(index - num_inputs) as usize] = ptr;
+        }
     }
 
     pub fn prop_flags(&self) -> u32 {
@@ -2503,6 +2084,9 @@ impl Graph {
     pub fn argument_properties(&self) -> &[GraphArgumentProperties] {
         &self.argument_properties
     }
+    pub fn parser(&self) -> Option<&Arc<ElfParser>> {
+        self.parser.as_ref()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2513,6 +2097,7 @@ impl Graph {
 mod tests {
     use super::*;
     use crate::elf::{SHF_ALLOC, SHF_EXECINSTR, VPU_SHF_PROC_DMA, VPU_SHF_PROC_SHAVE};
+    use crate::vpux_loader::SHARABLE_BUFFER_ENABLED;
     use crate::workload::TensorRef;
 
     // elf_parser.cpp:539-590
@@ -2632,29 +2217,29 @@ mod tests {
     // elf_parser.cpp:74-82
     #[test]
     fn buffer_type_from_section_flags() {
-        assert_eq!(DriverBufferManager::get_buffer_type(SHF_EXECINSTR), VpuBoType::WriteCombineFw);
+        assert_eq!(DriverBufferManager::get_buffer_type(SHF_EXECINSTR), BoType::WRITE_COMBINE_FW);
         assert_eq!(
             DriverBufferManager::get_buffer_type(VPU_SHF_PROC_SHAVE),
-            VpuBoType::WriteCombineShave
+            BoType::WRITE_COMBINE_SHAVE
         );
         assert_eq!(
             DriverBufferManager::get_buffer_type(VPU_SHF_PROC_DMA),
-            VpuBoType::WriteCombineDma
+            BoType::WRITE_COMBINE_DMA
         );
         assert_eq!(
             DriverBufferManager::get_buffer_type(SHF_ALLOC),
-            VpuBoType::WriteCombineDma
+            BoType::WRITE_COMBINE_DMA
         );
-        assert_eq!(DriverBufferManager::get_buffer_type(0), VpuBoType::WriteCombineDma);
+        assert_eq!(DriverBufferManager::get_buffer_type(0), BoType::WRITE_COMBINE_DMA);
         // SHF_EXECINSTR has priority over VPU_SHF_PROC_SHAVE (:75-79).
         assert_eq!(
             DriverBufferManager::get_buffer_type(SHF_EXECINSTR | VPU_SHF_PROC_SHAVE),
-            VpuBoType::WriteCombineFw
+            BoType::WRITE_COMBINE_FW
         );
         // convertToUnmappable roundtrip for the scratch path (:119).
         assert_eq!(
-            VpuBoType::WriteCombineDma.convert_to_unmappable(),
-            VpuBoType::UnmappedWriteCombineDma
+            VpuBufferObject::convert_to_unmappable(BoType::WRITE_COMBINE_DMA),
+            BoType::WRITE_COMBINE_DMA_UNMAPPABLE
         );
     }
 
@@ -2670,7 +2255,7 @@ mod tests {
         // Only DMA/SHAVE ranges take the scratch path (:108-109): a sharable
         // FW-range request (EXECINSTR) must NOT collect scratch.
         let fw_range = DriverBufferManager::get_buffer_type(SHF_EXECINSTR);
-        assert!(fw_range != VpuBoType::WriteCombineDma && fw_range != VpuBoType::WriteCombineShave);
+        assert!(fw_range != BoType::WRITE_COMBINE_DMA && fw_range != BoType::WRITE_COMBINE_SHAVE);
     }
 
     // elf_parser.cpp:363-379
@@ -2689,7 +2274,7 @@ mod tests {
     #[test]
     fn to_version_unpacks_major_minor() {
         let v = to_version((3u64 << 16) | 11);
-        assert_eq!(v, ElfVersion { major: 3, minor: 11, patch: 0 });
+        assert_eq!((v.get_major(), v.get_minor(), v.get_patch()), (3, 11, 0));
     }
 
     // elf_parser.cpp:736-779 + :802-873 via a synthetic NetworkMetadata.
@@ -2706,9 +2291,9 @@ mod tests {
         let mut net_tensor = TensorRef::new_1d("input", 16, crate::workload::DTYPE_FP16);
         net_tensor.order = 0x1342; // NHWC
 
-        let mut node = OVNode::default();
+        let mut node = OvNode::default();
         node.friendly_name[..7].copy_from_slice(b"node_in");
-        node.type_ = OVNodeType::U8;
+        node.node_type = OVNodeType::U8 as u32;
         node.shape = [1, 3, 16, 16, 0, 0, 0, 0];
         node.shape_size = 4;
         node.tensor_names_count = 1;
@@ -2723,9 +2308,9 @@ mod tests {
         metadata.m_net_outputs.push(TensorRef::new_1d("output", 4, crate::workload::DTYPE_FP32));
         metadata.m_identification.blob_name[..7].copy_from_slice(b"the.net");
 
-        let mut result_node = OVNode::default();
+        let mut result_node = OvNode::default();
         result_node.friendly_name[..8].copy_from_slice(b"node_out");
-        result_node.type_ = OVNodeType::F32;
+        result_node.node_type = OVNodeType::F32 as u32;
         result_node.shape = [4, 0, 0, 0, 0, 0, 0, 0];
         result_node.shape_size = 1;
         metadata.m_ov_results.push(result_node);
@@ -2773,7 +2358,7 @@ mod tests {
     // elf_parser.cpp:821-835 — the extension-limit failures.
     #[test]
     fn argument_metadata_limit_checks() {
-        let mut node = OVNode::default();
+        let mut node = OvNode::default();
         node.shape_size = (ZE_MAX_GRAPH_TENSOR_REF_DIMS + 1) as u32;
         let mut metadata = NetworkMetadata::default();
         metadata.m_net_inputs.push(TensorRef::new_1d("i", 1, crate::workload::DTYPE_U8));
@@ -2781,7 +2366,7 @@ mod tests {
         let mut args = Vec::new();
         assert!(!get_argument_metadata(&metadata, &mut args));
 
-        let mut node = OVNode::default();
+        let mut node = OvNode::default();
         node.tensor_names_count = (ZE_MAX_GRAPH_TENSOR_NAMES_SIZE + 1) as u32;
         let mut metadata = NetworkMetadata::default();
         metadata.m_net_inputs.push(TensorRef::new_1d("i", 1, crate::workload::DTYPE_U8));

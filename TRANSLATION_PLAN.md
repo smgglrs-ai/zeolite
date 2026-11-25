@@ -17,13 +17,13 @@ Reference checkouts (read-only):
 | uapi | `DRIVER/umd/.../linux/include/uapi/drm/ivpu_accel.h` | `uapi.rs` — translated, needs audit vs constants |
 | fw cmds | `DRIVER/umd/.../firmware/include/api/vpu_jsm_job_cmd_api.h` | `fw.rs` — translated, audit |
 | driver api/os/device/BO | `DRIVER/umd/vpu_driver/source/{os_interface,device,memory}` | **MISSING** — `device.rs`/`bo.rs` are hand-written approximations |
-| commands + cmdbuf + job | `DRIVER/umd/vpu_driver/source/command/*` (non-trace) | **MISSING** — `cmd.rs` is hand-written, flip-flopped twice |
-| context + queues | `DRIVER/umd/vpu_driver/source/device/{vpu_device_context,vpu_command_queue}.cpp` | **MISSING** — inline in `device.rs`/`main.rs` |
+| commands + cmdbuf + job | `DRIVER/umd/vpu_driver/source/command/*` (non-trace) | `src/vpu/command/**` — translated 1:1 (Stage 2), wired into the exec path (Stage 4); `cmd.rs` remains only for the legacy kmd-test `copy` path |
+| context + queues | `DRIVER/umd/vpu_driver/source/device/{vpu_device_context,vpu_command_queue}.cpp` | `src/vpu/{device_context,command_queue}.rs` — translated 1:1 (Stage 3), THE context/queue of the exec path |
 | tracing | `command_buffer_trace`, `vpu_driver_ioctl_trace`, `trace_perfetto` (~860 l) | **MISSING** |
 | elf reader/writer | `ELF/core/{src,include}` (3,129 l) | **PARTIAL** — `elf.rs` hand-written subset |
-| elf_parser | `DRIVER/umd/level_zero_driver/source/ext/elf_parser.cpp` | `elf_parser.rs` — translated 1:1 |
-| vpux_hpi | `ELF/hpi_component/*` | `vpux_hpi.rs` — translated BUT contains an internal VpuxLoader STAND-IN that must be deleted and replaced by `vpux_loader.rs` |
-| vpux_loader | `ELF/loader/src/vpux_loader.cpp` | `vpux_loader.rs` — translated 1:1, NOT WIRED IN |
+| elf_parser | `DRIVER/umd/level_zero_driver/source/ext/elf_parser.cpp` | `elf_parser.rs` — translated 1:1; DriverBufferManager/DriverAccessManager implemented over the Stage-3 context (Stage 4) |
+| vpux_hpi | `ELF/hpi_component/*` | `vpux_hpi.rs` — translated 1:1, drives vpux_loader through the elf::BufferManager/AccessManager (Stage 4 stand-in deletion) |
+| vpux_loader | `ELF/loader/src/vpux_loader.cpp` | `vpux_loader.rs` — translated 1:1, THE loader of the exec path (Stage 4) |
 | L0 api+source | `DRIVER/umd/level_zero_driver/{api,source}` (18,440 l non-trace) | **MISSING** |
 
 ## Hard rules (each one is a bug we already paid for)

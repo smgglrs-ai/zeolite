@@ -17,6 +17,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::mem::size_of;
+use std::sync::Arc;
 
 use crate::elf::{
     Ehdr64, Rela64, Shdr64, Sym64, VPU_SHF_JIT, VPU_SHF_PROFOUTPUT, VPU_SHF_USERINPUT,
@@ -46,7 +47,7 @@ const SHN_UNDEF: u32 = 0; // section_header.hpp:52
 const VPU_RT_SYMTAB: u32 = 0xff20;
 
 /// SHARABLE_BUFFER_ENABLED = 1 << 32 (buffer_specs.hpp:13).
-const SHARABLE_BUFFER_ENABLED: u64 = 1u64 << 32;
+pub const SHARABLE_BUFFER_ENABLED: u64 = 1u64 << 32;
 
 // --- relocation types (vpu_extensions.hpp:23-197), only R_VPU_64 is in elf.rs
 
@@ -182,6 +183,11 @@ pub struct DeviceBuffer {
     user_strides: Option<DeviceBufferStrides>,
 }
 
+// The cpu_addr raw pointer is a plain address value (the C++ class is copied
+// around freely across threads); safe to share.
+unsafe impl Send for DeviceBuffer {}
+unsafe impl Sync for DeviceBuffer {}
+
 impl Default for DeviceBuffer {
     /// DeviceBuffer() (device_buffer.hpp:28).
     fn default() -> Self {
@@ -265,10 +271,11 @@ pub struct BufferDetails {
 
 // --- BufferManager (loader/include/vpux_headers/buffer_manager.hpp) -----------
 
-/// buffer_manager.hpp:15-41. The DriverApi/BufferManager callback interface,
-/// stubbed as a Rust trait: the driver-side implementation owns the actual
-/// device allocations (in zeolite that would be Bo-based).
-pub trait BufferManager {
+/// buffer_manager.hpp:15-41. The elf::BufferManager callback interface; the
+/// driver-side implementation (elf_parser.cpp DriverBufferManager) owns the
+/// actual device allocations. Send + Sync so a VpuxLoader can be held inside
+/// shared (Arc) HostParsedInference objects, as the C++ shared_ptrs are.
+pub trait BufferManager: Send + Sync {
     /// allocate (buffer_manager.hpp:17).
     fn allocate(&self, specs: &BufferSpecs) -> Result<DeviceBuffer, LoaderError>;
     /// deallocate (buffer_manager.hpp:18).
@@ -480,8 +487,10 @@ impl ManagedBuffer {
 // --- AccessManager (core/include/vpux_elf/accessor.hpp) -------------------------
 
 /// AccessManager (accessor.hpp:27-43). `read` covers both readInternal's data
-/// fetch and readExternal; the loader only ever reads.
-pub trait AccessManager {
+/// fetch and readExternal; the loader only ever reads. Send + Sync: the
+/// driver's DriverAccessManager is shared between the ElfParser and every
+/// loader's Reader (a raw pointer in C++, an Arc/Box here).
+pub trait AccessManager: Send + Sync {
     fn size(&self) -> usize;
     /// Bulk read (used by the Reader for headers/tables and by typed
     /// section-data access).
@@ -1985,8 +1994,8 @@ impl SymTabs {
     }
 }
 
-pub struct VpuxLoader<'a> {
-    buffer_manager: &'a dyn BufferManager,
+pub struct VpuxLoader {
+    buffer_manager: Arc<dyn BufferManager>,
     reader: Reader,
     /// DeviceBufferContainer m_inferBufferContainer (vpux_loader.hpp:108).
     infer_buffer_container: DeviceBufferContainer,
@@ -2007,12 +2016,15 @@ pub struct VpuxLoader<'a> {
     scratch_relocations: Option<HashMap<usize, Vec<usize>>>,
 }
 
-impl<'a> VpuxLoader<'a> {
+impl VpuxLoader {
     /// VPUXLoader(AccessManager*, BufferManager*) (vpux_loader.cpp:524-565).
+    /// The C++ stores the raw BufferManager*; the Rust port owns an Arc so
+    /// the loader can outlive the borrows of its creator (HostParsedInference
+    /// holds it behind an Arc).
     pub fn new(
         accessor: Box<dyn AccessManager>,
-        buffer_manager: &'a dyn BufferManager,
-    ) -> Result<VpuxLoader<'a>, LoaderError> {
+        buffer_manager: Arc<dyn BufferManager>,
+    ) -> Result<VpuxLoader, LoaderError> {
         let mut loader = VpuxLoader {
             buffer_manager,
             reader: Reader::new(accessor)?,
@@ -2078,8 +2090,8 @@ impl<'a> VpuxLoader<'a> {
     /// Convenience ctor over an in-memory blob (DDRAccessManager).
     pub fn from_blob(
         blob: Vec<u8>,
-        buffer_manager: &'a dyn BufferManager,
-    ) -> Result<VpuxLoader<'a>, LoaderError> {
+        buffer_manager: Arc<dyn BufferManager>,
+    ) -> Result<VpuxLoader, LoaderError> {
         Self::new(Box::new(DdrAccessManager::new(blob)), buffer_manager)
     }
 
@@ -2170,7 +2182,7 @@ impl<'a> VpuxLoader<'a> {
                         .infer_buffer_container
                         .safe_init_buffer_info_at_index(section_ctr)?;
                     let buffer = DeviceBufferContainer::build_allocated_device_buffer(
-                        self.buffer_manager,
+                        self.buffer_manager.as_ref(),
                         BufferSpecs::new(section_alignment, section_size, section_flags),
                     )?;
 
@@ -2455,7 +2467,7 @@ impl<'a> VpuxLoader<'a> {
     /// VPUXLoader::loadBuffers (vpux_loader.cpp:986-1027).
     fn load_buffers(&mut self) -> Result<(), LoaderError> {
         // Split borrows: reader (immutable) + the two containers (mutable).
-        let bm = self.buffer_manager;
+        let bm: &dyn BufferManager = self.buffer_manager.as_ref();
         let reader = &self.reader;
         let infer = &mut self.infer_buffer_container;
         let backup = &mut self.backup_buffer_container;
@@ -2548,7 +2560,7 @@ impl<'a> VpuxLoader<'a> {
     /// the C++ clone constructors, which the Rust port omits (see module
     /// docs); kept for parity.
     fn reload_new_buffers(&mut self) -> Result<(), LoaderError> {
-        let bm = self.buffer_manager;
+        let bm: &dyn BufferManager = self.buffer_manager.as_ref();
         let infer = &mut self.infer_buffer_container;
         let backup = &self.backup_buffer_container;
 
@@ -2638,7 +2650,7 @@ impl<'a> VpuxLoader<'a> {
                 .buffer
                 .as_ref()
                 .ok_or_else(|| err(ErrorKind::Range, "missing target section buffer"))?;
-            target_section_buf.lock(self.buffer_manager);
+            target_section_buf.lock(&*self.buffer_manager);
 
             let target_section_addr = target_section_buf.get_buffer().cpu_addr();
 
@@ -2701,7 +2713,7 @@ impl<'a> VpuxLoader<'a> {
                 reloc_func(relocation_target_addr, &target_symbol, addend)?;
             }
 
-            target_section_buf.unlock(self.buffer_manager);
+            target_section_buf.unlock(&*self.buffer_manager);
         }
         Ok(())
     }
@@ -2764,7 +2776,7 @@ impl<'a> VpuxLoader<'a> {
                 .buffer
                 .as_ref()
                 .ok_or_else(|| err(ErrorKind::Range, "missing target section buffer"))?;
-            target_section_buf.lock(self.buffer_manager);
+            target_section_buf.lock(&*self.buffer_manager);
 
             let target_section_addr = target_section_buf.get_buffer().cpu_addr();
 
@@ -2883,7 +2895,7 @@ impl<'a> VpuxLoader<'a> {
                 reloc_func(relocation_target_addr, &target_symbol, addend)?;
             }
 
-            target_section_buf.unlock(self.buffer_manager);
+            target_section_buf.unlock(&*self.buffer_manager);
         }
         Ok(())
     }
@@ -3012,7 +3024,7 @@ impl<'a> VpuxLoader<'a> {
                 .buffer
                 .as_ref()
                 .ok_or_else(|| err(ErrorKind::Range, "missing target section buffer"))?;
-            target_section_buf.lock(self.buffer_manager);
+            target_section_buf.lock(&*self.buffer_manager);
 
             let target_section_addr = target_section_buf.get_buffer().cpu_addr();
             let target_section_size = target_section_buf.get_buffer().size();
@@ -3050,7 +3062,7 @@ impl<'a> VpuxLoader<'a> {
                     resolve_runtime_symbol,
                     apply_relocation,
                 );
-                target_section_buf.unlock(self.buffer_manager);
+                target_section_buf.unlock(&*self.buffer_manager);
                 res?;
             } else if sym_tab_section_hdr.sh_type == crate::elf::VPU_SHT_DMA_SYMBOLS {
                 // resolveDmaSymbol (vpux_loader.cpp:1520-1536).
@@ -3104,10 +3116,10 @@ impl<'a> VpuxLoader<'a> {
                     resolve_dma_symbol,
                     apply_dma_relocation,
                 );
-                target_section_buf.unlock(self.buffer_manager);
+                target_section_buf.unlock(&*self.buffer_manager);
                 res?;
             } else {
-                target_section_buf.unlock(self.buffer_manager);
+                target_section_buf.unlock(&*self.buffer_manager);
                 return Err(err(
                     ErrorKind::Reloc,
                     "Relocation section references unknown symtab section format",
@@ -3211,7 +3223,7 @@ impl<'a> VpuxLoader<'a> {
         if let Some(section_indexes) = self.section_map.get(&sec_type) {
             for &section_index in section_indexes {
                 if let Some(section_buffer) =
-                    self.reader.get_data_buffer(self.buffer_manager, section_index, false)?
+                    self.reader.get_data_buffer(&*self.buffer_manager, section_index, false)?
                 {
                     ret_vector.push(section_buffer);
                 }
@@ -3229,6 +3241,38 @@ impl<'a> VpuxLoader<'a> {
     /// getInferencesMayBeRunInParallel (vpux_loader.cpp:1643-1645).
     pub fn get_inferences_may_be_run_in_parallel(&self) -> bool {
         self.inferences_may_be_run_in_parallel
+    }
+
+    /// Section lookup by name over the Reader's translated surface
+    /// (reader.hpp:53-55 Section::getName + :60-66 getData) — the C++
+    /// VPUXLoader hands out Section objects; the index-based Rust Reader
+    /// exposes the same data through this helper.
+    pub fn get_section_data_by_name(&self, name: &str) -> Option<Vec<u8>> {
+        for idx in 0..self.reader.get_sections_num() {
+            if self.reader.section_name(idx).ok()? == name {
+                return self.reader.get_data::<u8>(idx).ok();
+            }
+        }
+        None
+    }
+
+    /// The ALLOCATED device buffer of a named section (Section::getName +
+    /// the infer buffer container): reads through this return the live,
+    /// relocated bytes — the counterpart of the C++ handing out the loaded
+    /// Section's ManagedBuffer.
+    pub fn get_section_buffer_by_name(&self, name: &str) -> Option<DeviceBuffer> {
+        for idx in 0..self.reader.get_sections_num() {
+            if self.reader.section_name(idx).ok()? == name {
+                return self
+                    .infer_buffer_container
+                    .get_buffer_info_from_index(idx)
+                    .ok()?
+                    .buffer
+                    .as_ref()
+                    .map(|b| b.get_buffer());
+            }
+        }
+        None
     }
 
     /// updateSharedScratchBuffers (vpux_loader.cpp:1647-1669).
@@ -3308,16 +3352,16 @@ impl JitSymbol for DmaSymbolEntry {
 /// AllocatedDeviceBuffer destruction (managed_buffer.cpp:63-66) — Rust has no
 /// destructor back-reference to the BufferManager, so the loader's Drop
 /// performs the deallocations the C++ destructors would have done.
-impl<'a> Drop for VpuxLoader<'a> {
+impl Drop for VpuxLoader {
     fn drop(&mut self) {
         for (_, info) in self.infer_buffer_container.iter_mut() {
             if let Some(b) = info.buffer.as_mut() {
-                b.deallocate(self.buffer_manager);
+                b.deallocate(&*self.buffer_manager);
             }
         }
         for (_, info) in self.backup_buffer_container.iter_mut() {
             if let Some(b) = info.buffer.as_mut() {
-                b.deallocate(self.buffer_manager);
+                b.deallocate(&*self.buffer_manager);
             }
         }
     }
@@ -3327,10 +3371,11 @@ impl<'a> Drop for VpuxLoader<'a> {
 mod tests {
     use super::*;
     use crate::elf::{
-        build_elf, Rela64, SectionSpec, Shdr64, Sym64, SHT_PROGBITS, SHT_RELA, SHT_SYMTAB,
+        build_elf, Rela64, SectionSpec, Sym64, SHT_PROGBITS, SHT_RELA, SHT_SYMTAB,
         VPU_SHF_USERINPUT, VPU_STT_ENTRY,
     };
-    use std::cell::{Cell, RefCell};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::Mutex;
     use std::mem::{offset_of, size_of};
 
     // --- C++ static_assert pins -------------------------------------------------
@@ -3460,37 +3505,37 @@ mod tests {
     // --- end-to-end load with a fake BufferManager -------------------------------
 
     /// A host-side BufferManager: carves 64-aligned buffers out of an arena
-    /// and hands out monotonically increasing fake VPU addresses.
+    /// and hands out monotonically increasing fake VPU addresses. Send + Sync
+    /// (Mutex/atomics) because the BufferManager trait is shared behind Arc.
     struct FakeBufferManager {
-        arena: RefCell<Vec<u8>>,
-        cursor: Cell<usize>,
-        next_vpu: Cell<u64>,
+        arena: Mutex<Vec<u8>>,
+        cursor: AtomicUsize,
+        next_vpu: AtomicU64,
     }
 
     impl FakeBufferManager {
         fn new() -> FakeBufferManager {
             FakeBufferManager {
-                arena: RefCell::new(vec![0u8; 1 << 20]),
-                cursor: Cell::new(0),
-                next_vpu: Cell::new(0x1_0000_0000),
+                arena: Mutex::new(vec![0u8; 1 << 20]),
+                cursor: AtomicUsize::new(0),
+                next_vpu: AtomicU64::new(0x1_0000_0000),
             }
         }
     }
 
     impl BufferManager for FakeBufferManager {
         fn allocate(&self, specs: &BufferSpecs) -> Result<DeviceBuffer, LoaderError> {
-            let mut cursor = self.cursor.get();
+            let mut cursor = self.cursor.load(Ordering::Relaxed);
             cursor = (cursor + 63) & !63;
             let size = specs.size as usize;
             let base = cursor;
             cursor += size.max(64);
-            self.cursor.set(cursor);
+            self.cursor.store(cursor, Ordering::Relaxed);
             let cpu = {
-                let arena = self.arena.borrow();
+                let arena = self.arena.lock().unwrap();
                 unsafe { arena.as_ptr().add(base) as *mut u8 }
             };
-            let vpu = self.next_vpu.get();
-            self.next_vpu.set(vpu + 0x10_0000);
+            let vpu = self.next_vpu.fetch_add(0x10_0000, Ordering::Relaxed);
             Ok(DeviceBuffer::new(cpu, vpu, size))
         }
         fn deallocate(&self, _dev: &mut DeviceBuffer) {}
@@ -3562,7 +3607,7 @@ mod tests {
         let blob = build_elf(vec![text, symtab_spec, rela_spec]);
 
         let bm = FakeBufferManager::new();
-        let mut loader = VpuxLoader::from_blob(blob, &bm).unwrap();
+        let mut loader = VpuxLoader::from_blob(blob, Arc::new(bm)).unwrap();
         loader.load(&[], false, &[], false).unwrap();
 
         // getEntry: entry symbol shndx -> text buffer.
@@ -3626,7 +3671,7 @@ mod tests {
         let blob = build_elf(vec![text, symtab_spec, rela_spec]);
 
         let bm = FakeBufferManager::new();
-        let mut loader = VpuxLoader::from_blob(blob, &bm).unwrap();
+        let mut loader = VpuxLoader::from_blob(blob, Arc::new(bm)).unwrap();
         loader.load(&[], false, &[], false).unwrap();
 
         // earlyFetchIO registered one input descriptor of size 128
@@ -3656,7 +3701,7 @@ mod tests {
         let bad = SectionSpec::new("bad", SHT_DYNSYM, 0, 1, vec![0u8; 8]);
         let blob = build_elf(vec![bad]);
         let bm = FakeBufferManager::new();
-        let mut loader = VpuxLoader::from_blob(blob, &bm).unwrap();
+        let mut loader = VpuxLoader::from_blob(blob, Arc::new(bm)).unwrap();
         let e = loader.load(&[], false, &[], false).err().unwrap();
         assert_eq!(e.kind, ErrorKind::Section);
         assert!(e.message.contains("Unexpected section type"));
@@ -3675,7 +3720,7 @@ mod tests {
         // no SHF_INFO_LINK -> "Rela section with no target section"
         let blob = build_elf(vec![text, symtab_spec, rela_spec]);
         let bm = FakeBufferManager::new();
-        let mut loader = VpuxLoader::from_blob(blob, &bm).unwrap();
+        let mut loader = VpuxLoader::from_blob(blob, Arc::new(bm)).unwrap();
         let e = loader.load(&[], false, &[], false).err().unwrap();
         assert_eq!(e.kind, ErrorKind::Reloc);
         assert!(e.message.contains("no target section"));
