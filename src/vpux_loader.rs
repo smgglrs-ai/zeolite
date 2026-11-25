@@ -19,9 +19,27 @@ use std::collections::{BTreeMap, HashMap};
 use std::mem::size_of;
 use std::sync::Arc;
 
+// Stage 5: the vpux_elf core pieces (Reader, AccessManager family,
+// DmaSymbolEntry, types/utils constants) live in crate::elf now; they are
+// re-exported here so the loader's public surface is unchanged.
+pub use crate::elf::types::{DmaSymbolEntry, DMA_SYMBOL_MAX_TENSOR_DIMENSIONS};
+pub use crate::elf::{AccessManager, DdrAccessManager, Reader};
+
 use crate::elf::{
-    Ehdr64, Rela64, Shdr64, Sym64, VPU_SHF_JIT, VPU_SHF_PROFOUTPUT, VPU_SHF_USERINPUT,
-    VPU_SHF_USEROUTPUT, VPU_STT_ENTRY,
+    elf64_r_sym, elf64_r_type, elf64_st_type, has_memory_footprint, is_network_io,
+    is_power_of_two, normalize_alignment, Rela64, R_VPU_16_LSB_21_RSHIFT_5,
+    R_VPU_16_LSB_21_RSHIFT_5_LSHIFT_16, R_VPU_16_LSB_21_RSHIFT_5_LSHIFT_CUSTOM, R_VPU_16_SUM,
+    R_VPU_32, R_VPU_32_BIT_OR_B21_B26_UNSET, R_VPU_32_BIT_OR_B21_B26_UNSET_HIGH_16,
+    R_VPU_32_BIT_OR_B21_B26_UNSET_LOW_16, R_VPU_32_MULTICAST_BASE,
+    R_VPU_32_MULTICAST_BASE_SUB, R_VPU_32_OR_LO_19_LSB_21_RSHIFT_2, R_VPU_32_RTM,
+    R_VPU_32_SUM, R_VPU_64_BIT_OR_B21_B26_UNSET, R_VPU_64_LSHIFT, R_VPU_64_MULT,
+    R_VPU_64_MULT_SUB, R_VPU_64_OR, R_VPU_CMX_LOCAL_RSHIFT_5, R_VPU_DISP28_MULTICAST_OFFSET,
+    R_VPU_DISP40_RTM, R_VPU_DISP4_MULTICAST_OFFSET_CMP, R_VPU_DMA_TASK_INPUT,
+    R_VPU_DMA_TASK_INPUT_BIT, R_VPU_DMA_TASK_OUTPUT, R_VPU_DMA_TASK_OUTPUT_BIT,
+    R_VPU_HIGH_27_BIT_OR, R_VPU_LO_21, R_VPU_LO_21_MULTICAST_BASE, R_VPU_LO_21_RSHIFT_4,
+    R_VPU_LO_21_SUM, SHT_DYNSYM, SHT_DYNAMIC, SHT_HASH, SHT_HIUSER, SHT_LOUSER, SHT_NOBITS,
+    SHT_REL, SHT_SHLIB, Shdr64, Sym64, VPU_RT_SYMTAB, VPU_SHF_JIT,
+    VPU_SHF_PROFOUTPUT, VPU_SHF_USERINPUT, VPU_SHF_USEROUTPUT, VPU_STT_ENTRY,
 };
 
 // --- constants: vpux_loader.cpp:30-41 ----------------------------------------
@@ -31,102 +49,8 @@ const B21_B26_MASK: u32 = 0x07E0_0000; // vpux_loader.cpp:31
 const ADDRESS_MASK: u32 = !0x00C0_0000u32; // vpux_loader.cpp:40
 const SLICE_LENGTH: u64 = 2 * 1024 * 1024; // vpux_loader.cpp:41
 
-// --- section-header constants not present in elf.rs (section_header.hpp) ----
-
-const SHT_HASH: u32 = 5; // section_header.hpp:25
-const SHT_DYNAMIC: u32 = 6; // section_header.hpp:26
-const SHT_NOBITS: u32 = 8; // section_header.hpp:28
-const SHT_REL: u32 = 9; // section_header.hpp:29
-const SHT_SHLIB: u32 = 10; // section_header.hpp:30
-const SHT_DYNSYM: u32 = 11; // section_header.hpp:31
-const SHT_LOUSER: u32 = 0x8000_0000; // section_header.hpp:34
-const SHT_HIUSER: u32 = 0xFFFF_FFFF; // section_header.hpp:35
-const SHN_UNDEF: u32 = 0; // section_header.hpp:52
-
-/// VPU_RT_SYMTAB = SHN_LOOS (vpu_extensions.hpp:236).
-const VPU_RT_SYMTAB: u32 = 0xff20;
-
 /// SHARABLE_BUFFER_ENABLED = 1 << 32 (buffer_specs.hpp:13).
 pub const SHARABLE_BUFFER_ENABLED: u64 = 1u64 << 32;
-
-// --- relocation types (vpu_extensions.hpp:23-197), only R_VPU_64 is in elf.rs
-
-const R_VPU_64_OR: u32 = 1; // vpu_extensions.hpp:27
-const R_VPU_DISP40_RTM: u32 = 2; // vpu_extensions.hpp:37
-const R_VPU_64_LSHIFT: u32 = 3; // vpu_extensions.hpp:41
-const R_VPU_32: u32 = 4; // vpu_extensions.hpp:44
-const R_VPU_32_RTM: u32 = 5; // vpu_extensions.hpp:51
-const R_VPU_32_SUM: u32 = 6; // vpu_extensions.hpp:55
-const R_VPU_32_MULTICAST_BASE: u32 = 7; // vpu_extensions.hpp:59
-const R_VPU_32_MULTICAST_BASE_SUB: u32 = 8; // vpu_extensions.hpp:63
-const R_VPU_DISP28_MULTICAST_OFFSET: u32 = 9; // vpu_extensions.hpp:74
-const R_VPU_DISP4_MULTICAST_OFFSET_CMP: u32 = 10; // vpu_extensions.hpp:85
-const R_VPU_16_SUM: u32 = 1011; // vpu_extensions.hpp:89
-const R_VPU_64_MULT: u32 = 1012; // vpu_extensions.hpp:93
-const R_VPU_64_MULT_SUB: u32 = 1013; // vpu_extensions.hpp:97
-const R_VPU_LO_21: u32 = 11; // vpu_extensions.hpp:106
-const R_VPU_LO_21_SUM: u32 = 12; // vpu_extensions.hpp:111
-const R_VPU_LO_21_MULTICAST_BASE: u32 = 13; // vpu_extensions.hpp:116
-const R_VPU_16_LSB_21_RSHIFT_5: u32 = 14; // vpu_extensions.hpp:121
-const R_VPU_LO_21_RSHIFT_4: u32 = 15; // vpu_extensions.hpp:126
-const R_VPU_CMX_LOCAL_RSHIFT_5: u32 = 16; // vpu_extensions.hpp:131
-const R_VPU_32_BIT_OR_B21_B26_UNSET: u32 = 17; // vpu_extensions.hpp:136
-const R_VPU_64_BIT_OR_B21_B26_UNSET: u32 = 18; // vpu_extensions.hpp:141
-const R_VPU_16_LSB_21_RSHIFT_5_LSHIFT_16: u32 = 19; // vpu_extensions.hpp:146
-const R_VPU_16_LSB_21_RSHIFT_5_LSHIFT_CUSTOM: u32 = 20; // vpu_extensions.hpp:152
-const R_VPU_32_BIT_OR_B21_B26_UNSET_HIGH_16: u32 = 21; // vpu_extensions.hpp:157
-const R_VPU_32_BIT_OR_B21_B26_UNSET_LOW_16: u32 = 22; // vpu_extensions.hpp:162
-const R_VPU_HIGH_27_BIT_OR: u32 = 23; // vpu_extensions.hpp:169
-const R_VPU_32_OR_LO_19_LSB_21_RSHIFT_2: u32 = 24; // vpu_extensions.hpp:175
-const R_VPU_DMA_TASK_INPUT: u32 = 25; // vpu_extensions.hpp:184
-const R_VPU_DMA_TASK_OUTPUT: u32 = 26; // vpu_extensions.hpp:193
-const R_VPU_DMA_TASK_INPUT_BIT: u32 = 27; // vpu_extensions.hpp:195
-const R_PU_DMA_TASK_OUTPUT_BIT: u32 = 28; // vpu_extensions.hpp:197
-
-/// elf64RSym: upper 32 bits of r_info.
-fn elf64_r_sym(r_info: u64) -> u32 {
-    (r_info >> 32) as u32
-}
-
-/// elf64RType: lower 32 bits of r_info.
-fn elf64_r_type(r_info: u64) -> u32 {
-    (r_info & 0xFFFF_FFFF) as u32
-}
-
-/// elf64STType.
-fn elf64_st_type(st_info: u8) -> u8 {
-    st_info & 0xf
-}
-
-// --- utils (core/src/utils/utils.cpp) -----------------------------------------
-
-/// utils::normalizeAlignment (utils.cpp:41-43).
-fn normalize_alignment(alignment: u64) -> u64 {
-    if alignment == 0 { 1 } else { alignment }
-}
-
-/// utils::isPowerOfTwo (utils.cpp:45-47).
-fn is_power_of_two(value: u64) -> bool {
-    value != 0 && (value & (value - 1)) == 0
-}
-
-/// utils::hasNPUAccess (utils.cpp:49-51).
-fn has_npu_access(section_flags: u64) -> bool {
-    section_flags
-        & (crate::elf::SHF_EXECINSTR | crate::elf::VPU_SHF_PROC_DPU | crate::elf::VPU_SHF_PROC_DMA
-            | crate::elf::VPU_SHF_PROC_SHAVE)
-        != 0
-}
-
-/// utils::isNetworkIO (utils.cpp:53-55).
-fn is_network_io(section_flags: u64) -> bool {
-    section_flags & (VPU_SHF_USERINPUT | VPU_SHF_USEROUTPUT | VPU_SHF_PROFOUTPUT) != 0
-}
-
-/// utils::hasMemoryFootprint (utils.cpp:57-66).
-fn has_memory_footprint(section_type: u32) -> bool {
-    !matches!(section_type, SHT_NOBITS | crate::elf::VPU_SHT_CMX_METADATA | crate::elf::VPU_SHT_CMX_WORKSPACE)
-}
 
 // --- errors (core/include/vpux_elf/utils/error.hpp) ---------------------------
 
@@ -159,7 +83,7 @@ impl std::fmt::Display for LoaderError {
 
 impl std::error::Error for LoaderError {}
 
-fn err(kind: ErrorKind, message: impl Into<String>) -> LoaderError {
+pub(crate) fn err(kind: ErrorKind, message: impl Into<String>) -> LoaderError {
     LoaderError {
         kind,
         message: message.into(),
@@ -484,145 +408,14 @@ impl ManagedBuffer {
     }
 }
 
-// --- AccessManager (core/include/vpux_elf/accessor.hpp) -------------------------
 
-/// AccessManager (accessor.hpp:27-43). `read` covers both readInternal's data
-/// fetch and readExternal; the loader only ever reads. Send + Sync: the
-/// driver's DriverAccessManager is shared between the ElfParser and every
-/// loader's Reader (a raw pointer in C++, an Arc/Box here).
-pub trait AccessManager: Send + Sync {
-    fn size(&self) -> usize;
-    /// Bulk read (used by the Reader for headers/tables and by typed
-    /// section-data access).
-    fn read(&self, offset: usize, buf: &mut [u8]) -> Result<(), LoaderError>;
-    /// readInternal (accessor.hpp:37): create a ManagedBuffer holding the
-    /// section data at `offset`.
-    fn read_internal(
-        &self,
-        bm: &dyn BufferManager,
-        offset: usize,
-        specs: &BufferSpecs,
-    ) -> Result<ManagedBuffer, LoaderError>;
-}
+// --- AccessManager / DdrAccessManager: MOVED to elf/accessor.rs (Stage 5) ------
+// Re-exported above (rule 1: one translation of accessor.hpp). DdrAccessManager
+// is DDRAccessManager<DDRStandardEmplace, HybridBufferFactory>.
 
-/// DDRAccessManager<DDRStandardEmplace, HybridBufferFactory>
-/// (accessor.hpp:133-183 + 115-131): owns the blob, emplaces a StaticBuffer
-/// when the in-blob address satisfies the alignment, otherwise builds an
-/// Allocated (NPU-access) or Dynamic (host) buffer and copies the data in.
-pub struct DdrAccessManager {
-    blob: Box<[u8]>, // boxed so emplaced pointers stay valid
-}
 
-impl DdrAccessManager {
-    pub fn new(blob: Vec<u8>) -> DdrAccessManager {
-        DdrAccessManager {
-            blob: blob.into_boxed_slice(),
-        }
-    }
-
-    /// DDRStandardEmplace::canEmplace (accessor.hpp:51-65).
-    fn can_emplace(addr: usize, specs: &BufferSpecs) -> bool {
-        if specs.alignment != 0 {
-            if !is_power_of_two(specs.alignment) {
-                return false;
-            }
-            if (addr & (specs.alignment as usize - 1)) != 0 {
-                return false;
-            }
-        }
-        true
-    }
-}
-
-impl AccessManager for DdrAccessManager {
-    fn size(&self) -> usize {
-        self.blob.len()
-    }
-
-    fn read(&self, offset: usize, buf: &mut [u8]) -> Result<(), LoaderError> {
-        // DDRAccessManagerBase::readExternal bounds check (accessor.hpp:140-141).
-        if offset > self.blob.len() || buf.len() > self.blob.len() - offset {
-            return Err(err(ErrorKind::Access, "Read request out of bounds"));
-        }
-        buf.copy_from_slice(&self.blob[offset..offset + buf.len()]);
-        Ok(())
-    }
-
-    fn read_internal(
-        &self,
-        bm: &dyn BufferManager,
-        offset: usize,
-        specs: &BufferSpecs,
-    ) -> Result<ManagedBuffer, LoaderError> {
-        // accessor.hpp:167.
-        if offset > self.blob.len() || (specs.size as usize) > self.blob.len() - offset {
-            return Err(err(ErrorKind::Access, "Read request out of bounds"));
-        }
-
-        let target_addr = unsafe { self.blob.as_ptr().add(offset) as *mut u8 };
-
-        if Self::can_emplace(target_addr as usize, specs) {
-            // BufferFactoryBase::getEmplacedBuffer (accessor.hpp:85-91).
-            return Ok(ManagedBuffer::static_new(target_addr, *specs));
-        }
-
-        // HybridBufferFactory::getAllocatedBuffer (accessor.hpp:120-127).
-        let buffer = if has_npu_access(specs.proc_flags) {
-            ManagedBuffer::allocated_new(bm, *specs)?
-        } else {
-            ManagedBuffer::dynamic_new(*specs)?
-        };
-        // accessor.hpp:175-176: lock + memcpy of the buffer's full size.
-        buffer.lock(bm);
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                target_addr as *const u8,
-                buffer.get_buffer().cpu_addr(),
-                buffer.get_buffer().size(),
-            );
-        }
-        buffer.unlock(bm);
-        Ok(buffer)
-    }
-}
-
-// --- DmaSymbolEntry (core/include/vpux_elf/types/dma_symbol_entry.hpp) ---------
-
-pub const DMA_SYMBOL_MAX_TENSOR_DIMENSIONS: usize = 6; // dma_symbol_entry.hpp:18
-
-/// DmaSymbolEntry (dma_symbol_entry.hpp:20-31), packed layout, 144 bytes,
-/// align 8 (static_asserts at dma_symbol_entry.hpp:33-34).
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct DmaSymbolEntry {
-    pub io_index: u32,
-    pub reserved: [u8; 4], // padding to align the next member to 8 bytes
-    pub address: u64,
-    pub shapes: [u32; DMA_SYMBOL_MAX_TENSOR_DIMENSIONS],
-    pub strides: [u32; DMA_SYMBOL_MAX_TENSOR_DIMENSIONS],
-    pub tile_offsets: [u32; DMA_SYMBOL_MAX_TENSOR_DIMENSIONS],
-    pub dma_shapes: [u32; DMA_SYMBOL_MAX_TENSOR_DIMENSIONS],
-    pub dma_strides: [u32; DMA_SYMBOL_MAX_TENSOR_DIMENSIONS],
-    pub dma_size: u32,
-    pub reserved2: [u8; 4], // padding to make the struct size a multiple of 8
-}
-
-impl Default for DmaSymbolEntry {
-    fn default() -> Self {
-        DmaSymbolEntry {
-            io_index: 0,
-            reserved: [0; 4],
-            address: 0,
-            shapes: [0; DMA_SYMBOL_MAX_TENSOR_DIMENSIONS],
-            strides: [0; DMA_SYMBOL_MAX_TENSOR_DIMENSIONS],
-            tile_offsets: [0; DMA_SYMBOL_MAX_TENSOR_DIMENSIONS],
-            dma_shapes: [0; DMA_SYMBOL_MAX_TENSOR_DIMENSIONS],
-            dma_strides: [0; DMA_SYMBOL_MAX_TENSOR_DIMENSIONS],
-            dma_size: 0,
-            reserved2: [0; 4],
-        }
-    }
-}
+// --- DmaSymbolEntry: MOVED to elf/types.rs (Stage 5) ---------------------------
+// Re-exported above (rule 1).
 
 // --- DmaDescriptor (3rdparty/nnrt/details/api/vpu_dma_hw_40xx.h:306-412) -------
 
@@ -1382,7 +1175,7 @@ fn dma_relocation_func(rel_type: u32) -> Option<DmaRelocationFunc> {
         R_VPU_DMA_TASK_INPUT => dma_task_input_relocation,
         R_VPU_DMA_TASK_OUTPUT => dma_task_output_relocation,
         R_VPU_DMA_TASK_INPUT_BIT => dma_task_input_bit_relocation,
-        R_PU_DMA_TASK_OUTPUT_BIT => dma_task_output_bit_relocation,
+        R_VPU_DMA_TASK_OUTPUT_BIT => dma_task_output_bit_relocation,
         _ => return None,
     })
 }
@@ -1393,7 +1186,7 @@ fn dma_relocation_size(rel_type: u32) -> Option<u8> {
         R_VPU_DMA_TASK_INPUT
         | R_VPU_DMA_TASK_OUTPUT
         | R_VPU_DMA_TASK_INPUT_BIT
-        | R_PU_DMA_TASK_OUTPUT_BIT => Some(192),
+        | R_VPU_DMA_TASK_OUTPUT_BIT => Some(192),
         _ => None,
     }
 }
@@ -1609,237 +1402,10 @@ fn dma_task_output_bit_relocation(
     Ok(())
 }
 
-// --- Reader (core/include/vpux_elf/reader.hpp) ----------------------------------
-//
-// Judgment call: the C++ Section class hands out pointers into the accessor's
-// memory; the Rust port is index-based (get_shdr/get_entries_num/get_data all
-// take a section index and return owned values) to avoid self-borrowing in
-// VpuxLoader. get_data returns a copy of the entries — the C++ loader makes a
-// "deliberate copy" of every symbol it relocates anyway (vpux_loader.cpp:1160,
-// :1307).
 
-pub struct Reader {
-    accessor: Box<dyn AccessManager>,
-    ehdr: Ehdr64,
-    shdrs: Vec<Shdr64>,
-    section_names: Vec<u8>,
-}
-
-impl Reader {
-    /// Reader(BufferManager*, AccessManager*) ctor (reader.hpp:99-166).
-    pub fn new(accessor: Box<dyn AccessManager>) -> Result<Reader, LoaderError> {
-        let file_size = accessor.size();
-
-        // reader.hpp:103-104: read the ELF header.
-        let mut ehdr_buf = vec![0u8; size_of::<Ehdr64>()];
-        accessor.read(0, &mut ehdr_buf)?;
-        let ehdr: Ehdr64 = unsafe { (ehdr_buf.as_ptr() as *const Ehdr64).read_unaligned() };
-
-        // reader.hpp:106-107
-        if ehdr.e_ident[..4] != crate::elf::ELF_MAGIC {
-            return Err(err(ErrorKind::Header, "Incorrect ELF magic"));
-        }
-        // reader.hpp:108-109
-        if size_of::<Shdr64>() as u64 != ehdr.e_shentsize as u64 {
-            return Err(err(ErrorKind::Header, "Mismatch between expected and received section header size"));
-        }
-        // reader.hpp:110-111
-        if ehdr.e_shoff < size_of::<Ehdr64>() as u64 {
-            return Err(err(ErrorKind::Header, "Section table overlaps ELF header"));
-        }
-        // reader.hpp:112-113
-        if ehdr.e_shnum == 0 {
-            return Err(err(ErrorKind::Header, "No sections detected, ELF blob without sections is unsupported!"));
-        }
-        // reader.hpp:114-118
-        let sh_entry_bytes = size_of::<Shdr64>();
-        let sh_table_bytes = sh_entry_bytes * ehdr.e_shnum as usize;
-        if ehdr.e_shoff > file_size as u64 || sh_table_bytes > file_size - ehdr.e_shoff as usize {
-            return Err(err(ErrorKind::Header, "Section table exceeds whole ELF file size"));
-        }
-        // reader.hpp:119-122
-        if ehdr.e_shstrndx == SHN_UNDEF as u16 {
-            return Err(err(ErrorKind::Header, "Section name string table index is undefined"));
-        }
-        if ehdr.e_shstrndx as usize >= ehdr.e_shnum as usize {
-            return Err(err(ErrorKind::Header, "Section name index exceeds section table"));
-        }
-
-        // reader.hpp:124-126: read the section header table.
-        let mut shdr_buf = vec![0u8; sh_table_bytes];
-        accessor.read(ehdr.e_shoff as usize, &mut shdr_buf)?;
-        let mut shdrs = Vec::with_capacity(ehdr.e_shnum as usize);
-        for i in 0..ehdr.e_shnum as usize {
-            let p = unsafe { shdr_buf.as_ptr().add(i * sh_entry_bytes) };
-            shdrs.push(unsafe { (p as *const Shdr64).read_unaligned() });
-        }
-
-        // reader.hpp:128-166
-        let mut section_names = Vec::new();
-        let shstrndx = ehdr.e_shstrndx as usize;
-        {
-            let sec_names_section = &shdrs[shstrndx];
-            let sec_name_size = sec_names_section.sh_size as usize;
-            let sec_names_offset = sec_names_section.sh_offset as usize;
-
-            // reader.hpp:133-136
-            if sec_names_section.sh_type != crate::elf::SHT_STRTAB {
-                return Err(err(ErrorKind::Header, "Section name table has invalid type"));
-            }
-            if sec_name_size < 1 {
-                return Err(err(ErrorKind::Header, "Section name table must contain at least a null terminator"));
-            }
-            // reader.hpp:138-140
-            if sec_names_offset > file_size || sec_name_size > file_size - sec_names_offset {
-                return Err(err(ErrorKind::Header, "Section name size exceeds buffer size"));
-            }
-
-            section_names.resize(sec_name_size, 0);
-            accessor.read(sec_names_offset, &mut section_names)?;
-            // reader.hpp:145-146
-            if section_names.first() != Some(&0) {
-                return Err(err(ErrorKind::Header, "Section name table must start with a null terminator"));
-            }
-        }
-
-        let number_of_sections = ehdr.e_shnum as usize;
-
-        // validateNoSectionsOverlap (reader.hpp:205-247).
-        let mut sorted_ranges: Vec<(usize, usize)> = Vec::with_capacity(number_of_sections); // {endOffset, secIdx}
-        for i in 0..number_of_sections {
-            let sec_header = &shdrs[i];
-            let section_alignment = normalize_alignment(sec_header.sh_addralign);
-            if !is_power_of_two(section_alignment) {
-                return Err(err(ErrorKind::Section, "Section alignment is not a power of 2"));
-            }
-            // TODO: E#220889 (reader.hpp:217)
-            if sec_header.sh_offset == 0 || sec_header.sh_size == 0 {
-                continue;
-            }
-            let section_offset = sec_header.sh_offset as usize;
-            let section_size = sec_header.sh_size as usize;
-            if section_offset > file_size {
-                return Err(err(ErrorKind::Range, "Section offset is greater than the file itself"));
-            }
-            if section_size > file_size - section_offset {
-                return Err(err(ErrorKind::Range, "Section read would go over end of file"));
-            }
-            sorted_ranges.push((section_offset + section_size, i));
-        }
-        sorted_ranges.sort();
-        for i in 0..sorted_ranges.len().saturating_sub(1) {
-            let end_current = sorted_ranges[i].0;
-            let next_idx = sorted_ranges[i + 1].1;
-            let next_offset = shdrs[next_idx].sh_offset as usize;
-            if end_current > next_offset {
-                return Err(err(ErrorKind::Range, "Section overlaps next section"));
-            }
-        }
-
-        // reader.hpp:153-165: per-section name checks.
-        for sec_header in &shdrs {
-            let name_offset = sec_header.sh_name as usize;
-            if name_offset >= section_names.len() {
-                return Err(err(ErrorKind::Header, "Section name offset exceeds section name table"));
-            }
-            let rest = &section_names[name_offset..];
-            if !rest.contains(&0) {
-                return Err(err(ErrorKind::Header, "Section name is not null-terminated within section name table"));
-            }
-        }
-
-        Ok(Reader {
-            accessor,
-            ehdr,
-            shdrs,
-            section_names,
-        })
-    }
-
-    /// getSectionsNum (reader.hpp:173-182).
-    pub fn get_sections_num(&self) -> usize {
-        self.ehdr.e_shnum as usize
-    }
-
-    /// Section::getHeader (reader.hpp:40-42) via Reader::getSection
-    /// (reader.hpp:184-188, RangeError on bad index).
-    pub fn get_shdr(&self, index: usize) -> Result<Shdr64, LoaderError> {
-        if index >= self.shdrs.len() {
-            return Err(err(ErrorKind::Range, "Section index out of section number"));
-        }
-        Ok(self.shdrs[index])
-    }
-
-    /// Section::getName (reader.hpp:53-55).
-    pub fn section_name(&self, index: usize) -> Result<&str, LoaderError> {
-        let shdr = self.get_shdr(index)?;
-        let name_offset = shdr.sh_name as usize;
-        if name_offset >= self.section_names.len() {
-            return Ok("");
-        }
-        let rest = &self.section_names[name_offset..];
-        let end = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
-        Ok(std::str::from_utf8(&rest[..end]).unwrap_or(""))
-    }
-
-    /// Section::getEntriesNum<T> (reader.hpp:44-51).
-    fn get_entries_num<T>(&self, index: usize) -> Result<usize, LoaderError> {
-        let shdr = self.get_shdr(index)?;
-        if shdr.sh_entsize != size_of::<T>() as u64 {
-            return Err(err(ErrorKind::Section, "sh_entsize does not match expected entry type size"));
-        }
-        if shdr.sh_size % size_of::<T>() as u64 != 0 {
-            return Err(err(ErrorKind::Section, "section size is not divisible by expected entry type size"));
-        }
-        Ok((shdr.sh_size / size_of::<T>() as u64) as usize)
-    }
-
-    /// Section::getData<T> (reader.hpp:60-66): reads the typed entries out of
-    /// the section data (owned copies; see the module-level note).
-    fn get_data<T: Copy>(&self, index: usize) -> Result<Vec<T>, LoaderError> {
-        let shdr = self.get_shdr(index)?;
-        if !has_memory_footprint(shdr.sh_type) {
-            // reader.hpp:74-79: these carry no data in the file; the C++
-            // getData would hand back a nullptr cast.
-            return Ok(Vec::new());
-        }
-        let size = shdr.sh_size as usize;
-        let mut buf = vec![0u8; size];
-        self.accessor.read(shdr.sh_offset as usize, &mut buf)?;
-        Ok(buf
-            .chunks_exact(size_of::<T>())
-            .map(|c| unsafe { (c.as_ptr() as *const T).read_unaligned() })
-            .collect())
-    }
-
-    /// Section::getDataBuffer(cpuOnlyAccess) (reader.hpp:71-87).
-    fn get_data_buffer(
-        &self,
-        bm: &dyn BufferManager,
-        index: usize,
-        cpu_only_access: bool,
-    ) -> Result<Option<ManagedBuffer>, LoaderError> {
-        let shdr = self.get_shdr(index)?;
-        // SHT_NOBITS can have a size greater than the file; CMX_METADATA /
-        // CMX_WORKSPACE do not contain data in the binary file.
-        if !matches!(
-            shdr.sh_type,
-            SHT_NOBITS | crate::elf::VPU_SHT_CMX_METADATA | crate::elf::VPU_SHT_CMX_WORKSPACE
-        ) {
-            let section_alignment = normalize_alignment(shdr.sh_addralign);
-            return Ok(Some(self.accessor.read_internal(
-                bm,
-                shdr.sh_offset as usize,
-                &BufferSpecs::new(
-                    section_alignment,
-                    shdr.sh_size,
-                    if cpu_only_access { 0 } else { shdr.sh_flags },
-                ),
-            )?));
-        }
-        Ok(None)
-    }
-}
+// --- Reader: MOVED to elf/reader.rs (Stage 5) -----------------------------------
+// Re-exported above (rule 1: one translation of reader.hpp). The ElfFile
+// convenience view also lives there now, built on the translated Reader.
 
 // --- DeviceBufferContainer (loader/src/device_buffer_container.cpp) -------------
 
@@ -2270,8 +1836,8 @@ impl VpuxLoader {
                 let sym_tabs = self.reader.get_data::<Sym64>(section_ctr)?;
 
                 for sym_tab in sym_tabs.iter().take(sym_tabs_size) {
-                    let sym_type = elf64_st_type(sym_tab.st_info);
-                    if sym_type == VPU_STT_ENTRY {
+                    let sym_type = elf64_st_type(sym_tab.st_info as u64) as u8;
+                    if sym_type == VPU_STT_ENTRY as u8 {
                         let sec_indx = sym_tab.st_shndx as usize;
                         let info = self
                             .infer_buffer_container
@@ -3370,30 +2936,15 @@ impl Drop for VpuxLoader {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::elf::{
-        build_elf, Rela64, SectionSpec, Sym64, SHT_PROGBITS, SHT_RELA, SHT_SYMTAB,
-        VPU_SHF_USERINPUT, VPU_STT_ENTRY,
-    };
+    use crate::elf::writer::Writer;
+    use crate::elf::{Rela64, SHT_PROGBITS, SHT_RELA, SHT_SYMTAB, Sym64, VPU_SHF_USERINPUT, VPU_STT_ENTRY};
+    use std::mem::{offset_of, size_of};
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::sync::Mutex;
-    use std::mem::{offset_of, size_of};
 
     // --- C++ static_assert pins -------------------------------------------------
 
-    /// dma_symbol_entry.hpp:33-42.
-    #[test]
-    fn dma_symbol_entry_layout() {
-        assert_eq!(size_of::<DmaSymbolEntry>(), 144, "DmaSymbolEntry size is not 144 bytes");
-        assert_eq!(align_of::<DmaSymbolEntry>(), 8, "DmaSymbolEntry alignment is not 8 bytes");
-        assert_eq!(offset_of!(DmaSymbolEntry, io_index) % 4, 0);
-        assert_eq!(offset_of!(DmaSymbolEntry, address) % 8, 0);
-        assert_eq!(offset_of!(DmaSymbolEntry, shapes) % 4, 0);
-        assert_eq!(offset_of!(DmaSymbolEntry, strides) % 4, 0);
-        assert_eq!(offset_of!(DmaSymbolEntry, tile_offsets) % 4, 0);
-        assert_eq!(offset_of!(DmaSymbolEntry, dma_shapes) % 4, 0);
-        assert_eq!(offset_of!(DmaSymbolEntry, dma_strides) % 4, 0);
-        assert_eq!(offset_of!(DmaSymbolEntry, dma_size) % 4, 0);
-    }
+    // DmaSymbolEntry layout pins live in elf/types.rs now (Stage 5 move).
 
     /// vpu_dma_hw_40xx.h:414 + the field offsets the DMA relocations write.
     #[test]
@@ -3547,64 +3098,52 @@ mod tests {
         }
     }
 
-    fn sym(info: u8, shndx: u16, value: u64, size: u64) -> Sym64 {
-        Sym64 {
-            st_name: 0,
-            st_info: info,
-            st_other: 0,
-            st_shndx: shndx,
-            st_value: value,
-            st_size: size,
+    /// Builds a loader-test blob through the translated elf::Writer (the
+    /// Stage-5 emission path): a text section, a symtab with one entry
+    /// symbol, and a RELA section patching the text section.
+    fn build_test_blob(rela_flags_override: Option<u64>) -> Vec<u8> {
+        let mut writer = Writer::new();
+
+        let text = writer.add_binary_data_section::<u8>("text", SHT_PROGBITS);
+        writer.section_mut(text).set_flags(crate::elf::SHF_ALLOC | crate::elf::SHF_WRITE);
+        writer.section_mut(text).set_addr_align(64);
+        writer.section_mut(text).set_size(64);
+
+        let symtab = writer.add_symbol_section("symtab");
+        let sym = writer.add_symbol_entry(symtab, "entry");
+        writer.symbol_mut(sym).set_type(VPU_STT_ENTRY as u32);
+        writer.symbol_set_related_section(sym, text);
+        writer.symbol_mut(sym).set_size(64);
+        writer.symbol_section_set_info(symtab, 2);
+
+        let rela = writer.add_relocation_section("rela");
+        writer.relocation_set_section_to_patch(rela, text);
+        writer.relocation_set_special_symbol_table(rela, symtab as u32);
+        let entry = writer.add_relocation_entry(rela);
+        writer.relocation_mut(rela, entry).set_offset(0);
+        writer.relocation_mut(rela, entry).set_type(crate::elf::R_VPU_64);
+        writer.relocation_mut(rela, entry).set_addend(0x100);
+        writer.relocation_mut(rela, entry).set_symbol(sym);
+
+        writer.prepare_writer().unwrap();
+        let mut blob = vec![0u8; writer.get_total_size()];
+        writer.generate_elf(&mut blob).unwrap();
+        writer.set_sections_start_addr(blob.as_mut_ptr());
+        writer.section_mut(text).append_data_bytes(&vec![0u8; 64]).unwrap();
+
+        if let Some(flags) = rela_flags_override {
+            // byte surgery for the negative test: the writer always masks
+            // SHF_INFO_LINK in (relocation_section.cpp:54), so a RELA
+            // without it can only be produced by patching the header
+            let rela_shdr_off = 64 + rela * 64 + 8; // sh_flags field
+            blob[rela_shdr_off..rela_shdr_off + 8].copy_from_slice(&flags.to_le_bytes());
         }
+        blob
     }
 
     #[test]
     fn load_relocates_and_finds_entry() {
-        // text section (index 1), symtab (index 2), rela (index 3).
-        let mut text = SectionSpec::new("text", SHT_PROGBITS, crate::elf::SHF_ALLOC | crate::elf::SHF_WRITE, 64, vec![0u8; 64]);
-        text.sh_entsize = 0;
-
-        let mut symtab_spec = SectionSpec::new(
-            "symtab",
-            SHT_SYMTAB,
-            0,
-            1,
-            vec![],
-        );
-        symtab_spec.sh_entsize = size_of::<Sym64>() as u64;
-        let syms: Vec<u8> = vec![
-            Sym64::default(),                                  // index 0: UNDEF
-            sym(VPU_STT_ENTRY, 1, 0, 64),                      // index 1: entry -> text
-        ]
-        .iter()
-        .flat_map(|s| {
-            (0..size_of::<Sym64>())
-                .map(|i| unsafe { *(s as *const Sym64 as *const u8).add(i) })
-                .collect::<Vec<u8>>()
-        })
-        .collect();
-        symtab_spec.data = syms;
-        symtab_spec.link = None;
-        symtab_spec.info = None;
-
-        let mut rela_spec = SectionSpec::new(
-            "rela",
-            SHT_RELA,
-            crate::elf::SHF_INFO_LINK,
-            1,
-            vec![],
-        );
-        rela_spec.sh_entsize = size_of::<Rela64>() as u64;
-        let rela = Rela64::new(0, 1, crate::elf::R_VPU_64, 0x100);
-        rela_spec.data = unsafe {
-            (0..size_of::<Rela64>())
-                .map(|i| *(&rela as *const Rela64 as *const u8).add(i))
-                .collect()
-        };
-        rela_spec.link = Some("symtab");
-        rela_spec.info = Some("text");
-
-        let blob = build_elf(vec![text, symtab_spec, rela_spec]);
+        let blob = build_test_blob(None);
 
         let bm = FakeBufferManager::new();
         let mut loader = VpuxLoader::from_blob(blob, Arc::new(bm)).unwrap();
@@ -3627,48 +3166,36 @@ mod tests {
 
     #[test]
     fn jit_relocations_patch_user_io() {
-        // text (1), userinput symtab (2), JIT rela (3).
-        let text = SectionSpec::new(
-            "text",
-            SHT_PROGBITS,
-            crate::elf::SHF_ALLOC | crate::elf::SHF_WRITE,
-            64,
-            vec![0u8; 64],
-        );
+        let mut writer = Writer::new();
 
-        let mut symtab_spec = SectionSpec::new("iosym", SHT_SYMTAB, VPU_SHF_USERINPUT, 1, vec![]);
-        symtab_spec.sh_entsize = size_of::<Sym64>() as u64;
-        let syms: Vec<u8> = vec![
-            Sym64::default(),                     // index 0: UNDEF
-            sym(VPU_STT_ENTRY, 1, 0, 128),        // index 1: entry + input 0
-        ]
-        .iter()
-        .flat_map(|s| {
-            (0..size_of::<Sym64>())
-                .map(|i| unsafe { *(s as *const Sym64 as *const u8).add(i) })
-                .collect::<Vec<u8>>()
-        })
-        .collect();
-        symtab_spec.data = syms;
+        let text = writer.add_binary_data_section::<u8>("text", SHT_PROGBITS);
+        writer.section_mut(text).set_flags(crate::elf::SHF_ALLOC | crate::elf::SHF_WRITE);
+        writer.section_mut(text).set_addr_align(64);
+        writer.section_mut(text).set_size(64);
 
-        let mut rela_spec = SectionSpec::new(
-            "jitrela",
-            SHT_RELA,
-            VPU_SHF_JIT | VPU_SHF_USERINPUT | crate::elf::SHF_INFO_LINK,
-            1,
-            vec![],
-        );
-        rela_spec.sh_entsize = size_of::<Rela64>() as u64;
-        let rela = Rela64::new(8, 1, crate::elf::R_VPU_64, 0);
-        rela_spec.data = unsafe {
-            (0..size_of::<Rela64>())
-                .map(|i| *(&rela as *const Rela64 as *const u8).add(i))
-                .collect()
-        };
-        rela_spec.link = Some("iosym");
-        rela_spec.info = Some("text");
+        let iosym = writer.add_symbol_section("iosym");
+        writer.section_mut(iosym).set_flags(VPU_SHF_USERINPUT);
+        let sym = writer.add_symbol_entry(iosym, "input");
+        writer.symbol_mut(sym).set_type(VPU_STT_ENTRY as u32);
+        writer.symbol_set_related_section(sym, text);
+        writer.symbol_mut(sym).set_size(128);
+        writer.symbol_section_set_info(iosym, 2);
 
-        let blob = build_elf(vec![text, symtab_spec, rela_spec]);
+        let rela = writer.add_relocation_section("jitrela");
+        writer.section_mut(rela).set_flags(crate::elf::VPU_SHF_JIT | VPU_SHF_USERINPUT | crate::elf::SHF_INFO_LINK);
+        writer.relocation_set_section_to_patch(rela, text);
+        writer.relocation_set_special_symbol_table(rela, iosym as u32);
+        let entry = writer.add_relocation_entry(rela);
+        writer.relocation_mut(rela, entry).set_offset(8);
+        writer.relocation_mut(rela, entry).set_type(crate::elf::R_VPU_64);
+        writer.relocation_mut(rela, entry).set_addend(0);
+        writer.relocation_mut(rela, entry).set_symbol(sym);
+
+        writer.prepare_writer().unwrap();
+        let mut blob = vec![0u8; writer.get_total_size()];
+        writer.generate_elf(&mut blob).unwrap();
+        writer.set_sections_start_addr(blob.as_mut_ptr());
+        writer.section_mut(text).append_data_bytes(&vec![0u8; 64]).unwrap();
 
         let bm = FakeBufferManager::new();
         let mut loader = VpuxLoader::from_blob(blob, Arc::new(bm)).unwrap();
@@ -3698,8 +3225,15 @@ mod tests {
         // SHT_DYNSYM maps to Action::Error (vpux_loader.cpp:439); the ctor
         // tolerates it, load() throws "Unexpected section type"
         // (vpux_loader.cpp:838-841).
-        let bad = SectionSpec::new("bad", SHT_DYNSYM, 0, 1, vec![0u8; 8]);
-        let blob = build_elf(vec![bad]);
+        let mut writer = Writer::new();
+        let bad = writer.add_binary_data_section::<u8>("bad", crate::elf::SHT_DYNSYM);
+        writer.section_mut(bad).set_size(8);
+        writer.prepare_writer().unwrap();
+        let mut blob = vec![0u8; writer.get_total_size()];
+        writer.generate_elf(&mut blob).unwrap();
+        writer.set_sections_start_addr(blob.as_mut_ptr());
+        writer.section_mut(bad).append_data_bytes(&vec![0u8; 8]).unwrap();
+
         let bm = FakeBufferManager::new();
         let mut loader = VpuxLoader::from_blob(blob, Arc::new(bm)).unwrap();
         let e = loader.load(&[], false, &[], false).err().unwrap();
@@ -3709,16 +3243,9 @@ mod tests {
 
     #[test]
     fn load_rejects_rela_without_info_link() {
-        let text = SectionSpec::new("t", SHT_PROGBITS, crate::elf::SHF_ALLOC | crate::elf::SHF_WRITE, 64, vec![0u8; 64]);
-        let mut symtab_spec = SectionSpec::new("symtab", SHT_SYMTAB, 0, 1, vec![]);
-        symtab_spec.sh_entsize = size_of::<Sym64>() as u64;
-        symtab_spec.data = vec![0u8; size_of::<Sym64>()];
-        let mut rela_spec = SectionSpec::new("rela", SHT_RELA, 0, 1, vec![]);
-        rela_spec.sh_entsize = size_of::<Rela64>() as u64;
-        rela_spec.data = vec![0u8; size_of::<Rela64>()];
-        rela_spec.link = Some("symtab");
-        // no SHF_INFO_LINK -> "Rela section with no target section"
-        let blob = build_elf(vec![text, symtab_spec, rela_spec]);
+        // SHF_INFO_LINK cleared from the RELA header via byte surgery (the
+        // writer always sets it) -> "Rela section with no target section"
+        let blob = build_test_blob(Some(0));
         let bm = FakeBufferManager::new();
         let mut loader = VpuxLoader::from_blob(blob, Arc::new(bm)).unwrap();
         let e = loader.load(&[], false, &[], false).err().unwrap();

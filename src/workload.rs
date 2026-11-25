@@ -613,329 +613,183 @@ pub fn build_one_dma_blob(cfg: &OneDmaConfig) -> Vec<u8> {
     let input = TensorRef::new_1d(cfg.input_name, n, cfg.dtype);
     let output = TensorRef::new_1d(cfg.output_name, n, cfg.dtype);
     let netdesc = build_network_metadata(&input, &output, "NPU4000", "zeolite-one-dma");
+    let note_abi = build_version_note(b"GNU\0", 1, ELF_LIB_ABI_VERSION);
+    let note_mi = build_version_note(b"MIV\0", NT_NPU_MPI_VERSION, BLOB_MI_VERSION);
+    let platform_info = build_platform_info();
 
-    // symtabs
-    let sym_bytes = |syms: &[Sym64]| -> Vec<u8> {
-        syms.iter()
-            .flat_map(|s| unsafe {
-                std::slice::from_raw_parts(s as *const _ as *const u8, 24).iter().copied()
-            })
-            .collect()
+    // --- emission through the translated vpux_elf Writer (Stage 5) -------------
+    //
+    // The npu_compiler VPUASM serialization path (ELF/IR/export.cpp:32-127):
+    //   1. preserialize the metadata + data sections (register, set flags /
+    //      alignment / size — the payload is written later, write-through)
+    //      (create_metadata_section.cpp:36-58, create_data_section.cpp:65-85)
+    //   2. serialize the symbol tables (create_symbol_table_section.cpp:11-36)
+    //   3. serialize the relocation sections (create_relocation_section.cpp:15-59)
+    //   4. prepareWriter -> allocate -> generateELF -> setSectionsStartAddr
+    //   5. appendData the binary payloads (serializeTo, export.cpp:89-126)
+    //
+    // Section registration order and all section attributes are the ones the
+    // previous hand-rolled emitter used (hardware-validated); only the
+    // emission substrate changed.
+    let mut writer = Writer::new();
+
+    let mut add_data_section = |writer: &mut Writer, name: &str, ty: u32, flags: u64,
+                                align: u64, size: u64| -> usize {
+        let sec = writer.add_binary_data_section::<u8>(name, ty);
+        writer.section_mut(sec).set_flags(flags);
+        writer.section_mut(sec).set_addr_align(align);
+        writer.section_mut(sec).set_size(size);
+        sec
     };
 
-    // We need section indices for st_shndx / sh_link / sh_info, which depend
-    // on registration order. Build sections first with placeholder links,
-    // then resolve.
-    let mut sections: Vec<SectionSpec> = Vec::new();
+    // Metadata sections (export.cpp:36-48).
+    let note_abi_sec = add_data_section(&mut writer, "note.LoaderABIVersion", SHT_NOTE, 0, 4, note_abi.len() as u64);
+    let note_mi_sec = add_data_section(&mut writer, "note.MIVersion", SHT_NOTE, 0, 4, note_mi.len() as u64);
+    let netdesc_sec = add_data_section(&mut writer, "meta.NetworkMetadata", VPU_SHT_NETDESC, 0, 8, netdesc.len() as u64);
+    let plat_sec = add_data_section(&mut writer, "meta.PlatformInfo", VPU_SHT_PLATFORM_INFO, 0, 8, platform_info.len() as u64);
 
-    // [0] note.LoaderABIVersion
-    sections.push(SectionSpec::new(
-        "note.LoaderABIVersion",
-        SHT_NOTE,
-        0,
-        4,
-        build_version_note(b"GNU\0", 1, ELF_LIB_ABI_VERSION),
-    ));
-    // [1] note.MIVersion
-    sections.push(SectionSpec::new(
-        "note.MIVersion",
-        SHT_NOTE,
-        0,
-        4,
-        build_version_note(
-            b"MIV\0",
-            NT_NPU_MPI_VERSION,
-            BLOB_MI_VERSION,
-        ),
-    ));
-    // [2] meta.NetworkMetadata
-    sections.push(SectionSpec::new("meta.NetworkMetadata", VPU_SHT_NETDESC, 0, 8, netdesc));
-    // [3] meta.PlatformInfo
-    sections.push(SectionSpec::new(
-        "meta.PlatformInfo",
-        VPU_SHT_PLATFORM_INFO,
-        0,
-        8,
-        build_platform_info(),
-    ));
-    // [4] .text.dmaTasks
-    sections.push(SectionSpec::new(
-        ".text.dmaTasks",
-        SHT_PROGBITS,
-        SHF_ALLOC | SHF_EXECINSTR,
-        64,
-        dma_bytes,
-    ));
-    // [5] .text.mappedInference (VpuMappedInference + VpuManagedMappedInference)
-    sections.push(SectionSpec::new(
-        ".text.mappedInference",
-        SHT_PROGBITS,
-        SHF_ALLOC | SHF_EXECINSTR,
-        64,
-        mi_bytes,
-    ));
-    // [6] .text.taskConfigs — VpuTaskBarrierMap array (golden program.managedBarrier).
-    sections.push(SectionSpec::new(
-        ".text.taskConfigs",
-        SHT_PROGBITS,
-        SHF_ALLOC | SHF_EXECINSTR,
-        64,
-        task_config_bytes,
-    ));
-    // [7] .text.workItems — VpuWorkItem array (golden program.workItem).
-    sections.push(SectionSpec::new(
-        ".text.workItems",
-        SHT_PROGBITS,
-        SHF_ALLOC | SHF_EXECINSTR,
-        64,
-        work_item_bytes,
-    ));
-    // [8] .text.initialBarriers — u32 virtual barrier ids (golden program.bootstrap).
-    sections.push(SectionSpec::new(
-        ".text.initialBarriers",
-        SHT_PROGBITS,
-        SHF_ALLOC | SHF_EXECINSTR,
-        64,
-        initial_barriers.iter().flat_map(|b| b.to_le_bytes()).collect(),
-    ));
-    // [9] .text.nnrtConfig — VpuNNRTConfig (golden program.nnrt_config).
-    sections.push(SectionSpec::new(
-        ".text.nnrtConfig",
-        SHT_PROGBITS,
-        SHF_ALLOC | SHF_EXECINSTR,
-        64,
-        nnrt_config_bytes,
-    ));
+    // Data sections (export.cpp:50-58).
+    let dma_sec = add_data_section(&mut writer, ".text.dmaTasks", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, 64, dma_bytes.len() as u64);
+    let mi_sec = add_data_section(&mut writer, ".text.mappedInference", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, 64, mi_bytes.len() as u64);
+    let tc_sec = add_data_section(&mut writer, ".text.taskConfigs", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, 64, task_config_bytes.len() as u64);
+    let wi_sec = add_data_section(&mut writer, ".text.workItems", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, 64, work_item_bytes.len() as u64);
+    let ib_sec = add_data_section(&mut writer, ".text.initialBarriers", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, 64, initial_barriers.len() as u64 * 4);
+    let nc_sec = add_data_section(&mut writer, ".text.nnrtConfig", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, 64, nnrt_config_bytes.len() as u64);
 
-    // Symbol names live in a dedicated .strtab.
-    let mut strtab: Vec<u8> = vec![0];
-    let str_off = |s: &mut Vec<u8>, name: &str| -> u32 {
-        let off = s.len() as u32;
-        s.extend_from_slice(name.as_bytes());
-        s.push(0);
-        off
-    };
-    let n_dma = str_off(&mut strtab, "symDmaSection");
-    let n_mi = str_off(&mut strtab, "MappedInference");
-    let n_mmi = str_off(&mut strtab, "symManagedInference");
-    let n_tc = str_off(&mut strtab, "symTaskConfigs");
-    let n_wi = str_off(&mut strtab, "symWorkItems");
-    let n_ib = str_off(&mut strtab, "symInitialBarriers");
-    let n_nc = str_off(&mut strtab, "symNnrtConfig");
-    let n_in = str_off(&mut strtab, cfg.input_name);
-    let n_out = str_off(&mut strtab, cfg.output_name);
+    // Symbol tables (export.cpp:67-74). Symbol indices are the relocation
+    // targets (add order; the null symbol is index 0):
+    //   1 dma section, 2 entry (VPU_STT_ENTRY), 3 managed inference (@1728 in
+    //   the mapped-inference section), 4 taskConfigs, 5 workItems,
+    //   6 initialBarriers, 7 nnrtConfig.
+    let symtab = writer.add_symbol_section(".symtab");
+    writer.section_mut(symtab).set_flags(0);
+    writer.section_mut(symtab).set_addr_align(8);
 
-    let dma_idx = section_index_by_name(&sections, ".text.dmaTasks");
-    let mi_idx = section_index_by_name(&sections, ".text.mappedInference");
-    let tc_idx = section_index_by_name(&sections, ".text.taskConfigs");
-    let wi_idx = section_index_by_name(&sections, ".text.workItems");
-    let ib_idx = section_index_by_name(&sections, ".text.initialBarriers");
-    let nc_idx = section_index_by_name(&sections, ".text.nnrtConfig");
-
-    // .strtab
-    sections.push(SectionSpec::new(".strtab", SHT_STRTAB, 0, 1, strtab));
-    let strtab_idx = (section_index_by_name(&sections, ".strtab")) as u32;
-
-    // .symtab — symbol indices are the relocation targets:
-    //   1 dma section, 2 entry (STT_LOOS), 3 managed inference (@1728 in mi),
-    //   4 taskConfigs, 5 workItems, 6 initialBarriers, 7 nnrtConfig.
-    let symtab = sym_bytes(&[
-        Sym64::default(),
-        Sym64 {
-            st_name: n_dma,
-            st_other: 0,
-            st_info: Sym64::info(STB_GLOBAL, STT_OBJECT),
-            st_shndx: dma_idx as u16,
-            st_value: 0,
-            st_size: 0,
-        },
-        Sym64 {
-            st_name: n_mi,
-            st_other: 0,
-            st_info: Sym64::info(STB_GLOBAL, VPU_STT_ENTRY),
-            st_shndx: mi_idx as u16,
-            st_value: 0,
-            st_size: 0,
-        },
-        Sym64 {
-            st_name: n_mmi,
-            st_other: 0,
-            st_info: Sym64::info(STB_GLOBAL, STT_OBJECT),
-            st_shndx: mi_idx as u16,
-            st_value: 1728, // the MMI, contiguous after VpuMappedInference
-            st_size: 704,
-        },
-        Sym64 {
-            st_name: n_tc,
-            st_other: 0,
-            st_info: Sym64::info(STB_GLOBAL, STT_OBJECT),
-            st_shndx: tc_idx as u16,
-            st_value: 0,
-            st_size: 0,
-        },
-        Sym64 {
-            st_name: n_wi,
-            st_other: 0,
-            st_info: Sym64::info(STB_GLOBAL, STT_OBJECT),
-            st_shndx: wi_idx as u16,
-            st_value: 0,
-            st_size: 0,
-        },
-        Sym64 {
-            st_name: n_ib,
-            st_other: 0,
-            st_info: Sym64::info(STB_GLOBAL, STT_OBJECT),
-            st_shndx: ib_idx as u16,
-            st_value: 0,
-            st_size: 0,
-        },
-        Sym64 {
-            st_name: n_nc,
-            st_other: 0,
-            st_info: Sym64::info(STB_GLOBAL, STT_OBJECT),
-            st_shndx: nc_idx as u16,
-            st_value: 0,
-            st_size: 0,
-        },
-    ]);
-    let mut sec = SectionSpec::new(".symtab", SHT_SYMTAB, 0, 8, symtab);
-    sec.sh_entsize = 24;
-    sections.push(sec);
-
-    // [8] .symtab.inputs / [9] .symtab.outputs
-    let input_symtab = sym_bytes(&[
-        Sym64::default(),
-        Sym64 {
-            st_name: n_in,
-            st_other: 0,
-            st_info: Sym64::info(STB_GLOBAL, STT_OBJECT),
-            st_shndx: 0, // SHN_UNDEF
-            st_value: 0,
-            st_size: n as u64,
-        },
-    ]);
-    let mut sec = SectionSpec::new(
-        ".symtab.inputs",
-        SHT_SYMTAB,
-        VPU_SHF_USERINPUT,
-        8,
-        input_symtab,
-    );
-    sec.sh_entsize = 24;
-    sections.push(sec);
-    let output_symtab = sym_bytes(&[
-        Sym64::default(),
-        Sym64 {
-            st_name: n_out,
-            st_other: 0,
-            st_info: Sym64::info(STB_GLOBAL, STT_OBJECT),
-            st_shndx: 0,
-            st_value: 0,
-            st_size: n as u64,
-        },
-    ]);
-    let mut sec = SectionSpec::new(
-        ".symtab.outputs",
-        SHT_SYMTAB,
-        VPU_SHF_USEROUTPUT,
-        8,
-        output_symtab,
-    );
-    sec.sh_entsize = 24;
-    sections.push(sec);
-
-    let symtab_idx = section_index_by_name(&sections, ".symtab") as u32;
-    let inputs_idx = section_index_by_name(&sections, ".symtab.inputs") as u32;
-    let outputs_idx = section_index_by_name(&sections, ".symtab.outputs") as u32;
-
-    let rela_bytes = |relas: &[Rela64]| -> Vec<u8> {
-        relas.iter()
-            .flat_map(|r| unsafe {
-                std::slice::from_raw_parts(r as *const _ as *const u8, 24).iter().copied()
-            })
-            .collect()
+    let mut add_sym = |writer: &mut Writer, symtab: usize, name: &str, type_: u8,
+                       related: Option<usize>, value: u64, size: u64| -> crate::elf::SymbolRef {
+        let r = writer.add_symbol_entry(symtab, name);
+        writer.symbol_mut(r).set_binding(STB_GLOBAL as u32);
+        writer.symbol_mut(r).set_type(type_ as u32);
+        if let Some(sec) = related {
+            writer.symbol_set_related_section(r, sec);
+        }
+        writer.symbol_mut(r).set_value(value);
+        writer.symbol_mut(r).set_size(size as usize);
+        r
     };
 
-    // .rlt.mappedInference
-    // [10] .rlt.mappedInference — every TaskReference.address in the
+    let s_dma = add_sym(&mut writer, symtab, "symDmaSection", STT_OBJECT, Some(dma_sec), 0, 0);
+    // the entry symbol: found by the loader via VPU_STT_ENTRY, not referenced by any reloc
+    add_sym(&mut writer, symtab, "MappedInference", VPU_STT_ENTRY, Some(mi_sec), 0, 0);
+    let s_mmi = add_sym(&mut writer, symtab, "symManagedInference", STT_OBJECT, Some(mi_sec), 1728, 704);
+    let s_tc = add_sym(&mut writer, symtab, "symTaskConfigs", STT_OBJECT, Some(tc_sec), 0, 0);
+    let s_wi = add_sym(&mut writer, symtab, "symWorkItems", STT_OBJECT, Some(wi_sec), 0, 0);
+    let s_ib = add_sym(&mut writer, symtab, "symInitialBarriers", STT_OBJECT, Some(ib_sec), 0, 0);
+    let s_nc = add_sym(&mut writer, symtab, "symNnrtConfig", STT_OBJECT, Some(nc_sec), 0, 0);
+    // sh_info = number of symbol ops + 1 (create_symbol_table_section.cpp:30-33)
+    writer.symbol_section_set_info(symtab, 8);
+
+    // .symtab.inputs / .symtab.outputs
+    let inputs_symtab = writer.add_symbol_section(".symtab.inputs");
+    writer.section_mut(inputs_symtab).set_flags(VPU_SHF_USERINPUT);
+    writer.section_mut(inputs_symtab).set_addr_align(8);
+    let s_in = add_sym(&mut writer, inputs_symtab, cfg.input_name, STT_OBJECT, None, 0, n as u64);
+    writer.symbol_section_set_info(inputs_symtab, 2);
+    let outputs_symtab = writer.add_symbol_section(".symtab.outputs");
+    writer.section_mut(outputs_symtab).set_flags(VPU_SHF_USEROUTPUT);
+    writer.section_mut(outputs_symtab).set_addr_align(8);
+    let s_out = add_sym(&mut writer, outputs_symtab, cfg.output_name, STT_OBJECT, None, 0, n as u64);
+    writer.symbol_section_set_info(outputs_symtab, 2);
+
+    // Relocation sections (export.cpp:76-79).
+    let mut add_rela_section = |writer: &mut Writer, name: &str, flags: u64, patch: usize,
+                                symtab: usize| -> usize {
+        let r = writer.add_relocation_section(name);
+        writer.section_mut(r).set_flags(flags);
+        writer.section_mut(r).set_addr_align(8);
+        writer.relocation_set_section_to_patch(r, patch);
+        // create_relocation_section.cpp:43: setSpecialSymbolTable(symTab index)
+        writer.relocation_set_special_symbol_table(r, symtab as u32);
+        r
+    };
+
+    // .rlt.mappedInference — every TaskReference.address in the
     // VpuMappedInference + the MMI (which lives in the same section at
     // offset 1728): dma list, barrier configs, managed inference, work
     // items, task configs, initial barriers, nnrt config.
-    let mut r = SectionSpec::new(
-        ".rlt.mappedInference",
-        SHT_RELA,
-        SHF_INFO_LINK,
-        8,
-        rela_bytes(&[
-            Rela64::new(OFF_MI_DMA_TASKS_DDR0_ADDR, 1, R_VPU_64, 0),   // 88
-            Rela64::new(OFF_MI_BARRIER_CONFIGS_ADDR, 4, R_VPU_64, 0),  // 1568
-            Rela64::new(OFF_MI_MANAGED_INFERENCE_ADDR, 3, R_VPU_64, 0), // 1712
-            Rela64::new(OFF_MMI_WORK_ITEMS_ADDR, 5, R_VPU_64, 0),       // 1760
-            Rela64::new(OFF_MMI_TASK_CONFIGS_ADDR, 4, R_VPU_64, 0),     // 1800
-            Rela64::new(OFF_MMI_INITIAL_BARRIERS_ADDR, 6, R_VPU_64, 0), // 2080
-            Rela64::new(OFF_MMI_NNRT_CONFIG_ADDR, 7, R_VPU_64, 0),      // 2120
-        ]),
-    );
-    r.sh_entsize = 24;
-    r.link = Some(".symtab");
-    r.info = Some(".text.mappedInference");
-    sections.push(r);
+    let rlt_mi = add_rela_section(&mut writer, ".rlt.mappedInference", SHF_INFO_LINK, mi_sec, symtab);
+    for (offset, sym) in [
+        (OFF_MI_DMA_TASKS_DDR0_ADDR, s_dma),   // 88
+        (OFF_MI_BARRIER_CONFIGS_ADDR, s_tc),   // 1568
+        (OFF_MI_MANAGED_INFERENCE_ADDR, s_mmi), // 1712
+        (OFF_MMI_WORK_ITEMS_ADDR, s_wi),       // 1760
+        (OFF_MMI_TASK_CONFIGS_ADDR, s_tc),     // 1800
+        (OFF_MMI_INITIAL_BARRIERS_ADDR, s_ib), // 2080
+        (OFF_MMI_NNRT_CONFIG_ADDR, s_nc),      // 2120
+    ] {
+        let e = writer.add_relocation_entry(rlt_mi);
+        writer.relocation_mut(rlt_mi, e).set_offset(offset);
+        writer.relocation_mut(rlt_mi, e).set_type(R_VPU_64);
+        writer.relocation_mut(rlt_mi, e).set_addend(0);
+        writer.relocation_mut(rlt_mi, e).set_symbol(sym);
+    }
 
     // .rlt.workItems: work_items[0].wi_desc_ptr -> the DMA task.
-    let mut r = SectionSpec::new(
-        ".rlt.workItems",
-        SHT_RELA,
-        SHF_INFO_LINK,
-        8,
-        rela_bytes(&[Rela64::new(0, 1, R_VPU_64, 0)]),
-    );
-    r.sh_entsize = 24;
-    r.link = Some(".symtab");
-    r.info = Some(".text.workItems");
-    sections.push(r);
+    let rlt_wi = add_rela_section(&mut writer, ".rlt.workItems", SHF_INFO_LINK, wi_sec, symtab);
+    let e = writer.add_relocation_entry(rlt_wi);
+    writer.relocation_mut(rlt_wi, e).set_offset(0);
+    writer.relocation_mut(rlt_wi, e).set_type(R_VPU_64);
+    writer.relocation_mut(rlt_wi, e).set_addend(0);
+    writer.relocation_mut(rlt_wi, e).set_symbol(s_dma);
 
-    // [11] .rlt.inputs: DmaDescriptor.src <- user input buffer (JIT)
-    let mut r = SectionSpec::new(
+    // .rlt.inputs / .rlt.outputs: DmaDescriptor.src/dst <- user buffers (JIT)
+    let rlt_in = add_rela_section(
+        &mut writer,
         ".rlt.inputs",
-        SHT_RELA,
         SHF_INFO_LINK | VPU_SHF_JIT | VPU_SHF_USERINPUT,
-        8,
-        rela_bytes(&[Rela64::new(OFF_DMA_SRC, 1, R_VPU_64, 0)]),
+        dma_sec,
+        inputs_symtab,
     );
-    r.sh_entsize = 24;
-    r.link = Some(".symtab.inputs");
-    r.info = Some(".text.dmaTasks");
-    sections.push(r);
+    let e = writer.add_relocation_entry(rlt_in);
+    writer.relocation_mut(rlt_in, e).set_offset(OFF_DMA_SRC);
+    writer.relocation_mut(rlt_in, e).set_type(R_VPU_64);
+    writer.relocation_mut(rlt_in, e).set_addend(0);
+    writer.relocation_mut(rlt_in, e).set_symbol(s_in);
 
-    // [12] .rlt.outputs: DmaDescriptor.dst <- user output buffer (JIT)
-    let mut r = SectionSpec::new(
+    let rlt_out = add_rela_section(
+        &mut writer,
         ".rlt.outputs",
-        SHT_RELA,
         SHF_INFO_LINK | VPU_SHF_JIT | VPU_SHF_USEROUTPUT,
-        8,
-        rela_bytes(&[Rela64::new(OFF_DMA_DST, 1, R_VPU_64, 0)]),
+        dma_sec,
+        outputs_symtab,
     );
-    r.sh_entsize = 24;
-    r.link = Some(".symtab.outputs");
-    r.info = Some(".text.dmaTasks");
-    sections.push(r);
+    let e = writer.add_relocation_entry(rlt_out);
+    writer.relocation_mut(rlt_out, e).set_offset(OFF_DMA_DST);
+    writer.relocation_mut(rlt_out, e).set_type(R_VPU_64);
+    writer.relocation_mut(rlt_out, e).set_addend(0);
+    writer.relocation_mut(rlt_out, e).set_symbol(s_out);
 
-    // Fix symtab sh_link -> .strtab for all three symtabs.
-    for name in [".symtab", ".symtab.inputs", ".symtab.outputs"] {
-        let idx = sections.iter().position(|s| s.name == name).unwrap();
-        sections[idx].link = Some(".strtab");
-    }
-    let _ = (strtab_idx, symtab_idx, inputs_idx, outputs_idx);
+    // Backend flow (backend::exportToELFCommon): size, allocate, emit.
+    writer.prepare_writer().expect("prepareWriter");
+    let mut blob = vec![0u8; writer.get_total_size()];
+    writer.generate_elf(&mut blob).expect("generateELF");
+    writer.set_sections_start_addr(blob.as_mut_ptr());
 
-    build_elf(sections)
-}
+    // serializeTo: write the binary payloads through the section start
+    // addresses (export.cpp:89-126 + BinaryDataSection::appendData).
+    writer.section_mut(note_abi_sec).append_data_bytes(&note_abi).unwrap();
+    writer.section_mut(note_mi_sec).append_data_bytes(&note_mi).unwrap();
+    writer.section_mut(netdesc_sec).append_data_bytes(&netdesc).unwrap();
+    writer.section_mut(plat_sec).append_data_bytes(&platform_info).unwrap();
+    writer.section_mut(dma_sec).append_data_bytes(&dma_bytes).unwrap();
+    writer.section_mut(mi_sec).append_data_bytes(&mi_bytes).unwrap();
+    writer.section_mut(tc_sec).append_data_bytes(&task_config_bytes).unwrap();
+    writer.section_mut(wi_sec).append_data_bytes(&work_item_bytes).unwrap();
+    let ib_bytes: Vec<u8> = initial_barriers.iter().flat_map(|b| b.to_le_bytes()).collect();
+    writer.section_mut(ib_sec).append_data_bytes(&ib_bytes).unwrap();
+    writer.section_mut(nc_sec).append_data_bytes(&nnrt_config_bytes).unwrap();
 
-fn section_index_by_name(sections: &[SectionSpec], name: &str) -> usize {
-    sections
-        .iter()
-        .position(|s| s.name == name)
-        .unwrap_or_else(|| panic!("unknown section {name}"))
-        + 1
+    blob
 }
 
 #[cfg(test)]

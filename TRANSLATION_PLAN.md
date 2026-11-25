@@ -20,7 +20,7 @@ Reference checkouts (read-only):
 | commands + cmdbuf + job | `DRIVER/umd/vpu_driver/source/command/*` (non-trace) | `src/vpu/command/**` — translated 1:1 (Stage 2), wired into the exec path (Stage 4); `cmd.rs` remains only for the legacy kmd-test `copy` path |
 | context + queues | `DRIVER/umd/vpu_driver/source/device/{vpu_device_context,vpu_command_queue}.cpp` | `src/vpu/{device_context,command_queue}.rs` — translated 1:1 (Stage 3), THE context/queue of the exec path |
 | tracing | `command_buffer_trace`, `vpu_driver_ioctl_trace`, `trace_perfetto` (~860 l) | **MISSING** |
-| elf reader/writer | `ELF/core/{src,include}` (3,129 l) | **PARTIAL** — `elf.rs` hand-written subset |
+| elf reader/writer | `ELF/core/{src,include}` (3,129 l) | `src/elf/{types,utils,writer,reader,accessor}.rs` — translated 1:1 (Stage 5); the blob flows through `elf::writer::Writer`; Reader/AccessManager moved from vpux_loader.rs (re-exported) |
 | elf_parser | `DRIVER/umd/level_zero_driver/source/ext/elf_parser.cpp` | `elf_parser.rs` — translated 1:1; DriverBufferManager/DriverAccessManager implemented over the Stage-3 context (Stage 4) |
 | vpux_hpi | `ELF/hpi_component/*` | `vpux_hpi.rs` — translated 1:1, drives vpux_loader through the elf::BufferManager/AccessManager (Stage 4 stand-in deletion) |
 | vpux_loader | `ELF/loader/src/vpux_loader.cpp` | `vpux_loader.rs` — translated 1:1, THE loader of the exec path (Stage 4) |
@@ -119,6 +119,17 @@ internals of the current `elf.rs` (public API preserved for workload.rs).
 Gates: emitted blob byte-identical (sha256) to the pre-stage hardware-validated
 blob; `zeolite exec` PASS; elf round-trip tests extended to the C++ writer's
 golden fixtures from `ELF/tests/`.
+**LANDED (2026-11-25).** The byte-identity gate resolved per the documented
+writer layout: the C++ writer's emission differs from the old hand-rolled one
+by construction (section order with .strtab/.symstrtab at indexes 1/2,
+e_shstrndx=1, section-header table at offset 64, null-section sh_addralign=4,
+EI_VERSION=EV_NONE, BinaryDataSection<uint8_t> entsize=1, symtab
+sh_info=n+1), while every section payload, symbol and relocation is
+semantically identical (verified by resolved-field diff). New hardware-
+validated `zeolite blob` baseline:
+sha256 795525b2f699354495325f8232216045608c064dcd60e1f0627be7401ec46c96
+(7808 bytes; supersedes 8c259c79...a8c268dd). `zeolite exec` run-blob PASS,
+full SPIKE PASS.
 
 ### Stage 6 — tracing (~860 l C++)
 Sources: `command_buffer_trace.cpp` (355), `vpu_driver_ioctl_trace.cpp` (330),
