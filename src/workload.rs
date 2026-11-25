@@ -61,6 +61,17 @@ pub const DMA_CFG_1D_COPY: u64 = (0xFu64 << 12)
 pub const OFF_MI_DMA_TASKS_DDR0_ADDR: u64 = 88;
 /// offsetof(VpuMappedInference, barrier_configs.address) = 1544 + 24.
 pub const OFF_MI_BARRIER_CONFIGS_ADDR: u64 = 1568;
+/// offsetof(VpuMappedInference, managed_inference.address) = 1688 + 24.
+pub const OFF_MI_MANAGED_INFERENCE_ADDR: u64 = 1712;
+// MMI TaskReference.address offsets (MMI at section offset 1728):
+/// work_items.address = 1728 + 8 + 24.
+pub const OFF_MMI_WORK_ITEMS_ADDR: u64 = 1760;
+/// task_configs.address = 1728 + 48 + 24.
+pub const OFF_MMI_TASK_CONFIGS_ADDR: u64 = 1800;
+/// initial_barriers.address = 1728 + 328 + 24.
+pub const OFF_MMI_INITIAL_BARRIERS_ADDR: u64 = 2080;
+/// nnrt_config.address = 1728 + 368 + 24.
+pub const OFF_MMI_NNRT_CONFIG_ADDR: u64 = 2120;
 /// offsetof(DmaDescriptor, src) inside .text.dmaTasks.
 pub const OFF_DMA_SRC: u64 = 40;
 /// offsetof(DmaDescriptor, dst).
@@ -154,6 +165,100 @@ pub struct VpuBarrierCountConfig {
     pub consumer_count: u16,
     pub real_id: u8,
     pub pad: [u8; 3],
+}
+
+/// vpu_nnrt_wlm.h:45-116 — 64 bytes. type: DPU=0, DMA=1, SHV=2.
+#[repr(C, packed)]
+#[derive(Clone, Copy)]
+pub struct VpuWorkItem {
+    /// Task descriptor pointer: DDR address for DMA lists, CMX (lower 32b)
+    /// for DPU/SHAVE work items.
+    pub wi_desc_ptr: u64,
+    pub type_: u8,
+    pub unit: u8,
+    pub sub_unit: u8,
+    pub pad0: u8,
+    pub next_workitem_idx: u32,
+    pub pad1: [u8; 48],
+}
+
+impl Default for VpuWorkItem {
+    fn default() -> Self {
+        unsafe { std::mem::zeroed() }
+    }
+}
+
+/// vpu_nnrt_wlm.h:121-174 — 24 bytes.
+#[repr(C, packed)]
+#[derive(Clone, Copy, Default)]
+pub struct VpuTaskBarrierMap {
+    pub next_same_id: u32,
+    pub producer_count: u16,
+    pub consumer_count: u16,
+    pub real_id: u8,
+    pub pad0: [u8; 3],
+    pub work_item_idx: u32,
+    pub enqueue_count: u32,
+    pub reserved: u32,
+}
+
+/// vpu_nnrt_wlm.h:180-199 — 112 bytes.
+#[repr(C, packed)]
+#[derive(Clone, Copy)]
+pub struct VpuNNRTConfig {
+    /// VpuNNShaveRuntimeConfigs (96 B) — zero for DMA-only inferences.
+    pub shv_rt_configs: [u8; 96],
+    pub logaddr_dma_hwp: u64,
+    pub hwp_workpoint_cfg_addr: u64,
+}
+
+impl Default for VpuNNRTConfig {
+    fn default() -> Self {
+        unsafe { std::mem::zeroed() }
+    }
+}
+
+/// vpu_nnrt_wlm.h:333-522 — 704 bytes, appended contiguous to the
+/// VpuMappedInference in the same section (golden blob layout:
+/// program.mapped_inference = 1728 + 704).
+#[repr(C, packed)]
+pub struct VpuManagedMappedInference {
+    pub vpu_nnrt_api_ver: u32,              // 0
+    /// Virtual barrier id whose producer count reaching zero completes the
+    /// inference (golden: 8 = the cons=0 terminal barrier).
+    pub final_barrier: u32,                 // 4
+    pub work_items: VpuTaskReference,       // 8
+    pub task_configs: VpuTaskReference,     // 48
+    pub reserved0: [VpuTaskReference; 2],   // 88
+    pub control_flow_ops: VpuTaskReference, // 168
+    pub dpu_pvp: VpuTaskReference,          // 208
+    pub barriers_configuration: VpuTaskReference, // 248
+    pub num_of_barrier_reprogrammings: VpuTaskReference, // 288
+    pub initial_barriers: VpuTaskReference, // 328
+    pub nnrt_config: VpuTaskReference,      // 368
+    pub actshv_used: u8,                    // 408
+    pub dpu_used: u8,                       // 409
+    pub media_used: u8,                     // 410
+    pub dma_from_ddr_used: u8,              // 411
+    pub dma_from_cmx_used: u8,              // 412
+    pub dma_from_shave_used: u8,            // 413
+    pub pad0: u8,                           // 414
+    /// LEGACY = 0: runtime programs barriers from task_configs.
+    pub barrier_programming_mode: u8,       // 415
+    pub deprecated: [u8; 40],                // 416
+    pub barrier_configuration_stride: u32,  // 456
+    pub inference_feature_cfg: u8,          // 460
+    pub pad1: [u8; 3],                      // 461
+    pub model_identifier: u32,              // 464
+    pub pad2: [u8; 228],                    // 468
+    pub bootstrap_workitems_count: u32,     // 696
+    pub pad3: [u8; 4],                      // 700
+}
+
+impl Default for VpuManagedMappedInference {
+    fn default() -> Self {
+        unsafe { std::mem::zeroed() }
+    }
 }
 
 /// vpu_nnrt_api_40xx.h:89-96 — 224 bytes.
@@ -435,23 +540,57 @@ pub fn build_one_dma_blob(cfg: &OneDmaConfig) -> Vec<u8> {
     let dma_bytes =
         unsafe { std::slice::from_raw_parts(&dma as *const _ as *const u8, 224) }.to_vec();
 
-    // .text.mappedInference: one VpuMappedInference. task_storage_counts are
+    // .text.mappedInference: VpuMappedInference (1728) + VpuManagedMappedInference
+    // (704) contiguous — the WLM layout the modern firmware expects (golden
+    // blob: program.mapped_inference = 2432 B). task_storage_counts are
     // STORAGE CLASSES, not actual list counts (mapped_inference_rewriter.cpp
     // :115-121): compute_dma_split picks (64,16) when ddr > 2*cmx
     // (VPUMI40XX/utils.hpp:74), and the DPU/act counts are the fixed
     // METADATA_MAX_* constraints (golden blob: 64/128/64/64, media 4).
-    // barrier_configs references .text.barrierConfigs (one terminal barrier,
-    // modeled on the golden blob's {next_same_id: -1, prod: 1, cons: 1}).
-    let barriers = [VpuBarrierCountConfig {
+    let task_configs = [VpuTaskBarrierMap {
         next_same_id: u32::MAX,
         producer_count: 1,
-        consumer_count: 1,
+        consumer_count: 0, // terminal barrier: golden tbm[8] has cons=0
         real_id: 0,
-        pad: [0; 3],
+        pad0: [0; 3],
+        work_item_idx: 0,
+        enqueue_count: 0,
+        reserved: 0,
     }];
-    let barrier_bytes = unsafe {
-        std::slice::from_raw_parts(barriers.as_ptr() as *const u8, 12).to_vec()
+    let task_config_bytes = unsafe {
+        std::slice::from_raw_parts(task_configs.as_ptr() as *const u8, 24).to_vec()
     };
+
+    let work_items = [VpuWorkItem {
+        wi_desc_ptr: 0, // patched by R_VPU_64 -> the DMA task
+        type_: 1,       // DMA
+        unit: 0,        // engine/CTRG 0
+        sub_unit: 0,    // FROM_DDR
+        pad0: 0,
+        next_workitem_idx: 0,
+        pad1: [0; 48],
+    }];
+    let work_item_bytes = unsafe {
+        std::slice::from_raw_parts(work_items.as_ptr() as *const u8, 64).to_vec()
+    };
+
+    let initial_barriers = [0u32; 1];
+    let nnrt_config = VpuNNRTConfig::default();
+    let nnrt_config_bytes = unsafe {
+        std::slice::from_raw_parts(&nnrt_config as *const _ as *const u8, 112).to_vec()
+    };
+
+    let mut mmi = VpuManagedMappedInference::default();
+    mmi.vpu_nnrt_api_ver = (BLOB_MI_VERSION.0 << 16) | BLOB_MI_VERSION.1;
+    mmi.final_barrier = 0;
+    mmi.work_items.count = 1;
+    mmi.task_configs.count = 1;
+    mmi.initial_barriers.count = 1;
+    mmi.nnrt_config.count = 1;
+    mmi.dma_from_ddr_used = 1;
+    mmi.barrier_programming_mode = 0; // LEGACY
+    mmi.bootstrap_workitems_count = 1;
+
     let mut mi = VpuMappedInference::default();
     mi.vpu_nnrt_api_ver = (BLOB_MI_VERSION.0 << 16) | BLOB_MI_VERSION.1;
     mi.task_storage_counts.dma_ddr_count = 64;
@@ -462,9 +601,13 @@ pub fn build_one_dma_blob(cfg: &OneDmaConfig) -> Vec<u8> {
     mi.task_storage_counts.act_invo_count = 64;
     mi.task_storage_counts.media_count = 4;
     mi.dma_tasks_ddr[0].count = 1; // address patched by R_VPU_64 at load time
-    mi.barrier_configs.count = 1; // address patched by R_VPU_64 at load time
-    let mi_bytes =
+    mi.barrier_configs.count = 1; // -> task_configs array (golden: same array)
+    mi.managed_inference.count = 1; // -> the MMI at section offset 1728
+    let mut mi_bytes =
         unsafe { std::slice::from_raw_parts(&mi as *const _ as *const u8, 1728) }.to_vec();
+    mi_bytes.extend_from_slice(unsafe {
+        std::slice::from_raw_parts(&mmi as *const _ as *const u8, 704)
+    });
 
     // metadata
     let input = TensorRef::new_1d(cfg.input_name, n, cfg.dtype);
@@ -523,7 +666,7 @@ pub fn build_one_dma_blob(cfg: &OneDmaConfig) -> Vec<u8> {
         64,
         dma_bytes,
     ));
-    // [5] .text.mappedInference
+    // [5] .text.mappedInference (VpuMappedInference + VpuManagedMappedInference)
     sections.push(SectionSpec::new(
         ".text.mappedInference",
         SHT_PROGBITS,
@@ -531,16 +674,40 @@ pub fn build_one_dma_blob(cfg: &OneDmaConfig) -> Vec<u8> {
         64,
         mi_bytes,
     ));
-    // [6] .text.barrierConfigs — one terminal barrier (golden blob style).
+    // [6] .text.taskConfigs — VpuTaskBarrierMap array (golden program.managedBarrier).
     sections.push(SectionSpec::new(
-        ".text.barrierConfigs",
+        ".text.taskConfigs",
         SHT_PROGBITS,
         SHF_ALLOC | SHF_EXECINSTR,
         64,
-        barrier_bytes,
+        task_config_bytes,
+    ));
+    // [7] .text.workItems — VpuWorkItem array (golden program.workItem).
+    sections.push(SectionSpec::new(
+        ".text.workItems",
+        SHT_PROGBITS,
+        SHF_ALLOC | SHF_EXECINSTR,
+        64,
+        work_item_bytes,
+    ));
+    // [8] .text.initialBarriers — u32 virtual barrier ids (golden program.bootstrap).
+    sections.push(SectionSpec::new(
+        ".text.initialBarriers",
+        SHT_PROGBITS,
+        SHF_ALLOC | SHF_EXECINSTR,
+        64,
+        initial_barriers.iter().flat_map(|b| b.to_le_bytes()).collect(),
+    ));
+    // [9] .text.nnrtConfig — VpuNNRTConfig (golden program.nnrt_config).
+    sections.push(SectionSpec::new(
+        ".text.nnrtConfig",
+        SHT_PROGBITS,
+        SHF_ALLOC | SHF_EXECINSTR,
+        64,
+        nnrt_config_bytes,
     ));
 
-    // Symbol names live in a dedicated .strtab (index 6).
+    // Symbol names live in a dedicated .strtab.
     let mut strtab: Vec<u8> = vec![0];
     let str_off = |s: &mut Vec<u8>, name: &str| -> u32 {
         let off = s.len() as u32;
@@ -550,19 +717,28 @@ pub fn build_one_dma_blob(cfg: &OneDmaConfig) -> Vec<u8> {
     };
     let n_dma = str_off(&mut strtab, "symDmaSection");
     let n_mi = str_off(&mut strtab, "MappedInference");
-    let n_barr = str_off(&mut strtab, "symBarrierSection");
+    let n_mmi = str_off(&mut strtab, "symManagedInference");
+    let n_tc = str_off(&mut strtab, "symTaskConfigs");
+    let n_wi = str_off(&mut strtab, "symWorkItems");
+    let n_ib = str_off(&mut strtab, "symInitialBarriers");
+    let n_nc = str_off(&mut strtab, "symNnrtConfig");
     let n_in = str_off(&mut strtab, cfg.input_name);
     let n_out = str_off(&mut strtab, cfg.output_name);
 
     let dma_idx = section_index_by_name(&sections, ".text.dmaTasks");
     let mi_idx = section_index_by_name(&sections, ".text.mappedInference");
-    let barr_idx = section_index_by_name(&sections, ".text.barrierConfigs");
+    let tc_idx = section_index_by_name(&sections, ".text.taskConfigs");
+    let wi_idx = section_index_by_name(&sections, ".text.workItems");
+    let ib_idx = section_index_by_name(&sections, ".text.initialBarriers");
+    let nc_idx = section_index_by_name(&sections, ".text.nnrtConfig");
 
-    // [6] .strtab
+    // .strtab
     sections.push(SectionSpec::new(".strtab", SHT_STRTAB, 0, 1, strtab));
     let strtab_idx = (section_index_by_name(&sections, ".strtab")) as u32;
 
-    // [7] .symtab
+    // .symtab — symbol indices are the relocation targets:
+    //   1 dma section, 2 entry (STT_LOOS), 3 managed inference (@1728 in mi),
+    //   4 taskConfigs, 5 workItems, 6 initialBarriers, 7 nnrtConfig.
     let symtab = sym_bytes(&[
         Sym64::default(),
         Sym64 {
@@ -582,10 +758,42 @@ pub fn build_one_dma_blob(cfg: &OneDmaConfig) -> Vec<u8> {
             st_size: 0,
         },
         Sym64 {
-            st_name: n_barr,
+            st_name: n_mmi,
             st_other: 0,
             st_info: Sym64::info(STB_GLOBAL, STT_OBJECT),
-            st_shndx: barr_idx as u16,
+            st_shndx: mi_idx as u16,
+            st_value: 1728, // the MMI, contiguous after VpuMappedInference
+            st_size: 704,
+        },
+        Sym64 {
+            st_name: n_tc,
+            st_other: 0,
+            st_info: Sym64::info(STB_GLOBAL, STT_OBJECT),
+            st_shndx: tc_idx as u16,
+            st_value: 0,
+            st_size: 0,
+        },
+        Sym64 {
+            st_name: n_wi,
+            st_other: 0,
+            st_info: Sym64::info(STB_GLOBAL, STT_OBJECT),
+            st_shndx: wi_idx as u16,
+            st_value: 0,
+            st_size: 0,
+        },
+        Sym64 {
+            st_name: n_ib,
+            st_other: 0,
+            st_info: Sym64::info(STB_GLOBAL, STT_OBJECT),
+            st_shndx: ib_idx as u16,
+            st_value: 0,
+            st_size: 0,
+        },
+        Sym64 {
+            st_name: n_nc,
+            st_other: 0,
+            st_info: Sym64::info(STB_GLOBAL, STT_OBJECT),
+            st_shndx: nc_idx as u16,
             st_value: 0,
             st_size: 0,
         },
@@ -648,20 +856,42 @@ pub fn build_one_dma_blob(cfg: &OneDmaConfig) -> Vec<u8> {
             .collect()
     };
 
-    // [10] .rlt.mappedInference: dma_tasks_ddr_[0].address -> .text.dmaTasks
+    // .rlt.mappedInference
+    // [10] .rlt.mappedInference — every TaskReference.address in the
+    // VpuMappedInference + the MMI (which lives in the same section at
+    // offset 1728): dma list, barrier configs, managed inference, work
+    // items, task configs, initial barriers, nnrt config.
     let mut r = SectionSpec::new(
         ".rlt.mappedInference",
         SHT_RELA,
         SHF_INFO_LINK,
         8,
         rela_bytes(&[
-            Rela64::new(OFF_MI_DMA_TASKS_DDR0_ADDR, 1, R_VPU_64, 0),
-            Rela64::new(OFF_MI_BARRIER_CONFIGS_ADDR, 3, R_VPU_64, 0),
+            Rela64::new(OFF_MI_DMA_TASKS_DDR0_ADDR, 1, R_VPU_64, 0),   // 88
+            Rela64::new(OFF_MI_BARRIER_CONFIGS_ADDR, 4, R_VPU_64, 0),  // 1568
+            Rela64::new(OFF_MI_MANAGED_INFERENCE_ADDR, 3, R_VPU_64, 0), // 1712
+            Rela64::new(OFF_MMI_WORK_ITEMS_ADDR, 5, R_VPU_64, 0),       // 1760
+            Rela64::new(OFF_MMI_TASK_CONFIGS_ADDR, 4, R_VPU_64, 0),     // 1800
+            Rela64::new(OFF_MMI_INITIAL_BARRIERS_ADDR, 6, R_VPU_64, 0), // 2080
+            Rela64::new(OFF_MMI_NNRT_CONFIG_ADDR, 7, R_VPU_64, 0),      // 2120
         ]),
     );
     r.sh_entsize = 24;
     r.link = Some(".symtab");
     r.info = Some(".text.mappedInference");
+    sections.push(r);
+
+    // .rlt.workItems: work_items[0].wi_desc_ptr -> the DMA task.
+    let mut r = SectionSpec::new(
+        ".rlt.workItems",
+        SHT_RELA,
+        SHF_INFO_LINK,
+        8,
+        rela_bytes(&[Rela64::new(0, 1, R_VPU_64, 0)]),
+    );
+    r.sh_entsize = 24;
+    r.link = Some(".symtab");
+    r.info = Some(".text.workItems");
     sections.push(r);
 
     // [11] .rlt.inputs: DmaDescriptor.src <- user input buffer (JIT)
@@ -777,7 +1007,11 @@ mod tests {
         );
         // Section sizes.
         assert_eq!(elf.find(".text.dmaTasks").unwrap().data.len(), 224);
-        assert_eq!(elf.find(".text.mappedInference").unwrap().data.len(), 1728);
+        assert_eq!(elf.find(".text.mappedInference").unwrap().data.len(), 2432);
+        assert_eq!(elf.find(".text.taskConfigs").unwrap().data.len(), 24);
+        assert_eq!(elf.find(".text.workItems").unwrap().data.len(), 64);
+        assert_eq!(elf.find(".text.initialBarriers").unwrap().data.len(), 4);
+        assert_eq!(elf.find(".text.nnrtConfig").unwrap().data.len(), 112);
         // Mapped inference contents.
         let mi = elf.find(".text.mappedInference").unwrap();
         let ver = u32::from_le_bytes(mi.data[0..4].try_into().unwrap());
@@ -787,11 +1021,26 @@ mod tests {
         // Relocation offsets.
         let rlt = elf.find(".rlt.mappedInference").unwrap();
         let relas = elf.relas(rlt);
-        assert_eq!(relas.len(), 2);
+        assert_eq!(relas.len(), 7);
         assert_eq!(relas[0].r_offset, 88);
         assert_eq!(relas[1].r_offset, 1568);
-        // Barrier section + mapped-inference barrier reference.
-        assert_eq!(elf.find(".text.barrierConfigs").unwrap().data.len(), 12);
+        assert_eq!(relas[2].r_offset, 1712);
+        assert_eq!(relas[3].r_offset, 1760);
+        assert_eq!(relas[4].r_offset, 1800);
+        assert_eq!(relas[5].r_offset, 2080);
+        assert_eq!(relas[6].r_offset, 2120);
+        // The MMI: bootstrap count 1, final barrier 0, DMA-from-DDR used.
+        let mi = elf.find(".text.mappedInference").unwrap();
+        let bootstrap = u32::from_le_bytes(mi.data[1728 + 696..1728 + 700].try_into().unwrap());
+        assert_eq!(bootstrap, 1);
+        let final_barrier = u32::from_le_bytes(mi.data[1728 + 4..1728 + 8].try_into().unwrap());
+        assert_eq!(final_barrier, 0);
+        assert_eq!(mi.data[1728 + 411], 1); // dma_from_ddr_used
+        // Work item desc reloc.
+        let rwi = elf.find(".rlt.workItems").unwrap();
+        let wrelas = elf.relas(rwi);
+        assert_eq!(wrelas.len(), 1);
+        assert_eq!(wrelas[0].r_offset, 0);
         // DMA task contents: canonical 1D copy — length in width, dim_size_1 = 0.
         let dma = elf.find(".text.dmaTasks").unwrap();
         let cfg = u64::from_le_bytes(dma.data[16..24].try_into().unwrap());

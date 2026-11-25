@@ -71,6 +71,19 @@ fn main() {
             let blob = std::fs::read(&path).expect("read blob");
             dump_blob(&blob);
         }
+        "exec" => {
+            let path = args
+                .get(2)
+                .cloned()
+                .unwrap_or_else(|| "one-dma.blob".into());
+            let blob = std::fs::read(&path).expect("read blob");
+            let dev = Device::open(0).expect("failed to open intel_vpu device");
+            let ok = run_blob(&dev, &blob);
+            println!("run-blob: {}", ok_str(ok));
+            if !ok {
+                std::process::exit(1);
+            }
+        }
         "run" => {
             let path = args
                 .get(2)
@@ -507,6 +520,16 @@ fn run_blob(dev: &Device, blob: &[u8]) -> bool {
             nn_version: vpux_hpi::Version::new(11, 15, 2),
             arch_kind: vpux_hpi::arch_from_device_id(device_id),
         };
+        // User IO buffers must be CachedDma (CACHED | MAPPABLE | DMA_MEM) —
+        // zeMemAllocShared's default (ze_memory.cpp:30-41). The DMA engine
+        // can only access the separate DMA memory range
+        // (DRM_IVPU_CAP_DMA_MEMORY_RANGE); non-DMA_MEM buffers fault the job.
+        // Allocated BEFORE the graph sections (the real driver's flow: the
+        // sections load lazily at graph initialize, after allocShared) so
+        // they land at the bottom of the DMA window like the traced run.
+        let mut input = Bo::create(dev, COPY_SIZE, BoUsage::InputOutputDma).unwrap();
+        let mut output = Bo::create(dev, COPY_SIZE, BoUsage::InputOutputDma).unwrap();
+
         let mut hpi = vpux_hpi::HostParsedInference::new(dev, blob, configs, Some(&dd))
             .expect("translated ctor gates failed");
         hpi.load().expect("translated load failed");
@@ -517,8 +540,6 @@ fn run_blob(dev: &Device, blob: &[u8]) -> bool {
         let hpi_width = 384u32;
         println!("  blob: loaded via translated stack, HPI at 0x{hpi_addr:x}");
 
-        let mut input = Bo::create(dev, COPY_SIZE, BoUsage::InputLow).unwrap();
-        let mut output = Bo::create(dev, COPY_SIZE, BoUsage::OutputLow).unwrap();
         input.as_mut_slice()[..COPY_SIZE].fill(PATTERN ^ 0x5a);
         output.as_mut_slice()[..COPY_SIZE].fill(0);
 
@@ -541,6 +562,23 @@ fn run_blob(dev: &Device, blob: &[u8]) -> bool {
             let list_addr = u64::from_le_bytes(mi[88..96].try_into().unwrap());
             let list_cnt = u64::from_le_bytes(mi[96..104].try_into().unwrap());
             println!("  mapped inference: dma_tasks_ddr[0] addr 0x{list_addr:x} count {list_cnt}");
+            let barr = u64::from_le_bytes(mi[1568..1576].try_into().unwrap());
+            let barr_c = u64::from_le_bytes(mi[1576..1584].try_into().unwrap());
+            let mmi_a = u64::from_le_bytes(mi[1712..1720].try_into().unwrap());
+            let mmi_c = u64::from_le_bytes(mi[1720..1728].try_into().unwrap());
+            println!("  barrier_configs 0x{barr:x} ({barr_c}), managed_inference 0x{mmi_a:x} ({mmi_c})");
+            // MMI fields (MMI at +1728).
+            let m = &mi[1728..];
+            let rd = |o: usize| u64::from_le_bytes(m[o..o + 8].try_into().unwrap());
+            println!(
+                "  MMI: final_barrier {} work_items 0x{:x}/{} task_configs 0x{:x}/{} init_barriers 0x{:x}/{} nnrt 0x{:x}/{}",
+                u32::from_le_bytes(m[4..8].try_into().unwrap()),
+                rd(32), rd(40), rd(72), rd(80), rd(352), rd(360), rd(392), rd(400)
+            );
+        }
+        if let Some(wi) = hpi.debug_section_bytes(".text.workItems") {
+            let desc = u64::from_le_bytes(wi[0..8].try_into().unwrap());
+            println!("  work item[0]: desc 0x{desc:x} type {} unit {} sub {}", wi[8], wi[9], wi[10]);
         }
 
         let cmdq_id = if dev.has_managed_cmdq() {
@@ -548,7 +586,21 @@ fn run_blob(dev: &Device, blob: &[u8]) -> bool {
         } else {
             None
         };
+        // The real driver submits with a REAL preemption buffer BO
+        // (drm_ivpu_cmdq_submit preempt_buffer_index = 10 in the traced
+        // run); wire the same here (BoUsage::PreemptLow = WC, untracked).
+        let preempt_size = dev
+            .get_param(DRM_IVPU_PARAM_PREEMPT_BUFFER_SIZE, 0)
+            .unwrap_or(0) as usize;
+        let preempt = if preempt_size > 0 {
+            Some(Bo::create(dev, preempt_size, BoUsage::PreemptLow).unwrap())
+        } else {
+            None
+        };
         let mut cb = CmdBuffer::create(dev, 4096).unwrap();
+        if let Some(p) = &preempt {
+            cb.set_preempt_buffer(p);
+        }
 
         let inference_id = dev
             .try_get_param(DRM_IVPU_PARAM_UNIQUE_INFERENCE_ID, 0)
@@ -567,10 +619,13 @@ fn run_blob(dev: &Device, blob: &[u8]) -> bool {
         }
         .expect("inference execute failed");
         let dt = t0.elapsed();
+        // BO_WAIT FIRST — destroying the command queue with an in-flight job
+        // makes the KMD abort it (the real driver destroys queues only at
+        // teardown; our ioctl trace showed SUBMIT -> DESTROY -> WAIT).
+        let status = cb.wait(dev, 60_000).expect("BO_WAIT failed");
         if let Some(id) = cmdq_id {
             dev.destroy_cmdq(id).ok();
         }
-        let status = cb.wait(dev, 60_000).expect("BO_WAIT failed");
         let copied = input.as_slice()[..COPY_SIZE] == output.as_slice()[..COPY_SIZE];
         println!(
             "  inference: {COPY_SIZE} B DMA via own blob, {dt:?} end-to-end, status {status}, copied={copied}"

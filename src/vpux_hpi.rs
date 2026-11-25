@@ -1987,7 +1987,8 @@ impl<'a> HostParsedInference<'a> {
         } else {
             // vpux_hpi.cpp:196-209
             let specs = arch_specific_hpi.get_parsed_inference_buffer_specs();
-            let mut bo = Bo::create(self.device, specs.size as usize, BoUsage::BatchBuffer)
+            // SHF_EXECINSTR in the specs -> WriteCombineFw (WC | MAPPABLE).
+            let mut bo = Bo::create(self.device, specs.size as usize, BoUsage::InputLow)
                 .map_err(|e| runtime_err(format!("HPI buffer allocation failed: {e}")))?;
 
             if refresh_perf_metrics {
