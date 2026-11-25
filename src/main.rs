@@ -17,6 +17,7 @@ mod bo;
 mod cmd;
 mod device;
 mod elf;
+mod elf_parser;
 mod fw;
 mod loader;
 mod uapi;

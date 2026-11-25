@@ -17,7 +17,6 @@ use std::io;
 use crate::bo::{Bo, BoUsage};
 use crate::device::Device;
 use crate::fw::*;
-use crate::uapi::*;
 
 /// CommandHeader offsets (command_buffer.hpp:178-186).
 pub const OFF_CONTEXT_SAVE_AREA: usize = 0;
