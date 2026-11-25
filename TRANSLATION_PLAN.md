@@ -1,0 +1,149 @@
+# zeolite — 100% translation plan
+
+Goal: translate the ENTIRE Intel NPU user-space stack (below the L0 API) to
+Rust, 1:1, with no stand-ins, no simplifications, no gaps. The end state:
+zeolite is a drop-in replacement for `libze_intel_npu.so` where the only
+trusted binaries are the NPU firmware and the kernel driver.
+
+Reference checkouts (read-only):
+- `DRIVER = ~/Code/github.com/intel/linux-npu-driver`
+- `ELF    = ~/Code/github.com/openvinotoolkit/npu_compiler_elf`
+- `HPI    = same repo as ELF (hpi_component/, loader/ already translated)`
+
+## Current state
+
+| Layer | C++ source | Rust state |
+|---|---|---|
+| uapi | `DRIVER/umd/.../linux/include/uapi/drm/ivpu_accel.h` | `uapi.rs` — translated, needs audit vs constants |
+| fw cmds | `DRIVER/umd/.../firmware/include/api/vpu_jsm_job_cmd_api.h` | `fw.rs` — translated, audit |
+| driver api/os/device/BO | `DRIVER/umd/vpu_driver/source/{os_interface,device,memory}` | **MISSING** — `device.rs`/`bo.rs` are hand-written approximations |
+| commands + cmdbuf + job | `DRIVER/umd/vpu_driver/source/command/*` (non-trace) | **MISSING** — `cmd.rs` is hand-written, flip-flopped twice |
+| context + queues | `DRIVER/umd/vpu_driver/source/device/{vpu_device_context,vpu_command_queue}.cpp` | **MISSING** — inline in `device.rs`/`main.rs` |
+| tracing | `command_buffer_trace`, `vpu_driver_ioctl_trace`, `trace_perfetto` (~860 l) | **MISSING** |
+| elf reader/writer | `ELF/core/{src,include}` (3,129 l) | **PARTIAL** — `elf.rs` hand-written subset |
+| elf_parser | `DRIVER/umd/level_zero_driver/source/ext/elf_parser.cpp` | `elf_parser.rs` — translated 1:1 |
+| vpux_hpi | `ELF/hpi_component/*` | `vpux_hpi.rs` — translated BUT contains an internal VpuxLoader STAND-IN that must be deleted and replaced by `vpux_loader.rs` |
+| vpux_loader | `ELF/loader/src/vpux_loader.cpp` | `vpux_loader.rs` — translated 1:1, NOT WIRED IN |
+| L0 api+source | `DRIVER/umd/level_zero_driver/{api,source}` (18,440 l non-trace) | **MISSING** |
+
+## Hard rules (each one is a bug we already paid for)
+
+1. **No stand-ins.** If a 1:1 translation exists, USE IT. Never re-implement
+   inside another module. (The vpux_hpi internal loader stand-in cost us the
+   final bug hunt.)
+2. **Line citations.** Every function carries `// file.cpp:NNN` on itself and
+   its non-obvious branches.
+3. **Pin every layout.** Every struct with a C `static_assert` gets a Rust
+   size/offset test. Every enum/flag constant gets a value test.
+4. **No KMD-call reordering.** Translate the call sequence exactly.
+   (destroy-before-wait aborted our jobs.)
+5. **Gates at every boundary.** Where the C++ produces bytes, byte-diff them
+   against the current hardware-validated output. Where it runs on the NPU,
+   run it. A translation that changes `zeolite blob` output by one byte
+   FAILS.
+6. **Green at every commit.** `cargo build` 0 errors, `cargo test` all green,
+   `zeolite exec` PASS, before finishing.
+7. **Judgment calls get reported**, never hidden: ownership, callback
+   plumbing, and trait boundaries are listed in the agent's handoff report
+   with the C++ line they came from.
+
+## Stage plan (strictly sequential; each gates the next)
+
+### Stage 1 — vpu_driver leaf layer (~1,900 l C++)
+Sources:
+- `os_interface/vpu_driver_api.{cpp,hpp}` (428+112) — ALL ioctls incl. prime,
+  metric streamer, buffer ops, tracing hooks
+- `os_interface/os_interface_imp.cpp` (291), `null_interface_imp.cpp` (329),
+  `os_interface/vpu_device_factory.cpp`
+- `device/vpu_device.cpp` (448), `device/hw_info.hpp`, `device/vpu_hw_40xx.cpp`,
+  `vpu_hw_37xx.cpp`
+- `memory/vpu_buffer_object.{cpp,hpp}` (273+204) — incl. `getVPUAddr(ptr)`
+  offset arithmetic, importFromFd, createFromUserPtr, mmap
+- `utilities/log.{cpp,hpp}` (level-gated, compile-time quiet)
+Targets: `src/vpu/{driver_api,os_interface,device_factory,device,hw_info,
+buffer_object,log}.rs`, `src/vpu/hw/{vpu37xx,vpu40xx}.rs`
+Traits: `OsInterface` (osiIoctl, osiGetSystemPageSize...), `DriverApi` over it.
+NOTE: `Device::open`/`Bo` in the current `device.rs`/`bo.rs` become thin
+compat shims over these modules until Stage 4 deletes them.
+Gates: size/value tests; a `zeolite info2` subcommand prints a device dump
+field-identical to `zeolite info`; existing tests stay green.
+
+### Stage 2 — command layer (~1,700 l C++)
+Sources (ALL of `command/` except trace):
+- `command.{cpp,hpp}` (122) — base: descriptors, commit size, assoc BOs
+- `nop_command`, `barrier_command`, `copy_command` (112), `fill_command`,
+  `query_command` (92), `ts_command`, `event_command` (135+117),
+  `inference_execute.{cpp,hpp}` (196+100)
+- `command_buffer.{cpp,hpp}` (465+214) — TRUE 1:1 incl. `addWaitAtHead`,
+  `addSelfSignalAtTail`, `replaceBufferHandles`, `setSyncFenceAddr`, the
+  CommandHeader layout, descriptor allocation/alignment
+- `job.{cpp,hpp}` (207+111) — closeJob, makeInOrder, stripInOrder, print
+Targets: `src/vpu/command/{mod,command,nop,barrier,copy,fill,query,ts,event,
+inference_execute,command_buffer,job}.rs`
+Gates: reimplement the Phase A copy+fence test through the new
+VPUJob/VPUCommandBuffer classes — PASS on hardware; a byte-dump subcommand
+prints the command buffer, diffed against the current validated layout
+(cs@0/fence@64/hdr@128/inSync@176/cmds@224, api_version, [cmd, NOP]).
+
+### Stage 3 — context + queues (~900 l C++)
+Sources:
+- `device/vpu_device_context.{cpp,hpp}` (491+268) — tracked/untracked BOs,
+  findBufferObject (the greater-ordered map), scratch cache preload/prune,
+  user-ptr import, unique inference id, fw versions
+- `device/vpu_command_queue.{cpp,hpp}` (255+103) — Legacy + Managed queues,
+  priorities, turbo, in-order machinery
+Targets: `src/vpu/{device_context,command_queue}.rs`
+Gates: run_blob temporarily re-wired onto context+queue — hardware PASS,
+identical job status.
+
+### Stage 4 — integration & deletion (no new C++)
+- Delete the internal `VpuxLoader` stand-in in `vpux_hpi.rs`; construct and
+  use `vpux_loader.rs::VpuxLoader` (via `from_blob` + the
+  `BufferManager`/`AccessManager` traits) exactly as vpux_hpi.cpp does.
+- Implement `elf_parser.rs`'s `ElfBufferManager`/`VpuDeviceContext` traits
+  over the Stage 1-3 modules; wire `Graph::initialize` end-to-end.
+- Replace `run_blob`'s hand-rolled sequence with the translated
+  `Graph`/`ElfParser`/`HostParsedInference`/`VPUInferenceExecute` path.
+- Delete the superseded hand-written internals of `device.rs`, `bo.rs`,
+  `cmd.rs` (keep public shims only where main.rs still uses them).
+Gates: `zeolite blob` output sha256-IDENTICAL to pre-stage; `zeolite exec`
+PASS; `zeolite` (full) PASS; all tests green; no module in the repo
+duplicates loader/HPI logic.
+
+### Stage 5 — vpux_elf core 1:1 (~3,100 l C++)
+Sources: `ELF/core/src/{writer.cpp, writer/*, accessor.cpp, utils/*}`,
+`ELF/core/include/vpux_elf/**` (types incl. `vpu_extensions.hpp` 262 l,
+reader.hpp 250, accessor.hpp 242, writer headers, error, version)
+Targets: `src/elf/{mod,types,writer,reader,accessor,utils}.rs` replacing the
+internals of the current `elf.rs` (public API preserved for workload.rs).
+Gates: emitted blob byte-identical (sha256) to the pre-stage hardware-validated
+blob; `zeolite exec` PASS; elf round-trip tests extended to the C++ writer's
+golden fixtures from `ELF/tests/`.
+
+### Stage 6 — tracing (~860 l C++)
+Sources: `command_buffer_trace.cpp` (355), `vpu_driver_ioctl_trace.cpp` (330),
+`trace_perfetto.{cpp,hpp}` (171+...). Perfetto becomes a `tracing` feature
+behind a no-op default; the trace formatters translate exactly.
+Gates: `--feature tracing` builds; default build unchanged.
+
+### Stage 7 — L0 surface (18,440 l C++, the product)
+Sources: `DRIVER/umd/level_zero_driver/api/*.cpp` + `source/*.cpp` (non-trace
+first): ze_driver, ze_device, ze_context, ze_memory, ze_cmdqueue, ze_cmdlist,
+ze_event(+pool/fence), ze_graph ext, source/{driver, device, context, memory,
+cmdqueue, cmdlist, event*}, then zet/zes metric/sysman.
+Target: `src/l0/**` as a library + a `zeolite-l0` cdylib exporting
+`zeGetGlobalProcAddrTable` / `zesGetGlobalProcAddrTable` / the extension
+tables — a drop-in `libze_intel_npu.so.1`.
+Gates (the ultimate differential): the existing `l0diff` harness pointed at
+OUR cdylib (ZE_ENABLE_ALT_DRIVERS) → zeGraphCreate SUCCESS on our blob,
+arguments parsed, `copy VERIFIED`. Then the golden profiling blob as well.
+
+## Definition of done
+
+- `grep -rn "stand-in\|simplified\|approximat" src/` returns nothing but
+  historical comments.
+- Every `src/**.rs` function in the translated surface cites its C++ line.
+- `zeolite exec` PASS; `zeolite-l0` passes l0diff against our blob AND the
+  golden blob.
+- `cargo test` green including all layout/value pins.
+- The only C left in the build is libc.
