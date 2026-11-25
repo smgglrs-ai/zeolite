@@ -1,0 +1,753 @@
+//! NPU 40xx workload structures and the one-DMA blob builder.
+//!
+//! Struct layouts from the DRIVER's vendored firmware headers (authoritative
+//! for the firmware this driver ships):
+//!   linux-npu-driver/firmware/include/api/vpu_nnrt_api_40xx.h   (VpuMappedInference …)
+//!   linux-npu-driver/firmware/include/api/vpu_dma_hw_40xx.h     (DmaDescriptor)
+//!   linux-npu-driver/firmware/include/api/vpu_nnrt_api.h        (VpuHostParsedInference)
+//!   linux-npu-driver/firmware/include/api/vpu_nnrt_api_ver.h    (MI 11.15.2)
+//! and the metadata serialization from
+//!   npu_compiler_elf/loader/include/vpux_headers/{metadata,metadata_primitives,
+//!   serial_metadata,serial_struct_base}.hpp
+//! Section/relocation layout modeled on
+//!   npu_compiler/tests/lit/NPU/conversion/passes/VPUASM2NPUReg40XX/one-dma_40XX.mlir.
+
+#![allow(dead_code)]
+
+use crate::elf::*;
+
+// --- platform resources (NPU4000 / Lunar Lake) ---------------------------------
+
+/// CMX_NN bytes per tile for NPU4000 (one-dma fixture config.Resources:
+/// 1,473,536 B; platform_resources.hpp CMX sizes).
+pub const NPU4000_CMX_PER_TILE: u32 = 1_473_536;
+/// Reserved CMX per tile (VPUASM/utils.cpp setResourceRequirement: 2 x
+/// CMX_SHAVE_STACK_SIZE (7K) + HW_RESERVED_CMX (1K) + CMX_METADATA_SIZE (81K)).
+pub const NPU4000_RESERVED_CMX: u32 = 2 * 7 * 1024 + 1 * 1024 + 81 * 1024;
+/// nn_slice_length = available CMX - reserved (utils.cpp:134-146).
+pub const NPU4000_NN_SLICE_LENGTH: u32 = NPU4000_CMX_PER_TILE - NPU4000_RESERVED_CMX;
+/// nn_slice_count = the tile-executor count (VPUIP::getNumTilesUsed —
+/// utils.cpp:92-97 returns the full NCE tile count, 6 on NPU4000).
+pub const NPU4000_NN_SLICE_COUNT: u8 = 6;
+
+// --- versions -----------------------------------------------------------------
+
+/// Driver firmware/include/api/vpu_nnrt_api_ver.h:117-120 (struct era of the
+/// vendored 40xx headers; the driver's MI-note check accepts blob minor <= this).
+pub const NNRT_40XX_API_VER_MAJOR: u32 = 11;
+pub const NNRT_40XX_API_VER_MINOR: u32 = 15;
+/// The blob's mapped-inference compatibility declaration — the current
+/// compiler's default for 40xx (npu_40xx_nnrt.hpp: NNRT_API_UD2024_44 = 11.4.10,
+/// pipelines.cpp:56). The driver accepts major-equal, minor <= firmware minor.
+pub const BLOB_MI_VERSION: (u32, u32, u32) = (11, 4, 10);
+/// libnpu_elf NPU40XX ABI version (hpi_4000.cpp:44-46). The driver's loader
+/// requires: major equal, blob minor <= lib minor.
+pub const ELF_LIB_ABI_VERSION: (u32, u32, u32) = (1, 4, 0);
+
+/// Canonical DmaConfigFields for a 1D copy (dma_composer.cpp:236-242):
+/// num_dim=0, barrier_en=1, atp_en=1, src/dst_burst_length=15, arb_qos=255,
+/// ord=1, hwp_id_en=1.
+pub const DMA_CFG_1D_COPY: u64 = (0xFu64 << 12)
+    | (0xFu64 << 16)
+    | (0xFFu64 << 20)
+    | (1u64 << 28) // ord
+    | (0u64 << 29) // barrier_en (EXPERIMENT: off)
+    | (1u64 << 31) // atp_en
+    | (1u64 << 48); // hwp_id_en
+
+// --- VPU ELF address slots (offsets inside the 40xx structs) -------------------
+
+/// offsetof(VpuMappedInference, dma_tasks_ddr_[0].address) = 64 + 24.
+pub const OFF_MI_DMA_TASKS_DDR0_ADDR: u64 = 88;
+/// offsetof(DmaDescriptor, src) inside .text.dmaTasks.
+pub const OFF_DMA_SRC: u64 = 40;
+/// offsetof(DmaDescriptor, dst).
+pub const OFF_DMA_DST: u64 = 48;
+
+// --- firmware structs ----------------------------------------------------------
+
+/// vpu_nnrt_common.h:56-87 — 40 bytes.
+#[repr(C, packed)]
+#[derive(Clone, Copy, Default)]
+pub struct VpuTaskReference {
+    pub reserved1: u64,
+    pub reserved2: u64,
+    pub reserved3: u64,
+    pub address: u64,
+    pub count: u64,
+}
+
+/// vpu_nnrt_api_40xx.h:119-131 — 36 bytes.
+#[repr(C, packed)]
+#[derive(Clone, Copy, Default)]
+pub struct VpuTaskCounts {
+    pub reserved1: u32,
+    pub reserved2: u32,
+    pub dma_ddr_count: u32,
+    pub dma_cmx_count: u32,
+    pub dpu_invariant_count: u32,
+    pub dpu_variant_count: u32,
+    pub act_range_count: u32,
+    pub act_invo_count: u32,
+    pub media_count: u32,
+}
+
+/// vpu_dma_hw_40xx.h:307-415 — 192 bytes. Modeled with raw words where the C
+/// uses bitfields; only the address bits (0..48) and 1D-copy fields matter
+/// for our blobs.
+#[repr(C, packed)]
+#[derive(Clone, Copy)]
+pub struct DmaDescriptor40xx {
+    /// bits 0-47: link_address (next descriptor; 0 terminates); bit 63: lra.
+    pub link_word: u64,
+    pub lba_addr: u32,
+    pub src_aub: u8,
+    pub rsvd2: u8,
+    pub dst_aub: u8,
+    pub rsvd3: u8,
+    /// DmaConfigFields bitfield; num_dim (bits 0-2) = 0 for 1D.
+    pub cfg: u64,
+    pub width_src: u32,
+    pub width_dst: u32,
+    pub acc_info: u64,
+    /// bits 0-47: source address (JIT-relocated at execute time).
+    pub src_word: u64,
+    /// bits 0-47: destination address (JIT-relocated).
+    pub dst_word: u64,
+    pub sba_addr: u32,
+    pub dba_addr: u32,
+    /// prod/cons masks lower/upper.
+    pub barrier: [u64; 4],
+    pub dim_size_1_src: u32,
+    pub dim_size_1_dst: u32,
+    pub stride_src_1: u32,
+    pub stride_dst_1: u32,
+    pub dim_size_2_src: u32,
+    pub dim_size_2_dst: u32,
+    pub stride_src_2: u32,
+    pub stride_dst_2: u32,
+    pub dims_3_5: [u8; 16],
+    pub strides_3_5: [u32; 6],
+    pub task_dyn_id: u16,
+    pub rsvd8: u16,
+    pub task_dyn_addr: u32,
+    pub ptr_wr_addr: u32,
+    pub rsvd9: u32,
+    pub pad: u64,
+}
+
+impl Default for DmaDescriptor40xx {
+    fn default() -> Self {
+        // SAFETY: all-zero is a valid bit pattern for this POD struct.
+        unsafe { std::mem::zeroed() }
+    }
+}
+
+/// vpu_nnrt_api_40xx.h:89-96 — 224 bytes.
+#[repr(C, packed)]
+#[derive(Clone, Copy, Default)]
+pub struct VpuDmaTask {
+    pub transaction: DmaDescriptor40xx,
+    /// {start_after, clean_after} (vpu_nnrt_common.h:145-150).
+    pub barrier_start_after: u32,
+    pub barrier_clean_after: u32,
+    pub pad: [u8; 24],
+}
+
+/// vpu_nnrt_api_40xx.h:133-166 — 1728 bytes, layout identical between the
+/// driver's and compiler's vendored headers (verified by diff).
+#[repr(C, packed)]
+pub struct VpuMappedInference {
+    pub vpu_nnrt_api_ver: u32,
+    pub pad0: [u8; 4],
+    pub reserved0: u64,
+    pub logaddr_dma_hwp: u64,
+    pub task_storage_counts: VpuTaskCounts,
+    pub task_storage_size: u32,
+    pub dma_tasks_ddr: [VpuTaskReference; 6],
+    pub dma_tasks_cmx: [VpuTaskReference; 6],
+    pub invariants: [VpuTaskReference; 6],
+    pub variants: [VpuTaskReference; 6],
+    pub act_kernel_ranges: [VpuTaskReference; 6],
+    pub act_kernel_invocations: [VpuTaskReference; 6],
+    pub media_tasks: VpuTaskReference,
+    pub barrier_configs: VpuTaskReference,
+    pub shv_rt_configs: [u8; 96],
+    pub hwp_workpoint_cfg_addr: u64,
+    pub managed_inference: VpuTaskReference,
+}
+
+impl Default for VpuMappedInference {
+    fn default() -> Self {
+        unsafe { std::mem::zeroed() }
+    }
+}
+
+// --- Host Parsed Inference (vpu_nnrt_api.h:46-72) — 384 bytes -------------------
+
+/// vpu_pwrmgr_api.h:32-46 — 320 bytes.
+#[repr(C, packed)]
+#[derive(Clone, Copy)]
+pub struct VpuPerformanceMetrics {
+    pub freq_base: u32,
+    pub freq_step: u32,
+    pub bw_base: u32,
+    pub bw_step: u32,
+    pub ticks: [[u64; 5]; 5],
+    pub scalability: [[f32; 5]; 5],
+    pub activity_factor: f32,
+}
+
+impl Default for VpuPerformanceMetrics {
+    fn default() -> Self {
+        // setDefaultPerformanceMetrics (hpi_4000.cpp:64-77).
+        let mut m: VpuPerformanceMetrics = unsafe { std::mem::zeroed() };
+        m.freq_base = 700;
+        m.freq_step = 100;
+        m.bw_base = 2000;
+        m.bw_step = 100;
+        for i in 0..5 {
+            for j in 0..5 {
+                m.ticks[i][j] = [10, 12, 14, 16, 18][j];
+                m.scalability[i][j] = [0.0, 0.2, 0.4, 0.6, 0.8][j];
+            }
+        }
+        m
+    }
+}
+
+#[repr(C, packed)]
+#[derive(Clone, Copy, Default)]
+pub struct VpuResourceRequirements {
+    pub nn_slice_length: u32,
+    pub deprecated: [u8; 6],
+    pub nn_slice_count: u8,
+    pub nn_barriers: u8,
+}
+
+#[repr(C, packed)]
+pub struct VpuHostParsedInference {
+    pub reserved: u64,
+    pub resource_requirements: VpuResourceRequirements,
+    pub mmi_access: u8,
+    pub pad: [u8; 3],
+    pub performance_metrics: VpuPerformanceMetrics,
+    pub mapped: VpuTaskReference,
+}
+
+impl Default for VpuHostParsedInference {
+    fn default() -> Self {
+        unsafe { std::mem::zeroed() }
+    }
+}
+
+// --- NetworkMetadata serialization (vpux_headers) ------------------------------
+
+/// serial_metadata.hpp — 32 bytes, chain element.
+#[repr(C, packed)]
+#[derive(Clone, Copy, Default)]
+pub struct SerialDescriptor {
+    pub data_offset: u64,
+    pub next_desc_offset: u64,
+    pub element_count: u64,
+    pub element_size: u64,
+}
+
+/// metadata_primitives.hpp:123 — 512 bytes.
+pub const IDENTIFICATION_SIZE: usize = 512;
+/// metadata_primitives.hpp:218 — 12 bytes.
+pub const RESOURCE_REQUIREMENTS_SIZE: usize = 12;
+/// metadata_primitives.hpp:147-168 — 384 bytes.
+pub const TENSOR_REF_SIZE: usize = 384;
+
+/// DType enum (metadata_primitives.hpp:46-73).
+pub const DTYPE_U8: u32 = 8;
+pub const DTYPE_FP16: u32 = 3;
+pub const DTYPE_FP32: u32 = 2;
+
+/// metadata_primitives.hpp:147-168.
+#[repr(C, packed)]
+pub struct TensorRef {
+    pub strides: [u64; 9],
+    pub dimensions: [u32; 8],
+    pub name: [u8; 256],
+    pub order: u64,
+    pub data_type: u32,
+    pub dimensions_size: u32,
+    pub strides_size: u32,
+    pub flags: u8,
+    pub pad1: [u8; 3],
+}
+
+impl TensorRef {
+    pub fn new_1d(name: &str, byte_len: u32, dtype: u32) -> TensorRef {
+        let mut t: TensorRef = unsafe { std::mem::zeroed() };
+        t.dimensions[0] = byte_len;
+        t.dimensions_size = 1;
+        t.strides[0] = byte_len as u64;
+        t.strides_size = 1;
+        t.order = 0;
+        t.data_type = dtype;
+        let n = name.len().min(255);
+        t.name[..n].copy_from_slice(&name.as_bytes()[..n]);
+        t
+    }
+}
+
+/// Serializes one SerialStructBase element: 32-byte descriptor + data,
+/// chunk aligned to 8 (serial_struct_base.hpp:181-339).
+fn serial_element(out: &mut Vec<u8>, element_count: u64, element_size: u64, data: &[u8]) {
+    let desc_off = out.len() as u64;
+    let data_off = desc_off + 32;
+    let desc = SerialDescriptor {
+        data_offset: data_off,
+        next_desc_offset: 0, // patched by the caller chain
+        element_count,
+        element_size,
+    };
+    let desc_bytes =
+        unsafe { std::slice::from_raw_parts(&desc as *const _ as *const u8, 32) };
+    out.extend_from_slice(desc_bytes);
+    out.extend_from_slice(data);
+    while out.len() % 8 != 0 {
+        out.push(0);
+    }
+    let _ = desc_off;
+}
+
+fn patch_next(out: &mut [u8], desc_off: usize, next: u64) {
+    out[desc_off + 8..desc_off + 16].copy_from_slice(&next.to_le_bytes());
+}
+
+/// Builds the VPU_SHT_NETDESC payload for a one-input/one-output network.
+fn build_network_metadata(input: &TensorRef, output: &TensorRef, arch_name: &str, blob_name: &str) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut desc_offsets = Vec::new();
+
+    let push = |out: &mut Vec<u8>, desc_offsets: &mut Vec<usize>, count: u64, esize: u64, data: &[u8]| {
+        desc_offsets.push(out.len());
+        serial_element(out, count, esize, data);
+    };
+
+    // Fixed element order (SerialMetadata, serial_metadata.hpp:13-27).
+    let mut ident = vec![0u8; IDENTIFICATION_SIZE];
+    ident[..arch_name.len()].copy_from_slice(arch_name.as_bytes());
+    let half = IDENTIFICATION_SIZE / 2;
+    ident[half..half + blob_name.len()].copy_from_slice(blob_name.as_bytes());
+    push(&mut out, &mut desc_offsets, 1, IDENTIFICATION_SIZE as u64, &ident);
+
+    let rr = VpuResourceRequirements {
+        nn_slice_length: NPU4000_NN_SLICE_LENGTH,
+        deprecated: [0; 6],
+        nn_slice_count: NPU4000_NN_SLICE_COUNT,
+        nn_barriers: 0, // unused by the runtime (add_host_parsed_inference.cpp:72)
+    };
+    let rr_bytes = unsafe {
+        std::slice::from_raw_parts(&rr as *const _ as *const u8, RESOURCE_REQUIREMENTS_SIZE)
+    };
+    push(&mut out, &mut desc_offsets, 1, 12, rr_bytes);
+
+    for t in [input, output, input, output] {
+        let bytes = unsafe {
+            std::slice::from_raw_parts(t as *const _ as *const u8, TENSOR_REF_SIZE)
+        };
+        push(&mut out, &mut desc_offsets, 1, TENSOR_REF_SIZE as u64, bytes);
+    }
+    // mProfilingOutputs, mPreprocessingInfo, mOVParameters, mOVResults: empty.
+    for _ in 0..4 {
+        push(&mut out, &mut desc_offsets, 0, 0, &[]);
+    }
+
+    // Link the descriptor chain.
+    for i in 0..desc_offsets.len() - 1 {
+        let next = desc_offsets[i + 1] as u64;
+        patch_next(&mut out, desc_offsets[i], next);
+    }
+    out
+}
+
+/// VPU_SHT_PLATFORM_INFO payload: descriptor(count=1, elemSize=8) + u64 4
+/// (ArchKind::NPU4000, platform.hpp:34-47).
+fn build_platform_info() -> Vec<u8> {
+    let mut out = Vec::new();
+    serial_element(&mut out, 1, 8, &4u64.to_le_bytes());
+    out
+}
+
+/// 32-byte version note (section_header.hpp:93-99).
+fn build_version_note(name: &[u8; 4], note_type: u32, version: (u32, u32, u32)) -> Vec<u8> {
+    let mut n = Vec::with_capacity(32);
+    n.extend_from_slice(&4u32.to_le_bytes()); // n_namesz
+    n.extend_from_slice(&16u32.to_le_bytes()); // n_descsz
+    n.extend_from_slice(&note_type.to_le_bytes());
+    n.extend_from_slice(name);
+    n.extend_from_slice(&0u32.to_le_bytes()); // mi_format
+    n.extend_from_slice(&version.0.to_le_bytes());
+    n.extend_from_slice(&version.1.to_le_bytes());
+    n.extend_from_slice(&version.2.to_le_bytes());
+    n
+}
+
+// --- the one-DMA blob -----------------------------------------------------------
+
+pub struct OneDmaConfig {
+    pub byte_len: u32,
+    pub dtype: u32,
+    pub input_name: &'static str,
+    pub output_name: &'static str,
+}
+
+/// Emits the minimal one-DMA-copy workload blob (section table per the
+/// exploration report §7; DMA field values mirrored from one-dma_40XX.mlir:
+/// num_dim=0, width=dim_size_1=stride_1=len, dim_size_2={len,0},
+/// start_after=1, clean_after=2).
+pub fn build_one_dma_blob(cfg: &OneDmaConfig) -> Vec<u8> {
+    let n = cfg.byte_len;
+
+    // .text.dmaTasks: one VpuDmaTask. For 1D (num_dim=0) the transfer length
+    // lives in width ONLY — the dim_size_1 slot aliases list_size, so a
+    // nonzero value there makes the engine treat it as a gather list
+    // (dma_composer.cpp: width <- DimSizes[0], dim_size_N <- DimSizes[N]).
+    let dma = VpuDmaTask {
+        transaction: DmaDescriptor40xx {
+            cfg: DMA_CFG_1D_COPY,
+            width_src: n,
+            width_dst: n,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let dma_bytes =
+        unsafe { std::slice::from_raw_parts(&dma as *const _ as *const u8, 224) }.to_vec();
+
+    // .text.mappedInference: one VpuMappedInference. task_storage_counts are
+    // STORAGE CLASSES, not actual list counts (mapped_inference_rewriter.cpp
+    // :115-121): compute_dma_split picks (64,16) when ddr > 2*cmx
+    // (VPUMI40XX/utils.hpp:74), and the DPU/act counts are the fixed
+    // METADATA_MAX_* constraints (golden blob: 64/128/64/64, media 4).
+    let mut mi = VpuMappedInference::default();
+    mi.vpu_nnrt_api_ver = (BLOB_MI_VERSION.0 << 16) | BLOB_MI_VERSION.1;
+    mi.task_storage_counts.dma_ddr_count = 64;
+    mi.task_storage_counts.dma_cmx_count = 16;
+    mi.task_storage_counts.dpu_invariant_count = 64;
+    mi.task_storage_counts.dpu_variant_count = 128;
+    mi.task_storage_counts.act_range_count = 64;
+    mi.task_storage_counts.act_invo_count = 64;
+    mi.task_storage_counts.media_count = 4;
+    mi.dma_tasks_ddr[0].count = 1; // address patched by R_VPU_64 at load time
+    let mi_bytes =
+        unsafe { std::slice::from_raw_parts(&mi as *const _ as *const u8, 1728) }.to_vec();
+
+    // metadata
+    let input = TensorRef::new_1d(cfg.input_name, n, cfg.dtype);
+    let output = TensorRef::new_1d(cfg.output_name, n, cfg.dtype);
+    let netdesc = build_network_metadata(&input, &output, "NPU4000", "zeolite-one-dma");
+
+    // symtabs
+    let sym_bytes = |syms: &[Sym64]| -> Vec<u8> {
+        syms.iter()
+            .flat_map(|s| unsafe {
+                std::slice::from_raw_parts(s as *const _ as *const u8, 24).iter().copied()
+            })
+            .collect()
+    };
+
+    // We need section indices for st_shndx / sh_link / sh_info, which depend
+    // on registration order. Build sections first with placeholder links,
+    // then resolve.
+    let mut sections: Vec<SectionSpec> = Vec::new();
+
+    // [0] note.LoaderABIVersion
+    sections.push(SectionSpec::new(
+        "note.LoaderABIVersion",
+        SHT_NOTE,
+        0,
+        4,
+        build_version_note(b"GNU\0", 1, ELF_LIB_ABI_VERSION),
+    ));
+    // [1] note.MIVersion
+    sections.push(SectionSpec::new(
+        "note.MIVersion",
+        SHT_NOTE,
+        0,
+        4,
+        build_version_note(
+            b"MIV\0",
+            NT_NPU_MPI_VERSION,
+            BLOB_MI_VERSION,
+        ),
+    ));
+    // [2] meta.NetworkMetadata
+    sections.push(SectionSpec::new("meta.NetworkMetadata", VPU_SHT_NETDESC, 0, 8, netdesc));
+    // [3] meta.PlatformInfo
+    sections.push(SectionSpec::new(
+        "meta.PlatformInfo",
+        VPU_SHT_PLATFORM_INFO,
+        0,
+        8,
+        build_platform_info(),
+    ));
+    // [4] .text.dmaTasks
+    sections.push(SectionSpec::new(
+        ".text.dmaTasks",
+        SHT_PROGBITS,
+        SHF_ALLOC | SHF_EXECINSTR,
+        64,
+        dma_bytes,
+    ));
+    // [5] .text.mappedInference
+    sections.push(SectionSpec::new(
+        ".text.mappedInference",
+        SHT_PROGBITS,
+        SHF_ALLOC | SHF_EXECINSTR,
+        64,
+        mi_bytes,
+    ));
+
+    // Symbol names live in a dedicated .strtab (index 6).
+    let mut strtab: Vec<u8> = vec![0];
+    let str_off = |s: &mut Vec<u8>, name: &str| -> u32 {
+        let off = s.len() as u32;
+        s.extend_from_slice(name.as_bytes());
+        s.push(0);
+        off
+    };
+    let n_dma = str_off(&mut strtab, "symDmaSection");
+    let n_mi = str_off(&mut strtab, "MappedInference");
+    let n_in = str_off(&mut strtab, cfg.input_name);
+    let n_out = str_off(&mut strtab, cfg.output_name);
+
+    let dma_idx = section_index_by_name(&sections, ".text.dmaTasks");
+    let mi_idx = section_index_by_name(&sections, ".text.mappedInference");
+
+    // [6] .strtab
+    sections.push(SectionSpec::new(".strtab", SHT_STRTAB, 0, 1, strtab));
+    let strtab_idx = (section_index_by_name(&sections, ".strtab")) as u32;
+
+    // [7] .symtab
+    let symtab = sym_bytes(&[
+        Sym64::default(),
+        Sym64 {
+            st_name: n_dma,
+            st_other: 0,
+            st_info: Sym64::info(STB_GLOBAL, STT_OBJECT),
+            st_shndx: dma_idx as u16,
+            st_value: 0,
+            st_size: 0,
+        },
+        Sym64 {
+            st_name: n_mi,
+            st_other: 0,
+            st_info: Sym64::info(STB_GLOBAL, VPU_STT_ENTRY),
+            st_shndx: mi_idx as u16,
+            st_value: 0,
+            st_size: 0,
+        },
+    ]);
+    let mut sec = SectionSpec::new(".symtab", SHT_SYMTAB, 0, 8, symtab);
+    sec.sh_entsize = 24;
+    sections.push(sec);
+
+    // [8] .symtab.inputs / [9] .symtab.outputs
+    let input_symtab = sym_bytes(&[
+        Sym64::default(),
+        Sym64 {
+            st_name: n_in,
+            st_other: 0,
+            st_info: Sym64::info(STB_GLOBAL, STT_OBJECT),
+            st_shndx: 0, // SHN_UNDEF
+            st_value: 0,
+            st_size: n as u64,
+        },
+    ]);
+    let mut sec = SectionSpec::new(
+        ".symtab.inputs",
+        SHT_SYMTAB,
+        VPU_SHF_USERINPUT,
+        8,
+        input_symtab,
+    );
+    sec.sh_entsize = 24;
+    sections.push(sec);
+    let output_symtab = sym_bytes(&[
+        Sym64::default(),
+        Sym64 {
+            st_name: n_out,
+            st_other: 0,
+            st_info: Sym64::info(STB_GLOBAL, STT_OBJECT),
+            st_shndx: 0,
+            st_value: 0,
+            st_size: n as u64,
+        },
+    ]);
+    let mut sec = SectionSpec::new(
+        ".symtab.outputs",
+        SHT_SYMTAB,
+        VPU_SHF_USEROUTPUT,
+        8,
+        output_symtab,
+    );
+    sec.sh_entsize = 24;
+    sections.push(sec);
+
+    let symtab_idx = section_index_by_name(&sections, ".symtab") as u32;
+    let inputs_idx = section_index_by_name(&sections, ".symtab.inputs") as u32;
+    let outputs_idx = section_index_by_name(&sections, ".symtab.outputs") as u32;
+
+    let rela_bytes = |relas: &[Rela64]| -> Vec<u8> {
+        relas.iter()
+            .flat_map(|r| unsafe {
+                std::slice::from_raw_parts(r as *const _ as *const u8, 24).iter().copied()
+            })
+            .collect()
+    };
+
+    // [10] .rlt.mappedInference: dma_tasks_ddr_[0].address -> .text.dmaTasks
+    let mut r = SectionSpec::new(
+        ".rlt.mappedInference",
+        SHT_RELA,
+        SHF_INFO_LINK,
+        8,
+        rela_bytes(&[Rela64::new(OFF_MI_DMA_TASKS_DDR0_ADDR, 1, R_VPU_64, 0)]),
+    );
+    r.sh_entsize = 24;
+    r.link = Some(".symtab");
+    r.info = Some(".text.mappedInference");
+    sections.push(r);
+
+    // [11] .rlt.inputs: DmaDescriptor.src <- user input buffer (JIT)
+    let mut r = SectionSpec::new(
+        ".rlt.inputs",
+        SHT_RELA,
+        SHF_INFO_LINK | VPU_SHF_JIT | VPU_SHF_USERINPUT,
+        8,
+        rela_bytes(&[Rela64::new(OFF_DMA_SRC, 1, R_VPU_64, 0)]),
+    );
+    r.sh_entsize = 24;
+    r.link = Some(".symtab.inputs");
+    r.info = Some(".text.dmaTasks");
+    sections.push(r);
+
+    // [12] .rlt.outputs: DmaDescriptor.dst <- user output buffer (JIT)
+    let mut r = SectionSpec::new(
+        ".rlt.outputs",
+        SHT_RELA,
+        SHF_INFO_LINK | VPU_SHF_JIT | VPU_SHF_USEROUTPUT,
+        8,
+        rela_bytes(&[Rela64::new(OFF_DMA_DST, 1, R_VPU_64, 0)]),
+    );
+    r.sh_entsize = 24;
+    r.link = Some(".symtab.outputs");
+    r.info = Some(".text.dmaTasks");
+    sections.push(r);
+
+    // Fix symtab sh_link -> .strtab for all three symtabs.
+    for name in [".symtab", ".symtab.inputs", ".symtab.outputs"] {
+        let idx = sections.iter().position(|s| s.name == name).unwrap();
+        sections[idx].link = Some(".strtab");
+    }
+    let _ = (strtab_idx, symtab_idx, inputs_idx, outputs_idx);
+
+    build_elf(sections)
+}
+
+fn section_index_by_name(sections: &[SectionSpec], name: &str) -> usize {
+    sections
+        .iter()
+        .position(|s| s.name == name)
+        .unwrap_or_else(|| panic!("unknown section {name}"))
+        + 1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::mem::size_of;
+
+    // Sizes pinned against the C static_asserts in the vendored headers.
+    #[test]
+    fn workload_struct_sizes() {
+        assert_eq!(size_of::<VpuTaskReference>(), 40);
+        assert_eq!(size_of::<VpuTaskCounts>(), 36);
+        assert_eq!(size_of::<DmaDescriptor40xx>(), 192);
+        assert_eq!(size_of::<VpuDmaTask>(), 224);
+        assert_eq!(size_of::<VpuMappedInference>(), 1728);
+        assert_eq!(size_of::<VpuPerformanceMetrics>(), 320);
+        assert_eq!(size_of::<VpuResourceRequirements>(), 12);
+        assert_eq!(size_of::<VpuHostParsedInference>(), 384);
+        assert_eq!(size_of::<TensorRef>(), 384);
+        assert_eq!(size_of::<SerialDescriptor>(), 32);
+    }
+
+    #[test]
+    fn struct_field_offsets() {
+        // The relocation targets depend on these offsets; verify them by
+        // serializing a sentinel and locating it in the byte image.
+        let mut mi = VpuMappedInference::default();
+        mi.dma_tasks_ddr[0].address = 0xdead_beef_cafe_babe;
+        let bytes =
+            unsafe { std::slice::from_raw_parts(&mi as *const _ as *const u8, 1728) };
+        let needle = 0xdead_beef_cafe_babeu64.to_le_bytes();
+        let off = bytes
+            .windows(8)
+            .position(|w| w == needle)
+            .expect("sentinel not found");
+        assert_eq!(off as u64, OFF_MI_DMA_TASKS_DDR0_ADDR);
+
+        let mut d = DmaDescriptor40xx::default();
+        d.src_word = 0x1111_2222_3333_4444;
+        d.dst_word = 0x5555_6666_7777_8888;
+        let bytes = unsafe { std::slice::from_raw_parts(&d as *const _ as *const u8, 192) };
+        let find = |needle: u64| -> usize {
+            bytes
+                .windows(8)
+                .position(|w| w == needle.to_le_bytes())
+                .expect("sentinel not found")
+        };
+        assert_eq!(find(0x1111_2222_3333_4444) as u64, OFF_DMA_SRC);
+        assert_eq!(find(0x5555_6666_7777_8888) as u64, OFF_DMA_DST);
+    }
+
+    #[test]
+    fn blob_roundtrip() {
+        let blob = build_one_dma_blob(&OneDmaConfig {
+            byte_len: 1024,
+            dtype: DTYPE_U8,
+            input_name: "input",
+            output_name: "output",
+        });
+        let elf = ElfFile::parse(&blob).unwrap();
+        // Notes.
+        assert_eq!(elf.find("note.LoaderABIVersion").unwrap().data.len(), 32);
+        assert_eq!(elf.find("note.MIVersion").unwrap().data.len(), 32);
+        // Platform info: descriptor + u64.
+        assert_eq!(elf.find("meta.PlatformInfo").unwrap().data.len(), 40);
+        assert_eq!(
+            elf.find("meta.PlatformInfo").unwrap().data[32..40],
+            4u64.to_le_bytes()
+        );
+        // Section sizes.
+        assert_eq!(elf.find(".text.dmaTasks").unwrap().data.len(), 224);
+        assert_eq!(elf.find(".text.mappedInference").unwrap().data.len(), 1728);
+        // Mapped inference contents.
+        let mi = elf.find(".text.mappedInference").unwrap();
+        let ver = u32::from_le_bytes(mi.data[0..4].try_into().unwrap());
+        assert_eq!(ver, (11 << 16) | 4);
+        let count = u64::from_le_bytes(mi.data[96..104].try_into().unwrap()); // dma_tasks_ddr[0].count @ 64+32
+        assert_eq!(count, 1);
+        // Relocation offsets.
+        let rlt = elf.find(".rlt.mappedInference").unwrap();
+        let relas = elf.relas(rlt);
+        assert_eq!(relas.len(), 1);
+        assert_eq!(relas[0].r_offset, 88);
+        // DMA task contents: canonical 1D copy — length in width, dim_size_1 = 0.
+        let dma = elf.find(".text.dmaTasks").unwrap();
+        let cfg = u64::from_le_bytes(dma.data[16..24].try_into().unwrap());
+        assert_eq!(cfg, DMA_CFG_1D_COPY);
+        assert_eq!(cfg & 0x7, 0); // num_dim = 0
+        let width = u32::from_le_bytes(dma.data[24..28].try_into().unwrap());
+        assert_eq!(width, 1024);
+        let dim1 = u32::from_le_bytes(dma.data[96..100].try_into().unwrap());
+        assert_eq!(dim1, 0); // aliases list_size — must stay 0 for 1D
+    }
+}

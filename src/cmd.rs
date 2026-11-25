@@ -1,81 +1,65 @@
 //! Command buffer construction and submission.
 //!
-//! Translated from kmd-test CmdBuffer (kmd_test.cpp:1293-1618): batch-buffer
-//! header, command append, referenced-handle tracking, legacy submit,
-//! managed-cmdq submit, and BO_WAIT job completion.
+//! 1:1 translation of the PRODUCTION UMD command buffer
+//! (umd/vpu_driver/source/command/command_buffer.{cpp,hpp}), not the
+//! simplified kmd-test layout: the batch buffer uses the CommandHeader
+//! layout with the context save area at offset 0, the fence value at 64,
+//! the vpu_cmd_buffer_header at 128, internal-sync fences at 176, and the
+//! command list at 224 (command_buffer.hpp:178-186). A fence-sized trailing
+//! NOP is always appended after the last command (command_buffer.cpp:96-101)
+//! and api_version is set (command_buffer.cpp:137).
+//!
+//! The copy-command builder keeps the kmd-test descriptor-heap approach
+//! (kmd_test.cpp:1485-1511) — proven on hardware by Phase A.
 
 use std::io;
 
 use crate::bo::{Bo, BoUsage};
 use crate::device::Device;
 use crate::fw::*;
+use crate::uapi::*;
 
-pub struct CmdBuffer {
-    pub bo: Bo,
-    start: usize,
-    end: usize,
-    handles: Vec<u32>,
-    preempt_buffer_index: u32,
-}
+/// CommandHeader offsets (command_buffer.hpp:178-186).
+pub const OFF_CONTEXT_SAVE_AREA: usize = 0;
+pub const OFF_FENCE_VALUE: usize = 64;
+pub const OFF_HEADER: usize = 128;
+pub const OFF_INTERNAL_SYNC: usize = 176;
+pub const OFF_COMMAND_LIST: usize = 224;
+
+/// offsetof(CommandHeader, commandList) - offsetof(CommandHeader, header)
+/// (command_buffer.cpp:133).
+const BB_CMD_OFFSET: u32 = (OFF_COMMAND_LIST - OFF_HEADER) as u32;
 
 fn align_up(v: usize, a: usize) -> usize {
     (v + a - 1) & !(a - 1)
 }
 
+pub struct CmdBuffer {
+    pub bo: Bo,
+    /// Offset of the next command to append (from BO base).
+    end: usize,
+    /// Referenced GEM handles; index 0 is this buffer (KMD requirement).
+    handles: Vec<u32>,
+    preempt_buffer_index: u32,
+}
+
 impl CmdBuffer {
-    /// CmdBuffer::create (kmd_test.cpp:1299-1309): batch buffers start zeroed
-    /// or the FW may parse garbage (their comment, :1304-1306).
+    /// VPUCommandBuffer::allocateCommandBuffer — the buffer is zeroed
+    /// ("required for backward/forward compatibility with the firmware",
+    /// command_buffer.cpp:127) and the command list starts at offset 224.
     pub fn create(dev: &Device, size: usize) -> io::Result<CmdBuffer> {
-        let bo = Bo::create(dev, size, BoUsage::BatchBuffer)?;
+        let bo = Bo::create(dev, size, BoUsage::BatchBuffer)?; // CachedFw
         let mut cb = CmdBuffer {
             bo,
-            start: 0,
-            end: 0,
+            end: OFF_COMMAND_LIST,
             handles: Vec::new(),
             preempt_buffer_index: 0,
         };
-        cb.start(0, 0)?;
+        cb.bo.as_mut_slice().fill(0);
+        cb.handles.push(cb.bo.handle);
         Ok(cb)
     }
 
-    /// CmdBuffer::start (kmd_test.cpp:1325-1342): reset to a fresh batch
-    /// buffer header; the buffer itself is handle[0].
-    pub fn start(&mut self, offset: usize, cmds_offset: u32) -> io::Result<()> {
-        self.start = offset;
-        let hdr_size = size_of_hdr();
-        self.bo
-            .as_mut_slice()
-            .iter_mut()
-            .skip(offset)
-            .take(hdr_size)
-            .for_each(|b| *b = 0);
-
-        let cmd_offset = if cmds_offset != 0 {
-            cmds_offset
-        } else {
-            hdr_size as u32
-        };
-        self.write_hdr(|h| h.cmd_offset = cmd_offset);
-        self.end = self.start + cmd_offset as usize;
-        self.handles.clear();
-        self.add_handle(self.bo.handle);
-        self.preempt_buffer_index = 0;
-        Ok(())
-    }
-
-    fn write_hdr(&mut self, f: impl FnOnce(&mut VpuCmdBufferHeader)) {
-        let slice = self.bo.as_mut_slice();
-        let hdr = unsafe {
-            &mut *(slice.as_mut_ptr().add(self.start) as *mut VpuCmdBufferHeader)
-        };
-        f(hdr);
-    }
-
-    fn hdr(&self) -> VpuCmdBufferHeader {
-        unsafe { *(self.bo.as_slice().as_ptr().add(self.start) as *const VpuCmdBufferHeader) }
-    }
-
-    /// CmdBuffer::add_handle (kmd_test.cpp:1376-1384).
     pub fn add_handle(&mut self, handle: u32) -> u32 {
         match self.handles.iter().position(|&h| h == handle) {
             Some(i) => i as u32,
@@ -86,16 +70,12 @@ impl CmdBuffer {
         }
     }
 
-    /// CmdBuffer::set_preempt_buffer (kmd_test.cpp:1545-1547).
     pub fn set_preempt_buffer(&mut self, bo: &Bo) {
         self.preempt_buffer_index = self.add_handle(bo.handle);
     }
 
-    /// CmdBuffer::add_cmd (kmd_test.cpp:1357-1370): returns the byte offset of
-    /// the freshly appended command (header pre-filled).
     fn add_cmd_raw(&mut self, type_: u16, size: u16) -> Option<usize> {
-        // Free space must also cover the context save area (kmd_test.cpp:1386-1389).
-        if self.bo.size < VPU_CONTEXT_SAVE_AREA_SIZE + self.end + size as usize {
+        if self.end + size as usize > self.bo.size {
             return None;
         }
         let off = self.end;
@@ -106,7 +86,7 @@ impl CmdBuffer {
     }
 
     fn add_cmd<T>(&mut self, type_: u16) -> Option<usize> {
-        self.add_cmd_raw(type_, size_of::<T>() as u16)
+        self.add_cmd_raw(type_, std::mem::size_of::<T>() as u16)
     }
 
     fn patch<T>(&mut self, off: usize, f: impl FnOnce(&mut T)) {
@@ -115,8 +95,8 @@ impl CmdBuffer {
         f(cmd);
     }
 
-    /// CmdBuffer::add_copy_cmd + copy_desc_fill (kmd_test.cpp:1470-1511),
-    /// 40xx descriptor variant only (Lunar Lake+).
+    /// CmdBuffer::add_cmd + copy_desc_fill (kmd_test.cpp:1470-1511), 40xx
+    /// descriptor variant. The descriptor lives in a separate heap BO.
     pub fn add_copy_cmd(
         &mut self,
         desc: &mut Bo,
@@ -136,10 +116,9 @@ impl CmdBuffer {
             cmd.desc_start_offset = desc_addr;
             cmd.desc_count = 1;
         });
-        // Fill the 40xx copy descriptor in the descriptor heap.
         let dslice = desc.as_mut_slice();
         assert!(
-            desc_offset + size_of::<VpuCmdCopyDescriptor40xx>() <= dslice.len(),
+            desc_offset + std::mem::size_of::<VpuCmdCopyDescriptor40xx>() <= dslice.len(),
             "descriptor heap overflow"
         );
         let d = unsafe {
@@ -157,8 +136,6 @@ impl CmdBuffer {
         Ok(())
     }
 
-    /// CmdBuffer::add_fence_signal_cmd (kmd_test.cpp:1432-1437) with the
-    /// absolute-address variant of add_fence_cmd (:1407-1416).
     pub fn add_fence_signal_cmd(&mut self, fence: &Bo, offset: u64, value: u64) {
         let off = self
             .add_cmd::<VpuCmdFence>(VPU_CMD_FENCE_SIGNAL)
@@ -172,58 +149,61 @@ impl CmdBuffer {
         self.add_handle(fence.handle);
     }
 
-    /// CmdBuffer::prepare_bb_hdr (kmd_test.cpp:1513-1532). api_version is left
-    /// 0 on purpose (their comment: may break older FW).
-    fn prepare_bb_hdr(&mut self) {
-        let end = self.end;
-        let vpu_addr = self.bo.vpu_addr;
-        let start = self.start;
-        let size = (end - start) as u32;
-        let csa = vpu_addr + align_up(end, VPU_CMD_DATA_ALIGNMENT) as u64;
-        self.write_hdr(|h| {
-            h.cmd_buffer_size = size;
-            h.context_save_area_address = csa;
+    /// VPUInferenceExecute ctor (inference_execute.cpp:31-48).
+    pub fn add_inference_execute_cmd(&mut self, inference_id: u64, hpi_addr: u64, hpi_size: u32) {
+        let off = self
+            .add_cmd::<VpuCmdInferenceExecute>(VPU_CMD_INFERENCE_EXECUTE)
+            .expect("command buffer overflow");
+        self.patch::<VpuCmdInferenceExecute>(off, |cmd| {
+            cmd.inference_id = inference_id;
+            cmd.host_mapped_inference = VpuCmdResourceDescriptor {
+                address: hpi_addr,
+                width: hpi_size,
+                reserved_0: 0,
+            };
         });
-        let _ = start;
     }
 
-    fn check_space(&self) -> io::Result<()> {
-        if align_up(self.end, VPU_CMD_DATA_ALIGNMENT) + VPU_CONTEXT_SAVE_AREA_SIZE
-            > self.bo.size
-        {
-            return Err(io::Error::from_raw_os_error(libc::ENOSPC));
-        }
-        Ok(())
+    /// initHeader + the trailing fence-sized NOP (command_buffer.cpp:96-137).
+    /// cmdSize includes the NOP; cmd_buffer_size counts from the header.
+    fn finish(&mut self) {
+        // Trailing NOP the size of a fence command.
+        self.add_cmd_raw(VPU_CMD_NOP, std::mem::size_of::<VpuCmdFence>() as u16)
+            .expect("command buffer overflow");
+
+        let cmd_size = self.end - OFF_COMMAND_LIST;
+        let vpu_addr = self.bo.vpu_addr;
+        let slice = self.bo.as_mut_slice();
+        let hdr = unsafe { &mut *(slice.as_mut_ptr().add(OFF_HEADER) as *mut VpuCmdBufferHeader) };
+        hdr.cmd_offset = BB_CMD_OFFSET;
+        hdr.cmd_buffer_size = BB_CMD_OFFSET + cmd_size as u32;
+        hdr.context_save_area_address = vpu_addr + OFF_CONTEXT_SAVE_AREA as u64;
+        hdr.api_version =
+            (VPU_JSM_JOB_CMD_API_VER_MAJOR << 16) | VPU_JSM_JOB_CMD_API_FW_MINOR;
     }
 
-    /// Legacy context-based submit (kmd_test.cpp:1549-1560). kmd-test forces
-    /// the COMPUTE engine (HAS_COPY_ENGINE == 0, :1536-1538).
+    /// Legacy context-based submit (vpu_command_queue.cpp:110-130).
+    /// commands_offset = offsetof(CommandHeader, header) = 128.
     pub fn submit(&mut self, dev: &Device, engine: u32, priority: u32) -> io::Result<()> {
-        self.check_space()?;
-        self.prepare_bb_hdr();
-        dev.submit(&self.handles, engine, self.start as u32, priority)
+        self.finish();
+        dev.submit(&self.handles, engine, OFF_HEADER as u32, priority)
     }
 
-    /// Managed command-queue submit (kmd_test.cpp:1589-1599).
+    /// Managed command-queue submit (vpu_command_queue.cpp:174-187).
+    /// preempt_buffer_index 0 makes the KMD allocate the preemption buffer.
     pub fn cmdq_submit(&mut self, dev: &Device, cmdq_id: u32) -> io::Result<()> {
-        self.check_space()?;
-        self.prepare_bb_hdr();
+        self.finish();
         dev.cmdq_submit(
             &self.handles,
             cmdq_id,
-            self.start as u32,
+            OFF_HEADER as u32,
             self.preempt_buffer_index,
         )
     }
 
-    /// CmdBuffer::wait (kmd_test.cpp:1601-1618): BO_WAIT on the command
-    /// buffer with an absolute monotonic deadline.
+    /// CmdBuffer::wait — BO_WAIT on the command buffer.
     pub fn wait(&self, dev: &Device, timeout_ms: u64) -> io::Result<u32> {
         let deadline = Device::monotonic_ns() + (timeout_ms as i64) * 1_000_000;
         dev.bo_wait(self.bo.handle, deadline)
     }
-}
-
-fn size_of_hdr() -> usize {
-    std::mem::size_of::<VpuCmdBufferHeader>()
 }

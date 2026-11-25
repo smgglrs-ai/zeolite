@@ -9,6 +9,11 @@
 
 pub const VPU_JSM_JOB_CMD_API_VER_MAJOR: u32 = 4;
 pub const VPU_JSM_JOB_CMD_API_VER_MINOR: u32 = 17;
+/// The job-cmd API version reported by THIS machine's firmware via
+/// DRM_IVPU_PARAM_FW_API_VERSION index 3 (the vendored header says 4.17;
+/// the running LNL firmware is 4.15 — the firmware interprets the batch
+/// buffer using this value).
+pub const VPU_JSM_JOB_CMD_API_FW_MINOR: u32 = 15;
 
 /// vpu_cmd_type (vpu_jsm_job_cmd_api.h:68-248)
 pub const VPU_CMD_UNKNOWN: u16 = 0x0000;
