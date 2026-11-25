@@ -1,0 +1,12 @@
+[package]
+name = "zeolite"
+version = "0.1.0"
+edition = "2021"
+description = "Rust-native Intel NPU stack: /dev/accel (intel_vpu KMD) submission, workload ELF emission"
+license = "MIT"
+
+[dependencies]
+libc = "0.2"
+
+[profile.release]
+debug = true
