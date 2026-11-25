@@ -4,68 +4,77 @@ Rust-native Intel NPU stack. Named for Level Zero's `ze` API prefix and the
 mineral family next to rust's iron oxide — the Intel-silicon counterpart of
 cuda-oxide.
 
-**Phase A works**: pure-Rust submission to the NPU over the `intel_vpu`
-kernel driver (`/dev/accel`), translated from Intel's
-[linux-npu-driver](https://github.com/intel/linux-npu-driver) validation
-suite. No OpenVINO, no Level Zero, no C linked beyond libc.
+**Phase B+C COMPLETE**: the NPU executes workload blobs authored entirely in
+Rust — no Intel compiler, no Level Zero, no driver UMD. Pure zeolite over
+`/dev/accel` (the `intel_vpu` kernel driver):
 
 ```
 $ cargo run --release
 opened /dev/accel/accel0 (driver intel_vpu, version 1.0)
   device_id      0x643e (Lunar Lake NPU 4000)
   ...
-  copy+fence: 4096 B, 12.6ms end-to-end, fence=0x1
+copy+fence: 4096 B, 12.6ms end-to-end, fence=0x1
 legacy submit (DRM_IOCTL_IVPU_SUBMIT): PASS
 managed cmdq submit (CMDQ_SUBMIT):     PASS
+  blob: loaded via translated stack, HPI at 0x...
+  inference: 4096 B DMA via own blob, 17.0ms end-to-end, status 0, copied=true
+own-emitted blob (INFERENCE_EXECUTE): PASS
 
-SPIKE PASS: NPU DMA copy + fence round-trip, zero C beyond libc.
+SPIKE PASS: NPU DMA copy + fence + own-blob inference, zero C beyond libc.
 ```
 
 ## What is proven
 
-- The ioctl layer (`src/uapi.rs`, mirror of `linux/include/uapi/drm/ivpu_accel.h`)
-  with struct sizes pinned by tests — the ABI the kernel checks.
-- The firmware command layer (`src/fw.rs`, mirror of
-  `firmware/include/api/vpu_jsm_job_cmd_api.h`): batch-buffer header,
-  `VPU_CMD_COPY` with a 40xx copy descriptor in a descriptor heap, and
-  `VPU_CMD_FENCE_SIGNAL` — the NPU writes the fence value itself, so the
-  device demonstrably executed our hand-built command stream.
-- Both submission paths: legacy context-based `DRM_IOCTL_IVPU_SUBMIT` and the
-  managed `CMDQ_CREATE`/`CMDQ_SUBMIT` route (default on NPU 40xx) with a
-  dedicated preemption buffer, as the production UMD does.
-- Job completion via `DRM_IOCTL_IVPU_BO_WAIT` with status checking.
+1. **Phase A** — pure-Rust submission: ioctls, firmware commands, both the
+   legacy and managed command-queue paths.
+2. **Phase B** — the one-DMA WLM workload blob, emitted from Rust: ELF64 with
+   the VPU extensions, NetworkMetadata, version notes, VpuMappedInference +
+   VpuManagedMappedInference (workload management), work items, barrier
+   configs, and the JIT relocations for user IO.
+3. **Phase C** — end-to-end execution: our translated loader stack
+   (HostParsedInference gates + load + relocations), our command buffer
+   (CommandHeader layout, api_version, trailing command), our
+   VPU_CMD_INFERENCE_EXECUTE submission, BO_WAIT completion.
+4. **Differential validation** — the same blob is independently accepted and
+   executed by the REAL Level Zero stack (libze_loader 1.36 +
+   libze_intel_npu 1.39.1): zeGraphCreate SUCCESS, copy VERIFIED.
 
-First-run copy latency is ~80 ms (firmware wake from autosuspend); steady
-state ~13-16 ms for a 4 KB copy + fence round-trip.
+## Hard-won firmware contracts (all discovered on hardware)
+
+- 1D DMA length lives in `width`; the `dim_size_1` slot aliases `list_size`
+  (nonzero = gather list = firmware abort)
+- `task_storage_counts` are storage CLASSES (64/16/64/128/64/64), not counts
+- `nn_slice_length` = available CMX − reserved (~1.34 MB on NPU4000)
+- The KMD's `TILE_CONFIG` is a fuse-off mask: `~param & 0x3F` = enabled tiles
+- Modern firmware requires the WLM structure (managed inference, work items,
+  barrier maps with a terminal `cons=0` barrier, initial barriers, nnrt config)
+- User IO buffers must be `CachedDma` (the DMA_MEM range)
+- Destroy a command queue only AFTER BO_WAIT — the KMD aborts in-flight jobs
+- MI note 11.4.10 / ABI note 1.4.0 / batch-header api_version (4<<16)|17
 
 ## Translation provenance (the ggml playbook)
 
-Every module cites its C source. Reference checkout:
-`~/Code/github.com/intel/linux-npu-driver`
+Every module cites its C/C++ source. Reference checkouts:
+`~/Code/github.com/{intel/linux-npu-driver,openvinotoolkit/npu_compiler,openvinotoolkit/npu_compiler_elf}`
 
-| Rust | C reference |
-|---|---|
-| `src/uapi.rs` | `linux/include/uapi/drm/ivpu_accel.h` |
-| `src/fw.rs` | `firmware/include/api/vpu_jsm_job_cmd_api.h` |
-| `src/device.rs` | `validation/test-app-lib/drm_helpers.cpp`, `validation/kmd-test/kmd_test.cpp` (KmdContext) |
-| `src/bo.rs` | `kmd_test.cpp` MemoryBuffer + `buf_usage_to_flags` |
-| `src/cmd.rs` | `kmd_test.cpp` CmdBuffer |
+| Rust | C/C++ reference | ~lines |
+|---|---|---|
+| `src/uapi.rs` | `linux/include/uapi/drm/ivpu_accel.h` | 260 |
+| `src/fw.rs` | `firmware/include/api/vpu_jsm_job_cmd_api.h` | 170 |
+| `src/elf.rs` | `npu_compiler_elf/core` (ELF writer/reader + VPU ext) | 400 |
+| `src/workload.rs` | 40xx firmware headers + golden blob field archaeology | 1000 |
+| `src/elf_parser.rs` | `elf_parser.cpp` (driver blob ingestion) | 1450 |
+| `src/vpux_hpi.rs` | `vpux_hpi.cpp` + `hpi_4000.cpp` (gates, HPI synthesis) | 2400 |
+| `src/vpux_loader.rs` | `vpux_loader.cpp` (sections, relocations, entry) | 3700 |
+| `src/device.rs`, `src/bo.rs`, `src/cmd.rs` | `drm_helpers`, `kmd_test`, `command_buffer.cpp` | 700 |
 
 ## Roadmap
 
-- **Phase A (done)**: raw ioctl submission, DMA copy + fence.
-- **Phase B**: `zeolite-elf` — emit a minimal workload blob (one-DMA graph
-  ELF) from Rust, cross-validated byte-for-byte against
-  `vpux-translate --export-ELF` from
-  [npu_compiler](https://github.com/openvinotoolkit/npu_compiler)
-  (`tests/lit/NPU/dialect/NPUReg40XX/one_dma_elf_export_roundtrip.mlir`).
-- **Phase C**: end-to-end — submit our own hand-emitted blob through this
-  submission path (`VPU_CMD_INFERENCE_EXECUTE` + HPI), validated against
-  `validation/models/add_abc/add_abc.bin`.
-- **Phase D**: verification harness (Kani on the ELF writer's offset/size
-  arithmetic, Verus on buffer-lifetime invariants) and a submission-latency
-  probe vs the stock UMD.
+- **DPU (NCE) tasks** — real compute: VpuDPUInvariant/Variant pairs.
+- **Multi-DMA graphs** — barriers chaining multiple transfers.
+- **Verification harness** — Kani on the ELF writer's offset arithmetic,
+  Verus on buffer-lifetime invariants, the tempura discipline.
+- **Submission-latency probe** — zeolite vs the stock UMD.
 
-Known closed seams (documented, not blocking): NPU firmware, and the SHAVE
-kernel sources / MoviTools toolchain (prebuilt `.4000xx.elf` kernels are
-Apache-2.0 and directly usable).
+Known closed seams: NPU firmware; SHAVE kernel sources / MoviTools
+(prebuilt `.4000xx.elf` kernels are Apache-2.0 and usable).
