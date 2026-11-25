@@ -81,7 +81,10 @@ impl Location {
 
 pub struct VpuBufferObject {
     drv_api: Arc<VpuDriverApi>,
-    location: Location,
+    /// Cell because the C++ allowDeleteExternalHandle (hpp:89-103) mutates
+    /// the location through a shared_ptr<VPUBufferObject> (called from
+    /// vpu_device_context.cpp:118 on a BO the map handed out).
+    location: std::cell::Cell<Location>,
     bo_type: BoType,
     base_ptr: *mut u8,
     alloc_size: usize,
@@ -114,7 +117,7 @@ impl VpuBufferObject {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         VpuBufferObject {
             drv_api,
-            location,
+            location: std::cell::Cell::new(location),
             bo_type,
             base_ptr: base_ptr as *mut u8,
             alloc_size,
@@ -256,12 +259,12 @@ impl VpuBufferObject {
 
     /// vpu_buffer_object.cpp:66-68 isExternalMemory
     pub fn is_external_memory(&self) -> bool {
-        (self.location.bits() & EXTERNAL_MEM_MASK) != 0
+        (self.location.get().bits() & EXTERNAL_MEM_MASK) != 0
     }
 
     /// vpu_buffer_object.hpp:82 getLocation
     pub fn get_location(&self) -> Location {
-        self.location
+        self.location.get()
     }
 
     /// vpu_buffer_object.hpp:87 getType
@@ -269,14 +272,15 @@ impl VpuBufferObject {
         self.bo_type
     }
 
-    /// vpu_buffer_object.hpp:89-103 allowDeleteExternalHandle
-    pub fn allow_delete_external_handle(&mut self) {
-        self.location = match self.location {
+    /// vpu_buffer_object.hpp:89-103 allowDeleteExternalHandle — &self: the
+    /// C++ mutates through shared_ptr (vpu_device_context.cpp:118).
+    pub fn allow_delete_external_handle(&self) {
+        self.location.set(match self.location.get() {
             Location::ExternalHost => Location::Host,
             Location::ExternalDevice => Location::Device,
             Location::ExternalShared => Location::Shared,
             other => other,
-        };
+        });
     }
 
     /// vpu_buffer_object.hpp:108 getAllocSize
@@ -433,7 +437,7 @@ impl VpuBufferObject {
 /// the GEM handle (only for non-external memory).
 impl Drop for VpuBufferObject {
     fn drop(&mut self) {
-        if self.location != Location::UserPtr
+        if self.get_location() != Location::UserPtr
             && !self.base_ptr.is_null()
             && self.drv_api.unmap(self.base_ptr as *mut c_void, self.alloc_size) != 0
         {
@@ -508,7 +512,7 @@ mod tests {
         let mut backing = [0u8; 16];
         let bo = VpuBufferObject {
             drv_api: fake_drv_api(),
-            location: Location::Internal,
+            location: std::cell::Cell::new(Location::Internal),
             bo_type: BoType::WRITE_COMBINE_DMA,
             base_ptr: backing.as_mut_ptr(),
             alloc_size: backing.len(),

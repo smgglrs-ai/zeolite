@@ -75,14 +75,34 @@ fn main() {
             }
         }
         "copy2" => {
-            // Stage-2 gate: the Phase A copy+fence test through the 1:1
-            // translated command layer (VPUJob -> VPUCommandBuffer ->
+            // Stage-2 gate (rewired in Stage 3 onto the real context and
+            // VPUDeviceQueueLegacy): the Phase A copy+fence test through the
+            // 1:1 translated command layer (VPUJob -> VPUCommandBuffer ->
             // VPUCopyCommand + VPUEventSignalCommand -> closeCommands),
-            // submitted via the LEGACY ioctl path (the queue layer is
-            // Stage 3; VPUDeviceQueueLegacy::submitCommandBuffer +
-            // submitWithWait are inlined here, vpu_command_queue.cpp:30-130).
+            // submitted through the translated legacy queue
+            // (vpu_command_queue.cpp:105-138).
             let ok = catch_bool(|| run_copy2(false));
             println!("copy2: {}", ok_str(ok));
+            if !ok {
+                std::process::exit(1);
+            }
+        }
+        "copy3" => {
+            // Stage-3 gate: the Phase A copy+fence test through the real
+            // VPUDeviceContext + VPUDeviceQueueManaged (VPUDeviceQueue::
+            // create -> cmdq create/submit, L0 submission flow:
+            // cmdqueue.cpp:290-333).
+            let ok = catch_bool(|| run_copy3(false));
+            println!("copy3: {}", ok_str(ok));
+            if !ok {
+                std::process::exit(1);
+            }
+        }
+        "ctx-dump" => {
+            // Stage-3 gate: run the copy3 workload, then print the context's
+            // tracked/untracked buffer counts and scratch-cache state.
+            let ok = catch_bool(|| run_copy3(true));
+            println!("ctx-dump: {}", ok_str(ok));
             if !ok {
                 std::process::exit(1);
             }
@@ -756,79 +776,12 @@ fn monotonic_ns() -> i64 {
         .unwrap_or(0)
 }
 
-/// VpuDeviceContext impl over the Stage-1 driver api + device caps. The real
-/// VPUDeviceContext (tracked buffers, scratch cache, resident set) is Stage
-/// 3; this carries exactly the pieces the command layer touches for the
-/// copy+fence workload (untracked BOs, no scratch, empty resident set).
-struct Copy2Context {
-    drv_api: std::sync::Arc<vpu::driver_api::VpuDriverApi>,
-    hw_info: vpu::hw_info::VpuHwInfo,
-}
-
-impl vpu::command::VpuDeviceContext for Copy2Context {
-    fn find_buffer_object(&self, _ptr: *const std::os::raw::c_void) -> Option<std::sync::Arc<vpu::buffer_object::VpuBufferObject>> {
-        None
-    }
-    fn get_copy_command_descriptor(&self, src: u64, dst: u64, size: usize, desc: &mut vpu::command::VpuDescriptor) -> bool {
-        match self.hw_info.get_copy_command {
-            Some(f) => f(src, dst, size, desc),
-            None => {
-                eprintln!("Failed to get copy descriptor");
-                false
-            }
-        }
-    }
-    fn print_copy_descriptor(&self, desc: *mut std::os::raw::c_void, cmd: *mut fw::VpuCmdHeader) {
-        if let Some(f) = self.hw_info.print_copy_descriptor {
-            f(desc, cmd);
-        }
-    }
-    fn create_untracked_buffer_object(&self, size: usize, range: vpu::buffer_object::BoType) -> Option<std::sync::Arc<vpu::buffer_object::VpuBufferObject>> {
-        vpu::command::create_untracked_bo(&self.drv_api, &self.hw_info, size, range)
-    }
-    fn get_device_capabilities(&self) -> vpu::hw_info::VpuHwInfo {
-        self.hw_info.clone()
-    }
-    fn get_extra_dma_descriptor_size(&self) -> u32 {
-        self.hw_info.extra_dma_descriptor_size
-    }
-    fn get_resident_set(&self) -> std::collections::HashSet<u32> {
-        std::collections::HashSet::new()
-    }
-    fn scratch_cache_acquire(&self, _size: usize, _ty: vpu::buffer_object::BoType) -> Option<std::sync::Arc<vpu::buffer_object::VpuBufferObject>> {
-        None
-    }
-    fn get_driver_api(&self) -> &std::sync::Arc<vpu::driver_api::VpuDriverApi> {
-        &self.drv_api
-    }
-    fn get_cpu_tsc_freq_mhz(&self) -> u32 {
-        // vpu_device_context.cpp:34-54 getCpuTscFreqMHz — rdtsc/steady-clock
-        // calibration, cached in a static.
-        use std::sync::OnceLock;
-        static FREQ: OnceLock<u32> = OnceLock::new();
-        *FREQ.get_or_init(|| {
-            #[cfg(target_arch = "x86_64")]
-            {
-                let hw_start = unsafe { std::arch::x86_64::_rdtsc() };
-                let os_start = std::time::Instant::now();
-                for _ in 0..200 {
-                    std::hint::spin_loop();
-                }
-                let delta_hw = unsafe { std::arch::x86_64::_rdtsc() } - hw_start;
-                let delta_os = os_start.elapsed().as_nanos() as f64;
-                ((delta_hw as f64 / delta_os) * 1000.0) as u32
-            }
-            #[cfg(not(target_arch = "x86_64"))]
-            {
-                1000
-            }
-        })
-    }
-}
-
 /// copy2: the Phase A copy+fence workload through the translated
 /// VPUJob/VPUCommandBuffer/VPUCopyCommand/VPUEventSignalCommand stack,
-/// legacy-submitted (DRM_IOCTL_IVPU_SUBMIT, COMPUTE engine).
+/// submitted through the translated VPUDeviceQueueLegacy
+/// (DRM_IOCTL_IVPU_SUBMIT, COMPUTE engine). Stage 3 replaced the former
+/// Copy2Context shim and the inlined submit loop with the real
+/// VPUDeviceContext and VPUDeviceQueueLegacy (rule 1: no stand-ins).
 fn run_copy2(dump: bool) -> bool {
     use std::os::raw::c_void;
     use std::sync::Arc;
@@ -836,10 +789,11 @@ fn run_copy2(dump: bool) -> bool {
     use vpu::command::copy_command::VpuCopyCommand;
     use vpu::command::event_command::{VpuEventCommand, STATE_DEVICE_SIGNAL, STATE_EVENT_INITIAL};
     use vpu::command::job::VpuJob;
+    use vpu::command_queue::{Priority, VpuDeviceQueue, VpuDeviceQueueLegacy};
 
     // Stage-1 device enumeration (the same entry info2 uses).
     let osi: Arc<dyn vpu::os_interface::OsInterface> = Arc::new(vpu::os_interface::OsInterfaceImp);
-    let mut devices = vpu::device_factory::DeviceFactory::create_devices(osi.clone());
+    let devices = vpu::device_factory::DeviceFactory::create_devices(osi.clone());
     if devices.is_empty() {
         eprintln!("copy2: no VPU device found");
         return false;
@@ -847,10 +801,9 @@ fn run_copy2(dump: bool) -> bool {
     let hw_info = devices[0].get_hw_info().clone();
     let drv_api = vpu::driver_api::VpuDriverApi::open_driver_api("/dev/accel/accel0".to_string(), osi)
         .expect("copy2: open driver api");
-    let ctx = Arc::new(Copy2Context {
-        drv_api: drv_api.clone(),
-        hw_info,
-    });
+    // The real context (Stage 3): tracked/untracked registries, scratch and
+    // preemption caches, the Stage-2 command-layer trait implemented.
+    let ctx = Arc::new(vpu::device_context::VpuDeviceContext::new(drv_api.clone(), hw_info));
 
     // BOs with the Phase A flag shapes: src WC|mappable (InputLow), dst and
     // the fence heap cached|mappable (OutputLow / FenceHeap).
@@ -907,37 +860,15 @@ fn run_copy2(dump: bool) -> bool {
         dump_command_buffer(job.get_command_buffers()[0].get_buffer().as_ref(), &src, &dst, &event_bo);
     }
 
-    // VPUDeviceQueueLegacy::submitCommandBuffer (vpu_command_queue.cpp:110-130)
-    // + submitWithWait (:30-67) — the EBUSY retry loop with the 2s TDR poll.
-    for cmd_buffer in job.get_command_buffers() {
-        let handles = cmd_buffer.get_buffer_handles();
-        let mut exec = DrmIvpuSubmit {
-            buffers_ptr: handles.as_ptr() as u64,
-            buffer_count: handles.len() as u32,
-            engine: DRM_IVPU_ENGINE_COMPUTE,
-            flags: 0,
-            commands_offset: cmd_buffer.get_command_buffer_offset(),
-            priority: DRM_IVPU_JOB_PRIORITY_DEFAULT,
-            reserved: 0,
-        };
-
-        let timeout_point = monotonic_ns() + 2_000_000_000;
-        loop {
-            let ret = drv_api.submit_command_buffer(&mut exec);
-            if ret >= 0 {
-                break;
-            }
-            let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-            if err != libc::EBUSY {
-                eprintln!("copy2: IVPU_SUBMIT failed, ret {ret}, errno {err}");
-                return false;
-            }
-            if monotonic_ns() > timeout_point {
-                eprintln!("copy2: timed out waiting for driver to submit a job");
-                return false;
-            }
-            std::thread::sleep(std::time::Duration::from_micros(100));
-        }
+    // VPUDeviceQueueLegacy (vpu_command_queue.cpp:105-138): the ctor is
+    // public in C++, so the legacy path constructs it directly (the
+    // Stage-2 inline of submitCommandBuffer + submitWithWait is deleted).
+    // NORMAL is what the L0 driver maps ZE_COMMAND_QUEUE_PRIORITY_NORMAL
+    // to (cmdqueue.cpp:41).
+    let mut queue = VpuDeviceQueueLegacy::new(drv_api.clone(), Priority::Normal);
+    if !queue.submit(&mut job) {
+        eprintln!("copy2: VPUDeviceQueueLegacy::submit failed");
+        return false;
     }
 
     let t0 = std::time::Instant::now();
@@ -958,6 +889,149 @@ fn run_copy2(dump: bool) -> bool {
         "  copy2: {COPY_SIZE} B via VPUJob/VPUCommandBuffer, {dt:?} end-to-end, fence=0x{fence_val:x}, handles={}",
         job.get_command_buffers()[0].get_buffer_handles().len()
     );
+    true
+}
+
+/// copy3: the Phase A copy+fence workload through the real
+/// VPUDeviceContext + VPUDeviceQueueManaged, following the L0
+/// commandqueueExecuteCommandLists submission flow
+/// (level_zero_driver/source/cmdqueue.cpp:290-333): acquire a preemption
+/// buffer from the context cache when supported, updateOnSubmit,
+/// addPreemptionBuffer, VPUDeviceQueue::create + submit, synchronize.
+fn run_copy3(dump_ctx: bool) -> bool {
+    use std::os::raw::c_void;
+    use std::sync::Arc;
+
+    use vpu::command::copy_command::VpuCopyCommand;
+    use vpu::command::event_command::{VpuEventCommand, STATE_DEVICE_SIGNAL};
+    use vpu::command::job::VpuJob;
+    use vpu::command_queue::{self, Priority};
+
+    let osi: Arc<dyn vpu::os_interface::OsInterface> = Arc::new(vpu::os_interface::OsInterfaceImp);
+    let devices = vpu::device_factory::DeviceFactory::create_devices(osi.clone());
+    if devices.is_empty() {
+        eprintln!("copy3: no VPU device found");
+        return false;
+    }
+    let hw_info = devices[0].get_hw_info().clone();
+    let drv_api = vpu::driver_api::VpuDriverApi::open_driver_api("/dev/accel/accel0".to_string(), osi)
+        .expect("copy3: open driver api");
+    let ctx = Arc::new(vpu::device_context::VpuDeviceContext::new(drv_api.clone(), hw_info));
+
+    // Tracked BOs through the context (createMemAlloc,
+    // vpu_device_context.hpp:73-79): src WC|mappable, dst + event heap
+    // cached|mappable — the Phase A flag shapes.
+    let src = ctx
+        .create_buffer_object(COPY_SIZE, vpu::buffer_object::BoType::WRITE_COMBINE_FW, vpu::buffer_object::Location::Internal)
+        .expect("copy3: src alloc");
+    let dst = ctx
+        .create_buffer_object(COPY_SIZE, vpu::buffer_object::BoType::CACHED_FW, vpu::buffer_object::Location::Internal)
+        .expect("copy3: dst alloc");
+    let event_bo = ctx
+        .create_buffer_object(4096, vpu::buffer_object::BoType::CACHED_FW, vpu::buffer_object::Location::Internal)
+        .expect("copy3: event heap alloc");
+    let event_heap_ptr = event_bo.get_base_pointer() as *mut u64;
+
+    unsafe {
+        std::ptr::write_bytes(src.get_base_pointer(), PATTERN ^ 0x5a, COPY_SIZE);
+        std::ptr::write_bytes(dst.get_base_pointer(), 0, COPY_SIZE);
+        std::ptr::write_bytes(event_bo.get_base_pointer(), 0, 4096);
+    }
+
+    let copy_cmd = VpuCopyCommand::create(
+        ctx.as_ref(),
+        src.get_base_pointer() as *const c_void,
+        &src,
+        dst.get_base_pointer() as *mut c_void,
+        &dst,
+        COPY_SIZE,
+    )
+    .expect("copy3: VPUCopyCommand::create");
+    let signal_cmd = VpuEventCommand::create_signal(event_heap_ptr, event_bo.clone())
+        .expect("copy3: VPUEventSignalCommand::create");
+
+    let mut job = VpuJob::new(ctx.clone());
+    assert!(job.append_command(copy_cmd));
+    assert!(job.append_command(signal_cmd));
+    assert!(job.close_commands());
+
+    // VPUDeviceQueue::create (vpu_command_queue.cpp:72-103): on a
+    // MANAGE_CMDQ-capable KMD this creates the managed queue via
+    // DRM_IOCTL_IVPU_CMDQ_CREATE.
+    let mut queue = command_queue::create(ctx.as_ref(), Priority::Normal, command_queue::mode_flags::DEFAULT)
+        .expect("copy3: VPUDeviceQueue::create failed");
+    let queue_is_managed = ctx.get_device_capabilities().cmd_queue_creation_capability;
+
+    // L0 submission flow (cmdqueue.cpp:290-331): preemption buffer from the
+    // context cache when supported, updateOnSubmit, addPreemptionBuffer.
+    let preemption_buffer = if ctx.is_preemption_buffer_supported() {
+        ctx.preemption_cache_acquire()
+    } else {
+        None
+    };
+    assert!(job.update_on_submit());
+    if let Some(preempt) = &preemption_buffer {
+        job.add_preemption_buffer(preempt);
+    }
+
+    let t0 = std::time::Instant::now();
+    if !queue.submit(&mut job) {
+        eprintln!("copy3: queue submit failed");
+        return false;
+    }
+
+    // Synchronize FIRST — queue teardown with an in-flight job makes the
+    // KMD abort it (the destroy-before-wait lesson; the C++ destroys queues
+    // only at L0 context teardown, cmdqueue.cpp:75).
+    let deadline = monotonic_ns() + (TIMEOUT_MS as i64) * 1_000_000;
+    assert!(job.wait_for_completion(deadline), "copy3: waitForCompletion failed");
+    let dt = t0.elapsed();
+    assert!(job.is_success(), "copy3: job status {}", job.get_status());
+
+    let copied = unsafe {
+        std::slice::from_raw_parts(src.get_base_pointer(), COPY_SIZE)
+            == std::slice::from_raw_parts(dst.get_base_pointer(), COPY_SIZE)
+    };
+    let fence_val = unsafe { event_heap_ptr.read_volatile() };
+    assert!(copied, "copy3: copy mismatch");
+    assert_eq!(fence_val, STATE_DEVICE_SIGNAL, "copy3: fence not signalled: {fence_val}");
+    println!(
+        "  copy3: {COPY_SIZE} B via context + {} queue, {dt:?} end-to-end, fence=0x{fence_val:x}, preemption buffer={}",
+        if queue_is_managed { "managed" } else { "legacy" },
+        preemption_buffer.is_some()
+    );
+
+    if dump_ctx {
+        let ((scratch_buffers, scratch_bytes), per_type) = ctx.scratch_cache_state();
+        let (preempt_buffers, preempt_bytes) = ctx.preemption_cache_state();
+        println!("  ctx-dump: context state after copy3:");
+        println!(
+            "    tracked buffers:   {} (src, dst, event heap)",
+            ctx.tracked_buffers_count()
+        );
+        println!(
+            "    untracked buffers: {} live / {} registered (command buffer BO, weak refs)",
+            ctx.get_buffers_count() - ctx.tracked_buffers_count(),
+            ctx.untracked_buffers_count()
+        );
+        println!("    allocated size:    {} bytes", ctx.get_allocated_size());
+        println!(
+            "    scratch cache:     {} buffers / {} bytes (per-type {:?})",
+            scratch_buffers, scratch_bytes, per_type
+        );
+        println!(
+            "    preemption cache:  {} buffers / {} bytes",
+            preempt_buffers, preempt_bytes
+        );
+        println!("    resident set:      {} handles", ctx.get_resident_set().len());
+    }
+
+    // Free the tracked BOs through the context (freeMemAlloc) — the same
+    // teardown the C++ test suites perform.
+    assert!(ctx.free_mem_alloc_by_ptr(src.get_base_pointer() as *mut c_void));
+    assert!(ctx.free_mem_alloc_by_ptr(dst.get_base_pointer() as *mut c_void));
+    assert!(ctx.free_mem_alloc_by_ptr(event_bo.get_base_pointer() as *mut c_void));
+
     true
 }
 

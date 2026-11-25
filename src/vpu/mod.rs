@@ -8,7 +8,9 @@
 
 pub mod buffer_object;
 pub mod command;
+pub mod command_queue;
 pub mod device;
+pub mod device_context;
 pub mod device_factory;
 pub mod driver_api;
 pub mod hw;
