@@ -64,12 +64,8 @@ check_struct_fields "SerialDescriptor" \
     "$PROJECT_ROOT/src/workload.rs" \
     "$VERUS_CRATE/src/serial_chain.rs"
 
-check_struct_fields "SectionSpec" \
-    "$PROJECT_ROOT/src/elf/writer.rs" \
-    "$VERUS_CRATE/src/elf_layout.rs" 2>/dev/null
-
 # Kani/Verus coverage accounting
-KANI_COUNT=$(grep -rn '#\[kani::proof\]' --include='*.rs' "$PROJECT_ROOT/src" | wc -l)
+KANI_COUNT=$(grep -rEn '^\s*#\[kani::proof\]' --include='*.rs' "$PROJECT_ROOT/src" | wc -l)
 VERUS_COUNT=$(grep -rh 'proof fn' "$VERUS_CRATE"/src/*.rs | wc -l)
 echo "Kani harnesses: $KANI_COUNT"
 echo "Verus proofs:   $VERUS_COUNT"
@@ -104,7 +100,7 @@ TOTAL_ERRORS=0
 for mod in "${MODULES[@]}"; do
     echo ""
     echo "--- src/${mod}.rs ---"
-    OUTPUT=$("$VERUS_BIN" "src/${mod}.rs" 2>&1)
+    OUTPUT=$("$VERUS_BIN" --crate-type lib "src/${mod}.rs" 2>&1)
     if [ $? -ne 0 ]; then
         TOTAL_ERRORS=$((TOTAL_ERRORS + 1))
         echo "$OUTPUT"

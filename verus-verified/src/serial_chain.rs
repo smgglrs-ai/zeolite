@@ -39,15 +39,22 @@ proof fn serial_element_chunk_invariant(data_len: u64)
 {
     let total = 32 + data_len;
     let pad = (8 - (total % 8)) % 8;
+    let padded = total + pad;
     assert(pad < 8);
     if total % 8 == 0 {
         assert(pad == 0);
         assert(padded == total);
     } else {
         assert(pad == 8 - total % 8);
-        assert(total == 8 * (total / 8) + total % 8) by (nonlinear_arith);
-        assert(total + pad == 8 * (total / 8) + 8) by (nonlinear_arith);
-        assert((total + pad) % 8 == 0) by (nonlinear_arith);
+        vstd::arithmetic::div_mod::lemma_fundamental_div_mod(total as int, 8);
+        assert(total == 8 * (total / 8) + total % 8);
+        let q = total / 8;
+        let r = total % 8;
+        assert(total == 8 * q + r);
+        assert(pad == 8 - r);
+        assert(total + pad == 8 * q + 8);
+        vstd::arithmetic::div_mod::lemma_mod_multiples_vanish(total / 8 + 1, 1, 8);
+        assert((total + pad) % 8 == 0);
     }
 }
 
@@ -113,7 +120,12 @@ proof fn append_total_multiple_of_8(appends: Seq<u64>, i: int, acc: int)
         return;
     }
     assert(appends[i] % 8 == 0);
-    assert(acc + appends[i] % 8 == 0) by (nonlinear_arith);
+    vstd::arithmetic::div_mod::lemma_fundamental_div_mod(acc, 8);
+    vstd::arithmetic::div_mod::lemma_fundamental_div_mod(appends[i] as int, 8);
+    assert(acc == 8 * (acc / 8));
+    assert(appends[i] == 8 * (appends[i] / 8));
+    vstd::arithmetic::div_mod::lemma_mod_multiples_vanish(acc / 8 + appends[i] / 8, 0, 8);
+    assert((acc + appends[i]) % 8 == 0);
     append_total_multiple_of_8(appends, i + 1, acc + appends[i]);
 }
 
