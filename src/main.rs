@@ -224,6 +224,22 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        "bench" => {
+            // Quantitative characterization of the stack + hardware
+            // (docs/benchmarks.md): dma | dpu | latency | memory | scaling |
+            // all; optional --json <path> writes the raw numbers.
+            let suite = args.get(2).cloned().unwrap_or_else(|| "all".into());
+            let json_path = args
+                .iter()
+                .position(|a| a == "--json")
+                .and_then(|i| args.get(i + 1))
+                .cloned();
+            let ok = zeolite::bench::run(&suite, json_path.as_deref());
+            println!("bench {suite}: {}", ok_str(ok));
+            if !ok {
+                std::process::exit(1);
+            }
+        }
         _ => {
             let dev = Device::open(0).expect("failed to open intel_vpu device");
             println!(
