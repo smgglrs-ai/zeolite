@@ -357,7 +357,7 @@ impl Default for VpuDPUVariant {
 // (kernel_y=kernel_x=2, act/wt dense, Z=16 padded channels, fp16 ODU output).
 
 /// The eltwise invariant (golden task.dpu.invariant.0.0[0], field-by-field).
-fn eltwise_invariant() -> VpuDPUInvariant {
+pub(crate) fn eltwise_invariant() -> VpuDPUInvariant {
     let mut r = VpuDPUInvariantRegisters::default();
     // cmx_slice*_low_addr: the per-slice CMX bases (slice 0 of each tile).
     r.cmx_slice0_low_addr = 0x0400_0000;
@@ -417,7 +417,7 @@ fn eltwise_invariant() -> VpuDPUInvariant {
 }
 
 /// The conv invariant (golden task.dpu.invariant.0.0[1], field-by-field).
-fn conv_invariant() -> VpuDPUInvariant {
+pub(crate) fn conv_invariant() -> VpuDPUInvariant {
     let mut r = VpuDPUInvariantRegisters::default();
     r.cmx_slice0_low_addr = 0x0400_0000;
     r.cmx_slice1_low_addr = 0x0400_0000;
@@ -468,7 +468,7 @@ fn conv_invariant() -> VpuDPUInvariant {
 }
 
 /// The eltwise variant (golden task.dpu.variant.0.0[0], field-by-field).
-fn eltwise_variant() -> VpuDPUVariant {
+pub(crate) fn eltwise_variant() -> VpuDPUVariant {
     let mut r = VpuDPUVariantRegisters::default();
     // invar_ptr=(0x40206540>>5)&0xFFFF=0x32a, var_tag=1 (matches nvar_tag).
     r.invar_ptr = 0x0001_032a;
@@ -500,7 +500,7 @@ fn eltwise_variant() -> VpuDPUVariant {
 }
 
 /// The conv variant (golden task.dpu.variant.0.0[1], field-by-field).
-fn conv_variant() -> VpuDPUVariant {
+pub(crate) fn conv_variant() -> VpuDPUVariant {
     let mut r = VpuDPUVariantRegisters::default();
     // invar_ptr=(0x402066a0>>5)&0xFFFF=0x335, var_tag=2.
     r.invar_ptr = 0x0002_0335;
@@ -561,7 +561,7 @@ pub fn f32_to_f16_bits_generic_pub(v: f32) -> u16 {
 }
 
 /// Builds the 1024-B constant section (see the layout comment above).
-fn build_constant_data() -> Vec<u8> {
+pub(crate) fn build_constant_data() -> Vec<u8> {
     let mut c = vec![0u8; 1024];
     // KG table at +0x100.
     for k in 0..16u32 {
@@ -591,7 +591,7 @@ fn build_constant_data() -> Vec<u8> {
 
 /// f32 -> f16 bits (round to nearest even), for the constant weights and the
 /// reference: the values we emit are small integers, exactly representable.
-fn f32_to_f16_bits(v: f32) -> u16 {
+pub(crate) fn f32_to_f16_bits(v: f32) -> u16 {
     // The weights are integers in 0..=63 — exact in f16.
     debug_assert!(v >= 0.0 && v <= 63.0 && v.fract() == 0.0);
     let m = v as u32; // mantissa+exponent for 0..=63: 2^5 <= 64
@@ -604,7 +604,7 @@ fn f32_to_f16_bits(v: f32) -> u16 {
 }
 
 /// f16 bits -> f32 (exact).
-fn f16_bits_to_f32(h: u16) -> f32 {
+pub(crate) fn f16_bits_to_f32(h: u16) -> f32 {
     let sign = ((h >> 15) & 1) as u32;
     let exp = ((h >> 10) & 0x1f) as i32;
     let mant = (h & 0x3ff) as u32;
