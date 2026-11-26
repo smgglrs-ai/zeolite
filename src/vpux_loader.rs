@@ -3146,16 +3146,23 @@ mod kani_proofs {
         assert_eq!(wrote, expected);
     }
 
-    /// to_dpu_multicast (vpux_loader.cpp:43-70) for ALL u32 addresses with a
-    /// broadcast mask < 16: returns the bare pointer with the multicast base
-    /// bits installed, never panics on the table index, and the three
-    /// offsets are only ever multiplied by table values (no overflow panic
-    /// possible: 0xf * u32::MAX wraps).
+    /// to_dpu_multicast (vpux_loader.cpp:43-70) for ALL u32 addresses:
+    /// never panics on the table index (the broadcast mask extracted from
+    /// bits [23:22] is < 16 by construction -- the C++ THROW_UNLESS never
+    /// fires), and returns the bare pointer with the multicast base
+    /// nibble installed. NOTE the semantics this pins (matches the C++
+    /// 1:1, verified against loader/src/vpux_loader.cpp:43-70):
+    /// ADDRESS_MASK = ~0x00C0_0000 clears ONLY bits 22-23, so base_mask =
+    /// (m & 0xf) << 20 lands INSIDE the kept address bits -- the returned
+    /// value ORs the multicast base into the address field, and bits
+    /// [23:22] of the result are always 0.
     #[kani::proof]
     fn to_dpu_multicast_all_valid_masks() {
         let addr: u32 = kani::any();
         let broadcast = (addr & !ADDRESS_MASK) >> 20;
-        kani::assume(broadcast < 16);
+        // bits [23:22] -> the extracted mask is always < 16: the guard
+        // cannot fire for any u32 input
+        assert!(broadcast < 16);
 
         let mut o1: u32 = kani::any();
         let mut o2: u32 = kani::any();
@@ -3172,14 +3179,18 @@ mod kani_proofs {
         let result = to_dpu_multicast(addr, &mut o1, &mut o2, &mut o3).unwrap();
 
         let bare = addr & ADDRESS_MASK;
-        assert_eq!(result & ADDRESS_MASK, bare);
-        // the multicast nibbles installed in [23:20]
         let masks: [u16; 16] = [
             0x0000, 0x0001, 0x0002, 0x0003, 0x0012, 0x0011, 0x0010, 0x0030, 0x0211, 0x0210,
             0x0310, 0x0320, 0x3210, 0x3210, 0x3210, 0x3210,
         ];
         let m = masks[broadcast as usize] as u32;
-        assert_eq!(result & !ADDRESS_MASK, (m & 0xf) << 20);
+        let base_mask = (m & 0xf) << 20;
+        // the exact C++ return value: bare_ptr | base_mask
+        assert_eq!(result, bare | base_mask);
+        // base_mask only ever uses bits [21:20] (every table entry's low
+        // nibble is <= 3), so the cleared bits [23:22] stay clear
+        assert!(base_mask <= 0x0030_0000);
+        assert_eq!(result & !ADDRESS_MASK, 0);
     }
 
     /// The preemption workaround (vpux_loader.cpp:342-370, #E-97614): bits
