@@ -34,9 +34,9 @@ pub enum BoUsage {
 impl BoUsage {
     pub fn flags(self) -> u32 {
         match self {
-            BoUsage::InputLow
-            | BoUsage::KernelHeap
-            | BoUsage::DescriptorHeap => DRM_IVPU_BO_WC | DRM_IVPU_BO_MAPPABLE,
+            BoUsage::InputLow | BoUsage::KernelHeap | BoUsage::DescriptorHeap => {
+                DRM_IVPU_BO_WC | DRM_IVPU_BO_MAPPABLE
+            }
             BoUsage::InputHigh => DRM_IVPU_BO_WC | DRM_IVPU_BO_HIGH_MEM | DRM_IVPU_BO_MAPPABLE,
             BoUsage::OutputLow
             | BoUsage::InputOutputLow
@@ -46,12 +46,8 @@ impl BoUsage {
             BoUsage::OutputHigh | BoUsage::InputOutputHigh => {
                 DRM_IVPU_BO_CACHED | DRM_IVPU_BO_HIGH_MEM | DRM_IVPU_BO_MAPPABLE
             }
-            BoUsage::Scratch => {
-                DRM_IVPU_BO_WC | DRM_IVPU_BO_HIGH_MEM | DRM_IVPU_BO_MAPPABLE
-            }
-            BoUsage::InputDma => {
-                DRM_IVPU_BO_WC | DRM_IVPU_BO_DMA_MEM | DRM_IVPU_BO_MAPPABLE
-            }
+            BoUsage::Scratch => DRM_IVPU_BO_WC | DRM_IVPU_BO_HIGH_MEM | DRM_IVPU_BO_MAPPABLE,
+            BoUsage::InputDma => DRM_IVPU_BO_WC | DRM_IVPU_BO_DMA_MEM | DRM_IVPU_BO_MAPPABLE,
             BoUsage::OutputDma | BoUsage::InputOutputDma => {
                 DRM_IVPU_BO_CACHED | DRM_IVPU_BO_DMA_MEM | DRM_IVPU_BO_MAPPABLE
             }

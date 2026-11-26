@@ -37,7 +37,12 @@ unsafe fn get_loader_handle() -> *mut c_void {
     const RTLD_NOW: i32 = 2;
     const RTLD_NOLOAD: i32 = 4;
     let name = b"libze_loader.so.1\0";
-    unsafe { libc::dlopen(name.as_ptr() as *const std::ffi::c_char, RTLD_NOW | RTLD_NOLOAD) }
+    unsafe {
+        libc::dlopen(
+            name.as_ptr() as *const std::ffi::c_char,
+            RTLD_NOW | RTLD_NOLOAD,
+        )
+    }
 }
 
 /// zet_misc.cpp:301-315 getLoaderVersion.
@@ -48,7 +53,10 @@ pub fn get_loader_version() -> String {
         if loader.is_null() {
             return version;
         }
-        let fp = libc::dlsym(loader, b"zelLoaderGetVersions\0".as_ptr() as *const std::ffi::c_char);
+        let fp = libc::dlsym(
+            loader,
+            b"zelLoaderGetVersions\0".as_ptr() as *const std::ffi::c_char,
+        );
         if fp.is_null() {
             return version;
         }
@@ -68,7 +76,8 @@ pub fn get_loader_version() -> String {
         }
         let mut loader_version: ZelComponentVersion = std::mem::zeroed();
         let mut num = 1usize;
-        if get_versions(&mut num, &mut loader_version as *mut _ as *mut c_void) != ZE_RESULT_SUCCESS {
+        if get_versions(&mut num, &mut loader_version as *mut _ as *mut c_void) != ZE_RESULT_SUCCESS
+        {
             return version;
         }
         format!(
@@ -91,19 +100,30 @@ pub fn translate_handle(
             log_e!("Failed to open libze_loader.so.1 library");
             return ZE_RESULT_ERROR_UNKNOWN;
         }
-        let fp = libc::dlsym(loader, b"zelLoaderTranslateHandle\0".as_ptr() as *const std::ffi::c_char);
+        let fp = libc::dlsym(
+            loader,
+            b"zelLoaderTranslateHandle\0".as_ptr() as *const std::ffi::c_char,
+        );
         if fp.is_null() {
             let err = CStr::from_ptr(libc::dlerror());
-            log_e!("Failed to get 'zelLoaderTranslateHandle' from libze_loader.so.1, reason: {}", err.to_string_lossy());
+            log_e!(
+                "Failed to get 'zelLoaderTranslateHandle' from libze_loader.so.1, reason: {}",
+                err.to_string_lossy()
+            );
             return ZE_RESULT_ERROR_UNKNOWN;
         }
-        type Translate = unsafe extern "C" fn(zel_handle_type_t, *mut c_void, *mut *mut c_void) -> ze_result_t;
+        type Translate =
+            unsafe extern "C" fn(zel_handle_type_t, *mut c_void, *mut *mut c_void) -> ze_result_t;
         let translate: Translate = std::mem::transmute(fp);
 
         // When the caller passes no out pointer the C++ template overload
         // translates in place through a stack slot (zet_misc.hpp:34-38).
         let mut out: *mut c_void = std::ptr::null_mut();
-        let out_ptr = if p_handle_out.is_null() { &mut out } else { p_handle_out };
+        let out_ptr = if p_handle_out.is_null() {
+            &mut out
+        } else {
+            p_handle_out
+        };
         let result = translate(handle_type, handle_in, out_ptr);
         if result != ZE_RESULT_SUCCESS {
             log_e!("Failed to translate handler of type {}", handle_type);
@@ -148,10 +168,12 @@ pub unsafe extern "C" fn zetGetCommandListProcAddrTable(
             return ZE_RESULT_ERROR_UNSUPPORTED_VERSION;
         }
         if version >= ZE_API_VERSION_1_0 {
-            (*p_ddi_table).pfnAppendMetricStreamerMarker = Some(zetCommandListAppendMetricStreamerMarker);
+            (*p_ddi_table).pfnAppendMetricStreamerMarker =
+                Some(zetCommandListAppendMetricStreamerMarker);
             (*p_ddi_table).pfnAppendMetricQueryBegin = Some(zetCommandListAppendMetricQueryBegin);
             (*p_ddi_table).pfnAppendMetricQueryEnd = Some(zetCommandListAppendMetricQueryEnd);
-            (*p_ddi_table).pfnAppendMetricMemoryBarrier = Some(zetCommandListAppendMetricMemoryBarrier);
+            (*p_ddi_table).pfnAppendMetricMemoryBarrier =
+                Some(zetCommandListAppendMetricMemoryBarrier);
         }
         ZE_RESULT_SUCCESS
     }
@@ -303,27 +325,27 @@ macro_rules! zet_null_table {
 }
 
 zet_null_table! { /// api/zet_misc.cpp:21-57
-    zetGetDeviceProcAddrTable, crate::l0::ddi::zet_device_dditable_t }
+zetGetDeviceProcAddrTable, crate::l0::ddi::zet_device_dditable_t }
 zet_null_table! { /// api/zet_misc.cpp:59-90
-    zetGetKernelProcAddrTable, crate::l0::ddi::zet_kernel_dditable_t }
+zetGetKernelProcAddrTable, crate::l0::ddi::zet_kernel_dditable_t }
 zet_null_table! { /// api/zet_misc.cpp:92-122
-    zetGetModuleProcAddrTable, crate::l0::ddi::zet_module_dditable_t }
+zetGetModuleProcAddrTable, crate::l0::ddi::zet_module_dditable_t }
 zet_null_table! { /// api/zet_misc.cpp:124-171
-    zetGetDebugProcAddrTable, crate::l0::ddi::zet_debug_dditable_t }
+zetGetDebugProcAddrTable, crate::l0::ddi::zet_debug_dditable_t }
 zet_null_table! { /// api/zet_misc.cpp:173-217
-    zetGetTracerExpProcAddrTable, crate::l0::ddi::zet_tracer_exp_dditable_t }
+zetGetTracerExpProcAddrTable, crate::l0::ddi::zet_tracer_exp_dditable_t }
 zet_null_table! { /// api/zet_misc.cpp:219-259
-    zetGetMetricDecoderExpProcAddrTable, crate::l0::ddi::zet_metric_decoder_exp_dditable_t }
+zetGetMetricDecoderExpProcAddrTable, crate::l0::ddi::zet_metric_decoder_exp_dditable_t }
 zet_null_table! { /// api/zet_misc.cpp:261-303
-    zetGetMetricTracerExpProcAddrTable, crate::l0::ddi::zet_metric_tracer_exp_dditable_t }
+zetGetMetricTracerExpProcAddrTable, crate::l0::ddi::zet_metric_tracer_exp_dditable_t }
 zet_null_table! { /// api/zet_misc.cpp:305-313
-    zetGetMetricProgrammableExpProcAddrTable, crate::l0::ddi::zet_metric_programmable_exp_dditable_t }
+zetGetMetricProgrammableExpProcAddrTable, crate::l0::ddi::zet_metric_programmable_exp_dditable_t }
 zet_null_table! { /// api/zet_misc.cpp (the metric exp table)
-    zetGetMetricExpProcAddrTable, crate::l0::ddi::zet_metric_exp_dditable_t }
+zetGetMetricExpProcAddrTable, crate::l0::ddi::zet_metric_exp_dditable_t }
 zet_null_table! { /// api/zet_misc.cpp (the metric group exp table)
-    zetGetMetricGroupExpProcAddrTable, crate::l0::ddi::zet_metric_group_exp_dditable_t }
+zetGetMetricGroupExpProcAddrTable, crate::l0::ddi::zet_metric_group_exp_dditable_t }
 zet_null_table! { /// api/zet_metric.cpp:462-496 zetGetCommandListExpProcAddrTable
-    zetGetCommandListExpProcAddrTable, crate::l0::ddi::zet_command_list_exp_dditable_t }
+zetGetCommandListExpProcAddrTable, crate::l0::ddi::zet_command_list_exp_dditable_t }
 
 #[cfg(test)]
 mod tests {
@@ -346,7 +368,11 @@ mod tests {
         // returns ERROR_UNKNOWN (no libze_loader.so.1 in a bare process).
         // (When the test binary runs under a loader this may succeed; only
         // assert the failure shape when the loader is absent.)
-        let r = translate_handle(ZEL_HANDLE_CONTEXT, std::ptr::null_mut(), std::ptr::null_mut());
+        let r = translate_handle(
+            ZEL_HANDLE_CONTEXT,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        );
         assert!(r == ZE_RESULT_ERROR_UNKNOWN || r == ZE_RESULT_SUCCESS);
     }
 }

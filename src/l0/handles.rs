@@ -76,9 +76,18 @@ mod tests {
             stype: u32,
             p_next: *mut c_void,
         }
-        let mut c = Node { stype: 3, p_next: std::ptr::null_mut() };
-        let mut b = Node { stype: 2, p_next: &mut c as *mut Node as *mut c_void };
-        let a = Node { stype: 1, p_next: &mut b as *mut Node as *mut c_void };
+        let mut c = Node {
+            stype: 3,
+            p_next: std::ptr::null_mut(),
+        };
+        let mut b = Node {
+            stype: 2,
+            p_next: &mut c as *mut Node as *mut c_void,
+        };
+        let a = Node {
+            stype: 1,
+            p_next: &mut b as *mut Node as *mut c_void,
+        };
         let mut seen = vec![];
         let ok = unsafe {
             handle_nested_structs(a.p_next, |p| {
@@ -94,7 +103,11 @@ mod tests {
         let ok = unsafe {
             handle_nested_structs(a.p_next, |p| {
                 let n = &*(p as *mut Node);
-                if n.stype == 2 { None } else { Some(n.p_next) }
+                if n.stype == 2 {
+                    None
+                } else {
+                    Some(n.p_next)
+                }
             })
         };
         assert!(!ok);

@@ -169,8 +169,7 @@ pub const VPU_CONTEXT_SAVE_AREA_SIZE: usize = 64;
 /// All command-buffer data must be 64B aligned (kmd_test.h:143).
 pub const VPU_CMD_DATA_ALIGNMENT: usize = 64;
 
-pub const VPU_API_VERSION: fn(major: u32, minor: u32) -> u32 =
-    |major, minor| (major << 16) | minor;
+pub const VPU_API_VERSION: fn(major: u32, minor: u32) -> u32 = |major, minor| (major << 16) | minor;
 
 #[cfg(test)]
 mod tests {

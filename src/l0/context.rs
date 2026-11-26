@@ -76,8 +76,7 @@ impl ResourceCleaner {
                 }
                 if *guard == CleanerAction::PruneAfterTimeout {
                     // context.cpp:286
-                    timeout = Duration::from_nanos(monotonic_ns() as u64)
-                        + *idl.lock().unwrap();
+                    timeout = Duration::from_nanos(monotonic_ns() as u64) + *idl.lock().unwrap();
                 }
             }
         });
@@ -208,8 +207,10 @@ impl Context {
             let _lock = self.cleaner_mutex.lock().unwrap();
             if self.resource_cleaner.lock().unwrap().is_none() {
                 let timeout = *self.idle_timeout.lock().unwrap();
-                *self.resource_cleaner.lock().unwrap() =
-                    Some(ResourceCleaner::new(self as *const Context as *mut Context, timeout));
+                *self.resource_cleaner.lock().unwrap() = Some(ResourceCleaner::new(
+                    self as *const Context as *mut Context,
+                    timeout,
+                ));
             }
         } else {
             let _lock = self.cleaner_mutex.lock().unwrap();
@@ -323,11 +324,19 @@ impl Context {
 
         unsafe {
             if h_device.is_null() || h_metric_group.is_null() {
-                log_e!("Device({:p}) / MetricGroup({:p}) handle is NULL.", h_device, h_metric_group);
+                log_e!(
+                    "Device({:p}) / MetricGroup({:p}) handle is NULL.",
+                    h_device,
+                    h_metric_group
+                );
                 return ZE_RESULT_ERROR_INVALID_NULL_HANDLE;
             }
             if desc.is_null() || ph_metric_query_pool.is_null() {
-                log_e!("Desc({:p}) / MetricQueryPool({:p}) handle is NULL.", desc, ph_metric_query_pool);
+                log_e!(
+                    "Desc({:p}) / MetricQueryPool({:p}) handle is NULL.",
+                    desc,
+                    ph_metric_query_pool
+                );
                 return ZE_RESULT_ERROR_INVALID_NULL_POINTER;
             }
             if (*desc).type_ > crate::l0::metric::ZET_METRIC_QUERY_POOL_TYPE_EXECUTION {
@@ -351,18 +360,27 @@ impl Context {
                 return ZE_RESULT_NOT_READY;
             }
 
-            let pool = MetricQueryPool::new_boxed(self as *const Context as *mut Context, h_metric_group as *mut crate::l0::metric::MetricGroup, (*desc).count as usize);
+            let pool = MetricQueryPool::new_boxed(
+                self as *const Context as *mut Context,
+                h_metric_group as *mut crate::l0::metric::MetricGroup,
+                (*desc).count as usize,
+            );
             let pool = match pool {
                 Ok(p) => p,
                 Err(e) => return e,
             };
-            *ph_metric_query_pool = pool.as_ref() as *const MetricQueryPool as *mut std::ffi::c_void;
+            *ph_metric_query_pool =
+                pool.as_ref() as *const MetricQueryPool as *mut std::ffi::c_void;
             self.append_object(
                 pool.as_ref() as *const MetricQueryPool as *mut std::ffi::c_void,
                 crate::l0::graph::drop_box_object::<MetricQueryPool>,
             );
             std::mem::forget(pool);
-            log_m!(crate::vpu::log::LOGM_CONTEXT, "MetricQueryPool created - {:p}", *ph_metric_query_pool);
+            log_m!(
+                crate::vpu::log::LOGM_CONTEXT,
+                "MetricQueryPool created - {:p}",
+                *ph_metric_query_pool
+            );
         }
         ZE_RESULT_SUCCESS
     }
@@ -423,13 +441,18 @@ impl Context {
                 Ok(s) => s,
                 Err(e) => return e,
             };
-            *ph_metric_streamer = streamer.as_ref() as *const MetricStreamer as *mut std::ffi::c_void;
+            *ph_metric_streamer =
+                streamer.as_ref() as *const MetricStreamer as *mut std::ffi::c_void;
             self.append_object(
                 streamer.as_ref() as *const MetricStreamer as *mut std::ffi::c_void,
                 crate::l0::graph::drop_box_object::<MetricStreamer>,
             );
             std::mem::forget(streamer);
-            log_m!(crate::vpu::log::LOGM_CONTEXT, "MetricStreamer created - {:p}", *ph_metric_streamer);
+            log_m!(
+                crate::vpu::log::LOGM_CONTEXT,
+                "MetricStreamer created - {:p}",
+                *ph_metric_streamer
+            );
         }
         ZE_RESULT_SUCCESS
     }

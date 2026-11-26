@@ -9,7 +9,6 @@
 //! crate keeps compiling unchanged.
 
 #![allow(dead_code)]
-
 #![allow(unused_imports)]
 
 use std::mem::size_of;
@@ -683,8 +682,14 @@ mod tests {
     // symbol_entry.cpp:13-30 + relocation_entry.cpp:13-25.
     #[test]
     fn info_pack_unpack() {
-        assert_eq!(elf64_st_bind(elf64_st_info(STB_GLOBAL as u64, STT_OBJECT as u64)), 1);
-        assert_eq!(elf64_st_type(elf64_st_info(STB_GLOBAL as u64, STT_OBJECT as u64)), 1);
+        assert_eq!(
+            elf64_st_bind(elf64_st_info(STB_GLOBAL as u64, STT_OBJECT as u64)),
+            1
+        );
+        assert_eq!(
+            elf64_st_type(elf64_st_info(STB_GLOBAL as u64, STT_OBJECT as u64)),
+            1
+        );
         assert_eq!(elf64_st_visibility(0xff), 0x3);
         let info = elf64_r_info(7, R_VPU_64);
         assert_eq!(elf64_r_sym(info), 7);

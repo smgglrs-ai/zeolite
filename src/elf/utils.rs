@@ -4,7 +4,11 @@
 
 #![allow(dead_code)]
 
-use crate::elf::types::{Elf_Word, Elf_Xword, Ehdr64, SHF_EXECINSTR, VPU_SHT_CMX_METADATA, VPU_SHT_CMX_WORKSPACE, VPU_SHF_PROC_DMA, VPU_SHF_PROC_DPU, VPU_SHF_PROC_SHAVE, VPU_SHF_PROFOUTPUT, VPU_SHF_USERINPUT, VPU_SHF_USEROUTPUT};
+use crate::elf::types::{
+    Ehdr64, Elf_Word, Elf_Xword, SHF_EXECINSTR, VPU_SHF_PROC_DMA, VPU_SHF_PROC_DPU,
+    VPU_SHF_PROC_SHAVE, VPU_SHF_PROFOUTPUT, VPU_SHF_USERINPUT, VPU_SHF_USEROUTPUT,
+    VPU_SHT_CMX_METADATA, VPU_SHT_CMX_WORKSPACE,
+};
 
 // --- error.hpp:16-38 -------------------------------------------------------------
 
@@ -46,7 +50,10 @@ pub struct ElfError {
 
 impl ElfError {
     pub fn new(code: ErrorCode, message: impl Into<String>) -> ElfError {
-        ElfError { error_code: code, message: message.into() }
+        ElfError {
+            error_code: code,
+            message: message.into(),
+        }
     }
 
     // error.hpp:71-81 alias constructors.
@@ -122,7 +129,11 @@ pub fn align_up(size: usize, alignment: usize) -> usize {
 /// ELF permits sh_addralign 0 or 1 to mean "no alignment constraint";
 /// normalize 0 to 1 (utils.cpp:41-43).
 pub fn normalize_alignment(alignment: u64) -> u64 {
-    if alignment == 0 { 1 } else { alignment }
+    if alignment == 0 {
+        1
+    } else {
+        alignment
+    }
 }
 
 /// utils.cpp:45-47.
@@ -142,7 +153,10 @@ pub fn is_network_io(section_flags: Elf_Xword) -> bool {
 
 /// utils.cpp:57-66.
 pub fn has_memory_footprint(section_type: Elf_Word) -> bool {
-    !matches!(section_type, crate::elf::types::SHT_NOBITS | VPU_SHT_CMX_METADATA | VPU_SHT_CMX_WORKSPACE)
+    !matches!(
+        section_type,
+        crate::elf::types::SHT_NOBITS | VPU_SHT_CMX_METADATA | VPU_SHT_CMX_WORKSPACE
+    )
 }
 
 // --- version.hpp:22-85 + version.cpp:30-105 -----------------------------------------
@@ -168,7 +182,13 @@ pub struct Version {
 impl Version {
     /// version.hpp:26-27.
     pub const fn new(major: u32, minor: u32, patch: u32) -> Version {
-        Version { mi_format: 0, major, minor, patch, is_valid: true }
+        Version {
+            mi_format: 0,
+            major,
+            minor,
+            patch,
+            is_valid: true,
+        }
     }
 
     /// version.hpp:28-33 — from the SHT_NOTE payload.
@@ -261,17 +281,38 @@ mod tests {
         assert_eq!(ErrorCode::ElfErrorHeader as u32, 30000);
         assert_eq!(ErrorCode::ElfErrorSection as u32, 40000);
         assert_eq!(ErrorCode::ElfErrorRelocation as u32, 50000);
-        assert_eq!(ErrorCode::ElfErrorRelocationDmaUserStridesToDmastridesSizeMismatch as u32, 50001);
-        assert_eq!(ErrorCode::ElfErrorRelocationDmaUserStridesToStridesSizeMismatch as u32, 50002);
+        assert_eq!(
+            ErrorCode::ElfErrorRelocationDmaUserStridesToDmastridesSizeMismatch as u32,
+            50001
+        );
+        assert_eq!(
+            ErrorCode::ElfErrorRelocationDmaUserStridesToStridesSizeMismatch as u32,
+            50002
+        );
         assert_eq!(ErrorCode::ElfErrorAllocation as u32, 60000);
         assert_eq!(ErrorCode::ElfErrorCompatibility as u32, 70000);
         assert_eq!(ErrorCode::ElfErrorRange as u32, 80000);
-        assert_eq!(ErrorCode::ElfErrorRangeSectionOverlapsNextSection as u32, 80001);
-        assert_eq!(ErrorCode::ElfErrorRangeSectionDoesNotFitInFile as u32, 80002);
-        assert_eq!(ErrorCode::ElfErrorRangeSectionOffsetGreaterThanFile as u32, 80003);
-        assert_eq!(ErrorCode::ElfErrorRangeSectionReadGoesOverEndOfFile as u32, 80004);
+        assert_eq!(
+            ErrorCode::ElfErrorRangeSectionOverlapsNextSection as u32,
+            80001
+        );
+        assert_eq!(
+            ErrorCode::ElfErrorRangeSectionDoesNotFitInFile as u32,
+            80002
+        );
+        assert_eq!(
+            ErrorCode::ElfErrorRangeSectionOffsetGreaterThanFile as u32,
+            80003
+        );
+        assert_eq!(
+            ErrorCode::ElfErrorRangeSectionReadGoesOverEndOfFile as u32,
+            80004
+        );
         assert_eq!(ErrorCode::ElfErrorRangeSectionSizeIsZero as u32, 80005);
-        assert_eq!(ErrorCode::ElfErrorRangeExpectedAtMostOneSection as u32, 80006);
+        assert_eq!(
+            ErrorCode::ElfErrorRangeExpectedAtMostOneSection as u32,
+            80006
+        );
         assert_eq!(ErrorCode::ElfErrorSequence as u32, 90000);
         assert_eq!(ErrorCode::ElfErrorArguments as u32, 100000);
         assert_eq!(ErrorCode::ElfErrorImplausibleState as u32, 110000);
@@ -309,18 +350,50 @@ mod tests {
         assert!(v.check_validity());
         assert_eq!(v.to_string(), "1.4.0");
         assert!(!Version::default().check_validity());
-        assert!(Version::check_version_compatibility(&v, &Version::new(1, 4, 0), VersionType::ElfAbiVersion).is_ok());
-        assert!(Version::check_version_compatibility(&v, &Version::new(1, 3, 9), VersionType::ElfAbiVersion).is_ok());
-        assert!(Version::check_version_compatibility(&v, &Version::new(1, 5, 0), VersionType::ElfAbiVersion).is_err());
-        assert!(Version::check_version_compatibility(&v, &Version::new(2, 4, 0), VersionType::ElfAbiVersion).is_err());
-        assert!(Version::check_version_compatibility(&v, &Version::default(), VersionType::ElfAbiVersion).is_err());
+        assert!(Version::check_version_compatibility(
+            &v,
+            &Version::new(1, 4, 0),
+            VersionType::ElfAbiVersion
+        )
+        .is_ok());
+        assert!(Version::check_version_compatibility(
+            &v,
+            &Version::new(1, 3, 9),
+            VersionType::ElfAbiVersion
+        )
+        .is_ok());
+        assert!(Version::check_version_compatibility(
+            &v,
+            &Version::new(1, 5, 0),
+            VersionType::ElfAbiVersion
+        )
+        .is_err());
+        assert!(Version::check_version_compatibility(
+            &v,
+            &Version::new(2, 4, 0),
+            VersionType::ElfAbiVersion
+        )
+        .is_err());
+        assert!(Version::check_version_compatibility(
+            &v,
+            &Version::default(),
+            VersionType::ElfAbiVersion
+        )
+        .is_err());
         assert!(Version::new(1, 0, 1) < Version::new(1, 1, 0));
         assert_eq!(Version::new(1, 2, 3), Version::new(1, 2, 3));
 
         let mut note = crate::elf::types::VersionNote::default();
         note.n_desc = [0, 11, 15, 2];
         let from_note = Version::from_version_note(&note);
-        assert_eq!((from_note.get_major(), from_note.get_minor(), from_note.get_patch()), (11, 15, 2));
+        assert_eq!(
+            (
+                from_note.get_major(),
+                from_note.get_minor(),
+                from_note.get_patch()
+            ),
+            (11, 15, 2)
+        );
         assert_eq!(from_note.to_string(), "11.15.2");
     }
 }
@@ -345,8 +418,8 @@ mod kani_proofs {
         let alignment: u64 = kani::any();
         kani::assume(alignment != 0);
         kani::assume(alignment & (alignment - 1) == 0); // power of two
-        // keep size + alignment - 1 inside u64/usize (the wrapped value the
-        // C++ would compute for out-of-range sizes is out of scope)
+                                                        // keep size + alignment - 1 inside u64/usize (the wrapped value the
+                                                        // C++ would compute for out-of-range sizes is out of scope)
         kani::assume(size <= u64::MAX - alignment);
 
         let res = align_up(size as usize, alignment as usize) as u64;
@@ -397,7 +470,10 @@ mod kani_proofs {
     #[kani::proof]
     fn check_elf_magic_exact() {
         let bytes: [u8; 4] = kani::any();
-        let expected = bytes[0] == ELFMAG0 && bytes[1] == ELFMAG1 && bytes[2] == ELFMAG2 && bytes[3] == ELFMAG3;
+        let expected = bytes[0] == ELFMAG0
+            && bytes[1] == ELFMAG1
+            && bytes[2] == ELFMAG2
+            && bytes[3] == ELFMAG3;
         assert_eq!(check_elf_magic(&bytes), expected);
     }
 }

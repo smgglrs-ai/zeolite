@@ -26,20 +26,19 @@ pub use crate::elf::types::{DmaSymbolEntry, DMA_SYMBOL_MAX_TENSOR_DIMENSIONS};
 pub use crate::elf::{AccessManager, DdrAccessManager, Reader};
 
 use crate::elf::{
-    elf64_r_sym, elf64_r_type, elf64_st_type, has_memory_footprint, is_network_io,
-    is_power_of_two, normalize_alignment, Rela64, R_VPU_16_LSB_21_RSHIFT_5,
+    elf64_r_sym, elf64_r_type, elf64_st_type, has_memory_footprint, is_network_io, is_power_of_two,
+    normalize_alignment, Rela64, Shdr64, Sym64, R_VPU_16_LSB_21_RSHIFT_5,
     R_VPU_16_LSB_21_RSHIFT_5_LSHIFT_16, R_VPU_16_LSB_21_RSHIFT_5_LSHIFT_CUSTOM, R_VPU_16_SUM,
     R_VPU_32, R_VPU_32_BIT_OR_B21_B26_UNSET, R_VPU_32_BIT_OR_B21_B26_UNSET_HIGH_16,
-    R_VPU_32_BIT_OR_B21_B26_UNSET_LOW_16, R_VPU_32_MULTICAST_BASE,
-    R_VPU_32_MULTICAST_BASE_SUB, R_VPU_32_OR_LO_19_LSB_21_RSHIFT_2, R_VPU_32_RTM,
-    R_VPU_32_SUM, R_VPU_64_BIT_OR_B21_B26_UNSET, R_VPU_64_LSHIFT, R_VPU_64_MULT,
-    R_VPU_64_MULT_SUB, R_VPU_64_OR, R_VPU_CMX_LOCAL_RSHIFT_5, R_VPU_DISP28_MULTICAST_OFFSET,
-    R_VPU_DISP40_RTM, R_VPU_DISP4_MULTICAST_OFFSET_CMP, R_VPU_DMA_TASK_INPUT,
-    R_VPU_DMA_TASK_INPUT_BIT, R_VPU_DMA_TASK_OUTPUT, R_VPU_DMA_TASK_OUTPUT_BIT,
-    R_VPU_HIGH_27_BIT_OR, R_VPU_LO_21, R_VPU_LO_21_MULTICAST_BASE, R_VPU_LO_21_RSHIFT_4,
-    R_VPU_LO_21_SUM, SHT_DYNSYM, SHT_DYNAMIC, SHT_HASH, SHT_HIUSER, SHT_LOUSER, SHT_NOBITS,
-    SHT_REL, SHT_SHLIB, Shdr64, Sym64, VPU_RT_SYMTAB, VPU_SHF_JIT,
-    VPU_SHF_PROFOUTPUT, VPU_SHF_USERINPUT, VPU_SHF_USEROUTPUT, VPU_STT_ENTRY,
+    R_VPU_32_BIT_OR_B21_B26_UNSET_LOW_16, R_VPU_32_MULTICAST_BASE, R_VPU_32_MULTICAST_BASE_SUB,
+    R_VPU_32_OR_LO_19_LSB_21_RSHIFT_2, R_VPU_32_RTM, R_VPU_32_SUM, R_VPU_64_BIT_OR_B21_B26_UNSET,
+    R_VPU_64_LSHIFT, R_VPU_64_MULT, R_VPU_64_MULT_SUB, R_VPU_64_OR, R_VPU_CMX_LOCAL_RSHIFT_5,
+    R_VPU_DISP28_MULTICAST_OFFSET, R_VPU_DISP40_RTM, R_VPU_DISP4_MULTICAST_OFFSET_CMP,
+    R_VPU_DMA_TASK_INPUT, R_VPU_DMA_TASK_INPUT_BIT, R_VPU_DMA_TASK_OUTPUT,
+    R_VPU_DMA_TASK_OUTPUT_BIT, R_VPU_HIGH_27_BIT_OR, R_VPU_LO_21, R_VPU_LO_21_MULTICAST_BASE,
+    R_VPU_LO_21_RSHIFT_4, R_VPU_LO_21_SUM, SHT_DYNAMIC, SHT_DYNSYM, SHT_HASH, SHT_HIUSER,
+    SHT_LOUSER, SHT_NOBITS, SHT_REL, SHT_SHLIB, VPU_RT_SYMTAB, VPU_SHF_JIT, VPU_SHF_PROFOUTPUT,
+    VPU_SHF_USERINPUT, VPU_SHF_USEROUTPUT, VPU_STT_ENTRY,
 };
 
 // --- constants: vpux_loader.cpp:30-41 ----------------------------------------
@@ -57,16 +56,16 @@ pub const SHARABLE_BUFFER_ENABLED: u64 = 1u64 << 32;
 /// The C++ TypedException kinds used by the loader (error.hpp:71-...).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ErrorKind {
-    Access,     // ELF_ERROR_ACCESS
-    Header,     // ELF_ERROR_HEADER
-    Section,    // ELF_ERROR_SECTION
-    Reloc,      // ELF_ERROR_RELOCATION
-    Alloc,      // ELF_ERROR_ALLOCATION
-    Range,      // ELF_ERROR_RANGE
-    Sequence,   // ELF_ERROR_SEQUENCE
-    Args,       // ELF_ERROR_ARGUMENTS
+    Access,           // ELF_ERROR_ACCESS
+    Header,           // ELF_ERROR_HEADER
+    Section,          // ELF_ERROR_SECTION
+    Reloc,            // ELF_ERROR_RELOCATION
+    Alloc,            // ELF_ERROR_ALLOCATION
+    Range,            // ELF_ERROR_RANGE
+    Sequence,         // ELF_ERROR_SEQUENCE
+    Args,             // ELF_ERROR_ARGUMENTS
     ImplausibleState, // ELF_ERROR_IMPLAUSIBLE_STATE
-    Runtime,    // ELF_ERROR_UNKNOWN / std::runtime_error
+    Runtime,          // ELF_ERROR_UNKNOWN / std::runtime_error
 }
 
 #[derive(Debug, Clone)]
@@ -256,7 +255,10 @@ impl ManagedBuffer {
         let requested_alignment = normalize_alignment(specs.alignment);
 
         if !is_power_of_two(requested_alignment) {
-            return Err(err(ErrorKind::Runtime, "Requested alignment is not a power of 2"));
+            return Err(err(
+                ErrorKind::Runtime,
+                "Requested alignment is not a power of 2",
+            ));
         }
         if requested_alignment > MAX_ALIGNMENT as u64 {
             return Err(err(ErrorKind::Args, "Unreasonable alignment"));
@@ -291,7 +293,10 @@ impl ManagedBuffer {
         }
         let pad = buffer_base_aligned - buffer_base;
         if (specs.size as usize) > data.len() || pad > data.len() - (specs.size as usize) {
-            return Err(err(ErrorKind::Alloc, "Usable buffer range exceeds parent buffer"));
+            return Err(err(
+                ErrorKind::Alloc,
+                "Usable buffer range exceeds parent buffer",
+            ));
         }
 
         let mut b = ManagedBuffer::base(specs, ManagedBufferKind::Dynamic(data));
@@ -408,11 +413,9 @@ impl ManagedBuffer {
     }
 }
 
-
 // --- AccessManager / DdrAccessManager: MOVED to elf/accessor.rs (Stage 5) ------
 // Re-exported above (rule 1: one translation of accessor.hpp). DdrAccessManager
 // is DDRAccessManager<DDRStandardEmplace, HybridBufferFactory>.
-
 
 // --- DmaSymbolEntry: MOVED to elf/types.rs (Stage 5) ---------------------------
 // Re-exported above (rule 1).
@@ -425,46 +428,46 @@ impl ManagedBuffer {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct DmaDescriptor {
-    pub link_addr: u64,      // +0   link_address union
-    pub lba_addr: u32,       // +8
-    pub src_aub: u8,         // +12
-    pub rsvd2: u8,           // +13
-    pub dst_aub: u8,         // +14
-    pub rsvd3: u8,           // +15
-    pub cfg: u64,            // +16
-    pub width: DmaSrcDstU32, // +24  remote_width_fetch union
-    pub acc_info: u64,       // +32  DmaAccInfo union (u64)
-    pub src_offsetof: u64,   // +40
-    pub dst_offsetof: u64,   // +48
-    pub sba_addr: u32,       // +56
-    pub dba_addr: u32,       // +60
-    pub barrier: [u64; 4],   // +64  DmaBarrierCfg
+    pub link_addr: u64,           // +0   link_address union
+    pub lba_addr: u32,            // +8
+    pub src_aub: u8,              // +12
+    pub rsvd2: u8,                // +13
+    pub dst_aub: u8,              // +14
+    pub rsvd3: u8,                // +15
+    pub cfg: u64,                 // +16
+    pub width: DmaSrcDstU32,      // +24  remote_width_fetch union
+    pub acc_info: u64,            // +32  DmaAccInfo union (u64)
+    pub src_offsetof: u64,        // +40
+    pub dst_offsetof: u64,        // +48
+    pub sba_addr: u32,            // +56
+    pub dba_addr: u32,            // +60
+    pub barrier: [u64; 4],        // +64  DmaBarrierCfg
     pub dim_size_1: DmaSrcDstU32, // +96
-    pub stride_src_1: u32,   // +104
-    pub stride_dst_1: u32,   // +108
+    pub stride_src_1: u32,        // +104
+    pub stride_dst_1: u32,        // +108
     pub dim_size_2: DmaSrcDstU32, // +112
-    pub stride_src_2: u32,   // +120
-    pub stride_dst_2: u32,   // +124
-    pub dim_size_src_3: u16, // +128
-    pub dim_size_src_4: u16, // +130
-    pub dim_size_dst_3: u16, // +132
-    pub dim_size_dst_4: u16, // +134
-    pub dim_size_src_5: u16, // +136
-    pub src_dyn_size_cfg: u16, // +138 (2-bit field + 14 rsvd)
-    pub dim_size_dst_5: u16, // +140
-    pub dst_dyn_size_cfg: u16, // +142
-    pub stride_src_3: u32,   // +144
-    pub stride_dst_3: u32,   // +148
-    pub stride_src_4: u32,   // +152
-    pub stride_dst_4: u32,   // +156
-    pub stride_src_5: u32,   // +160
-    pub stride_dst_5: u32,   // +164
-    pub task_dyn_id: u16,    // +168
-    pub rsvd8: u16,          // +170
-    pub task_dyn_addr: u32,  // +172
-    pub ptr_wr_addr: u32,    // +176
-    pub rsvd9: u32,          // +180
-    pub pad: u64,            // +184 padding to 32-byte alignment
+    pub stride_src_2: u32,        // +120
+    pub stride_dst_2: u32,        // +124
+    pub dim_size_src_3: u16,      // +128
+    pub dim_size_src_4: u16,      // +130
+    pub dim_size_dst_3: u16,      // +132
+    pub dim_size_dst_4: u16,      // +134
+    pub dim_size_src_5: u16,      // +136
+    pub src_dyn_size_cfg: u16,    // +138 (2-bit field + 14 rsvd)
+    pub dim_size_dst_5: u16,      // +140
+    pub dst_dyn_size_cfg: u16,    // +142
+    pub stride_src_3: u32,        // +144
+    pub stride_dst_3: u32,        // +148
+    pub stride_src_4: u32,        // +152
+    pub stride_dst_4: u32,        // +156
+    pub stride_src_5: u32,        // +160
+    pub stride_dst_5: u32,        // +164
+    pub task_dyn_id: u16,         // +168
+    pub rsvd8: u16,               // +170
+    pub task_dyn_addr: u32,       // +172
+    pub ptr_wr_addr: u32,         // +176
+    pub rsvd9: u32,               // +180
+    pub pad: u64,                 // +184 padding to 32-byte alignment
 }
 
 #[repr(C)]
@@ -607,7 +610,10 @@ fn vpu_16_bit_sum_relocation(
     let sym_val = target_sym.st_value;
     unsafe {
         let v = rd16(target_addr);
-        wr16(target_addr, v.wrapping_add((sym_val.wrapping_add(addend as u64)) as u16));
+        wr16(
+            target_addr,
+            v.wrapping_add((sym_val.wrapping_add(addend as u64)) as u16),
+        );
     }
     Ok(())
 }
@@ -698,7 +704,9 @@ fn vpu_disp40_rtm_relocation(
         let v = rd64(target_addr);
         wr64(
             target_addr,
-            v | (sym_val.wrapping_add(addend.wrapping_mul((masked_addr & (sym_size - 1)) as i64) as u64)) & mask,
+            v | (sym_val
+                .wrapping_add(addend.wrapping_mul((masked_addr & (sym_size - 1)) as i64) as u64))
+                & mask,
         );
     }
     Ok(())
@@ -712,10 +720,7 @@ fn vpu_32_bit_relocation(
 ) -> Result<(), LoaderError> {
     let sym_val = target_sym.st_value;
     unsafe {
-        wr32(
-            target_addr,
-            sym_val.wrapping_add(addend as u64) as u32,
-        );
+        wr32(target_addr, sym_val.wrapping_add(addend as u64) as u32);
     }
     Ok(())
 }
@@ -732,7 +737,8 @@ fn vpu_32_bit_rtm_relocation(
         let v = rd32(target_addr);
         wr32(
             target_addr,
-            sym_val.wrapping_add(addend.wrapping_mul((v & (sym_size as u32 - 1)) as i64) as u64) as u32,
+            sym_val.wrapping_add(addend.wrapping_mul((v & (sym_size as u32 - 1)) as i64) as u64)
+                as u32,
         );
     }
     Ok(())
@@ -747,7 +753,10 @@ fn vpu_32_bit_sum_relocation(
     let sym_val = target_sym.st_value;
     unsafe {
         let v = rd32(target_addr);
-        wr32(target_addr, v.wrapping_add(sym_val.wrapping_add(addend as u64) as u32));
+        wr32(
+            target_addr,
+            v.wrapping_add(sym_val.wrapping_add(addend as u64) as u32),
+        );
     }
     Ok(())
 }
@@ -849,7 +858,10 @@ fn vpu_disp4_multicast_offset_relocation(
             return Err(err(ErrorKind::Reloc, "Multicast offset index out of range"));
         }
         let v = rd32(target_addr);
-        wr32(target_addr, (v & 0xfffffff0) | ((offs[index as usize] != 0) as u32));
+        wr32(
+            target_addr,
+            (v & 0xfffffff0) | ((offs[index as usize] != 0) as u32),
+        );
     }
     Ok(())
 }
@@ -1035,8 +1047,7 @@ fn vpu_32_bit_or_b21_b26_unset_high_16_relocation(
     unsafe {
         let b21_b26_unset_mask: u64 = !B21_B26_MASK as u64;
         // C++: patchAddr = (uint32_t)(S + A) & mask; *addr(u16) |= patchAddr >> 16
-        let patch_addr =
-            ((sym_val.wrapping_add(addend as u64) as u32) as u64) & b21_b26_unset_mask;
+        let patch_addr = ((sym_val.wrapping_add(addend as u64) as u32) as u64) & b21_b26_unset_mask;
         let v = rd16(target_addr);
         wr16(target_addr, v | ((patch_addr >> 16) as u16));
     }
@@ -1053,8 +1064,7 @@ fn vpu_32_bit_or_b21_b26_unset_low_16_relocation(
     unsafe {
         let b21_b26_unset_mask: u64 = !B21_B26_MASK as u64;
         // C++: patchAddr = (uint16_t)(S + A) & mask; *addr |= patchAddr & 0xFFFF
-        let patch_addr =
-            ((sym_val.wrapping_add(addend as u64) as u16) as u64) & b21_b26_unset_mask;
+        let patch_addr = ((sym_val.wrapping_add(addend as u64) as u16) as u64) & b21_b26_unset_mask;
         let v = rd16(target_addr);
         wr16(target_addr, v | ((patch_addr & 0xFFFF) as u16));
     }
@@ -1242,9 +1252,10 @@ fn calculate_dma_address(
     dma_size: u32,
 ) -> u64 {
     for idx in 0..DMA_SYMBOL_MAX_TENSOR_DIMENSIONS {
-        address = address.wrapping_add((tile_offsets[idx] as u64).wrapping_mul(
-            (strides[idx] as u64).wrapping_mul(dma_size as u64),
-        ));
+        address = address.wrapping_add(
+            (tile_offsets[idx] as u64)
+                .wrapping_mul((strides[idx] as u64).wrapping_mul(dma_size as u64)),
+        );
     }
     address
 }
@@ -1258,12 +1269,16 @@ fn calculate_dma_bit_address(
 ) -> Result<u64, LoaderError> {
     let mut bit_offset: u64 = 0;
     for idx in 0..DMA_SYMBOL_MAX_TENSOR_DIMENSIONS {
-        bit_offset = bit_offset.wrapping_add((tile_offsets[idx] as u64).wrapping_mul(
-            (strides[idx] as u64).wrapping_mul(dma_size as u64),
-        ));
+        bit_offset = bit_offset.wrapping_add(
+            (tile_offsets[idx] as u64)
+                .wrapping_mul((strides[idx] as u64).wrapping_mul(dma_size as u64)),
+        );
     }
     if bit_offset % 8 != 0 {
-        return Err(err(ErrorKind::Reloc, "DMA relocation offset is not byte aligned"));
+        return Err(err(
+            ErrorKind::Reloc,
+            "DMA relocation offset is not byte aligned",
+        ));
     }
     Ok(address + (bit_offset / 8))
 }
@@ -1279,15 +1294,42 @@ fn dma_task_input_relocation(
     let mut reduced_shapes = [1u32; DMA_SYMBOL_MAX_TENSOR_DIMENSIONS];
     let mut reduced_strides = [0u32; DMA_SYMBOL_MAX_TENSOR_DIMENSIONS];
 
-    reduce_dma_dims(&sym.dma_shapes, &sym.dma_strides, sym.dma_size, &mut reduced_shapes, &mut reduced_strides);
-    let start_address = calculate_dma_address(sym.address, &sym.tile_offsets, &sym.strides, sym.dma_size);
+    reduce_dma_dims(
+        &sym.dma_shapes,
+        &sym.dma_strides,
+        sym.dma_size,
+        &mut reduced_shapes,
+        &mut reduced_strides,
+    );
+    let start_address =
+        calculate_dma_address(sym.address, &sym.tile_offsets, &sym.strides, sym.dma_size);
 
     dma_task.width.src = reduced_shapes[0];
-    dma_task.dim_size_1.src = if reduced_shapes[1] != 0 { reduced_shapes[1] - 1 } else { 0 };
-    dma_task.dim_size_2.src = if reduced_shapes[2] != 0 { reduced_shapes[2] - 1 } else { 0 };
-    dma_task.dim_size_src_3 = if reduced_shapes[3] != 0 { (reduced_shapes[3] - 1) as u16 } else { 0 };
-    dma_task.dim_size_src_4 = if reduced_shapes[4] != 0 { (reduced_shapes[4] - 1) as u16 } else { 0 };
-    dma_task.dim_size_src_5 = if reduced_shapes[5] != 0 { (reduced_shapes[5] - 1) as u16 } else { 0 };
+    dma_task.dim_size_1.src = if reduced_shapes[1] != 0 {
+        reduced_shapes[1] - 1
+    } else {
+        0
+    };
+    dma_task.dim_size_2.src = if reduced_shapes[2] != 0 {
+        reduced_shapes[2] - 1
+    } else {
+        0
+    };
+    dma_task.dim_size_src_3 = if reduced_shapes[3] != 0 {
+        (reduced_shapes[3] - 1) as u16
+    } else {
+        0
+    };
+    dma_task.dim_size_src_4 = if reduced_shapes[4] != 0 {
+        (reduced_shapes[4] - 1) as u16
+    } else {
+        0
+    };
+    dma_task.dim_size_src_5 = if reduced_shapes[5] != 0 {
+        (reduced_shapes[5] - 1) as u16
+    } else {
+        0
+    };
     dma_task.stride_src_1 = reduced_strides[1];
     dma_task.stride_src_2 = reduced_strides[2];
     dma_task.stride_src_3 = reduced_strides[3];
@@ -1308,15 +1350,42 @@ fn dma_task_output_relocation(
     let mut reduced_shapes = [1u32; DMA_SYMBOL_MAX_TENSOR_DIMENSIONS];
     let mut reduced_strides = [0u32; DMA_SYMBOL_MAX_TENSOR_DIMENSIONS];
 
-    reduce_dma_dims(&sym.dma_shapes, &sym.dma_strides, sym.dma_size, &mut reduced_shapes, &mut reduced_strides);
-    let start_address = calculate_dma_address(sym.address, &sym.tile_offsets, &sym.strides, sym.dma_size);
+    reduce_dma_dims(
+        &sym.dma_shapes,
+        &sym.dma_strides,
+        sym.dma_size,
+        &mut reduced_shapes,
+        &mut reduced_strides,
+    );
+    let start_address =
+        calculate_dma_address(sym.address, &sym.tile_offsets, &sym.strides, sym.dma_size);
 
     dma_task.width.dst = reduced_shapes[0];
-    dma_task.dim_size_1.dst = if reduced_shapes[1] != 0 { reduced_shapes[1] - 1 } else { 0 };
-    dma_task.dim_size_2.dst = if reduced_shapes[2] != 0 { reduced_shapes[2] - 1 } else { 0 };
-    dma_task.dim_size_dst_3 = if reduced_shapes[3] != 0 { (reduced_shapes[3] - 1) as u16 } else { 0 };
-    dma_task.dim_size_dst_4 = if reduced_shapes[4] != 0 { (reduced_shapes[4] - 1) as u16 } else { 0 };
-    dma_task.dim_size_dst_5 = if reduced_shapes[5] != 0 { (reduced_shapes[5] - 1) as u16 } else { 0 };
+    dma_task.dim_size_1.dst = if reduced_shapes[1] != 0 {
+        reduced_shapes[1] - 1
+    } else {
+        0
+    };
+    dma_task.dim_size_2.dst = if reduced_shapes[2] != 0 {
+        reduced_shapes[2] - 1
+    } else {
+        0
+    };
+    dma_task.dim_size_dst_3 = if reduced_shapes[3] != 0 {
+        (reduced_shapes[3] - 1) as u16
+    } else {
+        0
+    };
+    dma_task.dim_size_dst_4 = if reduced_shapes[4] != 0 {
+        (reduced_shapes[4] - 1) as u16
+    } else {
+        0
+    };
+    dma_task.dim_size_dst_5 = if reduced_shapes[5] != 0 {
+        (reduced_shapes[5] - 1) as u16
+    } else {
+        0
+    };
     dma_task.stride_dst_1 = reduced_strides[1];
     dma_task.stride_dst_2 = reduced_strides[2];
     dma_task.stride_dst_3 = reduced_strides[3];
@@ -1337,24 +1406,57 @@ fn dma_task_input_bit_relocation(
     let mut reduced_shapes = [1u32; DMA_SYMBOL_MAX_TENSOR_DIMENSIONS];
     let mut reduced_strides = [0u32; DMA_SYMBOL_MAX_TENSOR_DIMENSIONS];
 
-    reduce_dma_dims(&sym.dma_shapes, &sym.dma_strides, sym.dma_size, &mut reduced_shapes, &mut reduced_strides);
-    let start_address = calculate_dma_bit_address(sym.address, &sym.tile_offsets, &sym.strides, sym.dma_size)?;
+    reduce_dma_dims(
+        &sym.dma_shapes,
+        &sym.dma_strides,
+        sym.dma_size,
+        &mut reduced_shapes,
+        &mut reduced_strides,
+    );
+    let start_address =
+        calculate_dma_bit_address(sym.address, &sym.tile_offsets, &sym.strides, sym.dma_size)?;
 
     if reduced_shapes[0] % 8 != 0 {
-        return Err(err(ErrorKind::Reloc, "DMA relocation width is not byte aligned"));
+        return Err(err(
+            ErrorKind::Reloc,
+            "DMA relocation width is not byte aligned",
+        ));
     }
     for stride_idx in 1..reduced_strides.len() {
         if reduced_strides[stride_idx] % 8 != 0 {
-            return Err(err(ErrorKind::Reloc, "DMA relocation stride is not byte aligned"));
+            return Err(err(
+                ErrorKind::Reloc,
+                "DMA relocation stride is not byte aligned",
+            ));
         }
     }
 
     dma_task.width.src = reduced_shapes[0] / 8;
-    dma_task.dim_size_1.src = if reduced_shapes[1] != 0 { reduced_shapes[1] - 1 } else { 0 };
-    dma_task.dim_size_2.src = if reduced_shapes[2] != 0 { reduced_shapes[2] - 1 } else { 0 };
-    dma_task.dim_size_src_3 = if reduced_shapes[3] != 0 { (reduced_shapes[3] - 1) as u16 } else { 0 };
-    dma_task.dim_size_src_4 = if reduced_shapes[4] != 0 { (reduced_shapes[4] - 1) as u16 } else { 0 };
-    dma_task.dim_size_src_5 = if reduced_shapes[5] != 0 { (reduced_shapes[5] - 1) as u16 } else { 0 };
+    dma_task.dim_size_1.src = if reduced_shapes[1] != 0 {
+        reduced_shapes[1] - 1
+    } else {
+        0
+    };
+    dma_task.dim_size_2.src = if reduced_shapes[2] != 0 {
+        reduced_shapes[2] - 1
+    } else {
+        0
+    };
+    dma_task.dim_size_src_3 = if reduced_shapes[3] != 0 {
+        (reduced_shapes[3] - 1) as u16
+    } else {
+        0
+    };
+    dma_task.dim_size_src_4 = if reduced_shapes[4] != 0 {
+        (reduced_shapes[4] - 1) as u16
+    } else {
+        0
+    };
+    dma_task.dim_size_src_5 = if reduced_shapes[5] != 0 {
+        (reduced_shapes[5] - 1) as u16
+    } else {
+        0
+    };
     dma_task.stride_src_1 = reduced_strides[1] / 8;
     dma_task.stride_src_2 = reduced_strides[2] / 8;
     dma_task.stride_src_3 = reduced_strides[3] / 8;
@@ -1375,24 +1477,57 @@ fn dma_task_output_bit_relocation(
     let mut reduced_shapes = [1u32; DMA_SYMBOL_MAX_TENSOR_DIMENSIONS];
     let mut reduced_strides = [0u32; DMA_SYMBOL_MAX_TENSOR_DIMENSIONS];
 
-    reduce_dma_dims(&sym.dma_shapes, &sym.dma_strides, sym.dma_size, &mut reduced_shapes, &mut reduced_strides);
-    let start_address = calculate_dma_bit_address(sym.address, &sym.tile_offsets, &sym.strides, sym.dma_size)?;
+    reduce_dma_dims(
+        &sym.dma_shapes,
+        &sym.dma_strides,
+        sym.dma_size,
+        &mut reduced_shapes,
+        &mut reduced_strides,
+    );
+    let start_address =
+        calculate_dma_bit_address(sym.address, &sym.tile_offsets, &sym.strides, sym.dma_size)?;
 
     if reduced_shapes[0] % 8 != 0 {
-        return Err(err(ErrorKind::Reloc, "DMA relocation width is not byte aligned"));
+        return Err(err(
+            ErrorKind::Reloc,
+            "DMA relocation width is not byte aligned",
+        ));
     }
     for stride_idx in 1..reduced_strides.len() {
         if reduced_strides[stride_idx] % 8 != 0 {
-            return Err(err(ErrorKind::Reloc, "DMA relocation stride is not byte aligned"));
+            return Err(err(
+                ErrorKind::Reloc,
+                "DMA relocation stride is not byte aligned",
+            ));
         }
     }
 
     dma_task.width.dst = reduced_shapes[0] / 8;
-    dma_task.dim_size_1.dst = if reduced_shapes[1] != 0 { reduced_shapes[1] - 1 } else { 0 };
-    dma_task.dim_size_2.dst = if reduced_shapes[2] != 0 { reduced_shapes[2] - 1 } else { 0 };
-    dma_task.dim_size_dst_3 = if reduced_shapes[3] != 0 { (reduced_shapes[3] - 1) as u16 } else { 0 };
-    dma_task.dim_size_dst_4 = if reduced_shapes[4] != 0 { (reduced_shapes[4] - 1) as u16 } else { 0 };
-    dma_task.dim_size_dst_5 = if reduced_shapes[5] != 0 { (reduced_shapes[5] - 1) as u16 } else { 0 };
+    dma_task.dim_size_1.dst = if reduced_shapes[1] != 0 {
+        reduced_shapes[1] - 1
+    } else {
+        0
+    };
+    dma_task.dim_size_2.dst = if reduced_shapes[2] != 0 {
+        reduced_shapes[2] - 1
+    } else {
+        0
+    };
+    dma_task.dim_size_dst_3 = if reduced_shapes[3] != 0 {
+        (reduced_shapes[3] - 1) as u16
+    } else {
+        0
+    };
+    dma_task.dim_size_dst_4 = if reduced_shapes[4] != 0 {
+        (reduced_shapes[4] - 1) as u16
+    } else {
+        0
+    };
+    dma_task.dim_size_dst_5 = if reduced_shapes[5] != 0 {
+        (reduced_shapes[5] - 1) as u16
+    } else {
+        0
+    };
     dma_task.stride_dst_1 = reduced_strides[1] / 8;
     dma_task.stride_dst_2 = reduced_strides[2] / 8;
     dma_task.stride_dst_3 = reduced_strides[3] / 8;
@@ -1401,7 +1536,6 @@ fn dma_task_output_bit_relocation(
     dma_task.dst_offsetof = start_address;
     Ok(())
 }
-
 
 // --- Reader: MOVED to elf/reader.rs (Stage 5) -----------------------------------
 // Re-exported above (rule 1: one translation of reader.hpp). The ElfFile
@@ -1440,9 +1574,15 @@ impl DeviceBufferContainer {
     }
 
     /// safeInitBufferInfoAtIndex (device_buffer_container.cpp:43-47).
-    pub fn safe_init_buffer_info_at_index(&mut self, index: usize) -> Result<&mut BufferInfo, LoaderError> {
+    pub fn safe_init_buffer_info_at_index(
+        &mut self,
+        index: usize,
+    ) -> Result<&mut BufferInfo, LoaderError> {
         if self.has_buffer_info_at_index(index) {
-            return Err(err(ErrorKind::Runtime, "BufferInfo already exists at requested index"));
+            return Err(err(
+                ErrorKind::Runtime,
+                "BufferInfo already exists at requested index",
+            ));
         }
         self.buffer_map.insert(
             index,
@@ -1457,15 +1597,24 @@ impl DeviceBufferContainer {
     /// getBufferInfoFromIndex (device_buffer_container.cpp:49-51): C++ .at()
     /// throws when the index is absent.
     pub fn get_buffer_info_from_index(&self, index: usize) -> Result<&BufferInfo, LoaderError> {
-        self.buffer_map
-            .get(&index)
-            .ok_or_else(|| err(ErrorKind::Range, format!("BufferInfo not found at index {index}")))
+        self.buffer_map.get(&index).ok_or_else(|| {
+            err(
+                ErrorKind::Range,
+                format!("BufferInfo not found at index {index}"),
+            )
+        })
     }
 
-    pub fn get_buffer_info_from_index_mut(&mut self, index: usize) -> Result<&mut BufferInfo, LoaderError> {
-        self.buffer_map
-            .get_mut(&index)
-            .ok_or_else(|| err(ErrorKind::Range, format!("BufferInfo not found at index {index}")))
+    pub fn get_buffer_info_from_index_mut(
+        &mut self,
+        index: usize,
+    ) -> Result<&mut BufferInfo, LoaderError> {
+        self.buffer_map.get_mut(&index).ok_or_else(|| {
+            err(
+                ErrorKind::Range,
+                format!("BufferInfo not found at index {index}"),
+            )
+        })
     }
 
     /// hasBufferInfoAtIndex (device_buffer_container.cpp:53-55).
@@ -1644,7 +1793,10 @@ impl VpuxLoader {
 
         // Accommodate missing section due to compatibility with older ELFs
         // (vpux_loader.cpp:561-564).
-        if !loader.section_map.contains_key(&crate::elf::VPU_SHT_PERF_METRICS) {
+        if !loader
+            .section_map
+            .contains_key(&crate::elf::VPU_SHT_PERF_METRICS)
+        {
             loader
                 .section_map
                 .insert(crate::elf::VPU_SHT_PERF_METRICS, Vec::new());
@@ -1723,14 +1875,17 @@ impl VpuxLoader {
 
                     // Sections written by an NPU core (SHF_WRITE) are not
                     // shareable between loader instances of a clone tree.
-                    infer_buffer_info.details.is_shared = (section_flags & crate::elf::SHF_WRITE) == 0;
+                    infer_buffer_info.details.is_shared =
+                        (section_flags & crate::elf::SHF_WRITE) == 0;
                     infer_buffer_info.details.is_processed = false;
                 }
 
                 // vpux_loader.cpp:778-819
                 Action::Allocate => {
                     let is_allocateable = section_flags & crate::elf::SHF_ALLOC != 0;
-                    if (self.explicit_allocations && !is_allocateable) || is_network_io(section_flags) {
+                    if (self.explicit_allocations && !is_allocateable)
+                        || is_network_io(section_flags)
+                    {
                         continue; // C++ break
                     }
 
@@ -1843,19 +1998,21 @@ impl VpuxLoader {
                             .infer_buffer_container
                             .get_buffer_info_from_index(sec_indx)?;
                         // C++ dereferences the (possibly null) buffer here.
-                        return info
-                            .buffer
-                            .as_ref()
-                            .map(|b| b.get_buffer())
-                            .ok_or_else(|| {
-                                err(ErrorKind::Range, format!("No buffer at section index {sec_indx}"))
-                            });
+                        return info.buffer.as_ref().map(|b| b.get_buffer()).ok_or_else(|| {
+                            err(
+                                ErrorKind::Range,
+                                format!("No buffer at section index {sec_indx}"),
+                            )
+                        });
                     }
                 }
             }
         }
 
-        Err(err(ErrorKind::ImplausibleState, "Can not continue without entry!"))
+        Err(err(
+            ErrorKind::ImplausibleState,
+            "Can not continue without entry!",
+        ))
     }
 
     /// VPUXLoader::getHPISection (vpux_loader.cpp:670-685).
@@ -1867,11 +2024,17 @@ impl VpuxLoader {
         };
 
         if section_indexes.len() > 1 {
-            return Err(err(ErrorKind::Range, "Expected at most one VPU_SHT_HPI section."));
+            return Err(err(
+                ErrorKind::Range,
+                "Expected at most one VPU_SHT_HPI section.",
+            ));
         }
 
         let section_index = section_indexes[0];
-        if !self.infer_buffer_container.has_buffer_info_at_index(section_index) {
+        if !self
+            .infer_buffer_container
+            .has_buffer_info_at_index(section_index)
+        {
             return Err(err(
                 ErrorKind::Section,
                 "VPU_SHT_HPI section is not available in infer buffer container.",
@@ -1895,7 +2058,9 @@ impl VpuxLoader {
         let relocation_indexes = self.relocation_section_indexes.clone();
         for relocation_section_idx in relocation_indexes {
             let relocations = self.reader.get_data::<Rela64>(relocation_section_idx)?;
-            let num_relocs = self.reader.get_entries_num::<Rela64>(relocation_section_idx)?;
+            let num_relocs = self
+                .reader
+                .get_entries_num::<Rela64>(relocation_section_idx)?;
 
             let reloc_sec_hdr = self.reader.get_shdr(relocation_section_idx)?;
 
@@ -1908,16 +2073,27 @@ impl VpuxLoader {
             }
 
             // vpux_loader.cpp:896-897
-            if target_section_idx == 0 || target_section_idx as usize >= self.reader.get_sections_num() {
-                return Err(err(ErrorKind::Reloc, "invalid target section from rela section"));
+            if target_section_idx == 0
+                || target_section_idx as usize >= self.reader.get_sections_num()
+            {
+                return Err(err(
+                    ErrorKind::Reloc,
+                    "invalid target section from rela section",
+                ));
             }
 
-            let is_target_shared_scratch =
-                self.shared_scratch_buffers.contains(&(target_section_idx as usize));
+            let is_target_shared_scratch = self
+                .shared_scratch_buffers
+                .contains(&(target_section_idx as usize));
 
             let sym_tab_idx = reloc_sec_hdr.sh_link;
-            if !(sym_tab_idx as usize) < self.reader.get_sections_num() && sym_tab_idx != VPU_RT_SYMTAB {
-                return Err(err(ErrorKind::Range, "sh_link exceeds the number of entries."));
+            if !(sym_tab_idx as usize) < self.reader.get_sections_num()
+                && sym_tab_idx != VPU_RT_SYMTAB
+            {
+                return Err(err(
+                    ErrorKind::Range,
+                    "sh_link exceeds the number of entries.",
+                ));
             }
 
             // getSymTab (vpux_loader.cpp:906-920); the RT branch sets
@@ -1941,8 +2117,9 @@ impl VpuxLoader {
                 };
                 let symbol_target_section_idx = target_symbol.st_shndx as usize;
 
-                let is_symbol_shared_scratch =
-                    self.shared_scratch_buffers.contains(&symbol_target_section_idx);
+                let is_symbol_shared_scratch = self
+                    .shared_scratch_buffers
+                    .contains(&symbol_target_section_idx);
 
                 let rel_type = elf64_r_type(relocation.r_info);
                 if is_symbol_shared_scratch || is_target_shared_scratch {
@@ -1973,7 +2150,11 @@ impl VpuxLoader {
     /// symTabEntries in the VPU_RT_SYMTAB branch, the applyRelocations ones
     /// (vpux_loader.cpp:1079-1092, 1211-1224) do not. `rt_sets_entries`
     /// selects the flavor.
-    fn get_sym_tab(&self, sym_tab_idx: u32, rt_sets_entries: bool) -> Result<(SymTabs, usize), LoaderError> {
+    fn get_sym_tab(
+        &self,
+        sym_tab_idx: u32,
+        rt_sets_entries: bool,
+    ) -> Result<(SymTabs, usize), LoaderError> {
         // vpux_loader.cpp:907-910 / 1080-1082 / 1212-1214
         if sym_tab_idx == VPU_RT_SYMTAB {
             let entries = if rt_sets_entries {
@@ -1989,10 +2170,16 @@ impl VpuxLoader {
 
         // vpux_loader.cpp:916-917 / 1088-1089 / 1220-1221
         if sym_tab_section_hdr.sh_type != crate::elf::SHT_SYMTAB {
-            return Err(err(ErrorKind::Reloc, "Reloc section pointing to snon-symtab"));
+            return Err(err(
+                ErrorKind::Reloc,
+                "Reloc section pointing to snon-symtab",
+            ));
         }
 
-        Ok((SymTabs::Section(self.reader.get_data::<Sym64>(sym_tab_idx as usize)?), sym_tab_entries))
+        Ok((
+            SymTabs::Section(self.reader.get_data::<Sym64>(sym_tab_idx as usize)?),
+            sym_tab_entries,
+        ))
     }
 
     /// VPUXLoader::updateSharedBuffers (vpux_loader.cpp:955-984).
@@ -2010,8 +2197,13 @@ impl VpuxLoader {
             } else {
                 return Err(err(ErrorKind::Reloc, "Rela section with no target section"));
             }
-            if target_section_idx == 0 || target_section_idx as usize >= self.reader.get_sections_num() {
-                return Err(err(ErrorKind::Reloc, "invalid target section from rela section"));
+            if target_section_idx == 0
+                || target_section_idx as usize >= self.reader.get_sections_num()
+            {
+                return Err(err(
+                    ErrorKind::Reloc,
+                    "invalid target section from rela section",
+                ));
             }
 
             // vpux_loader.cpp:974-976: throws if the buffer container has no
@@ -2117,7 +2309,10 @@ impl VpuxLoader {
                 infer.get_buffer_info_from_index_mut(buffer_index)?.buffer = Some(infer_buffer);
             }
 
-            infer.get_buffer_info_from_index_mut(buffer_index)?.details.is_processed = true;
+            infer
+                .get_buffer_info_from_index_mut(buffer_index)?
+                .details
+                .is_processed = true;
         }
         Ok(())
     }
@@ -2171,12 +2366,10 @@ impl VpuxLoader {
     /// VPUXLoader::applyScratchRelocations (vpux_loader.cpp:1051-1176).
     fn apply_scratch_relocations(&self) -> Result<(), LoaderError> {
         let scratch_relocations = match &self.scratch_relocations {
-            None => {
-                return Err(err(
-                    ErrorKind::Reloc,
-                    "Encountered an attempt to apply scratch relocations without corresponding cache",
-                ))
-            }
+            None => return Err(err(
+                ErrorKind::Reloc,
+                "Encountered an attempt to apply scratch relocations without corresponding cache",
+            )),
             Some(m) => m,
         };
 
@@ -2185,12 +2378,19 @@ impl VpuxLoader {
             let reloc_sec_hdr = self.reader.get_shdr(*relocation_section_idx)?;
             // numRelocs is computed in the C++ (vpux_loader.cpp:1064) for
             // logging; the loop below iterates the cached indexes.
-            let _num_relocs = self.reader.get_entries_num::<Rela64>(*relocation_section_idx)?;
+            let _num_relocs = self
+                .reader
+                .get_entries_num::<Rela64>(*relocation_section_idx)?;
 
             // vpux_loader.cpp:1074-1076
             let sym_tab_idx = reloc_sec_hdr.sh_link;
-            if !((sym_tab_idx as usize) < self.reader.get_sections_num() || (sym_tab_idx == VPU_RT_SYMTAB)) {
-                return Err(err(ErrorKind::Range, "sh_link exceeds the number of entries."));
+            if !((sym_tab_idx as usize) < self.reader.get_sections_num()
+                || (sym_tab_idx == VPU_RT_SYMTAB))
+            {
+                return Err(err(
+                    ErrorKind::Range,
+                    "sh_link exceeds the number of entries.",
+                ));
             }
 
             // vpux_loader.cpp:1079-1092 (the RT branch does NOT set entries).
@@ -2205,8 +2405,13 @@ impl VpuxLoader {
             }
 
             // vpux_loader.cpp:1106-1107
-            if target_section_idx == 0 || target_section_idx as usize >= self.reader.get_sections_num() {
-                return Err(err(ErrorKind::Reloc, "invalid target section from rela section"));
+            if target_section_idx == 0
+                || target_section_idx as usize >= self.reader.get_sections_num()
+            {
+                return Err(err(
+                    ErrorKind::Reloc,
+                    "invalid target section from rela section",
+                ));
             }
 
             // vpux_loader.cpp:1112-1115
@@ -2226,7 +2431,10 @@ impl VpuxLoader {
 
                 let rel_offset = relocation.r_offset;
                 if rel_offset as usize >= target_section_buf.get_buffer().size() {
-                    return Err(err(ErrorKind::Reloc, "RelocOffset outside of the section size"));
+                    return Err(err(
+                        ErrorKind::Reloc,
+                        "RelocOffset outside of the section size",
+                    ));
                 }
 
                 let rel_sym_idx = elf64_r_sym(relocation.r_info);
@@ -2246,13 +2454,22 @@ impl VpuxLoader {
                 let reloc_func = relocation_func(rel_type)
                     .ok_or_else(|| err(ErrorKind::Reloc, "Invalid relocation type detected"))?;
 
-                let relocation_target_addr = unsafe { target_section_addr.add(rel_offset as usize) };
+                let relocation_target_addr =
+                    unsafe { target_section_addr.add(rel_offset as usize) };
 
                 let reloc_size = relocation_size(rel_type).ok_or_else(|| {
-                    err(ErrorKind::Reloc, "Relocation type not detected in standard relocation size map")
+                    err(
+                        ErrorKind::Reloc,
+                        "Relocation type not detected in standard relocation size map",
+                    )
                 })?;
-                if rel_offset as usize + reloc_size as usize > target_section_buf.get_buffer().size() {
-                    return Err(err(ErrorKind::Reloc, "Relocation writes overflow target section buffer"));
+                if rel_offset as usize + reloc_size as usize
+                    > target_section_buf.get_buffer().size()
+                {
+                    return Err(err(
+                        ErrorKind::Reloc,
+                        "Relocation writes overflow target section buffer",
+                    ));
                 }
 
                 // Deliberate copy so we don't modify the original elf.
@@ -2272,7 +2489,10 @@ impl VpuxLoader {
                     .map(|b| b.get_buffer().vpu_addr())
                     .unwrap_or(0);
                 if sym_value == 0 {
-                    return Err(err(ErrorKind::Reloc, "Relocation target section has no valid address"));
+                    return Err(err(
+                        ErrorKind::Reloc,
+                        "Relocation target section has no valid address",
+                    ));
                 }
                 target_symbol.st_value = target_symbol.st_value.wrapping_add(sym_value);
 
@@ -2298,19 +2518,29 @@ impl VpuxLoader {
         for &relocation_section_idx in relocation_section_indexes {
             let relocations = self.reader.get_data::<Rela64>(relocation_section_idx)?;
             let reloc_sec_hdr = self.reader.get_shdr(relocation_section_idx)?;
-            let num_relocs = self.reader.get_entries_num::<Rela64>(relocation_section_idx)?;
+            let num_relocs = self
+                .reader
+                .get_entries_num::<Rela64>(relocation_section_idx)?;
 
             // vpux_loader.cpp:1206-1208
             let sym_tab_idx = reloc_sec_hdr.sh_link;
-            if !((sym_tab_idx as usize) < self.reader.get_sections_num() || (sym_tab_idx == VPU_RT_SYMTAB)) {
-                return Err(err(ErrorKind::Range, "sh_link exceeds the number of entries."));
+            if !((sym_tab_idx as usize) < self.reader.get_sections_num()
+                || (sym_tab_idx == VPU_RT_SYMTAB))
+            {
+                return Err(err(
+                    ErrorKind::Range,
+                    "sh_link exceeds the number of entries.",
+                ));
             }
 
             // vpux_loader.cpp:1210-1229 (RT branch does not set entries).
             let (sym_tabs, sym_tab_entries) = self.get_sym_tab(sym_tab_idx, false)?;
             if let SymTabs::Section(v) = &sym_tabs {
                 if v.is_empty() && num_relocs > 0 {
-                    return Err(err(ErrorKind::Runtime, "nullptr received for SymbolEntry pointer"));
+                    return Err(err(
+                        ErrorKind::Runtime,
+                        "nullptr received for SymbolEntry pointer",
+                    ));
                 }
             }
 
@@ -2323,12 +2553,18 @@ impl VpuxLoader {
             }
 
             // vpux_loader.cpp:1241-1242
-            if target_section_idx == 0 || target_section_idx as usize >= self.reader.get_sections_num() {
-                return Err(err(ErrorKind::Reloc, "Invalid target section from rela section"));
+            if target_section_idx == 0
+                || target_section_idx as usize >= self.reader.get_sections_num()
+            {
+                return Err(err(
+                    ErrorKind::Reloc,
+                    "Invalid target section from rela section",
+                ));
             }
 
-            let is_target_shared_scratch =
-                self.shared_scratch_buffers.contains(&(target_section_idx as usize));
+            let is_target_shared_scratch = self
+                .shared_scratch_buffers
+                .contains(&(target_section_idx as usize));
 
             // vpux_loader.cpp:1247-1249
             if !self.shared_scratch_buffers.is_empty() && is_target_shared_scratch {
@@ -2352,7 +2588,10 @@ impl VpuxLoader {
 
                 let rel_offset = relocation.r_offset;
                 if rel_offset as usize >= target_section_buf.get_buffer().size() {
-                    return Err(err(ErrorKind::Reloc, "RelocOffset outside of the section size"));
+                    return Err(err(
+                        ErrorKind::Reloc,
+                        "RelocOffset outside of the section size",
+                    ));
                 }
 
                 let rel_sym_idx = elf64_r_sym(relocation.r_info);
@@ -2373,14 +2612,23 @@ impl VpuxLoader {
                     .ok_or_else(|| err(ErrorKind::Reloc, "Invalid relocation type detected"))?;
 
                 let reloc_size = relocation_size(rel_type).ok_or_else(|| {
-                    err(ErrorKind::Reloc, "Relocation type not detected in standard relocation size map")
+                    err(
+                        ErrorKind::Reloc,
+                        "Relocation type not detected in standard relocation size map",
+                    )
                 })?;
-                if rel_offset as usize + reloc_size as usize > target_section_buf.get_buffer().size() {
-                    return Err(err(ErrorKind::Reloc, "Relocation writes overflow target section buffer"));
+                if rel_offset as usize + reloc_size as usize
+                    > target_section_buf.get_buffer().size()
+                {
+                    return Err(err(
+                        ErrorKind::Reloc,
+                        "Relocation writes overflow target section buffer",
+                    ));
                 }
 
                 // The actual address that we need to modify.
-                let relocation_target_addr = unsafe { target_section_addr.add(rel_offset as usize) };
+                let relocation_target_addr =
+                    unsafe { target_section_addr.add(rel_offset as usize) };
 
                 // Deliberate copy so we don't modify the contents of the
                 // original elf.
@@ -2393,8 +2641,9 @@ impl VpuxLoader {
 
                 // vpux_loader.cpp:1311-1321
                 if !self.shared_scratch_buffers.is_empty() {
-                    let is_symbol_shared_scratch =
-                        self.shared_scratch_buffers.contains(&symbol_target_section_idx);
+                    let is_symbol_shared_scratch = self
+                        .shared_scratch_buffers
+                        .contains(&symbol_target_section_idx);
                     if is_symbol_shared_scratch {
                         // Scratch sharing is enabled but we are not triggered
                         // from updateScratchSharedBuffers, so the scratch
@@ -2418,7 +2667,10 @@ impl VpuxLoader {
                         .map(|b| b.get_buffer().vpu_addr())
                         .unwrap_or(0);
                     if sym_value == 0 {
-                        return Err(err(ErrorKind::Reloc, "Relocation target section has no valid address"));
+                        return Err(err(
+                            ErrorKind::Reloc,
+                            "Relocation target section has no valid address",
+                        ));
                     }
                 }
 
@@ -2434,11 +2686,13 @@ impl VpuxLoader {
                         || self.runtime_sym_tabs.is_empty()
                         || self.symbol_section_types.len() != self.runtime_sym_tabs.len()
                     {
-                        return Err(err(ErrorKind::Runtime, "Invalid runtime symbols configuration"));
+                        return Err(err(
+                            ErrorKind::Runtime,
+                            "Invalid runtime symbols configuration",
+                        ));
                     }
 
-                    let section_type =
-                        self.reader.get_shdr(symbol_target_section_idx)?.sh_type;
+                    let section_type = self.reader.get_shdr(symbol_target_section_idx)?.sh_type;
 
                     let mut index = 0usize;
                     while index < self.symbol_section_types.len() {
@@ -2495,7 +2749,10 @@ impl VpuxLoader {
 
             let rel_offset = relocation.r_offset;
             if rel_offset as usize >= target_section_size {
-                return Err(err(ErrorKind::Reloc, "RelocOffset outside of the section size"));
+                return Err(err(
+                    ErrorKind::Reloc,
+                    "RelocOffset outside of the section size",
+                ));
             }
 
             let mut resolved_symbol: S;
@@ -2518,14 +2775,23 @@ impl VpuxLoader {
             let reloc_size_info = relocation_size(rel_type);
             let dma_reloc_size_info = dma_relocation_size(rel_type);
             if reloc_size_info.is_none() && dma_reloc_size_info.is_none() {
-                return Err(err(ErrorKind::Reloc, "Relocation type not detected in any relocation size maps"));
+                return Err(err(
+                    ErrorKind::Reloc,
+                    "Relocation type not detected in any relocation size maps",
+                ));
             }
             if reloc_size_info.is_some() && dma_reloc_size_info.is_some() {
-                return Err(err(ErrorKind::Reloc, "Relocation type detected in both standard and DMA relocation size maps"));
+                return Err(err(
+                    ErrorKind::Reloc,
+                    "Relocation type detected in both standard and DMA relocation size maps",
+                ));
             }
             let reloc_size = reloc_size_info.or(dma_reloc_size_info).unwrap();
             if rel_offset as usize + reloc_size as usize > target_section_size {
-                return Err(err(ErrorKind::Reloc, "Relocation writes overflow target section buffer"));
+                return Err(err(
+                    ErrorKind::Reloc,
+                    "Relocation writes overflow target section buffer",
+                ));
             }
 
             let addend = relocation.r_addend;
@@ -2550,12 +2816,18 @@ impl VpuxLoader {
             // vpux_loader.cpp:1453-1455
             let sym_tab_idx = reloc_sec_hdr.sh_link;
             if !((sym_tab_idx as usize) < self.reader.get_sections_num()) {
-                return Err(err(ErrorKind::Range, "sh_link exceeds the number of entries."));
+                return Err(err(
+                    ErrorKind::Range,
+                    "sh_link exceeds the number of entries.",
+                ));
             }
 
             // vpux_loader.cpp:1458
             if sym_tab_idx == VPU_RT_SYMTAB {
-                return Err(err(ErrorKind::Reloc, "JitReloc pointing to runtime symtab idx"));
+                return Err(err(
+                    ErrorKind::Reloc,
+                    "JitReloc pointing to runtime symtab idx",
+                ));
             }
 
             let sym_tab_section_hdr = self.reader.get_shdr(sym_tab_idx as usize)?;
@@ -2597,16 +2869,18 @@ impl VpuxLoader {
 
             if sym_tab_section_hdr.sh_type == crate::elf::SHT_SYMTAB {
                 // resolveRuntimeSymbol (vpux_loader.cpp:1497-1504).
-                let resolve_runtime_symbol =
-                    |symbol: &mut Sym64, sym_idx: u32, io_buffers: &[DeviceBuffer]| -> Result<(), LoaderError> {
-                        // Index 0 is reserved as STN_UNDEF; valid indices are
-                        // 1-based since symIdx-1 indexes ioBuffers.
-                        if sym_idx == 0 || sym_idx as usize > io_buffers.len() {
-                            return Err(err(ErrorKind::Reloc, "Invalid symbol index for ioBuffers"));
-                        }
-                        symbol.st_value = io_buffers[sym_idx as usize - 1].vpu_addr();
-                        Ok(())
-                    };
+                let resolve_runtime_symbol = |symbol: &mut Sym64,
+                                              sym_idx: u32,
+                                              io_buffers: &[DeviceBuffer]|
+                 -> Result<(), LoaderError> {
+                    // Index 0 is reserved as STN_UNDEF; valid indices are
+                    // 1-based since symIdx-1 indexes ioBuffers.
+                    if sym_idx == 0 || sym_idx as usize > io_buffers.len() {
+                        return Err(err(ErrorKind::Reloc, "Invalid symbol index for ioBuffers"));
+                    }
+                    symbol.st_value = io_buffers[sym_idx as usize - 1].vpu_addr();
+                    Ok(())
+                };
 
                 // applyRelocation (vpux_loader.cpp:1506-1514).
                 let apply_relocation = |rel_type: u32,
@@ -2644,13 +2918,15 @@ impl VpuxLoader {
                     let io_buffer_user_strides = io_buffers[buffer_idx].get_user_stride();
                     if let Some(strides) = io_buffer_user_strides {
                         let user_strides_size = size_of::<DeviceBufferStrides>();
-                        if user_strides_size > size_of::<[u32; DMA_SYMBOL_MAX_TENSOR_DIMENSIONS]>() {
+                        if user_strides_size > size_of::<[u32; DMA_SYMBOL_MAX_TENSOR_DIMENSIONS]>()
+                        {
                             return Err(err(
                                 ErrorKind::Reloc,
                                 "Mismatch between symbol DMA strides and user strides",
                             ));
                         }
-                        if user_strides_size > size_of::<[u32; DMA_SYMBOL_MAX_TENSOR_DIMENSIONS]>() {
+                        if user_strides_size > size_of::<[u32; DMA_SYMBOL_MAX_TENSOR_DIMENSIONS]>()
+                        {
                             return Err(err(
                                 ErrorKind::Reloc,
                                 "Mismatch between symbol strides and user strides",
@@ -2701,11 +2977,7 @@ impl VpuxLoader {
     }
 
     /// registerUserIO (vpux_loader.cpp:1561-1576).
-    fn register_user_io(
-        user_io: &mut Vec<DeviceBuffer>,
-        symbols: &[Sym64],
-        symbol_count: usize,
-    ) {
+    fn register_user_io(user_io: &mut Vec<DeviceBuffer>, symbols: &[Sym64], symbol_count: usize) {
         if symbol_count <= 1 {
             // Have a USER_IO symbols section with no symbols (warn only).
             return;
@@ -2716,7 +2988,8 @@ impl VpuxLoader {
         // Symbol sections always start with an UNDEFINED symbol by standard.
         for symbol_ctr in 1..symbol_count {
             let sym = &symbols[symbol_ctr];
-            user_io[symbol_ctr - 1] = DeviceBuffer::new(std::ptr::null_mut(), 0, sym.st_size as usize);
+            user_io[symbol_ctr - 1] =
+                DeviceBuffer::new(std::ptr::null_mut(), 0, sym.st_size as usize);
         }
     }
 
@@ -2781,7 +3054,10 @@ impl VpuxLoader {
     /// getSectionsOfType (vpux_loader.cpp:1623-1637).
     pub fn get_sections_of_type(&self, sec_type: u32) -> Result<Vec<ManagedBuffer>, LoaderError> {
         if !has_memory_footprint(sec_type) {
-            return Err(err(ErrorKind::Runtime, "Can't access data of NOBITS-like section"));
+            return Err(err(
+                ErrorKind::Runtime,
+                "Can't access data of NOBITS-like section",
+            ));
         }
 
         let mut ret_vector = Vec::new();
@@ -2789,7 +3065,8 @@ impl VpuxLoader {
         if let Some(section_indexes) = self.section_map.get(&sec_type) {
             for &section_index in section_indexes {
                 if let Some(section_buffer) =
-                    self.reader.get_data_buffer(&*self.buffer_manager, section_index, false)?
+                    self.reader
+                        .get_data_buffer(&*self.buffer_manager, section_index, false)?
                 {
                     ret_vector.push(section_buffer);
                 }
@@ -2868,7 +3145,9 @@ impl VpuxLoader {
                 .unwrap_or(0);
             if new_buffer.vpu_addr() != old_vpu {
                 changed = true;
-                let info = self.infer_buffer_container.get_buffer_info_from_index_mut(idx)?;
+                let info = self
+                    .infer_buffer_container
+                    .get_buffer_info_from_index_mut(idx)?;
                 if let Some(b) = info.buffer.as_mut() {
                     b.reset_buffer(*new_buffer);
                 }
@@ -3088,7 +3367,10 @@ mod kani_proofs {
         vpu_16_bit_sum_relocation(buf.as_mut_ptr(), &sym, addend).unwrap();
 
         let wrote = u16::from_le_bytes(buf[..2].try_into().unwrap());
-        assert_eq!(wrote, v0.wrapping_add((sym.st_value.wrapping_add(addend as u64)) as u16));
+        assert_eq!(
+            wrote,
+            v0.wrapping_add((sym.st_value.wrapping_add(addend as u64)) as u16)
+        );
     }
 
     /// VPU_32_SUM (vpux_loader.cpp:165-173).
@@ -3103,7 +3385,10 @@ mod kani_proofs {
         vpu_32_bit_sum_relocation(buf.as_mut_ptr(), &sym, addend).unwrap();
 
         let wrote = u32::from_le_bytes(buf[..4].try_into().unwrap());
-        assert_eq!(wrote, v0.wrapping_add(sym.st_value.wrapping_add(addend as u64) as u32));
+        assert_eq!(
+            wrote,
+            v0.wrapping_add(sym.st_value.wrapping_add(addend as u64) as u32)
+        );
     }
 
     /// R_VPU_LO_21 (vpux_loader.cpp:229-238): only the low-21-bit field of
@@ -3180,8 +3465,8 @@ mod kani_proofs {
 
         let bare = addr & ADDRESS_MASK;
         let masks: [u16; 16] = [
-            0x0000, 0x0001, 0x0002, 0x0003, 0x0012, 0x0011, 0x0010, 0x0030, 0x0211, 0x0210,
-            0x0310, 0x0320, 0x3210, 0x3210, 0x3210, 0x3210,
+            0x0000, 0x0001, 0x0002, 0x0003, 0x0012, 0x0011, 0x0010, 0x0030, 0x0211, 0x0210, 0x0310,
+            0x0320, 0x3210, 0x3210, 0x3210, 0x3210,
         ];
         let m = masks[broadcast as usize] as u32;
         let base_mask = (m & 0xf) << 20;
@@ -3204,7 +3489,8 @@ mod kani_proofs {
         let sym = any_sym();
         let addend: i64 = kani::any();
 
-        vpu_16_bit_lsb_21_rshift_5_lshift_custom_relocation(buf.as_mut_ptr(), &sym, addend).unwrap();
+        vpu_16_bit_lsb_21_rshift_5_lshift_custom_relocation(buf.as_mut_ptr(), &sym, addend)
+            .unwrap();
 
         let wrote = u32::from_le_bytes(buf[..4].try_into().unwrap());
         let src = (sym.st_value.wrapping_add(addend as u64) as u32 & 0x001F_FFFF) >> 5;
@@ -3219,7 +3505,9 @@ mod kani_proofs {
 mod tests {
     use super::*;
     use crate::elf::writer::Writer;
-    use crate::elf::{Rela64, SHT_PROGBITS, SHT_RELA, SHT_SYMTAB, Sym64, VPU_SHF_USERINPUT, VPU_STT_ENTRY};
+    use crate::elf::{
+        Rela64, Sym64, SHT_PROGBITS, SHT_RELA, SHT_SYMTAB, VPU_SHF_USERINPUT, VPU_STT_ENTRY,
+    };
     use std::mem::{offset_of, size_of};
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::sync::Mutex;
@@ -3255,10 +3543,16 @@ mod tests {
     fn to_dpu_multicast_base_masks() {
         // vpux_loader.cpp:43-70: broadcast bits [22:21] select the multicast
         // mask; base pointer keeps everything outside 0x00C0'0000.
-        assert_eq!(to_dpu_multicast_base(0x1234_5678 & !0x00C0_0000).unwrap(), 0x1234_5678 & !0x00C0_0000);
+        assert_eq!(
+            to_dpu_multicast_base(0x1234_5678 & !0x00C0_0000).unwrap(),
+            0x1234_5678 & !0x00C0_0000
+        );
         let broadcast = (0x1234_5678 & !0x00C0_0000) | (2u32 << 20);
         // broadcast_mask 2 -> multicast_mask 0x0002 -> base_mask (2 & 0xf) << 20
-        assert_eq!(to_dpu_multicast_base(broadcast).unwrap(), (0x1234_5678 & !0x00C0_0000) | (2 << 20));
+        assert_eq!(
+            to_dpu_multicast_base(broadcast).unwrap(),
+            (0x1234_5678 & !0x00C0_0000) | (2 << 20)
+        );
     }
 
     #[test]
@@ -3321,12 +3615,7 @@ mod tests {
         sym.dma_shapes = [16, 2, 1, 1, 1, 1];
         sym.dma_strides = [1, 32, 0, 0, 0, 0]; // dim 1 non-compact
         sym.dma_size = 1;
-        dma_task_input_relocation(
-            &mut desc as *mut DmaDescriptor as *mut u8,
-            &sym,
-            0,
-        )
-        .unwrap();
+        dma_task_input_relocation(&mut desc as *mut DmaDescriptor as *mut u8, &sym, 0).unwrap();
         // reduceDmaDims: contiguous 16 collapses into width, dim 1 keeps
         // shape 2 / stride 32 (relocations.cpp:40-49).
         assert_eq!(desc.width.src, 16);
@@ -3387,7 +3676,9 @@ mod tests {
         let mut writer = Writer::new();
 
         let text = writer.add_binary_data_section::<u8>("text", SHT_PROGBITS);
-        writer.section_mut(text).set_flags(crate::elf::SHF_ALLOC | crate::elf::SHF_WRITE);
+        writer
+            .section_mut(text)
+            .set_flags(crate::elf::SHF_ALLOC | crate::elf::SHF_WRITE);
         writer.section_mut(text).set_addr_align(64);
         writer.section_mut(text).set_size(64);
 
@@ -3403,7 +3694,9 @@ mod tests {
         writer.relocation_set_special_symbol_table(rela, symtab as u32);
         let entry = writer.add_relocation_entry(rela);
         writer.relocation_mut(rela, entry).set_offset(0);
-        writer.relocation_mut(rela, entry).set_type(crate::elf::R_VPU_64);
+        writer
+            .relocation_mut(rela, entry)
+            .set_type(crate::elf::R_VPU_64);
         writer.relocation_mut(rela, entry).set_addend(0x100);
         writer.relocation_mut(rela, entry).set_symbol(sym);
 
@@ -3411,7 +3704,10 @@ mod tests {
         let mut blob = vec![0u8; writer.get_total_size()];
         writer.generate_elf(&mut blob).unwrap();
         writer.set_sections_start_addr(blob.as_mut_ptr());
-        writer.section_mut(text).append_data_bytes(&vec![0u8; 64]).unwrap();
+        writer
+            .section_mut(text)
+            .append_data_bytes(&vec![0u8; 64])
+            .unwrap();
 
         if let Some(flags) = rela_flags_override {
             // byte surgery for the negative test: the writer always masks
@@ -3451,7 +3747,9 @@ mod tests {
         let mut writer = Writer::new();
 
         let text = writer.add_binary_data_section::<u8>("text", SHT_PROGBITS);
-        writer.section_mut(text).set_flags(crate::elf::SHF_ALLOC | crate::elf::SHF_WRITE);
+        writer
+            .section_mut(text)
+            .set_flags(crate::elf::SHF_ALLOC | crate::elf::SHF_WRITE);
         writer.section_mut(text).set_addr_align(64);
         writer.section_mut(text).set_size(64);
 
@@ -3464,12 +3762,16 @@ mod tests {
         writer.symbol_section_set_info(iosym, 2);
 
         let rela = writer.add_relocation_section("jitrela");
-        writer.section_mut(rela).set_flags(crate::elf::VPU_SHF_JIT | VPU_SHF_USERINPUT | crate::elf::SHF_INFO_LINK);
+        writer
+            .section_mut(rela)
+            .set_flags(crate::elf::VPU_SHF_JIT | VPU_SHF_USERINPUT | crate::elf::SHF_INFO_LINK);
         writer.relocation_set_section_to_patch(rela, text);
         writer.relocation_set_special_symbol_table(rela, iosym as u32);
         let entry = writer.add_relocation_entry(rela);
         writer.relocation_mut(rela, entry).set_offset(8);
-        writer.relocation_mut(rela, entry).set_type(crate::elf::R_VPU_64);
+        writer
+            .relocation_mut(rela, entry)
+            .set_type(crate::elf::R_VPU_64);
         writer.relocation_mut(rela, entry).set_addend(0);
         writer.relocation_mut(rela, entry).set_symbol(sym);
 
@@ -3477,7 +3779,10 @@ mod tests {
         let mut blob = vec![0u8; writer.get_total_size()];
         writer.generate_elf(&mut blob).unwrap();
         writer.set_sections_start_addr(blob.as_mut_ptr());
-        writer.section_mut(text).append_data_bytes(&vec![0u8; 64]).unwrap();
+        writer
+            .section_mut(text)
+            .append_data_bytes(&vec![0u8; 64])
+            .unwrap();
 
         let bm = FakeBufferManager::new();
         let mut loader = VpuxLoader::from_blob(blob, Arc::new(bm)).unwrap();
@@ -3496,9 +3801,7 @@ mod tests {
             .unwrap();
 
         let entry = loader.get_entry().unwrap();
-        let patched = unsafe {
-            (entry.cpu_addr().add(8) as *const u64).read_unaligned()
-        };
+        let patched = unsafe { (entry.cpu_addr().add(8) as *const u64).read_unaligned() };
         assert_eq!(patched, 0x5000_0000);
     }
 
@@ -3514,7 +3817,10 @@ mod tests {
         let mut blob = vec![0u8; writer.get_total_size()];
         writer.generate_elf(&mut blob).unwrap();
         writer.set_sections_start_addr(blob.as_mut_ptr());
-        writer.section_mut(bad).append_data_bytes(&vec![0u8; 8]).unwrap();
+        writer
+            .section_mut(bad)
+            .append_data_bytes(&vec![0u8; 8])
+            .unwrap();
 
         let bm = FakeBufferManager::new();
         let mut loader = VpuxLoader::from_blob(blob, Arc::new(bm)).unwrap();

@@ -29,9 +29,12 @@ impl VpuCommandBuffer {
             return;
         }
 
-        log_m!(LOGM_VPU_CMD, "Print command buffer: {}", self.command_buffer_to_json(description));
+        log_m!(
+            LOGM_VPU_CMD,
+            "Print command buffer: {}",
+            self.command_buffer_to_json(description)
+        );
     }
-
 
     /// command_buffer_trace.cpp:109-329 commandBufferToJson.
     pub fn command_buffer_to_json(&self, description: &str) -> String {
@@ -47,13 +50,22 @@ impl VpuCommandBuffer {
         let _ = writeln!(
             oss,
             "  \"header_vpu_address\": \"0x{:x}\",",
-            self.buffer.get_vpu_addr_of(cmd_header as *const VpuCmdBufferHeader as *const c_void)
+            self.buffer
+                .get_vpu_addr_of(cmd_header as *const VpuCmdBufferHeader as *const c_void)
         );
         let _ = writeln!(oss, "  \"header_handle\": {},", self.buffer.get_handle());
-        let _ = writeln!(oss, "  \"cmd_buffer_size\": {},", cmd_header.cmd_buffer_size);
+        let _ = writeln!(
+            oss,
+            "  \"cmd_buffer_size\": {},",
+            cmd_header.cmd_buffer_size
+        );
         // command_buffer_trace.cpp:123-124 — (api_version >> 16) << "."
         // << (api_version & 0xFFFF).
-        let api_version_str = format!("{}.{}", cmd_header.api_version >> 16, cmd_header.api_version & 0xFFFF);
+        let api_version_str = format!(
+            "{}.{}",
+            cmd_header.api_version >> 16,
+            cmd_header.api_version & 0xFFFF
+        );
         let _ = writeln!(oss, "  \"api_version\": \"{api_version_str}\",");
         let _ = writeln!(oss, "  \"cmd_offset\": {},", cmd_header.cmd_offset);
         let _ = writeln!(
@@ -123,7 +135,8 @@ impl VpuCommandBuffer {
             }
 
             if cmd_header.cmd_buffer_size < std::mem::size_of::<VpuCmdHeader>() as u32
-                || cmd_offset > cmd_header.cmd_buffer_size - std::mem::size_of::<VpuCmdHeader>() as u32
+                || cmd_offset
+                    > cmd_header.cmd_buffer_size - std::mem::size_of::<VpuCmdHeader>() as u32
             {
                 let _ = writeln!(
                     oss,
@@ -160,16 +173,26 @@ impl VpuCommandBuffer {
             match cmd.type_ {
                 VPU_CMD_TIMESTAMP => {
                     if cmd.size < std::mem::size_of::<VpuCmdTimestamp>() as u16 {
-                        let _ = write!(oss, ", \"error\": \"command too short for VPU_CMD_TIMESTAMP\"}}\n    }}");
+                        let _ = write!(
+                            oss,
+                            ", \"error\": \"command too short for VPU_CMD_TIMESTAMP\"}}\n    }}"
+                        );
                         early_continue = true;
                     } else {
                         let c = unsafe { &*(cmd as *const VpuCmdHeader as *const VpuCmdTimestamp) };
-                        let _ = write!(oss, ",\n        \"timestamp_address\": \"0x{:x}\"\n      }}", c.timestamp_address);
+                        let _ = write!(
+                            oss,
+                            ",\n        \"timestamp_address\": \"0x{:x}\"\n      }}",
+                            c.timestamp_address
+                        );
                     }
                 }
                 VPU_CMD_FENCE_WAIT | VPU_CMD_FENCE_SIGNAL => {
                     if cmd.size < std::mem::size_of::<VpuCmdFence>() as u16 {
-                        let _ = write!(oss, ", \"error\": \"command too short for VPU_CMD_FENCE\"}}\n    }}");
+                        let _ = write!(
+                            oss,
+                            ", \"error\": \"command too short for VPU_CMD_FENCE\"}}\n    }}"
+                        );
                         early_continue = true;
                     } else {
                         let c = unsafe { &*(cmd as *const VpuCmdHeader as *const VpuCmdFence) };
@@ -185,10 +208,14 @@ impl VpuCommandBuffer {
                 }
                 VPU_CMD_METRIC_QUERY_BEGIN | VPU_CMD_METRIC_QUERY_END => {
                     if cmd.size < std::mem::size_of::<VpuCmdMetricQuery>() as u16 {
-                        let _ = write!(oss, ", \"error\": \"command too short for VPU_CMD_METRIC_QUERY\"}}\n    }}");
+                        let _ = write!(
+                            oss,
+                            ", \"error\": \"command too short for VPU_CMD_METRIC_QUERY\"}}\n    }}"
+                        );
                         early_continue = true;
                     } else {
-                        let c = unsafe { &*(cmd as *const VpuCmdHeader as *const VpuCmdMetricQuery) };
+                        let c =
+                            unsafe { &*(cmd as *const VpuCmdHeader as *const VpuCmdMetricQuery) };
                         let _ = write!(
                             oss,
                             ",\n        \"metric_group_type\": {},\n        \"metric_data_address\": \"0x{:x}\"\n      }}",
@@ -198,10 +225,14 @@ impl VpuCommandBuffer {
                 }
                 VPU_CMD_COPY => {
                     if cmd.size < std::mem::size_of::<VpuCmdCopyBuffer>() as u16 {
-                        let _ = write!(oss, ", \"error\": \"command too short for VPU_CMD_COPY\"}}\n    }}");
+                        let _ = write!(
+                            oss,
+                            ", \"error\": \"command too short for VPU_CMD_COPY\"}}\n    }}"
+                        );
                         early_continue = true;
                     } else {
-                        let c = unsafe { &*(cmd as *const VpuCmdHeader as *const VpuCmdCopyBuffer) };
+                        let c =
+                            unsafe { &*(cmd as *const VpuCmdHeader as *const VpuCmdCopyBuffer) };
                         let _ = write!(
                             oss,
                             ",\n        \"desc_start_offset\": \"0x{:x}\",\n        \"desc_count\": {}\n      }}",
@@ -214,7 +245,9 @@ impl VpuCommandBuffer {
                         let _ = write!(oss, ", \"error\": \"command too short for VPU_CMD_INFERENCE_EXECUTE\"}}\n    }}");
                         early_continue = true;
                     } else {
-                        let c = unsafe { &*(cmd as *const VpuCmdHeader as *const VpuCmdInferenceExecute) };
+                        let c = unsafe {
+                            &*(cmd as *const VpuCmdHeader as *const VpuCmdInferenceExecute)
+                        };
                         let _ = write!(
                             oss,
                             ",\n        \"inference_id\": {},\n        \"host_mapped_inference_address\": \"0x{:x}\",\n        \"host_mapped_inference_size\": \"0x{:x}\"\n      }}",
@@ -226,10 +259,14 @@ impl VpuCommandBuffer {
                 }
                 VPU_CMD_MEMORY_FILL => {
                     if cmd.size < std::mem::size_of::<VpuCmdMemoryFill>() as u16 {
-                        let _ = write!(oss, ", \"error\": \"command too short for VPU_CMD_MEMORY_FILL\"}}\n    }}");
+                        let _ = write!(
+                            oss,
+                            ", \"error\": \"command too short for VPU_CMD_MEMORY_FILL\"}}\n    }}"
+                        );
                         early_continue = true;
                     } else {
-                        let c = unsafe { &*(cmd as *const VpuCmdHeader as *const VpuCmdMemoryFill) };
+                        let c =
+                            unsafe { &*(cmd as *const VpuCmdHeader as *const VpuCmdMemoryFill) };
                         let _ = write!(
                             oss,
                             ",\n        \"fill_pattern\": \"0x{:x}\",\n        \"start_address\": \"0x{:x}\"\n      }}",
@@ -272,8 +309,15 @@ impl VpuCommandBuffer {
                 let _ = write!(oss, "]");
             }
             if commands[cmd_it].get_command_type() == VPU_CMD_INFERENCE_EXECUTE {
-                if let Some(inference_execute) = commands[cmd_it].as_any().downcast_ref::<VpuInferenceExecute>() {
-                    let _ = write!(oss, ",\n      \"blob_name\": \"{}\"", json_escape(inference_execute.get_blob_name()));
+                if let Some(inference_execute) = commands[cmd_it]
+                    .as_any()
+                    .downcast_ref::<VpuInferenceExecute>()
+                {
+                    let _ = write!(
+                        oss,
+                        ",\n      \"blob_name\": \"{}\"",
+                        json_escape(inference_execute.get_blob_name())
+                    );
                     let _ = write!(oss, ",\n      \"user_arg_handles\": [");
                     let user_arg_handles = inference_execute.get_user_arg_handles();
                     let mut first_handle = true;
@@ -367,12 +411,11 @@ fn json_escape(s: &str) -> String {
     out
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vpu::command::command_buffer::OFF_COMMAND_LIST;
     use crate::vpu::command::command::Command;
+    use crate::vpu::command::command_buffer::OFF_COMMAND_LIST;
     use crate::vpu::command::copy_command::VpuCopyCommand;
     use crate::vpu::command::event_command::VpuEventCommand;
     use crate::vpu::command::test_util::TestContext;
@@ -383,12 +426,18 @@ mod tests {
     fn cmd_type_str() {
         assert_eq!(get_cmd_type_str(VPU_CMD_COPY), "VPU_CMD_COPY");
         assert_eq!(get_cmd_type_str(VPU_CMD_FENCE_WAIT), "VPU_CMD_FENCE_WAIT");
-        assert_eq!(get_cmd_type_str(VPU_CMD_FENCE_SIGNAL), "VPU_CMD_FENCE_SIGNAL");
+        assert_eq!(
+            get_cmd_type_str(VPU_CMD_FENCE_SIGNAL),
+            "VPU_CMD_FENCE_SIGNAL"
+        );
         assert_eq!(get_cmd_type_str(VPU_CMD_NOP), "VPU_CMD_NOP");
         assert_eq!(get_cmd_type_str(VPU_CMD_BARRIER), "VPU_CMD_BARRIER");
         assert_eq!(get_cmd_type_str(VPU_CMD_TIMESTAMP), "VPU_CMD_TIMESTAMP");
         assert_eq!(get_cmd_type_str(VPU_CMD_MEMORY_FILL), "VPU_CMD_MEMORY_FILL");
-        assert_eq!(get_cmd_type_str(VPU_CMD_INFERENCE_EXECUTE), "VPU_CMD_INFERENCE_EXECUTE");
+        assert_eq!(
+            get_cmd_type_str(VPU_CMD_INFERENCE_EXECUTE),
+            "VPU_CMD_INFERENCE_EXECUTE"
+        );
         assert_eq!(get_cmd_type_str(0xbeef), "UNKNOWN");
     }
 
@@ -401,16 +450,25 @@ mod tests {
         assert_eq!(get_buffer_type_str(T::CACHED_SHAVE), "SHAVE_MAP");
         assert_eq!(get_buffer_type_str(T::CACHED_DMA), "DMA_MAP");
         assert_eq!(get_buffer_type_str(T::CACHED_DMA_UNMAPPABLE), "DMA");
-        assert_eq!(get_buffer_type_str(T::CACHED_DMA_UNMAPPABLE_READ_ONLY), "DMA_RO");
+        assert_eq!(
+            get_buffer_type_str(T::CACHED_DMA_UNMAPPABLE_READ_ONLY),
+            "DMA_RO"
+        );
         assert_eq!(get_buffer_type_str(T::UNCACHED_FW), "UC");
         assert_eq!(get_buffer_type_str(T::UNCACHED_SHAVE), "SHAVE_UC");
         assert_eq!(get_buffer_type_str(T::UNCACHED_DMA), "DMA_UC");
         assert_eq!(get_buffer_type_str(T::WRITE_COMBINE_FW), "WC_MAP");
         assert_eq!(get_buffer_type_str(T::WRITE_COMBINE_FW_UNMAPPABLE), "WC");
         assert_eq!(get_buffer_type_str(T::WRITE_COMBINE_SHAVE), "SHAVE_WC_MAP");
-        assert_eq!(get_buffer_type_str(T::WRITE_COMBINE_SHAVE_UNMAPPABLE), "SHAVE_WC");
+        assert_eq!(
+            get_buffer_type_str(T::WRITE_COMBINE_SHAVE_UNMAPPABLE),
+            "SHAVE_WC"
+        );
         assert_eq!(get_buffer_type_str(T::WRITE_COMBINE_DMA), "DMA_WC_MAP");
-        assert_eq!(get_buffer_type_str(T::WRITE_COMBINE_DMA_UNMAPPABLE), "DMA_WC");
+        assert_eq!(
+            get_buffer_type_str(T::WRITE_COMBINE_DMA_UNMAPPABLE),
+            "DMA_WC"
+        );
         assert_eq!(get_buffer_type_str(T::IMPORTED_MEMORY), "IMPORTED");
     }
 
@@ -447,9 +505,13 @@ mod tests {
         )
         .unwrap();
         let heap = crate::vpu::command::test_util::make_bo(128);
-        let signal = VpuEventCommand::create_signal(heap.get_base_pointer() as *mut u64, heap.clone()).unwrap();
+        let signal =
+            VpuEventCommand::create_signal(heap.get_base_pointer() as *mut u64, heap.clone())
+                .unwrap();
         let cmds: Vec<Arc<dyn Command>> = vec![copy, signal];
-        let cb = VpuCommandBuffer::allocate_command_buffer(&(ctx as Arc<dyn VpuDeviceContext>), &cmds).unwrap();
+        let cb =
+            VpuCommandBuffer::allocate_command_buffer(&(ctx as Arc<dyn VpuDeviceContext>), &cmds)
+                .unwrap();
 
         // The fake OS interface is shared across the test binary, so BO
         // addresses depend on execution order — pin the format against the
@@ -462,16 +524,28 @@ mod tests {
         // cpp:119 — header_vpu_address = getVPUAddr(cmdHeader) = bo + 128.
         assert_eq!(
             lines[3],
-            format!("  \"header_vpu_address\": \"0x{:x}\",", bo.get_vpu_addr() + 128)
+            format!(
+                "  \"header_vpu_address\": \"0x{:x}\",",
+                bo.get_vpu_addr() + 128
+            )
         );
-        assert_eq!(lines[4], format!("  \"header_handle\": {},", bo.get_handle()));
+        assert_eq!(
+            lines[4],
+            format!("  \"header_handle\": {},", bo.get_handle())
+        );
         // cmdSize = copy(24)+signal(24)+nop(24) = 72; cmd_offset = 224-128 = 96.
         assert_eq!(lines[5], "  \"cmd_buffer_size\": 168,");
         // cpp:123-124 — "major.minor" split of api_version (4.17).
         assert_eq!(lines[6], "  \"api_version\": \"4.17\",");
         assert_eq!(lines[7], "  \"cmd_offset\": 96,");
         // cpp:126-127 — context_save_area_address = bo vpu addr + 0.
-        assert_eq!(lines[8], format!("  \"context_save_area_address\": \"0x{:x}\",", bo.get_vpu_addr()));
+        assert_eq!(
+            lines[8],
+            format!(
+                "  \"context_save_area_address\": \"0x{:x}\",",
+                bo.get_vpu_addr()
+            )
+        );
         // cpp:129-137 — no preemption buffer -> null.
         assert_eq!(lines[9], "  \"preemption_buffer\": null,");
         // cpp:139-155 — empty scratch list stays on one line.
@@ -481,10 +555,16 @@ mod tests {
         // descriptor sits at bo + 320 (align64(224+72)).
         assert_eq!(lines[12], "    {");
         assert_eq!(lines[13], "      \"index\": 0,");
-        assert_eq!(lines[14], "      \"cmd\": {\"type\": \"VPU_CMD_COPY\", \"size\": 24,");
+        assert_eq!(
+            lines[14],
+            "      \"cmd\": {\"type\": \"VPU_CMD_COPY\", \"size\": 24,"
+        );
         assert_eq!(
             lines[15],
-            format!("        \"desc_start_offset\": \"0x{:x}\",", bo.get_vpu_addr() + 320)
+            format!(
+                "        \"desc_start_offset\": \"0x{:x}\",",
+                bo.get_vpu_addr() + 320
+            )
         );
         assert_eq!(lines[16], "        \"desc_count\": 1");
         assert_eq!(lines[17], "      },");
@@ -492,18 +572,29 @@ mod tests {
         assert_eq!(lines[18], "      \"buffer_objects\": [");
         assert_eq!(
             lines[19],
-            format!("        {{\"handle\": {}, \"vpu_address\": \"0x{:x}\", \"size\": 64}},", src.get_handle(), src.get_vpu_addr())
+            format!(
+                "        {{\"handle\": {}, \"vpu_address\": \"0x{:x}\", \"size\": 64}},",
+                src.get_handle(),
+                src.get_vpu_addr()
+            )
         );
         assert_eq!(
             lines[20],
-            format!("        {{\"handle\": {}, \"vpu_address\": \"0x{:x}\", \"size\": 64}}", dst.get_handle(), dst.get_vpu_addr())
+            format!(
+                "        {{\"handle\": {}, \"vpu_address\": \"0x{:x}\", \"size\": 64}}",
+                dst.get_handle(),
+                dst.get_vpu_addr()
+            )
         );
         assert_eq!(lines[21], "      ]");
         assert_eq!(lines[22], "    },");
         // command 1: the FENCE_SIGNAL (cpp:213-223 payload: offset + value).
         assert_eq!(lines[23], "    {");
         assert_eq!(lines[24], "      \"index\": 1,");
-        assert_eq!(lines[25], "      \"cmd\": {\"type\": \"VPU_CMD_FENCE_SIGNAL\", \"size\": 24,");
+        assert_eq!(
+            lines[25],
+            "      \"cmd\": {\"type\": \"VPU_CMD_FENCE_SIGNAL\", \"size\": 24,"
+        );
         assert_eq!(
             lines[26],
             format!("        \"offset\": \"0x{:x}\",", heap.get_vpu_addr())
@@ -513,7 +604,11 @@ mod tests {
         assert_eq!(lines[29], "      \"buffer_objects\": [");
         assert_eq!(
             lines[30],
-            format!("        {{\"handle\": {}, \"vpu_address\": \"0x{:x}\", \"size\": 128}}", heap.get_handle(), heap.get_vpu_addr())
+            format!(
+                "        {{\"handle\": {}, \"vpu_address\": \"0x{:x}\", \"size\": 128}}",
+                heap.get_handle(),
+                heap.get_vpu_addr()
+            )
         );
         assert_eq!(lines[31], "      ]");
         assert_eq!(lines[32], "    },");
@@ -521,7 +616,10 @@ mod tests {
         // the cmd object closes right after size).
         assert_eq!(lines[33], "    {");
         assert_eq!(lines[34], "      \"index\": 2,");
-        assert_eq!(lines[35], "      \"cmd\": {\"type\": \"VPU_CMD_NOP\", \"size\": 24},");
+        assert_eq!(
+            lines[35],
+            "      \"cmd\": {\"type\": \"VPU_CMD_NOP\", \"size\": 24},"
+        );
         assert_eq!(lines[36], "      \"buffer_objects\": []");
         assert_eq!(lines[37], "    }");
         // cpp:327 — the trailer.
@@ -549,9 +647,12 @@ mod tests {
         )
         .unwrap();
         let heap = crate::vpu::command::test_util::make_bo(128);
-        let signal = VpuEventCommand::create_signal(heap.get_base_pointer() as *mut u64, heap).unwrap();
+        let signal =
+            VpuEventCommand::create_signal(heap.get_base_pointer() as *mut u64, heap).unwrap();
         let cmds: Vec<Arc<dyn Command>> = vec![copy, signal];
-        let cb = VpuCommandBuffer::allocate_command_buffer(&(ctx as Arc<dyn VpuDeviceContext>), &cmds).unwrap();
+        let cb =
+            VpuCommandBuffer::allocate_command_buffer(&(ctx as Arc<dyn VpuDeviceContext>), &cmds)
+                .unwrap();
 
         // Pretend the command stream is longer than the deque: bump
         // cmd_buffer_size so the walker runs past commands.end().
@@ -559,7 +660,8 @@ mod tests {
             (*cb.header_ptr()).cmd_buffer_size += 24;
         }
         let json = cb.command_buffer_to_json("err");
-        assert!(json.contains("\"error\": \"Command index exceeds the number of commands in the list\""));
+        assert!(json
+            .contains("\"error\": \"Command index exceeds the number of commands in the list\""));
 
         // And an invalid command size at the stream head.
         unsafe {

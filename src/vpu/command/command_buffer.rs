@@ -25,7 +25,7 @@ use crate::uapi::*;
 use crate::vpu::buffer_object::{BoType, VpuBufferObject};
 use crate::vpu::command::command::Command;
 use crate::vpu::command::event_command::{
-    KmdEventDataType, STATE_DEVICE_SIGNAL, STATE_HOST_RESET, VpuEventCommand,
+    KmdEventDataType, VpuEventCommand, STATE_DEVICE_SIGNAL, STATE_HOST_RESET,
 };
 use crate::vpu::command::inference_execute::VpuInferenceExecute;
 use crate::vpu::command::nop_command::VpuNopCommand;
@@ -80,7 +80,8 @@ impl BufferHandles {
 
     /// command_buffer.hpp:76-85 insertResidentSet.
     pub fn insert_resident_set(&mut self, resident_set: &HashSet<u32>) {
-        self.handles.resize(self.use_count.len() + resident_set.len(), 0);
+        self.handles
+            .resize(self.use_count.len() + resident_set.len(), 0);
         let mut it = self.use_count.len();
         for &handle in resident_set {
             if self.use_count.contains_key(&handle) {
@@ -116,7 +117,11 @@ impl BufferHandles {
             return -1;
         }
         let end = self.use_count.len().min(self.handles.len());
-        self.handles[..end].iter().position(|&h| h == handle).map(|p| p as i64).unwrap_or(-1)
+        self.handles[..end]
+            .iter()
+            .position(|&h| h == handle)
+            .map(|p| p as i64)
+            .unwrap_or(-1)
     }
 
     /// command_buffer.hpp:105-108 data/size (snapshot; the caller owns the
@@ -198,7 +203,8 @@ impl VpuCommandBuffer {
 
         let cmd_offset = OFF_COMMAND_LIST;
         let desc_offset = get_fw_data_cache_align(cmd_offset + cmd_size);
-        let cmd_buffer_size = desc_offset + descriptor_size + ctx.get_extra_dma_descriptor_size() as usize;
+        let cmd_buffer_size =
+            desc_offset + descriptor_size + ctx.get_extra_dma_descriptor_size() as usize;
 
         let buffer = ctx.create_untracked_buffer_object(cmd_buffer_size, BoType::CACHED_FW);
         let buffer = match buffer {
@@ -257,7 +263,11 @@ impl VpuCommandBuffer {
         // Init memory - required for backward/forward compatibility with
         // the firmware (command_buffer.cpp:126-127).
         unsafe {
-            std::ptr::write_bytes(self.buffer.get_base_pointer(), 0, self.buffer.get_alloc_size());
+            std::ptr::write_bytes(
+                self.buffer.get_base_pointer(),
+                0,
+                self.buffer.get_alloc_size(),
+            );
         }
 
         let mut bb = VpuCmdBufferHeader::default();
@@ -272,7 +282,10 @@ impl VpuCommandBuffer {
         bb.context_save_area_address = self.buffer.get_vpu_addr() + OFF_CONTEXT_SAVE_AREA as u64;
         bb.api_version = VPU_JSM_JOB_CMD_API_VER_MAJOR << 16 | VPU_JSM_JOB_CMD_API_VER_MINOR;
         let bytes = unsafe {
-            std::slice::from_raw_parts(&bb as *const VpuCmdBufferHeader as *const u8, std::mem::size_of::<VpuCmdBufferHeader>())
+            std::slice::from_raw_parts(
+                &bb as *const VpuCmdBufferHeader as *const u8,
+                std::mem::size_of::<VpuCmdBufferHeader>(),
+            )
         };
         self.buffer.copy_to_buffer(bytes, OFF_HEADER)
     }
@@ -283,7 +296,12 @@ impl VpuCommandBuffer {
     }
 
     /// command_buffer.cpp:145-194 addCommand.
-    fn add_command(&self, cmd: &dyn Command, cmd_offset: &mut usize, desc_offset: &mut usize) -> bool {
+    fn add_command(
+        &self,
+        cmd: &dyn Command,
+        cmd_offset: &mut usize,
+        desc_offset: &mut usize,
+    ) -> bool {
         log_m!(
             LOGM_VPU_CMD,
             "Attempting append a command {:#x} (size: {}) to command buffer",
@@ -317,7 +335,11 @@ impl VpuCommandBuffer {
             return false;
         }
 
-        log_m!(LOGM_VPU_CMD, "Command appended to command buffer: cmdOffset: {}", cmd_offset);
+        log_m!(
+            LOGM_VPU_CMD,
+            "Command appended to command buffer: cmdOffset: {}",
+            cmd_offset
+        );
 
         *cmd_offset += cmd.get_commit_size();
 
@@ -336,7 +358,11 @@ impl VpuCommandBuffer {
 
     /// command_buffer.cpp:196-263 addWaitAtHead — patches the in-sync area
     /// (wait + reset/nop at internalSync, cmd_offset moved back).
-    pub fn add_wait_at_head(&self, wait_bo: Option<Arc<VpuBufferObject>>, reset_fence: bool) -> bool {
+    pub fn add_wait_at_head(
+        &self,
+        wait_bo: Option<Arc<VpuBufferObject>>,
+        reset_fence: bool,
+    ) -> bool {
         let cmd_header = self.header_ptr();
 
         let cmd_offset_default = (OFF_COMMAND_LIST - OFF_HEADER) as u32;
@@ -354,7 +380,11 @@ impl VpuCommandBuffer {
                 log_e!("Failed to find previously added wait command in the command buffer");
                 return false;
             }
-            if self.commands.borrow()[0].get_associate_buffer_objects().len() != 1 {
+            if self.commands.borrow()[0]
+                .get_associate_buffer_objects()
+                .len()
+                != 1
+            {
                 log_e!("Wait command has unexpected number of associated buffer objects");
                 return false;
             }
@@ -435,8 +465,7 @@ impl VpuCommandBuffer {
             return false;
         }
 
-        let mut cmd_offset = OFF_HEADER
-            + unsafe { (*self.header_ptr()).cmd_buffer_size } as usize
+        let mut cmd_offset = OFF_HEADER + unsafe { (*self.header_ptr()).cmd_buffer_size } as usize
             - std::mem::size_of::<VpuCmdFence>();
         let mut desc_offset = 0usize;
 
@@ -506,7 +535,9 @@ impl VpuCommandBuffer {
         self.inference_scratch_buffers.borrow_mut().clear();
 
         if let Some(preemption) = self.preemption_buffer.borrow_mut().take() {
-            self.buffer_handles.borrow_mut().erase(preemption.get_handle());
+            self.buffer_handles
+                .borrow_mut()
+                .erase(preemption.get_handle());
         }
         true
     }
@@ -522,7 +553,10 @@ impl VpuCommandBuffer {
             pad: 0,
         };
 
-        let ret = self.ctx.get_driver_api().wait(&mut args as *mut DrmIvpuBoWait as *mut c_void);
+        let ret = self
+            .ctx
+            .get_driver_api()
+            .wait(&mut args as *mut DrmIvpuBoWait as *mut c_void);
         // command_buffer.cpp:345 — ret, the (possibly stale) errno and the
         // command buffer pointer (omitted by Stage 2, restored Stage 6).
         // errno() mirrors the C++ reading of the thread-local errno after
@@ -556,7 +590,8 @@ impl VpuCommandBuffer {
             return;
         }
 
-        let fence_ptr = unsafe { self.buffer.get_base_pointer().add(OFF_FENCE_VALUE) } as *const u64;
+        let fence_ptr =
+            unsafe { self.buffer.get_base_pointer().add(OFF_FENCE_VALUE) } as *const u64;
         unsafe {
             if !fence_ptr.is_null() && fence_ptr.read_volatile() != STATE_DEVICE_SIGNAL {
                 // Use UMONITOR/UMWAIT to do efficient busy wait
@@ -724,7 +759,10 @@ impl VpuCommandBuffer {
 }
 
 fn monotonically_ns() -> i64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as i64).unwrap_or(0)
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as i64)
+        .unwrap_or(0)
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -836,11 +874,14 @@ mod tests {
         )
         .unwrap();
         let heap = crate::vpu::command::test_util::make_bo(128);
-        let signal = VpuEventCommand::create_signal(heap.get_base_pointer() as *mut u64, heap).unwrap();
+        let signal =
+            VpuEventCommand::create_signal(heap.get_base_pointer() as *mut u64, heap).unwrap();
         assert!(signal.is_synchronize_command());
 
         let cmds: Vec<Arc<dyn Command>> = vec![copy, signal];
-        let cb = VpuCommandBuffer::allocate_command_buffer(&(ctx as Arc<dyn VpuDeviceContext>), &cmds).unwrap();
+        let cb =
+            VpuCommandBuffer::allocate_command_buffer(&(ctx as Arc<dyn VpuDeviceContext>), &cmds)
+                .unwrap();
 
         let bo = cb.get_buffer();
         let base = bo.get_base_pointer();
@@ -848,11 +889,16 @@ mod tests {
         assert_eq!(hdr.cmd_offset, 96);
         // cmdSize = copy(24) + signal(24) + trailing nop(24) = 72
         assert_eq!(hdr.cmd_buffer_size, 96 + 72);
-        assert_eq!(hdr.api_version, (VPU_JSM_JOB_CMD_API_VER_MAJOR << 16) | VPU_JSM_JOB_CMD_API_VER_MINOR);
+        assert_eq!(
+            hdr.api_version,
+            (VPU_JSM_JOB_CMD_API_VER_MAJOR << 16) | VPU_JSM_JOB_CMD_API_VER_MINOR
+        );
         assert_eq!(hdr.context_save_area_address, bo.get_vpu_addr());
 
         // zeros through 128 (initHeader memsets the whole BO).
-        assert!(unsafe { std::slice::from_raw_parts(base, 128) }.iter().all(|&b| b == 0));
+        assert!(unsafe { std::slice::from_raw_parts(base, 128) }
+            .iter()
+            .all(|&b| b == 0));
 
         // commands from 224: copy, signal, trailing fence-sized NOP.
         let copy_hdr = unsafe { &*(base.add(224) as *const VpuCmdHeader) };
@@ -864,7 +910,11 @@ mod tests {
         assert_eq!(nop_hdr.size, 24);
 
         // copy descriptor at 320 (align64(296)) with patched vpu address.
-        let desc_off = u64::from_ne_bytes(unsafe { std::slice::from_raw_parts(base.add(224 + 8), 8) }.try_into().unwrap());
+        let desc_off = u64::from_ne_bytes(
+            unsafe { std::slice::from_raw_parts(base.add(224 + 8), 8) }
+                .try_into()
+                .unwrap(),
+        );
         assert_eq!(desc_off, bo.get_vpu_addr() + 320);
 
         // buffer handles: the command buffer BO itself + src + dst + heap.

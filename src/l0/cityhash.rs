@@ -98,13 +98,21 @@ fn hash_len_17_to_32(s: &[u8]) -> u64 {
         rotate(a.wrapping_add(b), 43)
             .wrapping_add(rotate(c, 30))
             .wrapping_add(d),
-        a.wrapping_add(rotate(b.wrapping_add(K2), 18)).wrapping_add(c),
+        a.wrapping_add(rotate(b.wrapping_add(K2), 18))
+            .wrapping_add(c),
         mul,
     )
 }
 
 // city.cc:336-345 WeakHashLen32WithSeeds (6-arg form).
-fn weak_hash_len_32_with_seeds_6(w: u64, x: u64, y: u64, z: u64, mut a: u64, mut b: u64) -> (u64, u64) {
+fn weak_hash_len_32_with_seeds_6(
+    w: u64,
+    x: u64,
+    y: u64,
+    z: u64,
+    mut a: u64,
+    mut b: u64,
+) -> (u64, u64) {
     a = a.wrapping_add(w);
     b = rotate(b.wrapping_add(a).wrapping_add(z), 21);
     let c = a;
@@ -138,16 +146,35 @@ fn hash_len_33_to_64(s: &[u8]) -> u64 {
     let f = fetch64(s, 24).wrapping_mul(9);
     let g = fetch64(s, len - 8);
     let h = fetch64(s, len - 16).wrapping_mul(mul);
-    let u = rotate(a.wrapping_add(g), 43)
-        .wrapping_add((rotate(b, 30).wrapping_add(c)).wrapping_mul(9));
+    let u =
+        rotate(a.wrapping_add(g), 43).wrapping_add((rotate(b, 30).wrapping_add(c)).wrapping_mul(9));
     let v = (a.wrapping_add(g) ^ d).wrapping_add(f).wrapping_add(1);
-    let w = u.wrapping_add(v).wrapping_mul(mul).swap_bytes().wrapping_add(h);
+    let w = u
+        .wrapping_add(v)
+        .wrapping_mul(mul)
+        .swap_bytes()
+        .wrapping_add(h);
     let x = rotate(e.wrapping_add(f), 42).wrapping_add(c);
-    let y = v.wrapping_add(w).wrapping_mul(mul).swap_bytes().wrapping_add(g).wrapping_mul(mul);
-    let z = e.wrapping_add(f).wrapping_add(c);
-    a = x.wrapping_add(z).wrapping_mul(mul).wrapping_add(y).swap_bytes().wrapping_add(b);
-    b = shift_mix(z.wrapping_add(a).wrapping_mul(mul).wrapping_add(d).wrapping_add(h))
+    let y = v
+        .wrapping_add(w)
+        .wrapping_mul(mul)
+        .swap_bytes()
+        .wrapping_add(g)
         .wrapping_mul(mul);
+    let z = e.wrapping_add(f).wrapping_add(c);
+    a = x
+        .wrapping_add(z)
+        .wrapping_mul(mul)
+        .wrapping_add(y)
+        .swap_bytes()
+        .wrapping_add(b);
+    b = shift_mix(
+        z.wrapping_add(a)
+            .wrapping_mul(mul)
+            .wrapping_add(d)
+            .wrapping_add(h),
+    )
+    .wrapping_mul(mul);
     b.wrapping_add(x)
 }
 
@@ -168,7 +195,10 @@ pub fn city_hash64(s: &[u8]) -> u64 {
     // loop we keep 56 bytes of state: v, w, x, y, and z.
     let mut x = fetch64(s, len - 40);
     let mut y = fetch64(s, len - 16).wrapping_add(fetch64(s, len - 56));
-    let mut z = hash_len16(fetch64(s, len - 48).wrapping_add(len as u64), fetch64(s, len - 24));
+    let mut z = hash_len16(
+        fetch64(s, len - 48).wrapping_add(len as u64),
+        fetch64(s, len - 24),
+    );
     let mut v = weak_hash_len_32_with_seeds(&s[len - 64..], len as u64, z);
     let mut w = weak_hash_len_32_with_seeds(&s[len - 32..], y.wrapping_add(K1), x);
     x = x.wrapping_mul(K1).wrapping_add(fetch64(s, 0));
@@ -184,11 +214,7 @@ pub fn city_hash64(s: &[u8]) -> u64 {
             37,
         )
         .wrapping_mul(K1);
-        y = rotate(
-            y.wrapping_add(v.1).wrapping_add(fetch64(s, off + 48)),
-            42,
-        )
-        .wrapping_mul(K1);
+        y = rotate(y.wrapping_add(v.1).wrapping_add(fetch64(s, off + 48)), 42).wrapping_mul(K1);
         x ^= w.1;
         y = y.wrapping_add(v.0).wrapping_add(fetch64(s, off + 40));
         z = rotate(z.wrapping_add(w.0), 33).wrapping_mul(K1);
@@ -242,7 +268,11 @@ fn crc32_u64_step(crc: u64, v: u64) -> u64 {
 fn crc32c_byte(c: u32, b: u8) -> u32 {
     let mut c = c ^ b as u32;
     for _ in 0..8 {
-        c = if c & 1 != 0 { (c >> 1) ^ 0x82F6_3B78 } else { c >> 1 };
+        c = if c & 1 != 0 {
+            (c >> 1) ^ 0x82F6_3B78
+        } else {
+            c >> 1
+        };
     }
     c
 }
@@ -356,7 +386,9 @@ fn city_hash_crc256_long(s: &[u8], len_in: usize, seed: u32, result: &mut [u64; 
         .wrapping_mul(K0)
         .wrapping_add(b);
     result[1] = result[1].wrapping_add(a).wrapping_add(result[0]);
-    a = shift_mix(a.wrapping_mul(K0)).wrapping_mul(K0).wrapping_add(c);
+    a = shift_mix(a.wrapping_mul(K0))
+        .wrapping_mul(K0)
+        .wrapping_add(c);
     result[2] = a.wrapping_add(result[1]);
     a = shift_mix(a.wrapping_add(e).wrapping_mul(K0)).wrapping_mul(K0);
     result[3] = a.wrapping_add(result[2]);
@@ -418,7 +450,10 @@ mod tests {
             city_hash64(b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!"),
             0x55a0_92d5_8b9f_f433
         );
-        assert_eq!(city_hash64_with_seed(b"hello world", 12345), 0x3539_4c5c_c640_fe1b);
+        assert_eq!(
+            city_hash64_with_seed(b"hello world", 12345),
+            0x3539_4c5c_c640_fe1b
+        );
         let long: Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8).collect();
         assert_eq!(city_hash64(&long), 0xc7b1_1baa_b7f2_974a);
     }

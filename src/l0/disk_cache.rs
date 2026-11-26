@@ -41,16 +41,14 @@ pub const EXPECTED_VERSION: u32 = 1;
 impl Footer {
     /// disk_cache.hpp:40-42 isValid.
     fn is_valid(&self) -> bool {
-        self.magic == EXPECTED_MAGIC && self.version == EXPECTED_VERSION && self.size == std::mem::size_of::<Footer>() as u32
+        self.magic == EXPECTED_MAGIC
+            && self.version == EXPECTED_VERSION
+            && self.size == std::mem::size_of::<Footer>() as u32
     }
 }
 
 /// disk_cache.cpp:50-71 computeFooterDigest.
-fn compute_footer_digest(
-    footer: &Footer,
-    blob: &[u8],
-    compat: &[u8],
-) -> [u8; DIGEST_LENGTH] {
+fn compute_footer_digest(footer: &Footer, blob: &[u8], compat: &[u8]) -> [u8; DIGEST_LENGTH] {
     let mut hash = HashCity::new();
     if !compat.is_empty() {
         hash.update_configuration_hash(compat);
@@ -149,7 +147,12 @@ impl DiskCache {
             };
         }
 
-        log_m!(LOGM_CACHE, "Cache is initialized, path: {}, max size: {}", cache_path.display(), max_size);
+        log_m!(
+            LOGM_CACHE,
+            "Cache is initialized, path: {}, max size: {}",
+            cache_path.display(),
+            max_size
+        );
         DiskCache {
             os_infc,
             cache_path,
@@ -158,7 +161,8 @@ impl DiskCache {
     }
 
     pub fn set_max_size(&self, size: usize) {
-        self.max_size.store(size, std::sync::atomic::Ordering::SeqCst);
+        self.max_size
+            .store(size, std::sync::atomic::Ordering::SeqCst);
     }
     pub fn get_max_size(&self) -> usize {
         self.max_size.load(std::sync::atomic::Ordering::SeqCst)
@@ -181,7 +185,11 @@ impl DiskCache {
     }
 
     /// disk_cache.cpp:161-207 computeKey.
-    pub fn compute_key(&self, desc: &ze_graph_desc_2_t, vcl_prop: Option<&vcl_compiler_properties_t>) -> String {
+    pub fn compute_key(
+        &self,
+        desc: &ze_graph_desc_2_t,
+        vcl_prop: Option<&vcl_compiler_properties_t>,
+    ) -> String {
         if self.cache_path.as_os_str().is_empty() {
             return String::new();
         }
@@ -219,7 +227,8 @@ impl DiskCache {
             if !desc.pNext.is_null() {
                 let stype = *(desc.pNext as *const u32);
                 if stype == ZE_STRUCTURE_TYPE_GRAPH_INPUT_HASH {
-                    let input_hash = &*(desc.pNext as *const crate::l0::graph::ze_graph_input_hash_t);
+                    let input_hash =
+                        &*(desc.pNext as *const crate::l0::graph::ze_graph_input_hash_t);
                     return hash.final_(&input_hash.hash.to_le_bytes());
                 }
             }
@@ -270,7 +279,10 @@ impl DiskCache {
         // blobEndOffset must leave at least one blob byte and must not exceed
         // the payload.
         if footer.blob_end_offset == 0 || footer.blob_end_offset > payload_size as u64 {
-            crate::log_w!("Cache missed using {} key: Invalid blob end offset, removing it", key);
+            crate::log_w!(
+                "Cache missed using {} key: Invalid blob end offset, removing it",
+                key
+            );
             self.os_infc.osi_file_remove(&data_path);
             return None;
         }
@@ -285,7 +297,10 @@ impl DiskCache {
         };
 
         if !verify_footer(&footer, &blob_bytes, &compat_bytes) {
-            crate::log_w!("Cache missed using {} key: Invalid footer or checksum, removing it", key);
+            crate::log_w!(
+                "Cache missed using {} key: Invalid footer or checksum, removing it",
+                key
+            );
             self.os_infc.osi_file_remove(&data_path);
             return None;
         }
@@ -375,7 +390,10 @@ impl DiskCache {
 
         let footer = make_footer(blob.size() as u64, blob.bytes(), compat.as_bytes());
         if !file.write(unsafe {
-            std::slice::from_raw_parts(&footer as *const Footer as *const u8, std::mem::size_of::<Footer>())
+            std::slice::from_raw_parts(
+                &footer as *const Footer as *const u8,
+                std::mem::size_of::<Footer>(),
+            )
         }) {
             self.os_infc.osi_file_remove(&dst_path);
             return blob;

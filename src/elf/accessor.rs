@@ -16,7 +16,9 @@
 
 use crate::elf::types::*;
 use crate::elf::utils::{has_npu_access, is_power_of_two};
-use crate::vpux_loader::{err, BufferManager, BufferSpecs, DeviceBuffer, ErrorKind, LoaderError, ManagedBuffer};
+use crate::vpux_loader::{
+    err, BufferManager, BufferSpecs, DeviceBuffer, ErrorKind, LoaderError, ManagedBuffer,
+};
 
 // --- accessor.hpp:27-43 -----------------------------------------------------------
 
@@ -85,7 +87,10 @@ impl DdrAlwaysEmplace {
 // --- accessor.hpp:83-131 (buffer factories) -----------------------------------------
 
 /// BufferFactoryBase (accessor.hpp:83-92).
-pub fn get_emplaced_buffer(addr: *mut u8, specs: BufferSpecs) -> Result<ManagedBuffer, LoaderError> {
+pub fn get_emplaced_buffer(
+    addr: *mut u8,
+    specs: BufferSpecs,
+) -> Result<ManagedBuffer, LoaderError> {
     if addr.is_null() {
         return Err(err(ErrorKind::Runtime, "nullptr buffer"));
     }
@@ -186,7 +191,9 @@ pub struct DdrAlwaysEmplaceAccessManager {
 
 impl DdrAlwaysEmplaceAccessManager {
     pub fn new(blob: Vec<u8>) -> Self {
-        DdrAlwaysEmplaceAccessManager { blob: blob.into_boxed_slice() }
+        DdrAlwaysEmplaceAccessManager {
+            blob: blob.into_boxed_slice(),
+        }
     }
 }
 
@@ -231,10 +238,20 @@ pub struct FsAccessManager {
 impl FsAccessManager {
     /// accessor.hpp:204-211.
     pub fn new(elf_file_name: &str) -> Result<FsAccessManager, LoaderError> {
-        let file = std::fs::File::open(elf_file_name)
-            .map_err(|_| err(ErrorKind::Access, format!("unable to access binary file {}", elf_file_name)))?;
-        let size = file.metadata().map_err(|_| err(ErrorKind::Access, "unable to stat binary file"))?.len() as usize;
-        Ok(FsAccessManager { file: std::sync::Mutex::new(file), size })
+        let file = std::fs::File::open(elf_file_name).map_err(|_| {
+            err(
+                ErrorKind::Access,
+                format!("unable to access binary file {}", elf_file_name),
+            )
+        })?;
+        let size = file
+            .metadata()
+            .map_err(|_| err(ErrorKind::Access, "unable to stat binary file"))?
+            .len() as usize;
+        Ok(FsAccessManager {
+            file: std::sync::Mutex::new(file),
+            size,
+        })
     }
 }
 
@@ -304,7 +321,9 @@ pub struct DdrNeverEmplaceAccessManager {
 
 impl DdrNeverEmplaceAccessManager {
     pub fn new(blob: Vec<u8>) -> Self {
-        DdrNeverEmplaceAccessManager { blob: blob.into_boxed_slice() }
+        DdrNeverEmplaceAccessManager {
+            blob: blob.into_boxed_slice(),
+        }
     }
 }
 

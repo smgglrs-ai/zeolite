@@ -28,8 +28,10 @@ pub struct BoType(pub u32);
 
 impl BoType {
     pub const CACHED_FW: BoType = BoType(DRM_IVPU_BO_CACHED | DRM_IVPU_BO_MAPPABLE);
-    pub const CACHED_SHAVE: BoType = BoType(DRM_IVPU_BO_CACHED | DRM_IVPU_BO_MAPPABLE | DRM_IVPU_BO_HIGH_MEM);
-    pub const CACHED_DMA: BoType = BoType(DRM_IVPU_BO_CACHED | DRM_IVPU_BO_MAPPABLE | DRM_IVPU_BO_DMA_MEM);
+    pub const CACHED_SHAVE: BoType =
+        BoType(DRM_IVPU_BO_CACHED | DRM_IVPU_BO_MAPPABLE | DRM_IVPU_BO_HIGH_MEM);
+    pub const CACHED_DMA: BoType =
+        BoType(DRM_IVPU_BO_CACHED | DRM_IVPU_BO_MAPPABLE | DRM_IVPU_BO_DMA_MEM);
     pub const CACHED_DMA_UNMAPPABLE: BoType = BoType(DRM_IVPU_BO_CACHED | DRM_IVPU_BO_DMA_MEM);
     pub const CACHED_DMA_UNMAPPABLE_READ_ONLY: BoType =
         BoType(DRM_IVPU_BO_CACHED | DRM_IVPU_BO_DMA_MEM | DRM_IVPU_BO_READ_ONLY);
@@ -38,9 +40,12 @@ impl BoType {
     pub const UNCACHED_DMA: BoType = BoType(DRM_IVPU_BO_UNCACHED | DRM_IVPU_BO_DMA_MEM);
     pub const WRITE_COMBINE_FW: BoType = BoType(DRM_IVPU_BO_WC | DRM_IVPU_BO_MAPPABLE);
     pub const WRITE_COMBINE_FW_UNMAPPABLE: BoType = BoType(DRM_IVPU_BO_WC);
-    pub const WRITE_COMBINE_SHAVE: BoType = BoType(DRM_IVPU_BO_WC | DRM_IVPU_BO_MAPPABLE | DRM_IVPU_BO_HIGH_MEM);
-    pub const WRITE_COMBINE_SHAVE_UNMAPPABLE: BoType = BoType(DRM_IVPU_BO_WC | DRM_IVPU_BO_HIGH_MEM);
-    pub const WRITE_COMBINE_DMA: BoType = BoType(DRM_IVPU_BO_WC | DRM_IVPU_BO_MAPPABLE | DRM_IVPU_BO_DMA_MEM);
+    pub const WRITE_COMBINE_SHAVE: BoType =
+        BoType(DRM_IVPU_BO_WC | DRM_IVPU_BO_MAPPABLE | DRM_IVPU_BO_HIGH_MEM);
+    pub const WRITE_COMBINE_SHAVE_UNMAPPABLE: BoType =
+        BoType(DRM_IVPU_BO_WC | DRM_IVPU_BO_HIGH_MEM);
+    pub const WRITE_COMBINE_DMA: BoType =
+        BoType(DRM_IVPU_BO_WC | DRM_IVPU_BO_MAPPABLE | DRM_IVPU_BO_DMA_MEM);
     pub const WRITE_COMBINE_DMA_UNMAPPABLE: BoType = BoType(DRM_IVPU_BO_WC | DRM_IVPU_BO_DMA_MEM);
     pub const IMPORTED_MEMORY: BoType = BoType(0);
 
@@ -119,7 +124,8 @@ impl VpuBufferObject {
         // (isExternalMemory: location & externalMemMask, cpp:66-68).
         if (location.bits() & EXTERNAL_MEM_MASK) == 0 {
             crate::vpu::trace::perfetto::NPU_MEMORY_BUFFER_COUNTER.add(1);
-            crate::vpu::trace::perfetto::NPU_MEMORY_ALLOCATED_BYTE_COUNTER.add(aligned_size as usize);
+            crate::vpu::trace::perfetto::NPU_MEMORY_ALLOCATED_BYTE_COUNTER
+                .add(aligned_size as usize);
         }
         VpuBufferObject {
             drv_api,
@@ -202,7 +208,9 @@ impl VpuBufferObject {
         let mut vpu_addr: u64 = 0;
         let mut flags: u32 = 0;
 
-        if drv_api.get_ext_buffer_info(handle, &mut flags, &mut vpu_addr, &mut size, &mut offset) != 0 {
+        if drv_api.get_ext_buffer_info(handle, &mut flags, &mut vpu_addr, &mut size, &mut offset)
+            != 0
+        {
             log_e!("Failed to get info about buffer");
             return None;
         }
@@ -247,7 +255,10 @@ impl VpuBufferObject {
 
         let err = drv_api.create_buffer_from_user_ptr(&mut args);
         if err != 0 {
-            log_e!("Failed to create buffer from user pointer, system error code = {}", err);
+            log_e!(
+                "Failed to create buffer from user pointer, system error code = {}",
+                err
+            );
             return None;
         }
 
@@ -408,7 +419,9 @@ impl VpuBufferObject {
             return false;
         }
 
-        let err = self.drv_api.export_buffer(self.handle, libc::O_RDWR as u32, fd);
+        let err = self
+            .drv_api
+            .export_buffer(self.handle, libc::O_RDWR as u32, fd);
         if err != 0 {
             log_e!("Buffer export failed, system error code = {}", err);
             return false;
@@ -445,7 +458,10 @@ impl Drop for VpuBufferObject {
     fn drop(&mut self) {
         if self.get_location() != Location::UserPtr
             && !self.base_ptr.is_null()
-            && self.drv_api.unmap(self.base_ptr as *mut c_void, self.alloc_size) != 0
+            && self
+                .drv_api
+                .unmap(self.base_ptr as *mut c_void, self.alloc_size)
+                != 0
         {
             log_e!("Failed to unmap handle {}", self.handle);
         }
@@ -453,7 +469,8 @@ impl Drop for VpuBufferObject {
         // vpu_buffer_object.cpp:56-58 — untrack before closing the handle.
         if !self.is_external_memory() {
             crate::vpu::trace::perfetto::NPU_MEMORY_BUFFER_COUNTER.sub(1);
-            crate::vpu::trace::perfetto::NPU_MEMORY_ALLOCATED_BYTE_COUNTER.sub(self.aligned_size as usize);
+            crate::vpu::trace::perfetto::NPU_MEMORY_ALLOCATED_BYTE_COUNTER
+                .sub(self.aligned_size as usize);
 
             if self.drv_api.close_buffer(self.handle) != 0 {
                 log_e!("Failed to close handle {}", self.handle);
@@ -481,7 +498,10 @@ mod tests {
         assert_eq!(BoType::WRITE_COMBINE_FW.bits(), 0x2_0000 | 0x2);
         assert_eq!(BoType::WRITE_COMBINE_FW_UNMAPPABLE.bits(), 0x2_0000);
         assert_eq!(BoType::WRITE_COMBINE_SHAVE.bits(), 0x2_0000 | 0x2 | 0x1);
-        assert_eq!(BoType::WRITE_COMBINE_SHAVE_UNMAPPABLE.bits(), 0x2_0000 | 0x1);
+        assert_eq!(
+            BoType::WRITE_COMBINE_SHAVE_UNMAPPABLE.bits(),
+            0x2_0000 | 0x1
+        );
         assert_eq!(BoType::WRITE_COMBINE_DMA.bits(), 0x2_0000 | 0x2 | 0x4);
         assert_eq!(BoType::WRITE_COMBINE_DMA_UNMAPPABLE.bits(), 0x2_0000 | 0x4);
         assert_eq!(BoType::IMPORTED_MEMORY.bits(), 0);
@@ -534,10 +554,19 @@ mod tests {
             id: 0,
         };
         assert_eq!(bo.get_vpu_addr(), 0x1000);
-        assert_eq!(bo.get_vpu_addr_of(backing.as_ptr() as *const c_void), 0x1000);
-        assert_eq!(bo.get_vpu_addr_of(unsafe { backing.as_ptr().add(8) } as *const c_void), 0x1008);
+        assert_eq!(
+            bo.get_vpu_addr_of(backing.as_ptr() as *const c_void),
+            0x1000
+        );
+        assert_eq!(
+            bo.get_vpu_addr_of(unsafe { backing.as_ptr().add(8) } as *const c_void),
+            0x1008
+        );
         // one past the end is out of range -> 0
-        assert_eq!(bo.get_vpu_addr_of(unsafe { backing.as_ptr().add(16) } as *const c_void), 0);
+        assert_eq!(
+            bo.get_vpu_addr_of(unsafe { backing.as_ptr().add(16) } as *const c_void),
+            0
+        );
         // isInRange(ptr) upper bound is exclusive (hpp:125-129)
         assert!(bo.is_in_range(backing.as_ptr() as *const c_void));
         assert!(!bo.is_in_range(unsafe { backing.as_ptr().add(16) } as *const c_void));

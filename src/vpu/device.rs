@@ -191,10 +191,7 @@ impl VpuDevice {
     ) -> Option<std::sync::Arc<crate::vpu::device_context::VpuDeviceContext>> {
         let drv_api = VpuDriverApi::open_driver_api(self.dev_path.clone(), self.os_infc.clone())?;
         Some(std::sync::Arc::new(
-            crate::vpu::device_context::VpuDeviceContext::new(
-                drv_api,
-                self.hw_info.clone(),
-            ),
+            crate::vpu::device_context::VpuDeviceContext::new(drv_api, self.hw_info.clone()),
         ))
     }
 
@@ -217,7 +214,11 @@ impl VpuDevice {
             _ => return false,
         }
 
-        log_m!(LOGM_DEVICE, "VPU device initialized successfully ({})", self.dev_path);
+        log_m!(
+            LOGM_DEVICE,
+            "VPU device initialized successfully ({})",
+            self.dev_path
+        );
         true
     }
 
@@ -256,15 +257,25 @@ impl VpuDevice {
             };
         }
         hw_info.device_revision = param!(get_device_param_u16, DRM_IVPU_PARAM_DEVICE_REVISION, 0);
-        hw_info.max_hardware_contexts = param!(get_device_param_u32, DRM_IVPU_PARAM_NUM_CONTEXTS, 0);
+        hw_info.max_hardware_contexts =
+            param!(get_device_param_u32, DRM_IVPU_PARAM_NUM_CONTEXTS, 0);
         hw_info.core_clock_rate = param!(get_device_param_u32, DRM_IVPU_PARAM_CORE_CLOCK_RATE, 0);
         hw_info.platform_type = param!(get_device_param_u32, DRM_IVPU_PARAM_PLATFORM_TYPE, 0);
-        hw_info.fw_mapped_inference_version =
-            param!(get_device_param, DRM_IVPU_PARAM_FW_API_VERSION, hw_info.fw_mapped_inference_index);
-        hw_info.fw_jsm_cmd_api_version =
-            param!(get_device_param, DRM_IVPU_PARAM_FW_API_VERSION, hw_info.fw_jsm_cmd_api_ver_index);
-        hw_info.fw_jsm_api_version =
-            param!(get_device_param, DRM_IVPU_PARAM_FW_API_VERSION, hw_info.fw_jsm_api_ver_index);
+        hw_info.fw_mapped_inference_version = param!(
+            get_device_param,
+            DRM_IVPU_PARAM_FW_API_VERSION,
+            hw_info.fw_mapped_inference_index
+        );
+        hw_info.fw_jsm_cmd_api_version = param!(
+            get_device_param,
+            DRM_IVPU_PARAM_FW_API_VERSION,
+            hw_info.fw_jsm_cmd_api_ver_index
+        );
+        hw_info.fw_jsm_api_version = param!(
+            get_device_param,
+            DRM_IVPU_PARAM_FW_API_VERSION,
+            hw_info.fw_jsm_api_ver_index
+        );
         let tile_config_param = param!(get_device_param_u32, DRM_IVPU_PARAM_TILE_CONFIG, 0);
         hw_info.tile_config = !tile_config_param & hw_info.tile_fuse_mask;
 
@@ -296,8 +307,10 @@ impl VpuDevice {
         }
 
         self.jsm_api_version = drv_api.get_fw_component_version(hw_info.fw_jsm_api_ver_index);
-        self.jsm_cmd_api_version = drv_api.get_fw_component_version(hw_info.fw_jsm_cmd_api_ver_index);
-        self.mapped_inference_version = drv_api.get_fw_component_version(hw_info.fw_mapped_inference_index);
+        self.jsm_cmd_api_version =
+            drv_api.get_fw_component_version(hw_info.fw_jsm_cmd_api_ver_index);
+        self.mapped_inference_version =
+            drv_api.get_fw_component_version(hw_info.fw_mapped_inference_index);
 
         self.hw_info = hw_info;
         true
@@ -327,10 +340,11 @@ impl VpuDevice {
             return self.groups_info.borrow();
         }
 
-        let drv_api = match VpuDriverApi::open_driver_api(self.dev_path.clone(), self.os_infc.clone()) {
-            Some(api) => api,
-            None => return self.groups_info.borrow(),
-        };
+        let drv_api =
+            match VpuDriverApi::open_driver_api(self.dev_path.clone(), self.os_infc.clone()) {
+                Some(api) => api,
+                None => return self.groups_info.borrow(),
+            };
 
         // to obtain all metric groups (vpu_device.cpp:102-106)
         let mut get_info_params: DrmIvpuMetricStreamerGetData = Default::default();
@@ -339,7 +353,9 @@ impl VpuDevice {
         get_info_params.buffer_size = 0;
 
         if drv_api.metric_streamer_get_info(&mut get_info_params) != 0 {
-            crate::log_w!("Failed to call metric_streamer_get_info ioctl. Size information not obtained.");
+            crate::log_w!(
+                "Failed to call metric_streamer_get_info ioctl. Size information not obtained."
+            );
             return self.groups_info.borrow();
         }
 
@@ -415,8 +431,9 @@ impl VpuDevice {
                     log_e!("Metric group name is out of buffer bounds");
                     return self.groups_info.borrow();
                 }
-                group_info.metric_group_name =
-                    assign_descriptor_string(&metric_groups_info[group_name_ptr..group_name_ptr + group_name_string_size]);
+                group_info.metric_group_name = assign_descriptor_string(
+                    &metric_groups_info[group_name_ptr..group_name_ptr + group_name_string_size],
+                );
             }
 
             if group_description_string_size != 0 {
@@ -425,13 +442,22 @@ impl VpuDevice {
                     return self.groups_info.borrow();
                 }
                 group_info.metric_group_description = assign_descriptor_string(
-                    &metric_groups_info[group_description_ptr..group_description_ptr + group_description_string_size],
+                    &metric_groups_info[group_description_ptr
+                        ..group_description_ptr + group_description_string_size],
                 );
             }
 
             log_m!(LOGM_METRIC, "========================================");
-            log_m!(LOGM_METRIC, "next_metric_group_info_offset: {}", group_desc.next_metric_group_info_offset());
-            log_m!(LOGM_METRIC, "next_metric_counter_info_offset: {}", first_metric_offset);
+            log_m!(
+                LOGM_METRIC,
+                "next_metric_group_info_offset: {}",
+                group_desc.next_metric_group_info_offset()
+            );
+            log_m!(
+                LOGM_METRIC,
+                "next_metric_counter_info_offset: {}",
+                first_metric_offset
+            );
             log_m!(LOGM_METRIC, "group_id: {}", group_info.group_index);
             log_m!(LOGM_METRIC, "num_counters: {}", group_info.metric_count);
             log_m!(LOGM_METRIC, "domain: {}", group_info.domain);
@@ -468,8 +494,9 @@ impl VpuDevice {
                         log_e!("Metric counter name is out of buffer bounds");
                         return self.groups_info.borrow();
                     }
-                    counter_info.metric_name =
-                        assign_descriptor_string(&metric_groups_info[name_ptr..name_ptr + name_string_size]);
+                    counter_info.metric_name = assign_descriptor_string(
+                        &metric_groups_info[name_ptr..name_ptr + name_string_size],
+                    );
                 }
 
                 if description_string_size != 0 {
@@ -478,7 +505,8 @@ impl VpuDevice {
                         return self.groups_info.borrow();
                     }
                     counter_info.metric_description = assign_descriptor_string(
-                        &metric_groups_info[description_ptr..description_ptr + description_string_size],
+                        &metric_groups_info
+                            [description_ptr..description_ptr + description_string_size],
                     );
                 }
 
@@ -487,8 +515,9 @@ impl VpuDevice {
                         log_e!("Metric counter component is out of buffer bounds");
                         return self.groups_info.borrow();
                     }
-                    counter_info.component =
-                        assign_descriptor_string(&metric_groups_info[component_ptr..component_ptr + component_string_size]);
+                    counter_info.component = assign_descriptor_string(
+                        &metric_groups_info[component_ptr..component_ptr + component_string_size],
+                    );
                 }
 
                 if units_string_size != 0 {
@@ -496,14 +525,16 @@ impl VpuDevice {
                         log_e!("Metric counter units are out of buffer bounds");
                         return self.groups_info.borrow();
                     }
-                    counter_info.units =
-                        assign_descriptor_string(&metric_groups_info[units_ptr..units_ptr + units_string_size]);
+                    counter_info.units = assign_descriptor_string(
+                        &metric_groups_info[units_ptr..units_ptr + units_string_size],
+                    );
                 }
 
                 group_info.counter_info.push(counter_info);
 
                 if i + 1 < group_info.metric_count {
-                    let next = counter_offset + counter_desc.next_metric_counter_info_offset() as usize;
+                    let next =
+                        counter_offset + counter_desc.next_metric_counter_info_offset() as usize;
                     if next + COUNTER_DESC_SIZE > buffer_end {
                         log_e!("Next counter descriptor pointer is out of buffer bounds");
                         return self.groups_info.borrow();
@@ -536,7 +567,10 @@ impl VpuDevice {
         let drv_api = VpuDriverApi::open_driver_api(self.dev_path.clone(), self.os_infc.clone());
         match drv_api {
             Some(api) if api.is_vpu_device() => {
-                if api.get_device_param(DRM_IVPU_PARAM_ENGINE_HEARTBEAT, 0).is_ok() {
+                if api
+                    .get_device_param(DRM_IVPU_PARAM_ENGINE_HEARTBEAT, 0)
+                    .is_ok()
+                {
                     log_m!(LOGM_DEVICE, "Device connected");
                     true
                 } else {
@@ -551,13 +585,14 @@ impl VpuDevice {
     /// vpu_device.cpp:385-425 getBDF — parse domain/bus/dev/func out of the
     /// /sys device link. Returns 0 on success, -1 on failure.
     pub fn get_bdf(&self, domain: &mut u32, bus: &mut u32, dev: &mut u32, func: &mut u32) -> i32 {
-        let drv_api = match VpuDriverApi::open_driver_api(self.dev_path.clone(), self.os_infc.clone()) {
-            Some(api) => api,
-            None => {
-                log_e!("Failed to open openDriverApi");
-                return -1;
-            }
-        };
+        let drv_api =
+            match VpuDriverApi::open_driver_api(self.dev_path.clone(), self.os_infc.clone()) {
+                Some(api) => api,
+                None => {
+                    log_e!("Failed to open openDriverApi");
+                    return -1;
+                }
+            };
 
         let dev_link = drv_api.get_device_link();
         if dev_link.is_empty() {
@@ -591,16 +626,20 @@ impl VpuDevice {
 
     /// vpu_device.cpp:427-447 getActiveTime — npu_busy_time_us from sysfs.
     pub fn get_active_time(&self, active_time_us: &mut u64) -> bool {
-        let drv_api = match VpuDriverApi::open_driver_api(self.dev_path.clone(), self.os_infc.clone()) {
-            Some(api) => api,
-            None => {
-                log_e!("Failed to open openDriverApi");
-                return false;
-            }
-        };
+        let drv_api =
+            match VpuDriverApi::open_driver_api(self.dev_path.clone(), self.os_infc.clone()) {
+                Some(api) => api,
+                None => {
+                    log_e!("Failed to open openDriverApi");
+                    return false;
+                }
+            };
         let dev_sys_path = drv_api.get_sys_device_absolute_path();
 
-        let active_time = self.os_infc.osi_read_file(std::path::Path::new(&(dev_sys_path + "npu_busy_time_us")), 255);
+        let active_time = self.os_infc.osi_read_file(
+            std::path::Path::new(&(dev_sys_path + "npu_busy_time_us")),
+            255,
+        );
         if active_time.is_empty() {
             return false;
         }

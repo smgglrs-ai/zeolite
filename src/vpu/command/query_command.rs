@@ -82,7 +82,11 @@ pub struct VpuQueryBeginCommand;
 
 impl VpuQueryBeginCommand {
     /// query_command.cpp:15-34 create.
-    pub fn create(group_mask: u32, data_address: *mut c_void, data_bo: Arc<VpuBufferObject>) -> Option<Arc<VpuQueryCommand>> {
+    pub fn create(
+        group_mask: u32,
+        data_address: *mut c_void,
+        data_bo: Arc<VpuBufferObject>,
+    ) -> Option<Arc<VpuQueryCommand>> {
         if data_address.is_null() {
             log_e!("Failed to initialize VPUQueryBeginCommand dataAddress or dataBo are nullptr");
             return None;
@@ -109,7 +113,11 @@ pub struct VpuQueryEndCommand;
 
 impl VpuQueryEndCommand {
     /// query_command.cpp:36-53 create.
-    pub fn create(group_mask: u32, data_address: *mut c_void, data_bo: Arc<VpuBufferObject>) -> Option<Arc<VpuQueryCommand>> {
+    pub fn create(
+        group_mask: u32,
+        data_address: *mut c_void,
+        data_bo: Arc<VpuBufferObject>,
+    ) -> Option<Arc<VpuQueryCommand>> {
         if data_address.is_null() {
             log_e!("Failed to initialize VPUQueryEndCommand dataAddress or dataBo are nullptr");
             return None;

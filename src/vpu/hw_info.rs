@@ -226,9 +226,24 @@ mod tests {
     // 50xx/60xx tile fuse masks (vpu_hw_50xx.cpp / vpu_hw_60xx.cpp).
     #[test]
     fn dispatch_50xx_60xx() {
-        assert_eq!(get_hw_info_by_device_id(PCI_DEVICE_ID_PTL_P).unwrap().tile_fuse_mask, 0x7);
-        assert_eq!(get_hw_info_by_device_id(PCI_DEVICE_ID_WCL).unwrap().tile_fuse_mask, 0x1);
-        assert_eq!(get_hw_info_by_device_id(PCI_DEVICE_ID_NVL).unwrap().tile_fuse_mask, 0xf);
+        assert_eq!(
+            get_hw_info_by_device_id(PCI_DEVICE_ID_PTL_P)
+                .unwrap()
+                .tile_fuse_mask,
+            0x7
+        );
+        assert_eq!(
+            get_hw_info_by_device_id(PCI_DEVICE_ID_WCL)
+                .unwrap()
+                .tile_fuse_mask,
+            0x1
+        );
+        assert_eq!(
+            get_hw_info_by_device_id(PCI_DEVICE_ID_NVL)
+                .unwrap()
+                .tile_fuse_mask,
+            0xf
+        );
     }
 
     // vpu_device.cpp:48-49: the KMD param is a fuse-off mask — invert it and

@@ -69,7 +69,8 @@ impl Fence {
         if self.tracked_jobs.is_empty() {
             return ZE_RESULT_SUCCESS;
         }
-        let result = unsafe { (*self.p_cmd_queue).wait_for_jobs(abs_time_point, &self.tracked_jobs) };
+        let result =
+            unsafe { (*self.p_cmd_queue).wait_for_jobs(abs_time_point, &self.tracked_jobs) };
         if result == ZE_RESULT_NOT_READY {
             return result;
         }
@@ -106,7 +107,9 @@ pub unsafe extern "C" fn ze_fence_destroy(h_fence: ze_fence_handle_t) -> ze_resu
     if h_fence.is_null() {
         return ZE_RESULT_ERROR_INVALID_NULL_HANDLE;
     }
-    from_handle::<Fence>(h_fence).expect("bad fence handle").destroy()
+    from_handle::<Fence>(h_fence)
+        .expect("bad fence handle")
+        .destroy()
 }
 
 pub unsafe extern "C" fn ze_fence_host_synchronize(

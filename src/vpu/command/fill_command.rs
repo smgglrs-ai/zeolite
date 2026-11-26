@@ -30,16 +30,28 @@ impl VpuFillCommand {
             return None;
         }
 
-        if !dst_bo.is_in_range(unsafe { (dst_ptr as *const u8).add(size as usize - 1) } as *const c_void) {
+        if !dst_bo
+            .is_in_range(unsafe { (dst_ptr as *const u8).add(size as usize - 1) } as *const c_void)
+        {
             log_e!("Requested fill size {} larger than allocated memory", size);
             return None;
         }
 
-        Some(Arc::new(VpuFillCommand::new(dst_ptr, dst_bo, size, fill_pattern)))
+        Some(Arc::new(VpuFillCommand::new(
+            dst_ptr,
+            dst_bo,
+            size,
+            fill_pattern,
+        )))
     }
 
     /// fill_command.cpp:36-52 ctor.
-    pub fn new(dst_ptr: *mut c_void, dst_bo: Arc<VpuBufferObject>, size: u64, fill_pattern: u32) -> VpuFillCommand {
+    pub fn new(
+        dst_ptr: *mut c_void,
+        dst_bo: Arc<VpuBufferObject>,
+        size: u64,
+        fill_pattern: u32,
+    ) -> VpuFillCommand {
         let mut cmd = VpuCmdMemoryFill::default();
         cmd.header.type_ = VPU_CMD_MEMORY_FILL;
         cmd.header.size = std::mem::size_of::<VpuCmdMemoryFill>() as u16;
@@ -75,7 +87,9 @@ mod tests {
         let ptr = bo.get_base_pointer() as *mut c_void;
         assert!(VpuFillCommand::create(ptr, bo.clone(), 64, 0xAA).is_some());
         assert!(VpuFillCommand::create(unsafe { ptr.add(1) }, bo.clone(), 64, 0xAA).is_none());
-        assert!(VpuFillCommand::create(bo.get_base_pointer() as *mut c_void, bo, 65, 0xAA).is_none());
+        assert!(
+            VpuFillCommand::create(bo.get_base_pointer() as *mut c_void, bo, 65, 0xAA).is_none()
+        );
     }
 
     // fill_command.cpp:42-49 — the committed command.

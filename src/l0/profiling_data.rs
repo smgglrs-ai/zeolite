@@ -123,7 +123,11 @@ impl GraphProfilingQuery {
     }
 
     /// profiling_data.cpp:164-190 getLogString.
-    pub fn get_log_string(&self, p_size: *mut u32, p_profiling_log: *mut std::ffi::c_char) -> ze_result_t {
+    pub fn get_log_string(
+        &self,
+        p_size: *mut u32,
+        p_profiling_log: *mut std::ffi::c_char,
+    ) -> ze_result_t {
         unsafe {
             if p_size.is_null() {
                 log_e!("Invalid pSize pointer");
@@ -155,7 +159,11 @@ impl GraphProfilingQuery {
                 return ZE_RESULT_SUCCESS;
             }
 
-            std::ptr::copy_nonoverlapping(log.as_ptr(), p_profiling_log as *mut u8, required_size as usize);
+            std::ptr::copy_nonoverlapping(
+                log.as_ptr(),
+                p_profiling_log as *mut u8,
+                required_size as usize,
+            );
             *p_size = required_size;
             // Clear the log after successful full retrieval.
             drop(log);
@@ -194,7 +202,11 @@ impl GraphProfilingPool {
             return Err(ZE_RESULT_ERROR_OUT_OF_DEVICE_MEMORY);
         }
         unsafe {
-            std::ptr::write_bytes(profiling_memory.get_base_pointer() as *mut u8, 0, alloc_size);
+            std::ptr::write_bytes(
+                profiling_memory.get_base_pointer() as *mut u8,
+                0,
+                alloc_size,
+            );
         }
         Ok(Box::new(GraphProfilingPool {
             ctx,
@@ -214,7 +226,11 @@ impl GraphProfilingPool {
     ) -> ze_result_t {
         let mut queries = self.queries.lock().unwrap();
         if index as usize >= queries.len() {
-            log_e!("Index {} is greater than pool size {}", index, queries.len());
+            log_e!(
+                "Index {} is greater than pool size {}",
+                index,
+                queries.len()
+            );
             return ZE_RESULT_ERROR_INVALID_ARGUMENT;
         }
         unsafe {
@@ -287,7 +303,11 @@ pub fn pool_destroy(h_profiling_pool: Handle) -> ze_result_t {
 }
 
 /// api/ext/ze_graph.cpp:906-925 zeGraphProfilingQueryCreate body.
-pub fn pool_create_query(h_profiling_pool: Handle, index: u32, ph_profiling_query: *mut Handle) -> ze_result_t {
+pub fn pool_create_query(
+    h_profiling_pool: Handle,
+    index: u32,
+    ph_profiling_query: *mut Handle,
+) -> ze_result_t {
     unsafe {
         from_handle::<GraphProfilingPool>(h_profiling_pool)
             .expect("bad profiling pool handle")
@@ -310,13 +330,22 @@ pub fn query_destroy(h_profiling_query: Handle) -> ze_result_t {
         let boxed = queries[index as usize].take();
         drop(queries);
         drop(boxed);
-        log_m!(LOGM_GRAPH, "GraphProfilingQuery destroyed - {:p}", h_profiling_query);
+        log_m!(
+            LOGM_GRAPH,
+            "GraphProfilingQuery destroyed - {:p}",
+            h_profiling_query
+        );
     }
     ZE_RESULT_SUCCESS
 }
 
 /// api/ext/ze_graph.cpp:944-964 zeGraphProfilingQueryGetData body.
-pub fn query_get_data(h_profiling_query: Handle, type_: u32, p_size: *mut u32, p_data: *mut u8) -> ze_result_t {
+pub fn query_get_data(
+    h_profiling_query: Handle,
+    type_: u32,
+    p_size: *mut u32,
+    p_data: *mut u8,
+) -> ze_result_t {
     unsafe {
         from_handle::<GraphProfilingQuery>(h_profiling_query)
             .expect("bad profiling query handle")
@@ -344,8 +373,14 @@ mod tests {
     #[test]
     fn profiling_ext_layout_pins() {
         // ze_graph_profiling_ext.h:122-128.
-        assert_eq!(std::mem::size_of::<ze_device_profiling_data_properties_t>(), 24);
-        assert_eq!(std::mem::offset_of!(ze_device_profiling_data_properties_t, extensionVersion), 16);
+        assert_eq!(
+            std::mem::size_of::<ze_device_profiling_data_properties_t>(),
+            24
+        );
+        assert_eq!(
+            std::mem::offset_of!(ze_device_profiling_data_properties_t, extensionVersion),
+            16
+        );
         // Enum pins.
         assert_eq!(ZE_GRAPH_PROFILING_LAYER_LEVEL, 0x1);
         assert_eq!(ZE_GRAPH_PROFILING_TASK_LEVEL, 0x2);

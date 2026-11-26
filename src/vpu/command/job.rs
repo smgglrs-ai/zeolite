@@ -62,14 +62,22 @@ impl VpuJob {
             return false;
         }
 
-        log_m!(LOGM_VPU_JOB, "Schedule commands, number of commands {}", self.commands.len());
+        log_m!(
+            LOGM_VPU_JOB,
+            "Schedule commands, number of commands {}",
+            self.commands.len()
+        );
 
         let mut last_event_bo: Option<Arc<VpuBufferObject>> = None;
         let mut it = 0usize;
         while it < self.commands.len() {
             let next = self.schedule_commands(it);
 
-            log_m!(LOGM_VPU_JOB, "Passing {} commands to command buffer", next - it);
+            log_m!(
+                LOGM_VPU_JOB,
+                "Passing {} commands to command buffer",
+                next - it
+            );
 
             let last = next == self.commands.len();
             if !self.create_command_buffer(it, next, &mut last_event_bo, last) {
@@ -268,7 +276,11 @@ impl VpuJob {
     /// job.hpp:73-82 getCommand.
     pub fn get_command(&self, index: usize) -> Option<&dyn Command> {
         if index >= self.commands.len() {
-            log_e!("Invalid command index {} (number of avail commands {})", index, self.commands.len());
+            log_e!(
+                "Invalid command index {} (number of avail commands {})",
+                index,
+                self.commands.len()
+            );
             return None;
         }
 
@@ -303,11 +315,11 @@ mod tests {
         let ctx = TestContext::new();
         let heap = crate::vpu::command::test_util::make_bo(128);
         let mut job = VpuJob::new(ctx);
-        job.commands = vec![VpuEventCommand::create_signal(
-            heap.get_base_pointer() as *mut u64,
-            heap.clone(),
-        )
-        .unwrap()];
+        job.commands =
+            vec![
+                VpuEventCommand::create_signal(heap.get_base_pointer() as *mut u64, heap.clone())
+                    .unwrap(),
+            ];
         (job, heap)
     }
 
@@ -323,11 +335,10 @@ mod tests {
         assert!(job.is_closed() == false);
         assert!(job.close_commands());
         assert!(job.is_closed());
-        assert!(!job.append_command(VpuEventCommand::create_wait(
-            _heap.get_base_pointer() as *mut u64,
-            _heap.clone()
-        )
-        .unwrap()));
+        assert!(!job.append_command(
+            VpuEventCommand::create_wait(_heap.get_base_pointer() as *mut u64, _heap.clone())
+                .unwrap()
+        ));
 
         // makeInOrder with nothing to wait for (job.cpp:67-96): wait at
         // head (cmd_offset -> internalSync), self signal at tail.
@@ -340,7 +351,10 @@ mod tests {
         // last command replaced NOP with FENCE_SIGNAL (job.cpp:82-85 ->
         // command_buffer.cpp:265-292).
         let commands = front.command_deque_snapshot();
-        assert_eq!(commands.last().unwrap().get_command_type(), crate::fw::VPU_CMD_FENCE_SIGNAL);
+        assert_eq!(
+            commands.last().unwrap().get_command_type(),
+            crate::fw::VPU_CMD_FENCE_SIGNAL
+        );
 
         // stripInOrder (job.cpp:98-106): rebuild, no in-order workload.
         assert!(job.strip_in_order());
@@ -356,8 +370,10 @@ mod tests {
         let heap2 = crate::vpu::command::test_util::make_bo(128);
         let mut job2 = VpuJob::new(ctx2);
         job2.commands = vec![
-            VpuEventCommand::create_wait(heap2.get_base_pointer() as *mut u64, heap2.clone()).unwrap(),
-            VpuEventCommand::create_signal(heap2.get_base_pointer() as *mut u64, heap2.clone()).unwrap(),
+            VpuEventCommand::create_wait(heap2.get_base_pointer() as *mut u64, heap2.clone())
+                .unwrap(),
+            VpuEventCommand::create_signal(heap2.get_base_pointer() as *mut u64, heap2.clone())
+                .unwrap(),
             VpuEventCommand::create_wait(heap2.get_base_pointer() as *mut u64, heap2).unwrap(),
         ];
         assert_eq!(job2.schedule_commands(0), 2); // signal at idx 1 included

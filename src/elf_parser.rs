@@ -24,15 +24,15 @@ use std::os::raw::c_void;
 use std::sync::{Arc, Mutex};
 
 use crate::elf::{ELF_MAGIC, SHF_ALLOC, SHF_EXECINSTR, VPU_SHF_PROC_DMA, VPU_SHF_PROC_SHAVE};
-use crate::vpux_hpi::{ArchKind, DeviceDescriptor, HpiConfigs, NetworkMetadata, OvNode, Version};
-use crate::vpux_loader::{
-    AccessManager, BufferManager, BufferSpecs, DeviceBuffer, LoaderError, ManagedBuffer,
-};
 use crate::vpu::buffer_object::{BoType, VpuBufferObject};
 use crate::vpu::command::inference_execute::{
     ElfParser as CommandElfParser, GraphProfilingQuery, VpuInferenceExecute,
 };
 use crate::vpu::device_context::VpuDeviceContext;
+use crate::vpux_hpi::{ArchKind, DeviceDescriptor, HpiConfigs, NetworkMetadata, OvNode, Version};
+use crate::vpux_loader::{
+    AccessManager, BufferManager, BufferSpecs, DeviceBuffer, LoaderError, ManagedBuffer,
+};
 use crate::workload::TensorRef;
 
 // ---------------------------------------------------------------------------
@@ -50,9 +50,9 @@ pub const ZE_STRUCTURE_TYPE_GRAPH_ARGUMENT_METADATA: u32 = 0x1d0000;
 // live in l0/graph.rs (the 1:1 graph-ext translation); the Stage-4 values
 // here were off by one bit and are fixed by this re-export.
 pub use crate::l0::graph::{
-    ZE_GRAPH_PROPERTIES_FLAG_COMPILED, ZE_GRAPH_PROPERTIES_FLAG_NO_STANDARD_ALLOCATION,
-    ZE_GRAPH_PROPERTIES_FLAG_PRE_COMPILED, ZE_GRAPH_PROPERTIES_FLAG_PROFILING_ENABLED,
-    ZE_GRAPH_PROPERTIES_FLAG_LOADED_FROM_CACHE,
+    ZE_GRAPH_PROPERTIES_FLAG_COMPILED, ZE_GRAPH_PROPERTIES_FLAG_LOADED_FROM_CACHE,
+    ZE_GRAPH_PROPERTIES_FLAG_NO_STANDARD_ALLOCATION, ZE_GRAPH_PROPERTIES_FLAG_PRE_COMPILED,
+    ZE_GRAPH_PROPERTIES_FLAG_PROFILING_ENABLED,
 };
 
 pub const ZE_GRAPH_FLAG_INPUT_GRAPH_PERSISTENT: u32 = 1 << 0;
@@ -308,7 +308,8 @@ impl Default for GraphArgumentProperties {
             quant_zero_point: 0,
             dims_count: 0,
             debug_friendly_name: [0; ZE_MAX_GRAPH_ARGUMENT_NAME],
-            associated_tensor_names: [[0; ZE_MAX_GRAPH_ARGUMENT_NAME]; ZE_MAX_GRAPH_TENSOR_NAMES_SIZE],
+            associated_tensor_names: [[0; ZE_MAX_GRAPH_ARGUMENT_NAME];
+                ZE_MAX_GRAPH_TENSOR_NAMES_SIZE],
             associated_tensor_names_count: 0,
             supports_dynamic_strides: false,
         }
@@ -526,7 +527,10 @@ pub trait HostParsedInference: Send + Sync {
         outputs: Vec<DeviceBuffer>,
         profiling: Vec<DeviceBuffer>,
     ) -> Result<(), ElfParserError>;
-    fn update_shared_scratch_buffers(&self, buffers: Vec<DeviceBuffer>) -> Result<(), ElfParserError>;
+    fn update_shared_scratch_buffers(
+        &self,
+        buffers: Vec<DeviceBuffer>,
+    ) -> Result<(), ElfParserError>;
     /// HostParsedInference(const HostParsedInference&) copy constructor.
     fn copy_hpi(&self) -> Result<Arc<dyn HostParsedInference>, ElfParserError>;
     /// zeolite diagnostic extension (not a C++ API): the bytes of an
@@ -756,10 +760,17 @@ impl BufferManager for DriverBufferManager {
             const ALLOC_SIZE: u64 = 1;
             let bo = self
                 .ctx
-                .create_untracked_buffer_object(ALLOC_SIZE as usize, VpuBufferObject::convert_to_unmappable(range))
+                .create_untracked_buffer_object(
+                    ALLOC_SIZE as usize,
+                    VpuBufferObject::convert_to_unmappable(range),
+                )
                 .ok_or_else(|| alloc_err("Failed to get zero-sized buffer"))?;
 
-            return Ok(DeviceBuffer::new(std::ptr::null_mut(), bo.get_vpu_addr(), buff_specs.size as usize));
+            return Ok(DeviceBuffer::new(
+                std::ptr::null_mut(),
+                bo.get_vpu_addr(),
+                buff_specs.size as usize,
+            ));
         }
 
         // If buffer is sharable, return empty DeviceBuffer. We only keep
@@ -780,7 +791,11 @@ impl BufferManager for DriverBufferManager {
             } else {
                 1
             };
-            let current = inner.shared_scratch_size.get(&buffer_type).copied().unwrap_or(0) as u64;
+            let current = inner
+                .shared_scratch_size
+                .get(&buffer_type)
+                .copied()
+                .unwrap_or(0) as u64;
             let aligned = align_up(current, align);
             let offset = aligned;
             inner
@@ -937,7 +952,11 @@ impl AccessManager for DriverAccessManager {
                 // assign NPU VA to it (:280-285).
                 let mut npu_buffer = ManagedBuffer::static_new(start as *mut u8, *specs);
                 let vpu_addr = bo_vpu_addr_at(&bo, start);
-                npu_buffer.reset_buffer(DeviceBuffer::new(start as *mut u8, vpu_addr, specs.size as usize));
+                npu_buffer.reset_buffer(DeviceBuffer::new(
+                    start as *mut u8,
+                    vpu_addr,
+                    specs.size as usize,
+                ));
 
                 self.buffer_manager.append(bo).map_err(|e| LoaderError {
                     kind: crate::vpux_loader::ErrorKind::Alloc,
@@ -953,10 +972,7 @@ impl AccessManager for DriverAccessManager {
             let buffer = ManagedBuffer::allocated_new(bm, *specs)?;
             let mut dev_buffer = buffer.get_buffer();
             let count = dev_buffer.size();
-            bm.copy(
-                &mut dev_buffer,
-                &blob.bytes()[offset..offset + count],
-            )?;
+            bm.copy(&mut dev_buffer, &blob.bytes()[offset..offset + count])?;
             return Ok(buffer);
         }
 
@@ -1055,7 +1071,9 @@ fn create_host_parsed_inference(
 }
 
 // elf_parser.cpp:431-457
-fn copy_host_parsed_inference(hpi: &Arc<dyn HostParsedInference>) -> Result<Arc<dyn HostParsedInference>, ElfParserError> {
+fn copy_host_parsed_inference(
+    hpi: &Arc<dyn HostParsedInference>,
+) -> Result<Arc<dyn HostParsedInference>, ElfParserError> {
     match hpi.copy_hpi() {
         Ok(copy) => Ok(copy),
         // catch (elf::AllocError) -> OUT_OF_HOST_MEMORY (:436-439).
@@ -1114,7 +1132,10 @@ struct HostParsedInferenceManagerInner {
 
 impl HostParsedInferenceManager {
     // elf_parser.hpp:49-53
-    pub fn new(hpi: Arc<dyn HostParsedInference>, buffer_manager: Arc<DriverBufferManager>) -> Self {
+    pub fn new(
+        hpi: Arc<dyn HostParsedInference>,
+        buffer_manager: Arc<DriverBufferManager>,
+    ) -> Self {
         HostParsedInferenceManager {
             inner: Mutex::new(HostParsedInferenceManagerInner {
                 hpis: vec![hpi],
@@ -1231,8 +1252,14 @@ const STRIDES_TO_LAYOUT: [([u64; 5], ZeGraphArgumentLayout); 7] = [
     ([DIM_C, DIM_H, DIM_W, 0, 0], ZeGraphArgumentLayout::CHW),
     ([DIM_N, DIM_C, DIM_H, DIM_W, 0], ZeGraphArgumentLayout::NCHW),
     ([DIM_N, DIM_H, DIM_W, DIM_C, 0], ZeGraphArgumentLayout::NHWC),
-    ([DIM_N, DIM_C, DIM_D, DIM_H, DIM_W], ZeGraphArgumentLayout::NCDHW),
-    ([DIM_N, DIM_D, DIM_H, DIM_W, DIM_C], ZeGraphArgumentLayout::NDHWC),
+    (
+        [DIM_N, DIM_C, DIM_D, DIM_H, DIM_W],
+        ZeGraphArgumentLayout::NCDHW,
+    ),
+    (
+        [DIM_N, DIM_D, DIM_H, DIM_W, DIM_C],
+        ZeGraphArgumentLayout::NDHWC,
+    ),
 ];
 
 // elf_parser.cpp:613-657. The nullptr check becomes the Option.
@@ -1311,9 +1338,7 @@ fn get_network_layout(tensor: &TensorRef) -> ZeGraphArgumentLayout {
             // compares strides_size elements against the 5-element pattern.
             // A stride list longer than the pattern can never match (the C++
             // would read past the pattern — treated as no-match here).
-            if strides_size <= pattern.len()
-                && strides[..strides_size] == pattern[..strides_size]
-            {
+            if strides_size <= pattern.len() && strides[..strides_size] == pattern[..strides_size] {
                 return layout;
             }
         }
@@ -1518,7 +1543,11 @@ fn get_argument_metadata(
         }
 
         let mut arg = ZeGraphArgumentMetadata::default();
-        if !convert(&metadata.m_ov_parameters[i], ZeGraphArgumentType::Input, &mut arg) {
+        if !convert(
+            &metadata.m_ov_parameters[i],
+            ZeGraphArgumentType::Input,
+            &mut arg,
+        ) {
             return false;
         }
 
@@ -1532,7 +1561,11 @@ fn get_argument_metadata(
         }
 
         let mut arg = ZeGraphArgumentMetadata::default();
-        if !convert(&metadata.m_ov_results[i], ZeGraphArgumentType::Output, &mut arg) {
+        if !convert(
+            &metadata.m_ov_results[i],
+            ZeGraphArgumentType::Output,
+            &mut arg,
+        ) {
             return false;
         }
 
@@ -1565,7 +1598,10 @@ impl ElfParser {
     ) -> Result<ElfParser, ElfParserError> {
         let mut inference_id = 0u64;
         if !ctx.get_unique_inference_id(&mut inference_id) {
-            return Err(ElfParserError::ze(ZeResult::ErrorUnknown, "getUniqueInferenceId failed"));
+            return Err(ElfParserError::ze(
+                ZeResult::ErrorUnknown,
+                "getUniqueInferenceId failed",
+            ));
         }
         Ok(ElfParser {
             hpi_manager: HostParsedInferenceManager::new(hpi, buffer.clone()),
@@ -1675,14 +1711,12 @@ impl ElfParser {
 
         // The C++ catch chain (:950-958) converts every failure into
         // ZE_RESULT_ERROR_OUT_OF_HOST_MEMORY.
-        cmd_hpi
-            .update_shared_scratch_buffers(buffers)
-            .map_err(|e| {
-                ElfParserError::ze(
-                    ZeResult::ErrorOutOfHostMemory,
-                    format!("Failed to update shared scratch buffers: {}", e.message),
-                )
-            })
+        cmd_hpi.update_shared_scratch_buffers(buffers).map_err(|e| {
+            ElfParserError::ze(
+                ZeResult::ErrorOutOfHostMemory,
+                format!("Failed to update shared scratch buffers: {}", e.message),
+            )
+        })
     }
 
     // elf_parser.cpp:962-1050
@@ -1800,7 +1834,8 @@ impl ElfParser {
         }
 
         let input_c: Vec<*const c_void> = input_ptrs.iter().map(|&p| p as *const c_void).collect();
-        let output_c: Vec<*const c_void> = output_ptrs.iter().map(|&p| p as *const c_void).collect();
+        let output_c: Vec<*const c_void> =
+            output_ptrs.iter().map(|&p| p as *const c_void).collect();
 
         // inference_execute.cpp:68-103 create — applyInputOutputs then ctor.
         VpuInferenceExecute::create(
@@ -1855,7 +1890,11 @@ impl ElfParser {
         let profiling_output_size = self.get_profiling_size()?;
 
         self.blob_name = cstr_to_string(&metadata.m_identification.blob_name);
-        Ok((argument_properties, argument_metadata, profiling_output_size))
+        Ok((
+            argument_properties,
+            argument_metadata,
+            profiling_output_size,
+        ))
     }
 
     // elf_parser.cpp:1134-1143
@@ -1873,7 +1912,10 @@ impl ElfParser {
     /// elf_parser.cpp:1168-1198 validateCompatibilityString — builds the
     /// elf::DeviceDescriptor from the hw info and delegates to
     /// elf::checkCompatibilityString (vpux_hpi translation).
-    pub fn validate_compatibility_string(compatibility_string: &str, hw_info: &crate::vpu::hw_info::VpuHwInfo) -> bool {
+    pub fn validate_compatibility_string(
+        compatibility_string: &str,
+        hw_info: &crate::vpu::hw_info::VpuHwInfo,
+    ) -> bool {
         let mut dev_desc = DeviceDescriptor::default();
         dev_desc.size = std::mem::size_of::<DeviceDescriptor>() as u64;
         dev_desc.device_id = hw_info.device_id;
@@ -1881,7 +1923,12 @@ impl ElfParser {
         dev_desc.tile_count = hw_info.tile_config.count_ones();
 
         let nn_version = to_version(hw_info.fw_mapped_inference_version);
-        crate::vpux_hpi::check_compatibility_string(&dev_desc, compatibility_string, Some(nn_version)).is_ok()
+        crate::vpux_hpi::check_compatibility_string(
+            &dev_desc,
+            compatibility_string,
+            Some(nn_version),
+        )
+        .is_ok()
     }
 
     // elf_parser.hpp:128
@@ -2038,7 +2085,9 @@ impl Graph {
         }
         // Fallback: the container borrows the user pointer (:728-737); the
         // Rust model owns a copy of the bytes instead.
-        Arc::new(BlobContainer::new_borrowed(std::mem::take(&mut self.desc.input)))
+        Arc::new(BlobContainer::new_borrowed(std::mem::take(
+            &mut self.desc.input,
+        )))
     }
 
     // graph.cpp:803-858
@@ -2086,11 +2135,9 @@ impl Graph {
 
         let mut parser = ElfParser::get_elf_parser(&self.ctx, blob, log, factory)?;
 
-        let (props, metadata, profiling_output_size) = parser
-            .parse()
-            .map_err(|_| {
-                ElfParserError::ze(ZeResult::ErrorInvalidArgument, "Failed to parse blob")
-            })?;
+        let (props, metadata, profiling_output_size) = parser.parse().map_err(|_| {
+            ElfParserError::ze(ZeResult::ErrorInvalidArgument, "Failed to parse blob")
+        })?;
         self.argument_properties = props;
         self.argument_metadata = metadata;
         self.profiling_output_size = profiling_output_size;
@@ -2122,14 +2169,17 @@ impl Graph {
         &mut self,
         profiling_query: Option<&GraphProfilingQuery>,
     ) -> Option<Arc<VpuInferenceExecute>> {
-        self.parser.as_ref().expect("parser").create_inference_execute_command(
-            &self.input_args,
-            &self.output_args,
-            &self.input_strides,
-            &self.output_strides,
-            profiling_query,
-            self.desc.flags & ZE_GRAPH_FLAG_OPTIMIZE_FOR_DYNAMIC_SHAPES != 0,
-        )
+        self.parser
+            .as_ref()
+            .expect("parser")
+            .create_inference_execute_command(
+                &self.input_args,
+                &self.output_args,
+                &self.input_strides,
+                &self.output_strides,
+                profiling_query,
+                self.desc.flags & ZE_GRAPH_FLAG_OPTIMIZE_FOR_DYNAMIC_SHAPES != 0,
+            )
     }
 
     /// IGraph::setArgumentProperties (graph.cpp) — zeGraphSetArgumentProperties
@@ -2171,33 +2221,105 @@ mod tests {
     // elf_parser.cpp:539-590
     #[test]
     fn tensor_precision_mapping() {
-        assert_eq!(get_tensor_precision(DType::NotSet), ZeGraphArgumentPrecision::Unknown);
-        assert_eq!(get_tensor_precision(DType::Fp64), ZeGraphArgumentPrecision::Fp64);
-        assert_eq!(get_tensor_precision(DType::Fp32), ZeGraphArgumentPrecision::Fp32);
-        assert_eq!(get_tensor_precision(DType::Fp16), ZeGraphArgumentPrecision::Fp16);
-        assert_eq!(get_tensor_precision(DType::F8E4M3Fn), ZeGraphArgumentPrecision::Fp8E4M3);
-        assert_eq!(get_tensor_precision(DType::F8E5M2), ZeGraphArgumentPrecision::Fp8E5M2);
-        assert_eq!(get_tensor_precision(DType::F8E8M0), ZeGraphArgumentPrecision::Fp8E8M0);
-        assert_eq!(get_tensor_precision(DType::U64), ZeGraphArgumentPrecision::Uint64);
-        assert_eq!(get_tensor_precision(DType::U32), ZeGraphArgumentPrecision::Uint32);
-        assert_eq!(get_tensor_precision(DType::U16), ZeGraphArgumentPrecision::Uint16);
-        assert_eq!(get_tensor_precision(DType::U8), ZeGraphArgumentPrecision::Uint8);
-        assert_eq!(get_tensor_precision(DType::U4), ZeGraphArgumentPrecision::Uint4);
+        assert_eq!(
+            get_tensor_precision(DType::NotSet),
+            ZeGraphArgumentPrecision::Unknown
+        );
+        assert_eq!(
+            get_tensor_precision(DType::Fp64),
+            ZeGraphArgumentPrecision::Fp64
+        );
+        assert_eq!(
+            get_tensor_precision(DType::Fp32),
+            ZeGraphArgumentPrecision::Fp32
+        );
+        assert_eq!(
+            get_tensor_precision(DType::Fp16),
+            ZeGraphArgumentPrecision::Fp16
+        );
+        assert_eq!(
+            get_tensor_precision(DType::F8E4M3Fn),
+            ZeGraphArgumentPrecision::Fp8E4M3
+        );
+        assert_eq!(
+            get_tensor_precision(DType::F8E5M2),
+            ZeGraphArgumentPrecision::Fp8E5M2
+        );
+        assert_eq!(
+            get_tensor_precision(DType::F8E8M0),
+            ZeGraphArgumentPrecision::Fp8E8M0
+        );
+        assert_eq!(
+            get_tensor_precision(DType::U64),
+            ZeGraphArgumentPrecision::Uint64
+        );
+        assert_eq!(
+            get_tensor_precision(DType::U32),
+            ZeGraphArgumentPrecision::Uint32
+        );
+        assert_eq!(
+            get_tensor_precision(DType::U16),
+            ZeGraphArgumentPrecision::Uint16
+        );
+        assert_eq!(
+            get_tensor_precision(DType::U8),
+            ZeGraphArgumentPrecision::Uint8
+        );
+        assert_eq!(
+            get_tensor_precision(DType::U4),
+            ZeGraphArgumentPrecision::Uint4
+        );
         // I2X maps to UINT2 (:565-566).
-        assert_eq!(get_tensor_precision(DType::I2X), ZeGraphArgumentPrecision::Uint2);
-        assert_eq!(get_tensor_precision(DType::I64), ZeGraphArgumentPrecision::Int64);
-        assert_eq!(get_tensor_precision(DType::I32), ZeGraphArgumentPrecision::Int32);
-        assert_eq!(get_tensor_precision(DType::I16), ZeGraphArgumentPrecision::Int16);
-        assert_eq!(get_tensor_precision(DType::I8), ZeGraphArgumentPrecision::Int8);
-        assert_eq!(get_tensor_precision(DType::I4), ZeGraphArgumentPrecision::Int4);
-        assert_eq!(get_tensor_precision(DType::I2), ZeGraphArgumentPrecision::Int2);
-        assert_eq!(get_tensor_precision(DType::Bin), ZeGraphArgumentPrecision::Bin);
-        assert_eq!(get_tensor_precision(DType::Bfp16), ZeGraphArgumentPrecision::Bf16);
+        assert_eq!(
+            get_tensor_precision(DType::I2X),
+            ZeGraphArgumentPrecision::Uint2
+        );
+        assert_eq!(
+            get_tensor_precision(DType::I64),
+            ZeGraphArgumentPrecision::Int64
+        );
+        assert_eq!(
+            get_tensor_precision(DType::I32),
+            ZeGraphArgumentPrecision::Int32
+        );
+        assert_eq!(
+            get_tensor_precision(DType::I16),
+            ZeGraphArgumentPrecision::Int16
+        );
+        assert_eq!(
+            get_tensor_precision(DType::I8),
+            ZeGraphArgumentPrecision::Int8
+        );
+        assert_eq!(
+            get_tensor_precision(DType::I4),
+            ZeGraphArgumentPrecision::Int4
+        );
+        assert_eq!(
+            get_tensor_precision(DType::I2),
+            ZeGraphArgumentPrecision::Int2
+        );
+        assert_eq!(
+            get_tensor_precision(DType::Bin),
+            ZeGraphArgumentPrecision::Bin
+        );
+        assert_eq!(
+            get_tensor_precision(DType::Bfp16),
+            ZeGraphArgumentPrecision::Bf16
+        );
         // I4X maps to NF4 (:583-584).
-        assert_eq!(get_tensor_precision(DType::I4X), ZeGraphArgumentPrecision::Nf4);
-        assert_eq!(get_tensor_precision(DType::F4E2M1), ZeGraphArgumentPrecision::Fp4E2M1);
+        assert_eq!(
+            get_tensor_precision(DType::I4X),
+            ZeGraphArgumentPrecision::Nf4
+        );
+        assert_eq!(
+            get_tensor_precision(DType::F4E2M1),
+            ZeGraphArgumentPrecision::Fp4E2M1
+        );
         // DType_LOG hits the default arm (:587-588).
-        assert_eq!(get_tensor_precision(DType::Log), ZeGraphArgumentPrecision::Unknown);
+        assert_eq!(
+            get_tensor_precision(DType::Log),
+            ZeGraphArgumentPrecision::Unknown
+        );
     }
 
     // elf_parser.cpp:613-657
@@ -2285,7 +2407,10 @@ mod tests {
     // elf_parser.cpp:74-82
     #[test]
     fn buffer_type_from_section_flags() {
-        assert_eq!(DriverBufferManager::get_buffer_type(SHF_EXECINSTR), BoType::WRITE_COMBINE_FW);
+        assert_eq!(
+            DriverBufferManager::get_buffer_type(SHF_EXECINSTR),
+            BoType::WRITE_COMBINE_FW
+        );
         assert_eq!(
             DriverBufferManager::get_buffer_type(VPU_SHF_PROC_SHAVE),
             BoType::WRITE_COMBINE_SHAVE
@@ -2298,7 +2423,10 @@ mod tests {
             DriverBufferManager::get_buffer_type(SHF_ALLOC),
             BoType::WRITE_COMBINE_DMA
         );
-        assert_eq!(DriverBufferManager::get_buffer_type(0), BoType::WRITE_COMBINE_DMA);
+        assert_eq!(
+            DriverBufferManager::get_buffer_type(0),
+            BoType::WRITE_COMBINE_DMA
+        );
         // SHF_EXECINSTR has priority over VPU_SHF_PROC_SHAVE (:75-79).
         assert_eq!(
             DriverBufferManager::get_buffer_type(SHF_EXECINSTR | VPU_SHF_PROC_SHAVE),
@@ -2372,8 +2500,14 @@ mod tests {
         metadata.m_in_tensor_descriptors.push(dev_tensor);
         metadata.m_net_inputs.push(net_tensor);
         metadata.m_ov_parameters.push(node);
-        metadata.m_out_tensor_descriptors.push(TensorRef::new_1d("output", 4, crate::workload::DTYPE_FP32));
-        metadata.m_net_outputs.push(TensorRef::new_1d("output", 4, crate::workload::DTYPE_FP32));
+        metadata.m_out_tensor_descriptors.push(TensorRef::new_1d(
+            "output",
+            4,
+            crate::workload::DTYPE_FP32,
+        ));
+        metadata
+            .m_net_outputs
+            .push(TensorRef::new_1d("output", 4, crate::workload::DTYPE_FP32));
         metadata.m_identification.blob_name[..7].copy_from_slice(b"the.net");
 
         let mut result_node = OvNode::default();
@@ -2429,7 +2563,9 @@ mod tests {
         let mut node = OvNode::default();
         node.shape_size = (ZE_MAX_GRAPH_TENSOR_REF_DIMS + 1) as u32;
         let mut metadata = NetworkMetadata::default();
-        metadata.m_net_inputs.push(TensorRef::new_1d("i", 1, crate::workload::DTYPE_U8));
+        metadata
+            .m_net_inputs
+            .push(TensorRef::new_1d("i", 1, crate::workload::DTYPE_U8));
         metadata.m_ov_parameters.push(node.clone());
         let mut args = Vec::new();
         assert!(!get_argument_metadata(&metadata, &mut args));
@@ -2437,14 +2573,18 @@ mod tests {
         let mut node = OvNode::default();
         node.tensor_names_count = (ZE_MAX_GRAPH_TENSOR_NAMES_SIZE + 1) as u32;
         let mut metadata = NetworkMetadata::default();
-        metadata.m_net_inputs.push(TensorRef::new_1d("i", 1, crate::workload::DTYPE_U8));
+        metadata
+            .m_net_inputs
+            .push(TensorRef::new_1d("i", 1, crate::workload::DTYPE_U8));
         metadata.m_ov_parameters.push(node);
         let mut args = Vec::new();
         assert!(!get_argument_metadata(&metadata, &mut args));
 
         // Missing OV node -> default-initialized metadata entry (:847-850).
         let mut metadata = NetworkMetadata::default();
-        metadata.m_net_inputs.push(TensorRef::new_1d("i", 1, crate::workload::DTYPE_U8));
+        metadata
+            .m_net_inputs
+            .push(TensorRef::new_1d("i", 1, crate::workload::DTYPE_U8));
         let mut args = Vec::new();
         assert!(get_argument_metadata(&metadata, &mut args));
         assert_eq!(args.len(), 1);

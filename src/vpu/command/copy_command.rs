@@ -14,7 +14,9 @@ use crate::fw::*;
 use crate::log_e;
 use crate::log_m;
 use crate::vpu::buffer_object::VpuBufferObject;
-use crate::vpu::command::command::{Command, CommandBase, CommandStorage, ScheduleType, VpuDescriptor};
+use crate::vpu::command::command::{
+    Command, CommandBase, CommandStorage, ScheduleType, VpuDescriptor,
+};
 use crate::vpu::command::VpuDeviceContext;
 use crate::vpu::log::LOGM_MISC;
 use crate::vpu::log::LOGM_VPU_CMD;
@@ -73,8 +75,12 @@ impl VpuCopyCommand {
             return false;
         }
 
-        descriptor.num_descriptors = ((size + COPY_SIZE_LIMIT as usize - 1) / COPY_SIZE_LIMIT as usize) as u32;
-        descriptor.data.resize(std::mem::size_of::<T>() * descriptor.num_descriptors as usize, 0);
+        descriptor.num_descriptors =
+            ((size + COPY_SIZE_LIMIT as usize - 1) / COPY_SIZE_LIMIT as usize) as u32;
+        descriptor.data.resize(
+            std::mem::size_of::<T>() * descriptor.num_descriptors as usize,
+            0,
+        );
 
         let mut size_left = size;
         for i in 0..descriptor.num_descriptors as usize {
@@ -102,7 +108,10 @@ impl VpuCopyCommand {
             unsafe {
                 std::ptr::copy_nonoverlapping(
                     &desc as *const T as *const u8,
-                    descriptor.data.as_mut_ptr().add(i * std::mem::size_of::<T>()),
+                    descriptor
+                        .data
+                        .as_mut_ptr()
+                        .add(i * std::mem::size_of::<T>()),
                     std::mem::size_of::<T>(),
                 );
             }
@@ -234,7 +243,12 @@ impl Command for VpuCopyCommand {
 }
 
 /// vpu_hw_40xx.cpp:22-27 getCopyCommandDescriptor40xx.
-pub fn get_copy_command_descriptor40xx(src_addr: u64, dst_addr: u64, size: usize, desc: &mut VpuDescriptor) -> bool {
+pub fn get_copy_command_descriptor40xx(
+    src_addr: u64,
+    dst_addr: u64,
+    size: usize,
+    desc: &mut VpuDescriptor,
+) -> bool {
     VpuCopyCommand::fill_descriptor::<VpuCmdCopyDescriptor40xx>(src_addr, dst_addr, size, desc)
 }
 
@@ -244,7 +258,12 @@ pub fn print_copy_descriptor40xx(desc: *mut c_void, cmd: *mut VpuCmdHeader) {
 }
 
 /// vpu_hw_37xx.cpp:22-27 getCopyCommandDescriptor37xx.
-pub fn get_copy_command_descriptor37xx(src_addr: u64, dst_addr: u64, size: usize, desc: &mut VpuDescriptor) -> bool {
+pub fn get_copy_command_descriptor37xx(
+    src_addr: u64,
+    dst_addr: u64,
+    size: usize,
+    desc: &mut VpuDescriptor,
+) -> bool {
     VpuCopyCommand::fill_descriptor::<VpuCmdCopyDescriptor37xx>(src_addr, dst_addr, size, desc)
 }
 
@@ -264,7 +283,9 @@ mod tests {
         let mut desc = VpuDescriptor::default();
 
         // Small copy: one 40xx descriptor, size carried verbatim.
-        assert!(VpuCopyCommand::fill_descriptor::<VpuCmdCopyDescriptor40xx>(0x1000, 0x2000, 4096, &mut desc));
+        assert!(VpuCopyCommand::fill_descriptor::<VpuCmdCopyDescriptor40xx>(
+            0x1000, 0x2000, 4096, &mut desc
+        ));
         assert_eq!(desc.num_descriptors, 1);
         assert_eq!(desc.data.len(), 192);
         let d = unsafe { &*(desc.data.as_ptr() as *const VpuCmdCopyDescriptor40xx) };
@@ -273,12 +294,22 @@ mod tests {
         assert_eq!(d.size, 4096);
 
         // Exactly at the limit: still one descriptor.
-        assert!(VpuCopyCommand::fill_descriptor::<VpuCmdCopyDescriptor40xx>(1, 2, 8 << 20, &mut desc));
+        assert!(VpuCopyCommand::fill_descriptor::<VpuCmdCopyDescriptor40xx>(
+            1,
+            2,
+            8 << 20,
+            &mut desc
+        ));
         assert_eq!(desc.num_descriptors, 1);
 
         // One byte over: two descriptors, second carries the remainder and
         // advanced addresses.
-        assert!(VpuCopyCommand::fill_descriptor::<VpuCmdCopyDescriptor40xx>(0x1_0000, 0x2_0000, (8 << 20) + 512, &mut desc));
+        assert!(VpuCopyCommand::fill_descriptor::<VpuCmdCopyDescriptor40xx>(
+            0x1_0000,
+            0x2_0000,
+            (8 << 20) + 512,
+            &mut desc
+        ));
         assert_eq!(desc.num_descriptors, 2);
         assert_eq!(desc.data.len(), 384);
         let d1 = unsafe { &*(desc.data.as_ptr() as *const VpuCmdCopyDescriptor40xx) };
@@ -291,7 +322,9 @@ mod tests {
         assert!(!VpuCopyCommand::fill_descriptor::<VpuCmdCopyDescriptor40xx>(0, 1, 8, &mut desc));
 
         // 37xx descriptor layout: 64 bytes each.
-        assert!(VpuCopyCommand::fill_descriptor::<VpuCmdCopyDescriptor37xx>(0x1000, 0x2000, 4096, &mut desc));
+        assert!(VpuCopyCommand::fill_descriptor::<VpuCmdCopyDescriptor37xx>(
+            0x1000, 0x2000, 4096, &mut desc
+        ));
         assert_eq!(desc.data.len(), 64);
     }
 
@@ -321,7 +354,9 @@ mod tests {
         let src = crate::vpu::command::test_util::make_bo(64);
         let dst = crate::vpu::command::test_util::make_bo(64);
         let mut desc = VpuDescriptor::default();
-        assert!(VpuCopyCommand::fill_descriptor::<VpuCmdCopyDescriptor40xx>(1, 2, 64, &mut desc));
+        assert!(VpuCopyCommand::fill_descriptor::<VpuCmdCopyDescriptor40xx>(
+            1, 2, 64, &mut desc
+        ));
         let cmd = VpuCopyCommand::new(src, dst, 64, desc);
         assert_eq!(cmd.get_command_type(), VPU_CMD_COPY);
         assert_eq!(cmd.get_commit_size(), 24);

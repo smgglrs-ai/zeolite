@@ -76,9 +76,9 @@ impl Device {
         };
         let state = device.metrics_state.get_or_init(Default::default);
         let _ = state;
-        let context = device
-            .metric_context
-            .get_or_init(|| std::sync::Arc::new(crate::l0::metric::MetricContext::new(std::ptr::null_mut())));
+        let context = device.metric_context.get_or_init(|| {
+            std::sync::Arc::new(crate::l0::metric::MetricContext::new(std::ptr::null_mut()))
+        });
         let _ = context;
         // device.cpp:57-63 — `Driver::getInstance()->getEnvVariables().metrics`
         // is the same ZET_ENABLE_METRICS parse driver.cpp:44 performs; read
@@ -143,7 +143,10 @@ impl Device {
 
     /// device.cpp:87-140 handleExtensionProperty — the pNext chain of
     /// zeDeviceGetProperties.
-    unsafe fn handle_extension_property(p_next: *mut c_void, hw_info: &crate::vpu::hw_info::VpuHwInfo) -> Option<*mut c_void> {
+    unsafe fn handle_extension_property(
+        p_next: *mut c_void,
+        hw_info: &crate::vpu::hw_info::VpuHwInfo,
+    ) -> Option<*mut c_void> {
         let stype = *(p_next as *mut u32);
         match stype {
             ZE_STRUCTURE_TYPE_DEVICE_IP_VERSION_EXT => {
@@ -362,8 +365,10 @@ impl Device {
         }
         unsafe {
             let p = &mut *p_mem_access_properties;
-            p.hostAllocCapabilities = ZE_MEMORY_ACCESS_CAP_FLAG_RW | ZE_MEMORY_ACCESS_CAP_FLAG_ATOMIC;
-            p.deviceAllocCapabilities = ZE_MEMORY_ACCESS_CAP_FLAG_RW | ZE_MEMORY_ACCESS_CAP_FLAG_ATOMIC;
+            p.hostAllocCapabilities =
+                ZE_MEMORY_ACCESS_CAP_FLAG_RW | ZE_MEMORY_ACCESS_CAP_FLAG_ATOMIC;
+            p.deviceAllocCapabilities =
+                ZE_MEMORY_ACCESS_CAP_FLAG_RW | ZE_MEMORY_ACCESS_CAP_FLAG_ATOMIC;
             p.sharedSingleDeviceAllocCapabilities = 0;
             p.sharedCrossDeviceAllocCapabilities = 0;
             p.sharedSystemAllocCapabilities = 0;
@@ -449,7 +454,10 @@ impl Device {
     }
 
     /// device.cpp:448-457 getCommandQeueueGroupFlags (sic).
-    pub fn get_command_queue_group_flags(&self, ordinal: u32) -> ze_command_queue_group_property_flags_t {
+    pub fn get_command_queue_group_flags(
+        &self,
+        ordinal: u32,
+    ) -> ze_command_queue_group_property_flags_t {
         let mut flags: ze_command_queue_group_property_flags_t = 0;
         if ordinal == 0 {
             flags |= ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COMPUTE;
@@ -528,7 +536,11 @@ impl Device {
             return Err(ret);
         }
 
-        Ok((context, h_command_queue as *mut CommandQueue, h_command_list as *mut CommandList))
+        Ok((
+            context,
+            h_command_queue as *mut CommandQueue,
+            h_command_list as *mut CommandList,
+        ))
     }
 
     /// device.cpp:511-571 getGlobalTimestamps.
@@ -565,7 +577,12 @@ impl Device {
 
         let ts = unsafe { &mut *(aligned_bo.get_base_pointer() as *mut u64) };
         let ts_command_list = unsafe { &*ts_command_list };
-        let ret = ts_command_list.append_write_global_timestamp_bo(aligned_bo, std::ptr::null_mut(), 0, std::ptr::null_mut());
+        let ret = ts_command_list.append_write_global_timestamp_bo(
+            aligned_bo,
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+        );
         if ret != ZE_RESULT_SUCCESS {
             return ret;
         }
@@ -577,7 +594,8 @@ impl Device {
 
         let mut cmd_list_handle = to_handle(ts_command_list);
         let ts_command_queue = unsafe { &*ts_command_queue };
-        let ret = ts_command_queue.execute_command_lists(1, &mut cmd_list_handle, std::ptr::null_mut());
+        let ret =
+            ts_command_queue.execute_command_lists(1, &mut cmd_list_handle, std::ptr::null_mut());
         if ret != ZE_RESULT_SUCCESS {
             return ret;
         }
@@ -598,7 +616,10 @@ impl Device {
     }
 
     /// device.cpp:573-589 getPciProperties.
-    pub fn get_pci_properties(&self, p_pci_properties: *mut ze_pci_ext_properties_t) -> ze_result_t {
+    pub fn get_pci_properties(
+        &self,
+        p_pci_properties: *mut ze_pci_ext_properties_t,
+    ) -> ze_result_t {
         if self.driver_handle.is_null() {
             return ZE_RESULT_ERROR_UNINITIALIZED;
         }
@@ -607,15 +628,35 @@ impl Device {
         let mut bus = 0u32;
         let mut dev = 0u32;
         let mut func = 0u32;
-        if self.vpu_device.get_bdf(&mut domain, &mut bus, &mut dev, &mut func) != 0 {
+        if self
+            .vpu_device
+            .get_bdf(&mut domain, &mut bus, &mut dev, &mut func)
+            != 0
+        {
             log_e!("Failed to get device BDF");
             return ZE_RESULT_ERROR_DEVICE_LOST;
         }
-        log_m!(LOGM_DEVICE, "Device BDF: {:04x}:{:02x}:{:02x}.{:01x}", domain, bus, dev, func);
+        log_m!(
+            LOGM_DEVICE,
+            "Device BDF: {:04x}:{:02x}:{:02x}.{:01x}",
+            domain,
+            bus,
+            dev,
+            func
+        );
 
         unsafe {
-            (*p_pci_properties).address = ze_pci_address_ext_t { domain, bus, device: dev, function: func };
-            (*p_pci_properties).maxSpeed = ze_pci_speed_ext_t { genVersion: 0, width: 0, maxBandwidth: 0 };
+            (*p_pci_properties).address = ze_pci_address_ext_t {
+                domain,
+                bus,
+                device: dev,
+                function: func,
+            };
+            (*p_pci_properties).maxSpeed = ze_pci_speed_ext_t {
+                genVersion: 0,
+                width: 0,
+                maxBandwidth: 0,
+            };
         }
         ZE_RESULT_SUCCESS
     }
@@ -647,8 +688,9 @@ impl Device {
             }
 
             // device.cpp:786 Graph::fromHandle(hGraph)->getCompatibilityString()
-            let requirements =
-                from_handle::<crate::l0::graph::Graph>(h_graph).unwrap().get_compatibility_string();
+            let requirements = from_handle::<crate::l0::graph::Graph>(h_graph)
+                .unwrap()
+                .get_compatibility_string();
             if p_requirements.is_null() {
                 *p_size = requirements.len() + 1;
                 return ZE_RESULT_SUCCESS;
@@ -694,8 +736,10 @@ impl Device {
 
             let hw_info = self.get_vpu_device().unwrap().get_hw_info();
             let compat = std::ffi::CStr::from_ptr(p_requirements as *const std::ffi::c_char);
-            let valid =
-                crate::elf_parser::ElfParser::validate_compatibility_string(&compat.to_string_lossy(), hw_info);
+            let valid = crate::elf_parser::ElfParser::validate_compatibility_string(
+                &compat.to_string_lossy(),
+                hw_info,
+            );
             (*p_out).result = if valid {
                 ZE_VALIDATE_RUNTIME_REQUIREMENTS_RESULT_REQUIREMENTS_MET
             } else {
@@ -706,7 +750,10 @@ impl Device {
     }
 
     /// device.cpp:244-255 engineGetProperties.
-    pub fn engine_get_properties(&self, p_engine_properties: *mut crate::l0::zes::zes_engine_properties_t) -> ze_result_t {
+    pub fn engine_get_properties(
+        &self,
+        p_engine_properties: *mut crate::l0::zes::zes_engine_properties_t,
+    ) -> ze_result_t {
         unsafe {
             if p_engine_properties.is_null() {
                 log_e!("Invalid pEngineProperties pointer");
@@ -720,7 +767,10 @@ impl Device {
     }
 
     /// device.cpp:257-272 engineGetActivity.
-    pub fn engine_get_activity(&self, p_stats: *mut crate::l0::zes::zes_engine_stats_t) -> ze_result_t {
+    pub fn engine_get_activity(
+        &self,
+        p_stats: *mut crate::l0::zes::zes_engine_stats_t,
+    ) -> ze_result_t {
         unsafe {
             if p_stats.is_null() {
                 log_e!("Invalid pStats pointer");
@@ -761,9 +811,15 @@ impl Device {
             strncat(&mut (*p_device_properties).serialNumber, "unknown");
             strncat(&mut (*p_device_properties).boardNumber, "unknown");
             strncat(&mut (*p_device_properties).brandName, "NPU");
-            strncat(&mut (*p_device_properties).modelName, &self.vpu_device.get_hw_info().platform_name);
+            strncat(
+                &mut (*p_device_properties).modelName,
+                &self.vpu_device.get_hw_info().platform_name,
+            );
             strncat(&mut (*p_device_properties).vendorName, "INTEL");
-            strncat(&mut (*p_device_properties).driverVersion, VPU_DRV_VERSION_STR);
+            strncat(
+                &mut (*p_device_properties).driverVersion,
+                VPU_DRV_VERSION_STR,
+            );
             ZE_RESULT_SUCCESS
         }
     }
@@ -1018,7 +1074,12 @@ pub unsafe extern "C" fn ze_device_get_compiler_info(
     if !p_next.is_null() {
         return ZE_RESULT_ERROR_UNSUPPORTED_FEATURE;
     }
-    crate::l0::graph::Graph::get_supported_options(h_device, param_name, p_size, p_data as *mut std::ffi::c_char)
+    crate::l0::graph::Graph::get_supported_options(
+        h_device,
+        param_name,
+        p_size,
+        p_data as *mut std::ffi::c_char,
+    )
 }
 
 #[cfg(test)]
@@ -1028,7 +1089,8 @@ mod tests {
     #[test]
     fn queue_group_flags() {
         // device.cpp:448-457: only ordinal 0 gets COMPUTE|COPY.
-        let _ = ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COMPUTE | ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COPY;
+        let _ = ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COMPUTE
+            | ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COPY;
         assert_eq!(ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COMPUTE, 1);
         assert_eq!(ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COPY, 2);
     }

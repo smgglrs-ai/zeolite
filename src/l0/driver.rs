@@ -11,8 +11,8 @@ use crate::l0::handles::*;
 use crate::l0::types::*;
 use crate::log_e;
 use crate::log_m;
+use crate::vpu::device_factory;
 use crate::vpu::log::LOGM_DRIVER;
-use crate::vpu::{device_factory};
 
 /// umd/level_zero_driver/source/CMakeLists.txt:15-18 — DRIVER_VERSION is a
 /// build timestamp (UNIX_SECONDS). The shipped 1.39.1 driver reports the
@@ -85,8 +85,7 @@ impl Driver {
             }
         }
 
-        self.env_variables.affinity_mask =
-            std::env::var("ZE_AFFINITY_MASK").unwrap_or_default();
+        self.env_variables.affinity_mask = std::env::var("ZE_AFFINITY_MASK").unwrap_or_default();
 
         self.env_variables.metrics = env_nonzero("ZET_ENABLE_METRICS");
         self.env_variables.pci_id_device_order = env_nonzero("ZE_ENABLE_PCI_ID_DEVICE_ORDER");
@@ -140,7 +139,10 @@ impl Driver {
 
     /// driver.cpp:80-108 displayComponentVersions — MISC-level logs only.
     fn display_component_versions(&self) {
-        log_m!(crate::vpu::log::LOGM_MISC, "Driver version: zeolite (1.39.1 translation)");
+        log_m!(
+            crate::vpu::log::LOGM_MISC,
+            "Driver version: zeolite (1.39.1 translation)"
+        );
         for handle in &self.driver_handles {
             let device = match handle.get_primary_device() {
                 Some(d) => d,
@@ -156,15 +158,24 @@ impl Driver {
                     continue;
                 }
             };
-            log_m!(crate::vpu::log::LOGM_MISC,
+            log_m!(
+                crate::vpu::log::LOGM_MISC,
                 "Driver[{:p}]: Device JSM Command Job API version: {}",
-                &**handle as *const DriverHandle, vpu_device.jsm_cmd_api_version);
-            log_m!(crate::vpu::log::LOGM_MISC,
+                &**handle as *const DriverHandle,
+                vpu_device.jsm_cmd_api_version
+            );
+            log_m!(
+                crate::vpu::log::LOGM_MISC,
                 "Driver[{:p}]: Device NNRT version: {}",
-                &**handle as *const DriverHandle, vpu_device.mapped_inference_version);
-            log_m!(crate::vpu::log::LOGM_MISC,
+                &**handle as *const DriverHandle,
+                vpu_device.mapped_inference_version
+            );
+            log_m!(
+                crate::vpu::log::LOGM_MISC,
                 "Driver[{:p}]: Device JSM API version: {}",
-                &**handle as *const DriverHandle, vpu_device.jsm_api_version);
+                &**handle as *const DriverHandle,
+                vpu_device.jsm_api_version
+            );
         }
     }
 
@@ -215,7 +226,10 @@ impl DriverHandle {
         let mut devices = Vec::new();
         devices.push(Box::new(Device::new(vpu_device)));
         let num_devices = devices.len() as u32;
-        DriverHandle { num_devices, devices }
+        DriverHandle {
+            num_devices,
+            devices,
+        }
     }
 
     /// driver_handle.cpp:202-225 getDevice.
@@ -325,7 +339,10 @@ impl DriverHandle {
     }
 
     /// driver_handle.cpp:97-106 getIPCProperties.
-    pub fn get_ipc_properties(&self, p_ipc_properties: *mut ze_driver_ipc_properties_t) -> ze_result_t {
+    pub fn get_ipc_properties(
+        &self,
+        p_ipc_properties: *mut ze_driver_ipc_properties_t,
+    ) -> ze_result_t {
         if p_ipc_properties.is_null() {
             log_e!("Invalid parameter pIPCProperties pointer");
             return ZE_RESULT_ERROR_INVALID_NULL_POINTER;
@@ -396,18 +413,36 @@ impl DriverHandle {
         };
 
         append(ZE_GRAPH_EXT_NAME, ZE_GRAPH_EXT_VERSION_CURRENT);
-        append(ZE_PROFILING_DATA_EXT_NAME, ZE_PROFILING_DATA_EXT_VERSION_1_0);
-        append(ZE_MUTABLE_COMMAND_LIST_EXP_NAME, ZE_MUTABLE_COMMAND_LIST_EXP_VERSION_1_1);
-        append(ZE_COMMAND_QUEUE_NPU_EXT_NAME, self.supported_cmd_queue_ext_version());
+        append(
+            ZE_PROFILING_DATA_EXT_NAME,
+            ZE_PROFILING_DATA_EXT_VERSION_1_0,
+        );
+        append(
+            ZE_MUTABLE_COMMAND_LIST_EXP_NAME,
+            ZE_MUTABLE_COMMAND_LIST_EXP_VERSION_1_1,
+        );
+        append(
+            ZE_COMMAND_QUEUE_NPU_EXT_NAME,
+            self.supported_cmd_queue_ext_version(),
+        );
         append(ZE_CONTEXT_NPU_EXT_NAME, ZE_CONTEXT_NPU_EXT_VERSION_CURRENT);
-        append(ZE_DRIVER_DDI_HANDLES_EXT_NAME, ZE_DRIVER_DDI_HANDLES_EXT_VERSION_1_1);
+        append(
+            ZE_DRIVER_DDI_HANDLES_EXT_NAME,
+            ZE_DRIVER_DDI_HANDLES_EXT_VERSION_1_1,
+        );
 
         if self.user_ptr_supported() {
-            append(ZE_EXTERNAL_MEMORY_MAPPING_EXT_NAME, ZE_EXTERNAL_MEMMAP_SYSMEM_EXT_VERSION_1_0);
+            append(
+                ZE_EXTERNAL_MEMORY_MAPPING_EXT_NAME,
+                ZE_EXTERNAL_MEMMAP_SYSMEM_EXT_VERSION_1_0,
+            );
         }
 
         if self.cmd_queue_set_priority_supported() {
-            append(ZE_COMMAND_QUEUE_SET_PRIORITY_EXT_NAME, ZE_COMMAND_QUEUE_SET_PRIORITY_EXT_VERSION_1_0);
+            append(
+                ZE_COMMAND_QUEUE_SET_PRIORITY_EXT_NAME,
+                ZE_COMMAND_QUEUE_SET_PRIORITY_EXT_VERSION_1_0,
+            );
         }
 
         append("ZE_extension_graph_1_2", ZE_GRAPH_EXT_VERSION_1_2);
@@ -419,8 +454,14 @@ impl DriverHandle {
         append("ZE_extension_graph_1_8", ZE_GRAPH_EXT_VERSION_1_8);
 
         append(ZE_DRIVER_NPU_EXT_NAME, ZE_DRIVER_NPU_EXT_VERSION_1_0);
-        append(ZE_PCI_PROPERTIES_EXT_NAME, ZE_PCI_PROPERTIES_EXT_VERSION_1_0);
-        append(ZE_DEVICE_NPU_PROPERTIES_EXT_NAME, ZE_DEVICE_NPU_PROPERTIES_EXT_VERSION_1_0);
+        append(
+            ZE_PCI_PROPERTIES_EXT_NAME,
+            ZE_PCI_PROPERTIES_EXT_VERSION_1_0,
+        );
+        append(
+            ZE_DEVICE_NPU_PROPERTIES_EXT_NAME,
+            ZE_DEVICE_NPU_PROPERTIES_EXT_VERSION_1_0,
+        );
         extensions
     }
 }
@@ -447,7 +488,7 @@ pub fn driver_handle_get(
 
     let handles = driver.get_driver_handles();
     let drv_count = handles.len() as u32;
-        unsafe {
+    unsafe {
         if *p_count == 0 {
             *p_count = drv_count;
             return ZE_RESULT_SUCCESS;
@@ -492,9 +533,11 @@ pub fn init_drivers(
             let base = &*(p_next as *mut ze_base_desc_t);
             if base.stype == ZE_STRUCTURE_TYPE_INIT_DRIVER_APP_VERSION_EXT_DESC {
                 let app_version_desc = &*(p_next as *mut ze_init_driver_app_version_ext_desc_t);
-                log_m!(LOGM_DRIVER,
+                log_m!(
+                    LOGM_DRIVER,
                     "Application declared max supported API version: {:#x}",
-                    app_version_desc.apiVersionHint);
+                    app_version_desc.apiVersionHint
+                );
                 get_instance()
                     .lock()
                     .unwrap()
@@ -630,7 +673,8 @@ pub unsafe extern "C" fn ze_driver_get_extension_function_address(
 ) -> ze_result_t {
     if h_driver.is_null() {
         return ZE_RESULT_ERROR_INVALID_NULL_HANDLE;
-    }    if name.is_null() || pp_function_address.is_null() {
+    }
+    if name.is_null() || pp_function_address.is_null() {
         log_e!("Invalid name or ppFunctionAddress pointer");
         return ZE_RESULT_ERROR_INVALID_NULL_POINTER;
     }
@@ -641,18 +685,20 @@ pub unsafe extern "C" fn ze_driver_get_extension_function_address(
     if name == CString::new(ZE_PROFILING_DATA_EXT_NAME).unwrap().as_c_str() {
         static TABLE: std::sync::OnceLock<crate::l0::ddi::ze_graph_profiling_dditable_ext_t> =
             std::sync::OnceLock::new();
-        *pp_function_address = TABLE
-            .get_or_init(crate::l0::ddi::graph_profiling_ddi_table_ext)
+        *pp_function_address = TABLE.get_or_init(crate::l0::ddi::graph_profiling_ddi_table_ext)
             as *const _ as *mut c_void;
         return ZE_RESULT_SUCCESS;
     }
 
     // api/ze_driver.cpp:203-211 ZE_COMMAND_QUEUE_NPU_EXT_NAME
-    if name == CString::new(ZE_COMMAND_QUEUE_NPU_EXT_NAME).unwrap().as_c_str() {
+    if name
+        == CString::new(ZE_COMMAND_QUEUE_NPU_EXT_NAME)
+            .unwrap()
+            .as_c_str()
+    {
         static TABLE: std::sync::OnceLock<crate::l0::ddi::ZeCommandQueueNpuDdiTableExt> =
             std::sync::OnceLock::new();
-        *pp_function_address = TABLE
-            .get_or_init(crate::l0::ddi::command_queue_npu_ddi_table_ext)
+        *pp_function_address = TABLE.get_or_init(crate::l0::ddi::command_queue_npu_ddi_table_ext)
             as *const _ as *mut c_void;
         return ZE_RESULT_SUCCESS;
     }
@@ -661,9 +707,8 @@ pub unsafe extern "C" fn ze_driver_get_extension_function_address(
     if name == CString::new(ZE_CONTEXT_NPU_EXT_NAME).unwrap().as_c_str() {
         static TABLE: std::sync::OnceLock<crate::l0::ddi::ZeContextNpuDdiTableExt> =
             std::sync::OnceLock::new();
-        *pp_function_address = TABLE
-            .get_or_init(crate::l0::ddi::context_npu_ddi_table_ext)
-            as *const _ as *mut c_void;
+        *pp_function_address =
+            TABLE.get_or_init(crate::l0::ddi::context_npu_ddi_table_ext) as *const _ as *mut c_void;
         return ZE_RESULT_SUCCESS;
     }
 
@@ -671,9 +716,8 @@ pub unsafe extern "C" fn ze_driver_get_extension_function_address(
     if name == CString::new(ZE_DRIVER_NPU_EXT_NAME).unwrap().as_c_str() {
         static TABLE: std::sync::OnceLock<crate::l0::ddi::ZeDriverNpuDdiTableExt> =
             std::sync::OnceLock::new();
-        *pp_function_address = TABLE
-            .get_or_init(crate::l0::ddi::driver_npu_ddi_table_ext)
-            as *const _ as *mut c_void;
+        *pp_function_address =
+            TABLE.get_or_init(crate::l0::ddi::driver_npu_ddi_table_ext) as *const _ as *mut c_void;
         return ZE_RESULT_SUCCESS;
     }
 
@@ -682,9 +726,8 @@ pub unsafe extern "C" fn ze_driver_get_extension_function_address(
     if name_str.contains(ZE_GRAPH_EXT_NAME) {
         static TABLE: std::sync::OnceLock<crate::l0::ddi::ze_graph_dditable_ext_t> =
             std::sync::OnceLock::new();
-        *pp_function_address = TABLE
-            .get_or_init(crate::l0::ddi::graph_ddi_table_ext)
-            as *const _ as *mut c_void;
+        *pp_function_address =
+            TABLE.get_or_init(crate::l0::ddi::graph_ddi_table_ext) as *const _ as *mut c_void;
         return ZE_RESULT_SUCCESS;
     }
 
@@ -701,7 +744,10 @@ pub unsafe extern "C" fn ze_driver_get_extension_function_address(
     check_private_function!(crate::l0::zex::zexDiskCacheGetSize);
     check_private_function!(crate::l0::zex::zexContextSetIdlePruningTimeout);
 
-    log_e!("Driver Function Extension with {} name does not exist", name_str);
+    log_e!(
+        "Driver Function Extension with {} name does not exist",
+        name_str
+    );
     ZE_RESULT_ERROR_INVALID_ARGUMENT
 }
 
@@ -753,7 +799,11 @@ pub unsafe extern "C" fn zeDriverGetExtensionExt(
         if p_extension.is_null() {
             return ZE_RESULT_ERROR_INVALID_NULL_POINTER;
         }
-        let ret = crate::l0::zet::translate_handle(crate::l0::zet::ZEL_HANDLE_DRIVER, h_driver, std::ptr::null_mut());
+        let ret = crate::l0::zet::translate_handle(
+            crate::l0::zet::ZEL_HANDLE_DRIVER,
+            h_driver,
+            std::ptr::null_mut(),
+        );
         if ret != ZE_RESULT_SUCCESS {
             return ret;
         }

@@ -66,7 +66,10 @@ impl VpuDriverApi {
 
     /// vpu_driver_api.cpp:68-76 openDriverApi — construct + openDevice;
     /// None on failure to open.
-    pub fn open_driver_api(dev_path: String, os_infc: Arc<dyn OsInterface>) -> Option<Arc<VpuDriverApi>> {
+    pub fn open_driver_api(
+        dev_path: String,
+        os_infc: Arc<dyn OsInterface>,
+    ) -> Option<Arc<VpuDriverApi>> {
         let driver_api = Arc::new(VpuDriverApi::new(dev_path, os_infc));
         if !driver_api.open_device() {
             return None;
@@ -79,8 +82,11 @@ impl VpuDriverApi {
         // vpu_driver_api.cpp:79 TRACE_EVENT("SYS", "open").
         trace_event!("SYS", "open", {
             self.vpu_fd.store(
-                self.os_infc
-                    .osi_open(&self.dev_path, libc::O_RDWR | libc::O_CLOEXEC | libc::O_NOFOLLOW, 0),
+                self.os_infc.osi_open(
+                    &self.dev_path,
+                    libc::O_RDWR | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+                    0,
+                ),
                 Ordering::Relaxed,
             );
             if self.vpu_fd.load(Ordering::Relaxed) < 0 {
@@ -124,53 +130,60 @@ impl VpuDriverApi {
 
         // vpu_driver_api.cpp:54-55 — TRACE_EVENT("SYS", request name) +
         // the pre-ioctl dump of the argument struct.
-        trace_event!("SYS", crate::vpu::trace::ioctl_trace::driver_ioctl_request_str(request), {
-            log_m!(
-                LOGM_IOCTL,
-                "ioctl({})..",
-                crate::vpu::trace::ioctl_trace::driver_ioctl_trace(fd, request, arg)
-            );
-            let mut ret;
-            loop {
-                ret = self.os_infc.osi_ioctl(fd, request, arg);
-                // vpu_driver_api.cpp:59 — errno is positive on Linux, so this
-                // condition is false exactly as in the C++; the loop runs once.
-                if ret != -1 {
-                    break;
-                }
-                let err = errno();
-                if err == -(libc::EAGAIN) || err == -(libc::EINTR) {
-                    continue;
-                }
-                break;
-            }
-
-            // vpu_driver_api.cpp:61 — the post-ioctl dump (arg structs the
-            // kernel fills are printed with their output values).
-            log_m!(
-                LOGM_IOCTL,
-                "ioctl({}) = {}",
-                crate::vpu::trace::ioctl_trace::driver_ioctl_trace(fd, request, arg),
-                ret
-            );
-            // vpu_driver_api.cpp:62-63.
-            if ret != 0 {
+        trace_event!(
+            "SYS",
+            crate::vpu::trace::ioctl_trace::driver_ioctl_request_str(request),
+            {
                 log_m!(
                     LOGM_IOCTL,
-                    "ioctl -> errno:{}, strerror:{:?}",
-                    errno(),
-                    io::Error::from_raw_os_error(errno())
+                    "ioctl({})..",
+                    crate::vpu::trace::ioctl_trace::driver_ioctl_trace(fd, request, arg)
                 );
+                let mut ret;
+                loop {
+                    ret = self.os_infc.osi_ioctl(fd, request, arg);
+                    // vpu_driver_api.cpp:59 — errno is positive on Linux, so this
+                    // condition is false exactly as in the C++; the loop runs once.
+                    if ret != -1 {
+                        break;
+                    }
+                    let err = errno();
+                    if err == -(libc::EAGAIN) || err == -(libc::EINTR) {
+                        continue;
+                    }
+                    break;
+                }
+
+                // vpu_driver_api.cpp:61 — the post-ioctl dump (arg structs the
+                // kernel fills are printed with their output values).
+                log_m!(
+                    LOGM_IOCTL,
+                    "ioctl({}) = {}",
+                    crate::vpu::trace::ioctl_trace::driver_ioctl_trace(fd, request, arg),
+                    ret
+                );
+                // vpu_driver_api.cpp:62-63.
+                if ret != 0 {
+                    log_m!(
+                        LOGM_IOCTL,
+                        "ioctl -> errno:{}, strerror:{:?}",
+                        errno(),
+                        io::Error::from_raw_os_error(errno())
+                    );
+                }
+                ret
             }
-            ret
-        })
+        )
     }
 
     /// vpu_driver_api.cpp:99-137 isVpuDevice — DRM_IOCTL_VERSION major must
     /// be 1 and the driver name "intel_vpu" or "intel_npu".
     pub fn is_vpu_device(&self) -> bool {
         let mut version: DrmVersion = unsafe { std::mem::zeroed() };
-        let mut ret = self.do_ioctl(IOCTL_DRM_VERSION as c_uint, &mut version as *mut DrmVersion as *mut c_void);
+        let mut ret = self.do_ioctl(
+            IOCTL_DRM_VERSION as c_uint,
+            &mut version as *mut DrmVersion as *mut c_void,
+        );
         if ret < 0 {
             log_m!(LOGM_MISC, "Failed to get API version ioctl(ret: {}).", ret);
             return false;
@@ -193,13 +206,19 @@ impl VpuDriverApi {
         version.date_len = 0;
         version.desc_len = 0;
 
-        ret = self.do_ioctl(IOCTL_DRM_VERSION as c_uint, &mut version as *mut DrmVersion as *mut c_void);
+        ret = self.do_ioctl(
+            IOCTL_DRM_VERSION as c_uint,
+            &mut version as *mut DrmVersion as *mut c_void,
+        );
         if ret < 0 {
             log_m!(LOGM_MISC, "Failed to get API version ioctl(ret: {}).", ret);
             return false;
         }
 
-        let name_len = kmd_version.iter().position(|&c| c == 0).unwrap_or(kmd_version.len());
+        let name_len = kmd_version
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(kmd_version.len());
         let kmd_name = String::from_utf8_lossy(&kmd_version[..name_len]).into_owned();
         if kmd_name != UMD_IOCTL_DEVICE_NAME1 && kmd_name != UMD_IOCTL_DEVICE_NAME2 {
             log_e!(
@@ -216,7 +235,12 @@ impl VpuDriverApi {
 
     /// vpu_driver_api.cpp:139-154 commandQueueCreate — 0 on success, the
     /// doIoctl return otherwise.
-    pub fn command_queue_create(&self, priority: u32, queue_id: &mut u32, is_turbo_mode: bool) -> c_int {
+    pub fn command_queue_create(
+        &self,
+        priority: u32,
+        queue_id: &mut u32,
+        is_turbo_mode: bool,
+    ) -> c_int {
         let mut create_args: DrmIvpuCmdqCreate = Default::default();
 
         create_args.priority = priority;
@@ -243,7 +267,10 @@ impl VpuDriverApi {
         arg.index = queue_id;
         arg.value = priority as u64;
 
-        let ret = self.do_ioctl(IOCTL_IVPU_SET_PARAM as c_uint, &mut arg as *mut DrmIvpuParam as *mut c_void);
+        let ret = self.do_ioctl(
+            IOCTL_IVPU_SET_PARAM as c_uint,
+            &mut arg as *mut DrmIvpuParam as *mut c_void,
+        );
         if ret != 0 {
             log_e!(
                 "Set command queue priority failed, queue: {}, priority: {}, errno: {}",
@@ -263,9 +290,16 @@ impl VpuDriverApi {
         arg.param = DRM_IVPU_PARAM_CMDQ_PRIORITY;
         arg.index = queue_id;
 
-        let ret = self.do_ioctl(IOCTL_IVPU_GET_PARAM as c_uint, &mut arg as *mut DrmIvpuParam as *mut c_void);
+        let ret = self.do_ioctl(
+            IOCTL_IVPU_GET_PARAM as c_uint,
+            &mut arg as *mut DrmIvpuParam as *mut c_void,
+        );
         if ret != 0 {
-            log_e!("Get command queue priority failed, queue: {}, errno: {}", queue_id, errno());
+            log_e!(
+                "Get command queue priority failed, queue: {}, errno: {}",
+                queue_id,
+                errno()
+            );
             return ret;
         }
 
@@ -280,7 +314,11 @@ impl VpuDriverApi {
             arg as *mut DrmIvpuCmdqSubmit as *mut c_void,
         );
         if ret != 0 && errno() != libc::EBUSY {
-            log_e!("DRM_IOCTL_IVPU_CMDQ_SUBMIT failed, error {}({})", ret, errno());
+            log_e!(
+                "DRM_IOCTL_IVPU_CMDQ_SUBMIT failed, error {}({})",
+                ret,
+                errno()
+            );
         }
         ret
     }
@@ -312,13 +350,26 @@ impl VpuDriverApi {
         let mut arg: DrmIvpuParam = Default::default();
         arg.param = DRM_IVPU_PARAM_CAPABILITIES;
         arg.index = index;
-        if self.do_ioctl(IOCTL_IVPU_GET_PARAM as c_uint, &mut arg as *mut DrmIvpuParam as *mut c_void) != 0 {
-            log_m!(LOGM_MISC, "Capability does not exist, index: ({:#x}), errno: {}", index, errno());
+        if self.do_ioctl(
+            IOCTL_IVPU_GET_PARAM as c_uint,
+            &mut arg as *mut DrmIvpuParam as *mut c_void,
+        ) != 0
+        {
+            log_m!(
+                LOGM_MISC,
+                "Capability does not exist, index: ({:#x}), errno: {}",
+                index,
+                errno()
+            );
             return false;
         }
 
         if arg.value == 0 {
-            log_m!(LOGM_MISC, "Capability from index: ({:#x}) is not set", index);
+            log_m!(
+                LOGM_MISC,
+                "Capability from index: ({:#x}) is not set",
+                index
+            );
             return false;
         }
 
@@ -366,7 +417,13 @@ impl VpuDriverApi {
 
     /// vpu_driver_api.cpp:262-283 createBuffer — handle/vpu_addr are out
     /// params; returns the doIoctl value (0 on success).
-    pub fn create_buffer(&self, size: usize, flags: u32, handle: &mut u32, vpu_addr: &mut u64) -> c_int {
+    pub fn create_buffer(
+        &self,
+        size: usize,
+        flags: u32,
+        handle: &mut u32,
+        vpu_addr: &mut u64,
+    ) -> c_int {
         let mut args: DrmIvpuBoCreate = Default::default();
         args.size = size as u64;
         args.flags = flags;
@@ -520,9 +577,7 @@ impl VpuDriverApi {
     /// vpu_driver_api.cpp:372-375 unmap
     pub fn unmap(&self, ptr: *mut c_void, size: usize) -> c_int {
         // vpu_driver_api.cpp:373 TRACE_EVENT("SYS", "munmap").
-        trace_event!("SYS", "munmap", {
-            self.os_infc.osi_munmap(ptr, size)
-        })
+        trace_event!("SYS", "munmap", { self.os_infc.osi_munmap(ptr, size) })
     }
 
     /// vpu_driver_api.cpp:377-379 metricStreamerStart
@@ -579,7 +634,13 @@ impl VpuDriverApi {
             Err(_) => return String::new(),
         };
         let mut dev_link = vec![0u8; LEN];
-        let read_len = unsafe { libc::readlink(c_char_path.as_ptr(), dev_link.as_mut_ptr() as *mut std::os::raw::c_char, LEN) };
+        let read_len = unsafe {
+            libc::readlink(
+                c_char_path.as_ptr(),
+                dev_link.as_mut_ptr() as *mut std::os::raw::c_char,
+                LEN,
+            )
+        };
         if read_len < 0 {
             log_e!("Failed to ::readlink");
             return String::new();
@@ -614,8 +675,16 @@ impl VpuDriverApi {
         let mut arg: DrmIvpuParam = Default::default();
         arg.param = param;
         arg.index = index;
-        if self.do_ioctl(IOCTL_IVPU_GET_PARAM as c_uint, &mut arg as *mut DrmIvpuParam as *mut c_void) != 0 {
-            log_e!("Failed to read device param, param: {:#x}, errno: {}", param, errno());
+        if self.do_ioctl(
+            IOCTL_IVPU_GET_PARAM as c_uint,
+            &mut arg as *mut DrmIvpuParam as *mut c_void,
+        ) != 0
+        {
+            log_e!(
+                "Failed to read device param, param: {:#x}, errno: {}",
+                param,
+                errno()
+            );
             return Err(errno());
         }
         Ok(arg.value)
@@ -626,7 +695,12 @@ impl VpuDriverApi {
         match self.get_device_param(param, index) {
             Ok(v) => v,
             Err(_) => {
-                log_m!(LOGM_DEVICE, "Ignore error from read param: {:#x}, errno: {}", param, errno());
+                log_m!(
+                    LOGM_DEVICE,
+                    "Ignore error from read param: {:#x}, errno: {}",
+                    param,
+                    errno()
+                );
                 default
             }
         }
@@ -635,16 +709,14 @@ impl VpuDriverApi {
     /// getDeviceParam<uint32_t> — safe_cast fails (Err) when the value does
     /// not fit, like the C++ throw.
     pub fn get_device_param_u32(&self, param: u32, index: u32) -> Result<u32, i32> {
-        self.get_device_param(param, index).and_then(|v| {
-            u32::try_from(v).map_err(|_| -(libc::ERANGE))
-        })
+        self.get_device_param(param, index)
+            .and_then(|v| u32::try_from(v).map_err(|_| -(libc::ERANGE)))
     }
 
     /// getDeviceParam<uint16_t>
     pub fn get_device_param_u16(&self, param: u32, index: u32) -> Result<u16, i32> {
-        self.get_device_param(param, index).and_then(|v| {
-            u16::try_from(v).map_err(|_| -(libc::ERANGE))
-        })
+        self.get_device_param(param, index)
+            .and_then(|v| u16::try_from(v).map_err(|_| -(libc::ERANGE)))
     }
 }
 

@@ -146,37 +146,79 @@ trait NeBytes {
 
 impl NeBytes for VpuCmdBarrier {
     fn to_ne_bytes(&self) -> Vec<u8> {
-        unsafe { std::slice::from_raw_parts(self as *const Self as *const u8, std::mem::size_of::<Self>()) }.to_vec()
+        unsafe {
+            std::slice::from_raw_parts(
+                self as *const Self as *const u8,
+                std::mem::size_of::<Self>(),
+            )
+        }
+        .to_vec()
     }
 }
 impl NeBytes for VpuCmdCopyBuffer {
     fn to_ne_bytes(&self) -> Vec<u8> {
-        unsafe { std::slice::from_raw_parts(self as *const Self as *const u8, std::mem::size_of::<Self>()) }.to_vec()
+        unsafe {
+            std::slice::from_raw_parts(
+                self as *const Self as *const u8,
+                std::mem::size_of::<Self>(),
+            )
+        }
+        .to_vec()
     }
 }
 impl NeBytes for VpuCmdMemoryFill {
     fn to_ne_bytes(&self) -> Vec<u8> {
-        unsafe { std::slice::from_raw_parts(self as *const Self as *const u8, std::mem::size_of::<Self>()) }.to_vec()
+        unsafe {
+            std::slice::from_raw_parts(
+                self as *const Self as *const u8,
+                std::mem::size_of::<Self>(),
+            )
+        }
+        .to_vec()
     }
 }
 impl NeBytes for VpuCmdMetricQuery {
     fn to_ne_bytes(&self) -> Vec<u8> {
-        unsafe { std::slice::from_raw_parts(self as *const Self as *const u8, std::mem::size_of::<Self>()) }.to_vec()
+        unsafe {
+            std::slice::from_raw_parts(
+                self as *const Self as *const u8,
+                std::mem::size_of::<Self>(),
+            )
+        }
+        .to_vec()
     }
 }
 impl NeBytes for VpuCmdTimestamp {
     fn to_ne_bytes(&self) -> Vec<u8> {
-        unsafe { std::slice::from_raw_parts(self as *const Self as *const u8, std::mem::size_of::<Self>()) }.to_vec()
+        unsafe {
+            std::slice::from_raw_parts(
+                self as *const Self as *const u8,
+                std::mem::size_of::<Self>(),
+            )
+        }
+        .to_vec()
     }
 }
 impl NeBytes for VpuCmdFence {
     fn to_ne_bytes(&self) -> Vec<u8> {
-        unsafe { std::slice::from_raw_parts(self as *const Self as *const u8, std::mem::size_of::<Self>()) }.to_vec()
+        unsafe {
+            std::slice::from_raw_parts(
+                self as *const Self as *const u8,
+                std::mem::size_of::<Self>(),
+            )
+        }
+        .to_vec()
     }
 }
 impl NeBytes for VpuCmdInferenceExecute {
     fn to_ne_bytes(&self) -> Vec<u8> {
-        unsafe { std::slice::from_raw_parts(self as *const Self as *const u8, std::mem::size_of::<Self>()) }.to_vec()
+        unsafe {
+            std::slice::from_raw_parts(
+                self as *const Self as *const u8,
+                std::mem::size_of::<Self>(),
+            )
+        }
+        .to_vec()
     }
 }
 
@@ -232,7 +274,10 @@ impl CommandBase {
     }
 
     pub fn get_descriptor_size(&self) -> usize {
-        self.descriptor.borrow().as_ref().map_or(0, |d| d.data.len())
+        self.descriptor
+            .borrow()
+            .as_ref()
+            .map_or(0, |d| d.data.len())
     }
 
     /// command.hpp:80-82 getAssociateBufferObjects (snapshot — the C++
@@ -260,7 +305,10 @@ impl CommandBase {
         let bo = match ctx.find_buffer_object(assoc_ptr) {
             Some(bo) => bo,
             None => {
-                log_e!("Failed to find a pointer {:p} associated with VPUCommand", assoc_ptr);
+                log_e!(
+                    "Failed to find a pointer {:p} associated with VPUCommand",
+                    assoc_ptr
+                );
                 return false;
             }
         };
@@ -269,7 +317,10 @@ impl CommandBase {
     }
 
     // command.cpp:35-40 appendAssociateBufferObject(vector).
-    pub(crate) fn append_associate_buffer_objects(&self, buffer_objects_input: &[Arc<VpuBufferObject>]) {
+    pub(crate) fn append_associate_buffer_objects(
+        &self,
+        buffer_objects_input: &[Arc<VpuBufferObject>],
+    ) {
         for bo in buffer_objects_input {
             self.append_associate_buffer_object(bo);
         }
@@ -285,7 +336,11 @@ impl CommandBase {
     }
 
     // command.cpp:42-45 appendAssociateBufferObject(ctx, bo).
-    pub(crate) fn append_associate_buffer_object_ctx(&self, ctx: &dyn VpuDeviceContext, bo: &VpuBufferObject) {
+    pub(crate) fn append_associate_buffer_object_ctx(
+        &self,
+        ctx: &dyn VpuDeviceContext,
+        bo: &VpuBufferObject,
+    ) {
         if let Some(bo_as_shared) = ctx.find_buffer_object(bo.get_base_pointer() as *const c_void) {
             self.append_associate_buffer_object(&bo_as_shared);
         }
@@ -352,13 +407,19 @@ pub trait Command {
     /// command.hpp:95-98 setUpdates — only VPUInferenceExecute overrides
     /// (inference_execute.cpp:105-141).
     fn set_updates(&self, _updates_map: &ArgumentUpdatesMap) -> bool {
-        log_e!("Command with type {:#x} does not support changing arguments", self.get_command_type());
+        log_e!(
+            "Command with type {:#x} does not support changing arguments",
+            self.get_command_type()
+        );
         false
     }
 
     /// command.hpp:100 update — only VPUInferenceExecute overrides
     /// (inference_execute.cpp:143-170).
-    fn update(&self, _command_buffer: &crate::vpu::command::command_buffer::VpuCommandBuffer) -> bool {
+    fn update(
+        &self,
+        _command_buffer: &crate::vpu::command::command_buffer::VpuCommandBuffer,
+    ) -> bool {
         true
     }
 }

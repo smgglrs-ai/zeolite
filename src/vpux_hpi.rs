@@ -70,7 +70,10 @@ pub struct HpiError {
 
 impl HpiError {
     fn new(kind: HpiErrorKind, message: impl Into<String>) -> HpiError {
-        HpiError { kind, message: message.into() }
+        HpiError {
+            kind,
+            message: message.into(),
+        }
     }
 }
 
@@ -207,7 +210,13 @@ pub struct Version {
 impl Version {
     /// version.hpp:28-30.
     pub const fn new(major: u32, minor: u32, patch: u32) -> Version {
-        Version { mi_format: 0, major, minor, patch, is_valid: true }
+        Version {
+            mi_format: 0,
+            major,
+            minor,
+            patch,
+            is_valid: true,
+        }
     }
 
     /// Version(const elf_note::VersionNote&) (version.hpp:36-42) — the note is
@@ -289,7 +298,10 @@ pub const VERSION_NOTE_SIZE: usize = 32;
 // --- common helpers (vpux_hpi.cpp:42-80) -------------------------------------------
 
 /// checkTileCountCompatibility (vpux_hpi.cpp:42-52).
-pub fn check_tile_count_compatibility(blob_tile_count: u64, hw_tile_count: u64) -> Result<(), HpiError> {
+pub fn check_tile_count_compatibility(
+    blob_tile_count: u64,
+    hw_tile_count: u64,
+) -> Result<(), HpiError> {
     // do not throw on blobTileCount being 0
     // to allow blobs that don't use NPU tiles at all
     // e.g. DMA-only blobs
@@ -302,7 +314,10 @@ pub fn check_tile_count_compatibility(blob_tile_count: u64, hw_tile_count: u64) 
 }
 
 /// checkPlatformCompatibility (vpux_hpi.cpp:54-61).
-pub fn check_platform_compatibility(blob_arch_kind: ArchKind, hw_arch_kind: ArchKind) -> Result<(), HpiError> {
+pub fn check_platform_compatibility(
+    blob_arch_kind: ArchKind,
+    hw_arch_kind: ArchKind,
+) -> Result<(), HpiError> {
     if blob_arch_kind != hw_arch_kind {
         return Err(compat_err(format!(
             "Incorrect arch. Expected: {} vs received: {}",
@@ -348,7 +363,10 @@ pub struct HpiConfigs {
 
 impl Default for HpiConfigs {
     fn default() -> Self {
-        HpiConfigs { nn_version: Version::new(0, 0, 0), arch_kind: ArchKind::Unknown }
+        HpiConfigs {
+            nn_version: Version::new(0, 0, 0),
+            arch_kind: ArchKind::Unknown,
+        }
     }
 }
 
@@ -506,16 +524,18 @@ impl HostParsedInference4000 {
         hpi.mapped.address = mapped_entry[0];
         hpi.mapped.count = mapped_entry.len() as u64;
 
-        let bytes = unsafe {
-            std::slice::from_raw_parts(&hpi as *const _ as *const u8, hpi_size)
-        };
+        let bytes = unsafe { std::slice::from_raw_parts(&hpi as *const _ as *const u8, hpi_size) };
         dev_buffer[..hpi_size].copy_from_slice(bytes);
         Ok(())
     }
 
     /// getELFLibABIVersion (hpi_4000.cpp:138-140).
     pub fn get_elf_lib_abi_version(&self) -> Version {
-        Version::new(NPU40XX_VERSION_MAJOR, NPU40XX_VERSION_MINOR, NPU40XX_VERSION_PATCH)
+        Version::new(
+            NPU40XX_VERSION_MAJOR,
+            NPU40XX_VERSION_MINOR,
+            NPU40XX_VERSION_PATCH,
+        )
     }
 
     /// getStaticMIVersion (hpi_4000.cpp:142-144).
@@ -635,10 +655,15 @@ impl ArchSpecificHpi {
 pub fn get_arch_specific_hpi(arch_kind: ArchKind) -> Result<ArchSpecificHpi, HpiError> {
     match arch_kind {
         // hpi_common_interface.cpp:37-41
-        ArchKind::Npu4000 => Ok(ArchSpecificHpi::Npu4000(HostParsedInference4000::new(arch_kind))),
+        ArchKind::Npu4000 => Ok(ArchSpecificHpi::Npu4000(HostParsedInference4000::new(
+            arch_kind,
+        ))),
         // hpi_common_interface.cpp:54-56 (default: throw) — the 3720/5000/6000
         // HPI implementations are not translated in this build.
-        other => Err(range_err(format!("{} arch is not supported", stringify_arch_kind(other)))),
+        other => Err(range_err(format!(
+            "{} arch is not supported",
+            stringify_arch_kind(other)
+        ))),
     }
 }
 
@@ -650,7 +675,9 @@ pub struct VersionsProvider {
 impl VersionsProvider {
     /// vpux_hpi.cpp:82-84.
     pub fn new(architecture: ArchKind) -> Result<VersionsProvider, HpiError> {
-        Ok(VersionsProvider { impl_: get_arch_specific_hpi(architecture)? })
+        Ok(VersionsProvider {
+            impl_: get_arch_specific_hpi(architecture)?,
+        })
     }
 
     /// vpux_hpi.cpp:86-88.
@@ -715,7 +742,7 @@ pub struct OvNode {
     pub shape: [u64; 8],               // [MAX_TENSOR_REF_DIMS]
     pub friendly_name: [u8; 256],
     pub input_name: [u8; 256],
-    pub node_type: u32,        // OVNodeType
+    pub node_type: u32, // OVNodeType
     pub shape_size: u32,
     pub tensor_names_count: u32,
     pub pad: [u8; 4],
@@ -822,7 +849,10 @@ fn check_descriptor_bounds(desc: &SerialDescriptor, buffer_size: u64) -> Result<
 }
 
 /// The deserializeElement() checks (serial_struct_base.hpp:302-317).
-fn check_element_bounds(serial: &SerialInputBuffer, desc: &SerialDescriptor) -> Result<(), HpiError> {
+fn check_element_bounds(
+    serial: &SerialInputBuffer,
+    desc: &SerialDescriptor,
+) -> Result<(), HpiError> {
     let buffer_size = serial.size();
     if desc.data_offset > buffer_size {
         return Err(runtime_err("data offset out of bounds"));
@@ -837,12 +867,16 @@ fn check_element_bounds(serial: &SerialInputBuffer, desc: &SerialDescriptor) -> 
     }
     if desc.next_desc_offset != 0 {
         if desc.data_offset > desc.next_desc_offset {
-            return Err(range_err("serial descriptor contains invalid data member values"));
+            return Err(range_err(
+                "serial descriptor contains invalid data member values",
+            ));
         }
         if desc.element_size != 0
             && desc.element_count > (desc.next_desc_offset - desc.data_offset) / desc.element_size
         {
-            return Err(range_err("serial descriptor contains invalid data member values"));
+            return Err(range_err(
+                "serial descriptor contains invalid data member values",
+            ));
         }
     }
     Ok(())
@@ -905,7 +939,8 @@ fn next_descriptor(
 ) -> Result<SerialDescriptor, HpiError> {
     let mut next = SerialDescriptor::default();
     if desc.next_desc_offset != 0 {
-        let bytes = serial.get_address_of_offset(desc.next_desc_offset, size_of::<SerialDescriptor>() as u64)?;
+        let bytes = serial
+            .get_address_of_offset(desc.next_desc_offset, size_of::<SerialDescriptor>() as u64)?;
         next = read_descriptor(bytes);
     }
     Ok(next)
@@ -921,7 +956,8 @@ pub fn deserialize_network_metadata(buffer: &[u8]) -> Result<NetworkMetadata, Hp
     }
     let serial = SerialInputBuffer::new(buffer)?;
 
-    let mut desc = read_descriptor(serial.get_address_of_offset(0, size_of::<SerialDescriptor>() as u64)?);
+    let mut desc =
+        read_descriptor(serial.get_address_of_offset(0, size_of::<SerialDescriptor>() as u64)?);
 
     let mut metadata = NetworkMetadata {
         m_identification: Identification::default(),
@@ -940,17 +976,30 @@ pub fn deserialize_network_metadata(buffer: &[u8]) -> Result<NetworkMetadata, Hp
     for slot in 0..10u64 {
         check_descriptor_bounds(&desc, serial.size())?;
         match slot {
-            0 => metadata.m_identification = read_scalar(&serial, &desc, IDENTIFICATION_SIZE as u64)?,
+            0 => {
+                metadata.m_identification = read_scalar(&serial, &desc, IDENTIFICATION_SIZE as u64)?
+            }
             1 => {
                 metadata.m_resource_requirements =
                     read_scalar(&serial, &desc, RESOURCE_REQUIREMENTS_SIZE as u64)?
             }
             2 => metadata.m_net_inputs = read_vector(&serial, &desc, TENSOR_REF_SIZE as u64)?,
             3 => metadata.m_net_outputs = read_vector(&serial, &desc, TENSOR_REF_SIZE as u64)?,
-            4 => metadata.m_in_tensor_descriptors = read_vector(&serial, &desc, TENSOR_REF_SIZE as u64)?,
-            5 => metadata.m_out_tensor_descriptors = read_vector(&serial, &desc, TENSOR_REF_SIZE as u64)?,
-            6 => metadata.m_profiling_outputs = read_vector(&serial, &desc, TENSOR_REF_SIZE as u64)?,
-            7 => metadata.m_preprocessing_info = read_vector(&serial, &desc, PREPROCESSING_INFO_SIZE)?,
+            4 => {
+                metadata.m_in_tensor_descriptors =
+                    read_vector(&serial, &desc, TENSOR_REF_SIZE as u64)?
+            }
+            5 => {
+                metadata.m_out_tensor_descriptors =
+                    read_vector(&serial, &desc, TENSOR_REF_SIZE as u64)?
+            }
+            6 => {
+                metadata.m_profiling_outputs = read_vector(&serial, &desc, TENSOR_REF_SIZE as u64)?
+            }
+            7 => {
+                metadata.m_preprocessing_info =
+                    read_vector(&serial, &desc, PREPROCESSING_INFO_SIZE)?
+            }
             8 => metadata.m_ov_parameters = read_vector(&serial, &desc, OV_NODE_SIZE)?,
             _ => metadata.m_ov_results = read_vector(&serial, &desc, OV_NODE_SIZE)?,
         }
@@ -968,10 +1017,13 @@ pub fn deserialize_platform_info(buffer: &[u8]) -> Result<PlatformInfo, HpiError
         return Err(runtime_err("size mismatch"));
     }
     let serial = SerialInputBuffer::new(buffer)?;
-    let desc = read_descriptor(serial.get_address_of_offset(0, size_of::<SerialDescriptor>() as u64)?);
+    let desc =
+        read_descriptor(serial.get_address_of_offset(0, size_of::<SerialDescriptor>() as u64)?);
     check_descriptor_bounds(&desc, serial.size())?;
     let arch_kind: u64 = read_scalar(&serial, &desc, size_of::<u64>() as u64)?;
-    Ok(PlatformInfo { m_arch_kind: ArchKind::from_u64(arch_kind) })
+    Ok(PlatformInfo {
+        m_arch_kind: ArchKind::from_u64(arch_kind),
+    })
 }
 
 // --- compatibility-string parser (compat_string_parser.hpp) -----------------------
@@ -1046,7 +1098,11 @@ impl<'a> Parser<'a> {
     }
 
     /// compat_string_parser.hpp:174-182.
-    pub fn parse(&mut self, input: &'a [u8], legal_attribute_names: &[&str]) -> Result<(), HpiError> {
+    pub fn parse(
+        &mut self,
+        input: &'a [u8],
+        legal_attribute_names: &[&str],
+    ) -> Result<(), HpiError> {
         self.reset(input, CaptureMode::Attr);
         self.parse_string()?;
         if self.peek() != 0 {
@@ -1293,7 +1349,8 @@ impl<'a> Parser<'a> {
             return Err(runtime_err(format!("Duplicate attribute: {name}")));
         }
         if self.optional > 0 {
-            self.optional_attributes.insert(name.to_string(), value.to_string());
+            self.optional_attributes
+                .insert(name.to_string(), value.to_string());
         } else {
             self.attributes.insert(name.to_string(), value.to_string());
         }
@@ -1321,7 +1378,8 @@ fn parse_int(s: &str) -> Result<u64, HpiError> {
     if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
         return Err(runtime_err(format!("Invalid integer: {s}")));
     }
-    s.parse::<u64>().map_err(|_| runtime_err(format!("Invalid integer: {s}")))
+    s.parse::<u64>()
+        .map_err(|_| runtime_err(format!("Invalid integer: {s}")))
 }
 
 /// parse X.Y.Z, where X, Y and Z are unsigned 4-byte integers
@@ -1391,7 +1449,11 @@ pub fn check_compatibility_string(
 
     check_platform_compatibility(blob_arch_kind, hw_arch_kind)?;
     check_tile_count_compatibility(blob_tile_count, device_descriptor.tile_count as u64)?;
-    Version::check_version_compatibility(&lib_elf_version, &blob_elf_version, VersionType::ElfAbiVersion)?;
+    Version::check_version_compatibility(
+        &lib_elf_version,
+        &blob_elf_version,
+        VersionType::ElfAbiVersion,
+    )?;
     Version::check_version_compatibility(
         &lib_mi_version,
         &blob_mi_version,
@@ -1493,11 +1555,8 @@ impl HostParsedInference {
 
         // vpux_hpi.cpp:231-232 — create the loader object to cache sections
         // (VPUXLoader(accessManager, bufferManager)).
-        let loader = VpuxLoader::new(
-            Box::new(access_manager.clone()),
-            buffer_manager.clone(),
-        )
-        .map_err(hpi_err_from_loader)?;
+        let loader = VpuxLoader::new(Box::new(access_manager.clone()), buffer_manager.clone())
+            .map_err(hpi_err_from_loader)?;
 
         // vpux_hpi.cpp:234-236 — Check ELF Library ABI Compatibility
         let lib_elf_version = get_arch_specific_hpi(arch_kind)?.get_elf_lib_abi_version();
@@ -1587,7 +1646,9 @@ impl HostParsedInference {
             .get_sections_of_type(VPU_SHT_PERF_METRICS)
             .map_err(hpi_err_from_loader)?;
         if sections.len() > 1 {
-            return Err(range_err("Expected only a single section of performance metrics."));
+            return Err(range_err(
+                "Expected only a single section of performance metrics.",
+            ));
         }
         if sections.len() == 1 {
             return Ok(Some(managed_bytes(&sections[0]).to_vec()));
@@ -1629,7 +1690,10 @@ impl HostParsedInference {
     }
 
     /// readVersioningInfo (vpux_hpi.cpp:149-164).
-    fn read_versioning_info_from(loader: &VpuxLoader, version_type: u32) -> Result<Version, HpiError> {
+    fn read_versioning_info_from(
+        loader: &VpuxLoader,
+        version_type: u32,
+    ) -> Result<Version, HpiError> {
         let note_sections = loader
             .get_sections_of_type(SHT_NOTE)
             .map_err(hpi_err_from_loader)?;
@@ -1686,7 +1750,9 @@ impl HostParsedInference {
             return Ok(None);
         }
         if sections.len() > 1 {
-            return Err(range_err("Expected at most one compatibility string section"));
+            return Err(range_err(
+                "Expected at most one compatibility string section",
+            ));
         }
         let data = managed_bytes(&sections[0]);
         if data.is_empty() {
@@ -1706,7 +1772,9 @@ impl HostParsedInference {
                 .map_err(hpi_err_from_loader)?
                 .ok_or_else(|| section_err("VPU_SHT_HPI section missing")),
             Some(ParsedInference::Allocated(buffer)) => Ok(buffer.get_buffer()),
-            None => Err(runtime_err("parsed inference not created (call load() first)")),
+            None => Err(runtime_err(
+                "parsed inference not created (call load() first)",
+            )),
         }
     }
 
@@ -1724,8 +1792,10 @@ impl HostParsedInference {
         }
         // vpux_hpi.cpp:458-461 — the parsed inference is only listed when it
         // is not the loader's own VPU_SHT_HPI section.
-        let parsed_inference_owned_by_loader =
-            matches!(&*self.parsed_inference.lock().unwrap(), Some(ParsedInference::Section));
+        let parsed_inference_owned_by_loader = matches!(
+            &*self.parsed_inference.lock().unwrap(),
+            Some(ParsedInference::Section)
+        );
         if !parsed_inference_owned_by_loader {
             if let Ok(buffer) = self.get_parsed_inference() {
                 vct.push(buffer);
@@ -1800,10 +1870,7 @@ impl HostParsedInference {
     }
 
     /// updateSharedScratchBuffers (vpux_hpi.cpp:495-498).
-    pub fn update_shared_scratch_buffers(
-        &self,
-        buffers: &[DeviceBuffer],
-    ) -> Result<(), HpiError> {
+    pub fn update_shared_scratch_buffers(&self, buffers: &[DeviceBuffer]) -> Result<(), HpiError> {
         let mut loaders = self.loaders.lock().unwrap();
         for loader in loaders.iter_mut() {
             loader
@@ -1824,9 +1891,7 @@ impl HostParsedInference {
     ) -> Result<(), HpiError> {
         let hpi_section = {
             let loaders = self.loaders.lock().unwrap();
-            loaders[0]
-                .get_hpi_section()
-                .map_err(hpi_err_from_loader)?
+            loaders[0].get_hpi_section().map_err(hpi_err_from_loader)?
         };
         if let Some(section_buffer) = hpi_section {
             // vpux_hpi.cpp:188-194
@@ -1835,7 +1900,9 @@ impl HostParsedInference {
             // HostParsedInference struct.
             let actual_size = section_buffer.size() as u64;
             if actual_size < expected_size {
-                return Err(section_err("VPU_SHT_HPI section size is smaller than expected."));
+                return Err(section_err(
+                    "VPU_SHT_HPI section size is smaller than expected.",
+                ));
             }
             *self.parsed_inference.lock().unwrap() = Some(ParsedInference::Section);
         } else {
@@ -1843,9 +1910,8 @@ impl HostParsedInference {
             let specs = arch_specific_hpi.get_parsed_inference_buffer_specs();
             // std::make_shared<elf::AllocatedDeviceBuffer>(bufferManager, specs)
             // — SHF_EXECINSTR in the specs -> WriteCombineFw (WC | MAPPABLE).
-            let mut buffer =
-                ManagedBuffer::allocated_new(self.buffer_manager.as_ref(), specs)
-                    .map_err(hpi_err_from_loader)?;
+            let mut buffer = ManagedBuffer::allocated_new(self.buffer_manager.as_ref(), specs)
+                .map_err(hpi_err_from_loader)?;
 
             if refresh_perf_metrics {
                 let loaders = self.loaders.lock().unwrap();
@@ -1894,16 +1960,21 @@ impl HostParsedInference {
                 // (only the 4000 HPI is translated); kept for fidelity.
                 let tile_count = arch_specific_hpi.get_arch_tiles_count() as usize;
                 let entry_specs = arch_specific_hpi.get_entry_buffer_specs(tile_count);
-                let entries = ManagedBuffer::allocated_new(
-                    self.buffer_manager.as_ref(),
-                    entry_specs,
-                )
-                .map_err(hpi_err_from_loader)?;
+                let entries =
+                    ManagedBuffer::allocated_new(self.buffer_manager.as_ref(), entry_specs)
+                        .map_err(hpi_err_from_loader)?;
                 *self.entries.lock().unwrap() = Some(entries);
 
                 // entrySize = entries->getBufferSpecs().size / archTilesCount
                 let entry_size = entry_specs.size / tile_count as u64;
-                let entries_vpu_addr = self.entries.lock().unwrap().as_ref().unwrap().get_buffer().vpu_addr();
+                let entries_vpu_addr = self
+                    .entries
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .get_buffer()
+                    .vpu_addr();
 
                 entries_vct.reserve(loaders.len());
                 for idx in 0..tile_count {
@@ -1911,12 +1982,14 @@ impl HostParsedInference {
                     let symbol_table = arch_specific_hpi.get_symbol_table(idx as u8);
                     if idx == 0 {
                         // first loader is created.
-                        loaders[0].load(
-                            &symbol_table,
-                            sym_tab_override_mode,
-                            &symbol_section_types,
-                            explicit_allocations_enabled,
-                        ).map_err(hpi_err_from_loader)?;
+                        loaders[0]
+                            .load(
+                                &symbol_table,
+                                sym_tab_override_mode,
+                                &symbol_section_types,
+                                explicit_allocations_enabled,
+                            )
+                            .map_err(hpi_err_from_loader)?;
                     } else {
                         // create other loaders using the first one that has
                         // been initialized. Pass the symbol table to override
@@ -1930,19 +2003,24 @@ impl HostParsedInference {
                             self.buffer_manager.clone(),
                         )
                         .map_err(hpi_err_from_loader)?;
-                        loader.load(
-                            &symbol_table,
-                            sym_tab_override_mode,
-                            &symbol_section_types,
-                            explicit_allocations_enabled,
-                        ).map_err(hpi_err_from_loader)?;
+                        loader
+                            .load(
+                                &symbol_table,
+                                sym_tab_override_mode,
+                                &symbol_section_types,
+                                explicit_allocations_enabled,
+                            )
+                            .map_err(hpi_err_from_loader)?;
                         loaders.push(loader);
                     }
 
                     // vpux_hpi.cpp:306-314
-                    let entry_device_buffer = loaders[idx].get_entry().map_err(hpi_err_from_loader)?;
+                    let entry_device_buffer =
+                        loaders[idx].get_entry().map_err(hpi_err_from_loader)?;
                     if (entry_device_buffer.size() as u64) < entry_size {
-                        return Err(section_err("Entry section is smaller than VpuMappedInference"));
+                        return Err(section_err(
+                            "Entry section is smaller than VpuMappedInference",
+                        ));
                     }
                     let entry_bytes = unsafe {
                         std::slice::from_raw_parts(
@@ -1956,7 +2034,10 @@ impl HostParsedInference {
                     unsafe {
                         std::ptr::copy_nonoverlapping(
                             entry_bytes.as_ptr(),
-                            entries_bo.get_buffer().cpu_addr().add(idx * entry_size as usize),
+                            entries_bo
+                                .get_buffer()
+                                .cpu_addr()
+                                .add(idx * entry_size as usize),
                             entry_size as usize,
                         );
                     }
@@ -1966,13 +2047,20 @@ impl HostParsedInference {
                 // vpux_hpi.cpp:315-319
                 let symbol_table = arch_specific_hpi
                     .get_symbol_table(self.metadata.m_resource_requirements.nn_slice_count as u8);
-                loaders[0].load(
-                    &symbol_table,
-                    sym_tab_override_mode,
-                    &symbol_section_types,
-                    explicit_allocations_enabled,
-                ).map_err(hpi_err_from_loader)?;
-                entries_vct.push(loaders[0].get_entry().map_err(hpi_err_from_loader)?.vpu_addr());
+                loaders[0]
+                    .load(
+                        &symbol_table,
+                        sym_tab_override_mode,
+                        &symbol_section_types,
+                        explicit_allocations_enabled,
+                    )
+                    .map_err(hpi_err_from_loader)?;
+                entries_vct.push(
+                    loaders[0]
+                        .get_entry()
+                        .map_err(hpi_err_from_loader)?
+                        .vpu_addr(),
+                );
             }
         }
 
@@ -2050,18 +2138,19 @@ impl HostParsedInferenceBoundary for HostParsedInference {
         outputs: Vec<DeviceBuffer>,
         profiling: Vec<DeviceBuffer>,
     ) -> Result<(), ElfParserError> {
-        HostParsedInference::apply_input_output(self, &inputs, &outputs, &profiling).map_err(
-            |e| {
-                let kind = match e.kind {
-                    HpiErrorKind::CompatibilityError => ElfParserErrorKind::Compatibility,
-                    _ => ElfParserErrorKind::Runtime,
-                };
-                ElfParserError::new(kind, e.message)
-            },
-        )
+        HostParsedInference::apply_input_output(self, &inputs, &outputs, &profiling).map_err(|e| {
+            let kind = match e.kind {
+                HpiErrorKind::CompatibilityError => ElfParserErrorKind::Compatibility,
+                _ => ElfParserErrorKind::Runtime,
+            };
+            ElfParserError::new(kind, e.message)
+        })
     }
 
-    fn update_shared_scratch_buffers(&self, buffers: Vec<DeviceBuffer>) -> Result<(), ElfParserError> {
+    fn update_shared_scratch_buffers(
+        &self,
+        buffers: Vec<DeviceBuffer>,
+    ) -> Result<(), ElfParserError> {
         HostParsedInference::update_shared_scratch_buffers(self, &buffers).map_err(|e| {
             let kind = match e.kind {
                 HpiErrorKind::CompatibilityError => ElfParserErrorKind::Compatibility,
@@ -2085,9 +2174,8 @@ impl HostParsedInferenceBoundary for HostParsedInference {
             self.device_descriptor.as_ref(),
         )
         .map_err(|e| ElfParserError::new(ElfParserErrorKind::Runtime, e.message))?;
-        copy.load().map_err(|e| {
-            ElfParserError::new(ElfParserErrorKind::Runtime, e.message)
-        })?;
+        copy.load()
+            .map_err(|e| ElfParserError::new(ElfParserErrorKind::Runtime, e.message))?;
         Ok(Arc::new(copy))
     }
 
@@ -2104,8 +2192,7 @@ impl HostParsedInferenceBoundary for HostParsedInference {
 mod tests {
     use super::*;
     use crate::workload::{
-        build_one_dma_blob, OneDmaConfig, DTYPE_U8, NPU4000_NN_SLICE_COUNT,
-        NPU4000_NN_SLICE_LENGTH,
+        build_one_dma_blob, OneDmaConfig, DTYPE_U8, NPU4000_NN_SLICE_COUNT, NPU4000_NN_SLICE_LENGTH,
     };
 
     /// Host-side elf::BufferManager for the loader-path tests: carves
@@ -2130,7 +2217,11 @@ mod tests {
                 *arena = Some(vec![0u8; 1 << 22]);
             }
             let cpu = unsafe { arena.as_ref().unwrap().as_ptr().add(base) as *mut u8 };
-            Ok(crate::vpux_loader::DeviceBuffer::new(cpu, 0x1_0000_0000 + base as u64, size))
+            Ok(crate::vpux_loader::DeviceBuffer::new(
+                cpu,
+                0x1_0000_0000 + base as u64,
+                size,
+            ))
         }
         fn deallocate(&self, _dev: &mut crate::vpux_loader::DeviceBuffer) {}
         fn lock(&self, _dev: &crate::vpux_loader::DeviceBuffer) {}
@@ -2164,7 +2255,11 @@ mod tests {
         let blob = one_dma_blob();
         let elf = ElfFile::parse(&blob).unwrap();
 
-        let netdesc = elf.find_by_type(VPU_SHT_NETDESC).into_iter().next().unwrap();
+        let netdesc = elf
+            .find_by_type(VPU_SHT_NETDESC)
+            .into_iter()
+            .next()
+            .unwrap();
         let meta = deserialize_network_metadata(&netdesc.data).unwrap();
 
         // Identification (workload.rs build_network_metadata).
@@ -2191,8 +2286,14 @@ mod tests {
         assert_eq!(meta.m_out_tensor_descriptors.len(), 1);
         assert_eq!(tensor_bytes(&meta.m_net_inputs[0]), tensor_bytes(&input));
         assert_eq!(tensor_bytes(&meta.m_net_outputs[0]), tensor_bytes(&output));
-        assert_eq!(tensor_bytes(&meta.m_in_tensor_descriptors[0]), tensor_bytes(&input));
-        assert_eq!(tensor_bytes(&meta.m_out_tensor_descriptors[0]), tensor_bytes(&output));
+        assert_eq!(
+            tensor_bytes(&meta.m_in_tensor_descriptors[0]),
+            tensor_bytes(&input)
+        );
+        assert_eq!(
+            tensor_bytes(&meta.m_out_tensor_descriptors[0]),
+            tensor_bytes(&output)
+        );
 
         // mProfilingOutputs, mPreprocessingInfo, mOVParameters, mOVResults:
         // empty in the builder's chain (count=0 elements).
@@ -2206,7 +2307,11 @@ mod tests {
     fn platform_info_roundtrip() {
         let blob = one_dma_blob();
         let elf = ElfFile::parse(&blob).unwrap();
-        let sec = elf.find_by_type(VPU_SHT_PLATFORM_INFO).into_iter().next().unwrap();
+        let sec = elf
+            .find_by_type(VPU_SHT_PLATFORM_INFO)
+            .into_iter()
+            .next()
+            .unwrap();
         let info = deserialize_platform_info(&sec.data).unwrap();
         assert_eq!(info.m_arch_kind, ArchKind::Npu4000);
     }
@@ -2216,17 +2321,47 @@ mod tests {
     fn version_compatibility_rule() {
         let lib = Version::new(1, 4, 0);
         // Perfect match.
-        assert!(Version::check_version_compatibility(&lib, &Version::new(1, 4, 0), VersionType::ElfAbiVersion).is_ok());
+        assert!(Version::check_version_compatibility(
+            &lib,
+            &Version::new(1, 4, 0),
+            VersionType::ElfAbiVersion
+        )
+        .is_ok());
         // Older blob minor: compatible (warning branch in C++).
-        assert!(Version::check_version_compatibility(&lib, &Version::new(1, 3, 9), VersionType::ElfAbiVersion).is_ok());
+        assert!(Version::check_version_compatibility(
+            &lib,
+            &Version::new(1, 3, 9),
+            VersionType::ElfAbiVersion
+        )
+        .is_ok());
         // Newer blob minor: incompatible.
-        let e = Version::check_version_compatibility(&lib, &Version::new(1, 5, 0), VersionType::ElfAbiVersion).unwrap_err();
+        let e = Version::check_version_compatibility(
+            &lib,
+            &Version::new(1, 5, 0),
+            VersionType::ElfAbiVersion,
+        )
+        .unwrap_err();
         assert_eq!(e.kind, HpiErrorKind::CompatibilityError);
         // Major mismatch: incompatible.
-        assert!(Version::check_version_compatibility(&lib, &Version::new(2, 4, 0), VersionType::ElfAbiVersion).is_err());
-        assert!(Version::check_version_compatibility(&Version::new(2, 0, 0), &lib, VersionType::ElfAbiVersion).is_err());
+        assert!(Version::check_version_compatibility(
+            &lib,
+            &Version::new(2, 4, 0),
+            VersionType::ElfAbiVersion
+        )
+        .is_err());
+        assert!(Version::check_version_compatibility(
+            &Version::new(2, 0, 0),
+            &lib,
+            VersionType::ElfAbiVersion
+        )
+        .is_err());
         // 0.0.0 invalid.
-        assert!(Version::check_version_compatibility(&Version::new(0, 0, 0), &lib, VersionType::ElfAbiVersion).is_err());
+        assert!(Version::check_version_compatibility(
+            &Version::new(0, 0, 0),
+            &lib,
+            VersionType::ElfAbiVersion
+        )
+        .is_err());
         assert!(!Version::new(0, 0, 0).check_validity());
     }
 
@@ -2242,7 +2377,10 @@ mod tests {
             Parser::split_list(&nested).unwrap(),
             vec!["key=X;ver=1.2".to_string(), "key=Y;ver=1.3".to_string()]
         );
-        assert_eq!(parser.get_optional_attributes().get("optional").unwrap(), "V1.4");
+        assert_eq!(
+            parser.get_optional_attributes().get("optional").unwrap(),
+            "V1.4"
+        );
         assert!(parser.get_attributes().get("optional").is_none());
     }
 
@@ -2256,7 +2394,10 @@ mod tests {
         // Trailing garbage.
         assert!(Parser::new(b"a=1!", &["a"]).is_err());
         // Missing attribute.
-        assert!(Parser::new(b"a=1", &["a"]).unwrap().get_attribute("b").is_err());
+        assert!(Parser::new(b"a=1", &["a"])
+            .unwrap()
+            .get_attribute("b")
+            .is_err());
         // Wrong case.
         assert!(Parser::new(b"A=1", &["A"]).is_err());
         // Whitespace not allowed.
@@ -2303,7 +2444,12 @@ mod tests {
     // checkCompatibilityString (hpi_comp_string.cpp:80-100) end to end.
     #[test]
     fn check_compatibility_string_rules() {
-        let dd = DeviceDescriptor { size: 24, device_id: 0x643E, revision: 0, tile_count: 6 };
+        let dd = DeviceDescriptor {
+            size: 24,
+            device_id: 0x643E,
+            revision: 0,
+            tile_count: 6,
+        };
         // Good: LNL device, NPU4000 blob, 2 tiles, matching ELF ABI, older MI.
         assert!(check_compatibility_string(
             &dd,
@@ -2312,18 +2458,29 @@ mod tests {
         )
         .is_ok());
         // Wrong platform (npu=3720 vs hw NPU4000).
-        let e = check_compatibility_string(&dd, "npu=3720;t=2;elf=1.4.0;mi=11.4.10", None).unwrap_err();
+        let e =
+            check_compatibility_string(&dd, "npu=3720;t=2;elf=1.4.0;mi=11.4.10", None).unwrap_err();
         assert_eq!(e.kind, HpiErrorKind::CompatibilityError);
         // Tile count exceeds hardware (t=7 vs 6).
-        assert!(check_compatibility_string(&dd, "npu=4000;t=7;elf=1.4.0;mi=11.4.10", None).is_err());
+        assert!(
+            check_compatibility_string(&dd, "npu=4000;t=7;elf=1.4.0;mi=11.4.10", None).is_err()
+        );
         // ELF ABI major mismatch.
-        assert!(check_compatibility_string(&dd, "npu=4000;t=2;elf=2.4.0;mi=11.4.10", None).is_err());
+        assert!(
+            check_compatibility_string(&dd, "npu=4000;t=2;elf=2.4.0;mi=11.4.10", None).is_err()
+        );
         // ELF ABI blob minor newer than lib.
-        assert!(check_compatibility_string(&dd, "npu=4000;t=2;elf=1.5.0;mi=11.4.10", None).is_err());
+        assert!(
+            check_compatibility_string(&dd, "npu=4000;t=2;elf=1.5.0;mi=11.4.10", None).is_err()
+        );
         // MI major mismatch.
-        assert!(check_compatibility_string(&dd, "npu=4000;t=2;elf=1.4.0;mi=12.4.10", None).is_err());
+        assert!(
+            check_compatibility_string(&dd, "npu=4000;t=2;elf=1.4.0;mi=12.4.10", None).is_err()
+        );
         // MI blob minor newer than lib static (11.14.0).
-        assert!(check_compatibility_string(&dd, "npu=4000;t=2;elf=1.4.0;mi=11.15.0", None).is_err());
+        assert!(
+            check_compatibility_string(&dd, "npu=4000;t=2;elf=1.4.0;mi=11.15.0", None).is_err()
+        );
         // Explicit fw MI version overrides the static one.
         assert!(check_compatibility_string(
             &dd,
@@ -2332,12 +2489,22 @@ mod tests {
         )
         .is_ok());
         // Unknown attribute -> rejected.
-        assert!(check_compatibility_string(&dd, "npu=4000;t=2;elf=1.4.0;mi=11.4.10;extra=1", None).is_err());
+        assert!(
+            check_compatibility_string(&dd, "npu=4000;t=2;elf=1.4.0;mi=11.4.10;extra=1", None)
+                .is_err()
+        );
         // Missing required attribute.
         assert!(check_compatibility_string(&dd, "npu=4000;t=2;elf=1.4.0", None).is_err());
         // Unknown device ID -> UNKNOWN arch -> dispatch throws.
-        let bad = DeviceDescriptor { size: 24, device_id: 0xDEAD, revision: 0, tile_count: 6 };
-        assert!(check_compatibility_string(&bad, "npu=4000;t=2;elf=1.4.0;mi=11.4.10", None).is_err());
+        let bad = DeviceDescriptor {
+            size: 24,
+            device_id: 0xDEAD,
+            revision: 0,
+            tile_count: 6,
+        };
+        assert!(
+            check_compatibility_string(&bad, "npu=4000;t=2;elf=1.4.0;mi=11.4.10", None).is_err()
+        );
     }
 
     // setHostParsedInference (hpi_4000.cpp:111-136) on a host buffer.
@@ -2402,7 +2569,14 @@ mod tests {
         let mut pm = vec![0u8; size_of::<VpuPerformanceMetrics>()];
         pm[0..4].copy_from_slice(&999u32.to_le_bytes()); // freq_base
         hpi4000
-            .set_host_parsed_inference(&mut buf, &[1], &res_req, Some(&pm), &Version::new(11, 4, 10), pm.len() as u64)
+            .set_host_parsed_inference(
+                &mut buf,
+                &[1],
+                &res_req,
+                Some(&pm),
+                &Version::new(11, 4, 10),
+                pm.len() as u64,
+            )
             .unwrap();
         let hpi: VpuHostParsedInference = read_pod(&buf);
         let freq_base = hpi.performance_metrics.freq_base;
@@ -2410,7 +2584,14 @@ mod tests {
 
         // Perf section too small (hpi_4000.cpp:124-125).
         assert!(hpi4000
-            .set_host_parsed_inference(&mut buf, &[1], &res_req, Some(&pm[..16]), &Version::new(11, 4, 10), 16)
+            .set_host_parsed_inference(
+                &mut buf,
+                &[1],
+                &res_req,
+                Some(&pm[..16]),
+                &Version::new(11, 4, 10),
+                16
+            )
             .is_err());
         // Empty mapped_entry (hpi_4000.cpp:133).
         assert!(hpi4000
@@ -2427,16 +2608,42 @@ mod tests {
 
         // ABI note check (vpux_hpi.cpp:234-236): the blob's GNU ABI tag note
         // is 1.4.0, the NPU4000 lib is 1.4.0.
-        let elf_abi = HostParsedInference::read_versioning_info_from(&loader, NT_GNU_ABI_TAG).unwrap();
-        assert_eq!((elf_abi.get_major(), elf_abi.get_minor(), elf_abi.get_patch()), (1, 4, 0));
-        let lib_elf = get_arch_specific_hpi(ArchKind::Npu4000).unwrap().get_elf_lib_abi_version();
-        assert!(Version::check_version_compatibility(&lib_elf, &elf_abi, VersionType::ElfAbiVersion).is_ok());
+        let elf_abi =
+            HostParsedInference::read_versioning_info_from(&loader, NT_GNU_ABI_TAG).unwrap();
+        assert_eq!(
+            (
+                elf_abi.get_major(),
+                elf_abi.get_minor(),
+                elf_abi.get_patch()
+            ),
+            (1, 4, 0)
+        );
+        let lib_elf = get_arch_specific_hpi(ArchKind::Npu4000)
+            .unwrap()
+            .get_elf_lib_abi_version();
+        assert!(Version::check_version_compatibility(
+            &lib_elf,
+            &elf_abi,
+            VersionType::ElfAbiVersion
+        )
+        .is_ok());
 
         // MI note check (vpux_hpi.cpp:254-256): blob 11.4.10 vs lib 11.14.0.
-        let mi = HostParsedInference::read_versioning_info_from(&loader, NT_NPU_MPI_VERSION).unwrap();
-        assert_eq!((mi.get_major(), mi.get_minor(), mi.get_patch()), (11, 4, 10));
-        let lib_mi = get_arch_specific_hpi(ArchKind::Npu4000).unwrap().get_static_mi_version();
-        assert!(Version::check_version_compatibility(&lib_mi, &mi, VersionType::MappedInferenceVersion).is_ok());
+        let mi =
+            HostParsedInference::read_versioning_info_from(&loader, NT_NPU_MPI_VERSION).unwrap();
+        assert_eq!(
+            (mi.get_major(), mi.get_minor(), mi.get_patch()),
+            (11, 4, 10)
+        );
+        let lib_mi = get_arch_specific_hpi(ArchKind::Npu4000)
+            .unwrap()
+            .get_static_mi_version();
+        assert!(Version::check_version_compatibility(
+            &lib_mi,
+            &mi,
+            VersionType::MappedInferenceVersion
+        )
+        .is_ok());
 
         // readMetadata / readPlatformInfo / checkCompilerHash (vpux_hpi.cpp:238-242).
         let metadata = HostParsedInference::read_metadata_from(&loader).unwrap();

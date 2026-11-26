@@ -65,11 +65,19 @@ impl VpuEventCommand {
         }
 
         if !event_heap_bo.is_in_range(event_heap_ptr as *const c_void) {
-            log_e!("Pointer {:p} is not allocated within buffer", event_heap_ptr);
+            log_e!(
+                "Pointer {:p} is not allocated within buffer",
+                event_heap_ptr
+            );
             return None;
         }
 
-        log_m!(LOGM_VPU_CMD, "{} event ptr: {:p}", Self::get_event_command_str(cmd_type, event_state), event_heap_ptr);
+        log_m!(
+            LOGM_VPU_CMD,
+            "{} event ptr: {:p}",
+            Self::get_event_command_str(cmd_type, event_state),
+            event_heap_ptr
+        );
         Some(Arc::new(VpuEventCommand::new_event_state(
             s_type,
             cmd_type,
@@ -204,7 +212,10 @@ impl VpuEventCommand {
         }
 
         if !event_heap_bo.is_in_range(event_heap_ptr as *const c_void) {
-            log_e!("Pointer {:p} is not allocated within buffer", event_heap_ptr);
+            log_e!(
+                "Pointer {:p} is not allocated within buffer",
+                event_heap_ptr
+            );
             return None;
         }
 
@@ -232,7 +243,10 @@ impl VpuEventCommand {
         }
 
         if !event_heap_bo.is_in_range(event_heap_ptr as *const c_void) {
-            log_e!("Pointer {:p} is not allocated within buffer", event_heap_ptr);
+            log_e!(
+                "Pointer {:p} is not allocated within buffer",
+                event_heap_ptr
+            );
             return None;
         }
 
@@ -302,7 +316,10 @@ mod tests {
         let cs = VpuEventCommand::create_counter_signal(ptr, bo.clone(), &counter).unwrap();
         assert_eq!(counter.load(Ordering::Relaxed), 1);
         let bytes = cs.get_commit_stream();
-        assert_eq!(u32::from_ne_bytes(bytes[4..8].try_into().unwrap()), VPU_CMD_FENCE_SIGNAL_INCREMENT_BY_N_MASK);
+        assert_eq!(
+            u32::from_ne_bytes(bytes[4..8].try_into().unwrap()),
+            VPU_CMD_FENCE_SIGNAL_INCREMENT_BY_N_MASK
+        );
         assert_eq!(u64::from_ne_bytes(bytes[16..24].try_into().unwrap()), 1);
 
         let cw = VpuEventCommand::create_counter_wait(ptr, bo, &counter).unwrap();

@@ -206,7 +206,10 @@ impl VpuInferenceExecute {
     }
 
     /// inference_execute.cpp:105-141 setUpdates.
-    fn set_updates_impl(&self, updates_map: &crate::vpu::command::command::ArgumentUpdatesMap) -> bool {
+    fn set_updates_impl(
+        &self,
+        updates_map: &crate::vpu::command::command::ArgumentUpdatesMap,
+    ) -> bool {
         let num_input_args = self.inputs.borrow().len() as u32;
         let num_output_args = self.outputs.borrow().len() as u32;
         let num_args = num_input_args + num_output_args;
@@ -273,7 +276,8 @@ impl VpuInferenceExecute {
         command_buffer.replace_buffer_handles(&self.user_arg_handles.borrow(), &new_handles);
         *self.user_arg_handles.borrow_mut() = new_handles;
 
-        self.base.erase_associated_buffer_objects(self.user_arg_index);
+        self.base
+            .erase_associated_buffer_objects(self.user_arg_index);
         self.base.append_associate_buffer_objects(&user_args);
         true
     }
@@ -289,7 +293,8 @@ impl VpuInferenceExecute {
         cmd_buffer: &VpuCommandBuffer,
         scratch_buffers: &HashMap<BoType, Arc<VpuBufferObject>>,
     ) {
-        self.parser.update_shared_scratch_buffers(&self.hpi, scratch_buffers);
+        self.parser
+            .update_shared_scratch_buffers(&self.hpi, scratch_buffers);
         for (ty, scratch_buffer) in scratch_buffers {
             let handle = self
                 .last_scratch_bo_handle
@@ -298,7 +303,9 @@ impl VpuInferenceExecute {
                 .copied()
                 .unwrap_or(u32::MAX);
             cmd_buffer.replace_buffer_handles(&[handle], &[scratch_buffer.get_handle()]);
-            self.last_scratch_bo_handle.borrow_mut().insert(*ty, scratch_buffer.get_handle());
+            self.last_scratch_bo_handle
+                .borrow_mut()
+                .insert(*ty, scratch_buffer.get_handle());
         }
     }
 

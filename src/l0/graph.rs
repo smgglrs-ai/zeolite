@@ -212,7 +212,8 @@ pub struct ze_graph_argument_properties_3_t {
     pub quantZeroPoint: u8,
     pub dims_count: u32,
     pub debug_friendly_name: [c_char; ZE_MAX_GRAPH_ARGUMENT_NAME],
-    pub associated_tensor_names: [[c_char; ZE_MAX_GRAPH_ARGUMENT_NAME]; ZE_MAX_GRAPH_TENSOR_NAMES_SIZE],
+    pub associated_tensor_names:
+        [[c_char; ZE_MAX_GRAPH_ARGUMENT_NAME]; ZE_MAX_GRAPH_TENSOR_NAMES_SIZE],
     pub associated_tensor_names_count: u32,
 }
 
@@ -334,7 +335,10 @@ pub struct GraphBuildLog {
 impl GraphBuildLog {
     /// graph.cpp:56-57.
     pub fn new_boxed(p_context: *mut Context) -> Box<GraphBuildLog> {
-        Box::new(GraphBuildLog { p_context, log: Mutex::new(String::new()) })
+        Box::new(GraphBuildLog {
+            p_context,
+            log: Mutex::new(String::new()),
+        })
     }
 
     pub fn get_buffer(&self) -> &Mutex<String> {
@@ -436,7 +440,9 @@ impl Graph {
             if desc.pBuildFlags.is_null() {
                 String::new()
             } else {
-                CStr::from_ptr(desc.pBuildFlags).to_string_lossy().into_owned()
+                CStr::from_ptr(desc.pBuildFlags)
+                    .to_string_lossy()
+                    .into_owned()
             }
         };
         let ctx = unsafe { (*p_context).get_device_context().clone() };
@@ -511,16 +517,17 @@ impl Graph {
             // graph.cpp:118-130 — the ctor runs initialize(); on
             // DriverError lastFailLog = logBuffer.
             let mut log = String::new();
-            let result = match Graph::new_boxed(h_context as *mut Context, vpu_device, p_desc, &mut log) {
-                Ok(graph) => {
-                    *ph_graph = to_handle(graph.as_ref());
-                    context.append_object(to_handle(graph.as_ref()), drop_box_object::<Graph>);
-                    std::mem::forget(graph);
-                    log_m!(LOGM_GRAPH, "Graph created - {:p}", *ph_graph);
-                    ZE_RESULT_SUCCESS
-                }
-                Err(result) => result,
-            };
+            let result =
+                match Graph::new_boxed(h_context as *mut Context, vpu_device, p_desc, &mut log) {
+                    Ok(graph) => {
+                        *ph_graph = to_handle(graph.as_ref());
+                        context.append_object(to_handle(graph.as_ref()), drop_box_object::<Graph>);
+                        std::mem::forget(graph);
+                        log_m!(LOGM_GRAPH, "Graph created - {:p}", *ph_graph);
+                        ZE_RESULT_SUCCESS
+                    }
+                    Err(result) => result,
+                };
 
             if handed_to_user {
                 (*log_buffer).lock().unwrap().push_str(&log);
@@ -535,12 +542,20 @@ impl Graph {
     /// graph.cpp:134-138 destroy — the context object map drops the Box.
     pub fn destroy(&mut self) -> ze_result_t {
         unsafe { (*self.p_context).remove_object(self as *mut _ as *mut c_void) };
-        log_m!(LOGM_GRAPH, "Graph destroyed - {:p}", self as *const Graph as *mut c_void);
+        log_m!(
+            LOGM_GRAPH,
+            "Graph destroyed - {:p}",
+            self as *const Graph as *mut c_void
+        );
         ZE_RESULT_SUCCESS
     }
 
     /// graph.cpp:140-159 getNativeBinary.
-    pub fn get_native_binary(&self, p_size: *mut usize, p_graph_native_binary: *mut u8) -> ze_result_t {
+    pub fn get_native_binary(
+        &self,
+        p_size: *mut usize,
+        p_graph_native_binary: *mut u8,
+    ) -> ze_result_t {
         unsafe {
             if p_size.is_null() {
                 log_e!("Input size pointer is NULL");
@@ -557,14 +572,22 @@ impl Graph {
                 *p_size = blob.size();
             }
             if !p_graph_native_binary.is_null() {
-                std::ptr::copy_nonoverlapping(blob.ptr() as *const u8, p_graph_native_binary, *p_size);
+                std::ptr::copy_nonoverlapping(
+                    blob.ptr() as *const u8,
+                    p_graph_native_binary,
+                    *p_size,
+                );
             }
             ZE_RESULT_SUCCESS
         }
     }
 
     /// graph.cpp:161-166 getNativeBinary2.
-    pub fn get_native_binary2(&self, p_size: *mut usize, p_graph_native_binary: *mut *const u8) -> ze_result_t {
+    pub fn get_native_binary2(
+        &self,
+        p_size: *mut usize,
+        p_graph_native_binary: *mut *const u8,
+    ) -> ze_result_t {
         let blob = self.blob.as_ref().expect("blob");
         unsafe {
             *p_size = blob.size();
@@ -574,7 +597,11 @@ impl Graph {
     }
 
     /// graph.cpp:168-184 setArgumentValue.
-    pub fn set_argument_value(&mut self, arg_index: u32, p_arg_value: *const c_void) -> ze_result_t {
+    pub fn set_argument_value(
+        &mut self,
+        arg_index: u32,
+        p_arg_value: *const c_void,
+    ) -> ze_result_t {
         if p_arg_value.is_null() {
             return ZE_RESULT_ERROR_INVALID_NULL_POINTER;
         }
@@ -593,7 +620,11 @@ impl Graph {
     }
 
     /// graph.cpp:186-221 gatherArgumentValues (the pNext walker body).
-    fn gather_argument_values(graph: &mut Graph, p_next: *const c_void, arg_index: usize) -> Option<*const c_void> {
+    fn gather_argument_values(
+        graph: &mut Graph,
+        p_next: *const c_void,
+        arg_index: usize,
+    ) -> Option<*const c_void> {
         unsafe {
             let stype = *(p_next as *const u32);
             match stype {
@@ -619,7 +650,10 @@ impl Graph {
                     } else {
                         (&mut graph.output_strides, (arg_index - num_inputs) as u32)
                     };
-                    let mut strides = map.get(&key).copied().unwrap_or([0; ZE_MAX_GRAPH_ARGUMENT_DIMENSIONS_SIZE]);
+                    let mut strides = map
+                        .get(&key)
+                        .copied()
+                        .unwrap_or([0; ZE_MAX_GRAPH_ARGUMENT_DIMENSIONS_SIZE]);
                     for i in 0..strides.len() {
                         strides[i] = value.userStrides[i];
                     }
@@ -627,7 +661,10 @@ impl Graph {
                     Some(value.pNext)
                 }
                 _ => {
-                    log_e!("Invalid structure type ({:#x}) for zeGraphSetArgumentValue2", stype);
+                    log_e!(
+                        "Invalid structure type ({:#x}) for zeGraphSetArgumentValue2",
+                        stype
+                    );
                     None
                 }
             }
@@ -635,7 +672,11 @@ impl Graph {
     }
 
     /// graph.cpp:223-241 setArgumentValue2.
-    pub fn set_argument_value2(&mut self, arg_index: u32, p_arg_value: *const c_void) -> ze_result_t {
+    pub fn set_argument_value2(
+        &mut self,
+        arg_index: u32,
+        p_arg_value: *const c_void,
+    ) -> ze_result_t {
         if p_arg_value.is_null() {
             return ZE_RESULT_ERROR_INVALID_NULL_POINTER;
         }
@@ -646,7 +687,8 @@ impl Graph {
         if (arg_index as usize) < num_inputs {
             self.input_strides.remove(&arg_index);
         } else {
-            self.output_strides.remove(&((arg_index as usize - num_inputs) as u32));
+            self.output_strides
+                .remove(&((arg_index as usize - num_inputs) as u32));
         }
 
         // handleNestedStructs(pArgValue, gatherArgumentValues, ...)
@@ -692,7 +734,11 @@ impl Graph {
     }
 
     /// graph.cpp:267-283 gatherArgumentProperties (the pNext walker body).
-    fn gather_argument_properties(graph: &Graph, p_next: *mut c_void, arg_index: usize) -> Option<*mut c_void> {
+    fn gather_argument_properties(
+        graph: &Graph,
+        p_next: *mut c_void,
+        arg_index: usize,
+    ) -> Option<*mut c_void> {
         unsafe {
             let stype = *(p_next as *const u32);
             match stype {
@@ -703,16 +749,26 @@ impl Graph {
                     Some(prop.pNext)
                 }
                 _ => {
-                    log_e!("Invalid structure type ({:#x}) for zeGraphGetArgumentProperties", stype);
+                    log_e!(
+                        "Invalid structure type ({:#x}) for zeGraphGetArgumentProperties",
+                        stype
+                    );
                     None
                 }
             }
         }
     }
 
-    fn fill_common_arg_props(props: &GraphArgumentProperties, out_name: &mut [c_char; ZE_MAX_GRAPH_ARGUMENT_NAME],
-        out_type: &mut u32, out_dims: &mut [u32; ZE_MAX_GRAPH_ARGUMENT_DIMENSIONS_SIZE],
-        out_np: &mut u32, out_nl: &mut u32, out_dp: &mut u32, out_dl: &mut u32) {
+    fn fill_common_arg_props(
+        props: &GraphArgumentProperties,
+        out_name: &mut [c_char; ZE_MAX_GRAPH_ARGUMENT_NAME],
+        out_type: &mut u32,
+        out_dims: &mut [u32; ZE_MAX_GRAPH_ARGUMENT_DIMENSIONS_SIZE],
+        out_np: &mut u32,
+        out_nl: &mut u32,
+        out_dp: &mut u32,
+        out_dl: &mut u32,
+    ) {
         for (d, s) in out_name.iter_mut().zip(props.name.iter()) {
             *d = *s as c_char;
         }
@@ -725,19 +781,35 @@ impl Graph {
     }
 
     /// graph.cpp:285-314 getArgumentProperties.
-    pub fn get_argument_properties(&self, arg_index: u32, p: *mut ze_graph_argument_properties_t) -> ze_result_t {
+    pub fn get_argument_properties(
+        &self,
+        arg_index: u32,
+        p: *mut ze_graph_argument_properties_t,
+    ) -> ze_result_t {
         unsafe {
             if p.is_null() {
                 log_e!("Invalid pointer for argument properties");
                 return ZE_RESULT_ERROR_INVALID_NULL_POINTER;
             }
             if arg_index as usize >= self.argument_properties.len() {
-                log_e!("Invalid index (idx ({}) >= size ({}))", arg_index, self.argument_properties.len());
+                log_e!(
+                    "Invalid index (idx ({}) >= size ({}))",
+                    arg_index,
+                    self.argument_properties.len()
+                );
                 return ZE_RESULT_ERROR_INVALID_ARGUMENT;
             }
             let props = &self.argument_properties[arg_index as usize];
-            Self::fill_common_arg_props(props, &mut (*p).name, &mut (*p).type_, &mut (*p).dims,
-                &mut (*p).networkPrecision, &mut (*p).networkLayout, &mut (*p).devicePrecision, &mut (*p).deviceLayout);
+            Self::fill_common_arg_props(
+                props,
+                &mut (*p).name,
+                &mut (*p).type_,
+                &mut (*p).dims,
+                &mut (*p).networkPrecision,
+                &mut (*p).networkLayout,
+                &mut (*p).devicePrecision,
+                &mut (*p).deviceLayout,
+            );
 
             if (*p).stype == ZE_STRUCTURE_TYPE_GRAPH_ARGUMENT_PROPERTIES {
                 if !self.walk_arg_props_chain((*p).pNext, arg_index as usize) {
@@ -749,7 +821,11 @@ impl Graph {
     }
 
     /// graph.cpp:316-347 getArgumentProperties2.
-    pub fn get_argument_properties2(&self, arg_index: u32, p: *mut ze_graph_argument_properties_2_t) -> ze_result_t {
+    pub fn get_argument_properties2(
+        &self,
+        arg_index: u32,
+        p: *mut ze_graph_argument_properties_2_t,
+    ) -> ze_result_t {
         unsafe {
             if p.is_null() {
                 log_e!("Invalid pointer for argument properties");
@@ -759,8 +835,16 @@ impl Graph {
                 return ZE_RESULT_ERROR_INVALID_ARGUMENT;
             }
             let props = &self.argument_properties[arg_index as usize];
-            Self::fill_common_arg_props(props, &mut (*p).name, &mut (*p).type_, &mut (*p).dims,
-                &mut (*p).networkPrecision, &mut (*p).networkLayout, &mut (*p).devicePrecision, &mut (*p).deviceLayout);
+            Self::fill_common_arg_props(
+                props,
+                &mut (*p).name,
+                &mut (*p).type_,
+                &mut (*p).dims,
+                &mut (*p).networkPrecision,
+                &mut (*p).networkLayout,
+                &mut (*p).devicePrecision,
+                &mut (*p).deviceLayout,
+            );
             (*p).quantReverseScale = props.quant_reverse_scale;
             (*p).quantZeroPoint = props.quant_zero_point;
 
@@ -774,7 +858,11 @@ impl Graph {
     }
 
     /// graph.cpp:349-389 getArgumentProperties3.
-    pub fn get_argument_properties3(&self, arg_index: u32, p: *mut ze_graph_argument_properties_3_t) -> ze_result_t {
+    pub fn get_argument_properties3(
+        &self,
+        arg_index: u32,
+        p: *mut ze_graph_argument_properties_3_t,
+    ) -> ze_result_t {
         unsafe {
             if p.is_null() {
                 log_e!("Invalid pointer for argument properties");
@@ -784,13 +872,28 @@ impl Graph {
                 return ZE_RESULT_ERROR_INVALID_ARGUMENT;
             }
             let props = &self.argument_properties[arg_index as usize];
-            Self::fill_common_arg_props(props, &mut (*p).name, &mut (*p).type_, &mut (*p).dims,
-                &mut (*p).networkPrecision, &mut (*p).networkLayout, &mut (*p).devicePrecision, &mut (*p).deviceLayout);
+            Self::fill_common_arg_props(
+                props,
+                &mut (*p).name,
+                &mut (*p).type_,
+                &mut (*p).dims,
+                &mut (*p).networkPrecision,
+                &mut (*p).networkLayout,
+                &mut (*p).devicePrecision,
+                &mut (*p).deviceLayout,
+            );
             (*p).quantReverseScale = props.quant_reverse_scale;
             (*p).quantZeroPoint = props.quant_zero_point;
-            (*p).dims_count = props.dims_count.min(ZE_MAX_GRAPH_ARGUMENT_DIMENSIONS_SIZE as u32);
-            (*p).debug_friendly_name.clone_from_slice(&props.debug_friendly_name.map(|b| b as c_char));
-            for (d, s) in (*p).associated_tensor_names.iter_mut().zip(props.associated_tensor_names.iter()) {
+            (*p).dims_count = props
+                .dims_count
+                .min(ZE_MAX_GRAPH_ARGUMENT_DIMENSIONS_SIZE as u32);
+            (*p).debug_friendly_name
+                .clone_from_slice(&props.debug_friendly_name.map(|b| b as c_char));
+            for (d, s) in (*p)
+                .associated_tensor_names
+                .iter_mut()
+                .zip(props.associated_tensor_names.iter())
+            {
                 *d = s.map(|b| b as c_char);
             }
             (*p).associated_tensor_names_count = props.associated_tensor_names_count;
@@ -805,7 +908,11 @@ impl Graph {
     }
 
     /// graph.cpp:391-417 getArgumentProperties4.
-    pub fn get_argument_properties4(&self, arg_index: u32, p: *mut ze_graph_argument_properties_4_t) -> ze_result_t {
+    pub fn get_argument_properties4(
+        &self,
+        arg_index: u32,
+        p: *mut ze_graph_argument_properties_4_t,
+    ) -> ze_result_t {
         unsafe {
             if p.is_null() {
                 log_e!("Invalid pointer for argument properties");
@@ -853,7 +960,11 @@ impl Graph {
         p_names: *mut c_char,
     ) -> ze_result_t {
         if arg_index as usize >= self.argument_properties.len() {
-            log_e!("Invalid index (idx ({}) >= size ({}))", arg_index, self.argument_properties.len());
+            log_e!(
+                "Invalid index (idx ({}) >= size ({}))",
+                arg_index,
+                self.argument_properties.len()
+            );
             return ZE_RESULT_ERROR_INVALID_ARGUMENT;
         }
         unsafe {
@@ -865,16 +976,25 @@ impl Graph {
             let props = &self.argument_properties[arg_index as usize];
             let (name, size): (*const u8, usize) = match name_type {
                 ZE_GRAPH_ARGUMENT_NAME => {
-                    let len = props.name.iter().position(|&b| b == 0).unwrap_or(props.name.len());
+                    let len = props
+                        .name
+                        .iter()
+                        .position(|&b| b == 0)
+                        .unwrap_or(props.name.len());
                     (props.name.as_ptr(), len + 1)
                 }
                 ZE_GRAPH_ARGUMENT_DEBUG_FRIENDLY_NAME => {
-                    let len = props.debug_friendly_name.iter().position(|&b| b == 0).unwrap_or(props.debug_friendly_name.len());
+                    let len = props
+                        .debug_friendly_name
+                        .iter()
+                        .position(|&b| b == 0)
+                        .unwrap_or(props.debug_friendly_name.len());
                     (props.debug_friendly_name.as_ptr(), len + 1)
                 }
-                ZE_GRAPH_ARGUMENT_ASSOCIATED_TENSOR_NAMES => {
-                    (props.associated_tensor_names.as_ptr() as *const u8, std::mem::size_of_val(&props.associated_tensor_names))
-                }
+                ZE_GRAPH_ARGUMENT_ASSOCIATED_TENSOR_NAMES => (
+                    props.associated_tensor_names.as_ptr() as *const u8,
+                    std::mem::size_of_val(&props.associated_tensor_names),
+                ),
                 _ => {
                     log_e!("Invalid name type ({:x})", name_type);
                     return ZE_RESULT_ERROR_INVALID_ENUMERATION;
@@ -893,14 +1013,22 @@ impl Graph {
 
     /// graph.cpp:468-489 getArgumentMetadata — the caller's stype/pNext are
     /// preserved across the struct copy (graph.cpp:482-487).
-    pub fn get_argument_metadata(&self, arg_index: u32, p: *mut ze_graph_argument_metadata_t) -> ze_result_t {
+    pub fn get_argument_metadata(
+        &self,
+        arg_index: u32,
+        p: *mut ze_graph_argument_metadata_t,
+    ) -> ze_result_t {
         unsafe {
             if p.is_null() {
                 log_e!("Invalid pointer for argument properties");
                 return ZE_RESULT_ERROR_INVALID_NULL_POINTER;
             }
             if arg_index as usize >= self.argument_metadata.len() {
-                log_e!("Invalid index (idx ({}) >= size ({}))", arg_index, self.argument_metadata.len());
+                log_e!(
+                    "Invalid index (idx ({}) >= size ({}))",
+                    arg_index,
+                    self.argument_metadata.len()
+                );
                 return ZE_RESULT_ERROR_INVALID_ARGUMENT;
             }
 
@@ -935,7 +1063,10 @@ impl Graph {
             return ZE_RESULT_ERROR_DEVICE_LOST;
         }
         if self.profiling_output_size == 0 {
-            log_m!(LOGM_GRAPH, "GraphProfiling is not available for this inference");
+            log_m!(
+                LOGM_GRAPH,
+                "GraphProfiling is not available for this inference"
+            );
             return ZE_RESULT_ERROR_NOT_AVAILABLE;
         }
         if count == 0 {
@@ -976,18 +1107,25 @@ impl Graph {
         let key = pool.as_ref() as *const GraphProfilingPool as usize;
         pools.insert(key, pool);
         unsafe { *ph_profiling_pool = key as Handle };
-        log_m!(LOGM_GRAPH, "GraphProfilingPool created - {:p}", key as *const c_void);
+        log_m!(
+            LOGM_GRAPH,
+            "GraphProfilingPool created - {:p}",
+            key as *const c_void
+        );
         ZE_RESULT_SUCCESS
     }
 
     /// graph.cpp:543-553 getProfilingDataProperties (static).
-    pub fn get_profiling_data_properties(p: *mut crate::l0::profiling_data::ze_device_profiling_data_properties_t) -> ze_result_t {
+    pub fn get_profiling_data_properties(
+        p: *mut crate::l0::profiling_data::ze_device_profiling_data_properties_t,
+    ) -> ze_result_t {
         unsafe {
             if p.is_null() {
                 log_e!("Invalid profiling data properties pointer");
                 return ZE_RESULT_ERROR_INVALID_NULL_POINTER;
             }
-            (*p).extensionVersion = crate::l0::profiling_data::ZE_PROFILING_DATA_EXT_VERSION_CURRENT;
+            (*p).extensionVersion =
+                crate::l0::profiling_data::ZE_PROFILING_DATA_EXT_VERSION_CURRENT;
             ZE_RESULT_SUCCESS
         }
     }
@@ -1045,10 +1183,7 @@ impl Graph {
 
             // getDeviceGraphProperties over the shared prefix (graph.cpp:
             // 587-589 reinterpret_cast — the layouts share the first fields).
-            Self::get_device_graph_properties(
-                h_device,
-                p as *mut ze_device_graph_properties_t,
-            );
+            Self::get_device_graph_properties(h_device, p as *mut ze_device_graph_properties_t);
 
             let device = from_handle::<Device>(h_device).expect("bad device handle");
             let vdev = match device.get_vpu_device() {
@@ -1076,7 +1211,10 @@ impl Graph {
 
     /// graph.hpp:148 getCompatibilityString.
     pub fn get_compatibility_string(&self) -> String {
-        self.blob.as_ref().map(|b| b.compatibility_string.clone()).unwrap_or_default()
+        self.blob
+            .as_ref()
+            .map(|b| b.compatibility_string.clone())
+            .unwrap_or_default()
     }
 
     pub fn get_profiling_output_size(&self) -> u32 {
@@ -1153,7 +1291,11 @@ impl Graph {
             let value = get_value(&mut options_from_env);
             match options.get(&key) {
                 None => {
-                    crate::log_w!("Compilation option added from environment variable {} = {}", key, value);
+                    crate::log_w!(
+                        "Compilation option added from environment variable {} = {}",
+                        key,
+                        value
+                    );
                     options.insert(key, value);
                 }
                 Some(old) => {
@@ -1190,7 +1332,10 @@ impl Graph {
         unsafe {
             if self.desc.flags & ZE_GRAPH_FLAG_INPUT_GRAPH_PERSISTENT != 0 {
                 // Check if buffer is allocated in NPU address space (:705-715).
-                if let Some(bo) = self.ctx.find_buffer_object(self.desc.pInput as *const c_void) {
+                if let Some(bo) = self
+                    .ctx
+                    .find_buffer_object(self.desc.pInput as *const c_void)
+                {
                     log_m!(LOGM_GRAPH,
                         "Got native blob, buffer imported by user, cpu va: {:p}, npu va: {:#x}, size: {}",
                         self.desc.pInput as *const c_void, bo.get_vpu_addr(), bo.get_alloc_size());
@@ -1219,9 +1364,12 @@ impl Graph {
         // C++ borrows the user pointer; the Rust BlobContainer owns a copy
         // (the Stage-4 ownership model — same hasBackingStore semantics:
         // false).
-        log_m!(LOGM_GRAPH,
+        log_m!(
+            LOGM_GRAPH,
             "Got native blob, buffer not imported, cpu va: {:p}, size: {}",
-            self.desc.pInput as *const c_void, self.desc.inputSize);
+            self.desc.pInput as *const c_void,
+            self.desc.inputSize
+        );
         Arc::new(BlobContainer::new_borrowed(self.input_bytes().to_vec()))
     }
 
@@ -1245,9 +1393,12 @@ impl Graph {
                 let blob_mut = Arc::as_ptr(blob) as *mut BlobContainer;
                 (*blob_mut).set_npu_buffer(bo);
             } else {
-                log_m!(LOGM_GRAPH,
+                log_m!(
+                    LOGM_GRAPH,
                     "Got NGraph blob, buffer not imported, cpu va: {:p}, size: {}",
-                    blob.ptr() as *const c_void, blob.size());
+                    blob.ptr() as *const c_void,
+                    blob.size()
+                );
             }
         }
     }
@@ -1282,11 +1433,17 @@ impl Graph {
             let ret = compiler::get_compiler_properties(&hw_info, &mut vcl_prop);
             key = disk_cache.lock().unwrap().compute_key(
                 &self.desc,
-                if ret == ZE_RESULT_SUCCESS { Some(&vcl_prop) } else { None },
+                if ret == ZE_RESULT_SUCCESS {
+                    Some(&vcl_prop)
+                } else {
+                    None
+                },
             );
             if let Some(blob) = disk_cache.lock().unwrap().get_blob(&key) {
                 log.push_str("ZE DynamicCaching cache_status_t: cache_status_t::found\n");
-                with_last_fail_log(|l| *l = "ZE DynamicCaching cache_status_t: cache_status_t::found\n".to_string());
+                with_last_fail_log(|l| {
+                    *l = "ZE DynamicCaching cache_status_t: cache_status_t::found\n".to_string()
+                });
                 self.prop_flags |= ZE_GRAPH_PROPERTIES_FLAG_LOADED_FROM_CACHE;
                 Self::add_imported_buffer_from_blob(&self.ctx, &blob);
                 return Ok(blob);
@@ -1294,7 +1451,13 @@ impl Graph {
         }
 
         let mut compiled: Option<compiler::CompiledBlob> = None;
-        let ret = compiler::get_compiled_blob(&hw_info, self.input_bytes(), &self.build_flags, &mut compiled, log);
+        let ret = compiler::get_compiled_blob(
+            &hw_info,
+            self.input_bytes(),
+            &self.build_flags,
+            &mut compiled,
+            log,
+        );
         let compiled = match (ret, compiled) {
             (ZE_RESULT_SUCCESS, Some(b)) => b,
             (ret, _) => {
@@ -1309,7 +1472,9 @@ impl Graph {
         if !cache_disabled {
             blob = disk_cache.lock().unwrap().set_blob(&key, blob);
             log.push_str("ZE DynamicCaching cache_status_t: cache_status_t::stored\n");
-            with_last_fail_log(|l| *l = "ZE DynamicCaching cache_status_t: cache_status_t::stored\n".to_string());
+            with_last_fail_log(|l| {
+                *l = "ZE DynamicCaching cache_status_t: cache_status_t::stored\n".to_string()
+            });
         }
 
         Self::add_imported_buffer_from_blob(&self.ctx, &blob);
@@ -1364,11 +1529,10 @@ impl Graph {
         }
 
         let factory: HostParsedInferenceFactory = vpux_hpi::hpi_factory;
-        let parser = ElfParser::get_elf_parser(&self.ctx, blob, log, &factory)
-            .map_err(|e| {
-                log_e!("Failed to get parser");
-                elf_err_result(&e)
-            })?;
+        let parser = ElfParser::get_elf_parser(&self.ctx, blob, log, &factory).map_err(|e| {
+            log_e!("Failed to get parser");
+            elf_err_result(&e)
+        })?;
 
         let mut parser = parser;
         let (props, metadata, profiling_output_size) = parser.parse().map_err(|e| {
@@ -1406,8 +1570,14 @@ impl Graph {
     /// initialize command (elf_parser.cpp:1145-1152 returns an empty
     /// VPUCommand the job ignores); the Rust returns the initialize result
     /// and no command (judgment call: identical command-buffer bytes).
-    pub fn allocate_graph_init_command(&self) -> Result<Option<Arc<dyn crate::vpu::command::command::Command>>, ze_result_t> {
-        self.parser.as_ref().expect("parser").allocate_init_command().map_err(|e| elf_err_result(&e))?;
+    pub fn allocate_graph_init_command(
+        &self,
+    ) -> Result<Option<Arc<dyn crate::vpu::command::command::Command>>, ze_result_t> {
+        self.parser
+            .as_ref()
+            .expect("parser")
+            .allocate_init_command()
+            .map_err(|e| elf_err_result(&e))?;
         Ok(None)
     }
 
@@ -1471,7 +1641,8 @@ impl Graph {
         p_supported_options: *mut c_char,
     ) -> ze_result_t {
         unsafe {
-            if !(ZE_DEVICE_COMPILER_INFO_SPIRV_CAPABILITIES..=ZE_DEVICE_COMPILER_INFO_DRIVER_OPTIONS)
+            if !(ZE_DEVICE_COMPILER_INFO_SPIRV_CAPABILITIES
+                ..=ZE_DEVICE_COMPILER_INFO_DRIVER_OPTIONS)
                 .contains(&type_)
             {
                 log_e!("Invalid compiler info type: {:#x}", type_);
@@ -1504,7 +1675,11 @@ impl Graph {
                         tile_config: vdev.get_hw_info().tile_config,
                     });
                     let mut size = 0usize;
-                    let ret = compiler::get_supported_options(hw_info.as_ref().unwrap(), &mut size, std::ptr::null_mut());
+                    let ret = compiler::get_supported_options(
+                        hw_info.as_ref().unwrap(),
+                        &mut size,
+                        std::ptr::null_mut(),
+                    );
                     if ret != ZE_RESULT_SUCCESS {
                         return ret;
                     }
@@ -1526,7 +1701,11 @@ impl Graph {
                 return ZE_RESULT_SUCCESS;
             }
 
-            compiler::get_supported_options(hw_info.as_ref().unwrap(), &mut *p_size, p_supported_options as *mut u8)
+            compiler::get_supported_options(
+                hw_info.as_ref().unwrap(),
+                &mut *p_size,
+                p_supported_options as *mut u8,
+            )
         }
     }
 
@@ -1674,7 +1853,9 @@ impl QueryNetwork {
             let build_flags = if desc.pBuildFlags.is_null() {
                 String::new()
             } else {
-                CStr::from_ptr(desc.pBuildFlags).to_string_lossy().into_owned()
+                CStr::from_ptr(desc.pBuildFlags)
+                    .to_string_lossy()
+                    .into_owned()
             };
             let options = CString::new(build_flags.clone()).unwrap_or_default();
             let query_desc = compiler::vcl_query_desc_t {
@@ -1697,7 +1878,10 @@ impl QueryNetwork {
                 context: h_context as *mut Context,
             });
             *ph_graph_query_network = to_handle(query_network.as_ref());
-            context.append_object(to_handle(query_network.as_ref()), drop_box_object::<QueryNetwork>);
+            context.append_object(
+                to_handle(query_network.as_ref()),
+                drop_box_object::<QueryNetwork>,
+            );
             Box::leak(query_network);
             ZE_RESULT_SUCCESS
         }
@@ -1717,7 +1901,11 @@ impl QueryNetwork {
     }
 
     /// query_network.cpp:82-89 getSupportedLayers.
-    pub fn get_supported_layers(&self, p_size: *mut usize, p_supported_layers: *mut c_char) -> ze_result_t {
+    pub fn get_supported_layers(
+        &self,
+        p_size: *mut usize,
+        p_supported_layers: *mut c_char,
+    ) -> ze_result_t {
         let mut size = unsafe { *p_size } as u64;
         let ret = compiler::query_network(self.query, p_supported_layers as *mut u8, &mut size);
         unsafe { *p_size = size as usize };
@@ -1745,7 +1933,12 @@ unsafe fn validate_graph_structure(
         if stype.is_null() {
             return ZE_RESULT_ERROR_INVALID_NULL_POINTER;
         }
-        if !get_instance().lock().unwrap().get_env_variables().extension_validation {
+        if !get_instance()
+            .lock()
+            .unwrap()
+            .get_env_variables()
+            .extension_validation
+        {
             return ZE_RESULT_SUCCESS;
         }
         if *stype != expected_stype {
@@ -1783,11 +1976,19 @@ pub unsafe extern "C" fn zeGraphCreate(
             return ret;
         }
 
-        let ret = crate::l0::zet::translate_handle(crate::l0::zet::ZEL_HANDLE_CONTEXT, h_context, null_mut_out());
+        let ret = crate::l0::zet::translate_handle(
+            crate::l0::zet::ZEL_HANDLE_CONTEXT,
+            h_context,
+            null_mut_out(),
+        );
         if ret != ZE_RESULT_SUCCESS {
             return ret;
         }
-        let ret = crate::l0::zet::translate_handle(crate::l0::zet::ZEL_HANDLE_DEVICE, h_device, null_mut_out());
+        let ret = crate::l0::zet::translate_handle(
+            crate::l0::zet::ZEL_HANDLE_DEVICE,
+            h_device,
+            null_mut_out(),
+        );
         if ret != ZE_RESULT_SUCCESS {
             return ret;
         }
@@ -1816,7 +2017,9 @@ pub unsafe extern "C" fn zeGraphDestroy(h_graph: ze_graph_handle_t) -> ze_result
         if h_graph.is_null() {
             return ZE_RESULT_ERROR_INVALID_NULL_HANDLE;
         }
-        from_handle_mut::<Graph>(h_graph).expect("bad graph handle").destroy()
+        from_handle_mut::<Graph>(h_graph)
+            .expect("bad graph handle")
+            .destroy()
     }
 }
 
@@ -1830,12 +2033,18 @@ pub unsafe extern "C" fn zeGraphGetProperties(
         if h_graph.is_null() {
             return ZE_RESULT_ERROR_INVALID_NULL_HANDLE;
         }
-        let ret = validate_graph_structure(&(*p_graph_properties).stype, (*p_graph_properties).pNext,
-            ZE_STRUCTURE_TYPE_GRAPH_PROPERTIES, &[]);
+        let ret = validate_graph_structure(
+            &(*p_graph_properties).stype,
+            (*p_graph_properties).pNext,
+            ZE_STRUCTURE_TYPE_GRAPH_PROPERTIES,
+            &[],
+        );
         if ret != ZE_RESULT_SUCCESS {
             return ret;
         }
-        from_handle::<Graph>(h_graph).expect("bad graph handle").get_properties(p_graph_properties)
+        from_handle::<Graph>(h_graph)
+            .expect("bad graph handle")
+            .get_properties(p_graph_properties)
     }
 }
 
@@ -1849,12 +2058,18 @@ pub unsafe extern "C" fn zeGraphGetProperties2(
         if h_graph.is_null() {
             return ZE_RESULT_ERROR_INVALID_NULL_HANDLE;
         }
-        let ret = validate_graph_structure(&(*p_graph_properties).stype, (*p_graph_properties).pNext,
-            ZE_STRUCTURE_TYPE_GRAPH_PROPERTIES_2, &[]);
+        let ret = validate_graph_structure(
+            &(*p_graph_properties).stype,
+            (*p_graph_properties).pNext,
+            ZE_STRUCTURE_TYPE_GRAPH_PROPERTIES_2,
+            &[],
+        );
         if ret != ZE_RESULT_SUCCESS {
             return ret;
         }
-        from_handle::<Graph>(h_graph).expect("bad graph handle").get_properties2(p_graph_properties)
+        from_handle::<Graph>(h_graph)
+            .expect("bad graph handle")
+            .get_properties2(p_graph_properties)
     }
 }
 
@@ -1868,12 +2083,18 @@ pub unsafe extern "C" fn zeGraphGetProperties3(
         if h_graph.is_null() {
             return ZE_RESULT_ERROR_INVALID_NULL_HANDLE;
         }
-        let ret = validate_graph_structure(&(*p_graph_properties).stype, (*p_graph_properties).pNext,
-            ZE_STRUCTURE_TYPE_GRAPH_PROPERTIES_3, &[]);
+        let ret = validate_graph_structure(
+            &(*p_graph_properties).stype,
+            (*p_graph_properties).pNext,
+            ZE_STRUCTURE_TYPE_GRAPH_PROPERTIES_3,
+            &[],
+        );
         if ret != ZE_RESULT_SUCCESS {
             return ret;
         }
-        from_handle::<Graph>(h_graph).expect("bad graph handle").get_properties3(p_graph_properties)
+        from_handle::<Graph>(h_graph)
+            .expect("bad graph handle")
+            .get_properties3(p_graph_properties)
     }
 }
 
@@ -1888,10 +2109,12 @@ pub unsafe extern "C" fn zeGraphGetArgumentProperties(
         if h_graph.is_null() {
             return ZE_RESULT_ERROR_INVALID_NULL_HANDLE;
         }
-        let ret = validate_graph_structure(&(*p_graph_argument_properties).stype,
+        let ret = validate_graph_structure(
+            &(*p_graph_argument_properties).stype,
             (*p_graph_argument_properties).pNext,
             ZE_STRUCTURE_TYPE_GRAPH_ARGUMENT_PROPERTIES,
-            &[ZE_STRUCTURE_TYPE_GRAPH_ARGUMENT_PROPERTY_STRIDES]);
+            &[ZE_STRUCTURE_TYPE_GRAPH_ARGUMENT_PROPERTY_STRIDES],
+        );
         if ret != ZE_RESULT_SUCCESS {
             return ret;
         }
@@ -1993,7 +2216,9 @@ pub unsafe extern "C" fn zeGraphInitialize(h_graph: ze_graph_handle_t) -> ze_res
         if h_graph.is_null() {
             return ZE_RESULT_ERROR_INVALID_NULL_HANDLE;
         }
-        from_handle::<Graph>(h_graph).expect("bad graph handle").parser_initialize()
+        from_handle::<Graph>(h_graph)
+            .expect("bad graph handle")
+            .parser_initialize()
     }
 }
 
@@ -2044,7 +2269,13 @@ pub unsafe extern "C" fn zeAppendGraphExecute(
         }
         from_handle::<CommandList>(h_command_list)
             .expect("bad command list handle")
-            .append_graph_execute(h_graph, h_profiling_query, h_signal_event, num_wait_events, ph_wait_events)
+            .append_graph_execute(
+                h_graph,
+                h_profiling_query,
+                h_signal_event,
+                num_wait_events,
+                ph_wait_events,
+            )
     }
 }
 
@@ -2095,13 +2326,20 @@ pub unsafe extern "C" fn zeDeviceGetGraphProperties(
         if h_device.is_null() {
             return ZE_RESULT_ERROR_INVALID_NULL_HANDLE;
         }
-        let ret = crate::l0::zet::translate_handle(crate::l0::zet::ZEL_HANDLE_DEVICE, h_device, null_mut_out());
+        let ret = crate::l0::zet::translate_handle(
+            crate::l0::zet::ZEL_HANDLE_DEVICE,
+            h_device,
+            null_mut_out(),
+        );
         if ret != ZE_RESULT_SUCCESS {
             return ret;
         }
-        let ret = validate_graph_structure(&(*p_device_graph_properties).stype,
+        let ret = validate_graph_structure(
+            &(*p_device_graph_properties).stype,
             (*p_device_graph_properties).pNext,
-            ZE_STRUCTURE_TYPE_DEVICE_GRAPH_PROPERTIES, &[]);
+            ZE_STRUCTURE_TYPE_DEVICE_GRAPH_PROPERTIES,
+            &[],
+        );
         if ret != ZE_RESULT_SUCCESS {
             return ret;
         }
@@ -2119,13 +2357,20 @@ pub unsafe extern "C" fn zeDeviceGetGraphProperties2(
         if h_device.is_null() {
             return ZE_RESULT_ERROR_INVALID_NULL_HANDLE;
         }
-        let ret = validate_graph_structure(&(*p_device_graph_properties_2).stype,
+        let ret = validate_graph_structure(
+            &(*p_device_graph_properties_2).stype,
             (*p_device_graph_properties_2).pNext,
-            ZE_STRUCTURE_TYPE_DEVICE_GRAPH_PROPERTIES_2, &[]);
+            ZE_STRUCTURE_TYPE_DEVICE_GRAPH_PROPERTIES_2,
+            &[],
+        );
         if ret != ZE_RESULT_SUCCESS {
             return ret;
         }
-        let ret = crate::l0::zet::translate_handle(crate::l0::zet::ZEL_HANDLE_DEVICE, h_device, null_mut_out());
+        let ret = crate::l0::zet::translate_handle(
+            crate::l0::zet::ZEL_HANDLE_DEVICE,
+            h_device,
+            null_mut_out(),
+        );
         if ret != ZE_RESULT_SUCCESS {
             return ret;
         }
@@ -2144,9 +2389,12 @@ pub unsafe extern "C" fn zeGraphGetArgumentMetadata(
         if h_graph.is_null() {
             return ZE_RESULT_ERROR_INVALID_NULL_HANDLE;
         }
-        let ret = validate_graph_structure(&(*p_graph_argument_metadata).stype,
+        let ret = validate_graph_structure(
+            &(*p_graph_argument_metadata).stype,
             (*p_graph_argument_metadata).pNext,
-            ZE_STRUCTURE_TYPE_GRAPH_ARGUMENT_METADATA, &[]);
+            ZE_STRUCTURE_TYPE_GRAPH_ARGUMENT_METADATA,
+            &[],
+        );
         if ret != ZE_RESULT_SUCCESS {
             return ret;
         }
@@ -2167,10 +2415,12 @@ pub unsafe extern "C" fn zeGraphGetArgumentProperties2(
         if h_graph.is_null() {
             return ZE_RESULT_ERROR_INVALID_NULL_HANDLE;
         }
-        let ret = validate_graph_structure(&(*p_graph_argument_properties).stype,
+        let ret = validate_graph_structure(
+            &(*p_graph_argument_properties).stype,
             (*p_graph_argument_properties).pNext,
             ZE_STRUCTURE_TYPE_GRAPH_ARGUMENT_PROPERTIES_2,
-            &[ZE_STRUCTURE_TYPE_GRAPH_ARGUMENT_PROPERTY_STRIDES]);
+            &[ZE_STRUCTURE_TYPE_GRAPH_ARGUMENT_PROPERTY_STRIDES],
+        );
         if ret != ZE_RESULT_SUCCESS {
             return ret;
         }
@@ -2191,10 +2441,12 @@ pub unsafe extern "C" fn zeGraphGetArgumentProperties3(
         if h_graph.is_null() {
             return ZE_RESULT_ERROR_INVALID_NULL_HANDLE;
         }
-        let ret = validate_graph_structure(&(*p_graph_argument_properties).stype,
+        let ret = validate_graph_structure(
+            &(*p_graph_argument_properties).stype,
             (*p_graph_argument_properties).pNext,
             ZE_STRUCTURE_TYPE_GRAPH_ARGUMENT_PROPERTIES_3,
-            &[ZE_STRUCTURE_TYPE_GRAPH_ARGUMENT_PROPERTY_STRIDES]);
+            &[ZE_STRUCTURE_TYPE_GRAPH_ARGUMENT_PROPERTY_STRIDES],
+        );
         if ret != ZE_RESULT_SUCCESS {
             return ret;
         }
@@ -2215,10 +2467,12 @@ pub unsafe extern "C" fn zeGraphGetArgumentProperties4(
         if h_graph.is_null() {
             return ZE_RESULT_ERROR_INVALID_NULL_HANDLE;
         }
-        let ret = validate_graph_structure(&(*p_graph_argument_properties).stype,
+        let ret = validate_graph_structure(
+            &(*p_graph_argument_properties).stype,
             (*p_graph_argument_properties).pNext,
             ZE_STRUCTURE_TYPE_GRAPH_ARGUMENT_PROPERTIES_4,
-            &[ZE_STRUCTURE_TYPE_GRAPH_ARGUMENT_PROPERTY_STRIDES]);
+            &[ZE_STRUCTURE_TYPE_GRAPH_ARGUMENT_PROPERTY_STRIDES],
+        );
         if ret != ZE_RESULT_SUCCESS {
             return ret;
         }
@@ -2256,8 +2510,12 @@ pub unsafe extern "C" fn zeGraphQueryNetworkCreate(
     ph_graph_query_network: *mut ze_graph_query_network_handle_t,
 ) -> ze_result_t {
     unsafe {
-        let ret = validate_graph_structure(&(*p_desc).stype, (*p_desc).pNext,
-            ZE_STRUCTURE_TYPE_GRAPH_DESC, &[ZE_STRUCTURE_TYPE_GRAPH_INPUT_HASH]);
+        let ret = validate_graph_structure(
+            &(*p_desc).stype,
+            (*p_desc).pNext,
+            ZE_STRUCTURE_TYPE_GRAPH_DESC,
+            &[ZE_STRUCTURE_TYPE_GRAPH_INPUT_HASH],
+        );
         if ret != ZE_RESULT_SUCCESS {
             return ret;
         }
@@ -2336,16 +2594,28 @@ pub unsafe extern "C" fn zeGraphCreate2(
         if h_device.is_null() || h_context.is_null() {
             return ZE_RESULT_ERROR_INVALID_NULL_HANDLE;
         }
-        let ret = validate_graph_structure(&(*desc).stype, (*desc).pNext,
-            ZE_STRUCTURE_TYPE_GRAPH_DESC_2, &[ZE_STRUCTURE_TYPE_GRAPH_INPUT_HASH]);
+        let ret = validate_graph_structure(
+            &(*desc).stype,
+            (*desc).pNext,
+            ZE_STRUCTURE_TYPE_GRAPH_DESC_2,
+            &[ZE_STRUCTURE_TYPE_GRAPH_INPUT_HASH],
+        );
         if ret != ZE_RESULT_SUCCESS {
             return ret;
         }
-        let ret = crate::l0::zet::translate_handle(crate::l0::zet::ZEL_HANDLE_CONTEXT, h_context, null_mut_out());
+        let ret = crate::l0::zet::translate_handle(
+            crate::l0::zet::ZEL_HANDLE_CONTEXT,
+            h_context,
+            null_mut_out(),
+        );
         if ret != ZE_RESULT_SUCCESS {
             return ret;
         }
-        let ret = crate::l0::zet::translate_handle(crate::l0::zet::ZEL_HANDLE_DEVICE, h_device, null_mut_out());
+        let ret = crate::l0::zet::translate_handle(
+            crate::l0::zet::ZEL_HANDLE_DEVICE,
+            h_device,
+            null_mut_out(),
+        );
         if ret != ZE_RESULT_SUCCESS {
             return ret;
         }
@@ -2365,16 +2635,28 @@ pub unsafe extern "C" fn zeGraphQueryNetworkCreate2(
         if h_device.is_null() || h_context.is_null() {
             return ZE_RESULT_ERROR_INVALID_NULL_HANDLE;
         }
-        let ret = validate_graph_structure(&(*desc).stype, (*desc).pNext,
-            ZE_STRUCTURE_TYPE_GRAPH_DESC_2, &[ZE_STRUCTURE_TYPE_GRAPH_INPUT_HASH]);
+        let ret = validate_graph_structure(
+            &(*desc).stype,
+            (*desc).pNext,
+            ZE_STRUCTURE_TYPE_GRAPH_DESC_2,
+            &[ZE_STRUCTURE_TYPE_GRAPH_INPUT_HASH],
+        );
         if ret != ZE_RESULT_SUCCESS {
             return ret;
         }
-        let ret = crate::l0::zet::translate_handle(crate::l0::zet::ZEL_HANDLE_CONTEXT, h_context, null_mut_out());
+        let ret = crate::l0::zet::translate_handle(
+            crate::l0::zet::ZEL_HANDLE_CONTEXT,
+            h_context,
+            null_mut_out(),
+        );
         if ret != ZE_RESULT_SUCCESS {
             return ret;
         }
-        let ret = crate::l0::zet::translate_handle(crate::l0::zet::ZEL_HANDLE_DEVICE, h_device, null_mut_out());
+        let ret = crate::l0::zet::translate_handle(
+            crate::l0::zet::ZEL_HANDLE_DEVICE,
+            h_device,
+            null_mut_out(),
+        );
         if ret != ZE_RESULT_SUCCESS {
             return ret;
         }
@@ -2393,7 +2675,11 @@ pub unsafe extern "C" fn zeGraphQueryContextMemory(
         if h_context.is_null() {
             return ZE_RESULT_ERROR_INVALID_NULL_HANDLE;
         }
-        let ret = crate::l0::zet::translate_handle(crate::l0::zet::ZEL_HANDLE_CONTEXT, h_context, null_mut_out());
+        let ret = crate::l0::zet::translate_handle(
+            crate::l0::zet::ZEL_HANDLE_CONTEXT,
+            h_context,
+            null_mut_out(),
+        );
         if ret != ZE_RESULT_SUCCESS {
             return ret;
         }
@@ -2481,7 +2767,12 @@ pub unsafe extern "C" fn zeDeviceGetProfilingDataProperties(
             log_e!("Invalid device profiling data properties pointer");
             return ZE_RESULT_ERROR_INVALID_NULL_POINTER;
         }
-        if get_instance().lock().unwrap().get_env_variables().extension_validation {
+        if get_instance()
+            .lock()
+            .unwrap()
+            .get_env_variables()
+            .extension_validation
+        {
             if (*p_device_profiling_data_properties).stype
                 != crate::l0::profiling_data::ZE_STRUCTURE_TYPE_DEVICE_PROFILING_DATA_PROPERTIES
             {
@@ -2493,7 +2784,11 @@ pub unsafe extern "C" fn zeDeviceGetProfilingDataProperties(
                 return ZE_RESULT_ERROR_INVALID_ARGUMENT;
             }
         }
-        let ret = crate::l0::zet::translate_handle(crate::l0::zet::ZEL_HANDLE_DEVICE, h_device, null_mut_out());
+        let ret = crate::l0::zet::translate_handle(
+            crate::l0::zet::ZEL_HANDLE_DEVICE,
+            h_device,
+            null_mut_out(),
+        );
         if ret != ZE_RESULT_SUCCESS {
             return ret;
         }
@@ -2531,7 +2826,11 @@ pub unsafe extern "C" fn zeGraphCompilerGetSupportedOptions(
         if p_size.is_null() {
             return ZE_RESULT_ERROR_INVALID_NULL_POINTER;
         }
-        let ret = crate::l0::zet::translate_handle(crate::l0::zet::ZEL_HANDLE_DEVICE, h_device, null_mut_out());
+        let ret = crate::l0::zet::translate_handle(
+            crate::l0::zet::ZEL_HANDLE_DEVICE,
+            h_device,
+            null_mut_out(),
+        );
         if ret != ZE_RESULT_SUCCESS {
             return ret;
         }
@@ -2554,7 +2853,11 @@ pub unsafe extern "C" fn zeGraphCompilerIsOptionSupported(
         if p_option.is_null() {
             return ZE_RESULT_ERROR_INVALID_NULL_POINTER;
         }
-        let ret = crate::l0::zet::translate_handle(crate::l0::zet::ZEL_HANDLE_DEVICE, h_device, null_mut_out());
+        let ret = crate::l0::zet::translate_handle(
+            crate::l0::zet::ZEL_HANDLE_DEVICE,
+            h_device,
+            null_mut_out(),
+        );
         if ret != ZE_RESULT_SUCCESS {
             return ret;
         }
@@ -2575,16 +2878,28 @@ pub unsafe extern "C" fn zeGraphCreate3(
         if h_device.is_null() || h_context.is_null() {
             return ZE_RESULT_ERROR_INVALID_NULL_HANDLE;
         }
-        let ret = validate_graph_structure(&(*desc).stype, (*desc).pNext,
-            ZE_STRUCTURE_TYPE_GRAPH_DESC_2, &[ZE_STRUCTURE_TYPE_GRAPH_INPUT_HASH]);
+        let ret = validate_graph_structure(
+            &(*desc).stype,
+            (*desc).pNext,
+            ZE_STRUCTURE_TYPE_GRAPH_DESC_2,
+            &[ZE_STRUCTURE_TYPE_GRAPH_INPUT_HASH],
+        );
         if ret != ZE_RESULT_SUCCESS {
             return ret;
         }
-        let ret = crate::l0::zet::translate_handle(crate::l0::zet::ZEL_HANDLE_CONTEXT, h_context, null_mut_out());
+        let ret = crate::l0::zet::translate_handle(
+            crate::l0::zet::ZEL_HANDLE_CONTEXT,
+            h_context,
+            null_mut_out(),
+        );
         if ret != ZE_RESULT_SUCCESS {
             return ret;
         }
-        let ret = crate::l0::zet::translate_handle(crate::l0::zet::ZEL_HANDLE_DEVICE, h_device, null_mut_out());
+        let ret = crate::l0::zet::translate_handle(
+            crate::l0::zet::ZEL_HANDLE_DEVICE,
+            h_device,
+            null_mut_out(),
+        );
         if ret != ZE_RESULT_SUCCESS {
             return ret;
         }
@@ -2663,29 +2978,65 @@ mod tests {
         assert_eq!(offset_of!(ze_graph_argument_properties_t, name), 16);
         assert_eq!(offset_of!(ze_graph_argument_properties_t, type_), 272);
         assert_eq!(offset_of!(ze_graph_argument_properties_t, dims), 276);
-        assert_eq!(offset_of!(ze_graph_argument_properties_t, networkPrecision), 296);
-        assert_eq!(offset_of!(ze_graph_argument_properties_t, networkLayout), 300);
-        assert_eq!(offset_of!(ze_graph_argument_properties_t, devicePrecision), 304);
-        assert_eq!(offset_of!(ze_graph_argument_properties_t, deviceLayout), 308);
+        assert_eq!(
+            offset_of!(ze_graph_argument_properties_t, networkPrecision),
+            296
+        );
+        assert_eq!(
+            offset_of!(ze_graph_argument_properties_t, networkLayout),
+            300
+        );
+        assert_eq!(
+            offset_of!(ze_graph_argument_properties_t, devicePrecision),
+            304
+        );
+        assert_eq!(
+            offset_of!(ze_graph_argument_properties_t, deviceLayout),
+            308
+        );
 
         assert_eq!(size_of::<ze_graph_argument_properties_2_t>(), 320);
-        assert_eq!(offset_of!(ze_graph_argument_properties_2_t, quantReverseScale), 312);
-        assert_eq!(offset_of!(ze_graph_argument_properties_2_t, quantZeroPoint), 316);
+        assert_eq!(
+            offset_of!(ze_graph_argument_properties_2_t, quantReverseScale),
+            312
+        );
+        assert_eq!(
+            offset_of!(ze_graph_argument_properties_2_t, quantZeroPoint),
+            316
+        );
         // props_3: name(256) type(4) dims(20) prec/layout(16) quant(4+1 pad 3)
         // dims_count @ 336, debug_friendly_name @ 340, tensor names @ 596,
         // count @ 8788 → 8792.
         assert_eq!(size_of::<ze_graph_argument_properties_3_t>(), 8776);
-        assert_eq!(offset_of!(ze_graph_argument_properties_3_t, dims_count), 320);
-        assert_eq!(offset_of!(ze_graph_argument_properties_3_t, debug_friendly_name), 324);
-        assert_eq!(offset_of!(ze_graph_argument_properties_3_t, associated_tensor_names), 580);
-        assert_eq!(offset_of!(ze_graph_argument_properties_3_t, associated_tensor_names_count), 8772);
+        assert_eq!(
+            offset_of!(ze_graph_argument_properties_3_t, dims_count),
+            320
+        );
+        assert_eq!(
+            offset_of!(ze_graph_argument_properties_3_t, debug_friendly_name),
+            324
+        );
+        assert_eq!(
+            offset_of!(ze_graph_argument_properties_3_t, associated_tensor_names),
+            580
+        );
+        assert_eq!(
+            offset_of!(
+                ze_graph_argument_properties_3_t,
+                associated_tensor_names_count
+            ),
+            8772
+        );
         assert_eq!(size_of::<ze_graph_argument_properties_4_t>(), 64);
         assert_eq!(offset_of!(ze_graph_argument_properties_4_t, dims), 28);
 
         assert_eq!(size_of::<ze_device_graph_properties_t>(), 32);
         assert_eq!(size_of::<ze_device_graph_properties_2_t>(), 56);
         assert_eq!(offset_of!(ze_device_graph_properties_2_t, elfVersion), 32);
-        assert_eq!(offset_of!(ze_device_graph_properties_2_t, runtimeVersion), 44);
+        assert_eq!(
+            offset_of!(ze_device_graph_properties_2_t, runtimeVersion),
+            44
+        );
 
         assert_eq!(size_of::<ze_graph_input_hash_t>(), 24);
         assert_eq!(offset_of!(ze_graph_input_hash_t, hash), 16);
@@ -2716,7 +3067,7 @@ mod tests {
         assert_eq!(ZE_GRAPH_PROPERTIES_FLAG_PRE_COMPILED, 1 << 2);
         assert_eq!(ZE_GRAPH_PROPERTIES_FLAG_PROFILING_ENABLED, 1 << 4);
         assert_eq!(ZE_GRAPH_EXT_VERSION_CURRENT, 0x1_0015); // 1.21
-        // elf_parser.cpp:144-152 toVersion.
+                                                            // elf_parser.cpp:144-152 toVersion.
         let v = to_graph_version_info(0x0001_0002_0003_0004);
         assert_eq!(v.major, 0x0003); // bits 16-31
         assert_eq!(v.minor, 0x0004);

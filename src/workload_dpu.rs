@@ -32,9 +32,9 @@
 
 use crate::elf::*;
 use crate::workload::{
-    build_network_metadata, build_platform_info, build_version_note, DmaDescriptor40xx,
-    TensorRef, VpuManagedMappedInference, VpuMappedInference, VpuNNRTConfig,
-    VpuTaskBarrierMap, VpuWorkItem, BLOB_MI_VERSION, DTYPE_FP16, ELF_LIB_ABI_VERSION,
+    build_network_metadata, build_platform_info, build_version_note, DmaDescriptor40xx, TensorRef,
+    VpuManagedMappedInference, VpuMappedInference, VpuNNRTConfig, VpuTaskBarrierMap, VpuWorkItem,
+    BLOB_MI_VERSION, DTYPE_FP16, ELF_LIB_ABI_VERSION,
 };
 
 // --- CMX address map (vpu_cmx_info_40xx.h + golden-blob field archaeology) ------
@@ -129,49 +129,49 @@ pub struct VpuDPUInvariantRegisters {
     /// tensor_size_z:14 | npo2_se_size:9 | tensor_cmp_size:4 |
     /// tensor_cmp_offset:4 | unused:1
     pub tensor_size1: u32, // 44
-    pub tensor_start: u32, // 48
+    pub tensor_start: u32,        // 48
     /// wmode:4 | amode:4 | stride:3 | zm_input:1 | dw_input:1 | cm_input:1 |
     /// workload_operation:2 | pad_value:16 — pad_value doubles as the
     /// encoded invariant pointer (dpu.cpp:187-193,
     /// R_VPU_16_LSB_21_RSHIFT_5_LSHIFT_16: (invariant_cmx_addr >> 5) &
     /// 0xFFFF, the preemption workaround #E-97614).
-    pub tensor_mode: u32,        // 52
+    pub tensor_mode: u32, // 52
     pub elops_sparsity_addr: u32, // 56
-    pub elops_se_addr: u32,      // 60
+    pub elops_se_addr: u32,       // 60
     /// elop_wload:1 | seed_wload:1 | fifo_wr_wload:1 | elop_wload_type:1 |
     /// pool_wt_data:16 | unused1:6 | pool_wt_rd_dis:1 | elop_operation:3 |
     /// repeat_dis:1 | unused2:1
     pub elops_wload: u32, // 64
-    pub act_offset: [u32; 4], // 68..84
-    pub base_offset_a: u32,    // 84
+    pub act_offset: [u32; 4],     // 68..84
+    pub base_offset_a: u32,       // 84
     /// base_offset2:9 | base_offset3:9 | dw_opt_offset:6 | dw_opt_en:1 |
     /// dw_3x3s1_opt_dis:1 | wt_dense_opt_en:1 | small_hw_opt_en:1 |
     /// idu_cmx_mux_mode:2 | reserved_0:2
     pub base_offset_b: u32, // 88
-    pub wt_offset: u32,     // 92
+    pub wt_offset: u32,           // 92
     /// dtype:3 | wcb_ac_mode:1 | wcb_sp_mode:1 | sp_value:8 | sp_out_en:1 |
     /// cmx_port_muxing_disable:1 | write_sp:1 | write_pt:1 | write_ac:1 |
     /// mode:2 | grid:1 | swizzle_key:3 | wl_bp_on_start_en:1 | nthw:2 |
     /// permutation:3 | wcb_stall_avoidance:1 | wcb_bypass:1
-    pub odu_cfg: u32,   // 96
-    pub odu_be_size: u32, // 100
-    pub odu_be_cnt: u32,  // 104
-    pub odu_se_size: u32, // 108
+    pub odu_cfg: u32, // 96
+    pub odu_be_size: u32,         // 100
+    pub odu_be_cnt: u32,          // 104
+    pub odu_se_size: u32,         // 108
     /// te_dim_y:13 | te_dim_z:13 | unused:6
     pub te_dim0: u32, // 112
     /// te_dim_x:13 | unused:19
     pub te_dim1: u32, // 116
-    pub pt_base: u32, // 120
-    pub sp_base: u32, // 124
+    pub pt_base: u32,             // 120
+    pub sp_base: u32,             // 124
     /// mpe_wtbias:8 | mpe_actbias:8 | mpe_mode:3 | mpe_dense:1 |
     /// mrm_weight_dense:1 | mrm_act_dense:1 | mpe_daz:1 | mpe_ftz:1 | unused:8
     pub mpe_cfg: u32, // 128
-    pub mpe_bus_data_sel: u32, // 132
+    pub mpe_bus_data_sel: u32,    // 132
     /// elop_scale_b:16 | elop_scale_a:16
     pub elop_scale: u32, // 136
     /// ppe_g8_bias_c:9 | ppe_g8_bias_b:9 | ppe_g8_bias_a:9 | unused:5
     pub ppe_cfg: u32, // 140
-    pub ppe_bias: u32, // 144
+    pub ppe_bias: u32,            // 144
     /// unused:2 | ppe_scale_shift:6 | unused1:2 | ppe_scale_round:2 |
     /// unused2:4 | ppe_scale_mult:16
     pub ppe_scale: u32, // 148
@@ -179,15 +179,15 @@ pub struct VpuDPUInvariantRegisters {
     pub ppe_scale_ctrl: u32, // 152
     /// unused:8 | ppe_prelu_shift:5 | unused1:3 | ppe_prelu_mult:11 | unused2:5
     pub ppe_prelu: u32, // 156
-    pub ppe_scale_hclamp: u32, // 160
-    pub ppe_scale_lclamp: u32, // 164
+    pub ppe_scale_hclamp: u32,    // 160
+    pub ppe_scale_lclamp: u32,    // 164
     /// ppe_mode:2 | ppe_rnd_fd:2 | ppe_rnd_int:2 | ppe_fp16_ftz:1 |
     /// ppe_fp16_clamp:1 | ppe_i32_convert:2 | ppe_sb_dtype:2 |
     /// ppe_mult2_mode:1 | unused:19
     pub ppe_misc: u32, // 168
-    pub ppe_fp_bias: u32, // 172
-    pub ppe_fp_scale: u32, // 176
-    pub ppe_fp_prelu: u32, // 180
+    pub ppe_fp_bias: u32,         // 172
+    pub ppe_fp_scale: u32,        // 176
+    pub ppe_fp_prelu: u32,        // 180
     /// ppe_fp_convert:3 | ppe_fp_bypass:1 | ppe_bf16_round:1 |
     /// ppe_fp_prelu_en:1 | unused:26
     pub ppe_fp_cfg: u32, // 184
@@ -198,20 +198,20 @@ pub struct VpuDPUInvariantRegisters {
     pub hwp_ctrl: u32, // 192
     /// mem_addr:27 | rsvd:5
     pub hwp_cmx_mem_addr: u32, // 196
-    pub odu_cast: [u32; 3],    // 200..212
-    pub tensor2_start: u32,    // 208
+    pub odu_cast: [u32; 3],       // 200..212
+    pub tensor2_start: u32,       // 208
     /// ppe_lut_ptr:16 | unused_1:2 | ppe_lut_ptr_force:1 | unused_2:13
     pub ppe_lut_ptr: u32, // 212
-    pub nvar_tag: u32,    // 216
-    pub pallet: [u32; 8], // 220..252
-    pub se_addr1: u32,    // 252
-    pub sparsity_addr1: u32, // 256
-    pub se_addr2: u32,       // 260
-    pub sparsity_addr2: u32, // 264
-    pub se_addr3: u32,       // 268
-    pub sparsity_addr3: u32, // 272
-    pub se_sp_size1: u32,    // 276
-    pub se_sp_size2: u32,    // 280
+    pub nvar_tag: u32,            // 216
+    pub pallet: [u32; 8],         // 220..252
+    pub se_addr1: u32,            // 252
+    pub sparsity_addr1: u32,      // 256
+    pub se_addr2: u32,            // 260
+    pub sparsity_addr2: u32,      // 264
+    pub se_addr3: u32,            // 268
+    pub sparsity_addr3: u32,      // 272
+    pub se_sp_size1: u32,         // 276
+    pub se_sp_size2: u32,         // 280
 }
 
 impl Default for VpuDPUInvariantRegisters {
@@ -294,11 +294,11 @@ pub struct VpuDPUVariantRegisters {
     /// next_sram_job_addr:16 — the DPU chains workloads: var[0].var_cfg
     /// links to var[1]'s CMX slot ((addr >> 5) & 0xFFFF), var[1] terminates
     /// (valid=0).
-    pub var_cfg: u32,    // 28
-    pub cbarrier_lo: u64, // 32
-    pub cbarrier_hi: u64, // 40
-    pub pbarrier_lo: u64, // 48
-    pub pbarrier_hi: u64, // 56
+    pub var_cfg: u32, // 28
+    pub cbarrier_lo: u64,      // 32
+    pub cbarrier_hi: u64,      // 40
+    pub pbarrier_lo: u64,      // 48
+    pub pbarrier_hi: u64,      // 56
     pub halo_region: [u8; 96], // 64..160 (6 x halo_region_t, 16 B each)
     /// workload_start_odu:1 | workload_start_idu:1 | workload_prm_sel:1 |
     /// workload_valid:1 | workload_shad_odu:1 | workload_shad_idu:1 |
@@ -317,9 +317,9 @@ pub struct VpuDPUVariantRegisters {
     pub te_end0: u32, // 172
     /// te_end_x:13 | unused:19
     pub te_end1: u32, // 176
-    pub weight_size: u32,  // 180 (4-byte units: KG data extent)
-    pub weight_num: u32,   // 184 (KG descriptor count)
-    pub weight_start: u32, // 188 (KG table CMX offset, see CONV_WT_START_FIELD)
+    pub weight_size: u32,      // 180 (4-byte units: KG data extent)
+    pub weight_num: u32,       // 184 (KG descriptor count)
+    pub weight_start: u32,     // 188 (KG table CMX offset, see CONV_WT_START_FIELD)
 }
 
 impl Default for VpuDPUVariantRegisters {
@@ -335,10 +335,10 @@ pub struct VpuDPUVariant {
     pub registers: VpuDPUVariantRegisters, // 0..192
     /// VpuPtr<VpuDPUInvariant>: the invariant's DDR-side CMX copy address
     /// (golden: 0x40206540 / 0x402066a0 = DPU_INVARIANT_CMX_ADDR + 352*i).
-    pub invariant_: u64,      // 192
-    pub invariant_index: u32, // 200
-    pub deprecated: [u8; 13], // 204..217
-    pub pad: [u8; 7],         // 217..224
+    pub invariant_: u64, // 192
+    pub invariant_index: u32,              // 200
+    pub deprecated: [u8; 13],              // 204..217
+    pub pad: [u8; 7],                      // 217..224
 }
 
 impl Default for VpuDPUVariant {
@@ -372,7 +372,7 @@ fn eltwise_invariant() -> VpuDPUInvariant {
     // input tensor (X=2, Y=4, Z=16): the 8 activation lines.
     r.tensor_size0 = 0x0001_0002; // x=2, y=4
     r.tensor_size1 = 0x0000_0010; // z=16
-    // tensor_start: the act lines, >>4-encoded (0x40218040 >> 4 = 0x1804).
+                                  // tensor_start: the act lines, >>4-encoded (0x40218040 >> 4 = 0x1804).
     r.tensor_start = ELTWISE_PTR_FIELD;
     // tensor_mode: zm_input=1 + pad_value = the encoded invariant pointer
     // ((0x40206540 >> 5) & 0xFFFF = 0x32a).
@@ -431,7 +431,7 @@ fn conv_invariant() -> VpuDPUInvariant {
     // input tensor (X=2, Y=2, Z=16).
     r.tensor_size0 = 0x0000_8002; // x=2, y=2
     r.tensor_size1 = 0x0000_0010; // z=16
-    // tensor_mode pad_value = encoded invariant pointer (0x402066a0 >> 5).
+                                  // tensor_mode pad_value = encoded invariant pointer (0x402066a0 >> 5).
     r.tensor_mode = 0x0335_0800;
     // activation from the reordered eltwise output at the act lines.
     r.act_offset[0] = 0x0001_8040;
@@ -474,7 +474,7 @@ fn eltwise_variant() -> VpuDPUVariant {
     r.invar_ptr = 0x0001_032a;
     r.workload_size0 = 0x0001_0002; // x=2, y=4
     r.workload_size1 = 0x0000_0010; // z=16
-    // offset_addr: dense_se, odu/idu stat enable, wt_swizzle_sel.
+                                    // offset_addr: dense_se, odu/idu stat enable, wt_swizzle_sel.
     r.offset_addr = 0x4000_6010;
     // var_cfg: links to var[1]'s CMX slot ((0x4020cb20 >> 5) & 0x7FF? no —
     // next_sram_job_addr = (addr >> 5) & 0xFFFF = 0x659) with valid=1.
@@ -506,7 +506,7 @@ fn conv_variant() -> VpuDPUVariant {
     r.invar_ptr = 0x0002_0335;
     r.workload_size0 = 0x0000_8002; // x=2, y=2
     r.workload_size1 = 0x0000_0010; // z=16
-    // nthw_ntk=3 (IDU_NTHW_NTK_16_4), dense_se, stat enables.
+                                    // nthw_ntk=3 (IDU_NTHW_NTK_16_4), dense_se, stat enables.
     r.offset_addr = 0x4000_6013;
     r.hwp_wload_id = 0x1;
     // var_cfg: end of the workload chain (next_sram_job_valid=0).
@@ -734,14 +734,10 @@ pub fn build_dpu_blob(cfg: &DpuConfig) -> Vec<u8> {
     // --- task sections ---------------------------------------------------------
     let invariants = [eltwise_invariant(), conv_invariant()];
     let variants = [eltwise_variant(), conv_variant()];
-    let invariant_bytes = unsafe {
-        std::slice::from_raw_parts(invariants.as_ptr() as *const u8, 704)
-    }
-    .to_vec();
-    let variant_bytes = unsafe {
-        std::slice::from_raw_parts(variants.as_ptr() as *const u8, 448)
-    }
-    .to_vec();
+    let invariant_bytes =
+        unsafe { std::slice::from_raw_parts(invariants.as_ptr() as *const u8, 704) }.to_vec();
+    let variant_bytes =
+        unsafe { std::slice::from_raw_parts(variants.as_ptr() as *const u8, 448) }.to_vec();
 
     let constant_bytes = build_constant_data();
 
@@ -777,17 +773,97 @@ pub fn build_dpu_blob(cfg: &DpuConfig) -> Vec<u8> {
     // for the constant/weight copies, JIT user-input symbols for d3); the
     // CMX-source list 0.1 carries raw CMX addresses instead.
     let dma00 = [
-        mk(DMA_CFG_1D_COPY_GOLDEN, 704, 704, 0, DPU_INVARIANT_CMX_ADDR, 0, 0, (0, 0), (0, 0)), // d0
-        mk(DMA_CFG_1D_COPY_GOLDEN, 448, 448, 0, DPU_VARIANT_CMX_ADDR, 0, 0, (0, 0), (0, 0)), // d1
-        mk(DMA_CFG_B0_TICK, 0, 0, 0, 0, 1, 0, (0, 0), (0, 0)),                              // d2
-        mk(DMA_CFG_2D_ACT_SWIZZLE, 32, 4, 0, ACT_LINES_CMX_ADDR, 0, 1, (0, 7), (0, 32)),    // d3
-        mk(DMA_CFG_2D_PAD_SCATTER, 224, 28, 0, ACT_LINES_CMX_ADDR + 4, 2, 0, (0, 7), (0, 32)), // d4
-        mk(DMA_CFG_1D_WT_DATA, 512, 512, 0, CONV_WT_DATA_CMX_ADDR, 0, 0, (0, 0), (0, 0)),   // d5
-        mk(DMA_CFG_1D_KGTAB, 256, 256, 0, CONV_WT_KGTAB_CMX_ADDR, 4, 0, (0, 0), (0, 0)),    // d6
+        mk(
+            DMA_CFG_1D_COPY_GOLDEN,
+            704,
+            704,
+            0,
+            DPU_INVARIANT_CMX_ADDR,
+            0,
+            0,
+            (0, 0),
+            (0, 0),
+        ), // d0
+        mk(
+            DMA_CFG_1D_COPY_GOLDEN,
+            448,
+            448,
+            0,
+            DPU_VARIANT_CMX_ADDR,
+            0,
+            0,
+            (0, 0),
+            (0, 0),
+        ), // d1
+        mk(DMA_CFG_B0_TICK, 0, 0, 0, 0, 1, 0, (0, 0), (0, 0)), // d2
+        mk(
+            DMA_CFG_2D_ACT_SWIZZLE,
+            32,
+            4,
+            0,
+            ACT_LINES_CMX_ADDR,
+            0,
+            1,
+            (0, 7),
+            (0, 32),
+        ), // d3
+        mk(
+            DMA_CFG_2D_PAD_SCATTER,
+            224,
+            28,
+            0,
+            ACT_LINES_CMX_ADDR + 4,
+            2,
+            0,
+            (0, 7),
+            (0, 32),
+        ), // d4
+        mk(
+            DMA_CFG_1D_WT_DATA,
+            512,
+            512,
+            0,
+            CONV_WT_DATA_CMX_ADDR,
+            0,
+            0,
+            (0, 0),
+            (0, 0),
+        ), // d5
+        mk(
+            DMA_CFG_1D_KGTAB,
+            256,
+            256,
+            0,
+            CONV_WT_KGTAB_CMX_ADDR,
+            4,
+            0,
+            (0, 0),
+            (0, 0),
+        ), // d6
     ];
     let dma01 = [
-        mk(DMA_CFG_2D_REORDER, 16, 32, ELTWISE_OUT_CMX_ADDR, ACT_LINES_CMX_ADDR, 4, 8, (1, 0), (128, 0)), // e0
-        mk(DMA_CFG_1D_RESULT, 8, 8, CONV_OUT_CMX_ADDR, 0, 0x20, 0x10, (0, 0), (0, 0)),       // e1
+        mk(
+            DMA_CFG_2D_REORDER,
+            16,
+            32,
+            ELTWISE_OUT_CMX_ADDR,
+            ACT_LINES_CMX_ADDR,
+            4,
+            8,
+            (1, 0),
+            (128, 0),
+        ), // e0
+        mk(
+            DMA_CFG_1D_RESULT,
+            8,
+            8,
+            CONV_OUT_CMX_ADDR,
+            0,
+            0x20,
+            0x10,
+            (0, 0),
+            (0, 0),
+        ), // e1
     ];
     let mut dma00_bytes = Vec::new();
     for d in &dma00 {
@@ -875,10 +951,8 @@ pub fn build_dpu_blob(cfg: &DpuConfig) -> Vec<u8> {
         .collect();
 
     let nnrt_config = VpuNNRTConfig::default();
-    let nnrt_config_bytes = unsafe {
-        std::slice::from_raw_parts(&nnrt_config as *const _ as *const u8, 112)
-    }
-    .to_vec();
+    let nnrt_config_bytes =
+        unsafe { std::slice::from_raw_parts(&nnrt_config as *const _ as *const u8, 112) }.to_vec();
 
     // Mapped inference + managed mapped inference (same WLM layout as the
     // one-DMA blob; golden task-list counts).
@@ -953,34 +1027,131 @@ pub fn build_dpu_blob(cfg: &DpuConfig) -> Vec<u8> {
     // --- emission through the translated vpux_elf Writer ------------------------
     let mut writer = Writer::new();
 
-    let mut add_data_section = |writer: &mut Writer, name: &str, ty: u32, flags: u64,
-                                align: u64, size: u64|
-     -> usize {
-        let sec = writer.add_binary_data_section::<u8>(name, ty);
-        writer.section_mut(sec).set_flags(flags);
-        writer.section_mut(sec).set_addr_align(align);
-        writer.section_mut(sec).set_size(size);
-        sec
-    };
+    let mut add_data_section =
+        |writer: &mut Writer, name: &str, ty: u32, flags: u64, align: u64, size: u64| -> usize {
+            let sec = writer.add_binary_data_section::<u8>(name, ty);
+            writer.section_mut(sec).set_flags(flags);
+            writer.section_mut(sec).set_addr_align(align);
+            writer.section_mut(sec).set_size(size);
+            sec
+        };
 
     // Metadata sections.
-    let note_abi_sec = add_data_section(&mut writer, "note.LoaderABIVersion", SHT_NOTE, 0, 4, note_abi.len() as u64);
-    let note_mi_sec = add_data_section(&mut writer, "note.MIVersion", SHT_NOTE, 0, 4, note_mi.len() as u64);
-    let netdesc_sec = add_data_section(&mut writer, "meta.NetworkMetadata", VPU_SHT_NETDESC, 0, 8, netdesc.len() as u64);
-    let plat_sec = add_data_section(&mut writer, "meta.PlatformInfo", VPU_SHT_PLATFORM_INFO, 0, 8, platform_info.len() as u64);
+    let note_abi_sec = add_data_section(
+        &mut writer,
+        "note.LoaderABIVersion",
+        SHT_NOTE,
+        0,
+        4,
+        note_abi.len() as u64,
+    );
+    let note_mi_sec = add_data_section(
+        &mut writer,
+        "note.MIVersion",
+        SHT_NOTE,
+        0,
+        4,
+        note_mi.len() as u64,
+    );
+    let netdesc_sec = add_data_section(
+        &mut writer,
+        "meta.NetworkMetadata",
+        VPU_SHT_NETDESC,
+        0,
+        8,
+        netdesc.len() as u64,
+    );
+    let plat_sec = add_data_section(
+        &mut writer,
+        "meta.PlatformInfo",
+        VPU_SHT_PLATFORM_INFO,
+        0,
+        8,
+        platform_info.len() as u64,
+    );
 
     // Task/data sections (golden section flags: DPU task sections carry
     // VPU_SHF_PROC_DMA, DMA task sections WRITE|ALLOC|EXECINSTR|PROC_DMA).
-    let const_sec = add_data_section(&mut writer, "buffer.Constant.0.constant", SHT_PROGBITS, SHF_ALLOC | VPU_SHF_PROC_DMA, 64, constant_bytes.len() as u64);
-    let inv_sec = add_data_section(&mut writer, "task.dpu.invariant.0.0", SHT_PROGBITS, SHF_ALLOC | VPU_SHF_PROC_DMA, 64, invariant_bytes.len() as u64);
-    let var_sec = add_data_section(&mut writer, "task.dpu.variant.0.0", SHT_PROGBITS, SHF_ALLOC | VPU_SHF_PROC_DMA, 64, variant_bytes.len() as u64);
-    let dma00_sec = add_data_section(&mut writer, "task.dma.0.0", SHT_PROGBITS, SHF_ALLOC | SHF_WRITE | SHF_EXECINSTR | VPU_SHF_PROC_DMA, 64, dma00_bytes.len() as u64);
-    let dma01_sec = add_data_section(&mut writer, "task.dma.0.1", SHT_PROGBITS, SHF_ALLOC | SHF_WRITE | SHF_EXECINSTR | VPU_SHF_PROC_DMA, 64, dma01_bytes.len() as u64);
-    let mb_sec = add_data_section(&mut writer, "program.managedBarrier", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, 64, mb_bytes.len() as u64);
-    let wi_sec = add_data_section(&mut writer, "program.workItem", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, 64, wi_bytes.len() as u64);
-    let ib_sec = add_data_section(&mut writer, "program.bootstrap", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, 64, initial_barriers.len() as u64);
-    let mi_sec = add_data_section(&mut writer, "program.mapped_inference", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, 64, mi_bytes.len() as u64);
-    let nc_sec = add_data_section(&mut writer, "program.nnrt_config", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, 64, nnrt_config_bytes.len() as u64);
+    let const_sec = add_data_section(
+        &mut writer,
+        "buffer.Constant.0.constant",
+        SHT_PROGBITS,
+        SHF_ALLOC | VPU_SHF_PROC_DMA,
+        64,
+        constant_bytes.len() as u64,
+    );
+    let inv_sec = add_data_section(
+        &mut writer,
+        "task.dpu.invariant.0.0",
+        SHT_PROGBITS,
+        SHF_ALLOC | VPU_SHF_PROC_DMA,
+        64,
+        invariant_bytes.len() as u64,
+    );
+    let var_sec = add_data_section(
+        &mut writer,
+        "task.dpu.variant.0.0",
+        SHT_PROGBITS,
+        SHF_ALLOC | VPU_SHF_PROC_DMA,
+        64,
+        variant_bytes.len() as u64,
+    );
+    let dma00_sec = add_data_section(
+        &mut writer,
+        "task.dma.0.0",
+        SHT_PROGBITS,
+        SHF_ALLOC | SHF_WRITE | SHF_EXECINSTR | VPU_SHF_PROC_DMA,
+        64,
+        dma00_bytes.len() as u64,
+    );
+    let dma01_sec = add_data_section(
+        &mut writer,
+        "task.dma.0.1",
+        SHT_PROGBITS,
+        SHF_ALLOC | SHF_WRITE | SHF_EXECINSTR | VPU_SHF_PROC_DMA,
+        64,
+        dma01_bytes.len() as u64,
+    );
+    let mb_sec = add_data_section(
+        &mut writer,
+        "program.managedBarrier",
+        SHT_PROGBITS,
+        SHF_ALLOC | SHF_EXECINSTR,
+        64,
+        mb_bytes.len() as u64,
+    );
+    let wi_sec = add_data_section(
+        &mut writer,
+        "program.workItem",
+        SHT_PROGBITS,
+        SHF_ALLOC | SHF_EXECINSTR,
+        64,
+        wi_bytes.len() as u64,
+    );
+    let ib_sec = add_data_section(
+        &mut writer,
+        "program.bootstrap",
+        SHT_PROGBITS,
+        SHF_ALLOC | SHF_EXECINSTR,
+        64,
+        initial_barriers.len() as u64,
+    );
+    let mi_sec = add_data_section(
+        &mut writer,
+        "program.mapped_inference",
+        SHT_PROGBITS,
+        SHF_ALLOC | SHF_EXECINSTR,
+        64,
+        mi_bytes.len() as u64,
+    );
+    let nc_sec = add_data_section(
+        &mut writer,
+        "program.nnrt_config",
+        SHT_PROGBITS,
+        SHF_ALLOC | SHF_EXECINSTR,
+        64,
+        nnrt_config_bytes.len() as u64,
+    );
 
     // Symbol table. Indices (relocation targets):
     //   1 constant, 2 dma00, 3 dma01, 4 invariant, 5 variant, 6 entry
@@ -990,8 +1161,13 @@ pub fn build_dpu_blob(cfg: &DpuConfig) -> Vec<u8> {
     writer.section_mut(symtab).set_flags(0);
     writer.section_mut(symtab).set_addr_align(8);
 
-    let mut add_sym = |writer: &mut Writer, symtab: usize, name: &str, type_: u8,
-                       related: Option<usize>, value: u64, size: u64|
+    let mut add_sym = |writer: &mut Writer,
+                       symtab: usize,
+                       name: &str,
+                       type_: u8,
+                       related: Option<usize>,
+                       value: u64,
+                       size: u64|
      -> crate::elf::SymbolRef {
         let r = writer.add_symbol_entry(symtab, name);
         writer.symbol_mut(r).set_binding(STB_GLOBAL as u32);
@@ -1004,61 +1180,175 @@ pub fn build_dpu_blob(cfg: &DpuConfig) -> Vec<u8> {
         r
     };
 
-    let s_const = add_sym(&mut writer, symtab, "symConstantSection", STT_OBJECT, Some(const_sec), 0, 0);
-    let s_dma00 = add_sym(&mut writer, symtab, "symDma00Section", STT_OBJECT, Some(dma00_sec), 0, 0);
-    let s_dma01 = add_sym(&mut writer, symtab, "symDma01Section", STT_OBJECT, Some(dma01_sec), 0, 0);
-    let s_inv = add_sym(&mut writer, symtab, "symDpuInvariantSection", STT_OBJECT, Some(inv_sec), 0, 0);
-    let s_var = add_sym(&mut writer, symtab, "symDpuVariantSection", STT_OBJECT, Some(var_sec), 0, 0);
-    add_sym(&mut writer, symtab, "MappedInference", VPU_STT_ENTRY, Some(mi_sec), 0, 0);
-    let s_mmi = add_sym(&mut writer, symtab, "symManagedInference", STT_OBJECT, Some(mi_sec), 1728, 704);
-    let s_mb = add_sym(&mut writer, symtab, "symManagedBarrier", STT_OBJECT, Some(mb_sec), 0, 0);
-    let s_wi = add_sym(&mut writer, symtab, "symWorkItems", STT_OBJECT, Some(wi_sec), 0, 0);
-    let s_ib = add_sym(&mut writer, symtab, "symBootstrap", STT_OBJECT, Some(ib_sec), 0, 0);
-    let s_nc = add_sym(&mut writer, symtab, "symNnrtConfig", STT_OBJECT, Some(nc_sec), 0, 0);
+    let s_const = add_sym(
+        &mut writer,
+        symtab,
+        "symConstantSection",
+        STT_OBJECT,
+        Some(const_sec),
+        0,
+        0,
+    );
+    let s_dma00 = add_sym(
+        &mut writer,
+        symtab,
+        "symDma00Section",
+        STT_OBJECT,
+        Some(dma00_sec),
+        0,
+        0,
+    );
+    let s_dma01 = add_sym(
+        &mut writer,
+        symtab,
+        "symDma01Section",
+        STT_OBJECT,
+        Some(dma01_sec),
+        0,
+        0,
+    );
+    let s_inv = add_sym(
+        &mut writer,
+        symtab,
+        "symDpuInvariantSection",
+        STT_OBJECT,
+        Some(inv_sec),
+        0,
+        0,
+    );
+    let s_var = add_sym(
+        &mut writer,
+        symtab,
+        "symDpuVariantSection",
+        STT_OBJECT,
+        Some(var_sec),
+        0,
+        0,
+    );
+    add_sym(
+        &mut writer,
+        symtab,
+        "MappedInference",
+        VPU_STT_ENTRY,
+        Some(mi_sec),
+        0,
+        0,
+    );
+    let s_mmi = add_sym(
+        &mut writer,
+        symtab,
+        "symManagedInference",
+        STT_OBJECT,
+        Some(mi_sec),
+        1728,
+        704,
+    );
+    let s_mb = add_sym(
+        &mut writer,
+        symtab,
+        "symManagedBarrier",
+        STT_OBJECT,
+        Some(mb_sec),
+        0,
+        0,
+    );
+    let s_wi = add_sym(
+        &mut writer,
+        symtab,
+        "symWorkItems",
+        STT_OBJECT,
+        Some(wi_sec),
+        0,
+        0,
+    );
+    let s_ib = add_sym(
+        &mut writer,
+        symtab,
+        "symBootstrap",
+        STT_OBJECT,
+        Some(ib_sec),
+        0,
+        0,
+    );
+    let s_nc = add_sym(
+        &mut writer,
+        symtab,
+        "symNnrtConfig",
+        STT_OBJECT,
+        Some(nc_sec),
+        0,
+        0,
+    );
     writer.symbol_section_set_info(symtab, 12);
 
     let inputs_symtab = writer.add_symbol_section(".symtab.inputs");
-    writer.section_mut(inputs_symtab).set_flags(VPU_SHF_USERINPUT);
+    writer
+        .section_mut(inputs_symtab)
+        .set_flags(VPU_SHF_USERINPUT);
     writer.section_mut(inputs_symtab).set_addr_align(8);
-    let s_in = add_sym(&mut writer, inputs_symtab, cfg.input_name, STT_OBJECT, None, 0, DPU_INPUT_BYTES as u64);
+    let s_in = add_sym(
+        &mut writer,
+        inputs_symtab,
+        cfg.input_name,
+        STT_OBJECT,
+        None,
+        0,
+        DPU_INPUT_BYTES as u64,
+    );
     writer.symbol_section_set_info(inputs_symtab, 2);
     let outputs_symtab = writer.add_symbol_section(".symtab.outputs");
-    writer.section_mut(outputs_symtab).set_flags(VPU_SHF_USEROUTPUT);
+    writer
+        .section_mut(outputs_symtab)
+        .set_flags(VPU_SHF_USEROUTPUT);
     writer.section_mut(outputs_symtab).set_addr_align(8);
-    let s_out = add_sym(&mut writer, outputs_symtab, cfg.output_name, STT_OBJECT, None, 0, DPU_OUTPUT_BYTES as u64);
+    let s_out = add_sym(
+        &mut writer,
+        outputs_symtab,
+        cfg.output_name,
+        STT_OBJECT,
+        None,
+        0,
+        DPU_OUTPUT_BYTES as u64,
+    );
     writer.symbol_section_set_info(outputs_symtab, 2);
 
-    let mut add_rela_section = |writer: &mut Writer, name: &str, flags: u64, patch: usize,
-                                symtab: usize|
-     -> usize {
-        let r = writer.add_relocation_section(name);
-        writer.section_mut(r).set_flags(flags);
-        writer.section_mut(r).set_addr_align(8);
-        writer.relocation_set_section_to_patch(r, patch);
-        writer.relocation_set_special_symbol_table(r, symtab as u32);
-        r
-    };
-    let mut add_reloc = |writer: &mut Writer, sec: usize, offset: u64, sym: crate::elf::SymbolRef, addend: u64| {
-        let e = writer.add_relocation_entry(sec);
-        writer.relocation_mut(sec, e).set_offset(offset);
-        writer.relocation_mut(sec, e).set_type(R_VPU_64);
-        writer.relocation_mut(sec, e).set_addend(addend as i64);
-        writer.relocation_mut(sec, e).set_symbol(sym);
-    };
+    let mut add_rela_section =
+        |writer: &mut Writer, name: &str, flags: u64, patch: usize, symtab: usize| -> usize {
+            let r = writer.add_relocation_section(name);
+            writer.section_mut(r).set_flags(flags);
+            writer.section_mut(r).set_addr_align(8);
+            writer.relocation_set_section_to_patch(r, patch);
+            writer.relocation_set_special_symbol_table(r, symtab as u32);
+            r
+        };
+    let mut add_reloc =
+        |writer: &mut Writer, sec: usize, offset: u64, sym: crate::elf::SymbolRef, addend: u64| {
+            let e = writer.add_relocation_entry(sec);
+            writer.relocation_mut(sec, e).set_offset(offset);
+            writer.relocation_mut(sec, e).set_type(R_VPU_64);
+            writer.relocation_mut(sec, e).set_addend(addend as i64);
+            writer.relocation_mut(sec, e).set_symbol(sym);
+        };
 
     // .rlt.mappedInference — every TaskReference.address in the MI + MMI.
-    let rlt_mi = add_rela_section(&mut writer, ".rlt.mappedInference", SHF_INFO_LINK, mi_sec, symtab);
+    let rlt_mi = add_rela_section(
+        &mut writer,
+        ".rlt.mappedInference",
+        SHF_INFO_LINK,
+        mi_sec,
+        symtab,
+    );
     for (offset, sym) in [
-        (88u64, s_dma00),   // MI.dma_tasks_ddr[0].address
-        (328, s_dma01),     // MI.dma_tasks_cmx[0].address
-        (568, s_inv),       // MI.invariants[0].address
-        (808, s_var),       // MI.variants[0].address
-        (1568, s_mb),       // MI.barrier_configs.address
-        (1712, s_mmi),      // MI.managed_inference.address
-        (1760, s_wi),       // MMI.work_items.address
-        (1800, s_mb),       // MMI.task_configs.address
-        (2080, s_ib),       // MMI.initial_barriers.address
-        (2120, s_nc),       // MMI.nnrt_config.address
+        (88u64, s_dma00), // MI.dma_tasks_ddr[0].address
+        (328, s_dma01),   // MI.dma_tasks_cmx[0].address
+        (568, s_inv),     // MI.invariants[0].address
+        (808, s_var),     // MI.variants[0].address
+        (1568, s_mb),     // MI.barrier_configs.address
+        (1712, s_mmi),    // MI.managed_inference.address
+        (1760, s_wi),     // MMI.work_items.address
+        (1800, s_mb),     // MMI.task_configs.address
+        (2080, s_ib),     // MMI.initial_barriers.address
+        (2120, s_nc),     // MMI.nnrt_config.address
     ] {
         add_reloc(&mut writer, rlt_mi, offset, sym, 0);
     }
@@ -1069,7 +1359,13 @@ pub fn build_dpu_blob(cfg: &DpuConfig) -> Vec<u8> {
     add_reloc(&mut writer, rlt_wi, 64, s_dma01, 0); // wi[1] -> list 0.1
 
     // .rlt.task.dma.0.0 — link chain + section-relative sources.
-    let rlt_d00 = add_rela_section(&mut writer, ".rlt.task.dma.0.0", SHF_INFO_LINK, dma00_sec, symtab);
+    let rlt_d00 = add_rela_section(
+        &mut writer,
+        ".rlt.task.dma.0.0",
+        SHF_INFO_LINK,
+        dma00_sec,
+        symtab,
+    );
     // Link chain (golden: each descriptor's link_address <- the next
     // descriptor's offset; the last stays 0 = terminate).
     for i in 0..6u64 {
@@ -1087,7 +1383,13 @@ pub fn build_dpu_blob(cfg: &DpuConfig) -> Vec<u8> {
     add_reloc(&mut writer, rlt_d00, 6 * 224 + 40, s_const, 0x100);
 
     // .rlt.task.dma.0.1 — link chain + the result DMA's destination.
-    let rlt_d01 = add_rela_section(&mut writer, ".rlt.task.dma.0.1", SHF_INFO_LINK, dma01_sec, symtab);
+    let rlt_d01 = add_rela_section(
+        &mut writer,
+        ".rlt.task.dma.0.1",
+        SHF_INFO_LINK,
+        dma01_sec,
+        symtab,
+    );
     add_reloc(&mut writer, rlt_d01, 0, s_dma01, 224);
 
     // .rlt.inputs / .rlt.outputs — user IO (JIT).
@@ -1114,20 +1416,62 @@ pub fn build_dpu_blob(cfg: &DpuConfig) -> Vec<u8> {
     writer.generate_elf(&mut blob).expect("generateELF");
     writer.set_sections_start_addr(blob.as_mut_ptr());
 
-    writer.section_mut(note_abi_sec).append_data_bytes(&note_abi).unwrap();
-    writer.section_mut(note_mi_sec).append_data_bytes(&note_mi).unwrap();
-    writer.section_mut(netdesc_sec).append_data_bytes(&netdesc).unwrap();
-    writer.section_mut(plat_sec).append_data_bytes(&platform_info).unwrap();
-    writer.section_mut(const_sec).append_data_bytes(&constant_bytes).unwrap();
-    writer.section_mut(inv_sec).append_data_bytes(&invariant_bytes).unwrap();
-    writer.section_mut(var_sec).append_data_bytes(&variant_bytes).unwrap();
-    writer.section_mut(dma00_sec).append_data_bytes(&dma00_bytes).unwrap();
-    writer.section_mut(dma01_sec).append_data_bytes(&dma01_bytes).unwrap();
-    writer.section_mut(mb_sec).append_data_bytes(&mb_bytes).unwrap();
-    writer.section_mut(wi_sec).append_data_bytes(&wi_bytes).unwrap();
-    writer.section_mut(ib_sec).append_data_bytes(&initial_barriers).unwrap();
-    writer.section_mut(mi_sec).append_data_bytes(&mi_bytes).unwrap();
-    writer.section_mut(nc_sec).append_data_bytes(&nnrt_config_bytes).unwrap();
+    writer
+        .section_mut(note_abi_sec)
+        .append_data_bytes(&note_abi)
+        .unwrap();
+    writer
+        .section_mut(note_mi_sec)
+        .append_data_bytes(&note_mi)
+        .unwrap();
+    writer
+        .section_mut(netdesc_sec)
+        .append_data_bytes(&netdesc)
+        .unwrap();
+    writer
+        .section_mut(plat_sec)
+        .append_data_bytes(&platform_info)
+        .unwrap();
+    writer
+        .section_mut(const_sec)
+        .append_data_bytes(&constant_bytes)
+        .unwrap();
+    writer
+        .section_mut(inv_sec)
+        .append_data_bytes(&invariant_bytes)
+        .unwrap();
+    writer
+        .section_mut(var_sec)
+        .append_data_bytes(&variant_bytes)
+        .unwrap();
+    writer
+        .section_mut(dma00_sec)
+        .append_data_bytes(&dma00_bytes)
+        .unwrap();
+    writer
+        .section_mut(dma01_sec)
+        .append_data_bytes(&dma01_bytes)
+        .unwrap();
+    writer
+        .section_mut(mb_sec)
+        .append_data_bytes(&mb_bytes)
+        .unwrap();
+    writer
+        .section_mut(wi_sec)
+        .append_data_bytes(&wi_bytes)
+        .unwrap();
+    writer
+        .section_mut(ib_sec)
+        .append_data_bytes(&initial_barriers)
+        .unwrap();
+    writer
+        .section_mut(mi_sec)
+        .append_data_bytes(&mi_bytes)
+        .unwrap();
+    writer
+        .section_mut(nc_sec)
+        .append_data_bytes(&nnrt_config_bytes)
+        .unwrap();
 
     blob
 }
@@ -1157,11 +1501,14 @@ mod tests {
         v.registers.cbarrier_lo = 0x1122_3344_5566_7788;
         let bytes = unsafe { std::slice::from_raw_parts(&v as *const _ as *const u8, 224) };
         let find = |needle: u64| -> usize {
-            bytes.windows(8).position(|w| w == needle.to_le_bytes()).expect("sentinel")
+            bytes
+                .windows(8)
+                .position(|w| w == needle.to_le_bytes())
+                .expect("sentinel")
         };
         assert_eq!(find(0x4020_6540), 192); // invariant_
         assert_eq!(find(0x1122_3344_5566_7788), 32); // cbarrier_lo
-        // weight_start is a u32 inside the registers at offset 188.
+                                                     // weight_start is a u32 inside the registers at offset 188.
         assert_eq!(
             u32::from_le_bytes(bytes[188..192].try_into().unwrap()),
             0x1844
@@ -1176,11 +1523,17 @@ mod tests {
             .position(|w| w == 0xaaaa_bbbb_cccc_ddddu64.to_le_bytes())
             .expect("sentinel");
         assert_eq!(off, 296); // barriers.wait_mask_lo (288 + 8)
-        assert_eq!(u32::from_le_bytes(bytes[188..192].try_into().unwrap()), 0x1814);
+        assert_eq!(
+            u32::from_le_bytes(bytes[188..192].try_into().unwrap()),
+            0x1814
+        );
         // variant_count at 344.
         i.variant_count = 0xbeef;
         let bytes = unsafe { std::slice::from_raw_parts(&i as *const _ as *const u8, 352) };
-        assert_eq!(u16::from_le_bytes(bytes[344..346].try_into().unwrap()), 0xbeef);
+        assert_eq!(
+            u16::from_le_bytes(bytes[344..346].try_into().unwrap()),
+            0xbeef
+        );
     }
 
     // Byte-exact pin of the DPU task pair against the golden blob's
@@ -1191,12 +1544,8 @@ mod tests {
     fn dpu_task_pair_matches_golden() {
         let invariants = [eltwise_invariant(), conv_invariant()];
         let variants = [eltwise_variant(), conv_variant()];
-        let inv = unsafe {
-            std::slice::from_raw_parts(invariants.as_ptr() as *const u8, 704)
-        };
-        let var = unsafe {
-            std::slice::from_raw_parts(variants.as_ptr() as *const u8, 448)
-        };
+        let inv = unsafe { std::slice::from_raw_parts(invariants.as_ptr() as *const u8, 704) };
+        let var = unsafe { std::slice::from_raw_parts(variants.as_ptr() as *const u8, 448) };
         assert_eq!(inv, golden_fixture::INVARIANT);
         assert_eq!(var, golden_fixture::VARIANT);
     }
@@ -1206,15 +1555,15 @@ mod tests {
     fn constant_data_weights() {
         let c = build_constant_data();
         // KG[0] descriptor: offset 0x240, sparsity 0x00ffffff, scale 1.0.
-        assert_eq!(u32::from_le_bytes(c[0x100..0x104].try_into().unwrap()), 0x240);
+        assert_eq!(
+            u32::from_le_bytes(c[0x100..0x104].try_into().unwrap()),
+            0x240
+        );
         assert_eq!(
             u32::from_le_bytes(c[0x104..0x108].try_into().unwrap()),
             0x00ff_ffff
         );
-        assert_eq!(
-            f32::from_le_bytes(c[0x108..0x10c].try_into().unwrap()),
-            1.0
-        );
+        assert_eq!(f32::from_le_bytes(c[0x108..0x10c].try_into().unwrap()), 1.0);
         // KG[15] at 0x240.
         assert_eq!(
             u32::from_le_bytes(c[0x100 + 15 * 16..0x100 + 15 * 16 + 4].try_into().unwrap()),
@@ -1258,11 +1607,20 @@ mod tests {
         assert_eq!(elf.find("task.dpu.variant.0.0").unwrap().data.len(), 448);
         assert_eq!(elf.find("task.dma.0.0").unwrap().data.len(), 7 * 224);
         assert_eq!(elf.find("task.dma.0.1").unwrap().data.len(), 2 * 224);
-        assert_eq!(elf.find("program.managedBarrier").unwrap().data.len(), 6 * 24);
+        assert_eq!(
+            elf.find("program.managedBarrier").unwrap().data.len(),
+            6 * 24
+        );
         assert_eq!(elf.find("program.workItem").unwrap().data.len(), 3 * 64);
         assert_eq!(elf.find("program.bootstrap").unwrap().data.len(), 24);
-        assert_eq!(elf.find("buffer.Constant.0.constant").unwrap().data.len(), 1024);
-        assert_eq!(elf.find("program.mapped_inference").unwrap().data.len(), 2432);
+        assert_eq!(
+            elf.find("buffer.Constant.0.constant").unwrap().data.len(),
+            1024
+        );
+        assert_eq!(
+            elf.find("program.mapped_inference").unwrap().data.len(),
+            2432
+        );
 
         // Mapped inference counts.
         let mi = elf.find("program.mapped_inference").unwrap();
@@ -1285,14 +1643,20 @@ mod tests {
 
         // Work item 2: the DPU with the CMX variant-list pointer.
         let wi = elf.find("program.workItem").unwrap();
-        assert_eq!(u64::from_le_bytes(wi.data[128..136].try_into().unwrap()), DPU_VARIANT_CMX_ADDR);
+        assert_eq!(
+            u64::from_le_bytes(wi.data[128..136].try_into().unwrap()),
+            DPU_VARIANT_CMX_ADDR
+        );
         assert_eq!(wi.data[136], 0); // type = DPU
 
         // Relocation offsets in .rlt.mappedInference.
         let rlt = elf.find(".rlt.mappedInference").unwrap();
         let relas = elf.relas(rlt);
         let offs: Vec<u64> = relas.iter().map(|r| r.r_offset).collect();
-        assert_eq!(offs, vec![88, 328, 568, 808, 1568, 1712, 1760, 1800, 2080, 2120]);
+        assert_eq!(
+            offs,
+            vec![88, 328, 568, 808, 1568, 1712, 1760, 1800, 2080, 2120]
+        );
 
         // The DMA descriptors: barrier masks and CMX destinations.
         let d00 = elf.find("task.dma.0.0").unwrap();

@@ -38,7 +38,10 @@ impl Reader {
         }
         // reader.hpp:108-109
         if size_of::<Shdr64>() as u64 != ehdr.e_shentsize as u64 {
-            return Err(err(ErrorKind::Header, "Mismatch between expected and received section header size"));
+            return Err(err(
+                ErrorKind::Header,
+                "Mismatch between expected and received section header size",
+            ));
         }
         // reader.hpp:110-111
         if ehdr.e_shoff < size_of::<Ehdr64>() as u64 {
@@ -46,20 +49,32 @@ impl Reader {
         }
         // reader.hpp:112-113
         if ehdr.e_shnum == 0 {
-            return Err(err(ErrorKind::Header, "No sections detected, ELF blob without sections is unsupported!"));
+            return Err(err(
+                ErrorKind::Header,
+                "No sections detected, ELF blob without sections is unsupported!",
+            ));
         }
         // reader.hpp:114-118
         let sh_entry_bytes = size_of::<Shdr64>();
         let sh_table_bytes = sh_entry_bytes * ehdr.e_shnum as usize;
         if ehdr.e_shoff > file_size as u64 || sh_table_bytes > file_size - ehdr.e_shoff as usize {
-            return Err(err(ErrorKind::Header, "Section table exceeds whole ELF file size"));
+            return Err(err(
+                ErrorKind::Header,
+                "Section table exceeds whole ELF file size",
+            ));
         }
         // reader.hpp:119-122
         if ehdr.e_shstrndx == SHN_UNDEF as u16 {
-            return Err(err(ErrorKind::Header, "Section name string table index is undefined"));
+            return Err(err(
+                ErrorKind::Header,
+                "Section name string table index is undefined",
+            ));
         }
         if ehdr.e_shstrndx as usize >= ehdr.e_shnum as usize {
-            return Err(err(ErrorKind::Header, "Section name index exceeds section table"));
+            return Err(err(
+                ErrorKind::Header,
+                "Section name index exceeds section table",
+            ));
         }
 
         // reader.hpp:124-126: read the section header table.
@@ -81,21 +96,33 @@ impl Reader {
 
             // reader.hpp:133-136
             if sec_names_section.sh_type != SHT_STRTAB {
-                return Err(err(ErrorKind::Header, "Section name table has invalid type"));
+                return Err(err(
+                    ErrorKind::Header,
+                    "Section name table has invalid type",
+                ));
             }
             if sec_name_size < 1 {
-                return Err(err(ErrorKind::Header, "Section name table must contain at least a null terminator"));
+                return Err(err(
+                    ErrorKind::Header,
+                    "Section name table must contain at least a null terminator",
+                ));
             }
             // reader.hpp:138-140
             if sec_names_offset > file_size || sec_name_size > file_size - sec_names_offset {
-                return Err(err(ErrorKind::Header, "Section name size exceeds buffer size"));
+                return Err(err(
+                    ErrorKind::Header,
+                    "Section name size exceeds buffer size",
+                ));
             }
 
             section_names.resize(sec_name_size, 0);
             accessor.read(sec_names_offset, &mut section_names)?;
             // reader.hpp:145-146
             if section_names.first() != Some(&0) {
-                return Err(err(ErrorKind::Header, "Section name table must start with a null terminator"));
+                return Err(err(
+                    ErrorKind::Header,
+                    "Section name table must start with a null terminator",
+                ));
             }
         }
 
@@ -107,7 +134,10 @@ impl Reader {
             let sec_header = &shdrs[i];
             let section_alignment = normalize_alignment(sec_header.sh_addralign);
             if !is_power_of_two(section_alignment) {
-                return Err(err(ErrorKind::Section, "Section alignment is not a power of 2"));
+                return Err(err(
+                    ErrorKind::Section,
+                    "Section alignment is not a power of 2",
+                ));
             }
             // TODO: E#220889 (reader.hpp:217)
             if sec_header.sh_offset == 0 || sec_header.sh_size == 0 {
@@ -116,10 +146,16 @@ impl Reader {
             let section_offset = sec_header.sh_offset as usize;
             let section_size = sec_header.sh_size as usize;
             if section_offset > file_size {
-                return Err(err(ErrorKind::Range, "Section offset is greater than the file itself"));
+                return Err(err(
+                    ErrorKind::Range,
+                    "Section offset is greater than the file itself",
+                ));
             }
             if section_size > file_size - section_offset {
-                return Err(err(ErrorKind::Range, "Section read would go over end of file"));
+                return Err(err(
+                    ErrorKind::Range,
+                    "Section read would go over end of file",
+                ));
             }
             sorted_ranges.push((section_offset + section_size, i));
         }
@@ -137,11 +173,17 @@ impl Reader {
         for sec_header in &shdrs {
             let name_offset = sec_header.sh_name as usize;
             if name_offset >= section_names.len() {
-                return Err(err(ErrorKind::Header, "Section name offset exceeds section name table"));
+                return Err(err(
+                    ErrorKind::Header,
+                    "Section name offset exceeds section name table",
+                ));
             }
             let rest = &section_names[name_offset..];
             if !rest.contains(&0) {
-                return Err(err(ErrorKind::Header, "Section name is not null-terminated within section name table"));
+                return Err(err(
+                    ErrorKind::Header,
+                    "Section name is not null-terminated within section name table",
+                ));
             }
         }
 
@@ -188,10 +230,16 @@ impl Reader {
     pub fn get_entries_num<T>(&self, index: usize) -> Result<usize, LoaderError> {
         let shdr = self.get_shdr(index)?;
         if shdr.sh_entsize != size_of::<T>() as u64 {
-            return Err(err(ErrorKind::Section, "sh_entsize does not match expected entry type size"));
+            return Err(err(
+                ErrorKind::Section,
+                "sh_entsize does not match expected entry type size",
+            ));
         }
         if shdr.sh_size % size_of::<T>() as u64 != 0 {
-            return Err(err(ErrorKind::Section, "section size is not divisible by expected entry type size"));
+            return Err(err(
+                ErrorKind::Section,
+                "section size is not divisible by expected entry type size",
+            ));
         }
         Ok((shdr.sh_size / size_of::<T>() as u64) as usize)
     }
@@ -229,7 +277,10 @@ impl Reader {
         let shdr = self.get_shdr(index)?;
         // SHT_NOBITS can have a size greater than the file; CMX_METADATA /
         // CMX_WORKSPACE do not contain data in the binary file.
-        if !matches!(shdr.sh_type, SHT_NOBITS | VPU_SHT_CMX_METADATA | VPU_SHT_CMX_WORKSPACE) {
+        if !matches!(
+            shdr.sh_type,
+            SHT_NOBITS | VPU_SHT_CMX_METADATA | VPU_SHT_CMX_WORKSPACE
+        ) {
             let section_alignment = normalize_alignment(shdr.sh_addralign);
             return Ok(Some(self.accessor.read_internal(
                 bm,
@@ -271,9 +322,17 @@ impl ElfFile {
             let shdr = reader.get_shdr(i).map_err(|_| "section header error")?;
             let name = reader.section_name(i).unwrap_or("").to_string();
             let data = reader.get_section_bytes(i).unwrap_or_default();
-            sections.push(SectionView { index: i, name, shdr, data });
+            sections.push(SectionView {
+                index: i,
+                name,
+                shdr,
+                data,
+            });
         }
-        Ok(ElfFile { ehdr: *reader.get_header(), sections })
+        Ok(ElfFile {
+            ehdr: *reader.get_header(),
+            sections,
+        })
     }
 
     pub fn find(&self, name: &str) -> Option<&SectionView> {
@@ -281,7 +340,10 @@ impl ElfFile {
     }
 
     pub fn find_by_type(&self, ty: u32) -> Vec<&SectionView> {
-        self.sections.iter().filter(|s| s.shdr.sh_type == ty).collect()
+        self.sections
+            .iter()
+            .filter(|s| s.shdr.sh_type == ty)
+            .collect()
     }
 
     pub fn symbols(&self, sec: &SectionView) -> Vec<Sym64> {

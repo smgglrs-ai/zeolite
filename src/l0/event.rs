@@ -148,15 +148,11 @@ impl Event {
             match action {
                 DestroyAction::PoolEvent { pool, index } => {
                     // event.cpp:49 destroyCb() → eventpool events[index].reset()
-                    unsafe {
-                        (*(pool as *mut crate::l0::eventpool::EventPool)).free_event(index)
-                    };
+                    unsafe { (*(pool as *mut crate::l0::eventpool::EventPool)).free_event(index) };
                 }
                 DestroyAction::ContextObject { context } => {
                     // event.cpp:247 pContext->removeObject(this)
-                    unsafe {
-                        (*(context as *mut Context)).remove_object(self.self_handle)
-                    };
+                    unsafe { (*(context as *mut Context)).remove_object(self.self_handle) };
                 }
             }
         }
@@ -184,7 +180,11 @@ impl Event {
             .unwrap()
             .retain(|w| w.strong_count() > 0);
 
-        log_m!(LOGM_EVENT, "Waiting for fence in VPUAddr: {:#x}", self.event_vpu_addr);
+        log_m!(
+            LOGM_EVENT,
+            "Waiting for fence in VPUAddr: {:#x}",
+            self.event_vpu_addr
+        );
 
         for job_weak in self.associated_jobs.lock().unwrap().iter() {
             if let Some(job) = job_weak.upgrade() {
@@ -204,13 +204,19 @@ impl Event {
 
     /// event.hpp:61-65 setMetricTrackData — returns Err for the
     /// CounterBasedEvent override (event.hpp:106-109 throws).
-    pub fn set_metric_track_data(&self, group_mask: u64, data_size: usize) -> Result<(), ze_result_t> {
+    pub fn set_metric_track_data(
+        &self,
+        group_mask: u64,
+        data_size: usize,
+    ) -> Result<(), ze_result_t> {
         if self.counter.is_some() {
             // CounterBasedEvent cannot track metric data.
             return Err(ZE_RESULT_ERROR_INVALID_ARGUMENT);
         }
-        self.ms_group_mask.store(group_mask, std::sync::atomic::Ordering::SeqCst);
-        self.ms_expected_data_size.store(data_size, std::sync::atomic::Ordering::SeqCst);
+        self.ms_group_mask
+            .store(group_mask, std::sync::atomic::Ordering::SeqCst);
+        self.ms_expected_data_size
+            .store(data_size, std::sync::atomic::Ordering::SeqCst);
         Ok(())
     }
 
@@ -219,7 +225,9 @@ impl Event {
     fn track_metric_data(&self, timeout_ns: i64) {
         let time_out = Instant::now() + Duration::from_nanos(timeout_ns.max(0) as u64);
 
-        let expected = self.ms_expected_data_size.load(std::sync::atomic::Ordering::SeqCst);
+        let expected = self
+            .ms_expected_data_size
+            .load(std::sync::atomic::Ordering::SeqCst);
         let group_mask = self.ms_group_mask.load(std::sync::atomic::Ordering::SeqCst);
         if expected == 0 || group_mask == 0 {
             return;
@@ -258,7 +266,10 @@ impl Event {
     /// argument).
     pub fn query_status(&self, timeout: i64) -> ze_result_t {
         // event.cpp:112-113 metric tracking.
-        if self.ms_expected_data_size.load(std::sync::atomic::Ordering::SeqCst) != 0
+        if self
+            .ms_expected_data_size
+            .load(std::sync::atomic::Ordering::SeqCst)
+            != 0
             && unsafe { *self.event_state } < STATE_DEVICE_SIGNAL
         {
             self.track_metric_data(timeout);
@@ -277,28 +288,52 @@ impl Event {
             } else {
                 state >= counter_value
             };
-            return if done { ZE_RESULT_SUCCESS } else { ZE_RESULT_NOT_READY };
+            return if done {
+                ZE_RESULT_SUCCESS
+            } else {
+                ZE_RESULT_NOT_READY
+            };
         }
 
         match unsafe { *self.event_state } {
             STATE_EVENT_INITIAL => {
-                log_m!(LOGM_EVENT, "Sync point {:p} is still in initial state.", self.event_state);
+                log_m!(
+                    LOGM_EVENT,
+                    "Sync point {:p} is still in initial state.",
+                    self.event_state
+                );
                 ZE_RESULT_NOT_READY
             }
             STATE_HOST_RESET => {
-                log_m!(LOGM_EVENT, "Sync point {:p} has been resetted by host.", self.event_state);
+                log_m!(
+                    LOGM_EVENT,
+                    "Sync point {:p} has been resetted by host.",
+                    self.event_state
+                );
                 ZE_RESULT_NOT_READY
             }
             STATE_DEVICE_RESET => {
-                log_m!(LOGM_EVENT, "Sync point {:p} has ben resetted by device.", self.event_state);
+                log_m!(
+                    LOGM_EVENT,
+                    "Sync point {:p} has ben resetted by device.",
+                    self.event_state
+                );
                 ZE_RESULT_NOT_READY
             }
             STATE_HOST_SIGNAL => {
-                log_m!(LOGM_EVENT, "Sync point {:p} has been signaled by host.", self.event_state);
+                log_m!(
+                    LOGM_EVENT,
+                    "Sync point {:p} has been signaled by host.",
+                    self.event_state
+                );
                 ZE_RESULT_SUCCESS
             }
             STATE_DEVICE_SIGNAL => {
-                log_m!(LOGM_EVENT, "Sync point {:p} has been signaled by device.", self.event_state);
+                log_m!(
+                    LOGM_EVENT,
+                    "Sync point {:p} has been signaled by device.",
+                    self.event_state
+                );
                 ZE_RESULT_SUCCESS
             }
             v => {
@@ -335,7 +370,10 @@ impl Event {
 
     /// event.hpp:95 associateJob.
     pub fn associate_job(&self, job: &Arc<Mutex<VpuJob>>) {
-        self.associated_jobs.lock().unwrap().push(Arc::downgrade(job));
+        self.associated_jobs
+            .lock()
+            .unwrap()
+            .push(Arc::downgrade(job));
     }
 
     pub fn is_counter_based_event(&self) -> bool {
@@ -456,14 +494,18 @@ pub unsafe extern "C" fn ze_event_destroy(h_event: ze_event_handle_t) -> ze_resu
     if h_event.is_null() {
         return ZE_RESULT_ERROR_INVALID_NULL_HANDLE;
     }
-    from_handle::<Event>(h_event).expect("bad event handle").destroy()
+    from_handle::<Event>(h_event)
+        .expect("bad event handle")
+        .destroy()
 }
 
 pub unsafe extern "C" fn ze_event_host_signal(h_event: ze_event_handle_t) -> ze_result_t {
     if h_event.is_null() {
         return ZE_RESULT_ERROR_INVALID_NULL_HANDLE;
     }
-    from_handle::<Event>(h_event).expect("bad event handle").host_signal()
+    from_handle::<Event>(h_event)
+        .expect("bad event handle")
+        .host_signal()
 }
 
 pub unsafe extern "C" fn ze_event_host_synchronize(
@@ -491,7 +533,9 @@ pub unsafe extern "C" fn ze_event_host_reset(h_event: ze_event_handle_t) -> ze_r
     if h_event.is_null() {
         return ZE_RESULT_ERROR_INVALID_NULL_HANDLE;
     }
-    from_handle::<Event>(h_event).expect("bad event handle").reset()
+    from_handle::<Event>(h_event)
+        .expect("bad event handle")
+        .reset()
 }
 
 /// api/ze_event.cpp:173-180 — unsupported in the C++ too.

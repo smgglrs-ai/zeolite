@@ -58,13 +58,23 @@ pub trait VpuDeviceContext {
     fn find_buffer_object(&self, ptr: *const c_void) -> Option<Arc<VpuBufferObject>>;
 
     /// vpu_device_context.cpp:284-294 getCopyCommandDescriptor.
-    fn get_copy_command_descriptor(&self, src_addr: u64, dst_addr: u64, size: usize, desc: &mut VpuDescriptor) -> bool;
+    fn get_copy_command_descriptor(
+        &self,
+        src_addr: u64,
+        dst_addr: u64,
+        size: usize,
+        desc: &mut VpuDescriptor,
+    ) -> bool;
 
     /// vpu_device_context.cpp:296-303 printCopyDescriptor.
     fn print_copy_descriptor(&self, desc: *mut c_void, cmd: *mut VpuCmdHeader);
 
     /// vpu_device_context.cpp:172-193 createUntrackedBufferObject.
-    fn create_untracked_buffer_object(&self, size: usize, range: BoType) -> Option<Arc<VpuBufferObject>>;
+    fn create_untracked_buffer_object(
+        &self,
+        size: usize,
+        range: BoType,
+    ) -> Option<Arc<VpuBufferObject>>;
 
     /// vpu_device_context.hpp:110 getDeviceCapabilities.
     fn get_device_capabilities(&self) -> VpuHwInfo;
@@ -157,22 +167,43 @@ pub(crate) mod test_util {
     }
 
     impl OsInterface for FakeOsInterface {
-        fn osi_open(&self, _pathname: &str, _flags: std::os::raw::c_int, _mode: libc::mode_t) -> std::os::raw::c_int {
+        fn osi_open(
+            &self,
+            _pathname: &str,
+            _flags: std::os::raw::c_int,
+            _mode: libc::mode_t,
+        ) -> std::os::raw::c_int {
             42
         }
         fn osi_close(&self, _fd: std::os::raw::c_int) -> std::os::raw::c_int {
             0
         }
-        fn osi_fcntl(&self, _fd: std::os::raw::c_int, _cmd: std::os::raw::c_int) -> std::os::raw::c_int {
+        fn osi_fcntl(
+            &self,
+            _fd: std::os::raw::c_int,
+            _cmd: std::os::raw::c_int,
+        ) -> std::os::raw::c_int {
             0
         }
-        fn osi_ioctl(&self, _fd: std::os::raw::c_int, request: std::os::raw::c_uint, arg: *mut c_void) -> std::os::raw::c_int {
+        fn osi_ioctl(
+            &self,
+            _fd: std::os::raw::c_int,
+            request: std::os::raw::c_uint,
+            arg: *mut c_void,
+        ) -> std::os::raw::c_int {
             use crate::uapi::*;
             if request as u64 == IOCTL_IVPU_BO_CREATE {
                 let args = unsafe { &mut *(arg as *mut DrmIvpuBoCreate) };
-                args.handle = self.next_handle.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let addr = self.next_addr.fetch_add(0x10_0000, std::sync::atomic::Ordering::Relaxed);
-                self.bos.lock().unwrap().insert(args.handle, (addr, args.size));
+                args.handle = self
+                    .next_handle
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let addr = self
+                    .next_addr
+                    .fetch_add(0x10_0000, std::sync::atomic::Ordering::Relaxed);
+                self.bos
+                    .lock()
+                    .unwrap()
+                    .insert(args.handle, (addr, args.size));
                 args.vpu_addr = addr;
             } else if request as u64 == IOCTL_IVPU_BO_INFO {
                 let args = unsafe { &mut *(arg as *mut DrmIvpuBoInfo) };
@@ -188,7 +219,15 @@ pub(crate) mod test_util {
         fn osi_get_system_page_size(&self) -> usize {
             4096
         }
-        fn osi_mmap(&self, _addr: *mut c_void, size: usize, _prot: std::os::raw::c_int, _flags: std::os::raw::c_int, _fd: std::os::raw::c_int, _offset: libc::off_t) -> *mut c_void {
+        fn osi_mmap(
+            &self,
+            _addr: *mut c_void,
+            size: usize,
+            _prot: std::os::raw::c_int,
+            _flags: std::os::raw::c_int,
+            _fd: std::os::raw::c_int,
+            _offset: libc::off_t,
+        ) -> *mut c_void {
             unsafe { libc::malloc(size) as *mut c_void }
         }
         fn osi_munmap(&self, _addr: *mut c_void, _size: usize) -> std::os::raw::c_int {
@@ -203,10 +242,18 @@ pub(crate) mod test_util {
         fn osi_create_directories(&self, _path: &Path) -> bool {
             false
         }
-        fn osi_open_with_exclusive_lock(&self, _path: &Path, _write_access: bool) -> Option<Box<dyn OsFile>> {
+        fn osi_open_with_exclusive_lock(
+            &self,
+            _path: &Path,
+            _write_access: bool,
+        ) -> Option<Box<dyn OsFile>> {
             None
         }
-        fn osi_open_with_shared_lock(&self, _path: &Path, _write_access: bool) -> Option<Box<dyn OsFile>> {
+        fn osi_open_with_shared_lock(
+            &self,
+            _path: &Path,
+            _write_access: bool,
+        ) -> Option<Box<dyn OsFile>> {
             None
         }
         fn osi_scan_dir(&self, _path: &Path, _f: &mut dyn FnMut(&str, &libc::stat)) {}
@@ -264,7 +311,13 @@ pub(crate) mod test_util {
         fn find_buffer_object(&self, _ptr: *const c_void) -> Option<Arc<VpuBufferObject>> {
             None
         }
-        fn get_copy_command_descriptor(&self, src: u64, dst: u64, size: usize, desc: &mut VpuDescriptor) -> bool {
+        fn get_copy_command_descriptor(
+            &self,
+            src: u64,
+            dst: u64,
+            size: usize,
+            desc: &mut VpuDescriptor,
+        ) -> bool {
             match self.hw_info.get_copy_command {
                 Some(f) => f(src, dst, size, desc),
                 None => {
@@ -280,7 +333,11 @@ pub(crate) mod test_util {
                 crate::log_w!("Failed to print copy descriptor");
             }
         }
-        fn create_untracked_buffer_object(&self, size: usize, range: BoType) -> Option<Arc<VpuBufferObject>> {
+        fn create_untracked_buffer_object(
+            &self,
+            size: usize,
+            range: BoType,
+        ) -> Option<Arc<VpuBufferObject>> {
             create_untracked_bo(&self.drv_api, &self.hw_info, size, range)
         }
         fn get_device_capabilities(&self) -> VpuHwInfo {

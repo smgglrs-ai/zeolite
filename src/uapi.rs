@@ -261,7 +261,11 @@ pub struct DrmPrimeHandle {
 
 impl Default for DrmPrimeHandle {
     fn default() -> Self {
-        DrmPrimeHandle { handle: 0, flags: 0, fd: -1 }
+        DrmPrimeHandle {
+            handle: 0,
+            flags: 0,
+            fd: -1,
+        }
     }
 }
 
@@ -328,24 +332,82 @@ pub const IOCTL_DRM_GEM_CLOSE: u64 = iow(DRM_IOCTL_BASE, 0x09, size_of::<DrmGemC
 /// drm.h:1101 #define DRM_IOCTL_GET_CAP DRM_IOWR(0x0c, struct drm_get_cap)
 pub const IOCTL_DRM_GET_CAP: u64 = iowr(DRM_IOCTL_BASE, 0x0c, size_of::<DrmGetCap>());
 /// drm.h:1150 #define DRM_IOCTL_PRIME_HANDLE_TO_FD DRM_IOWR(0x2d, struct drm_prime_handle)
-pub const IOCTL_DRM_PRIME_HANDLE_TO_FD: u64 = iowr(DRM_IOCTL_BASE, 0x2d, size_of::<DrmPrimeHandle>());
+pub const IOCTL_DRM_PRIME_HANDLE_TO_FD: u64 =
+    iowr(DRM_IOCTL_BASE, 0x2d, size_of::<DrmPrimeHandle>());
 /// drm.h:1169 #define DRM_IOCTL_PRIME_FD_TO_HANDLE DRM_IOWR(0x2e, struct drm_prime_handle)
-pub const IOCTL_DRM_PRIME_FD_TO_HANDLE: u64 = iowr(DRM_IOCTL_BASE, 0x2e, size_of::<DrmPrimeHandle>());
+pub const IOCTL_DRM_PRIME_FD_TO_HANDLE: u64 =
+    iowr(DRM_IOCTL_BASE, 0x2e, size_of::<DrmPrimeHandle>());
 
-pub const IOCTL_IVPU_GET_PARAM: u64 = iowr(DRM_IOCTL_BASE, DRM_COMMAND_BASE + DRM_IVPU_GET_PARAM, size_of::<DrmIvpuParam>());
-pub const IOCTL_IVPU_SET_PARAM: u64 = iow(DRM_IOCTL_BASE, DRM_COMMAND_BASE + DRM_IVPU_SET_PARAM, size_of::<DrmIvpuParam>());
-pub const IOCTL_IVPU_BO_CREATE: u64 = iowr(DRM_IOCTL_BASE, DRM_COMMAND_BASE + DRM_IVPU_BO_CREATE, size_of::<DrmIvpuBoCreate>());
-pub const IOCTL_IVPU_BO_INFO: u64 = iowr(DRM_IOCTL_BASE, DRM_COMMAND_BASE + DRM_IVPU_BO_INFO, size_of::<DrmIvpuBoInfo>());
-pub const IOCTL_IVPU_SUBMIT: u64 = iow(DRM_IOCTL_BASE, DRM_COMMAND_BASE + DRM_IVPU_SUBMIT, size_of::<DrmIvpuSubmit>());
-pub const IOCTL_IVPU_BO_WAIT: u64 = iowr(DRM_IOCTL_BASE, DRM_COMMAND_BASE + DRM_IVPU_BO_WAIT, size_of::<DrmIvpuBoWait>());
-pub const IOCTL_IVPU_CMDQ_CREATE: u64 = iowr(DRM_IOCTL_BASE, DRM_COMMAND_BASE + DRM_IVPU_CMDQ_CREATE, size_of::<DrmIvpuCmdqCreate>());
-pub const IOCTL_IVPU_CMDQ_DESTROY: u64 = iow(DRM_IOCTL_BASE, DRM_COMMAND_BASE + DRM_IVPU_CMDQ_DESTROY, size_of::<DrmIvpuCmdqDestroy>());
-pub const IOCTL_IVPU_CMDQ_SUBMIT: u64 = iow(DRM_IOCTL_BASE, DRM_COMMAND_BASE + DRM_IVPU_CMDQ_SUBMIT, size_of::<DrmIvpuCmdqSubmit>());
-pub const IOCTL_IVPU_BO_CREATE_FROM_USERPTR: u64 = iowr(DRM_IOCTL_BASE, DRM_COMMAND_BASE + DRM_IVPU_BO_CREATE_FROM_USERPTR, size_of::<DrmIvpuBoCreateFromUserptr>());
-pub const IOCTL_IVPU_METRIC_STREAMER_START: u64 = iowr(DRM_IOCTL_BASE, DRM_COMMAND_BASE + DRM_IVPU_METRIC_STREAMER_START, size_of::<DrmIvpuMetricStreamerStart>());
-pub const IOCTL_IVPU_METRIC_STREAMER_STOP: u64 = iow(DRM_IOCTL_BASE, DRM_COMMAND_BASE + DRM_IVPU_METRIC_STREAMER_STOP, size_of::<DrmIvpuMetricStreamerStop>());
-pub const IOCTL_IVPU_METRIC_STREAMER_GET_DATA: u64 = iowr(DRM_IOCTL_BASE, DRM_COMMAND_BASE + DRM_IVPU_METRIC_STREAMER_GET_DATA, size_of::<DrmIvpuMetricStreamerGetData>());
-pub const IOCTL_IVPU_METRIC_STREAMER_GET_INFO: u64 = iowr(DRM_IOCTL_BASE, DRM_COMMAND_BASE + DRM_IVPU_METRIC_STREAMER_GET_INFO, size_of::<DrmIvpuMetricStreamerGetData>());
+pub const IOCTL_IVPU_GET_PARAM: u64 = iowr(
+    DRM_IOCTL_BASE,
+    DRM_COMMAND_BASE + DRM_IVPU_GET_PARAM,
+    size_of::<DrmIvpuParam>(),
+);
+pub const IOCTL_IVPU_SET_PARAM: u64 = iow(
+    DRM_IOCTL_BASE,
+    DRM_COMMAND_BASE + DRM_IVPU_SET_PARAM,
+    size_of::<DrmIvpuParam>(),
+);
+pub const IOCTL_IVPU_BO_CREATE: u64 = iowr(
+    DRM_IOCTL_BASE,
+    DRM_COMMAND_BASE + DRM_IVPU_BO_CREATE,
+    size_of::<DrmIvpuBoCreate>(),
+);
+pub const IOCTL_IVPU_BO_INFO: u64 = iowr(
+    DRM_IOCTL_BASE,
+    DRM_COMMAND_BASE + DRM_IVPU_BO_INFO,
+    size_of::<DrmIvpuBoInfo>(),
+);
+pub const IOCTL_IVPU_SUBMIT: u64 = iow(
+    DRM_IOCTL_BASE,
+    DRM_COMMAND_BASE + DRM_IVPU_SUBMIT,
+    size_of::<DrmIvpuSubmit>(),
+);
+pub const IOCTL_IVPU_BO_WAIT: u64 = iowr(
+    DRM_IOCTL_BASE,
+    DRM_COMMAND_BASE + DRM_IVPU_BO_WAIT,
+    size_of::<DrmIvpuBoWait>(),
+);
+pub const IOCTL_IVPU_CMDQ_CREATE: u64 = iowr(
+    DRM_IOCTL_BASE,
+    DRM_COMMAND_BASE + DRM_IVPU_CMDQ_CREATE,
+    size_of::<DrmIvpuCmdqCreate>(),
+);
+pub const IOCTL_IVPU_CMDQ_DESTROY: u64 = iow(
+    DRM_IOCTL_BASE,
+    DRM_COMMAND_BASE + DRM_IVPU_CMDQ_DESTROY,
+    size_of::<DrmIvpuCmdqDestroy>(),
+);
+pub const IOCTL_IVPU_CMDQ_SUBMIT: u64 = iow(
+    DRM_IOCTL_BASE,
+    DRM_COMMAND_BASE + DRM_IVPU_CMDQ_SUBMIT,
+    size_of::<DrmIvpuCmdqSubmit>(),
+);
+pub const IOCTL_IVPU_BO_CREATE_FROM_USERPTR: u64 = iowr(
+    DRM_IOCTL_BASE,
+    DRM_COMMAND_BASE + DRM_IVPU_BO_CREATE_FROM_USERPTR,
+    size_of::<DrmIvpuBoCreateFromUserptr>(),
+);
+pub const IOCTL_IVPU_METRIC_STREAMER_START: u64 = iowr(
+    DRM_IOCTL_BASE,
+    DRM_COMMAND_BASE + DRM_IVPU_METRIC_STREAMER_START,
+    size_of::<DrmIvpuMetricStreamerStart>(),
+);
+pub const IOCTL_IVPU_METRIC_STREAMER_STOP: u64 = iow(
+    DRM_IOCTL_BASE,
+    DRM_COMMAND_BASE + DRM_IVPU_METRIC_STREAMER_STOP,
+    size_of::<DrmIvpuMetricStreamerStop>(),
+);
+pub const IOCTL_IVPU_METRIC_STREAMER_GET_DATA: u64 = iowr(
+    DRM_IOCTL_BASE,
+    DRM_COMMAND_BASE + DRM_IVPU_METRIC_STREAMER_GET_DATA,
+    size_of::<DrmIvpuMetricStreamerGetData>(),
+);
+pub const IOCTL_IVPU_METRIC_STREAMER_GET_INFO: u64 = iowr(
+    DRM_IOCTL_BASE,
+    DRM_COMMAND_BASE + DRM_IVPU_METRIC_STREAMER_GET_INFO,
+    size_of::<DrmIvpuMetricStreamerGetData>(),
+);
 
 #[cfg(test)]
 mod tests {
@@ -448,12 +510,30 @@ mod kani_proofs {
     /// changing the request number (the kernel would answer ENOTTY).
     #[kani::proof]
     fn concrete_ioctl_numbers_decode() {
-        assert_eq!(ioc_nr(IOCTL_IVPU_GET_PARAM), DRM_COMMAND_BASE + DRM_IVPU_GET_PARAM);
-        assert_eq!(ioc_size(IOCTL_IVPU_GET_PARAM) as usize, size_of::<DrmIvpuParam>());
-        assert_eq!(ioc_nr(IOCTL_IVPU_SUBMIT), DRM_COMMAND_BASE + DRM_IVPU_SUBMIT);
-        assert_eq!(ioc_size(IOCTL_IVPU_SUBMIT) as usize, size_of::<DrmIvpuSubmit>());
-        assert_eq!(ioc_nr(IOCTL_IVPU_BO_CREATE), DRM_COMMAND_BASE + DRM_IVPU_BO_CREATE);
-        assert_eq!(ioc_size(IOCTL_IVPU_BO_CREATE) as usize, size_of::<DrmIvpuBoCreate>());
+        assert_eq!(
+            ioc_nr(IOCTL_IVPU_GET_PARAM),
+            DRM_COMMAND_BASE + DRM_IVPU_GET_PARAM
+        );
+        assert_eq!(
+            ioc_size(IOCTL_IVPU_GET_PARAM) as usize,
+            size_of::<DrmIvpuParam>()
+        );
+        assert_eq!(
+            ioc_nr(IOCTL_IVPU_SUBMIT),
+            DRM_COMMAND_BASE + DRM_IVPU_SUBMIT
+        );
+        assert_eq!(
+            ioc_size(IOCTL_IVPU_SUBMIT) as usize,
+            size_of::<DrmIvpuSubmit>()
+        );
+        assert_eq!(
+            ioc_nr(IOCTL_IVPU_BO_CREATE),
+            DRM_COMMAND_BASE + DRM_IVPU_BO_CREATE
+        );
+        assert_eq!(
+            ioc_size(IOCTL_IVPU_BO_CREATE) as usize,
+            size_of::<DrmIvpuBoCreate>()
+        );
         assert_eq!(ioc_dir(IOCTL_IVPU_SUBMIT), IOC_WRITE);
         assert_eq!(ioc_dir(IOCTL_IVPU_GET_PARAM), IOC_WRITE | IOC_READ);
     }

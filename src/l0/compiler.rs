@@ -147,8 +147,11 @@ pub type PfnVclCompilerCreate = unsafe extern "C" fn(
 pub type PfnVclCompilerDestroy = unsafe extern "C" fn(vcl_compiler_handle_t) -> vcl_result_t;
 pub type PfnVclCompilerGetProperties =
     unsafe extern "C" fn(vcl_compiler_handle_t, *mut vcl_compiler_properties_t) -> vcl_result_t;
-pub type PfnVclQueryNetworkCreate =
-    unsafe extern "C" fn(vcl_compiler_handle_t, vcl_query_desc_t, *mut vcl_query_handle_t) -> vcl_result_t;
+pub type PfnVclQueryNetworkCreate = unsafe extern "C" fn(
+    vcl_compiler_handle_t,
+    vcl_query_desc_t,
+    *mut vcl_query_handle_t,
+) -> vcl_result_t;
 pub type PfnVclQueryNetworkDestroy = unsafe extern "C" fn(vcl_query_handle_t) -> vcl_result_t;
 pub type PfnVclQueryNetwork =
     unsafe extern "C" fn(vcl_query_handle_t, *mut u8, *mut u64) -> vcl_result_t;
@@ -257,7 +260,9 @@ impl Vcl {
             if info.dli_fname.is_null() {
                 return String::new();
             }
-            CStr::from_ptr(info.dli_fname).to_string_lossy().into_owned()
+            CStr::from_ptr(info.dli_fname)
+                .to_string_lossy()
+                .into_owned()
         }
     }
 
@@ -271,7 +276,9 @@ impl Vcl {
             let mut info: libc::Dl_info = std::mem::zeroed();
             let probe = Vcl::sym as *const () as *mut c_void;
             if libc::dladdr(probe, &mut info) != 0 && !info.dli_fname.is_null() {
-                let path = CStr::from_ptr(info.dli_fname).to_string_lossy().into_owned();
+                let path = CStr::from_ptr(info.dli_fname)
+                    .to_string_lossy()
+                    .into_owned();
                 match std::path::Path::new(&path).parent() {
                     Some(p) => p.to_path_buf(),
                     None => std::path::PathBuf::new(),
@@ -290,8 +297,11 @@ impl Vcl {
         let handle = unsafe { libc::dlopen(c_name.as_ptr(), RTLD_LAZY | RTLD_LOCAL) };
         if handle.is_null() {
             let err = unsafe { CStr::from_ptr(libc::dlerror()) };
-            log_e!("Failed to load driver compiler:\ndlopen: {}, error: {}",
-                name.display(), err.to_string_lossy());
+            log_e!(
+                "Failed to load driver compiler:\ndlopen: {}, error: {}",
+                name.display(),
+                err.to_string_lossy()
+            );
             return Vcl::missing();
         }
 
@@ -300,35 +310,95 @@ impl Vcl {
             let sym = unsafe { libc::dlsym(handle, c.as_ptr()) };
             if sym.is_null() {
                 let err = unsafe { CStr::from_ptr(libc::dlerror()) };
-                crate::log_w!("Failed to load {} symbol, error: {}", name, err.to_string_lossy());
+                crate::log_w!(
+                    "Failed to load {} symbol, error: {}",
+                    name,
+                    err.to_string_lossy()
+                );
                 return None;
             }
             Some(unsafe { std::mem::transmute_copy::<*mut c_void, T>(&sym) })
         }
 
-        
         let v = Vcl {
             handle,
-            compiler_create: unsafe { get_symbol::<PfnVclCompilerCreate>(handle, "vclCompilerCreate") },
-            compiler_destroy: unsafe { get_symbol::<PfnVclCompilerDestroy>(handle, "vclCompilerDestroy") },
-            compiler_get_properties: unsafe { get_symbol::<PfnVclCompilerGetProperties>(handle, "vclCompilerGetProperties") },
-            query_network_create: unsafe { get_symbol::<PfnVclQueryNetworkCreate>(handle, "vclQueryNetworkCreate") },
-            query_network_destroy: unsafe { get_symbol::<PfnVclQueryNetworkDestroy>(handle, "vclQueryNetworkDestroy") },
+            compiler_create: unsafe {
+                get_symbol::<PfnVclCompilerCreate>(handle, "vclCompilerCreate")
+            },
+            compiler_destroy: unsafe {
+                get_symbol::<PfnVclCompilerDestroy>(handle, "vclCompilerDestroy")
+            },
+            compiler_get_properties: unsafe {
+                get_symbol::<PfnVclCompilerGetProperties>(handle, "vclCompilerGetProperties")
+            },
+            query_network_create: unsafe {
+                get_symbol::<PfnVclQueryNetworkCreate>(handle, "vclQueryNetworkCreate")
+            },
+            query_network_destroy: unsafe {
+                get_symbol::<PfnVclQueryNetworkDestroy>(handle, "vclQueryNetworkDestroy")
+            },
             query_network: unsafe { get_symbol::<PfnVclQueryNetwork>(handle, "vclQueryNetwork") },
-            executable_create: unsafe { get_symbol::<PfnVclExecutableCreate>(handle, "vclExecutableCreate") },
-            executable_destroy: unsafe { get_symbol::<PfnVclExecutableDestroy>(handle, "vclExecutableDestroy") },
-            executable_get_serializable_blob: unsafe { get_symbol::<PfnVclExecutableGetSerializableBlob>(handle, "vclExecutableGetSerializableBlob") },
-            profiling_create: unsafe { get_symbol::<PfnVclProfilingCreate>(handle, "vclProfilingCreate") },
-            profiling_destroy: unsafe { get_symbol::<PfnVclProfilingDestroy>(handle, "vclProfilingDestroy") },
-            profiling_get_properties: unsafe { get_symbol::<PfnVclProfilingGetProperties>(handle, "vclProfilingGetProperties") },
-            get_decoded_profiling_buffer: unsafe { get_symbol::<PfnVclGetDecodedProfilingBuffer>(handle, "vclGetDecodedProfilingBuffer") },
-            log_handle_get_string: unsafe { get_symbol::<PfnVclLogHandleGetString>(handle, "vclLogHandleGetString") },
-            allocated_executable_create2: unsafe { get_symbol::<PfnVclAllocatedExecutableCreate2>(handle, "vclAllocatedExecutableCreate2") },
+            executable_create: unsafe {
+                get_symbol::<PfnVclExecutableCreate>(handle, "vclExecutableCreate")
+            },
+            executable_destroy: unsafe {
+                get_symbol::<PfnVclExecutableDestroy>(handle, "vclExecutableDestroy")
+            },
+            executable_get_serializable_blob: unsafe {
+                get_symbol::<PfnVclExecutableGetSerializableBlob>(
+                    handle,
+                    "vclExecutableGetSerializableBlob",
+                )
+            },
+            profiling_create: unsafe {
+                get_symbol::<PfnVclProfilingCreate>(handle, "vclProfilingCreate")
+            },
+            profiling_destroy: unsafe {
+                get_symbol::<PfnVclProfilingDestroy>(handle, "vclProfilingDestroy")
+            },
+            profiling_get_properties: unsafe {
+                get_symbol::<PfnVclProfilingGetProperties>(handle, "vclProfilingGetProperties")
+            },
+            get_decoded_profiling_buffer: unsafe {
+                get_symbol::<PfnVclGetDecodedProfilingBuffer>(
+                    handle,
+                    "vclGetDecodedProfilingBuffer",
+                )
+            },
+            log_handle_get_string: unsafe {
+                get_symbol::<PfnVclLogHandleGetString>(handle, "vclLogHandleGetString")
+            },
+            allocated_executable_create2: unsafe {
+                get_symbol::<PfnVclAllocatedExecutableCreate2>(
+                    handle,
+                    "vclAllocatedExecutableCreate2",
+                )
+            },
             get_version: unsafe { get_symbol::<PfnVclGetVersion>(handle, "vclGetVersion") },
-            get_compiler_supported_options: unsafe { get_symbol::<PfnVclGetCompilerSupportedOptions>(handle, "vclGetCompilerSupportedOptions") },
-            get_compiler_is_option_supported: unsafe { get_symbol::<PfnVclGetCompilerIsOptionSupported>(handle, "vclGetCompilerIsOptionSupported") },
-            allocated_executable_create4: unsafe { get_symbol::<PfnVclAllocatedExecutableCreate4>(handle, "vclAllocatedExecutableCreate4") },
-            executable_get_compatibility_string: unsafe { get_symbol::<PfnVclExecutableGetCompatibilityString>(handle, "vclExecutableGetCompatibilityString") },
+            get_compiler_supported_options: unsafe {
+                get_symbol::<PfnVclGetCompilerSupportedOptions>(
+                    handle,
+                    "vclGetCompilerSupportedOptions",
+                )
+            },
+            get_compiler_is_option_supported: unsafe {
+                get_symbol::<PfnVclGetCompilerIsOptionSupported>(
+                    handle,
+                    "vclGetCompilerIsOptionSupported",
+                )
+            },
+            allocated_executable_create4: unsafe {
+                get_symbol::<PfnVclAllocatedExecutableCreate4>(
+                    handle,
+                    "vclAllocatedExecutableCreate4",
+                )
+            },
+            executable_get_compatibility_string: unsafe {
+                get_symbol::<PfnVclExecutableGetCompatibilityString>(
+                    handle,
+                    "vclExecutableGetCompatibilityString",
+                )
+            },
         };
         // getSymbolAddr (non-nullptr variant) falls back to missingSymbol on
         // absence; the Rust call sites treat None as the failure result the
@@ -371,18 +441,22 @@ impl Vcl {
 /// (the raw `const char* id` makes it !Send; the pointer is only read).
 struct CompilerProperties(vcl_compiler_properties_t);
 unsafe impl Send for CompilerProperties {}
-static COMPILER_PROPERTIES: Mutex<CompilerProperties> = Mutex::new(CompilerProperties(vcl_compiler_properties_t {
-    id: std::ptr::null(),
-    version: vcl_version_info_t { major: 0, minor: 0 },
-    supported_opsets: 0,
-}));
+static COMPILER_PROPERTIES: Mutex<CompilerProperties> =
+    Mutex::new(CompilerProperties(vcl_compiler_properties_t {
+        id: std::ptr::null(),
+        version: vcl_version_info_t { major: 0, minor: 0 },
+        supported_opsets: 0,
+    }));
 
 /// compiler.cpp:42-44 — the api versions learned from vclGetVersion.
-static VCL_COMPILER_API_VERSION: Mutex<vcl_version_info_t> = Mutex::new(vcl_version_info_t { major: 0, minor: 0 });
-static VCL_PROFILING_API_VERSION: Mutex<vcl_version_info_t> = Mutex::new(vcl_version_info_t { major: 0, minor: 0 });
+static VCL_COMPILER_API_VERSION: Mutex<vcl_version_info_t> =
+    Mutex::new(vcl_version_info_t { major: 0, minor: 0 });
+static VCL_PROFILING_API_VERSION: Mutex<vcl_version_info_t> =
+    Mutex::new(vcl_version_info_t { major: 0, minor: 0 });
 
 /// compiler.cpp:45 vcl_log_level_t cidLogLevel.
-static CID_LOG_LEVEL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(VCL_LOG_NONE);
+static CID_LOG_LEVEL: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(VCL_LOG_NONE);
 
 /// compiler.cpp:188 static std::mutex compilerInitMutex.
 static COMPILER_INIT_MUTEX: Mutex<()> = Mutex::new(());
@@ -545,7 +619,9 @@ pub fn compiler_init(hw_info: &CompilerHwInfo) -> ze_result_t {
         version: vcl_version_info_t::default(),
         supported_opsets: 0,
     };
-    let get_props = vcl.compiler_get_properties.expect("getSymbolAddr installed");
+    let get_props = vcl
+        .compiler_get_properties
+        .expect("getSymbolAddr installed");
     let ret = vcl_to_l0_err(unsafe { get_props(compiler, &mut props) });
     if ret != ZE_RESULT_SUCCESS {
         log_e!("Failed to get compiler version! Result:{:#x}", ret);
@@ -622,7 +698,11 @@ fn append_compiler_log(log_handle: vcl_log_handle_t, buffer: &mut String) {
         buffer.pop();
     }
     buffer.push('\n');
-    crate::log_m!(crate::vpu::log::LOGM_GRAPH, "Saved compiler message to log buffer, message: {}", buffer);
+    crate::log_m!(
+        crate::vpu::log::LOGM_GRAPH,
+        "Saved compiler message to log buffer, message: {}",
+        buffer
+    );
 }
 
 /// compiler.cpp:221-225 vclAllocate2 (new uint8_t[size] — the allocator the
@@ -641,7 +721,10 @@ fn get_compatibility_string(
     log: &mut String,
 ) -> vcl_result_t {
     let vcl = Vcl::sym();
-    let (get_compat, _) = match (vcl.allocated_executable_create4, vcl.executable_get_compatibility_string) {
+    let (get_compat, _) = match (
+        vcl.allocated_executable_create4,
+        vcl.executable_get_compatibility_string,
+    ) {
         (Some(a), Some(b)) => (a, b),
         _ => return VCL_RESULT_ERROR_UNSUPPORTED_FEATURE,
     };
@@ -655,7 +738,10 @@ fn get_compatibility_string(
             "[NPU_DRV] Driver reports a failure from vclExecutableGetCompatibilityString to get string size, return code: {}\n",
             ret
         ));
-        log_e!("Failed to get compiler executable compatibility string size! Result:{:#x}", ret);
+        log_e!(
+            "Failed to get compiler executable compatibility string size! Result:{:#x}",
+            ret
+        );
         return ret;
     }
 
@@ -666,14 +752,21 @@ fn get_compatibility_string(
             "[NPU_DRV] Driver reports a failure from vclExecutableGetCompatibilityString to get string, return code: {}\n",
             ret
         ));
-        log_e!("Failed to get compiler executable compatibility string! Result:{:#x}", ret);
+        log_e!(
+            "Failed to get compiler executable compatibility string! Result:{:#x}",
+            ret
+        );
         return ret;
     }
 
     if size > 0 && comp_str.ends_with('\0') {
         comp_str.pop(); // Trim the null terminator if present
     }
-    crate::log_m!(crate::vpu::log::LOGM_GRAPH, "Compiler executable compatibility string: {}", comp_str);
+    crate::log_m!(
+        crate::vpu::log::LOGM_GRAPH,
+        "Compiler executable compatibility string: {}",
+        comp_str
+    );
     VCL_RESULT_SUCCESS
 }
 
@@ -715,7 +808,11 @@ fn get_compiler_executable_allocation(
         options: options.as_ptr(),
         options_size: build_flags.len() as u64,
     };
-    crate::log_m!(crate::vpu::log::LOGM_GRAPH, "Compiler options: {}", build_flags);
+    crate::log_m!(
+        crate::vpu::log::LOGM_GRAPH,
+        "Compiler options: {}",
+        build_flags
+    );
 
     let mut graph_buffer: *mut u8 = std::ptr::null_mut();
     let mut graph_size: u64 = 0;
@@ -727,14 +824,22 @@ fn get_compiler_executable_allocation(
     };
 
     let compiler_version = *VCL_COMPILER_API_VERSION.lock().unwrap();
-    let ret = if (compiler_version.major > 7 || (compiler_version.major == 7 && compiler_version.minor >= 8))
+    let ret = if (compiler_version.major > 7
+        || (compiler_version.major == 7 && compiler_version.minor >= 8))
         && vcl.allocated_executable_create4.is_some()
         && vcl.executable_get_compatibility_string.is_some()
     {
         let create4 = vcl.allocated_executable_create4.unwrap();
         let mut h_exec: vcl_executable_handle_t = std::ptr::null_mut();
         let ret = vcl_to_l0_err(unsafe {
-            create4(compiler, exe_desc, &mut allocator, &mut graph_buffer, &mut graph_size, &mut h_exec)
+            create4(
+                compiler,
+                exe_desc,
+                &mut allocator,
+                &mut graph_buffer,
+                &mut graph_size,
+                &mut h_exec,
+            )
         });
         if ret != ZE_RESULT_SUCCESS {
             log.push_str(&format!(
@@ -757,7 +862,13 @@ fn get_compiler_executable_allocation(
     } else {
         let create2 = vcl.allocated_executable_create2.unwrap();
         let ret = vcl_to_l0_err(unsafe {
-            create2(compiler, exe_desc, &mut allocator, &mut graph_buffer, &mut graph_size)
+            create2(
+                compiler,
+                exe_desc,
+                &mut allocator,
+                &mut graph_buffer,
+                &mut graph_size,
+            )
         });
         if ret != ZE_RESULT_SUCCESS {
             log.push_str(&format!(
@@ -776,7 +887,10 @@ fn get_compiler_executable_allocation(
     if ret == ZE_RESULT_SUCCESS {
         let bytes =
             unsafe { std::slice::from_raw_parts(graph_buffer, graph_size as usize) }.to_vec();
-        *blob = Some(CompiledBlob { bytes, compatibility_string: comp_str });
+        *blob = Some(CompiledBlob {
+            bytes,
+            compatibility_string: comp_str,
+        });
     }
     ret
 }
@@ -806,7 +920,10 @@ pub fn get_compiled_blob(
 }
 
 /// compiler.cpp:398-408 Compiler::getCompilerProperties.
-pub fn get_compiler_properties(hw_info: &CompilerHwInfo, properties: &mut vcl_compiler_properties_t) -> ze_result_t {
+pub fn get_compiler_properties(
+    hw_info: &CompilerHwInfo,
+    properties: &mut vcl_compiler_properties_t,
+) -> ze_result_t {
     let ret = compiler_init(hw_info);
     if ret != ZE_RESULT_SUCCESS {
         return ret;
@@ -863,7 +980,9 @@ pub fn get_decoded_profiling_buffer(
     let mut prof_handle: vcl_profiling_handle_t = std::ptr::null_mut();
     let mut log_handle: vcl_log_handle_t = std::ptr::null_mut();
 
-    let ret = vcl_to_l0_err(unsafe { profiling_create(&mut profiling_input, &mut prof_handle, &mut log_handle) });
+    let ret = vcl_to_l0_err(unsafe {
+        profiling_create(&mut profiling_input, &mut prof_handle, &mut log_handle)
+    });
     if ret != ZE_RESULT_SUCCESS {
         log_buffer.push_str(&format!(
             "[NPU_DRV] Driver reports a failure from vclProfilingCreate, return code: {}\n",
@@ -880,7 +999,10 @@ pub fn get_decoded_profiling_buffer(
         VCL_PROFILING_LAYER_LEVEL
     };
 
-    let mut prof_output = vcl_profiling_output_t { data: std::ptr::null(), size: 0 };
+    let mut prof_output = vcl_profiling_output_t {
+        data: std::ptr::null(),
+        size: 0,
+    };
     let get_decoded = vcl.get_decoded_profiling_buffer.unwrap();
     let ret = vcl_to_l0_err(unsafe { get_decoded(prof_handle, prof_type, &mut prof_output) });
     if ret != ZE_RESULT_SUCCESS {
@@ -925,7 +1047,11 @@ pub fn query_network_create(
 }
 
 /// compiler.cpp:507-513 Compiler::queryNetwork.
-pub fn query_network(query: vcl_query_handle_t, supported_layers: *mut u8, p_size: &mut u64) -> ze_result_t {
+pub fn query_network(
+    query: vcl_query_handle_t,
+    supported_layers: *mut u8,
+    p_size: &mut u64,
+) -> ze_result_t {
     let vcl = Vcl::sym();
     let f = match (vcl.ok(), vcl.query_network) {
         (true, Some(f)) => f,
@@ -945,7 +1071,11 @@ pub fn query_network_destroy(query: vcl_query_handle_t) -> ze_result_t {
 }
 
 /// compiler.cpp:522-554 Compiler::getSupportedOptions.
-pub fn get_supported_options(hw_info: &CompilerHwInfo, p_size: &mut usize, supported_options: *mut u8) -> ze_result_t {
+pub fn get_supported_options(
+    hw_info: &CompilerHwInfo,
+    p_size: &mut usize,
+    supported_options: *mut u8,
+) -> ze_result_t {
     let ret = compiler_init(hw_info);
     if ret != ZE_RESULT_SUCCESS {
         return ret;
@@ -969,14 +1099,21 @@ pub fn get_supported_options(hw_info: &CompilerHwInfo, p_size: &mut usize, suppo
     let ret = vcl_to_l0_err(unsafe { f(compiler, supported_options as *mut c_char, &mut size) });
     *p_size = size as usize;
     if ret != ZE_RESULT_SUCCESS {
-        log_e!("Failed to call vclGetCompilerSupportedOptions, ret: {:#x}", ret);
+        log_e!(
+            "Failed to call vclGetCompilerSupportedOptions, ret: {:#x}",
+            ret
+        );
     }
     compiler_destroy(compiler);
     ret
 }
 
 /// compiler.cpp:556-585 Compiler::isOptionSupported.
-pub fn is_option_supported(hw_info: &CompilerHwInfo, option: &CStr, value: *const c_char) -> ze_result_t {
+pub fn is_option_supported(
+    hw_info: &CompilerHwInfo,
+    option: &CStr,
+    value: *const c_char,
+) -> ze_result_t {
     let ret = compiler_init(hw_info);
     if ret != ZE_RESULT_SUCCESS {
         return ret;
@@ -998,7 +1135,10 @@ pub fn is_option_supported(hw_info: &CompilerHwInfo, option: &CStr, value: *cons
 
     let ret = vcl_to_l0_err(unsafe { f(compiler, option.as_ptr(), value) });
     if ret != ZE_RESULT_SUCCESS && ret != ZE_RESULT_ERROR_UNSUPPORTED_FEATURE {
-        log_e!("Failed to call vclGetCompilerIsOptionSupported, ret: {:#x}", ret);
+        log_e!(
+            "Failed to call vclGetCompilerIsOptionSupported, ret: {:#x}",
+            ret
+        );
     }
     compiler_destroy(compiler);
     ret
@@ -1012,9 +1152,18 @@ mod tests {
     fn vcl_result_mapping() {
         // compiler.cpp:62-81 vclToL0Err.
         assert_eq!(vcl_to_l0_err(VCL_RESULT_SUCCESS), ZE_RESULT_SUCCESS);
-        assert_eq!(vcl_to_l0_err(VCL_RESULT_ERROR_OUT_OF_MEMORY), ZE_RESULT_ERROR_OUT_OF_HOST_MEMORY);
-        assert_eq!(vcl_to_l0_err(VCL_RESULT_ERROR_IO), ZE_RESULT_ERROR_MODULE_BUILD_FAILURE);
-        assert_eq!(vcl_to_l0_err(VCL_RESULT_ERROR_INVALID_IR), ZE_RESULT_ERROR_UNSUPPORTED_FEATURE);
+        assert_eq!(
+            vcl_to_l0_err(VCL_RESULT_ERROR_OUT_OF_MEMORY),
+            ZE_RESULT_ERROR_OUT_OF_HOST_MEMORY
+        );
+        assert_eq!(
+            vcl_to_l0_err(VCL_RESULT_ERROR_IO),
+            ZE_RESULT_ERROR_MODULE_BUILD_FAILURE
+        );
+        assert_eq!(
+            vcl_to_l0_err(VCL_RESULT_ERROR_INVALID_IR),
+            ZE_RESULT_ERROR_UNSUPPORTED_FEATURE
+        );
         assert_eq!(vcl_to_l0_err(0xdead_beef), ZE_RESULT_ERROR_UNKNOWN);
     }
 
@@ -1035,8 +1184,14 @@ mod tests {
     #[test]
     fn set_log_level_matches_cpp() {
         set_log_level("TRACE");
-        assert_eq!(CID_LOG_LEVEL.load(std::sync::atomic::Ordering::Relaxed), VCL_LOG_TRACE);
+        assert_eq!(
+            CID_LOG_LEVEL.load(std::sync::atomic::Ordering::Relaxed),
+            VCL_LOG_TRACE
+        );
         set_log_level("bogus");
-        assert_eq!(CID_LOG_LEVEL.load(std::sync::atomic::Ordering::Relaxed), VCL_LOG_NONE);
+        assert_eq!(
+            CID_LOG_LEVEL.load(std::sync::atomic::Ordering::Relaxed),
+            VCL_LOG_NONE
+        );
     }
 }

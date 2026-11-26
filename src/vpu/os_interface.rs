@@ -69,9 +69,14 @@ pub trait OsInterface: Send + Sync {
     fn osi_create_directories(&self, path: &Path) -> bool;
     /// os_interface_imp.cpp:131-247 OsFileImp (open with O_NOFOLLOW +
     /// S_ISREG + nlink==1 guards).
-    fn osi_open_with_exclusive_lock(&self, path: &Path, write_access: bool) -> Option<Box<dyn OsFile>>;
+    fn osi_open_with_exclusive_lock(
+        &self,
+        path: &Path,
+        write_access: bool,
+    ) -> Option<Box<dyn OsFile>>;
     /// os_interface_imp.cpp:258-265
-    fn osi_open_with_shared_lock(&self, path: &Path, write_access: bool) -> Option<Box<dyn OsFile>>;
+    fn osi_open_with_shared_lock(&self, path: &Path, write_access: bool)
+        -> Option<Box<dyn OsFile>>;
     /// os_interface_imp.cpp:267-289 — regular files only (DT_REG), fstatat
     /// per entry.
     fn osi_scan_dir(&self, path: &Path, f: &mut dyn FnMut(&str, &libc::stat));
@@ -109,7 +114,11 @@ impl OsInterface for OsInterfaceImp {
         };
         let fd = unsafe { libc::open(c_path.as_ptr(), flags, mode) };
         if fd == -1 {
-            log_e!("Failed to open {}, errno: {} ", pathname, io::Error::last_os_error());
+            log_e!(
+                "Failed to open {}, errno: {} ",
+                pathname,
+                io::Error::last_os_error()
+            );
             return -1;
         }
 
@@ -121,13 +130,19 @@ impl OsInterface for OsInterfaceImp {
         }
 
         if (fstat_info.st_mode & libc::S_IFMT) != libc::S_IFCHR {
-            log_e!("Failed to use {} because file is not a device file", pathname);
+            log_e!(
+                "Failed to use {} because file is not a device file",
+                pathname
+            );
             unsafe { libc::close(fd) };
             return -1;
         }
 
         if fstat_info.st_nlink > 1 {
-            log_e!("Failed to use {} because file might be a hard link", pathname);
+            log_e!(
+                "Failed to use {} because file might be a hard link",
+                pathname
+            );
             unsafe { libc::close(fd) };
             return -1;
         }
@@ -161,9 +176,18 @@ impl OsInterface for OsInterfaceImp {
             Ok(p) => p,
             Err(_) => return String::new(),
         };
-        let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW) };
+        let fd = unsafe {
+            libc::open(
+                c_path.as_ptr(),
+                libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+            )
+        };
         if fd == -1 {
-            log_e!("Failed to open {:?}, errno: {}", path, io::Error::last_os_error());
+            log_e!(
+                "Failed to open {:?}, errno: {}",
+                path,
+                io::Error::last_os_error()
+            );
             return String::new();
         }
         let mut out = vec![0u8; max_read_size + 1];
@@ -228,7 +252,11 @@ impl OsInterface for OsInterfaceImp {
     }
 
     // os_interface_imp.cpp:249-256
-    fn osi_open_with_exclusive_lock(&self, path: &Path, write_access: bool) -> Option<Box<dyn OsFile>> {
+    fn osi_open_with_exclusive_lock(
+        &self,
+        path: &Path,
+        write_access: bool,
+    ) -> Option<Box<dyn OsFile>> {
         let file = OsFileImp::new(path, write_access)?;
         if !file.is_open() || !file.exclusive_lock() {
             return None;
@@ -237,7 +265,11 @@ impl OsInterface for OsInterfaceImp {
     }
 
     // os_interface_imp.cpp:258-265
-    fn osi_open_with_shared_lock(&self, path: &Path, write_access: bool) -> Option<Box<dyn OsFile>> {
+    fn osi_open_with_shared_lock(
+        &self,
+        path: &Path,
+        write_access: bool,
+    ) -> Option<Box<dyn OsFile>> {
         let file = OsFileImp::new(path, write_access)?;
         if !file.is_open() || !file.shared_lock() {
             return None;
@@ -253,7 +285,11 @@ impl OsInterface for OsInterfaceImp {
         };
         let dir = unsafe { libc::opendir(c_path.as_ptr()) };
         if dir.is_null() {
-            log_e!("Failed to open {:?}, errno: {}", path, io::Error::last_os_error());
+            log_e!(
+                "Failed to open {:?}, errno: {}",
+                path,
+                io::Error::last_os_error()
+            );
             return;
         }
 
@@ -326,7 +362,11 @@ impl OsFileImp {
             )
         };
         if file.fd == -1 {
-            log_e!("Failed to open file {:?}, errno: {}", path, io::Error::last_os_error());
+            log_e!(
+                "Failed to open file {:?}, errno: {}",
+                path,
+                io::Error::last_os_error()
+            );
             return Some(file);
         }
 
@@ -356,7 +396,10 @@ impl OsFileImp {
         if ret == 0 {
             return true;
         }
-        log_e!("Failed get exclusive lock, errno: {}", io::Error::last_os_error());
+        log_e!(
+            "Failed get exclusive lock, errno: {}",
+            io::Error::last_os_error()
+        );
         false
     }
 
@@ -366,7 +409,10 @@ impl OsFileImp {
         if ret == 0 {
             return true;
         }
-        log_e!("Failed to get shared lock, errno: {}", io::Error::last_os_error());
+        log_e!(
+            "Failed to get shared lock, errno: {}",
+            io::Error::last_os_error()
+        );
         false
     }
 }
@@ -383,7 +429,11 @@ impl OsFile for OsFileImp {
         let mut remaining = in_.len();
         while remaining > 0 {
             let written = unsafe {
-                libc::write(self.fd, in_.as_ptr().add(offset) as *const c_void, remaining)
+                libc::write(
+                    self.fd,
+                    in_.as_ptr().add(offset) as *const c_void,
+                    remaining,
+                )
             };
             if written == -1 {
                 log_e!("Failed to write, errno: {}", io::Error::last_os_error());
@@ -408,10 +458,21 @@ impl OsFile for OsFileImp {
             return self.mmap_ptr;
         }
 
-        self.mmap_ptr =
-            unsafe { libc::mmap(ptr::null_mut(), self.file_size, libc::PROT_READ, libc::MAP_SHARED, self.fd, 0) };
+        self.mmap_ptr = unsafe {
+            libc::mmap(
+                ptr::null_mut(),
+                self.file_size,
+                libc::PROT_READ,
+                libc::MAP_SHARED,
+                self.fd,
+                0,
+            )
+        };
         if self.mmap_ptr == libc::MAP_FAILED {
-            log_e!("Failed to map the file, errno: {}", io::Error::last_os_error());
+            log_e!(
+                "Failed to map the file, errno: {}",
+                io::Error::last_os_error()
+            );
             return ptr::null_mut();
         }
 

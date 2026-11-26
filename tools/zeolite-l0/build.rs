@@ -6,7 +6,8 @@
 use std::path::PathBuf;
 
 fn main() {
-    let exports = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("zeolite.exports");
+    let exports =
+        PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("zeolite.exports");
     println!("cargo:rerun-if-changed={}", exports.display());
     println!("cargo:rustc-cdylib-link-arg=-Wl,-soname,libze_intel_npu.so.1");
     // NOTE: rustc passes its own (anonymous) version script for cdylibs,

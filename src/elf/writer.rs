@@ -82,7 +82,8 @@ impl Symbol {
     }
     /// symbol.cpp:53-55.
     pub fn set_type(&mut self, type_: u32) {
-        self.entry.st_info = elf64_st_info(elf64_st_bind(self.entry.st_info as u64), type_ as u64) as u8;
+        self.entry.st_info =
+            elf64_st_info(elf64_st_bind(self.entry.st_info as u64), type_ as u64) as u8;
     }
     /// symbol.cpp:57-59.
     pub fn get_binding(&self) -> u32 {
@@ -90,7 +91,8 @@ impl Symbol {
     }
     /// symbol.cpp:61-63.
     pub fn set_binding(&mut self, bind: u32) {
-        self.entry.st_info = elf64_st_info(bind as u64, elf64_st_type(self.entry.st_info as u64)) as u8;
+        self.entry.st_info =
+            elf64_st_info(bind as u64, elf64_st_type(self.entry.st_info as u64)) as u8;
     }
     /// symbol.cpp:65-67.
     pub fn get_visibility(&self) -> u8 {
@@ -233,8 +235,8 @@ pub struct Section {
 
     // RelocationSection state (relocation_section.hpp:40-43).
     relocations: Vec<Relocation>,
-    sym_tab: Option<usize>,           // m_symTab (SymbolSection index)
-    section_to_patch: Option<usize>,  // m_sectionToPatch (Section index)
+    sym_tab: Option<usize>,          // m_symTab (SymbolSection index)
+    section_to_patch: Option<usize>, // m_sectionToPatch (Section index)
 
     // DmaSymbolSection state (dma_symbol_section.hpp:38-39).
     dma_symbols: Vec<DmaSymbol>,
@@ -367,7 +369,11 @@ impl Section {
             return Err(ElfError::runtime("Write out of bounds"));
         }
         unsafe {
-            std::ptr::copy_nonoverlapping(source.as_ptr(), self.get_current_write_addr(), source.len());
+            std::ptr::copy_nonoverlapping(
+                source.as_ptr(),
+                self.get_current_write_addr(),
+                source.len(),
+            );
         }
         self.shift_current_write_addr(source.len());
         Ok(())
@@ -421,9 +427,9 @@ pub struct Writer {
     elf_header: Ehdr64, // m_elfHeader
     total_binary_size: usize,
     data_offset: usize,
-    section_header_names: usize, // m_sectionHeaderNames (.strtab index)
-    symbol_names: usize,         // m_symbolNames (.symstrtab index)
-    sections: Vec<Section>,      // m_sections
+    section_header_names: usize,  // m_sectionHeaderNames (.strtab index)
+    symbol_names: usize,          // m_symbolNames (.symstrtab index)
+    sections: Vec<Section>,       // m_sections
     section_headers: Vec<Shdr64>, // m_sectionHeaders
 }
 
@@ -562,7 +568,10 @@ impl Writer {
         symbols.push(Symbol::new(name));
         let symbol = symbols.len() - 1;
         symbols[symbol].set_index(symbol);
-        SymbolRef { section: symbol_section, symbol }
+        SymbolRef {
+            section: symbol_section,
+            symbol,
+        }
     }
 
     pub fn symbol(&self, r: SymbolRef) -> &Symbol {
@@ -610,7 +619,10 @@ impl Writer {
     /// RelocationSection::addRelocationEntry (relocation_section.cpp:43-46).
     pub fn add_relocation_entry(&mut self, reloc_section: usize) -> usize {
         let relocs = &mut self.sections[reloc_section].relocations;
-        relocs.push(Relocation { entry: Rela64::default(), symbol: None });
+        relocs.push(Relocation {
+            entry: Rela64::default(),
+            symbol: None,
+        });
         relocs.len() - 1
     }
 
@@ -623,7 +635,10 @@ impl Writer {
     /// DmaSymbolSection::addDmaSymbolEntry (dma_symbol_section.cpp:23-27).
     pub fn add_dma_symbol_entry(&mut self, dma_section: usize) -> usize {
         let syms = &mut self.sections[dma_section].dma_symbols;
-        syms.push(DmaSymbol { symbol_index: 0, dma_symbol: DmaSymbolEntry::default() });
+        syms.push(DmaSymbol {
+            symbol_index: 0,
+            dma_symbol: DmaSymbolEntry::default(),
+        });
         let index = syms.len() - 1;
         syms[index].set_index(index);
         index
@@ -669,14 +684,17 @@ impl Writer {
         self.total_binary_size = cur_offset;
 
         self.section_headers.clear();
-        self.section_headers.reserve(self.elf_header.e_shnum as usize);
+        self.section_headers
+            .reserve(self.elf_header.e_shnum as usize);
 
         for i in 0..self.sections.len() {
             // account for alignment requirement of all sections, including
             // those that don't occupy space in the blob (writer.cpp:61-65,
             // E#136376)
-            self.total_binary_size =
-                align_up(self.total_binary_size, self.sections[i].get_addr_align() as usize);
+            self.total_binary_size = align_up(
+                self.total_binary_size,
+                self.sections[i].get_addr_align() as usize,
+            );
 
             // dynamic_cast<EmptySection*> == nullptr (writer.cpp:67)
             let is_not_empty_section = self.sections[i].kind != SectionKind::Empty;
@@ -841,7 +859,8 @@ impl Writer {
     /// Writer::setSectionsStartAddr (writer.cpp:118-123).
     pub fn set_sections_start_addr(&mut self, elf_binary_addr: *mut u8) {
         for i in 0..self.sections.len() {
-            self.sections[i].start_addr = unsafe { elf_binary_addr.add(self.sections[i].header.sh_offset as usize) };
+            self.sections[i].start_addr =
+                unsafe { elf_binary_addr.add(self.sections[i].header.sh_offset as usize) };
         }
     }
 
@@ -906,7 +925,12 @@ impl Writer {
         if source.is_empty() {
             return Ok(storage_offset);
         }
-        Self::write_raw_bytes_to_storage_vector(storage_vector, storage_size, storage_offset, source)
+        Self::write_raw_bytes_to_storage_vector(
+            storage_vector,
+            storage_size,
+            storage_offset,
+            source,
+        )
     }
 
     /// Writer::writeObjectToStorageVector (writer.hpp:89-93).
@@ -1067,7 +1091,10 @@ mod tests {
         assert_eq!(s.shdr.sh_size, 48); // null + 1
         assert_eq!(s.shdr.sh_info, 2);
         // sh_link -> .symstrtab (symbol_section.cpp:42)
-        assert_eq!(s.shdr.sh_link as usize, elf.find(".symstrtab").unwrap().index);
+        assert_eq!(
+            s.shdr.sh_link as usize,
+            elf.find(".symstrtab").unwrap().index
+        );
         let syms = elf.symbols(s);
         assert_eq!(syms.len(), 2);
         // null symbol: all-zero except STB_LOCAL/STT_NOTYPE info
@@ -1077,7 +1104,10 @@ mod tests {
         // user symbol
         assert_eq!(syms[1].st_value, 2);
         assert_eq!(syms[1].st_size, 42);
-        assert_eq!(elf64_st_type(syms[1].st_info as u64) as u32, STT_SECTION as u32);
+        assert_eq!(
+            elf64_st_type(syms[1].st_info as u64) as u32,
+            STT_SECTION as u32
+        );
         assert_eq!(syms[1].st_shndx as usize, elf.find(".empty").unwrap().index);
         // name resolves through .symstrtab
         assert_eq!(elf.symbol_name(s, &syms[1]), ".test");
@@ -1142,9 +1172,15 @@ mod tests {
         assert_eq!(r.shdr.sh_entsize, 24);
         assert_eq!(r.shdr.sh_flags & SHF_INFO_LINK, SHF_INFO_LINK);
         // sh_info -> patched section (relocation_section.cpp:53)
-        assert_eq!(r.shdr.sh_info as usize, elf.find(".test.BinaryData").unwrap().index);
+        assert_eq!(
+            r.shdr.sh_info as usize,
+            elf.find(".test.BinaryData").unwrap().index
+        );
         // sh_link -> symtab (setSpecialSymbolTable, the compiler path)
-        assert_eq!(r.shdr.sh_link as usize, elf.find(".test.Symbols").unwrap().index);
+        assert_eq!(
+            r.shdr.sh_link as usize,
+            elf.find(".test.Symbols").unwrap().index
+        );
         let relas = elf.relas(r);
         assert_eq!(relas.len(), 1);
         assert_eq!(relas[0].r_offset, 4);
@@ -1209,7 +1245,9 @@ mod tests {
         writer.relocation_set_special_symbol_table(rela, VPU_RT_SYMTAB);
         let r = writer.add_relocation_entry(rela);
         writer.relocation_mut(rela, r).set_type(R_VPU_64);
-        writer.relocation_mut(rela, r).set_special_symbol(VPU_NNRD_SYM_RTM_DMA0);
+        writer
+            .relocation_mut(rela, r)
+            .set_special_symbol(VPU_NNRD_SYM_RTM_DMA0);
         writer.relocation_mut(rela, r).set_offset(0);
 
         writer.prepare_writer().unwrap();
@@ -1279,7 +1317,8 @@ mod kani_proofs {
         kani::assume(len <= 4);
         kani::assume(offset <= 16);
 
-        let result = Writer::write_raw_bytes_to_storage_vector(&mut storage, 16, offset, &source[..len]);
+        let result =
+            Writer::write_raw_bytes_to_storage_vector(&mut storage, 16, offset, &source[..len]);
 
         // writer.cpp:199-200: ok iff offset < len(storage) AND the write fits
         if offset < 16 && offset + len <= 16 {

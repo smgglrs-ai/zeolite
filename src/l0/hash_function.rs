@@ -16,7 +16,9 @@ pub struct HashCity {
 
 impl Default for HashCity {
     fn default() -> Self {
-        HashCity { hash: [0; HASH_TABLE_SIZE] }
+        HashCity {
+            hash: [0; HASH_TABLE_SIZE],
+        }
     }
 }
 
@@ -71,7 +73,9 @@ mod tests {
         assert_eq!(DIGEST_LENGTH, 80);
         let d = HashCity::get_digest(b"zeolite");
         assert_eq!(d.len(), 80);
-        assert!(d.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+        assert!(d
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
         // Deterministic + distinct inputs differ.
         assert_eq!(d, HashCity::get_digest(b"zeolite"));
         assert_ne!(d, HashCity::get_digest(b"zeolitf"));

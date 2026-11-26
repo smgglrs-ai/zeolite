@@ -172,7 +172,10 @@ impl CmdBuffer {
     fn finish(&mut self) {
         // Trailing self-signal: VPU_CMD_FENCE_SIGNAL to fenceValue@64.
         let off = self
-            .add_cmd_raw(VPU_CMD_FENCE_SIGNAL, std::mem::size_of::<VpuCmdFence>() as u16)
+            .add_cmd_raw(
+                VPU_CMD_FENCE_SIGNAL,
+                std::mem::size_of::<VpuCmdFence>() as u16,
+            )
             .expect("command buffer overflow");
         let fence_addr = self.bo.vpu_addr + OFF_FENCE_VALUE as u64;
         self.patch::<VpuCmdFence>(off, |cmd| {
@@ -188,8 +191,7 @@ impl CmdBuffer {
         hdr.cmd_offset = BB_CMD_OFFSET;
         hdr.cmd_buffer_size = BB_CMD_OFFSET + cmd_size as u32;
         hdr.context_save_area_address = vpu_addr + OFF_CONTEXT_SAVE_AREA as u64;
-        hdr.api_version =
-            (VPU_JSM_JOB_CMD_API_VER_MAJOR << 16) | VPU_JSM_JOB_CMD_API_VER_MINOR;
+        hdr.api_version = (VPU_JSM_JOB_CMD_API_VER_MAJOR << 16) | VPU_JSM_JOB_CMD_API_VER_MINOR;
     }
 
     /// Legacy context-based submit (vpu_command_queue.cpp:110-130).

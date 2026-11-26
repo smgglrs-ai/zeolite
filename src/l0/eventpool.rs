@@ -196,7 +196,9 @@ pub unsafe extern "C" fn ze_event_pool_create(
 }
 
 /// api/ze_event.cpp:39-52 zeEventPoolDestroy.
-pub unsafe extern "C" fn ze_event_pool_destroy(h_event_pool: ze_event_pool_handle_t) -> ze_result_t {
+pub unsafe extern "C" fn ze_event_pool_destroy(
+    h_event_pool: ze_event_pool_handle_t,
+) -> ze_result_t {
     if h_event_pool.is_null() {
         return ZE_RESULT_ERROR_INVALID_NULL_HANDLE;
     }

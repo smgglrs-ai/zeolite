@@ -29,16 +29,14 @@ pub mod utils;
 pub mod writer;
 
 pub use accessor::{
-    AccessManager, DdrAccessManager, DdrAlwaysEmplaceAccessManager, DdrNeverEmplaceAccessManager,
-    DdrStandardEmplace, FsAccessManager, get_emplaced_buffer, hybrid_get_allocated_buffer,
+    get_emplaced_buffer, hybrid_get_allocated_buffer, AccessManager, DdrAccessManager,
+    DdrAlwaysEmplaceAccessManager, DdrNeverEmplaceAccessManager, DdrStandardEmplace,
+    FsAccessManager,
 };
 pub use reader::{ElfFile, Reader, SectionView};
 pub use types::*;
 pub use utils::{
     align_up, check_elf_magic, check_elf_magic_hdr, has_memory_footprint, has_npu_access,
-    is_network_io, is_power_of_two, normalize_alignment, ElfError, ErrorCode, Version,
-    VersionType,
+    is_network_io, is_power_of_two, normalize_alignment, ElfError, ErrorCode, Version, VersionType,
 };
-pub use writer::{
-    DmaSymbol, Relocation, Section, SectionKind, Symbol, SymbolRef, Writer,
-};
+pub use writer::{DmaSymbol, Relocation, Section, SectionKind, Symbol, SymbolRef, Writer};

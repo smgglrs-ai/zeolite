@@ -247,8 +247,13 @@ impl VpuDeviceQueueManaged {
 /// destroyed first, then the default queue. NO other KMD-call reordering.
 impl Drop for VpuDeviceQueueManaged {
     fn drop(&mut self) {
-        if self.background_id != self.default_id && self.drv_api.command_queue_destroy(self.background_id) != 0 {
-            log_e!("Removing background command queue id {} failed", self.background_id);
+        if self.background_id != self.default_id
+            && self.drv_api.command_queue_destroy(self.background_id) != 0
+        {
+            log_e!(
+                "Removing background command queue id {} failed",
+                self.background_id
+            );
         }
         if self.drv_api.command_queue_destroy(self.default_id) != 0 {
             log_e!("Removing command queue id {} failed", self.default_id);
@@ -295,18 +300,26 @@ impl VpuDeviceQueue for VpuDeviceQueueManaged {
     /// vpu_command_queue.cpp:209-228.
     fn to_background_priority(&mut self) -> bool {
         if mode_flags::has_variable_priority(self.mode_flags) {
-            if self.drv_api.command_queue_set_priority(self.current_id, Priority::Idle.as_u32()) != 0 {
-                log_e!("Failed to set background priority for command queue id {}", self.current_id);
+            if self
+                .drv_api
+                .command_queue_set_priority(self.current_id, Priority::Idle.as_u32())
+                != 0
+            {
+                log_e!(
+                    "Failed to set background priority for command queue id {}",
+                    self.current_id
+                );
                 return false;
             }
             return true;
         }
         // Fall back for old APIs that do not support command queue priority change.
         if self.background_id == self.default_id
-            && self
-                .drv_api
-                .command_queue_create(Priority::Idle.as_u32(), &mut self.background_id, mode_flags::is_turbo(self.mode_flags))
-                != 0
+            && self.drv_api.command_queue_create(
+                Priority::Idle.as_u32(),
+                &mut self.background_id,
+                mode_flags::is_turbo(self.mode_flags),
+            ) != 0
         {
             log_e!("Background command queue creation failed.");
             return false;
@@ -318,8 +331,15 @@ impl VpuDeviceQueue for VpuDeviceQueueManaged {
     /// vpu_command_queue.cpp:230-241.
     fn to_default_priority(&mut self) -> bool {
         if mode_flags::has_variable_priority(self.mode_flags) {
-            if self.drv_api.command_queue_set_priority(self.current_id, self.priority.as_u32()) != 0 {
-                log_e!("Failed to set default priority for command queue id {}", self.current_id);
+            if self
+                .drv_api
+                .command_queue_set_priority(self.current_id, self.priority.as_u32())
+                != 0
+            {
+                log_e!(
+                    "Failed to set default priority for command queue id {}",
+                    self.current_id
+                );
                 return false;
             }
             return true;
@@ -335,8 +355,15 @@ impl VpuDeviceQueue for VpuDeviceQueueManaged {
             log_e!("Command queue priority change is not supported");
             return false;
         }
-        if self.drv_api.command_queue_set_priority(self.current_id, new_priority.as_u32()) != 0 {
-            log_e!("Failed to set priority for command queue id {}", self.current_id);
+        if self
+            .drv_api
+            .command_queue_set_priority(self.current_id, new_priority.as_u32())
+            != 0
+        {
+            log_e!(
+                "Failed to set priority for command queue id {}",
+                self.current_id
+            );
             return false;
         }
         self.priority = new_priority;
@@ -363,19 +390,36 @@ impl VpuDeviceQueueManaged {
 }
 
 /// vpu_command_queue.cpp:72-103 VPUDeviceQueue::create.
-pub fn create(ctx: &VpuDeviceContext, queue_priority: Priority, mode: u32) -> Option<Box<dyn VpuDeviceQueue>> {
+pub fn create(
+    ctx: &VpuDeviceContext,
+    queue_priority: Priority,
+    mode: u32,
+) -> Option<Box<dyn VpuDeviceQueue>> {
     let p_api = ctx.get_driver_api();
     if ctx.get_device_capabilities().cmd_queue_creation_capability {
         let mut default_queue: u32 = 0;
-        if p_api.command_queue_create(queue_priority.as_u32(), &mut default_queue, mode_flags::is_turbo(mode)) != 0 {
+        if p_api.command_queue_create(
+            queue_priority.as_u32(),
+            &mut default_queue,
+            mode_flags::is_turbo(mode),
+        ) != 0
+        {
             log_e!("Command queue creation failed.");
             return None;
         }
         let mut mode = mode;
-        if ctx.get_device_capabilities().cmd_queue_set_priority_capability {
+        if ctx
+            .get_device_capabilities()
+            .cmd_queue_set_priority_capability
+        {
             mode |= mode_flags::HAS_VARIABLE_PRIORITY;
         }
-        return Some(Box::new(VpuDeviceQueueManaged::new(p_api.clone(), default_queue, queue_priority, mode)));
+        return Some(Box::new(VpuDeviceQueueManaged::new(
+            p_api.clone(),
+            default_queue,
+            queue_priority,
+            mode,
+        )));
     }
     if mode_flags::is_in_order(mode) {
         log_e!("In order mode not supported. Command queue creation failed.");
@@ -383,7 +427,10 @@ pub fn create(ctx: &VpuDeviceContext, queue_priority: Priority, mode: u32) -> Op
     }
 
     log_m!(LOGM_CMDQUEUE, "Continue creating queue with default mode");
-    Some(Box::new(VpuDeviceQueueLegacy::new(p_api.clone(), queue_priority)))
+    Some(Box::new(VpuDeviceQueueLegacy::new(
+        p_api.clone(),
+        queue_priority,
+    )))
 }
 
 #[cfg(test)]
@@ -398,7 +445,8 @@ mod tests {
         let heap = crate::vpu::command::test_util::make_bo(128);
         let mut job = VpuJob::new(ctx);
         assert!(job.append_command(
-            VpuEventCommand::create_signal(heap.get_base_pointer() as *mut u64, heap.clone()).unwrap(),
+            VpuEventCommand::create_signal(heap.get_base_pointer() as *mut u64, heap.clone())
+                .unwrap(),
         ));
         job.close_commands();
         job
@@ -490,14 +538,24 @@ mod tests {
     fn managed_submit_in_order_machinery() {
         let ctx = TestContext::new();
 
-        let mut q_in_order = VpuDeviceQueueManaged::new(ctx.drv_api.clone(), 7, Priority::Normal, mode_flags::IN_ORDER);
+        let mut q_in_order = VpuDeviceQueueManaged::new(
+            ctx.drv_api.clone(),
+            7,
+            Priority::Normal,
+            mode_flags::IN_ORDER,
+        );
         let mut job = make_job();
         set_errno(0);
         assert!(q_in_order.submit(&mut job));
         assert!(job.is_in_order());
         assert!(q_in_order.last_wait_bo_is_some());
 
-        let mut q_plain = VpuDeviceQueueManaged::new(ctx.drv_api.clone(), 8, Priority::Normal, mode_flags::DEFAULT);
+        let mut q_plain = VpuDeviceQueueManaged::new(
+            ctx.drv_api.clone(),
+            8,
+            Priority::Normal,
+            mode_flags::DEFAULT,
+        );
         let mut job2 = make_job();
         let mut wait_for = None;
         assert!(job2.make_in_order(&mut wait_for));
@@ -561,7 +619,12 @@ mod tests {
         let ctx = TestContext::new();
         set_errno(0);
         {
-            let mut q = VpuDeviceQueueManaged::new(ctx.drv_api.clone(), 42, Priority::Normal, mode_flags::DEFAULT);
+            let mut q = VpuDeviceQueueManaged::new(
+                ctx.drv_api.clone(),
+                42,
+                Priority::Normal,
+                mode_flags::DEFAULT,
+            );
             assert!(q.to_background_priority()); // fallback: creates bg queue on fake api
         } // Drop: background != default now -> two destroys on the fake api.
     }

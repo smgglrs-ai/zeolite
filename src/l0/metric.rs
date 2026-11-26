@@ -199,9 +199,9 @@ impl Metric {
     /// metric.cpp:63-78 getMetricValueSize.
     fn get_metric_value_size(value_type_input: u32) -> usize {
         match value_type_input {
-            0 | 2 => 4,  // UINT32 | FLOAT32
-            1 | 3 => 8,  // UINT64 | FLOAT64
-            4 => 1,      // BOOL8
+            0 | 2 => 4, // UINT32 | FLOAT32
+            1 | 3 => 8, // UINT64 | FLOAT64
+            4 => 1,     // BOOL8
             _ => 0,
         }
     }
@@ -269,7 +269,11 @@ impl MetricGroup {
     }
 
     /// metric.cpp:117-141 getMetric.
-    pub fn get_metric(&self, p_count: *mut u32, ph_metrics: *mut zet_metric_handle_t) -> ze_result_t {
+    pub fn get_metric(
+        &self,
+        p_count: *mut u32,
+        ph_metrics: *mut zet_metric_handle_t,
+    ) -> ze_result_t {
         unsafe {
             if p_count.is_null() {
                 log_e!("Invalid pCount pointer");
@@ -322,12 +326,13 @@ impl MetricGroup {
                 p_metric_value_count,
                 p_metric_values,
             ),
-            ZET_METRIC_GROUP_CALCULATION_TYPE_MAX_METRIC_VALUES => self.calculate_max_metric_values(
-                raw_data_size,
-                p_raw_data,
-                p_metric_value_count,
-                p_metric_values,
-            ),
+            ZET_METRIC_GROUP_CALCULATION_TYPE_MAX_METRIC_VALUES => self
+                .calculate_max_metric_values(
+                    raw_data_size,
+                    p_raw_data,
+                    p_metric_value_count,
+                    p_metric_values,
+                ),
             _ => ZE_RESULT_ERROR_INVALID_ARGUMENT,
         }
     }
@@ -390,11 +395,21 @@ impl MetricGroup {
             }
 
             let mut count = 0u32;
-            self.calculate_metric_values_impl(raw_data_size, p_raw_data, &mut count, std::ptr::null_mut());
+            self.calculate_metric_values_impl(
+                raw_data_size,
+                p_raw_data,
+                &mut count,
+                std::ptr::null_mut(),
+            );
 
             let mut metric_values: Vec<zet_typed_value_t> = Vec::with_capacity(count as usize);
             metric_values.set_len(count as usize);
-            self.calculate_metric_values_impl(raw_data_size, p_raw_data, &mut count, metric_values.as_mut_ptr());
+            self.calculate_metric_values_impl(
+                raw_data_size,
+                p_raw_data,
+                &mut count,
+                metric_values.as_mut_ptr(),
+            );
 
             for i in 0..count as usize {
                 let properties = read_fields(&self.metrics[i % metric_count as usize].properties);
@@ -515,8 +530,15 @@ impl MetricContext {
         let metric_group = unsafe { &*(h_metric_group as *const MetricGroup as *mut MetricGroup) };
 
         // Check metric group is available on device metricGroups list.
-        if !unsafe { (*self.device()).is_metric_group_available(metric_group as *const MetricGroup as *mut MetricGroup) } {
-            log_e!("Metric Group input ({:p}) is not associated with device ({:p})", metric_group, self.device());
+        if !unsafe {
+            (*self.device())
+                .is_metric_group_available(metric_group as *const MetricGroup as *mut MetricGroup)
+        } {
+            log_e!(
+                "Metric Group input ({:p}) is not associated with device ({:p})",
+                metric_group,
+                self.device()
+            );
             return false;
         }
 
@@ -534,8 +556,13 @@ impl MetricContext {
         let groups = self.activated_metric_groups.lock().unwrap();
         for (d, (group, fd)) in groups.iter() {
             if *d == domain {
-                if *group == metric_group as *const MetricGroup as *mut MetricGroup && *fd == vpu_fd {
-                    log_m!(LOGM_METRIC, "Metric Group ({:p}) already activated beforehand.", metric_group);
+                if *group == metric_group as *const MetricGroup as *mut MetricGroup && *fd == vpu_fd
+                {
+                    log_m!(
+                        LOGM_METRIC,
+                        "Metric Group ({:p}) already activated beforehand.",
+                        metric_group
+                    );
                     return true;
                 }
                 log_e!("Another Metric Group with the same domain is currently activated! Please select Metric Groups from different domains");
@@ -545,10 +572,13 @@ impl MetricContext {
         drop(groups);
 
         metric_group.set_activation_status(true);
-        self.activated_metric_groups
-            .lock()
-            .unwrap()
-            .push((domain, (metric_group as *const MetricGroup as *mut MetricGroup, vpu_fd)));
+        self.activated_metric_groups.lock().unwrap().push((
+            domain,
+            (
+                metric_group as *const MetricGroup as *mut MetricGroup,
+                vpu_fd,
+            ),
+        ));
 
         log_m!(
             LOGM_METRIC,
@@ -570,7 +600,10 @@ impl MetricContext {
             return ZE_RESULT_ERROR_UNINITIALIZED;
         }
         if count > 0 && ph_metric_groups.is_null() {
-            log_e!("Invalid size option passed in. count: {} when phMetricGroups is NULL", count);
+            log_e!(
+                "Invalid size option passed in. count: {} when phMetricGroups is NULL",
+                count
+            );
             return ZE_RESULT_ERROR_INVALID_SIZE;
         }
 
@@ -625,7 +658,8 @@ impl MetricQueryPool {
     ) -> Result<Box<MetricQueryPool>, ze_result_t> {
         let ctx = unsafe { (*p_context).get_device_context().clone() };
         let buffer_size = get_metric_query_addr_table_offset(pool_size, unsafe { &*metric_group });
-        let p_query_pool_buffer = ctx.create_untracked_buffer_object(buffer_size, BoType::CACHED_FW);
+        let p_query_pool_buffer =
+            ctx.create_untracked_buffer_object(buffer_size, BoType::CACHED_FW);
         let p_query_pool_buffer = match p_query_pool_buffer {
             Some(bo) => bo,
             None => {
@@ -650,7 +684,11 @@ impl MetricQueryPool {
     }
 
     /// metric_query.cpp:58-103 createMetricQuery.
-    pub fn create_metric_query(&self, index: u32, ph_metric_query: *mut zet_metric_query_handle_t) -> ze_result_t {
+    pub fn create_metric_query(
+        &self,
+        index: u32,
+        ph_metric_query: *mut zet_metric_query_handle_t,
+    ) -> ze_result_t {
         unsafe {
             if ph_metric_query.is_null() {
                 log_e!("MetricQuery handle is NULL");
@@ -658,12 +696,19 @@ impl MetricQueryPool {
             }
             let group = &*self.metric_group;
             if !group.is_activated() {
-                log_e!("MetricGroup ({:p}) is not activated! Please activate metric group first", self.metric_group);
+                log_e!(
+                    "MetricGroup ({:p}) is not activated! Please activate metric group first",
+                    self.metric_group
+                );
                 return ZE_RESULT_ERROR_DEPENDENCY_UNAVAILABLE;
             }
             let mut queries = self.metric_queries.lock().unwrap();
             if index as usize >= queries.len() {
-                log_e!("Index ({}) passed in is incorrect. Pool size ({})", index, queries.len());
+                log_e!(
+                    "Index ({}) passed in is incorrect. Pool size ({})",
+                    index,
+                    queries.len()
+                );
                 return ZE_RESULT_ERROR_INVALID_ARGUMENT;
             }
             if queries[index as usize].is_some() {
@@ -672,17 +717,22 @@ impl MetricQueryPool {
             }
 
             let base = self.p_query_pool_buffer.get_base_pointer() as usize;
-            let address_table_ptr = (base + get_metric_query_addr_table_offset(index as usize, group)) as *mut u64;
+            let address_table_ptr =
+                (base + get_metric_query_addr_table_offset(index as usize, group)) as *mut u64;
             let data_ptr = (base + get_metric_query_data_offset(index as usize, group)) as *mut u64;
-            *address_table_ptr.add(group.get_group_index() as usize) =
-                self.p_query_pool_buffer.get_vpu_addr_of(data_ptr as *const c_void);
+            *address_table_ptr.add(group.get_group_index() as usize) = self
+                .p_query_pool_buffer
+                .get_vpu_addr_of(data_ptr as *const c_void);
 
             let query = Box::new(MetricQuery {
                 metric_group: self.metric_group,
                 addr_table_ptr: address_table_ptr,
                 data_ptr,
                 metric_pool_bo: self.p_query_pool_buffer.clone(),
-                destroy: (self as *const MetricQueryPool as *mut MetricQueryPool, index),
+                destroy: (
+                    self as *const MetricQueryPool as *mut MetricQueryPool,
+                    index,
+                ),
             });
             log_m!(
                 LOGM_METRIC,
@@ -707,14 +757,21 @@ impl MetricQueryPool {
             let queries = self.metric_queries.lock().unwrap();
             for (i, q) in queries.iter().enumerate() {
                 if let Some(q) = q {
-                    log_e!("MetricQuery object ({:p}) at index ({}) has not been destroyed",
-                        q.as_ref() as *const MetricQuery as *const c_void, i);
+                    log_e!(
+                        "MetricQuery object ({:p}) at index ({}) has not been destroyed",
+                        q.as_ref() as *const MetricQuery as *const c_void,
+                        i
+                    );
                     return ZE_RESULT_ERROR_HANDLE_OBJECT_IN_USE;
                 }
             }
         }
         unsafe { (*self.p_context).remove_object(self as *const MetricQueryPool as *mut c_void) };
-        log_m!(LOGM_METRIC, "MetricQueryPool destroyed - {:p}", self as *const MetricQueryPool as *const c_void);
+        log_m!(
+            LOGM_METRIC,
+            "MetricQueryPool destroyed - {:p}",
+            self as *const MetricQueryPool as *const c_void
+        );
         ZE_RESULT_SUCCESS
     }
 }
@@ -778,7 +835,11 @@ impl MetricQuery {
                     log_e!("Failed to copy data. dataSize exceeds *pRawDataSize");
                     return ZE_RESULT_ERROR_UNKNOWN;
                 }
-                std::ptr::copy_nonoverlapping(self.data_ptr as *const u8, p_raw_data, *p_raw_data_size);
+                std::ptr::copy_nonoverlapping(
+                    self.data_ptr as *const u8,
+                    p_raw_data,
+                    *p_raw_data_size,
+                );
             } else {
                 crate::log_w!("Input raw data pointer is NULL");
             }
@@ -827,15 +888,19 @@ impl MetricStreamer {
             start_data.sampling_period_ns = (*desc).samplingPeriod as u64;
 
             const MIN_STREAMER_NOTIFY_FREQUENCY: u32 = 1024;
-            start_data.read_period_samples = (*desc).notifyEveryNReports.max(MIN_STREAMER_NOTIFY_FREQUENCY);
+            start_data.read_period_samples = (*desc)
+                .notifyEveryNReports
+                .max(MIN_STREAMER_NOTIFY_FREQUENCY);
 
             if ctx.get_driver_api().metric_streamer_start(&mut start_data) < 0 {
                 log_e!("Failed to start metric streamer");
-                return Err(if std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOMEM) {
-                    ZE_RESULT_ERROR_OUT_OF_DEVICE_MEMORY
-                } else {
-                    ZE_RESULT_ERROR_UNKNOWN
-                });
+                return Err(
+                    if std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOMEM) {
+                        ZE_RESULT_ERROR_OUT_OF_DEVICE_MEMORY
+                    } else {
+                        ZE_RESULT_ERROR_UNKNOWN
+                    },
+                );
             }
 
             let sample_size = start_data.sample_size;
@@ -850,7 +915,8 @@ impl MetricStreamer {
                     Err(e) => {
                         // metric_streamer.cpp:48-53 — stop the streamer and
                         // rethrow.
-                        let mut stop_data: crate::uapi::DrmIvpuMetricStreamerStop = std::mem::zeroed();
+                        let mut stop_data: crate::uapi::DrmIvpuMetricStreamerStop =
+                            std::mem::zeroed();
                         stop_data.metric_group_mask = start_data.metric_group_mask;
                         let _ = ctx.get_driver_api().metric_streamer_stop(&mut stop_data);
                         return Err(e);
@@ -871,7 +937,11 @@ impl MetricStreamer {
     /// metric_streamer.cpp:70-76 close.
     pub fn close(&self) -> ze_result_t {
         unsafe { (*self.p_context).remove_object(self as *const MetricStreamer as *mut c_void) };
-        log_m!(LOGM_METRIC, "MetricStreamer destroyed - {:p}", self as *const MetricStreamer as *const c_void);
+        log_m!(
+            LOGM_METRIC,
+            "MetricStreamer destroyed - {:p}",
+            self as *const MetricStreamer as *const c_void
+        );
         ZE_RESULT_SUCCESS
     }
 
@@ -897,7 +967,12 @@ impl MetricStreamer {
     }
 
     /// metric_streamer.cpp:96-131 readData.
-    pub fn read_data(&mut self, max_report_count: u32, p_raw_data_size: *mut usize, p_raw_data: *mut u8) -> ze_result_t {
+    pub fn read_data(
+        &mut self,
+        max_report_count: u32,
+        p_raw_data_size: *mut usize,
+        p_raw_data: *mut u8,
+    ) -> ze_result_t {
         unsafe {
             if p_raw_data_size.is_null() {
                 log_e!("Invalid pRawDataSize pointer");
@@ -924,12 +999,14 @@ impl MetricStreamer {
             if *p_raw_data_size > self.actual_buffer_size {
                 crate::log_w!(
                     "Size requested ({}) is larger than actual data buffer size: {}",
-                    *p_raw_data_size, self.actual_buffer_size
+                    *p_raw_data_size,
+                    self.actual_buffer_size
                 );
                 *p_raw_data_size = self.actual_buffer_size;
             }
 
-            *p_raw_data_size = (*p_raw_data_size).min(max_report_count as usize * self.sample_size as usize);
+            *p_raw_data_size =
+                (*p_raw_data_size).min(max_report_count as usize * self.sample_size as usize);
             if !p_raw_data.is_null() {
                 return MetricStreamer::get_data(
                     &drv_api,
@@ -949,8 +1026,14 @@ impl Drop for MetricStreamer {
     /// metric_streamer.cpp:57-68 ~MetricStreamer.
     fn drop(&mut self) {
         let mut stop_data: crate::uapi::DrmIvpuMetricStreamerStop = unsafe { std::mem::zeroed() };
-        stop_data.metric_group_mask = 0x1 << unsafe { (*self.metric_group).get_group_index() } as u64;
-        if self.ctx.get_driver_api().metric_streamer_stop(&mut stop_data) < 0 {
+        stop_data.metric_group_mask =
+            0x1 << unsafe { (*self.metric_group).get_group_index() } as u64;
+        if self
+            .ctx
+            .get_driver_api()
+            .metric_streamer_stop(&mut stop_data)
+            < 0
+        {
             crate::log_w!("Failed to stop metric streamer");
         }
     }
@@ -967,7 +1050,9 @@ pub unsafe extern "C" fn zetDeviceEnableMetricsExp(h_device: ze_device_handle_t)
         if h_device.is_null() {
             return ZE_RESULT_ERROR_INVALID_NULL_HANDLE;
         }
-        from_handle::<Device>(h_device).expect("bad device handle").enable_metrics()
+        from_handle::<Device>(h_device)
+            .expect("bad device handle")
+            .enable_metrics()
     }
 }
 
@@ -978,7 +1063,9 @@ pub unsafe extern "C" fn zetDeviceDisableMetricsExp(h_device: ze_device_handle_t
         if h_device.is_null() {
             return ZE_RESULT_ERROR_INVALID_NULL_HANDLE;
         }
-        from_handle::<Device>(h_device).expect("bad device handle").disable_metrics()
+        from_handle::<Device>(h_device)
+            .expect("bad device handle")
+            .disable_metrics()
     }
 }
 
@@ -1024,7 +1111,8 @@ pub unsafe extern "C" fn zetMetricGet(
         if h_metric_group.is_null() {
             return ZE_RESULT_ERROR_INVALID_NULL_HANDLE;
         }
-        (*(h_metric_group as *const MetricGroup as *mut MetricGroup)).get_metric(p_count, ph_metrics)
+        (*(h_metric_group as *const MetricGroup as *mut MetricGroup))
+            .get_metric(p_count, ph_metrics)
     }
 }
 
@@ -1100,7 +1188,13 @@ pub unsafe extern "C" fn zetMetricStreamerOpen(
         }
         from_handle::<Context>(h_context)
             .expect("bad context handle")
-            .metric_streamer_open(h_device, h_metric_group, p_desc, h_notification_event, ph_metric_streamer)
+            .metric_streamer_open(
+                h_device,
+                h_metric_group,
+                p_desc,
+                h_notification_event,
+                ph_metric_streamer,
+            )
     }
 }
 
@@ -1116,7 +1210,9 @@ pub unsafe extern "C" fn zetCommandListAppendMetricStreamerMarker(
 
 /// api/zet_metric.cpp:270-286 zetMetricStreamerClose.
 #[no_mangle]
-pub unsafe extern "C" fn zetMetricStreamerClose(h_metric_streamer: zet_metric_streamer_handle_t) -> ze_result_t {
+pub unsafe extern "C" fn zetMetricStreamerClose(
+    h_metric_streamer: zet_metric_streamer_handle_t,
+) -> ze_result_t {
     unsafe {
         if h_metric_streamer.is_null() {
             return ZE_RESULT_ERROR_INVALID_NULL_HANDLE;
@@ -1137,7 +1233,11 @@ pub unsafe extern "C" fn zetMetricStreamerReadData(
         if h_metric_streamer.is_null() {
             return ZE_RESULT_ERROR_INVALID_NULL_HANDLE;
         }
-        (*(h_metric_streamer as *mut MetricStreamer)).read_data(max_report_count, p_raw_data_size, p_raw_data)
+        (*(h_metric_streamer as *mut MetricStreamer)).read_data(
+            max_report_count,
+            p_raw_data_size,
+            p_raw_data,
+        )
     }
 }
 
@@ -1162,7 +1262,9 @@ pub unsafe extern "C" fn zetMetricQueryPoolCreate(
 
 /// api/zet_metric.cpp:353-368 zetMetricQueryPoolDestroy.
 #[no_mangle]
-pub unsafe extern "C" fn zetMetricQueryPoolDestroy(h_metric_query_pool: zet_metric_query_pool_handle_t) -> ze_result_t {
+pub unsafe extern "C" fn zetMetricQueryPoolDestroy(
+    h_metric_query_pool: zet_metric_query_pool_handle_t,
+) -> ze_result_t {
     unsafe {
         if h_metric_query_pool.is_null() {
             return ZE_RESULT_ERROR_INVALID_NULL_HANDLE;
@@ -1188,7 +1290,9 @@ pub unsafe extern "C" fn zetMetricQueryCreate(
 
 /// api/zet_metric.cpp:392-407 zetMetricQueryDestroy.
 #[no_mangle]
-pub unsafe extern "C" fn zetMetricQueryDestroy(h_metric_query: zet_metric_query_handle_t) -> ze_result_t {
+pub unsafe extern "C" fn zetMetricQueryDestroy(
+    h_metric_query: zet_metric_query_handle_t,
+) -> ze_result_t {
     unsafe {
         if h_metric_query.is_null() {
             return ZE_RESULT_ERROR_INVALID_NULL_HANDLE;
@@ -1199,7 +1303,9 @@ pub unsafe extern "C" fn zetMetricQueryDestroy(h_metric_query: zet_metric_query_
 
 /// api/zet_metric.cpp:409-424 zetMetricQueryReset.
 #[no_mangle]
-pub unsafe extern "C" fn zetMetricQueryReset(h_metric_query: zet_metric_query_handle_t) -> ze_result_t {
+pub unsafe extern "C" fn zetMetricQueryReset(
+    h_metric_query: zet_metric_query_handle_t,
+) -> ze_result_t {
     unsafe {
         if h_metric_query.is_null() {
             return ZE_RESULT_ERROR_INVALID_NULL_HANDLE;
@@ -1239,7 +1345,12 @@ pub unsafe extern "C" fn zetCommandListAppendMetricQueryEnd(
         }
         from_handle::<crate::l0::cmdlist::CommandList>(h_command_list)
             .expect("bad command list handle")
-            .append_metric_query_end(h_metric_query, h_signal_event, num_wait_events, ph_wait_events)
+            .append_metric_query_end(
+                h_metric_query,
+                h_signal_event,
+                num_wait_events,
+                ph_wait_events,
+            )
     }
 }
 
@@ -1281,12 +1392,17 @@ impl Device {
 
     /// device.cpp:584-588 isMetricGroupAvailable.
     pub fn is_metric_group_available(&self, metric_group: *mut MetricGroup) -> bool {
-        let groups = match self.metrics_state().and_then(|s| s.groups.lock().unwrap().clone()) {
+        let groups = match self
+            .metrics_state()
+            .and_then(|s| s.groups.lock().unwrap().clone())
+        {
             Some(g) => g,
             None => return false,
         };
         for group in groups {
-            if Arc::as_ptr(&group) as *mut MetricGroup == metric_group as *const MetricGroup as *mut MetricGroup {
+            if Arc::as_ptr(&group) as *mut MetricGroup
+                == metric_group as *const MetricGroup as *mut MetricGroup
+            {
                 log_m!(LOGM_DEVICE, "MetricGroup is available on device");
                 return true;
             }
@@ -1304,10 +1420,20 @@ impl Device {
         for metric_group_info in metric_groups_info.iter() {
             let mut group_properties: zet_metric_group_properties_t = unsafe { std::mem::zeroed() };
             group_properties.stype = ZET_STRUCTURE_TYPE_METRIC_GROUP_PROPERTIES;
-            copy_str(&mut group_properties.name, &metric_group_info.metric_group_name);
-            copy_str(&mut group_properties.description, &metric_group_info.metric_group_description);
+            copy_str(
+                &mut group_properties.name,
+                &metric_group_info.metric_group_name,
+            );
+            copy_str(
+                &mut group_properties.description,
+                &metric_group_info.metric_group_description,
+            );
 
-            if crate::vpu::hw_info::is_jsm_cmd_api_greater_than(self.get_vpu_device().unwrap().get_hw_info(), 3, 35) {
+            if crate::vpu::hw_info::is_jsm_cmd_api_greater_than(
+                self.get_vpu_device().unwrap().get_hw_info(),
+                3,
+                35,
+            ) {
                 group_properties.samplingType = metric_group_info.sampling_type;
             } else {
                 group_properties.samplingType = ZET_METRIC_GROUP_SAMPLING_TYPE_FLAG_EVENT_BASED
@@ -1317,7 +1443,8 @@ impl Device {
             group_properties.domain = metric_group_info.domain;
             group_properties.metricCount = metric_group_info.metric_count;
 
-            let mut metrics: Vec<Arc<Metric>> = Vec::with_capacity(metric_group_info.metric_count as usize);
+            let mut metrics: Vec<Arc<Metric>> =
+                Vec::with_capacity(metric_group_info.metric_count as usize);
             let mut allocation_size = 0usize;
 
             for counter in &metric_group_info.counter_info {
@@ -1363,7 +1490,12 @@ impl Device {
             return ZE_RESULT_SUCCESS;
         }
 
-        if self.get_vpu_device().unwrap().get_metric_groups_info().is_empty() {
+        if self
+            .get_vpu_device()
+            .unwrap()
+            .get_metric_groups_info()
+            .is_empty()
+        {
             log_e!("Failed to initialize metric groups");
             return ZE_RESULT_ERROR_UNINITIALIZED;
         }
@@ -1416,7 +1548,11 @@ impl Device {
     }
 
     /// device.cpp:719-752 metricGroupGet.
-    pub fn metric_group_get(&self, p_count: *mut u32, ph_metric_groups: *mut zet_metric_group_handle_t) -> ze_result_t {
+    pub fn metric_group_get(
+        &self,
+        p_count: *mut u32,
+        ph_metric_groups: *mut zet_metric_group_handle_t,
+    ) -> ze_result_t {
         match self.get_vpu_device() {
             Some(v) if v.get_cap_metric_streamer() => {}
             _ => {
@@ -1425,7 +1561,10 @@ impl Device {
             }
         }
         if !self.is_metrics_loaded() {
-            log_e!("Metrics data not loaded for device ({:p})", self as *const Device as *const c_void);
+            log_e!(
+                "Metrics data not loaded for device ({:p})",
+                self as *const Device as *const c_void
+            );
             return ZE_RESULT_ERROR_UNINITIALIZED;
         }
         unsafe {
@@ -1524,7 +1663,13 @@ mod tests {
     fn copy_str_truncates_with_nul() {
         let mut name = [0 as std::ffi::c_char; 8];
         copy_str(&mut name, "abcdefgh");
-        assert_eq!(&name[..7], b"abcdefg".iter().map(|&b| b as std::ffi::c_char).collect::<Vec<_>>());
+        assert_eq!(
+            &name[..7],
+            b"abcdefg"
+                .iter()
+                .map(|&b| b as std::ffi::c_char)
+                .collect::<Vec<_>>()
+        );
         assert_eq!(name[7], 0);
         copy_str(&mut name, "x");
         assert_eq!(name[0], b'x' as std::ffi::c_char);

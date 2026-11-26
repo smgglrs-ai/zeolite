@@ -19,7 +19,11 @@ pub struct VpuTimestampCommand {
 
 impl VpuTimestampCommand {
     /// ts_command.cpp:19-35 create.
-    pub fn create(dst_ptr: *mut u64, dst_bo: Arc<VpuBufferObject>, type_: u32) -> Option<Arc<VpuTimestampCommand>> {
+    pub fn create(
+        dst_ptr: *mut u64,
+        dst_bo: Arc<VpuBufferObject>,
+        type_: u32,
+    ) -> Option<Arc<VpuTimestampCommand>> {
         if !dst_bo.is_in_range(dst_ptr as *const c_void) {
             log_e!("Pointer {:p} is not allocated within buffer", dst_ptr);
             return None;
@@ -65,7 +69,8 @@ mod tests {
     #[test]
     fn timestamp_command_shape() {
         let bo = crate::vpu::command::test_util::make_bo(64);
-        let cmd = VpuTimestampCommand::create(bo.get_base_pointer() as *mut u64, bo.clone(), 1).unwrap();
+        let cmd =
+            VpuTimestampCommand::create(bo.get_base_pointer() as *mut u64, bo.clone(), 1).unwrap();
         assert_eq!(cmd.get_command_type(), VPU_CMD_TIMESTAMP);
         assert_eq!(cmd.get_commit_size(), 16);
         assert_eq!(cmd.get_associate_buffer_objects().len(), 1);

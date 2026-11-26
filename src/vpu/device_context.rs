@@ -35,6 +35,7 @@ use std::os::raw::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
+use crate::fw::VpuCmdHeader;
 use crate::log_e;
 use crate::log_m;
 use crate::uapi::DRM_IVPU_PARAM_UNIQUE_INFERENCE_ID;
@@ -45,7 +46,6 @@ use crate::vpu::driver_api::VpuDriverApi;
 use crate::vpu::hw_info::VpuHwInfo;
 use crate::vpu::log::LOGM_CONTEXT;
 use crate::vpu::log::LOGM_DEVICE;
-use crate::fw::VpuCmdHeader;
 
 /// vpu_device_context.hpp:33-46 class ScratchCacheFactory.
 pub struct ScratchCacheFactory {
@@ -68,7 +68,12 @@ impl Default for ScratchCacheFactory {
 
 impl ScratchCacheFactory {
     /// vpu_device_context.cpp:315-370 acquire.
-    pub fn acquire(&self, ctx: &VpuDeviceContext, size: usize, ty: BoType) -> Option<Arc<VpuBufferObject>> {
+    pub fn acquire(
+        &self,
+        ctx: &VpuDeviceContext,
+        size: usize,
+        ty: BoType,
+    ) -> Option<Arc<VpuBufferObject>> {
         if size == 0 {
             return None;
         }
@@ -77,27 +82,27 @@ impl ScratchCacheFactory {
         let mut hit: Option<Arc<VpuBufferObject>> = None;
         if let Some(list) = buffers.get(&ty) {
             for bo in list {
-            // C++ bo.use_count() != 1: the cache's own shared_ptr is the
-            // only holder (cpp:324).
-            if Arc::strong_count(bo) != 1 {
-                continue;
-            }
-
-            if bo.get_alloc_size() == size {
-                hit = Some(bo.clone());
-                break;
-            }
-
-            if bo.get_alloc_size() > size {
-                if let Some(h) = &hit {
-                    if h.get_alloc_size() < bo.get_alloc_size() {
-                        continue;
-                    }
+                // C++ bo.use_count() != 1: the cache's own shared_ptr is the
+                // only holder (cpp:324).
+                if Arc::strong_count(bo) != 1 {
+                    continue;
                 }
 
-                hit = Some(bo.clone());
-                continue;
-            }
+                if bo.get_alloc_size() == size {
+                    hit = Some(bo.clone());
+                    break;
+                }
+
+                if bo.get_alloc_size() > size {
+                    if let Some(h) = &hit {
+                        if h.get_alloc_size() < bo.get_alloc_size() {
+                            continue;
+                        }
+                    }
+
+                    hit = Some(bo.clone());
+                    continue;
+                }
             }
         }
 
@@ -124,7 +129,8 @@ impl ScratchCacheFactory {
         buffers.entry(ty).or_default().push(bo.clone());
 
         self.buffer_counter.fetch_add(1, Ordering::Relaxed);
-        self.byte_counter.fetch_add(bo.get_alloc_size() as u64, Ordering::Relaxed);
+        self.byte_counter
+            .fetch_add(bo.get_alloc_size() as u64, Ordering::Relaxed);
         // vpu_device_context.cpp:360-361.
         crate::vpu::trace::perfetto::SCRATCH_CACHE_BUFFER_COUNTER.add(1);
         crate::vpu::trace::perfetto::SCRATCH_CACHE_BYTE_COUNTER.add(bo.get_alloc_size());
@@ -152,10 +158,12 @@ impl ScratchCacheFactory {
                 let remove = Arc::strong_count(bo) == 1 && bo.get_alloc_size() <= size;
                 if remove {
                     self.buffer_counter.fetch_sub(1, Ordering::Relaxed);
-                    self.byte_counter.fetch_sub(bo.get_alloc_size() as u64, Ordering::Relaxed);
+                    self.byte_counter
+                        .fetch_sub(bo.get_alloc_size() as u64, Ordering::Relaxed);
                     // vpu_device_context.cpp:388-389.
                     crate::vpu::trace::perfetto::SCRATCH_CACHE_BUFFER_COUNTER.sub(1);
-                    crate::vpu::trace::perfetto::SCRATCH_CACHE_BYTE_COUNTER.sub(bo.get_alloc_size());
+                    crate::vpu::trace::perfetto::SCRATCH_CACHE_BYTE_COUNTER
+                        .sub(bo.get_alloc_size());
                 }
                 !remove
             });
@@ -174,10 +182,12 @@ impl ScratchCacheFactory {
                 let remove = Arc::strong_count(bo) == 1 && bo.get_alloc_size() <= size;
                 if remove {
                     self.buffer_counter.fetch_sub(1, Ordering::Relaxed);
-                    self.byte_counter.fetch_sub(bo.get_alloc_size() as u64, Ordering::Relaxed);
+                    self.byte_counter
+                        .fetch_sub(bo.get_alloc_size() as u64, Ordering::Relaxed);
                     // vpu_device_context.cpp:414-415.
                     crate::vpu::trace::perfetto::SCRATCH_CACHE_BUFFER_COUNTER.sub(1);
-                    crate::vpu::trace::perfetto::SCRATCH_CACHE_BYTE_COUNTER.sub(bo.get_alloc_size());
+                    crate::vpu::trace::perfetto::SCRATCH_CACHE_BYTE_COUNTER
+                        .sub(bo.get_alloc_size());
                 }
                 !remove
             });
@@ -244,7 +254,8 @@ impl PreemptionCacheFactory {
             }
         }
 
-        let bo = ctx.create_untracked_buffer_object(size as usize, BoType::WRITE_COMBINE_FW_UNMAPPABLE);
+        let bo =
+            ctx.create_untracked_buffer_object(size as usize, BoType::WRITE_COMBINE_FW_UNMAPPABLE);
         let bo = match bo {
             Some(b) => b,
             None => {
@@ -256,7 +267,8 @@ impl PreemptionCacheFactory {
         buffers.push(bo.clone());
 
         self.buffer_counter.fetch_add(1, Ordering::Relaxed);
-        self.byte_counter.fetch_add(bo.get_alloc_size() as u64, Ordering::Relaxed);
+        self.byte_counter
+            .fetch_add(bo.get_alloc_size() as u64, Ordering::Relaxed);
         // vpu_device_context.cpp:450-451.
         crate::vpu::trace::perfetto::PREEMPTION_CACHE_BUFFER_COUNTER.add(1);
         crate::vpu::trace::perfetto::PREEMPTION_CACHE_BYTE_COUNTER.add(bo.get_alloc_size());
@@ -289,7 +301,8 @@ impl PreemptionCacheFactory {
             if remove {
                 num_queues_to_remove -= 1;
                 self.buffer_counter.fetch_sub(1, Ordering::Relaxed);
-                self.byte_counter.fetch_sub(bo.get_alloc_size() as u64, Ordering::Relaxed);
+                self.byte_counter
+                    .fetch_sub(bo.get_alloc_size() as u64, Ordering::Relaxed);
                 // vpu_device_context.cpp:480-481.
                 crate::vpu::trace::perfetto::PREEMPTION_CACHE_BUFFER_COUNTER.sub(1);
                 crate::vpu::trace::perfetto::PREEMPTION_CACHE_BYTE_COUNTER.sub(bo.get_alloc_size());
@@ -390,7 +403,11 @@ impl VpuDeviceContext {
     }
 
     /// vpu_device_context.cpp:57-74 importBufferObject.
-    pub fn import_buffer_object(&self, location: Location, fd: i32) -> Option<Arc<VpuBufferObject>> {
+    pub fn import_buffer_object(
+        &self,
+        location: Location,
+        fd: i32,
+    ) -> Option<Arc<VpuBufferObject>> {
         let bo = VpuBufferObject::import_from_fd(&self.drv_api, location, fd);
         let bo = match bo {
             Some(b) => b,
@@ -417,8 +434,15 @@ impl VpuDeviceContext {
     }
 
     /// vpu_device_context.cpp:76-103 createBufferObject (private in C++).
-    pub fn create_buffer_object(&self, size: usize, mut ty: BoType, loc: Location) -> Option<Arc<VpuBufferObject>> {
-        if !self.hw_info.dma_memory_range_capability && (ty.bits() & crate::uapi::DRM_IVPU_BO_DMA_MEM) != 0 {
+    pub fn create_buffer_object(
+        &self,
+        size: usize,
+        mut ty: BoType,
+        loc: Location,
+    ) -> Option<Arc<VpuBufferObject>> {
+        if !self.hw_info.dma_memory_range_capability
+            && (ty.bits() & crate::uapi::DRM_IVPU_BO_DMA_MEM) != 0
+        {
             ty = VpuBufferObject::convert_dma_to_shave_range(ty);
         }
 
@@ -467,7 +491,8 @@ impl VpuDeviceContext {
         let bo = self.find_buffer_object(ptr);
         match &bo {
             Some(bo)
-                if bo.get_base_pointer() as *mut c_void == ptr || bo.get_location() == Location::UserPtr => {}
+                if bo.get_base_pointer() as *mut c_void == ptr
+                    || bo.get_location() == Location::UserPtr => {}
             _ => {
                 log_e!("Pointer is not tracked or not a based pointer is passed");
                 return false;
@@ -498,7 +523,11 @@ impl VpuDeviceContext {
         );
 
         let mut inner = self.inner.lock().unwrap();
-        if inner.tracked_buffers.remove(&(bo.get_base_pointer() as usize)).is_none() {
+        if inner
+            .tracked_buffers
+            .remove(&(bo.get_base_pointer() as usize))
+            .is_none()
+        {
             log_e!("Failed to remove VPUBufferObject from trackedBuffers!");
             return false;
         }
@@ -517,7 +546,11 @@ impl VpuDeviceContext {
 
     /// vpu_device_context.cpp:151-170 findBufferObjectLocked — the
     /// greater-ordered lower_bound lookup.
-    fn find_buffer_object_locked(&self, inner: &ContextInner, ptr: *const c_void) -> Option<Arc<VpuBufferObject>> {
+    fn find_buffer_object_locked(
+        &self,
+        inner: &ContextInner,
+        ptr: *const c_void,
+    ) -> Option<Arc<VpuBufferObject>> {
         if ptr.is_null() {
             log_e!("ptr passed is nullptr!");
             return None;
@@ -554,7 +587,11 @@ impl VpuDeviceContext {
     }
 
     /// vpu_device_context.cpp:172-194 createUntrackedBufferObject.
-    pub fn create_untracked_buffer_object(&self, size: usize, range: BoType) -> Option<Arc<VpuBufferObject>> {
+    pub fn create_untracked_buffer_object(
+        &self,
+        size: usize,
+        range: BoType,
+    ) -> Option<Arc<VpuBufferObject>> {
         let bo = create_untracked_bo(&self.drv_api, &self.hw_info, size, range)?;
         let mut inner = self.inner.lock().unwrap();
         inner.untracked_buffers.push(Arc::downgrade(&bo));
@@ -562,7 +599,12 @@ impl VpuDeviceContext {
     }
 
     /// vpu_device_context.cpp:196-234 createBufferObjectFromUserPtr (private).
-    fn create_buffer_object_from_user_ptr(&self, user_ptr: *mut c_void, size: usize, read_only: bool) -> Option<Arc<VpuBufferObject>> {
+    fn create_buffer_object_from_user_ptr(
+        &self,
+        user_ptr: *mut c_void,
+        size: usize,
+        read_only: bool,
+    ) -> Option<Arc<VpuBufferObject>> {
         if user_ptr.is_null() {
             log_e!("User pointer is nullptr");
             return None;
@@ -579,7 +621,8 @@ impl VpuDeviceContext {
         let mut align_size = self.get_page_aligned_size(size);
         let mut align_ptr = user_ptr as usize;
         if self.get_page_aligned_size(align_ptr) != align_ptr {
-            align_ptr = self.get_page_aligned_size(align_ptr.wrapping_sub(self.drv_api.get_page_size()));
+            align_ptr =
+                self.get_page_aligned_size(align_ptr.wrapping_sub(self.drv_api.get_page_size()));
             if align_size < size + (user_ptr as usize).wrapping_sub(align_ptr) {
                 align_size += self.drv_api.get_page_size();
             }
@@ -593,11 +636,21 @@ impl VpuDeviceContext {
                 align_size
             );
         }
-        VpuBufferObject::create_from_user_ptr(&self.drv_api, align_ptr as *mut u8, align_size, read_only)
+        VpuBufferObject::create_from_user_ptr(
+            &self.drv_api,
+            align_ptr as *mut u8,
+            align_size,
+            read_only,
+        )
     }
 
     /// vpu_device_context.cpp:236-252 createTrackedBufferObjectFromUserPtr.
-    pub fn create_tracked_buffer_object_from_user_ptr(&self, user_ptr: *mut c_void, size: usize, read_only: bool) -> Option<Arc<VpuBufferObject>> {
+    pub fn create_tracked_buffer_object_from_user_ptr(
+        &self,
+        user_ptr: *mut c_void,
+        size: usize,
+        read_only: bool,
+    ) -> Option<Arc<VpuBufferObject>> {
         let bo = self.create_buffer_object_from_user_ptr(user_ptr, size, read_only)?;
 
         let ptr = bo.get_base_pointer();
@@ -611,7 +664,12 @@ impl VpuDeviceContext {
     }
 
     /// vpu_device_context.cpp:254-277 createUntrackedBufferObjectFromUserPtr.
-    pub fn create_untracked_buffer_object_from_user_ptr(&self, user_ptr: *mut c_void, size: usize, read_only: bool) -> Option<Arc<VpuBufferObject>> {
+    pub fn create_untracked_buffer_object_from_user_ptr(
+        &self,
+        user_ptr: *mut c_void,
+        size: usize,
+        read_only: bool,
+    ) -> Option<Arc<VpuBufferObject>> {
         let bo = self.find_buffer_object(user_ptr);
         if let Some(bo) = bo {
             log_e!(
@@ -638,7 +696,13 @@ impl VpuDeviceContext {
     }
 
     /// vpu_device_context.cpp:284-294 getCopyCommandDescriptor.
-    pub fn get_copy_command_descriptor(&self, src_addr: u64, dst_addr: u64, size: usize, desc: &mut VpuDescriptor) -> bool {
+    pub fn get_copy_command_descriptor(
+        &self,
+        src_addr: u64,
+        dst_addr: u64,
+        size: usize,
+        desc: &mut VpuDescriptor,
+    ) -> bool {
         match self.hw_info.get_copy_command {
             Some(f) => f(src_addr, dst_addr, size, desc),
             None => {
@@ -660,7 +724,10 @@ impl VpuDeviceContext {
 
     /// vpu_device_context.cpp:305-313 getUniqueInferenceId.
     pub fn get_unique_inference_id(&self, inference_id: &mut u64) -> bool {
-        match self.drv_api.get_device_param(DRM_IVPU_PARAM_UNIQUE_INFERENCE_ID, 0) {
+        match self
+            .drv_api
+            .get_device_param(DRM_IVPU_PARAM_UNIQUE_INFERENCE_ID, 0)
+        {
             Ok(v) => {
                 *inference_id = v;
                 true
@@ -720,7 +787,11 @@ impl VpuDeviceContext {
     /// vpu_device_context.hpp:131-139 getBuffersCount.
     pub fn get_buffers_count(&self) -> usize {
         let inner = self.inner.lock().unwrap();
-        let untracked_count = inner.untracked_buffers.iter().filter(|w| w.upgrade().is_some()).count();
+        let untracked_count = inner
+            .untracked_buffers
+            .iter()
+            .filter(|w| w.upgrade().is_some())
+            .count();
         inner.tracked_buffers.len() + untracked_count
     }
 
@@ -845,7 +916,10 @@ impl VpuDeviceContext {
     }
 
     pub fn scratch_cache_state(&self) -> ((u64, u64), Vec<(BoType, usize)>) {
-        (self.scratch_cache.counters(), self.scratch_cache.type_counts())
+        (
+            self.scratch_cache.counters(),
+            self.scratch_cache.type_counts(),
+        )
     }
 
     pub fn preemption_cache_state(&self) -> (u64, u64) {
@@ -862,7 +936,13 @@ impl CommandCtxTrait for VpuDeviceContext {
     }
 
     /// vpu_device_context.cpp:284-294.
-    fn get_copy_command_descriptor(&self, src_addr: u64, dst_addr: u64, size: usize, desc: &mut VpuDescriptor) -> bool {
+    fn get_copy_command_descriptor(
+        &self,
+        src_addr: u64,
+        dst_addr: u64,
+        size: usize,
+        desc: &mut VpuDescriptor,
+    ) -> bool {
         VpuDeviceContext::get_copy_command_descriptor(self, src_addr, dst_addr, size, desc)
     }
 
@@ -872,7 +952,11 @@ impl CommandCtxTrait for VpuDeviceContext {
     }
 
     /// vpu_device_context.cpp:172-194.
-    fn create_untracked_buffer_object(&self, size: usize, range: BoType) -> Option<Arc<VpuBufferObject>> {
+    fn create_untracked_buffer_object(
+        &self,
+        size: usize,
+        range: BoType,
+    ) -> Option<Arc<VpuBufferObject>> {
         VpuDeviceContext::create_untracked_buffer_object(self, size, range)
     }
 
@@ -927,17 +1011,25 @@ mod tests {
     fn tracked_buffer_map_semantics() {
         let ctx = test_context();
 
-        let bo1 = ctx.create_buffer_object(4096, BoType::CACHED_FW, Location::Internal).unwrap();
-        let bo2 = ctx.create_buffer_object(8192, BoType::CACHED_FW, Location::Internal).unwrap();
+        let bo1 = ctx
+            .create_buffer_object(4096, BoType::CACHED_FW, Location::Internal)
+            .unwrap();
+        let bo2 = ctx
+            .create_buffer_object(8192, BoType::CACHED_FW, Location::Internal)
+            .unwrap();
         assert_eq!(ctx.tracked_buffers_count(), 2);
 
         let base1 = bo1.get_base_pointer();
         // pointer at 0 offset
         assert!(ctx.find_buffer_object(base1 as *const c_void).is_some());
         // pointer within the range
-        assert!(ctx.find_buffer_object(unsafe { base1.add(10) } as *const c_void).is_some());
+        assert!(ctx
+            .find_buffer_object(unsafe { base1.add(10) } as *const c_void)
+            .is_some());
         // one past the range (upper bound exclusive, hpp:125-129)
-        assert!(ctx.find_buffer_object(unsafe { base1.add(4096) } as *const c_void).is_none());
+        assert!(ctx
+            .find_buffer_object(unsafe { base1.add(4096) } as *const c_void)
+            .is_none());
         // a pointer BELOW every tracked base: lower_bound == end()
         assert!(ctx.find_buffer_object(4usize as *const c_void).is_none());
         // nullptr
@@ -966,8 +1058,12 @@ mod tests {
         // Two BOs; regardless of malloc ordering, a pointer inside bo_low
         // but below bo_high's base must resolve to bo_low (the greatest
         // base <= ptr), never to bo_high (whose range check would fail).
-        let bo_a = ctx.create_buffer_object(4096, BoType::CACHED_FW, Location::Internal).unwrap();
-        let bo_b = ctx.create_buffer_object(4096, BoType::CACHED_FW, Location::Internal).unwrap();
+        let bo_a = ctx
+            .create_buffer_object(4096, BoType::CACHED_FW, Location::Internal)
+            .unwrap();
+        let bo_b = ctx
+            .create_buffer_object(4096, BoType::CACHED_FW, Location::Internal)
+            .unwrap();
         let (low, high) = if bo_a.get_base_pointer() < bo_b.get_base_pointer() {
             (bo_a.clone(), bo_b.clone())
         } else {
@@ -994,7 +1090,9 @@ mod tests {
         let ctx = test_context();
         assert_eq!(ctx.get_buffers_count(), 0);
 
-        let bo = ctx.create_untracked_buffer_object(4096, BoType::CACHED_FW).unwrap();
+        let bo = ctx
+            .create_untracked_buffer_object(4096, BoType::CACHED_FW)
+            .unwrap();
         assert_eq!(ctx.get_buffers_count(), 1);
         assert_eq!(ctx.get_allocated_size(), 4096);
 
@@ -1064,7 +1162,9 @@ mod tests {
     #[test]
     fn resident_set_roundtrip() {
         let ctx = test_context();
-        let bo = ctx.create_buffer_object(4096, BoType::CACHED_FW, Location::Internal).unwrap();
+        let bo = ctx
+            .create_buffer_object(4096, BoType::CACHED_FW, Location::Internal)
+            .unwrap();
         assert!(!ctx.make_buffer_resident(std::ptr::null_mut(), 8));
         assert!(ctx.make_buffer_resident(bo.get_base_pointer() as *mut c_void, 4096));
         assert!(!ctx.make_buffer_resident(bo.get_base_pointer() as *mut c_void, 4097));
@@ -1081,7 +1181,9 @@ mod tests {
     #[test]
     fn command_trait_object_over_real_context() {
         let ctx: Arc<dyn CommandCtxTrait> = Arc::new(test_context());
-        let bo = ctx.create_untracked_buffer_object(4096, BoType::CACHED_FW).unwrap();
+        let bo = ctx
+            .create_untracked_buffer_object(4096, BoType::CACHED_FW)
+            .unwrap();
         assert!(bo.get_alloc_size() >= 4096);
         assert!(ctx.get_cpu_tsc_freq_mhz() > 0);
     }
@@ -1092,8 +1194,12 @@ mod tests {
     fn untracked_create_matches_shared_helper() {
         let tc = TestContext::new();
         let ctx = test_context();
-        let a = tc.create_untracked_buffer_object(4096, BoType::CACHED_FW).unwrap();
-        let b = ctx.create_untracked_buffer_object(4096, BoType::CACHED_FW).unwrap();
+        let a = tc
+            .create_untracked_buffer_object(4096, BoType::CACHED_FW)
+            .unwrap();
+        let b = ctx
+            .create_untracked_buffer_object(4096, BoType::CACHED_FW)
+            .unwrap();
         assert_eq!(a.get_type(), b.get_type());
         assert_eq!(a.get_alloc_size(), b.get_alloc_size());
     }

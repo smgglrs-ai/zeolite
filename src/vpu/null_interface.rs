@@ -12,10 +12,10 @@
 
 #![allow(dead_code)]
 
-use std::sync::Mutex;
 use std::os::raw::{c_int, c_uint, c_void};
 use std::path::Path;
 use std::ptr;
+use std::sync::Mutex;
 
 use crate::log_e;
 use crate::log_w;
@@ -40,7 +40,8 @@ impl NullOsInterfaceImp {
     /// null_interface_imp.cpp:33-37 getInstance — the singleton exists only
     /// when configureNullDevice() succeeds.
     pub fn get_instance() -> Option<&'static NullOsInterfaceImp> {
-        static INSTANCE: std::sync::OnceLock<Option<NullOsInterfaceImp>> = std::sync::OnceLock::new();
+        static INSTANCE: std::sync::OnceLock<Option<NullOsInterfaceImp>> =
+            std::sync::OnceLock::new();
         INSTANCE
             .get_or_init(|| {
                 let imp = NullOsInterfaceImp {
@@ -67,7 +68,8 @@ impl NullOsInterfaceImp {
             None => return false,
         };
 
-        let mut null_hw_info;        if env == "INPU_MTL" || env == "METEORLAKE" {
+        let mut null_hw_info;
+        if env == "INPU_MTL" || env == "METEORLAKE" {
             null_hw_info = get_hw_info_by_device_id(PCI_DEVICE_ID_MTL).unwrap();
             null_hw_info.device_id = PCI_DEVICE_ID_MTL;
             log_w!("MTL({:#x}) null device is set.", null_hw_info.device_id);
@@ -92,7 +94,10 @@ impl NullOsInterfaceImp {
             null_hw_info.device_id = PCI_DEVICE_ID_ARL;
             log_w!("ARL({:#x}) null device is set.", null_hw_info.device_id);
         } else {
-            log_e!("Null device({}) requested but configured device is not supported.", env);
+            log_e!(
+                "Null device({}) requested but configured device is not supported.",
+                env
+            );
             return false;
         }
 
@@ -121,7 +126,10 @@ impl NullOsInterfaceImp {
             match parsed {
                 Some(v) if v <= u32::MAX as u64 => null_hw_info.tile_config = v as u32,
                 _ => {
-                    log_e!("Null device tile configuration can not be parsed: {}", tiles_mask);
+                    log_e!(
+                        "Null device tile configuration can not be parsed: {}",
+                        tiles_mask
+                    );
                     return false;
                 }
             }
@@ -133,7 +141,10 @@ impl NullOsInterfaceImp {
             let enabled_tiles = match parse_c_uint(&tiles_count) {
                 Some(v) => v as usize,
                 None => {
-                    log_e!("Null device tile configuration can not be parsed: {}", tiles_count);
+                    log_e!(
+                        "Null device tile configuration can not be parsed: {}",
+                        tiles_count
+                    );
                     return false;
                 }
             };
@@ -216,7 +227,12 @@ impl OsInterface for NullOsInterfaceImp {
             return -1;
         }
 
-        let fd = unsafe { libc::open(b"/dev/null\0".as_ptr() as *const std::os::raw::c_char, libc::O_RDWR) };
+        let fd = unsafe {
+            libc::open(
+                b"/dev/null\0".as_ptr() as *const std::os::raw::c_char,
+                libc::O_RDWR,
+            )
+        };
         if fd == -1 {
             return -1;
         }
@@ -254,7 +270,8 @@ impl OsInterface for NullOsInterfaceImp {
                     // name_len bytes, NUL-padded.
                     let src = b"intel_npu\0";
                     for i in 0..name_len {
-                        (*(*uapi_version).name.add(i)) = *src.get(i).unwrap_or(&0) as std::os::raw::c_char;
+                        (*(*uapi_version).name.add(i)) =
+                            *src.get(i).unwrap_or(&0) as std::os::raw::c_char;
                     }
                 }
             }
@@ -331,12 +348,20 @@ impl OsInterface for NullOsInterfaceImp {
     }
 
     // null_interface_imp.cpp:311-314
-    fn osi_open_with_exclusive_lock(&self, _path: &Path, _write_access: bool) -> Option<Box<dyn OsFile>> {
+    fn osi_open_with_exclusive_lock(
+        &self,
+        _path: &Path,
+        _write_access: bool,
+    ) -> Option<Box<dyn OsFile>> {
         None
     }
 
     // null_interface_imp.cpp:316-319
-    fn osi_open_with_shared_lock(&self, _path: &Path, _write_access: bool) -> Option<Box<dyn OsFile>> {
+    fn osi_open_with_shared_lock(
+        &self,
+        _path: &Path,
+        _write_access: bool,
+    ) -> Option<Box<dyn OsFile>> {
         None
     }
 

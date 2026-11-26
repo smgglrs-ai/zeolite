@@ -326,7 +326,11 @@ impl CommandList {
             log_e!("Command({:#x}) failed to push to list!", command_type);
             return ZE_RESULT_ERROR_UNKNOWN;
         }
-        log_m!(LOGM_CMDLIST, "Successfully appended the command({:#x}) to CommandList", command_type);
+        log_m!(
+            LOGM_CMDLIST,
+            "Successfully appended the command({:#x}) to CommandList",
+            command_type
+        );
         ZE_RESULT_SUCCESS
     }
 
@@ -358,8 +362,13 @@ impl CommandList {
             return result;
         }
 
-        log_m!(LOGM_CMDLIST, "Successfully appended the command with hSignal({:p}), {} wait events({:p}).",
-            h_signal_event, num_wait_events, ph_wait_events);
+        log_m!(
+            LOGM_CMDLIST,
+            "Successfully appended the command with hSignal({:p}), {} wait events({:p}).",
+            h_signal_event,
+            num_wait_events,
+            ph_wait_events
+        );
         ZE_RESULT_SUCCESS
     }
 
@@ -418,7 +427,11 @@ impl CommandList {
             }
             let mut this_list = to_handle(self);
             let result = unsafe {
-                (*imm.p_command_queue).execute_command_lists(1, &mut this_list, std::ptr::null_mut())
+                (*imm.p_command_queue).execute_command_lists(
+                    1,
+                    &mut this_list,
+                    std::ptr::null_mut(),
+                )
             };
             if result != ZE_RESULT_SUCCESS {
                 log_e!("Immediate command list execution failed");
@@ -433,7 +446,11 @@ impl CommandList {
         if !h_event.is_null() {
             let result = self.append_signal_event(h_event);
             if result != ZE_RESULT_SUCCESS {
-                log_e!("Failed to append signal event command (handle: {:p}, error: {:#x}).", h_event, result);
+                log_e!(
+                    "Failed to append signal event command (handle: {:p}, error: {:#x}).",
+                    h_event,
+                    result
+                );
                 return result;
             }
         }
@@ -489,7 +506,8 @@ impl CommandList {
         }
 
         self.append_command_with_events(h_signal_event, num_wait_events, ph_wait_events, || {
-            VpuCopyCommand::create(self.ctx.as_ref(), srcptr, &src_bo, dstptr, &dst_bo, size).map(|c| c as Arc<dyn Command>)
+            VpuCopyCommand::create(self.ctx.as_ref(), srcptr, &src_bo, dstptr, &dst_bo, size)
+                .map(|c| c as Arc<dyn Command>)
         })
     }
 
@@ -513,14 +531,33 @@ impl CommandList {
             return ZE_RESULT_ERROR_INVALID_NULL_POINTER;
         }
         if !(pattern_size == 1 || pattern_size == 2 || pattern_size == 4) {
-            log_e!("Invalid pattern size {}. Value should be power of 2. Max = 4.", pattern_size);
+            log_e!(
+                "Invalid pattern size {}. Value should be power of 2. Max = 4.",
+                pattern_size
+            );
             return ZE_RESULT_ERROR_INVALID_SIZE;
         }
 
         if self.ctx.get_device_capabilities().npu_arch >= NpuArch::Npu40xx {
-            self.append_memory_fill_cmd(ptr, pattern, pattern_size, size, h_signal_event, num_wait_events, ph_wait_events)
+            self.append_memory_fill_cmd(
+                ptr,
+                pattern,
+                pattern_size,
+                size,
+                h_signal_event,
+                num_wait_events,
+                ph_wait_events,
+            )
         } else {
-            self.append_memory_fill_as_copy_cmd(ptr, pattern, pattern_size, size, h_signal_event, num_wait_events, ph_wait_events)
+            self.append_memory_fill_as_copy_cmd(
+                ptr,
+                pattern,
+                pattern_size,
+                size,
+                h_signal_event,
+                num_wait_events,
+                ph_wait_events,
+            )
         }
     }
 
@@ -545,7 +582,11 @@ impl CommandList {
                 }
                 1 => {
                     fill_pattern = 0;
-                    std::ptr::copy_nonoverlapping(pattern, &mut fill_pattern as *mut u32 as *mut c_void, 1);
+                    std::ptr::copy_nonoverlapping(
+                        pattern,
+                        &mut fill_pattern as *mut u32 as *mut c_void,
+                        1,
+                    );
                 }
                 _ => {
                     log_e!("Unsupported pattern size");
@@ -571,7 +612,11 @@ impl CommandList {
         while size_left > 0 {
             let fill_size = size_left.min(FILL_SIZE_LIMIT);
             result = self.append_command_with_events(
-                if size_left <= FILL_SIZE_LIMIT { h_signal_event } else { std::ptr::null_mut() },
+                if size_left <= FILL_SIZE_LIMIT {
+                    h_signal_event
+                } else {
+                    std::ptr::null_mut()
+                },
                 num_wait_events,
                 ph_wait_events,
                 || {
@@ -624,7 +669,10 @@ impl CommandList {
         };
 
         unsafe {
-            if !pattern_bo.fill_buffer(std::slice::from_raw_parts(pattern as *const u8, pattern_size)) {
+            if !pattern_bo.fill_buffer(std::slice::from_raw_parts(
+                pattern as *const u8,
+                pattern_size,
+            )) {
                 log_e!("Failed to fill memory");
                 return ZE_RESULT_ERROR_INVALID_SIZE;
             }
@@ -727,7 +775,17 @@ impl CommandList {
                     h_signal_event,
                     num_wait_events,
                     ph_wait_events,
-                    || VpuCopyCommand::create(self.ctx.as_ref(), src, &src_bo, dst, &dst_bo, dr.width as usize).map(|c| c as Arc<dyn Command>),
+                    || {
+                        VpuCopyCommand::create(
+                            self.ctx.as_ref(),
+                            src,
+                            &src_bo,
+                            dst,
+                            &dst_bo,
+                            dr.width as usize,
+                        )
+                        .map(|c| c as Arc<dyn Command>)
+                    },
                 );
                 if result != ZE_RESULT_SUCCESS {
                     log_e!("Failed to append copy command to list");
@@ -779,7 +837,10 @@ impl CommandList {
             }
         };
 
-        let aligned_bo = match self.ctx.create_untracked_buffer_object(8, BoType::CACHED_FW) {
+        let aligned_bo = match self
+            .ctx
+            .create_untracked_buffer_object(8, BoType::CACHED_FW)
+        {
             Some(bo) => bo,
             None => {
                 log_e!("Failed to allocate memory");
@@ -884,7 +945,10 @@ impl CommandList {
         }
 
         event.associate_job(&self.vpu_job);
-        log_m!(LOGM_CMDLIST, "Successfully appended signal event command to CommandList");
+        log_m!(
+            LOGM_CMDLIST,
+            "Successfully appended signal event command to CommandList"
+        );
         if self.immediate.is_some() {
             // immediate_cmdlist.cpp:194 — no epilogue recursion
             ZE_RESULT_SUCCESS
@@ -951,7 +1015,10 @@ impl CommandList {
             if result != ZE_RESULT_SUCCESS {
                 return result;
             }
-            log_m!(LOGM_CMDLIST, "Successfully appended event wait command to CommandList");
+            log_m!(
+                LOGM_CMDLIST,
+                "Successfully appended event wait command to CommandList"
+            );
         }
 
         if self.immediate.is_some() {
@@ -1007,7 +1074,10 @@ impl CommandList {
             return result;
         }
 
-        log_m!(LOGM_CMDLIST, "Successfully appended reset event command to CommandList");
+        log_m!(
+            LOGM_CMDLIST,
+            "Successfully appended reset event command to CommandList"
+        );
         self.append_command_epilogue(std::ptr::null_mut())
     }
 
@@ -1033,7 +1103,10 @@ impl CommandList {
                     *p_command_id = self.inferences.borrow().len() as u64;
                 }
                 flags => {
-                    log_e!("Unsupported flag ({:#x}) in ze_mutable_command_id_exp_desc_t::flags.", flags);
+                    log_e!(
+                        "Unsupported flag ({:#x}) in ze_mutable_command_id_exp_desc_t::flags.",
+                        flags
+                    );
                     return ZE_RESULT_ERROR_INVALID_ARGUMENT;
                 }
             }
@@ -1081,7 +1154,10 @@ impl CommandList {
 
         let ret = self.append_command_epilogue(h_signal_event);
         if ret == ZE_RESULT_SUCCESS {
-            log_m!(LOGM_CMDLIST, "Successfully appended graph initialize command to CommandList");
+            log_m!(
+                LOGM_CMDLIST,
+                "Successfully appended graph initialize command to CommandList"
+            );
         }
         ret
     }
@@ -1111,7 +1187,9 @@ impl CommandList {
         // cmdlist.cpp:568-576 — the profiling query is required when the
         // graph has profiling output.
         let profiling_query = if graph.get_profiling_output_size() != 0 {
-            match unsafe { from_handle::<crate::l0::profiling_data::GraphProfilingQuery>(h_profiling_query) } {
+            match unsafe {
+                from_handle::<crate::l0::profiling_data::GraphProfilingQuery>(h_profiling_query)
+            } {
                 Some(q) => Some(q),
                 None => {
                     log_e!("Invalid profiling query handle");
@@ -1130,7 +1208,9 @@ impl CommandList {
             }
         };
         // cmdlist.hpp:204 — the graph-execute commands (mutable-command ids).
-        self.inferences.borrow_mut().push(Arc::into_raw(cmd.clone()) as *mut c_void);
+        self.inferences
+            .borrow_mut()
+            .push(Arc::into_raw(cmd.clone()) as *mut c_void);
 
         let cmd = cmd as Arc<dyn Command>;
         if !self.vpu_job.lock().unwrap().append_command(cmd) {
@@ -1140,7 +1220,10 @@ impl CommandList {
 
         let ret = self.append_command_epilogue(h_signal_event);
         if ret == ZE_RESULT_SUCCESS {
-            log_m!(LOGM_CMDLIST, "Successfully appended graph execute command to CommandList");
+            log_m!(
+                LOGM_CMDLIST,
+                "Successfully appended graph execute command to CommandList"
+            );
         }
         ret
     }
@@ -1187,7 +1270,10 @@ impl CommandList {
             return ZE_RESULT_ERROR_UNKNOWN;
         }
 
-        log_m!(LOGM_CMDLIST, "Successfully appended metric query begin command to CommandList");
+        log_m!(
+            LOGM_CMDLIST,
+            "Successfully appended metric query begin command to CommandList"
+        );
         self.append_command_epilogue(std::ptr::null_mut())
     }
 
@@ -1239,7 +1325,10 @@ impl CommandList {
                     let desc = &*(p_next as *const ze_mutable_graph_argument_exp_desc_t);
                     let command_id = desc.commandId;
                     if command_id as usize >= inferences.len() {
-                        log_e!("Unable to mutate graph argument: invalid commandId {}", command_id);
+                        log_e!(
+                            "Unable to mutate graph argument: invalid commandId {}",
+                            command_id
+                        );
                         return None;
                     }
                     let arg_index = desc.argIndex;
@@ -1253,14 +1342,20 @@ impl CommandList {
                         );
                     }
                     update.ptr = Some(desc.pArgValue as usize);
-                    log_m!(LOGM_CMDLIST, "Mutate GraphArgument[{}] = {:p}", arg_index, desc.pArgValue);
+                    log_m!(
+                        LOGM_CMDLIST,
+                        "Mutate GraphArgument[{}] = {:p}",
+                        arg_index,
+                        desc.pArgValue
+                    );
 
                     *prev_command_id = command_id as i64;
                     *prev_arg_index = arg_index as i32;
                     Some(desc.pNext)
                 }
                 crate::l0::graph::ZE_STRUCTURE_TYPE_GRAPH_ARGUMENT_STRIDES => {
-                    let desc = &*(p_next as *const crate::l0::graph::ze_graph_argument_value_strides_t);
+                    let desc =
+                        &*(p_next as *const crate::l0::graph::ze_graph_argument_value_strides_t);
 
                     if *prev_command_id == -1 || *prev_arg_index == -1 {
                         log_e!("Unable to mutate graph argument strides. ze_mutable_graph_argument_exp_desc_t has to be present before ze_graph_argument_value_strides_t in structure chain");
@@ -1269,7 +1364,10 @@ impl CommandList {
 
                     let command_id = *prev_command_id as usize;
                     if command_id >= inferences.len() {
-                        log_e!("Unable to mutate graph argument's strides: invalid commandId {}", command_id);
+                        log_e!(
+                            "Unable to mutate graph argument's strides: invalid commandId {}",
+                            command_id
+                        );
                         return None;
                     }
                     let arg_index = *prev_arg_index as u32;
@@ -1289,14 +1387,21 @@ impl CommandList {
                     }
                     update.strides = Some(strides);
 
-                    log_m!(LOGM_CMDLIST, "Mutate GraphArgument[{}]'s strides", arg_index);
+                    log_m!(
+                        LOGM_CMDLIST,
+                        "Mutate GraphArgument[{}]'s strides",
+                        arg_index
+                    );
 
                     *prev_command_id = -1;
                     *prev_arg_index = -1;
                     Some(desc.pNext as *const c_void)
                 }
                 _ => {
-                    log_e!("Unsupported descriptor type ({:#x}) to mutate commands.", stype);
+                    log_e!(
+                        "Unsupported descriptor type ({:#x}) to mutate commands.",
+                        stype
+                    );
                     None
                 }
             }
@@ -1313,7 +1418,13 @@ impl CommandList {
         let mut arg_index: i32 = -1;
         let mut p = p_next;
         while !p.is_null() {
-            match Self::get_command_updates(p, updates_map, inferences, &mut command_id, &mut arg_index) {
+            match Self::get_command_updates(
+                p,
+                updates_map,
+                inferences,
+                &mut command_id,
+                &mut arg_index,
+            ) {
                 Some(next) => p = next,
                 None => return false,
             }
@@ -1322,7 +1433,10 @@ impl CommandList {
     }
 
     /// cmdlist.cpp:887-921 updateMutableCommands.
-    pub fn update_mutable_commands(&self, desc: *const ze_mutable_commands_exp_desc_t) -> ze_result_t {
+    pub fn update_mutable_commands(
+        &self,
+        desc: *const ze_mutable_commands_exp_desc_t,
+    ) -> ze_result_t {
         if !self.is_mutable {
             log_e!("Command list is not mutable. Unable to update mutable commands");
             return ZE_RESULT_ERROR_INVALID_ARGUMENT;
@@ -1347,10 +1461,14 @@ impl CommandList {
             // commandId (the C++ maps VPUCommand* → updates; the Rust maps
             // them onto each inference in order).
             for command_ptr in &inferences {
-                let command =
-                    &*((*command_ptr as *mut crate::vpu::command::inference_execute::VpuInferenceExecute).cast::<crate::vpu::command::inference_execute::VpuInferenceExecute>());
+                let command = &*((*command_ptr
+                    as *mut crate::vpu::command::inference_execute::VpuInferenceExecute)
+                    .cast::<crate::vpu::command::inference_execute::VpuInferenceExecute>());
                 if !command.set_updates(&updates_map) {
-                    log_e!("Unable to set updates for command with type {:#x}", command.get_command_type());
+                    log_e!(
+                        "Unable to set updates for command with type {:#x}",
+                        command.get_command_type()
+                    );
                     return ZE_RESULT_ERROR_INVALID_ARGUMENT;
                 }
             }
@@ -1399,7 +1517,10 @@ impl CommandList {
     }
 
     /// immediate_cmdlist.cpp:136-143 getImmediatePriority.
-    pub fn get_immediate_priority(&self, p_priority: *mut ze_command_queue_priority_t) -> ze_result_t {
+    pub fn get_immediate_priority(
+        &self,
+        p_priority: *mut ze_command_queue_priority_t,
+    ) -> ze_result_t {
         if p_priority.is_null() {
             log_e!("Invalid data pointer");
             return ZE_RESULT_ERROR_INVALID_NULL_POINTER;
@@ -1460,7 +1581,9 @@ pub unsafe extern "C" fn ze_command_list_create_immediate(
     CommandList::create_immediate(h_context, h_device, altdesc, ph_command_list)
 }
 
-pub unsafe extern "C" fn ze_command_list_destroy(h_command_list: ze_command_list_handle_t) -> ze_result_t {
+pub unsafe extern "C" fn ze_command_list_destroy(
+    h_command_list: ze_command_list_handle_t,
+) -> ze_result_t {
     if h_command_list.is_null() {
         return ZE_RESULT_ERROR_INVALID_NULL_HANDLE;
     }
@@ -1469,7 +1592,9 @@ pub unsafe extern "C" fn ze_command_list_destroy(h_command_list: ze_command_list
         .destroy()
 }
 
-pub unsafe extern "C" fn ze_command_list_close(h_command_list: ze_command_list_handle_t) -> ze_result_t {
+pub unsafe extern "C" fn ze_command_list_close(
+    h_command_list: ze_command_list_handle_t,
+) -> ze_result_t {
     if h_command_list.is_null() {
         return ZE_RESULT_ERROR_INVALID_NULL_HANDLE;
     }
@@ -1478,7 +1603,9 @@ pub unsafe extern "C" fn ze_command_list_close(h_command_list: ze_command_list_h
         .close()
 }
 
-pub unsafe extern "C" fn ze_command_list_reset(h_command_list: ze_command_list_handle_t) -> ze_result_t {
+pub unsafe extern "C" fn ze_command_list_reset(
+    h_command_list: ze_command_list_handle_t,
+) -> ze_result_t {
     if h_command_list.is_null() {
         return ZE_RESULT_ERROR_INVALID_NULL_HANDLE;
     }
@@ -1528,7 +1655,14 @@ pub unsafe extern "C" fn ze_command_list_append_memory_copy(
     }
     from_handle::<CommandList>(h_command_list)
         .expect("bad command list handle")
-        .append_memory_copy(dstptr, srcptr, size, h_event, num_wait_events, ph_wait_events)
+        .append_memory_copy(
+            dstptr,
+            srcptr,
+            size,
+            h_event,
+            num_wait_events,
+            ph_wait_events,
+        )
 }
 
 pub unsafe extern "C" fn ze_command_list_append_memory_fill(
@@ -1546,7 +1680,15 @@ pub unsafe extern "C" fn ze_command_list_append_memory_fill(
     }
     from_handle::<CommandList>(h_command_list)
         .expect("bad command list handle")
-        .append_memory_fill(ptr, pattern, pattern_size, size, h_event, num_wait_events, ph_wait_events)
+        .append_memory_fill(
+            ptr,
+            pattern,
+            pattern_size,
+            size,
+            h_event,
+            num_wait_events,
+            ph_wait_events,
+        )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1570,8 +1712,17 @@ pub unsafe extern "C" fn ze_command_list_append_memory_copy_region(
     from_handle::<CommandList>(h_command_list)
         .expect("bad command list handle")
         .append_memory_copy_region(
-            dstptr, dst_region, dst_pitch, dst_slice_pitch, srcptr, src_region, src_pitch,
-            src_slice_pitch, h_signal_event, num_wait_events, ph_wait_events,
+            dstptr,
+            dst_region,
+            dst_pitch,
+            dst_slice_pitch,
+            srcptr,
+            src_region,
+            src_pitch,
+            src_slice_pitch,
+            h_signal_event,
+            num_wait_events,
+            ph_wait_events,
         )
 }
 

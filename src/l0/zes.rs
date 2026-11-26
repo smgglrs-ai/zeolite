@@ -7,8 +7,8 @@
 use std::ffi::c_void;
 
 use crate::l0::device::Device;
-use crate::l0::driver::{driver_handle_get, init};
 use crate::l0::driver::DriverHandle;
+use crate::l0::driver::{driver_handle_get, init};
 use crate::l0::handles::*;
 use crate::l0::types::*;
 use crate::log_e;
@@ -77,7 +77,10 @@ pub unsafe extern "C" fn zesInit(flags: u32) -> ze_result_t {
 
 /// api/zes_driver.cpp:30-46 zesDriverGet.
 #[no_mangle]
-pub unsafe extern "C" fn zesDriverGet(p_count: *mut u32, ph_drivers: *mut zes_driver_handle_t) -> ze_result_t {
+pub unsafe extern "C" fn zesDriverGet(
+    p_count: *mut u32,
+    ph_drivers: *mut zes_driver_handle_t,
+) -> ze_result_t {
     if p_count.is_null() {
         return ZE_RESULT_ERROR_INVALID_NULL_HANDLE;
     }
@@ -294,45 +297,45 @@ macro_rules! zes_null_table {
 }
 
 zes_null_table! { /// api/zes_misc.cpp:22-58
-    zesGetDiagnosticsProcAddrTable, crate::l0::ddi::zes_diagnostics_dditable_t }
+zesGetDiagnosticsProcAddrTable, crate::l0::ddi::zes_diagnostics_dditable_t }
 zes_null_table! { /// api/zes_misc.cpp:60-99
-    zesGetFabricPortProcAddrTable, crate::l0::ddi::zes_fabric_port_dditable_t }
+zesGetFabricPortProcAddrTable, crate::l0::ddi::zes_fabric_port_dditable_t }
 zes_null_table! { /// api/zes_misc.cpp:101-140
-    zesGetFanProcAddrTable, crate::l0::ddi::zes_fan_dditable_t }
+zesGetFanProcAddrTable, crate::l0::ddi::zes_fan_dditable_t }
 zes_null_table! { /// api/zes_misc.cpp:142-176
-    zesGetFirmwareProcAddrTable, crate::l0::ddi::zes_firmware_dditable_t }
+zesGetFirmwareProcAddrTable, crate::l0::ddi::zes_firmware_dditable_t }
 zes_null_table! { /// api/zes_misc.cpp:178-228
-    zesGetFrequencyProcAddrTable, crate::l0::ddi::zes_frequency_dditable_t }
+zesGetFrequencyProcAddrTable, crate::l0::ddi::zes_frequency_dditable_t }
 zes_null_table! { /// api/zes_misc.cpp:230-267
-    zesGetLedProcAddrTable, crate::l0::ddi::zes_led_dditable_t }
+zesGetLedProcAddrTable, crate::l0::ddi::zes_led_dditable_t }
 zes_null_table! { /// api/zes_misc.cpp:269-305
-    zesGetMemoryProcAddrTable, crate::l0::ddi::zes_memory_dditable_t }
+zesGetMemoryProcAddrTable, crate::l0::ddi::zes_memory_dditable_t }
 zes_null_table! { /// api/zes_misc.cpp:307-344
-    zesGetPerformanceFactorProcAddrTable, crate::l0::ddi::zes_performance_factor_dditable_t }
+zesGetPerformanceFactorProcAddrTable, crate::l0::ddi::zes_performance_factor_dditable_t }
 zes_null_table! { /// api/zes_misc.cpp:346-385
-    zesGetPowerProcAddrTable, crate::l0::ddi::zes_power_dditable_t }
+zesGetPowerProcAddrTable, crate::l0::ddi::zes_power_dditable_t }
 zes_null_table! { /// api/zes_misc.cpp:387-422
-    zesGetPsuProcAddrTable, crate::l0::ddi::zes_psu_dditable_t }
+zesGetPsuProcAddrTable, crate::l0::ddi::zes_psu_dditable_t }
 zes_null_table! { /// api/zes_misc.cpp:424-461
-    zesGetRasProcAddrTable, crate::l0::ddi::zes_ras_dditable_t }
+zesGetRasProcAddrTable, crate::l0::ddi::zes_ras_dditable_t }
 zes_null_table! { /// api/zes_misc.cpp:463-504
-    zesGetSchedulerProcAddrTable, crate::l0::ddi::zes_scheduler_dditable_t }
+zesGetSchedulerProcAddrTable, crate::l0::ddi::zes_scheduler_dditable_t }
 zes_null_table! { /// api/zes_misc.cpp:506-542
-    zesGetStandbyProcAddrTable, crate::l0::ddi::zes_standby_dditable_t }
+zesGetStandbyProcAddrTable, crate::l0::ddi::zes_standby_dditable_t }
 zes_null_table! { /// api/zes_misc.cpp:544-577
-    zesGetTemperatureProcAddrTable, crate::l0::ddi::zes_temperature_dditable_t }
+zesGetTemperatureProcAddrTable, crate::l0::ddi::zes_temperature_dditable_t }
 zes_null_table! { /// api/zes_misc.cpp:580-604
-    zesGetDeviceExpProcAddrTable, crate::l0::ddi::zes_device_exp_dditable_t }
+zesGetDeviceExpProcAddrTable, crate::l0::ddi::zes_device_exp_dditable_t }
 zes_null_table! { /// api/zes_misc.cpp:606-632
-    zesGetDriverExpProcAddrTable, crate::l0::ddi::zes_driver_exp_dditable_t }
+zesGetDriverExpProcAddrTable, crate::l0::ddi::zes_driver_exp_dditable_t }
 zes_null_table! { /// api/zes_misc.cpp:634-655 (unsupported before 1.9)
-    zesGetFirmwareExpProcAddrTable, crate::l0::ddi::zes_firmware_exp_dditable_t }
+zesGetFirmwareExpProcAddrTable, crate::l0::ddi::zes_firmware_exp_dditable_t }
 zes_null_table! { /// api/zes_misc.cpp:659-682
-    zesGetRasExpProcAddrTable, crate::l0::ddi::zes_ras_exp_dditable_t }
+zesGetRasExpProcAddrTable, crate::l0::ddi::zes_ras_exp_dditable_t }
 zes_null_table! { /// api/zes_misc.cpp:684-723
-    zesGetVFManagementExpProcAddrTable, crate::l0::ddi::zes_vf_management_exp_dditable_t }
+zesGetVFManagementExpProcAddrTable, crate::l0::ddi::zes_vf_management_exp_dditable_t }
 zes_null_table! { /// api/zes_misc.cpp:725-756
-    zesGetOverclockProcAddrTable, crate::l0::ddi::zes_overclock_dditable_t }
+zesGetOverclockProcAddrTable, crate::l0::ddi::zes_overclock_dditable_t }
 
 #[cfg(test)]
 mod tests {
@@ -343,7 +346,10 @@ mod tests {
         assert_eq!(ZES_STRING_PROPERTY_SIZE, 64);
         assert_eq!(std::mem::size_of::<zes_engine_properties_t>(), 32);
         assert_eq!(std::mem::offset_of!(zes_engine_properties_t, type_), 16);
-        assert_eq!(std::mem::offset_of!(zes_engine_properties_t, onSubdevice), 20);
+        assert_eq!(
+            std::mem::offset_of!(zes_engine_properties_t, onSubdevice),
+            20
+        );
         assert_eq!(std::mem::size_of::<zes_engine_stats_t>(), 16);
         // 16 (stype/pNext) + 368 (core) + 4 + pad + 6*64.
         assert_eq!(std::mem::size_of::<ze_device_properties_t>(), 368);

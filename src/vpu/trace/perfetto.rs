@@ -327,7 +327,8 @@ impl DriverCounter {
     /// once (std::call_once, cpp:162) then TRACE_COUNTER("NPU_MEMORY",
     /// track, v) (cpp:165).
     fn publish(&self, v: i64) {
-        let track = self.track.get_or_init(|| {            // trace_perfetto.cpp:106 getCounterId — std::hash<std::string>.
+        let track = self.track.get_or_init(|| {
+            // trace_perfetto.cpp:106 getCounterId — std::hash<std::string>.
             // libstdc++'s hash is implementation-defined; any injective-ish
             // hash serves the same purpose (a unique counter id). We use
             // Rust's DefaultHasher (SipHash) — not bit-equal to libstdc++,
@@ -385,7 +386,10 @@ mod tests {
     // trace_perfetto.hpp:95-106 — the six inline counters: names and units.
     #[test]
     fn counter_definitions() {
-        assert_eq!(NPU_MEMORY_ALLOCATED_BYTE_COUNTER.name, "npu_memory_allocated_bytes");
+        assert_eq!(
+            NPU_MEMORY_ALLOCATED_BYTE_COUNTER.name,
+            "npu_memory_allocated_bytes"
+        );
         assert_eq!(NPU_MEMORY_ALLOCATED_BYTE_COUNTER.unit, CounterUnit::Bytes);
         assert_eq!(NPU_MEMORY_BUFFER_COUNTER.name, "npu_memory_buffers");
         assert_eq!(NPU_MEMORY_BUFFER_COUNTER.unit, CounterUnit::None);
@@ -395,7 +399,10 @@ mod tests {
         assert_eq!(SCRATCH_CACHE_BUFFER_COUNTER.unit, CounterUnit::None);
         assert_eq!(PREEMPTION_CACHE_BYTE_COUNTER.name, "preemption_cache_bytes");
         assert_eq!(PREEMPTION_CACHE_BYTE_COUNTER.unit, CounterUnit::Bytes);
-        assert_eq!(PREEMPTION_CACHE_BUFFER_COUNTER.name, "preemption_cache_buffers");
+        assert_eq!(
+            PREEMPTION_CACHE_BUFFER_COUNTER.name,
+            "preemption_cache_buffers"
+        );
         assert_eq!(PREEMPTION_CACHE_BUFFER_COUNTER.unit, CounterUnit::None);
     }
 
@@ -410,7 +417,10 @@ mod tests {
     // in-process session config (trace_perfetto.cpp:60-66).
     #[test]
     fn enabled_categories() {
-        assert_eq!(ENABLED_CATEGORIES, ["API", "SYS", "NPU_ELF", "NPU_COMPILER", "NPU_MEMORY"]);
+        assert_eq!(
+            ENABLED_CATEGORIES,
+            ["API", "SYS", "NPU_ELF", "NPU_COMPILER", "NPU_MEMORY"]
+        );
     }
 
     // Counter state machine (trace_perfetto.cpp:126-159): without the

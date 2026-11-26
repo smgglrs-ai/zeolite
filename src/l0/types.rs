@@ -770,12 +770,16 @@ pub struct ze_device_npu_properties_ext_t {
 
 /// ze_intel_npu_uuid.h
 pub const ZE_INTEL_NPU_DRIVER_UUID: ze_driver_uuid_t = ze_driver_uuid_t {
-    id: [0x01, 0x7d, 0xe9, 0x31, 0x6b, 0x4d, 0x4f, 0xd4,
-         0xaa, 0x9b, 0x5b, 0xed, 0x77, 0xfc, 0x8e, 0x89],
+    id: [
+        0x01, 0x7d, 0xe9, 0x31, 0x6b, 0x4d, 0x4f, 0xd4, 0xaa, 0x9b, 0x5b, 0xed, 0x77, 0xfc, 0x8e,
+        0x89,
+    ],
 };
 pub const ZE_INTEL_NPU_DEVICE_UUID: ze_device_uuid_t = ze_device_uuid_t {
-    id: [0x80, 0xd1, 0xd1, 0x1e, 0xb7, 0x38, 0x11, 0xea,
-         0xb3, 0xde, 0x02, 0x42, 0xac, 0x13, 0x00, 0x04],
+    id: [
+        0x80, 0xd1, 0xd1, 0x1e, 0xb7, 0x38, 0x11, 0xea, 0xb3, 0xde, 0x02, 0x42, 0xac, 0x13, 0x00,
+        0x04,
+    ],
 };
 
 /// Extension name strings (the driver advertises / dispatches on).
@@ -831,7 +835,10 @@ mod tests {
         assert_eq!(size_of::<ze_init_driver_type_desc_t>(), 24);
         assert_eq!(offset_of!(ze_init_driver_type_desc_t, flags), 16);
         assert_eq!(size_of::<ze_init_driver_app_version_ext_desc_t>(), 24);
-        assert_eq!(offset_of!(ze_init_driver_app_version_ext_desc_t, apiVersionHint), 16);
+        assert_eq!(
+            offset_of!(ze_init_driver_app_version_ext_desc_t, apiVersionHint),
+            16
+        );
         assert_eq!(size_of::<ze_device_uuid_t>(), 16);
         assert_eq!(size_of::<ze_driver_properties_t>(), 40);
         assert_eq!(offset_of!(ze_driver_properties_t, uuid), 16);
@@ -848,7 +855,10 @@ mod tests {
         assert_eq!(offset_of!(ze_device_properties_t, coreClockRate), 36);
         assert_eq!(offset_of!(ze_device_properties_t, maxMemAllocSize), 40);
         assert_eq!(offset_of!(ze_device_properties_t, maxHardwareContexts), 48);
-        assert_eq!(offset_of!(ze_device_properties_t, maxCommandQueuePriority), 52);
+        assert_eq!(
+            offset_of!(ze_device_properties_t, maxCommandQueuePriority),
+            52
+        );
         assert_eq!(offset_of!(ze_device_properties_t, numThreadsPerEU), 56);
         assert_eq!(offset_of!(ze_device_properties_t, physicalEUSimdWidth), 60);
         assert_eq!(offset_of!(ze_device_properties_t, numEUsPerSubslice), 64);
@@ -856,7 +866,10 @@ mod tests {
         assert_eq!(offset_of!(ze_device_properties_t, numSlices), 72);
         assert_eq!(offset_of!(ze_device_properties_t, timerResolution), 80);
         assert_eq!(offset_of!(ze_device_properties_t, timestampValidBits), 88);
-        assert_eq!(offset_of!(ze_device_properties_t, kernelTimestampValidBits), 92);
+        assert_eq!(
+            offset_of!(ze_device_properties_t, kernelTimestampValidBits),
+            92
+        );
         assert_eq!(offset_of!(ze_device_properties_t, uuid), 96);
         assert_eq!(offset_of!(ze_device_properties_t, name), 112);
         assert_eq!(size_of::<ze_device_p2p_properties_t>(), 24);
@@ -864,14 +877,32 @@ mod tests {
         assert_eq!(offset_of!(ze_device_memory_properties_t, totalSize), 32);
         assert_eq!(offset_of!(ze_device_memory_properties_t, name), 40);
         assert_eq!(size_of::<ze_device_external_memory_properties_t>(), 32);
-        assert_eq!(offset_of!(ze_device_external_memory_properties_t, memoryAllocationImportTypes), 16);
+        assert_eq!(
+            offset_of!(
+                ze_device_external_memory_properties_t,
+                memoryAllocationImportTypes
+            ),
+            16
+        );
         assert_eq!(size_of::<ze_device_memory_access_properties_t>(), 40);
         assert_eq!(size_of::<ze_device_image_properties_t>(), 56);
         assert_eq!(size_of::<ze_device_compute_properties_t>(), 88);
-        assert_eq!(offset_of!(ze_device_compute_properties_t, subGroupSizes), 52);
+        assert_eq!(
+            offset_of!(ze_device_compute_properties_t, subGroupSizes),
+            52
+        );
         assert_eq!(size_of::<ze_command_queue_group_properties_t>(), 40);
-        assert_eq!(offset_of!(ze_command_queue_group_properties_t, maxMemoryFillPatternSize), 24);
-        assert_eq!(offset_of!(ze_command_queue_group_properties_t, numQueues), 32);
+        assert_eq!(
+            offset_of!(
+                ze_command_queue_group_properties_t,
+                maxMemoryFillPatternSize
+            ),
+            24
+        );
+        assert_eq!(
+            offset_of!(ze_command_queue_group_properties_t, numQueues),
+            32
+        );
         assert_eq!(size_of::<ze_copy_region_t>(), 24);
         assert_eq!(size_of::<ze_pci_ext_properties_t>(), 48);
         assert_eq!(offset_of!(ze_pci_ext_properties_t, address), 16);
@@ -907,22 +938,49 @@ mod tests {
         assert_eq!(size_of::<ze_external_memory_export_fd_t>(), 24);
         assert_eq!(offset_of!(ze_external_memory_export_fd_t, fd), 20);
         assert_eq!(size_of::<ze_external_memmap_sysmem_ext_desc_t>(), 32);
-        assert_eq!(offset_of!(ze_external_memmap_sysmem_ext_desc_t, pSystemMemory), 16);
+        assert_eq!(
+            offset_of!(ze_external_memmap_sysmem_ext_desc_t, pSystemMemory),
+            16
+        );
         assert_eq!(offset_of!(ze_external_memmap_sysmem_ext_desc_t, size), 24);
         assert_eq!(size_of::<ze_mutable_command_id_exp_desc_t>(), 24);
         assert_eq!(size_of::<ze_mutable_commands_exp_desc_t>(), 24);
         assert_eq!(size_of::<ze_mutable_graph_argument_exp_desc_t>(), 40);
-        assert_eq!(offset_of!(ze_mutable_graph_argument_exp_desc_t, commandId), 16);
-        assert_eq!(offset_of!(ze_mutable_graph_argument_exp_desc_t, argIndex), 24);
-        assert_eq!(offset_of!(ze_mutable_graph_argument_exp_desc_t, pArgValue), 32);
+        assert_eq!(
+            offset_of!(ze_mutable_graph_argument_exp_desc_t, commandId),
+            16
+        );
+        assert_eq!(
+            offset_of!(ze_mutable_graph_argument_exp_desc_t, argIndex),
+            24
+        );
+        assert_eq!(
+            offset_of!(ze_mutable_graph_argument_exp_desc_t, pArgValue),
+            32
+        );
         assert_eq!(size_of::<ze_graph_argument_value_strides_t>(), 40);
-        assert_eq!(offset_of!(ze_graph_argument_value_strides_t, userStrides), 16);
+        assert_eq!(
+            offset_of!(ze_graph_argument_value_strides_t, userStrides),
+            16
+        );
         assert_eq!(size_of::<ze_mutable_command_list_exp_properties_t>(), 24);
-        assert_eq!(offset_of!(ze_mutable_command_list_exp_properties_t, mutableCommandFlags), 20);
+        assert_eq!(
+            offset_of!(
+                ze_mutable_command_list_exp_properties_t,
+                mutableCommandFlags
+            ),
+            20
+        );
         assert_eq!(size_of::<ze_runtime_requirements_graph_desc_t>(), 24);
-        assert_eq!(offset_of!(ze_runtime_requirements_graph_desc_t, requirementsSrc), 16);
+        assert_eq!(
+            offset_of!(ze_runtime_requirements_graph_desc_t, requirementsSrc),
+            16
+        );
         assert_eq!(size_of::<ze_validate_runtime_requirements_output_t>(), 24);
-        assert_eq!(offset_of!(ze_validate_runtime_requirements_output_t, result), 16);
+        assert_eq!(
+            offset_of!(ze_validate_runtime_requirements_output_t, result),
+            16
+        );
         assert_eq!(size_of::<ze_command_queue_desc_npu_ext_t>(), 24);
         assert_eq!(offset_of!(ze_command_queue_desc_npu_ext_t, turbo), 16);
         assert_eq!(size_of::<ze_command_queue_desc_npu_ext_2_t>(), 24);
@@ -930,8 +988,14 @@ mod tests {
         assert_eq!(size_of::<ze_context_properties_npu_ext_t>(), 24);
         assert_eq!(size_of::<ze_device_npu_properties_ext_t>(), 80);
         assert_eq!(offset_of!(ze_device_npu_properties_ext_t, tileCount), 16);
-        assert_eq!(offset_of!(ze_device_npu_properties_ext_t, compilerVersion), 72);
-        assert_eq!(offset_of!(ze_device_npu_properties_ext_t, maxOVOpsetVersionSupported), 76);
+        assert_eq!(
+            offset_of!(ze_device_npu_properties_ext_t, compilerVersion),
+            72
+        );
+        assert_eq!(
+            offset_of!(ze_device_npu_properties_ext_t, maxOVOpsetVersionSupported),
+            76
+        );
     }
 
     #[test]
@@ -974,11 +1038,17 @@ mod tests {
         assert_eq!(ZE_STRUCTURE_TYPE_EXTERNAL_MEMORY_EXPORT_FD, 26);
         assert_eq!(ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES_1_2, 0x2_0006);
         assert_eq!(ZE_STRUCTURE_TYPE_DEVICE_IP_VERSION_EXT, 0x1_000F);
-        assert_eq!(ZE_STRUCTURE_TYPE_DRIVER_DDI_HANDLES_EXT_PROPERTIES, 0x2_0017);
+        assert_eq!(
+            ZE_STRUCTURE_TYPE_DRIVER_DDI_HANDLES_EXT_PROPERTIES,
+            0x2_0017
+        );
         assert_eq!(ZE_STRUCTURE_TYPE_INIT_DRIVER_APP_VERSION_EXT_DESC, 0x2_004A);
         assert_eq!(ZE_STRUCTURE_TYPE_EXTERNAL_MEMMAP_SYSMEM_EXT_DESC, 0x2_0027);
         assert_eq!(ZE_STRUCTURE_TYPE_EVENT_COUNTER_BASED_DESC, 0x2_003A);
-        assert_eq!(ZE_STRUCTURE_TYPE_MUTABLE_COMMAND_LIST_EXP_PROPERTIES, 131_093);
+        assert_eq!(
+            ZE_STRUCTURE_TYPE_MUTABLE_COMMAND_LIST_EXP_PROPERTIES,
+            131_093
+        );
         assert_eq!(ZE_STRUCTURE_TYPE_MUTABLE_COMMAND_LIST_EXP_DESC, 131_094);
         assert_eq!(ZE_STRUCTURE_TYPE_MUTABLE_COMMAND_ID_EXP_DESC, 131_095);
         assert_eq!(ZE_STRUCTURE_TYPE_MUTABLE_COMMANDS_EXP_DESC, 131_096);
@@ -986,7 +1056,10 @@ mod tests {
         assert_eq!(ZE_STRUCTURE_TYPE_RUNTIME_REQUIREMENTS_GRAPH_DESC, 131_141);
         assert_eq!(ZE_STRUCTURE_TYPE_RUNTIME_REQUIREMENTS_OUTPUT, 131_142);
         assert_eq!(ZE_STRUCTURE_TYPE_GRAPH_ARGUMENT_STRIDES, 0xB);
-        assert_eq!(ZE_STRUCTURE_TYPE_MUTABLE_GRAPH_ARGUMENT_EXP_DESC_DEPRECATED, 0x7);
+        assert_eq!(
+            ZE_STRUCTURE_TYPE_MUTABLE_GRAPH_ARGUMENT_EXP_DESC_DEPRECATED,
+            0x7
+        );
         assert_eq!(ZE_DEVICE_TYPE_VPU, 5);
         assert_eq!(ZE_COMMAND_QUEUE_MODE_DEFAULT, 0);
         assert_eq!(ZE_COMMAND_QUEUE_MODE_SYNCHRONOUS, 1);
@@ -1021,7 +1094,10 @@ mod tests {
         assert_eq!(ZE_MAX_GRAPH_ARGUMENT_DIMENSIONS_SIZE, 5);
         assert_eq!(ZE_DEVICE_COMPILER_INFO_DRIVER_OPTIONS, 4);
         assert_eq!(ZE_VALIDATE_RUNTIME_REQUIREMENTS_RESULT_REQUIREMENTS_MET, 1);
-        assert_eq!(ZE_VALIDATE_RUNTIME_REQUIREMENTS_RESULT_REQUIREMENTS_NOT_MET, 3);
+        assert_eq!(
+            ZE_VALIDATE_RUNTIME_REQUIREMENTS_RESULT_REQUIREMENTS_NOT_MET,
+            3
+        );
         // ze_intel_npu_uuid.h
         assert_eq!(ZE_INTEL_NPU_DRIVER_UUID.id[0], 0x01);
         assert_eq!(ZE_INTEL_NPU_DRIVER_UUID.id[15], 0x89);
@@ -1035,10 +1111,16 @@ mod tests {
     #[test]
     fn extension_name_pins() {
         assert_eq!(ZE_GRAPH_EXT_NAME, "ZE_extension_graph");
-        assert_eq!(ZE_COMMAND_QUEUE_NPU_EXT_NAME, "ZE_extension_command_queue_npu");
+        assert_eq!(
+            ZE_COMMAND_QUEUE_NPU_EXT_NAME,
+            "ZE_extension_command_queue_npu"
+        );
         assert_eq!(ZE_CONTEXT_NPU_EXT_NAME, "ZE_extension_context_npu");
         assert_eq!(ZE_DRIVER_NPU_EXT_NAME, "ZE_extension_driver_npu");
-        assert_eq!(ZE_DEVICE_NPU_PROPERTIES_EXT_NAME, "ZE_extension_device_npu_properties");
+        assert_eq!(
+            ZE_DEVICE_NPU_PROPERTIES_EXT_NAME,
+            "ZE_extension_device_npu_properties"
+        );
         let _ = off::<u8>(0);
     }
 }

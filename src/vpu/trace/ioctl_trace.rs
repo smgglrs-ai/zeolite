@@ -207,7 +207,9 @@ fn struct_drm_ivpu_bo_wait_to_str(bo_wait: &DrmIvpuBoWait) -> String {
 
 /// vpu_driver_ioctl_trace.cpp:171-180
 /// struct_drm_ivpu_metric_streamer_start_to_str.
-fn struct_drm_ivpu_metric_streamer_start_to_str(metric_start: &DrmIvpuMetricStreamerStart) -> String {
+fn struct_drm_ivpu_metric_streamer_start_to_str(
+    metric_start: &DrmIvpuMetricStreamerStart,
+) -> String {
     format!(
         "(metric_group_mask: {:#x}, sampling_period_ns: {}, read_period_samples: {}, \
          sample_size: {:#x}, max_data_size: {:#x})",
@@ -221,7 +223,9 @@ fn struct_drm_ivpu_metric_streamer_start_to_str(metric_start: &DrmIvpuMetricStre
 
 /// vpu_driver_ioctl_trace.cpp:182-191
 /// struct_drm_ivpu_metric_streamer_get_data_to_str (hex, showbase).
-fn struct_drm_ivpu_metric_streamer_get_data_to_str(metric_data: &DrmIvpuMetricStreamerGetData) -> String {
+fn struct_drm_ivpu_metric_streamer_get_data_to_str(
+    metric_data: &DrmIvpuMetricStreamerGetData,
+) -> String {
     format!(
         "(metric_group_mask: {:#x}, buffer_ptr: {:#x}, buffer_size: {:#x}, data_size: {:#x})",
         metric_data.metric_group_mask,
@@ -360,19 +364,25 @@ pub fn driver_ioctl_trace(fd: c_int, request: c_uint, arg: *mut c_void) -> Strin
             IOCTL_IVPU_METRIC_STREAMER_START => {
                 oss.push_str(&format!(
                     "DRM_IOCTL_IVPU_METRIC_STREAMER_START, arg: {}",
-                    struct_drm_ivpu_metric_streamer_start_to_str(&*(arg as *const DrmIvpuMetricStreamerStart))
+                    struct_drm_ivpu_metric_streamer_start_to_str(
+                        &*(arg as *const DrmIvpuMetricStreamerStart)
+                    )
                 ));
             }
             IOCTL_IVPU_METRIC_STREAMER_STOP => {
                 oss.push_str(&format!(
                     "DRM_IOCTL_IVPU_METRIC_STREAMER_STOP, arg: {}",
-                    struct_drm_ivpu_metric_streamer_stop_to_str(&*(arg as *const DrmIvpuMetricStreamerStop))
+                    struct_drm_ivpu_metric_streamer_stop_to_str(
+                        &*(arg as *const DrmIvpuMetricStreamerStop)
+                    )
                 ));
             }
             IOCTL_IVPU_METRIC_STREAMER_GET_DATA => {
                 oss.push_str(&format!(
                     "DRM_IOCTL_IVPU_METRIC_STREAMER_GET_DATA, arg: {}",
-                    struct_drm_ivpu_metric_streamer_get_data_to_str(&*(arg as *const DrmIvpuMetricStreamerGetData))
+                    struct_drm_ivpu_metric_streamer_get_data_to_str(
+                        &*(arg as *const DrmIvpuMetricStreamerGetData)
+                    )
                 ));
             }
             IOCTL_IVPU_METRIC_STREAMER_GET_INFO => {
@@ -380,7 +390,9 @@ pub fn driver_ioctl_trace(fd: c_int, request: c_uint, arg: *mut c_void) -> Strin
                 // with the same struct type.
                 oss.push_str(&format!(
                     "DRM_IOCTL_IVPU_METRIC_STREAMER_GET_INFO, arg: {}",
-                    struct_drm_ivpu_metric_streamer_get_data_to_str(&*(arg as *const DrmIvpuMetricStreamerGetData))
+                    struct_drm_ivpu_metric_streamer_get_data_to_str(
+                        &*(arg as *const DrmIvpuMetricStreamerGetData)
+                    )
                 ));
             }
             IOCTL_IVPU_CMDQ_CREATE => {
@@ -404,15 +416,16 @@ pub fn driver_ioctl_trace(fd: c_int, request: c_uint, arg: *mut c_void) -> Strin
             IOCTL_IVPU_BO_CREATE_FROM_USERPTR => {
                 oss.push_str(&format!(
                     "DRM_IOCTL_IVPU_BO_CREATE_FROM_USERPTR, arg: {}",
-                    struct_drm_ivpu_bo_create_from_userptr_to_str(&*(arg as *const DrmIvpuBoCreateFromUserptr))
+                    struct_drm_ivpu_bo_create_from_userptr_to_str(
+                        &*(arg as *const DrmIvpuBoCreateFromUserptr)
+                    )
                 ));
             }
             // cpp:325-327 — hex+showbase request, then the raw arg pointer.
             _ => {
                 oss.push_str(&format!(
                     "Unknown ({:#x}), arg: {:#x}",
-                    request,
-                    arg as usize
+                    request, arg as usize
                 ));
             }
         }
@@ -433,7 +446,10 @@ mod tests {
             handle: 3,
             vpu_addr: 0x1000_0000,
         });
-        assert_eq!(s, "(size: 0x1000, flags: 0x2, handle: 0x3, vpu_addr: 0x10000000)");
+        assert_eq!(
+            s,
+            "(size: 0x1000, flags: 0x2, handle: 0x3, vpu_addr: 0x10000000)"
+        );
     }
 
     // vpu_driver_ioctl_trace.cpp:118-126 — handle decimal, rest hex.
@@ -462,7 +478,10 @@ mod tests {
             job_status: 0,
             pad: 0,
         });
-        assert_eq!(s, "(handle: 9, flags: 0, timeout_ns: 1000000000, job_status: 0)");
+        assert_eq!(
+            s,
+            "(handle: 9, flags: 0, timeout_ns: 1000000000, job_status: 0)"
+        );
     }
 
     // vpu_driver_ioctl_trace.cpp:85-96 — CAPABILITIES gets the named
@@ -483,7 +502,10 @@ mod tests {
             index: 0,
             value: 42,
         });
-        assert_eq!(s, "(param: DRM_IVPU_PARAM_CONTEXT_ID (7), index: 0, value: 42)");
+        assert_eq!(
+            s,
+            "(param: DRM_IVPU_PARAM_CONTEXT_ID (7), index: 0, value: 42)"
+        );
     }
 
     // vpu_driver_ioctl_trace.cpp:140-150 — submit with the priority name.
@@ -507,7 +529,10 @@ mod tests {
     // vpu_driver_ioctl_trace.cpp:36-40 / :15-27.
     #[test]
     fn gem_close_and_version_format() {
-        assert_eq!(struct_drm_gem_close_to_str(&DrmGemClose { handle: 5, pad: 0 }), "(handle: 5)");
+        assert_eq!(
+            struct_drm_gem_close_to_str(&DrmGemClose { handle: 5, pad: 0 }),
+            "(handle: 5)"
+        );
 
         let name = b"intel_npu\0";
         let mut v = DrmVersion {
@@ -535,15 +560,28 @@ mod tests {
     // IVPU) plus the unknown-request fallback.
     #[test]
     fn dispatch_shapes() {
-        let bo_create = DrmIvpuBoCreate { size: 64, flags: 0, handle: 1, vpu_addr: 0x1000 };
-        let s = driver_ioctl_trace(5, IOCTL_IVPU_BO_CREATE as c_uint, &bo_create as *const _ as *mut c_void);
+        let bo_create = DrmIvpuBoCreate {
+            size: 64,
+            flags: 0,
+            handle: 1,
+            vpu_addr: 0x1000,
+        };
+        let s = driver_ioctl_trace(
+            5,
+            IOCTL_IVPU_BO_CREATE as c_uint,
+            &bo_create as *const _ as *mut c_void,
+        );
         assert_eq!(
             s,
             "fd: 5, request: DRM_IOCTL_IVPU_BO_CREATE, arg: (size: 0x40, flags: 0x0, handle: 0x1, vpu_addr: 0x1000)"
         );
 
         let gem = DrmGemClose { handle: 8, pad: 0 };
-        let s = driver_ioctl_trace(5, IOCTL_DRM_GEM_CLOSE as c_uint, &gem as *const _ as *mut c_void);
+        let s = driver_ioctl_trace(
+            5,
+            IOCTL_DRM_GEM_CLOSE as c_uint,
+            &gem as *const _ as *mut c_void,
+        );
         assert_eq!(s, "fd: 5, request: DRM_IOCTL_GEM_CLOSE, arg:(handle: 8)");
 
         let s = driver_ioctl_trace(5, 0xdead_beef, std::ptr::null_mut());
@@ -553,11 +591,20 @@ mod tests {
     // vpu_driver_ioctl_trace.cpp:214-238 / :128-138.
     #[test]
     fn request_and_priority_names() {
-        assert_eq!(driver_ioctl_request_str(IOCTL_IVPU_SUBMIT as c_uint), "DRM_IOCTL_IVPU_SUBMIT");
+        assert_eq!(
+            driver_ioctl_request_str(IOCTL_IVPU_SUBMIT as c_uint),
+            "DRM_IOCTL_IVPU_SUBMIT"
+        );
         assert_eq!(driver_ioctl_request_str(0x1234_5678), "IOCTL_UNKNOWN");
-        assert_eq!(struct_drm_ivpu_job_priority_to_str(4), "DRM_IVPU_JOB_PRIORITY_REALTIME");
+        assert_eq!(
+            struct_drm_ivpu_job_priority_to_str(4),
+            "DRM_IVPU_JOB_PRIORITY_REALTIME"
+        );
         assert_eq!(struct_drm_ivpu_job_priority_to_str(99), "Unknown");
-        assert_eq!(struct_param_name(DRM_IVPU_PARAM_TILE_CONFIG), "DRM_IVPU_PARAM_TILE_CONFIG");
+        assert_eq!(
+            struct_param_name(DRM_IVPU_PARAM_TILE_CONFIG),
+            "DRM_IVPU_PARAM_TILE_CONFIG"
+        );
         assert_eq!(struct_param_name(999), "Unknown");
     }
 

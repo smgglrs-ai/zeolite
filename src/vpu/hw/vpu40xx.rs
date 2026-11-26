@@ -8,7 +8,12 @@ use crate::vpu::command::copy_command::{print_copy_descriptor40xx, VpuCopyComman
 use crate::vpu::hw_info::*;
 
 /// vpu_hw_40xx.cpp:22-27 getCopyCommandDescriptor40xx.
-fn get_copy_command_descriptor40xx(src_addr: u64, dst_addr: u64, size: usize, desc: &mut VpuDescriptor) -> bool {
+fn get_copy_command_descriptor40xx(
+    src_addr: u64,
+    dst_addr: u64,
+    size: usize,
+    desc: &mut VpuDescriptor,
+) -> bool {
     VpuCopyCommand::fill_descriptor::<VpuCmdCopyDescriptor40xx>(src_addr, dst_addr, size, desc)
 }
 

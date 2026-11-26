@@ -179,7 +179,11 @@ impl CommandQueue {
             // context.hpp:118-121 appendObject
             p_context.append_object(*ph_command_queue, destroy_command_queue);
             Box::leak(cmd_queue);
-            log_m!(LOGM_CMDQUEUE, "CommandQueue created - {:p}", *ph_command_queue);
+            log_m!(
+                LOGM_CMDQUEUE,
+                "CommandQueue created - {:p}",
+                *ph_command_queue
+            );
         }
         ZE_RESULT_SUCCESS
     }
@@ -187,7 +191,11 @@ impl CommandQueue {
     /// cmdqueue.cpp:165-169 destroy.
     pub fn destroy(&self) -> ze_result_t {
         unsafe { (*self.p_context).remove_object(self as *const CommandQueue as *mut c_void) };
-        log_m!(LOGM_CMDQUEUE, "CommandQueue destroyed - {:p}", self as *const CommandQueue);
+        log_m!(
+            LOGM_CMDQUEUE,
+            "CommandQueue destroyed - {:p}",
+            self as *const CommandQueue
+        );
         ZE_RESULT_SUCCESS
     }
 
@@ -247,7 +255,12 @@ impl CommandQueue {
             log_e!("Invalid priority value: {}", new_priority);
             return ZE_RESULT_ERROR_INVALID_ENUMERATION;
         }
-        if !self.vpu_queue.lock().unwrap().set_priority(to_vpu_device_priority(new_priority)) {
+        if !self
+            .vpu_queue
+            .lock()
+            .unwrap()
+            .set_priority(to_vpu_device_priority(new_priority))
+        {
             return ZE_RESULT_ERROR_UNSUPPORTED_FEATURE;
         }
         self.priority = new_priority;
@@ -275,7 +288,10 @@ impl CommandQueue {
             }
         }
 
-        let fence = Box::new(Fence::new(self as *const CommandQueue as *mut CommandQueue, unsafe { &*desc }));
+        let fence = Box::new(Fence::new(
+            self as *const CommandQueue as *mut CommandQueue,
+            unsafe { &*desc },
+        ));
         let handle = to_handle(fence.as_ref());
         unsafe { *ph_fence = handle };
 
@@ -316,14 +332,20 @@ impl CommandQueue {
                 return ZE_RESULT_ERROR_INVALID_NULL_POINTER;
             }
             if !unsafe { (*cmd_list).is_cmd_list_closed() } {
-                log_e!("Commands are not closed in phCommandList[{}]: {:p}", i, cmd_list);
+                log_e!(
+                    "Commands are not closed in phCommandList[{}]: {:p}",
+                    i,
+                    cmd_list
+                );
                 return ZE_RESULT_ERROR_UNINITIALIZED;
             }
         }
 
         // cmdqueue.cpp:290-301 — acquire (and pin for this submission) the
         // preemption buffer.
-        let mut submission_preemption_buffer: Option<Arc<crate::vpu::buffer_object::VpuBufferObject>> = None;
+        let mut submission_preemption_buffer: Option<
+            Arc<crate::vpu::buffer_object::VpuBufferObject>,
+        > = None;
         let p_ctx = unsafe { &*self.p_context };
         if p_ctx.get_device_context().is_preemption_buffer_supported() {
             let mut preemption = self.preemption_mutex.lock().unwrap();
@@ -336,12 +358,16 @@ impl CommandQueue {
         let mut jobs: Vec<Arc<Mutex<VpuJob>>> = Vec::with_capacity(n_command_lists as usize);
 
         for i in 0..n_command_lists as usize {
-            let cmd_list =
-                unsafe { &*(*ph_command_lists.add(i) as *mut CommandList) };
+            let cmd_list = unsafe { &*(*ph_command_lists.add(i) as *mut CommandList) };
 
             // cmdqueue.cpp:313-316 — skip empty lists.
             if cmd_list.get_num_commands() == 0 {
-                log_m!(LOGM_CMDQUEUE, "Skipping submission of empty phCommandList[{}]: {:p}", i, cmd_list);
+                log_m!(
+                    LOGM_CMDQUEUE,
+                    "Skipping submission of empty phCommandList[{}]: {:p}",
+                    i,
+                    cmd_list
+                );
                 continue;
             }
 
@@ -358,7 +384,11 @@ impl CommandQueue {
                 }
                 // cmdqueue.cpp:333-338
                 if !self.vpu_queue.lock().unwrap().submit(&mut *job_guard) {
-                    log_e!("Failed to submit VPUJob({:p}) from phCommandList[{}]", &*job_guard, i);
+                    log_e!(
+                        "Failed to submit VPUJob({:p}) from phCommandList[{}]",
+                        &*job_guard,
+                        i
+                    );
                     if std::io::Error::last_os_error().raw_os_error() == Some(-libc::EBADFD) {
                         return ZE_RESULT_ERROR_DEVICE_LOST;
                     }
@@ -375,7 +405,11 @@ impl CommandQueue {
             // cmdqueue.cpp:346-354
             let mut state = self.state.lock().unwrap();
             if !state.fences.contains_key(&(h_fence as usize)) {
-                log_e!("Fence {:p} is not from this command queue {:p}", h_fence, self);
+                log_e!(
+                    "Fence {:p} is not from this command queue {:p}",
+                    h_fence,
+                    self
+                );
                 return ZE_RESULT_ERROR_INVALID_SYNCHRONIZATION_OBJECT;
             }
             let fence = state.fences.get_mut(&(h_fence as usize)).unwrap();
@@ -450,7 +484,10 @@ impl CommandQueue {
     }
 
     /// cmdqueue.cpp:412-426 setWorkloadType (ZE_extension_command_queue_npu).
-    pub fn set_workload_type(&mut self, workload_type: ze_command_queue_workload_type_t) -> ze_result_t {
+    pub fn set_workload_type(
+        &mut self,
+        workload_type: ze_command_queue_workload_type_t,
+    ) -> ze_result_t {
         match workload_type {
             ZE_WORKLOAD_TYPE_DEFAULT => {
                 if !self.vpu_queue.lock().unwrap().to_default_priority() {
@@ -474,7 +511,11 @@ impl Drop for CommandQueue {
     fn drop(&mut self) {
         let _ = self.synchronize(0);
         *self.preemption_mutex.lock().unwrap() = None;
-        unsafe { (*self.p_context).get_device_context().preemption_cache_prune() };
+        unsafe {
+            (*self.p_context)
+                .get_device_context()
+                .preemption_cache_prune()
+        };
         log_m!(LOGM_CMDQUEUE, "CommandQueue destroyed - {:p}", self);
     }
 }
@@ -498,7 +539,9 @@ pub unsafe extern "C" fn ze_command_queue_create(
     CommandQueue::create(h_context, h_device, desc, ph_command_queue)
 }
 
-pub unsafe extern "C" fn ze_command_queue_destroy(h_command_queue: ze_command_queue_handle_t) -> ze_result_t {
+pub unsafe extern "C" fn ze_command_queue_destroy(
+    h_command_queue: ze_command_queue_handle_t,
+) -> ze_result_t {
     if h_command_queue.is_null() {
         return ZE_RESULT_ERROR_INVALID_NULL_HANDLE;
     }
@@ -625,14 +668,32 @@ mod tests {
     /// The L0 → VPU priority mapping (cmdqueue.cpp:34-47).
     #[test]
     fn priority_mapping() {
-        assert_eq!(to_vpu_device_priority(ZE_COMMAND_QUEUE_PRIORITY_PRIORITY_LOW), Priority::Idle);
-        assert_eq!(to_vpu_device_priority(ZE_COMMAND_QUEUE_PRIORITY_PRIORITY_HIGH), Priority::Realtime);
-        assert_eq!(to_vpu_device_priority(ZE_COMMAND_QUEUE_PRIORITY_NORMAL), Priority::Normal);
+        assert_eq!(
+            to_vpu_device_priority(ZE_COMMAND_QUEUE_PRIORITY_PRIORITY_LOW),
+            Priority::Idle
+        );
+        assert_eq!(
+            to_vpu_device_priority(ZE_COMMAND_QUEUE_PRIORITY_PRIORITY_HIGH),
+            Priority::Realtime
+        );
+        assert_eq!(
+            to_vpu_device_priority(ZE_COMMAND_QUEUE_PRIORITY_NORMAL),
+            Priority::Normal
+        );
         // FORCE_UINT32 / garbage → NORMAL (cmdqueue.cpp:43-45)
         assert_eq!(to_vpu_device_priority(0x7fff_ffff), Priority::Normal);
         // uapi pins: DRM_IVPU_JOB_PRIORITY_*
-        assert_eq!(Priority::Idle.as_u32(), crate::uapi::DRM_IVPU_JOB_PRIORITY_IDLE);
-        assert_eq!(Priority::Normal.as_u32(), crate::uapi::DRM_IVPU_JOB_PRIORITY_NORMAL);
-        assert_eq!(Priority::Realtime.as_u32(), crate::uapi::DRM_IVPU_JOB_PRIORITY_REALTIME);
+        assert_eq!(
+            Priority::Idle.as_u32(),
+            crate::uapi::DRM_IVPU_JOB_PRIORITY_IDLE
+        );
+        assert_eq!(
+            Priority::Normal.as_u32(),
+            crate::uapi::DRM_IVPU_JOB_PRIORITY_NORMAL
+        );
+        assert_eq!(
+            Priority::Realtime.as_u32(),
+            crate::uapi::DRM_IVPU_JOB_PRIORITY_REALTIME
+        );
     }
 }

@@ -43,7 +43,11 @@ impl Context {
         match location {
             Location::ExternalHost | Location::ExternalDevice | Location::ExternalShared => {
                 // memory.cpp:33-34
-                if !self.get_device_context().get_device_capabilities().prime_buffers_capability {
+                if !self
+                    .get_device_context()
+                    .get_device_capabilities()
+                    .prime_buffers_capability
+                {
                     return ZE_RESULT_ERROR_UNSUPPORTED_FEATURE;
                 }
             }
@@ -86,7 +90,11 @@ impl Context {
         if ret != ZE_RESULT_SUCCESS {
             return ret;
         }
-        unsafe { *ptr = self.get_device_context().create_mem_alloc(size, ty, location) };
+        unsafe {
+            *ptr = self
+                .get_device_context()
+                .create_mem_alloc(size, ty, location)
+        };
         if unsafe { *ptr }.is_null() {
             log_e!("Failed to allocate device memory");
             return ZE_RESULT_ERROR_OUT_OF_DEVICE_MEMORY;
@@ -96,7 +104,11 @@ impl Context {
 
     /// source/memory.cpp:80-91 importMemory (prime fd).
     pub fn import_memory(&self, location: Location, fd: i32, ptr: *mut *mut c_void) -> ze_result_t {
-        if !self.get_device_context().get_device_capabilities().prime_buffers_capability {
+        if !self
+            .get_device_context()
+            .get_device_capabilities()
+            .prime_buffers_capability
+        {
             return ZE_RESULT_ERROR_UNSUPPORTED_FEATURE;
         }
         let bo = match self.get_device_context().import_buffer_object(location, fd) {
@@ -126,12 +138,20 @@ impl Context {
             log_e!("Invalid size value");
             return ZE_RESULT_ERROR_UNSUPPORTED_SIZE;
         }
-        if !self.get_device_context().get_device_capabilities().user_ptr_capability {
+        if !self
+            .get_device_context()
+            .get_device_capabilities()
+            .user_ptr_capability
+        {
             log_e!("Standard allocation import is not supported");
             return ZE_RESULT_ERROR_UNSUPPORTED_FEATURE;
         }
 
-        if self.get_device_context().find_buffer_object(user_ptr).is_some() {
+        if self
+            .get_device_context()
+            .find_buffer_object(user_ptr)
+            .is_some()
+        {
             log_e!("Pointer {:p} has already been imported", user_ptr);
             return ZE_RESULT_ERROR_INVALID_ARGUMENT;
         }
@@ -180,7 +200,11 @@ impl Context {
         let bo = match self.get_device_context().find_buffer_object(ptr) {
             Some(bo) => bo,
             None => {
-                log_m!(LOGM_CONTEXT, "Pointer {:p} has not been allocated by Context", ptr);
+                log_m!(
+                    LOGM_CONTEXT,
+                    "Pointer {:p} has not been allocated by Context",
+                    ptr
+                );
                 return ZE_RESULT_ERROR_NOT_AVAILABLE;
             }
         };
@@ -216,7 +240,9 @@ impl Context {
 
             // memory.cpp:177-188 — external-memory export fd in pNext.
             if !p.pNext.is_null()
-                && ((p.pNext as usize) & (std::mem::align_of::<ze_external_memory_export_fd_t>() - 1)) == 0
+                && ((p.pNext as usize)
+                    & (std::mem::align_of::<ze_external_memory_export_fd_t>() - 1))
+                    == 0
             {
                 let ext = &mut *(p.pNext as *mut ze_external_memory_export_fd_t);
                 if ext.stype == ZE_STRUCTURE_TYPE_EXTERNAL_MEMORY_EXPORT_FD
@@ -246,7 +272,11 @@ impl Context {
         let bo = match self.get_device_context().find_buffer_object(ptr) {
             Some(bo) => bo,
             None => {
-                log_m!(LOGM_CONTEXT, "Pointer {:p} has not been allocated by Context", ptr);
+                log_m!(
+                    LOGM_CONTEXT,
+                    "Pointer {:p} has not been allocated by Context",
+                    ptr
+                );
                 return ZE_RESULT_ERROR_ADDRESS_NOT_FOUND;
             }
         };
@@ -449,7 +479,10 @@ pub unsafe extern "C" fn ze_mem_alloc_host(
 }
 
 /// api/ze_memory.cpp:285-298 zeMemFree.
-pub unsafe extern "C" fn ze_mem_free(h_context: ze_context_handle_t, ptr: *mut c_void) -> ze_result_t {
+pub unsafe extern "C" fn ze_mem_free(
+    h_context: ze_context_handle_t,
+    ptr: *mut c_void,
+) -> ze_result_t {
     if h_context.is_null() {
         return ZE_RESULT_ERROR_INVALID_NULL_HANDLE;
     }
@@ -741,16 +774,35 @@ mod tests {
     /// The flagToBufferObjectType truth table (ze_memory.cpp:31-41).
     #[test]
     fn flag_to_buffer_object_type_table() {
-        assert_eq!(flag_to_buffer_object_type(ZE_HOST_MEM_ALLOC_FLAG_BIAS_CACHED).bits(), BoType::CACHED_DMA.bits());
-        assert_eq!(flag_to_buffer_object_type(ZE_HOST_MEM_ALLOC_FLAG_BIAS_UNCACHED).bits(), BoType::UNCACHED_DMA.bits());
-        assert_eq!(flag_to_buffer_object_type(ZE_HOST_MEM_ALLOC_FLAG_BIAS_WRITE_COMBINED).bits(), BoType::WRITE_COMBINE_DMA.bits());
+        assert_eq!(
+            flag_to_buffer_object_type(ZE_HOST_MEM_ALLOC_FLAG_BIAS_CACHED).bits(),
+            BoType::CACHED_DMA.bits()
+        );
+        assert_eq!(
+            flag_to_buffer_object_type(ZE_HOST_MEM_ALLOC_FLAG_BIAS_UNCACHED).bits(),
+            BoType::UNCACHED_DMA.bits()
+        );
+        assert_eq!(
+            flag_to_buffer_object_type(ZE_HOST_MEM_ALLOC_FLAG_BIAS_WRITE_COMBINED).bits(),
+            BoType::WRITE_COMBINE_DMA.bits()
+        );
         // The fallthrough default (ze_memory.cpp:40)
-        assert_eq!(flag_to_buffer_object_type(0).bits(), BoType::CACHED_DMA.bits());
-        assert_eq!(flag_to_buffer_object_type(0xffff_ffff).bits(), BoType::CACHED_DMA.bits());
+        assert_eq!(
+            flag_to_buffer_object_type(0).bits(),
+            BoType::CACHED_DMA.bits()
+        );
+        assert_eq!(
+            flag_to_buffer_object_type(0xffff_ffff).bits(),
+            BoType::CACHED_DMA.bits()
+        );
         // ze_memory.cpp:25-29 mutual exclusion
         assert!(is_valid_host_mem_alloc_flags(0));
-        assert!(is_valid_host_mem_alloc_flags(ZE_HOST_MEM_ALLOC_FLAG_MEM_READ_ONLY));
-        assert!(is_valid_host_mem_alloc_flags(ZE_HOST_MEM_ALLOC_FLAG_BIAS_WRITE_COMBINED));
+        assert!(is_valid_host_mem_alloc_flags(
+            ZE_HOST_MEM_ALLOC_FLAG_MEM_READ_ONLY
+        ));
+        assert!(is_valid_host_mem_alloc_flags(
+            ZE_HOST_MEM_ALLOC_FLAG_BIAS_WRITE_COMBINED
+        ));
         assert!(!is_valid_host_mem_alloc_flags(
             ZE_HOST_MEM_ALLOC_FLAG_MEM_READ_ONLY | ZE_HOST_MEM_ALLOC_FLAG_BIAS_WRITE_COMBINED
         ));
