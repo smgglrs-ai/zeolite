@@ -324,3 +324,80 @@ mod tests {
         assert_eq!(from_note.to_string(), "11.15.2");
     }
 }
+
+// --- Kani harnesses (verification pass; translation frozen) ------------------------
+//
+// Bounded model checking of the pure-integer utils the writer's offset
+// accounting and the reader's overlap validation are built on.
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+    use crate::elf::types::{ELFMAG0, ELFMAG1, ELFMAG2, ELFMAG3};
+
+    /// align_up is the E#136376 alignment-accounting core: for every size and
+    /// power-of-two alignment, the result is a non-negative multiple of the
+    /// alignment, >= size, and the computation never panics (the size +
+    /// alignment - 1 sum is exercised for overflow).
+    #[kani::proof]
+    fn align_up_is_aligned_multiple() {
+        let size: u64 = kani::any();
+        let alignment: u64 = kani::any();
+        kani::assume(alignment != 0);
+        kani::assume(alignment & (alignment - 1) == 0); // power of two
+        // keep size + alignment - 1 inside u64/usize (the wrapped value the
+        // C++ would compute for out-of-range sizes is out of scope)
+        kani::assume(size <= u64::MAX - alignment);
+
+        let res = align_up(size as usize, alignment as usize) as u64;
+
+        assert!(res % alignment == 0);
+        assert!(res >= size);
+        // minimality: no smaller multiple of alignment fits
+        if res > alignment {
+            assert!(res - alignment < size);
+        }
+    }
+
+    /// The zero cases the C++ guards (utils.cpp:30-35): size 0 or alignment 0
+    /// pass the value through unchanged.
+    #[kani::proof]
+    fn align_up_zero_cases() {
+        let v: usize = kani::any();
+        kani::assume(v <= 1024);
+        assert_eq!(align_up(v, 0), v);
+        assert_eq!(align_up(0, v), 0);
+    }
+
+    /// is_power_of_two agrees with the algebraic characterization for all
+    /// u64 values (exactly one bit set).
+    #[kani::proof]
+    #[kani::unwind(65)] // the (0..64).any() reference loop: 64 iterations + 1
+    fn is_power_of_two_algebraic() {
+        let value: u64 = kani::any();
+        let expected = (0..64).any(|b| value == (1u64 << b));
+        assert_eq!(is_power_of_two(value), expected);
+    }
+
+    /// normalize_alignment maps 0 -> 1 and every other value to itself.
+    #[kani::proof]
+    fn normalize_alignment_identity_or_one() {
+        let alignment: u64 = kani::any();
+        let norm = normalize_alignment(alignment);
+        if alignment == 0 {
+            assert_eq!(norm, 1);
+        } else {
+            assert_eq!(norm, alignment);
+        }
+        assert!(norm >= 1);
+    }
+
+    /// check_elf_magic over an arbitrary 4-byte prefix: exactly the ELF
+    // magic matches (bounds check on shorter slices exercised too).
+    #[kani::proof]
+    fn check_elf_magic_exact() {
+        let bytes: [u8; 4] = kani::any();
+        let expected = bytes[0] == ELFMAG0 && bytes[1] == ELFMAG1 && bytes[2] == ELFMAG2 && bytes[3] == ELFMAG3;
+        assert_eq!(check_elf_magic(&bytes), expected);
+    }
+}

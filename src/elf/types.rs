@@ -692,3 +692,46 @@ mod tests {
         assert_eq!(elf64_r_type(elf64_r_info(0x1234_5678, 1011)), 1011);
     }
 }
+
+// --- Kani harnesses (verification pass; translation frozen) ------------------------
+//
+// r_info/st_info packing is the arithmetic every relocation flows through
+// (the writer's finalize and the loader's relocation dispatch).
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    /// elf64_r_info . elf64_r_sym/elf64_r_type is an exact roundtrip for ALL
+    /// u32 symbol indexes and relocation types (the fields are disjoint bit
+    /// ranges of the u64).
+    #[kani::proof]
+    fn r_info_roundtrip_all_inputs() {
+        let sym: u32 = kani::any();
+        let ty: u32 = kani::any();
+        let info = elf64_r_info(sym, ty);
+        assert_eq!(elf64_r_sym(info), sym);
+        assert_eq!(elf64_r_type(info), ty);
+    }
+
+    /// elf64_st_info . elf64_st_bind/elf64_st_type roundtrips whenever the
+    /// inputs are in the 4-bit encodable range (the ELF ABI domain).
+    #[kani::proof]
+    fn st_info_roundtrip_4bit() {
+        let bind: u64 = kani::any();
+        let ty: u64 = kani::any();
+        kani::assume(bind <= 0xf);
+        kani::assume(ty <= 0xf);
+        let info = elf64_st_info(bind, ty);
+        assert_eq!(elf64_st_bind(info), bind);
+        assert_eq!(elf64_st_type(info), ty);
+    }
+
+    /// st_visibility masks to the 2 defined bits for every input byte.
+    #[kani::proof]
+    fn st_visibility_always_2bit() {
+        let v: u8 = kani::any();
+        let vis = elf64_st_visibility(v);
+        assert!(vis <= 0x3);
+    }
+}
