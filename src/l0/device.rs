@@ -1,6 +1,6 @@
 //! level_zero_driver/source/device.{cpp,hpp} + api/ze_device.cpp —
-//! L0::Device (1:1; the zet/zes metric surface and the graph-derived
-//! entries are Stage 7b, marked below).
+//! L0::Device (1:1; the zet/zes metric surface lives in l0/metric.rs and
+//! the zes properties in l0/zes.rs).
 
 use std::ffi::c_void;
 
@@ -17,6 +17,22 @@ use crate::vpu::command::job::VpuJob;
 use crate::vpu::device::VpuDevice;
 use crate::vpu::hw_info::INTEL_PCI_VENDOR_ID;
 use crate::vpu::log::LOGM_DEVICE;
+
+/// The C++ vpu_drv_version_str (a build-time version string; the 7a
+/// translation pins the 1.39.1 driver version, driver.rs:17-21).
+pub const VPU_DRV_VERSION_STR: &str = "1.39.1";
+
+/// strncat(dst, src, ZES_STRING_PROPERTY_SIZE - 1) on the fixed-size zes
+/// char fields (device.cpp:222-241): append then force null-termination.
+fn strncat<const N: usize>(dst: &mut [std::ffi::c_char; N], src: &str) {
+    let len = dst.iter().position(|&c| c == 0).unwrap_or(N);
+    let bytes = src.as_bytes();
+    let n = bytes.len().min(N - 1 - len);
+    for (d, s) in dst[len..len + n].iter_mut().zip(bytes[..n].iter()) {
+        *d = *s as std::ffi::c_char;
+    }
+    dst[len + n] = 0;
+}
 
 /// device.hpp:110-128 jobStatusToResult.
 pub fn job_status_to_result(jobs: &[std::sync::Arc<std::sync::Mutex<VpuJob>>]) -> ze_result_t {
@@ -37,22 +53,60 @@ pub fn job_status_to_result(jobs: &[std::sync::Arc<std::sync::Mutex<VpuJob>>]) -
 pub struct Device {
     driver_handle: *mut c_void, // *mut DriverHandle
     vpu_device: Box<VpuDevice>,
-    // device.cpp:56 metricContext (std::make_shared<MetricContext>) and
-    // metricGroups/metricsLoaded — the metric streamer surface
-    // (source/metric*.cpp, zet_*) is Stage 7b.
+    // device.cpp:56 metricContext + metricGroups/metricsLoaded — the metric
+    // streamer surface (source/metric*.cpp) is translated in l0/metric.rs;
+    // the state lives here (OnceLock: Device is created before the driver
+    // env variables are read in some paths).
+    metrics_state: std::sync::OnceLock<crate::l0::metric::DeviceMetricsState>,
+    metric_context: std::sync::OnceLock<std::sync::Arc<crate::l0::metric::MetricContext>>,
 }
 
 impl Device {
     /// device.cpp:53-64 Device(DriverHandle*, unique_ptr<VPUDevice>).
     pub fn new(vpu_device: VpuDevice) -> Device {
         // device.cpp:57-63: with ZET_ENABLE_METRICS + metric-streamer
-        // capability the C++ loads the metric groups here; metrics are
-        // Stage 7b (Driver::getEnvVariables().metrics is parsed already,
+        // capability the C++ loads the metric groups here
+        // (Driver::getEnvVariables().metrics is parsed in
         // driver.rs initialize_env_variables).
-        Device {
+        let device = Device {
             driver_handle: std::ptr::null_mut(), // set by DriverHandle::new
             vpu_device: Box::new(vpu_device),
+            metrics_state: std::sync::OnceLock::new(),
+            metric_context: std::sync::OnceLock::new(),
+        };
+        let state = device.metrics_state.get_or_init(Default::default);
+        let _ = state;
+        let context = device
+            .metric_context
+            .get_or_init(|| std::sync::Arc::new(crate::l0::metric::MetricContext::new(std::ptr::null_mut())));
+        let _ = context;
+        // device.cpp:57-63 — `Driver::getInstance()->getEnvVariables().metrics`
+        // is the same ZET_ENABLE_METRICS parse driver.cpp:44 performs; read
+        // the variable directly here because the Driver mutex is held by
+        // the zeInit call chain this constructor runs in.
+        let metrics_env = match std::env::var("ZET_ENABLE_METRICS") {
+            Ok(v) => !(v.is_empty() || v.starts_with('0')),
+            Err(_) => false,
+        };
+        if metrics_env && device.vpu_device.get_cap_metric_streamer() {
+            device.load_metric_groups_info();
         }
+        device
+    }
+
+    /// The metric members (device.hpp:115-119), shared with l0/metric.rs.
+    pub fn metrics_state(&self) -> Option<&crate::l0::metric::DeviceMetricsState> {
+        self.metrics_state.get()
+    }
+
+    /// device.hpp:121-122 getMetricContext.
+    pub fn metric_context(&self) -> Option<&std::sync::Arc<crate::l0::metric::MetricContext>> {
+        // The raw device pointer inside the context is fixed up once the
+        // Device has a stable address (DriverHandle::new boxes it).
+        if let Some(ctx) = self.metric_context.get() {
+            ctx.set_device(self as *const Device as *mut Device);
+        }
+        self.metric_context.get()
     }
 
     pub fn set_driver_handle(&mut self, h: *mut c_void) {
@@ -120,12 +174,30 @@ impl Device {
                 npu_props.timestampFreqHz = hw_info.timer_resolution;
                 npu_props.nnSramSizeBytes = 0; // device.cpp:122 — not tracked
 
-                // device.cpp:124-133 Compiler::getCompilerProperties —
-                // the vcl compiler surface (source/ext/compiler.cpp) is
-                // Stage 7b; take the C++ failure branch (LOG_W + zeros).
-                crate::log_w!("Failed to get compiler properties!");
-                npu_props.compilerVersion = 0;
-                npu_props.maxOVOpsetVersionSupported = 0;
+                // device.cpp:124-133 Compiler::getCompilerProperties (the
+                // vcl compiler surface, source/ext/compiler.cpp —
+                // l0/compiler.rs).
+                let hw_info_ref = crate::l0::compiler::CompilerHwInfo {
+                    device_id: hw_info.device_id,
+                    device_revision: hw_info.device_revision,
+                    tile_config: hw_info.tile_config,
+                };
+                let mut vcl_prop = crate::l0::compiler::vcl_compiler_properties_t {
+                    id: std::ptr::null(),
+                    version: Default::default(),
+                    supported_opsets: 0,
+                };
+                if crate::l0::compiler::get_compiler_properties(&hw_info_ref, &mut vcl_prop)
+                    == ZE_RESULT_SUCCESS
+                {
+                    npu_props.compilerVersion =
+                        ((vcl_prop.version.major as u32) << 16) | vcl_prop.version.minor as u32;
+                    npu_props.maxOVOpsetVersionSupported = vcl_prop.supported_opsets;
+                } else {
+                    crate::log_w!("Failed to get compiler properties!");
+                    npu_props.compilerVersion = 0;
+                    npu_props.maxOVOpsetVersionSupported = 0;
+                }
                 Some(npu_props.pNext)
             }
             _ => {
@@ -549,16 +621,47 @@ impl Device {
     }
 
     /// device.cpp:768-798 getRuntimeRequirements — resolves through the
-    /// Graph's compatibility string; the graph object is Stage 7b.
+    /// Graph's compatibility string.
     pub fn get_runtime_requirements(
         &self,
-        _p_obj_desc: *const c_void,
-        _p_size: *mut usize,
-        _p_requirements: *mut u8,
+        p_obj_desc: *const c_void,
+        p_size: *mut usize,
+        p_requirements: *mut u8,
     ) -> ze_result_t {
-        // device.cpp:786 Graph::fromHandle(hGraph)->getCompatibilityString()
-        log_e!("getRuntimeRequirements: graph extension not yet translated (Stage 7b)");
-        ZE_RESULT_ERROR_UNSUPPORTED_FEATURE
+        unsafe {
+            if p_obj_desc.is_null() || p_size.is_null() {
+                log_e!("Invalid pObjDesc or pSize pointer");
+                return ZE_RESULT_ERROR_INVALID_NULL_POINTER;
+            }
+
+            let p_desc = &*(p_obj_desc as *const ze_runtime_requirements_graph_desc_t);
+            if p_desc.stype != ZE_STRUCTURE_TYPE_RUNTIME_REQUIREMENTS_GRAPH_DESC {
+                log_e!("Invalid structure type: {:#x}", p_desc.stype);
+                return ZE_RESULT_ERROR_INVALID_ARGUMENT;
+            }
+
+            let h_graph = p_desc.requirementsSrc;
+            if h_graph.is_null() {
+                log_e!("Invalid graph handle");
+                return ZE_RESULT_ERROR_INVALID_ARGUMENT;
+            }
+
+            // device.cpp:786 Graph::fromHandle(hGraph)->getCompatibilityString()
+            let requirements =
+                from_handle::<crate::l0::graph::Graph>(h_graph).unwrap().get_compatibility_string();
+            if p_requirements.is_null() {
+                *p_size = requirements.len() + 1;
+                return ZE_RESULT_SUCCESS;
+            }
+
+            *p_size = (*p_size).min(requirements.len() + 1);
+            std::ptr::copy_nonoverlapping(requirements.as_ptr(), p_requirements, *p_size);
+            if *p_size > 0 {
+                // Ensure null-termination
+                *p_requirements.add(*p_size - 1) = 0;
+            }
+            ZE_RESULT_SUCCESS
+        }
     }
 
     /// device.cpp:800-808 getRuntimeRequirementsKey.
@@ -573,14 +676,13 @@ impl Device {
     }
 
     /// device.cpp:810-826 validateRuntimeRequirements —
-    /// ElfParser::validateCompatibilityString; the elf-parser compat path
-    /// is Stage 7b.
+    /// ElfParser::validateCompatibilityString (elf_parser.cpp:1168-1198).
     pub fn validate_runtime_requirements(
         &self,
-        _p_requirements: *const u8,
+        p_requirements: *const u8,
         p_out: *mut ze_validate_runtime_requirements_output_t,
     ) -> ze_result_t {
-        if p_out.is_null() {
+        if p_requirements.is_null() || p_out.is_null() {
             log_e!("Invalid pRequirements or pOut pointer");
             return ZE_RESULT_ERROR_INVALID_NULL_POINTER;
         }
@@ -589,9 +691,81 @@ impl Device {
                 log_e!("Invalid structure type: {:#x}", (*p_out).stype);
                 return ZE_RESULT_ERROR_INVALID_ARGUMENT;
             }
+
+            let hw_info = self.get_vpu_device().unwrap().get_hw_info();
+            let compat = std::ffi::CStr::from_ptr(p_requirements as *const std::ffi::c_char);
+            let valid =
+                crate::elf_parser::ElfParser::validate_compatibility_string(&compat.to_string_lossy(), hw_info);
+            (*p_out).result = if valid {
+                ZE_VALIDATE_RUNTIME_REQUIREMENTS_RESULT_REQUIREMENTS_MET
+            } else {
+                ZE_VALIDATE_RUNTIME_REQUIREMENTS_RESULT_REQUIREMENTS_NOT_MET
+            };
         }
-        log_e!("validateRuntimeRequirements: not yet translated (Stage 7b)");
-        ZE_RESULT_ERROR_UNSUPPORTED_FEATURE
+        ZE_RESULT_SUCCESS
+    }
+
+    /// device.cpp:244-255 engineGetProperties.
+    pub fn engine_get_properties(&self, p_engine_properties: *mut crate::l0::zes::zes_engine_properties_t) -> ze_result_t {
+        unsafe {
+            if p_engine_properties.is_null() {
+                log_e!("Invalid pEngineProperties pointer");
+                return ZE_RESULT_ERROR_INVALID_NULL_POINTER;
+            }
+            (*p_engine_properties).type_ = crate::l0::zes::ZES_ENGINE_GROUP_COMPUTE_ALL;
+            (*p_engine_properties).onSubdevice = false;
+            (*p_engine_properties).subdeviceId = 0;
+            ZE_RESULT_SUCCESS
+        }
+    }
+
+    /// device.cpp:257-272 engineGetActivity.
+    pub fn engine_get_activity(&self, p_stats: *mut crate::l0::zes::zes_engine_stats_t) -> ze_result_t {
+        unsafe {
+            if p_stats.is_null() {
+                log_e!("Invalid pStats pointer");
+                return ZE_RESULT_ERROR_INVALID_NULL_POINTER;
+            }
+            if !self
+                .get_vpu_device()
+                .unwrap()
+                .get_active_time(&mut (*p_stats).activeTime)
+            {
+                return ZE_RESULT_ERROR_UNINITIALIZED;
+            }
+            (*p_stats).timestamp = (crate::l0::timer::monotonic_ns() / 1000) as u64; // microseconds
+            ZE_RESULT_SUCCESS
+        }
+    }
+
+    /// device.cpp:207-242 getProperties (the zes_device_properties_t
+    /// overload).
+    pub fn get_zes_properties(
+        &self,
+        p_device_properties: *mut crate::l0::zes::zes_device_properties_t,
+    ) -> ze_result_t {
+        unsafe {
+            if p_device_properties.is_null() {
+                log_e!("Invalid pDeviceProperties pointer");
+                return ZE_RESULT_ERROR_INVALID_NULL_POINTER;
+            }
+
+            // device.cpp:215-219 — the core properties prefix.
+            let result = self.get_properties(&mut (*p_device_properties).core);
+            if result != ZE_RESULT_SUCCESS {
+                log_e!("Failed to get core properties");
+                return result;
+            }
+
+            (*p_device_properties).numSubdevices = 0;
+            strncat(&mut (*p_device_properties).serialNumber, "unknown");
+            strncat(&mut (*p_device_properties).boardNumber, "unknown");
+            strncat(&mut (*p_device_properties).brandName, "NPU");
+            strncat(&mut (*p_device_properties).modelName, &self.vpu_device.get_hw_info().platform_name);
+            strncat(&mut (*p_device_properties).vendorName, "INTEL");
+            strncat(&mut (*p_device_properties).driverVersion, VPU_DRV_VERSION_STR);
+            ZE_RESULT_SUCCESS
+        }
     }
 }
 
@@ -824,13 +998,13 @@ pub unsafe extern "C" fn ze_device_validate_runtime_requirements(
 }
 
 /// api/ze_device.cpp:341-376 zeDeviceGetCompilerInfo — resolves through
-/// L0::Graph::getSupportedOptions (source/ext/graph.cpp): Stage 7b.
+/// L0::Graph::getSupportedOptions (source/ext/graph.cpp).
 pub unsafe extern "C" fn ze_device_get_compiler_info(
     h_device: ze_device_handle_t,
     param_name: u32,
-    _p_next: *const c_void,
-    _p_size: *mut usize,
-    _p_data: *mut c_void,
+    p_next: *const c_void,
+    p_size: *mut usize,
+    p_data: *mut c_void,
 ) -> ze_result_t {
     if h_device.is_null() {
         return ZE_RESULT_ERROR_INVALID_NULL_HANDLE;
@@ -838,8 +1012,13 @@ pub unsafe extern "C" fn ze_device_get_compiler_info(
     if param_name > ZE_DEVICE_COMPILER_INFO_DRIVER_OPTIONS {
         return ZE_RESULT_ERROR_INVALID_ENUMERATION;
     }
-    log_e!("zeDeviceGetCompilerInfo: graph compiler ext not yet translated (Stage 7b)");
-    ZE_RESULT_ERROR_UNSUPPORTED_FEATURE
+    if p_size.is_null() {
+        return ZE_RESULT_ERROR_INVALID_NULL_POINTER;
+    }
+    if !p_next.is_null() {
+        return ZE_RESULT_ERROR_UNSUPPORTED_FEATURE;
+    }
+    crate::l0::graph::Graph::get_supported_options(h_device, param_name, p_size, p_data as *mut std::ffi::c_char)
 }
 
 #[cfg(test)]

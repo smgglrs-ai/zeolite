@@ -1,7 +1,12 @@
-//! The zeolite Level-Zero driver cdylib (Stage 7a): re-exports the
-//! translated L0 DDI ProcAddrTable entry points (src/l0/ddi.rs) so the
-//! dynamic symbol table carries them — the beginnings of a drop-in
-//! libze_intel_npu.so.1. The graph extension, metric (zet) and sysman
-//! (zes) tables are Stage 7b.
+//! The zeolite Level-Zero driver cdylib (Stages 7a+7b): re-exports the
+//! translated L0 DDI ProcAddrTable entry points (src/l0/ddi.rs + the
+//! zet/zes table exports) so the dynamic symbol table carries them — a
+//! drop-in libze_intel_npu.so.1 (soname + version script in build.rs).
 
 pub use zeolite::l0::ddi::*;
+pub use zeolite::l0::graph::*;
+pub use zeolite::l0::metric::*;
+pub use zeolite::l0::profiling_data::*;
+pub use zeolite::l0::zes::*;
+pub use zeolite::l0::zet::*;
+pub use zeolite::l0::zex::*;

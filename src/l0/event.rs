@@ -1,10 +1,11 @@
 //! level_zero_driver/source/event.{cpp,hpp} + api/ze_event.cpp (event
-//! half) — L0::Event / CounterBasedEvent (1:1). The metric-tracking
-//! helpers (trackMetricData / setMetricTrackData) belong to the metric
-//! streamer surface (Stage 7b).
+//! half) — L0::Event / CounterBasedEvent (1:1), incl. the metric-tracking
+//! helpers (trackMetricData / setMetricTrackData) used by the metric
+//! streamer surface (l0/metric.rs).
 
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
 
 use crate::l0::context::Context;
 use crate::l0::handles::*;
@@ -41,9 +42,10 @@ pub struct Event {
     event_base: Arc<VpuBufferObject>,
     event_vpu_addr: u64,
     destroy_action: Mutex<Option<DestroyAction>>,
-    /// Metric streamer tracking (event.hpp:103-105) — Stage 7b.
-    ms_expected_data_size: usize,
-    ms_group_mask: u64,
+    /// Metric streamer tracking (event.hpp:78-79; set through a shared
+    /// reference by MetricStreamer, so atomics).
+    ms_expected_data_size: std::sync::atomic::AtomicUsize,
+    ms_group_mask: std::sync::atomic::AtomicU64,
     /// CounterBasedEvent state (event.hpp:151-171); None = plain Event.
     counter: Option<CounterState>,
     self_handle: ze_event_handle_t,
@@ -71,8 +73,8 @@ impl Event {
             event_base: event_base_bo,
             event_vpu_addr: vpu_addr,
             destroy_action: Mutex::new(destroy_action),
-            ms_expected_data_size: 0,
-            ms_group_mask: 0,
+            ms_expected_data_size: std::sync::atomic::AtomicUsize::new(0),
+            ms_group_mask: std::sync::atomic::AtomicU64::new(0),
             counter: None,
             self_handle: std::ptr::null_mut(),
         };
@@ -200,13 +202,67 @@ impl Event {
         self.query_status(absolute_timeout)
     }
 
+    /// event.hpp:61-65 setMetricTrackData — returns Err for the
+    /// CounterBasedEvent override (event.hpp:106-109 throws).
+    pub fn set_metric_track_data(&self, group_mask: u64, data_size: usize) -> Result<(), ze_result_t> {
+        if self.counter.is_some() {
+            // CounterBasedEvent cannot track metric data.
+            return Err(ZE_RESULT_ERROR_INVALID_ARGUMENT);
+        }
+        self.ms_group_mask.store(group_mask, std::sync::atomic::Ordering::SeqCst);
+        self.ms_expected_data_size.store(data_size, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// event.cpp:58-84 trackMetricData — polls the metric streamer until
+    /// the expected data size is available, then host-signals.
+    fn track_metric_data(&self, timeout_ns: i64) {
+        let time_out = Instant::now() + Duration::from_nanos(timeout_ns.max(0) as u64);
+
+        let expected = self.ms_expected_data_size.load(std::sync::atomic::Ordering::SeqCst);
+        let group_mask = self.ms_group_mask.load(std::sync::atomic::Ordering::SeqCst);
+        if expected == 0 || group_mask == 0 {
+            return;
+        }
+
+        loop {
+            let mut data_size = 0usize;
+            if unsafe { *self.event_state } >= STATE_HOST_SIGNAL {
+                break;
+            }
+            if crate::l0::metric::MetricStreamer::get_data(
+                self.p_dev_ctx.get_driver_api().as_ref(),
+                group_mask,
+                &mut data_size,
+                std::ptr::null_mut(),
+            ) == ZE_RESULT_SUCCESS
+            {
+                if data_size >= expected {
+                    let _ = self.host_signal();
+                    break;
+                }
+            } else {
+                crate::log_w!("Metric data not available");
+                break;
+            }
+            std::thread::sleep(Duration::from_nanos(
+                crate::l0::metric::MIN_SAMPLING_RATE_NS as u64 / 2,
+            ));
+            if Instant::now() >= time_out {
+                break;
+            }
+        }
+    }
+
     /// event.cpp:111-135 queryStatus (default timeout 0 — the C++ default
     /// argument).
     pub fn query_status(&self, timeout: i64) -> ze_result_t {
-        // event.cpp:112-113 metric tracking — Stage 7b (msExpectedDataSize
-        // stays 0 here, so the branch is dead as translated).
-        let _ = timeout;
-        let _ = (self.ms_expected_data_size, self.ms_group_mask);
+        // event.cpp:112-113 metric tracking.
+        if self.ms_expected_data_size.load(std::sync::atomic::Ordering::SeqCst) != 0
+            && unsafe { *self.event_state } < STATE_DEVICE_SIGNAL
+        {
+            self.track_metric_data(timeout);
+        }
 
         // event.cpp:260-271 CounterBasedEvent::queryStatus override.
         if let Some(counter) = &self.counter {
@@ -309,7 +365,7 @@ impl Event {
 
     /// event.cpp:174-179 CounterBasedEvent::isSupported — JSM CMD API
     /// version > 4.16.
-    fn counter_based_supported(h_device: ze_device_handle_t) -> bool {
+    pub fn counter_based_supported(h_device: ze_device_handle_t) -> bool {
         let device = unsafe { &*(h_device as *mut crate::l0::device::Device) };
         let hw_info = device.get_vpu_device().unwrap().get_hw_info();
         is_jsm_cmd_api_greater_than(hw_info, 4, 16)

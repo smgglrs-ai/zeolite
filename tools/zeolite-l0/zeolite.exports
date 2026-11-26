@@ -1,0 +1,11 @@
+# Mirrors the C++ driver's api/ze.exports ({ global: ze*; local: *; }) —
+# the zet*/zes* ProcAddrTables are separate symbol prefixes the loader
+# looks up, so all three families are global.
+{
+  global:
+      ze*;
+      zes*;
+      zet*;
+  local:
+      *;
+};

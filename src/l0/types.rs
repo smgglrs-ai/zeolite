@@ -40,6 +40,9 @@ pub const ZE_RESULT_ERROR_UNINITIALIZED: ze_result_t = 0x7800_0001;
 pub const ZE_RESULT_ERROR_UNSUPPORTED_VERSION: ze_result_t = 0x7800_0002;
 pub const ZE_RESULT_ERROR_UNSUPPORTED_FEATURE: ze_result_t = 0x7800_0003;
 pub const ZE_RESULT_ERROR_INVALID_SYNCHRONIZATION_OBJECT: ze_result_t = 0x7800_000B;
+pub const ZE_RESULT_ERROR_INVALID_NATIVE_BINARY: ze_result_t = 0x7800_0016;
+pub const ZE_RESULT_ERROR_UNSUPPORTED_ENUMERATION: ze_result_t = 0x7800_001B;
+pub const ZE_RESULT_ERROR_MODULE_BUILD_FAILURE: ze_result_t = 0x7800_0017;
 pub const ZE_RESULT_ERROR_ADDRESS_NOT_FOUND: ze_result_t = 0x7800_0021;
 pub const ZE_RESULT_ERROR_UNKNOWN: ze_result_t = 0x7FFF_FFFE;
 
@@ -261,10 +264,9 @@ pub const NS_IN_SEC: u64 = 1_000_000_000;
 
 /// ze_device_compiler_info_t (ze_api.h 1.18)
 pub type ze_device_compiler_info_t = u32;
-pub const ZE_DEVICE_COMPILER_INFO_DEVICE_OPEN_SOURCE: u32 = 0;
-pub const ZE_DEVICE_COMPILER_INFO_DEVICE_ID: u32 = 1;
-pub const ZE_DEVICE_COMPILER_INFO_BACKEND: u32 = 2;
-pub const ZE_DEVICE_COMPILER_INFO_DEVICE_VERSION: u32 = 3;
+pub const ZE_DEVICE_COMPILER_INFO_SPIRV_CAPABILITIES: u32 = 1;
+pub const ZE_DEVICE_COMPILER_INFO_SPIRV_EXTENSIONS: u32 = 2;
+pub const ZE_DEVICE_COMPILER_INFO_COMPILER_OPTIONS: u32 = 3;
 pub const ZE_DEVICE_COMPILER_INFO_DRIVER_OPTIONS: u32 = 4;
 
 /// ze_validate_runtime_requirements_output_t result values (ze_api.h 1.17)

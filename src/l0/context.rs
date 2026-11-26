@@ -9,6 +9,7 @@ use std::time::Duration;
 use crate::l0::timer::monotonic_ns;
 use crate::l0::types::*;
 use crate::log_e;
+use crate::log_m;
 use crate::vpu::device_context::VpuDeviceContext;
 use crate::vpu::hw_info::NpuArch;
 
@@ -286,5 +287,187 @@ mod tests {
         cleaner.set_idle();
         cleaner.set_idle_timeout(Duration::from_secs(120));
         drop(cleaner);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stage 7b: the metric + graph-memory context entries
+// (context.cpp:67-253, source/ext graph plumbing).
+// ---------------------------------------------------------------------------
+
+impl Context {
+    /// context.cpp:67-78 activateMetricGroups.
+    pub fn activate_metric_groups(
+        &self,
+        h_device: ze_device_handle_t,
+        count: u32,
+        ph_metric_groups: *mut crate::l0::metric::zet_metric_group_handle_t,
+    ) -> ze_result_t {
+        if h_device.is_null() {
+            log_e!("Device handle is NULL");
+            return ZE_RESULT_ERROR_INVALID_NULL_HANDLE;
+        }
+        let device = unsafe { &*(h_device as *mut crate::l0::device::Device) };
+        device.activate_metric_groups(self.ctx.get_fd(), count, ph_metric_groups)
+    }
+
+    /// context.cpp:80-129 createMetricQueryPool.
+    pub fn create_metric_query_pool(
+        &self,
+        h_device: ze_device_handle_t,
+        h_metric_group: crate::l0::metric::zet_metric_group_handle_t,
+        desc: *const crate::l0::metric::zet_metric_query_pool_desc_t,
+        ph_metric_query_pool: *mut crate::l0::metric::zet_metric_query_pool_handle_t,
+    ) -> ze_result_t {
+        use crate::l0::metric::MetricQueryPool;
+
+        unsafe {
+            if h_device.is_null() || h_metric_group.is_null() {
+                log_e!("Device({:p}) / MetricGroup({:p}) handle is NULL.", h_device, h_metric_group);
+                return ZE_RESULT_ERROR_INVALID_NULL_HANDLE;
+            }
+            if desc.is_null() || ph_metric_query_pool.is_null() {
+                log_e!("Desc({:p}) / MetricQueryPool({:p}) handle is NULL.", desc, ph_metric_query_pool);
+                return ZE_RESULT_ERROR_INVALID_NULL_POINTER;
+            }
+            if (*desc).type_ > crate::l0::metric::ZET_METRIC_QUERY_POOL_TYPE_EXECUTION {
+                log_e!("Desc type value invalid: {:x}", (*desc).type_);
+                return ZE_RESULT_ERROR_INVALID_ENUMERATION;
+            }
+            if (*desc).count == 0 {
+                log_e!("Desc count value invalid: {}", (*desc).count);
+                return ZE_RESULT_ERROR_INVALID_SIZE;
+            }
+
+            let device = &*(h_device as *mut crate::l0::device::Device);
+            if !device.is_metrics_loaded() {
+                log_e!("Device metrics is not initialized");
+                return ZE_RESULT_ERROR_UNINITIALIZED;
+            }
+
+            let metric_group = &*(h_metric_group as *mut crate::l0::metric::MetricGroup);
+            if !metric_group.is_activated() {
+                log_e!("MetricGroup ({:p}) is not activated! Please activate metric group before QueryPool creation.", h_metric_group);
+                return ZE_RESULT_NOT_READY;
+            }
+
+            let pool = MetricQueryPool::new_boxed(self as *const Context as *mut Context, h_metric_group as *mut crate::l0::metric::MetricGroup, (*desc).count as usize);
+            let pool = match pool {
+                Ok(p) => p,
+                Err(e) => return e,
+            };
+            *ph_metric_query_pool = pool.as_ref() as *const MetricQueryPool as *mut std::ffi::c_void;
+            self.append_object(
+                pool.as_ref() as *const MetricQueryPool as *mut std::ffi::c_void,
+                crate::l0::graph::drop_box_object::<MetricQueryPool>,
+            );
+            std::mem::forget(pool);
+            log_m!(crate::vpu::log::LOGM_CONTEXT, "MetricQueryPool created - {:p}", *ph_metric_query_pool);
+        }
+        ZE_RESULT_SUCCESS
+    }
+
+    /// context.cpp:131-186 metricStreamerOpen.
+    pub fn metric_streamer_open(
+        &self,
+        h_device: ze_device_handle_t,
+        h_metric_group: crate::l0::metric::zet_metric_group_handle_t,
+        desc: *mut crate::l0::metric::zet_metric_streamer_desc_t,
+        h_notification_event: ze_event_handle_t,
+        ph_metric_streamer: *mut crate::l0::metric::zet_metric_streamer_handle_t,
+    ) -> ze_result_t {
+        use crate::l0::metric::MetricStreamer;
+
+        unsafe {
+            if h_device.is_null() {
+                log_e!("Invalid hDevice pointer");
+                return ZE_RESULT_ERROR_INVALID_NULL_HANDLE;
+            }
+            if h_metric_group.is_null() {
+                log_e!("Invalid hMetricGroup pointer");
+                return ZE_RESULT_ERROR_INVALID_NULL_HANDLE;
+            }
+            if desc.is_null() {
+                log_e!("Invalid desc pointer");
+                return ZE_RESULT_ERROR_INVALID_NULL_POINTER;
+            }
+            if ph_metric_streamer.is_null() {
+                log_e!("Invalid phMetricStreamer pointer");
+                return ZE_RESULT_ERROR_INVALID_NULL_POINTER;
+            }
+
+            let device = &*(h_device as *mut crate::l0::device::Device);
+            if !device.is_metrics_loaded() {
+                log_e!("Device metrics is not initialized");
+                return ZE_RESULT_ERROR_UNINITIALIZED;
+            }
+
+            let metric_group = &*(h_metric_group as *mut crate::l0::metric::MetricGroup);
+            if !metric_group.is_activated() {
+                log_e!("MetricGroup ({:p}) is not activated.", h_metric_group);
+                return ZE_RESULT_NOT_READY;
+            }
+
+            if (*desc).samplingPeriod < crate::l0::metric::MIN_SAMPLING_RATE_NS {
+                log_e!("Sampling rate is too low");
+                return ZE_RESULT_ERROR_INVALID_ARGUMENT;
+            }
+
+            let streamer = MetricStreamer::new_boxed(
+                self as *const Context as *mut Context,
+                h_metric_group as *mut crate::l0::metric::MetricGroup,
+                desc,
+                h_notification_event,
+            );
+            let streamer = match streamer {
+                Ok(s) => s,
+                Err(e) => return e,
+            };
+            *ph_metric_streamer = streamer.as_ref() as *const MetricStreamer as *mut std::ffi::c_void;
+            self.append_object(
+                streamer.as_ref() as *const MetricStreamer as *mut std::ffi::c_void,
+                crate::l0::graph::drop_box_object::<MetricStreamer>,
+            );
+            std::mem::forget(streamer);
+            log_m!(crate::vpu::log::LOGM_CONTEXT, "MetricStreamer created - {:p}", *ph_metric_streamer);
+        }
+        ZE_RESULT_SUCCESS
+    }
+
+    /// context.cpp:188-212 queryContextMemory (graph extension).
+    pub fn query_context_memory(
+        &self,
+        type_: u32,
+        query: *mut crate::l0::graph::ze_graph_memory_query_t,
+    ) -> ze_result_t {
+        use crate::l0::graph::*;
+        unsafe {
+            match type_ {
+                ZE_GRAPH_QUERY_MEMORY_DDR => {
+                    // struct sysinfo (sysinfo(2)).
+                    let mut info: libc::sysinfo = std::mem::zeroed();
+                    if libc::sysinfo(&mut info) < 0 {
+                        log_e!(
+                            "Failed to get total ram using sysinfo, errno: {}, str: {}",
+                            std::io::Error::last_os_error().raw_os_error().unwrap_or(0),
+                            std::io::Error::last_os_error()
+                        );
+                    } else {
+                        (*query).total = info.totalram as u64 * info.mem_unit as u64;
+                    }
+                    (*query).allocated = self.ctx.get_allocated_size() as u64;
+                }
+                ZE_GRAPH_QUERY_MEMORY_DRIVER_CACHE | ZE_GRAPH_QUERY_MEMORY_PROGRAM_CACHE => {
+                    let cache = get_disk_cache().lock().unwrap();
+                    (*query).allocated = cache.get_cache_size() as u64;
+                    (*query).total = cache.get_max_size() as u64;
+                }
+                _ => {
+                    log_e!("Unsupported type");
+                    return ZE_RESULT_ERROR_INVALID_ARGUMENT;
+                }
+            }
+        }
+        ZE_RESULT_SUCCESS
     }
 }

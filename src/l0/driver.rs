@@ -102,7 +102,7 @@ impl Driver {
     /// driver.cpp:61-74 initializeLogging — ZE_INTEL_NPU_LOGLEVEL /
     /// ZE_INTEL_NPU_LOGMASK feed VPU::setLogLevel/setLogMask (log.cpp:39-51,
     /// :84-96). ZE_INTEL_NPU_COMPILER_LOGLEVEL targets the compiler
-    /// component (L0::Compiler, source/ext/compiler.cpp — Stage 7b).
+    /// component (L0::Compiler, source/ext/compiler.cpp — l0/compiler.rs).
     pub fn initialize_logging(&self) {
         let umd_log_level = std::env::var("ZE_INTEL_NPU_LOGLEVEL").unwrap_or_default();
         let umd_log_mask = std::env::var("ZE_INTEL_NPU_LOGMASK").unwrap_or_default();
@@ -176,7 +176,7 @@ impl Driver {
             // stores it for the DiskCache (driver.cpp:121) and passes a
             // copy into DeviceFactory::createDevices. The disk cache
             // (source/ext/disk_cache.cpp) belongs to the graph extension
-            // surface and is translated in Stage 7b; device creation uses
+            // surface is translated in l0/disk_cache.rs; device creation uses
             // the same OsInterfaceImp instance type.
             let osi: std::sync::Arc<dyn crate::vpu::os_interface::OsInterface> =
                 std::sync::Arc::new(crate::vpu::os_interface::OsInterfaceImp);
@@ -621,21 +621,13 @@ pub unsafe extern "C" fn ze_driver_get_extension_properties(
 
 /// api/ze_driver.cpp:170-313 zeDriverGetExtensionFunctionAddress — the
 /// extension-function-address dispatch. The C++ hands out static ddi
-/// tables for the profiling / command-queue-npu / context-npu /
-/// driver-npu / graph extensions. Stage 7a translates the mechanism plus
-/// the tables whose implementations are in the core surface
-/// (command-queue-npu: zeCommandQueueSetWorkloadType — cmdqueue.cpp:412;
-/// context-npu: zeContextSetProperties/zeContextReleaseMemory —
-/// context.cpp:216/235). The graph/profiling/driver-npu tables and the
-/// private zex* functions return not-found until Stage 7b translates
-/// source/ext/*.
+/// tables for the profiling-data / command-queue-npu / context-npu /
+/// driver-npu / graph extensions plus the private zex* functions.
 pub unsafe extern "C" fn ze_driver_get_extension_function_address(
     h_driver: ze_driver_handle_t,
     name: *const c_char,
     pp_function_address: *mut *mut c_void,
 ) -> ze_result_t {
-    let mut ret = ZE_RESULT_ERROR_INVALID_ARGUMENT;
-
     if h_driver.is_null() {
         return ZE_RESULT_ERROR_INVALID_NULL_HANDLE;
     }    if name.is_null() || pp_function_address.is_null() {
@@ -644,6 +636,16 @@ pub unsafe extern "C" fn ze_driver_get_extension_function_address(
     }
 
     let name = CStr::from_ptr(name);
+
+    // api/ze_driver.cpp:187-201 ZE_PROFILING_DATA_EXT_NAME
+    if name == CString::new(ZE_PROFILING_DATA_EXT_NAME).unwrap().as_c_str() {
+        static TABLE: std::sync::OnceLock<crate::l0::ddi::ze_graph_profiling_dditable_ext_t> =
+            std::sync::OnceLock::new();
+        *pp_function_address = TABLE
+            .get_or_init(crate::l0::ddi::graph_profiling_ddi_table_ext)
+            as *const _ as *mut c_void;
+        return ZE_RESULT_SUCCESS;
+    }
 
     // api/ze_driver.cpp:203-211 ZE_COMMAND_QUEUE_NPU_EXT_NAME
     if name == CString::new(ZE_COMMAND_QUEUE_NPU_EXT_NAME).unwrap().as_c_str() {
@@ -665,17 +667,42 @@ pub unsafe extern "C" fn ze_driver_get_extension_function_address(
         return ZE_RESULT_SUCCESS;
     }
 
-    // api/ze_driver.cpp:187-201 (ZE_PROFILING_DATA_EXT_NAME), :224-232
-    // (ZE_DRIVER_NPU_EXT_NAME), :234-293 (strstr ZE_GRAPH_EXT_NAME) and
-    // :304-306 (zexDiskCacheSetSize / zexDiskCacheGetSize /
-    // zexContextSetIdlePruningTimeout): the corresponding implementations
-    // live in api/ext/* and source/ext/* — Stage 7b. Until then the
-    // dispatch falls through to not-found (the C++'s own exit path).
+    // api/ze_driver.cpp:224-232 ZE_DRIVER_NPU_EXT_NAME
+    if name == CString::new(ZE_DRIVER_NPU_EXT_NAME).unwrap().as_c_str() {
+        static TABLE: std::sync::OnceLock<crate::l0::ddi::ZeDriverNpuDdiTableExt> =
+            std::sync::OnceLock::new();
+        *pp_function_address = TABLE
+            .get_or_init(crate::l0::ddi::driver_npu_ddi_table_ext)
+            as *const _ as *mut c_void;
+        return ZE_RESULT_SUCCESS;
+    }
 
-    let name = name.to_string_lossy().into_owned();
-    let _ = &mut ret;
-    log_e!("Driver Function Extension with {} name does not exist", name);
-    ret
+    // api/ze_driver.cpp:234-293: strstr(name, ZE_GRAPH_EXT_NAME)
+    let name_str = name.to_string_lossy();
+    if name_str.contains(ZE_GRAPH_EXT_NAME) {
+        static TABLE: std::sync::OnceLock<crate::l0::ddi::ze_graph_dditable_ext_t> =
+            std::sync::OnceLock::new();
+        *pp_function_address = TABLE
+            .get_or_init(crate::l0::ddi::graph_ddi_table_ext)
+            as *const _ as *mut c_void;
+        return ZE_RESULT_SUCCESS;
+    }
+
+    // api/ze_driver.cpp:294-306 CHECK_PRIVATE_FUNCTION
+    macro_rules! check_private_function {
+        ($function:expr) => {
+            if name_str == stringify!($function) {
+                *pp_function_address = $function as *mut c_void;
+                return ZE_RESULT_SUCCESS;
+            }
+        };
+    }
+    check_private_function!(crate::l0::zex::zexDiskCacheSetSize);
+    check_private_function!(crate::l0::zex::zexDiskCacheGetSize);
+    check_private_function!(crate::l0::zex::zexContextSetIdlePruningTimeout);
+
+    log_e!("Driver Function Extension with {} name does not exist", name_str);
+    ZE_RESULT_ERROR_INVALID_ARGUMENT
 }
 
 #[cfg(test)]
@@ -696,5 +723,58 @@ mod tests {
         assert!(!cpp_style(Some("0yes".into())));
         assert!(cpp_style(Some("1".into())));
         assert!(cpp_style(Some("true".into())));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// api/ext/ze_driver_npu.cpp:29-70 — the driver-npu extension.
+// ---------------------------------------------------------------------------
+
+/// ze_driver_npu_ext.h:47-55 ze_driver_extension_npu_ext_t.
+#[repr(C)]
+pub struct ze_driver_extension_npu_ext_t {
+    pub stype: u32,
+    pub pNext: *const c_void,
+    pub name: *const c_char,
+    pub version: u32,
+    pub pp_function_address: *mut *mut c_void,
+}
+
+/// api/ext/ze_driver_npu.cpp:29-70 zeDriverGetExtensionExt.
+#[no_mangle]
+pub unsafe extern "C" fn zeDriverGetExtensionExt(
+    h_driver: ze_driver_handle_t,
+    p_extension: *mut ze_driver_extension_npu_ext_t,
+) -> ze_result_t {
+    unsafe {
+        if h_driver.is_null() {
+            return ZE_RESULT_ERROR_INVALID_NULL_HANDLE;
+        }
+        if p_extension.is_null() {
+            return ZE_RESULT_ERROR_INVALID_NULL_POINTER;
+        }
+        let ret = crate::l0::zet::translate_handle(crate::l0::zet::ZEL_HANDLE_DRIVER, h_driver, std::ptr::null_mut());
+        if ret != ZE_RESULT_SUCCESS {
+            return ret;
+        }
+        if (*p_extension).name.is_null() || (*p_extension).pp_function_address.is_null() {
+            return ZE_RESULT_ERROR_INVALID_NULL_POINTER;
+        }
+
+        let extensions = from_handle::<DriverHandle>(h_driver)
+            .expect("bad driver handle")
+            .get_supported_extensions();
+        let name = CStr::from_ptr((*p_extension).name);
+        for ext in &extensions {
+            let ext_name = CStr::from_bytes_with_nul(&ext.name).unwrap_or_default();
+            if name == ext_name && (*p_extension).version <= ext.version {
+                return ze_driver_get_extension_function_address(
+                    h_driver,
+                    (*p_extension).name,
+                    (*p_extension).pp_function_address,
+                );
+            }
+        }
+        ZE_RESULT_ERROR_INVALID_ARGUMENT
     }
 }

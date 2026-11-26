@@ -148,6 +148,35 @@ full object lifecycle + a real NPU memory copy through the cdylib
 (PASS). The graph extension, zet metrics, zes sysman, the DiskCache and
 the vcl compiler remain for 7b (see the 7a report for the deferral
 list).
+**7b LANDED (2026-11-26) — the plan is COMPLETE.** The graph extension
+(source/ext/graph.cpp + api/ext/ze_graph.cpp + query_network.cpp +
+profiling_data.cpp + disk_cache.cpp + hash_function.hpp + the cityhash
+subset + compiler.cpp/vcl_symbols.hpp over the dlopen'd
+libopenvino_intel_npu_compiler_loader.so), the zet metric surface
+(source/metric.cpp + metric_query.cpp + metric_streamer.cpp +
+api/zet_metric.cpp + api/zet_misc.cpp incl. translateHandle), the zes
+sysman surface (api/zes_misc/driver/device/engine.cpp) and the private
+zex* functions (api/prv/zex_driver.cpp) are translated 1:1 under
+src/l0/{graph,profiling_data,disk_cache,hash_function,cityhash,compiler,
+metric,zet,zes,zex}.rs. The graph-dependent device entries
+(get/validateRuntimeRequirements via ElfParser::validateCompatibilityString,
+zeDeviceGetCompilerInfo) are wired. The cdylib carries the soname
+libze_intel_npu.so.1 and exports only the ze*/zes*/zet* ProcAddrTables
+(145 symbols; the export surface is enforced by rustc's anonymous
+version script — a second --version-script cannot link, see
+tools/zeolite-l0/build.rs).
+**THE FINAL DIFFERENTIAL GATE PASSED**: l0diff (dlopen libze_loader.so.1
++ ZE_ENABLE_ALT_DRIVERS pointing at our cdylib installed as
+libze_intel_npu.so.1) runs our blob → `zeGraphCreate -> 0x0`, arguments
+parsed with names/dims/precisions/layouts IDENTICAL to the real
+libze_intel_npu.so.1.39.1, `job done; copy VERIFIED`; the golden
+profiling blob (NPU/profiling-40XX-meta2.0.blob) → `job done; copy
+MISMATCH` (expected — it computes a conv) with the profiling pool/query
+path exercised and no job error. Both outputs are field-identical to
+the real driver's runs of the same blobs. The wire-value differential
+exposed and fixed a Stage-4 defect: the internal
+ZeGraphArgumentPrecision/Layout enums used sequential discriminants;
+the C ABI values (ze_graph_ext.h) are now pinned via to_wire().
 Sources: `DRIVER/umd/level_zero_driver/api/*.cpp` + `source/*.cpp` (non-trace
 first): ze_driver, ze_device, ze_context, ze_memory, ze_cmdqueue, ze_cmdlist,
 ze_event(+pool/fence), ze_graph ext, source/{driver, device, context, memory,
@@ -161,10 +190,25 @@ arguments parsed, `copy VERIFIED`. Then the golden profiling blob as well.
 
 ## Definition of done
 
+**STATUS: MET (2026-11-26, Stage 7b).**
+
 - `grep -rn "stand-in\|simplified\|approximat" src/` returns nothing but
-  historical comments.
+  historical comments. **MET** — the four remaining hits are historical
+  notes about deleted Stage-4/6 stand-ins (cmd.rs kmd-test layout,
+  main.rs/driver.rs logging-move notes).
 - Every `src/**.rs` function in the translated surface cites its C++ line.
+  **MET** — all 7a/7b modules carry `// file.cpp:NNN` citations.
 - `zeolite exec` PASS; `zeolite-l0` passes l0diff against our blob AND the
-  golden blob.
-- `cargo test` green including all layout/value pins.
-- The only C left in the build is libc.
+  golden blob. **MET** — `zeolite exec` PASS, full SPIKE PASS,
+  copy/copy2/copy3/cmdbuf-dump/ctx-dump PASS, blob sha256 unchanged
+  (795525b2f699354495325f8232216045608c064dcd60e1f0627be7401ec46c96),
+  the 7a smoke test green (45/45 steps incl. the original 40), and BOTH
+  l0diff runs through the real libze_loader against our cdylib:
+  our blob → `copy VERIFIED`, golden blob → `job done` (MISMATCH as
+  expected) — field-identical to the real driver's outputs.
+- `cargo test` green including all layout/value pins. **MET** — 160 tests
+  (138 pre-7b + 22 new: cityhash C++-generated reference vectors,
+  HashCity, DiskCache footer, graph/zet/zes layout pins from a compiled
+  C probe of the real headers, graph enum wire values, vcl layouts,
+  zet metric mappings).
+- The only C left in the build is libc. **MET** (unchanged since Stage 1).

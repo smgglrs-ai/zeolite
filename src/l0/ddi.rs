@@ -4,7 +4,8 @@
 //! function pointers matching ze_ddi.h's dditable layouts exactly; sizes
 //! are pinned against ze_ddi.h (l0layout probe).
 //!
-//! zet*/zes* (metric/sysman) ProcAddrTables are Stage 7b.
+//! The zet*/zes* ProcAddrTables are exported from l0/zet.rs and l0/zes.rs;
+//! the graph/profiling ext tables and their layouts live here (Stage 7b).
 
 use std::ffi::c_void;
 
@@ -819,7 +820,7 @@ pub struct ZeContextNpuDdiTableExt {
 
 #[repr(C)]
 pub struct ZeDriverNpuDdiTableExt {
-    pub pfnGetExtension: Pfn,
+    pub pfnGetExtension: Option<unsafe extern "C" fn(ze_driver_handle_t, *mut crate::l0::driver::ze_driver_extension_npu_ext_t) -> ze_result_t>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1102,6 +1103,14 @@ pub fn context_npu_ddi_table_ext() -> ZeContextNpuDdiTableExt {
     }
 }
 
+/// api/ze_driver.cpp:224-232 ZE_DRIVER_NPU_EXT_NAME table
+/// (pfnGetExtension = zeDriverGetExtensionExt, api/ext/ze_driver_npu.cpp).
+pub fn driver_npu_ddi_table_ext() -> ZeDriverNpuDdiTableExt {
+    ZeDriverNpuDdiTableExt {
+        pfnGetExtension: Some(drv::zeDriverGetExtensionExt),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The exported ProcAddrTable functions. Each follows the shared shape:
 // null-check → major-version check → version-gated field assignment
@@ -1307,30 +1316,13 @@ null_proc_addr_table! { /// api/ze_misc.cpp:458-485
 null_proc_addr_table! { /// api/ze_misc.cpp:487-516
     zeGetFabricVertexExpProcAddrTable, ze_fabric_vertex_exp_dditable_t }
 
-/// api/zes_driver.cpp — zesGetGlobalProcAddrTable hands out zesInit.
-/// The sysman surface is Stage 7b; the table entry stays null here
-/// (zesInit untranslated).
-#[no_mangle]
-pub unsafe extern "C" fn zesGetGlobalProcAddrTable(
-    version: u32,
-    p_ddi_table: *mut zes_global_dditable_t,
-) -> ze_result_t {
-    if p_ddi_table.is_null() {
-        return ZE_RESULT_ERROR_INVALID_ARGUMENT;
-    }
-    if ze_major_version(ZE_API_VERSION_CURRENT) != ze_major_version(version) {
-        return ZE_RESULT_ERROR_UNSUPPORTED_VERSION;
-    }
-    // zes_driver.cpp: version >= ZE_API_VERSION_1_5 → pfnInit = zesInit
-    // (Stage 7b); the field stays null.
-    (*p_ddi_table).pfnInit = None;
-    ZE_RESULT_SUCCESS
-}
+/// api/zes_driver.cpp — zesGetGlobalProcAddrTable is translated in
+/// src/l0/zes.rs (Stage 7b: zesInit installed at version >= 1.5).
 
 /// zes_ddi.h zes_global_dditable_t (single pfnInit field).
 #[repr(C)]
 pub struct zes_global_dditable_t {
-    pub pfnInit: Pfn,
+    pub pfnInit: Option<unsafe extern "C" fn(flags: u32) -> ze_result_t>,
 }
 
 #[cfg(test)]
@@ -1374,6 +1366,29 @@ mod tests {
         assert_eq!(size_of::<ZeCommandQueueNpuDdiTableExt>(), 8);
         assert_eq!(size_of::<ZeContextNpuDdiTableExt>(), 16);
         assert_eq!(size_of::<ZeDriverNpuDdiTableExt>(), 8);
+
+        // Stage 7b tables.
+        assert_eq!(size_of::<ze_graph_dditable_ext_t>(), 33 * 8);
+        assert_eq!(size_of::<ze_graph_profiling_dditable_ext_t>(), 7 * 8);
+        assert_eq!(size_of::<zet_context_dditable_t>(), 8);
+        assert_eq!(size_of::<zet_command_list_dditable_t>(), 32);
+        assert_eq!(size_of::<zet_metric_dditable_t>(), 16);
+        assert_eq!(size_of::<zet_device_exp_dditable_t>(), 32);
+        assert_eq!(size_of::<zet_metric_group_dditable_t>(), 24);
+        assert_eq!(size_of::<zet_metric_streamer_dditable_t>(), 24);
+        assert_eq!(size_of::<zet_metric_query_pool_dditable_t>(), 16);
+        assert_eq!(size_of::<zet_metric_query_dditable_t>(), 32);
+        assert_eq!(size_of::<zet_debug_dditable_t>(), 96);
+        assert_eq!(size_of::<zet_metric_group_exp_dditable_t>(), 72);
+        assert_eq!(size_of::<zes_global_dditable_t>(), 8);
+        assert_eq!(size_of::<zes_driver_dditable_t>(), 40);
+        assert_eq!(size_of::<zes_device_dditable_t>(), 320);
+        assert_eq!(size_of::<zes_engine_dditable_t>(), 24);
+        assert_eq!(size_of::<zes_frequency_dditable_t>(), 136);
+        assert_eq!(size_of::<zes_power_dditable_t>(), 88);
+        assert_eq!(size_of::<zes_fabric_port_dditable_t>(), 64);
+        assert_eq!(size_of::<zes_vf_management_exp_dditable_t>(), 72);
+        assert_eq!(size_of::<zes_overclock_dditable_t>(), 72);
     }
 
     #[test]
@@ -1410,3 +1425,283 @@ mod tests {
         assert!(t.pfnGetCompilerInfo.is_none()); // 1.0 < 1.18
     }
 }
+
+// ---------------------------------------------------------------------------
+// Stage 7b: the graph / profiling-data / zet / zes dditable layouts.
+// Field counts and orders pinned against ze_graph_ext.h, zet_ddi.h and
+// zes_ddi.h (third_party/level-zero-headers); sizes in the tests below.
+// ---------------------------------------------------------------------------
+
+/// ze_graph_ext.h:931-1018 ze_graph_dditable_ext_t (~35 entries; the
+/// version comments mark the groups).
+#[repr(C)]
+pub struct ze_graph_dditable_ext_t {
+    // version 1.0
+    pub pfnCreate: Option<unsafe extern "C" fn(ze_context_handle_t, ze_device_handle_t, *const crate::l0::graph::ze_graph_desc_t, *mut crate::l0::graph::ze_graph_handle_t) -> ze_result_t>,
+    pub pfnDestroy: Option<unsafe extern "C" fn(crate::l0::graph::ze_graph_handle_t) -> ze_result_t>,
+    pub pfnGetProperties: Option<unsafe extern "C" fn(crate::l0::graph::ze_graph_handle_t, *mut crate::l0::graph::ze_graph_properties_t) -> ze_result_t>,
+    pub pfnGetArgumentProperties: Option<unsafe extern "C" fn(crate::l0::graph::ze_graph_handle_t, u32, *mut crate::l0::graph::ze_graph_argument_properties_t) -> ze_result_t>,
+    pub pfnSetArgumentValue: Option<unsafe extern "C" fn(crate::l0::graph::ze_graph_handle_t, u32, *const c_void) -> ze_result_t>,
+    pub pfnAppendGraphInitialize: Option<unsafe extern "C" fn(ze_command_list_handle_t, crate::l0::graph::ze_graph_handle_t, ze_event_handle_t, u32, *mut ze_event_handle_t) -> ze_result_t>,
+    pub pfnAppendGraphExecute: Option<unsafe extern "C" fn(ze_command_list_handle_t, crate::l0::graph::ze_graph_handle_t, crate::l0::profiling_data::Handle, ze_event_handle_t, u32, *mut ze_event_handle_t) -> ze_result_t>,
+    pub pfnGetNativeBinary: Option<unsafe extern "C" fn(crate::l0::graph::ze_graph_handle_t, *mut usize, *mut u8) -> ze_result_t>,
+    pub pfnDeviceGetGraphProperties: Option<unsafe extern "C" fn(ze_device_handle_t, *mut crate::l0::graph::ze_device_graph_properties_t) -> ze_result_t>,
+    // version 1.1
+    pub pfnGraphGetArgumentMetadata: Option<unsafe extern "C" fn(crate::l0::graph::ze_graph_handle_t, u32, *mut crate::l0::graph::ze_graph_argument_metadata_t) -> ze_result_t>,
+    pub pfnGetArgumentProperties2: Option<unsafe extern "C" fn(crate::l0::graph::ze_graph_handle_t, u32, *mut crate::l0::graph::ze_graph_argument_properties_2_t) -> ze_result_t>,
+    // version 1.2
+    pub pfnGetArgumentProperties3: Option<unsafe extern "C" fn(crate::l0::graph::ze_graph_handle_t, u32, *mut crate::l0::graph::ze_graph_argument_properties_3_t) -> ze_result_t>,
+    // version 1.3
+    pub pfnQueryNetworkCreate: Option<unsafe extern "C" fn(ze_context_handle_t, ze_device_handle_t, *const crate::l0::graph::ze_graph_desc_t, *mut crate::l0::graph::ze_graph_query_network_handle_t) -> ze_result_t>,
+    pub pfnQueryNetworkDestroy: Option<unsafe extern "C" fn(crate::l0::graph::ze_graph_query_network_handle_t) -> ze_result_t>,
+    pub pfnQueryNetworkGetSupportedLayers: Option<unsafe extern "C" fn(crate::l0::graph::ze_graph_query_network_handle_t, *mut usize, *mut std::ffi::c_char) -> ze_result_t>,
+    // version 1.4
+    pub pfnBuildLogGetString: Option<unsafe extern "C" fn(crate::l0::graph::ze_graph_handle_t, *mut u32, *mut std::ffi::c_char) -> ze_result_t>,
+    // version 1.5
+    pub pfnCreate2: Option<unsafe extern "C" fn(ze_context_handle_t, ze_device_handle_t, *const crate::l0::graph::ze_graph_desc_2_t, *mut crate::l0::graph::ze_graph_handle_t) -> ze_result_t>,
+    pub pfnQueryNetworkCreate2: Option<unsafe extern "C" fn(ze_context_handle_t, ze_device_handle_t, *const crate::l0::graph::ze_graph_desc_2_t, *mut crate::l0::graph::ze_graph_query_network_handle_t) -> ze_result_t>,
+    pub pfnQueryContextMemory: Option<unsafe extern "C" fn(ze_context_handle_t, u32, *mut crate::l0::graph::ze_graph_memory_query_t) -> ze_result_t>,
+    // version 1.6
+    pub pfnDeviceGetGraphProperties2: Option<unsafe extern "C" fn(ze_device_handle_t, *mut crate::l0::graph::ze_device_graph_properties_2_t) -> ze_result_t>,
+    // version 1.7
+    pub pfnGetNativeBinary2: Option<unsafe extern "C" fn(crate::l0::graph::ze_graph_handle_t, *mut usize, *mut *const u8) -> ze_result_t>,
+    // version 1.8
+    pub pfnGetProperties2: Option<unsafe extern "C" fn(crate::l0::graph::ze_graph_handle_t, *mut crate::l0::graph::ze_graph_properties_2_t) -> ze_result_t>,
+    pub pfnGraphInitialize: Option<unsafe extern "C" fn(crate::l0::graph::ze_graph_handle_t) -> ze_result_t>,
+    // version 1.11
+    pub pfnCompilerGetSupportedOptions: Option<unsafe extern "C" fn(ze_device_handle_t, u32, *mut usize, *mut std::ffi::c_char) -> ze_result_t>,
+    pub pfnCompilerIsOptionSupported: Option<unsafe extern "C" fn(ze_device_handle_t, u32, *const std::ffi::c_char, *const std::ffi::c_char) -> ze_result_t>,
+    // version 1.12
+    pub pfnCreate3: Option<unsafe extern "C" fn(ze_context_handle_t, ze_device_handle_t, *const crate::l0::graph::ze_graph_desc_2_t, *mut crate::l0::graph::ze_graph_handle_t, *mut crate::l0::graph::ze_graph_build_log_handle_t) -> ze_result_t>,
+    pub pfnGetProperties3: Option<unsafe extern "C" fn(crate::l0::graph::ze_graph_handle_t, *mut crate::l0::graph::ze_graph_properties_3_t) -> ze_result_t>,
+    pub pfnBuildLogGetString2: Option<unsafe extern "C" fn(crate::l0::graph::ze_graph_build_log_handle_t, *mut u32, *mut std::ffi::c_char) -> ze_result_t>,
+    pub pfnBuildLogDestroy: Option<unsafe extern "C" fn(crate::l0::graph::ze_graph_build_log_handle_t) -> ze_result_t>,
+    // version 1.15
+    pub pfnSetArgumentValue2: Option<unsafe extern "C" fn(crate::l0::graph::ze_graph_handle_t, u32, *const c_void) -> ze_result_t>,
+    // version 1.16
+    pub pfnEvict: Option<unsafe extern "C" fn(crate::l0::graph::ze_graph_handle_t) -> ze_result_t>,
+    // version 1.20
+    pub pfnGetArgumentProperties4: Option<unsafe extern "C" fn(crate::l0::graph::ze_graph_handle_t, u32, *mut crate::l0::graph::ze_graph_argument_properties_4_t) -> ze_result_t>,
+    pub pfnGetArgumentNames: Option<unsafe extern "C" fn(crate::l0::graph::ze_graph_handle_t, u32, u32, *mut usize, *mut std::ffi::c_char) -> ze_result_t>,
+}
+
+/// ze_graph_profiling_ext.h:189-199 ze_graph_profiling_dditable_ext_t.
+#[repr(C)]
+pub struct ze_graph_profiling_dditable_ext_t {
+    pub pfnProfilingPoolCreate: Option<unsafe extern "C" fn(crate::l0::graph::ze_graph_handle_t, u32, *mut crate::l0::profiling_data::Handle) -> ze_result_t>,
+    pub pfnProfilingPoolDestroy: Option<unsafe extern "C" fn(crate::l0::profiling_data::Handle) -> ze_result_t>,
+    pub pfnProfilingQueryCreate: Option<unsafe extern "C" fn(crate::l0::profiling_data::Handle, u32, *mut crate::l0::profiling_data::Handle) -> ze_result_t>,
+    pub pfnProfilingQueryDestroy: Option<unsafe extern "C" fn(crate::l0::profiling_data::Handle) -> ze_result_t>,
+    pub pfnProfilingQueryGetData: Option<unsafe extern "C" fn(crate::l0::profiling_data::Handle, u32, *mut u32, *mut u8) -> ze_result_t>,
+    pub pfnDeviceGetProfilingDataProperties: Option<unsafe extern "C" fn(ze_device_handle_t, *mut crate::l0::profiling_data::ze_device_profiling_data_properties_t) -> ze_result_t>,
+    pub pfnProfilingLogGetString: Option<unsafe extern "C" fn(crate::l0::profiling_data::Handle, *mut u32, *mut std::ffi::c_char) -> ze_result_t>,
+}
+
+/// The static graph ddi table (ze_driver.cpp:234-287) — the loader-visible
+/// extension table handed out by zeDriverGetExtensionFunctionAddress.
+pub fn graph_ddi_table_ext() -> ze_graph_dditable_ext_t {
+    use crate::l0::graph::*;
+    ze_graph_dditable_ext_t {
+        pfnCreate: Some(zeGraphCreate),
+        pfnDestroy: Some(zeGraphDestroy),
+        pfnGetProperties: Some(zeGraphGetProperties),
+        pfnGetArgumentProperties: Some(zeGraphGetArgumentProperties),
+        pfnSetArgumentValue: Some(zeGraphSetArgumentValue),
+        pfnAppendGraphInitialize: Some(zeAppendGraphInitialize),
+        pfnAppendGraphExecute: Some(zeAppendGraphExecute),
+        pfnGetNativeBinary: Some(zeGraphGetNativeBinary),
+        pfnDeviceGetGraphProperties: Some(zeDeviceGetGraphProperties),
+        pfnGraphGetArgumentMetadata: Some(zeGraphGetArgumentMetadata),
+        pfnGetArgumentProperties2: Some(zeGraphGetArgumentProperties2),
+        pfnGetArgumentProperties3: Some(zeGraphGetArgumentProperties3),
+        pfnQueryNetworkCreate: Some(zeGraphQueryNetworkCreate),
+        pfnQueryNetworkDestroy: Some(zeGraphQueryNetworkDestroy),
+        pfnQueryNetworkGetSupportedLayers: Some(zeGraphQueryNetworkGetSupportedLayers),
+        pfnBuildLogGetString: Some(zeGraphBuildLogGetString),
+        pfnCreate2: Some(zeGraphCreate2),
+        pfnQueryNetworkCreate2: Some(zeGraphQueryNetworkCreate2),
+        pfnQueryContextMemory: Some(zeGraphQueryContextMemory),
+        pfnDeviceGetGraphProperties2: Some(zeDeviceGetGraphProperties2),
+        pfnGetNativeBinary2: Some(zeGraphGetNativeBinary2),
+        pfnGetProperties2: Some(zeGraphGetProperties2),
+        pfnGraphInitialize: Some(zeGraphInitialize),
+        pfnCompilerGetSupportedOptions: Some(zeGraphCompilerGetSupportedOptions),
+        pfnCompilerIsOptionSupported: Some(zeGraphCompilerIsOptionSupported),
+        pfnCreate3: Some(zeGraphCreate3),
+        pfnGetProperties3: Some(zeGraphGetProperties3),
+        pfnBuildLogGetString2: Some(zeGraphBuildLogGetString2),
+        pfnBuildLogDestroy: Some(zeGraphBuildLogDestroy),
+        pfnSetArgumentValue2: Some(zeGraphSetArgumentValue2),
+        pfnEvict: Some(zeGraphEvict),
+        pfnGetArgumentProperties4: Some(zeGraphGetArgumentProperties4),
+        pfnGetArgumentNames: Some(zeGraphGetArgumentNames),
+    }
+}
+
+/// The static profiling-data ddi table (ze_driver.cpp:188-201).
+pub fn graph_profiling_ddi_table_ext() -> ze_graph_profiling_dditable_ext_t {
+    use crate::l0::graph::*;
+    ze_graph_profiling_dditable_ext_t {
+        pfnProfilingPoolCreate: Some(zeGraphProfilingPoolCreate),
+        pfnProfilingPoolDestroy: Some(zeGraphProfilingPoolDestroy),
+        pfnProfilingQueryCreate: Some(zeGraphProfilingQueryCreate),
+        pfnProfilingQueryDestroy: Some(zeGraphProfilingQueryDestroy),
+        pfnProfilingQueryGetData: Some(zeGraphProfilingQueryGetData),
+        pfnDeviceGetProfilingDataProperties: Some(zeDeviceGetProfilingDataProperties),
+        pfnProfilingLogGetString: Some(zeGraphProfilingLogGetString),
+    }
+}
+
+// --- zet_ddi.h tables ------------------------------------------------------
+
+#[repr(C)]
+pub struct zet_context_dditable_t {
+    pub pfnActivateMetricGroups: Option<unsafe extern "C" fn(ze_context_handle_t, ze_device_handle_t, u32, *mut crate::l0::metric::zet_metric_group_handle_t) -> ze_result_t>,
+}
+
+#[repr(C)]
+pub struct zet_command_list_dditable_t {
+    pub pfnAppendMetricStreamerMarker: Option<unsafe extern "C" fn(ze_command_list_handle_t, crate::l0::metric::zet_metric_streamer_handle_t, u32) -> ze_result_t>,
+    pub pfnAppendMetricQueryBegin: Option<unsafe extern "C" fn(ze_command_list_handle_t, crate::l0::metric::zet_metric_query_handle_t) -> ze_result_t>,
+    pub pfnAppendMetricQueryEnd: Option<unsafe extern "C" fn(ze_command_list_handle_t, crate::l0::metric::zet_metric_query_handle_t, ze_event_handle_t, u32, *mut ze_event_handle_t) -> ze_result_t>,
+    pub pfnAppendMetricMemoryBarrier: Option<unsafe extern "C" fn(ze_command_list_handle_t) -> ze_result_t>,
+}
+
+#[repr(C)]
+pub struct zet_metric_dditable_t {
+    pub pfnGet: Option<unsafe extern "C" fn(crate::l0::metric::zet_metric_group_handle_t, *mut u32, *mut crate::l0::metric::zet_metric_handle_t) -> ze_result_t>,
+    pub pfnGetProperties: Option<unsafe extern "C" fn(crate::l0::metric::zet_metric_handle_t, *mut crate::l0::metric::zet_metric_properties_t) -> ze_result_t>,
+}
+
+#[repr(C)]
+pub struct zet_device_exp_dditable_t {
+    pub pfnGetConcurrentMetricGroupsExp: Pfn,
+    pub pfnCreateMetricGroupsFromMetricsExp: Pfn,
+    pub pfnEnableMetricsExp: Option<unsafe extern "C" fn(ze_device_handle_t) -> ze_result_t>,
+    pub pfnDisableMetricsExp: Option<unsafe extern "C" fn(ze_device_handle_t) -> ze_result_t>,
+}
+
+#[repr(C)]
+pub struct zet_metric_group_dditable_t {
+    pub pfnGet: Option<unsafe extern "C" fn(ze_device_handle_t, *mut u32, *mut crate::l0::metric::zet_metric_group_handle_t) -> ze_result_t>,
+    pub pfnGetProperties: Option<unsafe extern "C" fn(crate::l0::metric::zet_metric_group_handle_t, *mut crate::l0::metric::zet_metric_group_properties_t) -> ze_result_t>,
+    pub pfnCalculateMetricValues: Option<unsafe extern "C" fn(crate::l0::metric::zet_metric_group_handle_t, u32, usize, *const u8, *mut u32, *mut crate::l0::metric::zet_typed_value_t) -> ze_result_t>,
+}
+
+#[repr(C)]
+pub struct zet_metric_streamer_dditable_t {
+    pub pfnOpen: Option<unsafe extern "C" fn(ze_context_handle_t, ze_device_handle_t, crate::l0::metric::zet_metric_group_handle_t, *mut crate::l0::metric::zet_metric_streamer_desc_t, ze_event_handle_t, *mut crate::l0::metric::zet_metric_streamer_handle_t) -> ze_result_t>,
+    pub pfnClose: Option<unsafe extern "C" fn(crate::l0::metric::zet_metric_streamer_handle_t) -> ze_result_t>,
+    pub pfnReadData: Option<unsafe extern "C" fn(crate::l0::metric::zet_metric_streamer_handle_t, u32, *mut usize, *mut u8) -> ze_result_t>,
+}
+
+#[repr(C)]
+pub struct zet_metric_query_pool_dditable_t {
+    pub pfnCreate: Option<unsafe extern "C" fn(ze_context_handle_t, ze_device_handle_t, crate::l0::metric::zet_metric_group_handle_t, *const crate::l0::metric::zet_metric_query_pool_desc_t, *mut crate::l0::metric::zet_metric_query_pool_handle_t) -> ze_result_t>,
+    pub pfnDestroy: Option<unsafe extern "C" fn(crate::l0::metric::zet_metric_query_pool_handle_t) -> ze_result_t>,
+}
+
+#[repr(C)]
+pub struct zet_metric_query_dditable_t {
+    pub pfnCreate: Option<unsafe extern "C" fn(crate::l0::metric::zet_metric_query_pool_handle_t, u32, *mut crate::l0::metric::zet_metric_query_handle_t) -> ze_result_t>,
+    pub pfnDestroy: Option<unsafe extern "C" fn(crate::l0::metric::zet_metric_query_handle_t) -> ze_result_t>,
+    pub pfnReset: Option<unsafe extern "C" fn(crate::l0::metric::zet_metric_query_handle_t) -> ze_result_t>,
+    pub pfnGetData: Option<unsafe extern "C" fn(crate::l0::metric::zet_metric_query_handle_t, *mut usize, *mut u8) -> ze_result_t>,
+}
+
+// The all-null zet tables (field counts from zet_ddi.h).
+#[repr(C)] pub struct zet_device_dditable_t { pub f: [Pfn; 1] }
+#[repr(C)] pub struct zet_command_list_exp_dditable_t { pub f: [Pfn; 1] }
+#[repr(C)] pub struct zet_module_dditable_t { pub f: [Pfn; 1] }
+#[repr(C)] pub struct zet_kernel_dditable_t { pub f: [Pfn; 1] }
+#[repr(C)] pub struct zet_debug_dditable_t { pub f: [Pfn; 12] }
+#[repr(C)] pub struct zet_tracer_exp_dditable_t { pub f: [Pfn; 5] }
+#[repr(C)] pub struct zet_metric_decoder_exp_dditable_t { pub f: [Pfn; 3] }
+#[repr(C)] pub struct zet_metric_tracer_exp_dditable_t { pub f: [Pfn; 6] }
+#[repr(C)] pub struct zet_metric_programmable_exp_dditable_t { pub f: [Pfn; 4] }
+#[repr(C)] pub struct zet_metric_exp_dditable_t { pub f: [Pfn; 3] }
+#[repr(C)] pub struct zet_metric_group_exp_dditable_t { pub f: [Pfn; 9] }
+
+// --- zes_ddi.h tables ------------------------------------------------------
+
+#[repr(C)]
+pub struct zes_driver_dditable_t {
+    pub pfnEventListen: Pfn,
+    pub pfnEventListenEx: Pfn,
+    pub pfnGet: Option<unsafe extern "C" fn(*mut u32, *mut crate::l0::zes::zes_driver_handle_t) -> ze_result_t>,
+    pub pfnGetExtensionProperties: Pfn,
+    pub pfnGetExtensionFunctionAddress: Pfn,
+}
+
+#[repr(C)]
+pub struct zes_device_dditable_t {
+    pub pfnGetProperties: Option<unsafe extern "C" fn(crate::l0::zes::zes_device_handle_t, *mut crate::l0::zes::zes_device_properties_t) -> ze_result_t>,
+    pub pfnGetState: Pfn,
+    pub pfnReset: Pfn,
+    pub pfnProcessesGetState: Pfn,
+    pub pfnPciGetProperties: Pfn,
+    pub pfnPciGetState: Pfn,
+    pub pfnPciGetBars: Pfn,
+    pub pfnPciGetStats: Pfn,
+    pub pfnEnumDiagnosticTestSuites: Pfn,
+    pub pfnEnumEngineGroups: Option<unsafe extern "C" fn(crate::l0::zes::zes_device_handle_t, *mut u32, *mut crate::l0::zes::zes_engine_handle_t) -> ze_result_t>,
+    pub pfnEventRegister: Pfn,
+    pub pfnEnumFabricPorts: Pfn,
+    pub pfnEnumFans: Pfn,
+    pub pfnEnumFirmwares: Pfn,
+    pub pfnEnumFrequencyDomains: Pfn,
+    pub pfnEnumLeds: Pfn,
+    pub pfnEnumMemoryModules: Pfn,
+    pub pfnEnumPerformanceFactorDomains: Pfn,
+    pub pfnEnumPowerDomains: Pfn,
+    pub pfnGetCardPowerDomain: Pfn,
+    pub pfnEnumPsus: Pfn,
+    pub pfnEnumRasErrorSets: Pfn,
+    pub pfnEnumSchedulers: Pfn,
+    pub pfnEnumStandbyDomains: Pfn,
+    pub pfnEnumTemperatureSensors: Pfn,
+    pub pfnEccAvailable: Pfn,
+    pub pfnEccConfigurable: Pfn,
+    pub pfnGetEccState: Pfn,
+    pub pfnSetEccState: Pfn,
+    pub pfnGet: Option<unsafe extern "C" fn(crate::l0::zes::zes_driver_handle_t, *mut u32, *mut crate::l0::zes::zes_device_handle_t) -> ze_result_t>,
+    pub pfnSetOverclockWaiver: Pfn,
+    pub pfnGetOverclockDomains: Pfn,
+    pub pfnGetOverclockControls: Pfn,
+    pub pfnResetOverclockSettings: Pfn,
+    pub pfnReadOverclockState: Pfn,
+    pub pfnEnumOverclockDomains: Pfn,
+    pub pfnResetExt: Pfn,
+    pub pfnPciLinkSpeedUpdateExt: Pfn,
+    pub pfnGetHealthStatusExt: Pfn,
+    pub pfnSetHealthStatusExt: Pfn,
+}
+
+#[repr(C)]
+pub struct zes_engine_dditable_t {
+    pub pfnGetProperties: Option<unsafe extern "C" fn(crate::l0::zes::zes_engine_handle_t, *mut crate::l0::zes::zes_engine_properties_t) -> ze_result_t>,
+    pub pfnGetActivity: Option<unsafe extern "C" fn(crate::l0::zes::zes_engine_handle_t, *mut crate::l0::zes::zes_engine_stats_t) -> ze_result_t>,
+    pub pfnGetActivityExt: Pfn,
+}
+
+// The all-null zes tables (field counts from zes_ddi.h).
+#[repr(C)] pub struct zes_diagnostics_dditable_t { pub f: [Pfn; 3] }
+#[repr(C)] pub struct zes_fabric_port_dditable_t { pub f: [Pfn; 8] }
+#[repr(C)] pub struct zes_fan_dditable_t { pub f: [Pfn; 6] }
+#[repr(C)] pub struct zes_firmware_dditable_t { pub f: [Pfn; 4] }
+#[repr(C)] pub struct zes_frequency_dditable_t { pub f: [Pfn; 17] }
+#[repr(C)] pub struct zes_led_dditable_t { pub f: [Pfn; 4] }
+#[repr(C)] pub struct zes_memory_dditable_t { pub f: [Pfn; 3] }
+#[repr(C)] pub struct zes_performance_factor_dditable_t { pub f: [Pfn; 3] }
+#[repr(C)] pub struct zes_power_dditable_t { pub f: [Pfn; 11] }
+#[repr(C)] pub struct zes_psu_dditable_t { pub f: [Pfn; 2] }
+#[repr(C)] pub struct zes_ras_dditable_t { pub f: [Pfn; 4] }
+#[repr(C)] pub struct zes_scheduler_dditable_t { pub f: [Pfn; 8] }
+#[repr(C)] pub struct zes_standby_dditable_t { pub f: [Pfn; 3] }
+#[repr(C)] pub struct zes_temperature_dditable_t { pub f: [Pfn; 4] }
+#[repr(C)] pub struct zes_device_exp_dditable_t { pub f: [Pfn; 3] }
+#[repr(C)] pub struct zes_driver_exp_dditable_t { pub f: [Pfn; 1] }
+#[repr(C)] pub struct zes_firmware_exp_dditable_t { pub f: [Pfn; 2] }
+#[repr(C)] pub struct zes_ras_exp_dditable_t { pub f: [Pfn; 6] }
+#[repr(C)] pub struct zes_vf_management_exp_dditable_t { pub f: [Pfn; 9] }
+#[repr(C)] pub struct zes_overclock_dditable_t { pub f: [Pfn; 9] }

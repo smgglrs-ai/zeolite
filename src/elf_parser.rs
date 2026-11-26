@@ -46,10 +46,14 @@ pub const ZE_MAX_GRAPH_TENSOR_REF_DIMS: usize = 8;
 pub const ZE_MAX_GRAPH_ARGUMENT_DIMENSIONS_SIZE_8: usize = 8;
 pub const ZE_STRUCTURE_TYPE_GRAPH_ARGUMENT_METADATA: u32 = 0x1d0000;
 
-pub const ZE_GRAPH_PROPERTIES_FLAG_COMPILED: u32 = 1 << 0;
-pub const ZE_GRAPH_PROPERTIES_FLAG_PRE_COMPILED: u32 = 1 << 1;
-pub const ZE_GRAPH_PROPERTIES_FLAG_NO_STANDARD_ALLOCATION: u32 = 1 << 2;
-pub const ZE_GRAPH_PROPERTIES_FLAG_PROFILING_ENABLED: u32 = 1 << 3;
+// ze_graph_ext.h:762-771 ze_graph_properties_flag_t — the canonical values
+// live in l0/graph.rs (the 1:1 graph-ext translation); the Stage-4 values
+// here were off by one bit and are fixed by this re-export.
+pub use crate::l0::graph::{
+    ZE_GRAPH_PROPERTIES_FLAG_COMPILED, ZE_GRAPH_PROPERTIES_FLAG_NO_STANDARD_ALLOCATION,
+    ZE_GRAPH_PROPERTIES_FLAG_PRE_COMPILED, ZE_GRAPH_PROPERTIES_FLAG_PROFILING_ENABLED,
+    ZE_GRAPH_PROPERTIES_FLAG_LOADED_FROM_CACHE,
+};
 
 pub const ZE_GRAPH_FLAG_INPUT_GRAPH_PERSISTENT: u32 = 1 << 0;
 pub const ZE_GRAPH_FLAG_DISABLE_CACHING: u32 = 1 << 1;
@@ -181,7 +185,39 @@ pub enum ZeGraphArgumentPrecision {
     Fp4E2M1,
 }
 
-/// ze_graph_argument_layout_t.
+impl ZeGraphArgumentPrecision {
+    /// ze_graph_ext.h:127-162 ze_graph_argument_precision_t wire values.
+    pub fn to_wire(self) -> u32 {
+        match self {
+            ZeGraphArgumentPrecision::Unknown => 0x00,
+            ZeGraphArgumentPrecision::Fp32 => 0x01,
+            ZeGraphArgumentPrecision::Fp16 => 0x02,
+            ZeGraphArgumentPrecision::Uint16 => 0x03,
+            ZeGraphArgumentPrecision::Uint8 => 0x04,
+            ZeGraphArgumentPrecision::Int32 => 0x05,
+            ZeGraphArgumentPrecision::Int16 => 0x06,
+            ZeGraphArgumentPrecision::Int8 => 0x07,
+            ZeGraphArgumentPrecision::Bin => 0x08,
+            ZeGraphArgumentPrecision::Bf16 => 0x09,
+            ZeGraphArgumentPrecision::Uint32 => 0x0A,
+            ZeGraphArgumentPrecision::Uint4 => 0x0B,
+            ZeGraphArgumentPrecision::Int4 => 0x0C,
+            ZeGraphArgumentPrecision::Fp64 => 0x0F,
+            ZeGraphArgumentPrecision::Uint64 => 0x10,
+            ZeGraphArgumentPrecision::Int64 => 0x11,
+            ZeGraphArgumentPrecision::Nf4 => 0x12,
+            ZeGraphArgumentPrecision::Fp8E4M3 => 0x13,
+            ZeGraphArgumentPrecision::Fp8E5M2 => 0x14,
+            ZeGraphArgumentPrecision::Fp8E8M0 => 0x15,
+            ZeGraphArgumentPrecision::Uint2 => 0x16,
+            ZeGraphArgumentPrecision::Int2 => 0x17,
+            ZeGraphArgumentPrecision::Fp4E2M1 => 0x18,
+        }
+    }
+}
+
+/// ze_graph_argument_layout_t (the internal enum keeps the C++ name
+/// mapping; the WIRE values live in to_wire — ze_graph_ext.h:166-188).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ZeGraphArgumentLayout {
     #[default]
@@ -194,6 +230,24 @@ pub enum ZeGraphArgumentLayout {
     NHWC,
     NCDHW,
     NDHWC,
+}
+
+impl ZeGraphArgumentLayout {
+    /// ze_graph_ext.h:166-188 ze_graph_argument_layout_t wire values (the
+    /// layouts the parser produces: elf_parser.cpp:592-601 orderToLayout).
+    pub fn to_wire(self) -> u32 {
+        match self {
+            ZeGraphArgumentLayout::Any => 0x00,
+            ZeGraphArgumentLayout::NCHW => 0x01,
+            ZeGraphArgumentLayout::NHWC => 0x02,
+            ZeGraphArgumentLayout::NCDHW => 0x03,
+            ZeGraphArgumentLayout::NDHWC => 0x04,
+            ZeGraphArgumentLayout::C => 0x60,
+            ZeGraphArgumentLayout::CHW => 0x80,
+            ZeGraphArgumentLayout::NC => 0xC1,
+            ZeGraphArgumentLayout::CN => 0xC2,
+        }
+    }
 }
 
 /// ze_graph_metadata_type_t.
@@ -1816,6 +1870,20 @@ impl ElfParser {
         self.initialize()
     }
 
+    /// elf_parser.cpp:1168-1198 validateCompatibilityString — builds the
+    /// elf::DeviceDescriptor from the hw info and delegates to
+    /// elf::checkCompatibilityString (vpux_hpi translation).
+    pub fn validate_compatibility_string(compatibility_string: &str, hw_info: &crate::vpu::hw_info::VpuHwInfo) -> bool {
+        let mut dev_desc = DeviceDescriptor::default();
+        dev_desc.size = std::mem::size_of::<DeviceDescriptor>() as u64;
+        dev_desc.device_id = hw_info.device_id;
+        dev_desc.revision = hw_info.device_revision;
+        dev_desc.tile_count = hw_info.tile_config.count_ones();
+
+        let nn_version = to_version(hw_info.fw_mapped_inference_version);
+        crate::vpux_hpi::check_compatibility_string(&dev_desc, compatibility_string, Some(nn_version)).is_ok()
+    }
+
     // elf_parser.hpp:128
     pub fn get_blob_name(&self) -> &str {
         &self.blob_name
@@ -2392,5 +2460,36 @@ mod tests {
         assert_eq!(align_up(0, 64), 0);
         assert_eq!(align_up(1, 64), 64);
         assert_eq!(align_up(4097, 4096), 8192);
+    }
+}
+
+#[cfg(test)]
+mod wire_value_tests {
+    use super::*;
+
+    /// ze_graph_ext.h:127-162 / :166-188 wire-value pins (the Stage-7b
+    /// l0diff differential exposed that the internal sequential
+    /// discriminants are NOT the C ABI values).
+    #[test]
+    fn precision_and_layout_wire_values() {
+        assert_eq!(ZeGraphArgumentPrecision::Fp32.to_wire(), 0x01);
+        assert_eq!(ZeGraphArgumentPrecision::Fp16.to_wire(), 0x02);
+        assert_eq!(ZeGraphArgumentPrecision::Uint16.to_wire(), 0x03);
+        assert_eq!(ZeGraphArgumentPrecision::Uint8.to_wire(), 0x04);
+        assert_eq!(ZeGraphArgumentPrecision::Bf16.to_wire(), 0x09);
+        assert_eq!(ZeGraphArgumentPrecision::Uint32.to_wire(), 0x0A);
+        assert_eq!(ZeGraphArgumentPrecision::Fp64.to_wire(), 0x0F);
+        assert_eq!(ZeGraphArgumentPrecision::Uint64.to_wire(), 0x10);
+        assert_eq!(ZeGraphArgumentPrecision::Nf4.to_wire(), 0x12);
+        assert_eq!(ZeGraphArgumentPrecision::Fp4E2M1.to_wire(), 0x18);
+        assert_eq!(ZeGraphArgumentLayout::Any.to_wire(), 0x00);
+        assert_eq!(ZeGraphArgumentLayout::NCHW.to_wire(), 0x01);
+        assert_eq!(ZeGraphArgumentLayout::NHWC.to_wire(), 0x02);
+        assert_eq!(ZeGraphArgumentLayout::NCDHW.to_wire(), 0x03);
+        assert_eq!(ZeGraphArgumentLayout::NDHWC.to_wire(), 0x04);
+        assert_eq!(ZeGraphArgumentLayout::C.to_wire(), 0x60);
+        assert_eq!(ZeGraphArgumentLayout::CHW.to_wire(), 0x80);
+        assert_eq!(ZeGraphArgumentLayout::NC.to_wire(), 0xC1);
+        assert_eq!(ZeGraphArgumentLayout::CN.to_wire(), 0xC2);
     }
 }

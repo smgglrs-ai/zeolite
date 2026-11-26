@@ -1,8 +1,8 @@
 //! level_zero_driver/source/cmdlist.{cpp,hpp} +
 //! source/immediate_cmdlist.{cpp,hpp} + api/ze_cmdlist.cpp —
-//! L0::CommandList / ImmediateCommandList (1:1; the graph append entries
-//! — appendGraphInitialize/appendGraphExecute — live in the graph
-//! extension files and are Stage 7b, as is the metric-query append pair).
+//! L0::CommandList / ImmediateCommandList (1:1), incl. the graph append
+//! entries (appendGraphInitialize/appendGraphExecute) and the metric-query
+//! append pair (Stage 7b).
 
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
@@ -48,9 +48,8 @@ pub struct CommandList {
     ctx: Arc<VpuDeviceContext>,
     /// The C++ shared_ptr<VPUJob>; the queue execution path shares it.
     vpu_job: Arc<Mutex<VpuJob>>,
-    /// cmdlist.hpp:204 — the graph-execute commands (mutable-command ids);
-    /// the graph appends are Stage 7b, so this stays empty until then.
-    inferences: Vec<*mut c_void>,
+    /// cmdlist.hpp:204 — the graph-execute commands (mutable-command ids).
+    inferences: std::cell::RefCell<Vec<*mut c_void>>,
     /// None = a regular CommandList; Some = ImmediateCommandList.
     immediate: Option<ImmediateData>,
 }
@@ -74,7 +73,7 @@ impl CommandList {
             is_mutable,
             ctx,
             vpu_job,
-            inferences: Vec::new(),
+            inferences: std::cell::RefCell::new(Vec::new()),
             immediate: None,
         })
     }
@@ -1031,7 +1030,7 @@ impl CommandList {
             match (*desc).flags {
                 ZE_MUTABLE_COMMAND_EXP_FLAG_GRAPH_ARGUMENT_DEPRECATED
                 | ZE_MUTABLE_COMMAND_EXP_FLAG_GRAPH_ARGUMENTS => {
-                    *p_command_id = self.inferences.len() as u64;
+                    *p_command_id = self.inferences.borrow().len() as u64;
                 }
                 flags => {
                     log_e!("Unsupported flag ({:#x}) in ze_mutable_command_id_exp_desc_t::flags.", flags);
@@ -1042,10 +1041,287 @@ impl CommandList {
         ZE_RESULT_SUCCESS
     }
 
-    /// cmdlist.cpp:896-922 updateMutableCommands — mutates graph-argument
-    /// commands; `inferences` is only populated by the graph appends
-    /// (Stage 7b), so this reports the empty-update argument error until
-    /// then.
+    /// cmdlist.cpp:523-553 appendGraphInitialize.
+    pub fn append_graph_initialize(
+        &self,
+        h_graph: crate::l0::graph::ze_graph_handle_t,
+        h_signal_event: ze_event_handle_t,
+        num_wait_events: u32,
+        ph_wait_events: *mut ze_event_handle_t,
+    ) -> ze_result_t {
+        let result = self.append_command_prologue(num_wait_events, ph_wait_events);
+        if result != ZE_RESULT_SUCCESS {
+            return result;
+        }
+
+        let graph = match unsafe { from_handle::<crate::l0::graph::Graph>(h_graph) } {
+            Some(g) => g,
+            None => {
+                log_e!("Graph object is NULL");
+                return ZE_RESULT_ERROR_UNINITIALIZED;
+            }
+        };
+
+        // graph->allocateGraphInitCommand(ctx) — the elf parser's empty
+        // command (elf_parser.cpp:1145-1152) is a job no-op; the Rust port
+        // returns the initialize result and no command.
+        let cmd = match graph.allocate_graph_init_command() {
+            Ok(cmd) => cmd,
+            Err(_) => {
+                log_e!("Graph-Initialize Command failed to be initialized!");
+                return ZE_RESULT_ERROR_UNINITIALIZED;
+            }
+        };
+        if let Some(cmd) = cmd {
+            if !self.vpu_job.lock().unwrap().append_command(cmd) {
+                log_e!("Failed to push Graph-Initialize command to list!");
+                return ZE_RESULT_ERROR_UNKNOWN;
+            }
+        }
+
+        let ret = self.append_command_epilogue(h_signal_event);
+        if ret == ZE_RESULT_SUCCESS {
+            log_m!(LOGM_CMDLIST, "Successfully appended graph initialize command to CommandList");
+        }
+        ret
+    }
+
+    /// cmdlist.cpp:555-594 appendGraphExecute.
+    pub fn append_graph_execute(
+        &self,
+        h_graph: crate::l0::graph::ze_graph_handle_t,
+        h_profiling_query: crate::l0::profiling_data::Handle,
+        h_signal_event: ze_event_handle_t,
+        num_wait_events: u32,
+        ph_wait_events: *mut ze_event_handle_t,
+    ) -> ze_result_t {
+        let result = self.append_command_prologue(num_wait_events, ph_wait_events);
+        if result != ZE_RESULT_SUCCESS {
+            return result;
+        }
+
+        let graph = match unsafe { from_handle::<crate::l0::graph::Graph>(h_graph) } {
+            Some(g) => g,
+            None => {
+                log_e!("Invalid graph handle");
+                return ZE_RESULT_ERROR_INVALID_NULL_HANDLE;
+            }
+        };
+
+        // cmdlist.cpp:568-576 — the profiling query is required when the
+        // graph has profiling output.
+        let profiling_query = if graph.get_profiling_output_size() != 0 {
+            match unsafe { from_handle::<crate::l0::profiling_data::GraphProfilingQuery>(h_profiling_query) } {
+                Some(q) => Some(q),
+                None => {
+                    log_e!("Invalid profiling query handle");
+                    return ZE_RESULT_ERROR_INVALID_NULL_HANDLE;
+                }
+            }
+        } else {
+            None
+        };
+
+        let cmd = match graph.allocate_graph_execute_command(profiling_query) {
+            Some(cmd) => cmd,
+            None => {
+                log_e!("Graph-Execute Command failed to be initialized!");
+                return ZE_RESULT_ERROR_UNINITIALIZED;
+            }
+        };
+        // cmdlist.hpp:204 — the graph-execute commands (mutable-command ids).
+        self.inferences.borrow_mut().push(Arc::into_raw(cmd.clone()) as *mut c_void);
+
+        let cmd = cmd as Arc<dyn Command>;
+        if !self.vpu_job.lock().unwrap().append_command(cmd) {
+            log_e!("Failed to push Graph-Execute command to list!");
+            return ZE_RESULT_ERROR_UNKNOWN;
+        }
+
+        let ret = self.append_command_epilogue(h_signal_event);
+        if ret == ZE_RESULT_SUCCESS {
+            log_m!(LOGM_CMDLIST, "Successfully appended graph execute command to CommandList");
+        }
+        ret
+    }
+
+    /// cmdlist.cpp:708-741 appendMetricQueryBegin.
+    pub fn append_metric_query_begin(
+        &self,
+        h_metric_query: crate::l0::metric::zet_metric_query_handle_t,
+    ) -> ze_result_t {
+        use crate::l0::metric::MetricQuery;
+        use crate::vpu::command::query_command::VpuQueryBeginCommand;
+
+        if h_metric_query.is_null() {
+            log_e!("MetricQuery handle is NULL");
+            return ZE_RESULT_ERROR_INVALID_NULL_HANDLE;
+        }
+
+        let result = self.append_command_prologue(0, std::ptr::null_mut());
+        if result != ZE_RESULT_SUCCESS {
+            return result;
+        }
+
+        let metric_query = unsafe { &*(h_metric_query as *mut MetricQuery) };
+        if !metric_query.is_group_activated() {
+            log_e!("MetricQuery ({:p}) Group is not activated! Please activate metric group before Query Begin command.", metric_query);
+            return ZE_RESULT_ERROR_DEPENDENCY_UNAVAILABLE;
+        }
+
+        let cmd = VpuQueryBeginCommand::create(
+            metric_query.metric_group_mask(),
+            metric_query.get_metric_addr_ptr() as *mut c_void,
+            metric_query.get_bo(),
+        );
+        let cmd = match cmd {
+            Some(cmd) => cmd,
+            None => {
+                log_e!("Failed to initialize metric query begin Command");
+                return ZE_RESULT_ERROR_UNINITIALIZED;
+            }
+        };
+
+        if !self.vpu_job.lock().unwrap().append_command(cmd) {
+            log_e!("Failed to push metric query begin command to list!");
+            return ZE_RESULT_ERROR_UNKNOWN;
+        }
+
+        log_m!(LOGM_CMDLIST, "Successfully appended metric query begin command to CommandList");
+        self.append_command_epilogue(std::ptr::null_mut())
+    }
+
+    /// cmdlist.cpp:743-771 appendMetricQueryEnd.
+    pub fn append_metric_query_end(
+        &self,
+        h_metric_query: crate::l0::metric::zet_metric_query_handle_t,
+        h_signal_event: ze_event_handle_t,
+        num_wait_events: u32,
+        ph_wait_events: *mut ze_event_handle_t,
+    ) -> ze_result_t {
+        use crate::l0::metric::MetricQuery;
+        use crate::vpu::command::query_command::VpuQueryEndCommand;
+
+        if h_metric_query.is_null() {
+            log_e!("MetricQuery handle is NULL");
+            return ZE_RESULT_ERROR_INVALID_NULL_HANDLE;
+        }
+
+        let metric_query = unsafe { &*(h_metric_query as *mut MetricQuery) };
+        if !metric_query.is_group_activated() {
+            log_e!("MetricQuery ({:p}) Group is not activated! Please activate metric group before Query End command.", metric_query);
+            return ZE_RESULT_ERROR_DEPENDENCY_UNAVAILABLE;
+        }
+
+        self.append_command_with_events(h_signal_event, num_wait_events, ph_wait_events, || {
+            VpuQueryEndCommand::create(
+                metric_query.metric_group_mask(),
+                metric_query.get_metric_addr_ptr() as *mut c_void,
+                metric_query.get_bo(),
+            )
+            .map(|c| c as Arc<dyn Command>)
+        })
+    }
+
+    /// cmdlist.cpp:798-874 getCommandUpdates (the pNext walker body).
+    fn get_command_updates(
+        p_next: *const c_void,
+        updates_map: &mut crate::vpu::command::command::ArgumentUpdatesMap,
+        inferences: &[*mut c_void],
+        prev_command_id: &mut i64,
+        prev_arg_index: &mut i32,
+    ) -> Option<*const c_void> {
+        unsafe {
+            let stype = *(p_next as *const u32);
+            match stype {
+                ZE_STRUCTURE_TYPE_MUTABLE_GRAPH_ARGUMENT_EXP_DESC
+                | ZE_STRUCTURE_TYPE_MUTABLE_GRAPH_ARGUMENT_EXP_DESC_DEPRECATED => {
+                    let desc = &*(p_next as *const ze_mutable_graph_argument_exp_desc_t);
+                    let command_id = desc.commandId;
+                    if command_id as usize >= inferences.len() {
+                        log_e!("Unable to mutate graph argument: invalid commandId {}", command_id);
+                        return None;
+                    }
+                    let arg_index = desc.argIndex;
+                    let command = inferences[command_id as usize];
+
+                    let update = updates_map.entry(arg_index).or_default();
+                    if update.ptr.is_some() {
+                        crate::log_w!(
+                            "Argument {} for command {} is being mutated more than once. Verify the values in ze_mutable_graph_argument_exp_desc_t structs",
+                            arg_index, command_id
+                        );
+                    }
+                    update.ptr = Some(desc.pArgValue as usize);
+                    log_m!(LOGM_CMDLIST, "Mutate GraphArgument[{}] = {:p}", arg_index, desc.pArgValue);
+
+                    *prev_command_id = command_id as i64;
+                    *prev_arg_index = arg_index as i32;
+                    Some(desc.pNext)
+                }
+                crate::l0::graph::ZE_STRUCTURE_TYPE_GRAPH_ARGUMENT_STRIDES => {
+                    let desc = &*(p_next as *const crate::l0::graph::ze_graph_argument_value_strides_t);
+
+                    if *prev_command_id == -1 || *prev_arg_index == -1 {
+                        log_e!("Unable to mutate graph argument strides. ze_mutable_graph_argument_exp_desc_t has to be present before ze_graph_argument_value_strides_t in structure chain");
+                        return None;
+                    }
+
+                    let command_id = *prev_command_id as usize;
+                    if command_id >= inferences.len() {
+                        log_e!("Unable to mutate graph argument's strides: invalid commandId {}", command_id);
+                        return None;
+                    }
+                    let arg_index = *prev_arg_index as u32;
+                    let _command = inferences[command_id];
+
+                    let mut strides: crate::vpu::command::command::ArgumentStrides =
+                        [0; crate::vpu::command::DEVICE_BUFFER_MAX_STRIDES];
+                    for i in 0..strides.len() {
+                        strides[i] = desc.userStrides[i];
+                    }
+                    let update = updates_map.entry(arg_index).or_default();
+                    if update.strides.is_some() {
+                        crate::log_w!(
+                            "Strides for argument {} for command {} are being mutated more than once.",
+                            arg_index, command_id
+                        );
+                    }
+                    update.strides = Some(strides);
+
+                    log_m!(LOGM_CMDLIST, "Mutate GraphArgument[{}]'s strides", arg_index);
+
+                    *prev_command_id = -1;
+                    *prev_arg_index = -1;
+                    Some(desc.pNext as *const c_void)
+                }
+                _ => {
+                    log_e!("Unsupported descriptor type ({:#x}) to mutate commands.", stype);
+                    None
+                }
+            }
+        }
+    }
+
+    /// cmdlist.cpp:876-885 gatherCommandUpdates.
+    fn gather_command_updates(
+        p_next: *const c_void,
+        updates_map: &mut crate::vpu::command::command::ArgumentUpdatesMap,
+        inferences: &[*mut c_void],
+    ) -> bool {
+        let mut command_id: i64 = -1;
+        let mut arg_index: i32 = -1;
+        let mut p = p_next;
+        while !p.is_null() {
+            match Self::get_command_updates(p, updates_map, inferences, &mut command_id, &mut arg_index) {
+                Some(next) => p = next,
+                None => return false,
+            }
+        }
+        true
+    }
+
+    /// cmdlist.cpp:887-921 updateMutableCommands.
     pub fn update_mutable_commands(&self, desc: *const ze_mutable_commands_exp_desc_t) -> ze_result_t {
         if !self.is_mutable {
             log_e!("Command list is not mutable. Unable to update mutable commands");
@@ -1056,9 +1332,30 @@ impl CommandList {
                 log_e!("ze_mutable_commands_exp_desc_t::flags must be 0");
                 return ZE_RESULT_ERROR_INVALID_ARGUMENT;
             }
+
+            let mut updates_map = crate::vpu::command::command::ArgumentUpdatesMap::new();
+            let inferences = self.inferences.borrow().clone();
+            if !Self::gather_command_updates((*desc).pNext, &mut updates_map, &inferences)
+                || updates_map.is_empty()
+                || inferences.is_empty()
+            {
+                log_e!("Unable to gather command updates. Verify the values in ze_mutable_commands_exp_desc_t struct");
+                return ZE_RESULT_ERROR_INVALID_ARGUMENT;
+            }
+
+            // The updates apply to the inference commands keyed by
+            // commandId (the C++ maps VPUCommand* → updates; the Rust maps
+            // them onto each inference in order).
+            for command_ptr in &inferences {
+                let command =
+                    &*((*command_ptr as *mut crate::vpu::command::inference_execute::VpuInferenceExecute).cast::<crate::vpu::command::inference_execute::VpuInferenceExecute>());
+                if !command.set_updates(&updates_map) {
+                    log_e!("Unable to set updates for command with type {:#x}", command.get_command_type());
+                    return ZE_RESULT_ERROR_INVALID_ARGUMENT;
+                }
+            }
         }
-        log_e!("Unable to gather command updates (graph extension is Stage 7b)");
-        ZE_RESULT_ERROR_INVALID_ARGUMENT
+        ZE_RESULT_SUCCESS
     }
 
     /// immediate_cmdlist.cpp:109-116 getIndex.
