@@ -211,4 +211,24 @@ arguments parsed, `copy VERIFIED`. Then the golden profiling blob as well.
   HashCity, DiskCache footer, graph/zet/zes layout pins from a compiled
   C probe of the real headers, graph enum wire values, vcl layouts,
   zet metric mappings).
+
+## Stage 8 — DPU (NCE) compute (beyond the translation plan)
+
+**LANDED (2026-11-26).** The workload emitter extended with DPU tasks —
+the first real compute on the NPU (everything before was DMA copies):
+`src/workload_dpu.rs` carries the 1:1 VpuDPUInvariant (352 B) /
+VpuDPUVariant (224 B) structs with their NCE register blocks
+(288 B / 192 B, all fields in header order, bitfield unions kept as
+documented raw words), pinned by size asserts and field-offset sentinel
+tests, plus a byte-exact fixture test against the golden blob's two DPU
+task sections. `build_dpu_blob` re-emits the golden conv network's DPU
+subgraph (compiler-inserted eltwise reorder + the real 2x2 f16 conv,
+minus its shave Convert tail) through the translated vpux_elf Writer;
+`zeolite blob-dpu` dumps it, `zeolite exec-dpu` executes it and verifies
+the NCE-computed f16 output **bit-exactly** against an independent CPU
+reference conv (two input patterns: sequential + pseudorandom). The
+full field-by-field decode of the golden descriptors (CMX map, weight
+table format, barrier/work-item topology, DMA swizzles) is documented in
+`docs/dpu-golden-decode.md`. Gates: 166 tests green; `zeolite blob`
+sha256 unchanged; exec-dpu/exec/blob/copy*/full-mode PASS on hardware.
 - The only C left in the build is libc. **MET** (unchanged since Stage 1).

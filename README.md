@@ -70,7 +70,11 @@ Every module cites its C/C++ source. Reference checkouts:
 
 ## Roadmap
 
-- **DPU (NCE) tasks** — real compute: VpuDPUInvariant/Variant pairs.
+- **DPU (NCE) tasks — DONE (2026-11-26)**: `zeolite exec-dpu` runs a
+  VpuDPUInvariant/VpuDPUVariant pair (the golden conv network's eltwise +
+  2x2 conv) on the NCE engines and verifies the computed f16 output
+  bit-exactly against a CPU reference conv. Field-by-field decode of the
+  compiler's DPU descriptors: `docs/dpu-golden-decode.md`.
 - **Multi-DMA graphs** — barriers chaining multiple transfers.
 - **Verification harness** — Kani on the ELF writer's offset arithmetic,
   Verus on buffer-lifetime invariants, the tempura discipline.

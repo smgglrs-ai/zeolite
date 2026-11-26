@@ -438,7 +438,7 @@ fn patch_next(out: &mut [u8], desc_off: usize, next: u64) {
 }
 
 /// Builds the VPU_SHT_NETDESC payload for a one-input/one-output network.
-fn build_network_metadata(input: &TensorRef, output: &TensorRef, arch_name: &str, blob_name: &str) -> Vec<u8> {
+pub fn build_network_metadata(input: &TensorRef, output: &TensorRef, arch_name: &str, blob_name: &str) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::new();
     let mut desc_offsets = Vec::new();
 
@@ -486,14 +486,14 @@ fn build_network_metadata(input: &TensorRef, output: &TensorRef, arch_name: &str
 
 /// VPU_SHT_PLATFORM_INFO payload: descriptor(count=1, elemSize=8) + u64 4
 /// (ArchKind::NPU4000, platform.hpp:34-47).
-fn build_platform_info() -> Vec<u8> {
+pub fn build_platform_info() -> Vec<u8> {
     let mut out = Vec::new();
     serial_element(&mut out, 1, 8, &4u64.to_le_bytes());
     out
 }
 
 /// 32-byte version note (section_header.hpp:93-99).
-fn build_version_note(name: &[u8; 4], note_type: u32, version: (u32, u32, u32)) -> Vec<u8> {
+pub fn build_version_note(name: &[u8; 4], note_type: u32, version: (u32, u32, u32)) -> Vec<u8> {
     let mut n = Vec::with_capacity(32);
     n.extend_from_slice(&4u32.to_le_bytes()); // n_namesz
     n.extend_from_slice(&16u32.to_le_bytes()); // n_descsz

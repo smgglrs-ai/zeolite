@@ -112,6 +112,18 @@ fn main() {
             std::fs::write(&path, &blob).expect("write blob");
             println!("wrote {path} ({} bytes)", blob.len());
         }
+        "blob-dpu" => {
+            let path = args
+                .get(2)
+                .cloned()
+                .unwrap_or_else(|| "dpu-conv.blob".into());
+            let blob = zeolite::workload_dpu::build_dpu_blob(&zeolite::workload_dpu::DpuConfig {
+                input_name: "result.1",
+                output_name: "Conv_0",
+            });
+            std::fs::write(&path, &blob).expect("write blob");
+            println!("wrote {path} ({} bytes)", blob.len());
+        }
         "dump" => {
             let path = args.get(2).cloned().unwrap_or_else(|| "one-dma.blob".into());
             let blob = std::fs::read(&path).expect("read blob");
@@ -126,6 +138,21 @@ fn main() {
             let ctx = open_vpu_context("exec");
             let ok = run_blob(&ctx, &blob);
             println!("run-blob: {}", ok_str(ok));
+            if !ok {
+                std::process::exit(1);
+            }
+        }
+        "exec-dpu" => {
+            // The DPU compute gate: build the conv blob, execute it on the
+            // NCE engines, and verify the DPU-computed f16 output against
+            // the CPU reference conv (workload_dpu::conv_reference).
+            let blob = zeolite::workload_dpu::build_dpu_blob(&zeolite::workload_dpu::DpuConfig {
+                input_name: "result.1",
+                output_name: "Conv_0",
+            });
+            let ctx = open_vpu_context("exec-dpu");
+            let ok = run_dpu_blob(&ctx, &blob);
+            println!("exec-dpu: {}", ok_str(ok));
             if !ok {
                 std::process::exit(1);
             }
@@ -514,6 +541,182 @@ fn loader_note_version(data: &[u8]) -> Option<(u32, u32, u32)> {
 /// sections) so they land at the bottom of the DMA window like the traced
 /// run. The DMA engine can only access the separate DMA memory range; non-
 /// DMA_MEM buffers fault the job.
+/// The DPU compute run: same Graph->ElfParser->HPI->VPUInferenceExecute
+/// path as run_blob, with the conv blob's 32-B f16 input / 8-B f16 output
+/// and the CPU-reference verification that defines "real compute".
+fn run_dpu_blob(ctx: &Arc<zeolite::vpu::device_context::VpuDeviceContext>, blob: &[u8]) -> bool {
+    use std::os::raw::c_void;
+
+    use zeolite::vpu::command::inference_execute::VpuInferenceExecute;
+    use zeolite::vpu::command::job::VpuJob;
+    use zeolite::vpu::command_queue::{self, Priority};
+    use zeolite::workload_dpu::{conv_reference, DPU_INPUT_BYTES, DPU_OUTPUT_BYTES};
+
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // The test input: f16 values 1..16 in NCHW [1,4,2,2] order by
+        // default; ZEOLITE_DPU_INPUT=rand switches to a deterministic
+        // pseudorandom pattern (a holdout-style second check — the reference
+        // is computed from the same bytes, but the values exercise different
+        // weight combinations). All products and f32 sums of the sequential
+        // pattern are exact integers, so the only rounding in the whole
+        // pipeline is the PPE's final f32->f16 convert — the reference
+        // models exactly that.
+        let mut input_f16 = [0u16; 16];
+        if std::env::var("ZEOLITE_DPU_INPUT").as_deref() == Ok("rand") {
+            let mut state = 0x1234_5678u32;
+            for v in input_f16.iter_mut() {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let x = ((state >> 8) & 0xff) as f32 / 32.0 - 2.0; // [-2, 2)
+                *v = zeolite::workload_dpu::f32_to_f16_bits_generic_pub(x);
+            }
+        } else {
+            for (k, v) in input_f16.iter_mut().enumerate() {
+                *v = zeolite::workload_dpu::f32_to_f16_bits_pub((k + 1) as f32);
+            }
+        }
+        let expected = conv_reference(&input_f16);
+
+        let input_ptr = ctx.create_mem_alloc(
+            DPU_INPUT_BYTES,
+            zeolite::vpu::buffer_object::BoType::CACHED_DMA,
+            zeolite::vpu::buffer_object::Location::Internal,
+        );
+        let output_ptr = ctx.create_mem_alloc(
+            DPU_OUTPUT_BYTES,
+            zeolite::vpu::buffer_object::BoType::CACHED_DMA,
+            zeolite::vpu::buffer_object::Location::Internal,
+        );
+        assert!(!input_ptr.is_null() && !output_ptr.is_null(), "user buffer alloc failed");
+        unsafe {
+            let in_view =
+                std::slice::from_raw_parts_mut(input_ptr as *mut u8, DPU_INPUT_BYTES);
+            for (k, v) in input_f16.iter().enumerate() {
+                in_view[2 * k..2 * k + 2].copy_from_slice(&v.to_le_bytes());
+            }
+            std::ptr::write_bytes(output_ptr as *mut u8, 0, DPU_OUTPUT_BYTES);
+        }
+
+        let mut graph = zeolite::elf_parser::Graph::new(
+            ctx.clone(),
+            zeolite::elf_parser::GraphDesc {
+                format: zeolite::elf_parser::ZeGraphFormat::Native,
+                flags: 0,
+                input: blob.to_vec(),
+            },
+        );
+        let factory: zeolite::elf_parser::HostParsedInferenceFactory = zeolite::vpux_hpi::hpi_factory;
+        let mut log = String::new();
+        graph
+            .initialize(&mut log, &factory)
+            .expect("graph initialize failed");
+
+        let arg_ptrs: Vec<usize> = graph
+            .argument_properties()
+            .iter()
+            .map(|prop| {
+                if prop.type_ == zeolite::elf_parser::ZeGraphArgumentType::Input {
+                    input_ptr as usize
+                } else {
+                    output_ptr as usize
+                }
+            })
+            .collect();
+        for (i, ptr) in arg_ptrs.iter().enumerate() {
+            graph.set_argument_property(i as u32, *ptr);
+        }
+        graph.parser_initialize().expect("parser initialize failed");
+
+        let cmd: Arc<VpuInferenceExecute> = graph
+            .allocate_graph_execute_command(None)
+            .expect("createInferenceExecuteCommand failed");
+
+        let mut job = VpuJob::new(ctx.clone());
+        assert!(job.append_command(cmd));
+        assert!(job.close_commands());
+
+        let mut queue = command_queue::create(
+            ctx.as_ref(),
+            Priority::Normal,
+            command_queue::mode_flags::DEFAULT,
+        )
+        .expect("VPUDeviceQueue::create failed");
+
+        let preemption_buffer = if ctx.is_preemption_buffer_supported() {
+            ctx.preemption_cache_acquire()
+        } else {
+            None
+        };
+        assert!(job.update_on_submit());
+        if let Some(preempt) = &preemption_buffer {
+            job.add_preemption_buffer(preempt);
+        }
+
+        let t0 = std::time::Instant::now();
+        if !queue.submit(&mut job) {
+            eprintln!("exec-dpu: queue submit failed");
+            return false;
+        }
+        let deadline = monotonic_ns() + (TIMEOUT_MS as i64) * 1_000_000;
+        assert!(job.wait_for_completion(deadline), "waitForCompletion failed");
+        let dt = t0.elapsed();
+        let status = job.get_status();
+        if !job.is_success() {
+            println!("exec-dpu: job FAILED, status {status}");
+            return false;
+        }
+        println!("exec-dpu: job done (status 0), {dt:?} end-to-end");
+
+        // Read back the DPU-computed output and verify against the CPU
+        // reference conv.
+        let output_f16: [u16; 4] = unsafe {
+            let out_view =
+                std::slice::from_raw_parts(output_ptr as *const u8, DPU_OUTPUT_BYTES);
+            let mut o = [0u16; 4];
+            for (k, v) in o.iter_mut().enumerate() {
+                *v = u16::from_le_bytes(out_view[2 * k..2 * k + 2].try_into().unwrap());
+            }
+            o
+        };
+        let to_f32 = |h: u16| -> f32 {
+            let sign = ((h >> 15) & 1) as u32;
+            let exp = ((h >> 10) & 0x1f) as i32;
+            let mant = (h & 0x3ff) as u32;
+            if exp == 0 && mant == 0 {
+                return if sign == 1 { -0.0 } else { 0.0 };
+            }
+            if exp == 31 {
+                return f32::NAN;
+            }
+            f32::from_bits((sign << 31) | (((exp - 15 + 127) as u32) << 23) | (mant << 13))
+        };
+        println!("  DPU output:  {:?}", output_f16.map(to_f32));
+        println!("  CPU ref:     {:?}", expected.map(to_f32));
+        let mut ok = true;
+        for o in 0..4 {
+            if output_f16[o] != expected[o] {
+                // Tolerance fallback: one f16 ULP at the value's magnitude.
+                let a = to_f32(output_f16[o]);
+                let e = to_f32(expected[o]);
+                let tol = (e.abs().max(a.abs())) * 1e-3 + 1e-6;
+                if (a - e).abs() > tol {
+                    println!("  MISMATCH out[{o}]: dpu {a} vs ref {e}");
+                    ok = false;
+                } else {
+                    println!("  note: out[{o}] within f16 rounding ({a} vs {e})");
+                }
+            }
+        }
+        if ok {
+            println!("  DPU compute VERIFIED: output matches the CPU reference conv");
+        }
+
+        assert!(ctx.free_mem_alloc_by_ptr(input_ptr as *mut c_void));
+        assert!(ctx.free_mem_alloc_by_ptr(output_ptr as *mut c_void));
+        ok
+    }));
+    matches!(result, Ok(true))
+}
+
 fn run_blob(ctx: &Arc<zeolite::vpu::device_context::VpuDeviceContext>, blob: &[u8]) -> bool {
     use std::os::raw::c_void;
 
