@@ -1253,3 +1253,143 @@ mod tests {
         assert!(Writer::write_raw_bytes_to_storage_vector(&mut storage, 8, 4, &[0; 4]).is_ok());
     }
 }
+
+// --- Kani harnesses (verification pass; translation frozen) ------------------------
+//
+// The section-layout arithmetic of prepareWriter (writer.cpp:37-80, the
+// E#136376 alignment accounting) and the write bounds of
+// writeRawBytesToStorageVector (writer.cpp:191-205).
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    /// writeRawBytesToStorageVector never panics for ANY offset/length pair:
+    /// out-of-bounds requests take the Err path, in-bounds ones write exactly
+    /// the source bytes (checked by comparing the mutated prefix).
+    /// (unwind bound required: the untouched-prefix check loops over the
+    /// symbolic offset -- without it CBMC's unrolling diverges.)
+    #[kani::proof]
+    #[kani::unwind(32)]
+    fn write_raw_bytes_bounds_all_inputs() {
+        let mut storage = [0u8; 16];
+        let source = [1u8, 2, 3, 4];
+        let offset: usize = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= 4);
+        kani::assume(offset <= 16);
+
+        let result = Writer::write_raw_bytes_to_storage_vector(&mut storage, 16, offset, &source[..len]);
+
+        // writer.cpp:199-200: ok iff offset < len(storage) AND the write fits
+        if offset < 16 && offset + len <= 16 {
+            assert!(result.is_ok());
+            assert_eq!(result.unwrap(), offset + len);
+            assert_eq!(&storage[offset..offset + len], &source[..len]);
+            // bytes outside the written range are untouched
+            for i in 0..offset {
+                assert_eq!(storage[i], 0);
+            }
+        } else {
+            assert!(result.is_err());
+        }
+    }
+
+    // --- EXTRACTION (writer.cpp:47-79) --------------------------------------
+    //
+    // prepareWriter/generateELF themselves are NOT directly harnessable:
+    // even a fully concrete Writer::new + prepare_writer run exceeds 10 min
+    // in Kani 0.67 BMC (the String/Vec heap substrate -- name clones, Vec
+    // extend/reserve -- explodes the solver; probe recorded 2026-11-26).
+    // Following the mission's extraction rule, the offset-accounting loop is
+    // lifted VERBATIM from prepare_writer (same statement order, E#136376
+    // alignment accounting included) with the Section struct collapsed to
+    // its (kind, size, align) triple. The write bounds of the serialization
+    // step ARE directly harnessed above (write_raw_bytes_bounds_all_inputs).
+
+    /// The writer.cpp:53-79 accounting, 1:1 on (kind, size, align) triples.
+    /// Returns (data_offset, total_binary_size, assigned sh_offset per
+    /// section; None = no offset assigned, the Empty/zero-size quirk).
+    fn extracted_prepare_layout(
+        sections: &[(bool, u64, u64)], // (is_empty_kind, size, addr_align)
+        ehsize: usize,
+        shentsize: usize,
+    ) -> (usize, usize, Vec<Option<u64>>) {
+        let shnum = sections.len();
+        let mut cur_offset = ehsize;
+        let mut e_shoff = 0usize;
+        if shnum != 0 {
+            e_shoff = align_up(cur_offset, shentsize);
+            cur_offset = e_shoff;
+        }
+        cur_offset += shnum * shentsize;
+
+        let data_offset = cur_offset;
+        let mut total_binary_size = cur_offset;
+
+        let mut offsets = Vec::with_capacity(shnum);
+        for i in 0..sections.len() {
+            let (_, _, align) = sections[i];
+            total_binary_size = align_up(total_binary_size, align as usize);
+            let is_not_empty_section = !sections[i].0;
+            let has_data = sections[i].1 != 0;
+            if is_not_empty_section && has_data {
+                offsets.push(Some(total_binary_size as u64));
+                total_binary_size += sections[i].1 as usize;
+            } else {
+                offsets.push(None);
+            }
+        }
+        (data_offset, total_binary_size, offsets)
+    }
+
+    /// For EVERY section list (sizes, alignments, kinds) the extracted
+    /// accounting satisfies the invariants the reader's
+    /// validateNoSectionsOverlap (reader.hpp:205-247) later relies on:
+    /// sections fit in the blob, assigned offsets honor alignment, data
+    /// ranges are monotonically increasing and non-overlapping, and the
+    /// section header table sits fully inside the blob before any data.
+    #[kani::proof]
+    #[kani::unwind(8)] // N=4 fixed: init/layout/check loops are 0..4 (+1 each)
+    fn prepare_layout_invariants_all_inputs() {
+        const N: usize = 4;
+        let mut sections: [(bool, u64, u64); N] = [(false, 0, 1); N];
+        for i in 0..N {
+            let size: u64 = kani::any();
+            let align: u64 = kani::any();
+            let is_empty: bool = kani::any();
+            kani::assume(size <= 1024);
+            // legal ELF alignments only (0/1 = no constraint, else pow2)
+            kani::assume(align <= 1024);
+            kani::assume(align == 0 || align == 1 || (align & (align - 1)) == 0);
+            // keep align_up's size + alignment - 1 inside u64
+            kani::assume(size <= u64::MAX - align);
+            sections[i] = (is_empty, size, align);
+        }
+
+        let (data_offset, total, offsets) = extracted_prepare_layout(&sections, 64, 64);
+
+        // data starts after ELF header + section header table
+        assert!(data_offset == 64 + N * 64);
+        assert!(total >= data_offset);
+
+        let mut prev_end = data_offset;
+        for i in 0..N {
+            let (is_empty, size, align) = sections[i];
+            let norm = if align == 0 { 1 } else { align };
+            if let Some(off) = offsets[i] {
+                // only non-empty sections with data get offsets
+                assert!(!is_empty && size > 0);
+                assert!(off as usize >= prev_end); // monotonic, non-overlap
+                assert!(off as u64 % norm == 0); // alignment honored
+                assert!(off as usize + size as usize <= total); // fits
+                prev_end = off as usize + size as usize;
+            } else {
+                // the no-offset quirk: empty kind or zero size
+                assert!(is_empty || size == 0);
+            }
+        }
+        // the accounting never loses sections
+        assert_eq!(offsets.len(), N);
+    }
+}

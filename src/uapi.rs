@@ -380,3 +380,81 @@ mod tests {
         assert_eq!(size_of::<DrmIvpuMetricStreamerStop>(), 8); // ivpu_accel.h:578
     }
 }
+
+// --- Kani harnesses (verification pass; translation frozen) ------------------------
+//
+// The DRM ioctl request encoding is the ABI the kernel validates: a decode
+// of an encoded request must recover exactly the (dir, type, nr, size)
+// tuple for every value in the encodable domain.
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    // asm-generic/ioctl.h decode (IOC_NR/TYPE/SIZE/DIR extracts).
+    fn ioc_nr(cmd: u64) -> u8 {
+        ((cmd >> IOC_NR_SHIFT) & 0xff) as u8
+    }
+    fn ioc_type(cmd: u64) -> u8 {
+        ((cmd >> IOC_TYPE_SHIFT) & 0xff) as u8
+    }
+    fn ioc_size(cmd: u64) -> u16 {
+        ((cmd >> IOC_SIZE_SHIFT) & 0x3fff) as u16
+    }
+    fn ioc_dir(cmd: u64) -> u32 {
+        ((cmd >> IOC_DIR_SHIFT) & 0x3) as u32
+    }
+
+    /// For every valid (dir, type, nr, size) tuple, decode(encode(x)) == x.
+    #[kani::proof]
+    fn ioctl_encode_decode_roundtrip() {
+        let dir: u32 = kani::any();
+        let ty: u8 = kani::any();
+        let nr: u8 = kani::any();
+        let size: usize = kani::any();
+        kani::assume(dir <= 0x3); // IOC_DIR_BITS = 2
+        kani::assume(size <= 0x3fff); // IOC_SIZE_BITS = 14
+
+        let cmd = ioc(dir, ty, nr, size);
+        assert_eq!(ioc_dir(cmd), dir);
+        assert_eq!(ioc_type(cmd), ty);
+        assert_eq!(ioc_nr(cmd), nr);
+        assert_eq!(ioc_size(cmd) as usize, size);
+    }
+
+    /// iow / iowr pin the direction bits exactly (asm-generic: _IOW=WRITE,
+    /// _IOWR=WRITE|READ); every ioctl constant in this file is built from
+    /// these two.
+    #[kani::proof]
+    fn iow_iowr_direction_bits() {
+        let ty: u8 = kani::any();
+        let nr: u8 = kani::any();
+        let size: usize = kani::any();
+        kani::assume(size <= 0x3fff);
+
+        assert_eq!(ioc_dir(iow(ty, nr, size)), IOC_WRITE);
+        assert_eq!(ioc_dir(iowr(ty, nr, size)), IOC_WRITE | IOC_READ);
+        // and the payload fields survive both wrappers
+        assert_eq!(ioc_type(iow(ty, nr, size)), ty);
+        assert_eq!(ioc_nr(iow(ty, nr, size)), nr);
+        assert_eq!(ioc_size(iow(ty, nr, size)) as usize, size);
+        assert_eq!(ioc_type(iowr(ty, nr, size)), ty);
+        assert_eq!(ioc_nr(iowr(ty, nr, size)), nr);
+        assert_eq!(ioc_size(iowr(ty, nr, size)) as usize, size);
+    }
+
+    /// The concrete ioctl numbers used by the driver surface decode back to
+    /// their declared (nr, size) — guards a struct-size change silently
+    /// changing the request number (the kernel would answer ENOTTY).
+    #[kani::proof]
+    fn concrete_ioctl_numbers_decode() {
+        assert_eq!(ioc_nr(IOCTL_IVPU_GET_PARAM), DRM_COMMAND_BASE + DRM_IVPU_GET_PARAM);
+        assert_eq!(ioc_size(IOCTL_IVPU_GET_PARAM) as usize, size_of::<DrmIvpuParam>());
+        assert_eq!(ioc_nr(IOCTL_IVPU_SUBMIT), DRM_COMMAND_BASE + DRM_IVPU_SUBMIT);
+        assert_eq!(ioc_size(IOCTL_IVPU_SUBMIT) as usize, size_of::<DrmIvpuSubmit>());
+        assert_eq!(ioc_nr(IOCTL_IVPU_BO_CREATE), DRM_COMMAND_BASE + DRM_IVPU_BO_CREATE);
+        assert_eq!(ioc_size(IOCTL_IVPU_BO_CREATE) as usize, size_of::<DrmIvpuBoCreate>());
+        assert_eq!(ioc_dir(IOCTL_IVPU_SUBMIT), IOC_WRITE);
+        assert_eq!(ioc_dir(IOCTL_IVPU_GET_PARAM), IOC_WRITE | IOC_READ);
+    }
+}

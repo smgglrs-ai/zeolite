@@ -906,3 +906,177 @@ mod tests {
         assert_eq!(dim1, 0); // aliases list_size — must stay 0 for 1D
     }
 }
+
+// --- Kani harnesses (verification pass; translation frozen) ------------------------
+//
+// The SerialDescriptor chain arithmetic the deserializer's validation
+// preconditions are built on (serial_struct_base.hpp:181-339).
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    /// serial_element for ANY element count/size: the emitted chunk is
+    /// 8-byte aligned, the descriptor bytes carry count/esize unchanged
+    /// (little-endian layout pinned by re-reading), and data_offset is the
+    /// ABSOLUTE offset of the payload (= 32 here: the single element is
+    /// pushed at buffer offset 0; serial_struct_base.hpp:277).
+    /// (data_len is CONCRETE -- a symbolic-length Vec collect blew the
+    /// 10-min cap; the payload-length dependence is covered by the
+    /// concrete unaligned/aligned lengths below.)
+    #[kani::proof]
+    #[kani::unwind(48)]
+    fn serial_element_layout_invariants() {
+        let element_count: u64 = kani::any();
+        let element_size: u64 = kani::any();
+        kani::assume(element_count <= 8);
+        kani::assume(element_size <= 64);
+
+        // 9 = unaligned (exercises the 7-byte pad), 16 = aligned
+        for data_len in [9usize, 16usize] {
+            let data: Vec<u8> = vec![0xA5u8; data_len];
+
+            let mut out: Vec<u8> = Vec::new();
+            serial_element(&mut out, element_count, element_size, &data);
+
+            // 32-byte descriptor + data + padding to 8
+            assert!(out.len() >= 32);
+            assert!(out.len() % 8 == 0);
+            assert!(out.len() >= 32 + data_len);
+            assert!(out.len() - 32 - data_len < 8);
+
+            // descriptor fields (SerialDescriptor is packed, LE)
+            let data_offset = u64::from_le_bytes(out[0..8].try_into().unwrap());
+            let next_desc = u64::from_le_bytes(out[8..16].try_into().unwrap());
+            let count = u64::from_le_bytes(out[16..24].try_into().unwrap());
+            let esize = u64::from_le_bytes(out[24..32].try_into().unwrap());
+            assert_eq!(data_offset, 32); // absolute: pushed at offset 0
+            assert_eq!(next_desc, 0); // patched later by the chain
+            assert_eq!(count, element_count);
+            assert_eq!(esize, element_size);
+            // the data payload survives verbatim
+            assert_eq!(&out[32..32 + data_len], &data[..]);
+        }
+    }
+
+    /// patch_next writes the chain link into exactly the next_desc_offset
+    /// slot (bytes [8,16) of the descriptor) for every descriptor position
+    /// and target -- the deserializer walks this field.
+    #[kani::proof]
+    #[kani::unwind(128)]
+    fn patch_next_targets_next_desc_field() {
+        let desc_off: usize = kani::any();
+        let next: u64 = kani::any();
+        let base_len: usize = kani::any();
+        kani::assume(desc_off <= 64);
+        kani::assume(base_len <= 8);
+
+        let mut out = vec![0xAAu8; desc_off + 32 + base_len];
+        patch_next(&mut out, desc_off, next);
+
+        let field = u64::from_le_bytes(out[desc_off + 8..desc_off + 16].try_into().unwrap());
+        assert_eq!(field, next);
+        // everything outside [desc_off+8, desc_off+16) untouched
+        for (i, &b) in out.iter().enumerate() {
+            if i < desc_off + 8 || i >= desc_off + 16 {
+                assert_eq!(b, 0xAA);
+            }
+        }
+    }
+
+    /// A chain of three serial_elements linked by patch_next: every
+    /// descriptor's data_offset is the ABSOLUTE buffer offset of the
+    /// payload (serial_struct_base.hpp:277, mDataOffset = dataBufferDesc
+    /// .mOffset -- NOT descriptor-relative), so data lies strictly after
+    /// its own descriptor; links land on 8-aligned descriptor boundaries;
+    /// following the chain from the first descriptor visits all three.
+    #[kani::proof]
+    #[kani::unwind(64)]
+    fn serial_chain_links_land_on_descriptors() {
+        let mut out: Vec<u8> = Vec::new();
+        let mut offs: Vec<usize> = Vec::new();
+        for k in 0..3 {
+            let element_size = [IDENTIFICATION_SIZE as u64, 12u64, 8u64][k];
+            let data = vec![k as u8; element_size as usize];
+            offs.push(out.len());
+            serial_element(&mut out, 1, element_size, &data);
+        }
+        for i in 0..2 {
+            patch_next(&mut out, offs[i], offs[i + 1] as u64);
+        }
+
+        // walk the chain
+        let mut cur = offs[0];
+        let mut visited = 0;
+        loop {
+            assert!(cur + 32 <= out.len());
+            let next = u64::from_le_bytes(out[cur + 8..cur + 16].try_into().unwrap());
+            let data_offset = u64::from_le_bytes(out[cur..cur + 8].try_into().unwrap());
+            // data_offset is absolute and points past this descriptor
+            // (the payload follows the 32-byte descriptor head)
+            assert_eq!(data_offset, (cur + 32) as u64);
+            assert!(data_offset as usize <= out.len());
+            visited += 1;
+            if next == 0 {
+                break;
+            }
+            cur = next as usize;
+        }
+        assert_eq!(visited, 3);
+        // all descriptor starts are 8-aligned (chain invariant the runtime
+        // assumes when reinterpreting SerialDescriptor out of the section)
+        for &o in &offs {
+            assert!(o % 8 == 0);
+        }
+    }
+
+    /// build_network_metadata over fixed tensor names: the produced chain
+    /// satisfies the same link/boundary invariants and the total length
+    /// is a multiple of 8 (the section is 8-aligned).
+    ///
+    /// TOO BIG for Kani 0.67 / CBMC on a 30 GB host (recorded 2026-11-26):
+    /// the harness input is fully concrete, but the Vec/String substrate
+    /// of build_network_metadata (512-byte ident buffer, str copies,
+    /// Vec extends) yields a 224,981-step program expression and OOMs in
+    /// propositional reduction under the 8 GB cap -- at ANY unwind bound
+    /// (512 and 48 produce byte-identical step counts; the cost is the
+    /// heap modeling, not loop unrolling). This is execution, not
+    /// bounded verification -- Kani is the wrong tool for it. Coverage
+    /// instead: (a) serial_chain_links_land_on_descriptors proves the
+    /// same chain-walk invariants bit-exactly on the serial_element /
+    /// patch_next path, (b) the byte-exact cargo test pins
+    /// build_network_metadata's output, (c) the Verus serial_chain module
+    /// proves chain termination/alignment for ALL chains.
+    /// The #[kani::proof] attribute is therefore REMOVED (Kani 0.67 has
+    /// no disabled-marker); the body is kept for reference under cfg(kani).
+    #[allow(dead_code)]
+    fn network_metadata_chain_invariants() {
+        let input = TensorRef::new_1d("in", 16, DTYPE_U8);
+        let output = TensorRef::new_1d("out", 16, DTYPE_U8);
+        let out = build_network_metadata(&input, &output, "NPU4000", "zeolite-one-dma");
+
+        assert!(!out.is_empty());
+        assert!(out.len() % 8 == 0);
+        // first descriptor at 0, data at +32
+        assert_eq!(u64::from_le_bytes(out[0..8].try_into().unwrap()), 32);
+        // walk the whole chain; every link lands inside the buffer at an
+        // 8-aligned offset with 32 bytes of descriptor headroom
+        let mut cur = 0usize;
+        let mut hops = 0;
+        loop {
+            assert!(cur + 32 <= out.len());
+            let next = u64::from_le_bytes(out[cur + 8..cur + 16].try_into().unwrap());
+            hops += 1;
+            if next == 0 {
+                break;
+            }
+            assert!(next as usize + 32 <= out.len());
+            assert!(next % 8 == 0);
+            cur = next as usize;
+            assert!(hops < 32); // no cycles (bounded chain)
+        }
+        // SerialMetadata fixed order: ident, resource requirements, 4 tensor
+        // refs, 4 empty = 10 descriptors
+        assert_eq!(hops, 10);
+    }
+}

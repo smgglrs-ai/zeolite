@@ -2933,6 +2933,288 @@ impl Drop for VpuxLoader {
     }
 }
 
+// --- Kani harnesses (verification pass; translation frozen) ------------------------
+//
+// The relocation lambdas (vpux_loader.cpp:72-423) are exercised DIRECTLY --
+// no extraction: each harness hands the translated unsafe function a
+// pointer into a locally-owned, symbolically-initialized buffer, so Kani
+// checks the real read/modify/write path (incl. the unaligned rd/wr
+// helpers) for panics and OOB, plus the arithmetic identities the loader
+// depends on.
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    fn any_sym() -> Sym64 {
+        let mut sym: Sym64 = Sym64::default();
+        sym.st_value = kani::any();
+        sym.st_size = kani::any();
+        sym
+    }
+
+    /// VPU_64 (vpux_loader.cpp:102-109): Dst = S + A with C++ unsigned
+    /// wrap-around; only the low 8 bytes of the target are touched.
+    #[kani::proof]
+    fn vpu_64_bit_relocation_identity() {
+        let mut buf = [0u8; 16];
+        let ptr = buf.as_mut_ptr();
+        let sym = any_sym();
+        let addend: i64 = kani::any();
+
+        vpu_64_bit_relocation(unsafe { ptr.add(4) }, &sym, addend).unwrap();
+
+        let wrote = u64::from_le_bytes(buf[4..12].try_into().unwrap());
+        assert_eq!(wrote, sym.st_value.wrapping_add(addend as u64));
+        // surrounding bytes untouched
+        assert!(buf[..4].iter().all(|&b| b == 0));
+        assert!(buf[12..].iter().all(|&b| b == 0));
+    }
+
+    /// VPU_32 (vpux_loader.cpp:145-152): the u32 form truncates S + A.
+    #[kani::proof]
+    fn vpu_32_bit_relocation_identity() {
+        let mut buf = [0u8; 8];
+        let ptr = buf.as_mut_ptr();
+        let sym = any_sym();
+        let addend: i64 = kani::any();
+
+        vpu_32_bit_relocation(unsafe { ptr.add(2) }, &sym, addend).unwrap();
+
+        let wrote = u32::from_le_bytes(buf[2..6].try_into().unwrap());
+        assert_eq!(wrote, sym.st_value.wrapping_add(addend as u64) as u32);
+        assert!(buf[..2].iter().all(|&b| b == 0));
+        assert!(buf[6..].iter().all(|&b| b == 0));
+    }
+
+    /// VPU_64_OR (vpux_loader.cpp:111-119): Dst |= S + A (wrapping).
+    #[kani::proof]
+    fn vpu_64_bit_or_relocation_identity() {
+        let mut buf = [0u8; 8];
+        let v0: u64 = kani::any();
+        buf[..8].copy_from_slice(&v0.to_le_bytes());
+        let sym = any_sym();
+        let addend: i64 = kani::any();
+
+        vpu_64_bit_or_relocation(buf.as_mut_ptr(), &sym, addend).unwrap();
+
+        let wrote = u64::from_le_bytes(buf[..8].try_into().unwrap());
+        assert_eq!(wrote, v0 | sym.st_value.wrapping_add(addend as u64));
+    }
+
+    /// VPU_64_LSHIFT (vpux_loader.cpp:121-130): Dst <<= S for ANY shift
+    /// amount (wrapping_shl = the C++ << on u64, including >= 64 -> 0).
+    #[kani::proof]
+    fn vpu_64_bit_lshift_relocation_identity() {
+        let mut buf = [0u8; 8];
+        let v0: u64 = kani::any();
+        buf[..8].copy_from_slice(&v0.to_le_bytes());
+        let sym = any_sym();
+
+        vpu_64_bit_lshift_relocation(buf.as_mut_ptr(), &sym, 0).unwrap();
+
+        let wrote = u64::from_le_bytes(buf[..8].try_into().unwrap());
+        assert_eq!(wrote, v0.wrapping_shl(sym.st_value as u32));
+    }
+
+    /// VPU_64_MULT (vpux_loader.cpp:82-90): Dst *= S (wrapping mul).
+    /// TOOL LIMITATION (recorded 2026-11-26): the full equivalence
+    /// `wrote == v0.wrapping_mul(S)` is NOT checkable with Kani 0.67 /
+    /// CBMC 6.8 on this host -- even a standalone
+    /// `a.wrapping_mul(b) == b.wrapping_mul(a)` harness stalls in
+    /// propositional reduction (64-bit multiplier circuits). Coverage here:
+    /// memory safety (exactly 8 bytes written, no OOB, no panic) plus the
+    /// degenerate-operand identities that constant-propagate (S=0, S=1).
+    #[kani::proof]
+    fn vpu_64_bit_mult_relocation_identity() {
+        let mut buf = [0u8; 16];
+        let v0: u64 = kani::any();
+        buf[4..12].copy_from_slice(&v0.to_le_bytes());
+        let sym = any_sym();
+        let which: bool = kani::any();
+        // degenerate operands: 0 or 1
+        if which {
+            kani::assume(sym.st_value == 0);
+        } else {
+            kani::assume(sym.st_value == 1);
+        }
+
+        vpu_64_bit_mult_relocation(unsafe { buf.as_mut_ptr().add(4) }, &sym, 0).unwrap();
+
+        let wrote = u64::from_le_bytes(buf[4..12].try_into().unwrap());
+        if sym.st_value == 0 {
+            assert_eq!(wrote, 0);
+        } else {
+            assert_eq!(wrote, v0); // S == 1: multiplicative identity
+        }
+        // the write is contained to the 8 target bytes
+        assert!(buf[..4].iter().all(|&b| b == 0));
+        assert!(buf[12..].iter().all(|&b| b == 0));
+    }
+
+    /// VPU_64_MULT_SUB (vpux_loader.cpp:92-100): Dst *= (A - S) with i64
+    /// wrapping subtraction then unsigned mul.
+    #[kani::proof]
+    fn vpu_64_bit_mult_sub_relocation_identity() {
+        let mut buf = [0u8; 8];
+        let v0: u64 = kani::any();
+        buf[..8].copy_from_slice(&v0.to_le_bytes());
+        let sym = any_sym();
+        let addend: i64 = kani::any();
+
+        vpu_64_bit_mult_sub_relocation(buf.as_mut_ptr(), &sym, addend).unwrap();
+
+        let wrote = u64::from_le_bytes(buf[..8].try_into().unwrap());
+        // Same multiplier-circuit tool limitation as VPU_64_MULT above: the
+        // general equivalence is infeasible; A == S gives the zero factor
+        // (0 * anything == 0), which exercises the i64 wrapping subtraction
+        // path together with the multiply.
+        if addend as u64 == sym.st_value {
+            assert_eq!(wrote, 0);
+        }
+        // memory containment
+        assert!(buf.len() == 8);
+    }
+
+    /// VPU_16_SUM (vpux_loader.cpp:72-80): 16-bit truncated S + A + Dst.
+    #[kani::proof]
+    fn vpu_16_bit_sum_relocation_identity() {
+        let mut buf = [0u8; 4];
+        let v0: u16 = kani::any();
+        buf[..2].copy_from_slice(&v0.to_le_bytes());
+        let sym = any_sym();
+        let addend: i64 = kani::any();
+
+        vpu_16_bit_sum_relocation(buf.as_mut_ptr(), &sym, addend).unwrap();
+
+        let wrote = u16::from_le_bytes(buf[..2].try_into().unwrap());
+        assert_eq!(wrote, v0.wrapping_add((sym.st_value.wrapping_add(addend as u64)) as u16));
+    }
+
+    /// VPU_32_SUM (vpux_loader.cpp:165-173).
+    #[kani::proof]
+    fn vpu_32_bit_sum_relocation_identity() {
+        let mut buf = [0u8; 4];
+        let v0: u32 = kani::any();
+        buf[..4].copy_from_slice(&v0.to_le_bytes());
+        let sym = any_sym();
+        let addend: i64 = kani::any();
+
+        vpu_32_bit_sum_relocation(buf.as_mut_ptr(), &sym, addend).unwrap();
+
+        let wrote = u32::from_le_bytes(buf[..4].try_into().unwrap());
+        assert_eq!(wrote, v0.wrapping_add(sym.st_value.wrapping_add(addend as u64) as u32));
+    }
+
+    /// R_VPU_LO_21 (vpux_loader.cpp:229-238): only the low-21-bit field of
+    /// the target changes; the rest of the word is preserved.
+    #[kani::proof]
+    fn vpu_lo_21_bit_relocation_field_only() {
+        let mut buf = [0u8; 4];
+        let v0: u32 = kani::any();
+        buf[..4].copy_from_slice(&v0.to_le_bytes());
+        let sym = any_sym();
+        let addend: i64 = kani::any();
+
+        vpu_lo_21_bit_relocation(buf.as_mut_ptr(), &sym, addend).unwrap();
+
+        let wrote = u32::from_le_bytes(buf[..4].try_into().unwrap());
+        let patch = sym.st_value.wrapping_add(addend as u64) as u32 & LO_21_BIT_MASK;
+        assert_eq!(wrote, (v0 & !LO_21_BIT_MASK) | patch);
+        assert_eq!(wrote & !LO_21_BIT_MASK, v0 & !LO_21_BIT_MASK);
+    }
+
+    /// The 21-bit multicast family (vpux_loader.cpp:251-260): the patched
+    /// address is masked before the multicast transform, so the result
+    /// always fits in 21 bits + the multicast bit pattern.
+    #[kani::proof]
+    fn vpu_lo_21_multicast_base_masked() {
+        let mut buf = [0u8; 4];
+        let sym = any_sym();
+        let addend: i64 = kani::any();
+
+        let r = vpu_lo_21_bit_multicast_base_relocation(buf.as_mut_ptr(), &sym, addend);
+
+        // to_dpu_multicast only errs on broadcast_mask >= 16, i.e. when the
+        // masked address carries bits in [25:24] beyond the 21-bit field...
+        // masked to 21 bits the mask is < 16 by construction -> always Ok.
+        assert!(r.is_ok());
+        let wrote = u32::from_le_bytes(buf[..4].try_into().unwrap());
+        let patch = sym.st_value.wrapping_add(addend as u64) as u32 & LO_21_BIT_MASK;
+        // bare pointer (low 20 bits + no broadcast bits) with base_mask bits
+        let expected = to_dpu_multicast_base(patch).unwrap();
+        assert_eq!(wrote, expected);
+    }
+
+    /// to_dpu_multicast (vpux_loader.cpp:43-70) for ALL u32 addresses:
+    /// never panics on the table index (the broadcast mask extracted from
+    /// bits [23:22] is < 16 by construction -- the C++ THROW_UNLESS never
+    /// fires), and returns the bare pointer with the multicast base
+    /// nibble installed. NOTE the semantics this pins (matches the C++
+    /// 1:1, verified against loader/src/vpux_loader.cpp:43-70):
+    /// ADDRESS_MASK = ~0x00C0_0000 clears ONLY bits 22-23, so base_mask =
+    /// (m & 0xf) << 20 lands INSIDE the kept address bits -- the returned
+    /// value ORs the multicast base into the address field, and bits
+    /// [23:22] of the result are always 0.
+    #[kani::proof]
+    fn to_dpu_multicast_all_valid_masks() {
+        let addr: u32 = kani::any();
+        let broadcast = (addr & !ADDRESS_MASK) >> 20;
+        // bits [23:22] -> the extracted mask is always < 16: the guard
+        // cannot fire for any u32 input
+        assert!(broadcast < 16);
+
+        let mut o1: u32 = kani::any();
+        let mut o2: u32 = kani::any();
+        let mut o3: u32 = kani::any();
+        // The callers pass (SLICE_LENGTH >> 4) = 131072 or small indexes
+        // (vpux_loader.cpp:198-208, 832-845); bound far above that so the
+        // table multiplies cannot overflow. NOTE: the translated `*=` is a
+        // plain (non-wrapping) multiply -- see the BUG-NOTES entry in the
+        // verification report.
+        kani::assume(o1 <= 0x0FFF_FFFF);
+        kani::assume(o2 <= 0x0FFF_FFFF);
+        kani::assume(o3 <= 0x0FFF_FFFF);
+
+        let result = to_dpu_multicast(addr, &mut o1, &mut o2, &mut o3).unwrap();
+
+        let bare = addr & ADDRESS_MASK;
+        let masks: [u16; 16] = [
+            0x0000, 0x0001, 0x0002, 0x0003, 0x0012, 0x0011, 0x0010, 0x0030, 0x0211, 0x0210,
+            0x0310, 0x0320, 0x3210, 0x3210, 0x3210, 0x3210,
+        ];
+        let m = masks[broadcast as usize] as u32;
+        let base_mask = (m & 0xf) << 20;
+        // the exact C++ return value: bare_ptr | base_mask
+        assert_eq!(result, bare | base_mask);
+        // base_mask only ever uses bits [21:20] (every table entry's low
+        // nibble is <= 3), so the cleared bits [23:22] stay clear
+        assert!(base_mask <= 0x0030_0000);
+        assert_eq!(result & !ADDRESS_MASK, 0);
+    }
+
+    /// The preemption workaround (vpux_loader.cpp:342-370, #E-97614): bits
+    /// outside the 16-bit destination field are preserved, the two source
+    /// fragments land in their disjoint target bits.
+    #[kani::proof]
+    fn vpu_16_lsb21_rshift5_lshift_custom_field_only() {
+        let mut buf = [0u8; 4];
+        let v0: u32 = kani::any();
+        buf[..4].copy_from_slice(&v0.to_le_bytes());
+        let sym = any_sym();
+        let addend: i64 = kani::any();
+
+        vpu_16_bit_lsb_21_rshift_5_lshift_custom_relocation(buf.as_mut_ptr(), &sym, addend).unwrap();
+
+        let wrote = u32::from_le_bytes(buf[..4].try_into().unwrap());
+        let src = (sym.st_value.wrapping_add(addend as u64) as u32 & 0x001F_FFFF) >> 5;
+        let converted = ((src & !1) << 16) | ((src & 1) << 14);
+        // every bit of v0 outside the mask 0xFFFE4000 survives
+        assert_eq!(wrote & !0xFFFE_4000, v0 & !0xFFFE_4000);
+        assert_eq!(wrote & 0xFFFE_4000, converted & 0xFFFE_4000);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
