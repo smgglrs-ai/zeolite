@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 # Run every Kani proof harness in zeolite, ONE AT A TIME, under the
-# memory-cap + timeout protocol (see docs/status in tempura; an unbounded
-# CBMC run OOM-killed a 30 GB host on 2026-11-26 -- never bare `cargo kani`).
+# memory-cap + timeout protocol (see the 2026-11-26 OOM post-mortem in
+# docs/status; an unbounded CBMC run OOM-killed a 30 GB host -- never bare
+# `cargo kani`).
 #
 # Each harness gets: 8 GB address-space cap (ulimit -v), 10-min wall clock
 # (timeout). A harness that hits either cap is TOO BIG: tighten its
-# #[kani::unwind] or concretize the dominating dimension; record the decision.
+# #[kani::unwind] or concretize the dominating dimension; record the decision
+# (see the network_metadata_chain_invariants note in src/workload.rs).
 #
 # Usage: scripts/run-kani.sh [harness ...]   (no args = all, discovered by grep)
 
@@ -18,10 +20,8 @@ LIMIT_S=600      # 10 minutes
 if [ $# -gt 0 ]; then
     harnesses=("$@")
 else
-    mapfile -t harnesses < <(grep -rhoP '(?<=fn )\w+(?=\(\) \{)' \
-        --include='*.rs' src | sort -u > /dev/null; \
-        grep -rn '#\[kani::proof\]' --include='*.rs' src -A3 | \
-        grep -oP '(?<=fn )\w+' | sort -u)
+    mapfile -t harnesses < <(grep -rn '^\s*#\[kani::proof\]' --include='*.rs' src -A3 \
+        | grep -oP '(?<=fn )\w+' | sort -u)
     if [ "${#harnesses[@]}" -eq 0 ]; then
         echo "no harnesses found" >&2; exit 1
     fi
@@ -33,12 +33,15 @@ for h in "${harnesses[@]}"; do
     start=$(date +%s)
     if bash -c "ulimit -v $CAP_KB; timeout $LIMIT_S cargo kani --harness $h" \
         > "/tmp/opencode/kani-$h.log" 2>&1; then
-        end=$(date +%s)
+        rc=0
+    else
+        rc=$?
+    fi
+    end=$(date +%s)
+    if [ "$rc" -eq 0 ]; then
         printf 'PASS (%ds)\n' "$((end - start))"
         pass=$((pass + 1))
     else
-        end=$(date +%s)
-        rc=$?
         printf 'FAIL rc=%s (%ds) -- log: /tmp/opencode/kani-%s.log\n' "$rc" "$((end - start))" "$h"
         fail=$((fail + 1))
     fi
