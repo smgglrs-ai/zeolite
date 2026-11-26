@@ -604,6 +604,10 @@ pub(crate) fn f32_to_f16_bits(v: f32) -> u16 {
 }
 
 /// f16 bits -> f32 (exact).
+pub fn f16_bits_to_f32_pub(h: u16) -> f32 {
+    f16_bits_to_f32(h)
+}
+
 pub(crate) fn f16_bits_to_f32(h: u16) -> f32 {
     let sign = ((h >> 15) & 1) as u32;
     let exp = ((h >> 10) & 0x1f) as i32;

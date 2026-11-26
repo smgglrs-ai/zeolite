@@ -836,9 +836,49 @@ fn run_shave_blob(ctx: &Arc<zeolite::vpu::device_context::VpuDeviceContext>, blo
         }
         graph.parser_initialize().expect("parser initialize failed");
 
+        // The profiling buffer the act-shave path requires: the hwp
+        // workpoint config lives at ProfilingOutput+280 (patched into both
+        // the mapped inference and the nnrt config), so an untracked BO
+        // wrapped in a GraphProfilingQuery is attached exactly as the L0
+        // createProfilingPool/createProfilingQuery path allocates it.
+        let prof_bo = ctx
+            .create_untracked_buffer_object(
+                zeolite::vpu::command::get_fw_data_cache_align(
+                    zeolite::workload_shave::SHAVE_PROFILING_BYTES,
+                ),
+                zeolite::vpu::buffer_object::BoType::CACHED_DMA,
+            )
+            .expect("profiling BO");
+        let query = zeolite::vpu::command::inference_execute::GraphProfilingQuery {
+            bo: Some(prof_bo.clone()),
+            query_ptr: prof_bo.get_base_pointer() as usize,
+            size: zeolite::workload_shave::SHAVE_PROFILING_BYTES as u64,
+        };
         let cmd: Arc<VpuInferenceExecute> = graph
-            .allocate_graph_execute_command(None)
+            .allocate_graph_execute_command(Some(&query))
             .expect("createInferenceExecuteCommand failed");
+
+        // Post-relocation sanity dump: the shave sections must land in the
+        // WRITE_COMBINE_SHAVE pool (0x8000_0000+ — the VPU_SHF_PROC_SHAVE
+        // allocations, the memory range the shave cores can fetch from);
+        // the task sections stay in the DMA pool (0x1000_xxxxx).
+        {
+            let hpi = graph.parser().unwrap().hpi_head();
+            if let (Some(r), Some(i), Some(nc)) = (
+                hpi.debug_section_bytes("task.shave.range.0.0"),
+                hpi.debug_section_bytes("task.shave.invocation.0.0"),
+                hpi.debug_section_bytes("program.nnrt_config"),
+            ) {
+                println!(
+                    "  range: entry 0x{:x} text_window 0x{:x} | invo: args 0x{:x} data_window 0x{:x} | rt_window 0x{:x}",
+                    u64::from_le_bytes(r[8..16].try_into().unwrap()),
+                    u64::from_le_bytes(r[16..24].try_into().unwrap()),
+                    u64::from_le_bytes(i[8..16].try_into().unwrap()),
+                    u64::from_le_bytes(i[16..24].try_into().unwrap()),
+                    u64::from_le_bytes(nc[16..24].try_into().unwrap())
+                );
+            }
+        }
 
         let mut job = VpuJob::new(ctx.clone());
         assert!(job.append_command(cmd));
@@ -898,6 +938,7 @@ fn run_shave_blob(ctx: &Arc<zeolite::vpu::device_context::VpuDeviceContext>, blo
 
         assert!(ctx.free_mem_alloc_by_ptr(input_ptr as *mut c_void));
         assert!(ctx.free_mem_alloc_by_ptr(output_ptr as *mut c_void));
+        drop(query);
         ok
     }));
     matches!(result, Ok(true))

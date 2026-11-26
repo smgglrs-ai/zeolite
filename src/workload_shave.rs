@@ -82,8 +82,8 @@ use crate::workload_dpu::{
 /// the invocation's `range` pointer).
 pub const SHAVE_RANGE_CMX_ADDR: u64 = 0x4021_08d8;
 /// Where the invocation list lands in CMX (golden: dma0.0[1] dst;
-/// wi[3].wi_desc_ptr for the SHAVE work item).
-pub const SHAVE_INVOCATION_CMX_ADDR: u64 = 0x4021_119a;
+/// wi[3].wi_desc_ptr for the SHAVE work item; 32-B aligned).
+pub const SHAVE_INVOCATION_CMX_ADDR: u64 = 0x4021_19a0;
 /// Shave input buffer = the activation-lines region (golden dma0.1[2] dst;
 /// shave.params MemRefData[0].dataAddr).
 pub const SHAVE_IN_CMX_ADDR: u64 = ACT_LINES_CMX_ADDR; // 0x40218040
@@ -219,14 +219,21 @@ pub struct ShaveConfig {
 }
 
 pub const SHAVE_INPUT_BYTES: usize = 32; // [1,4,2,2] f16
+/// The profiling output buffer size (golden io.ProfilingOutput.0, 704 B) —
+/// the LNL firmware's act-shave path requires the hwp workpoint config
+/// (MI.hwp_workpoint_cfg_addr, patched to ProfilingOutput+280) to point at
+/// a real buffer; found by bisecting the golden blob (see
+/// docs/shave-golden-decode.md).
+pub const SHAVE_PROFILING_BYTES: usize = 704;
 pub const SHAVE_OUTPUT_BYTES: usize = 4; // [1,4,1,1] u8
 
 /// The CPU reference for the shave stage: the conv output (f16) converted to
-/// u8 the way the `convert` activation kernel does — a saturating cast to
-/// [0, 255]. The kernel carries no scale/zero-point attributes (the params
-/// tail after the strides arrays is all zeros), so this is a plain
-/// round-and-clamp; the rounding mode was pinned empirically on hardware
-/// (see docs/shave-golden-decode.md).
+/// u8 the way the `convert` activation kernel does — a truncating saturating
+/// cast to [0, 255]. The kernel carries no scale/zero-point attributes (the
+/// params tail after the strides arrays is all zeros), so this is a plain
+/// cast-and-clamp; the truncation (NOT round-to-nearest) was pinned
+/// empirically on hardware: 0.75 -> 0, 12.75 -> 12, 161.5 -> 161 (see
+/// docs/shave-golden-decode.md).
 pub fn convert_reference(input_f16: &[u16; 16]) -> [u8; 4] {
     let conv = conv_reference(input_f16);
     let mut out = [0u8; 4];
@@ -241,7 +248,7 @@ fn f16_to_u8_sat(h: u16) -> u8 {
     if f.is_nan() {
         return 0;
     }
-    f.round().clamp(0.0, 255.0) as u8
+    f.trunc().clamp(0.0, 255.0) as u8
 }
 
 /// Emits the full-chain blob: DMA in -> eltwise DPU -> conv DPU -> shave
@@ -416,6 +423,9 @@ pub fn build_shave_blob(cfg: &ShaveConfig) -> Vec<u8> {
     // by the .rlt to the shave.runtime section address).
     let mut nnrt_config = VpuNNRTConfig::default();
     nnrt_config.shv_rt_configs = golden_shv_rt_configs();
+    // Golden: the DMA hardware-profiling log lands at this CMX address
+    // (vpu_cmx_info_40xx.h profiling region; cloned verbatim).
+    nnrt_config.logaddr_dma_hwp = 0x4037_fa00;
     let nnrt_config_bytes = unsafe {
         std::slice::from_raw_parts(&nnrt_config as *const _ as *const u8, 112)
     }
@@ -437,6 +447,9 @@ pub fn build_shave_blob(cfg: &ShaveConfig) -> Vec<u8> {
 
     let mut mi = VpuMappedInference::default();
     mi.vpu_nnrt_api_ver = (BLOB_MI_VERSION.0 << 16) | BLOB_MI_VERSION.1;
+    // Golden: the DMA hardware-profiling log address (same CMX address as
+    // the nnrt config's).
+    mi.logaddr_dma_hwp = 0x4037_fa00;
     mi.task_storage_counts.dma_ddr_count = 64;
     mi.task_storage_counts.dma_cmx_count = 16;
     mi.task_storage_counts.dpu_invariant_count = 64;
@@ -509,13 +522,20 @@ pub fn build_shave_blob(cfg: &ShaveConfig) -> Vec<u8> {
     let netdesc_sec = add_data_section(&mut writer, "meta.NetworkMetadata", VPU_SHT_NETDESC, 0, 8, netdesc.len() as u64);
     let plat_sec = add_data_section(&mut writer, "meta.PlatformInfo", VPU_SHT_PLATFORM_INFO, 0, 8, platform_info.len() as u64);
 
-    // Shave sections (golden flags: text/data/runtime ALLOC|PROC_DMA — data
-    // additionally WRITE; task sections ALLOC|EXECINSTR|PROC_DMA; the act
-    // kernel requirement is 1 kB text / runtime alignment, 64 B params).
-    let text_sec = add_data_section(&mut writer, "shave.text", SHT_PROGBITS, SHF_ALLOC | VPU_SHF_PROC_DMA, 1024, shave_text.len() as u64);
-    let sdata_sec = add_data_section(&mut writer, "shave.data", SHT_PROGBITS, SHF_ALLOC | SHF_WRITE | VPU_SHF_PROC_DMA, 1024, shave_data.len() as u64);
-    let params_sec = add_data_section(&mut writer, "shave.params", SHT_PROGBITS, SHF_ALLOC | VPU_SHF_PROC_DMA, 64, shave_params.len() as u64);
-    let rt_sec = add_data_section(&mut writer, "shave.runtime", SHT_PROGBITS, SHF_ALLOC | VPU_SHF_PROC_DMA, 1024, shave_runtime.len() as u64);
+    // Shave sections (golden flags 0x0040000x: ALLOC|VPU_SHF_PROC_SHAVE —
+    // data additionally WRITE). PROC_SHAVE is what routes the allocation
+    // through DriverBufferManager::get_buffer_type -> WRITE_COMBINE_SHAVE,
+    // the 0x8000_0000+ device-memory range the shave cores can access
+    // (with PROC_DMA the sections land in the DMA pool and the shaves
+    // cannot fetch code/params — the job hangs; found by diffing the
+    // patched section addresses against the golden run). The task sections
+    // stay ALLOC|EXECINSTR|PROC_DMA (golden 0x2000_0006) like the DPU ones.
+    // The act kernel requirement is 1 kB text / runtime alignment, 64 B
+    // params.
+    let text_sec = add_data_section(&mut writer, "shave.text", SHT_PROGBITS, SHF_ALLOC | VPU_SHF_PROC_SHAVE, 1024, shave_text.len() as u64);
+    let sdata_sec = add_data_section(&mut writer, "shave.data", SHT_PROGBITS, SHF_ALLOC | SHF_WRITE | VPU_SHF_PROC_SHAVE, 1024, shave_data.len() as u64);
+    let params_sec = add_data_section(&mut writer, "shave.params", SHT_PROGBITS, SHF_ALLOC | VPU_SHF_PROC_SHAVE, 64, shave_params.len() as u64);
+    let rt_sec = add_data_section(&mut writer, "shave.runtime", SHT_PROGBITS, SHF_ALLOC | VPU_SHF_PROC_SHAVE, 1024, shave_runtime.len() as u64);
     let range_sec = add_data_section(&mut writer, "task.shave.range.0.0", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR | VPU_SHF_PROC_DMA, 64, range_bytes.len() as u64);
     let invo_sec = add_data_section(&mut writer, "task.shave.invocation.0.0", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR | VPU_SHF_PROC_DMA, 64, invocation_bytes.len() as u64);
 
@@ -584,6 +604,15 @@ pub fn build_shave_blob(cfg: &ShaveConfig) -> Vec<u8> {
     let s_out = add_sym(&mut writer, outputs_symtab, cfg.output_name, STT_OBJECT, None, 0, SHAVE_OUTPUT_BYTES as u64);
     writer.symbol_section_set_info(outputs_symtab, 2);
 
+    // The profiling output (golden io.ProfilingOutput.0: SHT_NOBITS,
+    // WRITE|ALLOC|PROC_DMA|PROFOUTPUT; its symtab carries JIT|PROFOUTPUT).
+    let prof_sec = add_data_section(&mut writer, "io.ProfilingOutput.0", SHT_NOBITS, SHF_WRITE | SHF_ALLOC | VPU_SHF_PROC_DMA | VPU_SHF_PROFOUTPUT, 64, SHAVE_PROFILING_BYTES as u64);
+    let prof_symtab = writer.add_symbol_section(".symtab.profiling");
+    writer.section_mut(prof_symtab).set_flags(VPU_SHF_JIT | VPU_SHF_PROFOUTPUT);
+    writer.section_mut(prof_symtab).set_addr_align(8);
+    let s_prof = add_sym(&mut writer, prof_symtab, "ProfilingOutput", STT_OBJECT, Some(prof_sec), 0, SHAVE_PROFILING_BYTES as u64);
+    writer.symbol_section_set_info(prof_symtab, 2);
+
     let mut add_rela_section = |writer: &mut Writer, name: &str, flags: u64, patch: usize,
                                 symtab: usize|
      -> usize {
@@ -631,6 +660,12 @@ pub fn build_shave_blob(cfg: &ShaveConfig) -> Vec<u8> {
         add_reloc(&mut writer, rlt_mi, offset, sym, 0);
     }
 
+    // .rlt.mappedInference.profiling — MI.hwp_workpoint_cfg_addr ->
+    // ProfilingOutput + 280 (the golden's hardware-profiling workpoint
+    // config slot inside the profiling output buffer).
+    let rlt_mip = add_rela_section(&mut writer, ".rlt.mappedInference.profiling", SHF_INFO_LINK | VPU_SHF_JIT | VPU_SHF_PROFOUTPUT, mi_sec, prof_symtab);
+    add_reloc(&mut writer, rlt_mip, 0x690, s_prof, 280);
+
     // .rlt.workItems — the two DMA work items' descriptor pointers (the DPU
     // and SHV items carry raw CMX pointers).
     let rlt_wi = add_rela_section(&mut writer, ".rlt.workItems", SHF_INFO_LINK, wi_sec, symtab);
@@ -649,17 +684,23 @@ pub fn build_shave_blob(cfg: &ShaveConfig) -> Vec<u8> {
 
     // .rlt.shave.params — the MemRefData dimsAddr/stridesAddr fields, u32
     // self-relative pointers into the params blob (kernel_params.cpp:229-287;
-    // golden addends 48/58/78/88 for the two 36-B memrefs).
+    // golden addends: input dims @+72 (i32[4]), input strides @+88 (i64[4],
+    // bits), output dims @+120, output strides @+136 — the 36-B memrefs end
+    // at 72 and the arrays follow; the 128-B zero tail is the
+    // maxNumReleaseDesc release-descriptor area).
     let rlt_params = add_rela_section(&mut writer, ".rlt.shave.params", SHF_INFO_LINK, params_sec, symtab);
-    add_reloc32(&mut writer, rlt_params, 0x0c, s_params, 48);
-    add_reloc32(&mut writer, rlt_params, 0x10, s_params, 58);
-    add_reloc32(&mut writer, rlt_params, 0x30, s_params, 78);
-    add_reloc32(&mut writer, rlt_params, 0x34, s_params, 88);
+    add_reloc32(&mut writer, rlt_params, 0x0c, s_params, 72);
+    add_reloc32(&mut writer, rlt_params, 0x10, s_params, 88);
+    add_reloc32(&mut writer, rlt_params, 0x30, s_params, 120);
+    add_reloc32(&mut writer, rlt_params, 0x34, s_params, 136);
 
     // .rlt.program.nnrt_config — shv_rt_configs.act_rt_window_base ->
-    // shave.runtime (nnrt_config.cpp).
+    // shave.runtime (nnrt_config.cpp), and hwp_workpoint_cfg_addr ->
+    // ProfilingOutput + 280 (the golden's nnrt_config profiling reloc).
     let rlt_nc = add_rela_section(&mut writer, ".rlt.program.nnrt_config", SHF_INFO_LINK, nc_sec, symtab);
     add_reloc(&mut writer, rlt_nc, 0x10, s_rt, 0);
+    let rlt_ncp = add_rela_section(&mut writer, ".rlt.program.nnrt_config.profiling", SHF_INFO_LINK | VPU_SHF_JIT | VPU_SHF_PROFOUTPUT, nc_sec, prof_symtab);
+    add_reloc(&mut writer, rlt_ncp, 0x68, s_prof, 280);
 
     // .rlt.task.dma.0.0 — link chain + section-relative sources.
     let rlt_d00 = add_rela_section(&mut writer, ".rlt.task.dma.0.0", SHF_INFO_LINK, dma00_sec, symtab);
@@ -837,14 +878,18 @@ mod tests {
         }
         assert_eq!(convert_reference(&input), [255, 255, 255, 255]);
 
-        // Values below 0.5 convert to 0, 0.5 rounds away from zero to 1.
-        // (conv of all-half input: each output = 0.5 * (256*o + 120)
-        // -> 60.0, 188.0, 316.0, 444.0 -> 60, 188, saturate, saturate.)
+        // The truncating cast: conv of all-half input gives
+        // 60.0/188.0/316.0/444.0 (exact integers, unchanged); a single
+        // 0.75 at position 1 gives 0.75/12.75/24.75/36.75 -> truncated.
         for (k, v) in input.iter_mut().enumerate() {
             *v = f32_to_f16_bits_generic_pub(0.5);
         }
-        let out = convert_reference(&input);
-        assert_eq!(out, [60, 188, 255, 255]);
+        assert_eq!(convert_reference(&input), [60, 188, 255, 255]);
+        for v in input.iter_mut() {
+            *v = 0;
+        }
+        input[1] = f32_to_f16_bits_generic_pub(0.75);
+        assert_eq!(convert_reference(&input), [0, 12, 24, 36]);
     }
 
     // Structural round-trip of the emitted blob.
@@ -855,6 +900,16 @@ mod tests {
             output_name: "Conv_0",
         });
         let elf = ElfFile::parse(&blob).unwrap();
+        // The shave sections carry VPU_SHF_PROC_SHAVE (the
+        // WRITE_COMBINE_SHAVE allocation pool) — the decisive flag found by
+        // the hardware bisect.
+        assert_eq!(elf.find("shave.text").unwrap().shdr.sh_flags, SHF_ALLOC | VPU_SHF_PROC_SHAVE);
+        assert_eq!(
+            elf.find("shave.data").unwrap().shdr.sh_flags,
+            SHF_ALLOC | SHF_WRITE | VPU_SHF_PROC_SHAVE
+        );
+        assert_eq!(elf.find("shave.params").unwrap().shdr.sh_flags, SHF_ALLOC | VPU_SHF_PROC_SHAVE);
+        assert_eq!(elf.find("shave.runtime").unwrap().shdr.sh_flags, SHF_ALLOC | VPU_SHF_PROC_SHAVE);
         assert_eq!(elf.find("shave.text").unwrap().data.len(), 22048);
         assert_eq!(elf.find("shave.data").unwrap().data.len(), 128);
         assert_eq!(elf.find("shave.params").unwrap().data.len(), 296);
@@ -867,6 +922,7 @@ mod tests {
         assert_eq!(elf.find("program.workItem").unwrap().data.len(), 4 * 64);
         assert_eq!(elf.find("program.bootstrap").unwrap().data.len(), 32);
         assert_eq!(elf.find("program.mapped_inference").unwrap().data.len(), 2432);
+        assert_eq!(elf.find("io.ProfilingOutput.0").unwrap().data.len(), 0); // NOBITS
 
         // Kernel payload byte-exactness inside the emitted blob.
         assert_eq!(elf.find("shave.text").unwrap().data, golden_fixture::TEXT);
@@ -882,11 +938,14 @@ mod tests {
         assert_eq!(cnt(1056), 1); // act_kernel_ranges[0].count
         assert_eq!(cnt(1296), 1); // act_kernel_invocations[0].count
 
-        // shv_rt_configs at MI+0x630 (runtime_entry at +8).
+        // shv_rt_configs at MI+0x630 (runtime_entry at +8); the hwp
+        // workpoint config slot (MI+0x690) is JIT-patched to the profiling
+        // buffer (+280).
         assert_eq!(
             u64::from_le_bytes(mi.data[0x638..0x640].try_into().unwrap()),
             SHAVE_RUNTIME_ENTRY
         );
+        assert_eq!(mi.data[0x690..0x698], [0u8; 8]); // patched at load
 
         // MMI: final barrier 7, bootstrap 2, actshv_used + dpu_used.
         let m = &mi.data[1728..];
@@ -916,7 +975,7 @@ mod tests {
         let rlt_p = elf.find(".rlt.shave.params").unwrap();
         let relas = elf.relas(rlt_p);
         let pairs: Vec<(u64, i64)> = relas.iter().map(|r| (r.r_offset, r.r_addend)).collect();
-        assert_eq!(pairs, vec![(0xc, 48), (0x10, 58), (0x30, 78), (0x34, 88)]);
+        assert_eq!(pairs, vec![(0xc, 72), (0x10, 88), (0x30, 120), (0x34, 136)]);
 
         // DMA barriers: e1 (conv out -> shave in) b4->b5, e2 (result) b6->b7.
         let d01 = elf.find("task.dma.0.1").unwrap();

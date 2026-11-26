@@ -232,3 +232,39 @@ table format, barrier/work-item topology, DMA swizzles) is documented in
 `docs/dpu-golden-decode.md`. Gates: 166 tests green; `zeolite blob`
 sha256 unchanged; exec-dpu/exec/blob/copy*/full-mode PASS on hardware.
 - The only C left in the build is libc. **MET** (unchanged since Stage 1).
+
+## Stage 9 — SHAVE (act-kernel) compute (beyond the translation plan)
+
+**LANDED (2026-11-26).** The compute-graph topology completed to the full
+triad the real compiler emits — DMA + DPU + SHAVE: `src/workload_shave.rs`
+carries the 1:1 VpuActKernelRange (40 B) / VpuActKernelInvocation (96 B)
+structs (vpu_nnrt_shavert.h) with size pins, field-offset sentinels and
+byte-exact golden fixture pins, plus the golden's VpuNNShaveRuntimeConfigs
+(96 B, in both the MI and the nnrt config). `build_shave_blob` re-emits the
+golden conv network's COMPLETE chain (DMA in -> eltwise DPU -> conv DPU ->
+shave Convert f16->u8 -> DMA out) through the translated vpux_elf Writer —
+the DPU task pair byte-identical to the golden, the shave kernel payloads
+(shave.text 22048 B / shave.data 128 B / shave.params 296 B / shave.runtime
+9408 B) copied verbatim from the golden (the closed-toolchain kernel
+builds of the Apache-2.0 sw_runtime_kernels), and the profiling output the
+LNL act-shave path requires (io.ProfilingOutput.0 + the two
+hwp_workpoint_cfg_addr JIT relocs to ProfilingOutput+280 — attached by
+exec-shave as an untracked BO / GraphProfilingQuery like the L0 profiling
+pool). `zeolite blob-shave` dumps it; `zeolite exec-shave` executes it and
+verifies the shave-computed u8 output against `convert_reference` (the CPU
+reference conv + the empirically decoded convert semantics — a TRUNCATING
+saturating cast: 0.75 -> 0, 12.75 -> 12, 161.5 -> 161) for four input
+patterns (sequential / half / frac / pseudorandom). The full field-by-field
+decode — including the decisive find that the shave sections carry
+VPU_SHF_PROC_SHAVE (not PROC_DMA; readelf renders both as "Ap"), which
+routes them through DriverBufferManager::get_buffer_type ->
+WRITE_COMBINE_SHAVE into the 0x8000_0000+ pool the shave cores can fetch
+from (with PROC_DMA the shaves cannot reach the code and the job hangs) —
+is documented in docs/shave-golden-decode.md. The golden blob itself was
+also executed through the raw Graph->HPI path (with a profiling query):
+job status 0, output [255,255,255,255] = the CPU reference — the first
+end-to-end proof of the golden's own shave stage on this stack.
+Gates: 172 tests green (166 + 6 new); `zeolite blob` sha256 unchanged
+(795525b2f699354495325f8232216045608c064dcd60e1f0627be7401ec46c96);
+exec-shave PASS x4 patterns; exec/exec-dpu/run/blob/copy*/cmdbuf-dump/
+ctx-dump/full-mode SPIKE all PASS on hardware.
