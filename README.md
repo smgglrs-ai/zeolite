@@ -1,5 +1,7 @@
 # zeolite
 
+[![CI](https://github.com/smgglrs-ai/zeolite/actions/workflows/ci.yml/badge.svg)](https://github.com/smgglrs-ai/zeolite/actions/workflows/ci.yml)
+
 Rust-native Intel NPU stack. Named for Level Zero's `ze` API prefix and the
 mineral family next to rust's iron oxide — the Intel-silicon counterpart of
 cuda-oxide.

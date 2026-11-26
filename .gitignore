@@ -1,2 +1,7 @@
-/target
+# Build artifacts (any depth — tools/zeolite-l0 has its own target/)
+target/
+
+# Generated at runtime by `zeolite` full mode; NOT a fixture
+# (the committed fixtures are src/dpu_golden_{invariant,variant}.bin —
+# do not add a blanket *.bin rule)
 one-dma.blob

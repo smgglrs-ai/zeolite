@@ -1,0 +1,202 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [master]
+  push:
+    branches: [master]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  KANI_VERSION: "0.67.0"
+
+jobs:
+  # Classify what changed (fast, ~seconds). Docs-only pushes skip
+  # everything: verification jobs cost real minutes.
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.filter.outputs.code }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          filters: |
+            code:
+              - 'src/**'
+              - 'tools/**'
+              - 'scripts/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - '.github/workflows/ci.yml'
+
+  build-test:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # The crate is NOT a workspace: root bin/lib + the standalone
+      # tools/zeolite-l0 cdylib (own manifest + lockfile) build separately.
+      - name: Build (bin + lib)
+        run: cargo build --all-targets
+      - name: Build tools/zeolite-l0 cdylib
+        run: cargo build --manifest-path tools/zeolite-l0/Cargo.toml --all-targets
+      # NOTE: the 166 unit tests are pure (layout pins, fixture bytes,
+      # encode/decode roundtrips) — no /dev/accel required. The hardware
+      # gates (exec/exec-dpu/l0diff) CANNOT run on GH runners and stay
+      # manual (see docs/stage8-verification.md).
+      - name: Test
+        run: cargo test
+
+  fmt:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - name: rustfmt (root crate)
+        run: cargo fmt --all --check
+      - name: rustfmt (tools/zeolite-l0)
+        run: cargo fmt --all --check
+        working-directory: tools/zeolite-l0
+
+  # Clippy policy: -D warnings with an explicit BASELINE allowlist of the
+  # lint classes already present in the 1:1 C++-translated tree. Anything
+  # in the list below is pre-existing and reviewed; any lint class NOT in
+  # the list (i.e. introduced by NEW code) fails the build. Do not add to
+  # this list without a justification comment.
+  #
+  # - nonstandard_style / unexpected_cfgs: the L0 C ABI (hDevice, pCount,
+  #   pfnCreate, ...) is translated verbatim per TRANSLATION_PLAN hard
+  #   rule 1; cfg(kani) is how the harnesses reach kani::assume/assert.
+  # - unused: pre-existing unused_mut/unsafe/import/dead sites in
+  #   translated code (mirroring the C++ structure), not worth diverging
+  #   the translation to silence.
+  # - not_unsafe_ptr_arg_deref / too_many_arguments / missing_safety_doc:
+  #   inherent to the ze* DDI surface — the C++ originals are plain
+  #   exported C functions taking raw pointers, same shape.
+  # - the remaining clippy::* classes: pre-existing style findings in
+  #   the 1:1-translated surface; fixing them means editing translated
+  #   code for style, which the translation rules deprioritize.
+  # POLICY: this list is a frozen BASELINE of what exists today. New lint
+  # classes fail the build; do not append without a justification.
+  clippy:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy (root crate)
+        run: >
+          cargo clippy --all-targets --all-features --
+          -D warnings
+          -A nonstandard_style
+          -A unexpected_cfgs
+          -A unused
+          -A clippy::arc_with_non_send_sync
+          -A clippy::bool_assert_comparison
+          -A clippy::bool_comparison
+          -A clippy::chunks_exact_to_as_chunks
+          -A clippy::clone_on_copy
+          -A clippy::collapsible_if
+          -A clippy::derivable_impls
+          -A clippy::doc_lazy_continuation
+          -A clippy::empty_line_after_doc_comments
+          -A clippy::explicit_auto_deref
+          -A clippy::extra_unused_type_parameters
+          -A clippy::field_reassign_with_default
+          -A clippy::identity_op
+          -A clippy::inherent_to_string
+          -A clippy::items_after_test_module
+          -A clippy::manual_c_str_literals
+          -A clippy::manual_div_ceil
+          -A clippy::manual_is_multiple_of
+          -A clippy::manual_memcpy
+          -A clippy::manual_range_contains
+          -A clippy::manual_unwrap_or_default
+          -A clippy::map_entry
+          -A clippy::missing_safety_doc
+          -A clippy::module_inception
+          -A clippy::needless_arbitrary_self_type
+          -A clippy::needless_late_init
+          -A clippy::needless_option_as_deref
+          -A clippy::needless_range_loop
+          -A clippy::not_unsafe_ptr_arg_deref
+          -A clippy::possible_missing_else
+          -A clippy::print_literal
+          -A clippy::ptr_eq
+          -A clippy::too_many_arguments
+          -A clippy::type_complexity
+          -A clippy::unnecessary_cast
+          -A clippy::unnecessary_unwrap
+          -A clippy::uninit_vec
+          -A clippy::useless_vec
+          -A clippy::vec_box
+          -A clippy::vec_init_then_push
+          -A clippy::absurd_extreme_comparisons
+          -A clippy::erasing_op
+      - name: Clippy (tools/zeolite-l0)
+        # The path-dep zeolite lib recompiles with DEFAULT lint levels
+        # (flags after -- apply to the top crate only): its baseline
+        # warnings are non-fatal here; the root-crate step above owns it.
+        run: >
+          cargo clippy --all-targets --
+          -D warnings
+          -A nonstandard_style
+          -A unexpected_cfgs
+          -A unused
+          -A clippy::missing_safety_doc
+        working-directory: tools/zeolite-l0
+
+  # Kani bounded model checking — the OOM protocol from
+  # scripts/run-kani.sh is load-bearing: 28 harnesses run ONE AT A TIME
+  # under `ulimit -v 8GB` + 10-min timeout each. NEVER replace this with
+  # a bare `cargo kani` (an unbounded CBMC run OOM-killed a 30 GB host;
+  # see the 2026-11-26 post-mortem in tempura docs/status).
+  #
+  # Self-maintaining: run-kani.sh enumerates harnesses by grepping
+  # #[kani::proof] in src/ (no hardcoded list) and HARD-FAILS when the
+  # enumeration is empty — a new harness cannot be silently skipped.
+  kani:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    # 28 harnesses x 10-min cap worst case = 280 min; observed total is
+    # ~8 min locally (28/28 green from a clean target, 2026-11-26), the
+    # cap is headroom for the slower 2-core runner.
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Kani
+        run: cargo install --version ${{ env.KANI_VERSION }} --locked kani-verifier && cargo kani setup
+      - name: Verify (per-harness memory-cap + timeout protocol)
+        run: scripts/run-kani.sh
+        env:
+          KANI_LOG_DIR: ${{ runner.temp }}/kani-logs
+      - name: Upload harness logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kani-logs
+          path: ${{ runner.temp }}/kani-logs/

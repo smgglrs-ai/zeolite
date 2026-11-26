@@ -17,6 +17,11 @@ cd "$(dirname "$0")/.."
 CAP_KB=8000000   # 8 GB address space
 LIMIT_S=600      # 10 minutes
 
+# Per-harness logs. Overridable so CI can keep them inside the workspace
+# (GH runners have no /tmp/opencode).
+LOG_DIR="${KANI_LOG_DIR:-/tmp/opencode}"
+mkdir -p "$LOG_DIR"
+
 if [ $# -gt 0 ]; then
     harnesses=("$@")
 else
@@ -32,7 +37,7 @@ for h in "${harnesses[@]}"; do
     printf '=== %-55s ' "$h"
     start=$(date +%s)
     if bash -c "ulimit -v $CAP_KB; timeout $LIMIT_S cargo kani --harness $h" \
-        > "/tmp/opencode/kani-$h.log" 2>&1; then
+        > "$LOG_DIR/kani-$h.log" 2>&1; then
         rc=0
     else
         rc=$?
@@ -42,7 +47,7 @@ for h in "${harnesses[@]}"; do
         printf 'PASS (%ds)\n' "$((end - start))"
         pass=$((pass + 1))
     else
-        printf 'FAIL rc=%s (%ds) -- log: /tmp/opencode/kani-%s.log\n' "$rc" "$((end - start))" "$h"
+        printf 'FAIL rc=%s (%ds) -- log: %s/kani-%s.log\n' "$rc" "$((end - start))" "$LOG_DIR" "$h"
         fail=$((fail + 1))
     fi
 done
