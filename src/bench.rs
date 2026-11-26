@@ -23,12 +23,12 @@ use std::os::raw::c_void;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::uapi::*;
 use crate::vpu::command::inference_execute::VpuInferenceExecute;
 use crate::vpu::command::job::VpuJob;
 use crate::vpu::command_queue::{self, Priority};
 use crate::vpu::device_context::VpuDeviceContext;
-use crate::uapi::*;
-use crate::workload::{build_one_dma_blob, DTYPE_U8, OneDmaConfig};
+use crate::workload::{build_one_dma_blob, OneDmaConfig, DTYPE_U8};
 
 const TIMEOUT_MS: u64 = 60_000;
 const IDLE_FOR_AUTOSUSPEND: Duration = Duration::from_secs(3);
@@ -142,7 +142,9 @@ impl ExecGraph {
         );
         let factory: crate::elf_parser::HostParsedInferenceFactory = crate::vpux_hpi::hpi_factory;
         let mut log = String::new();
-        graph.initialize(&mut log, &factory).expect("bench: graph initialize failed");
+        graph
+            .initialize(&mut log, &factory)
+            .expect("bench: graph initialize failed");
 
         let arg_ptrs: Vec<usize> = graph
             .argument_properties()
@@ -158,7 +160,9 @@ impl ExecGraph {
         for (i, ptr) in arg_ptrs.iter().enumerate() {
             graph.set_argument_property(i as u32, *ptr);
         }
-        graph.parser_initialize().expect("bench: parser initialize failed");
+        graph
+            .parser_initialize()
+            .expect("bench: parser initialize failed");
 
         let cmd: Arc<VpuInferenceExecute> = graph
             .allocate_graph_execute_command(None)
@@ -195,7 +199,10 @@ impl ExecGraph {
         let t0 = Instant::now();
         assert!(queue.submit(&mut job), "bench: queue submit failed");
         let deadline = monotonic_ns() + (TIMEOUT_MS as i64) * 1_000_000;
-        assert!(job.wait_for_completion(deadline), "bench: waitForCompletion failed");
+        assert!(
+            job.wait_for_completion(deadline),
+            "bench: waitForCompletion failed"
+        );
         let dt = t0.elapsed();
         assert!(job.is_success(), "bench: job status {}", job.get_status());
         dt
@@ -203,10 +210,7 @@ impl ExecGraph {
 
     /// Same, but returns the job un-waited (for the scaling suite): submit
     /// then wait are separated by the caller.
-    fn submit_job(
-        &self,
-        queue: &mut dyn crate::vpu::command_queue::VpuDeviceQueue,
-    ) -> VpuJob {
+    fn submit_job(&self, queue: &mut dyn crate::vpu::command_queue::VpuDeviceQueue) -> VpuJob {
         let mut job = VpuJob::new(self.ctx.clone());
         assert!(job.append_command(self.cmd.clone()));
         assert!(job.close_commands());
@@ -233,7 +237,10 @@ fn monotonic_ns() -> i64 {
         .unwrap_or(0)
 }
 
-fn open_ctx() -> (Arc<VpuDeviceContext>, Arc<crate::vpu::driver_api::VpuDriverApi>) {
+fn open_ctx() -> (
+    Arc<VpuDeviceContext>,
+    Arc<crate::vpu::driver_api::VpuDriverApi>,
+) {
     let osi: Arc<dyn crate::vpu::os_interface::OsInterface> =
         Arc::new(crate::vpu::os_interface::OsInterfaceImp);
     let devices = crate::vpu::device_factory::DeviceFactory::create_devices(osi.clone());
@@ -242,17 +249,22 @@ fn open_ctx() -> (Arc<VpuDeviceContext>, Arc<crate::vpu::driver_api::VpuDriverAp
         std::process::exit(1);
     }
     let hw_info = devices[0].get_hw_info().clone();
-    let drv_api = crate::vpu::driver_api::VpuDriverApi::open_driver_api(
-        "/dev/accel/accel0".to_string(),
-        osi,
+    let drv_api =
+        crate::vpu::driver_api::VpuDriverApi::open_driver_api("/dev/accel/accel0".to_string(), osi)
+            .expect("bench: open driver api");
+    (
+        Arc::new(VpuDeviceContext::new(drv_api.clone(), hw_info)),
+        drv_api,
     )
-    .expect("bench: open driver api");
-    (Arc::new(VpuDeviceContext::new(drv_api.clone(), hw_info)), drv_api)
 }
 
 fn make_queue(ctx: &Arc<VpuDeviceContext>) -> Box<dyn crate::vpu::command_queue::VpuDeviceQueue> {
-    command_queue::create(ctx.as_ref(), Priority::Normal, command_queue::mode_flags::DEFAULT)
-        .expect("bench: VPUDeviceQueue::create failed")
+    command_queue::create(
+        ctx.as_ref(),
+        Priority::Normal,
+        command_queue::mode_flags::DEFAULT,
+    )
+    .expect("bench: VPUDeviceQueue::create failed")
 }
 
 // ---------------------------------------------------------------------------
@@ -296,7 +308,10 @@ fn bench_dma(ctx: &Arc<VpuDeviceContext>, json: &mut JsonLog) {
         // graph loads themselves already touched the device, so this is
         // "cold-ish"; the true autosuspend number is the idle arm below)
         let cold = eg.exec_once(queue.as_mut()).as_secs_f64() * 1e3;
-        assert!(eg.output_matches_input(), "bench dma: copy mismatch at {size}");
+        assert!(
+            eg.output_matches_input(),
+            "bench dma: copy mismatch at {size}"
+        );
 
         let iters = if size <= 64 * 1024 {
             300
@@ -309,7 +324,10 @@ fn bench_dma(ctx: &Arc<VpuDeviceContext>, json: &mut JsonLog) {
         for _ in 0..iters {
             warm.push(eg.exec_once(queue.as_mut()).as_secs_f64() * 1e3);
         }
-        assert!(eg.output_matches_input(), "bench dma: copy mismatch at {size}");
+        assert!(
+            eg.output_matches_input(),
+            "bench dma: copy mismatch at {size}"
+        );
         let st = stats(warm);
         warm_pairs.push((st.p50_ms, size as f64));
 
@@ -453,7 +471,10 @@ fn bench_dpu(ctx: &Arc<VpuDeviceContext>, json: &mut JsonLog) {
     let cold = eg.exec_once(queue.as_mut()).as_secs_f64() * 1e3;
     // verify the conv result once before timing (bit-exactness is exec-dpu's gate)
     let out_ok = unsafe {
-        let out_view = std::slice::from_raw_parts(eg.output_ptr as *const u8, crate::workload_dpu::DPU_OUTPUT_BYTES);
+        let out_view = std::slice::from_raw_parts(
+            eg.output_ptr as *const u8,
+            crate::workload_dpu::DPU_OUTPUT_BYTES,
+        );
         (0..4).all(|o| {
             u16::from_le_bytes(out_view[2 * o..2 * o + 2].try_into().unwrap()) == expected[o]
         })
@@ -538,15 +559,24 @@ fn bench_latency_legacy(
     // same one (BO handles are per-fd; run_copy2 shares them the same way).
     let drv_api = drv_api.clone();
     let src = crate::vpu::buffer_object::VpuBufferObject::create(
-        &drv_api, Location::Internal, BoType::WRITE_COMBINE_FW, size,
+        &drv_api,
+        Location::Internal,
+        BoType::WRITE_COMBINE_FW,
+        size,
     )
     .expect("bench: legacy src alloc");
     let dst = crate::vpu::buffer_object::VpuBufferObject::create(
-        &drv_api, Location::Internal, BoType::CACHED_FW, size,
+        &drv_api,
+        Location::Internal,
+        BoType::CACHED_FW,
+        size,
     )
     .expect("bench: legacy dst alloc");
     let event_bo = crate::vpu::buffer_object::VpuBufferObject::create(
-        &drv_api, Location::Internal, BoType::CACHED_FW, 4096,
+        &drv_api,
+        Location::Internal,
+        BoType::CACHED_FW,
+        4096,
     )
     .expect("bench: legacy event alloc");
     let event_heap_ptr = event_bo.get_base_pointer() as *mut u64;
@@ -578,9 +608,16 @@ fn bench_latency_legacy(
         let t0 = Instant::now();
         assert!(queue.submit(&mut job), "bench: legacy submit failed");
         let deadline = monotonic_ns() + (TIMEOUT_MS as i64) * 1_000_000;
-        assert!(job.wait_for_completion(deadline), "bench: legacy wait failed");
+        assert!(
+            job.wait_for_completion(deadline),
+            "bench: legacy wait failed"
+        );
         samples.push(t0.elapsed().as_secs_f64() * 1e3);
-        assert!(job.is_success(), "bench: legacy job status {}", job.get_status());
+        assert!(
+            job.is_success(),
+            "bench: legacy job status {}",
+            job.get_status()
+        );
     }
     assert_eq!(
         unsafe { event_heap_ptr.read_volatile() },
@@ -644,9 +681,16 @@ fn bench_latency_managed(ctx: &Arc<VpuDeviceContext>, n: usize) -> Stats {
         let t0 = Instant::now();
         assert!(queue.submit(&mut job), "bench: managed submit failed");
         let deadline = monotonic_ns() + (TIMEOUT_MS as i64) * 1_000_000;
-        assert!(job.wait_for_completion(deadline), "bench: managed wait failed");
+        assert!(
+            job.wait_for_completion(deadline),
+            "bench: managed wait failed"
+        );
         samples.push(t0.elapsed().as_secs_f64() * 1e3);
-        assert!(job.is_success(), "bench: managed job status {}", job.get_status());
+        assert!(
+            job.is_success(),
+            "bench: managed job status {}",
+            job.get_status()
+        );
     }
     assert_eq!(
         unsafe { event_heap_ptr.read_volatile() },
@@ -714,7 +758,12 @@ fn bench_latency(
     );
     println!(
         "{:>26} {:>7} {:>9} {:>9.3} {:>9.3} {:>9.3}",
-        "ours, after 3 s idle", ours_cold.n, "-", ours_cold.p50_ms, ours_cold.mean_ms, ours_cold.min_ms
+        "ours, after 3 s idle",
+        ours_cold.n,
+        "-",
+        ours_cold.p50_ms,
+        ours_cold.mean_ms,
+        ours_cold.min_ms
     );
     println!(
         "{:>26} {:>7} {:>9} {:>9.3} {:>9.3} {:>9.3}",
@@ -722,7 +771,12 @@ fn bench_latency(
     );
     println!(
         "{:>26} {:>7} {:>9} {:>9.3} {:>9.3} {:>9.3}",
-        "managed cmdq (copy+fence)", managed.n, "-", managed.p50_ms, managed.mean_ms, managed.min_ms
+        "managed cmdq (copy+fence)",
+        managed.n,
+        "-",
+        managed.p50_ms,
+        managed.mean_ms,
+        managed.min_ms
     );
     println!(
         "\n  KMD queue-path delta (managed - legacy, p50): {:+.3} ms",
@@ -743,7 +797,11 @@ fn bench_latency(
 // suite: memory
 // ---------------------------------------------------------------------------
 
-fn bench_memory(ctx: &Arc<VpuDeviceContext>, drv_api: &Arc<crate::vpu::driver_api::VpuDriverApi>, json: &mut JsonLog) {
+fn bench_memory(
+    ctx: &Arc<VpuDeviceContext>,
+    drv_api: &Arc<crate::vpu::driver_api::VpuDriverApi>,
+    json: &mut JsonLog,
+) {
     println!("== bench memory: BO allocation cost + DMA_MEM window ==");
     let caps = ctx.get_device_capabilities();
     println!(
@@ -799,7 +857,11 @@ fn bench_memory(ctx: &Arc<VpuDeviceContext>, drv_api: &Arc<crate::vpu::driver_ap
         let f = stats(free_s);
         println!(
             "{:>10} {:>8} {:>9.1} us {:>9.1} us {:>9.1} us",
-            fmt_kb(size), a.n, a.p50_ms * 1e3, f.p50_ms * 1e3, first_us
+            fmt_kb(size),
+            a.n,
+            a.p50_ms * 1e3,
+            f.p50_ms * 1e3,
+            first_us
         );
         rows.push(format!(
             "\"{}\": {{\"first_alloc_us\": {:.2}, \"n\": {}, \"alloc_p50_us\": {:.2}, \"free_p50_us\": {:.2}}}",
@@ -819,11 +881,22 @@ fn bench_memory(ctx: &Arc<VpuDeviceContext>, drv_api: &Arc<crate::vpu::driver_ap
             let mut handle = 0u32;
             let mut vpu_addr = 0u64;
             let t0 = Instant::now();
-            assert_eq!(drv_api.create_buffer(size, crate::vpu::buffer_object::BoType::CACHED_DMA.bits(), &mut handle, &mut vpu_addr), 0);
+            assert_eq!(
+                drv_api.create_buffer(
+                    size,
+                    crate::vpu::buffer_object::BoType::CACHED_DMA.bits(),
+                    &mut handle,
+                    &mut vpu_addr
+                ),
+                0
+            );
             let t1 = Instant::now();
             let mut offset = 0u64;
             let mut aligned = 0u64;
-            assert_eq!(drv_api.get_buffer_info(handle, &mut offset, &mut aligned), 0);
+            assert_eq!(
+                drv_api.get_buffer_info(handle, &mut offset, &mut aligned),
+                0
+            );
             let t2 = Instant::now();
             let ptr = drv_api.mmap(size, offset as libc::off_t);
             assert!(!ptr.is_null());
@@ -884,7 +957,10 @@ fn bench_memory(ctx: &Arc<VpuDeviceContext>, drv_api: &Arc<crate::vpu::driver_ap
         (hi - lo) >> 20
     );
     if fail_after > 0 && fail_after < 4096 {
-        println!("    allocation refused after {} MB (window / carveout exhausted)", fail_after);
+        println!(
+            "    allocation refused after {} MB (window / carveout exhausted)",
+            fail_after
+        );
     }
     let alloc_count = ptrs.len();
     for p in &ptrs {
@@ -950,8 +1026,15 @@ fn bench_scaling(ctx: &Arc<VpuDeviceContext>, json: &mut JsonLog) {
             }
             let deadline = monotonic_ns() + (TIMEOUT_MS as i64) * 1_000_000;
             for job in &jobs {
-                assert!(job.wait_for_completion(deadline), "bench scaling: wait failed");
-                assert!(job.is_success(), "bench scaling: job status {}", job.get_status());
+                assert!(
+                    job.wait_for_completion(deadline),
+                    "bench scaling: wait failed"
+                );
+                assert!(
+                    job.is_success(),
+                    "bench scaling: job status {}",
+                    job.get_status()
+                );
             }
             wall.push(t0.elapsed().as_secs_f64() * 1e3);
         }
@@ -993,10 +1076,16 @@ fn bench_scaling(ctx: &Arc<VpuDeviceContext>, json: &mut JsonLog) {
         let mut wall = Vec::with_capacity(reps);
         for _ in 0..reps {
             let t0 = Instant::now();
-            let jobs: Vec<VpuJob> = graphs.iter().map(|eg| eg.submit_job(queue.as_mut())).collect();
+            let jobs: Vec<VpuJob> = graphs
+                .iter()
+                .map(|eg| eg.submit_job(queue.as_mut()))
+                .collect();
             let deadline = monotonic_ns() + (TIMEOUT_MS as i64) * 1_000_000;
             for job in &jobs {
-                assert!(job.wait_for_completion(deadline), "bench scaling: wait failed");
+                assert!(
+                    job.wait_for_completion(deadline),
+                    "bench scaling: wait failed"
+                );
             }
             wall.push(t0.elapsed().as_secs_f64() * 1e3);
         }
@@ -1012,7 +1101,10 @@ fn bench_scaling(ctx: &Arc<VpuDeviceContext>, json: &mut JsonLog) {
         );
         oneq_rows.push(format!(
             "\"{}\": {{\"n\": {}, \"wall_p50_ms\": {:.4}, \"per_job_ms\": {:.4}}}",
-            k, st.n, st.p50_ms, st.p50_ms / k as f64
+            k,
+            st.n,
+            st.p50_ms,
+            st.p50_ms / k as f64
         ));
     }
 

@@ -129,10 +129,11 @@ fn main() {
                 .get(2)
                 .cloned()
                 .unwrap_or_else(|| "shave-convert.blob".into());
-            let blob = zeolite::workload_shave::build_shave_blob(&zeolite::workload_shave::ShaveConfig {
-                input_name: "result.1",
-                output_name: "Conv_0",
-            });
+            let blob =
+                zeolite::workload_shave::build_shave_blob(&zeolite::workload_shave::ShaveConfig {
+                    input_name: "result.1",
+                    output_name: "Conv_0",
+                });
             std::fs::write(&path, &blob).expect("write blob");
             println!("wrote {path} ({} bytes)", blob.len());
         }
@@ -141,10 +142,11 @@ fn main() {
             // eltwise DPU -> conv DPU -> shave Convert -> DMA out), execute
             // it, and verify the shave-computed u8 output against the CPU
             // reference (workload_shave::convert_reference).
-            let blob = zeolite::workload_shave::build_shave_blob(&zeolite::workload_shave::ShaveConfig {
-                input_name: "result.1",
-                output_name: "Conv_0",
-            });
+            let blob =
+                zeolite::workload_shave::build_shave_blob(&zeolite::workload_shave::ShaveConfig {
+                    input_name: "result.1",
+                    output_name: "Conv_0",
+                });
             let ctx = open_vpu_context("exec-shave");
             let ok = run_shave_blob(&ctx, &blob);
             println!("exec-shave: {}", ok_str(ok));
@@ -859,10 +861,12 @@ fn run_shave_blob(ctx: &Arc<zeolite::vpu::device_context::VpuDeviceContext>, blo
             zeolite::vpu::buffer_object::BoType::CACHED_DMA,
             zeolite::vpu::buffer_object::Location::Internal,
         );
-        assert!(!input_ptr.is_null() && !output_ptr.is_null(), "user buffer alloc failed");
+        assert!(
+            !input_ptr.is_null() && !output_ptr.is_null(),
+            "user buffer alloc failed"
+        );
         unsafe {
-            let in_view =
-                std::slice::from_raw_parts_mut(input_ptr as *mut u8, SHAVE_INPUT_BYTES);
+            let in_view = std::slice::from_raw_parts_mut(input_ptr as *mut u8, SHAVE_INPUT_BYTES);
             for (k, v) in input_f16.iter_mut().enumerate() {
                 in_view[2 * k..2 * k + 2].copy_from_slice(&v.to_le_bytes());
             }
@@ -877,7 +881,8 @@ fn run_shave_blob(ctx: &Arc<zeolite::vpu::device_context::VpuDeviceContext>, blo
                 input: blob.to_vec(),
             },
         );
-        let factory: zeolite::elf_parser::HostParsedInferenceFactory = zeolite::vpux_hpi::hpi_factory;
+        let factory: zeolite::elf_parser::HostParsedInferenceFactory =
+            zeolite::vpux_hpi::hpi_factory;
         let mut log = String::new();
         graph
             .initialize(&mut log, &factory)
@@ -970,7 +975,10 @@ fn run_shave_blob(ctx: &Arc<zeolite::vpu::device_context::VpuDeviceContext>, blo
             return false;
         }
         let deadline = monotonic_ns() + (TIMEOUT_MS as i64) * 1_000_000;
-        assert!(job.wait_for_completion(deadline), "waitForCompletion failed");
+        assert!(
+            job.wait_for_completion(deadline),
+            "waitForCompletion failed"
+        );
         let dt = t0.elapsed();
         let status = job.get_status();
         if !job.is_success() {
@@ -982,8 +990,7 @@ fn run_shave_blob(ctx: &Arc<zeolite::vpu::device_context::VpuDeviceContext>, blo
         // Read back the shave-computed u8 output and verify against the CPU
         // reference (reference conv + decoded convert semantics).
         let output_u8: [u8; 4] = unsafe {
-            let out_view =
-                std::slice::from_raw_parts(output_ptr as *const u8, SHAVE_OUTPUT_BYTES);
+            let out_view = std::slice::from_raw_parts(output_ptr as *const u8, SHAVE_OUTPUT_BYTES);
             out_view.try_into().unwrap()
         };
         println!("  SHAVE output:  {output_u8:?}");
@@ -991,7 +998,10 @@ fn run_shave_blob(ctx: &Arc<zeolite::vpu::device_context::VpuDeviceContext>, blo
         let mut ok = true;
         for o in 0..4 {
             if output_u8[o] != expected[o] {
-                println!("  MISMATCH out[{o}]: shave {} vs ref {}", output_u8[o], expected[o]);
+                println!(
+                    "  MISMATCH out[{o}]: shave {} vs ref {}",
+                    output_u8[o], expected[o]
+                );
                 ok = false;
             }
         }
@@ -1007,7 +1017,8 @@ fn run_shave_blob(ctx: &Arc<zeolite::vpu::device_context::VpuDeviceContext>, blo
     matches!(result, Ok(true))
 }
 
-fn run_blob(ctx: &Arc<zeolite::vpu::device_context::VpuDeviceContext>, blob: &[u8]) -> bool {    use std::os::raw::c_void;
+fn run_blob(ctx: &Arc<zeolite::vpu::device_context::VpuDeviceContext>, blob: &[u8]) -> bool {
+    use std::os::raw::c_void;
 
     use zeolite::vpu::command::inference_execute::VpuInferenceExecute;
     use zeolite::vpu::command::job::VpuJob;
