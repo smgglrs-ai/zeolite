@@ -10,6 +10,7 @@ pub mod elf;
 pub mod elf_parser;
 pub mod fw;
 pub mod l0;
+pub mod onnx;
 pub mod uapi;
 pub mod vpu;
 pub mod vpux_hpi;

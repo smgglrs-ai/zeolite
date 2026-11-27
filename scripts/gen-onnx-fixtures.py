@@ -1,0 +1,250 @@
+#!/usr/bin/env python3
+"""Generates the ONNX test fixtures under src/onnx/testdata/ with a
+hand-rolled protobuf wire-format encoder — no dependencies (the repo has
+a zero-external-crate discipline; the python `onnx` package is not
+assumed either). Field numbers follow onnx.proto3 (the reference spec).
+
+Run from the repo root:
+    python3 scripts/gen-onnx-fixtures.py
+"""
+
+import os
+import struct
+
+OUT_DIR = os.path.join(os.path.dirname(__file__), "..", "src", "onnx", "testdata")
+
+FLOAT = 1
+FLOAT16 = 10
+
+# --- wire-format encoder ---------------------------------------------------
+
+
+def varint(n: int) -> bytes:
+    out = bytearray()
+    while True:
+        b = n & 0x7F
+        n >>= 7
+        if n == 0:
+            out.append(b)
+            return bytes(out)
+        out.append(b | 0x80)
+
+
+def tag(field: int, wire_type: int) -> bytes:
+    return varint((field << 3) | wire_type)
+
+
+def field_varint(field: int, v: int) -> bytes:
+    return tag(field, 0) + varint(v)
+
+
+def field_bytes(field: int, payload: bytes) -> bytes:
+    return tag(field, 2) + varint(len(payload)) + payload
+
+
+def field_str(field: int, s: str) -> bytes:
+    return field_bytes(field, s.encode())
+
+
+def field_f32(field: int, v: float) -> bytes:
+    return tag(field, 5) + struct.pack("<f", v)
+
+
+def packed_varints(field: int, vals) -> bytes:
+    return field_bytes(field, b"".join(varint(v) for v in vals))
+
+
+def packed_f32(field: int, vals) -> bytes:
+    return field_bytes(field, b"".join(struct.pack("<f", v) for v in vals))
+
+
+# --- onnx.proto3 message builders -------------------------------------------
+
+
+def dim(v: int) -> bytes:
+    return field_varint(1, v)  # Dimension.dim_value
+
+
+def shape(dims) -> bytes:
+    # TensorShapeProto.dim = 1 (repeated Dimension)
+    return b"".join(field_bytes(1, dim(d)) for d in dims)
+
+
+def tensor_type(elem: int, dims) -> bytes:
+    # TypeProto.Tensor { elem_type = 1, shape = 2 }
+    return field_varint(1, elem) + field_bytes(2, shape(dims))
+
+
+def type_proto(elem: int, dims) -> bytes:
+    # TypeProto { Tensor tensor_type = 1 }
+    return field_bytes(1, tensor_type(elem, dims))
+
+
+def value_info(name: str, elem: int, dims) -> bytes:
+    # ValueInfoProto { name = 1, type = 2 (TypeProto) }
+    return field_str(1, name) + field_bytes(2, type_proto(elem, dims))
+
+
+def tensor_raw(name: str, elem: int, dims, raw: bytes) -> bytes:
+    # TensorProto { dims = 1, data_type = 2, name = 8, raw_data = 9 }
+    return (
+        packed_varints(1, dims)
+        + field_varint(2, elem)
+        + field_str(8, name)
+        + field_bytes(9, raw)
+    )
+
+
+def tensor_floats(name: str, dims, vals) -> bytes:
+    # TensorProto with float_data = 4 (packed)
+    return (
+        packed_varints(1, dims)
+        + field_varint(2, FLOAT)
+        + field_str(8, name)
+        + packed_f32(4, vals)
+    )
+
+
+def attr_ints(name: str, vals) -> bytes:
+    # AttributeProto { name = 1, type = 20 (INTS=7), ints = 8 }
+    return field_str(1, name) + field_varint(20, 7) + packed_varints(8, vals)
+
+
+def attr_int(name: str, v: int) -> bytes:
+    # AttributeProto { name = 1, type = 20 (INT=2), i = 3 }
+    return field_str(1, name) + field_varint(20, 2) + field_varint(3, v)
+
+
+def node(name: str, op: str, inputs, outputs, attrs=()) -> bytes:
+    # NodeProto { input = 1, output = 2, name = 3, op_type = 4, attribute = 5 }
+    b = b"".join(field_str(1, i) for i in inputs)
+    b += b"".join(field_str(2, o) for o in outputs)
+    b += field_str(3, name)
+    b += field_str(4, op)
+    b += b"".join(field_bytes(5, a) for a in attrs)
+    return b
+
+
+def graph(name: str, nodes, inputs, outputs, initializers=()) -> bytes:
+    # GraphProto { node = 1, name = 2, initializer = 5, input = 11, output = 12 }
+    return (
+        b"".join(field_bytes(1, n) for n in nodes)
+        + field_str(2, name)
+        + b"".join(field_bytes(5, t) for t in initializers)
+        + b"".join(field_bytes(11, i) for i in inputs)
+        + b"".join(field_bytes(12, o) for o in outputs)
+    )
+
+
+def model(g: bytes, ir_version: int = 8, opset_version: int = 13) -> bytes:
+    # ModelProto { ir_version = 1, graph = 7, opset_import = 8 }
+    opset = field_str(1, "") + field_varint(2, opset_version)
+    return field_varint(1, ir_version) + field_bytes(7, g) + field_bytes(8, opset)
+
+
+# --- fixtures ----------------------------------------------------------------
+
+
+def golden_weights_f16() -> bytes:
+    """W[o][i][y][x] = o*16 + i*4 + y*2 + x (docs/dpu-golden-decode.md),
+    OIYX order, f16."""
+    out = bytearray()
+    for o in range(4):
+        for i in range(4):
+            for y in range(2):
+                for x in range(2):
+                    out += struct.pack("<e", float(o * 16 + i * 4 + y * 2 + x))
+    return bytes(out)
+
+
+def golden_conv() -> bytes:
+    w = tensor_raw("conv.weight", FLOAT16, [4, 4, 2, 2], golden_weights_f16())
+    n = node(
+        "Convolution_6",
+        "Conv",
+        ["input", "conv.weight"],
+        ["output"],
+        [
+            attr_ints("pads", [0, 0, 0, 0]),
+            attr_ints("strides", [1, 1]),
+            attr_ints("dilations", [1, 1]),
+            attr_int("group", 1),
+        ],
+    )
+    g = graph(
+        "golden-conv",
+        [n],
+        [value_info("input", FLOAT16, [1, 4, 2, 2])],
+        [value_info("output", FLOAT16, [1, 4, 1, 1])],
+        [w],
+    )
+    return model(g)
+
+
+def single_conv() -> bytes:
+    weights = [
+        float(o * 16 + i * 4 + y * 2 + x)
+        for o in range(4)
+        for i in range(4)
+        for y in range(2)
+        for x in range(2)
+    ]
+    w = tensor_floats("conv.weight", [4, 4, 2, 2], weights)
+    b = tensor_floats("conv.bias", [4], [0.5, 1.5, -2.0, 3.0])
+    n = node(
+        "Conv_0",
+        "Conv",
+        ["input", "conv.weight", "conv.bias"],
+        ["output"],
+        [
+            attr_ints("pads", [0, 0, 1, 1]),
+            attr_ints("strides", [2, 2]),
+            attr_ints("dilations", [1, 1]),
+            attr_int("group", 1),
+        ],
+    )
+    g = graph(
+        "single-conv",
+        [n],
+        [value_info("input", FLOAT, [1, 4, 8, 8])],
+        [value_info("output", FLOAT, [1, 4, 4, 4])],
+        [w, b],
+    )
+    return model(g)
+
+
+def corrupt() -> bytes:
+    """A ModelProto whose graph field claims 1000 bytes but only 10
+    follow — the length-delimited bounds check must reject it."""
+    return tag(7, 2) + varint(1000) + b"\x00" * 10
+
+
+def matmul() -> bytes:
+    w = tensor_floats("matmul.weight", [8, 8], [0.0] * 64)
+    n = node("MatMul_0", "MatMul", ["input", "matmul.weight"], ["output"])
+    g = graph(
+        "matmul",
+        [n],
+        [value_info("input", FLOAT, [1, 8])],
+        [value_info("output", FLOAT, [1, 8])],
+        [w],
+    )
+    return model(g)
+
+
+def main() -> None:
+    os.makedirs(OUT_DIR, exist_ok=True)
+    for name, data in [
+        ("golden_conv.onnx", golden_conv()),
+        ("single_conv.onnx", single_conv()),
+        ("corrupt.onnx", corrupt()),
+        ("matmul.onnx", matmul()),
+    ]:
+        path = os.path.join(OUT_DIR, name)
+        with open(path, "wb") as f:
+            f.write(data)
+        print(f"{path}: {len(data)} bytes")
+
+
+if __name__ == "__main__":
+    main()
