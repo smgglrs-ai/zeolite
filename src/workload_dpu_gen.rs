@@ -220,6 +220,25 @@ impl DpuCmxPlan {
     /// A fresh plan for a generated conv, laid out after the golden's last
     /// buffer (0x40218540), 64-B aligned, inside the CMX slice.
     pub fn for_spec(spec: &DpuConvSpec, invariant_count: usize, variant_count: usize) -> Self {
+        Self::for_spec_kg(
+            spec,
+            invariant_count,
+            variant_count,
+            spec.kg_count() * spec.kg_stride(),
+        )
+    }
+
+    /// Like `for_spec`, but the KG data region is sized by the caller's
+    /// per-KG slot (the ONNX weight-table builder aligns each slot to
+    /// 32 B — nce_sparsity.hpp:36 ALIGNMENT_REQUIREMENT_IN_ELEMENTS = 16 —
+    /// which can exceed the unpadded `kg_stride()` when C_in*KH*KW is
+    /// not a multiple of 16 elements).
+    pub fn for_spec_kg(
+        spec: &DpuConvSpec,
+        invariant_count: usize,
+        variant_count: usize,
+        kg_data_bytes: usize,
+    ) -> Self {
         let mut cursor = 0x18600u64; // after the golden map; 64-B aligned
         let mut next = |size: usize| -> u64 {
             let a = VPU_WORKSPACE_BASE + cursor;
@@ -229,7 +248,7 @@ impl DpuCmxPlan {
         let act_addr = next(spec.act_region_bytes());
         let odu_out_addr = next(spec.out_bytes());
         let kg_table_addr = next(spec.kg_count() * 16);
-        let kg_data_addr = next(spec.kg_count() * spec.kg_stride());
+        let kg_data_addr = next(kg_data_bytes);
         let wt_base = kg_data_addr - 0x240; // KG[0] at wt_base + 0x240 like the golden
         DpuCmxPlan {
             invariant_addr: 0x4020_6540,
@@ -557,9 +576,28 @@ pub fn conv_reference_gen(
 
 // --- the parameterized blob --------------------------------------------------------
 
-pub struct DpuGenConfig {
-    pub input_name: &'static str,
-    pub output_name: &'static str,
+pub struct DpuGenConfig<'a> {
+    pub input_name: &'a str,
+    pub output_name: &'a str,
+}
+
+/// Caller-supplied constant-section contents for the generated blob:
+/// `[activation zero pad | KG data | KG table]`, e.g. from the ONNX
+/// front-end's `build_nce_weight_table` (real model weights + bias) or
+/// the generator's own pseudorandom `build_constant_data_gen`.
+pub struct DpuBlobWeights {
+    /// The full constant section: `[pad | KG data | KG table]`.
+    pub constant_bytes: Vec<u8>,
+    /// KG data offset within the section.
+    pub kg_data_off: usize,
+    /// KG table offset within the section.
+    pub kg_table_off: usize,
+    /// Activation zero-pad bytes at the section start.
+    pub pad_bytes: usize,
+    /// Per-KG data slot size in bytes (KG region = kg_entry_count * this).
+    pub kg_slot_bytes: usize,
+    /// KG table entry count (the KG data region length follows it).
+    pub kg_entry_count: usize,
 }
 
 /// DMA config words (vpu_dma_hw_40xx.h DmaConfigFields bitfields; the
@@ -587,7 +625,36 @@ const DMA_CFG_2D_GATHER: u64 = 0x0009_0000_BFFF_F001;
 ///     e0: conv output (packed NHWC) -> user output (CONSUMES b2,
 ///         PRODUCES b3 = final barrier)
 pub fn build_dpu_blob_gen(spec: &DpuConvSpec, cfg: &DpuGenConfig) -> Vec<u8> {
-    let plan = DpuCmxPlan::for_spec(spec, 1, 1);
+    let (constant_bytes, kg_data_off, kg_table_off, pad_bytes) =
+        build_constant_data_gen(spec, &DpuCmxPlan::for_spec(spec, 1, 1), &|o, i, ky, kx| {
+            default_weights(spec, o, i, ky, kx)
+        });
+    build_dpu_blob_gen_data(
+        spec,
+        cfg,
+        &DpuBlobWeights {
+            constant_bytes,
+            kg_data_off,
+            kg_table_off,
+            pad_bytes,
+            kg_slot_bytes: spec.kg_stride(),
+            kg_entry_count: spec.kg_count(),
+        },
+    )
+}
+
+/// The weights-parameterized emitter: same topology and register
+/// derivation as `build_dpu_blob_gen`, with the constant section (KG
+/// data + KG table + activation pad) supplied by the caller — the path
+/// the ONNX compiler front-end drives with real model weights.
+pub fn build_dpu_blob_gen_data(
+    spec: &DpuConvSpec,
+    cfg: &DpuGenConfig,
+    weights: &DpuBlobWeights,
+) -> Vec<u8> {
+    let kg_bytes = weights.kg_entry_count * weights.kg_slot_bytes;
+    let kg_tab_bytes = weights.kg_entry_count * 16;
+    let plan = DpuCmxPlan::for_spec_kg(spec, 1, 1, kg_bytes);
     let task = DpuTaskCfg {
         inv_idx: 0,
         workload_id: 0,
@@ -603,10 +670,12 @@ pub fn build_dpu_blob_gen(spec: &DpuConvSpec, cfg: &DpuGenConfig) -> Vec<u8> {
     let variant_bytes =
         unsafe { std::slice::from_raw_parts(&variant as *const _ as *const u8, 224) }.to_vec();
 
-    let (constant_bytes, kg_data_off, kg_table_off, pad_bytes) =
-        build_constant_data_gen(spec, &plan, &|o, i, ky, kx| {
-            default_weights(spec, o, i, ky, kx)
-        });
+    let (constant_bytes, kg_data_off, kg_table_off, pad_bytes) = (
+        weights.constant_bytes.clone(),
+        weights.kg_data_off,
+        weights.kg_table_off,
+        weights.pad_bytes,
+    );
     let act_bytes = spec.act_bytes();
     let out_bytes = spec.out_bytes();
 
@@ -628,8 +697,7 @@ pub fn build_dpu_blob_gen(spec: &DpuConvSpec, cfg: &DpuGenConfig) -> Vec<u8> {
             ..Default::default()
         }
     };
-    let kg_bytes = (spec.kg_count() * spec.kg_stride()) as u32;
-    let kg_tab_bytes = (spec.kg_count() * 16) as u32;
+    let (kg_bytes, kg_tab_bytes) = (kg_bytes as u32, kg_tab_bytes as u32);
     let dma00 = [
         mk(DMA_CFG_1D_COPY, 352, 352, 0, plan.invariant_addr, 0, 0), // d0
         mk(DMA_CFG_1D_COPY, 224, 224, 0, plan.variant_addr, 0, 0),   // d1
@@ -672,8 +740,10 @@ pub fn build_dpu_blob_gen(spec: &DpuConvSpec, cfg: &DpuGenConfig) -> Vec<u8> {
         ), // d6
     ];
     // e0: gather the packed output from the z-padded ODU lines: per output
-    // position, the first C_out*2 bytes of its 32-B line; the golden's e1
-    // is the rows=1 degenerate case of this 2D form (C_out=4, 1x1 output).
+    // position, the first C_out*2 bytes of its align16(C_out)*2-B line
+    // (the ODU writes [H][W][align16(C_out)] — 32 B for C_out <= 16, the
+    // golden's e1 is the rows=1 degenerate case of this 2D form with
+    // C_out=4, 1x1 output).
     let out_row = (spec.c_out * 2) as u32;
     let out_rows = (spec.out_h() * spec.out_w()) as u32;
     let e0 = DmaDescriptor40xx {
@@ -685,7 +755,7 @@ pub fn build_dpu_blob_gen(spec: &DpuConvSpec, cfg: &DpuGenConfig) -> Vec<u8> {
         barrier: [0x8, 0x4, 0, 0], // produces b3 (final), consumes b2
         dim_size_1_src: out_rows - 1,
         dim_size_1_dst: 0,
-        stride_src_1: 32,
+        stride_src_1: (align_up(spec.c_out.max(1), 16) * 2) as u32,
         stride_dst_1: 0,
         ..Default::default()
     };

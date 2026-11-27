@@ -6,9 +6,18 @@
 //!   `p = (kh*kw*C_in)*o + (y*kw+x)*C_in + i` holds `W[o][i][y][x]` (the
 //!   swizzle of the ONNX OIYX weight tensor), f16, zero-padded.
 //! - KG descriptor table: `KG_COUNT` entries of 16 B
-//!   `{u32 data_offset; u32 sparsity 0x00ffffff; f32 scale; u32 0}` —
+//!   `{u32 data_offset; u32 sparsity 0x00ffffff; f32 scale; f32 bias}` —
 //!   KG k covers output channel k and points at
 //!   `KG_DATA_OFFSET + kg_slot*k` relative to the weight-table CMX base.
+//!   The 4th word is the per-output-channel Conv bias, stored as f32
+//!   bits for FP input (npu_compiler NPU37XX/dialect/VPU/impl/
+//!   nce_sparsity_converters.cpp:84-92 `arch37xx::getBias` — used for
+//!   NPU40XX too, factories/nce_sparsity_converters.cpp:43-46: "for FP
+//!   input data type bias is applied with FP pipeline and should have
+//!   float32_t values"; the compiler folds a constant IE.ConvolutionOp
+//!   bias into exactly this word, IE2VPU/convert_IE_to_VPU_NCE.cpp:152+
+//!   -> getWeightsTable, nce_sparsity.cpp:236-241). The golden conv has
+//!   no bias, so its word 3 decodes as `u32 0` = 0.0f.
 //! - In the golden blob both live in `buffer.Constant.0.constant` at
 //!   +0x100 (KG table) and +0x200 (weight data); the DMA copies place
 //!   them at 0x40218440 / 0x40218240 respectively.
@@ -60,10 +69,15 @@ impl std::fmt::Display for WeightError {
 }
 
 /// Build the NCE weight table (swizzled data + KG descriptors) for one
-/// conv's weight tensor.
+/// conv's weight tensor. `bias` is the optional per-output-channel Conv
+/// bias (the ONNX Conv's 3rd input); f16 values are widened exactly, f32
+/// values pass through to the f32 table word (the PPE FP pipeline adds
+/// it in f32, before the output f16 conversion — matching ONNX Conv +
+/// Add(bias) before any activation).
 pub fn build_nce_weight_table(
     weights: &TensorData,
     conv: &ConvSpec,
+    bias: Option<&TensorData>,
 ) -> Result<NceWeightTable, WeightError> {
     let [out_c, in_c, kh, kw] = [
         conv.out_channels,
@@ -79,6 +93,19 @@ pub fn build_nce_weight_table(
             expect
         )));
     }
+    let bias_f32: Vec<f32> = match bias {
+        None => Vec::new(),
+        Some(b) => {
+            if b.len() != out_c as usize {
+                return Err(WeightError(format!(
+                    "bias tensor holds {} elements, conv spec says {}",
+                    b.len(),
+                    out_c
+                )));
+            }
+            (0..out_c as usize).map(|k| b.elem_f32(k)).collect()
+        }
+    };
     let elems_per_kg = (in_c * kh * kw) as usize;
     let slot_bytes = elems_per_kg * 2;
     let slot_bytes = slot_bytes.div_ceil(KG_SLOT_ALIGN) * KG_SLOT_ALIGN;
@@ -107,7 +134,8 @@ pub fn build_nce_weight_table(
 
     // KG descriptors: offset = KG_DATA_OFFSET + slot_bytes*k (relative to
     // WT_BASE_CMX), sparsity 0x00ffffff, scale 1.0 (f16 weights; the PPE
-    // scale is identity), reserved 0.
+    // scale is identity), bias = the per-output-channel conv bias as f32
+    // bits (0.0 when absent — the golden's decode).
     let mut kg_table = vec![0u8; n_kg * 16];
     for k in 0..n_kg {
         let off = 16 * k;
@@ -115,7 +143,15 @@ pub fn build_nce_weight_table(
         kg_table[off..off + 4].copy_from_slice(&data_offset.to_le_bytes());
         kg_table[off + 4..off + 8].copy_from_slice(&KG_SPARSITY.to_le_bytes());
         kg_table[off + 8..off + 12].copy_from_slice(&1.0f32.to_le_bytes());
-        kg_table[off + 12..off + 16].copy_from_slice(&0u32.to_le_bytes());
+        let bias_word = if k < bias_f32.len() {
+            bias_f32[k]
+        } else {
+            // Padded KGs beyond C_out: their weight data is the zero tail
+            // and the ODU never emits those channels, but keep the word
+            // deterministic (the golden carries 0 here).
+            0.0
+        };
+        kg_table[off + 12..off + 16].copy_from_slice(&bias_word.to_le_bytes());
     }
 
     Ok(NceWeightTable {
@@ -148,7 +184,7 @@ mod tests {
         let ir = ir_of(GOLDEN_CONV);
         let conv = &ir.convs[0];
         let w = ir.tensor(&conv.weights).unwrap();
-        let t = build_nce_weight_table(&w.data, conv).unwrap();
+        let t = build_nce_weight_table(&w.data, conv, None).unwrap();
 
         let golden_const = crate::workload_dpu::build_constant_data();
         assert_eq!(t.kg_table.as_slice(), &golden_const[0x100..0x200]);
@@ -202,7 +238,7 @@ mod tests {
         let conv = &ir.convs[0];
         let w = ir.tensor(&conv.weights).unwrap();
         assert_eq!(w.elem, ElemType::F32);
-        let t = build_nce_weight_table(&w.data, conv).unwrap();
+        let t = build_nce_weight_table(&w.data, conv, None).unwrap();
         assert_eq!(t.kg_slot_bytes, 32);
         // W[o][i][y][x] = o*16+i*4+y*2+x; NCE position of (o=1, y=1, x=0,
         // i=2) = 16*1 + 4*2 + 2 = 26.
@@ -230,7 +266,7 @@ mod tests {
             out_channels: 2,
             kernel: [1, 2],
         };
-        let t = build_nce_weight_table(&data, &conv).unwrap();
+        let t = build_nce_weight_table(&data, &conv, None).unwrap();
         // Slot 0 (o=0) = f16 positions 0..4; slot 1 (o=1) starts at
         // position kg_slot_bytes/2 = 16.
         let got: Vec<u16> = (0..4usize)
@@ -263,7 +299,7 @@ mod tests {
             kernel: [3, 3],
         };
         let data = TensorData::F16(vec![0u16; 4 * 8 * 3 * 3]);
-        let t = build_nce_weight_table(&data, &conv).unwrap();
+        let t = build_nce_weight_table(&data, &conv, None).unwrap();
         assert_eq!(t.kg_slot_bytes, 160);
         assert_eq!(t.swizzled_data.len(), 16 * 160);
         // KG[1] data offset strides by the slot size.
@@ -273,6 +309,51 @@ mod tests {
         );
         // Element count mismatch is rejected.
         let bad = TensorData::F16(vec![0u16; 7]);
-        assert!(build_nce_weight_table(&bad, &conv).is_err());
+        assert!(build_nce_weight_table(&bad, &conv, None).is_err());
+    }
+
+    // The per-output-channel bias lands in KG word 3 as f32 bits — the
+    // f32-exact value (NOT f16-rounded: the PPE FP pipeline adds it in
+    // f32 before the output conversion, arch37xx::getBias).
+    #[test]
+    fn bias_in_kg_word3() {
+        let conv = ConvSpec {
+            input: "x".into(),
+            output: "y".into(),
+            weights: "w".into(),
+            bias: Some("b".into()),
+            pads: [0; 4],
+            strides: [1, 1],
+            dilations: [1, 1],
+            group: 1,
+            auto_pad: crate::onnx::ir::AutoPad::NotSet,
+            in_channels: 4,
+            out_channels: 4,
+            kernel: [2, 2],
+        };
+        let data = TensorData::F16(vec![0u16; 64]);
+        // f16 bias values widen exactly; 1.5 is f16-exact.
+        let bias = TensorData::F16(vec![1.5f32, -2.0, 0.0, 7.25]
+            .iter()
+            .map(|&v| crate::workload_dpu::f32_to_f16_bits_generic_pub(v))
+            .collect());
+        let t = build_nce_weight_table(&data, &conv, Some(&bias)).unwrap();
+        for k in 0..4usize {
+            let w = f32::from_le_bytes(t.kg_table[16 * k + 12..16 * k + 16].try_into().unwrap());
+            assert_eq!(w, [1.5f32, -2.0, 0.0, 7.25][k], "KG[{k}] bias");
+        }
+        // Padded KGs 4..15 carry 0.0.
+        for k in 4..16usize {
+            let w = f32::from_le_bytes(t.kg_table[16 * k + 12..16 * k + 16].try_into().unwrap());
+            assert_eq!(w, 0.0, "KG[{k}] pad bias");
+        }
+        // An f32 bias value outside f16 range survives unmolested.
+        let bias = TensorData::F32(vec![1e20, 0.0, 0.0, 0.0]);
+        let t = build_nce_weight_table(&data, &conv, Some(&bias)).unwrap();
+        let w = f32::from_le_bytes(t.kg_table[12..16].try_into().unwrap());
+        assert_eq!(w, 1e20);
+        // Wrong bias length is rejected.
+        let bias = TensorData::F32(vec![0.0; 3]);
+        assert!(build_nce_weight_table(&data, &conv, Some(&bias)).is_err());
     }
 }
