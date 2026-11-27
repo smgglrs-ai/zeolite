@@ -39,6 +39,7 @@ const KG_SLOT_ALIGN: usize = 32;
 /// The KG descriptor sparsity word (decode doc: "u32 0x00ffffff").
 pub const KG_SPARSITY: u32 = 0x00ff_ffff;
 
+#[derive(Debug, Clone)]
 pub struct NceWeightTable {
     /// `KG_COUNT` x 16 B descriptors: `{u32 offset; u32 sparsity; f32
     /// scale; u32 0}` (little-endian).
@@ -333,10 +334,12 @@ mod tests {
         };
         let data = TensorData::F16(vec![0u16; 64]);
         // f16 bias values widen exactly; 1.5 is f16-exact.
-        let bias = TensorData::F16(vec![1.5f32, -2.0, 0.0, 7.25]
-            .iter()
-            .map(|&v| crate::workload_dpu::f32_to_f16_bits_generic_pub(v))
-            .collect());
+        let bias = TensorData::F16(
+            vec![1.5f32, -2.0, 0.0, 7.25]
+                .iter()
+                .map(|&v| crate::workload_dpu::f32_to_f16_bits_generic_pub(v))
+                .collect(),
+        );
         let t = build_nce_weight_table(&data, &conv, Some(&bias)).unwrap();
         for k in 0..4usize {
             let w = f32::from_le_bytes(t.kg_table[16 * k + 12..16 * k + 16].try_into().unwrap());

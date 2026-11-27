@@ -190,6 +190,90 @@ fn main() {
             std::fs::write(&path, &blob).expect("write blob");
             println!("wrote {path} ({} bytes)", blob.len());
         }
+        "compile" => {
+            // The model compiler: ONNX file in, NPU-executed workload out.
+            //   zeolite compile <model.onnx> -o <blob> [--exec]
+            // Stages: onnx::parse_onnx_model (front-end errors verbatim)
+            // -> onnx::compile::lower (supported-family checker)
+            // -> onnx::compile::emit_blob (build_nce_weight_table +
+            // build_dpu_blob_gen_data). --exec runs the blob on
+            // /dev/accel/accel0 and verifies bit-exactness against the
+            // CPU reference conv (bias included).
+            let mut model_path = None;
+            let mut out_path = None;
+            let mut exec = false;
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "-o" => {
+                        i += 1;
+                        out_path = Some(args.get(i).cloned().unwrap_or_else(|| {
+                            eprintln!("compile: -o needs a path");
+                            std::process::exit(2);
+                        }));
+                    }
+                    "--exec" => exec = true,
+                    other if model_path.is_none() => model_path = Some(other.to_string()),
+                    other => {
+                        eprintln!("compile: unexpected argument '{other}'");
+                        std::process::exit(2);
+                    }
+                }
+                i += 1;
+            }
+            let model_path = match model_path {
+                Some(p) => p,
+                None => {
+                    eprintln!("usage: zeolite compile <model.onnx> -o <blob> [--exec]");
+                    std::process::exit(2);
+                }
+            };
+            let out_path = out_path.unwrap_or_else(|| "model.blob".into());
+            let bytes = match std::fs::read(&model_path) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("compile: cannot read '{model_path}': {e}");
+                    std::process::exit(1);
+                }
+            };
+            let (compiled, blob) = match zeolite::onnx::compile::compile_model(&bytes) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("compile: {model_path}: {e}");
+                    std::process::exit(1);
+                }
+            };
+            let s = &compiled.spec;
+            println!(
+                "compiled {} : f16 Conv {}->{}ch {}x{} k{}x{} s{}x{} pads t{} b{} l{} r{}, input {:?} -> output {:?}{}",
+                model_path,
+                s.c_in,
+                s.c_out,
+                s.in_h,
+                s.in_w,
+                s.kernel_h,
+                s.kernel_w,
+                s.stride_y,
+                s.stride_x,
+                s.pad_top,
+                s.pad_bottom,
+                s.pad_left,
+                s.pad_right,
+                compiled.input_dims,
+                compiled.output_dims,
+                if compiled.bias.is_empty() { "" } else { " + bias" }
+            );
+            std::fs::write(&out_path, &blob).expect("write blob");
+            println!("wrote {out_path} ({} bytes)", blob.len());
+            if exec {
+                let ctx = open_vpu_context("compile --exec");
+                let ok = run_compiled_blob(&ctx, &blob, &compiled);
+                println!("compile --exec: {}", ok_str(ok));
+                if !ok {
+                    std::process::exit(1);
+                }
+            }
+        }
         "exec-dpu-gen" => {
             // The generator's hardware gate: a DIFFERENT conv (8->16ch,
             // 3x3, pad 1, 8x8 input) emitted by the parameterized path,
@@ -1051,6 +1135,208 @@ fn run_dpu_gen_blob(
             println!(
                 "  DPU compute VERIFIED: {} outputs match the CPU reference conv",
                 out_bytes / 2
+            );
+        } else {
+            println!("  {mismatches}/{} outputs MISMATCH", out_bytes / 2);
+        }
+
+        assert!(ctx.free_mem_alloc_by_ptr(input_ptr as *mut c_void));
+        assert!(ctx.free_mem_alloc_by_ptr(output_ptr as *mut c_void));
+        mismatches == 0
+    }));
+    matches!(result, Ok(true))
+}
+
+/// The compile --exec compute run: the same Graph->ElfParser->HPI->
+/// VPUInferenceExecute path as run_dpu_gen_blob, driving a blob compiled
+/// from a real ONNX model (real weights + bias), with the packed-NHWC
+/// input/output contract and the CPU-reference verification against
+/// onnx::compile::CompiledConv::conv_reference (Conv + Add(bias), f16
+/// single-rounding).
+fn run_compiled_blob(
+    ctx: &Arc<zeolite::vpu::device_context::VpuDeviceContext>,
+    blob: &[u8],
+    compiled: &zeolite::onnx::compile::CompiledConv,
+) -> bool {
+    use std::os::raw::c_void;
+
+    use zeolite::vpu::command::inference_execute::VpuInferenceExecute;
+    use zeolite::vpu::command::job::VpuJob;
+    use zeolite::vpu::command_queue::{self, Priority};
+
+    let spec = &compiled.spec;
+    let in_bytes = spec.act_bytes();
+    let out_bytes = spec.out_bytes();
+
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // Pseudorandom integer inputs in [-4, 4) (f16-exact; with the
+        // integer weights/bias every product and sum stays exact in f32,
+        // so the only rounding is the single PPE f32->f16 conversion —
+        // exactly what the reference models). The input is synthesized
+        // directly in the conv's native packed-NHWC layout that the
+        // blob's input tensor strides declare.
+        let mut input_f16 = vec![0u16; in_bytes / 2];
+        let mut state = 0x1234_5678u32;
+        for v in input_f16.iter_mut() {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let x = ((state >> 8) % 9) as i32 as f32 - 4.0;
+            *v = zeolite::workload_dpu::f32_to_f16_bits_generic_pub(x);
+        }
+        let expected = compiled.conv_reference(&input_f16);
+
+        let input_ptr = ctx.create_mem_alloc(
+            in_bytes,
+            zeolite::vpu::buffer_object::BoType::CACHED_DMA,
+            zeolite::vpu::buffer_object::Location::Internal,
+        );
+        let output_ptr = ctx.create_mem_alloc(
+            out_bytes,
+            zeolite::vpu::buffer_object::BoType::CACHED_DMA,
+            zeolite::vpu::buffer_object::Location::Internal,
+        );
+        assert!(
+            !input_ptr.is_null() && !output_ptr.is_null(),
+            "user buffer alloc failed"
+        );
+        unsafe {
+            let in_view = std::slice::from_raw_parts_mut(input_ptr as *mut u8, in_bytes);
+            for (k, v) in input_f16.iter().enumerate() {
+                in_view[2 * k..2 * k + 2].copy_from_slice(&v.to_le_bytes());
+            }
+            std::ptr::write_bytes(output_ptr as *mut u8, 0, out_bytes);
+        }
+
+        let mut graph = zeolite::elf_parser::Graph::new(
+            ctx.clone(),
+            zeolite::elf_parser::GraphDesc {
+                format: zeolite::elf_parser::ZeGraphFormat::Native,
+                flags: 0,
+                input: blob.to_vec(),
+            },
+        );
+        let factory: zeolite::elf_parser::HostParsedInferenceFactory =
+            zeolite::vpux_hpi::hpi_factory;
+        let mut log = String::new();
+        graph
+            .initialize(&mut log, &factory)
+            .expect("graph initialize failed");
+
+        let arg_ptrs: Vec<usize> = graph
+            .argument_properties()
+            .iter()
+            .map(|prop| {
+                if prop.type_ == zeolite::elf_parser::ZeGraphArgumentType::Input {
+                    input_ptr as usize
+                } else {
+                    output_ptr as usize
+                }
+            })
+            .collect();
+        for (i, ptr) in arg_ptrs.iter().enumerate() {
+            graph.set_argument_property(i as u32, *ptr);
+        }
+        graph.parser_initialize().expect("parser initialize failed");
+
+        let cmd: Arc<VpuInferenceExecute> = graph
+            .allocate_graph_execute_command(None)
+            .expect("createInferenceExecuteCommand failed");
+
+        let mut job = VpuJob::new(ctx.clone());
+        assert!(job.append_command(cmd));
+        assert!(job.close_commands());
+
+        let mut queue = command_queue::create(
+            ctx.as_ref(),
+            Priority::Normal,
+            command_queue::mode_flags::DEFAULT,
+        )
+        .expect("VPUDeviceQueue::create failed");
+
+        let preemption_buffer = if ctx.is_preemption_buffer_supported() {
+            ctx.preemption_cache_acquire()
+        } else {
+            None
+        };
+        assert!(job.update_on_submit());
+        if let Some(preempt) = &preemption_buffer {
+            job.add_preemption_buffer(preempt);
+        }
+
+        let t0 = std::time::Instant::now();
+        if !queue.submit(&mut job) {
+            eprintln!("compile --exec: queue submit failed");
+            return false;
+        }
+        let deadline = monotonic_ns() + (TIMEOUT_MS as i64) * 1_000_000;
+        assert!(
+            job.wait_for_completion(deadline),
+            "waitForCompletion failed"
+        );
+        let dt = t0.elapsed();
+        let status = job.get_status();
+        if !job.is_success() {
+            println!("compile --exec: job FAILED, status {status}");
+            return false;
+        }
+        println!("compile --exec: job done (status 0), {dt:?} end-to-end");
+
+        // Read back the NPU-computed output and verify bit-exactness
+        // against the CPU reference conv (bias included).
+        let output_f16: Vec<u16> = unsafe {
+            let out_view = std::slice::from_raw_parts(output_ptr as *const u8, out_bytes);
+            (0..out_bytes / 2)
+                .map(|k| u16::from_le_bytes(out_view[2 * k..2 * k + 2].try_into().unwrap()))
+                .collect()
+        };
+        let to_f32 = |h: u16| -> f32 {
+            let sign = ((h >> 15) & 1) as u32;
+            let exp = ((h >> 10) & 0x1f) as i32;
+            let mant = (h & 0x3ff) as u32;
+            if exp == 0 && mant == 0 {
+                return if sign == 1 { -0.0 } else { 0.0 };
+            }
+            if exp == 31 {
+                return f32::NAN;
+            }
+            f32::from_bits((sign << 31) | (((exp - 15 + 127) as u32) << 23) | (mant << 13))
+        };
+        let n_show = (out_bytes / 2).min(8);
+        println!(
+            "  NPU output[:{n_show}]:  {:?}",
+            output_f16[..n_show]
+                .iter()
+                .map(|&h| to_f32(h))
+                .collect::<Vec<_>>()
+        );
+        println!(
+            "  CPU ref[:{n_show}]:     {:?}",
+            expected[..n_show]
+                .iter()
+                .map(|&h| to_f32(h))
+                .collect::<Vec<_>>()
+        );
+        let mut mismatches = 0usize;
+        for (k, (&a, &e)) in output_f16.iter().zip(expected.iter()).enumerate() {
+            if a != e {
+                if mismatches < 8 {
+                    println!(
+                        "  MISMATCH out[{k}]: npu {} vs ref {}",
+                        to_f32(a),
+                        to_f32(e)
+                    );
+                }
+                mismatches += 1;
+            }
+        }
+        if mismatches == 0 {
+            println!(
+                "  NPU compute VERIFIED: {} outputs match the CPU reference conv{}",
+                out_bytes / 2,
+                if compiled.bias.is_empty() {
+                    ""
+                } else {
+                    " (bias included)"
+                }
             );
         } else {
             println!("  {mismatches}/{} outputs MISMATCH", out_bytes / 2);

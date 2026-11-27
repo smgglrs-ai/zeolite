@@ -9,6 +9,7 @@
 //! IR). Shape inference in infer.rs; the codegen bridge (NCE weight
 //! swizzle + KG descriptors) in weights.rs.
 
+pub mod compile;
 pub mod infer;
 pub mod ir;
 pub mod pb;

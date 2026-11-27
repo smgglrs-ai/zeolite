@@ -232,11 +232,57 @@ def matmul() -> bytes:
     return model(g)
 
 
+def compile_gate() -> bytes:
+    """The stage10-integration hardware-gate model: 16->32ch, 2x2,
+    stride 2, no pad, input [1,16,12,12] f16 (out [1,32,6,6] = 1152
+    elements), pseudorandom integer weights in [-8, 8) and bias in
+    [-4, 4) — f16/f32-exact values so the only rounding in the CPU
+    reference is the single PPE f32->f16 conversion. NOT the golden
+    shape and NOT the codegen agent's second shape: dense C_in=16
+    z-line activations, C_out=32 (64-B ODU lines), stride 2, bias
+    present."""
+    rng_state = 0xC0FFEE
+
+    def rng() -> int:
+        nonlocal rng_state
+        rng_state = (rng_state * 1664525 + 1013904223) & 0xFFFFFFFF
+        return rng_state
+
+    weights = bytearray()
+    for _ in range(32 * 16 * 2 * 2):  # OIYX
+        weights += struct.pack("<e", float(rng() % 17 - 8))
+    bias_vals = [float(rng() % 9 - 4) for _ in range(32)]
+    bias = b"".join(struct.pack("<e", v) for v in bias_vals)
+    w = tensor_raw("conv.weight", FLOAT16, [32, 16, 2, 2], bytes(weights))
+    b = tensor_raw("conv.bias", FLOAT16, [32], bias)
+    n = node(
+        "Conv_0",
+        "Conv",
+        ["input", "conv.weight", "conv.bias"],
+        ["output"],
+        [
+            attr_ints("pads", [0, 0, 0, 0]),
+            attr_ints("strides", [2, 2]),
+            attr_ints("dilations", [1, 1]),
+            attr_int("group", 1),
+        ],
+    )
+    g = graph(
+        "compile-gate",
+        [n],
+        [value_info("input", FLOAT16, [1, 16, 12, 12])],
+        [value_info("output", FLOAT16, [1, 32, 6, 6])],
+        [w, b],
+    )
+    return model(g)
+
+
 def main() -> None:
     os.makedirs(OUT_DIR, exist_ok=True)
     for name, data in [
         ("golden_conv.onnx", golden_conv()),
         ("single_conv.onnx", single_conv()),
+        ("compile_gate.onnx", compile_gate()),
         ("corrupt.onnx", corrupt()),
         ("matmul.onnx", matmul()),
     ]:

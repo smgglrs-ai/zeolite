@@ -45,7 +45,7 @@ impl TensorData {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Tensor {
     pub name: String,
     pub elem: ElemType,
@@ -89,7 +89,7 @@ pub struct ConvSpec {
     pub kernel: [i64; 2],
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ModelIr {
     pub graph_name: String,
     pub inputs: Vec<TensorIr>,
