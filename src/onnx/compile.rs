@@ -684,7 +684,7 @@ mod tests {
                 for kx in 0..2usize {
                     for i in 0..16usize {
                         acc +=
-                            compiled.weight_f32(o, i, ky, kx) * f16(input[(ky * 12 + kx) * 16 + i]);
+                            model.convs[0].weight_f32(o, i, ky, kx) * f16(input[(ky * 12 + kx) * 16 + i]);
                     }
                 }
             }
@@ -923,8 +923,8 @@ mod tests {
             }
         }
         let compiled = lower(&m).expect("C_in = 8 must compile");
-        assert_eq!(compiled.spec.kg_ic(), 16);
-        assert_eq!(compiled.spec.kg_stride(), 16 * 2 * 2 * 2);
+        assert_eq!(compiled.convs[0].spec.kg_ic(), 16);
+        assert_eq!(compiled.convs[0].spec.kg_stride(), 16 * 2 * 2 * 2);
         m.convs[0].in_channels = 4;
         m.inputs[0].dims = vec![1, 4, 8, 8];
         for t in m.tensors.iter_mut() {
