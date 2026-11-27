@@ -83,13 +83,18 @@ impl DpuConvSpec {
         }
     }
 
-    /// The second data point: 8->16ch, 3x3, stride 1, pad 1, 8x8 input ->
-    /// 8x8 output (same-conv). Chosen so C_in*KH*KW (72) != align16(C_in)
-    /// (16) and C_out == 16 — every degenerate coincidence of the golden
+    /// The second data point: 16->16ch, 3x3, stride 1, pad 1, 8x8 input ->
+    /// 8x8 output (same-conv). Chosen so C_in >= VPU_CHANNEL_ALIGNMENT (no
+    /// cm compression — the classic dense 32-B z-line activation format),
+    /// C_in*KH*KW (144) != align16(C_in) (16), C_out == 16 and a 3x3
+    /// window with padding — every degenerate coincidence of the golden
     /// shape is broken, so a hardware PASS here proves the generalization.
+    /// (An 8-channel variant is the follow-up: the cm-compressed z-group
+    /// interleaving for 4 < C_in < 16 is probed but not yet derived — see
+    /// the derivation doc's open-items section.)
     pub fn second() -> Self {
         DpuConvSpec {
-            c_in: 8,
+            c_in: 16,
             c_out: 16,
             kernel_h: 3,
             kernel_w: 3,
@@ -387,9 +392,17 @@ pub fn gen_conv_variant(spec: &DpuConvSpec, plan: &DpuCmxPlan, cfg: &DpuTaskCfg)
     // invar_ptr = (inv addr >> 5) | var_tag << 16 (dpu.cpp:245-258).
     r.invar_ptr = (((inv_addr >> 5) as u32) & 0xFFFF) | ((cfg.inv_idx as u32 + 1) << 16);
     // workload_size = the input tile (full input; buildIDUWorkloadSet:16-22
-    // -> lower_to_registers.hpp:800-810, z aligned up to 16).
+    // -> lower_to_registers.hpp:800-810, z aligned up to 16) plus the IDU
+    // edge pad counts (IDUPaddingOp -> lowerToRegIDUPaddingOp:821-826:
+    // up/left/down/right in the bits above workload_size_z) — the IDU
+    // inserts the zeros itself, so padded window positions never read
+    // outside the activation.
     r.workload_size0 = (spec.in_w as u32) | ((spec.in_h as u32) << 14);
-    r.workload_size1 = align_up(spec.c_in.max(1), 16) as u32;
+    r.workload_size1 = align_up(spec.c_in.max(1), 16) as u32
+        | ((spec.pad_top as u32) << 14)
+        | ((spec.pad_left as u32) << 17)
+        | ((spec.pad_bottom as u32) << 20)
+        | ((spec.pad_right as u32) << 23);
     r.workload_start0 = 0;
     r.workload_start1 = 0;
     // offset_addr: nthw_ntk=3 (IDU_NTHW_NTK_16_4 — CUBOID_16x16 forced for
@@ -1352,6 +1365,97 @@ mod tests {
         assert_eq!(var_bytes, want_var_bytes);
     }
 
+    // Field-level spot checks of the derivations on the SECOND shape: the
+    // values the compiler rules predict for 16->16ch, 3x3, pad 1.
+    #[test]
+    fn second_shape_derived_fields() {
+        let spec = DpuConvSpec::second();
+        assert_eq!(spec.out_h(), 8);
+        assert_eq!(spec.out_w(), 8);
+        assert_eq!(spec.cm_sp_pattern(), 0); // C_in >= 16: no cm compression
+        assert_eq!(spec.tensor_z(), 16);
+        assert_eq!(spec.kg_stride(), 16 * 9 * 2); // 288 B (z-padded per KG)
+        assert_eq!(spec.kg_count(), 16);
+        assert_eq!(spec.weight_size(), 9 * 16); // KX*KY*C_in
+        assert_eq!(spec.act_bytes(), 8 * 8 * 16 * 2);
+        assert_eq!(spec.out_bytes(), 8 * 8 * 16 * 2);
+
+        let plan = DpuCmxPlan::for_spec(&spec, 1, 1);
+        let task = DpuTaskCfg {
+            inv_idx: 0,
+            workload_id: 0,
+            wait_mask_lo: 0x2,
+            post_mask_lo: 0x4,
+            deprecated_pad: 0x401,
+            next_variant_addr: None,
+        };
+        let inv = gen_conv_invariant(&spec, &plan, &task);
+        let r = &inv.registers;
+        let (z_config, kernel_pad_cfg, tensor_size0, tensor_size1, odu_cfg, te_dim0, te_dim1) = (
+            r.z_config,
+            r.kernel_pad_cfg,
+            r.tensor_size0,
+            r.tensor_size1,
+            r.odu_cfg,
+            r.te_dim0,
+            r.te_dim1,
+        );
+        // z_config: addr_format_sel only (no cm pattern).
+        assert_eq!(z_config, 0x8000_0000);
+        // kernel_pad_cfg: 3x3 kernel, all four pads enabled, dense,
+        // dynamic_bw, no layer1 bits (C_in >= 16), rst_ctxt.
+        assert_eq!(
+            kernel_pad_cfg,
+            (3 << 5) | (3 << 9) | 0x1E | (1 << 15) | (1 << 16) | (1 << 21) | (1 << 30)
+        );
+        assert_eq!(tensor_size0, 8 | (8 << 14));
+        assert_eq!(tensor_size1, 16);
+        // odu: FP16 + write_ac + NTHW_16, dense mode.
+        assert_eq!(odu_cfg, 4 | (1 << 17) | (3 << 25));
+        assert_eq!(te_dim0, 7 | (15 << 13));
+        assert_eq!(te_dim1, 7);
+
+        let var = gen_conv_variant(&spec, &plan, &task);
+        let vr = &var.registers;
+        let (
+            workload_size0,
+            workload_size1,
+            offset_addr,
+            weight_size,
+            weight_num,
+            te_end0,
+            te_end1,
+            dpu_cfg,
+            var_cfg,
+        ) = (
+            vr.workload_size0,
+            vr.workload_size1,
+            vr.offset_addr,
+            vr.weight_size,
+            vr.weight_num,
+            vr.te_end0,
+            vr.te_end1,
+            vr.dpu_cfg,
+            vr.var_cfg,
+        );
+        assert_eq!(workload_size0, 8 | (8 << 14));
+        // z=16 + pad counts 1/1/1/1 at bits 14/17/20/23.
+        assert_eq!(
+            workload_size1,
+            16 | (1 << 14) | (1 << 17) | (1 << 20) | (1 << 23)
+        );
+        assert_eq!(
+            offset_addr,
+            3 | (1 << 4) | (1 << 13) | (1 << 14) | (1 << 30)
+        );
+        assert_eq!(weight_size, 144);
+        assert_eq!(weight_num, 16);
+        assert_eq!(te_end0, 7 | (15 << 13));
+        assert_eq!(te_end1, 7);
+        assert_eq!(dpu_cfg & 0xFF, 0x43);
+        assert_eq!(var_cfg, 1 << 14);
+    }
+
     // The KG table + data layout for the second shape: KG k at
     // kg_data_off + 144*k, entry k = {offset, 0x00ffffff, 1.0, 0}, weight
     // swizzle p = C_in*(ky*KW+kx) + i.
@@ -1369,7 +1473,7 @@ mod tests {
             let off = kg_table_off + 16 * k;
             assert_eq!(
                 u32::from_le_bytes(c[off..off + 4].try_into().unwrap()),
-                (0x240 + 144 * k) as u32,
+                (0x240 + 288 * k) as u32,
                 "KG[{k}] offset"
             );
             assert_eq!(
@@ -1400,11 +1504,11 @@ mod tests {
                 "golden KG[{k}]"
             );
         }
-        // The swizzle: KG 0 element p = 8*(ky*3+kx) + i holds W[0][i][ky][kx].
+        // The swizzle: KG 0 element p = 16*(ky*3+kx) + i holds W[0][i][ky][kx].
         for ky in 0..3usize {
             for kx in 0..3usize {
-                for i in 0..8usize {
-                    let p = 8 * (ky * 3 + kx) + i;
+                for i in 0..16usize {
+                    let p = 16 * (ky * 3 + kx) + i;
                     let bits = u16::from_le_bytes(
                         c[kg_data_off + 2 * p..kg_data_off + 2 * p + 2]
                             .try_into()
@@ -1431,18 +1535,18 @@ mod tests {
         let input: Vec<u16> = (0..spec.in_h * spec.in_w)
             .flat_map(|p| {
                 let v = (p / spec.in_w * 8 + p % spec.in_w + 1) as f32;
-                [v; 8]
+                [v; 16]
             })
             .map(|v| crate::workload_dpu::f32_to_f16_bits_generic_pub(v))
             .collect();
         let out = conv_reference_gen(&spec, &input, &|_, _, _, _| 1.0);
         let f = |h: u16| crate::workload_dpu::f16_bits_to_f32_pub(h);
         // out(0,0): window (-1..1)^2 -> real (0..1)^2: values 1,2,9,10
-        // x 8 channels = 22*8 = 176.
-        assert_eq!(f(out[0]), 176.0);
+        // x 16 channels = 22*16 = 352.
+        assert_eq!(f(out[0]), 352.0);
         // out(1,1): full 3x3 window, values (r*8+c+1) for r,c in 0..2:
-        // 1,2,3 / 9,10,11 / 17,18,19 = 90; x 8 channels = 720.
-        assert_eq!(f(out[(1 * 8 + 1) * 16]), 720.0);
+        // 1,2,3 / 9,10,11 / 17,18,19 = 90; x 16 channels = 1440.
+        assert_eq!(f(out[(1 * 8 + 1) * 16]), 1440.0);
     }
 
     // Structural round-trip of the generated blob (second shape).

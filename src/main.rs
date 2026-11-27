@@ -195,7 +195,13 @@ fn main() {
             // 3x3, pad 1, 8x8 input) emitted by the parameterized path,
             // executed on the NCE engines and verified bit-exactly against
             // the CPU reference — the proof the derivation generalizes.
-            let spec = zeolite::workload_dpu_gen::DpuConvSpec::second();
+            // ZEOLITE_DPU_GEN_SPEC=golden bisects the generator with the
+            // golden conv's parameters (single DPU task, direct DMA input
+            // instead of the eltwise chain).
+            let spec = match std::env::var("ZEOLITE_DPU_GEN_SPEC").as_deref() {
+                Ok("golden") => zeolite::workload_dpu_gen::DpuConvSpec::golden(),
+                _ => zeolite::workload_dpu_gen::DpuConvSpec::second(),
+            };
             let blob = zeolite::workload_dpu_gen::build_dpu_blob_gen(
                 &spec,
                 &zeolite::workload_dpu_gen::DpuGenConfig {
@@ -869,13 +875,28 @@ fn run_dpu_gen_blob(
         // Pseudorandom integer inputs in [-4, 4) (f16-exact, and every
         // product/sum with the [-8, 8) integer weights stays exact in f32,
         // so the only rounding is the single PPE f32->f16 conversion —
-        // exactly what the reference models).
+        // exactly what the reference models). ZEOLITE_DPU_GEN_INPUT=
+        // delta:H:W:C feeds a one-hot probe (value 1 at [H][W][C], zero
+        // elsewhere) — the DPU output then reads out the hardware's
+        // effective weight association directly.
         let mut input_f16 = vec![0u16; in_bytes / 2];
-        let mut state = 0x1234_5678u32;
-        for v in input_f16.iter_mut() {
-            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            let x = ((state >> 8) % 9) as i32 as f32 - 4.0;
-            *v = zeolite::workload_dpu::f32_to_f16_bits_generic_pub(x);
+        if let Ok(spec_str) = std::env::var("ZEOLITE_DPU_GEN_INPUT") {
+            if let Some(rest) = spec_str.strip_prefix("delta:") {
+                let coords: Vec<usize> = rest
+                    .split(':')
+                    .map(|v| v.parse().expect("delta coords"))
+                    .collect();
+                let (dh, dw, dc) = (coords[0], coords[1], coords[2]);
+                input_f16[(dh * spec.in_w + dw) * spec.c_in + dc] =
+                    zeolite::workload_dpu::f32_to_f16_bits_pub(1.0);
+            }
+        } else {
+            let mut state = 0x1234_5678u32;
+            for v in input_f16.iter_mut() {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let x = ((state >> 8) % 9) as i32 as f32 - 4.0;
+                *v = zeolite::workload_dpu::f32_to_f16_bits_generic_pub(x);
+            }
         }
         let expected = conv_reference_gen(spec, &input_f16, &|o, i, ky, kx| {
             default_weights(spec, o, i, ky, kx)

@@ -130,6 +130,7 @@ each 32-B ODU line (the golden's e1 is the rows=1 degenerate case).
 | `invar_ptr` | `((inv CMX addr >> 5) & 0xFFFF) \| nvar_tag << 16` | dpu.cpp:245-258 |
 | `workload_size0` | input tile `W \| (H << 14)` (full input for one workload) | buildIDUWorkloadSet:16-22 → lower_to_registers.hpp:800-810 |
 | `workload_size1.workload_size_z` | `align16(C_in)` — "must be aligned to 16 … even when IDU autopad is used" | lower_to_registers.hpp:806-809 |
+| `workload_size1.pad_count_{up,left,down,right}` (bits 14..25) | the conv's per-side pads — the IDU inserts the zeros itself (without them, padded windows read outside the activation and the job faults, status 14 — found on hardware) | IDUPaddingOp -> lower_to_registers.hpp:821-826 |
 | `workload_start*` | 0 (single tile at origin) | buildIDUWorkloadSet |
 | `offset_addr.nthw_ntk` (bits 0..1) | 3 (`IDU_NTHW_NTK_16_4`) — CUBOID_16x16 forced for CONV | buildIDUNthwNtk:116-146; vpu_nce_hw_40xx.h:609 |
 | `offset_addr.dense_se` (bit 4) | 1 (no SE table) | buildIDUSEDense:148-154 |
@@ -182,6 +183,40 @@ every conv, independent of C_in. The eltwise is forced `CUBOID_8x16`
 | `deprecated_pad` | 0x201 (eltwise), 0x401 (conv) | Cloned verbatim from the golden. The field is `deprecated_[2] + pad_[6]` (vpu_nnrt_common.h); the values look like a barrier group/mask encoding (`group=2,mask=1` / `group=4,mask=1`, cf. `reduceWaitMaskTo8bit`, lower_to_registers.hpp:751-756) but the modern compiler writes `barriers_sched` separately and leaves this zero — the golden's non-zero tail is a legacy emitters' artifact with no computation to translate. |
 | `te_end_x` (resolved) | x = W_out-1 | Initially mis-read as padded: the golden CONV variant leaves te_end1 = 0 (W_out=1); the "x=1" in the decode table belongs to the ELTWISE variant (its tensor W=2). No padding rule exists. |
 | `hwp_cmx_mem_addr` | 0x02000c00 | The profiling buffer CMX slot — an allocation-policy output of the compiler's profiling pass, derived from the network's profiling pool layout. Cloned; the gen path keeps the same workspace slot. |
+
+## Hardware-validated activation formats
+
+Proven on /dev/accel/accel0 by one-hot delta probes (the generator's input
+DMA is JIT, so the association map can be read out of the DPU outputs
+directly):
+
+- **C_in < 16 with cm compression (C_in = 4, pattern 0xF)**: the
+  activation is PACKED — `C_in` f16 per position, positions contiguous
+  (the golden's 32-B conv input; reproduced bit-exactly by the gen path
+  with the eltwise removed and a plain 1-D input DMA).
+- **C_in >= 16 (C_in = 16, no compression)**: the activation is the
+  classic z-line format — one 32-B line per (y,x) position, 16 z slots,
+  positions at 32-B stride (x-stride 32 B, row = W*32 B). The KG data is
+  likewise z-padded per kernel position: KG o = `[KY*KW][16 z]` f16
+  (stride `align16(C_in)*KY*KW*2` = the compiler's weightPtrStep with the
+  IC-padded weights tensor), z >= C_in zero. Validated bit-exactly for
+  16->16ch, 3x3, pad 1, 8x8 -> 8x8 (1024 outputs).
+
+## Open item: cm compression for 4 < C_in < 16
+
+The C_in = 8 case (pattern 0xFF) does NOT follow the packed layout: delta
+probes show the IDU fetching 8-B lines (NTK=4 z per fetch) with the
+z = 4..7 group of each position overlapping the next line's z = 0..3 —
+channels 4..7 of a position feed three MPE weight slots (the window
+position's own c=4..7 group plus BOTH groups of the neighboring window
+position). The association is a deterministic function of the byte offset
+(decoded for the probed bytes: byte 0 -> KG entry (pos,c)=(4,0); byte 8
+-> entries (4,4),(5,0),(5,4); byte 64 -> IDU position (1,0)), but the
+general rule would need the NCE IDU's z-group stepper microarchitecture
+(not in any public source I could find). The second data point therefore
+uses C_in = 16 (the dense path); C_in in (4,16) needs either that rule or
+an NCU-style CMX trace. The generator's `DpuConvSpec` accepts any C_in,
+but hardware-validating 4 < C_in < 16 is future work.
 
 ## What is NOT generalized
 
