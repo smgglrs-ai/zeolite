@@ -45,6 +45,19 @@ use crate::workload_dpu::{
     VPU_WORKSPACE_BASE,
 };
 
+/// The fused PPE post-op (the npu_compiler's `attributizePostOp` set that
+/// the FP_FP f16 pipeline can carry). Relu = PPEMode::LRELU with a zero
+/// negative slope — see `gen_conv_invariant`'s PPE block for the register
+/// derivation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DpuPostOp {
+    #[default]
+    None,
+    /// `max(0, x)` applied in the f32 PPE pipeline after the bias, before
+    /// the f16 output convert.
+    Relu,
+}
+
 /// The conv specification the generator compiles. All dims are logical
 /// (ONNX) dims; strides follow the ONNX convention (pixels).
 #[derive(Clone, Copy, Debug)]
@@ -61,6 +74,9 @@ pub struct DpuConvSpec {
     pub pad_right: usize,
     pub in_h: usize,
     pub in_w: usize,
+    /// Fused PPE post-op (Relu). None keeps the byte-exact golden
+    /// reproduction (the golden conv is PPE-NOOP).
+    pub post_op: DpuPostOp,
 }
 
 impl DpuConvSpec {
@@ -80,6 +96,7 @@ impl DpuConvSpec {
             pad_right: 0,
             in_h: 2,
             in_w: 2,
+            post_op: DpuPostOp::None,
         }
     }
 
@@ -106,6 +123,7 @@ impl DpuConvSpec {
             pad_right: 1,
             in_h: 8,
             in_w: 8,
+            post_op: DpuPostOp::None,
         }
     }
 
@@ -437,6 +455,13 @@ pub fn gen_conv_invariant(
     r.te_dim1 = spec.out_w() as u32 - 1;
     // PPE (FP_FP f16->f16, configurePPE:243-258 + configureIntPPE bypass):
     // identity int scale, RNE round, prelu mult 1, clamps, f16 convert+clamp.
+    // The FP add/mult pipeline is ACTIVE (PPEBypassMode::OFF,
+    // expand_dpu_config_invariant_ppe.cpp:244): the KG weight table's word 2
+    // (scale, 1.0) and word 3 (bias) feed it — ppe_fp_scale_override stays 0
+    // (the static ppe_fp_scale register is only written for ELTWISE/AVEPOOL
+    // task types, configureFpPPE:88-94; for CONV the FP scale is
+    // table-driven, which also resolves the golden eltwise's 0x3f00_0000:
+    // that value is fpScaleData of the ELTWISE class, never a CONV field).
     r.ppe_scale = 1 << 16; // mult=1, shift=0
     r.ppe_scale_ctrl = 1; // int scale override (static mult)
     r.ppe_prelu = 1 << 16; // prelu mult = 1
@@ -444,7 +469,30 @@ pub fn gen_conv_invariant(
     r.ppe_scale_lclamp = 0x8000_0000; // dpu_invariant_rewriter.cpp:36
     r.ppe_misc = 1 << 7; // ppe_fp16_clamp (FP_FP -> f16 out)
     r.ppe_fp_cfg = 1; // ppe_fp_convert = FP16
-                      // odu_ac_base = ODU output base (dpu.cpp:161-166).
+                      // Fused Relu (PPE post-op). The compiler chain:
+                      // IE::attributizePostOp maps ReLUOp -> ReluAttr
+                      // (ops_interfaces.cpp:186-194) -> PpeFactory
+                      // callback<IE::ReluAttr> sets PPEMode::LRELU for
+                      // non-quantized output (ppe_factory.cpp:199-215) ->
+                      // evalPPETasks zeroes the FP negative slope:
+                      // fpPreluAlpha = -0.0f for LRELU/LRELUX
+                      // (expand_dpu_config_invariant_ppe.cpp:448-452 — the
+                      // -0.0 makes negative data scale to POSITIVE zero in
+                      // f32) -> configureFpPPE copies it into
+                      // scaleMult.preluAlpha (:96-100) -> the register write
+                      // ppe_fp_prelu_en=1 + ppe_fp_prelu=-0.0f
+                      // (lower_to_registers.hpp:493-497). The INT-side
+                      // prelu_mult=0 zeroing (:188-192) sits inside the
+                      // `else` of the bypassPPEInt check — NOT executed for
+                      // FP_FP (bypassPPEInt=true, :163-166/:245), so
+                      // ppe_prelu keeps its mult=1 default. ppe_misc.ppe_mode
+                      // is a VPU50XX+ register field
+                      // (vpu_nce_hw_40xx.h:248) — never written on 40XX.
+    if spec.post_op == DpuPostOp::Relu {
+        r.ppe_fp_cfg |= 1 << 5; // ppe_fp_prelu_en
+        r.ppe_fp_prelu = 0x8000_0000; // f32 bits of -0.0
+    }
+    // odu_ac_base = ODU output base (dpu.cpp:161-166).
     r.odu_ac_base = (plan.odu_out_addr & 0x1F_FFFF) as u32;
     // Profiling (fillProfilingCfg, dpu_invariant_rewriter.cpp:226-233):
     // hwp_en + stat_mode 3; hwp_cmx_mem_addr = the workspace profiling slot
@@ -1630,6 +1678,58 @@ mod tests {
             unsafe { std::slice::from_raw_parts(&want_var as *const _ as *const u8, 224) };
         assert_eq!(inv_bytes, want_inv_bytes);
         assert_eq!(var_bytes, want_var_bytes);
+    }
+
+    // The fused-Relu PPE register delta: exactly two words change vs the
+    // NOOP invariant of the same spec/plan/task — ppe_fp_cfg gains
+    // ppe_fp_prelu_en (bit 5) and ppe_fp_prelu carries f32 -0.0. Everything
+    // else (the int-side ppe_prelu mult=1, ppe_fp_scale=0 with the
+    // table-driven override, ppe_misc, the variant) is byte-identical —
+    // the FP_FP bypass argument of expand_dpu_config_invariant_ppe.cpp.
+    #[test]
+    fn relu_ppe_register_pins() {
+        let mut spec = DpuConvSpec::second();
+        let plan = DpuCmxPlan::for_spec(&spec, 1, 1);
+        let task = DpuTaskCfg {
+            inv_idx: 0,
+            workload_id: 0,
+            wait_mask_lo: 0x2,
+            post_mask_lo: 0x4,
+            deprecated_pad: 0x401,
+            next_variant_addr: None,
+        };
+        let noop_inv = gen_conv_invariant(&spec, &plan, &task);
+        spec.post_op = DpuPostOp::Relu;
+        let relu_inv = gen_conv_invariant(&spec, &plan, &task);
+        let rr = relu_inv.registers; // packed struct: copy, never reference
+        let (ppe_fp_cfg, ppe_fp_prelu, ppe_prelu, ppe_fp_scale, ppe_scale_ctrl, ppe_misc) = (
+            rr.ppe_fp_cfg,
+            rr.ppe_fp_prelu,
+            rr.ppe_prelu,
+            rr.ppe_fp_scale,
+            rr.ppe_scale_ctrl,
+            rr.ppe_misc,
+        );
+        assert_eq!(ppe_fp_cfg, 0x1 | (1 << 5));
+        assert_eq!(ppe_fp_prelu, 0x8000_0000); // f32 -0.0
+                                               // The int-side prelu and the FP scale are untouched (bypassed /
+                                               // table-driven for FP_FP CONV).
+        assert_eq!(ppe_prelu, 1 << 16);
+        assert_eq!(ppe_fp_scale, 0);
+        assert_eq!(ppe_scale_ctrl, 1);
+        assert_eq!(ppe_misc, 1 << 7);
+        // Byte diff: only offsets 176 (ppe_fp_prelu) and 184 (ppe_fp_cfg)
+        // differ between the two invariants.
+        let noop_b = unsafe { std::slice::from_raw_parts(&noop_inv as *const _ as *const u8, 352) };
+        let relu_b = unsafe { std::slice::from_raw_parts(&relu_inv as *const _ as *const u8, 352) };
+        let diffs: Vec<usize> = (0..352).filter(|&k| noop_b[k] != relu_b[k]).collect();
+        assert_eq!(diffs, vec![183, 184], "unexpected PPE delta: {diffs:?}");
+        // The variant is unaffected (the post-op lives on the invariant).
+        let v_noop = gen_conv_variant(&DpuConvSpec::second(), &plan, &task);
+        let v_relu = gen_conv_variant(&spec, &plan, &task);
+        let v_noop_b = unsafe { std::slice::from_raw_parts(&v_noop as *const _ as *const u8, 224) };
+        let v_relu_b = unsafe { std::slice::from_raw_parts(&v_relu as *const _ as *const u8, 224) };
+        assert_eq!(v_noop_b, v_relu_b);
     }
 
     // Field-level spot checks of the derivations on the SECOND shape: the

@@ -62,7 +62,7 @@ use crate::onnx::ir::{ConvSpec, ElemType, ModelIr, TensorData};
 use crate::onnx::weights::{build_nce_weight_table, NceWeightTable};
 use crate::workload_dpu_gen::{
     align_up, build_dpu_blob_gen_data, DpuChainWeights, DpuConvSpec, DpuGenConfig, DpuKgPlacement,
-    DpuTaskCfg,
+    DpuPostOp, DpuTaskCfg,
 };
 
 /// The single-workload CUBOID_16x16 output-tile limit (workload_split
@@ -357,6 +357,7 @@ pub fn lower(ir: &ModelIr) -> Result<CompiledModel, CompileError> {
             pad_right: pads[1][1] as usize,
             in_h: dims[2] as usize,
             in_w: dims[3] as usize,
+            post_op: DpuPostOp::None,
         };
 
         // Weights + bias through the front-end's table builder (never

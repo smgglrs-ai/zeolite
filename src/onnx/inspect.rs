@@ -942,20 +942,21 @@ mod tests {
         assert!(rep.contains("Conv"), "{rep}");
         assert!(rep.contains("FITS"), "{rep}");
         let (compiled, _blob) = crate::onnx::compile::compile_model(MNIST_CONV1).unwrap();
-        assert_eq!(compiled.spec.c_in, 4);
-        assert_eq!(compiled.spec.c_out, 8);
-        assert_eq!(compiled.spec.kernel_h, 5);
-        assert_eq!(compiled.bias.len(), 8);
+        let c = &compiled.convs[0];
+        assert_eq!(c.spec.c_in, 4);
+        assert_eq!(c.spec.c_out, 8);
+        assert_eq!(c.spec.kernel_h, 5);
+        assert_eq!(c.bias.len(), 8);
         assert_eq!(compiled.input_dims, [1, 4, 16, 16]);
         assert_eq!(compiled.output_dims, [1, 8, 16, 16]);
         // The real weights: channel 0 of every KG slot is the trained
         // value, channels 1..3 are exact zeros (the padding).
         for o in 0..8usize {
-            let w0 = compiled.weight_f32(o, 0, 0, 0);
+            let w0 = c.weight_f32(o, 0, 0, 0);
             assert_ne!(w0, 0.0, "real weights must be nonzero (out ch {o})");
-            assert_eq!(compiled.weight_f32(o, 1, 0, 0), 0.0);
-            assert_eq!(compiled.weight_f32(o, 2, 0, 0), 0.0);
-            assert_eq!(compiled.weight_f32(o, 3, 0, 0), 0.0);
+            assert_eq!(c.weight_f32(o, 1, 0, 0), 0.0);
+            assert_eq!(c.weight_f32(o, 2, 0, 0), 0.0);
+            assert_eq!(c.weight_f32(o, 3, 0, 0), 0.0);
         }
     }
 
