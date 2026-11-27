@@ -680,6 +680,7 @@ pub fn conv_envelope_failures(m: &InspModel, node: &InspNode) -> Vec<String> {
                 in_channels: in_c,
                 out_channels: out_c,
                 kernel: [kh, kw],
+                post_relu: false,
             };
             match crate::onnx::infer::effective_pads(
                 [input_dims[2], input_dims[3]],

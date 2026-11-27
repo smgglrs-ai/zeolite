@@ -33,7 +33,9 @@
 //!      conversion at table build, the same contract as the codegen
 //!      agent's reference).
 //!   2. a LINEAR CHAIN of 1..=N Conv nodes (conv j's output is conv
-//!      j+1's only input; Identity pass-throughs allowed anywhere),
+//!      j+1's only input; Identity pass-throughs allowed anywhere; a
+//!      Relu DIRECTLY after any Conv is folded into it as a PPE
+//!      post-op — the standard Relu fusion, rejected anywhere else),
 //!      N=1, NCHW rank 4, single graph input/output.
 //!   3. dilations [1,1] — the NCE IDU has no dilation.
 //!   4. per conv: C_in <= 4 (cm-compressed packed activations) or C_in
@@ -120,11 +122,16 @@ impl CompiledConv {
 
     /// CPU reference with bias: packed-NHWC f16 input bits (in[h][w][c])
     /// -> packed-NHWC f16 output bits (out[oh][ow][o]). f32 accumulation,
-    /// the per-output-channel bias added in f32, a single f32->f16
+    /// the per-output-channel bias added in f32, the fused Relu (when the
+    /// conv carries one) applied as max(0, x) in f32, a single f32->f16
     /// conversion at the output — the workload_dpu_gen reference-conv
-    /// pattern extended with the ONNX Conv + Add(bias) semantics (bias
-    /// before any activation), matching the PPE FP pipeline that applies
-    /// the KG word-3 bias in f32 before the f16 convert.
+    /// pattern extended with the ONNX Conv + Add(bias) + Relu semantics,
+    /// matching the PPE FP pipeline order (bias in f32 -> activation ->
+    /// f16 convert; the PPE's LRELU negative slope is -0.0, so negative
+    /// data becomes POSITIVE zero — expand_dpu_config_invariant_ppe.cpp:
+    /// 448-452 — and the reference's literal 0.0 matches; a numerically
+    /// negative -0.0 input passes through on both sides under the x<0
+    /// comparator semantics).
     pub fn conv_reference(&self, input_f16: &[u16]) -> Vec<u16> {
         let s = &self.spec;
         let f16 = |h: u16| crate::workload_dpu::f16_bits_to_f32_pub(h);
@@ -153,8 +160,13 @@ impl CompiledConv {
                     } else {
                         acc
                     };
+                    let activated = if s.post_op == DpuPostOp::Relu && biased < 0.0 {
+                        0.0
+                    } else {
+                        biased
+                    };
                     out[(oy * s.out_w() + ox) * s.c_out + o] =
-                        crate::workload_dpu::f32_to_f16_bits_generic_pub(biased);
+                        crate::workload_dpu::f32_to_f16_bits_generic_pub(activated);
                 }
             }
         }
@@ -357,7 +369,11 @@ pub fn lower(ir: &ModelIr) -> Result<CompiledModel, CompileError> {
             pad_right: pads[1][1] as usize,
             in_h: dims[2] as usize,
             in_w: dims[3] as usize,
-            post_op: DpuPostOp::None,
+            post_op: if conv.post_relu {
+                DpuPostOp::Relu
+            } else {
+                DpuPostOp::None
+            },
         };
 
         // Weights + bias through the front-end's table builder (never
@@ -883,6 +899,77 @@ mod tests {
         ok
     }
 
+    // The fused Relu lowers into the spec's post_op and the reference
+    // applies max(0, x) after the bias, before the f16 convert (the PPE
+    // FP pipeline order).
+    #[test]
+    fn post_relu_lowers_and_reference_clamps() {
+        let mut m = fixture_model();
+        m.convs[0].post_relu = true;
+        let c = lower(&m).unwrap();
+        assert_eq!(
+            c.convs[0].spec.post_op,
+            crate::workload_dpu_gen::DpuPostOp::Relu
+        );
+        // Weights all zero + a NEGATIVE bias: every pre-activation value
+        // is negative -> the Relu'd reference is all +0.0 f16 bits.
+        m.tensors[0].data = TensorData::F16(vec![0u16; 4 * 4 * 2 * 2]);
+        let bias = Tensor {
+            name: "b".into(),
+            elem: ElemType::F32,
+            dims: vec![4],
+            data: TensorData::F32(vec![-1.5f32; 4]),
+        };
+        m.tensors.push(bias);
+        m.convs[0].bias = Some("b".into());
+        let c = lower(&m).unwrap();
+        let input: Vec<u16> = (0..8 * 8 * 4)
+            .map(|k| crate::workload_dpu::f32_to_f16_bits_generic_pub(((k % 7) as i32 - 3) as f32))
+            .collect();
+        let out = c.chain_reference(&input);
+        assert!(out.iter().all(|&h| h == 0), "all outputs must be +0.0");
+        // Without the Relu the same model produces the negative bias.
+        m.convs[0].post_relu = false;
+        let c = lower(&m).unwrap();
+        let out = c.chain_reference(&input);
+        let f16 = |h: u16| crate::workload_dpu::f16_bits_to_f32_pub(h);
+        assert!(out.iter().all(|&h| f16(h) == -1.5), "no relu: bias passes");
+    }
+
+    // A folded Relu composes with chaining: the middle conv's relu'd f16
+    // output feeds the next conv exactly as the hardware's PPE-activated
+    // ODU lines do.
+    #[test]
+    fn chain_with_relu_composes() {
+        let mut m = chain_model_ir();
+        m.convs[0].post_relu = true; // 4->16 middle producer
+        let c = lower(&m).unwrap();
+        assert_eq!(
+            c.convs[0].spec.post_op,
+            crate::workload_dpu_gen::DpuPostOp::Relu
+        );
+        assert_eq!(
+            c.convs[1].spec.post_op,
+            crate::workload_dpu_gen::DpuPostOp::None
+        );
+        // Hand-fold comparison: relu(conv0 out) then conv1 == chain with
+        // the fold (the reference applies it inside conv0's step).
+        let plain = chain_model_ir();
+        let cplain = lower(&plain).unwrap();
+        let input: Vec<u16> = (0..8 * 8 * 4)
+            .map(|k| crate::workload_dpu::f32_to_f16_bits_generic_pub(((k % 5) as i32 - 2) as f32))
+            .collect();
+        let folded = c.chain_reference(&input);
+        let mut mid = cplain.convs[0].conv_reference(&input);
+        for h in mid.iter_mut() {
+            if crate::workload_dpu::f16_bits_to_f32_pub(*h) < 0.0 {
+                *h = 0;
+            }
+        }
+        let hand = cplain.convs[1].conv_reference(&mid);
+        assert_eq!(folded, hand);
+    }
+
     // Rejection paths — each message must name the constraint.
     #[test]
     fn rejections() {
@@ -1050,6 +1137,7 @@ mod tests {
             in_channels: 4,
             out_channels: 16,
             kernel: [2, 2],
+            post_relu: false,
         };
         let c1 = crate::onnx::ir::ConvSpec {
             input: "mid".into(),
@@ -1064,6 +1152,7 @@ mod tests {
             in_channels: 16,
             out_channels: 4,
             kernel: [1, 1],
+            post_relu: false,
         };
         m.convs = vec![c0, c1];
         m.tensors = vec![

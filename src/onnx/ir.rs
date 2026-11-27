@@ -87,6 +87,12 @@ pub struct ConvSpec {
     pub in_channels: i64,
     pub out_channels: i64,
     pub kernel: [i64; 2],
+    /// A Relu directly following this conv, FOLDED into it as a PPE
+    /// post-op (the standard fusion: IE::attributizePostOp,
+    /// ops_interfaces.cpp:186-194 — the npu_compiler never emits a
+    /// standalone Relu after an NCE conv). Set by the chain walk when the
+    /// conv's (possibly Identity-renamed) output feeds a Relu.
+    pub post_relu: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -412,6 +418,7 @@ fn lower_conv(
         in_channels: in_c,
         out_channels: out_c,
         kernel: [kh, kw],
+        post_relu: false,
     })
 }
 
@@ -442,7 +449,8 @@ fn string_of(attr: &crate::onnx::proto::AttributeProto, node: &str) -> OnnxResul
 
 /// Lower a parsed model to the IR. The supported graph shape is a LINEAR
 /// CHAIN of Conv nodes (`conv1.out -> conv2.in -> ...`) plus any number
-/// of Identity pass-throughs; every other op and every branching
+/// of Identity pass-throughs and a Relu DIRECTLY after any Conv (folded
+/// into the conv as a PPE post-op); every other op and every branching
 /// structure is rejected here with a named error, so a model that
 /// produces IR is one the codegen can actually emit.
 pub fn lower_model(model: &ModelProto) -> OnnxResult<ModelIr> {
@@ -501,10 +509,39 @@ pub fn lower_model(model: &ModelProto) -> OnnxResult<ModelIr> {
                 conv_specs.push(None);
                 node_ops.push("Identity");
             }
+            "Relu" => {
+                // A Relu is only ever a Conv POST-OP here: the chain walk
+                // folds it into the producing conv (the npu_compiler's own
+                // fusion — attributizePostOp; a standalone Relu is rejected
+                // at the walk, with the precise reason).
+                let node_name = if node.name.is_empty() {
+                    node.op_type.clone()
+                } else {
+                    node.name.clone()
+                };
+                if node.inputs.len() != 1 || node.outputs.len() != 1 {
+                    return Err(err(format!(
+                        "{node_name}: Relu takes exactly 1 input and 1 output, \
+                                                  got {} -> {}",
+                        node.inputs.len(),
+                        node.outputs.len()
+                    )));
+                }
+                if !node.attributes.is_empty() {
+                    return Err(err(format!(
+                        "{node_name}: Relu with attributes is not a plain max(0,x) \
+                         (attribute '{}')",
+                        node.attributes[0].name
+                    )));
+                }
+                conv_specs.push(None);
+                node_ops.push("Relu");
+            }
             other => {
                 return Err(err(format!(
                     "node '{}': op '{other}' not supported — this front-end \
-                     covers Conv (chained) and Identity pass-throughs only",
+                     covers Conv (chained), Identity pass-throughs and a fused \
+                     Relu after a Conv only",
                     if node.name.is_empty() {
                         &node.op_type
                     } else {
@@ -570,9 +607,13 @@ pub fn lower_model(model: &ModelProto) -> OnnxResult<ModelIr> {
         }
     }
 
-    let mut convs = Vec::new();
+    let mut convs: Vec<ConvSpec> = Vec::new();
     let mut visited = vec![false; model.graph.nodes.len()];
     let mut cur: &str = &inputs[0].name;
+    // The conv whose output (possibly through Identity renames) feeds the
+    // current value — the fold target of a following Relu. Cleared after a
+    // fold (a second Relu is not a Conv post-op) and at the graph input.
+    let mut conv_src: Option<usize> = None;
     for _ in 0..=model.graph.nodes.len() {
         let consumer = consumers.get(cur).map(|c| c[0]);
         let Some(k) = consumer else {
@@ -594,10 +635,33 @@ pub fn lower_model(model: &ModelProto) -> OnnxResult<ModelIr> {
         visited[k] = true;
         match node_ops[k] {
             "Identity" => cur = &model.graph.nodes[k].outputs[0],
+            "Relu" => {
+                let Some(ci) = conv_src else {
+                    let n = &model.graph.nodes[k];
+                    let name = if n.name.is_empty() {
+                        n.op_type.clone()
+                    } else {
+                        n.name.clone()
+                    };
+                    return Err(err(format!(
+                        "Relu '{name}' consumes '{cur}' which does not come from a Conv — \
+                         a Relu is only supported FUSED as a Conv post-op (Conv -> Relu); \
+                         a standalone Relu, a Relu on the graph input, or a second Relu \
+                         after a folded one is not compiled"
+                    )));
+                };
+                // Fold: the conv carries the post-op and its chain output
+                // becomes the Relu's output value.
+                convs[ci].post_relu = true;
+                convs[ci].output = model.graph.nodes[k].outputs[0].clone();
+                conv_src = None;
+                cur = &model.graph.nodes[k].outputs[0];
+            }
             _ => {
                 let spec = conv_specs[k].take().expect("Conv node");
                 cur = &model.graph.nodes[k].outputs[0];
                 convs.push(spec);
+                conv_src = Some(convs.len() - 1);
             }
         }
     }
@@ -806,6 +870,16 @@ mod tests {
         }
     }
 
+    fn relu_node(name: &str, input: &str, output: &str) -> crate::onnx::proto::NodeProto {
+        crate::onnx::proto::NodeProto {
+            name: name.into(),
+            op_type: "Relu".into(),
+            inputs: vec![input.into()],
+            outputs: vec![output.into()],
+            attributes: Vec::new(),
+        }
+    }
+
     fn chain_model(
         nodes: Vec<crate::onnx::proto::NodeProto>,
         in_dims: Vec<i64>,
@@ -997,16 +1071,12 @@ mod tests {
         assert!(e.message.contains("expects 8"), "{e}");
     }
 
-    // An op between convs that is not Identity names the op.
+    // A Relu between convs is FOLDED into the producing conv as a PPE
+    // post-op — the standard fusion (the chain continues from the Relu's
+    // output value).
     #[test]
-    fn relu_between_convs_rejected() {
-        let relu = crate::onnx::proto::NodeProto {
-            name: "r0".into(),
-            op_type: "Relu".into(),
-            inputs: vec!["mid".into()],
-            outputs: vec!["t1".into()],
-            attributes: Vec::new(),
-        };
+    fn relu_between_convs_folded() {
+        let relu = relu_node("r0", "mid", "t1");
         let m = chain_model(
             vec![
                 conv_node("c0", "input", "mid", "w0", 16, 4),
@@ -1020,8 +1090,87 @@ mod tests {
                 weight_tensor("w1", 4, 16, 1, 1),
             ],
         );
+        let ir = lower_model(&m).unwrap();
+        assert_eq!(ir.convs.len(), 2);
+        assert!(ir.convs[0].post_relu, "the Relu folds into c0");
+        assert!(!ir.convs[1].post_relu);
+        assert_eq!(ir.convs[0].output, "t1");
+        assert_eq!(ir.convs[1].input, "t1");
+    }
+
+    // A Relu on the GRAPH INPUT has no producing conv — rejected with the
+    // fusion contract named.
+    #[test]
+    fn relu_on_input_rejected() {
+        let m = chain_model(
+            vec![
+                relu_node("r0", "input", "t0"),
+                conv_node("c0", "t0", "output", "w0", 4, 4),
+            ],
+            vec![1, 4, 8, 8],
+            vec![1, 4, 7, 7],
+            vec![weight_tensor("w0", 4, 4, 2, 2)],
+        );
         let e = lower_model(&m).unwrap_err();
-        assert!(e.message.contains("op 'Relu' not supported"), "{e}");
+        assert!(e.message.contains("Relu 'r0' consumes 'input'"), "{e}");
+        assert!(e.message.contains("does not come from a Conv"), "{e}");
+        assert!(e.message.contains("Conv -> Relu"), "{e}");
+    }
+
+    // A second Relu after a folded one is not a Conv post-op.
+    #[test]
+    fn double_relu_rejected() {
+        let m = chain_model(
+            vec![
+                conv_node("c0", "input", "mid", "w0", 4, 4),
+                relu_node("r0", "mid", "t0"),
+                relu_node("r1", "t0", "output"),
+            ],
+            vec![1, 4, 8, 8],
+            vec![1, 4, 7, 7],
+            vec![weight_tensor("w0", 4, 4, 2, 2)],
+        );
+        let e = lower_model(&m).unwrap_err();
+        assert!(e.message.contains("Relu 'r1' consumes 't0'"), "{e}");
+        assert!(e.message.contains("does not come from a Conv"), "{e}");
+    }
+
+    // A Relu after an Identity that follows a conv still folds (the
+    // Identity is a transparent rename).
+    #[test]
+    fn relu_after_identity_folds() {
+        let m = chain_model(
+            vec![
+                conv_node("c0", "input", "mid", "w0", 4, 4),
+                identity_node("i0", "mid", "t0"),
+                relu_node("r0", "t0", "output"),
+            ],
+            vec![1, 4, 8, 8],
+            vec![1, 4, 7, 7],
+            vec![weight_tensor("w0", 4, 4, 2, 2)],
+        );
+        let ir = lower_model(&m).unwrap();
+        assert_eq!(ir.convs.len(), 1);
+        assert!(ir.convs[0].post_relu);
+        assert_eq!(ir.convs[0].output, "output");
+    }
+
+    // A Relu with attributes is not a plain max(0,x).
+    #[test]
+    fn relu_with_attributes_rejected() {
+        let mut n = relu_node("r0", "mid", "output");
+        n.attributes.push(crate::onnx::proto::AttributeProto {
+            name: "alpha".into(),
+            value: crate::onnx::proto::Attribute::Int(1),
+        });
+        let m = chain_model(
+            vec![conv_node("c0", "input", "mid", "w0", 4, 4), n],
+            vec![1, 4, 8, 8],
+            vec![1, 4, 7, 7],
+            vec![weight_tensor("w0", 4, 4, 2, 2)],
+        );
+        let e = lower_model(&m).unwrap_err();
+        assert!(e.message.contains("Relu with attributes"), "{e}");
     }
 
     // Two graph inputs are rejected by the chain front-end.

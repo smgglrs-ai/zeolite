@@ -1,6 +1,7 @@
 //! ONNX front-end for the zeolite model compiler: the path from a real
 //! ONNX model file to the NPU workload inputs. Scope of this stage: a
-//! LINEAR CHAIN of Conv operators (plus Identity pass-throughs) —
+//! LINEAR CHAIN of Conv operators (plus Identity pass-throughs and a
+//! Relu folded into its producing Conv as a PPE post-op) —
 //! `lower_model` walks the chain input->output and rejects every
 //! branching structure with a named error, so a model that produces IR
 //! is one the codegen can emit as chained DPU tasks.
@@ -57,7 +58,7 @@ mod tests {
     fn unsupported_op_rejected() {
         let err = super::parse_onnx_model(MATMUL).unwrap_err();
         assert!(err.message.contains("MatMul"), "{err}");
-        assert!(err.message.contains("Identity pass-throughs only"), "{err}");
+        assert!(err.message.contains("Identity pass-throughs"), "{err}");
     }
 
     #[test]
