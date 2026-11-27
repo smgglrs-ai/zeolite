@@ -308,6 +308,44 @@ through CMX buffers), output tiling (workload_split), the eltwise
 generalization for arbitrary NCHW input declaration, and the cm
 z-group rule for 4 < C_in < 16.
 
+## Stage 11-models — real ONNX models through the compiler
+
+**LANDED (2026-11-27, night).** Real models downloaded
+(scripts/download-models.sh -> ~/.cache/zeolite/models, NOT committed:
+mnist-12/8/12-int8, squeezenet1.1-7 — note onnx/models binaries need
+the media.githubusercontent.com LFS redirect), analyzed with the new
+`zeolite inspect-model` (src/onnx/inspect.rs — a LENIENT protobuf walk
+separate from the strict compile front-end: producer metadata/doc
+strings/unknown ops are skipped and reported, never lowered; per-Conv
+envelope check lists EVERY failed constraint), and the MNIST-12 conv1
+extracted with its REAL trained weights into
+src/onnx/testdata/mnist_conv1_16x16.onnx
+(scripts/extract-conv.py: Add-bias folding, f16 re-declaration with
+f32 weights byte-exact, 28->16 input crop for the tile limit, C_in
+zero-pad 1->4). `zeolite compile <fixture> --exec` PASS on
+/dev/accel/accel0: 2048/2048 outputs bit-exact vs the CPU reference —
+the first real-model-derived weights through the full pipeline.
+
+NEW HARDWARE DISCOVERY (probed, docs/real-models.md §3): the envelope
+claim "C_in <= 4" was only ever proven at C_in=4 — C_in 1..3 MISMATCH
+on the cm-compressed packed-activation path (kernel 5x5, pads 2 and
+the full 16x16 tile all PASS at C_in=4). The envelope narrows to
+C_in == 4 or a multiple of 16; inspect-model reports C_in 1..3 as a
+named gap with the zero-pad workaround; the proper z-group derivation
+is codegen-agent work.
+
+The relu/pooling strategy with npu_compiler citations (Relu = PPE
+post-op: IE::attributizePostOp ops_interfaces.cpp:186-194 ->
+PpeFactory callback<IE::ReluAttr> ppe_factory.cpp:199-215 ->
+PPEMode::LRELU with preluMult=0, expand_dpu_config_invariant_ppe.cpp:
+188-193; MaxPool = native NCETaskType::MAXPOOL DPU task, NOT a strided
+conv) and the recommended morning target (MNIST conv1 + fused Relu via
+the PPE register delta — ppe_prelu/ppe_misc already translated in
+workload_dpu.rs) are in docs/real-models.md. Gates: 245 tests green
+(240 + 5 inspect/fixture), `zeolite blob` sha256 unchanged
+(795525b2f699354495325f8232216045608c064dcd60e1f0627be7401ec46c96),
+exec/exec-dpu/exec-dpu-gen/exec-shave PASS, fmt clean.
+
 
 ## Stage 9 — SHAVE (act-kernel) compute (beyond the translation plan)
 

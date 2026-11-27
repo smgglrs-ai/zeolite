@@ -11,6 +11,7 @@
 
 pub mod compile;
 pub mod infer;
+pub mod inspect;
 pub mod ir;
 pub mod pb;
 pub mod proto;

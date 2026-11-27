@@ -190,6 +190,34 @@ fn main() {
             std::fs::write(&path, &blob).expect("write blob");
             println!("wrote {path} ({} bytes)", blob.len());
         }
+        "inspect-model" => {
+            // zeolite inspect-model <model.onnx> — the LENIENT structural
+            // walk (onnx::inspect): op list, shapes, initializer sizes and
+            // the per-Conv envelope check, for models the compile
+            // front-end would reject outright. Never lowers; the compile
+            // path's rejection discipline is untouched.
+            let path = match args.get(2) {
+                Some(p) => p.clone(),
+                None => {
+                    eprintln!("usage: zeolite inspect-model <model.onnx>");
+                    std::process::exit(2);
+                }
+            };
+            let bytes = match std::fs::read(&path) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("inspect-model: cannot read '{path}': {e}");
+                    std::process::exit(1);
+                }
+            };
+            match zeolite::onnx::inspect::report(&bytes) {
+                Ok(rep) => print!("{rep}"),
+                Err(e) => {
+                    eprintln!("inspect-model: {path}: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
         "compile" => {
             // The model compiler: ONNX file in, NPU-executed workload out.
             //   zeolite compile <model.onnx> -o <blob> [--exec]
