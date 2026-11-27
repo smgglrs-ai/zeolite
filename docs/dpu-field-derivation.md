@@ -230,3 +230,88 @@ generator's parameterized path instead declares the network input in the
 conv's native packed-NHWC layout (the metadata strides describe it), which
 removes the need for the reorder; generalizing the eltwise is the main
 remaining integration task for arbitrary ONNX NCHW inputs.
+
+## Multi-conv graph chaining (stage 11)
+
+`build_dpu_blob_gen_data(&[DpuConvSpec], ..)` compiles a CHAIN of N convs
+into one blob. The topology is the generalization of the golden blob's own
+two-task dataflow (docs/dpu-golden-decode.md, "Work items and barriers" —
+the only hardware-proven multi-task chaining example); every design choice
+below cites it.
+
+### The CMX plan (first-fit bump over the golden's layout rules)
+
+`DpuCmxPlan::for_chain` allocates, after the golden map's last buffer
+(0x40218540), 64-B-aligned regions in order: conv0's activation region
+(DMA'd from DDR: user input + zero pad), then per conv j: the ODU output
+region, the KG table, and the KG data. The npu_compiler's own planner
+allocates CMX with liveness-based reuse (VPUIP/allocate_buffers.cpp);
+this family has no exploitable lifetime overlap (every intermediate is
+consumed exactly once, immediately after production), so a bump allocator
+is used and documented instead. Two layout rules matter for chains:
+
+- **ODU region extent is the Z-PADDED output**, `out_h*out_w*
+  align16(C_out)*2` bytes — not the packed `out_bytes()` the result DMA
+  gathers. (Pre-stage11 the single-conv plan allocated the packed size;
+  harmless for every hardware-validated shape — their ODU writes stayed
+  inside the 64-B minimum — but a C_out<16 conv with a >2x2 output would
+  have written past the region into the KG table. Fixed with
+  `DpuConvSpec::odu_region_bytes()`; validated-shape plans are unchanged,
+  byte-for-byte.)
+- **conv j>0's activation IS conv (j-1)'s ODU region** (`act_addr` =
+  the previous `odu_out_addr`): the intermediate never leaves CMX. This
+  is exactly valid when the intermediate's channel count is a multiple
+  of 16 — the ODU writes z-padded `[H][W][align16(C)]` lines and the
+  next conv's dense IDU (C_in a multiple of 16) reads the same z-line
+  layout (the "Hardware-validated activation formats" section). The
+  compile-time envelope therefore REJECTS non-multiple-of-16
+  intermediates (a packed cm-compressed intermediate would need an
+  eltwise reorder task — not compiled).
+
+### The barrier dataflow
+
+Virtual barrier ids (identity real-id map), N convs:
+
+```
+b0  tick (d2)                    -> consumed by the input DMA d3;
+                                   managedBarrier[0] enqueues the DPU
+                                   work item (work_item_idx=2,
+                                   enqueue_count=1)
+b1  d3 + d4 + N KG-data + N KG-table DMAs (2+2N producers)
+                                  -> consumed by conv0's variant
+b(2+j) conv j's variant (pbarrier) -> consumed by conv j+1's variant
+                                      (or the result DMA e0 for the
+                                      last conv)
+b(N+2) e0 (terminal, consumer_count=0) = final_barrier
+```
+
+`task_configs` (= the `program.managedBarrier` section) is indexed by
+virtual barrier id (vpu_nnrt_wlm.h:353-358), so its count and the
+`initial_barriers` list are both N+3. The template is the golden's
+barrier table: its b0 enqueues the DPU + shave work items
+(`managedBarrier[0].work_item_idx = 2, enqueue_count = 2`), and its
+chained variants carry per-variant cbarrier/pbarrier (var1 waits b2, a
+DMA-produced barrier that only fires after var0 completed).
+
+### The work-item schedule
+
+ONE DPU work item carries all N variants, chained via
+`var_cfg.next_sram_job` (var j points at variant slot j+1's CMX address,
+the last terminates) — the golden's own mechanism for its eltwise→conv
+pair (dpu.cpp:267-272; the DPU fetches the next SRAM job on completion
+and honors each variant's own barrier masks). This is chosen over N
+work items deliberately: variants execute in program order inside the
+engine (conv j before conv j+1 — no cross-engine deadlock is possible),
+while N separately-enqueued work items could schedule conv j+1's variant
+before conv j's, blocking the queue on a barrier the blocked variant
+itself must eventually produce. `bootstrap_workitems_count` stays 2
+(both DMA lists start immediately; the DPU work item is barrier-enqueued
+by b0).
+
+### Chained bias
+
+Each conv carries its own KG weight table with the per-output-channel
+bias in descriptor word 3 (the stage10-integrate mechanism, unchanged);
+hardware-verified through a 3-conv chain with bias on every conv
+(conv_chain.onnx, 288/288 outputs bit-exact vs the chained CPU
+reference).
