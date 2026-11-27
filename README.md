@@ -72,6 +72,17 @@ Every module cites its C/C++ source. Reference checkouts:
 
 ## Roadmap
 
+- **DONE (stage 10): the ONNX model compiler** — `zeolite compile model.onnx -o blob
+  [--exec]`: zero-dependency protobuf/ONNX parser -> model IR -> shape inference ->
+  OIYX-to-NCE weight swizzle + KG descriptors (byte-exact vs the golden blob) ->
+  parameterized DPU codegen (all 60 NCE register fields derived from the
+  open-source compiler's own computation code, cited) -> WLM blob -> NPU execution,
+  bit-exact vs a CPU reference. Supported envelope today: single or chained Conv
+  nodes (see stage 11 work), f16, NCHW, C_in <= 4 or multiple of 16, output tile
+  <= 16x16, constant weights + per-channel bias. Every DPU field derivation is
+  documented in docs/dpu-field-derivation.md; the SHAVE decode in
+  docs/shave-golden-decode.md; benchmarks in docs/benchmarks.md.
+
 - **DPU (NCE) tasks — DONE (2026-11-26)**: `zeolite exec-dpu` runs a
   VpuDPUInvariant/VpuDPUVariant pair (the golden conv network's eltwise +
   2x2 conv) on the NCE engines and verifies the computed f16 output
