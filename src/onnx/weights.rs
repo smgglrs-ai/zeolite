@@ -277,6 +277,7 @@ mod tests {
             in_channels: 2,
             out_channels: 2,
             kernel: [1, 2],
+            post_relu: false,
         };
         let t = build_nce_weight_table(&data, &conv, None).unwrap();
         // C_in = 2 (dense path): ic_stored = 16, so slot 0 (o=0) holds
@@ -313,6 +314,7 @@ mod tests {
             in_channels: 8,
             out_channels: 4,
             kernel: [3, 3],
+            post_relu: false,
         };
         let data = TensorData::F16(vec![0u16; 4 * 8 * 3 * 3]);
         let t = build_nce_weight_table(&data, &conv, None).unwrap();
@@ -346,6 +348,7 @@ mod tests {
             in_channels: 4,
             out_channels: 4,
             kernel: [2, 2],
+            post_relu: false,
         };
         let data = TensorData::F16(vec![0u16; 64]);
         // f16 bias values widen exactly; 1.5 is f16-exact.

@@ -277,7 +277,29 @@ def compile_gate() -> bytes:
     return model(g)
 
 
+def conv_attrs(pads, strides) -> list:
+    return [
+        attr_ints("pads", pads),
+        attr_ints("strides", strides),
+        attr_ints("dilations", [1, 1]),
+        attr_int("group", 1),
+    ]
+
+
 def conv_chain() -> bytes:
+    return conv_chain_impl(relu_after=None)
+
+
+def conv_chain_relu() -> bytes:
+    """The stage11-relu chain+post-op model: the SAME 3-conv chain with a
+    Relu on the middle conv (Conv_1, 32->16 1x1) — the relu'd ODU output
+    is the CMX-resident activation conv2 reads, proving the PPE post-op
+    composes with graph chaining. Same weights/inputs contract as
+    conv_chain (exact-integer accumulations; the Relu is exact)."""
+    return conv_chain_impl(relu_after="Conv_1")
+
+
+def conv_chain_impl(relu_after) -> bytes:
     """The stage11 multi-conv hardware-gate model: a 3-conv chain,
     [1,16,12,12] f16 -> Conv(16->32, 3x3, s1, p1, bias) -> [1,32,12,12]
     -> Conv(32->16, 1x1, bias) -> [1,16,12,12] -> Conv(16->8, 2x2, s2,
@@ -289,7 +311,8 @@ def conv_chain() -> bytes:
     [-4,4) exec inputs every per-conv f32 accumulation stays an exact
     integer < 2^24, so the only rounding is the single PPE f32->f16
     conversion per conv — the same argument as the single-conv gates,
-    applied per link)."""
+    applied per link). relu_after names a conv whose output feeds a Relu
+    node (folded by the front-end into the conv's PPE post-op)."""
     rng_state = 0x5EED11
 
     def rng() -> int:
@@ -336,20 +359,18 @@ def conv_chain() -> bytes:
     nodes = []
     inits = []
     for name, inputs, outputs, wdims, pads, strides in convs:
-        nodes.append(
-            node(
-                name,
-                "Conv",
-                inputs,
-                outputs,
-                [
-                    attr_ints("pads", pads),
-                    attr_ints("strides", strides),
-                    attr_ints("dilations", [1, 1]),
-                    attr_int("group", 1),
-                ],
+        out = outputs[0]
+        if name == relu_after:
+            # Conv -> Relu (the front-end folds it into the conv).
+            conv_out = f"{out}_c"
+            nodes.append(
+                node(name, "Conv", inputs, [conv_out], conv_attrs(pads, strides))
             )
-        )
+            nodes.append(node(f"{name}_relu", "Relu", [conv_out], [out]))
+        else:
+            # Rewire the consumer of a relu'd value (same names — the
+            # Relu keeps the chain value).
+            nodes.append(node(name, "Conv", inputs, outputs, conv_attrs(pads, strides)))
         inits.append(weights_tensor(inputs[1], *wdims))
         inits.append(bias_tensor(inputs[2], wdims[0]))
     g = graph(
@@ -369,6 +390,7 @@ def main() -> None:
         ("single_conv.onnx", single_conv()),
         ("compile_gate.onnx", compile_gate()),
         ("conv_chain.onnx", conv_chain()),
+        ("conv_chain_relu.onnx", conv_chain_relu()),
         ("corrupt.onnx", corrupt()),
         ("matmul.onnx", matmul()),
     ]:
