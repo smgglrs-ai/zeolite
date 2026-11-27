@@ -231,7 +231,31 @@ full field-by-field decode of the golden descriptors (CMX map, weight
 table format, barrier/work-item topology, DMA swizzles) is documented in
 `docs/dpu-golden-decode.md`. Gates: 166 tests green; `zeolite blob`
 sha256 unchanged; exec-dpu/exec/blob/copy*/full-mode PASS on hardware.
-- The only C left in the build is libc. **MET** (unchanged since Stage 1).
+## Stage 10 — parameterized DPU codegen (beyond the translation plan)
+
+**LANDED (2026-11-27).** The DPU workload emitter generalized from
+hardcoded golden values to PARAMETERIZED code generation — the codegen
+half of the ONNX->blob model compiler. `src/workload_dpu_gen.rs` compiles
+a `DpuConvSpec {channels, kernel, strides, pads, input dims}` into
+VpuDPUInvariant/VpuDPUVariant structs, the KG weight table and a CMX plan,
+emitting a runnable blob (`build_dpu_blob_gen`); `zeolite blob-dpu-gen`
+dumps it, `zeolite exec-dpu-gen` executes it on the NCE engines and
+verifies bit-exactness against a parameterized CPU reference conv.
+Every field's derivation — with the npu_compiler source-line citation —
+is in `docs/dpu-field-derivation.md` (the field->line mapping table; the
+activation/weight layout decode; the corrections to the golden-decode
+doc: cm_sp_pattern = 15 not 30, te_*_z at bit 13, te_end_x = W_out-1, the
+conv ODU is dense/superdense is the eltwise's, the #E-97614 preemption
+pointer encoding that spreads the LSB into dpu_cfg bit 14). Gates: the
+byte-exact golden reproduction (gen(golden spec) == the golden blob's
+conv task pair, pinned against the fixtures AND the hardcoded emitter),
+the second-shape hardware gate (16->16ch, 3x3, pad 1, 8x8: 1024/1024
+outputs bit-exact vs the CPU reference, job status 0), `zeolite blob`
+sha256 unchanged, exec-dpu/exec-shave PASS, 183 tests green. Open items:
+the cm-compressed z-group interleaving for 4 < C_in < 16 (probed,
+documented, not derived — the second data point uses the dense C_in=16
+path) and the eltwise reorder pair generalization (the gen path declares
+the network input in the conv's native layout instead).- The only C left in the build is libc. **MET** (unchanged since Stage 1).
 
 ## Stage 9 — SHAVE (act-kernel) compute (beyond the translation plan)
 

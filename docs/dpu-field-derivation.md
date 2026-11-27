@@ -1,0 +1,232 @@
+# DPU invariant/variant field derivation — golden values as functions of the conv parameters
+
+The authority for every generalized field value is the open-source compiler's
+own computation chain. The chain has four layers; each field below cites the
+layer and line that computes it:
+
+1. **VPUIP layer** (`src/vpux_compiler/src/conversion/passes/VPU2VPUIP/
+   bufferize_vpu_nce_ops_interface.cpp`, `dialect/VPU/utils/*`) — decides
+   *policy* from the conv: compression, superdensity, the weights-table
+   format.
+2. **Workload splitting** (`dialect/VPU/utils/workload_split_utils.cpp`,
+   `dialect/VPUIP/utils/workload_utils.cpp`,
+   `dialect/VPUIP/interfaces/dpu_tiler.cpp`) — tiles the output into DPU
+   workloads (in/out start/end coordinates, pads).
+3. **Expand DPU config** (`NPU40XX/dialect/VPUIPDPU/transforms/passes/
+   expand_dpu_config/*.cpp`) — lowers the conv parameters into structured
+   IDU/MPE/PPE/ODU configs.
+4. **Register lowering** (`include/vpux/compiler/NPU40XX/dialect/VPUIPDPU/
+   lower_to_registers.hpp`, `conversion/rewriters/VPUIPDPU2NPUReg40XX/
+   dpu_{invariant,variant}_rewriter.cpp`) — writes the bitfields, with
+   hardcoded defaults; final serialization + address relocations in
+   `NPU40XX/dialect/NPUReg40XX/ops/dpu.cpp`.
+
+`src/workload_dpu_gen.rs` is the translation of these computations for the
+restricted family the generator supports: f16 CONV (optionally preceded by
+the golden eltwise reorder pair), dense weights, single cluster, single
+workload covering the whole output.
+
+## Corrections to docs/dpu-golden-decode.md
+
+- `z_config` of the conv invariant is `0x8001e000`; the 16-bit
+  `cm_sp_pattern` field (bits 13..28, `vpu_nce_hw_40xx.h:34`) is
+  `(0x8001e000 >> 13) & 0xFFFF = 0xF = 15`, not 30. The derivation below
+  shows why 15 is exactly right.
+
+## The activation layout (the decisive decode)
+
+The golden's conv input at `0x40218040` is **32 B of packed NHWC** —
+`[h][w][c]`, c = 0..C_in-1, channel stride 1 — not z-padded lines. Proof
+from the golden's own DMA chain:
+
+- `d3` (2D, `rwf_en`) writes the user's 32 B NCHW input as 8 rows of 4 B at
+  32-B stride: row `r = 2c+h` holds `user[c][h][w=0..1]`. Read as the
+  eltwise's input tensor `(X=H, Y=C, Z=W-padded-16)` in z-minor line
+  storage, line `(y=c, x=h)` holds exactly that row — the tensor views the
+  user NCHW data as `(H, C, W)` with W z-padded.
+- The eltwise computes identity (elop scales a=b=1) and its ODU writes the
+  output with `permutation=2` — memory order `(X, Z, Y)` = `[H][W][C]`
+  (`configurePermuteMode`, expand_dpu_config_invariant_odu.cpp:108-128;
+  the ODU permutation reorders the physical write of the same tensor).
+- `e0` (2D reorder, `width_src=16 × 2 rows @ stride 128 → width_dst=32 × 1
+  row`) gathers physical output elements 0..8 and 64..72 = `(x=0,z=0..1)`
+  and `(x=1,z=0..1)` — i.e. `[h=0: w=0..1][h=1: w=0..1]` each with all 4
+  channels: **packed NHWC**. The DMA 2D width semantics
+  (`width_src × src_rows == width_dst × dst_rows == length`) are pinned by
+  `VPUASM/dma_transaction.cpp:26-49`.
+
+Channels below 16 are **cm-compressed** (packed): the compiler sets
+`inputChannelsCompression` + `cm_sp_pattern = (1 << C_in) - 1` whenever
+`C_in < VPU_CHANNEL_ALIGNMENT (16)`
+(bufferize_vpu_nce_ops_interface.cpp:485-490). The conv's `layer1_cmp_en`
+and the z_config pattern bits are this compression; the hardware masks the
+z dimension to the real channel count, which is why the stale bytes the
+eltwise chain leaves in the padding region are harmless.
+
+The ODU **output** of a conv is the z-padded `[H][W][align16(C_out)]` line
+layout (32 B per position, C_out real channels first): the buffer's
+innermost dim (C, 16-aligned) never triggers superdensity, so the conv's
+`odu_cfg.mode = 0` (MODE_DENSE) — verified against the golden conv's
+0x06020004. It is the ELTWISE reorder — whose output buffer has W as the
+innermost dim — that runs **superdense** (`mode=1`,
+`NCESparsity::isSuperdenseRequired`, nce_sparsity.cpp:443-451) and writes
+packed data. The result DMA therefore gathers the first `C_out*2` bytes of
+each 32-B ODU line (the golden's e1 is the rows=1 degenerate case).
+
+## Invariant fields
+
+| field | rule | source line |
+|---|---|---|
+| `cmx_slice0..3_low_addr` | `0x04000000` | dpu_invariant_rewriter.cpp:28-31 |
+| `cmx_slice_size` | `0x00018000` | dpu_invariant_rewriter.cpp:32 |
+| `z_config.addr_format_sel` (bit 31) | 1 ("coherent with GFile") | dpu_invariant_rewriter.cpp:182 |
+| `z_config.cm_sp_pattern` (bits 13..28) | `(1 << C_in) - 1` if `C_in < 16` else 0 | bufferize_vpu_nce_ops_interface.cpp:488; lower_to_registers.hpp:237 |
+| `kernel_pad_cfg.kernel_y/x` (bits 5..12) | KY, KX | configureKernel (expand…invariant_idu.cpp:180-189) → lower_to_registers.hpp:175-178 |
+| `kernel_pad_cfg.pad_{right,left,bottom,top}_en` (bits 1..4) | pad > 0 per side | IDUPaddingOp semantics (the counts go in the variant) |
+| `kernel_pad_cfg.wt_plt_cfg` | 0 (NO_PLT, dense f16) | lower_to_registers.hpp:278-285 |
+| `kernel_pad_cfg.act_dense` (bit 15) | 1 (no input sparsity) | lower_to_registers.hpp:222 (`act_dense = !inSparse`) |
+| `kernel_pad_cfg.wt_dense` (bit 16) | 1 | lower_to_registers.hpp:276 |
+| `kernel_pad_cfg.stride_y_en/stride_y` (bits 17..20) | set iff strideY != strideX | lower_to_registers.hpp:188-196 |
+| `kernel_pad_cfg.dynamic_bw_en` (bit 21) | 1 for CONV | lower_to_registers.hpp:385 (IDUWorkloadCfgOp CONV case) |
+| `kernel_pad_cfg.layer1_wt_sp_ins` (bit 23) | 1 when InputLayerCfg present (cm compression) | lower_to_registers.hpp:242 |
+| `kernel_pad_cfg.layer1_cmp_en` (bit 24) | inputChannelsCompression (C_in < 16) | lower_to_registers.hpp:243 |
+| `kernel_pad_cfg.rst_ctxt` (bit 30) | 1 | dpu_invariant_rewriter.cpp:185 |
+| `tensor_size0` | `x = W_in \| (H_in << 14)` | lower_to_registers.hpp:218-219 (IDUInActivationsOp) |
+| `tensor_size1.tensor_size_z` | 16 if `C_in < 16` (InputLayerCfg forces it), else C_in | lower_to_registers.hpp:244 |
+| `tensor_start` | 0 for CONV (input reloc targets act_offset[0]) | dpu.cpp:56-66 |
+| `tensor_mode.wmode/amode` | 0 (FP16, `VpuInputTensorDType::FP16 = 0`) | lower_to_registers.hpp:215,275 |
+| `tensor_mode.stride` (bits 8..10) | `strideX - 1` | lower_to_registers.hpp:189-191 |
+| `tensor_mode.zm_input` (bit 11) | 1 (z-minor/NHWC activation lines) | golden decode |
+| `tensor_mode.pad_value` (bits 16..31) | `(invariant CMX addr >> 5) & 0xFFFF` — preemption workaround #E-97614 | dpu.cpp:189-194 |
+| `elops_wload` | 0 for CONV, 1 for ELTWISE | lower_to_registers.hpp:398 |
+| `act_offset[0..3]` | activation CMX base (low 21 bits), x4 | dpu.cpp:57-75 (R_VPU_LO_21 ×4) |
+| `base_offset_a` | `0x200` — **pinned**: "hardcoded and directly copied from POC runtime" | dpu_invariant_rewriter.cpp:188, TODO E#82814 |
+| `wt_offset` | weights-table CMX base (low 21 bits) | dpu.cpp:114-129 |
+| `odu_cfg.dtype` (bits 0..2) | 4 (`VpuOutputTensorDType::FP16`) | vpu_nce_hw_40xx.h:594; lower_to_registers.hpp:689 |
+| `odu_cfg.write_ac` (bit 17) | 1 | lower_to_registers.hpp:690 |
+| `odu_cfg.mode` (bits 18..19) | 0 (MODE_DENSE) for CONV: the ODU output buffer is the z-padded `[H][W][align16(C_out)]` layout whose innermost dim (C, 16-aligned) never triggers `isSuperdenseRequired` (nce_sparsity.cpp:443-451). The golden conv carries mode=0; it is the ELTWISE reorder (packed output, inner dim W) that runs superdense (mode=1) | nce_sparsity.cpp:443-451 → lower_to_registers.hpp:695-697 |
+| `odu_cfg.nthw` (bits 25..26) | 3 (NTHW_16) — CONV workloads are forced `CUBOID_16x16` | workload_split_utils.cpp:164,412; configureDataReuse:97-99 |
+| `odu_cfg.permutation` (bits 27..29) | 0 for conv (NHWC default); 2 (memory order X,Z,Y) for the golden eltwise | configurePermuteMode:108-128 |
+| `te_dim0/1` | `(out tensor X,Y,Z) - 1` where Z = align16(C_out) (z-padded ODU buffer). Register layout `te_dim_y:13 \| te_dim_z:13` — the z field sits at bit 13 (vpu_nce_hw_40xx.h:161-168), not 14 like tensor_size0's y | configureOutTensorSize:18-80 (from output strides) |
+| `ppe_scale` | mult=1 (bits 16..31), shift=0 | configureIntPPE bypass (FP_FP case) :163-166,244-245 |
+| `ppe_scale_ctrl` | 1 (int scale override; static mult) | lower_to_registers.hpp:563 |
+| `ppe_prelu` | mult=1 (bits 16..26) | configureIntPPE:194 |
+| `ppe_scale_hclamp/lclamp` | `0x7fffffff` / `0x80000000` | dpu_invariant_rewriter.cpp:35-36 |
+| `ppe_misc.ppe_fp16_clamp` (bit 7) | 1 (FP_FP → f16 out clamp ON) | configurePPE:246-248 |
+| `ppe_fp_cfg.ppe_fp_convert` | 1 (FP16 convert) | configurePPE:246-248; lower_to_registers.hpp:516 |
+| `odu_ac_base` | ODU output CMX base | dpu.cpp:161-166 |
+| `hwp_ctrl` | `hwp_en=1 \| hwp_stat_mode=3` when profiling | fillProfilingCfg:231-232 |
+| `hwp_cmx_mem_addr` | profiling CMX addr >> 5 (golden `0x02000c00`) | dpu.cpp:180-186 (R_VPU_CMX_LOCAL_RSHIFT_5) |
+| `nvar_tag` | `invariant index + 1` | dpu_invariant_rewriter.cpp:55 |
+| `barriers wait/post` | dataflow masks (our own barrier plan) | lowerToRegBarrierCfgOp…:737-769 |
+| `deprecated_pad` | **pinned** `0x201`/`0x401` (cloned; see residue) | — |
+| `variant_count` | 1 (single workload) | dpu_invariant_rewriter.cpp:50-53 |
+| `cluster` | 0 | golden |
+
+## Variant fields
+
+| field | rule | source line |
+|---|---|---|
+| `invar_ptr` | `((inv CMX addr >> 5) & 0xFFFF) \| nvar_tag << 16` | dpu.cpp:245-258 |
+| `workload_size0` | input tile `W \| (H << 14)` (full input for one workload) | buildIDUWorkloadSet:16-22 → lower_to_registers.hpp:800-810 |
+| `workload_size1.workload_size_z` | `align16(C_in)` — "must be aligned to 16 … even when IDU autopad is used" | lower_to_registers.hpp:806-809 |
+| `workload_size1.pad_count_{up,left,down,right}` (bits 14..25) | the conv's per-side pads — the IDU inserts the zeros itself (without them, padded windows read outside the activation and the job faults, status 14 — found on hardware) | IDUPaddingOp -> lower_to_registers.hpp:821-826 |
+| `workload_start*` | 0 (single tile at origin) | buildIDUWorkloadSet |
+| `offset_addr.nthw_ntk` (bits 0..1) | 3 (`IDU_NTHW_NTK_16_4`) — CUBOID_16x16 forced for CONV | buildIDUNthwNtk:116-146; vpu_nce_hw_40xx.h:609 |
+| `offset_addr.dense_se` (bit 4) | 1 (no SE table) | buildIDUSEDense:148-154 |
+| `offset_addr.odu/idu_stat_en` (bits 13,14) | 1 when profiling (workload id present) | dpu_variant_rewriter.cpp:129-140 |
+| `offset_addr.wt_swizzle_sel` (bit 30) | 1 ("match NNRT GF behaviour") | dpu_variant_rewriter.cpp:45-46 |
+| `hwp_wload_id` | profiling workload id | dpu_variant_rewriter.cpp:135 |
+| `var_cfg.invar_lptr_force` (bit 14) | 1 (first/only variant) | dpu_variant_rewriter.cpp:65 |
+| `var_cfg.next_sram_job_valid` (bit 15) + addr (bits 16..31) | chain to the next variant's CMX slot; 0 for the last | dpu.cpp:267-272; dpu_variant_rewriter.cpp:69-71 |
+| `cbarrier/pbarrier` | dataflow masks (first variant waits, last posts) | lowerToRegBarrierCfgOp…:1006-1042 |
+| `dpu_cfg` bits 0..7 | `start_odu \| start_idu \| idu_auto_upd_0<<6` = 0x43 | dpu_variant_rewriter.cpp:41-44 |
+| `dpu_cfg` ptr | own variant pointer under the #E-97614 preemption encoding: `v = (addr & 0x1FFFFF) >> 5`; `(v & ~1) << 16 \| (v & 1) << 14` — the pointer's LSB lands in bit 14, which is why the golden's variant[1] dpu_cfg reads 0x06584043 for slot 0x4020cb20 | relocation_functions.hpp:115-135 (R_VPU_16_LSB_21_RSHIFT_5_LSHIFT_CUSTOM); dpu.cpp:260-265 |
+| `te_beg/end` | ODU output subtensor = the workload's out tile ends (inclusive): `x = W_out-1, y = H_out-1, z = align16(C_out)-1` (z at bit 13 like te_dim) | buildODUOutSubtensor:13-25 → lower_to_registers.hpp:857-864 |
+| `weight_size` | `KX*KY * (C_in < 16 ? 16 : C_in)` | buildIDUWeightSet:50-58 (CONV case) |
+| `weight_num` | `align16(C_out)` | buildIDUWeightSet:40 + lower_to_registers.hpp:837-838 |
+| `weight_start` | KG-table CMX offset (low 21) + `((outStartZ - chOff) % C_out) << 4` (= 0 for a full-C_out workload) | buildIDUWeightSet:29-35; dpu.cpp:228-234 |
+| `invariant_` | invariant CMX addr (`R_VPU_64_BIT_OR_B21_B26_UNSET`, tile mask 0) | dpu.cpp:246-252 |
+| `invariant_index` | invariant list index | dpu_variant_rewriter.cpp:62 |
+
+## The weight table (KG descriptors + data)
+
+From `dialect/VPU/utils/nce_sparsity.cpp` and `const_utils.cpp`:
+
+- **KG data stride** (`weightPtrStep`) = `IC*KY*KX*eltSize` bytes
+  (nce_sparsity.cpp:120-140) = `C_in*KH*KW*2` for f16. Golden: 32 B ✓.
+- **KG data layout**: KG `o` holds `W[o][i][ky][kx]` at element
+  `p = C_in*(ky*KW + kx) + i` (the golden swizzle `p = 16*o + 4*(2y+x) + i`).
+- **KG table entry** (16 B): `{u32 data_offset (relative to wt_offset);
+  u32 sparsity = 0x00ffffff (SPARSITY_PTR_WHEN_NO_SPARSITY = 0xFFFFFF,
+  masked & 0x0FFFFFFF, nce_sparsity.cpp:163,179-183); f32 scale = 1.0
+  (f16 in/out → identity); u32 0}` (getWeightsTable:190-260).
+- **Entry count** = `weight_num` = align16(C_out); entries `C_out..16` keep
+  stepping the offset into zero-padded data (the golden's layout —
+  equivalent to `getExpandedWeightsTable` (nce_sparsity.cpp:142-153)
+  because the tail data is zero).
+
+## MPE mode policy
+
+CONV workloads are forced `CUBOID_16x16` (workload_split_utils.cpp:164 and
+412: `workloadMpeMode = isa<NCEMatMulOp> ? mpeMode : CUBOID_16x16`), which
+selects `IDU_NTHW_NTK_16_4` (variant) and `ODU NTHW_16` (invariant) — for
+every conv, independent of C_in. The eltwise is forced `CUBOID_8x16`
+(expand…invariant_odu.cpp:85-87, buildIDUNthwNtk:119-120) → `NTHW_NTK_8_8`
+(0, register default) and `ODU NTHW_8` (2).
+
+## Pinned-constant residue
+
+| constant | value(s) | candidates ruled out / notes |
+|---|---|---|
+| `base_offset_a` | 0x200 | dpu_invariant_rewriter.cpp:188 — the compiler itself pins it ("directly copied from POC runtime", TODO E#82814). No rule exists upstream. |
+| `deprecated_pad` | 0x201 (eltwise), 0x401 (conv) | Cloned verbatim from the golden. The field is `deprecated_[2] + pad_[6]` (vpu_nnrt_common.h); the values look like a barrier group/mask encoding (`group=2,mask=1` / `group=4,mask=1`, cf. `reduceWaitMaskTo8bit`, lower_to_registers.hpp:751-756) but the modern compiler writes `barriers_sched` separately and leaves this zero — the golden's non-zero tail is a legacy emitters' artifact with no computation to translate. |
+| `te_end_x` (resolved) | x = W_out-1 | Initially mis-read as padded: the golden CONV variant leaves te_end1 = 0 (W_out=1); the "x=1" in the decode table belongs to the ELTWISE variant (its tensor W=2). No padding rule exists. |
+| `hwp_cmx_mem_addr` | 0x02000c00 | The profiling buffer CMX slot — an allocation-policy output of the compiler's profiling pass, derived from the network's profiling pool layout. Cloned; the gen path keeps the same workspace slot. |
+
+## Hardware-validated activation formats
+
+Proven on /dev/accel/accel0 by one-hot delta probes (the generator's input
+DMA is JIT, so the association map can be read out of the DPU outputs
+directly):
+
+- **C_in < 16 with cm compression (C_in = 4, pattern 0xF)**: the
+  activation is PACKED — `C_in` f16 per position, positions contiguous
+  (the golden's 32-B conv input; reproduced bit-exactly by the gen path
+  with the eltwise removed and a plain 1-D input DMA).
+- **C_in >= 16 (C_in = 16, no compression)**: the activation is the
+  classic z-line format — one 32-B line per (y,x) position, 16 z slots,
+  positions at 32-B stride (x-stride 32 B, row = W*32 B). The KG data is
+  likewise z-padded per kernel position: KG o = `[KY*KW][16 z]` f16
+  (stride `align16(C_in)*KY*KW*2` = the compiler's weightPtrStep with the
+  IC-padded weights tensor), z >= C_in zero. Validated bit-exactly for
+  16->16ch, 3x3, pad 1, 8x8 -> 8x8 (1024 outputs).
+
+## Open item: cm compression for 4 < C_in < 16
+
+The C_in = 8 case (pattern 0xFF) does NOT follow the packed layout: delta
+probes show the IDU fetching 8-B lines (NTK=4 z per fetch) with the
+z = 4..7 group of each position overlapping the next line's z = 0..3 —
+channels 4..7 of a position feed three MPE weight slots (the window
+position's own c=4..7 group plus BOTH groups of the neighboring window
+position). The association is a deterministic function of the byte offset
+(decoded for the probed bytes: byte 0 -> KG entry (pos,c)=(4,0); byte 8
+-> entries (4,4),(5,0),(5,4); byte 64 -> IDU position (1,0)), but the
+general rule would need the NCE IDU's z-group stepper microarchitecture
+(not in any public source I could find). The second data point therefore
+uses C_in = 16 (the dense path); C_in in (4,16) needs either that rule or
+an NCU-style CMX trace. The generator's `DpuConvSpec` accepts any C_in,
+but hardware-validating 4 < C_in < 16 is future work.
+
+## What is NOT generalized
+
+The compiler-inserted **eltwise reorder pair** (NCHW → cm-compressed NHWC)
+is reproduced byte-exactly for the golden shape only. Its generalization
+needs the VPUIP `Reorder`/`PermuteQuantize` lowering (the ODU-permutation
+layout algebra above is derived and documented, but the full eltwise
+config — `act_offset[1..3]` operand staging, `elop_scale`, the output
+permutation — has degrees of freedom I could only pin by example). The
+generator's parameterized path instead declares the network input in the
+conv's native packed-NHWC layout (the metadata strides describe it), which
+removes the need for the reorder; generalizing the eltwise is the main
+remaining integration task for arbitrary ONNX NCHW inputs.
