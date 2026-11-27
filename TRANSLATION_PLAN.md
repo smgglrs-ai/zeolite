@@ -407,7 +407,56 @@ workload_dpu.rs) are in docs/real-models.md. Gates: 245 tests green
 exec/exec-dpu/exec-dpu-gen/exec-shave PASS, fmt clean.
 
 
+## Stage 11-relu — fused Relu (PPE post-op)
+
+**LANDED (2026-11-27, night).** The first ACTIVATION through the model
+compiler: a Relu directly after a Conv folds into the conv as a PPE
+post-op — no extra DPU work, exactly the npu_compiler's own fusion
+(IE::attributizePostOp, ops_interfaces.cpp:186-194 — it never emits a
+standalone Relu after an NCE conv either). `DpuConvSpec` carries a
+`DpuPostOp` (None | Relu); the LRELU register derivation (with the
+ppe_fp_scale resolution: for CONV the FP scale/bias are TABLE-driven,
+ppe_fp_scale_override=0 — the golden eltwise's 0x3f000000 is the
+ELTWISE class's fpScaleData, not a CONV field) is documented in
+docs/dpu-field-derivation.md "The PPE post-op (fused Relu)" and cited
+per line in `gen_conv_invariant`. The front-end (ir.rs chain walk)
+folds `Conv -> Relu` (through Identity renames) into `ConvSpec::
+post_relu`; a Relu anywhere else (graph input, double, with
+attributes) is rejected with a message naming the fusion contract.
+The CPU reference applies max(0, x) after the f32 bias, before the f16
+convert — the PPE FP pipeline order.
+
+THE MILESTONE: `compile mnist_conv1_relu_16x16.onnx --exec` PASS on
+/dev/accel/accel0 — MNIST-12 conv1 + its Relu with REAL TRAINED
+WEIGHTS (Parameter5 + Plus30 bias + ReLU32, extracted by
+`scripts/extract-conv.py --relu`), 2048/2048 outputs bit-exact vs the
+Relu'd CPU reference. The first real-model prefix (conv + activation).
+
+Gates (all on hardware): compile mnist_conv1_relu (2048/2048),
+conv_chain_relu (the 3-conv chain with the Relu on the MIDDLE conv —
+the post-op COMPOSES with chaining: the relu'd ODU output is conv2's
+CMX-resident activation, 288/288), golden_conv (4/4), compile_gate
+(1152/1152), conv_chain (288/288), mnist_conv1_16x16 (2048/2048) — no
+regression; `zeolite blob` sha256 unchanged
+(795525b2f699354495325f8232216045608c064dcd60e1f0627be7401ec46c96);
+run-blob/exec-dpu/exec-dpu-gen/exec-shave PASS; 268 tests green (252 +
+16 new: the PPE register pins, the fold's acceptance/rejection paths,
+the two fixture models, the inspect pair); fmt clean. Also fixed the
+pre-existing stage11-multiconv merge break (inspect.rs's mnist test
+was left on the pre-chain CompiledModel API — `cargo test` was red on
+the branch point).
+
+The envelope now: a LINEAR CHAIN of Conv nodes with an optional fused
+Relu after any conv (Conv -> Relu chains). NEXT (the recorded lever
+for the full MNIST conv trunk): MaxPool as a native
+NCETaskType::MAXPOOL DPU task (NOT a strided conv — max is not
+expressible as a convolution; VPUIP::NCETaskType MAXPOOL=2,
+expand_dpu_config_invariant_idu.cpp:211-215 workloadType + the MPE max
+reduction, see docs/real-models.md §5), then the conv2 8->16 channel
+zero-pad for C_in=8.
+
 ## Stage 9 — SHAVE (act-kernel) compute (beyond the translation plan)
+
 
 **LANDED (2026-11-26).** The compute-graph topology completed to the full
 triad the real compiler emits — DMA + DPU + SHAVE: `src/workload_shave.rs`

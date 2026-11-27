@@ -231,7 +231,67 @@ conv's native packed-NHWC layout (the metadata strides describe it), which
 removes the need for the reorder; generalizing the eltwise is the main
 remaining integration task for arbitrary ONNX NCHW inputs.
 
+## The PPE post-op (fused Relu)
+
+Relu after a conv is a PPE post-op — the npu_compiler never emits a
+standalone Relu after an NCE conv. The chain, field by field:
+
+1. `IE::attributizePostOp` maps `IE::ReLUOp` → `IE::ReluAttr`
+   (`src/dialect/IE/IR/ops_interfaces.cpp:186-194`).
+2. `PpeFactory::callback<IE::ReluAttr>` sets `PPEMode::LRELU` for
+   non-quantized output (`src/NPU37XX/dialect/VPU/impl/ppe_factory.cpp:
+   199-215`; PPEMode is a COMPILER-level enum, attributes.td:248-293 —
+   LRELU=13 — not a 40XX register value).
+3. `evalPPETasks` zeroes the FP negative slope for LRELU/LRELUX:
+   `fpPreluAlpha = -0.0f` (`expand_dpu_config_invariant_ppe.cpp:448-452`
+   — the -0.0 makes negative data scale to POSITIVE zero in f32,
+   0x00000000, not negative zero).
+4. `configurePPE` FP_FP case (:243-258): the FP add/mult pipeline is
+   ACTIVE (PPEBypassMode::OFF) — the KG weight table's word 2 (scale
+   1.0) and word 3 (bias) feed it — and `bypassPPEInt = true`.
+   `configureFpPPE` (:96-100) copies the alpha into
+   `scaleMult.preluAlpha` (CONV gets no static fp bias/scale — only
+   ELTWISE/AVEPOOL/MAXPOOL do, :88-94).
+5. `lowerToRegPPEFpScalePreluMultOp` (lower_to_registers.hpp:493-497):
+   `ppe_fp_prelu_en = 1` (ppe_fp_cfg bit 5) + `ppe_fp_prelu` = the f32
+   bits of -0.0 (0x80000000).
+
+In OUR invariant registers the delta is EXACTLY two bytes: `ppe_fp_cfg`
+0x1 → 0x21 and `ppe_fp_prelu` 0 → 0x80000000 (proven on hardware,
+bit-exact vs the Relu'd CPU reference — the chain+relu fixture pins the
+same 2-byte diff inside the emitted blob).
+
+What does NOT change (each with the reason):
+
+- `ppe_prelu` (prelu_mult) stays mult=1: the int-side preluMult=0
+  zeroing (:188-192) sits inside the `else` of the `bypassPPEInt`
+  check — NOT executed for FP_FP (bypassPPEInt=true, :163-166/:245), so
+  the int prelu keeps its default 1 (it belongs to the quantized
+  INT_INT/INT_FP use cases).
+- `ppe_misc.ppe_mode` (2 bits) is a VPU50XX+ register field
+  (vpu_nce_hw_40xx.h:248 marks it "(VPU50XX+ only)") — never written on
+  40XX.
+- **`ppe_fp_scale` resolution** (the statically-ambiguous 0x3f000000 =
+  0.5 the golden decode left open): for CONV tasks
+  `configureFpPPE` never sets `scaleMult.scaleStatic` (only
+  ELTWISE/AVEPOOL/MAXPOOL do, :88-94), so `PPEFpScalePreluMultOp` takes
+  the weights-TABLE operand and the lowering writes
+  `ppe_fp_scale_override = 0` (lower_to_registers.hpp:485-487) — the FP
+  scale/bias are read from the KG weight table's words 2/3 at runtime.
+  The golden ELTWISE's 0x3f00_0000 is `fpScaleData` of the ELTWISE
+  class (a quant-driven static scale), never a CONV field. The golden
+  CONV invariant carries ppe_fp_scale = 0 (unused) and so does every
+  generated conv, Relu or not.
+
+The CPU reference models the same pipeline order: f32 accumulate →
+bias (KG word 3) in f32 → `max(0, x)` (the -0.0 negative slope: x < 0
+→ +0.0) → the single f16 convert+clamp. Under the x<0 comparator
+semantics a numerically-negative -0.0 input passes through unclamped on
+both sides (the reference's `biased < 0.0` is false for -0.0).
+
 ## Multi-conv graph chaining (stage 11)
+
+
 
 `build_dpu_blob_gen_data(&[DpuConvSpec], ..)` compiles a CHAIN of N convs
 into one blob. The topology is the generalization of the golden blob's own
