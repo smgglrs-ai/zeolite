@@ -277,12 +277,98 @@ def compile_gate() -> bytes:
     return model(g)
 
 
+def conv_chain() -> bytes:
+    """The stage11 multi-conv hardware-gate model: a 3-conv chain,
+    [1,16,12,12] f16 -> Conv(16->32, 3x3, s1, p1, bias) -> [1,32,12,12]
+    -> Conv(32->16, 1x1, bias) -> [1,16,12,12] -> Conv(16->8, 2x2, s2,
+    bias) -> [1,8,6,6]. Every conv's C_in satisfies the per-conv rule
+    (16, 32, 16 — all multiples of 16, the dense z-line path) and every
+    INTERMEDIATE channel count is a multiple of 16 (32, 16 — the CMX
+    chaining contract: conv j's z-padded ODU lines are conv j+1's dense
+    activation). Pseudorandom integer weights/bias in {-1,0,1} (with the
+    [-4,4) exec inputs every per-conv f32 accumulation stays an exact
+    integer < 2^24, so the only rounding is the single PPE f32->f16
+    conversion per conv — the same argument as the single-conv gates,
+    applied per link)."""
+    rng_state = 0x5EED11
+
+    def rng() -> int:
+        nonlocal rng_state
+        rng_state = (rng_state * 1664525 + 1013904223) & 0xFFFFFFFF
+        return rng_state
+
+    def weights_tensor(name: str, o: int, i: int, kh: int, kw: int) -> bytes:
+        data = bytearray()
+        for _ in range(o * i * kh * kw):  # OIYX
+            data += struct.pack("<e", float(rng() % 3 - 1))
+        return tensor_raw(name, FLOAT16, [o, i, kh, kw], bytes(data))
+
+    def bias_tensor(name: str, n: int) -> bytes:
+        data = b"".join(struct.pack("<e", float(rng() % 3 - 1)) for _ in range(n))
+        return tensor_raw(name, FLOAT16, [n], data)
+
+    convs = [
+        (
+            "Conv_0",
+            ["input", "conv0.weight", "conv0.bias"],
+            ["mid0"],
+            [32, 16, 3, 3],
+            [1, 1, 1, 1],
+            [1, 1],
+        ),
+        (
+            "Conv_1",
+            ["mid0", "conv1.weight", "conv1.bias"],
+            ["mid1"],
+            [16, 32, 1, 1],
+            [0, 0, 0, 0],
+            [1, 1],
+        ),
+        (
+            "Conv_2",
+            ["mid1", "conv2.weight", "conv2.bias"],
+            ["output"],
+            [8, 16, 2, 2],
+            [0, 0, 0, 0],
+            [2, 2],
+        ),
+    ]
+    nodes = []
+    inits = []
+    for name, inputs, outputs, wdims, pads, strides in convs:
+        nodes.append(
+            node(
+                name,
+                "Conv",
+                inputs,
+                outputs,
+                [
+                    attr_ints("pads", pads),
+                    attr_ints("strides", strides),
+                    attr_ints("dilations", [1, 1]),
+                    attr_int("group", 1),
+                ],
+            )
+        )
+        inits.append(weights_tensor(inputs[1], *wdims))
+        inits.append(bias_tensor(inputs[2], wdims[0]))
+    g = graph(
+        "conv-chain",
+        nodes,
+        [value_info("input", FLOAT16, [1, 16, 12, 12])],
+        [value_info("output", FLOAT16, [1, 8, 6, 6])],
+        inits,
+    )
+    return model(g)
+
+
 def main() -> None:
     os.makedirs(OUT_DIR, exist_ok=True)
     for name, data in [
         ("golden_conv.onnx", golden_conv()),
         ("single_conv.onnx", single_conv()),
         ("compile_gate.onnx", compile_gate()),
+        ("conv_chain.onnx", conv_chain()),
         ("corrupt.onnx", corrupt()),
         ("matmul.onnx", matmul()),
     ]:

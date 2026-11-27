@@ -1,13 +1,15 @@
 //! ONNX front-end for the zeolite model compiler: the path from a real
-//! ONNX model file to the NPU workload inputs. Scope of this stage: the
-//! Conv operator only (single-conv ONNX → compiler IR → NCE weight
-//! table), structured so MatMul/eltwise lowerings slot in as further
-//! match arms in `ir::lower_model`.
+//! ONNX model file to the NPU workload inputs. Scope of this stage: a
+//! LINEAR CHAIN of Conv operators (plus Identity pass-throughs) —
+//! `lower_model` walks the chain input->output and rejects every
+//! branching structure with a named error, so a model that produces IR
+//! is one the codegen can emit as chained DPU tasks.
 //!
 //! Pipeline: `parse_onnx_model` = pb.rs (wire format) → proto.rs
 //! (onnx.proto3 subset, unknown fields REJECTED) → ir.rs (typed, checked
-//! IR). Shape inference in infer.rs; the codegen bridge (NCE weight
-//! swizzle + KG descriptors) in weights.rs.
+//! IR with the chain walk). Shape inference through the chain in
+//! infer.rs; the codegen bridge (NCE weight swizzle + KG descriptors)
+//! in weights.rs.
 
 pub mod compile;
 pub mod infer;
@@ -54,7 +56,7 @@ mod tests {
     fn unsupported_op_rejected() {
         let err = super::parse_onnx_model(MATMUL).unwrap_err();
         assert!(err.message.contains("MatMul"), "{err}");
-        assert!(err.message.contains("Conv only"), "{err}");
+        assert!(err.message.contains("Identity pass-throughs only"), "{err}");
     }
 
     #[test]
