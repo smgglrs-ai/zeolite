@@ -252,10 +252,50 @@ conv task pair, pinned against the fixtures AND the hardcoded emitter),
 the second-shape hardware gate (16->16ch, 3x3, pad 1, 8x8: 1024/1024
 outputs bit-exact vs the CPU reference, job status 0), `zeolite blob`
 sha256 unchanged, exec-dpu/exec-shave PASS, 183 tests green. Open items:
-the cm-compressed z-group interleaving for 4 < C_in < 16 (probed,
-documented, not derived — the second data point uses the dense C_in=16
-path) and the eltwise reorder pair generalization (the gen path declares
-the network input in the conv's native layout instead).- The only C left in the build is libc. **MET** (unchanged since Stage 1).
+~~the cm-compressed z-group interleaving for 4 < C_in < 16~~ (RESOLVED —
+see Stage 11) and the eltwise reorder pair generalization (the gen path
+declares the network input in the conv's native layout instead).
+
+## Stage 11 — the z-group rule: 4 < C_in < 16 activation format (beyond the translation plan)
+
+**LANDED (2026-11-27).** The last activation-format gap closed — and
+dissolved rather than derived: the cm-compression z-group interleaving
+the old probes hunted DOES NOT EXIST in the current compiler. For f16
+convs the compiler compresses input channels at exactly C_in == 4
+(`VPU_COMPRESSED_INPUT_CHANNEL_NUM`, aligned_channels_ops.cpp:57-58);
+every other C_in < 16 is channel-EXPANDED to 16 by
+ExpandActivationChannels and runs the dense z-line path.
+
+Method — compiler-as-oracle, the differential one: the real driver
+compiler (libopenvino_intel_npu_compiler_loader.so extracted from the
+linux-npu-driver v1.39.1 release .deb; compiler id fb82376a2ea — the
+exact npu_compiler revision this repo cites) driven through the vcl C
+ABI. The OV-IR marshalling format was reverse-engineered from
+xml_deserializer.cpp:76-160 (`{vcl_version 8.5; u32 2; u64 xmlSize; xml;
+u64 binSize; bin}`); models built+serialized with the openvino wheel's
+libopenvino.so; vclCompilerCreate with LNL deviceID 0x643E -> NPU4000.
+Blobs for C_in in {1,2,3,4,5,6,7,8,9,10,12,15,16} — only C_in = 4
+compresses (pattern 0xF + layer1 bits); all others emit dense
+descriptors (z_config bare, tensor_z 16, weight_size KY*KX*16,
+z-padded activation regions). The decoded 8-channel conv
+invariant/variant are pinned as fixtures
+(src/dpu_zgroup_oracle_c8_{invariant,variant}.bin).
+
+Implementation: `DpuConvSpec::is_cm_compressed` (c_in == 4) selects the
+format — pattern/layer1 bits, KG stride (packed IC vs z-padded
+align16(IC)), KG swizzle, and the input DMA pair (1-D copy vs the golden
+dma[7]/[8] 2-D scatter + per-line zero-tail scatter forms). The ONNX
+front-end's C_in constraint lifted (any 1..=16; >16 must be a
+16-multiple) and its weight-table builder given the same IC_stored rule.
+
+Gates: `zeolite exec-dpu-zgroup` — 8->16ch 3x3 pad-1 8x8, job status 0,
+1024/1024 outputs bit-exact vs the CPU reference; the full sweep C_in =
+1,2,3,5..15 all PASS (12->16 as the second primary gate); no-regression:
+exec-dpu-gen (16 and golden 4), exec-dpu, exec-shave PASS, second-shape
+blob sha256 byte-identical, 243 tests green (format-selection table,
+oracle fixtures, scatter topology). Envelope: C_in unconstrained in
+1..=16.
+- The only C left in the build is libc. **MET** (unchanged since Stage 1).
 
 ## Stage 10-integrate — the ONNX model compiler (beyond the translation plan)
 

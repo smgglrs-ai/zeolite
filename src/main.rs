@@ -341,6 +341,7 @@ fn main() {
             // instead of the eltwise chain).
             let spec = match std::env::var("ZEOLITE_DPU_GEN_SPEC").as_deref() {
                 Ok("golden") => zeolite::workload_dpu_gen::DpuConvSpec::golden(),
+                Ok("zgroup") => zeolite::workload_dpu_gen::DpuConvSpec::zgroup(),
                 _ => zeolite::workload_dpu_gen::DpuConvSpec::second(),
             };
             let blob = zeolite::workload_dpu_gen::build_dpu_blob_gen(
@@ -353,6 +354,39 @@ fn main() {
             let ctx = open_vpu_context("exec-dpu-gen");
             let ok = run_dpu_gen_blob(&ctx, &blob, &spec);
             println!("exec-dpu-gen: {}", ok_str(ok));
+            if !ok {
+                std::process::exit(1);
+            }
+        }
+        "exec-dpu-zgroup" => {
+            // The z-group gate: a conv in the previously-open 4 < C_in < 16
+            // band (default 8->16ch, 3x3, pad 1, 8x8 — the dense
+            // channel-expanded path; ZEOLITE_DPU_GEN_SPEC selects others:
+            // "zgroup12" 12->16, "zgroup2" 2->16, "zgroup5" 5->16).
+            let mut spec = zeolite::workload_dpu_gen::DpuConvSpec::zgroup();
+            if let Ok(v) = std::env::var("ZEOLITE_DPU_GEN_SPEC") {
+                if let Some(n) = v
+                    .strip_prefix("zgroup")
+                    .and_then(|s| s.parse::<usize>().ok())
+                {
+                    spec.c_in = n;
+                }
+            }
+            let blob = zeolite::workload_dpu_gen::build_dpu_blob_gen(
+                &spec,
+                &zeolite::workload_dpu_gen::DpuGenConfig {
+                    input_name: "input",
+                    output_name: "output",
+                },
+            );
+            let ctx = open_vpu_context("exec-dpu-zgroup");
+            let ok = run_dpu_gen_blob(&ctx, &blob, &spec);
+            println!(
+                "exec-dpu-zgroup ({}->{}ch): {}",
+                spec.c_in,
+                spec.c_out,
+                ok_str(ok)
+            );
             if !ok {
                 std::process::exit(1);
             }

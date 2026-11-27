@@ -55,10 +55,13 @@ from the golden's own DMA chain:
   (`width_src × src_rows == width_dst × dst_rows == length`) are pinned by
   `VPUASM/dma_transaction.cpp:26-49`.
 
-Channels below 16 are **cm-compressed** (packed): the compiler sets
-`inputChannelsCompression` + `cm_sp_pattern = (1 << C_in) - 1` whenever
-`C_in < VPU_CHANNEL_ALIGNMENT (16)`
-(bufferize_vpu_nce_ops_interface.cpp:485-490). The conv's `layer1_cmp_en`
+Channels below 16 are cm-compressed (packed) only at exactly C_in = 4:
+the compiler sets `inputChannelsCompression` + `cm_sp_pattern = (1 << C_in) - 1`
+for that case alone (see "The 4 < C_in < 16 activation format" below —
+the alignment decision is `getInputChannelAlignment`, not the bufferize
+pattern computation this sentence originally cited). Every other C_in < 16
+is channel-expanded to 16 by ExpandActivationChannels before this point.
+The conv's `layer1_cmp_en`
 and the z_config pattern bits are this compression; the hardware masks the
 z dimension to the real channel count, which is why the stale bytes the
 eltwise chain leaves in the padding region are harmless.
@@ -80,7 +83,7 @@ each 32-B ODU line (the golden's e1 is the rows=1 degenerate case).
 | `cmx_slice0..3_low_addr` | `0x04000000` | dpu_invariant_rewriter.cpp:28-31 |
 | `cmx_slice_size` | `0x00018000` | dpu_invariant_rewriter.cpp:32 |
 | `z_config.addr_format_sel` (bit 31) | 1 ("coherent with GFile") | dpu_invariant_rewriter.cpp:182 |
-| `z_config.cm_sp_pattern` (bits 13..28) | `(1 << C_in) - 1` if `C_in < 16` else 0 | bufferize_vpu_nce_ops_interface.cpp:488; lower_to_registers.hpp:237 |
+| `z_config.cm_sp_pattern` (bits 13..28) | `(1 << C_in) - 1` if cm-compressed (C_in == 4 exactly — see "The 4 < C_in < 16 activation format"), else 0 | aligned_channels_ops.cpp:57-58; bufferize_vpu_nce_ops_interface.cpp:488; lower_to_registers.hpp:237 |
 | `kernel_pad_cfg.kernel_y/x` (bits 5..12) | KY, KX | configureKernel (expand…invariant_idu.cpp:180-189) → lower_to_registers.hpp:175-178 |
 | `kernel_pad_cfg.pad_{right,left,bottom,top}_en` (bits 1..4) | pad > 0 per side | IDUPaddingOp semantics (the counts go in the variant) |
 | `kernel_pad_cfg.wt_plt_cfg` | 0 (NO_PLT, dense f16) | lower_to_registers.hpp:278-285 |
@@ -88,11 +91,11 @@ each 32-B ODU line (the golden's e1 is the rows=1 degenerate case).
 | `kernel_pad_cfg.wt_dense` (bit 16) | 1 | lower_to_registers.hpp:276 |
 | `kernel_pad_cfg.stride_y_en/stride_y` (bits 17..20) | set iff strideY != strideX | lower_to_registers.hpp:188-196 |
 | `kernel_pad_cfg.dynamic_bw_en` (bit 21) | 1 for CONV | lower_to_registers.hpp:385 (IDUWorkloadCfgOp CONV case) |
-| `kernel_pad_cfg.layer1_wt_sp_ins` (bit 23) | 1 when InputLayerCfg present (cm compression) | lower_to_registers.hpp:242 |
-| `kernel_pad_cfg.layer1_cmp_en` (bit 24) | inputChannelsCompression (C_in < 16) | lower_to_registers.hpp:243 |
+| `kernel_pad_cfg.layer1_wt_sp_ins` (bit 23) | 1 when InputLayerCfg present (cm compression, C_in == 4) | lower_to_registers.hpp:242 |
+| `kernel_pad_cfg.layer1_cmp_en` (bit 24) | inputChannelsCompression (C_in == 4 exactly) | lower_to_registers.hpp:243 |
 | `kernel_pad_cfg.rst_ctxt` (bit 30) | 1 | dpu_invariant_rewriter.cpp:185 |
 | `tensor_size0` | `x = W_in \| (H_in << 14)` | lower_to_registers.hpp:218-219 (IDUInActivationsOp) |
-| `tensor_size1.tensor_size_z` | 16 if `C_in < 16` (InputLayerCfg forces it), else C_in | lower_to_registers.hpp:244 |
+| `tensor_size1.tensor_size_z` | 16 if `C_in < 16` (the channel-EXPANDED view — compression or padding), else C_in | lower_to_registers.hpp:244 |
 | `tensor_start` | 0 for CONV (input reloc targets act_offset[0]) | dpu.cpp:56-66 |
 | `tensor_mode.wmode/amode` | 0 (FP16, `VpuInputTensorDType::FP16 = 0`) | lower_to_registers.hpp:215,275 |
 | `tensor_mode.stride` (bits 8..10) | `strideX - 1` | lower_to_registers.hpp:189-191 |
@@ -153,8 +156,10 @@ each 32-B ODU line (the golden's e1 is the rows=1 degenerate case).
 
 From `dialect/VPU/utils/nce_sparsity.cpp` and `const_utils.cpp`:
 
-- **KG data stride** (`weightPtrStep`) = `IC*KY*KX*eltSize` bytes
-  (nce_sparsity.cpp:120-140) = `C_in*KH*KW*2` for f16. Golden: 32 B ✓.
+- **KG data stride** (`weightPtrStep`) = `IC_stored*KY*KX*eltSize` bytes
+  (nce_sparsity.cpp:120-140) where IC_stored is the real C_in when
+  cm-compressed (C_in == 4; golden: 32 B), else the channel-expanded
+  align16(C_in) — = `C_in*KH*KW*2` for f16 multiples of 16.
 - **KG data layout**: KG `o` holds `W[o][i][ky][kx]` at element
   `p = C_in*(ky*KW + kx) + i` (the golden swizzle `p = 16*o + 4*(2y+x) + i`).
 - **KG table entry** (16 B): `{u32 data_offset (relative to wt_offset);
@@ -190,33 +195,88 @@ Proven on /dev/accel/accel0 by one-hot delta probes (the generator's input
 DMA is JIT, so the association map can be read out of the DPU outputs
 directly):
 
-- **C_in < 16 with cm compression (C_in = 4, pattern 0xF)**: the
-  activation is PACKED — `C_in` f16 per position, positions contiguous
-  (the golden's 32-B conv input; reproduced bit-exactly by the gen path
-  with the eltwise removed and a plain 1-D input DMA).
-- **C_in >= 16 (C_in = 16, no compression)**: the activation is the
-  classic z-line format — one 32-B line per (y,x) position, 16 z slots,
-  positions at 32-B stride (x-stride 32 B, row = W*32 B). The KG data is
-  likewise z-padded per kernel position: KG o = `[KY*KW][16 z]` f16
-  (stride `align16(C_in)*KY*KW*2` = the compiler's weightPtrStep with the
-  IC-padded weights tensor), z >= C_in zero. Validated bit-exactly for
-  16->16ch, 3x3, pad 1, 8x8 -> 8x8 (1024 outputs).
+- **C_in = 4 with cm compression (pattern 0xF)**: the activation is
+  PACKED — `C_in` f16 per position, positions contiguous (the golden's
+  32-B conv input; reproduced bit-exactly by the gen path with the
+  eltwise removed and a plain 1-D input DMA).
+- **Everything else up to C_in = 16 (the channel-expanded dense path)**:
+  the classic z-line format — one 32-B line per (y,x) position, 16 z
+  slots, positions at 32-B stride (x-stride 32 B, row = W*32 B), the
+  real channels first, z >= C_in zero. The KG data is likewise
+  z-padded per kernel position: KG o = `[KY*KW][16 z]` f16 (stride
+  `align16(C_in)*KY*KW*2`), z >= C_in zero. The packed user input is
+  expanded by the input DMA itself — a 2-D scatter (the golden dma[7]
+  "act swizzle" form: `width_src = H*W*C_in*2` packed, `width_dst =
+  C_in*2` payload, dst rows = H*W at 32-B stride) plus a per-line
+  zero-tail scatter (the golden dma[8] "pad scatter" form). Validated
+  bit-exactly for EVERY C_in in 1..=16 (8->16ch and 12->16ch 3x3 pad-1
+  8x8 as the primary gates, the rest of 1..15 swept) — `zeolite
+  exec-dpu-zgroup`, `ZEOLITE_DPU_GEN_SPEC=zgroup<N>` for the sweep.
+- **C_in >= 16 (C_in = 16 validated)**: the same dense z-line format
+  with no padding needed (the packed user input already IS the line
+  layout) — a plain 1-D input DMA (validated bit-exactly for 16->16ch,
+  3x3, pad 1, 8x8 -> 8x8, 1024 outputs).
 
-## Open item: cm compression for 4 < C_in < 16
+## The 4 < C_in < 16 activation format (RESOLVED 2026-11-27)
 
-The C_in = 8 case (pattern 0xFF) does NOT follow the packed layout: delta
-probes show the IDU fetching 8-B lines (NTK=4 z per fetch) with the
-z = 4..7 group of each position overlapping the next line's z = 0..3 —
-channels 4..7 of a position feed three MPE weight slots (the window
-position's own c=4..7 group plus BOTH groups of the neighboring window
-position). The association is a deterministic function of the byte offset
-(decoded for the probed bytes: byte 0 -> KG entry (pos,c)=(4,0); byte 8
--> entries (4,4),(5,0),(5,4); byte 64 -> IDU position (1,0)), but the
-general rule would need the NCE IDU's z-group stepper microarchitecture
-(not in any public source I could find). The second data point therefore
-uses C_in = 16 (the dense path); C_in in (4,16) needs either that rule or
-an NCU-style CMX trace. The generator's `DpuConvSpec` accepts any C_in,
-but hardware-validating 4 < C_in < 16 is future work.
+The old open item ("the cm-compression z-group interleaving for
+4 < C_in < 16 resisted derivation") is dissolved: **that format does not
+exist in the current compiler.** For f16 convs with dense const weights
+(this generator's family), the compiler compresses the input channels at
+exactly `C_in == VPU_COMPRESSED_INPUT_CHANNEL_NUM` (4) and nothing else
+below 16 — every other C_in < 16 is channel-EXPANDED to 16 and runs the
+dense z-line path above.
+
+The rule, in the compiler's own computation chain:
+
+- `IE::AlignedChannelsOpModel::getInputChannelAlignment`
+  (NPU37XX/dialect/IE/interfaces/aligned_channels_ops.cpp:57-58, the
+  model registered for NPU40XX by NPU40XX/interfaces_registry.cpp:38)
+  returns 4 only when `inputC == 4 && filterIsConstOp`; the `inputC < 4`
+  arms of the same function additionally require `!isFP16` (or the
+  FP16_COMPRESSED_CONV constraint, default off) — an f16 conv never
+  takes them. Alignment 4 routes the conv through
+  NCECompressConvolutionOp: packed activation, `cm_sp_pattern =
+  (1 << C_in) - 1`, layer1 bits (the golden's C_in = 4 case).
+- Every other C_in returns `getAlignment(f16) = 16`, so the
+  ExpandActivationChannels pass (IE/transforms/passes/
+  expand_activation_channels.cpp, `generalRewrite` -> `IE::paddingChannel`)
+  pads the input tensor to 16 channels; by bufferization time
+  `inputShape[C] == 16`, so bufferize_vpu_nce_ops_interface.cpp:485-490
+  computes no pattern and the conv emits dense descriptors.
+
+Method: **compiler-as-oracle.** The real driver compiler
+(`intel-driver-compiler-npu` .deb from the linux-npu-driver v1.39.1
+release — `libopenvino_intel_npu_compiler_loader.so`, compiler id
+fb82376a2ea = the npu_compiler checkout this derivation cites) was
+driven directly through the vcl C ABI (vclCompilerCreate with the LNL
+deviceID 0x643E -> NPU4000; vclExecutableCreate fed an OV-IR
+xml+bin in the driver's `modelIRData` format — the header is
+`{vcl_version_info_t = NPU_COMPILER_VERSION (8.5); u32 numElements = 2;
+u64 xmlSize; xml; u64 weightsSize; bin}`, from
+xml_deserializer.cpp:76-160). The blobs for C_in in
+{1,2,3,4,5,6,7,8,9,10,12,15,16} (3x3 pad-1 8x8 f16, 16 out) all carry
+the dense conv descriptors (z_config = 0x80000000, no layer1 bits,
+tensor_size_z = 16, workload_size_z = 16, weight_size = KY*KX*16,
+z-padded per-cluster activation regions — 1024 B = 4 rows x 8 pos x 32 B)
+except C_in = 4, which carries pattern 0xF + the layer1 bits. The
+decoded 8-channel conv invariant/variant are pinned as fixtures
+(`src/dpu_zgroup_oracle_c8_{invariant,variant}.bin`,
+`zgroup_oracle_c8_fixture` test).
+
+The old delta-probe mystery (C_in = 8, pattern 0xFF, the IDU's z-group
+stepper associating one 8-B fetch with three MPE weight slots) was an
+artifact: the generator FORCED `pattern = (1 << C_in) - 1` for all
+C_in < 16 (the pre-2026 reading of bufferize:485-490, which only ever
+fires when the input tensor still has C < 16 at bufferization — never
+the case for 4 < C_in < 16 f16). The hardware was fed a format the
+compiler never emits.
+
+Envelope: C_in is now unconstrained in 1..=16 (any count; 4 compresses,
+the rest expand), and multiples of 16 above that. C_in > 16
+non-multiples of 16 are rejected by the ONNX front-end (the z-line
+layout for C_in > 16 is a multi-line-per-position form this generator
+has not validated).
 
 ## What is NOT generalized
 
