@@ -297,16 +297,76 @@ shape, 1152/1152 outputs bit-exact); `zeolite blob` sha256 unchanged
 exec/exec-dpu/exec-dpu-gen/exec-shave PASS; 240 tests green; fmt
 clean.
 
-The supported-model envelope TODAY: exactly one Conv node, f16
-(FLOAT16) graph input/output, N=1 NCHW rank 4, dilations [1,1],
-C_in <= 4 or C_in a multiple of 16, output tile <= 16x16, kernel
-extents <= 15, pads <= 7, strides <= 8, constant weights (F16 or F32,
-single RNE f16 conversion) and optional constant per-channel bias
-(F16 or F32), any auto_pad mode (resolved to explicit pads), CMX plan
-within budget. Next increments: multi-conv graphs (chained DPU tasks
-through CMX buffers), output tiling (workload_split), the eltwise
-generalization for arbitrary NCHW input declaration, and the cm
-z-group rule for 4 < C_in < 16.
+The supported-model envelope TODAY: a LINEAR CHAIN of 1..=N Conv nodes
+(Identity pass-throughs allowed; conv j's output is conv j+1's only
+input), f16 (FLOAT16) graph input/output, N=1 NCHW rank 4, single graph
+input/output, dilations [1,1] per conv, per conv C_in <= 4 or a multiple
+of 16, INTERMEDIATE channels a multiple of 16 (the CMX chaining
+contract), per-conv output tile <= 16x16, kernel extents <= 15, pads
+<= 7, strides <= 8, constant weights (F16 or F32, single RNE f16
+conversion) and optional constant per-channel bias (F16 or F32) on every
+conv, any auto_pad mode (resolved to explicit pads), the chain CMX plan
+within budget. Next increments: output tiling (workload_split), the
+eltwise generalization for arbitrary NCHW input declaration and
+non-multiple-of-16 intermediates, and the cm z-group rule for
+4 < C_in < 16.
+
+## Stage 11 — multi-conv graph chaining (beyond the translation plan)
+
+**LANDED (2026-11-27).** The ONNX model compiler accepts a CHAIN of
+convolutions — every real CNN is a chain of convs, and until this stage
+the compiler emitted exactly one. `zeolite compile <model.onnx>` now
+lowers a linear Conv chain (plus Identity pass-throughs; branching,
+extra ops, dangling values rejected with named errors by the ir.rs chain
+walk) into ONE DPU work item carrying N chained variants, with
+INTERMEDIATES THAT NEVER TOUCH DDR: conv j's ODU output region in CMX IS
+conv j+1's activation (`DpuCmxPlan::for_chain`; the chaining is valid
+exactly when intermediate channels are a multiple of 16 — the ODU's
+z-padded line output is the dense IDU's z-line input — enforced at
+compile time with a precise rejection). The barrier dataflow generalizes
+the golden blob's own multi-task pattern (the only hardware-proven
+example): bootstrap DMAs produce b1 (input + every conv's weights),
+conv0's variant consumes it, conv j's variant waits conv j-1's post
+barrier, the last conv gates the result DMA, b(N+2) is the terminal;
+`task_configs`/`initial_barriers` counts are N+3 (indexed by virtual
+barrier id, vpu_nnrt_wlm.h:353-358). One DPU work item (not N) carries
+the variant chain via `next_sram_job` — the golden's own eltwise→conv
+mechanism — so variants execute in program order and no cross-engine
+deadlock is possible; full design + citations in
+docs/dpu-field-derivation.md "Multi-conv graph chaining".
+
+Also fixed en route: the ODU output REGION was allocated at the packed
+byte count (`out_bytes()`) while the ODU writes z-padded
+`[H][W][align16(C_out)]` lines — a C_out<16 conv with a >2x2 output
+would have written past the region into the KG table (latent; every
+hardware-validated shape stayed inside the 64-B region minimum, so no
+validated blob changes — the single-conv compile blobs and the
+`zeolite blob` sha256 are unchanged).
+
+Gates (all on /dev/accel/accel0): `compile conv_chain.onnx --exec` —
+the new 3-conv fixture [1,16,12,12] f16 -> Conv(16->32, 3x3, s1, p1,
+bias) -> Conv(32->16, 1x1, bias) -> Conv(16->8, 2x2, s2, bias) ->
+[1,8,6,6] — job status 0, 288/288 outputs bit-exact vs the chained CPU
+reference (bias on every conv); `compile golden_conv.onnx --exec` PASS
+(4/4) and `compile compile_gate.onnx --exec` PASS (1152/1152,
+single-conv no-regression); `zeolite blob` sha256 unchanged
+(795525b2f699354495325f8232216045608c064dcd60e1f0627be7401ec46c96);
+exec/exec-dpu/exec-dpu-gen/exec-shave/copy/copy2/copy3 PASS; 252 tests
+green (240 + 12 new: chain shape inference, chain walk rejections
+[branching/dangling/off-chain/cycle/identity arity/graph-io counts],
+barrier-graph well-formedness [producer/consumer counts vs masks, no
+dangling, masks in range] for N=1 and N=3, CMX plan non-overlap,
+intermediate-channel rejections); fmt clean.
+
+What tiling/eltwise integration needs from these structures: the chain
+plan is a `Vec<DpuCmxPlan>` keyed by conv index with the invariant list
+at a fixed CMX base — a tiled conv becomes multiple VARIANTS per conv
+(workload_split) sharing one invariant, slotting into the same variant
+chain and barrier plan (each tile variant posts its own barrier, the
+consumer waits all of them); an eltwise reorder task between convs is
+just another (invariant, variant) pair inserted into the chain whose
+act_offset/odu regions the bump allocator already places — it would
+unlock non-multiple-of-16 intermediates and NCHW-declared inputs.
 
 ## Stage 11-models — real ONNX models through the compiler
 

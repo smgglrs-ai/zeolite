@@ -10,51 +10,58 @@
 //!                                         its errors ARE the UX)
 //!     -> `lower`                          (THIS module: the supported-
 //!                                         family checker + ModelIr ->
-//!                                         DpuConvSpec lowering)
+//!                                         per-conv DpuConvSpec lowering
+//!                                         with chain shape inference)
 //!     -> `onnx::weights::build_nce_weight_table`
 //!                                        (OIYX -> NCE swizzle + KG
-//!                                         descriptors + bias word)
+//!                                         descriptors + bias word,
+//!                                         per conv)
 //!     -> `workload_dpu_gen::build_dpu_blob_gen_data`
-//!                                        (DPU invariant/variant
-//!                                         derivation + DMA/barrier
-//!                                         topology + ELF emission)
+//!                                        (the chain emitter: N DPU
+//!                                         invariant/variant pairs,
+//!                                         CMX-resident intermediates,
+//!                                         barrier dataflow + ELF
+//!                                         emission)
 //!     -> blob bytes
 //!
-//! The supported-family envelope (docs/dpu-field-derivation.md section
-//! (e) "What ONNX integration needs") — every constraint below carries
-//! the reason it exists, and a violation produces a rejection that says
+//! The supported-family envelope — every constraint below carries the
+//! reason it exists, and a violation produces a rejection that says
 //! exactly which constraint failed and what would be supported:
 //!
 //!   1. f16 CONV (graph input FLOAT16; weights FLOAT16 or FLOAT32 —
 //!      f32 weights take the single round-to-nearest-even f16
 //!      conversion at table build, the same contract as the codegen
 //!      agent's reference).
-//!   2. single conv node, N=1, NCHW rank 4.
+//!   2. a LINEAR CHAIN of 1..=N Conv nodes (conv j's output is conv
+//!      j+1's only input; Identity pass-throughs allowed anywhere),
+//!      N=1, NCHW rank 4, single graph input/output.
 //!   3. dilations [1,1] — the NCE IDU has no dilation.
-//!   4. C_in <= 4 (cm-compressed packed activations) or C_in a
-//!      multiple of 16 (dense z-line activations). 4 < C_in < 16 needs
-//!      the cm z-group interleave — open item, derivation doc.
-//!   5. output tile <= 16x16 (single CUBOID_16x16 workload — no tiling).
-//!   6. kernel extents <= 15 (4-bit register fields), pads <= 7
-//!      (3-bit IDU pad counts), strides <= 8 (3-bit field).
-//!   7. the CMX plan must fit the workspace budget.
+//!   4. per conv: C_in <= 4 (cm-compressed packed activations) or C_in
+//!      a multiple of 16 (dense z-line activations). 4 < C_in < 16
+//!      needs the cm z-group interleave — open item, derivation doc.
+//!      INTERMEDIATE channels (conv j's C_out for j < last) must
+//!      additionally be a multiple of 16: the chaining contract is
+//!      that conv j's ODU output (z-padded [H][W][align16(C_out)]
+//!      lines, CMX-resident) IS conv j+1's dense activation — no DDR
+//!      round-trip, no eltwise reorder.
+//!   5. per conv: output tile <= 16x16 (single CUBOID_16x16 workload —
+//!      no tiling).
+//!   6. per conv: kernel extents <= 15 (4-bit register fields),
+//!      pads <= 7 (3-bit IDU pad counts), strides <= 8 (3-bit field).
+//!   7. the CHAIN CMX plan (all activations + ODU regions + weight
+//!      tables, non-overlapping) must fit the workspace budget.
 //!
-//! The input is declared in the conv's NATIVE packed-NHWC layout via
+//! The graph input is declared in conv0's NATIVE packed-NHWC layout via
 //! METADATA STRIDES (derivation doc section (e) item 2 + "The
-//! activation layout"): the blob's input TensorRef carries the NCHW
-//! logical dims [1, C, H, W] with the packed strides
-//! [C*H*W, 1, W*C, C] (elements) — for C_in a multiple of 16 this is
-//! exactly the hardware-proven z-line format (one 32-B line per (y,x)
-//! position), for C_in < 16 the cm-compressed packed layout. The user
-//! supplies input data in that physical order; no eltwise reorder task
-//! is emitted (the codegen agent proved this declaration mode
-//! bit-exact on hardware without the eltwise).
+//! activation layout"); the graph output in the last conv's. Only the
+//! graph input (DDR, JIT-relocated) and the graph output (DDR, JIT)
+//! cross the CMX boundary — intermediates never touch DDR.
 
 use crate::onnx::infer;
-use crate::onnx::ir::{AutoPad, ConvSpec, ElemType, ModelIr, TensorData};
+use crate::onnx::ir::{ConvSpec, ElemType, ModelIr, TensorData};
 use crate::onnx::weights::{build_nce_weight_table, NceWeightTable};
 use crate::workload_dpu_gen::{
-    align_up, build_dpu_blob_gen_data, DpuBlobWeights, DpuCmxPlan, DpuConvSpec, DpuGenConfig,
+    align_up, build_dpu_blob_gen_data, DpuChainWeights, DpuConvSpec, DpuGenConfig, DpuKgPlacement,
     DpuTaskCfg,
 };
 
@@ -94,13 +101,6 @@ pub struct CompiledConv {
     pub spec: DpuConvSpec,
     pub weight_table: NceWeightTable,
     pub bias: Vec<f32>,
-    /// Logical NCHW dims of the graph input [1, C, H, W].
-    pub input_dims: [i64; 4],
-    /// Logical NCHW dims of the graph output [1, C_out, H_out, W_out].
-    pub output_dims: [i64; 4],
-    /// The graph's input/output tensor names (blob metadata).
-    pub input_name: String,
-    pub output_name: String,
 }
 
 impl CompiledConv {
@@ -162,25 +162,51 @@ impl CompiledConv {
     }
 }
 
+/// A whole lowered model: the conv chain, the graph I/O shapes/names.
+#[derive(Debug)]
+pub struct CompiledModel {
+    pub convs: Vec<CompiledConv>,
+    /// Logical NCHW dims of the graph input [1, C_in0, H, W].
+    pub input_dims: [i64; 4],
+    /// Logical NCHW dims of the graph output [1, C_out_last, H, W].
+    pub output_dims: [i64; 4],
+    /// The graph's input/output tensor names (blob metadata).
+    pub input_name: String,
+    pub output_name: String,
+}
+
+impl CompiledModel {
+    /// The chained CPU reference: conv0's packed-NHWC f16 input ->
+    /// conv N-1's packed-NHWC f16 output, each conv's f16 output bits
+    /// fed verbatim into the next — exactly what the hardware does
+    /// (every intermediate is a CMX-resident f16 ODU output; when the
+    /// intermediate channels are a multiple of 16, the z-line ODU
+    /// layout and the packed-NHWC input layout are the same memory).
+    pub fn chain_reference(&self, input_f16: &[u16]) -> Vec<u16> {
+        let mut cur = input_f16.to_vec();
+        for c in &self.convs {
+            cur = c.conv_reference(&cur);
+        }
+        cur
+    }
+
+    /// The per-conv codegen specs.
+    pub fn specs(&self) -> Vec<DpuConvSpec> {
+        self.convs.iter().map(|c| c.spec).collect()
+    }
+}
+
 /// The supported-family checker + lowering. Every rejection names the
-/// constraint, the offending value, and what would be accepted.
-pub fn lower(ir: &ModelIr) -> Result<CompiledConv, CompileError> {
+/// constraint, the offending value, and what would be accepted. Shape
+/// inference runs through the chain: conv j's inferred output dims are
+/// conv j+1's input dims.
+pub fn lower(ir: &ModelIr) -> Result<CompiledModel, CompileError> {
     if ir.convs.is_empty() {
         return err(format!(
-            "graph '{}' has no Conv node — this compiler covers exactly one Conv",
+            "graph '{}' has no Conv node — this compiler covers chains of Conv nodes",
             ir.graph_name
         ));
     }
-    if ir.convs.len() > 1 {
-        return err(format!(
-            "graph '{}' has {} Conv nodes — multi-conv graphs are not compiled yet \
-             (each conv would need its own DPU task chained through CMX buffers)",
-            ir.graph_name,
-            ir.convs.len()
-        ));
-    }
-    let conv = &ir.convs[0];
-
     if ir.inputs.len() != 1 {
         return err(format!(
             "graph must have exactly 1 input, got {} — the NCE workload is single-input",
@@ -194,18 +220,6 @@ pub fn lower(ir: &ModelIr) -> Result<CompiledConv, CompileError> {
         ));
     }
     let input = &ir.inputs[0];
-    if input.name != conv.input {
-        return err(format!(
-            "conv input '{}' is not the graph input '{}' — ops before the Conv are not compiled",
-            conv.input, input.name
-        ));
-    }
-    if ir.outputs[0].name != conv.output {
-        return err(format!(
-            "conv output '{}' is not the graph output '{}' — ops after the Conv are not compiled",
-            conv.output, ir.outputs[0].name
-        ));
-    }
     if input.dims.len() != 4 {
         return err(format!(
             "input '{}' must be NCHW rank 4, got rank {}",
@@ -233,214 +247,257 @@ pub fn lower(ir: &ModelIr) -> Result<CompiledConv, CompileError> {
             ir.outputs[0].name, ir.outputs[0].elem
         ));
     }
-    if conv.dilations != [1, 1] {
-        return err(format!(
-            "dilations {:?} not supported — the NCE IDU has no dilation; use [1, 1]",
-            conv.dilations
-        ));
-    }
-    // auto_pad resolves to explicit per-side pads (infer::effective_pads)
-    // — SAME_UPPER/SAME_LOWER are fine, the IDU takes pad counts.
-    let pads = infer::effective_pads(
-        [input.dims[2], input.dims[3]],
-        conv.kernel,
-        conv.strides,
-        conv.dilations,
-        conv.auto_pad,
-        conv.pads,
-    )
-    .map_err(|e| CompileError(format!("conv '{}': {}", node_name(conv), e.0)))?;
-    for (axis, side) in [("h", 0usize), ("w", 1usize)] {
-        for (end, v) in [("begin", pads[side][0]), ("end", pads[side][1])] {
-            if v > MAX_PAD {
+
+    // --- the chain loop: shape inference + per-conv family checks ----
+    let mut dims = input.dims.clone();
+    let mut convs = Vec::with_capacity(ir.convs.len());
+    for (j, conv) in ir.convs.iter().enumerate() {
+        let name = node_name(conv);
+        if conv.dilations != [1, 1] {
+            return err(format!(
+                "conv '{name}': dilations {:?} not supported — the NCE IDU has no \
+                 dilation; use [1, 1]",
+                conv.dilations
+            ));
+        }
+        for (axis, k) in [("kernel_h", conv.kernel[0]), ("kernel_w", conv.kernel[1])] {
+            if k < 1 || k > MAX_KERNEL {
                 return err(format!(
-                    "{} pad {} exceeds the {}-bit IDU pad_count field (max {}) — reduce the \
-                     padding or the kernel",
-                    axis, v, 3, MAX_PAD
+                    "conv '{name}': {axis} {k} outside the supported range 1..={MAX_KERNEL} \
+                     (4-bit register field)"
                 ));
             }
         }
-    }
-    for (axis, k) in [("kernel_h", conv.kernel[0]), ("kernel_w", conv.kernel[1])] {
-        if k < 1 || k > MAX_KERNEL {
+        for (axis, s) in [("stride_h", conv.strides[0]), ("stride_w", conv.strides[1])] {
+            if s < 1 || s > MAX_STRIDE {
+                return err(format!(
+                    "conv '{name}': {axis} {s} outside the supported range 1..={MAX_STRIDE} \
+                     (3-bit register field)"
+                ));
+            }
+        }
+        // auto_pad resolves to explicit per-side pads (infer::effective_pads)
+        // — SAME_UPPER/SAME_LOWER are fine, the IDU takes pad counts.
+        let pads = infer::effective_pads(
+            [dims[2], dims[3]],
+            conv.kernel,
+            conv.strides,
+            conv.dilations,
+            conv.auto_pad,
+            conv.pads,
+        )
+        .map_err(|e| CompileError(format!("conv '{name}': {}", e.0)))?;
+        for (axis, side) in [("h", 0usize), ("w", 1usize)] {
+            for (end, v) in [("begin", pads[side][0]), ("end", pads[side][1])] {
+                if v > MAX_PAD {
+                    return err(format!(
+                        "conv '{name}': {} pad {} exceeds the {}-bit IDU pad_count field \
+                         (max {}) — reduce the padding or the kernel",
+                        axis, v, 3, MAX_PAD
+                    ));
+                }
+            }
+        }
+        let c_in = conv.in_channels;
+        if c_in < 1 {
             return err(format!(
-                "{axis} {k} outside the supported range 1..={MAX_KERNEL} (4-bit register field)"
+                "conv '{name}': in_channels {c_in} must be >= 1",
+                name = name
             ));
         }
-    }
-    for (axis, s) in [("stride_h", conv.strides[0]), ("stride_w", conv.strides[1])] {
-        if s < 1 || s > MAX_STRIDE {
+        if c_in > 4 && c_in % 16 != 0 {
             return err(format!(
-                "{axis} {s} outside the supported range 1..={MAX_STRIDE} (3-bit register field)"
+                "conv '{name}': C_in = {c_in} — input channels 5..15 (non-multiple-of-16) \
+                 need the cm-compressed z-group interleave, an open item \
+                 (docs/dpu-field-derivation.md, 'Open item: cm compression for 4 < C_in < 16'); \
+                 supported today: C_in <= 4 (packed) or C_in a multiple of 16 (z-line)"
             ));
         }
-    }
-    let c_in = conv.in_channels;
-    if c_in < 1 {
-        return err(format!(
-            "conv '{}': in_channels {c_in} must be >= 1",
-            node_name(conv)
-        ));
-    }
-    if c_in > 4 && c_in % 16 != 0 {
-        return err(format!(
-            "conv '{}': C_in = {c_in} — input channels 5..15 (non-multiple-of-16) need the \
-             cm-compressed z-group interleave, an open item \
-             (docs/dpu-field-derivation.md, 'Open item: cm compression for 4 < C_in < 16'); \
-             supported today: C_in <= 4 (packed) or C_in a multiple of 16 (z-line)",
-            node_name(conv)
-        ));
-    }
-    // Output shape via the front-end's inference (also validates the
-    // kernel fits the padded input).
-    let out_shape = infer::conv_output_shape(conv, &input.dims)
-        .map_err(|e| CompileError(format!("conv '{}': {}", node_name(conv), e.0)))?;
-    let (out_h, out_w) = (out_shape[2] as usize, out_shape[3] as usize);
-    if out_h > MAX_OUT_TILE || out_w > MAX_OUT_TILE {
-        return err(format!(
-            "output tile {out_h}x{out_w} exceeds the single-workload limit {MAX_OUT_TILE}x{MAX_OUT_TILE} \
-             (CONV workloads are forced CUBOID_16x16; output tiling is not compiled yet — \
-             shrink the input or raise the stride)"
-        ));
-    }
-    if out_h < 1 || out_w < 1 {
-        return err(format!(
-            "conv '{}': empty output {out_h}x{out_w}",
-            node_name(conv)
-        ));
+        // The chaining contract on intermediates (see the module doc,
+        // constraint 4): conv j's ODU z-line output is conv j+1's dense
+        // activation only when the channel count is a multiple of 16.
+        if j + 1 < ir.convs.len() && conv.out_channels % 16 != 0 {
+            return err(format!(
+                "conv '{name}': intermediate output '{}' has C_out = {} — chained \
+                 intermediates must be a multiple of 16: the conv's ODU writes \
+                 z-padded [H][W][align16(C_out)] lines into CMX and the next conv's \
+                 dense IDU reads them directly as its activation (no DDR round-trip); \
+                 a non-multiple-of-16 intermediate would need a packed cm-compressed \
+                 layout (an eltwise reorder task, not compiled yet)",
+                conv.output, conv.out_channels
+            ));
+        }
+        // Output shape via the front-end's inference (also validates the
+        // kernel fits the padded input and the channels match `dims`).
+        let out_shape = infer::conv_output_shape(conv, &dims)
+            .map_err(|e| CompileError(format!("conv '{name}': {}", e.0)))?;
+        let (out_h, out_w) = (out_shape[2] as usize, out_shape[3] as usize);
+        if out_h > MAX_OUT_TILE || out_w > MAX_OUT_TILE {
+            return err(format!(
+                "conv '{name}': output tile {out_h}x{out_w} exceeds the single-workload \
+                 limit {MAX_OUT_TILE}x{MAX_OUT_TILE} (CONV workloads are forced \
+                 CUBOID_16x16; output tiling is not compiled yet — shrink the input \
+                 or raise the stride)"
+            ));
+        }
+        if out_h < 1 || out_w < 1 {
+            return err(format!("conv '{name}': empty output {out_h}x{out_w}"));
+        }
+
+        let spec = DpuConvSpec {
+            c_in: c_in as usize,
+            c_out: conv.out_channels as usize,
+            kernel_h: conv.kernel[0] as usize,
+            kernel_w: conv.kernel[1] as usize,
+            stride_y: conv.strides[0] as usize,
+            stride_x: conv.strides[1] as usize,
+            pad_top: pads[0][0] as usize,
+            pad_bottom: pads[0][1] as usize,
+            pad_left: pads[1][0] as usize,
+            pad_right: pads[1][1] as usize,
+            in_h: dims[2] as usize,
+            in_w: dims[3] as usize,
+        };
+
+        // Weights + bias through the front-end's table builder (never
+        // re-implemented): f32 weights take the single RNE f16 conversion.
+        let w = ir.tensor(&conv.weights).ok_or_else(|| {
+            CompileError(format!(
+                "conv '{name}': weight initializer '{}' not found",
+                conv.weights
+            ))
+        })?;
+        let bias_data = conv
+            .bias
+            .as_ref()
+            .and_then(|nm| ir.tensor(nm).map(|t| &t.data));
+        let weight_table = build_nce_weight_table(&w.data, conv, bias_data)
+            .map_err(|e| CompileError(format!("conv '{name}': {}", e.0)))?;
+        let bias: Vec<f32> = match bias_data {
+            None => Vec::new(),
+            Some(b) => (0..conv.out_channels as usize)
+                .map(|k| b.elem_f32(k))
+                .collect(),
+        };
+
+        convs.push(CompiledConv {
+            spec,
+            weight_table,
+            bias,
+        });
+        dims = out_shape;
     }
 
-    // The graph output's declared shape must agree with the inferred one.
+    // The graph output's declared shape must agree with the chain's
+    // inferred final shape.
     let declared = &ir.outputs[0].dims;
     if declared.len() != 4
         || declared[0] != 1
-        || declared[1] != conv.out_channels
-        || declared[2] != out_shape[2]
-        || declared[3] != out_shape[3]
+        || declared[1] != ir.convs.last().unwrap().out_channels
+        || declared[2] != dims[2]
+        || declared[3] != dims[3]
     {
         return err(format!(
-            "graph output '{}' declares {:?}, the Conv computes {:?} — fix the model's \
-             output ValueInfo",
-            ir.outputs[0].name, declared, out_shape
+            "graph output '{}' declares {:?}, the conv chain computes {:?} — fix the \
+             model's output ValueInfo",
+            ir.outputs[0].name, declared, dims
         ));
     }
 
-    let spec = DpuConvSpec {
-        c_in: c_in as usize,
-        c_out: conv.out_channels as usize,
-        kernel_h: conv.kernel[0] as usize,
-        kernel_w: conv.kernel[1] as usize,
-        stride_y: conv.strides[0] as usize,
-        stride_x: conv.strides[1] as usize,
-        pad_top: pads[0][0] as usize,
-        pad_bottom: pads[0][1] as usize,
-        pad_left: pads[1][0] as usize,
-        pad_right: pads[1][1] as usize,
-        in_h: input.dims[2] as usize,
-        in_w: input.dims[3] as usize,
-    };
-
-    // CMX budget: the fresh plan must fit the workspace.
-    let kg_slot = align_up((c_in * conv.kernel[0] * conv.kernel[1] * 2) as usize, 32);
-    let n_kg = crate::workload_dpu_gen::align_up(spec.c_out.max(1), 16);
-    let plan_end = 0x18600u64
-        + align_up(spec.act_region_bytes().max(64), 64) as u64
-        + align_up(spec.out_bytes().max(64), 64) as u64
-        + align_up(n_kg * 16, 64) as u64
-        + align_up(n_kg * kg_slot, 64) as u64;
+    // CMX budget: the whole chain's plan (activations + ODU regions +
+    // weight tables, non-overlapping) must fit the workspace.
+    let kg_sizes: Vec<usize> = convs
+        .iter()
+        .map(|c| c.weight_table.kg_table.len() / 16 * c.weight_table.kg_slot_bytes)
+        .collect();
+    let (_, plan_end) =
+        crate::workload_dpu_gen::DpuCmxPlan::for_chain(&lower_specs(&convs), &kg_sizes, 0, 0);
     if plan_end > CMX_BUDGET {
         return err(format!(
-            "the conv needs {plan_end:#x} bytes of CMX workspace (budget {CMX_BUDGET:#x}) — \
-             the activation + output + weight table do not fit a single CMX residency; \
-             shrink the input or the channel counts"
+            "the {}-conv chain needs {plan_end:#x} bytes of CMX workspace (budget \
+             {CMX_BUDGET:#x}) — the activations + outputs + weight tables do not fit a \
+             single CMX residency; shrink the input or the channel counts",
+            convs.len()
         ));
     }
 
-    // Weights + bias through the front-end's table builder (never
-    // re-implemented): f32 weights take the single RNE f16 conversion.
-    let w = ir.tensor(&conv.weights).ok_or_else(|| {
-        CompileError(format!(
-            "conv '{}': weight initializer '{}' not found",
-            node_name(conv),
-            conv.weights
-        ))
-    })?;
-    let bias_data = conv
-        .bias
-        .as_ref()
-        .and_then(|name| ir.tensor(name).map(|t| &t.data));
-    let weight_table = build_nce_weight_table(&w.data, conv, bias_data)
-        .map_err(|e| CompileError(format!("conv '{}': {}", node_name(conv), e.0)))?;
-    let bias: Vec<f32> = match bias_data {
-        None => Vec::new(),
-        Some(b) => (0..conv.out_channels as usize)
-            .map(|k| b.elem_f32(k))
-            .collect(),
-    };
-
-    Ok(CompiledConv {
-        spec,
-        weight_table,
-        bias,
+    Ok(CompiledModel {
+        convs,
         input_dims: [input.dims[0], input.dims[1], input.dims[2], input.dims[3]],
-        output_dims: out_shape.try_into().unwrap(),
+        output_dims: dims.try_into().unwrap(),
         input_name: input.name.clone(),
         output_name: ir.outputs[0].name.clone(),
     })
+}
+
+fn lower_specs(convs: &[CompiledConv]) -> Vec<DpuConvSpec> {
+    convs.iter().map(|c| c.spec).collect()
 }
 
 fn node_name(conv: &ConvSpec) -> &str {
     &conv.output
 }
 
-/// Assembles the constant section `[act zero pad | KG data | KG table]`
-/// and emits the blob through the codegen agent's parameterized emitter.
-/// The input/output TensorRefs inside the emitter carry the NCHW logical
-/// dims from the ONNX with the packed native strides (see the module
-/// doc — derivation doc section (e) item 2).
-pub fn emit_blob(compiled: &CompiledConv) -> Vec<u8> {
-    let s = &compiled.spec;
-    let t = &compiled.weight_table;
-    let pad_bytes = s.act_region_bytes() - s.act_bytes();
-    let kg_data_off = align_up(pad_bytes, 64);
-    let kg_table_off = align_up(kg_data_off + t.swizzled_data.len(), 64);
-    let total = align_up(kg_table_off + t.kg_table.len(), 64);
-    let mut constant = vec![0u8; total];
-    constant[kg_data_off..kg_data_off + t.swizzled_data.len()].copy_from_slice(&t.swizzled_data);
-    constant[kg_table_off..kg_table_off + t.kg_table.len()].copy_from_slice(&t.kg_table);
-
-    build_dpu_blob_gen_data(
-        s,
-        &DpuGenConfig {
-            input_name: &compiled.input_name,
-            output_name: &compiled.output_name,
-        },
-        &DpuBlobWeights {
-            constant_bytes: constant,
+/// Assembles the constant section `[conv0 act zero pad | conv0 KG data |
+/// conv0 KG table | conv1 KG data | conv1 KG table | ...]` and emits the
+/// blob through the chain emitter. The input/output TensorRefs carry the
+/// NCHW logical dims from the ONNX with the packed native strides
+/// (conv0's input, the last conv's output — see the module doc).
+pub fn emit_blob(model: &CompiledModel) -> Vec<u8> {
+    let s0 = &model.convs[0].spec;
+    let pad_bytes = s0.act_region_bytes() - s0.act_bytes();
+    let mut cursor = align_up(pad_bytes, 64);
+    let mut placements = Vec::with_capacity(model.convs.len());
+    for c in &model.convs {
+        let t = &c.weight_table;
+        let kg_data_off = cursor;
+        cursor = align_up(cursor + t.swizzled_data.len(), 64);
+        let kg_table_off = cursor;
+        cursor = align_up(cursor + t.kg_table.len(), 64);
+        placements.push(DpuKgPlacement {
             kg_data_off,
             kg_table_off,
-            pad_bytes,
             kg_slot_bytes: t.kg_slot_bytes,
             kg_entry_count: t.kg_table.len() / 16,
+        });
+    }
+    let mut constant = vec![0u8; cursor];
+    for (c, p) in model.convs.iter().zip(&placements) {
+        let t = &c.weight_table;
+        constant[p.kg_data_off..p.kg_data_off + t.swizzled_data.len()]
+            .copy_from_slice(&t.swizzled_data);
+        constant[p.kg_table_off..p.kg_table_off + t.kg_table.len()].copy_from_slice(&t.kg_table);
+    }
+
+    build_dpu_blob_gen_data(
+        &model.specs(),
+        &DpuGenConfig {
+            input_name: &model.input_name,
+            output_name: &model.output_name,
+        },
+        &DpuChainWeights {
+            constant_bytes: constant,
+            pad_bytes,
+            convs: placements,
         },
     )
 }
 
 /// ONNX bytes -> blob bytes. The front-end's parse errors surface
 /// verbatim (they are the UX).
-pub fn compile_model(bytes: &[u8]) -> Result<(CompiledConv, Vec<u8>), CompileError> {
+pub fn compile_model(bytes: &[u8]) -> Result<(CompiledModel, Vec<u8>), CompileError> {
     let ir = crate::onnx::parse_onnx_model(bytes).map_err(|e| CompileError(format!("{e}")))?;
-    let compiled = lower(&ir)?;
-    let blob = emit_blob(&compiled);
-    Ok((compiled, blob))
+    let model = lower(&ir)?;
+    let blob = emit_blob(&model);
+    Ok((model, blob))
 }
 
 /// The golden reproduction helper used by the tests: the lowered conv's
 /// invariant/variant under the golden blob's own CMX placement and
 /// dataflow ids must be byte-identical to the golden blob's conv task
 /// pair — the full-stack ONNX -> DPU-register reproduction.
-pub fn golden_placement_task_pair(compiled: &CompiledConv) -> (Vec<u8>, Vec<u8>) {
-    let plan = DpuCmxPlan::golden();
+pub fn golden_placement_task_pair(model: &CompiledModel) -> (Vec<u8>, Vec<u8>) {
+    let plan = crate::workload_dpu_gen::DpuCmxPlan::golden();
     let task = DpuTaskCfg {
         inv_idx: 1, // the conv is invariant[1] (the eltwise is [0])
         workload_id: 1,
@@ -449,8 +506,9 @@ pub fn golden_placement_task_pair(compiled: &CompiledConv) -> (Vec<u8>, Vec<u8>)
         deprecated_pad: 0x401,
         next_variant_addr: None,
     };
-    let inv = crate::workload_dpu_gen::gen_conv_invariant(&compiled.spec, &plan, &task);
-    let var = crate::workload_dpu_gen::gen_conv_variant(&compiled.spec, &plan, &task);
+    let spec = &model.convs[0].spec;
+    let inv = crate::workload_dpu_gen::gen_conv_invariant(spec, &plan, &task);
+    let var = crate::workload_dpu_gen::gen_conv_variant(spec, &plan, &task);
     let inv_bytes =
         unsafe { std::slice::from_raw_parts(&inv as *const _ as *const u8, 352) }.to_vec();
     let var_bytes =
@@ -466,12 +524,14 @@ mod tests {
     const GOLDEN_CONV: &[u8] = include_bytes!("testdata/golden_conv.onnx");
     const SINGLE_CONV: &[u8] = include_bytes!("testdata/single_conv.onnx");
     const COMPILE_GATE: &[u8] = include_bytes!("testdata/compile_gate.onnx");
+    /// The 3-conv chain fixture (see scripts/gen-onnx-fixtures.py).
+    const CONV_CHAIN: &[u8] = include_bytes!("testdata/conv_chain.onnx");
     /// The golden blob's DPU task sections (the same fixtures
     /// workload_dpu/workload_dpu_gen pin against).
     const GOLDEN_INV: &[u8; 704] = include_bytes!("../dpu_golden_invariant.bin");
     const GOLDEN_VAR: &[u8; 448] = include_bytes!("../dpu_golden_variant.bin");
 
-    fn lower_bytes(bytes: &[u8]) -> Result<CompiledConv, CompileError> {
+    fn lower_bytes(bytes: &[u8]) -> Result<CompiledModel, CompileError> {
         lower(&crate::onnx::parse_onnx_model(bytes).unwrap())
     }
 
@@ -480,12 +540,13 @@ mod tests {
     // task pair, byte-exact.
     #[test]
     fn golden_conv_reproduces_golden_task_pair() {
-        let compiled = lower_bytes(GOLDEN_CONV).unwrap();
+        let model = lower_bytes(GOLDEN_CONV).unwrap();
+        let compiled = &model.convs[0];
         assert_eq!(compiled.spec.c_in, 4);
         assert_eq!(compiled.spec.c_out, 4);
         assert_eq!((compiled.spec.in_h, compiled.spec.in_w), (2, 2));
         assert!(compiled.bias.is_empty());
-        let (inv, var) = golden_placement_task_pair(&compiled);
+        let (inv, var) = golden_placement_task_pair(&model);
         assert_eq!(inv.as_slice(), &GOLDEN_INV[352..704], "conv invariant");
         assert_eq!(var.as_slice(), &GOLDEN_VAR[224..448], "conv variant");
     }
@@ -496,8 +557,9 @@ mod tests {
     // generator-default weights must give the same invariant/variant).
     #[test]
     fn golden_conv_blob_matches_gen_emitter() {
-        let compiled = lower_bytes(GOLDEN_CONV).unwrap();
-        let blob = emit_blob(&compiled);
+        let model = lower_bytes(GOLDEN_CONV).unwrap();
+        let compiled = &model.convs[0];
+        let blob = emit_blob(&model);
         let gen_blob = crate::workload_dpu_gen::build_dpu_blob_gen(
             &compiled.spec,
             &DpuGenConfig {
@@ -548,7 +610,8 @@ mod tests {
     // the output-gather stride follows align16(32)*2 = 64 B lines.
     #[test]
     fn compile_gate_model() {
-        let compiled = lower_bytes(COMPILE_GATE).unwrap();
+        let model = lower_bytes(COMPILE_GATE).unwrap();
+        let compiled = &model.convs[0];
         let s = &compiled.spec;
         assert_eq!((s.c_in, s.c_out), (16, 32));
         assert_eq!((s.kernel_h, s.kernel_w), (2, 2));
@@ -559,8 +622,8 @@ mod tests {
         );
         assert_eq!((s.in_h, s.in_w), (12, 12));
         assert_eq!((s.out_h(), s.out_w()), (6, 6));
-        assert_eq!(compiled.input_dims, [1, 16, 12, 12]);
-        assert_eq!(compiled.output_dims, [1, 32, 6, 6]);
+        assert_eq!(model.input_dims, [1, 16, 12, 12]);
+        assert_eq!(model.output_dims, [1, 32, 6, 6]);
         assert_eq!(compiled.bias.len(), 32);
         // KG table: 32 entries (C_out=32, already 16-aligned), each with
         // the bias word = the model's f32 bias.
@@ -575,10 +638,13 @@ mod tests {
         // KG slots: 16*2*2 f16 = 128 B, 32-B aligned already.
         assert_eq!(t.kg_slot_bytes, 128);
 
-        let blob = emit_blob(&compiled);
+        let blob = emit_blob(&model);
         let elf = crate::elf::ElfFile::parse(&blob).unwrap();
         assert_eq!(elf.find("task.dpu.invariant.0.0").unwrap().data.len(), 352);
         assert_eq!(elf.find("task.dpu.variant.0.0").unwrap().data.len(), 224);
+        // The single-conv blob's barrier graph degenerates cleanly from
+        // the chain topology (4 barriers, well-formed).
+        assert!(barrier_graph_well_formed(&elf, 1));
         // e0 gathers 64 B (32 f16) per output position at 64-B stride
         // (DmaDescriptor40xx: stride_src_1 at byte 104).
         let e01 = elf.find("task.dma.0.1").unwrap();
@@ -595,9 +661,9 @@ mod tests {
                 )
             })
             .collect();
-        let out = compiled.conv_reference(&input);
+        let out = model.chain_reference(&input);
         assert_eq!(out.len(), 6 * 6 * 32);
-        let again = compiled.conv_reference(&input);
+        let again = model.chain_reference(&input);
         assert_eq!(out, again);
         // Spot-check one output by hand: out(0,0,o) sums the 2x2 window
         // at input (0..2, 0..2) over 16 channels + bias[o].
@@ -620,6 +686,200 @@ mod tests {
                 "out(0,0,{o})"
             );
         }
+    }
+
+    // THE chain fixture: 16->32 (3x3, s1, p1, bias) -> 32->16 (1x1,
+    // bias) -> 16->8 (2x2, s2, bias), [1,16,12,12] f16 in, [1,8,6,6]
+    // out. Shape inference flows through the chain; every conv carries
+    // bias; the blob's topology is the N=3 chain (3 invariants/variants,
+    // 6 barriers, 11 DDR DMAs, one DPU work item with chained
+    // variants).
+    #[test]
+    fn conv_chain_model() {
+        let model = lower_bytes(CONV_CHAIN).unwrap();
+        assert_eq!(model.convs.len(), 3);
+        let specs = model.specs();
+        // conv0: 16->32, 3x3, s1, p1, 12x12 -> 12x12.
+        let s0 = &specs[0];
+        assert_eq!((s0.c_in, s0.c_out), (16, 32));
+        assert_eq!((s0.kernel_h, s0.kernel_w), (3, 3));
+        assert_eq!((s0.stride_y, s0.stride_x), (1, 1));
+        assert_eq!(
+            (s0.pad_top, s0.pad_left, s0.pad_bottom, s0.pad_right),
+            (1, 1, 1, 1)
+        );
+        assert_eq!((s0.in_h, s0.in_w), (12, 12));
+        assert_eq!((s0.out_h(), s0.out_w()), (12, 12));
+        // conv1: 32->16, 1x1, 12x12 -> 12x12 (input dims = conv0 out).
+        let s1 = &specs[1];
+        assert_eq!((s1.c_in, s1.c_out), (32, 16));
+        assert_eq!((s1.kernel_h, s1.kernel_w), (1, 1));
+        assert_eq!((s1.in_h, s1.in_w), (12, 12));
+        // conv2: 16->8, 2x2, s2, 12x12 -> 6x6.
+        let s2 = &specs[2];
+        assert_eq!((s2.c_in, s2.c_out), (16, 8));
+        assert_eq!((s2.stride_y, s2.stride_x), (2, 2));
+        assert_eq!((s2.in_h, s2.in_w), (12, 12));
+        assert_eq!((s2.out_h(), s2.out_w()), (6, 6));
+        assert_eq!(model.input_dims, [1, 16, 12, 12]);
+        assert_eq!(model.output_dims, [1, 8, 6, 6]);
+        // Bias on every conv.
+        assert_eq!(model.convs[0].bias.len(), 32);
+        assert_eq!(model.convs[1].bias.len(), 16);
+        assert_eq!(model.convs[2].bias.len(), 8);
+
+        // The chained reference: each conv's f16 output feeds the next.
+        let input: Vec<u16> = (0..12 * 12 * 16)
+            .map(|k| {
+                crate::workload_dpu::f32_to_f16_bits_generic_pub(
+                    ((k as i32 * 11 + 5) % 9) as f32 - 4.0,
+                )
+            })
+            .collect();
+        let out = model.chain_reference(&input);
+        assert_eq!(out.len(), 6 * 6 * 8);
+        // The chain equals folding the per-conv references.
+        let folded = model.convs[2]
+            .conv_reference(&model.convs[1].conv_reference(&model.convs[0].conv_reference(&input)));
+        assert_eq!(out, folded);
+
+        // Blob topology: N=3 sections and barrier table.
+        let blob = emit_blob(&model);
+        let elf = crate::elf::ElfFile::parse(&blob).unwrap();
+        assert_eq!(
+            elf.find("task.dpu.invariant.0.0").unwrap().data.len(),
+            3 * 352
+        );
+        assert_eq!(
+            elf.find("task.dpu.variant.0.0").unwrap().data.len(),
+            3 * 224
+        );
+        assert_eq!(elf.find("task.dma.0.0").unwrap().data.len(), 11 * 224);
+        assert_eq!(elf.find("task.dma.0.1").unwrap().data.len(), 1 * 224);
+        assert_eq!(
+            elf.find("program.managedBarrier").unwrap().data.len(),
+            6 * 24
+        );
+        assert_eq!(elf.find("program.workItem").unwrap().data.len(), 3 * 64);
+        assert_eq!(elf.find("program.bootstrap").unwrap().data.len(), 6 * 4);
+
+        // The barrier graph is well-formed (see the helper below).
+        assert!(barrier_graph_well_formed(&elf, 3));
+
+        // The CMX plan: per-conv regions non-overlapping; conv1/conv2
+        // activations ARE the previous ODU outputs (no separate region).
+        let kg_sizes: Vec<usize> = model
+            .convs
+            .iter()
+            .map(|c| c.weight_table.kg_table.len() / 16 * c.weight_table.kg_slot_bytes)
+            .collect();
+        let (plans, end) = crate::workload_dpu_gen::DpuCmxPlan::for_chain(&specs, &kg_sizes, 3, 3);
+        assert!(end <= CMX_BUDGET);
+        assert_eq!(plans[1].act_addr, plans[0].odu_out_addr);
+        assert_eq!(plans[2].act_addr, plans[1].odu_out_addr);
+        let mut regions: Vec<(u64, u64)> = Vec::new();
+        regions.push((
+            plans[0].act_addr,
+            plans[0].act_addr + plans[0].act_region_bytes as u64,
+        ));
+        for (p, s) in plans.iter().zip(&specs) {
+            regions.push((p.odu_out_addr, p.odu_out_addr + s.odu_region_bytes() as u64));
+            regions.push((
+                p.kg_table_addr,
+                p.kg_table_addr + (s.kg_count() * 16) as u64,
+            ));
+        }
+        for (j, p) in plans.iter().enumerate() {
+            let kg_end = p.wt_base + 0x240 + align_up(kg_sizes[j], 64) as u64;
+            // The KG data region (at wt_base+0x240) is what must not
+            // overlap the OTHER regions.
+            regions.push((p.wt_base + 0x240, kg_end));
+        }
+        regions.sort();
+        for w in regions.windows(2) {
+            assert!(
+                w[0].1 <= w[1].0,
+                "CMX regions overlap: {w:?} (all: {regions:?})"
+            );
+        }
+    }
+
+    /// Decodes the emitted blob's barrier graph and checks the
+    /// well-formedness invariants: every producer/consumer count in the
+    /// managedBarrier table matches the number of tasks whose masks
+    /// produce/consume that virtual barrier; every consumed barrier is
+    /// produced by some task; only the final barrier has zero
+    /// consumers; no mask references a barrier outside the table.
+    fn barrier_graph_well_formed(elf: &crate::elf::ElfFile, n_convs: usize) -> bool {
+        let mb = elf.find("program.managedBarrier").unwrap();
+        let n_barriers = mb.data.len() / 24;
+        let d00 = elf.find("task.dma.0.0").unwrap();
+        let d01 = elf.find("task.dma.0.1").unwrap();
+        let var = elf.find("task.dpu.variant.0.0").unwrap();
+        // (prod_mask, cons_mask) per task, from the descriptor barrier
+        // words (offset 64) and the variant cbarrier/pbarrier (offsets
+        // 24/28 in VpuDPUVariantRegisters — pinned by workload_dpu's
+        // field-offset sentinels).
+        let mut tasks: Vec<(u64, u64, &str)> = Vec::new();
+        for k in 0..d00.data.len() / 224 {
+            let b = &d00.data[k * 224..k * 224 + 224];
+            tasks.push((
+                u64::from_le_bytes(b[64..72].try_into().unwrap()),
+                u64::from_le_bytes(b[72..80].try_into().unwrap()),
+                "dma00",
+            ));
+        }
+        for k in 0..d01.data.len() / 224 {
+            let b = &d01.data[k * 224..k * 224 + 224];
+            tasks.push((
+                u64::from_le_bytes(b[64..72].try_into().unwrap()),
+                u64::from_le_bytes(b[72..80].try_into().unwrap()),
+                "dma01",
+            ));
+        }
+        for k in 0..n_convs {
+            let b = &var.data[k * 224..k * 224 + 224];
+            tasks.push((
+                u64::from_le_bytes(b[48..56].try_into().unwrap()),
+                u64::from_le_bytes(b[32..40].try_into().unwrap()),
+                "variant",
+            ));
+        }
+        let mut ok = true;
+        for b in 0..n_barriers {
+            let bit = 1u64 << b;
+            let e = &mb.data[b * 24..b * 24 + 24];
+            let (prod, cons) = (
+                u16::from_le_bytes(e[4..6].try_into().unwrap()),
+                u16::from_le_bytes(e[6..8].try_into().unwrap()),
+            );
+            let real_prod = tasks.iter().filter(|(p, _, _)| p & bit != 0).count();
+            let real_cons = tasks.iter().filter(|(_, c, _)| c & bit != 0).count();
+            if prod as usize != real_prod {
+                eprintln!("barrier {b}: table producers {prod} != mask producers {real_prod}");
+                ok = false;
+            }
+            if cons as usize != real_cons {
+                eprintln!("barrier {b}: table consumers {cons} != mask consumers {real_cons}");
+                ok = false;
+            }
+            if real_cons == 0 && b != n_barriers - 1 {
+                eprintln!("barrier {b}: dangling (no consumer, not final)");
+                ok = false;
+            }
+            if real_prod == 0 {
+                eprintln!("barrier {b}: never produced");
+                ok = false;
+            }
+        }
+        // Every mask bit is inside the table.
+        for (p, c, t) in &tasks {
+            if *p >> n_barriers != 0 || *c >> n_barriers != 0 {
+                eprintln!("task {t}: mask references a barrier >= {n_barriers}");
+                ok = false;
+            }
+        }
+        ok
     }
 
     // Rejection paths — each message must name the constraint.
@@ -683,12 +943,6 @@ mod tests {
         assert!(e.0.contains("batch"), "{e}");
         m.inputs[0].dims = vec![1, 4, 8, 8];
 
-        // two convs.
-        let mut two = m.clone();
-        two.convs.push(two.convs[0].clone());
-        let e = lower(&two).unwrap_err();
-        assert!(e.0.contains("2 Conv nodes"), "{e}");
-
         // wrong declared output shape.
         m.outputs[0].dims = vec![1, 4, 8, 8];
         let e = lower(&m).unwrap_err();
@@ -701,11 +955,39 @@ mod tests {
         assert!(e.0.contains("no Conv"), "{e}");
     }
 
+    // Chain-specific rejection paths (hand-built ModelIr: the front-end
+    // walk in ir.rs has its own tests; these pin the lowering checks).
+    #[test]
+    fn chain_rejections() {
+        let mut m = chain_model_ir();
+        // Intermediate channels not a multiple of 16: conv0 4->8.
+        m.convs[0].out_channels = 8;
+        m.convs[1].in_channels = 8;
+        let e = lower(&m).unwrap_err();
+        assert!(e.0.contains("C_out = 8"), "{e}");
+        assert!(e.0.contains("multiple of 16"), "{e}");
+        assert!(e.0.contains("eltwise"), "{e}");
+        m.convs[0].out_channels = 16;
+        m.convs[1].in_channels = 16;
+
+        // Intermediate channel mismatch (structural).
+        m.convs[1].in_channels = 32;
+        let e = lower(&m).unwrap_err();
+        assert!(e.0.contains("channels"), "{e}");
+        m.convs[1].in_channels = 16;
+
+        // A middle conv's output tile too large.
+        m.inputs[0].dims = vec![1, 4, 20, 20];
+        let e = lower(&m).unwrap_err();
+        assert!(e.0.contains("19x19"), "{e}");
+        m.inputs[0].dims = vec![1, 4, 8, 8];
+    }
+
     // SAME_UPPER resolves to explicit pads and is accepted.
     #[test]
     fn same_upper_accepted() {
         let mut m = fixture_model();
-        m.convs[0].auto_pad = AutoPad::SameUpper;
+        m.convs[0].auto_pad = crate::onnx::ir::AutoPad::SameUpper;
         m.convs[0].kernel = [3, 3];
         m.inputs[0].dims = vec![1, 4, 8, 8];
         m.outputs[0].dims = vec![1, 4, 8, 8];
@@ -715,14 +997,14 @@ mod tests {
         // in=8 s=1 k=3: out=8, needed = 7*1+3-8 = 2, even -> [1,1] per axis.
         assert_eq!(
             (
-                c.spec.pad_top,
-                c.spec.pad_bottom,
-                c.spec.pad_left,
-                c.spec.pad_right
+                c.convs[0].spec.pad_top,
+                c.convs[0].spec.pad_bottom,
+                c.convs[0].spec.pad_left,
+                c.convs[0].spec.pad_right
             ),
             (1, 1, 1, 1)
         );
-        assert_eq!((c.spec.out_h(), c.spec.out_w()), (8, 8));
+        assert_eq!((c.convs[0].spec.out_h(), c.convs[0].spec.out_w()), (8, 8));
     }
 
     // f32 weights are accepted (single RNE f16 conversion at table
@@ -733,9 +1015,12 @@ mod tests {
         m.tensors[0].elem = ElemType::F32;
         m.tensors[0].data = TensorData::F32(vec![0.5f32; 64]);
         let c = lower(&m).unwrap();
-        assert_eq!(c.weight_f32(0, 0, 0, 0), 0.5); // f16-exact value
+        assert_eq!(c.convs[0].weight_f32(0, 0, 0, 0), 0.5); // f16-exact value
         let bits = crate::workload_dpu::f32_to_f16_bits_generic_pub(0.5);
-        assert_eq!(c.weight_table.swizzled_data[0..2], bits.to_le_bytes());
+        assert_eq!(
+            c.convs[0].weight_table.swizzled_data[0..2],
+            bits.to_le_bytes()
+        );
     }
 
     // A hand-built minimal supported model (mutated per rejection test).
@@ -747,12 +1032,64 @@ mod tests {
         m
     }
 
+    // A hand-built 2-conv chain model (4->16 2x2 s1 -> 16->4 1x1), the
+    // base for the chain rejection paths.
+    fn chain_model_ir() -> crate::onnx::ir::ModelIr {
+        let mut m = fixture_model();
+        let c0 = crate::onnx::ir::ConvSpec {
+            input: "input".into(),
+            output: "mid".into(),
+            weights: "w0".into(),
+            bias: None,
+            pads: [0, 0, 0, 0],
+            strides: [1, 1],
+            dilations: [1, 1],
+            group: 1,
+            auto_pad: crate::onnx::ir::AutoPad::NotSet,
+            in_channels: 4,
+            out_channels: 16,
+            kernel: [2, 2],
+        };
+        let c1 = crate::onnx::ir::ConvSpec {
+            input: "mid".into(),
+            output: "output".into(),
+            weights: "w1".into(),
+            bias: None,
+            pads: [0, 0, 0, 0],
+            strides: [1, 1],
+            dilations: [1, 1],
+            group: 1,
+            auto_pad: crate::onnx::ir::AutoPad::NotSet,
+            in_channels: 16,
+            out_channels: 4,
+            kernel: [1, 1],
+        };
+        m.convs = vec![c0, c1];
+        m.tensors = vec![
+            Tensor {
+                name: "w0".into(),
+                elem: ElemType::F16,
+                dims: vec![16, 4, 2, 2],
+                data: TensorData::F16(vec![0u16; 16 * 4 * 2 * 2]),
+            },
+            Tensor {
+                name: "w1".into(),
+                elem: ElemType::F16,
+                dims: vec![4, 16, 1, 1],
+                data: TensorData::F16(vec![0u16; 4 * 16]),
+            },
+        ];
+        m
+    }
+
     // compile_model end-to-end on the fixtures.
     #[test]
     fn compile_model_end_to_end() {
         let (_, blob) = compile_model(GOLDEN_CONV).unwrap();
         assert!(&blob.starts_with(b"\x7fELF"));
         let (_, blob) = compile_model(COMPILE_GATE).unwrap();
+        assert!(&blob.starts_with(b"\x7fELF"));
+        let (_, blob) = compile_model(CONV_CHAIN).unwrap();
         assert!(&blob.starts_with(b"\x7fELF"));
         // Parse errors surface verbatim.
         let corrupt = include_bytes!("testdata/corrupt.onnx");

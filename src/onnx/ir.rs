@@ -440,9 +440,11 @@ fn string_of(attr: &crate::onnx::proto::AttributeProto, node: &str) -> OnnxResul
     }
 }
 
-/// Lower a parsed model to the IR. Rejects every op this milestone does
-/// not cover (Conv only — MatMul/eltwise arrive with the follow-up
-/// front-end stages).
+/// Lower a parsed model to the IR. The supported graph shape is a LINEAR
+/// CHAIN of Conv nodes (`conv1.out -> conv2.in -> ...`) plus any number
+/// of Identity pass-throughs; every other op and every branching
+/// structure is rejected here with a named error, so a model that
+/// produces IR is one the codegen can actually emit.
 pub fn lower_model(model: &ModelProto) -> OnnxResult<ModelIr> {
     let mut tensors = Vec::new();
     for t in &model.graph.initializers {
@@ -465,14 +467,44 @@ pub fn lower_model(model: &ModelProto) -> OnnxResult<ModelIr> {
     let graph_inputs: HashMap<String, &TensorIr> =
         inputs.iter().map(|i| (i.name.clone(), i)).collect();
 
-    let mut convs = Vec::new();
+    // Op classification: Conv + Identity only (the dataflow-irrelevant
+    // pass-through); everything else names its op in the rejection.
+    let mut conv_specs: Vec<Option<ConvSpec>> = Vec::new();
+    let mut node_ops: Vec<&str> = Vec::new();
     for node in &model.graph.nodes {
         match node.op_type.as_str() {
-            "Conv" => convs.push(lower_conv(node, &tensor_map, &graph_inputs)?),
+            "Conv" => {
+                conv_specs.push(Some(lower_conv(node, &tensor_map, &graph_inputs)?));
+                node_ops.push("Conv");
+            }
+            "Identity" => {
+                let node_name = if node.name.is_empty() {
+                    node.op_type.clone()
+                } else {
+                    node.name.clone()
+                };
+                if node.inputs.len() != 1 || node.outputs.len() != 1 {
+                    return Err(err(format!(
+                        "{node_name}: Identity takes exactly 1 input and 1 output, \
+                         got {} -> {}",
+                        node.inputs.len(),
+                        node.outputs.len()
+                    )));
+                }
+                if !node.attributes.is_empty() {
+                    return Err(err(format!(
+                        "{node_name}: Identity with attributes is not a reshape-free \
+                         pass-through (attribute '{}')",
+                        node.attributes[0].name
+                    )));
+                }
+                conv_specs.push(None);
+                node_ops.push("Identity");
+            }
             other => {
                 return Err(err(format!(
                     "node '{}': op '{other}' not supported — this front-end \
-                     covers Conv only",
+                     covers Conv (chained) and Identity pass-throughs only",
                     if node.name.is_empty() {
                         &node.op_type
                     } else {
@@ -482,6 +514,126 @@ pub fn lower_model(model: &ModelProto) -> OnnxResult<ModelIr> {
             }
         }
     }
+
+    if inputs.len() != 1 {
+        return Err(err(format!(
+            "graph '{}' has {} inputs — a conv chain is single-input (got{})",
+            model.graph.name,
+            inputs.len(),
+            inputs
+                .iter()
+                .map(|i| format!(" '{}'", i.name))
+                .collect::<String>()
+        )));
+    }
+    if outputs.len() != 1 {
+        return Err(err(format!(
+            "graph '{}' has {} outputs — a conv chain is single-output (got{})",
+            model.graph.name,
+            outputs.len(),
+            outputs
+                .iter()
+                .map(|o| format!(" '{}'", o.name))
+                .collect::<String>()
+        )));
+    }
+
+    // Chain walk from the graph input to the graph output. The data
+    // edge of node k is its inputs[0] (weights/bias are initializers).
+    let mut consumers: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (k, node) in model.graph.nodes.iter().enumerate() {
+        consumers
+            .entry(node.inputs[0].as_str())
+            .or_default()
+            .push(k);
+    }
+    for (value, cs) in &consumers {
+        if cs.len() > 1 {
+            let names: Vec<String> = cs
+                .iter()
+                .map(|&k| {
+                    let n = &model.graph.nodes[k];
+                    if n.name.is_empty() {
+                        n.op_type.clone()
+                    } else {
+                        n.name.clone()
+                    }
+                })
+                .collect();
+            return Err(err(format!(
+                "value '{value}' is consumed by {} nodes ({}) — branching graphs are \
+                 not compiled yet; only a linear chain of Convs (plus Identity \
+                 pass-throughs) is supported",
+                cs.len(),
+                names.join(", ")
+            )));
+        }
+    }
+
+    let mut convs = Vec::new();
+    let mut visited = vec![false; model.graph.nodes.len()];
+    let mut cur: &str = &inputs[0].name;
+    for _ in 0..=model.graph.nodes.len() {
+        let consumer = consumers.get(cur).map(|c| c[0]);
+        let Some(k) = consumer else {
+            // Dead end: fine iff we reached the graph output.
+            if cur == outputs[0].name {
+                break;
+            }
+            return Err(err(format!(
+                "value '{cur}' does not reach the graph output '{}' — dead end in the \
+                 conv chain (a chain must run input -> Conv* -> output)",
+                outputs[0].name
+            )));
+        };
+        if visited[k] {
+            return Err(err(format!(
+                "cycle through value '{cur}' — the graph is not a linear chain"
+            )));
+        }
+        visited[k] = true;
+        match node_ops[k] {
+            "Identity" => cur = &model.graph.nodes[k].outputs[0],
+            _ => {
+                let spec = conv_specs[k].take().expect("Conv node");
+                cur = &model.graph.nodes[k].outputs[0];
+                convs.push(spec);
+            }
+        }
+    }
+    // Every node must be on the chain.
+    for (k, was) in visited.iter().enumerate() {
+        if !was {
+            let n = &model.graph.nodes[k];
+            let name = if n.name.is_empty() {
+                n.op_type.clone()
+            } else {
+                n.name.clone()
+            };
+            return Err(err(format!(
+                "node '{name}' (op '{}') is not on the input->output chain — its \
+                 input '{}' is neither the graph input nor produced on the path",
+                n.op_type, n.inputs[0]
+            )));
+        }
+    }
+    // Channel continuity through the chain (shape inference proper
+    // happens at lowering; this is the structural contract).
+    for w in convs.windows(2) {
+        if w[0].out_channels != w[1].in_channels {
+            return Err(err(format!(
+                "chain mismatch: '{}' produces {} channels but '{}' expects {} \
+                 (weights [{}][{}]..)",
+                w[0].output,
+                w[0].out_channels,
+                w[1].output,
+                w[1].in_channels,
+                w[0].out_channels,
+                w[1].in_channels
+            )));
+        }
+    }
+
     Ok(ModelIr {
         graph_name: model.graph.name.clone(),
         inputs,
@@ -498,6 +650,7 @@ mod tests {
     const SINGLE_CONV: &[u8] = include_bytes!("testdata/single_conv.onnx");
     const GOLDEN_CONV: &[u8] = include_bytes!("testdata/golden_conv.onnx");
     const MATMUL: &[u8] = include_bytes!("testdata/matmul.onnx");
+    const CONV_CHAIN: &[u8] = include_bytes!("testdata/conv_chain.onnx");
 
     fn parse(bytes: &[u8]) -> ModelIr {
         let model = crate::onnx::proto::parse_model(bytes).unwrap();
@@ -603,5 +756,290 @@ mod tests {
         assert!(f16_bits_to_f32(0x7c00).is_infinite());
         // smallest subnormal: 2^-24.
         assert_eq!(f16_bits_to_f32(0x0001), 2f32.powi(-24));
+    }
+
+    // --- the multi-conv chain walk ------------------------------------------
+
+    fn weight_tensor(name: &str, o: i64, i: i64, kh: i64, kw: i64) -> TensorProto {
+        TensorProto {
+            name: name.into(),
+            dims: vec![o, i, kh, kw],
+            data_type: DATA_TYPE_FLOAT16,
+            raw_data: vec![0u8; (o * i * kh * kw * 2) as usize],
+            float_data: Vec::new(),
+        }
+    }
+
+    fn conv_node(
+        name: &str,
+        input: &str,
+        output: &str,
+        w: &str,
+        o: i64,
+        i: i64,
+    ) -> crate::onnx::proto::NodeProto {
+        crate::onnx::proto::NodeProto {
+            name: name.into(),
+            op_type: "Conv".into(),
+            inputs: vec![input.into(), w.into()],
+            outputs: vec![output.into()],
+            attributes: vec![
+                crate::onnx::proto::AttributeProto {
+                    name: "pads".into(),
+                    value: crate::onnx::proto::Attribute::Ints(vec![0, 0, 0, 0]),
+                },
+                crate::onnx::proto::AttributeProto {
+                    name: "strides".into(),
+                    value: crate::onnx::proto::Attribute::Ints(vec![1, 1]),
+                },
+            ],
+        }
+    }
+
+    fn identity_node(name: &str, input: &str, output: &str) -> crate::onnx::proto::NodeProto {
+        crate::onnx::proto::NodeProto {
+            name: name.into(),
+            op_type: "Identity".into(),
+            inputs: vec![input.into()],
+            outputs: vec![output.into()],
+            attributes: Vec::new(),
+        }
+    }
+
+    fn chain_model(
+        nodes: Vec<crate::onnx::proto::NodeProto>,
+        in_dims: Vec<i64>,
+        out_dims: Vec<i64>,
+        initializers: Vec<TensorProto>,
+    ) -> ModelProto {
+        ModelProto {
+            ir_version: 8,
+            opset_import: Vec::new(),
+            graph: crate::onnx::proto::GraphProto {
+                name: "g".into(),
+                nodes,
+                initializers,
+                inputs: vec![ValueInfoProto {
+                    name: "input".into(),
+                    elem_type: DATA_TYPE_FLOAT16,
+                    dims: in_dims.into_iter().map(Dim::Fixed).collect(),
+                }],
+                outputs: vec![ValueInfoProto {
+                    name: "output".into(),
+                    elem_type: DATA_TYPE_FLOAT16,
+                    dims: out_dims.into_iter().map(Dim::Fixed).collect(),
+                }],
+            },
+        }
+    }
+
+    // The 3-conv chain fixture parses to 3 ordered convs with the
+    // channel chain 16 -> 32 -> 16 -> 8.
+    #[test]
+    fn conv_chain_ir() {
+        let ir = parse(CONV_CHAIN);
+        assert_eq!(ir.convs.len(), 3);
+        let c = &ir.convs[0];
+        assert_eq!(c.input, "input");
+        assert_eq!((c.in_channels, c.out_channels), (16, 32));
+        assert_eq!(ir.convs[1].input, "mid0");
+        assert_eq!(
+            (ir.convs[1].in_channels, ir.convs[1].out_channels),
+            (32, 16)
+        );
+        assert_eq!(ir.convs[2].input, "mid1");
+        assert_eq!((ir.convs[2].in_channels, ir.convs[2].out_channels), (16, 8));
+        assert_eq!(ir.convs[2].output, "output");
+        assert!(ir.convs.iter().all(|c| c.bias.is_some()));
+    }
+
+    // Node ORDER in the file is irrelevant: the walk is topological.
+    #[test]
+    fn chain_order_irrelevant() {
+        let mut nodes = vec![
+            conv_node("c1", "mid", "output", "w1", 4, 16),
+            conv_node("c0", "input", "mid", "w0", 16, 4),
+        ];
+        nodes.reverse(); // c1 listed first in the file
+        let m = chain_model(
+            nodes,
+            vec![1, 4, 8, 8],
+            vec![1, 4, 7, 7],
+            vec![
+                weight_tensor("w0", 16, 4, 2, 2),
+                weight_tensor("w1", 4, 16, 1, 1),
+            ],
+        );
+        let ir = lower_model(&m).unwrap();
+        assert_eq!(ir.convs.len(), 2);
+        assert_eq!(ir.convs[0].output, "mid");
+        assert_eq!(ir.convs[1].output, "output");
+    }
+
+    // Identity pass-throughs anywhere in the chain are accepted and
+    // resolved away.
+    #[test]
+    fn identity_passthrough_accepted() {
+        let m = chain_model(
+            vec![
+                identity_node("i0", "input", "t0"),
+                conv_node("c0", "t0", "mid", "w0", 16, 4),
+                identity_node("i1", "mid", "t1"),
+                conv_node("c1", "t1", "output", "w1", 4, 16),
+            ],
+            vec![1, 4, 8, 8],
+            vec![1, 4, 7, 7],
+            vec![
+                weight_tensor("w0", 16, 4, 2, 2),
+                weight_tensor("w1", 4, 16, 1, 1),
+            ],
+        );
+        let ir = lower_model(&m).unwrap();
+        assert_eq!(ir.convs.len(), 2);
+        assert_eq!(ir.convs[0].input, "t0");
+        assert_eq!(ir.convs[0].output, "mid");
+        assert_eq!(ir.convs[1].input, "t1");
+    }
+
+    #[test]
+    fn identity_wrong_arity_rejected() {
+        let mut n = identity_node("i0", "input", "t0");
+        n.inputs.push("input2".into());
+        let m = chain_model(vec![n], vec![1, 4, 8, 8], vec![1, 4, 8, 8], Vec::new());
+        let e = lower_model(&m).unwrap_err();
+        assert!(e.message.contains("Identity takes exactly 1 input"), "{e}");
+    }
+
+    // A conv output feeding two consumers is branching — rejected with
+    // the value and both consumer names.
+    #[test]
+    fn branching_rejected() {
+        let m = chain_model(
+            vec![
+                conv_node("c0", "input", "mid", "w0", 16, 4),
+                conv_node("c1", "mid", "output", "w1", 4, 16),
+                conv_node("c2", "mid", "dead", "w1", 4, 16),
+            ],
+            vec![1, 4, 8, 8],
+            vec![1, 4, 7, 7],
+            vec![
+                weight_tensor("w0", 16, 4, 2, 2),
+                weight_tensor("w1", 4, 16, 1, 1),
+            ],
+        );
+        let e = lower_model(&m).unwrap_err();
+        assert!(e.message.contains("'mid' is consumed by 2 nodes"), "{e}");
+        assert!(e.message.contains("c1, c2"), "{e}");
+        assert!(e.message.contains("branching"), "{e}");
+    }
+
+    // The chain must reach the graph output.
+    #[test]
+    fn dangling_rejected() {
+        let m = chain_model(
+            vec![
+                conv_node("c0", "input", "mid", "w0", 16, 4),
+                conv_node("c1", "mid", "other", "w1", 4, 16),
+            ],
+            vec![1, 4, 8, 8],
+            vec![1, 4, 7, 7],
+            vec![
+                weight_tensor("w0", 16, 4, 2, 2),
+                weight_tensor("w1", 4, 16, 1, 1),
+            ],
+        );
+        let e = lower_model(&m).unwrap_err();
+        assert!(
+            e.message
+                .contains("'other' does not reach the graph output"),
+            "{e}"
+        );
+    }
+
+    // A node off the chain is rejected even when the chain itself is
+    // complete.
+    #[test]
+    fn offchain_node_rejected() {
+        let m = chain_model(
+            vec![
+                conv_node("c0", "input", "output", "w0", 4, 4),
+                conv_node("c_stray", "stray_in", "stray_out", "w1", 4, 4),
+            ],
+            vec![1, 4, 8, 8],
+            vec![1, 4, 7, 7],
+            vec![
+                weight_tensor("w0", 4, 4, 2, 2),
+                weight_tensor("w1", 4, 4, 2, 2),
+            ],
+        );
+        let e = lower_model(&m).unwrap_err();
+        assert!(e.message.contains("not on the input->output chain"), "{e}");
+        assert!(e.message.contains("c_stray"), "{e}");
+    }
+
+    // Channel continuity through the chain is a structural check.
+    #[test]
+    fn channel_mismatch_rejected() {
+        let m = chain_model(
+            vec![
+                conv_node("c0", "input", "mid", "w0", 16, 4),
+                conv_node("c1", "mid", "output", "w1", 4, 8),
+            ],
+            vec![1, 4, 8, 8],
+            vec![1, 4, 7, 7],
+            vec![
+                weight_tensor("w0", 16, 4, 2, 2),
+                weight_tensor("w1", 4, 8, 1, 1),
+            ],
+        );
+        let e = lower_model(&m).unwrap_err();
+        assert!(e.message.contains("produces 16 channels but"), "{e}");
+        assert!(e.message.contains("expects 8"), "{e}");
+    }
+
+    // An op between convs that is not Identity names the op.
+    #[test]
+    fn relu_between_convs_rejected() {
+        let relu = crate::onnx::proto::NodeProto {
+            name: "r0".into(),
+            op_type: "Relu".into(),
+            inputs: vec!["mid".into()],
+            outputs: vec!["t1".into()],
+            attributes: Vec::new(),
+        };
+        let m = chain_model(
+            vec![
+                conv_node("c0", "input", "mid", "w0", 16, 4),
+                relu,
+                conv_node("c1", "t1", "output", "w1", 4, 16),
+            ],
+            vec![1, 4, 8, 8],
+            vec![1, 4, 7, 7],
+            vec![
+                weight_tensor("w0", 16, 4, 2, 2),
+                weight_tensor("w1", 4, 16, 1, 1),
+            ],
+        );
+        let e = lower_model(&m).unwrap_err();
+        assert!(e.message.contains("op 'Relu' not supported"), "{e}");
+    }
+
+    // Two graph inputs are rejected by the chain front-end.
+    #[test]
+    fn two_graph_inputs_rejected() {
+        let mut m = chain_model(
+            vec![conv_node("c0", "input", "output", "w0", 4, 4)],
+            vec![1, 4, 8, 8],
+            vec![1, 4, 7, 7],
+            vec![weight_tensor("w0", 4, 4, 2, 2)],
+        );
+        m.graph.inputs.push(ValueInfoProto {
+            name: "extra".into(),
+            elem_type: DATA_TYPE_FLOAT16,
+            dims: vec![Dim::Fixed(1), Dim::Fixed(4), Dim::Fixed(8), Dim::Fixed(8)],
+        });
+        let e = lower_model(&m).unwrap_err();
+        assert!(e.message.contains("has 2 inputs"), "{e}");
+        assert!(e.message.contains("single-input"), "{e}");
     }
 }

@@ -264,38 +264,67 @@ fn main() {
                     std::process::exit(1);
                 }
             };
-            let (compiled, blob) = match zeolite::onnx::compile::compile_model(&bytes) {
+            let (model, blob) = match zeolite::onnx::compile::compile_model(&bytes) {
                 Ok(v) => v,
                 Err(e) => {
                     eprintln!("compile: {model_path}: {e}");
                     std::process::exit(1);
                 }
             };
-            let s = &compiled.spec;
+            let first = &model.convs[0].spec;
+            let last = &model.convs.last().unwrap().spec;
+            let chain_desc = if model.convs.len() == 1 {
+                format!(
+                    "f16 Conv {}->{}ch {}x{} k{}x{} s{}x{} pads t{} b{} l{} r{}",
+                    first.c_in,
+                    first.c_out,
+                    first.in_h,
+                    first.in_w,
+                    first.kernel_h,
+                    first.kernel_w,
+                    first.stride_y,
+                    first.stride_x,
+                    first.pad_top,
+                    first.pad_bottom,
+                    first.pad_left,
+                    first.pad_right,
+                )
+            } else {
+                let links: Vec<String> = model
+                    .convs
+                    .iter()
+                    .map(|c| {
+                        let s = &c.spec;
+                        format!(
+                            "{}->{}ch k{}x{} s{}x{}",
+                            s.c_in, s.c_out, s.kernel_h, s.kernel_w, s.stride_y, s.stride_x
+                        )
+                    })
+                    .collect();
+                format!(
+                    "f16 Conv chain [{}] ({} convs, {} CMX-resident intermediates)",
+                    links.join(" -> "),
+                    model.convs.len(),
+                    model.convs.len() - 1
+                )
+            };
             println!(
-                "compiled {} : f16 Conv {}->{}ch {}x{} k{}x{} s{}x{} pads t{} b{} l{} r{}, input {:?} -> output {:?}{}",
+                "compiled {} : {}, input {:?} -> output {:?}{}",
                 model_path,
-                s.c_in,
-                s.c_out,
-                s.in_h,
-                s.in_w,
-                s.kernel_h,
-                s.kernel_w,
-                s.stride_y,
-                s.stride_x,
-                s.pad_top,
-                s.pad_bottom,
-                s.pad_left,
-                s.pad_right,
-                compiled.input_dims,
-                compiled.output_dims,
-                if compiled.bias.is_empty() { "" } else { " + bias" }
+                chain_desc,
+                model.input_dims,
+                model.output_dims,
+                if model.convs.iter().any(|c| !c.bias.is_empty()) {
+                    " + bias"
+                } else {
+                    ""
+                }
             );
             std::fs::write(&out_path, &blob).expect("write blob");
             println!("wrote {out_path} ({} bytes)", blob.len());
             if exec {
                 let ctx = open_vpu_context("compile --exec");
-                let ok = run_compiled_blob(&ctx, &blob, &compiled);
+                let ok = run_compiled_blob(&ctx, &blob, &model);
                 println!("compile --exec: {}", ok_str(ok));
                 if !ok {
                     std::process::exit(1);
@@ -1179,12 +1208,13 @@ fn run_dpu_gen_blob(
 /// VPUInferenceExecute path as run_dpu_gen_blob, driving a blob compiled
 /// from a real ONNX model (real weights + bias), with the packed-NHWC
 /// input/output contract and the CPU-reference verification against
-/// onnx::compile::CompiledConv::conv_reference (Conv + Add(bias), f16
-/// single-rounding).
+/// onnx::compile::CompiledModel::chain_reference (Conv + Add(bias) per
+/// conv, f16 single-rounding per conv — the intermediates stay in CMX
+/// as f16 ODU outputs, exactly what the chained reference models).
 fn run_compiled_blob(
     ctx: &Arc<zeolite::vpu::device_context::VpuDeviceContext>,
     blob: &[u8],
-    compiled: &zeolite::onnx::compile::CompiledConv,
+    model: &zeolite::onnx::compile::CompiledModel,
 ) -> bool {
     use std::os::raw::c_void;
 
@@ -1192,9 +1222,8 @@ fn run_compiled_blob(
     use zeolite::vpu::command::job::VpuJob;
     use zeolite::vpu::command_queue::{self, Priority};
 
-    let spec = &compiled.spec;
-    let in_bytes = spec.act_bytes();
-    let out_bytes = spec.out_bytes();
+    let in_bytes = model.convs[0].spec.act_bytes();
+    let out_bytes = model.convs.last().unwrap().spec.out_bytes();
 
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         // Pseudorandom integer inputs in [-4, 4) (f16-exact; with the
@@ -1210,7 +1239,7 @@ fn run_compiled_blob(
             let x = ((state >> 8) % 9) as i32 as f32 - 4.0;
             *v = zeolite::workload_dpu::f32_to_f16_bits_generic_pub(x);
         }
-        let expected = compiled.conv_reference(&input_f16);
+        let expected = model.chain_reference(&input_f16);
 
         let input_ptr = ctx.create_mem_alloc(
             in_bytes,
@@ -1360,7 +1389,7 @@ fn run_compiled_blob(
             println!(
                 "  NPU compute VERIFIED: {} outputs match the CPU reference conv{}",
                 out_bytes / 2,
-                if compiled.bias.is_empty() {
+                if model.convs.iter().all(|c| c.bias.is_empty()) {
                     ""
                 } else {
                     " (bias included)"
