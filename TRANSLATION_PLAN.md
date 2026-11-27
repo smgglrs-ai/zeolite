@@ -257,6 +257,58 @@ documented, not derived — the second data point uses the dense C_in=16
 path) and the eltwise reorder pair generalization (the gen path declares
 the network input in the conv's native layout instead).- The only C left in the build is libc. **MET** (unchanged since Stage 1).
 
+## Stage 10-integrate — the ONNX model compiler (beyond the translation plan)
+
+**LANDED (2026-11-27).** `zeolite compile <model.onnx> -o <blob>
+[--exec]` — ONNX file in, NPU-executed workload out, one command, no
+Intel software anywhere in the loop. `src/onnx/compile.rs` wires the
+two prior stages together: `onnx::parse_onnx_model` (front-end errors
+verbatim — they are the UX) -> `lower` (the supported-family checker;
+every rejection names the failed constraint, the offending value, and
+what would be supported) -> `build_nce_weight_table` (weights + bias)
+-> `build_dpu_blob_gen_data` (the codegen agent's parameterized
+emitter; `--exec` runs the Graph->HPI->VPUInferenceExecute path and
+verifies bit-exactness against the CPU reference conv with bias).
+
+New findings/mechanisms, all hardware-proven on /dev/accel/accel0:
+- **Per-output-channel Conv bias** lives in KG weight-table descriptor
+  word 3 as f32 bits — the npu_compiler folds a constant
+  IE.ConvolutionOp bias there (IE2VPU/convert_IE_to_VPU_NCE.cpp ->
+  getWeightsTable, nce_sparsity.cpp:236-241) and NPU40XX applies it in
+  the PPE FP pipeline as float32 (arch37xx::getBias, selected by
+  factories/nce_sparsity_converters.cpp:43-46). The golden decode's
+  "u32 0" word is bias 0.0. Verified bit-exact for 16->32ch bias-conv
+  (1152 outputs).
+- The input-declaration mode is the NATIVE packed/z-line layout via
+  METADATA STRIDES (NCHW logical dims, packed strides — derivation doc
+  section (e) item 2): no eltwise reorder task needed. The
+  NCHW-declared + eltwise-reorder mode remains the golden-only path
+  (the eltwise generalization is still open).
+- The e0 output-gather stride is align16(C_out)*2 (was hardcoded 32 B
+  — wrong for C_out > 16; C_out=32 with 64-B ODU lines now proven).
+
+Gates: compile golden_conv.onnx --exec PASS (4/4 bit-exact; the
+golden's DPU task pair reproduced byte-exactly from the ONNX file
+under the golden placement — full-stack reproduction pinned by
+tests); compile compile_gate.onnx --exec PASS (16->32ch, 2x2, s2,
+[1,16,12,12] f16, pseudorandom weights + bias — a third distinct
+shape, 1152/1152 outputs bit-exact); `zeolite blob` sha256 unchanged
+(795525b2f699354495325f8232216045608c064dcd60e1f0627be7401ec46c96);
+exec/exec-dpu/exec-dpu-gen/exec-shave PASS; 240 tests green; fmt
+clean.
+
+The supported-model envelope TODAY: exactly one Conv node, f16
+(FLOAT16) graph input/output, N=1 NCHW rank 4, dilations [1,1],
+C_in <= 4 or C_in a multiple of 16, output tile <= 16x16, kernel
+extents <= 15, pads <= 7, strides <= 8, constant weights (F16 or F32,
+single RNE f16 conversion) and optional constant per-channel bias
+(F16 or F32), any auto_pad mode (resolved to explicit pads), CMX plan
+within budget. Next increments: multi-conv graphs (chained DPU tasks
+through CMX buffers), output tiling (workload_split), the eltwise
+generalization for arbitrary NCHW input declaration, and the cm
+z-group rule for 4 < C_in < 16.
+
+
 ## Stage 9 — SHAVE (act-kernel) compute (beyond the translation plan)
 
 **LANDED (2026-11-26).** The compute-graph topology completed to the full
