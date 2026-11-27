@@ -715,6 +715,7 @@ mod tests {
     const GOLDEN_CONV: &[u8] = include_bytes!("testdata/golden_conv.onnx");
     const MATMUL: &[u8] = include_bytes!("testdata/matmul.onnx");
     const CONV_CHAIN: &[u8] = include_bytes!("testdata/conv_chain.onnx");
+    const CONV_CHAIN_RELU: &[u8] = include_bytes!("testdata/conv_chain_relu.onnx");
 
     fn parse(bytes: &[u8]) -> ModelIr {
         let model = crate::onnx::proto::parse_model(bytes).unwrap();
@@ -925,6 +926,20 @@ mod tests {
         assert_eq!((ir.convs[2].in_channels, ir.convs[2].out_channels), (16, 8));
         assert_eq!(ir.convs[2].output, "output");
         assert!(ir.convs.iter().all(|c| c.bias.is_some()));
+    }
+
+    // The chain+Relu fixture: the middle conv carries the folded post-op
+    // and the chain value flows through the Relu's output name.
+    #[test]
+    fn conv_chain_relu_ir() {
+        let ir = parse(CONV_CHAIN_RELU);
+        assert_eq!(ir.convs.len(), 3);
+        assert!(!ir.convs[0].post_relu);
+        assert!(ir.convs[1].post_relu, "Conv_1's Relu folds into it");
+        assert!(!ir.convs[2].post_relu);
+        assert_eq!(ir.convs[1].output, "mid1");
+        assert_eq!(ir.convs[2].input, "mid1");
+        assert_eq!(ir.convs[2].output, "output");
     }
 
     // Node ORDER in the file is irrelevant: the walk is topological.

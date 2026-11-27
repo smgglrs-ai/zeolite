@@ -543,6 +543,12 @@ mod tests {
     const COMPILE_GATE: &[u8] = include_bytes!("testdata/compile_gate.onnx");
     /// The 3-conv chain fixture (see scripts/gen-onnx-fixtures.py).
     const CONV_CHAIN: &[u8] = include_bytes!("testdata/conv_chain.onnx");
+    /// The chain+Relu fixture: the same 3-conv chain with a Relu on the
+    /// middle conv (Conv_1) — the PPE post-op composes with chaining.
+    const CONV_CHAIN_RELU: &[u8] = include_bytes!("testdata/conv_chain_relu.onnx");
+    /// MNIST-12 conv1 + its Relu, real trained weights (the same
+    /// extraction as mnist_conv1_16x16.onnx plus the Relu node).
+    const MNIST_CONV1_RELU: &[u8] = include_bytes!("testdata/mnist_conv1_relu_16x16.onnx");
     /// The golden blob's DPU task sections (the same fixtures
     /// workload_dpu/workload_dpu_gen pin against).
     const GOLDEN_INV: &[u8; 704] = include_bytes!("../dpu_golden_invariant.bin");
@@ -819,6 +825,112 @@ mod tests {
                 "CMX regions overlap: {w:?} (all: {regions:?})"
             );
         }
+    }
+
+    // THE chain+relu fixture: the same 3-conv chain with the middle
+    // conv's Relu folded — the post-op composes with chaining (the
+    // relu'd ODU output is conv2's CMX-resident activation). The blob
+    // topology is IDENTICAL to conv_chain.onnx except the middle
+    // invariant's two PPE bytes (the post-op lives on the invariant, not
+    // the variant — the barrier plan, DMA set and variants are
+    // unchanged).
+    #[test]
+    fn conv_chain_relu_model() {
+        let model = lower_bytes(CONV_CHAIN_RELU).unwrap();
+        assert_eq!(model.convs.len(), 3);
+        assert_eq!(
+            model.convs[1].spec.post_op,
+            crate::workload_dpu_gen::DpuPostOp::Relu
+        );
+        assert_eq!(model.input_dims, [1, 16, 12, 12]);
+        assert_eq!(model.output_dims, [1, 8, 6, 6]);
+        // The reference clamps the middle conv's output: compare against
+        // the UNrelu'd chain fixture with a hand-applied middle relu.
+        let plain = lower_bytes(CONV_CHAIN).unwrap();
+        let input: Vec<u16> = (0..12 * 12 * 16)
+            .map(|k| {
+                crate::workload_dpu::f32_to_f16_bits_generic_pub(
+                    ((k as i32 * 11 + 5) % 9) as f32 - 4.0,
+                )
+            })
+            .collect();
+        let relu_out = model.chain_reference(&input);
+        let mid = plain.convs[0].conv_reference(&input);
+        let mut m1 = plain.convs[1].conv_reference(&mid);
+        for h in m1.iter_mut() {
+            if crate::workload_dpu::f16_bits_to_f32_pub(*h) < 0.0 {
+                *h = 0;
+            }
+        }
+        let hand = plain.convs[2].conv_reference(&m1);
+        assert_eq!(relu_out, hand);
+        // The clamp actually fires on this input (the middle pre-activation
+        // has negative values — the fixtures differ).
+        let plain_out = plain.chain_reference(&input);
+        assert_ne!(relu_out, plain_out);
+
+        // Blob topology: same section sizes as the plain chain; the ONLY
+        // byte difference is inside the middle invariant's PPE words.
+        let blob_r = emit_blob(&model);
+        let blob_p = emit_blob(&plain);
+        assert_eq!(blob_r.len(), blob_p.len());
+        let elf_r = crate::elf::ElfFile::parse(&blob_r).unwrap();
+        let elf_p = crate::elf::ElfFile::parse(&blob_p).unwrap();
+        let inv_r = elf_r.find("task.dpu.invariant.0.0").unwrap();
+        let inv_p = elf_p.find("task.dpu.invariant.0.0").unwrap();
+        assert_eq!(inv_r.data.len(), inv_p.data.len());
+        let diffs: Vec<usize> = (0..inv_r.data.len())
+            .filter(|&k| inv_r.data[k] != inv_p.data[k])
+            .collect();
+        // Middle invariant at byte offset 352; ppe_fp_prelu byte 3 and
+        // ppe_fp_cfg byte 0 within it (the LRELU delta).
+        assert_eq!(
+            diffs,
+            vec![352 + 183, 352 + 184],
+            "unexpected chain+relu blob delta: {diffs:?}"
+        );
+        assert!(barrier_graph_well_formed(&elf_r, 3));
+    }
+
+    // THE milestone fixture: MNIST-12 conv1 + Relu with REAL trained
+    // weights — compiles, carries the post-op, and the Relu'd reference
+    // differs from the unrelu'd one on this input (the clamp fires on
+    // real pre-activations).
+    #[test]
+    fn mnist_conv1_relu_model() {
+        let model = lower_bytes(MNIST_CONV1_RELU).unwrap();
+        let c = &model.convs[0];
+        assert_eq!((c.spec.c_in, c.spec.c_out), (4, 8));
+        assert_eq!((c.spec.kernel_h, c.spec.kernel_w), (5, 5));
+        assert_eq!(c.spec.post_op, crate::workload_dpu_gen::DpuPostOp::Relu);
+        assert_eq!(c.bias.len(), 8);
+        assert_eq!(model.input_dims, [1, 4, 16, 16]);
+        assert_eq!(model.output_dims, [1, 8, 16, 16]);
+        // Real weights: channel 0 nonzero, the zero-padded channels 1..3
+        // exactly zero (the same pins as the unrelu'd fixture).
+        for o in 0..8usize {
+            assert_ne!(c.weight_f32(o, 0, 0, 0), 0.0, "out ch {o}");
+            assert_eq!(c.weight_f32(o, 1, 0, 0), 0.0);
+            assert_eq!(c.weight_f32(o, 2, 0, 0), 0.0);
+            assert_eq!(c.weight_f32(o, 3, 0, 0), 0.0);
+        }
+        // Reference semantics: with all-zero input the output is
+        // max(0, bias[o]) per channel — the real MNIST conv1 bias has
+        // negative entries, so the Relu must zero them.
+        let zero_input = vec![0u16; 16 * 16 * 4];
+        let out = model.chain_reference(&zero_input);
+        for o in 0..8usize {
+            let expected = if c.bias[o] < 0.0 { 0.0 } else { c.bias[o] };
+            assert_eq!(
+                out[o],
+                crate::workload_dpu::f32_to_f16_bits_generic_pub(expected),
+                "out(0,0,{o})"
+            );
+        }
+        assert!(
+            c.bias.iter().any(|&b| b < 0.0),
+            "the real bias must carry negatives for this pin to mean anything"
+        );
     }
 
     /// Decodes the emitted blob's barrier graph and checks the

@@ -293,6 +293,13 @@ def main():
     ap.add_argument("--crop", nargs=2, type=int, metavar=("H", "W"), default=None)
     ap.add_argument("--conv-index", type=int, default=0)
     ap.add_argument(
+        "--relu",
+        action="store_true",
+        help="keep the conv's following Relu as a second node (Conv -> Relu) — "
+        "the compiler folds it into the conv as a PPE post-op "
+        "(attributizePostOp; docs/real-models.md §5)",
+    )
+    ap.add_argument(
         "--pad-channels",
         type=int,
         default=None,
@@ -341,6 +348,7 @@ def main():
 
     # Bias: the conv's 3rd input, or a following constant Add folded in.
     bias_bytes, bias_note = None, "none"
+    relu_follows = False
     if len(conv["inputs"]) >= 3:
         b = g["inits"][conv["inputs"][2]]
         bias_bytes = tensor_f32_bytes(b)
@@ -365,7 +373,19 @@ def main():
                     )
                 bias_bytes = b
                 bias_note = f"Add '{n['name']}' folded as bias"
+                out = n["outputs"][0]
                 break
+        # The --relu emission must mirror the source: a Relu has to
+        # actually follow the conv (through the folded Add) in the model.
+        relu_follows = any(
+            n["op"] == "Relu" and n["inputs"] and n["inputs"][0] == out
+            for n in g["nodes"]
+        )
+    if args.relu and not relu_follows:
+        sys.exit(
+            f"{name}: --relu given but no Relu follows the conv in the source "
+            f"model — the extraction never invents activations"
+        )
 
     # Input dims: from the source model's value info, optionally cropped.
     src_in = next((v for v in g["inputs"] if v["name"] == conv["inputs"][0]), None)
@@ -420,12 +440,20 @@ def main():
     ]
 
     conv_inputs = ["input", "conv.weight"] + (["conv.bias"] if bias_bytes else [])
-    n_out = node("Conv", "Conv", conv_inputs, ["output"], attrs)
+    if args.relu:
+        # Conv -> Relu: the conv writes an internal value, the Relu carries
+        # the graph output (elementwise — same output shape).
+        n_out = node("Conv", "Conv", conv_inputs, ["conv_out"], attrs)
+        n_relu = node("Relu", "Relu", ["conv_out"], ["output"])
+        nodes = [n_out, n_relu]
+    else:
+        n_out = node("Conv", "Conv", conv_inputs, ["output"], attrs)
+        nodes = [n_out]
     inits = [tensor_raw("conv.weight", FLOAT, [out_c, in_c, kh, kw], wbytes)]
     if bias_bytes:
         inits.append(tensor_raw("conv.bias", FLOAT, [out_c], bias_bytes))
     blob = model(
-        [n_out],
+        nodes,
         [value_info("input", FLOAT16, [1, in_c, h, wd])],
         [value_info("output", FLOAT16, [1, out_c, out_h, out_w])],
         inits,
@@ -442,6 +470,7 @@ def main():
             if in_c != in_c_real
             else ")"
         )
+        + ("; followed by Relu (fused as a PPE post-op)" if args.relu else "")
     )
 
 

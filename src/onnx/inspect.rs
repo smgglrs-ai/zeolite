@@ -895,6 +895,7 @@ mod tests {
     const COMPILE_GATE: &[u8] = include_bytes!("testdata/compile_gate.onnx");
     const MATMUL: &[u8] = include_bytes!("testdata/matmul.onnx");
     const MNIST_CONV1: &[u8] = include_bytes!("testdata/mnist_conv1_16x16.onnx");
+    const MNIST_CONV1_RELU: &[u8] = include_bytes!("testdata/mnist_conv1_relu_16x16.onnx");
 
     #[test]
     fn fixtures_inspect() {
@@ -959,6 +960,20 @@ mod tests {
             assert_eq!(c.weight_f32(o, 2, 0, 0), 0.0);
             assert_eq!(c.weight_f32(o, 3, 0, 0), 0.0);
         }
+    }
+
+    #[test]
+    fn mnist_conv1_relu_fixture_fits() {
+        // The conv1+Relu extraction: inspects as Conv + Relu with a FITS
+        // verdict, and the strict compiler accepts it (the Relu folds).
+        let rep = report(MNIST_CONV1_RELU).unwrap();
+        assert!(rep.contains("Relu"), "{rep}");
+        assert!(rep.contains("FITS"), "{rep}");
+        let (compiled, _blob) = crate::onnx::compile::compile_model(MNIST_CONV1_RELU).unwrap();
+        assert_eq!(
+            compiled.convs[0].spec.post_op,
+            crate::workload_dpu_gen::DpuPostOp::Relu
+        );
     }
 
     #[test]
