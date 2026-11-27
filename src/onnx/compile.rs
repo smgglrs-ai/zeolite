@@ -31,9 +31,11 @@
 //!      agent's reference).
 //!   2. single conv node, N=1, NCHW rank 4.
 //!   3. dilations [1,1] — the NCE IDU has no dilation.
-//!   4. C_in <= 4 (cm-compressed packed activations) or C_in a
-//!      multiple of 16 (dense z-line activations). 4 < C_in < 16 needs
-//!      the cm z-group interleave — open item, derivation doc.
+//!   4. C_in <= 16 (any count: C_in == 4 runs cm-compressed packed
+//!      activations; everything else runs the channel-expanded dense
+//!      z-line path — the input DMA scatters the packed user data into
+//!      z-padded 32-B lines, hardware-validated for every C_in in 1..=16)
+//!      or C_in a multiple of 16 above 16 (dense z-lines).
 //!   5. output tile <= 16x16 (single CUBOID_16x16 workload — no tiling).
 //!   6. kernel extents <= 15 (4-bit register fields), pads <= 7
 //!      (3-bit IDU pad counts), strides <= 8 (3-bit field).
@@ -43,12 +45,13 @@
 //! METADATA STRIDES (derivation doc section (e) item 2 + "The
 //! activation layout"): the blob's input TensorRef carries the NCHW
 //! logical dims [1, C, H, W] with the packed strides
-//! [C*H*W, 1, W*C, C] (elements) — for C_in a multiple of 16 this is
-//! exactly the hardware-proven z-line format (one 32-B line per (y,x)
-//! position), for C_in < 16 the cm-compressed packed layout. The user
-//! supplies input data in that physical order; no eltwise reorder task
-//! is emitted (the codegen agent proved this declaration mode
-//! bit-exact on hardware without the eltwise).
+//! [C*H*W, 1, W*C, C] (elements) — the user supplies input data in that
+//! physical packed order. The input DMA moves it into the conv's CMX
+//! activation format: a plain 1-D copy when C_in == 4 (cm-compressed
+//! packed) or C_in is a multiple of 16 (the z-line format IS the packed
+//! order), else a 2-D scatter into z-padded 32-B lines with a zero-pad
+//! tail scatter (the golden dma[7]/[8] forms; no eltwise reorder task
+//! is emitted — both declaration modes are hardware-proven bit-exact).
 
 use crate::onnx::infer;
 use crate::onnx::ir::{AutoPad, ConvSpec, ElemType, ModelIr, TensorData};
@@ -282,12 +285,12 @@ pub fn lower(ir: &ModelIr) -> Result<CompiledConv, CompileError> {
             node_name(conv)
         ));
     }
-    if c_in > 4 && c_in % 16 != 0 {
+    if c_in > 16 && c_in % 16 != 0 {
         return err(format!(
-            "conv '{}': C_in = {c_in} — input channels 5..15 (non-multiple-of-16) need the \
-             cm-compressed z-group interleave, an open item \
-             (docs/dpu-field-derivation.md, 'Open item: cm compression for 4 < C_in < 16'); \
-             supported today: C_in <= 4 (packed) or C_in a multiple of 16 (z-line)",
+            "conv '{}': C_in = {c_in} — input channels above 16 must be a multiple of 16 \
+             (dense z-line activations); 1..=16 are all supported (C_in == 4 runs \
+             cm-compressed, the rest run the channel-expanded dense path — see \
+             docs/dpu-field-derivation.md, 'The 4 < C_in < 16 activation format')",
             node_name(conv)
         ));
     }
@@ -341,7 +344,10 @@ pub fn lower(ir: &ModelIr) -> Result<CompiledConv, CompileError> {
     };
 
     // CMX budget: the fresh plan must fit the workspace.
-    let kg_slot = align_up((c_in * conv.kernel[0] * conv.kernel[1] * 2) as usize, 32);
+    let kg_slot = align_up(
+        spec.kg_ic() * conv.kernel[0] as usize * conv.kernel[1] as usize * 2,
+        32,
+    );
     let n_kg = crate::workload_dpu_gen::align_up(spec.c_out.max(1), 16);
     let plan_end = 0x18600u64
         + align_up(spec.act_region_bytes().max(64), 64) as u64
@@ -643,12 +649,44 @@ mod tests {
         assert!(e.0.contains("dilation"), "{e}");
         m.convs[0].dilations = [1, 1];
 
-        // 4 < C_in < 16.
+        // 4 < C_in < 16: SUPPORTED since the z-group derivation (the
+        // channel-expanded dense path) — it must now lower cleanly.
         m.convs[0].in_channels = 8;
-        let e = lower(&m).unwrap_err();
-        assert!(e.0.contains("C_in = 8"), "{e}");
-        assert!(e.0.contains("z-group"), "{e}");
+        m.inputs[0].dims = vec![1, 8, 8, 8];
+        for t in m.tensors.iter_mut() {
+            if t.name == m.convs[0].weights {
+                t.data = TensorData::F16(vec![0u16; 4 * 8 * 2 * 2]);
+            }
+        }
+        let compiled = lower(&m).expect("C_in = 8 must compile");
+        assert_eq!(compiled.spec.kg_ic(), 16);
+        assert_eq!(compiled.spec.kg_stride(), 16 * 2 * 2 * 2);
         m.convs[0].in_channels = 4;
+        m.inputs[0].dims = vec![1, 4, 8, 8];
+        for t in m.tensors.iter_mut() {
+            if t.name == m.convs[0].weights {
+                t.data = TensorData::F16(vec![0u16; 4 * 4 * 2 * 2]);
+            }
+        }
+
+        // C_in > 16 non-multiple-of-16 stays rejected.
+        m.convs[0].in_channels = 20;
+        m.inputs[0].dims = vec![1, 20, 8, 8];
+        for t in m.tensors.iter_mut() {
+            if t.name == m.convs[0].weights {
+                t.data = TensorData::F16(vec![0u16; 4 * 20 * 2 * 2]);
+            }
+        }
+        let e = lower(&m).unwrap_err();
+        assert!(e.0.contains("C_in = 20"), "{e}");
+        assert!(e.0.contains("multiple of 16"), "{e}");
+        m.convs[0].in_channels = 4;
+        m.inputs[0].dims = vec![1, 4, 8, 8];
+        for t in m.tensors.iter_mut() {
+            if t.name == m.convs[0].weights {
+                t.data = TensorData::F16(vec![0u16; 4 * 4 * 2 * 2]);
+            }
+        }
 
         // output tile too large: 2x2 k, s1 on 20x20 -> 19x19.
         m.inputs[0].dims = vec![1, 4, 20, 20];

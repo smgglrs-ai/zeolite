@@ -107,13 +107,24 @@ pub fn build_nce_weight_table(
             (0..out_c as usize).map(|k| b.elem_f32(k)).collect()
         }
     };
-    let elems_per_kg = (in_c * kh * kw) as usize;
+    let ic_stored = if in_c == 4 {
+        // C_in == 4: the cm-compressed conv stores the real IC
+        // (workload_dpu_gen::DpuConvSpec::is_cm_compressed).
+        in_c as usize
+    } else {
+        // Every other C_in: the channel-EXPANDED align16(IC) — the KG
+        // data is z-padded per kernel position (the dense path;
+        // docs/dpu-field-derivation.md, 'The 4 < C_in < 16 activation
+        // format').
+        crate::workload_dpu_gen::align_up(in_c as usize, 16)
+    };
+    let elems_per_kg = ic_stored * (kh * kw) as usize;
     let slot_bytes = elems_per_kg * 2;
     let slot_bytes = slot_bytes.div_ceil(KG_SLOT_ALIGN) * KG_SLOT_ALIGN;
     let n_kg = KG_COUNT.max(out_c as usize);
 
     // Swizzle OIYX -> [o][yx][i]: position p = slot_elems*o +
-    // (y*kw+x)*in_c + i holds W[o][i][y][x].
+    // (y*kw+x)*ic_stored + i holds W[o][i][y][x].
     let mut data = vec![0u8; n_kg * slot_bytes];
     let oi = |o: usize, i: usize, y: usize, x: usize| -> usize {
         ((o as i64 * in_c + i as i64) * kh + y as i64) as usize * kw as usize + x
@@ -122,7 +133,7 @@ pub fn build_nce_weight_table(
         for y in 0..kh as usize {
             for x in 0..kw as usize {
                 for i in 0..in_c as usize {
-                    let p = (o * slot_bytes) / 2 + (y * kw as usize + x) * in_c as usize + i;
+                    let p = (o * slot_bytes) / 2 + (y * kw as usize + x) * ic_stored + i;
                     let bits = match weights {
                         TensorData::F16(v) => v[oi(o, i, y, x)],
                         TensorData::F32(v) => f32_to_f16_bits(v[oi(o, i, y, x)]),
@@ -268,21 +279,25 @@ mod tests {
             kernel: [1, 2],
         };
         let t = build_nce_weight_table(&data, &conv, None).unwrap();
-        // Slot 0 (o=0) = f16 positions 0..4; slot 1 (o=1) starts at
-        // position kg_slot_bytes/2 = 16.
-        let got: Vec<u16> = (0..4usize)
-            .chain(16..20usize)
+        // C_in = 2 (dense path): ic_stored = 16, so slot 0 (o=0) holds
+        // x=0 at f16 positions 0..1 (i=0..1, z 2..15 zero) and x=1 at
+        // positions 16..17; slot 1 (o=1) starts at kg_slot_bytes/2 = 32
+        // (slot = 16*2 elems * 2 B = 64 B).
+        let got: Vec<u16> = [0usize, 1, 16, 17, 32, 33, 48, 49]
             .map(|p| u16::from_le_bytes(t.swizzled_data[2 * p..2 * p + 2].try_into().unwrap()))
-            .collect();
+            .to_vec();
         let expect: Vec<u16> = [-1.5f32, 300.0, 0.25, -0.0, 2.0, 0.125, -7.5, 64.0]
             .iter()
             .map(|&v| crate::workload_dpu::f32_to_f16_bits_generic_pub(v))
             .collect();
         assert_eq!(got, expect);
+        // The z-pad halves of slot 0's x=0 line are zero.
+        assert!(t.swizzled_data[4..32].iter().all(|&b| b == 0));
     }
 
-    // Larger conv: 8 input channels x 3x3 kernel = 72 f16 = 144 B ->
-    // slot rounds up to 160 B.
+    // Larger conv: 8 input channels x 3x3 kernel — the dense path's
+    // ic_stored = 16 z-pads each kernel position -> slot = 16*9*2 = 288 B
+    // (already 32-aligned).
     #[test]
     fn kg_slot_rounding() {
         let conv = ConvSpec {
@@ -301,12 +316,12 @@ mod tests {
         };
         let data = TensorData::F16(vec![0u16; 4 * 8 * 3 * 3]);
         let t = build_nce_weight_table(&data, &conv, None).unwrap();
-        assert_eq!(t.kg_slot_bytes, 160);
-        assert_eq!(t.swizzled_data.len(), 16 * 160);
+        assert_eq!(t.kg_slot_bytes, 288);
+        assert_eq!(t.swizzled_data.len(), 16 * 288);
         // KG[1] data offset strides by the slot size.
         assert_eq!(
             u32::from_le_bytes(t.kg_table[16..20].try_into().unwrap()),
-            KG_DATA_OFFSET + 160
+            KG_DATA_OFFSET + 288
         );
         // Element count mismatch is rejected.
         let bad = TensorData::F16(vec![0u16; 7]);
