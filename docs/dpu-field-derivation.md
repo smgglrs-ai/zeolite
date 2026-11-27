@@ -63,11 +63,15 @@ and the z_config pattern bits are this compression; the hardware masks the
 z dimension to the real channel count, which is why the stale bytes the
 eltwise chain leaves in the padding region are harmless.
 
-The ODU output is likewise packed when the output's innermost memory dim is
-not 16-aligned — **superdense** mode (`NCESparsity::isSuperdenseRequired`,
-nce_sparsity.cpp:443-451: `inner_dim % alignment != 0`; the golden conv's
-W_out=1 → superdense, `mode=1`). The result DMA reads
-`out_h*out_w*C_out*2` packed bytes at `odu_ac_base`.
+The ODU **output** of a conv is the z-padded `[H][W][align16(C_out)]` line
+layout (32 B per position, C_out real channels first): the buffer's
+innermost dim (C, 16-aligned) never triggers superdensity, so the conv's
+`odu_cfg.mode = 0` (MODE_DENSE) — verified against the golden conv's
+0x06020004. It is the ELTWISE reorder — whose output buffer has W as the
+innermost dim — that runs **superdense** (`mode=1`,
+`NCESparsity::isSuperdenseRequired`, nce_sparsity.cpp:443-451) and writes
+packed data. The result DMA therefore gathers the first `C_out*2` bytes of
+each 32-B ODU line (the golden's e1 is the rows=1 degenerate case).
 
 ## Invariant fields
 
@@ -100,10 +104,10 @@ W_out=1 → superdense, `mode=1`). The result DMA reads
 | `wt_offset` | weights-table CMX base (low 21 bits) | dpu.cpp:114-129 |
 | `odu_cfg.dtype` (bits 0..2) | 4 (`VpuOutputTensorDType::FP16`) | vpu_nce_hw_40xx.h:594; lower_to_registers.hpp:689 |
 | `odu_cfg.write_ac` (bit 17) | 1 | lower_to_registers.hpp:690 |
-| `odu_cfg.mode` (bits 18..19) | 1 (MODE_SUPERDENSE) iff `out_inner_dim % 16 != 0` | isSuperdenseRequired (nce_sparsity.cpp:443-451) → lower_to_registers.hpp:695-697 |
+| `odu_cfg.mode` (bits 18..19) | 0 (MODE_DENSE) for CONV: the ODU output buffer is the z-padded `[H][W][align16(C_out)]` layout whose innermost dim (C, 16-aligned) never triggers `isSuperdenseRequired` (nce_sparsity.cpp:443-451). The golden conv carries mode=0; it is the ELTWISE reorder (packed output, inner dim W) that runs superdense (mode=1) | nce_sparsity.cpp:443-451 → lower_to_registers.hpp:695-697 |
 | `odu_cfg.nthw` (bits 25..26) | 3 (NTHW_16) — CONV workloads are forced `CUBOID_16x16` | workload_split_utils.cpp:164,412; configureDataReuse:97-99 |
 | `odu_cfg.permutation` (bits 27..29) | 0 for conv (NHWC default); 2 (memory order X,Z,Y) for the golden eltwise | configurePermuteMode:108-128 |
-| `te_dim0/1` | `(out tensor X,Y,Z) - 1` where Z = align16(C_out) (z-padded ODU buffer) | configureOutTensorSize:18-80 (from output strides) |
+| `te_dim0/1` | `(out tensor X,Y,Z) - 1` where Z = align16(C_out) (z-padded ODU buffer). Register layout `te_dim_y:13 \| te_dim_z:13` — the z field sits at bit 13 (vpu_nce_hw_40xx.h:161-168), not 14 like tensor_size0's y | configureOutTensorSize:18-80 (from output strides) |
 | `ppe_scale` | mult=1 (bits 16..31), shift=0 | configureIntPPE bypass (FP_FP case) :163-166,244-245 |
 | `ppe_scale_ctrl` | 1 (int scale override; static mult) | lower_to_registers.hpp:563 |
 | `ppe_prelu` | mult=1 (bits 16..26) | configureIntPPE:194 |
@@ -136,8 +140,8 @@ W_out=1 → superdense, `mode=1`). The result DMA reads
 | `var_cfg.next_sram_job_valid` (bit 15) + addr (bits 16..31) | chain to the next variant's CMX slot; 0 for the last | dpu.cpp:267-272; dpu_variant_rewriter.cpp:69-71 |
 | `cbarrier/pbarrier` | dataflow masks (first variant waits, last posts) | lowerToRegBarrierCfgOp…:1006-1042 |
 | `dpu_cfg` bits 0..7 | `start_odu \| start_idu \| idu_auto_upd_0<<6` = 0x43 | dpu_variant_rewriter.cpp:41-44 |
-| `dpu_cfg` bits 16..31 | own encoded variant ptr `((addr >> 5) & 0xFFFF)` | dpu.cpp:260-265 |
-| `te_beg/end` | ODU output subtensor = the workload's out tile ends (inclusive); z end = align16(C_out)-1; x end padded to ≥2 (write granule) | buildODUOutSubtensor:13-25 → lower_to_registers.hpp:857-864 |
+| `dpu_cfg` ptr | own variant pointer under the #E-97614 preemption encoding: `v = (addr & 0x1FFFFF) >> 5`; `(v & ~1) << 16 \| (v & 1) << 14` — the pointer's LSB lands in bit 14, which is why the golden's variant[1] dpu_cfg reads 0x06584043 for slot 0x4020cb20 | relocation_functions.hpp:115-135 (R_VPU_16_LSB_21_RSHIFT_5_LSHIFT_CUSTOM); dpu.cpp:260-265 |
+| `te_beg/end` | ODU output subtensor = the workload's out tile ends (inclusive): `x = W_out-1, y = H_out-1, z = align16(C_out)-1` (z at bit 13 like te_dim) | buildODUOutSubtensor:13-25 → lower_to_registers.hpp:857-864 |
 | `weight_size` | `KX*KY * (C_in < 16 ? 16 : C_in)` | buildIDUWeightSet:50-58 (CONV case) |
 | `weight_num` | `align16(C_out)` | buildIDUWeightSet:40 + lower_to_registers.hpp:837-838 |
 | `weight_start` | KG-table CMX offset (low 21) + `((outStartZ - chOff) % C_out) << 4` (= 0 for a full-C_out workload) | buildIDUWeightSet:29-35; dpu.cpp:228-234 |
@@ -176,7 +180,7 @@ every conv, independent of C_in. The eltwise is forced `CUBOID_8x16`
 |---|---|---|
 | `base_offset_a` | 0x200 | dpu_invariant_rewriter.cpp:188 — the compiler itself pins it ("directly copied from POC runtime", TODO E#82814). No rule exists upstream. |
 | `deprecated_pad` | 0x201 (eltwise), 0x401 (conv) | Cloned verbatim from the golden. The field is `deprecated_[2] + pad_[6]` (vpu_nnrt_common.h); the values look like a barrier group/mask encoding (`group=2,mask=1` / `group=4,mask=1`, cf. `reduceWaitMaskTo8bit`, lower_to_registers.hpp:751-756) but the modern compiler writes `barriers_sched` separately and leaves this zero — the golden's non-zero tail is a legacy emitters' artifact with no computation to translate. |
-| `te_end_x` padding | x extent = max(W_out, 2) | The golden conv (W_out=1) carries te_end_x=1. Not derivable from workload_split_utils (tile W=1 → inclusive end 0). Best hypothesis: the ODU/superdense write granule (4 B = 2 f16) forces the subtensor to an even x extent. For even W_out (the second data point) every hypothesis coincides. |
+| `te_end_x` (resolved) | x = W_out-1 | Initially mis-read as padded: the golden CONV variant leaves te_end1 = 0 (W_out=1); the "x=1" in the decode table belongs to the ELTWISE variant (its tensor W=2). No padding rule exists. |
 | `hwp_cmx_mem_addr` | 0x02000c00 | The profiling buffer CMX slot — an allocation-policy output of the compiler's profiling pass, derived from the network's profiling pool layout. Cloned; the gen path keeps the same workspace slot. |
 
 ## What is NOT generalized
