@@ -27,10 +27,14 @@
 //!
 //! Supported family: f16 CONV, dense weights, no sparsity / SE tables,
 //! single cluster, one workload covering the whole output. The input is
-//! declared in the conv's native packed-NHWC layout (cm-compressed
-//! channels, C_in < 16 — see the derivation doc's activation-layout
-//! section); the compiler's NCHW->NHWC eltwise reorder is not generalized
-//! (see "What is NOT generalized" in the doc).
+//! declared in the conv's native packed-NHWC user layout; the input DMA
+//! moves it into the conv's CMX activation format — a plain 1-D copy
+//! when cm-compressed (C_in == 4, packed activations) or when C_in is a
+//! multiple of 16 (the z-line format IS the packed order), else a 2-D
+//! scatter into z-padded 32-B lines (see the derivation doc's "The
+//! 4 < C_in < 16 activation format" section); the compiler's
+//! NCHW->NHWC eltwise reorder is not generalized (see "What is NOT
+//! generalized" in the doc).
 
 #![allow(dead_code)]
 
@@ -89,12 +93,29 @@ impl DpuConvSpec {
     /// C_in*KH*KW (144) != align16(C_in) (16), C_out == 16 and a 3x3
     /// window with padding — every degenerate coincidence of the golden
     /// shape is broken, so a hardware PASS here proves the generalization.
-    /// (An 8-channel variant is the follow-up: the cm-compressed z-group
-    /// interleaving for 4 < C_in < 16 is probed but not yet derived — see
-    /// the derivation doc's open-items section.)
     pub fn second() -> Self {
         DpuConvSpec {
             c_in: 16,
+            c_out: 16,
+            kernel_h: 3,
+            kernel_w: 3,
+            stride_y: 1,
+            stride_x: 1,
+            pad_top: 1,
+            pad_bottom: 1,
+            pad_left: 1,
+            pad_right: 1,
+            in_h: 8,
+            in_w: 8,
+        }
+    }
+
+    /// The z-group gate shape: 8->16ch (the open 4 < C_in < 16 band), 3x3,
+    /// pad 1, 8x8 input. Same geometry as `second()` so the only variable
+    /// is the activation/KG format (see `is_cm_compressed`).
+    pub fn zgroup() -> Self {
+        DpuConvSpec {
+            c_in: 8,
             c_out: 16,
             kernel_h: 3,
             kernel_w: 3,
@@ -124,9 +145,24 @@ impl DpuConvSpec {
         self.out_h() * self.out_w() * self.c_out * 2
     }
     /// KG data stride in bytes = weightPtrStep = IC*KY*KX*eltSize
-    /// (nce_sparsity.cpp:120-140).
+    /// (nce_sparsity.cpp:120-140) where IC is the STORED input-channel
+    /// count: the real C_in when cm-compressed (golden: 4*2*2*2 = 32 B),
+    /// else the channel-EXPANDED align16(C_in) — the ExpandActivationChannels
+    /// padding reaches the weights tensor too (the oracle c8 blob's
+    /// weight_size = 9*16 and the c16 hardware validation's z-padded
+    /// [KY*KW][16 z] KG layout, stride 16*KY*KW*2).
     pub fn kg_stride(&self) -> usize {
-        self.c_in * self.kernel_h * self.kernel_w * 2
+        self.kg_ic() * self.kernel_h * self.kernel_w * 2
+    }
+    /// The stored input-channel count of the KG data (and the z stride of
+    /// the activation lines): the real C_in when cm-compressed, else
+    /// align16(C_in) (is_cm_compressed documents the rule).
+    pub fn kg_ic(&self) -> usize {
+        if self.is_cm_compressed() {
+            self.c_in
+        } else {
+            align_up(self.c_in.max(1), 16)
+        }
     }
     /// KG table entry count = weight_num = align16(C_out)
     /// (buildIDUWeightSet:40, lower_to_registers.hpp:837-838).
@@ -134,8 +170,11 @@ impl DpuConvSpec {
         align_up(self.c_out.max(1), 16)
     }
     /// tensor_size_z: 16 when cm-compressed (InputLayerCfg forces it,
-    /// lower_to_registers.hpp:244), else the real channel count
-    /// (IDUInActivationsOp, lower_to_registers.hpp:220).
+    /// lower_to_registers.hpp:244), else the real (channel-expanded)
+    /// channel count (IDUInActivationsOp, lower_to_registers.hpp:220).
+    /// For 4 < C_in < 16 the count is the EXPANDED 16 (the oracle blobs'
+    /// tensor_size1 for C_in = 1..15 is 16 — the compiler pads, it does
+    /// not compress; see is_cm_compressed).
     pub fn tensor_z(&self) -> u32 {
         if self.c_in < 16 {
             16
@@ -143,10 +182,46 @@ impl DpuConvSpec {
             self.c_in as u32
         }
     }
-    /// cm_sp_pattern = (1 << C_in) - 1 when C_in < VPU_CHANNEL_ALIGNMENT,
-    /// else absent (bufferize_vpu_nce_ops_interface.cpp:485-490).
+    /// cm compression selection — THE Z-GROUP RULE (derived 2026-11-27,
+    /// compiler-as-oracle + source). For f16 convs with dense const
+    /// weights (this generator's family), the compiler compresses the
+    /// input channels ONLY at exactly C_in == VPU_COMPRESSED_INPUT_CHANNEL_NUM
+    /// (4): IE::AlignedChannelsOpModel::getInputChannelAlignment
+    /// (NPU37XX/dialect/IE/interfaces/aligned_channels_ops.cpp:57-58,
+    /// registered for NPU40XX by NPU40XX/interfaces_registry.cpp:38;
+    /// nce_invariant.hpp:37 VPU_COMPRESSED_INPUT_CHANNEL_NUM = 4) returns 4
+    /// for inputC == 4 with a const filter, which routes the conv through
+    /// NCECompressConvolutionOp (packed activation, cm_sp_pattern =
+    /// (1<<C_in)-1, layer1 bits). The C_in < 4 arms of the same function
+    /// require !isFP16 (or the FP16_COMPRESSED_CONV constraint, default
+    /// off) — f16 never takes them. Every OTHER C_in < 16 returns
+    /// getAlignment(f16) = 16, so the ExpandActivationChannels pass
+    /// (IE/transforms/passes/expand_activation_channels.cpp) pads the
+    /// activation to 16 channels and the conv runs the DENSE z-line path.
+    ///
+    /// Oracle evidence (the real driver compiler, v1.39.1
+    /// intel-driver-compiler-npu, compiler id fb82376a2ea = this repo's
+    /// npu_compiler checkout, fed 3x3 pad-1 8x8 f16 convs via vcl): the
+    /// conv invariant/variant for C_in in {1,2,3,5,6,7,8,9,10,12,15,16}
+    /// all carry z_config = 0x80000000 (NO cm pattern), no layer1 bits,
+    /// tensor_size_z = 16, workload_size_z = 16, weight_size = KY*KX*16 —
+    /// the dense format; only C_in = 4 carries z_config = 0x8001e000
+    /// (pattern 0xF) + layer1_wt_sp_ins + layer1_cmp_en.
+    ///
+    /// This dissolves the old open item ("the cm-compression z-group
+    /// interleaving for 4 < C_in < 16"): the current compiler never emits
+    /// that format. The z-group stepper association observed in the old
+    /// C_in = 8 delta probes was an artifact of the generator FORCING
+    /// pattern 0xFF (the pre-2026 reading of bufferize:485-490, which
+    /// only fires when the input tensor still has C < 16 at bufferization
+    /// — never the case for 4 < C_in < 16 f16).
+    pub fn is_cm_compressed(&self) -> bool {
+        self.c_in == 4
+    }
+    /// cm_sp_pattern = (1 << C_in) - 1 when compressed
+    /// (bufferize_vpu_nce_ops_interface.cpp:485-490 + is_cm_compressed).
     pub fn cm_sp_pattern(&self) -> u32 {
-        if self.c_in < 16 {
+        if self.is_cm_compressed() {
             (1u32 << self.c_in) - 1
         } else {
             0
@@ -161,10 +236,15 @@ impl DpuConvSpec {
     pub fn is_superdense(&self) -> bool {
         self.out_w() % 16 != 0
     }
-    /// weight_size = KX*KY * (C_in < 16 ? 16 : C_in)
-    /// (buildIDUWeightSet:50-58, CONV case).
+    /// weight_size = KX*KY * IC_stored (buildIDUWeightSet:50-58, CONV case;
+    /// IC_stored = the channel-EXPANDED input count — 16 for the compressed
+    /// golden's InputLayerCfg view, align16(C_in) on the dense path).
     pub fn weight_size(&self) -> u32 {
-        let per_kg = if self.c_in < 16 { 16 } else { self.c_in };
+        let per_kg = if self.is_cm_compressed() {
+            16
+        } else {
+            align_up(self.c_in.max(1), 16)
+        };
         (self.kernel_w * self.kernel_h * per_kg) as u32
     }
 }
@@ -339,7 +419,7 @@ pub fn gen_conv_invariant(
     kpc |= 1 << 15; // act_dense
     kpc |= 1 << 16; // wt_dense
     kpc |= 1 << 21; // dynamic_bw_en (CONV)
-    if spec.c_in < 16 {
+    if spec.is_cm_compressed() {
         kpc |= 1 << 23; // layer1_wt_sp_ins (InputLayerCfg present)
         kpc |= 1 << 24; // layer1_cmp_en (inputChannelsCompression)
     }
@@ -504,13 +584,17 @@ pub fn build_constant_data_gen(
     let total = align_up(kg_table_off + spec.kg_count() * 16, 64);
     let mut c = vec![0u8; total];
     // KG data: KG o at +kg_data_off + kg_stride*o; element
-    // p = C_in*(ky*KW + kx) + i holds W[o][i][ky][kx] (the NCE [o][YX][I]
-    // swizzle; golden p = 16*o + 4*(2y+x) + i).
+    // p = IC_stored*(ky*KW + kx) + i holds W[o][i][ky][kx] (the NCE
+    // [o][YX][I] swizzle; golden p = 16*o + 4*(2y+x) + i). IC_stored is the
+    // real C_in when cm-compressed, else align16(C_in) — the dense path's
+    // KG data is z-padded per kernel position (validated for C_in = 16;
+    // oracle c8 weight_size = 9*16 says the same for C_in = 8).
+    let ic_stored = spec.kg_ic();
     for o in 0..spec.c_out {
         for ky in 0..spec.kernel_h {
             for kx in 0..spec.kernel_w {
                 for i in 0..spec.c_in {
-                    let p = spec.c_in * (ky * spec.kernel_w + kx) + i;
+                    let p = ic_stored * (ky * spec.kernel_w + kx) + i;
                     let off = kg_data_off + spec.kg_stride() * o + 2 * p;
                     let bits =
                         crate::workload_dpu::f32_to_f16_bits_generic_pub(weight(o, i, ky, kx));
@@ -610,6 +694,13 @@ const DMA_CFG_1D_KGTAB: u64 = 0x000B_0000_BFFF_F000;
 const DMA_CFG_1D_RESULT: u64 = 0x0001_0000_BFFF_F000;
 /// 2D output gather (the golden dma0.1[0] reorder word: rwf_en).
 const DMA_CFG_2D_GATHER: u64 = 0x0009_0000_BFFF_F001;
+/// 2D activation swizzle (the golden dma0.0[7] word: rwf_en — a packed
+/// source split into per-position rows at the z-line stride). Used by the
+/// dense (channel-expanded) input path.
+const DMA_CFG_2D_ACT_SWIZZLE: u64 = 0x0003_0000_BFFF_F001;
+/// 2D zero-pad scatter (the golden dma0.0[8] word: rws_en — a flat zero
+/// region split into per-line tail rows at the z-line stride).
+const DMA_CFG_2D_PAD_SCATTER: u64 = 0x0005_0000_BFFF_F001;
 
 /// Emits a single-DPU-task conv blob for the spec. Topology (virtual
 /// barrier ids; identity real-id map):
@@ -698,28 +789,81 @@ pub fn build_dpu_blob_gen_data(
         }
     };
     let (kg_bytes, kg_tab_bytes) = (kg_bytes as u32, kg_tab_bytes as u32);
+    // d3: the user input (packed NHWC) -> the activation region. Two forms:
+    // - cm-compressed (C_in == 4): the activation IS packed NHWC — a plain
+    //   1-D copy (the golden's d3).
+    // - dense (every other C_in): the activation is z-padded 32-B lines —
+    //   a 2-D scatter, the golden dma[7] "act swizzle" form (rwf_en,
+    //   width_src = total packed bytes, width_dst = C_in*2 payload,
+    //   dst rows = H*W at 32-B line stride). The zero tails of the lines
+    //   come from d4.
+    // d4: the activation zero pad:
+    // - compressed: a flat 1-D tail copy past act_bytes (golden d4 form).
+    // - dense: a 2-D per-line tail scatter, the golden dma[8] "pad scatter"
+    //   form (rws_en, width_dst = (line - C_in*2) payload at 32-B stride,
+    //   dst = act + C_in*2) — degenerates to the flat 1-D copy when the
+    //   pad width is zero (C_in a multiple of 16, e.g. second()).
+    let line_bytes = align_up(spec.c_in.max(1), 16) * 2;
+    let dense_pad = !spec.is_cm_compressed() && line_bytes > spec.c_in * 2;
+    let (d3, d4) = if dense_pad {
+        let payload = (spec.c_in * 2) as u32;
+        let rows = (spec.in_h * spec.in_w) as u32;
+        let d3 = DmaDescriptor40xx {
+            cfg: DMA_CFG_2D_ACT_SWIZZLE,
+            width_src: act_bytes as u32,
+            width_dst: payload,
+            src_word: 0,
+            dst_word: plan.act_addr,
+            barrier: [2, 1, 0, 0],
+            dim_size_1_src: 0,
+            dim_size_1_dst: rows - 1,
+            stride_src_1: 0,
+            stride_dst_1: line_bytes as u32,
+            ..Default::default()
+        };
+        let pad_payload = (line_bytes - spec.c_in * 2) as u32;
+        let d4 = DmaDescriptor40xx {
+            cfg: DMA_CFG_2D_PAD_SCATTER,
+            width_src: pad_bytes as u32,
+            width_dst: pad_payload,
+            src_word: 0,
+            dst_word: plan.act_addr + (spec.c_in * 2) as u64,
+            barrier: [2, 0, 0, 0],
+            dim_size_1_src: 0,
+            dim_size_1_dst: rows - 1,
+            stride_src_1: 0,
+            stride_dst_1: line_bytes as u32,
+            ..Default::default()
+        };
+        (d3, d4)
+    } else {
+        (
+            mk(
+                DMA_CFG_1D_COPY,
+                act_bytes as u32,
+                act_bytes as u32,
+                0,
+                plan.act_addr,
+                2,
+                1,
+            ), // d3
+            mk(
+                DMA_CFG_1D_COPY,
+                pad_bytes as u32,
+                pad_bytes as u32,
+                0,
+                plan.act_addr + act_bytes as u64,
+                2,
+                0,
+            ), // d4
+        )
+    };
     let dma00 = [
         mk(DMA_CFG_1D_COPY, 352, 352, 0, plan.invariant_addr, 0, 0), // d0
         mk(DMA_CFG_1D_COPY, 224, 224, 0, plan.variant_addr, 0, 0),   // d1
         mk(DMA_CFG_B0_TICK, 0, 0, 0, 0, 1, 0),                       // d2 (b0)
-        mk(
-            DMA_CFG_1D_COPY,
-            act_bytes as u32,
-            act_bytes as u32,
-            0,
-            plan.act_addr,
-            2,
-            1,
-        ), // d3
-        mk(
-            DMA_CFG_1D_COPY,
-            pad_bytes as u32,
-            pad_bytes as u32,
-            0,
-            plan.act_addr + act_bytes as u64,
-            2,
-            0,
-        ), // d4
+        d3,
+        d4,
         mk(
             DMA_CFG_1D_WT,
             kg_bytes,
@@ -1659,5 +1803,163 @@ mod tests {
         assert_eq!(dst(4), plan.act_addr + spec.act_bytes() as u64);
         assert_eq!(dst(5), plan.wt_base + plan.kg_data_off as u64);
         assert_eq!(dst(6), plan.kg_table_addr);
+    }
+
+    // --- the z-group rule (2026-11-27): format selection + oracle fixtures ---
+
+    /// The format-selection table the real compiler obeys (f16, dense
+    /// const weights): cm compression at exactly C_in == 4, the dense
+    /// channel-expanded path everywhere else below 16 —
+    /// aligned_channels_ops.cpp:57-58 + expand_activation_channels.cpp,
+    /// oracle-verified for C_in 1..16 (see is_cm_compressed's doc).
+    #[test]
+    fn zgroup_format_selection() {
+        for c_in in 1..=16usize {
+            let spec = DpuConvSpec {
+                c_in,
+                ..DpuConvSpec::zgroup()
+            };
+            let compressed = c_in == 4;
+            assert_eq!(spec.is_cm_compressed(), compressed, "C_in={c_in}");
+            assert_eq!(
+                spec.cm_sp_pattern(),
+                if compressed { 0xF } else { 0 },
+                "C_in={c_in}"
+            );
+            assert_eq!(
+                spec.kg_ic(),
+                if compressed { c_in } else { 16 },
+                "C_in={c_in}"
+            );
+            assert_eq!(
+                spec.kg_stride(),
+                (if compressed { c_in } else { 16 }) * 9 * 2,
+                "C_in={c_in}"
+            );
+            // tensor_size_z / workload_size_z are the expanded 16 for every
+            // C_in < 16 (the oracle blobs' tensor_size1 == 16 throughout).
+            assert_eq!(spec.tensor_z(), 16, "C_in={c_in}");
+            // weight_size = KY*KX*IC_stored.
+            assert_eq!(spec.weight_size(), 9 * if compressed { 16 } else { 16 });
+            // The activation region is the z-padded line extent.
+            assert_eq!(spec.act_region_bytes(), 8 * 8 * 32);
+        }
+        // The invariant's layer1 bits (layer1_wt_sp_ins + layer1_cmp_en)
+        // are compression-only: the zgroup (C_in=8) invariant must NOT
+        // carry them, the golden (C_in=4) must.
+        let mk = |c_in: usize| {
+            let spec = DpuConvSpec {
+                c_in,
+                ..DpuConvSpec::zgroup()
+            };
+            let plan = DpuCmxPlan::for_spec(&spec, 1, 1);
+            let task = DpuTaskCfg {
+                inv_idx: 0,
+                workload_id: 0,
+                wait_mask_lo: 0x2,
+                post_mask_lo: 0x4,
+                deprecated_pad: 0x401,
+                next_variant_addr: None,
+            };
+            gen_conv_invariant(&spec, &plan, &task).registers
+        };
+        let z = mk(8);
+        let (kpc_z, zcfg_z) = (z.kernel_pad_cfg, z.z_config);
+        assert_eq!(kpc_z & ((1 << 23) | (1 << 24)), 0);
+        assert_eq!(zcfg_z, 0x8000_0000);
+        let g = mk(4);
+        let (kpc_g, zcfg_g) = (g.kernel_pad_cfg, g.z_config);
+        assert_eq!(kpc_g & ((1 << 23) | (1 << 24)), (1 << 23) | (1 << 24));
+        assert_eq!(zcfg_g, 0x8000_0000 | (0xF << 13));
+    }
+
+    /// The REAL compiler's own output for the 8->16ch 3x3 pad-1 8x8 conv
+    /// (the oracle blob, see is_cm_compressed's doc): the conv
+    /// invariant/variant pin the format — no cm pattern, no layer1 bits,
+    /// tensor_z 16, weight_size 9*16, KG count 16, workload z 16. The
+    /// fixtures are the decoded sections of the compiler-emitted blob
+    /// (task.dpu.invariant.0.0[2] / task.dpu.variant.0.0[2]).
+    #[test]
+    fn zgroup_oracle_c8_fixture() {
+        let inv_bytes = include_bytes!("dpu_zgroup_oracle_c8_invariant.bin");
+        let var_bytes = include_bytes!("dpu_zgroup_oracle_c8_variant.bin");
+        let inv: &VpuDPUInvariant = unsafe { &*(inv_bytes.as_ptr() as *const VpuDPUInvariant) };
+        let var: &VpuDPUVariant = unsafe { &*(var_bytes.as_ptr() as *const VpuDPUVariant) };
+        let r = inv.registers;
+        // 3x3 kernel, dynamic_bw, rst_ctxt — but NO layer1 bits and NO
+        // cm pattern: the dense channel-expanded path.
+        let (kpc, zcfg, ts1, act0) = (
+            r.kernel_pad_cfg,
+            r.z_config,
+            r.tensor_size1,
+            r.act_offset[0],
+        );
+        assert_eq!((kpc >> 5) & 0xF, 3);
+        assert_eq!((kpc >> 9) & 0xF, 3);
+        assert_eq!(kpc & ((1 << 23) | (1 << 24)), 0);
+        assert_eq!(zcfg, 0x8000_0000);
+        // The channel-expanded tensor view: Z = 16 for C_in = 8.
+        assert_eq!(ts1, 16);
+        assert_eq!(act0, 0x18c00);
+        let vr = var.registers;
+        // workload z = 16; weight_size = 9*16 (KY*KX*IC_stored);
+        // weight_num = align16(C_out) = 16; output tile z = 15.
+        let (ws1, wsize, wnum, wstart, te_e0) = (
+            vr.workload_size1,
+            vr.weight_size,
+            vr.weight_num,
+            vr.weight_start,
+            vr.te_end0,
+        );
+        assert_eq!(ws1 & 0x3FFF, 16);
+        assert_eq!(wsize, 144);
+        assert_eq!(wnum, 16);
+        assert_eq!(wstart, 0x18000);
+        assert_eq!((te_e0 >> 13) & 0x1FFF, 15);
+    }
+
+    /// The generated z-group blob: the input DMA pair is the 2-D
+    /// scatter + per-line pad scatter (the golden dma[7]/[8] forms), and
+    /// the KG data region is z-padded (stride 288 B for 8ch 3x3).
+    #[test]
+    fn zgroup_blob_scatter_and_roundtrip() {
+        let spec = DpuConvSpec::zgroup();
+        let blob = build_dpu_blob_gen(
+            &spec,
+            &DpuGenConfig {
+                input_name: "input",
+                output_name: "output",
+            },
+        );
+        let elf = ElfFile::parse(&blob).unwrap();
+        let d00 = elf.find("task.dma.0.0").unwrap();
+        let d = &d00.data;
+        let cfg = |i: usize| u64::from_le_bytes(d[i * 224 + 16..i * 224 + 24].try_into().unwrap());
+        let w = |i: usize, o: usize| {
+            u32::from_le_bytes(d[i * 224 + o..i * 224 + o + 4].try_into().unwrap())
+        };
+        // d3: 2-D act swizzle — packed 1024 B source, 16-B payload rows at
+        // 32-B line stride.
+        assert_eq!(cfg(3), 0x0003_0000_BFFF_F001);
+        assert_eq!(w(3, 24), 1024); // width_src = H*W*C_in*2
+        assert_eq!(w(3, 28), 16); // width_dst = C_in*2
+        assert_eq!(w(3, 100), 63); // dim_size_1_dst = H*W-1
+        assert_eq!(w(3, 108), 32); // stride_dst_1 = the z-line stride
+                                   // d4: 2-D pad scatter — 1024 B of zeros, 16-B tail rows at 32-B
+                                   // stride, starting C_in*2 into each line.
+        assert_eq!(cfg(4), 0x0005_0000_BFFF_F001);
+        assert_eq!(w(4, 24), 1024); // H*W*(16-C_in)*2
+        assert_eq!(w(4, 28), 16); // line tail payload
+        assert_eq!(w(4, 100), 63);
+        assert_eq!(w(4, 108), 32);
+        // The KG data region: 16 KGs x 288 B (z-padded per position).
+        let plan = DpuCmxPlan::for_spec(&spec, 1, 1);
+        assert_eq!(
+            plan.kg_data_off as usize + spec.kg_count() * spec.kg_stride(),
+            0x240 + 16 * 288
+        );
+        // The user-facing contract is unchanged: packed-NHWC input/output.
+        let mi = elf.find("program.mapped_inference").unwrap();
+        assert!(mi.data.len() >= 1728);
     }
 }
