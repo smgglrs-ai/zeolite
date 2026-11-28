@@ -1307,9 +1307,8 @@ pub fn build_layer_blob(spec: &QwenLayerSpec, m: usize) -> Vec<u8> {
         }
         | (1 << b_in);
     for head in 0..qh {
-        let g = spec.group_of(head);
         let mm = DpuMatMulSpec {
-            m: 1,
+            m,
             k: hd,
             n: s,
             stream: None,
@@ -1367,7 +1366,7 @@ pub fn build_layer_blob(spec: &QwenLayerSpec, m: usize) -> Vec<u8> {
     for head in 0..qh {
         let g = spec.group_of(head);
         let mm = DpuMatMulSpec {
-            m: 1,
+            m,
             k: s,
             n: hd,
             stream: None,
@@ -1452,7 +1451,7 @@ pub fn build_layer_blob(spec: &QwenLayerSpec, m: usize) -> Vec<u8> {
     // the up projection
     {
         let mm = DpuMatMulSpec {
-            m: 1,
+            m,
             k: h,
             n: inter,
             stream: None,
@@ -1484,7 +1483,7 @@ pub fn build_layer_blob(spec: &QwenLayerSpec, m: usize) -> Vec<u8> {
     // the down projection
     {
         let mm = DpuMatMulSpec {
-            m: 1,
+            m,
             k: inter,
             n: h,
             stream: None,
