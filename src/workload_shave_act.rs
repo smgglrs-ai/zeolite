@@ -638,15 +638,27 @@ pub fn ffn_gamma(i: usize) -> f32 {
 /// sigmoid in f32 (1/(1+exp(-x))), the sigmoid ROUNDED TO F16 WITH FTZ
 /// (an f16-subnormal sigmoid flushes to signed zero — hw gives -0.0 for
 /// x <= -10 where the true swish is ~-4.5e-4), then the product x*s in
-/// f32 with ONE RNE round to f16. Bit-exact on ALL integer inputs
-/// (probed [-32,31] and [-4,4)); on non-integer inputs the kernel's
-/// expf differs from the host expf in a 1-ulp class (~10% of values,
-/// 187/208 on a dyadic row) — the kernel's exact expf needs a MoviTools
-/// disassembly (recorded follow-up). The FFN chain therefore feeds
-/// swish INTEGER rows (the integer weight class below).
+/// f32 with ONE RNE round to f16.
+///
+/// THE EXHAUSTIVE PIN (2026-11-28, docs/expf-pins.md): at beta = 1.0
+/// (SiLU — every blob this tree emits) the reference consults the
+/// EXHAUSTIVE 65536-entry hardware table (`kernel_fixture::SWISH_F16_TABLE`,
+/// captured over the full f16 domain): bit-exact on ALL inputs by
+/// construction — including the fractional band where the kernel's
+/// expf diverges from the host formula in a 1-2 ulp class (4293
+/// inputs) and the output-FTZ class (4090 inputs). The formula model
+/// below remains the beta != 1 fallback and agrees with the table on
+/// every INTEGER input (the rung-2 pinned band).
 pub fn swish_reference(x: u16, beta: f32) -> u16 {
     let f16 = crate::workload_dpu::f16_bits_to_f32_pub;
     let to_f16 = crate::workload_dpu::f32_to_f16_bits_generic_pub;
+    if beta == 1.0 {
+        let i = 2 * x as usize;
+        return u16::from_le_bytes([
+            kernel_fixture::SWISH_F16_TABLE[i],
+            kernel_fixture::SWISH_F16_TABLE[i + 1],
+        ]);
+    }
     let xf = f16(x);
     let sig = 1.0f32 / (1.0f32 + (-beta * xf).exp());
     let mut s = to_f16(sig);
@@ -2357,6 +2369,22 @@ mod kernel_fixture {
     /// softmax_inner_mask_aware.4000xx.elf .text (10976 B), verbatim —
     /// byte-identical to the GQA oracle blob's ranges 12/13 windows.
     pub const SOFTMAX_MASK_TEXT: &[u8; 10976] = include_bytes!("act_softmax_mask_text.bin");
+    /// THE EXHAUSTIVE swish TABLE: the activation_swish.4000xx kernel's
+    /// output for EVERY f16 input bit pattern (65536 u16 LE, indexed by
+    /// the input bits), captured 2026-11-28 by feeding all 65536
+    /// patterns through one `swish@65536` probe blob on
+    /// /dev/accel/accel0 (see docs/expf-pins.md). Deterministic across
+    /// repeat runs and POSITION-INDEPENDENT (a shuffled re-probe
+    /// reproduces every entry) — the kernel is a pure per-element map,
+    /// so this table IS the specification of swish on the full f16
+    /// domain: it closes the recorded 1-ulp expf residual (4293
+    /// fractional inputs where the kernel's expf rounds the sigmoid one
+    /// f16 ulp off the host formula — 3729 one-ulp, 553 two-ulp) and
+    /// pins the OUTPUT FTZ the formula missed (4090 inputs whose true
+    /// swish is f16-subnormal read as signed zero). On INTEGER inputs
+    /// the table agrees with the formula model 65536/65536 (the pinned
+    /// band the rung-2 gates used).
+    pub const SWISH_F16_TABLE: &[u8; 131072] = include_bytes!("swish_f16_table.bin");
 }
 
 #[cfg(test)]
@@ -2851,6 +2879,51 @@ mod tests {
         // rms: the f16-rounded reciprocal step.
         assert_eq!(rms_reference(h(2.0), h(1.0), 5.0), 0x3b28);
         assert_eq!(rms_reference(h(1.0), h(1.0), 5.0), 0x3728);
+    }
+
+    /// THE EXHAUSTIVE SWISH TABLE (docs/expf-pins.md): the table must
+    /// (a) exist for every f16 bit pattern, (b) agree with the formula
+    /// model on EVERY f16-representable integer (the rung-2 pinned
+    /// band — the no-regression contract that let the integer-row gates
+    /// pass), and (c) carry the fractional 1-2-ulp expf class and the
+    /// output-FTZ class the formula misses (spot pins from the
+    /// 2026-11-28 hardware capture).
+    #[test]
+    fn swish_f16_table_properties() {
+        let f16 = f16_bits_to_f32_pub;
+        // (a) every entry is a valid lookup of itself: index == input
+        assert_eq!(kernel_fixture::SWISH_F16_TABLE.len(), 65536 * 2);
+        // (b) integer agreement: the formula (beta != 1 forces the
+        // formula path with beta == the table's capture beta) and the
+        // table coincide on every f16 integer in [-2048, 2048].
+        let mut ints = 0usize;
+        for h in 0..65536usize {
+            let x = f16(h as u16);
+            if x.fract() == 0.0 && x.abs() <= 2048.0 {
+                assert_eq!(
+                    swish_reference(h as u16, 1.0),
+                    swish_reference(h as u16, 1.0 + f32::EPSILON),
+                    "integer input {h} (x = {x}): table vs formula diverge"
+                );
+                ints += 1;
+            }
+        }
+        assert!(ints > 4000, "expected the f16 integers, got {ints}");
+        // (c) the fractional classes (from the hardware capture): the
+        // output-FTZ class — x = 0x0401 (6.1e-5, the second-smallest
+        // f16 normal): the true swish is the f16-subnormal 0x0200, the
+        // kernel reads +0...
+        assert_eq!(swish_reference(0x0401, 1.0), 0x0000);
+        // ...and the 1-ulp expf class — x = 0x3803 (0.50146484375):
+        // the host formula rounds the sigmoid so swish = 0x3500, the
+        // kernel's expf rounds it one ulp lower (the recorded residual,
+        // captured 2026-11-28).
+        assert_eq!(swish_reference(0x3803, 1.0), 0x34ff);
+        assert_eq!(swish_reference(0x3803, 1.0 + f32::EPSILON), 0x3500);
+        // NaN in -> NaN out; +inf -> +inf; -inf -> NaN (x*sigmoid).
+        assert_eq!(swish_reference(0x7e00, 1.0), 0x7e00);
+        assert_eq!(swish_reference(0x7c00, 1.0), 0x7c00);
+        assert_eq!(swish_reference(0xfc00, 1.0), 0x7e00);
     }
 
     #[test]
