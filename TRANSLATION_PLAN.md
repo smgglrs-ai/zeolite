@@ -991,3 +991,27 @@ KV pairs of the real layer), the branch topology (the Q/K/V/O fan-out),
 and kv_append's slot layout (kv_index) as the read-side contract — see
 docs/decode-window.md §4.
 
+
+## Stage 13-attn — the ATTENTION BLOCK (LLM ladder rung 4)
+
+**LANDED (2026-11-28).** The attention chain on the NPU,
+hardware-verified bit-exactly: RoPE (the prebuilt `rope_ilv` SHAVE
+kernel, ABI oracle-pinned + f16 model hardware-pinned), the masked
+softmax (`softmax_inner_mask_aware` — the mask is a THRESHOLD on input
+values riding the packed padSize attr; the kernel reads the two attrs
+as u32s; the numerics pin = f16 arg / f16 exp with FTZ / f32 sum /
+f16 quotient with FTZ; a recorded expf residual on fractional args),
+and the M-GEMM ([M,K]x[K,N] with M on the conv framing's Y axis).
+The rung gate: the full attention step (Q/K/V proj -> RoPE -> QK^T
+over the live KV window -> eltwise mask -> masked softmax -> PV -> O
+proj) as a static-shape blob driven through the 8-step decode loop —
+every step, all six outputs (new_kv, attn_out, and the four debug
+intermediates) BIT-EXACT vs the CPU reference. THE LIVE-WEIGHT TRICK:
+the QK^T/PV KG table descriptors point through wt_offset INTO the
+kv_history CMX region (K row-major, V transposed per head). Modules:
+`workload_rope.rs`, `workload_softmax.rs`, `workload_attn.rs`, the
+`m` field of `DpuMatMulSpec`; harnesses `exec-rope`, `exec-softmax`,
+`exec-attn` (ZEOLITE_MM_SPEC=MxKxN for the M-GEMM). The ABIs, the
+kernel models, the data contract (integer scores -> integer softmax
+args = the expf's exact band), the gates, and the rung-5 handoff:
+**docs/attn-window.md** (this entry is the summary).
