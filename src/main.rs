@@ -535,6 +535,26 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        "exec-softmax" => {
+            // The masked-softmax gate (rung 4): softmax_inner_mask_aware,
+            // standalone, bit-exact vs softmax_mask_reference.
+            // ZEOLITE_SM_N = lane count (default 8 = the window),
+            // ZEOLITE_SM_MODEL = the reference's rounding model.
+            let n: usize = std::env::var("ZEOLITE_SM_N")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(8);
+            let model: u32 = std::env::var("ZEOLITE_SM_MODEL")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            let ctx = open_vpu_context("exec-softmax");
+            let ok = run_softmax_blob(&ctx, n, model);
+            println!("exec-softmax (n={n}, model {model}): {}", ok_str(ok));
+            if !ok {
+                std::process::exit(1);
+            }
+        }
         "exec-rope" => {
             // The RoPE gate (rung 4): the prebuilt rope_ilv SHAVE kernel
             // (interleaved rotary embedding), standalone, bit-exact vs
@@ -2083,6 +2103,260 @@ fn run_rope_blob(
             };
             println!(
                 "exec-rope dataset {dataset} ({tag}, n={n}, model {model}): {}/{} bit-exact, {dt:?}",
+                n - mismatches,
+                n
+            );
+            if mismatches > 0 {
+                let shown: Vec<(usize, u16, u16)> = out_f16
+                    .iter()
+                    .zip(expected.iter())
+                    .enumerate()
+                    .filter(|(_, (a, b))| a != b)
+                    .take(6)
+                    .map(|(i, (a, b))| (i, *a, *b))
+                    .collect();
+                println!("  first mismatches (idx, hw, ref): {shown:?}");
+                all_ok = false;
+            }
+        }
+        all_ok
+    }));
+    matches!(result, Ok(true))
+}
+
+/// The softmax_inner_mask_aware hardware gate (rung 4 gate b): one row
+/// of scores with below-threshold sentinels in the dead lanes, checked
+/// BIT-EXACTLY against softmax_mask_reference. Two datasets: the gate
+/// (integer scores x dyadic sentinel) and a finite-random probe;
+/// ZEOLITE_SM_INPUT=file:<prefix> dumps one row's raw output.
+fn run_softmax_blob(
+    ctx: &Arc<zeolite::vpu::device_context::VpuDeviceContext>,
+    n: usize,
+    model: u32,
+) -> bool {
+    use std::os::raw::c_void;
+
+    use zeolite::vpu::command::inference_execute::VpuInferenceExecute;
+    use zeolite::vpu::command::job::VpuJob;
+    use zeolite::vpu::command_queue::{self, Priority};
+    use zeolite::workload_shave_act::softmax_mask_reference;
+    use zeolite::workload_softmax::{build_softmax_blob, SoftmaxSpec, SM_INPUT, SM_OUTPUT};
+
+    let in_bytes = n * 2;
+    let blob = build_softmax_blob(&SoftmaxSpec { n });
+
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let in_ptr = ctx.create_mem_alloc(
+            in_bytes,
+            zeolite::vpu::buffer_object::BoType::CACHED_DMA,
+            zeolite::vpu::buffer_object::Location::Internal,
+        );
+        let out_ptr = ctx.create_mem_alloc(
+            in_bytes,
+            zeolite::vpu::buffer_object::BoType::CACHED_DMA,
+            zeolite::vpu::buffer_object::Location::Internal,
+        );
+        assert!(
+            !in_ptr.is_null() && !out_ptr.is_null(),
+            "user buffer alloc failed"
+        );
+
+        let mut graph = zeolite::elf_parser::Graph::new(
+            ctx.clone(),
+            zeolite::elf_parser::GraphDesc {
+                format: zeolite::elf_parser::ZeGraphFormat::Native,
+                flags: 0,
+                input: blob.to_vec(),
+            },
+        );
+        let factory: zeolite::elf_parser::HostParsedInferenceFactory =
+            zeolite::vpux_hpi::hpi_factory;
+        let mut log = String::new();
+        graph
+            .initialize(&mut log, &factory)
+            .expect("graph initialize failed");
+
+        let arg_name = |p: &zeolite::elf_parser::GraphArgumentProperties| -> String {
+            p.name
+                .iter()
+                .take_while(|&&c| c != 0)
+                .map(|&c| c as char)
+                .collect()
+        };
+        let props: Vec<zeolite::elf_parser::GraphArgumentProperties> =
+            graph.argument_properties().to_vec();
+        for (i, prop) in props.iter().enumerate() {
+            let ptr = match (prop.type_, arg_name(prop).as_str()) {
+                (zeolite::elf_parser::ZeGraphArgumentType::Input, SM_INPUT) => in_ptr,
+                (zeolite::elf_parser::ZeGraphArgumentType::Output, SM_OUTPUT) => out_ptr,
+                (t, nm) => panic!("unexpected graph argument '{nm}' ({t:?})"),
+            };
+            graph.set_argument_property(i as u32, ptr as usize);
+        }
+        graph.parser_initialize().expect("parser initialize failed");
+
+        let prof_bo = ctx
+            .create_untracked_buffer_object(
+                zeolite::vpu::command::get_fw_data_cache_align(
+                    zeolite::workload_shave::SHAVE_PROFILING_BYTES,
+                ),
+                zeolite::vpu::buffer_object::BoType::CACHED_DMA,
+            )
+            .expect("profiling BO");
+        let query = zeolite::vpu::command::inference_execute::GraphProfilingQuery {
+            bo: Some(prof_bo.clone()),
+            query_ptr: prof_bo.get_base_pointer() as usize,
+            size: zeolite::workload_shave::SHAVE_PROFILING_BYTES as u64,
+        };
+
+        let mut queue = command_queue::create(
+            ctx.as_ref(),
+            Priority::Normal,
+            command_queue::mode_flags::DEFAULT,
+        )
+        .expect("VPUDeviceQueue::create failed");
+        let preemption_buffer = if ctx.is_preemption_buffer_supported() {
+            ctx.preemption_cache_acquire()
+        } else {
+            None
+        };
+
+        // ZEOLITE_SM_INPUT=file:<prefix>: read one row from
+        // <prefix>.x (f16 LE), run ONCE, dump the raw output.
+        if let Ok(prefix) = std::env::var("ZEOLITE_SM_INPUT") {
+            let prefix = prefix.trim_start_matches("file:");
+            let row: Vec<u16> = std::fs::read(format!("{prefix}.x"))
+                .expect("probe input file")
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            assert_eq!(row.len(), n);
+            unsafe {
+                let v = std::slice::from_raw_parts_mut(in_ptr as *mut u8, in_bytes);
+                for (k, val) in row.iter().enumerate() {
+                    v[2 * k..2 * k + 2].copy_from_slice(&val.to_le_bytes());
+                }
+                std::ptr::write_bytes(out_ptr as *mut u8, 0, in_bytes);
+            }
+            let cmd: Arc<VpuInferenceExecute> = graph
+                .allocate_graph_execute_command(Some(&query))
+                .expect("createInferenceExecuteCommand failed");
+            let mut job = VpuJob::new(ctx.clone());
+            assert!(job.append_command(cmd));
+            assert!(job.close_commands());
+            assert!(job.update_on_submit());
+            if let Some(preempt) = &preemption_buffer {
+                job.add_preemption_buffer(preempt);
+            }
+            assert!(queue.submit(&mut job), "queue submit failed");
+            let deadline = monotonic_ns() + (TIMEOUT_MS as i64) * 1_000_000;
+            assert!(
+                job.wait_for_completion(deadline),
+                "waitForCompletion failed"
+            );
+            assert!(job.is_success(), "probe job failed: {}", job.get_status());
+            let out_f16: Vec<u16> = unsafe {
+                let v = std::slice::from_raw_parts(out_ptr as *const u8, in_bytes);
+                (0..n)
+                    .map(|k| u16::from_le_bytes(v[2 * k..2 * k + 2].try_into().unwrap()))
+                    .collect()
+            };
+            println!("probe output:");
+            for (i, v) in out_f16.iter().enumerate() {
+                println!("  out[{i:3}] = {v:#06x} ({})", f16_str(*v));
+            }
+            return true;
+        }
+
+        let mut all_ok = true;
+        for dataset in 0u32..2 {
+            let mut state = 0x1234_5678u32 ^ dataset.wrapping_mul(0x9E37_79B9);
+            let mut next_f16 = |state: &mut u32, range: u32, div: f32, off: f32| -> u16 {
+                *state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let x = ((*state >> 8) % range) as i32 as f32 / div + off;
+                zeolite::workload_dpu::f32_to_f16_bits_generic_pub(x)
+            };
+            // dataset 0: integer scores with sentinel dead lanes; dataset
+            // 1: finite random f16 scores with random dead lanes.
+            let sentinel = 0xfbefu16; // -64992.0 = the threshold itself
+            let row: Vec<u16> = (0..n)
+                .map(|j| {
+                    if dataset == 0 {
+                        // live prefix [0, n/2), dead tail — the decode-window
+                        // causal shape at t = n/2 - 1
+                        if j < n / 2 {
+                            next_f16(&mut state, 17, 1.0, -8.0)
+                        } else {
+                            sentinel
+                        }
+                    } else {
+                        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                        let r = state >> 16;
+                        if (r & 7) == 0 {
+                            sentinel
+                        } else {
+                            ((r & 0x8000) | ((((r >> 10) & 0x7) + 11) << 10) | (r & 0x3ff)) as u16
+                        }
+                    }
+                })
+                .collect();
+            let expected = softmax_mask_reference(&row, model);
+
+            unsafe {
+                let v = std::slice::from_raw_parts_mut(in_ptr as *mut u8, in_bytes);
+                for (k, val) in row.iter().enumerate() {
+                    v[2 * k..2 * k + 2].copy_from_slice(&val.to_le_bytes());
+                }
+                std::ptr::write_bytes(out_ptr as *mut u8, 0, in_bytes);
+            }
+
+            let cmd: Arc<VpuInferenceExecute> = graph
+                .allocate_graph_execute_command(Some(&query))
+                .expect("createInferenceExecuteCommand failed");
+            let mut job = VpuJob::new(ctx.clone());
+            assert!(job.append_command(cmd));
+            assert!(job.close_commands());
+            assert!(job.update_on_submit());
+            if let Some(preempt) = &preemption_buffer {
+                job.add_preemption_buffer(preempt);
+            }
+            let t0 = std::time::Instant::now();
+            if !queue.submit(&mut job) {
+                eprintln!("exec-softmax: queue submit failed (dataset {dataset})");
+                return false;
+            }
+            let deadline = monotonic_ns() + (TIMEOUT_MS as i64) * 1_000_000;
+            assert!(
+                job.wait_for_completion(deadline),
+                "waitForCompletion failed"
+            );
+            let dt = t0.elapsed();
+            if !job.is_success() {
+                println!(
+                    "exec-softmax: job FAILED (dataset {dataset}), status {}",
+                    job.get_status()
+                );
+                return false;
+            }
+
+            let out_f16: Vec<u16> = unsafe {
+                let v = std::slice::from_raw_parts(out_ptr as *const u8, in_bytes);
+                (0..n)
+                    .map(|k| u16::from_le_bytes(v[2 * k..2 * k + 2].try_into().unwrap()))
+                    .collect()
+            };
+            let mismatches = out_f16
+                .iter()
+                .zip(expected.iter())
+                .filter(|(a, b)| a != b)
+                .count();
+            let tag = if dataset == 0 {
+                "gate (int + sentinel)"
+            } else {
+                "probe (random f16)"
+            };
+            println!(
+                "exec-softmax dataset {dataset} ({tag}, n={n}, model {model}): {}/{} bit-exact, {dt:?}",
                 n - mismatches,
                 n
             );

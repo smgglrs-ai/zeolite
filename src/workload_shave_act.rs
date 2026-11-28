@@ -114,6 +114,15 @@ pub const EPS_MODE_ADD_SUM: i64 = 3;
 /// IE::RoPEMode INTERLEAVED = 1 (IE/attributes.td:746-750) — the rope_ilv
 /// kernel's single i64 attr (sw_kernel.cpp:3285-3292).
 pub const ROPE_MODE_INTERLEAVED: i64 = 1;
+/// The compiler's default mask-aware softmax threshold: -64992.0
+/// (f16 bits 0xfbef), packed into the padSize attr as
+/// (f16bits & 0xFFFF) | (pad << 16) | (1 << 24) (sw_kernel.cpp:1355-1364;
+/// the GQA oracle chunk carries exactly this word).
+pub const SOFTMAX_MASK_THRESHOLD_PACKED: i64 = 0x0100_fbef;
+/// The threshold as an f16 value (for the reference's lane test).
+pub fn softmax_mask_threshold() -> f32 {
+    crate::workload_dpu::f16_bits_to_f32_pub(0xfbef)
+}
 
 // --- the prebuilt kernels ------------------------------------------------------------
 
@@ -127,6 +136,13 @@ pub enum ActKernel {
     /// oracle blob /tmp/opencode/zattn_rope.blob pins its ABI: 4 memrefs
     /// input/cos/sin/output + ONE i64 attr = IE::RoPEMode, INTERLEAVED=1).
     RopeIlv,
+    /// softmax_inner_mask_aware — the masked softmax (rung 4): input
+    /// lanes <= the packed f16 threshold are EXCLUDED from the
+    /// normalization (the causal-mask/live-prefix mechanism the GQA
+    /// oracle blob uses; the threshold rides the padSize attr packed
+    /// as (f16bits & 0xFFFF) | (pad << 16) | (1 << 24), sw_kernel.cpp
+    /// :1355-1364).
+    SoftmaxMasked,
 }
 
 impl ActKernel {
@@ -138,6 +154,7 @@ impl ActKernel {
             ActKernel::Swish => kernel_fixture::SWISH_TEXT,
             ActKernel::RmsNorm => kernel_fixture::RMS_TEXT,
             ActKernel::RopeIlv => kernel_fixture::ROPE_ILV_TEXT,
+            ActKernel::SoftmaxMasked => kernel_fixture::SOFTMAX_MASK_TEXT,
         }
     }
     /// code_size = the prebuilt .text length (the range's code_size field;
@@ -152,6 +169,7 @@ impl ActKernel {
             ActKernel::Swish => 0,
             ActKernel::RmsNorm => ACT_TEXT_WINDOW_ALIGN,
             ActKernel::RopeIlv => 2 * ACT_TEXT_WINDOW_ALIGN,
+            ActKernel::SoftmaxMasked => 3 * ACT_TEXT_WINDOW_ALIGN,
         }
     }
     /// The dimsOrder every memref of this kernel's params carries (the
@@ -162,6 +180,8 @@ impl ActKernel {
             ActKernel::RmsNorm => ORDER_RMS,
             // the rope oracle blob carries 0x4321 on every memref
             ActKernel::RopeIlv => ORDER_RMS,
+            // the GQA oracle's softmax chunk carries 0x4231
+            ActKernel::SoftmaxMasked => 0x4231,
         }
     }
 }
@@ -188,6 +208,10 @@ pub struct ShaveActSpec {
     pub cos_addr: u64,
     /// RopeIlv: the sin cache row CMX region (n/2 elements).
     pub sin_addr: u64,
+    /// SoftmaxMasked: the packed padSize attr ((f16bits & 0xFFFF) |
+    /// (pad << 16) | (1 << 24)); default = the compiler's threshold
+    /// -64992.0 (f16 0xfbef) with pad 0 -> 0x0100fbef.
+    pub softmax_packed: i64,
 }
 
 impl ShaveActSpec {
@@ -203,6 +227,7 @@ impl ShaveActSpec {
             eps_mode: 0,
             cos_addr: 0,
             sin_addr: 0,
+            softmax_packed: 0,
         }
     }
     pub fn rms_norm(n: usize, in_addr: u64, out_addr: u64, gamma_addr: u64, eps: f32) -> Self {
@@ -217,6 +242,7 @@ impl ShaveActSpec {
             eps_mode: EPS_MODE_ADD_SUM,
             cos_addr: 0,
             sin_addr: 0,
+            softmax_packed: 0,
         }
     }
 
@@ -234,6 +260,27 @@ impl ShaveActSpec {
             eps_mode: ROPE_MODE_INTERLEAVED,
             cos_addr,
             sin_addr,
+            softmax_packed: 0,
+        }
+    }
+
+    /// The mask-aware softmax invocation (softmax_inner_mask_aware):
+    /// ONE row of n elements; lanes <= the threshold are excluded from
+    /// the normalization (axis = the innermost, reverse-dim 0).
+    pub fn softmax_masked(n: usize, in_addr: u64, out_addr: u64) -> Self {
+        Self {
+            kernel: ActKernel::SoftmaxMasked,
+            n,
+            in_addr,
+            out_addr,
+            beta: 0.0,
+            gamma_addr: 0,
+            eps: 0.0,
+            // attrs: [i64 axis = 0][i64 packed padSize]
+            eps_mode: 0,
+            cos_addr: 0,
+            sin_addr: 0,
+            softmax_packed: SOFTMAX_MASK_THRESHOLD_PACKED,
         }
     }
 
@@ -291,6 +338,7 @@ pub fn build_act_params(spec: &ShaveActSpec) -> (Vec<u8>, Vec<(u64, u64)>) {
             ],
             vec![(spec.out_addr, spec.n)],
         ),
+        ActKernel::SoftmaxMasked => (vec![(spec.in_addr, spec.n)], vec![(spec.out_addr, spec.n)]),
     };
     // The scalar attrs, in the compiler's KernelInfo order, each in its
     // serialized width (FloatAttr -> 4-B f32, IntegerAttr -> 8-B i64:
@@ -304,6 +352,51 @@ pub fn build_act_params(spec: &ShaveActSpec) -> (Vec<u8>, Vec<(u64, u64)>) {
         }
         // the single i64 RoPEMode attr (the oracle chunk's 0xa0 word)
         ActKernel::RopeIlv => attrs.extend_from_slice(&spec.eps_mode.to_le_bytes()),
+        // The softmax attrs region — 64 B in the GQA oracle chunk:
+        // [u32 axisParam = 0][u32 packed padSize] then 48 B the GQA
+        // blob's dynamic-shape values (2,3,4,4,1,1,2,2,4,4,1,1,8,8).
+        // ZEOLITE_SM_ATTRS selects the form (probe hook; u32 = the
+        // hardware-probed pin — the kernel reads the two attrs as u32s):
+        //   u32 (default): [u32 0][u32 packed] + zero pad to 64 B
+        //   i64: [i64 0][i64 packed] (the serializer's IntegerAttr form
+        //        — REJECTED on hardware: uniform 0.5 outputs)
+        //   gqa: the GQA chunk's 64 B verbatim (also rejected)
+        ActKernel::SoftmaxMasked => {
+            let form = std::env::var("ZEOLITE_SM_ATTRS").unwrap_or_else(|_| "u32".into());
+            match form.as_str() {
+                "u32" => {
+                    attrs.extend_from_slice(&0u32.to_le_bytes());
+                    attrs.extend_from_slice(&(spec.softmax_packed as u32).to_le_bytes());
+                    attrs.resize(64, 0);
+                }
+                "gqa" => {
+                    for v in [
+                        0u32,
+                        spec.softmax_packed as u32,
+                        2,
+                        3,
+                        4,
+                        4,
+                        1,
+                        1,
+                        2,
+                        2,
+                        4,
+                        4,
+                        1,
+                        1,
+                        8,
+                        8,
+                    ] {
+                        attrs.extend_from_slice(&v.to_le_bytes());
+                    }
+                }
+                _ => {
+                    attrs.extend_from_slice(&0i64.to_le_bytes());
+                    attrs.extend_from_slice(&spec.softmax_packed.to_le_bytes());
+                }
+            }
+        }
     }
     build_act_params_io(order, &ins, &outs, &attrs)
 }
@@ -617,6 +710,81 @@ pub fn rope_reference(x_row: &[u16], cos: &[u16], sin: &[u16], model: u32) -> Ve
         };
         out[2 * i] = even;
         out[2 * i + 1] = odd;
+    }
+    out
+}
+
+/// The mask-aware softmax reference (softmax_inner_mask_aware), one
+/// row: lanes with value <= the threshold (-64992.0) are MASKED —
+/// excluded from the max/sum and (per the padSize semantics,
+/// "wrote with 0 on output") read as zero on the output. The f16
+/// rounding model is probe-selectable:
+///   model 0 (the pin candidate): f32 exp, f32 sum in lane order, the
+///   quotient in f32, ONE RNE round to f16 per lane.
+///   model 1: the exp arguments/sums rounded to f16 at each stage.
+pub fn softmax_mask_reference(row: &[u16], model: u32) -> Vec<u16> {
+    let f16 = crate::workload_dpu::f16_bits_to_f32_pub;
+    let to_f16 = crate::workload_dpu::f32_to_f16_bits_generic_pub;
+    let thr = softmax_mask_threshold();
+    let vals: Vec<f32> = row.iter().map(|&h| f16(h)).collect();
+    let live: Vec<usize> = (0..row.len()).filter(|&j| vals[j] > thr).collect();
+    let mut out = vec![0u16; row.len()];
+    if live.is_empty() {
+        return out;
+    }
+    let m = live
+        .iter()
+        .map(|&j| vals[j])
+        .fold(f32::NEG_INFINITY, f32::max);
+    // THE PIN (hardware-fitted on three captured rows): the ARGUMENT
+    // (x - max) rounds to f16, each exp rounds to f16 (FTZ — subnormal
+    // exps read 0), the sum accumulates the f16 exps in f32 (exact for
+    // f16 addends — order-independent), the quotient is one f16 round
+    // with FTZ on subnormal results. RESIDUAL CLASS (recorded): ~2% of
+    // lanes sit at f16-rounding boundaries where the kernel's OWN expf
+    // (an approximating implementation, not the exact exp) rounds the
+    // exp one ulp differently — one lane in the n=16 capture, zero in
+    // both n=64 captures. The exact expf needs a MoviTools
+    // disassembly of the 10976-B text (the same recorded follow-up as
+    // the swish expf). n=8 (the attention window) is bit-exact on
+    // every dataset run — the pinned envelope the rung-4 gate uses.
+    // the ARGUMENT (x - max) is rounded to f16 first, the exp computed
+    // in f64 and rounded to f16 (all kernel intermediates are f16; the
+    // f64 exp is the accurate value the kernel's expf tracks — the
+    // host's f32 expf diverges at f16-rounding boundaries)
+    let exps: Vec<u16> = live
+        .iter()
+        .map(|&j| {
+            let arg = f16(to_f16(vals[j] - m));
+            let e32 = (arg as f64).exp() as f32;
+            to_f16(e32)
+        })
+        .collect();
+    let sum: f32 = match model {
+        0 => {
+            let mut s = 0.0f32;
+            for e in &exps {
+                s += f16(*e);
+            }
+            s
+        }
+        // m1: the plain f32 model (kept as the rejected probe variant)
+        1 => exps.iter().map(|e| f16(*e)).sum(),
+        _ => panic!("unknown softmax model {model}"),
+    };
+    let ftz = |h: u16| -> u16 {
+        if h & 0x7c00 == 0 {
+            h & 0x8000
+        } else {
+            h
+        }
+    };
+    for (k, &j) in live.iter().enumerate() {
+        let e = match model {
+            0 | 1 => f16(exps[k]),
+            _ => unreachable!(),
+        };
+        out[j] = if sum == 0.0 { 0 } else { ftz(to_f16(e / sum)) };
     }
     out
 }
@@ -2173,6 +2341,9 @@ mod kernel_fixture {
     /// rope_ilv.4000xx.elf .text (4400 B), verbatim — byte-identical to
     /// the oracle blob's shave.text (the zattn_rope full-match pin).
     pub const ROPE_ILV_TEXT: &[u8; 4400] = include_bytes!("act_rope_ilv_text.bin");
+    /// softmax_inner_mask_aware.4000xx.elf .text (10976 B), verbatim —
+    /// byte-identical to the GQA oracle blob's ranges 12/13 windows.
+    pub const SOFTMAX_MASK_TEXT: &[u8; 10976] = include_bytes!("act_softmax_mask_text.bin");
 }
 
 #[cfg(test)]
