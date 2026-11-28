@@ -251,6 +251,19 @@ pub struct CompiledModel {
     /// K*N-MAC GEMV, trivially fast; NCE-MatMul is a different MPE
     /// mode class, deliberately deferred).
     pub head: Option<CompiledHead>,
+    /// The head lowered onto the NPU (--npu-head): the classifier GEMV as
+    /// ONE more DPU layer at the chain tail — a KY=H x KX=W kernel CONV
+    /// over the trunk tail's [H][W][C] activation (C_in = C, C_out = N,
+    /// output 1x1, the Add folded into the KG bias word). This is the
+    /// REAL compiler's own answer for a head MatMul on NPU4000: the
+    /// compiler-as-oracle blob for [1,256]x[256,10]+Add carries NO SHAVE
+    /// sections and one extra DPU task per cluster with the 1x1-conv
+    /// register signature (CUBOID_16x16 MPE mode, weight_num =
+    /// align16(N), weight_size = K, the PPE FP pipeline applying the
+    /// KG-table bias) — see docs/dpu-field-derivation.md "The NCE
+    /// MatMul". `None` = the host head (the default; the blob is the
+    /// trunk only).
+    pub npu_head: Option<CompiledConv>,
     /// Logical NCHW dims of the graph input [1, C_in0, H, W].
     pub input_dims: [i64; 4],
     /// Logical NCHW dims of the BLOB's output (the trunk tail):
@@ -298,6 +311,38 @@ impl CompiledModel {
     pub fn last_layer(&self) -> &DpuConvSpec {
         let last = self.convs.last().expect("non-empty chain");
         last.pool.as_ref().unwrap_or(&last.spec)
+    }
+
+    /// The BLOB's layer list: the trunk layers plus the NPU head layer
+    /// when one was lowered (--npu-head). This is what `emit_blob`
+    /// compiles and what the blob's output shape derives from.
+    pub fn blob_specs(&self) -> Vec<DpuConvSpec> {
+        let mut out = self.specs();
+        if let Some(h) = &self.npu_head {
+            out.push(h.spec);
+        }
+        out
+    }
+
+    /// The blob's last layer (the NPU head when present — its output is
+    /// the logits, [1, N, 1, 1] packed = N f16 in DDR).
+    pub fn blob_last_layer(&self) -> &DpuConvSpec {
+        match &self.npu_head {
+            Some(h) => &h.spec,
+            None => self.last_layer(),
+        }
+    }
+
+    /// The NPU-head CPU reference: the head-conv applied to the trunk's
+    /// packed-NHWC f16 output bits — the same f32-accumulate + KG-bias +
+    /// single-f16-round pipeline `CompiledConv::conv_reference` models,
+    /// i.e. exactly what the head DPU task computes. Returns the N logit
+    /// f16 bits (the blob's output layout).
+    pub fn npu_head_reference(&self, trunk_f16: &[u16]) -> Vec<u16> {
+        self.npu_head
+            .as_ref()
+            .expect("npu head")
+            .conv_reference(trunk_f16)
     }
 
     /// Apply the host head to a trunk output: packed-NHWC f16 bits
@@ -357,6 +402,14 @@ impl CompiledModel {
 /// inference runs through the chain: conv j's inferred output dims are
 /// conv j+1's input dims.
 pub fn lower(ir: &ModelIr) -> Result<CompiledModel, CompileError> {
+    lower_opt(ir, false)
+}
+
+/// `lower` with the head-placement switch: `npu_head = true` lowers the
+/// classifier head onto the NPU as one more DPU layer (the oracle's own
+/// emission for a head MatMul on NPU4000); `false` keeps the host head
+/// (the blob is the trunk only — the default).
+pub fn lower_opt(ir: &ModelIr, npu_head: bool) -> Result<CompiledModel, CompileError> {
     if ir.convs.is_empty() {
         return err(format!(
             "graph '{}' has no Conv node — this compiler covers chains of Conv nodes",
@@ -683,6 +736,7 @@ pub fn lower(ir: &ModelIr) -> Result<CompiledModel, CompileError> {
     // input value) and the graph's declared output [1, N] is what the
     // host produces.
     let mut compiled_head = None;
+    let mut npu_head_layer = None;
     let blob_output_name;
     if let Some(head) = &ir.head {
         let last = &dims; // [1, C, H, W] of the trunk tail
@@ -751,7 +805,18 @@ pub fn lower(ir: &ModelIr) -> Result<CompiledModel, CompileError> {
             in_features: head.in_features as usize,
             out_features: head.out_features as usize,
         });
-        blob_output_name = head.input.clone();
+        if npu_head {
+            npu_head_layer = Some(lower_npu_head_layer(
+                compiled_head.as_ref().unwrap(),
+                last,
+                &ir.outputs[0].name,
+            )?);
+            // The blob's output IS the head's output value (the graph's
+            // declared output, [1, N]).
+            blob_output_name = ir.outputs[0].name.clone();
+        } else {
+            blob_output_name = head.input.clone();
+        }
     } else {
         blob_output_name = ir.outputs[0].name.clone();
         // The graph output's declared shape must agree with the chain's
@@ -773,7 +838,9 @@ pub fn lower(ir: &ModelIr) -> Result<CompiledModel, CompileError> {
 
     // CMX budget: the whole chain's plan (activations + ODU regions +
     // weight tables, non-overlapping) must fit the workspace. The layer
-    // list interleaves each conv's MaxPool (no KG region, size 0).
+    // list interleaves each conv's MaxPool (no KG region, size 0); the
+    // NPU head (when lowered) is one more conv layer with its own KG
+    // regions.
     let mut layer_specs: Vec<DpuConvSpec> = Vec::new();
     let mut kg_sizes: Vec<usize> = Vec::new();
     for c in &convs {
@@ -784,6 +851,11 @@ pub fn lower(ir: &ModelIr) -> Result<CompiledModel, CompileError> {
             layer_specs.push(*pool);
             kg_sizes.push(0);
         }
+    }
+    if let Some(h) = &npu_head_layer {
+        let kg = h.weight_table.kg_table.len() / 16 * h.weight_table.kg_slot_bytes;
+        layer_specs.push(h.spec);
+        kg_sizes.push(kg);
     }
     let (_, plan_end) =
         crate::workload_dpu_gen::DpuCmxPlan::for_chain(&layer_specs, &kg_sizes, 0, 0);
@@ -796,11 +868,20 @@ pub fn lower(ir: &ModelIr) -> Result<CompiledModel, CompileError> {
         ));
     }
 
+    let output_dims = if npu_head_layer.is_some() {
+        // The blob's output is the head's logits: [1, N, 1, 1] (packed
+        // NHWC over one position = N f16 contiguous).
+        vec![1, compiled_head.as_ref().unwrap().out_features as i64, 1, 1]
+    } else {
+        dims.clone()
+    };
+
     Ok(CompiledModel {
         convs,
         head: compiled_head,
+        npu_head: npu_head_layer,
         input_dims: [input.dims[0], input.dims[1], input.dims[2], input.dims[3]],
-        output_dims: dims.try_into().unwrap(),
+        output_dims: output_dims.try_into().unwrap(),
         input_name: input.name.clone(),
         output_name: blob_output_name,
     })
@@ -817,6 +898,120 @@ fn lower_specs(convs: &[CompiledConv]) -> Vec<DpuConvSpec> {
     out
 }
 
+/// Lower the classifier head onto the NPU as ONE more DPU layer: the
+/// head GEMV y[n] = Σ_k W[n][k]·x[k] + b[n] over the trunk tail
+/// [1, C, H, W] (x NCHW-flat, k = c·(H·W) + y·W + x) is EXACTLY a
+/// KY=H × KX=W kernel CONV over the trunk's packed-NHWC [H][W][C]
+/// activation with C_in = C, C_out = N, pads 0, strides 1, output 1x1:
+///
+///   conv out[n] = Σ_{i,ky,kx} W'[n][i][ky][kx] · act[ky][kx][i]
+///               = Σ_{i,ky,kx} W[n][ i·(H·W) + ky·W + kx ] · v[i][ky][kx]
+///
+/// with v[i][ky][kx] the semantic NCHW value at the trunk tail = x[k],
+/// so W'[n][i][ky][kx] := W[n][ i·(H·W) + ky·W + kx ] — the [K, N]
+/// MatMul initializer read as [C, H, W, N] and transposed to OIYX. The
+/// Add folds into the KG weight-table bias word (the conv-bias
+/// mechanism, stage10-integrate). This is the register signature the
+/// REAL compiler emits for the same head (the compiler-as-oracle blob:
+/// one extra DPU task per cluster, CUBOID_16x16 MPE mode, weight_num =
+/// align16(N), weight_size = K, no SHAVE sections — see
+/// docs/dpu-field-derivation.md "The NCE MatMul"); the oracle frames it
+/// as a 1x1 kernel over a 1x1 x Z=K tensor, this framing as a HxW
+/// kernel over the trunk's own [H][W][C] z-lines — the same KG data
+/// extent (K weights per output) through the already-hardware-proven
+/// C_in = multiple-of-16 dense path and the pool->conv chaining
+/// boundary (stage11-poolconv).
+fn lower_npu_head_layer(
+    head: &CompiledHead,
+    trunk_dims: &[i64],
+    output_name: &str,
+) -> Result<CompiledConv, CompileError> {
+    let [_, c, h, w] = [trunk_dims[0], trunk_dims[1], trunk_dims[2], trunk_dims[3]];
+    let (n, k) = (head.out_features, head.in_features);
+    if (c as usize) * h as usize * w as usize != k {
+        return err(format!(
+            "npu-head: the trunk tail {c}x{h}x{w} flattens to {} features but the head \
+             MatMul expects K = {k}",
+            c as usize * h as usize * w as usize
+        ));
+    }
+    if c % 16 != 0 && c != 4 {
+        return err(format!(
+            "npu-head: the trunk tail has C = {c} channels — the head GEMV lowers to a \
+             {h}x{w}-kernel conv over the tail's z-line activation, which needs C to be \
+             a multiple of 16 (or exactly 4); use the host head (drop --npu-head)"
+        ));
+    }
+    if h > MAX_KERNEL || w > MAX_KERNEL {
+        return err(format!(
+            "npu-head: the trunk tail is {h}x{w} — the head GEMV lowers to a \
+             {h}x{w}-kernel conv and kernel extents are limited to \
+             1..={MAX_KERNEL} (4-bit register field); use the host head (drop \
+             --npu-head)"
+        ));
+    }
+    if n < 1 {
+        return err(format!("npu-head: head has {n} output features"));
+    }
+    // The synthetic OIYX weight: W'[o][i][y][x] = W[o][ i*(H*W) + y*W + x ]
+    // (the [N][K] row-major f16 bits, K read as [C][H][W]).
+    let mut oiyx = vec![0u16; n * k];
+    for o in 0..n {
+        for i in 0..c as usize {
+            for y in 0..h as usize {
+                for x in 0..w as usize {
+                    let oi = ((o * c as usize + i) * h as usize + y) * w as usize + x;
+                    oiyx[oi] = head.weight_f16[o * k + i * (h * w) as usize + y * w as usize + x];
+                }
+            }
+        }
+    }
+    let conv_spec = crate::onnx::ir::ConvSpec {
+        input: String::new(),
+        output: output_name.to_string(),
+        weights: String::new(),
+        bias: None,
+        pads: [0; 4],
+        strides: [1, 1],
+        dilations: [1, 1],
+        group: 1,
+        auto_pad: crate::onnx::ir::AutoPad::NotSet,
+        in_channels: c,
+        out_channels: n as i64,
+        kernel: [h, w],
+        post_relu: false,
+        pool: None,
+    };
+    let bias = crate::onnx::ir::TensorData::F32(head.bias.clone());
+    let weight_table = crate::onnx::weights::build_nce_weight_table(
+        &crate::onnx::ir::TensorData::F16(oiyx),
+        &conv_spec,
+        Some(&bias),
+    )
+    .map_err(|e| CompileError(format!("npu-head: {}", e.0)))?;
+    Ok(CompiledConv {
+        spec: DpuConvSpec {
+            task: DpuTaskType::Conv,
+            c_in: c as usize,
+            c_out: n,
+            kernel_h: h as usize,
+            kernel_w: w as usize,
+            stride_y: 1,
+            stride_x: 1,
+            pad_top: 0,
+            pad_bottom: 0,
+            pad_left: 0,
+            pad_right: 0,
+            in_h: h as usize,
+            in_w: w as usize,
+            post_op: DpuPostOp::None,
+        },
+        pool: None,
+        weight_table,
+        bias: head.bias.clone(),
+    })
+}
+
 fn node_name(conv: &ConvSpec) -> &str {
     &conv.output
 }
@@ -831,8 +1026,10 @@ pub fn emit_blob(model: &CompiledModel) -> Vec<u8> {
     let pad_bytes = s0.act_region_bytes() - s0.act_bytes();
     let mut cursor = align_up(pad_bytes, 64);
     // One KG placement per LAYER (conv specs carry their table, pool
-    // layers carry a zero placement — no weights).
-    let mut placements = Vec::with_capacity(model.convs.len() * 2);
+    // layers carry a zero placement — no weights). The NPU head (when
+    // lowered) is one more conv layer with its own table.
+    let mut placements = Vec::with_capacity(model.convs.len() * 2 + 1);
+    let mut table_layers: Vec<&crate::onnx::weights::NceWeightTable> = Vec::new();
     for c in &model.convs {
         let t = &c.weight_table;
         let kg_data_off = cursor;
@@ -845,6 +1042,7 @@ pub fn emit_blob(model: &CompiledModel) -> Vec<u8> {
             kg_slot_bytes: t.kg_slot_bytes,
             kg_entry_count: t.kg_table.len() / 16,
         });
+        table_layers.push(t);
         if c.pool.is_some() {
             placements.push(DpuKgPlacement {
                 kg_data_off: 0,
@@ -854,27 +1052,39 @@ pub fn emit_blob(model: &CompiledModel) -> Vec<u8> {
             });
         }
     }
+    if let Some(h) = &model.npu_head {
+        let t = &h.weight_table;
+        let kg_data_off = cursor;
+        cursor = align_up(cursor + t.swizzled_data.len(), 64);
+        let kg_table_off = cursor;
+        cursor = align_up(cursor + t.kg_table.len(), 64);
+        placements.push(DpuKgPlacement {
+            kg_data_off,
+            kg_table_off,
+            kg_slot_bytes: t.kg_slot_bytes,
+            kg_entry_count: t.kg_table.len() / 16,
+        });
+        table_layers.push(t);
+    }
     let mut constant = vec![0u8; cursor];
-    // The copy loop pairs each conv with ITS placement — the layer list
-    // interleaves zero placements for pool layers, so zipping convs with
-    // the full layer list would pair a post-pool conv with the pool's
-    // zero placement (its weights would land at the section start while
-    // the descriptor points at the planned slot — every consuming-conv
-    // output NaN; found by the stage11-poolconv oracle differential).
-    let conv_placements: Vec<DpuKgPlacement> = placements
+    // The copy loop pairs each table-carrying layer with ITS placement —
+    // the layer list interleaves zero placements for pool layers, so
+    // zipping convs with the full layer list would pair a post-pool
+    // conv with the pool's zero placement (its weights would land at
+    // the section start while the descriptor points at the planned slot
+    // — every consuming-conv output NaN; found by the stage11-poolconv
+    // oracle differential).
+    for (t, p) in table_layers
         .iter()
-        .filter(|p| p.kg_entry_count > 0)
-        .copied()
-        .collect();
-    for (c, p) in model.convs.iter().zip(&conv_placements) {
-        let t = &c.weight_table;
+        .zip(placements.iter().filter(|p| p.kg_entry_count > 0))
+    {
         constant[p.kg_data_off..p.kg_data_off + t.swizzled_data.len()]
             .copy_from_slice(&t.swizzled_data);
         constant[p.kg_table_off..p.kg_table_off + t.kg_table.len()].copy_from_slice(&t.kg_table);
     }
 
     build_dpu_blob_gen_data(
-        &model.specs(),
+        &model.blob_specs(),
         &DpuGenConfig {
             input_name: &model.input_name,
             output_name: &model.output_name,
@@ -890,8 +1100,18 @@ pub fn emit_blob(model: &CompiledModel) -> Vec<u8> {
 /// ONNX bytes -> blob bytes. The front-end's parse errors surface
 /// verbatim (they are the UX).
 pub fn compile_model(bytes: &[u8]) -> Result<(CompiledModel, Vec<u8>), CompileError> {
+    compile_model_opt(bytes, false)
+}
+
+/// `compile_model` with the head-placement switch (`--npu-head`: the
+/// classifier head lowers onto the NPU as one more DPU layer; the
+/// blob's output is the [1, N] logits instead of the trunk tail).
+pub fn compile_model_opt(
+    bytes: &[u8],
+    npu_head: bool,
+) -> Result<(CompiledModel, Vec<u8>), CompileError> {
     let ir = crate::onnx::parse_onnx_model(bytes).map_err(|e| CompileError(format!("{e}")))?;
-    let model = lower(&ir)?;
+    let model = lower_opt(&ir, npu_head)?;
     let blob = emit_blob(&model);
     Ok((model, blob))
 }
@@ -971,6 +1191,10 @@ mod tests {
 
     fn lower_bytes(bytes: &[u8]) -> Result<CompiledModel, CompileError> {
         lower(&crate::onnx::parse_onnx_model(bytes).unwrap())
+    }
+
+    fn lower_npu(bytes: &[u8]) -> Result<CompiledModel, CompileError> {
+        lower_opt(&crate::onnx::parse_onnx_model(bytes).unwrap(), true)
     }
 
     // THE full-stack reproduction: golden_conv.onnx -> IR -> spec -> the
@@ -2348,5 +2572,155 @@ mod tests {
         ir.head.as_mut().unwrap().in_features = 255;
         let e = lower(&ir).unwrap_err();
         assert!(e.0.contains("does not fit this trunk"), "{e}");
+    }
+
+    // --- the NPU head (stage12-matmul) ---------------------------------------
+
+    /// THE HEAD ON THE NPU: --npu-head lowers the classifier GEMV to ONE
+    /// more DPU layer — a 4x4-kernel CONV over the trunk tail's
+    /// [4][4][16] z-lines (C_in=16, C_out=10, output 1x1, the Add in the
+    /// KG bias word). The blob's output becomes the [1, 10] logits.
+    #[test]
+    fn npu_head_lowers_as_conv_layer() {
+        let model = lower_npu(MNIST_FULL_28).unwrap();
+        assert_eq!(model.convs.len(), 2);
+        let h = model.npu_head.as_ref().expect("npu head");
+        let s = &h.spec;
+        assert_eq!(s.task, DpuTaskType::Conv);
+        assert_eq!(s.c_in, 16, "the trunk tail's channels");
+        assert_eq!(s.c_out, 10, "the head's out_features");
+        assert_eq!((s.kernel_h, s.kernel_w), (4, 4), "the trunk tail's HxW");
+        assert_eq!((s.in_h, s.in_w), (4, 4));
+        assert_eq!(
+            (s.out_h(), s.out_w()),
+            (1, 1),
+            "a GEMV has one output position"
+        );
+        assert_eq!(s.pad_top + s.pad_bottom + s.pad_left + s.pad_right, 0);
+        // The blob: 4 trunk layers (2 convs + 2 pools) + the head layer;
+        // the output is the logits [1, 10, 1, 1] under the graph's own
+        // output name.
+        assert_eq!(model.blob_specs().len(), 5);
+        assert_eq!(model.blob_last_layer().c_out, 10);
+        assert_eq!(model.output_dims, [1, 10, 1, 1]);
+        assert_eq!(model.output_name, "output");
+        assert_eq!(model.blob_last_layer().out_bytes(), 20, "10 f16 logits");
+        // The KG table: 16 descriptors (align16(10)), the bias in word 3.
+        assert_eq!(h.weight_table.kg_table.len(), 16 * 16);
+        for k in 0..10usize {
+            let w = f32::from_le_bytes(
+                h.weight_table.kg_table[16 * k + 12..16 * k + 16]
+                    .try_into()
+                    .unwrap(),
+            );
+            assert_eq!(w, model.head.as_ref().unwrap().bias[k], "KG[{k}] bias");
+        }
+    }
+
+    /// The weight permutation: the head conv's KG data holds exactly the
+    /// MatMul's W[n][k] with k read NCHW-flat ([C][H][W]) — KG element
+    /// (o, i, ky, kx) = W[o][ i*(H*W) + ky*W + kx ]. Pinned against the
+    /// real trained weights of the fixture.
+    #[test]
+    fn npu_head_weight_permutation() {
+        let model = lower_npu(MNIST_FULL_28).unwrap();
+        let h = model.npu_head.as_ref().unwrap();
+        let host = model.head.as_ref().unwrap();
+        for o in 0..10usize {
+            for i in 0..16usize {
+                for ky in 0..4usize {
+                    for kx in 0..4usize {
+                        let k = i * 16 + ky * 4 + kx;
+                        assert_eq!(
+                            h.weight_f32(o, i, ky, kx),
+                            host.weight_f32(o, k),
+                            "W[{o}][{k}] = KG(o={o},i={i},ky={ky},kx={kx})"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// The head-conv CPU reference equals the host head's f32 GEMV
+    /// rounded once to f16 — the PPE pipeline order (f32 accumulate +
+    /// bias, single f16 convert). With the positional trunk (value = the
+    /// NCHW-flat index) the arithmetic is exact, so the equality is
+    /// bit-level.
+    #[test]
+    fn npu_head_reference_matches_gemv() {
+        let model = lower_npu(MNIST_FULL_28).unwrap();
+        let host = model.head.as_ref().unwrap();
+        let mut trunk = vec![0u16; 4 * 4 * 16];
+        for y in 0..4usize {
+            for x in 0..4usize {
+                for c in 0..16usize {
+                    let k = (c * 4 + y) * 4 + x;
+                    trunk[(y * 4 + x) * 16 + c] =
+                        crate::workload_dpu::f32_to_f16_bits_generic_pub(k as f32);
+                }
+            }
+        }
+        let bits = model.npu_head_reference(&trunk);
+        assert_eq!(bits.len(), 10);
+        let logits = model.head_logits(&trunk);
+        for j in 0..10usize {
+            assert_eq!(
+                bits[j],
+                crate::workload_dpu::f32_to_f16_bits_generic_pub(logits[j]),
+                "logit[{j}]"
+            );
+        }
+        // Argmax over the f16 logits == argmax over the f32 logits (the
+        // gate's decision rule).
+        let f32s: Vec<f32> = bits
+            .iter()
+            .map(|&b| crate::workload_dpu::f16_bits_to_f32_pub(b))
+            .collect();
+        assert_eq!(CompiledModel::argmax(&f32s), CompiledModel::argmax(&logits));
+    }
+
+    /// The blob with the NPU head differs from the trunk-only blob (one
+    /// more DPU layer + its KG regions), and both derive from the SAME
+    /// trunk layers: the first five layers' barrier/variant structure is
+    /// untouched (the head layer is appended, nothing re-planned).
+    #[test]
+    fn npu_head_blob_appends_the_layer() {
+        let full = lower_npu(MNIST_FULL_28).unwrap();
+        let trunk = lower_bytes(MNIST_CONV_TRUNK_FULL_28).unwrap();
+        let elf_f = crate::elf::ElfFile::parse(&emit_blob(&full)).unwrap();
+        let elf_t = crate::elf::ElfFile::parse(&emit_blob(&trunk)).unwrap();
+        // The head's own task section exists and carries ONE invariant
+        // (352 B) — the sixth layer.
+        let inv = elf_f.find("task.dpu.invariant.0.0").unwrap();
+        let n_inv = inv.data.len() / 352;
+        let n_inv_t = elf_t.find("task.dpu.invariant.0.0").unwrap().data.len() / 352;
+        assert_eq!(n_inv, n_inv_t + 1, "one more invariant (the head layer)");
+        // The KG data extent: 10 slots x (16 ch x 4x4 kernel x 2 B) =
+        // 10 x 512 B, then the zero tail to 16 slots.
+        let head = full.npu_head.as_ref().unwrap();
+        assert_eq!(head.weight_table.kg_slot_bytes, 16 * 16 * 2);
+        assert_eq!(head.weight_table.swizzled_data.len(), 16 * 512);
+        assert!(head.weight_table.swizzled_data[10 * 512..]
+            .iter()
+            .all(|&b| b == 0));
+    }
+
+    /// Off-contract trunk tails are rejected with named errors: a tail
+    /// whose channels are not a multiple of 16 (the z-line chaining
+    /// contract) and a tail taller than the 15x15 kernel extent.
+    #[test]
+    fn npu_head_rejections() {
+        let host = lower_bytes(MNIST_FULL_28).unwrap();
+        let head = host.head.as_ref().unwrap();
+        let e = lower_npu_head_layer(head, &[1, 8, 8, 4], "out").unwrap_err();
+        assert!(e.0.contains("multiple of 16"), "{e}");
+        let e = lower_npu_head_layer(head, &[1, 8, 4, 4], "out").unwrap_err();
+        assert!(e.0.contains("flattens to"), "{e}");
+        let e = lower_npu_head_layer(head, &[1, 16, 16, 1], "out").unwrap_err();
+        assert!(e.0.contains("kernel extents"), "{e}");
+        // The host-head default is untouched: no npu_head without the
+        // switch.
+        assert!(lower_bytes(MNIST_FULL_28).unwrap().npu_head.is_none());
     }
 }
