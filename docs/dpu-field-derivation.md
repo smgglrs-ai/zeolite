@@ -557,3 +557,94 @@ identified:
 the deepest real-model prefix yet, four ops); `compile
 mnist_conv_trunk_full_16x16.onnx --exec` 64/64 (the COMPLETE MNIST conv
 trunk, five ops, + pool2 3x3 s3); every prior fixture re-verified.
+
+## Output tiling / workload_split (stage11-tiling)
+
+The stage's mission lifted the recorded "per-conv output tile <= 16x16"
+envelope. The derivation DISSOLVED the cap rather than implementing
+around it — both halves below are hardware-proven on
+/dev/accel/accel0.
+
+### The 16x16 cap was a misreading
+
+CUBOID_16x16 (the MPE mode every CONV is forced into,
+workload_split_utils.cpp:164,412) is the MPE's internal processing
+granularity — NTH=4/NTW=4/NTK=4 (expand_dpu_config_variant_idu.cpp:
+133-134) — NOT a bound on the workload's H/W extents. Those are 14-bit
+register fields (workload_size_x/y, vpu_nce_hw_40xx.h:388-395). Two
+independent proofs:
+
+1. **Compiler-as-oracle** (the zgroup-stage method: the real v1.39.1
+   driver compiler, `libopenvino_intel_npu_compiler_loader.so`, driven
+   through the vcl C ABI with device tile_count=1 — single cluster):
+   a 16->16ch 3x3 pad-1 **28x28** conv emits ONE variant with
+   `workload_size0 = 28 | 28<<14` and `te_end = (27, 27, 15)` — a
+   single 28x28 workload, no tiling at all. At 64x64 and 128x128 it
+   still emits ONE workload. At 224x224 it finally splits — over **H
+   only**, into six slabs of 37-40 output rows, each **224 wide**.
+   W is never split in any compiler blob.
+2. **Hardware probes** (this stage, `zeolite exec-dpu-gen` with
+   `ZEOLITE_DPU_GEN_SZ=HxW`): single workloads are bit-exact at
+   28x28, 128x128, 512x16, 16x512, 224x16 and 320x16. The failures at
+   160x160 / 1550x16 / 520x256 are CMX-region overflows (the plan
+   writes past the workspace), not workload-extent limits.
+
+The emitter therefore keeps ONE workload per layer for every output
+that fits the per-workload extent — now `MAX_WORKLOAD_DIM = 512`
+(hardware-proven; the real compiler's own single-workload ceiling on
+one cluster is 128x128, and its slabs beyond are 224-wide) — with the
+front-end's CMX budget check as the real bound.
+
+### The tiling rules (what the compiler actually does when it tiles)
+
+Derived from the 224x224 single-cluster oracle blob
+(`/tmp/opencode/zoracle_sc`, six H-slabs) + the sources:
+
+| rule | value | source |
+|---|---|---|
+| split dims | H only; W never split (rejected above the extent at lowering) | the oracle blob; no compiler blob splits W |
+| slab sizes | `max = alignValUp(divUp(H, n), 16)`, `n = divUp(H, max)`, last slab = remainder | createWorkloadSplitOverHW, dpu_tiler.cpp:92-117 |
+| per-slab invariant | ONE per slab: `tensor_size0` = the slab's input window, `te_dim` = the slab's output buffer, own `act_offset`/`odu_ac_base` | the oracle's six invariants (ts0 y = 39/40/38, te_dim y = 37/36) |
+| slab placement | BUFFER OFFSET (act/odu bases at the slab's first row), `workload_start = 0` and `te_beg = 0` in EVERY slab, `te_end` slab-local | the oracle: all six variants carry start 0 / te_beg 0 |
+| per-slab pads | up/down from `inputForOutputDim` (interior slabs 0; first slab carries pad_top, last pad_bottom); left/right = the layer's pads on every slab | backInferPadsTile, workload_split_utils.cpp:233-237 -> core/tiling.cpp:2293-2338 |
+| chaining | slabs chain via `next_sram_job` inside ONE DPU work item; `invar_lptr_force` (var_cfg bit 14) on EVERY variant; `workload_odu_auto_upd` (dpu_cfg bit 8) on NONE | the oracle's 9-variant chain; dpu.cpp:267-272; dpu_variant_rewriter.cpp:75,77 |
+| barriers | per-slab wait barriers in the oracle (each slab's input DMAs); with our shared input buffer, every slab waits the layer's data barrier (managed consumer count = slab count) and posts the layer's post barrier (producer count = slab count) | the oracle's per-slab cb masks; our b1 already has multi-producer counts |
+| variant budget | 16 per task on NPU40XX (the SplitLargeInvariants threshold; the HW ceiling is 64/invariant) | split_large_invariants.cpp:26-33; dpu_variant_invariant_constraint.hpp:13 |
+
+**The negative result this stage paid for** (recorded so it is never
+retried): the first implementation placed tiles by DESCRIPTOR
+COORDINATES — one shared invariant with full-tensor tensor_size/te_dim,
+per-tile `workload_start`/`te_beg`, first-variant-waits/last-posts
+(the lowerToRegBarrierCfgOpWithDPUVariantParent rule,
+lower_to_registers.hpp:1006-1042, which turned out to apply to ONE
+invariant's variant group, not to slab chains). That emission
+deterministically aborts the job (status 256) or hangs — the hardware
+does not place workload data by those coordinates. The re-probe with
+`te_beg = 0` "passing" once was a race artifact, not a placement
+mechanism. The oracle decode above is what dissolved it: per-slab
+invariants with buffer-offset placement.
+
+MAXPOOL slabs do NOT chain: hardware-probed 2026-11-28 (stage11-maxpool),
+a MAXPOOL variant inside a >=3-variant next_sram_job chain corrupts its
+input region — a tiled pool emits one single-variant work item PER slab,
+all posting the layer barrier.
+
+### Gates (all on /dev/accel/accel0)
+
+- `compile mnist_conv1_relu_28x28.onnx --exec` — **6272/6272 bit-exact**
+  (MNIST conv1 + Relu, REAL trained weights, the model's FULL 28x28
+  input — the extraction the 16x16 crop existed to avoid).
+- `compile mnist_conv_trunk_full_28x28.onnx --exec` — **256/256
+  bit-exact** (the COMPLETE MNIST conv trunk at full size:
+  conv1 -> relu -> pool1 (14x14) -> conv2 -> relu -> pool2 (3x3 s3,
+  4x4) — the model's real geometry, five ops).
+- Slab chains: `exec-dpu-gen` at 520x16 (2 slabs) and 1034x16 / 2092x8
+  (3 slabs) bit-exact — the chained-slab emission is hardware-proven
+  beyond the single-workload extent.
+- No regression: every prior compile fixture (16x16 crops included,
+  same acceptance), exec/exec-dpu/exec-dpu-gen/exec-dpu-zgroup/
+  exec-shave/copy/copy2/copy3, `zeolite blob` sha256 unchanged
+  (795525b2f699354495325f8232216045608c064dcd60e1f0627be7401ec46c96).
+- 292 tests green (287 + 5 new: the slab-split table, the per-slab
+  invariant/variant fields, the tall-model slab/barrier emission, the
+  two full-size fixtures); fmt clean.

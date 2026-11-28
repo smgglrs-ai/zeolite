@@ -64,9 +64,10 @@ Input3 [1,1,28,28] f32
 Envelope verdicts (inspect-model):
 
 - **conv1** (Convolution28): fails only (a) input is f32 (re-export as
-  f16 — the extraction does this), (b) output tile 28x28 > 16x16 (no
-  tiling yet). Kernel 5 ≤ 15 ✓, SAME_UPPER pads [2,2,2,2] ≤ 7 ✓,
-  stride 1 ✓, C_in=1 — see the C_in discovery below.
+  f16 — the extraction does this). Kernel 5 ≤ 15 ✓, SAME_UPPER pads
+  [2,2,2,2] ≤ 7 ✓, stride 1 ✓, C_in=1 — see the C_in discovery below.
+  (The old "output tile 28x28 > 16x16" rejection is GONE — stage11-tiling
+  dissolved the cap; the full 28x28 input compiles and runs bit-exact.)
 - **conv2** (Convolution110): f32, **C_in=8** (the 5..15 z-group open
   item — or zero-pad to 16, see §5), output tile 14x14 ✓ (fits!), kernel
   5x5 pads 2 ✓.
@@ -259,7 +260,7 @@ reachable with (envelope + one small increment):
 | multi-conv | 2 / 26 chained | conv trunk | parallel worktree (CMX-chained DPU tasks) |
 | MaxPool | 2 / 3 | MNIST conv2, SqueezeNet stems | NCETaskType::MAXPOOL DPU task (§5) |
 | C_in 1..3 & 5..15 | — | unpadded real models | cm z-group derivation (§3; codegen agent) |
-| output tiling | — | 28x28/full-size inputs | workload_split |
+| output tiling | — | 28x28/full-size inputs | DONE (stage11-tiling) — the 16x16 cap was phantom; single workloads to 512/dim, H-slabs beyond |
 | Reshape | 2 / 1 | classifier heads | metadata-only (strides) once MatMul exists |
 | MatMul (+Add) | 1 / 0 | MNIST head | SHAVE or DPU — separate milestone |
 | Concat/AveragePool/Dropout | 0 / 9 | SqueezeNet | after the above |
@@ -302,6 +303,17 @@ the derivation doc's "The MAXPOOL -> CONV boundary (RESOLVED)" for the
 root cause, the compiler-as-oracle differential that ruled out the
 engine, and the two latent f16 subnormal converter bugs the real-model
 gate exposed.
+
+**FULL-SIZE INPUTS** (stage11-tiling): the 16x16 output-tile cap was a
+misreading of CUBOID_16x16 (the MPE's internal granularity, not a
+workload extent bound — the real compiler emits a single 28x28 workload
+for a 28x28 conv, and hardware probes are bit-exact at 28x28/128x128/
+512-per-dim). `compile mnist_conv1_relu_28x28.onnx --exec` — 6272/6272
+bit-exact at the model's FULL input; `compile
+mnist_conv_trunk_full_28x28.onnx --exec` — 256/256 bit-exact, the
+complete trunk at native geometry. Outputs beyond 512 rows slab over H
+(one invariant+variant per slab, buffer-offset placement, chained) —
+hardware-proven at 2-3 slabs.
 
 **THE FULL MNIST CONV TRUNK** (stage11-poolconv):
 mnist_conv_trunk_16x16.onnx — conv1→relu→pool1→conv2→relu with REAL

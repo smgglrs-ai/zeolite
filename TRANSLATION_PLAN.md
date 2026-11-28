@@ -586,3 +586,60 @@ pins, the spec rules, the reference window-max, the chain plan, the
 fixture models, the pool rejections — input/ceil_mode/dilations/
 kernel_shape/consecutive, the Conv-after-pool blocker rejection); fmt
 clean.
+
+## Stage 11-tiling — output tiling / the dissolved 16x16 cap
+
+**LANDED (2026-11-28).** The mission: lift the "per-conv output tile
+<= 16x16" cap so the full 28x28 MNIST input compiles. The outcome is
+better than the mission's plan: **the cap did not exist.** CUBOID_16x16
+is the MPE's internal processing granularity (NTH=4/NTW=4/NTK=4,
+expand_dpu_config_variant_idu.cpp:133-134), not a workload extent
+bound — the workload H/W are 14-bit register fields. Proof, both
+directions: the REAL compiler (compiler-as-oracle, single cluster)
+emits a SINGLE 28x28 workload for a 28x28-output conv (and single
+workloads up to 128x128, H-only slabs of 224-wide rows beyond), and
+this stage's hardware probes are bit-exact at 28x28, 128x128, 512x16
+and 16x512 single workloads (the 160x160-style failures are CMX-region
+overflows, not extent limits).
+
+The tiling machinery IS implemented for outputs beyond the
+single-workload extent (`MAX_WORKLOAD_DIM = 512`, hardware-proven) —
+translated from the compiler's own 224x224 single-cluster blob
+(zoracle_sc, the zgroup-stage compiler-as-oracle method): H-only slabs
+(16-aligned, last = remainder, W never split — rejected above the
+extent with a named error), ONE invariant + variant PER SLAB with
+slab-local tensor_size/te_dim and BUFFER-OFFSET act/odu placement
+(workload_start and te_beg always 0 — the hardware does NOT place
+workload data by descriptor coordinates; the coordinate-based design
+was implemented first and deterministically aborts, see the derivation
+doc's negative result), per-slab pads from inputForOutputDim
+(workload_split_utils.cpp:233-237 -> core/tiling.cpp:2293-2338), conv
+slabs chained via next_sram_job in one work item (bit14 on every
+variant, bit8 on none — the oracle's own 9-variant chain), pool slabs
+as independent work items (the stage11-maxpool chained-DW bug), every
+slab waiting the layer's data barrier and posting the layer's post
+barrier (managed counts = slab counts). Chained slabs hardware-proven
+at 2 and 3 slabs (520x16, 1034x16, 2092x8 bit-exact).
+
+THE MILESTONE: `compile mnist_conv1_relu_28x28.onnx --exec` —
+6272/6272 bit-exact, MNIST conv1 + Relu with REAL trained weights at
+the model's FULL 28x28 input (the crop existed only for the phantom
+cap). And `compile mnist_conv_trunk_full_28x28.onnx --exec` — 256/256
+bit-exact, the COMPLETE MNIST conv trunk at full size (conv1 -> relu
+-> pool1 -> conv2 -> relu -> pool2, the model's real geometry).
+Both as single-workload layers — the real compiler's own emission at
+this size, so no slab is on the gate path.
+
+Gates: the two full-size milestones above; slab chains at 520x16 /
+1034x16 / 2092x8; no-regression — all eleven prior compile fixtures
+(the 16x16 crops, same acceptance), exec/exec-dpu/exec-dpu-gen/
+exec-dpu-zgroup/exec-shave/copy/copy2/copy3 PASS, `zeolite blob`
+sha256 unchanged
+(795525b2f699354495325f8232216045608c064dcd60e1f0627be7401ec46c96);
+292 tests green (287 + 5: slab table, per-slab fields, slab/barrier
+emission, the two fixtures); fmt clean. The envelope after this stage:
+per-conv output <= 512 per dim in ONE workload (CMX budget
+permitting), taller outputs as <= 16 H-slabs, W <= 512 (never split),
+the full MNIST conv trunk at native geometry. Next: the
+Reshape/MatMul/Add classifier head (a matmul-on-NPU question — NCE
+MatMul is a different MPE mode class — or a CPU-head hybrid).
