@@ -1800,7 +1800,7 @@ fn run_ffn_blob(
         let dt = t0.elapsed();
         let status = job.get_status();
         if !job.is_success() {
-            println!("exec-shave-act: job FAILED, status {status}");
+            println!("exec-shave-act: job FAILED, status {status} after {dt:?}");
             return false;
         }
         println!("exec-shave-act: job done (status 0), {dt:?} end-to-end");

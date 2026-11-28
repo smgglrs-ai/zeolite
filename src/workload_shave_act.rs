@@ -965,18 +965,7 @@ pub fn build_ffn_blob(layers: &[FfnLayer], cfg: &FfnConfig) -> Vec<u8> {
     }
 
     // --- the CMX plan (bump after the golden map, 64-B aligned) ------------------
-    // The bump cursor in a Cell so the budget asserts can read it while
-    // the `next` allocator closure is live.
-    let cursor = std::cell::Cell::new(0x18600u64);
-    let next = |size: usize| -> u64 {
-        let a = VPU_WORKSPACE_BASE + cursor.get();
-        cursor.set(cursor.get() + align_up(size.max(64), 64) as u64);
-        a
-    };
-    let k0 = layers[0].k();
-    let act0 = next(k0 * 2);
-    let mut act_regions: Vec<u64> = Vec::with_capacity(layers.len());
-    act_regions.push(act0);
+    // The K-/N-chunk tables first (pure functions of the layers).
     let chunks: Vec<Vec<usize>> = layers
         .iter()
         .map(|l| match l {
@@ -994,6 +983,49 @@ pub fn build_ffn_blob(layers: &[FfnLayer], cfg: &FfnConfig) -> Vec<u8> {
         })
         .collect();
     let any_stream = n_chunks.iter().any(|c| !c.is_empty());
+    // The bump cursor in a Cell so the budget asserts can read it while
+    // the `next` allocator closure is live.
+    //
+    // THE PROFILING-OVERFLOW FLOOR (hardware-probed 2026-11-28): the DPU
+    // profiling buffer is 1024 B at CMX 0x40218000 with 32 B written PER
+    // WORKLOAD (VPUIP/utils.hpp:44-45, HW_DPU_PROFILING_BUFFER_SIZE /
+    // HW_DPU_PROFILING_SIZE_BYTES_40XX — the constant the compiler's own
+    // SplitLargeInvariants threshold derives from), and the writes
+    // CONTINUE PAST the buffer's 32 entries: a 50-workload chain
+    // corrupts the bump region from 0x18000 + 32*w (a 50-chunk stream's
+    // act region at 0x18600 was clobbered by workload 49's entry —
+    // chunks 49+ computed on the corrupted activation; the same chain
+    // after a leading layer passed because its streamed act was layer
+    // 0's ODU region, not the 0x18600 input). The plan must therefore
+    // start above the overflow whenever the workload count exceeds the
+    // buffer's 32 entries — the fixed map head (0x18600) already covers
+    // every resident chain (<= 32 workloads).
+    let n_dpu_workloads: usize = layers
+        .iter()
+        .enumerate()
+        .map(|(j, l)| match l {
+            FfnLayer::MatMul(_) => {
+                let base = if n_chunks[j].is_empty() {
+                    chunks[j].len()
+                } else {
+                    n_chunks[j].len() * chunks[j].len()
+                };
+                base + usize::from(chunks[j].len() > 1)
+            }
+            _ => 0,
+        })
+        .sum();
+    let cursor0 = (0x18000u64 + align_up(32 * n_dpu_workloads, 64) as u64).max(0x18600);
+    let cursor = std::cell::Cell::new(cursor0);
+    let next = |size: usize| -> u64 {
+        let a = VPU_WORKSPACE_BASE + cursor.get();
+        cursor.set(cursor.get() + align_up(size.max(64), 64) as u64);
+        a
+    };
+    let k0 = layers[0].k();
+    let act0 = next(k0 * 2);
+    let mut act_regions: Vec<u64> = Vec::with_capacity(layers.len());
+    act_regions.push(act0);
     for (j, layer) in layers.iter().enumerate() {
         if let FfnLayer::MatMul(mm) = layer {
             if mm.stream.is_some() {
@@ -1333,31 +1365,43 @@ pub fn build_ffn_blob(layers: &[FfnLayer], cfg: &FfnConfig) -> Vec<u8> {
     }
 
     // --- barrier plan ---------------------------------------------------------------
-    // b0=0 tick, b1=1 inputs+weights+gammas; per layer: b_part(j)?, b_out(j)
-    // (matmul) or b_act(j) (act kernel); b_final last.
+    // b0=0 tick, b1=1 inputs+weights+gammas; b_final=2 and b_eout=3 are
+    // DEDICATED EARLY IDS (see the reuse note below); per layer from 4:
+    // b_part(j)?, b_out(j) (matmul) or b_act(j) (act kernel).
     // A STREAMED layer carries the oracle's fused chain: b_w(j) (its
     // chunk-0 weight fills) + one b_c(j,f) per FLAT chunk (variant f's
-    // post, FUSED with chunk f+1's table-fill post — the producer count
+    // post, FUSED with chunk f+1's fills' posts — the producer count
     // merges them, exactly the oracle's "chunk done == next chunk
-    // ready" real-id fusion); b_out(j) is the last chunk's b_c (unsplit)
-    // or the eltwise's post (split).
-    let mut bid = 2u64;
+    // ready" real-id fusion); b_out(j) is the last chunk's b_c (unsplit,
+    // non-last layer) or the eltwise's post (split). The LAST layer's
+    // b_out is the dedicated b_eout: its last task posts b_eout DIRECTLY
+    // (an unsplit streamed last layer allocates one b_c fewer).
+    let mut bid = 4u64;
+    const B_FINAL: u64 = 2;
+    const B_EOUT: u64 = 3;
+    let b_final = B_FINAL;
     let mut b_part = vec![0u64; layers.len()];
     let mut b_out = vec![0u64; layers.len()];
     let mut b_w = vec![0u64; layers.len()];
     let mut b_c: Vec<Vec<u64>> = vec![vec![]; layers.len()];
     for j in 0..layers.len() {
+        let is_last = j + 1 == layers.len();
         match &layers[j] {
             FfnLayer::MatMul(m) if m.stream.is_some() => {
                 b_w[j] = bid;
                 bid += 1;
-                for _ in 0..plans[j].partials.len() {
+                // an UNSPLIT LAST streamed layer's last chunk posts
+                // b_eout directly — no b_c of its own.
+                let n_cb = plans[j].partials.len() - usize::from(is_last && chunks[j].len() <= 1);
+                for _ in 0..n_cb {
                     b_c[j].push(bid);
                     bid += 1;
                 }
                 if chunks[j].len() > 1 {
-                    b_out[j] = bid;
-                    bid += 1;
+                    b_out[j] = if is_last { B_EOUT } else { bid };
+                    bid += u64::from(!is_last);
+                } else if is_last {
+                    b_out[j] = B_EOUT;
                 } else {
                     b_out[j] = *b_c[j].last().unwrap();
                 }
@@ -1365,22 +1409,74 @@ pub fn build_ffn_blob(layers: &[FfnLayer], cfg: &FfnConfig) -> Vec<u8> {
             FfnLayer::MatMul(m) if chunks[j].len() > 1 => {
                 b_part[j] = bid;
                 bid += 1;
-                b_out[j] = bid;
-                bid += 1;
+                b_out[j] = if is_last { B_EOUT } else { bid };
+                bid += u64::from(!is_last);
                 let _ = m;
             }
             _ => {
-                b_out[j] = bid;
-                bid += 1;
+                b_out[j] = if is_last { B_EOUT } else { bid };
+                bid += u64::from(!is_last);
             }
         }
     }
-    let b_final = bid;
-    let n_barriers = (b_final + 1) as usize;
+    let n_barriers = bid as usize; // the allocation cursor (b_final is the early dedicated id 2)
+
+    // --- THE PHYSICAL BARRIER ASSIGNMENT (rung 1b barrier REUSE) ------------------
+    // The hardware's barrier budget on NPU4000 is 96 physical ids
+    // (hardware-probed 2026-11-28: 96 barriers bit-exact, 97 aborts the
+    // job with status 12 — and exactly the compiler's own model,
+    // barriersPerTile 16 x 6 tiles, VPU::getPlatformCapabilities
+    // NPU4000 / VPUIP::getNumAvailableBarriers, utils.cpp:105-113). The
+    // 128-bit masks span the id space but the barrier RAM is 96 deep.
+    //
+    // Chains longer than the budget reuse physical ids via
+    // VpuTaskBarrierMap::next_same_id — the mechanism the real compiler
+    // emits, decoded from its own >96-barrier blob (the compiler-as-
+    // oracle harness, 200 conv+swish stages = 404 virtual barriers on a
+    // 64-entry bootstrap, /tmp/opencode/zoracle_barr):
+    //
+    //   real(v) = v mod BUDGET (the first BUDGET virtuals carry
+    //   distinct real ids — the compiler permutes them, identity here);
+    //   next_same_id[v] = v + BUDGET (chains in FIRING order — our
+    //   streamed chain fires barriers in strictly virtual order, each
+    //   b_c(f) consumed by variant f+1 and fill f+2 before b_c(f+1)
+    //   can fire, so a virtual and its +BUDGET successor are ~BUDGET
+    //   chain steps apart, far beyond any barrier's live window);
+    //   the bootstrap list = the FIRST BUDGET virtual ids (the
+    //   compiler's add_bootstrap_barriers.cpp — one entry per physical
+    //   id, initialized from its first config); final_barrier = the
+    //   VIRTUAL id of the terminal.
+    //
+    // With <= BUDGET virtual barriers this is the identity one-shot map
+    // (the resident emission, byte-unchanged).
+    const N_PHYSICAL_BARRIERS: usize = 96;
     assert!(
         n_barriers <= 128,
         "virtual barrier ids exceed the 128-bit masks"
     );
+    // The dedicated early ids (0..3: tick, b1, b_final, b_eout) are
+    // NEVER reused: e0's bootstrap-registered wait targets b_eout and
+    // the job-completion check targets b_final — both must land on
+    // their OWN config at registration time (hardware-probed: a shared
+    // real deadlocks the job — the bootstrap wait consumes the wrong
+    // config's consumer slot and the chain never completes). The reuse
+    // pool is reals 4..95 (92 ids): round-2 virtuals (96..127, the
+    // emitter's 128-virtual cap) map to real v-92, chained from their
+    // round-1 namesake (next_same[v] = v+92).
+    let mut phys: Vec<usize> = vec![0; n_barriers];
+    let mut next_same: Vec<u32> = vec![u32::MAX; n_barriers];
+    let mut bootstrap_list: Vec<u32> = Vec::new();
+    for v in 0..n_barriers {
+        phys[v] = if v < 96 { v } else { v - 92 };
+        if (4..96).contains(&v) && v + 92 < n_barriers {
+            next_same[v] = (v + 92) as u32;
+        }
+        if v < 96 {
+            bootstrap_list.push(v as u32);
+        }
+    }
+    // All mask computations below address PHYSICAL ids.
+    let pm = |v: u64| -> u128 { 1u128 << phys[v as usize] };
 
     // --- the DPU tasks ---------------------------------------------------------------
     let slot_off = |v: usize| -> u64 { align_up(224 * v, 64) as u64 };
@@ -1445,7 +1541,7 @@ pub fn build_ffn_blob(layers: &[FfnLayer], cfg: &FfnConfig) -> Vec<u8> {
         );
     }
 
-    let reduce_wait_mask = |m: u64| -> u64 {
+    let reduce_wait_mask = |m: u128| -> u64 {
         for (g, byte) in m.to_le_bytes().iter().enumerate() {
             if *byte != 0 {
                 return ((*byte as u64) << 8) | (g as u64 + 1);
@@ -1502,17 +1598,32 @@ pub fn build_ffn_blob(layers: &[FfnLayer], cfg: &FfnConfig) -> Vec<u8> {
                         in_w: 1,
                         post_op: DpuPostOp::None,
                     };
+                    // The 128-bit barrier masks (ids up to 110 on the
+                    // full-width FFN chain — the DpuTaskCfg/gen path
+                    // carries the LO word, the HI word is patched into
+                    // the generated structs below; VpuTaskBarrierDependency
+                    // and the variant registers are 128-bit by design,
+                    // vpu_nnrt_common.h:154-161).
                     let wait_mask = if f == 0 {
-                        (if j == 0 { 1u64 << 1 } else { 0 }) | (1u64 << b_w[j])
+                        (if j == 0 { pm(1) } else { 0 }) | pm(b_w[j])
                     } else {
-                        1u64 << b_c[j][f - 1]
+                        pm(b_c[j][f - 1])
                     };
+                    // the LAST chunk of an UNSPLIT LAST layer posts the
+                    // dedicated b_eout (no b_c of its own); every other
+                    // chunk posts its fused b_c.
+                    let post_mask =
+                        if f + 1 == flat && j + 1 == layers.len() && chunks[j].len() <= 1 {
+                            pm(B_EOUT)
+                        } else {
+                            pm(b_c[j][f])
+                        };
                     let task = DpuTaskCfg {
                         inv_idx,
                         workload_id: var_slot as u32,
                         own_variant_addr: variant_base + slot_off(var_slot),
-                        wait_mask_lo: wait_mask,
-                        post_mask_lo: 1u64 << b_c[j][f],
+                        wait_mask_lo: wait_mask as u64,
+                        post_mask_lo: post_mask as u64,
                         deprecated_pad: reduce_wait_mask(wait_mask),
                         next_variant_addr: if f + 1 < chain_len {
                             Some(variant_base + slot_off(var_slot + 1))
@@ -1526,6 +1637,8 @@ pub fn build_ffn_blob(layers: &[FfnLayer], cfg: &FfnConfig) -> Vec<u8> {
                     // chunk's output tensor; the shared c_out-scoped
                     // rule would say chunk_n-1).
                     inv.registers.te_dim0 = ((plans[j].pane_w - 1) as u32) << 13;
+                    inv.barriers.wait_mask_hi = (wait_mask >> 64) as u64;
+                    inv.barriers.post_mask_hi = (post_mask >> 64) as u64;
                     invariant_blobs.push(to_bytes_inv(&inv));
                     let mut var =
                         gen_conv_variant(&spec, &plans[j].partials[f], &task, &spec.tiles()[0]);
@@ -1533,6 +1646,8 @@ pub fn build_ffn_blob(layers: &[FfnLayer], cfg: &FfnConfig) -> Vec<u8> {
                     let z0 = plans[j].stream_z0[f];
                     var.registers.te_beg0 = z0 << 13;
                     var.registers.te_end0 = (z0 + chunk_n as u32 - 1) << 13;
+                    var.registers.cbarrier_hi = (wait_mask >> 64) as u64;
+                    var.registers.pbarrier_hi = (post_mask >> 64) as u64;
                     variant_blobs.push((var_slot, to_bytes_var(&var)));
                     if f == 0 {
                         dpu_wi_slots.push(variant_base + slot_off(var_slot));
@@ -1541,20 +1656,20 @@ pub fn build_ffn_blob(layers: &[FfnLayer], cfg: &FfnConfig) -> Vec<u8> {
                     var_slot += 1;
                 }
                 if chunks[j].len() > 1 {
-                    let wait_mask = 1u64 << *b_c[j].last().unwrap();
-                    let post_mask = 1u64 << b_out[j];
+                    let wait_mask = pm(*b_c[j].last().unwrap());
+                    let post_mask = pm(b_out[j]);
                     let task = DpuTaskCfg {
                         inv_idx,
                         workload_id: var_slot as u32,
                         own_variant_addr: variant_base + slot_off(var_slot),
-                        wait_mask_lo: wait_mask,
-                        post_mask_lo: post_mask,
+                        wait_mask_lo: wait_mask as u64,
+                        post_mask_lo: post_mask as u64,
                         deprecated_pad: reduce_wait_mask(wait_mask),
                         next_variant_addr: None,
                     };
                     let inv_addr = invariant_base + 352 * inv_idx as u64;
                     let (a_addr, b_addr) = (plans[j].out_p[0], plans[j].out_p[1]);
-                    let inv = gen_eltwise_add_invariant(
+                    let mut inv = gen_eltwise_add_invariant(
                         mm.n,
                         a_addr,
                         b_addr,
@@ -1562,8 +1677,12 @@ pub fn build_ffn_blob(layers: &[FfnLayer], cfg: &FfnConfig) -> Vec<u8> {
                         &task,
                         inv_addr,
                     );
+                    inv.barriers.wait_mask_hi = (wait_mask >> 64) as u64;
+                    inv.barriers.post_mask_hi = (post_mask >> 64) as u64;
                     invariant_blobs.push(to_bytes_inv(&inv));
-                    let var = gen_eltwise_add_variant(mm.n, a_addr, &task, inv_addr);
+                    let mut var = gen_eltwise_add_variant(mm.n, a_addr, &task, inv_addr);
+                    var.registers.cbarrier_hi = (wait_mask >> 64) as u64;
+                    var.registers.pbarrier_hi = (post_mask >> 64) as u64;
                     variant_blobs.push((var_slot, to_bytes_var(&var)));
                     inv_idx += 1;
                     var_slot += 1;
@@ -1571,13 +1690,9 @@ pub fn build_ffn_blob(layers: &[FfnLayer], cfg: &FfnConfig) -> Vec<u8> {
                 continue;
             }
             let s = chunks[j].len();
-            let prev_post = if j > 0 { 1u64 << b_out[j - 1] } else { 0 };
-            let wait_mask = 1u64 << 1 | prev_post;
-            let post_mask = if s > 1 {
-                1u64 << b_part[j]
-            } else {
-                1u64 << b_out[j]
-            };
+            let prev_post = if j > 0 { pm(b_out[j - 1]) } else { 0 };
+            let wait_mask = pm(1) | prev_post;
+            let post_mask = if s > 1 { pm(b_part[j]) } else { pm(b_out[j]) };
             let chain_len = s + usize::from(s > 1);
             for (p, &chunk) in chunks[j].iter().enumerate() {
                 let spec = mm.partial_spec(chunk);
@@ -1585,8 +1700,8 @@ pub fn build_ffn_blob(layers: &[FfnLayer], cfg: &FfnConfig) -> Vec<u8> {
                     inv_idx,
                     workload_id: var_slot as u32,
                     own_variant_addr: variant_base + slot_off(var_slot),
-                    wait_mask_lo: wait_mask,
-                    post_mask_lo: post_mask,
+                    wait_mask_lo: wait_mask as u64,
+                    post_mask_lo: post_mask as u64,
                     deprecated_pad: reduce_wait_mask(wait_mask),
                     next_variant_addr: if p + 1 < chain_len {
                         Some(variant_base + slot_off(var_slot + 1))
@@ -1605,14 +1720,14 @@ pub fn build_ffn_blob(layers: &[FfnLayer], cfg: &FfnConfig) -> Vec<u8> {
                 var_slot += 1;
             }
             if s > 1 {
-                let wait_mask = 1u64 << b_part[j];
-                let post_mask = 1u64 << b_out[j];
+                let wait_mask = pm(b_part[j]);
+                let post_mask = pm(b_out[j]);
                 let task = DpuTaskCfg {
                     inv_idx,
                     workload_id: var_slot as u32,
                     own_variant_addr: variant_base + slot_off(var_slot),
-                    wait_mask_lo: wait_mask,
-                    post_mask_lo: post_mask,
+                    wait_mask_lo: wait_mask as u64,
+                    post_mask_lo: post_mask as u64,
                     deprecated_pad: reduce_wait_mask(wait_mask),
                     next_variant_addr: None,
                 };
@@ -1677,9 +1792,9 @@ pub fn build_ffn_blob(layers: &[FfnLayer], cfg: &FfnConfig) -> Vec<u8> {
             range_bytes.extend_from_slice(&r);
             // VpuActKernelInvocation (vpu_nnrt_shavert.h:105-121, 96 B).
             let invo_index = params_chunks.len() as u32;
-            let prev_post = if j > 0 { 1u64 << b_out[j - 1] } else { 0 };
-            let wait_mask = 1u64 << 1 | prev_post;
-            let post_mask = 1u64 << b_out[j];
+            let prev_post = if j > 0 { pm(b_out[j - 1]) } else { 0 };
+            let wait_mask: u128 = pm(1) | prev_post;
+            let post_mask: u128 = pm(b_out[j]);
             let is_last_act = act_plans.last() == Some(&j);
             let invo = crate::workload_shave::VpuActKernelInvocation {
                 range: range_cmx + 40 * invo_index as u64,
@@ -1687,10 +1802,10 @@ pub fn build_ffn_blob(layers: &[FfnLayer], cfg: &FfnConfig) -> Vec<u8> {
                 data_window_base: 0, // relocated to shave.data
                 perf_packet_out: SHAVE_PERF_PACKET_CMX_ADDR,
                 barriers: VpuTaskBarrierDependency {
-                    wait_mask_hi: 0,
-                    wait_mask_lo: wait_mask,
-                    post_mask_hi: 0,
-                    post_mask_lo: post_mask,
+                    wait_mask_hi: (wait_mask >> 64) as u64,
+                    wait_mask_lo: wait_mask as u64,
+                    post_mask_hi: (post_mask >> 64) as u64,
+                    post_mask_lo: post_mask as u64,
                     deprecated_pad: 0x2001, // golden verbatim
                 },
                 barriers_sched: VpuTaskSchedulingBarrierConfig {
@@ -1749,14 +1864,22 @@ pub fn build_ffn_blob(layers: &[FfnLayer], cfg: &FfnConfig) -> Vec<u8> {
 
     // --- the DMA lists ---------------------------------------------------------------
     let mk =
-        |cfg_word: u64, w: u32, src: u64, dst: u64, prod: u64, cons: u64| -> DmaDescriptor40xx {
+        |cfg_word: u64, w: u32, src: u64, dst: u64, prod: u128, cons: u128| -> DmaDescriptor40xx {
             DmaDescriptor40xx {
                 cfg: cfg_word,
                 width_src: w,
                 width_dst: w,
                 src_word: src,
                 dst_word: dst,
-                barrier: [prod, cons, 0, 0],
+                // DmaBarrierCfg (vpu_dma_hw_40xx.h:214-223):
+                // prod_mask_lower, cons_mask_lower, prod_mask_upper,
+                // cons_mask_upper — the 128-bit barrier masks.
+                barrier: [
+                    prod as u64,
+                    cons as u64,
+                    (prod >> 64) as u64,
+                    (cons >> 64) as u64,
+                ],
                 ..Default::default()
             }
         };
@@ -1820,7 +1943,7 @@ pub fn build_ffn_blob(layers: &[FfnLayer], cfg: &FfnConfig) -> Vec<u8> {
     let d_tick = dma00.len();
     dma00.push(mk(DMA_CFG_B0_TICK, 0, 0, 0, 1, 0));
     let d_input = dma00.len();
-    dma00.push(mk(DMA_CFG_1D_COPY, in_bytes as u32, 0, act0, 2, 1));
+    dma00.push(mk(DMA_CFG_1D_COPY, in_bytes as u32, 0, act0, pm(1), pm(0)));
     let mut b1_producers = 1u16; // the input DMA
     let mut kg_dma: Vec<(usize, usize)> = Vec::new(); // (data desc, table desc) per partial/chunk
     for (j, layer) in layers.iter().enumerate() {
@@ -1830,13 +1953,18 @@ pub fn build_ffn_blob(layers: &[FfnLayer], cfg: &FfnConfig) -> Vec<u8> {
                 // cycle, one descriptor pair per FLAT chunk in list
                 // order): chunk 0's fills produce b_w(j) (layer j>0's
                 // data fill first WAITS b_out(j-1) — the shared slot
-                // pair is only free then); chunk f>=1's table fill
-                // produces b_c(f-1) (fused with variant f-1's post);
-                // chunk f>=2's data fill WAITS b_c(f-2) — the slot's
-                // previous reader (variant f-2) must have completed.
-                // Within the list, in-order execution covers the second
-                // descriptor of each pair (the oracle posts only one
-                // fill per cycle for the same reason).
+                // pair is only free then); chunk f>=1's DATA AND TABLE
+                // fills BOTH produce b_c(f-1) (fused with variant f-1's
+                // post) — the data fill's completion MUST be a producer
+                // of the ready barrier: the DMA engine does NOT block
+                // the list at a barrier-waiting descriptor (hardware
+                // probed 2026-11-28: with only the table fill posting,
+                // chunk 49+ of a 50-chunk stream computed on an
+                // unfilled slot — the engine skipped the blocked data
+                // refill and ran the following table fill, firing the
+                // ready barrier before the weights landed); chunk f>=2's
+                // data fill WAITS b_c(f-2) — the slot's previous reader
+                // (variant f-2) must have completed.
                 let nc = n_chunks[j].len();
                 let chunk_n = mm.stream.unwrap();
                 for f in 0..plans[j].partials.len() {
@@ -1845,27 +1973,32 @@ pub fn build_ffn_blob(layers: &[FfnLayer], cfg: &FfnConfig) -> Vec<u8> {
                     let kg_count = chunk_n;
                     let data_bytes = kg_count * kch * 2;
                     let dwait = if f == 0 && j > 0 {
-                        1u64 << b_out[j - 1]
+                        pm(b_out[j - 1])
                     } else if f >= 2 {
-                        1u64 << b_c[j][f - 2]
+                        pm(b_c[j][f - 2])
                     } else {
                         0
                     };
-                    let dprod = if f == 0 { 1u64 << b_w[j] } else { 0 };
+                    // f == 0: both chunk-0 fills produce b_w(j); f >= 1:
+                    // BOTH produce b_c(f-1) (see the comment above).
+                    let dprod = if f == 0 {
+                        pm(b_w[j])
+                    } else {
+                        pm(b_c[j][f - 1])
+                    };
                     let di = dma00.len();
                     dma00.push(mk(
                         DMA_CFG_1D_WT,
                         data_bytes as u32,
                         0,
-                        data_slots[f % 2] + 0x240,
+                        // wt_base + 0x240 = the slot base (the resident
+                        // convention: KG[0] sits at wt_base + 0x240 and
+                        // the table's data_offs are wt_offset-relative)
+                        data_slots[f % 2],
                         dprod,
                         dwait,
                     ));
-                    let tprod = if f == 0 {
-                        1u64 << b_w[j]
-                    } else {
-                        1u64 << b_c[j][f - 1]
-                    };
+                    let tprod = dprod;
                     let ti = dma00.len();
                     dma00.push(mk(
                         DMA_CFG_1D_KGTAB,
@@ -1925,8 +2058,8 @@ pub fn build_ffn_blob(layers: &[FfnLayer], cfg: &FfnConfig) -> Vec<u8> {
         out_bytes as u32,
         plans.last().unwrap().out_addr,
         0,
-        1 << b_final,
-        1 << b_out[layers.len() - 1],
+        pm(b_final),
+        pm(b_out[layers.len() - 1]),
     );
     let dma01 = [e0];
     let pack = |ds: &[DmaDescriptor40xx]| -> Vec<u8> {
@@ -1943,7 +2076,10 @@ pub fn build_ffn_blob(layers: &[FfnLayer], cfg: &FfnConfig) -> Vec<u8> {
     let dma01_bytes = pack(&dma01);
 
     // --- managed barriers ---------------------------------------------------------------
-    let bm = |prod: u16, cons: u16, real_id: u8, wi_idx: u32, enq: u32| VpuTaskBarrierMap {
+    // The managed table is indexed by VIRTUAL id; each entry carries its
+    // PHYSICAL id and the next virtual barrier that reuses it
+    // (u32::MAX = one-shot, no reuse).
+    let mut bm = |prod: u16, cons: u16, real_id: u8, wi_idx: u32, enq: u32| VpuTaskBarrierMap {
         next_same_id: u32::MAX,
         producer_count: prod,
         consumer_count: cons,
@@ -1971,12 +2107,23 @@ pub fn build_ffn_blob(layers: &[FfnLayer], cfg: &FfnConfig) -> Vec<u8> {
     if b1_consumers == 0 {
         b1_consumers = 1;
     }
+    let reuse_active = n_barriers > N_PHYSICAL_BARRIERS;
+    let _ = reuse_active;
+    // The table is INDEXED BY VIRTUAL ID: [b0=0, b1=1, b_final=2,
+    // b_eout=3, then the layer barriers from 4 in allocation order].
+    // b_eout (the LAST layer's output barrier) and b_final are the
+    // dedicated early ids — e0's bootstrap-registered wait targets
+    // b_eout and the completion check targets b_final.
     let mut managed = vec![
         bm(1, 1, 0, 2, (n_dpu_wis + n_shv_wis) as u32), // b0: tick enqueues the DPU + SHV work items
         bm(b1_producers, b1_consumers, 1, 0, 0),        // b1: inputs + weights + gammas
+        bm(1, 0, B_FINAL as u8, 0, 0),                  // b_final: e0 posts, terminal
+        bm(1, 1, B_EOUT as u8, 0, 0),                   // b_eout: the last task posts, e0 waits
     ];
+    let _ = &mut bm;
     for j in 0..layers.len() {
         let s = chunks[j].len();
+        let is_last = j + 1 == layers.len();
         let is_act = matches!(layers[j], FfnLayer::Swish { .. } | FfnLayer::RmsNorm { .. });
         // The next consumer count of a layer's b_out: the next layer's
         // FIRST task (streamed: 1 variant; resident: its partial count)
@@ -1999,42 +2146,62 @@ pub fn build_ffn_blob(layers: &[FfnLayer], cfg: &FfnConfig) -> Vec<u8> {
             // b_w(j): 2 producers (chunk 0's data+table fills), 1
             // consumer (chunk 0's variant).
             managed.push(bm(2, 1, managed.len() as u8, 0, 0));
-            // b_c(j,f): producers = variant f + chunk f+1's table fill
-            // (the fusion); consumers = variant f+1 + chunk f+2's data
-            // re-fill (the slot-release wait), the LAST chunk's b_c
-            // consumed by the eltwise (split) or the successor (1).
-            let flat = b_c[j].len();
-            for f in 0..flat {
-                let prod: u16 = 1 + u16::from(f + 1 < flat);
-                let mut cons: u16 = u16::from(f + 1 < flat) + u16::from(f + 2 < flat);
-                if f == flat - 1 && s <= 1 {
-                    cons += next_first_consumers;
-                } else if f == flat - 1 {
-                    cons += 1; // the eltwise
+            // b_c(j,f): producers = variant f + chunk f+1's DATA and
+            // TABLE fills (both must complete before variant f+1 runs —
+            // the data fill's post is the weight-arrival guarantee, the
+            // table fill's is the oracle's fusion); consumers = variant
+            // f+1 + chunk f+2's data re-fill (the slot-release wait).
+            // The counts use the CHUNK count C (an unsplit LAST layer's
+            // final chunk posts b_eout, not a b_c — its fills still
+            // post the last b_c and its variant still waits it).
+            let nchunks = plans[j].partials.len();
+            for f in 0..b_c[j].len() {
+                let prod: u16 = 1 + 2 * u16::from(f + 1 < nchunks);
+                let mut cons: u16 = u16::from(f + 1 < nchunks) + u16::from(f + 2 < nchunks);
+                if f == b_c[j].len() - 1 {
+                    if s > 1 {
+                        cons += 1; // the eltwise
+                    } else if j + 1 < layers.len() {
+                        // a NON-LAST unsplit layer's last b_c IS its
+                        // b_out — consumed by the next layer's first
+                        // task (a streamed successor's chunk-0 data
+                        // fill, an act invocation, or the partials).
+                        cons += next_first_consumers;
+                    }
                 }
                 managed.push(bm(prod, cons, managed.len() as u8, 0, 0));
             }
-            if s > 1 {
-                // b_out(j): the eltwise's post.
+            if s > 1 && !is_last {
+                // b_out(j): the eltwise's post (the LAST layer's eltwise
+                // posts b_eout — already placed at virtual 3).
                 managed.push(bm(1, next_first_consumers, managed.len() as u8, 0, 0));
             }
             continue;
         }
         if is_act {
-            // b_out(j) for an act layer: the invocation posts; the consumer
-            // is the next layer's first task (or the result DMA).
-            managed.push(bm(1, next_first_consumers, managed.len() as u8, 0, 0));
+            if !is_last {
+                managed.push(bm(1, next_first_consumers, managed.len() as u8, 0, 0));
+            }
         } else if s > 1 {
             managed.push(bm(s as u16, 1, managed.len() as u8, 0, 0)); // b_part(j)
-            managed.push(bm(1, next_first_consumers, managed.len() as u8, 0, 0));
-        // b_out(j)
-        } else {
+            if !is_last {
+                managed.push(bm(1, next_first_consumers, managed.len() as u8, 0, 0));
+                // b_out(j)
+            }
+        } else if !is_last {
             managed.push(bm(1, next_first_consumers, managed.len() as u8, 0, 0));
             // b_out(j)
         }
     }
-    managed.push(bm(1, 0, b_final as u8, 0, 0)); // terminal
     debug_assert_eq!(managed.len(), n_barriers);
+    // Apply the PHYSICAL assignment + reuse chains (identity when the
+    // chain fits the 96-id budget — the resident emission's bytes are
+    // unchanged).
+    for v in 0..n_barriers {
+        managed[v].real_id = phys[v] as u8;
+        managed[v].next_same_id = next_same[v];
+    }
+
     let mut mb_bytes = Vec::new();
     for b in &managed {
         mb_bytes.extend_from_slice(unsafe {
@@ -2095,7 +2262,11 @@ pub fn build_ffn_blob(layers: &[FfnLayer], cfg: &FfnConfig) -> Vec<u8> {
         });
     }
 
-    let initial_barriers: Vec<u8> = (0..n_barriers as u32)
+    // The bootstrap list: the FIRST config per physical id, in virtual
+    // order (add_bootstrap_barriers.cpp — one BootstrapOp per distinct
+    // physical id, initialized from its first ConfigureBarrier).
+    let initial_barriers: Vec<u8> = bootstrap_list
+        .iter()
         .flat_map(|b| b.to_le_bytes())
         .collect();
 
@@ -2109,10 +2280,10 @@ pub fn build_ffn_blob(layers: &[FfnLayer], cfg: &FfnConfig) -> Vec<u8> {
 
     let mut mmi = VpuManagedMappedInference::default();
     mmi.vpu_nnrt_api_ver = (BLOB_MI_VERSION.0 << 16) | BLOB_MI_VERSION.1;
-    mmi.final_barrier = b_final as u32;
+    mmi.final_barrier = b_final as u32; // the VIRTUAL id (the reuse oracle: final_barrier = 403 = the last virtual)
     mmi.work_items.count = work_items.len() as u64;
     mmi.task_configs.count = n_barriers as u64;
-    mmi.initial_barriers.count = n_barriers as u64;
+    mmi.initial_barriers.count = bootstrap_list.len() as u64;
     mmi.nnrt_config.count = 1;
     mmi.actshv_used = u8::from(n_acts > 0);
     mmi.dpu_used = u8::from(n_dpu_wis > 0);
@@ -3066,16 +3237,16 @@ mod tests {
         );
         assert_eq!(u32::from_le_bytes(r[24..28].try_into().unwrap()), 0x7f0);
         // The invocation's barrier masks: waits b1|b_out(0), posts b_out(1).
-        // Barrier ids: b0=0, b1=1, b_out(0)=2, b_out(1)=3 (the swish),
-        // b_out(2)=4, b_final=5.
+        // Barrier ids: b0=0, b1=1, b_final=2, b_eout=3 (the dedicated
+        // early ids), b_out(0)=4, b_out(1)=5 (the swish), b_out(2)=b_eout.
         let i = &elf.find("task.shave.invocation.0.0").unwrap().data;
         assert_eq!(
             u64::from_le_bytes(i[0x28..0x30].try_into().unwrap()),
-            (1 << 1) | (1 << 2)
+            (1 << 1) | (1 << 4)
         );
         assert_eq!(
             u64::from_le_bytes(i[0x38..0x40].try_into().unwrap()),
-            1 << 3
+            1 << 5
         );
     }
 
@@ -3231,12 +3402,18 @@ mod tests {
             let post = u64::from_le_bytes(e[0x38..0x40].try_into().unwrap());
             count_waits(wait, post);
         }
-        // The terminal barrier has no consumers; every other barrier has
-        // at least one of each.
-        for b in 0..n_barriers - 1 {
-            assert!(producers[b] > 0 && consumers[b] > 0, "barrier {b} dangling");
+        // The terminal barrier (b_final, the dedicated early id) has no
+        // consumers; every other barrier has at least one of each.
+        let mut terminals = 0;
+        for b in 0..n_barriers {
+            if consumers[b] == 0 {
+                terminals += 1;
+                assert!(producers[b] > 0, "barrier {b} dangling");
+            } else {
+                assert!(producers[b] > 0 && consumers[b] > 0, "barrier {b} dangling");
+            }
         }
-        assert_eq!(consumers[n_barriers - 1], 0);
+        assert_eq!(terminals, 1, "exactly one terminal barrier");
     }
 
     #[test]
@@ -3488,41 +3665,53 @@ mod tests {
         let mut producers = vec![0u16; n_barriers];
         let mut consumers = vec![0u16; n_barriers];
         let mut n_slots = 0usize;
-        let mut add_wait = |m: u64, consumers: &mut Vec<u16>| {
+        let mut add_wait = |m: u128, consumers: &mut Vec<u16>| {
             for b in 0..n_barriers {
-                if m & (1u64 << b) != 0 {
+                if m & (1u128 << b) != 0 {
                     consumers[b] += 1;
                 }
             }
         };
-        let mut add_post = |m: u64, producers: &mut Vec<u16>| {
+        let mut add_post = |m: u128, producers: &mut Vec<u16>| {
             for b in 0..n_barriers {
-                if m & (1u64 << b) != 0 {
+                if m & (1u128 << b) != 0 {
                     producers[b] += 1;
                 }
             }
         };
-        // the emitter's slot layout: slot v at align64(224*v)
         let mut off = 0usize;
         let mut v_i = 0usize;
         while off + 224 <= vars.len() {
             let nonzero = (0..224).step_by(4).any(|o| u32_at_t(vars, off + o) != 0);
             if nonzero {
                 n_slots += 1;
-                add_wait(u64_at(vars, off + 32) as u64, &mut consumers);
-                add_post(u64_at(vars, off + 48) as u64, &mut producers);
+                // 128-bit masks: lo | hi << 64 (cbarrier_lo/hi at
+                // +32/+40, pbarrier at +48/+56)
+                let w = (u64_at(vars, off + 32) as u128) | ((u64_at(vars, off + 40) as u128) << 64);
+                let p = (u64_at(vars, off + 48) as u128) | ((u64_at(vars, off + 56) as u128) << 64);
+                add_wait(w, &mut consumers);
+                add_post(p, &mut producers);
             }
             v_i += 1;
             off = ((224 * v_i) + 63) / 64 * 64;
         }
-        let mut dmas: Vec<(u64, u64)> = Vec::new();
+        let mut dmas: Vec<(u128, u128)> = Vec::new();
         for d in [dma00, dma01] {
             let mut i = 0usize;
             while i * 224 + 192 <= d.len() {
                 let o = i * 224;
-                // include the zero-width tick (it carries the b0 post)
-                if u32_at_t(d, o + 24) != 0 || u64_at(d, o + 64) != 0 || u64_at(d, o + 72) != 0 {
-                    dmas.push((u64_at(d, o + 64), u64_at(d, o + 72)));
+                // include the zero-width tick (it carries the b0 post);
+                // 128-bit masks: DmaBarrierCfg [prod_lo, cons_lo,
+                // prod_hi, cons_hi] (vpu_dma_hw_40xx.h:214-223)
+                if u32_at_t(d, o + 24) != 0
+                    || u64_at(d, o + 64) != 0
+                    || u64_at(d, o + 72) != 0
+                    || u64_at(d, o + 80) != 0
+                    || u64_at(d, o + 88) != 0
+                {
+                    let prod = (u64_at(d, o + 64) as u128) | ((u64_at(d, o + 80) as u128) << 64);
+                    let wait = (u64_at(d, o + 72) as u128) | ((u64_at(d, o + 88) as u128) << 64);
+                    dmas.push((prod, wait));
                 }
                 i += 1;
             }
@@ -3537,8 +3726,12 @@ mod tests {
             let d = &inv.data;
             let mut i = 0usize;
             while i * 96 + 96 <= d.len() {
-                add_wait(u64_at(d, i * 96 + 40), &mut consumers);
-                add_post(u64_at(d, i * 96 + 56), &mut producers);
+                // VpuTaskBarrierDependency: wait_hi(+32), wait_lo(+40),
+                // post_hi(+48), post_lo(+56)
+                let w = (u64_at(d, i * 96 + 40) as u128) | ((u64_at(d, i * 96 + 32) as u128) << 64);
+                let p = (u64_at(d, i * 96 + 56) as u128) | ((u64_at(d, i * 96 + 48) as u128) << 64);
+                add_wait(w, &mut consumers);
+                add_post(p, &mut producers);
                 i += 1;
             }
         }
@@ -3553,7 +3746,9 @@ mod tests {
             let prod = u16::from_le_bytes([m[4], m[5]]);
             let cons = u16::from_le_bytes([m[6], m[7]]);
             let is_tick = b == 0;
-            let is_terminal = b == n_barriers - 1;
+            // the terminal (b_final, the dedicated early id) carries
+            // cons == 0
+            let is_terminal = cons == 0;
             if is_tick {
                 // consumers: the DMA waits + the enqueued work items
                 assert_eq!(producers[b], prod, "barrier {b}: producer count");
@@ -3567,8 +3762,6 @@ mod tests {
             );
             if !is_terminal {
                 assert_eq!(consumers[b], cons, "barrier {b}: consumer count");
-            } else {
-                assert_eq!(cons, 0, "terminal barrier has no consumers");
             }
             if !is_tick && !is_terminal {
                 assert!(prod >= 1 && consumers[b] >= 1, "barrier {b} dangling");
