@@ -62,10 +62,31 @@ pub enum DpuPostOp {
     Relu,
 }
 
+/// The NCE task type of a layer (VPUIP::NCETaskType,
+/// VPUIP/attributes.td:62-77: CONV=0, DWCONV=1, MAXPOOL=2, AVEPOOL=3,
+/// ELTWISE=4). The generator's family: CONV and MAXPOOL — a MaxPool is
+/// a native NCE task, NOT a strided conv (max is not expressible as a
+/// convolution sum; docs/real-models.md §5).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DpuTaskType {
+    #[default]
+    Conv,
+    /// NCETaskType::MAXPOOL = 2: the IDU workload_operation selects the
+    /// MPE max reduction (expand_dpu_config_invariant_idu.cpp:198-201,
+    /// lower_to_registers.hpp:366-373); kernel/stride/pad fields carry
+    /// the pool window exactly like a conv (NCEMaxPoolOp::isSupported
+    /// reuses NCEInvariant::isAttrsSupported, nce_max_pool.cpp:104-108).
+    MaxPool,
+}
+
 /// The conv specification the generator compiles. All dims are logical
-/// (ONNX) dims; strides follow the ONNX convention (pixels).
+/// (ONNX) dims; strides follow the ONNX convention (pixels). A MaxPool
+/// layer reuses the same fields: kernel = the pool window, c_in ==
+/// c_out = the channel count (pooling is per-channel), in_h/in_w = the
+/// pool input tile.
 #[derive(Clone, Copy, Debug)]
 pub struct DpuConvSpec {
+    pub task: DpuTaskType,
     pub c_in: usize,
     pub c_out: usize,
     pub kernel_h: usize,
@@ -88,6 +109,7 @@ impl DpuConvSpec {
     /// (resnet-320-pytorch Convolution_6).
     pub fn golden() -> Self {
         DpuConvSpec {
+            task: DpuTaskType::Conv,
             c_in: 4,
             c_out: 4,
             kernel_h: 2,
@@ -112,6 +134,7 @@ impl DpuConvSpec {
     /// shape is broken, so a hardware PASS here proves the generalization.
     pub fn second() -> Self {
         DpuConvSpec {
+            task: DpuTaskType::Conv,
             c_in: 16,
             c_out: 16,
             kernel_h: 3,
@@ -133,6 +156,7 @@ impl DpuConvSpec {
     /// is the activation/KG format (see `is_cm_compressed`).
     pub fn zgroup() -> Self {
         DpuConvSpec {
+            task: DpuTaskType::Conv,
             c_in: 8,
             c_out: 16,
             kernel_h: 3,
@@ -244,7 +268,14 @@ impl DpuConvSpec {
     /// only fires when the input tensor still has C < 16 at bufferization
     /// — never the case for 4 < C_in < 16 f16).
     pub fn is_cm_compressed(&self) -> bool {
-        self.c_in == 4
+        // A MAXPOOL never runs cm-compressed: its input is a conv's ODU
+        // z-line output (or the channel-expanded dense path) — pooling
+        // has no weights operand, so the compress-conv selection
+        // (which keys on a const filter, aligned_channels_ops.cpp:57-58)
+        // cannot fire; the channel alignment for MaxPool is
+        // getAlignment(f16) = 16 (aligned_channels_ops.cpp:82, the
+        // non-Conv arm).
+        self.task == DpuTaskType::Conv && self.c_in == 4
     }
     /// cm_sp_pattern = (1 << C_in) - 1 when compressed
     /// (bufferize_vpu_nce_ops_interface.cpp:485-490 + is_cm_compressed).
@@ -267,6 +298,9 @@ impl DpuConvSpec {
     /// weight_size = KX*KY * IC_stored (buildIDUWeightSet:50-58, CONV case;
     /// IC_stored = the channel-EXPANDED input count — 16 for the compressed
     /// golden's InputLayerCfg view, align16(C_in) on the dense path).
+    /// MAXPOOL: weightSize = kernelX*kernelY*inSizeZ where inSizeZ is the
+    /// workload's z range (buildIDUWeightSet:60-62) — the dense z-line
+    /// count align16(C_in); the value sizes the (disabled) weight read.
     pub fn weight_size(&self) -> u32 {
         let per_kg = if self.is_cm_compressed() {
             16
@@ -398,13 +432,26 @@ impl DpuCmxPlan {
             let (act_addr, act_region_bytes) = if j == 0 {
                 (act0_addr, specs[0].act_region_bytes())
             } else {
-                // conv j reads conv (j-1)'s ODU output verbatim.
+                // layer j reads layer (j-1)'s ODU output verbatim.
                 (prev_odu.unwrap(), specs[j - 1].odu_region_bytes())
             };
             let odu_out_addr = next(spec.odu_region_bytes());
-            let kg_table_addr = next(spec.kg_count() * 16);
-            let kg_data_addr = next(kg_data_bytes[j]);
-            let wt_base = kg_data_addr - 0x240; // KG[0] at wt_base + 0x240 like the golden
+            // A MAXPOOL layer carries no weight table: no KG regions are
+            // allocated (kg sizes 0) and wt_base is unused — the
+            // invariant's wt_offset points at the activation instead
+            // (dpu.cpp:112-115, see gen_conv_invariant).
+            let has_kg = kg_data_bytes[j] > 0;
+            let kg_table_addr = if has_kg {
+                next(spec.kg_count() * 16)
+            } else {
+                0
+            };
+            let kg_data_addr = if has_kg { next(kg_data_bytes[j]) } else { 0 };
+            let wt_base = if has_kg {
+                kg_data_addr - 0x240 // KG[0] at wt_base + 0x240 like the golden
+            } else {
+                0
+            };
             plans.push(DpuCmxPlan {
                 invariant_addr: 0x4020_6540,
                 invariant_count,
@@ -445,6 +492,12 @@ pub struct DpuTaskCfg {
     /// Global variant index (profiling workload id,
     /// dpu_variant_rewriter.cpp:129-140).
     pub workload_id: u32,
+    /// This variant's CMX slot address (the dpu_cfg own-variant pointer
+    /// encoding, dpu.cpp:253-258). The chain emitter uses 64-B-aligned
+    /// slots — a DPU work item's descriptor pointer must be 64-B
+    /// aligned (the golden's wi[2] is; a 224-B stride lands 32-mod-64
+    /// and the firmware ABORTS — hardware-probed 2026-11-28).
+    pub own_variant_addr: u64,
     pub wait_mask_lo: u64,
     pub post_mask_lo: u64,
     /// Pinned legacy tail (0x401 for the golden conv; see the derivation
@@ -502,6 +555,15 @@ pub fn gen_conv_invariant(
         kpc |= 1 << 24; // layer1_cmp_en (inputChannelsCompression)
     }
     kpc |= 1 << 30; // rst_ctxt
+                    // MAXPOOL deltas (lowerToRegIDUWorkloadCfgOp MAXPOOL arm,
+                    // lower_to_registers.hpp:366-373 + lowerToRegCommonIDUWeightsOp:276
+                    // via configureWeights' forced wtSparse,
+                    // expand_dpu_config_invariant_idu.cpp:131): wt_dense CLEARED (the
+                    // forced wtSparse writes !wtSparse), dw_wt_sp_ins SET.
+    if spec.task == DpuTaskType::MaxPool {
+        kpc &= !(1 << 16); // wt_dense = 0 (wtSparse forced for MAXPOOL)
+        kpc |= 1 << 22; // dw_wt_sp_ins (MAXPOOL arm)
+    }
     r.kernel_pad_cfg = kpc;
     // tensor_size: x=W_in, y=H_in (IDUInActivationsOp,
     // lower_to_registers.hpp:218-219); z per DpuConvSpec::tensor_z.
@@ -514,13 +576,52 @@ pub fn gen_conv_invariant(
                         // 0xFFFF (dpu.cpp:189-194, preemption workaround #E-97614).
     let pad_value = ((plan.invariant_addr + 352 * cfg.inv_idx as u64) >> 5) as u32 & 0xFFFF;
     r.tensor_mode = pad_value << 16 | 1 << 11 | ((spec.stride_x as u32 - 1) & 0x7) << 8;
+    // MAXPOOL: workload_operation = 0b10 (tensor_mode bits 14-15,
+    // lowerToRegIDUWorkloadCfgOp:366-367) + dw_input = 1 (bit 12, :368)
+    // — the MPE reduction becomes max; zm_input/dynamic_bw_en are set
+    // for MAXPOOL exactly like CONV (:369, :371).
+    if spec.task == DpuTaskType::MaxPool {
+        r.tensor_mode |= 0b10 << 14 | 1 << 12;
+    }
     // elops_wload stays 0 (CONV; lower_to_registers.hpp:398 ELTWISE-only).
+    // MAXPOOL: pool_wt_rd_dis = 1 (bit 26 — the pool reads no weight data,
+    // lowerToRegIDUWorkloadCfgOp:369).
+    if spec.task == DpuTaskType::MaxPool {
+        r.elops_wload = 1 << 26;
+    }
     // act_offset[0..3] = activation base (dpu.cpp:57-75, R_VPU_LO_21 x4).
     let act = (plan.act_addr & 0x1F_FFFF) as u32;
     r.act_offset = [act, act, act, act];
     r.base_offset_a = 0x200; // pinned (dpu_invariant_rewriter.cpp:188, TODO E#82814)
                              // wt_offset = weights-table base (dpu.cpp:114-129).
     r.wt_offset = (plan.wt_base & 0x1F_FFFF) as u32;
+    // MAXPOOL register deltas:
+    if spec.task == DpuTaskType::MaxPool {
+        // dw_3x3s1_opt_dis = 1 (base_offset_b bit 25, after base_offset2:9
+        // | base_offset3:9 | dw_opt_offset:6 | dw_opt_en:1,
+        // vpu_nce_hw_40xx.h:123-132): "Must be set = 1 (true) for MAXPOOL
+        // ops" (configureDepthWiseCfg,
+        // expand_dpu_config_invariant_idu.cpp:236-240 ->
+        // lowerToRegIDUDepthWiseCfgOp:432-434). This disables the
+        // depthwise-3x3-stride-1 CONV fast path, NOT 3x3 pool windows —
+        // the pool geometry rides the plain kernel_x/kernel_y fields.
+        // Bit position cross-checked against the real compiler's MAXPOOL
+        // invariant (base_offset_b = 0x02000000, compiler-as-oracle).
+        r.base_offset_b = 1 << 25;
+        // wt_offset = the pool's INPUT activation address: the register
+        // layer emits the wt_offset reloc for MAXPOOL with the input
+        // buffer as the source and addend 0 ("wt_offset needs to be set
+        // even if there is no weights operand in MAXPOOL", dpu.cpp:
+        // 112-115 — "Using input as source just as a placeholder"). The
+        // real blob's static field reads 0 only because the value is
+        // relocation-patched at load time; the pool still performs a
+        // residual weight-pipeline fetch relative to wt_offset, so it
+        // must point at valid data (the input) — pointing it at the
+        // workspace base reads stale CMX and corrupts the output
+        // (hardware-probed 2026-11-28: pool-last passed by luck, the
+        // chained pool read garbage).
+        r.wt_offset = (plan.act_addr & 0x1F_FFFF) as u32;
+    }
     // odu_cfg: dtype=4 (VpuOutputTensorDType::FP16, vpu_nce_hw_40xx.h:594),
     // write_ac bit 17 (lower_to_registers.hpp:690), mode=0 (MODE_DENSE —
     // the conv's ODU output buffer is the z-padded [H][W][16] layout,
@@ -550,25 +651,36 @@ pub fn gen_conv_invariant(
     r.ppe_scale_lclamp = 0x8000_0000; // dpu_invariant_rewriter.cpp:36
     r.ppe_misc = 1 << 7; // ppe_fp16_clamp (FP_FP -> f16 out)
     r.ppe_fp_cfg = 1; // ppe_fp_convert = FP16
-                      // Fused Relu (PPE post-op). The compiler chain:
-                      // IE::attributizePostOp maps ReLUOp -> ReluAttr
-                      // (ops_interfaces.cpp:186-194) -> PpeFactory
-                      // callback<IE::ReluAttr> sets PPEMode::LRELU for
-                      // non-quantized output (ppe_factory.cpp:199-215) ->
-                      // evalPPETasks zeroes the FP negative slope:
-                      // fpPreluAlpha = -0.0f for LRELU/LRELUX
-                      // (expand_dpu_config_invariant_ppe.cpp:448-452 — the
-                      // -0.0 makes negative data scale to POSITIVE zero in
-                      // f32) -> configureFpPPE copies it into
-                      // scaleMult.preluAlpha (:96-100) -> the register write
-                      // ppe_fp_prelu_en=1 + ppe_fp_prelu=-0.0f
-                      // (lower_to_registers.hpp:493-497). The INT-side
-                      // prelu_mult=0 zeroing (:188-192) sits inside the
-                      // `else` of the bypassPPEInt check — NOT executed for
-                      // FP_FP (bypassPPEInt=true, :163-166/:245), so
-                      // ppe_prelu keeps its mult=1 default. ppe_misc.ppe_mode
-                      // is a VPU50XX+ register field
-                      // (vpu_nce_hw_40xx.h:248) — never written on 40XX.
+                      // MAXPOOL: the PPE is BYPASSED instead (oracle pool
+                      // invariant: ppe_fp_cfg = 0x8 = ppe_fp_bypass,
+                      // ppe_misc = 0 — no f16 convert, no clamp; the
+                      // configureFpPPE MAXPOOL arm (:96-99) never fires
+                      // under the bypass). Pooling copies f16 bits; there
+                      // is nothing to convert.
+    if spec.task == DpuTaskType::MaxPool {
+        r.ppe_misc = 0;
+        r.ppe_fp_cfg = 1 << 3; // ppe_fp_bypass
+        r.ppe_fp_scale = 0;
+    }
+    // Fused Relu (PPE post-op). The compiler chain:
+    // IE::attributizePostOp maps ReLUOp -> ReluAttr
+    // (ops_interfaces.cpp:186-194) -> PpeFactory
+    // callback<IE::ReluAttr> sets PPEMode::LRELU for
+    // non-quantized output (ppe_factory.cpp:199-215) ->
+    // evalPPETasks zeroes the FP negative slope:
+    // fpPreluAlpha = -0.0f for LRELU/LRELUX
+    // (expand_dpu_config_invariant_ppe.cpp:448-452 — the
+    // -0.0 makes negative data scale to POSITIVE zero in
+    // f32) -> configureFpPPE copies it into
+    // scaleMult.preluAlpha (:96-100) -> the register write
+    // ppe_fp_prelu_en=1 + ppe_fp_prelu=-0.0f
+    // (lower_to_registers.hpp:493-497). The INT-side
+    // prelu_mult=0 zeroing (:188-192) sits inside the
+    // `else` of the bypassPPEInt check — NOT executed for
+    // FP_FP (bypassPPEInt=true, :163-166/:245), so
+    // ppe_prelu keeps its mult=1 default. ppe_misc.ppe_mode
+    // is a VPU50XX+ register field
+    // (vpu_nce_hw_40xx.h:248) — never written on 40XX.
     if spec.post_op == DpuPostOp::Relu {
         r.ppe_fp_cfg |= 1 << 5; // ppe_fp_prelu_en
         r.ppe_fp_prelu = 0x8000_0000; // f32 bits of -0.0
@@ -594,7 +706,7 @@ pub fn gen_conv_invariant(
 /// Generates the CONV variant from the spec.
 pub fn gen_conv_variant(spec: &DpuConvSpec, plan: &DpuCmxPlan, cfg: &DpuTaskCfg) -> VpuDPUVariant {
     let inv_addr = plan.invariant_addr + 352 * cfg.inv_idx as u64;
-    let own_addr = plan.variant_addr + 224 * cfg.workload_id as u64;
+    let own_addr = cfg.own_variant_addr;
     let mut r = VpuDPUVariantRegisters::default();
     // invar_ptr = (inv addr >> 5) | var_tag << 16 (dpu.cpp:245-258).
     r.invar_ptr = (((inv_addr >> 5) as u32) & 0xFFFF) | ((cfg.inv_idx as u32 + 1) << 16);
@@ -654,6 +766,14 @@ pub fn gen_conv_variant(spec: &DpuConvSpec, plan: &DpuCmxPlan, cfg: &DpuTaskCfg)
     r.weight_size = spec.weight_size();
     r.weight_num = spec.kg_count() as u32;
     r.weight_start = (plan.kg_table_addr & 0x1F_FFFF) as u32;
+    // MAXPOOL: no weight table — weightStart stays 0 (buildIDUWeightSet
+    // only shifts in the table offset when hasWeightTable,
+    // expand_dpu_config_variant_idu.cpp:31-40) and weight_size/weight_num
+    // carry the pool geometry (KY*KX*inSizeZ / align16(outSizeZ),
+    // :60-62, :41). weight_size() already branches on the task.
+    if spec.task == DpuTaskType::MaxPool {
+        r.weight_start = 0;
+    }
 
     let mut v = VpuDPUVariant::default();
     v.registers = r;
@@ -760,6 +880,56 @@ pub fn conv_reference_gen(
                 }
                 out[(oy * spec.out_w() + ox) * spec.c_out + o] =
                     crate::workload_dpu::f32_to_f16_bits_generic_pub(acc);
+            }
+        }
+    }
+    out
+}
+
+/// CPU reference of a MaxPool layer: packed-NHWC f16 input bits
+/// (in[h][w][c]) -> packed-NHWC f16 output bits. The window max is
+/// computed on the f32-widened values and the WINNING input's f16 bits
+/// are copied verbatim — pooling does no arithmetic, so there is no
+/// rounding anywhere in the layer (the NCE MPE max compares the same
+/// f16 values; NCEMaxPoolOp::isSupported pins FLOOR rounding,
+/// nce_max_pool.cpp:88-91, which out_h/out_w already implement).
+/// Ties keep the first (lowest ky, then kx) element — a bit-identical
+/// pick is only observable between equal-comparing values (+-0.0).
+///
+/// PADDED pools are outside the envelope (enforced at lowering): the
+/// IDU inserts ZERO pad data (no pad-value field is written,
+/// lowerToRegIDUPaddingOp:821-827 writes only the counts) and a zero
+/// would win the max against negative data — the npu_compiler's own
+/// workaround is a slice+concat edge replication
+/// (handle_large_kernels.cpp:578-611, "to avoid accuracy issue"),
+/// not compiled here. With pads == 0 the floor window never leaves
+/// the input, so the out-of-bounds guard below is unreachable.
+pub fn maxpool_reference_gen(spec: &DpuConvSpec, input_f16: &[u16]) -> Vec<u16> {
+    debug_assert_eq!(spec.c_in, spec.c_out, "pooling is per-channel");
+    let f16 = |h: u16| crate::workload_dpu::f16_bits_to_f32_pub(h);
+    let mut out = vec![0u16; spec.out_h() * spec.out_w() * spec.c_out];
+    for oy in 0..spec.out_h() {
+        for ox in 0..spec.out_w() {
+            for c in 0..spec.c_out {
+                let mut best: Option<(f32, u16)> = None;
+                for ky in 0..spec.kernel_h {
+                    for kx in 0..spec.kernel_w {
+                        let iy = (oy * spec.stride_y + ky) as isize - spec.pad_top as isize;
+                        let ix = (ox * spec.stride_x + kx) as isize - spec.pad_left as isize;
+                        if iy < 0 || ix < 0 || iy >= spec.in_h as isize || ix >= spec.in_w as isize
+                        {
+                            continue; // unreachable with pads == 0 (floor window)
+                        }
+                        let bits =
+                            input_f16[((iy as usize) * spec.in_w + ix as usize) * spec.c_in + c];
+                        let v = f16(bits);
+                        if best.is_none() || v > best.unwrap().0 {
+                            best = Some((v, bits));
+                        }
+                    }
+                }
+                out[(oy * spec.out_w() + ox) * spec.c_out + c] =
+                    best.expect("non-empty pool window").1;
             }
         }
     }
@@ -945,11 +1115,29 @@ pub fn build_dpu_blob_gen_data(
     let b_conv = |j: usize| -> u64 { 2 + j as u64 };
     let b_final = 2 + n as u64;
 
+    // ONE DPU WORK ITEM PER LAYER (not a next_sram_job chain): the
+    // real compiler's own multi-work-item pattern (the oracle
+    // conv-relu-pool-conv blob runs 4 DPU work items driven by the
+    // barrier map's enqueue entries; hardware-probed 2026-11-28: a
+    // MAXPOOL variant inside a >=3-variant next_sram_job chain
+    // deterministically corrupts its input region — the engine's
+    // chained-workload handling of DW-mode tasks is broken on this
+    // path, while the same pool as a single-variant work item is
+    // bit-exact). Sequencing: the tick (b0) enqueues layer 0's work
+    // item (the golden blob's own enqueue pattern); layer 0's variant
+    // waits b1 (inputs + weights); layer j's work item is enqueued by
+    // mb[b_conv(j-1)] (layer j-1's completion — the enqueue IS the
+    // ordering, so layers j>0 carry no wait mask); the last layer's
+    // post gates the result DMA.
+    // Variant slots: 224-B variants at 64-B-aligned offsets (see
+    // DpuTaskCfg::own_variant_addr); slot j sits at align64(224*j).
+    let slot_off = |j: usize| -> u64 { align_up(224 * j, 64) as u64 };
     let invariant_bytes: Vec<u8> = (0..n)
         .flat_map(|j| {
             let task = DpuTaskCfg {
                 inv_idx: j,
                 workload_id: j as u32,
+                own_variant_addr: plans[0].variant_addr + slot_off(j),
                 wait_mask_lo: if j == 0 {
                     1 << b_inputs
                 } else {
@@ -957,11 +1145,7 @@ pub fn build_dpu_blob_gen_data(
                 },
                 post_mask_lo: 1 << b_conv(j),
                 deprecated_pad: 0x401, // pinned legacy tail (see the derivation doc)
-                next_variant_addr: if j + 1 < n {
-                    Some(plans[0].variant_addr + 224 * (j + 1) as u64)
-                } else {
-                    None
-                },
+                next_variant_addr: None,
             };
             let inv = gen_conv_invariant(&specs[j], &plans[j], &task);
             let var = gen_conv_variant(&specs[j], &plans[j], &task);
@@ -974,13 +1158,16 @@ pub fn build_dpu_blob_gen_data(
         (0..n)
             .flat_map(|j| invariant_bytes[576 * j..576 * j + 352].iter().copied())
             .collect::<Vec<u8>>(),
-        (0..n)
-            .flat_map(|j| {
-                invariant_bytes[576 * j + 352..576 * j + 576]
-                    .iter()
-                    .copied()
-            })
-            .collect::<Vec<u8>>(),
+        // Variants at 64-B-aligned slots: variant j occupies
+        // [slot_off(j), slot_off(j)+224) with zero padding between.
+        {
+            let mut v = Vec::with_capacity(slot_off(n - 1) as usize + 224);
+            for j in 0..n {
+                v.resize(slot_off(j) as usize, 0);
+                v.extend_from_slice(&invariant_bytes[576 * j + 352..576 * j + 576]);
+            }
+            v
+        },
     );
 
     let constant_bytes = &weights.constant_bytes;
@@ -1088,25 +1275,45 @@ pub fn build_dpu_blob_gen_data(
             )
         }, // d4 (act pad; prod b1)
     ];
+    let mut b1_producers = 2u16; // input + pad DMAs (+2 per conv with weights)
+                                 // Per-layer KG DMA descriptor ordinals (None for MAXPOOL layers —
+                                 // no weights to DMA; the reloc loop must match the descriptors that
+                                 // actually exist).
+    let mut kg_dma: Vec<Option<(usize, usize)>> = Vec::with_capacity(n);
     for j in 0..n {
-        dma00.push(mk(
-            DMA_CFG_1D_WT,
-            kg_bytes[j] as u32,
-            kg_bytes[j] as u32,
-            0,
-            plans[j].wt_base + plans[j].kg_data_off as u64,
-            2,
-            0,
-        )); // d(5+2j): KG data (prod b1)
-        dma00.push(mk(
-            DMA_CFG_1D_KGTAB,
-            kg_tab_bytes[j] as u32,
-            kg_tab_bytes[j] as u32,
-            0,
-            plans[j].kg_table_addr,
-            2,
-            0,
-        )); // d(6+2j): KG table (prod b1)
+        if kg_bytes[j] == 0 && kg_tab_bytes[j] == 0 {
+            kg_dma.push(None);
+            continue; // MAXPOOL layer: no weights to DMA
+        }
+        let mut di = usize::MAX;
+        let mut ti = usize::MAX;
+        if kg_bytes[j] > 0 {
+            b1_producers += 1;
+            di = dma00.len();
+            dma00.push(mk(
+                DMA_CFG_1D_WT,
+                kg_bytes[j] as u32,
+                kg_bytes[j] as u32,
+                0,
+                plans[j].wt_base + plans[j].kg_data_off as u64,
+                2,
+                0,
+            )); // KG data (prod b1)
+        }
+        if kg_tab_bytes[j] > 0 {
+            b1_producers += 1;
+            ti = dma00.len();
+            dma00.push(mk(
+                DMA_CFG_1D_KGTAB,
+                kg_tab_bytes[j] as u32,
+                kg_tab_bytes[j] as u32,
+                0,
+                plans[j].kg_table_addr,
+                2,
+                0,
+            )); // KG table (prod b1)
+        }
+        kg_dma.push(Some((di, ti)));
     }
     // e0: gather the packed output of the LAST conv from its z-padded ODU
     // lines: per output position, the first C_out*2 bytes of its
@@ -1156,15 +1363,20 @@ pub fn build_dpu_blob_gen_data(
     // (vpu_nnrt_wlm.h:353-358): [b0 tick | b1 inputs+weights | b(2+j)
     // conv j done ... | b(N+2) terminal].
     let mut managed_barriers = vec![
-        bm(1, 1, 0, 2, 1), // b0: tick -> input DMA; enqueue the DPU work item
-        bm((2 + 2 * n) as u16, 1, 1, 0, 0), // b1: input + pad + N KG data + N KG table -> conv0
+        // b0: tick -> input DMA; enqueue ALL n DPU work items at once
+        // (the golden's own pattern: mb[0] carries work_item_idx = 2,
+        // enqueue_count = 2 for its DPU + shave; here count = n). Each
+        // layer's variant then waits its own data barrier, so the
+        // execution order is barrier-driven.
+        bm(1, 1, 0, 2, n as u32),
+        bm(b1_producers, 1, 1, 0, 0), // b1: input + pad + per-conv KG pairs -> conv0's variant
     ];
     for j in 0..n {
-        // b(2+j): conv j -> the next variant (or the result DMA for the
-        // last conv); producer = the variant's pbarrier.
+        // b(2+j): layer j done -> the next layer's variant, the bounce
+        // DMA (pool->consumer), or the result DMA for the last layer.
         managed_barriers.push(bm(1, 1, (2 + j) as u8, 0, 0));
     }
-    managed_barriers.push(bm(1, 0, (2 + n) as u8, 0, 0)); // b(N+2): terminal
+    managed_barriers.push(bm(1, 0, b_final as u8, 0, 0)); // terminal
     let mut mb_bytes = Vec::new();
     for b in &managed_barriers {
         mb_bytes.extend_from_slice(unsafe {
@@ -1172,7 +1384,7 @@ pub fn build_dpu_blob_gen_data(
         });
     }
 
-    let work_items = [
+    let mut work_items = vec![
         VpuWorkItem {
             wi_desc_ptr: 0, // patched by .rlt.workItems -> task.dma.0.0
             type_: 1,
@@ -1191,16 +1403,21 @@ pub fn build_dpu_blob_gen_data(
             next_workitem_idx: 0,
             pad1: [0; 48],
         },
-        VpuWorkItem {
-            wi_desc_ptr: plans[0].variant_addr,
+    ];
+    for j in 0..n {
+        // One DPU work item per layer: the variant list pointer targets
+        // this layer's variant slot (each variant terminates — no
+        // next_sram_job chain).
+        work_items.push(VpuWorkItem {
+            wi_desc_ptr: plans[0].variant_addr + slot_off(j),
             type_: 0, // DPU
             unit: 0,
             sub_unit: 0,
             pad0: 0,
             next_workitem_idx: 0,
             pad1: [0; 48],
-        },
-    ];
+        });
+    }
     let mut wi_bytes = Vec::new();
     for w in &work_items {
         wi_bytes.extend_from_slice(unsafe {
@@ -1220,7 +1437,7 @@ pub fn build_dpu_blob_gen_data(
     let mut mmi = VpuManagedMappedInference::default();
     mmi.vpu_nnrt_api_ver = (BLOB_MI_VERSION.0 << 16) | BLOB_MI_VERSION.1;
     mmi.final_barrier = b_final as u32;
-    mmi.work_items.count = 3;
+    mmi.work_items.count = (2 + n) as u64;
     mmi.task_configs.count = n_barriers as u64;
     mmi.initial_barriers.count = n_barriers as u64;
     mmi.nnrt_config.count = 1;
@@ -1673,20 +1890,26 @@ pub fn build_dpu_blob_gen_data(
     );
     add_reloc(&mut writer, rlt_d00, 4 * 224 + 40, s_const, 0);
     for j in 0..n {
-        add_reloc(
-            &mut writer,
-            rlt_d00,
-            (5 + 2 * j) as u64 * 224 + 40,
-            s_const,
-            kg_data_off[j] as u64,
-        );
-        add_reloc(
-            &mut writer,
-            rlt_d00,
-            (6 + 2 * j) as u64 * 224 + 40,
-            s_const,
-            kg_table_off[j] as u64,
-        );
+        if let Some((di, ti)) = kg_dma[j] {
+            if di != usize::MAX {
+                add_reloc(
+                    &mut writer,
+                    rlt_d00,
+                    di as u64 * 224 + 40,
+                    s_const,
+                    kg_data_off[j] as u64,
+                );
+            }
+            if ti != usize::MAX {
+                add_reloc(
+                    &mut writer,
+                    rlt_d00,
+                    ti as u64 * 224 + 40,
+                    s_const,
+                    kg_table_off[j] as u64,
+                );
+            }
+        }
     }
 
     let rlt_d01 = add_rela_section(
@@ -1761,6 +1984,7 @@ mod tests {
         let spec = DpuConvSpec::golden();
         let plan = DpuCmxPlan::golden();
         let task = DpuTaskCfg {
+            own_variant_addr: plan.variant_addr + 224 * 1 as u64,
             inv_idx: 1, // the conv is invariant[1] (the eltwise is [0])
             workload_id: 1,
             wait_mask_lo: 0x4,  // b2: weights + act ready
@@ -1791,6 +2015,7 @@ mod tests {
         let spec = DpuConvSpec::golden();
         let plan = DpuCmxPlan::golden();
         let task = DpuTaskCfg {
+            own_variant_addr: plan.variant_addr + 224 * 1 as u64,
             inv_idx: 1,
             workload_id: 1,
             wait_mask_lo: 0x4,
@@ -1823,6 +2048,7 @@ mod tests {
         let mut spec = DpuConvSpec::second();
         let plan = DpuCmxPlan::for_spec(&spec, 1, 1);
         let task = DpuTaskCfg {
+            own_variant_addr: plan.variant_addr + 224 * 0 as u64,
             inv_idx: 0,
             workload_id: 0,
             wait_mask_lo: 0x2,
@@ -1881,6 +2107,7 @@ mod tests {
 
         let plan = DpuCmxPlan::for_spec(&spec, 1, 1);
         let task = DpuTaskCfg {
+            own_variant_addr: plan.variant_addr + 224 * 0 as u64,
             inv_idx: 0,
             workload_id: 0,
             wait_mask_lo: 0x2,
@@ -2101,6 +2328,7 @@ mod tests {
     fn zgroup_format_selection() {
         for c_in in 1..=16usize {
             let spec = DpuConvSpec {
+                task: DpuTaskType::Conv,
                 c_in,
                 ..DpuConvSpec::zgroup()
             };
@@ -2134,11 +2362,13 @@ mod tests {
         // carry them, the golden (C_in=4) must.
         let mk = |c_in: usize| {
             let spec = DpuConvSpec {
+                task: DpuTaskType::Conv,
                 c_in,
                 ..DpuConvSpec::zgroup()
             };
             let plan = DpuCmxPlan::for_spec(&spec, 1, 1);
             let task = DpuTaskCfg {
+                own_variant_addr: plan.variant_addr + 224 * 0 as u64,
                 inv_idx: 0,
                 workload_id: 0,
                 wait_mask_lo: 0x2,
@@ -2246,5 +2476,193 @@ mod tests {
         // The user-facing contract is unchanged: packed-NHWC input/output.
         let mi = elf.find("program.mapped_inference").unwrap();
         assert!(mi.data.len() >= 1728);
+    }
+}
+
+mod maxpool_tests {
+    use super::*;
+
+    /// The MNIST pool geometry as a pool spec: 2x2 s2 on the conv's
+    /// 16-channel ODU output.
+    fn pool2x2() -> DpuConvSpec {
+        DpuConvSpec {
+            task: DpuTaskType::MaxPool,
+            c_in: 16,
+            c_out: 16,
+            kernel_h: 2,
+            kernel_w: 2,
+            stride_y: 2,
+            stride_x: 2,
+            pad_top: 0,
+            pad_bottom: 0,
+            pad_left: 0,
+            pad_right: 0,
+            in_h: 8,
+            in_w: 8,
+            post_op: DpuPostOp::None,
+        }
+    }
+
+    /// The MAXPOOL invariant register deltas vs CONV — the field pins.
+    /// Every value's derivation: lowerToRegIDUWorkloadCfgOp's MAXPOOL
+    /// arm (lower_to_registers.hpp:366-373) + configureWeights' forced
+    /// wtSparse (expand_dpu_config_invariant_idu.cpp:118-131) +
+    /// configureDepthWiseCfg (:236-240) + the wt_offset input-placeholder
+    /// reloc (NPUReg40XX/ops/dpu.cpp:112-115).
+    #[test]
+    fn maxpool_invariant_field_pins() {
+        let conv = DpuConvSpec::second(); // 16ch 3x3 p1 8x8 — same geometry class
+        let pool = pool2x2();
+        let plan = DpuCmxPlan::for_spec(&pool, 1, 1);
+        let mk = |s: &DpuConvSpec| {
+            let task = DpuTaskCfg {
+                inv_idx: 0,
+                workload_id: 0,
+                own_variant_addr: plan.variant_addr,
+                wait_mask_lo: 1,
+                post_mask_lo: 2,
+                deprecated_pad: 0x401,
+                next_variant_addr: None,
+            };
+            gen_conv_invariant(s, &plan, &task)
+        };
+        // (packed-struct fields are read through the serialized bytes)
+        let bytes = |s: &DpuConvSpec| {
+            let inv = mk(s);
+            unsafe { std::slice::from_raw_parts(&inv as *const _ as *const u8, 352).to_vec() }
+        };
+        let w = |b: &[u8], off: usize| u32::from_le_bytes(b[off..off + 4].try_into().unwrap());
+        let p = bytes(&pool);
+        // tensor_mode: workload_operation = 0b10 (bits 14-15) + dw_input
+        // (bit 12); zm_input (bit 11) stays.
+        let tmode = w(&p, 52);
+        assert_eq!((tmode >> 14) & 0x3, 0b10);
+        assert_eq!((tmode >> 12) & 1, 1);
+        assert_eq!((tmode >> 11) & 1, 1, "zm_input stays set");
+        // kernel_pad_cfg: wt_dense CLEARED (forced wtSparse), dw_wt_sp_ins
+        // SET; act_dense/dynamic_bw_en/rst_ctxt stay.
+        let kpc = w(&p, 36);
+        assert_eq!((kpc >> 16) & 1, 0, "wt_dense cleared");
+        assert_eq!((kpc >> 22) & 1, 1, "dw_wt_sp_ins");
+        assert_eq!((kpc >> 15) & 1, 1, "act_dense stays");
+        assert_eq!((kpc >> 21) & 1, 1, "dynamic_bw_en stays");
+        // elops_wload: pool_wt_rd_dis (bit 26).
+        assert_eq!(w(&p, 64), 1 << 26);
+        // base_offset_b: dw_3x3s1_opt_dis (bit 25, after the 9+9+6+1-bit
+        // fields before it — vpu_nce_hw_40xx.h:123-132).
+        assert_eq!(w(&p, 88), 1 << 25);
+        // wt_offset = the INPUT activation base (the placeholder reloc,
+        // dpu.cpp:112-115).
+        assert_eq!(w(&p, 92), (plan.act_addr & 0x1F_FFFF) as u32);
+        // The PPE is bypassed: ppe_fp_bypass (ppe_fp_cfg bit 3), no f16
+        // clamp (ppe_misc = 0), no static fp scale.
+        assert_eq!(w(&p, 168), 0);
+        assert_eq!(w(&p, 184), 1 << 3);
+        assert_eq!(w(&p, 176), 0);
+        // The z config stays dense (no cm pattern — pooling never
+        // compresses; aligned_channels_ops.cpp:82 gives 16 for MaxPool).
+        assert_eq!(w(&p, 32), 0x8000_0000);
+        assert_eq!(w(&p, 44), 16);
+    }
+
+    /// The MAXPOOL variant deltas: weight_size = KY*KX*inSizeZ
+    /// (buildIDUWeightSet:60-62), weight_num = align16(outSizeZ),
+    /// weight_start = 0 (no weight table).
+    #[test]
+    fn maxpool_variant_field_pins() {
+        let pool = pool2x2();
+        let plan = DpuCmxPlan::for_spec(&pool, 1, 1);
+        let task = DpuTaskCfg {
+            inv_idx: 0,
+            workload_id: 0,
+            own_variant_addr: plan.variant_addr,
+            wait_mask_lo: 1,
+            post_mask_lo: 2,
+            deprecated_pad: 0x401,
+            next_variant_addr: None,
+        };
+        let var = gen_conv_variant(&pool, &plan, &task);
+        let vb = unsafe { std::slice::from_raw_parts(&var as *const _ as *const u8, 224) };
+        let w = |off: usize| u32::from_le_bytes(vb[off..off + 4].try_into().unwrap());
+        assert_eq!(w(180), (2 * 2 * 16) as u32, "weight_size");
+        assert_eq!(w(184), 16, "weight_num");
+        assert_eq!(w(188), 0, "weight_start");
+        // workload z = 16 (dense z-lines), no pad counts.
+        assert_eq!(w(8), 16, "workload_size1");
+        // The ODU write pattern is the conv z-line form.
+        assert_eq!(w(172), (4 - 1) | ((16 - 1) << 13), "te_end0");
+        assert_eq!(w(176), 4 - 1, "te_end1");
+    }
+
+    /// The MaxPool envelope helpers: never cm-compressed, per-channel
+    /// (c_in == c_out), the same kernel/stride/pad register limits.
+    #[test]
+    fn maxpool_spec_rules() {
+        let pool = pool2x2();
+        assert!(!pool.is_cm_compressed());
+        assert_eq!(pool.tensor_z(), 16);
+        assert_eq!(pool.kg_ic(), 16);
+        assert_eq!(pool.kg_count(), 16);
+        assert_eq!(pool.weight_size(), (2 * 2 * 16) as u32);
+        assert_eq!((pool.out_h(), pool.out_w()), (4, 4));
+        assert_eq!(pool.odu_region_bytes(), 4 * 4 * 16 * 2);
+    }
+
+    /// The CPU reference: window max over f16 bits, no rounding, ties
+    /// keep the first window element.
+    #[test]
+    fn maxpool_reference_window_max() {
+        let pool = pool2x2();
+        let f16 = |v: f32| crate::workload_dpu::f32_to_f16_bits_generic_pub(v);
+        // in[oh][ow][c] built so each 2x2 window's max is known.
+        let mut input = vec![0u16; 8 * 8 * 16];
+        for h in 0..8 {
+            for w in 0..8 {
+                for c in 0..16 {
+                    input[(h * 8 + w) * 16 + c] = f16(((h * 8 + w * 3 + c) % 17) as f32 - 8.0);
+                }
+            }
+        }
+        let out = maxpool_reference_gen(&pool, &input);
+        assert_eq!(out.len(), 4 * 4 * 16);
+        let to_f32 = crate::workload_dpu::f16_bits_to_f32_pub;
+        for oy in 0..4 {
+            for ox in 0..4 {
+                for c in 0..16 {
+                    let mut best = f32::MIN;
+                    for dy in 0..2 {
+                        for dx in 0..2 {
+                            let v = to_f32(input[((2 * oy + dy) * 8 + (2 * ox + dx)) * 16 + c]);
+                            best = best.max(v);
+                        }
+                    }
+                    assert_eq!(to_f32(out[(oy * 4 + ox) * 16 + c]), best);
+                }
+            }
+        }
+    }
+
+    /// Pool-after-pool chains plan cleanly (no KG regions for pools).
+    #[test]
+    fn maxpool_chain_plan() {
+        let specs = vec![DpuConvSpec::second(), pool2x2(), {
+            let mut p = pool2x2();
+            p.in_h = 4;
+            p.in_w = 4;
+            p.kernel_h = 1;
+            p.kernel_w = 1;
+            p.stride_y = 1;
+            p.stride_x = 1;
+            p
+        }];
+        let kg = vec![specs[0].kg_count() * specs[0].kg_stride(), 0, 0];
+        let (plans, end) = DpuCmxPlan::for_chain(&specs, &kg, 3, 3);
+        assert_eq!(plans.len(), 3);
+        // The pool's ODU region IS the second pool's activation.
+        assert_eq!(plans[1].odu_out_addr, plans[2].act_addr);
+        // No KG regions on the pools.
+        assert_eq!(plans[1].kg_table_addr, 0);
+        assert_eq!(plans[1].wt_base, 0);
+        assert!(end > 0);
     }
 }
