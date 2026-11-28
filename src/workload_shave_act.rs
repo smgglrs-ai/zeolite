@@ -1,0 +1,1936 @@
+//! The SHAVE ACT-KERNEL EMITTER — LLM ladder rung 2 (docs/llm-npu-gap.md
+//! §3.2/§4): parameterized invocation of the PREBUILT activation kernels
+//! (Swish, RMSNorm) inside zeolite's blobs, composed between the rung-1
+//! z=K MatMul layers — the elementwise layer of a transformer.
+//!
+//! THE PARAMS ABI (oracle-derived 2026-11-28 — the real v1.39.1 driver
+//! compiler through the vcl C ABI, `/tmp/opencode/zoracle_shv`, single
+//! cluster; blobs `zshv_sc_swish.blob` / `zshv_sc_rms.blob` /
+//! `zshv_sc_multi.blob`; fixtures `src/shave_{swish,rms}_oracle_params.bin`).
+//! The kernel argument blob (`shave.params`) is the CURRENT
+//! sw_params::MemRefData format (common_types.h, 40 B packed:
+//! dataAddr u64 @0, isStatic u32 @8, numDims u32 @0xc, dimsAddr u32 @0x10,
+//! stridesAddr u32 @0x14, dataType u32 @0x18, dimsOrder u64 @0x1c,
+//! location u32 @0x24) laid out per invocation as
+//! (sw_kernel_rewriter.cpp createKernelParams + kernel_params.cpp
+//! serializeCached):
+//!
+//! ```text
+//! [ MemRefData x n_inputs ][ MemRefData x n_outputs ][ scalar attrs ]
+//! [ input dims i32[4] x n_in ][ input strides i64[4]-in-bits x n_in ]
+//! [ output dims i32[4] x n_out ][ output strides i64[4] x n_out ]
+//! ```
+//! with every dimsAddr/stridesAddr patched by an R_VPU_32 self-relative
+//! relocation (addend = the array's offset in the section) and the
+//! dataAddr fields carrying RAW CMX addresses (the compiler emits no
+//! dataAddr reloc for CMX buffers). Each invocation's chunk is placed
+//! 64-B aligned inside the merged section; the section ends with the
+//! 128-B zero tail (the release-descriptor area; both the golden and the
+//! oracle carry it all-zero).
+//!
+//! Per-kernel ABI (the compiler side: VPUIP/IR/ops/sw_kernel.cpp
+//! getKernelInfo — the attrs it attaches per op):
+//!
+//! | kernel | memrefs | scalar attrs | source |
+//! |---|---|---|---|
+//! | activation_swish | input, output | f32 beta (4 B) | sw_kernel.cpp:2319-2321 `VPU::SwishOp -> {betaValueAttr}`; oracle chunk: 2x40 + 0000803f (1.0f) then dims @+0x54 |
+//! | rms_norm | input, gamma, output | f32 eps (4 B), i64 epsMode (8 B) | sw_kernel.cpp:3196-3207 `VPU::RMSOp -> {epsilonAttr, epsModeAttr}` (IntegerAttr serializes as 8-B SExtValue, FloatAttr as 4-B f32); oracle chunk: 3x40 + eps + epsMode then dims @+0x84 |
+//!
+//! The dims/strides convention (both oracle blobs): dims = [Z, 1, 1, 1]
+//! (the FLAT element count innermost), strides IN BITS = [16, Z*16, Z*16,
+//! Z*16], dimsOrder = 0x2431 (NHWC), dataType = 2 (NN_FP16), location = 2
+//! (NN_CMX), isStatic = 1 — exactly the [1,1,Z] z-line row the rung-1
+//! matmul chain produces and consumes.
+//!
+//! THE MULTI-KERNEL SECTION LAYOUT (zshv_sc_multi.blob — RMS + Swish in
+//! one blob): ONE `shave.text` section; each DISTINCT kernel placed at a
+//! 4-KiB boundary (rms @+0, swish @+4096, zero pad between, +128 tail);
+//! the per-invocation `task.shave.range.i` VpuActKernelRanges (40 B each,
+//! one per invocation, contiguous) carry text_window_base relocations
+//! with the WINDOW-OFFSET ADDEND (0 / 4096) into the same section, and
+//! kernel_entry stays 0x1d000000 (window-relative offset 0). The task
+//! structures themselves are UNCHANGED from the golden decode
+//! (docs/shave-golden-decode.md): range 40 B, invocation 96 B — the
+//! invocation list is one section of n x 96 B walked by count, ONE SHV
+//! work item.
+//!
+//! THE KERNEL PAYLOADS are the checked-out Apache-2.0 prebuilds VERBATIM
+//! (sw_runtime_kernels/kernels/prebuild/act_shave_bin/): the oracle's
+//! shave.text for swish is BYTE-IDENTICAL to activation_swish.4000xx.elf
+//! .text (2032 B) and rms to rms_norm.4000xx.elf .text (3712 B) — unlike
+//! the golden's convert (a different build of a different revision), the
+//! current prebuilds match the current compiler bit-for-bit. The bytes
+//! are committed as fixtures (act_{swish,rms}_text.bin, FNV-pinned below)
+//! and never compiled. The shave.runtime stays the golden blob's
+//! nnActEntry build (same runtime_version 0x00010009 as the current
+//! prebuild nnActEntry, hardware-proven on our exec path).
+//!
+//! THE BARRIER PLAN extends the rung-1 chain with ONE wait/post pair per
+//! act kernel (the rung-1 handoff): the invocation waits the previous
+//! layer's output barrier (and b1, the input+weights barrier) and posts
+//! its own barrier; the next MatMul layer's partials wait it. The act
+//! kernel consumes `MmLayerPlan::out_addr` DIRECTLY (the ODU/eltwise
+//! output region — the dense [1,1,Z] z-line) and writes a fresh CMX
+//! region that becomes the next layer's activation.
+
+use crate::workload::{
+    build_network_metadata, build_platform_info, build_version_note, DmaDescriptor40xx, TensorRef,
+    VpuManagedMappedInference, VpuMappedInference, VpuNNRTConfig, VpuTaskBarrierMap, VpuWorkItem,
+    BLOB_MI_VERSION, DTYPE_FP16, ELF_LIB_ABI_VERSION,
+};
+use crate::workload_dpu::{VpuDPUInvariant, VpuDPUVariant, VpuTaskBarrierDependency,
+    VpuTaskSchedulingBarrierConfig, VPU_WORKSPACE_BASE};
+use crate::workload_dpu_gen::{align_up, gen_conv_invariant, gen_conv_variant, DpuCmxPlan,
+    DpuConvSpec, DpuPostOp, DpuTaskCfg, DpuTaskType};
+use crate::workload_dpu_mm::{gen_eltwise_add_invariant, gen_eltwise_add_variant, DpuMatMulSpec};
+use crate::workload_shave::{golden_shv_rt_configs, SHAVE_KERNEL_ENTRY, SHAVE_PERF_PACKET_CMX_ADDR,
+    SHAVE_PROFILING_BYTES};
+
+/// One 4-KiB text window per DISTINCT kernel (the multi-kernel oracle's
+/// placement: rms @+0, swish @+4096). Every prebuilt act kernel .text
+/// here is < 4 KiB.
+pub const ACT_TEXT_WINDOW_ALIGN: u64 = 4096;
+/// The 128-B zero tail of every shave.params section (the release-
+/// descriptor area; golden + oracle carry it all-zero).
+pub const ACT_PARAMS_TAIL: usize = 128;
+/// sw_params::DataType NN_FP16 (common_types.h).
+pub const NN_FP16: u32 = 2;
+/// sw_params::Location NN_CMX (common_types.h).
+pub const NN_CMX: u32 = 2;
+/// DimsOrder NHWC (common_types.h NDFrequentlyUsedOrders).
+pub const ORDER_NHWC: u64 = 0x2431;
+/// IE::EpsMode ADD_SUM = 3 (IE/attributes.td:76-81) — the eps-added-to-
+/// the-SUM form the primitive chain (ReduceSum -> Add(eps) -> Sqrt)
+/// fuses to; the oracle's rms blob carries exactly this mode.
+pub const EPS_MODE_ADD_SUM: i64 = 3;
+
+// --- the prebuilt kernels ------------------------------------------------------------
+
+/// The prebuilt act kernels this emitter can invoke. The enum order is
+/// the text-window slot assignment order for multi-kernel blobs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActKernel {
+    Swish,
+    RmsNorm,
+}
+
+impl ActKernel {
+    /// The kernel's .text bytes, verbatim from the checked-out prebuilt
+    /// act_shave_bin ELF (oracle-pinned byte-identical to what the real
+    /// compiler embeds).
+    pub fn text(self) -> &'static [u8] {
+        match self {
+            ActKernel::Swish => kernel_fixture::SWISH_TEXT,
+            ActKernel::RmsNorm => kernel_fixture::RMS_TEXT,
+        }
+    }
+    /// code_size = the prebuilt .text length (the range's code_size field;
+    /// oracle: 0x7f0 swish / 0xe80 rms).
+    pub fn code_size(self) -> u32 {
+        self.text().len() as u32
+    }
+    /// The kernel's text-window offset inside shave.text (slot index x
+    /// 4 KiB — the multi-kernel oracle's placement rule).
+    pub fn window_offset(self) -> u64 {
+        match self {
+            ActKernel::Swish => 0,
+            ActKernel::RmsNorm => ACT_TEXT_WINDOW_ALIGN,
+        }
+    }
+}
+
+/// The parameters of ONE act-kernel invocation.
+#[derive(Clone, Debug)]
+pub struct ShaveActSpec {
+    pub kernel: ActKernel,
+    /// Element count Z (the [Z,1,1,1] flat row).
+    pub n: usize,
+    /// Input CMX region (the previous layer's output — the dense z-line).
+    pub in_addr: u64,
+    /// Output CMX region (fresh; becomes the next layer's activation).
+    pub out_addr: u64,
+    /// Swish: the beta scalar (f32 attr). SiLU = 1.0.
+    pub beta: f32,
+    /// RmsNorm: the gamma (per-channel weight) CMX region.
+    pub gamma_addr: u64,
+    /// RmsNorm: epsilon (f32 attr).
+    pub eps: f32,
+    /// RmsNorm: IE::EpsMode (i64 attr; ADD_SUM = 3).
+    pub eps_mode: i64,
+}
+
+impl ShaveActSpec {
+    pub fn swish(n: usize, in_addr: u64, out_addr: u64) -> Self {
+        Self {
+            kernel: ActKernel::Swish,
+            n,
+            in_addr,
+            out_addr,
+            beta: 1.0,
+            gamma_addr: 0,
+            eps: 0.0,
+            eps_mode: 0,
+        }
+    }
+    pub fn rms_norm(n: usize, in_addr: u64, out_addr: u64, gamma_addr: u64, eps: f32) -> Self {
+        Self {
+            kernel: ActKernel::RmsNorm,
+            n,
+            in_addr,
+            out_addr,
+            beta: 0.0,
+            gamma_addr,
+            eps,
+            eps_mode: EPS_MODE_ADD_SUM,
+        }
+    }
+
+    pub fn with_beta(mut self, beta: f32) -> Self {
+        self.beta = beta;
+        self
+    }
+}
+
+/// The 40-B packed sw_params::MemRefData (common_types.h, #pragma
+/// pack(1) — the CURRENT layout, 4 B longer than the golden convert
+/// build's; the oracle reloc offsets pin it).
+#[repr(C, packed)]
+pub struct MemRefData {
+    pub data_addr: u64,
+    pub is_static: u32,
+    pub num_dims: u32,
+    pub dims_addr: u32,
+    pub strides_addr: u32,
+    pub data_type: u32,
+    pub dims_order: u64,
+    pub location: u32,
+}
+
+/// Builds ONE invocation's params chunk: (bytes, self-relative R_VPU_32
+/// relocations as (offset, addend) pairs relative to the chunk start).
+///
+/// Layout per the oracle (see the module table): [memrefs][attrs]
+/// [dims/strides arrays per memref, inputs then outputs]. The dims array
+/// is [Z,1,1,1] and the strides array is IN BITS [16, Z*16 x3].
+pub fn build_act_params(spec: &ShaveActSpec) -> (Vec<u8>, Vec<(u64, u64)>) {
+    let mut v = Vec::new();
+    let mut relocs = Vec::new();
+    let memref = |addr: u64, n: usize| MemRefData {
+        data_addr: addr,
+        is_static: 1,
+        num_dims: 4,
+        dims_addr: 0, // patched by the R_VPU_32 self-reloc
+        strides_addr: 0,
+        data_type: NN_FP16,
+        dims_order: ORDER_NHWC,
+        location: NN_CMX,
+    };
+    let mut refs: Vec<MemRefData> = match spec.kernel {
+        ActKernel::Swish => vec![memref(spec.in_addr, spec.n), memref(spec.out_addr, spec.n)],
+        ActKernel::RmsNorm => vec![
+            memref(spec.in_addr, spec.n),
+            memref(spec.gamma_addr, spec.n),
+            memref(spec.out_addr, spec.n),
+        ],
+    };
+    for r in refs.drain(..) {
+        v.extend_from_slice(unsafe {
+            std::slice::from_raw_parts(&r as *const _ as *const u8, 40)
+        });
+    }
+    // The scalar attrs, in the compiler's KernelInfo order, each in its
+    // serialized width (FloatAttr -> 4-B f32, IntegerAttr -> 8-B i64:
+    // sw_kernel_rewriter.cpp addBasicAttrToVector).
+    match spec.kernel {
+        ActKernel::Swish => v.extend_from_slice(&spec.beta.to_le_bytes()),
+        ActKernel::RmsNorm => {
+            v.extend_from_slice(&spec.eps.to_le_bytes());
+            v.extend_from_slice(&spec.eps_mode.to_le_bytes());
+        }
+    }
+    // The dims/strides arrays, per memref in order (kernel_params.cpp
+    // getRelocationInfo: input dims, then per-input strides interleaved
+    // by array — the ORACLE order is dims[m0], dims[m1].., then
+    // strides[m0], strides[m1].., matching the addends 132/148/164/196
+    // in the rms blob: all dims arrays first, then all strides arrays).
+    let mut dims_offs = Vec::new();
+    let n_refs = match spec.kernel {
+        ActKernel::Swish => 2,
+        ActKernel::RmsNorm => 3,
+    };
+    for _ in 0..n_refs {
+        dims_offs.push(v.len() as u64);
+        for d in [spec.n as i32, 1, 1, 1] {
+            v.extend_from_slice(&d.to_le_bytes());
+        }
+    }
+    let mut strides_offs = Vec::new();
+    let total_bits = (spec.n * 16) as i64;
+    for _ in 0..n_refs {
+        strides_offs.push(v.len() as u64);
+        for s in [16i64, total_bits, total_bits, total_bits] {
+            v.extend_from_slice(&s.to_le_bytes());
+        }
+    }
+    for m in 0..n_refs {
+        relocs.push(((m * 40 + 0x10) as u64, dims_offs[m]));
+        relocs.push(((m * 40 + 0x14) as u64, strides_offs[m]));
+    }
+    (v, relocs)
+}
+
+/// Assembles the merged shave.params section from per-invocation chunks:
+/// each chunk at a 64-B-aligned offset (the oracle's 180-B chunks land at
+/// 0 / 192), one 128-B zero tail at the end. Returns (bytes, relocs)
+/// with the relocs rebased to section offsets.
+pub fn assemble_params_section(chunks: &[Vec<u8>], relocs: &[Vec<(u64, u64)>]) -> (Vec<u8>, Vec<(u64, u64)>) {
+    let mut section = Vec::new();
+    let mut out_relocs = Vec::new();
+    let mut placed: Vec<u64> = Vec::with_capacity(chunks.len());
+    for c in chunks {
+        let off = align_up(section.len(), 64) as u64;
+        placed.push(off);
+        section.resize(off as usize, 0);
+        section.extend_from_slice(c);
+    }
+    section.resize(section.len() + ACT_PARAMS_TAIL, 0);
+    for (c, r) in relocs.iter().enumerate() {
+        for (off, addend) in r {
+            out_relocs.push((placed[c] + off, placed[c] + addend));
+        }
+    }
+    (section, out_relocs)
+}
+
+// --- the FFN chain --------------------------------------------------------------------
+
+/// One layer of the FFN chain: a rung-1 z=K MatMul or a prebuilt act
+/// kernel between them.
+#[derive(Clone, Copy, Debug)]
+pub enum FfnLayer {
+    MatMul(DpuMatMulSpec),
+    Swish { n: usize, beta: f32 },
+    RmsNorm { n: usize, eps: f32 },
+}
+
+impl FfnLayer {
+    /// The layer's output width.
+    pub fn n(&self) -> usize {
+        match self {
+            FfnLayer::MatMul(m) => m.n,
+            FfnLayer::Swish { n, .. } | FfnLayer::RmsNorm { n, .. } => *n,
+        }
+    }
+    /// The layer's input width.
+    pub fn k(&self) -> usize {
+        match self {
+            FfnLayer::MatMul(m) => m.k,
+            FfnLayer::Swish { n, .. } | FfnLayer::RmsNorm { n, .. } => *n,
+        }
+    }
+}
+
+/// The chain blob configuration.
+pub struct FfnConfig<'a> {
+    pub input_name: &'a str,
+    pub output_name: &'a str,
+    /// false (default): GEMM layers whose INPUT comes from an act kernel
+    /// use the ONE-HOT row weight class (a single nonzero dyadic per
+    /// row) so the f32 accumulation is one exact product —
+    /// order-independent — and the chain is bit-exact vs the CPU
+    /// reference by construction (the swish output's 11-bit mantissa x
+    /// a 12-bit dyadic numerator is exact in f32; a full random row
+    /// would make the 208-term sum order-dependent — the MNIST
+    /// real-pixel class, docs/real-models.md §9). true: full random
+    /// dyadic rows everywhere (the honest diagnostic — the exec
+    /// harness reports the mismatch count, expected 1-ulp class).
+    pub random_post_act_weights: bool,
+}
+
+impl<'a> Default for FfnConfig<'a> {
+    fn default() -> Self {
+        Self {
+            input_name: "input",
+            output_name: "output",
+            random_post_act_weights: false,
+        }
+    }
+}
+
+/// The weight of GEMM layer `j` (the FLAT layer index) at [n][k], shared
+/// by the blob builder and the CPU reference. Layers whose input is an
+/// act-kernel output use the one-hot class unless
+/// `random_post_act_weights`.
+pub fn ffn_weight(layers: &[FfnLayer], j: usize, n: usize, k: usize, cfg: &FfnConfig) -> f32 {
+    let post_act = j > 0 && matches!(layers[j - 1], FfnLayer::Swish { .. } | FfnLayer::RmsNorm { .. });
+    if post_act && !cfg.random_post_act_weights {
+        // One-hot row: the single nonzero at a per-row position, a dyadic
+        // in [-8, 8) x 2^-8 like every other weight.
+        let mut state = (j as u32).wrapping_mul(0x27D4_EB2F)
+            ^ (n as u32).wrapping_mul(0x9E37_79B9)
+            ^ (k as u32).wrapping_mul(0x85EB_CA6B);
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        state ^= state >> 13;
+        let hot = (state as usize) % layers[j].k();
+        if k != hot {
+            return 0.0;
+        }
+        return (((state >> 8) % 17) as i32 - 8) as f32 / 256.0;
+    }
+    // The rung-1 dyadic class, keyed by the MATMUL-layer counter.
+    let mm_idx = layers[..=j]
+        .iter()
+        .filter(|l| matches!(l, FfnLayer::MatMul(_)))
+        .count()
+        - 1;
+    crate::workload_dpu_mm::mm_weight(mm_idx, n, k)
+}
+
+/// The RMS gamma (per-channel weight), dyadic so gate (b)'s arithmetic
+/// is exact up to the kernel's own ops: (256 + 16*(i mod 17)) x 2^-8.
+pub fn ffn_gamma(i: usize) -> f32 {
+    (256 + 16 * (i % 17)) as f32 / 256.0
+}
+
+// --- the CPU references ---------------------------------------------------------------
+
+/// The Swish kernel model: f32 internal (x widened, sigmoid and the
+/// product in f32), ONE RNE round to f16 at the end. PINNED against the
+/// hardware (see exec-shave-act; the model candidates and the pin are
+/// documented in the stage report).
+pub fn swish_reference(x: u16, beta: f32) -> u16 {
+    let x = crate::workload_dpu::f16_bits_to_f32_pub(x);
+    let sig = 1.0f32 / (1.0f32 + (-beta * x).exp());
+    crate::workload_dpu::f32_to_f16_bits_generic_pub(x * sig)
+}
+
+/// The RMSNorm kernel model (epsMode ADD_SUM): f32 sum of squares
+/// (SEQUENTIAL order — pinned on hardware with integer inputs, where the
+/// sum is exact under ANY order and only the op order remains),
+/// r = sqrtf(acc + eps), out = f16((x * gamma) / r). PINNED against the
+/// hardware (exec-shave-act enumerates the op-order candidates).
+pub fn rms_reference(x: u16, gamma: u16, eps: f32) -> u16 {
+    let f16 = crate::workload_dpu::f16_bits_to_f32_pub;
+    let to_f16 = crate::workload_dpu::f32_to_f16_bits_generic_pub;
+    let xf = f16(x);
+    let acc = xf * xf + eps;
+    let r = acc.sqrt();
+    to_f16(xf * f16(gamma) / r)
+}
+
+/// The chain CPU reference under the actual dataflow's numerics: MatMul
+/// layers via the split-aware exact GEMV (rung 1), act layers via the
+/// pinned kernel models.
+pub fn ffn_reference(layers: &[FfnLayer], input_f16: &[u16], cfg: &FfnConfig) -> Vec<u16> {
+    let f16 = crate::workload_dpu::f16_bits_to_f32_pub;
+    let to_f16 = crate::workload_dpu::f32_to_f16_bits_generic_pub;
+    let mut x: Vec<u16> = input_f16.to_vec();
+    for (j, layer) in layers.iter().enumerate() {
+        match layer {
+            FfnLayer::MatMul(mm) => {
+                assert_eq!(x.len(), mm.k, "layer {j} input width");
+                let chunks = mm.k_chunks();
+                let mut partials: Vec<Vec<u16>> = Vec::with_capacity(chunks.len());
+                let mut off = 0usize;
+                for &c in &chunks {
+                    let mut p = vec![0u16; mm.n];
+                    for n in 0..mm.n {
+                        let mut acc = 0.0f32;
+                        for k in 0..c {
+                            acc += ffn_weight(layers, j, n, off + k, cfg) * f16(x[off + k]);
+                        }
+                        p[n] = to_f16(acc);
+                    }
+                    partials.push(p);
+                    off += c;
+                }
+                let mut y = vec![0u16; mm.n];
+                for n in 0..mm.n {
+                    let mut acc = 0.0f32;
+                    for p in &partials {
+                        acc += f16(p[n]);
+                    }
+                    y[n] = to_f16(acc);
+                }
+                x = y;
+            }
+            FfnLayer::Swish { beta, .. } => {
+                x = x.iter().map(|&h| swish_reference(h, *beta)).collect();
+            }
+            FfnLayer::RmsNorm { eps, .. } => {
+                x = x
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &h)| {
+                        let g = to_f16(ffn_gamma(i));
+                        rms_reference(h, g, *eps)
+                    })
+                    .collect();
+            }
+        }
+    }
+    x
+}
+
+// --- the blob -------------------------------------------------------------------------
+
+/// Emits the FFN chain as one blob: DPU MatMul layers (the rung-1 z=K
+/// form, K-split + eltwise like the compiler's own blob) with prebuilt
+/// SHAVE act kernels barrier-chained between them, intermediates
+/// CMX-resident.
+///
+/// Topology (virtual barrier ids, identity real-id map):
+///
+/// ```text
+/// list 0.0 (DDR DMA):
+///   d0/d1: the SHAVE range/invocation lists -> CMX; d2: tick -> b0
+///   (enqueues the DPU work items AND the SHV work item); d3: user input
+///   -> layer-0 act (cons b0, prod b1); per partial: KG data + table
+///   (prod b1); per rms layer: gamma (prod b1)
+/// DPU work items (enqueued at b0, one per MatMul layer):
+///   layer j partials chained via next_sram_job; wait b1 | b_prev(j),
+///   post b_part(j) (split) or b_out(j)
+/// SHV work item (enqueued at b0, invocation list walked by count):
+///   act invocation i (dataflow order): wait b1 | b_prev(i), post
+///   b_act(i) — in = the previous layer's out region, out = a fresh
+///   region (the next layer's activation)
+/// list 0.1 (CMX DMA):
+///   e0: last layer's output -> user output (cons b_last, prod b_final)
+/// ```
+pub fn build_ffn_blob(layers: &[FfnLayer], cfg: &FfnConfig) -> Vec<u8> {
+    assert!(!layers.is_empty(), "at least one layer");
+    for (j, layer) in layers.iter().enumerate() {
+        if j > 0 {
+            assert_eq!(
+                layers[j - 1].n(),
+                layer.k(),
+                "chain: layer {j}'s K must equal layer {}'s N",
+                j - 1
+            );
+            assert!(
+                layer.k() % 16 == 0,
+                "chain: intermediate width must be a multiple of 16"
+            );
+        }
+        if let FfnLayer::MatMul(mm) = layer {
+            assert!(mm.k % 16 == 0 || mm.k <= 16, "layer {j}: K must be a multiple of 16");
+            assert!(mm.k <= 16383, "layer {j}: K exceeds the 14-bit z fields");
+            assert!(mm.k_chunks().len() <= 2, "layer {j}: >2 K-chunks");
+        }
+    }
+
+    // --- the CMX plan (bump after the golden map, 64-B aligned) ------------------
+    let mut cursor = 0x18600u64;
+    let mut next = |size: usize| -> u64 {
+        let a = VPU_WORKSPACE_BASE + cursor;
+        cursor += align_up(size.max(64), 64) as u64;
+        a
+    };
+    let k0 = layers[0].k();
+    let act0 = next(k0 * 2);
+    let mut act_regions: Vec<u64> = Vec::with_capacity(layers.len());
+    act_regions.push(act0);
+    let chunks: Vec<Vec<usize>> = layers
+        .iter()
+        .map(|l| match l {
+            FfnLayer::MatMul(m) => m.k_chunks(),
+            _ => vec![],
+        })
+        .collect();
+    // Per-layer plan pieces.
+    struct LayerPlan {
+        act_addr: u64,
+        partials: Vec<DpuCmxPlan>,
+        out_addr: u64,
+        act: Option<ShaveActSpec>,
+        gamma_addr: u64,
+    }
+    let mut plans: Vec<LayerPlan> = Vec::with_capacity(layers.len());
+    let mut gamma_regions: Vec<Option<(u64, usize)>> = Vec::with_capacity(layers.len()); // (addr, layer)
+    for (j, layer) in layers.iter().enumerate() {
+        let act_addr = act_regions[j];
+        match layer {
+            FfnLayer::MatMul(mm) => {
+                let s = chunks[j].len();
+                let mut partials = Vec::with_capacity(s);
+                let mut k_off = 0usize;
+                for &chunk in &chunks[j] {
+                    let p_act = act_addr + (k_off * 2) as u64;
+                    let odu = next(align_up(mm.n, 16) * 2);
+                    let kg_count = align_up(mm.n.max(1), 16);
+                    let kg_table = next(kg_count * 16);
+                    let kg_data = next(kg_count * chunk * 2);
+                    partials.push(DpuCmxPlan {
+                        invariant_addr: 0x4020_6540,
+                        invariant_count: 0,
+                        variant_addr: 0x4020_ca40,
+                        variant_count: 0,
+                        act_addr: p_act,
+                        act_region_bytes: chunk * 2,
+                        odu_out_addr: odu,
+                        wt_base: kg_data - 0x240,
+                        kg_data_off: 0x240,
+                        kg_table_addr: kg_table,
+                    });
+                    k_off += chunk;
+                }
+                let out_addr = if s > 1 {
+                    next(align_up(mm.n, 16) * 2)
+                } else {
+                    partials[0].odu_out_addr
+                };
+                plans.push(LayerPlan {
+                    act_addr,
+                    partials,
+                    out_addr,
+                    act: None,
+                    gamma_addr: 0,
+                });
+                act_regions.push(out_addr);
+            }
+            FfnLayer::Swish { n, beta } => {
+                let out = next(align_up(*n, 16) * 2);
+                plans.push(LayerPlan {
+                    act_addr,
+                    partials: vec![],
+                    out_addr: out,
+                    act: Some(ShaveActSpec::swish(*n, act_addr, out).with_beta(*beta)),
+                    gamma_addr: 0,
+                });
+                act_regions.push(out);
+            }
+            FfnLayer::RmsNorm { n, eps } => {
+                let out = next(align_up(*n, 16) * 2);
+                let gamma = next(*n * 2);
+                gamma_regions.push(Some((gamma, j)));
+                plans.push(LayerPlan {
+                    act_addr,
+                    partials: vec![],
+                    out_addr: out,
+                    act: Some(ShaveActSpec::rms_norm(*n, act_addr, out, gamma, *eps)),
+                    gamma_addr: gamma,
+                });
+                act_regions.push(out);
+            }
+        }
+    }
+    // The SHAVE task-structure CMX copies (after the data regions).
+    let n_acts = plans.iter().filter(|p| p.act.is_some()).count();
+    let range_cmx = next(40 * n_acts);
+    let invo_cmx = next(96 * n_acts);
+    assert!(
+        cursor <= 0x168000 - 64,
+        "CMX budget exceeded: the FFN chain needs {cursor:#x} bytes of the 1440-KiB workspace \
+         (the WEIGHTS are the budget — N*K*2 resident bytes per GEMM; larger chains need the \
+         oracle's per-chunk weight streaming, the recorded rung-1b increment)"
+    );
+
+    // --- the constant section: per-partial KG data + tables, gammas ----------------
+    let mut constant: Vec<u8> = Vec::new();
+    struct KgPlacement {
+        kg_data_off: usize,
+        kg_table_off: usize,
+    }
+    let mut kg: Vec<Vec<KgPlacement>> = Vec::with_capacity(layers.len());
+    for (j, layer) in layers.iter().enumerate() {
+        let mut pj = Vec::new();
+        if let FfnLayer::MatMul(mm) = layer {
+            let mut k_off = 0usize;
+            for &chunk in &chunks[j] {
+                let kg_count = align_up(mm.n.max(1), 16);
+                let kg_stride = chunk * 2;
+                let kg_data_off = align_up(constant.len(), 64);
+                constant.resize(kg_data_off + kg_count * kg_stride, 0);
+                for n in 0..mm.n {
+                    for k in 0..chunk {
+                        let off = kg_data_off + kg_stride * n + 2 * k;
+                        let bits = crate::workload_dpu::f32_to_f16_bits_generic_pub(ffn_weight(
+                            layers, j, n, k_off + k, cfg,
+                        ));
+                        constant[off..off + 2].copy_from_slice(&bits.to_le_bytes());
+                    }
+                }
+                let kg_table_off = align_up(constant.len(), 64);
+                constant.resize(kg_table_off + kg_count * 16, 0);
+                for e in 0..kg_count {
+                    let off = kg_table_off + 16 * e;
+                    let data_off = 0x240 + kg_stride * e;
+                    constant[off..off + 4].copy_from_slice(&(data_off as u32).to_le_bytes());
+                    constant[off + 4..off + 8].copy_from_slice(&0x00ff_ffffu32.to_le_bytes());
+                    constant[off + 8..off + 12].copy_from_slice(&1.0f32.to_le_bytes());
+                    constant[off + 12..off + 16].copy_from_slice(&0u32.to_le_bytes());
+                }
+                pj.push(KgPlacement {
+                    kg_data_off,
+                    kg_table_off,
+                });
+                k_off += chunk;
+            }
+        }
+        kg.push(pj);
+    }
+    let mut gamma_const_offs: Vec<(usize, usize)> = Vec::new(); // (off, layer)
+    for (addr, j) in gamma_regions.iter().flatten() {
+        let _ = addr;
+        let n = layers[*j].n();
+        let off = align_up(constant.len(), 64);
+        constant.resize(off + n * 2, 0);
+        for i in 0..n {
+            let bits = crate::workload_dpu::f32_to_f16_bits_generic_pub(ffn_gamma(i));
+            constant[off + 2 * i..off + 2 * i + 2].copy_from_slice(&bits.to_le_bytes());
+        }
+        gamma_const_offs.push((off, *j));
+    }
+
+    // --- barrier plan ---------------------------------------------------------------
+    // b0=0 tick, b1=1 inputs+weights+gammas; per layer: b_part(j)?, b_out(j)
+    // (matmul) or b_act(j) (act kernel); b_final last.
+    let mut bid = 2u64;
+    let mut b_part = vec![0u64; layers.len()];
+    let mut b_out = vec![0u64; layers.len()];
+    for j in 0..layers.len() {
+        match &layers[j] {
+            FfnLayer::MatMul(m) if chunks[j].len() > 1 => {
+                b_part[j] = bid;
+                bid += 1;
+                b_out[j] = bid;
+                bid += 1;
+                let _ = m;
+            }
+            _ => {
+                b_out[j] = bid;
+                bid += 1;
+            }
+        }
+    }
+    let b_final = bid;
+    let n_barriers = (b_final + 1) as usize;
+    assert!(n_barriers <= 128, "virtual barrier ids exceed the 128-bit masks");
+
+    // --- the DPU tasks ---------------------------------------------------------------
+    let slot_off = |v: usize| -> u64 { align_up(224 * v, 64) as u64 };
+    let total_partials: usize = chunks.iter().map(|c| c.len()).sum();
+    let n_eltwise: usize = chunks.iter().filter(|c| c.len() > 1).count();
+    let total_variants = total_partials + n_eltwise;
+    let total_invariants = total_variants;
+    let n_dpu_wis = layers.iter().filter(|l| matches!(l, FfnLayer::MatMul(_))).count();
+    let n_shv_wis = usize::from(n_acts > 0);
+    let variant_base = 0x4020_ca40u64;
+    let invariant_base = 0x4020_6540u64;
+    assert!(
+        variant_base - invariant_base >= 352 * total_invariants as u64,
+        "invariant list ({total_invariants}) overflows the golden-map region"
+    );
+    assert!(
+        (VPU_WORKSPACE_BASE + 0x18600) - variant_base >= slot_off(total_variants.max(1) - 1) + 224,
+        "variant list ({total_variants}) overflows the golden-map region"
+    );
+
+    let reduce_wait_mask = |m: u64| -> u64 {
+        for (g, byte) in m.to_le_bytes().iter().enumerate() {
+            if *byte != 0 {
+                return ((*byte as u64) << 8) | (g as u64 + 1);
+            }
+        }
+        0
+    };
+
+    let mut invariant_blobs: Vec<Vec<u8>> = Vec::with_capacity(total_invariants);
+    let mut variant_blobs: Vec<(usize, Vec<u8>)> = Vec::with_capacity(total_variants);
+    let mut dpu_wi_slots: Vec<u64> = Vec::with_capacity(n_dpu_wis);
+    let to_bytes_inv = |inv: &VpuDPUInvariant| -> Vec<u8> {
+        unsafe { std::slice::from_raw_parts(inv as *const _ as *const u8, 352) }.to_vec()
+    };
+    let to_bytes_var = |var: &VpuDPUVariant| -> Vec<u8> {
+        unsafe { std::slice::from_raw_parts(var as *const _ as *const u8, 224) }.to_vec()
+    };
+    let mut var_slot = 0usize;
+    let mut inv_idx = 0usize;
+    for (j, layer) in layers.iter().enumerate() {
+        if let FfnLayer::MatMul(mm) = layer {
+            let s = chunks[j].len();
+            let prev_post = if j > 0 { 1u64 << b_out[j - 1] } else { 0 };
+            let wait_mask = 1u64 << 1 | prev_post;
+            let post_mask = if s > 1 {
+                1u64 << b_part[j]
+            } else {
+                1u64 << b_out[j]
+            };
+            let chain_len = s + usize::from(s > 1);
+            for (p, &chunk) in chunks[j].iter().enumerate() {
+                let spec = mm.partial_spec(chunk);
+                let task = DpuTaskCfg {
+                    inv_idx,
+                    workload_id: var_slot as u32,
+                    own_variant_addr: variant_base + slot_off(var_slot),
+                    wait_mask_lo: wait_mask,
+                    post_mask_lo: post_mask,
+                    deprecated_pad: reduce_wait_mask(wait_mask),
+                    next_variant_addr: if p + 1 < chain_len {
+                        Some(variant_base + slot_off(var_slot + 1))
+                    } else {
+                        None
+                    },
+                };
+                let inv = gen_conv_invariant(&spec, &plans[j].partials[p], &task, &spec.tiles()[0]);
+                invariant_blobs.push(to_bytes_inv(&inv));
+                let var = gen_conv_variant(&spec, &plans[j].partials[p], &task, &spec.tiles()[0]);
+                variant_blobs.push((var_slot, to_bytes_var(&var)));
+                if p == 0 {
+                    dpu_wi_slots.push(variant_base + slot_off(var_slot));
+                }
+                inv_idx += 1;
+                var_slot += 1;
+            }
+            if s > 1 {
+                let wait_mask = 1u64 << b_part[j];
+                let post_mask = 1u64 << b_out[j];
+                let task = DpuTaskCfg {
+                    inv_idx,
+                    workload_id: var_slot as u32,
+                    own_variant_addr: variant_base + slot_off(var_slot),
+                    wait_mask_lo: wait_mask,
+                    post_mask_lo: post_mask,
+                    deprecated_pad: reduce_wait_mask(wait_mask),
+                    next_variant_addr: None,
+                };
+                let inv_addr = invariant_base + 352 * inv_idx as u64;
+                let a_addr = plans[j].partials[0].odu_out_addr;
+                let b_addr = plans[j].partials[1].odu_out_addr;
+                let inv =
+                    gen_eltwise_add_invariant(mm.n, a_addr, b_addr, plans[j].out_addr, &task, inv_addr);
+                invariant_blobs.push(to_bytes_inv(&inv));
+                let var = gen_eltwise_add_variant(mm.n, a_addr, &task, inv_addr);
+                variant_blobs.push((var_slot, to_bytes_var(&var)));
+                inv_idx += 1;
+                var_slot += 1;
+            }
+        }
+    }
+    debug_assert_eq!(var_slot, total_variants);
+    debug_assert_eq!(inv_idx, total_invariants);
+    debug_assert_eq!(dpu_wi_slots.len(), n_dpu_wis);
+    let (invariant_list_bytes, variant_list_bytes) = (invariant_blobs.concat(), {
+        let mut v = Vec::with_capacity(slot_off(total_variants.max(1) - 1) as usize + 224);
+        for (slot, bytes) in &variant_blobs {
+            v.resize(slot_off(*slot) as usize, 0);
+            v.extend_from_slice(bytes);
+        }
+        v
+    });
+
+    // --- the SHAVE tasks ---------------------------------------------------------------
+    // One range + one invocation per act kernel, in dataflow order; the
+    // invocation list is walked by count (the oracle's single-SHV-work-
+    // item structure; next_aki_wl_addr stays 0).
+    let mut range_bytes = Vec::with_capacity(40 * n_acts);
+    let mut invocation_bytes = Vec::with_capacity(96 * n_acts);
+    let mut params_chunks: Vec<Vec<u8>> = Vec::with_capacity(n_acts);
+    let mut params_relocs: Vec<Vec<(u64, u64)>> = Vec::with_capacity(n_acts);
+    for (j, plan) in plans.iter().enumerate() {
+        if let Some(spec) = &plan.act {
+            let kernel = spec.kernel;
+            // VpuActKernelRange (vpu_nnrt_shavert.h:89-103, 40 B).
+            let mut r = [0u8; 40];
+            r[0] = 0; // WL_KERNEL
+            r[8..16].copy_from_slice(&SHAVE_KERNEL_ENTRY.to_le_bytes());
+            // text_window_base: relocated to shave.text + the kernel's
+            // window offset (the multi-kernel addend rule).
+            r[24..28].copy_from_slice(&kernel.code_size().to_le_bytes());
+            range_bytes.extend_from_slice(&r);
+            // VpuActKernelInvocation (vpu_nnrt_shavert.h:105-121, 96 B).
+            let invo_index = params_chunks.len() as u32;
+            let prev_post = if j > 0 { 1u64 << b_out[j - 1] } else { 0 };
+            let wait_mask = 1u64 << 1 | prev_post;
+            let post_mask = 1u64 << b_out[j];
+            let invo = crate::workload_shave::VpuActKernelInvocation {
+                range: range_cmx + 40 * invo_index as u64,
+                kernel_args: 0, // relocated to shave.params + the chunk offset
+                data_window_base: 0, // relocated to shave.data
+                perf_packet_out: SHAVE_PERF_PACKET_CMX_ADDR,
+                barriers: VpuTaskBarrierDependency {
+                    wait_mask_hi: 0,
+                    wait_mask_lo: wait_mask,
+                    post_mask_hi: 0,
+                    post_mask_lo: post_mask,
+                    deprecated_pad: 0x2001, // golden verbatim
+                },
+                barriers_sched: VpuTaskSchedulingBarrierConfig {
+                    start_after: 0,
+                    clean_after: 0,
+                },
+                invo_index,
+                invo_tile: 0,
+                kernel_range_index: invo_index,
+                next_aki_wl_addr: 0,
+            };
+            invocation_bytes.extend_from_slice(unsafe {
+                std::slice::from_raw_parts(&invo as *const _ as *const u8, 96)
+            });
+            let (chunk, relocs) = build_act_params(spec);
+            params_chunks.push(chunk);
+            params_relocs.push(relocs);
+        }
+    }
+    let (params_bytes, params_relocs) = assemble_params_section(&params_chunks, &params_relocs);
+
+    // The merged shave.text: each DISTINCT kernel at its 4-KiB window,
+    // +128 tail (the multi-kernel oracle layout).
+    let kernels: Vec<ActKernel> = {
+        let mut ks: Vec<ActKernel> = Vec::new();
+        for p in &plans {
+            if let Some(spec) = &p.act {
+                if !ks.contains(&spec.kernel) {
+                    ks.push(spec.kernel);
+                }
+            }
+        }
+        ks
+    };
+    let mut shave_text = Vec::new();
+    for k in &kernels {
+        let off = k.window_offset() as usize;
+        if shave_text.len() < off {
+            shave_text.resize(off, 0);
+        }
+        shave_text.extend_from_slice(k.text());
+    }
+    shave_text.resize(shave_text.len() + 128, 0);
+    let shave_data: Vec<u8> = vec![0u8; 128];
+    let shave_runtime: Vec<u8> = crate::workload_shave::golden_runtime().to_vec();
+
+    // --- the DMA lists ---------------------------------------------------------------
+    let mk =
+        |cfg_word: u64, w: u32, src: u64, dst: u64, prod: u64, cons: u64| -> DmaDescriptor40xx {
+            DmaDescriptor40xx {
+                cfg: cfg_word,
+                width_src: w,
+                width_dst: w,
+                src_word: src,
+                dst_word: dst,
+                barrier: [prod, cons, 0, 0],
+                ..Default::default()
+            }
+        };
+    const DMA_CFG_1D_COPY: u64 = 0x0001_0000_AFFF_F000;
+    const DMA_CFG_B0_TICK: u64 = 0x0001_0000_EFFF_F000;
+    const DMA_CFG_1D_WT: u64 = 0x0007_0000_BFFF_F000;
+    const DMA_CFG_1D_KGTAB: u64 = 0x000B_0000_BFFF_F000;
+    const DMA_CFG_1D_RESULT: u64 = 0x0001_0000_BFFF_F000;
+
+    let in_bytes = k0 * 2;
+    let out_bytes = layers.last().unwrap().n() * 2;
+    let mut dma00 = vec![
+        mk(DMA_CFG_1D_COPY, range_bytes.len() as u32, 0, range_cmx, 0, 0),
+        mk(
+            DMA_CFG_1D_COPY,
+            invocation_bytes.len() as u32,
+            0,
+            invo_cmx,
+            0,
+            0,
+        ),
+        mk(DMA_CFG_B0_TICK, 0, 0, 0, 1, 0),
+        mk(DMA_CFG_1D_COPY, in_bytes as u32, 0, act0, 2, 1),
+    ];
+    let mut b1_producers = 1u16; // the input DMA
+    let mut kg_dma: Vec<(usize, usize)> = Vec::new();
+    for (j, layer) in layers.iter().enumerate() {
+        if let FfnLayer::MatMul(mm) = layer {
+            for (p, &chunk) in chunks[j].iter().enumerate() {
+                let kg_count = align_up(mm.n.max(1), 16);
+                let data_bytes = kg_count * chunk * 2;
+                let di = dma00.len();
+                dma00.push(mk(
+                    DMA_CFG_1D_WT,
+                    data_bytes as u32,
+                    0,
+                    plans[j].partials[p].wt_base + 0x240,
+                    2,
+                    0,
+                ));
+                let ti = dma00.len();
+                dma00.push(mk(
+                    DMA_CFG_1D_KGTAB,
+                    (kg_count * 16) as u32,
+                    0,
+                    plans[j].partials[p].kg_table_addr,
+                    2,
+                    0,
+                ));
+                b1_producers += 2;
+                kg_dma.push((di, ti));
+            }
+        }
+    }
+    let mut gamma_dma: Vec<(usize, usize)> = Vec::new(); // (desc, const off)
+    for (off, j) in &gamma_const_offs {
+        let di = dma00.len();
+        let n = layers[*j].n();
+        dma00.push(mk(
+            DMA_CFG_1D_COPY,
+            (n * 2) as u32,
+            0,
+            plans[*j].gamma_addr,
+            2,
+            0,
+        ));
+        b1_producers += 1;
+        gamma_dma.push((di, *off));
+    }
+    let e0 = mk(
+        DMA_CFG_1D_RESULT,
+        out_bytes as u32,
+        plans.last().unwrap().out_addr,
+        0,
+        1 << b_final,
+        1 << b_out[layers.len() - 1],
+    );
+    let dma01 = [e0];
+    let pack = |ds: &[DmaDescriptor40xx]| -> Vec<u8> {
+        let mut b = Vec::new();
+        for d in ds {
+            b.extend_from_slice(unsafe {
+                std::slice::from_raw_parts(d as *const _ as *const u8, 192)
+            });
+            b.extend_from_slice(&[0u8; 32]);
+        }
+        b
+    };
+    let dma00_bytes = pack(&dma00);
+    let dma01_bytes = pack(&dma01);
+
+    // --- managed barriers ---------------------------------------------------------------
+    let bm = |prod: u16, cons: u16, real_id: u8, wi_idx: u32, enq: u32| VpuTaskBarrierMap {
+        next_same_id: u32::MAX,
+        producer_count: prod,
+        consumer_count: cons,
+        real_id,
+        pad0: [0; 3],
+        work_item_idx: wi_idx,
+        enqueue_count: enq,
+        reserved: 0,
+    };
+    // b1 consumers: every partial of every matmul layer + every act invo.
+    let mut b1_consumers = total_partials as u16 + n_acts as u16;
+    if b1_consumers == 0 {
+        b1_consumers = 1;
+    }
+    let mut managed = vec![
+        bm(
+            1,
+            1,
+            0,
+            2,
+            (n_dpu_wis + n_shv_wis) as u32,
+        ), // b0: tick enqueues the DPU + SHV work items
+        bm(b1_producers, b1_consumers, 1, 0, 0), // b1: inputs + weights + gammas
+    ];
+    for j in 0..layers.len() {
+        let s = chunks[j].len();
+        let is_act = matches!(layers[j], FfnLayer::Swish { .. } | FfnLayer::RmsNorm { .. });
+        if is_act {
+            // b_out(j) for an act layer: the invocation posts; the consumer
+            // is the next layer's partials (or the result DMA).
+            let cons: u16 = if j + 1 < layers.len() {
+                chunks[j + 1].len().max(1) as u16
+            } else {
+                1
+            };
+            managed.push(bm(1, cons, managed.len() as u8, 0, 0));
+        } else if s > 1 {
+            managed.push(bm(s as u16, 1, managed.len() as u8, 0, 0)); // b_part(j)
+            let cons: u16 = if j + 1 < layers.len() {
+                chunks[j + 1].len().max(1) as u16
+            } else {
+                1
+            };
+            managed.push(bm(1, cons, managed.len() as u8, 0, 0)); // b_out(j)
+        } else {
+            let cons: u16 = if j + 1 < layers.len() {
+                chunks[j + 1].len().max(1) as u16
+            } else {
+                1
+            };
+            managed.push(bm(1, cons, managed.len() as u8, 0, 0)); // b_out(j)
+        }
+    }
+    managed.push(bm(1, 0, b_final as u8, 0, 0)); // terminal
+    debug_assert_eq!(managed.len(), n_barriers);
+    let mut mb_bytes = Vec::new();
+    for b in &managed {
+        mb_bytes.extend_from_slice(unsafe {
+            std::slice::from_raw_parts(b as *const _ as *const u8, 24)
+        });
+    }
+
+    // --- work items -----------------------------------------------------------------------
+    // wi[0] DMA/DDR, wi[1] DMA/CMX, then the DPU work items (one per
+    // MatMul layer), then the SHV work item — all consecutive so b0's
+    // managedBarrier[0] enqueue_count covers them.
+    let mut work_items = vec![
+        VpuWorkItem {
+            wi_desc_ptr: 0,
+            type_: 1,
+            unit: 0,
+            sub_unit: 0,
+            pad0: 0,
+            next_workitem_idx: 0,
+            pad1: [0; 48],
+        },
+        VpuWorkItem {
+            wi_desc_ptr: 0,
+            type_: 1,
+            unit: 0,
+            sub_unit: 1,
+            pad0: 0,
+            next_workitem_idx: 0,
+            pad1: [0; 48],
+        },
+    ];
+    for slot in &dpu_wi_slots {
+        work_items.push(VpuWorkItem {
+            wi_desc_ptr: *slot,
+            type_: 0, // DPU
+            unit: 0,
+            sub_unit: 0,
+            pad0: 0,
+            next_workitem_idx: 0,
+            pad1: [0; 48],
+        });
+    }
+    if n_acts > 0 {
+        work_items.push(VpuWorkItem {
+            wi_desc_ptr: invo_cmx,
+            type_: 2, // SHV
+            unit: 0,
+            sub_unit: 0,
+            pad0: 0,
+            next_workitem_idx: 0,
+            pad1: [0; 48],
+        });
+    }
+    let mut wi_bytes = Vec::new();
+    for w in &work_items {
+        wi_bytes.extend_from_slice(unsafe {
+            std::slice::from_raw_parts(w as *const _ as *const u8, 64)
+        });
+    }
+
+    let initial_barriers: Vec<u8> = (0..n_barriers as u32)
+        .flat_map(|b| b.to_le_bytes())
+        .collect();
+
+    // NNRT config + MI: the golden shv_rt_configs in both (the act-shave
+    // runtime config the LNL path requires), the profiling hwp address.
+    let mut nnrt_config = VpuNNRTConfig::default();
+    nnrt_config.shv_rt_configs = golden_shv_rt_configs();
+    nnrt_config.logaddr_dma_hwp = 0x4037_fa00;
+    let nnrt_config_bytes =
+        unsafe { std::slice::from_raw_parts(&nnrt_config as *const _ as *const u8, 112) }.to_vec();
+
+    let mut mmi = VpuManagedMappedInference::default();
+    mmi.vpu_nnrt_api_ver = (BLOB_MI_VERSION.0 << 16) | BLOB_MI_VERSION.1;
+    mmi.final_barrier = b_final as u32;
+    mmi.work_items.count = work_items.len() as u64;
+    mmi.task_configs.count = n_barriers as u64;
+    mmi.initial_barriers.count = n_barriers as u64;
+    mmi.nnrt_config.count = 1;
+    mmi.actshv_used = u8::from(n_acts > 0);
+    mmi.dpu_used = u8::from(n_dpu_wis > 0);
+    mmi.dma_from_ddr_used = 1;
+    mmi.dma_from_cmx_used = 1;
+    mmi.barrier_programming_mode = 0;
+    mmi.bootstrap_workitems_count = 2;
+
+    let mut mi = VpuMappedInference::default();
+    mi.vpu_nnrt_api_ver = (BLOB_MI_VERSION.0 << 16) | BLOB_MI_VERSION.1;
+    mi.logaddr_dma_hwp = 0x4037_fa00;
+    mi.task_storage_counts.dma_ddr_count = 64;
+    mi.task_storage_counts.dma_cmx_count = 16;
+    mi.task_storage_counts.dpu_invariant_count = 64;
+    mi.task_storage_counts.dpu_variant_count = 128;
+    mi.task_storage_counts.act_range_count = 64;
+    mi.task_storage_counts.act_invo_count = 64;
+    mi.task_storage_counts.media_count = 4;
+    mi.dma_tasks_ddr[0].count = dma00.len() as u64;
+    mi.dma_tasks_cmx[0].count = 1;
+    mi.invariants[0].count = total_invariants as u64;
+    mi.variants[0].count = 0;
+    mi.act_kernel_ranges[0].count = n_acts as u64;
+    mi.act_kernel_invocations[0].count = n_acts as u64;
+    mi.media_tasks.count = 1;
+    mi.barrier_configs.count = 0;
+    mi.managed_inference.count = 1;
+    mi.shv_rt_configs = golden_shv_rt_configs();
+    let mut mi_bytes =
+        unsafe { std::slice::from_raw_parts(&mi as *const _ as *const u8, 1728) }.to_vec();
+    mi_bytes.extend_from_slice(unsafe {
+        std::slice::from_raw_parts(&mmi as *const _ as *const u8, 704)
+    });
+
+    // --- metadata ---------------------------------------------------------------------------
+    let mk_tensor = |name: &str, len: usize| -> TensorRef {
+        let mut t: TensorRef = unsafe { std::mem::zeroed() };
+        t.dimensions = [1, len as u32, 0, 0, 0, 0, 0, 0];
+        t.dimensions_size = 2;
+        t.strides = [len as u64, 1, 0, 0, 0, 0, 0, 0, 0];
+        t.strides_size = 2;
+        t.order = 0;
+        t.data_type = DTYPE_FP16;
+        let nm = name.len().min(255);
+        t.name[..nm].copy_from_slice(&name.as_bytes()[..nm]);
+        t
+    };
+    let input = mk_tensor(cfg.input_name, k0);
+    let output = mk_tensor(cfg.output_name, layers.last().unwrap().n());
+    let netdesc = build_network_metadata(&input, &output, "NPU4000", "zeolite-shave-act");
+    let note_abi = build_version_note(b"GNU\0", 1, ELF_LIB_ABI_VERSION);
+    let note_mi = build_version_note(b"MIV\0", crate::elf::NT_NPU_MPI_VERSION, BLOB_MI_VERSION);
+    let platform_info = build_platform_info();
+
+    // --- emission through the translated vpux_elf Writer -----------------------------------
+    use crate::elf::*;
+    let mut writer = Writer::new();
+    let mut add_data_section =
+        |writer: &mut Writer, name: &str, ty: u32, flags: u64, align: u64, size: u64| -> usize {
+            let sec = writer.add_binary_data_section::<u8>(name, ty);
+            writer.section_mut(sec).set_flags(flags);
+            writer.section_mut(sec).set_addr_align(align);
+            writer.section_mut(sec).set_size(size);
+            sec
+        };
+    let note_abi_sec = add_data_section(&mut writer, "note.LoaderABIVersion", SHT_NOTE, 0, 4, note_abi.len() as u64);
+    let note_mi_sec = add_data_section(&mut writer, "note.MIVersion", SHT_NOTE, 0, 4, note_mi.len() as u64);
+    let netdesc_sec = add_data_section(&mut writer, "meta.NetworkMetadata", VPU_SHT_NETDESC, 0, 8, netdesc.len() as u64);
+    let plat_sec = add_data_section(&mut writer, "meta.PlatformInfo", VPU_SHT_PLATFORM_INFO, 0, 8, platform_info.len() as u64);
+    // The shave sections: PROC_SHAVE (the WRITE_COMBINE_SHAVE pool —
+    // docs/shave-golden-decode.md's decisive find), 1-kB text/data/
+    // runtime alignment, 64-B params.
+    let text_sec = add_data_section(&mut writer, "shave.text", SHT_PROGBITS, SHF_ALLOC | VPU_SHF_PROC_SHAVE, 1024, shave_text.len() as u64);
+    let sdata_sec = add_data_section(&mut writer, "shave.data", SHT_PROGBITS, SHF_ALLOC | SHF_WRITE | VPU_SHF_PROC_SHAVE, 1024, shave_data.len() as u64);
+    let params_sec = add_data_section(&mut writer, "shave.params", SHT_PROGBITS, SHF_ALLOC | VPU_SHF_PROC_SHAVE, 64, params_bytes.len() as u64);
+    let rt_sec = add_data_section(&mut writer, "shave.runtime", SHT_PROGBITS, SHF_ALLOC | VPU_SHF_PROC_SHAVE, 1024, shave_runtime.len() as u64);
+    let range_sec = add_data_section(&mut writer, "task.shave.range.0.0", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR | VPU_SHF_PROC_DMA, 64, range_bytes.len() as u64);
+    let invo_sec = add_data_section(&mut writer, "task.shave.invocation.0.0", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR | VPU_SHF_PROC_DMA, 64, invocation_bytes.len() as u64);
+    let const_sec = add_data_section(&mut writer, "buffer.Constant.0.constant", SHT_PROGBITS, SHF_ALLOC | VPU_SHF_PROC_DMA, 64, constant.len() as u64);
+    let inv_sec = add_data_section(&mut writer, "task.dpu.invariant.0.0", SHT_PROGBITS, SHF_ALLOC | VPU_SHF_PROC_DMA, 64, invariant_list_bytes.len() as u64);
+    let var_sec = add_data_section(&mut writer, "task.dpu.variant.0.0", SHT_PROGBITS, SHF_ALLOC | VPU_SHF_PROC_DMA, 64, variant_list_bytes.len() as u64);
+    let dma00_sec = add_data_section(&mut writer, "task.dma.0.0", SHT_PROGBITS, SHF_ALLOC | SHF_WRITE | SHF_EXECINSTR | VPU_SHF_PROC_DMA, 64, dma00_bytes.len() as u64);
+    let dma01_sec = add_data_section(&mut writer, "task.dma.0.1", SHT_PROGBITS, SHF_ALLOC | SHF_WRITE | SHF_EXECINSTR | VPU_SHF_PROC_DMA, 64, dma01_bytes.len() as u64);
+    let mb_sec = add_data_section(&mut writer, "program.managedBarrier", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, 64, mb_bytes.len() as u64);
+    let wi_sec = add_data_section(&mut writer, "program.workItem", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, 64, wi_bytes.len() as u64);
+    let ib_sec = add_data_section(&mut writer, "program.bootstrap", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, 64, initial_barriers.len() as u64);
+    let mi_sec = add_data_section(&mut writer, "program.mapped_inference", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, 64, mi_bytes.len() as u64);
+    let nc_sec = add_data_section(&mut writer, "program.nnrt_config", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, 64, nnrt_config_bytes.len() as u64);
+
+    let symtab = writer.add_symbol_section(".symtab");
+    writer.section_mut(symtab).set_flags(0);
+    writer.section_mut(symtab).set_addr_align(8);
+    let mut add_sym = |writer: &mut Writer,
+                       symtab: usize,
+                       name: &str,
+                       type_: u8,
+                       related: Option<usize>,
+                       value: u64,
+                       size: u64|
+     -> crate::elf::SymbolRef {
+        let r = writer.add_symbol_entry(symtab, name);
+        writer.symbol_mut(r).set_binding(STB_GLOBAL as u32);
+        writer.symbol_mut(r).set_type(type_ as u32);
+        if let Some(sec) = related {
+            writer.symbol_set_related_section(r, sec);
+        }
+        writer.symbol_mut(r).set_value(value);
+        writer.symbol_mut(r).set_size(size as usize);
+        r
+    };
+    let s_const = add_sym(&mut writer, symtab, "symConstantSection", STT_OBJECT, Some(const_sec), 0, 0);
+    let s_dma00 = add_sym(&mut writer, symtab, "symDma00Section", STT_OBJECT, Some(dma00_sec), 0, 0);
+    let s_dma01 = add_sym(&mut writer, symtab, "symDma01Section", STT_OBJECT, Some(dma01_sec), 0, 0);
+    let s_inv = add_sym(&mut writer, symtab, "symDpuInvariantSection", STT_OBJECT, Some(inv_sec), 0, 0);
+    let s_var = add_sym(&mut writer, symtab, "symDpuVariantSection", STT_OBJECT, Some(var_sec), 0, 0);
+    let s_range = add_sym(&mut writer, symtab, "symShaveRangeSection", STT_OBJECT, Some(range_sec), 0, 0);
+    let s_invo = add_sym(&mut writer, symtab, "symShaveInvocationSection", STT_OBJECT, Some(invo_sec), 0, 0);
+    let s_text = add_sym(&mut writer, symtab, "symShaveTextSection", STT_OBJECT, Some(text_sec), 0, 0);
+    let s_sdata = add_sym(&mut writer, symtab, "symShaveDataSection", STT_OBJECT, Some(sdata_sec), 0, 0);
+    let s_params = add_sym(&mut writer, symtab, "symShaveParamsSection", STT_OBJECT, Some(params_sec), 0, 0);
+    let s_rt = add_sym(&mut writer, symtab, "symShaveRuntimeSection", STT_OBJECT, Some(rt_sec), 0, 0);
+    add_sym(&mut writer, symtab, "MappedInference", VPU_STT_ENTRY, Some(mi_sec), 0, 0);
+    let s_mmi = add_sym(&mut writer, symtab, "symManagedInference", STT_OBJECT, Some(mi_sec), 1728, 704);
+    let s_mb = add_sym(&mut writer, symtab, "symManagedBarrier", STT_OBJECT, Some(mb_sec), 0, 0);
+    let s_wi = add_sym(&mut writer, symtab, "symWorkItems", STT_OBJECT, Some(wi_sec), 0, 0);
+    let s_ib = add_sym(&mut writer, symtab, "symBootstrap", STT_OBJECT, Some(ib_sec), 0, 0);
+    let s_nc = add_sym(&mut writer, symtab, "symNnrtConfig", STT_OBJECT, Some(nc_sec), 0, 0);
+    writer.symbol_section_set_info(symtab, 15);
+
+    let inputs_symtab = writer.add_symbol_section(".symtab.inputs");
+    writer.section_mut(inputs_symtab).set_flags(VPU_SHF_USERINPUT);
+    writer.section_mut(inputs_symtab).set_addr_align(8);
+    let s_in = add_sym(&mut writer, inputs_symtab, cfg.input_name, STT_OBJECT, None, 0, in_bytes as u64);
+    writer.symbol_section_set_info(inputs_symtab, 2);
+    let outputs_symtab = writer.add_symbol_section(".symtab.outputs");
+    writer.section_mut(outputs_symtab).set_flags(VPU_SHF_USEROUTPUT);
+    writer.section_mut(outputs_symtab).set_addr_align(8);
+    let s_out = add_sym(&mut writer, outputs_symtab, cfg.output_name, STT_OBJECT, None, 0, out_bytes as u64);
+    writer.symbol_section_set_info(outputs_symtab, 2);
+
+    // The profiling output (the LNL act-shave path requirement —
+    // docs/shave-golden-decode.md; io.ProfilingOutput.0 + the two hwp
+    // JIT relocs to ProfilingOutput+280).
+    let prof_sec = add_data_section(
+        &mut writer,
+        "io.ProfilingOutput.0",
+        SHT_NOBITS,
+        SHF_WRITE | SHF_ALLOC | VPU_SHF_PROC_DMA | VPU_SHF_PROFOUTPUT,
+        64,
+        SHAVE_PROFILING_BYTES as u64,
+    );
+    let prof_symtab = writer.add_symbol_section(".symtab.profiling");
+    writer.section_mut(prof_symtab).set_flags(VPU_SHF_JIT | VPU_SHF_PROFOUTPUT);
+    writer.section_mut(prof_symtab).set_addr_align(8);
+    let s_prof = add_sym(&mut writer, prof_symtab, "ProfilingOutput", STT_OBJECT, Some(prof_sec), 0, SHAVE_PROFILING_BYTES as u64);
+    writer.symbol_section_set_info(prof_symtab, 2);
+
+    let mut add_rela_section =
+        |writer: &mut Writer, name: &str, flags: u64, patch: usize, symtab: usize| -> usize {
+            let r = writer.add_relocation_section(name);
+            writer.section_mut(r).set_flags(flags);
+            writer.section_mut(r).set_addr_align(8);
+            writer.relocation_set_section_to_patch(r, patch);
+            writer.relocation_set_special_symbol_table(r, symtab as u32);
+            r
+        };
+    let mut add_reloc =
+        |writer: &mut Writer, sec: usize, offset: u64, sym: crate::elf::SymbolRef, addend: u64| {
+            let e = writer.add_relocation_entry(sec);
+            writer.relocation_mut(sec, e).set_offset(offset);
+            writer.relocation_mut(sec, e).set_type(R_VPU_64);
+            writer.relocation_mut(sec, e).set_addend(addend as i64);
+            writer.relocation_mut(sec, e).set_symbol(sym);
+        };
+    let mut add_reloc32 =
+        |writer: &mut Writer, sec: usize, offset: u64, sym: crate::elf::SymbolRef, addend: u64| {
+            let e = writer.add_relocation_entry(sec);
+            writer.relocation_mut(sec, e).set_offset(offset);
+            writer.relocation_mut(sec, e).set_type(R_VPU_32);
+            writer.relocation_mut(sec, e).set_addend(addend as i64);
+            writer.relocation_mut(sec, e).set_symbol(sym);
+        };
+
+    // .rlt.mappedInference — every TaskReference address + the
+    // shv_rt_configs act_rt_window_base (MI offset 0x640, inside the
+    // 96-B config at 0x630 — the golden offsets).
+    let rlt_mi = add_rela_section(&mut writer, ".rlt.mappedInference", SHF_INFO_LINK, mi_sec, symtab);
+    for (offset, sym) in [
+        (88u64, s_dma00),
+        (328, s_dma01),
+        (568, s_inv),
+        (808, s_var),
+        (1048, s_range),  // MI.act_kernel_ranges[0].address
+        (1288, s_invo),   // MI.act_kernel_invocations[0].address
+        (1568, s_mb),
+        (1600, s_rt),     // MI.shv_rt_configs.act_rt_window_base
+        (1712, s_mmi),
+        (1760, s_wi),
+        (1800, s_mb),
+        (2080, s_ib),
+        (2120, s_nc),
+    ] {
+        add_reloc(&mut writer, rlt_mi, offset, sym, 0);
+    }
+    let rlt_mip = add_rela_section(
+        &mut writer,
+        ".rlt.mappedInference.profiling",
+        SHF_INFO_LINK | VPU_SHF_JIT | VPU_SHF_PROFOUTPUT,
+        mi_sec,
+        prof_symtab,
+    );
+    add_reloc(&mut writer, rlt_mip, 0x690, s_prof, 280);
+
+    let rlt_wi = add_rela_section(&mut writer, ".rlt.workItems", SHF_INFO_LINK, wi_sec, symtab);
+    add_reloc(&mut writer, rlt_wi, 0, s_dma00, 0);
+    add_reloc(&mut writer, rlt_wi, 64, s_dma01, 0);
+
+    // .rlt.task.shave.range.0.0 — per-range text_window_base -> shave.text
+    // + the kernel's 4-KiB window offset (the multi-kernel oracle rule).
+    let rlt_range = add_rela_section(&mut writer, ".rlt.task.shave.range.0.0", SHF_INFO_LINK, range_sec, symtab);
+    for (i, plan) in plans.iter().enumerate() {
+        if let Some(spec) = &plan.act {
+            add_reloc(
+                &mut writer,
+                rlt_range,
+                (i * 40 + 0x10) as u64, // text_window_base of range i
+                s_text,
+                spec.kernel.window_offset(),
+            );
+        }
+    }
+
+    // .rlt.task.shave.invocation.0.0 — per-invocation kernel_args ->
+    // shave.params + the chunk offset, data_window_base -> shave.data.
+    let rlt_invo = add_rela_section(&mut writer, ".rlt.task.shave.invocation.0.0", SHF_INFO_LINK, invo_sec, symtab);
+    for i in 0..n_acts {
+        let chunk_off = align_up(
+            params_chunks[..i]
+                .iter()
+                .map(|c| align_up(c.len(), 64))
+                .sum::<usize>(),
+            64,
+        );
+        add_reloc(&mut writer, rlt_invo, (i * 96 + 0x8) as u64, s_params, chunk_off as u64);
+        add_reloc(&mut writer, rlt_invo, (i * 96 + 0x10) as u64, s_sdata, 0);
+    }
+
+    // .rlt.shave.params — the MemRefData dimsAddr/stridesAddr R_VPU_32
+    // self-relative relocations (kernel_params.cpp).
+    let rlt_params = add_rela_section(&mut writer, ".rlt.shave.params", SHF_INFO_LINK, params_sec, symtab);
+    for (off, addend) in &params_relocs {
+        add_reloc32(&mut writer, rlt_params, *off, s_params, *addend);
+    }
+
+    let rlt_nc = add_rela_section(&mut writer, ".rlt.program.nnrt_config", SHF_INFO_LINK, nc_sec, symtab);
+    add_reloc(&mut writer, rlt_nc, 0x10, s_rt, 0);
+    let rlt_ncp = add_rela_section(
+        &mut writer,
+        ".rlt.program.nnrt_config.profiling",
+        SHF_INFO_LINK | VPU_SHF_JIT | VPU_SHF_PROFOUTPUT,
+        nc_sec,
+        prof_symtab,
+    );
+    add_reloc(&mut writer, rlt_ncp, 0x68, s_prof, 280);
+
+    // .rlt.task.dma.0.0 — link chain + section-relative sources.
+    let rlt_d00 = add_rela_section(&mut writer, ".rlt.task.dma.0.0", SHF_INFO_LINK, dma00_sec, symtab);
+    for i in 0..(dma00.len() - 1) as u64 {
+        add_reloc(&mut writer, rlt_d00, i * 224, s_dma00, (i + 1) * 224);
+    }
+    add_reloc(&mut writer, rlt_d00, 0 * 224 + 40, s_range, 0); // d0 <- range list
+    add_reloc(&mut writer, rlt_d00, 1 * 224 + 40, s_invo, 0); // d1 <- invocation list
+    add_reloc(&mut writer, rlt_d00, 2 * 224 + 40, s_const, constant.len() as u64 - 64); // tick scratch
+    add_reloc(&mut writer, rlt_d00, 2 * 224 + 48, s_const, constant.len() as u64 - 64);
+    {
+        let mut flat = 0usize;
+        for (j, ch) in chunks.iter().enumerate() {
+            for p in 0..ch.len() {
+                let (di, ti) = kg_dma[flat];
+                add_reloc(&mut writer, rlt_d00, di as u64 * 224 + 40, s_const, kg[j][p].kg_data_off as u64);
+                add_reloc(&mut writer, rlt_d00, ti as u64 * 224 + 40, s_const, kg[j][p].kg_table_off as u64);
+                flat += 1;
+            }
+        }
+    }
+    for (di, off) in &gamma_dma {
+        add_reloc(&mut writer, rlt_d00, *di as u64 * 224 + 40, s_const, *off as u64);
+    }
+
+    let rlt_in = add_rela_section(
+        &mut writer,
+        ".rlt.inputs",
+        SHF_INFO_LINK | VPU_SHF_JIT | VPU_SHF_USERINPUT,
+        dma00_sec,
+        inputs_symtab,
+    );
+    add_reloc(&mut writer, rlt_in, 3 * 224 + 40, s_in, 0);
+    let rlt_out = add_rela_section(
+        &mut writer,
+        ".rlt.outputs",
+        SHF_INFO_LINK | VPU_SHF_JIT | VPU_SHF_USEROUTPUT,
+        dma01_sec,
+        outputs_symtab,
+    );
+    add_reloc(&mut writer, rlt_out, 0 * 224 + 48, s_out, 0);
+
+    writer.prepare_writer().expect("prepareWriter");
+    let mut blob = vec![0u8; writer.get_total_size()];
+    writer.generate_elf(&mut blob).expect("generateELF");
+    writer.set_sections_start_addr(blob.as_mut_ptr());
+
+    for (sec, data) in [
+        (note_abi_sec, &note_abi[..]),
+        (note_mi_sec, &note_mi[..]),
+        (netdesc_sec, &netdesc[..]),
+        (plat_sec, &platform_info[..]),
+        (text_sec, &shave_text[..]),
+        (sdata_sec, &shave_data[..]),
+        (params_sec, &params_bytes[..]),
+        (rt_sec, &shave_runtime[..]),
+        (range_sec, &range_bytes[..]),
+        (invo_sec, &invocation_bytes[..]),
+        (const_sec, &constant[..]),
+        (inv_sec, &invariant_list_bytes[..]),
+        (var_sec, &variant_list_bytes[..]),
+        (dma00_sec, &dma00_bytes[..]),
+        (dma01_sec, &dma01_bytes[..]),
+        (mb_sec, &mb_bytes[..]),
+        (wi_sec, &wi_bytes[..]),
+        (ib_sec, &initial_barriers[..]),
+        (mi_sec, &mi_bytes[..]),
+        (nc_sec, &nnrt_config_bytes[..]),
+    ] {
+        writer.section_mut(sec).append_data_bytes(data).unwrap();
+    }
+    blob
+}
+
+// --- the fixtures ----------------------------------------------------------------------
+
+mod kernel_fixture {
+    /// activation_swish.4000xx.elf .text (2032 B), verbatim.
+    pub const SWISH_TEXT: &[u8; 2032] = include_bytes!("act_swish_text.bin");
+    /// rms_norm.4000xx.elf .text (3712 B), verbatim.
+    pub const RMS_TEXT: &[u8; 3712] = include_bytes!("act_rms_text.bin");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::elf::ElfFile;
+    use crate::workload_dpu::{f16_bits_to_f32_pub, f32_to_f16_bits_generic_pub};
+    use std::mem::size_of;
+
+    /// The REAL compiler's single-cluster swish params section
+    /// (zshv_sc_swish.blob, 500 B: 2 tiled invocations of 112 + 96
+    /// elements + the 128-B tail) — captured 2026-11-28 via the stage-12
+    /// compiler-as-oracle harness (`/tmp/opencode/zoracle_shv`, mode 0,
+    /// tile_count=1: Parameter [1,1536] f16 -> MatMul [1536,208] ->
+    /// Swish -> Result).
+    mod swish_oracle {
+        pub const PARAMS: &[u8; 500] = include_bytes!("shave_swish_oracle_params.bin");
+    }
+    /// The REAL compiler's single-cluster rms_norm params section
+    /// (zshv_sc_rms.blob, 404 B: one invocation at [1,1536] + the tail;
+    /// mode 2: the RMS-as-primitives chain the model's IR carries,
+    /// re-fused by the compiler's FuseRMSNorm pass).
+    mod rms_oracle {
+        pub const PARAMS: &[u8; 404] = include_bytes!("shave_rms_oracle_params.bin");
+    }
+
+    fn fnv(data: &[u8]) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in data {
+            h ^= *b as u64;
+            h = h.wrapping_mul(0x100_0000_01b3);
+        }
+        h
+    }
+
+    // --- the params ABI pins -----------------------------------------------------------
+
+    #[test]
+    fn memref_data_layout() {
+        // common_types.h #pragma pack(1): 40 B, the CURRENT layout the
+        // prebuilt kernels parse (the golden convert build predates it —
+        // the oracle reloc offsets pin the delta).
+        assert_eq!(size_of::<MemRefData>(), 40);
+        let m = MemRefData {
+            data_addr: 0x4021_8000,
+            is_static: 1,
+            num_dims: 4,
+            dims_addr: 0x1234,
+            strides_addr: 0x5678,
+            data_type: NN_FP16,
+            dims_order: ORDER_NHWC,
+            location: NN_CMX,
+        };
+        let b = unsafe { std::slice::from_raw_parts(&m as *const _ as *const u8, 40) };
+        assert_eq!(u64::from_le_bytes(b[0..8].try_into().unwrap()), 0x4021_8000);
+        assert_eq!(u32::from_le_bytes(b[0xc..0x10].try_into().unwrap()), 0x1234); // dimsAddr
+        assert_eq!(u32::from_le_bytes(b[0x14..0x18].try_into().unwrap()), 0x5678); // stridesAddr
+        assert_eq!(u32::from_le_bytes(b[0x18..0x1c].try_into().unwrap()), NN_FP16);
+        assert_eq!(u64::from_le_bytes(b[0x1c..0x24].try_into().unwrap()), ORDER_NHWC);
+        assert_eq!(u32::from_le_bytes(b[0x24..0x28].try_into().unwrap()), NN_CMX);
+    }
+
+    /// THE ORACLE PIN (swish): our params chunk builder, fed the oracle's
+    /// own CMX addresses and shape, reproduces the real compiler's
+    /// shave.params BYTES — the two 180-B chunks (112- and 96-element
+    /// tiles) plus the 128-B tail, byte-for-byte.
+    #[test]
+    fn swish_params_match_oracle() {
+        let (c0, r0) = build_act_params(&ShaveActSpec::swish(112, 0x4021_8000, 0x4021_81c0));
+        let (c1, r1) = build_act_params(&ShaveActSpec::swish(96, 0x4021_80e0, 0x4021_82a0));
+        assert_eq!(&c0[..], &swish_oracle::PARAMS[..180]);
+        assert_eq!(&c1[..], &swish_oracle::PARAMS[192..372]);
+        let (section, relocs) = assemble_params_section(&[c0, c1], &[r0, r1]);
+        assert_eq!(section.len(), 500);
+        assert_eq!(&section[..], &swish_oracle::PARAMS[..]);
+        // The oracle's 8 R_VPU_32 self-relocs: per chunk, the two
+        // memrefs' dimsAddr/stridesAddr at 0x10/0x14/0x38/0x3c.
+        let expect: Vec<(u64, u64)> = [(0x10u64, 84u64), (0x14, 100), (0x38, 132), (0x3c, 148)]
+            .iter()
+            .chain(
+                [(0xd0u64, 276u64), (0xd4, 292), (0xf8, 324), (0xfc, 340)].iter(),
+            )
+            .copied()
+            .collect();
+        assert_eq!(relocs, expect);
+    }
+
+    /// THE ORACLE PIN (rms_norm): 3 memrefs (input, gamma, output) + the
+    /// f32 eps + i64 epsMode(ADD_SUM=3) attrs + the dims/strides arrays —
+    /// the full 276-B chunk + tail, byte-for-byte vs the real compiler.
+    #[test]
+    fn rms_params_match_oracle() {
+        let spec = ShaveActSpec::rms_norm(
+            1536,
+            0x4021_8000,
+            0x4021_9800,
+            0x4021_8c00,
+            f32::from_bits(0x3a83_2000), // the oracle's f16-rounded 1e-3
+        );
+        let (chunk, relocs) = build_act_params(&spec);
+        assert_eq!(&chunk[..], &rms_oracle::PARAMS[..276]);
+        let (section, srelocs) = assemble_params_section(&[chunk], &[relocs]);
+        assert_eq!(section.len(), 404);
+        assert_eq!(&section[..], &rms_oracle::PARAMS[..]);
+        // The oracle's 6 relocs: dims at +132/+148/+228, strides at
+        // +164/+196/+244 (dims arrays first, then strides arrays — the
+        // kernel_params.cpp array order).
+        let expect: Vec<(u64, u64)> = [(0x10u64, 132u64), (0x38, 148), (0x14, 164), (0x3c, 196), (0x60, 228), (0x64, 244)]
+            .to_vec();
+        assert_eq!(srelocs, expect);
+    }
+
+    // --- the kernel payloads ------------------------------------------------------------
+
+    #[test]
+    fn kernel_text_payloads_pinned() {
+        // FNV pins so a regenerated fixture cannot silently drift; the
+        // origin (oracle byte-equality) is documented in the module docs.
+        assert_eq!(fnv(kernel_fixture::SWISH_TEXT), 0x1e68_5d1c_4986_6ecd);
+        assert_eq!(fnv(kernel_fixture::RMS_TEXT), 0xa8ba_ecb7_16fa_e9c6);
+        assert_eq!(ActKernel::Swish.code_size(), 0x7f0);
+        assert_eq!(ActKernel::RmsNorm.code_size(), 0xe80);
+        // The multi-kernel text window slots (zshv_sc_multi.blob: rms @+0,
+        // swish @+4096 — wait, the ORACLE had rms first; our slot table
+        // assigns Swish slot 0. Both are legal window placements; pinned
+        // here so the multi-kernel addends stay stable.)
+        assert_eq!(ActKernel::Swish.window_offset(), 0);
+        assert_eq!(ActKernel::RmsNorm.window_offset(), 4096);
+    }
+
+    // --- the blob -----------------------------------------------------------------------
+
+    fn gate_a_layers() -> Vec<FfnLayer> {
+        vec![
+            FfnLayer::MatMul(DpuMatMulSpec { k: 1536, n: 208 }),
+            FfnLayer::Swish { n: 208, beta: 1.0 },
+            FfnLayer::MatMul(DpuMatMulSpec { k: 208, n: 64 }),
+        ]
+    }
+
+    #[test]
+    fn ffn_blob_gate_a_structure() {
+        let blob = build_ffn_blob(&gate_a_layers(), &FfnConfig::default());
+        let elf = ElfFile::parse(&blob).unwrap();
+        // The shave sections: PROC_SHAVE (the WRITE_COMBINE_SHAVE pool).
+        assert_eq!(
+            elf.find("shave.text").unwrap().shdr.sh_flags,
+            crate::elf::SHF_ALLOC | crate::elf::VPU_SHF_PROC_SHAVE
+        );
+        assert_eq!(
+            elf.find("shave.params").unwrap().shdr.sh_flags,
+            crate::elf::SHF_ALLOC | crate::elf::VPU_SHF_PROC_SHAVE
+        );
+        // ONE kernel (swish): text = 2032 code + 128 tail.
+        assert_eq!(elf.find("shave.text").unwrap().data.len(), 2032 + 128);
+        assert_eq!(elf.find("shave.runtime").unwrap().data.len(), 9408);
+        // ONE invocation, ONE range.
+        assert_eq!(elf.find("task.shave.range.0.0").unwrap().data.len(), 40);
+        assert_eq!(elf.find("task.shave.invocation.0.0").unwrap().data.len(), 96);
+        // The DPU stage: 2 matmul layers unsplit = 2 invariants/variants.
+        assert_eq!(elf.find("task.dpu.invariant.0.0").unwrap().data.len(), 352 * 2);
+        assert_eq!(elf.find("task.dpu.variant.0.0").unwrap().data.len(), 224 * 2);
+        // The params section: 80 (memrefs) + 4 (beta) + 96 (dims/strides)
+        // = 180 + 128 tail.
+        assert_eq!(elf.find("shave.params").unwrap().data.len(), 308);
+        // The range: kernel entry 0x1d000000, code_size 0x7f0.
+        let r = &elf.find("task.shave.range.0.0").unwrap().data;
+        assert_eq!(u64::from_le_bytes(r[8..16].try_into().unwrap()), 0x1d00_0000);
+        assert_eq!(u32::from_le_bytes(r[24..28].try_into().unwrap()), 0x7f0);
+        // The invocation's barrier masks: waits b1|b_out(0), posts b_out(1).
+        // Barrier ids: b0=0, b1=1, b_out(0)=2, b_out(1)=3 (the swish),
+        // b_out(2)=4, b_final=5.
+        let i = &elf.find("task.shave.invocation.0.0").unwrap().data;
+        assert_eq!(u64::from_le_bytes(i[0x28..0x30].try_into().unwrap()), (1 << 1) | (1 << 2));
+        assert_eq!(u64::from_le_bytes(i[0x38..0x40].try_into().unwrap()), 1 << 3);
+    }
+
+    #[test]
+    fn ffn_blob_multi_kernel_text_layout() {
+        // RMS -> Swish in one blob: two DISTINCT kernels -> the merged
+        // shave.text places each at its 4-KiB window (the zshv_sc_multi
+        // oracle layout), one range per invocation with per-range
+        // text_window_base addends.
+        let layers = vec![
+            FfnLayer::RmsNorm { n: 64, eps: 0.001 },
+            FfnLayer::Swish { n: 64, beta: 1.0 },
+        ];
+        let blob = build_ffn_blob(&layers, &FfnConfig::default());
+        let elf = ElfFile::parse(&blob).unwrap();
+        // Slot table: Swish @0 (2032), RmsNorm @4096 (3712); total =
+        // 4096 + 3712 + 128.
+        assert_eq!(elf.find("shave.text").unwrap().data.len(), 4096 + 3712 + 128);
+        let text = &elf.find("shave.text").unwrap().data;
+        assert_eq!(&text[..2032], &ActKernel::Swish.text()[..]);
+        assert_eq!(&text[4096..4096 + 3712], &ActKernel::RmsNorm.text()[..]);
+        // Two ranges; range 0 (rms) text_window_base addend 4096, range 1
+        // (swish) addend 0 — pinned via the relocation table (entries are
+        // r_offset/r_info/r_addend, 24 B each).
+        let rlt = elf.find(".rlt.task.shave.range.0.0").unwrap();
+        assert_eq!(rlt.data.len(), 2 * 24);
+        assert_eq!(
+            u64::from_le_bytes(rlt.data[16..24].try_into().unwrap()),
+            4096 // range[0].text_window_base addend
+        );
+        assert_eq!(
+            u64::from_le_bytes(rlt.data[24 + 16..24 + 24].try_into().unwrap()),
+            0 // range[1].text_window_base addend
+        );
+        // Two invocations, one list.
+        assert_eq!(elf.find("task.shave.invocation.0.0").unwrap().data.len(), 192);
+        // Two params chunks: rms 276 + pad to 320? (align64) then swish
+        // 180, + 128 tail = 320 + 180 + 128 = 628.
+        assert_eq!(elf.find("shave.params").unwrap().data.len(), 628);
+    }
+
+    #[test]
+    fn ffn_blob_rms_standalone() {
+        // Gate (b): RMSNorm alone at [1,1536] — no DPU tasks at all.
+        let layers = vec![FfnLayer::RmsNorm { n: 1536, eps: 0.0009765625 }];
+        let blob = build_ffn_blob(&layers, &FfnConfig::default());
+        let elf = ElfFile::parse(&blob).unwrap();
+        assert!(elf.find("task.dpu.invariant.0.0").is_none());
+        assert_eq!(elf.find("task.shave.invocation.0.0").unwrap().data.len(), 96);
+        assert_eq!(elf.find("shave.params").unwrap().data.len(), 276 + 128);
+        // The invocation waits only b1 (the input + gamma barrier).
+        let i = &elf.find("task.shave.invocation.0.0").unwrap().data;
+        assert_eq!(u64::from_le_bytes(i[0x28..0x30].try_into().unwrap()), 1 << 1);
+    }
+
+    #[test]
+    fn ffn_barrier_graph_well_formed() {
+        // Producer/consumer counts vs the masks actually carried by the
+        // tasks (the stage-11 chain test's method) for the gate-(a) blob.
+        let blob = build_ffn_blob(&gate_a_layers(), &FfnConfig::default());
+        let elf = ElfFile::parse(&blob).unwrap();
+        let n_barriers = elf.find("program.bootstrap").unwrap().data.len() / 4;
+        let mut producers = vec![0u16; n_barriers];
+        let mut consumers = vec![0u16; n_barriers];
+        let mb = &elf.find("program.managedBarrier").unwrap().data;
+        for b in 0..n_barriers {
+            let e = &mb[b * 24..(b + 1) * 24];
+            let prod = u16::from_le_bytes(e[4..6].try_into().unwrap());
+            let cons = u16::from_le_bytes(e[6..8].try_into().unwrap());
+            producers[b] = prod;
+            consumers[b] = cons;
+        }
+        // Walk every task's masks: DPU invariants (wait/post @288/296...
+        // via the registers' barrier block) and the shave invocation.
+        let count_waits = |wait: u64, post: u64| {
+            for b in 0..n_barriers {
+                if wait >> b & 1 == 1 {
+                    assert!(consumers[b] > 0, "barrier {b} waited but has no consumers");
+                }
+                if post >> b & 1 == 1 {
+                    assert!(producers[b] > 0, "barrier {b} posted but has no producers");
+                }
+            }
+        };
+        let inv = &elf.find("task.dpu.invariant.0.0").unwrap().data;
+        for v in 0..inv.len() / 352 {
+            let e = &inv[v * 352..(v + 1) * 352];
+            let wait = u64::from_le_bytes(e[288 + 8..288 + 16].try_into().unwrap());
+            let post = u64::from_le_bytes(e[288 + 24..288 + 32].try_into().unwrap());
+            count_waits(wait, post);
+        }
+        let shv = &elf.find("task.shave.invocation.0.0").unwrap().data;
+        for v in 0..shv.len() / 96 {
+            let e = &shv[v * 96..(v + 1) * 96];
+            let wait = u64::from_le_bytes(e[0x28..0x30].try_into().unwrap());
+            let post = u64::from_le_bytes(e[0x38..0x40].try_into().unwrap());
+            count_waits(wait, post);
+        }
+        // The terminal barrier has no consumers; every other barrier has
+        // at least one of each.
+        for b in 0..n_barriers - 1 {
+            assert!(producers[b] > 0 && consumers[b] > 0, "barrier {b} dangling");
+        }
+        assert_eq!(consumers[n_barriers - 1], 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "CMX budget exceeded")]
+    fn ffn_cmx_budget_rejection() {
+        // Two 27.5-MB GEMMs — the full Qwen pair far over the 1440-KiB
+        // workspace (the rung-1b weight-streaming follow-up).
+        let layers = vec![
+            FfnLayer::MatMul(DpuMatMulSpec { k: 1536, n: 8960 }),
+            FfnLayer::Swish { n: 8960, beta: 1.0 },
+            FfnLayer::MatMul(DpuMatMulSpec { k: 8960, n: 1536 }),
+        ];
+        let _ = build_ffn_blob(&layers, &FfnConfig::default());
+    }
+
+    #[test]
+    #[should_panic(expected = "K must equal")]
+    fn ffn_chain_width_rejection() {
+        let layers = vec![
+            FfnLayer::MatMul(DpuMatMulSpec { k: 64, n: 32 }),
+            FfnLayer::Swish { n: 48, beta: 1.0 },
+        ];
+        let _ = build_ffn_blob(&layers, &FfnConfig::default());
+    }
+
+    // --- the references ----------------------------------------------------------------
+
+    #[test]
+    fn onehot_weight_class() {
+        let layers = gate_a_layers();
+        let cfg = FfnConfig::default();
+        // Layer 0 (input from the DMA'd user input): full random dyadic.
+        let mut nonzeros = 0;
+        for k in 0..1536 {
+            if ffn_weight(&layers, 0, 0, k, &cfg) != 0.0 {
+                nonzeros += 1;
+            }
+        }
+        assert!(nonzeros > 1000, "layer 0 should be dense, got {nonzeros}");
+        // Layer 2 (input from the swish output): ONE nonzero per row.
+        for n in 0..64 {
+            let mut nonzeros = 0;
+            let mut hot = None;
+            for k in 0..208 {
+                let w = ffn_weight(&layers, 2, n, k, &cfg);
+                if w != 0.0 {
+                    nonzeros += 1;
+                    hot = Some(k);
+                }
+            }
+            assert_eq!(nonzeros, 1, "row {n}");
+            let _ = hot;
+        }
+        // The random mode flips the class.
+        let cfg_rand = FfnConfig {
+            random_post_act_weights: true,
+            ..Default::default()
+        };
+        let mut nonzeros = 0;
+        for k in 0..208 {
+            if ffn_weight(&layers, 2, 0, k, &cfg_rand) != 0.0 {
+                nonzeros += 1;
+            }
+        }
+        assert!(nonzeros > 190);
+    }
+
+    #[test]
+    fn reference_values() {
+        // swish(0) = 0 in every model; swish(large) ~ x.
+        assert_eq!(swish_reference(0, 1.0), 0);
+        let big = f32_to_f16_bits_generic_pub(100.0);
+        let y = f16_bits_to_f32_pub(swish_reference(big, 1.0));
+        assert!((y - 100.0).abs() < 0.05, "swish(100) = {y}");
+        // beta = 0: sigmoid(0) = 0.5 -> swish = x/2 exactly.
+        let x = f32_to_f16_bits_generic_pub(3.0);
+        assert_eq!(
+            f16_bits_to_f32_pub(swish_reference(x, 0.0)),
+            1.5
+        );
+        // rms: x = [1, 2], gamma 1: acc = (1 + 4 + eps), out_i = x_i /
+        // sqrt(acc) — hand-computed.
+        let g = f32_to_f16_bits_generic_pub(1.0);
+        let eps = 0.0f32;
+        let r0 = f16_bits_to_f32_pub(rms_reference(
+            f32_to_f16_bits_generic_pub(1.0),
+            g,
+            eps,
+        ));
+        let r1 = f16_bits_to_f32_pub(rms_reference(
+            f32_to_f16_bits_generic_pub(2.0),
+            g,
+            eps,
+        ));
+        let s = 5.0f32.sqrt();
+        assert!((r0 - 1.0 / s).abs() < 1e-3);
+        assert!((r1 - 2.0 / s).abs() < 1e-3);
+    }
+
+    #[test]
+    fn ffn_reference_matches_matmul_reference_without_acts() {
+        // A pure-GEMM chain: the FFN reference must agree with the rung-1
+        // matmul reference bit-for-bit (same weights, same split model).
+        let layers = vec![
+            FfnLayer::MatMul(DpuMatMulSpec { k: 1536, n: 208 }),
+            FfnLayer::MatMul(DpuMatMulSpec { k: 208, n: 64 }),
+        ];
+        let cfg = FfnConfig::default();
+        let mut input = vec![0u16; 1536];
+        let mut state = 0x1234_5678u32;
+        for v in input.iter_mut() {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let x = ((state >> 8) % 9) as i32 as f32 - 4.0;
+            *v = f32_to_f16_bits_generic_pub(x);
+        }
+        let a = ffn_reference(&layers, &input, &cfg);
+        let b = crate::workload_dpu_mm::matmul_reference(
+            &[
+                DpuMatMulSpec { k: 1536, n: 208 },
+                DpuMatMulSpec { k: 208, n: 64 },
+            ],
+            &input,
+        );
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn ffn_reference_onehot_chain_exactness() {
+        // The gate-(a) numerics contract: with the one-hot post-act
+        // weight class the final GEMM's accumulation is a single exact
+        // product, so the reference is order-independent — demonstrated
+        // by recomputing layer 2 with a reversed accumulation order and
+        // getting identical bits.
+        let layers = gate_a_layers();
+        let cfg = FfnConfig::default();
+        let mut input = vec![0u16; 1536];
+        let mut state = 0x1234_5678u32;
+        for v in input.iter_mut() {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let x = ((state >> 8) % 9) as i32 as f32 - 4.0;
+            *v = f32_to_f16_bits_generic_pub(x);
+        }
+        // Forward to the swish output.
+        let mut x = input.clone();
+        {
+            let mm = DpuMatMulSpec { k: 1536, n: 208 };
+            let mut y = vec![0u16; 208];
+            for n in 0..208 {
+                let mut acc = 0.0f32;
+                for k in 0..1536 {
+                    acc += ffn_weight(&layers, 0, n, k, &cfg) * f16_bits_to_f32_pub(x[k]);
+                }
+                y[n] = f32_to_f16_bits_generic_pub(acc);
+            }
+            x = y;
+        }
+        x = x.iter().map(|&h| swish_reference(h, 1.0)).collect();
+        // Layer 2, two orders.
+        let mut fwd = vec![0u16; 64];
+        let mut rev = vec![0u16; 64];
+        for n in 0..64 {
+            let mut a = 0.0f32;
+            for k in 0..208 {
+                a += ffn_weight(&layers, 2, n, k, &cfg) * f16_bits_to_f32_pub(x[k]);
+            }
+            fwd[n] = f32_to_f16_bits_generic_pub(a);
+            let mut b = 0.0f32;
+            for k in (0..208).rev() {
+                b += ffn_weight(&layers, 2, n, k, &cfg) * f16_bits_to_f32_pub(x[k]);
+            }
+            rev[n] = f32_to_f16_bits_generic_pub(b);
+        }
+        assert_eq!(fwd, rev);
+    }
+}
+

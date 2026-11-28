@@ -1306,6 +1306,14 @@ pub fn build_shave_blob(cfg: &ShaveConfig) -> Vec<u8> {
     blob
 }
 
+/// The golden blob's nnActEntry runtime section (9408 B), verbatim — the
+/// act-shave management runtime this emitter reuses (runtime_version
+/// 0x00010009, the same version as the current prebuild nnActEntry;
+/// hardware-proven on our exec path via exec-shave).
+pub fn golden_runtime() -> &'static [u8; 9408] {
+    golden_fixture::RUNTIME
+}
+
 /// Golden-blob fixtures (the shave sections, extracted from
 /// npu_compiler/tests/lit/NPU/data/profiling-40XX-meta2.0.blob).
 mod golden_fixture {
