@@ -48,8 +48,15 @@
 //!      that conv j's ODU output (z-padded [H][W][align16(C_out)]
 //!      lines, CMX-resident) IS conv j+1's dense activation — no DDR
 //!      round-trip, no eltwise reorder.
-//!   5. per conv: output tile <= 16x16 (single CUBOID_16x16 workload —
-//!      no tiling).
+//!   5. per conv: the output is ONE workload when it fits the
+//!      per-workload extent (512 per dim, hardware-proven — the "16x16
+//!      tile limit" was a misreading of CUBOID_16x16, which is the
+//!      MPE's internal granularity, not a workload extent bound); a
+//!      taller output splits over H into 16-aligned slabs (at most
+//!      MAX_TILES_PER_LAYER), each slab its own invariant/variant pair
+//!      with buffer-offset placement, chained inside one DPU work item
+//!      (pools: one work item per slab); W is never split (rejected
+//!      above the extent — the compiler never splits it either).
 //!   6. per conv: kernel extents <= 15 (4-bit register fields),
 //!      pads <= 7 (3-bit IDU pad counts), strides <= 8 (3-bit field).
 //!   7. the CHAIN CMX plan (all activations + ODU regions + weight
@@ -87,9 +94,11 @@ use crate::workload_dpu_gen::{
     DpuPostOp, DpuTaskCfg, DpuTaskType,
 };
 
-/// The single-workload CUBOID_16x16 output-tile limit (workload_split
-/// tiling is not implemented — derivation doc section (e) item 3).
-pub const MAX_OUT_TILE: usize = 16;
+/// The maximum number of workload-split slabs per layer. 16 = the
+/// NPU40XX SplitLargeInvariants threshold (split_large_invariants.cpp:
+/// 26-33, profiling-buffer-driven; the hardware ceiling itself is 64
+/// variants per invariant, dpu_variant_invariant_constraint.hpp:13).
+pub const MAX_TILES_PER_LAYER: usize = 16;
 /// 4-bit kernel_y/kernel_x register fields (vpu_nce_hw_40xx.h:121-125).
 pub const MAX_KERNEL: i64 = 15;
 /// 3-bit pad_count_{up,left,down,right} variant fields
@@ -403,14 +412,6 @@ pub fn lower(ir: &ModelIr) -> Result<CompiledModel, CompileError> {
         let out_shape = infer::conv_output_shape(conv, &dims)
             .map_err(|e| CompileError(format!("conv '{name}': {}", e.0)))?;
         let (out_h, out_w) = (out_shape[2] as usize, out_shape[3] as usize);
-        if out_h > MAX_OUT_TILE || out_w > MAX_OUT_TILE {
-            return err(format!(
-                "conv '{name}': output tile {out_h}x{out_w} exceeds the single-workload \
-                 limit {MAX_OUT_TILE}x{MAX_OUT_TILE} (CONV workloads are forced \
-                 CUBOID_16x16; output tiling is not compiled yet — shrink the input \
-                 or raise the stride)"
-            ));
-        }
         if out_h < 1 || out_w < 1 {
             return err(format!("conv '{name}': empty output {out_h}x{out_w}"));
         }
@@ -435,6 +436,30 @@ pub fn lower(ir: &ModelIr) -> Result<CompiledModel, CompileError> {
                 DpuPostOp::None
             },
         };
+
+        // Workload-split slab count (output tiling): a conv whose output
+        // is taller than the single-workload extent splits over H into
+        // one slab per tile (DpuConvSpec::tiles — the real compiler's
+        // own H-slab split); the slab count must stay inside the
+        // per-layer budget.
+        let n_tiles = spec.tiles().len();
+        if out_w > crate::workload_dpu_gen::MAX_WORKLOAD_DIM {
+            return err(format!(
+                "conv '{name}': output width {out_w} exceeds the per-workload extent \
+                 {} — W is never split (no compiler blob splits it, up to 224 \
+                 observed); shrink the input width",
+                crate::workload_dpu_gen::MAX_WORKLOAD_DIM
+            ));
+        }
+        if n_tiles > MAX_TILES_PER_LAYER {
+            return err(format!(
+                "conv '{name}': output {out_h}x{out_w} needs {n_tiles} workload-split \
+                 slabs (limit {MAX_TILES_PER_LAYER} per layer — the NPU40XX \
+                 SplitLargeInvariants threshold, split_large_invariants.cpp:26-33; \
+                 the hardware ceiling is 64 variants per invariant); shrink the \
+                 input or raise the stride"
+            ));
+        }
 
         // Weights + bias through the front-end's table builder (never
         // re-implemented): f32 weights take the single RNE f16 conversion.
@@ -533,6 +558,19 @@ pub fn lower(ir: &ModelIr) -> Result<CompiledModel, CompileError> {
                 post_op: DpuPostOp::None,
             });
             dims = vec![1, c, pool_out_h, pool_out_w];
+
+            // Pools tile the same way when their output is taller than
+            // the extent (each slab an independent single-variant work
+            // item — the chained-DW bug, see the chain emitter).
+            let n_tiles = pool_spec.as_ref().unwrap().tiles().len();
+            if n_tiles > MAX_TILES_PER_LAYER {
+                return err(format!(
+                    "maxpool '{pname}': output {pool_out_h}x{pool_out_w} needs {n_tiles} \
+                     workload-split slabs (limit {MAX_TILES_PER_LAYER} per layer — the \
+                     NPU40XX SplitLargeInvariants threshold); shrink the input or \
+                     raise the stride"
+                ));
+            }
         }
 
         convs.push(CompiledConv {
@@ -704,8 +742,10 @@ pub fn golden_placement_task_pair(model: &CompiledModel) -> (Vec<u8>, Vec<u8>) {
         next_variant_addr: None,
     };
     let spec = &model.convs[0].spec;
-    let inv = crate::workload_dpu_gen::gen_conv_invariant(spec, &plan, &task);
-    let var = crate::workload_dpu_gen::gen_conv_variant(spec, &plan, &task);
+    // The golden conv's single workload covers the whole output.
+    let tile = &spec.tiles()[0];
+    let inv = crate::workload_dpu_gen::gen_conv_invariant(spec, &plan, &task, tile);
+    let var = crate::workload_dpu_gen::gen_conv_variant(spec, &plan, &task, tile);
     let inv_bytes =
         unsafe { std::slice::from_raw_parts(&inv as *const _ as *const u8, 352) }.to_vec();
     let var_bytes =
@@ -742,6 +782,12 @@ mod tests {
     /// -> pool2, five ops, real weights.
     const MNIST_CONV_TRUNK_FULL: &[u8] =
         include_bytes!("testdata/mnist_conv_trunk_full_16x16.onnx");
+    /// THE FULL-SIZE (28x28) MNIST fixtures (stage11-tiling): the same
+    /// extractions UNCROPPED — the models agent's 16x16 crops existed
+    /// only for the (now-dissolved) single-workload 16x16 tile cap.
+    const MNIST_CONV1_RELU_28: &[u8] = include_bytes!("testdata/mnist_conv1_relu_28x28.onnx");
+    const MNIST_CONV_TRUNK_FULL_28: &[u8] =
+        include_bytes!("testdata/mnist_conv_trunk_full_28x28.onnx");
     /// The golden blob's DPU task sections (the same fixtures
     /// workload_dpu/workload_dpu_gen pin against).
     const GOLDEN_INV: &[u8; 704] = include_bytes!("../dpu_golden_invariant.bin");
@@ -1331,6 +1377,109 @@ mod tests {
         );
     }
 
+    // THE FULL-SIZE MNIST GATES (stage11-tiling): conv1 + Relu at the
+    // model's REAL 28x28 input (6272 outputs), and the COMPLETE trunk
+    // at 28x28 (256 outputs after pool2) — both single-workload layers
+    // (the real compiler's own emission at this size), both
+    // hardware-verified bit-exact by `compile --exec`.
+    #[test]
+    fn mnist_conv1_relu_28x28_model() {
+        let model = lower_bytes(MNIST_CONV1_RELU_28).unwrap();
+        let c = &model.convs[0];
+        assert_eq!((c.spec.in_h, c.spec.in_w), (28, 28));
+        assert_eq!((c.spec.out_h(), c.spec.out_w()), (28, 28));
+        // 28 <= the per-workload extent: ONE workload, no slabs.
+        assert_eq!(c.spec.tiles().len(), 1);
+        assert_eq!(model.output_dims, [1, 8, 28, 28]);
+        assert_eq!(
+            model.convs[0]
+                .conv_reference(&vec![0u16; 28 * 28 * 4])
+                .len(),
+            28 * 28 * 8
+        );
+        let blob = emit_blob(&model);
+        let elf = crate::elf::ElfFile::parse(&blob).unwrap();
+        assert!(barrier_graph_well_formed(&elf, model.specs().len()));
+    }
+
+    #[test]
+    fn mnist_conv_trunk_full_28x28_model() {
+        let model = lower_bytes(MNIST_CONV_TRUNK_FULL_28).unwrap();
+        assert_eq!(model.convs.len(), 2);
+        // conv1 28x28 in/out; pool1 -> 14x14; conv2 14x14 in/out; pool2
+        // (3x3 s3) -> 4x4. The model's real geometry.
+        assert_eq!(model.convs[0].spec.in_h, 28);
+        assert_eq!(model.convs[0].spec.out_h(), 28);
+        let pool1 = model.convs[0].pool.as_ref().unwrap();
+        assert_eq!(pool1.out_h(), 14);
+        assert_eq!(model.convs[1].spec.in_h, 14);
+        assert_eq!(model.convs[1].spec.out_h(), 14);
+        let pool2 = model.convs[1].pool.as_ref().unwrap();
+        assert_eq!(pool2.out_h(), 4);
+        assert_eq!(model.output_dims, [1, 16, 4, 4]);
+        // Every layer fits the extent: no slabs anywhere.
+        assert!(model.specs().iter().all(|s| s.tiles().len() == 1));
+        let blob = emit_blob(&model);
+        let elf = crate::elf::ElfFile::parse(&blob).unwrap();
+        assert!(barrier_graph_well_formed(&elf, model.specs().len()));
+        // 2 DMA + 4 layer work items (conv1, pool1, conv2, pool2).
+        assert_eq!(elf.find("program.workItem").unwrap().data.len(), 6 * 64);
+    }
+
+    // A TALL model slabs: a 1x1 conv on [1,16,600,16] emits 2 chained
+    // slab variants in ONE DPU work item, with the managed barrier
+    // counts carrying the slab counts on both sides.
+    #[test]
+    fn tall_conv_slabs_and_barriers() {
+        let mut m = fixture_model();
+        m.convs[0].kernel = [1, 1];
+        m.convs[0].in_channels = 16;
+        m.convs[0].out_channels = 16;
+        m.inputs[0].dims = vec![1, 16, 600, 4];
+        m.outputs[0].dims = vec![1, 16, 600, 4];
+        for t in m.tensors.iter_mut() {
+            if t.name == m.convs[0].weights {
+                t.dims = vec![16, 16, 1, 1];
+                t.data = TensorData::F16(vec![0u16; 16 * 16]);
+            }
+        }
+        let model = lower(&m).unwrap();
+        let tiles = model.convs[0].spec.tiles();
+        assert_eq!(tiles.len(), 2, "600 rows -> 2 slabs");
+        let blob = emit_blob(&model);
+        let elf = crate::elf::ElfFile::parse(&blob).unwrap();
+        // ONE DPU work item (the slabs chain inside it) + 2 DMA items.
+        assert_eq!(elf.find("program.workItem").unwrap().data.len(), 3 * 64);
+        // Two variants in the section (slots 0 and 1).
+        let var = elf.find("task.dpu.variant.0.0").unwrap();
+        assert_eq!(var.data.len(), 256 + 224, "two 64-B-aligned slots");
+        // Two invariants.
+        let inv = elf.find("task.dpu.invariant.0.0").unwrap();
+        assert_eq!(inv.data.len(), 2 * 352);
+        // The barrier graph: b1 consumed by BOTH slabs, b2 (conv done)
+        // produced by both, consumed by the result DMA.
+        assert!(barrier_graph_well_formed(&elf, model.specs().len()));
+        let mb = elf.find("program.managedBarrier").unwrap();
+        let rd = |k: usize, o: usize| {
+            u16::from_le_bytes(mb.data[k * 24 + o..k * 24 + o + 2].try_into().unwrap())
+        };
+        assert_eq!(
+            rd(1, 4),
+            4,
+            "b1 producers (input + pad + KG data + KG table)"
+        );
+        assert_eq!(rd(1, 6), 2, "b1 consumers = both slabs");
+        assert_eq!(rd(2, 4), 2, "b2 producers = both slabs");
+        assert_eq!(rd(2, 6), 1, "b2 consumer = the result DMA");
+        // The chain: variant 0 links to variant 1 (next_sram_job_valid).
+        let v0 = &var.data[0..224];
+        let vc = u32::from_le_bytes(v0[28..32].try_into().unwrap());
+        assert_eq!((vc >> 15) & 1, 1, "variant 0 chains");
+        let v1 = &var.data[256..256 + 224];
+        let vc1 = u32::from_le_bytes(v1[28..32].try_into().unwrap());
+        assert_eq!((vc1 >> 15) & 1, 0, "variant 1 terminates");
+    }
+
     // The generic pool gate fixture: Conv -> Relu -> MaxPool 2x2 s2,
     // [1,16,8,8] -> [1,16,4,4].
     #[test]
@@ -1447,7 +1596,7 @@ mod tests {
     /// produce/consume that virtual barrier; every consumed barrier is
     /// produced by some task; only the final barrier has zero
     /// consumers; no mask references a barrier outside the table.
-    fn barrier_graph_well_formed(elf: &crate::elf::ElfFile, n_convs: usize) -> bool {
+    fn barrier_graph_well_formed(elf: &crate::elf::ElfFile, _n_convs: usize) -> bool {
         let mb = elf.find("program.managedBarrier").unwrap();
         let n_barriers = mb.data.len() / 24;
         let d00 = elf.find("task.dma.0.0").unwrap();
@@ -1474,16 +1623,23 @@ mod tests {
                 "dma01",
             ));
         }
-        for k in 0..n_convs {
-            // variants sit at 64-B-aligned slots (slot_off(k) =
-            // align_up(224*k, 64) — see build_dpu_blob_gen_data).
-            let off = (224 * k + 63) / 64 * 64;
+        // Variants sit at 64-B-aligned slots (slot_off(v) =
+        // align_up(224*v, 64) — see build_dpu_blob_gen_data); a tiled
+        // layer contributes one variant PER SLAB, so scan every slot in
+        // the section and keep the occupied ones (the layer count no
+        // longer equals the variant count).
+        let mut v = 0usize;
+        while (224 * v + 63) / 64 * 64 + 224 <= var.data.len() {
+            let off = (224 * v + 63) / 64 * 64;
             let b = &var.data[off..off + 224];
-            tasks.push((
-                u64::from_le_bytes(b[48..56].try_into().unwrap()),
-                u64::from_le_bytes(b[32..40].try_into().unwrap()),
-                "variant",
-            ));
+            if b.iter().any(|x| *x != 0) {
+                tasks.push((
+                    u64::from_le_bytes(b[48..56].try_into().unwrap()),
+                    u64::from_le_bytes(b[32..40].try_into().unwrap()),
+                    "variant",
+                ));
+            }
+            v += 1;
         }
         let mut ok = true;
         for b in 0..n_barriers {
@@ -1653,14 +1809,38 @@ mod tests {
             }
         }
 
-        // output tile too large: 2x2 k, s1 on 20x20 -> 19x19.
+        // output above the old 16x16 envelope is now a SINGLE workload
+        // (the real compiler's own emission — its 28x28 single-cluster
+        // blob carries one 28x28 workload): 2x2 k, s1 on 20x20 ->
+        // 19x19, one tile, accepted.
         m.inputs[0].dims = vec![1, 4, 20, 20];
         m.outputs[0].dims = vec![1, 4, 19, 19];
-        let e = lower(&m).unwrap_err();
-        assert!(e.0.contains("19x19"), "{e}");
-        assert!(e.0.contains("CUBOID_16x16"), "{e}");
+        let model = lower(&m).unwrap();
+        assert_eq!(model.convs[0].spec.tiles().len(), 1);
         m.inputs[0].dims = vec![1, 4, 8, 8];
         m.outputs[0].dims = vec![1, 4, 7, 7];
+
+        // ... but the slab budget is enforced: 1x1 k, s1 on 8200x8 ->
+        // 8200 output rows = 17 H-slabs > MAX_TILES_PER_LAYER.
+        m.convs[0].kernel = [1, 1];
+        m.inputs[0].dims = vec![1, 4, 8200, 8];
+        m.outputs[0].dims = vec![1, 4, 8200, 8];
+        for t in m.tensors.iter_mut() {
+            if t.name == m.convs[0].weights {
+                t.data = TensorData::F16(vec![0u16; 4 * 4 * 1 * 1]);
+            }
+        }
+        let e = lower(&m).unwrap_err();
+        assert!(e.0.contains("workload-split"), "{e}");
+        assert!(e.0.contains("slabs"), "{e}");
+        m.convs[0].kernel = [2, 2];
+        m.inputs[0].dims = vec![1, 4, 8, 8];
+        m.outputs[0].dims = vec![1, 4, 7, 7];
+        for t in m.tensors.iter_mut() {
+            if t.name == m.convs[0].weights {
+                t.data = TensorData::F16(vec![0u16; 4 * 4 * 2 * 2]);
+            }
+        }
 
         // stride too large.
         m.convs[0].strides = [9, 1];
@@ -1719,11 +1899,16 @@ mod tests {
         assert!(e.0.contains("channels"), "{e}");
         m.convs[1].in_channels = 16;
 
-        // A middle conv's output tile too large.
+        // A middle conv's output above the old envelope is a single
+        // workload now: 20x20 input -> conv0 output 19x19 (1 tile),
+        // conv1 1x1 -> 19x19 output.
         m.inputs[0].dims = vec![1, 4, 20, 20];
-        let e = lower(&m).unwrap_err();
-        assert!(e.0.contains("19x19"), "{e}");
+        m.outputs[0].dims = vec![1, 4, 19, 19];
+        let c = lower(&m).unwrap();
+        assert_eq!(c.convs[0].spec.tiles().len(), 1);
+        assert_eq!(c.convs[1].spec.tiles().len(), 1);
         m.inputs[0].dims = vec![1, 4, 8, 8];
+        m.outputs[0].dims = vec![1, 4, 7, 7];
     }
 
     // SAME_UPPER resolves to explicit pads and is accepted.

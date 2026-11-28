@@ -348,11 +348,25 @@ fn main() {
             // ZEOLITE_DPU_GEN_SPEC=golden bisects the generator with the
             // golden conv's parameters (single DPU task, direct DMA input
             // instead of the eltwise chain).
-            let spec = match std::env::var("ZEOLITE_DPU_GEN_SPEC").as_deref() {
+            let mut spec = match std::env::var("ZEOLITE_DPU_GEN_SPEC").as_deref() {
                 Ok("golden") => zeolite::workload_dpu_gen::DpuConvSpec::golden(),
                 Ok("zgroup") => zeolite::workload_dpu_gen::DpuConvSpec::zgroup(),
                 _ => zeolite::workload_dpu_gen::DpuConvSpec::second(),
             };
+            // ZEOLITE_DPU_GEN_SZ=HxW: probe another input geometry with
+            // the same conv (the workload-extent probes of stage11-tiling).
+            if let Some(sz) = std::env::var("ZEOLITE_DPU_GEN_SZ").ok() {
+                let parts: Vec<&str> = sz.split('x').collect();
+                if parts.len() == 2 {
+                    if let (Some(h), Some(w)) = (
+                        parts[0].parse::<usize>().ok(),
+                        parts[1].parse::<usize>().ok(),
+                    ) {
+                        spec.in_h = h;
+                        spec.in_w = w;
+                    }
+                }
+            }
             let blob = zeolite::workload_dpu_gen::build_dpu_blob_gen(
                 &spec,
                 &zeolite::workload_dpu_gen::DpuGenConfig {

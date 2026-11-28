@@ -26,7 +26,9 @@
 //! (pinned by tests against src/dpu_golden_{invariant,variant}.bin).
 //!
 //! Supported family: f16 CONV, dense weights, no sparsity / SE tables,
-//! single cluster, one workload covering the whole output. The input is
+//! single cluster, one or more workloads per layer (output tiling — a
+//! layer whose output exceeds the 16x16 CUBOID envelope splits into one
+//! variant per tile). The input is
 //! declared in the conv's native packed-NHWC user layout; the input DMA
 //! moves it into the conv's CMX activation format — a plain 1-D copy
 //! when cm-compressed (C_in == 4, packed activations) or when C_in is a
@@ -315,6 +317,188 @@ pub fn align_up(v: usize, a: usize) -> usize {
     (v + a - 1) / a * a
 }
 
+/// One output slab of a layered NCE task — the workload-split unit the
+/// compiler emits as ONE DPU variant + its OWN invariant
+/// (workload_split_utils.cpp:229-237: one DPUWorkloadOp per tile of the
+/// best split, each carrying its own pads via backInferPadsTile; the
+/// real compiler's single-cluster 224x224 blob carries one invariant
+/// per H-slab). Field derivations, cited per group in
+/// `DpuConvSpec::tiles`:
+/// - the OUTPUT rect is the H-slab of `createWorkloadSplitOverHW`
+///   (dpu_tiler.cpp:85-126) — full width, W never split;
+/// - the INPUT window and the per-slab up/down pad counts are
+///   `inputForOutputDim` on H (workload_split_utils.cpp:233-237 ->
+///   core/tiling.cpp:2293-2338): window begin = out_begin*stride -
+///   pad_before clamped to the input range (the clamp distance, always
+///   <= pad_before, is the slab's pad count), window end =
+///   (out_end-1)*stride + kernel - pad_before clamped to the input end
+///   (the overshoot, always <= pad_after, is the tail pad count); the
+///   left/right pads stay the layer's (W un-split);
+/// - the slab's DATA placement is by BUFFER OFFSET (the invariant's
+///   act_offset/odu_ac_base point at the slab's first row inside the
+///   layer's regions) — workload_start and te_beg are always 0, and
+///   te_end is SLAB-LOCAL (the slab's own [out_h][out_w][Z] buffer),
+///   exactly the real compiler's slabs (its 224x224 blob: six slabs,
+///   every one start 0 / te_beg 0, te_dim and tensor_size slab-local).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DpuTile {
+    /// te_beg_y / te_end_y+1 range in the output tensor.
+    pub out_y: usize,
+    pub out_x: usize,
+    pub out_h: usize,
+    pub out_w: usize,
+    /// workload_start_x/y and the window extents (workload_size_x/y).
+    pub in_y: usize,
+    pub in_x: usize,
+    pub in_h: usize,
+    pub in_w: usize,
+    /// The tile's IDU pad counts (IDUPaddingOp -> lowerToRegIDUPaddingOp:
+    /// 821-826): interior tiles carry 0 — the conv's global pads belong
+    /// to the edge tiles only.
+    pub pad_up: usize,
+    pub pad_left: usize,
+    pub pad_down: usize,
+    pub pad_right: usize,
+}
+
+/// inputForOutputDim (core/tiling.cpp:2293-2338) — the per-tile input
+/// window and pad rule. Returns (in_begin, in_end, pad_before_tile,
+/// pad_after_tile); the window is [in_begin, in_end).
+#[allow(clippy::too_many_arguments)]
+fn input_for_output_dim(
+    out_begin: usize,
+    out_end: usize,
+    kernel: usize,
+    stride: usize,
+    in_size: usize,
+    pad_before: usize,
+    pad_after: usize,
+) -> (usize, usize, usize, usize) {
+    // input.begin = output.begin * stride - padBefore, clamped
+    // (core/tiling.cpp:2307-2316).
+    let mut begin = out_begin as isize * stride as isize - pad_before as isize;
+    let mut before = 0usize;
+    if begin < 0 {
+        assert!(
+            (-begin) as usize <= pad_before,
+            "tile pad exceeds the conv pad (inputForOutputDim throw, tiling.cpp:2309-2315)"
+        );
+        before = (-begin) as usize;
+        begin = 0;
+    }
+    // input.end = (output.end - 1) * stride + kernel - padBefore, clamped
+    // (core/tiling.cpp:2321-2330).
+    let mut end = (out_end - 1) as isize * stride as isize + kernel as isize - pad_before as isize;
+    let mut after = 0usize;
+    if end > in_size as isize {
+        assert!(
+            (end - in_size as isize) as usize <= pad_after,
+            "tile end pad exceeds the conv pad (inputForOutputDim throw, tiling.cpp:2323-2329)"
+        );
+        after = (end - in_size as isize) as usize;
+        end = in_size as isize;
+    }
+    debug_assert!(end > begin, "empty input window (tiling.cpp:2332-2335)");
+    (begin as usize, end as usize, before, after)
+}
+
+impl DpuConvSpec {
+    /// The workload split of this layer's output — the translation of
+    /// the compiler's split for the single-cluster family, derived from
+    /// the REAL compiler's own blobs (compiler-as-oracle,
+    /// /tmp/opencode/zoracle_sc, device tile_count=1 — the method of the
+    /// zgroup stage) + hardware probes:
+    ///
+    /// - a layer whose output fits the per-workload extent emits ONE
+    ///   workload covering the whole output — the real compiler's own
+    ///   emission at 28x28 (a single 28x28 workload: ws0 x=28 y=28,
+    ///   te_beg=0) and at 128x128, and hardware-proven bit-exact here at
+    ///   28x28, 128x128, 512x16 and 16x512 (the old "output tile <=
+    ///   16x16" envelope was a misreading of CUBOID_16x16 — that is the
+    ///   MPE's internal processing granularity (NTH=4/NTW=4/NTK=4,
+    ///   expand_dpu_config_variant_idu.cpp:133-134), NOT a workload
+    ///   extent limit; the workload H/W register fields are 14 bits,
+    ///   vpu_nce_hw_40xx.h:388-395);
+    /// - an output TALLER than the extent splits over H ONLY, into
+    ///   16-aligned slabs with the last slab the remainder — exactly the
+    ///   real compiler's 224x224 single-cluster blob (six H-slabs of
+    ///   37-40 output rows, each 224 wide, workload_start=0 and
+    ///   te_beg=0 in every slab; createWorkloadSplitOverHW's align-16
+    ///   rule, dpu_tiler.cpp:92-117). W is NEVER split (no compiler
+    ///   blob ever splits it, up to 224 observed; W above the extent is
+    ///   rejected at lowering);
+    /// - per-slab fields: `inputForOutputDim` on H (the slab's input
+    ///   window and its pad counts — interior slabs carry 0 up/down
+    ///   pads; the oracle's slabs carry l1/r1 on every slab and u1 only
+    ///   on the first, d1 only on the last, exactly this rule), the
+    ///   slab's output/input extents. The slab's DATA placement is by
+    ///   BUFFER OFFSET (per-slab act_offset/odu_ac_base, the oracle's
+    ///   per-slab buffers flattened into offsets inside the layer's
+    ///   regions) — NOT by workload_start/te_beg coordinates, which the
+    ///   hardware does not use for placement (probed: coordinate-based
+    ///   tiles abort the job).
+    ///
+    /// A size that fits the extent emits exactly ONE tile covering the
+    /// whole output — byte-identical to the pre-tiling single-workload
+    /// emitter (all offsets 0, the layer's own global pads).
+    pub fn tiles(&self) -> Vec<DpuTile> {
+        let cap: usize = MAX_WORKLOAD_DIM;
+        let (nh, th) = split_dim(self.out_h(), cap);
+        let mut tiles = Vec::with_capacity(nh);
+        for hy in 0..nh {
+            let oy = hy * th;
+            let oh = th.min(self.out_h() - oy);
+            // backInferPadsTile on H (workload_split_utils.cpp:233-237 ->
+            // inputForOutputDim, core/tiling.cpp:2293-2338). W carries the
+            // layer's global pads (W is never split).
+            let (iy, ie, pu, pd) = input_for_output_dim(
+                oy,
+                oy + oh,
+                self.kernel_h,
+                self.stride_y,
+                self.in_h,
+                self.pad_top,
+                self.pad_bottom,
+            );
+            tiles.push(DpuTile {
+                out_y: oy,
+                out_x: 0,
+                out_h: oh,
+                out_w: self.out_w(),
+                in_y: iy,
+                in_x: 0,
+                in_h: ie - iy,
+                in_w: self.in_w,
+                pad_up: pu,
+                pad_left: self.pad_left,
+                pad_down: pd,
+                pad_right: self.pad_right,
+            });
+        }
+        tiles
+    }
+}
+
+/// The per-dim workload-split rule (createWorkloadSplitOverHW,
+/// dpu_tiler.cpp:92-97): n = divUp(size, cap) splits, max_tile =
+/// alignValUp(divUp(size, n), 16), actual = divUp(size, max_tile); every
+/// tile except the last spans max_tile, the last the remainder.
+fn split_dim(size: usize, cap: usize) -> (usize, usize) {
+    assert!(size >= 1, "empty output dim");
+    let n = (size + cap - 1) / cap;
+    let max_tile = align_up((size + n - 1) / n, 16).max(1);
+    let n_actual = (size + max_tile - 1) / max_tile;
+    (n_actual, max_tile)
+}
+
+/// The single-workload output extent per dim. Hardware-proven
+/// bit-exact at 512 rows x 16 cols, 16 rows x 512 cols and 128x128
+/// (this stage's exec-dpu-gen probes); the real compiler emits single
+/// workloads up to 128x128 on one cluster and 224-wide slabs beyond.
+/// Above it: H splits into slabs (tiles()); W is rejected (no compiler
+/// blob ever splits W).
+pub const MAX_WORKLOAD_DIM: usize = 512;
+
 /// The CMX memory plan: where the task lists, activation, ODU output and
 /// weight table live. Offsets are relative to VPU_WORKSPACE_BASE
 /// (0x40200000); the DPU register fields carry the low 21 bits
@@ -507,12 +691,18 @@ pub struct DpuTaskCfg {
     pub next_variant_addr: Option<u64>,
 }
 
-/// Generates the CONV invariant from the spec — the translation of the
-/// compiler chain cited per field in docs/dpu-field-derivation.md.
+/// Generates the CONV invariant for ONE output slab of the spec — the
+/// workload-split unit. The slab's DATA placement is by buffer offset:
+/// act_offset/odu_ac_base point at the slab's first input/output row
+/// inside the layer's regions (the real compiler's per-slab buffers,
+/// flattened into offsets — its 224x224 single-cluster blob carries one
+/// invariant per H-slab with slab-local tensor_size/te_dim and per-slab
+/// activation/output bases).
 pub fn gen_conv_invariant(
     spec: &DpuConvSpec,
     plan: &DpuCmxPlan,
     cfg: &DpuTaskCfg,
+    tile: &DpuTile,
 ) -> VpuDPUInvariant {
     let mut r = VpuDPUInvariantRegisters::default();
     // dpu_invariant_rewriter.cpp:28-32.
@@ -565,9 +755,11 @@ pub fn gen_conv_invariant(
         kpc |= 1 << 22; // dw_wt_sp_ins (MAXPOOL arm)
     }
     r.kernel_pad_cfg = kpc;
-    // tensor_size: x=W_in, y=H_in (IDUInActivationsOp,
-    // lower_to_registers.hpp:218-219); z per DpuConvSpec::tensor_z.
-    r.tensor_size0 = (spec.in_w as u32) | ((spec.in_h as u32) << 14);
+    // tensor_size: x=W_in, y=H_in of the SLAB's input window
+    // (IDUInActivationsOp, lower_to_registers.hpp:218-219 — the oracle's
+    // per-slab invariants carry the slab's extent, not the tensor's); z
+    // per DpuConvSpec::tensor_z.
+    r.tensor_size0 = (tile.in_w as u32) | ((tile.in_h as u32) << 14);
     r.tensor_size1 = spec.tensor_z();
     r.tensor_start = 0; // CONV: the input reloc targets act_offset[0] (dpu.cpp:56-66)
                         // tensor_mode: wmode=amode=0 (FP16, VpuInputTensorDType::FP16=0),
@@ -589,8 +781,13 @@ pub fn gen_conv_invariant(
     if spec.task == DpuTaskType::MaxPool {
         r.elops_wload = 1 << 26;
     }
-    // act_offset[0..3] = activation base (dpu.cpp:57-75, R_VPU_LO_21 x4).
-    let act = (plan.act_addr & 0x1F_FFFF) as u32;
+    // act_offset[0..3] = the SLAB's activation base (dpu.cpp:57-75,
+    // R_VPU_LO_21 x4): the layer's act region + the slab's first input
+    // row (row stride = in_w * line bytes; line = kg_ic()*2 — packed
+    // C_in*2 when cm-compressed, align16(C_in)*2 for z-lines).
+    let line_bytes = spec.kg_ic() * 2;
+    let slab_act = plan.act_addr + (tile.in_y * tile.in_w * line_bytes) as u64;
+    let act = (slab_act & 0x1F_FFFF) as u32;
     r.act_offset = [act, act, act, act];
     r.base_offset_a = 0x200; // pinned (dpu_invariant_rewriter.cpp:188, TODO E#82814)
                              // wt_offset = weights-table base (dpu.cpp:114-129).
@@ -620,7 +817,7 @@ pub fn gen_conv_invariant(
         // workspace base reads stale CMX and corrupts the output
         // (hardware-probed 2026-11-28: pool-last passed by luck, the
         // chained pool read garbage).
-        r.wt_offset = (plan.act_addr & 0x1F_FFFF) as u32;
+        r.wt_offset = (slab_act & 0x1F_FFFF) as u32;
     }
     // odu_cfg: dtype=4 (VpuOutputTensorDType::FP16, vpu_nce_hw_40xx.h:594),
     // write_ac bit 17 (lower_to_registers.hpp:690), mode=0 (MODE_DENSE —
@@ -629,12 +826,14 @@ pub fn gen_conv_invariant(
     // odu_cfg = 0x06020004), nthw=3 (NTHW_16 — CONV workloads forced
     // CUBOID_16x16, workload_split_utils.cpp:164), permutation=0.
     r.odu_cfg = 4 | (1 << 17) | (3 << 25);
-    // te_dim = ODU output tensor (X,Y,Z)-1 with Z = align16(C_out)
-    // (configureOutTensorSize from the z-padded buffer strides). Register
-    // layout: te_dim_y:13 | te_dim_z:13 (vpu_nce_hw_40xx.h:161-168) — the
-    // z field sits at bit 13, NOT 14 like tensor_size0's y.
-    r.te_dim0 = (spec.out_h() as u32 - 1) | ((align_up(spec.c_out, 16) as u32 - 1) << 13);
-    r.te_dim1 = spec.out_w() as u32 - 1;
+    // te_dim = the SLAB's ODU output tensor (X,Y,Z)-1 with Z =
+    // align16(C_out) (configureOutTensorSize from the z-padded buffer
+    // strides — the slab's buffer is [slab_h][W][Z] lines, so Y is
+    // slab-local while X is the full width). Register layout:
+    // te_dim_y:13 | te_dim_z:13 (vpu_nce_hw_40xx.h:161-168) — the z
+    // field sits at bit 13, NOT 14 like tensor_size0's y.
+    r.te_dim0 = (tile.out_h as u32 - 1) | ((align_up(spec.c_out, 16) as u32 - 1) << 13);
+    r.te_dim1 = tile.out_w as u32 - 1;
     // PPE (FP_FP f16->f16, configurePPE:243-258 + configureIntPPE bypass):
     // identity int scale, RNE round, prelu mult 1, clamps, f16 convert+clamp.
     // The FP add/mult pipeline is ACTIVE (PPEBypassMode::OFF,
@@ -685,8 +884,12 @@ pub fn gen_conv_invariant(
         r.ppe_fp_cfg |= 1 << 5; // ppe_fp_prelu_en
         r.ppe_fp_prelu = 0x8000_0000; // f32 bits of -0.0
     }
-    // odu_ac_base = ODU output base (dpu.cpp:161-166).
-    r.odu_ac_base = (plan.odu_out_addr & 0x1F_FFFF) as u32;
+    // odu_ac_base = the SLAB's ODU output base (dpu.cpp:161-166): the
+    // layer's ODU region + the slab's first output row (row stride =
+    // out_w * align16(C_out) * 2 — the z-padded line layout).
+    let slab_odu =
+        plan.odu_out_addr + (tile.out_y * tile.out_w * align_up(spec.c_out.max(1), 16) * 2) as u64;
+    r.odu_ac_base = (slab_odu & 0x1F_FFFF) as u32;
     // Profiling (fillProfilingCfg, dpu_invariant_rewriter.cpp:226-233):
     // hwp_en + stat_mode 3; hwp_cmx_mem_addr = the workspace profiling slot
     // (pinned — see the derivation doc's residue table).
@@ -699,36 +902,49 @@ pub fn gen_conv_invariant(
     inv.barriers.wait_mask_lo = cfg.wait_mask_lo;
     inv.barriers.post_mask_lo = cfg.post_mask_lo;
     inv.barriers.deprecated_pad = cfg.deprecated_pad;
-    inv.variant_count = 1; // one workload per invariant
+    // variant_count = 1: every slab owns its invariant (the real
+    // compiler's slab blob carries one invariant per H-slab,
+    // dpu_invariant_rewriter.cpp:50-53).
+    inv.variant_count = 1;
     inv
 }
 
-/// Generates the CONV variant from the spec.
-pub fn gen_conv_variant(spec: &DpuConvSpec, plan: &DpuCmxPlan, cfg: &DpuTaskCfg) -> VpuDPUVariant {
+/// Generates the CONV variant for ONE output slab of the spec (the
+/// workload-split unit — workload_split_utils.cpp:229-237).
+pub fn gen_conv_variant(
+    spec: &DpuConvSpec,
+    plan: &DpuCmxPlan,
+    cfg: &DpuTaskCfg,
+    tile: &DpuTile,
+) -> VpuDPUVariant {
     let inv_addr = plan.invariant_addr + 352 * cfg.inv_idx as u64;
     let own_addr = cfg.own_variant_addr;
     let mut r = VpuDPUVariantRegisters::default();
     // invar_ptr = (inv addr >> 5) | var_tag << 16 (dpu.cpp:245-258).
     r.invar_ptr = (((inv_addr >> 5) as u32) & 0xFFFF) | ((cfg.inv_idx as u32 + 1) << 16);
-    // workload_size = the input tile (full input; buildIDUWorkloadSet:16-22
-    // -> lower_to_registers.hpp:800-810, z aligned up to 16) plus the IDU
-    // edge pad counts (IDUPaddingOp -> lowerToRegIDUPaddingOp:821-826:
-    // up/left/down/right in the bits above workload_size_z) — the IDU
-    // inserts the zeros itself, so padded window positions never read
-    // outside the activation.
-    r.workload_size0 = (spec.in_w as u32) | ((spec.in_h as u32) << 14);
+    // workload_size = the SLAB's input window (buildIDUWorkloadSet:16-22
+    // -> lower_to_registers.hpp:800-810, z aligned up to 16) plus the
+    // IDU edge pad counts (IDUPaddingOp -> lowerToRegIDUPaddingOp:
+    // 821-826): the slab's up/down counts from backInferPadsTile
+    // (interior slabs carry 0), the layer's left/right pads (W is never
+    // split — the oracle's slabs carry l1/r1 on every slab). The IDU
+    // inserts the zeros itself. workload_start = 0: the slab's data
+    // placement is the invariant's act_offset (buffer offset), NOT a
+    // coordinate — every slab of the real compiler's blobs carries
+    // start 0 (probed: coordinate-based placement aborts the job).
+    r.workload_size0 = (tile.in_w as u32) | ((tile.in_h as u32) << 14);
     r.workload_size1 = align_up(spec.c_in.max(1), 16) as u32
-        | ((spec.pad_top as u32) << 14)
-        | ((spec.pad_left as u32) << 17)
-        | ((spec.pad_bottom as u32) << 20)
-        | ((spec.pad_right as u32) << 23);
+        | ((tile.pad_up as u32) << 14)
+        | ((tile.pad_left as u32) << 17)
+        | ((tile.pad_down as u32) << 20)
+        | ((tile.pad_right as u32) << 23);
     r.workload_start0 = 0;
-    r.workload_start1 = 0;
-    // offset_addr: nthw_ntk=3 (IDU_NTHW_NTK_16_4 — CUBOID_16x16 forced for
-    // CONV, buildIDUNthwNtk:133-135), dense_se bit 4 (buildIDUSEDense),
-    // odu/idu_stat_en bits 13,14 (fillProfilingCfg,
-    // dpu_variant_rewriter.cpp:129-140), wt_swizzle_sel bit 30
-    // (dpu_variant_rewriter.cpp:45-46).
+    r.workload_start1 = 0; // z: full-C_out workloads (no z split)
+                           // offset_addr: nthw_ntk=3 (IDU_NTHW_NTK_16_4 — CUBOID_16x16 forced for
+                           // CONV, buildIDUNthwNtk:133-135), dense_se bit 4 (buildIDUSEDense),
+                           // odu/idu_stat_en bits 13,14 (fillProfilingCfg,
+                           // dpu_variant_rewriter.cpp:129-140), wt_swizzle_sel bit 30
+                           // (dpu_variant_rewriter.cpp:45-46).
     let mut oa: u32 = 3; // NTHW_NTK_16_4
     oa |= 1 << 4; // dense_se
     oa |= 1 << 13; // odu_stat_en (profiling)
@@ -736,30 +952,53 @@ pub fn gen_conv_variant(spec: &DpuConvSpec, plan: &DpuCmxPlan, cfg: &DpuTaskCfg)
     oa |= 1 << 30; // wt_swizzle_sel
     r.offset_addr = oa;
     r.hwp_wload_id = cfg.workload_id;
-    // var_cfg: invar_lptr_force bit 14 (first/only variant,
-    // dpu_variant_rewriter.cpp:65); next_sram_job_valid bit 15 + the next
-    // variant's encoded addr bits 16..31 when chained (dpu.cpp:267-272).
+    // var_cfg: invar_lptr_force bit 14 on EVERY variant (the golden's
+    // chained pair and the real compiler's 9-variant slab chain all
+    // carry it — dpu_variant_rewriter.cpp:75 with the group's
+    // isFirstVariant, set on every slab of the oracle blob);
+    // next_sram_job_valid bit 15 + the next variant's encoded addr
+    // bits 16..31 when chained (dpu.cpp:267-272).
     let mut vc: u32 = 1 << 14;
     if let Some(next) = cfg.next_variant_addr {
         vc |= 1 << 15 | ((((next >> 5) as u32) & 0xFFFF) << 16);
     }
     r.var_cfg = vc;
+    // Per-variant barrier masks — lowerToRegBarrierCfgOpWithDPUVariant
+    // Parent (lower_to_registers.hpp:1006-1042): only the FIRST variant
+    // of the group carries the task's wait mask, only the LAST posts
+    // (intermediate variants carry none — the group is one scheduling
+    // unit).
+    // Per-variant barrier masks: EVERY slab variant carries the layer's
+    // wait AND post masks (the real compiler's slab chain gives every
+    // variant its own wait barrier; with the layer's shared input
+    // buffer every slab waits the same data barrier — the managed
+    // barrier's consumer count equals the slab count — and every slab
+    // posts the layer's post barrier, producer count = slab count. The
+    // "first waits / last posts" shape of
+    // lowerToRegBarrierCfgOpWithDPUVariantParent applies to ONE
+    // invariant's variant group; our slabs each own their invariant).
     r.cbarrier_lo = cfg.wait_mask_lo;
     r.pbarrier_lo = cfg.post_mask_lo;
     // dpu_cfg bits 0..7 = start_odu | start_idu | idu_auto_upd_0<<6
     // (dpu_variant_rewriter.cpp:41-44); bits 17..31 + bit 14 = the own
     // variant pointer under the preemption workaround encoding
     // (#E-97614, relocation_functions.hpp:115-135: v = (addr & 0x1FFFFF)
-    // >> 5; (v & ~1) << 16 | (v & 1) << 14).
+    // >> 5; (v & ~1) << 16 | (v & 1) << 14). workload_odu_auto_upd
+    // (bit 8) stays 0 — the golden AND the real compiler's 9-variant
+    // slab chain all carry bit 8 = 0.
     let own_v = ((own_addr & 0x1F_FFFF) >> 5) as u32;
     r.dpu_cfg = 0x43 | ((own_v & 0xFFFE) << 16) | ((own_v & 1) << 14);
-    // te_beg = 0; te_end = the workload's output tile ends (inclusive):
-    // x = out_w-1, y = out_h-1, z = align16(C_out)-1 (te_end_y:13 |
-    // te_end_z:13 — bit 13 for z, like te_dim).
+    // te_beg = 0 and te_end = the SLAB's output ends (inclusive):
+    // y = slab out_h-1, x = out_w-1, z = align16(C_out)-1 — SLAB-LOCAL
+    // coordinates inside the slab's own ODU buffer at odu_ac_base (the
+    // real compiler's slabs all carry te_beg = 0 with slab-local te_end;
+    // buildODUOutSubtensor:13-25 -> lower_to_registers.hpp:857-864).
+    // Register layout te_{beg,end}{0,1}: y:13 | z:13<<13 (bit 13 for z
+    // like te_dim, vpu_nce_hw_40xx.h:505-529), x in te_*1.
     r.te_beg0 = 0;
     r.te_beg1 = 0;
-    r.te_end0 = (spec.out_h() as u32 - 1) | ((align_up(spec.c_out, 16) as u32 - 1) << 13);
-    r.te_end1 = spec.out_w() as u32 - 1;
+    r.te_end0 = ((tile.out_h - 1) as u32) | ((align_up(spec.c_out, 16) as u32 - 1) << 13);
+    r.te_end1 = (tile.out_w - 1) as u32;
     // weight_size / weight_num / weight_start (buildIDUWeightSet:29-72 ->
     // lower_to_registers.hpp:836-844; weight_start = KG table offset,
     // dpu.cpp:228-234).
@@ -1045,45 +1284,46 @@ pub fn build_dpu_blob_gen(spec: &DpuConvSpec, cfg: &DpuGenConfig) -> Vec<u8> {
     )
 }
 
-/// The chain emitter: N convs `conv0 -> conv1 -> ... -> conv{N-1}` as N
-/// DPU invariant/variant pairs in ONE DPU work item, chained through
-/// CMX-resident intermediates. Topology (virtual barrier ids, identity
+/// The chain emitter: N LAYERS (convs and their MaxPools) as DPU
+/// invariant/variant tasks chained through CMX-resident intermediates,
+/// with WORKLOAD TILING: a layer whose output exceeds the CUBOID_16x16
+/// 16x16 envelope splits into one variant per output tile
+/// (`DpuConvSpec::tiles`). Topology (virtual barrier ids, identity
 /// real-id map; the generalization of the golden blob's own multi-task
 /// dataflow — docs/dpu-golden-decode.md "Work items and barriers", the
 /// only hardware-proven multi-task chaining example):
 ///
 /// ```text
 /// list 0.0 (DDR DMA engine, wi[0], 5+2N descriptors):
-///   d0: all N invariants -> CMX; d1: all N variants -> CMX
-///   d2: zero-width tick, PRODUCES b0 (enqueues the DPU work item wi[2])
+///   d0: all invariants -> CMX; d1: all variants -> CMX
+///   d2: zero-width tick, PRODUCES b0 (enqueues every DPU work item)
 ///   d3: user input (packed NHWC) -> conv0 act base (CONSUMES b0, PRODUCES b1)
 ///   d4: conv0 act zero pad -> act base + act_bytes (PRODUCES b1)
 ///   d(5+2j): conv j KG data -> CMX (PRODUCES b1)
 ///   d(6+2j): conv j KG table -> CMX (PRODUCES b1)
-/// DPU work item wi[2] (ONE work item, the variant list chained via
-/// next_sram_job exactly like the golden's eltwise->conv pair):
-///   var j: conv j CONSUMES b1 (j=0: all inputs + weights ready) or
-///          b(1+j) (conv j-1 done), PRODUCES b(2+j)
+/// DPU work items (conv layer: ONE work item whose tile variants chain
+/// via next_sram_job exactly like the golden's eltwise->conv pair;
+/// tiled pool: one work item PER tile, all posting b(2+j)):
+///   layer j tile 0: CONSUMES b1 (j=0: inputs + weights ready) or
+///                  b(1+j) (layer j-1 done — all its tiles posted)
+///   layer j last tile: PRODUCES b(2+j)
 /// list 0.1 (CMX DMA engine, wi[1]):
-///   e0: last conv output (packed NHWC) -> user output (CONSUMES
+///   e0: last layer output (packed NHWC) -> user output (CONSUMES
 ///       b(N+1), PRODUCES b(N+2) = final barrier)
 /// ```
 ///
-/// Why ONE DPU work item with N chained variants (not N work items):
-/// the golden blob's single DPU work item carries a TWO-variant chain
-/// (eltwise + conv) linked by `var_cfg.next_sram_job` — the DPU engine
-/// fetches the next SRAM job when the current one completes, and each
-/// variant's own cbarrier/pbarrier masks are honored per variant (the
-/// golden's var1 waits b2, a DMA-produced barrier that only fires after
-/// var0 completed). This is the hardware-proven chaining mechanism, so
-/// the chain emitter generalizes IT: variants execute in program order
-/// (conv j before conv j+1 — no cross-engine deadlock is possible) and
-/// each variant's wait mask states its true data dependency. All
+/// The tile grouping follows the compiler's DPUGroupOp structure
+/// (dpu_variant_rewriter.cpp:71-77, lower_to_registers.hpp:1006-1042):
+/// a conv layer's tiles share ONE invariant (variant_count = T) and
+/// chain inside one work item — only the first variant waits and only
+/// the last posts; a pool layer's tiles are independent single-variant
+/// tasks (the chained-DW hardware bug, see the emission loop). All
 /// bootstrap-time DDR DMAs (input, pad, every conv's weights) produce
-/// b1; conv 0 is the only consumer (every later conv transitively runs
-/// after b1 through the chain). Intermediates never touch DDR: conv
-/// j's ODU output region IS conv (j+1)'s activation (DpuCmxPlan::
-/// for_chain).
+/// b1; layer 0's first variant is the only consumer at that level.
+/// Intermediates never touch DDR: layer j's ODU output region IS layer
+/// (j+1)'s activation (DpuCmxPlan::for_chain); a tiled layer's variants
+/// write disjoint subtensors of the one ODU region (te_beg/te_end per
+/// tile, buildODUOutSubtensor).
 pub fn build_dpu_blob_gen_data(
     specs: &[DpuConvSpec],
     cfg: &DpuGenConfig,
@@ -1115,86 +1355,158 @@ pub fn build_dpu_blob_gen_data(
     let b_conv = |j: usize| -> u64 { 2 + j as u64 };
     let b_final = 2 + n as u64;
 
-    // ONE DPU WORK ITEM PER LAYER (not a next_sram_job chain): the
-    // real compiler's own multi-work-item pattern (the oracle
-    // conv-relu-pool-conv blob runs 4 DPU work items driven by the
-    // barrier map's enqueue entries; hardware-probed 2026-11-28: a
-    // MAXPOOL variant inside a >=3-variant next_sram_job chain
-    // deterministically corrupts its input region — the engine's
-    // chained-workload handling of DW-mode tasks is broken on this
-    // path, while the same pool as a single-variant work item is
-    // bit-exact). Sequencing: the tick (b0) enqueues layer 0's work
-    // item (the golden blob's own enqueue pattern); layer 0's variant
-    // waits b1 (inputs + weights); layer j's work item is enqueued by
-    // mb[b_conv(j-1)] (layer j-1's completion — the enqueue IS the
-    // ordering, so layers j>0 carry no wait mask); the last layer's
-    // post gates the result DMA.
-    // Variant slots: 224-B variants at 64-B-aligned offsets (see
-    // DpuTaskCfg::own_variant_addr); slot j sits at align64(224*j).
-    let slot_off = |j: usize| -> u64 { align_up(224 * j, 64) as u64 };
-    let invariant_bytes: Vec<u8> = (0..n)
-        .flat_map(|j| {
-            let task = DpuTaskCfg {
-                inv_idx: j,
-                workload_id: j as u32,
-                own_variant_addr: plans[0].variant_addr + slot_off(j),
-                wait_mask_lo: if j == 0 {
-                    1 << b_inputs
-                } else {
-                    1 << b_conv(j - 1)
-                },
-                post_mask_lo: 1 << b_conv(j),
-                // The invariant tail's group/mask bytes (the "deprecated_pad"
-                // word): the real compiler writes the task's own 8-bit
-                // reduced wait mask — group = the 1-based byte index of the
-                // lowest nonzero byte of the 64-bit wait mask, mask = that
-                // byte (reduceWaitMaskTo8bit, ELF/utils/utils.cpp:188-204,
-                // written by lowerToRegBarrierCfgOpWithDPUInvariantParent,
-                // lower_to_registers.hpp:751-756). Pinned against the oracle
-                // conv-relu-pool-conv blob: eltwise real-wait 7 -> 0x8001,
-                // conv0 real-wait 4 -> 0x1001, pool real-wait 3 -> 0x801,
-                // conv1 real-wait 2 -> 0x401 — and the golden's own
-                // eltwise/conv pair carries 0x201/0x401 for its b1/b2
-                // waits, which is why the cloned 0x401 happened to match the
-                // golden pair; our single-conv blobs' conv waits b1, so they
-                // carry 0x201 under this rule.
-                deprecated_pad: {
-                    let m = if j == 0 {
-                        1u64 << b_inputs
-                    } else {
-                        1u64 << b_conv(j - 1)
-                    };
-                    let mut group = 0u64;
-                    let mut mask = 0u64;
-                    for (g, byte) in m.to_le_bytes().iter().enumerate() {
-                        if *byte != 0 {
-                            group = (g + 1) as u64;
-                            mask = *byte as u64;
-                            break;
-                        }
-                    }
-                    (mask << 8) | group
-                },
-                next_variant_addr: None,
-            };
-            let inv = gen_conv_invariant(&specs[j], &plans[j], &task);
-            let var = gen_conv_variant(&specs[j], &plans[j], &task);
-            let ib = unsafe { std::slice::from_raw_parts(&inv as *const _ as *const u8, 352) };
-            let vb = unsafe { std::slice::from_raw_parts(&var as *const _ as *const u8, 224) };
-            ib.iter().chain(vb).copied().collect::<Vec<u8>>()
+    // WORKLOAD TILING + THE WORK-ITEM SCHEDULE. A layer whose output is
+    // taller than the single-workload extent splits over H into one
+    // SLAB per tile (`DpuConvSpec::tiles`). Every slab owns its
+    // (invariant, variant) pair — per-slab tensor_size/te_dim,
+    // per-slab act_offset/odu_ac_base (buffer-offset placement), te_beg
+    // and workload_start 0 — exactly the real compiler's single-cluster
+    // 224x224 blob (six H-slabs, one invariant each, chained via
+    // next_sram_job in ONE work item, every variant carrying its own
+    // wait barrier; /tmp/opencode/zoracle_sc, the compiler-as-oracle
+    // method of the zgroup stage):
+    //
+    // - a CONV layer's slabs chain through next_sram_job inside ONE DPU
+    //   work item — the golden blob's own eltwise->conv chain mechanism
+    //   (dpu.cpp:267-272);
+    // - a MAXPOOL layer's slabs become T INDEPENDENT single-variant
+    //   work items — NOT a chain: hardware-probed 2026-11-28, a MAXPOOL
+    //   variant inside a >=3-variant next_sram_job chain
+    //   deterministically corrupts its input region (the engine's
+    //   chained-workload handling of DW-mode tasks is broken on this
+    //   path), while single-variant pool work items are bit-exact.
+    //
+    // Sequencing: the tick (b0) enqueues ALL DPU work items at once (the
+    // golden blob's own enqueue pattern); every slab variant of layer j
+    // waits the layer's data barrier (layer 0: b1 = inputs + weights;
+    // layer j: b_conv(j-1) = layer j-1's completion, which fires only
+    // after EVERY slab of layer j-1 posted) and posts b_conv(j) — the
+    // managed barrier counts carry the slab counts on both sides. The
+    // last layer's post gates the result DMA.
+    //
+    // Variant slots: 224-B variants at 64-B-aligned GLOBAL offsets (see
+    // DpuTaskCfg::own_variant_addr); slot v sits at align64(224*v).
+    // Invariants live at 352-B slots in the invariant list, indexed by
+    // a GLOBAL invariant counter (conv layers contribute 1, tiled pools
+    // contribute T).
+    let slot_off = |v: usize| -> u64 { align_up(224 * v, 64) as u64 };
+    let tiles: Vec<Vec<DpuTile>> = specs.iter().map(|s| s.tiles()).collect();
+    let total_variants: usize = tiles.iter().map(|t| t.len()).sum();
+    let total_invariants: usize = tiles.iter().map(|t| t.len()).sum();
+    let total_dpu_wis: usize = (0..n)
+        .map(|j| {
+            if specs[j].task == DpuTaskType::MaxPool {
+                tiles[j].len()
+            } else {
+                1
+            }
         })
-        .collect();
+        .sum();
+    // The variant list [variant_addr, plan cursor base) and the
+    // invariant list [invariant_addr, variant_addr) are fixed golden-map
+    // regions — a tiled chain must not grow past them into the plan.
+    assert!(
+        plans[0].variant_addr - plans[0].invariant_addr >= 352 * total_invariants as u64,
+        "invariant list ({total_invariants} entries) overflows the golden-map region"
+    );
+    assert!(
+        (crate::workload_dpu::VPU_WORKSPACE_BASE + 0x18600) - plans[0].variant_addr
+            >= slot_off(total_variants - 1) + 224,
+        "variant list ({total_variants} entries) overflows the golden-map region"
+    );
+    // The invariant tail's group/mask bytes (the "deprecated_pad"
+    // word): the real compiler writes the task's own 8-bit
+    // reduced wait mask — group = the 1-based byte index of the
+    // lowest nonzero byte of the 64-bit wait mask, mask = that
+    // byte (reduceWaitMaskTo8bit, ELF/utils/utils.cpp:188-204,
+    // written by lowerToRegBarrierCfgOpWithDPUInvariantParent,
+    // lower_to_registers.hpp:751-756). Pinned against the oracle
+    // conv-relu-pool-conv blob: eltwise real-wait 7 -> 0x8001,
+    // conv0 real-wait 4 -> 0x1001, pool real-wait 3 -> 0x801,
+    // conv1 real-wait 2 -> 0x401 — and the golden's own
+    // eltwise/conv pair carries 0x201/0x401 for its b1/b2
+    // waits, which is why the cloned 0x401 happened to match the
+    // golden pair; our single-conv blobs' conv waits b1, so they
+    // carry 0x201 under this rule.
+    let reduce_wait_mask = |m: u64| -> u64 {
+        let mut group = 0u64;
+        let mut mask = 0u64;
+        for (g, byte) in m.to_le_bytes().iter().enumerate() {
+            if *byte != 0 {
+                group = (g + 1) as u64;
+                mask = *byte as u64;
+                break;
+            }
+        }
+        (mask << 8) | group
+    };
+    let mut invariant_blobs: Vec<Vec<u8>> = Vec::with_capacity(total_invariants);
+    let mut variant_blobs: Vec<(usize, Vec<u8>)> = Vec::with_capacity(total_variants);
+    let mut dpu_wi_slots: Vec<u64> = Vec::with_capacity(total_dpu_wis); // first-variant slot per work item
+    let mut layer_post_producers = vec![0u16; n]; // b_conv(j) producer count
+    let mut var_slot = 0usize;
+    let mut inv_idx_global = 0usize;
+    let to_bytes_inv = |inv: &VpuDPUInvariant| -> Vec<u8> {
+        unsafe { std::slice::from_raw_parts(inv as *const _ as *const u8, 352) }.to_vec()
+    };
+    let to_bytes_var = |var: &VpuDPUVariant| -> Vec<u8> {
+        unsafe { std::slice::from_raw_parts(var as *const _ as *const u8, 224) }.to_vec()
+    };
+    for j in 0..n {
+        let wait_mask = if j == 0 {
+            1u64 << b_inputs
+        } else {
+            1u64 << b_conv(j - 1)
+        };
+        let post_mask = 1u64 << b_conv(j);
+        let t = tiles[j].len();
+        layer_post_producers[j] = t as u16;
+        // Every slab owns its (invariant, variant) pair. A CONV layer's
+        // slabs chain through next_sram_job inside ONE work item; a
+        // MAXPOOL layer's slabs get one work item EACH (the chained-DW
+        // bug, see the schedule comment above). Every slab variant
+        // waits the layer's input barrier and posts the layer's post
+        // barrier (the managed barrier counts carry t).
+        let chain: bool = specs[j].task == DpuTaskType::Conv;
+        let base_slot = var_slot;
+        for (k, tile) in tiles[j].iter().enumerate() {
+            let task = DpuTaskCfg {
+                inv_idx: inv_idx_global,
+                workload_id: var_slot as u32,
+                own_variant_addr: plans[0].variant_addr + slot_off(var_slot),
+                wait_mask_lo: wait_mask,
+                post_mask_lo: post_mask,
+                deprecated_pad: reduce_wait_mask(wait_mask),
+                next_variant_addr: if chain && k + 1 < t {
+                    Some(plans[0].variant_addr + slot_off(var_slot + 1))
+                } else {
+                    None
+                },
+            };
+            let inv = gen_conv_invariant(&specs[j], &plans[j], &task, tile);
+            invariant_blobs.push(to_bytes_inv(&inv));
+            let var = gen_conv_variant(&specs[j], &plans[j], &task, tile);
+            variant_blobs.push((var_slot, to_bytes_var(&var)));
+            if !chain || k == 0 {
+                dpu_wi_slots.push(plans[0].variant_addr + slot_off(var_slot));
+            }
+            inv_idx_global += 1;
+            var_slot += 1;
+        }
+        let _ = base_slot;
+    }
+    debug_assert_eq!(var_slot, total_variants);
+    debug_assert_eq!(inv_idx_global, total_invariants);
+    debug_assert_eq!(dpu_wi_slots.len(), total_dpu_wis);
     let (invariant_list_bytes, variant_list_bytes) = (
-        (0..n)
-            .flat_map(|j| invariant_bytes[576 * j..576 * j + 352].iter().copied())
-            .collect::<Vec<u8>>(),
-        // Variants at 64-B-aligned slots: variant j occupies
-        // [slot_off(j), slot_off(j)+224) with zero padding between.
+        invariant_blobs.concat(),
+        // Variants at 64-B-aligned slots: variant v occupies
+        // [slot_off(v), slot_off(v)+224) with zero padding between.
         {
-            let mut v = Vec::with_capacity(slot_off(n - 1) as usize + 224);
-            for j in 0..n {
-                v.resize(slot_off(j) as usize, 0);
-                v.extend_from_slice(&invariant_bytes[576 * j + 352..576 * j + 576]);
+            let mut v = Vec::with_capacity(slot_off(total_variants - 1) as usize + 224);
+            for (slot, bytes) in &variant_blobs {
+                v.resize(slot_off(*slot) as usize, 0);
+                v.extend_from_slice(bytes);
             }
             v
         },
@@ -1393,18 +1705,28 @@ pub fn build_dpu_blob_gen_data(
     // (vpu_nnrt_wlm.h:353-358): [b0 tick | b1 inputs+weights | b(2+j)
     // conv j done ... | b(N+2) terminal].
     let mut managed_barriers = vec![
-        // b0: tick -> input DMA; enqueue ALL n DPU work items at once
+        // b0: tick -> input DMA; enqueue ALL DPU work items at once
         // (the golden's own pattern: mb[0] carries work_item_idx = 2,
-        // enqueue_count = 2 for its DPU + shave; here count = n). Each
-        // layer's variant then waits its own data barrier, so the
-        // execution order is barrier-driven.
-        bm(1, 1, 0, 2, n as u32),
-        bm(b1_producers, 1, 1, 0, 0), // b1: input + pad + per-conv KG pairs -> conv0's variant
+        // enqueue_count = 2 for its DPU + shave; here count = the total
+        // DPU work-item count — conv layers contribute 1, tiled pools
+        // one per tile). Each layer's first variant then waits its own
+        // data barrier, so the execution order is barrier-driven.
+        bm(1, 1, 0, 2, total_dpu_wis as u32),
+        // b1: input + pad + per-conv KG pairs -> EVERY slab of layer 0
+        // (consumer count = layer 0's slab count).
+        bm(b1_producers, tiles[0].len() as u16, 1, 0, 0),
     ];
     for j in 0..n {
-        // b(2+j): layer j done -> the next layer's variant, the bounce
-        // DMA (pool->consumer), or the result DMA for the last layer.
-        managed_barriers.push(bm(1, 1, (2 + j) as u8, 0, 0));
+        // b(2+j): layer j done -> the next layer's slabs (consumer count
+        // = the next layer's slab count), or the result DMA (1) for the
+        // last layer. Producer count = the layer's slab count: every
+        // slab variant posts it.
+        let cons: u16 = if j + 1 < n {
+            tiles[j + 1].len() as u16
+        } else {
+            1
+        };
+        managed_barriers.push(bm(layer_post_producers[j], cons, (2 + j) as u8, 0, 0));
     }
     managed_barriers.push(bm(1, 0, b_final as u8, 0, 0)); // terminal
     let mut mb_bytes = Vec::new();
@@ -1434,12 +1756,12 @@ pub fn build_dpu_blob_gen_data(
             pad1: [0; 48],
         },
     ];
-    for j in 0..n {
-        // One DPU work item per layer: the variant list pointer targets
-        // this layer's variant slot (each variant terminates — no
-        // next_sram_job chain).
+    for slot in &dpu_wi_slots {
+        // One DPU work item per conv layer (pointing at the layer's
+        // FIRST tile variant — the chain follows via next_sram_job) and
+        // one per pool tile (each a single-variant task).
         work_items.push(VpuWorkItem {
-            wi_desc_ptr: plans[0].variant_addr + slot_off(j),
+            wi_desc_ptr: *slot,
             type_: 0, // DPU
             unit: 0,
             sub_unit: 0,
@@ -1467,7 +1789,7 @@ pub fn build_dpu_blob_gen_data(
     let mut mmi = VpuManagedMappedInference::default();
     mmi.vpu_nnrt_api_ver = (BLOB_MI_VERSION.0 << 16) | BLOB_MI_VERSION.1;
     mmi.final_barrier = b_final as u32;
-    mmi.work_items.count = (2 + n) as u64;
+    mmi.work_items.count = (2 + total_dpu_wis) as u64;
     mmi.task_configs.count = n_barriers as u64;
     mmi.initial_barriers.count = n_barriers as u64;
     mmi.nnrt_config.count = 1;
@@ -1488,7 +1810,7 @@ pub fn build_dpu_blob_gen_data(
     mi.task_storage_counts.media_count = 4;
     mi.dma_tasks_ddr[0].count = dma00.len() as u64;
     mi.dma_tasks_cmx[0].count = 1;
-    mi.invariants[0].count = n as u64;
+    mi.invariants[0].count = total_invariants as u64;
     mi.variants[0].count = 0; // found via the work item's CMX pointer (golden quirk)
     mi.media_tasks.count = 1;
     mi.barrier_configs.count = 0;
@@ -2022,8 +2344,8 @@ mod tests {
             deprecated_pad: 0x401,
             next_variant_addr: None,
         };
-        let inv = gen_conv_invariant(&spec, &plan, &task);
-        let var = gen_conv_variant(&spec, &plan, &task);
+        let inv = gen_conv_invariant(&spec, &plan, &task, &spec.tiles()[0]);
+        let var = gen_conv_variant(&spec, &plan, &task, &spec.tiles()[0]);
         let inv_bytes = unsafe { std::slice::from_raw_parts(&inv as *const _ as *const u8, 352) };
         let var_bytes = unsafe { std::slice::from_raw_parts(&var as *const _ as *const u8, 224) };
         assert_eq!(
@@ -2053,8 +2375,8 @@ mod tests {
             deprecated_pad: 0x401,
             next_variant_addr: None,
         };
-        let inv = gen_conv_invariant(&spec, &plan, &task);
-        let var = gen_conv_variant(&spec, &plan, &task);
+        let inv = gen_conv_invariant(&spec, &plan, &task, &spec.tiles()[0]);
+        let var = gen_conv_variant(&spec, &plan, &task, &spec.tiles()[0]);
         let want_inv = crate::workload_dpu::conv_invariant();
         let want_var = crate::workload_dpu::conv_variant();
         let inv_bytes = unsafe { std::slice::from_raw_parts(&inv as *const _ as *const u8, 352) };
@@ -2086,9 +2408,9 @@ mod tests {
             deprecated_pad: 0x401,
             next_variant_addr: None,
         };
-        let noop_inv = gen_conv_invariant(&spec, &plan, &task);
+        let noop_inv = gen_conv_invariant(&spec, &plan, &task, &spec.tiles()[0]);
         spec.post_op = DpuPostOp::Relu;
-        let relu_inv = gen_conv_invariant(&spec, &plan, &task);
+        let relu_inv = gen_conv_invariant(&spec, &plan, &task, &spec.tiles()[0]);
         let rr = relu_inv.registers; // packed struct: copy, never reference
         let (ppe_fp_cfg, ppe_fp_prelu, ppe_prelu, ppe_fp_scale, ppe_scale_ctrl, ppe_misc) = (
             rr.ppe_fp_cfg,
@@ -2113,8 +2435,13 @@ mod tests {
         let diffs: Vec<usize> = (0..352).filter(|&k| noop_b[k] != relu_b[k]).collect();
         assert_eq!(diffs, vec![183, 184], "unexpected PPE delta: {diffs:?}");
         // The variant is unaffected (the post-op lives on the invariant).
-        let v_noop = gen_conv_variant(&DpuConvSpec::second(), &plan, &task);
-        let v_relu = gen_conv_variant(&spec, &plan, &task);
+        let v_noop = gen_conv_variant(
+            &DpuConvSpec::second(),
+            &plan,
+            &task,
+            &DpuConvSpec::second().tiles()[0],
+        );
+        let v_relu = gen_conv_variant(&spec, &plan, &task, &spec.tiles()[0]);
         let v_noop_b = unsafe { std::slice::from_raw_parts(&v_noop as *const _ as *const u8, 224) };
         let v_relu_b = unsafe { std::slice::from_raw_parts(&v_relu as *const _ as *const u8, 224) };
         assert_eq!(v_noop_b, v_relu_b);
@@ -2123,6 +2450,208 @@ mod tests {
     // Field-level spot checks of the derivations on the SECOND shape: the
     // values the compiler rules predict for 16->16ch, 3x3, pad 1.
     #[test]
+    // The workload-split slab table: the createWorkloadSplitOverHW
+    // align-16 rule over H, W never split, per-slab input windows and
+    // pads from inputForOutputDim — pinned against the real compiler's
+    // own single-cluster blobs (28x28 = one 28x28 workload; 224x224 =
+    // H-slabs of ~37-40 rows with per-slab pads u1 first / d1 last /
+    // l1 r1 always).
+    #[test]
+    fn slab_split_table() {
+        // Fits the extent: ONE slab covering the whole output, the
+        // full-output window back-infers to [0, in) with the layer's
+        // global pads — byte-identical to the pre-tiling emitter.
+        let mnist = DpuConvSpec {
+            task: DpuTaskType::Conv,
+            c_in: 4,
+            c_out: 8,
+            kernel_h: 5,
+            kernel_w: 5,
+            stride_y: 1,
+            stride_x: 1,
+            pad_top: 2,
+            pad_bottom: 2,
+            pad_left: 2,
+            pad_right: 2,
+            in_h: 28,
+            in_w: 28,
+            post_op: DpuPostOp::Relu,
+        };
+        let tiles = mnist.tiles();
+        assert_eq!(tiles.len(), 1);
+        assert_eq!(
+            tiles[0],
+            DpuTile {
+                out_y: 0,
+                out_x: 0,
+                out_h: 28,
+                out_w: 28,
+                in_y: 0,
+                in_x: 0,
+                in_h: 28,
+                in_w: 28,
+                pad_up: 2,
+                pad_left: 2,
+                pad_down: 2,
+                pad_right: 2,
+            }
+        );
+
+        // Taller than the extent: H-slabs, 16-aligned, last = remainder;
+        // interior slabs carry 0 up/down pads, every slab the layer's
+        // left/right pads; the input windows overlap by kernel-1-pad.
+        // (Geometry: 3x3 pad-1 stride-1 on 520x16 input -> 520x16 out ->
+        // slabs of 272 + 248 rows.)
+        let tall = DpuConvSpec {
+            task: DpuTaskType::Conv,
+            c_in: 16,
+            c_out: 16,
+            kernel_h: 3,
+            kernel_w: 3,
+            stride_y: 1,
+            stride_x: 1,
+            pad_top: 1,
+            pad_bottom: 1,
+            pad_left: 1,
+            pad_right: 1,
+            in_h: 520,
+            in_w: 16,
+            post_op: DpuPostOp::None,
+        };
+        let tiles = tall.tiles();
+        assert_eq!(tiles.len(), 2);
+        assert_eq!((tiles[0].out_h, tiles[1].out_h), (272, 248));
+        assert_eq!((tiles[0].out_y, tiles[1].out_y), (0, 272));
+        // slab 0: window [0, 274) with pad_up 1 (272 + 3 - 1 - 1 = 273
+        // rows + 1 pad); slab 1: window [271, 520) with pad_down 1.
+        assert_eq!(
+            (
+                tiles[0].in_y,
+                tiles[0].in_h,
+                tiles[0].pad_up,
+                tiles[0].pad_down
+            ),
+            (0, 273, 1, 0)
+        );
+        assert_eq!(
+            (
+                tiles[1].in_y,
+                tiles[1].in_h,
+                tiles[1].pad_up,
+                tiles[1].pad_down
+            ),
+            (271, 249, 0, 1)
+        );
+        for t in &tiles {
+            assert_eq!((t.out_x, t.out_w, t.in_x, t.in_w), (0, 16, 0, 16));
+            assert_eq!((t.pad_left, t.pad_right), (1, 1));
+        }
+
+        // A pool slabs the same way (k2 s2 on 1030x16 -> 515x16 out ->
+        // 2 slabs of 272 + 243).
+        let pool = DpuConvSpec {
+            task: DpuTaskType::MaxPool,
+            c_in: 16,
+            c_out: 16,
+            kernel_h: 2,
+            kernel_w: 2,
+            stride_y: 2,
+            stride_x: 2,
+            pad_top: 0,
+            pad_bottom: 0,
+            pad_left: 0,
+            pad_right: 0,
+            in_h: 1030,
+            in_w: 16,
+            post_op: DpuPostOp::None,
+        };
+        let tiles = pool.tiles();
+        assert_eq!(tiles.len(), 2);
+        assert_eq!((tiles[0].out_h, tiles[1].out_h), (272, 243));
+        // stride 2: slab 1's window starts at 2*272 - 0 = 544.
+        assert_eq!(tiles[1].in_y, 544);
+        assert_eq!(tiles[1].in_h, 1030 - 544);
+    }
+
+    // The per-slab invariant/variant fields: slab-local tensor_size and
+    // te_dim, buffer-offset act/odu placement, zero coordinates, and
+    // the single-slab case byte-identical to the pre-tiling values.
+    #[test]
+    fn slab_invariant_variant_fields() {
+        let tall = DpuConvSpec {
+            task: DpuTaskType::Conv,
+            c_in: 16,
+            c_out: 16,
+            kernel_h: 3,
+            kernel_w: 3,
+            stride_y: 1,
+            stride_x: 1,
+            pad_top: 1,
+            pad_bottom: 1,
+            pad_left: 1,
+            pad_right: 1,
+            in_h: 520,
+            in_w: 16,
+            post_op: DpuPostOp::None,
+        };
+        let plan = DpuCmxPlan::for_spec(&tall, 1, 1);
+        let tiles = tall.tiles();
+        let mk = |inv_idx: usize| DpuTaskCfg {
+            own_variant_addr: plan.variant_addr + 256 * inv_idx as u64,
+            inv_idx,
+            workload_id: inv_idx as u32,
+            wait_mask_lo: 0x2,
+            post_mask_lo: 0x8,
+            deprecated_pad: 0x201,
+            next_variant_addr: None,
+        };
+        let inv1 = gen_conv_invariant(&tall, &plan, &mk(1), &tiles[1]);
+        let r = &inv1.registers;
+        let (tensor_size0, te_dim0, te_dim1, act_offset0, odu_ac_base) = (
+            r.tensor_size0,
+            r.te_dim0,
+            r.te_dim1,
+            r.act_offset[0],
+            r.odu_ac_base,
+        );
+        // tensor_size = the SLAB's input window (16 wide, 249 rows).
+        assert_eq!(tensor_size0, 16 | (249 << 14));
+        // te_dim = the slab's output tensor (15 rows, 15 cols, z 15).
+        assert_eq!(te_dim0, 247 | (15 << 13));
+        assert_eq!(te_dim1, 15);
+        // act_offset = the layer's act base + slab 1's first input row
+        // (271) * row stride (16 positions * 32 B).
+        let want_act = (plan.act_addr + 271 * 16 * 32) & 0x1F_FFFF;
+        assert_eq!(act_offset0, want_act as u32);
+        // odu_ac_base = the ODU region + slab 1's first output row (272)
+        // * row stride (16 * 32 B).
+        let want_odu = (plan.odu_out_addr + 272 * 16 * 32) & 0x1F_FFFF;
+        assert_eq!(odu_ac_base, want_odu as u32);
+
+        let var1 = gen_conv_variant(&tall, &plan, &mk(1), &tiles[1]);
+        let v = &var1.registers;
+        let (ws0, ws1, wst0, tb0, tb1, te0, te1) = (
+            v.workload_size0,
+            v.workload_size1,
+            v.workload_start0,
+            v.te_beg0,
+            v.te_beg1,
+            v.te_end0,
+            v.te_end1,
+        );
+        // Zero coordinates + slab-local extents/pads/te_end.
+        assert_eq!(wst0, 0);
+        assert_eq!(tb0, 0);
+        assert_eq!(tb1, 0);
+        assert_eq!(ws0, 16 | (249 << 14));
+        assert_eq!(ws1, 16 | (0 << 14) | (1 << 17) | (1 << 20) | (1 << 23));
+        assert_eq!(te0, 247 | (15 << 13));
+        assert_eq!(te1, 15);
+        // The plan sizes the FULL output (the slabs write disjoint rows
+        // of one region).
+        assert_eq!(tall.odu_region_bytes(), 520 * 16 * 32);
+    }
+
     fn second_shape_derived_fields() {
         let spec = DpuConvSpec::second();
         assert_eq!(spec.out_h(), 8);
@@ -2145,7 +2674,7 @@ mod tests {
             deprecated_pad: 0x401,
             next_variant_addr: None,
         };
-        let inv = gen_conv_invariant(&spec, &plan, &task);
+        let inv = gen_conv_invariant(&spec, &plan, &task, &spec.tiles()[0]);
         let r = &inv.registers;
         let (z_config, kernel_pad_cfg, tensor_size0, tensor_size1, odu_cfg, te_dim0, te_dim1) = (
             r.z_config,
@@ -2171,7 +2700,7 @@ mod tests {
         assert_eq!(te_dim0, 7 | (15 << 13));
         assert_eq!(te_dim1, 7);
 
-        let var = gen_conv_variant(&spec, &plan, &task);
+        let var = gen_conv_variant(&spec, &plan, &task, &spec.tiles()[0]);
         let vr = &var.registers;
         let (
             workload_size0,
@@ -2406,7 +2935,7 @@ mod tests {
                 deprecated_pad: 0x401,
                 next_variant_addr: None,
             };
-            gen_conv_invariant(&spec, &plan, &task).registers
+            gen_conv_invariant(&spec, &plan, &task, &spec.tiles()[0]).registers
         };
         let z = mk(8);
         let (kpc_z, zcfg_z) = (z.kernel_pad_cfg, z.z_config);
@@ -2554,7 +3083,7 @@ mod maxpool_tests {
                 deprecated_pad: 0x401,
                 next_variant_addr: None,
             };
-            gen_conv_invariant(s, &plan, &task)
+            gen_conv_invariant(s, &plan, &task, &s.tiles()[0])
         };
         // (packed-struct fields are read through the serialized bytes)
         let bytes = |s: &DpuConvSpec| {
@@ -2611,7 +3140,7 @@ mod maxpool_tests {
             deprecated_pad: 0x401,
             next_variant_addr: None,
         };
-        let var = gen_conv_variant(&pool, &plan, &task);
+        let var = gen_conv_variant(&pool, &plan, &task, &pool.tiles()[0]);
         let vb = unsafe { std::slice::from_raw_parts(&var as *const _ as *const u8, 224) };
         let w = |off: usize| u32::from_le_bytes(vb[off..off + 4].try_into().unwrap());
         assert_eq!(w(180), (2 * 2 * 16) as u32, "weight_size");

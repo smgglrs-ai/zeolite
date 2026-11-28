@@ -705,16 +705,33 @@ pub fn conv_envelope_failures(m: &InspModel, node: &InspNode) -> Vec<String> {
                     }
                     match crate::onnx::infer::conv_output_shape(&spec, &input_dims) {
                         Ok(shape) => {
-                            if shape[2] > crate::onnx::compile::MAX_OUT_TILE as i64
-                                || shape[3] > crate::onnx::compile::MAX_OUT_TILE as i64
-                            {
+                            let n_tiles = crate::workload_dpu_gen::DpuConvSpec {
+                                task: crate::workload_dpu_gen::DpuTaskType::Conv,
+                                c_in: spec.in_channels.max(1) as usize,
+                                c_out: spec.out_channels.max(1) as usize,
+                                kernel_h: spec.kernel[0] as usize,
+                                kernel_w: spec.kernel[1] as usize,
+                                stride_y: spec.strides[0] as usize,
+                                stride_x: spec.strides[1] as usize,
+                                pad_top: p[0][0] as usize,
+                                pad_bottom: p[0][1] as usize,
+                                pad_left: p[1][0] as usize,
+                                pad_right: p[1][1] as usize,
+                                in_h: input_dims[2] as usize,
+                                in_w: input_dims[3] as usize,
+                                post_op: crate::workload_dpu_gen::DpuPostOp::None,
+                            }
+                            .tiles()
+                            .len();
+                            if n_tiles > crate::onnx::compile::MAX_TILES_PER_LAYER {
                                 fail.push(format!(
-                                    "{node_name}: output tile {}x{} exceeds the \
-                                     single-workload limit {}x{} (no tiling yet)",
+                                    "{node_name}: output {}x{} needs {} \
+                                     workload-split tiles (limit {} per layer — the \
+                                     NPU40XX SplitLargeInvariants threshold)",
                                     shape[2],
                                     shape[3],
-                                    crate::onnx::compile::MAX_OUT_TILE,
-                                    crate::onnx::compile::MAX_OUT_TILE
+                                    n_tiles,
+                                    crate::onnx::compile::MAX_TILES_PER_LAYER
                                 ));
                             }
                         }
