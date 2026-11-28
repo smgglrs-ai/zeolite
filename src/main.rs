@@ -1688,19 +1688,15 @@ fn run_compiled_blob(
                 // --npu-head: the logits ARE the blob output (N f16,
                 // widened exactly). The host head runs as the timed A/B
                 // reference on the CPU-reference trunk.
+                let th = std::time::Instant::now();
                 let (npu_logits, npu_logits_f16): (Vec<f32>, Option<Vec<u16>>) = if npu_head_mode {
-                    (
-                        output_f16.iter().map(|&h| to_f32(h)).collect(),
-                        Some(output_f16.clone()),
-                    )
+                    let logits: Vec<f32> = output_f16.iter().map(|&h| to_f32(h)).collect();
+                    // The timed A/B: the host head on the CPU-reference
+                    // trunk (what the non-npu mode would pay).
+                    let _ab = model.head_logits(&expected_trunk);
+                    (logits, Some(output_f16.clone()))
                 } else {
                     (model.head_logits(&output_f16), None)
-                };
-                let th = std::time::Instant::now();
-                let _ab_host_logits = if npu_head_mode {
-                    Some(model.head_logits(&expected_trunk))
-                } else {
-                    None
                 };
                 let head_dt = th.elapsed();
                 head_ns_total += head_dt.as_nanos();

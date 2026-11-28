@@ -2992,6 +2992,68 @@ mod tests {
         assert_eq!((te_e0 >> 13) & 0x1FFF, 15);
     }
 
+    /// The REAL compiler's own output for the classifier-head MatMul
+    /// (stage12-matmul oracle: [1,256] f16 x const [256,10] + Add, the
+    /// MNIST head shape, driven through the vcl C ABI —
+    /// /tmp/opencode/zoracle_mm mode 1, blob zmm_head1.blob): the head
+    /// lowers to an ALL-DPU blob (no SHAVE sections) whose extra task
+    /// carries the 1x1-CONV register signature. The fixtures are the
+    /// decoded sections task.dpu.invariant.0.0 / task.dpu.variant.0.0
+    /// (the blob unrolls the task over 4 clusters; all four carry
+    /// identical descriptors).
+    #[test]
+    fn matmul_oracle_head_fixture() {
+        let inv_bytes = include_bytes!("dpu_matmul_oracle_invariant.bin");
+        let var_bytes = include_bytes!("dpu_matmul_oracle_variant.bin");
+        let inv: &VpuDPUInvariant = unsafe { &*(inv_bytes.as_ptr() as *const VpuDPUInvariant) };
+        let var: &VpuDPUVariant = unsafe { &*(var_bytes.as_ptr() as *const VpuDPUVariant) };
+        let r = inv.registers;
+        let (ts0, ts1, zcfg, ppe_fp_cfg, ppe_misc, te_dim0, odu_cfg) = (
+            r.tensor_size0,
+            r.tensor_size1,
+            r.z_config,
+            r.ppe_fp_cfg,
+            r.ppe_misc,
+            r.te_dim0,
+            r.odu_cfg,
+        );
+        // The activation view: a 1x1 spatial tensor with Z = 256 — the
+        // GEMV as a 1x1-conv over K "channels" (MatMulToNCE's trivial
+        // 1x1 convolution, convert_IE_to_VPU_NCE.cpp:458-479).
+        assert_eq!(ts0, 0x0000_4001, "x=1, y=1");
+        assert_eq!(ts1, 0x0000_0100, "z = 256 = K");
+        // Dense z-line path (no cm compression at C=256), 1x1 kernel,
+        // PPE FP pipeline identical to a conv (the Add folds into the
+        // KG bias word).
+        assert_eq!(zcfg, 0x8000_0000);
+        assert_eq!(ppe_fp_cfg, 1, "PPE FP16 convert (the conv PPE class)");
+        assert_eq!(ppe_misc, 0x80, "f16 clamp");
+        assert_eq!(te_dim0, 0x0001_e000, "out y=0, z = align16(10)-1");
+        let vr = var.registers;
+        let (offset_addr, ws0, ws1, wsize, wnum, var_cfg) = (
+            vr.offset_addr,
+            vr.workload_size0,
+            vr.workload_size1,
+            vr.weight_size,
+            vr.weight_num,
+            vr.var_cfg,
+        );
+        // CUBOID_16x16 MPE mode — the same nthw_ntk=3 / ODU NTHW_16 a
+        // conv carries (workload_split_utils.cpp:164 keeps the matmul's
+        // OWN mpeMode, and the real compiler picks CUBOID_16x16 for
+        // this shape).
+        assert_eq!(offset_addr & 0x3, 3, "IDU_NTHW_NTK_16_4");
+        assert_eq!((odu_cfg >> 25) & 0x3, 3, "ODU NTHW_16");
+        // The KG weight-table geometry: weight_size = K (1x1 kernel x
+        // 256 stored channels), weight_num = align16(N) = 16.
+        assert_eq!(ws0, 0x0000_4001, "1x1 workload");
+        assert_eq!(ws1 & 0x3FFF, 256);
+        assert_eq!(wsize, 256, "K");
+        assert_eq!(wnum, 16, "align16(N=10)");
+        // Single variant per invariant, no next_sram_job chaining.
+        assert_eq!(var_cfg & (1 << 15), 0, "no chained variant");
+    }
+
     /// The generated z-group blob: the input DMA pair is the 2-D
     /// scatter + per-line pad scatter (the golden dma[7]/[8] forms), and
     /// the KG data region is z-padded (stride 288 B for 8ch 3x3).

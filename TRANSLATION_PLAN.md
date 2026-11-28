@@ -725,3 +725,66 @@ tail, multi-input heads (GEMMs feeding convs), NCE MatMul (the
 SHAVE/DPU GEMM milestone), eltwise reorders, and every op class beyond
 the conv/pool/head families (SqueezeNet's Concat/AveragePool/
 Dropout).
+
+## Stage 12-matmul — NCE MATMUL: the classifier head on the NPU
+
+**LANDED (2026-11-28).** The recorded next stage after the host head:
+"the NCE MatMul becomes worthwhile when whole classifiers run
+on-device; it should be its own stage with the same compiler-as-oracle
+derivation."
+
+**(a) What the real compiler ACTUALLY does** (the oracle evidence —
+`/tmp/opencode/zoracle_mm` through the vcl C ABI, the zgroup-stage
+method; blobs for the bare head and the full conv-relu-pool- head
+topology): a [1,256]x[256,10]+Add head lowers to an **ALL-DPU blob —
+no SHAVE sections at all** (the prebuilt `matmul.4000xx.elf` act
+kernel is NOT used). The head task is a **1x1-CONV-class DPU task**:
+tensor 1x1 x Z=256 ("a trivial 1x1 convolution", MatMulToNCE,
+convert_IE_to_VPU_NCE.cpp:458-479), weight_size = K, weight_num =
+align16(N), **CUBOID_16x16 MPE mode** (the one op allowed its own
+mpeMode still picks the conv cuboid at this shape), the conv PPE FP
+pipeline with the Add folded into the KG weight-table bias word, one
+variant per invariant, unrolled over 4 clusters with identical
+descriptors. Full decode + fixtures in docs/dpu-field-derivation.md
+"The NCE MatMul" (`src/dpu_matmul_oracle_{invariant,variant}.bin`).
+
+**(b) The implementation** (`--npu-head`, the host head stays the
+default A/B): `lower_opt(ir, true)` appends ONE more DPU layer to the
+chain — a KY=H x KX=W kernel CONV over the trunk tail's [H][W][C]
+z-lines (C_in=C, C_out=N, output 1x1, the [K,N] MatMul weight read as
+[C,H,W,N] and transposed to OIYX, the Add in KG word 3). The same GEMV
+through the already-proven mechanics (dense z-line C_in
+multiple-of-16, pool->conv boundary, C_out<16 zero-pad, KG bias) — no
+new register classes, no new layouts. The blob's output becomes the
+[1,N] logits (20 B to DDR); the host keeps only the argmax. Rejections
+name the envelope: trunk-tail C must be a multiple of 16 (or 4), H/W
+≤ 15 (kernel extents).
+
+**(c) Gates** (on /dev/accel/accel0): `compile mnist_full_28x28.onnx
+--exec --npu-head` PASS — job status 0, 10/10 logits bit-exact vs the
+head-conv CPU reference, max |logit| delta 0.0035 vs the f32 GEMV (the
+single PPE f16 rounding), prediction MATCH; `--image 0-31` PASS —
+32/32 prediction agreement, 100% vs labels, 1 ulp over 320 logits;
+`--image 0-199` — 200/200 agreement, 99.5%. No-regression: all
+fourteen prior compile fixtures PASS (host-head acceptance unchanged),
+exec/exec-dpu/exec-dpu-gen/exec-dpu-zgroup/exec-shave/copy/copy2/copy3
+PASS, `zeolite blob` sha256 unchanged
+(795525b2f699354495325f8232216045608c064dcd60e1f0627be7401ec46c96);
+313 tests green (307 + 6 new: the oracle fixture pins, the head-layer
+lowering, the weight permutation, the reference equivalence, the blob
+append, the rejections); fmt clean.
+
+**(d) Timing** (debug build, 32 real images): NPU trunk+NPU head
+0.904 ms/image vs NPU trunk + host head 0.911 + 0.076 = 0.987
+ms/image — the on-device head costs nothing measurable on top of the
+trunk and removes the host GEMV plus the 512-B trunk DDR readback
+(only the 20-B logits return). At MNIST scale the answer to "is the
+on-device head even faster?" is: it is not about speed (the host GEMV
+was already ~76 µs) but about the DEPENDENCY — with --npu-head the
+whole classifier is one NPU job, no host compute in the loop.
+
+The envelope now: the full MNIST-12 model — trunk AND head — runs as
+ONE all-DPU NPU workload. Remaining outside: MatMul/Reshape/Add away
+from the tail, multi-input heads, batch > 1, the multi-line z-line
+form (C_in > 16 non-multiples), eltwise reorders, and the op classes
+beyond conv/pool/head.
