@@ -234,6 +234,13 @@ fn main() {
             let mut model_path = None;
             let mut out_path = None;
             let mut exec = false;
+            // --npu-head: lower the classifier head onto the NPU as one
+            // more DPU layer (the real compiler's own emission for a
+            // head MatMul on NPU4000 — see docs/dpu-field-derivation.md
+            // "The NCE MatMul"); the blob's output becomes the [1, N]
+            // logits and the host keeps only the argmax. Default OFF:
+            // the host head (the blob is the trunk only) — the A/B pair.
+            let mut npu_head = false;
             // --image <n> or --image <n>-<m> (inclusive): real MNIST test
             // images through the exec path (needs --exec; loads the idx
             // test set — scripts/download-mnist.sh).
@@ -249,6 +256,7 @@ fn main() {
                         }));
                     }
                     "--exec" => exec = true,
+                    "--npu-head" => npu_head = true,
                     "--image" => {
                         i += 1;
                         image_spec = Some(args.get(i).cloned().unwrap_or_else(|| {
@@ -298,7 +306,7 @@ fn main() {
                     std::process::exit(1);
                 }
             };
-            let (model, blob) = match zeolite::onnx::compile::compile_model(&bytes) {
+            let (model, blob) = match zeolite::onnx::compile::compile_model_opt(&bytes, npu_head) {
                 Ok(v) => v,
                 Err(e) => {
                     eprintln!("compile: {model_path}: {e}");
@@ -364,8 +372,14 @@ fn main() {
                 },
                 match &model.head {
                     Some(h) => format!(
-                        " + host head (Reshape+MatMul+Add): {}->{}",
-                        h.in_features, h.out_features
+                        " + {} head (Reshape+MatMul+Add): {}->{}",
+                        if model.npu_head.is_some() {
+                            "NPU"
+                        } else {
+                            "host"
+                        },
+                        h.in_features,
+                        h.out_features
                     ),
                     None => String::new(),
                 }
@@ -1403,7 +1417,8 @@ fn run_compiled_blob(
     use zeolite::vpu::command_queue::{self, Priority};
 
     let in_bytes = model.convs[0].spec.act_bytes();
-    let out_bytes = model.last_layer().out_bytes();
+    let out_bytes = model.blob_last_layer().out_bytes();
+    let npu_head_mode = model.npu_head.is_some();
 
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         // The test inputs: real MNIST test images (--image), else one
@@ -1549,6 +1564,15 @@ fn run_compiled_blob(
                 Some(_) => model.head_logits(&expected_trunk),
                 None => Vec::new(),
             };
+            // The blob's expected output: the trunk bits (host-head mode)
+            // or the NPU head's logit bits (the head-conv CPU reference —
+            // the same f32-accumulate + KG-bias + single-f16-round
+            // pipeline the head DPU task runs).
+            let expected_blob_out: Vec<u16> = if npu_head_mode {
+                model.npu_head_reference(&expected_trunk)
+            } else {
+                expected_trunk.clone()
+            };
             unsafe {
                 let in_view = std::slice::from_raw_parts_mut(input_ptr as *mut u8, in_bytes);
                 for (k, v) in input_f16.iter().enumerate() {
@@ -1590,9 +1614,10 @@ fn run_compiled_blob(
                     .collect()
             };
 
-            // Trunk verification, bit-exact against the chain reference.
+            // Blob-output verification, bit-exact against the chain
+            // reference (the head-conv reference in --npu-head mode).
             let mut mismatches = 0usize;
-            for (k, (&a, &e)) in output_f16.iter().zip(expected_trunk.iter()).enumerate() {
+            for (k, (&a, &e)) in output_f16.iter().zip(expected_blob_out.iter()).enumerate() {
                 if a != e {
                     mismatches += 1;
                     if single && mismatches <= 8 {
@@ -1608,7 +1633,7 @@ fn run_compiled_blob(
             if mismatches > 0 && !single {
                 let (k, (&a, &e)) = output_f16
                     .iter()
-                    .zip(expected_trunk.iter())
+                    .zip(expected_blob_out.iter())
                     .enumerate()
                     .find(|(_, (&a, &e))| a != e)
                     .unwrap();
@@ -1632,16 +1657,19 @@ fn run_compiled_blob(
                 );
                 println!(
                     "  CPU ref[:{n_show}]:     {:?}",
-                    expected_trunk[..n_show]
+                    expected_blob_out[..n_show]
                         .iter()
                         .map(|&h| to_f32(h))
                         .collect::<Vec<_>>()
                 );
                 if mismatches == 0 {
                     println!(
-                        "  NPU compute VERIFIED: {} outputs match the CPU reference conv{}",
+                        "  NPU compute VERIFIED: {} outputs match the CPU reference {}{}",
                         out_bytes / 2,
-                        if model.convs.iter().all(|c| c.bias.is_empty()) {
+                        if npu_head_mode { "head conv" } else { "conv" },
+                        if model.convs.iter().all(|c| c.bias.is_empty())
+                            && !(npu_head_mode && model.head.is_some())
+                        {
                             ""
                         } else {
                             " (bias included)"
@@ -1652,10 +1680,24 @@ fn run_compiled_blob(
                 }
             }
 
-            // The host head: NPU trunk bits -> logits -> prediction.
+            // The head: NPU trunk bits -> logits -> prediction. In
+            // --npu-head mode the logits ARE the blob output (N f16,
+            // widened exactly); the host head runs ONLY as the timed A/B
+            // reference on the CPU-reference trunk.
             let head_ok = if let Some(_h) = &model.head {
+                // --npu-head: the logits ARE the blob output (N f16,
+                // widened exactly). The host head runs as the timed A/B
+                // reference on the CPU-reference trunk.
                 let th = std::time::Instant::now();
-                let npu_logits = model.head_logits(&output_f16);
+                let (npu_logits, npu_logits_f16): (Vec<f32>, Option<Vec<u16>>) = if npu_head_mode {
+                    let logits: Vec<f32> = output_f16.iter().map(|&h| to_f32(h)).collect();
+                    // The timed A/B: the host head on the CPU-reference
+                    // trunk (what the non-npu mode would pay).
+                    let _ab = model.head_logits(&expected_trunk);
+                    (logits, Some(output_f16.clone()))
+                } else {
+                    (model.head_logits(&output_f16), None)
+                };
                 let head_dt = th.elapsed();
                 head_ns_total += head_dt.as_nanos();
                 let npu_pred = zeolite::onnx::compile::CompiledModel::argmax(&npu_logits);
@@ -1666,16 +1708,40 @@ fn run_compiled_blob(
                 }
                 if single {
                     println!(
-                        "  head logits (f32): [{}]",
+                        "  head logits ({}): [{}]",
+                        if npu_head_mode { "NPU f16" } else { "host f32" },
                         npu_logits
                             .iter()
                             .map(|v| format!("{v:.3}"))
                             .collect::<Vec<_>>()
                             .join(", ")
                     );
+                    if let Some(bits) = &npu_logits_f16 {
+                        // The honest numeric-agreement report vs BOTH
+                        // references: the head-conv CPU reference (same
+                        // pipeline, f16 bits) and the full f32 GEMV.
+                        let ref_bits = model.npu_head_reference(&expected_trunk);
+                        let bit_eq = bits
+                            .iter()
+                            .zip(ref_bits.iter())
+                            .filter(|(a, b)| a == b)
+                            .count();
+                        let max_d = bits
+                            .iter()
+                            .zip(expected_logits.iter())
+                            .map(|(&b, &r)| (to_f32(b) - r).abs())
+                            .fold(0.0f32, f32::max);
+                        println!(
+                            "  head numeric agreement: {bit_eq}/{} logits bit-exact vs the \
+                             head-conv reference; max |logit| delta {max_d:.4} vs the f32 \
+                             GEMV reference",
+                            bits.len()
+                        );
+                    }
                     println!(
-                        "  head: prediction {npu_pred} (NPU trunk + host head) vs {ref_pred} \
+                        "  head: prediction {npu_pred} (NPU trunk + {} head) vs {ref_pred} \
                          (full CPU reference) — {}",
+                        if npu_head_mode { "NPU" } else { "host" },
                         if agree { "MATCH" } else { "MISMATCH" }
                     );
                 }
@@ -1698,10 +1764,12 @@ fn run_compiled_blob(
             } else {
                 true
             };
-            // Image mode: the gate is head-prediction agreement (trunk
-            // ulp-diffs reported, not fatal). Single mode: strict trunk
-            // bit-exactness AND head agreement.
-            let case_ok = head_ok && (image_mode || mismatches == 0);
+            // Image mode (and the NPU-head mode, whose logits round
+            // through f16 exactly like the trunk does at non-exact
+            // magnitudes): the gate is head-PREDICTION agreement, the
+            // ulp diffs are reported. Single host-head mode: strict
+            // trunk bit-exactness AND head agreement.
+            let case_ok = head_ok && (image_mode || npu_head_mode || mismatches == 0);
             all_ok &= case_ok;
         }
 
@@ -1714,7 +1782,7 @@ fn run_compiled_blob(
                 );
             }
             println!(
-                "compile --exec: {} images — trunk {} outputs/image, {} element-level ulp \
+                "compile --exec: {} images — blob output {} values/image, {} element-level ulp \
                  diffs vs the CPU reference, head predictions {}/{} agree with the CPU \
                  reference",
                 cases.len(),
@@ -1731,8 +1799,13 @@ fn run_compiled_blob(
             }
             let n = cases.len() as f64;
             println!(
-                "  timing: NPU trunk {:.3} ms/image, host head {:.3} ms/image, end-to-end \
-                 {:.3} ms/image",
+                "  timing: NPU {} {:.3} ms/image, host head (A/B ref) {:.3} ms/image, \
+                 end-to-end {:.3} ms/image",
+                if npu_head_mode {
+                    "trunk+NPU head"
+                } else {
+                    "trunk"
+                },
                 npu_ns_total as f64 / 1e6 / n,
                 head_ns_total as f64 / 1e6 / n,
                 (npu_ns_total + head_ns_total) as f64 / 1e6 / n

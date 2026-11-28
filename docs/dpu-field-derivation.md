@@ -648,3 +648,90 @@ all posting the layer barrier.
 - 292 tests green (287 + 5 new: the slab-split table, the per-slab
   invariant/variant fields, the tall-model slab/barrier emission, the
   two full-size fixtures); fmt clean.
+
+## The NCE MatMul (stage12-matmul)
+
+**The question**: what does the REAL compiler do with a classifier-head
+MatMul (`Reshape([1,16,4,4] -> [1,256]) -> MatMul([256,10]) -> Add`) on
+NPU4000? `VPU::NCEMatMulOp` is the one op NOT forced to
+`CUBOID_16x16` (workload_split_utils.cpp:164,412 — it keeps its own
+mpeMode), it has its own DPU task lowering, and `isNCEMatMulSupported`
+(nce_matmul_utils.cpp:28-53) requires GNHWC 5D inputs and
+`groups >= clusters` — all of which made "routes elsewhere" (SHAVE act
+kernel — `sw_runtime_kernels/kernels/prebuild/act_shave_bin/
+matmul.4000xx.elf` exists — or a conv decomposition) a real
+possibility for a G=1, [1,256]x[256,10] GEMV.
+
+**The oracle** (the zgroup-stage method: the v1.39.1 driver compiler
+through the vcl C ABI, LNL device 0x643E, `/tmp/opencode/zoracle_mm`,
+blobs `zmm_head0/1/trunk.blob`): **the head MatMul lowers to an
+ALL-DPU blob — there are NO SHAVE sections at all.** Both the bare
+head ([1,256]x[256,10], with and without the Add) and the full
+conv-relu-pool-reshape-matmul-add topology emit `task.dpu.*` +
+`task.dma.*` sections only. The head task, decoded (the full-model
+blob's task [3], identical in all four per-cluster unrolls; the
+head-only blob pins the same bytes — fixtures
+`src/dpu_matmul_oracle_{invariant,variant}.bin`,
+`matmul_oracle_head_fixture` test):
+
+| field | the oracle's value | reading |
+|---|---|---|
+| `tensor_size0` | x=1, y=1 | a 1x1 SPATIAL tensor |
+| `tensor_size1` | z = 256 = K | the GEMV as a 1x1-conv over K "channels" — `MatMulToNCE`'s "trivial 1x1 convolution" (convert_IE_to_VPU_NCE.cpp:458-479, the 5D GHNWC/GNHWC transposes) |
+| `z_config` | 0x80000000 | dense z-lines, no cm compression (C=256) |
+| variant `workload_size0/1` | 1x1, z=256 | one workload, whole output |
+| variant `weight_size` | 256 = K | KG data extent = 1x1 kernel x IC_stored |
+| variant `weight_num` | 16 = align16(10) | the conv rule verbatim |
+| variant `offset_addr` nthw_ntk | 3 (`IDU_NTHW_NTK_16_4`) | **CUBOID_16x16** — even keeping its own mpeMode, the real compiler picks the conv cuboid at this shape |
+| invariant `odu_cfg` | 0x06020004 | dtype FP16, write_ac, MODE_DENSE, NTHW_16 — the golden CONV's own odu_cfg |
+| PPE block | fp_convert=1, f16 clamp, scale 1.0 | the conv PPE FP pipeline; the Add's bias rides the KG weight-table word 3 (the attributizePostOp fusion) |
+| `var_cfg` | invar_lptr_force, no chain | one variant per invariant |
+| clusters | 4 unrolls, per-cluster CMX invariants (0x4020/0x4040/0x4080/0x4100_66a0), identical descriptors | the small-G duplicate-over-clusters schedule (the `groups >= clusters` check governs the split-over-group strategy, not the fallback) |
+
+So: **"NCE MatMul" at head scale IS a 1x1 CONV task.** No new MPE mode,
+no new weight-table format (the KG table is the conv table: 16-B
+descriptors, scale word, bias word), no new tiling (a single 1x1
+workload).
+
+**Our framing** (the implementation, `--npu-head`): instead of the
+oracle's 1x1-kernel x Z=K view (which would exercise the
+multi-line-per-position z-line form — 16 consecutive 32-B lines per
+position — a layout this emitter has not validated), the head GEMV is
+emitted as a **KY=H x KX=W kernel CONV over the trunk tail's own
+[H][W][C] z-lines**: C_in = C (a multiple of 16 — the chaining
+contract), C_out = N, pads 0, strides 1, output 1x1. The identity:
+
+```
+conv out[n] = Σ_{i,ky,kx} W'[n][i][ky][kx] · act[ky][kx][i]
+            = Σ_k W[n][k] · x[k]        (x NCHW-flat, k = i·(H·W) + ky·W + kx)
+  with W'[n][i][ky][kx] := W[n][ i·(H·W) + ky·W + kx ]
+```
+
+i.e. the [K,N] MatMul initializer read as [C,H,W,N] and transposed to
+OIYX (`lower_npu_head_layer`) — the KG data extent is IDENTICAL to the
+oracle's (K weights per output: weight_size = 4·4·16 = 256 = K,
+weight_num = align16(10) = 16). Every mechanic is the
+already-hardware-proven set: the C_in = multiple-of-16 dense z-line
+path, the pool→conv ODU-region boundary (stage11-poolconv), C_out < 16
+zero-pad (weight_num 16, tail KGs zero), the KG bias word (the Add),
+and the e0 output-gather at align16(C_out)·2 (20 B to DDR). The
+Oracle's framing and ours differ only in which identical-valued view of
+the same 256-element reduction the descriptors describe.
+
+**Envelope**: the head lowers onto the NPU exactly when the trunk tail
+has C a multiple of 16 (or exactly 4) and H, W ≤ 15 (4-bit kernel
+extents); anything else is a named rejection pointing at the host head.
+
+**Gates** (all on /dev/accel/accel0): `compile mnist_full_28x28.onnx
+--exec --npu-head` — job status 0, 10/10 logits BIT-EXACT vs the
+head-conv CPU reference (pseudorandom input), max |logit| delta 0.0035
+vs the f32 GEMV reference (the single PPE f16 output rounding — one
+ulp at |logit| ≈ 10), prediction MATCH; `--image 0-31` — 32/32
+predictions agree with the CPU reference, 32/32 = 100% vs labels, 1
+element-level ulp diff over 320 logits; `--image 0-200` — 200/200
+agreement, 199/200 = 99.5%. Timing (debug build, 32 images): NPU
+trunk+NPU head 0.904 ms/image vs NPU trunk + host head 0.911 + 0.076 =
+0.987 ms/image — **the on-device head is free** (the head layer adds
+nothing measurable to the trunk's runtime and removes the host GEMV +
+the 512-B trunk readback; only the 20-B logits come back to DDR). The
+host head remains the default (A/B: `--npu-head` opts in).

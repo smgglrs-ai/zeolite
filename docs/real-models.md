@@ -262,7 +262,7 @@ reachable with (envelope + one small increment):
 | C_in 1..3 & 5..15 | — | unpadded real models | cm z-group derivation (§3; codegen agent) |
 | output tiling | — | 28x28/full-size inputs | DONE (stage11-tiling) — the 16x16 cap was phantom; single workloads to 512/dim, H-slabs beyond |
 | Reshape | 2 / 1 | classifier heads | LANDED for the head (host-side, stage11-head) — metadata-only elsewhere once MatMul exists |
-| MatMul (+Add) | 1 / 0 | MNIST head | LANDED as the HOST head (stage11-head); NCE/SHAVE MatMul remains a separate milestone |
+| MatMul (+Add) | 1 / 0 | MNIST head | LANDED both ways: the host head (stage11-head, default) AND the NPU head (stage12-matmul, `--npu-head` — the oracle shows the real compiler lowers it to a 1x1-conv-class DPU task, no SHAVE) |
 | Concat/AveragePool/Dropout | 0 / 9 | SqueezeNet | after the above |
 
 **Fallback if the Relu-PPE delta slips**: the committed
@@ -371,3 +371,25 @@ sums exceed f32 exactness, so the NPU's summation order and the
 reference's differ at rounding boundaries. Predictions unaffected; the
 image gate is prediction agreement with the ulp count reported. See
 TRANSLATION_PLAN.md stage11-head for the full record.
+
+## 10. The head on the NPU (stage12-matmul, 2026-11-28)
+
+§9's deferred question — what the real compiler does with the head
+MatMul — is answered and implemented. **The oracle** (the vcl
+compiler-as-oracle harness, `/tmp/opencode/zoracle_mm`): a
+[1,256]x[256,10]+Add head lowers to an ALL-DPU blob, NO SHAVE sections
+(the prebuilt matmul.4000xx.elf act kernel is not used) — the head
+task is a 1x1-CONV-class DPU task (tensor 1x1 x Z=256, weight_size=K,
+weight_num=align16(N), CUBOID_16x16 MPE mode, the Add in the KG bias
+word), unrolled over 4 clusters with identical descriptors. Full
+decode in docs/dpu-field-derivation.md "The NCE MatMul".
+
+**`--npu-head`** opts the head onto the NPU as one more DPU layer (a
+KY=H x KX=W kernel conv over the trunk tail's z-lines — the same GEMV
+through the proven conv mechanics; the host head stays the default).
+`compile mnist_full_28x28.onnx --exec --npu-head`: 10/10 logits
+bit-exact vs the head-conv reference (pseudorandom), prediction MATCH;
+`--image 0-31`: 32/32 agreement, 100% vs labels, 1 ulp over 320
+logits; `--image 0-199`: 200/200, 99.5%. Timing: NPU trunk+head 0.904
+vs trunk+host-head 0.987 ms/image — the on-device head is free and the
+whole classifier is ONE NPU job (only the 20-B logits return to DDR).
