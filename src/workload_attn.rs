@@ -583,7 +583,12 @@ pub fn build_attn_blob(spec: &AttnSpec) -> Vec<u8> {
         kg_data_off: 0x240,
         kg_table_addr: proj_cmxB[g].1,
     };
-    let mm_h = DpuMatMulSpec { m: 1, k: h, n: h };
+    let mm_h = DpuMatMulSpec {
+        m: 1,
+        k: h,
+        n: h,
+        stream: None,
+    };
     let cs_h = mm_h.partial_spec(h);
     let args = (
         variant_base,
@@ -643,7 +648,12 @@ pub fn build_attn_blob(spec: &AttnSpec) -> Vec<u8> {
 
     // the QK^T tasks (live weights: the K window)
     for head in 0..heads {
-        let mm = DpuMatMulSpec { m: 1, k: hd, n: s };
+        let mm = DpuMatMulSpec {
+            m: 1,
+            k: hd,
+            n: s,
+            stream: None,
+        };
         let cs = mm.partial_spec(hd);
         let kv_k_head = kv_region + (head * s * hd * 2) as u64;
         let plan = DpuCmxPlan {
@@ -709,7 +719,12 @@ pub fn build_attn_blob(spec: &AttnSpec) -> Vec<u8> {
 
     // the PV tasks (live weights: the V^T window)
     for head in 0..heads {
-        let mm = DpuMatMulSpec { m: 1, k: s, n: hd };
+        let mm = DpuMatMulSpec {
+            m: 1,
+            k: s,
+            n: hd,
+            stream: None,
+        };
         let cs = mm.partial_spec(s);
         let kv_vt_head = kv_region + ((heads + head) * s * hd * 2) as u64;
         let plan = DpuCmxPlan {

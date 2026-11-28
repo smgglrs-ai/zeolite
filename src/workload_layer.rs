@@ -1255,9 +1255,19 @@ pub fn build_layer_blob(spec: &QwenLayerSpec, m: usize) -> Vec<u8> {
         kg_data_off: 0x240,
         kg_table_addr: proj_cmxB[g].1,
     };
-    let mm_h = DpuMatMulSpec { m, k: h, n: h };
+    let mm_h = DpuMatMulSpec {
+        m,
+        k: h,
+        n: h,
+        stream: None,
+    };
     let cs_h = mm_h.partial_spec(h);
-    let mm_kv = DpuMatMulSpec { m, k: h, n: kv };
+    let mm_kv = DpuMatMulSpec {
+        m,
+        k: h,
+        n: kv,
+        stream: None,
+    };
     let cs_kv = mm_kv.partial_spec(h);
     em.push_conv(
         &cs_h,
@@ -1297,7 +1307,13 @@ pub fn build_layer_blob(spec: &QwenLayerSpec, m: usize) -> Vec<u8> {
         }
         | (1 << b_in);
     for head in 0..qh {
-        let mm = DpuMatMulSpec { m, k: hd, n: s };
+        let g = spec.group_of(head);
+        let mm = DpuMatMulSpec {
+            m: 1,
+            k: hd,
+            n: s,
+            stream: None,
+        };
         let cs = mm.partial_spec(hd);
         let plan = DpuCmxPlan {
             invariant_addr: invariant_base,
@@ -1350,7 +1366,12 @@ pub fn build_layer_blob(spec: &QwenLayerSpec, m: usize) -> Vec<u8> {
     // zero pad lanes) are exactly that layout.
     for head in 0..qh {
         let g = spec.group_of(head);
-        let mm = DpuMatMulSpec { m, k: s, n: hd };
+        let mm = DpuMatMulSpec {
+            m: 1,
+            k: s,
+            n: hd,
+            stream: None,
+        };
         let cs = mm.partial_spec(s);
         let (act, act_bytes) = (probs_base + (head * m * 2 * s * 2) as u64, m * 2 * s * 2);
         let kv_vt_head = kv_region + ((kvh + g) * s * hd * 2) as u64;
@@ -1430,7 +1451,12 @@ pub fn build_layer_blob(spec: &QwenLayerSpec, m: usize) -> Vec<u8> {
 
     // the up projection
     {
-        let mm = DpuMatMulSpec { m, k: h, n: inter };
+        let mm = DpuMatMulSpec {
+            m: 1,
+            k: h,
+            n: inter,
+            stream: None,
+        };
         let cs = mm.partial_spec(h);
         let plan = DpuCmxPlan {
             invariant_addr: invariant_base,
@@ -1457,7 +1483,12 @@ pub fn build_layer_blob(spec: &QwenLayerSpec, m: usize) -> Vec<u8> {
 
     // the down projection
     {
-        let mm = DpuMatMulSpec { m, k: inter, n: h };
+        let mm = DpuMatMulSpec {
+            m: 1,
+            k: inter,
+            n: h,
+            stream: None,
+        };
         let cs = mm.partial_spec(inter);
         let plan = DpuCmxPlan {
             invariant_addr: invariant_base,

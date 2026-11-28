@@ -106,13 +106,14 @@ FFN (2 GEMMs, 448-wide) and both norms for ~+0.2 ms.
 
 ## 5. What the full-width layer needs
 
-1. **Rung 1b — weight streaming** (the recorded blocker): the real
-   layer's 7 GEMMs need 23.4 MB int4 / ~94 MB f16 of weights vs the
-   1.37 MiB workspace. The oracle's own mechanism is spec'd
-   (zmm_k1536_n8960.blob's 17-barrier schedule: per-chunk KG
-   double-buffered slots + barrier REUSE via
-   VpuTaskBarrierMap::next_same_id). The gate's 478 KB of leftover
-   CMX is the natural first streaming buffer.
+1. **Rung 1b — weight streaming — LANDED (2026-11-28)**: the FFN at
+   REAL width (up 1536->8960 -> Swish -> down 8960->1536) is bit-exact
+   in one ~11.7-ms NPU job (docs/dpu-field-derivation.md "The streamed
+   z MatMul (rung 1b)"): double-buffered KG slots, te-pane output
+   slicing, the 96-id barrier budget + next_same_id reuse. What
+   remains for the full layer: grafting the streaming machinery into
+   THIS builder (the projections: Wq/Wo at chunk ~160, Wk/Wv resident)
+   and a third reuse round (~160 virtual barriers).
 2. **The expf disassemblies** (MoviTools): softmax's 10976-B and
    swish's 2032-B texts, to close the fractional-argument 1-ulp
    classes and drop the integer-score/one-hot data contracts.

@@ -855,6 +855,47 @@ from the tail, multi-input heads, batch > 1, the multi-line z-line
 form (C_in > 16 non-multiples), eltwise reorders, and the op classes
 beyond conv/pool/head.
 
+## Stage 13-zk-stream — WEIGHT STREAMING (LLM ladder rung 1b)
+
+**LANDED (2026-11-28).** The recorded rung-1 blocker — GEMMs whose
+N*K*2 resident bytes exceed the ~1.36-MiB CMX workspace (the Qwen FFN
+pair needs 27.5 MB per GEMM, 20x over) — dissolved by implementing the
+oracle's own streaming schedule: `DpuMatMulSpec::stream = Some(chunk_n)`
+streams the N axis in chunks through ONE SHARED double-buffered KG
+data+table slot pair, the re-fill DMAs barrier-gated exactly like
+zmm_k1536_n8960.blob's 17-barrier schedule, the compute variants
+chained per chunk in one next_sram_job work item. Emitted by
+`build_ffn_blob` (the chain builder). Full decode + the three hardware
+discoveries in docs/dpu-field-derivation.md "The streamed z MatMul
+(rung 1b)":
+
+- THE DPU PROFILING-OVERFLOW FLOOR: 32 B per workload at CMX 0x40218000
+  past the 1024-B buffer (VPUIP/utils.hpp:44-45) — the bump cursor now
+  floors above it.
+- THE 96-ID BARRIER BUDGET (barriersPerTile 16 x 6 tiles): the 128-bit
+  masks are implemented (VpuTaskBarrierDependency/DmaBarrierCfg hi
+  words) and BARRIER REUSE via VpuTaskBarrierMap::next_same_id is
+  decoded from the real compiler's own 404-virtual-barrier blob and
+  emitted (reals 0..3 dedicated: tick, b1, b_final, b_eout — e0's
+  bootstrap-registered wait and the completion check must land on
+  their own configs; the reuse pool is reals 4..95, chains step 92).
+- The DMA engine does not block its list at a barrier-waiting
+  descriptor — the chunk's DATA fill is a producer of the ready
+  barrier.
+
+Gates (all bit-exact on /dev/accel/accel0): (a) the streamed
+[1,1536]x[1536,8960] up-projection (56 chunks, 2 te panes, 8960/8960,
+~9.2 ms); (b) the streamed [1,8960]x[8960,1536] down-projection
+(K-split 2x4480 + 48 chunks, 1536/1536, ~10.3 ms); (c) THE RUNG GATE —
+the full-width FFN block MatMul(1536->8960) -> Swish -> MatMul
+(8960->1536) with the Swish consuming the streamed intermediate, 111
+barriers on the 96-id budget, 1536/1536 BIT-EXACT in one ~11.7-ms NPU
+job. No-regression: the full exec* battery + layer --steps 8 + all
+compile fixtures PASS, `zeolite blob` sha256 unchanged, 360 tests
+green, fmt clean. The full-width LAYER integration (workload_layer.rs
+grafting, ~160 virtual barriers needing a third reuse round) is the
+recorded follow-up.
+
 ## Stage 13-zk — the z=K multi-line MatMul (LLM ladder rung 1)
 
 **LANDED (2026-11-28).** The load-bearing increment between the conv

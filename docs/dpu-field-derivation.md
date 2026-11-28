@@ -856,3 +856,139 @@ spec'd by that blob.
 - The K-split machinery is the template for any op whose internal
   extent exceeds 8192: partial tasks + a combining eltwise, chained in
   one work item.
+
+## The streamed z MatMul — RUNG 1b (weight streaming, 2026-11-28)
+
+**LANDED.** The rung-1 blocker — GEMMs whose N*K*2 resident bytes exceed
+the ~1.36-MiB CMX workspace — dissolved by implementing the oracle's own
+streaming schedule: `DpuMatMulSpec::stream = Some(chunk_n)` streams the
+N axis in chunks through double-buffered KG data+table slot pairs, the
+re-fill DMAs barrier-gated, the compute variants chained per chunk.
+`build_ffn_blob` carries it (the chain builder; `build_dpu_mm_blob`
+asserts it away). Gates (a)/(b)/(c) — the full-width FFN — all
+bit-exact on /dev/accel/accel0.
+
+### The oracle's schedule, decoded (zmm_k1536_n8960.blob)
+
+The [1,1536]x[1536,8960] GEMM (27.5 MB of weights, 20x the workspace):
+
+- **N chunking, not K**: 14 rounds of 640 outputs, each round split over
+  the 4 clusters (160 outputs per cluster per round — weight_num = 0xa0,
+  te z-slices of a 640-wide chunk buffer). Every task carries the FULL
+  K = 1536 reduction (weight_size = 0x600); the KG data per cluster per
+  chunk = 160 x 1536 x 2 = 480 KB.
+- **Double-buffered slots**: KG data at CMX+0x20000 / +0x98000 (0x78000
+  = 480 KB apart), KG tables at +0x110000 / +0x118000, ODU outputs at
+  +0x18c00 / +0x19100 — chunk i+1's re-fill overlaps chunk i's compute.
+- **The re-fill gating**: chunk f>=2's data re-fill WAITS the barrier
+  posted by variant f-2 (the slot's previous reader); chunk f's table
+  fill POSTS the barrier variant f waits; the output DMA e[f] waits
+  chunk f's done barrier and PRODUCES chunk f+2's ready barrier (the
+  ODU-slot reuse gate).
+- **The fused barrier chain**: 17 virtual barriers, real ids 16..0
+  DESCENDING — tick = 16, chunk-0-ready = 15, then "chunk f done" and
+  "chunk f+1 ready" share ONE real id (variant f's post + chunk f+1's
+  table fill both produce it — the producer counts merge), terminal =
+  0. ~1 id per chunk + 3. All next_same_id = 0xFFFFFFFF — NO reuse at
+  14 chunks.
+- **Two DDR DMA engines** (lists 0.0 and 1.0) each serve 2 clusters;
+  within a list, in-order execution means only one descriptor per cycle
+  carries the explicit wait/post.
+
+### Our implementation shape (single cluster)
+
+- ONE SHARED double-buffered KG data+table slot pair per BLOB (sized to
+  the chain max; layer j>0's chunk-0 data fill waits b_out(j-1) — the
+  slots are free then). The oracle's per-cluster 2-MB CMX is not
+  available to a single-cluster blob; our slot budget is the workspace
+  minus the regions (the up-projection's chunk 160 x 1536 x 2 = 480 KB
+  is the oracle's own number).
+- ODU output by TE SLICE instead of the oracle's double-buffered ODU
+  slots: each chunk's te_beg/te_end z address its within-pane slice of
+  the output region (the oracle's own per-cluster N-slice mechanism),
+  the region split into <=8192-wide PANES because the te z fields are
+  13-bit (N=8960 = 2 panes x 4480 — exactly the oracle's chunk-buffer
+  width). The intermediate never leaves CMX: the swish reads the
+  streamed up-projection output directly.
+- K-split + streaming compose: each partial te-slices its OWN out
+  region, the eltwise combines them (the flat chunk chain runs across
+  the partial boundary in one next_sram_job work item).
+
+### Three hardware discoveries (all probed, all confirmed by the
+compiler's own constants)
+
+1. **THE DPU PROFILING-OVERFLOW FLOOR.** The profiling buffer is 1024 B
+   at CMX 0x40218000 with 32 B written PER WORKLOAD
+   (VPUIP/utils.hpp:44-45: HW_DPU_PROFILING_BUFFER_SIZE /
+   HW_DPU_PROFILING_SIZE_BYTES_40XX — the constant the
+   SplitLargeInvariants threshold derives from), and the writes
+   CONTINUE PAST the buffer's 32 entries: a 50-workload chain corrupts
+   the bump region from 0x18000 + 32*w. Symptom: a 50-chunk standalone
+   stream's act region at 0x18600 was clobbered by workload 49's entry
+   (chunks 49+ computed on the corrupted activation — deterministic,
+   ~7 wrong chunks at 56; the same chain after a leading layer PASSED
+   because its streamed act was layer 0's ODU region, not the 0x18600
+   input). Fix: the bump cursor floors at
+   max(0x18600, 0x18000 + align64(32 * workloads)).
+2. **THE 96-ID BARRIER BUDGET.** 96 barriers bit-exact, 97 aborts the
+   job (status 12) — exactly the compiler's model (barriersPerTile 16
+   x 6 tiles, VPU::getPlatformCapabilities NPU4000 /
+   VPUIP::getNumAvailableBarriers, utils.cpp:105-113). The 128-bit
+   masks (VpuTaskBarrierDependency wait/post hi words, DmaBarrierCfg
+   prod/cons upper words — vpu_nnrt_common.h:154-161,
+   vpu_dma_hw_40xx.h:214-223) span the id space but the barrier RAM is
+   96 deep. The streamed emission computes 128-bit masks.
+3. **BARRIER REUSE via VpuTaskBarrierMap::next_same_id** — required
+   beyond 96 virtual barriers, decoded from the REAL compiler's own
+   >96-barrier blob (the compiler-as-oracle harness: 200 conv+swish
+   stages = 404 virtual barriers on a 64-entry bootstrap,
+   /tmp/opencode/zoracle_barr.cpp):
+   - real(v) = v mod budget (the first `budget` virtuals carry
+     distinct reals; the compiler permutes, we use identity);
+   - next_same_id[v] = the next virtual on the same real in FIRING
+     order (the compiler's chains step by the budget; ours by 92);
+   - the bootstrap list = the FIRST `budget` virtual ids
+     (add_bootstrap_barriers.cpp: one entry per physical id,
+     initialized from its first config);
+   - final_barrier = the VIRTUAL id (the oracle's is 403, its last).
+   Our scheme keeps reals 0..3 DEDICATED (tick, b1, b_final, b_eout):
+   e0's bootstrap-registered wait targets b_eout and the completion
+   check targets b_final — both must land on their own config (a
+   shared real deadlocks the job: the bootstrap wait consumes the
+   wrong config's consumer slot and the chain never completes —
+   probed as a 63-s hang). The reuse pool is reals 4..95.
+- **The DMA engine does not block the list at a barrier-waiting
+   descriptor** (probed: with only the table fill posting the chunk's
+   ready barrier, chunk 49+ of a 50-chunk stream computed on an
+   unfilled slot) — the chunk's DATA fill is also a producer of the
+   ready barrier, making the weight arrival explicit.
+
+### Gates (all on /dev/accel/accel0, bit-exact vs the CPU reference)
+
+| gate | shape | result |
+|---|---|---|
+| (a) up-projection | [1,1536]x[1536,8960] @160 — 56 chunks, 2 te panes, 60 barriers | **8960/8960 BIT-EXACT**, ~9.2 ms NPU job |
+| (b) down-projection | [1,8960]x[8960,1536] @64 — K-split 2x4480 + 48 streamed chunks, 53 barriers | **1536/1536 BIT-EXACT**, ~10.3 ms |
+| (c) THE RUNG GATE: full-width FFN | up(1536->8960) -> Swish(8960) -> down(8960->1536), 111 barriers on the 96-id budget (15 reuses) | **1536/1536 BIT-EXACT**, ~11.7 ms one job |
+| reuse ladder | 93/96/97/98/101/106-barrier chains, multi-layer + acts | all BIT-EXACT |
+
+### The CMX budget at full width (gate c)
+
+| region | bytes |
+|---|---|
+| KG data slot pair (shared, max chunk data = 64x4480x2) | 1,146,880 |
+| KG table slot pair | 5,120 |
+| act (the 1536 input) + up staging (8960) + swished (8960) | 38,912 |
+| down partial out regions x2 + eltwise out | 9,216 |
+| ODU slots, profiling floor headroom | ~1,000 |
+| invariant list (105 x 352) + variant list (105 slots) | ~63,800 |
+| **total** | **~1.26 MB of the 1.376-MiB free workspace (92%)** |
+
+The full-width LAYER (the stretch) additionally needs the attention
+block's regions (QKV windows, scores, live-weight tabs) and ~50 more
+barriers — the virtual count (~160) exceeds the 128-bit mask space, so
+the layer integration must extend the reuse mapping beyond two rounds
+(real(v) = 4 + ((v-96) mod 92), chains stepping by 92) and graft the
+streaming machinery into workload_layer.rs's own builder. The FFN at
+full width (the rung gate) is landed; the layer integration is the
+recorded follow-up.

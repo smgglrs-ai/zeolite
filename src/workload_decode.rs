@@ -254,7 +254,12 @@ pub fn build_decode_blob(spec: &DecodeWindowSpec) -> Vec<u8> {
 
     let hidden = spec.hidden;
     let n = spec.proj_n();
-    let mm = DpuMatMulSpec { m: 1, k: hidden, n };
+    let mm = DpuMatMulSpec {
+        m: 1,
+        k: hidden,
+        n,
+        stream: None,
+    };
     let conv_spec = mm.partial_spec(hidden);
     let tile = &conv_spec.tiles()[0];
 
@@ -1704,6 +1709,7 @@ mod tests {
             m: 1,
             k: spec.hidden,
             n: spec.proj_n(),
+            stream: None,
         };
         let k_ref = crate::workload_dpu_mm::matmul_reference(&[mm], &token);
         assert_eq!(&new_kv[..spec.proj_n()], &k_ref[..]);

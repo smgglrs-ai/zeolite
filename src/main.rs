@@ -526,6 +526,9 @@ fn main() {
                 input_name: "input",
                 output_name: "output",
                 random_post_act_weights: std::env::var("ZEOLITE_FFN_RANDOM").is_ok(),
+                // RUNG 1b gate (c): the sparse integer class for
+                // act-feeding GEMMs at LLM widths (the swish input band).
+                sparse_feeds_act: std::env::var("ZEOLITE_FFN_SPARSE").is_ok(),
             };
             let blob = zeolite::workload_shave_act::build_ffn_blob(&layers, &cfg);
             let ctx = open_vpu_context("exec-shave-act");
@@ -1620,12 +1623,14 @@ fn parse_mm_spec(s: &str) -> Option<zeolite::workload_dpu_mm::DpuMatMulSpec> {
             m: 1,
             k: parts[0].parse().ok()?,
             n: parts[1].parse().ok()?,
+            stream: None,
         },
         // "MxKxN": the M>1 query-row GEMM (rung 4's M-GEMM class)
         3 => zeolite::workload_dpu_mm::DpuMatMulSpec {
             m: parts[0].parse().ok()?,
             k: parts[1].parse().ok()?,
             n: parts[2].parse().ok()?,
+            stream: None,
         },
         _ => return None,
     })
@@ -1636,6 +1641,11 @@ fn parse_mm_spec(s: &str) -> Option<zeolite::workload_dpu_mm::DpuMatMulSpec> {
 fn ffn_layers_from_env() -> (Vec<zeolite::workload_shave_act::FfnLayer>, String) {
     use zeolite::workload_shave_act::FfnLayer;
     let spec = std::env::var("ZEOLITE_FFN_SPEC").unwrap_or_else(|_| "1536x208,swish,208x64".into());
+    // ZEOLITE_FFN_STREAM=<chunk>: the default rung-1b stream chunk for
+    // MatMul entries without an explicit "@chunk" suffix.
+    let default_stream = std::env::var("ZEOLITE_FFN_STREAM")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok());
     enum Entry {
         Mm(zeolite::workload_dpu_mm::DpuMatMulSpec),
         Swish,
@@ -1647,18 +1657,22 @@ fn ffn_layers_from_env() -> (Vec<zeolite::workload_shave_act::FfnLayer>, String)
         let e = entry.trim().to_ascii_lowercase();
         // "swish@N"/"rms@N": an explicit width (for LEADING act layers;
         // elsewhere the width comes from the previous layer).
+        // "KxN@S"/"MxKxN@S": the rung-1b STREAM chunk (weight streaming
+        // through double-buffered KG slots — DpuMatMulSpec::stream).
         let (kind, at) = match e.split_once('@') {
-            Some((k, n)) => (k, Some(n.parse::<usize>().expect("@N"))),
+            Some((k, n)) => (k, Some(n.to_string())),
             None => (e.as_str(), None),
         };
         if kind == "swish" {
             entries.push((Entry::Swish, at));
         } else if kind == "rms" {
             entries.push((Entry::Rms, at));
-        } else if kind == "exp" {
-            entries.push((Entry::Exp, at));
-        } else if let Some(mm) = parse_mm_spec(kind) {
-            entries.push((Entry::Mm(mm), at));
+        } else if let Some(mut mm) = parse_mm_spec(kind) {
+            mm.stream = match at.as_deref().map(str::parse) {
+                Some(Ok(s)) => Some(s),
+                _ => default_stream,
+            };
+            entries.push((Entry::Mm(mm), None));
         } else {
             panic!("ZEOLITE_FFN_SPEC entry '{entry}' not KxN/swish/rms");
         }
@@ -1672,12 +1686,14 @@ fn ffn_layers_from_env() -> (Vec<zeolite::workload_shave_act::FfnLayer>, String)
             Entry::Mm(mm) => FfnLayer::MatMul(mm),
             Entry::Swish => FfnLayer::Swish {
                 n: at
+                    .map(|s| s.parse().expect("swish@N"))
                     .or(width)
                     .expect("a leading swish needs an explicit width (use swish@N)"),
                 beta: 1.0,
             },
             Entry::Rms => FfnLayer::RmsNorm {
                 n: at
+                    .map(|s| s.parse().expect("rms@N"))
                     .or(width)
                     .expect("a leading rms needs an explicit width (use rms@N)"),
                 // ZEOLITE_FFN_EPS: the epsilon override (the layer's
@@ -1689,6 +1705,7 @@ fn ffn_layers_from_env() -> (Vec<zeolite::workload_shave_act::FfnLayer>, String)
             },
             Entry::Exp => FfnLayer::Exp {
                 n: at
+                    .map(|s| s.parse().expect("exp@N"))
                     .or(width)
                     .expect("a leading exp needs an explicit width (use exp@N)"),
             },
@@ -1866,7 +1883,7 @@ fn run_ffn_blob(
         let dt = t0.elapsed();
         let status = job.get_status();
         if !job.is_success() {
-            println!("exec-shave-act: job FAILED, status {status}");
+            println!("exec-shave-act: job FAILED, status {status} after {dt:?}");
             return false;
         }
         println!("exec-shave-act: job done (status 0), {dt:?} end-to-end");
