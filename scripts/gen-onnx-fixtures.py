@@ -436,6 +436,62 @@ def conv_relu_pool() -> bytes:
     return model(g)
 
 
+def conv_relu_pool_conv() -> bytes:
+    """The stage11-poolconv gate model: Conv -> Relu -> MaxPool -> Conv —
+    THE pool->conv composition (the 2026-11-28 blocker, resolved the same
+    day; docs/dpu-field-derivation.md "The MAXPOOL -> CONV boundary
+    (RESOLVED)"). [1,16,8,8] f16 -> Conv(16->16, 3x3, s1, p1, bias) ->
+    Relu -> MaxPool 2x2 s2 -> Conv(16->16, 1x1, bias) -> [1,16,4,4].
+    The consuming conv reads the pool's ODU z-line output directly as
+    its dense activation (C_in 16, the chaining contract). Same
+    exact-integer weights/bias contract as conv_chain."""
+    rng_state = 0x5EED33
+
+    def rng() -> int:
+        nonlocal rng_state
+        rng_state = (rng_state * 1664525 + 1013904223) & 0xFFFFFFFF
+        return rng_state
+
+    def weights_tensor(name: str, o: int, i: int, kh: int, kw: int) -> bytes:
+        data = bytearray()
+        for _ in range(o * i * kh * kw):  # OIYX
+            data += struct.pack("<e", float(rng() % 3 - 1))
+        return tensor_raw(name, FLOAT16, [o, i, kh, kw], bytes(data))
+
+    def bias_tensor(name: str, n: int) -> bytes:
+        data = b"".join(struct.pack("<e", float(rng() % 3 - 1)) for _ in range(n))
+        return tensor_raw(name, FLOAT16, [n], bytes(data))
+
+    pool_attrs = (
+        attr_ints("kernel_shape", [2, 2]),
+        attr_ints("strides", [2, 2]),
+        attr_ints("pads", [0, 0, 0, 0]),
+        attr_int("ceil_mode", 0),
+    )
+    nodes = [
+        node("Conv_0", "Conv", ["input", "conv0.weight", "conv0.bias"], ["mid0_c"],
+             conv_attrs([1, 1, 1, 1], [1, 1])),
+        node("Conv_0_relu", "Relu", ["mid0_c"], ["mid0"]),
+        node("Pool_0", "MaxPool", ["mid0"], ["mid0_p"], pool_attrs),
+        node("Conv_1", "Conv", ["mid0_p", "conv1.weight", "conv1.bias"], ["output"],
+             conv_attrs([0, 0, 0, 0], [1, 1])),
+    ]
+    inits = [
+        weights_tensor("conv0.weight", 16, 16, 3, 3),
+        bias_tensor("conv0.bias", 16),
+        weights_tensor("conv1.weight", 16, 16, 1, 1),
+        bias_tensor("conv1.bias", 16),
+    ]
+    g = graph(
+        "conv-relu-pool-conv",
+        nodes,
+        [value_info("input", FLOAT16, [1, 16, 8, 8])],
+        [value_info("output", FLOAT16, [1, 16, 4, 4])],
+        inits,
+    )
+    return model(g)
+
+
 def main() -> None:
     os.makedirs(OUT_DIR, exist_ok=True)
     for name, data in [
@@ -445,6 +501,7 @@ def main() -> None:
         ("conv_chain.onnx", conv_chain()),
         ("conv_chain_relu.onnx", conv_chain_relu()),
         ("conv_relu_pool.onnx", conv_relu_pool()),
+        ("conv_relu_pool_conv.onnx", conv_relu_pool_conv()),
         ("corrupt.onnx", corrupt()),
         ("matmul.onnx", matmul()),
     ]:

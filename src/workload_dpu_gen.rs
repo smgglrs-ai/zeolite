@@ -1144,7 +1144,37 @@ pub fn build_dpu_blob_gen_data(
                     1 << b_conv(j - 1)
                 },
                 post_mask_lo: 1 << b_conv(j),
-                deprecated_pad: 0x401, // pinned legacy tail (see the derivation doc)
+                // The invariant tail's group/mask bytes (the "deprecated_pad"
+                // word): the real compiler writes the task's own 8-bit
+                // reduced wait mask — group = the 1-based byte index of the
+                // lowest nonzero byte of the 64-bit wait mask, mask = that
+                // byte (reduceWaitMaskTo8bit, ELF/utils/utils.cpp:188-204,
+                // written by lowerToRegBarrierCfgOpWithDPUInvariantParent,
+                // lower_to_registers.hpp:751-756). Pinned against the oracle
+                // conv-relu-pool-conv blob: eltwise real-wait 7 -> 0x8001,
+                // conv0 real-wait 4 -> 0x1001, pool real-wait 3 -> 0x801,
+                // conv1 real-wait 2 -> 0x401 — and the golden's own
+                // eltwise/conv pair carries 0x201/0x401 for its b1/b2
+                // waits, which is why the cloned 0x401 happened to match the
+                // golden pair; our single-conv blobs' conv waits b1, so they
+                // carry 0x201 under this rule.
+                deprecated_pad: {
+                    let m = if j == 0 {
+                        1u64 << b_inputs
+                    } else {
+                        1u64 << b_conv(j - 1)
+                    };
+                    let mut group = 0u64;
+                    let mut mask = 0u64;
+                    for (g, byte) in m.to_le_bytes().iter().enumerate() {
+                        if *byte != 0 {
+                            group = (g + 1) as u64;
+                            mask = *byte as u64;
+                            break;
+                        }
+                    }
+                    (mask << 8) | group
+                },
                 next_variant_addr: None,
             };
             let inv = gen_conv_invariant(&specs[j], &plans[j], &task);

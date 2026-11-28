@@ -58,12 +58,12 @@
 //!      compiled as a native NCETaskType::MAXPOOL DPU task — unpadded
 //!      windows only (the IDU zero-pad wins the max against negative
 //!      data), FLOOR rounding, any geometry within the conv register
-//!      envelope. MaxPools are supported at the chain TAIL only: a
-//!      Conv consuming a pool's ODU output is rejected (a
-//!      hardware-probed engine behavior — the pool's consumer at the
-//!      completion barrier sees stale bytes; see the derivation doc's
-//!      "The MAXPOOL -> CONV boundary"); consecutive pools are rejected
-//!      as a non-required extension.
+//!      envelope. A pool anywhere in the chain is supported: a following
+//!      Conv consumes the pool's ODU z-line output directly (bit-exact
+//!      on hardware, re-probed 2026-11-28 — see the derivation doc's
+//!      "The MAXPOOL -> CONV boundary (RESOLVED)"). Consecutive pools
+//!      (pool -> pool) are rejected as a non-required extension (the
+//!      ONNX front-end ties every pool to its producing conv).
 //!
 //! The graph input is declared in conv0's NATIVE packed-NHWC layout via
 //! METADATA STRIDES (derivation doc section (e) item 2 + "The
@@ -306,27 +306,20 @@ pub fn lower(ir: &ModelIr) -> Result<CompiledModel, CompileError> {
     let mut convs = Vec::with_capacity(ir.convs.len());
     for (j, conv) in ir.convs.iter().enumerate() {
         let name = node_name(conv);
-        // THE POOL->CONV BLOCKER (hardware-probed 2026-11-28, see
-        // docs/dpu-field-derivation.md "The MAXPOOL -> CONV boundary"):
-        // a Conv whose activation is a MaxPool's ODU output reads
-        // stale/corrupt data — deterministic, isolated to this
-        // composition (Conv->Pool, Pool->Pool and Conv->Conv chains are
-        // all bit-exact; the pool's own ODU output is bit-exact when
-        // read by a DMA or a following pool). Until the engine behavior
-        // is cracked, MaxPools are only supported at the chain TAIL.
-        if j > 0 {
-            if let Some(prev_pool) = &ir.convs[j - 1].pool {
-                return err(format!(
-                    "conv '{name}': consumes the MaxPool '{}' output — a Conv \
-                     reading a MaxPool's ODU region is not compiled yet (the NCE \
-                     engine serves the pool's consumer stale data at the pool's \
-                     completion barrier; hardware-probed, see \
-                     docs/dpu-field-derivation.md 'The MAXPOOL -> CONV boundary'). \
-                     MaxPools are supported at the END of the chain only",
-                    prev_pool.output
-                ));
-            }
-        }
+        // A Conv consuming a MaxPool's ODU output: RESOLVED 2026-11-28
+        // (stage11-poolconv). The recorded "stale bytes at the pool's
+        // completion barrier" could NOT be reproduced with the current
+        // emitter (the per-layer DPU work items + the pool's wt_offset =
+        // its input activation, both landed during the 2026-11-28
+        // bisection): conv-relu-pool-conv is bit-exact on hardware for
+        // every probed geometry (8x8/12x12/16x16 inputs, 1x1 and 3x3
+        // consuming convs — docs/dpu-field-derivation.md "The MAXPOOL ->
+        // CONV boundary (RESOLVED)"). The re-probe vehicle's first
+        // failure traced to its own CPU reference numbering the
+        // consuming conv's weight layer without counting the pool layer
+        // — deterministic wrong bytes that mimic the recorded symptom;
+        // the recorded probes are best explained by the same class of
+        // harness bug on top of the pre-bisection emitter.
         if conv.dilations != [1, 1] {
             return err(format!(
                 "conv '{name}': dilations {:?} not supported — the NCE IDU has no \
@@ -652,7 +645,18 @@ pub fn emit_blob(model: &CompiledModel) -> Vec<u8> {
         }
     }
     let mut constant = vec![0u8; cursor];
-    for (c, p) in model.convs.iter().zip(&placements) {
+    // The copy loop pairs each conv with ITS placement — the layer list
+    // interleaves zero placements for pool layers, so zipping convs with
+    // the full layer list would pair a post-pool conv with the pool's
+    // zero placement (its weights would land at the section start while
+    // the descriptor points at the planned slot — every consuming-conv
+    // output NaN; found by the stage11-poolconv oracle differential).
+    let conv_placements: Vec<DpuKgPlacement> = placements
+        .iter()
+        .filter(|p| p.kg_entry_count > 0)
+        .copied()
+        .collect();
+    for (c, p) in model.convs.iter().zip(&conv_placements) {
         let t = &c.weight_table;
         constant[p.kg_data_off..p.kg_data_off + t.swizzled_data.len()]
             .copy_from_slice(&t.swizzled_data);
@@ -726,6 +730,7 @@ mod tests {
     /// extraction as mnist_conv1_16x16.onnx plus the Relu node).
     const MNIST_CONV1_RELU: &[u8] = include_bytes!("testdata/mnist_conv1_relu_16x16.onnx");
     const CONV_RELU_POOL: &[u8] = include_bytes!("testdata/conv_relu_pool.onnx");
+    const CONV_RELU_POOL_CONV: &[u8] = include_bytes!("testdata/conv_relu_pool_conv.onnx");
     const MNIST_CONV1_RELU_POOL: &[u8] =
         include_bytes!("testdata/mnist_conv1_relu_pool_16x16.onnx");
     /// The golden blob's DPU task sections (the same fixtures
@@ -1216,42 +1221,66 @@ mod tests {
         }
     }
 
-    // THE POOL->CONV BLOCKER: a Conv consuming a MaxPool's ODU output is
-    // rejected with the precise named error (the hardware finding —
-    // docs/dpu-field-derivation.md "The MAXPOOL -> CONV boundary").
+    // THE POOL->CONV COMPOSITION (the 2026-11-28 blocker, resolved
+    // stage11-poolconv): a Conv consuming a MaxPool's ODU output lowers
+    // as conv -> pool -> conv (the pool's own NCE task, the consuming
+    // conv reading the pooled z-lines), emits a well-formed barrier
+    // graph, and the CPU reference composes all four ops.
     #[test]
-    fn conv_after_pool_rejected() {
-        // Splice a second conv after the pool fixture's pool (16->16 1x1
-        // on the 4x4 pooled output — the exact composition the blocker
-        // covers).
-        let model = crate::onnx::proto::parse_model(CONV_RELU_POOL).unwrap();
-        let mut ir = crate::onnx::ir::lower_model(&model).unwrap();
-        ir.convs.push(crate::onnx::ir::ConvSpec {
-            input: "output".into(),
-            output: "out2".into(),
-            weights: "w1".into(),
-            bias: None,
-            pads: [0, 0, 0, 0],
-            strides: [1, 1],
-            dilations: [1, 1],
-            group: 1,
-            auto_pad: crate::onnx::ir::AutoPad::NotSet,
-            in_channels: 16,
-            out_channels: 16,
-            kernel: [1, 1],
-            post_relu: false,
-            pool: None,
-        });
-        ir.outputs[0].name = "out2".into();
-        ir.tensors.push(crate::onnx::ir::Tensor {
-            name: "w1".into(),
-            elem: crate::onnx::ir::ElemType::F16,
-            dims: vec![16, 16, 1, 1],
-            data: crate::onnx::ir::TensorData::F16(vec![0u16; 256]),
-        });
-        let e = lower(&ir).unwrap_err();
-        assert!(e.0.contains("consumes the MaxPool"), "{}", e.0);
-        assert!(e.0.contains("MAXPOOL -> CONV boundary"), "{}", e.0);
+    fn conv_relu_pool_conv_model() {
+        let model = lower_bytes(CONV_RELU_POOL_CONV).unwrap();
+        assert_eq!(model.convs.len(), 2);
+        let c0 = &model.convs[0];
+        assert_eq!((c0.spec.c_in, c0.spec.c_out), (16, 16));
+        assert_eq!(c0.spec.post_op, crate::workload_dpu_gen::DpuPostOp::Relu);
+        let pool = c0.pool.as_ref().expect("the mid-chain MaxPool");
+        assert_eq!((pool.kernel_h, pool.kernel_w), (2, 2));
+        assert_eq!((pool.stride_y, pool.stride_x), (2, 2));
+        assert_eq!((pool.in_h, pool.in_w), (8, 8));
+        let c1 = &model.convs[1];
+        assert_eq!((c1.spec.c_in, c1.spec.c_out), (16, 16));
+        assert_eq!((c1.spec.kernel_h, c1.spec.kernel_w), (1, 1));
+        assert_eq!((c1.spec.in_h, c1.spec.in_w), (4, 4));
+        assert!(c1.pool.is_none());
+        assert_eq!(model.input_dims, [1, 16, 8, 8]);
+        assert_eq!(model.output_dims, [1, 16, 4, 4]);
+        // The emitted layer list interleaves the pool: [conv0, pool, conv1].
+        assert_eq!(model.specs().len(), 3);
+        assert_eq!(
+            model.specs()[1].task,
+            crate::workload_dpu_gen::DpuTaskType::MaxPool
+        );
+        // Barrier graph well-formed (the conv_after_pool_rejected pin's
+        // positive replacement).
+        let blob = emit_blob(&model);
+        let elf = crate::elf::ElfFile::parse(&blob).unwrap();
+        assert!(
+            barrier_graph_well_formed(&elf, model.specs().len()),
+            "barrier graph"
+        );
+        // The reference: zero input -> relu'd bias -> window max ->
+        // conv1(bias) — all integers, exactly representable.
+        let zero = vec![0u16; 8 * 8 * 16];
+        let out = model.chain_reference(&zero);
+        assert_eq!(out.len(), 4 * 4 * 16);
+        let to_f32 = |h: u16| crate::workload_dpu::f16_bits_to_f32_pub(h);
+        for oy in 0..4 {
+            for ox in 0..4 {
+                for ch in 0..16usize {
+                    let pooled = |i: usize| (c0.bias[i] + 0.0).max(0.0); // relu'd conv0 of zeros
+                    let mut acc = c1.bias[ch];
+                    for i in 0..16usize {
+                        acc += to_f32(crate::workload_dpu::f32_to_f16_bits_generic_pub(pooled(i)))
+                            * c1.weight_f32(ch, i, 0, 0);
+                    }
+                    assert_eq!(
+                        to_f32(out[(oy * 4 + ox) * 16 + ch]),
+                        acc,
+                        "out({oy},{ox},{ch})"
+                    );
+                }
+            }
+        }
     }
 
     /// Decodes the emitted blob's barrier graph and checks the
