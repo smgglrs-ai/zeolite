@@ -737,6 +737,11 @@ mod tests {
     /// pool1 -> conv2 -> Relu, real trained weights, 16x16 crop (see
     /// scripts/extract-conv-trunk.py).
     const MNIST_CONV_TRUNK: &[u8] = include_bytes!("testdata/mnist_conv_trunk_16x16.onnx");
+    /// THE FULL MNIST CONV TRUNK (stage11-poolconv stretch): the trunk
+    /// prefix + pool2 (3x3 s3) — conv1 -> relu -> pool1 -> conv2 -> relu
+    /// -> pool2, five ops, real weights.
+    const MNIST_CONV_TRUNK_FULL: &[u8] =
+        include_bytes!("testdata/mnist_conv_trunk_full_16x16.onnx");
     /// The golden blob's DPU task sections (the same fixtures
     /// workload_dpu/workload_dpu_gen pin against).
     const GOLDEN_INV: &[u8; 704] = include_bytes!("../dpu_golden_invariant.bin");
@@ -1266,6 +1271,58 @@ mod tests {
             }
         }
         // Barrier graph well-formed through the mid-chain pool.
+        let blob = emit_blob(&model);
+        let elf = crate::elf::ElfFile::parse(&blob).unwrap();
+        assert!(
+            barrier_graph_well_formed(&elf, model.specs().len()),
+            "barrier graph"
+        );
+    }
+
+    // THE FULL MNIST CONV TRUNK (stage11-poolconv stretch): the trunk
+    // prefix + pool2 — conv1 -> relu -> pool1 -> conv2 -> relu -> pool2
+    // (3x3 s3, Pooling160), five ops with real trained weights.
+    // Hardware gate: 'compile --exec' 64/64 bit-exact ([1,16,2,2]).
+    #[test]
+    fn mnist_conv_trunk_full_model() {
+        let model = lower_bytes(MNIST_CONV_TRUNK_FULL).unwrap();
+        assert_eq!(model.convs.len(), 2);
+        let pool2 = model.convs[1]
+            .pool
+            .as_ref()
+            .expect("pool2 follows conv2's Relu");
+        assert_eq!((pool2.kernel_h, pool2.kernel_w), (3, 3));
+        assert_eq!((pool2.stride_y, pool2.stride_x), (3, 3));
+        assert_eq!((pool2.in_h, pool2.in_w), (8, 8));
+        assert_eq!((pool2.c_in, pool2.c_out), (16, 16));
+        assert_eq!(model.output_dims, [1, 16, 2, 2]);
+        // The layer list: [conv1, pool1, conv2, pool2].
+        assert_eq!(model.specs().len(), 4);
+        assert_eq!(
+            model.specs()[3].task,
+            crate::workload_dpu_gen::DpuTaskType::MaxPool
+        );
+        // Zero-input reference: pool2 of the constant relu'd-bias map is
+        // that constant (max over equal values), so the full trunk of a
+        // zero input equals the trunk prefix's value at every position.
+        let zero = vec![0u16; 16 * 16 * 4];
+        let out = model.chain_reference(&zero);
+        let prefix = {
+            let m = lower_bytes(MNIST_CONV_TRUNK).unwrap();
+            m.chain_reference(&zero)
+        };
+        for oy in 0..2 {
+            for ox in 0..2 {
+                for ch in 0..16usize {
+                    assert_eq!(
+                        out[(oy * 2 + ox) * 16 + ch],
+                        prefix[(oy * 2 + ox) * 16 + ch],
+                        "out({oy},{ox},{ch})"
+                    );
+                }
+            }
+        }
+        // Barrier graph well-formed through both pools.
         let blob = emit_blob(&model);
         let elf = crate::elf::ElfFile::parse(&blob).unwrap();
         assert!(

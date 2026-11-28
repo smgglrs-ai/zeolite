@@ -359,6 +359,16 @@ def main():
     ap.add_argument("--pad-in1", type=int, default=None, help="zero-pad conv1's C_in up to N")
     ap.add_argument("--pad-out1", type=int, default=None, help="zero-pad conv1's C_out up to N")
     ap.add_argument("--pad-in2", type=int, default=None, help="zero-pad conv2's C_in up to N")
+    ap.add_argument(
+        "--maxpool2",
+        nargs=4,
+        type=int,
+        default=None,
+        metavar=("KH", "KW", "SH", "SW"),
+        help="keep the pool following conv2's Relu as a MaxPool node (the "
+        "native NCETaskType::MAXPOOL task; MNIST's pool2 is 3x3 s3). "
+        "Unpadded windows only.",
+    )
     args = ap.parse_args()
 
     g = parse_model(open(args.src, "rb").read())
@@ -404,6 +414,9 @@ def main():
     relu2 = follows("Relu", cur2)
     if relu2 is None:
         sys.exit("conv2 has no following Relu")
+    pool2 = follows("MaxPool", relu2["outputs"][0])
+    if args.maxpool2 is not None and pool2 is None:
+        sys.exit("--maxpool2 given but no MaxPool follows conv2's Relu in the source")
 
     def pool_attr(n, name):
         for a in n["attrs"]:
@@ -485,6 +498,20 @@ def main():
     ph = (oh1 - pk[0]) // ps[0] + 1
     pw = (ow1 - pk[1]) // ps[1] + 1
     oh2, ow2 = conv_out(c2, ph, pw)
+    if args.maxpool2 is not None:
+        qk, qs = args.maxpool2[0:2], args.maxpool2[2:4]
+        if pool2 is not None:
+            src_qk = pool_attr(pool2, "kernel_shape")["ints"]
+            src_qs = pool_attr(pool2, "strides")["ints"] or [1, 1]
+            if [int(q) for q in qk] != src_qk or [int(q) for q in qs] != src_qs:
+                sys.exit(
+                    f"--maxpool2 {qk} s{qs} does not match the source pool2 "
+                    f"{src_qk} s{src_qs}"
+                )
+        if oh2 < qk[0] or ow2 < qk[1]:
+            sys.exit(f"--maxpool2 {qk[0]}x{qk[1]} does not fit the {oh2}x{ow2} output")
+        oh2 = (oh2 - qk[0]) // qs[0] + 1
+        ow2 = (ow2 - qk[1]) // qs[1] + 1
 
     c1_attrs = conv_attrs_strided(
         (cattr(c1, "pads")["ints"] if cattr(c1, "pads") else [0, 0, 0, 0]),
@@ -503,13 +530,28 @@ def main():
 
     c1_in = ["input", "conv1.weight"] + (["conv1.bias"] if b1 else [])
     c2_in = ["pool1_out", "conv2.weight"] + (["conv2.bias"] if b2 else [])
+    final_out = ["output"]
+    pool2_attrs = None
+    if args.maxpool2 is not None:
+        qk, qs = args.maxpool2[0:2], args.maxpool2[2:4]
+        pool2_attrs = (
+            attr_ints("kernel_shape", qk),
+            attr_ints("strides", qs),
+            attr_ints("pads", [0, 0, 0, 0]),
+            attr_int("ceil_mode", 0),
+        )
     nodes = [
         node("Conv_0", "Conv", c1_in, ["conv1_out"], c1_attrs),
         node("Conv_0_relu", "Relu", ["conv1_out"], ["relu1_out"]),
         node("Pool_0", "MaxPool", ["relu1_out"], ["pool1_out"], pool_attrs),
         node("Conv_1", "Conv", c2_in, ["conv2_out"], c2_attrs),
-        node("Conv_1_relu", "Relu", ["conv2_out"], ["output"]),
+        node("Conv_1_relu", "Relu", ["conv2_out"], ["relu2_out"]),
     ]
+    if pool2_attrs is not None:
+        nodes.append(node("Pool_1", "MaxPool", ["relu2_out"], final_out, pool2_attrs))
+    else:
+        final_out = ["relu2_out"]
+        nodes[-1] = node("Conv_1_relu", "Relu", ["conv2_out"], final_out[0:1])
     inits = [
         tensor_raw("conv1.weight", 1, [po1, pi1, kh1, kw1], w1b),
         tensor_raw("conv2.weight", 1, [o2, pi2, kh2, kw2], w2b),
@@ -528,10 +570,15 @@ def main():
     data = model(gg)
     with open(args.dst, "wb") as f:
         f.write(data)
+    tail = (
+        f" -> MaxPool {args.maxpool2[0]}x{args.maxpool2[1]} s{args.maxpool2[2]}x{args.maxpool2[3]}"
+        if args.maxpool2 is not None
+        else ""
+    )
     print(
         f"{args.dst}: {len(data)} bytes — input [1,{c},{h},{wd}] f16 -> "
         f"Conv({pi1}->{po1}, {kh1}x{kw1}) -> Relu -> MaxPool {pk[0]}x{pk[1]} "
-        f"s{ps[0]}x{ps[1]} -> Conv({pi2}->{o2}, {kh2}x{kw2}) -> Relu -> "
+        f"s{ps[0]}x{ps[1]} -> Conv({pi2}->{o2}, {kh2}x{kw2}) -> Relu{tail} -> "
         f"[1,{o2},{oh2},{ow2}]"
     )
 

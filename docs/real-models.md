@@ -287,24 +287,35 @@ exec / exec-dpu / exec-dpu-gen / exec-shave PASS on hardware;
 `compile mnist_conv1_16x16.onnx --exec` PASS (2048/2048 bit-exact);
 `cargo fmt --check` clean.
 
-## 8. MaxPool status (stage11-maxpool, 2026-11-28)
+## 8. MaxPool status (stage11-maxpool + stage11-poolconv, 2026-11-28)
 
 §5's finding is LANDED: MaxPool compiles as a native
 NCETaskType::MAXPOOL DPU task, every register field derived and
 oracle-cross-checked (docs/dpu-field-derivation.md "The MAXPOOL task").
 Hardware-proven compositions: Conv→Relu→MaxPool (bit-exact, incl. THE
-MILESTONE — mnist_conv1_relu_pool_16x16.onnx, real weights, 1024/1024)
-and pool→pool (probed via the emitter). ONE composition is blocked and
-precisely characterized: a CONV consuming a pool's ODU output reads
-stale bytes at the pool's completion barrier (deterministic; the pool's
-region holds the true values at job end; a CMX bounce reproduces it;
-the real compiler's own conv-relu-pool-conv blob is bit-exact on the
-same hardware) — see the derivation doc's "The MAXPOOL -> CONV
-boundary". Consequence for the FULL MNIST trunk: conv1→relu→pool1
-compiles (the milestone); conv2 after pool1 is rejected until the
-blocker falls. The 3x3 pool question is resolved: any unpadded window
-1x1..=15x15 with strides 1..=8 is register-supported (MNIST's pool2
-3x3-s3 included) — the dw3x3s1OptDisable bit disables a CONV fast path,
-not pool geometries. Padded pools are rejected (the IDU zero-pad wins
-the max — the npu_compiler's own workaround is a slice+concat,
+MILESTONE — mnist_conv1_relu_pool_16x16.onnx, real weights, 1024/1024),
+pool→pool (probed via the emitter), and — stage11-poolconv — Conv AFTER
+MaxPool: the recorded "stale bytes at the pool's completion barrier"
+was an emit_blob placement-zip bug (the consuming conv's weight table
+was copied to constant offset 0), NOT an engine visibility issue. See
+the derivation doc's "The MAXPOOL -> CONV boundary (RESOLVED)" for the
+root cause, the compiler-as-oracle differential that ruled out the
+engine, and the two latent f16 subnormal converter bugs the real-model
+gate exposed.
+
+**THE FULL MNIST CONV TRUNK** (stage11-poolconv):
+mnist_conv_trunk_16x16.onnx — conv1→relu→pool1→conv2→relu with REAL
+trained weights (Parameter5/6/87/88, cropped 16x16, channels zero-padded
+to the z-line contract) — `compile --exec` 1024/1024 bit-exact, the
+deepest real-model prefix yet (four ops). The stretch landed the same
+night: mnist_conv_trunk_full_16x16.onnx adds pool2 (3x3 s3, Pooling160)
+— the COMPLETE conv trunk, five ops, 64/64 bit-exact. Remaining for the
+full MNIST classifier: Reshape + MatMul + Add (the head), a separate
+milestone.
+
+The 3x3 pool question is resolved: any unpadded window 1x1..=15x15
+with strides 1..=8 is register-supported (MNIST's pool2 3x3-s3
+included) — the dw3x3s1OptDisable bit disables a CONV fast path, not
+pool geometries. Padded pools are rejected (the IDU zero-pad wins the
+max — the npu_compiler's own workaround is a slice+concat,
 handle_large_kernels.cpp:578-611).

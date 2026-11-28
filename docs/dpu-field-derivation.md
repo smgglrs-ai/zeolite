@@ -185,7 +185,7 @@ every conv, independent of C_in. The eltwise is forced `CUBOID_8x16`
 | constant | value(s) | candidates ruled out / notes |
 |---|---|---|
 | `base_offset_a` | 0x200 | dpu_invariant_rewriter.cpp:188 — the compiler itself pins it ("directly copied from POC runtime", TODO E#82814). No rule exists upstream. |
-| `deprecated_pad` | 0x201 (eltwise), 0x401 (conv) | Cloned verbatim from the golden. The field is `deprecated_[2] + pad_[6]` (vpu_nnrt_common.h); the values look like a barrier group/mask encoding (`group=2,mask=1` / `group=4,mask=1`, cf. `reduceWaitMaskTo8bit`, lower_to_registers.hpp:751-756) but the modern compiler writes `barriers_sched` separately and leaves this zero — the golden's non-zero tail is a legacy emitters' artifact with no computation to translate. |
+| `deprecated_pad` | 0x201 (eltwise), 0x401 (conv) | RESOLVED (stage11-poolconv): NOT a legacy artifact — the field is the invariant tail's group/mask pair carrying the task's own 8-bit-reduced wait mask, (mask << 8) \| group (reduceWaitMaskTo8bit, ELF/utils/utils.cpp:188-204, written by lowerToRegBarrierCfgOpWithDPUInvariantParent, lower_to_registers.hpp:751-756). The golden's 0x201/0x401 are its eltwise/conv's true waits b1/b2; the emitter now computes the rule per task. |
 | `te_end_x` (resolved) | x = W_out-1 | Initially mis-read as padded: the golden CONV variant leaves te_end1 = 0 (W_out=1); the "x=1" in the decode table belongs to the ELTWISE variant (its tensor W=2). No padding rule exists. |
 | `hwp_cmx_mem_addr` | 0x02000c00 | The profiling buffer CMX slot — an allocation-policy output of the compiler's profiling pass, derived from the network's profiling pool layout. Cloned; the gen path keeps the same workspace slot. |
 
@@ -504,43 +504,56 @@ conv-pool-pool chains are bit-exact with it, corrupt with the chained
 form) and is bit-exact for pure-conv chains (conv_chain,
 conv_chain_relu re-verified).
 
-### The MAXPOOL -> CONV boundary (OPEN — the precisely-characterized blocker)
+### The MAXPOOL -> CONV boundary (RESOLVED 2026-11-28, stage11-poolconv)
 
-A CONV whose activation is a MaxPool's ODU output reads stale/corrupt
-data. Hardware-probed 2026-11-28 on /dev/accel/accel0, evidence:
+A CONV whose activation is a MaxPool's ODU output is bit-exact — the
+recorded "stale bytes at the pool's completion barrier" was an EMITTER
+BUG, not an engine visibility issue. Re-probed with the current emitter
+(the per-layer DPU work items + the pool's wt_offset = its input
+activation, both landed during the 2026-11-28 bisection), the
+composition passes for every probed geometry: 8x8/12x12/16x16 inputs,
+1x1 and 3x3 consuming convs, and the real-weights MNIST trunk below.
 
-- Conv -> Relu -> MaxPool (pool LAST): **bit-exact** (256/256,
-  conv_relu_pool.onnx; the MNIST conv1+relu+pool1 real-weights fixture,
-  1024/1024).
-- Conv -> pool -> pool: **bit-exact** (256/256, probed via the chain
-  harness with the emitter driven directly — pool-after-pool is outside
-  the ONNX envelope but the emitter accepts it).
-- Conv -> conv -> conv (any length): **bit-exact** (the stage-11 chains,
-  re-verified after the restructure).
-- Conv -> pool -> conv: the pool's own ODU region contains
-  deterministic wrong bytes ([NaN, 15, 27, ...] vs the true
-  [23, 32, 21, ...]) when read by the following conv or a barrier-fast
-  DMA — but the SAME region read by the job-end result DMA contains the
-  TRUE pooled values. I.e. the pool's output is correct in memory but
-  its consumers at the pool's completion barrier see different bytes.
-- A CMX bounce DMA (copy the pool's ODU region to a fresh region, the
-  consumer reads the copy) reproduces the corruption — the bounce
-  region contains the same wrong bytes, so the divergence happens at
-  the pool's write/barrier boundary, not in the consumer's read path.
-- The real compiler's own conv-relu-pool-conv blob for the same
-  geometry (compiler-as-oracle) is **bit-exact on the same hardware
-  through our exec path** — so the composition is legal; the difference
-  is in the oracle's remaining structural freedom (4 per-cluster work
-  items, an eltwise head task, NCHW I/O with DMA-side input scatter,
-  ODU write swizzle key 5 + consumer IDU act swizzle key 5, per-cluster
-  halo regions). Individual field transplants of the swizzle keys,
-  y-dimensions, profiling disables and ODU modes onto our task did not
-  fix it; the exact trigger remains unidentified.
+**The root cause**: `onnx::compile::emit_blob` zipped `model.convs`
+with the LAYER-interleaved KG placement list ([conv0, pool-zero,
+conv1, ...]) — a conv following a pool paired with the pool's ZERO
+placement, so its weight table was copied to constant-section offset 0
+(over the activation pad region) while its DPU descriptor pointed at
+the planned CMX slot. The consuming conv read an unwritten weight
+table: NaN/garbage, deterministic — exactly the recorded "stale bytes"
+symptom. Every chain WITHOUT a mid-chain pool zipped correctly, which
+is why Conv->Conv, Conv->Pool and pool-at-tail were all bit-exact.
+Fix: the copy loop pairs convs with the conv-only placements.
 
-Until this is cracked, the front-end rejects Conv-after-MaxPool with a
-named error; MaxPools are supported at the chain TAIL only. The
-recorded next probes: replicate the oracle's eltwise head task;
-per-cluster work items; the ODU/IDU swizzle-key pair on the pool
-boundary; the halo-region entry the oracle's pool variant carries
-(halo_region[0]: enable, tile_select 2, target_width 4, rect
-(0,0)-(3,0)).
+**The re-probe vehicle** (examples/poolchain.rs — the chain emitter
+driven directly, bypassing the front-end rejection) passed on hardware
+from its first correct-reference run. Its own first run FAILED with
+deterministic garbage: the vehicle's CPU reference numbered the
+consuming conv's weight layer without counting the pool layer — the
+same class of harness bug that best explains the 2026-11-28 bisection's
+residual "still failing" observations on top of the pre-fix emitter.
+
+**The compiler-as-oracle differential** (the real compiler's
+conv-relu-pool-conv blob, both 3x3- and 1x1-consuming geometries,
+emitted via /tmp/opencode/zoracle_pool*.cpp through the vcl C ABI —
+the method of the zgroup stage): the decoded oracle structure, for the
+record — none of it was needed for the fix, but every delta is now
+identified:
+
+| structure | the oracle's choice | verdict |
+|---|---|---|
+| work items | ONE DPU work item per CLUSTER (4), each carrying ALL variants chained via next_sram_job; per-cluster task lists in per-cluster CMX (0x4020/0x4040/0x4080/0x4100 + weights at 0x41e0) | a data-parallel split; our single-cluster per-layer work items are equally valid (the oracle's own pool->conv handoff is the same direct ODU-region read ours is) |
+| head task | an ELTWISE reorder (NCHW input -> z-lines, ODU permutation 2) | the NCHW-input path; our metadata-strides NHWC input declaration removes the need (documented since stage 9) |
+| DMA round-trip | eltwise output -> DMA -> conv0's activation region (through a vb3/vb4 barrier pair) | input staging, not at the pool boundary |
+| pool->conv1 handoff | conv1's act_offset = the pool's odu_ac_base DIRECTLY (0x18000 per cluster), no DMA between | **the same structure ours uses — direct ODU->IDU consumption is legal** |
+| barrier graph | cross-cluster joins (pool waits ALL clusters' conv0 posts; conv1 waits ALL pools) | a consequence of the 4-way split, not a visibility mechanism |
+| swizzle keys | activation swizzling ON for DPU->DPU-consumed buffers (ODU swizzle key 5 + consumer IDU act swizzle key 5, 32-KB-aligned buffers — Swizzling::activationBufferSwizzling, SWIZZLING_KEY_5) | a CMX bank-distribution performance feature (canSwizzleActivation: buffers consumed only by NCE tasks); correctness-neutral — our unswizzled chains are bit-exact |
+| halo regions | the 3x3-consuming oracle's pool variant carries halo_region[0] (tile_select 2, target_width 4, rect (0,0)-(3,0)) — the cross-cluster output replication; the 1x1-consuming oracle carries NONE | multi-cluster machinery only; not present when the consumer is 1x1 |
+| invariant tail group/mask | "deprecated_pad" = the task's own 8-bit-reduced wait mask, (mask << 8) \| group (reduceWaitMaskTo8bit, ELF/utils/utils.cpp:188-204) — the oracle carries 0x8001/0x1001/0x801/0x401 for its eltwise/conv0/pool/conv1 real-waits 7/4/3/2, and the golden's 0x201/0x401 pair is the same rule | NOW IMPLEMENTED in the emitter (per task, computed from the wait mask) — the old residue-table reading ("a legacy emitters' artifact, cloned") was wrong: it is a deterministic compiler computation |
+
+**Gates** (all on /dev/accel/accel0): `compile conv_relu_pool_conv.onnx
+--exec` 256/256 bit-exact; `compile mnist_conv_trunk_16x16.onnx --exec`
+1024/1024 (conv1->relu->pool1->conv2->relu, REAL trained weights —
+the deepest real-model prefix yet, four ops); `compile
+mnist_conv_trunk_full_16x16.onnx --exec` 64/64 (the COMPLETE MNIST conv
+trunk, five ops, + pool2 3x3 s3); every prior fixture re-verified.
