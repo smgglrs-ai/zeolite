@@ -44,10 +44,18 @@ use crate::workload_shave_act::{assemble_params_section, build_act_params, Shave
 pub const SM_INPUT: &str = "input";
 pub const SM_OUTPUT: &str = "output";
 
-/// One row of `n` score lanes.
+/// `rows` rows of `n` score lanes (each row normalized independently —
+/// the [n,rows,1,1] probe form; the gate blobs use rows = 1).
 #[derive(Clone, Copy, Debug)]
 pub struct SoftmaxSpec {
     pub n: usize,
+    pub rows: usize,
+    /// softmax_convert_fp32 mode: the f16-in/f32-OUT softmax (the expf
+    /// probe — output region and DMA carry n*rows*4 bytes).
+    pub f32out: bool,
+    /// softmaxFp32 mode: the f32-in/f32-OUT softmax (both regions
+    /// n*rows*4 bytes).
+    pub f32in: bool,
 }
 
 pub fn build_softmax_blob(spec: &SoftmaxSpec) -> Vec<u8> {
@@ -61,8 +69,11 @@ pub fn build_softmax_blob(spec: &SoftmaxSpec) -> Vec<u8> {
         cursor += align_up(size.max(64), 64) as u64;
         a
     };
-    let in_region = next(n * 2);
-    let out_region = next(n * 2);
+    let rows = spec.rows.max(1);
+    let out_elem_bytes: usize = if spec.f32out || spec.f32in { 4 } else { 2 };
+    let in_elem_bytes: usize = if spec.f32in { 4 } else { 2 };
+    let in_region = next(n * rows * in_elem_bytes);
+    let out_region = next(n * rows * out_elem_bytes);
     let range_cmx = next(40);
     let invo_cmx = next(96);
     assert!(
@@ -78,7 +89,13 @@ pub fn build_softmax_blob(spec: &SoftmaxSpec) -> Vec<u8> {
     let n_barriers = (B_FINAL + 1) as usize;
 
     // --- the SHAVE task -----------------------------------------------------------------
-    let act_spec = ShaveActSpec::softmax_masked(n, in_region, out_region);
+    let act_spec = if spec.f32in {
+        ShaveActSpec::softmax_fp32(n, in_region, out_region).with_rows(spec.rows)
+    } else if spec.f32out {
+        ShaveActSpec::softmax_cfp32(n, in_region, out_region).with_rows(spec.rows)
+    } else {
+        ShaveActSpec::softmax_masked(n, in_region, out_region).with_rows(spec.rows)
+    };
     let mut range_bytes = Vec::with_capacity(40);
     let mut r = [0u8; 40];
     r[0] = 0; // WL_KERNEL
@@ -133,7 +150,8 @@ pub fn build_softmax_blob(spec: &SoftmaxSpec) -> Vec<u8> {
     const DMA_CFG_B0_TICK: u64 = 0x0001_0000_EFFF_F000;
     const DMA_CFG_1D_RESULT: u64 = 0x0001_0000_BFFF_F000;
 
-    let in_bytes = n * 2;
+    let in_bytes = n * rows * in_elem_bytes;
+    let out_bytes = n * rows * out_elem_bytes;
     let mut dma00: Vec<DmaDescriptor40xx> = Vec::new();
     let d_range = dma00.len();
     dma00.push(mk(
@@ -166,7 +184,7 @@ pub fn build_softmax_blob(spec: &SoftmaxSpec) -> Vec<u8> {
     ));
     let e0 = mk(
         DMA_CFG_1D_RESULT,
-        in_bytes as u32,
+        out_bytes as u32,
         out_region,
         0,
         1 << B_FINAL,

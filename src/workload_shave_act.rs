@@ -100,6 +100,8 @@ pub const ACT_TEXT_WINDOW_ALIGN: u64 = 4096;
 pub const ACT_PARAMS_TAIL: usize = 128;
 /// sw_params::DataType NN_FP16 (common_types.h).
 pub const NN_FP16: u32 = 2;
+/// sw_params::DataType NN_FP32 (common_types.h).
+pub const NN_F32: u32 = 1;
 /// sw_params::Location NN_CMX (common_types.h).
 pub const NN_CMX: u32 = 2;
 /// DimsOrder NHWC (common_types.h NDFrequentlyUsedOrders).
@@ -143,6 +145,16 @@ pub enum ActKernel {
     /// as (f16bits & 0xFFFF) | (pad << 16) | (1 << 24), sw_kernel.cpp
     /// :1355-1364).
     SoftmaxMasked,
+    /// activation_exp — the elementwise exp kernel (the EXPF PROBE:
+    /// expf characterization for the softmax reference, docs/expf-pins.md).
+    Exp,
+    /// softmax_convert_fp32 — the f16-in/f32-OUT softmax (the expf
+    /// probe that reveals the softmax family's f32 exp at full
+    /// precision, docs/expf-pins.md).
+    SoftmaxCfp32,
+    /// softmaxFp32 — the f32-in/f32-OUT softmax (the scalar-libm-expf
+    /// precision probe, docs/expf-pins.md).
+    SoftmaxFp32,
 }
 
 impl ActKernel {
@@ -155,6 +167,9 @@ impl ActKernel {
             ActKernel::RmsNorm => kernel_fixture::RMS_TEXT,
             ActKernel::RopeIlv => kernel_fixture::ROPE_ILV_TEXT,
             ActKernel::SoftmaxMasked => kernel_fixture::SOFTMAX_MASK_TEXT,
+            ActKernel::Exp => kernel_fixture::EXP_TEXT,
+            ActKernel::SoftmaxCfp32 => kernel_fixture::SOFTMAX_CFP32_TEXT,
+            ActKernel::SoftmaxFp32 => kernel_fixture::SOFTMAX_FP32_TEXT,
         }
     }
     /// code_size = the prebuilt .text length (the range's code_size field;
@@ -173,6 +188,13 @@ impl ActKernel {
             // 4-KiB boundary past its end (16384, not 12288).
             ActKernel::RopeIlv => 2 * ACT_TEXT_WINDOW_ALIGN,
             ActKernel::SoftmaxMasked => 4 * ACT_TEXT_WINDOW_ALIGN,
+            // softmax's 10976-B text ends at 27360 -> exp starts at the
+            // next 4-KiB boundary (28672 = 7 x 4096); exp's 3840-B text
+            // ends at 32512 -> the convert_fp32 softmax at 32768.
+            ActKernel::Exp => 7 * ACT_TEXT_WINDOW_ALIGN,
+            ActKernel::SoftmaxCfp32 => 8 * ACT_TEXT_WINDOW_ALIGN,
+            // cfp32's 13824-B text ends at 46592 -> softmaxFp32 at 49152.
+            ActKernel::SoftmaxFp32 => 12 * ACT_TEXT_WINDOW_ALIGN,
         }
     }
     /// The dimsOrder every memref of this kernel's params carries (the
@@ -185,6 +207,18 @@ impl ActKernel {
             ActKernel::RopeIlv => ORDER_RMS,
             // the GQA oracle's softmax chunk carries 0x4231
             ActKernel::SoftmaxMasked => 0x4231,
+            // the elementwise exp: the swish-class plain map (NHWC)
+            ActKernel::Exp => ORDER_NHWC,
+            ActKernel::SoftmaxFp32 => 0x4231,
+            // the softmax family's dimsOrder (probe-selectable: 0x4231
+            // like the mask-aware oracle, or 0x2431 NHWC)
+            ActKernel::SoftmaxCfp32 => {
+                if std::env::var("ZEOLITE_SM_ORDER2431").is_ok() {
+                    0x2431
+                } else {
+                    0x4231
+                }
+            }
         }
     }
 }
@@ -215,6 +249,11 @@ pub struct ShaveActSpec {
     /// (pad << 16) | (1 << 24)); default = the compiler's threshold
     /// -64992.0 (f16 0xfbef) with pad 0 -> 0x0100fbef.
     pub softmax_packed: i64,
+    /// The ROW count for the row-batched act invocations (default 1 =
+    /// the [n,1,1,1] flat row). rows > 1 declares [n, rows, 1, 1] —
+    /// the softmax kernel normalizes each n-lane row independently
+    /// (the expf-characterization probe path, docs/expf-pins.md).
+    pub rows: usize,
 }
 
 impl ShaveActSpec {
@@ -231,6 +270,7 @@ impl ShaveActSpec {
             cos_addr: 0,
             sin_addr: 0,
             softmax_packed: 0,
+            rows: 1,
         }
     }
     pub fn rms_norm(n: usize, in_addr: u64, out_addr: u64, gamma_addr: u64, eps: f32) -> Self {
@@ -246,6 +286,7 @@ impl ShaveActSpec {
             cos_addr: 0,
             sin_addr: 0,
             softmax_packed: 0,
+            rows: 1,
         }
     }
 
@@ -264,6 +305,7 @@ impl ShaveActSpec {
             cos_addr,
             sin_addr,
             softmax_packed: 0,
+            rows: 1,
         }
     }
 
@@ -284,12 +326,76 @@ impl ShaveActSpec {
             cos_addr: 0,
             sin_addr: 0,
             softmax_packed: SOFTMAX_MASK_THRESHOLD_PACKED,
+            rows: 1,
         }
     }
 
     pub fn with_beta(mut self, beta: f32) -> Self {
         self.beta = beta;
         self
+    }
+
+    /// The row-batched invocation form ([n, rows, 1, 1]).
+    pub fn with_rows(mut self, rows: usize) -> Self {
+        self.rows = rows;
+        self
+    }
+
+    /// The f32-in/f32-OUT softmax invocation (softmaxFp32): n f32
+    /// lanes in and out.
+    pub fn softmax_fp32(n: usize, in_addr: u64, out_addr: u64) -> Self {
+        Self {
+            kernel: ActKernel::SoftmaxFp32,
+            n,
+            in_addr,
+            out_addr,
+            beta: 0.0,
+            gamma_addr: 0,
+            eps: 0.0,
+            eps_mode: 0,
+            cos_addr: 0,
+            sin_addr: 0,
+            softmax_packed: SOFTMAX_MASK_THRESHOLD_PACKED,
+            rows: 1,
+        }
+    }
+
+    /// The f16-in/f32-OUT softmax invocation (softmax_convert_fp32):
+    /// one row of n f16 lanes, n f32 outputs, the softmax attrs.
+    pub fn softmax_cfp32(n: usize, in_addr: u64, out_addr: u64) -> Self {
+        Self {
+            kernel: ActKernel::SoftmaxCfp32,
+            n,
+            in_addr,
+            out_addr,
+            beta: 0.0,
+            gamma_addr: 0,
+            eps: 0.0,
+            eps_mode: 0,
+            cos_addr: 0,
+            sin_addr: 0,
+            softmax_packed: SOFTMAX_MASK_THRESHOLD_PACKED,
+            rows: 1,
+        }
+    }
+
+    /// The elementwise exp invocation (activation_exp): one row of n
+    /// elements, no scalar attrs.
+    pub fn exp(n: usize, in_addr: u64, out_addr: u64) -> Self {
+        Self {
+            kernel: ActKernel::Exp,
+            n,
+            in_addr,
+            out_addr,
+            beta: 0.0,
+            gamma_addr: 0,
+            eps: 0.0,
+            eps_mode: 0,
+            cos_addr: 0,
+            sin_addr: 0,
+            softmax_packed: 0,
+            rows: 1,
+        }
     }
 }
 
@@ -318,6 +424,188 @@ pub fn build_act_params(spec: &ShaveActSpec) -> (Vec<u8>, Vec<(u64, u64)>) {
     // dimsOrder is the compiler's PER-KERNEL choice (both oracle blobs
     // carry one value throughout): swish 0x2431, rms_norm 0x4321.
     let order = spec.kernel.dims_order();
+    // softmax_convert_fp32: the f16-in/f32-OUT probe softmax — the
+    // output memref carries NN_F32 with 32-bit strides (the mixed-dtype
+    // path, docs/expf-pins.md). Attrs = the softmax u32 form.
+    if let ActKernel::SoftmaxFp32 = spec.kernel {
+        let mut attrs: Vec<u8> = Vec::new();
+        let form = std::env::var("ZEOLITE_CFP32_ATTRS").unwrap_or_else(|_| "i64".into());
+        match form.as_str() {
+            "gqa" => {
+                for v in [
+                    0u32,
+                    spec.softmax_packed as u32,
+                    2,
+                    3,
+                    4,
+                    4,
+                    1,
+                    1,
+                    2,
+                    2,
+                    4,
+                    4,
+                    1,
+                    1,
+                    8,
+                    8,
+                ] {
+                    attrs.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            _ => {
+                attrs.extend_from_slice(&0i64.to_le_bytes());
+                attrs.extend_from_slice(&spec.softmax_packed.to_le_bytes());
+            }
+        }
+        return build_act_params_dt_io(
+            order,
+            spec.rows,
+            &[(spec.in_addr, spec.n, 32, NN_F32)],
+            &[(spec.out_addr, spec.n, 32, NN_F32)],
+            &attrs,
+        );
+    }
+    if let ActKernel::SoftmaxCfp32 = spec.kernel {
+        let mut attrs: Vec<u8> = Vec::new();
+        // the smNormalizeParams family (softmax.cpp/convert_fp32) reads
+        // the serializer's IntegerAttr form — probe-selectable:
+        //   i64 (default): [i64 axis][i64 packed]
+        //   u32: the mask-aware kernel's form
+        //   none: no attrs at all
+        let form = std::env::var("ZEOLITE_CFP32_ATTRS").unwrap_or_else(|_| "i64".into());
+        match form.as_str() {
+            "u32" => {
+                attrs.extend_from_slice(&0u32.to_le_bytes());
+                attrs.extend_from_slice(&(spec.softmax_packed as u32).to_le_bytes());
+                attrs.resize(64, 0);
+            }
+            "none" => {}
+            "gqa" => {
+                for v in [
+                    0u32,
+                    spec.softmax_packed as u32,
+                    2,
+                    3,
+                    4,
+                    4,
+                    1,
+                    1,
+                    2,
+                    2,
+                    4,
+                    4,
+                    1,
+                    1,
+                    8,
+                    8,
+                ] {
+                    attrs.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            // ZEOLITE_CFP32_TAIL="v1,v2,..,v14": the gqa attr block with
+            // a custom 14-value tail (the shape-plumbing mutation probe)
+            "tail" => {
+                attrs.extend_from_slice(&0u32.to_le_bytes());
+                attrs.extend_from_slice(&(spec.softmax_packed as u32).to_le_bytes());
+                let tail = std::env::var("ZEOLITE_CFP32_TAIL").unwrap_or_default();
+                for v in tail.split(',').filter(|s| !s.is_empty()) {
+                    attrs.extend_from_slice(&(v.parse::<u32>().expect("tail u32")).to_le_bytes());
+                }
+                attrs.resize(64, 0);
+            }
+            _ => {
+                let axis: i64 = std::env::var("ZEOLITE_CFP32_AXIS")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0);
+                attrs.extend_from_slice(&axis.to_le_bytes());
+                attrs.extend_from_slice(&spec.softmax_packed.to_le_bytes());
+            }
+        }
+        // The dims permutation is probe-selectable (ZEOLITE_CFP32_DIMS,
+        // default "n111" = [n,1,1,1]): the smNormalizeParams family's
+        // axis interpretation differs from the mask-aware kernel's.
+        let form = std::env::var("ZEOLITE_CFP32_DIMS").unwrap_or_else(|_| "n111".into());
+        let n = spec.n as i32;
+        let rows = spec.rows.max(1) as i32;
+        let dims: Vec<i32> = match form.as_str() {
+            "111n" => vec![rows, 1, 1, n],
+            "11n1" => vec![rows, 1, n, 1],
+            "1n11" => vec![rows, n, 1, 1],
+            "n1r1" => vec![n, 1, rows, 1],
+            _ => vec![n, rows, 1, 1],
+        };
+        let total16 = (spec.n * spec.rows.max(1) * 16) as i64;
+        let total32 = (spec.n * spec.rows.max(1) * 32) as i64;
+        let in_strides: Vec<i64> = match form.as_str() {
+            "111n" => vec![total16, total16, total16, 16],
+            "11n1" => vec![total16, total16, (spec.n * 16) as i64, (spec.n * 16) as i64],
+            "1n11" => vec![total16, (spec.n * 16) as i64, total16, total16],
+            "n1r1" => vec![16, total16, total16, total16],
+            _ => vec![16, (spec.n * 16) as i64, total16, total16],
+        };
+        let out_strides: Vec<i64> = in_strides
+            .iter()
+            .map(|&b| {
+                if b == 16 {
+                    32
+                } else if b == (spec.n * 16) as i64 {
+                    (spec.n * 32) as i64
+                } else {
+                    b * 2
+                }
+            })
+            .collect();
+        let _ = total32;
+        let mut chunk_attrs = attrs;
+        let mut v: Vec<u8> = Vec::new();
+        let mut relocs: Vec<(u64, u64)> = Vec::new();
+        let memref = |addr: u64, dtype: u32| MemRefData {
+            data_addr: addr,
+            is_static: 1,
+            num_dims: 4,
+            dims_addr: 0,
+            strides_addr: 0,
+            data_type: dtype,
+            dims_order: order,
+            location: NN_CMX,
+        };
+        for (addr, dtype) in [(spec.in_addr, NN_FP16), (spec.out_addr, NN_F32)] {
+            let r = memref(addr, dtype);
+            v.extend_from_slice(unsafe {
+                std::slice::from_raw_parts(&r as *const _ as *const u8, 40)
+            });
+        }
+        v.extend_from_slice(&chunk_attrs);
+        let mut offs = Vec::new();
+        for d in &dims {
+            offs.push(v.len() as u64);
+            v.extend_from_slice(&d.to_le_bytes());
+        }
+        chunk_attrs.clear();
+        let _ = &mut chunk_attrs;
+        let mut offs2 = Vec::new();
+        for st in &in_strides {
+            offs2.push(v.len() as u64);
+            v.extend_from_slice(&st.to_le_bytes());
+        }
+        let mut offs3 = Vec::new();
+        for d in &dims {
+            offs3.push(v.len() as u64);
+            v.extend_from_slice(&d.to_le_bytes());
+        }
+        let mut offs4 = Vec::new();
+        for st in &out_strides {
+            offs4.push(v.len() as u64);
+            v.extend_from_slice(&st.to_le_bytes());
+        }
+        relocs.push((0x10, offs[0]));
+        relocs.push((0x14, offs2[0]));
+        relocs.push((0x38, offs3[0]));
+        relocs.push((0x3c, offs4[0]));
+        return (v, relocs);
+    }
     // Memrefs in the compiler's operand order: inputs first (rms_norm's
     // gamma is an INPUT — its dims/strides land in the input group),
     // then outputs. Each entry is (CMX address, ELEMENT COUNT) — the
@@ -342,6 +630,11 @@ pub fn build_act_params(spec: &ShaveActSpec) -> (Vec<u8>, Vec<(u64, u64)>) {
             vec![(spec.out_addr, spec.n)],
         ),
         ActKernel::SoftmaxMasked => (vec![(spec.in_addr, spec.n)], vec![(spec.out_addr, spec.n)]),
+        // activation_exp: NO scalar attrs (sw_kernel.cpp:1251 —
+        // KernelInfo{attrs={}, ...}), input/output memrefs only.
+        ActKernel::Exp => (vec![(spec.in_addr, spec.n)], vec![(spec.out_addr, spec.n)]),
+        // handled by the early return above (the mixed-dtype path)
+        ActKernel::SoftmaxCfp32 | ActKernel::SoftmaxFp32 => unreachable!(),
     };
     // The scalar attrs, in the compiler's KernelInfo order, each in its
     // serialized width (FloatAttr -> 4-B f32, IntegerAttr -> 8-B i64:
@@ -355,6 +648,10 @@ pub fn build_act_params(spec: &ShaveActSpec) -> (Vec<u8>, Vec<(u64, u64)>) {
         }
         // the single i64 RoPEMode attr (the oracle chunk's 0xa0 word)
         ActKernel::RopeIlv => attrs.extend_from_slice(&spec.eps_mode.to_le_bytes()),
+        // activation_exp: NO attrs (sw_kernel.cpp:1251)
+        ActKernel::Exp => {}
+        // handled by the early return above (the mixed-dtype path)
+        ActKernel::SoftmaxCfp32 | ActKernel::SoftmaxFp32 => unreachable!(),
         // The softmax attrs region — 64 B in the GQA oracle chunk:
         // [u32 axisParam = 0][u32 packed padSize] then 48 B the GQA
         // blob's dynamic-shape values (2,3,4,4,1,1,2,2,4,4,1,1,8,8).
@@ -401,7 +698,7 @@ pub fn build_act_params(spec: &ShaveActSpec) -> (Vec<u8>, Vec<(u64, u64)>) {
             }
         }
     }
-    build_act_params_io(order, &ins, &outs, &attrs)
+    build_act_params_io(order, spec.rows, &ins, &outs, &attrs)
 }
 
 /// The general params-chunk builder: [memrefs][attrs][ALL input dims
@@ -410,56 +707,102 @@ pub fn build_act_params(spec: &ShaveActSpec) -> (Vec<u8>, Vec<(u64, u64)>) {
 /// oracle blobs: the rope chunk's three input dims land at +0x98/+0xa8/
 /// +0xb8 with HALF-width cos/sin, its single i64 attr at +0xa0-slot
 /// right after the 4 memrefs).
+///
+/// `rows` = 1 declares every memref [n,1,1,1] (the flat row every
+/// oracle blob carries); rows > 1 declares [n,rows,1,1] — the
+/// row-batched softmax probe form (each n-lane row normalized
+/// independently, docs/expf-pins.md).
 pub fn build_act_params_io(
     order: u64,
+    rows: usize,
     ins: &[(u64, usize)],
     outs: &[(u64, usize)],
     attrs: &[u8],
 ) -> (Vec<u8>, Vec<(u64, u64)>) {
+    let ins_dt: Vec<(u64, usize, u32, u32)> =
+        ins.iter().map(|&(a, n)| (a, n, 16, NN_FP16)).collect();
+    let outs_dt: Vec<(u64, usize, u32, u32)> =
+        outs.iter().map(|&(a, n)| (a, n, 16, NN_FP16)).collect();
+    build_act_params_dt_io(order, rows, &ins_dt, &outs_dt, attrs)
+}
+
+/// The dtype-aware params-chunk builder: each memref carries its own
+/// element size in BITS and DataType enum value (the f32-output probe
+/// kernels — softmax_convert_fp32, docs/expf-pins.md).
+pub fn build_act_params_dt_io(
+    order: u64,
+    rows: usize,
+    ins: &[(u64, usize, u32, u32)],
+    outs: &[(u64, usize, u32, u32)],
+    attrs: &[u8],
+) -> (Vec<u8>, Vec<(u64, u64)>) {
     let mut v = Vec::new();
     let mut relocs = Vec::new();
-    let memref = |addr: u64| MemRefData {
+    let memref = |addr: u64, dtype: u32| MemRefData {
         data_addr: addr,
         is_static: 1,
         num_dims: 4,
         dims_addr: 0, // patched by the R_VPU_32 self-reloc
         strides_addr: 0,
-        data_type: NN_FP16,
+        data_type: dtype,
         dims_order: order,
         location: NN_CMX,
     };
-    for (addr, _) in ins.iter().chain(outs.iter()) {
-        let r = memref(*addr);
+    for &(addr, _, _, dtype) in ins.iter().chain(outs.iter()) {
+        let r = memref(addr, dtype);
         v.extend_from_slice(unsafe { std::slice::from_raw_parts(&r as *const _ as *const u8, 40) });
     }
     v.extend_from_slice(attrs);
+    let dims_of = |n: usize| -> [i32; 4] {
+        if rows > 1 {
+            [n as i32, rows as i32, 1, 1]
+        } else {
+            [n as i32, 1, 1, 1]
+        }
+    };
+    let strides_of = |n: usize, bits: u32| -> [i64; 4] {
+        let total_bits = (n * rows * bits as usize) as i64;
+        if rows > 1 {
+            [
+                bits as i64,
+                (n * bits as usize) as i64,
+                total_bits,
+                total_bits,
+            ]
+        } else {
+            [
+                bits as i64,
+                (n * bits as usize) as i64,
+                (n * bits as usize) as i64,
+                (n * bits as usize) as i64,
+            ]
+        }
+    };
     let mut dims_offs = Vec::new();
-    for &(_, n) in ins {
+    for &(_, n, _, _) in ins {
         dims_offs.push(v.len() as u64);
-        for d in [n as i32, 1, 1, 1] {
+        for d in dims_of(n) {
             v.extend_from_slice(&d.to_le_bytes());
         }
     }
     let mut strides_offs = Vec::new();
-    for &(_, n) in ins {
+    for &(_, n, bits, _) in ins {
         strides_offs.push(v.len() as u64);
-        let total_bits = (n * 16) as i64;
-        for s in [16i64, total_bits, total_bits, total_bits] {
+        for s in strides_of(n, bits) {
             v.extend_from_slice(&s.to_le_bytes());
         }
     }
     let mut out_dims_offs = Vec::new();
-    for &(_, n) in outs {
+    for &(_, n, _, _) in outs {
         out_dims_offs.push(v.len() as u64);
-        for d in [n as i32, 1, 1, 1] {
+        for d in dims_of(n) {
             v.extend_from_slice(&d.to_le_bytes());
         }
     }
     let mut out_strides_offs = Vec::new();
-    for &(_, n) in outs {
+    for &(_, n, bits, _) in outs {
         out_strides_offs.push(v.len() as u64);
-        let total_bits = (n * 16) as i64;
-        for s in [16i64, total_bits, total_bits, total_bits] {
+        for s in strides_of(n, bits) {
             v.extend_from_slice(&s.to_le_bytes());
         }
     }
@@ -514,8 +857,22 @@ pub fn assemble_params_section(
 #[derive(Clone, Copy, Debug)]
 pub enum FfnLayer {
     MatMul(DpuMatMulSpec),
-    Swish { n: usize, beta: f32 },
-    RmsNorm { n: usize, eps: f32 },
+    Swish {
+        n: usize,
+        beta: f32,
+    },
+    RmsNorm {
+        n: usize,
+        eps: f32,
+    },
+    /// activation_exp — the prebuilt elementwise exp kernel (the expf
+    /// PROBE layer: no scalar attrs, input/output memrefs only —
+    /// sw_kernel.cpp:1251 Case<VPU::ExpOp>). The reference arm is the
+    /// host f16(exp) DIAGNOSTIC model; the softmax reference uses the
+    /// exhaustively captured kernel table instead (docs/expf-pins.md).
+    Exp {
+        n: usize,
+    },
 }
 
 impl FfnLayer {
@@ -523,14 +880,14 @@ impl FfnLayer {
     pub fn n(&self) -> usize {
         match self {
             FfnLayer::MatMul(m) => m.n,
-            FfnLayer::Swish { n, .. } | FfnLayer::RmsNorm { n, .. } => *n,
+            FfnLayer::Swish { n, .. } | FfnLayer::RmsNorm { n, .. } | FfnLayer::Exp { n } => *n,
         }
     }
     /// The layer's input width.
     pub fn k(&self) -> usize {
         match self {
             FfnLayer::MatMul(m) => m.k,
-            FfnLayer::Swish { n, .. } | FfnLayer::RmsNorm { n, .. } => *n,
+            FfnLayer::Swish { n, .. } | FfnLayer::RmsNorm { n, .. } | FfnLayer::Exp { n } => *n,
         }
     }
 }
@@ -578,7 +935,12 @@ impl<'a> Default for FfnConfig<'a> {
 pub fn ffn_weight(layers: &[FfnLayer], j: usize, n: usize, k: usize, cfg: &FfnConfig) -> f32 {
     let feeds_act = layers
         .get(j + 1)
-        .map(|l| matches!(l, FfnLayer::Swish { .. } | FfnLayer::RmsNorm { .. }))
+        .map(|l| {
+            matches!(
+                l,
+                FfnLayer::Swish { .. } | FfnLayer::RmsNorm { .. } | FfnLayer::Exp { .. }
+            )
+        })
         .unwrap_or(false);
     if feeds_act {
         // Dense {-1, 0, 1}: the row is an integer (exact in f16 up to
@@ -597,7 +959,7 @@ pub fn ffn_weight(layers: &[FfnLayer], j: usize, n: usize, k: usize, cfg: &FfnCo
     let post_act = j > 0
         && matches!(
             layers[j - 1],
-            FfnLayer::Swish { .. } | FfnLayer::RmsNorm { .. }
+            FfnLayer::Swish { .. } | FfnLayer::RmsNorm { .. } | FfnLayer::Exp { .. }
         );
     if post_act && !cfg.random_post_act_weights {
         // One-hot row: the single nonzero at a per-ROW position (keyed
@@ -729,6 +1091,22 @@ pub fn rope_reference(x_row: &[u16], cos: &[u16], sin: &[u16], model: u32) -> Ve
     out
 }
 
+/// The activation_exp kernel's f16 exp, EXHAUSTIVELY captured over the
+/// full f16 domain (`kernel_fixture::EXP_F16_TABLE`, docs/expf-pins.md):
+/// THE exp the softmax reference must use — the kernel's own expf (not
+/// the host's) decides the f16 rounding of every lane's exp, and the
+/// pinned softmax model rounds each exp to f16 before the sum, so the
+/// table entry IS the lane's contribution. The kernel expf is exact on
+/// integer args and carries the recorded ~2e-4 fractional bias class
+/// (4416 inputs where it rounds 1 ulp off the host).
+pub fn kernel_exp_f16(arg: u16) -> u16 {
+    let i = 2 * arg as usize;
+    u16::from_le_bytes([
+        kernel_fixture::EXP_F16_TABLE[i],
+        kernel_fixture::EXP_F16_TABLE[i + 1],
+    ])
+}
+
 /// The mask-aware softmax reference (softmax_inner_mask_aware), one
 /// row: lanes with value <= the threshold (-64992.0) are MASKED —
 /// excluded from the max/sum and (per the padSize semantics,
@@ -752,21 +1130,14 @@ pub fn softmax_mask_reference(row: &[u16], model: u32) -> Vec<u16> {
         .map(|&j| vals[j])
         .fold(f32::NEG_INFINITY, f32::max);
     // THE PIN (hardware-fitted on three captured rows): the ARGUMENT
-    // (x - max) rounds to f16, each exp rounds to f16 (FTZ — subnormal
-    // exps read 0), the sum accumulates the f16 exps in f32 (exact for
-    // f16 addends — order-independent), the quotient is one f16 round
-    // with FTZ on subnormal results. RESIDUAL CLASS (recorded): ~2% of
-    // lanes sit at f16-rounding boundaries where the kernel's OWN expf
-    // (an approximating implementation, not the exact exp) rounds the
-    // exp one ulp differently — one lane in the n=16 capture, zero in
-    // both n=64 captures. The exact expf needs a MoviTools
-    // disassembly of the 10976-B text (the same recorded follow-up as
-    // the swish expf). n=8 (the attention window) is bit-exact on
-    // every dataset run — the pinned envelope the rung-4 gate uses.
-    // the ARGUMENT (x - max) is rounded to f16 first, the exp computed
-    // in f64 and rounded to f16 (all kernel intermediates are f16; the
-    // f64 exp is the accurate value the kernel's expf tracks — the
-    // host's f32 expf diverges at f16-rounding boundaries)
+    // (x - max) rounds to f16, each exp is the KERNEL'S OWN expf
+    // rounded to f16 (the exhaustive activation_exp table — the
+    // fractional-arg residual class is closed, docs/expf-pins.md),
+    // the sum accumulates the f16 exps in f32 (exact for f16
+    // addends — order-independent), the quotient is one f16 round
+    // with FTZ on subnormal results. n=8 (the attention window) was
+    // bit-exact on every dataset run before the table; the table
+    // closes the fractional-arg band on ALL widths.
     let ftz16 = |h: u16| -> u16 {
         if h & 0x7c00 == 0 {
             h & 0x8000
@@ -777,12 +1148,13 @@ pub fn softmax_mask_reference(row: &[u16], model: u32) -> Vec<u16> {
     let exps: Vec<u16> = live
         .iter()
         .map(|&j| {
-            let arg = f16(to_f16(vals[j] - m));
-            let e32 = (arg as f64).exp() as f32;
-            // FTZ: subnormal exps flush to zero (the kernel's f16
-            // convert drops the subnormal tail — hardware-probed on the
-            // integer-arg attention steps)
-            ftz16(to_f16(e32))
+            let arg = to_f16(vals[j] - m);
+            // THE EXP PIN (docs/expf-pins.md): the kernel's OWN expf
+            // (the activation_exp-class implementation, exhaustively
+            // captured in the table), NOT the host exp — the kernel's
+            // ~2e-4 fractional bias flips the f16 rounding on 4416
+            // args. Subnormal exps are 0 in the table (FTZ).
+            ftz16(kernel_exp_f16(arg))
         })
         .collect();
     let sum: f32 = match model {
@@ -828,7 +1200,14 @@ pub fn ffn_reference(layers: &[FfnLayer], input_f16: &[u16], cfg: &FfnConfig) ->
                 let chunks = mm.k_chunks();
                 let feeds_act = layers
                     .get(j + 1)
-                    .map(|l| matches!(l, FfnLayer::Swish { .. } | FfnLayer::RmsNorm { .. }))
+                    .map(|l| {
+                        matches!(
+                            l,
+                            FfnLayer::Swish { .. }
+                                | FfnLayer::RmsNorm { .. }
+                                | FfnLayer::Exp { .. }
+                        )
+                    })
                     .unwrap_or(false);
                 let mut partials: Vec<Vec<u16>> = Vec::with_capacity(chunks.len());
                 let mut off = 0usize;
@@ -882,6 +1261,18 @@ pub fn ffn_reference(layers: &[FfnLayer], input_f16: &[u16], cfg: &FfnConfig) ->
                     .map(|(i, &h)| {
                         let g = to_f16(ffn_gamma(i));
                         rms_reference(h, g, acc)
+                    })
+                    .collect();
+            }
+            // The DIAGNOSTIC host model (f16(exp(x)) in f32, one round):
+            // the probe harness only needs the dump; the softmax
+            // reference uses the captured kernel table.
+            FfnLayer::Exp { .. } => {
+                x = x
+                    .iter()
+                    .map(|&h| {
+                        let xf = f16(h);
+                        to_f16(xf.exp())
                     })
                     .collect();
             }
@@ -1030,6 +1421,17 @@ pub fn build_ffn_blob(layers: &[FfnLayer], cfg: &FfnConfig) -> Vec<u8> {
                     out_addr: out,
                     act: Some(ShaveActSpec::rms_norm(*n, act_addr, out, gamma, *eps)),
                     gamma_addr: gamma,
+                });
+                act_regions.push(out);
+            }
+            FfnLayer::Exp { n } => {
+                let out = next(align_up(*n, 16) * 2);
+                plans.push(LayerPlan {
+                    act_addr,
+                    partials: vec![],
+                    out_addr: out,
+                    act: Some(ShaveActSpec::exp(*n, act_addr, out)),
+                    gamma_addr: 0,
                 });
                 act_regions.push(out);
             }
@@ -1523,7 +1925,10 @@ pub fn build_ffn_blob(layers: &[FfnLayer], cfg: &FfnConfig) -> Vec<u8> {
     ];
     for j in 0..layers.len() {
         let s = chunks[j].len();
-        let is_act = matches!(layers[j], FfnLayer::Swish { .. } | FfnLayer::RmsNorm { .. });
+        let is_act = matches!(
+            layers[j],
+            FfnLayer::Swish { .. } | FfnLayer::RmsNorm { .. } | FfnLayer::Exp { .. }
+        );
         if is_act {
             // b_out(j) for an act layer: the invocation posts; the consumer
             // is the next layer's partials (or the result DMA).
@@ -2369,6 +2774,20 @@ mod kernel_fixture {
     /// softmax_inner_mask_aware.4000xx.elf .text (10976 B), verbatim —
     /// byte-identical to the GQA oracle blob's ranges 12/13 windows.
     pub const SOFTMAX_MASK_TEXT: &[u8; 10976] = include_bytes!("act_softmax_mask_text.bin");
+    /// THE EXHAUSTIVE exp TABLE: the activation_exp.4000xx kernel's
+    /// output for EVERY f16 input bit pattern (65536 u16 LE, indexed
+    /// by the input bits), captured 2026-11-28 by feeding all 65536
+    /// patterns through one `exp@65536` probe blob on
+    /// /dev/accel/accel0 (docs/expf-pins.md). The kernel's expf is
+    /// EXACT on integer args (0/65536 disagreements with the host)
+    /// and rounds 1 ulp off the host f16(exp) on 4416 fractional
+    /// inputs (3392 one-ulp + 1023 at the mantissa-1023 rounding
+    /// boundary) — the recorded ~2e-4 relative bias class. Subnormal
+    /// exps flush to zero (exp(-11) = 0), exp(0) = 1.0 exactly. This
+    /// table is the softmax reference's exp: the pinned softmax model
+    /// rounds every exp to f16 BEFORE the sum, so the f16-rounded exp
+    /// IS the value the kernel contributes to the normalization.
+    pub const EXP_F16_TABLE: &[u8; 131072] = include_bytes!("exp_f16_table.bin");
     /// THE EXHAUSTIVE swish TABLE: the activation_swish.4000xx kernel's
     /// output for EVERY f16 input bit pattern (65536 u16 LE, indexed by
     /// the input bits), captured 2026-11-28 by feeding all 65536
@@ -2385,6 +2804,18 @@ mod kernel_fixture {
     /// the table agrees with the formula model 65536/65536 (the pinned
     /// band the rung-2 gates used).
     pub const SWISH_F16_TABLE: &[u8; 131072] = include_bytes!("swish_f16_table.bin");
+    /// activation_exp.4000xx.elf .text (3840 B), verbatim — the
+    /// elementwise exp kernel (the expf probe: sw_kernel.cpp:1251).
+    pub const EXP_TEXT: &[u8; 3840] = include_bytes!("act_exp_text.bin");
+    /// softmax_convert_fp32.5000xx.elf .text (13824 B), verbatim — the
+    /// f16-in/f32-OUT softmax (sw_kernel.cpp:998): the expf probe that
+    /// reveals the softmax family's f32 exp at FULL precision (the f16
+    /// softmax can only show 11 bits of it — docs/expf-pins.md).
+    pub const SOFTMAX_CFP32_TEXT: &[u8; 13824] = include_bytes!("act_softmax_cfp32_text.bin");
+    /// softmaxFp32.4000xx.elf .text (16512 B), verbatim — the f32-in/f32-OUT
+    /// softmax (sw_kernel.cpp:1003): contains the SCALAR libm expf — the
+    /// expf-precision probe (docs/expf-pins.md).
+    pub const SOFTMAX_FP32_TEXT: &[u8; 16512] = include_bytes!("act_softmax_fp32_text.bin");
 }
 
 #[cfg(test)]
