@@ -535,6 +535,28 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        "exec-rope" => {
+            // The RoPE gate (rung 4): the prebuilt rope_ilv SHAVE kernel
+            // (interleaved rotary embedding), standalone, bit-exact vs
+            // rope_reference. ZEOLITE_ROPE_N = row width (default 256),
+            // ZEOLITE_ROPE_MODEL = the reference's f16 rounding model
+            // (probe hook; 1 = the hardware pin: TRUE f16 arithmetic —
+            // each product rounded to f16, then the f16 add/sub).
+            let n: usize = std::env::var("ZEOLITE_ROPE_N")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(256);
+            let model: u32 = std::env::var("ZEOLITE_ROPE_MODEL")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(1);
+            let ctx = open_vpu_context("exec-rope");
+            let ok = run_rope_blob(&ctx, n, model);
+            println!("exec-rope (n={n}, model {model}): {}", ok_str(ok));
+            if !ok {
+                std::process::exit(1);
+            }
+        }
         "decode" => {
             // The KV WINDOW DECODE gate (LLM ladder rung 3,
             // docs/decode-window.md): the static-shape decode blob with
@@ -1755,6 +1777,333 @@ fn run_ffn_blob(
 /// the new K/V pair is APPENDED into the history buffer at slot t (the
 /// conceptual Concat, done on copy-back). The final gate: the history
 /// buffer equals the reference append built from the expected outputs.
+/// The rope_ilv hardware gate (rung 4 gate a): builds the standalone
+/// RoPE blob, feeds the input/cos/sin rows, and checks the kernel's
+/// output BIT-EXACTLY against `rope_reference`. Two datasets:
+///   1 (gate): integer x in [-4,4) x dyadic cos/sin in [-1,1) (k/16)
+///      — the exact-arithmetic contract class.
+///   2 (probe): arbitrary f16 bits for all three rows — pins the f16
+///      rounding model (ZEOLITE_ROPE_MODEL selects the reference's
+///      model: 0 = f32 products + ONE round, 1 = f16-rounded products).
+/// ZEOLITE_ROPE_N selects the row width (default 256; 128 = head_dim).
+fn f16_str(h: u16) -> f32 {
+    let sign = ((h >> 15) & 1) as u32;
+    let exp = ((h >> 10) & 0x1f) as i32;
+    let mant = (h & 0x3ff) as u32;
+    if exp == 0 && mant == 0 {
+        return if sign == 1 { -0.0 } else { 0.0 };
+    }
+    if exp == 31 {
+        return f32::NAN;
+    }
+    f32::from_bits((sign << 31) | (((exp - 15 + 127) as u32) << 23) | (mant << 13))
+}
+
+fn run_rope_blob(
+    ctx: &Arc<zeolite::vpu::device_context::VpuDeviceContext>,
+    n: usize,
+    model: u32,
+) -> bool {
+    use std::os::raw::c_void;
+
+    use zeolite::vpu::command::inference_execute::VpuInferenceExecute;
+    use zeolite::vpu::command::job::VpuJob;
+    use zeolite::vpu::command_queue::{self, Priority};
+    use zeolite::workload_rope::{
+        build_rope_blob, RopeSpec, ROPE_COS, ROPE_INPUT, ROPE_OUTPUT, ROPE_SIN,
+    };
+    use zeolite::workload_shave_act::rope_reference;
+
+    let in_bytes = n * 2;
+    let half_bytes = n * 2; // the cos/sin rows are n wide (pre-interleaved)
+    let spec = RopeSpec { n };
+    let blob = build_rope_blob(&spec);
+
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let in_ptr = ctx.create_mem_alloc(
+            in_bytes,
+            zeolite::vpu::buffer_object::BoType::CACHED_DMA,
+            zeolite::vpu::buffer_object::Location::Internal,
+        );
+        let cos_ptr = ctx.create_mem_alloc(
+            half_bytes,
+            zeolite::vpu::buffer_object::BoType::CACHED_DMA,
+            zeolite::vpu::buffer_object::Location::Internal,
+        );
+        let sin_ptr = ctx.create_mem_alloc(
+            half_bytes,
+            zeolite::vpu::buffer_object::BoType::CACHED_DMA,
+            zeolite::vpu::buffer_object::Location::Internal,
+        );
+        let out_ptr = ctx.create_mem_alloc(
+            in_bytes,
+            zeolite::vpu::buffer_object::BoType::CACHED_DMA,
+            zeolite::vpu::buffer_object::Location::Internal,
+        );
+        assert!(
+            !in_ptr.is_null() && !cos_ptr.is_null() && !sin_ptr.is_null() && !out_ptr.is_null(),
+            "user buffer alloc failed"
+        );
+
+        let mut graph = zeolite::elf_parser::Graph::new(
+            ctx.clone(),
+            zeolite::elf_parser::GraphDesc {
+                format: zeolite::elf_parser::ZeGraphFormat::Native,
+                flags: 0,
+                input: blob.to_vec(),
+            },
+        );
+        let factory: zeolite::elf_parser::HostParsedInferenceFactory =
+            zeolite::vpux_hpi::hpi_factory;
+        let mut log = String::new();
+        graph
+            .initialize(&mut log, &factory)
+            .expect("graph initialize failed");
+
+        let arg_name = |p: &zeolite::elf_parser::GraphArgumentProperties| -> String {
+            p.name
+                .iter()
+                .take_while(|&&c| c != 0)
+                .map(|&c| c as char)
+                .collect()
+        };
+        let props: Vec<zeolite::elf_parser::GraphArgumentProperties> =
+            graph.argument_properties().to_vec();
+        for (i, prop) in props.iter().enumerate() {
+            let ptr = match (prop.type_, arg_name(prop).as_str()) {
+                (zeolite::elf_parser::ZeGraphArgumentType::Input, ROPE_INPUT) => in_ptr,
+                (zeolite::elf_parser::ZeGraphArgumentType::Input, ROPE_COS) => cos_ptr,
+                (zeolite::elf_parser::ZeGraphArgumentType::Input, ROPE_SIN) => sin_ptr,
+                (zeolite::elf_parser::ZeGraphArgumentType::Output, ROPE_OUTPUT) => out_ptr,
+                (t, nm) => panic!("unexpected graph argument '{nm}' ({t:?})"),
+            };
+            graph.set_argument_property(i as u32, ptr as usize);
+        }
+        graph.parser_initialize().expect("parser initialize failed");
+
+        let prof_bo = ctx
+            .create_untracked_buffer_object(
+                zeolite::vpu::command::get_fw_data_cache_align(
+                    zeolite::workload_shave::SHAVE_PROFILING_BYTES,
+                ),
+                zeolite::vpu::buffer_object::BoType::CACHED_DMA,
+            )
+            .expect("profiling BO");
+        let query = zeolite::vpu::command::inference_execute::GraphProfilingQuery {
+            bo: Some(prof_bo.clone()),
+            query_ptr: prof_bo.get_base_pointer() as usize,
+            size: zeolite::workload_shave::SHAVE_PROFILING_BYTES as u64,
+        };
+
+        let mut queue = command_queue::create(
+            ctx.as_ref(),
+            Priority::Normal,
+            command_queue::mode_flags::DEFAULT,
+        )
+        .expect("VPUDeviceQueue::create failed");
+        let preemption_buffer = if ctx.is_preemption_buffer_supported() {
+            ctx.preemption_cache_acquire()
+        } else {
+            None
+        };
+
+        // ZEOLITE_ROPE_INPUT=file:<prefix>: read x/cos/sin from
+        // <prefix>.x/.cos/.sin (f16 LE), run ONCE, dump the raw output
+        // (the model-pinning probe mode).
+        if let Ok(prefix) = std::env::var("ZEOLITE_ROPE_INPUT") {
+            let prefix = prefix.trim_start_matches("file:");
+            let read_f16 = |p: String| -> Vec<u16> {
+                std::fs::read(p)
+                    .expect("probe input file")
+                    .chunks_exact(2)
+                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .collect()
+            };
+            let x_row = read_f16(format!("{prefix}.x"));
+            let cos = read_f16(format!("{prefix}.cos"));
+            let sin = read_f16(format!("{prefix}.sin"));
+            assert_eq!(x_row.len(), n);
+            assert_eq!(cos.len(), n);
+            assert_eq!(sin.len(), n);
+            unsafe {
+                let write = |ptr: *mut c_void, vals: &[u16]| {
+                    let v = std::slice::from_raw_parts_mut(ptr as *mut u8, vals.len() * 2);
+                    for (k, val) in vals.iter().enumerate() {
+                        v[2 * k..2 * k + 2].copy_from_slice(&val.to_le_bytes());
+                    }
+                };
+                write(in_ptr, &x_row);
+                write(cos_ptr, &cos);
+                write(sin_ptr, &sin);
+                std::ptr::write_bytes(out_ptr as *mut u8, 0, in_bytes);
+            }
+            let cmd: Arc<VpuInferenceExecute> = graph
+                .allocate_graph_execute_command(Some(&query))
+                .expect("createInferenceExecuteCommand failed");
+            let mut job = VpuJob::new(ctx.clone());
+            assert!(job.append_command(cmd));
+            assert!(job.close_commands());
+            assert!(job.update_on_submit());
+            if let Some(preempt) = &preemption_buffer {
+                job.add_preemption_buffer(preempt);
+            }
+            assert!(queue.submit(&mut job), "queue submit failed");
+            let deadline = monotonic_ns() + (TIMEOUT_MS as i64) * 1_000_000;
+            assert!(
+                job.wait_for_completion(deadline),
+                "waitForCompletion failed"
+            );
+            assert!(job.is_success(), "probe job failed: {}", job.get_status());
+            let out_f16: Vec<u16> = unsafe {
+                let v = std::slice::from_raw_parts(out_ptr as *const u8, in_bytes);
+                (0..n)
+                    .map(|k| u16::from_le_bytes(v[2 * k..2 * k + 2].try_into().unwrap()))
+                    .collect()
+            };
+            println!("probe output:");
+            for (i, v) in out_f16.iter().enumerate() {
+                println!("  out[{i:3}] = {v:#06x} ({})", f16_str(*v));
+            }
+            return true;
+        }
+
+        let mut all_ok = true;
+        for dataset in 0u32..2 {
+            let mut state = 0x1234_5678u32 ^ dataset.wrapping_mul(0x9E37_79B9);
+            let mut step_state = |state: &mut u32| -> u16 {
+                *state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (*state >> 16) as u16
+            };
+            let mut next_f16 = |state: &mut u32, range: u32, div: f32, off: f32| -> u16 {
+                *state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let x = ((*state >> 8) % range) as i32 as f32 / div + off;
+                zeolite::workload_dpu::f32_to_f16_bits_generic_pub(x)
+            };
+            // dataset 0: integer x, dyadic cos/sin; dataset 1: arbitrary
+            // f16-bit rows (the model-separating probe).
+            let x_row: Vec<u16> = (0..n)
+                .map(|_| {
+                    if dataset == 0 {
+                        next_f16(&mut state, 9, 1.0, -4.0)
+                    } else {
+                        // finite random f16 (the NaN/Inf input class is
+                        // outside the pinned domain: the kernel
+                        // saturates where f32 arithmetic gives NaN)
+                        let r = step_state(&mut state);
+                        (r & 0x8000) | (((((r >> 10) & 0x7) + 11) as u16) << 10) | (r & 0x3ff)
+                    }
+                })
+                .collect();
+            // The cos/sin rows are n wide. The GATE dataset
+            // pre-interleaves them (each pair's value duplicated — the
+            // OV frontend's own convention); the PROBE dataset uses
+            // arbitrary bits per element.
+            let (cos, sin): (Vec<u16>, Vec<u16>) = if dataset == 0 {
+                let mut base_cos = Vec::with_capacity(n / 2);
+                let mut base_sin = Vec::with_capacity(n / 2);
+                for _ in 0..n / 2 {
+                    base_cos.push(next_f16(&mut state, 33, 16.0, -1.0));
+                    base_sin.push(next_f16(&mut state, 33, 16.0, -1.0));
+                }
+                let interleave =
+                    |base: &[u16]| -> Vec<u16> { (0..n).map(|j| base[j / 2]).collect() };
+                (interleave(&base_cos), interleave(&base_sin))
+            } else {
+                // finite random f16s (full 11-bit mantissa, exp in
+                // [-4, 4): the model-separating domain, no NaN/Inf)
+                let mut rand_finite = |state: &mut u32| -> u16 {
+                    let r = step_state(state);
+                    let sign = r & 0x8000;
+                    let mant = r & 0x03ff;
+                    let exp = ((r >> 10) & 0x7) as i32 + 11; // [-4, 4)
+                    (sign | ((exp as u16) << 10) | mant) as u16
+                };
+                (
+                    (0..n).map(|_| rand_finite(&mut state)).collect(),
+                    (0..n).map(|_| rand_finite(&mut state)).collect(),
+                )
+            };
+            let expected = rope_reference(&x_row, &cos, &sin, model);
+
+            unsafe {
+                let write = |ptr: *mut c_void, vals: &[u16]| {
+                    let v = std::slice::from_raw_parts_mut(ptr as *mut u8, vals.len() * 2);
+                    for (k, val) in vals.iter().enumerate() {
+                        v[2 * k..2 * k + 2].copy_from_slice(&val.to_le_bytes());
+                    }
+                };
+                write(in_ptr, &x_row);
+                write(cos_ptr, &cos);
+                write(sin_ptr, &sin);
+                std::ptr::write_bytes(out_ptr as *mut u8, 0, in_bytes);
+            }
+
+            let cmd: Arc<VpuInferenceExecute> = graph
+                .allocate_graph_execute_command(Some(&query))
+                .expect("createInferenceExecuteCommand failed");
+            let mut job = VpuJob::new(ctx.clone());
+            assert!(job.append_command(cmd));
+            assert!(job.close_commands());
+            assert!(job.update_on_submit());
+            if let Some(preempt) = &preemption_buffer {
+                job.add_preemption_buffer(preempt);
+            }
+            let t0 = std::time::Instant::now();
+            if !queue.submit(&mut job) {
+                eprintln!("exec-rope: queue submit failed (dataset {dataset})");
+                return false;
+            }
+            let deadline = monotonic_ns() + (TIMEOUT_MS as i64) * 1_000_000;
+            assert!(
+                job.wait_for_completion(deadline),
+                "waitForCompletion failed"
+            );
+            let dt = t0.elapsed();
+            let status = job.get_status();
+            if !job.is_success() {
+                println!("exec-rope: job FAILED (dataset {dataset}), status {status}");
+                return false;
+            }
+
+            let out_f16: Vec<u16> = unsafe {
+                let v = std::slice::from_raw_parts(out_ptr as *const u8, in_bytes);
+                (0..n)
+                    .map(|k| u16::from_le_bytes(v[2 * k..2 * k + 2].try_into().unwrap()))
+                    .collect()
+            };
+            let mismatches = out_f16
+                .iter()
+                .zip(expected.iter())
+                .filter(|(a, b)| a != b)
+                .count();
+            let tag = if dataset == 0 {
+                "gate (int x dyadic)"
+            } else {
+                "probe (random f16)"
+            };
+            println!(
+                "exec-rope dataset {dataset} ({tag}, n={n}, model {model}): {}/{} bit-exact, {dt:?}",
+                n - mismatches,
+                n
+            );
+            if mismatches > 0 {
+                let shown: Vec<(usize, u16, u16)> = out_f16
+                    .iter()
+                    .zip(expected.iter())
+                    .enumerate()
+                    .filter(|(_, (a, b))| a != b)
+                    .take(6)
+                    .map(|(i, (a, b))| (i, *a, *b))
+                    .collect();
+                println!("  first mismatches (idx, hw, ref): {shown:?}");
+                all_ok = false;
+            }
+        }
+        all_ok
+    }));
+    matches!(result, Ok(true))
+}
+
 fn run_decode_blob(
     ctx: &Arc<zeolite::vpu::device_context::VpuDeviceContext>,
     blob: &[u8],

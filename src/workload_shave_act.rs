@@ -111,6 +111,9 @@ pub const ORDER_RMS: u64 = 0x4321;
 /// the-SUM form the primitive chain (ReduceSum -> Add(eps) -> Sqrt)
 /// fuses to; the oracle's rms blob carries exactly this mode.
 pub const EPS_MODE_ADD_SUM: i64 = 3;
+/// IE::RoPEMode INTERLEAVED = 1 (IE/attributes.td:746-750) — the rope_ilv
+/// kernel's single i64 attr (sw_kernel.cpp:3285-3292).
+pub const ROPE_MODE_INTERLEAVED: i64 = 1;
 
 // --- the prebuilt kernels ------------------------------------------------------------
 
@@ -120,6 +123,10 @@ pub const EPS_MODE_ADD_SUM: i64 = 3;
 pub enum ActKernel {
     Swish,
     RmsNorm,
+    /// rope_ilv — the interleaved rotary-embedding kernel (rung 4; the
+    /// oracle blob /tmp/opencode/zattn_rope.blob pins its ABI: 4 memrefs
+    /// input/cos/sin/output + ONE i64 attr = IE::RoPEMode, INTERLEAVED=1).
+    RopeIlv,
 }
 
 impl ActKernel {
@@ -130,6 +137,7 @@ impl ActKernel {
         match self {
             ActKernel::Swish => kernel_fixture::SWISH_TEXT,
             ActKernel::RmsNorm => kernel_fixture::RMS_TEXT,
+            ActKernel::RopeIlv => kernel_fixture::ROPE_ILV_TEXT,
         }
     }
     /// code_size = the prebuilt .text length (the range's code_size field;
@@ -143,6 +151,7 @@ impl ActKernel {
         match self {
             ActKernel::Swish => 0,
             ActKernel::RmsNorm => ACT_TEXT_WINDOW_ALIGN,
+            ActKernel::RopeIlv => 2 * ACT_TEXT_WINDOW_ALIGN,
         }
     }
     /// The dimsOrder every memref of this kernel's params carries (the
@@ -151,6 +160,8 @@ impl ActKernel {
         match self {
             ActKernel::Swish => ORDER_NHWC,
             ActKernel::RmsNorm => ORDER_RMS,
+            // the rope oracle blob carries 0x4321 on every memref
+            ActKernel::RopeIlv => ORDER_RMS,
         }
     }
 }
@@ -173,6 +184,10 @@ pub struct ShaveActSpec {
     pub eps: f32,
     /// RmsNorm: IE::EpsMode (i64 attr; ADD_SUM = 3).
     pub eps_mode: i64,
+    /// RopeIlv: the cos cache row CMX region (n/2 elements).
+    pub cos_addr: u64,
+    /// RopeIlv: the sin cache row CMX region (n/2 elements).
+    pub sin_addr: u64,
 }
 
 impl ShaveActSpec {
@@ -186,6 +201,8 @@ impl ShaveActSpec {
             gamma_addr: 0,
             eps: 0.0,
             eps_mode: 0,
+            cos_addr: 0,
+            sin_addr: 0,
         }
     }
     pub fn rms_norm(n: usize, in_addr: u64, out_addr: u64, gamma_addr: u64, eps: f32) -> Self {
@@ -198,6 +215,25 @@ impl ShaveActSpec {
             gamma_addr,
             eps,
             eps_mode: EPS_MODE_ADD_SUM,
+            cos_addr: 0,
+            sin_addr: 0,
+        }
+    }
+
+    /// The interleaved RoPE invocation (rope_ilv): one row of n elements
+    /// rotated by the cos/sin row of n/2 (IE::RoPEMode INTERLEAVED = 1).
+    pub fn rope_ilv(n: usize, in_addr: u64, out_addr: u64, cos_addr: u64, sin_addr: u64) -> Self {
+        Self {
+            kernel: ActKernel::RopeIlv,
+            n,
+            in_addr,
+            out_addr,
+            beta: 0.0,
+            gamma_addr: 0,
+            eps: 0.0,
+            eps_mode: ROPE_MODE_INTERLEAVED,
+            cos_addr,
+            sin_addr,
         }
     }
 
@@ -229,11 +265,63 @@ pub struct MemRefData {
 /// [dims/strides arrays per memref, inputs then outputs]. The dims array
 /// is [Z,1,1,1] and the strides array is IN BITS [16, Z*16 x3].
 pub fn build_act_params(spec: &ShaveActSpec) -> (Vec<u8>, Vec<(u64, u64)>) {
-    let mut v = Vec::new();
-    let mut relocs = Vec::new();
     // dimsOrder is the compiler's PER-KERNEL choice (both oracle blobs
     // carry one value throughout): swish 0x2431, rms_norm 0x4321.
     let order = spec.kernel.dims_order();
+    // Memrefs in the compiler's operand order: inputs first (rms_norm's
+    // gamma is an INPUT — its dims/strides land in the input group),
+    // then outputs. Each entry is (CMX address, ELEMENT COUNT) — the
+    // rope kernel's cos/sin memrefs are HALF the row width.
+    let (ins, outs): (Vec<(u64, usize)>, Vec<(u64, usize)>) = match spec.kernel {
+        ActKernel::Swish => (vec![(spec.in_addr, spec.n)], vec![(spec.out_addr, spec.n)]),
+        ActKernel::RmsNorm => (
+            vec![(spec.in_addr, spec.n), (spec.gamma_addr, spec.n)],
+            vec![(spec.out_addr, spec.n)],
+        ),
+        // cos/sin are PER-OUTPUT-ELEMENT rows (n wide): out[j] uses
+        // (cos[j], sin[j]) — hardware-probed (the pair's two outputs
+        // read indices 2i and 2i+1). The OV frontend pre-interleaves
+        // the caches (each pair's value duplicated) before the kernel;
+        // our blobs store the rows pre-interleaved.
+        ActKernel::RopeIlv => (
+            vec![
+                (spec.in_addr, spec.n),
+                (spec.cos_addr, spec.n),
+                (spec.sin_addr, spec.n),
+            ],
+            vec![(spec.out_addr, spec.n)],
+        ),
+    };
+    // The scalar attrs, in the compiler's KernelInfo order, each in its
+    // serialized width (FloatAttr -> 4-B f32, IntegerAttr -> 8-B i64:
+    // sw_kernel_rewriter.cpp addBasicAttrToVector).
+    let mut attrs: Vec<u8> = Vec::new();
+    match spec.kernel {
+        ActKernel::Swish => attrs.extend_from_slice(&spec.beta.to_le_bytes()),
+        ActKernel::RmsNorm => {
+            attrs.extend_from_slice(&spec.eps.to_le_bytes());
+            attrs.extend_from_slice(&spec.eps_mode.to_le_bytes());
+        }
+        // the single i64 RoPEMode attr (the oracle chunk's 0xa0 word)
+        ActKernel::RopeIlv => attrs.extend_from_slice(&spec.eps_mode.to_le_bytes()),
+    }
+    build_act_params_io(order, &ins, &outs, &attrs)
+}
+
+/// The general params-chunk builder: [memrefs][attrs][ALL input dims
+/// arrays][ALL input strides arrays][output dims][output strides]
+/// (kernel_params.cpp serializeCached — pinned by the swish/rms/rope
+/// oracle blobs: the rope chunk's three input dims land at +0x98/+0xa8/
+/// +0xb8 with HALF-width cos/sin, its single i64 attr at +0xa0-slot
+/// right after the 4 memrefs).
+pub fn build_act_params_io(
+    order: u64,
+    ins: &[(u64, usize)],
+    outs: &[(u64, usize)],
+    attrs: &[u8],
+) -> (Vec<u8>, Vec<(u64, u64)>) {
+    let mut v = Vec::new();
+    let mut relocs = Vec::new();
     let memref = |addr: u64| MemRefData {
         data_addr: addr,
         is_static: 1,
@@ -244,60 +332,37 @@ pub fn build_act_params(spec: &ShaveActSpec) -> (Vec<u8>, Vec<(u64, u64)>) {
         dims_order: order,
         location: NN_CMX,
     };
-    // Memrefs in the compiler's operand order: inputs first (rms_norm's
-    // gamma is an INPUT — its dims/strides land in the input group),
-    // then outputs.
-    let mut ins: Vec<MemRefData> = match spec.kernel {
-        ActKernel::Swish => vec![memref(spec.in_addr)],
-        ActKernel::RmsNorm => vec![memref(spec.in_addr), memref(spec.gamma_addr)],
-    };
-    let outs = match spec.kernel {
-        ActKernel::Swish => vec![memref(spec.out_addr)],
-        ActKernel::RmsNorm => vec![memref(spec.out_addr)],
-    };
-    for r in ins.iter().chain(outs.iter()) {
-        v.extend_from_slice(unsafe { std::slice::from_raw_parts(r as *const _ as *const u8, 40) });
+    for (addr, _) in ins.iter().chain(outs.iter()) {
+        let r = memref(*addr);
+        v.extend_from_slice(unsafe { std::slice::from_raw_parts(&r as *const _ as *const u8, 40) });
     }
-    // The scalar attrs, in the compiler's KernelInfo order, each in its
-    // serialized width (FloatAttr -> 4-B f32, IntegerAttr -> 8-B i64:
-    // sw_kernel_rewriter.cpp addBasicAttrToVector).
-    match spec.kernel {
-        ActKernel::Swish => v.extend_from_slice(&spec.beta.to_le_bytes()),
-        ActKernel::RmsNorm => {
-            v.extend_from_slice(&spec.eps.to_le_bytes());
-            v.extend_from_slice(&spec.eps_mode.to_le_bytes());
-        }
-    }
-    // The dims/strides arrays, ALL INPUTS then ALL OUTPUTS, dims for the
-    // whole group before strides (kernel_params.cpp serializeCached —
-    // pinned by both oracle blobs: swish dims@0x54/strides@0x64/dims@
-    // 0x84/strides@0x94; rms dims@0x84,0x94 / strides@0xa4,0xc4 / out
-    // dims@0xe4 / out strides@0xf4).
+    v.extend_from_slice(attrs);
     let mut dims_offs = Vec::new();
-    for _ in 0..ins.len() {
+    for &(_, n) in ins {
         dims_offs.push(v.len() as u64);
-        for d in [spec.n as i32, 1, 1, 1] {
+        for d in [n as i32, 1, 1, 1] {
             v.extend_from_slice(&d.to_le_bytes());
         }
     }
     let mut strides_offs = Vec::new();
-    let total_bits = (spec.n * 16) as i64;
-    for _ in 0..ins.len() {
+    for &(_, n) in ins {
         strides_offs.push(v.len() as u64);
+        let total_bits = (n * 16) as i64;
         for s in [16i64, total_bits, total_bits, total_bits] {
             v.extend_from_slice(&s.to_le_bytes());
         }
     }
     let mut out_dims_offs = Vec::new();
-    for _ in 0..outs.len() {
+    for &(_, n) in outs {
         out_dims_offs.push(v.len() as u64);
-        for d in [spec.n as i32, 1, 1, 1] {
+        for d in [n as i32, 1, 1, 1] {
             v.extend_from_slice(&d.to_le_bytes());
         }
     }
     let mut out_strides_offs = Vec::new();
-    for _ in 0..outs.len() {
+    for &(_, n) in outs {
         out_strides_offs.push(v.len() as u64);
+        let total_bits = (n * 16) as i64;
         for s in [16i64, total_bits, total_bits, total_bits] {
             v.extend_from_slice(&s.to_le_bytes());
         }
@@ -515,6 +580,45 @@ pub fn rms_reference(x: u16, gamma: u16, acc: f32) -> u16 {
     let r = acc.sqrt();
     let ir = f16(to_f16(1.0f32 / r));
     to_f16(f16(to_f16(xf * ir)) * f16(gamma))
+}
+
+/// The interleaved-RoPE reference (rope_ilv), one row: pair (2i, 2i+1)
+/// rotated by (cos[i], sin[i]):
+///   out[2i]   = x[2i]*cos[i] - x[2i+1]*sin[i]
+///   out[2i+1] = x[2i+1]*cos[i] + x[2i]*sin[i]
+/// The f16 rounding model is probe-selectable (the rung-2 method):
+/// model 1 (the HARDWARE PIN, probed bit-exact 256/256 on finite
+/// random f16): TRUE f16 arithmetic — each product rounded to f16,
+/// then the add/sub as an IEEE f16 op (exact difference of two f16 in
+/// f32, one RNE round). model 0 (f32 products + ONE round) coincides
+/// on the integer x dyadic gate dataset but diverges on ~1/3 of
+/// arbitrary f16 rows (173/256 on the probe) — it is NOT the kernel.
+/// Non-finite inputs are outside the pinned domain (the kernel
+/// saturates to +-inf where f32 arithmetic yields NaN).
+pub fn rope_reference(x_row: &[u16], cos: &[u16], sin: &[u16], model: u32) -> Vec<u16> {
+    let f16 = crate::workload_dpu::f16_bits_to_f32_pub;
+    let to_f16 = crate::workload_dpu::f32_to_f16_bits_generic_pub;
+    // cos/sin are PER-OUTPUT-ELEMENT rows (hardware-probed): out[j]
+    // uses (cos[j], sin[j]); pair i's two outputs read 2i and 2i+1.
+    assert_eq!(x_row.len(), cos.len());
+    assert_eq!(cos.len(), sin.len());
+    let mut out = vec![0u16; x_row.len()];
+    for i in 0..x_row.len() / 2 {
+        let (a, b) = (f16(x_row[2 * i]), f16(x_row[2 * i + 1]));
+        let (ce, se) = (f16(cos[2 * i]), f16(sin[2 * i]));
+        let (co, so) = (f16(cos[2 * i + 1]), f16(sin[2 * i + 1]));
+        let (even, odd) = match model {
+            0 => (to_f16(a * ce - b * se), to_f16(b * co + a * so)),
+            1 => (
+                to_f16(f16(to_f16(a * ce)) - f16(to_f16(b * se))),
+                to_f16(f16(to_f16(b * co)) + f16(to_f16(a * so))),
+            ),
+            _ => panic!("unknown rope model {model}"),
+        };
+        out[2 * i] = even;
+        out[2 * i + 1] = odd;
+    }
+    out
 }
 
 /// The chain CPU reference under the actual dataflow's numerics: MatMul
@@ -2066,6 +2170,9 @@ mod kernel_fixture {
     pub const SWISH_TEXT: &[u8; 2032] = include_bytes!("act_swish_text.bin");
     /// rms_norm.4000xx.elf .text (3712 B), verbatim.
     pub const RMS_TEXT: &[u8; 3712] = include_bytes!("act_rms_text.bin");
+    /// rope_ilv.4000xx.elf .text (4400 B), verbatim — byte-identical to
+    /// the oracle blob's shave.text (the zattn_rope full-match pin).
+    pub const ROPE_ILV_TEXT: &[u8; 4400] = include_bytes!("act_rope_ilv_text.bin");
 }
 
 #[cfg(test)]

@@ -20,5 +20,6 @@ pub mod workload_decode;
 pub mod workload_dpu;
 pub mod workload_dpu_gen;
 pub mod workload_dpu_mm;
+pub mod workload_rope;
 pub mod workload_shave;
 pub mod workload_shave_act;
