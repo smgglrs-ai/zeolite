@@ -383,6 +383,59 @@ def conv_chain_impl(relu_after) -> bytes:
     return model(g)
 
 
+def conv_relu_pool() -> bytes:
+    """The stage11-maxpool gate model: Conv -> Relu -> MaxPool — the
+    MNIST conv1 prefix pattern with the pool at the chain TAIL (the
+    supported envelope: the pool is a native NCETaskType::MAXPOOL DPU
+    task; docs/real-models.md §5). [1,16,8,8] f16 -> Conv(16->16, 3x3,
+    s1, p1, bias) -> Relu -> MaxPool 2x2 s2 -> [1,16,4,4]. The pool's
+    input is the relu'd conv's ODU output (16 channels — the z-line
+    chaining contract); the result DMA gathers the pool's packed output.
+    Same exact-integer weights/bias contract as conv_chain (pooling
+    copies bits verbatim — no rounding at all in the pool layer)."""
+    rng_state = 0x5EED22
+
+    def rng() -> int:
+        nonlocal rng_state
+        rng_state = (rng_state * 1664525 + 1013904223) & 0xFFFFFFFF
+        return rng_state
+
+    def weights_tensor(name: str, o: int, i: int, kh: int, kw: int) -> bytes:
+        data = bytearray()
+        for _ in range(o * i * kh * kw):  # OIYX
+            data += struct.pack("<e", float(rng() % 3 - 1))
+        return tensor_raw(name, FLOAT16, [o, i, kh, kw], bytes(data))
+
+    def bias_tensor(name: str, n: int) -> bytes:
+        data = b"".join(struct.pack("<e", float(rng() % 3 - 1)) for _ in range(n))
+        return tensor_raw(name, FLOAT16, [n], data)
+
+    pool_attrs = (
+        attr_ints("kernel_shape", [2, 2]),
+        attr_ints("strides", [2, 2]),
+        attr_ints("pads", [0, 0, 0, 0]),
+        attr_int("ceil_mode", 0),
+    )
+    nodes = [
+        node("Conv_0", "Conv", ["input", "conv0.weight", "conv0.bias"], ["mid0_c"],
+             conv_attrs([1, 1, 1, 1], [1, 1])),
+        node("Conv_0_relu", "Relu", ["mid0_c"], ["mid0"]),
+        node("Pool_0", "MaxPool", ["mid0"], ["output"], pool_attrs),
+    ]
+    inits = [
+        weights_tensor("conv0.weight", 16, 16, 3, 3),
+        bias_tensor("conv0.bias", 16),
+    ]
+    g = graph(
+        "conv-relu-pool",
+        nodes,
+        [value_info("input", FLOAT16, [1, 16, 8, 8])],
+        [value_info("output", FLOAT16, [1, 16, 4, 4])],
+        inits,
+    )
+    return model(g)
+
+
 def main() -> None:
     os.makedirs(OUT_DIR, exist_ok=True)
     for name, data in [
@@ -391,6 +444,7 @@ def main() -> None:
         ("compile_gate.onnx", compile_gate()),
         ("conv_chain.onnx", conv_chain()),
         ("conv_chain_relu.onnx", conv_chain_relu()),
+        ("conv_relu_pool.onnx", conv_relu_pool()),
         ("corrupt.onnx", corrupt()),
         ("matmul.onnx", matmul()),
     ]:

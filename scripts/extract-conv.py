@@ -309,6 +309,27 @@ def main():
         "because only C_in=4 is hardware-proven on the cm-compressed "
         "path — C_in 1..3 mismatch (probed 2026-11-27, docs/real-models.md).",
     )
+    ap.add_argument(
+        "--pad-out-channels",
+        type=int,
+        default=None,
+        metavar="N",
+        help="zero-pad C_out up to N channels (numerically identical). "
+        "Needed when the conv feeds a MaxPool: pooled intermediates must "
+        "be a multiple of 16 for the NCE z-line chaining contract.",
+    )
+    ap.add_argument(
+        "--maxpool",
+        nargs=4,
+        type=int,
+        default=None,
+        metavar=("KH", "KW", "SH", "SW"),
+        help="keep the pool following the conv (through its Relu, if any) "
+        "as a MaxPool node — the native NCETaskType::MAXPOOL DPU task. "
+        "The pool must be unpadded (the IDU zero-pad wins the max "
+        "against negative data — the npu_compiler's own workaround is a "
+        "slice+concat, not compiled here).",
+    )
     args = ap.parse_args()
 
     g = parse_model(open(args.src, "rb").read())
@@ -387,6 +408,34 @@ def main():
             f"model — the extraction never invents activations"
         )
 
+    # Zero-pad the output-channel dimension (OIYX: channel is dim 0).
+    out_c_real = out_c
+    if args.pad_out_channels is not None:
+        if args.pad_out_channels < out_c:
+            sys.exit(f"--pad-out-channels {args.pad_out_channels} < C_out {out_c}")
+        padded = args.pad_out_channels
+        if padded > out_c:
+            elem = struct.Struct("<f")
+            rows = [wbytes[j * 4 : j * 4 + 4] for j in range(len(wbytes) // 4)]
+            newrows = []
+            for o in range(padded):
+                for i in range(in_c):
+                    for ky in range(kh):
+                        for kx in range(kw):
+                            src = ((o * in_c + i) * kh + ky) * kw + kx if o < out_c else None
+                            newrows.append(rows[src] if src is not None else elem.pack(0.0))
+            wbytes = b"".join(newrows)
+            out_c = padded
+        if bias_bytes is not None and len(bias_bytes) == out_c_real * 4:
+            bias_bytes = bias_bytes + b"\x00" * (4 * (out_c - out_c_real))
+        # A --maxpool extraction requires the pool's channels to be a
+        # multiple of 16 (the z-line chaining contract).
+        if args.maxpool is not None and out_c % 16 != 0:
+            sys.exit(
+                f"--maxpool with C_out {out_c}: pooled intermediates must be a "
+                f"multiple of 16 — use --pad-out-channels"
+            )
+
     # Input dims: from the source model's value info, optionally cropped.
     src_in = next((v for v in g["inputs"] if v["name"] == conv["inputs"][0]), None)
     if src_in is None or any(d is None for d in src_in["dims"]) or len(src_in["dims"]) != 4:
@@ -431,6 +480,13 @@ def main():
         out_h = out_extent(h, kh, strides[0], dilations[0], pads[0], pads[2])
         out_w = out_extent(wd, kw, strides[1], dilations[1], pads[1], pads[3])
 
+    if args.maxpool is not None:
+        kh_, kw_, sh_, sw_ = args.maxpool
+        if out_h < kh_ or out_w < kw_:
+            sys.exit(f"--maxpool {kh_}x{kw_} does not fit the {out_h}x{out_w} output")
+        out_h = (out_h - kh_) // sh_ + 1
+        out_w = (out_w - kw_) // sw_ + 1
+
     attrs = [
         attr_ints("pads", pads),
         attr_ints("strides", strides),
@@ -440,15 +496,25 @@ def main():
     ]
 
     conv_inputs = ["input", "conv.weight"] + (["conv.bias"] if bias_bytes else [])
-    if args.relu:
-        # Conv -> Relu: the conv writes an internal value, the Relu carries
-        # the graph output (elementwise — same output shape).
-        n_out = node("Conv", "Conv", conv_inputs, ["conv_out"], attrs)
-        n_relu = node("Relu", "Relu", ["conv_out"], ["output"])
-        nodes = [n_out, n_relu]
+    if args.relu or args.maxpool:
+        nodes = [node("Conv", "Conv", conv_inputs, ["conv_out"], attrs)]
+        cur = "conv_out"
+        if args.relu:
+            # Conv -> Relu (the front-end folds it into the conv's PPE).
+            nxt = "pool_out" if args.maxpool else "output"
+            nodes.append(node("Relu", "Relu", [cur], [nxt]))
+            cur = nxt
+        if args.maxpool is not None:
+            kh_, kw_, sh_, sw_ = args.maxpool
+            pool_attrs = (
+                attr_ints("kernel_shape", [kh_, kw_]),
+                attr_ints("strides", [sh_, sw_]),
+                attr_ints("pads", [0, 0, 0, 0]),
+                attr_int("ceil_mode", 0),
+            )
+            nodes.append(node("MaxPool", "MaxPool", [cur], ["output"], pool_attrs))
     else:
-        n_out = node("Conv", "Conv", conv_inputs, ["output"], attrs)
-        nodes = [n_out]
+        nodes = [node("Conv", "Conv", conv_inputs, ["output"], attrs)]
     inits = [tensor_raw("conv.weight", FLOAT, [out_c, in_c, kh, kw], wbytes)]
     if bias_bytes:
         inits.append(tensor_raw("conv.bias", FLOAT, [out_c], bias_bytes))
