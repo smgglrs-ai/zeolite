@@ -99,6 +99,9 @@ pub const NN_FP16: u32 = 2;
 pub const NN_CMX: u32 = 2;
 /// DimsOrder NHWC (common_types.h NDFrequentlyUsedOrders).
 pub const ORDER_NHWC: u64 = 0x2431;
+/// The rms_norm oracle's dimsOrder (0x4321 — the compiler's per-kernel
+/// choice; both oracle blobs carry ONE value throughout).
+pub const ORDER_RMS: u64 = 0x4321;
 /// IE::EpsMode ADD_SUM = 3 (IE/attributes.td:76-81) — the eps-added-to-
 /// the-SUM form the primitive chain (ReduceSum -> Add(eps) -> Sqrt)
 /// fuses to; the oracle's rms blob carries exactly this mode.
@@ -135,6 +138,14 @@ impl ActKernel {
         match self {
             ActKernel::Swish => 0,
             ActKernel::RmsNorm => ACT_TEXT_WINDOW_ALIGN,
+        }
+    }
+    /// The dimsOrder every memref of this kernel's params carries (the
+    /// oracle blobs: swish 0x2431, rms_norm 0x4321).
+    pub fn dims_order(self) -> u64 {
+        match self {
+            ActKernel::Swish => ORDER_NHWC,
+            ActKernel::RmsNorm => ORDER_RMS,
         }
     }
 }
@@ -215,27 +226,33 @@ pub struct MemRefData {
 pub fn build_act_params(spec: &ShaveActSpec) -> (Vec<u8>, Vec<(u64, u64)>) {
     let mut v = Vec::new();
     let mut relocs = Vec::new();
-    let memref = |addr: u64, n: usize| MemRefData {
+    // dimsOrder is the compiler's PER-KERNEL choice (both oracle blobs
+    // carry one value throughout): swish 0x2431, rms_norm 0x4321.
+    let order = spec.kernel.dims_order();
+    let memref = |addr: u64| MemRefData {
         data_addr: addr,
         is_static: 1,
         num_dims: 4,
         dims_addr: 0, // patched by the R_VPU_32 self-reloc
         strides_addr: 0,
         data_type: NN_FP16,
-        dims_order: ORDER_NHWC,
+        dims_order: order,
         location: NN_CMX,
     };
-    let mut refs: Vec<MemRefData> = match spec.kernel {
-        ActKernel::Swish => vec![memref(spec.in_addr, spec.n), memref(spec.out_addr, spec.n)],
-        ActKernel::RmsNorm => vec![
-            memref(spec.in_addr, spec.n),
-            memref(spec.gamma_addr, spec.n),
-            memref(spec.out_addr, spec.n),
-        ],
+    // Memrefs in the compiler's operand order: inputs first (rms_norm's
+    // gamma is an INPUT — its dims/strides land in the input group),
+    // then outputs.
+    let mut ins: Vec<MemRefData> = match spec.kernel {
+        ActKernel::Swish => vec![memref(spec.in_addr)],
+        ActKernel::RmsNorm => vec![memref(spec.in_addr), memref(spec.gamma_addr)],
     };
-    for r in refs.drain(..) {
+    let outs = match spec.kernel {
+        ActKernel::Swish => vec![memref(spec.out_addr)],
+        ActKernel::RmsNorm => vec![memref(spec.out_addr)],
+    };
+    for r in ins.iter().chain(outs.iter()) {
         v.extend_from_slice(unsafe {
-            std::slice::from_raw_parts(&r as *const _ as *const u8, 40)
+            std::slice::from_raw_parts(r as *const _ as *const u8, 40)
         });
     }
     // The scalar attrs, in the compiler's KernelInfo order, each in its
@@ -248,17 +265,13 @@ pub fn build_act_params(spec: &ShaveActSpec) -> (Vec<u8>, Vec<(u64, u64)>) {
             v.extend_from_slice(&spec.eps_mode.to_le_bytes());
         }
     }
-    // The dims/strides arrays, per memref in order (kernel_params.cpp
-    // getRelocationInfo: input dims, then per-input strides interleaved
-    // by array — the ORACLE order is dims[m0], dims[m1].., then
-    // strides[m0], strides[m1].., matching the addends 132/148/164/196
-    // in the rms blob: all dims arrays first, then all strides arrays).
+    // The dims/strides arrays, ALL INPUTS then ALL OUTPUTS, dims for the
+    // whole group before strides (kernel_params.cpp serializeCached —
+    // pinned by both oracle blobs: swish dims@0x54/strides@0x64/dims@
+    // 0x84/strides@0x94; rms dims@0x84,0x94 / strides@0xa4,0xc4 / out
+    // dims@0xe4 / out strides@0xf4).
     let mut dims_offs = Vec::new();
-    let n_refs = match spec.kernel {
-        ActKernel::Swish => 2,
-        ActKernel::RmsNorm => 3,
-    };
-    for _ in 0..n_refs {
+    for _ in 0..ins.len() {
         dims_offs.push(v.len() as u64);
         for d in [spec.n as i32, 1, 1, 1] {
             v.extend_from_slice(&d.to_le_bytes());
@@ -266,15 +279,40 @@ pub fn build_act_params(spec: &ShaveActSpec) -> (Vec<u8>, Vec<(u64, u64)>) {
     }
     let mut strides_offs = Vec::new();
     let total_bits = (spec.n * 16) as i64;
-    for _ in 0..n_refs {
+    for _ in 0..ins.len() {
         strides_offs.push(v.len() as u64);
         for s in [16i64, total_bits, total_bits, total_bits] {
             v.extend_from_slice(&s.to_le_bytes());
         }
     }
-    for m in 0..n_refs {
-        relocs.push(((m * 40 + 0x10) as u64, dims_offs[m]));
-        relocs.push(((m * 40 + 0x14) as u64, strides_offs[m]));
+    let mut out_dims_offs = Vec::new();
+    for _ in 0..outs.len() {
+        out_dims_offs.push(v.len() as u64);
+        for d in [spec.n as i32, 1, 1, 1] {
+            v.extend_from_slice(&d.to_le_bytes());
+        }
+    }
+    let mut out_strides_offs = Vec::new();
+    for _ in 0..outs.len() {
+        out_strides_offs.push(v.len() as u64);
+        for s in [16i64, total_bits, total_bits, total_bits] {
+            v.extend_from_slice(&s.to_le_bytes());
+        }
+    }
+    // Relocs in the SAME order (the group order), offsets from the
+    // chunk start: in dims (0x10), in strides (0x14), out dims, out
+    // strides — one pair per memref at m*40 + 0x10/0x14.
+    for (m, &off) in dims_offs.iter().enumerate() {
+        relocs.push(((m * 40 + 0x10) as u64, off));
+    }
+    for (m, &off) in strides_offs.iter().enumerate() {
+        relocs.push(((m * 40 + 0x14) as u64, off));
+    }
+    for (m, &off) in out_dims_offs.iter().enumerate() {
+        relocs.push((((ins.len() + m) * 40 + 0x10) as u64, off));
+    }
+    for (m, &off) in out_strides_offs.iter().enumerate() {
+        relocs.push((((ins.len() + m) * 40 + 0x14) as u64, off));
     }
     (v, relocs)
 }
@@ -364,18 +402,22 @@ impl<'a> Default for FfnConfig<'a> {
 pub fn ffn_weight(layers: &[FfnLayer], j: usize, n: usize, k: usize, cfg: &FfnConfig) -> f32 {
     let post_act = j > 0 && matches!(layers[j - 1], FfnLayer::Swish { .. } | FfnLayer::RmsNorm { .. });
     if post_act && !cfg.random_post_act_weights {
-        // One-hot row: the single nonzero at a per-row position, a dyadic
-        // in [-8, 8) x 2^-8 like every other weight.
+        // One-hot row: the single nonzero at a per-ROW position (keyed
+        // by (j, n) ONLY — k must not move the hot slot), a nonzero
+        // dyadic in [-8, 8) x 2^-8.
         let mut state = (j as u32).wrapping_mul(0x27D4_EB2F)
-            ^ (n as u32).wrapping_mul(0x9E37_79B9)
-            ^ (k as u32).wrapping_mul(0x85EB_CA6B);
+            ^ (n as u32).wrapping_mul(0x9E37_79B9);
         state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
         state ^= state >> 13;
         let hot = (state as usize) % layers[j].k();
         if k != hot {
             return 0.0;
         }
-        return (((state >> 8) % 17) as i32 - 8) as f32 / 256.0;
+        let mut num = ((state >> 8) % 17) as i32 - 8;
+        if num == 0 {
+            num = 1;
+        }
+        return num as f32 / 256.0;
     }
     // The rung-1 dyadic class, keyed by the MATMUL-layer counter.
     let mm_idx = layers[..=j]
@@ -404,16 +446,16 @@ pub fn swish_reference(x: u16, beta: f32) -> u16 {
     crate::workload_dpu::f32_to_f16_bits_generic_pub(x * sig)
 }
 
-/// The RMSNorm kernel model (epsMode ADD_SUM): f32 sum of squares
-/// (SEQUENTIAL order — pinned on hardware with integer inputs, where the
-/// sum is exact under ANY order and only the op order remains),
-/// r = sqrtf(acc + eps), out = f16((x * gamma) / r). PINNED against the
-/// hardware (exec-shave-act enumerates the op-order candidates).
-pub fn rms_reference(x: u16, gamma: u16, eps: f32) -> u16 {
+/// The RMSNorm kernel model (epsMode ADD_SUM): `acc` is the row's f32
+/// sum of squares + eps (computed SEQUENTIALLY by the caller — pinned
+/// on hardware with integer inputs, where the sum is exact under ANY
+/// order and only the op order remains), r = sqrtf(acc), out = f16((x *
+/// gamma) / r). PINNED against the hardware (exec-shave-act enumerates
+/// the op-order candidates).
+pub fn rms_reference(x: u16, gamma: u16, acc: f32) -> u16 {
     let f16 = crate::workload_dpu::f16_bits_to_f32_pub;
     let to_f16 = crate::workload_dpu::f32_to_f16_bits_generic_pub;
     let xf = f16(x);
-    let acc = xf * xf + eps;
     let r = acc.sqrt();
     to_f16(xf * f16(gamma) / r)
 }
@@ -458,12 +500,20 @@ pub fn ffn_reference(layers: &[FfnLayer], input_f16: &[u16], cfg: &FfnConfig) ->
                 x = x.iter().map(|&h| swish_reference(h, *beta)).collect();
             }
             FfnLayer::RmsNorm { eps, .. } => {
+                // The row-wide f32 sum of squares, SEQUENTIAL order,
+                // then + eps once.
+                let mut acc = 0.0f32;
+                for &h in &x {
+                    let xf = f16(h);
+                    acc += xf * xf;
+                }
+                acc += eps;
                 x = x
                     .iter()
                     .enumerate()
                     .map(|(i, &h)| {
                         let g = to_f16(ffn_gamma(i));
-                        rms_reference(h, g, *eps)
+                        rms_reference(h, g, acc)
                     })
                     .collect();
             }
@@ -876,7 +926,12 @@ pub fn build_ffn_blob(layers: &[FfnLayer], cfg: &FfnConfig) -> Vec<u8> {
 
     // The merged shave.text: each DISTINCT kernel at its 4-KiB window,
     // +128 tail (the multi-kernel oracle layout).
-    let kernels: Vec<ActKernel> = {
+    // The merged shave.text: each DISTINCT kernel at its 4-KiB window,
+    // +128 tail (the multi-kernel oracle layout). Placed in SLOT order
+    // (window offset ascending) — the dataflow order would append a
+    // later-slot kernel past an earlier window's end and grow the
+    // section past its oracle-pinned size.
+    let mut kernels: Vec<ActKernel> = {
         let mut ks: Vec<ActKernel> = Vec::new();
         for p in &plans {
             if let Some(spec) = &p.act {
@@ -885,6 +940,7 @@ pub fn build_ffn_blob(layers: &[FfnLayer], cfg: &FfnConfig) -> Vec<u8> {
                 }
             }
         }
+        ks.sort_by_key(|k| k.window_offset());
         ks
     };
     let mut shave_text = Vec::new();
@@ -920,19 +976,52 @@ pub fn build_ffn_blob(layers: &[FfnLayer], cfg: &FfnConfig) -> Vec<u8> {
 
     let in_bytes = k0 * 2;
     let out_bytes = layers.last().unwrap().n() * 2;
-    let mut dma00 = vec![
-        mk(DMA_CFG_1D_COPY, range_bytes.len() as u32, 0, range_cmx, 0, 0),
-        mk(
+    // d0/d1: the DPU task lists -> CMX (the rung-1 pattern; the work
+    // items' variant_addr/invariant_addr point at these CMX regions).
+    // Skipped when the chain has no MatMul layers.
+    let mut dma00: Vec<DmaDescriptor40xx> = Vec::new();
+    let d_inv = (total_invariants > 0).then(|| {
+        dma00.push(mk(
+            DMA_CFG_1D_COPY,
+            invariant_list_bytes.len() as u32,
+            0,
+            invariant_base,
+            0,
+            0,
+        ));
+        dma00.len() - 1
+    });
+    let d_var = (total_variants > 0).then(|| {
+        dma00.push(mk(
+            DMA_CFG_1D_COPY,
+            variant_list_bytes.len() as u32,
+            0,
+            variant_base,
+            0,
+            0,
+        ));
+        dma00.len() - 1
+    });
+    // The SHAVE task-structure lists -> CMX.
+    let d_range = (n_acts > 0).then(|| {
+        dma00.push(mk(DMA_CFG_1D_COPY, range_bytes.len() as u32, 0, range_cmx, 0, 0));
+        dma00.len() - 1
+    });
+    let d_invo = (n_acts > 0).then(|| {
+        dma00.push(mk(
             DMA_CFG_1D_COPY,
             invocation_bytes.len() as u32,
             0,
             invo_cmx,
             0,
             0,
-        ),
-        mk(DMA_CFG_B0_TICK, 0, 0, 0, 1, 0),
-        mk(DMA_CFG_1D_COPY, in_bytes as u32, 0, act0, 2, 1),
-    ];
+        ));
+        dma00.len() - 1
+    });
+    let d_tick = dma00.len();
+    dma00.push(mk(DMA_CFG_B0_TICK, 0, 0, 0, 1, 0));
+    let d_input = dma00.len();
+    dma00.push(mk(DMA_CFG_1D_COPY, in_bytes as u32, 0, act0, 2, 1));
     let mut b1_producers = 1u16; // the input DMA
     let mut kg_dma: Vec<(usize, usize)> = Vec::new();
     for (j, layer) in layers.iter().enumerate() {
@@ -1355,12 +1444,12 @@ pub fn build_ffn_blob(layers: &[FfnLayer], cfg: &FfnConfig) -> Vec<u8> {
     // .rlt.task.shave.range.0.0 — per-range text_window_base -> shave.text
     // + the kernel's 4-KiB window offset (the multi-kernel oracle rule).
     let rlt_range = add_rela_section(&mut writer, ".rlt.task.shave.range.0.0", SHF_INFO_LINK, range_sec, symtab);
-    for (i, plan) in plans.iter().enumerate() {
+    for (ri, plan) in plans.iter().filter(|p| p.act.is_some()).enumerate() {
         if let Some(spec) = &plan.act {
             add_reloc(
                 &mut writer,
                 rlt_range,
-                (i * 40 + 0x10) as u64, // text_window_base of range i
+                (ri * 40 + 0x10) as u64, // text_window_base of range ri
                 s_text,
                 spec.kernel.window_offset(),
             );
@@ -1405,10 +1494,20 @@ pub fn build_ffn_blob(layers: &[FfnLayer], cfg: &FfnConfig) -> Vec<u8> {
     for i in 0..(dma00.len() - 1) as u64 {
         add_reloc(&mut writer, rlt_d00, i * 224, s_dma00, (i + 1) * 224);
     }
-    add_reloc(&mut writer, rlt_d00, 0 * 224 + 40, s_range, 0); // d0 <- range list
-    add_reloc(&mut writer, rlt_d00, 1 * 224 + 40, s_invo, 0); // d1 <- invocation list
-    add_reloc(&mut writer, rlt_d00, 2 * 224 + 40, s_const, constant.len() as u64 - 64); // tick scratch
-    add_reloc(&mut writer, rlt_d00, 2 * 224 + 48, s_const, constant.len() as u64 - 64);
+    if let Some(i) = d_inv {
+        add_reloc(&mut writer, rlt_d00, i as u64 * 224 + 40, s_inv, 0); // <- invariant list
+    }
+    if let Some(i) = d_var {
+        add_reloc(&mut writer, rlt_d00, i as u64 * 224 + 40, s_var, 0); // <- variant list
+    }
+    if let Some(i) = d_range {
+        add_reloc(&mut writer, rlt_d00, i as u64 * 224 + 40, s_range, 0); // <- range list
+    }
+    if let Some(i) = d_invo {
+        add_reloc(&mut writer, rlt_d00, i as u64 * 224 + 40, s_invo, 0); // <- invocation list
+    }
+    add_reloc(&mut writer, rlt_d00, d_tick as u64 * 224 + 40, s_const, constant.len() as u64 - 64); // tick scratch
+    add_reloc(&mut writer, rlt_d00, d_tick as u64 * 224 + 48, s_const, constant.len() as u64 - 64);
     {
         let mut flat = 0usize;
         for (j, ch) in chunks.iter().enumerate() {
@@ -1431,7 +1530,7 @@ pub fn build_ffn_blob(layers: &[FfnLayer], cfg: &FfnConfig) -> Vec<u8> {
         dma00_sec,
         inputs_symtab,
     );
-    add_reloc(&mut writer, rlt_in, 3 * 224 + 40, s_in, 0);
+    add_reloc(&mut writer, rlt_in, d_input as u64 * 224 + 40, s_in, 0);
     let rlt_out = add_rela_section(
         &mut writer,
         ".rlt.outputs",
@@ -1535,7 +1634,9 @@ mod tests {
         };
         let b = unsafe { std::slice::from_raw_parts(&m as *const _ as *const u8, 40) };
         assert_eq!(u64::from_le_bytes(b[0..8].try_into().unwrap()), 0x4021_8000);
-        assert_eq!(u32::from_le_bytes(b[0xc..0x10].try_into().unwrap()), 0x1234); // dimsAddr
+        assert_eq!(u32::from_le_bytes(b[0x8..0xc].try_into().unwrap()), 1); // isStatic
+        assert_eq!(u32::from_le_bytes(b[0xc..0x10].try_into().unwrap()), 4); // numDims
+        assert_eq!(u32::from_le_bytes(b[0x10..0x14].try_into().unwrap()), 0x1234); // dimsAddr
         assert_eq!(u32::from_le_bytes(b[0x14..0x18].try_into().unwrap()), 0x5678); // stridesAddr
         assert_eq!(u32::from_le_bytes(b[0x18..0x1c].try_into().unwrap()), NN_FP16);
         assert_eq!(u64::from_le_bytes(b[0x1c..0x24].try_into().unwrap()), ORDER_NHWC);
@@ -1641,7 +1742,9 @@ mod tests {
         assert_eq!(elf.find("task.shave.invocation.0.0").unwrap().data.len(), 96);
         // The DPU stage: 2 matmul layers unsplit = 2 invariants/variants.
         assert_eq!(elf.find("task.dpu.invariant.0.0").unwrap().data.len(), 352 * 2);
-        assert_eq!(elf.find("task.dpu.variant.0.0").unwrap().data.len(), 224 * 2);
+        // Variants sit at 64-B-aligned slots (rung-1's slot_off: slot 1
+        // at 256, not 224) — 256 + 224 = 480.
+        assert_eq!(elf.find("task.dpu.variant.0.0").unwrap().data.len(), 480);
         // The params section: 80 (memrefs) + 4 (beta) + 96 (dims/strides)
         // = 180 + 128 tail.
         assert_eq!(elf.find("shave.params").unwrap().data.len(), 308);
@@ -1697,11 +1800,14 @@ mod tests {
 
     #[test]
     fn ffn_blob_rms_standalone() {
-        // Gate (b): RMSNorm alone at [1,1536] — no DPU tasks at all.
+        // Gate (b): RMSNorm alone at [1,1536] — no DPU tasks: the lists
+        // are EMPTY (the sections stay, like the golden pure-shave blob's
+        // DPU stage, but carry no entries and no work items).
         let layers = vec![FfnLayer::RmsNorm { n: 1536, eps: 0.0009765625 }];
         let blob = build_ffn_blob(&layers, &FfnConfig::default());
         let elf = ElfFile::parse(&blob).unwrap();
-        assert!(elf.find("task.dpu.invariant.0.0").is_none());
+        assert_eq!(elf.find("task.dpu.invariant.0.0").map_or(0, |s| s.data.len()), 0);
+        assert_eq!(elf.find("task.dpu.variant.0.0").map_or(0, |s| s.data.len()), 0);
         assert_eq!(elf.find("task.shave.invocation.0.0").unwrap().data.len(), 96);
         assert_eq!(elf.find("shave.params").unwrap().data.len(), 276 + 128);
         // The invocation waits only b1 (the input + gamma barrier).
@@ -1842,15 +1948,16 @@ mod tests {
         // sqrt(acc) — hand-computed.
         let g = f32_to_f16_bits_generic_pub(1.0);
         let eps = 0.0f32;
+        let acc = 1.0f32 * 1.0 + 2.0 * 2.0 + eps;
         let r0 = f16_bits_to_f32_pub(rms_reference(
             f32_to_f16_bits_generic_pub(1.0),
             g,
-            eps,
+            acc,
         ));
         let r1 = f16_bits_to_f32_pub(rms_reference(
             f32_to_f16_bits_generic_pub(2.0),
             g,
-            eps,
+            acc,
         ));
         let s = 5.0f32.sqrt();
         assert!((r0 - 1.0 / s).abs() < 1e-3);
