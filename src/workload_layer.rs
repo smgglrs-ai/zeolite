@@ -101,6 +101,51 @@
 //!   per-head task structure (4 QK^T, 4 PV, the 4-block concat) is
 //!   fully exercised.
 //!
+//! ## 3. The in-blob KV append (the post-rung-5 follow-up)
+//!
+//! The rung-4/5 divergence — the HOST pre-computes the current K/V rows
+//! and pre-appends them into the window before every submit — is gone:
+//! the blob itself appends. Mechanism (all hardware-proven classes):
+//!
+//! - The K/V projections' outputs (k_rot post-rope, v) are written by
+//!   CMX→DDR DMA descriptors DIRECTLY INTO the kv_history input buffer
+//!   at slot t — the destination is a JIT-relocated per-step pointer:
+//!   TWO extra graph inputs `kv_slot_k`/`kv_slot_v` whose host pointers
+//!   advance to `kv + t*hd*2` / `kv + V_off + t*2` each step. The
+//!   relocations are re-applied on EVERY execute-command allocation
+//!   (elf_parser.cpp:1052-1104 → applyInputOutputs →
+//!   vpux_hpi.cpp:486-493), exactly how the JIT tensor addresses work —
+//!   this is the real system's own "write-in-place" KV design
+//!   (docs/llm-npu-gap.md §2.1: "host writes new K/V into the KV buffer
+//!   slot, graph only reads") with the write moved IN-GRAPH.
+//! - K append: per KV group, ONE 1-D (m=1) / 2-D gather (m>1) copy of
+//!   the m roped K rows into the K section's slots [t0..t0+m).
+//! - V append: per (group, slot), ONE 2-D scatter (the golden
+//!   dma0.0[7] ACT_SWIZZLE class): the contiguous v row scattered as
+//!   2-B lanes into the V^T section's column — the V window is stored
+//!   TRANSPOSED (the PV live-weight KG contract), so the append is a
+//!   column write: hd 2-B lanes at the s*2 row stride.
+//! - The window REFRESH: after the appends (barrier b_app), ONE 1-D
+//!   DDR→CMX DMA re-copies the full updated window into the CMX
+//!   kv_region (barrier b_win) — QK^T/PV wait b_win instead of the
+//!   tick-time copy. The host NEVER touches kv_history between steps
+//!   (it only seeds the initial state); the blob maintains the window.
+//!
+//! ## 4. The M>1 chunk (prefill)
+//!
+//! `build_layer_blob(spec, m)` emits the SAME layer at chunk width m
+//! (m=1 is decode): the projections/QK^T/PV/O are M-GEMMs (M rides the
+//! conv framing's Y axis — the rung-4 oracle form), the row kernels
+//! (rms, rope, softmax, swish) get m invocations (one per row), and the
+//! CAUSAL structure rides the rung-4 threshold mask, now PER-ROW: the
+//! mask JIT input is [q_heads][m][2*max_seq] — row c lane j carries 0
+//! for j <= t0+c else the sentinel, so each row's softmax sees exactly
+//! its own live prefix (slots [0..t0+c]). The per-head q_rot/probs
+//! blocks are repacked for the M-GEMM activation contracts by 2-D
+//! gather/scatter DMAs (the golden e0/d3 classes): probs [m][2s] →
+//! [m][s] packed per head, and the PV head outputs [head][m][hd] → the
+//! [m][q_heads*hd] O-proj activation concat.
+//!
 //! Topology (virtual barrier ids, identity real-id map):
 //!
 //! ```text
@@ -134,7 +179,9 @@ use crate::workload_dpu::VPU_WORKSPACE_BASE;
 use crate::workload_dpu_gen::{
     gen_conv_invariant, gen_conv_variant, DpuCmxPlan, DpuConvSpec, DpuTaskCfg,
 };
-use crate::workload_dpu_mm::{gen_eltwise_add_invariant, gen_eltwise_add_variant, DpuMatMulSpec};
+use crate::workload_dpu_mm::{
+    gen_eltwise_add_invariant_clamped, gen_eltwise_add_variant, DpuMatMulSpec,
+};
 use crate::workload_shave::{
     golden_runtime, golden_shv_rt_configs, VpuActKernelInvocation, SHAVE_KERNEL_ENTRY,
     SHAVE_PERF_PACKET_CMX_ADDR, SHAVE_PROFILING_BYTES,
@@ -149,6 +196,13 @@ pub const LAYER_INPUT_KV: &str = "kv_history";
 pub const LAYER_INPUT_COS: &str = "cos";
 pub const LAYER_INPUT_SIN: &str = "sin";
 pub const LAYER_INPUT_MASK: &str = "mask";
+/// The per-step KV-append destination anchors (the in-blob append, §3):
+/// the host points kv_slot_k at `kv + t0*hd*2` and kv_slot_v at
+/// `kv + V_off*2 + t0*2` each step; the append DMA descriptors' dst
+/// words are JIT-relocated against these symbols (with per-group/per-
+/// slot addends). Their tensor DATA is never read.
+pub const LAYER_INPUT_KV_SLOT_K: &str = "kv_slot_k";
+pub const LAYER_INPUT_KV_SLOT_V: &str = "kv_slot_v";
 pub const LAYER_OUTPUT_NEW_KV: &str = "new_kv";
 pub const LAYER_OUTPUT_LAYER: &str = "layer_out";
 pub const LAYER_OUTPUT_ATTN: &str = "attn_out";
@@ -199,6 +253,11 @@ impl QwenLayerSpec {
     /// kv_history elements: K [kv_heads][seq][hd] | V^T [kv_heads][hd][seq].
     pub fn kv_elems(&self) -> usize {
         2 * self.kv_heads * self.max_seq * self.head_dim
+    }
+    /// The V^T section base (in ELEMENTS) inside kv_history: after the
+    /// K section [kv_heads][max_seq][head_dim].
+    pub fn kv_v_off(&self) -> usize {
+        self.kv_heads * self.max_seq * self.head_dim
     }
     /// new_kv elements: the roped K row [kv_width] then the V row.
     pub fn new_kv_elems(&self) -> usize {
@@ -435,55 +494,99 @@ pub fn layer_sin_row(spec: &QwenLayerSpec, t: usize) -> Vec<u16> {
 /// The host-fed mask row: [q_heads][16] — head rows carry m_t(j) = 0
 /// for j <= t else the sentinel, then 8 permanent sentinels.
 pub fn layer_mask_row(spec: &QwenLayerSpec, t: usize) -> Vec<u16> {
+    layer_mask_rows(spec, t, 1)
+}
+
+/// The host-fed mask block for an m-row chunk at base position t0
+/// (§4): FLAT [q_heads][m][2*max_seq] — the scores block layout (the
+/// QK^T ODU writes m z-padded rows per head, heads contiguous). Row c
+/// of every head carries m(j) = 0 for j <= t0+c (the row's OWN causal
+/// prefix) else the sentinel, then max_seq permanent sentinels (the
+/// z-pad lanes). ONE eltwise add folds the causal + window + z-pad
+/// masking; the softmax threshold does the rest — PER ROW (each
+/// softmax row reads its own masked scores row).
+pub fn layer_mask_rows(spec: &QwenLayerSpec, t0: usize, m: usize) -> Vec<u16> {
     let to_f16 = crate::workload_dpu::f32_to_f16_bits_generic_pub;
-    let sentinel = to_f16(-65504.0);
-    let mut row = Vec::with_capacity(spec.q_heads * 2 * spec.max_seq);
-    for _ in 0..spec.q_heads {
-        for j in 0..spec.max_seq {
-            row.push(if j <= t { 0 } else { sentinel });
-        }
-        for _ in 0..spec.max_seq {
-            row.push(sentinel);
+    // THE M>1 SENTINEL: f16 -inf (0xFC00). The rung-4 decode used
+    // -65504 (future slots held ZEROS, so masked sums stayed exactly
+    // -65504); the chunk's future slots hold REAL K rows — scores up
+    // to +-2048 — and any finite sentinel escapes the softmax's dead
+    // band (threshold -64992 + 512). -inf pins every masked lane dead
+    // unconditionally; the mask add's PPE clamp then lands them at
+    // exactly -64992 (finite, deterministic).
+    let sentinel = to_f16(f32::NEG_INFINITY);
+    let s = spec.max_seq;
+    let mut block = Vec::with_capacity(spec.q_heads * m * 2 * s);
+    for _head in 0..spec.q_heads {
+        for c in 0..m {
+            let t = t0 + c;
+            for j in 0..s {
+                block.push(if j <= t { 0 } else { sentinel });
+            }
+            for _ in s..2 * s {
+                block.push(sentinel);
+            }
         }
     }
-    row
+    block
 }
 
 // --- the CPU reference ---------------------------------------------------------------
+
+/// The causal-mask eltwise add's PPE model: the f32 sum, LOW-CLAMPED
+/// at the softmax threshold (−64992), then ONE f16 round. The clamp is
+/// the M>1 mechanism: the chunk's future slots hold real K rows
+/// (masked sums reach −67552), and without it the sentinel add escapes
+/// the threshold's dead band (any masked sum above −64992 would be
+/// counted LIVE by the softmax).
+fn mask_add_reference(sum: f32) -> u16 {
+    let to_f16 = crate::workload_dpu::f32_to_f16_bits_generic_pub;
+    let thr = crate::workload_shave_act::softmax_mask_threshold();
+    let clamped = if sum < thr { thr } else { sum };
+    to_f16(clamped)
+}
 
 /// The one-hot gap contract: for every head, the live-lane argmax is
 /// slot t and the top-2 gap is >= 12 (every other exp argument
 /// f16-FTZs to zero — the rung-4 pin). The host regenerates x on miss.
 pub fn layer_gap_ok(scores_masked: &[u16], t: usize, q_heads: usize, s: usize) -> bool {
+    layer_gap_ok_chunk(scores_masked, t, 1, q_heads, s)
+}
+
+/// The chunk form: scores_masked is [q_heads][m][2s]; row c's live
+/// prefix is [0..=t0+c] and its argmax must sit AT slot t0+c.
+pub fn layer_gap_ok_chunk(
+    scores_masked: &[u16],
+    t0: usize,
+    m: usize,
+    q_heads: usize,
+    s: usize,
+) -> bool {
     let f16 = crate::workload_dpu::f16_bits_to_f32_pub;
     for head in 0..q_heads {
-        let row = &scores_masked[head * 2 * s..head * 2 * s + s];
-        let live: Vec<f32> = row[..=t].iter().map(|&h| f16(h)).collect();
-        if std::env::var("ZEOLITE_LAYER_GAP_DEBUG").is_ok() {
-            eprintln!("gap_debug head {head} t {t}: {live:?}");
-        }
-        let max = live[t];
-        if live.iter().any(|&v| v > max) {
-            return false;
-        }
-        let second = live[..t].iter().cloned().fold(f32::MIN, f32::max);
-        if t > 0 && max - second < 12.0 {
-            return false;
+        for c in 0..m {
+            let t = t0 + c;
+            let base = (head * m + c) * 2 * s;
+            let row = &scores_masked[base..base + 2 * s];
+            let live: Vec<f32> = row[..=t].iter().map(|&h| f16(h)).collect();
+            if std::env::var("ZEOLITE_LAYER_GAP_DEBUG").is_ok() {
+                eprintln!("gap_debug head {head} t {t}: {live:?}");
+            }
+            let max = live[t];
+            if live.iter().any(|&v| v > max) {
+                return false;
+            }
+            let second = live[..t].iter().cloned().fold(f32::MIN, f32::max);
+            if t > 0 && max - second < 12.0 {
+                return false;
+            }
         }
     }
     true
 }
 
-/// One full layer step's reference. Appends the current K/V into
-/// `kv_hist` at slot t (the rung-4 host-divergence values — the blob
-/// is fed the same window). Returns (new_kv, layer_out, attn_out,
-/// res1, scores_masked, probs).
-///
-/// `strict` gates the ONE-HOT-dependent contract asserts (res1 = ±16
-/// dense, the integer up_out): they hold only when the softmax is
-/// one-hot at slot t, which the CALLER checks via `layer_gap_ok` — a
-/// trial token that fails the gap runs non-strict first, and the
-/// accepted token is re-run strict (the reference is deterministic).
+/// One full layer step's reference (the m=1 decode case — see
+/// `layer_reference_chunk`).
 #[allow(clippy::type_complexity)]
 pub fn layer_reference_step(
     spec: &QwenLayerSpec,
@@ -495,6 +598,47 @@ pub fn layer_reference_step(
     mask_row: &[u16],
     strict: bool,
 ) -> (Vec<u16>, Vec<u16>, Vec<u16>, Vec<u16>, Vec<u16>, Vec<u16>) {
+    layer_reference_chunk(
+        spec,
+        t,
+        1,
+        &[x.to_vec()],
+        kv_hist,
+        &[cos_row.to_vec()],
+        &[sin_row.to_vec()],
+        mask_row,
+        strict,
+    )
+}
+
+/// One full layer CHUNK's reference — m rows at base position t0 (the
+/// prefill path; m=1 is decode). Appends the chunk's K/V rows into
+/// `kv_hist` at slots [t0..t0+m) (the values the blob's in-graph
+/// append writes — the blob is fed the PREFIX window and appends
+/// itself, so the semantics match by construction), then computes each
+/// row's attention over its OWN causal prefix [0..t0+c] via the
+/// per-row mask. Returns (new_kv, layer_out, attn_out, res1,
+/// scores_masked, probs):
+///
+/// - new_kv: [m roped-K rows | m V rows] — the blob's kvout layout
+///   (the K block then the V block, both [m][kv_width]);
+/// - layer_out / attn_out / res1: [m][hidden] flat;
+/// - scores_masked / probs: [q_heads][m][2*max_seq] (the scores block
+///   layout — head-major, m z-padded rows per head).
+///
+/// `strict` gates the ONE-HOT-dependent contract asserts (per row).
+#[allow(clippy::type_complexity)]
+pub fn layer_reference_chunk(
+    spec: &QwenLayerSpec,
+    t0: usize,
+    m: usize,
+    x_rows: &[Vec<u16>],
+    kv_hist: &mut [u16],
+    cos_rows: &[Vec<u16>],
+    sin_rows: &[Vec<u16>],
+    mask_block: &[u16],
+    strict: bool,
+) -> (Vec<u16>, Vec<u16>, Vec<u16>, Vec<u16>, Vec<u16>, Vec<u16>) {
     let f16 = crate::workload_dpu::f16_bits_to_f32_pub;
     let to_f16 = crate::workload_dpu::f32_to_f16_bits_generic_pub;
     let h = spec.hidden();
@@ -503,116 +647,148 @@ pub fn layer_reference_step(
     let s = spec.max_seq;
     let qh = spec.q_heads;
     let kvh = spec.kv_heads;
-    assert_eq!(x.len(), h);
+    assert_eq!(x_rows.len(), m);
+    assert_eq!(cos_rows.len(), m);
+    assert_eq!(sin_rows.len(), m);
+    assert_eq!(mask_block.len(), qh * m * 2 * s);
+    for x in x_rows {
+        assert_eq!(x.len(), h);
+    }
     assert_eq!(kv_hist.len(), spec.kv_elems());
 
-    // --- RMSNorm 1 (the pinned model; the +-16 row makes acc exactly
-    // 65536 and ir the exact dyadic 1/256)
-    let mut acc1 = 0.0f32;
-    for &xi in x.iter() {
-        acc1 += f16(xi) * f16(xi);
+    // --- per row: RMSNorm 1, the Q/K/V projections, RoPE
+    let mut xn1_all = Vec::with_capacity(m * h);
+    let mut q_all = Vec::with_capacity(m * h);
+    let mut k_all = Vec::with_capacity(m * kv);
+    let mut v_all = Vec::with_capacity(m * kv);
+    for c in 0..m {
+        let x = &x_rows[c];
+        // RMSNorm 1 (the pinned model; the +-16 row makes acc exactly
+        // 65536 and ir the exact dyadic 1/256)
+        let mut acc1 = 0.0f32;
+        for &xi in x.iter() {
+            acc1 += f16(xi) * f16(xi);
+        }
+        acc1 += LAYER_EPS;
+        let xn1: Vec<u16> = (0..h)
+            .map(|i| rms_reference(x[i], to_f16(layer_gamma1(i)), acc1))
+            .collect();
+        for (i, &v) in xn1.iter().enumerate() {
+            let xf = f16(v);
+            assert_eq!(xf.abs(), 16.0, "xn1 must be +-16 (gamma1 = 256 contract)");
+            let _ = i;
+        }
+        let gemv = |w: &dyn Fn(usize, usize) -> f32, n: usize| -> Vec<u16> {
+            (0..n)
+                .map(|nn| {
+                    let mut acc = 0.0f32;
+                    for k in 0..h {
+                        acc += w(nn, k) * f16(xn1[k]);
+                    }
+                    to_f16(acc)
+                })
+                .collect()
+        };
+        let q = gemv(&layer_wq, h);
+        let k = gemv(&layer_wk, kv);
+        let v = gemv(&layer_wv, kv);
+
+        // RoPE (the pinned f16-arithmetic model; per-row schedules at
+        // position t0+c — the Q row over the [R0|R0|R1|R1] slice, the
+        // K row over [R0|R1])
+        let cos_row = &cos_rows[c];
+        let sin_row = &sin_rows[c];
+        let cos_q = &cos_row[kv..kv + h];
+        let sin_q = &sin_row[kv..kv + h];
+        let cos_k = &cos_row[..kv];
+        let sin_k = &sin_row[..kv];
+        let q_rot = rope_reference(&q, cos_q, sin_q, 1);
+        let k_rot = rope_reference(&k, cos_k, sin_k, 1);
+        xn1_all.extend_from_slice(&xn1);
+        q_all.extend_from_slice(&q_rot);
+        k_all.extend_from_slice(&k_rot);
+        v_all.extend_from_slice(&v);
     }
-    acc1 += LAYER_EPS;
-    let xn1: Vec<u16> = (0..h)
-        .map(|i| rms_reference(x[i], to_f16(layer_gamma1(i)), acc1))
-        .collect();
-    for (i, &v) in xn1.iter().enumerate() {
-        let xf = f16(v);
-        assert_eq!(xf.abs(), 16.0, "xn1 must be +-16 (gamma1 = 256 contract)");
-        let _ = i;
-    }
 
-    // --- the Q/K/V projections (exact integer GEMVs)
-    let gemv = |w: &dyn Fn(usize, usize) -> f32, n: usize| -> Vec<u16> {
-        (0..n)
-            .map(|nn| {
-                let mut acc = 0.0f32;
-                for k in 0..h {
-                    acc += w(nn, k) * f16(xn1[k]);
-                }
-                to_f16(acc)
-            })
-            .collect()
-    };
-    let q = gemv(&layer_wq, h);
-    let k = gemv(&layer_wk, kv);
-    let v = gemv(&layer_wv, kv);
-
-    // --- RoPE (the pinned f16-arithmetic model): the Q row over the
-    // [R0|R0|R1|R1] slice (element offset kv = after the K layout
-    // [R0|R1]), the K row over [R0|R1]
-    let cos_q = &cos_row[kv..kv + h];
-    let sin_q = &sin_row[kv..kv + h];
-    let cos_k = &cos_row[..kv];
-    let sin_k = &sin_row[..kv];
-    let q_rot = rope_reference(&q, cos_q, sin_q, 1);
-    let k_rot = rope_reference(&k, cos_k, sin_k, 1);
-
-    // --- the KV append (the host-divergence values; the blob's own
-    // new_kv output is checked against these)
-    for g in 0..kvh {
-        for d in 0..hd {
-            kv_hist[g * s * hd + t * hd + d] = k_rot[g * hd + d];
-            kv_hist[kvh * s * hd + g * s * hd + d * s + t] = v[g * hd + d];
+    // --- the KV append (the values the blob's in-graph append writes;
+    // all m rows land in the window BEFORE any attention — the causal
+    // structure is carried by the per-row mask, exactly the blob's
+    // b_app -> refresh -> QK^T/PV sequencing)
+    for c in 0..m {
+        let t = t0 + c;
+        for g in 0..kvh {
+            for d in 0..hd {
+                kv_hist[g * s * hd + t * hd + d] = k_all[c * kv + g * hd + d];
+                kv_hist[kvh * s * hd + g * s * hd + d * s + t] = v_all[c * kv + g * hd + d];
+            }
         }
     }
     let kv_k = |g: usize, slot: usize, d: usize| kv_hist[g * s * hd + slot * hd + d];
     let kv_v = |g: usize, d: usize, slot: usize| kv_hist[kvh * s * hd + g * s * hd + d * s + slot];
 
-    // --- the attention per Q head
+    // --- the attention per (Q head, row)
     let scale = spec.qk_scale();
-    let mut scores_masked = vec![0u16; qh * 2 * s];
-    let mut probs_all = vec![0u16; qh * 2 * s];
-    let mut attn = vec![0u16; h];
+    let mut scores_masked = vec![0u16; qh * m * 2 * s];
+    let mut probs_all = vec![0u16; qh * m * 2 * s];
+    let mut attn = vec![0u16; m * h];
     for head in 0..qh {
         let g = spec.group_of(head);
-        for j in 0..s {
-            let mut acc = 0.0f32;
-            for d in 0..hd {
-                acc += f16(q_rot[head * hd + d]) * f16(kv_k(g, j, d));
-            }
-            let score = f16(to_f16(acc * scale));
-            let m = f16(mask_row[head * 2 * s + j]);
-            scores_masked[head * 2 * s + j] = to_f16(score + m);
-        }
-        for j in s..2 * s {
-            let m = f16(mask_row[head * 2 * s + j]);
-            scores_masked[head * 2 * s + j] = to_f16(0.0 + m);
-        }
-        // the live-lane integer contract (the expf's exact band)
-        for j in 0..=t {
-            let sc = f16(scores_masked[head * 2 * s + j]);
-            assert_eq!(sc, sc.floor(), "score must be integer");
-        }
-        let probs = softmax_mask_reference(&scores_masked[head * 2 * s..head * 2 * s + 2 * s], 0);
-        probs_all[head * 2 * s..head * 2 * s + 2 * s].copy_from_slice(&probs);
-        // PV: the 8-term f32 dot, one f16 round
-        for d in 0..hd {
-            let mut acc = 0.0f32;
+        for c in 0..m {
+            let t = t0 + c;
+            let srow = (head * m + c) * 2 * s;
             for j in 0..s {
-                acc += f16(probs[j]) * f16(kv_v(g, d, j));
+                let mut acc = 0.0f32;
+                for d in 0..hd {
+                    acc += f16(q_all[c * h + head * hd + d]) * f16(kv_k(g, j, d));
+                }
+                let score = f16(to_f16(acc * scale));
+                let msk = f16(mask_block[srow + j]);
+                scores_masked[srow + j] = mask_add_reference(score + msk);
             }
-            attn[head * hd + d] = to_f16(acc);
+            for j in s..2 * s {
+                let msk = f16(mask_block[srow + j]);
+                scores_masked[srow + j] = mask_add_reference(0.0 + msk);
+            }
+            // the live-lane integer contract (the expf's exact band)
+            for j in 0..=t {
+                let sc = f16(scores_masked[srow + j]);
+                assert_eq!(sc, sc.floor(), "score must be integer");
+            }
+            let probs = softmax_mask_reference(&scores_masked[srow..srow + 2 * s], 0);
+            probs_all[srow..srow + 2 * s].copy_from_slice(&probs);
+            // PV: the 8-term f32 dot, one f16 round
+            for d in 0..hd {
+                let mut acc = 0.0f32;
+                for j in 0..s {
+                    acc += f16(probs[j]) * f16(kv_v(g, d, j));
+                }
+                attn[c * h + head * hd + d] = to_f16(acc);
+            }
         }
     }
 
-    // --- the O projection (exact integer GEMV over the head concat)
-    let attn_out: Vec<u16> = (0..h)
-        .map(|n| {
+    // --- the O projection (exact integer GEMV per row over the head
+    // concat) + residual 1
+    let attn_out: Vec<u16> = (0..m * h)
+        .map(|idx| {
+            let c = idx / h;
+            let n = idx % h;
             let mut acc = 0.0f32;
-            for c in 0..h {
-                acc += layer_wo(n, c) * f16(attn[c]);
+            for col in 0..h {
+                acc += layer_wo(n, col) * f16(attn[c * h + col]);
             }
             to_f16(acc)
         })
         .collect();
-
-    // --- residual 1: the eltwise f16 add (the DPU PPE model)
-    let res1: Vec<u16> = (0..h)
-        .map(|i| to_f16(f16(x[i]) + f16(attn_out[i])))
+    let res1: Vec<u16> = (0..m * h)
+        .map(|idx| {
+            let c = idx / h;
+            let i = idx % h;
+            to_f16(f16(x_rows[c][i]) + f16(attn_out[idx]))
+        })
         .collect();
     if strict {
-        // (holds when the softmax is one-hot: attn = the current v row
+        // (holds when each row's softmax is one-hot: attn = the row's v
         // and attn_out = -2 xn1 = -2x on half 0)
         for &r in res1.iter() {
             assert_eq!(
@@ -623,62 +799,79 @@ pub fn layer_reference_step(
         }
     }
 
-    // --- RMSNorm 2 (res1 is +-16 dense -> acc2 = 65536 exactly)
-    let mut acc2 = 0.0f32;
-    for &r in res1.iter() {
-        acc2 += f16(r) * f16(r);
+    // --- RMSNorm 2 + the Swish-gated FFN, per row
+    let mut xn2_all = Vec::with_capacity(m * h);
+    for c in 0..m {
+        let mut acc2 = 0.0f32;
+        for &r in &res1[c * h..(c + 1) * h] {
+            acc2 += f16(r) * f16(r);
+        }
+        acc2 += LAYER_EPS;
+        let xn2: Vec<u16> = (0..h)
+            .map(|i| rms_reference(res1[c * h + i], to_f16(layer_gamma2(i)), acc2))
+            .collect();
+        xn2_all.extend_from_slice(&xn2);
     }
-    acc2 += LAYER_EPS;
-    let xn2: Vec<u16> = (0..h)
-        .map(|i| rms_reference(res1[i], to_f16(layer_gamma2(i)), acc2))
-        .collect();
-
-    // --- the Swish-gated FFN: up -> swish -> down
-    let up: Vec<u16> = (0..spec.intermediate)
-        .map(|n| {
+    let up: Vec<u16> = (0..m * spec.intermediate)
+        .map(|idx| {
+            let c = idx / spec.intermediate;
+            let n = idx % spec.intermediate;
             let mut acc = 0.0f32;
             for k in 0..h {
-                acc += layer_wup(n, k) * f16(xn2[k]);
+                acc += layer_wup(n, k) * f16(xn2_all[c * h + k]);
             }
-            assert!(
-                acc.abs() <= 31.0,
-                "up_out[{n}] = {acc} — outside the swish pinned integer band"
-            );
+            // (the band/integer asserts are STRICT-ONLY: a TRIAL run
+            // may miss the one-hot gap contract and overflow res1 to
+            // f16-inf — that is precisely why trials are rejected and
+            // regenerated)
             if strict {
-                // (integer only under the one-hot contract: xn2 integer
-                // needs acc2 = 65536 exactly)
+                assert!(
+                    acc.abs() <= 31.0,
+                    "up_out[{n}] = {acc} — outside the swish pinned integer band"
+                );
                 assert_eq!(acc.fract(), 0.0, "up_out[{n}] = {acc} — not integer");
             }
             to_f16(acc)
         })
         .collect();
     let act: Vec<u16> = up.iter().map(|&u| swish_reference(u, 1.0)).collect();
-    let down: Vec<u16> = (0..h)
-        .map(|n| {
+    let down: Vec<u16> = (0..m * h)
+        .map(|idx| {
+            let c = idx / h;
+            let n = idx % h;
             let mut acc = 0.0f32;
             for k in 0..spec.intermediate {
-                acc += layer_wdown(n, k) * f16(act[k]);
+                acc += layer_wdown(n, k) * f16(act[c * spec.intermediate + k]);
             }
             to_f16(acc)
         })
         .collect();
 
     // --- residual 2
-    let res2: Vec<u16> = (0..h)
-        .map(|i| to_f16(f16(res1[i]) + f16(down[i])))
+    let res2: Vec<u16> = (0..m * h)
+        .map(|idx| {
+            let c = idx / h;
+            let i = idx % h;
+            to_f16(f16(res1[idx]) + f16(down[idx]))
+        })
         .collect();
 
-    // new_kv = [k_rot | v]
-    let mut new_kv = k_rot.clone();
-    new_kv.extend_from_slice(&v);
+    // new_kv = [m K rows | m V rows] (the blob's kvout block layout)
+    let mut new_kv = k_all;
+    new_kv.extend_from_slice(&v_all);
+    let _ = xn1_all;
     (new_kv, res2, attn_out, res1, scores_masked, probs_all)
 }
 
 // --- the blob ------------------------------------------------------------------------
 
 /// Emits the full layer as one blob (see the module doc for the
-/// topology and the numerics contract).
-pub fn build_layer_blob(spec: &QwenLayerSpec) -> Vec<u8> {
+/// topology and the numerics contract). `m` is the chunk width: 1 is
+/// the decode blob, m > 1 the chunk-prefill blob (§4) — the same
+/// layer, M-GEMM projections, per-row act-kernel invocations and the
+/// per-row causal mask. Both carry the in-blob KV append (§3) unless
+/// ZEOLITE_INBLOB_KV=0 (the rung-4/5 host-append bisect).
+pub fn build_layer_blob(spec: &QwenLayerSpec, m: usize) -> Vec<u8> {
     let h = spec.hidden();
     let kv = spec.kv_width();
     let hd = spec.head_dim;
@@ -686,11 +879,17 @@ pub fn build_layer_blob(spec: &QwenLayerSpec) -> Vec<u8> {
     let qh = spec.q_heads;
     let kvh = spec.kv_heads;
     let inter = spec.intermediate;
+    let in_blob_kv = std::env::var("ZEOLITE_INBLOB_KV").map_or(true, |v| v != "0");
+    let repack = m > 1;
     assert_eq!(h % 16, 0, "hidden must be a multiple of 16");
     assert_eq!(kv % 16, 0, "kv_width must be a multiple of 16");
     assert_eq!(inter % 16, 0, "intermediate must be a multiple of 16");
     assert_eq!(s, 8, "the increment pins the window at 8 (the census gate)");
     assert_eq!(qh % kvh, 0, "GQA: q_heads must be a multiple of kv_heads");
+    assert!(
+        m >= 1 && m <= s,
+        "chunk width m={m} must fit the window {s}"
+    );
 
     // --- the CMX plan (bump after the golden map, 64-B aligned) -----------------------
     let mut cursor = 0x18600u64;
@@ -699,30 +898,37 @@ pub fn build_layer_blob(spec: &QwenLayerSpec) -> Vec<u8> {
         cursor += align_up(size.max(64), 64) as u64;
         a
     };
-    let act0 = next(h * 2); // x (the token embedding)
-    let xn1 = next(h * 2);
+    let act0 = next(m * h * 2); // the token block [m][hidden]
+    let xn1 = next(m * h * 2);
     let kv_region = next(spec.kv_elems() * 2); // K [g][s][hd] | V^T [g][hd][s]
-    let cos_region = next(6 * hd * 2); // [R0|R1|R0|R0|R1|R1]
-    let sin_region = next(6 * hd * 2);
-    let mask_region = next(qh * 2 * s * 2);
+    let cos_region = next(m * 6 * hd * 2); // per row: [R0|R1|R0|R0|R1|R1]
+    let sin_region = next(m * 6 * hd * 2);
+    let mask_region = next(qh * m * 2 * s * 2); // [qh][m][2s]
     let zero_region = next(256); // the QK^T tail-KG zero data
-    let q_odu = next(h * 2);
-    // new_kv's output source: [k_rot | v] contiguous
-    let kvout_base = next(2 * kv * 2);
+    let q_odu = next(m * h * 2);
+    // new_kv's output source: [m k_rot rows | m v rows] contiguous
+    let kvout_base = next(2 * m * kv * 2);
     let k_rot_region = kvout_base;
-    let v_odu = kvout_base + (kv * 2) as u64;
-    let q_rot_region = next(h * 2);
-    let scores_base = next(qh * 2 * s * 2); // [head][16 z] contiguous
-    let scores_masked = next(qh * 2 * s * 2);
-    let probs_base = next(qh * 2 * s * 2);
-    let pv_base = next(h * 2); // the O-proj activation (the head concat)
-    let o_odu = next(h * 2);
-    let res1_region = next(h * 2);
-    let xn2 = next(h * 2);
-    let up_odu = next(inter * 2);
-    let swish_out = next(inter * 2);
-    let down_odu = next(h * 2);
-    let res2_region = next(h * 2);
+    let v_odu = kvout_base + (m * kv * 2) as u64;
+    // the per-head ROPED q blocks [head][m][hd] — the QK^T M-GEMM
+    // activation contract (packed [m][hd] per head)
+    let q_rot_packed = next(qh * m * hd * 2);
+    let scores_base = next(qh * m * 2 * s * 2); // [head][m][16 z] contiguous
+    let scores_masked = next(qh * m * 2 * s * 2);
+    let probs_base = next(qh * m * 2 * s * 2);
+    // the per-head PACKED probs [head][m][s] — the PV M-GEMM activation
+    let probs_pk = next(qh * m * s * 2);
+    // the per-head PV outputs [head][m][hd]
+    let pv_head = next(qh * m * hd * 2);
+    // the O-proj activation: the head CONCAT [m][hidden]
+    let pv_cat = next(m * h * 2);
+    let o_odu = next(m * h * 2);
+    let res1_region = next(m * h * 2);
+    let xn2 = next(m * h * 2);
+    let up_odu = next(m * inter * 2);
+    let swish_out = next(m * inter * 2);
+    let down_odu = next(m * h * 2);
+    let res2_region = next(m * h * 2);
     let gamma1_cmx = next(h * 2);
     let gamma2_cmx = next(h * 2);
     // the six projection weights: (gemm index, rows, cols)
@@ -740,7 +946,7 @@ pub fn build_layer_blob(spec: &QwenLayerSpec) -> Vec<u8> {
         qk_tab_cmx.push(next(16 * 16));
         pv_tab_cmx.push(next(hd * 16));
     }
-    let n_shv_invos = 2 + qh + 3; // rms1, rope_q, rope_k, softmax x qh, rms2, swish
+    let n_shv_invos = m * (1 + qh + kvh + qh + 1 + 1); // per row: rms1, rope_q x qh, rope_k x kvh, softmax x qh, rms2, swish
     let range_cmx = next(n_shv_invos * 40);
     let invo_cmx = next(n_shv_invos * 96);
     assert!(
@@ -856,39 +1062,79 @@ pub fn build_layer_blob(spec: &QwenLayerSpec) -> Vec<u8> {
     }
 
     // --- barriers ----------------------------------------------------------------------
-    const B_TICK: u64 = 0;
-    const B_IN: u64 = 1;
-    const B_RMS1: u64 = 2;
-    const B_Q: u64 = 3;
-    const B_K: u64 = 4;
-    const B_V: u64 = 5;
-    const B_RQ: u64 = 6;
-    const B_RK: u64 = 7;
-    const B_S0: u64 = 8;
-    const B_S1: u64 = 9;
-    const B_S2: u64 = 10;
-    const B_S3: u64 = 11;
-    const B_SM: u64 = 12;
-    const B_P0: u64 = 13;
-    const B_P1: u64 = 14;
-    const B_P2: u64 = 15;
-    const B_P3: u64 = 16;
-    const B_PV0: u64 = 17;
-    const B_PV1: u64 = 18;
-    const B_PV2: u64 = 19;
-    const B_PV3: u64 = 20;
-    const B_O: u64 = 21;
-    const B_RES1: u64 = 22;
-    const B_RMS2: u64 = 23;
-    const B_UP: u64 = 24;
-    const B_SW: u64 = 25;
-    const B_DOWN: u64 = 26;
-    const B_RES2: u64 = 27;
-    const B_FINAL: u64 = 28;
-    let n_barriers = (B_FINAL + 1) as usize;
-    let b_s = [B_S0, B_S1, B_S2, B_S3];
-    let b_p = [B_P0, B_P1, B_P2, B_P3];
-    let b_pv = [B_PV0, B_PV1, B_PV2, B_PV3];
+    // Ids assigned in a fixed order; b_app/b_win exist only in the
+    // in-blob-append flow, b_pg/b_pvh only when the m>1 repacks exist.
+    let mut bids: Vec<&'static str> = Vec::new();
+    let bid = |name: &'static str, bids: &mut Vec<&'static str>| -> u64 {
+        bids.push(name);
+        (bids.len() - 1) as u64
+    };
+    let b_tick = bid("tick", &mut bids);
+    let b_in = bid("in", &mut bids);
+    let b_rms1 = bid("rms1", &mut bids);
+    let b_q = bid("q", &mut bids);
+    let b_k = bid("k", &mut bids);
+    let b_v = bid("v", &mut bids);
+    let b_rq = bid("rq", &mut bids);
+    let b_rk = bid("rk", &mut bids);
+    let b_app = if in_blob_kv {
+        Some(bid("app", &mut bids))
+    } else {
+        None
+    };
+    let b_win = if in_blob_kv {
+        Some(bid("win", &mut bids))
+    } else {
+        None
+    };
+    let b_s = [
+        bid("s0", &mut bids),
+        bid("s1", &mut bids),
+        bid("s2", &mut bids),
+        bid("s3", &mut bids),
+    ];
+    let b_sm = bid("sm", &mut bids);
+    let b_p = [
+        bid("p0", &mut bids),
+        bid("p1", &mut bids),
+        bid("p2", &mut bids),
+        bid("p3", &mut bids),
+    ];
+    let b_pg = if repack {
+        Some([
+            bid("pg0", &mut bids),
+            bid("pg1", &mut bids),
+            bid("pg2", &mut bids),
+            bid("pg3", &mut bids),
+        ])
+    } else {
+        None
+    };
+    let b_pv = [
+        bid("pv0", &mut bids),
+        bid("pv1", &mut bids),
+        bid("pv2", &mut bids),
+        bid("pv3", &mut bids),
+    ];
+    let b_pvh = if repack {
+        Some([
+            bid("pvh0", &mut bids),
+            bid("pvh1", &mut bids),
+            bid("pvh2", &mut bids),
+            bid("pvh3", &mut bids),
+        ])
+    } else {
+        None
+    };
+    let b_o = bid("o", &mut bids);
+    let b_res1 = bid("res1", &mut bids);
+    let b_rms2 = bid("rms2", &mut bids);
+    let b_up = bid("up", &mut bids);
+    let b_sw = bid("sw", &mut bids);
+    let b_down = bid("down", &mut bids);
+    let b_res2 = bid("res2", &mut bids);
+    let b_final = bid("final", &mut bids);
+    let n_barriers = bids.len();
     let n_tasks = 17usize; // DPU tasks
 
     // --- the DPU tasks ------------------------------------------------------------------
@@ -963,9 +1209,38 @@ pub fn build_layer_blob(spec: &QwenLayerSpec) -> Vec<u8> {
             to_bytes_inv: &dyn Fn(&VpuDPUInvariant) -> Vec<u8>,
             to_bytes_var: &dyn Fn(&VpuDPUVariant) -> Vec<u8>,
         ) {
+            self.push_eltwise_lclamp(
+                n,
+                a,
+                b,
+                out,
+                wait,
+                post,
+                reduce,
+                to_bytes_inv,
+                to_bytes_var,
+                f32::NEG_INFINITY,
+            )
+        }
+        /// The eltwise add with a PPE low clamp (the causal-mask add:
+        /// masked lanes clamp AT the softmax threshold — the M>1 dead-
+        /// lane guarantee; see gen_eltwise_add_invariant_clamped).
+        fn push_eltwise_lclamp(
+            &mut self,
+            n: usize,
+            a: u64,
+            b: u64,
+            out: u64,
+            wait: u64,
+            post: u64,
+            reduce: &dyn Fn(u64) -> u64,
+            to_bytes_inv: &dyn Fn(&VpuDPUInvariant) -> Vec<u8>,
+            to_bytes_var: &dyn Fn(&VpuDPUVariant) -> Vec<u8>,
+            lclamp: f32,
+        ) {
             let task = self.cfg(wait, post, reduce);
             let inv_addr = self.invariant_base + 352 * self.inv_idx as u64;
-            let inv = gen_eltwise_add_invariant(n, a, b, out, &task, inv_addr);
+            let inv = gen_eltwise_add_invariant_clamped(n, a, b, out, &task, inv_addr, lclamp);
             self.invariant_blobs.push(to_bytes_inv(&inv));
             let var = gen_eltwise_add_variant(n, a, &task, inv_addr);
             self.variant_blobs.push((self.var_slot, to_bytes_var(&var)));
@@ -985,28 +1260,29 @@ pub fn build_layer_blob(spec: &QwenLayerSpec) -> Vec<u8> {
         inv_idx: 0,
     };
 
-    // the Q/K/V projections (z=K matmuls, constant-section weights)
+    // the Q/K/V projections (z=K M-GEMMs, constant-section weights; M
+    // = the chunk width rides the conv framing's Y axis)
     let proj_plan = |odu: u64, g: usize| DpuCmxPlan {
         invariant_addr: invariant_base,
         invariant_count: 0,
         variant_addr: variant_base,
         variant_count: 0,
         act_addr: xn1,
-        act_region_bytes: h * 2,
+        act_region_bytes: m * h * 2,
         odu_out_addr: odu,
         wt_base: proj_cmxB[g].0 - 0x240,
         kg_data_off: 0x240,
         kg_table_addr: proj_cmxB[g].1,
     };
-    let mm_h = DpuMatMulSpec { m: 1, k: h, n: h };
+    let mm_h = DpuMatMulSpec { m, k: h, n: h };
     let cs_h = mm_h.partial_spec(h);
-    let mm_kv = DpuMatMulSpec { m: 1, k: h, n: kv };
+    let mm_kv = DpuMatMulSpec { m, k: h, n: kv };
     let cs_kv = mm_kv.partial_spec(h);
     em.push_conv(
         &cs_h,
         &proj_plan(q_odu, 0),
-        (1 << B_IN) | (1 << B_RMS1),
-        1 << B_Q,
+        (1 << b_in) | (1 << b_rms1),
+        1 << b_q,
         &reduce_wait_mask,
         &to_bytes_inv,
         &to_bytes_var,
@@ -1014,8 +1290,8 @@ pub fn build_layer_blob(spec: &QwenLayerSpec) -> Vec<u8> {
     em.push_conv(
         &cs_kv,
         &proj_plan(k_rot_region, 1),
-        (1 << B_IN) | (1 << B_RMS1),
-        1 << B_K,
+        (1 << b_in) | (1 << b_rms1),
+        1 << b_k,
         &reduce_wait_mask,
         &to_bytes_inv,
         &to_bytes_var,
@@ -1023,35 +1299,41 @@ pub fn build_layer_blob(spec: &QwenLayerSpec) -> Vec<u8> {
     em.push_conv(
         &cs_kv,
         &proj_plan(v_odu, 2),
-        (1 << B_IN) | (1 << B_RMS1),
-        1 << B_V,
+        (1 << b_in) | (1 << b_rms1),
+        1 << b_v,
         &reduce_wait_mask,
         &to_bytes_inv,
         &to_bytes_var,
     );
 
-    // the QK^T tasks (live weights: the K window)
+    // the QK^T tasks (live weights: the K window). The window arrives
+    // via b_win (the post-append refresh) in the in-blob flow, b_rk in
+    // the host-append bisect.
+    let qk_wait = (1 << b_rq)
+        | match (b_win, in_blob_kv) {
+            (Some(w), true) => 1 << w,
+            _ => 1 << b_rk,
+        }
+        | (1 << b_in);
     for head in 0..qh {
-        let g = spec.group_of(head);
-        let mm = DpuMatMulSpec { m: 1, k: hd, n: s };
+        let mm = DpuMatMulSpec { m, k: hd, n: s };
         let cs = mm.partial_spec(hd);
-        let kv_k_head = kv_region + (g * s * hd * 2) as u64;
         let plan = DpuCmxPlan {
             invariant_addr: invariant_base,
             invariant_count: 0,
             variant_addr: variant_base,
             variant_count: 0,
-            act_addr: q_rot_region + (head * hd * 2) as u64,
-            act_region_bytes: hd * 2,
-            odu_out_addr: scores_base + (head * 2 * s * 2) as u64,
-            wt_base: kv_k_head - 0x240,
+            act_addr: q_rot_packed + (head * m * hd * 2) as u64,
+            act_region_bytes: m * hd * 2,
+            odu_out_addr: scores_base + (head * m * 2 * s * 2) as u64,
+            wt_base: kv_region + ((head / (qh / kvh)) * s * hd * 2) as u64 - 0x240,
             kg_data_off: 0x240,
             kg_table_addr: qk_tab_cmx[head],
         };
         em.push_conv(
             &cs,
             &plan,
-            (1 << B_RQ) | (1 << B_RK) | (1 << B_IN),
+            qk_wait,
             1 << b_s[head],
             &reduce_wait_mask,
             &to_bytes_inv,
@@ -1059,41 +1341,63 @@ pub fn build_layer_blob(spec: &QwenLayerSpec) -> Vec<u8> {
         );
     }
 
-    // the mask eltwise add (z = q_heads * 2 * s = 64)
-    em.push_eltwise(
-        qh * 2 * s,
+    // the mask eltwise add (z = q_heads * m * 2 * s) — the PER-ROW
+    // causal mask (each row's own prefix) + window + z-pad, ONE add,
+    // with the PPE LOW CLAMP at the softmax threshold: the M>1 chunk's
+    // future slots hold REAL K rows (scores up to +-2048), so the
+    // sentinel add alone escapes the threshold's dead band — the clamp
+    // lands every masked lane exactly AT -64992 (the mechanism the
+    // rung-4 threshold mask needs at chunk width)
+    em.push_eltwise_lclamp(
+        qh * m * 2 * s,
         scores_base,
         mask_region,
         scores_masked,
-        (1 << B_S0) | (1 << B_S1) | (1 << B_S2) | (1 << B_S3),
-        1 << B_SM,
+        (1 << b_s[0]) | (1 << b_s[1]) | (1 << b_s[2]) | (1 << b_s[3]),
+        1 << b_sm,
         &reduce_wait_mask,
         &to_bytes_inv,
         &to_bytes_var,
+        crate::workload_shave_act::softmax_mask_threshold(),
     );
 
-    // the PV tasks (live weights: the V^T window)
+    // the PV tasks (live weights: the V^T window). m=1 reads the
+    // softmax's 2s row directly (the first s lanes are the probs); m>1
+    // reads the per-head PACKED probs block (the gather DMA below).
     for head in 0..qh {
         let g = spec.group_of(head);
-        let mm = DpuMatMulSpec { m: 1, k: s, n: hd };
+        let mm = DpuMatMulSpec { m, k: s, n: hd };
         let cs = mm.partial_spec(s);
+        let (act, act_bytes) = if repack {
+            (probs_pk + (head * m * s * 2) as u64, m * s * 2)
+        } else {
+            (probs_base + (head * m * 2 * s * 2) as u64, 2 * s * 2)
+        };
         let kv_vt_head = kv_region + ((kvh + g) * s * hd * 2) as u64;
         let plan = DpuCmxPlan {
             invariant_addr: invariant_base,
             invariant_count: 0,
             variant_addr: variant_base,
             variant_count: 0,
-            act_addr: probs_base + (head * 2 * s * 2) as u64,
-            act_region_bytes: 2 * s * 2,
-            odu_out_addr: pv_base + (head * hd * 2) as u64,
+            act_addr: act,
+            act_region_bytes: act_bytes,
+            odu_out_addr: pv_head + (head * m * hd * 2) as u64,
             wt_base: kv_vt_head - 0x240,
             kg_data_off: 0x240,
             kg_table_addr: pv_tab_cmx[head],
         };
+        let wait = (if repack {
+            1 << b_pg.unwrap()[head]
+        } else {
+            1 << b_p[head]
+        }) | match (b_win, in_blob_kv) {
+            (Some(w), true) => 1 << w,
+            _ => 0,
+        } | (1 << b_in);
         em.push_conv(
             &cs,
             &plan,
-            (1 << b_p[head]) | (1 << B_IN),
+            wait,
             1 << b_pv[head],
             &reduce_wait_mask,
             &to_bytes_inv,
@@ -1101,39 +1405,46 @@ pub fn build_layer_blob(spec: &QwenLayerSpec) -> Vec<u8> {
         );
     }
 
-    // the O projection (activation = the PV outputs, contiguous)
+    // the O projection (activation = the head concat [m][hidden]: the
+    // pv_cat gather's output at m>1; at m=1 the PV ODU blocks already
+    // ARE the concat)
     {
         let plan = DpuCmxPlan {
             invariant_addr: invariant_base,
             invariant_count: 0,
             variant_addr: variant_base,
             variant_count: 0,
-            act_addr: pv_base,
-            act_region_bytes: h * 2,
+            act_addr: if repack { pv_cat } else { pv_head },
+            act_region_bytes: m * h * 2,
             odu_out_addr: o_odu,
             wt_base: proj_cmxB[3].0 - 0x240,
             kg_data_off: 0x240,
             kg_table_addr: proj_cmxB[3].1,
         };
+        let wait = if let Some(bp) = b_pvh {
+            (1 << bp[0]) | (1 << bp[1]) | (1 << bp[2]) | (1 << bp[3])
+        } else {
+            (1 << b_pv[0]) | (1 << b_pv[1]) | (1 << b_pv[2]) | (1 << b_pv[3])
+        };
         em.push_conv(
             &cs_h,
             &plan,
-            (1 << B_PV0) | (1 << B_PV1) | (1 << B_PV2) | (1 << B_PV3),
-            1 << B_O,
+            wait,
+            1 << b_o,
             &reduce_wait_mask,
             &to_bytes_inv,
             &to_bytes_var,
         );
     }
 
-    // residual 1: x + attn_out (the residual primitive)
+    // residual 1: x + attn_out (the residual primitive, per row)
     em.push_eltwise(
-        h,
+        m * h,
         act0,
         o_odu,
         res1_region,
-        (1 << B_O) | (1 << B_IN),
-        1 << B_RES1,
+        (1 << b_o) | (1 << b_in),
+        1 << b_res1,
         &reduce_wait_mask,
         &to_bytes_inv,
         &to_bytes_var,
@@ -1141,11 +1452,7 @@ pub fn build_layer_blob(spec: &QwenLayerSpec) -> Vec<u8> {
 
     // the up projection
     {
-        let mm = DpuMatMulSpec {
-            m: 1,
-            k: h,
-            n: inter,
-        };
+        let mm = DpuMatMulSpec { m, k: h, n: inter };
         let cs = mm.partial_spec(h);
         let plan = DpuCmxPlan {
             invariant_addr: invariant_base,
@@ -1153,7 +1460,7 @@ pub fn build_layer_blob(spec: &QwenLayerSpec) -> Vec<u8> {
             variant_addr: variant_base,
             variant_count: 0,
             act_addr: xn2,
-            act_region_bytes: h * 2,
+            act_region_bytes: m * h * 2,
             odu_out_addr: up_odu,
             wt_base: proj_cmxB[4].0 - 0x240,
             kg_data_off: 0x240,
@@ -1162,8 +1469,8 @@ pub fn build_layer_blob(spec: &QwenLayerSpec) -> Vec<u8> {
         em.push_conv(
             &cs,
             &plan,
-            (1 << B_RMS2) | (1 << B_IN),
-            1 << B_UP,
+            (1 << b_rms2) | (1 << b_in),
+            1 << b_up,
             &reduce_wait_mask,
             &to_bytes_inv,
             &to_bytes_var,
@@ -1172,11 +1479,7 @@ pub fn build_layer_blob(spec: &QwenLayerSpec) -> Vec<u8> {
 
     // the down projection
     {
-        let mm = DpuMatMulSpec {
-            m: 1,
-            k: inter,
-            n: h,
-        };
+        let mm = DpuMatMulSpec { m, k: inter, n: h };
         let cs = mm.partial_spec(inter);
         let plan = DpuCmxPlan {
             invariant_addr: invariant_base,
@@ -1184,7 +1487,7 @@ pub fn build_layer_blob(spec: &QwenLayerSpec) -> Vec<u8> {
             variant_addr: variant_base,
             variant_count: 0,
             act_addr: swish_out,
-            act_region_bytes: inter * 2,
+            act_region_bytes: m * inter * 2,
             odu_out_addr: down_odu,
             wt_base: proj_cmxB[5].0 - 0x240,
             kg_data_off: 0x240,
@@ -1193,8 +1496,8 @@ pub fn build_layer_blob(spec: &QwenLayerSpec) -> Vec<u8> {
         em.push_conv(
             &cs,
             &plan,
-            (1 << B_SW) | (1 << B_IN),
-            1 << B_DOWN,
+            (1 << b_sw) | (1 << b_in),
+            1 << b_down,
             &reduce_wait_mask,
             &to_bytes_inv,
             &to_bytes_var,
@@ -1203,12 +1506,12 @@ pub fn build_layer_blob(spec: &QwenLayerSpec) -> Vec<u8> {
 
     // residual 2: res1 + down
     em.push_eltwise(
-        h,
+        m * h,
         res1_region,
         down_odu,
         res2_region,
-        (1 << B_DOWN) | (1 << B_RES1),
-        1 << B_RES2,
+        (1 << b_down) | (1 << b_res1),
+        1 << b_res2,
         &reduce_wait_mask,
         &to_bytes_inv,
         &to_bytes_var,
@@ -1226,57 +1529,116 @@ pub fn build_layer_blob(spec: &QwenLayerSpec) -> Vec<u8> {
     });
 
     // --- the SHAVE tasks ------------------------------------------------------------------
-    // ONE work item, NINE invocations in a linked list (dataflow order):
-    // rms1, rope_q, rope_k, softmax x4, rms2, swish.
+    // ONE work item, m*(3 + qh + kvh) invocations in a linked list
+    // (dataflow order): rms1 x m, rope_q x (m,head), rope_k x (m,group),
+    // softmax x (head,m), rms2 x m, swish x m. The ropes run PER HEAD/
+    // GROUP SLICE (n = head_dim) so the roped q blocks land PACKED per
+    // head — the QK^T M-GEMM activation contract — and the roped k
+    // rows land in the kvout block layout (the append's source).
     let acts: Vec<ShaveActSpec> = {
-        let mut a = vec![
-            ShaveActSpec::rms_norm(h, act0, xn1, gamma1_cmx, LAYER_EPS),
-            ShaveActSpec::rope_ilv(
+        let mut a: Vec<ShaveActSpec> = Vec::with_capacity(n_shv_invos);
+        for c in 0..m {
+            a.push(ShaveActSpec::rms_norm(
                 h,
-                q_odu,
-                q_rot_region,
-                cos_region + (kv * 2) as u64,
-                sin_region + (kv * 2) as u64,
-            ),
-            ShaveActSpec::rope_ilv(kv, k_rot_region, k_rot_region, cos_region, sin_region),
-        ];
-        for head in 0..qh {
-            a.push(ShaveActSpec::softmax_masked(
-                2 * s,
-                scores_masked + (head * 2 * s * 2) as u64,
-                probs_base + (head * 2 * s * 2) as u64,
+                act0 + (c * h * 2) as u64,
+                xn1 + (c * h * 2) as u64,
+                gamma1_cmx,
+                LAYER_EPS,
             ));
         }
-        a.push(ShaveActSpec::rms_norm(
-            h,
-            res1_region,
-            xn2,
-            gamma2_cmx,
-            LAYER_EPS,
-        ));
-        a.push(ShaveActSpec::swish(inter, up_odu, swish_out));
+        for c in 0..m {
+            for head in 0..qh {
+                a.push(ShaveActSpec::rope_ilv(
+                    hd,
+                    q_odu + ((c * h + head * hd) * 2) as u64,
+                    q_rot_packed + ((head * m + c) * hd * 2) as u64,
+                    cos_region + ((c * 6 * hd + kv + head * hd) * 2) as u64,
+                    sin_region + ((c * 6 * hd + kv + head * hd) * 2) as u64,
+                ));
+            }
+        }
+        for c in 0..m {
+            for g in 0..kvh {
+                a.push(ShaveActSpec::rope_ilv(
+                    hd,
+                    k_rot_region + ((c * kv + g * hd) * 2) as u64,
+                    k_rot_region + ((c * kv + g * hd) * 2) as u64,
+                    cos_region + ((c * 6 * hd + g * hd) * 2) as u64,
+                    sin_region + ((c * 6 * hd + g * hd) * 2) as u64,
+                ));
+            }
+        }
+        for head in 0..qh {
+            for c in 0..m {
+                a.push(ShaveActSpec::softmax_masked(
+                    2 * s,
+                    scores_masked + ((head * m + c) * 2 * s * 2) as u64,
+                    probs_base + ((head * m + c) * 2 * s * 2) as u64,
+                ));
+            }
+        }
+        for c in 0..m {
+            a.push(ShaveActSpec::rms_norm(
+                h,
+                res1_region + (c * h * 2) as u64,
+                xn2 + (c * h * 2) as u64,
+                gamma2_cmx,
+                LAYER_EPS,
+            ));
+        }
+        for c in 0..m {
+            a.push(ShaveActSpec::swish(
+                inter,
+                up_odu + (c * inter * 2) as u64,
+                swish_out + (c * inter * 2) as u64,
+            ));
+        }
         a
     };
     let waits: Vec<u64> = {
-        let mut w = vec![
-            1 << B_IN,
-            (1 << B_Q) | (1 << B_IN),
-            (1 << B_K) | (1 << B_IN),
-        ];
-        for head in 0..qh {
-            w.push(1 << B_SM);
+        let mut w: Vec<u64> = Vec::with_capacity(n_shv_invos);
+        for _ in 0..m {
+            w.push(1 << b_in);
         }
-        w.push((1 << B_RES1) | (1 << B_IN));
-        w.push(1 << B_UP);
+        for _ in 0..m * qh {
+            w.push((1 << b_q) | (1 << b_in));
+        }
+        for _ in 0..m * kvh {
+            w.push((1 << b_k) | (1 << b_in));
+        }
+        for _ in 0..qh * m {
+            w.push(1 << b_sm);
+        }
+        for _ in 0..m {
+            w.push((1 << b_res1) | (1 << b_in));
+        }
+        for _ in 0..m {
+            w.push(1 << b_up);
+        }
         w
     };
     let posts: Vec<u64> = {
-        let mut p = vec![1 << B_RMS1, 1 << B_RQ, 1 << B_RK];
-        for head in 0..qh {
-            p.push(1 << b_p[head]);
+        let mut p: Vec<u64> = Vec::with_capacity(n_shv_invos);
+        for _ in 0..m {
+            p.push(1 << b_rms1);
         }
-        p.push(1 << B_RMS2);
-        p.push(1 << B_SW);
+        for _ in 0..m * qh {
+            p.push(1 << b_rq);
+        }
+        for _ in 0..m * kvh {
+            p.push(1 << b_rk);
+        }
+        for head in 0..qh {
+            for _ in 0..m {
+                p.push(1 << b_p[head]);
+            }
+        }
+        for _ in 0..m {
+            p.push(1 << b_rms2);
+        }
+        for _ in 0..m {
+            p.push(1 << b_sw);
+        }
         p
     };
     assert_eq!(acts.len(), n_shv_invos);
@@ -1362,15 +1724,17 @@ pub fn build_layer_blob(spec: &QwenLayerSpec) -> Vec<u8> {
     const DMA_CFG_1D_WT: u64 = 0x0007_0000_BFFF_F000;
     const DMA_CFG_1D_KGTAB: u64 = 0x000B_0000_BFFF_F000;
     const DMA_CFG_1D_RESULT: u64 = 0x0001_0000_BFFF_F000;
+    const DMA_CFG_2D_ACT_SWIZZLE: u64 = crate::workload_dpu::DMA_CFG_2D_ACT_SWIZZLE;
+    const DMA_CFG_2D_REORDER: u64 = crate::workload_dpu::DMA_CFG_2D_REORDER;
 
-    let token_bytes = h * 2;
+    let token_bytes = m * h * 2;
     let kv_bytes = spec.kv_elems() * 2;
-    let cos_bytes = 6 * hd * 2;
-    let sin_bytes = 6 * hd * 2;
-    let mask_bytes = qh * 2 * s * 2;
-    let new_kv_bytes = spec.new_kv_elems() * 2;
-    let layer_bytes = h * 2;
-    let dbg_scores_bytes = qh * 2 * s * 2;
+    let cos_bytes = m * 6 * hd * 2;
+    let sin_bytes = m * 6 * hd * 2;
+    let mask_bytes = qh * m * 2 * s * 2;
+    let new_kv_bytes = 2 * m * kv * 2;
+    let layer_bytes = m * h * 2;
+    let dbg_scores_bytes = qh * m * 2 * s * 2;
     let mut dma00: Vec<DmaDescriptor40xx> = Vec::new();
     let d_inv = dma00.len();
     dma00.push(mk(
@@ -1409,33 +1773,47 @@ pub fn build_layer_blob(spec: &QwenLayerSpec) -> Vec<u8> {
         0,
     ));
     let d_tick = dma00.len();
-    dma00.push(mk(DMA_CFG_B0_TICK, 0, 0, 0, 1 << B_TICK, 0));
+    dma00.push(mk(DMA_CFG_B0_TICK, 0, 0, 0, 1 << b_tick, 0));
     let d_token = dma00.len();
     dma00.push(mk(
         DMA_CFG_1D_COPY,
         token_bytes as u32,
         0,
         act0,
-        1 << B_IN,
-        1 << B_TICK,
+        1 << b_in,
+        1 << b_tick,
     ));
+    // the window DMA: the post-append REFRESH (in-blob flow — waits
+    // every append, gates QK^T/PV) or the rung-3/5 tick-time copy
+    // (ZEOLITE_INBLOB_KV=0 bisect).
     let d_kv = dma00.len();
-    dma00.push(mk(
-        DMA_CFG_1D_COPY,
-        kv_bytes as u32,
-        0,
-        kv_region,
-        1 << B_IN,
-        1 << B_TICK,
-    ));
+    if in_blob_kv {
+        dma00.push(mk(
+            DMA_CFG_1D_COPY,
+            kv_bytes as u32,
+            0,
+            kv_region,
+            1 << b_win.unwrap(),
+            1 << b_app.unwrap(),
+        ));
+    } else {
+        dma00.push(mk(
+            DMA_CFG_1D_COPY,
+            kv_bytes as u32,
+            0,
+            kv_region,
+            1 << b_in,
+            1 << b_tick,
+        ));
+    }
     let d_cos = dma00.len();
     dma00.push(mk(
         DMA_CFG_1D_COPY,
         cos_bytes as u32,
         0,
         cos_region,
-        1 << B_IN,
-        1 << B_TICK,
+        1 << b_in,
+        1 << b_tick,
     ));
     let d_sin = dma00.len();
     dma00.push(mk(
@@ -1443,8 +1821,8 @@ pub fn build_layer_blob(spec: &QwenLayerSpec) -> Vec<u8> {
         sin_bytes as u32,
         0,
         sin_region,
-        1 << B_IN,
-        1 << B_TICK,
+        1 << b_in,
+        1 << b_tick,
     ));
     let d_mask = dma00.len();
     dma00.push(mk(
@@ -1452,8 +1830,8 @@ pub fn build_layer_blob(spec: &QwenLayerSpec) -> Vec<u8> {
         mask_bytes as u32,
         0,
         mask_region,
-        1 << B_IN,
-        1 << B_TICK,
+        1 << b_in,
+        1 << b_tick,
     ));
     let mut kg_dma: Vec<(usize, usize)> = Vec::new(); // (data desc, table desc)
     for (g, &(rows, cols)) in proj_dims.iter().enumerate() {
@@ -1463,7 +1841,7 @@ pub fn build_layer_blob(spec: &QwenLayerSpec) -> Vec<u8> {
             (align_up(rows, 16) * cols * 2) as u32,
             0,
             proj_cmxB[g].0,
-            1 << B_IN,
+            1 << b_in,
             0,
         ));
         let ti = dma00.len();
@@ -1472,7 +1850,7 @@ pub fn build_layer_blob(spec: &QwenLayerSpec) -> Vec<u8> {
             (align_up(rows, 16) * 16) as u32,
             0,
             proj_cmxB[g].1,
-            1 << B_IN,
+            1 << b_in,
             0,
         ));
         kg_dma.push((di, ti));
@@ -1485,7 +1863,7 @@ pub fn build_layer_blob(spec: &QwenLayerSpec) -> Vec<u8> {
             (16 * 16) as u32,
             0,
             qk_tab_cmx[head],
-            1 << B_IN,
+            1 << b_in,
             0,
         ));
         qk_tab_dma.push(ti);
@@ -1498,7 +1876,7 @@ pub fn build_layer_blob(spec: &QwenLayerSpec) -> Vec<u8> {
             (hd * 16) as u32,
             0,
             pv_tab_cmx[head],
-            1 << B_IN,
+            1 << b_in,
             0,
         ));
         pv_tab_dma.push(ti);
@@ -1509,7 +1887,7 @@ pub fn build_layer_blob(spec: &QwenLayerSpec) -> Vec<u8> {
         (h * 2) as u32,
         0,
         gamma1_cmx,
-        1 << B_IN,
+        1 << b_in,
         0,
     ));
     let d_gamma2 = dma00.len();
@@ -1518,62 +1896,160 @@ pub fn build_layer_blob(spec: &QwenLayerSpec) -> Vec<u8> {
         (h * 2) as u32,
         0,
         gamma2_cmx,
-        1 << B_IN,
+        1 << b_in,
         0,
     ));
     let d_zero = dma00.len();
-    dma00.push(mk(DMA_CFG_1D_COPY, 256u32, 0, zero_region, 1 << B_IN, 0));
+    dma00.push(mk(DMA_CFG_1D_COPY, 256u32, 0, zero_region, 1 << b_in, 0));
 
-    // the output list (6 descriptors, link-chained)
+    // --- the CMX list (0.1): the in-blob KV APPEND, the m>1 repacks,
+    // and the 6 output DMAs — ALL link-chained, in-order.
+    let mut dma01: Vec<DmaDescriptor40xx> = Vec::new();
+    // (descriptor index, addend) per append — the JIT reloc table.
+    let mut append_relocs: Vec<(usize, u64, u64)> = Vec::new(); // (desc, which_slot, addend)
+    let slot_k_tag = 0u64;
+    let slot_v_tag = 1u64;
+    if in_blob_kv {
+        // the K appends: the m roped K rows -> the K section's slots
+        // [t0..t0+m). m=1: a plain 1-D copy per group; m>1: the 2-D
+        // gather (the group slices are strided in the [m][kv] kvout
+        // block).
+        for g in 0..kvh {
+            let d = dma01.len();
+            if m == 1 {
+                dma01.push(mk(
+                    DMA_CFG_1D_RESULT,
+                    (hd * 2) as u32,
+                    k_rot_region + (g * hd * 2) as u64,
+                    0,
+                    1 << b_app.unwrap(),
+                    1 << b_rk,
+                ));
+            } else {
+                dma01.push(DmaDescriptor40xx {
+                    cfg: DMA_CFG_2D_REORDER,
+                    width_src: (hd * 2) as u32,
+                    width_dst: (m * hd * 2) as u32,
+                    src_word: k_rot_region + (g * hd * 2) as u64,
+                    dst_word: 0,
+                    barrier: [1 << b_app.unwrap(), 1 << b_rk, 0, 0],
+                    dim_size_1_src: (m - 1) as u32,
+                    dim_size_1_dst: 0,
+                    stride_src_1: (kv * 2) as u32,
+                    stride_dst_1: 0,
+                    ..Default::default()
+                });
+            }
+            append_relocs.push((d, slot_k_tag, (g * s * hd * 2) as u64));
+        }
+        // the V appends: per (group, slot) — the v row scattered as 2-B
+        // lanes into the V^T section's column (the transpose store the
+        // PV live-weight KG contract requires).
+        for g in 0..kvh {
+            for i in 0..m {
+                let d = dma01.len();
+                dma01.push(DmaDescriptor40xx {
+                    cfg: DMA_CFG_2D_ACT_SWIZZLE,
+                    width_src: (hd * 2) as u32,
+                    width_dst: 2,
+                    src_word: v_odu + ((i * kv + g * hd) * 2) as u64,
+                    dst_word: 0,
+                    barrier: [1 << b_app.unwrap(), 1 << b_v, 0, 0],
+                    dim_size_1_src: 0,
+                    dim_size_1_dst: (hd - 1) as u32,
+                    stride_src_1: 0,
+                    stride_dst_1: (s * 2) as u32,
+                    ..Default::default()
+                });
+                append_relocs.push((d, slot_v_tag, (g * hd * s * 2 + i * 2) as u64));
+            }
+        }
+    }
+    // the m>1 repacks: probs [m][2s] -> the packed [m][s] PV
+    // activation per head (2-D gather), and the PV head outputs
+    // [head][m][hd] -> the [m][hidden] O-proj concat (2-D scatter).
+    if repack {
+        for head in 0..qh {
+            dma01.push(DmaDescriptor40xx {
+                cfg: DMA_CFG_2D_REORDER,
+                width_src: (s * 2) as u32,
+                width_dst: (m * s * 2) as u32,
+                src_word: probs_base + (head * m * 2 * s * 2) as u64,
+                dst_word: probs_pk + (head * m * s * 2) as u64,
+                barrier: [1 << b_pg.unwrap()[head], 1 << b_p[head], 0, 0],
+                dim_size_1_src: (m - 1) as u32,
+                dim_size_1_dst: 0,
+                stride_src_1: (2 * s * 2) as u32,
+                stride_dst_1: 0,
+                ..Default::default()
+            });
+        }
+        for head in 0..qh {
+            dma01.push(DmaDescriptor40xx {
+                cfg: DMA_CFG_2D_ACT_SWIZZLE,
+                width_src: (m * hd * 2) as u32,
+                width_dst: (hd * 2) as u32,
+                src_word: pv_head + (head * m * hd * 2) as u64,
+                dst_word: pv_cat + (head * hd * 2) as u64,
+                barrier: [1 << b_pvh.unwrap()[head], 1 << b_pv[head], 0, 0],
+                dim_size_1_src: 0,
+                dim_size_1_dst: (m - 1) as u32,
+                stride_src_1: 0,
+                stride_dst_1: (h * 2) as u32,
+                ..Default::default()
+            });
+        }
+    }
+    // the output DMAs (the last 6 descriptors of the list)
     let e_newkv = mk(
         DMA_CFG_1D_RESULT,
         new_kv_bytes as u32,
         kvout_base,
         0,
-        1 << B_FINAL,
-        (1 << B_RK) | (1 << B_V),
+        1 << b_final,
+        (1 << b_rk) | (1 << b_v),
     );
     let e_layer = mk(
         DMA_CFG_1D_RESULT,
         layer_bytes as u32,
         res2_region,
         0,
-        1 << B_FINAL,
-        1 << B_RES2,
+        1 << b_final,
+        1 << b_res2,
     );
     let e_attn = mk(
         DMA_CFG_1D_RESULT,
         layer_bytes as u32,
         o_odu,
         0,
-        1 << B_FINAL,
-        1 << B_O,
+        1 << b_final,
+        1 << b_o,
     );
     let e_res1 = mk(
         DMA_CFG_1D_RESULT,
         layer_bytes as u32,
         res1_region,
         0,
-        1 << B_FINAL,
-        1 << B_RES1,
+        1 << b_final,
+        1 << b_res1,
     );
     let e_ds = mk(
         DMA_CFG_1D_RESULT,
         dbg_scores_bytes as u32,
         scores_masked,
         0,
-        1 << B_FINAL,
-        1 << B_SM,
+        1 << b_final,
+        1 << b_sm,
     );
     let e_dp = mk(
         DMA_CFG_1D_RESULT,
         dbg_scores_bytes as u32,
         probs_base,
         0,
-        1 << B_FINAL,
-        (1 << B_P0) | (1 << B_P1) | (1 << B_P2) | (1 << B_P3),
+        1 << b_final,
+        (1 << b_p[0]) | (1 << b_p[1]) | (1 << b_p[2]) | (1 << b_p[3]),
     );
-    let dma01 = [e_newkv, e_layer, e_attn, e_res1, e_ds, e_dp];
+    dma01.extend_from_slice(&[e_newkv, e_layer, e_attn, e_res1, e_ds, e_dp]);
     let pack = |ds: &[DmaDescriptor40xx]| -> Vec<u8> {
         let mut b = Vec::new();
         for d in ds {
@@ -1599,39 +2075,67 @@ pub fn build_layer_blob(spec: &QwenLayerSpec) -> Vec<u8> {
         reserved: 0,
     };
     let n_dpu_wis = n_tasks;
-    let b1_producers = (5 + 12 + 2 * qh + 3) as u16; // inputs + proj weights + qk/pv tabs + zero/gammas
-    let b1_consumers = (1 + 3 + 2 + qh + qh + 1 + 1 + 1 + 1) as u16; // rms1, QKV, ropes, QK^T, PV, res1, rms2, up, down
+    // b1: the input DMAs (the window rides the refresh in the in-blob
+    // flow, not b1) + proj weights + qk/pv tabs + gammas + zero
+    let n_tick_consumers: u16 = (4 + if in_blob_kv { 0 } else { 1 }) as u16;
+    let b1_producers = (4 + if in_blob_kv { 0 } else { 1 } + 12 + 2 * qh + 3) as u16;
+    let b1_consumers = (m + 3 + m * qh + m * kvh + qh + qh + 1 + m + 1 + 1) as u16;
     let mut managed = vec![
-        bm(1, 5, 0, 2, (n_dpu_wis + 1) as u32), // b0: tick enqueues the 17 DPU + 1 SHV WIs
-        bm(b1_producers, b1_consumers, 1, 0, 0), // b1
-        bm(1, 3, 2, 0, 0),                      // b_rms1: rms1 -> Q, K, V
-        bm(1, 1, 3, 0, 0),                      // b_q
-        bm(1, 1, 4, 0, 0),                      // b_k
-        bm(1, 1, 5, 0, 0),                      // b_v: V -> new_kv DMA
-        bm(1, qh as u16, 6, 0, 0),              // b_rq: rope_q -> the QK^T tasks
-        bm(1, (qh + 1) as u16, 7, 0, 0),        // b_rk: rope_k -> QK^T + new_kv DMA
-        bm(1, 1, 8, 0, 0),                      // b_s0
-        bm(1, 1, 9, 0, 0),                      // b_s1
-        bm(1, 1, 10, 0, 0),                     // b_s2
-        bm(1, 1, 11, 0, 0),                     // b_s3
-        bm(1, (qh + 1) as u16, 12, 0, 0),       // b_sm: eltwise -> softmax x4 + dbg_scores
-        bm(1, 2, 13, 0, 0),                     // b_p0
-        bm(1, 2, 14, 0, 0),                     // b_p1
-        bm(1, 2, 15, 0, 0),                     // b_p2
-        bm(1, 2, 16, 0, 0),                     // b_p3: softmax_h -> PV_h + dbg_probs
-        bm(1, 1, 17, 0, 0),                     // b_pv0
-        bm(1, 1, 18, 0, 0),                     // b_pv1
-        bm(1, 1, 19, 0, 0),                     // b_pv2
-        bm(1, 1, 20, 0, 0),                     // b_pv3: PV_h -> O proj
-        bm(1, 2, 21, 0, 0),                     // b_o: O -> res1 eltwise + attn_out DMA
-        bm(1, 3, 22, 0, 0),                     // b_res1: res1 -> rms2 + res2 + DMA
-        bm(1, 1, 23, 0, 0),                     // b_rms2
-        bm(1, 1, 24, 0, 0),                     // b_up
-        bm(1, 1, 25, 0, 0),                     // b_sw
-        bm(1, 1, 26, 0, 0),                     // b_down
-        bm(1, 1, 27, 0, 0),                     // b_res2: res2 -> layer_out DMA
-        bm(6, 0, 28, 0, 0),                     // b_final: 6 output DMAs, terminal
+        bm(1, n_tick_consumers, 0, 2, (n_dpu_wis + 1) as u32), // tick: enqueues the 17 DPU + 1 SHV WIs
+        bm(b1_producers, b1_consumers, 1, 0, 0),               // b1
+        bm(m as u16, 3, 2, 0, 0),                              // b_rms1: rms1 x m -> Q, K, V
+        bm(1, (m * qh) as u16, 3, 0, 0),                       // b_q
+        bm(1, (m * kvh) as u16, 4, 0, 0),                      // b_k
+        bm(
+            1,
+            (1 + if in_blob_kv { kvh * m } else { 0 }) as u16,
+            5,
+            0,
+            0,
+        ), // b_v: V -> new_kv DMA + the V appends
+        bm((m * qh) as u16, qh as u16, 6, 0, 0), // b_rq: rope_q x m*qh -> the QK^T tasks
+        bm(
+            (m * kvh) as u16,
+            (1 + if in_blob_kv { kvh } else { qh }) as u16,
+            7,
+            0,
+            0,
+        ), // b_rk: rope_k -> new_kv DMA + the K appends (or QK^T in the bisect flow)
     ];
+    if let (Some(a), Some(w)) = (b_app, b_win) {
+        managed.push(bm((kvh + kvh * m) as u16, 1, a as u8, 0, 0)); // b_app: the appends -> the refresh
+        managed.push(bm(1, (2 * qh) as u16, w as u8, 0, 0)); // b_win: the refresh -> QK^T + PV
+    }
+    for i in 0..4 {
+        managed.push(bm(1, 1, b_s[i] as u8, 0, 0)); // b_s_h: QK^T_h -> the mask eltwise
+    }
+    managed.push(bm(1, (m * qh + 1) as u16, b_sm as u8, 0, 0)); // b_sm: eltwise -> softmax x m*qh + dbg_scores
+    for i in 0..4 {
+        managed.push(bm(m as u16, 2, b_p[i] as u8, 0, 0)); // b_p_h: softmax x m -> PV/gather + dbg_probs
+    }
+    if let Some(bp) = b_pg {
+        for i in 0..4 {
+            managed.push(bm(1, 1, bp[i] as u8, 0, 0)); // b_pg_h: the probs gather -> PV
+        }
+    }
+    for i in 0..4 {
+        managed.push(bm(1, 1, b_pv[i] as u8, 0, 0)); // b_pv_h: PV -> the concat scatter / the O proj
+    }
+    if let Some(bp) = b_pvh {
+        for i in 0..4 {
+            managed.push(bm(1, 1, bp[i] as u8, 0, 0)); // b_pvh_h: the concat scatter -> the O proj
+        }
+    }
+    managed.extend_from_slice(&[
+        bm(1, 2, b_o as u8, 0, 0), // b_o: O -> res1 eltwise + attn_out DMA
+        bm(1, (m + 2) as u16, b_res1 as u8, 0, 0), // b_res1: res1 -> rms2 x m + res2 + DMA
+        bm(m as u16, 1, b_rms2 as u8, 0, 0), // b_rms2
+        bm(1, m as u16, b_up as u8, 0, 0), // b_up: up -> swish x m
+        bm(m as u16, 1, b_sw as u8, 0, 0), // b_sw
+        bm(1, 1, b_down as u8, 0, 0), // b_down
+        bm(1, 1, b_res2 as u8, 0, 0), // b_res2: res2 -> layer_out DMA
+        bm(6, 0, b_final as u8, 0, 0), // b_final: 6 output DMAs, terminal
+    ]);
     debug_assert_eq!(managed.len(), n_barriers);
     let mut mb_bytes = Vec::new();
     for b in &managed {
@@ -1699,7 +2203,7 @@ pub fn build_layer_blob(spec: &QwenLayerSpec) -> Vec<u8> {
         unsafe { std::slice::from_raw_parts(&nnrt_config as *const _ as *const u8, 112) }.to_vec();
     let mut mmi = VpuManagedMappedInference::default();
     mmi.vpu_nnrt_api_ver = (BLOB_MI_VERSION.0 << 16) | BLOB_MI_VERSION.1;
-    mmi.final_barrier = B_FINAL as u32;
+    mmi.final_barrier = b_final as u32;
     mmi.work_items.count = work_items.len() as u64;
     mmi.task_configs.count = n_barriers as u64;
     mmi.initial_barriers.count = n_barriers as u64;
@@ -1714,7 +2218,9 @@ pub fn build_layer_blob(spec: &QwenLayerSpec) -> Vec<u8> {
     mi.vpu_nnrt_api_ver = (BLOB_MI_VERSION.0 << 16) | BLOB_MI_VERSION.1;
     mi.logaddr_dma_hwp = 0x4037_fa00;
     mi.task_storage_counts.dma_ddr_count = 64;
-    mi.task_storage_counts.dma_cmx_count = 16;
+    // raised from the golden's 16: the CMX list carries the appends +
+    // the m>1 repacks + the 6 outputs (up to 24 descriptors at m=4)
+    mi.task_storage_counts.dma_cmx_count = 64;
     mi.task_storage_counts.dpu_invariant_count = 64;
     mi.task_storage_counts.dpu_variant_count = 128;
     mi.task_storage_counts.act_range_count = 64;
@@ -1749,20 +2255,27 @@ pub fn build_layer_blob(spec: &QwenLayerSpec) -> Vec<u8> {
         t.name[..nm].copy_from_slice(&name.as_bytes()[..nm]);
         t
     };
-    let in_refs = [
-        mk_tensor_2d(LAYER_INPUT_TOKEN, h),
+    let mut in_refs = vec![
+        mk_tensor_2d(LAYER_INPUT_TOKEN, m * h),
         mk_tensor_2d(LAYER_INPUT_KV, spec.kv_elems()),
-        mk_tensor_2d(LAYER_INPUT_COS, 6 * hd),
-        mk_tensor_2d(LAYER_INPUT_SIN, 6 * hd),
-        mk_tensor_2d(LAYER_INPUT_MASK, qh * 2 * s),
+        mk_tensor_2d(LAYER_INPUT_COS, m * 6 * hd),
+        mk_tensor_2d(LAYER_INPUT_SIN, m * 6 * hd),
+        mk_tensor_2d(LAYER_INPUT_MASK, qh * m * 2 * s),
     ];
+    if in_blob_kv {
+        // the per-step append destination anchors (§3): the host
+        // advances their pointers to the chunk's K/V slots each step;
+        // their DATA is never read (relocation anchors only)
+        in_refs.push(mk_tensor_2d(LAYER_INPUT_KV_SLOT_K, 2 * s * hd));
+        in_refs.push(mk_tensor_2d(LAYER_INPUT_KV_SLOT_V, kvh * hd * s));
+    }
     let out_refs = [
-        mk_tensor_2d(LAYER_OUTPUT_NEW_KV, spec.new_kv_elems()),
-        mk_tensor_2d(LAYER_OUTPUT_LAYER, h),
-        mk_tensor_2d(LAYER_OUTPUT_ATTN, h),
-        mk_tensor_2d(LAYER_OUTPUT_RES1, h),
-        mk_tensor_2d(LAYER_OUTPUT_DBG_SCORES, qh * 2 * s),
-        mk_tensor_2d(LAYER_OUTPUT_DBG_PROBS, qh * 2 * s),
+        mk_tensor_2d(LAYER_OUTPUT_NEW_KV, 2 * m * kv),
+        mk_tensor_2d(LAYER_OUTPUT_LAYER, m * h),
+        mk_tensor_2d(LAYER_OUTPUT_ATTN, m * h),
+        mk_tensor_2d(LAYER_OUTPUT_RES1, m * h),
+        mk_tensor_2d(LAYER_OUTPUT_DBG_SCORES, qh * m * 2 * s),
+        mk_tensor_2d(LAYER_OUTPUT_DBG_PROBS, qh * m * 2 * s),
     ];
     let netdesc = build_network_metadata_multi(&in_refs, &out_refs, "NPU4000", "zeolite-layer");
     let note_abi = build_version_note(b"GNU\0", 1, ELF_LIB_ABI_VERSION);
@@ -2124,28 +2637,32 @@ pub fn build_layer_blob(spec: &QwenLayerSpec) -> Vec<u8> {
         .section_mut(inputs_symtab)
         .set_flags(VPU_SHF_USERINPUT);
     writer.section_mut(inputs_symtab).set_addr_align(8);
-    let in_syms: Vec<crate::elf::SymbolRef> = [
-        LAYER_INPUT_TOKEN,
-        LAYER_INPUT_KV,
-        LAYER_INPUT_COS,
-        LAYER_INPUT_SIN,
-        LAYER_INPUT_MASK,
-    ]
-    .iter()
-    .zip([token_bytes, kv_bytes, cos_bytes, sin_bytes, mask_bytes])
-    .map(|(name, bytes)| {
-        add_sym(
-            &mut writer,
-            inputs_symtab,
-            name,
-            STT_OBJECT,
-            None,
-            0,
-            bytes as u64,
-        )
-    })
-    .collect();
-    writer.symbol_section_set_info(inputs_symtab, 5);
+    let mut in_names_sizes: Vec<(&str, usize)> = vec![
+        (LAYER_INPUT_TOKEN, token_bytes),
+        (LAYER_INPUT_KV, kv_bytes),
+        (LAYER_INPUT_COS, cos_bytes),
+        (LAYER_INPUT_SIN, sin_bytes),
+        (LAYER_INPUT_MASK, mask_bytes),
+    ];
+    if in_blob_kv {
+        in_names_sizes.push((LAYER_INPUT_KV_SLOT_K, 2 * s * hd * 2));
+        in_names_sizes.push((LAYER_INPUT_KV_SLOT_V, kvh * hd * s * 2));
+    }
+    let in_syms: Vec<crate::elf::SymbolRef> = in_names_sizes
+        .iter()
+        .map(|(name, bytes)| {
+            add_sym(
+                &mut writer,
+                inputs_symtab,
+                name,
+                STT_OBJECT,
+                None,
+                0,
+                *bytes as u64,
+            )
+        })
+        .collect();
+    writer.symbol_section_set_info(inputs_symtab, in_syms.len() as u32);
     let outputs_symtab = writer.add_symbol_section(".symtab.outputs");
     writer
         .section_mut(outputs_symtab)
@@ -2437,6 +2954,30 @@ pub fn build_layer_blob(spec: &QwenLayerSpec) -> Vec<u8> {
         add_reloc(&mut writer, rlt_in, desc as u64 * 224 + 40, sym, 0);
     }
 
+    // .rlt.append — the in-blob KV appends' DDR destinations: the
+    // descriptor dst words in the CMX list, JIT-relocated against the
+    // per-step kv_slot_k/kv_slot_v input symbols (the host advances
+    // the pointers to the chunk's slots each step; the relocations
+    // re-apply on every execute-command allocation, vpux_hpi.cpp:486-
+    // 493). Addends carry the per-group / per-slot window offsets.
+    if in_blob_kv {
+        let rlt_app = add_rela_section(
+            &mut writer,
+            ".rlt.append",
+            SHF_INFO_LINK | VPU_SHF_JIT | VPU_SHF_USERINPUT,
+            dma01_sec,
+            inputs_symtab,
+        );
+        for (desc, tag, addend) in &append_relocs {
+            let sym = if *tag == slot_k_tag {
+                in_syms[5]
+            } else {
+                in_syms[6]
+            };
+            add_reloc(&mut writer, rlt_app, *desc as u64 * 224 + 48, sym, *addend);
+        }
+    }
+
     // .rlt.task.dma.0.1 — the 6-descriptor LINK CHAIN (rung-3 finding 1)
     let rlt_d01 = add_rela_section(
         &mut writer,
@@ -2456,7 +2997,10 @@ pub fn build_layer_blob(spec: &QwenLayerSpec) -> Vec<u8> {
         outputs_symtab,
     );
     for (i, sym) in out_syms.iter().enumerate() {
-        add_reloc(&mut writer, rlt_out, i as u64 * 224 + 48, *sym, 0);
+        // the outputs are the LAST 6 descriptors of the CMX list (the
+        // appends + the m>1 repacks come first)
+        let desc = dma01.len() - 6 + i;
+        add_reloc(&mut writer, rlt_out, desc as u64 * 224 + 48, *sym, 0);
     }
 
     writer.prepare_writer().expect("prepareWriter");
@@ -2501,34 +3045,289 @@ mod tests {
 
     #[test]
     fn layer_blob_structure() {
-        let blob = build_layer_blob(&QwenLayerSpec::scaled());
+        // m=1 (decode): 13 SHV invocations (rms1, rope_q x4, rope_k x2,
+        // softmax x4, rms2, swish), 17 DPU tasks, 31 managed barriers
+        // (the rung-5 table + b_app/b_win), and the CMX list carries
+        // the 4 in-blob append descriptors + the 6 outputs.
+        let blob = build_layer_blob(&QwenLayerSpec::scaled(), 1);
         let elf = crate::elf::ElfFile::parse(&blob).unwrap();
-        // FOUR distinct SHAVE kernels, 9 invocations, 17 DPU tasks
         assert_eq!(
             elf.find("task.shave.invocation.0.0").unwrap().data.len(),
-            9 * 96
+            13 * 96
         );
-        assert_eq!(elf.find("task.shave.range.0.0").unwrap().data.len(), 9 * 40);
+        assert_eq!(
+            elf.find("task.shave.range.0.0").unwrap().data.len(),
+            13 * 40
+        );
         assert_eq!(
             elf.find("task.dpu.invariant.0.0").unwrap().data.len(),
             17 * 352
         );
-        // the output list: 6 descriptors
-        assert_eq!(elf.find("task.dma.0.1").unwrap().data.len(), 6 * 224);
-        // the merged text: swish@0, rms@4096, rope@8192, softmax@16384
+        assert_eq!(elf.find("task.dma.0.1").unwrap().data.len(), 10 * 224);
         assert_eq!(
             elf.find("shave.text").unwrap().data.len(),
             ActKernel::SoftmaxMasked.window_offset() as usize + 10976 + 128
         );
-        // 29 managed barriers, 20 work items (2 bootstrap + 17 DPU + 1 SHV)
         assert_eq!(
             elf.find("program.managedBarrier").unwrap().data.len(),
-            29 * 24
+            31 * 24
         );
         assert_eq!(elf.find("program.workItem").unwrap().data.len(), 20 * 64);
-        // 33 DDR DMA descriptors (4 lists + tick + 5 inputs + 12 weights
-        // + 8 tabs + 2 gammas + zero)
+        // 33 DDR DMA descriptors (4 lists + tick + 5 inputs — the
+        // window rides the refresh — + 12 weights + 8 tabs + 2 gammas
+        // + zero)
         assert_eq!(elf.find("task.dma.0.0").unwrap().data.len(), 33 * 224);
+    }
+
+    #[test]
+    fn layer_blob_structure_prefill() {
+        // m=4 (the prefill chunk): 48 SHV invocations, 39 managed
+        // barriers (+ b_pg/b_pvh), the CMX list carries 2 K-append
+        // gathers + 8 V-append scatters + 4 probs gathers + 4 concat
+        // scatters + the 6 outputs; 7 inputs (the two slot anchors).
+        let spec = QwenLayerSpec::scaled();
+        let blob = build_layer_blob(&spec, 4);
+        let elf = crate::elf::ElfFile::parse(&blob).unwrap();
+        assert_eq!(
+            elf.find("task.shave.invocation.0.0").unwrap().data.len(),
+            52 * 96
+        );
+        assert_eq!(
+            elf.find("program.managedBarrier").unwrap().data.len(),
+            39 * 24
+        );
+        assert_eq!(elf.find("task.dma.0.1").unwrap().data.len(), 24 * 224);
+        // the metadata: 7 inputs / 6 outputs through the REAL parser
+        let md = crate::vpux_hpi::deserialize_network_metadata(
+            &elf.find("meta.NetworkMetadata").unwrap().data,
+        )
+        .unwrap();
+        let name = |t: &crate::workload::TensorRef| -> String {
+            t.name
+                .iter()
+                .take_while(|&c| *c != 0)
+                .map(|&c| c as char)
+                .collect()
+        };
+        let names: Vec<String> = md.m_in_tensor_descriptors.iter().map(name).collect();
+        assert_eq!(
+            names,
+            vec![
+                "token",
+                "kv_history",
+                "cos",
+                "sin",
+                "mask",
+                "kv_slot_k",
+                "kv_slot_v"
+            ]
+        );
+        // the append reloc table: 10 entries (2 K + 8 V), each patching
+        // a dst word (offset%224 == 48) of the CMX list
+        let rlt = elf.find(".rlt.append").unwrap();
+        assert_eq!(rlt.data.len() / 24, 10);
+        for i in 0..10 {
+            let off = u64::from_le_bytes(rlt.data[i * 24..i * 24 + 8].try_into().unwrap());
+            assert_eq!(off % 224, 48, "append reloc {i} must patch a dst word");
+            assert!(off < 24 * 224);
+        }
+        // the barrier graph: every managed barrier's producer/consumer
+        // counts match the post/wait masks actually emitted (DPU
+        // variants + SHV invocations + both DMA lists)
+        let n_barriers = elf.find("program.managedBarrier").unwrap().data.len() / 24;
+        let mut posts = vec![0u16; n_barriers];
+        let mut waits = vec![0u16; n_barriers];
+        // DPU variants: cbarrier_lo/hi at 32/40, pbarrier_lo/hi at 48/56
+        // — the variant LIST is SLOT-ADDRESSED (align_up(224*v, 64)),
+        // not dense
+        let var_data = elf.find("task.dpu.variant.0.0").unwrap().data.clone();
+        for v in 0..17 {
+            let base = align_up(224 * v, 64);
+            let d = &var_data[base..base + 224];
+            let wl = u64::from_le_bytes(d[32..40].try_into().unwrap());
+            let wh = u64::from_le_bytes(d[40..48].try_into().unwrap());
+            let pl = u64::from_le_bytes(d[48..56].try_into().unwrap());
+            let ph = u64::from_le_bytes(d[56..64].try_into().unwrap());
+            for b in 0..n_barriers {
+                if pl & (1 << b) != 0 || ph & (1u64 << b) != 0 {
+                    posts[b] += 1;
+                }
+                if wl & (1 << b) != 0 || wh & (1u64 << b) != 0 {
+                    waits[b] += 1;
+                }
+            }
+        }
+        // SHV invocations: the 40-B VpuTaskBarrierDependency at offset
+        // 32 — wait_mask_lo at 40, post_mask_lo at 56
+        for i in 0..52 {
+            let d = &elf.find("task.shave.invocation.0.0").unwrap().data[i * 96..(i + 1) * 96];
+            let wl = u64::from_le_bytes(d[40..48].try_into().unwrap());
+            let pl = u64::from_le_bytes(d[56..64].try_into().unwrap());
+            for b in 0..n_barriers {
+                if pl & (1 << b) != 0 {
+                    posts[b] += 1;
+                }
+                if wl & (1 << b) != 0 {
+                    waits[b] += 1;
+                }
+            }
+        }
+        // DMA descriptors (both lists): prod at +64, cons at +72
+        for list in ["task.dma.0.0", "task.dma.0.1"] {
+            let data = &elf.find(list).unwrap().data;
+            for i in 0..data.len() / 224 {
+                let d = &data[i * 224..(i + 1) * 224];
+                let pl = u64::from_le_bytes(d[64..72].try_into().unwrap());
+                let cl = u64::from_le_bytes(d[72..80].try_into().unwrap());
+                for b in 0..n_barriers {
+                    if pl & (1 << b) != 0 {
+                        posts[b] += 1;
+                    }
+                    if cl & (1 << b) != 0 {
+                        waits[b] += 1;
+                    }
+                }
+            }
+        }
+        let mb = &elf.find("program.managedBarrier").unwrap().data;
+        for b in 0..n_barriers {
+            let e = &mb[b * 24..(b + 1) * 24];
+            let prod = u16::from_le_bytes(e[4..6].try_into().unwrap());
+            let cons = u16::from_le_bytes(e[6..8].try_into().unwrap());
+            assert_eq!(posts[b], prod, "barrier {b}: producer count");
+            assert_eq!(waits[b], cons, "barrier {b}: consumer count");
+        }
+    }
+
+    #[test]
+    fn layer_reference_prefill_causal() {
+        // THE M>1 CAUSAL GATE (the mission's gate 2): prefill 4 tokens
+        // against a 2-token history — row c's live prefix is exactly
+        // [0..=2+c] (token 0 sees 3 slots, token 1 sees 4, ...) and its
+        // softmax is one-hot at slot 2+c (the dominance contract).
+        let spec = QwenLayerSpec::scaled();
+        let s = spec.max_seq;
+        let f16 = crate::workload_dpu::f16_bits_to_f32_pub;
+        let mut kv_hist = vec![0u16; spec.kv_elems()];
+        // the 2-token history (reference steps at t=0,1)
+        for t in 0..2 {
+            let mut tries = 0usize;
+            loop {
+                let x = layer_token(
+                    0x0BADC0DEu32
+                        .wrapping_add(t as u32)
+                        .wrapping_add(tries as u32),
+                    t,
+                );
+                let cos = layer_cos_row(&spec, t);
+                let sin = layer_sin_row(&spec, t);
+                let mask = layer_mask_rows(&spec, t, 1);
+                let base = kv_hist.clone();
+                let out = layer_reference_chunk(
+                    &spec,
+                    t,
+                    1,
+                    &[x.clone()],
+                    &mut kv_hist,
+                    &[cos.clone()],
+                    &[sin.clone()],
+                    &mask,
+                    false,
+                );
+                if layer_gap_ok_chunk(&out.4, t, 1, spec.q_heads, s) {
+                    layer_reference_chunk(
+                        &spec,
+                        t,
+                        1,
+                        &[x],
+                        &mut kv_hist,
+                        &[cos],
+                        &[sin],
+                        &mask,
+                        true,
+                    );
+                    break;
+                }
+                tries += 1;
+                assert!(tries < 64);
+                kv_hist.copy_from_slice(&base);
+            }
+        }
+        // the 4-token prefill chunk at t0=2
+        let (x_rows, out) = {
+            let mut tries = 0usize;
+            loop {
+                let x_rows: Vec<Vec<u16>> = (0..4)
+                    .map(|c| {
+                        layer_token(
+                            0x600DF00Du32
+                                .wrapping_add(c as u32)
+                                .wrapping_add(tries as u32),
+                            2 + c,
+                        )
+                    })
+                    .collect();
+                let cos: Vec<Vec<u16>> = (0..4).map(|c| layer_cos_row(&spec, 2 + c)).collect();
+                let sin: Vec<Vec<u16>> = (0..4).map(|c| layer_sin_row(&spec, 2 + c)).collect();
+                let mask = layer_mask_rows(&spec, 2, 4);
+                let base = kv_hist.clone();
+                let out = layer_reference_chunk(
+                    &spec,
+                    2,
+                    4,
+                    &x_rows,
+                    &mut kv_hist,
+                    &cos,
+                    &sin,
+                    &mask,
+                    false,
+                );
+                if layer_gap_ok_chunk(&out.4, 2, 4, spec.q_heads, s) {
+                    let out = layer_reference_chunk(
+                        &spec,
+                        2,
+                        4,
+                        &x_rows,
+                        &mut kv_hist,
+                        &cos,
+                        &sin,
+                        &mask,
+                        true,
+                    );
+                    break (x_rows, out);
+                }
+                tries += 1;
+                assert!(tries < 64, "no gap-ok chunk in 64 tries");
+                kv_hist.copy_from_slice(&base);
+            }
+        };
+        let (_new_kv, layer_out, _attn, _res1, scores, probs) = out;
+        // every row of every head: one-hot at slot 2+c, the live prefix
+        // exactly [0..=2+c] (dead lanes zero — the FTZ pin)
+        for head in 0..spec.q_heads {
+            for c in 0..4 {
+                let t = 2 + c;
+                let row = (head * 4 + c) * 2 * s;
+                for j in 0..2 * s {
+                    let p = f16(probs[row + j]);
+                    if j == t {
+                        assert_eq!(p, 1.0, "head {head} row {c}");
+                    } else {
+                        assert_eq!(p, 0.0, "head {head} row {c} lane {j}");
+                    }
+                }
+                // the causal mask: lanes (t, 2s) carry the clamped
+                // sentinel — exactly the softmax threshold (the -inf
+                // mask + the PPE low clamp)
+                let thr = crate::workload_shave_act::softmax_mask_threshold();
+                for j in (t + 1)..2 * s {
+                    assert_eq!(f16(scores[row + j]), thr);
+                }
+            }
+        }
+        // the chunk's rows actually contribute (different tokens ->
+        // different outputs)
+        assert!(layer_out.iter().any(|&v| v != layer_out[0]));
     }
 
     #[test]

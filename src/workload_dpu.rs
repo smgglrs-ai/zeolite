@@ -625,6 +625,16 @@ pub(crate) fn f16_bits_to_f32(h: u16) -> f32 {
         return f32::from_bits(v.to_bits() | (sign << 31));
     }
     if exp == 31 {
+        // inf patterns decode to inf (0x7C00/0xFC00); only nonzero
+        // mantissas are NaN — the layer's causal mask carries f16
+        // -inf sentinels through this path
+        if mant == 0 {
+            return if sign == 1 {
+                f32::NEG_INFINITY
+            } else {
+                f32::INFINITY
+            };
+        }
         return f32::NAN;
     }
     f32::from_bits((sign << 31) | (((exp - 15 + 127) as u32) << 23) | (mant << 13))

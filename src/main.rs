@@ -679,7 +679,7 @@ fn main() {
                 spec.max_seq
             );
             let ctx = open_vpu_context("layer");
-            let ok = run_layer_blob(&ctx, &spec, steps);
+            let ok = run_layer_gate(&ctx, &spec, 0, 0, steps);
             println!(
                 "layer (hidden {}, {}/{} Q/KV heads, hd {}, intermediate {}, window {}, {} steps): {}",
                 spec.hidden(),
@@ -688,6 +688,61 @@ fn main() {
                 spec.head_dim,
                 spec.intermediate,
                 spec.max_seq,
+                steps,
+                ok_str(ok)
+            );
+            if !ok {
+                std::process::exit(1);
+            }
+        }
+        "layer-prefill" => {
+            // THE PREFILL+DECODE LIFECYCLE GATE: the M>1 chunk-prefill
+            // blob (the M-GEMM carries the chunk on Y; the causal
+            // structure rides the PER-ROW threshold mask — row c
+            // attends to slots [0..t0+c]) followed by m=1 decode steps
+            // continuing from the prefilled KV — the full
+            // autoregressive lifecycle, all bit-exact, with the IN-BLOB
+            // KV append maintaining the window end to end.
+            //   --prompt N     the prefill chunk width (default 4)
+            //   --steps N      the decode length after the chunk (default 0)
+            //   --hist N       pre-seeded history slots (default 2: the
+            //                  growing-prefix gate — token 0 sees 3,
+            //                  token 1 sees 4, ...)
+            //   ZEOLITE_LAYER_STEPS / ZEOLITE_INBLOB_KV=0 as on `layer`
+            let mut prompt: usize = 4;
+            let mut steps: usize = 0;
+            let mut hist: usize = 2;
+            let mut it = args.iter().skip(2);
+            while let Some(a) = it.next() {
+                match a.as_str() {
+                    "--prompt" => {
+                        prompt = it.next().and_then(|v| v.parse().ok()).expect("--prompt N")
+                    }
+                    "--steps" => steps = it.next().and_then(|v| v.parse().ok()).expect("--steps N"),
+                    "--hist" => hist = it.next().and_then(|v| v.parse().ok()).expect("--hist N"),
+                    other => panic!("unknown layer-prefill flag {other}"),
+                }
+            }
+            if let Ok(v) = std::env::var("ZEOLITE_LAYER_STEPS") {
+                steps = v.parse().expect("ZEOLITE_LAYER_STEPS");
+            }
+            let spec = zeolite::workload_layer::QwenLayerSpec::scaled();
+            assert!(
+                hist + prompt + steps <= spec.max_seq,
+                "hist {hist} + prompt {prompt} + steps {steps} exceed the max_seq {} window",
+                spec.max_seq
+            );
+            let ctx = open_vpu_context("layer-prefill");
+            let ok = run_layer_gate(&ctx, &spec, prompt, hist, steps);
+            println!(
+                "layer-prefill (hidden {}, {}/{} Q/KV heads, hd {}, window {}, prompt {}, hist {}, steps {}): {}",
+                spec.hidden(),
+                spec.q_heads,
+                spec.kv_heads,
+                spec.head_dim,
+                spec.max_seq,
+                prompt,
+                hist,
                 steps,
                 ok_str(ok)
             );
@@ -2513,16 +2568,28 @@ fn run_attn_blob(
     matches!(result, Ok(true))
 }
 
-/// THE RUNG-5 GATE host loop: the full Qwen-class decoder layer blob
-/// (workload_layer::build_layer_blob) through the decode window — feed
-/// token t, pre-append the reference K/V row (the rung-4 host
-/// divergence), submit, verify EVERY step's six outputs bit-exactly
-/// against the CPU layer reference. The gate dataset is regenerated
-/// per step until the one-hot softmax gap contract holds (>= 12 — the
-/// FTZ pin; rare misses by construction: the diagonal dominates).
-fn run_layer_blob(
+/// THE LAYER GATE host loop (rung 5 + the in-blob KV append + the M>1
+/// chunk prefill): the full Qwen-class decoder layer blobs through the
+/// KV window — an optional m=prompt PREFILL chunk at base position
+/// `hist` (M-GEMM projections, per-row causal mask), then `steps` m=1
+/// DECODE steps continuing from the prefilled KV. The blobs carry the
+/// IN-BLOB KV APPEND: the host NEVER writes kv_history between steps
+/// (it only seeds the initial `hist` slots); the append DMA
+/// descriptors write the chunk's K/V rows into the window's DDR buffer
+/// through the per-step JIT-relocated kv_slot_k/kv_slot_v input
+/// pointers. Every submit: all six outputs verified bit-exactly
+/// against the CPU layer reference; at the end the DEVICE window must
+/// equal the reference window bit-exactly (THE no-host-append gate).
+/// The gate dataset is regenerated per chunk until the one-hot softmax
+/// gap contract holds on every row (>= 12 — the FTZ pin).
+///
+/// ZEOLITE_INBLOB_KV=0 bisects back to the rung-4/5 host-append flow
+/// (the host pre-appends the reference window before every submit).
+fn run_layer_gate(
     ctx: &Arc<zeolite::vpu::device_context::VpuDeviceContext>,
     spec: &zeolite::workload_layer::QwenLayerSpec,
+    prompt: usize,
+    hist: usize,
     steps: usize,
 ) -> bool {
     use std::os::raw::c_void;
@@ -2531,23 +2598,24 @@ fn run_layer_blob(
     use zeolite::vpu::command::job::VpuJob;
     use zeolite::vpu::command_queue::{self, Priority};
     use zeolite::workload_layer::{
-        build_layer_blob, layer_cos_row, layer_gap_ok, layer_mask_row, layer_reference_step,
-        layer_sin_row, layer_token, LAYER_INPUT_COS, LAYER_INPUT_KV, LAYER_INPUT_MASK,
-        LAYER_INPUT_SIN, LAYER_INPUT_TOKEN, LAYER_OUTPUT_ATTN, LAYER_OUTPUT_DBG_PROBS,
-        LAYER_OUTPUT_DBG_SCORES, LAYER_OUTPUT_LAYER, LAYER_OUTPUT_NEW_KV, LAYER_OUTPUT_RES1,
+        build_layer_blob, layer_cos_row, layer_gap_ok_chunk, layer_mask_rows,
+        layer_reference_chunk, layer_sin_row, layer_token, LAYER_INPUT_COS, LAYER_INPUT_KV,
+        LAYER_INPUT_KV_SLOT_K, LAYER_INPUT_KV_SLOT_V, LAYER_INPUT_MASK, LAYER_INPUT_SIN,
+        LAYER_INPUT_TOKEN, LAYER_OUTPUT_ATTN, LAYER_OUTPUT_DBG_PROBS, LAYER_OUTPUT_DBG_SCORES,
+        LAYER_OUTPUT_LAYER, LAYER_OUTPUT_NEW_KV, LAYER_OUTPUT_RES1,
     };
 
     let h = spec.hidden();
+    let kv_w = spec.kv_width();
+    let hd = spec.head_dim;
     let s = spec.max_seq;
-    let token_bytes = h * 2;
-    let kv_bytes = spec.kv_elems() * 2;
-    let cos_bytes = 6 * spec.head_dim * 2;
-    let sin_bytes = cos_bytes;
-    let mask_bytes = spec.q_heads * 2 * s * 2;
-    let new_kv_bytes = spec.new_kv_elems() * 2;
-    let layer_bytes = h * 2;
-    let dbg_scores_bytes = spec.q_heads * 2 * s * 2;
-    let blob = build_layer_blob(spec);
+    let kvh = spec.kv_heads;
+    let m_max = prompt.max(1);
+    let in_blob = std::env::var("ZEOLITE_INBLOB_KV").map_or(true, |v| v != "0");
+    assert!(
+        hist + prompt + steps <= s,
+        "hist {hist} + prompt {prompt} + steps {steps} exceed the max_seq {s} window"
+    );
 
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let alloc = |bytes: usize| -> *mut c_void {
@@ -2559,6 +2627,14 @@ fn run_layer_blob(
             assert!(!p.is_null(), "user buffer alloc failed ({bytes} B)");
             p
         };
+        let token_bytes = m_max * h * 2;
+        let kv_bytes = spec.kv_elems() * 2;
+        let cos_bytes = m_max * 6 * hd * 2;
+        let sin_bytes = cos_bytes;
+        let mask_bytes = spec.q_heads * m_max * 2 * s * 2;
+        let new_kv_bytes = 2 * m_max * kv_w * 2;
+        let layer_bytes = m_max * h * 2;
+        let dbg_scores_bytes = spec.q_heads * m_max * 2 * s * 2;
         let token_ptr = alloc(token_bytes);
         let kv_ptr = alloc(kv_bytes);
         let cos_ptr = alloc(cos_bytes);
@@ -2570,22 +2646,34 @@ fn run_layer_blob(
         let res1_ptr = alloc(layer_bytes);
         let ds_ptr = alloc(dbg_scores_bytes);
         let dp_ptr = alloc(dbg_scores_bytes);
+        let v_off_elems = spec.kv_v_off();
 
-        let mut graph = zeolite::elf_parser::Graph::new(
-            ctx.clone(),
-            zeolite::elf_parser::GraphDesc {
-                format: zeolite::elf_parser::ZeGraphFormat::Native,
-                flags: 0,
-                input: blob.to_vec(),
-            },
-        );
-        let factory: zeolite::elf_parser::HostParsedInferenceFactory =
-            zeolite::vpux_hpi::hpi_factory;
-        let mut log = String::new();
-        graph
-            .initialize(&mut log, &factory)
-            .expect("graph initialize failed");
-
+        // ONE graph per DISTINCT chunk width (the static-shape
+        // contract): the prefill blob (m=prompt) and the decode blob
+        // (m=1). Both share the window BO — the kv input pointers and
+        // the per-step slot anchors all point into kv_ptr.
+        let mut graphs: Vec<(usize, zeolite::elf_parser::Graph)> = Vec::new();
+        for &m in [prompt, if steps > 0 { 1 } else { 0 }].iter() {
+            if m == 0 || graphs.iter().any(|&(mm, _)| mm == m) {
+                continue;
+            }
+            let blob = build_layer_blob(spec, m);
+            let mut graph = zeolite::elf_parser::Graph::new(
+                ctx.clone(),
+                zeolite::elf_parser::GraphDesc {
+                    format: zeolite::elf_parser::ZeGraphFormat::Native,
+                    flags: 0,
+                    input: blob.to_vec(),
+                },
+            );
+            let factory: zeolite::elf_parser::HostParsedInferenceFactory =
+                zeolite::vpux_hpi::hpi_factory;
+            let mut log = String::new();
+            graph
+                .initialize(&mut log, &factory)
+                .expect("graph initialize failed");
+            graphs.push((m, graph));
+        }
         let arg_name = |p: &zeolite::elf_parser::GraphArgumentProperties| -> String {
             p.name
                 .iter()
@@ -2593,32 +2681,50 @@ fn run_layer_blob(
                 .map(|&c| c as char)
                 .collect()
         };
-        let props: Vec<zeolite::elf_parser::GraphArgumentProperties> =
-            graph.argument_properties().to_vec();
-        for (i, prop) in props.iter().enumerate() {
-            let ptr = match (prop.type_, arg_name(prop).as_str()) {
-                (zeolite::elf_parser::ZeGraphArgumentType::Input, LAYER_INPUT_TOKEN) => token_ptr,
-                (zeolite::elf_parser::ZeGraphArgumentType::Input, LAYER_INPUT_KV) => kv_ptr,
-                (zeolite::elf_parser::ZeGraphArgumentType::Input, LAYER_INPUT_COS) => cos_ptr,
-                (zeolite::elf_parser::ZeGraphArgumentType::Input, LAYER_INPUT_SIN) => sin_ptr,
-                (zeolite::elf_parser::ZeGraphArgumentType::Input, LAYER_INPUT_MASK) => mask_ptr,
-                (zeolite::elf_parser::ZeGraphArgumentType::Output, LAYER_OUTPUT_NEW_KV) => {
-                    new_kv_ptr
-                }
-                (zeolite::elf_parser::ZeGraphArgumentType::Output, LAYER_OUTPUT_LAYER) => layer_ptr,
-                (zeolite::elf_parser::ZeGraphArgumentType::Output, LAYER_OUTPUT_ATTN) => attn_ptr,
-                (zeolite::elf_parser::ZeGraphArgumentType::Output, LAYER_OUTPUT_RES1) => res1_ptr,
-                (zeolite::elf_parser::ZeGraphArgumentType::Output, LAYER_OUTPUT_DBG_SCORES) => {
-                    ds_ptr
-                }
-                (zeolite::elf_parser::ZeGraphArgumentType::Output, LAYER_OUTPUT_DBG_PROBS) => {
-                    dp_ptr
-                }
-                (t, nm) => panic!("unexpected graph argument '{nm}' ({t:?})"),
-            };
-            graph.set_argument_property(i as u32, ptr as usize);
-        }
-        graph.parser_initialize().expect("parser initialize failed");
+        // point every argument of graph `m` at its buffer; the slot
+        // anchors advance to the chunk's window slots (t0 is the
+        // chunk's base position — the in-blob append's destination)
+        let bind_args = |graph: &mut zeolite::elf_parser::Graph, t0: usize| {
+            let props: Vec<zeolite::elf_parser::GraphArgumentProperties> =
+                graph.argument_properties().to_vec();
+            for (i, prop) in props.iter().enumerate() {
+                let ptr = match (prop.type_, arg_name(prop).as_str()) {
+                    (zeolite::elf_parser::ZeGraphArgumentType::Input, LAYER_INPUT_TOKEN) => {
+                        token_ptr
+                    }
+                    (zeolite::elf_parser::ZeGraphArgumentType::Input, LAYER_INPUT_KV) => kv_ptr,
+                    (zeolite::elf_parser::ZeGraphArgumentType::Input, LAYER_INPUT_COS) => cos_ptr,
+                    (zeolite::elf_parser::ZeGraphArgumentType::Input, LAYER_INPUT_SIN) => sin_ptr,
+                    (zeolite::elf_parser::ZeGraphArgumentType::Input, LAYER_INPUT_MASK) => mask_ptr,
+                    (zeolite::elf_parser::ZeGraphArgumentType::Input, LAYER_INPUT_KV_SLOT_K) => unsafe {
+                        kv_ptr.add(t0 * hd * 2)
+                    },
+                    (zeolite::elf_parser::ZeGraphArgumentType::Input, LAYER_INPUT_KV_SLOT_V) => unsafe {
+                        kv_ptr.add((v_off_elems + t0) * 2)
+                    },
+                    (zeolite::elf_parser::ZeGraphArgumentType::Output, LAYER_OUTPUT_NEW_KV) => {
+                        new_kv_ptr
+                    }
+                    (zeolite::elf_parser::ZeGraphArgumentType::Output, LAYER_OUTPUT_LAYER) => {
+                        layer_ptr
+                    }
+                    (zeolite::elf_parser::ZeGraphArgumentType::Output, LAYER_OUTPUT_ATTN) => {
+                        attn_ptr
+                    }
+                    (zeolite::elf_parser::ZeGraphArgumentType::Output, LAYER_OUTPUT_RES1) => {
+                        res1_ptr
+                    }
+                    (zeolite::elf_parser::ZeGraphArgumentType::Output, LAYER_OUTPUT_DBG_SCORES) => {
+                        ds_ptr
+                    }
+                    (zeolite::elf_parser::ZeGraphArgumentType::Output, LAYER_OUTPUT_DBG_PROBS) => {
+                        dp_ptr
+                    }
+                    (t, nm) => panic!("unexpected graph argument '{nm}' ({t:?})"),
+                };
+                graph.set_argument_property(i as u32, ptr as usize);
+            }
+        };
 
         let prof_bo = ctx
             .create_untracked_buffer_object(
@@ -2645,83 +2751,168 @@ fn run_layer_blob(
             None
         };
 
-        // the host-owned KV window: K [g][seq][hd] | V^T [g][hd][seq]
-        let mut kv_hist = vec![0u16; spec.kv_elems()];
+        // the reference window (the shadow): the reference appends
+        // every chunk's rows itself; the DEVICE window (kv_ptr) is
+        // written only by the blob (in-blob append) — except the
+        // initial `hist` seeding
+        let mut kv_shadow = vec![0u16; spec.kv_elems()];
         let seed = std::env::var("ZEOLITE_ATTN_SEED")
             .ok()
             .and_then(|v| u32::from_str_radix(v.trim_start_matches("0x"), 16).ok())
             .unwrap_or(0x1234_5678);
+        let write_u16 = |ptr: *mut c_void, vals: &[u16]| {
+            let v = unsafe { std::slice::from_raw_parts_mut(ptr as *mut u8, vals.len() * 2) };
+            for (k, val) in vals.iter().enumerate() {
+                v[2 * k..2 * k + 2].copy_from_slice(&val.to_le_bytes());
+            }
+        };
+        let read_u16 = |ptr: *mut c_void, bytes: usize| -> Vec<u16> {
+            unsafe {
+                let v = std::slice::from_raw_parts(ptr as *const u8, bytes);
+                (0..bytes / 2)
+                    .map(|k| u16::from_le_bytes(v[2 * k..2 * k + 2].try_into().unwrap()))
+                    .collect()
+            }
+        };
+
+        // the initial history: `hist` reference steps (their appends
+        // fill the shadow's slots [0..hist)); the shadow is then
+        // seeded into the DEVICE window — the only host write
+        for t in 0..hist {
+            let mut tries = 0usize;
+            loop {
+                let x = layer_token(
+                    seed.wrapping_add((t as u32).wrapping_mul(0x9E37_79B9) ^ (tries as u32)),
+                    t,
+                );
+                let cos = layer_cos_row(spec, t);
+                let sin = layer_sin_row(spec, t);
+                let mask = layer_mask_rows(spec, t, 1);
+                let base = kv_shadow.clone();
+                let out = layer_reference_chunk(
+                    spec,
+                    t,
+                    1,
+                    &[x.clone()],
+                    &mut kv_shadow,
+                    &[cos.clone()],
+                    &[sin.clone()],
+                    &mask,
+                    false,
+                );
+                if layer_gap_ok_chunk(&out.4, t, 1, spec.q_heads, s) {
+                    layer_reference_chunk(
+                        spec,
+                        t,
+                        1,
+                        &[x],
+                        &mut kv_shadow,
+                        &[cos],
+                        &[sin],
+                        &mask,
+                        true,
+                    );
+                    break;
+                }
+                tries += 1;
+                assert!(tries < 64, "hist step {t}: no gap-ok token in 64 tries");
+                kv_shadow.copy_from_slice(&base);
+            }
+        }
+        if hist > 0 {
+            write_u16(kv_ptr, &kv_shadow);
+        }
+
         let mut all_ok = true;
         let t_all = std::time::Instant::now();
-        for step in 0..steps {
-            let cos_row = layer_cos_row(spec, step);
-            let sin_row = layer_sin_row(spec, step);
-            let mask_row = layer_mask_row(spec, step);
+        let mut n_submits = 0usize;
+        // the chunk loop: (m, t0) pairs — the prefill chunk then the
+        // decode steps
+        let mut chunks: Vec<(usize, usize)> = Vec::new();
+        if prompt > 0 {
+            chunks.push((prompt, hist));
+        }
+        for i in 0..steps {
+            chunks.push((1, hist + prompt + i));
+        }
+        for (m, t0) in chunks {
+            let cos_rows: Vec<Vec<u16>> = (0..m).map(|c| layer_cos_row(spec, t0 + c)).collect();
+            let sin_rows: Vec<Vec<u16>> = (0..m).map(|c| layer_sin_row(spec, t0 + c)).collect();
+            let mask_block = layer_mask_rows(spec, t0, m);
 
-            // the gate dataset: regenerate x until the one-hot softmax
-            // gap contract holds (the reference appends slot t itself —
-            // the values the blob is then fed)
-            let (x, expected) = {
+            // the gate dataset: regenerate the chunk until the one-hot
+            // gap contract holds on EVERY row (the reference appends
+            // the chunk's rows itself — the values the blob then
+            // writes in-graph)
+            let (x_rows, expected) = {
                 let mut tries = 0usize;
                 loop {
-                    let x = layer_token(
-                        seed.wrapping_add((step as u32).wrapping_mul(0x9E37_79B9) ^ (tries as u32)),
-                        step,
-                    );
-                    let kv_base = kv_hist.clone();
-                    let out = layer_reference_step(
+                    let x_rows: Vec<Vec<u16>> = (0..m)
+                        .map(|c| {
+                            layer_token(
+                                seed.wrapping_add((t0 as u32).wrapping_mul(0x9E37_79B9))
+                                    .wrapping_add((c as u32).wrapping_mul(0x85EB_CA6B))
+                                    ^ (tries as u32),
+                                t0 + c,
+                            )
+                        })
+                        .collect();
+                    let kv_base = kv_shadow.clone();
+                    let out = layer_reference_chunk(
                         spec,
-                        step,
-                        &x,
-                        &mut kv_hist,
-                        &cos_row,
-                        &sin_row,
-                        &mask_row,
+                        t0,
+                        m,
+                        &x_rows,
+                        &mut kv_shadow,
+                        &cos_rows,
+                        &sin_rows,
+                        &mask_block,
                         false,
                     );
-                    if layer_gap_ok(&out.4, step, spec.q_heads, s) {
-                        // the accepted token, re-run with the contract
-                        // asserts armed (the reference is deterministic)
-                        let out = layer_reference_step(
+                    if layer_gap_ok_chunk(&out.4, t0, m, spec.q_heads, s) {
+                        let out = layer_reference_chunk(
                             spec,
-                            step,
-                            &x,
-                            &mut kv_hist,
-                            &cos_row,
-                            &sin_row,
-                            &mask_row,
+                            t0,
+                            m,
+                            &x_rows,
+                            &mut kv_shadow,
+                            &cos_rows,
+                            &sin_rows,
+                            &mask_block,
                             true,
                         );
-                        break (x, out);
+                        break (x_rows, out);
                     }
                     tries += 1;
-                    assert!(tries < 64, "step {step}: no gap-ok token in 64 tries");
-                    kv_hist.copy_from_slice(&kv_base);
+                    assert!(tries < 64, "chunk ({m},{t0}): no gap-ok token in 64 tries");
+                    kv_shadow.copy_from_slice(&kv_base);
                 }
             };
             let (exp_kv, exp_layer, exp_attn, exp_res1, exp_scores, exp_probs) = expected;
 
+            // feed the inputs (the flat row-major blocks)
+            write_u16(token_ptr, &x_rows.concat());
+            write_u16(cos_ptr, &cos_rows.concat());
+            write_u16(sin_ptr, &sin_rows.concat());
+            write_u16(mask_ptr, &mask_block);
             unsafe {
-                let write = |ptr: *mut c_void, vals: &[u16]| {
-                    let v = std::slice::from_raw_parts_mut(ptr as *mut u8, vals.len() * 2);
-                    for (k, val) in vals.iter().enumerate() {
-                        v[2 * k..2 * k + 2].copy_from_slice(&val.to_le_bytes());
-                    }
-                };
-                write(token_ptr, &x);
-                write(kv_ptr, &kv_hist);
-                write(cos_ptr, &cos_row);
-                write(sin_ptr, &sin_row);
-                write(mask_ptr, &mask_row);
-                std::ptr::write_bytes(new_kv_ptr as *mut u8, 0, new_kv_bytes);
-                std::ptr::write_bytes(layer_ptr as *mut u8, 0, layer_bytes);
-                std::ptr::write_bytes(attn_ptr as *mut u8, 0, layer_bytes);
-                std::ptr::write_bytes(res1_ptr as *mut u8, 0, layer_bytes);
-                std::ptr::write_bytes(ds_ptr as *mut u8, 0, dbg_scores_bytes);
-                std::ptr::write_bytes(dp_ptr as *mut u8, 0, dbg_scores_bytes);
+                std::ptr::write_bytes(new_kv_ptr as *mut u8, 0, 2 * m * kv_w * 2);
+                std::ptr::write_bytes(layer_ptr as *mut u8, 0, m * h * 2);
+                std::ptr::write_bytes(attn_ptr as *mut u8, 0, m * h * 2);
+                std::ptr::write_bytes(res1_ptr as *mut u8, 0, m * h * 2);
+                std::ptr::write_bytes(ds_ptr as *mut u8, 0, spec.q_heads * m * 2 * s * 2);
+                std::ptr::write_bytes(dp_ptr as *mut u8, 0, spec.q_heads * m * 2 * s * 2);
+            }
+            if !in_blob {
+                // the bisect flow: the host pre-appends the reference
+                // window (rung 4/5 semantics)
+                write_u16(kv_ptr, &kv_shadow);
             }
 
-            let cmd: Arc<VpuInferenceExecute> = graph
+            let gi = graphs.iter().position(|&(mm, _)| mm == m).unwrap();
+            bind_args(&mut graphs[gi].1, t0);
+            let cmd: Arc<VpuInferenceExecute> = graphs[gi]
+                .1
                 .allocate_graph_execute_command(Some(&query))
                 .expect("createInferenceExecuteCommand failed");
             let mut job = VpuJob::new(ctx.clone());
@@ -2731,39 +2922,32 @@ fn run_layer_blob(
             if let Some(preempt) = &preemption_buffer {
                 job.add_preemption_buffer(preempt);
             }
-            let t0 = std::time::Instant::now();
+            let t0_clk = std::time::Instant::now();
             if !queue.submit(&mut job) {
-                eprintln!("layer: queue submit failed at step {step}");
+                eprintln!("layer: queue submit failed at chunk (m={m}, t0={t0})");
                 return false;
             }
             let deadline = monotonic_ns() + (TIMEOUT_MS as i64) * 1_000_000;
             assert!(
                 job.wait_for_completion(deadline),
-                "waitForCompletion failed at step {step}"
+                "waitForCompletion failed at chunk (m={m}, t0={t0})"
             );
-            let dt = t0.elapsed();
+            let dt = t0_clk.elapsed();
             if !job.is_success() {
                 println!(
-                    "layer: job FAILED at step {step}, status {}",
+                    "layer: job FAILED at chunk (m={m}, t0={t0}), status {}",
                     job.get_status()
                 );
                 return false;
             }
+            n_submits += 1;
 
-            let read = |ptr: *mut c_void, bytes: usize| -> Vec<u16> {
-                unsafe {
-                    let v = std::slice::from_raw_parts(ptr as *const u8, bytes);
-                    (0..bytes / 2)
-                        .map(|k| u16::from_le_bytes(v[2 * k..2 * k + 2].try_into().unwrap()))
-                        .collect()
-                }
-            };
-            let got_kv = read(new_kv_ptr, new_kv_bytes);
-            let got_layer = read(layer_ptr, layer_bytes);
-            let got_attn = read(attn_ptr, layer_bytes);
-            let got_res1 = read(res1_ptr, layer_bytes);
-            let got_s = read(ds_ptr, dbg_scores_bytes);
-            let got_p = read(dp_ptr, dbg_scores_bytes);
+            let got_kv = read_u16(new_kv_ptr, 2 * m * kv_w * 2);
+            let got_layer = read_u16(layer_ptr, m * h * 2);
+            let got_attn = read_u16(attn_ptr, m * h * 2);
+            let got_res1 = read_u16(res1_ptr, m * h * 2);
+            let got_s = read_u16(ds_ptr, spec.q_heads * m * 2 * s * 2);
+            let got_p = read_u16(dp_ptr, spec.q_heads * m * 2 * s * 2);
             let fields = [
                 ("new_kv", &got_kv, &exp_kv),
                 ("layer_out", &got_layer, &exp_layer),
@@ -2772,12 +2956,12 @@ fn run_layer_blob(
                 ("scores_masked", &got_s, &exp_scores),
                 ("probs", &got_p, &exp_probs),
             ];
-            let mut step_ok = true;
+            let mut chunk_ok = true;
             for (name, got, exp) in fields {
                 let mism = got.iter().zip(exp.iter()).filter(|(a, b)| a != b).count();
                 if mism > 0 {
                     println!(
-                        "  step {step} {name}: {}/{} MISMATCH",
+                        "  chunk (m={m},t0={t0}) {name}: {}/{} MISMATCH",
                         exp.len() - mism,
                         exp.len()
                     );
@@ -2790,29 +2974,53 @@ fn run_layer_blob(
                         .map(|(i, (a, b))| (i, *a, *b))
                         .collect();
                     println!("    (idx, hw, ref): {shown:?}");
-                    step_ok = false;
+                    chunk_ok = false;
                 }
             }
-            if step_ok {
-                println!("  step {step}: ALL 6 outputs BIT-EXACT ({dt:?})");
+            if chunk_ok {
+                println!("  chunk (m={m}, t0={t0}): ALL 6 outputs BIT-EXACT ({dt:?})");
             } else {
                 all_ok = false;
             }
-            // the mission's t=3 dump: the full intermediate set
-            if step == 3 {
-                println!("  --- t=3 intermediates (hw):");
-                println!("    attn_out[:6] {:?}", &got_attn[..6]);
-                println!("    res1[:6]     {:?}", &got_res1[..6]);
-                println!("    layer[:6]    {:?}", &got_layer[..6]);
-                println!("    new_kv[:6]   {:?}", &got_kv[..6]);
-                println!("    scores_m     {:?}", &got_s[..16]);
-                println!("    probs        {:?}", &got_p[..16]);
-            }
+        }
+
+        // THE NO-HOST-APPEND GATE: the device window (maintained
+        // entirely by the blob's in-graph appends) vs the reference
+        // window — bit-exact
+        let dev_kv = read_u16(kv_ptr, kv_bytes);
+        let mism = dev_kv
+            .iter()
+            .zip(kv_shadow.iter())
+            .filter(|(a, b)| a != b)
+            .count();
+        if mism == 0 {
+            println!(
+                "  kv_history: {}/{} BIT-EXACT ({} the host append)",
+                dev_kv.len(),
+                dev_kv.len(),
+                if in_blob { "NO" } else { "WITH" }
+            );
+        } else {
+            println!(
+                "  kv_history: {}/{} MISMATCH",
+                dev_kv.len() - mism,
+                dev_kv.len()
+            );
+            let shown: Vec<(usize, u16, u16)> = dev_kv
+                .iter()
+                .zip(kv_shadow.iter())
+                .enumerate()
+                .filter(|(_, (a, b))| a != b)
+                .take(8)
+                .map(|(i, (a, b))| (i, *a, *b))
+                .collect();
+            println!("    (idx, hw, ref): {shown:?}");
+            all_ok = false;
         }
         println!(
-            "layer: {steps} steps in {:?} ({:.2} ms/step, debug build)",
+            "layer: {n_submits} chunks in {:?} ({:.2} ms/submit, debug build)",
             t_all.elapsed(),
-            t_all.elapsed().as_secs_f64() * 1000.0 / steps as f64
+            t_all.elapsed().as_secs_f64() * 1000.0 / n_submits.max(1) as f64
         );
         all_ok
     }));

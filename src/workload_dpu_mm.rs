@@ -194,6 +194,14 @@ pub(crate) struct MmKgPlacement {
 /// | `wt_offset` | 0 — "shouldn't be set for ELTWISE" (dpu.cpp:113-115) | the compiler never emits the reloc for ELTWISE |
 /// | `odu_cfg` | 0x04020004: FP16, write_ac, MODE_DENSE, perm 0, **nthw=2 (NTHW_8** — the eltwise runs the CUBOID_8x16 class, not the conv's 16) | oracle; the golden eltwise's own NTHW_8 |
 /// | PPE | ppe_scale_ctrl=3 (static fp scale override), ppe_fp_scale=1.0f, f16 convert+clamp | oracle: 0x3 / 0x3f800000 / 0x1 / 0x80 — the ELTWISE-class static FP scale (configureFpPPE:88-94), 1.0 for a plain add |
+///
+/// `lclamp`: the PPE low clamp (f32 bits into ppe_scale_lclamp). The
+/// default (callers pass f32::NEG_INFINITY) is the oracle's no-clamp
+/// 0x8000_0000; the LAYER's causal-mask add passes the softmax
+/// threshold (−64992.0) so masked lanes that overflow the f16 sentinel
+/// band still land AT the threshold — the dead-lane guarantee the M>1
+/// chunk needs (future-slot scores reach ±2048; the sentinel add alone
+/// escapes the −64992 dead band by up to +512).
 /// | variant `weight_size` | operand A ELEMENT count (NOT per-entry: the golden's 128 = its whole 2x4x16 A, the oracle's 64 = its 1x1x64 A) | both blobs |
 /// | variant `weight_num` | z (= align16(N)) | both blobs |
 /// | variant `weight_start` | operand A, (addr>>4)&0xFFFF — the eltwise's "weight table" IS operand A | dpu.cpp:242-249 (the ELTWISE arm of the weight_start reloc) |
@@ -210,6 +218,29 @@ pub fn gen_eltwise_add_invariant(
     out_addr: u64,
     cfg: &DpuTaskCfg,
     inv_addr: u64,
+) -> VpuDPUInvariant {
+    gen_eltwise_add_invariant_clamped(
+        n,
+        a_addr,
+        b_addr,
+        out_addr,
+        cfg,
+        inv_addr,
+        f32::NEG_INFINITY,
+    )
+}
+
+/// The clamped form (see the lclamp note on the wrapper's table): the
+/// layer's causal-mask add clamps masked lanes at the softmax
+/// threshold.
+pub fn gen_eltwise_add_invariant_clamped(
+    n: usize,
+    a_addr: u64,
+    b_addr: u64,
+    out_addr: u64,
+    cfg: &DpuTaskCfg,
+    inv_addr: u64,
+    lclamp: f32,
 ) -> VpuDPUInvariant {
     let mut r = crate::workload_dpu::VpuDPUInvariantRegisters::default();
     r.cmx_slice0_low_addr = 0x0400_0000;
@@ -243,7 +274,7 @@ pub fn gen_eltwise_add_invariant(
     r.ppe_scale_ctrl = 3; // static fp scale override (ELTWISE class)
     r.ppe_prelu = 1 << 16;
     r.ppe_scale_hclamp = 0x7fff_ffff;
-    r.ppe_scale_lclamp = 0x8000_0000;
+    r.ppe_scale_lclamp = lclamp.to_bits();
     r.ppe_misc = 1 << 7; // ppe_fp16_clamp
     r.ppe_fp_scale = 0x3f80_0000; // 1.0f
     r.ppe_fp_cfg = 1; // ppe_fp_convert = FP16
@@ -1586,14 +1617,15 @@ mod tests {
         // emitted — use the real path: K=8960 is too slow for a unit
         // test, so this pins the FOLD rule on the matmul_reference
         // internals via a direct computation).
-        let a = 100000.0f32; // > 2048: f16 rounds it
-        let b = 3.0f32;
+        let a = 2049.0f32; // f16 spacing at 2048 is 2: rounds DOWN
+        let b = 1.0f32;
         // f16(a) + f16(b) widened and summed in f32, rounded once:
         let fa = crate::workload_dpu::f16_bits_to_f32_pub(f16(a));
         let fb = crate::workload_dpu::f16_bits_to_f32_pub(f16(b));
         let folded = f16(fa + fb);
-        // ...which differs from the single-round f16(a+b) at this
-        // magnitude (100003 is not f16-exact) — the split rounds early.
+        // ...which differs from the single-round f16(a+b) (2050 is
+        // f16-exact, the folded 2048+1 rounds back to 2048) — the split
+        // rounds early.
         assert_ne!(folded, f16(a + b), "the split must round partials early");
         // and equals IEEE f16 addition of the two rounded partials.
         assert_eq!(folded, f16(fa + fb));
