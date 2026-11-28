@@ -122,9 +122,12 @@ dataset but diverges on ~12% of a 256-wide row (32/256). Probed
 BIT-EXACT on an integer row at [1,1536] (1536/1536) and [1,256]
 (256/256).
 
-**The integer-row contract.** Because of the two unpinned ulp classes
-(swish expf; the rms sum ORDER on non-integer rows), the FFN chain
-feeds act kernels INTEGER rows: a MatMul whose output feeds an act
+**The integer-row contract (RETIRED 2026-11-28 for the token input —
+docs/expf-pins.md: the swish expf is CLOSED by the exhaustive 65536-
+entry table and the rms residual was fast_rqt, now pinned; the rms sum
+ORDER is provably unobservable). The weight classes below remain as
+algebraic exactness, not numerics pins.** The FFN chain feeds act
+kernels INTEGER rows: a MatMul whose output feeds an act
 layer uses the dense {-1,0,1} weight class (integer chain inputs →
 exact integer rows, |row| ≤ 2048 + integrality asserted in the
 reference). Post-act GEMMs use the one-hot dyadic class (single exact
