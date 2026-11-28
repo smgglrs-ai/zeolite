@@ -261,8 +261,8 @@ reachable with (envelope + one small increment):
 | MaxPool | 2 / 3 | MNIST conv2, SqueezeNet stems | NCETaskType::MAXPOOL DPU task (§5) |
 | C_in 1..3 & 5..15 | — | unpadded real models | cm z-group derivation (§3; codegen agent) |
 | output tiling | — | 28x28/full-size inputs | DONE (stage11-tiling) — the 16x16 cap was phantom; single workloads to 512/dim, H-slabs beyond |
-| Reshape | 2 / 1 | classifier heads | metadata-only (strides) once MatMul exists |
-| MatMul (+Add) | 1 / 0 | MNIST head | SHAVE or DPU — separate milestone |
+| Reshape | 2 / 1 | classifier heads | LANDED for the head (host-side, stage11-head) — metadata-only elsewhere once MatMul exists |
+| MatMul (+Add) | 1 / 0 | MNIST head | LANDED as the HOST head (stage11-head); NCE/SHAVE MatMul remains a separate milestone |
 | Concat/AveragePool/Dropout | 0 / 9 | SqueezeNet | after the above |
 
 **Fallback if the Relu-PPE delta slips**: the committed
@@ -331,3 +331,43 @@ included) — the dw3x3s1OptDisable bit disables a CONV fast path, not
 pool geometries. Padded pools are rejected (the IDU zero-pad wins the
 max — the npu_compiler's own workaround is a slice+concat,
 handle_large_kernels.cpp:578-611).
+
+## 9. The classifier head — the COMPLETE model (stage11-head, 2026-11-28)
+
+The head analysis (the tiling report's section (d)):
+`Reshape([1,16,4,4] -> [1,256]) -> MatMul(256x10) -> Add` is a single
+~5-KMAC GEMV — trivially fast on the host. NCE-MatMul is a different
+MPE mode class, deliberately deferred; the CPU-head hybrid is the
+sanctioned design, and it is LANDED: the front-end lowers the tail
+sequence into a host-side `CompiledHead` (f16 weights, single RNE at
+lowering — the conv-table contract; f32 bias), the blob is unchanged
+trunk work (DPU sections byte-identical to the trunk-only fixture),
+and `compile --exec` applies the head to the NPU's DDR trunk output
+(NHWC->NCHW-flat reorder + f32-accumulate GEMV + argmax), checking the
+prediction against the full CPU reference.
+
+The fixture is the ENTIRE mnist-12 graph —
+`src/onnx/testdata/mnist_full_28x28.onnx`
+(scripts/extract-mnist-full.py; the head's weight-Reshape is folded
+into the [256,10] initializer declaration, a metadata op on a
+constant). The real-image gate: `compile --exec --image <n>` feeds MNIST
+test images (scripts/download-mnist.sh; the CNTK model takes RAW 0-255
+pixels) through the whole path.
+
+Numbers (on /dev/accel/accel0): pseudorandom input — trunk 256/256
+bit-exact, head prediction MATCHES the reference. 32 real images —
+32/32 prediction agreement, 32/32 correct (100%). 200 images —
+200/200 agreement, 199/200 = 99.5% (the published test accuracy is
+~99%; f16 rounding costs nothing measurable). Timing ~1.0-1.8
+ms/image end-to-end in the DEBUG build (NPU trunk 0.96-1.7 ms + host
+head 0.07-0.10 ms) — the head is ~5% of the pipeline.
+
+The honest bit-exactness boundary (new finding): real pixel
+magnitudes break trunk bit-exactness at a 1-ulp f16 rate (3/32 images,
+one element each) — every prior fixture was bit-exact only because its
+small-integer inputs made the f32 accumulation exact under ANY
+summation order; 0-255 pixels produce 19-bit products whose 100-term
+sums exceed f32 exactness, so the NPU's summation order and the
+reference's differ at rounding boundaries. Predictions unaffected; the
+image gate is prediction agreement with the ulp count reported. See
+TRANSLATION_PLAN.md stage11-head for the full record.

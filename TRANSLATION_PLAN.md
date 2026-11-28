@@ -643,3 +643,85 @@ permitting), taller outputs as <= 16 H-slabs, W <= 512 (never split),
 the full MNIST conv trunk at native geometry. Next: the
 Reshape/MatMul/Add classifier head (a matmul-on-NPU question — NCE
 MatMul is a different MPE mode class — or a CPU-head hybrid).
+
+## Stage 11-head — the classifier head: the COMPLETE MNIST model
+
+**LANDED (2026-11-28).** The last three ops of mnist-12 — Reshape ->
+MatMul -> Add, the 256->10 classifier head — lower through the
+front-end and run on the HOST (the sanctioned CPU-head hybrid from the
+head analysis: a single ~5-KMAC GEMV, trivially fast; NCE-MatMul is a
+different MPE mode class, deliberately deferred). The NPU blob computes
+the conv TRUNK only; the blob's DDR output (the packed-NHWC trunk
+tail) feeds the host head, which does the Reshape's NCHW-flat reorder
+and the f32-accumulate GEMV (f16 weights — single RNE at lowering, the
+conv-table contract — widened exactly; f32 bias, the Add folded in),
+then argmax -> the predicted digit.
+
+- **Front-end**: `Reshape` (i64 shape constant, [1, K] or [-1, K]),
+  `MatMul` (data x constant [K, N]) and `Add` (one constant addend,
+  either side) are classified and validated eagerly; the chain walk
+  accepts exactly the tail sequence Reshape -> MatMul -> Add (anything
+  else — a conv after the Reshape, a second MatMul, an incomplete
+  head, a shape disagreement, a bias of the wrong size — is a named
+  rejection). Lowers to `HeadSpec` -> `CompiledHead` (weight [N][K]
+  f16, bias f32). The blob is UNCHANGED trunk work: the full model's
+  DPU task sections are byte-identical to the trunk-only fixture's
+  (pinned by test) — the head adds no NPU work, and the blob output
+  TensorRef is the trunk tail.
+- **The fixture**: `src/onnx/testdata/mnist_full_28x28.onnx` — the
+  ENTIRE mnist-12 graph (all 12 ops' semantics: the trunk as before +
+  the head with Parameter193/194 real trained weights,
+  scripts/extract-mnist-full.py; the head's weight-Reshape
+  [16,4,4,10]->[256,10] folded into the initializer declaration — a
+  metadata op on a constant, the same C-order flatten as the pool
+  output).
+- **`--exec`**: after the trunk's bit-exact verification (as today),
+  the host head runs on the NPU output; prints the 10 logits, the
+  prediction, and the full CPU reference's prediction — they must
+  agree.
+- **The real-image gate**: `--image <n>` / `--image <n>-<m>` embeds
+  real MNIST test images (scripts/download-mnist.sh -> the idx test
+  set in ~/.cache/zeolite/mnist; the CNTK model consumes RAW 0-255
+  pixel values) into the input buffer; per image: trunk verification,
+  head prediction vs the CPU reference (the bit-level gate), and the
+  label (the semantic gate).
+
+**NEW HARDWARE FINDING (the honest boundary of "bit-exact")**: with
+REAL pixel magnitudes the trunk is no longer bit-exact vs the CPU
+reference — 3 of 32 images carry exactly ONE 1-ulp f16 output diff
+(17 of 200 at the larger batch). Root cause: every prior fixture's
+small-integer inputs made the conv accumulation EXACT in f32 under any
+summation order (products <= 15 significant bits, 100-term sums inside
+f32's 24-bit mantissa), which is why every gate to date was
+bit-identical; real pixels (0-255) produce 19-bit products whose
+100-term sums exceed f32 exactness, so the NPU's summation order and
+the reference's sequential order round differently at f16 rounding
+boundaries. Both are valid f32 evaluations; every prediction was
+unaffected (200/200 CPU-reference agreement). The image gate is
+therefore PREDICTION agreement (the mission's bit-level gate) with the
+ulp-diff count reported; the pseudorandom single-shot run keeps the
+strict bit-exact trunk gate (its arithmetic is exact by construction).
+
+Gates (all on /dev/accel/accel0): `compile mnist_full_28x28.onnx
+--exec` PASS — trunk 256/256 bit-exact, head prediction MATCHES the
+full CPU reference; `--image 0-31` PASS — 32/32 predictions agree with
+the CPU reference, batch accuracy 32/32 = 100% vs labels; the 200-image
+run: 200/200 agreement, 199/200 = 99.5% (the model's published test
+accuracy is ~99%); timing ~1.0-1.8 ms/image end-to-end (NPU trunk
+~0.96-1.7 ms + host head ~0.07-0.10 ms, debug build). No-regression:
+all thirteen prior compile fixtures PASS (same acceptance), exec /
+exec-dpu / exec-dpu-gen / exec-dpu-zgroup / exec-shave / copy / copy2 /
+copy3 PASS, `zeolite blob` sha256 unchanged
+(795525b2f699354495325f8232216045608c064dcd60e1f0627be7401ec46c96);
+307 tests green (292 + 15 new: the head IR walk acceptance/rejections,
+the fixture, the head GEMV + NHWC->NCHW reorder hand-check, the
+blob-is-the-trunk equivalence, the K-mismatch rejection); fmt clean.
+
+The envelope now: the full MNIST-12 model compiles and runs — a linear
+Conv chain (fused Relu post-ops, native MAXPOOL tasks, H-slab tiling)
+with an optional host-side Reshape -> MatMul -> Add classifier head at
+the tail. What remains outside: MatMul/Reshape/Add anywhere but the
+tail, multi-input heads (GEMMs feeding convs), NCE MatMul (the
+SHAVE/DPU GEMM milestone), eltwise reorders, and every op class beyond
+the conv/pool/head families (SqueezeNet's Concat/AveragePool/
+Dropout).
