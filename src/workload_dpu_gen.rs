@@ -79,6 +79,18 @@ pub enum DpuTaskType {
     /// the pool window exactly like a conv (NCEMaxPoolOp::isSupported
     /// reuses NCEInvariant::isAttrsSupported, nce_max_pool.cpp:104-108).
     MaxPool,
+    /// The z=K MULTI-LINE MATMUL (workload_dpu_mm): a [1,K]x[K,N] GEMV
+    /// as a 1x1-kernel conv over a 1x1 spatial tensor with c_in = K —
+    /// the real compiler's own "trivial 1x1 convolution" framing
+    /// (MatMulToNCE, convert_IE_to_VPU_NCE.cpp:458-479), oracle-pinned
+    /// at K=1536/K=4480 (docs/dpu-field-derivation.md "The multi-line z
+    /// MatMul"). NO register delta vs CONV: the oracle's K=1536 task
+    /// carries the conv kernel_pad_cfg verbatim (0x40218220 —
+    /// act_dense+wt_dense+dynamic_bw_en+rst_ctxt, bit 21 SET like a
+    /// conv); the K=256 N=10 head blob's 0x40208220 (wt_dense clear) is
+    /// small-N sparsity residue, not a matmul rule. The enum variant
+    /// exists for the front-end's envelope checks and documentation.
+    MatMul,
 }
 
 /// The conv specification the generator compiles. All dims are logical
@@ -739,7 +751,12 @@ pub fn gen_conv_invariant(
     }
     kpc |= 1 << 15; // act_dense
     kpc |= 1 << 16; // wt_dense
-    kpc |= 1 << 21; // dynamic_bw_en (CONV)
+    kpc |= 1 << 21; // dynamic_bw_en — set for CONV *and* MATMUL alike:
+                    // the oracle's z=K tasks carry kernel_pad_cfg =
+                    // 0x40218220 (zmm_k1536_n64, bits 5/9/15/16/21/30 —
+                    // bit 21 SET), so the multi-line z MatMul needs NO
+                    // kernel_pad_cfg delta vs a conv; the form is pure
+                    // conv semantics at a 1x1 spatial extent.
     if spec.is_cm_compressed() {
         kpc |= 1 << 23; // layer1_wt_sp_ins (InputLayerCfg present)
         kpc |= 1 << 24; // layer1_cmp_en (inputChannelsCompression)

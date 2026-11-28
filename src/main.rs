@@ -469,6 +469,47 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        "exec-dpu-mm" => {
+            // The z=K multi-line MATMUL gate (LLM ladder rung 1,
+            // docs/llm-npu-gap.md §3.1): a [1,K]x[K,N] GEMV (or a CHAIN
+            // of them) as multi-line-z NCE tasks, executed on the NCE
+            // engines and verified bit-exactly against the chained CPU
+            // GEMV reference. ZEOLITE_MM_SPEC=KxN selects the GEMM
+            // (default 1536x64 — the rung-1 gate a); K > 8192 K-splits
+            // into partials + an eltwise add exactly like the real
+            // compiler's own blob (8960x64 — gate b).
+            // ZEOLITE_MM_PAIR=KxN selects the chained PAIR
+            // [1,K]->[1,N]->[1,K2... the pair is [KxN, NxM] comma-sep,
+            // e.g. "1536x192,192x1536" — the Qwen FFN GEMM pair at the
+            // largest CMX-resident intermediate).
+            let layers: Vec<zeolite::workload_dpu_mm::DpuMatMulSpec> =
+                if let Ok(v) = std::env::var("ZEOLITE_MM_PAIR") {
+                    v.split(',')
+                        .map(|s| parse_mm_spec(s).expect("ZEOLITE_MM_PAIR entry"))
+                        .collect()
+                } else if let Ok(v) = std::env::var("ZEOLITE_MM_SPEC") {
+                    vec![parse_mm_spec(&v).expect("ZEOLITE_MM_SPEC")]
+                } else {
+                    vec![parse_mm_spec("1536x64").unwrap()]
+                };
+            let blob = zeolite::workload_dpu_mm::build_dpu_mm_blob(
+                &layers,
+                &zeolite::workload_dpu_gen::DpuGenConfig {
+                    input_name: "input",
+                    output_name: "output",
+                },
+            );
+            let ctx = open_vpu_context("exec-dpu-mm");
+            let ok = run_dpu_mm_blob(&ctx, &blob, &layers);
+            let shapes: Vec<String> = layers
+                .iter()
+                .map(|m| format!("[1,{}]x[{},{}]", m.k, m.k, m.n))
+                .collect();
+            println!("exec-dpu-mm ({}): {}", shapes.join(" -> "), ok_str(ok));
+            if !ok {
+                std::process::exit(1);
+            }
+        }
         "exec-dpu" => {
             // The DPU compute gate: build the conv blob, execute it on the
             // NCE engines, and verify the DPU-computed f16 output against
@@ -1303,6 +1344,212 @@ fn run_dpu_gen_blob(
         if mismatches == 0 {
             println!(
                 "  DPU compute VERIFIED: {} outputs match the CPU reference conv",
+                out_bytes / 2
+            );
+        } else {
+            println!("  {mismatches}/{} outputs MISMATCH", out_bytes / 2);
+        }
+
+        assert!(ctx.free_mem_alloc_by_ptr(input_ptr as *mut c_void));
+        assert!(ctx.free_mem_alloc_by_ptr(output_ptr as *mut c_void));
+        mismatches == 0
+    }));
+    matches!(result, Ok(true))
+}
+
+/// Parses "KxN" into a DpuMatMulSpec.
+fn parse_mm_spec(s: &str) -> Option<zeolite::workload_dpu_mm::DpuMatMulSpec> {
+    let parts: Vec<&str> = s.split('x').collect();
+    if parts.len() != 2 {
+        return None;
+    }
+    Some(zeolite::workload_dpu_mm::DpuMatMulSpec {
+        k: parts[0].parse().ok()?,
+        n: parts[1].parse().ok()?,
+    })
+}
+
+/// The matmul run: the Graph->ElfParser->HPI->VPUInferenceExecute path
+/// driving a `workload_dpu_mm` blob (the z=K multi-line GEMM chain),
+/// with the [1,K] f16 input/[1,N] f16 output contract and the
+/// bit-exactness check against `matmul_reference` (the actual
+/// dataflow's numerics: partial f16 rounds + eltwise adds modeled).
+fn run_dpu_mm_blob(
+    ctx: &Arc<zeolite::vpu::device_context::VpuDeviceContext>,
+    blob: &[u8],
+    layers: &[zeolite::workload_dpu_mm::DpuMatMulSpec],
+) -> bool {
+    use std::os::raw::c_void;
+
+    use zeolite::vpu::command::inference_execute::VpuInferenceExecute;
+    use zeolite::vpu::command::job::VpuJob;
+    use zeolite::vpu::command_queue::{self, Priority};
+    use zeolite::workload_dpu_mm::matmul_reference;
+
+    let in_bytes = layers[0].k * 2;
+    let out_bytes = layers.last().unwrap().n * 2;
+
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // Pseudorandom integer inputs in [-4, 4): with the [-8, 8)
+        // integer weights every product and f32 partial sum is an exact
+        // integer < 2^24, so the accumulation is order-independent and
+        // the reference is bit-exact by construction.
+        let mut input_f16 = vec![0u16; in_bytes / 2];
+        {
+            let mut state = 0x1234_5678u32;
+            for v in input_f16.iter_mut() {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let x = ((state >> 8) % 9) as i32 as f32 - 4.0;
+                *v = zeolite::workload_dpu::f32_to_f16_bits_generic_pub(x);
+            }
+        }
+        let expected = matmul_reference(layers, &input_f16);
+
+        let input_ptr = ctx.create_mem_alloc(
+            in_bytes,
+            zeolite::vpu::buffer_object::BoType::CACHED_DMA,
+            zeolite::vpu::buffer_object::Location::Internal,
+        );
+        let output_ptr = ctx.create_mem_alloc(
+            out_bytes,
+            zeolite::vpu::buffer_object::BoType::CACHED_DMA,
+            zeolite::vpu::buffer_object::Location::Internal,
+        );
+        assert!(
+            !input_ptr.is_null() && !output_ptr.is_null(),
+            "user buffer alloc failed"
+        );
+        unsafe {
+            let in_view = std::slice::from_raw_parts_mut(input_ptr as *mut u8, in_bytes);
+            for (k, v) in input_f16.iter().enumerate() {
+                in_view[2 * k..2 * k + 2].copy_from_slice(&v.to_le_bytes());
+            }
+            std::ptr::write_bytes(output_ptr as *mut u8, 0, out_bytes);
+        }
+
+        let mut graph = zeolite::elf_parser::Graph::new(
+            ctx.clone(),
+            zeolite::elf_parser::GraphDesc {
+                format: zeolite::elf_parser::ZeGraphFormat::Native,
+                flags: 0,
+                input: blob.to_vec(),
+            },
+        );
+        let factory: zeolite::elf_parser::HostParsedInferenceFactory =
+            zeolite::vpux_hpi::hpi_factory;
+        let mut log = String::new();
+        graph
+            .initialize(&mut log, &factory)
+            .expect("graph initialize failed");
+
+        let arg_ptrs: Vec<usize> = graph
+            .argument_properties()
+            .iter()
+            .map(|prop| {
+                if prop.type_ == zeolite::elf_parser::ZeGraphArgumentType::Input {
+                    input_ptr as usize
+                } else {
+                    output_ptr as usize
+                }
+            })
+            .collect();
+        for (i, ptr) in arg_ptrs.iter().enumerate() {
+            graph.set_argument_property(i as u32, *ptr);
+        }
+        graph.parser_initialize().expect("parser initialize failed");
+
+        let cmd: Arc<VpuInferenceExecute> = graph
+            .allocate_graph_execute_command(None)
+            .expect("createInferenceExecuteCommand failed");
+
+        let mut job = VpuJob::new(ctx.clone());
+        assert!(job.append_command(cmd));
+        assert!(job.close_commands());
+
+        let mut queue = command_queue::create(
+            ctx.as_ref(),
+            Priority::Normal,
+            command_queue::mode_flags::DEFAULT,
+        )
+        .expect("VPUDeviceQueue::create failed");
+
+        let preemption_buffer = if ctx.is_preemption_buffer_supported() {
+            ctx.preemption_cache_acquire()
+        } else {
+            None
+        };
+        assert!(job.update_on_submit());
+        if let Some(preempt) = &preemption_buffer {
+            job.add_preemption_buffer(preempt);
+        }
+
+        let t0 = std::time::Instant::now();
+        if !queue.submit(&mut job) {
+            eprintln!("exec-dpu-mm: queue submit failed");
+            return false;
+        }
+        let deadline = monotonic_ns() + (TIMEOUT_MS as i64) * 1_000_000;
+        assert!(
+            job.wait_for_completion(deadline),
+            "waitForCompletion failed"
+        );
+        let dt = t0.elapsed();
+        let status = job.get_status();
+        if !job.is_success() {
+            println!("exec-dpu-mm: job FAILED, status {status}");
+            return false;
+        }
+        println!("exec-dpu-mm: job done (status 0), {dt:?} end-to-end");
+
+        let output_f16: Vec<u16> = unsafe {
+            let out_view = std::slice::from_raw_parts(output_ptr as *const u8, out_bytes);
+            (0..out_bytes / 2)
+                .map(|k| u16::from_le_bytes(out_view[2 * k..2 * k + 2].try_into().unwrap()))
+                .collect()
+        };
+        let to_f32 = |h: u16| -> f32 {
+            let sign = ((h >> 15) & 1) as u32;
+            let exp = ((h >> 10) & 0x1f) as i32;
+            let mant = (h & 0x3ff) as u32;
+            if exp == 0 && mant == 0 {
+                return if sign == 1 { -0.0 } else { 0.0 };
+            }
+            if exp == 31 {
+                return f32::NAN;
+            }
+            f32::from_bits((sign << 31) | (((exp - 15 + 127) as u32) << 23) | (mant << 13))
+        };
+        let n_show = (out_bytes / 2).min(8);
+        println!(
+            "  DPU output[:{n_show}]:  {:?}",
+            output_f16[..n_show]
+                .iter()
+                .map(|&h| to_f32(h))
+                .collect::<Vec<_>>()
+        );
+        println!(
+            "  CPU ref[:{n_show}]:     {:?}",
+            expected[..n_show]
+                .iter()
+                .map(|&h| to_f32(h))
+                .collect::<Vec<_>>()
+        );
+        let mut mismatches = 0usize;
+        for (k, (&a, &e)) in output_f16.iter().zip(expected.iter()).enumerate() {
+            if a != e {
+                if mismatches < 8 {
+                    println!(
+                        "  MISMATCH out[{k}]: dpu {} vs ref {}",
+                        to_f32(a),
+                        to_f32(e)
+                    );
+                }
+                mismatches += 1;
+            }
+        }
+        if mismatches == 0 {
+            println!(
+                "  DPU compute VERIFIED: {} outputs BIT-EXACT vs the CPU GEMV reference",
                 out_bytes / 2
             );
         } else {

@@ -114,6 +114,8 @@ fn chain_reference(specs: &[DpuConvSpec], input: &[u16]) -> Vec<u16> {
         match s.task {
             DpuTaskType::Conv => cur = conv_ref_relu(s, &cur, layer),
             DpuTaskType::MaxPool => cur = maxpool_reference_gen(s, &cur),
+            // The pool-chain vehicle never emits MatMul layers.
+            DpuTaskType::MatMul => unreachable!("poolchain: no MatMul layers"),
         }
     }
     cur

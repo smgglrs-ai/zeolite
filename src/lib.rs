@@ -18,4 +18,5 @@ pub mod vpux_loader;
 pub mod workload;
 pub mod workload_dpu;
 pub mod workload_dpu_gen;
+pub mod workload_dpu_mm;
 pub mod workload_shave;
