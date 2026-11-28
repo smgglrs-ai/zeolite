@@ -865,7 +865,12 @@ mod tests {
 
     #[test]
     fn softmax_blob_structure() {
-        let blob = build_softmax_blob(&SoftmaxSpec { n: 8 });
+        let blob = build_softmax_blob(&SoftmaxSpec {
+            n: 8,
+            rows: 1,
+            f32out: false,
+            f32in: false,
+        });
         let elf = crate::elf::ElfFile::parse(&blob).unwrap();
         // the kernel: 10976 code + 128 tail; one range, one invocation
         assert_eq!(elf.find("shave.text").unwrap().data.len(), 10976 + 128);

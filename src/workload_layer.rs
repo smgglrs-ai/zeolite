@@ -516,10 +516,12 @@ pub fn layer_reference_step(
     let xn1: Vec<u16> = (0..h)
         .map(|i| rms_reference(x[i], to_f16(layer_gamma1(i)), acc1))
         .collect();
-    for (i, &v) in xn1.iter().enumerate() {
-        let xf = f16(v);
-        assert_eq!(xf.abs(), 16.0, "xn1 must be +-16 (gamma1 = 256 contract)");
-        let _ = i;
+    if strict {
+        for (i, &v) in xn1.iter().enumerate() {
+            let xf = f16(v);
+            assert_eq!(xf.abs(), 16.0, "xn1 must be +-16 (gamma1 = 256 contract)");
+            let _ = i;
+        }
     }
 
     // --- the Q/K/V projections (exact integer GEMVs)
@@ -579,10 +581,13 @@ pub fn layer_reference_step(
             let m = f16(mask_row[head * 2 * s + j]);
             scores_masked[head * 2 * s + j] = to_f16(0.0 + m);
         }
-        // the live-lane integer contract (the expf's exact band)
-        for j in 0..=t {
-            let sc = f16(scores_masked[head * 2 * s + j]);
-            assert_eq!(sc, sc.floor(), "score must be integer");
+        // the live-lane integer contract (the expf's exact band) —
+        // strict-only: the expf table closes the fractional band
+        if strict {
+            for j in 0..=t {
+                let sc = f16(scores_masked[head * 2 * s + j]);
+                assert_eq!(sc, sc.floor(), "score must be integer");
+            }
         }
         let probs = softmax_mask_reference(&scores_masked[head * 2 * s..head * 2 * s + 2 * s], 0);
         probs_all[head * 2 * s..head * 2 * s + 2 * s].copy_from_slice(&probs);

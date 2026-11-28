@@ -755,7 +755,11 @@ pub fn build_act_params_dt_io(
     v.extend_from_slice(attrs);
     let dims_of = |n: usize| -> [i32; 4] {
         if rows > 1 {
-            [n as i32, rows as i32, 1, 1]
+            match std::env::var("ZEOLITE_ROWS_DIM").as_deref() {
+                Ok("2") => [n as i32, 1, rows as i32, 1],
+                Ok("3") => [n as i32, 1, 1, rows as i32],
+                _ => [n as i32, rows as i32, 1, 1],
+            }
         } else {
             [n as i32, 1, 1, 1]
         }
@@ -1030,13 +1034,36 @@ pub fn swish_reference(x: u16, beta: f32) -> u16 {
     to_f16(xf * f16(s))
 }
 
+/// The rms_norm kernel's FAST RECIPROCAL SQRT (hardware-pinned
+/// 2026-11-28, docs/expf-pins.md): the symtab names
+/// `fast_rqt_impl<If,i,2/4>` — empirically the CLASSIC bit-hack rsqrt
+/// (the 0x5f3759df-class magic, exact value immaterial at f16
+/// precision) followed by TWO Newton-Raphson refinements in f32:
+/// `y = y*(1.5 - 0.5*x*y*y)`. Fit on 108 (acc, ir) hardware samples
+/// (108/108) including the accs where it rounds one f16 ulp off
+/// `f16(1/sqrt(acc))` — the residual that broke the rung-5
+/// --random layer gate at the rms boundary (the integer-contract rows
+/// never left the exact band). The 4-iteration variant fits 106/108 —
+/// the kernel's 256-wide rows use the 2-iteration form.
+pub fn fast_rqt(x: f32) -> f32 {
+    let y = f32::from_bits(0x5f37_59dfu32.wrapping_sub(x.to_bits() >> 1));
+    let half_x = 0.5f32 * x;
+    let y2 = y * y;
+    let mut y = y * (1.5f32 - half_x * y2);
+    let y2 = y * y;
+    y * (1.5f32 - half_x * y2)
+}
+
 /// The RMSNorm kernel model (epsMode ADD_SUM), HARDWARE-PINNED
 /// (2026-11-28, exec-shave-act rms@1536 direct probe, 1536/1536; the
 /// multiply ORDER pinned by the rung-3 rms@256 probe — see below):
 /// `acc` is the row's f32 sum of squares + eps (exact for integer
 /// inputs under any order), r = sqrtf(acc), the kernel rounds the
-/// RECIPROCAL 1/r TO F16 and the product x*(1/r) TO F16 BEFORE the
-/// gamma multiply, then out = f16(f16(x*ir) * gamma). The f16
+/// RECIPROCAL 1/r TO F16 — via the kernel's OWN fast_rqt (the
+/// bit-hack + 2-Newton rsqrt above, NOT the exact 1/sqrt: they differ
+/// by one f16 ulp on a measured ~2% of accs, e.g. acc = 736.4177) —
+/// and the product x*(1/r) TO F16 BEFORE the gamma multiply, then
+/// out = f16(f16(x*ir) * gamma). The f16
 /// reciprocal step is what a plain f32 division misses (85/1536
 /// 1-ulp mismatches before the pin); the ORDER pin (f16(x*ir)*g, not
 /// x*g*ir — they differ on ~12% of a 256-wide row, 32/256 on the
@@ -1047,8 +1074,7 @@ pub fn rms_reference(x: u16, gamma: u16, acc: f32) -> u16 {
     let f16 = crate::workload_dpu::f16_bits_to_f32_pub;
     let to_f16 = crate::workload_dpu::f32_to_f16_bits_generic_pub;
     let xf = f16(x);
-    let r = acc.sqrt();
-    let ir = f16(to_f16(1.0f32 / r));
+    let ir = f16(to_f16(fast_rqt(acc)));
     to_f16(f16(to_f16(xf * ir)) * f16(gamma))
 }
 
@@ -1412,14 +1438,24 @@ pub fn build_ffn_blob(layers: &[FfnLayer], cfg: &FfnConfig) -> Vec<u8> {
                 act_regions.push(out);
             }
             FfnLayer::RmsNorm { n, eps } => {
-                let out = next(align_up(*n, 16) * 2);
+                // ZEOLITE_FFN_RMS_ROWS: the row-batched rms probe form
+                // ([n, rows, 1, 1] — each row normalized independently,
+                // one acc per row; the fast_rqt characterization path,
+                // docs/expf-pins.md).
+                let rms_rows = std::env::var("ZEOLITE_FFN_RMS_ROWS")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(1);
+                let out = next(align_up(*n, 16) * rms_rows * 2);
                 let gamma = next(*n * 2);
                 gamma_regions.push(Some((gamma, j)));
                 plans.push(LayerPlan {
                     act_addr,
                     partials: vec![],
                     out_addr: out,
-                    act: Some(ShaveActSpec::rms_norm(*n, act_addr, out, gamma, *eps)),
+                    act: Some(
+                        ShaveActSpec::rms_norm(*n, act_addr, out, gamma, *eps).with_rows(rms_rows),
+                    ),
                     gamma_addr: gamma,
                 });
                 act_regions.push(out);
@@ -3355,6 +3391,32 @@ mod tests {
         assert_eq!(swish_reference(0x7e00, 1.0), 0x7e00);
         assert_eq!(swish_reference(0x7c00, 1.0), 0x7c00);
         assert_eq!(swish_reference(0xfc00, 1.0), 0x7e00);
+    }
+
+    /// THE fast_rqt PIN (docs/expf-pins.md §4): the rms kernel's
+    /// reciprocal sqrt = the bit-hack rsqrt + TWO f32 Newton steps.
+    /// These are hardware-captured (acc, ir) pairs — including the two
+    /// accs where the result rounds one f16 ulp off the exact 1/sqrt
+    /// (the residual that broke the --random layer gate before the
+    /// pin) and the layer step-3 acc that exposed it.
+    #[test]
+    fn fast_rqt_hw_pins() {
+        let to_f16 = crate::workload_dpu::f32_to_f16_bits_generic_pub;
+        // (acc, hw ir as f16 bits) — captured 2026-11-28 via rms@256
+        // [1, a, b, 0...] probes (out[0] with gamma0 = 1.0 = ir).
+        let pins: &[(f32, u16)] = &[
+            (5.0009765625, 0x3728), // exact band
+            (17.0009765625, 0x33c3),
+            (736.4177, 0x28b7),  // the layer step-3 acc: 1 ulp BELOW f16(1/sqrt)
+            (1029.5166, 0x27fa), // 1 ulp below
+            (4106.001, 0x23fd),  // 1 ulp below
+        ];
+        for &(acc, ir) in pins {
+            assert_eq!(to_f16(fast_rqt(acc)), ir, "fast_rqt({acc})");
+        }
+        // the two ulp-flip cases vs the exact reciprocal, for the record
+        assert_eq!(to_f16(fast_rqt(736.4177)), 0x28b7);
+        assert_eq!(to_f16(1.0f32 / 736.4177f32.sqrt()), 0x28b8);
     }
 
     #[test]
