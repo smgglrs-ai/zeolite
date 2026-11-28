@@ -71,6 +71,16 @@
 //!      "The MAXPOOL -> CONV boundary (RESOLVED)"). Consecutive pools
 //!      (pool -> pool) are rejected as a non-required extension (the
 //!      ONNX front-end ties every pool to its producing conv).
+//!   9. an optional classifier HEAD at the chain tail:
+//!      Reshape(flat) -> MatMul(K x N, constant f32 weights) ->
+//!      Add(constant bias). The head is applied on the HOST (the
+//!      CPU-head hybrid: a single K*N-MAC GEMV, trivially fast; NCE
+//!      MatMul is a different MPE mode class, deliberately deferred).
+//!      The NPU blob computes the TRUNK only; its DDR output (packed
+//!      NHWC, the trunk tail) is the head's input — the Reshape's
+//!      NCHW-flat reorder happens in the host head. The weights take
+//!      the single RNE f16 conversion (the conv-table contract); the
+//!      bias stays f32.
 //!
 //! The graph input is declared in conv0's NATIVE packed-NHWC layout via
 //! METADATA STRIDES (derivation doc section (e) item 2 + "The
@@ -207,15 +217,48 @@ impl CompiledConv {
     }
 }
 
+/// The classifier head, lowered for the HOST: the Reshape is a no-op on
+/// the flat buffer, the Add folds into the MatMul bias. The weights take
+/// the single RNE f16 conversion (the same contract as the conv weight
+/// tables — the reference and the runtime can never disagree about a
+/// weight); the bias stays f32. Row-major [out_features][in_features]
+/// (transposed from the ONNX [K, N] initializer).
+#[derive(Debug)]
+pub struct CompiledHead {
+    /// f16 bits, [out_features][in_features].
+    pub weight_f16: Vec<u16>,
+    pub bias: Vec<f32>,
+    pub in_features: usize,
+    pub out_features: usize,
+}
+
+impl CompiledHead {
+    /// Weight element as f32 (the f16 bits widened exactly — the fixed
+    /// widener, never a round-trip).
+    pub fn weight_f32(&self, j: usize, k: usize) -> f32 {
+        crate::workload_dpu::f16_bits_to_f32_pub(self.weight_f16[j * self.in_features + k])
+    }
+}
+
 /// A whole lowered model: the conv chain, the graph I/O shapes/names.
 #[derive(Debug)]
 pub struct CompiledModel {
     pub convs: Vec<CompiledConv>,
+    /// The host-side classifier head (Reshape -> MatMul -> Add at the
+    /// chain tail), when the model carries one. The NPU blob computes
+    /// the TRUNK only — the head is applied to the trunk's DDR output
+    /// on the host (the sanctioned CPU-head hybrid: a single
+    /// K*N-MAC GEMV, trivially fast; NCE-MatMul is a different MPE
+    /// mode class, deliberately deferred).
+    pub head: Option<CompiledHead>,
     /// Logical NCHW dims of the graph input [1, C_in0, H, W].
     pub input_dims: [i64; 4],
-    /// Logical NCHW dims of the graph output [1, C_out_last, H, W].
+    /// Logical NCHW dims of the BLOB's output (the trunk tail):
+    /// [1, C_out_last, H, W]. With a head, the ONNX graph's declared
+    /// output is [1, out_features] — produced on the host.
     pub output_dims: [i64; 4],
-    /// The graph's input/output tensor names (blob metadata).
+    /// The graph's input tensor name, and the BLOB output's tensor name
+    /// (the trunk-tail value — with a head, the head's input).
     pub input_name: String,
     pub output_name: String,
 }
@@ -255,6 +298,57 @@ impl CompiledModel {
     pub fn last_layer(&self) -> &DpuConvSpec {
         let last = self.convs.last().expect("non-empty chain");
         last.pool.as_ref().unwrap_or(&last.spec)
+    }
+
+    /// Apply the host head to a trunk output: packed-NHWC f16 bits
+    /// [H][W][C] -> 10-class logits (f32). The NCHW-flat reorder (the
+    /// Reshape's semantics: the ONNX NCHW trunk value flattened C-order)
+    /// happens here — the NPU writes packed NHWC, the head's [K, N]
+    /// weight expects [C][H][W]. f32 accumulation, f16 weights widened
+    /// exactly, f32 bias (the Add folded in).
+    pub fn head_logits(&self, trunk_f16: &[u16]) -> Vec<f32> {
+        let head = self.head.as_ref().expect("head");
+        let last = self.last_layer();
+        let (h, w, c) = (last.out_h(), last.out_w(), last.c_out);
+        assert_eq!(trunk_f16.len(), h * w * c, "trunk output size");
+        let mut logits = vec![0.0f32; head.out_features];
+        for j in 0..head.out_features {
+            let mut acc = 0.0f32;
+            for k in 0..head.in_features {
+                // NCHW-flat index k = (c*H + y)*W + x; the trunk's packed
+                // NHWC index is (y*W + x)*C + c.
+                let cc = k / (h * w);
+                let rem = k % (h * w);
+                let y = rem / w;
+                let x = rem % w;
+                let v = crate::workload_dpu::f16_bits_to_f32_pub(trunk_f16[(y * w + x) * c + cc]);
+                acc += head.weight_f32(j, k) * v;
+            }
+            acc += head.bias[j];
+            logits[j] = acc;
+        }
+        logits
+    }
+
+    /// The full CPU reference: packed-NHWC f16 input -> trunk output +
+    /// head logits. The head consumes the CHAIN REFERENCE's trunk bits
+    /// (bit-identical to what the NPU produces — verified separately).
+    pub fn full_reference(&self, input_f16: &[u16]) -> (Vec<u16>, Vec<f32>) {
+        let trunk = self.chain_reference(input_f16);
+        let logits = self.head_logits(&trunk);
+        (trunk, logits)
+    }
+
+    /// Argmax over logits (the predicted class). First-max wins ties,
+    /// deterministic.
+    pub fn argmax(logits: &[f32]) -> usize {
+        let mut best = 0usize;
+        for (j, &v) in logits.iter().enumerate() {
+            if v > logits[best] {
+                best = j;
+            }
+        }
+        best
     }
 }
 
@@ -584,20 +678,97 @@ pub fn lower(ir: &ModelIr) -> Result<CompiledModel, CompileError> {
         }
     }
 
-    // The graph output's declared shape must agree with the chain's
-    // inferred final shape.
-    let declared = &ir.outputs[0].dims;
-    if declared.len() != 4
-        || declared[0] != 1
-        || declared[1] != ir.convs.last().unwrap().out_channels
-        || declared[2] != dims[2]
-        || declared[3] != dims[3]
-    {
-        return err(format!(
-            "graph output '{}' declares {:?}, the conv chain computes {:?} — fix the \
-             model's output ValueInfo",
-            ir.outputs[0].name, declared, dims
-        ));
+    // The classifier head, when the chain tail runs into one: the head
+    // is HOST-side, so the blob's output is the TRUNK tail (the head's
+    // input value) and the graph's declared output [1, N] is what the
+    // host produces.
+    let mut compiled_head = None;
+    let blob_output_name;
+    if let Some(head) = &ir.head {
+        let last = &dims; // [1, C, H, W] of the trunk tail
+        let flat = last[1] * last[2] * last[3];
+        if flat != head.in_features {
+            return err(format!(
+                "head MatMul expects K = {} features but the trunk tail '{}' flattens \
+                 to {} ({}x{}x{}) — the head does not fit this trunk",
+                head.in_features, head.input, flat, last[1], last[2], last[3]
+            ));
+        }
+        let w = ir.tensor(&head.weights).ok_or_else(|| {
+            CompileError(format!(
+                "head: weight initializer '{}' not found",
+                head.weights
+            ))
+        })?;
+        if w.dims != [head.in_features, head.out_features] {
+            return err(format!(
+                "head: weight initializer '{}' has dims {:?}, expected [{}, {}]",
+                w.name, w.dims, head.in_features, head.out_features
+            ));
+        }
+        if w.elem == ElemType::F16 {
+            return err(format!(
+                "head: weight initializer '{}' is FLOAT16 — f32 head weights only \
+                 (the single RNE f16 conversion happens at lowering, the same \
+                 contract as the conv weight tables)",
+                w.name
+            ));
+        }
+        let b = ir.tensor(&head.bias).ok_or_else(|| {
+            CompileError(format!("head: bias initializer '{}' not found", head.bias))
+        })?;
+        let bn: i64 = b.dims.iter().product();
+        if bn != head.out_features {
+            return err(format!(
+                "head: bias initializer '{}' has {} elements, expected {}",
+                b.name, bn, head.out_features
+            ));
+        }
+        // f32 -> f16 (single RNE), transposed to [N][K].
+        let mut weight_f16 = vec![0u16; (head.in_features * head.out_features) as usize];
+        for k in 0..head.in_features as usize {
+            for j in 0..head.out_features as usize {
+                weight_f16[j * head.in_features as usize + k] =
+                    crate::workload_dpu::f32_to_f16_bits_generic_pub(
+                        w.data.elem_f32(k * head.out_features as usize + j),
+                    );
+            }
+        }
+        let bias: Vec<f32> = (0..head.out_features as usize)
+            .map(|j| b.data.elem_f32(j))
+            .collect();
+        let declared = &ir.outputs[0].dims;
+        if declared.len() != 2 || declared[0] != 1 || declared[1] != head.out_features {
+            return err(format!(
+                "graph output '{}' declares {:?}, the head computes [1, {}] — fix the \
+                 model's output ValueInfo",
+                ir.outputs[0].name, declared, head.out_features
+            ));
+        }
+        compiled_head = Some(CompiledHead {
+            weight_f16,
+            bias,
+            in_features: head.in_features as usize,
+            out_features: head.out_features as usize,
+        });
+        blob_output_name = head.input.clone();
+    } else {
+        blob_output_name = ir.outputs[0].name.clone();
+        // The graph output's declared shape must agree with the chain's
+        // inferred final shape.
+        let declared = &ir.outputs[0].dims;
+        if declared.len() != 4
+            || declared[0] != 1
+            || declared[1] != ir.convs.last().unwrap().out_channels
+            || declared[2] != dims[2]
+            || declared[3] != dims[3]
+        {
+            return err(format!(
+                "graph output '{}' declares {:?}, the conv chain computes {:?} — fix the \
+                 model's output ValueInfo",
+                ir.outputs[0].name, declared, dims
+            ));
+        }
     }
 
     // CMX budget: the whole chain's plan (activations + ODU regions +
@@ -627,10 +798,11 @@ pub fn lower(ir: &ModelIr) -> Result<CompiledModel, CompileError> {
 
     Ok(CompiledModel {
         convs,
+        head: compiled_head,
         input_dims: [input.dims[0], input.dims[1], input.dims[2], input.dims[3]],
         output_dims: dims.try_into().unwrap(),
         input_name: input.name.clone(),
-        output_name: ir.outputs[0].name.clone(),
+        output_name: blob_output_name,
     })
 }
 
@@ -788,6 +960,10 @@ mod tests {
     const MNIST_CONV1_RELU_28: &[u8] = include_bytes!("testdata/mnist_conv1_relu_28x28.onnx");
     const MNIST_CONV_TRUNK_FULL_28: &[u8] =
         include_bytes!("testdata/mnist_conv_trunk_full_28x28.onnx");
+    /// THE FULL MNIST MODEL (stage11-head): the complete trunk + the
+    /// Reshape -> MatMul -> Add classifier head, real trained weights
+    /// (see scripts/extract-mnist-full.py).
+    const MNIST_FULL_28: &[u8] = include_bytes!("testdata/mnist_full_28x28.onnx");
     /// The golden blob's DPU task sections (the same fixtures
     /// workload_dpu/workload_dpu_gen pin against).
     const GOLDEN_INV: &[u8; 704] = include_bytes!("../dpu_golden_invariant.bin");
@@ -2030,5 +2206,147 @@ mod tests {
         let matmul = include_bytes!("testdata/matmul.onnx");
         let e = compile_model(matmul).unwrap_err();
         assert!(e.0.contains("MatMul"), "{e}");
+    }
+
+    // --- the classifier head (stage11-head) ---------------------------------
+
+    /// THE FULL MNIST MODEL (stage11-head): the complete conv trunk +
+    /// the Reshape -> MatMul -> Add head, real trained weights. The head
+    /// lowers to the host-side CompiledHead; the blob is the TRUNK (the
+    /// head adds no NPU work — the DPU sections are identical to the
+    /// trunk-only fixture's).
+    #[test]
+    fn mnist_full_model_with_head() {
+        let model = lower_bytes(MNIST_FULL_28).unwrap();
+        assert_eq!(model.convs.len(), 2);
+        assert_eq!(model.input_dims, [1, 4, 28, 28]);
+        // The BLOB output is the trunk tail; the ONNX graph output
+        // [1, 10] is host-side.
+        assert_eq!(model.output_dims, [1, 16, 4, 4]);
+        assert_eq!(model.output_name, "pool2_out");
+        let h = model.head.as_ref().expect("head");
+        assert_eq!((h.in_features, h.out_features), (256, 10));
+        assert_eq!(h.weight_f16.len(), 256 * 10);
+        assert_eq!(h.bias.len(), 10);
+        // The head weights are REAL (nonzero) and the f16 conversion is
+        // the single RNE of the f32 initializer (transposed [N][K]).
+        let ir = crate::onnx::parse_onnx_model(MNIST_FULL_28).unwrap();
+        let w = ir.tensor("head.weight").unwrap();
+        let mut nonzero = 0;
+        for j in 0..10usize {
+            for k in 0..256usize {
+                let src = w.data.elem_f32(k * 10 + j);
+                if src != 0.0 {
+                    nonzero += 1;
+                }
+                assert_eq!(
+                    h.weight_f16[j * 256 + k],
+                    crate::workload_dpu::f32_to_f16_bits_generic_pub(src),
+                    "w[{j}][{k}]"
+                );
+                // The widening is exact: f16 bits -> f32 -> the same f16
+                // bits (the f32 initializer itself may not be
+                // f16-representable — that is the single RNE rounding).
+                assert_eq!(
+                    h.weight_f32(j, k),
+                    crate::workload_dpu::f16_bits_to_f32_pub(
+                        crate::workload_dpu::f32_to_f16_bits_generic_pub(src)
+                    ),
+                    "w[{j}][{k}] widening"
+                );
+            }
+        }
+        assert!(
+            nonzero > 2000,
+            "real trained weights (got {nonzero} nonzero)"
+        );
+        let b = ir.tensor("head.bias").unwrap();
+        for j in 0..10usize {
+            assert_eq!(h.bias[j], b.data.elem_f32(j));
+        }
+
+        // The head GEMV + the NHWC->NCHW-flat reorder: a positional
+        // trunk (value = the NCHW-flat index k) makes the logits
+        // hand-computable — logits[j] = sum_k w[j][k] * k + b[j], k
+        // ascending, the same f32 order head_logits uses.
+        let (hh, ww, cc) = (4usize, 4usize, 16usize);
+        let mut trunk = vec![0u16; hh * ww * cc];
+        for y in 0..hh {
+            for x in 0..ww {
+                for c in 0..cc {
+                    let k = (c * hh + y) * ww + x;
+                    trunk[(y * ww + x) * cc + c] =
+                        crate::workload_dpu::f32_to_f16_bits_generic_pub(k as f32);
+                }
+            }
+        }
+        let logits = model.head_logits(&trunk);
+        assert_eq!(logits.len(), 10);
+        for j in 0..10usize {
+            let mut acc = 0.0f32;
+            for k in 0..256usize {
+                acc += h.weight_f32(j, k) * k as f32;
+            }
+            assert_eq!(logits[j], acc + h.bias[j], "logits[{j}]");
+        }
+        // Argmax: first-max wins ties, deterministic.
+        let am = CompiledModel::argmax(&logits);
+        assert_eq!(am, CompiledModel::argmax(&logits));
+        assert_eq!(
+            logits[am],
+            logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max)
+        );
+
+        // The full reference is deterministic; the trunk part is the
+        // chain reference verbatim.
+        let input: Vec<u16> = (0..28 * 28 * 4)
+            .map(|k| {
+                crate::workload_dpu::f32_to_f16_bits_generic_pub(
+                    ((k as i32 * 13 + 7) % 11) as f32 - 5.0,
+                )
+            })
+            .collect();
+        let (t1, l1) = model.full_reference(&input);
+        let (t2, l2) = model.full_reference(&input);
+        assert_eq!(t1, t2);
+        assert_eq!(l1, l2);
+        assert_eq!(t1, model.chain_reference(&input));
+        assert_eq!(l1, model.head_logits(&t1));
+        assert_eq!(t1.len(), 256);
+        assert_eq!(l1.len(), 10);
+    }
+
+    // The head's blob is the trunk: the head adds NO NPU work — the DPU
+    // task sections of the full model are byte-identical to the
+    // trunk-only fixture's (only the output tensor's metadata name
+    // differs).
+    #[test]
+    fn mnist_full_blob_is_the_trunk() {
+        let full = lower_bytes(MNIST_FULL_28).unwrap();
+        let trunk = lower_bytes(MNIST_CONV_TRUNK_FULL_28).unwrap();
+        let elf_f = crate::elf::ElfFile::parse(&emit_blob(&full)).unwrap();
+        let elf_t = crate::elf::ElfFile::parse(&emit_blob(&trunk)).unwrap();
+        for sec in [
+            "task.dpu.invariant.0.0",
+            "task.dpu.variant.0.0",
+            "task.dma.0.0",
+        ] {
+            assert_eq!(
+                elf_f.find(sec).unwrap().data,
+                elf_t.find(sec).unwrap().data,
+                "{sec}"
+            );
+        }
+    }
+
+    // A head whose K does not fit the trunk tail is rejected at lowering
+    // with the named mismatch.
+    #[test]
+    fn head_k_mismatch_rejected() {
+        let ir = crate::onnx::parse_onnx_model(MNIST_FULL_28).unwrap();
+        let mut ir = ir;
+        ir.head.as_mut().unwrap().in_features = 255;
+        let e = lower(&ir).unwrap_err();
+        assert!(e.0.contains("does not fit this trunk"), "{e}");
     }
 }

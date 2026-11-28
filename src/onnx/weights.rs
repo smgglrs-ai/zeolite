@@ -137,6 +137,9 @@ pub fn build_nce_weight_table(
                     let bits = match weights {
                         TensorData::F16(v) => v[oi(o, i, y, x)],
                         TensorData::F32(v) => f32_to_f16_bits(v[oi(o, i, y, x)]),
+                        // A conv weight is never INT64 (the head's shape
+                        // constants never reach the table builder).
+                        TensorData::I64(_) => unreachable!("I64 conv weights"),
                     };
                     data[2 * p..2 * p + 2].copy_from_slice(&bits.to_le_bytes());
                 }

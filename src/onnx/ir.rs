@@ -6,7 +6,7 @@
 
 use crate::onnx::proto::{
     Attribute, Dim, ModelProto, OnnxError, OnnxResult, TensorProto, ValueInfoProto,
-    DATA_TYPE_FLOAT, DATA_TYPE_FLOAT16,
+    DATA_TYPE_FLOAT, DATA_TYPE_FLOAT16, DATA_TYPE_INT64,
 };
 use std::collections::HashMap;
 
@@ -14,6 +14,9 @@ use std::collections::HashMap;
 pub enum ElemType {
     F32,
     F16,
+    /// INT64 initializers only (a Reshape's shape constant) — never a
+    /// graph input/output or a weight.
+    I64,
 }
 
 /// Tensor element data. f16 is stored as raw bits (the NCE weight path is
@@ -22,6 +25,7 @@ pub enum ElemType {
 pub enum TensorData {
     F32(Vec<f32>),
     F16(Vec<u16>),
+    I64(Vec<i64>),
 }
 
 impl TensorData {
@@ -29,6 +33,7 @@ impl TensorData {
         match self {
             TensorData::F32(v) => v.len(),
             TensorData::F16(v) => v.len(),
+            TensorData::I64(v) => v.len(),
         }
     }
 
@@ -41,6 +46,15 @@ impl TensorData {
         match self {
             TensorData::F32(v) => v[idx],
             TensorData::F16(v) => f16_bits_to_f32(v[idx]),
+            TensorData::I64(_) => panic!("elem_f32 on an I64 tensor"),
+        }
+    }
+
+    /// Element as i64 (I64 tensors only — the Reshape shape constants).
+    pub fn elem_i64(&self, idx: usize) -> i64 {
+        match self {
+            TensorData::I64(v) => v[idx],
+            _ => panic!("elem_i64 on a non-I64 tensor"),
         }
     }
 }
@@ -119,6 +133,26 @@ pub struct PoolSpec {
     pub kernel: [i64; 2],
 }
 
+/// The classifier head: `Reshape(flat) -> MatMul(K x N, constant) ->
+/// Add(constant)` at the chain tail — a single K*N-MAC GEMV, applied on
+/// the HOST (the NPU computes the conv trunk; NCE-MatMul is a different
+/// MPE mode class, deliberately deferred — the CPU-head hybrid is the
+/// sanctioned design). The Reshape is a no-op on the flat buffer; the
+/// Add folds into the MatMul bias.
+#[derive(Debug, Clone)]
+pub struct HeadSpec {
+    /// The trunk-tail value feeding the Reshape (the NPU blob's output).
+    pub input: String,
+    /// The graph output (the Add's output).
+    pub output: String,
+    /// Initializer name of the [in_features, out_features] weight matrix.
+    pub weights: String,
+    /// Initializer name of the [out_features] (or [1, out_features]) bias.
+    pub bias: String,
+    pub in_features: i64,
+    pub out_features: i64,
+}
+
 #[derive(Debug, Clone)]
 pub struct ModelIr {
     pub graph_name: String,
@@ -126,6 +160,8 @@ pub struct ModelIr {
     pub outputs: Vec<TensorIr>,
     pub tensors: Vec<Tensor>,
     pub convs: Vec<ConvSpec>,
+    /// The host-side classifier head, when the chain tail runs into one.
+    pub head: Option<HeadSpec>,
 }
 
 impl ModelIr {
@@ -136,6 +172,15 @@ impl ModelIr {
 
 fn err(message: String) -> OnnxError {
     OnnxError { message, offset: 0 }
+}
+
+/// A node's display name (its name, or its op type when anonymous).
+fn display_name(node: &crate::onnx::proto::NodeProto) -> &str {
+    if node.name.is_empty() {
+        &node.op_type
+    } else {
+        &node.name
+    }
 }
 
 /// f16 bits -> f32 (exact widening).
@@ -168,12 +213,42 @@ fn elem_type_of(v: i32, what: &str) -> OnnxResult<ElemType> {
 }
 
 fn tensor_from_proto(t: &TensorProto) -> OnnxResult<Tensor> {
-    let elem = elem_type_of(t.data_type, &format!("TensorProto '{}'", t.name))?;
+    // Initializers accept INT64 too (a Reshape's shape constant); graph
+    // inputs/outputs stay FLOAT/FLOAT16 (tensor_ir_from_value_info).
+    let elem = match t.data_type {
+        DATA_TYPE_FLOAT => ElemType::F32,
+        DATA_TYPE_FLOAT16 => ElemType::F16,
+        DATA_TYPE_INT64 => ElemType::I64,
+        other => {
+            return Err(err(format!(
+                "TensorProto '{}': element type {other} not supported (only FLOAT=1, \
+                 FLOAT16=10, INT64=7 for Reshape shape constants)",
+                t.name
+            )))
+        }
+    };
     let n_elems: i64 = t.dims.iter().product();
     if n_elems < 0 {
         return Err(err(format!("TensorProto '{}': negative dims", t.name)));
     }
     let data = match elem {
+        ElemType::I64 => {
+            // onnx.proto3: INT64 lives in raw_data (8 B/element).
+            if t.raw_data.len() % 8 != 0 || t.raw_data.len() as i64 != n_elems * 8 {
+                return Err(err(format!(
+                    "TensorProto '{}': raw_data holds {} i64 elements, dims say {}",
+                    t.name,
+                    t.raw_data.len() / 8,
+                    n_elems
+                )));
+            }
+            TensorData::I64(
+                t.raw_data
+                    .chunks_exact(8)
+                    .map(|c| i64::from_le_bytes(c.try_into().unwrap()))
+                    .collect(),
+            )
+        }
         ElemType::F16 => {
             // onnx.proto3: FLOAT16 data lives in raw_data (there is no
             // float16 packed field).
@@ -625,12 +700,20 @@ pub fn lower_model(model: &ModelProto) -> OnnxResult<ModelIr> {
     // pass-through); everything else names its op in the rejection.
     let mut conv_specs: Vec<Option<ConvSpec>> = Vec::new();
     let mut pools: Vec<Option<PoolSpec>> = Vec::new();
+    // The head ops (Reshape/MatMul/Add), eagerly validated; the walk
+    // decides placement (the tail sequence Reshape -> MatMul -> Add).
+    let mut reshapes: Vec<Option<Vec<i64>>> = Vec::new();
+    let mut matmuls: Vec<Option<(String, String, [i64; 2])>> = Vec::new();
+    let mut adds: Vec<Option<(usize, String)>> = Vec::new();
     let mut node_ops: Vec<&str> = Vec::new();
     for node in &model.graph.nodes {
         match node.op_type.as_str() {
             "Conv" => {
                 conv_specs.push(Some(lower_conv(node, &tensor_map, &graph_inputs)?));
                 pools.push(None);
+                reshapes.push(None);
+                matmuls.push(None);
+                adds.push(None);
                 node_ops.push("Conv");
             }
             "Identity" => {
@@ -656,6 +739,9 @@ pub fn lower_model(model: &ModelProto) -> OnnxResult<ModelIr> {
                 }
                 conv_specs.push(None);
                 pools.push(None);
+                reshapes.push(None);
+                matmuls.push(None);
+                adds.push(None);
                 node_ops.push("Identity");
             }
             "Relu" => {
@@ -685,6 +771,9 @@ pub fn lower_model(model: &ModelProto) -> OnnxResult<ModelIr> {
                 }
                 conv_specs.push(None);
                 pools.push(None);
+                reshapes.push(None);
+                matmuls.push(None);
+                adds.push(None);
                 node_ops.push("Relu");
             }
             "MaxPool" => {
@@ -695,13 +784,154 @@ pub fn lower_model(model: &ModelProto) -> OnnxResult<ModelIr> {
                 // decides placement.
                 conv_specs.push(None);
                 pools.push(Some(lower_pool(node)?));
+                reshapes.push(None);
+                matmuls.push(None);
+                adds.push(None);
                 node_ops.push("MaxPool");
+            }
+            "Reshape" => {
+                // The head entry: a no-op on the flat buffer, legal only
+                // as the first op of the tail Reshape -> MatMul -> Add
+                // (the walk enforces the placement).
+                let node_name = display_name(node);
+                if node.inputs.len() != 2 || node.outputs.len() != 1 {
+                    return Err(err(format!(
+                        "{node_name}: Reshape takes exactly 2 inputs and 1 output, \
+                          got {} -> {}",
+                        node.inputs.len(),
+                        node.outputs.len()
+                    )));
+                }
+                if !node.attributes.is_empty() {
+                    return Err(err(format!(
+                        "{node_name}: Reshape with attributes is not supported \
+                          (attribute '{}')",
+                        node.attributes[0].name
+                    )));
+                }
+                let shape = tensor_map.get(node.inputs[1].as_str()).ok_or_else(|| {
+                    err(format!(
+                        "{node_name}: Reshape shape initializer '{}' not found",
+                        node.inputs[1]
+                    ))
+                })?;
+                if shape.elem != ElemType::I64 {
+                    return Err(err(format!(
+                        "{node_name}: Reshape shape '{}' must be an INT64 constant, \
+                          got element type {:?}",
+                        shape.name, shape.elem
+                    )));
+                }
+                if (shape.dims.iter().product::<i64>()) != 2 {
+                    return Err(err(format!(
+                        "{node_name}: Reshape shape constant '{}' has dims {:?} — the \
+                          head's flat reshape declares exactly 2 entries",
+                        shape.name, shape.dims
+                    )));
+                }
+                let d0 = shape.data.elem_i64(0);
+                let d1 = shape.data.elem_i64(1);
+                if (d0 != 1 && d0 != -1) || d1 < 1 {
+                    return Err(err(format!(
+                        "{node_name}: Reshape shape [{d0}, {d1}] not supported — the \
+                          head's flat reshape is [1, K] or [-1, K] with K >= 1"
+                    )));
+                }
+                conv_specs.push(None);
+                pools.push(None);
+                reshapes.push(Some(vec![d0, d1]));
+                matmuls.push(None);
+                adds.push(None);
+                node_ops.push("Reshape");
+            }
+            "MatMul" => {
+                // The head GEMV: data [1, K] x constant [K, N]. Only the
+                // B-constant form is the head contract (A-constant is a
+                // different op shape, named in the rejection).
+                let node_name = display_name(node);
+                if node.inputs.len() != 2 || node.outputs.len() != 1 {
+                    return Err(err(format!(
+                        "{node_name}: MatMul takes exactly 2 inputs and 1 output, \
+                          got {} -> {}",
+                        node.inputs.len(),
+                        node.outputs.len()
+                    )));
+                }
+                if !node.attributes.is_empty() {
+                    return Err(err(format!(
+                        "{node_name}: MatMul with attributes is not supported \
+                          (attribute '{}')",
+                        node.attributes[0].name
+                    )));
+                }
+                let w = tensor_map.get(node.inputs[1].as_str()).ok_or_else(|| {
+                    err(format!(
+                        "{node_name}: MatMul weight initializer '{}' not found — the \
+                          head is MatMul(data, constant_weights)",
+                        node.inputs[1]
+                    ))
+                })?;
+                if w.dims.len() != 2 || w.dims[0] < 1 || w.dims[1] < 1 {
+                    return Err(err(format!(
+                        "{node_name}: MatMul weight '{}' must be rank 2 [K, N] with \
+                          positive dims, got dims {:?}",
+                        w.name, w.dims
+                    )));
+                }
+                conv_specs.push(None);
+                pools.push(None);
+                reshapes.push(None);
+                matmuls.push(Some((
+                    node.inputs[0].clone(),
+                    node.inputs[1].clone(),
+                    [w.dims[0], w.dims[1]],
+                )));
+                adds.push(None);
+                node_ops.push("MatMul");
+            }
+            "Add" => {
+                // The head bias: exactly one constant addend (either
+                // side; CNTK emits data-first).
+                let node_name = display_name(node);
+                if node.inputs.len() != 2 || node.outputs.len() != 1 {
+                    return Err(err(format!(
+                        "{node_name}: Add takes exactly 2 inputs and 1 output, got \
+                          {} -> {}",
+                        node.inputs.len(),
+                        node.outputs.len()
+                    )));
+                }
+                if !node.attributes.is_empty() {
+                    return Err(err(format!(
+                        "{node_name}: Add with attributes is not supported (attribute \
+                          '{}')",
+                        node.attributes[0].name
+                    )));
+                }
+                let const_side = if tensor_map.contains_key(node.inputs[1].as_str()) {
+                    1
+                } else if tensor_map.contains_key(node.inputs[0].as_str()) {
+                    0
+                } else {
+                    return Err(err(format!(
+                        "{node_name}: Add needs exactly one constant addend — neither \
+                          '{}' nor '{}' is an initializer",
+                        node.inputs[0], node.inputs[1]
+                    )));
+                };
+                conv_specs.push(None);
+                pools.push(None);
+                reshapes.push(None);
+                matmuls.push(None);
+                adds.push(Some((const_side, node.inputs[const_side].clone())));
+                node_ops.push("Add");
             }
             other => {
                 return Err(err(format!(
                     "node '{}': op '{other}' not supported — this front-end \
-                     covers Conv (chained), Identity pass-throughs and a fused \
-                     Relu after a Conv only",
+                     covers Conv (chained), Identity pass-throughs, a fused \
+                     Relu after a Conv, and the Reshape -> MatMul -> Add \
+                     classifier head at the chain tail",
                     if node.name.is_empty() {
                         &node.op_type
                     } else {
@@ -736,13 +966,16 @@ pub fn lower_model(model: &ModelProto) -> OnnxResult<ModelIr> {
     }
 
     // Chain walk from the graph input to the graph output. The data
-    // edge of node k is its inputs[0] (weights/bias are initializers).
+    // edge of node k is its inputs[0] (weights/bias are initializers) —
+    // except an Add whose CONSTANT is inputs[0] (the data is the other
+    // side; CNTK emits data-first, but either side is legal ONNX).
     let mut consumers: HashMap<&str, Vec<usize>> = HashMap::new();
     for (k, node) in model.graph.nodes.iter().enumerate() {
-        consumers
-            .entry(node.inputs[0].as_str())
-            .or_default()
-            .push(k);
+        let data_input = match adds[k] {
+            Some((const_side, _)) if const_side == 0 => &node.inputs[1],
+            _ => &node.inputs[0],
+        };
+        consumers.entry(data_input.as_str()).or_default().push(k);
     }
     for (value, cs) in &consumers {
         if cs.len() > 1 {
@@ -774,6 +1007,13 @@ pub fn lower_model(model: &ModelProto) -> OnnxResult<ModelIr> {
     // current value — the fold target of a following Relu. Cleared after a
     // fold (a second Relu is not a Conv post-op) and at the graph input.
     let mut conv_src: Option<usize> = None;
+    // The head walk state: the tail sequence Reshape -> MatMul -> Add.
+    // `head_input` is the trunk-tail value feeding the Reshape (the NPU
+    // blob's output — the head itself is host-side).
+    let mut head_input: Option<String> = None;
+    let mut pending_reshape_k: Option<i64> = None;
+    let mut head_matmul: Option<(String, String, i64, i64)> = None; // (input, weights, K, N)
+    let mut head: Option<HeadSpec> = None;
     for _ in 0..=model.graph.nodes.len() {
         let consumer = consumers.get(cur).map(|c| c[0]);
         let Some(k) = consumer else {
@@ -793,6 +1033,26 @@ pub fn lower_model(model: &ModelProto) -> OnnxResult<ModelIr> {
             )));
         }
         visited[k] = true;
+        // The completed head ends the graph — anything after the Add is
+        // off-contract.
+        if head.is_some() {
+            return Err(err(format!(
+                "node '{}' (op '{}') follows the completed classifier head — the head \
+                 ends at its Add (the graph output)",
+                display_name(&model.graph.nodes[k]),
+                node_ops[k]
+            )));
+        }
+        // Once the head starts, only MatMul/Add may follow (the head is
+        // exactly Reshape -> MatMul -> Add at the chain tail).
+        if head_input.is_some() && !matches!(node_ops[k], "MatMul" | "Add") {
+            return Err(err(format!(
+                "node '{}' (op '{}') follows the head's Reshape — the classifier head \
+                 is exactly Reshape -> MatMul -> Add at the chain tail",
+                display_name(&model.graph.nodes[k]),
+                node_ops[k]
+            )));
+        }
         match node_ops[k] {
             "Identity" => cur = &model.graph.nodes[k].outputs[0],
             "MaxPool" => {
@@ -866,6 +1126,73 @@ pub fn lower_model(model: &ModelProto) -> OnnxResult<ModelIr> {
                 convs[ci].output = model.graph.nodes[k].outputs[0].clone();
                 cur = &model.graph.nodes[k].outputs[0];
             }
+            "Reshape" => {
+                // The head entry: the reshape's input is the trunk tail
+                // (a conv's or pool's output value).
+                head_input = Some(cur.to_string());
+                let shape = reshapes[k].take().expect("Reshape node");
+                pending_reshape_k = Some(shape[1]);
+                cur = &model.graph.nodes[k].outputs[0];
+            }
+            "MatMul" => {
+                let Some(hin) = head_input.clone() else {
+                    return Err(err(format!(
+                        "MatMul '{}' consumes '{cur}' outside the classifier head — a \
+                         MatMul is only supported as the head's Reshape -> MatMul -> Add \
+                         at the chain tail (a standalone MatMul graph is not compiled)",
+                        display_name(&model.graph.nodes[k])
+                    )));
+                };
+                if head_matmul.is_some() {
+                    return Err(err(format!(
+                        "MatMul '{}' follows the head's MatMul — the classifier head is \
+                         exactly Reshape -> MatMul -> Add",
+                        display_name(&model.graph.nodes[k])
+                    )));
+                }
+                let (_, wname, [wk, wn]) = matmuls[k].take().expect("MatMul node");
+                if let Some(rk) = pending_reshape_k {
+                    if rk != wk {
+                        return Err(err(format!(
+                            "MatMul '{}' weight is [{wk}, {wn}] but the Reshape \
+                             declares K = {rk} — the head shapes disagree",
+                            display_name(&model.graph.nodes[k])
+                        )));
+                    }
+                }
+                head_matmul = Some((hin, wname, wk, wn));
+                cur = &model.graph.nodes[k].outputs[0];
+            }
+            "Add" => {
+                let Some((hin, wname, wk, wn)) = head_matmul.take() else {
+                    return Err(err(format!(
+                        "Add '{}' has no preceding head MatMul — the classifier head \
+                         is Reshape -> MatMul -> Add",
+                        display_name(&model.graph.nodes[k])
+                    )));
+                };
+                let (_, bname) = adds[k].take().expect("Add node");
+                let b = tensor_map.get(bname.as_str()).expect("Add constant");
+                let bn: i64 = b.dims.iter().product();
+                if bn != wn || b.dims.len() > 2 {
+                    return Err(err(format!(
+                        "Add '{}' bias '{}' has dims {:?} — the head bias must be \
+                         [{wn}] (or [1, {wn}])",
+                        display_name(&model.graph.nodes[k]),
+                        bname,
+                        b.dims
+                    )));
+                }
+                head = Some(HeadSpec {
+                    input: hin,
+                    output: model.graph.nodes[k].outputs[0].clone(),
+                    weights: wname,
+                    bias: bname,
+                    in_features: wk,
+                    out_features: wn,
+                });
+                cur = &model.graph.nodes[k].outputs[0];
+            }
             _ => {
                 let spec = conv_specs[k].take().expect("Conv node");
                 cur = &model.graph.nodes[k].outputs[0];
@@ -890,6 +1217,16 @@ pub fn lower_model(model: &ModelProto) -> OnnxResult<ModelIr> {
             )));
         }
     }
+    // The head, once started, must be complete (a dangling Reshape or
+    // MatMul would otherwise fall through the walk silently).
+    if head_input.is_some() && head.is_none() {
+        return Err(err(format!(
+            "the classifier head starting at '{}' is incomplete — it must run \
+             Reshape -> MatMul -> Add to the graph output '{}'",
+            head_input.unwrap(),
+            outputs[0].name
+        )));
+    }
     // Channel continuity through the chain (shape inference proper
     // happens at lowering; this is the structural contract).
     for w in convs.windows(2) {
@@ -913,6 +1250,7 @@ pub fn lower_model(model: &ModelProto) -> OnnxResult<ModelIr> {
         outputs,
         tensors,
         convs,
+        head,
     })
 }
 
@@ -994,7 +1332,7 @@ mod tests {
         let model = crate::onnx::proto::parse_model(MATMUL).unwrap();
         let err = lower_model(&model).unwrap_err();
         assert!(err.message.contains("MatMul"), "{err}");
-        assert!(err.message.contains("not supported"), "{err}");
+        assert!(err.message.contains("outside the classifier head"), "{err}");
     }
 
     #[test]
@@ -1413,6 +1751,325 @@ mod tests {
         let e = lower_model(&m).unwrap_err();
         assert!(e.message.contains("has 2 inputs"), "{e}");
         assert!(e.message.contains("single-input"), "{e}");
+    }
+
+    mod head_tests {
+        use super::*;
+        use crate::onnx::proto::{Attribute, AttributeProto, DATA_TYPE_INT64};
+
+        /// THE FULL MNIST MODEL fixture (stage11-head): the complete
+        /// conv trunk + the classifier head, real trained weights.
+        const MNIST_FULL: &[u8] = include_bytes!("testdata/mnist_full_28x28.onnx");
+
+        fn int64_tensor(name: &str, dims: Vec<i64>, vals: Vec<i64>) -> TensorProto {
+            TensorProto {
+                name: name.into(),
+                dims,
+                data_type: DATA_TYPE_INT64,
+                raw_data: vals.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                float_data: Vec::new(),
+            }
+        }
+
+        fn f32_tensor(name: &str, dims: Vec<i64>, vals: Vec<f32>) -> TensorProto {
+            TensorProto {
+                name: name.into(),
+                dims,
+                data_type: crate::onnx::proto::DATA_TYPE_FLOAT,
+                raw_data: vals.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                float_data: Vec::new(),
+            }
+        }
+
+        fn reshape_node(
+            name: &str,
+            data: &str,
+            shape: &str,
+            out: &str,
+        ) -> crate::onnx::proto::NodeProto {
+            crate::onnx::proto::NodeProto {
+                name: name.into(),
+                op_type: "Reshape".into(),
+                inputs: vec![data.into(), shape.into()],
+                outputs: vec![out.into()],
+                attributes: Vec::new(),
+            }
+        }
+
+        fn matmul_node(
+            name: &str,
+            data: &str,
+            w: &str,
+            out: &str,
+        ) -> crate::onnx::proto::NodeProto {
+            crate::onnx::proto::NodeProto {
+                name: name.into(),
+                op_type: "MatMul".into(),
+                inputs: vec![data.into(), w.into()],
+                outputs: vec![out.into()],
+                attributes: Vec::new(),
+            }
+        }
+
+        fn add_node(name: &str, data: &str, b: &str, out: &str) -> crate::onnx::proto::NodeProto {
+            crate::onnx::proto::NodeProto {
+                name: name.into(),
+                op_type: "Add".into(),
+                inputs: vec![data.into(), b.into()],
+                outputs: vec![out.into()],
+                attributes: Vec::new(),
+            }
+        }
+
+        /// conv (4->4, 2x2, 8x8 -> 7x7) -> Reshape [1,196] -> MatMul
+        /// [196, 10] -> Add [10] -> output.
+        fn head_model(
+            extra: Option<crate::onnx::proto::NodeProto>,
+            shape: Vec<i64>,
+            w_dims: Vec<i64>,
+            bias_dims: Vec<i64>,
+        ) -> ModelProto {
+            let k = w_dims[0];
+            let n = w_dims[1];
+            let mut nodes = vec![
+                conv_node("c0", "input", "mid", "w0", 4, 4),
+                reshape_node("r0", "mid", "head.shape", "flat"),
+                matmul_node("mm0", "flat", "head.w", "mm"),
+                add_node("ad0", "mm", "head.b", "output"),
+            ];
+            if let Some(x) = extra {
+                nodes.push(x);
+            }
+            chain_model(
+                nodes,
+                vec![1, 4, 8, 8],
+                vec![1, n],
+                vec![
+                    weight_tensor("w0", 4, 4, 2, 2),
+                    int64_tensor("head.shape", vec![2], shape),
+                    f32_tensor("head.w", w_dims, vec![0.0; (k * n) as usize]),
+                    f32_tensor(
+                        "head.b",
+                        bias_dims.clone(),
+                        vec![0.0; bias_dims[0] as usize],
+                    ),
+                ],
+            )
+        }
+
+        // THE fixture: the full MNIST graph lowers with the head
+        // attached — trunk 2 convs + 2 pools, head 256->10, the real
+        // initializer names.
+        #[test]
+        fn mnist_full_head_ir() {
+            let ir = parse(MNIST_FULL);
+            assert_eq!(ir.convs.len(), 2);
+            assert!(ir.convs[0].pool.is_some());
+            assert!(ir.convs[1].pool.is_some());
+            let h = ir.head.as_ref().expect("head");
+            assert_eq!(h.input, "pool2_out");
+            assert_eq!(h.output, "output");
+            assert_eq!(h.weights, "head.weight");
+            assert_eq!(h.bias, "head.bias");
+            assert_eq!((h.in_features, h.out_features), (256, 10));
+            // The head weights are REAL (nonzero) — 2560 f32 elements.
+            let w = ir.tensor("head.weight").unwrap();
+            assert_eq!(w.dims, vec![256, 10]);
+            assert_eq!(w.data.len(), 2560);
+            assert!(w.data.elem_f32(0) != 0.0 || w.data.elem_f32(1) != 0.0);
+            let b = ir.tensor("head.bias").unwrap();
+            assert_eq!(b.dims, vec![10]);
+            assert_eq!(b.data.len(), 10);
+        }
+
+        // A well-formed synthetic head lowers to a HeadSpec.
+        #[test]
+        fn head_accepted() {
+            let m = head_model(None, vec![1, 196], vec![196, 10], vec![10]);
+            let ir = lower_model(&m).unwrap();
+            assert_eq!(ir.convs.len(), 1);
+            let h = ir.head.as_ref().expect("head");
+            assert_eq!(h.input, "mid");
+            assert_eq!((h.in_features, h.out_features), (196, 10));
+        }
+
+        // The Reshape's -1 dim is accepted (K from the MatMul weight).
+        #[test]
+        fn head_reshape_minus_one() {
+            let m = head_model(None, vec![-1, 196], vec![196, 10], vec![10]);
+            assert!(lower_model(&m).unwrap().head.is_some());
+        }
+
+        // The Reshape's K must agree with the MatMul weight's K.
+        #[test]
+        fn head_shape_disagrees_rejected() {
+            let m = head_model(None, vec![1, 64], vec![196, 10], vec![10]);
+            let e = lower_model(&m).unwrap_err();
+            assert!(e.message.contains("head shapes disagree"), "{e}");
+        }
+
+        // Anything but MatMul/Add after the head's Reshape is rejected
+        // (a conv inserted between the Reshape and the MatMul).
+        #[test]
+        fn conv_after_reshape_rejected() {
+            let nodes = vec![
+                conv_node("c0", "input", "mid", "w0", 4, 4),
+                reshape_node("r0", "mid", "head.shape", "flat"),
+                conv_node("c1", "flat", "mm_in", "w0", 4, 4),
+                matmul_node("mm0", "mm_in", "head.w", "mm"),
+                add_node("ad0", "mm", "head.b", "output"),
+            ];
+            let m = chain_model(
+                nodes,
+                vec![1, 4, 8, 8],
+                vec![1, 10],
+                vec![
+                    weight_tensor("w0", 4, 4, 2, 2),
+                    int64_tensor("head.shape", vec![2], vec![1, 196]),
+                    f32_tensor("head.w", vec![196, 10], vec![0.0; 1960]),
+                    f32_tensor("head.b", vec![10], vec![0.0; 10]),
+                ],
+            );
+            let e = lower_model(&m).unwrap_err();
+            assert!(e.message.contains("follows the head's Reshape"), "{e}");
+        }
+
+        // A head that does not complete (Reshape -> MatMul but no Add
+        // to the graph output) is rejected.
+        #[test]
+        fn incomplete_head_rejected() {
+            let nodes = vec![
+                conv_node("c0", "input", "mid", "w0", 4, 4),
+                reshape_node("r0", "mid", "head.shape", "flat"),
+                matmul_node("mm0", "flat", "head.w", "output"),
+            ];
+            let m = chain_model(
+                nodes,
+                vec![1, 4, 8, 8],
+                vec![1, 10],
+                vec![
+                    weight_tensor("w0", 4, 4, 2, 2),
+                    int64_tensor("head.shape", vec![2], vec![1, 196]),
+                    f32_tensor("head.w", vec![196, 10], vec![0.0; 1960]),
+                ],
+            );
+            let e = lower_model(&m).unwrap_err();
+            assert!(e.message.contains("incomplete"), "{e}");
+        }
+
+        // An Add without the preceding head MatMul is rejected.
+        #[test]
+        fn add_without_matmul_rejected() {
+            let nodes = vec![
+                conv_node("c0", "input", "mid", "w0", 4, 4),
+                reshape_node("r0", "mid", "head.shape", "flat"),
+                add_node("ad0", "flat", "head.b", "output"),
+            ];
+            let m = chain_model(
+                nodes,
+                vec![1, 4, 8, 8],
+                vec![1, 10],
+                vec![
+                    weight_tensor("w0", 4, 4, 2, 2),
+                    int64_tensor("head.shape", vec![2], vec![1, 196]),
+                    f32_tensor("head.b", vec![10], vec![0.0; 10]),
+                ],
+            );
+            let e = lower_model(&m).unwrap_err();
+            assert!(e.message.contains("no preceding head MatMul"), "{e}");
+        }
+
+        // The head bias must have exactly N elements.
+        #[test]
+        fn head_bias_size_rejected() {
+            let m = head_model(None, vec![1, 196], vec![196, 10], vec![3]);
+            let e = lower_model(&m).unwrap_err();
+            assert!(e.message.contains("head bias must be"), "{e}");
+        }
+
+        // A Reshape shape constant of the wrong element type is
+        // rejected at the tensor parse.
+        #[test]
+        fn head_shape_not_int64_rejected() {
+            let m = head_model(None, vec![1, 196], vec![196, 10], vec![10]);
+            // Swap the shape constant for an f32 one.
+            let mut model = m;
+            for t in model.graph.initializers.iter_mut() {
+                if t.name == "head.shape" {
+                    t.data_type = crate::onnx::proto::DATA_TYPE_FLOAT;
+                    t.raw_data = vec![0u8; 8];
+                }
+            }
+            let e = lower_model(&model).unwrap_err();
+            assert!(e.message.contains("must be an INT64 constant"), "{e}");
+        }
+
+        // An Add with the constant on the LEFT is still the head (the
+        // data edge is the other side).
+        #[test]
+        fn head_add_const_first() {
+            let nodes = vec![
+                conv_node("c0", "input", "mid", "w0", 4, 4),
+                reshape_node("r0", "mid", "head.shape", "flat"),
+                matmul_node("mm0", "flat", "head.w", "mm"),
+                add_node("ad0", "mm", "head.b", "output"),
+            ];
+            let mut m = chain_model(
+                nodes,
+                vec![1, 4, 8, 8],
+                vec![1, 10],
+                vec![
+                    weight_tensor("w0", 4, 4, 2, 2),
+                    int64_tensor("head.shape", vec![2], vec![1, 196]),
+                    f32_tensor("head.w", vec![196, 10], vec![0.0; 1960]),
+                    f32_tensor("head.b", vec![10], vec![0.0; 10]),
+                ],
+            );
+            // Flip the Add's inputs: constant first.
+            for n in m.graph.nodes.iter_mut() {
+                if n.op_type == "Add" {
+                    n.inputs.reverse();
+                }
+            }
+            let ir = lower_model(&m).unwrap();
+            assert_eq!(ir.head.as_ref().unwrap().bias, "head.b");
+        }
+
+        // A second MatMul after the completed head is rejected.
+        #[test]
+        fn head_double_matmul_rejected() {
+            let extra = matmul_node("mm1", "output", "head.w", "dead");
+            let m = head_model(Some(extra), vec![1, 196], vec![196, 10], vec![10]);
+            let e = lower_model(&m).unwrap_err();
+            assert!(e.message.contains("completed classifier head"), "{e}");
+        }
+
+        // The unused Attribute import mirror (keeps the helper honest).
+        #[test]
+        fn head_attributes_rejected() {
+            let mut n = reshape_node("r0", "mid", "head.shape", "flat");
+            n.attributes.push(AttributeProto {
+                name: "x".into(),
+                value: Attribute::Int(1),
+            });
+            let nodes = vec![
+                conv_node("c0", "input", "mid", "w0", 4, 4),
+                n,
+                matmul_node("mm0", "flat", "head.w", "output"),
+            ];
+            let m = chain_model(
+                nodes,
+                vec![1, 4, 8, 8],
+                vec![1, 10],
+                vec![
+                    weight_tensor("w0", 4, 4, 2, 2),
+                    int64_tensor("head.shape", vec![2], vec![1, 196]),
+                    f32_tensor("head.w", vec![196, 10], vec![0.0; 1960]),
+                ],
+            );
+            let e = lower_model(&m).unwrap_err();
+            assert!(e.message.contains("Reshape with attributes"), "{e}");
+        }
     }
 
     mod maxpool_tests {

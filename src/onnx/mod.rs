@@ -58,7 +58,7 @@ mod tests {
     fn unsupported_op_rejected() {
         let err = super::parse_onnx_model(MATMUL).unwrap_err();
         assert!(err.message.contains("MatMul"), "{err}");
-        assert!(err.message.contains("Identity pass-throughs"), "{err}");
+        assert!(err.message.contains("outside the classifier head"), "{err}");
     }
 
     #[test]

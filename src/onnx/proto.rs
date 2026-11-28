@@ -16,6 +16,7 @@ use std::fmt;
 /// onnx.proto3: TensorProto.DataType — the only element types this
 /// front-end consumes (the NCE weight/activation path).
 pub const DATA_TYPE_FLOAT: i32 = 1;
+pub const DATA_TYPE_INT64: i32 = 7;
 pub const DATA_TYPE_FLOAT16: i32 = 10;
 
 #[derive(Debug, Clone)]
