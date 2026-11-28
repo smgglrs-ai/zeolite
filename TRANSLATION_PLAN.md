@@ -855,3 +855,70 @@ the ladder: rung 1b (weight streaming + barrier reuse — the full
 [1536,8960] pair), rung 2 (the SHAVE params emitter — swish first; the
 matmul chain's [1,1,Z] z-line CMX layout and the eltwise-add primitive
 are its integration points, see the derivation doc's rung-2 section).
+
+## Stage 13-shave2 — the SHAVE act-kernel params emitter (LLM ladder rung 2)
+
+**LANDED (2026-11-28).** The elementwise layer: parameterized
+invocation of the PREBUILT act kernels (Swish, RMSNorm) between the
+rung-1 z=K MatMuls, hardware-verified bit-exactly. Full decode + the
+kernel models: **docs/shave-act-decode.md** (this entry is the summary).
+
+**(a) The params ABI** — oracle-decoded (the vcl compiler-as-oracle,
+blobs zshv_sc_{swish,rms,multi}.blob; fixtures
+`src/shave_{swish,rms}_oracle_params.bin`) and reproduced BYTE-EXACTLY
+by `src/workload_shave_act.rs::build_act_params`: the kernel argument
+blob is the CURRENT 40-B sw_params::MemRefData (dataAddr raw-CMX,
+dimsAddr/stridesAddr patched by R_VPU_32 self-relative relocs, PER-
+KERNEL dimsOrder — swish 0x2431, rms 0x4321), laid out per invocation
+as [memrefs: inputs then outputs][scalar attrs: f32 beta / f32 eps +
+i64 epsMode][ALL input dims][ALL input strides][output dims][output
+strides], dims [Z,1,1,1] + strides-in-bits [16,Z*16 x3] — the rung-1
+[1,1,Z] z-line row verbatim — 64-B-aligned chunks + a 128-B zero tail.
+Swish: input+output memrefs + f32 beta. RMSNorm: input+gamma+output +
+f32 eps + i64 epsMode=3.
+
+**(b) The multi-kernel layout** — ONE shave.text, each DISTINCT kernel
+at a 4-KiB window (per-range text_window_base relocs with the
+window-offset addend); the invocation list is a LINKED LIST on one SHV
+work item (invo[i].next_aki_wl_addr = the successor's raw CMX address,
+0 terminates — the oracle's own chain; without it a 2-invocation blob
+DEADLOCKS, status 256). The prebuilt .text payloads are committed as
+fixtures (act_{swish,rms}_text.bin, FNV-pinned, byte-identical to the
+oracle's sections — unlike the golden convert, the current prebuilds
+match the current compiler).
+
+**(c) The kernel models, hardware-pinned by direct probes** (exact f16
+inputs via a leading act layer, ZEOLITE_FFN_INPUT=file:): swish =
+f16(x * FTZ_f16(sigmoid_f32(x))) — the f16-rounded FTZ sigmoid is the
+step a plain f32 model misses (hw gives -0.0 at x <= -10); rms =
+f16(x * gamma * f16(1/sqrt(acc))) — the f16-rounded RECIPROCAL is the
+step (85/1536 1-ulp misses without it). Both BIT-EXACT on integer
+rows; the swish expf (non-integer inputs, 187/208) and the rms sum
+order (non-integer rows) stay 1-ulp classes — kernel sources are not
+public, recorded as the rung-3 follow-up. The chain therefore feeds
+act kernels INTEGER rows (the {-1,0,1} pre-act weight class, |row| <=
+2048 asserted); post-act GEMMs keep the one-hot dyadic class.
+
+**(d) Gates** (zeolite exec-shave-act, /dev/accel/accel0): (a)
+MatMul(1536->208) -> Swish -> MatMul(208->64) 64/64 BIT-EXACT; (b)
+RMSNorm [1,1,1536] + per-channel gamma + eps 1536/1536 BIT-EXACT;
+(c) THE RUNG GATE — the FFN block at the LARGEST CMX-resident N=416
+(432 rejects on the 1440-KiB workspace; weights are the limiter)
+64/64 BIT-EXACT; multi-invocation (swish,swish) BIT-EXACT; the
+multi-KERNEL blob (swish->rms, both kernels in their 4-KiB windows)
+executes both kernels chained (1-ulp on the unpinned non-integer
+domains). Two exec-path hard requirements found on hardware: the
+act-shave path NEEDS the profiling BO (GraphProfilingQuery, the
+exec-shave pattern — without it the .rlt.mappedInference.profiling
+JIT reloc fails "Invalid symbol index for ioBuffers"), and the tick
+DMA scratch needs a reserved constant-section tail for pure-act
+chains.
+
+No-regression: exec/run-blob/exec-dpu/exec-dpu-gen/exec-dpu-zgroup/
+exec-shave/copy/copy2/copy3 PASS; 14/17 compile fixtures rc-pass
+(corrupt/matmul/single_conv expected-fail negatives); blob sha256
+unchanged (795525b2...); 336 tests green; fmt clean.
+
+Rung 3: RoPE + Softmax (the same oracle+probe method), the expf/
+sum-order pins (MoviTools disassembly), rung-1b weight streaming for
+the real 8960-wide FFNs — see docs/shave-act-decode.md §6.
