@@ -168,8 +168,11 @@ impl ActKernel {
         match self {
             ActKernel::Swish => 0,
             ActKernel::RmsNorm => ACT_TEXT_WINDOW_ALIGN,
+            // NOTE: the windows are SIZE-AWARE — rope_ilv's 4400-B text
+            // overflows a 4-KiB slot, so softmax starts at the next
+            // 4-KiB boundary past its end (16384, not 12288).
             ActKernel::RopeIlv => 2 * ACT_TEXT_WINDOW_ALIGN,
-            ActKernel::SoftmaxMasked => 3 * ACT_TEXT_WINDOW_ALIGN,
+            ActKernel::SoftmaxMasked => 4 * ACT_TEXT_WINDOW_ALIGN,
         }
     }
     /// The dimsOrder every memref of this kernel's params carries (the
@@ -752,12 +755,22 @@ pub fn softmax_mask_reference(row: &[u16], model: u32) -> Vec<u16> {
     // in f64 and rounded to f16 (all kernel intermediates are f16; the
     // f64 exp is the accurate value the kernel's expf tracks — the
     // host's f32 expf diverges at f16-rounding boundaries)
+    let ftz16 = |h: u16| -> u16 {
+        if h & 0x7c00 == 0 {
+            h & 0x8000
+        } else {
+            h
+        }
+    };
     let exps: Vec<u16> = live
         .iter()
         .map(|&j| {
             let arg = f16(to_f16(vals[j] - m));
             let e32 = (arg as f64).exp() as f32;
-            to_f16(e32)
+            // FTZ: subnormal exps flush to zero (the kernel's f16
+            // convert drops the subnormal tail — hardware-probed on the
+            // integer-arg attention steps)
+            ftz16(to_f16(e32))
         })
         .collect();
     let sum: f32 = match model {

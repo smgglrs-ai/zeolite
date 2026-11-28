@@ -555,6 +555,30 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        "exec-attn" => {
+            // THE RUNG-4 GATE: the full attention block (Q/K/V proj ->
+            // RoPE -> QK^T over the KV window -> mask+softmax -> PV ->
+            // O proj) as a static-shape blob driven through the decode
+            // loop, every intermediate and output bit-exact.
+            // ZEOLITE_ATTN_STEPS = the loop length (default 8 = the
+            // window).
+            let steps: usize = std::env::var("ZEOLITE_ATTN_STEPS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(8);
+            let spec = zeolite::workload_attn::AttnSpec::census();
+            let ctx = open_vpu_context("exec-attn");
+            let ok = run_attn_blob(&ctx, &spec, steps);
+            println!(
+                "exec-attn (window {}, {} steps): {}",
+                spec.max_seq,
+                steps,
+                ok_str(ok)
+            );
+            if !ok {
+                std::process::exit(1);
+            }
+        }
         "exec-rope" => {
             // The RoPE gate (rung 4): the prebuilt rope_ilv SHAVE kernel
             // (interleaved rotary embedding), standalone, bit-exact vs
@@ -2129,6 +2153,317 @@ fn run_rope_blob(
 /// BIT-EXACTLY against softmax_mask_reference. Two datasets: the gate
 /// (integer scores x dyadic sentinel) and a finite-random probe;
 /// ZEOLITE_SM_INPUT=file:<prefix> dumps one row's raw output.
+/// THE RUNG-4 GATE: the full attention step + the multi-step decode
+/// loop, every intermediate and output bit-exact. Steps 0..8 (window
+/// 8); at t=3 the full intermediate set is dumped (the mission's "one
+/// full attention step at window 8, t=3").
+fn run_attn_blob(
+    ctx: &Arc<zeolite::vpu::device_context::VpuDeviceContext>,
+    spec: &zeolite::workload_attn::AttnSpec,
+    steps: usize,
+) -> bool {
+    use std::os::raw::c_void;
+
+    use zeolite::vpu::command::inference_execute::VpuInferenceExecute;
+    use zeolite::vpu::command::job::VpuJob;
+    use zeolite::vpu::command_queue::{self, Priority};
+    use zeolite::workload_attn::{
+        attn_cos_row, attn_host_k_row, attn_mask_row, attn_reference_step, attn_sin_row,
+        attn_weight, build_attn_blob, ATTN_INPUT_COS, ATTN_INPUT_KV, ATTN_INPUT_MASK,
+        ATTN_INPUT_SIN, ATTN_INPUT_TOKEN, ATTN_OUTPUT_ATTN, ATTN_OUTPUT_DBG_K,
+        ATTN_OUTPUT_DBG_PROBS, ATTN_OUTPUT_DBG_Q, ATTN_OUTPUT_DBG_SCORES, ATTN_OUTPUT_NEW_KV,
+    };
+
+    let h = spec.hidden();
+    let heads = spec.heads;
+    let hd = spec.head_dim;
+    let s = spec.max_seq;
+    let token_bytes = h * 2;
+    let kv_bytes = spec.kv_elems() * 2;
+    let cos_bytes = h * 2;
+    let sin_bytes = h * 2;
+    let mask_bytes = heads * 2 * s * 2;
+    let new_kv_bytes = spec.new_kv_elems() * 2;
+    let attn_bytes = h * 2;
+    let dbg_scores_bytes = heads * 2 * s * 2;
+    let blob = build_attn_blob(spec);
+
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut alloc = |bytes: usize| -> *mut c_void {
+            let p = ctx.create_mem_alloc(
+                bytes,
+                zeolite::vpu::buffer_object::BoType::CACHED_DMA,
+                zeolite::vpu::buffer_object::Location::Internal,
+            );
+            assert!(!p.is_null(), "user buffer alloc failed ({bytes} B)");
+            p
+        };
+        let token_ptr = alloc(token_bytes);
+        let kv_ptr = alloc(kv_bytes);
+        let cos_ptr = alloc(cos_bytes);
+        let sin_ptr = alloc(sin_bytes);
+        let mask_ptr = alloc(mask_bytes);
+        let new_kv_ptr = alloc(new_kv_bytes);
+        let attn_ptr = alloc(attn_bytes);
+        let dq_ptr = alloc(attn_bytes);
+        let dk_ptr = alloc(attn_bytes);
+        let ds_ptr = alloc(dbg_scores_bytes);
+        let dp_ptr = alloc(dbg_scores_bytes);
+
+        let mut graph = zeolite::elf_parser::Graph::new(
+            ctx.clone(),
+            zeolite::elf_parser::GraphDesc {
+                format: zeolite::elf_parser::ZeGraphFormat::Native,
+                flags: 0,
+                input: blob.to_vec(),
+            },
+        );
+        let factory: zeolite::elf_parser::HostParsedInferenceFactory =
+            zeolite::vpux_hpi::hpi_factory;
+        let mut log = String::new();
+        graph
+            .initialize(&mut log, &factory)
+            .expect("graph initialize failed");
+
+        let arg_name = |p: &zeolite::elf_parser::GraphArgumentProperties| -> String {
+            p.name
+                .iter()
+                .take_while(|&&c| c != 0)
+                .map(|&c| c as char)
+                .collect()
+        };
+        let props: Vec<zeolite::elf_parser::GraphArgumentProperties> =
+            graph.argument_properties().to_vec();
+        for (i, prop) in props.iter().enumerate() {
+            let ptr = match (prop.type_, arg_name(prop).as_str()) {
+                (zeolite::elf_parser::ZeGraphArgumentType::Input, ATTN_INPUT_TOKEN) => token_ptr,
+                (zeolite::elf_parser::ZeGraphArgumentType::Input, ATTN_INPUT_KV) => kv_ptr,
+                (zeolite::elf_parser::ZeGraphArgumentType::Input, ATTN_INPUT_COS) => cos_ptr,
+                (zeolite::elf_parser::ZeGraphArgumentType::Input, ATTN_INPUT_SIN) => sin_ptr,
+                (zeolite::elf_parser::ZeGraphArgumentType::Input, ATTN_INPUT_MASK) => mask_ptr,
+                (zeolite::elf_parser::ZeGraphArgumentType::Output, ATTN_OUTPUT_NEW_KV) => {
+                    new_kv_ptr
+                }
+                (zeolite::elf_parser::ZeGraphArgumentType::Output, ATTN_OUTPUT_ATTN) => attn_ptr,
+                (zeolite::elf_parser::ZeGraphArgumentType::Output, ATTN_OUTPUT_DBG_Q) => dq_ptr,
+                (zeolite::elf_parser::ZeGraphArgumentType::Output, ATTN_OUTPUT_DBG_K) => dk_ptr,
+                (zeolite::elf_parser::ZeGraphArgumentType::Output, ATTN_OUTPUT_DBG_SCORES) => {
+                    ds_ptr
+                }
+                (zeolite::elf_parser::ZeGraphArgumentType::Output, ATTN_OUTPUT_DBG_PROBS) => dp_ptr,
+                (t, nm) => panic!("unexpected graph argument '{nm}' ({t:?})"),
+            };
+            graph.set_argument_property(i as u32, ptr as usize);
+        }
+        graph.parser_initialize().expect("parser initialize failed");
+
+        let prof_bo = ctx
+            .create_untracked_buffer_object(
+                zeolite::vpu::command::get_fw_data_cache_align(
+                    zeolite::workload_shave::SHAVE_PROFILING_BYTES,
+                ),
+                zeolite::vpu::buffer_object::BoType::CACHED_DMA,
+            )
+            .expect("profiling BO");
+        let query = zeolite::vpu::command::inference_execute::GraphProfilingQuery {
+            bo: Some(prof_bo.clone()),
+            query_ptr: prof_bo.get_base_pointer() as usize,
+            size: zeolite::workload_shave::SHAVE_PROFILING_BYTES as u64,
+        };
+        let mut queue = command_queue::create(
+            ctx.as_ref(),
+            Priority::Normal,
+            command_queue::mode_flags::DEFAULT,
+        )
+        .expect("VPUDeviceQueue::create failed");
+        let preemption_buffer = if ctx.is_preemption_buffer_supported() {
+            ctx.preemption_cache_acquire()
+        } else {
+            None
+        };
+
+        // the host-owned KV window: K [head][seq][dim] | V^T [head][dim][seq]
+        let mut kv_hist = vec![0u16; spec.kv_elems()];
+        let to_f16 = zeolite::workload_dpu::f32_to_f16_bits_generic_pub;
+        let f16v = zeolite::workload_dpu::f16_bits_to_f32_pub;
+        let mut all_ok = true;
+        let t_all = std::time::Instant::now();
+        for step in 0..steps {
+            // the token embedding: integer x in [-4,4) — the contract
+            let seed = std::env::var("ZEOLITE_ATTN_SEED")
+                .ok()
+                .and_then(|v| u32::from_str_radix(v.trim_start_matches("0x"), 16).ok())
+                .unwrap_or(0x1234_5678);
+            let mut state = seed ^ ((step as u32).wrapping_mul(0x9E37_79B9));
+            let x: Vec<u16> = (0..h)
+                .map(|_| {
+                    state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    let v = ((state >> 8) % 3) as i32 as f32 - 1.0;
+                    to_f16(v)
+                })
+                .collect();
+            let cos_row = attn_cos_row(spec, step);
+            let sin_row = attn_sin_row(spec, step);
+            let mask_row = attn_mask_row(spec, step);
+
+            // the current K/V rows (the documented divergence): the
+            // host pre-computes them so the window carries [0..=t]
+            let k_row = attn_host_k_row(spec, &x, step);
+            let v_row: Vec<u16> = (0..h)
+                .map(|n| {
+                    let mut acc = 0.0f32;
+                    for k in 0..h {
+                        acc += attn_weight(2, n, k) * f16v(x[k]);
+                    }
+                    to_f16(acc)
+                })
+                .collect();
+            // append into the window: K row-major, V^T scatter
+            for head in 0..heads {
+                for d in 0..hd {
+                    kv_hist[head * s * hd + step * hd + d] = k_row[head * hd + d];
+                    kv_hist[heads * s * hd + head * s * hd + d * s + step] = v_row[head * hd + d];
+                }
+            }
+
+            let (exp_kv, exp_attn, exp_q, exp_k, exp_scores, exp_probs) =
+                attn_reference_step(spec, &x, &kv_hist, &cos_row, &sin_row, &mask_row);
+
+            unsafe {
+                let write = |ptr: *mut c_void, vals: &[u16]| {
+                    let v = std::slice::from_raw_parts_mut(ptr as *mut u8, vals.len() * 2);
+                    for (k, val) in vals.iter().enumerate() {
+                        v[2 * k..2 * k + 2].copy_from_slice(&val.to_le_bytes());
+                    }
+                };
+                write(token_ptr, &x);
+                write(kv_ptr, &kv_hist);
+                write(cos_ptr, &cos_row);
+                write(sin_ptr, &sin_row);
+                write(mask_ptr, &mask_row);
+                std::ptr::write_bytes(new_kv_ptr as *mut u8, 0, new_kv_bytes);
+                std::ptr::write_bytes(attn_ptr as *mut u8, 0, attn_bytes);
+                std::ptr::write_bytes(dq_ptr as *mut u8, 0, attn_bytes);
+                std::ptr::write_bytes(dk_ptr as *mut u8, 0, attn_bytes);
+                std::ptr::write_bytes(ds_ptr as *mut u8, 0, dbg_scores_bytes);
+                std::ptr::write_bytes(dp_ptr as *mut u8, 0, dbg_scores_bytes);
+            }
+
+            let cmd: Arc<VpuInferenceExecute> = graph
+                .allocate_graph_execute_command(Some(&query))
+                .expect("createInferenceExecuteCommand failed");
+            let mut job = VpuJob::new(ctx.clone());
+            assert!(job.append_command(cmd));
+            assert!(job.close_commands());
+            assert!(job.update_on_submit());
+            if let Some(preempt) = &preemption_buffer {
+                job.add_preemption_buffer(preempt);
+            }
+            let t0 = std::time::Instant::now();
+            if !queue.submit(&mut job) {
+                eprintln!("exec-attn: queue submit failed at step {step}");
+                return false;
+            }
+            let deadline = monotonic_ns() + (TIMEOUT_MS as i64) * 1_000_000;
+            assert!(
+                job.wait_for_completion(deadline),
+                "waitForCompletion failed at step {step}"
+            );
+            let dt = t0.elapsed();
+            if !job.is_success() {
+                println!(
+                    "exec-attn: job FAILED at step {step}, status {}",
+                    job.get_status()
+                );
+                return false;
+            }
+
+            let read = |ptr: *mut c_void, bytes: usize| -> Vec<u16> {
+                unsafe {
+                    let v = std::slice::from_raw_parts(ptr as *const u8, bytes);
+                    (0..bytes / 2)
+                        .map(|k| u16::from_le_bytes(v[2 * k..2 * k + 2].try_into().unwrap()))
+                        .collect()
+                }
+            };
+            let got_kv = read(new_kv_ptr, new_kv_bytes);
+            let got_attn = read(attn_ptr, attn_bytes);
+            let got_q = read(dq_ptr, attn_bytes);
+            let got_k = read(dk_ptr, attn_bytes);
+            let got_s = read(ds_ptr, dbg_scores_bytes);
+            let got_p = read(dp_ptr, dbg_scores_bytes);
+            let fields = [
+                ("new_kv", &got_kv, &exp_kv),
+                ("attn_out", &got_attn, &exp_attn),
+                ("q_rot", &got_q, &exp_q),
+                ("k_rot", &got_k, &exp_k),
+                ("scores_masked", &got_s, &exp_scores),
+                ("probs", &got_p, &exp_probs),
+            ];
+            let mut step_ok = true;
+            for (name, got, exp) in fields {
+                let mism = got.iter().zip(exp.iter()).filter(|(a, b)| a != b).count();
+                if mism > 0 {
+                    println!(
+                        "  step {step} {name}: {}/{} MISMATCH",
+                        exp.len() - mism,
+                        exp.len()
+                    );
+                    let shown: Vec<(usize, u16, u16)> = got
+                        .iter()
+                        .zip(exp.iter())
+                        .enumerate()
+                        .filter(|(_, (a, b))| a != b)
+                        .take(6)
+                        .map(|(i, (a, b))| (i, *a, *b))
+                        .collect();
+                    println!("    (idx, hw, ref): {shown:?}");
+                    step_ok = false;
+                }
+            }
+            if step_ok {
+                println!("  step {step}: ALL 6 outputs BIT-EXACT ({dt:?})");
+            } else {
+                all_ok = false;
+            }
+            // ZEOLITE_ATTN_DUMP=<prefix>: write the softmax input rows
+            // (the per-head masked-score rows) + hw probs for offline
+            // model fitting.
+            if let Ok(prefix) = std::env::var("ZEOLITE_ATTN_DUMP") {
+                let write = |p: String, vals: &[u16]| {
+                    std::fs::write(
+                        p,
+                        vals.iter()
+                            .flat_map(|v| v.to_le_bytes())
+                            .collect::<Vec<u8>>(),
+                    )
+                    .unwrap();
+                };
+                write(format!("{prefix}.{step}.scores"), &got_s);
+                write(format!("{prefix}.{step}.probs"), &got_p);
+                write(format!("{prefix}.{step}.refprobs"), &exp_probs);
+            }
+            // the mission's t=3 dump: the full intermediate set
+            if step == 3 {
+                println!("  --- t=3 intermediates (hw):");
+                println!("    q_rot[:6]   {:?}", &got_q[..6.min(got_q.len())]);
+                println!("    k_rot[:6]   {:?}", &got_k[..6.min(got_k.len())]);
+                println!("    scores_masked {:?}", &got_s[..16.min(got_s.len())]);
+                println!("    probs        {:?}", &got_p[..16.min(got_p.len())]);
+                println!("    attn[:6]     {:?}", &got_attn[..6.min(got_attn.len())]);
+                println!("    new_kv[:6]   {:?}", &got_kv[..6.min(got_kv.len())]);
+            }
+        }
+        println!(
+            "exec-attn: {steps} steps in {:?} ({:.2} ms/step, debug build)",
+            t_all.elapsed(),
+            t_all.elapsed().as_secs_f64() * 1000.0 / steps as f64
+        );
+        all_ok
+    }));
+    matches!(result, Ok(true))
+}
+
 fn run_softmax_blob(
     ctx: &Arc<zeolite::vpu::device_context::VpuDeviceContext>,
     n: usize,
