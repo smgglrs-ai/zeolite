@@ -510,6 +510,32 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        "exec-shave-act" => {
+            // The SHAVE act-kernel gate (LLM ladder rung 2,
+            // docs/llm-npu-gap.md §3.2): prebuilt activation kernels
+            // (Swish, RMSNorm) barrier-chained between rung-1 z=K
+            // MatMuls, executed on /dev/accel/accel0 and verified
+            // bit-exactly against the CPU chain reference (the pinned
+            // kernel models). ZEOLITE_FFN_SPEC is a comma-separated
+            // chain: "KxN" MatMul layers, "swish", "rms" act layers —
+            // default the gate-(a) FFN 1536x208,swish,208x64.
+            // ZEOLITE_FFN_RANDOM=1 switches the post-act GEMM rows to
+            // the full random class (diagnostic).
+            let (layers, label) = ffn_layers_from_env();
+            let cfg = zeolite::workload_shave_act::FfnConfig {
+                input_name: "input",
+                output_name: "output",
+                random_post_act_weights: std::env::var("ZEOLITE_FFN_RANDOM").is_ok(),
+            };
+            let blob =
+                zeolite::workload_shave_act::build_ffn_blob(&layers, &cfg);
+            let ctx = open_vpu_context("exec-shave-act");
+            let ok = run_ffn_blob(&ctx, &blob, &layers, &cfg);
+            println!("exec-shave-act ({label}): {}", ok_str(ok));
+            if !ok {
+                std::process::exit(1);
+            }
+        }
         "exec-dpu" => {
             // The DPU compute gate: build the conv blob, execute it on the
             // NCE engines, and verify the DPU-computed f16 output against
@@ -1366,6 +1392,298 @@ fn parse_mm_spec(s: &str) -> Option<zeolite::workload_dpu_mm::DpuMatMulSpec> {
     Some(zeolite::workload_dpu_mm::DpuMatMulSpec {
         k: parts[0].parse().ok()?,
         n: parts[1].parse().ok()?,
+    })
+}
+
+/// Parses ZEOLITE_FFN_SPEC (comma-separated "KxN" / "swish" / "rms")
+/// into the FFN chain; default = the gate-(a) block.
+fn ffn_layers_from_env() -> (Vec<zeolite::workload_shave_act::FfnLayer>, String) {
+    use zeolite::workload_shave_act::FfnLayer;
+    let spec = std::env::var("ZEOLITE_FFN_SPEC").unwrap_or_else(|_| "1536x208,swish,208x64".into());
+    enum Entry {
+        Mm(zeolite::workload_dpu_mm::DpuMatMulSpec),
+        Swish,
+        Rms,
+    }
+    let mut entries = Vec::new();
+    for entry in spec.split(',') {
+        let e = entry.trim().to_ascii_lowercase();
+        // "swish@N"/"rms@N": an explicit width (for LEADING act layers;
+        // elsewhere the width comes from the previous layer).
+        let (kind, at) = match e.split_once('@') {
+            Some((k, n)) => (k, Some(n.parse::<usize>().expect("@N"))),
+            None => (e.as_str(), None),
+        };
+        if kind == "swish" {
+            entries.push((Entry::Swish, at));
+        } else if kind == "rms" {
+            entries.push((Entry::Rms, at));
+        } else if let Some(mm) = parse_mm_spec(kind) {
+            entries.push((Entry::Mm(mm), at));
+        } else {
+            panic!("ZEOLITE_FFN_SPEC entry '{entry}' not KxN/swish/rms");
+        }
+    }
+    // Resolve the act widths from the dataflow (an act layer's n = the
+    // previous layer's output width; a leading act needs @N).
+    let mut width: Option<usize> = None;
+    let mut resolved: Vec<FfnLayer> = Vec::with_capacity(entries.len());
+    for (entry, at) in entries {
+        let l = match entry {
+            Entry::Mm(mm) => FfnLayer::MatMul(mm),
+            Entry::Swish => FfnLayer::Swish {
+                n: at.or(width)
+                    .expect("a leading swish needs an explicit width (use swish@N)"),
+                beta: 1.0,
+            },
+            Entry::Rms => FfnLayer::RmsNorm {
+                n: at.or(width)
+                    .expect("a leading rms needs an explicit width (use rms@N)"),
+                eps: 0.0009765625,
+            },
+        };
+        width = Some(l.n());
+        resolved.push(l);
+    }
+    (resolved.clone(), spec)
+}
+
+/// The FFN run: the Graph->ElfParser->HPI->VpuInferenceExecute path
+/// driving a `workload_shave_act` blob (MatMul layers + prebuilt SHAVE
+/// act kernels barrier-chained, intermediates CMX-resident), with the
+/// [1,K] f16 input / [1,N] f16 output contract and the bit-exact
+/// comparison against `ffn_reference` (the pinned kernel models).
+fn run_ffn_blob(
+    ctx: &Arc<zeolite::vpu::device_context::VpuDeviceContext>,
+    blob: &[u8],
+    layers: &[zeolite::workload_shave_act::FfnLayer],
+    cfg: &zeolite::workload_shave_act::FfnConfig,
+) -> bool {
+    use std::os::raw::c_void;
+
+    use zeolite::vpu::command::inference_execute::VpuInferenceExecute;
+    use zeolite::vpu::command::job::VpuJob;
+    use zeolite::vpu::command_queue::{self, Priority};
+
+    let in_bytes = layers[0].k() * 2;
+    let out_bytes = layers.last().unwrap().n() * 2;
+
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // Pseudorandom integer inputs in [-4, 4): the MatMul stage's
+        // products stay exact (the rung-1 contract) and the RMS sum of
+        // squares is an exact integer under any order.
+        // ZEOLITE_FFN_INPUT=file:<path> overrides with exact f16 LE
+        // values (the kernel-model probe harness).
+        let mut input_f16 = vec![0u16; in_bytes / 2];
+        if let Ok(v) = std::env::var("ZEOLITE_FFN_INPUT") {
+            let path = v.strip_prefix("file:").expect("ZEOLITE_FFN_INPUT=file:<path>");
+            let b = std::fs::read(path).expect("ZEOLITE_FFN_INPUT file");
+            assert_eq!(b.len(), in_bytes, "ZEOLITE_FFN_INPUT file size");
+            for (k, c) in input_f16.iter_mut().enumerate() {
+                *c = u16::from_le_bytes([b[2 * k], b[2 * k + 1]]);
+            }
+        } else {
+            let mut state = 0x1234_5678u32;
+            for v in input_f16.iter_mut() {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let x = ((state >> 8) % 9) as i32 as f32 - 4.0;
+                *v = zeolite::workload_dpu::f32_to_f16_bits_generic_pub(x);
+            }
+        }
+        let expected = zeolite::workload_shave_act::ffn_reference(layers, &input_f16, cfg);
+        if let Ok(path) = std::env::var("ZEOLITE_FFN_DUMP") {
+            let mut d = Vec::new();
+            for v in &input_f16 {
+                d.extend_from_slice(&v.to_le_bytes());
+            }
+            std::fs::write(format!("{path}.in"), d).unwrap();
+        }
+
+        let input_ptr = ctx.create_mem_alloc(
+            in_bytes,
+            zeolite::vpu::buffer_object::BoType::CACHED_DMA,
+            zeolite::vpu::buffer_object::Location::Internal,
+        );
+        let output_ptr = ctx.create_mem_alloc(
+            out_bytes,
+            zeolite::vpu::buffer_object::BoType::CACHED_DMA,
+            zeolite::vpu::buffer_object::Location::Internal,
+        );
+        assert!(
+            !input_ptr.is_null() && !output_ptr.is_null(),
+            "user buffer alloc failed"
+        );
+        unsafe {
+            let in_view = std::slice::from_raw_parts_mut(input_ptr as *mut u8, in_bytes);
+            for (k, v) in input_f16.iter().enumerate() {
+                in_view[2 * k..2 * k + 2].copy_from_slice(&v.to_le_bytes());
+            }
+            std::ptr::write_bytes(output_ptr as *mut u8, 0, out_bytes);
+        }
+
+        let mut graph = zeolite::elf_parser::Graph::new(
+            ctx.clone(),
+            zeolite::elf_parser::GraphDesc {
+                format: zeolite::elf_parser::ZeGraphFormat::Native,
+                flags: 0,
+                input: blob.to_vec(),
+            },
+        );
+        let factory: zeolite::elf_parser::HostParsedInferenceFactory =
+            zeolite::vpux_hpi::hpi_factory;
+        let mut log = String::new();
+        graph
+            .initialize(&mut log, &factory)
+            .expect("graph initialize failed");
+
+        let arg_ptrs: Vec<usize> = graph
+            .argument_properties()
+            .iter()
+            .map(|prop| {
+                if prop.type_ == zeolite::elf_parser::ZeGraphArgumentType::Input {
+                    input_ptr as usize
+                } else {
+                    output_ptr as usize
+                }
+            })
+            .collect();
+        for (i, ptr) in arg_ptrs.iter().enumerate() {
+            graph.set_argument_property(i as u32, *ptr);
+        }
+        graph.parser_initialize().expect("parser initialize failed");
+
+        // The profiling buffer the act-shave path requires: the hwp
+        // workpoint config lives at ProfilingOutput+280 (patched into
+        // both the mapped inference and the nnrt config), so an
+        // untracked BO wrapped in a GraphProfilingQuery is attached
+        // exactly as the L0 createProfilingPool/createProfilingQuery
+        // path allocates it (the exec-shave pattern).
+        let prof_bo = ctx
+            .create_untracked_buffer_object(
+                zeolite::vpu::command::get_fw_data_cache_align(
+                    zeolite::workload_shave::SHAVE_PROFILING_BYTES,
+                ),
+                zeolite::vpu::buffer_object::BoType::CACHED_DMA,
+            )
+            .expect("profiling BO");
+        let query = zeolite::vpu::command::inference_execute::GraphProfilingQuery {
+            bo: Some(prof_bo.clone()),
+            query_ptr: prof_bo.get_base_pointer() as usize,
+            size: zeolite::workload_shave::SHAVE_PROFILING_BYTES as u64,
+        };
+        let cmd: Arc<VpuInferenceExecute> = graph
+            .allocate_graph_execute_command(Some(&query))
+            .expect("createInferenceExecuteCommand failed");
+
+        let mut job = VpuJob::new(ctx.clone());
+        assert!(job.append_command(cmd));
+        assert!(job.close_commands());
+
+        let mut queue = command_queue::create(
+            ctx.as_ref(),
+            Priority::Normal,
+            command_queue::mode_flags::DEFAULT,
+        )
+        .expect("VPUDeviceQueue::create failed");
+
+        let preemption_buffer = if ctx.is_preemption_buffer_supported() {
+            ctx.preemption_cache_acquire()
+        } else {
+            None
+        };
+        assert!(job.update_on_submit());
+        if let Some(preempt) = &preemption_buffer {
+            job.add_preemption_buffer(preempt);
+        }
+
+        let t0 = std::time::Instant::now();
+        if !queue.submit(&mut job) {
+            eprintln!("exec-shave-act: queue submit failed");
+            return false;
+        }
+        let deadline = monotonic_ns() + (TIMEOUT_MS as i64) * 1_000_000;
+        assert!(
+            job.wait_for_completion(deadline),
+            "waitForCompletion failed"
+        );
+        let dt = t0.elapsed();
+        let status = job.get_status();
+        if !job.is_success() {
+            println!("exec-shave-act: job FAILED, status {status}");
+            return false;
+        }
+        println!("exec-shave-act: job done (status 0), {dt:?} end-to-end");
+
+        let output_f16: Vec<u16> = unsafe {
+            let out_view = std::slice::from_raw_parts(output_ptr as *const u8, out_bytes);
+            (0..out_bytes / 2)
+                .map(|k| u16::from_le_bytes(out_view[2 * k..2 * k + 2].try_into().unwrap()))
+                .collect()
+        };
+        let to_f32 = |h: u16| -> f32 {
+            let sign = ((h >> 15) & 1) as u32;
+            let exp = ((h >> 10) & 0x1f) as i32;
+            let mant = (h & 0x3ff) as u32;
+            if exp == 0 && mant == 0 {
+                return if sign == 1 { -0.0 } else { 0.0 };
+            }
+            if exp == 31 {
+                return f32::NAN;
+            }
+            f32::from_bits((sign << 31) | (((exp - 15 + 127) as u32) << 23) | (mant << 13))
+        };
+        let n_show = (out_bytes / 2).min(8);
+        println!(
+            "  NPU output[:{n_show}]:  {:?}",
+            output_f16[..n_show]
+                .iter()
+                .map(|&h| to_f32(h))
+                .collect::<Vec<_>>()
+        );
+        println!(
+            "  CPU ref[:{n_show}]:     {:?}",
+            expected[..n_show]
+                .iter()
+                .map(|&h| to_f32(h))
+                .collect::<Vec<_>>()
+        );
+        let mut mismatches = 0usize;
+        for (k, (&a, &e)) in output_f16.iter().zip(expected.iter()).enumerate() {
+            if a != e {
+                if mismatches < 8 {
+                    println!(
+                        "  MISMATCH out[{k}]: npu {} (0x{a:04x}) vs ref {} (0x{e:04x})",
+                        to_f32(a),
+                        to_f32(e)
+                    );
+                }
+                mismatches += 1;
+            }
+        }
+        if let Ok(path) = std::env::var("ZEOLITE_FFN_DUMP") {
+            let mut d = Vec::new();
+            for v in &output_f16 {
+                d.extend_from_slice(&v.to_le_bytes());
+            }
+            std::fs::write(format!("{path}.out"), d).unwrap();
+        }
+        if mismatches == 0 {
+            println!(
+                "  NPU compute VERIFIED: {} outputs BIT-EXACT vs the CPU chain reference",
+                out_bytes / 2
+            );
+        } else {
+            println!("  {mismatches}/{} outputs MISMATCH", out_bytes / 2);
+        }
+
+        assert!(ctx.free_mem_alloc_by_ptr(input_ptr as *mut c_void));
+        assert!(ctx.free_mem_alloc_by_ptr(output_ptr as *mut c_void));
+
+        mismatches == 0
+    }));
+    result.unwrap_or_else(|p| {
+        eprintln!("exec-shave-act: PANIC during execution: {p:?}");
+        false
     })
 }
 

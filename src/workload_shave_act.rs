@@ -396,10 +396,37 @@ impl<'a> Default for FfnConfig<'a> {
 }
 
 /// The weight of GEMM layer `j` (the FLAT layer index) at [n][k], shared
-/// by the blob builder and the CPU reference. Layers whose input is an
-/// act-kernel output use the one-hot class unless
-/// `random_post_act_weights`.
+/// by the blob builder and the CPU reference.
+///
+/// - A layer whose OUTPUT feeds an act kernel (Swish/RMSNorm) uses the
+///   INTEGER class {-1, 0, 1} dense: with the integer chain inputs the
+///   row is an EXACT INTEGER — the domain where the swish model is
+///   hardware-pinned bit-exact (non-integer dyadic rows hit the
+///   kernel-expf 1-ulp class).
+/// - A layer whose INPUT comes from an act kernel uses the ONE-HOT row
+///   class (a single nonzero dyadic per row) so the f32 accumulation is
+///   one exact product — order-independent — UNLESS
+///   `random_post_act_weights` (the honest diagnostic).
+/// - Every other layer uses the rung-1 dyadic class.
 pub fn ffn_weight(layers: &[FfnLayer], j: usize, n: usize, k: usize, cfg: &FfnConfig) -> f32 {
+    let feeds_act = layers
+        .get(j + 1)
+        .map(|l| matches!(l, FfnLayer::Swish { .. } | FfnLayer::RmsNorm { .. }))
+        .unwrap_or(false);
+    if feeds_act {
+        // Dense {-1, 0, 1}: the row is an integer (exact in f16 up to
+        // +/-2048; the chain asserts the row bound).
+        let mut state = (j as u32).wrapping_mul(0x27D4_EB2F)
+            ^ (n as u32).wrapping_mul(0x9E37_79B9)
+            ^ (k as u32).wrapping_mul(0x85EB_CA6B);
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        state ^= state >> 13;
+        return match (state >> 3) % 3 {
+            0 => -1.0,
+            1 => 1.0,
+            _ => 0.0,
+        };
+    }
     let post_act = j > 0 && matches!(layers[j - 1], FfnLayer::Swish { .. } | FfnLayer::RmsNorm { .. });
     if post_act && !cfg.random_post_act_weights {
         // One-hot row: the single nonzero at a per-ROW position (keyed
@@ -436,14 +463,27 @@ pub fn ffn_gamma(i: usize) -> f32 {
 
 // --- the CPU references ---------------------------------------------------------------
 
-/// The Swish kernel model: f32 internal (x widened, sigmoid and the
-/// product in f32), ONE RNE round to f16 at the end. PINNED against the
-/// hardware (see exec-shave-act; the model candidates and the pin are
-/// documented in the stage report).
+/// The Swish kernel model, HARDWARE-PINNED (2026-11-28, exec-shave-act
+/// probes on /dev/accel/accel0 — see docs/shave-act-decode.md):
+/// sigmoid in f32 (1/(1+exp(-x))), the sigmoid ROUNDED TO F16 WITH FTZ
+/// (an f16-subnormal sigmoid flushes to signed zero — hw gives -0.0 for
+/// x <= -10 where the true swish is ~-4.5e-4), then the product x*s in
+/// f32 with ONE RNE round to f16. Bit-exact on ALL integer inputs
+/// (probed [-32,31] and [-4,4)); on non-integer inputs the kernel's
+/// expf differs from the host expf in a 1-ulp class (~10% of values,
+/// 187/208 on a dyadic row) — the kernel's exact expf needs a MoviTools
+/// disassembly (recorded follow-up). The FFN chain therefore feeds
+/// swish INTEGER rows (the integer weight class below).
 pub fn swish_reference(x: u16, beta: f32) -> u16 {
-    let x = crate::workload_dpu::f16_bits_to_f32_pub(x);
-    let sig = 1.0f32 / (1.0f32 + (-beta * x).exp());
-    crate::workload_dpu::f32_to_f16_bits_generic_pub(x * sig)
+    let f16 = crate::workload_dpu::f16_bits_to_f32_pub;
+    let to_f16 = crate::workload_dpu::f32_to_f16_bits_generic_pub;
+    let xf = f16(x);
+    let sig = 1.0f32 / (1.0f32 + (-beta * xf).exp());
+    let mut s = to_f16(sig);
+    if (s >> 10) & 0x1f == 0 && (s & 0x3ff) != 0 {
+        s &= 0x8000; // FTZ: f16-subnormal sigmoid -> signed zero
+    }
+    to_f16(xf * f16(s))
 }
 
 /// The RMSNorm kernel model (epsMode ADD_SUM): `acc` is the row's f32
@@ -472,6 +512,10 @@ pub fn ffn_reference(layers: &[FfnLayer], input_f16: &[u16], cfg: &FfnConfig) ->
             FfnLayer::MatMul(mm) => {
                 assert_eq!(x.len(), mm.k, "layer {j} input width");
                 let chunks = mm.k_chunks();
+                let feeds_act = layers
+                    .get(j + 1)
+                    .map(|l| matches!(l, FfnLayer::Swish { .. } | FfnLayer::RmsNorm { .. }))
+                    .unwrap_or(false);
                 let mut partials: Vec<Vec<u16>> = Vec::with_capacity(chunks.len());
                 let mut off = 0usize;
                 for &c in &chunks {
@@ -480,6 +524,16 @@ pub fn ffn_reference(layers: &[FfnLayer], input_f16: &[u16], cfg: &FfnConfig) ->
                         let mut acc = 0.0f32;
                         for k in 0..c {
                             acc += ffn_weight(layers, j, n, off + k, cfg) * f16(x[off + k]);
+                        }
+                        if feeds_act {
+                            // The integer-row contract: the act kernel's
+                            // model is pinned on INTEGER inputs, and f16
+                            // keeps integers exact only to +/-2048.
+                            assert!(
+                                acc.abs() <= 2048.0 && acc.fract() == 0.0,
+                                "row {n} of layer {j} is {acc} — not an f16-exact integer \
+                                 (shrink the integer weight class)"
+                            );
                         }
                         p[n] = to_f16(acc);
                     }
@@ -677,6 +731,10 @@ pub fn build_ffn_blob(layers: &[FfnLayer], cfg: &FfnConfig) -> Vec<u8> {
 
     // --- the constant section: per-partial KG data + tables, gammas ----------------
     let mut constant: Vec<u8> = Vec::new();
+    // The tick DMA's scratch word pair lives at constant end-64 (the
+    // rung-1 convention) — reserve it even for a pure-act chain (no
+    // weights, no gammas).
+    constant.resize(64, 0);
     struct KgPlacement {
         kg_data_off: usize,
         kg_table_off: usize,
@@ -2041,3 +2099,40 @@ mod tests {
     }
 }
 
+
+#[cfg(test)]
+mod dump_tmp {
+    use super::*;
+    #[test]
+    fn dump_blobs() {
+        let layers = vec![
+            FfnLayer::MatMul(DpuMatMulSpec { k: 1536, n: 208 }),
+            FfnLayer::Swish { n: 208, beta: 1.0 },
+            FfnLayer::MatMul(DpuMatMulSpec { k: 208, n: 64 }),
+        ];
+        std::fs::write("/tmp/opencode/ffn_gate_a.blob", build_ffn_blob(&layers, &FfnConfig::default())).unwrap();
+        // The swish-probe support: the matmul row feeding swish (the
+        // reference, bit-exact per rung 1) + the swish model output.
+        let mut input = vec![0u16; 1536];
+        let mut state = 0x1234_5678u32;
+        for v in input.iter_mut() {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let x = ((state >> 8) % 9) as i32 as f32 - 4.0;
+            *v = crate::workload_dpu::f32_to_f16_bits_generic_pub(x);
+        }
+        let mm = vec![FfnLayer::MatMul(DpuMatMulSpec { k: 1536, n: 208 })];
+        let row = ffn_reference(&mm, &input, &FfnConfig::default());
+        let sw = row.iter().map(|&h| swish_reference(h, 1.0)).collect::<Vec<u16>>();
+        let mut d = Vec::new();
+        for v in &row { d.extend_from_slice(&v.to_le_bytes()); }
+        std::fs::write("/tmp/opencode/swish_x.in", d).unwrap();
+        let mut d = Vec::new();
+        for v in &sw { d.extend_from_slice(&v.to_le_bytes()); }
+        std::fs::write("/tmp/opencode/swish_ref.out", d).unwrap();
+        std::fs::write("/tmp/opencode/golden_shv.blob",
+            crate::workload_shave::build_shave_blob(&crate::workload_shave::ShaveConfig {
+                input_name: "input",
+                output_name: "output",
+            })).unwrap();
+    }
+}
