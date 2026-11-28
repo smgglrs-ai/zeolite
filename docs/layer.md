@@ -135,3 +135,108 @@ is the CMX budget's honest fraction (1/6 linear, 1/36 areal). What
 stands between this and the real 1.5B layer is engineering (weight
 streaming, the expf pins), not mechanism — every mechanism the real
 layer needs is now hardware-proven in this repo's own emitters.
+
+## 7. The follow-up stage: the in-blob KV append + M>1 chunk prefill
+
+**LANDED (2026-11-28, night).** The two recorded mechanical follow-ups
+from §5 item 4 — the host-side KV append and the M=1-only attention
+window — are gone. `src/workload_layer.rs` (the same module, the layer
+now parameterized by chunk width) + the `zeolite layer-prefill`
+harness.
+
+### 7.1 The in-blob KV append
+
+The blob now maintains the KV window itself: CMX→DDR append DMA
+descriptors write each chunk's roped-K/V rows DIRECTLY into the
+`kv_history` input buffer at slots [t0..t0+m). The destination is a
+JIT-relocated PER-STEP pointer — two extra graph inputs
+(`kv_slot_k`/`kv_slot_v`) whose host pointers advance to the chunk's
+window slots each step; the relocations re-apply on every
+execute-command allocation (elf_parser.cpp:1052-1104 →
+applyInputOutputs → vpux_hpi.cpp:486-493 — the exact mechanism the JIT
+tensor addresses already use). A post-append full-window refresh
+(b_app → b_win) re-copies the updated window into CMX before QK^T/PV.
+The host NEVER writes kv_history between steps (only the initial
+history seeding); the gate reads the device window after the loop and
+compares bit-exact.
+
+**What moved in-blob vs what stayed host (vs the real system's
+split):** the real system's write-in-place design (docs/llm-npu-gap.md
+§2.1) has the HOST write the new K/V into the KV buffer slot between
+steps ("host writes new K/V into the KV buffer slot, graph only
+reads" — the OV GenAI pipeline's copy-back); our blob absorbs that
+write (K: a 1-D/2-D-gather copy per KV group; V: a 2-B-lane 2-D
+scatter per (group, slot) into the transposed V^T section — the
+column write the PV live-weight KG layout forces). What stays host:
+the per-step SLOT POINTER (two words), the token/cos/sin/mask inputs,
+and the submission itself — strictly less than the real system's host
+loop. ZEOLITE_INBLOB_KV=0 bisects back to the rung-4/5 host-append
+flow.
+
+Three hardware findings en route:
+1. **The DMA lists execute IN ORDER** — the refresh descriptor must
+   trail the weight/tab DMAs in list 0.0; a b_app-waiting descriptor
+   ahead of the bootstrap weight traffic deadlocks the job into a
+   firmware ABORT (status 256).
+2. **2-B-lane 2-D scatters work** (the ACT_SWIZZLE class at
+   width_dst=2) — the V^T column appends.
+3. The eltwise PPE's `ppe_scale_lclamp` does NOT apply on this path
+   (probed with lclamp = the softmax threshold; masked lanes still
+   read −inf) — recorded as a negative result.
+
+### 7.2 The M>1 chunk (prefill) — the causal rules
+
+`build_layer_blob(spec, m)` emits the SAME layer at chunk width m
+(m=1 is decode): M-GEMM projections/QK^T/PV/O (M rides the conv
+framing's Y axis), m invocations per row kernel (rms, rope, softmax,
+swish — the ropes per head/group slice so the roped q blocks land
+packed per head), and the per-row causal mask block
+[q_heads][m][2·max_seq].
+
+- **The growing-prefix semantics**: row c attends to slots [0..t0+c]
+  — each row's mask row carries 0 for j ≤ t0+c else the sentinel, and
+  each row's softmax (one invocation per (head, row)) normalizes over
+  its own live prefix. The one-hot dominance contract holds per row
+  (the gate regenerates the chunk until every row is gap-ok).
+- **The sentinel is f16 −inf, not −65504.** The rung-4 threshold
+  mask's dead band is only ±512 wide (threshold −64992); the chunk's
+  FUTURE slots hold real K rows (masked sums reach −67552), so any
+  finite sentinel lets `score + sentinel` escape the dead band and
+  the softmax counts future lanes as live. −inf pins every masked
+  lane dead unconditionally; the kernel excludes −inf lanes exactly
+  like the rung-4 sentinels (probs bit-exact on hardware).
+- **Sub-z-line K: the M-position stride is align16(k)·2, not k·2.**
+  PV's k = s = 8 is half a z-line; each M-position occupies one full
+  32-B z-line (the IDU's addressing atom) — the softmax's own
+  [m][2s] row block IS the PV M-GEMM activation. A packed [m][8]
+  activation misreads positions (hardware-found at m=4).
+- The PV head outputs [head][m][hd] scatter into the [m][hidden] O
+  activation concat (2-D scatter per head, the golden d3 class; m=1
+  skips it — the single row is the concat).
+
+### 7.3 The gates (all on /dev/accel/accel0, all run TWICE identical)
+
+| gate | result |
+|---|---|
+| (a) `zeolite layer --steps 8` (the no-host-append decode) | **PASS** — 8/8 steps all 6 outputs BIT-EXACT; `kv_history: 2048/2048 BIT-EXACT (the blob maintains the window — NO host append)`; ~0.8-0.9 ms/step steady-state |
+| (b) `zeolite layer-prefill --prompt 4 --hist 2` (the M=4 prefill against a 2-token history) | **PASS** — the growing-prefix semantics (token 0 sees 3 slots, …, token 3 sees 6) verified in the reference and bit-exact on hardware; the in-blob append writes 4 slots in one submit |
+| (c) THE COMPOSITION `zeolite layer-prefill --prompt 4 --steps 4` | **PASS** — 4 prompt tokens prefilled in ONE M=4 chunk, then 4 M=1 decode steps continuing from the prefilled KV, all bit-exact, the window maintained by the blob across BOTH graphs (the m=4 and m=1 blobs share the window BO) — the full autoregressive lifecycle |
+| no-regression | exec / exec-dpu / exec-dpu-gen / exec-dpu-zgroup / exec-dpu-mm (incl. the m=8 M-GEMM) / exec-shave / exec-shave-act / exec-rope / exec-softmax / exec-attn / decode / copy / copy2 / copy3 PASS; all 17 compile fixtures + mnist_full (--exec, --npu-head, --image 0-7) PASS; `zeolite blob` sha256 unchanged (795525b2f699354495325f8232216045608c064dcd60e1f0627be7401ec46c96); 357 tests green; fmt clean |
+
+The prefill chunk runs at ~9.5-11 ms per submit (first-run
+overhead) — the debug-build host reference dominates the loop as on
+rung 5. ZEOLITE_INBLOB_KV accepts `k`/`v` (one append kind in-blob,
+the host covers the other) for future bisection.
+
+### 7.4 What the full lifecycle looks like now
+
+`zeolite layer-prefill --prompt 4 --steps 4` compiles TWO static-shape
+blobs from ONE emitter (the m=4 chunk blob and the m=1 decode blob),
+initializes two Graphs over the SAME window buffer, prefills the
+prompt in one M=4 submit (17 DPU + 1 SHV work items, 35 managed
+barriers, 20 CMX-list descriptors — the appends, the head-concat
+scatter and the six outputs), then decodes token by token through the
+m=1 blob — and at no point between submits does the host touch the KV
+window: every K/V row in it was placed there by an in-graph DMA. The
+remaining gap to a real prefill loop is the same as rung 5's: scale
+(weight streaming, full widths) and the expf pins — not mechanism.

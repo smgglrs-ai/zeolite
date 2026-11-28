@@ -230,9 +230,12 @@ pub fn gen_eltwise_add_invariant(
     )
 }
 
-/// The clamped form (see the lclamp note on the wrapper's table): the
-/// layer's causal-mask add clamps masked lanes at the softmax
-/// threshold.
+/// The clamped form (see the lclamp note on the wrapper's table).
+/// HARDWARE NEGATIVE RESULT (2026-11-28, the layer's causal-mask add
+/// probe): the eltwise PPE does NOT apply ppe_scale_lclamp on this
+/// path — masked lanes read -inf even with lclamp = the softmax
+/// threshold. Kept as the documented probe; the layer uses the plain
+/// add with f16 -inf sentinels instead.
 pub fn gen_eltwise_add_invariant_clamped(
     n: usize,
     a_addr: u64,

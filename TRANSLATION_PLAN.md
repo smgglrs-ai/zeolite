@@ -507,6 +507,34 @@ assembled from the rungs 1-4 primitives into ONE blob
 prebuilt kernels), 29 managed barriers, 6 link-chained output DMAs,
 5 JIT inputs; CMX 996,608 B of the 1.37 MiB workspace (the six
 projection GEMMs' weights are 89% of it).
+**FOLLOW-UP LANDED (2026-11-28, night — docs/layer.md §7): the IN-BLOB
+KV APPEND and M>1 CHUNK PREFILL.** `build_layer_blob(spec, m)`
+parameterizes the layer by chunk width: the projections/QK^T/PV/O are
+M-GEMMs, the row kernels get m invocations, and the causal structure
+rides a PER-ROW mask block ([q_heads][m][2*max_seq] — row c sees slots
+[0..t0+c]). The KV append moved IN-GRAPH: CMX→DDR DMA descriptors
+write the chunk's K/V rows directly into the kv_history input buffer
+at the per-step JIT-relocated kv_slot_k/kv_slot_v input pointers (the
+write-in-place design of the real system, llm-npu-gap.md §2.1, with
+the write absorbed by the blob; K = 1-D/2-D-gather copies, V = 2-B-lane
+2-D scatters into the transposed V^T section), and a post-append
+window refresh gates QK^T/PV — the host never touches the window
+between steps. Hardware findings: the DMA lists execute IN ORDER (a
+b_app-waiting refresh ahead of the weight traffic aborts the job);
+2-B-lane scatters work; the eltwise PPE's ppe_scale_lclamp does NOT
+apply (negative result); the M>1 causal mask needs f16 -inf sentinels
+(the rung-4 threshold's dead band is only ±512 — the chunk's future
+slots hold real K rows); sub-z-line M-GEMM positions stride at
+align16(k)*2 (PV's k=8: the softmax's own [m][2s] rows ARE the
+activation). Gates (all twice, on /dev/accel/accel0): `layer --steps 8`
+(8/8 bit-exact, kv_history bit-exact with NO host append),
+`layer-prefill --prompt 4 --hist 2` (the growing-prefix semantics
+bit-exact), and THE COMPOSITION `layer-prefill --prompt 4 --steps 4`
+(prefill + decode, the full autoregressive lifecycle). No-regression:
+all exec*/decode/copy gates, 17 compile fixtures + mnist_full
+(--exec/--npu-head/--image), `zeolite blob` sha256 unchanged
+(795525b2f699354495325f8232216045608c064dcd60e1f0627be7401ec46c96);
+357 tests green; fmt clean.
 
 The gate shape (the CMX budget's honest scale of the census config):
 hidden 256 = 4 Q × 64 hd, 2 KV heads — GQA ratio 2, intermediate 448,

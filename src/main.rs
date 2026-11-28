@@ -705,13 +705,13 @@ fn main() {
             // KV append maintaining the window end to end.
             //   --prompt N     the prefill chunk width (default 4)
             //   --steps N      the decode length after the chunk (default 0)
-            //   --hist N       pre-seeded history slots (default 2: the
-            //                  growing-prefix gate — token 0 sees 3,
-            //                  token 1 sees 4, ...)
+            //   --hist N       pre-seeded history slots (default 0;
+            //                  --hist 2 is the growing-prefix gate —
+            //                  token 0 sees 3, token 1 sees 4, ...)
             //   ZEOLITE_LAYER_STEPS / ZEOLITE_INBLOB_KV=0 as on `layer`
             let mut prompt: usize = 4;
             let mut steps: usize = 0;
-            let mut hist: usize = 2;
+            let mut hist: usize = 0;
             let mut it = args.iter().skip(2);
             while let Some(a) = it.next() {
                 match a.as_str() {
@@ -2907,6 +2907,19 @@ fn run_layer_gate(
                 // the bisect flow: the host pre-appends the reference
                 // window (rung 4/5 semantics)
                 write_u16(kv_ptr, &kv_shadow);
+            } else {
+                // the partial-append bisect modes: the host covers the
+                // MISSING kind from the reference window
+                let kv_mode = std::env::var("ZEOLITE_INBLOB_KV").unwrap_or_default();
+                if kv_mode == "v" {
+                    write_u16(kv_ptr, &kv_shadow[..v_off_elems]);
+                }
+                if kv_mode == "k" {
+                    write_u16(
+                        unsafe { kv_ptr.add(v_off_elems * 2) },
+                        &kv_shadow[v_off_elems..],
+                    );
+                }
             }
 
             let gi = graphs.iter().position(|&(mm, _)| mm == m).unwrap();
@@ -2995,10 +3008,14 @@ fn run_layer_gate(
             .count();
         if mism == 0 {
             println!(
-                "  kv_history: {}/{} BIT-EXACT ({} the host append)",
+                "  kv_history: {}/{} BIT-EXACT ({})",
                 dev_kv.len(),
                 dev_kv.len(),
-                if in_blob { "NO" } else { "WITH" }
+                if in_blob {
+                    "the blob maintains the window — NO host append"
+                } else {
+                    "the host-append bisect flow"
+                }
             );
         } else {
             println!(
