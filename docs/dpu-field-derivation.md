@@ -435,3 +435,112 @@ bias in descriptor word 3 (the stage10-integrate mechanism, unchanged);
 hardware-verified through a 3-conv chain with bias on every conv
 (conv_chain.onnx, 288/288 outputs bit-exact vs the chained CPU
 reference).
+
+## The MAXPOOL task (stage11-maxpool)
+
+ONNX MaxPool is `max` over the window — not expressible as a convolution
+(sum), so no strided-conv trick or PPE fusion exists for it. The NPU40XX
+answer is a dedicated DPU task class (docs/real-models.md §5):
+`VPUIP::NCETaskType::MAXPOOL = 2` (VPUIP/attributes.td:62-77). The field
+derivations, every one cross-checked against the REAL compiler's blob
+for the exact conv-relu-pool-conv topology (the compiler-as-oracle
+harness of the zgroup stage, `/tmp/opencode/zoracle_pool`):
+
+| field | value | source |
+|---|---|---|
+| `tensor_mode.workload_operation` (bits 14-15) | `0b10` | lowerToRegIDUWorkloadCfgOp MAXPOOL arm, lower_to_registers.hpp:366-367 — this is what selects the MPE max reduction |
+| `tensor_mode.dw_input` (bit 12) | 1 | same arm, :368 |
+| `tensor_mode.zm_input`, `stride` | unchanged from CONV | :369, :371 |
+| `kernel_pad_cfg.wt_dense` (bit 16) | 0 | configureWeights forces wtSparse for MAXPOOL (expand_dpu_config_invariant_idu.cpp:131) -> lowerToRegCommonIDUWeightsOp writes !wtSparse (:276) |
+| `kernel_pad_cfg.dw_wt_sp_ins` (bit 22) | 1 | lowerToRegIDUWorkloadCfgOp :370 |
+| `elops_wload.pool_wt_rd_dis` (bit 26) | 1 | :369 — the pool reads no weight data |
+| `base_offset_b.dw_3x3s1_opt_dis` (bit 25 — after base_offset2:9 \| base_offset3:9 \| dw_opt_offset:6 \| dw_opt_en:1, vpu_nce_hw_40xx.h:123-132) | 1 | configureDepthWiseCfg "Must be set = 1 (true) for MAXPOOL ops" (expand_dpu_config_invariant_idu.cpp:236-240). NOTE: the bit position is 25, not the 29 a naive union read suggests — pinned against the oracle blob (`base_offset_b = 0x02000000`) |
+| `wt_offset` | the pool's INPUT activation address | the register layer still emits the wt_offset reloc for MAXPOOL with the input buffer as source and addend 0 ("wt_offset needs to be set even if there is no weights operand in MAXPOOL", NPUReg40XX/ops/dpu.cpp:112-115, "Using input as source just as a placeholder"). The real blob's static field reads 0 only because it is relocation-patched at load time |
+| `ppe_fp_cfg` | `1 << 3` (ppe_fp_bypass) | the oracle pool invariant (0x8); configureFpPPE's MAXPOOL arm (expand_dpu_config_invariant_ppe.cpp:96-99) never fires under the bypass — pooling copies f16 bits, nothing to convert |
+| `ppe_misc`, `ppe_fp_scale` | 0 | same (no f16 clamp, no static fp scale) |
+| `wmode`/`amode` | FP16 (0) | configureWeights: wMode = getBaseType(INPUT type) for MAXPOOL (expand_dpu_config_invariant_idu.cpp:118-120) |
+| variant `weight_size` | `KY*KX*inSizeZ` | buildIDUWeightSet MAXPOOL arm (expand_dpu_config_variant_idu.cpp:60-62) |
+| variant `weight_num` | `align16(outSizeZ)` | same :41 |
+| variant `weight_start` | 0 | no weight table (weightStart stays 0 when !hasWeightTable, :31-40) |
+| `z_config` | dense (no cm pattern) | pooling never compresses: the MaxPool channel alignment is getAlignment(f16) = 16 (aligned_channels_ops.cpp:82 — the non-Conv arm) |
+
+Kernel/stride/pad fields carry the pool geometry exactly like a conv
+(NCEMaxPoolOp::isSupported reuses NCEInvariant::isAttrsSupported,
+nce_max_pool.cpp:104-108) — the same 4-bit kernel / 3-bit stride / pad
+envelope. The `dw3x3s1OptDisable` name refers to the depthwise-CONV
+3x3-stride-1 fast path being disabled, NOT a restriction on pool
+windows: 3x3-s2/3x3-s3 pools (MNIST's second pool) are plain
+kernel_x/kernel_y values and register-supported.
+
+**Supported pool geometries** (derived + probed): any unpadded window
+1x1..=15x15 with strides 1..=8 on 16-channel z-line activations.
+PADDED pools are rejected at lowering: the IDU inserts ZERO pad data
+(no pad-value field is written — lowerToRegIDUPaddingOp:821-827 writes
+only the counts) and a zero would win the max against negative data;
+the npu_compiler's own workaround is a slice+concat edge replication
+(handle_large_kernels.cpp:578-611, "to avoid accuracy issue"), not
+compiled here.
+
+**Channel constraint**: a pool's input (the producing conv's ODU output)
+must be a multiple of 16 — the same z-line chaining contract as conv
+chaining (NCEMaxPoolOp's channel alignment is 16,
+aligned_channels_ops.cpp:82).
+
+### Per-layer DPU work items
+
+Stage11-maxpool restructured the chain emitter: **one DPU work item per
+layer** instead of a single next_sram_job-chained variant list. All N
+work items are enqueued at the tick (the golden blob's own pattern:
+`managedBarrier[0]` carries `work_item_idx = 2, enqueue_count = n`; the
+golden's entry enqueues its DPU + shave with count 2), and each layer's
+variant waits its own data barrier (layer 0 waits b1 = inputs + weights;
+layer j waits b(2+j-1) = layer j-1's post). Variants live at 64-B-aligned
+slots (`slot_off(j) = align64(224*j)`) because a DPU work item's
+descriptor pointer must be 64-B aligned (the golden's wi[2] is; a 224-B
+stride lands 32-mod-64 and the firmware ABORTS the job — probed).
+
+This restructure is required for pools (see the blocker below:
+conv-pool-pool chains are bit-exact with it, corrupt with the chained
+form) and is bit-exact for pure-conv chains (conv_chain,
+conv_chain_relu re-verified).
+
+### The MAXPOOL -> CONV boundary (OPEN — the precisely-characterized blocker)
+
+A CONV whose activation is a MaxPool's ODU output reads stale/corrupt
+data. Hardware-probed 2026-11-28 on /dev/accel/accel0, evidence:
+
+- Conv -> Relu -> MaxPool (pool LAST): **bit-exact** (256/256,
+  conv_relu_pool.onnx; the MNIST conv1+relu+pool1 real-weights fixture,
+  1024/1024).
+- Conv -> pool -> pool: **bit-exact** (256/256, probed via the chain
+  harness with the emitter driven directly — pool-after-pool is outside
+  the ONNX envelope but the emitter accepts it).
+- Conv -> conv -> conv (any length): **bit-exact** (the stage-11 chains,
+  re-verified after the restructure).
+- Conv -> pool -> conv: the pool's own ODU region contains
+  deterministic wrong bytes ([NaN, 15, 27, ...] vs the true
+  [23, 32, 21, ...]) when read by the following conv or a barrier-fast
+  DMA — but the SAME region read by the job-end result DMA contains the
+  TRUE pooled values. I.e. the pool's output is correct in memory but
+  its consumers at the pool's completion barrier see different bytes.
+- A CMX bounce DMA (copy the pool's ODU region to a fresh region, the
+  consumer reads the copy) reproduces the corruption — the bounce
+  region contains the same wrong bytes, so the divergence happens at
+  the pool's write/barrier boundary, not in the consumer's read path.
+- The real compiler's own conv-relu-pool-conv blob for the same
+  geometry (compiler-as-oracle) is **bit-exact on the same hardware
+  through our exec path** — so the composition is legal; the difference
+  is in the oracle's remaining structural freedom (4 per-cluster work
+  items, an eltwise head task, NCHW I/O with DMA-side input scatter,
+  ODU write swizzle key 5 + consumer IDU act swizzle key 5, per-cluster
+  halo regions). Individual field transplants of the swizzle keys,
+  y-dimensions, profiling disables and ODU modes onto our task did not
+  fix it; the exact trigger remains unidentified.
+
+Until this is cracked, the front-end rejects Conv-after-MaxPool with a
+named error; MaxPools are supported at the chain TAIL only. The
+recorded next probes: replicate the oracle's eltwise head task;
+per-cluster work items; the ODU/IDU swizzle-key pair on the pool
+boundary; the halo-region entry the oracle's pool variant carries
+(halo_region[0]: enable, tile_select 2, target_width 4, rect
+(0,0)-(3,0)).

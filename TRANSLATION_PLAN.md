@@ -531,3 +531,58 @@ Gates: 172 tests green (166 + 6 new); `zeolite blob` sha256 unchanged
 (795525b2f699354495325f8232216045608c064dcd60e1f0627be7401ec46c96);
 exec-shave PASS x4 patterns; exec/exec-dpu/run/blob/copy*/cmdbuf-dump/
 ctx-dump/full-mode SPIKE all PASS on hardware.
+
+## Stage 11-maxpool — the MAXPOOL NCE task (beyond the translation plan)
+
+**LANDED (2026-11-28).** The last op class of the MNIST conv trunk
+reachable without new machinery: MaxPool as a NATIVE
+`NCETaskType::MAXPOOL` DPU task (max is not a convolution — no strided
+conv trick or PPE fusion exists; VPUIP/attributes.td:62-77). `DpuConvSpec`
+gains the task type; `gen_conv_invariant`/`gen_conv_variant` carry the
+MAXPOOL register deltas, every field derived from the npu_compiler
+source AND cross-checked against the real compiler's own
+conv-relu-pool-conv blob (the zgroup oracle harness; full table in
+docs/dpu-field-derivation.md "The MAXPOOL task"): workload_operation
+0b10 + dw_input + pool_wt_rd_dis + dw_wt_sp_ins + wt_dense=0,
+dw_3x3s1_opt_dis (base_offset_b bit 25), wt_offset = the input
+placeholder (dpu.cpp:112-115), the PPE bypassed, weight_size/num =
+KY*KX*inSizeZ / align16(outSizeZ), weight_start = 0. Padded pools are
+rejected at lowering (the IDU zero-pad wins the max — the compiler's
+own workaround is a slice+concat, handle_large_kernels.cpp:578-611).
+
+The chain emitter was restructured to ONE DPU WORK ITEM PER LAYER (all
+enqueued at the tick via managedBarrier[0]'s enqueue_count — the
+golden's own pattern; each variant waits its data barrier; variants at
+64-B-aligned slots — a work item's descriptor pointer must be 64-B
+aligned or the firmware ABORTS). Required for pools, bit-exact for
+conv chains.
+
+THE MILESTONE: `compile mnist_conv1_relu_pool_16x16.onnx --exec` PASS —
+MNIST-12 conv1 + Relu + pool1 with REAL TRAINED WEIGHTS (Parameter5 +
+Plus30 + ReLU32 + Pooling66, extracted by `scripts/extract-conv.py
+--relu --maxpool 2 2 2 2`; C_in zero-padded 1→4, C_out zero-padded 8→16
+for the pool's z-line contract), 1024/1024 outputs bit-exact on
+/dev/accel/accel0 — the first real-model prefix with a POOL.
+
+THE OPEN BLOCKER (precisely characterized, see the derivation doc's
+"The MAXPOOL -> CONV boundary"): a Conv whose activation is a pool's
+ODU output reads stale bytes at the pool's completion barrier —
+deterministic; Conv→Pool, Pool→Pool and Conv→Conv chains are all
+bit-exact; the pool's region holds the TRUE values when read at job
+end; a CMX bounce DMA reproduces it; the real compiler's blob for the
+same topology is bit-exact on the same hardware. Until cracked, the
+front-end rejects Conv-after-MaxPool with a named error (MaxPools at
+the chain tail only).
+
+Gates (on /dev/accel/accel0): compile conv_relu_pool.onnx --exec PASS
+(256/256); compile mnist_conv1_relu_pool_16x16.onnx --exec PASS
+(1024/1024); no-regression: golden_conv (4/4), compile_gate (1152/1152),
+conv_chain (288/288), conv_chain_relu (288/288),
+mnist_conv1_relu_16x16 (2048/2048), mnist_conv1_16x16 all PASS;
+`zeolite blob` sha256 unchanged
+(795525b2f699354495325f8232216045608c064dcd60e1f0627be7401ec46c96);
+285 tests green (271 + 14 new: the MAXPOOL invariant/variant field
+pins, the spec rules, the reference window-max, the chain plan, the
+fixture models, the pool rejections — input/ceil_mode/dilations/
+kernel_shape/consecutive, the Conv-after-pool blocker rejection); fmt
+clean.
