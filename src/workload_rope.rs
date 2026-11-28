@@ -939,6 +939,7 @@ mod tests {
         // general builder with the oracle's exact (addr, count) list).
         let (chunk, relocs) = crate::workload_shave_act::build_act_params_io(
             crate::workload_shave_act::ActKernel::RopeIlv.dims_order(),
+            1,
             &[(0x4021_8000, 256), (0x4021_8400, 128), (0x4021_8500, 128)],
             &[(0x4021_8200, 256)],
             &1i64.to_le_bytes(),

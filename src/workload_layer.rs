@@ -685,10 +685,12 @@ pub fn layer_reference_chunk(
         let xn1: Vec<u16> = (0..h)
             .map(|i| rms_reference(x[i], to_f16(layer_gamma1(i)), acc1))
             .collect();
-        for (i, &v) in xn1.iter().enumerate() {
-            let xf = f16(v);
-            assert_eq!(xf.abs(), 16.0, "xn1 must be +-16 (gamma1 = 256 contract)");
-            let _ = i;
+        if strict {
+            for (i, &v) in xn1.iter().enumerate() {
+                let xf = f16(v);
+                assert_eq!(xf.abs(), 16.0, "xn1 must be +-16 (gamma1 = 256 contract)");
+                let _ = i;
+            }
         }
         let gemv = |w: &dyn Fn(usize, usize) -> f32, n: usize| -> Vec<u16> {
             (0..n)
@@ -761,10 +763,13 @@ pub fn layer_reference_chunk(
                 let msk = f16(mask_block[srow + j]);
                 scores_masked[srow + j] = to_f16(0.0 + msk);
             }
-            // the live-lane integer contract (the expf's exact band)
-            for j in 0..=t {
-                let sc = f16(scores_masked[srow + j]);
-                assert_eq!(sc, sc.floor(), "score must be integer");
+            // the live-lane integer contract (strict-only: the expf
+            // table closes the fractional band)
+            if strict {
+                for j in 0..=t {
+                    let sc = f16(scores_masked[srow + j]);
+                    assert_eq!(sc, sc.floor(), "score must be integer");
+                }
             }
             let probs = softmax_mask_reference(&scores_masked[srow..srow + 2 * s], 0);
             probs_all[srow..srow + 2 * s].copy_from_slice(&probs);

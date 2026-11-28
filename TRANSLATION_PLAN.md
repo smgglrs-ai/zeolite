@@ -1081,3 +1081,44 @@ kv_history CMX region (K row-major, V transposed per head). Modules:
 kernel models, the data contract (integer scores -> integer softmax
 args = the expf's exact band), the gates, and the rung-5 handoff:
 **docs/attn-window.md** (this entry is the summary).
+
+## Stage 14-expf — THE EXPF PINS (the 1-ulp numerics classes closed)
+
+**LANDED (2026-11-28).** The two recorded 1-ulp classes that forced the
+integer-data contracts on every layer gate — the swish/softmax expf and
+the rms "sum-order" residual — closed WITHOUT the recorded blocker (a
+MoviTools disassembly), by exhaustive characterization and algorithm
+identification. **docs/expf-pins.md is the full report.**
+
+- **swish: the exhaustive 65536-entry f16 table** (one swish@65536
+  probe blob, 128 KiB fixture, deterministic + position-independent —
+  a pure per-element map, so the table IS the specification). Bit-exact
+  on ALL f16 inputs by construction. Also pinned the output-FTZ class
+  the formula model missed (4090 subnormal-swish inputs read as signed
+  zero).
+- **rms: fast_rqt identified** — the kernel's reciprocal sqrt is the
+  classic bit-hack rsqrt (0x5f3759df-class magic) + TWO f32 Newton
+  steps (108/108 hardware samples; the 4-iteration variant 106/108).
+  It rounds one f16 ulp below f16(1/sqrt) on ~2% of accs — the actual
+  "rms residual" (the sum ORDER is provably unobservable: order
+  differences ≤ ~n·2⁻²⁴ relative vs the ir bucket's 2⁻¹¹).
+- **softmax: characterized to a bounded, recorded residual** — four
+  full 65536-arg sweeps (row-batched softmax invocations, multiplicities
+  1/3/7/15, 1.09M lanes) established the sum is exact f32 and the lane
+  exp is an f32 that is neither exp(x) nor activation_exp's f16 value;
+  the reference models the activation_exp table (96.1% of the corpus,
+  100% on random 16-lane rows, 100% on integer args). The adversarial
+  flip-set residual is reported by exec-softmax, not gated.
+- **THE GATE: `zeolite layer --steps 8 --random` PASSES** — the full
+  rung-5 layer bit-exact on RANDOM FRACTIONAL f16 tokens (6 seeds ×
+  8 steps × 6 outputs). The integer TOKEN contract is dropped; the
+  weight classes remain as algebraic exactness.
+- New probe kernels wired: activation_exp (the FFN `exp@N` layer),
+  softmax_convert_fp32 (f16-in/f32-OUT — the smNormalizeParams family
+  reads the i64 attrs form), softmaxFp32; the row-batched
+  [n,rows,1,1] invocation form (softmax batches, rms does not —
+  negative recorded); the dtype-aware params builder; ZEOLITE_MM_* /
+  ZEOLITE_FFN_EPS probe hooks; the layer --random flag.
+- The DPU GEMV summation order measured (~0.1%/element 1-ulp class on
+  fractional multi-term rows; no simple candidate order fits — the
+  constraint analysis and probe hooks are the follow-up entry).

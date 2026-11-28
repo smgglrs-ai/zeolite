@@ -151,7 +151,11 @@ pinned expf domain changes).
   The residual+FFN tail (rung 5) composes onto this directly.
 - **The softmax expf disassembly** (MoviTools, the 10976-B text) would
   close the fractional-arg residual and free the integer-score data
-  contract; same for the swish expf (2032 B).
+  contract; same for the swish expf (2032 B). UPDATE 2026-11-28: the
+  swish expf is CLOSED (exhaustive table) and the softmax expf is
+  characterized to a bounded residual with the best-measured model
+  wired — see docs/expf-pins.md §3; the layer now passes on RANDOM
+  fractional tokens (`zeolite layer --steps 8 --random`).
 - **The M>1 attention step** (chunk prefill): the M-GEMM is gated;
   the attention blob at M>1 needs the per-row rope/softmax invocations
   (M rope invocations per tensor, M softmax rows) and the M-row QK^T
