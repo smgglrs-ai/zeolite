@@ -735,3 +735,124 @@ trunk+NPU head 0.904 ms/image vs NPU trunk + host head 0.911 + 0.076 =
 nothing measurable to the trunk's runtime and removes the host GEMV +
 the 512-B trunk readback; only the 20-B logits come back to DDR). The
 host head remains the default (A/B: `--npu-head` opts in).
+
+## The multi-line z MatMul (stage13-zk, LLM ladder rung 1)
+
+The load-bearing increment between zeolite's conv chains and transformer
+FFNs (docs/llm-npu-gap.md §3.1): a [1,K]x[K,N] GEMV at LLM widths
+(K = 1536 / 8960, the Qwen-1.5B hidden and intermediate sizes). The
+stage-12 framing read K as C_in×KY×KX of a conv — valid only for
+K ≤ 225 (4-bit kernel extents). The z=K form removes the cap entirely.
+
+### The oracle (the stage-12 compiler-as-oracle harness, /tmp/opencode/zoracle_mm)
+
+Blobs for [1,K]x[K,N]+Add heads at (K,N) = (1536,64), (8960,64) and
+(1536,8960), decoded field-by-field. Fixtures:
+`src/dpu_matmul_k1536_oracle_{invariant,variant}.bin` (the K=1536 task).
+
+| field | the oracle's value | rule |
+|---|---|---|
+| `tensor_size0` | x=1, y=1 | a 1x1 SPATIAL tensor — MatMulToNCE's "trivial 1x1 convolution" (convert_IE_to_VPU_NCE.cpp:458-479) |
+| `tensor_size1.tensor_size_z` | **K** (0x600 = 1536) | the reduction axis rides z: K/16 consecutive 32-B z-lines at the one position (z is a 14-bit field — the register ceiling is 16383) |
+| activation | dense z-minor, K f16 contiguous (2K bytes) | the two K=4480 partials' act regions sit exactly 0x2300 = 4480*2 apart |
+| `workload_size0/1` | 1x1, z=K | one workload, whole output |
+| `weight_size` | K | per output channel |
+| `weight_num` | align16(N) | the conv rule verbatim |
+| KG data | [o][K] dense, entry stride K*2, data_offset relative to wt_offset | entries step 0xC00 = 1536*2 |
+| `kernel_pad_cfg` | **0x40218220 — the CONV value verbatim** | 1x1 kernel, act_dense, wt_dense, dynamic_bw_en, rst_ctxt. The multi-line z MatMul needs NO kernel_pad_cfg delta vs a conv (an earlier reading of this table's decode — dynamic_bw_en clear — was wrong; the K=256 N=10 head blob's 0x40208220, wt_dense clear, is small-N sparsity residue) |
+| `te_dim0` | y=0, z=align16(N)-1 | the FULL output tensor extent |
+| variant `te_beg/te_end` z | the task's own output-channel slice | the oracle splits N over its 4 clusters (weight_num 16 each, te_beg z = 16c); our single-cluster task computes all N (te_beg 0, te_end z = align16(N)-1) |
+| ODU / PPE | the conv FP_FP pipeline verbatim (odu_cfg 0x06020004, KG word 3 = the Add's bias) | no new classes |
+
+**So the z=K MatMul IS a 1x1-conv in every register**: our
+`DpuConvSpec` with task MatMul, kernel 1x1, in 1x1, c_in = K, c_out = N
+emits the oracle's fields through the unmodified conv rules (the
+`matmul_k1536_oracle_fixture` test pins every derived field against the
+fixture bytes; the residue — pallet[0] = nvar_tag, halo_region[0],
+wt_swizzle_key=5, no-profiling — is the oracle's multicluster/bank-
+swizzle configuration, documented in the test).
+
+### The K cap and the split
+
+`VPU::NCEInvariant::VPU_DIMENSION_LIMIT = 8192`
+(nce_invariant.hpp:41) is the compiler's NCE dimension policy limit
+(ensure_nce_ops_size_requirements splits any input dim over it;
+IE/utils/matmul.cpp:159-164 refuses NCE matmuls beyond it). The register
+fields themselves allow 16383. The oracle's own answer to K=8960: **TWO
+z=4480 partial tasks + ONE ELTWISE add** (`zmm_k8960_n64.blob`):
+two matmul invariants (tensor_size1 = 0x1180, act regions at the two
+K-halves) whose ODU outputs are summed by an eltwise (z=N, elop_scale
+a=b=1, ODU NTHW_8 dense) writing the final row. `DpuMatMulSpec::
+k_chunks` reproduces the split (8960 → [4480, 4480]); at most TWO
+partials ever occur (ceil(16383/8192) = 2), so one eltwise suffices.
+
+### The eltwise add (the K-split combine), decoded from the oracle's task
+
+| field | value | source |
+|---|---|---|
+| `tensor_start` | operand B, (addr>>4)&0xFFFF | dpu.cpp:56-66 — for ELTWISE the input reloc targets tensor_start (R_VPU_LO_21_RSHIFT_4), NOT act_offset[0] |
+| `act_offset[0]` | **0 (never written for ELTWISE)** | the same arm; the oracle's combine task carries act0 = 0 verbatim |
+| `act_offset[1..3]` | operand B (raw low-21) | the input reloc |
+| `weight_start` (variant) | operand A, (addr>>4)&0xFFFF | dpu.cpp:242-249, the ELTWISE arm — operand A rides the WEIGHT pipeline |
+| `wt_offset` | 0 — "shouldn't be set for ELTWISE" | dpu.cpp:113-115 (no reloc emitted) |
+| `weight_size` / `weight_num` | operand A's ELEMENT count / z | the golden eltwise's 128/16 and the oracle's 64/64 — NOT the conv per-entry semantics |
+| `elops_wload` / `elop_scale` | 1 / a=b=1 (0x00010001) | the identity add |
+| `odu_cfg` | 0x04020004 — NTHW_8, dense, perm 0 | the eltwise CUBOID_8x16 class (the golden eltwise's own NTHW_8) |
+| PPE | ppe_scale_ctrl=3, ppe_fp_scale=1.0f, f16 convert+clamp | the ELTWISE-class static FP scale (configureFpPPE:88-94) |
+| topology | the eltwise CHAINS AFTER the last partial in the SAME DPU work item (next_sram_job) | the oracle's variant[1] → variant[2] chain; hardware-probed: as a SEPARATE work item the eltwise deterministically writes nothing (the first split emission failed exactly so — the fix was the chain + act0=0) |
+
+### The chained pair + the CMX budget
+
+`build_dpu_mm_blob(&[DpuMatMulSpec])` chains GEMM layers through
+CMX-resident intermediates (layer j's activation IS layer j-1's output
+region — both the ODU z-line write and the eltwise output are the dense
+[1,1,Z] layout, so the chaining contract holds for any multiple-of-16
+intermediate). **The real limiter is WEIGHTS, not K**: N*K*2 resident
+bytes per GEMM against the 1440-KiB workspace (~1.36 MiB free after the
+fixed map). The Qwen pair [1,1536]x[1536,8960] then [1,8960]x[8960,1536]
+needs 27.5 MB per GEMM — 20x over. The emitter asserts the budget and
+names the follow-up; the full-width pair needs the oracle's own answer:
+per-chunk weight STREAMING through double-buffered KG slots with
+barrier-gated re-fill DMAs + BARRIER REUSE (`zmm_k1536_n8960.blob` runs
+14 streaming tasks on SEVENTEEN virtual barriers — VpuTaskBarrierMap::
+next_same_id chains re-program physical barriers; our emitter uses the
+identity one-shot map and would need ~2 ids per chunk). That is rung 1b,
+spec'd by that blob.
+
+### Gates (all on /dev/accel/accel0, `zeolite exec-dpu-mm`)
+
+- **K=1536** (`ZEOLITE_MM_SPEC=1536x64`): [1,1536]x[1536,64] — 64/64
+  outputs BIT-EXACT vs the CPU GEMV reference. First run, no fixes.
+- **K=8960** (`ZEOLITE_MM_SPEC=8960x64`): [1,8960]x[8960,64] — the
+  Qwen down-projection K, as 2x4480 partials + eltwise — 64/64 BIT-EXACT
+  (after the eltwise chain fix above; the K=4480 single partial passes
+  standalone, which localized the bug to the combine).
+- **The chained pair** (`ZEOLITE_MM_PAIR=1536x208,208x1536`): up then
+  down, the intermediate CMX-resident — 1536/1536 BIT-EXACT. N=208 is
+  the largest CMX-resident intermediate (N=224 = 1.51 MB exceeds the
+  workspace; the assert names the streaming follow-up).
+- **Split + chain composition** (`ZEOLITE_MM_PAIR=64x192,192x64
+  ZEOLITE_MM_SPLIT=96`): the SECOND layer K-split inside a chained pair
+  — 64/64 BIT-EXACT.
+- Numerics: the chained contract is pseudorandom DYADIC weights
+  ([-8,8) x 2^-8) x integer inputs [-4,4) — every f32 partial sum exact
+  (numerator < 2^24) AND inside f16 range through two compounded gain
+  stages (the bare-integer contract overflows to inf at the second
+  layer: 192*49152 = 9.4M > 65504; the first pair emission failed
+  exactly there — ref NaN vs DPU +-65504 saturation).
+
+### What rung 2 (the SHAVE params emitter) needs from these structures
+
+- `DpuMatMulSpec { k, n }` + `k_chunks()` is the GEMM layer vocabulary;
+  the FFN assembly (rung 5) is `[..., Swish, ...]` around these layers —
+  Swish consumes/produces the SAME dense [1,1,Z] z-line CMX layout the
+  matmul chain uses (the eltwise output and ODU regions), so the SHAVE
+  task's MMIO descriptors can point at `MmLayerPlan::out_addr` regions
+  directly and the barrier plan extends with one wait/post pair per
+  kernel.
+- The eltwise-add task (gen_eltwise_add_*) is ALSO the residual-add
+  primitive rung 5 needs (attention output + residual), already
+  hardware-proven at z up to 1536-wide rows via the pair gate.
+- The K-split machinery is the template for any op whose internal
+  extent exceeds 8192: partial tasks + a combining eltwise, chained in
+  one work item.

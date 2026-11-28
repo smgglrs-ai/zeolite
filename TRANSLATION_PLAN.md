@@ -788,3 +788,70 @@ ONE all-DPU NPU workload. Remaining outside: MatMul/Reshape/Add away
 from the tail, multi-input heads, batch > 1, the multi-line z-line
 form (C_in > 16 non-multiples), eltwise reorders, and the op classes
 beyond conv/pool/head.
+
+## Stage 13-zk — the z=K multi-line MatMul (LLM ladder rung 1)
+
+**LANDED (2026-11-28).** The load-bearing increment between the conv
+chains and transformer FFNs (docs/llm-npu-gap.md §3.1/§4): a
+[1,K]x[K,N] GEMV at LLM widths on the NCE, hardware-verified
+bit-exactly. The stage-12 head framing read K as C_in×KY×KX — capped at
+K ≤ 225 by the 4-bit kernel extents; the z=K form dissolves the cap.
+
+**(a) The oracle** (the stage-12 vcl compiler-as-oracle harness at
+(K,N) = (1536,64)/(8960,64)/(1536,8960); fixtures
+`src/dpu_matmul_k1536_oracle_{invariant,variant}.bin`): the GEMV is a
+1x1-conv task with `tensor_size1.z = K` — K channels of dense z-lines at
+one spatial position, K f16 contiguous — `weight_size = K`,
+`weight_num = align16(N)`, and the CONV kernel_pad_cfg VERBATIM
+(0x40218220: the multi-line z MatMul needs NO register delta vs a conv;
+the K=256 N=10 blob's wt_dense=0 is small-N sparsity residue). **The K
+cap is `VPU_DIMENSION_LIMIT = 8192`** (nce_invariant.hpp:41; the
+register fields allow 16383): the oracle's own [1,8960]x[8960,64] splits
+into TWO z=4480 partial tasks + ONE ELTWISE add of the partials — the
+combine decoded field-by-field (operand A rides the WEIGHT pipeline via
+weight_start (addr>>4), operand B via tensor_start/act1..3 with
+act_offset[0] NEVER written for ELTWISE (dpu.cpp:56-66), odu NTHW_8
+dense, elop_scale a=b=1, ppe fp scale 1.0) and the eltwise CHAINS after
+the last partial in the same work item.
+
+**(b) The implementation**: `DpuTaskType::MatMul` (pure conv semantics
+at a 1x1 extent) + `src/workload_dpu_mm.rs` — `DpuMatMulSpec {k,n}` with
+`k_chunks()` (the 8192 split; at most 2 partials ever), the eltwise-add
+emitter, the CHAIN blob builder (intermediates CMX-resident: layer j's
+activation IS layer j-1's output region, valid for any multiple-of-16
+intermediate), the CMX-budget assert (weights are the real limiter:
+N*K*2 resident bytes vs ~1.36 MiB of workspace), and the split-aware
+CPU GEMV reference. `zeolite exec-dpu-mm` (ZEOLITE_MM_SPEC=KxN,
+ZEOLITE_MM_PAIR=KxN,KxN, ZEOLITE_MM_SPLIT probe hook).
+
+**(c) Gates** (on /dev/accel/accel0): K=1536 [1,1536]x[1536,64] — 64/64
+BIT-EXACT (first run); K=8960 [1,8960]x[8960,64] (the Qwen
+down-projection K; 2x4480 partials + eltwise) — 64/64 BIT-EXACT; the
+chained pair [1,1536]x[1536,208] -> [1,208]x[208,1536] — 1536/1536
+BIT-EXACT with the intermediate CMX-resident (208 = the largest
+CMX-resident intermediate; the full Qwen pair at 8960 needs 27.5 MB of
+weights per GEMM — the recorded rung-1b follow-up: the oracle's
+per-chunk weight STREAMING through double-buffered KG slots + barrier
+REUSE via VpuTaskBarrierMap::next_same_id, spec'd by
+zmm_k1536_n8960.blob's 17-barrier schedule for 14 streaming tasks);
+split+chain composition ([64->192(split)->64]) BIT-EXACT. Numerics: the
+chained contract is dyadic weights ([-8,8) x 2^-8) x integer inputs —
+f32-exact AND f16-in-range through two compounded gain stages (the
+integer contract overflows to inf at layer 2 of the pair).
+
+No-regression: exec/run-blob/exec-dpu/exec-dpu-gen (second + golden
+specs)/exec-dpu-zgroup/exec-shave/copy/copy2/copy3 PASS, all twelve
+compile fixtures + --npu-head PASS, `zeolite blob` sha256 unchanged
+(795525b2f699354495325f8232216045608c064dcd60e1f0627be7401ec46c96);
+320 tests green (313 + 7 new: the K=1536 oracle derived-field pin with
+the multicluster/swizzle residue documented, the K-cap/split table, the
+eltwise rule pins, the reference split-numerics + chain hand-checks,
+blob shapes, the CMX-budget rejection); fmt clean.
+
+The envelope now: GEMM chains [1,K]->[1,N] at any K ≤ 16383 (K > 8192
+K-split + eltwise), N bounded only by the CMX weight budget (208-wide
+intermediates in a resident pair), intermediates CMX-resident. Next on
+the ladder: rung 1b (weight streaming + barrier reuse — the full
+[1536,8960] pair), rung 2 (the SHAVE params emitter — swish first; the
+matmul chain's [1,1,Z] z-line CMX layout and the eltwise-add primitive
+are its integration points, see the derivation doc's rung-2 section).

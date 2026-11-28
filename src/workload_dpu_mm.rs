@@ -47,15 +47,18 @@
 //! not compiled here; `build_dpu_mm_blob` asserts the budget and names
 //! the limit in the panic.
 //!
-//! Numerics contract (the session standard): pseudorandom INTEGER f16
-//! weights in [-8,8] x inputs in [-4,4) — every product and every f32
-//! partial sum stays an exact integer below 2^24, so the f32
-//! accumulation is ORDER-INDEPENDENT and the only rounding is the
-//! single PPE f32->f16 convert per task. For K-split layers the
-//! partials' PPE f16 rounds intervene: the reference models the actual
-//! dataflow (each partial rounds to f16, the eltwise adds the widened
-//! f16 values in f32 and rounds once — f16(a)+f16(b) is exact in f32,
-//! so this equals IEEE f16 addition).
+//! Numerics contract (the session standard): pseudorandom DYADIC f16
+//! weights in [-8,8) x 2^-8 times integer inputs in [-4,4) — every
+//! product is an exact multiple of 2^-8 and every f32 partial sum's
+//! numerator stays below 2^24, so the f32 accumulation is
+//! ORDER-INDEPENDENT and the only rounding is each task's PPE f32->f16
+//! convert. The 2^-8 scale keeps CHAINED pairs inside f16's range (a
+//! bare-integer contract overflows to inf at the second layer of the
+//! Qwen-width pair). For K-split layers the partials' PPE f16 rounds
+//! intervene: the reference models the actual dataflow (each partial
+//! rounds to f16, the eltwise adds the widened f16 values in f32 and
+//! rounds once — f16(a)+f16(b) is exact in f32, so this equals IEEE f16
+//! addition).
 
 use crate::workload::{
     build_network_metadata, build_platform_info, build_version_note, DmaDescriptor40xx, TensorRef,
@@ -88,10 +91,16 @@ impl DpuMatMulSpec {
     /// the oracle blob's two z=4480 partials + eltwise add).
     pub fn k_chunks(&self) -> Vec<usize> {
         assert!(self.k >= 1, "empty K");
-        if self.k <= NCE_DIMENSION_LIMIT {
+        // ZEOLITE_MM_SPLIT=<n>: probe hook — force the split threshold
+        // (hardware bisection of the K-split + eltwise path at small K).
+        let cap = std::env::var("ZEOLITE_MM_SPLIT")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(NCE_DIMENSION_LIMIT);
+        if self.k <= cap {
             return vec![self.k];
         }
-        let n_splits = (self.k + NCE_DIMENSION_LIMIT - 1) / NCE_DIMENSION_LIMIT;
+        let n_splits = (self.k + cap - 1) / cap;
         let chunk = align_up((self.k + n_splits - 1) / n_splits, 16);
         let mut chunks = Vec::new();
         let mut left = self.k;
@@ -203,8 +212,10 @@ pub fn gen_eltwise_add_invariant(
     // (#E-97614, dpu.cpp:189-194 — the same rule as the conv invariant).
     r.tensor_mode = 0x0800 | ((((inv_addr >> 5) as u32) & 0xFFFF) << 16);
     r.elops_wload = 1; // ELTWISE workload
-    r.act_offset[0] = (a_addr & 0x1F_FFFF) as u32; // operand A
-    r.act_offset[1] = (b_addr & 0x1F_FFFF) as u32; // operand B
+                       // act_offset[0] stays 0: for ELTWISE the input reloc targets
+                       // tensor_start, NOT act_offset[0] (dpu.cpp:56-66 — the ELTWISE arm);
+                       // the oracle's combine task carries act_offset[0] = 0 verbatim.
+    r.act_offset[1] = (b_addr & 0x1F_FFFF) as u32; // operand B (the input)
     r.act_offset[2] = (b_addr & 0x1F_FFFF) as u32;
     r.act_offset[3] = (b_addr & 0x1F_FFFF) as u32;
     r.base_offset_a = 0x200; // pinned (dpu_invariant_rewriter.cpp:188)
@@ -281,17 +292,22 @@ pub fn gen_eltwise_add_variant(
 
 // --- the CPU reference + weights --------------------------------------------------
 
-/// Pseudorandom integer weight in [-8, 8] for GEMM `layer`'s [N,K]
-/// matrix (the numerics contract: every product and f32 sum stays an
-/// exact integer, so the accumulation is order-independent and the only
-/// rounding is the PPE f32->f16 convert).
+/// Pseudorandom dyadic weight in [-8, 8) x 2^-8 for GEMM `layer`'s
+/// [N,K] matrix — the CHAINED-GEMM numerics contract. With integer
+/// inputs in [-4, 4): every product is an exact multiple of 2^-8, every
+/// f32 partial sum's numerator stays below 2^24 (a two-layer chain at
+/// the Qwen widths compounds the gain: layer 0 peaks at 1536*32/256 =
+/// 192, layer 1 at 192*192*32/256 = 4608 — exact AND inside f16's
+/// 65504 range, where the integer contract would overflow to inf at
+/// layer 1: 192*49152 = 9.4M), so the accumulation is order-independent
+/// and the only rounding is each task's PPE f32->f16 convert.
 pub fn mm_weight(layer: usize, n: usize, k: usize) -> f32 {
     let mut state = (layer as u32).wrapping_mul(0x27D4_EB2F)
         ^ (n as u32).wrapping_mul(0x9E37_79B9)
         ^ (k as u32).wrapping_mul(0x85EB_CA6B);
     state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
     state ^= state >> 13;
-    ((state >> 8) % 17) as i32 as f32 - 8.0
+    (((state >> 8) % 17) as i32 - 8) as f32 / 256.0
 }
 
 /// The chained-GEMV CPU reference under the actual dataflow's numerics:
@@ -368,6 +384,19 @@ pub fn build_dpu_mm_blob(layers: &[DpuMatMulSpec], cfg: &DpuGenConfig) -> Vec<u8
         assert!(
             mm.k % 16 == 0 || mm.k <= 16,
             "layer {j}: K must be a multiple of 16 (the z-line granularity)"
+        );
+        assert!(
+            mm.k <= 16383,
+            "layer {j}: K exceeds the 14-bit tensor_size_z/workload_size_z fields"
+        );
+        // The 8192 policy cap means at most TWO partials for any legal K
+        // (ceil(16383/8192) = 2) — the single eltwise add combines
+        // partials[0] + partials[1]. More partials (reachable only via
+        // the ZEOLITE_MM_SPLIT probe hook) would need a chained add tree
+        // the real compiler never emits at these widths.
+        assert!(
+            mm.k_chunks().len() <= 2,
+            "layer {j}: >2 K-chunks — the real 8192 cap never produces this"
         );
         if j > 0 {
             assert_eq!(
@@ -523,7 +552,7 @@ pub fn build_dpu_mm_blob(layers: &[DpuMatMulSpec], cfg: &DpuGenConfig) -> Vec<u8
     let n_eltwise: usize = chunks.iter().filter(|c| c.len() > 1).count();
     let total_variants = total_partials + n_eltwise;
     let total_invariants = total_variants; // every task owns its invariant
-    let total_dpu_wis = layers.len() + n_eltwise; // partial-chain + eltwise per split layer
+    let total_dpu_wis = layers.len(); // ONE work item per layer (partials + eltwise chained)
     let variant_base = 0x4020_ca40u64;
     let invariant_base = 0x4020_6540u64;
     assert!(
@@ -563,7 +592,11 @@ pub fn build_dpu_mm_blob(layers: &[DpuMatMulSpec], cfg: &DpuGenConfig) -> Vec<u8
         } else {
             1u64 << b_out[j]
         };
-        // the partial chain (one work item, next_sram_job linked)
+        // the partial chain (one work item, next_sram_job linked); for a
+        // SPLIT layer the eltwise add chains AFTER the last partial in
+        // the SAME work item — the oracle's own structure (its
+        // variant[1] carries next_sram_job into the eltwise variant[2])
+        let chain_len = s + usize::from(s > 1); // partials + the eltwise
         for (p, &chunk) in chunks[j].iter().enumerate() {
             let spec = mm.partial_spec(chunk);
             let task = DpuTaskCfg {
@@ -573,7 +606,7 @@ pub fn build_dpu_mm_blob(layers: &[DpuMatMulSpec], cfg: &DpuGenConfig) -> Vec<u8
                 wait_mask_lo: wait_mask,
                 post_mask_lo: post_mask,
                 deprecated_pad: reduce_wait_mask(wait_mask),
-                next_variant_addr: if p + 1 < s {
+                next_variant_addr: if p + 1 < chain_len {
                     Some(variant_base + slot_off(var_slot + 1))
                 } else {
                     None
@@ -600,7 +633,7 @@ pub fn build_dpu_mm_blob(layers: &[DpuMatMulSpec], cfg: &DpuGenConfig) -> Vec<u8
                 wait_mask_lo: wait_mask,
                 post_mask_lo: post_mask,
                 deprecated_pad: reduce_wait_mask(wait_mask),
-                next_variant_addr: None,
+                next_variant_addr: None, // the eltwise terminates the chain
             };
             let inv_addr = invariant_base + 352 * inv_idx as u64;
             let a_addr = plans[j].partials[0].odu_out_addr;
@@ -610,7 +643,6 @@ pub fn build_dpu_mm_blob(layers: &[DpuMatMulSpec], cfg: &DpuGenConfig) -> Vec<u8
             invariant_blobs.push(to_bytes_inv(&inv));
             let var = gen_eltwise_add_variant(mm.n, a_addr, &task, inv_addr);
             variant_blobs.push((var_slot, to_bytes_var(&var)));
-            dpu_wi_slots.push(variant_base + slot_off(var_slot));
             inv_idx += 1;
             var_slot += 1;
         }
@@ -1602,7 +1634,7 @@ mod tests {
         assert_eq!(u32_at(ib, 40), 0x4001, "tensor 1x1");
         assert_eq!(u32_at(ib, 44), 0x40, "z = 64");
         assert_eq!(u32_at(ib, 48), 0x3f68, "tensor_start = B>>4");
-        assert_eq!(u32_at(ib, 68), 0x3f600, "act0 = A");
+        assert_eq!(u32_at(ib, 68), 0, "act0 unset for ELTWISE (dpu.cpp:56-66)");
         assert_eq!(u32_at(ib, 72), 0x3f680, "act1 = B");
         assert_eq!(u32_at(ib, 64), 1, "elops_wload");
         assert_eq!(u32_at(ib, 92), 0, "wt_offset unset for ELTWISE");
