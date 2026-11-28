@@ -1170,10 +1170,7 @@ impl HostParsedInferenceManager {
         // catch (const DriverError &) -> nullptr (:514-517).
         match self.acquire_inner() {
             Ok(hpi) => hpi,
-            Err(e) => {
-                eprintln!("ZDEBUG: acquire_inner error: {e:?}");
-                None
-            }
+            Err(_) => None,
         }
     }
 
@@ -1741,13 +1738,11 @@ impl ElfParser {
             buffers.reserve(ptrs.len());
 
             if ptrs.len() != buffers.len() {
-                eprintln!("ZDEBUG: get_device_buffers len mismatch: {} ptrs vs {} buffers", ptrs.len(), buffers.len());
                 return false;
             }
 
             for i in 0..ptrs.len() {
                 let Some(bo) = self.ctx.find_buffer_object(ptrs[i] as *const c_void) else {
-                    eprintln!("ZDEBUG: user buffer not found: {:#x}", ptrs[i]);
                     return false; // "Failed to find a user buffer" (:979-981).
                 };
 
@@ -1802,10 +1797,7 @@ impl ElfParser {
             profiling_device_buffers,
         ) {
             Ok(()) => true,
-            Err(err) => {
-                eprintln!("ZDEBUG: apply_input_output error: {err:?}");
-                false
-            }
+            Err(_err) => false,
         }
     }
 
@@ -1821,19 +1813,12 @@ impl ElfParser {
         profiling_query: Option<&GraphProfilingQuery>,
         optimize_for_dynamic_shapes: bool,
     ) -> Option<Arc<VpuInferenceExecute>> {
-        eprintln!("ZDEBUG: create_inference_execute_command entry");
-        let cmd_hpi = self.hpi_manager.acquire()?; // ZDEBUG
+        let cmd_hpi = self.hpi_manager.acquire()?;
         // "Failed to acquire HostParsedInference" (:1060-1063) — None above.
 
         let mut bos: Vec<Arc<VpuBufferObject>> = Vec::new();
         let hpi_buffer = cmd_hpi.get_parsed_inference();
-        let bo = match self.find_buffer(hpi_buffer.cpu_addr() as usize) {
-            Some(b) => b,
-            None => {
-                eprintln!("ZDEBUG: hpi_buffer not found: {:?}", hpi_buffer.cpu_addr());
-                return None;
-            }
-        };
+        let bo = self.find_buffer(hpi_buffer.cpu_addr() as usize)?; // (:1067-1071)
         bos.push(bo);
 
         for buffer in cmd_hpi.get_allocated_buffers() {
@@ -1844,13 +1829,7 @@ impl ElfParser {
                 continue;
             }
 
-            let bo = match self.find_buffer(buffer.cpu_addr() as usize) {
-                Some(b) => b,
-                None => {
-                    eprintln!("ZDEBUG: allocated buffer not found: {:?} size {}", buffer.cpu_addr(), buffer.size());
-                    return None;
-                }
-            };
+            let bo = self.find_buffer(buffer.cpu_addr() as usize)?; // (:1081-1085)
             bos.push(bo);
         }
 

@@ -2812,10 +2812,6 @@ impl VpuxLoader {
     ) -> Result<(), LoaderError> {
         for &relocation_section_idx in &self.jit_relocations {
             let reloc_sec_hdr = self.reader.get_shdr(relocation_section_idx)?;
-            eprintln!(
-                "ZDEBUG: jit reloc section {relocation_section_idx} ({})",
-                self.reader.section_name(relocation_section_idx).unwrap_or("?")
-            );
 
             // vpux_loader.cpp:1453-1455
             let sym_tab_idx = reloc_sec_hdr.sh_link;

@@ -527,8 +527,7 @@ fn main() {
                 output_name: "output",
                 random_post_act_weights: std::env::var("ZEOLITE_FFN_RANDOM").is_ok(),
             };
-            let blob =
-                zeolite::workload_shave_act::build_ffn_blob(&layers, &cfg);
+            let blob = zeolite::workload_shave_act::build_ffn_blob(&layers, &cfg);
             let ctx = open_vpu_context("exec-shave-act");
             let ok = run_ffn_blob(&ctx, &blob, &layers, &cfg);
             println!("exec-shave-act ({label}): {}", ok_str(ok));
@@ -1432,12 +1431,14 @@ fn ffn_layers_from_env() -> (Vec<zeolite::workload_shave_act::FfnLayer>, String)
         let l = match entry {
             Entry::Mm(mm) => FfnLayer::MatMul(mm),
             Entry::Swish => FfnLayer::Swish {
-                n: at.or(width)
+                n: at
+                    .or(width)
                     .expect("a leading swish needs an explicit width (use swish@N)"),
                 beta: 1.0,
             },
             Entry::Rms => FfnLayer::RmsNorm {
-                n: at.or(width)
+                n: at
+                    .or(width)
                     .expect("a leading rms needs an explicit width (use rms@N)"),
                 eps: 0.0009765625,
             },
@@ -1476,7 +1477,9 @@ fn run_ffn_blob(
         // values (the kernel-model probe harness).
         let mut input_f16 = vec![0u16; in_bytes / 2];
         if let Ok(v) = std::env::var("ZEOLITE_FFN_INPUT") {
-            let path = v.strip_prefix("file:").expect("ZEOLITE_FFN_INPUT=file:<path>");
+            let path = v
+                .strip_prefix("file:")
+                .expect("ZEOLITE_FFN_INPUT=file:<path>");
             let b = std::fs::read(path).expect("ZEOLITE_FFN_INPUT file");
             assert_eq!(b.len(), in_bytes, "ZEOLITE_FFN_INPUT file size");
             for (k, c) in input_f16.iter_mut().enumerate() {
