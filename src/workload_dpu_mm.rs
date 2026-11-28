@@ -42,10 +42,11 @@
 //! all bootstrap-DMA'd resident): the workspace is 1440 KiB
 //! (vpu_cmx_info_40xx.h VPU_WORKSPACE_SIZE) minus the fixed map head
 //! (~0x18600 B), so ~1.36 MiB. GEMMs whose weights exceed it need
-//! per-chunk weight STREAMING (the oracle's double-buffered KG slots +
-//! barrier-gated re-fill DMAs) — recorded as the follow-up increment,
-//! not compiled here; `build_dpu_mm_blob` asserts the budget and names
-//! the limit in the panic.
+//! per-chunk weight STREAMING — RUNG 1b, LANDED (see
+//! `DpuMatMulSpec::stream` and the "The streamed z MatMul (rung 1b)"
+//! section of docs/dpu-field-derivation.md for the full decode of the
+//! oracle's 17-barrier schedule); the resident emitter (`stream: None`)
+//! still asserts the budget and names the limit in the panic.
 //!
 //! Numerics contract (the session standard): pseudorandom DYADIC f16
 //! weights in [-8,8) x 2^-8 times integer inputs in [-4,4) — every
@@ -89,11 +90,28 @@ pub struct DpuMatMulSpec {
     pub m: usize,
     pub k: usize,
     pub n: usize,
+    /// RUNG 1b — WEIGHT STREAMING (the oracle's own answer to GEMMs whose
+    /// N*K*2 resident bytes exceed the ~1.36-MiB CMX workspace,
+    /// `zmm_k1536_n8960.blob`'s 17-barrier schedule — see the module doc
+    /// below): `Some(chunk_n)` streams the N axis in chunks of `chunk_n`
+    /// outputs through DOUBLE-BUFFERED KG data+table slot pairs, the
+    /// chunk i+1 re-fill DMA gated on chunk i-1's completion barrier.
+    /// None (the default) = the resident form (all weights CMX-resident
+    /// at bootstrap, the rung-1 emission, unchanged).
+    ///
+    /// Emitted by `build_ffn_blob` (the chain builder that carries the
+    /// barrier fusion); `build_dpu_mm_blob` asserts it away.
+    pub stream: Option<usize>,
 }
 
 impl Default for DpuMatMulSpec {
     fn default() -> Self {
-        DpuMatMulSpec { m: 1, k: 16, n: 16 }
+        DpuMatMulSpec {
+            m: 1,
+            k: 16,
+            n: 16,
+            stream: None,
+        }
     }
 }
 
@@ -122,6 +140,32 @@ impl DpuMatMulSpec {
             left -= c;
         }
         chunks
+    }
+
+    /// The N-chunk split for a STREAMED layer (rung 1b): N in equal
+    /// chunks of `stream` outputs. The oracle's own chunk at
+    /// [1,1536]x[1536,8960] is 160 wide (weight_num = 0xa0) — 640 per
+    /// 4-cluster round, 160 per cluster; our single-cluster budget picks
+    /// the chunk so TWO KG data slots (2 x chunk_n x K x 2 bytes) fit
+    /// the workspace. Rules enforced: chunk_n a multiple of 16 (the
+    /// z-line/KG granularity) and N an exact multiple (uniform chunks —
+    /// every oracle chunk is uniform too).
+    pub fn n_chunks(&self) -> Vec<usize> {
+        let chunk_n = self.stream.expect("n_chunks: not a streamed layer");
+        assert!(
+            chunk_n % 16 == 0 && chunk_n >= 16,
+            "stream chunk must be a multiple of 16 (the z-line granularity)"
+        );
+        assert!(
+            chunk_n <= 8192,
+            "stream chunk exceeds the 13-bit te z fields"
+        );
+        assert!(
+            self.n % chunk_n == 0,
+            "streamed N ({}) must be an exact multiple of the chunk ({chunk_n})",
+            self.n
+        );
+        vec![chunk_n; self.n / chunk_n]
     }
 
     /// The partial-p CONV spec (the matmul task class: 1x1 kernel over a
@@ -408,6 +452,11 @@ pub fn matmul_reference(layers: &[DpuMatMulSpec], input_f16: &[u16]) -> Vec<u16>
 pub fn build_dpu_mm_blob(layers: &[DpuMatMulSpec], cfg: &DpuGenConfig) -> Vec<u8> {
     assert!(!layers.is_empty(), "at least one GEMM layer");
     for (j, mm) in layers.iter().enumerate() {
+        assert!(
+            mm.stream.is_none(),
+            "layer {j}: streamed layers (stream = Some(chunk_n)) are emitted by \
+             build_ffn_blob — the rung-1b chain builder"
+        );
         assert!(
             mm.k % 16 == 0 || mm.k <= 16,
             "layer {j}: K must be a multiple of 16 (the z-line granularity)"
@@ -1402,6 +1451,7 @@ mod tests {
             m: 1,
             k: 1536,
             n: 64,
+            stream: None,
         };
         let spec = mm.partial_spec(1536);
         // the oracle's placement: act 0x40224000, ODU 0x40224c00, KG
@@ -1522,7 +1572,8 @@ mod tests {
             DpuMatMulSpec {
                 m: 1,
                 k: 1536,
-                n: 64
+                n: 64,
+                stream: None,
             }
             .k_chunks(),
             vec![1536]
@@ -1531,7 +1582,8 @@ mod tests {
             DpuMatMulSpec {
                 m: 1,
                 k: 8192,
-                n: 64
+                n: 64,
+                stream: None,
             }
             .k_chunks(),
             vec![8192]
@@ -1540,7 +1592,8 @@ mod tests {
             DpuMatMulSpec {
                 m: 1,
                 k: 8960,
-                n: 64
+                n: 64,
+                stream: None,
             }
             .k_chunks(),
             vec![4480, 4480],
@@ -1550,7 +1603,8 @@ mod tests {
             DpuMatMulSpec {
                 m: 1,
                 k: 16384,
-                n: 64
+                n: 64,
+                stream: None,
             }
             .k_chunks(),
             vec![8192, 8192]
@@ -1560,7 +1614,8 @@ mod tests {
             DpuMatMulSpec {
                 m: 1,
                 k: 8208,
-                n: 64
+                n: 64,
+                stream: None,
             }
             .k_chunks(),
             vec![
@@ -1605,8 +1660,18 @@ mod tests {
     #[test]
     fn reference_chain_hand_check() {
         let layers = [
-            DpuMatMulSpec { m: 1, k: 16, n: 16 },
-            DpuMatMulSpec { m: 1, k: 16, n: 16 },
+            DpuMatMulSpec {
+                m: 1,
+                k: 16,
+                n: 16,
+                stream: None,
+            },
+            DpuMatMulSpec {
+                m: 1,
+                k: 16,
+                n: 16,
+                stream: None,
+            },
         ];
         let input: Vec<u16> = (0..16)
             .map(|i| crate::workload_dpu::f32_to_f16_bits_generic_pub((i % 5) as f32 - 2.0))
@@ -1649,6 +1714,7 @@ mod tests {
                 m: 1,
                 k: 1536,
                 n: 64,
+                stream: None,
             }],
             &cfg,
         );
@@ -1665,6 +1731,7 @@ mod tests {
                 m: 1,
                 k: 8960,
                 n: 64,
+                stream: None,
             }],
             &cfg,
         );
@@ -1689,11 +1756,13 @@ mod tests {
                     m: 1,
                     k: 1536,
                     n: 192,
+                    stream: None,
                 },
                 DpuMatMulSpec {
                     m: 1,
                     k: 192,
                     n: 1536,
+                    stream: None,
                 },
             ],
             &cfg,
@@ -1724,6 +1793,7 @@ mod tests {
                 m: 1,
                 k: 1536,
                 n: 8960,
+                stream: None,
             }],
             &cfg,
         );

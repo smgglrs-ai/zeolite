@@ -550,6 +550,19 @@ pub struct FfnConfig<'a> {
     /// dyadic rows everywhere (the honest diagnostic — the exec
     /// harness reports the mismatch count, expected 1-ulp class).
     pub random_post_act_weights: bool,
+    /// RUNG 1b (gate c): GEMM layers whose OUTPUT feeds an act kernel
+    /// use the SPARSE integer class — <=4 nonzeros in {-1, +1} per row
+    /// (hot positions keyed by (j, n)) — so the row sum stays an
+    /// integer <= 4*max|x| with K in the thousands. The rung-2 dense
+    /// {-1,0,1} class overflows the swish kernel's pinned input band
+    /// ([0, +-2048] f16-exact integers; pinned bit-exact only on
+    /// [-32, 31]) at LLM widths: a 1536-term dense row of +-1 x
+    /// integer inputs reaches the hundreds and the model leaves the
+    /// probed domain. The FULL-WIDTH FFN gate (up 1536->8960, swish,
+    /// down 8960->1536) sets this — the same class workload_layer.rs's
+    /// Wup uses ("Wup rows carry <=8 nonzeros in {-1,0,1}: |up_out| <=
+    /// 16 — inside the swish kernel's probed integer band").
+    pub sparse_feeds_act: bool,
 }
 
 impl<'a> Default for FfnConfig<'a> {
@@ -558,6 +571,7 @@ impl<'a> Default for FfnConfig<'a> {
             input_name: "input",
             output_name: "output",
             random_post_act_weights: false,
+            sparse_feeds_act: false,
         }
     }
 }
@@ -581,6 +595,28 @@ pub fn ffn_weight(layers: &[FfnLayer], j: usize, n: usize, k: usize, cfg: &FfnCo
         .map(|l| matches!(l, FfnLayer::Swish { .. } | FfnLayer::RmsNorm { .. }))
         .unwrap_or(false);
     if feeds_act {
+        if cfg.sparse_feeds_act {
+            // RUNG 1b — the SPARSE integer class: <=4 nonzeros in
+            // {-1, +1} per row, hot positions keyed by (j, n) only (the
+            // same key discipline as the one-hot class — k must not
+            // move the hot slots). |row| <= 4*max|x| for ANY K — the
+            // full-width FFN's swish-input band (workload_layer.rs's
+            // Wup class).
+            let row_len = layers[j].k();
+            let mut state =
+                (j as u32).wrapping_mul(0x27D4_EB2F) ^ (n as u32).wrapping_mul(0x9E37_79B9);
+            let mut w = 0.0f32;
+            for _ in 0..4 {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                state ^= state >> 13;
+                let hot = (state as usize) % row_len;
+                let val = if (state >> 31) & 1 == 1 { 1.0 } else { -1.0 };
+                if hot == k {
+                    w += val;
+                }
+            }
+            return w;
+        }
         // Dense {-1, 0, 1}: the row is an integer (exact in f16 up to
         // +/-2048; the chain asserts the row bound).
         let mut state = (j as u32).wrapping_mul(0x27D4_EB2F)
@@ -929,10 +965,12 @@ pub fn build_ffn_blob(layers: &[FfnLayer], cfg: &FfnConfig) -> Vec<u8> {
     }
 
     // --- the CMX plan (bump after the golden map, 64-B aligned) ------------------
-    let mut cursor = 0x18600u64;
-    let mut next = |size: usize| -> u64 {
-        let a = VPU_WORKSPACE_BASE + cursor;
-        cursor += align_up(size.max(64), 64) as u64;
+    // The bump cursor in a Cell so the budget asserts can read it while
+    // the `next` allocator closure is live.
+    let cursor = std::cell::Cell::new(0x18600u64);
+    let next = |size: usize| -> u64 {
+        let a = VPU_WORKSPACE_BASE + cursor.get();
+        cursor.set(cursor.get() + align_up(size.max(64), 64) as u64);
         a
     };
     let k0 = layers[0].k();
@@ -946,6 +984,68 @@ pub fn build_ffn_blob(layers: &[FfnLayer], cfg: &FfnConfig) -> Vec<u8> {
             _ => vec![],
         })
         .collect();
+    // RUNG 1b — the streamed layers' N-chunk tables (DpuMatMulSpec::
+    // stream = Some(chunk_n); the resident layers keep n_chunks empty).
+    let n_chunks: Vec<Vec<usize>> = layers
+        .iter()
+        .map(|l| match l {
+            FfnLayer::MatMul(m) => m.stream.map(|_| m.n_chunks()).unwrap_or_default(),
+            _ => vec![],
+        })
+        .collect();
+    let any_stream = n_chunks.iter().any(|c| !c.is_empty());
+    for (j, layer) in layers.iter().enumerate() {
+        if let FfnLayer::MatMul(mm) = layer {
+            if mm.stream.is_some() {
+                assert!(
+                    mm.m <= 1,
+                    "layer {j}: streamed layers are the M=1 GEMV form (the oracle's \
+                     streaming schedule has no M>1 example)"
+                );
+                let n_panes = (mm.n + 8191) / 8192;
+                let pane_w = mm.n / n_panes.max(1);
+                assert!(
+                    mm.n % n_panes == 0 && pane_w % mm.stream.unwrap() == 0 && pane_w <= 8192,
+                    "layer {j}: streamed N={} does not split into <=8192-wide te panes \
+                     at chunk {} (the te z fields are 13-bit)",
+                    mm.n,
+                    mm.stream.unwrap()
+                );
+            }
+        }
+    }
+    // The SHARED double-buffered slot pairs (the oracle's KG data slots
+    // at CMX+0x20000/+0x98000 and table slots at +0x110000/+0x118000,
+    // one pair reused by every chunk of every streamed layer — sized to
+    // the largest chunk x K-chunk product over the chain; the barrier
+    // chain serializes the layers' slot use, layer j's first re-fill
+    // gated on b_out(j-1)).
+    let max_data_slot = layers
+        .iter()
+        .zip(&chunks)
+        .zip(&n_chunks)
+        .filter_map(|((l, kchs), nchs)| match l {
+            FfnLayer::MatMul(m) if !nchs.is_empty() => {
+                // ONE chunk's KG data (the slot is re-filled per chunk —
+                // the double-buffered pair holds two chunks at a time).
+                Some(kchs.iter().copied().max().unwrap() * m.stream.unwrap() * 2)
+            }
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0);
+    let max_table_slot = n_chunks
+        .iter()
+        .flatten()
+        .map(|c| align_up(*c, 16) * 16)
+        .max()
+        .unwrap_or(0);
+    let mut data_slots = [0u64; 2];
+    let mut table_slots = [0u64; 2];
+    if any_stream {
+        data_slots = [next(max_data_slot), next(max_data_slot)];
+        table_slots = [next(max_table_slot), next(max_table_slot)];
+    }
     // Per-layer plan pieces.
     struct LayerPlan {
         act_addr: u64,
@@ -953,12 +1053,87 @@ pub fn build_ffn_blob(layers: &[FfnLayer], cfg: &FfnConfig) -> Vec<u8> {
         out_addr: u64,
         act: Option<ShaveActSpec>,
         gamma_addr: u64,
+        /// Streamed layers: the per-chunk te slices (within-pane z0 per
+        /// FLAT chunk index = partial-major, n-chunk-minor) + the pane
+        /// width (te_dim z = pane_w-1; the pane base is baked into each
+        /// chunk's odu_out_addr).
+        stream_z0: Vec<u32>,
+        pane_w: usize,
+        /// Streamed K-split layers: the per-partial ODU output regions
+        /// (the eltwise operands).
+        out_p: Vec<u64>,
     }
     let mut plans: Vec<LayerPlan> = Vec::with_capacity(layers.len());
     let mut gamma_regions: Vec<Option<(u64, usize)>> = Vec::with_capacity(layers.len()); // (addr, layer)
     for (j, layer) in layers.iter().enumerate() {
         let act_addr = act_regions[j];
         match layer {
+            FfnLayer::MatMul(mm) if mm.stream.is_some() => {
+                // RUNG 1b — the streamed layer: N chunked through the
+                // shared double-buffered KG slot pairs, one
+                // invariant+variant per FLAT chunk (partial-major,
+                // n-chunk-minor) chained via next_sram_job like the
+                // oracle's 14-variant chain. The ODU output lands by te
+                // SLICE: each chunk's te_beg/te_end z address its
+                // within-pane slice of the (per-partial) output region —
+                // the same te_beg-z mechanism the oracle uses for its
+                // per-cluster N-slices — with the region split into
+                // <=8192-wide PANES because the te z fields are 13-bit
+                // (N=8960 = 2 panes x 4480, exactly the oracle's own
+                // chunk-buffer width).
+                let s = chunks[j].len();
+                let nc = n_chunks[j].len();
+                let n_panes = (mm.n + 8191) / 8192;
+                let pane_w = mm.n / n_panes;
+                let out_p: Vec<u64> = (0..s).map(|_| next(align_up(mm.n, 16) * 2)).collect();
+                let out_addr = if s > 1 {
+                    next(align_up(mm.n, 16) * 2)
+                } else {
+                    out_p[0]
+                };
+                let mut partials = Vec::with_capacity(s * nc);
+                let mut stream_z0 = Vec::with_capacity(s * nc);
+                let mut k_off = 0usize;
+                for (p, &kch) in chunks[j].iter().enumerate() {
+                    for c in 0..nc {
+                        let f = partials.len();
+                        let o = c * mm.stream.unwrap(); // global output offset
+                        let pane = o / pane_w;
+                        partials.push(DpuCmxPlan {
+                            invariant_addr: 0x4020_6540, // patched below (bump base when streamed)
+                            invariant_count: 0,
+                            variant_addr: 0x4020_ca40,
+                            variant_count: 0,
+                            // partial p reads the act at its K offset
+                            // (the resident K-split rule).
+                            act_addr: act_addr + (k_off * 2) as u64,
+                            act_region_bytes: kch * 2,
+                            // the chunk's ODU target: the partial's out
+                            // region + the pane base.
+                            odu_out_addr: out_p[p] as u64 + (pane * pane_w * 2) as u64,
+                            // the double-buffered KG slots (the oracle's
+                            // +0x20000/+0x98000 pair).
+                            wt_base: data_slots[f % 2] - 0x240,
+                            kg_data_off: 0x240,
+                            kg_table_addr: table_slots[f % 2],
+                        });
+                        stream_z0.push((o % pane_w) as u32);
+                    }
+                    k_off += kch;
+                }
+                let _ = k_off;
+                plans.push(LayerPlan {
+                    act_addr,
+                    partials,
+                    out_addr,
+                    act: None,
+                    gamma_addr: 0,
+                    stream_z0,
+                    pane_w,
+                    out_p,
+                });
+                act_regions.push(out_addr);
+            }
             FfnLayer::MatMul(mm) => {
                 let s = chunks[j].len();
                 let mut partials = Vec::with_capacity(s);
@@ -994,6 +1169,9 @@ pub fn build_ffn_blob(layers: &[FfnLayer], cfg: &FfnConfig) -> Vec<u8> {
                     out_addr,
                     act: None,
                     gamma_addr: 0,
+                    stream_z0: vec![],
+                    pane_w: 0,
+                    out_p: vec![],
                 });
                 act_regions.push(out_addr);
             }
@@ -1005,6 +1183,9 @@ pub fn build_ffn_blob(layers: &[FfnLayer], cfg: &FfnConfig) -> Vec<u8> {
                     out_addr: out,
                     act: Some(ShaveActSpec::swish(*n, act_addr, out).with_beta(*beta)),
                     gamma_addr: 0,
+                    stream_z0: vec![],
+                    pane_w: 0,
+                    out_p: vec![],
                 });
                 act_regions.push(out);
             }
@@ -1018,6 +1199,9 @@ pub fn build_ffn_blob(layers: &[FfnLayer], cfg: &FfnConfig) -> Vec<u8> {
                     out_addr: out,
                     act: Some(ShaveActSpec::rms_norm(*n, act_addr, out, gamma, *eps)),
                     gamma_addr: gamma,
+                    stream_z0: vec![],
+                    pane_w: 0,
+                    out_p: vec![],
                 });
                 act_regions.push(out);
             }
@@ -1028,10 +1212,11 @@ pub fn build_ffn_blob(layers: &[FfnLayer], cfg: &FfnConfig) -> Vec<u8> {
     let range_cmx = next(40 * n_acts);
     let invo_cmx = next(96 * n_acts);
     assert!(
-        cursor <= 0x168000 - 64,
-        "CMX budget exceeded: the FFN chain needs {cursor:#x} bytes of the 1440-KiB workspace \
-         (the WEIGHTS are the budget — N*K*2 resident bytes per GEMM; larger chains need the \
-         oracle's per-chunk weight streaming, the recorded rung-1b increment)"
+        cursor.get() <= 0x168000 - 64,
+        "CMX budget exceeded: the chain needs {} bytes of the 1440-KiB workspace \
+         (the WEIGHTS are the budget — resident GEMMs need N*K*2 bytes; stream them via \
+         DpuMatMulSpec::stream, the rung-1b mechanism)",
+        cursor.get()
     );
 
     // --- the constant section: per-partial KG data + tables, gammas ----------------
@@ -1048,6 +1233,54 @@ pub fn build_ffn_blob(layers: &[FfnLayer], cfg: &FfnConfig) -> Vec<u8> {
     for (j, layer) in layers.iter().enumerate() {
         let mut pj = Vec::new();
         if let FfnLayer::MatMul(mm) = layer {
+            if !n_chunks[j].is_empty() {
+                // RUNG 1b — the streamed constant layout: one KG data +
+                // table pair PER FLAT CHUNK, the chunk's rows = output
+                // channels [c*chunk_n, (c+1)*chunk_n) of partial p's
+                // K-range (the re-fill DMA fetches exactly this pair
+                // into the double-buffered slot).
+                let nc = n_chunks[j].len();
+                let chunk_n = mm.stream.unwrap();
+                let mut k_off = 0usize;
+                for &kch in &chunks[j] {
+                    for c in 0..nc {
+                        let kg_count = chunk_n;
+                        let kg_stride = kch * 2;
+                        let kg_data_off = align_up(constant.len(), 64);
+                        constant.resize(kg_data_off + kg_count * kg_stride, 0);
+                        for e in 0..kg_count {
+                            let n = c * chunk_n + e;
+                            for k in 0..kch {
+                                let off = kg_data_off + kg_stride * e + 2 * k;
+                                let bits = crate::workload_dpu::f32_to_f16_bits_generic_pub(
+                                    ffn_weight(layers, j, n, k_off + k, cfg),
+                                );
+                                constant[off..off + 2].copy_from_slice(&bits.to_le_bytes());
+                            }
+                        }
+                        let kg_table_off = align_up(constant.len(), 64);
+                        constant.resize(kg_table_off + kg_count * 16, 0);
+                        for e in 0..kg_count {
+                            let off = kg_table_off + 16 * e;
+                            let data_off = 0x240 + kg_stride * e;
+                            constant[off..off + 4]
+                                .copy_from_slice(&(data_off as u32).to_le_bytes());
+                            constant[off + 4..off + 8]
+                                .copy_from_slice(&0x00ff_ffffu32.to_le_bytes());
+                            constant[off + 8..off + 12].copy_from_slice(&1.0f32.to_le_bytes());
+                            constant[off + 12..off + 16].copy_from_slice(&0u32.to_le_bytes());
+                        }
+                        pj.push(KgPlacement {
+                            kg_data_off,
+                            kg_table_off,
+                        });
+                    }
+                    k_off += kch;
+                }
+                let _ = k_off;
+                kg.push(pj);
+                continue;
+            }
             let mut k_off = 0usize;
             for &chunk in &chunks[j] {
                 let kg_count = align_up(mm.n.max(1), 16);
@@ -1102,11 +1335,33 @@ pub fn build_ffn_blob(layers: &[FfnLayer], cfg: &FfnConfig) -> Vec<u8> {
     // --- barrier plan ---------------------------------------------------------------
     // b0=0 tick, b1=1 inputs+weights+gammas; per layer: b_part(j)?, b_out(j)
     // (matmul) or b_act(j) (act kernel); b_final last.
+    // A STREAMED layer carries the oracle's fused chain: b_w(j) (its
+    // chunk-0 weight fills) + one b_c(j,f) per FLAT chunk (variant f's
+    // post, FUSED with chunk f+1's table-fill post — the producer count
+    // merges them, exactly the oracle's "chunk done == next chunk
+    // ready" real-id fusion); b_out(j) is the last chunk's b_c (unsplit)
+    // or the eltwise's post (split).
     let mut bid = 2u64;
     let mut b_part = vec![0u64; layers.len()];
     let mut b_out = vec![0u64; layers.len()];
+    let mut b_w = vec![0u64; layers.len()];
+    let mut b_c: Vec<Vec<u64>> = vec![vec![]; layers.len()];
     for j in 0..layers.len() {
         match &layers[j] {
+            FfnLayer::MatMul(m) if m.stream.is_some() => {
+                b_w[j] = bid;
+                bid += 1;
+                for _ in 0..plans[j].partials.len() {
+                    b_c[j].push(bid);
+                    bid += 1;
+                }
+                if chunks[j].len() > 1 {
+                    b_out[j] = bid;
+                    bid += 1;
+                } else {
+                    b_out[j] = *b_c[j].last().unwrap();
+                }
+            }
             FfnLayer::MatMul(m) if chunks[j].len() > 1 => {
                 b_part[j] = bid;
                 bid += 1;
@@ -1130,24 +1385,65 @@ pub fn build_ffn_blob(layers: &[FfnLayer], cfg: &FfnConfig) -> Vec<u8> {
     // --- the DPU tasks ---------------------------------------------------------------
     let slot_off = |v: usize| -> u64 { align_up(224 * v, 64) as u64 };
     let total_partials: usize = chunks.iter().map(|c| c.len()).sum();
+    // One variant per task: per matmul layer, the FLAT chunk count
+    // (resident: the K-split partials; streamed: partials x n-chunks,
+    // plans[j].partials.len()) plus the eltwise when K-split.
+    let total_variants: usize = (0..layers.len())
+        .map(|j| match &layers[j] {
+            FfnLayer::MatMul(_) => plans[j].partials.len() + usize::from(chunks[j].len() > 1),
+            _ => 0,
+        })
+        .sum();
     let n_eltwise: usize = chunks.iter().filter(|c| c.len() > 1).count();
-    let total_variants = total_partials + n_eltwise;
     let total_invariants = total_variants;
     let n_dpu_wis = layers
         .iter()
         .filter(|l| matches!(l, FfnLayer::MatMul(_)))
         .count();
     let n_shv_wis = usize::from(n_acts > 0);
-    let variant_base = 0x4020_ca40u64;
-    let invariant_base = 0x4020_6540u64;
-    assert!(
-        variant_base - invariant_base >= 352 * total_invariants as u64,
-        "invariant list ({total_invariants}) overflows the golden-map region"
-    );
-    assert!(
-        (VPU_WORKSPACE_BASE + 0x18600) - variant_base >= slot_off(total_variants.max(1) - 1) + 224,
-        "variant list ({total_variants}) overflows the golden-map region"
-    );
+    // The invariant/variant list placement: the golden-map region while
+    // every layer is resident (the rung-1/2 emission, byte-unchanged);
+    // the BUMP region for streamed chains — the oracle's per-cluster
+    // invariant lists (0x4020_54c0 + 352*index) scale with the CHUNK
+    // COUNT, and 56-chunk chains overflow the ~26-KB golden region
+    // (73 invariants). Any CMX address is legal: the work item fetches
+    // variants via wi_desc_ptr (64-B aligned — the bump allocator's
+    // alignment) and invariants via invar_ptr (addr>>5).
+    let (variant_base, invariant_base, cursor_end) = if any_stream {
+        let ib = next(352 * total_invariants);
+        let vb = next(slot_off(total_variants.max(1) - 1) as usize + 224);
+        (vb, ib, cursor.get())
+    } else {
+        (0x4020_ca40u64, 0x4020_6540u64, cursor.get())
+    };
+    if any_stream {
+        for plan in &mut plans {
+            for p in &mut plan.partials {
+                p.invariant_addr = invariant_base;
+                p.variant_addr = variant_base;
+            }
+        }
+    }
+    if !any_stream {
+        assert!(
+            variant_base - invariant_base >= 352 * total_invariants as u64,
+            "invariant list ({total_invariants}) overflows the golden-map region"
+        );
+        assert!(
+            (VPU_WORKSPACE_BASE + 0x18600) - variant_base
+                >= slot_off(total_variants.max(1) - 1) + 224,
+            "variant list ({total_variants}) overflows the golden-map region"
+        );
+    } else {
+        // The streamed chains' task lists live in the bump region —
+        // re-check the budget with them included.
+        assert!(
+            cursor_end <= 0x168000 - 64,
+            "CMX budget exceeded: the streamed chain's task lists push the plan to \
+             {cursor_end:#x} bytes of the 1440-KiB workspace (shrink the stream chunk or \
+             the K-split)"
+        );
+    }
 
     let reduce_wait_mask = |m: u64| -> u64 {
         for (g, byte) in m.to_le_bytes().iter().enumerate() {
@@ -1171,6 +1467,109 @@ pub fn build_ffn_blob(layers: &[FfnLayer], cfg: &FfnConfig) -> Vec<u8> {
     let mut inv_idx = 0usize;
     for (j, layer) in layers.iter().enumerate() {
         if let FfnLayer::MatMul(mm) = layer {
+            if !b_c[j].is_empty() {
+                // RUNG 1b — the streamed chunk chain: all FLAT chunks in
+                // ONE next_sram_job chain (the oracle's 14-variant
+                // work-item), the eltwise (K-split) terminating it.
+                // Per-chunk barriers (the oracle's fused real-id scheme):
+                // chunk 0 waits b1 (j==0: the input) | b_w(j) (its weight
+                // fills); chunk f>0 waits b_c(f-1) — variant f-1's post
+                // FUSED with chunk f's table-fill post, one id per chunk.
+                let flat = plans[j].partials.len();
+                let nc = n_chunks[j].len();
+                let chunk_n = mm.stream.unwrap();
+                let chain_len = flat + usize::from(chunks[j].len() > 1);
+                for f in 0..flat {
+                    let (p, c) = (f / nc, f % nc);
+                    let kch = chunks[j][p];
+                    // the chunk's task spec: c_out = chunk_n (weight_num
+                    // = align16(chunk_n)); the te slices are patched
+                    // below (pane-relative, the oracle's per-cluster
+                    // N-slice mechanism).
+                    let spec = DpuConvSpec {
+                        task: DpuTaskType::MatMul,
+                        c_in: kch,
+                        c_out: chunk_n,
+                        kernel_h: 1,
+                        kernel_w: 1,
+                        stride_y: 1,
+                        stride_x: 1,
+                        pad_top: 0,
+                        pad_bottom: 0,
+                        pad_left: 0,
+                        pad_right: 0,
+                        in_h: 1,
+                        in_w: 1,
+                        post_op: DpuPostOp::None,
+                    };
+                    let wait_mask = if f == 0 {
+                        (if j == 0 { 1u64 << 1 } else { 0 }) | (1u64 << b_w[j])
+                    } else {
+                        1u64 << b_c[j][f - 1]
+                    };
+                    let task = DpuTaskCfg {
+                        inv_idx,
+                        workload_id: var_slot as u32,
+                        own_variant_addr: variant_base + slot_off(var_slot),
+                        wait_mask_lo: wait_mask,
+                        post_mask_lo: 1u64 << b_c[j][f],
+                        deprecated_pad: reduce_wait_mask(wait_mask),
+                        next_variant_addr: if f + 1 < chain_len {
+                            Some(variant_base + slot_off(var_slot + 1))
+                        } else {
+                            None
+                        },
+                    };
+                    let mut inv =
+                        gen_conv_invariant(&spec, &plans[j].partials[f], &task, &spec.tiles()[0]);
+                    // te_dim z = the pane width - 1 (the pane is the
+                    // chunk's output tensor; the shared c_out-scoped
+                    // rule would say chunk_n-1).
+                    inv.registers.te_dim0 = ((plans[j].pane_w - 1) as u32) << 13;
+                    invariant_blobs.push(to_bytes_inv(&inv));
+                    let mut var =
+                        gen_conv_variant(&spec, &plans[j].partials[f], &task, &spec.tiles()[0]);
+                    // the chunk's te slice within the pane.
+                    let z0 = plans[j].stream_z0[f];
+                    var.registers.te_beg0 = z0 << 13;
+                    var.registers.te_end0 = (z0 + chunk_n as u32 - 1) << 13;
+                    variant_blobs.push((var_slot, to_bytes_var(&var)));
+                    if f == 0 {
+                        dpu_wi_slots.push(variant_base + slot_off(var_slot));
+                    }
+                    inv_idx += 1;
+                    var_slot += 1;
+                }
+                if chunks[j].len() > 1 {
+                    let wait_mask = 1u64 << *b_c[j].last().unwrap();
+                    let post_mask = 1u64 << b_out[j];
+                    let task = DpuTaskCfg {
+                        inv_idx,
+                        workload_id: var_slot as u32,
+                        own_variant_addr: variant_base + slot_off(var_slot),
+                        wait_mask_lo: wait_mask,
+                        post_mask_lo: post_mask,
+                        deprecated_pad: reduce_wait_mask(wait_mask),
+                        next_variant_addr: None,
+                    };
+                    let inv_addr = invariant_base + 352 * inv_idx as u64;
+                    let (a_addr, b_addr) = (plans[j].out_p[0], plans[j].out_p[1]);
+                    let inv = gen_eltwise_add_invariant(
+                        mm.n,
+                        a_addr,
+                        b_addr,
+                        plans[j].out_addr,
+                        &task,
+                        inv_addr,
+                    );
+                    invariant_blobs.push(to_bytes_inv(&inv));
+                    let var = gen_eltwise_add_variant(mm.n, a_addr, &task, inv_addr);
+                    variant_blobs.push((var_slot, to_bytes_var(&var)));
+                    inv_idx += 1;
+                    var_slot += 1;
+                }
+                continue;
+            }
             let s = chunks[j].len();
             let prev_post = if j > 0 { 1u64 << b_out[j - 1] } else { 0 };
             let wait_mask = 1u64 << 1 | prev_post;
@@ -1423,9 +1822,63 @@ pub fn build_ffn_blob(layers: &[FfnLayer], cfg: &FfnConfig) -> Vec<u8> {
     let d_input = dma00.len();
     dma00.push(mk(DMA_CFG_1D_COPY, in_bytes as u32, 0, act0, 2, 1));
     let mut b1_producers = 1u16; // the input DMA
-    let mut kg_dma: Vec<(usize, usize)> = Vec::new();
+    let mut kg_dma: Vec<(usize, usize)> = Vec::new(); // (data desc, table desc) per partial/chunk
     for (j, layer) in layers.iter().enumerate() {
         if let FfnLayer::MatMul(mm) = layer {
+            if !n_chunks[j].is_empty() {
+                // RUNG 1b — the streamed re-fill schedule (the oracle's
+                // cycle, one descriptor pair per FLAT chunk in list
+                // order): chunk 0's fills produce b_w(j) (layer j>0's
+                // data fill first WAITS b_out(j-1) — the shared slot
+                // pair is only free then); chunk f>=1's table fill
+                // produces b_c(f-1) (fused with variant f-1's post);
+                // chunk f>=2's data fill WAITS b_c(f-2) — the slot's
+                // previous reader (variant f-2) must have completed.
+                // Within the list, in-order execution covers the second
+                // descriptor of each pair (the oracle posts only one
+                // fill per cycle for the same reason).
+                let nc = n_chunks[j].len();
+                let chunk_n = mm.stream.unwrap();
+                for f in 0..plans[j].partials.len() {
+                    let p = f / nc;
+                    let kch = chunks[j][p];
+                    let kg_count = chunk_n;
+                    let data_bytes = kg_count * kch * 2;
+                    let dwait = if f == 0 && j > 0 {
+                        1u64 << b_out[j - 1]
+                    } else if f >= 2 {
+                        1u64 << b_c[j][f - 2]
+                    } else {
+                        0
+                    };
+                    let dprod = if f == 0 { 1u64 << b_w[j] } else { 0 };
+                    let di = dma00.len();
+                    dma00.push(mk(
+                        DMA_CFG_1D_WT,
+                        data_bytes as u32,
+                        0,
+                        data_slots[f % 2] + 0x240,
+                        dprod,
+                        dwait,
+                    ));
+                    let tprod = if f == 0 {
+                        1u64 << b_w[j]
+                    } else {
+                        1u64 << b_c[j][f - 1]
+                    };
+                    let ti = dma00.len();
+                    dma00.push(mk(
+                        DMA_CFG_1D_KGTAB,
+                        (kg_count * 16) as u32,
+                        0,
+                        table_slots[f % 2],
+                        tprod,
+                        0,
+                    ));
+                    kg_dma.push((di, ti));
+                }
+                continue;
+            }
             for (p, &chunk) in chunks[j].iter().enumerate() {
                 let kg_count = align_up(mm.n.max(1), 16);
                 let data_bytes = kg_count * chunk * 2;
@@ -1500,8 +1953,21 @@ pub fn build_ffn_blob(layers: &[FfnLayer], cfg: &FfnConfig) -> Vec<u8> {
         enqueue_count: enq,
         reserved: 0,
     };
-    // b1 consumers: every partial of every matmul layer + every act invo.
-    let mut b1_consumers = total_partials as u16 + n_acts as u16;
+    // b1 consumers: every partial of every RESIDENT matmul layer + the
+    // first streamed layer's chunk 0 + every act invo (streamed layers
+    // j>0 wait their b_w(j), which transitively covers b1 through the
+    // chain — their fills wait b_out(j-1)).
+    let mut b1_consumers = 0u16;
+    for j in 0..layers.len() {
+        if !n_chunks[j].is_empty() {
+            if j == 0 {
+                b1_consumers += 1;
+            }
+        } else if matches!(layers[j], FfnLayer::MatMul(_)) {
+            b1_consumers += chunks[j].len() as u16;
+        }
+    }
+    b1_consumers += n_acts as u16;
     if b1_consumers == 0 {
         b1_consumers = 1;
     }
@@ -1512,30 +1978,59 @@ pub fn build_ffn_blob(layers: &[FfnLayer], cfg: &FfnConfig) -> Vec<u8> {
     for j in 0..layers.len() {
         let s = chunks[j].len();
         let is_act = matches!(layers[j], FfnLayer::Swish { .. } | FfnLayer::RmsNorm { .. });
+        // The next consumer count of a layer's b_out: the next layer's
+        // FIRST task (streamed: 1 variant; resident: its partial count)
+        // or the result DMA (1) — act kernels' b_out consumers are the
+        // next layer's first-task count likewise (a streamed successor
+        // consumes it in its chunk-0 DATA FILL, 1).
+        let next_first_consumers: u16 = if j + 1 < layers.len() {
+            if !n_chunks[j + 1].is_empty() {
+                1
+            } else if matches!(layers[j + 1], FfnLayer::MatMul(_)) {
+                chunks[j + 1].len() as u16
+            } else {
+                1
+            }
+        } else {
+            1
+        };
+        if !b_c[j].is_empty() {
+            // RUNG 1b — the streamed chain's fused barriers:
+            // b_w(j): 2 producers (chunk 0's data+table fills), 1
+            // consumer (chunk 0's variant).
+            managed.push(bm(2, 1, managed.len() as u8, 0, 0));
+            // b_c(j,f): producers = variant f + chunk f+1's table fill
+            // (the fusion); consumers = variant f+1 + chunk f+2's data
+            // re-fill (the slot-release wait), the LAST chunk's b_c
+            // consumed by the eltwise (split) or the successor (1).
+            let flat = b_c[j].len();
+            for f in 0..flat {
+                let prod: u16 = 1 + u16::from(f + 1 < flat);
+                let mut cons: u16 = u16::from(f + 1 < flat) + u16::from(f + 2 < flat);
+                if f == flat - 1 && s <= 1 {
+                    cons += next_first_consumers;
+                } else if f == flat - 1 {
+                    cons += 1; // the eltwise
+                }
+                managed.push(bm(prod, cons, managed.len() as u8, 0, 0));
+            }
+            if s > 1 {
+                // b_out(j): the eltwise's post.
+                managed.push(bm(1, next_first_consumers, managed.len() as u8, 0, 0));
+            }
+            continue;
+        }
         if is_act {
             // b_out(j) for an act layer: the invocation posts; the consumer
-            // is the next layer's partials (or the result DMA).
-            let cons: u16 = if j + 1 < layers.len() {
-                chunks[j + 1].len().max(1) as u16
-            } else {
-                1
-            };
-            managed.push(bm(1, cons, managed.len() as u8, 0, 0));
+            // is the next layer's first task (or the result DMA).
+            managed.push(bm(1, next_first_consumers, managed.len() as u8, 0, 0));
         } else if s > 1 {
             managed.push(bm(s as u16, 1, managed.len() as u8, 0, 0)); // b_part(j)
-            let cons: u16 = if j + 1 < layers.len() {
-                chunks[j + 1].len().max(1) as u16
-            } else {
-                1
-            };
-            managed.push(bm(1, cons, managed.len() as u8, 0, 0)); // b_out(j)
+            managed.push(bm(1, next_first_consumers, managed.len() as u8, 0, 0));
+        // b_out(j)
         } else {
-            let cons: u16 = if j + 1 < layers.len() {
-                chunks[j + 1].len().max(1) as u16
-            } else {
-                1
-            };
-            managed.push(bm(1, cons, managed.len() as u8, 0, 0)); // b_out(j)
+            managed.push(bm(1, next_first_consumers, managed.len() as u8, 0, 0));
+            // b_out(j)
         }
     }
     managed.push(bm(1, 0, b_final as u8, 0, 0)); // terminal
@@ -1629,10 +2124,10 @@ pub fn build_ffn_blob(layers: &[FfnLayer], cfg: &FfnConfig) -> Vec<u8> {
     let mut mi = VpuMappedInference::default();
     mi.vpu_nnrt_api_ver = (BLOB_MI_VERSION.0 << 16) | BLOB_MI_VERSION.1;
     mi.logaddr_dma_hwp = 0x4037_fa00;
-    mi.task_storage_counts.dma_ddr_count = 64;
+    mi.task_storage_counts.dma_ddr_count = 64.max(dma00.len() as u32);
     mi.task_storage_counts.dma_cmx_count = 16;
-    mi.task_storage_counts.dpu_invariant_count = 64;
-    mi.task_storage_counts.dpu_variant_count = 128;
+    mi.task_storage_counts.dpu_invariant_count = 64.max(total_invariants as u32);
+    mi.task_storage_counts.dpu_variant_count = 128.max(total_variants as u32);
     mi.task_storage_counts.act_range_count = 64;
     mi.task_storage_counts.act_invo_count = 64;
     mi.task_storage_counts.media_count = 4;
@@ -2265,7 +2760,8 @@ pub fn build_ffn_blob(layers: &[FfnLayer], cfg: &FfnConfig) -> Vec<u8> {
     {
         let mut flat = 0usize;
         for (j, ch) in chunks.iter().enumerate() {
-            for p in 0..ch.len() {
+            let _ = ch;
+            for p in 0..kg[j].len() {
                 let (di, ti) = kg_dma[flat];
                 add_reloc(
                     &mut writer,
@@ -2517,12 +3013,14 @@ mod tests {
                 m: 1,
                 k: 1536,
                 n: 208,
+                stream: None,
             }),
             FfnLayer::Swish { n: 208, beta: 1.0 },
             FfnLayer::MatMul(DpuMatMulSpec {
                 m: 1,
                 k: 208,
                 n: 64,
+                stream: None,
             }),
         ]
     }
@@ -2751,12 +3249,14 @@ mod tests {
                 m: 1,
                 k: 1536,
                 n: 8960,
+                stream: None,
             }),
             FfnLayer::Swish { n: 8960, beta: 1.0 },
             FfnLayer::MatMul(DpuMatMulSpec {
                 m: 1,
                 k: 8960,
                 n: 1536,
+                stream: None,
             }),
         ];
         let _ = build_ffn_blob(&layers, &FfnConfig::default());
@@ -2766,7 +3266,12 @@ mod tests {
     #[should_panic(expected = "K must equal")]
     fn ffn_chain_width_rejection() {
         let layers = vec![
-            FfnLayer::MatMul(DpuMatMulSpec { m: 1, k: 64, n: 32 }),
+            FfnLayer::MatMul(DpuMatMulSpec {
+                m: 1,
+                k: 64,
+                n: 32,
+                stream: None,
+            }),
             FfnLayer::Swish { n: 48, beta: 1.0 },
         ];
         let _ = build_ffn_blob(&layers, &FfnConfig::default());
@@ -2862,11 +3367,13 @@ mod tests {
                 m: 1,
                 k: 1536,
                 n: 208,
+                stream: None,
             }),
             FfnLayer::MatMul(DpuMatMulSpec {
                 m: 1,
                 k: 208,
                 n: 64,
+                stream: None,
             }),
         ];
         let cfg = FfnConfig::default();
@@ -2884,11 +3391,13 @@ mod tests {
                     m: 1,
                     k: 1536,
                     n: 208,
+                    stream: None,
                 },
                 DpuMatMulSpec {
                     m: 1,
                     k: 208,
                     n: 64,
+                    stream: None,
                 },
             ],
             &input,
@@ -2919,6 +3428,7 @@ mod tests {
                 m: 1,
                 k: 1536,
                 n: 208,
+                stream: None,
             };
             let mut y = vec![0u16; 208];
             for n in 0..208 {
@@ -2947,5 +3457,358 @@ mod tests {
             rev[n] = f32_to_f16_bits_generic_pub(b);
         }
         assert_eq!(fwd, rev);
+    }
+
+    // --- RUNG 1b: the streamed z MatMul (weight streaming) ----------------------------
+
+    fn u64_at(b: &[u8], o: usize) -> u64 {
+        u64::from_le_bytes(b[o..o + 8].try_into().unwrap())
+    }
+    fn u32_at_t(b: &[u8], o: usize) -> u32 {
+        u32::from_le_bytes(b[o..o + 4].try_into().unwrap())
+    }
+
+    /// The barrier-graph well-formedness check (the stage-11 conv-chain
+    /// discipline applied to a STREAMED blob): for every managed
+    /// barrier, the producer/consumer counts in the table must equal
+    /// the counts derived from the actual masks in the variant list and
+    /// the DMA descriptors; every wait/post mask bit must address an
+    /// existing barrier; every non-tick non-terminal barrier must have
+    /// at least one producer and one consumer.
+    fn check_streamed_barrier_graph(blob: &[u8]) -> (usize, usize) {
+        use crate::elf::ElfFile;
+        use crate::workload::DmaDescriptor40xx;
+        let elf = ElfFile::parse(blob).unwrap();
+        let mb = &elf.find("program.managedBarrier").unwrap().data;
+        let n_barriers = mb.len() / 24;
+        let vars = &elf.find("task.dpu.variant.0.0").unwrap().data;
+        let dma00 = &elf.find("task.dma.0.0").unwrap().data;
+        let dma01 = &elf.find("task.dma.0.1").unwrap().data;
+        // collect masks: variants (wait=post = one per 224-B slot)
+        let mut producers = vec![0u16; n_barriers];
+        let mut consumers = vec![0u16; n_barriers];
+        let mut n_slots = 0usize;
+        let mut add_wait = |m: u64, consumers: &mut Vec<u16>| {
+            for b in 0..n_barriers {
+                if m & (1u64 << b) != 0 {
+                    consumers[b] += 1;
+                }
+            }
+        };
+        let mut add_post = |m: u64, producers: &mut Vec<u16>| {
+            for b in 0..n_barriers {
+                if m & (1u64 << b) != 0 {
+                    producers[b] += 1;
+                }
+            }
+        };
+        // the emitter's slot layout: slot v at align64(224*v)
+        let mut off = 0usize;
+        let mut v_i = 0usize;
+        while off + 224 <= vars.len() {
+            let nonzero = (0..224).step_by(4).any(|o| u32_at_t(vars, off + o) != 0);
+            if nonzero {
+                n_slots += 1;
+                add_wait(u64_at(vars, off + 32) as u64, &mut consumers);
+                add_post(u64_at(vars, off + 48) as u64, &mut producers);
+            }
+            v_i += 1;
+            off = ((224 * v_i) + 63) / 64 * 64;
+        }
+        let mut dmas: Vec<(u64, u64)> = Vec::new();
+        for d in [dma00, dma01] {
+            let mut i = 0usize;
+            while i * 224 + 192 <= d.len() {
+                let o = i * 224;
+                // include the zero-width tick (it carries the b0 post)
+                if u32_at_t(d, o + 24) != 0 || u64_at(d, o + 64) != 0 || u64_at(d, o + 72) != 0 {
+                    dmas.push((u64_at(d, o + 64), u64_at(d, o + 72)));
+                }
+                i += 1;
+            }
+        }
+        for (prod, wait) in &dmas {
+            add_post(*prod, &mut producers);
+            add_wait(*wait, &mut consumers);
+        }
+        // the SHAVE act invocations (96 B each): wait_mask_lo at +40,
+        // post_mask_lo at +56 (VpuTaskBarrierDependency at +32).
+        if let Some(inv) = elf.find("task.shave.invocation.0.0") {
+            let d = &inv.data;
+            let mut i = 0usize;
+            while i * 96 + 96 <= d.len() {
+                add_wait(u64_at(d, i * 96 + 40), &mut consumers);
+                add_post(u64_at(d, i * 96 + 56), &mut producers);
+                i += 1;
+            }
+        }
+        // the tick's managed entry also ENQUEUES the DPU/SHV work
+        // items (work_item_idx/enqueue_count) — those are scheduling
+        // actions, not barrier consumers: the tick's consumers are the
+        // DMA descriptors that wait it (the input DMA).
+        // the tick (b0) has one producer (the tick DMA counted above);
+        // the terminal barrier has no consumers by design.
+        for b in 0..n_barriers {
+            let m = &mb[b * 24..(b + 1) * 24];
+            let prod = u16::from_le_bytes([m[4], m[5]]);
+            let cons = u16::from_le_bytes([m[6], m[7]]);
+            let is_tick = b == 0;
+            let is_terminal = b == n_barriers - 1;
+            if is_tick {
+                // consumers: the DMA waits + the enqueued work items
+                assert_eq!(producers[b], prod, "barrier {b}: producer count");
+                assert_eq!(consumers[b], cons, "barrier {b}: tick consumers");
+                continue;
+            }
+            assert_eq!(
+                producers[b], prod,
+                "barrier {b}: producer count {} vs derived {}",
+                prod, producers[b]
+            );
+            if !is_terminal {
+                assert_eq!(consumers[b], cons, "barrier {b}: consumer count");
+            } else {
+                assert_eq!(cons, 0, "terminal barrier has no consumers");
+            }
+            if !is_tick && !is_terminal {
+                assert!(prod >= 1 && consumers[b] >= 1, "barrier {b} dangling");
+            }
+        }
+        (n_barriers, n_slots)
+    }
+
+    /// The streamed blob's SHAPE: one streamed layer [1,64]x[64,128]
+    /// chunk 32 — 4 chunks, ONE DPU work item, the fused barrier chain
+    /// (b0 tick, b1, b_w, 4x b_c, b_final = 8), the double-buffered KG
+    /// slots (weight_start alternating between two addresses), the te
+    /// slices (te_beg z = c*32 inside one 128-wide pane, te_dim z =
+    /// 127), and the re-fill DMA schedule (4 data + 4 table fills with
+    /// the oracle's wait/post pattern).
+    #[test]
+    fn streamed_blob_shapes() {
+        use crate::elf::ElfFile;
+        let cfg = FfnConfig::default();
+        let layers = [FfnLayer::MatMul(DpuMatMulSpec {
+            m: 1,
+            k: 64,
+            n: 128,
+            stream: Some(32),
+        })];
+        let b = build_ffn_blob(&layers, &cfg);
+        let elf = ElfFile::parse(&b).unwrap();
+        // 4 chunk invariants, no eltwise.
+        assert_eq!(
+            elf.find("task.dpu.invariant.0.0").unwrap().data.len(),
+            4 * 352
+        );
+        // barriers: b0, b1, b_w, b_c x4, b_final = 8.
+        assert_eq!(
+            elf.find("program.managedBarrier").unwrap().data.len(),
+            8 * 24
+        );
+        let (nb, nvars) = check_streamed_barrier_graph(&b);
+        assert_eq!((nb, nvars), (8, 4));
+        // the variants: te slices + weight_start alternation.
+        let vars = &elf.find("task.dpu.variant.0.0").unwrap().data;
+        let invs = &elf.find("task.dpu.invariant.0.0").unwrap().data;
+        let vslot = |f: usize| (224 * f + 63) / 64 * 64;
+        let mut starts = std::collections::BTreeSet::new();
+        for f in 0..4 {
+            let v = &vars[vslot(f)..];
+            let z0 = u32_at_t(v, 164) >> 13; // te_beg0 z
+            let ze = u32_at_t(v, 172) >> 13; // te_end0 z
+            assert_eq!(
+                (z0, ze),
+                ((f * 32) as u32, (f * 32 + 31) as u32),
+                "chunk {f} te"
+            );
+            assert_eq!(u32_at_t(v, 184), 32, "weight_num = chunk_n");
+            starts.insert(u32_at_t(v, 188)); // weight_start
+        }
+        assert_eq!(starts.len(), 2, "the double-buffered KG table slots");
+        // te_dim z = pane_w-1 = 127 on every invariant.
+        for f in 0..4 {
+            assert_eq!(u32_at_t(invs, f * 352 + 112) >> 13, 127);
+        }
+        // the re-fill schedule: 4 (data, table) pairs after the list
+        // head (invariant/variant copies + tick + input = 4 descriptors).
+        let dma00 = &elf.find("task.dma.0.0").unwrap().data;
+        let mut i = 0usize;
+        let mut widths = Vec::new();
+        while i * 224 + 192 <= dma00.len() {
+            if u32_at_t(dma00, i * 224 + 24) != 0 {
+                widths.push(u32_at_t(dma00, i * 224 + 24));
+            }
+            i += 1;
+        }
+        // [inv, var, (tick w=0 skipped), input, then (data, table) x 4]
+        // — the fills are w = 4096 (chunk_n 32 x K 64 x 2) / 512 (table).
+        assert_eq!(widths.len(), 11);
+        assert_eq!(widths[2], 64 * 2, "the input DMA");
+        assert_eq!(widths[3], 32 * 64 * 2, "chunk data fill bytes");
+        assert_eq!(widths[4], 32 * 16, "chunk table fill bytes");
+        assert_eq!(widths[7], 32 * 64 * 2);
+        assert_eq!(widths[8], 32 * 16);
+    }
+
+    /// A streamed K-SPLIT layer (the gate-(b) composition at test
+    /// scale): [1,8208]x[8208,64] — K > 8192 splits into [4104, 4104],
+    /// N=64 in chunks of 32: 2 partials x 2 n-chunks = 4 flat chunks +
+    /// the eltwise, partials writing their OWN out regions by te slice
+    /// (the eltwise combines them).
+    #[test]
+    fn streamed_split_blob_shapes() {
+        use crate::elf::ElfFile;
+        let cfg = FfnConfig::default();
+        let layers = [FfnLayer::MatMul(DpuMatMulSpec {
+            m: 1,
+            k: 8208,
+            n: 64,
+            stream: Some(32),
+        })];
+        let b = build_ffn_blob(&layers, &cfg);
+        let elf = ElfFile::parse(&b).unwrap();
+        assert_eq!(
+            elf.find("task.dpu.invariant.0.0").unwrap().data.len(),
+            5 * 352 // 4 chunks + eltwise
+        );
+        // barriers: b0, b1, b_w, b_c x4, b_out(eltwise), b_final = 9.
+        assert_eq!(
+            elf.find("program.managedBarrier").unwrap().data.len(),
+            9 * 24
+        );
+        let (nb, nvars) = check_streamed_barrier_graph(&b);
+        assert_eq!((nb, nvars), (9, 5));
+        // the two partials' out regions differ: the eltwise variant's
+        // weight_start (operand A) and tensor_start-encoded operand B
+        // differ.
+        let vars = &elf.find("task.dpu.variant.0.0").unwrap().data;
+        let elt = &vars[(224 * 4 + 63) / 64 * 64..];
+        let invs = &elf.find("task.dpu.invariant.0.0").unwrap().data;
+        let elt_inv = &invs[4 * 352..];
+        let a = u32_at_t(elt, 188); // weight_start = operand A >> 4
+        let b_op = u32_at_t(elt_inv, 48); // tensor_start = operand B >> 4
+        assert_ne!(a, b_op, "the eltwise's two partial-sum regions");
+        // every chunk variant's te slice is within pane 64 (one pane).
+        for f in 0..4 {
+            let v = &vars[(224 * f + 63) / 64 * 64..];
+            let z0 = u32_at_t(v, 164) >> 13;
+            assert!(z0 == 0 || z0 == 32, "chunk {f} in-pane z0");
+        }
+    }
+
+    /// The >8192-output PANE split: [1,64]x[64,8448] chunk 528 — N
+    /// splits into 2 panes of 4224; chunks 0..7 slice pane 0, chunks
+    /// 8..15 slice pane 1 (odu base = out + 4224*2, te_beg z RESTARTS
+    /// at 0 — the 13-bit te z fields are why the panes exist).
+    #[test]
+    fn streamed_pane_split() {
+        use crate::elf::ElfFile;
+        let cfg = FfnConfig::default();
+        let layers = [FfnLayer::MatMul(DpuMatMulSpec {
+            m: 1,
+            k: 64,
+            n: 8448,
+            stream: Some(528),
+        })];
+        let b = build_ffn_blob(&layers, &cfg);
+        let elf = ElfFile::parse(&b).unwrap();
+        let vars = &elf.find("task.dpu.variant.0.0").unwrap().data;
+        let invs = &elf.find("task.dpu.invariant.0.0").unwrap().data;
+        let count_slots = |v: &[u8]| -> usize {
+            let mut n = 0;
+            let mut slot = 0usize;
+            loop {
+                let off = (224 * slot + 63) / 64 * 64;
+                if off + 224 > v.len() {
+                    break;
+                }
+                if (0..224).step_by(4).any(|o| u32_at_t(v, off + o) != 0) {
+                    n += 1;
+                }
+                slot += 1;
+            }
+            n
+        };
+        assert_eq!(count_slots(vars), 16); // 8448/528 chunks
+        let z0 = |f: usize| u32_at_t(&vars[(224 * f + 63) / 64 * 64..], 164) >> 13;
+        assert_eq!(z0(0), 0);
+        assert_eq!(z0(7), 7 * 528);
+        assert_eq!(z0(8), 0, "pane 1 restarts te_beg z at 0");
+        assert_eq!(z0(15), 7 * 528);
+        // pane 1's odu base (invariant odu_ac_base) = pane 0's + 4224*2.
+        let odu = |f: usize| u32_at_t(&invs[f * 352..], 188);
+        assert_eq!(odu(8) - odu(0), (4224 * 2) as u32);
+        // te_dim z = 4223 on both panes' invariants.
+        assert_eq!(u32_at_t(&invs[8 * 352..], 112) >> 13, 4223);
+    }
+
+    /// The full FFN gate's shape at test scale: up (streamed) -> swish
+    /// -> down (streamed + K-split) — the gate-(c) topology shrunk to
+    /// [1,64]->128->swish->64 with chunk 32. Exercises the swish
+    /// invocation's barrier chaining between two streamed layers and
+    /// the SHARED slot pair (the down layer's chunk-0 data fill waits
+    /// the swish's b_out).
+    #[test]
+    fn streamed_ffn_gate_shape() {
+        let cfg = FfnConfig::default();
+        let layers = [
+            FfnLayer::MatMul(DpuMatMulSpec {
+                m: 1,
+                k: 64,
+                n: 128,
+                stream: Some(32),
+            }),
+            FfnLayer::Swish { n: 128, beta: 1.0 },
+            FfnLayer::MatMul(DpuMatMulSpec {
+                m: 1,
+                k: 128,
+                n: 64,
+                stream: Some(32),
+            }),
+        ];
+        let b = build_ffn_blob(&layers, &cfg);
+        let (nb, nvars) = check_streamed_barrier_graph(&b);
+        // 4 + 2 + 1(eltwise... no: k=128 <= 8192 unsplit, 2 chunks) = 6
+        // variants; barriers: b0,b1, b_w+b_c x4 (up), b_out(swish),
+        // b_w+b_c x2 (down), b_final = 12.
+        assert_eq!((nb, nvars), (12, 6));
+    }
+
+    /// The sparse act-feeding weight class: <=4 nonzeros in {-1,+1} per
+    /// row — the swish input band |row| <= 4*4 = 16 at ANY width (the
+    /// gate-(c) numerics: dense +-1 rows at K=1536 leave the kernel's
+    /// probed domain).
+    #[test]
+    fn sparse_feeds_act_class() {
+        let layers = [
+            FfnLayer::MatMul(DpuMatMulSpec {
+                m: 1,
+                k: 1536,
+                n: 8960,
+                stream: Some(160),
+            }),
+            FfnLayer::Swish { n: 8960, beta: 1.0 },
+        ];
+        let cfg = FfnConfig {
+            sparse_feeds_act: true,
+            ..Default::default()
+        };
+        for n in (0..8960).step_by(97) {
+            let mut row = vec![f32::from(f16_bits_to_f32_pub(0)); 0];
+            row.clear();
+            let mut nz = 0usize;
+            let mut acc = 0.0f32;
+            for k in 0..1536 {
+                let w = ffn_weight(&layers, 0, n, k, &cfg);
+                if w != 0.0 {
+                    nz += 1;
+                    assert!(w == 1.0 || w == -1.0, "sparse row value {w}");
+                }
+                acc += w * 4.0; // worst-case |input| = 4
+            }
+            assert!(nz <= 4, "row {n} has {nz} nonzeros");
+            assert!(acc.abs() <= 16.0 && acc.fract() == 0.0, "row {n} bound");
+        }
     }
 }

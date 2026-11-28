@@ -998,9 +998,19 @@ pub fn build_layer_blob(spec: &QwenLayerSpec) -> Vec<u8> {
         kg_data_off: 0x240,
         kg_table_addr: proj_cmxB[g].1,
     };
-    let mm_h = DpuMatMulSpec { m: 1, k: h, n: h };
+    let mm_h = DpuMatMulSpec {
+        m: 1,
+        k: h,
+        n: h,
+        stream: None,
+    };
     let cs_h = mm_h.partial_spec(h);
-    let mm_kv = DpuMatMulSpec { m: 1, k: h, n: kv };
+    let mm_kv = DpuMatMulSpec {
+        m: 1,
+        k: h,
+        n: kv,
+        stream: None,
+    };
     let cs_kv = mm_kv.partial_spec(h);
     em.push_conv(
         &cs_h,
@@ -1033,7 +1043,12 @@ pub fn build_layer_blob(spec: &QwenLayerSpec) -> Vec<u8> {
     // the QK^T tasks (live weights: the K window)
     for head in 0..qh {
         let g = spec.group_of(head);
-        let mm = DpuMatMulSpec { m: 1, k: hd, n: s };
+        let mm = DpuMatMulSpec {
+            m: 1,
+            k: hd,
+            n: s,
+            stream: None,
+        };
         let cs = mm.partial_spec(hd);
         let kv_k_head = kv_region + (g * s * hd * 2) as u64;
         let plan = DpuCmxPlan {
@@ -1075,7 +1090,12 @@ pub fn build_layer_blob(spec: &QwenLayerSpec) -> Vec<u8> {
     // the PV tasks (live weights: the V^T window)
     for head in 0..qh {
         let g = spec.group_of(head);
-        let mm = DpuMatMulSpec { m: 1, k: s, n: hd };
+        let mm = DpuMatMulSpec {
+            m: 1,
+            k: s,
+            n: hd,
+            stream: None,
+        };
         let cs = mm.partial_spec(s);
         let kv_vt_head = kv_region + ((kvh + g) * s * hd * 2) as u64;
         let plan = DpuCmxPlan {
@@ -1145,6 +1165,7 @@ pub fn build_layer_blob(spec: &QwenLayerSpec) -> Vec<u8> {
             m: 1,
             k: h,
             n: inter,
+            stream: None,
         };
         let cs = mm.partial_spec(h);
         let plan = DpuCmxPlan {
@@ -1176,6 +1197,7 @@ pub fn build_layer_blob(spec: &QwenLayerSpec) -> Vec<u8> {
             m: 1,
             k: inter,
             n: h,
+            stream: None,
         };
         let cs = mm.partial_spec(inter);
         let plan = DpuCmxPlan {
