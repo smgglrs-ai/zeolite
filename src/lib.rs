@@ -16,6 +16,7 @@ pub mod vpu;
 pub mod vpux_hpi;
 pub mod vpux_loader;
 pub mod workload;
+pub mod workload_decode;
 pub mod workload_dpu;
 pub mod workload_dpu_gen;
 pub mod workload_dpu_mm;

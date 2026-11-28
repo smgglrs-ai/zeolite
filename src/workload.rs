@@ -443,6 +443,28 @@ pub fn build_network_metadata(
     arch_name: &str,
     blob_name: &str,
 ) -> Vec<u8> {
+    build_network_metadata_multi(
+        std::slice::from_ref(input),
+        std::slice::from_ref(output),
+        arch_name,
+        blob_name,
+    )
+}
+
+/// The multi-IO generalization: N network inputs / M outputs. The
+/// SerialMetadata tensor groups (serial_metadata.hpp:15-25) are
+/// variable-length vectors — slot 2/4 carry the inputs, 3/5 the outputs —
+/// so a blob may declare any number of each (the KV-window decode blob
+/// carries 2 inputs / 2 outputs: the token + the KV history in, the new
+/// KV pair + the RMSNorm'd hidden state out). The single-IO builder above
+/// is this function at N=M=1.
+pub fn build_network_metadata_multi(
+    inputs: &[TensorRef],
+    outputs: &[TensorRef],
+    arch_name: &str,
+    blob_name: &str,
+) -> Vec<u8> {
+    assert!(!inputs.is_empty() && !outputs.is_empty(), "empty IO");
     let mut out: Vec<u8> = Vec::new();
     let mut desc_offsets = Vec::new();
 
@@ -476,15 +498,27 @@ pub fn build_network_metadata(
     };
     push(&mut out, &mut desc_offsets, 1, 12, rr_bytes);
 
-    for t in [input, output, input, output] {
-        let bytes =
-            unsafe { std::slice::from_raw_parts(t as *const _ as *const u8, TENSOR_REF_SIZE) };
+    // Slots 2..5: net inputs, net outputs, in tensor descriptors, out
+    // tensor descriptors (SerialMetadata fixed order, serial_metadata.hpp:
+    // 15-25 — the same TensorRef appears in its net AND device group).
+    // Each GROUP is ONE SerialElementVector: element_count = the group's
+    // tensor count, the TensorRefs concatenated as the data (the C++
+    // serializes a std::vector per group — at N=M=1 one descriptor per
+    // tensor happened to equal one per group, which is why the original
+    // emitted one element per push).
+    for group in [inputs, outputs, inputs, outputs] {
+        let mut data = Vec::with_capacity(group.len() * TENSOR_REF_SIZE);
+        for t in group {
+            data.extend_from_slice(unsafe {
+                std::slice::from_raw_parts(t as *const _ as *const u8, TENSOR_REF_SIZE)
+            });
+        }
         push(
             &mut out,
             &mut desc_offsets,
-            1,
+            group.len() as u64,
             TENSOR_REF_SIZE as u64,
-            bytes,
+            &data,
         );
     }
     // mProfilingOutputs, mPreprocessingInfo, mOVParameters, mOVResults: empty.
