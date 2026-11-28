@@ -110,12 +110,17 @@ follow-up).
 
 ```text
 acc = row f32 sum of squares + eps   (exact for integer rows)
-out  = f16( x * gamma * f16( 1/sqrt(acc) ) )
+ir  = f16( 1/sqrt(acc) )
+out = f16( f16( x * ir ) * gamma )
 ```
 
-— the RECIPROCAL is rounded to f16 before the product (a plain f32
-division misses 85/1536 in a 1-ulp class). Probed BIT-EXACT on an
-integer row at [1,1536] (1536/1536).
+— the RECIPROCAL is rounded to f16 before the product, and (the ORDER
+pin, added by the rung-3 rms@256 probe 2026-11-28, docs/decode-window.md
+§2) the x·ir product is rounded to f16 BEFORE the gamma multiply — a
+plain `f16(x*gamma*ir)` coincides with this on the 1536-wide gate's
+dataset but diverges on ~12% of a 256-wide row (32/256). Probed
+BIT-EXACT on an integer row at [1,1536] (1536/1536) and [1,256]
+(256/256).
 
 **The integer-row contract.** Because of the two unpinned ulp classes
 (swish expf; the rms sum ORDER on non-integer rows), the FFN chain

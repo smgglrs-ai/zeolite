@@ -922,3 +922,72 @@ unchanged (795525b2...); 336 tests green; fmt clean.
 Rung 3: RoPE + Softmax (the same oracle+probe method), the expf/
 sum-order pins (MoviTools disassembly), rung-1b weight streaming for
 the real 8960-wide FFNs — see docs/shave-act-decode.md §6.
+
+## Stage 13-kv — the KV WINDOW DECODE BLOB (LLM ladder rung 3)
+
+**LANDED (2026-11-28).** The decode-side plumbing of a transformer
+(docs/llm-npu-gap.md §2.1/§2.2/§3.3): the static-shape blob with
+host-round-tripped KV buffers that makes multi-token generation
+possible — WITHOUT the attention math (rung 4). Full design + the gate
+table: **docs/decode-window.md** (this entry is the summary).
+
+**(a) The window mechanism** — the gap doc's model implemented: the KV
+history is a DDR graph INPUT (JIT-relocated, DMA'd into a CMX window
+region every step — the round-trip), the step's new K/V pair and the
+RMSNorm'd hidden state are graph OUTPUTS the host copies back, and the
+host loop appends at slot t (`DecodeWindowSpec::kv_append` — the
+conceptual Concat on copy-back, the gap doc's own no-in-graph-concat
+option). ONE documented divergence: sequence growth stays HOST-side
+(the loop feeds the live prefix) until rung 4 needs the real system's
+in-graph causal mask. The IO shapes: kv_history [kinds=2 (K,V)][2
+heads][max_seq][128] f16, new_kv [2][2][128] (the K projection followed
+contiguously by the V, one output DMA), token [1,256], rms_out [1,256]
+— hidden 256 = 2 KV heads x 128 as the GEMM K, max_seq 8 at the gate.
+
+**(b) The emitter** (`src/workload_decode.rs::build_decode_blob`): the
+K/V projections (rung-1 z=K MatMuls, ONE DPU work item each) and the
+RMSNorm (rung-2 prebuilt SHAVE kernel) BRANCH off the token input —
+three consumers of one input barrier posting b_k/b_v/b_rms, merged at a
+TWO-producer terminal (the FFN chain emitter's linear topology could
+not express a branch). The multi-IO plumbing it required:
+`build_network_metadata_multi` (each SerialMetadata tensor GROUP is ONE
+SerialElementVector with element_count = N — the single-IO builder's
+one-descriptor-per-tensor only coincided with the group form at N=1),
+multi-symbol `.symtab.inputs`/`.symtab.outputs` with per-input JIT
+relocs (order = the metadata argument order, hardware-proven), and the
+`zeolite decode --steps N` host loop (one Graph, one blob, a fresh
+VpuInferenceExecute per step over the same JIT-bound IO BOs).
+
+**(c) Two hardware findings**: (1) a MULTI-DESCRIPTOR DMA list needs
+its LINK CHAIN — without `.rlt.task.dma.0.1` chaining the two output
+descriptors, the engine never executes past the first, b_final's second
+producer never fires and the firmware ABORTS (status 256); every prior
+blob's list 0.1 was single-descriptor. (2) The rms_norm MULTIPLY ORDER
+(a rung-2 model correction): the kernel computes f16(f16(x·ir)·gamma) —
+the x·reciprocal product rounds to f16 BEFORE the gamma multiply; the
+old f16(x·gamma*ir) model coincided at 1536 but diverges on ~12% of a
+256-wide row. `rms_reference` re-pinned; rms@1536 re-verified PASS.
+
+**(d) Gates** (on /dev/accel/accel0): `decode --steps 8` at max_seq=8 —
+8/8 steps job status 0, new_kv 512 + rms 256 values ALL BIT-EXACT every
+step, the final kv_history (4096 x f16) MATCHES the CPU reference
+append; ~0.43-0.5 ms/step (debug). exec-shave-act rms@256 AND rms@1536
+PASS under the corrected model. No-regression: exec / exec-dpu /
+exec-dpu-gen / exec-dpu-zgroup / exec-dpu-mm (single + pair) /
+exec-shave / exec-shave-act (gate a + the N=416 rung gate) / copy /
+copy2 / copy3 PASS; all 14 compile fixtures + mnist_full --npu-head
+PASS; `zeolite blob` sha256 unchanged
+(795525b2f699354495325f8232216045608c064dcd60e1f0627be7401ec46c96);
+346 tests green (336 + 10 new: the multi-IO metadata parse through the
+real deserialize path, the IO symtab sizes, the round-trip DMA layout,
+the IO reloc offsets, the barrier graph incl. the two-producer
+terminal, the branch topology, the reference hand-checks + the rung-1
+equivalence, the append order + rejections); fmt clean.
+
+Rung 4 (attention: QK^T + softmax + PV over the window) consumes: the
+kv_hist/act0 CMX regions (attention's activation source IS the window
+region's kind-major rows), the multi-IO + link-chain machinery (the 56
+KV pairs of the real layer), the branch topology (the Q/K/V/O fan-out),
+and kv_append's slot layout (kv_index) as the read-side contract — see
+docs/decode-window.md §4.
+
