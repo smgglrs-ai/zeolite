@@ -2702,7 +2702,7 @@ fn run_layer_gate(
         };
         let token_bytes = m_max * h * 2;
         let kv_bytes = spec.kv_elems() * 2;
-        let cos_bytes = m_max * 6 * hd * 2;
+        let cos_bytes = m_max * (spec.kv_heads + spec.q_heads) * hd * 2;
         let sin_bytes = cos_bytes;
         let mask_bytes = spec.q_heads * m_max * 2 * s * 2;
         let new_kv_bytes = 2 * m_max * kv_w * 2;
@@ -2855,6 +2855,7 @@ fn run_layer_gate(
             let mut tries = 0usize;
             loop {
                 let x = layer_token(
+                    h,
                     seed.wrapping_add((t as u32).wrapping_mul(0x9E37_79B9) ^ (tries as u32)),
                     t,
                 );
@@ -2954,6 +2955,7 @@ fn run_layer_gate(
                     let x_rows: Vec<Vec<u16>> = (0..m)
                         .map(|c| {
                             layer_token(
+                                h,
                                 seed.wrapping_add((t0 as u32).wrapping_mul(0x9E37_79B9))
                                     .wrapping_add((c as u32).wrapping_mul(0x85EB_CA6B))
                                     ^ (tries as u32),
