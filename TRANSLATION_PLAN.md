@@ -495,6 +495,44 @@ expand_dpu_config_invariant_idu.cpp:211-215 workloadType + the MPE max
 reduction, see docs/real-models.md §5), then the conv2 8->16 channel
 zero-pad for C_in=8.
 
+## Stage 13-layer — THE TRANSFORMER LAYER (LLM ladder rung 5)
+
+**LANDED (2026-11-28).** The ladder's top rung (docs/layer.md is the
+full report): ONE FULL Qwen-class decoder layer — RMSNorm → {Q,K,V}
+branch → RoPE → GQA attention over the KV window (live-weight QK^T/PV,
+masked softmax) → O proj → residual → RMSNorm → Swish-FFN → residual —
+assembled from the rungs 1-4 primitives into ONE blob
+(`src/workload_layer.rs`; `zeolite layer --steps N`). 17 DPU work items
++ 1 SHV work item (a 9-invocation linked list carrying ALL FOUR
+prebuilt kernels), 29 managed barriers, 6 link-chained output DMAs,
+5 JIT inputs; CMX 996,608 B of the 1.37 MiB workspace (the six
+projection GEMMs' weights are 89% of it).
+
+The gate shape (the CMX budget's honest scale of the census config):
+hidden 256 = 4 Q × 64 hd, 2 KV heads — GQA ratio 2, intermediate 448,
+window 8. The numerics contract (module doc §2) keeps every act
+kernel in its pinned domain: ±16-dense RMS rows make both row-sums
+exactly 65536 = 4^8 (ir the exact dyadic 1/256 — gamma1 = 256 returns
+xn1 = x, gamma2 ∈ {16,32} makes xn2 integer); Wq/Wk signed
+permutations give guaranteed QK^T diagonal dominance (exactly one-hot
+softmax — the FTZ pin, gap asserted + token regenerated on miss); Wo
+returns the rank-128 GQA attention output as −2x on half the channels
+(res1 = [−x₀|x₁] — the second perfect-square row); Wup sparse-integer
+(|up_out| ≤ 16, the swish band), Wdown one-hot dyadic.
+
+Gates (on /dev/accel/accel0): `zeolite layer --steps 8` — 8/8 steps
+EVERY output (new_kv, layer_out, attn_out, res1, scores, probs)
+BIT-EXACT vs the CPU layer reference, run twice identical, ~0.7-0.85
+ms/step steady-state NPU job time. No-regression: exec / exec-dpu /
+exec-dpu-gen / exec-dpu-zgroup / exec-dpu-mm / exec-shave /
+exec-shave-act / exec-rope / exec-softmax / exec-attn / decode /
+copy / copy2 / copy3 PASS; all 13 compile fixtures + mnist_full
+(--exec, --npu-head, --image 0-7) PASS; `zeolite blob` sha256
+unchanged (795525b2f699354495325f8232216045608c064dcd60e1f0627be7401ec46c96);
+355 tests green; fmt clean. What full-width needs (rung-1b streaming,
+the expf disassemblies, the rms fractional-row order pin) is recorded
+in docs/layer.md §5.
+
 ## Stage 9 — SHAVE (act-kernel) compute (beyond the translation plan)
 
 
