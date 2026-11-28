@@ -254,7 +254,7 @@ pub fn build_decode_blob(spec: &DecodeWindowSpec) -> Vec<u8> {
 
     let hidden = spec.hidden;
     let n = spec.proj_n();
-    let mm = DpuMatMulSpec { k: hidden, n };
+    let mm = DpuMatMulSpec { m: 1, k: hidden, n };
     let conv_spec = mm.partial_spec(hidden);
     let tile = &conv_spec.tiles()[0];
 
@@ -1701,6 +1701,7 @@ mod tests {
         }
         let (new_kv, _) = decode_reference(&spec, &token);
         let mm = DpuMatMulSpec {
+            m: 1,
             k: spec.hidden,
             n: spec.proj_n(),
         };

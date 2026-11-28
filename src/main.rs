@@ -503,7 +503,7 @@ fn main() {
             let ok = run_dpu_mm_blob(&ctx, &blob, &layers);
             let shapes: Vec<String> = layers
                 .iter()
-                .map(|m| format!("[1,{}]x[{},{}]", m.k, m.k, m.n))
+                .map(|m| format!("[{},{}]x[{},{}]", m.m.max(1), m.k, m.k, m.n))
                 .collect();
             println!("exec-dpu-mm ({}): {}", shapes.join(" -> "), ok_str(ok));
             if !ok {
@@ -1430,12 +1430,22 @@ fn run_dpu_gen_blob(
 /// Parses "KxN" into a DpuMatMulSpec.
 fn parse_mm_spec(s: &str) -> Option<zeolite::workload_dpu_mm::DpuMatMulSpec> {
     let parts: Vec<&str> = s.split('x').collect();
-    if parts.len() != 2 {
+    if !(2..=3).contains(&parts.len()) {
         return None;
     }
-    Some(zeolite::workload_dpu_mm::DpuMatMulSpec {
-        k: parts[0].parse().ok()?,
-        n: parts[1].parse().ok()?,
+    Some(match parts.len() {
+        2 => zeolite::workload_dpu_mm::DpuMatMulSpec {
+            m: 1,
+            k: parts[0].parse().ok()?,
+            n: parts[1].parse().ok()?,
+        },
+        // "MxKxN": the M>1 query-row GEMM (rung 4's M-GEMM class)
+        3 => zeolite::workload_dpu_mm::DpuMatMulSpec {
+            m: parts[0].parse().ok()?,
+            k: parts[1].parse().ok()?,
+            n: parts[2].parse().ok()?,
+        },
+        _ => return None,
     })
 }
 
@@ -2021,8 +2031,8 @@ fn run_dpu_mm_blob(
     use zeolite::vpu::command_queue::{self, Priority};
     use zeolite::workload_dpu_mm::matmul_reference;
 
-    let in_bytes = layers[0].k * 2;
-    let out_bytes = layers.last().unwrap().n * 2;
+    let in_bytes = layers[0].m.max(1) * layers[0].k * 2;
+    let out_bytes = layers.last().unwrap().m.max(1) * layers.last().unwrap().n * 2;
 
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         // Pseudorandom integer inputs in [-4, 4): with the [-8, 8)

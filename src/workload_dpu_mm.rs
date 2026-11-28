@@ -81,8 +81,20 @@ pub const NCE_DIMENSION_LIMIT: usize = 8192;
 /// internally exactly like the real compiler's blob).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DpuMatMulSpec {
+    /// The M>1 query-row count (the M-GEMM class, rung 4: [M,K]x[K,N]).
+    /// M rides the conv framing's Y axis (the oracle's zattn_m4 blob:
+    /// tensor_size0 = 1 | M<<14, the packed [M,K] input IS the
+    /// multi-line-z activation, the output is an M-row 2-D gather).
+    /// M = 1 is the rung-1 z=K GEMV form.
+    pub m: usize,
     pub k: usize,
     pub n: usize,
+}
+
+impl Default for DpuMatMulSpec {
+    fn default() -> Self {
+        DpuMatMulSpec { m: 1, k: 16, n: 16 }
+    }
 }
 
 impl DpuMatMulSpec {
@@ -133,7 +145,10 @@ impl DpuMatMulSpec {
             pad_bottom: 0,
             pad_left: 0,
             pad_right: 0,
-            in_h: 1,
+            // M rides Y: the [M,K] packed activation is M positions of
+            // K/16 z-lines each (the oracle's [4,128]x[128,8] task:
+            // tensor_size0 = 1 | 4<<14, one 1x4 workload).
+            in_h: self.m.max(1),
             in_w: 1,
             post_op: DpuPostOp::None,
         }
@@ -319,34 +334,46 @@ pub fn mm_weight(layer: usize, n: usize, k: usize) -> f32 {
 pub fn matmul_reference(layers: &[DpuMatMulSpec], input_f16: &[u16]) -> Vec<u16> {
     let f16 = |h: u16| crate::workload_dpu::f16_bits_to_f32_pub(h);
     let to_f16 = |x: f32| crate::workload_dpu::f32_to_f16_bits_generic_pub(x);
-    let mut x: Vec<u16> = input_f16.to_vec();
+    // M rows processed independently (each row is its own GEMV against
+    // the same weights — the M-GEMM's rows share nothing but weights).
+    let mut rows: Vec<Vec<u16>> = Vec::with_capacity(layers[0].m.max(1));
+    for r in 0..layers[0].m.max(1) {
+        rows.push(input_f16[r * layers[0].k..(r + 1) * layers[0].k].to_vec());
+    }
+    let mut x: Vec<u16> = Vec::new();
     for (j, mm) in layers.iter().enumerate() {
-        assert_eq!(x.len(), mm.k, "layer {j} input width");
-        let chunks = mm.k_chunks();
-        // partial[p][n] = the f16-rounded partial sum over chunk p.
-        let mut partials: Vec<Vec<u16>> = Vec::with_capacity(chunks.len());
-        let mut off = 0usize;
-        for &c in &chunks {
-            let mut p = vec![0u16; mm.n];
+        let m = mm.m.max(1);
+        let mut out_rows: Vec<Vec<u16>> = Vec::with_capacity(m);
+        for row in &rows {
+            assert_eq!(row.len(), mm.k, "layer {j} input width");
+            let chunks = mm.k_chunks();
+            // partial[p][n] = the f16-rounded partial sum over chunk p.
+            let mut partials: Vec<Vec<u16>> = Vec::with_capacity(chunks.len());
+            let mut off = 0usize;
+            for &c in &chunks {
+                let mut p = vec![0u16; mm.n];
+                for n in 0..mm.n {
+                    let mut acc = 0.0f32;
+                    for k in 0..c {
+                        acc += mm_weight(j, n, off + k) * f16(row[off + k]);
+                    }
+                    p[n] = to_f16(acc);
+                }
+                partials.push(p);
+                off += c;
+            }
+            let mut y = vec![0u16; mm.n];
             for n in 0..mm.n {
                 let mut acc = 0.0f32;
-                for k in 0..c {
-                    acc += mm_weight(j, n, off + k) * f16(x[off + k]);
+                for p in &partials {
+                    acc += f16(p[n]);
                 }
-                p[n] = to_f16(acc);
+                y[n] = to_f16(acc);
             }
-            partials.push(p);
-            off += c;
+            out_rows.push(y);
         }
-        let mut y = vec![0u16; mm.n];
-        for n in 0..mm.n {
-            let mut acc = 0.0f32;
-            for p in &partials {
-                acc += f16(p[n]);
-            }
-            y[n] = to_f16(acc);
-        }
-        x = y;
+        x = out_rows.concat();
+        rows = out_rows;
     }
     x
 }
@@ -389,6 +416,11 @@ pub fn build_dpu_mm_blob(layers: &[DpuMatMulSpec], cfg: &DpuGenConfig) -> Vec<u8
             mm.k <= 16383,
             "layer {j}: K exceeds the 14-bit tensor_size_z/workload_size_z fields"
         );
+        assert!(
+            !(mm.m > 1 && mm.k_chunks().len() > 1),
+            "layer {j}: M>1 x K-split is unproven (the eltwise combine is the 1-row form) — \
+             the real compiler never emits this pair at once"
+        );
         // The 8192 policy cap means at most TWO partials for any legal K
         // (ceil(16383/8192) = 2) — the single eltwise add combines
         // partials[0] + partials[1]. More partials (reachable only via
@@ -421,8 +453,11 @@ pub fn build_dpu_mm_blob(layers: &[DpuMatMulSpec], cfg: &DpuGenConfig) -> Vec<u8
     };
     let chunks: Vec<Vec<usize>> = layers.iter().map(|m| m.k_chunks()).collect();
     let mut plans: Vec<MmLayerPlan> = Vec::with_capacity(layers.len());
-    // Layer 0's activation region (the DMA'd user input).
-    let act0 = next(layers[0].k * 2);
+    // Layer 0's activation region (the DMA'd user input): M rows of K
+    // z-lines — the packed [M,K] buffer IS the multi-line-z activation
+    // (the oracle's m4 blob DMAs 0x400 = 4*128*2 bytes in ONE plain 1-D
+    // copy).
+    let act0 = next(layers[0].m.max(1) * layers[0].k * 2);
     let mut prev_out: Option<u64> = None;
     let mut prev_n = 0usize;
     for (j, mm) in layers.iter().enumerate() {
@@ -440,7 +475,10 @@ pub fn build_dpu_mm_blob(layers: &[DpuMatMulSpec], cfg: &DpuGenConfig) -> Vec<u8
             // two partials read exactly this way: act regions 0x3b000 /
             // 0x3d300 = base + 4480*2).
             let p_act = act_addr + (k_off * 2) as u64;
-            let odu = next(align_up(mm.n, 16) * 2);
+            // The ODU region is the Z-PADDED output: M rows of align16(N)
+            // z-lines (the oracle's m4: [4][16] = 128 B at odu_ac_base,
+            // act0 0x400 B below it).
+            let odu = next(mm.m.max(1) * align_up(mm.n, 16) * 2);
             let kg_count = align_up(mm.n.max(1), 16);
             let kg_table = next(kg_count * 16);
             let kg_data = next(kg_count * chunk * 2);
@@ -450,7 +488,7 @@ pub fn build_dpu_mm_blob(layers: &[DpuMatMulSpec], cfg: &DpuGenConfig) -> Vec<u8
                 variant_addr: 0x4020_ca40,
                 variant_count: 0,
                 act_addr: p_act,
-                act_region_bytes: chunk * 2,
+                act_region_bytes: mm.m.max(1) * chunk * 2,
                 odu_out_addr: odu,
                 wt_base: kg_data - 0x240, // KG[0] at wt_base + 0x240 (the golden rule)
                 kg_data_off: 0x240,
@@ -462,7 +500,7 @@ pub fn build_dpu_mm_blob(layers: &[DpuMatMulSpec], cfg: &DpuGenConfig) -> Vec<u8
         // eltwise add's ODU when K-split (the eltwise sums the partials
         // into one dense z-line buffer).
         let out_addr = if s > 1 {
-            next(align_up(mm.n, 16) * 2)
+            next(mm.m.max(1) * align_up(mm.n, 16) * 2)
         } else {
             partials[0].odu_out_addr
         };
@@ -678,8 +716,8 @@ pub fn build_dpu_mm_blob(layers: &[DpuMatMulSpec], cfg: &DpuGenConfig) -> Vec<u8
     const DMA_CFG_1D_KGTAB: u64 = 0x000B_0000_BFFF_F000;
     const DMA_CFG_1D_RESULT: u64 = 0x0001_0000_BFFF_F000;
 
-    let in_bytes = layers[0].k * 2;
-    let out_bytes = layers.last().unwrap().n * 2;
+    let in_bytes = layers[0].m.max(1) * layers[0].k * 2;
+    let out_bytes = layers.last().unwrap().m.max(1) * layers.last().unwrap().n * 2;
     let mut dma00 = vec![
         mk(
             DMA_CFG_1D_COPY,
@@ -730,16 +768,36 @@ pub fn build_dpu_mm_blob(layers: &[DpuMatMulSpec], cfg: &DpuGenConfig) -> Vec<u8
             kg_dma.push((di, ti));
         }
     }
-    // e0: the last layer's output — ONE 1x1 position, so the z-line
-    // region IS the packed [1,N] row (first N*2 bytes).
-    let e0 = mk(
-        DMA_CFG_1D_RESULT,
-        out_bytes as u32,
-        plans.last().unwrap().out_addr,
-        0,
-        1 << b_final,
-        1 << b_out[layers.len() - 1],
-    );
+    // e0: the last layer's output. M = 1: ONE 1x1 position, so the
+    // z-line region IS the packed [1,N] row — a plain 1-D copy. M > 1:
+    // the M-row 2-D gather (the golden's own e0 class: N*2-B payload
+    // rows at the z-line stride align16(N)*2, dst contiguous; the
+    // oracle's m4 output DMA is the same form with d1_size_src = M-1).
+    let last = layers.last().unwrap();
+    let e0 = if last.m.max(1) == 1 {
+        mk(
+            DMA_CFG_1D_RESULT,
+            out_bytes as u32,
+            plans.last().unwrap().out_addr,
+            0,
+            1 << b_final,
+            1 << b_out[layers.len() - 1],
+        )
+    } else {
+        DmaDescriptor40xx {
+            cfg: crate::workload_dpu::DMA_CFG_2D_REORDER,
+            width_src: (last.n * 2) as u32,
+            width_dst: out_bytes as u32,
+            src_word: plans.last().unwrap().out_addr,
+            dst_word: 0,
+            barrier: [1 << b_final, 1 << b_out[layers.len() - 1], 0, 0],
+            dim_size_1_src: (last.m - 1) as u32,
+            dim_size_1_dst: 0,
+            stride_src_1: (align_up(last.n, 16) * 2) as u32,
+            stride_dst_1: 0,
+            ..Default::default()
+        }
+    };
     let dma01 = [e0];
     let pack = |ds: &[DmaDescriptor40xx]| -> Vec<u8> {
         let mut b = Vec::new();
@@ -890,8 +948,11 @@ pub fn build_dpu_mm_blob(layers: &[DpuMatMulSpec], cfg: &DpuGenConfig) -> Vec<u8
         t.name[..nm].copy_from_slice(&name.as_bytes()[..nm]);
         t
     };
-    let input = mk_tensor(cfg.input_name, layers[0].k);
-    let output = mk_tensor(cfg.output_name, layers.last().unwrap().n);
+    let input = mk_tensor(cfg.input_name, layers[0].m.max(1) * layers[0].k);
+    let output = mk_tensor(
+        cfg.output_name,
+        layers.last().unwrap().m.max(1) * layers.last().unwrap().n,
+    );
     let netdesc = build_network_metadata(&input, &output, "NPU4000", "zeolite-dpu-mm");
     let note_abi = build_version_note(b"GNU\0", 1, ELF_LIB_ABI_VERSION);
     let note_mi = build_version_note(b"MIV\0", crate::elf::NT_NPU_MPI_VERSION, BLOB_MI_VERSION);
@@ -1337,7 +1398,11 @@ mod tests {
     /// invariant-list tail cluster word. Every rule field matches.
     #[test]
     fn matmul_k1536_oracle_fixture() {
-        let mm = DpuMatMulSpec { k: 1536, n: 64 };
+        let mm = DpuMatMulSpec {
+            m: 1,
+            k: 1536,
+            n: 64,
+        };
         let spec = mm.partial_spec(1536);
         // the oracle's placement: act 0x40224000, ODU 0x40224c00, KG
         // table 0x40228000, invariant at 0x402066a0 (its pad_value /
@@ -1453,20 +1518,51 @@ mod tests {
     /// the register ceiling (16383) documented against the policy limit.
     #[test]
     fn k_split_table() {
-        assert_eq!(DpuMatMulSpec { k: 1536, n: 64 }.k_chunks(), vec![1536]);
-        assert_eq!(DpuMatMulSpec { k: 8192, n: 64 }.k_chunks(), vec![8192]);
         assert_eq!(
-            DpuMatMulSpec { k: 8960, n: 64 }.k_chunks(),
+            DpuMatMulSpec {
+                m: 1,
+                k: 1536,
+                n: 64
+            }
+            .k_chunks(),
+            vec![1536]
+        );
+        assert_eq!(
+            DpuMatMulSpec {
+                m: 1,
+                k: 8192,
+                n: 64
+            }
+            .k_chunks(),
+            vec![8192]
+        );
+        assert_eq!(
+            DpuMatMulSpec {
+                m: 1,
+                k: 8960,
+                n: 64
+            }
+            .k_chunks(),
             vec![4480, 4480],
             "the oracle's own split (zmm_k8960_n64: two z=0x1180 partials)"
         );
         assert_eq!(
-            DpuMatMulSpec { k: 16384, n: 64 }.k_chunks(),
+            DpuMatMulSpec {
+                m: 1,
+                k: 16384,
+                n: 64
+            }
+            .k_chunks(),
             vec![8192, 8192]
         );
         // 16-alignment on awkward splits.
         assert_eq!(
-            DpuMatMulSpec { k: 8208, n: 64 }.k_chunks(),
+            DpuMatMulSpec {
+                m: 1,
+                k: 8208,
+                n: 64
+            }
+            .k_chunks(),
             vec![
                 align_up(8208 / 2 + 1, 16),
                 8208 - align_up(8208 / 2 + 1, 16)
@@ -1509,8 +1605,8 @@ mod tests {
     #[test]
     fn reference_chain_hand_check() {
         let layers = [
-            DpuMatMulSpec { k: 16, n: 16 },
-            DpuMatMulSpec { k: 16, n: 16 },
+            DpuMatMulSpec { m: 1, k: 16, n: 16 },
+            DpuMatMulSpec { m: 1, k: 16, n: 16 },
         ];
         let input: Vec<u16> = (0..16)
             .map(|i| crate::workload_dpu::f32_to_f16_bits_generic_pub((i % 5) as f32 - 2.0))
@@ -1548,7 +1644,14 @@ mod tests {
             output_name: "output",
         };
         // gate a: one task, 5 barriers (b0,b1,b_out,b_final... = 4).
-        let b = build_dpu_mm_blob(&[DpuMatMulSpec { k: 1536, n: 64 }], &cfg);
+        let b = build_dpu_mm_blob(
+            &[DpuMatMulSpec {
+                m: 1,
+                k: 1536,
+                n: 64,
+            }],
+            &cfg,
+        );
         let elf = ElfFile::parse(&b).unwrap();
         assert_eq!(elf.find("task.dpu.invariant.0.0").unwrap().data.len(), 352);
         assert_eq!(elf.find("task.dpu.variant.0.0").unwrap().data.len(), 224);
@@ -1557,7 +1660,14 @@ mod tests {
             4 * 24
         );
         // gate b: 3 tasks (2 partials + eltwise), 6 barriers.
-        let b = build_dpu_mm_blob(&[DpuMatMulSpec { k: 8960, n: 64 }], &cfg);
+        let b = build_dpu_mm_blob(
+            &[DpuMatMulSpec {
+                m: 1,
+                k: 8960,
+                n: 64,
+            }],
+            &cfg,
+        );
         let elf = ElfFile::parse(&b).unwrap();
         assert_eq!(
             elf.find("task.dpu.invariant.0.0").unwrap().data.len(),
@@ -1575,8 +1685,16 @@ mod tests {
         // the pair: [1536->192, 192->1536] — 2 tasks + 6 barriers.
         let b = build_dpu_mm_blob(
             &[
-                DpuMatMulSpec { k: 1536, n: 192 },
-                DpuMatMulSpec { k: 192, n: 1536 },
+                DpuMatMulSpec {
+                    m: 1,
+                    k: 1536,
+                    n: 192,
+                },
+                DpuMatMulSpec {
+                    m: 1,
+                    k: 192,
+                    n: 1536,
+                },
             ],
             &cfg,
         );
@@ -1601,7 +1719,14 @@ mod tests {
             input_name: "input",
             output_name: "output",
         };
-        let _ = build_dpu_mm_blob(&[DpuMatMulSpec { k: 1536, n: 8960 }], &cfg);
+        let _ = build_dpu_mm_blob(
+            &[DpuMatMulSpec {
+                m: 1,
+                k: 1536,
+                n: 8960,
+            }],
+            &cfg,
+        );
     }
 
     /// The eltwise-add register pins vs the oracle's K-split combine

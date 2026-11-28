@@ -2222,9 +2222,17 @@ mod tests {
 
     fn gate_a_layers() -> Vec<FfnLayer> {
         vec![
-            FfnLayer::MatMul(DpuMatMulSpec { k: 1536, n: 208 }),
+            FfnLayer::MatMul(DpuMatMulSpec {
+                m: 1,
+                k: 1536,
+                n: 208,
+            }),
             FfnLayer::Swish { n: 208, beta: 1.0 },
-            FfnLayer::MatMul(DpuMatMulSpec { k: 208, n: 64 }),
+            FfnLayer::MatMul(DpuMatMulSpec {
+                m: 1,
+                k: 208,
+                n: 64,
+            }),
         ]
     }
 
@@ -2448,9 +2456,17 @@ mod tests {
         // Two 27.5-MB GEMMs — the full Qwen pair far over the 1440-KiB
         // workspace (the rung-1b weight-streaming follow-up).
         let layers = vec![
-            FfnLayer::MatMul(DpuMatMulSpec { k: 1536, n: 8960 }),
+            FfnLayer::MatMul(DpuMatMulSpec {
+                m: 1,
+                k: 1536,
+                n: 8960,
+            }),
             FfnLayer::Swish { n: 8960, beta: 1.0 },
-            FfnLayer::MatMul(DpuMatMulSpec { k: 8960, n: 1536 }),
+            FfnLayer::MatMul(DpuMatMulSpec {
+                m: 1,
+                k: 8960,
+                n: 1536,
+            }),
         ];
         let _ = build_ffn_blob(&layers, &FfnConfig::default());
     }
@@ -2459,7 +2475,7 @@ mod tests {
     #[should_panic(expected = "K must equal")]
     fn ffn_chain_width_rejection() {
         let layers = vec![
-            FfnLayer::MatMul(DpuMatMulSpec { k: 64, n: 32 }),
+            FfnLayer::MatMul(DpuMatMulSpec { m: 1, k: 64, n: 32 }),
             FfnLayer::Swish { n: 48, beta: 1.0 },
         ];
         let _ = build_ffn_blob(&layers, &FfnConfig::default());
@@ -2551,8 +2567,16 @@ mod tests {
         // A pure-GEMM chain: the FFN reference must agree with the rung-1
         // matmul reference bit-for-bit (same weights, same split model).
         let layers = vec![
-            FfnLayer::MatMul(DpuMatMulSpec { k: 1536, n: 208 }),
-            FfnLayer::MatMul(DpuMatMulSpec { k: 208, n: 64 }),
+            FfnLayer::MatMul(DpuMatMulSpec {
+                m: 1,
+                k: 1536,
+                n: 208,
+            }),
+            FfnLayer::MatMul(DpuMatMulSpec {
+                m: 1,
+                k: 208,
+                n: 64,
+            }),
         ];
         let cfg = FfnConfig::default();
         let mut input = vec![0u16; 1536];
@@ -2565,8 +2589,16 @@ mod tests {
         let a = ffn_reference(&layers, &input, &cfg);
         let b = crate::workload_dpu_mm::matmul_reference(
             &[
-                DpuMatMulSpec { k: 1536, n: 208 },
-                DpuMatMulSpec { k: 208, n: 64 },
+                DpuMatMulSpec {
+                    m: 1,
+                    k: 1536,
+                    n: 208,
+                },
+                DpuMatMulSpec {
+                    m: 1,
+                    k: 208,
+                    n: 64,
+                },
             ],
             &input,
         );
@@ -2592,7 +2624,11 @@ mod tests {
         // Forward to the swish output.
         let mut x = input.clone();
         {
-            let mm = DpuMatMulSpec { k: 1536, n: 208 };
+            let mm = DpuMatMulSpec {
+                m: 1,
+                k: 1536,
+                n: 208,
+            };
             let mut y = vec![0u16; 208];
             for n in 0..208 {
                 let mut acc = 0.0f32;
