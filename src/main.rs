@@ -272,7 +272,6 @@ fn main() {
                 }
             };
             let first = &model.convs[0].spec;
-            let last = &model.convs.last().unwrap().spec;
             let chain_desc = if model.convs.len() == 1 {
                 format!(
                     "f16 Conv {}->{}ch {}x{} k{}x{} s{}x{} pads t{} b{} l{} r{}",
@@ -295,9 +294,19 @@ fn main() {
                     .iter()
                     .map(|c| {
                         let s = &c.spec;
+                        let pool = c
+                            .pool
+                            .as_ref()
+                            .map(|p| {
+                                format!(
+                                    " + MaxPool {}x{} s{}x{}",
+                                    p.kernel_h, p.kernel_w, p.stride_y, p.stride_x
+                                )
+                            })
+                            .unwrap_or_default();
                         format!(
-                            "{}->{}ch k{}x{} s{}x{}",
-                            s.c_in, s.c_out, s.kernel_h, s.kernel_w, s.stride_y, s.stride_x
+                            "{}->{}ch k{}x{} s{}x{}{}",
+                            s.c_in, s.c_out, s.kernel_h, s.kernel_w, s.stride_y, s.stride_x, pool
                         )
                     })
                     .collect();
@@ -305,7 +314,7 @@ fn main() {
                     "f16 Conv chain [{}] ({} convs, {} CMX-resident intermediates)",
                     links.join(" -> "),
                     model.convs.len(),
-                    model.convs.len() - 1
+                    model.specs().len() - 1
                 )
             };
             println!(
@@ -1257,7 +1266,7 @@ fn run_compiled_blob(
     use zeolite::vpu::command_queue::{self, Priority};
 
     let in_bytes = model.convs[0].spec.act_bytes();
-    let out_bytes = model.convs.last().unwrap().spec.out_bytes();
+    let out_bytes = model.last_layer().out_bytes();
 
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         // Pseudorandom integer inputs in [-4, 4) (f16-exact; with the

@@ -93,6 +93,30 @@ pub struct ConvSpec {
     /// standalone Relu after an NCE conv). Set by the chain walk when the
     /// conv's (possibly Identity-renamed) output feeds a Relu.
     pub post_relu: bool,
+    /// A MaxPool directly following this conv (after the folded Relu, if
+    /// any): a NATIVE NCE task (VPUIP::NCETaskType::MAXPOOL = 2,
+    /// VPUIP/attributes.td:62-77 — max is not expressible as a conv, so
+    /// no fusion exists; the pool is its own DPU task in the chain).
+    /// Set by the chain walk when the conv's output (through Relu /
+    /// Identity renames) feeds a MaxPool.
+    pub pool: Option<PoolSpec>,
+}
+
+/// One MaxPool window spec, attached to the producing conv (the pool's
+/// input is the conv's CMX-resident ODU output — the z-line chaining
+/// contract, channels unchanged).
+#[derive(Debug, Clone)]
+pub struct PoolSpec {
+    pub input: String,
+    pub output: String,
+    /// ONNX pads order: [begin_h, begin_w, end_h, end_w]. Must be all
+    /// zero at lowering (the IDU zero-pad wins the max against negative
+    /// data — the npu_compiler's own padded-pool workaround is a
+    /// slice+concat, handle_large_kernels.cpp:578-611, not compiled).
+    pub pads: [i64; 4],
+    pub strides: [i64; 2],
+    pub auto_pad: AutoPad,
+    pub kernel: [i64; 2],
 }
 
 #[derive(Debug, Clone)]
@@ -419,6 +443,128 @@ fn lower_conv(
         out_channels: out_c,
         kernel: [kh, kw],
         post_relu: false,
+        pool: None,
+    })
+}
+
+/// Lowers a MaxPool node to a PoolSpec (the chain walk attaches it to
+/// the producing conv). Attribute checks mirror
+/// VPU::NCEMaxPoolOp::isSupported (nce_max_pool.cpp:82-142): 4D comes
+/// from the chain context, FLOOR rounding is pinned (ceil_mode == 0,
+/// :88-91), and the kernel/stride/pad register-field limits are
+/// enforced at lowering like conv.
+fn lower_pool(node: &crate::onnx::proto::NodeProto) -> OnnxResult<PoolSpec> {
+    let node_name = if node.name.is_empty() {
+        node.op_type.clone()
+    } else {
+        node.name.clone()
+    };
+    if node.inputs.len() != 1 || node.outputs.len() != 1 {
+        return Err(err(format!(
+            "{node_name}: MaxPool takes exactly 1 input and 1 output, \
+             got {} -> {}",
+            node.inputs.len(),
+            node.outputs.len()
+        )));
+    }
+    let mut kernel = None;
+    let mut strides = vec![1i64, 1];
+    let mut pads = vec![0i64; 4];
+    let mut auto_pad = AutoPad::NotSet;
+    for attr in &node.attributes {
+        match attr.name.as_str() {
+            "kernel_shape" => {
+                let v = ints_of(attr)?;
+                if v.len() != 2 {
+                    return Err(err(format!(
+                        "{node_name}: kernel_shape must have 2 entries, got {}",
+                        v.len()
+                    )));
+                }
+                kernel = Some([v[0], v[1]]);
+            }
+            "strides" => {
+                let v = ints_of(attr)?;
+                if v.len() != 2 {
+                    return Err(err(format!(
+                        "{node_name}: strides must have 2 entries, got {}",
+                        v.len()
+                    )));
+                }
+                strides = v;
+            }
+            "pads" => {
+                let v = ints_of(attr)?;
+                if v.len() != 4 {
+                    return Err(err(format!(
+                        "{node_name}: pads must have 4 entries, got {}",
+                        v.len()
+                    )));
+                }
+                pads = v;
+            }
+            "auto_pad" => {
+                let s = string_of(attr, &node_name)?;
+                auto_pad = match s.as_str() {
+                    "NOTSET" | "" => AutoPad::NotSet,
+                    "VALID" => AutoPad::Valid,
+                    "SAME_UPPER" => AutoPad::SameUpper,
+                    "SAME_LOWER" => AutoPad::SameLower,
+                    other => {
+                        return Err(err(format!(
+                            "{node_name}: unknown auto_pad value '{other}'"
+                        )))
+                    }
+                };
+            }
+            "ceil_mode" => {
+                // ONNX ceil_mode 1 = CEIL output rounding — the NCE pool
+                // is FLOOR only (nce_max_pool.cpp:88-91).
+                let v = int_of(attr, &node_name, "ceil_mode")?;
+                if v != 0 {
+                    return Err(err(format!(
+                        "{node_name}: ceil_mode {v} not supported — the NCE \
+                         MaxPool is FLOOR-rounding only (nce_max_pool.cpp:88-91)"
+                    )));
+                }
+            }
+            "dilations" => {
+                let v = ints_of(attr)?;
+                if v != vec![1, 1] {
+                    return Err(err(format!(
+                        "{node_name}: pool dilations {v:?} not supported — the \
+                         NCE IDU has no dilation"
+                    )));
+                }
+            }
+            "storage_order" => {
+                let v = int_of(attr, &node_name, "storage_order")?;
+                if v != 0 {
+                    return Err(err(format!(
+                        "{node_name}: storage_order {v} not supported — only \
+                         row-major (0) pooling"
+                    )));
+                }
+            }
+            other => {
+                return Err(err(format!(
+                    "{node_name}: MaxPool attribute '{other}' not supported"
+                )))
+            }
+        }
+    }
+    let Some(kernel) = kernel else {
+        return Err(err(format!(
+            "{node_name}: MaxPool requires a kernel_shape attribute"
+        )));
+    };
+    Ok(PoolSpec {
+        input: node.inputs[0].clone(),
+        output: node.outputs[0].clone(),
+        pads: [pads[0], pads[1], pads[2], pads[3]],
+        strides: [strides[0], strides[1]],
+        auto_pad,
+        kernel,
     })
 }
 
@@ -478,11 +624,13 @@ pub fn lower_model(model: &ModelProto) -> OnnxResult<ModelIr> {
     // Op classification: Conv + Identity only (the dataflow-irrelevant
     // pass-through); everything else names its op in the rejection.
     let mut conv_specs: Vec<Option<ConvSpec>> = Vec::new();
+    let mut pools: Vec<Option<PoolSpec>> = Vec::new();
     let mut node_ops: Vec<&str> = Vec::new();
     for node in &model.graph.nodes {
         match node.op_type.as_str() {
             "Conv" => {
                 conv_specs.push(Some(lower_conv(node, &tensor_map, &graph_inputs)?));
+                pools.push(None);
                 node_ops.push("Conv");
             }
             "Identity" => {
@@ -507,6 +655,7 @@ pub fn lower_model(model: &ModelProto) -> OnnxResult<ModelIr> {
                     )));
                 }
                 conv_specs.push(None);
+                pools.push(None);
                 node_ops.push("Identity");
             }
             "Relu" => {
@@ -535,7 +684,18 @@ pub fn lower_model(model: &ModelProto) -> OnnxResult<ModelIr> {
                     )));
                 }
                 conv_specs.push(None);
+                pools.push(None);
                 node_ops.push("Relu");
+            }
+            "MaxPool" => {
+                // A native NCE task (NCETaskType::MAXPOOL = 2): the chain
+                // walk attaches it to the producing conv — the pool's
+                // input is that conv's CMX-resident ODU output. Lowered
+                // eagerly (attribute errors surface verbatim); the walk
+                // decides placement.
+                conv_specs.push(None);
+                pools.push(Some(lower_pool(node)?));
+                node_ops.push("MaxPool");
             }
             other => {
                 return Err(err(format!(
@@ -635,6 +795,42 @@ pub fn lower_model(model: &ModelProto) -> OnnxResult<ModelIr> {
         visited[k] = true;
         match node_ops[k] {
             "Identity" => cur = &model.graph.nodes[k].outputs[0],
+            "MaxPool" => {
+                // The pool attaches to the immediately preceding conv
+                // (possibly through the folded Relu / Identity renames):
+                // its input is that conv's ODU output, CMX-resident.
+                let Some(ci) = conv_src else {
+                    let n = &model.graph.nodes[k];
+                    let name = if n.name.is_empty() {
+                        n.op_type.clone()
+                    } else {
+                        n.name.clone()
+                    };
+                    return Err(err(format!(
+                        "MaxPool '{name}' consumes '{cur}' which does not come from a \
+                         Conv — a MaxPool is only supported after a Conv (its input is \
+                         the conv's CMX-resident ODU output); a MaxPool on the graph \
+                         input, or directly after another MaxPool, is not compiled"
+                    )));
+                };
+                if convs[ci].pool.is_some() {
+                    let n = &model.graph.nodes[k];
+                    let name = if n.name.is_empty() {
+                        n.op_type.clone()
+                    } else {
+                        n.name.clone()
+                    };
+                    return Err(err(format!(
+                        "MaxPool '{name}' follows another MaxPool on '{cur}' — \
+                         consecutive pools are not compiled (fold them into one \
+                         window)"
+                    )));
+                }
+                let pool = pools[k].take().expect("MaxPool node");
+                convs[ci].pool = Some(pool);
+                conv_src = None; // a Relu/MaxPool after a pool has no conv to attach to
+                cur = &model.graph.nodes[k].outputs[0];
+            }
             "Relu" => {
                 let Some(ci) = conv_src else {
                     let n = &model.graph.nodes[k];
@@ -646,15 +842,28 @@ pub fn lower_model(model: &ModelProto) -> OnnxResult<ModelIr> {
                     return Err(err(format!(
                         "Relu '{name}' consumes '{cur}' which does not come from a Conv — \
                          a Relu is only supported FUSED as a Conv post-op (Conv -> Relu); \
-                         a standalone Relu, a Relu on the graph input, or a second Relu \
-                         after a folded one is not compiled"
+                         a standalone Relu, a Relu on the graph input, or a Relu after a \
+                         MaxPool or a folded one is not compiled"
                     )));
                 };
+                if convs[ci].post_relu {
+                    let n = &model.graph.nodes[k];
+                    let name = if n.name.is_empty() {
+                        n.op_type.clone()
+                    } else {
+                        n.name.clone()
+                    };
+                    return Err(err(format!(
+                        "Relu '{name}' follows an already-folded Relu on '{cur}' — a \
+                         double Relu is not a Conv post-op (fold the two Relus into one)"
+                    )));
+                }
                 // Fold: the conv carries the post-op and its chain output
-                // becomes the Relu's output value.
+                // becomes the Relu's output value. conv_src STAYS set: a
+                // following MaxPool attaches to the same conv (the pool's
+                // input is the relu'd ODU output).
                 convs[ci].post_relu = true;
                 convs[ci].output = model.graph.nodes[k].outputs[0].clone();
-                conv_src = None;
                 cur = &model.graph.nodes[k].outputs[0];
             }
             _ => {
@@ -1146,8 +1355,7 @@ mod tests {
             vec![weight_tensor("w0", 4, 4, 2, 2)],
         );
         let e = lower_model(&m).unwrap_err();
-        assert!(e.message.contains("Relu 'r1' consumes 't0'"), "{e}");
-        assert!(e.message.contains("does not come from a Conv"), "{e}");
+        assert!(e.message.contains("follows an already-folded Relu"), "{e}");
     }
 
     // A Relu after an Identity that follows a conv still folds (the
@@ -1205,5 +1413,164 @@ mod tests {
         let e = lower_model(&m).unwrap_err();
         assert!(e.message.contains("has 2 inputs"), "{e}");
         assert!(e.message.contains("single-input"), "{e}");
+    }
+
+    mod maxpool_tests {
+        use super::*;
+        use crate::onnx::proto::{Attribute, AttributeProto};
+
+        fn attr_ints(name: &str, v: Vec<i64>) -> AttributeProto {
+            AttributeProto {
+                name: name.into(),
+                value: Attribute::Ints(v),
+            }
+        }
+
+        fn attr_int(name: &str, v: i64) -> AttributeProto {
+            AttributeProto {
+                name: name.into(),
+                value: Attribute::Int(v),
+            }
+        }
+
+        const CONV_RELU_POOL: &[u8] = include_bytes!("testdata/conv_relu_pool.onnx");
+
+        fn maxpool_node(
+            name: &str,
+            input: &str,
+            output: &str,
+            k: [i64; 2],
+            s: [i64; 2],
+        ) -> crate::onnx::proto::NodeProto {
+            crate::onnx::proto::NodeProto {
+                name: name.into(),
+                op_type: "MaxPool".into(),
+                inputs: vec![input.into()],
+                outputs: vec![output.into()],
+                attributes: vec![
+                    attr_ints("kernel_shape", k.to_vec()),
+                    attr_ints("strides", s.to_vec()),
+                    attr_ints("pads", vec![0, 0, 0, 0]),
+                ],
+            }
+        }
+
+        #[test]
+        fn conv_relu_pool_ir() {
+            let ir = parse(CONV_RELU_POOL);
+            assert_eq!(ir.convs.len(), 1);
+            let c = &ir.convs[0];
+            assert!(c.post_relu, "the Relu folds into the conv");
+            let pool = c.pool.as_ref().expect("the MaxPool attaches to the conv");
+            assert_eq!(pool.kernel, [2, 2]);
+            assert_eq!(pool.strides, [2, 2]);
+            assert_eq!(pool.pads, [0, 0, 0, 0]);
+            assert_eq!(pool.input, "mid0");
+            assert_eq!(pool.output, "output");
+        }
+
+        #[test]
+        fn pool_on_input_rejected() {
+            let m = chain_model(
+                vec![
+                    maxpool_node("p0", "input", "t0", [2, 2], [2, 2]),
+                    conv_node("c0", "t0", "output", "w0", 4, 4),
+                ],
+                vec![1, 4, 8, 8],
+                vec![1, 4, 7, 7],
+                vec![weight_tensor("w0", 4, 4, 2, 2)],
+            );
+            let e = lower_model(&m).unwrap_err();
+            assert!(e.message.contains("MaxPool 'p0' consumes 'input'"), "{e}");
+            assert!(e.message.contains("does not come from a Conv"), "{e}");
+        }
+
+        #[test]
+        fn consecutive_pools_rejected() {
+            let m = chain_model(
+                vec![
+                    conv_node("c0", "input", "mid", "w0", 4, 4),
+                    maxpool_node("p0", "mid", "t0", [2, 2], [2, 2]),
+                    maxpool_node("p1", "t0", "output", [1, 1], [1, 1]),
+                ],
+                vec![1, 4, 8, 8],
+                vec![1, 4, 4, 4],
+                vec![weight_tensor("w0", 4, 4, 2, 2)],
+            );
+            let e = lower_model(&m).unwrap_err();
+            assert!(e.message.contains("MaxPool 'p1' consumes 't0'"), "{e}");
+            assert!(e.message.contains("directly after another MaxPool"), "{e}");
+        }
+
+        #[test]
+        fn pool_ceil_mode_rejected() {
+            let m = chain_model(
+                vec![
+                    conv_node("c0", "input", "mid", "w0", 4, 4),
+                    crate::onnx::proto::NodeProto {
+                        name: "p0".into(),
+                        op_type: "MaxPool".into(),
+                        inputs: vec!["mid".into()],
+                        outputs: vec!["output".into()],
+                        attributes: vec![
+                            attr_ints("kernel_shape", vec![2, 2]),
+                            attr_ints("strides", vec![2, 2]),
+                            attr_int("ceil_mode", 1),
+                        ],
+                    },
+                ],
+                vec![1, 4, 8, 8],
+                vec![1, 4, 4, 4],
+                vec![weight_tensor("w0", 4, 4, 2, 2)],
+            );
+            let e = lower_model(&m).unwrap_err();
+            assert!(e.message.contains("ceil_mode 1 not supported"), "{e}");
+        }
+
+        #[test]
+        fn pool_dilations_rejected() {
+            let m = chain_model(
+                vec![
+                    conv_node("c0", "input", "mid", "w0", 4, 4),
+                    crate::onnx::proto::NodeProto {
+                        name: "p0".into(),
+                        op_type: "MaxPool".into(),
+                        inputs: vec!["mid".into()],
+                        outputs: vec!["output".into()],
+                        attributes: vec![
+                            attr_ints("kernel_shape", vec![2, 2]),
+                            attr_ints("strides", vec![2, 2]),
+                            attr_ints("dilations", vec![2, 2]),
+                        ],
+                    },
+                ],
+                vec![1, 4, 8, 8],
+                vec![1, 4, 4, 4],
+                vec![weight_tensor("w0", 4, 4, 2, 2)],
+            );
+            let e = lower_model(&m).unwrap_err();
+            assert!(e.message.contains("pool dilations"), "{e}");
+        }
+
+        #[test]
+        fn pool_kernel_missing_rejected() {
+            let m = chain_model(
+                vec![
+                    conv_node("c0", "input", "mid", "w0", 4, 4),
+                    crate::onnx::proto::NodeProto {
+                        name: "p0".into(),
+                        op_type: "MaxPool".into(),
+                        inputs: vec!["mid".into()],
+                        outputs: vec!["output".into()],
+                        attributes: vec![attr_ints("strides", vec![2, 2])],
+                    },
+                ],
+                vec![1, 4, 8, 8],
+                vec![1, 4, 4, 4],
+                vec![weight_tensor("w0", 4, 4, 2, 2)],
+            );
+            let e = lower_model(&m).unwrap_err();
+            assert!(e.message.contains("requires a kernel_shape"), "{e}");
+        }
     }
 }

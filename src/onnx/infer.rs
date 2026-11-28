@@ -147,6 +147,7 @@ mod tests {
             out_channels: 4,
             kernel: [2, 2],
             post_relu: false,
+            pool: None,
         }
     }
 

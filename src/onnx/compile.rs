@@ -54,6 +54,16 @@
 //!      pads <= 7 (3-bit IDU pad counts), strides <= 8 (3-bit field).
 //!   7. the CHAIN CMX plan (all activations + ODU regions + weight
 //!      tables, non-overlapping) must fit the workspace budget.
+//!   8. a MaxPool directly after any conv (through its fused Relu) is
+//!      compiled as a native NCETaskType::MAXPOOL DPU task — unpadded
+//!      windows only (the IDU zero-pad wins the max against negative
+//!      data), FLOOR rounding, any geometry within the conv register
+//!      envelope. MaxPools are supported at the chain TAIL only: a
+//!      Conv consuming a pool's ODU output is rejected (a
+//!      hardware-probed engine behavior — the pool's consumer at the
+//!      completion barrier sees stale bytes; see the derivation doc's
+//!      "The MAXPOOL -> CONV boundary"); consecutive pools are rejected
+//!      as a non-required extension.
 //!
 //! The graph input is declared in conv0's NATIVE packed-NHWC layout via
 //! METADATA STRIDES (derivation doc section (e) item 2 + "The
@@ -74,7 +84,7 @@ use crate::onnx::ir::{ConvSpec, ElemType, ModelIr, TensorData};
 use crate::onnx::weights::{build_nce_weight_table, NceWeightTable};
 use crate::workload_dpu_gen::{
     align_up, build_dpu_blob_gen_data, DpuChainWeights, DpuConvSpec, DpuGenConfig, DpuKgPlacement,
-    DpuPostOp, DpuTaskCfg,
+    DpuPostOp, DpuTaskCfg, DpuTaskType,
 };
 
 /// The single-workload CUBOID_16x16 output-tile limit (workload_split
@@ -111,6 +121,10 @@ fn err<T>(msg: String) -> Result<T, CompileError> {
 #[derive(Debug)]
 pub struct CompiledConv {
     pub spec: DpuConvSpec,
+    /// The MaxPool following this conv (if any), as its own NCE task
+    /// (DpuTaskType::MaxPool) — the pool's input is the conv's ODU
+    /// output, CMX-resident, channels unchanged.
+    pub pool: Option<DpuConvSpec>,
     pub weight_table: NceWeightTable,
     pub bias: Vec<f32>,
 }
@@ -208,13 +222,30 @@ impl CompiledModel {
         let mut cur = input_f16.to_vec();
         for c in &self.convs {
             cur = c.conv_reference(&cur);
+            if let Some(pool) = &c.pool {
+                cur = crate::workload_dpu_gen::maxpool_reference_gen(pool, &cur);
+            }
         }
         cur
     }
 
-    /// The per-conv codegen specs.
+    /// The per-layer codegen specs: each conv, followed by its MaxPool
+    /// when present (the chain's task order).
     pub fn specs(&self) -> Vec<DpuConvSpec> {
-        self.convs.iter().map(|c| c.spec).collect()
+        let mut out = Vec::new();
+        for c in &self.convs {
+            out.push(c.spec);
+            if let Some(pool) = &c.pool {
+                out.push(*pool);
+            }
+        }
+        out
+    }
+
+    /// The last layer's spec (a pool when the chain ends in one).
+    pub fn last_layer(&self) -> &DpuConvSpec {
+        let last = self.convs.last().expect("non-empty chain");
+        last.pool.as_ref().unwrap_or(&last.spec)
     }
 }
 
@@ -275,6 +306,27 @@ pub fn lower(ir: &ModelIr) -> Result<CompiledModel, CompileError> {
     let mut convs = Vec::with_capacity(ir.convs.len());
     for (j, conv) in ir.convs.iter().enumerate() {
         let name = node_name(conv);
+        // THE POOL->CONV BLOCKER (hardware-probed 2026-11-28, see
+        // docs/dpu-field-derivation.md "The MAXPOOL -> CONV boundary"):
+        // a Conv whose activation is a MaxPool's ODU output reads
+        // stale/corrupt data — deterministic, isolated to this
+        // composition (Conv->Pool, Pool->Pool and Conv->Conv chains are
+        // all bit-exact; the pool's own ODU output is bit-exact when
+        // read by a DMA or a following pool). Until the engine behavior
+        // is cracked, MaxPools are only supported at the chain TAIL.
+        if j > 0 {
+            if let Some(prev_pool) = &ir.convs[j - 1].pool {
+                return err(format!(
+                    "conv '{name}': consumes the MaxPool '{}' output — a Conv \
+                     reading a MaxPool's ODU region is not compiled yet (the NCE \
+                     engine serves the pool's consumer stale data at the pool's \
+                     completion barrier; hardware-probed, see \
+                     docs/dpu-field-derivation.md 'The MAXPOOL -> CONV boundary'). \
+                     MaxPools are supported at the END of the chain only",
+                    prev_pool.output
+                ));
+            }
+        }
         if conv.dilations != [1, 1] {
             return err(format!(
                 "conv '{name}': dilations {:?} not supported — the NCE IDU has no \
@@ -336,9 +388,13 @@ pub fn lower(ir: &ModelIr) -> Result<CompiledModel, CompileError> {
             ));
         }
         // The chaining contract on intermediates (see the module doc,
-        // constraint 4): conv j's ODU z-line output is conv j+1's dense
-        // activation only when the channel count is a multiple of 16.
-        if j + 1 < ir.convs.len() && conv.out_channels % 16 != 0 {
+        // constraint 4): conv j's ODU z-line output is the next layer's
+        // dense activation only when the channel count is a multiple of
+        // 16 — the next layer is conv j+1 (dense IDU) or the conv's own
+        // MaxPool (NCEMaxPoolOp's channel alignment is getAlignment(f16)
+        // = 16, aligned_channels_ops.cpp:82 — the pool reads the same
+        // z-line format).
+        if (j + 1 < ir.convs.len() || conv.pool.is_some()) && conv.out_channels % 16 != 0 {
             return err(format!(
                 "conv '{name}': intermediate output '{}' has C_out = {} — chained \
                  intermediates must be a multiple of 16: the conv's ODU writes \
@@ -367,6 +423,7 @@ pub fn lower(ir: &ModelIr) -> Result<CompiledModel, CompileError> {
         }
 
         let spec = DpuConvSpec {
+            task: DpuTaskType::Conv,
             c_in: c_in as usize,
             c_out: conv.out_channels as usize,
             kernel_h: conv.kernel[0] as usize,
@@ -407,12 +464,93 @@ pub fn lower(ir: &ModelIr) -> Result<CompiledModel, CompileError> {
                 .collect(),
         };
 
+        // The conv's MaxPool (if any): its own NCE task consuming the
+        // conv's ODU output. Same register-field envelope as conv
+        // (NCEMaxPoolOp::isSupported reuses NCEInvariant::
+        // isAttrsSupported, nce_max_pool.cpp:104-108).
+        let mut pool_spec = None;
+        if let Some(pool) = &conv.pool {
+            let pname = &pool.output;
+            for (axis, k) in [("kernel_h", pool.kernel[0]), ("kernel_w", pool.kernel[1])] {
+                if k < 1 || k > MAX_KERNEL {
+                    return err(format!(
+                        "maxpool '{pname}': {axis} {k} outside the supported range \
+                         1..={MAX_KERNEL} (4-bit register field)"
+                    ));
+                }
+            }
+            for (axis, s) in [("stride_h", pool.strides[0]), ("stride_w", pool.strides[1])] {
+                if s < 1 || s > MAX_STRIDE {
+                    return err(format!(
+                        "maxpool '{pname}': {axis} {s} outside the supported range \
+                         1..={MAX_STRIDE} (3-bit register field)"
+                    ));
+                }
+            }
+            let ppads = infer::effective_pads(
+                [out_shape[2], out_shape[3]],
+                pool.kernel,
+                pool.strides,
+                [1, 1],
+                pool.auto_pad,
+                pool.pads,
+            )
+            .map_err(|e| CompileError(format!("maxpool '{pname}': {}", e.0)))?;
+            for (side, v) in [
+                ("begin_h", ppads[0][0]),
+                ("begin_w", ppads[1][0]),
+                ("end_h", ppads[0][1]),
+                ("end_w", ppads[1][1]),
+            ] {
+                if v != 0 {
+                    return err(format!(
+                        "maxpool '{pname}': {side} pad {v} not supported — the IDU \
+                         inserts ZERO pad data and a zero would win the max against \
+                         negative data (the npu_compiler's own padded-pool workaround \
+                         is a slice+concat edge replication, handle_large_kernels.cpp:\
+                         578-611, not compiled here); use an unpadded window \
+                         (pads [0,0,0,0], auto_pad NOTSET/VALID)"
+                    ));
+                }
+            }
+            let pool_out_h = (out_shape[2] - pool.kernel[0]) / pool.strides[0] + 1;
+            let pool_out_w = (out_shape[3] - pool.kernel[1]) / pool.strides[1] + 1;
+            if pool_out_h < 1 || pool_out_w < 1 {
+                return err(format!(
+                    "maxpool '{pname}': empty output {pool_out_h}x{pool_out_w} — the \
+                     window {}x{} does not fit the {}x{} input",
+                    pool.kernel[0], pool.kernel[1], out_shape[2], out_shape[3]
+                ));
+            }
+            let c = conv.out_channels;
+            pool_spec = Some(DpuConvSpec {
+                task: DpuTaskType::MaxPool,
+                c_in: c as usize,
+                c_out: c as usize,
+                kernel_h: pool.kernel[0] as usize,
+                kernel_w: pool.kernel[1] as usize,
+                stride_y: pool.strides[0] as usize,
+                stride_x: pool.strides[1] as usize,
+                pad_top: 0,
+                pad_bottom: 0,
+                pad_left: 0,
+                pad_right: 0,
+                in_h: out_shape[2] as usize,
+                in_w: out_shape[3] as usize,
+                post_op: DpuPostOp::None,
+            });
+            dims = vec![1, c, pool_out_h, pool_out_w];
+        }
+
         convs.push(CompiledConv {
             spec,
+            pool: pool_spec,
             weight_table,
             bias,
         });
-        dims = out_shape;
+        if conv.pool.is_none() {
+            dims = out_shape;
+        }
     }
 
     // The graph output's declared shape must agree with the chain's
@@ -432,13 +570,21 @@ pub fn lower(ir: &ModelIr) -> Result<CompiledModel, CompileError> {
     }
 
     // CMX budget: the whole chain's plan (activations + ODU regions +
-    // weight tables, non-overlapping) must fit the workspace.
-    let kg_sizes: Vec<usize> = convs
-        .iter()
-        .map(|c| c.weight_table.kg_table.len() / 16 * c.weight_table.kg_slot_bytes)
-        .collect();
+    // weight tables, non-overlapping) must fit the workspace. The layer
+    // list interleaves each conv's MaxPool (no KG region, size 0).
+    let mut layer_specs: Vec<DpuConvSpec> = Vec::new();
+    let mut kg_sizes: Vec<usize> = Vec::new();
+    for c in &convs {
+        let kg = c.weight_table.kg_table.len() / 16 * c.weight_table.kg_slot_bytes;
+        layer_specs.push(c.spec);
+        kg_sizes.push(kg);
+        if let Some(pool) = &c.pool {
+            layer_specs.push(*pool);
+            kg_sizes.push(0);
+        }
+    }
     let (_, plan_end) =
-        crate::workload_dpu_gen::DpuCmxPlan::for_chain(&lower_specs(&convs), &kg_sizes, 0, 0);
+        crate::workload_dpu_gen::DpuCmxPlan::for_chain(&layer_specs, &kg_sizes, 0, 0);
     if plan_end > CMX_BUDGET {
         return err(format!(
             "the {}-conv chain needs {plan_end:#x} bytes of CMX workspace (budget \
@@ -458,7 +604,14 @@ pub fn lower(ir: &ModelIr) -> Result<CompiledModel, CompileError> {
 }
 
 fn lower_specs(convs: &[CompiledConv]) -> Vec<DpuConvSpec> {
-    convs.iter().map(|c| c.spec).collect()
+    let mut out = Vec::new();
+    for c in convs {
+        out.push(c.spec);
+        if let Some(pool) = &c.pool {
+            out.push(*pool);
+        }
+    }
+    out
 }
 
 fn node_name(conv: &ConvSpec) -> &str {
@@ -474,7 +627,9 @@ pub fn emit_blob(model: &CompiledModel) -> Vec<u8> {
     let s0 = &model.convs[0].spec;
     let pad_bytes = s0.act_region_bytes() - s0.act_bytes();
     let mut cursor = align_up(pad_bytes, 64);
-    let mut placements = Vec::with_capacity(model.convs.len());
+    // One KG placement per LAYER (conv specs carry their table, pool
+    // layers carry a zero placement — no weights).
+    let mut placements = Vec::with_capacity(model.convs.len() * 2);
     for c in &model.convs {
         let t = &c.weight_table;
         let kg_data_off = cursor;
@@ -487,6 +642,14 @@ pub fn emit_blob(model: &CompiledModel) -> Vec<u8> {
             kg_slot_bytes: t.kg_slot_bytes,
             kg_entry_count: t.kg_table.len() / 16,
         });
+        if c.pool.is_some() {
+            placements.push(DpuKgPlacement {
+                kg_data_off: 0,
+                kg_table_off: 0,
+                kg_slot_bytes: 0,
+                kg_entry_count: 0,
+            });
+        }
     }
     let mut constant = vec![0u8; cursor];
     for (c, p) in model.convs.iter().zip(&placements) {
@@ -528,6 +691,9 @@ pub fn golden_placement_task_pair(model: &CompiledModel) -> (Vec<u8>, Vec<u8>) {
     let task = DpuTaskCfg {
         inv_idx: 1, // the conv is invariant[1] (the eltwise is [0])
         workload_id: 1,
+        // the golden's variant list uses the 224-B stride (chained via
+        // next_sram_job, no per-work-item alignment constraint).
+        own_variant_addr: plan.variant_addr + 224,
         wait_mask_lo: 0x4,
         post_mask_lo: 0x10,
         deprecated_pad: 0x401,
@@ -559,6 +725,9 @@ mod tests {
     /// MNIST-12 conv1 + its Relu, real trained weights (the same
     /// extraction as mnist_conv1_16x16.onnx plus the Relu node).
     const MNIST_CONV1_RELU: &[u8] = include_bytes!("testdata/mnist_conv1_relu_16x16.onnx");
+    const CONV_RELU_POOL: &[u8] = include_bytes!("testdata/conv_relu_pool.onnx");
+    const MNIST_CONV1_RELU_POOL: &[u8] =
+        include_bytes!("testdata/mnist_conv1_relu_pool_16x16.onnx");
     /// The golden blob's DPU task sections (the same fixtures
     /// workload_dpu/workload_dpu_gen pin against).
     const GOLDEN_INV: &[u8; 704] = include_bytes!("../dpu_golden_invariant.bin");
@@ -706,8 +875,8 @@ mod tests {
             for ky in 0..2usize {
                 for kx in 0..2usize {
                     for i in 0..16usize {
-                        acc +=
-                            model.convs[0].weight_f32(o, i, ky, kx) * f16(input[(ky * 12 + kx) * 16 + i]);
+                        acc += model.convs[0].weight_f32(o, i, ky, kx)
+                            * f16(input[(ky * 12 + kx) * 16 + i]);
                     }
                 }
             }
@@ -784,8 +953,9 @@ mod tests {
             3 * 352
         );
         assert_eq!(
+            // variants at 64-B-aligned slots: slot_off(2) = 448, + 224.
             elf.find("task.dpu.variant.0.0").unwrap().data.len(),
-            3 * 224
+            448 + 224
         );
         assert_eq!(elf.find("task.dma.0.0").unwrap().data.len(), 11 * 224);
         assert_eq!(elf.find("task.dma.0.1").unwrap().data.len(), 1 * 224);
@@ -793,7 +963,8 @@ mod tests {
             elf.find("program.managedBarrier").unwrap().data.len(),
             6 * 24
         );
-        assert_eq!(elf.find("program.workItem").unwrap().data.len(), 3 * 64);
+        // 2 bootstrap DMA work items + one DPU work item PER LAYER.
+        assert_eq!(elf.find("program.workItem").unwrap().data.len(), 5 * 64);
         assert_eq!(elf.find("program.bootstrap").unwrap().data.len(), 6 * 4);
 
         // The barrier graph is well-formed (see the helper below).
@@ -943,6 +1114,146 @@ mod tests {
         );
     }
 
+    // THE STAGE11-MAXPOOL MILESTONE FIXTURE: MNIST-12 conv1 + Relu +
+    // pool1 with REAL trained weights (Parameter5 + Plus30 bias + ReLU32
+    // + Pooling66, extracted by scripts/extract-conv.py --relu
+    // --maxpool 2 2 2 2 --pad-out-channels 16; C_in zero-padded 1->4,
+    // C_out zero-padded 8->16 for the pool's z-line chaining contract).
+    #[test]
+    fn mnist_conv1_relu_pool_model() {
+        let model = lower_bytes(MNIST_CONV1_RELU_POOL).unwrap();
+        let c = &model.convs[0];
+        assert_eq!((c.spec.c_in, c.spec.c_out), (4, 16));
+        assert_eq!(c.spec.post_op, crate::workload_dpu_gen::DpuPostOp::Relu);
+        let pool = c.pool.as_ref().expect("the trailing MaxPool");
+        assert_eq!((pool.kernel_h, pool.kernel_w), (2, 2));
+        assert_eq!((pool.stride_y, pool.stride_x), (2, 2));
+        assert_eq!((pool.in_h, pool.in_w), (16, 16));
+        assert_eq!((pool.c_in, pool.c_out), (16, 16));
+        assert_eq!(model.input_dims, [1, 4, 16, 16]);
+        assert_eq!(model.output_dims, [1, 16, 8, 8]);
+        // Real weights: out channels 0..7 nonzero (the real conv1),
+        // 8..15 exactly zero (the pad), in channel 0 nonzero / 1..3 zero.
+        for o in 0..16usize {
+            let v = c.weight_f32(o, 0, 0, 0);
+            if o < 8 {
+                assert_ne!(v, 0.0, "out ch {o}");
+            } else {
+                assert_eq!(v, 0.0, "padded out ch {o}");
+            }
+            assert_eq!(c.weight_f32(o, 1, 0, 0), 0.0, "padded in ch");
+        }
+        // The reference composes conv + bias + relu + max-pool: with
+        // all-zero input the pooled output = max over each 2x2 window of
+        // max(0, bias[o]) = max(0, bias[o]) — and the padded channels
+        // 8..15 must pool to exactly zero (their bias is zero).
+        let zero_input = vec![0u16; 16 * 16 * 4];
+        let out = model.chain_reference(&zero_input);
+        assert_eq!(out.len(), 8 * 8 * 16);
+        for oy in 0..8 {
+            for ox in 0..8 {
+                for o in 0..16usize {
+                    let expected = if o < 8 && c.bias[o] > 0.0 {
+                        c.bias[o]
+                    } else {
+                        0.0
+                    };
+                    assert_eq!(
+                        out[(oy * 8 + ox) * 16 + o],
+                        crate::workload_dpu::f32_to_f16_bits_generic_pub(expected),
+                        "out({oy},{ox},{o})"
+                    );
+                }
+            }
+        }
+    }
+
+    // The generic pool gate fixture: Conv -> Relu -> MaxPool 2x2 s2,
+    // [1,16,8,8] -> [1,16,4,4].
+    #[test]
+    fn conv_relu_pool_model() {
+        let model = lower_bytes(CONV_RELU_POOL).unwrap();
+        let c = &model.convs[0];
+        assert!(c.pool.is_some());
+        assert_eq!(model.output_dims, [1, 16, 4, 4]);
+        // The blob: one DPU work item per layer (conv + pool = 2 DPU
+        // work items + 2 bootstrap DMA items).
+        let blob = emit_blob(&model);
+        let elf = crate::elf::ElfFile::parse(&blob).unwrap();
+        assert_eq!(
+            elf.find("program.workItem").unwrap().data.len(),
+            4 * 64,
+            "2 DMA + 2 DPU work items"
+        );
+        assert_eq!(
+            elf.find("program.managedBarrier").unwrap().data.len(),
+            5 * 24,
+            "b0 tick, b1 inputs, b2 conv, b3 pool, b4 terminal"
+        );
+        assert!(barrier_graph_well_formed(&elf, 2));
+        // The reference composes conv + bias + relu + max-pool; verify it
+        // against an independent hand loop: the pooled output at (oy,ox,c)
+        // is max over the 2x2 window of the relu'd f16 conv values.
+        let f16 = |v: f32| crate::workload_dpu::f32_to_f16_bits_generic_pub(v);
+        let to_f32 = crate::workload_dpu::f16_bits_to_f32_pub;
+        let input: Vec<u16> = (0..8 * 8 * 16).map(|k| f16((k % 7) as f32 - 3.0)).collect();
+        let out = model.chain_reference(&input);
+        assert_eq!(out.len(), 4 * 4 * 16);
+        let conv = c.conv_reference(&input);
+        for oy in 0..4 {
+            for ox in 0..4 {
+                for ch in 0..16usize {
+                    let mut best = f32::MIN;
+                    for dy in 0..2 {
+                        for dx in 0..2 {
+                            let v = to_f32(conv[((2 * oy + dy) * 8 + (2 * ox + dx)) * 16 + ch]);
+                            best = best.max(v);
+                        }
+                    }
+                    assert_eq!(to_f32(out[(oy * 4 + ox) * 16 + ch]), best);
+                }
+            }
+        }
+    }
+
+    // THE POOL->CONV BLOCKER: a Conv consuming a MaxPool's ODU output is
+    // rejected with the precise named error (the hardware finding —
+    // docs/dpu-field-derivation.md "The MAXPOOL -> CONV boundary").
+    #[test]
+    fn conv_after_pool_rejected() {
+        // Splice a second conv after the pool fixture's pool (16->16 1x1
+        // on the 4x4 pooled output — the exact composition the blocker
+        // covers).
+        let model = crate::onnx::proto::parse_model(CONV_RELU_POOL).unwrap();
+        let mut ir = crate::onnx::ir::lower_model(&model).unwrap();
+        ir.convs.push(crate::onnx::ir::ConvSpec {
+            input: "output".into(),
+            output: "out2".into(),
+            weights: "w1".into(),
+            bias: None,
+            pads: [0, 0, 0, 0],
+            strides: [1, 1],
+            dilations: [1, 1],
+            group: 1,
+            auto_pad: crate::onnx::ir::AutoPad::NotSet,
+            in_channels: 16,
+            out_channels: 16,
+            kernel: [1, 1],
+            post_relu: false,
+            pool: None,
+        });
+        ir.outputs[0].name = "out2".into();
+        ir.tensors.push(crate::onnx::ir::Tensor {
+            name: "w1".into(),
+            elem: crate::onnx::ir::ElemType::F16,
+            dims: vec![16, 16, 1, 1],
+            data: crate::onnx::ir::TensorData::F16(vec![0u16; 256]),
+        });
+        let e = lower(&ir).unwrap_err();
+        assert!(e.0.contains("consumes the MaxPool"), "{}", e.0);
+        assert!(e.0.contains("MAXPOOL -> CONV boundary"), "{}", e.0);
+    }
+
     /// Decodes the emitted blob's barrier graph and checks the
     /// well-formedness invariants: every producer/consumer count in the
     /// managedBarrier table matches the number of tasks whose masks
@@ -977,7 +1288,10 @@ mod tests {
             ));
         }
         for k in 0..n_convs {
-            let b = &var.data[k * 224..k * 224 + 224];
+            // variants sit at 64-B-aligned slots (slot_off(k) =
+            // align_up(224*k, 64) — see build_dpu_blob_gen_data).
+            let off = (224 * k + 63) / 64 * 64;
+            let b = &var.data[off..off + 224];
             tasks.push((
                 u64::from_le_bytes(b[48..56].try_into().unwrap()),
                 u64::from_le_bytes(b[32..40].try_into().unwrap()),
@@ -1292,6 +1606,7 @@ mod tests {
             out_channels: 16,
             kernel: [2, 2],
             post_relu: false,
+            pool: None,
         };
         let c1 = crate::onnx::ir::ConvSpec {
             input: "mid".into(),
@@ -1307,6 +1622,7 @@ mod tests {
             out_channels: 4,
             kernel: [1, 1],
             post_relu: false,
+            pool: None,
         };
         m.convs = vec![c0, c1];
         m.tensors = vec![
