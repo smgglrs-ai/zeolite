@@ -616,15 +616,13 @@ pub(crate) fn f16_bits_to_f32(h: u16) -> f32 {
         if mant == 0 {
             return if sign == 1 { -0.0 } else { 0.0 };
         }
-        // subnormal: not produced by our inputs
-        let mut e = -1;
-        let mut m = mant;
-        while m & 0x400 == 0 {
-            m <<= 1;
-            e -= 1;
-        }
-        m &= 0x3ff;
-        return f32::from_bits((sign << 31) | (((e + 127) as u32) << 23) | (m << 13));
+        // subnormal: value = mant * 2^-24 exactly (mant fits 10 bits and
+        // 2^-24 is a power of two, so the f32 product is exact). Found by
+        // the MNIST trunk gate (stage11-poolconv): the old normalize-
+        // and-rebuild path added an implicit leading 1, mis-decoding e.g.
+        // 0x80BF as -0.0933 instead of -1.138e-05.
+        let v = (mant as f32) * f32::from_bits(0x3380_0000); // 2^-24
+        return f32::from_bits(v.to_bits() | (sign << 31));
     }
     if exp == 31 {
         return f32::NAN;
@@ -687,19 +685,27 @@ fn f32_to_f16_bits_generic(v: f32) -> u16 {
         }
         return (sign << 15) | (((e2 + 15) as u16) << 10) | (m as u16);
     }
-    // subnormal
+    // subnormal: the f16 value is units of 2^-24; units = s * 2^(e+1)
+    // where s = the 24-bit f32 significand (found by the MNIST trunk
+    // gate, stage11-poolconv: the old path shifted one bit too many,
+    // halving every subnormal result — e.g. -2.2847e-05 -> 0x80BF
+    // instead of the RNE-correct 0x817F).
     if e < -25 {
         return sign << 15; // underflow to zero (with sign)
     }
-    let shift = (-e - 14 + 13) as u32;
-    let mut m = (mant | 0x80_0000) >> shift;
-    let half = 1u32 << (shift - 1);
-    let round = (m & half) != 0 && ((m & (half - 1)) != 0 || (m & (half << 1)) != 0);
-    m >>= 1;
-    if round {
-        m += 1;
+    let shift = (-e - 1) as u32; // 14..=24 for e in -15..=-25
+    let s = (mant | 0x80_0000) as u64; // the 24-bit significand
+                                       // units = RNE(s / 2^shift); shift <= 24 and s < 2^24, so exact long
+                                       // division with a tie-to-even decision.
+    let div = 1u64 << shift;
+    let q = s / div;
+    let r = s % div;
+    let half = div / 2;
+    let mut units = q;
+    if r > half || (r == half && (q & 1) == 1) {
+        units += 1;
     }
-    (sign << 15) | m as u16
+    (sign << 15) | units as u16
 }
 
 // --- the DPU blob --------------------------------------------------------------------

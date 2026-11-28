@@ -733,6 +733,10 @@ mod tests {
     const CONV_RELU_POOL_CONV: &[u8] = include_bytes!("testdata/conv_relu_pool_conv.onnx");
     const MNIST_CONV1_RELU_POOL: &[u8] =
         include_bytes!("testdata/mnist_conv1_relu_pool_16x16.onnx");
+    /// THE MNIST CONV TRUNK PREFIX (stage11-poolconv): conv1 -> Relu ->
+    /// pool1 -> conv2 -> Relu, real trained weights, 16x16 crop (see
+    /// scripts/extract-conv-trunk.py).
+    const MNIST_CONV_TRUNK: &[u8] = include_bytes!("testdata/mnist_conv_trunk_16x16.onnx");
     /// The golden blob's DPU task sections (the same fixtures
     /// workload_dpu/workload_dpu_gen pin against).
     const GOLDEN_INV: &[u8; 704] = include_bytes!("../dpu_golden_invariant.bin");
@@ -1171,6 +1175,103 @@ mod tests {
                 }
             }
         }
+    }
+
+    // THE MNIST CONV TRUNK PREFIX (stage11-poolconv): conv1 -> Relu ->
+    // pool1 -> conv2 -> Relu with real trained weights — the deepest
+    // real-model prefix yet, four ops deep, and the first with a Conv
+    // consuming a MaxPool's ODU output (the resolved 2026-11-28
+    // blocker). Hardware gate: 'compile --exec' 1024/1024 bit-exact.
+    #[test]
+    fn mnist_conv_trunk_model() {
+        let model = lower_bytes(MNIST_CONV_TRUNK).unwrap();
+        assert_eq!(model.convs.len(), 2);
+        let c1 = &model.convs[0];
+        // conv1: 1->8 real, zero-padded 4->16 (real-models.md §5).
+        assert_eq!((c1.spec.c_in, c1.spec.c_out), (4, 16));
+        assert_eq!((c1.spec.kernel_h, c1.spec.kernel_w), (5, 5));
+        assert_eq!(c1.spec.post_op, crate::workload_dpu_gen::DpuPostOp::Relu);
+        let pool1 = c1.pool.as_ref().expect("pool1");
+        assert_eq!((pool1.kernel_h, pool1.kernel_w), (2, 2));
+        assert_eq!((pool1.stride_y, pool1.stride_x), (2, 2));
+        assert_eq!((pool1.in_h, pool1.in_w), (16, 16));
+        assert_eq!((pool1.c_in, pool1.c_out), (16, 16));
+        let c2 = &model.convs[1];
+        // conv2: 8->16 real, input zero-padded to the pooled 16 z-lines.
+        assert_eq!((c2.spec.c_in, c2.spec.c_out), (16, 16));
+        assert_eq!((c2.spec.kernel_h, c2.spec.kernel_w), (5, 5));
+        assert_eq!((c2.spec.in_h, c2.spec.in_w), (8, 8));
+        assert_eq!(c2.spec.post_op, crate::workload_dpu_gen::DpuPostOp::Relu);
+        assert_eq!(model.input_dims, [1, 4, 16, 16]);
+        assert_eq!(model.output_dims, [1, 16, 8, 8]);
+        // The layer list: [conv1, pool1, conv2] — the pool mid-chain.
+        assert_eq!(model.specs().len(), 3);
+        assert_eq!(
+            model.specs()[1].task,
+            crate::workload_dpu_gen::DpuTaskType::MaxPool
+        );
+        // Real weights survive: conv2's padded input channels 8..15 are
+        // exactly zero, 0..7 nonzero.
+        for i in 0..16usize {
+            let v = c2.weight_f32(0, i, 0, 0);
+            if i < 8 {
+                assert_ne!(v, 0.0, "conv2 in ch {i}");
+            } else {
+                assert_eq!(v, 0.0, "conv2 padded in ch {i}");
+            }
+        }
+        // The reference composes all four ops; with all-zero input the
+        // relu'd conv1 output is max(0, bias) per channel, pooled
+        // verbatim, and conv2 of a constant input is bias + (sum of the
+        // channel's weights) * const.
+        let zero = vec![0u16; 16 * 16 * 4];
+        let out = model.chain_reference(&zero);
+        assert_eq!(out.len(), 8 * 8 * 16);
+        let to_f32 = |h: u16| crate::workload_dpu::f16_bits_to_f32_pub(h);
+        for oy in 0..8 {
+            for ox in 0..8 {
+                for o in 0..16usize {
+                    // conv1 of zeros is bias (f32) -> Relu -> the single
+                    // f16 conversion per INPUT channel; the pool copies
+                    // those bits verbatim (a constant map).
+                    let pooled_i = |i: usize| {
+                        to_f32(crate::workload_dpu::f32_to_f16_bits_generic_pub(
+                            c1.bias[i].max(0.0),
+                        ))
+                    };
+                    let mut acc = c2.bias[o];
+                    for ky in 0..5usize {
+                        for kx in 0..5usize {
+                            // Only the in-bounds taps see the pooled
+                            // constant; the IDU's zero pads contribute
+                            // nothing.
+                            let iy = oy as isize + ky as isize - 2;
+                            let ix = ox as isize + kx as isize - 2;
+                            if iy < 0 || ix < 0 || iy >= 8 || ix >= 8 {
+                                continue;
+                            }
+                            for i in 0..16usize {
+                                acc += c2.weight_f32(o, i, ky, kx) * pooled_i(i);
+                            }
+                        }
+                    }
+                    // conv2's fused Relu + the single f16 conversion.
+                    let activated = if acc < 0.0 { 0.0 } else { acc };
+                    assert_eq!(
+                        out[(oy * 8 + ox) * 16 + o],
+                        crate::workload_dpu::f32_to_f16_bits_generic_pub(activated),
+                        "out({oy},{ox},{o})"
+                    );
+                }
+            }
+        }
+        // Barrier graph well-formed through the mid-chain pool.
+        let blob = emit_blob(&model);
+        let elf = crate::elf::ElfFile::parse(&blob).unwrap();
+        assert!(
+            barrier_graph_well_formed(&elf, model.specs().len()),
+            "barrier graph"
+        );
     }
 
     // The generic pool gate fixture: Conv -> Relu -> MaxPool 2x2 s2,
