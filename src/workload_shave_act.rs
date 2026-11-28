@@ -496,19 +496,25 @@ pub fn swish_reference(x: u16, beta: f32) -> u16 {
 }
 
 /// The RMSNorm kernel model (epsMode ADD_SUM), HARDWARE-PINNED
-/// (2026-11-28, exec-shave-act rms@1536 direct probe, 1536/1536):
+/// (2026-11-28, exec-shave-act rms@1536 direct probe, 1536/1536; the
+/// multiply ORDER pinned by the rung-3 rms@256 probe — see below):
 /// `acc` is the row's f32 sum of squares + eps (exact for integer
-/// inputs under any order), r = sqrtf(acc), and the kernel rounds the
-/// RECIPROCAL 1/r TO F16, then out = f16(x * gamma * f16(1/r)) — the
-/// f16 reciprocal step is what a plain f32 division misses (85/1536
-/// 1-ulp mismatches before the pin).
+/// inputs under any order), r = sqrtf(acc), the kernel rounds the
+/// RECIPROCAL 1/r TO F16 and the product x*(1/r) TO F16 BEFORE the
+/// gamma multiply, then out = f16(f16(x*ir) * gamma). The f16
+/// reciprocal step is what a plain f32 division misses (85/1536
+/// 1-ulp mismatches before the pin); the ORDER pin (f16(x*ir)*g, not
+/// x*g*ir — they differ on ~12% of a 256-wide row, 32/256 on the
+/// rms@256 probe, 0/256 after) came from the rung-3 decode-window work
+/// (docs/decode-window.md §3): at 1536 the two orders coincided on the
+/// gate's dataset, which is why the first pin missed it.
 pub fn rms_reference(x: u16, gamma: u16, acc: f32) -> u16 {
     let f16 = crate::workload_dpu::f16_bits_to_f32_pub;
     let to_f16 = crate::workload_dpu::f32_to_f16_bits_generic_pub;
     let xf = f16(x);
     let r = acc.sqrt();
     let ir = f16(to_f16(1.0f32 / r));
-    to_f16(xf * f16(gamma) * ir)
+    to_f16(f16(to_f16(xf * ir)) * f16(gamma))
 }
 
 /// The chain CPU reference under the actual dataflow's numerics: MatMul

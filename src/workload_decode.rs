@@ -1376,6 +1376,19 @@ pub fn build_decode_blob(spec: &DecodeWindowSpec) -> Vec<u8> {
     add_reloc(&mut writer, rlt_out, 0 * 224 + 48, s_out_newkv, 0);
     add_reloc(&mut writer, rlt_out, 1 * 224 + 48, s_out_rms, 0);
 
+    // .rlt.task.dma.0.1 — the OUTPUT list's link chain (two descriptors:
+    // e_newkv -> e_rms; the FFN blob's single-descriptor list needed no
+    // chain, a multi-descriptor list without it never executes past the
+    // first — the engine walks link_word, not the section count).
+    let rlt_d01 = add_rela_section(
+        &mut writer,
+        ".rlt.task.dma.0.1",
+        SHF_INFO_LINK,
+        dma01_sec,
+        symtab,
+    );
+    add_reloc(&mut writer, rlt_d01, 0, s_dma01, 224);
+
     writer.prepare_writer().expect("prepareWriter");
     let mut blob = vec![0u8; writer.get_total_size()];
     writer.generate_elf(&mut blob).expect("generateELF");

@@ -535,6 +535,51 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        "decode" => {
+            // The KV WINDOW DECODE gate (LLM ladder rung 3,
+            // docs/decode-window.md): the static-shape decode blob with
+            // host-round-tripped KV buffers, driven through a HOST LOOP —
+            // feed token t, read the new K/V pair, append it into the
+            // history buffer, feed token t+1... Every step's projections
+            // and RMSNorm output must be BIT-EXACT vs the CPU reference,
+            // and the final kv_history buffer must equal the reference
+            // append (the window mechanism itself: the DDR round-trip,
+            // the JIT regions, the append order).
+            //   --steps N       the number of decode steps (default 8)
+            //   ZEOLITE_DECODE_MAX_SEQ  the window size (default 8)
+            let mut steps: usize = 8;
+            let mut it = args.iter().skip(2);
+            while let Some(a) = it.next() {
+                if a == "--steps" {
+                    steps = it.next().and_then(|v| v.parse().ok()).expect("--steps N");
+                }
+            }
+            if let Ok(v) = std::env::var("ZEOLITE_DECODE_STEPS") {
+                steps = v.parse().expect("ZEOLITE_DECODE_STEPS");
+            }
+            let max_seq: usize = std::env::var("ZEOLITE_DECODE_MAX_SEQ")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(8);
+            let spec = zeolite::workload_decode::DecodeWindowSpec {
+                max_seq,
+                ..zeolite::workload_decode::DecodeWindowSpec::gate()
+            };
+            assert!(
+                steps <= max_seq,
+                "--steps {steps} exceeds the max_seq {max_seq} window (the static-shape contract)"
+            );
+            let blob = zeolite::workload_decode::build_decode_blob(&spec);
+            let ctx = open_vpu_context("decode");
+            let ok = run_decode_blob(&ctx, &blob, &spec, steps);
+            println!(
+                "decode (window max_seq={max_seq}, {steps} steps): {}",
+                ok_str(ok)
+            );
+            if !ok {
+                std::process::exit(1);
+            }
+        }
         "exec-dpu" => {
             // The DPU compute gate: build the conv blob, execute it on the
             // NCE engines, and verify the DPU-computed f16 output against
@@ -1686,6 +1731,275 @@ fn run_ffn_blob(
     }));
     result.unwrap_or_else(|p| {
         eprintln!("exec-shave-act: PANIC during execution: {p:?}");
+        false
+    })
+}
+
+/// The DECODE LOOP — the window mechanism's host half (rung 3,
+/// docs/decode-window.md): the Graph->ElfParser->HPI->VpuInferenceExecute
+/// path driving a `workload_decode` blob through N steps over ONE
+/// static-shape window. Per step: the token and the CURRENT kv_history
+/// are written into the JIT input BOs, the job runs the SAME blob (the
+/// K/V projections + RMSNorm branch), the new_kv and rms outputs are
+/// read back and verified BIT-EXACTLY against `decode_reference`, and
+/// the new K/V pair is APPENDED into the history buffer at slot t (the
+/// conceptual Concat, done on copy-back). The final gate: the history
+/// buffer equals the reference append built from the expected outputs.
+fn run_decode_blob(
+    ctx: &Arc<zeolite::vpu::device_context::VpuDeviceContext>,
+    blob: &[u8],
+    spec: &zeolite::workload_decode::DecodeWindowSpec,
+    steps: usize,
+) -> bool {
+    use std::os::raw::c_void;
+
+    use zeolite::vpu::command::inference_execute::VpuInferenceExecute;
+    use zeolite::vpu::command::job::VpuJob;
+    use zeolite::vpu::command_queue::{self, Priority};
+    use zeolite::workload_decode::{
+        decode_reference, INPUT_KV_HISTORY, INPUT_TOKEN, OUTPUT_NEW_KV, OUTPUT_RMS,
+    };
+
+    let token_bytes = spec.hidden * 2;
+    let kv_bytes = spec.kv_elems() * 2;
+    let new_kv_bytes = spec.new_kv_elems() * 2;
+    let rms_bytes = spec.hidden * 2;
+
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // The window IO BOs — the SAME buffers every step (the JIT
+        // relocations stay valid; only the CONTENTS advance).
+        let token_ptr = ctx.create_mem_alloc(
+            token_bytes,
+            zeolite::vpu::buffer_object::BoType::CACHED_DMA,
+            zeolite::vpu::buffer_object::Location::Internal,
+        );
+        let kv_ptr = ctx.create_mem_alloc(
+            kv_bytes,
+            zeolite::vpu::buffer_object::BoType::CACHED_DMA,
+            zeolite::vpu::buffer_object::Location::Internal,
+        );
+        let new_kv_ptr = ctx.create_mem_alloc(
+            new_kv_bytes,
+            zeolite::vpu::buffer_object::BoType::CACHED_DMA,
+            zeolite::vpu::buffer_object::Location::Internal,
+        );
+        let rms_ptr = ctx.create_mem_alloc(
+            rms_bytes,
+            zeolite::vpu::buffer_object::BoType::CACHED_DMA,
+            zeolite::vpu::buffer_object::Location::Internal,
+        );
+        assert!(
+            !token_ptr.is_null()
+                && !kv_ptr.is_null()
+                && !new_kv_ptr.is_null()
+                && !rms_ptr.is_null(),
+            "user buffer alloc failed"
+        );
+
+        let mut graph = zeolite::elf_parser::Graph::new(
+            ctx.clone(),
+            zeolite::elf_parser::GraphDesc {
+                format: zeolite::elf_parser::ZeGraphFormat::Native,
+                flags: 0,
+                input: blob.to_vec(),
+            },
+        );
+        let factory: zeolite::elf_parser::HostParsedInferenceFactory =
+            zeolite::vpux_hpi::hpi_factory;
+        let mut log = String::new();
+        graph
+            .initialize(&mut log, &factory)
+            .expect("graph initialize failed");
+
+        // Bind the FOUR window IO buffers BY NAME (the argument order is
+        // the metadata's: token, kv_history in; new_kv, rms_out out).
+        let arg_name = |p: &zeolite::elf_parser::GraphArgumentProperties| -> String {
+            p.name
+                .iter()
+                .take_while(|&&c| c != 0)
+                .map(|&c| c as char)
+                .collect()
+        };
+        let props: Vec<zeolite::elf_parser::GraphArgumentProperties> =
+            graph.argument_properties().to_vec();
+        for (i, prop) in props.iter().enumerate() {
+            let ptr = match (prop.type_, arg_name(prop).as_str()) {
+                (zeolite::elf_parser::ZeGraphArgumentType::Input, INPUT_TOKEN) => token_ptr,
+                (zeolite::elf_parser::ZeGraphArgumentType::Input, INPUT_KV_HISTORY) => kv_ptr,
+                (zeolite::elf_parser::ZeGraphArgumentType::Output, OUTPUT_NEW_KV) => new_kv_ptr,
+                (zeolite::elf_parser::ZeGraphArgumentType::Output, OUTPUT_RMS) => rms_ptr,
+                (t, n) => panic!("unexpected graph argument '{n}' ({t:?})"),
+            };
+            graph.set_argument_property(i as u32, ptr as usize);
+        }
+        graph.parser_initialize().expect("parser initialize failed");
+
+        // The profiling buffer the act-shave path requires (the
+        // exec-shave-act pattern: the hwp workpoint config lives at
+        // ProfilingOutput+280).
+        let prof_bo = ctx
+            .create_untracked_buffer_object(
+                zeolite::vpu::command::get_fw_data_cache_align(
+                    zeolite::workload_shave::SHAVE_PROFILING_BYTES,
+                ),
+                zeolite::vpu::buffer_object::BoType::CACHED_DMA,
+            )
+            .expect("profiling BO");
+        let query = zeolite::vpu::command::inference_execute::GraphProfilingQuery {
+            bo: Some(prof_bo.clone()),
+            query_ptr: prof_bo.get_base_pointer() as usize,
+            size: zeolite::workload_shave::SHAVE_PROFILING_BYTES as u64,
+        };
+
+        let mut queue = command_queue::create(
+            ctx.as_ref(),
+            Priority::Normal,
+            command_queue::mode_flags::DEFAULT,
+        )
+        .expect("VPUDeviceQueue::create failed");
+
+        let preemption_buffer = if ctx.is_preemption_buffer_supported() {
+            ctx.preemption_cache_acquire()
+        } else {
+            None
+        };
+
+        // The history buffer: the host-owned KV window (starts empty —
+        // the ReadValue's [?,2,0,128] zero initial state).
+        let mut kv_hist = vec![0u16; spec.kv_elems()];
+        let mut ref_hist = kv_hist.clone();
+        let mut all_ok = true;
+        let t_all = std::time::Instant::now();
+
+        for step in 0..steps {
+            // The token embedding: pseudorandom INTEGER inputs in [-4,4)
+            // — the projections' dyadic-weight contract AND the rms
+            // integer-row contract (both bit-exact by construction).
+            let mut state = 0x1234_5678u32 ^ ((step as u32).wrapping_mul(0x9E37_79B9));
+            let token: Vec<u16> = (0..spec.hidden)
+                .map(|_| {
+                    state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    let x = ((state >> 8) % 9) as i32 as f32 - 4.0;
+                    zeolite::workload_dpu::f32_to_f16_bits_generic_pub(x)
+                })
+                .collect();
+            let (exp_kv, exp_rms) = decode_reference(spec, &token);
+
+            unsafe {
+                let tv = std::slice::from_raw_parts_mut(token_ptr as *mut u8, token_bytes);
+                for (k, v) in token.iter().enumerate() {
+                    tv[2 * k..2 * k + 2].copy_from_slice(&v.to_le_bytes());
+                }
+                // The CURRENT history (slots [0..step) filled by the
+                // previous appends) rides the round-trip input.
+                let hv = std::slice::from_raw_parts_mut(kv_ptr as *mut u8, kv_bytes);
+                for (k, v) in kv_hist.iter().enumerate() {
+                    hv[2 * k..2 * k + 2].copy_from_slice(&v.to_le_bytes());
+                }
+                std::ptr::write_bytes(new_kv_ptr as *mut u8, 0, new_kv_bytes);
+                std::ptr::write_bytes(rms_ptr as *mut u8, 0, rms_bytes);
+            }
+
+            // One command per step over the ONE initialized graph — the
+            // same static-shape blob every step (the plugin's own
+            // decode-loop shape: no re-compile, no re-parse).
+            let cmd: Arc<VpuInferenceExecute> = graph
+                .allocate_graph_execute_command(Some(&query))
+                .expect("createInferenceExecuteCommand failed");
+            let mut job = VpuJob::new(ctx.clone());
+            assert!(job.append_command(cmd));
+            assert!(job.close_commands());
+            assert!(job.update_on_submit());
+            if let Some(preempt) = &preemption_buffer {
+                job.add_preemption_buffer(preempt);
+            }
+            let t0 = std::time::Instant::now();
+            if !queue.submit(&mut job) {
+                eprintln!("decode: queue submit failed at step {step}");
+                return false;
+            }
+            let deadline = monotonic_ns() + (TIMEOUT_MS as i64) * 1_000_000;
+            assert!(
+                job.wait_for_completion(deadline),
+                "waitForCompletion failed at step {step}"
+            );
+            let dt = t0.elapsed();
+            let status = job.get_status();
+            if !job.is_success() {
+                println!("decode: job FAILED at step {step}, status {status}");
+                return false;
+            }
+
+            // Read the round-trip outputs back.
+            let read_f16 = |ptr: usize, bytes: usize| -> Vec<u16> {
+                unsafe {
+                    let v = std::slice::from_raw_parts(ptr as *const u8, bytes);
+                    (0..bytes / 2)
+                        .map(|k| u16::from_le_bytes(v[2 * k..2 * k + 2].try_into().unwrap()))
+                        .collect()
+                }
+            };
+            let got_kv = read_f16(new_kv_ptr as usize, new_kv_bytes);
+            let got_rms = read_f16(rms_ptr as usize, rms_bytes);
+
+            let kv_mm = got_kv
+                .iter()
+                .zip(exp_kv.iter())
+                .filter(|(a, b)| a != b)
+                .count();
+            let rms_mm = got_rms
+                .iter()
+                .zip(exp_rms.iter())
+                .filter(|(a, b)| a != b)
+                .count();
+            let step_ok = kv_mm == 0 && rms_mm == 0;
+            all_ok &= step_ok;
+            println!(
+                "  step {step}: job done (status 0), {dt:?} — new_kv {} values {} bit-exact, rms {} values {} bit-exact",
+                got_kv.len(),
+                if kv_mm == 0 { "ALL" } else { "NOT" },
+                got_rms.len(),
+                if rms_mm == 0 { "ALL" } else { "NOT" },
+            );
+            if !step_ok {
+                println!(
+                    "    MISMATCH: new_kv {kv_mm}/{} rms {rms_mm}/{}",
+                    got_kv.len(),
+                    got_rms.len()
+                );
+            }
+
+            // THE APPEND: the new K/V pair goes into slot `step` of the
+            // window (host-side, on copy-back) — and the reference
+            // history accumulates the expected pair.
+            spec.kv_append(&mut kv_hist, step, &got_kv);
+            spec.kv_append(&mut ref_hist, step, &exp_kv);
+        }
+
+        // THE WINDOW GATE: the history buffer's contents equal the
+        // reference append (each step's projections bit-exact AND the
+        // append order correct).
+        let hist_ok = kv_hist == ref_hist;
+        println!(
+            "  decode loop: {steps} steps in {:?} — kv_history {} the CPU reference append ({} x f16)",
+            t_all.elapsed(),
+            if hist_ok {
+                "MATCHES"
+            } else {
+                "MISMATCHES vs"
+            },
+            kv_hist.len()
+        );
+
+        assert!(ctx.free_mem_alloc_by_ptr(token_ptr as *mut c_void));
+        assert!(ctx.free_mem_alloc_by_ptr(kv_ptr as *mut c_void));
+        assert!(ctx.free_mem_alloc_by_ptr(new_kv_ptr as *mut c_void));
+        assert!(ctx.free_mem_alloc_by_ptr(rms_ptr as *mut c_void));
+
+        all_ok && hist_ok
+    }));
+    result.unwrap_or_else(|p| {
+        eprintln!("decode: PANIC during execution: {p:?}");
         false
     })
 }
