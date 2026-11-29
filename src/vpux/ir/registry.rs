@@ -746,6 +746,90 @@ fn scheduler_facing_defs() -> Vec<OpDefinition> {
     ]
 }
 
+/// The wave-6 backend surface: the VPUIP_TaskOp async-layer family
+/// (wrap_into_async_regions dispatches on this interface membership) +
+/// the pure-view family + the VPURT alloc pair. Registry presence only —
+/// the pass bodies live in backend/vpux_ip + backend/vpurt.
+fn backend_task_defs() -> Vec<OpDefinition> {
+    use OpDefinition as D;
+    let mut v: Vec<OpDefinition> = Vec::new();
+    // NOTE: Box::leak turns the formatted .td citation into the
+    // &'static str OpDefinition carries — a handful of bytes per registry
+    // build (one build per process).
+    // the VPUIP_TaskOp class members (ops.td:44-62 attaches
+    // VPUIP_AsyncLayerOpInterface to every one)
+    for (op, line) in [
+        ("NNDMA", 68),
+        ("PermuteDMA", 167),
+        ("GatherDMA", 232),
+        ("ConvertDMA", 329),
+        ("DecompressDMA", 392),
+        ("CompressDMA", 480),
+        ("SyncDMA", 553),
+        ("ReadOnlyDMA", 602),
+        ("NCEClusterTask", 758),
+        ("SW.Kernel", 1135),
+        ("SpaceToDepthDMA", 1319),
+        ("PerAxisTileDMA", 1382),
+        ("DepthToSpaceDMA", 1445),
+        ("ExpandDMA", 2316),
+        ("UpsamplingDMA", 2380),
+        ("BarProgDMA", 2651),
+        ("FetchDMA", 2702),
+        ("EnqueueDMA", 2753),
+        ("SkipDMA", 2804),
+    ] {
+        v.push(D::new(
+            "VPUIP",
+            op,
+            Box::leak(format!("VPUIP/ops.td:{line} (VPUIP_TaskOp class)").into_boxed_str()),
+            "dialect/VPUIP/IR/ops.cpp + ops_interfaces.cpp (AsyncLayerOpInterface)",
+            "async-wrappable task op (WrapIntoAsyncRegions)",
+        ));
+    }
+    // the pure-view family (isPureViewOp, ops_interfaces.cpp:363-366)
+    for (op, line) in [
+        ("DistributedCast", 1512),
+        ("NonDistributedCast", 1545),
+        ("SubView", 1578),
+        ("ConcatView", 1656),
+        ("PermuteCast", 1694),
+        ("QuantizeCast", 1755),
+        ("GenericReshape", 1791),
+        ("ShapeCast", 1947),
+        ("View", 2245),
+        ("Expand", 2275),
+        ("ExtractFlatSlice", 2447),
+        ("GroupBoundedBuffer", 2527),
+        ("UngroupBoundedBuffer", 2567),
+    ] {
+        v.push(D::new(
+            "VPUIP",
+            op,
+            Box::leak(format!("VPUIP/ops.td:{line}").into_boxed_str()),
+            "dialect/VPUIP/IR/ops.cpp + ops_interfaces.cpp (ViewLikeOpInterface)",
+            "pure view op (MoveViewOpsIntoAsyncRegions)",
+        ));
+    }
+    // the VPURT alloc pair (the DeclarationOp trait members of VPURT/
+    // ops.td:301/:329 — MoveDeclarationsToTop moves them to the top)
+    v.push(D::new(
+        "VPURT",
+        "Alloc",
+        "VPURT/ops.td:301 def VPURT_Alloc",
+        "dialect/VPURT/IR/ops/alloc.cpp",
+        "runtime buffer alloc (DeclarationOp)",
+    ));
+    v.push(D::new(
+        "VPURT",
+        "AllocDistributed",
+        "VPURT/ops.td:329 def VPURT_AllocDistributed",
+        "dialect/VPURT/IR/ops/alloc_distributed.cpp",
+        "distributed alloc (DeclarationOp)",
+    ));
+    v
+}
+
 /// Build the wave-3 registry (corpus + infrastructure + scheduler-facing
 /// core). Construction order mirrors the reference init chain:
 /// infrastructure < VPURT < VPUIP < VPU < IE.
@@ -755,6 +839,9 @@ pub fn wave3_registry() -> DialectRegistry {
         reg.register(d);
     }
     for d in scheduler_facing_defs() {
+        reg.register(d);
+    }
+    for d in backend_task_defs() {
         reg.register(d);
     }
     for d in vpu_corpus_defs() {

@@ -247,7 +247,7 @@ impl IrContext {
         id
     }
 
-    fn create_region(&mut self, parent: Option<OpId>) -> RegionId {
+    pub(crate) fn create_region(&mut self, parent: Option<OpId>) -> RegionId {
         let id = RegionId(self.regions.len() as u32);
         self.regions.push(RegionData {
             parent,
@@ -256,7 +256,7 @@ impl IrContext {
         id
     }
 
-    fn create_block(&mut self, parent: RegionId) -> BlockId {
+    pub(crate) fn create_block(&mut self, parent: RegionId) -> BlockId {
         let id = BlockId(self.blocks.len() as u32);
         self.blocks.push(BlockData {
             parent,
@@ -455,6 +455,73 @@ impl IrContext {
     pub fn exec_body_block(&self, exec: OpId) -> BlockId {
         let region = self.ops[exec.0 as usize].regions[0];
         self.regions[region.0 as usize].blocks[0]
+    }
+
+    /// mlir::PatternRewriter::replaceOpUsesWithinBlock — rewrite the uses
+    /// of `from` whose owner op lives in `block` to `to` (per-result
+    /// pairing). Uses outside the block are left alone; the moved uses are
+    /// spliced onto the FRONT of `to`'s use list in old order (the
+    /// replaceAllUsesWith convention above).
+    pub fn replace_uses_within_block(&mut self, from: ValueId, to: ValueId, block: BlockId) {
+        let kept: Vec<Use> = self.values[from.0 as usize]
+            .uses
+            .iter()
+            .copied()
+            .filter(|u| {
+                self.ops[u.op.0 as usize]
+                    .block
+                    .map(|b| b != block)
+                    .unwrap_or(true)
+            })
+            .collect();
+        let moved: Vec<Use> = self.values[from.0 as usize]
+            .uses
+            .iter()
+            .copied()
+            .filter(|u| {
+                self.ops[u.op.0 as usize]
+                    .block
+                    .map(|b| b == block)
+                    .unwrap_or(false)
+            })
+            .collect();
+        for u in &moved {
+            self.ops[u.op.0 as usize].operands[u.operand] = to;
+        }
+        let mut new_uses = moved;
+        new_uses.extend(self.values[to.0 as usize].uses.iter().copied());
+        self.values[to.0 as usize].uses = new_uses;
+        self.values[from.0 as usize].uses = kept;
+    }
+
+    /// mlir::Operation::moveBefore(Operation*) — move `op` to just before
+    /// `anchor` (both must be in blocks; cross-block moves allowed, the
+    /// async passes use it within the func block).
+    pub fn move_before(&mut self, op: OpId, anchor: OpId) {
+        let src_block = self.ops[op.0 as usize].block.expect("op in block");
+        if let Some(b) = self.ops[op.0 as usize].block {
+            self.blocks[b.0 as usize].ops.retain(|&o| o != op);
+        }
+        let dst_block = self.ops[anchor.0 as usize].block.expect("anchor in block");
+        let p = self.blocks[dst_block.0 as usize]
+            .ops
+            .iter()
+            .position(|&o| o == anchor)
+            .expect("anchor in its block");
+        self.ops[op.0 as usize].block = Some(dst_block);
+        self.blocks[dst_block.0 as usize].ops.insert(p, op);
+        let _ = src_block;
+    }
+
+    /// The position (index) of `op` in its block — the arena form of
+    /// mlir::Operation::isBeforeInBlock comparisons.
+    pub fn op_index_in_block(&self, op: OpId) -> usize {
+        let b = self.ops[op.0 as usize].block.expect("op in block");
+        self.blocks[b.0 as usize]
+            .ops
+            .iter()
+            .position(|&o| o == op)
+            .expect("op in its block")
     }
 }
 

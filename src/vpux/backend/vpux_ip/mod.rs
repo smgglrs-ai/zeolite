@@ -1,0 +1,28 @@
+//! The VPUIP dialect surface (wave 6): the op inventory the backend
+//! lowering builds and rewrites — the AsyncLayerOpInterface task family,
+//! the pure-view family, the declaration family — plus the async
+//! scheduling passes (translated 1:1) and the pinned VPUIP pipeline
+//! builders (dialect/VPUIP/transforms/pipelines.cpp).
+//!
+//! Reference tree (npu_compiler/src/vpux_compiler/src, 82,153 l):
+//! `dialect/VPUIP/IR/` (ops.td 2.8k l, ops.cpp, ops_interfaces.cpp),
+//! `dialect/VPUIP/transforms/` (the pass set), and the wave-6 pipeline
+//! decomposition:
+//!
+//! - `conversion/pipelines.cpp:38-58` `buildLowerVPU2VPUIPPipeline` —
+//!   the VPU→VPUIP bufferization (the op conversions happen INSIDE
+//!   OneShotBufferizeVPU2VPUIP's type-conversion patterns:
+//!   bufferize_vpu_ops_interface / _nce_ops_interface / _sw_ops_interface
+//!   / _tensor_slice_ops_interface), then the bounded-buffer + net-result
+//!   alloc/copy insertion.
+//! - `dialect/VPUIP/transforms/pipelines.cpp` — the four sub-pipelines
+//!   (async-scheduling / hardware-adaptation / dma-unrolling /
+//!   optimize-copies).
+//! - `NPU40XX/dialect/VPUIP/transforms/pipelines.cpp` — arch40xx
+//!   DefaultHW (the full backend pass order) + memory allocation.
+//! - `NPU40XX/conversion/pipelines.cpp` — buildLowerVPUIP2ELFPipeline
+//!   (VPUIP → VPUMI40XX → VPUASM → NPUReg40XX → ELF).
+
+pub mod async_scheduling;
+pub mod ops;
+pub mod pipelines;

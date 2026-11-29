@@ -17,6 +17,8 @@
 //! output (the writer, src/elf/, is the 1:1 emit side; see
 //! vpux::elf_out).
 
+pub mod pipelines;
+
 /// config::Platform::NPU4000 — the Lunar Lake platform id (device_id
 /// 0x643E, the value the golden harness passes in vcl_device_desc_t).
 pub const PLATFORM_NPU4000: &str = "NPU4000";

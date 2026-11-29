@@ -1,0 +1,620 @@
+//! The NPU40XX backend pipelines, pinned 1:1:
+//! - `NPU40XX/dialect/VPUIP/transforms/pipelines.cpp` —
+//!   arch40xx::buildDefaultHWPipeline (the full backend pass order after
+//!   LowerVPU2VPUIP) + buildMemoryAllocationPipeline.
+//! - `NPU40XX/conversion/pipelines.cpp` — buildLowerVPUIP2ELFPipeline
+//!   (VPUIP → VPUMI40XX → VPUASM → NPUReg40XX → ELF) + the two elf
+//!   subset pipelines.
+//!
+//! OPTION RESOLUTION (the golden config): the vcl harness compiles
+//! DefaultHW with the option DEFAULTS, so the option-gated members are
+//! resolved by their `llvm::cl::init` values, each cited:
+//! - workloadManagementMode = PWLM_V0_1_PAGES
+//!   (core/pipelines_options.hpp:498-511 — DefaultHWOptionsBase and
+//!   BackendCompilationOptionsBase both default PWLM_V0_1_PAGES)
+//! - enableOpsAsDMA = true (VPUIP DefaultHWOptionsDialectBase,
+//!   dialect/VPUIP/transforms/passes.hpp:222-225)
+//! - enableInPlaceBufferization = false (core:276-280)
+//! - enableProfiling = false (core:111)
+//! - enableShaveCodeGen = false (core:297-298)
+//! - enableAsyncRegionOutlining = false (core:219-220)
+//! - enableSegmentedDmaFusion = false (NPU40XX/core/pipelines_options.hpp:43-44)
+//! - enableCompressWeightsBTC = false (NPU40XX VPUIP passes.hpp:44-45)
+//! - linearizeSchedule = false (VPUIP passes.hpp, DefaultHWOptionsDialectBase)
+//! - enableSEPtrsOperations / weights/activation sparsity = false
+//!   (the DefaultHW defaults; SE/sparsity pipelines are opt-in)
+//! - enableIntermediateBufferOutput = false
+//! - isOutliningEnabled(options) → the inlining branch is TAKEN
+//!   (outlining off by default) → isInliningRequired = true →
+//!   LegalizeRepeatingFuncCalls is skipped (DebatcherOptions::isAvailable
+//!   gates it out for the non-debatch default) and the barrier-sched-
+//!   with-function-outlining branch is not entered.
+//! The not-yet-audited options are recorded in the report's ledger.
+
+use crate::vpux::backend::vpux_ip::pipelines as vpip;
+use crate::vpux::backend::BackendEntry;
+use crate::vpux::passes::canonicalizer::CanonicalizerPass;
+use crate::vpux::passes::UntranslatedPass;
+
+fn gap(id: &'static str, citation: &'static str) -> BackendEntry {
+    BackendEntry::Gap(UntranslatedPass {
+        id,
+        citation,
+        wave: 6,
+    })
+}
+
+fn canon() -> BackendEntry {
+    BackendEntry::Pass(Box::new(CanonicalizerPass))
+}
+
+/// The golden-config DefaultHW option resolution (see the module doc for
+/// every citation). Fields land as the translated passes need them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Arch40xxDefaultHwOptions {
+    /// passes.hpp:222-225, init(true)
+    pub enable_ops_as_dma: bool,
+    /// core/pipelines_options.hpp:498-511, init(PWLM_V0_1_PAGES)
+    pub workload_management_mode: WorkloadManagementMode,
+    /// core:297-298, init(false)
+    pub enable_shave_code_gen: bool,
+    /// core:219-220, init(false)
+    pub enable_async_region_outlining: bool,
+    /// NPU40XX/core/pipelines_options.hpp:43-44, init(false)
+    pub enable_segmented_dma_fusion: bool,
+    /// NPU40XX VPUIP passes.hpp:44-45, init(false)
+    pub enable_compress_weights_btc: bool,
+    /// VPUIP DefaultHWOptionsDialectBase, init(false)
+    pub linearize_schedule: bool,
+    /// core:111, init(false)
+    pub enable_profiling: bool,
+}
+
+/// utils/options.hpp:22 `WorkloadManagementMode`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkloadManagementMode {
+    PwlmV01Pages,
+    FwlmV1Pages,
+}
+
+impl Default for Arch40xxDefaultHwOptions {
+    fn default() -> Self {
+        Arch40xxDefaultHwOptions {
+            enable_ops_as_dma: true,
+            workload_management_mode: WorkloadManagementMode::PwlmV01Pages,
+            enable_shave_code_gen: false,
+            enable_async_region_outlining: false,
+            enable_segmented_dma_fusion: false,
+            enable_compress_weights_btc: false,
+            linearize_schedule: false,
+            enable_profiling: false,
+        }
+    }
+}
+
+/// NPU40XX/dialect/VPUIP/transforms/pipelines.cpp:30-48
+/// `arch40xx::buildMemoryAllocationPipeline` — the feasible-memory
+/// scheduler entry + the static DDR allocation.
+pub fn build_memory_allocation_pipeline(options: &Arch40xxDefaultHwOptions) -> Vec<BackendEntry> {
+    let mut v = vec![
+        // :36-44 FeasibleAllocation — the translated wave-3/5 scheduler
+        // surface (core/feasible_memory_scheduler.cpp) is its engine; the
+        // PASS wrapper is the gap.
+        gap(
+            "VPUIP.FeasibleAllocation",
+            "dialect/VPUIP/transforms/passes/feasible_allocation.cpp + core/feasible_memory_scheduler.cpp (the wave-3/5 translated scheduler is the engine; the pass wrapper + linear-scan/alloc emit are the gap)",
+        ),
+    ];
+    // :46-48 — PrintNNCacheStatistics gated on enablePrintStatistics (off)
+    // :50-52 — AdjustSpillSize gated on enableCompressActivationSpill (off)
+    v.push(gap(
+        "VPUIP.QueryArgsAllocationAnalysis",
+        "dialect/VPUIP/transforms/passes/query_args_allocation_analysis.cpp",
+    ));
+    v.push(gap(
+        "VPUIP.StaticAllocationDDR",
+        "dialect/VPUIP/transforms/passes/static_allocation.cpp (DDR variant)",
+    ));
+    let _ = options;
+    v
+}
+
+/// NPU40XX/dialect/VPUIP/transforms/pipelines.cpp:50-290
+/// `arch40xx::buildDefaultHWPipeline` — the resolved golden-config pass
+/// order. Members dropped by the default option resolution are NOT
+/// listed; the gate test pins both the order and the drops.
+pub fn build_vpuip_default_hw_pipeline_40xx(
+    options: &Arch40xxDefaultHwOptions,
+) -> Vec<BackendEntry> {
+    let mut v: Vec<BackendEntry> = Vec::new();
+    // :63-64 — CostModelAnalysisConstruct
+    v.push(gap(
+        "VPU.CostModelAnalysisConstruct",
+        "dialect/VPU/transforms/passes/cost_model_analysis.cpp",
+    ));
+    // :66
+    v.push(gap(
+        "VPUIP.TileActShaveKernelTask",
+        "dialect/VPUIP/transforms/passes/tile_act_shave_kernel_task.cpp",
+    ));
+    // :71
+    v.push(gap(
+        "VPUIP.MovePureViewOpBeforeCopy",
+        "dialect/VPUIP/transforms/passes/move_pure_view_op_before_copy.cpp",
+    ));
+    // :73-75 — WrapWithPermuteAsNNDMA (enableOpsAsDMA = true)
+    if options.enable_ops_as_dma {
+        v.push(gap(
+            "VPUIP.WrapWithPermuteAsNNDMA",
+            "dialect/VPUIP/transforms/passes/wrap_with_permute_as_nn_dma.cpp",
+        ));
+    }
+    v.push(gap(
+        "VPUIP.OptimizeExpandSubview",
+        "dialect/VPUIP/transforms/passes/optimize_expand_subview.cpp",
+    ));
+    v.push(gap(
+        "VPUIP.ConvertExpand",
+        "dialect/VPUIP/transforms/passes/convert_expand.cpp",
+    ));
+    v.push(canon()); // :80
+    v.push(gap(
+        "VPUIP.ConvertEltwiseToInPlace",
+        "dialect/VPUIP/transforms/passes/convert_eltwise_to_in_place.cpp",
+    ));
+    // "Level 2 : Abstract RunTime" — :87-88 SetMemorySpace
+    v.push(gap(
+        "VPUIP.SetMemorySpace",
+        "dialect/VPUIP/transforms/passes/set_memory_space.cpp",
+    ));
+    // :97-100 — OptimizeDMACopies + the optimize-copies sub-pipeline
+    v.push(gap(
+        "VPUIP.OptimizeDMACopies",
+        "dialect/VPUIP/transforms/passes/optimize_dma_copies.cpp",
+    ));
+    v.extend(vpip::build_optimize_copies_pipeline(
+        options.enable_ops_as_dma,
+    ));
+    v.push(gap(
+        "VPUIP.ConvertDynamicReshapeToInPlace",
+        "dialect/VPUIP/transforms/passes/convert_dynamic_reshape_to_in_place.cpp",
+    ));
+    v.push(gap(
+        "VPUIP.InsertCopyForEltwiseInPlaceInput",
+        "dialect/VPUIP/transforms/passes/insert_copy_for_eltwise_in_place_input.cpp",
+    ));
+    v.push(gap(
+        "VPUIP.OptimizeConvertDMAOp",
+        "dialect/VPUIP/transforms/passes/optimize_convert_dma_op.cpp",
+    ));
+    // :112-114 ConvertToDMA (enableOpsAsDMA = true)
+    if options.enable_ops_as_dma {
+        v.push(gap(
+            "VPUIP.ConvertToDMA",
+            "dialect/VPUIP/transforms/passes/convert_to_dma.cpp",
+        ));
+    }
+    v.push(gap(
+        "VPUIP.AddCopyBetweenSWKernelsAndNetworkIO",
+        "dialect/VPUIP/transforms/passes/add_copy_between_swkernels_and_network_io.cpp",
+    ));
+    v.push(gap(
+        "VPUIP.ConvertVPUIPCopyToSWCopy",
+        "dialect/VPUIP/transforms/passes/convert_vpui_copy_to_sw_copy.cpp",
+    ));
+    v.push(gap(
+        "VPUIP.CopyOpTiling",
+        "dialect/VPUIP/transforms/passes/copy_op_tiling.cpp",
+    ));
+    v.push(canon()); // :121
+    v.push(gap(
+        "VPUIP.ConvWeightsCompression",
+        "dialect/VPUIP/transforms/passes/conv_weights_compression.cpp",
+    ));
+    v.push(gap(
+        "VPUIP.FuseConstants",
+        "dialect/VPUIP/transforms/passes/fuse_constants.cpp",
+    ));
+    // :136-138 — Swizzling (enableWeightsSwizzling/ActivationSwizzling
+    // default off)
+    // :145-147 — LegalizeRepeatingFuncCalls SKIPPED (DebatcherOptions::
+    // isAvailable false for the default batch compile)
+    v.push(canon()); // :148
+    v.push(gap(
+        "VPUIP.ConvertTransferOpsToDMAs",
+        "dialect/VPUIP/transforms/passes/convert_transfer_ops_to_dmas.cpp",
+    ));
+    v.push(gap(
+        "VPUIP.LegalizeStridedDMAs",
+        "dialect/VPUIP/transforms/passes/legalize_strided_dmas.cpp",
+    ));
+    // :159 — THE ASYNC SCHEDULING PIPELINE (all four members translated)
+    for e in vpip::build_async_scheduling_pipeline() {
+        v.push(e);
+    }
+    // :160-162 — AsyncRegionsOutlining (off)
+    v.push(gap(
+        "VPUIP.CalculateAsyncRegionCycleCost",
+        "dialect/VPUIP/transforms/passes/calculate_async_region_cycle_cost.cpp + core/cycle_cost_info.cpp (translated analysis)",
+    ));
+    // :166 — the memory-allocation sub-pipeline
+    v.extend(build_memory_allocation_pipeline(options));
+    v.push(gap(
+        "VPUIP.OptimizeAsyncDeps",
+        "dialect/VPUIP/transforms/passes/async_scheduling/optimize_async_deps.cpp (49 l — calls the translated AsyncDepsInfo::optimizeDepsMap)",
+    ));
+    // :173-175 — PatchPopulateWeightTableWithShave (off)
+    v.push(gap(
+        "VPUIP.PatchWeightsTable",
+        "dialect/VPUIP/transforms/passes/patch_weights_table.cpp",
+    ));
+    v.push(gap(
+        "VPUIP.AddSwKernelCacheHandlingOps",
+        "dialect/VPUIP/transforms/passes/add_sw_kernel_cache_handling_ops.cpp",
+    ));
+    // :181 — the hardware-adaptation sub-pipeline
+    v.extend(vpip::build_hardware_adaptation_pipeline());
+    // "Level 1 : VPU RunTime"
+    v.push(gap(
+        "VPUIP.AssignShvLogicalTaskIndex",
+        "dialect/VPUIP/transforms/passes/assign_shv_logical_task_index.cpp",
+    ));
+    v.push(gap(
+        "VPUIP.UnrollSwKernel",
+        "dialect/VPUIP/transforms/passes/unroll_sw_kernel.cpp",
+    ));
+    v.push(gap(
+        "VPUIP.UnrollDistributedOps",
+        "dialect/VPUIP/transforms/passes/unroll_distributed_ops.cpp",
+    ));
+    v.push(gap(
+        "VPUIP.BatchMatMulToMatMul",
+        "dialect/VPUIP/transforms/passes/batch_matmul_to_matmul.cpp",
+    ));
+    // :208-210 — ShaveCodeGen VPUIP (off)
+    v.push(gap(
+        "VPUIP.DetectDMASplitCandidate",
+        "dialect/VPUIP/transforms/passes/detect_dma_split_candidate.cpp",
+    ));
+    v.push(gap(
+        "VPUIP.NNDMATiling",
+        "dialect/VPUIP/transforms/passes/nn_dma_tiling.cpp",
+    ));
+    v.push(gap(
+        "VPUIP.SegmentHalos",
+        "dialect/VPUIP/transforms/passes/segment_halos.cpp",
+    ));
+    v.push(gap(
+        "VPUIP.ComputeHaloRegionForDPUTaskOp",
+        "dialect/VPUIP/transforms/passes/compute_halo_region_for_dpu_task_op.cpp",
+    ));
+    // :224-239 — sparsity/SE/swizzling resolve/DMA unrolling
+    v.extend(vpip::build_dma_unrolling_pipeline());
+    // :241-244 — ApplySwizzling/ResolveDMAWithSwizzling (off),
+    // CompressWeightsBTC (off)
+    v.push(gap(
+        "VPUIP.SplitDMAToBalanceLoad",
+        "dialect/VPUIP/transforms/passes/split_dma_to_balance_load.cpp",
+    ));
+    // :249-250 — FuseSegmentedDma (off)
+    // :252-263 — the inlining branch: isOutliningEnabled(default) = false
+    // ⇒ isInliningRequired = true ⇒ RevertTileExecutorNum +
+    // DispatchedInliner
+    v.push(gap(
+        "IE.RevertTileExecutorNum",
+        "dialect/IE/transforms/passes/revert_tile_executor_num.cpp (DebatcherOpReorderingOptions::create returns nullopt for the default — NOT run; recorded as the branch audit)",
+    ));
+    v.push(gap(
+        "VPUIP.DispatchedInliner",
+        "dialect/VPUIP/transforms/passes/dispatched_inliner.cpp",
+    ));
+    v.push(gap(
+        "VPUIP.LegalizeNNDMADimSizes",
+        "dialect/VPUIP/transforms/passes/legalize_nn_dma_dim_sizes.cpp",
+    ));
+    // :269-271 — DMATaskProfilingHwDdr (profiling off)
+    v.push(gap(
+        "VPUIP.SplitLargeInvariants",
+        "dialect/VPUIP/transforms/passes/split_large_invariants.cpp",
+    ));
+    // :276-281 — DPU/SW profiling (off)
+    v.push(gap(
+        "VPURT.SplitControlGraph",
+        "dialect/VPURT/transforms/passes/split_control_graph.cpp",
+    ));
+    // :284-285 — BarrierOptimization (linearizeSchedule = false ⇒ RUNS)
+    if !options.linearize_schedule {
+        v.push(gap(
+            "VPUIP.BarrierOptimization",
+            "dialect/VPUIP/transforms/passes/barrier_optimization.cpp",
+        ));
+    }
+    v.push(gap(
+        "VPURT.SimplifySchedule",
+        "dialect/VPURT/transforms/passes/simplify_schedule.cpp",
+    ));
+    // :291-293 — ComputeTaskStripping (dpuDryRun/shaveDryRun off)
+    v.push(gap(
+        "VPUIP.AddSwKernelInstructionPrefetch",
+        "dialect/VPUIP/transforms/passes/add_sw_kernel_instruction_prefetch.cpp",
+    ));
+    // :297-298 — PrepareShaveSubmitDMAs (FWLM_V1 only)
+    v.push(gap(
+        "VPURT.InsertBarrierToMarkTheEndOfDescriptorGroup",
+        "dialect/VPURT/transforms/passes/insert_barrier_to_mark_the_end_of_descriptor_group.cpp",
+    ));
+    // :300-305 — placeholder fetch DMAs (page modes only... PWLM_V0_1
+    // branch: AddPlaceholderFetchDMAsPWLM)
+    v.push(gap(
+        "VPURT.AddPlaceholderFetchDMAsPWLM",
+        "dialect/VPUIP/transforms/passes/add_placeholder_fetch_dmas_pwlm.cpp",
+    ));
+    v.push(gap(
+        "VPURT.AddFinalBarrier",
+        "dialect/VPURT/transforms/passes/add_final_barrier.cpp",
+    ));
+    v.push(gap(
+        "VPUIP.AddStartBarrier",
+        "dialect/VPUIP/transforms/passes/add_start_barrier.cpp",
+    ));
+    v.push(gap(
+        "VPURT.WlmSplitGraphToPages",
+        "dialect/VPURT/transforms/passes/wlm_split_graph_to_pages.cpp",
+    ));
+    v.push(gap(
+        "VPURT.WlmLegalizeSplitGraphToPages",
+        "dialect/VPURT/transforms/passes/wlm_legalize_split_graph_to_pages.cpp",
+    ));
+    // :309-311 — WlmInsertDummyDmasInPages (FWLM_V1 only);
+    // :312-317 — barrier-programming ALL_BARRIER_DMAS_SCHEDULED branch
+    // (default LEGACY — not run)
+    // :319-321 — CompressSpillDma (off)
+    v.push(gap(
+        "VPUIP.DMAOutOfOrderOptimization",
+        "dialect/VPUIP/transforms/passes/dma_out_of_order_optimization.cpp",
+    ));
+    // :325-329 — profiling capture (off)
+    v.push(gap(
+        "VPURT.AssignPhysicalBarriers",
+        "dialect/VPURT/transforms/passes/assign_physical_barriers.cpp — the register-level barrier config programming (cross-checked by the stage-21 ring-discipline knowledge)",
+    ));
+    v.push(gap(
+        "VPURT.OptimizeBarriersSlotsUsage",
+        "dialect/VPURT/transforms/passes/optimize_barriers_slots_usage.cpp",
+    ));
+    // :337-339 — InsertShaveSubmitSkipDMAs/FindWlmEnqueueDmasBarrier
+    // (FWLM_V1 only)
+    v.push(gap(
+        "VPUIP.UpdateSwKernelParams",
+        "dialect/VPUIP/transforms/passes/update_sw_kernel_params.cpp",
+    ));
+    v.push(canon()); // :344
+                     // :346-348 — IntermediateBufferOutput (off)
+                     // :350-352 — FindWlmEnqueueBarrierWithPages (PWLM_V0_1 — RUNS)
+    v.push(gap(
+        "VPURT.FindWlmEnqueueBarrierWithPages",
+        "dialect/VPURT/transforms/passes/find_wlm_enqueue_barrier_with_pages.cpp",
+    ));
+    v.push(gap(
+        "VPURT.InferenceExecutionAnalysis",
+        "dialect/VPURT/transforms/passes/inference_execution_analysis.cpp",
+    ));
+    v.push(gap(
+        "VPU.CostModelAnalysisDestroy",
+        "dialect/VPU/transforms/passes/cost_model_analysis.cpp (destroy)",
+    ));
+    // :364-367 — DumpStatisticsOfTaskOps (off), CheckWlmPageSplitConstraints
+    // (developer build only)
+    v
+}
+
+/// NPU40XX/conversion/pipelines.cpp:28-69 `arch40xx::
+/// buildLowerVPUIP2ELFPipeline` — VPUIP → VPUMI40XX → VPUASM →
+/// NPUReg40XX → ELF. Workload-management-mode branches resolved for
+/// PWLM_V0_1_PAGES.
+pub fn build_lower_vpuip2_elf_pipeline_40xx() -> Vec<BackendEntry> {
+    let mut v = vec![
+        gap(
+            "VPUMI40XX.AddPlatformInfo",
+            "dialect/VPUMI40XX/transforms/passes/add_platform_info.cpp",
+        ),
+        gap(
+            "VPUMI40XX.SetupTaskDescriptorConstraints",
+            "dialect/VPUMI40XX/transforms/passes/setup_task_descriptor_constraints.cpp (NPUReg40XX::getTaskDescriptorConstraintsArgs)",
+        ),
+        gap(
+            "ConvertVPUIP2VPUMI40XX",
+            "NPU40XX/conversion/passes/convert_VPUIP2VPUMI40XX.cpp — the register-mapped task lowering",
+        ),
+        gap(
+            "VPUMI40XX.SetupProfiling",
+            "dialect/VPUMI40XX/transforms/passes/setup_profiling.cpp",
+        ),
+        canon(), // :48
+    ];
+    v.extend(elf_subset_pipeline_vpumi());
+    v.push(gap(
+        "VPUMI40XX.AddMappedInferenceVersionOp",
+        "dialect/VPUMI40XX/transforms/passes/add_mapped_inference_version_op.cpp — NNRT_API_UD2024_44 (11.4.10) pin, NPU40XX/conversion/pipelines.cpp:53-56",
+    ));
+    v.extend(elf_subset_pipeline_vpuasm());
+    v.push(gap(
+        "VPUIPDPU.ExpandDPUConfig",
+        "dialect/VPUIPDPU/transforms/passes/expand_dpu_config.cpp — the DPU variant/IDU/ODU/PPE register expansion",
+    ));
+    v.push(gap(
+        "ELF.UpdateELFSectionFlags",
+        "dialect/ELF/transforms/passes/update_elf_section_flags.cpp",
+    ));
+    v.push(gap(
+        "ConvertVPUASM2NPUReg40XX",
+        "NPU40XX/conversion/passes/convert_VPUASM2NPUReg40XX.cpp",
+    ));
+    v.push(gap(
+        "ConvertVPUIPDPU2NPUReg40XX",
+        "NPU40XX/conversion/passes/convert_VPUIPDPU2NPUReg40XX.cpp",
+    ));
+    v.push(gap(
+        "VPURegMapped.DeduceDynamicMappedInferenceVersion",
+        "dialect/VPURegMapped/transforms/passes/deduce_dynamic_mapped_inference_version.cpp",
+    ));
+    v.push(gap(
+        "ELF.AddCompatibilityString",
+        "dialect/ELF/transforms/passes/add_compatibility_string.cpp",
+    ));
+    v.push(gap(
+        "ELF.HandleAlignmentRequirements",
+        "dialect/ELF/transforms/passes/handle_alignment_requirements.cpp",
+    ));
+    v.push(gap(
+        "ELF.SetOpOffsets",
+        "dialect/ELF/transforms/passes/set_op_offsets.cpp",
+    ));
+    v.push(gap(
+        "ELF.SetCMXSymbolValue",
+        "dialect/ELF/transforms/passes/set_cmx_symbol_value.cpp",
+    ));
+    v.push(gap(
+        "ELF.AddRelocationsForDynamicStridesDMAs",
+        "dialect/ELF/transforms/passes/add_relocations_for_dynamic_strides_dmas.cpp",
+    ));
+    v.push(gap(
+        "ELF.AddELFRelocations",
+        "dialect/ELF/transforms/passes/add_elf_relocations.cpp",
+    ));
+    v.push(gap(
+        "ELF.RemoveRedundantRegisterSections",
+        "dialect/ELF/transforms/passes/remove_redundant_register_sections.cpp",
+    ));
+    v.push(gap(
+        "ELF.RemoveEmptyELFSections",
+        "dialect/ELF/transforms/passes/remove_empty_elf_sections.cpp",
+    ));
+    v
+}
+
+/// NPU40XX/conversion/pipelines.cpp:71-152 `elfSubsetPipelineVPUMI` —
+/// the WLM machinery (pages, enqueue ops, bootstrap barriers/work items),
+/// PWLM_V0_1_PAGES branches.
+pub fn elf_subset_pipeline_vpumi() -> Vec<BackendEntry> {
+    vec![
+        gap("VPUMI40XX.ReorderMappedInferenceOps", "dialect/VPUMI40XX/transforms/passes/reorder_mapped_inference_ops.cpp"),
+        gap("VPUMI40XX.GroupExecutionOps", "dialect/VPUMI40XX/transforms/passes/group_execution_ops.cpp"),
+        gap("VPUMI40XX.ConvertFetchDmasToFetchTaskOps", "dialect/VPUMI40XX/transforms/passes/convert_fetch_dmas_to_fetch_task_ops.cpp"),
+        gap("VPUMI40XX.ResolveWLMTaskLocation", "dialect/VPUMI40XX/transforms/passes/resolve_wlm_task_location.cpp"),
+        gap("VPUMI40XX.UnGroupExecutionOps", "dialect/VPUMI40XX/transforms/passes/group_execution_ops.cpp (ungroup)"),
+        gap("VPUMI40XX.PropagateFinalBarrier", "dialect/VPUMI40XX/transforms/passes/propagate_final_barrier.cpp"),
+        canon(), // :87
+        gap("VPUMI40XX.NextSameIdAssignment", "dialect/VPUMI40XX/transforms/passes/next_same_id_assignment.cpp"),
+        // :94-95 — UnrollFetchTaskOps for PWLM_V0_1_PAGES (mode != FWLM_V1)
+        gap("VPUMI40XX.UnrollFetchTaskOps", "dialect/VPUMI40XX/transforms/passes/unroll_fetch_task_ops.cpp"),
+        // :97-99 — AddEnqueueOps (mode != FWLM_V1)
+        gap("VPUMI40XX.AddEnqueueOps", "dialect/VPUMI40XX/transforms/passes/add_enqueue_ops.cpp"),
+        // :101-103 — the second UnrollFetchTaskOps (mode != PWLM_V0_1) NOT run
+        // :105-107 — AddBarrierConfigurationOps (mode > PWLM_V0_1) NOT run
+        // :115-117 — AddBootstrapBarriers (mode != FWLM_V1)
+        gap("VPUMI40XX.AddBootstrapBarriers", "dialect/VPUMI40XX/transforms/passes/add_bootstrap_barriers.cpp"),
+        gap("VPUMI40XX.AddBootstrapWorkItems", "dialect/VPUMI40XX/transforms/passes/add_bootstrap_work_items.cpp"),
+        // :121-123 — SplitEnqueueOps (mode != FWLM_V1)
+        gap("VPUMI40XX.SplitEnqueueOps", "dialect/VPUMI40XX/transforms/passes/split_enqueue_ops.cpp"),
+        gap("VPUMI40XX.UpdateFetchDMAForSkipDMAs", "dialect/VPUMI40XX/transforms/passes/update_fetch_dma_for_skip_dmas.cpp"),
+        gap("VPUMI40XX.LinkEnqueueTargets", "dialect/VPUMI40XX/transforms/passes/link_enqueue_targets.cpp"),
+        // :130-132 — UpdateEnqueueDMAInputAndOutput (FWLM_V1 only)
+        // :133-135 — UnrollEnqueueOps (mode != FWLM_V1)
+        gap("VPUMI40XX.UnrollEnqueueOps", "dialect/VPUMI40XX/transforms/passes/unroll_enqueue_ops.cpp"),
+        // :137-139 — LinkEnqueueOpsForSameBarrier (mode > PWLM_V0_1) NOT run
+        gap("VPUMI40XX.ReorderMappedInferenceOps", "dialect/VPUMI40XX/transforms/passes/reorder_mapped_inference_ops.cpp (second run, :141)"),
+        // :143-145 — DumpStatisticsOfWlmOps (off)
+        gap("VPUASM.HoistInputOutputs", "dialect/VPUASM/transforms/passes/hoist_input_outputs.cpp"),
+    ]
+}
+
+/// NPU40XX/conversion/pipelines.cpp:154-167 `elfSubsetPipelineVPUASM`
+/// (disableDmaSwFifo = FWLM_V1_PAGES mode → false for PWLM).
+pub fn elf_subset_pipeline_vpuasm() -> Vec<BackendEntry> {
+    vec![
+        gap("ConvertVPUMI40XX2VPUASM", "NPU40XX/conversion/passes/convert_VPUMI40XX2VPUASM.cpp"),
+        gap("VPUASM.AddPerformanceMetricsSection", "dialect/VPUASM/transforms/passes/add_performance_metrics_section.cpp"),
+        gap("ELF.AddABIVersion", "dialect/ELF/transforms/passes/add_abi_version.cpp"),
+        gap("ELF.AddELFSymbolTable", "dialect/ELF/transforms/passes/add_elf_symbol_table.cpp — drives the 1:1 writer's symbol tables (wave-0 round-trip proved the container)"),
+        gap("ELF.FinalizeSkipDmaChains", "dialect/ELF/transforms/passes/finalize_skip_dma_chains.cpp"),
+        gap("ELF.SetEntryPoint", "dialect/ELF/transforms/passes/set_entry_point.cpp"),
+        gap("ELF.AddNetworkMetadata", "dialect/ELF/transforms/passes/add_network_metadata.cpp"),
+        gap("VPUASM.AddProfilingSection", "dialect/VPUASM/transforms/passes/add_profiling_section.cpp"),
+        gap("VPUASM.AddCompilerHash", "dialect/VPUASM/transforms/passes/add_compiler_hash.cpp"),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_hw_options_are_the_reference_defaults() {
+        let o = Arch40xxDefaultHwOptions::default();
+        assert!(o.enable_ops_as_dma);
+        assert_eq!(
+            o.workload_management_mode,
+            WorkloadManagementMode::PwlmV01Pages
+        );
+        assert!(!o.enable_shave_code_gen);
+        assert!(!o.enable_async_region_outlining);
+        assert!(!o.linearize_schedule);
+        assert!(!o.enable_profiling);
+    }
+
+    #[test]
+    fn vpuip_default_hw_pipeline_runs_the_translated_async_family() {
+        let v = build_vpuip_default_hw_pipeline_40xx(&Arch40xxDefaultHwOptions::default());
+        let names: Vec<&str> = v.iter().map(|e| e.name()).collect();
+        // the async scheduling four, in order, after LegalizeStridedDMAs
+        let dma_pos = names
+            .iter()
+            .position(|n| *n == "VPUIP.LegalizeStridedDMAs")
+            .unwrap();
+        assert_eq!(
+            &names[dma_pos + 1..dma_pos + 5],
+            &[
+                "Core.MoveDeclarationsToTop",
+                "VPUIP.WrapIntoAsyncRegions",
+                "VPUIP.MoveViewOpsIntoAsyncRegions",
+                "VPUIP.MoveWaitResultToAsyncBlockArgs",
+            ]
+        );
+        // BarrierOptimization RUNS (linearizeSchedule false)
+        assert!(names.contains(&"VPUIP.BarrierOptimization"));
+        // the FWLM_V1-only members are dropped
+        assert!(!names.contains(&"VPURT.WlmInsertDummyDmasInPages"));
+        assert!(!names.contains(&"VPUIP.PrepareShaveSubmitDMAs"));
+        // profiling / shave-codegen / swizzling members dropped
+        assert!(!names.iter().any(|n| n.contains("ProfilingHwDdr")));
+    }
+
+    #[test]
+    fn linearize_schedule_drops_barrier_optimization() {
+        let mut o = Arch40xxDefaultHwOptions::default();
+        o.linearize_schedule = true;
+        let names: Vec<&str> = build_vpuip_default_hw_pipeline_40xx(&o)
+            .iter()
+            .map(|e| e.name())
+            .collect();
+        assert!(!names.contains(&"VPUIP.BarrierOptimization"));
+    }
+
+    #[test]
+    fn elf_pipeline_ends_with_section_cleanup() {
+        let names: Vec<&str> = build_lower_vpuip2_elf_pipeline_40xx()
+            .iter()
+            .map(|e| e.name())
+            .collect();
+        assert_eq!(names.last().unwrap(), &"ELF.RemoveEmptyELFSections");
+        assert_eq!(names.first().unwrap(), &"VPUMI40XX.AddPlatformInfo");
+    }
+
+    #[test]
+    fn memory_allocation_pins_the_scheduler_entry() {
+        let v = build_memory_allocation_pipeline(&Arch40xxDefaultHwOptions::default());
+        assert_eq!(v[0].name(), "VPUIP.FeasibleAllocation");
+        assert_eq!(v.last().unwrap().name(), "VPUIP.StaticAllocationDDR");
+    }
+}
