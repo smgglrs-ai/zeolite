@@ -1470,6 +1470,54 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        "model-real" => {
+            // STAGE 17 — THE REAL-WEIGHT MULTI-LAYER MODEL: L chained
+            // full-width layers, each with its REAL dequanted weights,
+            // real embedding-row inputs, real RoPE tables — sequential
+            // blobs (layer l's device output feeds layer l+1), every
+            // layer-step characterized against the chained CPU reference
+            // (the layer-real envelope).
+            //   --layers N   the layer count (default 2; <= 8 — the
+            //                dequanted layers live in RAM)
+            //   --steps N    the decode length (default 8 = the window)
+            let mut layers: usize = 2;
+            let mut steps: usize = 8;
+            let mut it = args.iter().skip(2);
+            while let Some(a) = it.next() {
+                match a.as_str() {
+                    "--layers" => {
+                        layers = it.next().and_then(|v| v.parse().ok()).expect("--layers N")
+                    }
+                    "--steps" => steps = it.next().and_then(|v| v.parse().ok()).expect("--steps N"),
+                    other => panic!("unknown model-real flag {other}"),
+                }
+            }
+            std::env::set_var("ZEOLITE_LAYER_REAL_SCALE", "1");
+            let mut spec = zeolite::workload_layer::QwenLayerSpec::full_width();
+            spec.intermediate = 7040; // the 88-chunk in-layer FFN boundary
+            if let Ok(v) = std::env::var("ZEOLITE_LAYER_INTER") {
+                spec.intermediate = v.parse().expect("ZEOLITE_LAYER_INTER");
+            }
+            assert!(
+                layers >= 1 && layers <= 8,
+                "--layers {layers} outside [1, 8] (the dequanted layers live in RAM; the L=28 \
+                 full skeleton is the scaling follow-up)"
+            );
+            assert!(steps <= spec.max_seq, "--steps {steps} exceeds the window");
+            let model = zeolite::ov_model::OvModel::open_default();
+            let ctx = open_vpu_context("model-real");
+            let ok = run_real_model_gate(&ctx, &spec, &model, layers, steps);
+            println!(
+                "model-real ({} layers, real weights, FFN {}/8960, {} steps): {}",
+                layers,
+                spec.intermediate,
+                steps,
+                ok_str(ok)
+            );
+            if !ok {
+                std::process::exit(1);
+            }
+        }
         "model" => {
             // THE MULTI-LAYER MODEL GATE (stage 16): L chained
             // full-width Qwen layers — layer i's output IS layer i+1's
@@ -4636,6 +4684,369 @@ fn run_real_token_gate(
         );
         let _ = vocab;
         all_ok
+    }));
+    matches!(result, Ok(true))
+}
+
+/// STAGE 17 — THE REAL-WEIGHT MULTI-LAYER MODEL: L chained full-width
+/// layers, EACH with its REAL dequanted weights, real embedding-row
+/// inputs, real RoPE tables — sequential blobs (layer l's device
+/// layer_out feeds layer l+1's token), every layer-step characterized
+/// against the chained CPU reference (the layer-real envelope).
+fn run_real_model_gate(
+    ctx: &Arc<zeolite::vpu::device_context::VpuDeviceContext>,
+    spec: &zeolite::workload_layer::QwenLayerSpec,
+    model: &zeolite::ov_model::OvModel,
+    layers: usize,
+    steps: usize,
+) -> bool {
+    use std::os::raw::c_void;
+
+    use zeolite::vpu::command::inference_execute::VpuInferenceExecute;
+    use zeolite::vpu::command::job::VpuJob;
+    use zeolite::vpu::command_queue::{self, Priority};
+    use zeolite::workload_layer::{
+        build_layer_blob_w, layer_mask_rows, layer_reference_chunk_w, LAYER_INPUT_COS,
+        LAYER_INPUT_KV, LAYER_INPUT_KV_SLOT_K, LAYER_INPUT_KV_SLOT_V, LAYER_INPUT_MASK,
+        LAYER_INPUT_SIN, LAYER_INPUT_TOKEN, LAYER_OUTPUT_ATTN, LAYER_OUTPUT_DBG_PROBS,
+        LAYER_OUTPUT_DBG_SCORES, LAYER_OUTPUT_LAYER, LAYER_OUTPUT_NEW_KV, LAYER_OUTPUT_RES1,
+    };
+
+    let h = spec.hidden();
+    let kv_w = spec.kv_width();
+    let hd = spec.head_dim;
+    let s = spec.max_seq;
+    let v_off_elems = spec.kv_v_off();
+    assert!(
+        layers >= 1 && layers <= 8,
+        "model-real carries {layers} dequanted layers in RAM"
+    );
+
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let t_build = std::time::Instant::now();
+        let rws: Vec<_> = (0..layers).map(|l| model.layer_weights(l, spec)).collect();
+        let alloc = |bytes: usize| -> *mut c_void {
+            let p = ctx.create_mem_alloc(
+                bytes,
+                zeolite::vpu::buffer_object::BoType::CACHED_DMA,
+                zeolite::vpu::buffer_object::Location::Internal,
+            );
+            assert!(!p.is_null(), "user buffer alloc failed ({bytes} B)");
+            p
+        };
+        let kv_bytes = spec.kv_elems() * 2;
+        let token_ptr = alloc(h * 2);
+        let cos_ptr = alloc((spec.kv_heads + spec.q_heads) * hd * 2);
+        let sin_ptr = alloc((spec.kv_heads + spec.q_heads) * hd * 2);
+        let mask_ptr = alloc(spec.q_heads * 2 * s * 2);
+        let new_kv_ptr = alloc(2 * kv_w * 2);
+        let layer_ptr = alloc(h * 2);
+        let attn_ptr = alloc(h * 2);
+        let res1_ptr = alloc(h * 2);
+        let ds_ptr = alloc(spec.q_heads * 2 * s * 2);
+        let dp_ptr = alloc(spec.q_heads * 2 * s * 2);
+        let kv_ptrs: Vec<*mut c_void> = (0..layers).map(|_| alloc(kv_bytes)).collect();
+
+        let mut graphs: Vec<zeolite::elf_parser::Graph> = Vec::with_capacity(layers);
+        for l in 0..layers {
+            let blob = build_layer_blob_w(spec, 1, Some(&rws[l]));
+            let mut graph = zeolite::elf_parser::Graph::new(
+                ctx.clone(),
+                zeolite::elf_parser::GraphDesc {
+                    format: zeolite::elf_parser::ZeGraphFormat::Native,
+                    flags: 0,
+                    input: blob.to_vec(),
+                },
+            );
+            let factory: zeolite::elf_parser::HostParsedInferenceFactory =
+                zeolite::vpux_hpi::hpi_factory;
+            let mut log = String::new();
+            graph
+                .initialize(&mut log, &factory)
+                .expect("graph initialize failed");
+            graphs.push(graph);
+        }
+        println!(
+            "real model: {layers} layers dequanted + built in {:?} ({})",
+            t_build.elapsed(),
+            if cfg!(debug_assertions) {
+                "debug"
+            } else {
+                "release"
+            }
+        );
+        let arg_name = |p: &zeolite::elf_parser::GraphArgumentProperties| -> String {
+            p.name
+                .iter()
+                .take_while(|&&c| c != 0)
+                .map(|&c| c as char)
+                .collect()
+        };
+        let bind_args = |graph: &mut zeolite::elf_parser::Graph, kv_ptr: *mut c_void, t0: usize| {
+            let props: Vec<zeolite::elf_parser::GraphArgumentProperties> =
+                graph.argument_properties().to_vec();
+            for (i, prop) in props.iter().enumerate() {
+                let ptr = match (prop.type_, arg_name(prop).as_str()) {
+                    (zeolite::elf_parser::ZeGraphArgumentType::Input, LAYER_INPUT_TOKEN) => {
+                        token_ptr
+                    }
+                    (zeolite::elf_parser::ZeGraphArgumentType::Input, LAYER_INPUT_KV) => kv_ptr,
+                    (zeolite::elf_parser::ZeGraphArgumentType::Input, LAYER_INPUT_COS) => cos_ptr,
+                    (zeolite::elf_parser::ZeGraphArgumentType::Input, LAYER_INPUT_SIN) => sin_ptr,
+                    (zeolite::elf_parser::ZeGraphArgumentType::Input, LAYER_INPUT_MASK) => mask_ptr,
+                    (zeolite::elf_parser::ZeGraphArgumentType::Input, LAYER_INPUT_KV_SLOT_K) => unsafe {
+                        kv_ptr.add(t0 * hd * 2)
+                    },
+                    (zeolite::elf_parser::ZeGraphArgumentType::Input, LAYER_INPUT_KV_SLOT_V) => unsafe {
+                        kv_ptr.add((v_off_elems + t0) * 2)
+                    },
+                    (zeolite::elf_parser::ZeGraphArgumentType::Output, LAYER_OUTPUT_NEW_KV) => {
+                        new_kv_ptr
+                    }
+                    (zeolite::elf_parser::ZeGraphArgumentType::Output, LAYER_OUTPUT_LAYER) => {
+                        layer_ptr
+                    }
+                    (zeolite::elf_parser::ZeGraphArgumentType::Output, LAYER_OUTPUT_ATTN) => {
+                        attn_ptr
+                    }
+                    (zeolite::elf_parser::ZeGraphArgumentType::Output, LAYER_OUTPUT_RES1) => {
+                        res1_ptr
+                    }
+                    (zeolite::elf_parser::ZeGraphArgumentType::Output, LAYER_OUTPUT_DBG_SCORES) => {
+                        ds_ptr
+                    }
+                    (zeolite::elf_parser::ZeGraphArgumentType::Output, LAYER_OUTPUT_DBG_PROBS) => {
+                        dp_ptr
+                    }
+                    (t, nm) => panic!("unexpected graph argument '{nm}' ({t:?})"),
+                };
+                graph.set_argument_property(i as u32, ptr as usize);
+            }
+        };
+        let prof_bo = ctx
+            .create_untracked_buffer_object(
+                zeolite::vpu::command::get_fw_data_cache_align(
+                    zeolite::workload_shave::SHAVE_PROFILING_BYTES,
+                ),
+                zeolite::vpu::buffer_object::BoType::CACHED_DMA,
+            )
+            .expect("profiling BO");
+        let query = zeolite::vpu::command::inference_execute::GraphProfilingQuery {
+            bo: Some(prof_bo.clone()),
+            query_ptr: prof_bo.get_base_pointer() as usize,
+            size: zeolite::workload_shave::SHAVE_PROFILING_BYTES as u64,
+        };
+        let mut queue = command_queue::create(
+            ctx.as_ref(),
+            Priority::Normal,
+            command_queue::mode_flags::DEFAULT,
+        )
+        .expect("VPUDeviceQueue::create failed");
+        let preemption_buffer = if ctx.is_preemption_buffer_supported() {
+            ctx.preemption_cache_acquire()
+        } else {
+            None
+        };
+
+        let mut shadows: Vec<Vec<u16>> = (0..layers).map(|_| vec![0u16; spec.kv_elems()]).collect();
+        let write_u16 = |ptr: *mut c_void, vals: &[u16]| {
+            let v = unsafe { std::slice::from_raw_parts_mut(ptr as *mut u8, vals.len() * 2) };
+            for (k, val) in vals.iter().enumerate() {
+                v[2 * k..2 * k + 2].copy_from_slice(&val.to_le_bytes());
+            }
+        };
+        let read_u16 = |ptr: *mut c_void, bytes: usize| -> Vec<u16> {
+            unsafe {
+                let v = std::slice::from_raw_parts(ptr as *const u8, bytes);
+                (0..bytes / 2)
+                    .map(|k| u16::from_le_bytes(v[2 * k..2 * k + 2].try_into().unwrap()))
+                    .collect()
+            }
+        };
+        let ulp_of = |a: u16, b: u16| -> u32 {
+            if a == b {
+                0
+            } else if (a >> 15) == (b >> 15) {
+                (a as i32 - b as i32).unsigned_abs()
+            } else {
+                u32::MAX
+            }
+        };
+        // real token ids (the layer-real dataset: BOS then LCG)
+        let token_ids: Vec<usize> = (0..steps)
+            .map(|t| {
+                if t == 0 {
+                    151_643
+                } else {
+                    let mut state = 0x1234_5678u32 ^ (t as u32).wrapping_mul(0x9E37_79B9);
+                    state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    ((state >> 8) as usize) % 151_936
+                }
+            })
+            .collect();
+
+        let mut envelope_ok = true;
+        let mut any_exact = true;
+        let t_all = std::time::Instant::now();
+        let mut npu_ns: u128 = 0;
+        let mut n_submits = 0usize;
+        for (t, &id) in token_ids.iter().enumerate() {
+            let cos = model.real_cos_row(spec, t);
+            let sin = model.real_sin_row(spec, t);
+            let mask = layer_mask_rows(spec, t, 1);
+            write_u16(cos_ptr, &cos);
+            write_u16(sin_ptr, &sin);
+            write_u16(mask_ptr, &mask);
+            let mut cur = model.embed_row(id);
+            write_u16(token_ptr, &cur);
+            for l in 0..layers {
+                let expected = layer_reference_chunk_w(
+                    spec,
+                    t,
+                    1,
+                    &[cur.clone()],
+                    &mut shadows[l],
+                    &[cos.clone()],
+                    &[sin.clone()],
+                    &mask,
+                    false,
+                    Some(&rws[l]),
+                );
+                let (exp_kv, exp_layer, exp_attn, exp_res1, exp_scores, exp_probs) = expected;
+                unsafe {
+                    std::ptr::write_bytes(new_kv_ptr as *mut u8, 0, 2 * kv_w * 2);
+                    std::ptr::write_bytes(layer_ptr as *mut u8, 0, h * 2);
+                    std::ptr::write_bytes(attn_ptr as *mut u8, 0, h * 2);
+                    std::ptr::write_bytes(res1_ptr as *mut u8, 0, h * 2);
+                    std::ptr::write_bytes(ds_ptr as *mut u8, 0, spec.q_heads * 2 * s * 2);
+                    std::ptr::write_bytes(dp_ptr as *mut u8, 0, spec.q_heads * 2 * s * 2);
+                }
+                bind_args(&mut graphs[l], kv_ptrs[l], t);
+                let cmd: Arc<VpuInferenceExecute> = graphs[l]
+                    .allocate_graph_execute_command(Some(&query))
+                    .expect("createInferenceExecuteCommand failed");
+                let mut job = VpuJob::new(ctx.clone());
+                assert!(job.append_command(cmd));
+                assert!(job.close_commands());
+                assert!(job.update_on_submit());
+                if let Some(preempt) = &preemption_buffer {
+                    job.add_preemption_buffer(preempt);
+                }
+                let t0_clk = std::time::Instant::now();
+                if !queue.submit(&mut job) {
+                    eprintln!("real model: queue submit failed at (step {t}, layer {l})");
+                    return false;
+                }
+                let deadline = monotonic_ns() + (TIMEOUT_MS as i64) * 1_000_000;
+                assert!(
+                    job.wait_for_completion(deadline),
+                    "waitForCompletion failed at (step {t}, layer {l})"
+                );
+                let dt = t0_clk.elapsed();
+                npu_ns += dt.as_nanos();
+                if !job.is_success() {
+                    println!(
+                        "real model: job FAILED at (step {t}, layer {l}), status {}",
+                        job.get_status()
+                    );
+                    return false;
+                }
+                n_submits += 1;
+                let got_kv = read_u16(new_kv_ptr, 2 * kv_w * 2);
+                let got_layer = read_u16(layer_ptr, h * 2);
+                let got_attn = read_u16(attn_ptr, h * 2);
+                let got_res1 = read_u16(res1_ptr, h * 2);
+                let got_s = read_u16(ds_ptr, spec.q_heads * 2 * s * 2);
+                let got_p = read_u16(dp_ptr, spec.q_heads * 2 * s * 2);
+                let fields = [
+                    ("new_kv", &got_kv, &exp_kv),
+                    ("layer_out", &got_layer, &exp_layer),
+                    ("attn_out", &got_attn, &exp_attn),
+                    ("res1", &got_res1, &exp_res1),
+                    ("scores_masked", &got_s, &exp_scores),
+                    ("probs", &got_p, &exp_probs),
+                ];
+                let mut layer_exact = true;
+                for (name, got, exp) in fields {
+                    let mism = got.iter().zip(exp.iter()).filter(|(a, b)| a != b).count();
+                    if mism > 0 {
+                        layer_exact = false;
+                        any_exact = false;
+                        let mut max_ulp = 0u32;
+                        let mut within16 = 0usize;
+                        let mut nonfinite = 0usize;
+                        let mut sign_flips = 0usize;
+                        for (&a, &b) in got.iter().zip(exp.iter()) {
+                            if !f32::from_bits((a as u32) << 16).is_finite() {
+                                nonfinite += 1;
+                            }
+                            let u = ulp_of(a, b);
+                            if u == u32::MAX {
+                                sign_flips += 1;
+                            } else {
+                                max_ulp = max_ulp.max(u);
+                                if u <= 16 {
+                                    within16 += 1;
+                                }
+                            }
+                        }
+                        let frac16 = within16 as f64 / exp.len() as f64;
+                        let prob_field = name == "probs";
+                        if nonfinite > 0 || frac16 < 0.90 || (prob_field && max_ulp > 2) {
+                            envelope_ok = false;
+                            println!(
+                                "  step {t} layer {l} {name}: ENVELOPE VIOLATION (nonfinite \
+                                 {nonfinite}, within-16-ulp {frac16:.3}, max ulp {max_ulp})"
+                            );
+                        } else {
+                            println!(
+                                "  step {t} layer {l} {name}: {}/{} exact, within-16-ulp {:.3}, \
+                                 max ulp {max_ulp}, sign flips {sign_flips}",
+                                exp.len() - mism,
+                                exp.len(),
+                                frac16
+                            );
+                        }
+                    }
+                }
+                if layer_exact {
+                    println!("  step {t} layer {l}: ALL 6 outputs BIT-EXACT ({dt:?} NPU job)");
+                }
+                cur = got_layer;
+                write_u16(token_ptr, &cur);
+            }
+        }
+        for (l, &kv_ptr) in kv_ptrs.iter().enumerate() {
+            let dev_kv = read_u16(kv_ptr, kv_bytes);
+            let mism = dev_kv
+                .iter()
+                .zip(shadows[l].iter())
+                .filter(|(a, b)| a != b)
+                .count();
+            println!(
+                "  layer {l} kv_history: {}/{} exact (the blob maintains the window)",
+                dev_kv.len() - mism,
+                dev_kv.len()
+            );
+        }
+        println!(
+            "real model: {n_submits} layer submits ({layers} layers x {steps} steps) — {:.2} \
+             ms/layer-submit NPU, {:.2} ms/step",
+            npu_ns as f64 / 1e6 / n_submits.max(1) as f64,
+            t_all.elapsed().as_secs_f64() * 1000.0 / steps.max(1) as f64,
+        );
+        if !any_exact {
+            println!(
+                "real model: NOT BIT-EXACT — characterized (the layer-real GEMV order class); \
+                 envelope {}",
+                if envelope_ok {
+                    "WITHIN BOUNDS"
+                } else {
+                    "VIOLATED"
+                }
+            );
+        }
+        envelope_ok
     }));
     matches!(result, Ok(true))
 }
