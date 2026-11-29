@@ -33,6 +33,7 @@
 use crate::vpux::ir::{IrContext, OpName};
 
 pub mod adjust_layouts;
+pub mod batch_op_processing;
 pub mod canonicalizer;
 pub mod conversion;
 pub mod convert_gqa_to_attention_dma;

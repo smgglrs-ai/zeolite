@@ -120,6 +120,16 @@ fn translated_stages() -> Vec<Stage> {
             pass: Box::new(SwishFusionPass),
         },
         Stage {
+            // InitialTransformations:187 — the rewriter executor carrying
+            // MatMulInputsTo2d
+            name: "InitialTransformations: batch-op-processing",
+            pass: Box::new(
+                zeolite::vpux::passes::batch_op_processing::BatchOpProcessingPipelineExecutorPass {
+                    enable_grouped_matmul: false,
+                },
+            ),
+        },
+        Stage {
             name: "AdjustPrecision: convert-precision-to-fp",
             pass: Box::new(ConvertPrecisionToFPPass::default()),
         },
@@ -225,9 +235,15 @@ fn zdec2_translated_stage_deltas() {
             // const) = 39 R + 13 C; 4 Adds + 2 Multiplies x (1 target
             // cast + reshape_out; the other operand's chain REUSES a
             // producer's cast) = 12 R; 2 Swish operand casts = 2 R; the
-            // RoPE cos/sin block args = 2 casts. R 8->72, C 18->31.
+            // RoPE cos/sin block args = 2 casts. PLUS the four
+            // batch-op-processing-converted matmuls (+20): each
+            // in{1,2}_reshape is itself a 2D-output Reshape on a 4D
+            // input and gains its own 4D reshape_out (x8), and each
+            // converted 2D matmul gains reshape_lhs + reshape_rhs +
+            // reshape_out (x12; its operands are reshape outputs, not
+            // consts — no folded const). R 20->104 (post-bop), C 18->31.
             assert_eq!(
-                d, "IE.Reshape: 8->72, const.Declare: 18->31",
+                d, "IE.Reshape: 20->104, const.Declare: 18->31",
                 "zdec2 convert-shape-to-4d delta"
             );
         } else if s.name.contains("LateIE: convert-shape-to-4d") {
@@ -235,12 +251,15 @@ fn zdec2_translated_stage_deltas() {
             assert_eq!(d, "", "zdec2 late convert-shape-to-4d delta");
         } else if s.name.contains("AdjustLayout: mlir.canonicalizer") {
             // reshape.cpp:129-132 (the s4d-created reshape_rhs on each of
-            // the 13 2D-matmul weight consts folds into a reshaped
-            // const.Declare at "<loc>.reshape") + the trivially-dead
-            // erasure of each matmul's ORIGINAL 2D weight const (its only
-            // use was the s4d materialization chain): R -13, C net -13.
+            // the 13 ORIGINAL 2D-matmul weight consts folds into a
+            // reshaped const.Declare at "<loc>.reshape") + the
+            // trivially-dead erasure of each matmul's ORIGINAL 2D weight
+            // const (its only use was the s4d materialization chain):
+            // R -13, C net -13. The four batch-op-converted matmuls'
+            // reshape_rhs operands are reshape outputs, not consts — no
+            // additional folds.
             assert_eq!(
-                d, "IE.Reshape: 72->59, const.Declare: 31->18",
+                d, "IE.Reshape: 104->91, const.Declare: 31->18",
                 "zdec2 AdjustLayout canonicalizer delta"
             );
         } else if s.name.contains("transpose-to-permute-cast") {
@@ -268,6 +287,16 @@ fn zdec2_translated_stage_deltas() {
             // MatMuls/SoftMax/Gather/Swish/RoPE models keep the current
             // (identity) orders.
             assert_eq!(d, "IE.Reorder: 8->20", "zdec2 adjust-layouts delta");
+        } else if s.name.contains("batch-op-processing") {
+            // matmul_inputs_to_2d.cpp:584-701 ReshapeNDInputConverter —
+            // the four 4D-no-batch attention matmuls (qk/pv x 2 layers:
+            // [1,2,8,64]x[1,1,64,8] and [1,2,8,8]x[1,1,8,64]) collapse to
+            // 2D x 2D ([16,64]x[64,8], [16,8]x[8,64]): each gets
+            // in1_reshape + in2_reshape (createOrFold — neither is
+            // identity nor const-fed) + the cloned 2D matmul (the count
+            // is net 0) + out_reshape = +3 Reshape x 4. The 13 FFN/fc
+            // matmuls are 2D x 2D — a fixpoint of every converter.
+            assert_eq!(d, "IE.Reshape: 8->20", "zdec2 batch-op-processing delta");
         } else {
             assert_eq!(d, "", "zdec2 {}: expected no-op, got {d}", s.name);
         }
@@ -282,7 +311,7 @@ fn zdec2_translated_stage_deltas() {
         ("IE.Multiply", 2),
         ("IE.PermuteCast", 8),
         ("IE.Reorder", 20),
-        ("IE.Reshape", 59),
+        ("IE.Reshape", 91),
         ("IE.RoPE", 4),
         ("IE.SoftMax", 2),
         ("IE.Split", 2),
@@ -480,9 +509,9 @@ fn pinned_pipeline_reaches_the_recorded_gaps_in_order() {
             translated += 1;
         }
     }
-    // variadic, canonicalizer x4 sites, gqa, nce4d, rmmi x2, swish, fp,
-    // cse x2, mm2conv, s4d x2, t2pc, adjlay = 18
-    assert_eq!(translated, 18, "the translated subset shrank");
+    // variadic, canonicalizer x4 sites, gqa, nce4d, rmmi x2, swish, bop,
+    // fp, cse x2, mm2conv, s4d x2, t2pc, adjlay = 19
+    assert_eq!(translated, 19, "the translated subset shrank");
     // the pinned prefix order (NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198)
     assert_eq!(
         &names[..4],

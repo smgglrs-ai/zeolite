@@ -790,13 +790,17 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
             "IE.shrink-matmul-groups",
             "dialect/IE/transforms/passes/shrink_matmul_groups.cpp",
         ),
-        (
-            "IE.batch-op-processing-pipeline-rewriter-executor",
-            "dialect/IE/transforms/passes/batch_op_processing_pipeline_executor.cpp",
-        ),
     ] {
         v.push(gap(id, cite));
     }
+    // batch-op-processing (InitialTransformations:187) — the rewriter
+    // executor carrying MatMulInputsTo2d (+ the SDPA/batch-concat sets'
+    // matcher gates). FIRES on zdec2's qk/pv matmuls.
+    v.push(pass(
+        crate::vpux::passes::batch_op_processing::BatchOpProcessingPipelineExecutorPass {
+            enable_grouped_matmul: options.enable_grouped_matmul,
+        },
+    ));
     // :226-231 — AdjustPrecision + ConvertAssignReadValue
     // (convert-precision-to-fp FIRES on mnist-12: f32→f16)
     v.push(pass(ConvertPrecisionToFPPass::default()));
