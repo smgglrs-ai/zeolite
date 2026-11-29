@@ -1589,3 +1589,37 @@ docs/dpu-field-derivation.md "The KG word-3 bias (stage22-qkv)".
   the full battery + 654 tests + fmt green.
 - **Timing**: none measurable (5.8 ms/step layer, 4.6-4.9
   ms/layer-submit L=28, head 19 ms — word 3 rides streamed bytes).
+
+## Stage 22-ietail — THE IE PIPELINE'S REMAINING CORPUS-RELEVANT PASSES (wave-4 session 4, branch stage22-ietail)
+
+**LANDED (2026-11-29).** The wave-4 tail session: the IE-dialect pass
+sequence is now COMPLETE on every corpus path except propagate-affine-
+reshape. Per item:
+
+- **MatMulInputsTo2d TRANSLATED** (batch_op_processing.rs — the
+  rewriter executor + SwapInputs/ReshapeND/MatMulOpConverter). The
+  recorded wave-5 blocker was a MISCITATION: `VPU::MatMulOp::
+  isSupported` is matmul.cpp:96-140 (NOT nce_matmul.cpp:177-207 — that
+  is NCEMatMulOp), and its supportedHeightWidthConfigs set is EMPTY →
+  isSupported is provably always-false; translated passes-locally with
+  a WAVE-5 RECONCILE note. FIRES on zdec2 (the four qk/pv matmuls
+  collapse to 2D). clone_matmul FIXED to re-infer its result type
+  (matmul.hpp:34-39).
+- **The greedy driver + propagate-transpose TRANSLATED** — a PROVEN
+  corpus no-op at pattern granularity (four patterns full, six loud
+  gates). Exposed and FIXED a real driver bug: root-None
+  (OpTrait/Interface) patterns could never fire in mixed sets.
+- **The remaining canonicalizer hooks LANDED** (FuseTransposes,
+  ConvertTrivialTransposeToReshape, CollapseMutualTransposes,
+  FuseReshapes, ConvertToAffineReshape + the reassociation substrate).
+  CONSEQUENCE: propagate-affine-reshape FLIPPED from proven-no-op to
+  corpus-relevant (45/6/2/2 AffineReshapes at its pinned position,
+  gate-asserted) — the 1967-l pass is THE recorded remainder.
+- **optimize-reorders LANDED (partial)** — the driver + FuseReorders +
+  ReorderWithLayer + ReorderWithHWEltwise (full, incl. IE.LayoutCast);
+  13 patterns as loud gates. FIRES on zdec2 (RO 18→15) and mnist
+  (LayoutCast 0→3).
+
+**Gates**: every pipeline number re-derived (see
+docs/vpux-wave4-ie-report.md for the table); 709 tests + fmt green;
+`zeolite blob` sha256 795525b2…c96 unchanged.

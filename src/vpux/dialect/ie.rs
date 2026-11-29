@@ -58,8 +58,10 @@ pub fn matmul_transpose_b(ctx: &IrContext, op: OpId) -> bool {
         .unwrap_or(false)
 }
 
-/// cloneMatMulOp (dialect/IE/utils/matmul.hpp: clone + set operands +
-/// optional transpose flag overrides — attrs carried over).
+/// cloneMatMulOp (dialect/IE/utils/matmul.hpp:16-57): clone + set the new
+/// operands (+ optional transpose flag overrides), then
+/// `vpux::inferReturnTypes(newOp, ALL)` — the result type is RE-INFERRED
+/// from the new operands ([`matmul_result_shape`]), never the original's.
 pub fn clone_matmul(
     rw: &mut PatternRewriter,
     orig: OpId,
@@ -68,8 +70,15 @@ pub fn clone_matmul(
     transpose_a: Option<bool>,
     transpose_b: Option<bool>,
 ) -> OpId {
-    let out_ty = rw.ctx.op(orig).results[0];
-    let out_ty = rw.ctx.value(out_ty).ty.clone();
+    let (ta, tb) = (
+        transpose_a.unwrap_or_else(|| matmul_transpose_a(rw.ctx, orig)),
+        transpose_b.unwrap_or_else(|| matmul_transpose_b(rw.ctx, orig)),
+    );
+    let s1 = rw.ctx.value(input1).ty.shape.raw().to_vec();
+    let s2 = rw.ctx.value(input2).ty.shape.raw().to_vec();
+    let out_shape = matmul_result_shape(&s1, &s2, ta, tb);
+    let elem = rw.ctx.value(input1).ty.elem_type;
+    let out_ty = retyped(out_shape, elem);
     let new = rw.create_before(orig, MATMUL(), vec![input1, input2], vec![out_ty]);
     for (k, v) in rw.ctx.op(orig).attrs.clone() {
         rw.ctx.set_attr(new, &k, v);
@@ -81,6 +90,52 @@ pub fn clone_matmul(
         rw.ctx.set_attr(new, "transpose_b", Attribute::Bool(tb));
     }
     new
+}
+
+/// IE::MatMulOp::inferReturnTypeComponents (dialect/IE/IR/ops/matmul.cpp:
+/// 17-24 doc rules): 1D operands lift ([K]→[1,K] as lhs, [K]→[K,1] as
+/// rhs); the transpose flags swap each operand's H/W; ranks align by
+/// left-1-padding; batch dims broadcast elementwise; output = batch ++
+/// [M, N]. The 1D squeeze-backs (vector-matrix drops the M axis,
+/// matrix-vector drops N, [M]x[M]→[1]) follow the same doc.
+pub fn matmul_result_shape(s1: &[i64], s2: &[i64], ta: bool, tb: bool) -> Vec<i64> {
+    let a_was_1d = s1.len() == 1;
+    let b_was_1d = s2.len() == 1;
+    let mut a = if a_was_1d {
+        vec![1, s1[0]]
+    } else {
+        s1.to_vec()
+    };
+    let mut b = if b_was_1d {
+        vec![s2[0], 1]
+    } else {
+        s2.to_vec()
+    };
+    let m = if ta { a[a.len() - 1] } else { a[a.len() - 2] };
+    let n = if tb { b[b.len() - 2] } else { b[b.len() - 1] };
+    while a.len() < b.len() {
+        a.insert(0, 1);
+    }
+    while b.len() < a.len() {
+        b.insert(0, 1);
+    }
+    let mut out: Vec<i64> = a[..a.len() - 2]
+        .iter()
+        .zip(b[..b.len() - 2].iter())
+        .map(|(&x, &y)| x.max(y))
+        .collect();
+    out.push(m);
+    out.push(n);
+    // the 1D squeeze-backs
+    if a_was_1d && !b_was_1d {
+        let mpos = out.len() - 2;
+        out.remove(mpos);
+    } else if b_was_1d && !a_was_1d {
+        out.pop();
+    } else if a_was_1d && b_was_1d {
+        out = vec![1];
+    }
+    out
 }
 
 // ---- IE.SoftMaxOp (activation.td): attr axis (I64). ----

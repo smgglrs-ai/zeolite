@@ -46,11 +46,6 @@ use crate::vpux::passes::{Pass, PassContext, PassError};
 /// here — loud records (the pass runs without them, doing strictly less
 /// than the reference at every pinned mlir.canonicalizer site).
 pub const HOOK_GAPS: &[&str] = &[
-    "IE.TransposeOp::FuseTransposes (transpose.cpp:155-203)",
-    "IE.TransposeOp::ConvertTrivialTransposeToReshape (transpose.cpp:290-330)",
-    "IE.TransposeOp::CollapseMutualTransposes (transpose.cpp:331-386)",
-    "IE.ReshapeOp::FuseReshapes (reshape.cpp:139-176)",
-    "IE.ReshapeOp::ConvertToAffineReshape (reshape.cpp:186-224)",
     "IE.ConvertOp::getCanonicalizationPatterns (convert.cpp:51-56)",
     "the const-dialect dataflow folds + the per-op canonicalizers of the remaining IE ops",
 ];
@@ -72,6 +67,9 @@ impl RewritePattern for ConvertConstToAttr {
         Some(ie::TRANSPOSE())
     }
     fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
+        if rw.ctx.op(op).name != ie::TRANSPOSE() {
+            return Ok(false);
+        }
         // :128-130 — already in attr form
         if rw.ctx.get_attr(op, "order").is_some() {
             return Ok(false);
@@ -201,6 +199,474 @@ fn fold_const_declare(
 }
 
 // ---------------------------------------------------------------------------
+// The remaining TransposeOp canonicalization patterns
+// (transpose.cpp:155-386) + the ReshapeOp patterns (reshape.cpp:139-233)
+// ---------------------------------------------------------------------------
+
+/// transpose.cpp:155-203 `FuseTransposes` — a Transpose whose input is a
+/// single-use Transpose fuses into one Transpose with the composed order
+/// (permMap.compose(prevPermMap): result[i] = prev[order[i]]).
+struct FuseTransposes;
+
+impl RewritePattern for FuseTransposes {
+    fn name(&self) -> &'static str {
+        "FuseTransposes"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/IE/IR/ops/transpose.cpp:155-203"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(ie::TRANSPOSE())
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
+        if rw.ctx.op(op).name != ie::TRANSPOSE() {
+            return Ok(false);
+        }
+        let input = rw.ctx.op(op).operands[0];
+        if !single_use(rw.ctx, input) {
+            return Ok(false);
+        }
+        let Some(prev) = rw.ctx.defining_op(input) else {
+            return Ok(false);
+        };
+        if rw.ctx.op(prev).name != ie::TRANSPOSE() {
+            return Ok(false);
+        }
+        let prev_order = ie::transpose_get_order(rw.ctx, prev)?;
+        let order = ie::transpose_get_order(rw.ctx, op)?;
+        // permMap.compose(prevPermMap) — out dim i of the composition
+        // reads prev[order[i]]
+        let composed: Vec<i64> = order.iter().map(|&o| prev_order[o as usize]).collect();
+        let prev_input = rw.ctx.op(prev).operands[0];
+        let out_ty = rw.ctx.op(op).results[0];
+        let out_ty = rw.ctx.value(out_ty).ty.clone();
+        let new = rw.create_before(op, ie::TRANSPOSE(), vec![prev_input], vec![out_ty]);
+        rw.ctx.set_attr(new, "order", Attribute::IntArray(composed));
+        let base = rw.ctx.op(op).loc.clone().unwrap_or_default();
+        rw.ctx.op_mut(new).loc = Some(format!("{base}.fused"));
+        let res = rw.ctx.op(new).results[0];
+        rw.replace_op(op, &[res]);
+        Ok(true)
+    }
+}
+
+/// utils/permute_utils.cpp:12-38 `isTrivialPermute` — a permutation is
+/// trivial when, after dropping the mem dims it maps to unit extents,
+/// the remaining positions are non-decreasing.
+fn is_trivial_permute(in_mem_shape: &[i64], perm: &[i64]) -> bool {
+    let mut non_trivial: Vec<i64> = Vec::new();
+    for &p in perm {
+        if in_mem_shape[p as usize] == 1 {
+            continue;
+        }
+        non_trivial.push(p);
+    }
+    non_trivial.windows(2).all(|w| w[0] <= w[1])
+}
+
+/// transpose.cpp:263-281 `isTrivialTransformation` — all dims > 1
+/// preserve their relative order.
+fn is_trivial_transformation(in_shape: &[i64], out_shape: &[i64]) -> bool {
+    let diminished = |s: &[i64]| -> Vec<i64> { s.iter().copied().filter(|&d| d > 1).collect() };
+    diminished(in_shape) == diminished(out_shape)
+}
+
+/// transpose.cpp:284-386 `ConvertTrivialTransposeToReshape` — a Transpose
+/// whose permutation is trivial on the memory shape is a plain Reshape
+/// (Reshape drops layout info, so the input order must be identity).
+struct ConvertTrivialTransposeToReshape;
+
+impl RewritePattern for ConvertTrivialTransposeToReshape {
+    fn name(&self) -> &'static str {
+        "ConvertTrivialTransposeToReshape"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/IE/IR/ops/transpose.cpp:290-330"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(ie::TRANSPOSE())
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
+        if rw.ctx.op(op).name != ie::TRANSPOSE() {
+            return Ok(false);
+        }
+        // :293-296 — the order must be in attr form (order_value)
+        let Some(order) = rw
+            .ctx
+            .get_attr(op, "order")
+            .and_then(|a| a.as_int_array())
+            .map(|a| a.to_vec())
+        else {
+            return Ok(false);
+        };
+        let input = rw.ctx.op(op).operands[0];
+        let in_ty = rw.ctx.value(input).ty.clone();
+        // :298-304 — dynamic (bounded) tensors are out (static corpus);
+        // :311-316 — the input order must be identity
+        if !in_ty.order.is_identity() {
+            return Ok(false);
+        }
+        // :318-326 — isTrivialPermute(inMemShape, perm)
+        let mem = in_ty.mem_shape();
+        if !is_trivial_permute(&mem, &order) {
+            return Ok(false);
+        }
+        // :328-330 — replace with Reshape(input, outputShape)
+        let out_shape = rw.ctx.op(op).results[0];
+        let out_shape = rw.ctx.value(out_shape).ty.shape.raw().to_vec();
+        let reshape = ie::create_reshape(rw, op, input, out_shape);
+        let ro = rw.ctx.defining_op(reshape).unwrap();
+        let base = rw.ctx.op(op).loc.clone().unwrap_or_default();
+        rw.ctx.op_mut(ro).loc = Some(format!("{base}.as_reshape"));
+        rw.replace_op(op, &[reshape]);
+        Ok(true)
+    }
+}
+
+/// transpose.cpp:331-386 `CollapseMutualTransposes` —
+/// Transpose → Reshape → Transpose where the Reshape is trivial and the
+/// second transpose cancels the first collapses to a single Reshape.
+struct CollapseMutualTransposes;
+
+impl RewritePattern for CollapseMutualTransposes {
+    fn name(&self) -> &'static str {
+        "CollapseMutualTransposes"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/IE/IR/ops/transpose.cpp:331-386"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(ie::TRANSPOSE())
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
+        if rw.ctx.op(op).name != ie::TRANSPOSE() {
+            return Ok(false);
+        }
+        // canBeCollapsed (:284-305): the input is a
+        // Reshape/AffineReshape/Squeeze/Unsqueeze whose input is a
+        // Transpose; the reshape is trivial AND the outer pair is a
+        // round-trip
+        let last_input = rw.ctx.op(op).operands[0];
+        let Some(reshape) = rw.ctx.defining_op(last_input) else {
+            return Ok(false);
+        };
+        let reshape_name = rw.ctx.op(reshape).name.to_string();
+        if !matches!(
+            reshape_name.as_str(),
+            "IE.Reshape" | "IE.AffineReshape" | "IE.Squeeze" | "IE.Unsqueeze"
+        ) {
+            return Ok(false);
+        }
+        let reshape_in = rw.ctx.op(reshape).operands[0];
+        let Some(first_transpose) = rw.ctx.defining_op(reshape_in) else {
+            return Ok(false);
+        };
+        if rw.ctx.op(first_transpose).name != ie::TRANSPOSE() {
+            return Ok(false);
+        }
+        let first_in = rw.ctx.op(first_transpose).operands[0];
+        let reshape_out = rw.ctx.op(reshape).results[0];
+        let op_out = rw.ctx.op(op).results[0];
+        // :300 — isTrivialTransformation on the RESHAPE's own operand/result
+        let trivial_reshape = is_trivial_transformation(
+            rw.ctx.value(reshape_in).ty.shape.raw(),
+            rw.ctx.value(reshape_out).ty.shape.raw(),
+        );
+        let round_trip = is_trivial_transformation(
+            rw.ctx
+                .value(rw.ctx.op(first_transpose).operands[0])
+                .ty
+                .shape
+                .raw(),
+            rw.ctx.value(op_out).ty.shape.raw(),
+        );
+        if !trivial_reshape || !round_trip {
+            return Ok(false);
+        }
+        // :332-353 — replace with Reshape(firstTransposeIn, outShape)
+        let out_shape = rw.ctx.value(op_out).ty.shape.raw().to_vec();
+        let reshape_new = ie::create_reshape(rw, op, first_in, out_shape);
+        let ro = rw.ctx.defining_op(reshape_new).unwrap();
+        let base = rw.ctx.op(op).loc.clone().unwrap_or_default();
+        rw.ctx.op_mut(ro).loc = Some(format!("{base}.as_reshape"));
+        rw.replace_op(op, &[reshape_new]);
+        Ok(true)
+    }
+}
+
+/// reshape.cpp:139-176 `FuseReshapes` — a Reshape whose input is a
+/// Squeeze/Unsqueeze/Reshape/AffineReshape fuses over it.
+struct FuseReshapes;
+
+impl RewritePattern for FuseReshapes {
+    fn name(&self) -> &'static str {
+        "FuseReshapes"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/IE/IR/ops/reshape.cpp:155-170"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(ie::RESHAPE())
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
+        if rw.ctx.op(op).name != ie::RESHAPE() {
+            return Ok(false);
+        }
+        let input = rw.ctx.op(op).operands[0];
+        let Some(prev) = rw.ctx.defining_op(input) else {
+            return Ok(false);
+        };
+        let prev_name = rw.ctx.op(prev).name.to_string();
+        if !matches!(
+            prev_name.as_str(),
+            "IE.Squeeze" | "IE.Unsqueeze" | "IE.Reshape" | "IE.AffineReshape"
+        ) {
+            return Ok(false);
+        }
+        let prev_input = rw.ctx.op(prev).operands[0];
+        let out_shape = rw.ctx.op(op).results[0];
+        let out_shape = rw.ctx.value(out_shape).ty.shape.raw().to_vec();
+        let new = ie::create_reshape(rw, op, prev_input, out_shape);
+        let no = rw.ctx.defining_op(new).unwrap();
+        let base = rw.ctx.op(op).loc.clone().unwrap_or_default();
+        rw.ctx.op_mut(no).loc = Some(format!("{base}.fused_with_other"));
+        rw.replace_op(op, &[new]);
+        Ok(true)
+    }
+}
+
+// ---- the reassociation substrate (IE/utils/reshape_utils.cpp) ----
+
+/// reshape_utils.cpp:60-77 `handleConsecutiveOnes`.
+fn handle_consecutive_ones(
+    in_shape: &[i64],
+    out_shape: &[i64],
+    start_in: &mut usize,
+    start_out: &mut usize,
+    reassoc: &mut Vec<Vec<i64>>,
+) {
+    let mut end_in = *start_in;
+    while end_in < in_shape.len() && in_shape[end_in] == 1 {
+        end_in += 1;
+    }
+    let mut end_out = *start_out;
+    while end_out < out_shape.len() && out_shape[end_out] == 1 {
+        end_out += 1;
+    }
+    while *start_in < end_in && *start_out < end_out {
+        reassoc[*start_in].push(*start_out as i64);
+        *start_in += 1;
+        *start_out += 1;
+    }
+    while *start_in < end_in {
+        reassoc[*start_in].push((*start_out - 1) as i64);
+        *start_in += 1;
+    }
+    while *start_out < end_out {
+        reassoc[*start_in - 1].push(*start_out as i64);
+        *start_out += 1;
+    }
+}
+
+/// reshape_utils.cpp:79-183 `createReassociationMap` (isExtension=false
+/// via getReassociationMap :185-189). NOTE the C++ `MinDimension` holds a
+/// REFERENCE to the outer loop index — `++minimum.shapeIdx` advances
+/// `inIdx` or `outIdx` of the enclosing for loop; modeled here by the
+/// (is_in_side) flag.
+fn create_reassociation_map(in_shape: &[i64], out_shape: &[i64]) -> Option<Vec<Vec<i64>>> {
+    let (in_size, out_size) = (in_shape.len(), out_shape.len());
+    let next_dim_is_one =
+        |shape: &[i64], index: usize| index + 1 < shape.len() && shape[index + 1] == 1;
+    let remain_dim_are_ones = |shape: &[i64], index: usize| {
+        if index + 1 > shape.len() {
+            return false;
+        }
+        shape[index.min(shape.len())..].iter().all(|&s| s == 1)
+    };
+    // mlir::ShapedType::isDynamic — negative extents
+    let is_dynamic = |v: i64| v < 0;
+    let is_smaller_dim = |lhs: i64, rhs: i64| !is_dynamic(lhs) && (is_dynamic(rhs) || lhs < rhs);
+    let divide_dim = |quotient: i64, dim: i64| -> Option<i64> {
+        if dim == 1 {
+            return Some(quotient);
+        }
+        if is_dynamic(dim) {
+            return if is_dynamic(quotient) { Some(1) } else { None };
+        }
+        if is_dynamic(quotient) || quotient % dim != 0 {
+            return None;
+        }
+        Some(quotient / dim)
+    };
+
+    let mut reassoc: Vec<Vec<i64>> = vec![vec![]; in_size];
+    let (mut in_idx, mut out_idx) = (0usize, 0usize);
+    while in_idx < in_size && out_idx < out_size {
+        if in_shape[in_idx] == 1 && out_shape[out_idx] == 1 {
+            handle_consecutive_ones(in_shape, out_shape, &mut in_idx, &mut out_idx, &mut reassoc);
+            if in_idx >= in_size || out_idx >= out_size {
+                break;
+            }
+        }
+        // :120-126 — isInputSmallerDim
+        let is_input_smaller = is_smaller_dim(in_shape[in_idx], out_shape[out_idx])
+            || (in_shape[in_idx] == out_shape[out_idx] && next_dim_is_one(in_shape, in_idx));
+        // the MinDimension: which index advances + its shape + the large
+        // dim quotient
+        let (mut in_side, shape, mut large) = if is_input_smaller {
+            (true, in_shape.to_vec(), out_shape[out_idx])
+        } else {
+            (false, out_shape.to_vec(), in_shape[in_idx])
+        };
+        // the do-while (:128-160): `++minimum.shapeIdx` advances the
+        // outer index the minimum tracks; exit when it runs off the shape
+        loop {
+            let idx = if in_side { in_idx } else { out_idx };
+            let quotient = divide_dim(large, shape[idx])?;
+            reassoc[in_idx].push(out_idx as i64);
+            large = quotient;
+            if large == 1
+                && (!next_dim_is_one(&shape, idx)
+                    || (next_dim_is_one(in_shape, in_idx) && next_dim_is_one(out_shape, out_idx)))
+            {
+                break;
+            }
+            if in_side {
+                in_idx += 1;
+            } else {
+                out_idx += 1;
+            }
+            let next_idx = if in_side { in_idx } else { out_idx };
+            if next_idx >= shape.len() {
+                break;
+            }
+        }
+        // the for's `++inIdx, ++outIdx`
+        in_idx += 1;
+        out_idx += 1;
+    }
+    // :166-169 — a scalar input cannot become an AffineReshape
+    if in_size == 0 {
+        return None;
+    }
+    // :171-178 — trailing unit output dims join the last input group
+    if in_idx == in_size && remain_dim_are_ones(out_shape, out_idx) {
+        for gap in out_idx..out_size {
+            reassoc[in_size - 1].push(gap as i64);
+        }
+        return Some(reassoc);
+    }
+    // :180-183 — unconsumed dims on either side
+    if in_idx < in_size || out_idx < out_size {
+        return None;
+    }
+    Some(reassoc)
+}
+
+/// const/utils/affine_reshape.cpp:137-171
+/// `Const::inferAffineReshapeOutputLayout` — walk the input dims in
+/// `inPerm` order pushing their mapped output dims; the input dim order
+/// must not switch on repeated output dims; the result must be a
+/// duplicate-free permutation.
+fn infer_affine_reshape_output_layout(
+    in_perm: &[crate::vpux::ir::types::Dim],
+    dim_mapping: &[Vec<i64>],
+) -> Option<DimsOrder> {
+    let mut perm: Vec<crate::vpux::ir::types::Dim> = Vec::new();
+    for (i, p) in in_perm.iter().enumerate() {
+        for &dim in &dim_mapping[p.0 as usize] {
+            let out_dim = crate::vpux::ir::types::Dim(dim);
+            if !perm.is_empty() && perm.last() == Some(&out_dim) {
+                // the input dim order must not switch
+                if i > 0 && in_perm[i - 1].0 > p.0 {
+                    return None;
+                }
+                continue;
+            }
+            perm.push(out_dim);
+        }
+    }
+    let mut temp = perm.clone();
+    temp.sort_by_key(|d| d.0);
+    if temp.windows(2).any(|w| w[0] == w[1]) {
+        return None;
+    }
+    DimsOrder::from_permutation(&perm).ok()
+}
+
+/// reshape.cpp:189-222 `ConvertToAffineReshape` — a Reshape with a clear
+/// input↔output dim mapping AND an inferable output layout becomes an
+/// AffineReshape.
+struct ConvertToAffineReshape;
+
+impl RewritePattern for ConvertToAffineReshape {
+    fn name(&self) -> &'static str {
+        "ConvertToAffineReshape"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/IE/IR/ops/reshape.cpp:200-222"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(ie::RESHAPE())
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
+        if rw.ctx.op(op).name != ie::RESHAPE() {
+            return Ok(false);
+        }
+        let input = rw.ctx.op(op).operands[0];
+        let in_shape = rw.ctx.value(input).ty.shape.raw().to_vec();
+        let out_shape = rw.ctx.op(op).results[0];
+        let out_ty = rw.ctx.value(out_shape).ty.clone();
+        let out_shape = out_ty.shape.raw().to_vec();
+        // :206-209 — the reassociation map must exist
+        let Some(reassociation) = create_reassociation_map(&in_shape, &out_shape) else {
+            return Ok(false);
+        };
+        // :211-217 — a valid output layout must be inferable
+        let in_order = rw.ctx.value(input).ty.order;
+        if infer_affine_reshape_output_layout(&in_order.to_permutation(), &reassociation).is_none()
+        {
+            return Ok(false);
+        }
+        // :219-221 — the AffineReshape (dim_mapping as the StrArray of
+        // comma-joined groups — the substrate's array-of-arrays encoding,
+        // recorded judgment)
+        let new = rw.create_before(
+            op,
+            OpName::new("IE", "AffineReshape"),
+            vec![input],
+            vec![out_ty],
+        );
+        // replaceOpWithNewOp carries the original op's loc
+        rw.ctx.op_mut(new).loc = rw.ctx.op(op).loc.clone();
+        rw.ctx.set_attr(
+            new,
+            "dim_mapping",
+            Attribute::StrArray(
+                reassociation
+                    .iter()
+                    .map(|g| {
+                        g.iter()
+                            .map(|v| v.to_string())
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    })
+                    .collect(),
+            ),
+        );
+        rw.ctx
+            .set_attr(new, "shape_value", Attribute::IntArray(out_shape));
+        let res = rw.ctx.op(new).results[0];
+        rw.replace_op(op, &[res]);
+        Ok(true)
+    }
+}
+
+fn single_use(ctx: &crate::vpux::ir::IrContext, v: crate::vpux::ir::ValueId) -> bool {
+    ctx.value(v).uses.len() == 1
+}
+
+// ---------------------------------------------------------------------------
 // The pass
 // ---------------------------------------------------------------------------
 
@@ -215,9 +681,16 @@ impl Pass for CanonicalizerPass {
     }
     fn run(&mut self, module: &mut IrContext, _ctx: &PassContext) -> Result<(), PassError> {
         for body in func_bodies(module) {
-            // the registered hooks (the pattern set)
+            // the registered hooks (the pattern set) —
+            // TransposeOp::getCanonicalizationPatterns order
+            // (transpose.cpp:393-398) then ReshapeOp's (reshape.cpp:230-233)
             let mut set = PatternSet::new();
             set.add(Box::new(ConvertConstToAttr));
+            set.add(Box::new(FuseTransposes));
+            set.add(Box::new(ConvertTrivialTransposeToReshape));
+            set.add(Box::new(CollapseMutualTransposes));
+            set.add(Box::new(FuseReshapes));
+            set.add(Box::new(ConvertToAffineReshape));
             // fold + patterns to fixpoint (the greedy driver's outer
             // loop), with the trivially-dead erasure after each round
             for _ in 0..16 {
@@ -385,5 +858,265 @@ mod tests {
             .map(|&o| ctx.op(o).name.to_string())
             .collect();
         assert_eq!(names, vec!["func.return"]);
+    }
+
+    /// transpose.cpp:155-203 — Transpose(Transpose(x)) fuses into one
+    /// Transpose with the composed order at the ".fused" loc.
+    #[test]
+    fn fuse_transposes_fires() {
+        let mut ctx = IrContext::default();
+        let body = build_func(&mut ctx);
+        let arg = ctx.add_block_arg(body, f16(vec![2, 3, 4]));
+        {
+            let mut b = OpBuilder::new(&mut ctx);
+            let t1 = b.create(
+                OpName::new("IE", "Transpose"),
+                vec![arg],
+                vec![f16(vec![2, 4, 3])],
+                body,
+            );
+            b.ctx()
+                .set_attr(t1, "order", Attribute::IntArray(vec![0, 2, 1]));
+            b.ctx().op_mut(t1).loc = Some("t1".into());
+            let t1v = b.ctx().op(t1).results[0];
+            let t2 = b.create(
+                OpName::new("IE", "Transpose"),
+                vec![t1v],
+                vec![f16(vec![4, 2, 3])],
+                body,
+            );
+            b.ctx()
+                .set_attr(t2, "order", Attribute::IntArray(vec![1, 2, 0]));
+            b.ctx().op_mut(t2).loc = Some("t2".into());
+            let t2v = b.ctx().op(t2).results[0];
+            b.create(OpName::new("func", "return"), vec![t2v], vec![], body);
+        }
+        CanonicalizerPass
+            .run(&mut ctx, &PassContext::default())
+            .unwrap();
+        let ops = ctx.walk_block(body);
+        let names: Vec<String> = ops.iter().map(|&o| ctx.op(o).name.to_string()).collect();
+        assert_eq!(names, vec!["IE.Transpose", "func.return"]);
+        let t = ops[0];
+        // composed: out[i] = prev[order[i]] = [0,2,1][1,2,0] = [2,1,0]
+        assert_eq!(
+            ctx.get_attr(t, "order").and_then(|a| a.as_int_array()),
+            Some(&[2i64, 1, 0][..])
+        );
+        assert_eq!(ctx.op(t).loc.as_deref(), Some("t2.fused"));
+        assert_eq!(ctx.op(t).operands, vec![arg]);
+    }
+
+    /// transpose.cpp:290-330 — a Transpose whose permutation is trivial on
+    /// the memory shape ([1,5,1,7] with the unit-dim swap) becomes a
+    /// Reshape at the ".as_reshape" loc.
+    #[test]
+    fn convert_trivial_transpose_to_reshape_fires() {
+        let mut ctx = IrContext::default();
+        let body = build_func(&mut ctx);
+        let arg = ctx.add_block_arg(body, f16(vec![1, 5, 1, 7]));
+        {
+            let mut b = OpBuilder::new(&mut ctx);
+            let tr = b.create(
+                OpName::new("IE", "Transpose"),
+                vec![arg],
+                vec![f16(vec![1, 1, 5, 7])],
+                body,
+            );
+            b.ctx()
+                .set_attr(tr, "order", Attribute::IntArray(vec![0, 2, 1, 3]));
+            b.ctx().op_mut(tr).loc = Some("tr".into());
+            let tv = b.ctx().op(tr).results[0];
+            b.create(OpName::new("func", "return"), vec![tv], vec![], body);
+        }
+        CanonicalizerPass
+            .run(&mut ctx, &PassContext::default())
+            .unwrap();
+        let ops = ctx.walk_block(body);
+        let names: Vec<String> = ops.iter().map(|&o| ctx.op(o).name.to_string()).collect();
+        // the trivial Transpose becomes a Reshape (".as_reshape") which
+        // the SAME canonicalizer run then converts to an AffineReshape
+        // (ConvertToAffineReshape chains — reference-faithful)
+        assert_eq!(names, vec!["IE.AffineReshape", "func.return"]);
+        assert_eq!(ctx.op(ops[0]).loc.as_deref(), Some("tr.as_reshape"));
+        assert_eq!(
+            ctx.get_attr(ops[0], "shape_value")
+                .and_then(|a| a.as_int_array()),
+            Some(&[1i64, 1, 5, 7][..])
+        );
+    }
+
+    /// transpose.cpp:331-386 — Transpose → trivial Reshape → inverse
+    /// Transpose collapses to a single Reshape.
+    #[test]
+    fn collapse_mutual_transposes_fires() {
+        let mut ctx = IrContext::default();
+        let body = build_func(&mut ctx);
+        let arg = ctx.add_block_arg(body, f16(vec![1, 1, 28, 70]));
+        {
+            let mut b = OpBuilder::new(&mut ctx);
+            let t1 = b.create(
+                OpName::new("IE", "Transpose"),
+                vec![arg],
+                vec![f16(vec![1, 1, 70, 28])],
+                body,
+            );
+            b.ctx()
+                .set_attr(t1, "order", Attribute::IntArray(vec![0, 1, 3, 2]));
+            let t1v = b.ctx().op(t1).results[0];
+            let re = b.create(
+                OpName::new("IE", "Reshape"),
+                vec![t1v],
+                vec![f16(vec![1, 70, 28])],
+                body,
+            );
+            b.ctx()
+                .set_attr(re, "shape", Attribute::IntArray(vec![1, 70, 28]));
+            let rev = b.ctx().op(re).results[0];
+            let t2 = b.create(
+                OpName::new("IE", "Transpose"),
+                vec![rev],
+                vec![f16(vec![1, 28, 70])],
+                body,
+            );
+            b.ctx()
+                .set_attr(t2, "order", Attribute::IntArray(vec![0, 2, 1]));
+            b.ctx().op_mut(t2).loc = Some("t2".into());
+            let t2v = b.ctx().op(t2).results[0];
+            b.create(OpName::new("func", "return"), vec![t2v], vec![], body);
+        }
+        CanonicalizerPass
+            .run(&mut ctx, &PassContext::default())
+            .unwrap();
+        let ops = ctx.walk_block(body);
+        let names: Vec<String> = ops.iter().map(|&o| ctx.op(o).name.to_string()).collect();
+        // the whole chain collapses to one Reshape of the original input
+        // (".as_reshape"), which then chains into an AffineReshape
+        assert_eq!(names, vec!["IE.AffineReshape", "func.return"]);
+        assert_eq!(ctx.op(ops[0]).loc.as_deref(), Some("t2.as_reshape"));
+        assert_eq!(ctx.op(ops[0]).operands, vec![arg]);
+        assert_eq!(
+            ctx.value(ctx.op(ops[0]).results[0]).ty.shape.raw(),
+            &[1, 28, 70]
+        );
+    }
+
+    /// reshape.cpp:155-170 — Reshape(Reshape(x)) fuses at
+    /// ".fused_with_other".
+    #[test]
+    fn fuse_reshapes_fires() {
+        let mut ctx = IrContext::default();
+        let body = build_func(&mut ctx);
+        let arg = ctx.add_block_arg(body, f16(vec![2, 3, 4]));
+        {
+            let mut b = OpBuilder::new(&mut ctx);
+            let r1 = b.create(
+                OpName::new("IE", "Reshape"),
+                vec![arg],
+                vec![f16(vec![6, 4])],
+                body,
+            );
+            b.ctx()
+                .set_attr(r1, "shape", Attribute::IntArray(vec![6, 4]));
+            let r1v = b.ctx().op(r1).results[0];
+            let r2 = b.create(
+                OpName::new("IE", "Reshape"),
+                vec![r1v],
+                vec![f16(vec![24])],
+                body,
+            );
+            b.ctx().set_attr(r2, "shape", Attribute::IntArray(vec![24]));
+            b.ctx().op_mut(r2).loc = Some("r2".into());
+            let r2v = b.ctx().op(r2).results[0];
+            b.create(OpName::new("func", "return"), vec![r2v], vec![], body);
+        }
+        CanonicalizerPass
+            .run(&mut ctx, &PassContext::default())
+            .unwrap();
+        let ops = ctx.walk_block(body);
+        let names: Vec<String> = ops.iter().map(|&o| ctx.op(o).name.to_string()).collect();
+        // the fused Reshape (".fused_with_other") chains into an
+        // AffineReshape in the same run ([2,3,4] -> [24] has a clear
+        // merge mapping)
+        assert_eq!(names, vec!["IE.AffineReshape", "func.return"]);
+        assert_eq!(ctx.op(ops[0]).loc.as_deref(), Some("r2.fused_with_other"));
+        assert_eq!(ctx.op(ops[0]).operands, vec![arg]);
+        assert_eq!(
+            ctx.get_attr(ops[0], "shape_value")
+                .and_then(|a| a.as_int_array()),
+            Some(&[24i64][..])
+        );
+    }
+
+    /// reshape.cpp:200-222 — a Reshape with a clear dim mapping becomes
+    /// an AffineReshape ([2,3,4] -> [2,12]: [[0],[1,2]]).
+    #[test]
+    fn convert_to_affine_reshape_fires() {
+        let mut ctx = IrContext::default();
+        let body = build_func(&mut ctx);
+        let arg = ctx.add_block_arg(body, f16(vec![2, 3, 4]));
+        {
+            let mut b = OpBuilder::new(&mut ctx);
+            let r = b.create(
+                OpName::new("IE", "Reshape"),
+                vec![arg],
+                vec![f16(vec![2, 12])],
+                body,
+            );
+            b.ctx()
+                .set_attr(r, "shape", Attribute::IntArray(vec![2, 12]));
+            let rv = b.ctx().op(r).results[0];
+            b.create(OpName::new("func", "return"), vec![rv], vec![], body);
+        }
+        CanonicalizerPass
+            .run(&mut ctx, &PassContext::default())
+            .unwrap();
+        let ops = ctx.walk_block(body);
+        let names: Vec<String> = ops.iter().map(|&o| ctx.op(o).name.to_string()).collect();
+        assert_eq!(names, vec!["IE.AffineReshape", "func.return"]);
+        // [2,3,4] -> [2,12]: the merge form — in1 and in2 both map to
+        // out1 (12 = 3 * 4)
+        assert_eq!(
+            ctx.get_attr(ops[0], "dim_mapping"),
+            Some(&Attribute::StrArray(vec![
+                "0".into(),
+                "1".into(),
+                "1".into()
+            ]))
+        );
+        assert_eq!(
+            ctx.get_attr(ops[0], "shape_value")
+                .and_then(|a| a.as_int_array()),
+            Some(&[2i64, 12][..])
+        );
+        assert_eq!(ctx.op(ops[0]).operands, vec![arg]);
+    }
+
+    /// The reassociation substrate (reshape_utils.cpp:79-183) — the
+    /// worked forms. NOTE the mapping is the MERGE form the algorithm
+    /// produces: several input dims may share one output dim group (the
+    /// reference's own comment: "the reassociationVec is [[0], [1], [2],
+    /// [2]]", reshape_utils.cpp:168-170).
+    #[test]
+    fn reassociation_map_worked_examples() {
+        // n x c x h x w -> n x c x (h * w): in2,in3 merge into out2
+        assert_eq!(
+            create_reassociation_map(&[1, 8, 4, 4], &[1, 8, 16]).unwrap(),
+            vec![vec![0], vec![1], vec![2], vec![2]]
+        );
+        // c x h x w -> (c / k) x k x h x w: in0 splits into out0,out1
+        assert_eq!(
+            create_reassociation_map(&[8, 4, 4], &[2, 4, 4, 4]).unwrap(),
+            vec![vec![0, 1], vec![2], vec![3]]
+        );
+        // c x h x w -> n x (c * w) x h is NOT affine (c, w not adjacent:
+        // 2 % 8 != 0 fails the divide)
+        assert!(create_reassociation_map(&[2, 3, 4], &[1, 8, 3]).is_none());
+        // c x h x w -> c x (h x w) x 1 x 1 (the trailing-ones exception
+        // appends the unit output dims to the LAST input group)
+        assert_eq!(
+            create_reassociation_map(&[2, 3, 4], &[2, 12, 1, 1]).unwrap(),
+            vec![vec![0], vec![1], vec![1, 2, 3]]
+        );
     }
 }

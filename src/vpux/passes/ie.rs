@@ -790,13 +790,17 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
             "IE.shrink-matmul-groups",
             "dialect/IE/transforms/passes/shrink_matmul_groups.cpp",
         ),
-        (
-            "IE.batch-op-processing-pipeline-rewriter-executor",
-            "dialect/IE/transforms/passes/batch_op_processing_pipeline_executor.cpp",
-        ),
     ] {
         v.push(gap(id, cite));
     }
+    // batch-op-processing (InitialTransformations:187) — the rewriter
+    // executor carrying MatMulInputsTo2d (+ the SDPA/batch-concat sets'
+    // matcher gates). FIRES on zdec2's qk/pv matmuls.
+    v.push(pass(
+        crate::vpux::passes::batch_op_processing::BatchOpProcessingPipelineExecutorPass {
+            enable_grouped_matmul: options.enable_grouped_matmul,
+        },
+    ));
     // :226-231 — AdjustPrecision + ConvertAssignReadValue
     // (convert-precision-to-fp FIRES on mnist-12: f32→f16)
     v.push(pass(ConvertPrecisionToFPPass::default()));
@@ -1064,10 +1068,9 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
         "IE.propagate-affine-reshape",
         "dialect/IE/transforms/passes/propagate_affine_reshape.cpp (1967 l) — PROVEN corpus no-op: no IE.AffineReshape exists at this point (the importer emits IE.Reshape; the AffineReshape producers are untranslated gaps) — the gate asserts it",
     ));
-    v.push(gap(
-        "IE.propagate-transpose",
-        "dialect/IE/transforms/passes/propagate_transpose.cpp (993 l) — the transpose cancellation/propagation chain",
-    ));
+    v.push(pass(
+        crate::vpux::passes::propagate_transpose::PropagateTransposePass,
+    )); // :216 — the cancellation/propagation chain (corpus no-op, gate-proven)
     v.push(gap(
         "IE.uniquify-branches",
         "dialect/IE/transforms/passes/uniquify_branches.cpp (patterns root at IE.ReorderOp/IE.ConvertOp; no Reorder exists before transpose-to-permute-cast and no Convert chains on the corpus)",
@@ -1082,12 +1085,11 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
     v.push(pass(CanonicalizerPass)); // :224;
                                      // enableOptimizeReorders = true (passes.hpp:69-71 default) — the
                                      // optimize-reorders family
+    v.push(pass(
+        crate::vpux::passes::optimize_reorders::OptimizeReordersPass,
+    ));
     for (id, cite) in [
         ("IE.fuse-reshape-mvn", "dialect/IE/transforms/passes/fuse_reshape_mvn.cpp (no MVN)"),
-        (
-            "IE.optimize-reorders",
-            "dialect/IE/transforms/passes/optimize_reorders.cpp (1000+ l — the reorder fusion/cancellation chain)",
-        ),
         (
             "IE.optimize-reorders-across-function-calls",
             "dialect/IE/transforms/passes/optimize_reorders_across_function_calls.cpp (no function calls)",

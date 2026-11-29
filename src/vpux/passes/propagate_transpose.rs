@@ -1,0 +1,1078 @@
+//! IE.propagate-transpose — propagate_transpose.cpp (993 l), 1:1. The
+//! pass builds ten patterns and runs them through
+//! `mlir::applyPatternsGreedily` (:984, the default greedy config).
+//!
+//! Four patterns are fully translated (the ones whose root ops exist on
+//! the corpus): MoveThroughSoftmax, MoveTransposeThroughMultiply,
+//! MoveThroughOneInputEltwise, MoveThroughAttentionDMA. The other six
+//! are loud matcher gates — see [`PROPAGATE_TRANSPOSE_GAPS`]: their root
+//! ops (Slice, AvgPool, Concat, RMS, ScatterUpdate) do not exist in the
+//! corpus and MoveTransposeAffineReshapeThroughAdd needs an
+//! AffineReshape input (gate-asserted absent at this pinned position),
+//! so they are PROVEN no-ops by their first match gates.
+
+use crate::vpux::dialect::ie;
+use crate::vpux::dialect::layout_info::nce;
+use crate::vpux::ir::rewriter::{PatternRewriter, PatternSet, RewritePattern};
+use crate::vpux::ir::types::{Dim, DimsOrder};
+use crate::vpux::ir::{Attribute, IrContext, OpId, OpName, ValueId};
+use crate::vpux::passes::drivers;
+use crate::vpux::passes::ie::func_bodies;
+use crate::vpux::passes::{Pass, PassContext, PassError};
+
+/// The patterns of the pass that are gate-only here (loud errors when
+/// their first match gate passes — never silent no-ops):
+pub const PROPAGATE_TRANSPOSE_GAPS: &[&str] = &[
+    // :114-213 — the full Slice-swap machinery (updateSliceAttributes,
+    // the per-user re-slicing). No IE.Slice exists in the corpus.
+    "MoveThroughSlice::matchAndRewrite (propagate_transpose.cpp:114-213)",
+    // :221-270 MoveThroughEltwiseGeneric<IE::AvgPoolOp> + verifyAvgPool
+    // (:950-970) — no IE.AvgPool exists in the corpus.
+    "MoveThroughEltwiseGeneric<AvgPool> (propagate_transpose.cpp:221-270, 975)",
+    // propagate_transpose_affine_reshape_common.cpp:499-680 — needs an
+    // IE.AffineReshape input; no AffineReshape exists at this pinned
+    // position (the wave-4 gate asserts the precondition).
+    "MoveTransposeAffineReshapeThroughAdd (propagate_transpose_affine_reshape_common.cpp:499-680)",
+    // :475-661 — needs an IE.Concat root; none exists in the corpus.
+    "MoveConcatThroughTranspose (propagate_transpose.cpp:475-661)",
+    // :667-713 — no IE.RMS exists in the corpus.
+    "MoveTransposeThroughRMS (propagate_transpose.cpp:667-713)",
+    // :719-867 — no IE.ScatterUpdate exists in the corpus.
+    "MoveThroughScatterUpdate (propagate_transpose.cpp:719-867)",
+];
+
+// ---------------------------------------------------------------------------
+// Shared helpers
+// ---------------------------------------------------------------------------
+
+/// utils/shape.cpp `getPositiveAxisInd`.
+fn get_positive_axis_ind(axis: i64, rank: usize) -> i64 {
+    if axis < 0 {
+        axis + rank as i64
+    } else {
+        axis
+    }
+}
+
+/// The transpose's order as a DimsOrder (the reference reads
+/// `getOrderValue().value()` — the ATTR form only; this resolves the
+/// operand form too, a recorded superset).
+fn transpose_order_dims(ctx: &IrContext, op: OpId) -> Result<DimsOrder, String> {
+    let order = ie::transpose_get_order(ctx, op)?;
+    let perm: Vec<Dim> = order.into_iter().map(Dim).collect();
+    DimsOrder::from_permutation(&perm)
+}
+
+fn has_one_use(ctx: &IrContext, v: ValueId) -> bool {
+    ctx.value(v).uses.len() == 1
+}
+
+fn single_user(ctx: &IrContext, v: ValueId) -> Option<OpId> {
+    if has_one_use(ctx, v) {
+        Some(ctx.value(v).uses[0].op)
+    } else {
+        None
+    }
+}
+
+/// The defining Transpose of `v` when it is a single-use IE.Transpose
+/// (the shared first gate of every Move* pattern, e.g. :61-64).
+fn single_use_transpose_input(ctx: &IrContext, v: ValueId) -> Option<OpId> {
+    let def = ctx.defining_op(v)?;
+    if ctx.op(def).name == ie::TRANSPOSE() && has_one_use(ctx, v) {
+        Some(def)
+    } else {
+        None
+    }
+}
+
+/// builder.createOrFold<IE::TransposeOp> — IE::TransposeOp::fold
+/// (transpose.cpp:376-386): identity (same types + identity order) folds
+/// to the input; const inputs fold into transposed const.Declares.
+fn create_or_fold_transpose(
+    rw: &mut PatternRewriter,
+    anchor: OpId,
+    loc: &str,
+    input: ValueId,
+    perm: Vec<i64>,
+) -> ValueId {
+    let out = ie::create_transpose(rw, anchor, input, perm.clone());
+    let out_def = rw.ctx.defining_op(out).unwrap();
+    // :377-385 — identity fold
+    if rw.ctx.value(input).ty == rw.ctx.value(out).ty
+        && perm.iter().enumerate().all(|(i, &p)| p == i as i64)
+    {
+        rw.ctx.erase_op(out_def);
+        return input;
+    }
+    // :386-390 — const fold (the content window rides along)
+    if let Some(decl) = rw.ctx.defining_op(input) {
+        if rw.ctx.op(decl).name == OpName::new("const", "Declare") {
+            let content = rw.ctx.op(decl).attrs.get("content").cloned();
+            let content_bytes = rw.ctx.op(decl).attrs.get("content_bytes").cloned();
+            let out_ty = rw.ctx.value(out).ty.clone();
+            let new = rw.create_before(
+                out_def,
+                OpName::new("const", "Declare"),
+                vec![],
+                vec![out_ty],
+            );
+            rw.ctx.op_mut(new).loc = Some(loc.to_string());
+            if let Some(c) = content {
+                rw.ctx.set_attr(new, "content", c);
+            }
+            if let Some(cb) = content_bytes {
+                rw.ctx.set_attr(new, "content_bytes", cb);
+            }
+            let folded = rw.ctx.op(new).results[0];
+            rw.ctx.erase_op(out_def);
+            return folded;
+        }
+    }
+    rw.ctx.op_mut(out_def).loc = Some(loc.to_string());
+    out
+}
+
+// ---------------------------------------------------------------------------
+// MoveThroughSoftmax (:45-82)
+// ---------------------------------------------------------------------------
+
+struct MoveThroughSoftmax;
+
+impl RewritePattern for MoveThroughSoftmax {
+    fn name(&self) -> &'static str {
+        "MoveThroughSoftmax"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/IE/transforms/passes/propagate_transpose.cpp:58-82"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(ie::SOFTMAX())
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
+        if rw.ctx.op(op).name != ie::SOFTMAX() {
+            return Ok(false);
+        }
+        let input = rw.ctx.op(op).operands[0];
+        let Some(transpose_op) = single_use_transpose_input(rw.ctx, input) else {
+            return Ok(false);
+        };
+        // :66-67
+        let rank = rw.ctx.value(input).ty.shape.raw().len();
+        let mut axis = ie::softmax_axis(rw.ctx, op);
+        axis = get_positive_axis_ind(axis, rank);
+        // :69-70 — newSoftmaxAxisInd = transposePerm.dimAt(axis).ind()
+        let transpose_perm = transpose_order_dims(rw.ctx, transpose_op)?;
+        let new_axis = transpose_perm.dim_at(axis as usize)?.ind();
+        // :72-78 — the new SoftMax on the pre-transpose input (same type)
+        // + the Transpose restored on top
+        let transpose_input = rw.ctx.op(transpose_op).operands[0];
+        let in_ty = rw.ctx.value(transpose_input).ty.clone();
+        let new_softmax = rw.create_before(op, ie::SOFTMAX(), vec![transpose_input], vec![in_ty]);
+        rw.ctx.op_mut(new_softmax).loc = Some(ie::take_op_loc(rw.ctx, op, "as_softmax"));
+        for (k, v) in rw.ctx.op(op).attrs.clone() {
+            rw.ctx.set_attr(new_softmax, &k, v);
+        }
+        rw.ctx.set_attr(
+            new_softmax,
+            "axis",
+            Attribute::Int {
+                value: new_axis,
+                width: 64,
+            },
+        );
+        let new_softmax_out = rw.ctx.op(new_softmax).results[0];
+        let order = ie::transpose_get_order(rw.ctx, transpose_op)?;
+        let new_transpose = ie::create_transpose(rw, op, new_softmax_out, order);
+        let nt = rw.ctx.defining_op(new_transpose).unwrap();
+        rw.ctx.op_mut(nt).loc = Some(ie::take_op_loc(rw.ctx, op, "transpose_softmax_out"));
+        // :79 — replaceAllUsesWith (the orig SoftMax is left trivially
+        // dead — the reference does not erase it here)
+        rw.replace_op(op, &[new_transpose]);
+        Ok(true)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MoveTransposeThroughMultiply (:272-415)
+// ---------------------------------------------------------------------------
+
+struct MoveTransposeThroughMultiply;
+
+impl MoveTransposeThroughMultiply {
+    /// :288-363 `processMultiplyOpWithBroadCastNonTransposeInput` —
+    /// single Transpose input + broadcastable (vector/scalar) other
+    /// input: move the Transpose to the output, inverse-transposing the
+    /// vector input.
+    #[allow(clippy::too_many_arguments)]
+    fn process_broadcast(
+        &self,
+        op: OpId,
+        rw: &mut PatternRewriter,
+        transpose_op: OpId,
+        another_input: ValueId,
+    ) -> Result<bool, String> {
+        // :327-332 — the Transpose output shape must equal the Multiply
+        // output shape
+        let transpose_out = rw.ctx.op(transpose_op).results[0];
+        let orig_out = rw.ctx.op(op).results[0];
+        if rw.ctx.value(transpose_out).ty.shape.raw() != rw.ctx.value(orig_out).ty.shape.raw() {
+            return Ok(false);
+        }
+        // :334-342 — the other input must be a scalar or a vector
+        let another_shape = rw.ctx.value(another_input).ty.shape.raw().to_vec();
+        let is_scalar = another_shape.iter().all(|&d| d == 1);
+        let is_vector = another_shape.iter().filter(|&&d| d != 1).count() == 1;
+        if !is_vector && !is_scalar {
+            return Ok(false);
+        }
+        let order = ie::transpose_get_order(rw.ctx, transpose_op)?;
+        // :348-353 — a vector input gets the inverse transpose
+        let another_input = if is_vector {
+            let inverse: Vec<i64> = {
+                let mut inv = vec![0i64; order.len()];
+                for (i, &p) in order.iter().enumerate() {
+                    inv[p as usize] = i as i64;
+                }
+                inv
+            };
+            create_or_fold_transpose(
+                rw,
+                op,
+                &ie::take_op_loc(rw.ctx, op, "inv_transpose_in"),
+                another_input,
+                inverse,
+            )
+        } else {
+            another_input
+        };
+        // :354-362 — the new Multiply + the forwarded Transpose
+        let transpose_input = rw.ctx.op(transpose_op).operands[0];
+        let mul = rw.create_before(
+            op,
+            ie::MULTIPLY(),
+            vec![transpose_input, another_input],
+            vec![rw.ctx.value(transpose_input).ty.clone()],
+        );
+        rw.ctx.op_mut(mul).loc = Some(ie::take_op_loc(rw.ctx, op, "as_multiply"));
+        for (k, v) in rw.ctx.op(op).attrs.clone() {
+            rw.ctx.set_attr(mul, &k, v);
+        }
+        let mul_out = rw.ctx.op(mul).results[0];
+        let new_transpose = ie::create_transpose(rw, op, mul_out, order);
+        let nt = rw.ctx.defining_op(new_transpose).unwrap();
+        let base = rw.ctx.op(nt).loc.clone().unwrap_or_default();
+        rw.ctx.op_mut(nt).loc = Some(ie::append_loc_str(&base, "transpose_mul1_out"));
+        rw.replace_op(op, &[new_transpose]);
+        Ok(true)
+    }
+}
+
+impl RewritePattern for MoveTransposeThroughMultiply {
+    fn name(&self) -> &'static str {
+        "MoveTransposeThroughMultiply"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/IE/transforms/passes/propagate_transpose.cpp:365-415"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(ie::MULTIPLY())
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
+        if rw.ctx.op(op).name != ie::MULTIPLY() || rw.ctx.op(op).operands.len() != 2 {
+            return Ok(false);
+        }
+        let (input1, input2) = (rw.ctx.op(op).operands[0], rw.ctx.op(op).operands[1]);
+        let t1 = single_use_transpose_input(rw.ctx, input1);
+        let t2 = single_use_transpose_input(rw.ctx, input2);
+        let single_transpose = t1.is_some() != t2.is_some();
+        // :375-381 — the broadcast path gate: single Transpose AND the
+        // output channel count >= the NCE alignment
+        let orig_out = rw.ctx.op(op).results[0];
+        let out_shape = rw.ctx.value(orig_out).ty.shape.raw().to_vec();
+        let out_elem = rw.ctx.value(orig_out).ty.elem_type;
+        let channel_bigger_than_alignment = out_shape
+            .first()
+            .map_or(false, |&c| c >= nce::get_alignment(&out_elem));
+        if single_transpose && channel_bigger_than_alignment {
+            let transpose_op = t1.or(t2).unwrap();
+            let another = if t1.is_some() { input2 } else { input1 };
+            return self.process_broadcast(op, rw, transpose_op, another);
+        }
+        // :383-386 — the same-shape path needs both inputs to be
+        // single-use Transposes
+        if rw.ctx.value(input1).ty.shape.raw() != rw.ctx.value(input2).ty.shape.raw() {
+            return Ok(false);
+        }
+        let (Some(t1), Some(t2)) = (t1, t2) else {
+            return Ok(false);
+        };
+        // :395-398 — same order value
+        let order1 = ie::transpose_get_order(rw.ctx, t1)?;
+        let order2 = ie::transpose_get_order(rw.ctx, t2)?;
+        if order1 != order2 {
+            return Ok(false);
+        }
+        // :400-414 — new Multiply on the pre-transpose inputs, the
+        // Transpose forwarded, both old Transposes erased
+        let (in1, in2) = (rw.ctx.op(t1).operands[0], rw.ctx.op(t2).operands[0]);
+        let out_ty = rw.ctx.value(in1).ty.clone();
+        let mul = rw.create_before(op, ie::MULTIPLY(), vec![in1, in2], vec![out_ty]);
+        rw.ctx.op_mut(mul).loc = Some(ie::take_op_loc(rw.ctx, op, "as_multiply"));
+        for (k, v) in rw.ctx.op(op).attrs.clone() {
+            rw.ctx.set_attr(mul, &k, v);
+        }
+        let mul_out = rw.ctx.op(mul).results[0];
+        let new_transpose = ie::create_transpose(rw, op, mul_out, order1);
+        let nt = rw.ctx.defining_op(new_transpose).unwrap();
+        let base = rw.ctx.op(nt).loc.clone().unwrap_or_default();
+        rw.ctx.op_mut(nt).loc = Some(ie::append_loc_str(&base, "transpose_mul2_out"));
+        rw.replace_op(op, &[new_transpose]);
+        rw.ctx.erase_op(t1);
+        rw.ctx.erase_op(t2);
+        Ok(true)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MoveThroughOneInputEltwise (:421-469) — OpTraitRewritePattern on
+// IE::EltwiseOp: single-input single-output eltwise ops whose operand is
+// a single-use Transpose.
+// ---------------------------------------------------------------------------
+
+/// The IE ops carrying the IE_EltwiseOp trait (the ops_interfaces.td:347
+/// NativeOpTrait census over the IE ops .td files).
+const ELTWISE_TRAIT_OPS: &[&str] = &[
+    "Abs",
+    "Acos",
+    "Acosh",
+    "Add",
+    "And",
+    "Asin",
+    "Asinh",
+    "Atan",
+    "Atanh",
+    "BitwiseAnd",
+    "BitwiseLeftShift",
+    "BitwiseNot",
+    "BitwiseOr",
+    "BitwiseRightShift",
+    "BitwiseXor",
+    "Ceiling",
+    "Clamp",
+    "Convert",
+    "Cos",
+    "Cosh",
+    "Dequantize",
+    "Divide",
+    "DynamicDequantize",
+    "DynamicFakeQuantize",
+    "Elu",
+    "Equal",
+    "Erf",
+    "ErfInv",
+    "Exp",
+    "FakeConvert",
+    "FakeQuantize",
+    "Floor",
+    "FloorMod",
+    "Gelu",
+    "Greater",
+    "GreaterEqual",
+    "HSigmoid",
+    "HSwish",
+    "IsFinite",
+    "IsInf",
+    "LeakyRelu",
+    "Less",
+    "LessEqual",
+    "Log",
+    "LogicalNot",
+    "LogicalOr",
+    "LogicalXor",
+    "Maximum",
+    "Minimum",
+    "Mish",
+    "Mod",
+    "Multiply",
+    "Negative",
+    "NotEqual",
+    "Power",
+    "PRelu",
+    "Quantize",
+    "ReLU",
+    "Round",
+    "ScaleShift",
+    "Select",
+    "Selu",
+    "Sigmoid",
+    "Sign",
+    "Sin",
+    "Sinh",
+    "SoftPlus",
+    "SoftSign",
+    "Sqrt",
+    "SquaredDifference",
+    "Subtract",
+    "Swish",
+    "Tan",
+    "Tanh",
+];
+
+struct MoveThroughOneInputEltwise;
+
+impl RewritePattern for MoveThroughOneInputEltwise {
+    fn name(&self) -> &'static str {
+        "MoveThroughOneInputEltwise"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/IE/transforms/passes/propagate_transpose.cpp:435-469"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        None
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
+        let od = rw.ctx.op(op);
+        let name = od.name.clone();
+        if !ELTWISE_TRAIT_OPS.contains(&name.op.as_str()) {
+            return Ok(false);
+        }
+        // :439-441 — single input & output
+        if od.operands.len() != 1 || od.results.len() != 1 {
+            return Ok(false);
+        }
+        let input = od.operands[0];
+        let Some(transpose_op) = single_use_transpose_input(rw.ctx, input) else {
+            return Ok(false);
+        };
+        // :448-454 — no benefit propagating into a WIDER element type
+        // (getElemTypeSize(src) < getElemTypeSize(dst) fails the match)
+        let src_bits = rw.ctx.value(input).ty.elem_type.bit_width();
+        let dst_bits = rw.ctx.value(od.results[0]).ty.elem_type.bit_width();
+        if src_bits < dst_bits {
+            return Ok(false);
+        }
+        // :459-467 — clone the op on the pre-transpose input
+        // (inferReturnTypes SHAPE: the eltwise output shape follows the
+        // input; the element type is the op's own)
+        let transpose_input = rw.ctx.op(transpose_op).operands[0];
+        let mut new_ty = rw.ctx.value(transpose_input).ty.clone();
+        new_ty.elem_type = rw.ctx.value(od.results[0]).ty.elem_type;
+        let new_op = rw.create_before(op, name.clone(), vec![transpose_input], vec![new_ty]);
+        let base_loc = rw.ctx.op(op).loc.clone().unwrap_or_default();
+        rw.ctx.op_mut(new_op).loc = Some(base_loc);
+        for (k, v) in rw.ctx.op(op).attrs.clone() {
+            rw.ctx.set_attr(new_op, &k, v);
+        }
+        let new_out = rw.ctx.op(new_op).results[0];
+        let order = ie::transpose_get_order(rw.ctx, transpose_op)?;
+        let new_transpose = ie::create_transpose(rw, op, new_out, order);
+        let nt = rw.ctx.defining_op(new_transpose).unwrap();
+        let base = rw.ctx.op(nt).loc.clone().unwrap_or_default();
+        rw.ctx.op_mut(nt).loc = Some(ie::append_loc_str(&base, "transpose_one_input_out"));
+        rw.replace_op(op, &[new_transpose]);
+        Ok(true)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MoveThroughAttentionDMA (:876-930) — fold the WH-swap Transposes around
+// the V cache into the AttentionDMA's v_transposed form.
+// ---------------------------------------------------------------------------
+
+/// transpose_op_utils.cpp:43-61 `isWHSwappingTranspose`.
+fn is_wh_swapping_transpose(ctx: &IrContext, op: OpId) -> Result<bool, String> {
+    let order = transpose_order_dims(ctx, op)?;
+    let input = ctx.op(op).operands[0];
+    let input_order = ctx.value(input).ty.order;
+    let rank = input_order.num_dims();
+    let (dim_w, dim_h) = match rank {
+        4 => (input_order.dim_pos(Dim(3))?, input_order.dim_pos(Dim(2))?),
+        3 => (input_order.dim_pos(Dim(2))?, input_order.dim_pos(Dim(1))?),
+        _ => return Ok(false),
+    };
+    Ok(order.dim_at(dim_w)? == input_order.dim_at(dim_h)?
+        && order.dim_at(dim_h)? == input_order.dim_at(dim_w)?)
+}
+
+/// infer_output_shape.cpp:1080-1089 `isAttentionVTransposed`.
+fn is_attention_v_transposed(k_shape: &[i64], v_shape: &[i64]) -> bool {
+    let rank = k_shape.len();
+    let k_seq_len = k_shape[rank - 2];
+    let v_row_dim = v_shape[rank - 2];
+    k_seq_len != v_row_dim
+}
+
+struct MoveThroughAttentionDMA;
+
+impl RewritePattern for MoveThroughAttentionDMA {
+    fn name(&self) -> &'static str {
+        "MoveThroughAttentionDMA"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/IE/transforms/passes/propagate_transpose.cpp:889-930"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(OpName::new("IE", "AttentionDMA"))
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
+        if rw.ctx.op(op).name != OpName::new("IE", "AttentionDMA") {
+            return Ok(false);
+        }
+        // the substrate's AttentionDMA operand layout (the gqa converter's
+        // create): [0]=query [1]=key [2]=value [3]=past_key [4]=past_value
+        // ...; results [0]=output [1]=presentK [2]=presentV
+        let operands = rw.ctx.op(op).operands.clone();
+        if operands.len() < 5 {
+            return Ok(false);
+        }
+        let past_v = operands[4];
+        let past_k = operands[3];
+        let present_v = rw.ctx.op(op).results[2];
+        // :897-899 — pastV fed by a single-use WH-swapping Transpose
+        let Some(in_transpose) = single_use_transpose_input(rw.ctx, past_v) else {
+            return Ok(false);
+        };
+        if !is_wh_swapping_transpose(rw.ctx, in_transpose)? {
+            return Ok(false);
+        }
+        // :903-908 — the pre-transpose V is really the [Ev, S] form
+        // relative to pastK
+        let in_transpose_input = rw.ctx.op(in_transpose).operands[0];
+        let k_shape = rw.ctx.value(past_k).ty.shape.raw().to_vec();
+        let v_in_shape = rw.ctx.value(in_transpose_input).ty.shape.raw().to_vec();
+        if !is_attention_v_transposed(&k_shape, &v_in_shape) {
+            return Ok(false);
+        }
+        // :910-915 — presentV consumed by a single WH-swapping Transpose
+        let Some(out_transpose) = single_user(rw.ctx, present_v) else {
+            return Ok(false);
+        };
+        if rw.ctx.op(out_transpose).name != ie::TRANSPOSE()
+            || !is_wh_swapping_transpose(rw.ctx, out_transpose)?
+        {
+            return Ok(false);
+        }
+        // :918-926 — rewire the cache operand, retype presentV, mark
+        // v_transposed, drop both Transposes
+        let new_v_type = rw.ctx.value(in_transpose_input).ty.clone();
+        ie::set_operand(rw.ctx, op, 4, in_transpose_input);
+        rw.ctx.values[present_v.0 as usize].ty = new_v_type;
+        rw.ctx.set_attr(op, "v_transposed", Attribute::Unit);
+        let out_transpose_result = rw.ctx.op(out_transpose).results[0];
+        rw.ctx
+            .replace_all_uses_with(out_transpose_result, present_v);
+        rw.ctx.erase_op(out_transpose);
+        rw.ctx.erase_op(in_transpose);
+        Ok(true)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The loud gates of the six untranslated patterns
+// ---------------------------------------------------------------------------
+
+/// The shape of a gated pattern's first match gate.
+enum GateKind {
+    /// The op's operand 0 (or, for Concat, any input) is produced by a
+    /// Transpose — MoveThroughSlice/AvgPool/RMS/ScatterUpdate/
+    /// MoveConcatThroughTranspose.
+    TransposeProducer,
+    /// `getTransposeAndReshape` (propagate_transpose_affine_reshape_
+    /// common.cpp:145-161): the operand is an AffineReshape whose input
+    /// is a single-use Transpose — the shared first gate of every
+    /// check*Inputs form of MoveTransposeAffineReshapeThroughAdd.
+    AffineReshapeOfTranspose,
+}
+
+/// A loud first-gate for a pattern whose full rewrite is not translated:
+/// fires (as an error) only when the pattern's root op exists AND its
+/// first match gate passes.
+struct RootedGate {
+    root: OpName,
+    gate: GateKind,
+    debug_name: &'static str,
+    citation: &'static str,
+}
+
+impl RewritePattern for RootedGate {
+    fn name(&self) -> &'static str {
+        self.debug_name
+    }
+    fn reference(&self) -> &'static str {
+        self.citation
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(self.root.clone())
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
+        if rw.ctx.op(op).name != self.root {
+            return Ok(false);
+        }
+        let operands = rw.ctx.op(op).operands.clone();
+        let hit = match self.gate {
+            GateKind::TransposeProducer => operands.iter().any(|&v| {
+                rw.ctx
+                    .defining_op(v)
+                    .map_or(false, |d| rw.ctx.op(d).name == ie::TRANSPOSE())
+            }),
+            GateKind::AffineReshapeOfTranspose => operands.iter().any(|&v| {
+                // getTransposeAndReshape (:145-161)
+                let Some(reshape) = rw.ctx.defining_op(v) else {
+                    return false;
+                };
+                if rw.ctx.op(reshape).name != OpName::new("IE", "AffineReshape") {
+                    return false;
+                }
+                let reshape_in = rw.ctx.op(reshape).operands[0];
+                single_use_transpose_input(rw.ctx, reshape_in).is_some()
+            }),
+        };
+        if hit {
+            Err(format!(
+                "{} matched at '{:?}' — the full rewrite ({}) is not translated",
+                self.debug_name,
+                rw.ctx.op(op).loc,
+                self.citation
+            ))
+        } else {
+            Ok(false)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The pass
+// ---------------------------------------------------------------------------
+
+pub struct PropagateTransposePass;
+
+impl Pass for PropagateTransposePass {
+    fn name(&self) -> &'static str {
+        "IE.propagate-transpose"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/IE/transforms/passes/propagate_transpose.cpp:946-987 (safeRunOnFunc)"
+    }
+    fn run(&mut self, module: &mut IrContext, _ctx: &PassContext) -> Result<(), PassError> {
+        for body in func_bodies(module) {
+            let mut set = PatternSet::new();
+            set.add(Box::new(MoveThroughSoftmax));
+            set.add(Box::new(RootedGate {
+                root: OpName::new("IE", "Slice"),
+                gate: GateKind::TransposeProducer,
+                debug_name: "MoveThroughSlice (gate only)",
+                citation: "propagate_transpose.cpp:114-213",
+            }));
+            set.add(Box::new(RootedGate {
+                root: OpName::new("IE", "AvgPool"),
+                gate: GateKind::TransposeProducer,
+                debug_name: "MoveThroughEltwiseGeneric<AvgPool> (gate only)",
+                citation: "propagate_transpose.cpp:221-270, 975",
+            }));
+            set.add(Box::new(RootedGate {
+                root: OpName::new("IE", "Add"),
+                gate: GateKind::AffineReshapeOfTranspose,
+                debug_name: "MoveTransposeAffineReshapeThroughAdd (gate only)",
+                citation: "propagate_transpose_affine_reshape_common.cpp:145-276, 499-680",
+            }));
+            set.add(Box::new(MoveTransposeThroughMultiply));
+            set.add(Box::new(MoveThroughOneInputEltwise));
+            set.add(Box::new(RootedGate {
+                root: OpName::new("IE", "Concat"),
+                gate: GateKind::TransposeProducer,
+                debug_name: "MoveConcatThroughTranspose (gate only)",
+                citation: "propagate_transpose.cpp:475-661",
+            }));
+            set.add(Box::new(RootedGate {
+                root: OpName::new("IE", "RMS"),
+                gate: GateKind::TransposeProducer,
+                debug_name: "MoveTransposeThroughRMS (gate only)",
+                citation: "propagate_transpose.cpp:667-713",
+            }));
+            set.add(Box::new(RootedGate {
+                root: OpName::new("IE", "ScatterUpdate"),
+                gate: GateKind::TransposeProducer,
+                debug_name: "MoveThroughScatterUpdate (gate only)",
+                citation: "propagate_transpose.cpp:719-867",
+            }));
+            set.add(Box::new(MoveThroughAttentionDMA));
+            drivers::apply_patterns_greedily(module, body, set, 10).map_err(|e| PassError {
+                pass: "IE.propagate-transpose",
+                message: e,
+            })?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vpux::ir::types::{ElemType, MemoryKind, NdType, Shape};
+    use crate::vpux::ir::OpBuilder;
+
+    fn f16(shape: Vec<i64>) -> NdType {
+        let rank = shape.len();
+        NdType::new(
+            Shape(shape),
+            DimsOrder::from_num_dims(rank),
+            ElemType::F16,
+            MemoryKind::DDR,
+        )
+    }
+
+    fn build_func(ctx: &mut IrContext) -> crate::vpux::ir::BlockId {
+        let mb = ctx.module_block();
+        let mut b = OpBuilder::new(ctx);
+        let (_f, body) = b.create_with_body(OpName::new("func", "func"), vec![], vec![], mb);
+        body
+    }
+
+    fn run_pass(ctx: &mut IrContext) {
+        PropagateTransposePass
+            .run(ctx, &PassContext::default())
+            .unwrap();
+    }
+
+    fn op_names(ctx: &IrContext, body: crate::vpux::ir::BlockId) -> Vec<String> {
+        ctx.walk_block(body)
+            .into_iter()
+            .map(|o| ctx.op(o).name.to_string())
+            .collect()
+    }
+
+    /// MoveThroughSoftmax (:58-82): softmax(transpose(x)) becomes
+    /// transpose(softmax'(x)) with the axis remapped through the
+    /// permutation.
+    #[test]
+    fn move_through_softmax_fires() {
+        let mut ctx = IrContext::default();
+        let body = build_func(&mut ctx);
+        {
+            let mut b = OpBuilder::new(&mut ctx);
+            let x = b.create(
+                OpName::new("IE", "Add"),
+                vec![],
+                vec![f16(vec![1, 64, 8, 8])],
+                body,
+            );
+            let xv = b.ctx().op(x).results[0];
+            // order [0,3,1,2]: out[i] = in[perm[i]] -> [1,8,64,8] —
+            // softmax axis 3 maps back through the permutation to input
+            // axis perm[3] = 2
+            let tr = b.create(
+                OpName::new("IE", "Transpose"),
+                vec![xv],
+                vec![f16(vec![1, 8, 64, 8])],
+                body,
+            );
+            b.ctx()
+                .set_attr(tr, "order", Attribute::IntArray(vec![0, 3, 1, 2]));
+            b.ctx().op_mut(tr).loc = Some("tr".into());
+            let tv = b.ctx().op(tr).results[0];
+            let sm = b.create(
+                OpName::new("IE", "SoftMax"),
+                vec![tv],
+                vec![f16(vec![1, 8, 64, 8])],
+                body,
+            );
+            b.ctx().set_attr(
+                sm,
+                "axis",
+                Attribute::Int {
+                    value: 3,
+                    width: 64,
+                },
+            );
+            b.ctx().op_mut(sm).loc = Some("sm".into());
+            let sv = b.ctx().op(sm).results[0];
+            b.create(OpName::new("func", "return"), vec![sv], vec![], body);
+        }
+        run_pass(&mut ctx);
+        let names = op_names(&ctx, body);
+        // NOTE the reference only does replaceAllUsesWith (:79), leaving
+        // the orig SoftMax trivially dead; this substrate's replace_op
+        // erases it (recorded judgment — the pattern is a corpus no-op,
+        // the difference is unobservable in the gates)
+        assert_eq!(
+            names,
+            vec![
+                "IE.Add",
+                "IE.Transpose",
+                "IE.SoftMax",
+                "IE.Transpose",
+                "func.return"
+            ]
+        );
+        // the new softmax reads the pre-transpose input with the remapped
+        // axis (3 -> 2)
+        let ops = ctx.walk_block(body);
+        let x = ops[0];
+        let new_sm = ops
+            .iter()
+            .copied()
+            .find(|&o| {
+                ctx.op(o).name == ie::SOFTMAX() && ctx.op(o).operands[0] == ctx.op(x).results[0]
+            })
+            .unwrap();
+        assert_eq!(
+            ctx.get_attr(new_sm, "axis").and_then(|a| a.as_int()),
+            Some(2),
+            "the axis remaps through the permutation"
+        );
+        assert_eq!(ctx.op(new_sm).loc.as_deref(), Some("sm.as_softmax"));
+        // the new transpose restores the original softmax output type
+        let ret = ops
+            .iter()
+            .copied()
+            .find(|&o| ctx.op(o).name.to_string() == "func.return")
+            .unwrap();
+        assert_eq!(
+            ctx.value(ctx.op(ret).operands[0]).ty.shape.raw(),
+            &[1, 8, 64, 8]
+        );
+    }
+
+    /// MoveTransposeThroughMultiply, the same-shape path (:383-414):
+    /// multiply(transpose(a), transpose(b)) with equal orders becomes
+    /// transpose(multiply(a, b)).
+    #[test]
+    fn move_through_multiply_same_shape_fires() {
+        let mut ctx = IrContext::default();
+        let body = build_func(&mut ctx);
+        {
+            let mut b = OpBuilder::new(&mut ctx);
+            let mut mk = |name: &str| {
+                let a = b.create(
+                    OpName::new("IE", "Add"),
+                    vec![],
+                    vec![f16(vec![1, 8, 32, 64])],
+                    body,
+                );
+                let av = b.ctx().op(a).results[0];
+                let t = b.create(
+                    OpName::new("IE", "Transpose"),
+                    vec![av],
+                    vec![f16(vec![1, 64, 8, 32])],
+                    body,
+                );
+                b.ctx()
+                    .set_attr(t, "order", Attribute::IntArray(vec![0, 3, 1, 2]));
+                b.ctx().op_mut(t).loc = Some(name.into());
+                b.ctx().op(t).results[0]
+            };
+            let (t1v, t2v) = (mk("t1"), mk("t2"));
+            let mul = b.create(
+                OpName::new("IE", "Multiply"),
+                vec![t1v, t2v],
+                vec![f16(vec![1, 64, 8, 32])],
+                body,
+            );
+            b.ctx().op_mut(mul).loc = Some("mul".into());
+            let mv = b.ctx().op(mul).results[0];
+            b.create(OpName::new("func", "return"), vec![mv], vec![], body);
+        }
+        run_pass(&mut ctx);
+        let names = op_names(&ctx, body);
+        // both old transposes erased; one multiply + one new transpose
+        assert_eq!(
+            names,
+            vec![
+                "IE.Add",
+                "IE.Add",
+                "IE.Multiply",
+                "IE.Transpose",
+                "func.return"
+            ]
+        );
+        let ops = ctx.walk_block(body);
+        let mul = ops
+            .iter()
+            .copied()
+            .find(|&o| ctx.op(o).name == ie::MULTIPLY())
+            .unwrap();
+        // the multiply now works on the pre-transpose shapes
+        assert_eq!(
+            ctx.value(ctx.op(mul).results[0]).ty.shape.raw(),
+            &[1, 8, 32, 64]
+        );
+        assert_eq!(ctx.op(mul).loc.as_deref(), Some("mul.as_multiply"));
+        let ret = ops
+            .iter()
+            .copied()
+            .find(|&o| ctx.op(o).name.to_string() == "func.return")
+            .unwrap();
+        assert_eq!(
+            ctx.value(ctx.op(ret).operands[0]).ty.shape.raw(),
+            &[1, 64, 8, 32]
+        );
+    }
+
+    /// MoveThroughOneInputEltwise (:435-469): swish(transpose(x)) becomes
+    /// transpose(swish'(x)) — same element size (f16->f16) passes the
+    /// size gate.
+    #[test]
+    fn move_through_one_input_eltwise_fires() {
+        let mut ctx = IrContext::default();
+        let body = build_func(&mut ctx);
+        {
+            let mut b = OpBuilder::new(&mut ctx);
+            let x = b.create(
+                OpName::new("IE", "Add"),
+                vec![],
+                vec![f16(vec![2, 16, 8])],
+                body,
+            );
+            let xv = b.ctx().op(x).results[0];
+            let tr = b.create(
+                OpName::new("IE", "Transpose"),
+                vec![xv],
+                vec![f16(vec![2, 8, 16])],
+                body,
+            );
+            b.ctx()
+                .set_attr(tr, "order", Attribute::IntArray(vec![0, 2, 1]));
+            b.ctx().op_mut(tr).loc = Some("tr".into());
+            let tv = b.ctx().op(tr).results[0];
+            let sw = b.create(
+                OpName::new("IE", "Swish"),
+                vec![tv],
+                vec![f16(vec![2, 8, 16])],
+                body,
+            );
+            b.ctx().op_mut(sw).loc = Some("sw".into());
+            let sv = b.ctx().op(sw).results[0];
+            b.create(OpName::new("func", "return"), vec![sv], vec![], body);
+        }
+        run_pass(&mut ctx);
+        let names = op_names(&ctx, body);
+        assert_eq!(
+            names,
+            vec![
+                "IE.Add",
+                "IE.Transpose",
+                "IE.Swish",
+                "IE.Transpose",
+                "func.return"
+            ]
+        );
+        let ops = ctx.walk_block(body);
+        let sw = ops
+            .iter()
+            .copied()
+            .find(|&o| ctx.op(o).name.op == "Swish")
+            .unwrap();
+        assert_eq!(
+            ctx.value(ctx.op(sw).operands[0]).ty.shape.raw(),
+            &[2, 16, 8]
+        );
+        assert_eq!(ctx.value(ctx.op(sw).results[0]).ty.shape.raw(), &[2, 16, 8]);
+        let ret = ops
+            .iter()
+            .copied()
+            .find(|&o| ctx.op(o).name.to_string() == "func.return")
+            .unwrap();
+        assert_eq!(
+            ctx.value(ctx.op(ret).operands[0]).ty.shape.raw(),
+            &[2, 8, 16]
+        );
+    }
+
+    /// The zdec2 form is a no-op: the SoftMax's input is a MatMul
+    /// reshape chain, not a Transpose; the corpus Multiply inputs are
+    /// Adds/Swishes.
+    #[test]
+    fn non_transpose_inputs_are_no_op() {
+        let mut ctx = IrContext::default();
+        let body = build_func(&mut ctx);
+        {
+            let mut b = OpBuilder::new(&mut ctx);
+            let x = b.create(
+                OpName::new("IE", "Add"),
+                vec![],
+                vec![f16(vec![1, 2, 8, 8])],
+                body,
+            );
+            let xv = b.ctx().op(x).results[0];
+            let sm = b.create(
+                OpName::new("IE", "SoftMax"),
+                vec![xv],
+                vec![f16(vec![1, 2, 8, 8])],
+                body,
+            );
+            b.ctx().set_attr(
+                sm,
+                "axis",
+                Attribute::Int {
+                    value: -1,
+                    width: 64,
+                },
+            );
+            let sv = b.ctx().op(sm).results[0];
+            let y = b.create(
+                OpName::new("IE", "Add"),
+                vec![],
+                vec![f16(vec![1, 2, 8, 8])],
+                body,
+            );
+            let yv = b.ctx().op(y).results[0];
+            let mul = b.create(
+                OpName::new("IE", "Multiply"),
+                vec![sv, yv],
+                vec![f16(vec![1, 2, 8, 8])],
+                body,
+            );
+            let mv = b.ctx().op(mul).results[0];
+            b.create(OpName::new("func", "return"), vec![mv], vec![], body);
+        }
+        run_pass(&mut ctx);
+        assert_eq!(
+            op_names(&ctx, body),
+            vec![
+                "IE.Add",
+                "IE.SoftMax",
+                "IE.Add",
+                "IE.Multiply",
+                "func.return"
+            ]
+        );
+    }
+
+    /// isWHSwappingTranspose (transpose_op_utils.cpp:43-61) — the worked
+    /// forms.
+    #[test]
+    fn wh_swapping_transpose_detection() {
+        let mut ctx = IrContext::default();
+        let body = build_func(&mut ctx);
+        let (tr_wh, tr_no) = {
+            let mut b = OpBuilder::new(&mut ctx);
+            let x = b.create(
+                OpName::new("IE", "Add"),
+                vec![],
+                vec![f16(vec![1, 8, 4, 2])],
+                body,
+            );
+            let xv = b.ctx().op(x).results[0];
+            let a = b.create(
+                OpName::new("IE", "Transpose"),
+                vec![xv],
+                vec![f16(vec![1, 8, 2, 4])],
+                body,
+            );
+            b.ctx()
+                .set_attr(a, "order", Attribute::IntArray(vec![0, 1, 3, 2]));
+            let c = b.create(
+                OpName::new("IE", "Transpose"),
+                vec![xv],
+                vec![f16(vec![1, 2, 4, 8])],
+                body,
+            );
+            b.ctx()
+                .set_attr(c, "order", Attribute::IntArray(vec![0, 3, 2, 1]));
+            (a, c)
+        };
+        assert!(is_wh_swapping_transpose(&ctx, tr_wh).unwrap());
+        assert!(!is_wh_swapping_transpose(&ctx, tr_no).unwrap());
+    }
+}

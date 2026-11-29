@@ -19,13 +19,15 @@ pub fn collect_ops_for_patterns(
     patterns: &PatternSet,
 ) -> Vec<OpId> {
     // llvm::DenseSet<mlir::TypeID> targetOpTypeIDs — the name-keyed form
-    // of the same filter on this substrate.
+    // of the same filter on this substrate. A pattern with NO root op
+    // (the OpTrait/OpInterface patterns, e.g. MoveThroughOneInputEltwise)
+    // matches every op, so one such pattern disables the filter entirely.
     let roots: Vec<OpName> = patterns
         .patterns()
         .iter()
         .filter_map(|p| p.root_op())
         .collect();
-    let any_root = roots.is_empty();
+    let any_root = patterns.patterns().iter().any(|p| p.root_op().is_none());
     ctx.walk_block(block)
         .into_iter()
         .filter(|&op| any_root || roots.iter().any(|r| r == &ctx.op(op).name))
@@ -133,6 +135,36 @@ pub fn walk_and_apply_patterns(
 ) -> Result<bool, String> {
     let ops = ctx.walk_block(block);
     apply_patterns(ctx, &patterns, &ops)
+}
+
+/// mlir `applyPatternsGreedily` (llvm mlir/lib/Transforms/Utils/
+/// GreedyPatternRewriteDriver.cpp:436-478) — the worklist driver the
+/// reference's propagate-transpose, optimize-reorders and the rewriter
+/// executors run on (`getDefaultGreedyRewriteConfig()`: maxIterations=10;
+/// optimize-reorders raises it x10, optimize_reorders.cpp:2457-2458).
+/// MLIR's driver keeps a LIFO worklist and re-adds the users of every
+/// value a rewrite changed; this substrate's PatternRewriter has no
+/// notification channel, so the driver's form here is a bounded fixpoint
+/// over full pre-order walks (apply-until-no-change, capped at
+/// `max_iterations`) — the same fixpoint for confluent pattern sets; the
+/// visit ORDER across rounds can differ when several patterns match one
+/// op in sequence (recorded judgment, same as the canonicalizer's).
+pub fn apply_patterns_greedily(
+    ctx: &mut IrContext,
+    block: crate::vpux::ir::BlockId,
+    patterns: PatternSet,
+    max_iterations: usize,
+) -> Result<bool, String> {
+    let mut changed_any = false;
+    for _ in 0..max_iterations {
+        let relevant = collect_ops_for_patterns(ctx, block, &patterns);
+        let changed = apply_patterns(ctx, &patterns, &relevant)?;
+        if !changed {
+            break;
+        }
+        changed_any = true;
+    }
+    Ok(changed_any)
 }
 
 // ---------------------------------------------------------------------------
