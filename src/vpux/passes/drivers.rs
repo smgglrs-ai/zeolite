@@ -19,13 +19,15 @@ pub fn collect_ops_for_patterns(
     patterns: &PatternSet,
 ) -> Vec<OpId> {
     // llvm::DenseSet<mlir::TypeID> targetOpTypeIDs — the name-keyed form
-    // of the same filter on this substrate.
+    // of the same filter on this substrate. A pattern with NO root op
+    // (the OpTrait/OpInterface patterns, e.g. MoveThroughOneInputEltwise)
+    // matches every op, so one such pattern disables the filter entirely.
     let roots: Vec<OpName> = patterns
         .patterns()
         .iter()
         .filter_map(|p| p.root_op())
         .collect();
-    let any_root = roots.is_empty();
+    let any_root = patterns.patterns().iter().any(|p| p.root_op().is_none());
     ctx.walk_block(block)
         .into_iter()
         .filter(|&op| any_root || roots.iter().any(|r| r == &ctx.op(op).name))

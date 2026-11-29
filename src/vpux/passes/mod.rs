@@ -42,6 +42,7 @@ pub mod convert_precision_to_fp;
 pub mod convert_shape_to_4d;
 pub mod drivers;
 pub mod ie;
+pub mod propagate_transpose;
 pub mod transpose_to_permute_cast;
 
 /// The per-pass error type (vpux/utils/core/error.hpp VPUX_THROW).

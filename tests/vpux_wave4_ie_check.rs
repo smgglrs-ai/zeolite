@@ -155,6 +155,12 @@ fn translated_stages() -> Vec<Stage> {
             }),
         },
         Stage {
+            // pipelines.cpp:216 — propagate-transpose, BEFORE the :219
+            // canonicalizer (the Transposes still exist here)
+            name: "AdjustLayout: propagate-transpose",
+            pass: Box::new(zeolite::vpux::passes::propagate_transpose::PropagateTransposePass),
+        },
+        Stage {
             // pipelines.cpp:257/219 — the canonicalizer before the
             // AdjustLayout members (the M-tail/LowPrecision/activation
             // stages between are untranslated no-op gaps on the corpus)
@@ -297,6 +303,18 @@ fn zdec2_translated_stage_deltas() {
             // is net 0) + out_reshape = +3 Reshape x 4. The 13 FFN/fc
             // matmuls are 2D x 2D — a fixpoint of every converter.
             assert_eq!(d, "IE.Reshape: 8->20", "zdec2 batch-op-processing delta");
+        } else if s.name.contains("propagate-transpose") {
+            // PROVEN no-op at pattern granularity (the session-4 reach
+            // analysis, now gate-enforced): the 8 Transposes feed
+            // Reshape/MatMul chains — MoveThroughSoftmax needs the
+            // SoftMax's input to BE the Transpose (it is the qk matmul's
+            // out_reshape), MoveTransposeThroughMultiply needs a
+            // Transpose input on the RoPE Multiplies (they read
+            // Adds/Swishes), MoveThroughOneInputEltwise needs an
+            // Eltwise-trait consumer (Reshape/MatMul are not), the
+            // RootedGates (Slice/AvgPool/Concat/RMS/ScatterUpdate/
+            // AffineReshape-through-Add) have no roots in the corpus.
+            assert_eq!(d, "", "zdec2 propagate-transpose delta");
         } else {
             assert_eq!(d, "", "zdec2 {}: expected no-op, got {d}", s.name);
         }
@@ -510,8 +528,8 @@ fn pinned_pipeline_reaches_the_recorded_gaps_in_order() {
         }
     }
     // variadic, canonicalizer x4 sites, gqa, nce4d, rmmi x2, swish, bop,
-    // fp, cse x2, mm2conv, s4d x2, t2pc, adjlay = 19
-    assert_eq!(translated, 19, "the translated subset shrank");
+    // fp, cse x2, mm2conv, s4d x2, pt, t2pc, adjlay = 20
+    assert_eq!(translated, 20, "the translated subset shrank");
     // the pinned prefix order (NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198)
     assert_eq!(
         &names[..4],

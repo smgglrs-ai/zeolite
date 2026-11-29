@@ -1068,10 +1068,9 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
         "IE.propagate-affine-reshape",
         "dialect/IE/transforms/passes/propagate_affine_reshape.cpp (1967 l) — PROVEN corpus no-op: no IE.AffineReshape exists at this point (the importer emits IE.Reshape; the AffineReshape producers are untranslated gaps) — the gate asserts it",
     ));
-    v.push(gap(
-        "IE.propagate-transpose",
-        "dialect/IE/transforms/passes/propagate_transpose.cpp (993 l) — the transpose cancellation/propagation chain",
-    ));
+    v.push(pass(
+        crate::vpux::passes::propagate_transpose::PropagateTransposePass,
+    )); // :216 — the cancellation/propagation chain (corpus no-op, gate-proven)
     v.push(gap(
         "IE.uniquify-branches",
         "dialect/IE/transforms/passes/uniquify_branches.cpp (patterns root at IE.ReorderOp/IE.ConvertOp; no Reorder exists before transpose-to-permute-cast and no Convert chains on the corpus)",
