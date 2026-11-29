@@ -94,7 +94,7 @@ impl ElemType {
     pub fn from_port_str(s: &str) -> Option<ElemType> {
         Some(match s {
             "UNSPECIFIED" | "DYNAMIC" => ElemType::Dynamic,
-            "BOOLEAN" => ElemType::Boolean,
+            "BOOLEAN" | "BOOL" => ElemType::Boolean,
             "BF16" => ElemType::Bf16,
             "FP16" => ElemType::F16,
             "FP32" => ElemType::F32,
