@@ -131,7 +131,7 @@ device layer_out feeds layer l+1's token):
 | gate | NPU | host | notes |
 |---|---|---|---|
 | layer-real (8 steps) | 5.2 ms/step | — | debug ≈ release |
-| token-real (4 steps) | 6.2 ms/step | head 2.7–5.1 s/step release (8–12 s debug) | the head is TWO full-vocab GEMVs (hw + ref), single-threaded, per-element software f16 dequant — the bookend's 33 ms/step stored-matrix multithreaded number shows the optimization headroom |
+| token-real (4 steps) | 6.2 ms/step | head 2.7–5.1 s/step release (8–12 s debug) | the head is TWO full-vocab GEMVs (hw + ref), single-threaded, per-element software f16 dequant — the bookend's 33 ms/step stored-matrix multithreaded number shows the optimization headroom. SUPERSEDED (stage 22, §8): the NPU 3-pane head is the default, 19 ms/step |
 | model-real L=2/L=4 | 4.6 ms/layer-submit | reference ≈ 1.9–3.6 s/step debug | L=4: dequant+build 10.4 s once |
 
 ## 5. What remains to a full real-model decode
@@ -149,9 +149,10 @@ device layer_out feeds layer l+1's token):
    (the sanctioned first step, gap doc §3.4 option 1); the NCE's
    compressed-weight modes for native int4 KG tables are the separate
    offline mission.
-4. **The lm_head on the NPU** — the bookend chunk math stands (792+
-   chunks vs the 120/88 proven boundaries); the host head is the
-   sanctioned shape.
+4. **The lm_head on the NPU** — **DONE (stage 22, §8 below)**: the
+   3-pane streamed-GEMM head runs the real weights (envelope max 1 ulp,
+   argmax MATCH on every gated step) at 19 ms/step vs the host head's
+   2212 — and is `token-real`'s DEFAULT (`--host-head` restores).
 5. **Prefill at depth** (§9.5 of layer.md) — unchanged from the
    pseudorandom model's open list.
 
@@ -270,6 +271,37 @@ MODIFIED/PENDING (each applied IDENTICALLY to blob and reference):
 4. **The window is 8 positions** (the static-shape contract) — prompt +
    decode must fit 8 tokens; prefill-at-depth is the recorded follow-up.
 5. **int4 dequants on the host** at load (§5.3); the NPU sees f16.
-6. **The lm_head and final norm run on the host** (the sanctioned CPU
-   head; §5.4).
+6. ~~**The lm_head and final norm run on the host**~~ — **RETIRED
+   (stage 22, §8)**: the lm_head runs on the NPU as 3 streamed-GEMM
+   panes (token-real's DEFAULT); only the final RMSNorm (1536
+   elements) and the argmax stay host.
+
+## 8. STAGE 22 — the NPU 3-pane lm_head
+
+**LANDED (2026-11-29).** The full-vocab head GEMV on the NPU — see
+docs/layer.md §8.7 for the pane math (950 chunks at the proven
+160-wide stream chunk vs the 384-chunk task-list boundary → 3 panes
+61440+61440+29440, the last padded with 384 zero rows for the
+160-divisible te-pane width), the gates, and the design record.
+
+- `zeolite head-real`: the standalone gate — real weights, real
+  final-norm'd embedding-row inputs, per-pane envelope vs the
+  dataflow reference (within-16-ulp 1.000, **max 1 ulp**, zero sign
+  flips) + concatenated argmax == the exact host head (4/4 MATCH,
+  top-10 10/10). PASS, run twice identical.
+- `token-real --npu-head` (now the DEFAULT, `--host-head` restores):
+  the full decode step with ZERO host GEMV — embedding → 28 NPU
+  layers → NPU 3-pane head → host argmax. L=1 and L=28 PASS: every
+  step's argmax MATCH vs the CPU reference chain; the L=28 per-layer
+  envelope drift is the known stage-18 depth phenomenon, unchanged.
+- **Timing** (same session, release, L=28): host head 2212 ms/step →
+  NPU 3-pane **19 ms/step (116x)**; end-to-end NPU compute ~156
+  ms/step (28 x 4.9 ms layers + head) of a ~6 s wall now dominated by
+  the CPU reference chain (3.5 s/step). Setup once: head dequant
+  2.3 s + 3 blob builds ~1.6 s; peak RSS 4.72 GB at L=28.
+- The modification list above loses its item 6; what remains to "the
+  real 1.5B decodes on zeolite, unmodified geometry, NPU
+  head-to-head": the qkv biases (§5.2), int4-on-the-wire (§5.3), the
+  8-position window / prefill-at-depth, and the reference-chain wall
+  (verification overhead, not pipeline).
 

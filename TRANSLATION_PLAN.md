@@ -1518,3 +1518,35 @@ untruncated; docs/layer.md §8.4.2 for the full record).
 - Gates: 627 lib tests + integration green; `zeolite blob` sha256
   795525b2...c96 UNCHANGED; the full no-regression battery in
   docs/layer.md §8.5.
+
+## Stage 22 — THE NPU 3-PANE LM_HEAD (zero host GEMV in the decode step)
+
+**LANDED (2026-11-29, branch stage21-head3).** The stage-21 recorded
+follow-up cashed in: the full-vocab [1,1536]x[1536,151936] head GEMV
+runs on the NPU as THREE standalone streamed-GEMM blobs with the REAL
+lm_head weights — and `token-real`'s DEFAULT head since this stage
+(`--host-head` restores the CPU head). The decode step is now
+embedding → 28 NPU layers → NPU 3-pane head → host argmax with ZERO
+host GEMV. Full record: docs/layer.md §8.7 + docs/real-weights.md §8.
+
+- **The pane math** (from the characterized 384-chunk task-list
+  boundary): 950 chunks at the proven 160-wide stream chunk →
+  ceil(950/384) = 3 panes, 61440+61440+29440 padded rows (pane 2's
+  te width must be 160-divisible: 29120=4x7280 fails, 29440=4x7360
+  covers the 29056 vocab remainder + 384 zero pad rows; the pad
+  logits are exactly 0 and the argmax scans [0,151936) only).
+- **The real-weights injection**: `FfnConfig::real_mm_weights` — the
+  dequanted f16 matrix (the IR's own chain, one RNE round per
+  element) used IDENTICALLY by the blob builder and `ffn_reference`
+  (the dataflow model: k-ascending f32, one PPE f16 round). The
+  act-kernel integer classes never apply to it.
+- **The gates** (hardware, release, run twice): staged integer
+  contract per pane shape BIT-EXACT (exec-shave-act 61440/29440@160);
+  `head-real` real-weights envelope max 1 ulp per pane + argmax MATCH
+  4/4 vs the exact host head; THE GATE `token-real --layers 28
+  --npu-head` argmax MATCH 4/4 steps (the L=28 depth drift unchanged,
+  printed); the full no-regression battery green (639 tests, blob
+  sha256 unchanged).
+- **The headline**: host head 2212 ms/step → NPU 19 ms/step (116x);
+  end-to-end NPU compute ~156 ms/step at L=28 — the wall is now the
+  CPU reference chain (verification overhead), not the pipeline.

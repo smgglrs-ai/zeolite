@@ -631,9 +631,9 @@ slot pair — the full 950-chunk head's lists alone overflow the
 1.44-MiB workspace). The full head is a PANE-STREAMING result: 3 jobs
 of <= 384 chunks cover the vocab, each well inside the proven
 geometry. Recorded follow-up: wire the real lm_head weights + the pane
-loop into the token path (the host head currently costs ~7.1 s/step in
-the debug build — the NPU pane head is the single biggest remaining
-win in the real-model path).
+loop into the token path — **DONE as stage 22 (§8.7)**: the 3-pane
+head runs the real weights at 19 ms/step (the host head it replaces
+cost 2212 ms/step release) and is token-real's default head.
 
 
 ### 8.5 Gates (all on /dev/accel/accel0)
@@ -659,9 +659,92 @@ decode on the NPU bit-exactly against the CPU reference at ~4.5
 ms/step. The 88-chunk boundary that capped the FFN at 78.6% width is
 CRACKED; the honest residue: the new span law (~131-150, §8.4.2) and
 the lm_head, whose full-vocab NPU form is a 3-pane streaming job
-(blocked by CMX task-list space, not barriers — the recorded
-follow-up). What remains to the real 1.5B model: the NPU lm_head pane
-loop, int4-on-the-wire, and a release build of the host loop.
+(blocked by CMX task-list space, not barriers — DONE as stage 22,
+§8.7: the 3-pane head is the token-real DEFAULT, 19 ms/step). What
+remains to the real 1.5B model: int4-on-the-wire, and a release
+build of the host loop.
+
+### 8.7 THE NPU 3-PANE LM_HEAD (stage 22, 2026-11-29)
+
+**LANDED.** The full-vocab `[1,1536]x[1536,151936]` head GEMV — the
+biggest per-step cost left in the real-model decode path (the host
+head: **2212 ms/step** release, same-session measured) — runs on the
+NPU as **THREE standalone streamed-GEMM blobs** at **19 ms/step**
+(116x), real weights, `token-real`'s DEFAULT head since this stage
+(`--host-head` restores the CPU head; the reference chain always keeps
+the exact host head — the gate is unchanged). New subcommand
+`zeolite head-real` (the standalone gate); the real-weights injection
+is `FfnConfig::real_mm_weights` (the dequanted f16 matrix, used
+IDENTICALLY by the blob builder and `ffn_reference`).
+
+**The pane math** (from the §8.4.2 characterized boundary — 384 chunks
+PASS, 432 FAIL on the CMX task-list assert):
+
+- the vocab 151936 at the proven 160-wide stream chunk needs
+  ceil(151936/160) = **950 chunks** — 2.5x the 384-chunk boundary, so
+  the minimum pane count is ceil(950/384) = **3**;
+- each pane is ONE standalone streamed-GEMM blob (the §8.4.2 emitter
+  with the hybrid ring), partial logits in its own DDR output buffer,
+  the panes submitted sequentially (the blobs share the CMX workspace
+  address map — the device must serialize them, and the queue does;
+  overlap is NOT assumed);
+
+| pane | outputs (padded) | chunks | te panes (<=8192, 160-divisible) |
+|------|------------------|--------|----------------------------------|
+| 0    | 61440            | 384    | 8 x 7680                         |
+| 1    | 61440            | 384    | 8 x 7680                         |
+| 2    | 29440            | 184    | 4 x 7360                         |
+
+Pane 2 covers the vocab remainder 29056 **plus 384 zero pad rows**
+(152320 padded rows total): the vocab is not a multiple of 160, and the
+te-pane width must be both <=8192 and a multiple of the stream chunk —
+29120 = 4x7280 FAILS the emitter's assert (7280 not 160-divisible);
+29440 = 4x7360 is the smallest 160-aligned cover. Pad rows are
+all-zero f16 weights (logit exactly 0.0); the concatenated argmax
+scans only [0,151936). ~576 B of invariant+variant descriptor list per
+chunk: pane 0/1 carry 384x576 = 221 KB of lists against the 1.44-MiB
+workspace alongside the 480-KB double-buffered slot pair — at the
+measured boundary; the full 950-chunk head's 547 KB of lists is what
+overflows it.
+
+**The decode step with the NPU head** (`run_real_token_gate`): real
+embedding → 28 NPU layers → HOST final RMSNorm (1536 elements, the
+pinned f16 model with the real gamma — trivially cheap, kept host) →
+the 3 pane blobs (one shared input BO, sequential submits) → host
+argmax over the concatenated f16 logits (134k lanes, a trivial scan).
+The argmax itself stays host by design (not a gate to move).
+
+**The gates** (hardware, /dev/accel/accel0, release, run twice —
+deterministic):
+
+| gate | result |
+|---|---|
+| (a) staged, per pane shape, integer contract | `exec-shave-act` `ZEOLITE_FFN_SPEC=1536x61440@160` and `1536x29440@160` **BIT-EXACT** (61440 re-confirms §8.4.2; 29440 first run) |
+| (b) `head-real` (real weights, real final-norm'd embedding-row inputs) | **PASS** — every pane ENVELOPE WITHIN BOUNDS vs the dataflow reference (k-ascending f32 + one PPE f16 round) at within-16-ulp **1.000, MAX 1 ULP**, zero sign flips; concatenated argmax == the exact host head's argmax 4/4 inputs, top-10 overlap 10/10, top-logit deltas <= 0.0009 |
+| (c) THE GATE `token-real --layers 28 --steps 4 --npu-head` | **PASS** — 4/4 steps argmax MATCH vs the CPU reference chain, top-10 9-10/10, top-logit deltas <= 0.0004; the per-layer envelope drift at depth is the KNOWN stage-18 L=28 phenomenon (printed, never absorbed); L=1 also PASS (4/4, 10/10) |
+| no-regression | the full battery — layer-full (8960), layer-real, model-real L=28, token-real host-head, prompt-real, all exec*, decode, copy*, the compile fixtures + mnist_full (--exec/--npu-head/--image 0-7), `zeolite blob` sha256 unchanged, 639 tests, fmt — **ALL PASS** (the commit log has every line) |
+
+**The timing** (same session, release, L=28, 4 steps):
+
+| head | ms/step | note |
+|---|---|---|
+| host (the before) | **2212** | 2 x 233 MB u8-pc GEMV, single-threaded |
+| NPU 3-pane (the after) | **19** | 31-33 ms first-run (cold), 18.8-19.2 warm; 116x |
+
+End-to-end NPU compute per decode step: 28 x 4.9 ms/layer-submit
+(~137 ms) + 19 ms head = **~156 ms/step** — the wall (~6 s/step) is
+now the CPU reference chain (3.5 s/step) + the reference-side host
+head, i.e. VERIFICATION overhead, not the pipeline. Setup once per
+process: layer dequant 5.7 s + 28 graphs 2.5 s + head panes 3.9 s
+(dequant 2.3 + 3 blobs/graphs ~1.6); peak RSS 4.72 GB at L=28.
+
+The honest residue: the pane count is a TASK-LIST boundary workaround,
+not a scheduler feature — the wave-5/6 barrier_computation port with
+paced fills is the recorded path to a boundary-free geometry (and with
+it, possibly fewer/wider panes); the f16 logit rounding is inherent to
+the ODU output class (the envelope shows it is 1-ulp clean, and the
+argmax gate holds); pane-internal fill/compute overlap was NOT
+pursued (the panes serialize on the shared CMX map by construction).
 
 ## 9. The multi-layer model — stage 16 (from "a layer" to "a model")
 

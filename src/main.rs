@@ -994,6 +994,7 @@ fn main() {
                 // RUNG 1b gate (c): the sparse integer class for
                 // act-feeding GEMMs at LLM widths (the swish input band).
                 sparse_feeds_act: std::env::var("ZEOLITE_FFN_SPARSE").is_ok(),
+                real_mm_weights: None,
             };
             let blob = zeolite::workload_shave_act::build_ffn_blob(&layers, &cfg);
             let ctx = open_vpu_context("exec-shave-act");
@@ -1453,12 +1454,23 @@ fn main() {
             // layer-real envelope AND every step's prediction matches the
             // CPU reference chain's argmax; top-10 overlap and top-logit
             // deltas reported.
-            //   --steps N    the decode length (default 4 — the host head
-            //                is full-vocab per step, ~seconds)
+            //   --steps N    the decode length (default 4)
             //   --layers N   the layer count (default 1; 28 = the full
             //                DeepSeek-R1-Distill-Qwen-1.5B skeleton)
+            //   --host-head  restore the HOST head (the pre-stage-22
+            //                default: the full-vocab GEMV on the CPU,
+            //                ~2.2 s/step release). The DEFAULT since
+            //                stage 22 is the NPU 3-PANE LM_HEAD (3
+            //                streamed-GEMM pane blobs, real weights,
+            //                ~19 ms/step — gated in docs/layer.md §8.7:
+            //                envelope max 1 ulp per pane + argmax MATCH
+            //                on every gated step, standalone + chained
+            //                at L=1 and L=28); the reference chain
+            //                always keeps the exact host head and the
+            //                gate (argmax match per step) is UNCHANGED.
             let mut steps: usize = 4;
             let mut layers: usize = 1;
+            let mut npu_head = true;
             let mut it = args.iter().skip(2);
             while let Some(a) = it.next() {
                 match a.as_str() {
@@ -1466,6 +1478,8 @@ fn main() {
                     "--layers" => {
                         layers = it.next().and_then(|v| v.parse().ok()).expect("--layers N")
                     }
+                    "--npu-head" => npu_head = true,
+                    "--host-head" => npu_head = false,
                     other => panic!("unknown token-real flag {other}"),
                 }
             }
@@ -1491,10 +1505,12 @@ fn main() {
                 &[151_643],
                 None,
                 "token-real",
+                npu_head,
             );
             println!(
-                "token-real ({layers} layers, full vocab 151936, {} steps): {}",
+                "token-real ({layers} layers, full vocab 151936, {} steps, {} head): {}",
                 steps,
+                if npu_head { "NPU 3-pane" } else { "host" },
                 ok_str(ok)
             );
             if !ok {
@@ -1557,10 +1573,76 @@ fn main() {
                 &seed,
                 vocab.as_ref(),
                 "prompt-real",
+                false,
             );
             println!(
                 "prompt-real ({layers} layers, seed {:?}, {steps} positions): {}",
                 seed,
+                ok_str(ok)
+            );
+            if !ok {
+                std::process::exit(1);
+            }
+        }
+        "head-real" => {
+            // STAGE 22 — THE NPU 3-PANE LM_HEAD, standalone, REAL
+            // weights: the full-vocab [1,1536]x[1536,151936] GEMV as 3
+            // streamed-GEMM pane blobs (each inside the 384-chunk
+            // proven geometry, docs/layer.md §8.7). Inputs: the REAL
+            // final-norm'd embedding rows of the real prompt ids (BOS
+            // + "Once upon a time" — real-weight, real-scale inputs; the
+            // gate compares the NPU panes against references on the
+            // SAME input). GATES: (a) staged — the per-pane shapes
+            // bit-exact on the deterministic-integer contract (the
+            // exec-shave-act runs recorded in §8.7); (b) this gate —
+            // REAL weights, envelope vs the dataflow reference (the
+            // stage-14 GEMV-order class, the layer-real standard) + the
+            // concatenated argmax == the exact host head's argmax.
+            //   --inputs N   the input count (default 4)
+            std::env::set_var("ZEOLITE_LAYER_REAL_SCALE", "1");
+            let mut n_inputs: usize = 4;
+            let mut it = args.iter().skip(2);
+            while let Some(a) = it.next() {
+                match a.as_str() {
+                    "--inputs" => {
+                        n_inputs = it.next().and_then(|v| v.parse().ok()).expect("--inputs N")
+                    }
+                    other => panic!("unknown head-real flag {other}"),
+                }
+            }
+            let model = zeolite::ov_model::OvModel::open_default();
+            // the real prompt ids (scripts/encode-prompt.py's BOS +
+            // "Once upon a time"), cycled if more inputs are asked
+            let ids: Vec<usize> = [151_646, 12522, 5193, 264, 882]
+                .iter()
+                .cycle()
+                .take(n_inputs.max(1))
+                .copied()
+                .collect();
+            // the real final norm (the token-real host-head model)
+            let final_gamma = model.final_norm_gamma();
+            let f16 = zeolite::workload_dpu::f16_bits_to_f32_pub;
+            let inputs: Vec<Vec<u16>> = ids
+                .iter()
+                .map(|&id| {
+                    let x = model.embed_row(id);
+                    let mut acc = 0.0f32;
+                    for &b in &x {
+                        acc += f16(b) * f16(b);
+                    }
+                    acc += zeolite::workload_layer::LAYER_EPS;
+                    (0..x.len())
+                        .map(|i| {
+                            zeolite::workload_shave_act::rms_reference(x[i], final_gamma[i], acc)
+                        })
+                        .collect()
+                })
+                .collect();
+            let ctx = open_vpu_context("head-real");
+            let ok = run_head_real_gate(&ctx, &model, &inputs);
+            println!(
+                "head-real (3 panes, real lm_head weights, {} inputs): {}",
+                inputs.len(),
                 ok_str(ok)
             );
             if !ok {
@@ -4718,6 +4800,418 @@ fn run_real_layer_gate(
     matches!(result, Ok(true))
 }
 
+// --- STAGE 22: the NPU 3-PANE LM_HEAD ---------------------------------------
+//
+// The full-vocab [1,1536]x[1536,151936] head GEMV as THREE standalone
+// streamed-GEMM blobs (the workload_shave_act emitter with the stage-21
+// hybrid ring), each inside the hardware-proven 384-chunk geometry
+// (docs/layer.md §8.4.2: [1,1536]x[1536,61440]@160 = 384 chunks
+// BIT-EXACT; 69120 = 432 chunks fails on the CMX task-list assert —
+// the per-chunk descriptor lists, ~576 B of invariant+variant per
+// 160-wide chunk, overflow the 1.44-MiB workspace past ~384 chunks
+// together with the 480-KB double-buffered slot pair).
+//
+// THE PANE MATH: the vocab 151936 needs ceil(151936/160) = 950 chunks
+// at the proven chunk width 160 — 2.5x the 384-chunk boundary, so the
+// minimum pane count is ceil(950/384) = 3. The split:
+//
+// | pane | outputs (padded) | chunks | te panes (<=8192, 160-divisible) |
+// |------|------------------|--------|----------------------------------|
+// | 0    | 61440            | 384    | 8 x 7680                         |
+// | 1    | 61440            | 384    | 8 x 7680                         |
+// | 2    | 29440            | 184    | 4 x 7360                         |
+//
+// Pane 2 covers the vocab remainder 29056 plus 384 ZERO pad rows
+// (152320 padded rows total): the vocab is not a multiple of 160, and
+// the te-pane width must be both <=8192 and a multiple of the stream
+// chunk (29120 = 4x7280 fails — 7280 is not 160-divisible; 29440 =
+// 4x7360 is the smallest 160-aligned cover). Pad rows are all-zero f16
+// weights: their logits are exactly 0.0 and the concatenated argmax
+// scans only [0,151936).
+
+/// The stream chunk (the proven width).
+const HEAD_CHUNK: usize = 160;
+/// (vocab offset, padded pane width) per pane.
+const HEAD_PANES: [(usize, usize); 3] = [(0, 61440), (61_440, 61440), (122_880, 29_440)];
+/// Padded rows beyond the vocab (pane 2's zero tail).
+const HEAD_PAD_ROWS: usize = 384;
+/// The real vocab.
+const HEAD_VOCAB: usize = 151_936;
+
+/// The pane's single-layer streamed-GEMM spec chain.
+fn head_pane_layers(len: usize) -> Vec<zeolite::workload_shave_act::FfnLayer> {
+    vec![zeolite::workload_shave_act::FfnLayer::MatMul(
+        zeolite::workload_dpu_mm::DpuMatMulSpec {
+            m: 1,
+            k: 1536,
+            n: len,
+            stream: Some(HEAD_CHUNK),
+        },
+    )]
+}
+
+/// The real lm_head dequanted to f16, split per pane (pad rows zero):
+/// `panes[p][n * 1536 + k]` = pane p's output channel n (GLOBAL vocab
+/// id HEAD_PANES[p].0 + n), input channel k. The dequant is the IR's
+/// own chain, `f16((u8 - zp) * scale)` — one RNE round per element
+/// (identical to `OvModel::lm_head_logits`'s per-element weight, so
+/// the NPU and the host head compute with the SAME weights).
+fn dequant_lm_head_panes(model: &zeolite::ov_model::OvModel) -> Vec<Vec<u16>> {
+    let (data, zp, sc, k) = model.u8_pc_rows("self.lm_head.weight");
+    assert_eq!(k, 1536, "the lm_head width");
+    assert_eq!(zp.len(), HEAD_VOCAB, "the lm_head vocab");
+    let f16 = zeolite::workload_dpu::f16_bits_to_f32_pub;
+    let to_f16 = zeolite::workload_dpu::f32_to_f16_bits_generic_pub;
+    let mut panes = Vec::with_capacity(HEAD_PANES.len());
+    for &(off, len) in HEAD_PANES.iter() {
+        let mut w = vec![0u16; len * k];
+        for n in 0..len {
+            let vid = off + n;
+            if vid >= HEAD_VOCAB {
+                break; // the zero pad tail stays zero
+            }
+            let z = zp[vid] as i32;
+            let s = f16(sc[vid]);
+            let row = &data[vid * k..(vid + 1) * k];
+            for (kk, &b) in row.iter().enumerate() {
+                w[n * k + kk] = to_f16((b as i32 - z) as f32 * s);
+            }
+        }
+        panes.push(w);
+    }
+    panes
+}
+
+/// The built pane graphs + their shared input BO and per-pane output
+/// BOs (one initialize per pane; the weights ride in the Graphs' device
+/// BOs exactly like the layer blobs — ~470 MB of DDR total).
+struct HeadPanes {
+    graphs: Vec<zeolite::elf_parser::Graph>,
+    in_ptr: *mut std::os::raw::c_void,
+    out_ptrs: Vec<*mut std::os::raw::c_void>,
+}
+
+/// Builds the 3 pane blobs from the REAL weights and initializes their
+/// graphs. `weights` is `dequant_lm_head_panes`'s output (dropped by
+/// the caller after this — the blobs carry their own copy).
+#[allow(clippy::too_many_arguments)]
+fn build_head_panes(
+    ctx: &Arc<zeolite::vpu::device_context::VpuDeviceContext>,
+    weights: &[Vec<u16>],
+) -> HeadPanes {
+    use std::os::raw::c_void;
+
+    let h = 1536usize;
+    let mut graphs = Vec::with_capacity(HEAD_PANES.len());
+    let mut out_ptrs = Vec::with_capacity(HEAD_PANES.len());
+    let in_ptr = ctx.create_mem_alloc(
+        h * 2,
+        zeolite::vpu::buffer_object::BoType::CACHED_DMA,
+        zeolite::vpu::buffer_object::Location::Internal,
+    );
+    assert!(!in_ptr.is_null(), "head input BO");
+    for (p, &(off, len)) in HEAD_PANES.iter().enumerate() {
+        let layers = head_pane_layers(len);
+        let cfg = zeolite::workload_shave_act::FfnConfig {
+            input_name: "input",
+            output_name: "output",
+            random_post_act_weights: false,
+            sparse_feeds_act: false,
+            real_mm_weights: Some(&weights[p..p + 1]),
+        };
+        let blob = zeolite::workload_shave_act::build_ffn_blob(&layers, &cfg);
+        let out_ptr = ctx.create_mem_alloc(
+            len * 2,
+            zeolite::vpu::buffer_object::BoType::CACHED_DMA,
+            zeolite::vpu::buffer_object::Location::Internal,
+        );
+        assert!(!out_ptr.is_null(), "pane {p} output BO");
+        let mut graph = zeolite::elf_parser::Graph::new(
+            ctx.clone(),
+            zeolite::elf_parser::GraphDesc {
+                format: zeolite::elf_parser::ZeGraphFormat::Native,
+                flags: 0,
+                input: blob.to_vec(),
+            },
+        );
+        let factory: zeolite::elf_parser::HostParsedInferenceFactory =
+            zeolite::vpux_hpi::hpi_factory;
+        let mut log = String::new();
+        graph
+            .initialize(&mut log, &factory)
+            .expect("pane graph initialize failed");
+        let props: Vec<zeolite::elf_parser::GraphArgumentProperties> =
+            graph.argument_properties().to_vec();
+        assert_eq!(props.len(), 2, "pane {p}: one input + one output");
+        for (i, prop) in props.iter().enumerate() {
+            let ptr = if prop.type_ == zeolite::elf_parser::ZeGraphArgumentType::Input {
+                in_ptr
+            } else {
+                out_ptr
+            };
+            graph.set_argument_property(i as u32, ptr as usize);
+        }
+        graph.parser_initialize().expect("pane parser initialize");
+        let _ = off;
+        graphs.push(graph);
+        out_ptrs.push(out_ptr);
+    }
+    HeadPanes {
+        graphs,
+        in_ptr,
+        out_ptrs,
+    }
+}
+
+/// One head pass: writes the normed hidden state to the shared input
+/// BO, submits the 3 pane jobs (sequentially — the blobs share the CMX
+/// workspace address map, so the device must serialize them; the queue
+/// does), reads the f16 logits and concatenates them to f32 over
+/// [0,151936) (the pad tail dropped). Returns (logits, npu_ms).
+#[allow(clippy::too_many_arguments)]
+fn npu_head_logits(
+    ctx: &Arc<zeolite::vpu::device_context::VpuDeviceContext>,
+    queue: &mut dyn zeolite::vpu::command_queue::VpuDeviceQueue,
+    preempt: Option<&std::sync::Arc<zeolite::vpu::buffer_object::VpuBufferObject>>,
+    query: &zeolite::vpu::command::inference_execute::GraphProfilingQuery,
+    panes: &mut HeadPanes,
+    normed: &[u16],
+) -> (Vec<f32>, f64) {
+    use zeolite::vpu::command::inference_execute::VpuInferenceExecute;
+    use zeolite::vpu::command::job::VpuJob;
+
+    assert_eq!(normed.len(), 1536, "the head input width");
+    let in_view = unsafe { std::slice::from_raw_parts_mut(panes.in_ptr as *mut u8, 1536 * 2) };
+    for (kk, v) in normed.iter().enumerate() {
+        in_view[2 * kk..2 * kk + 2].copy_from_slice(&v.to_le_bytes());
+    }
+    let f16 = zeolite::workload_dpu::f16_bits_to_f32_pub;
+    let mut npu_ms = 0.0f64;
+    let mut per_pane: Vec<Vec<u16>> = Vec::with_capacity(HEAD_PANES.len());
+    for p in 0..HEAD_PANES.len() {
+        unsafe {
+            std::ptr::write_bytes(panes.out_ptrs[p] as *mut u8, 0, HEAD_PANES[p].1 * 2);
+        }
+        let cmd: Arc<VpuInferenceExecute> = panes.graphs[p]
+            .allocate_graph_execute_command(Some(query))
+            .expect("pane createInferenceExecuteCommand");
+        let mut job = VpuJob::new(ctx.clone());
+        assert!(job.append_command(cmd));
+        assert!(job.close_commands());
+        assert!(job.update_on_submit());
+        if let Some(pr) = preempt {
+            job.add_preemption_buffer(pr);
+        }
+        let t0 = std::time::Instant::now();
+        assert!(queue.submit(&mut job), "pane {p} queue submit");
+        let deadline = monotonic_ns() + (TIMEOUT_MS as i64) * 1_000_000;
+        assert!(
+            job.wait_for_completion(deadline),
+            "pane {p} waitForCompletion"
+        );
+        npu_ms += t0.elapsed().as_secs_f64() * 1000.0;
+        assert!(job.is_success(), "pane {p} job FAILED");
+        let len = HEAD_PANES[p].1;
+        let raw = unsafe { std::slice::from_raw_parts(panes.out_ptrs[p] as *const u8, len * 2) };
+        per_pane.push(
+            (0..len)
+                .map(|kk| u16::from_le_bytes([raw[2 * kk], raw[2 * kk + 1]]))
+                .collect(),
+        );
+    }
+    let mut logits = Vec::with_capacity(HEAD_VOCAB);
+    for (got, &(off, len)) in per_pane.iter().zip(HEAD_PANES.iter()) {
+        let live = (off + len).min(HEAD_VOCAB) - off;
+        logits.extend(got[..live].iter().map(|&b| f16(b)));
+    }
+    (logits, npu_ms)
+}
+
+/// STAGE 22 — THE STANDALONE NPU 3-PANE HEAD GATE (head-real): the REAL
+/// lm_head weights through the 3 streamed-GEMM pane blobs, REAL
+/// final-norm'd embedding-row inputs, vs TWO references per input: (1)
+/// the DATAFLOW reference (`ffn_reference` with the same dequanted
+/// weights: k-ascending f32 accumulation, one PPE f16 round per output
+/// — the honest model of the emitted schedule) under the stage-14
+/// ENVELOPE (no non-finite, >= 90% within 16 f16-ulp per pane — the
+/// DPU summation order is not the reference's, the layer-real
+/// standard), and (2) the EXACT host head (`lm_head_logits`, no f16
+/// round) for the ARGMAX over the concatenated panes.
+fn run_head_real_gate(
+    ctx: &Arc<zeolite::vpu::device_context::VpuDeviceContext>,
+    model: &zeolite::ov_model::OvModel,
+    inputs: &[Vec<u16>],
+) -> bool {
+    use zeolite::vpu::command_queue::{self, Priority};
+
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let t_deq = std::time::Instant::now();
+        let pane_w = dequant_lm_head_panes(model);
+        let deq_s = t_deq.elapsed().as_secs_f64();
+        let t_blob = std::time::Instant::now();
+        let mut panes = build_head_panes(ctx, &pane_w);
+        let blob_s = t_blob.elapsed().as_secs_f64();
+        println!(
+            "head-real: 3 panes ({}+{}+{} = {} padded rows, {} pad) — dequant {:.1} s, \
+             blobs+graphs {:.1} s ({}, {:.2} GB peak RSS)",
+            HEAD_PANES[0].1,
+            HEAD_PANES[1].1,
+            HEAD_PANES[2].1,
+            HEAD_PANES.iter().map(|p| p.1).sum::<usize>(),
+            HEAD_PAD_ROWS,
+            deq_s,
+            blob_s,
+            if cfg!(debug_assertions) {
+                "debug"
+            } else {
+                "release"
+            },
+            peak_rss_gb()
+        );
+        // the exact host head (the reference argmax) + the dataflow
+        // reference per pane, from the SAME dequanted weights
+        let host_head_exact = |x: &[u16]| -> Vec<f32> { model.lm_head_logits(x) };
+        let ulp_of = |a: u16, b: u16| -> u32 {
+            if a == b {
+                0
+            } else if (a >> 15) == (b >> 15) {
+                (a as i32 - b as i32).unsigned_abs()
+            } else {
+                u32::MAX
+            }
+        };
+        let prof_bo = ctx
+            .create_untracked_buffer_object(
+                zeolite::vpu::command::get_fw_data_cache_align(
+                    zeolite::workload_shave::SHAVE_PROFILING_BYTES,
+                ),
+                zeolite::vpu::buffer_object::BoType::CACHED_DMA,
+            )
+            .expect("profiling BO");
+        let query = zeolite::vpu::command::inference_execute::GraphProfilingQuery {
+            bo: Some(prof_bo.clone()),
+            query_ptr: prof_bo.get_base_pointer() as usize,
+            size: zeolite::workload_shave::SHAVE_PROFILING_BYTES as u64,
+        };
+        let mut queue = command_queue::create(
+            ctx.as_ref(),
+            Priority::Normal,
+            command_queue::mode_flags::DEFAULT,
+        )
+        .expect("VPUDeviceQueue::create failed");
+        let preemption_buffer = if ctx.is_preemption_buffer_supported() {
+            ctx.preemption_cache_acquire()
+        } else {
+            None
+        };
+        let mut all_ok = true;
+        let f16 = zeolite::workload_dpu::f16_bits_to_f32_pub;
+        for (i, x) in inputs.iter().enumerate() {
+            let (logits, npu_ms) = npu_head_logits(
+                ctx,
+                queue.as_mut(),
+                preemption_buffer.as_ref(),
+                &query,
+                &mut panes,
+                x,
+            );
+            // (1) the dataflow envelope, per pane
+            let mut pane_ok = true;
+            for p in 0..HEAD_PANES.len() {
+                let layers = head_pane_layers(HEAD_PANES[p].1);
+                let cfg = zeolite::workload_shave_act::FfnConfig {
+                    input_name: "input",
+                    output_name: "output",
+                    random_post_act_weights: false,
+                    sparse_feeds_act: false,
+                    real_mm_weights: Some(&pane_w[p..p + 1]),
+                };
+                let expected = zeolite::workload_shave_act::ffn_reference(&layers, x, &cfg);
+                // the pane's LIVE logits only (the pad tail is dropped
+                // from the concatenated vector)
+                let live = (HEAD_PANES[p].0 + HEAD_PANES[p].1).min(HEAD_VOCAB) - HEAD_PANES[p].0;
+                let got: Vec<u16> = logits[HEAD_PANES[p].0..HEAD_PANES[p].0 + live]
+                    .iter()
+                    .map(|&v| zeolite::workload_dpu::f32_to_f16_bits_generic_pub(v))
+                    .collect();
+                let expected = &expected[..live];
+                let mut max_ulp = 0u32;
+                let mut within16 = 0usize;
+                let mut nonfinite = 0usize;
+                let mut sign_flips = 0usize;
+                for (&a, &b) in got.iter().zip(expected.iter()) {
+                    if !f32::from_bits((a as u32) << 16).is_finite() {
+                        nonfinite += 1;
+                    }
+                    let u = ulp_of(a, b);
+                    if u == u32::MAX {
+                        sign_flips += 1;
+                    } else {
+                        max_ulp = max_ulp.max(u);
+                        if u <= 16 {
+                            within16 += 1;
+                        }
+                    }
+                }
+                let frac = within16 as f64 / expected.len() as f64;
+                let ok = nonfinite == 0 && frac >= 0.90;
+                pane_ok &= ok;
+                println!(
+                    "  input {i} pane {p} ({} logits): {} — within-16-ulp {:.3}, max ulp \
+                     {max_ulp}, sign flips {sign_flips}{}",
+                    expected.len(),
+                    if ok {
+                        "ENVELOPE WITHIN BOUNDS"
+                    } else {
+                        "ENVELOPE VIOLATED"
+                    },
+                    frac,
+                    if nonfinite > 0 {
+                        format!(", NON-FINITE ({nonfinite})")
+                    } else {
+                        String::new()
+                    }
+                );
+            }
+            // (2) the exact-host-head argmax + top-10 overlap
+            let exact = host_head_exact(x);
+            let pred_npu = zeolite::bookend::argmax(&logits);
+            let pred_ref = zeolite::bookend::argmax(&exact);
+            let top10 = |l: &[f32]| -> Vec<usize> {
+                let mut idx: Vec<usize> = (0..l.len()).collect();
+                idx.sort_by(|&a, &b| l[b].total_cmp(&l[a]));
+                idx.truncate(10);
+                idx
+            };
+            let tn = top10(&logits);
+            let te = top10(&exact);
+            let overlap = tn.iter().filter(|i| te.contains(i)).count();
+            let (mut mn, mut mx) = (f32::INFINITY, f32::NEG_INFINITY);
+            for &v in tn.iter().chain(te.iter()) {
+                let d = (logits[v] - exact[v]).abs();
+                mn = mn.min(d);
+                mx = mx.max(d);
+            }
+            let agree = pred_npu == pred_ref;
+            all_ok &= pane_ok && agree;
+            println!(
+                "  input {i}: argmax {} vs host-head {} {} (ref logit {:.4}, f16 logit {:.4}); \
+                 top10 overlap {overlap}/10, top-logit delta [{mn:.5}, {mx:.5}]; NPU head \
+                 {npu_ms:.1} ms",
+                pred_npu,
+                pred_ref,
+                if agree { "MATCH" } else { "MISMATCH" },
+                exact[pred_ref],
+                f16(zeolite::workload_dpu::f32_to_f16_bits_generic_pub(
+                    exact[pred_ref]
+                )),
+            );
+        }
+        all_ok
+    }));
+    matches!(result, Ok(true))
+}
+
 /// STAGE 18 — THE REAL-WEIGHT CHAINED DECODE STEP (token-real /
 /// prompt-real): token id → REAL embedding row → L chained full-width NPU
 /// layers (each with its REAL weights; sequential blobs, layer l's device
@@ -4740,6 +5234,7 @@ fn run_real_token_gate(
     seed: &[usize],
     vocab: Option<&std::collections::HashMap<usize, String>>,
     who: &str,
+    npu_head: bool,
 ) -> bool {
     // The token-real gate's established standard (stage 17) is the ARGMAX
     // MATCH + no non-finite outputs; the per-layer ulp envelope is
@@ -4788,21 +5283,24 @@ fn run_real_token_gate(
         let rws: Vec<_> = (0..layers).map(|l| model.layer_weights(l, spec)).collect();
         let deq_s = t_deq.elapsed().as_secs_f64();
         let final_gamma = model.final_norm_gamma();
-        // THE HOST HEAD (both sides share it — the sanctioned CPU head;
-        // the layer output is what the NPU computes): final RMSNorm (the
-        // pinned f16 model, the real gamma) then the full-vocab GEMV.
-        let host_head = |layer_out: &[u16]| -> Vec<f32> {
+        // THE HEAD. Host form (the default, the sanctioned CPU head):
+        // final RMSNorm (the pinned f16 model, the real gamma) then the
+        // full-vocab GEMV. NPU form (--npu-head, stage 22): the SAME
+        // host final norm (1536 elements — trivial) feeding the 3-pane
+        // streamed-GEMM blobs (docs/layer.md §8.7).
+        let final_norm = |layer_out: &[u16]| -> Vec<u16> {
             let f16 = zeolite::workload_dpu::f16_bits_to_f32_pub;
             let mut acc = 0.0f32;
             for &b in layer_out {
                 acc += f16(b) * f16(b);
             }
             acc += zeolite::workload_layer::LAYER_EPS;
-            let normed: Vec<u16> = (0..h)
+            (0..h)
                 .map(|i| rms_reference(layer_out[i], final_gamma[i], acc))
-                .collect();
-            model.lm_head_logits(&normed)
+                .collect()
         };
+        let host_head =
+            |layer_out: &[u16]| -> Vec<f32> { model.lm_head_logits(&final_norm(layer_out)) };
         let alloc = |bytes: usize| -> *mut c_void {
             let p = ctx.create_mem_alloc(
                 bytes,
@@ -4855,6 +5353,23 @@ fn run_real_token_gate(
             },
             peak_rss_gb()
         );
+        // THE NPU 3-PANE HEAD (stage 22, --npu-head): built from the
+        // same OV IR lm_head (dequant ~1 s + 3 blob builds ~2 s, once),
+        // the dequanted matrix dropped after the blobs carry their
+        // copies.
+        let mut head_panes = if npu_head {
+            let t_hd = std::time::Instant::now();
+            let pw = dequant_lm_head_panes(model);
+            let hp = build_head_panes(ctx, &pw);
+            println!(
+                "{who}: NPU head — 3 panes built in {:?} (peak RSS {:.2} GB)",
+                t_hd.elapsed(),
+                peak_rss_gb()
+            );
+            Some(hp)
+        } else {
+            None
+        };
         let arg_name = |p: &zeolite::elf_parser::GraphArgumentProperties| -> String {
             p.name
                 .iter()
@@ -5007,6 +5522,7 @@ fn run_real_token_gate(
         let mut npu_ms = 0.0f64;
         let mut ref_ms = 0.0f64;
         let mut head_ms = 0.0f64;
+        let mut head_npu_ms = 0.0f64;
         for t in 0..steps {
             if t < seed.len() {
                 token_id = seed[t];
@@ -5099,8 +5615,25 @@ fn run_real_token_gate(
             // THE HEAD, both sides (the hw chain's final hidden state vs
             // the reference chain's)
             let t_head = std::time::Instant::now();
-            let logits_hw = host_head(&cur_hw);
-            head_ms += t_head.elapsed().as_secs_f64() * 1000.0;
+            let (logits_hw, head_npu_step_ms) = match &mut head_panes {
+                Some(hp) => {
+                    let normed = final_norm(&cur_hw);
+                    let (l, ms) = npu_head_logits(
+                        ctx,
+                        queue.as_mut(),
+                        preemption_buffer.as_ref(),
+                        &query,
+                        hp,
+                        &normed,
+                    );
+                    (l, Some(ms))
+                }
+                None => (host_head(&cur_hw), None),
+            };
+            match head_npu_step_ms {
+                Some(ms) => head_npu_ms += ms,
+                None => head_ms += t_head.elapsed().as_secs_f64() * 1000.0,
+            }
             let logits_ref = host_head(&cur_ref);
             let pred_hw = zeolite::bookend::argmax(&logits_hw);
             let pred_ref = zeolite::bookend::argmax(&logits_ref);
@@ -5161,10 +5694,19 @@ fn run_real_token_gate(
         }
         println!(
             "{who}: {steps} steps x {layers} layers — {:.2} ms/layer-submit NPU, {:.0} ms/step \
-             reference, {:.0} ms/step host head, wall {:?} ({}), peak RSS {:.2} GB",
+             reference, {} head {:.0} ms/step, wall {:?} ({}), peak RSS {:.2} GB",
             npu_ms / (steps * layers).max(1) as f64,
             ref_ms / steps.max(1) as f64,
-            head_ms / steps.max(1) as f64,
+            if head_panes.is_some() {
+                "NPU 3-pane"
+            } else {
+                "host"
+            },
+            if head_panes.is_some() {
+                head_npu_ms / steps.max(1) as f64
+            } else {
+                head_ms / steps.max(1) as f64
+            },
             t_all.elapsed(),
             if cfg!(debug_assertions) {
                 "debug"

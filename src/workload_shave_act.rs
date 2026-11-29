@@ -911,6 +911,14 @@ pub struct FfnConfig<'a> {
     /// dyadic rows everywhere (the honest diagnostic — the exec
     /// harness reports the mismatch count, expected 1-ulp class).
     pub random_post_act_weights: bool,
+    /// REAL WEIGHTS (the lm_head pane path, stage 22): when set, GEMM
+    /// layer j's weight at [n][k] is `real_mm_weights[j][n*K + k]` (f16
+    /// bits, row-major [N][K]) — the dequanted real matrix, used
+    /// IDENTICALLY by the blob builder and `ffn_reference` (the honest
+    /// model: real-fractional rows make the f32 accumulation
+    /// order-dependent — the stage-14 GEMV-order class, envelope-gated,
+    /// never bit-exact). The act-kernel integer classes do not apply.
+    pub real_mm_weights: Option<&'a [Vec<u16>]>,
     /// RUNG 1b (gate c): GEMM layers whose OUTPUT feeds an act kernel
     /// use the SPARSE integer class — <=4 nonzeros in {-1, +1} per row
     /// (hot positions keyed by (j, n)) — so the row sum stays an
@@ -933,6 +941,7 @@ impl<'a> Default for FfnConfig<'a> {
             output_name: "output",
             random_post_act_weights: false,
             sparse_feeds_act: false,
+            real_mm_weights: None,
         }
     }
 }
@@ -951,6 +960,23 @@ impl<'a> Default for FfnConfig<'a> {
 ///   `random_post_act_weights` (the honest diagnostic).
 /// - Every other layer uses the rung-1 dyadic class.
 pub fn ffn_weight(layers: &[FfnLayer], j: usize, n: usize, k: usize, cfg: &FfnConfig) -> f32 {
+    // REAL WEIGHTS (stage 22): the dequanted f16 matrix — returned as
+    // the exact f32 value of the f16 bits (lossless; the emission sites
+    // round-trip it back to the SAME bits, the reference multiplies the
+    // exact value). Dimension-checked once per call — cheap and catches
+    // pad/shape mistakes at build time.
+    if let Some(ws) = cfg.real_mm_weights {
+        let w = &ws[j];
+        assert_eq!(
+            w.len(),
+            layers[j].n() * layers[j].k(),
+            "real weight matrix {j}: {} elements != {}x{} (row-major [N][K] required)",
+            w.len(),
+            layers[j].n(),
+            layers[j].k()
+        );
+        return crate::workload_dpu::f16_bits_to_f32_pub(w[n * layers[j].k() + k]);
+    }
     let feeds_act = layers
         .get(j + 1)
         .map(|l| {
@@ -4003,6 +4029,54 @@ mod tests {
         assert!(nonzeros > 190);
     }
 
+    /// STAGE 22 — the REAL-WEIGHT class: `real_mm_weights` overrides
+    /// every pseudorandom class; `ffn_weight` returns the exact f32
+    /// value of the f16 bits (so the blob's KG data round-trips to the
+    /// SAME bits), and `ffn_reference` models the dataflow (k-ascending
+    /// f32 accumulation, one PPE f16 round per output — the streamed
+    /// single-K-chunk form the lm_head panes use).
+    #[test]
+    fn ffn_real_weights_reference() {
+        use crate::workload_dpu::{f16_bits_to_f32_pub, f32_to_f16_bits_generic_pub};
+        let layers = vec![FfnLayer::MatMul(DpuMatMulSpec {
+            m: 1,
+            k: 64,
+            n: 32,
+            stream: Some(16),
+        })];
+        // real-fractional weights (the u8-pc dequant class: f16 values
+        // with full mantissas) + a real-fractional input
+        let w: Vec<u16> = (0..32 * 64)
+            .map(|i| f32_to_f16_bits_generic_pub(((i as i32 % 37) as f32 - 18.0) / 7.0))
+            .collect();
+        let x: Vec<u16> = (0..64)
+            .map(|i| f32_to_f16_bits_generic_pub(((i as i32 % 11) as f32 - 5.0) / 3.0))
+            .collect();
+        let cfg = FfnConfig {
+            real_mm_weights: Some(&[w.clone()]),
+            ..Default::default()
+        };
+        // ffn_weight consults the real matrix at [n][k]
+        for n in [0usize, 5, 31] {
+            for k in [0usize, 17, 63] {
+                assert_eq!(
+                    ffn_weight(&layers, 0, n, k, &cfg),
+                    f16_bits_to_f32_pub(w[n * 64 + k])
+                );
+            }
+        }
+        // the reference = the dataflow model, hand-computed
+        let got = ffn_reference(&layers, &x, &cfg);
+        assert_eq!(got.len(), 32);
+        for n in 0..32 {
+            let mut acc = 0.0f32;
+            for k in 0..64 {
+                acc += f16_bits_to_f32_pub(w[n * 64 + k]) * f16_bits_to_f32_pub(x[k]);
+            }
+            assert_eq!(got[n], f32_to_f16_bits_generic_pub(acc), "row {n}");
+        }
+    }
+
     #[test]
     fn reference_values() {
         // swish(0) = 0 in every model; swish(large) ~ x.
@@ -4605,6 +4679,7 @@ mod tests {
             output_name: "output",
             random_post_act_weights: false,
             sparse_feeds_act: true,
+            real_mm_weights: None,
         };
         let blob = crate::workload_shave_act::build_ffn_blob(&layers, &cfg);
         std::fs::write("/tmp/opencode/ffn_many.blob", &blob).unwrap();
