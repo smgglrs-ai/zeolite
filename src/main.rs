@@ -939,6 +939,14 @@ fn main() {
             // [1,K]->[1,N]->[1,K2... the pair is [KxN, NxM] comma-sep,
             // e.g. "1536x192,192x1536" — the Qwen FFN GEMM pair at the
             // largest CMX-resident intermediate).
+            // ZEOLITE_MM_I4=1 (stage17-int4) emits the weights in the
+            // oracle-derived NATIVE INT4 KG format (wmode=I4, per-tensor
+            // scale in the KG table, HALF the weight bytes —
+            // src/kg_i4.rs); ZEOLITE_MM_I4=<scale> picks the scale. The
+            // CPU reference switches to the dequantized-code model, so
+            // the run verifies the i4 class end-to-end: THE FIRST
+            // HARDWARE GATE of the int4 format (recorded follow-up —
+            // this session has no device).
             let layers: Vec<zeolite::workload_dpu_mm::DpuMatMulSpec> =
                 if let Ok(v) = std::env::var("ZEOLITE_MM_PAIR") {
                     v.split(',')

@@ -403,6 +403,35 @@ pub fn mm_weight(layer: usize, n: usize, k: usize) -> f32 {
     (((state >> 8) % 17) as i32 - 8) as f32 / 256.0
 }
 
+/// The int4 weight-class probe hook (stage17-int4): ZEOLITE_MM_I4=1
+/// (or =<scale>) emits the GEMM's KG data/table in the oracle-derived
+/// native int4 format (src/kg_i4.rs — wmode=I4, per-tensor scale in the
+/// KG table word 2, i4 two's-complement nibbles) and switches the CPU
+/// reference to the dequantized-weight model. Unset = the f16 class,
+/// byte-identical to the pre-stage17 emission. The same env is read by
+/// the blob builder and the reference so the two always agree.
+///
+/// The default scale 2^-8 matches `mm_weight`'s dyadic contract
+/// (weights = integer/256 in [-8, 8]): the i4 codes are the integer
+/// weights, clamped at the +8.0 endpoint (mm_weight's %17 range
+/// includes 16 -> +8.0 -> code +7) — a deterministic, reference-modeled
+/// clamp.
+pub fn mm_i4_scale() -> Option<f32> {
+    let v = std::env::var("ZEOLITE_MM_I4").ok()?;
+    if v == "1" {
+        return Some(1.0 / 256.0);
+    }
+    v.parse::<f32>().ok().filter(|s| *s > 0.0)
+}
+
+/// The effective (dequantized) weight under the i4 class: the quantized
+/// code times the scale — what the DPU MAC computes against (the code
+/// sign-extended, the scale applied by the PPE FP pipeline after the
+/// accumulation).
+pub fn mm_weight_eff(layer: usize, n: usize, k: usize, scale: f32) -> f32 {
+    crate::kg_i4::i4_code(mm_weight(layer, n, k), scale) as f32 * scale
+}
+
 /// The chained-GEMV CPU reference under the actual dataflow's numerics:
 /// per layer, per output, f32 accumulation over each K chunk (exact for
 /// the integer contract), each PARTIAL rounded to f16 by its PPE, the
@@ -410,6 +439,16 @@ pub fn mm_weight(layer: usize, n: usize, k: usize) -> f32 {
 /// is exact in f32 — this is IEEE f16 addition), matching the K-split
 /// eltwise add. Unsplit layers: a single f32->f16 round.
 pub fn matmul_reference(layers: &[DpuMatMulSpec], input_f16: &[u16]) -> Vec<u16> {
+    matmul_reference_impl(layers, input_f16, mm_i4_scale())
+}
+
+/// The reference under an EXPLICIT weight class (the test entry — no
+/// env): `None` = f16 weights, `Some(s)` = the i4 codes x scale model.
+pub fn matmul_reference_impl(
+    layers: &[DpuMatMulSpec],
+    input_f16: &[u16],
+    i4_scale: Option<f32>,
+) -> Vec<u16> {
     let f16 = |h: u16| crate::workload_dpu::f16_bits_to_f32_pub(h);
     let to_f16 = |x: f32| crate::workload_dpu::f32_to_f16_bits_generic_pub(x);
     // M rows processed independently (each row is its own GEMV against
@@ -426,6 +465,14 @@ pub fn matmul_reference(layers: &[DpuMatMulSpec], input_f16: &[u16]) -> Vec<u16>
             assert_eq!(row.len(), mm.k, "layer {j} input width");
             let chunks = mm.k_chunks();
             // partial[p][n] = the f16-rounded partial sum over chunk p.
+            // i4 class (stage17-int4): the MAC runs on the QUANTIZED
+            // codes and the PPE applies the per-tensor scale after the
+            // accumulation (the KG table word 2) — p[n] = f16((Σ q·x)·s).
+            let i4s = i4_scale;
+            let w = |n: usize, k: usize| match i4s {
+                Some(s) => crate::kg_i4::i4_code(mm_weight(j, n, k), s) as f32,
+                None => mm_weight(j, n, k),
+            };
             let mut partials: Vec<Vec<u16>> = Vec::with_capacity(chunks.len());
             let mut off = 0usize;
             for &c in &chunks {
@@ -433,9 +480,12 @@ pub fn matmul_reference(layers: &[DpuMatMulSpec], input_f16: &[u16]) -> Vec<u16>
                 for n in 0..mm.n {
                     let mut acc = 0.0f32;
                     for k in 0..c {
-                        acc += mm_weight(j, n, off + k) * f16(row[off + k]);
+                        acc += w(n, off + k) * f16(row[off + k]);
                     }
-                    p[n] = to_f16(acc);
+                    p[n] = to_f16(match i4s {
+                        Some(s) => acc * s,
+                        None => acc,
+                    });
                 }
                 partials.push(p);
                 off += c;
@@ -484,6 +534,17 @@ pub fn matmul_reference(layers: &[DpuMatMulSpec], input_f16: &[u16]) -> Vec<u16>
 ///       b_final = the terminal barrier)
 /// ```
 pub fn build_dpu_mm_blob(layers: &[DpuMatMulSpec], cfg: &DpuGenConfig) -> Vec<u8> {
+    build_dpu_mm_blob_impl(layers, cfg, mm_i4_scale())
+}
+
+/// The blob builder under an EXPLICIT weight class (the test entry —
+/// no env): `None` = the f16 class (byte-identical to the pre-stage17
+/// emission), `Some(s)` = the oracle-derived int4 KG format.
+pub fn build_dpu_mm_blob_impl(
+    layers: &[DpuMatMulSpec],
+    cfg: &DpuGenConfig,
+    i4_scale: Option<f32>,
+) -> Vec<u8> {
     assert!(!layers.is_empty(), "at least one GEMM layer");
     for (j, mm) in layers.iter().enumerate() {
         assert!(
@@ -564,7 +625,15 @@ pub fn build_dpu_mm_blob(layers: &[DpuMatMulSpec], cfg: &DpuGenConfig) -> Vec<u8
             let odu = next(mm.m.max(1) * align_up(mm.n, 16) * 2);
             let kg_count = align_up(mm.n.max(1), 16);
             let kg_table = next(kg_count * 16);
-            let kg_data = next(kg_count * chunk * 2);
+            // i4 class (stage17-int4): the per-OC KG data set is
+            // align16(ceil(chunk/2)) bytes instead of chunk*2 — HALF the
+            // f16 footprint (the whole point: the weight-stream traffic
+            // halves).
+            let kg_data_bytes = match i4_scale {
+                Some(_) => crate::kg_i4::kg_set_stride(chunk),
+                None => chunk * 2,
+            };
+            let kg_data = next(kg_count * kg_data_bytes);
             partials.push(DpuCmxPlan {
                 invariant_addr: 0x4020_6540,
                 invariant_count: 0,
@@ -605,28 +674,51 @@ pub fn build_dpu_mm_blob(layers: &[DpuMatMulSpec], cfg: &DpuGenConfig) -> Vec<u8
     );
 
     // --- the constant section: per partial KG data + table -------------------
+    // (i4_scale defined at the top of the builder — the CMX plan and the
+    // invariant below read it too.)
     let mut constant: Vec<u8> = Vec::new();
     for (j, mm) in layers.iter().enumerate() {
         let mut pj = Vec::new();
         let mut k_off = 0usize;
         for &chunk in &chunks[j] {
             let kg_count = align_up(mm.n.max(1), 16);
-            let kg_stride = chunk * 2; // 1x1 kernel: IC_stored = chunk (a multiple of 16)
+            let kg_stride = match i4_scale {
+                // 1x1 kernel: IC_stored = chunk (a multiple of 16)
+                Some(_) => crate::kg_i4::kg_set_stride(chunk),
+                None => chunk * 2,
+            };
             let kg_data_off = align_up(constant.len(), 64);
             constant.resize(kg_data_off + kg_count * kg_stride, 0);
             for n in 0..mm.n {
                 for k in 0..chunk {
-                    let off = kg_data_off + kg_stride * n + 2 * k;
-                    let bits = crate::workload_dpu::f32_to_f16_bits_generic_pub(mm_weight(
-                        j,
-                        n,
-                        k_off + k,
-                    ));
-                    constant[off..off + 2].copy_from_slice(&bits.to_le_bytes());
+                    let off = kg_data_off + kg_stride * n;
+                    match i4_scale {
+                        Some(s) => {
+                            // codes[kk*16 + i]: kk = the 1x1 kernel's single
+                            // position, i = the k index (the z-line channel)
+                            let code = crate::kg_i4::i4_code(mm_weight(j, n, k_off + k), s);
+                            let byte = off + k / 2;
+                            if k % 2 == 0 {
+                                constant[byte] |= (code & 0xF) as u8;
+                            } else {
+                                constant[byte] |= ((code & 0xF) as u8) << 4;
+                            }
+                        }
+                        None => {
+                            let bits = crate::workload_dpu::f32_to_f16_bits_generic_pub(mm_weight(
+                                j,
+                                n,
+                                k_off + k,
+                            ));
+                            constant[off + 2 * k..off + 2 * k + 2]
+                                .copy_from_slice(&bits.to_le_bytes());
+                        }
+                    }
                 }
             }
             // KG table: {data_off relative to wt_base (= kg_data_off in the
-            // CMX plan = 0x240 + stride*n); sparsity 0xFFFFFF; scale 1.0; 0}.
+            // CMX plan = 0x240 + stride*n); sparsity 0xFFFFFF; scale (1.0
+            // f16 / the i4 per-tensor dequant scale); 0}.
             let kg_table_off = align_up(constant.len(), 64);
             constant.resize(kg_table_off + kg_count * 16, 0);
             for e in 0..kg_count {
@@ -634,7 +726,8 @@ pub fn build_dpu_mm_blob(layers: &[DpuMatMulSpec], cfg: &DpuGenConfig) -> Vec<u8
                 let data_off = 0x240 + kg_stride * e;
                 constant[off..off + 4].copy_from_slice(&(data_off as u32).to_le_bytes());
                 constant[off + 4..off + 8].copy_from_slice(&0x00ff_ffffu32.to_le_bytes());
-                constant[off + 8..off + 12].copy_from_slice(&1.0f32.to_le_bytes());
+                let scale_word = i4_scale.unwrap_or(1.0);
+                constant[off + 8..off + 12].copy_from_slice(&scale_word.to_le_bytes());
                 constant[off + 12..off + 16].copy_from_slice(&0u32.to_le_bytes());
             }
             pj.push(MmKgPlacement {
@@ -733,7 +826,15 @@ pub fn build_dpu_mm_blob(layers: &[DpuMatMulSpec], cfg: &DpuGenConfig) -> Vec<u8
                     None
                 },
             };
-            let inv = gen_conv_invariant(&spec, &plans[j].partials[p], &task, &spec.tiles()[0]);
+            let mut inv = gen_conv_invariant(&spec, &plans[j].partials[p], &task, &spec.tiles()[0]);
+            // i4 class (stage17-int4): wmode = I4 — the ONLY register
+            // delta vs the f16 conv (the oracle's mode-6 invariant:
+            // tensor_mode 0x03350800 -> 0x03350803, every other field
+            // identical; lowerToRegCommonIDUWeightsOp,
+            // lower_to_registers.hpp:274-275).
+            if i4_scale.is_some() {
+                inv.registers.tensor_mode |= crate::kg_i4::WMODE_I4;
+            }
             invariant_blobs.push(to_bytes_inv(&inv));
             let var = gen_conv_variant(&spec, &plans[j].partials[p], &task, &spec.tiles()[0]);
             variant_blobs.push((var_slot, to_bytes_var(&var)));
@@ -1882,4 +1983,135 @@ mod tests {
         assert_eq!(u32_at(vb, 188), 0x3f60, "weight_start = A>>4");
         assert_eq!(u32_at(vb, 172), 63 << 13, "te_end z = 63");
     }
+}
+
+/// STAGE17-INT4 — the i4 weight class in the M-GEMM blob: the KG
+/// data/table bytes, the wmode register delta and the reference
+/// model, all against the f16 class at the same shape.
+#[test]
+fn mm_i4_blob_and_reference() {
+    use crate::elf::ElfFile;
+    let cfg = DpuGenConfig {
+        input_name: "input",
+        output_name: "output",
+    };
+    let layers = [DpuMatMulSpec {
+        m: 1,
+        k: 64,
+        n: 32,
+        stream: None,
+    }];
+    let f16_blob = build_dpu_mm_blob_impl(&layers, &cfg, None);
+    let i4_blob = build_dpu_mm_blob_impl(&layers, &cfg, Some(1.0 / 256.0));
+
+    // (a) the blobs differ (the KG bytes + wmode), and the i4 KG
+    // data is HALF the f16 footprint: 32 sets x (32 vs 64) B.
+    assert_ne!(f16_blob, i4_blob);
+    let const_len = |b: &Vec<u8>| -> usize {
+        let elf = ElfFile::parse(b).unwrap();
+        elf.find("buffer.Constant.0.constant").unwrap().data.len()
+    };
+    let (lc_f16, lc_i4) = (const_len(&f16_blob), const_len(&i4_blob));
+    assert_eq!(
+        lc_f16 - lc_i4,
+        32 * (128 - 32),
+        "the i4 KG data halves (f16 stride 128 -> i4 32)"
+    );
+
+    // (b) the i4 blob's constant section: the KG table scale word
+    // carries the per-tensor dequant scale (2^-8), the data pointers
+    // step the align16(ceil(K/2)) set stride, and the KG data is
+    // EXACTLY our kg_i4 packing of the quantized mm_weight codes.
+    let c: Vec<u8> = {
+        let elf = ElfFile::parse(&i4_blob).unwrap();
+        elf.find("buffer.Constant.0.constant")
+            .unwrap()
+            .data
+            .to_vec()
+    };
+    let stride = crate::kg_i4::kg_set_stride(64);
+    // the constant layout: [pad | KG data | KG table] — the table is
+    // the last align16(N)*16 bytes
+    let kg_count = 32usize;
+    let table_off = c.len() - kg_count * 16;
+    for e in 0..kg_count {
+        let (ptr, sp, sc, bi) = (
+            u32::from_le_bytes(
+                c[table_off + e * 16..table_off + e * 16 + 4]
+                    .try_into()
+                    .unwrap(),
+            ),
+            u32::from_le_bytes(
+                c[table_off + e * 16 + 4..table_off + e * 16 + 8]
+                    .try_into()
+                    .unwrap(),
+            ),
+            u32::from_le_bytes(
+                c[table_off + e * 16 + 8..table_off + e * 16 + 12]
+                    .try_into()
+                    .unwrap(),
+            ),
+            u32::from_le_bytes(
+                c[table_off + e * 16 + 12..table_off + e * 16 + 16]
+                    .try_into()
+                    .unwrap(),
+            ),
+        );
+        assert_eq!(ptr as usize, 0x240 + stride * e, "entry {e} ptr");
+        assert_eq!(sp, crate::kg_i4::SPARSITY_PTR_WHEN_NO_SPARSITY);
+        assert_eq!(sc, (1.0f32 / 256.0).to_bits(), "entry {e} scale word");
+        assert_eq!(bi, 0);
+    }
+    // the data region begins after the pad; the first set's bytes =
+    // pack(quantize(mm_weight(0, 0, 0..64)))
+    let mut codes = vec![0i8; 64];
+    for k in 0..64 {
+        codes[k] = crate::kg_i4::i4_code(mm_weight(0, 0, k), 1.0 / 256.0);
+    }
+    let packed = crate::kg_i4::pack_i4_set(&codes);
+    let data_off = table_off - kg_count * stride;
+    assert_eq!(&c[data_off..data_off + stride], &packed[..], "KG set 0");
+
+    // (c) the invariant: wmode = I4 (3) — the ONLY tensor_mode delta
+    // vs the f16 blob's task (the oracle's 0x...800 -> 0x...803).
+    let inv_of = |b: &Vec<u8>| -> u32 {
+        let d = ElfFile::parse(b)
+            .unwrap()
+            .find("task.dpu.invariant.0.0")
+            .unwrap()
+            .data
+            .to_vec();
+        u32::from_le_bytes(d[52..56].try_into().unwrap())
+    };
+    let (tm_f16, tm_i4) = (inv_of(&f16_blob), inv_of(&i4_blob));
+    assert_eq!(tm_f16 & 0xF, 0, "f16 class wmode");
+    assert_eq!(tm_i4 & 0xF, crate::kg_i4::WMODE_I4, "i4 class wmode");
+    assert_eq!(tm_i4 & !0xF, tm_f16 & !0xF, "no other tensor_mode delta");
+
+    // (d) the reference model: at scale 2^-8 the i4 codes are the
+    // integer mm_weight values CLAMPED to [-8, 7] (mm_weight's
+    // range includes +8.0 exactly — the %17 endpoint — which clamps
+    // to +7, a real property of the class). Hand-check the model:
+    // out[n] = f16((Σ clamp(int(w),-8,7)·x) · 2^-8).
+    let input: Vec<u16> = (0..64)
+        .map(|i| crate::workload_dpu::f32_to_f16_bits_generic_pub((i % 9) as f32 - 4.0))
+        .collect();
+    let r_i4 = matmul_reference_impl(&layers, &input, Some(1.0 / 256.0));
+    let f32v = |h: u16| crate::workload_dpu::f16_bits_to_f32_pub(h);
+    let f16 = |x: f32| crate::workload_dpu::f32_to_f16_bits_generic_pub(x);
+    for n in 0..32 {
+        let mut acc = 0.0f32;
+        for k in 0..64 {
+            let q = crate::kg_i4::i4_code(mm_weight(0, n, k), 1.0 / 256.0);
+            acc += (q as f32) * f32v(input[k]);
+        }
+        assert_eq!(
+            r_i4[n],
+            f16(acc * (1.0 / 256.0)),
+            "out[{n}] vs the hand model"
+        );
+    }
+    // and a coarse scale genuinely quantizes (the codes clamp hard)
+    let r_q = matmul_reference_impl(&layers, &input, Some(4.0));
+    assert_ne!(r_i4, r_q);
 }

@@ -10,6 +10,7 @@ pub mod device;
 pub mod elf;
 pub mod elf_parser;
 pub mod fw;
+pub mod kg_i4;
 pub mod l0;
 pub mod onnx;
 pub mod ov_model;
