@@ -1778,3 +1778,65 @@ stage + 4 lib tests (the firing forms + the two SW-fallback
 derivations + the KG byte form); 766 tests green; fmt clean;
 `zeolite blob` sha256 795525b2…c96 unchanged; all five goldens
 verified against manifest.json. See docs/vpux-wave7-nce-report.md.
+
+## Stage 24-ieres — the IE-tail residual, LEDGER STAGE 2a (wave 7 session 3, branch stage24-ieres)
+
+**THE GATE FIRES: ConvertIEToVPUNCE is no longer a corpus no-op** —
+mnist-12 carries VPU.NCEConvolution ×2 + VPU.NCEEltwise ×1, zdec2
+carries VPU.NCEEltwise ×4 (its every Add) after the translated
+stage-2a members run at their pinned positions; every mnist
+NCEConvolution carries the KG weights table with the golden word form
+(sparsity 0x00FFFFFF, scale 0x3F800000, bias 0, per-OC data-offset
+stepping). Gate: `stage_2a_expansion_flips_the_nce_no_op`
+(tests/vpux_wave7_nce_check.rs).
+
+- **The reorder-fold caveat FIXED** (canonicalizer.rs
+  `reorder_content_bytes`): reorder.cpp:60-64's const half MATERIALIZES
+  the permuted content window — the substrate previously carried the
+  bytes unpermuted (load-bearing the moment a conv fires: the KG
+  builder reads the filter content in the declared order — which is
+  NOW).
+- **propagate-mem-permute-through-softmax TRANSLATED** (236 l, both
+  patterns + the order algebra + the MemPermute type inference; the
+  shared substrate helpers landed in the pass module).
+- **expand-activation-channels TRANSLATED** (the corpus-relevant
+  surface of the 845 l + expand_utils): the arch37xx
+  AlignedChannelsOpModel legality + VPUIP::NCEInvariant::verifyChannels
+  + generalRewrite + the Convolution/MaxPool8/Add/SoftMax/MatMul
+  rewriters + the byte-level const expand fold; the corpus-irrelevant
+  rewriters fail LOUDLY (applyFullConversion semantics).
+- **The 2nd propagate-affine-reshape site WIRED** (pipelines.cpp:115;
+  the 3rd recorded in the DimensionAlignment gap) — the mission's
+  named "2nd PAR".
+- **IE.Expand/Slice → VPU renames** (convert_layers_to_VPU.td
+  :1510-1526/:1483-1494) — unreachable before stage 2a.
+- **EVIDENCE CORRECTION**: fuse-add-to-conv-bias is NPU60XX-ONLY
+  (NPU60XX pipelines.cpp:31) — it does not run on the NPU40XX target;
+  the mission's named item is a no-op by config.
+- **The wave-6 monolithic optimize-mempermute gap SPLIT** into the
+  per-member pinned list (pipelines.cpp:94-122 + :306-341 member by
+  member, option defaults resolved — all TRUE on DefaultHW 40XX).
+- **The reference developer build** (the dump infrastructure):
+  OpenVINO @ 88f8c6bf7c46 + npu_compiler @ 0ce4ad625
+  developer-build-release (VPUX_DEVELOPER_BUILD=1 — the release wheel
+  .so compiles IE_NPU_IR_PRINTING_* out, developer_config.cpp:37-50,
+  empirically confirmed); two semantics-free build-config patches
+  (restricted-PATH valgrind cache fix + GCC 16.2 -Werror false
+  positives); `scripts/vpux-refdump.sh` + `scripts/vpux-refdump-diff.py`
+  ready — the .so final link was in flight at session end, the dump
+  run is the first follow-up (the diff IS the remaining work list).
+- **The honest residual**: the MemPermute positioning/processing tail
+  (move-permute-post-eltwise / before-op / through-eltwise /
+  adjust-around-op / mem-permute-processing), optimize-slice-expand
+  (the surviving Expand/Slice pairs: mnist 4+2, zdec2 8+4), the
+  adjust-input-shape family, mnist's 2 remaining VPU.Add — all gaps
+  with per-member citations in `build_ie_pipeline_40xx`.
+
+**Gates**: the flip gate + the KG byte check
+(tests/vpux_wave7_nce_check.rs, 6 tests) + 7 lib tests (3 softmax + 4
+expansion) + the reorder-fold test; 754 lib tests + all 13 test
+binaries green; the wave-4 pinned-count gate re-derived 25→36; fmt;
+`zeolite blob` sha256 795525b2…c96 unchanged; all five goldens
+verified against manifest.json (zattn-m4.xml clobbered by a mis-aimed
+`zeolite blob` and RESTORED byte-exact from the `zoracle_attn 2`
+generator). See docs/vpux-wave7-stage2a-report.md.
