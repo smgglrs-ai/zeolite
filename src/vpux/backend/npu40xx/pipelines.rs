@@ -187,17 +187,17 @@ pub fn build_vpuip_default_hw_pipeline_40xx(
         "VPUIP.OptimizeConvertDMAOp",
         "dialect/VPUIP/transforms/passes/optimize_convert_dma_op.cpp",
     ));
-    // :112-114 ConvertToDMA (enableOpsAsDMA = true)
+    // enableOpsAsDMA = true)
     if options.enable_ops_as_dma {
         v.push(gap(
             "VPUIP.ConvertToDMA",
             "dialect/VPUIP/transforms/passes/convert_to_dma.cpp",
         ));
     }
-    v.push(gap(
-        "VPUIP.AddCopyBetweenSWKernelsAndNetworkIO",
-        "dialect/VPUIP/transforms/passes/add_copy_between_swkernels_and_network_io.cpp",
-    ));
+    // :100 — the io-copy insertion (TRANSLATED, wave 9)
+    v.push(BackendEntry::Pass(Box::new(
+        crate::vpux::backend::vpux_ip::AddCopyBetweenSWKernelsAndNetworkIOPass,
+    )));
     v.push(gap(
         "VPUIP.ConvertVPUIPCopyToSWCopy",
         "dialect/VPUIP/transforms/passes/convert_vpui_copy_to_sw_copy.cpp",
@@ -217,13 +217,22 @@ pub fn build_vpuip_default_hw_pipeline_40xx(
     ));
     // :136-138 — Swizzling (enableWeightsSwizzling/ActivationSwizzling
     // default off)
-    // :145-147 — LegalizeRepeatingFuncCalls SKIPPED (DebatcherOptions::
-    // isAvailable false for the default batch compile)
-    v.push(canon()); // :148
+    // :125-127 — LegalizeRepeatingFuncCalls RUNS for the default compile:
+    // the guard is `if (!DebatcherOptions::isAvailable(options))` —
+    // debatch is NOT available for a plain (non-batch) vcl compile, so
+    // the pass is ADDED (the wave-6 pin had this inverted). On the
+    // corpus it is a provable no-op: the pass roots on funcs with
+    // MULTIPLE call sites (legalize_repeating_func_calls.cpp walks
+    // func.call ops) and the corpus networks have none.
     v.push(gap(
-        "VPUIP.ConvertTransferOpsToDMAs",
-        "dialect/VPUIP/transforms/passes/convert_transfer_ops_to_dmas.cpp",
+        "VPUIP.LegalizeRepeatingFuncCalls",
+        "dialect/VPUIP/transforms/passes/legalize_repeating_func_calls.cpp — runs for the default (see note); corpus no-op (no func.call ops)",
     ));
+    v.push(canon()); // :128
+                     // :130 — the transfer-op → DMA conversion (TRANSLATED, wave 9)
+    v.push(BackendEntry::Pass(Box::new(
+        crate::vpux::backend::vpux_ip::ConvertTransferOpsToDMAsPass,
+    )));
     v.push(gap(
         "VPUIP.LegalizeStridedDMAs",
         "dialect/VPUIP/transforms/passes/legalize_strided_dmas.cpp",

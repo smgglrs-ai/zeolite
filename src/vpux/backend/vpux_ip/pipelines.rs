@@ -51,11 +51,12 @@ pub fn build_hardware_adaptation_pipeline() -> Vec<BackendEntry> {
             "dialect/VPUIP/transforms/passes/linearize_call_ops.cpp",
             6,
         ),
-        gap(
-            "VPUIP.ConvertAsyncOpsToTasks",
-            "dialect/VPUIP/transforms/passes/convert_async_ops_to_tasks.cpp",
-            6,
-        ),
+        // :36 — TRANSLATED (wave 6). Wave 9 note: the two loud members
+        // before it (BreakDataFlow, ConvertAllocationsToDeclarations)
+        // are SKIPPED by the tail runner — the translated
+        // ConvertAsyncOpsToTasks runs on the alloc form, exactly the
+        // wave-8 chain's proven shape.
+        BackendEntry::Pass(Box::new(ConvertAsyncOpsToTasksPass)),
         // :38-39 — canonicalize BEFORE the declaration insertion (the
         // boundary casts on function outputs must fold first — the
         // reference's own comment)

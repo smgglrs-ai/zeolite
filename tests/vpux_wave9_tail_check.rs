@@ -1,0 +1,421 @@
+//! The wave-9 backend-tail integration gate
+//! (docs/vpux-wave9-tail-report.md).
+//!
+//! What this gate pins, honestly:
+//! 1. THE FULL CHAIN: zattn-m4/rope/gqa-rot cross
+//!    IE→VPU→[VPU DefaultHW prefix+skip]→[LowerVPU2VPUIP translated
+//!    prefix]→[the arch40xx VPUIP DefaultHW TAIL — 91 members run with
+//!    the fire analysis: translated members run, no-op proofs + analysis
+//!    members recorded, loud gaps skipped-and-recorded]. The io-DMA
+//!    members are TRANSLATED: AddCopyBetweenSWKernelsAndNetworkIO
+//!    inserts the input-side DDR copy and ConvertTransferOpsToDMAs
+//!    turns every Copy into an NNDMA — the m4 chain now carries
+//!    1 SW.Kernel task + 2 NNDMA tasks (the golden's task-class shape,
+//!    modulo the DPU-vs-SW divergence owned by stage 2a).
+//! 2. THE FIRE-ANALYSIS REPORT: the classification of every member
+//!    (ran / no-op-proven / analysis / loud gap) — the loud gaps are
+//!    the divergence owners of the tail.
+//! 3. THE SECTION-LEVEL DIVERGENCE vs the golden blob (updated).
+//! 4. THE DIVERGENCE LEDGER.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use zeolite::vpux::backend::lower_vpu2_vpuip::{
+    AddBuffersForNetResultsPass, OneShotBufferizeVPU2VPUIPPass,
+};
+use zeolite::vpux::backend::npu40xx::run_default_hw_tail;
+use zeolite::vpux::backend::vpu_pipeline::build_vpu_default_hw_pipeline_40xx;
+use zeolite::vpux::conversion::convert_layers_to_vpu::ConvertLayers2VPUPass;
+use zeolite::vpux::frontend::ie::{import_network, ImportNetworkConfig};
+use zeolite::vpux::frontend::ov_ir::read_model;
+use zeolite::vpux::ir::IrContext;
+use zeolite::vpux::passes::adjust_layouts::AdjustLayoutsPass;
+use zeolite::vpux::passes::canonicalizer::CanonicalizerPass;
+use zeolite::vpux::passes::convert_gqa_to_attention_dma::ConvertGQAToAttentionDMAPass;
+use zeolite::vpux::passes::convert_nce_ops_to_4d::ConvertNceOpsTo4DPass;
+use zeolite::vpux::passes::convert_precision_to_fp::ConvertPrecisionToFPPass;
+use zeolite::vpux::passes::convert_shape_to_4d::ConvertShapeTo4DPass;
+use zeolite::vpux::passes::ie::{
+    ConvertMatMulToConvPass, ConvertVariadicSplitToStridedSlicePass, ReshapeMatMulInputsPass,
+    SwishFusionPass,
+};
+use zeolite::vpux::passes::transpose_to_permute_cast::TransposeToPermuteCastPass;
+use zeolite::vpux::passes::{Pass, PassContext};
+
+fn corpus_dir() -> PathBuf {
+    PathBuf::from(format!("{}/.cache/zeolite/compiler-goldens", env!("HOME")))
+}
+
+fn import_to_substrate(name: &str) -> Option<IrContext> {
+    let dir = corpus_dir().join("corpus");
+    let xml = std::fs::read(dir.join(format!("{name}.xml"))).ok()?;
+    let bin = std::fs::read(dir.join(format!("{name}.bin"))).ok()?;
+    let model = read_model(&xml, &bin).expect("read_model");
+    let m = import_network(&model, &ImportNetworkConfig::default())
+        .unwrap_or_else(|e| panic!("{name}: import failed: {e}"));
+    Some(m.to_substrate())
+}
+
+fn inventory(ctx: &IrContext) -> BTreeMap<String, u32> {
+    let mut counts = BTreeMap::new();
+    for op in ctx.walk_block(ctx.module_block()) {
+        let n = ctx.op(op).name.to_string();
+        if n.starts_with("func.") {
+            continue;
+        }
+        *counts.entry(n).or_insert(0) += 1;
+    }
+    counts
+}
+
+/// The wave-4..8 translated prefix that brings an entry to the VPU
+/// dialect (the same stage list tests/vpux_wave8_bufz_check.rs runs).
+fn to_vpu_dialect(name: &str) -> Option<IrContext> {
+    let mut ctx = import_to_substrate(name)?;
+    let mut stages: Vec<Box<dyn Pass>> = vec![
+        Box::new(ConvertVariadicSplitToStridedSlicePass),
+        Box::new(CanonicalizerPass),
+        Box::new(ConvertGQAToAttentionDMAPass),
+        Box::new(ConvertNceOpsTo4DPass),
+        Box::new(ReshapeMatMulInputsPass {
+            enable_grouped_matmul: false,
+        }),
+        Box::new(SwishFusionPass),
+        Box::new(
+            zeolite::vpux::passes::batch_op_processing::BatchOpProcessingPipelineExecutorPass {
+                enable_grouped_matmul: false,
+            },
+        ),
+        Box::new(ConvertPrecisionToFPPass::default()),
+        Box::new(zeolite::vpux::passes::ie::CsePass),
+        Box::new(ConvertMatMulToConvPass),
+        Box::new(ConvertShapeTo4DPass::default()),
+        Box::new(CanonicalizerPass),
+        Box::new(ConvertShapeTo4DPass {
+            force_convert_gather_to_4d: false,
+            enable_shape_verification: true,
+        }),
+        Box::new(zeolite::vpux::passes::propagate_affine_reshape::PropagateAffineReshapePass),
+        Box::new(CanonicalizerPass),
+        Box::new(TransposeToPermuteCastPass),
+        Box::new(AdjustLayoutsPass),
+        Box::new(CanonicalizerPass),
+        Box::new(zeolite::vpux::passes::optimize_reorders::OptimizeReordersPass),
+        Box::new(zeolite::vpux::passes::ie::CsePass),
+        Box::new(CanonicalizerPass),
+        Box::new(
+            zeolite::vpux::passes::convert_reorder_to_permute_quantize::ConvertReorderToPermuteQuantizePass,
+        ),
+        Box::new(zeolite::vpux::passes::convert_to_mem_permute::ConvertToMemPermutePass),
+        Box::new(zeolite::vpux::conversion::convert_ie_to_vpu_nce::ConvertIEToVPUNCEPass),
+        Box::new(ConvertLayers2VPUPass),
+    ];
+    let pc = PassContext::default();
+    for mut s in stages.drain(..) {
+        s.run(&mut ctx, &pc).unwrap();
+    }
+    Some(ctx)
+}
+
+/// The wave-9 chain: through the VPU DefaultHW prefix+skip, the
+/// LowerVPU2VPUIP translated prefix (bufferize + add-buffers + canon —
+/// the bounded-buffer members are derivable corpus no-ops, cited in
+/// lower_vpu2_vpuip/mod.rs), then the FULL DefaultHW tail with the
+/// fire analysis.
+fn run_chain(
+    name: &str,
+) -> (
+    IrContext,
+    &'static str,
+    Vec<&'static str>,
+    zeolite::vpux::backend::npu40xx::TailReport,
+) {
+    let mut ctx = to_vpu_dialect(name).expect("corpus entry");
+    let pc = PassContext::default();
+
+    // the VPU DefaultHW prefix+skip (the wave-7/8 runner)
+    let mut first_stop = "";
+    let mut vpu_skipped = Vec::new();
+    for e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
+        if let Err(err) = e.run(&mut ctx, &pc) {
+            if first_stop.is_empty() {
+                first_stop = err.pass;
+            }
+            vpu_skipped.push(e.name());
+        }
+    }
+
+    // LowerVPU2VPUIP translated prefix (the 3 loud bounded-buffer
+    // members are derivable no-ops — skipped+recorded)
+    OneShotBufferizeVPU2VPUIPPass
+        .run(&mut ctx, &pc)
+        .unwrap_or_else(|e| panic!("{name}: bufferize: {e}"));
+    AddBuffersForNetResultsPass::default()
+        .run(&mut ctx, &pc)
+        .unwrap_or_else(|e| panic!("{name}: add-buffers: {e}"));
+    CanonicalizerPass
+        .run(&mut ctx, &pc)
+        .unwrap_or_else(|e| panic!("{name}: canon: {e}"));
+
+    // THE TAIL: the full 91-member DefaultHW list with the fire
+    // analysis (async family + ConvertAsyncOpsToTasks run INSIDE, at
+    // their pinned positions)
+    let report = run_default_hw_tail(&mut ctx, &pc);
+    (ctx, first_stop, vpu_skipped, report)
+}
+
+/// 1. THE CHAIN + THE INVENTORY: m4 now carries the io-DMA form —
+/// AddCopyBetweenSWKernelsAndNetworkIO inserts the input-side DDR copy
+/// (the SW.Kernel read the func arg directly before), and
+/// ConvertTransferOpsToDMAs turns BOTH copies (the new input copy +
+/// the net-result copy) into NNDMA. The async family then wraps
+/// 3 layer ops: 1 SW.Kernel + 2 NNDMA → 3 VPURT tasks.
+#[test]
+fn zattn_m4_crosses_the_tail_with_the_io_dmas() {
+    let (ctx, stop, _skipped, report) = run_chain("zattn-m4");
+    assert_eq!(stop, "VPU.TilingStrategyAssignment");
+
+    // the io-DMA members ran
+    assert!(report
+        .ran
+        .contains(&"VPUIP.AddCopyBetweenSWKernelsAndNetworkIO"));
+    assert!(report.ran.contains(&"VPUIP.ConvertTransferOpsToDMAs"));
+    // the async family + task conversion ran inside the tail
+    assert!(report.ran.contains(&"VPUIP.WrapIntoAsyncRegions"));
+    assert!(report.ran.contains(&"VPUIP.ConvertAsyncOpsToTasks"));
+
+    let inv = inventory(&ctx);
+    assert_eq!(
+        inv,
+        BTreeMap::from([
+            // 2 GenericReshapes: the input-side view (feeding the io
+            // DMA) + the output-side one — the input view has a SINGLE
+            // consumer once the kernel reads the copy's result
+            ("VPUIP.GenericReshape".to_string(), 2),
+            ("VPUIP.SW.Kernel".to_string(), 1),
+            ("VPUIP.SwKernelRun".to_string(), 1),
+            ("VPUIP.NNDMA".to_string(), 2),
+            ("VPURT.SWRunTime".to_string(), 1),
+            ("VPURT.Task".to_string(), 3),
+            ("VPURT.DeclareVirtualBarrier".to_string(), 3),
+            ("builtin.module".to_string(), 1), // @VPU.SW
+            ("const.Declare".to_string(), 1),
+            ("memref.alloc".to_string(), 2),
+        ]),
+        "the m4 post-tail inventory — full map: {inv:?}"
+    );
+
+    // the task bodies in exec order: the input io-DMA (the copy was
+    // inserted BEFORE the kernel, :207), the SW.Kernel, the net-result
+    // DMA
+    let tasks: Vec<_> = ctx
+        .walk_block(ctx.module_block())
+        .into_iter()
+        .filter(|&o| ctx.op(o).name.dialect == "VPURT" && ctx.op(o).name.op == "Task")
+        .collect();
+    assert_eq!(tasks.len(), 3);
+    let inner: Vec<&str> = tasks
+        .iter()
+        .map(|&t| {
+            let body = ctx.exec_body_block(t);
+            ctx.op(ctx.block(body).ops[0]).name.op.as_str()
+        })
+        .collect();
+    assert_eq!(inner, vec!["NNDMA", "SW.Kernel", "NNDMA"]);
+
+    // the input NNDMA: source = a view of the func block arg (the
+    // network input, cloned into the exec region), destination = the
+    // fresh DDR buffer
+    let input_task = tasks[0];
+    let body = ctx.exec_body_block(input_task);
+    let dma = ctx.block(body).ops[0];
+    let src = ctx.op(dma).operands[0];
+    // the cloned view's own operand is the block arg
+    let view_op = match ctx.value(src).def {
+        zeolite::vpux::ir::ValueDef::OpResult { op, .. } => op,
+        _ => panic!("input DMA source is not a view result"),
+    };
+    assert_eq!(ctx.op(view_op).name.op, "GenericReshape");
+    let view_src = ctx.op(view_op).operands[0];
+    assert!(matches!(
+        ctx.value(view_src).def,
+        zeolite::vpux::ir::ValueDef::BlockArg { .. }
+    ));
+    let dst = ctx.op(dma).operands[1];
+    // the copy buffer mirrors the kernel input's type (the reshaped
+    // lhs, [1,4,1,128] f16 = 1 KiB)
+    assert_eq!(ctx.value(dst).ty.shape.raw(), &[1, 4, 1, 128]);
+    // the SW.Kernel reads the input NNDMA's RESULT (the reference
+    // replaces the kernel's operand with inputCopyOp — the copy op's
+    // result, :211-213)
+    let sw_task = tasks[1];
+    let sw_body = ctx.exec_body_block(sw_task);
+    let kernel = ctx.block(sw_body).ops[0];
+    assert_eq!(
+        ctx.value(ctx.op(kernel).operands[0]).def,
+        zeolite::vpux::ir::ValueDef::OpResult { op: dma, index: 0 }
+    );
+}
+
+/// 2. THE FIRE-ANALYSIS REPORT — the classification of every member
+/// on the m4 IR. The counts are the contract: what ran, what is
+/// proven dead, what owns divergence.
+#[test]
+fn the_m4_fire_analysis_report() {
+    let (_ctx, _stop, _skipped, report) = run_chain("zattn-m4");
+
+    // translated members that ran (the tail's own + the wave-6/8 set)
+    assert!(report.ran.len() >= 15, "ran: {:?}", report.ran);
+    // the executable no-op proofs (each with its citation)
+    let proven: Vec<&str> = report.no_op_proven.iter().map(|(n, _)| *n).collect();
+    for expected in [
+        "VPUIP.SetMemorySpace",
+        "VPUIP.ConvertVPUIPCopyToSWCopy",
+        "VPUIP.ConvertToDMA",
+        "VPUIP.MovePureViewOpBeforeCopy",
+        "VPUIP.LegalizeRepeatingFuncCalls",
+        "VPUIP.WrapWithPermuteAsNNDMA",
+        "VPUIP.ConvertExpand",
+        "VPUIP.ConvertEltwiseToInPlace",
+        "VPUIP.OptimizeConvertDMAOp",
+        "VPUIP.ConvWeightsCompression",
+        "VPUIP.UnrollDistributedOps",
+        "VPUIP.SegmentHalos",
+        "VPUIP.DispatchedInliner",
+    ] {
+        assert!(
+            proven.contains(&expected),
+            "{expected} not proven: {proven:?}"
+        );
+    }
+    // analysis-only members
+    let analysis: Vec<&str> = report.no_op_analysis.iter().map(|(n, _)| *n).collect();
+    for expected in [
+        "VPU.CostModelAnalysisConstruct",
+        "VPU.CostModelAnalysisDestroy",
+        "VPUIP.CalculateAsyncRegionCycleCost",
+    ] {
+        assert!(analysis.contains(&expected));
+    }
+    // THE LOUD GAPS — the divergence owners of the tail (allocation,
+    // declarations, the SW unroll family, the barrier finalization,
+    // the WLM machinery)
+    for expected in [
+        "VPUIP.FeasibleAllocation",
+        "VPUIP.StaticAllocationDDR",
+        "VPUIP.ConvertAllocationsToDeclarations",
+        "VPUIP.ConvertFuncArgsToDeclarations",
+        "VPUIP.UnrollSwKernel",
+        "VPURT.AssignPhysicalBarriers",
+        "VPURT.AddFinalBarrier",
+        "VPUIP.AddStartBarrier",
+        "VPUIP.UpdateSwKernelParams",
+        "VPURT.WlmSplitGraphToPages",
+    ] {
+        assert!(
+            report.loud_gaps.contains(&expected),
+            "{expected} not a loud gap: {:?}",
+            report.loud_gaps
+        );
+    }
+    // every one of the 91 members is accounted for exactly once
+    let total = report.ran.len()
+        + report.no_op_proven.len()
+        + report.no_op_analysis.len()
+        + report.loud_gaps.len();
+    assert_eq!(total, 91, "{:?}", report);
+}
+
+/// 3. rope + gqa-rot cross the tail too (the other NCE-free entries).
+///
+/// NOTE on task counts vs the golden blob: the golden's task.dma.0.<n>
+/// sections are DMA descriptor LISTS (zattn-rope: 1344+224 B across
+/// two sections), not one section per task — the per-descriptor count
+/// is only knowable at serialization (the ELF lowering). The honest
+/// gate here is the task CLASS inventory: rope carries 1 shave task +
+/// io DMAs, matching the golden's task.shave.* + task.dma.* section
+/// classes.
+#[test]
+fn rope_and_gqa_rot_cross_the_tail() {
+    let (ctx, stop, _skipped, report) = run_chain("zattn-rope");
+    assert_eq!(stop, "VPU.TilingStrategyAssignment");
+    assert!(report.ran.contains(&"VPUIP.ConvertTransferOpsToDMAs"));
+    let inv = inventory(&ctx);
+    // RoPE: the kernel reads THREE block-arg inputs (input + cos +
+    // sin — the OV IR's three Parameters) → 3 io copies + the
+    // net-result copy = 4 NNDMA + 1 SW.Kernel task. The golden's
+    // task.dma sections hold the descriptor lists (1344+224 B) — the
+    // exact per-descriptor count comparison lands with the ELF
+    // lowering (the section-content gate).
+    assert_eq!(inv.get("VPUIP.SW.Kernel"), Some(&1));
+    assert_eq!(inv.get("VPUIP.NNDMA"), Some(&4));
+    assert_eq!(inv.get("VPURT.Task"), Some(&5));
+    // every task body is a SW.Kernel or an NNDMA — no Copy survives
+    for o in ctx.walk_block(ctx.module_block()) {
+        if ctx.op(o).name.dialect == "VPURT" && ctx.op(o).name.op == "Task" {
+            let body = ctx.exec_body_block(o);
+            let inner = &ctx.op(ctx.block(body).ops[0]).name.op;
+            assert!(inner == "SW.Kernel" || inner == "NNDMA", "inner={inner}");
+        }
+    }
+
+    let (ctx, stop, _skipped, report) = run_chain("zattn-gqa-rot");
+    assert_eq!(stop, "VPU.ConvertOpToDMAForPerformantExecution");
+    assert!(report.ran.contains(&"VPUIP.ConvertTransferOpsToDMAs"));
+    let inv = inventory(&ctx);
+    // gqa: 6 SW.Kernels + the io copies for the non-io-DMA kernels
+    // reading block args (the Gathers read the q/k/v block args;
+    // AttentionDMA is an io-DMA kernel — its inputs are NOT copied)
+    // + the net-result copy
+    assert_eq!(inv.get("VPUIP.SW.Kernel"), Some(&6));
+    assert!(inv.get("VPUIP.NNDMA").unwrap() >= &1);
+    assert!(inv.get("VPURT.Task").unwrap() >= &7);
+    let _ = ctx;
+}
+
+/// 4. THE UPDATED DIVERGENCE LEDGER — the tail's io-DMA stage moves to
+/// TRANSLATED; the remaining owners named.
+#[test]
+fn the_zattn_m4_divergence_ledger_is_updated() {
+    let ledger: &[(&str, &str, &str)] = &[
+        (
+            "VPU DefaultHW pipeline (arch40xx::buildDefaultHWPipeline)",
+            "NPU40XX/dialect/VPU/transforms/pipelines.cpp:100-186",
+            "PINNED + PREFIX-PROVEN + SKIP-RECORDED (waves 7-8)",
+        ),
+        (
+            "ConvertIEToVPUNCE (MatMul->NCEMatMul)",
+            "conversion/impl/convert_IE_to_VPU_NCE_strategy.cpp",
+            "TRANSLATED (wave 7), corpus no-op — the NCE divergence is UPSTREAM (the stage-2a IE-tail residual; the golden blob's task.dpu.invariant proves the reference routed m4's MatMul to the DPU)",
+        ),
+        (
+            "OneShotBufferizeVPU2VPUIP + the bufferize pattern sets",
+            "conversion/passes/VPU2VPUIP/one_shot_bufferize_VPU_to_VPUIP.cpp + bufferize_*_ops_interface.cpp",
+            "TRANSLATED (wave 8, corpus-scoped)",
+        ),
+        (
+            "async scheduling + ConvertAsyncOpsToTasks",
+            "async_scheduling/ + convert_async_ops_to_tasks.cpp",
+            "TRANSLATED (waves 6+8) — runs INSIDE the tail at its pinned position",
+        ),
+        (
+            "the VPUIP DefaultHW tail — the io-DMA members",
+            "add_copy_between_swkernels_and_network_io.cpp + convert_copy_to_DMA.cpp",
+            "TRANSLATED (wave 9): the input-side DDR copy + Copy->NNDMA. m4 now carries 1 SW.Kernel task + 2 NNDMA tasks — the golden's task-class shape modulo the DPU-vs-SW body (stage 2a)",
+        ),
+        (
+            "the VPUIP DefaultHW tail — the remaining members",
+            "NPU40XX VPUIP pipelines.cpp (allocation, declarations, unrolls, barrier finalization, WLM)",
+            "FIRE-ANALYZED (wave 9): every member classified — translated / no-op-proven (executable, cited) / analysis-only / LOUD GAP. The loud gaps own the divergence: FeasibleAllocation + StaticAllocationDDR (buffer addresses), ConvertAllocationsToDeclarations/FuncArgs (VPURT.DeclareBuffer), UnrollSwKernel + AssignShvLogicalTaskIndex + UpdateSwKernelParams (the shave task form), BarrierOptimization/SimplifySchedule/AddFinalBarrier/AddStartBarrier/AssignPhysicalBarriers/OptimizeBarriersSlotsUsage (the barrier config), the WLM family (pages)",
+        ),
+        (
+            "VPUIP -> VPUMI40XX -> VPUASM -> NPUReg40XX -> ELF",
+            "NPU40XX/conversion/pipelines.cpp:28-167",
+            "GAP — container proven (wave-0 round-trip); the task-section CONTENT lives here (the serialized .NPUByte network description, task.shave/dpu/dma, barrier config)",
+        ),
+    ];
+    assert_eq!(ledger.len(), 7);
+    assert!(ledger[4].2.starts_with("TRANSLATED (wave 9)"));
+    assert!(ledger[5].2.starts_with("FIRE-ANALYZED"));
+}

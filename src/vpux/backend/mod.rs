@@ -16,7 +16,8 @@ pub mod vpu_pipeline;
 pub mod vpurt;
 pub mod vpux_ip;
 
-use crate::vpux::passes::{Pass, UntranslatedPass};
+use crate::vpux::ir::IrContext;
+use crate::vpux::passes::{Pass, PassContext, PassError, UntranslatedPass};
 
 /// One backend pipeline entry — a translated pass or a loud gap (the
 /// wave-4 `IEPipelineEntry` / wave-5 `LowerIe2VpuEntry` shape, kept
@@ -31,6 +32,16 @@ impl BackendEntry {
         match self {
             BackendEntry::Pass(p) => p.name(),
             BackendEntry::Gap(g) => g.name(),
+        }
+    }
+
+    /// Run one entry (the gap errors loudly by name — the wave-6
+    /// discipline; the tail runner catches the gap error and records
+    /// the skip).
+    pub fn run(&mut self, ctx: &mut IrContext, pc: &PassContext) -> Result<(), PassError> {
+        match self {
+            BackendEntry::Pass(p) => p.run(ctx, pc),
+            BackendEntry::Gap(g) => g.run(ctx, pc),
         }
     }
 }
