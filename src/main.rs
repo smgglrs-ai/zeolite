@@ -1469,7 +1469,10 @@ fn main() {
             if let Ok(v) = std::env::var("ZEOLITE_LAYER_INTER") {
                 spec.intermediate = v.parse().expect("ZEOLITE_LAYER_INTER");
             }
-            assert!(layers >= 1 && layers <= 28, "--layers {layers}: the model has 28 layers");
+            assert!(
+                layers >= 1 && layers <= 28,
+                "--layers {layers}: the model has 28 layers"
+            );
             assert!(steps <= spec.max_seq, "--steps {steps} exceeds the window");
             let model = zeolite::ov_model::OvModel::open_default();
             let ctx = open_vpu_context("token-real");
@@ -1525,7 +1528,10 @@ fn main() {
             if let Ok(v) = std::env::var("ZEOLITE_LAYER_INTER") {
                 spec.intermediate = v.parse().expect("ZEOLITE_LAYER_INTER");
             }
-            assert!(layers >= 1 && layers <= 28, "--layers {layers}: the model has 28 layers");
+            assert!(
+                layers >= 1 && layers <= 28,
+                "--layers {layers}: the model has 28 layers"
+            );
             let seed: Vec<usize> = vec![151_646, 12522, 5193, 264, 882];
             assert!(
                 seed.len() < steps && steps <= spec.max_seq,
@@ -1822,7 +1828,12 @@ fn peak_rss_gb() -> f64 {
     let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
     for line in status.lines() {
         if let Some(rest) = line.strip_prefix("VmHWM:") {
-            let kb: f64 = rest.trim().trim_end_matches("kB").trim().parse().unwrap_or(0.0);
+            let kb: f64 = rest
+                .trim()
+                .trim_end_matches("kB")
+                .trim()
+                .parse()
+                .unwrap_or(0.0);
             return kb / 1e6;
         }
     }
@@ -1867,7 +1878,10 @@ fn load_tokenizer_vocab() -> Option<std::collections::HashMap<usize, String>> {
                             .take(4)
                             .map(|c| c.expect("truncated \\u escape"))
                             .collect();
-                        out.push(char::from_u32(u32::from_str_radix(&hex, 16).unwrap_or(63)).unwrap_or('?'));
+                        out.push(
+                            char::from_u32(u32::from_str_radix(&hex, 16).unwrap_or(63))
+                                .unwrap_or('?'),
+                        );
                     }
                     other => out.push(other),
                 }
@@ -1882,11 +1896,17 @@ fn load_tokenizer_vocab() -> Option<std::collections::HashMap<usize, String>> {
         if i >= bytes.len() || bytes[i] == b'}' {
             break;
         }
-        // key
+        // key (escape-aware: vocab keys contain \" and \\ tokens)
         let ks = i + 1;
         let mut ke = ks;
-        while bytes[ke] != b'"' {
-            ke += 1;
+        loop {
+            if bytes[ke] == b'\\' {
+                ke += 2;
+            } else if bytes[ke] == b'"' {
+                break;
+            } else {
+                ke += 1;
+            }
         }
         let key = unescape(&json[ks..ke]);
         i = ke + 1;
@@ -4629,8 +4649,8 @@ fn run_real_token_gate(
     let v_off_elems = spec.kv_v_off();
     assert!(steps <= s, "steps {steps} exceed the window {s}");
     assert!(
-        seed.len() + steps <= s,
-        "seed {} + steps {steps} exceed the window {s}",
+        !seed.is_empty() && seed.len() <= steps,
+        "seed {} must fit within the {steps} positions",
         seed.len()
     );
 
@@ -4721,33 +4741,24 @@ fn run_real_token_gate(
                 .map(|&c| c as char)
                 .collect()
         };
-        let bind_args =
-            |graph: &mut zeolite::elf_parser::Graph, kv_ptr: *mut c_void, t0: usize| {
-                let props: Vec<zeolite::elf_parser::GraphArgumentProperties> =
-                    graph.argument_properties().to_vec();
-                for (i, prop) in props.iter().enumerate() {
-                    let ptr = match (prop.type_, arg_name(prop).as_str()) {
-                        (zeolite::elf_parser::ZeGraphArgumentType::Input, LAYER_INPUT_TOKEN) => {
-                            token_ptr
-                        }
-                        (zeolite::elf_parser::ZeGraphArgumentType::Input, LAYER_INPUT_KV) => {
-                            kv_ptr
-                        }
-                        (zeolite::elf_parser::ZeGraphArgumentType::Input, LAYER_INPUT_COS) => {
-                            cos_ptr
-                        }
-                        (zeolite::elf_parser::ZeGraphArgumentType::Input, LAYER_INPUT_SIN) => {
-                            sin_ptr
-                        }
-                        (zeolite::elf_parser::ZeGraphArgumentType::Input, LAYER_INPUT_MASK) => {
-                            mask_ptr
-                        }
-                        (zeolite::elf_parser::ZeGraphArgumentType::Input, LAYER_INPUT_KV_SLOT_K) => unsafe {
-                            kv_ptr.add(t0 * hd * 2)
-                        },
-                        (zeolite::elf_parser::ZeGraphArgumentType::Input, LAYER_INPUT_KV_SLOT_V) => unsafe {
-                            kv_ptr.add((v_off_elems + t0) * 2)
-                        },
+        let bind_args = |graph: &mut zeolite::elf_parser::Graph, kv_ptr: *mut c_void, t0: usize| {
+            let props: Vec<zeolite::elf_parser::GraphArgumentProperties> =
+                graph.argument_properties().to_vec();
+            for (i, prop) in props.iter().enumerate() {
+                let ptr = match (prop.type_, arg_name(prop).as_str()) {
+                    (zeolite::elf_parser::ZeGraphArgumentType::Input, LAYER_INPUT_TOKEN) => {
+                        token_ptr
+                    }
+                    (zeolite::elf_parser::ZeGraphArgumentType::Input, LAYER_INPUT_KV) => kv_ptr,
+                    (zeolite::elf_parser::ZeGraphArgumentType::Input, LAYER_INPUT_COS) => cos_ptr,
+                    (zeolite::elf_parser::ZeGraphArgumentType::Input, LAYER_INPUT_SIN) => sin_ptr,
+                    (zeolite::elf_parser::ZeGraphArgumentType::Input, LAYER_INPUT_MASK) => mask_ptr,
+                    (zeolite::elf_parser::ZeGraphArgumentType::Input, LAYER_INPUT_KV_SLOT_K) => unsafe {
+                        kv_ptr.add(t0 * hd * 2)
+                    },
+                    (zeolite::elf_parser::ZeGraphArgumentType::Input, LAYER_INPUT_KV_SLOT_V) => unsafe {
+                        kv_ptr.add((v_off_elems + t0) * 2)
+                    },
                     (zeolite::elf_parser::ZeGraphArgumentType::Output, LAYER_OUTPUT_NEW_KV) => {
                         new_kv_ptr
                     }
@@ -4804,8 +4815,7 @@ fn run_real_token_gate(
                     .collect()
             }
         };
-        let mut shadows: Vec<Vec<u16>> =
-            (0..layers).map(|_| vec![0u16; spec.kv_elems()]).collect();
+        let mut shadows: Vec<Vec<u16>> = (0..layers).map(|_| vec![0u16; spec.kv_elems()]).collect();
         let ulp_of = |a: u16, b: u16| -> u32 {
             if a == b {
                 0
@@ -4849,9 +4859,7 @@ fn run_real_token_gate(
                     // ALWAYS hard: a non-finite hw value is corruption,
                     // not noise.
                     envelope_ok = false;
-                    println!(
-                        "  step {t} layer {l} {name}: NON-FINITE HW VALUES ({nonfinite})"
-                    );
+                    println!("  step {t} layer {l} {name}: NON-FINITE HW VALUES ({nonfinite})");
                 } else if frac16 < 0.90 || (prob_field && max_ulp > 2) {
                     println!(
                         "  step {t} layer {l} {name}: envelope drift at depth (characterized, \
@@ -5010,9 +5018,8 @@ fn run_real_token_gate(
                 tok_str(pred_ref),
                 if agree { "MATCH" } else { "MISMATCH" },
                 logits_ref[pred_ref],
-                (logits_ref[pred_ref]
-                    - logits_ref[*tr.iter().find(|&&i| i != pred_ref).unwrap()])
-                .abs(),
+                (logits_ref[pred_ref] - logits_ref[*tr.iter().find(|&&i| i != pred_ref).unwrap()])
+                    .abs(),
             );
             // the true decode loop feeds the prediction back (once the
             // seed is exhausted)

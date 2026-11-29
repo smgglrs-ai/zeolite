@@ -31,9 +31,20 @@ fn main() {
     let t = std::time::Instant::now();
     for _ in 0..4 {
         let _ = zeolite::workload_layer::layer_reference_chunk_w(
-            &spec, 0, 1, &[x.clone()], &mut shadow, &[cos.clone()], &[sin.clone()],
-            &mask, false, Some(&rw),
+            &spec,
+            0,
+            1,
+            &[x.clone()],
+            &mut shadow,
+            &[cos.clone()],
+            &[sin.clone()],
+            &mask,
+            false,
+            Some(&rw),
         );
     }
-    println!("layer_reference_chunk_w: {:?}/step (cached weights)", t.elapsed() / 4);
+    println!(
+        "layer_reference_chunk_w: {:?}/step (cached weights)",
+        t.elapsed() / 4
+    );
 }

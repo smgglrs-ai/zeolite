@@ -718,6 +718,35 @@ first step). Gates: the full no-regression battery (38 PASS incl. blob
 sha; corrupt/matmul/single_conv the expected-fail negatives), 382
 tests green, fmt clean.
 
+## Stage 18-l28 — THE FULL 28-LAYER SKELETON (from "a few layers" to "the model")
+
+**LANDED (2026-11-29, full report: docs/real-weights.md §6-§7).** All 28
+DeepSeek-R1-Distill-Qwen-1.5B layers with their REAL trained weights,
+chained on the NPU — `model-real --layers 28`, `token-real --layers 28`,
+`prompt-real`. THE MEMORY ARCHITECTURE (measured, docs §6.2): per-layer
+on-demand dequant at blob-build time with the dequanted layers resident
+in the weights cache (54.3 MB/layer = 1.52 GB at L=28, NOT the feared
+2.1 GB; peak RSS 3.29 GB measured on hardware; the disk-LRU and
+re-dequant-per-submit alternatives measured and rejected). Gates (on
+/dev/accel/accel0, release): model-real L=28 x 8 steps — 224 layer
+submits, the stage-17 real-weights envelope WITHIN BOUNDS on every
+layer-step, 3.8-4.6 ms/layer-submit NPU in the quietest windows (up to
+~25-45 ms under this session's documented concurrent-agent host load —
+docs §6.4); token-real L=28 — the
+full-model decode step (embedding → 28 NPU layers → full-vocab lm_head
+→ argmax → feedback), prediction MATCHES the CPU reference chain 4/4
+(top10 10/10, deltas ≤ 6e-4), with the depth drift honestly
+characterized (134/672 field comparisons below the L=1-calibrated
+16-ulp bar on the BOS input class, min 0.865, zero non-finite — the
+argmax gate holds); prompt-real — "Once upon a time" (real
+tokenizer.json encoding, scripts/encode-prompt.py) teacher-forced then
+decoded, chain MATCH 8/8. The honest statement of what is real vs
+truncated is docs/real-weights.md §7. No-regression: the exec*/decode/
+copy* set, layer/layer-full/layer-prefill/layer-real, model-real
+L=2/L=4, `zeolite blob` sha256 unchanged
+(795525b2f699354495325f8232216045608c064dcd60e1f0627be7401ec46c96);
+389 tests green; fmt clean.
+
 ## Stage 9 — SHAVE (act-kernel) compute (beyond the translation plan)
 
 

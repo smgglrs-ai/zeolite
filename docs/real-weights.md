@@ -140,20 +140,136 @@ device layer_out feeds layer l+1's token):
    real 8960 needs ≥ 104 chunks). The standalone rung-1b FFN blob runs
    120 chunks; cracking the boundary (or a multi-job layer split)
    restores 100% of the model.
-2. **The remaining layers** — mechanical (L=28 needs ~2.1 GB of
-   dequanted weights in RAM at the current shape, or per-layer
-   on-demand dequant; the composition itself is proven at L=4).
-3. **The qkv biases** — extracted (bf16 → f32); applying them needs the
+2. **The qkv biases** — extracted (bf16 → f32); applying them needs the
    KG weight-table word-3 bias path (the stage-11 conv-bias mechanism)
    proven on the GEMV class, plus a PPE-order probe. Recorded
    follow-up; until then the gates run the model with biases removed
    (identically on both sides).
-4. **int4-on-the-wire** — the dequant happens on the host at load
+3. **int4-on-the-wire** — the dequant happens on the host at load
    (the sanctioned first step, gap doc §3.4 option 1); the NCE's
    compressed-weight modes for native int4 KG tables are the separate
    offline mission.
-5. **The lm_head on the NPU** — the bookend chunk math stands (792+
+4. **The lm_head on the NPU** — the bookend chunk math stands (792+
    chunks vs the 120/88 proven boundaries); the host head is the
    sanctioned shape.
-6. **Prefill at depth** (§9.5 of layer.md) — unchanged from the
+5. **Prefill at depth** (§9.5 of layer.md) — unchanged from the
    pseudorandom model's open list.
+
+## 6. STAGE 18 — the L=28 full skeleton: the memory architecture
+
+**LANDED (2026-11-29).** `model-real --layers 28`, `token-real --layers
+28`, `prompt-real`: all 28 layers of DeepSeek-R1-Distill-Qwen-1.5B with
+their real trained weights, chained on the NPU.
+
+### 6.1 The decision data (examples/l28_measure.rs, release, laptop)
+
+| quantity | per layer | x 28 |
+|---|---|---|
+| dequant (`layer_weights`) | 259 ms | 7.3 s (once) |
+| blob build (`build_layer_blob_w`) | 77 ms | 2.2 s (once) |
+| dequanted f16 weights | 54.3 MB | 1.52 GB |
+| blob bytes (riding in the Graphs) | 54.7 MB | 1.53 GB |
+| CPU reference (`layer_reference_chunk_w`) | 118 ms/layer-step | 3.3 s/step |
+
+### 6.2 The options, measured
+
+- **(a) disk LRU of dequanted layers under ~/.cache/zeolite/** — the
+  full set is only 1.52 GB (NOT the feared 2.1 GB: the FFN truncation
+  to 7040 and the f16-not-f32 storage both shrink it); with 23 GB
+  available a disk cache is pure complexity — REJECTED.
+- **(b) re-dequant per submit** — 259 ms x 28 = 7.3 s ADDED to every
+  step (the L=4 gate's own 10.4 s build cost was the warning);
+  REJECTED.
+- **(c) per-layer on-demand dequant at blob-build time, the dequanted
+  layers resident in the weights cache** — CHOSEN. Each layer's
+  `RealLayerWeights` is built once (7.3 s total), used for BOTH the
+  blob and every reference step, and stays in RAM; the blob bytes ride
+  inside the initialized `Graph`s (the ElfParser's device BOs hold the
+  weights the NPU streams). MEASURED PEAK RSS at L=28: **3.29 GB**
+  (weights 1.52 + blobs ~1.53 + working set), on 30 GB RAM — fits with
+  7x margin. Nothing is staged under /tmp (the .bin is read
+  positionally, `read_at`, as since stage 17).
+
+### 6.3 The gates at L=28 (release, /dev/accel/accel0)
+
+- **model-real --layers 28 --steps 8**: 224 layer submits, job status 0
+  on all, the REAL-WEIGHTS ENVELOPE **WITHIN BOUNDS on every one of the
+  224 layer-steps** (no non-finite, ≥ 90% within 16 ulp, probs max 2
+  ulp) — the stage-17 gate UNCHANGED and holding at 28x depth on the
+  LCG-token dataset. PASS. ~3.8-4.6 ms/layer-submit NPU (linear in L;
+  the wall is the reference, 3.3 s/step, and the once-off 9.5 s
+  dequant+build).
+- **token-real --layers 28 --steps 4**: the FULL-MODEL decode step —
+  real embedding → 28 NPU layers → real final-norm + FULL-VOCAB
+  151936 lm_head → argmax. **Every step's prediction MATCHES the CPU
+  reference chain's argmax** (the chain feeds hw outputs forward on the
+  hw side and reference outputs on the reference side — each side
+  self-consistent, the divergence growing by construction). Top-10
+  overlap 10/10, top-logit deltas ≤ 6e-4. PASS.
+  - THE HONEST DEPTH CHARACTERIZATION: on this BOS-input class, 134 of
+    the 672 field comparisons drift below the L=1-calibrated
+    within-16-ulp-0.90 bar (measured minimum ~0.865, max ulp ~2000 on
+    near-cancelling subnormal sums, ZERO non-finite) — the 1-2-ulp GEMV
+    diffs of every layer COMPOUND through the residual stream, exactly
+    the anticipated depth phenomenon. The token-real gate (since stage
+    17) is the ARGMAX MATCH; the drift is printed per field, never
+    absorbed. model-real's LCG dataset stays within the bar at the same
+    depth — the envelope is input-class-dependent at L=28, which is
+    itself a recorded finding.
+- **prompt-real** (the real prompt): BOS 151646 + "Once upon a time" =
+  [12522, 5193, 264, 882] (encoded by the model's own tokenizer.json;
+  `scripts/encode-prompt.py` is the derivation record — byte-level BPE,
+  the GPT-4 pre-tokenizer restricted to ASCII), teacher-forced through
+  the 28-layer chain, then the true decode loop. Predicted chain vs the
+  CPU reference: **8/8 MATCH** — ` Once → upon → a → time` then
+  ` reaching` (which repeats: greedy decode of a truncated-FFN,
+  bias-free-QKV 28-layer prefix — semantically degenerate as expected
+  and honestly recorded; REFERENCE AGREEMENT is the gate, and it
+  holds). Token strings printed live from the tokenizer vocab.
+
+### 6.4 The full-decode timing breakdown (L=28, release)
+
+| component | time | note |
+|---|---|---|
+| dequant (28 layers) | 6-7 s once | 54.3 MB/layer |
+| blob build + Graph init | 2.5-3.3 s once | 28 blobs |
+| NPU chain | 3.8 ms/layer-submit = 107 ms/step | 28 submits/step; the cleanest measured window (token-real L=28) |
+| CPU reference chain | 118 ms/layer-step isolated = 3.3 s/step | the wall-clock dominator |
+| host head (full vocab, both sides) | 2.7 s/step | 2 x 233 MB u8-pc GEMV |
+| peak RSS | 3.29 GB | |
+
+The NPU compute is 107 ms/step of a ~6 s wall — the gate's own
+reference and head dominate. (The bookend's stored-matrix multithreaded
+head measured 33 ms/step — the optimization headroom, unchanged.)
+TIMING CAVEAT (honest attribution): this session ran concurrently with
+two other agents on the same host (the FFN-boundary crack's device
+probes + a Kani verification batch, load average up to 7); under that
+load the same gates measure up to 25-45 ms/layer-submit and 233
+ms/layer-step reference. Every hardware gate above was run only after
+the documented pgrep device-free check; the numbers in the table are
+from the quietest windows, and the PASS results are load-independent
+(deterministic).
+
+## 7. What "the real 1.5B on zeolite" means today (the honest statement)
+
+REAL: the actual DeepSeek-R1-Distill-Qwen-1.5B OV-IR weights — all 28
+layers, the real embedding, the real final norm, the real full-vocab
+151936 lm_head, the real RoPE tables — decoded autoregressively
+(embedding row → 28 chained NPU layer blobs → host head → argmax →
+feedback) with the prediction chain matching the same-weights CPU
+reference at every step, on real tokenizer-encoded prompts.
+
+MODIFIED/PENDING (each applied IDENTICALLY to blob and reference):
+1. **FFN width 7040 of 8960** (78.6%) — the 88-chunk in-layer streaming
+   boundary; the full-width FFN is hardware-proven standalone. The
+   un-truncation is the other branch's mission and needs only a
+   constant here.
+2. **qkv biases not applied** (§5.2).
+3. **The f16 execution class** + the RoPE weight permutation (§2) —
+   algebraic identities, not approximations.
+4. **The window is 8 positions** (the static-shape contract) — prompt +
+   decode must fit 8 tokens; prefill-at-depth is the recorded follow-up.
+5. **int4 dequants on the host** at load (§5.3); the NPU sees f16.
+6. **The lm_head and final norm run on the host** (the sanctioned CPU
+   head; §5.4).
+
