@@ -1171,10 +1171,9 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
         "IE.adjust-group-conv-shape",
         "dialect/IE/transforms/passes/adjust_group_conv_shape.cpp (:101)",
     ));
-    v.push(gap(
-        "IE.expand-activation-channels",
-        "dialect/IE/transforms/passes/expand_activation_channels.cpp (:103 — THE conv/pool/eltwise channel-alignment expansion, the mnist NCE unlock)",
-    ));
+    v.push(pass(
+        crate::vpux::passes::expand_activation_channels::ExpandActivationChannelsPass,
+    )); // :103 — TRANSLATED (stage 2a): THE conv/pool/eltwise channel-alignment expansion
     v.push(pass(crate::vpux::passes::ie::CanonicalizerPass)); // :110
     v.push(gap(
         "IE.optimize-slice-expand",

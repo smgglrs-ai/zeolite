@@ -643,8 +643,8 @@ fn pinned_pipeline_reaches_the_recorded_gaps_in_order() {
     // crpq, ctmp = 25 (wave 6); stage 2a splits the wave-6
     // optimize-mempermute monolithic gap into the per-member pinned list
     // — the softmax pass + the MemPermutePositioning canonicalizer x2 +
-    // CSE + the expansion canonicalizer (net +7) = 32
-    assert_eq!(translated, 32, "the translated subset shrank");
+    // CSE + the expansion canonicalizer (net +7) = 32; the stage-2a expand-activation-channels pass = 33
+    assert_eq!(translated, 33, "the translated subset shrank");
     // the pinned prefix order (NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198)
     assert_eq!(
         &names[..4],
