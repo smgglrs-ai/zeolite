@@ -1739,28 +1739,80 @@ pub fn build_layer_blob_w(
     }
     proj_b_out[5] = bid(proj_out_names[5], &mut bids);
     let n_barriers = bids.len();
-    // THE PHYSICAL ASSIGNMENT (identity when the layer fits the 96-id
-    // budget — the scaled emission): pool reals 4..95, chains stepping
-    // 92, the bootstrap list = the first 96 virtual ids.
+    // THE PHYSICAL ASSIGNMENT — RING DISCIPLINE (stage 21, the §8.4.1
+    // crack): the translated BarrierSimulator geometry
+    // (barrier_simulator.cpp:421-560) reproduced on our firing-ordered
+    // id list. The pool is 64 reals (4..67; 0..3 stay the dedicated
+    // tick/in/final/eout configs); virtuals past the 64-entry bootstrap
+    // recycle the ring with stride EXACTLY 64 in firing order — every
+    // next_same successor sits 64 VIDs ahead, INSIDE the firmware's
+    // ~91-entry config-programming reach (the §8.3.1 span law), and
+    // chains run as deep as the region needs (4 configs/real at the
+    // full-width 204). The old map (96 reals / stride 92 / 2-deep /
+    // bootstrap 96) placed every round-2 config exactly PAST the reach
+    // — span 91 passed, 92 failed — while the real compiler's
+    // 404-barrier blob (64 reals, 64-stride, 7-deep) runs clean on
+    // this hardware. ZEOLITE_LAYER_RING=0 bisects back to the old map
+    // (where the stage-18 probes below live).
     const N_PHYSICAL_BARRIERS: usize = 96;
-    let mut phys: Vec<usize> = (0..n_barriers)
-        .map(|v| {
-            if v < N_PHYSICAL_BARRIERS {
+    const N_RING_REALS: usize = 64;
+    // ZEOLITE_LAYER_RING=pure: the PURE mod-64 ring (bootstrap 68) — the
+    // faithful BarrierSimulator geometry, but its round-2 configs in the
+    // Wo region install AFTER the DMA engine polls those fills (the
+    // early-release hazard, hardware-found 2026-11-29: a parked fill
+    // waiting real r is released by the FIRING of whatever config is
+    // installed on r at poll time — the pure ring deterministically
+    // corrupts the Wo chunks 2+; kept as the recorded probe).
+    let ring_mode = std::env::var("ZEOLITE_LAYER_RING").unwrap_or_else(|_| "1".into());
+    let ring = ring_mode != "0";
+    let mut phys: Vec<usize> = (0..n_barriers).collect();
+    let mut next_same: Vec<u32> = vec![u32::MAX; n_barriers];
+    if ring {
+        // THE HYBRID RING: round-1 stays the identity bootstrap of the
+        // first 96 VIDs (every early-polled fill — the QKV/Wo region —
+        // waits its OWN config, the proven geometry); round-2+ recycles
+        // the 64-real ring 4..67 with stride 64 — the §8.4.1 crack:
+        // every next_same successor past the first wrap sits 64 VIDs
+        // ahead, inside the firmware's ~91-entry config-programming
+        // reach, where the old 92-stride map placed them exactly past
+        // it (span 91 passed, 92 failed).
+        for v in N_PHYSICAL_BARRIERS..n_barriers {
+            phys[v] = 4 + ((v - N_PHYSICAL_BARRIERS) % N_RING_REALS);
+        }
+        for v in 4..n_barriers {
+            next_same[v] = (v + 1..n_barriers)
+                .find(|&v2| phys[v2] == phys[v])
+                .map(|v2| v2 as u32)
+                .unwrap_or(u32::MAX);
+        }
+        if ring_mode == "pure" {
+            for v in 4..n_barriers {
+                phys[v] = 4 + ((v - 4) % N_RING_REALS);
+            }
+            for v in 4..n_barriers {
+                next_same[v] = if v + N_RING_REALS < n_barriers {
+                    (v + N_RING_REALS) as u32
+                } else {
+                    u32::MAX
+                };
+            }
+        }
+    } else {
+        // the stage-18 stock map (96 reals / stride 92 / 2-deep) and
+        // its bisect probes — the §8.3.1 forensics, kept verbatim
+        for v in 0..n_barriers {
+            phys[v] = if v < N_PHYSICAL_BARRIERS {
                 v
             } else {
                 4 + ((v - N_PHYSICAL_BARRIERS) % 92)
+            };
+        }
+        for v in 4..n_barriers {
+            if v + 92 < n_barriers {
+                next_same[v] = (v + 92) as u32;
             }
-        })
-        .collect();
-    let mut next_same: Vec<u32> = (0..n_barriers)
-        .map(|v| {
-            if v >= 4 && v + 92 < n_barriers {
-                (v + 92) as u32
-            } else {
-                u32::MAX
-            }
-        })
-        .collect();
+        }
+    }
     // ZEOLITE_LAYER_POOLSKIP=<real> (the stage-18 crack probe): remap
     // the round-2+ pool onto the 91 reals 4..95 minus <real> — the
     // FFN region's virtual->real coverage then leaves ONE pool real
@@ -1790,7 +1842,13 @@ pub fn build_layer_blob_w(
     // NOROOT=0 bisects back to the stock 92-stride map. (Stage-18
     // final state: the root-skip did NOT dissolve the boundary — kept
     // as an opt-in probe; the default emission is the stock map.)
-    let noroot = matches!(std::env::var("ZEOLITE_LAYER_NOROOT").as_deref(), Ok("1")) && any_stream;
+    // (all three probes below are STAGE-18 FORENSICS on the old
+    // 96/92 map — they require ZEOLITE_LAYER_RING=0 to select it)
+    let poolskip = (!ring)
+        .then(|| std::env::var("ZEOLITE_LAYER_POOLSKIP").ok())
+        .flatten();
+    let noroot =
+        matches!(std::env::var("ZEOLITE_LAYER_NOROOT").as_deref(), Ok("1")) && any_stream && !ring;
     if noroot {
         // the early roots: round-1 virtuals (< 96) whose reals must
         // never be re-programmed — b_rms2 and the streamed projections'
@@ -1834,7 +1892,7 @@ pub fn build_layer_blob_w(
             );
             next_same[r] = u32::MAX;
         }
-    } else if stride != 92 {
+    } else if stride != 92 && !ring {
         for v in 0..n_barriers {
             if v >= 96 {
                 phys[v] = (96 - stride) + ((v - 96) % stride);
@@ -1846,7 +1904,7 @@ pub fn build_layer_blob_w(
                 .map(|v2| v2 as u32)
                 .unwrap_or(u32::MAX);
         }
-    } else if let Ok(skip) = std::env::var("ZEOLITE_LAYER_POOLSKIP") {
+    } else if let Some(skip) = poolskip {
         let skip: usize = skip
             .parse()
             .expect("ZEOLITE_LAYER_POOLSKIP real id (4..95)");
@@ -1890,9 +1948,15 @@ pub fn build_layer_blob_w(
     let bootstrap_list: Vec<u32> = if bootstrap_all {
         (0..n_barriers as u32).collect()
     } else {
-        (0..n_barriers.min(N_PHYSICAL_BARRIERS))
-            .map(|v| v as u32)
-            .collect()
+        // the bootstrap = one config per real, the first configs in
+        // firing order: 96 (the hybrid's full real population; the pure
+        // ring's 64-entry bootstrap + the 4 dedicated)
+        let n_boot = if ring && ring_mode == "pure" {
+            4 + N_RING_REALS
+        } else {
+            N_PHYSICAL_BARRIERS
+        };
+        (0..n_barriers.min(n_boot)).map(|v| v as u32).collect()
     };
     let pm = |v: u64| -> u128 { 1u128 << phys[v as usize] };
     // the managed-table tally: every emitted wait/post mask is recorded
@@ -3110,10 +3174,37 @@ pub fn build_layer_blob_w(
             reserved: 0,
         });
     }
-    // tick: the tick DMA posts it; its config enqueues every DPU + SHV
-    // work item (wi[2] = the first compute work item's index)
-    managed[b_tick as usize].work_item_idx = 2;
-    managed[b_tick as usize].enqueue_count = (n_dpu_wis + 1) as u32;
+    // tick: the tick DMA posts it; its config enqueues the compute work
+    // items. RING-DISCIPLINE ENQUEUE PACING (§8.4.1, the second half of
+    // the geometry): the real blob distributes work_item_idx/
+    // enqueue_count across barrier configs instead of one tick-time
+    // enqueue of everything (which front-loads the WLM's descriptor
+    // fetch). Paced (default): the SHV work item + every DPU work item
+    // outside the FFN enqueues at the tick; the three FFN work items
+    // (Wup, Wdown, res2 — the last three DPU entries) enqueue when the
+    // LAST PV head's barrier fires. That barrier is causally STRICTLY
+    // before every barrier the FFN work items wait on (Wup waits
+    // b_w[4] — posted by a fill gated on b_o — and b_rms2, both behind
+    // the O projection, which waits ALL b_pv; Wdown waits b_w[5]/b_sw;
+    // res2 waits b_down/b_res1), so no waited barrier can fire before
+    // its consumer is enqueued. The SHV work item must stay at the
+    // tick: its FIRST invocation (rms1) waits b_in, whose only
+    // strictly-earlier firing barrier is the tick itself. Pacing also
+    // moves the SHV work item to index 2 so the two enqueue runs stay
+    // consecutive. ZEOLITE_LAYER_PACE=0 bisects back to the single-tick
+    // enqueue (and the original DMA,DPU...,SHV work-item order).
+    let pace = !matches!(std::env::var("ZEOLITE_LAYER_PACE").as_deref(), Ok("0"));
+    const N_FFN_WIS: usize = 3; // Wup, Wdown, res2
+    assert!(n_dpu_wis >= N_FFN_WIS);
+    if pace && ring {
+        managed[b_tick as usize].work_item_idx = 2;
+        managed[b_tick as usize].enqueue_count = (1 + n_dpu_wis - N_FFN_WIS) as u32;
+        managed[b_pv[qh - 1] as usize].work_item_idx = (2 + 1 + n_dpu_wis - N_FFN_WIS) as u32;
+        managed[b_pv[qh - 1] as usize].enqueue_count = N_FFN_WIS as u32;
+    } else {
+        managed[b_tick as usize].work_item_idx = 2;
+        managed[b_tick as usize].enqueue_count = (n_dpu_wis + 1) as u32;
+    }
     debug_assert_eq!(managed.len(), n_barriers);
     let mut mb_bytes = Vec::new();
     for b in &managed {
@@ -3193,6 +3284,12 @@ pub fn build_layer_blob_w(
     }
 
     // --- work items --------------------------------------------------------------------------
+    // the compute work items. PACED order (default): the SHV work item
+    // at index 2 (it enqueues at the tick — see the pacing note at the
+    // managed table), then the DPU work items in emission order (the
+    // FFN trio last, enqueued by b_pv[qh-1]). Unpaced: the original
+    // DMA,DPU...,SHV order (byte-identical to the pre-stage-21
+    // emission — the bisect contract).
     let mut work_items = vec![
         VpuWorkItem {
             wi_desc_ptr: 0,
@@ -3213,6 +3310,18 @@ pub fn build_layer_blob_w(
             pad1: [0; 48],
         },
     ];
+    let shv_wi = VpuWorkItem {
+        wi_desc_ptr: invo_cmx,
+        type_: 2, // SHV
+        unit: 0,
+        sub_unit: 0,
+        pad0: 0,
+        next_workitem_idx: 0,
+        pad1: [0; 48],
+    };
+    if pace && ring {
+        work_items.push(shv_wi);
+    }
     for slot in &dpu_wi_slots {
         work_items.push(VpuWorkItem {
             wi_desc_ptr: *slot,
@@ -3224,15 +3333,9 @@ pub fn build_layer_blob_w(
             pad1: [0; 48],
         });
     }
-    work_items.push(VpuWorkItem {
-        wi_desc_ptr: invo_cmx,
-        type_: 2, // SHV
-        unit: 0,
-        sub_unit: 0,
-        pad0: 0,
-        next_workitem_idx: 0,
-        pad1: [0; 48],
-    });
+    if !(pace && ring) {
+        work_items.push(shv_wi);
+    }
     let mut wi_bytes = Vec::new();
     for w in &work_items {
         wi_bytes.extend_from_slice(unsafe {
@@ -4649,27 +4752,66 @@ mod tests {
         let mb = &elf.find("program.managedBarrier").unwrap().data;
         let n_barriers = mb.len() / 24;
         assert_eq!(n_barriers, 204);
-        // THE THIRD REUSE ROUND: virtual ids up to 203 map onto the
-        // 96-id pool with real(v) = 4 + ((v-96) mod 92); the bootstrap
-        // list is the first 96 virtuals; the reuse chains step 92.
+        // THE HYBRID RING POOL (stage 21, §8.4.2): round-1 stays the
+        // identity bootstrap of the first 96 VIDs (every early-polled
+        // fill waits its OWN config — the proven geometry); round-2+
+        // recycles the 64-real ring 4..67 with stride 64 — every
+        // next_same successor past the first wrap 64 VIDs ahead, inside
+        // the firmware's ~91-entry config-programming reach (the
+        // §8.3.1 span law). This is the emitter-side port of the wave-4
+        // geometry gate (tests/vpux_wave4_ffn_gate.rs): the stride band
+        // and the deep-chain property our old 2-deep map lacked.
         let mut reals = std::collections::HashSet::new();
+        let mut chains: std::collections::BTreeMap<usize, Vec<usize>> =
+            std::collections::BTreeMap::new();
         for v in 0..n_barriers {
             let e = &mb[v * 24..(v + 1) * 24];
             let real = e[8] as usize;
-            let expect = if v < 96 { v } else { 4 + ((v - 96) % 92) };
+            let expect = if v < 96 { v } else { 4 + ((v - 96) % 64) };
             assert_eq!(real, expect, "virtual {v}");
             let next = u32::from_le_bytes(e[0..4].try_into().unwrap());
-            if v >= 4 && v + 92 < n_barriers {
-                assert_eq!(next, (v + 92) as u32, "reuse chain at {v}");
-            } else {
-                assert_eq!(next, u32::MAX, "one-shot at {v}");
-            }
+            let expect_next = (v + 1..n_barriers)
+                .find(|&v2| {
+                    if v2 < 96 {
+                        v2 == v
+                    } else {
+                        4 + ((v2 - 96) % 64) == expect
+                    }
+                })
+                .map(|v2| v2 as u32)
+                .unwrap_or(u32::MAX);
+            assert_eq!(next, expect_next, "ring successor at {v}");
             if v < 96 {
                 reals.insert(real);
             }
+            chains.entry(real).or_default().push(v);
         }
-        assert_eq!(reals.len(), 96, "the first 96 virtuals cover the pool");
+        assert_eq!(reals.len(), 96, "the bootstrap covers the full pool");
         assert_eq!(elf.find("program.bootstrap").unwrap().data.len(), 96 * 4);
+        // the geometry gate (the wave-4 harness's invariants, on the
+        // EMITTED map): every reuse stride past the first wrap inside
+        // the 63-67 band, chains firing-ordered, and the deep-chain
+        // property our old 2-deep map lacked
+        for (r, vs) in &chains {
+            assert!(
+                vs.windows(2).all(|w| w[1] > w[0]),
+                "chains are firing-ordered"
+            );
+            for w in vs.windows(2) {
+                let stride = w[1] - w[0];
+                if *vs.last().unwrap() >= 160 && w[0] >= 96 {
+                    assert!(
+                        (63..=67).contains(&stride),
+                        "real {r}: reuse stride {stride} outside the ring band"
+                    );
+                }
+            }
+        }
+        let depth = chains.values().map(|c| c.len()).max().unwrap();
+        assert_eq!(
+            depth, 3,
+            "204 virtuals: round-1 + the 64-ring, 3 configs/real"
+        );
         // the barrier graph: producer/consumer counts match the emitted
         // masks exactly (tallied by construction; re-verified here)
         let var_data = elf.find("task.dpu.variant.0.0").unwrap().data.clone();
