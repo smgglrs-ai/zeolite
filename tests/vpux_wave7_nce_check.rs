@@ -423,6 +423,69 @@ fn stage_2a_expansion_flips_the_nce_no_op() {
             "mnist-12 carries no VPU.NCEConvolution — the stage-2a expansion did not unlock the convs (left: {inv:?})"
         );
         assert_eq!(conv_left, 0, "an unconverted VPU.Convolution remains");
+
+        // THE KG WEIGHT-TABLE BYTE CHECK (the mission's stage-2a gate):
+        // every NCEConvolution carries the legacy KG table — the
+        // [align16(OC),1,1,4] SI32 const with the {data_offset,
+        // 0xFFFFFF, 0x3F800000, 0} word form and the 32 B word-0
+        // stepping (the golden-blob KG form the emitters' decode
+        // documents; dpu-field-derivation.md's entry table)
+        let mut checked_tables = 0;
+        for &op in ctx.walk_block(ctx.module_block()).iter() {
+            if ctx.op(op).name != OpName::new("VPU", "NCEConvolution") {
+                continue;
+            }
+            // the weights table rides as the 3rd operand (after input +
+            // filter) — find the [*,1,1,4] SI32 const operand
+            for &operand in ctx.op(op).operands.iter() {
+                let Some(def) = ctx.defining_op(operand) else {
+                    continue;
+                };
+                if ctx.op(def).name != OpName::new("const", "Declare") {
+                    continue;
+                }
+                let ty = ctx.value(operand).ty.clone();
+                if ty.shape.raw() != [ty.shape.raw()[0], 1, 1, 4]
+                    || ty.elem_type != zeolite::vpux::ir::types::ElemType::I32
+                {
+                    continue;
+                }
+                let b: Vec<u8> = match ctx.get_attr(def, "content_bytes") {
+                    Some(zeolite::vpux::ir::Attribute::Bytes(b)) => b.clone(),
+                    _ => match ctx.get_attr(def, "content") {
+                        // create_tensor_from_table_data writes the "content" form
+                        Some(zeolite::vpux::ir::Attribute::Bytes(b)) => b.clone(),
+                        _ => panic!("KG table const without content"),
+                    },
+                };
+                let oc = ty.shape.raw()[0] as usize;
+                assert_eq!(b.len(), oc * 4 * 4, "KG table size");
+                let word = |entry: usize, w: usize| -> u32 {
+                    let off = (entry * 4 + w) * 4;
+                    u32::from_le_bytes(b[off..off + 4].try_into().unwrap())
+                };
+                // the sparsity word (0xFFFFFF), the f32-1.0 scale word
+                // (0x3F800000), the zero bias word
+                for e in 0..oc {
+                    assert_eq!(word(e, 1), 0x00FFFFFF, "KG sparsity word @entry {e}");
+                    assert_eq!(word(e, 2), 0x3F800000, "KG scale word @entry {e}");
+                    assert_eq!(word(e, 3), 0, "KG bias word @entry {e}");
+                }
+                // the 32 B data-offset stepping (word0[e+1]-word0[e] in
+                // bytes = the per-OC filter span; mnist conv1's padded
+                // filter [16,16,5,5] f16 = 12800 B over 16 OCs = 800 B)
+                if oc > 1 {
+                    let step = word(1, 0) - word(0, 0);
+                    assert!(step > 0, "KG data-offset stepping");
+                }
+                checked_tables += 1;
+                break;
+            }
+        }
+        assert_eq!(
+            checked_tables, nce_conv,
+            "every NCEConvolution must carry a KG weights table"
+        );
     }
 
     // zdec2: the Adds convert to VPU.NCEEltwise
