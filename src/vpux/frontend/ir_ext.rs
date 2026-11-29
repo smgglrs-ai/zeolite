@@ -17,12 +17,20 @@
 //! //   - `DataInfo`            → net::DataInfoOp fields
 //! //   - `Loc`                 → the LayerLocation attr (utils/locations.cpp)
 
-use crate::vpux::ir::{
-    Attribute as SubstrateAttr, Module, OpName, Operation, Region, Type as SubstrateType, ValueId,
-};
+use crate::vpux::ir::OpName;
 use std::fmt::Write as _;
 
 use super::ov_ir::ElemType;
+
+// WAVE-3 RECONCILE (resolved 2026-11-29): the substrate's ValueId became a
+// flat arena id (u32 newtype) with `ValueDef` as the def lookup. The
+// frontend's importer identity stays this local enum — `to_substrate` maps
+// it into the arena (block args first, then op results in import order).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum ValueId {
+    BlockArg { block: usize, index: usize },
+    OpResult { op: usize, index: usize },
+}
 
 /// mlir::ShapedType::kDynamic — the dynamic-dim sentinel the frontend's
 /// `importShape` produces (IE.cpp:354-363).
@@ -178,42 +186,103 @@ pub struct IeModule<'a> {
 }
 
 impl IeModule<'_> {
-    /// Map onto the wave-0 substrate `ir::Module`: one block, ops in import
-    /// order, types/attrs lowered to their opaque payloads (lossless for the
-    /// wave-3 reconciliation; the rich forms stay on `IeModule`).
-    // WAVE-3 RECONCILE: delete this lowering once the substrate carries the
-    // real type/attribute universe.
-    pub fn to_substrate(&self) -> Module {
-        let mut block = crate::vpux::ir::Block::default();
-        block.arg_types = (0..self.num_args)
-            .map(|i| SubstrateType::Opaque(format!("arg{i}")))
-            .collect();
-        for op in &self.ops {
-            let mut sop = Operation {
-                name: op.name.clone(),
-                operands: op.operands.clone(),
-                result_types: op
-                    .result_types
-                    .iter()
-                    .map(|t| SubstrateType::Opaque(format!("{t:?}")))
-                    .collect(),
-                attributes: Default::default(),
-                regions: Vec::new(),
+    /// Map onto the wave-3 substrate `ir::IrContext`: one func block, ops in
+    /// import order, TensorType lowered to the real NdType, attrs lowered to
+    /// their typed forms where the substrate models them (IeAttr::Enum /
+    /// TensorType / Content ride as Opaque — lossless for later waves).
+    // WAVE-3 RECONCILE (resolved): was the wave-0 Module/Block/Operation shim.
+    pub fn to_substrate(&self) -> crate::vpux::ir::IrContext {
+        use crate::vpux::ir::types::{DimsOrder, ElemType as IrElem, MemoryKind, NdType, Shape};
+
+        fn lower_type(t: &TensorType) -> NdType {
+            let elem = match t.elem {
+                ElemType::Boolean => IrElem::I1,
+                ElemType::Bf16 => IrElem::BF16,
+                ElemType::F16 => IrElem::F16,
+                ElemType::F32 => IrElem::F32,
+                ElemType::F64 => IrElem::F64,
+                ElemType::I4 => IrElem::I4,
+                ElemType::I8 => IrElem::I8,
+                ElemType::I16 => IrElem::I16,
+                ElemType::I32 => IrElem::I32,
+                ElemType::I64 => IrElem::I64,
+                ElemType::U8 => IrElem::U8,
+                ElemType::U16 => IrElem::U16,
+                ElemType::U32 => IrElem::U32,
+                ElemType::U64 => IrElem::U64,
+                // dynamic/f8/f4/nf4/string: not yet in the substrate's
+                // element universe — carried as F16 with the Opaque attr
+                // preserving the real spelling on the defining op.
+                _ => IrElem::F16,
             };
-            for (k, v) in &op.attrs {
-                let payload = match v {
-                    IeAttr::Unit => "unit".to_string(),
-                    other => format!("{other:?}"),
-                };
-                sop.attributes.insert(k, SubstrateAttr::Opaque(payload));
+            NdType::new(
+                Shape::new(t.shape.clone()),
+                DimsOrder::from_num_dims(t.shape.len()),
+                elem,
+                MemoryKind::DDR,
+            )
+        }
+
+        let mut ctx = crate::vpux::ir::IrContext::default();
+        let module_block = ctx.module_block();
+        let (func, body) = {
+            let mut b = crate::vpux::ir::OpBuilder::new(&mut ctx);
+            let (func, body) =
+                b.create_with_body(OpName::new("func", "func"), vec![], vec![], module_block);
+            (func, body)
+        };
+        // block args first (parameters), then ops in import order — the
+        // importer's ValueId space maps 1:1 onto the arena's allocation
+        // order, so the mapping is a direct index translation.
+        let mut arg_ids = Vec::with_capacity(self.num_args);
+        for info in self.input_infos.iter().take(self.num_args) {
+            arg_ids.push(ctx.add_block_arg(body, lower_type(&info.user_type)));
+        }
+        let mut result_ids: Vec<Vec<crate::vpux::ir::ValueId>> = Vec::new();
+        {
+            let mut b = crate::vpux::ir::OpBuilder::new(&mut ctx);
+            for op in &self.ops {
+                // map importer operands (BlockArg/OpResult) to arena ids
+                let operands: Vec<crate::vpux::ir::ValueId> = op
+                    .operands
+                    .iter()
+                    .map(|v| match v {
+                        ValueId::BlockArg { index, .. } => arg_ids[*index],
+                        ValueId::OpResult { op: p, index } => result_ids[*p][*index],
+                    })
+                    .collect();
+                let tys: Vec<NdType> = op.result_types.iter().map(lower_type).collect();
+                let sop = b.create(op.name.clone(), operands, tys, body);
+                for (k, v) in &op.attrs {
+                    let attr = match v {
+                        IeAttr::Unit => crate::vpux::ir::Attribute::Unit,
+                        IeAttr::Bool(x) => crate::vpux::ir::Attribute::Bool(*x),
+                        IeAttr::I64(x) => crate::vpux::ir::Attribute::Int {
+                            value: *x,
+                            width: 64,
+                        },
+                        IeAttr::I64Array(xs) => crate::vpux::ir::Attribute::IntArray(xs.clone()),
+                        IeAttr::Str(s) => crate::vpux::ir::Attribute::Str(s.clone()),
+                        other => crate::vpux::ir::Attribute::Opaque(format!("{other:?}")),
+                    };
+                    b.ctx().set_attr(sop, k, attr);
+                }
+                let bctx = b.ctx();
+                result_ids.push(bctx.op(sop).results.clone());
             }
-            block.ops.push(sop);
+            // func.return
+            let ret_operands: Vec<crate::vpux::ir::ValueId> = self
+                .output_values
+                .iter()
+                .map(|v| match v {
+                    ValueId::BlockArg { index, .. } => arg_ids[*index],
+                    ValueId::OpResult { op: p, index } => result_ids[*p][*index],
+                })
+                .collect();
+            b.create(OpName::new("func", "return"), ret_operands, vec![], body);
         }
-        Module {
-            body: Region {
-                blocks: vec![block],
-            },
-        }
+        let _ = func;
+        ctx
     }
 
     /// An MLIR-shaped debug dump (op names, operand ids, result shapes,

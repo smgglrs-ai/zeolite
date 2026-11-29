@@ -22,9 +22,10 @@
 //! carries activation_sparsity_statistic), and the location/timing
 //! instrumentation.
 
+use super::ir_ext::ValueId;
 use super::ir_ext::{Content, DataInfo, IeAttr, IeModule, IeOp, Loc, TensorType, K_DYNAMIC};
 use super::ov_ir::{Dim, ElemType, OvLayer, OvModel, PortData};
-use crate::vpux::ir::{OpName, ValueId};
+use crate::vpux::ir::OpName;
 
 /// `vpux::IE::ImportNetworkConfig` (frontend/IE.hpp:53-65) — the defaults
 /// are the reference's defaults.
