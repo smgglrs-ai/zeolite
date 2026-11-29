@@ -36,7 +36,7 @@
 
 use crate::vpux::dialect::ie;
 use crate::vpux::ir::rewriter::{PatternRewriter, PatternSet, RewritePattern};
-use crate::vpux::ir::types::DimsOrder;
+use crate::vpux::ir::types::{DimsOrder, NdType};
 use crate::vpux::ir::{Attribute, InsertPos, IrContext, OpId, OpName, ValueId};
 use crate::vpux::passes::drivers::{apply_patterns, collect_ops_for_patterns, run_local_dce};
 use crate::vpux::passes::ie::func_bodies;
@@ -162,11 +162,73 @@ fn try_fold(ctx: &mut IrContext, op: OpId) -> Result<bool, String> {
     }
 }
 
+/// reorder.cpp:60-64, the const half of `ReorderOp::fold`:
+/// `cst.transform().reorder(DimsOrder::fromValue(getOutput())).get()`
+/// MATERIALIZES the reordered content — the storage is rewritten to the
+/// output type's memory order. The byte-level op: for every logical
+/// element, the byte at its INPUT-order memory offset moves to its
+/// OUTPUT-order memory offset (the logical shape is unchanged by a
+/// Reorder). Fixed 2026-11-29 (wave 7 stage 2a): the window previously
+/// rode along UNPERMUTED — a const whose type order was changed by a
+/// Reorder fold carried stale-order bytes (load-bearing for the KG
+/// weight-table builder the moment a conv fires: it reads the filter
+/// content in the declared order).
+fn reorder_content_bytes(in_ty: &NdType, out_ty: &NdType, bytes: &[u8]) -> Option<Vec<u8>> {
+    let elem_bytes = (in_ty.elem_type.bit_width() / 8) as usize;
+    if elem_bytes == 0 || bytes.len() % elem_bytes != 0 {
+        return None;
+    }
+    let shape = in_ty.shape.raw();
+    if shape.iter().product::<i64>() as usize * elem_bytes != bytes.len() {
+        return None;
+    }
+    // element strides per MEMORY position, for one order
+    let mem_strides = |order: &DimsOrder| -> Vec<i64> {
+        let mem = order.to_memory_order(&in_ty.shape);
+        let mut s = vec![1i64; mem.len()];
+        for i in (0..mem.len() - 1).rev() {
+            s[i] = s[i + 1] * mem[i + 1];
+        }
+        s
+    };
+    let in_perm = in_ty.order.to_permutation();
+    let out_perm = out_ty.order.to_permutation();
+    let in_strides = mem_strides(&in_ty.order);
+    let out_strides = mem_strides(&out_ty.order);
+    let rank = shape.len();
+    let mut idx = vec![0i64; rank];
+    let mut out = vec![0u8; bytes.len()];
+    for _ in 0..(bytes.len() / elem_bytes) {
+        let mut in_off = 0i64;
+        let mut out_off = 0i64;
+        for (p, &d) in in_perm.iter().enumerate() {
+            in_off += idx[d.0 as usize] * in_strides[p];
+        }
+        for (p, &d) in out_perm.iter().enumerate() {
+            out_off += idx[d.0 as usize] * out_strides[p];
+        }
+        let (i, o) = (in_off as usize * elem_bytes, out_off as usize * elem_bytes);
+        out[o..o + elem_bytes].copy_from_slice(&bytes[i..i + elem_bytes]);
+        // next logical index (last logical dim fastest)
+        for d in (0..rank).rev() {
+            idx[d] += 1;
+            if idx[d] < shape[d] {
+                break;
+            }
+            idx[d] = 0;
+        }
+    }
+    Some(out)
+}
+
 /// The const-input halves of the fold hooks: the operand is a
 /// const.Declare whose content window rides along; the folded const
 /// carries the same window with the new result type (materializeConstant
 /// at the fold loc + ".reshape"/".converted_to_..."/".reorder" — the
 /// loc suffix spellings follow the createOrFold forms session 2 pinned).
+/// For the REORDER kind the reference materializes the PERMUTED content
+/// (reorder.cpp:60-64, `reorder_content_bytes` above) — the other kinds
+/// are metadata transforms on the window.
 fn fold_const_declare(
     ctx: &mut IrContext,
     op: OpId,
@@ -181,6 +243,7 @@ fn fold_const_declare(
     let content = ctx.op(def).attrs.get("content").cloned();
     let content_bytes = ctx.op(def).attrs.get("content_bytes").cloned();
     let base_loc = ctx.op(op).loc.clone().unwrap_or_default();
+    let out_ty_for_perm = out_ty.clone();
     let new = crate::vpux::ir::create_op_at(
         ctx,
         OpName::new("const", "Declare"),
@@ -189,11 +252,31 @@ fn fold_const_declare(
         Some(format!("{base_loc}.{kind}")),
         InsertPos::Before(op),
     );
-    if let Some(c) = content {
-        ctx.set_attr(new, "content", c);
-    }
     if let Some(cb) = content_bytes {
-        ctx.set_attr(new, "content_bytes", cb);
+        // reorder.cpp:60-64 — the reordered const carries the PERMUTED
+        // window, not the original bytes.
+        let permuted = match (&cb, kind) {
+            (Attribute::Bytes(b), "reorder") => {
+                let in_ty = ctx.value(input).ty.clone();
+                reorder_content_bytes(&in_ty, &out_ty_for_perm, b)
+            }
+            _ => None,
+        };
+        ctx.set_attr(
+            new,
+            "content_bytes",
+            permuted.map(Attribute::Bytes).unwrap_or(cb),
+        );
+    }
+    if let Some(c) = content {
+        let permuted = match (&c, kind) {
+            (Attribute::Bytes(b), "reorder") => {
+                let in_ty = ctx.value(input).ty.clone();
+                reorder_content_bytes(&in_ty, &out_ty_for_perm, b)
+            }
+            _ => None,
+        };
+        ctx.set_attr(new, "content", permuted.map(Attribute::Bytes).unwrap_or(c));
     }
     Some(ctx.op(new).results[0])
 }
@@ -858,6 +941,61 @@ mod tests {
             .map(|&o| ctx.op(o).name.to_string())
             .collect();
         assert_eq!(names, vec!["func.return"]);
+    }
+
+    /// reorder.cpp:60-64 + :78-82 — a const Reorder folds into a
+    /// reordered const.Declare whose CONTENT WINDOW IS PERMUTED to the
+    /// output type's memory order (the wave-7 recorded caveat, FIXED in
+    /// stage 2a): logical [[0,1,2],[3,4,5]] stored NC (row-major) reads
+    /// back CN-ordered as [0,3,1,4,2] — the KG weight-table builder
+    /// reads the declared order, so an unpermuted window would silently
+    /// mis-order every folded filter.
+    #[test]
+    fn const_reorder_fold_permutes_content() {
+        let mut ctx = IrContext::default();
+        let body = build_func(&mut ctx);
+        // i8 const [2,3] NC carrying bytes 0..5
+        let nc = NdType::new(
+            Shape(vec![2, 3]),
+            DimsOrder::NC,
+            ElemType::I8,
+            MemoryKind::DDR,
+        );
+        let cn = NdType::new(
+            Shape(vec![2, 3]),
+            DimsOrder::CN,
+            ElemType::I8,
+            MemoryKind::DDR,
+        );
+        {
+            let mut b = OpBuilder::new(&mut ctx);
+            let c = b.create(OpName::new("const", "Declare"), vec![], vec![nc.clone()], body);
+            b.ctx().set_attr(
+                c,
+                "content_bytes",
+                Attribute::Bytes(vec![0u8, 1, 2, 3, 4, 5]),
+            );
+            let cv = b.ctx().op(c).results[0];
+            let ro = b.create(OpName::new("IE", "Reorder"), vec![cv], vec![cn.clone()], body);
+            b.ctx().op_mut(ro).loc = Some("ro0".into());
+            let rv = b.ctx().op(ro).results[0];
+            b.create(OpName::new("func", "return"), vec![rv], vec![], body);
+        }
+        CanonicalizerPass
+            .run(&mut ctx, &PassContext::default())
+            .unwrap();
+        let ops = ctx.walk_block(body);
+        let names: Vec<String> = ops.iter().map(|&o| ctx.op(o).name.to_string()).collect();
+        // the Reorder folded into the const; the original const is DCE'd
+        assert_eq!(names, vec!["const.Declare", "func.return"]);
+        let folded = ops[0];
+        assert_eq!(ctx.op(folded).loc.as_deref(), Some("ro0.reorder"));
+        // CN memory order of logical [[0,1,2],[3,4,5]]: d1-major
+        // enumeration (d1,d0) → 0,3,1,4,2,5
+        assert_eq!(
+            ctx.get_attr(folded, "content_bytes"),
+            Some(&Attribute::Bytes(vec![0u8, 3, 1, 4, 2, 5]))
+        );
     }
 
     /// transpose.cpp:155-203 — Transpose(Transpose(x)) fuses into one
