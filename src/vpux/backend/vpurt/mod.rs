@@ -98,3 +98,5 @@ mod tests {
         );
     }
 }
+
+pub mod add_final_barrier;

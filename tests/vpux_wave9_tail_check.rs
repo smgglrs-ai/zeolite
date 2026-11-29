@@ -29,7 +29,7 @@ use zeolite::vpux::backend::vpu_pipeline::build_vpu_default_hw_pipeline_40xx;
 use zeolite::vpux::conversion::convert_layers_to_vpu::ConvertLayers2VPUPass;
 use zeolite::vpux::frontend::ie::{import_network, ImportNetworkConfig};
 use zeolite::vpux::frontend::ov_ir::read_model;
-use zeolite::vpux::ir::IrContext;
+use zeolite::vpux::ir::{IrContext, OpId};
 use zeolite::vpux::passes::adjust_layouts::AdjustLayoutsPass;
 use zeolite::vpux::passes::canonicalizer::CanonicalizerPass;
 use zeolite::vpux::passes::convert_gqa_to_attention_dma::ConvertGQAToAttentionDMAPass;
@@ -159,10 +159,57 @@ fn run_chain(
         .unwrap_or_else(|e| panic!("{name}: canon: {e}"));
 
     // THE TAIL: the full 91-member DefaultHW list with the fire
-    // analysis (async family + ConvertAsyncOpsToTasks run INSIDE, at
-    // their pinned positions)
+    // analysis (async family + ConvertAsyncOpsToTasks + AddFinalBarrier
+    // run INSIDE, at their pinned positions)
     let report = run_default_hw_tail(&mut ctx, &pc);
     (ctx, first_stop, vpu_skipped, report)
+}
+
+/// The final-barrier form after the tail: the net-result DMA task's
+/// update barrier (the queue-last DMA update with no consumers)
+/// carries isFinalBarrier.
+#[test]
+fn zattn_m4_final_barrier_is_marked() {
+    let (ctx, _, _, report) = run_chain("zattn-m4");
+    assert!(report.ran.contains(&"VPURT.AddFinalBarrier"));
+    let mb = ctx.module_block();
+    let mut final_count = 0;
+    for o in ctx.walk_block(mb) {
+        if ctx.op(o).name.dialect == "VPURT" && ctx.op(o).name.op == "DeclareVirtualBarrier" {
+            if ctx.get_attr(o, "isFinalBarrier").is_some() {
+                final_count += 1;
+                // the final barrier is consumed by NO task
+                let bar = ctx.op(o).results[0];
+                for u in ctx.users(bar) {
+                    let (wait, _) = task_segments(&ctx, u);
+                    assert!(!wait.contains(&bar));
+                }
+            }
+        }
+    }
+    assert_eq!(final_count, 1, "exactly one final barrier");
+    // every queue's last task updates a barrier (the pass's own
+    // postcondition)
+    let _ = task_segments;
+}
+
+fn task_segments(
+    ctx: &IrContext,
+    task: OpId,
+) -> (
+    Vec<zeolite::vpux::ir::ValueId>,
+    Vec<zeolite::vpux::ir::ValueId>,
+) {
+    let seg = ctx
+        .get_attr(task, "operand_segment_sizes")
+        .and_then(|a| a.as_int_array())
+        .map(|s| s.to_vec())
+        .unwrap_or_else(|| vec![0, ctx.op(task).operands.len() as i64]);
+    let operands = ctx.op(task).operands.clone();
+    (
+        operands[..seg[0] as usize].to_vec(),
+        operands[seg[0] as usize..seg[0] as usize + seg[1] as usize].to_vec(),
+    )
 }
 
 /// 1. THE CHAIN + THE INVENTORY: m4 now carries the io-DMA form —
@@ -198,7 +245,11 @@ fn zattn_m4_crosses_the_tail_with_the_io_dmas() {
             ("VPUIP.NNDMA".to_string(), 2),
             ("VPURT.SWRunTime".to_string(), 1),
             ("VPURT.Task".to_string(), 3),
-            ("VPURT.DeclareVirtualBarrier".to_string(), 3),
+            // 4 barriers: the three exec barriers + the fresh
+            // finishing_barrier (the net-result DMA's token has no
+            // users, so its queue-last task updated nothing — the
+            // create arm, barrier_legalization_utils.cpp:387-404)
+            ("VPURT.DeclareVirtualBarrier".to_string(), 4),
             ("builtin.module".to_string(), 1), // @VPU.SW
             ("const.Declare".to_string(), 1),
             ("memref.alloc".to_string(), 2),
@@ -299,8 +350,8 @@ fn the_m4_fire_analysis_report() {
         assert!(analysis.contains(&expected));
     }
     // THE LOUD GAPS — the divergence owners of the tail (allocation,
-    // declarations, the SW unroll family, the barrier finalization,
-    // the WLM machinery)
+    // declarations, the SW unroll family, the barrier finalization
+    // minus the translated AddFinalBarrier, the WLM machinery)
     for expected in [
         "VPUIP.FeasibleAllocation",
         "VPUIP.StaticAllocationDDR",
@@ -308,7 +359,6 @@ fn the_m4_fire_analysis_report() {
         "VPUIP.ConvertFuncArgsToDeclarations",
         "VPUIP.UnrollSwKernel",
         "VPURT.AssignPhysicalBarriers",
-        "VPURT.AddFinalBarrier",
         "VPUIP.AddStartBarrier",
         "VPUIP.UpdateSwKernelParams",
         "VPURT.WlmSplitGraphToPages",

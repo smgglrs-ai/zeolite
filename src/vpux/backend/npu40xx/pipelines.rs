@@ -357,10 +357,11 @@ pub fn build_vpuip_default_hw_pipeline_40xx(
         "VPURT.AddPlaceholderFetchDMAsPWLM",
         "dialect/VPUIP/transforms/passes/add_placeholder_fetch_dmas_pwlm.cpp",
     ));
-    v.push(gap(
-        "VPURT.AddFinalBarrier",
-        "dialect/VPURT/transforms/passes/add_final_barrier.cpp",
-    ));
+    // :259 — AddFinalBarrier (TRANSLATED, wave 9; the PWLM_V0_1 arm —
+    // verifyBarrierSlots recorded with the slot-assignment owner)
+    v.push(BackendEntry::Pass(Box::new(
+        crate::vpux::backend::vpurt::add_final_barrier::AddFinalBarrierPass,
+    )));
     v.push(gap(
         "VPUIP.AddStartBarrier",
         "dialect/VPUIP/transforms/passes/add_start_barrier.cpp",
