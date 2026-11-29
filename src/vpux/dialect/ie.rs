@@ -593,3 +593,304 @@ pub fn transpose_get_order(ctx: &IrContext, op: OpId) -> Result<Vec<i64>, String
         None => Err("TransposeOp missed order representation".to_string()),
     }
 }
+
+// ---------------------------------------------------------------------------
+// utils/permute_utils.cpp — the shared order/permutation helpers
+// ---------------------------------------------------------------------------
+
+/// utils/permute_utils.cpp:133-143 `getPermutationFromOrders(in, out)`: for
+/// each memory position i (of the OUT order's dim there), the IN order's
+/// position of that dim — the memory-space permutation.
+pub fn get_permutation_from_orders(in_order: &DimsOrder, out_order: &DimsOrder) -> Vec<i64> {
+    let mut mem_perm = vec![0i64; out_order.num_dims()];
+    for (i, &d) in out_order.to_permutation().iter().enumerate() {
+        mem_perm[i] = in_order.dim_pos(d).unwrap() as i64;
+    }
+    mem_perm
+}
+
+/// `applyPerm(shape, perm)` (utils/permute_utils.cpp:41-46): out[i] =
+/// shape[perm[i]].
+pub fn apply_perm<T: Copy>(shape: &[T], perm: &[i64]) -> Vec<T> {
+    perm.iter().map(|&p| shape[p as usize]).collect()
+}
+
+// ---------------------------------------------------------------------------
+// IE.AffineReshapeOp accessors + builders (shape_manipulation.td def
+// IE_AffineReshapeOp: operand input, attrs dim_mapping (array-of-arrays)
+// + shape_value (IntArray)). The substrate encodes dim_mapping as the
+// StrArray of comma-joined groups (the recorded judgment from
+/// ConvertToAffineReshape's landing).
+// ---------------------------------------------------------------------------
+
+/// parseIntArrayOfArrayAttr<int64_t>(dim_mapping).
+pub fn ar_dim_mapping(ctx: &IrContext, op: OpId) -> Result<Vec<Vec<i64>>, String> {
+    match ctx.get_attr(op, "dim_mapping") {
+        Some(Attribute::StrArray(groups)) => groups
+            .iter()
+            .map(|g| {
+                if g.is_empty() {
+                    return Ok(vec![]);
+                }
+                g.split(',')
+                    .map(|v| {
+                        v.trim()
+                            .parse::<i64>()
+                            .map_err(|e| format!("dim_mapping group '{g}': {e}"))
+                    })
+                    .collect()
+            })
+            .collect(),
+        _ => Err("AffineReshape missed dim_mapping".to_string()),
+    }
+}
+
+/// getIntArrayOfArray(dim_mapping) — the StrArray of comma-joined groups.
+pub fn ar_dim_mapping_attr(mapping: &[Vec<i64>]) -> Attribute {
+    Attribute::StrArray(
+        mapping
+            .iter()
+            .map(|g| {
+                g.iter()
+                    .map(|v| v.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .collect(),
+    )
+}
+
+/// IE::AffineReshapeOp::create(rewriter, loc, input, dimMappingAttr,
+/// shapeValueAttr) — the result type carries shape_value's shape and the
+/// inferred output LAYOUT (const/utils/affine_reshape.cpp:137-171 — the
+/// caller supplies it; `order` is that layout).
+pub fn create_affine_reshape(
+    ctx: &mut IrContext,
+    pos: crate::vpux::ir::InsertPos,
+    loc: &str,
+    input: ValueId,
+    dim_mapping: &[Vec<i64>],
+    out_shape: &[i64],
+    out_order: DimsOrder,
+) -> OpId {
+    let elem = ctx.value(input).ty.elem_type;
+    let out_ty = NdType::new(
+        Shape(out_shape.to_vec()),
+        out_order,
+        elem,
+        ctx.value(input).ty.mem_kind,
+    );
+    let op = crate::vpux::ir::create_op_at(
+        ctx,
+        OpName::new("IE", "AffineReshape"),
+        vec![input],
+        vec![out_ty],
+        Some(loc.to_string()),
+        pos,
+    );
+    ctx.set_attr(op, "dim_mapping", ar_dim_mapping_attr(dim_mapping));
+    ctx.set_attr(op, "shape_value", Attribute::IntArray(out_shape.to_vec()));
+    op
+}
+
+/// propagate_transpose_affine_reshape_common.cpp:26-31
+/// `doesAffineReshapeChangeRank`.
+pub fn does_affine_reshape_change_rank(ctx: &IrContext, op: OpId) -> bool {
+    let in_rank = ctx.value(ctx.op(op).operands[0]).ty.shape.rank();
+    let out_rank = ctx.value(ctx.op(op).results[0]).ty.shape.rank();
+    in_rank != out_rank
+}
+
+/// propagate_transpose_affine_reshape_common.cpp:44-54
+/// `invertDimMappingWithAxesNotSplitOrMerged`: out dim → the in dim that
+/// maps to it with an equal extent.
+pub fn invert_dim_mapping_with_axes_not_split_or_merged(
+    dim_mapping: &[Vec<i64>],
+    affine_in_shape: &[i64],
+    affine_out_shape: &[i64],
+) -> Vec<i64> {
+    let mut inverted = vec![0i64; affine_out_shape.len()];
+    for (in_dim, dims_arr) in dim_mapping.iter().enumerate() {
+        for &out_dim in dims_arr {
+            if affine_in_shape[in_dim] == affine_out_shape[out_dim as usize] {
+                inverted[out_dim as usize] = in_dim as i64;
+                break;
+            }
+        }
+    }
+    inverted
+}
+
+/// propagate_transpose_affine_reshape_common.cpp:56-88
+/// `areModifiedAxesSplitOrMerged` (swapOrder=false: the AffineReshape
+/// FEEDS the op — modified axes are OUTPUT axes; true: the op feeds the
+/// AffineReshape — modified axes are INPUT axes).
+pub fn are_modified_axes_split_or_merged(
+    dim_mapping: &[Vec<i64>],
+    affine_in_shape: &[i64],
+    affine_out_shape: &[i64],
+    modified_axes: &std::collections::BTreeSet<i64>,
+    swap_order: bool,
+) -> bool {
+    for (in_idx, mapped_dim) in dim_mapping.iter().enumerate() {
+        for &out_idx in mapped_dim {
+            let out_idx = out_idx as usize;
+            if swap_order {
+                if modified_axes.contains(&(in_idx as i64))
+                    && affine_out_shape[out_idx] != 1
+                    && affine_in_shape[in_idx] != affine_out_shape[out_idx]
+                {
+                    return true;
+                }
+            } else if modified_axes.contains(&(out_idx as i64))
+                && affine_in_shape[in_idx] != 1
+                && affine_in_shape[in_idx] != affine_out_shape[out_idx]
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// IE/utils/concat_utils.cpp + elem_type_info_utils.cpp — the concat-axis
+// helpers (MoveThroughConcat / ConcatReshapeConcat / the maintain-pattern
+// gate of optimize-reorders)
+// ---------------------------------------------------------------------------
+
+/// concat_utils.cpp:14-28 `getConcatAxes`: the axes where any input's
+/// extent differs from the output's.
+pub fn get_concat_axes(ctx: &IrContext, concat: OpId) -> std::collections::BTreeSet<i64> {
+    let out_shape = ctx.value(ctx.op(concat).results[0]).ty.shape.raw().to_vec();
+    let mut axes = std::collections::BTreeSet::new();
+    for &input in &ctx.op(concat).operands {
+        let in_shape = ctx.value(input).ty.shape.raw();
+        for (ind, &os) in out_shape.iter().enumerate() {
+            if in_shape.get(ind).copied().unwrap_or(-1) != os {
+                axes.insert(ind as i64);
+            }
+        }
+    }
+    axes
+}
+
+/// elem_type_info_utils.cpp:370-386 `getConcatAxesFromOffsets` — the same
+/// walk over the static-offsets form (the substrate's Concat carries
+/// per-input `static_offsets` as one IntArray attr of concatenated rows).
+pub fn get_concat_axes_from_offsets(
+    ctx: &IrContext,
+    concat: OpId,
+    out_shape: &[i64],
+) -> std::collections::BTreeSet<i64> {
+    let mut axes = std::collections::BTreeSet::new();
+    for &input in &ctx.op(concat).operands {
+        let in_shape = ctx.value(input).ty.shape.raw();
+        for (ind, &os) in out_shape.iter().enumerate() {
+            if in_shape.get(ind).copied().unwrap_or(-1) != os {
+                axes.insert(ind as i64);
+            }
+        }
+    }
+    axes
+}
+
+/// concat_utils.cpp:98-110 `inferConcatOffsets`: the running offset on the
+/// concat dim, zeros elsewhere.
+pub fn infer_concat_offsets(input_shapes: &[Vec<i64>], concat_dim: i64) -> Vec<Vec<i64>> {
+    let rank = input_shapes[0].len();
+    let mut offsets = vec![vec![0i64; rank]; input_shapes.len()];
+    let mut current = 0i64;
+    for (idx, shape) in input_shapes.iter().enumerate() {
+        offsets[idx][concat_dim as usize] = current;
+        current += shape[concat_dim as usize];
+    }
+    offsets
+}
+
+/// concat_utils.cpp:31-96 `inferOutputShapeAfterAffineReshapeBeforeConcat`
+/// — the three-pattern shape inference (returns None on the negative
+/// split scenario).
+pub fn infer_output_shape_after_affine_reshape_before_concat(
+    cur_input_shape: &[i64],
+    concat_axes: &std::collections::BTreeSet<i64>,
+    affine_out_shape: &[i64],
+    dim_mapping: &[Vec<i64>],
+) -> Option<(i64, Vec<i64>)> {
+    if concat_axes.len() != 1 {
+        return None;
+    }
+    let concat_axis = *concat_axes.iter().next().unwrap();
+    let concat_dim_mapping = &dim_mapping[concat_axis as usize];
+    let mut new_concat_axis = concat_dim_mapping[0];
+    let mut new_concat_axis_size: i64 = 1;
+    let mut new_affine_out_shape = affine_out_shape.to_vec();
+
+    if concat_dim_mapping.len() > 1 {
+        let mut accumu_val: i64 = 1;
+        let mut axis_found = false;
+        for &dim in concat_dim_mapping {
+            if !axis_found && affine_out_shape[dim as usize] > 1 {
+                axis_found = true;
+                new_concat_axis = dim;
+            } else {
+                accumu_val *= affine_out_shape[dim as usize];
+            }
+        }
+        // the Pattern-3 negative scenario
+        if cur_input_shape[concat_axis as usize] % accumu_val != 0 {
+            return None;
+        }
+        new_concat_axis_size = cur_input_shape[concat_axis as usize] / accumu_val;
+    } else {
+        // Patterns 1 & 2: the merged size of every in dim that maps
+        // alone onto the concat axis
+        for (dim_idx, cur_mapping) in dim_mapping.iter().enumerate() {
+            if cur_mapping.len() == 1 && cur_mapping[0] == new_concat_axis {
+                new_concat_axis_size *= cur_input_shape[dim_idx];
+            }
+        }
+    }
+    new_affine_out_shape[new_concat_axis as usize] = new_concat_axis_size;
+    Some((new_concat_axis, new_affine_out_shape))
+}
+
+/// propagate_transpose_affine_reshape_common.hpp:28-90
+/// `findSingleOpFromLargestInput<OpType>`: exactly one max-size input on
+/// the concat axis, that input defined by the target op, no other input
+/// so defined.
+pub fn find_single_op_from_largest_input(
+    ctx: &IrContext,
+    inputs: &[ValueId],
+    modified_axes: &std::collections::BTreeSet<i64>,
+    target: &OpName,
+) -> Option<OpId> {
+    if modified_axes.len() != 1 {
+        return None;
+    }
+    let concat_axis = *modified_axes.iter().next().unwrap() as usize;
+    let mut infos: Vec<(ValueId, i64)> = inputs
+        .iter()
+        .map(|&v| {
+            let s = ctx.value(v).ty.shape.raw();
+            (v, s.get(concat_axis).copied().unwrap_or(0))
+        })
+        .collect();
+    // llvm::sort descending on the concat-axis size
+    infos.sort_by(|a, b| b.1.cmp(&a.1));
+    let max_size = infos[0].1;
+    if infos.iter().filter(|i| i.1 == max_size).count() > 1 {
+        return None;
+    }
+    let target_def = ctx
+        .defining_op(infos[0].0)
+        .filter(|&d| ctx.op(d).name == *target)?;
+    for info in &infos[1..] {
+        if let Some(d) = ctx.defining_op(info.0) {
+            if ctx.op(d).name == *target {
+                return None;
+            }
+        }
+    }
+    Some(target_def)
+}

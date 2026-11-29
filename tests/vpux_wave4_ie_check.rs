@@ -163,6 +163,14 @@ fn translated_stages() -> Vec<Stage> {
             }),
         },
         Stage {
+            // pipelines.cpp:222 — propagate-affine-reshape, the first
+            // AdjustLayout member (wave 6)
+            name: "AdjustLayout: propagate-affine-reshape",
+            pass: Box::new(
+                zeolite::vpux::passes::propagate_affine_reshape::PropagateAffineReshapePass,
+            ),
+        },
+        Stage {
             // pipelines.cpp:216 — propagate-transpose, BEFORE the :219
             // canonicalizer (the Transposes still exist here)
             name: "AdjustLayout: propagate-transpose",
@@ -191,6 +199,20 @@ fn translated_stages() -> Vec<Stage> {
             // pipelines.cpp:226 — the optimize-reorders family head member
             name: "AdjustLayout: optimize-reorders",
             pass: Box::new(zeolite::vpux::passes::optimize_reorders::OptimizeReordersPass),
+        },
+        Stage {
+            // pipelines.cpp:236 — the AdjustLayout tail CSE
+            name: "AdjustLayout: tail cse",
+            pass: Box::new(zeolite::vpux::passes::ie::CsePass),
+        },
+        Stage {
+            // pipelines.cpp:239 — the AdjustLayout tail canonicalizer
+            // (PropagateReorderToNCE + FuseReorders precede it; the
+            // former needs an ActShave producer feeding a last-in-graph
+            // reorder — none on the corpus; the latter is the
+            // OptimizeReordersPass's own final canon member)
+            name: "AdjustLayout: tail canonicalizer",
+            pass: Box::new(CanonicalizerPass),
         },
     ]
 }
@@ -241,6 +263,15 @@ fn zdec2_translated_stage_deltas() {
                 d, "IE.Multiply: 4->2, IE.Sigmoid: 2->0, IE.Swish: 0->2",
                 "zdec2 swish-fusion delta"
             );
+        } else if s.name.contains("tail cse") {
+            // The AR-pair symmetry: PAR's moved ARs make the two layers'
+            // reshape chains structurally identical — 2 merges per layer
+            assert_eq!(
+                d, "IE.AffineReshape: 37->33",
+                "zdec2 AdjustLayout tail CSE delta"
+            );
+        } else if s.name.contains("tail canonicalizer") {
+            assert_eq!(d, "", "zdec2 AdjustLayout tail canonicalizer delta");
         } else if s.name.contains("cse") {
             // The 16 consts surviving the full-hook canonicalizer (the
             // 15 weight/split consts + 1 duplicate window) CSE to 15.
@@ -289,6 +320,22 @@ fn zdec2_translated_stage_deltas() {
             assert_eq!(
                 d, "IE.AffineReshape: 8->45, IE.Reshape: 96->0, const.Declare: 28->15",
                 "zdec2 AdjustLayout canonicalizer delta"
+            );
+        } else if s.name.contains("propagate-affine-reshape") {
+            // propagate_affine_reshape.cpp — the wave-6 landing. The AR
+            // sweep's corpus fires (loc-pinned): MoveThroughSoftmax x2
+            // (the qk_0/1 out_reshape ARs move through the SoftMaxes and
+            // re-fuse into the lhs chains — the
+            // ".fused_with_other.fused_with_other" locs), the
+            // CanonicalizerReshapeSet fusions (Reshape_15/56 chain-joins,
+            // the q/kv reshape_out_0 collapses) and the RoPE
+            // Multiply-target ARs folding into the re-fused chains: net
+            // AR 45->37 (10 deaths, 2 re-fused renames). The Transpose
+            // roots of MoveThroughTranspose read MatMul/SoftMax outputs
+            // (not ARs) — no fire there.
+            assert_eq!(
+                d, "IE.AffineReshape: 45->37",
+                "zdec2 propagate-affine-reshape delta"
             );
         } else if s.name.contains("transpose-to-permute-cast") {
             // transpose_to_permute_cast.cpp:88-106 — the partial
@@ -356,7 +403,7 @@ fn zdec2_translated_stage_deltas() {
     let after = inventory(&ctx2);
     let expect: Vec<(&str, u32)> = vec![
         ("IE.Add", 4),
-        ("IE.AffineReshape", 45),
+        ("IE.AffineReshape", 33),
         ("IE.Gather", 1),
         ("IE.MatMul", 17),
         ("IE.Multiply", 2),
@@ -524,6 +571,26 @@ fn zattn_and_mnist_translated_stage_deltas() {
             "mnist-12",
             "IE.AffineReshape: 0->1, IE.Reshape: 2->0, const.Declare: 8->6",
         ),
+        (
+            // the mnist AdjustLayout tail canonicalizer (wave 6): the
+            // three const-input reorder folds (reorder.cpp:78-82) — the
+            // HwEltwise rewrite's reorder_in chains feeding the
+            // LayoutCasts fold their const operands; the dead reorders
+            // die with the corrected greedy driver's DCE -> RO 5->2
+            // (the survivors: the Convolution28 input reorder and the
+            // Pooling160 output reorder)
+            "AdjustLayout: tail canonicalizer",
+            "mnist-12",
+            "IE.Reorder: 5->2",
+        ),
+        (
+            // the gqa AdjustLayout tail CSE (wave 6): two of the six
+            // s4d-created AR chains are structurally identical (the
+            // RoPE cos/sin paths) — one merge
+            "AdjustLayout: tail cse",
+            "zattn-gqa-rot",
+            "IE.AffineReshape: 6->5",
+        ),
     ];
     let mut per_entry: std::collections::BTreeMap<&str, Vec<(&str, &str)>> =
         std::collections::BTreeMap::new();
@@ -572,8 +639,9 @@ fn pinned_pipeline_reaches_the_recorded_gaps_in_order() {
         }
     }
     // variadic, canonicalizer x4 sites, gqa, nce4d, rmmi x2, swish, bop,
-    // fp, cse x2, mm2conv, s4d x2, pt, t2pc, adjlay, opt-ro = 21
-    assert_eq!(translated, 21, "the translated subset shrank");
+    // fp, cse x3 sites, mm2conv, s4d x2, pt, t2pc, adjlay, opt-ro, PAR,
+    // crpq, ctmp = 25
+    assert_eq!(translated, 25, "the translated subset shrank");
     // the pinned prefix order (NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198)
     assert_eq!(
         &names[..4],
@@ -640,13 +708,10 @@ fn imported_inventories_match_the_frontend_gate() {
 }
 
 /// The ConvertToAffineReshape landing (session 4) FLIPPED the
-/// propagate-affine-reshape status: AffineReshapes NOW exist at its
-/// pinned position (created by the PostImport and pre-LowPrecision
-/// canonicalizer sites, both before the AdjustLayout stage), so the pass
-/// — 1967 l, untranslated — is corpus-RELEVANT and recorded as THE
-/// honest remainder of the IE pipeline (see the session-4 report). The
-/// gate pins the per-entry AffineReshape counts so the next session has
-/// the exact input inventory.
+/// propagate-affine-reshape INPUT inventory: the per-entry
+/// AffineReshape counts at the pass's pinned position (TRANSLATED in
+/// wave 6 — this pins what it CONSUMES; the wave-6 report derives what
+/// it does to them).
 #[test]
 fn affine_reshape_counts_at_the_propagate_affine_reshape_position() {
     for name in [
@@ -661,6 +726,9 @@ fn affine_reshape_counts_at_the_propagate_affine_reshape_position() {
             continue;
         };
         for mut s in translated_stages() {
+            if s.name.contains("propagate-affine-reshape") {
+                break;
+            }
             s.pass.run(&mut ctx, &PassContext::default()).unwrap();
         }
         let ars = ctx

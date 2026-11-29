@@ -1064,10 +1064,9 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
         "IE.insert-reorder-between-layer-and-concat",
         "dialect/IE/transforms/passes/insert_reorder_before_concat.cpp (enableForceZMajorConcat=true, passes.hpp:72-74; no Concat in the corpus)",
     ));
-    v.push(gap(
-        "IE.propagate-affine-reshape",
-        "dialect/IE/transforms/passes/propagate_affine_reshape.cpp (1967 l) — PROVEN corpus no-op: no IE.AffineReshape exists at this point (the importer emits IE.Reshape; the AffineReshape producers are untranslated gaps) — the gate asserts it",
-    ));
+    v.push(pass(
+        crate::vpux::passes::propagate_affine_reshape::PropagateAffineReshapePass,
+    )); // :222 — TRANSLATED (wave 6): FIRES on zdec2 (AR 45->37)
     v.push(pass(
         crate::vpux::passes::propagate_transpose::PropagateTransposePass,
     )); // :216 — the cancellation/propagation chain (corpus no-op, gate-proven)
@@ -1088,13 +1087,13 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
     v.push(pass(
         crate::vpux::passes::optimize_reorders::OptimizeReordersPass,
     ));
+    v.push(pass(crate::vpux::passes::ie::CsePass)); // :236 — the tail CSE
     for (id, cite) in [
         ("IE.fuse-reshape-mvn", "dialect/IE/transforms/passes/fuse_reshape_mvn.cpp (no MVN)"),
         (
             "IE.optimize-reorders-across-function-calls",
             "dialect/IE/transforms/passes/optimize_reorders_across_function_calls.cpp (no function calls)",
         ),
-        ("mlir.cse", "llvm mlir/lib/Transforms/CSE.cpp (the post-optimize-reorders CSE)"),
         (
             "IE.uniquify-branches",
             "dialect/IE/transforms/passes/uniquify_branches.cpp (second pinned site)",
@@ -1110,8 +1109,18 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
     v.push(pass(CanonicalizerPass)); // the optimize-reorders tail canonicalizer
                                      // buildOptimizeMemPermuteAndActivationChannelsExpandPipeline (:243-247)
     v.push(gap(
+        "IE.fuse-permute-quantize",
+        "dialect/IE/transforms/passes/fuse_permute_quantize.cpp (needs quantized PermuteQuantize chains — the f16 corpus carries none)",
+    ));
+    v.push(pass(
+        crate::vpux::passes::convert_reorder_to_permute_quantize::ConvertReorderToPermuteQuantizePass,
+    )); // :264 — TRANSLATED (wave 6): gate-proven corpus no-op
+    v.push(pass(
+        crate::vpux::passes::convert_to_mem_permute::ConvertToMemPermutePass,
+    )); // :310 — TRANSLATED (wave 6): THE reorder eliminator
+    v.push(gap(
         "IE.optimize-mempermute-and-activation-channels-expand",
-        "dialect/IE/transforms/pipelines.cpp:243-247 (fuse-permute-quantize, convert-reorder-to-permute-quantize, the MemPermute positioning/processing + expand-activation-channels pipelines)",
+        "dialect/IE/transforms/pipelines.cpp:243-247 (the MemPermute positioning/processing + expand-activation-channels pipelines — the recorded wave-6 residual)",
     ));
     v.push(gap(
         "IE.optimize-view-like-ops",

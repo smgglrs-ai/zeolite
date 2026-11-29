@@ -1624,7 +1624,7 @@ reshape. Per item:
 docs/vpux-wave4-ie-report.md for the table); 709 tests + fmt green;
 `zeolite blob` sha256 795525b2…c96 unchanged.
 
-## Stage 23-vpuip — THE VPUIP/NPU40XX BACKEND LOWERING (wave 6 session 1, branch stage23-vpuip)
+# Stage 23-vpuip — THE VPUIP/NPU40XX BACKEND LOWERING (wave 6 session 1, branch stage23-vpuip)
 
 **LANDED (2026-11-29).** The backend tree `src/vpux/backend/` opens:
 - **The async scheduling family TRANSLATED in full** (all four members
@@ -1653,3 +1653,45 @@ docs/vpux-wave4-ie-report.md for the table); 709 tests + fmt green;
 chain, the option resolution, the corpus-shaped async→VPURT inventory,
 the divergence ledger); 743 tests green; fmt clean; `zeolite blob`
 sha256 795525b2…c96 unchanged. See docs/vpux-wave6-report.md.
+
+## Stage 23-reord — THE IE-TAIL REMAINDER: 5/5 CORPUS CONVERSION (wave 6, branch stage23-reord)
+
+The wave-4 handoff's two items + the tail member, all landed
+(docs/vpux-wave6-ie-report.md is the session ledger):
+
+- **The 13 optimize-reorders patterns TRANSLATED** (1:1, citations) —
+  ReorderWithShapeChange×3, SubView, ExpandWithLayer, Split, Concat,
+  QuantCast, Tile, PermuteCast (with the LayerWithPermute census +
+  VPU::isSupportedPermutation), HWAddSlice, GroupConv, AddAndGroupConv,
+  Eltwise<Gelu>, ReduceL2 + the cleanup trio. ALL are corpus no-ops at
+  their pinned positions (gate-proven — the elimination happens
+  downstream).
+- **propagate-affine-reshape TRANSLATED IN FULL** (1967 l → all 16
+  patterns + the riding canonicalization sets, incl. the 727-l
+  MoveTransposeAffineReshapeThroughAdd common rewriter). FIRES on zdec2
+  (AR 45→37, loc-pinned).
+- **convert-reorder-to-permute-quantize TRANSLATED** — a proven corpus
+  no-op (every NCHW→NHWC corpus reorder is a trivial permute).
+- **convert-to-mem-permute TRANSLATED** — THE reorder eliminator the
+  wave-4/5 blocker needed: every remaining Reorder/Transpose becomes an
+  IE.MemPermute (DRR-renamed to VPU.MemPermute). Plus the
+  IE.LayoutCast→VPU.LayoutCast and IE.PermuteQuantize→VPU.PermuteQuantize
+  DRR renames.
+- **DRIVER FIX**: apply_patterns_greedily now erases trivially-dead ops
+  per round (MLIR's GreedyPatternRewriteDriver does; the wave-4
+  "does not DCE" judgment corrected — orphaned producers were pinning
+  inventories and blocking the conversion).
+- **The reference-dump oracle LANDED** (tests/vpux_wave6_oracle.rs +
+  tests/data/vpux-wave6-oracle.txt): the per-op-class inventory at each
+  of the 24 pinned pipeline positions for all five entries, diffable;
+  REGENERATE_ORACLE=1 regenerates.
+
+**THE WAVE-5 GATE IS 5/5**: zdec2 and mnist-12 join the convertible set
+with pinned inventories and per-stage derivations; the eliminator test
+pins the causal chain (no CTMP → the IE.Reorder blocker reproduces by
+name; with it → no Reorder/Transpose survives). The untranslated
+MemPermute positioning/processing tail is the recorded residual (the
+inventories are the translated-prefix inventories). 704 lib tests + all
+gates + the oracle green; fmt; `zeolite blob` sha256 795525b2…c96
+unchanged.
+

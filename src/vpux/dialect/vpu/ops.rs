@@ -31,6 +31,9 @@ pub const CONVOLUTION: fn() -> OpName = || OpName::new("VPU", "Convolution");
 pub const MAX_POOL8: fn() -> OpName = || OpName::new("VPU", "MaxPool8");
 pub const ATTENTION_DMA: fn() -> OpName = || OpName::new("VPU", "AttentionDMA");
 pub const AFFINE_RESHAPE: fn() -> OpName = || OpName::new("VPU", "AffineReshape");
+pub const MEM_PERMUTE: fn() -> OpName = || OpName::new("VPU", "MemPermute");
+pub const PERMUTE_QUANTIZE: fn() -> OpName = || OpName::new("VPU", "PermuteQuantize");
+pub const LAYOUT_CAST: fn() -> OpName = || OpName::new("VPU", "LayoutCast");
 
 /// The NCE op names the ConvertIEToVPUNCE strategy dispatches on
 /// (NPU37XX/conversion/impl/convert_IE_to_VPU_NCE_strategy.cpp:78-85 —

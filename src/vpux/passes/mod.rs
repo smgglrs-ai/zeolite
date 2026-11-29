@@ -39,10 +39,13 @@ pub mod conversion;
 pub mod convert_gqa_to_attention_dma;
 pub mod convert_nce_ops_to_4d;
 pub mod convert_precision_to_fp;
+pub mod convert_reorder_to_permute_quantize;
 pub mod convert_shape_to_4d;
+pub mod convert_to_mem_permute;
 pub mod drivers;
 pub mod ie;
 pub mod optimize_reorders;
+pub mod propagate_affine_reshape;
 pub mod propagate_transpose;
 pub mod transpose_to_permute_cast;
 
