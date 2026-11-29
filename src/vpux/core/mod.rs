@@ -10,3 +10,10 @@
 //! concurrent_scheduler, aliases_info / mem_live_range_info / allocation_info,
 //! tiling and the cost models are the recorded next increments (see
 //! docs/vpux-wave3-report.md).
+
+pub mod async_deps_info;
+pub mod control_edges;
+pub mod cycle_cost_info;
+pub mod execution_group_analysis;
+pub mod linear_scan;
+pub mod partitioner;
