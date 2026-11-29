@@ -572,11 +572,25 @@ impl RewritePattern for MoveThroughAttentionDMA {
 // The loud gates of the six untranslated patterns
 // ---------------------------------------------------------------------------
 
+/// The shape of a gated pattern's first match gate.
+enum GateKind {
+    /// The op's operand 0 (or, for Concat, any input) is produced by a
+    /// Transpose — MoveThroughSlice/AvgPool/RMS/ScatterUpdate/
+    /// MoveConcatThroughTranspose.
+    TransposeProducer,
+    /// `getTransposeAndReshape` (propagate_transpose_affine_reshape_
+    /// common.cpp:145-161): the operand is an AffineReshape whose input
+    /// is a single-use Transpose — the shared first gate of every
+    /// check*Inputs form of MoveTransposeAffineReshapeThroughAdd.
+    AffineReshapeOfTranspose,
+}
+
 /// A loud first-gate for a pattern whose full rewrite is not translated:
 /// fires (as an error) only when the pattern's root op exists AND its
 /// first match gate passes.
 struct RootedGate {
     root: OpName,
+    gate: GateKind,
     debug_name: &'static str,
     citation: &'static str,
 }
@@ -595,20 +609,25 @@ impl RewritePattern for RootedGate {
         if rw.ctx.op(op).name != self.root {
             return Ok(false);
         }
-        // the shared first gate shape: the op's operand 0 is a Transpose
-        // (MoveThroughSlice/Concat/RMS/ScatterUpdate/AvgPool) or an
-        // AffineReshape (MoveTransposeAffineReshapeThroughAdd)
-        let od = rw.ctx.op(op);
-        let producers: Vec<Option<OpName>> = od
-            .operands
-            .iter()
-            .map(|&v| rw.ctx.defining_op(v).map(|d| rw.ctx.op(d).name.clone()))
-            .collect();
-        let hit = producers.iter().any(|p| {
-            p.as_ref().map_or(false, |n| {
-                n == &ie::TRANSPOSE() || n == &OpName::new("IE", "AffineReshape")
-            })
-        });
+        let operands = rw.ctx.op(op).operands.clone();
+        let hit = match self.gate {
+            GateKind::TransposeProducer => operands.iter().any(|&v| {
+                rw.ctx
+                    .defining_op(v)
+                    .map_or(false, |d| rw.ctx.op(d).name == ie::TRANSPOSE())
+            }),
+            GateKind::AffineReshapeOfTranspose => operands.iter().any(|&v| {
+                // getTransposeAndReshape (:145-161)
+                let Some(reshape) = rw.ctx.defining_op(v) else {
+                    return false;
+                };
+                if rw.ctx.op(reshape).name != OpName::new("IE", "AffineReshape") {
+                    return false;
+                }
+                let reshape_in = rw.ctx.op(reshape).operands[0];
+                single_use_transpose_input(rw.ctx, reshape_in).is_some()
+            }),
+        };
         if hit {
             Err(format!(
                 "{} matched at '{:?}' — the full rewrite ({}) is not translated",
@@ -641,33 +660,39 @@ impl Pass for PropagateTransposePass {
             set.add(Box::new(MoveThroughSoftmax));
             set.add(Box::new(RootedGate {
                 root: OpName::new("IE", "Slice"),
+                gate: GateKind::TransposeProducer,
                 debug_name: "MoveThroughSlice (gate only)",
                 citation: "propagate_transpose.cpp:114-213",
             }));
             set.add(Box::new(RootedGate {
                 root: OpName::new("IE", "AvgPool"),
+                gate: GateKind::TransposeProducer,
                 debug_name: "MoveThroughEltwiseGeneric<AvgPool> (gate only)",
                 citation: "propagate_transpose.cpp:221-270, 975",
             }));
             set.add(Box::new(RootedGate {
                 root: OpName::new("IE", "Add"),
+                gate: GateKind::AffineReshapeOfTranspose,
                 debug_name: "MoveTransposeAffineReshapeThroughAdd (gate only)",
-                citation: "propagate_transpose_affine_reshape_common.cpp:499-680",
+                citation: "propagate_transpose_affine_reshape_common.cpp:145-276, 499-680",
             }));
             set.add(Box::new(MoveTransposeThroughMultiply));
             set.add(Box::new(MoveThroughOneInputEltwise));
             set.add(Box::new(RootedGate {
                 root: OpName::new("IE", "Concat"),
+                gate: GateKind::TransposeProducer,
                 debug_name: "MoveConcatThroughTranspose (gate only)",
                 citation: "propagate_transpose.cpp:475-661",
             }));
             set.add(Box::new(RootedGate {
                 root: OpName::new("IE", "RMS"),
+                gate: GateKind::TransposeProducer,
                 debug_name: "MoveTransposeThroughRMS (gate only)",
                 citation: "propagate_transpose.cpp:667-713",
             }));
             set.add(Box::new(RootedGate {
                 root: OpName::new("IE", "ScatterUpdate"),
+                gate: GateKind::TransposeProducer,
                 debug_name: "MoveThroughScatterUpdate (gate only)",
                 citation: "propagate_transpose.cpp:719-867",
             }));
