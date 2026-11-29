@@ -561,6 +561,33 @@ unchanged (795525b2f699354495325f8232216045608c064dcd60e1f0627be7401ec46c96);
 the expf disassemblies, the rms fractional-row order pin) is recorded
 in docs/layer.md §5.
 
+## Stage 15-fullwidth — THE FULL-WIDTH QWEN LAYER (the real 1.5B attention dims)
+
+**LANDED (2026-11-29).** `zeolite layer-full --steps 8` (docs/layer.md
+§8): the layer at the REAL DeepSeek-R1-Distill-Qwen-1.5B attention
+dimensions — hidden 1536 = 12 Q × 128 hd, 2 KV heads (GQA ratio 6),
+window 8 — with EVERY projection weight-streamed through the rung-1b
+double-buffered KG slots (148 weight-fill descriptors/step, ~66 MB of
+weights through two 540-KB slots), the barrier graph on the 96-id pool
+with round-2 reuse, the in-blob KV append, random fractional f16
+tokens: **8/8 steps ALL 6 outputs + kv_history BIT-EXACT vs the CPU
+reference, run twice identical, ~4 ms/step NPU job time.** Six new
+deterministic hardware findings en route (the load-bearing task order,
+the two-sided fill/refresh deadlock, the output-DMA reuse hazard, the
+b_in-producer ordering, the dead-barrier rule, and the 88-chunk FFN
+boundary — all in docs/layer.md §8.3). **The honest constraint**: the
+in-layer graph supports at most 88 Wup+Wdown streamed chunks; the real
+8960 intermediate needs ≥ 104 at every CMX-legal slot size, so
+layer-full runs the maximum legal FFN — intermediate 7040 (78.6% of
+the real width; ZEOLITE_LAYER_INTER=8960 restores it and hits the
+boundary; the full-width FFN is hardware-proven standalone as the
+rung-1b gate). The attention block is at 100% real dims. Gates: the
+full gate (a)/(b) above; scaled layer/layer-prefill (both modes), all
+exec*, decode, copy*, 17 compile fixtures + mnist_full (--exec/
+--npu-head/--image 0-7), `zeolite blob` sha256 unchanged
+(795525b2f699354495325f8232216045608c064dcd60e1f0627be7401ec46c96);
+367 tests green; fmt clean.
+
 ## Stage 9 — SHAVE (act-kernel) compute (beyond the translation plan)
 
 
