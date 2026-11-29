@@ -15,6 +15,7 @@ use crate::vpux::backend::vpux_ip::async_scheduling::{
     MoveDeclarationsToTopPass, MoveViewOpsIntoAsyncRegionsPass, MoveWaitResultToAsyncBlockArgsPass,
     WrapIntoAsyncRegionsPass,
 };
+use crate::vpux::backend::vpux_ip::convert_async_ops_to_tasks::ConvertAsyncOpsToTasksPass;
 use crate::vpux::backend::BackendEntry;
 use crate::vpux::passes::canonicalizer::CanonicalizerPass;
 use crate::vpux::passes::UntranslatedPass;

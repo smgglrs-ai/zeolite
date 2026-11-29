@@ -339,8 +339,12 @@ impl AsyncDepsInfo {
 
     /// async_deps_info.cpp:300-320 updateTokenDependencies — write the
     /// optimized deps back into the IR as explicit token operands. The
-    /// exec op's operand list is REPLACED by the token results (result 0)
-    /// of its dependency ops.
+    /// C++ `getDependenciesMutable().assign` replaces only the
+    /// DEPENDENCY segment of the exec op's operands, leaving the body
+    /// operands (the futures MoveWaitResultToAsyncBlockArgs appended)
+    /// intact. Segment convention on this substrate: the dep tokens are
+    /// the operand PREFIX of length "async-deps-count" (attr, set here);
+    /// body operands are the suffix.
     pub fn update_token_dependencies(&mut self, ctx: &mut IrContext) {
         for exec_ind in 0..self.exec_op_count {
             let exec_deps = Self::get_deps_vec(&self.deps_map[exec_ind]);
@@ -350,12 +354,19 @@ impl AsyncDepsInfo {
                 .collect();
 
             let exec_op = self.all_exec_ops[exec_ind];
-            // execOpIt->getDependenciesMutable().assign(depsVec) (:316)
+            let old_deps_count = match ctx.get_attr(exec_op, "async-deps-count") {
+                Some(Attribute::Int { value, .. }) => *value as usize,
+                _ => 0,
+            };
+            let body_operands: Vec<_> = ctx.op(exec_op).operands[old_deps_count..].to_vec();
+            // drop ALL the old operand uses, then re-wire deps + body
             let old = std::mem::take(&mut ctx.op_mut(exec_op).operands);
             for v in old {
                 ctx.values[v.0 as usize].uses.retain(|u| u.op != exec_op);
             }
-            for (i, &v) in deps_vec.iter().enumerate() {
+            let mut new_operands = deps_vec.clone();
+            new_operands.extend(body_operands);
+            for (i, &v) in new_operands.iter().enumerate() {
                 ctx.values[v.0 as usize].uses.insert(
                     0,
                     crate::vpux::ir::Use {
@@ -364,7 +375,15 @@ impl AsyncDepsInfo {
                     },
                 );
             }
-            ctx.op_mut(exec_op).operands = deps_vec;
+            ctx.op_mut(exec_op).operands = new_operands;
+            ctx.set_attr(
+                exec_op,
+                "async-deps-count",
+                Attribute::Int {
+                    value: deps_vec.len() as i64,
+                    width: 32,
+                },
+            );
         }
     }
 
@@ -553,6 +572,17 @@ mod tests {
                     });
             }
             b.ctx().op_mut(exec).operands = operands;
+            // the fixture's operands model the DEPENDENCY segment (MLIR:
+            // token-typed ExecuteOp operands land there) — the segment
+            // convention attr (see update_token_dependencies)
+            b.ctx().set_attr(
+                exec,
+                "async-deps-count",
+                crate::vpux::ir::Attribute::Int {
+                    value: n as i64,
+                    width: 32,
+                },
+            );
         }
         AsyncDepsInfo::index_exec_ops(&mut ctx, func_body);
         (ctx, func_body)

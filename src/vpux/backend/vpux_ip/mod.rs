@@ -24,5 +24,7 @@
 //!   (VPUIP → VPUMI40XX → VPUASM → NPUReg40XX → ELF).
 
 pub mod async_scheduling;
+pub mod convert_async_ops_to_tasks;
 pub mod ops;
+pub mod optimize_async_deps;
 pub mod pipelines;

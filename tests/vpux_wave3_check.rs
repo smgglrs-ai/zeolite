@@ -76,7 +76,17 @@ fn build_graph() -> (IrContext, std::collections::BTreeMap<usize, ValueId>) {
                     operand: k,
                 });
         }
-        b.ctx().op_mut(exec).operands = operands;
+        b.ctx().op_mut(exec).operands = operands.clone();
+        // the fixture's operands model the DEPENDENCY segment (the
+        // "async-deps-count" prefix convention — see update_token_dependencies)
+        b.ctx().set_attr(
+            exec,
+            "async-deps-count",
+            Attribute::Int {
+                value: operands.len() as i64,
+                width: 32,
+            },
+        );
     }
     // inner task ops inside the exec bodies (what the cost model sees):
     // DPU cluster tasks for 0..2, an NNDMA for 3

@@ -239,10 +239,9 @@ pub fn build_vpuip_default_hw_pipeline_40xx(
     ));
     // :166 — the memory-allocation sub-pipeline
     v.extend(build_memory_allocation_pipeline(options));
-    v.push(gap(
-        "VPUIP.OptimizeAsyncDeps",
-        "dialect/VPUIP/transforms/passes/async_scheduling/optimize_async_deps.cpp (49 l — calls the translated AsyncDepsInfo::optimizeDepsMap)",
-    ));
+    v.push(BackendEntry::Pass(Box::new(
+        crate::vpux::backend::vpux_ip::optimize_async_deps::OptimizeAsyncDepsPass,
+    )));
     // :173-175 — PatchPopulateWeightTableWithShave (off)
     v.push(gap(
         "VPUIP.PatchWeightsTable",

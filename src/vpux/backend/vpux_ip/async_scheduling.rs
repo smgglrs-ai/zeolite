@@ -154,12 +154,21 @@ fn wrap_one_into_async_region(ctx: &mut IrContext, op: OpId) {
     let anchor_block = ctx.op(op).block.expect("layer op in block");
 
     // mlir::async::ExecuteOp::create at the op's position, empty
-    // dependencies/operands, bodyBuilder cloning the op + async.yield
+    // dependencies/operands, bodyBuilder cloning the op + async.yield.
+    // ExecuteOp's results are [!async.token, !async.value<T>...] — the
+    // leading TOKEN slot (async dialect ExecuteOp: one token plus one
+    // future per body result; getToken() = result 0 —
+    // async_deps_info.cpp:309). Placeholder i32 for both type forms on
+    // this substrate (modeling note; the byte gate owns the real forms).
+    let token_ty =
+        crate::vpux::backend::vpux_ip::convert_async_ops_to_tasks::placeholder_barrier_type();
+    let mut exec_result_types = vec![token_ty];
+    exec_result_types.extend(result_types.iter().cloned());
     let exec = crate::vpux::ir::create_op_at(
         ctx,
         OpName::new("async", "execute"),
         vec![],
-        result_types.clone(),
+        exec_result_types,
         ctx.op(op).loc.clone(),
         InsertPos::Before(op),
     );
@@ -206,7 +215,9 @@ fn wrap_one_into_async_region(ctx: &mut IrContext, op: OpId) {
     let mut new_results: Vec<ValueId> = Vec::with_capacity(ctx.op(op).results.len());
     let n_results = ctx.op(op).results.len();
     for i in 0..n_results {
-        let exec_result = ctx.op(exec).results[i];
+        // execOp.getBodyResults()[i] — the FUTURE results start at index 1
+        // (result 0 is the token)
+        let exec_result = ctx.op(exec).results[i + 1];
         let ty = ctx.value(exec_result).ty.clone();
         let wait = crate::vpux::ir::create_op_at(
             ctx,
@@ -563,9 +574,10 @@ mod tests {
         assert_eq!(body_ops.len(), 2);
         assert_eq!(ctx.op(body_ops[0]).name.op, "NNDMA");
         assert_eq!(ctx.op(body_ops[1]).name.op, "yield");
-        // the await waits on the exec's future result
+        // the await waits on the exec's FUTURE result (index 1 — result
+        // 0 is the token slot)
         let await_op = ctx.block(body).ops[1];
-        assert_eq!(ctx.op(await_op).operands, ctx.op(exec).results.to_vec());
+        assert_eq!(ctx.op(await_op).operands, vec![ctx.op(exec).results[1]]);
     }
 
     #[test]
