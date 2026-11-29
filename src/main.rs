@@ -1429,6 +1429,47 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        "token-real" => {
+            // STAGE 17 — THE REAL DECODE STEP: token id → REAL embedding
+            // row → ONE full-width NPU layer (real weights) → the host
+            // head (final RMSNorm + the FULL-VOCAB lm_head GEMV over the
+            // real u8-pc weights) → argmax → the predicted token feeds
+            // the next step (the true decode loop). THE GATE: every
+            // step's prediction must match the CPU reference's argmax;
+            // top-10 overlap and top-logit deltas reported.
+            //   --steps N   the decode length (default 4 — the host head
+            //               is full-vocab per step, ~seconds in debug)
+            //   --layer L   the model layer (default 0)
+            let mut steps: usize = 4;
+            let mut li: usize = 0;
+            let mut it = args.iter().skip(2);
+            while let Some(a) = it.next() {
+                match a.as_str() {
+                    "--steps" => steps = it.next().and_then(|v| v.parse().ok()).expect("--steps N"),
+                    "--layer" => li = it.next().and_then(|v| v.parse().ok()).expect("--layer L"),
+                    other => panic!("unknown token-real flag {other}"),
+                }
+            }
+            std::env::set_var("ZEOLITE_LAYER_REAL_SCALE", "1");
+            let mut spec = zeolite::workload_layer::QwenLayerSpec::full_width();
+            spec.intermediate = 7040; // the 88-chunk in-layer FFN boundary
+            if let Ok(v) = std::env::var("ZEOLITE_LAYER_INTER") {
+                spec.intermediate = v.parse().expect("ZEOLITE_LAYER_INTER");
+            }
+            assert!(li < 28, "--layer {li}: the model has 28 layers");
+            assert!(steps <= spec.max_seq, "--steps {steps} exceeds the window");
+            let model = zeolite::ov_model::OvModel::open_default();
+            let ctx = open_vpu_context("token-real");
+            let ok = run_real_token_gate(&ctx, &spec, &model, li, steps);
+            println!(
+                "token-real (layer {li}, full vocab 151936, {} steps): {}",
+                steps,
+                ok_str(ok)
+            );
+            if !ok {
+                std::process::exit(1);
+            }
+        }
         "model" => {
             // THE MULTI-LAYER MODEL GATE (stage 16): L chained
             // full-width Qwen layers — layer i's output IS layer i+1's
@@ -4311,6 +4352,290 @@ fn run_real_layer_gate(
             );
         }
         all_exact || envelope_ok
+    }));
+    matches!(result, Ok(true))
+}
+
+/// STAGE 17 — THE REAL DECODE STEP: token id → REAL embedding row → ONE
+/// full-width NPU layer (real weights) → the host head (final RMSNorm +
+/// lm_head GEMV over the FULL REAL VOCAB 151936, real u8-pc weights) →
+/// argmax. THE GATE: the predicted token must match the CPU reference's
+/// argmax (same weights, same op order); the logits comparison (top-k
+/// agreement, ulp stats) is reported.
+fn run_real_token_gate(
+    ctx: &Arc<zeolite::vpu::device_context::VpuDeviceContext>,
+    spec: &zeolite::workload_layer::QwenLayerSpec,
+    model: &zeolite::ov_model::OvModel,
+    li: usize,
+    steps: usize,
+) -> bool {
+    use std::os::raw::c_void;
+
+    use zeolite::vpu::command::inference_execute::VpuInferenceExecute;
+    use zeolite::vpu::command::job::VpuJob;
+    use zeolite::vpu::command_queue::{self, Priority};
+    use zeolite::workload_layer::{
+        build_layer_blob_w, layer_mask_rows, layer_reference_step_w, LAYER_INPUT_COS,
+        LAYER_INPUT_KV, LAYER_INPUT_KV_SLOT_K, LAYER_INPUT_KV_SLOT_V, LAYER_INPUT_MASK,
+        LAYER_INPUT_SIN, LAYER_INPUT_TOKEN, LAYER_OUTPUT_LAYER, LAYER_OUTPUT_NEW_KV,
+    };
+    use zeolite::workload_shave_act::rms_reference;
+
+    let h = spec.hidden();
+    let kv_w = spec.kv_width();
+    let hd = spec.head_dim;
+    let s = spec.max_seq;
+    let v_off_elems = spec.kv_v_off();
+    assert!(steps <= s, "steps {steps} exceed the window {s}");
+
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let rw = model.layer_weights(li, spec);
+        let final_gamma = model.final_norm_gamma();
+        let vocab = 151_936usize;
+        // THE HOST HEAD (both sides share it — the sanctioned CPU head;
+        // the layer output is what the NPU computes): final RMSNorm (the
+        // pinned f16 model, the real gamma) then the full-vocab GEMV.
+        let host_head = |layer_out: &[u16]| -> Vec<f32> {
+            let f16 = zeolite::workload_dpu::f16_bits_to_f32_pub;
+            let mut acc = 0.0f32;
+            for &b in layer_out {
+                acc += f16(b) * f16(b);
+            }
+            acc += zeolite::workload_layer::LAYER_EPS;
+            let normed: Vec<u16> = (0..h)
+                .map(|i| rms_reference(layer_out[i], final_gamma[i], acc))
+                .collect();
+            model.lm_head_logits(&normed)
+        };
+        let alloc = |bytes: usize| -> *mut c_void {
+            let p = ctx.create_mem_alloc(
+                bytes,
+                zeolite::vpu::buffer_object::BoType::CACHED_DMA,
+                zeolite::vpu::buffer_object::Location::Internal,
+            );
+            assert!(!p.is_null(), "user buffer alloc failed ({bytes} B)");
+            p
+        };
+        let token_ptr = alloc(h * 2);
+        let kv_ptr = alloc(spec.kv_elems() * 2);
+        let cos_ptr = alloc((spec.kv_heads + spec.q_heads) * hd * 2);
+        let sin_ptr = alloc((spec.kv_heads + spec.q_heads) * hd * 2);
+        let mask_ptr = alloc(spec.q_heads * 2 * s * 2);
+        let new_kv_ptr = alloc(2 * kv_w * 2);
+        let layer_ptr = alloc(h * 2);
+        let attn_ptr = alloc(h * 2);
+        let res1_ptr = alloc(h * 2);
+        let ds_ptr = alloc(spec.q_heads * 2 * s * 2);
+        let dp_ptr = alloc(spec.q_heads * 2 * s * 2);
+
+        let blob = build_layer_blob_w(spec, 1, Some(&rw));
+        let mut graph = zeolite::elf_parser::Graph::new(
+            ctx.clone(),
+            zeolite::elf_parser::GraphDesc {
+                format: zeolite::elf_parser::ZeGraphFormat::Native,
+                flags: 0,
+                input: blob.to_vec(),
+            },
+        );
+        let factory: zeolite::elf_parser::HostParsedInferenceFactory =
+            zeolite::vpux_hpi::hpi_factory;
+        let mut log = String::new();
+        graph
+            .initialize(&mut log, &factory)
+            .expect("graph initialize failed");
+        let arg_name = |p: &zeolite::elf_parser::GraphArgumentProperties| -> String {
+            p.name
+                .iter()
+                .take_while(|&&c| c != 0)
+                .map(|&c| c as char)
+                .collect()
+        };
+        let bind_args = |graph: &mut zeolite::elf_parser::Graph, t0: usize| {
+            let props: Vec<zeolite::elf_parser::GraphArgumentProperties> =
+                graph.argument_properties().to_vec();
+            for (i, prop) in props.iter().enumerate() {
+                let ptr = match (prop.type_, arg_name(prop).as_str()) {
+                    (zeolite::elf_parser::ZeGraphArgumentType::Input, LAYER_INPUT_TOKEN) => {
+                        token_ptr
+                    }
+                    (zeolite::elf_parser::ZeGraphArgumentType::Input, LAYER_INPUT_KV) => kv_ptr,
+                    (zeolite::elf_parser::ZeGraphArgumentType::Input, LAYER_INPUT_COS) => cos_ptr,
+                    (zeolite::elf_parser::ZeGraphArgumentType::Input, LAYER_INPUT_SIN) => sin_ptr,
+                    (zeolite::elf_parser::ZeGraphArgumentType::Input, LAYER_INPUT_MASK) => mask_ptr,
+                    (zeolite::elf_parser::ZeGraphArgumentType::Input, LAYER_INPUT_KV_SLOT_K) => unsafe {
+                        kv_ptr.add(t0 * hd * 2)
+                    },
+                    (zeolite::elf_parser::ZeGraphArgumentType::Input, LAYER_INPUT_KV_SLOT_V) => unsafe {
+                        kv_ptr.add((v_off_elems + t0) * 2)
+                    },
+                    (zeolite::elf_parser::ZeGraphArgumentType::Output, LAYER_OUTPUT_NEW_KV) => {
+                        new_kv_ptr
+                    }
+                    (zeolite::elf_parser::ZeGraphArgumentType::Output, LAYER_OUTPUT_LAYER) => {
+                        layer_ptr
+                    }
+                    (zeolite::elf_parser::ZeGraphArgumentType::Output, "attn_out") => attn_ptr,
+                    (zeolite::elf_parser::ZeGraphArgumentType::Output, "res1") => res1_ptr,
+                    (zeolite::elf_parser::ZeGraphArgumentType::Output, "dbg_scores_masked") => {
+                        ds_ptr
+                    }
+                    (zeolite::elf_parser::ZeGraphArgumentType::Output, "dbg_probs") => dp_ptr,
+                    (t, nm) => panic!("unexpected graph argument '{nm}' ({t:?})"),
+                };
+                graph.set_argument_property(i as u32, ptr as usize);
+            }
+        };
+        let prof_bo = ctx
+            .create_untracked_buffer_object(
+                zeolite::vpu::command::get_fw_data_cache_align(
+                    zeolite::workload_shave::SHAVE_PROFILING_BYTES,
+                ),
+                zeolite::vpu::buffer_object::BoType::CACHED_DMA,
+            )
+            .expect("profiling BO");
+        let query = zeolite::vpu::command::inference_execute::GraphProfilingQuery {
+            bo: Some(prof_bo.clone()),
+            query_ptr: prof_bo.get_base_pointer() as usize,
+            size: zeolite::workload_shave::SHAVE_PROFILING_BYTES as u64,
+        };
+        let mut queue = command_queue::create(
+            ctx.as_ref(),
+            Priority::Normal,
+            command_queue::mode_flags::DEFAULT,
+        )
+        .expect("VPUDeviceQueue::create failed");
+        let preemption_buffer = if ctx.is_preemption_buffer_supported() {
+            ctx.preemption_cache_acquire()
+        } else {
+            None
+        };
+
+        let mut kv_shadow = vec![0u16; spec.kv_elems()];
+        let write_u16 = |ptr: *mut c_void, vals: &[u16]| {
+            let v = unsafe { std::slice::from_raw_parts_mut(ptr as *mut u8, vals.len() * 2) };
+            for (k, val) in vals.iter().enumerate() {
+                v[2 * k..2 * k + 2].copy_from_slice(&val.to_le_bytes());
+            }
+        };
+        let read_u16 = |ptr: *mut c_void, bytes: usize| -> Vec<u16> {
+            unsafe {
+                let v = std::slice::from_raw_parts(ptr as *const u8, bytes);
+                (0..bytes / 2)
+                    .map(|k| u16::from_le_bytes(v[2 * k..2 * k + 2].try_into().unwrap()))
+                    .collect()
+            }
+        };
+        // THE PROMPT: BOS then the model's own predictions (the true
+        // decode loop — the predicted token feeds the next step).
+        let mut token_id = 151_643usize;
+        let mut all_ok = true;
+        let t_all = std::time::Instant::now();
+        let mut npu_ms = 0.0f64;
+        for t in 0..steps {
+            let x = model.embed_row(token_id);
+            let cos = model.real_cos_row(spec, t);
+            let sin = model.real_sin_row(spec, t);
+            let mask = layer_mask_rows(spec, t, 1);
+            let (exp_kv, exp_layer, ..) = layer_reference_step_w(
+                spec,
+                t,
+                &x,
+                &mut kv_shadow,
+                &cos,
+                &sin,
+                &mask,
+                false,
+                Some(&rw),
+            );
+            write_u16(token_ptr, &x);
+            write_u16(cos_ptr, &cos);
+            write_u16(sin_ptr, &sin);
+            write_u16(mask_ptr, &mask);
+            unsafe {
+                std::ptr::write_bytes(new_kv_ptr as *mut u8, 0, 2 * kv_w * 2);
+                std::ptr::write_bytes(layer_ptr as *mut u8, 0, h * 2);
+            }
+            bind_args(&mut graph, t);
+            let cmd: Arc<VpuInferenceExecute> = graph
+                .allocate_graph_execute_command(Some(&query))
+                .expect("createInferenceExecuteCommand failed");
+            let mut job = VpuJob::new(ctx.clone());
+            assert!(job.append_command(cmd));
+            assert!(job.close_commands());
+            assert!(job.update_on_submit());
+            if let Some(preempt) = &preemption_buffer {
+                job.add_preemption_buffer(preempt);
+            }
+            let t0_clk = std::time::Instant::now();
+            if !queue.submit(&mut job) {
+                eprintln!("token-real: queue submit failed at step {t}");
+                return false;
+            }
+            let deadline = monotonic_ns() + (TIMEOUT_MS as i64) * 1_000_000;
+            assert!(
+                job.wait_for_completion(deadline),
+                "waitForCompletion failed at step {t}"
+            );
+            npu_ms += t0_clk.elapsed().as_secs_f64() * 1000.0;
+            if !job.is_success() {
+                println!(
+                    "token-real: job FAILED at step {t}, status {}",
+                    job.get_status()
+                );
+                return false;
+            }
+            let got_layer = read_u16(layer_ptr, h * 2);
+            // THE HEAD, both sides
+            let t_head = std::time::Instant::now();
+            let logits_hw = host_head(&got_layer);
+            let head_ms = t_head.elapsed().as_secs_f64() * 1000.0;
+            let logits_ref = host_head(&exp_layer);
+            let pred_hw = zeolite::bookend::argmax(&logits_hw);
+            let pred_ref = zeolite::bookend::argmax(&logits_ref);
+            // the honest logits characterization: top-10 overlap + the
+            // ulp-class delta on the shared top lanes
+            let top10 = |l: &[f32]| -> Vec<usize> {
+                let mut idx: Vec<usize> = (0..l.len()).collect();
+                idx.sort_by(|&a, &b| l[b].total_cmp(&l[a]));
+                idx.truncate(10);
+                idx
+            };
+            let th = top10(&logits_hw);
+            let tr = top10(&logits_ref);
+            let overlap = th.iter().filter(|i| tr.contains(i)).count();
+            let (mut mn, mut mx) = (f32::INFINITY, f32::NEG_INFINITY);
+            for &i in th.iter().chain(tr.iter()) {
+                let d = (logits_hw[i] - logits_ref[i]).abs();
+                mn = mn.min(d);
+                mx = mx.max(d);
+            }
+            let agree = pred_hw == pred_ref;
+            all_ok &= agree;
+            println!(
+                "  step {t} (tok {token_id}): predicted {pred_hw} vs ref {pred_ref} {} \
+                 (ref logit {:.4}, margin {:.4}); top10 overlap {overlap}/10, top-logit delta \
+                 [{mn:.5}, {mx:.5}]; npu + {:.1} ms host head/step",
+                if agree { "MATCH" } else { "MISMATCH" },
+                logits_ref[pred_ref],
+                (logits_ref[pred_ref] - logits_ref[*tr.iter().find(|&&i| i != pred_ref).unwrap()])
+                    .abs(),
+                head_ms
+            );
+            // the true decode loop feeds the prediction back
+            token_id = pred_hw;
+        }
+        println!(
+            "token-real: {steps} steps, {:.2} ms/step NPU + host head ({}), wall {:?}",
+            npu_ms / steps as f64,
+            if cfg!(debug_assertions) {
+                "debug"
+            } else {
+                "release"
+            },
+            t_all.elapsed()
+        );
+        let _ = vocab;
+        all_ok
     }));
     matches!(result, Ok(true))
 }
