@@ -636,9 +636,9 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
         "IE.propagate-and-clean-up-fq",
         "dialect/IE/transforms/passes/propagate_and_clean_up_fq.cpp",
     ));
-    v.push(pass(ConvertVariadicSplitToStridedSlicePass)); // PostImport:3 (corpus no-op)
-    v.push(pass(CsePass)); // mlir::createCanonicalizerPass — recorded gap (fold hooks); CSE stands in for its dedup half ONLY where the pipeline separately lists CSE. See report.
-                           // :208 — dump statistics (logging, no IR change)
+    v.push(pass(ConvertVariadicSplitToStridedSlicePass)); // PostImport:3 (corpus no-op — but its runLocalDCE erases dead consts, walk_utils.cpp:65-68)
+    v.push(gap("mlir.canonicalizer", "llvm mlir/lib/Transforms/Canonicalizer.cpp — fold hooks (const dialect dataflow, IE op folds) are the recorded wave-4/5 gap"));
+    // :208 — dump statistics (logging, no IR change)
     v.push(gap(
         "IE.dump-statistics-of-ie-ops",
         "dialect/IE/transforms/passes/dump_statistics_of_ie_ops.cpp (logging only)",
