@@ -947,6 +947,12 @@ fn main() {
             // the run verifies the i4 class end-to-end: THE FIRST
             // HARDWARE GATE of the int4 format (recorded follow-up —
             // this session has no device).
+            // ZEOLITE_MM_BIAS=<f32> (stage22-qkv) writes a uniform bias
+            // into every KG table word 3; ZEOLITE_MM_SCALE=<f32>
+            // overrides the f16 class's word 2. Together they are the
+            // PPE ORDER probe: the gate prints both candidate orders'
+            // match counts ((acc+bias)*scale vs acc*scale+bias) —
+            // docs/dpu-field-derivation.md "The KG word-3 bias".
             let layers: Vec<zeolite::workload_dpu_mm::DpuMatMulSpec> =
                 if let Ok(v) = std::env::var("ZEOLITE_MM_PAIR") {
                     v.split(',')
@@ -4736,13 +4742,39 @@ fn run_real_layer_gate(
                 );
                 // THE ENVELOPE: no non-finite hw values; >= 90% of
                 // elements within 16 f16 ulp; probs (the softmax lanes
-                // the attention consumes) max 2 ulp.
+                // the attention consumes) max 2 ulp — AMPLIFIED by the
+                // softmax's exponential sensitivity to the step's
+                // measured score deltas (stage22-qkv): the trained qkv
+                // biases PEAK the attention (scores reach ±60 where the
+                // bias-free class sat near 0), so a 1-ulp score diff at
+                // |s|≈60 (δ≈0.03) moves every prob multiplicatively by
+                // e^δ−1 ≈ 3% — at f16 normal probs (p/ulp(p) ∈
+                // [512,1024)) that is ~30-60 ulp BY CONSTRUCTION from
+                // the same 1-ulp GEMV-order noise the bias-free gate
+                // records. The bar: 2 + 1024·(e^(Σ|δ|)−1) over the
+                // differing score lanes — it degenerates to the
+                // original max-2 bar in the small-score regime (δ~1e-4).
                 let frac16 = within16 as f64 / exp.len() as f64;
                 let prob_field = name == "probs";
-                if nonfinite > 0 || frac16 < 0.90 || (prob_field && max_ulp > 2) {
+                let prob_bar = if prob_field {
+                    let dsum: f64 = got_s
+                        .iter()
+                        .zip(exp_scores.iter())
+                        .filter(|(a, b)| a != b)
+                        .map(|(&a, &b)| {
+                            let fa = f32::from_bits((a as u32) << 16);
+                            let fb = f32::from_bits((b as u32) << 16);
+                            (fa - fb).abs() as f64
+                        })
+                        .sum();
+                    2.0 + 1024.0 * (dsum.exp() - 1.0)
+                } else {
+                    f64::INFINITY
+                };
+                if nonfinite > 0 || frac16 < 0.90 || (prob_field && max_ulp as f64 > prob_bar) {
                     envelope_ok = false;
                     println!(
-                        "    ENVELOPE VIOLATION ({name}): nonfinite {nonfinite}, within-16-ulp {frac16:.3}, max ulp {max_ulp}"
+                        "    ENVELOPE VIOLATION ({name}): nonfinite {nonfinite}, within-16-ulp {frac16:.3}, max ulp {max_ulp} (probs bar {prob_bar:.0})"
                     );
                 }
             }
@@ -5466,6 +5498,24 @@ fn run_real_token_gate(
         // this print together are the token-real standard at any depth).
         let mut envelope_ok = true;
         let mut check_fields = |t: usize, l: usize, got: &[(&str, &Vec<u16>, &Vec<u16>)]| {
+            // stage22-qkv: the step's score-delta sum for the
+            // score-relative probs bar (the softmax amplification bound
+            // — see run_real_layer_gate's derivation).
+            let scores_dsum: f64 = got
+                .iter()
+                .find(|(n, _, _)| *n == "scores_masked")
+                .map(|(_, g, e)| {
+                    g.iter()
+                        .zip(e.iter())
+                        .filter(|(a, b)| a != b)
+                        .map(|(&a, &b)| {
+                            let fa = f32::from_bits((a as u32) << 16);
+                            let fb = f32::from_bits((b as u32) << 16);
+                            (fa - fb).abs() as f64
+                        })
+                        .sum()
+                })
+                .unwrap_or(0.0);
             for (name, got, exp) in got {
                 let mism = got.iter().zip(exp.iter()).filter(|(a, b)| a != b).count();
                 if mism == 0 {
@@ -5491,12 +5541,17 @@ fn run_real_token_gate(
                 }
                 let frac16 = within16 as f64 / exp.len() as f64;
                 let prob_field = *name == "probs";
+                let prob_bar = if prob_field {
+                    2.0 + 1024.0 * (scores_dsum.exp() - 1.0)
+                } else {
+                    f64::INFINITY
+                };
                 if nonfinite > 0 {
                     // ALWAYS hard: a non-finite hw value is corruption,
                     // not noise.
                     envelope_ok = false;
                     println!("  step {t} layer {l} {name}: NON-FINITE HW VALUES ({nonfinite})");
-                } else if frac16 < 0.90 || (prob_field && max_ulp > 2) {
+                } else if frac16 < 0.90 || (prob_field && max_ulp as f64 > prob_bar) {
                     println!(
                         "  step {t} layer {l} {name}: envelope drift at depth (characterized, \
                          the token-real gate is argmax): within-16-ulp {frac16:.3}, max ulp \
@@ -6036,11 +6091,35 @@ fn run_real_model_gate(
                         }
                         let frac16 = within16 as f64 / exp.len() as f64;
                         let prob_field = name == "probs";
-                        if nonfinite > 0 || frac16 < 0.90 || (prob_field && max_ulp > 2) {
+                        // stage22-qkv: the score-relative probs bar (the
+                        // softmax amplification bound — see
+                        // run_real_layer_gate's derivation; the trained
+                        // qkv biases peak the attention, so a 1-ulp
+                        // score delta moves probs by e^delta
+                        // multiplicatively).
+                        let prob_bar = if prob_field {
+                            let dsum: f64 = got_s
+                                .iter()
+                                .zip(exp_scores.iter())
+                                .filter(|(a, b)| a != b)
+                                .map(|(&a, &b)| {
+                                    let fa = f32::from_bits((a as u32) << 16);
+                                    let fb = f32::from_bits((b as u32) << 16);
+                                    (fa - fb).abs() as f64
+                                })
+                                .sum();
+                            2.0 + 1024.0 * (dsum.exp() - 1.0)
+                        } else {
+                            f64::INFINITY
+                        };
+                        if nonfinite > 0
+                            || frac16 < 0.90
+                            || (prob_field && max_ulp as f64 > prob_bar)
+                        {
                             envelope_ok = false;
                             println!(
                                 "  step {t} layer {l} {name}: ENVELOPE VIOLATION (nonfinite \
-                                 {nonfinite}, within-16-ulp {frac16:.3}, max ulp {max_ulp})"
+                                 {nonfinite}, within-16-ulp {frac16:.3}, max ulp {max_ulp}, probs bar {prob_bar:.0})"
                             );
                         } else {
                             println!(
@@ -7113,6 +7192,24 @@ fn run_dpu_mm_blob(
             }
         }
         let expected = matmul_reference(layers, &input_f16);
+        // stage22-qkv — the PPE ORDER probe: when a word-3 bias is
+        // active, also compute the DISCRIMINATED-AGAINST order
+        // (M2: acc*scale + bias) so the gate printout shows which
+        // candidate the hardware implements (M1, bias-before-scale, is
+        // what matmul_reference models — getBiasFunc's pre-division
+        // implies it).
+        let alt_expected = if zeolite::workload_dpu_mm::mm_bias().is_some() {
+            Some(zeolite::workload_dpu_mm::matmul_reference_order(
+                layers,
+                &input_f16,
+                zeolite::workload_dpu_mm::mm_i4_scale(),
+                zeolite::workload_dpu_mm::mm_bias(),
+                zeolite::workload_dpu_mm::mm_ppe_scale(),
+                false,
+            ))
+        } else {
+            None
+        };
 
         let input_ptr = ctx.create_mem_alloc(
             in_bytes,
@@ -7263,6 +7360,31 @@ fn run_dpu_mm_blob(
             );
         } else {
             println!("  {mismatches}/{} outputs MISMATCH", out_bytes / 2);
+        }
+        if let Some(alt) = &alt_expected {
+            let alt_matches = output_f16
+                .iter()
+                .zip(alt.iter())
+                .filter(|(a, e)| a == e)
+                .count();
+            let m1_matches = out_bytes / 2 - mismatches;
+            println!(
+                "  PPE ORDER PROBE (word3={}, word2={}): M1 (acc+bias)*scale matches \
+                 {m1_matches}/{}, M2 acc*scale+bias matches {alt_matches}/{} — the DPU \
+                 implements {}",
+                zeolite::workload_dpu_mm::mm_bias().unwrap(),
+                zeolite::workload_dpu_mm::mm_i4_scale()
+                    .unwrap_or(zeolite::workload_dpu_mm::mm_ppe_scale()),
+                out_bytes / 2,
+                out_bytes / 2,
+                if mismatches == 0 && alt_matches != out_bytes / 2 {
+                    "M1 (bias BEFORE the scale)"
+                } else if mismatches != 0 && alt_matches == out_bytes / 2 {
+                    "M2 (bias AFTER the scale) — the derivation is WRONG"
+                } else {
+                    "INCONCLUSIVE (the two orders coincide on this dataset)"
+                }
+            );
         }
 
         assert!(ctx.free_mem_alloc_by_ptr(input_ptr as *mut c_void));

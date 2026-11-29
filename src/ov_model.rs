@@ -66,10 +66,12 @@
 //!    (the pinned act-kernel models); the real IR runs the residual stream
 //!    in f32. The gammas round f32→f16 once (single RNE); the cos/sin
 //!    tables round f64→f16 once. Applied identically on both sides.
-//! 4. **qkv biases**: extracted but NOT applied by default (the blob's KG
-//!    bias word path is recorded follow-up work;
-//!    `RealLayerWeights::biases` carries them for the reference when
-//!    `ZEOLITE_REAL_BIAS=1` wires the KG word-3 experiment).
+//! 4. **qkv biases**: APPLIED (stage22-qkv) — the KG tables of Wq/Wk/Wv
+//!    carry the real bf16→f32 biases in word 3 (q/k permuted within head
+//!    blocks exactly like their rows), the CPU reference adds the same
+//!    f32 bias to the accumulator before the f16 round, both sides
+//!    identical. The PPE order derivation + hardware probe:
+//!    docs/dpu-field-derivation.md "The KG word-3 bias (stage22-qkv)".
 
 use std::collections::HashMap;
 use std::os::unix::fs::FileExt;
@@ -559,11 +561,42 @@ impl OvModel {
         }
         let gamma1 = self.norm_gamma(li, "input_layernorm");
         let gamma2 = self.norm_gamma(li, "post_attention_layernorm");
-        let biases = [
+        let mut biases = [
             self.read_bf16_vec(&format!("{p}.self_attn.q_proj.bias")),
             self.read_bf16_vec(&format!("{p}.self_attn.k_proj.bias")),
             self.read_bf16_vec(&format!("{p}.self_attn.v_proj.bias")),
         ];
+        // THE ROPE PERMUTATION, BIAS TWIN (stage22-qkv): the q/k weight
+        // rows are permuted within head blocks (physical 2i := logical
+        // i, 2i+1 := logical i + hd/2); the per-output-channel biases
+        // must follow their rows so the KG word 3 of physical row e
+        // carries the bias of the weight actually sitting there. V is
+        // natural (RoPE does not touch V).
+        for (gi, b) in biases.iter_mut().enumerate() {
+            if gi == 2 {
+                continue;
+            }
+            let blocks = if gi == 0 { spec.q_heads } else { spec.kv_heads };
+            assert_eq!(b.len(), blocks * hd, "bias {gi}: head blocks");
+            let mut perm = vec![0f32; b.len()];
+            for blk in 0..blocks {
+                let base = blk * hd;
+                for i in 0..hd / 2 {
+                    perm[base + 2 * i] = b[base + i];
+                    perm[base + 2 * i + 1] = b[base + i + hd / 2];
+                }
+            }
+            *b = perm;
+        }
+        // THE BIAS BISECT SWITCH (stage22-qkv): ZEOLITE_REAL_NO_BIAS=1
+        // zeroes the biases on BOTH sides (blob KG word 3 and the
+        // reference add) — the A/B that isolates any envelope change as
+        // bias-induced rather than an emitter regression.
+        if std::env::var("ZEOLITE_REAL_NO_BIAS").is_ok() {
+            for b in biases.iter_mut() {
+                b.fill(0.0);
+            }
+        }
         let dims = [
             (h, h),
             (spec.kv_width(), h),
@@ -620,7 +653,9 @@ fn bytes_to_f16_bits(b: &[u8]) -> Vec<u16> {
 /// `build_layer_blob_w`/`layer_reference_chunk_w` consume. `w[g]` is the
 /// f16-bits row-major `[rows][cols]` matrix for projection g
 /// (0=Wq..5=Wdown, the FFN truncated, Wq/Wk rope-permuted); the gammas
-/// are f16 bits; the biases are f32 (widened bf16, q/k/v only).
+/// are f16 bits; the biases are f32 (widened bf16, q/k/v only — q/k
+/// PERMUTED within head blocks exactly like their weight rows, so
+/// `biases[g][n]` is the bias of physical output channel n).
 pub struct RealLayerWeights {
     pub w: Vec<Vec<u16>>,
     /// (rows, cols) per projection — 0=Wq..5=Wdown.
@@ -835,6 +870,22 @@ mod tests {
         // Wv is NOT permuted
         let rawv = m.dequant_int4_gq("self.model.layers.0.self_attn.v_proj.weight", None);
         assert_eq!(rw.w[2], rawv);
+        // THE BIAS PERMUTATION TWIN (stage22-qkv): the q bias physical
+        // channel 2i carries the original's logical bias i — pinned
+        // against the raw bf16 read; the v bias stays natural
+        let rawb = m.read_bf16_vec("self.model.layers.0.self_attn.q_proj.bias");
+        for &phys in &[0usize, 1, 2, 254, 255] {
+            let head = phys / hd;
+            let r = phys % hd;
+            let log = if r % 2 == 0 { r / 2 } else { r / 2 + hd / 2 };
+            assert_eq!(
+                rw.biases[0][phys],
+                rawb[head * hd + log],
+                "permuted q bias (head {head}, phys {phys}) must equal logical bias {log}"
+            );
+        }
+        let rawvb = m.read_bf16_vec("self.model.layers.0.self_attn.v_proj.bias");
+        assert_eq!(rw.biases[2], rawvb);
     }
 
     /// The real cos/sin rows: pair-duplicated, the blob's row layout,

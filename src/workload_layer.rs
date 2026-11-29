@@ -902,20 +902,32 @@ pub fn layer_reference_chunk_w(
                 let _ = i;
             }
         }
-        let gemv = |w: &dyn Fn(usize, usize) -> f32, n: usize| -> Vec<u16> {
+        // THE QKV BIAS (stage22-qkv): the PPE FP pipeline adds the KG
+        // word-3 bias to the f32 accumulator BEFORE the f16 convert —
+        // out = f16(acc + bias) at scale word 1.0 (the stage-11
+        // conv-bias model; the exec-dpu-mm order probe pins
+        // bias-before-scale for s != 1). The pseudorandom path
+        // (rw = None) adds 0 — the integer contract is untouched.
+        let bias_at = |g: usize, n: usize| -> f32 {
+            match rw {
+                Some(r) if g < 3 => r.biases[g][n],
+                _ => 0.0,
+            }
+        };
+        let gemv = |g: usize, w: &dyn Fn(usize, usize) -> f32, n: usize| -> Vec<u16> {
             (0..n)
                 .map(|nn| {
                     let mut acc = 0.0f32;
                     for k in 0..h {
                         acc += w(nn, k) * f16(xn1[k]);
                     }
-                    to_f16(acc)
+                    to_f16(acc + bias_at(g, nn))
                 })
                 .collect()
         };
-        let q = gemv(&|n, k| wat(0, n, k), h);
-        let k = gemv(&|n, k| wat(1, n, k), kv);
-        let v = gemv(&|n, k| wat(2, n, k), kv);
+        let q = gemv(0, &|n, k| wat(0, n, k), h);
+        let k = gemv(1, &|n, k| wat(1, n, k), kv);
+        let v = gemv(2, &|n, k| wat(2, n, k), kv);
 
         // RoPE (the pinned f16-arithmetic model; per-row schedules at
         // position t0+c — the Q row over the [R0|R0|R1|R1] slice, the
@@ -1468,6 +1480,22 @@ pub fn build_layer_blob_w(
         data_off: usize,
         table_off: usize,
     }
+    // THE QKV BIAS (stage22-qkv): KG word 3 = the f32 bias of the row
+    // sitting at PHYSICAL output channel n — the real q/k/v biases
+    // (q/k rope-permuted exactly like the weight rows,
+    // ov_model::layer_weights). The scale word is 1.0 on this f16 path,
+    // so word 3 = the bias VERBATIM (getBiasFunc's isFloat path stores
+    // the bias undivided when the weights are not quantized,
+    // nce_sparsity.cpp:76-105) and the PPE FP pipeline computes
+    // f16(acc + bias) — the stage-11 conv-bias model, hardware-proven
+    // bit-exact. The pseudorandom path (rw = None) keeps word 3 = 0, so
+    // `zeolite blob`'s sha256 baseline cannot move.
+    let bias_word = |g: usize, n: usize| -> f32 {
+        match rw {
+            Some(r) if g < 3 && n < r.dims[g].0 => r.biases[g][n],
+            _ => 0.0,
+        }
+    };
     let mut proj_places: Vec<Vec<Placement>> = Vec::with_capacity(6);
     for (g, &(rows, cols)) in proj_dims.iter().enumerate() {
         let mut places = Vec::new();
@@ -1506,7 +1534,8 @@ pub fn build_layer_blob_w(
                             constant[off + 4..off + 8]
                                 .copy_from_slice(&0x00ff_ffffu32.to_le_bytes());
                             constant[off + 8..off + 12].copy_from_slice(&1.0f32.to_le_bytes());
-                            constant[off + 12..off + 16].copy_from_slice(&0u32.to_le_bytes());
+                            constant[off + 12..off + 16]
+                                .copy_from_slice(&bias_word(g, c * chunk_n + e).to_le_bytes());
                         }
                         places.push(Placement {
                             data_off,
@@ -1539,7 +1568,7 @@ pub fn build_layer_blob_w(
                     constant[off..off + 4].copy_from_slice(&(data_off_entry as u32).to_le_bytes());
                     constant[off + 4..off + 8].copy_from_slice(&0x00ff_ffffu32.to_le_bytes());
                     constant[off + 8..off + 12].copy_from_slice(&1.0f32.to_le_bytes());
-                    constant[off + 12..off + 16].copy_from_slice(&0u32.to_le_bytes());
+                    constant[off + 12..off + 16].copy_from_slice(&bias_word(g, e).to_le_bytes());
                 }
                 places.push(Placement {
                     data_off,
