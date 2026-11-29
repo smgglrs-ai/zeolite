@@ -221,3 +221,38 @@ fn vcl_abi_lifecycle() {
     // device table
     assert_eq!(compiler::platform_for_device_id(0x643E), Some("4000"));
 }
+
+// ---------------------------------------------------------------------------
+// vpux_elf writer semantics: the emitted blob (the same bytes the `zeolite
+// blob` subcommand writes, sha256-pinned) is accepted by the UMD-side
+// parser's format gate (elf_parser.cpp checkELFMagic) and parses fully
+// through the translated vpux_elf reader — writer and reader agree.
+
+#[test]
+fn vpux_elf_writer_parser_agreement() {
+    use zeolite::elf::reader::ElfFile;
+    use zeolite::elf_parser::BlobContainer;
+    use zeolite::elf_parser::ElfParser;
+    use zeolite::workload::build_one_dma_blob;
+
+    let blob_bytes = build_one_dma_blob(&zeolite::workload::OneDmaConfig {
+        byte_len: 4096,
+        dtype: 0, // DTYPE_U8
+        input_name: "input",
+        output_name: "output",
+    });
+    assert!(!blob_bytes.is_empty());
+
+    // the UMD-side gate (elf_parser.cpp:1617-1630, checkELFMagic)
+    let container = BlobContainer::new_borrowed(blob_bytes.clone());
+    assert!(
+        ElfParser::check_magic(Some(&container)),
+        "writer output must carry the ELF magic"
+    );
+
+    // full structural parse via the translated vpux_elf reader
+    let elf = ElfFile::parse(&blob_bytes).expect("vpux_elf reader must parse writer output");
+    assert!(elf.sections.len() > 1);
+    let names: Vec<&str> = elf.sections.iter().map(|s| s.name.as_str()).collect();
+    assert!(names.contains(&".symstrtab"), "sections: {:?}", names);
+}
