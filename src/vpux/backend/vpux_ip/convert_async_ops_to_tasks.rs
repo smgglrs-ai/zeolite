@@ -361,7 +361,6 @@ mod tests {
             names,
             vec![
                 "const.Declare",
-                "VPUIP.SubView",
                 "VPURT.DeclareVirtualBarrier",
                 "VPUIP.SubView", // the hoisted body clone (:97-99)
                 "VPURT.Task",
@@ -369,7 +368,7 @@ mod tests {
         );
 
         // the task body holds the NNDMA clone
-        let task = ctx.block(body).ops[4];
+        let task = ctx.block(body).ops[3];
         let task_body = ctx.exec_body_block(task);
         assert_eq!(ctx.block(task_body).ops.len(), 1);
         assert_eq!(ctx.op(ctx.block(task_body).ops[0]).name.op, "NNDMA");

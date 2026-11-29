@@ -1,0 +1,778 @@
+//! The SW-layer bufferization path — `bufferizeSWLayerOp`
+//! (conversion/passes/VPU2VPUIP/bufferize_sw_ops_interface.cpp:109-224)
+//! and the kernel-info table it consumes
+//! (dialect/VPUIP/IR/ops/sw_kernel.cpp:1188-3363 `SwKernelOp::getKernelInfo`).
+//!
+//! Translated 1:1 for the corpus op set (the ops the three NCE-free
+//! zattn entries carry at the bufferization input): VPU.MatMul,
+//! VPU.RoPE, VPU.Add, VPU.Gather, VPU.AttentionDMA. Every other
+//! SoftwareLayerOpInterface member (the :341-547 attach list) is a
+//! LOUD gap — no stand-ins.
+//!
+//! The shared helpers (`createBuiltInFunction` :66-175,
+//! `initSwKernelRuntime` :246-252, `createRuntimeKernelDefinition`
+//! :177-221, `initSwKernel` :254-324, `computeReverseMemDim` :348-359,
+//! `optionalIoAttr` for AttentionDMA :204-248) are translated with the
+//! corpus-scoped branches; the DMA-convertible CMX-move arm
+//! (`isDMAConvertibleSwOp` = {MemPermute, SpaceToDepth, DepthToSpace,
+//! PerAxisTile} → `moveSwOpToCMX` :151-210) is unreachable on the
+//! corpus (none of those ops reach bufferization untranslated here)
+//! and fails loudly if one ever does.
+//!
+//! Substrate modeling judgments (the byte gate arbitrates each):
+//! - mlir SymbolRefAttr's nested form `@VPU.SW::@builtin_X` is carried
+//!   as `Attribute::Str` with exactly that spelling.
+//! - The builtin kernel functions' `FunctionType` (unranked memrefs ->
+//!   none, sw_kernel.cpp:139-171 `convertToUnrankedTypes`) is carried
+//!   as the `function_type_args` StrArray attr — one spelling per arg
+//!   (`memref<*xf16@DDR>`, `i32`, `none`) until the ELF wave models
+//!   the unranked-memref type properly.
+//! - `KernelInfo.args` ride on the SwKernelRun op as the `attrs`
+//!   ArrayAttr (mlir heterogeneous ArrayAttr — the substrate
+//!   `Attribute::Array` form).
+
+use crate::vpux::ir::types::{ElemType, MemoryKind};
+use crate::vpux::ir::{Attribute, BlockId, InsertPos, IrContext, OpId, OpName, ValueId};
+use crate::vpux::passes::{PassContext, PassError};
+
+/// The pass name prefix for every error this module raises.
+const PASS: &str = "OneShotBufferizeVPU2VPUIP";
+
+/// ops_interfaces.hpp:83-100 `VPUIP::KernelInfo` — {args, entryName,
+/// sourceFileName, layerName}. The 2-field constructor
+/// (ops_interfaces.hpp:98-101) sets sourceFileName = entry + ".cpp" and
+/// layerName = entry.
+pub struct KernelInfo {
+    pub args: Vec<Attribute>,
+    pub entry_name: String,
+    pub source_file_name: String,
+    pub layer_name: String,
+}
+
+impl KernelInfo {
+    /// The `KernelInfo{attrs, {"name"}}` form (2-field ctor).
+    fn with_entry(args: Vec<Attribute>, entry: &str) -> KernelInfo {
+        KernelInfo {
+            args,
+            entry_name: entry.to_string(),
+            source_file_name: format!("{entry}.cpp"),
+            layer_name: entry.to_string(),
+        }
+    }
+
+    /// The `KernelInfo{attrs, {entry}, {src}}` form (3-field ctor,
+    /// layerName = entry).
+    #[allow(dead_code)]
+    fn with_entry_src(args: Vec<Attribute>, entry: &str, src: &str) -> KernelInfo {
+        KernelInfo {
+            args,
+            entry_name: entry.to_string(),
+            source_file_name: src.to_string(),
+            layer_name: entry.to_string(),
+        }
+    }
+
+    /// The 4-field ctor.
+    fn with_entry_src_layer(
+        args: Vec<Attribute>,
+        entry: &str,
+        src: &str,
+        layer: &str,
+    ) -> KernelInfo {
+        KernelInfo {
+            args,
+            entry_name: entry.to_string(),
+            source_file_name: src.to_string(),
+            layer_name: layer.to_string(),
+        }
+    }
+}
+
+/// sw_kernel.cpp:348-359 `computeReverseMemDim` — the kernel-FW-side
+/// dimension index: memory-order position counted from the MINOR end.
+fn compute_reverse_mem_dim(ctx: &IrContext, value: ValueId, mut dim_idx: i64) -> i64 {
+    let ty = ctx.value(value).ty.clone();
+    let in_order = ty.order;
+    if dim_idx < 0 {
+        dim_idx += in_order.num_dims() as i64;
+    }
+    let md = in_order
+        .to_mem_dim(crate::vpux::ir::Dim(dim_idx))
+        .expect("dim in order");
+    (ty.shape.rank() as i64) - 1 - md.ind()
+}
+
+/// The `IE::RoPEMode` numeric values (IE/attributes.td:741-751).
+fn rope_mode_value(mode_str: &str) -> i64 {
+    match mode_str {
+        "INTERLEAVED" => 1,
+        "PAIRWISE" => 2,
+        "PAIRWISE_INTERLEAVED" => 3,
+        _ => 0, // SPLIT_HALF
+    }
+}
+
+/// The substrate RoPE `mode` attr — the importer lowers the ov config
+/// to the IE.RoPEMode enum (frontend/ie.rs parse_rope, IE.cpp:5556-5570)
+/// and the enum rides as an Opaque attr on this substrate.
+fn rope_mode_of(ctx: &IrContext, op: OpId) -> Result<i64, PassError> {
+    let raw = match ctx.get_attr(op, "mode") {
+        Some(Attribute::Opaque(s)) => s.clone(),
+        Some(Attribute::Str(s)) => s.clone(),
+        other => {
+            return Err(PassError {
+                pass: PASS,
+                message: format!(
+                    "VPU.RoPE at '{:?}' has no parsable mode attr ({other:?}) — \
+                     sw_kernel.cpp:3282-3306 needs the IE.RoPEMode value",
+                    ctx.op(op).loc
+                ),
+            })
+        }
+    };
+    // the Opaque spelling is the frontend's Enum debug form
+    // ("Enum(\"SPLIT_HALF\")") — recover the symbol
+    let sym = if raw.contains("SPLIT_HALF") {
+        "SPLIT_HALF"
+    } else if raw.contains("PAIRWISE_INTERLEAVED") {
+        "PAIRWISE_INTERLEAVED"
+    } else if raw.contains("PAIRWISE") {
+        "PAIRWISE"
+    } else if raw.contains("INTERLEAVED") {
+        "INTERLEAVED"
+    } else {
+        return Err(PassError {
+            pass: PASS,
+            message: format!(
+                "VPU.RoPE at '{:?}' carries an unrecognized mode form ({raw})",
+                ctx.op(op).loc
+            ),
+        });
+    };
+    Ok(rope_mode_value(sym))
+}
+
+/// The softmax-mask-aware threshold default
+/// (dialect/VPU/transforms/passes.hpp:383-387):
+/// `float16::lowest() + SOFTMAX_MASK_DISABLED_NOISE_MARGIN` with the
+/// margin 500.0 (core/pipelines_options.hpp:27) = -65504.0 + 500.0.
+const SOFTMAX_MASK_AWARE_THRESHOLD_DEFAULT: f64 = -65504.0 + 500.0;
+
+/// The AttentionDMA io mask (sw_kernel.cpp:204-221 + the
+/// `optionalIoAttr` epilogue :245-248 — `[INT64_MIN, mask]`).
+///
+/// The substrate's optional-operand prefix form: the translated GQA
+/// converter emits [q, k, v, pastK, pastV, scale, (sink), (bias),
+/// seqLenK, (kScale), (vScale)] with mask always null
+/// (convert_gqa_to_attention_dma.rs:466-484, the importer's prefix
+/// rule). The optional tail slots are positionally ambiguous, so this
+/// decoder pins the CORPUS emission (no sink/bias/kScale/vScale —
+/// the gqa-rot GQA carries none) and fails loudly on any other count.
+fn attention_dma_io_mask(ctx: &IrContext, op: OpId) -> Result<Attribute, PassError> {
+    let n = ctx.op(op).operands.len();
+    // fixed prefix q,k,v,pastK,pastV + scale + seqLenK = 7 operands
+    if n != 7 {
+        return Err(PassError {
+            pass: PASS,
+            message: format!(
+                "VPU.AttentionDMA at '{:?}' has {n} operands — the substrate \
+                 optional-operand form pins the corpus emission at 7 \
+                 (q,k,v,pastK,pastV,scale,seqLenK); other presence sets are a \
+                 recorded gap (sw_kernel.cpp:204-221)",
+                ctx.op(op).loc
+            ),
+        });
+    }
+    let mut mask: i64 = 0;
+    mask |= 1 << 0; // InputQ
+    mask |= 1 << 1; // InputK
+    mask |= 1 << 2; // InputV
+    mask |= 1 << 3; // pastK
+    mask |= 1 << 4; // pastV
+                    // inputMask (bit 5): never present on this substrate form
+    mask |= 1 << 6; // InputScale
+                    // inputSink (7) / inputBias (8): absent on the corpus emission
+    mask |= 1 << 9; // AuxBuffer — the substrate op has no aux operand
+                    // (the DefaultHW member that inserts it is skipped);
+                    // the reference mask carries the bit for the kernel ABI
+    mask |= 1 << 10; // seqLenK
+    mask |= 1 << 13; // output
+    mask |= 1 << 14; // presentK (a result on this op)
+    mask |= 1 << 15; // presentV
+    Ok(Attribute::IntArray(vec![i64::MIN, mask]))
+}
+
+/// getKernelImpl(VPU::AttentionDMAOp) (sw_kernel.cpp:1025-1047) — the
+/// kernel variant selection. `fitsAndLegalForNonFlashKernel`
+/// (dialect/VPU/IR/ops/attention_dma.cpp:117+) rejects KV-cached,
+/// sink-carrying, quantized, unbounded, or layout-mismatched forms; the
+/// full predicate set is a loud gap — the corpus m4/gqa AttentionDMA
+/// (static f16, no past/present cache on the flash check inputs) is
+/// derived against the checks this substrate can evaluate, and any
+/// op that fails them selects the flash fallback exactly as the
+/// reference does.
+fn attention_dma_kernel_impl(ctx: &IrContext, op: OpId) -> (String, String, String) {
+    // attention_dma.cpp:123-135 — pastK&&pastV rejects non-flash; the
+    // substrate emission always carries pastK/pastV, so the non-flash
+    // kernel is REJECTED on this path and the tSL shape rules decide
+    // between the flash variants (seqLenK present, mask absent — the
+    // pinned corpus emission).
+    let q_shape = ctx.value(ctx.op(op).operands[0]).ty.shape.raw().to_vec();
+    let t_sl = q_shape[q_shape.len() - 2];
+    let has_seq_len_k = true;
+    let has_mask = false;
+    if t_sl == 1 && has_seq_len_k && !has_mask {
+        return (
+            "attention_dma_flash_tsl1".into(),
+            "attention_dma_flash_tsl1.cpp".into(),
+            "attention_dma".into(),
+        );
+    }
+    (
+        "attention_dma_flash".into(),
+        "attention_dma_flash.cpp".into(),
+        "attention_dma".into(),
+    )
+}
+
+/// SwKernelOp::getKernelInfo (sw_kernel.cpp:1188-3363) — the corpus
+/// op set. The Default case's VPUX_THROW becomes the loud PassError.
+pub fn get_kernel_info(ctx: &IrContext, op: OpId) -> Result<KernelInfo, PassError> {
+    let name = ctx.op(op).name.clone();
+    let loc = ctx.op(op).loc.clone();
+    match (name.dialect.as_str(), name.op.as_str()) {
+        // :1749-1751
+        ("VPU", "Add") => Ok(KernelInfo::with_entry(vec![], "eltwise_add")),
+        // :1623-1638
+        ("VPU", "MatMul") => {
+            let ta = ctx.get_attr(op, "transpose_a").is_some() as i64;
+            let tb = ctx.get_attr(op, "transpose_b").is_some() as i64;
+            // :1628-1629 — transpose attrs must be false
+            let ta_set = matches!(ctx.get_attr(op, "transpose_a"), Some(Attribute::Bool(true)));
+            let tb_set = matches!(ctx.get_attr(op, "transpose_b"), Some(Attribute::Bool(true)));
+            if ta_set || tb_set {
+                return Err(PassError {
+                    pass: PASS,
+                    message: format!(
+                        "MatMul sw kernel does not support transpose at '{loc:?}' (sw_kernel.cpp:1628-1629)"
+                    ),
+                });
+            }
+            // :1630-1635 — both inputs NCHW or CHW
+            for (i, operand) in ctx.op(op).operands.iter().enumerate() {
+                let order = ctx.value(*operand).ty.order;
+                if order != crate::vpux::ir::DimsOrder::NCHW
+                    && order != crate::vpux::ir::DimsOrder::CHW
+                {
+                    return Err(PassError {
+                        pass: PASS,
+                        message: format!(
+                            "MatMul sw kernel layout not supported at '{loc:?}': input {i} order {} \
+                             (sw_kernel.cpp:1630-1635)",
+                            order.canonical_name()
+                        ),
+                    });
+                }
+            }
+            Ok(KernelInfo::with_entry(
+                vec![
+                    Attribute::Int {
+                        value: ta,
+                        width: 64,
+                    },
+                    Attribute::Int {
+                        value: tb,
+                        width: 64,
+                    },
+                ],
+                "matmul",
+            ))
+        }
+        // :1253-1262
+        ("VPU", "Gather") => {
+            let input = ctx.op(op).operands[0];
+            let indices = ctx.op(op).operands[1];
+            let axis = ctx
+                .get_attr(op, "axis")
+                .and_then(|a| a.as_int())
+                .ok_or_else(|| PassError {
+                    pass: PASS,
+                    message: format!(
+                        "VPU.Gather at '{loc:?}' has no folded axis attr (sw_kernel.cpp:1254)"
+                    ),
+                })?;
+            let axis_param = compute_reverse_mem_dim(ctx, input, axis);
+            let batch_dims = ctx
+                .get_attr(op, "batch_dims")
+                .and_then(|a| a.as_int())
+                .unwrap_or(0);
+            let indices_rank = ctx
+                .get_attr(op, "idx_rank")
+                .and_then(|a| a.as_int())
+                .unwrap_or(ctx.value(indices).ty.shape.rank() as i64);
+            Ok(KernelInfo::with_entry(
+                vec![
+                    Attribute::Int {
+                        value: axis_param,
+                        width: 64,
+                    },
+                    Attribute::Int {
+                        value: batch_dims,
+                        width: 64,
+                    },
+                    Attribute::Int {
+                        value: indices_rank,
+                        width: 64,
+                    },
+                ],
+                "gather",
+            ))
+        }
+        // :3282-3306
+        ("VPU", "RoPE") => {
+            let mode = rope_mode_of(ctx, op)?;
+            let rank = ctx.value(ctx.op(op).operands[0]).ty.shape.rank();
+            if rank > 4 {
+                return Err(PassError {
+                    pass: PASS,
+                    message: format!(
+                        "Supporting only 3D and 4D input at '{loc:?}', got rank {rank} (sw_kernel.cpp:3284)"
+                    ),
+                });
+            }
+            let mode_attr = Attribute::Int {
+                value: mode,
+                width: 64,
+            };
+            Ok(match mode {
+                1 => KernelInfo::with_entry_src(vec![mode_attr], "rope_ilv", "rope_ilv.cpp"),
+                2 => KernelInfo::with_entry_src(
+                    vec![mode_attr],
+                    "rope_pairwise",
+                    "rope_pairwise.cpp",
+                ),
+                3 => KernelInfo::with_entry_src(
+                    vec![mode_attr],
+                    "rope_pairwise_ilv",
+                    "rope_pairwise_ilv.cpp",
+                ),
+                _ => KernelInfo::with_entry_src(vec![mode_attr], "rope", "rope.cpp"),
+            })
+        }
+        // :2633-2697
+        ("VPU", "AttentionDMA") => {
+            // getNumTiles(auxBuffer) = 1 on the substrate (no
+            // distributed types; the aux operand itself is absent —
+            // the DefaultHW member that inserts it is a recorded skip)
+            let num_tiles: i64 = 1;
+            // getDuplicatedNumShaves = getNumOfEnginesOnTile(SHAVE_ACT)
+            // = MAX_SHAVES_PER_TILE_2 = 2 on NPU40XX
+            // (config/IR/attributes.cpp:186-190,
+            // utils/platform_resources.hpp:38)
+            let num_shaves: i64 = 2;
+            let (kernel_entry, kernel_src, kernel_name) = attention_dma_kernel_impl(ctx, op);
+            let is_flash_kernel = kernel_entry != "attention_dma";
+
+            // :2643-2655 — padSizeS (absent on the substrate form → 0)
+            // + the f32 mask-threshold bits packed high
+            let pad_size: u32 = ctx
+                .get_attr(op, "pad_size_s")
+                .and_then(|a| a.as_int())
+                .unwrap_or(0) as u32;
+            let threshold = SOFTMAX_MASK_AWARE_THRESHOLD_DEFAULT as f32;
+            let threshold_bits = threshold.to_bits();
+            let packed_attrs = (pad_size as u64 | (threshold_bits as u64) << 32) as i64;
+            let run_info = (num_shaves << 32) | num_tiles;
+
+            // :2665-2694 — the flash-only window/smooth attrs
+            let local_window_size: i64 = ctx
+                .get_attr(op, "local_window_size")
+                .and_then(|a| a.as_int())
+                .unwrap_or(-1);
+            let sliding_window_cache = ctx.get_attr(op, "sliding_window_cache").is_some() as i64;
+            let window_attrs = (local_window_size as u32 as u64
+                | ((sliding_window_cache as u32) as u64) << 32)
+                as i64;
+            let smooth_softmax = ctx.get_attr(op, "smooth_softmax").is_some() as i64;
+            let v_transposed = ctx.get_attr(op, "v_transposed").is_some() as i64;
+            let smooth_softmax_attrs =
+                (smooth_softmax as u32 as u64 | ((v_transposed as u32) as u64) << 32) as i64;
+
+            let mut params = vec![
+                attention_dma_io_mask(ctx, op)?,
+                Attribute::Int {
+                    value: packed_attrs,
+                    width: 64,
+                },
+            ];
+            if is_flash_kernel {
+                params.push(Attribute::Int {
+                    value: 0,
+                    width: 64,
+                }); // flashInfoAttr
+                params.push(Attribute::Int {
+                    value: window_attrs,
+                    width: 64,
+                });
+                params.push(Attribute::Int {
+                    value: smooth_softmax_attrs,
+                    width: 64,
+                });
+            }
+            params.push(Attribute::Int {
+                value: run_info,
+                width: 64,
+            });
+            Ok(KernelInfo::with_entry_src_layer(
+                params,
+                &kernel_entry,
+                &kernel_src,
+                &kernel_name,
+            ))
+        }
+        other => Err(PassError {
+            pass: PASS,
+            message: format!(
+                "Operation 'VPU.{}' at '{loc:?}' is attached to \
+                 SoftwareLayerOpBufferizeModel (bufferize_sw_ops_interface.cpp:341-547) \
+                 but its SwKernelOp::getKernelInfo case is not translated ({other:?})",
+                name.op
+            ),
+        }),
+    }
+}
+
+/// sw_utils.cpp:52-64 `getVPUSWModule` — find or create the @VPU.SW
+/// module at the ROOT module's block begin.
+fn get_vpusw_module(ctx: &mut IrContext) -> OpId {
+    let mb = ctx.module_block();
+    for &o in &ctx.block(mb).ops {
+        if ctx.op(o).name.dialect == "builtin" && ctx.op(o).name.op == "module" {
+            if ctx.get_attr(o, "sym_name").and_then(|a| a.as_str()) == Some("VPU.SW") {
+                return o;
+            }
+        }
+    }
+    let sw = crate::vpux::ir::create_op_at(
+        ctx,
+        OpName::new("builtin", "module"),
+        vec![],
+        vec![],
+        None,
+        InsertPos::BlockStart(mb),
+    );
+    // mlir ModuleOp::create — one region with one block
+    let region = ctx.create_region(Some(sw));
+    ctx.op_mut(sw).regions.push(region);
+    let block = ctx.create_block(region);
+    ctx.regions[region.0 as usize].blocks.push(block);
+    ctx.set_attr(sw, "sym_name", Attribute::Str("VPU.SW".into()));
+    sw
+}
+
+/// The unranked-memref spelling of one kernel-function argument
+/// (sw_kernel.cpp:139-158 `convertToUnrankedTypes`).
+fn unranked_spelling(ty: &crate::vpux::ir::NdType) -> String {
+    format!(
+        "memref<*x{}@{}>",
+        ty.elem_type.name(),
+        ty.mem_kind.stringify()
+    )
+}
+
+/// sw_utils.cpp:66-121 `createBuiltInFunction` (the module+layer
+/// overload :123-175 builds the name "builtin_" + op name and the
+/// unranked input types).
+#[allow(clippy::too_many_arguments)]
+fn create_builtin_function(
+    ctx: &mut IrContext,
+    op: OpId,
+    operands: &[ValueId],
+    results: &[ValueId],
+    kernel_info: &KernelInfo,
+) -> Attribute {
+    let sw_module = get_vpusw_module(ctx);
+    // :128-137 — "builtin_" + the op name without the dialect prefix
+    let func_name = format!("builtin_{}", ctx.op(op).name.op);
+
+    // :79-99 — reuse when the existing func's kernel_entry matches;
+    // else disambiguate with ".entry_point" (not reachable on the
+    // corpus: one kernel per op class)
+    let sw_block = ctx.exec_body_block_of_module(sw_module);
+    for &f in &ctx.block(sw_block).ops {
+        if ctx.op(f).name.dialect == "func" && ctx.op(f).name.op == "func" {
+            if ctx.get_attr(f, "sym_name").and_then(|a| a.as_str()) == Some(func_name.as_str()) {
+                let entry = ctx
+                    .get_attr(f, "VPU.kernel_entry")
+                    .and_then(|a| a.as_str())
+                    .unwrap_or("");
+                if entry == kernel_info.entry_name {
+                    return Attribute::Str(format!("@VPU.SW::@{func_name}"));
+                }
+            }
+        }
+    }
+
+    // :160-171 — the function type: unranked memrefs for operands and
+    // results, then the typed kernel args (i32 for IntAttr, none
+    // otherwise)
+    let mut arg_spellings: Vec<String> = Vec::new();
+    for &v in operands.iter().chain(results.iter()) {
+        arg_spellings.push(unranked_spelling(&ctx.value(v).ty.clone()));
+    }
+    for a in &kernel_info.args {
+        arg_spellings.push(match a {
+            Attribute::Int { .. } => "i32".into(),
+            Attribute::IntArray(_) => "i64[]".into(),
+            _ => "none".into(),
+        });
+    }
+
+    // :106-108 — at the VPU.SW block begin (mlir FuncOp: one body
+    // region with one block — the substrate func convention)
+    let f = create_func_at_block_begin(ctx, sw_block);
+    ctx.set_attr(f, "sym_name", Attribute::Str(func_name.clone()));
+    ctx.set_attr(f, "sym_visibility", Attribute::Str("nested".into()));
+    ctx.set_attr(
+        f,
+        "VPU.kernel_entry",
+        Attribute::Str(kernel_info.entry_name.clone()),
+    );
+    ctx.set_attr(
+        f,
+        "VPU.kernel_code",
+        Attribute::Str(kernel_info.source_file_name.clone()),
+    );
+    ctx.set_attr(
+        f,
+        "VPU.kernel_name",
+        Attribute::Str(kernel_info.layer_name.clone()),
+    );
+    ctx.set_attr(f, "VPU.task_type", Attribute::Str("COMPUTE".into()));
+    ctx.set_attr(f, "function_type_args", Attribute::StrArray(arg_spellings));
+    Attribute::Str(format!("@VPU.SW::@{func_name}"))
+}
+
+/// A `func.func` at the block begin with one empty body region+block
+/// (the substrate func convention — ir_ext.rs to_substrate /
+/// OpBuilder::create_with_body).
+fn create_func_at_block_begin(ctx: &mut IrContext, block: BlockId) -> OpId {
+    let f = crate::vpux::ir::create_op_at(
+        ctx,
+        OpName::new("func", "func"),
+        vec![],
+        vec![],
+        None,
+        InsertPos::BlockStart(block),
+    );
+    let region = ctx.create_region(Some(f));
+    ctx.op_mut(f).regions.push(region);
+    let body = ctx.create_block(region);
+    ctx.regions[region.0 as usize].blocks.push(body);
+    f
+}
+
+impl IrContext {
+    /// The single body block of a `builtin.module` op (module ops have
+    /// exactly one region with one block — mlir ModuleOp).
+    fn exec_body_block_of_module(&self, module: OpId) -> BlockId {
+        let region = self.op(module).regions[0];
+        self.region(region).blocks[0]
+    }
+}
+
+/// sw_utils.cpp:177-221 `createRuntimeKernelDefinition` + :246-252
+/// `initSwKernelRuntime` — the "runtime" kernel func + the
+/// VPURT.SWRunTime op with the per-shave stacks. NPU40XX: NO prefetch
+/// kernel (the :249-251 arch check).
+pub fn init_sw_kernel_runtime(ctx: &mut IrContext) {
+    let sw_module = get_vpusw_module(ctx);
+    let sw_block = ctx.exec_body_block_of_module(sw_module);
+    // :184-188 — reuse check
+    let exists = ctx.block(sw_block).ops.iter().any(|&f| {
+        ctx.op(f).name.dialect == "func"
+            && ctx.op(f).name.op == "func"
+            && ctx.get_attr(f, "sym_name").and_then(|a| a.as_str()) == Some("runtime")
+    });
+    if exists {
+        return;
+    }
+    // :194-204 — the runtime kernel function
+    let f = create_func_at_block_begin(ctx, sw_block);
+    ctx.set_attr(f, "sym_name", Attribute::Str("runtime".into()));
+    ctx.set_attr(f, "sym_visibility", Attribute::Str("nested".into()));
+    ctx.set_attr(f, "VPU.kernel_code", Attribute::Str("nnActEntry".into()));
+    ctx.set_attr(f, "function_type_args", Attribute::StrArray(vec![]));
+
+    // :210-220 — the stacks array: [4096; tilesUsed * numShavesPerTile]
+    // = 1 * 2 on the NPU40XX single-cluster golden config
+    let stacks = vec![4096i64; 2];
+    let rt = crate::vpux::ir::create_op_at(
+        ctx,
+        OpName::new("VPURT", "SWRunTime"),
+        vec![],
+        vec![],
+        None,
+        InsertPos::BlockStart(ctx.module_block()),
+    );
+    ctx.set_attr(
+        rt,
+        "runtime_symbol",
+        Attribute::Str("@VPU.SW::@runtime".into()),
+    );
+    ctx.set_attr(rt, "stacks", Attribute::IntArray(stacks));
+}
+
+/// sw_utils.cpp:254-324 `initSwKernel` (the swKernelRunOp == nullptr
+/// path, :320-323): the SW.Kernel body block with args = inputs ++
+/// output buffs and ONE SwKernelRun over them, attrs = the kernel args.
+fn init_sw_kernel(
+    ctx: &mut IrContext,
+    sw_kernel_op: OpId,
+    inputs: &[ValueId],
+    output_buffs: &[ValueId],
+    args: &[Attribute],
+) {
+    let region = ctx.create_region(Some(sw_kernel_op));
+    ctx.op_mut(sw_kernel_op).regions.push(region);
+    let block = ctx.create_block(region);
+    ctx.regions[region.0 as usize].blocks.push(block);
+
+    // :262-269 — block args mirror the operands (same types)
+    let mut block_args: Vec<ValueId> = Vec::new();
+    for &v in inputs.iter().chain(output_buffs.iter()) {
+        let ty = ctx.value(v).ty.clone();
+        block_args.push(ctx.add_block_arg(block, ty));
+    }
+    // :321-322 — SwKernelRun over the block args, attrs when non-empty
+    let run = crate::vpux::ir::create_op_at(
+        ctx,
+        OpName::new("VPUIP", "SwKernelRun"),
+        block_args.clone(),
+        vec![],
+        None,
+        InsertPos::BlockEnd(block),
+    );
+    if !args.is_empty() {
+        ctx.set_attr(run, "attrs", Attribute::Array(args.to_vec()));
+    }
+}
+
+/// bufferizeSWLayerOp (bufferize_sw_ops_interface.cpp:109-224), the
+/// non-DMA-convertible path. The `isDMAConvertibleSwOp` arm (:99-101,
+/// :214-218 — MemPermute/SpaceToDepth/DepthToSpace/PerAxisTile) is a
+/// loud gap: none of those ops reach this translation today.
+pub fn bufferize_sw_layer_op(
+    ctx: &mut IrContext,
+    op: OpId,
+    pc: &PassContext,
+) -> Result<(), PassError> {
+    let name = ctx.op(op).name.clone();
+    if matches!(
+        name.op.as_str(),
+        "MemPermute" | "SpaceToDepth" | "DepthToSpace" | "PerAxisTile"
+    ) {
+        return Err(PassError {
+            pass: PASS,
+            message: format!(
+                "VPU.{} at '{:?}' is isDMAConvertibleSwOp (bufferize_sw_ops_interface.cpp:99-101) \
+                 — the moveSwOpToCMX/isLegalAndBeneficialConvertToDMA path is not translated",
+                name.op,
+                ctx.op(op).loc
+            ),
+        });
+    }
+    let _ = pc;
+
+    // :118-121 — AuxiliaryBufferOpInterface: none of the corpus ops
+    // carries aux buffers on this substrate (the AttentionDMA aux
+    // operand is inserted by a skipped DefaultHW member — recorded in
+    // the divergence ledger)
+    // :123-128 — one output buffer per result (result mem space; DDR
+    // on the corpus)
+    let result_tys: Vec<crate::vpux::ir::NdType> = ctx
+        .op(op)
+        .results
+        .iter()
+        .map(|&r| ctx.value(r).ty.clone())
+        .collect();
+    let mut output_buffers: Vec<ValueId> = Vec::with_capacity(result_tys.len());
+    for ty in &result_tys {
+        // allocateBuffersOfType → memref.alloc (allocate_buffers.cpp:60-61);
+        // the strided-layout drop (:29-32) is vacuous on the compact
+        // corpus types
+        let alloc = crate::vpux::ir::create_op_at(
+            ctx,
+            OpName::new("memref", "alloc"),
+            vec![],
+            vec![ty.clone()],
+            ctx.op(op).loc.clone(),
+            InsertPos::Before(op),
+        );
+        output_buffers.push(ctx.op(alloc).results[0]);
+    }
+
+    // :134 — the runtime kernel definition (idempotent)
+    init_sw_kernel_runtime(ctx);
+
+    // :139-142 — the builtin kernel function
+    let kernel_info = get_kernel_info(ctx, op)?;
+    let operands: Vec<ValueId> = ctx.op(op).operands.clone();
+    let kernel_function =
+        create_builtin_function(ctx, op, &operands, &output_buffers, &kernel_info);
+
+    // :144-145 — VPUIP.SW.Kernel (ops.td:1135: inputs ++ output_buffs,
+    // results mirror the output buffs; AttrSizedOperandSegments)
+    let sw_kernel_op = crate::vpux::ir::create_op_at(
+        ctx,
+        OpName::new("VPUIP", "SW.Kernel"),
+        operands
+            .iter()
+            .chain(output_buffers.iter())
+            .copied()
+            .collect(),
+        result_tys,
+        ctx.op(op).loc.clone(),
+        InsertPos::Before(op),
+    );
+    ctx.set_attr(sw_kernel_op, "kernel_function", kernel_function);
+    ctx.set_attr(
+        sw_kernel_op,
+        "tile_index",
+        Attribute::Int {
+            value: 0,
+            width: 64,
+        }, // :137 — TODO tile 0
+    );
+    ctx.set_attr(
+        sw_kernel_op,
+        "operand_segment_sizes",
+        Attribute::IntArray(vec![
+            operands.len() as i64,
+            0,
+            output_buffers.len() as i64,
+            0,
+        ]),
+    );
+
+    // :147-148 — the SwKernelRun body
+    init_sw_kernel(
+        ctx,
+        sw_kernel_op,
+        &operands,
+        &output_buffers,
+        &kernel_info.args,
+    );
+
+    // :212-218 — isDMAConvertibleSwOp is false on the corpus path, so
+    // finalResults = the SW.Kernel's results (:212-213)
+    // :220-222 — copyLoopAttributes/copyCustomKernelAttributes: no
+    // loop/custom attrs exist on the corpus ops (vacuous, cited)
+    let new_results: Vec<ValueId> = ctx.op(sw_kernel_op).results.clone();
+    let old_results: Vec<ValueId> = ctx.op(op).results.clone();
+    for (i, &old) in old_results.iter().enumerate() {
+        ctx.replace_all_uses_with(old, new_results[i]);
+    }
+    ctx.erase_op(op);
+    Ok(())
+}

@@ -153,6 +153,9 @@ pub enum Attribute {
     Float(f64),
     /// ArrayAttr of FloatAttr (getFPArrayAttr consumers).
     FloatArray(Vec<f64>),
+    /// mlir::ArrayAttr of heterogeneous attributes — the SwKernelRun
+    /// `attrs` form (sw_utils.cpp:284: `mlir::ArrayAttr::get(ctx, args)`).
+    Array(Vec<Attribute>),
     /// Raw const-content bytes (Const::ContentAttr's data window) — the
     /// payload the const-folding paths (isSplat, clamp checks) read.
     Bytes(Vec<u8>),

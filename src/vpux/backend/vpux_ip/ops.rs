@@ -33,6 +33,17 @@ pub const ASYNC_LAYER_OPS: &[&str] = &[
     "FetchDMA",        // ops.td:2702
     "EnqueueDMA",      // ops.td:2753
     "SkipDMA",         // ops.td:2804
+    // WAVE-8: the AsyncLayerOpModelForDMA REDIRECT
+    // (dialect/VPUIP/IR/ops.cpp:746-757 redirectOpInterfacesForVPUIP —
+    // attachInterface on VPUIP::CopyOp:749, TimestampOp:750,
+    // ExpandOp:756; GatherDMA/DepthToSpaceDMA/PermuteDMA/ExpandDMA are
+    // already TaskOp-class members above). The wave-6 surface missed
+    // these: without Copy, the net-result copies (AddBuffersForNetResults)
+    // stay unwrapped and ConvertAsyncOpsToTasks' RemoveWait fails on
+    // their awaits.
+    "Copy",      // ops.cpp:749
+    "Timestamp", // ops.cpp:750
+    "Expand",    // ops.cpp:756
 ];
 
 /// ops_interfaces.cpp:363-366 `VPUIP::isPureViewOp` —

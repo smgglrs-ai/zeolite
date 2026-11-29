@@ -7,6 +7,16 @@
 # reference's own legality rules (the derivations in
 # convert_ie_to_vpu_nce.rs + docs/vpux-wave7-nce-report.md); the
 # stage line pins that no-op (a fire here re-pins this oracle).
+#
+# 26-31 (wave 8 stage 3, the bufferization boundary): the DefaultHW
+# prefix runs with the untranslated tail SKIPPED (each skipped member
+# recorded in the wave-8 gate), then OneShotBufferizeVPU2VPUIP +
+# AddBuffersForNetResults + canon + the async family +
+# ConvertAsyncOpsToTasks. The NCE-free entries (zattn-*) cross into
+# the VPURT.Task graph; zdec2/mnist-12 BLOCK at the first
+# bufferizable-but-untranslated VPU op (the BLOCKED line names it —
+# the honest no-stand-in record; a BLOCKED line moving is the
+# translation queue advancing).
 == zdec2
 00-imported: IE.Add=4 IE.Gather=1 IE.MatMul=17 IE.Multiply=4 IE.Reshape=8 IE.RoPE=4 IE.Sigmoid=2 IE.SoftMax=2 IE.Split=2 IE.Transpose=8 const.Declare=33 
 01-variadic-split: IE.Add=4 IE.Gather=1 IE.MatMul=17 IE.Multiply=4 IE.Reshape=8 IE.RoPE=4 IE.Sigmoid=2 IE.SoftMax=2 IE.Split=2 IE.Transpose=8 const.Declare=32 
@@ -34,6 +44,8 @@
 23-convert-to-mem-permute: IE.Add=4 IE.AffineReshape=33 IE.Gather=1 IE.MatMul=17 IE.MemPermute=15 IE.Multiply=2 IE.PermuteCast=6 IE.RoPE=4 IE.SoftMax=2 IE.Split=2 IE.Swish=2 const.Declare=15 
 24-convert-ie-to-vpu-nce: IE.Add=4 IE.AffineReshape=33 IE.Gather=1 IE.MatMul=17 IE.MemPermute=15 IE.Multiply=2 IE.PermuteCast=6 IE.RoPE=4 IE.SoftMax=2 IE.Split=2 IE.Swish=2 const.Declare=15 
 25-convert-layers-to-vpu: VPU.Add=4 VPU.AffineReshape=33 VPU.Gather=1 VPU.MatMul=17 VPU.MemPermute=15 VPU.Multiply=2 VPU.PermuteCast=6 VPU.RoPE=4 VPU.SoftMax=2 VPU.Split=2 VPU.Swish=2 const.Declare=15 
+26-vpu-default-hw-prefix-skip: VPU.Add=4 VPU.AffineReshape=33 VPU.Gather=1 VPU.MatMul=17 VPU.MemPermute=15 VPU.Multiply=2 VPU.PermuteCast=6 VPU.RoPE=4 VPU.SoftMax=2 VPU.Split=2 VPU.Swish=2 const.Declare=15 
+27-one-shot-bufferize-vpu2vpuip: BLOCKED OneShotBufferizeVPU2VPUIP — VPU.PermuteCast at 'Some("Transpose_23.const_to_attr")' is bufferizable in the reference (bufferize_vpu_ops_interface.cpp:905-931 / bufferize_sw_ops_interface.cpp:341-547 / bufferize_vpu_nce_ops_interface.cpp) but its pattern is not translated
 == zattn-m4
 00-imported: IE.MatMul=1 const.Declare=1 
 01-variadic-split: IE.MatMul=1 const.Declare=1 
@@ -61,6 +73,12 @@
 23-convert-to-mem-permute: IE.AffineReshape=2 IE.MatMul=1 const.Declare=1 
 24-convert-ie-to-vpu-nce: IE.AffineReshape=2 IE.MatMul=1 const.Declare=1 
 25-convert-layers-to-vpu: VPU.AffineReshape=2 VPU.MatMul=1 const.Declare=1 
+26-vpu-default-hw-prefix-skip: VPU.AffineReshape=2 VPU.MatMul=1 const.Declare=1 
+27-one-shot-bufferize-vpu2vpuip: VPUIP.GenericReshape=2 VPUIP.SW.Kernel=1 VPUIP.SwKernelRun=1 VPURT.SWRunTime=1 builtin.module=1 const.Declare=1 memref.alloc=1 
+28-add-buffers-for-net-results: VPUIP.Copy=1 VPUIP.GenericReshape=2 VPUIP.SW.Kernel=1 VPUIP.SwKernelRun=1 VPURT.SWRunTime=1 builtin.module=1 const.Declare=1 memref.alloc=1 
+29-canonicalizer: VPUIP.Copy=1 VPUIP.GenericReshape=2 VPUIP.SW.Kernel=1 VPUIP.SwKernelRun=1 VPURT.SWRunTime=1 builtin.module=1 const.Declare=1 memref.alloc=1 
+30-async-scheduling: VPUIP.Copy=1 VPUIP.GenericReshape=2 VPUIP.SW.Kernel=1 VPUIP.SwKernelRun=1 VPURT.SWRunTime=1 async.await=1 async.execute=2 async.yield=2 builtin.module=1 const.Declare=1 memref.alloc=1 
+31-convert-async-ops-to-tasks: VPUIP.Copy=1 VPUIP.GenericReshape=2 VPUIP.SW.Kernel=1 VPUIP.SwKernelRun=1 VPURT.DeclareVirtualBarrier=2 VPURT.SWRunTime=1 VPURT.Task=2 builtin.module=1 const.Declare=1 memref.alloc=1 
 == zattn-rope
 00-imported: IE.RoPE=1 
 01-variadic-split: IE.RoPE=1 
@@ -88,6 +106,12 @@
 23-convert-to-mem-permute: IE.RoPE=1 
 24-convert-ie-to-vpu-nce: IE.RoPE=1 
 25-convert-layers-to-vpu: VPU.RoPE=1 
+26-vpu-default-hw-prefix-skip: VPU.RoPE=1 
+27-one-shot-bufferize-vpu2vpuip: VPUIP.SW.Kernel=1 VPUIP.SwKernelRun=1 VPURT.SWRunTime=1 builtin.module=1 memref.alloc=1 
+28-add-buffers-for-net-results: VPUIP.Copy=1 VPUIP.SW.Kernel=1 VPUIP.SwKernelRun=1 VPURT.SWRunTime=1 builtin.module=1 memref.alloc=1 
+29-canonicalizer: VPUIP.Copy=1 VPUIP.SW.Kernel=1 VPUIP.SwKernelRun=1 VPURT.SWRunTime=1 builtin.module=1 memref.alloc=1 
+30-async-scheduling: VPUIP.Copy=1 VPUIP.SW.Kernel=1 VPUIP.SwKernelRun=1 VPURT.SWRunTime=1 async.await=1 async.execute=2 async.yield=2 builtin.module=1 memref.alloc=1 
+31-convert-async-ops-to-tasks: VPUIP.Copy=1 VPUIP.SW.Kernel=1 VPUIP.SwKernelRun=1 VPURT.DeclareVirtualBarrier=2 VPURT.SWRunTime=1 VPURT.Task=2 builtin.module=1 memref.alloc=1 
 == zattn-gqa-rot
 00-imported: IE.GroupQueryAttention=1 
 01-variadic-split: IE.GroupQueryAttention=1 
@@ -115,6 +139,12 @@
 23-convert-to-mem-permute: IE.Add=1 IE.AffineReshape=5 IE.AttentionDMA=1 IE.Gather=2 IE.RoPE=2 const.Declare=2 
 24-convert-ie-to-vpu-nce: IE.Add=1 IE.AffineReshape=5 IE.AttentionDMA=1 IE.Gather=2 IE.RoPE=2 const.Declare=2 
 25-convert-layers-to-vpu: VPU.Add=1 VPU.AffineReshape=5 VPU.AttentionDMA=1 VPU.Gather=2 VPU.RoPE=2 const.Declare=2 
+26-vpu-default-hw-prefix-skip: VPU.Add=1 VPU.AffineReshape=5 VPU.AttentionDMA=1 VPU.Gather=2 VPU.RoPE=2 const.Declare=2 
+27-one-shot-bufferize-vpu2vpuip: VPUIP.GenericReshape=5 VPUIP.SW.Kernel=6 VPUIP.SwKernelRun=6 VPURT.SWRunTime=1 builtin.module=1 const.Declare=2 memref.alloc=8 
+28-add-buffers-for-net-results: VPUIP.Copy=1 VPUIP.GenericReshape=5 VPUIP.SW.Kernel=6 VPUIP.SwKernelRun=6 VPURT.SWRunTime=1 builtin.module=1 const.Declare=2 memref.alloc=8 
+29-canonicalizer: VPUIP.Copy=1 VPUIP.GenericReshape=5 VPUIP.SW.Kernel=6 VPUIP.SwKernelRun=6 VPURT.SWRunTime=1 builtin.module=1 const.Declare=2 memref.alloc=8 
+30-async-scheduling: VPUIP.Copy=1 VPUIP.GenericReshape=9 VPUIP.SW.Kernel=6 VPUIP.SwKernelRun=6 VPURT.SWRunTime=1 async.await=1 async.execute=7 async.yield=7 builtin.module=1 const.Declare=2 memref.alloc=8 
+31-convert-async-ops-to-tasks: VPUIP.Copy=1 VPUIP.GenericReshape=9 VPUIP.SW.Kernel=6 VPUIP.SwKernelRun=6 VPURT.DeclareVirtualBarrier=7 VPURT.SWRunTime=1 VPURT.Task=7 builtin.module=1 const.Declare=2 memref.alloc=8 
 == mnist-12
 00-imported: IE.Add=3 IE.Convolution=2 IE.MatMul=1 IE.MaxPool8=2 IE.ReLU=2 IE.Reshape=2 const.Declare=8 
 01-variadic-split: IE.Add=3 IE.Convolution=2 IE.MatMul=1 IE.MaxPool8=2 IE.ReLU=2 IE.Reshape=2 const.Declare=8 
@@ -142,3 +172,5 @@
 23-convert-to-mem-permute: IE.Add=3 IE.AffineReshape=2 IE.Convolution=2 IE.LayoutCast=3 IE.MatMul=1 IE.MaxPool8=2 IE.MemPermute=2 IE.ReLU=2 const.Declare=6 
 24-convert-ie-to-vpu-nce: IE.Add=3 IE.AffineReshape=2 IE.Convolution=2 IE.LayoutCast=3 IE.MatMul=1 IE.MaxPool8=2 IE.MemPermute=2 IE.ReLU=2 const.Declare=6 
 25-convert-layers-to-vpu: VPU.Add=3 VPU.AffineReshape=2 VPU.Convolution=2 VPU.LayoutCast=3 VPU.MatMul=1 VPU.MaxPool8=2 VPU.MemPermute=2 VPU.ReLU=2 const.Declare=6 
+26-vpu-default-hw-prefix-skip: VPU.Add=3 VPU.AffineReshape=2 VPU.Convolution=2 VPU.LayoutCast=3 VPU.MatMul=1 VPU.MaxPool8=2 VPU.MemPermute=2 VPU.ReLU=2 const.Declare=6 
+27-one-shot-bufferize-vpu2vpuip: BLOCKED OneShotBufferizeVPU2VPUIP — VPU.MemPermute at 'Some("Convolution28.reorder_in_0")' is bufferizable in the reference (bufferize_vpu_ops_interface.cpp:905-931 / bufferize_sw_ops_interface.cpp:341-547 / bufferize_vpu_nce_ops_interface.cpp) but its pattern is not translated

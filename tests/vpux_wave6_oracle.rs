@@ -34,7 +34,7 @@ use zeolite::vpux::passes::ie::{
     SwishFusionPass,
 };
 use zeolite::vpux::passes::transpose_to_permute_cast::TransposeToPermuteCastPass;
-use zeolite::vpux::passes::{Pass, PassContext};
+use zeolite::vpux::passes::{Pass, PassContext, PassError};
 
 fn corpus_dir() -> PathBuf {
     PathBuf::from(format!(
@@ -150,6 +150,16 @@ fn build_characterization() -> String {
     out.push_str("# reference's own legality rules (the derivations in\n");
     out.push_str("# convert_ie_to_vpu_nce.rs + docs/vpux-wave7-nce-report.md); the\n");
     out.push_str("# stage line pins that no-op (a fire here re-pins this oracle).\n");
+    out.push_str("#\n");
+    out.push_str("# 26-31 (wave 8 stage 3, the bufferization boundary): the DefaultHW\n");
+    out.push_str("# prefix runs with the untranslated tail SKIPPED (each skipped member\n");
+    out.push_str("# recorded in the wave-8 gate), then OneShotBufferizeVPU2VPUIP +\n");
+    out.push_str("# AddBuffersForNetResults + canon + the async family +\n");
+    out.push_str("# ConvertAsyncOpsToTasks. The NCE-free entries (zattn-*) cross into\n");
+    out.push_str("# the VPURT.Task graph; zdec2/mnist-12 BLOCK at the first\n");
+    out.push_str("# bufferizable-but-untranslated VPU op (the BLOCKED line names it —\n");
+    out.push_str("# the honest no-stand-in record; a BLOCKED line moving is the\n");
+    out.push_str("# translation queue advancing).\n");
     for name in [
         "zdec2",
         "zattn-m4",
@@ -175,8 +185,105 @@ fn build_characterization() -> String {
             }
             out.push_str(&format!("{sname}: {line}\n"));
         }
+        // the wave-8 tail: the DefaultHW prefix+skip, then the
+        // bufferization + async chain; an entry that hits an
+        // untranslated bufferize pattern records BLOCKED and stops
+        let pc = PassContext::default();
+        // 26 — the DefaultHW prefix with the untranslated tail skipped
+        let mut entries =
+            zeolite::vpux::backend::vpu_pipeline::build_vpu_default_hw_pipeline_40xx();
+        for e in entries.iter_mut() {
+            let _ = e.run(&mut ctx, &pc);
+        }
+        let mut line = String::new();
+        for (n, c) in inventory(&ctx) {
+            line.push_str(&format!("{n}={c} "));
+        }
+        out.push_str(&format!("26-vpu-default-hw-prefix-skip: {line}\n"));
+        let mut tail: Vec<(&'static str, Box<dyn Pass>)> = vec![
+            (
+                "27-one-shot-bufferize-vpu2vpuip",
+                Box::new(zeolite::vpux::backend::lower_vpu2_vpuip::OneShotBufferizeVPU2VPUIPPass)
+                    as Box<dyn Pass>,
+            ),
+            (
+                "28-add-buffers-for-net-results",
+                Box::new(
+                    zeolite::vpux::backend::lower_vpu2_vpuip::AddBuffersForNetResultsPass::default(
+                    ),
+                ) as Box<dyn Pass>,
+            ),
+            (
+                "29-canonicalizer",
+                Box::new(CanonicalizerPass) as Box<dyn Pass>,
+            ),
+        ];
+        for (sname, mut s) in tail {
+            if let Err(e) = s.run(&mut ctx, &pc) {
+                out.push_str(&format!(
+                    "{sname}: BLOCKED {} — {}\n",
+                    e.pass,
+                    e.message.lines().next().unwrap_or("")
+                ));
+                break;
+            }
+            let mut line = String::new();
+            for (n, c) in inventory(&ctx) {
+                line.push_str(&format!("{n}={c} "));
+            }
+            out.push_str(&format!("{sname}: {line}\n"));
+        }
+        // the async family + ConvertAsyncOpsToTasks (only reached when
+        // the bufferization tail did not BLOCK)
+        let ok = out
+            .lines()
+            .rev()
+            .find(|l| l.starts_with("27-"))
+            .map(|l| !l.contains("BLOCKED"))
+            .unwrap_or(false);
+        if ok {
+            let async_stages: Vec<(&'static str, Box<dyn Pass>)> = vec![
+                (
+                    "30-async-scheduling",
+                    Box::new(AsyncSchedulingProxy) as Box<dyn Pass>,
+                ),
+                (
+                    "31-convert-async-ops-to-tasks",
+                    Box::new(
+                        zeolite::vpux::backend::vpux_ip::convert_async_ops_to_tasks::ConvertAsyncOpsToTasksPass,
+                    ) as Box<dyn Pass>,
+                ),
+            ];
+            for (sname, mut s) in async_stages {
+                s.run(&mut ctx, &pc)
+                    .unwrap_or_else(|e| panic!("{name}/{sname}: {e}"));
+                let mut line = String::new();
+                for (n, c) in inventory(&ctx) {
+                    line.push_str(&format!("{n}={c} "));
+                }
+                out.push_str(&format!("{sname}: {line}\n"));
+            }
+        }
     }
     out
+}
+
+/// run_async_scheduling_pipeline as a Pass (the four members in their
+/// pinned order — pipelines.cpp:23-28).
+struct AsyncSchedulingProxy;
+
+impl Pass for AsyncSchedulingProxy {
+    fn name(&self) -> &'static str {
+        "async-scheduling-pipeline"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/VPUIP/transforms/pipelines.cpp:23-28"
+    }
+    fn run(&mut self, module: &mut IrContext, ctx: &PassContext) -> Result<(), PassError> {
+        zeolite::vpux::backend::vpux_ip::async_scheduling::run_async_scheduling_pipeline(
+            module, ctx,
+        )
+    }
 }
 
 #[test]

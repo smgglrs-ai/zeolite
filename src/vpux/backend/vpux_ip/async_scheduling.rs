@@ -177,19 +177,12 @@ fn wrap_one_into_async_region(ctx: &mut IrContext, op: OpId) {
     let body = ctx.create_block(region);
     ctx.regions[region.0 as usize].blocks.push(body);
 
-    // builder.clone(*op) into the body — same name/operands/attrs/loc
-    let clone = {
-        let od = ctx.op(op);
-        let name = od.name.clone();
-        let operands = od.operands.clone();
-        let attrs = od.attrs.clone();
-        let loc = od.loc.clone();
-        let id = ctx.create_op(name, operands, result_types);
-        ctx.op_mut(id).attrs = attrs;
-        ctx.op_mut(id).loc = loc;
-        ctx.append_to_block(id, body);
-        id
-    };
+    // builder.clone(*op) into the body — same name/operands/attrs/loc.
+    // WAVE-8 FIDELITY FIX: mlir's OpBuilder::clone carries REGIONS
+    // (with an IRMapping over results and block args); the wave-6 form
+    // dropped them — immaterial for the regionless fixture ops, LIVE
+    // the moment SW.Kernel (body: SwKernelRun) gets wrapped.
+    let clone = clone_op_into_block(ctx, op, body);
     // mlir::async::YieldOp::create — yields the clone's results
     let yield_op = ctx.create_op(OpName::new("async", "yield"), vec![], vec![]);
     {
@@ -236,6 +229,74 @@ fn wrap_one_into_async_region(ctx: &mut IrContext, op: OpId) {
     }
     ctx.erase_op(op);
     let _ = anchor_block;
+}
+
+/// mlir OpBuilder::clone — deep clone with an IRMapping over results
+/// and region block args. The TOP-level clone keeps outer operands
+/// (this substrate's async-capture convention, recorded in the module
+/// doc); nested ops remap through `vmap`.
+fn clone_op_into_block(ctx: &mut IrContext, op: OpId, target: BlockId) -> OpId {
+    let mut vmap = std::collections::HashMap::new();
+    clone_op_deep(ctx, op, target, &mut vmap)
+}
+
+fn clone_op_deep(
+    ctx: &mut IrContext,
+    op: OpId,
+    target: BlockId,
+    vmap: &mut std::collections::HashMap<ValueId, ValueId>,
+) -> OpId {
+    let (name, attrs, loc, result_tys, old_regions) = {
+        let od = ctx.op(op);
+        (
+            od.name.clone(),
+            od.attrs.clone(),
+            od.loc.clone(),
+            od.results
+                .iter()
+                .map(|&v| ctx.value(v).ty.clone())
+                .collect::<Vec<_>>(),
+            od.regions.clone(),
+        )
+    };
+    // remap the operands through the mapping (nested clones reference
+    // cloned block args / cloned results)
+    let operands: Vec<ValueId> = ctx
+        .op(op)
+        .operands
+        .iter()
+        .map(|&v| *vmap.get(&v).unwrap_or(&v))
+        .collect();
+    let id = ctx.create_op(name, operands, result_tys);
+    ctx.op_mut(id).attrs = attrs;
+    ctx.op_mut(id).loc = loc;
+    ctx.append_to_block(id, target);
+    // IRMapping: old results -> cloned results
+    for (&old, &new) in ctx.op(op).results.iter().zip(ctx.op(id).results.iter()) {
+        vmap.insert(old, new);
+    }
+    // regions: clone blocks (args first — they extend the mapping),
+    // then the ops in order
+    for &r in &old_regions {
+        let nr = ctx.create_region(Some(id));
+        ctx.op_mut(id).regions.push(nr);
+        let old_blocks = ctx.region(r).blocks.clone();
+        for &b in &old_blocks {
+            let nb = ctx.create_block(nr);
+            ctx.regions[nr.0 as usize].blocks.push(nb);
+            let old_args = ctx.block(b).args.clone();
+            for &a in &old_args {
+                let ty = ctx.value(a).ty.clone();
+                let na = ctx.add_block_arg(nb, ty);
+                vmap.insert(a, na);
+            }
+            let old_ops = ctx.block(b).ops.clone();
+            for &o in &old_ops {
+                clone_op_deep(ctx, o, nb, vmap);
+            }
+        }
+    }
+    id
 }
 
 /// VPUIP::MoveViewOpsIntoAsyncRegionsPass
@@ -329,6 +390,41 @@ fn move_view_ops_into_async_regions(ctx: &mut IrContext, func_block: BlockId) {
             for (i, &old) in ctx.op(orig).results.clone().iter().enumerate() {
                 ctx.replace_uses_within_block(old, ctx.op(new_op).results[i], body_block);
             }
+        }
+    }
+
+    // WAVE-8 FIDELITY FIX: the reference drives AsyncRegionRewriter with
+    // applyPatternsGreedily + getDefaultGreedyRewriteConfig
+    // (move_view_ops_into_async_regions.cpp:108-111), whose
+    // GreedySimplifyRegionLevel::Normal (rewriter.cpp:428-434) runs the
+    // driver's dead-code elimination — an outer view op whose uses were
+    // all redirected into the region is ERASED. Without this, the dead
+    // outer view stays as the sole user of its async.await and
+    // ConvertAsyncOpsToTasks' RemoveWait fails on it (the reference
+    // would too). Mirrored as a fixpoint DCE over the side-effect-free
+    // pure-view ops in the func block.
+    loop {
+        let mut erased = false;
+        let candidates: Vec<OpId> = ctx
+            .block(func_block)
+            .ops
+            .iter()
+            .copied()
+            .filter(|&o| {
+                is_pure_view_op(ctx, o)
+                    && ctx
+                        .op(o)
+                        .results
+                        .iter()
+                        .all(|&r| ctx.value(r).uses.is_empty())
+            })
+            .collect();
+        for o in candidates {
+            ctx.erase_op(o);
+            erased = true;
+        }
+        if !erased {
+            break;
         }
     }
 }
@@ -635,9 +731,12 @@ mod tests {
         let dma = inner_ops[1];
         let clone_result = ctx.op(inner_ops[0]).results[0];
         assert_eq!(ctx.op(dma).operands, vec![clone_result]);
-        // the ORIGINAL SubView still exists outside (its other uses, if
-        // any, are untouched — replaceOpUsesWithinBlock)
-        assert!(ctx.op(sub_view).block.is_some());
+        // WAVE-8 RE-PIN: the original SubView had NO other uses, so the
+        // greedy driver's region DCE (applyPatternsGreedily +
+        // GreedySimplifyRegionLevel::Normal → simplifyRegions →
+        // runRegionDCE, RegionUtils.cpp:1080-1094) ERASED it. With
+        // other uses outside the block it survives (replaceOpUsesWithinBlock)
+        assert!(ctx.op(sub_view).block.is_none());
     }
 
     #[test]
@@ -715,19 +814,17 @@ mod tests {
             let _ = dma;
         }
         run_async_scheduling_pipeline(&mut ctx, &PassContext::default()).unwrap();
-        // post-pipeline shape: [const.Declare, SubView (original — the
-        // pass only redirects IN-BODY uses; the outer op survives),
-        // async.execute, async.await]
+        // post-pipeline shape: [const.Declare, async.execute] — the
+        // outer SubView's only use was the (cloned) NNDMA, so the
+        // driver's region DCE erased it (wave-8 re-pin; the await was
+        // erased by MoveWaitResultToAsyncBlockArgs — use_empty, the C++
+        // path at move_wait_result...cpp:97-99)
         let ops = ctx.block(body).ops.clone();
         assert_eq!(ctx.op(ops[0]).name.op, "Declare");
-        assert_eq!(ctx.op(ops[1]).name.op, "SubView");
-        assert_eq!(ctx.op(ops[2]).name.op, "execute");
-        // the await was ERASED by MoveWaitResultToAsyncBlockArgs — its
-        // result has no users in this fixture, matching the C++
-        // `use_empty -> erase` path (move_wait_result...cpp:97-99)
-        assert_eq!(ops.len(), 3);
+        assert_eq!(ctx.op(ops[1]).name.op, "execute");
+        assert_eq!(ops.len(), 2);
         // the exec body: [SubView clone, NNDMA clone, yield]
-        let inner = ctx.exec_body_block(ops[2]);
+        let inner = ctx.exec_body_block(ops[1]);
         let inner_ops = ctx.block(inner).ops.clone();
         assert_eq!(inner_ops.len(), 3);
         assert_eq!(ctx.op(inner_ops[0]).name.op, "SubView");

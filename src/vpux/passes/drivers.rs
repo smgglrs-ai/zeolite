@@ -96,6 +96,16 @@ pub fn run_local_dce(ctx: &mut IrContext, block: crate::vpux::ir::BlockId) {
         if od.name == OpName::new("func", "return") {
             return false;
         }
+        // WAVE-8 FIDELITY FIX: mlir treats an op WITHOUT a modeled
+        // memory-effect interface as having side effects
+        // (wouldBeTriviallyDead's effect check); only the layer-op
+        // surface (IE/VPU/const — the dialects whose effects this
+        // substrate models) is DCE-able. VPUIP/VPURT/memref/async ops
+        // (e.g. the resultless VPUIP.SwKernelRun) are KEPT, as in the
+        // reference.
+        if !matches!(od.name.dialect.as_str(), "IE" | "VPU" | "const") {
+            return false;
+        }
         od.results.iter().all(|&r| ctx.value(r).uses.is_empty())
     }
     let mut worklist: Vec<OpId> = ctx

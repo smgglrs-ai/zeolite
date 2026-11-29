@@ -1778,3 +1778,55 @@ stage + 4 lib tests (the firing forms + the two SW-fallback
 derivations + the KG byte form); 766 tests green; fmt clean;
 `zeolite blob` sha256 795525b2…c96 unchanged; all five goldens
 verified against manifest.json. See docs/vpux-wave7-nce-report.md.
+
+
+## Stage 24-bufz — OneShotBufferizeVPU2VPUIP, LEDGER STAGE 3 (wave 8, branch stage24-bufz)
+
+**LANDED (2026-11-29).** Divergence-ledger stage 3 — the
+bufferization boundary — TRANSLATED 1:1 (corpus-scoped):
+- **The driver** (`backend/lower_vpu2_vpuip/one_shot_bufferize.rs`):
+  the mlir one-shot semantics MIRRORED onto the arena (the substrate
+  decision): the vpux options resolution (rewriter.cpp:513-582 —
+  boundaries=true, allowUnknownOps, no analysis), the post-order walk
+  (program order on the straight-line corpus funcs), getBuffer, and
+  replaceOpWithBufferizedValues. THE TYPE JUDGMENT: vpux::getBufferType
+  preserves shape/order/elem/memSpace — the substrate NdType already
+  IS the unified tensor/buffer form, so bufferization is purely an
+  op-level rewrite.
+- **The op conversions** (`sw_kernel.rs`): const.Declare, the Reshape
+  template → VPUIP.GenericReshape, and the SW-layer path
+  (bufferizeSWLayerOp) for VPU.MatMul/RoPE/Add/Gather/AttentionDMA —
+  the full VPUIP.SW.Kernel + @VPU.SW module + VPURT.SWRunTime +
+  SwKernelRun construction with the corpus kernel-info table (the
+  matmul transpose checks, the RoPE mode table, the gather
+  reverse-mem-dim axis, the AttentionDMA io-mask + packed
+  threshold/runInfo words). Every other bufferizable op is LOUD.
+- **createAddBuffersForNetResults**: the appended entry args + the
+  return-copy insertion (updateFuncOp/updateReturnOps; the golden
+  config useMemrefForHostFunctionBufferization=false).
+- **THE GATE**: zattn-m4/rope/gqa-rot cross
+  IE→VPU→[DefaultHW prefix, skip-RECORDED: m4 skips exactly 3
+  members — the tiling trio]→[bufferization]→[async +
+  ConvertAsyncOpsToTasks] into a VPURT.Task graph; the inventories +
+  buffer structure oracle-pinned (m4: 2 tasks; rope: 2; gqa-rot: 7);
+  zdec2/mnist-12 BLOCK at their first untranslated bufferize pattern
+  (the oracle BLOCKED lines name them — the queue).
+- **Three fidelity fixes found by the chain** (gate-pinned): the
+  async-wrap region clone (mlir OpBuilder::clone), the
+  redirectOpInterfacesForVPUIP async-layer members (Copy/Timestamp/
+  Expand, ops.cpp:746-757), and the greedy-driver region DCE
+  (GreedySimplifyRegionLevel::Normal → runRegionDCE) + the
+  isOpTriviallyDead conservative rule (one line in passes/drivers.rs —
+  shared substrate infra, flagged for the merge).
+- **THE HONEST SECTION DIFF**: the golden m4 blob carries 1 DPU + 2
+  DMA tasks (no shave tasks) vs our SW.Kernel + Copy tasks — the
+  delta owners recorded (the stage-2a IE-tail residual is now THE
+  binding constraint for m4's bytes; the io DMAs belong to the VPUIP
+  DefaultHW tail + the ELF lowering).
+
+**Gates**: tests/vpux_wave8_bufz_check.rs (4 tests: the chain + the
+inventory + the buffer structure + the golden-blob section comparison
++ the updated ledger) + the oracle re-pinned with stages 26-31 + 739
+lib tests green; fmt clean; `zeolite blob` sha256 795525b2…c96
+unchanged; all five goldens verified against manifest.json. See
+docs/vpux-wave8-bufz-report.md.
