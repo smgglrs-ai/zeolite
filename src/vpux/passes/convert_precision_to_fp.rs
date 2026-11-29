@@ -228,7 +228,7 @@ fn run_convert_precision(
 
 /// vpux::type::float16 conversion (round-to-nearest-even) — needed only
 /// for the splat-overflow probe of clampF16.
-fn f32_to_f16_bits(v: f32) -> u16 {
+pub fn f32_to_f16_bits(v: f32) -> u16 {
     let bits = v.to_bits();
     let sign = ((bits >> 16) & 0x8000) as u16;
     let mut exp = ((bits >> 23) & 0xff) as i32;

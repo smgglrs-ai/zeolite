@@ -277,6 +277,91 @@ fn convert_with_2_inputs(
     Ok(true)
 }
 
+/// AttentionOpConverter<IE::AttentionDMAOp> (convert_shape_to_4d.cpp:1447-1562):
+/// reshapeTo4D every present operand (fillWithOnes, createOrFold —
+/// const inputs fold), clone with the 4D result types, reshapeBack each
+/// result (identity folds away). The pattern uses the ORIGINAL operands
+/// (no adaptor remapping — the C++ reads origOp.getInputQ() etc.
+/// directly).
+pub struct AttentionDmaConverter;
+
+impl ConversionPattern for AttentionDmaConverter {
+    fn name(&self) -> &'static str {
+        "AttentionOpConverter<IE::AttentionDMAOp>"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/IE/transforms/passes/convert_shape_to_4d.cpp:1447-1562"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(OpName::new("IE", "AttentionDMA"))
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut ConversionDriver) -> Result<bool, String> {
+        // getMaxInRank > 4 throws (:1474-1477)
+        if rw
+            .ctx
+            .op(op)
+            .operands
+            .iter()
+            .any(|&v| rw.ctx.value(v).ty.shape.raw().len() > TARGET_TENSOR_DIM)
+        {
+            return Err("Unimplemented >4D->4D convert (AttentionDMA)".to_string());
+        }
+        // reshapeTo4D (:1480-1506) — fillWithOnes, createOrFold
+        let operands: Vec<ValueId> = rw.ctx.op(op).operands.clone();
+        let mut new_operands = Vec::with_capacity(operands.len());
+        for (i, &v) in operands.iter().enumerate() {
+            let ty = rw.ctx.value(v).ty.clone();
+            if ty.shape.raw().len() == TARGET_TENSOR_DIM {
+                new_operands.push(v);
+                continue;
+            }
+            let mut shape = ty.shape.raw().to_vec();
+            let pad = TARGET_TENSOR_DIM - shape.len();
+            let mut padded = vec![1i64; pad];
+            padded.append(&mut shape);
+            new_operands.push(create_reshape_rw(
+                rw,
+                op,
+                &format!("reshape_in{i}"),
+                v,
+                padded,
+            ));
+        }
+        // the clone's result types: fillWithOnes of the originals
+        let orig_results: Vec<ValueId> = rw.ctx.op(op).results.clone();
+        let mut out_tys = Vec::with_capacity(orig_results.len());
+        for &r in &orig_results {
+            let ty = rw.ctx.value(r).ty.clone();
+            let mut shape = ty.shape.raw().to_vec();
+            let pad = TARGET_TENSOR_DIM - shape.len();
+            let mut padded = vec![1i64; pad];
+            padded.append(&mut shape);
+            out_tys.push(NdType::new(
+                Shape(padded),
+                DimsOrder::from_num_dims(TARGET_TENSOR_DIM),
+                ty.elem_type,
+                ty.mem_kind,
+            ));
+        }
+        let new_op = rw.clone_op(op, new_operands, out_tys);
+        let new_results: Vec<ValueId> = rw.ctx.op(new_op).results.clone();
+        // reshapeBack (:1509-1523) — createOrFold, identity folds
+        let mut replacements = Vec::with_capacity(new_results.len());
+        for (i, &r) in new_results.iter().enumerate() {
+            let orig_shape: Vec<i64> = rw.ctx.value(orig_results[i]).ty.shape.raw().to_vec();
+            replacements.push(create_reshape_rw(
+                rw,
+                op,
+                &format!("reshape_out_{i}"),
+                r,
+                orig_shape,
+            ));
+        }
+        rw.replace_op(op, &replacements);
+        Ok(true)
+    }
+}
+
 /// createReshape (convert_shape_to_4d.cpp:481-490) — createOrFold with
 /// takeOpLoc.
 fn create_reshape_rw(
@@ -731,6 +816,7 @@ impl Pass for ConvertShapeTo4DPass {
                 nce_shape_move: *op == "Multiply",
             }));
         }
+        patterns.push(Box::new(AttentionDmaConverter));
 
         let mut driver = ConversionDriver::new(module, vec![converter]);
         driver

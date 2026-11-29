@@ -508,6 +508,7 @@ impl<'c> OpBuilder<'c> {
 
 /// An insertion point (mlir OpBuilder::InsertPoint) — where
 /// rewriter-created ops land relative to existing IR.
+#[derive(Clone, Copy)]
 pub enum InsertPos {
     Before(OpId),
     After(OpId),

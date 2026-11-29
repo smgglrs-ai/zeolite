@@ -24,6 +24,7 @@ use std::path::PathBuf;
 use zeolite::vpux::frontend::ie::{import_network, ImportNetworkConfig};
 use zeolite::vpux::frontend::ov_ir::read_model;
 use zeolite::vpux::ir::{IrContext, OpId};
+use zeolite::vpux::passes::convert_gqa_to_attention_dma::ConvertGQAToAttentionDMAPass;
 use zeolite::vpux::passes::convert_precision_to_fp::ConvertPrecisionToFPPass;
 use zeolite::vpux::passes::convert_shape_to_4d::ConvertShapeTo4DPass;
 use zeolite::vpux::passes::ie::{
@@ -88,6 +89,10 @@ fn translated_stages() -> Vec<Stage> {
         Stage {
             name: "PostImport: convert-variadic-split-to-strided-slice",
             pass: Box::new(ConvertVariadicSplitToStridedSlicePass),
+        },
+        Stage {
+            name: "AttentionProcessing: convert-gqa-to-attention-dma",
+            pass: Box::new(ConvertGQAToAttentionDMAPass),
         },
         Stage {
             name: "AttentionProcessing: reshape-matmul-inputs",
@@ -243,6 +248,22 @@ fn zattn_and_mnist_translated_stage_deltas() {
         ("convert-precision-to-fp", "zattn-rope", ""),
         ("convert-precision-to-fp", "zattn-gqa-rot", ""),
         (
+            // AttentionProcessing: convert-gqa-to-attention-dma
+            // (pipelines.cpp:223) — the WHOLE GQA chain on the 40XX path:
+            // decompose-attention matches only IE::AttentionOp, which
+            // never exists after this conversion. The built chain
+            // (convert_gqa_to_attention_dma.cpp:111-188): position_ids =
+            // Add(reshape(seqlens_k), offsets-const) — the corpus
+            // seqlens_k is already si32 so convertToSI32 is a pass-through
+            // (no Converts) — 2 rotary tables (Gather + Reshape each),
+            // RoPE on Q and K, the scale const, the AttentionDMA (with
+            // the [1,1,4,128] present outputs), and the output
+            // Transpose + Reshape back to the GQA's [1,4,128].
+            "convert-gqa-to-attention-dma",
+            "zattn-gqa-rot",
+            "IE.Add: 0->1, IE.AttentionDMA: 0->1, IE.Gather: 0->2, IE.GroupQueryAttention: 1->0, IE.Reshape: 0->4, IE.RoPE: 0->2, IE.Transpose: 0->1, const.Declare: 0->2",
+        ),
+        (
             // mnist f32→f16: the 6 f32 DATA consts (conv weights x2,
             // biases x2, fc weight, fc bias) each feed exactly one
             // f32-typed op whose target cast materializes through
@@ -272,12 +293,18 @@ fn zattn_and_mnist_translated_stage_deltas() {
             "",
         ),
         (
+            // post-GQA the graph carries the AttentionDMA chain: the DMA's
+            // scale const [1] and the position_ids Add's offsets const
+            // [4] are sub-4D -> the AttentionDMA converter
+            // (AttentionOpConverter, :1447-1562) reshapes the scale via
+            // createOrFold (folds into a [1,1,1,1] const) and the seqLenK
+            // arg via a real Reshape; the i32 Add ([1]x[4]) converts via
+            // convertWith2Inputs (target cast + folded offsets const +
+            // reshape_out). The RoPEs/Gathers/Transposes are all-4D and
+            // legal.
             "convert-shape-to-4d",
             "zattn-gqa-rot",
-            // GroupQueryAttention is not in the dynamic-legality table
-            // (legal IE dialect op) — no-op until the attention chain
-            // (convert-gqa-to-attention-dma + decompose-attention) lands
-            "",
+            "IE.Reshape: 4->7, const.Declare: 2->4",
         ),
         (
             // post-precision the shapes are unchanged (elem-only
@@ -333,7 +360,7 @@ fn pinned_pipeline_reaches_the_recorded_gaps_in_order() {
             translated += 1;
         }
     }
-    assert_eq!(translated, 8, "the translated subset shrank");
+    assert_eq!(translated, 9, "the translated subset shrank");
     // the pinned prefix order (NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198)
     assert_eq!(
         &names[..4],

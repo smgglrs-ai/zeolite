@@ -11,6 +11,7 @@
 use crate::vpux::dialect::ie;
 use crate::vpux::ir::rewriter::{PatternRewriter, PatternSet, RewritePattern};
 use crate::vpux::ir::{Attribute, BlockId, IrContext, OpId, OpName, ValueId};
+use crate::vpux::passes::convert_gqa_to_attention_dma::ConvertGQAToAttentionDMAPass;
 use crate::vpux::passes::convert_precision_to_fp::ConvertPrecisionToFPPass;
 use crate::vpux::passes::convert_shape_to_4d::ConvertShapeTo4DPass;
 use crate::vpux::passes::drivers;
@@ -649,10 +650,7 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
     v.push(gap("IE.reduce-num-tiles-for-small-models", "dialect/IE/transforms/passes/reduce_num_tiles_for_small_models.cpp (needs config::ResourcesOp — wave-5 init)"));
     // :219-224
     v.push(gap("IE.arch37xx.initial-low-precision-transformations", "NPU37XX/dialect/IE/transforms/pipelines.cpp buildInitialLowPrecisionTransformationsPipeline"));
-    v.push(gap(
-        "IE.convert-gqa-to-attention-dma",
-        "dialect/IE/transforms/passes/convert_gqa_to_attention_dma.cpp",
-    ));
+    v.push(pass(ConvertGQAToAttentionDMAPass)); // :223 — FIRES on gqa-rot
     v.push(gap(
         "IE.optimize-quantization-for-attention",
         "dialect/IE/transforms/passes/optimize_quantization_for_attention.cpp",
