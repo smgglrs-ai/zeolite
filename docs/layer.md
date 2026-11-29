@@ -241,3 +241,112 @@ m=1 blob — and at no point between submits does the host touch the KV
 window: every K/V row in it was placed there by an in-graph DMA. The
 remaining gap to a real prefill loop is the same as rung 5's: scale
 (weight streaming, full widths) and the expf pins — not mechanism.
+
+## 8. The full-width layer — stage 15 (the real 1.5B attention dimensions)
+
+**LANDED (2026-11-29).** `zeolite layer-full --steps 8` runs the layer
+at the REAL DeepSeek-R1-Distill-Qwen-1.5B **attention dimensions** —
+hidden 1536 = 12 Q heads × 128 head_dim, 2 KV heads (GQA ratio 6),
+window 8 — with **every projection weight-streamed** through the
+rung-1b machinery, the in-blob KV append, and random fractional f16
+tokens (the expf-pin gates): **8/8 steps, ALL 6 outputs + kv_history
+BIT-EXACT vs the CPU reference, run twice identical, ~4 ms/step NPU
+job time.**
+
+### 8.1 The CMX plan at full width
+
+| region | bytes |
+|---|---|
+| profiling floor (0x18000 + 32 B × 147 workloads) | 104,576 |
+| activations (token/xn1/kv/cos/sin/mask/q_odu/kvout/q_rot/scores×3/pv_head/pv_cat/o_odu/res1/xn2/up 3,520/swish 3,520/down/out_p/res2/gammas) | ~150,000 |
+| KG data slot pair (shared, max chunk = Wup 176×1536×2) | 1,081,344 |
+| KG table slot pair | 4,096 |
+| qk/pv live-weight tabs (12×256 + 12×2048) | 27,648 |
+| SHV task structures (29 invocations) | 4,000 |
+| invariant list (143 × 352) + variant list | ~84,000 |
+| **total** | **~1.456 MB of the 1.475-MiB workspace (98.7%)** |
+
+Stream chunks: Wq/Wo @128 (12 chunks each), Wk/Wv @128 (2 each), Wup
+@176 (40), Wdown @32 (48) — 148 descriptors of weight traffic per
+step, ~66 MB of weights streamed through two 540-KB KG slots. Barrier
+count 171 on the 96-id pool (75 round-2 reuses, `real(v) = 4 + ((v−96)
+mod 92)`, firing-order ids).
+
+### 8.2 The streaming graft
+
+The layer builder's own weight path: each streamed projection is ONE
+DPU work item — an invariant+variant per chunk chained via
+next_sram_job (the oracle's 14-variant chain), the ODU output by te
+slice (Wup's 2 panes), the K-split eltwise for Wdown — with the fills
+in list 0.0 **split around the window refresh** (the two-sided
+deadlock below). The barrier graph: ids in firing order, b_final(2)/
+b_eout(3) dedicated early ids, producer/consumer counts tallied from
+the emitted masks (correct by construction).
+
+### 8.3 Six hardware findings (all deterministic, all bisected)
+
+1. **THE TASK ORDER IS LOAD-BEARING**: emitting the O/up/down
+   projections before the QK^T/PV tasks aborts the job (status 256)
+   even with exact managed counts — the rung-5 order (Q,K,V | QK,mask,
+   PV | O,res1 | up,down | res2) is required.
+2. **THE TWO-SIDED FILL/REFRESH DEADLOCK**: the streamed re-fill
+   descriptors must be SPLIT around the window refresh — the QKV
+   fills (chains rooted at b_rms1) BEFORE it, the Wo/Wup/Wdown fills
+   (chains rooted at b_pv/b_rms2/b_sw ← b_win) AFTER it. The refresh
+   itself waits b_app ← the appends ← b_rk/b_v ← the K/V chains ←
+   their fills; either side alone deadlocks the other.
+3. **THE OUTPUT-DMA REUSE HAZARD**: the link-chained CMX list executes
+   in order; with e_layer (waiting b_eout, the last barrier) first,
+   the other output DMAs' waits stay pending until job end — leaving
+   b_o/b_res1/b_sm/b_p configs live for round-2 reuse posts to
+   corrupt. e_layer goes LAST.
+4. **THE b_in PRODUCERS MUST PRECEDE THE FILLS**: a barrier-waiting
+   fill ahead of the tab/gamma DMAs deadlocks the whole list.
+5. **THE DEAD-BARRIER RULE**: a managed config with prod=0/cons=0
+   (an over-allocated b_c) must not be emitted.
+6. **THE 88-CHUNK BOUNDARY (the FFN limit)**: the layer graph
+   supports at most 88 Wup+Wdown streamed chunks — at 89 the Wo chain
+   deterministically computes its chunks 2+ on unfilled KG slots
+   (watchdog abort ~60 s; partial-output forensics: ds/probs/res1
+   complete, attn_out only 256/1536 valid, layer_out zero). The
+   boundary is insensitive to barrier counts (pad probes to 177
+   pass), descriptor counts (271-desc configs pass and fail), and id
+   alignments (head/mid shifts change nothing); the STANDALONE FFN
+   blob runs 120 chunks (re-verified on this hardware), so it is the
+   interaction with the layer's late-rooted FFN chains (their fills
+   bunch up pending behind b_rms2/b_o while the attention runs).
+
+### 8.4 The FFN boundary — the honest constraint
+
+The real 8960 intermediate needs ≥ 104 chunks at every CMX-legal slot
+size (Wup@160 = 56 + Wdown@48/64 = 48/64; bigger chunks overflow the
+slot pair past the workspace). **The maximum legal in-layer FFN is
+intermediate 7040** — Wup@176×40 + Wdown@32×48 = exactly 88 chunks,
+78.6% of the real width — and it is what `layer-full` runs by default
+(ZEOLITE_LAYER_INTER=8960 restores the real width and hits the
+boundary; the full-width FFN itself is hardware-proven as the
+standalone rung-1b blob, 1536→8960→Swish→8960→1536 bit-exact). The
+attention block — the hard part to scale — is at 100% real dims.
+
+### 8.5 Gates (all on /dev/accel/accel0)
+
+| gate | result |
+|---|---|
+| (a) t=0 single forward | **PASS** — step 0 of the loop, all 6 outputs bit-exact, 11.5 ms first-run |
+| (b) THE GATE `layer-full --steps 8` | **PASS** — 8/8 steps ALL 6 outputs + kv_history BIT-EXACT (run twice identical), ~4 ms/step steady-state |
+| scaled no-regression | layer --steps 8 (plain + --random), layer-prefill --prompt 4 --hist 2, --prompt 4 --steps 4 PASS; all exec*, decode, copy* PASS; 17 compile fixtures + mnist_full (--exec/--npu-head/--image 0-7) PASS; `zeolite blob` sha256 unchanged; 367 tests green; fmt clean |
+
+### 8.6 THE STATEMENT
+
+**The full-width Qwen layer runs on zeolite**: the real 1.5B attention
+geometry (hidden 1536, 12 Q / 2 KV heads at head_dim 128, GQA ratio 6,
+RoPE, masked softmax, both residuals) with all six projections
+weight-streamed through 540-KB double-buffered KG slots and the barrier
+graph on the 96-id pool with multi-round reuse, executing
+autoregressive decode on the NPU bit-exactly against the CPU reference
+at ~4 ms/step — with the FFN at 78.6% of the real width (the
+characterized 88-chunk in-layer streaming boundary) and the full-width
+FFN proven standalone. What remains to the real 1.5B layer is the
+boundary crack (a fill-scheduling change that lets the FFN chains'
+fills drain during the attention), the remaining 27 layers + lm_head,
+and int4-on-the-wire.

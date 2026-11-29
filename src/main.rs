@@ -710,6 +710,77 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        "layer-full" => {
+            // THE FULL-WIDTH LAYER GATE (stage 15): the REAL 1.5B
+            // dimensions — hidden 1536 = 12 Q x 128 hd, 2 KV heads (GQA
+            // ratio 6), intermediate 8960 — every projection weight-
+            // STREAMED through the rung-1b double-buffered KG slots
+            // (the resident weights are 4.7-27.5 MB per GEMM against
+            // the 1.36-MiB workspace), the barrier graph on the 96-id
+            // pool with the THIRD reuse round. Random fractional f16
+            // tokens (the expf-pin gates: every act kernel exact on
+            // arbitrary f16 through the pinned models/tables).
+            //   --steps N       the decode length (default 8 = the window)
+            //   ZEOLITE_LAYER_STEPS    same, via env
+            let mut steps: usize = 8;
+            let mut it = args.iter().skip(2);
+            while let Some(a) = it.next() {
+                if a == "--steps" {
+                    steps = it.next().and_then(|v| v.parse().ok()).expect("--steps N");
+                }
+            }
+            if let Ok(v) = std::env::var("ZEOLITE_LAYER_STEPS") {
+                steps = v.parse().expect("ZEOLITE_LAYER_STEPS");
+            }
+            let mut spec = zeolite::workload_layer::QwenLayerSpec::full_width();
+            // THE IN-LAYER STREAMED-CHUNK BOUNDARY (hardware-found
+            // 2026-11-28, deterministic, extensively bisected): the
+            // layer graph supports at most 88 Wup+Wdown streamed chunks
+            // — at 89 the Wo chain deterministically computes its
+            // chunks 2+ on unfilled KG slots and the job watchdog-
+            // aborts. The boundary is insensitive to barrier counts,
+            // descriptor counts and id alignments (pad probes); the
+            // STANDALONE FFN blob runs 120 chunks (the rung-1b gate),
+            // so it is the interaction with the layer's late-rooted
+            // FFN chains (their fills bunch up pending behind
+            // b_rms2/b_o while the attention runs). The real 8960 FFN
+            // needs >= 104 chunks at every CMX-legal slot size — the
+            // maximum legal in-layer FFN is intermediate 7040
+            // (Wup@176 x 40 + Wdown@32 x 48 = exactly 88 chunks,
+            // 78.6% of the real width; the FULL attention block —
+            // hidden 1536, 12/2 heads, hd 128 — is at 100% real dims).
+            // ZEOLITE_LAYER_INTER=8960 restores the real width (and
+            // hits the boundary — the recorded probe).
+            spec.intermediate = 7040;
+            // bisect hook: ZEOLITE_LAYER_INTER / ZEOLITE_LAYER_QH
+            if let Ok(v) = std::env::var("ZEOLITE_LAYER_INTER") {
+                spec.intermediate = v.parse().expect("ZEOLITE_LAYER_INTER");
+            }
+            if let Ok(v) = std::env::var("ZEOLITE_LAYER_QH") {
+                spec.q_heads = v.parse().expect("ZEOLITE_LAYER_QH");
+            }
+            assert!(
+                steps <= spec.max_seq,
+                "--steps {steps} exceeds the max_seq {} window (the static-shape contract)",
+                spec.max_seq
+            );
+            let ctx = open_vpu_context("layer-full");
+            let ok = run_layer_gate(&ctx, &spec, 0, 0, steps, true);
+            println!(
+                "layer-full (hidden {}, {}/{} Q/KV heads, hd {}, intermediate {}, window {}, {} steps): {}",
+                spec.hidden(),
+                spec.q_heads,
+                spec.kv_heads,
+                spec.head_dim,
+                spec.intermediate,
+                spec.max_seq,
+                steps,
+                ok_str(ok)
+            );
+            if !ok {
+                std::process::exit(1);
+            }
+        }
         "layer-prefill" => {
             // THE PREFILL+DECODE LIFECYCLE GATE: the M>1 chunk-prefill
             // blob (the M-GEMM carries the chunk on Y; the causal
@@ -2702,7 +2773,7 @@ fn run_layer_gate(
         };
         let token_bytes = m_max * h * 2;
         let kv_bytes = spec.kv_elems() * 2;
-        let cos_bytes = m_max * 6 * hd * 2;
+        let cos_bytes = m_max * (spec.kv_heads + spec.q_heads) * hd * 2;
         let sin_bytes = cos_bytes;
         let mask_bytes = spec.q_heads * m_max * 2 * s * 2;
         let new_kv_bytes = 2 * m_max * kv_w * 2;
@@ -2855,6 +2926,7 @@ fn run_layer_gate(
             let mut tries = 0usize;
             loop {
                 let x = layer_token(
+                    h,
                     seed.wrapping_add((t as u32).wrapping_mul(0x9E37_79B9) ^ (tries as u32)),
                     t,
                 );
@@ -2954,6 +3026,7 @@ fn run_layer_gate(
                     let x_rows: Vec<Vec<u16>> = (0..m)
                         .map(|c| {
                             layer_token(
+                                h,
                                 seed.wrapping_add((t0 as u32).wrapping_mul(0x9E37_79B9))
                                     .wrapping_add((c as u32).wrapping_mul(0x85EB_CA6B))
                                     ^ (tries as u32),
@@ -3054,6 +3127,39 @@ fn run_layer_gate(
                 println!(
                     "layer: job FAILED at chunk (m={m}, t0={t0}), status {}",
                     job.get_status()
+                );
+                // the DPU profiling buffer: 32 B per workload — which
+                // workloads ran before the deadlock?
+                let prof: &[u8] = unsafe {
+                    std::slice::from_raw_parts(prof_bo.get_base_pointer() as *const u8, 512)
+                };
+                for w in 0..16 {
+                    let e = &prof[w * 32..w * 32 + 32];
+                    let vals: Vec<u32> = (0..8)
+                        .map(|k| u32::from_le_bytes(e[k * 4..k * 4 + 4].try_into().unwrap()))
+                        .collect();
+                    if vals.iter().any(|&v| v != 0) {
+                        println!("  prof workload {w}: {vals:?}");
+                    }
+                }
+                let nz = |p: *mut c_void, n: usize| -> usize {
+                    let v = unsafe { std::slice::from_raw_parts(p as *const u16, n) };
+                    v.iter().filter(|&&x| x != 0).count()
+                };
+                println!(
+                    "  partial outputs: new_kv {}/{} layer {}/{} attn {}/{} res1 {}/{} ds {}/{} dp {}/{}",
+                    nz(new_kv_ptr, 2 * m * kv_w),
+                    2 * m * kv_w,
+                    nz(layer_ptr, m * h),
+                    m * h,
+                    nz(attn_ptr, m * h),
+                    m * h,
+                    nz(res1_ptr, m * h),
+                    m * h,
+                    nz(ds_ptr, spec.q_heads * m * 2 * s),
+                    spec.q_heads * m * 2 * s,
+                    nz(dp_ptr, spec.q_heads * m * 2 * s),
+                    spec.q_heads * m * 2 * s,
                 );
                 return false;
             }
