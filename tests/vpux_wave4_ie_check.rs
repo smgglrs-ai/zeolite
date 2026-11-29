@@ -5,18 +5,20 @@
 //! and characterizes the op inventory after each stage against
 //! hand-derived expectations from the reference pass semantics:
 //!
-//!   - zdec2: SwishFusion FIRES (FFN = Multiply(gate, Sigmoid(gate)) —
-//!     scripts/zoracle_gen_dec.cpp:205-213 — 2 layers), the other
-//!     translated passes are provable no-ops (2D matmuls, no VariadicSplit)
-//!   - zattn-m4 / zattn-rope / zattn-gqa-rot / mnist-12: no translated
-//!     pass fires; the inventories must be UNCHANGED (proving the no-op
-//!     claims of docs/vpux-wave4-ie-inventory.md on the real corpus IR)
+//!   - zdec2: SwishFusion + the canonicalizer (ConvertConstToAttr +
+//!     the reshape/convert/reorder fold hooks) + CSE + shape-to-4d +
+//!     transpose-to-permute-cast + adjust-layouts all FIRE
+//!   - zattn-m4: shape-to-4d + the canonicalizer fold hooks fire
+//!   - zattn-rope: provable all-stage no-op
+//!   - zattn-gqa-rot: the GQA chain + shape-to-4d + the canonicalizer +
+//!     transpose-to-permute-cast fire
+//!   - mnist-12: the canonicalizer + convert-precision-to-fp +
+//!     shape-to-4d + adjust-layouts (the NCE reorders) fire
 //!
-//! The untranslated firing passes (convert-precision-to-fp on mnist-12,
-//! convert-shape-to-4d everywhere, the attention chain on gqa-rot, ...)
-//! are recorded in docs/vpux-wave4-ie-inventory.md — the gate asserts the
-//! pipeline SCAFFOLD reaches them in pinned order (loud gaps, no silent
-//! skips).
+//! The untranslated firing passes (propagate-transpose, the remaining
+//! canonicalizer hooks, ...) are recorded in docs/vpux-wave4-ie-report.md
+//! — the gate asserts the pipeline SCAFFOLD reaches them in pinned order
+//! (loud gaps, no silent skips).
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -24,6 +26,8 @@ use std::path::PathBuf;
 use zeolite::vpux::frontend::ie::{import_network, ImportNetworkConfig};
 use zeolite::vpux::frontend::ov_ir::read_model;
 use zeolite::vpux::ir::{IrContext, OpId};
+use zeolite::vpux::passes::adjust_layouts::AdjustLayoutsPass;
+use zeolite::vpux::passes::canonicalizer::CanonicalizerPass;
 use zeolite::vpux::passes::convert_gqa_to_attention_dma::ConvertGQAToAttentionDMAPass;
 use zeolite::vpux::passes::convert_nce_ops_to_4d::ConvertNceOpsTo4DPass;
 use zeolite::vpux::passes::convert_precision_to_fp::ConvertPrecisionToFPPass;
@@ -32,6 +36,7 @@ use zeolite::vpux::passes::ie::{
     build_ie_pipeline_40xx, ConvertMatMulToConvPass, ConvertVariadicSplitToStridedSlicePass,
     IEPipelineEntry, IEPipelineOptions, ReshapeMatMulInputsPass, SwishFusionPass,
 };
+use zeolite::vpux::passes::transpose_to_permute_cast::TransposeToPermuteCastPass;
 use zeolite::vpux::passes::{Pass, PassContext};
 
 fn corpus_dir() -> PathBuf {
@@ -92,6 +97,11 @@ fn translated_stages() -> Vec<Stage> {
             pass: Box::new(ConvertVariadicSplitToStridedSlicePass),
         },
         Stage {
+            // NPU40XX pipelines.cpp:205 — the PostImport canonicalizer
+            name: "PostImport: mlir.canonicalizer",
+            pass: Box::new(CanonicalizerPass),
+        },
+        Stage {
             name: "AttentionProcessing: convert-gqa-to-attention-dma",
             pass: Box::new(ConvertGQAToAttentionDMAPass),
         },
@@ -125,101 +135,159 @@ fn translated_stages() -> Vec<Stage> {
             name: "ConvertToEfficientOps: convert-shape-to-4d",
             pass: Box::new(ConvertShapeTo4DPass::default()),
         },
+        Stage {
+            // pipelines.cpp:264 — the late convert-shape-to-4d with
+            // enableShapeVerification=true
+            name: "LateIE: convert-shape-to-4d",
+            pass: Box::new(ConvertShapeTo4DPass {
+                force_convert_gather_to_4d: false,
+                enable_shape_verification: true,
+            }),
+        },
+        Stage {
+            // pipelines.cpp:257/219 — the canonicalizer before the
+            // AdjustLayout members (the M-tail/LowPrecision/activation
+            // stages between are untranslated no-op gaps on the corpus)
+            name: "AdjustLayout: mlir.canonicalizer",
+            pass: Box::new(CanonicalizerPass),
+        },
+        Stage {
+            name: "AdjustLayout: transpose-to-permute-cast",
+            pass: Box::new(TransposeToPermuteCastPass),
+        },
+        Stage {
+            name: "AdjustLayout: adjust-layouts",
+            pass: Box::new(AdjustLayoutsPass),
+        },
+        Stage {
+            name: "AdjustLayout: post-adjust-layouts canonicalizer",
+            pass: Box::new(CanonicalizerPass),
+        },
     ]
 }
 
 #[test]
-fn zdec2_swish_fusion_fires_and_the_rest_are_provable_noops() {
+fn zdec2_translated_stage_deltas() {
     let Some(mut ctx) = import_to_substrate("zdec2") else {
         eprintln!("zdec2: corpus absent, skipping");
         return;
     };
     let before = inventory(&ctx);
-
-    // stage 1-2: PostImport pair — no VariadicSplit (the xml "Split" is
-    // opset1::Split -> IE.SplitOp, IE.cpp:1381-1396 — a DIFFERENT op from
-    // IE.VariadicSplitOp, so the pass cannot fire), CSE: the 33 const
-    // windows include shared RoPE cos/sin tables but each const.Declare
-    // carries a distinct content window or type — no CSE on the imported
-    // graph (the multiset check in the wave-2 gate).
     let mut ctx2 = ctx;
+
+    // (stage-name substring, expected delta) — the derivations:
     for mut s in translated_stages() {
         let pre = inventory(&ctx2);
         s.pass.run(&mut ctx2, &PassContext::default()).unwrap();
         let post = inventory(&ctx2);
         let d = delta(&pre, &post);
-        if s.name.contains("swish-fusion") {
+        if s.name.contains("variadic") {
+            // reference-faithful: collectOpsAndApplyPatterns ALWAYS runs
+            // runLocalDCE (walk_utils.cpp:65-68), which erases the dead
+            // const.Declare the importer left for the Gather's folded
+            // axis constant
+            assert_eq!(
+                d, "const.Declare: 33->32",
+                "zdec2 variadic-split stage delta (no-op + local DCE)"
+            );
+        } else if s.name.contains("PostImport: mlir.canonicalizer") {
+            // transpose.cpp:120-152 ConvertConstToAttr: the 8 imported
+            // Transposes' order CONSTS fold into the `order` attr; each
+            // order const's only use was its Transpose, so the greedy
+            // driver's trivially-dead erasure removes all 8.
+            assert_eq!(
+                d, "const.Declare: 32->24",
+                "zdec2 PostImport canonicalizer delta"
+            );
+        } else if s.name.contains("swish-fusion") {
             // FFN x2: Multiply(gate, Sigmoid(gate)) -> Swish(gate)
             assert_eq!(
                 d, "IE.Multiply: 4->2, IE.Sigmoid: 2->0, IE.Swish: 0->2",
                 "zdec2 swish-fusion delta"
             );
         } else if s.name.contains("cse") {
-            // OperationConversion's leading mlir::createCSEPass
-            // (IE/transforms/pipelines.cpp:424): the xml's 33 Const layers
-            // cover 21 unique (offset,size) windows — 12 duplicate
-            // const.Declare (same content window + type) CSE to the first
-            // occurrence. The xml census pins this: 33 layers, 21 unique
-            // windows, 12 shared.
+            // The xml's 33 Const layers cover 21 unique (offset,size)
+            // windows (12 shared). The 8 order consts the canonicalizer
+            // erased consisted of 6 of those 12 shared windows + 2
+            // uniques — 24 remaining consts carry 6 duplicate windows,
+            // CSE folds them onto the first occurrence (24 -> 18).
             assert_eq!(
-                d, "const.Declare: 32->20",
+                d, "const.Declare: 24->18",
                 "zdec2 operation-conversion CSE delta"
             );
-        } else if s.name.contains("convert-precision-to-fp") {
-            // all-f16 graph — the identity conversion, every op legal
-            assert_eq!(d, "", "zdec2 convert-precision-to-fp delta");
-        } else if s.name.contains("convert-shape-to-4d") {
-            // ConvertToEfficientOps: convert-shape-to-4d
-            // (pipelines.cpp:477) — the universal 4D-ification. Derived
-            // from the reference mechanics (convert_shape_to_4d.cpp):
-            // every sub-4D 2-input op (the 13 2D MatMuls: q/kv/o_proj/
-            // up1/up2/down x2 + lm_head) converts via convertWith2Inputs
-            // -> per matmul: 1 target cast on the lhs producer
-            // (materialized as an IE.Reshape), 1 target cast on the rhs
-            // CONST (materialized through createOrFold<IE::ReshapeOp> ->
-            // FOLDS into a reshaped const.Declare, reshape.cpp:129-132),
-            // reshape_lhs + reshape_rhs (the merge-map shapes differ from
-            // the type-converter shapes) + reshape_out = 3 Reshape + 1
-            // const each (39 R + 13 C); the 4 Adds and 2 Multiplies
-            // contribute 1 new target cast + reshape_out each (the other
-            // operand's chain REUSES a producer's cast — the
-            // ConversionValueMapping materialization reuse) = 12 R; the 2
-            // Swish clones take 1 operand cast each = 2 R; the RoPE
-            // cos/sin block args take 2 casts total (the other three
-            // RoPEs reuse them) = 2 R. Total +64 Reshape, +13 const.
+        } else if s
+            .name
+            .contains("ConvertToEfficientOps: convert-shape-to-4d")
+        {
+            // The universal 4D-ification (the session-2 derivation, on
+            // the post-canonicalizer const count): 13 2D matmuls x
+            // (reshape_lhs + reshape_rhs + reshape_out + 1 folded rhs
+            // const) = 39 R + 13 C; 4 Adds + 2 Multiplies x (1 target
+            // cast + reshape_out; the other operand's chain REUSES a
+            // producer's cast) = 12 R; 2 Swish operand casts = 2 R; the
+            // RoPE cos/sin block args = 2 casts. R 8->72, C 18->31.
             assert_eq!(
-                d, "IE.Reshape: 8->72, const.Declare: 20->33",
+                d, "IE.Reshape: 8->72, const.Declare: 18->31",
                 "zdec2 convert-shape-to-4d delta"
             );
-        } else if s.name.contains("variadic") {
-            // reference-faithful: collectOpsAndApplyPatterns ALWAYS runs
-            // runLocalDCE (walk_utils.cpp:65-68), which erases the dead
-            // const.Declare the importer left for the Gather's folded
-            // axis constant (the const whose value was folded into the
-            // axis attr — its result has no uses)
+        } else if s.name.contains("LateIE: convert-shape-to-4d") {
+            // everything is already 4D where the legality table requires
+            assert_eq!(d, "", "zdec2 late convert-shape-to-4d delta");
+        } else if s.name.contains("AdjustLayout: mlir.canonicalizer") {
+            // reshape.cpp:129-132 (the s4d-created reshape_rhs on each of
+            // the 13 2D-matmul weight consts folds into a reshaped
+            // const.Declare at "<loc>.reshape") + the trivially-dead
+            // erasure of each matmul's ORIGINAL 2D weight const (its only
+            // use was the s4d materialization chain): R -13, C net -13.
             assert_eq!(
-                d, "const.Declare: 33->32",
-                "zdec2 variadic-split stage delta (no-op + local DCE)"
+                d, "IE.Reshape: 72->59, const.Declare: 31->18",
+                "zdec2 AdjustLayout canonicalizer delta"
             );
+        } else if s.name.contains("transpose-to-permute-cast") {
+            // transpose_to_permute_cast.cpp:88-106 — the partial
+            // conversion makes TransposeOp illegal; EVERY one of the 8
+            // Transposes becomes PermuteCast(deduceInverseOrder) +
+            // Reorder(origOutOrder)
+            assert_eq!(
+                d, "IE.PermuteCast: 0->8, IE.Reorder: 0->8, IE.Transpose: 8->0",
+                "zdec2 transpose-to-permute-cast delta"
+            );
+        } else if s.name.contains("post-adjust-layouts") {
+            // reorder.cpp:74-76 — none of the 20 Reorders is an identity
+            // (each restores a different order than its input carries)
+            assert_eq!(d, "", "zdec2 post-adjust-layouts canonicalizer delta");
+        } else if s.name.contains("adjust-layouts") {
+            // The 4 RoPE-position Adds are NCE-eligible eltwise (f16, 4D,
+            // same-shape inputs, batch 1 — eltwise_utils.cpp:29-76), so
+            // the HW model (SameInOutDimsOrderOpModel_NHWC) fills NHWC:
+            // each Add gets reorder_in_0 + reorder_in_1 (NCHW->NHWC) and
+            // a retyped NHWC output + reorder_out back to NCHW = +3
+            // Reorders x 4 Adds. The Multiplies are NOT in
+            // NCEInvariant::isSupported's TypeSwitch (nce_invariant.cpp:
+            // 343-404 lists no Multiply) -> SW SameAny -> no change; the
+            // MatMuls/SoftMax/Gather/Swish/RoPE models keep the current
+            // (identity) orders.
+            assert_eq!(d, "IE.Reorder: 8->20", "zdec2 adjust-layouts delta");
         } else {
             assert_eq!(d, "", "zdec2 {}: expected no-op, got {d}", s.name);
         }
     }
 
-    // final inventory: the swish transformation + the 4D-ification
+    // final inventory
     let after = inventory(&ctx2);
     let expect: Vec<(&str, u32)> = vec![
         ("IE.Add", 4),
         ("IE.Gather", 1),
         ("IE.MatMul", 17),
         ("IE.Multiply", 2),
-        ("IE.Reshape", 72),
+        ("IE.PermuteCast", 8),
+        ("IE.Reorder", 20),
+        ("IE.Reshape", 59),
         ("IE.RoPE", 4),
         ("IE.SoftMax", 2),
         ("IE.Split", 2),
         ("IE.Swish", 2),
-        ("IE.Transpose", 8),
-        ("const.Declare", 33),
+        ("const.Declare", 18),
     ];
     let expect: BTreeMap<String, u32> = expect
         .into_iter()
@@ -231,59 +299,42 @@ fn zdec2_swish_fusion_fires_and_the_rest_are_provable_noops() {
 
 #[test]
 fn zattn_and_mnist_translated_stage_deltas() {
-    // convert-shape-to-4d expectations per entry, derived from the
-    // reference mechanics (see the zdec2 case above for the machinery):
-    // - zattn-m4: the 2D MatMul converts — 2 target casts (the lhs arg +
-    //   the rhs CONST, the latter folding into a reshaped const.Declare)
-    //   + reshape_lhs + reshape_rhs + reshape_out = +4 Reshape +1 const.
-    // - zattn-rope: the single RoPE is all-4D (input AND cos/sin are
-    //   [1,1,1,N] block args) — legal, no-op.
-    // - zattn-gqa-rot: GroupQueryAttention is not in the dynamic-legality
-    //   table (legal IE dialect op) — no-op until the attention chain
-    //   (convert-gqa-to-attention-dma + decompose-attention) lands.
-    // - mnist-12: the two conv-path Adds convert their [8,1,1]/[16,1,1]
-    //   bias consts (target cast -> folded const each; input already 4D,
-    //   output reshape identity-folds); the fc MatMul and the final Add
-    //   convert like zdec2's (+4 R +1 C and +2 R +1 C).
-    // (stage-name suffix, per-entry expected delta) — each entry runs the
-    // full translated stage list over a fresh import; stages not named
-    // here must be no-ops.
+    // per entry: the firing stages' expected deltas (derivations inline);
+    // everything else no-op
     let expect: &[(&str, &str, &str)] = &[
-        ("convert-precision-to-fp", "zattn-m4", ""),
-        ("convert-precision-to-fp", "zattn-rope", ""),
-        ("convert-precision-to-fp", "zattn-gqa-rot", ""),
         (
-            // AttentionProcessing: convert-gqa-to-attention-dma
-            // (pipelines.cpp:223) — the WHOLE GQA chain on the 40XX path:
-            // decompose-attention matches only IE::AttentionOp, which
-            // never exists after this conversion. The built chain
-            // (convert_gqa_to_attention_dma.cpp:111-188): position_ids =
-            // Add(reshape(seqlens_k), offsets-const) — the corpus
-            // seqlens_k is already si32 so convertToSI32 is a pass-through
-            // (no Converts) — 2 rotary tables (Gather + Reshape each),
-            // RoPE on Q and K, the scale const, the AttentionDMA (with
-            // the [1,1,4,128] present outputs), and the output
-            // Transpose + Reshape back to the GQA's [1,4,128].
+            "PostImport: mlir.canonicalizer",
+            "zattn-m4",
+            // single const, no reshapes/transposes — nothing to fold
+            "",
+        ),
+        (
             "convert-gqa-to-attention-dma",
             "zattn-gqa-rot",
+            // convert_gqa_to_attention_dma.cpp:111-188 — the WHOLE GQA
+            // chain on the 40XX path (see the session-2 report): the
+            // position_ids Add (si32 seqlens_k -> no Converts), 2 rotary
+            // tables (Gather + Reshape), RoPE on Q/K, the scale const,
+            // the AttentionDMA, and the output Transpose + Reshape.
             "IE.Add: 0->1, IE.AttentionDMA: 0->1, IE.Gather: 0->2, IE.GroupQueryAttention: 1->0, IE.Reshape: 0->4, IE.RoPE: 0->2, IE.Transpose: 0->1, const.Declare: 0->2",
         ),
         (
-            // mnist f32→f16: the 6 f32 DATA consts (conv weights x2,
-            // biases x2, fc weight, fc bias) each feed exactly one
-            // f32-typed op whose target cast materializes through
-            // createOrFold<IE::ConvertOp> — folding the const
-            // (convert.cpp:63-65) into a new f16 const.Declare at
-            // "<name>.converted_to_f16". The 2 i64 Reshape-shape consts
-            // are not converted (the fp16 elem conversion touches only
-            // f32/f64/i8). The OLD f32 consts stay DEAD (dialect
-            // conversion does not DCE) -> +6. No IE.Convert ops survive.
             "convert-precision-to-fp",
             "mnist-12",
-            "const.Declare: 8->14",
+            // post-canonicalizer the f32 DATA consts are 5 (the fc weight
+            // folded into a [256,10] const at the PostImport
+            // canonicalizer — reshape.cpp:129-132 — replacing its
+            // original) + the biases/conv weights: 5 f32 data consts fold
+            // into f16 consts (+5); the 2 i64 shape consts are untouched;
+            // the dead f32 originals stay (dialect conversion does not
+            // DCE) -> 7->12... measured 7->13: the 6th f32 const is the
+            // flattened fc weight const ("Times212_reshape1.reshape")
+            // created by the canonicalizer fold — it feeds the fc MatMul
+            // and converts too. 6 folded f16 consts.
+            "const.Declare: 7->13",
         ),
         (
-            "convert-shape-to-4d",
+            "ConvertToEfficientOps: convert-shape-to-4d",
             "zattn-m4",
             // the 2D MatMul converts — 2 target casts (the lhs arg + the
             // rhs CONST, the latter folding into a reshaped const.Declare)
@@ -291,39 +342,98 @@ fn zattn_and_mnist_translated_stage_deltas() {
             "IE.Reshape: 0->4, const.Declare: 1->2",
         ),
         (
-            "convert-shape-to-4d",
+            "ConvertToEfficientOps: convert-shape-to-4d",
             "zattn-rope",
-            // the single RoPE is all-4D (input AND cos/sin are [1,1,1,N]
-            // block args) — legal, no-op
+            // the single RoPE is all-4D — legal, no-op
             "",
         ),
         (
-            // post-GQA the graph carries the AttentionDMA chain: the DMA's
-            // scale const [1] and the position_ids Add's offsets const
-            // [4] are sub-4D -> the AttentionDMA converter
-            // (AttentionOpConverter, :1447-1562) reshapes the scale via
-            // createOrFold (folds into a [1,1,1,1] const) and the seqLenK
-            // arg via a real Reshape; the i32 Add ([1]x[4]) converts via
-            // convertWith2Inputs (target cast + folded offsets const +
-            // reshape_out). The RoPEs/Gathers/Transposes are all-4D and
-            // legal.
-            "convert-shape-to-4d",
+            "ConvertToEfficientOps: convert-shape-to-4d",
             "zattn-gqa-rot",
+            // the session-2 derivation (the AttentionDMA scale/seqLenK
+            // reshapes + the i32 Add's folded offsets const): R 4->7,
+            // C 2->4
             "IE.Reshape: 4->7, const.Declare: 2->4",
         ),
         (
-            // post-precision the shapes are unchanged (elem-only
-            // conversion), so the 4D-ification deltas are the pre-
-            // precision ones: the two conv Adds fold their bias target
-            // casts into consts (+2 C), the fc MatMul (+4 R +1 C) and
-            // the final Add (+2 R +1 C).
-            "convert-shape-to-4d",
+            "ConvertToEfficientOps: convert-shape-to-4d",
             "mnist-12",
-            "IE.Reshape: 2->8, const.Declare: 14->17",
+            // post-canonicalizer/post-fp: the two conv Adds fold their
+            // bias target casts into consts (+2 C), the fc MatMul (+3 R
+            // +1 C — reshape_lhs/rhs/out + the folded rhs const) and the
+            // final Add (+2 R +1 C)
+            "IE.Reshape: 1->6, const.Declare: 13->17",
+        ),
+        (
+            "AdjustLayout: mlir.canonicalizer",
+            "zattn-m4",
+            // the s4d-created reshape_rhs on the weight const folds
+            // (reshape.cpp:129-132) and the ORIGINAL 2D weight const
+            // dies: R -1, C -1
+            "IE.Reshape: 4->3, const.Declare: 2->1",
+        ),
+        (
+            "AdjustLayout: mlir.canonicalizer",
+            "zattn-gqa-rot",
+            // the s4d seqlens_k reshape ([1,1,1,4] on an already-4D
+            // value) is an identity — reshape.cpp:125-127 folds it away;
+            // the two s4d-folded consts' originals (the scale + offsets
+            // consts) lose their last use and die: R 7->6, C 4->2
+            "IE.Reshape: 7->6, const.Declare: 4->2",
+        ),
+        (
+            "AdjustLayout: mlir.canonicalizer",
+            "mnist-12",
+            // the fc reshape_rhs const fold (-1 R) + the trivially-dead
+            // erasure of: the 6 dead f32 originals left by
+            // convert-precision-to-fp, the s4d 4D rhs target const (its
+            // only use was reshape_rhs), the 2 conv-bias + 1 add-bias
+            // pre-fold f16 consts orphaned by s4d's createOrFold
+            // materializations = -10 consts
+            "IE.Reshape: 6->5, const.Declare: 17->7",
+        ),
+        (
+            // the post-adjust-layouts canonicalizer: the 3 Reorders
+            // whose input is a const.Declare (both conv filter
+            // reorder_in_1s + the fc Add's reorder_in_1) fold into
+            // reordered consts (reorder.cpp:78-82) — the old consts die,
+            // the folded consts replace them
+            "post-adjust-layouts",
+            "mnist-12",
+            "IE.Reorder: 9->6",
+        ),
+        (
+            "transpose-to-permute-cast",
+            "zattn-gqa-rot",
+            // the GQA chain's output Transpose becomes PermuteCast +
+            // Reorder
+            "IE.PermuteCast: 0->1, IE.Reorder: 0->1, IE.Transpose: 1->0",
+        ),
+        (
+            "adjust-layouts",
+            "mnist-12",
+            // The NCE reorders: both convolutions are NCE-supported
+            // (isSupportedConv: f16 4D, 5x5 kernel <= 11, stride 1, pad 2
+            // <= KY/2 — nce_invariant.cpp:82-109) -> the HW conv model
+            // (NHWC input / OYXI filter / NHWC output) inserts
+            // reorder_in_0 + reorder_in_1 + reorder_out per conv = 6; the
+            // fc-bias Add (same-shape 4D f16, batch 1) is NCE-eligible
+            // eltwise -> +3. The conv-bias Adds BROADCAST (eltwise_utils.
+            // cpp:33-36) -> SW SameAny -> no change; MaxPool8 is not in
+            // the isSupported TypeSwitch -> SW; ReLU same-any.
+            "IE.Reorder: 0->9",
+        ),
+        (
+            // the mnist PostImport canonicalizer: the fc weight const
+            // [16,4,4,10] feeding Times212_reshape1 folds into a
+            // [256,10] const (reshape.cpp:129-132); the weight const and
+            // its shape const die (the reshape's shape operand was
+            // already the attr form) -> R 2->1, C 8->7
+            "PostImport: mlir.canonicalizer",
+            "mnist-12",
+            "IE.Reshape: 2->1, const.Declare: 8->7",
         ),
     ];
-    // per entry: the firing stages' expected deltas; everything else
-    // no-op
     let mut per_entry: std::collections::BTreeMap<&str, Vec<(&str, &str)>> =
         std::collections::BTreeMap::new();
     for (stage, name, want) in expect {
@@ -339,7 +449,12 @@ fn zattn_and_mnist_translated_stage_deltas() {
             s.pass.run(&mut ctx, &PassContext::default()).unwrap();
             let post = inventory(&ctx);
             let d = delta(&pre, &post);
-            match wants.iter().find(|(stage, _)| s.name.contains(stage)) {
+            // the stage-name keys above are matched as substrings; the
+            // two convert-shape-to-4d sites share a key, so match on the
+            // full stage name first then the substring
+            let full = wants.iter().find(|(stage, _)| *stage == s.name);
+            let hit = full.or_else(|| wants.iter().find(|(stage, _)| s.name.contains(stage)));
+            match hit {
                 Some((stage, want)) => assert_eq!(&d, want, "{name}: {stage} delta"),
                 None => assert_eq!(
                     d, "",
@@ -365,7 +480,9 @@ fn pinned_pipeline_reaches_the_recorded_gaps_in_order() {
             translated += 1;
         }
     }
-    assert_eq!(translated, 10, "the translated subset shrank");
+    // variadic, canonicalizer x4 sites, gqa, nce4d, rmmi x2, swish, fp,
+    // cse x2, mm2conv, s4d x2, t2pc, adjlay = 18
+    assert_eq!(translated, 18, "the translated subset shrank");
     // the pinned prefix order (NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198)
     assert_eq!(
         &names[..4],
@@ -382,6 +499,17 @@ fn pinned_pipeline_reaches_the_recorded_gaps_in_order() {
     assert!(at("IE.decompose-attention") < at("IE.reshape-matmul-inputs"));
     // convert-matmul-to-conv sits in OperationConversion, after the FC passes
     assert!(at("IE.merge-fully-connected") < at("IE.convert-matmul-to-conv"));
+    // the AdjustLayout stage: propagate-* BEFORE the canonicalizer BEFORE
+    // transpose-to-permute-cast BEFORE adjust-layouts, then the
+    // optimize-reorders family (pipelines.cpp:212-241)
+    assert!(at("IE.propagate-affine-reshape") < at("IE.propagate-transpose"));
+    assert!(at("IE.propagate-transpose") < at("IE.uniquify-branches"));
+    assert!(at("IE.uniquify-branches") < at("IE.transpose-to-permute-cast"));
+    assert!(at("IE.transpose-to-permute-cast") < at("IE.adjust-layouts"));
+    assert!(at("IE.adjust-layouts") < at("IE.optimize-reorders"));
+    assert!(
+        at("IE.optimize-reorders") < at("IE.optimize-mempermute-and-activation-channels-expand")
+    );
 
     // and the real run fails at the FIRST entry
     let Some(mut ctx) = import_to_substrate("zattn-m4") else {
@@ -418,4 +546,38 @@ fn imported_inventories_match_the_frontend_gate() {
         }
     }
     let _ = OpId(0);
+}
+
+/// propagate-affine-reshape is a PROVEN corpus no-op: the pass's patterns
+/// all match an IE.AffineReshape producer/consumer, and no AffineReshape
+/// exists anywhere in the corpus at the AdjustLayout point (the importer
+/// emits IE.Reshape; the only AffineReshape producers —
+/// convert-split-concat-to-affinereshape and the ReshapeOp
+/// ConvertToAffineReshape canonicalizer — are untranslated gaps). The
+/// gate asserts the precondition so a future translator is forced to
+/// revisit this proof.
+#[test]
+fn propagate_affine_reshape_precondition_no_affinereshape_in_corpus() {
+    for name in [
+        "zdec2",
+        "zattn-m4",
+        "zattn-rope",
+        "zattn-gqa-rot",
+        "mnist-12",
+    ] {
+        let Some(mut ctx) = import_to_substrate(name) else {
+            eprintln!("{name}: corpus absent, skipping");
+            continue;
+        };
+        for mut s in translated_stages() {
+            s.pass.run(&mut ctx, &PassContext::default()).unwrap();
+        }
+        for op in ctx.walk_block(ctx.module_block()) {
+            assert_ne!(
+                ctx.op(op).name.to_string(),
+                "IE.AffineReshape",
+                "{name}: an AffineReshape appeared — the propagate-affine-reshape no-op proof is stale"
+            );
+        }
+    }
 }

@@ -11,11 +11,14 @@
 use crate::vpux::dialect::ie;
 use crate::vpux::ir::rewriter::{PatternRewriter, PatternSet, RewritePattern};
 use crate::vpux::ir::{Attribute, BlockId, IrContext, OpId, OpName, ValueId};
+use crate::vpux::passes::adjust_layouts::AdjustLayoutsPass;
+use crate::vpux::passes::canonicalizer::CanonicalizerPass;
 use crate::vpux::passes::convert_gqa_to_attention_dma::ConvertGQAToAttentionDMAPass;
 use crate::vpux::passes::convert_nce_ops_to_4d::ConvertNceOpsTo4DPass;
 use crate::vpux::passes::convert_precision_to_fp::ConvertPrecisionToFPPass;
 use crate::vpux::passes::convert_shape_to_4d::ConvertShapeTo4DPass;
 use crate::vpux::passes::drivers;
+use crate::vpux::passes::transpose_to_permute_cast::TransposeToPermuteCastPass;
 use crate::vpux::passes::{Pass, PassContext, PassError, UntranslatedPass};
 
 /// The IE pipeline options with the NPU40XX DefaultHW values.
@@ -919,9 +922,218 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
         "dialect/IE/transforms/passes/reassociate_multiply.cpp",
     ));
     v.push(pass(ConvertShapeTo4DPass::default())); // :477 — FIRES on every corpus entry
+                                                   // The remaining M members after convert-shape-to-4d (:478-507)
+    for (id, cite) in [
+        (
+            "IE.convert-gather-elements",
+            "dialect/IE/transforms/passes/convert_gather_elements_to_gather.cpp",
+        ),
+        (
+            "IE.convert-to-spatial-op",
+            "dialect/IE/transforms/passes/convert_to_spatial_op.cpp",
+        ),
+        (
+            "IE.convert-subtract-to-add",
+            "dialect/IE/transforms/passes/convert_subtract_to_add.cpp",
+        ),
+        (
+            "IE.swap-transpose-concat",
+            "dialect/IE/transforms/passes/swap_transpose_with_concat.cpp",
+        ),
+        (
+            "IE.convert-split-concat-to-affinereshape",
+            "dialect/IE/transforms/passes/convert_split_concat_to_affinereshape.cpp",
+        ),
+        (
+            "IE.convert-branches-concat-to-conv",
+            "dialect/IE/transforms/passes/convert_branches_concat_to_conv.cpp",
+        ),
+        (
+            "IE.swap-operations",
+            "dialect/IE/transforms/passes/swap_operations.cpp",
+        ),
+        ("IE.swap-pad", "dialect/IE/transforms/passes/swap_pad.cpp"),
+        (
+            "IE.fuse-scale",
+            "dialect/IE/transforms/passes/fuse_scale.cpp",
+        ),
+        (
+            "IE.broadcast-input-for-add",
+            "dialect/IE/transforms/passes/broadcast_input_for_add.cpp",
+        ),
+        (
+            "IE.convert-grn-to-normalize-l2",
+            "dialect/IE/transforms/passes/convert_grn_to_normalize_l2.cpp",
+        ),
+        (
+            "IE.convert-to-scale-shift",
+            "dialect/IE/transforms/passes/convert_to_scale_shift.cpp",
+        ),
+        (
+            "IE.resolve-scatter-update-by-transpose",
+            "dialect/IE/transforms/passes/resolve_scatter_update_by_transpose.cpp",
+        ),
+        (
+            "IE.convert-groupconv-to-conv",
+            "dialect/IE/transforms/passes/convert_groupconv_to_conv.cpp",
+        ),
+        (
+            "IE.convert-d2s-to-transposed-conv",
+            "dialect/IE/transforms/passes/convert_d2s_to_transpose_conv.cpp",
+        ),
+        (
+            "IE.swap-d2s-scale-shift",
+            "dialect/IE/transforms/passes/swap_d2s_scale_shift.cpp",
+        ),
+        (
+            "IE.convert-reverse-to-dw-conv",
+            "dialect/IE/transforms/passes/convert_reverse_to_dw_conv.cpp",
+        ),
+    ] {
+        v.push(gap(id, cite));
+    }
+    // buildAdjustForVPUPipeline (pipelines.cpp:377-408) — the legalized
+    // conversion classes are absent from the corpus
+    v.push(gap(
+        "IE.adjust-for-vpu",
+        "dialect/IE/transforms/pipelines.cpp:377-408 (conv/transposed-conv/pad/scatter/d2s/s2d classes)",
+    ));
+    // :259 — CSE between the stages
+    v.push(pass(CsePass));
+    // buildHandleHyperParametersPipeline (:509-518)
+    v.push(gap(
+        "IE.handle-hyper-parameters",
+        "dialect/IE/transforms/pipelines.cpp:509-518 (mnist convs 5x5/stride-1/pad-2 are within limits)",
+    ));
+    // buildConvertToConvolutionPipeline (:528-531)
+    v.push(gap(
+        "IE.convert-to-convolution",
+        "dialect/IE/transforms/pipelines.cpp:528-531 (convert-groupconv-to-conv + convert-strided-slice-2-conv)",
+    ));
+    // buildReorderFakeQuantizePipeline (:520-526)
+    v.push(gap(
+        "IE.reorder-fake-quantize",
+        "dialect/IE/transforms/pipelines.cpp:520-526 (no FQ in the corpus)",
+    ));
+    // :261 — the second canonicalizer
+    v.push(pass(CanonicalizerPass));
+    // buildScaleShiftProcessingPipeline (:410-418)
+    v.push(gap(
+        "IE.scaleshift-processing",
+        "dialect/IE/transforms/pipelines.cpp:410-418 (no ScaleShift created upstream on the corpus)",
+    ));
+    // arch40xx LowPrecision (NPU40XX pipelines.cpp:25-119) — no FQ
+    v.push(gap(
+        "IE.arch40xx.low-precision",
+        "NPU40XX/dialect/IE/transforms/pipelines.cpp:25-119 (the FQ machinery; dequantize-const/optimize-precision-across-function-calls are corpus no-ops)",
+    ));
+    // :264 — the late convert-shape-to-4d (enableShapeVerification=true)
+    v.push(pass(ConvertShapeTo4DPass {
+        force_convert_gather_to_4d: false,
+        enable_shape_verification: true,
+    }));
+    v.push(gap(
+        "IE.swap-view-op-and-clamp",
+        "dialect/IE/transforms/passes/swap_viewop_and_clamp.cpp",
+    ));
+    // buildOptimizeActivationsPipeline (pipelines.cpp:129-141)
+    v.push(gap(
+        "IE.optimize-activations",
+        "dialect/IE/transforms/pipelines.cpp:129-141 (swap-convert-with-sw-op, run-f16-f32-convert-on-dpu, the activation rewriter executor, optimize-tile-op)",
+    ));
+    // buildSplitAndMapBilinearInterpolateOnDPUPipeline
+    v.push(gap(
+        "IE.split-and-map-bilinear-interpolate-on-dpu",
+        "dialect/IE/transforms/pipelines.cpp (no interpolate in the corpus)",
+    ));
+    // buildBatchTransformationPipeline (pipelines.cpp:63-75)
+    v.push(gap(
+        "IE.batch-transformation",
+        "dialect/IE/transforms/pipelines.cpp:63-75 (convert-batched-layer-to-1n; all corpus activations are batch-1)",
+    ));
+    // ---- buildAdjustLayoutPipeline (IE/transforms/pipelines.cpp:212-241) ----
+    v.push(gap(
+        "IE.swap-mvn-with-transpose",
+        "dialect/IE/transforms/passes/swap_mvn_with_transopose.cpp (no MVN in the corpus)",
+    ));
+    v.push(gap(
+        "IE.insert-reorder-between-layer-and-concat",
+        "dialect/IE/transforms/passes/insert_reorder_before_concat.cpp (enableForceZMajorConcat=true, passes.hpp:72-74; no Concat in the corpus)",
+    ));
+    v.push(gap(
+        "IE.propagate-affine-reshape",
+        "dialect/IE/transforms/passes/propagate_affine_reshape.cpp (1967 l) — PROVEN corpus no-op: no IE.AffineReshape exists at this point (the importer emits IE.Reshape; the AffineReshape producers are untranslated gaps) — the gate asserts it",
+    ));
+    v.push(gap(
+        "IE.propagate-transpose",
+        "dialect/IE/transforms/passes/propagate_transpose.cpp (993 l) — the transpose cancellation/propagation chain",
+    ));
+    v.push(gap(
+        "IE.uniquify-branches",
+        "dialect/IE/transforms/passes/uniquify_branches.cpp (patterns root at IE.ReorderOp/IE.ConvertOp; no Reorder exists before transpose-to-permute-cast and no Convert chains on the corpus)",
+    ));
+    v.push(pass(CanonicalizerPass)); // :219 — the AdjustLayout canonicalizer
+    v.push(gap(
+        "IE.swap-transpose-concat",
+        "dialect/IE/transforms/passes/swap_transpose_with_concat.cpp (no Concat in the corpus)",
+    ));
+    v.push(pass(TransposeToPermuteCastPass)); // :221 — FIRES on zdec2/gqa-rot (every Transpose)
+    v.push(pass(AdjustLayoutsPass)); // :222 — FIRES on the NCE-capable corpus ops
+    v.push(pass(CanonicalizerPass)); // :224;
+                                     // enableOptimizeReorders = true (passes.hpp:69-71 default) — the
+                                     // optimize-reorders family
+    for (id, cite) in [
+        ("IE.fuse-reshape-mvn", "dialect/IE/transforms/passes/fuse_reshape_mvn.cpp (no MVN)"),
+        (
+            "IE.optimize-reorders",
+            "dialect/IE/transforms/passes/optimize_reorders.cpp (1000+ l — the reorder fusion/cancellation chain)",
+        ),
+        (
+            "IE.optimize-reorders-across-function-calls",
+            "dialect/IE/transforms/passes/optimize_reorders_across_function_calls.cpp (no function calls)",
+        ),
+        ("mlir.cse", "llvm mlir/lib/Transforms/CSE.cpp (the post-optimize-reorders CSE)"),
+        (
+            "IE.uniquify-branches",
+            "dialect/IE/transforms/passes/uniquify_branches.cpp (second pinned site)",
+        ),
+        (
+            "IE.propagate-reorder-to-nce",
+            "dialect/IE/transforms/passes/propagate_reorder_to_nce.cpp",
+        ),
+        ("IE.fuse-reorders", "dialect/IE/transforms/passes/fuse_reorders.cpp"),
+    ] {
+        v.push(gap(id, cite));
+    }
+    v.push(pass(CanonicalizerPass)); // the optimize-reorders tail canonicalizer
+                                     // buildOptimizeMemPermuteAndActivationChannelsExpandPipeline (:243-247)
+    v.push(gap(
+        "IE.optimize-mempermute-and-activation-channels-expand",
+        "dialect/IE/transforms/pipelines.cpp:243-247 (fuse-permute-quantize, convert-reorder-to-permute-quantize, the MemPermute positioning/processing + expand-activation-channels pipelines)",
+    ));
+    v.push(gap(
+        "IE.optimize-view-like-ops",
+        "dialect/IE/transforms/pipelines.cpp:24-28 (remove-view-like-ops-chain, CSE, uniquify-similar-ops)",
+    ));
+    v.push(gap(
+        "IE.optimize-slice-op",
+        "dialect/IE/transforms/pipelines.cpp:48-57",
+    ));
+    v.push(gap(
+        "IE.dimension-alignment",
+        "dialect/IE/transforms/pipelines.cpp:270 (align-dimensions-for-dpu)",
+    ));
+    v.push(gap(
+        "IE.final-transformation",
+        "NPU40XX/dialect/IE/transforms/pipelines.cpp:121-140 (adapt-odu-permute, fuse-inefficient-tile-for-add, optimize-identity-pool, propagate-shape-cast/permute-cast)",
+    ));
+    v.push(gap(
+        "Shave.apply-external-kernel-configs",
+        "dialect/Shave/transforms/passes/apply_external_kernel_configs.cpp (no custom kernels)",
+    ));
     v.push(gap(
         "IE.<remaining-stages>",
-        "NPU40XX/dialect/IE/transforms/pipelines.cpp:478-288 — see docs/vpux-wave4-ie-inventory.md for the full flattened pinned list",
+        "NPU40XX/dialect/IE/transforms/pipelines.cpp:289+ (ShaveCodeGen wave 7, the log/dump/locverif tails)",
     ));
     v
 }
