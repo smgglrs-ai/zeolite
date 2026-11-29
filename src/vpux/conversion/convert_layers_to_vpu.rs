@@ -47,6 +47,8 @@ const IE_ADD: fn() -> OpName = || OpName::new("IE", "Add");
 const IE_RELU: fn() -> OpName = || OpName::new("IE", "ReLU");
 const IE_GATHER: fn() -> OpName = || OpName::new("IE", "Gather");
 const IE_ROPE: fn() -> OpName = || OpName::new("IE", "RoPE");
+const EXPAND: fn() -> OpName = || OpName::new("IE", "Expand");
+const SLICE: fn() -> OpName = || OpName::new("IE", "Slice");
 
 /// replaceOpWithNewOp<VPU::XOp> — the shared DRR-rename core: same
 /// operands (through the driver mapping), the IE op's result types
@@ -237,6 +239,23 @@ drr_rename!(
     "conversion/rewriters/convert_layers_to_VPU.td:2278-2293",
     IE_ROPE,
     vpu::ROPE
+);
+// :1510-1526 — IE.Expand -> VPU.Expand and :1483-1494 — IE.Slice ->
+// VPU.Slice (the stage-2a expansion's surviving Expand/Slice pairs —
+// the ones optimize-slice-expand does not collapse — cross here)
+drr_rename!(
+    RewriteExpand,
+    "RewriteExpand",
+    "conversion/rewriters/convert_layers_to_VPU.td:1510-1526",
+    EXPAND,
+    vpu::EXPAND
+);
+drr_rename!(
+    RewriteSlice,
+    "RewriteSlice",
+    "conversion/rewriters/convert_layers_to_VPU.td:1483-1494",
+    SLICE,
+    vpu::SLICE
 );
 
 /// convert_layers_to_VPU.td:375-398 — IE.Convolution -> VPU.Convolution.
@@ -541,6 +560,8 @@ impl Pass for ConvertLayers2VPUPass {
                 Box::new(RewriteGather),
                 Box::new(RewritePermuteCast),
                 Box::new(RewriteRoPE),
+                Box::new(RewriteExpand),
+                Box::new(RewriteSlice),
                 Box::new(RewriteAffineReshape),
                 Box::new(RewriteMemPermute),
                 Box::new(RewritePermuteQuantize),

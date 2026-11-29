@@ -332,3 +332,107 @@ fn the_zattn_m4_divergence_ledger_stage2_is_translated() {
     assert!(ledger[1].2.starts_with("TRANSLATED"));
     assert!(ledger[2].2.contains("NEXT BINDING STAGE"));
 }
+
+/// THE STAGE-2A FLIP GATE (the mission's designed success signal): with
+/// the translated stage-2a members (propagate-mem-permute-through-
+/// softmax + expand-activation-channels + the 2nd propagate-affine-
+/// reshape site + the positioning canonicalizers/CSE) inserted at their
+/// PINNED positions between convert-to-mem-permute and the conversion,
+/// the corpus's channel-misaligned ops get expanded — and
+/// ConvertIEToVPUNCE stops being a corpus no-op: mnist-12's convs
+/// convert to VPU.NCEConvolution (the channel-alignment checks that
+/// failed in the wave-7 no-op derivation now pass: the expansion pads
+/// IC 1/8 and OC 8 to 16), zdec2's Adds convert to VPU.NCEEltwise
+/// (logical C=1 padded to 16).
+#[test]
+fn stage_2a_expansion_flips_the_nce_no_op() {
+    let run = |name: &str| -> Option<IrContext> {
+        let mut ctx = import_to_substrate(name)?;
+        let mut stages: Vec<Box<dyn Pass>> = vec![
+            Box::new(ConvertVariadicSplitToStridedSlicePass),
+            Box::new(CanonicalizerPass),
+            Box::new(ConvertGQAToAttentionDMAPass),
+            Box::new(ConvertNceOpsTo4DPass),
+            Box::new(ReshapeMatMulInputsPass {
+                enable_grouped_matmul: false,
+            }),
+            Box::new(SwishFusionPass),
+            Box::new(ConvertPrecisionToFPPass::default()),
+            Box::new(zeolite::vpux::passes::ie::CsePass),
+            Box::new(ConvertMatMulToConvPass),
+            Box::new(ConvertShapeTo4DPass::default()),
+            Box::new(ConvertShapeTo4DPass {
+                force_convert_gather_to_4d: false,
+                enable_shape_verification: true,
+            }),
+            Box::new(CanonicalizerPass),
+            Box::new(TransposeToPermuteCastPass),
+            Box::new(AdjustLayoutsPass),
+            Box::new(CanonicalizerPass),
+            Box::new(zeolite::vpux::passes::optimize_reorders::OptimizeReordersPass),
+            Box::new(zeolite::vpux::passes::ie::CsePass),
+            Box::new(CanonicalizerPass),
+            Box::new(
+                zeolite::vpux::passes::convert_reorder_to_permute_quantize::ConvertReorderToPermuteQuantizePass,
+            ),
+            Box::new(zeolite::vpux::passes::convert_to_mem_permute::ConvertToMemPermutePass),
+            // ---- the stage-2a members at their pinned positions ----
+            // MemPermutePositioning:2 (:311)
+            Box::new(CanonicalizerPass),
+            // MemPermutePositioning:3 (:312)
+            Box::new(
+                zeolite::vpux::passes::propagate_mem_permute_through_softmax::PropagateMemPermuteThroughSoftMaxPass,
+            ),
+            // MemPermutePositioning:6 (:315)
+            Box::new(CanonicalizerPass),
+            // MemPermutePositioning:13 (:324)
+            Box::new(zeolite::vpux::passes::ie::CsePass),
+            // ExpandAndOptimizeActivationChannels:103 — THE expansion
+            Box::new(
+                zeolite::vpux::passes::expand_activation_channels::ExpandActivationChannelsPass,
+            ),
+            // :104
+            Box::new(CanonicalizerPass),
+            // :110
+            Box::new(CanonicalizerPass),
+            // :112
+            Box::new(zeolite::vpux::passes::ie::CsePass),
+            // :115 — the 2nd propagate-affine-reshape site
+            Box::new(zeolite::vpux::passes::propagate_affine_reshape::PropagateAffineReshapePass),
+            // :122
+            Box::new(CanonicalizerPass),
+            // ---- the conversion ----
+            Box::new(zeolite::vpux::conversion::convert_ie_to_vpu_nce::ConvertIEToVPUNCEPass),
+            Box::new(ConvertLayers2VPUPass),
+        ];
+        let pc = PassContext::default();
+        for mut s in stages.drain(..) {
+            s.run(&mut ctx, &pc).unwrap();
+        }
+        Some(ctx)
+    };
+
+    // mnist-12: the convs convert to VPU.NCEConvolution
+    if let Some(ctx) = run("mnist-12") {
+        let inv = inventory(&ctx);
+        let nce_conv = inv.get("VPU.NCEConvolution").copied().unwrap_or(0);
+        let conv_left = inv.get("VPU.Convolution").copied().unwrap_or(0);
+        eprintln!("mnist-12 after stage 2a: {inv:?}");
+        assert!(
+            nce_conv >= 1,
+            "mnist-12 carries no VPU.NCEConvolution — the stage-2a expansion did not unlock the convs (left: {inv:?})"
+        );
+        assert_eq!(conv_left, 0, "an unconverted VPU.Convolution remains");
+    }
+
+    // zdec2: the Adds convert to VPU.NCEEltwise
+    if let Some(ctx) = run("zdec2") {
+        let inv = inventory(&ctx);
+        eprintln!("zdec2 after stage 2a: {inv:?}");
+        let nce_eltwise = inv.get("VPU.NCEEltwise").copied().unwrap_or(0);
+        assert!(
+            nce_eltwise >= 1,
+            "zdec2 carries no VPU.NCEEltwise — the stage-2a expansion did not unlock the Adds (left: {inv:?})"
+        );
+    }
+}
