@@ -25,6 +25,7 @@ Reference checkouts (read-only):
 | vpux_hpi | `ELF/hpi_component/*` | `vpux_hpi.rs` — translated 1:1, drives vpux_loader through the elf::BufferManager/AccessManager (Stage 4 stand-in deletion) |
 | vpux_loader | `ELF/loader/src/vpux_loader.cpp` | `vpux_loader.rs` — translated 1:1, THE loader of the exec path (Stage 4) |
 | L0 api+source | `DRIVER/umd/level_zero_driver/{api,source}` (18,440 l non-trace) | **MISSING** |
+| npu_compiler leaf crates | `npu_compiler/src/{npu_bytecode_utils, vpux_utils(core), vpux_driver_compiler}` @ 0ce4ad625 | **npuc stage19-vpux-leaf (2026-11-29)**: `src/npu_vm/` (all 14 bytecode files), `src/vpux_utils/` (core; ov/ + profiling/ deferred), `src/vcl/` + `tools/zeolite-vcl` (the vcl C ABI shell cdylib, soname libopenvino_intel_npu_compiler.so; compile deferred to the frontend wave). Gate: `cargo test --test vpux_leaf_check`. Report: docs/vpux-leaf-report.md. NOTE: the DPU field encodings are NOT in npu_bytecode_utils (that's the 'NPUByte\0' VM container) — they live in vpux_compiler/**, a future wave |
 
 ## Hard rules (each one is a bug we already paid for)
 

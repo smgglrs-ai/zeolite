@@ -1,0 +1,12 @@
+[package]
+name = "zeolite-vcl"
+version = "0.1.0"
+edition = "2021"
+description = "The zeolite vcl compiler cdylib — a drop-in libopenvino_intel_npu_compiler.so exporting the vcl C ABI (npu_driver_compiler.h)"
+license = "MIT"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+zeolite = { path = "../.." }
