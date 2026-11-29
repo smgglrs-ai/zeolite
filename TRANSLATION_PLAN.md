@@ -588,7 +588,6 @@ exec*, decode, copy*, 17 compile fixtures + mnist_full (--exec/
 (795525b2f699354495325f8232216045608c064dcd60e1f0627be7401ec46c96);
 367 tests green; fmt clean.
 
-<<<<<<< HEAD
 ## Stage 16-multilayer — THE MULTI-LAYER TRANSFORMER (from "a layer" to "a model")
 
 **LANDED (2026-11-29).** `zeolite model --layers L --steps N` (the full
@@ -618,8 +617,9 @@ copy*, all compile fixtures + mnist_full (--exec/--npu-head/--image
 370 tests green; fmt clean. What the MODEL still needs: the embedding
 + lm_head, the 88-chunk boundary crack (gates both the real 8960 FFN
 and lm_head-width streaming), int4-on-the-wire, L=28 (mechanical),
+int4-on-the-wire, L=28 (mechanical),
 prefill-at-depth (§9.5).
-=======
+
 ## Stage 16-bookends — THE MODEL BOOKENDS: embedding + lm_head + `token`
 
 **LANDED (2026-11-29).** The transformer's input and output paths
@@ -674,7 +674,6 @@ per-layer weight streams, and the hidden state passed layer-to-layer
 either through DDR round-trips (the host loop) or CMX-resident chains —
 plus the real 8960 FFN width (the 88-chunk boundary) and real trained
 weights. Everything except the layer count is proven at full width.
->>>>>>> stage16-head2
 
 ## Stage 9 — SHAVE (act-kernel) compute (beyond the translation plan)
 
