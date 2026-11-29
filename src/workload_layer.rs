@@ -248,6 +248,15 @@ pub struct QwenLayerSpec {
     pub head_dim: usize,
     pub intermediate: usize,
     pub max_seq: usize,
+    /// The LAYER INDEX salt (stage 16 — the multi-layer model): the
+    /// deterministic weight generators below mix this into their
+    /// hashes so every layer of a chain carries its OWN weights while
+    /// keeping the same algebraic contracts (signed permutations, the
+    /// <=8-nonzero sparse class, the one-hot dyadic class — all
+    /// salt-invariant). salt = 0 is BIT-IDENTICAL to the single-layer
+    /// emitters (lkey(0) = 0), so every prior blob and gate is
+    /// unchanged.
+    pub salt: u32,
 }
 
 /// The resident-weight CMX ceiling: a projection whose KG data+
@@ -271,6 +280,7 @@ impl QwenLayerSpec {
             head_dim: 64,
             intermediate: 448,
             max_seq: 8,
+            salt: 0,
         }
     }
     /// THE REAL 1.5B DIMENSIONS (DeepSeek-R1-Distill-Qwen-1.5B): hidden
@@ -285,6 +295,7 @@ impl QwenLayerSpec {
             head_dim: 128,
             intermediate: 8960,
             max_seq: 8,
+            salt: 0,
         }
     }
     /// hidden = q_heads x head_dim (the real Qwen relationship:
@@ -389,6 +400,13 @@ fn mix3(a: u32, b: u32, c: u32) -> u32 {
     state
 }
 
+/// The per-layer weight salt key: 0 at salt 0 (XOR-identity — the
+/// single-layer emitters are bit-unchanged), a distinct odd multiple
+/// per layer index otherwise.
+fn lkey(salt: u32) -> u32 {
+    salt.wrapping_mul(0x9E37_79B9)
+}
+
 /// The K-split of a GEMM's reduction axis — `DpuMatMulSpec::k_chunks`'
 /// rule (the 8192 NCE policy cap, two 16-aligned partials above it;
 /// 8960 -> [4480, 4480], the oracle's own split).
@@ -410,12 +428,15 @@ pub fn k_split_of(k: usize) -> Vec<usize> {
 
 /// The Wq/Wk shared signed permutation: group g's block maps head-row
 /// r to x column (g x heads_per_group x hd) + qk_perm(g, r) —
-/// injective (61 is coprime to every power-of-two head_dim).
-fn qk_perm(g: usize, r: usize, hd: usize) -> usize {
-    (r * 61 + g * 37 + 5) % hd
+/// injective (61 is coprime to every power-of-two head_dim). The salt
+/// shifts the permutation by a constant per layer (still bijective in
+/// r) — Wq's head block and Wk's group block read the SAME function,
+/// so the diagonal-dominance contract is salt-invariant.
+fn qk_perm(salt: u32, g: usize, r: usize, hd: usize) -> usize {
+    (r * 61 + g * 37 + 5 + (salt as usize) * 104_729) % hd
 }
-fn qk_sgn(g: usize, r: usize) -> i32 {
-    if (mix3(g as u32, r as u32, 0xA5A5_0000) >> 8) % 2 == 0 {
+fn qk_sgn(salt: u32, g: usize, r: usize) -> i32 {
+    if (mix3(lkey(salt) ^ g as u32, r as u32, 0xA5A5_0000) >> 8) % 2 == 0 {
         1
     } else {
         -1
@@ -424,8 +445,8 @@ fn qk_sgn(g: usize, r: usize) -> i32 {
 
 /// The Wv per-row sign (the signed-identity class: v = +-xn1 on x's
 /// first kv_width channels).
-fn wv_sgn(r: usize) -> i32 {
-    if (mix3(0xDEAD_BEEF, r as u32, 1) >> 8) % 2 == 0 {
+fn wv_sgn(salt: u32, r: usize) -> i32 {
+    if (mix3(lkey(salt) ^ 0xDEAD_BEEF, r as u32, 1) >> 8) % 2 == 0 {
         1
     } else {
         -1
@@ -441,9 +462,9 @@ pub fn layer_wq(spec: &QwenLayerSpec, n: usize, k: usize) -> f32 {
     let head = n / hd;
     let g = spec.group_of(head);
     let r = n % hd;
-    let col = g * hpg * hd + qk_perm(g, r, hd);
+    let col = g * hpg * hd + qk_perm(spec.salt, g, r, hd);
     if k == col {
-        qk_sgn(g, r) as f32
+        qk_sgn(spec.salt, g, r) as f32
     } else {
         0.0
     }
@@ -456,9 +477,9 @@ pub fn layer_wk(spec: &QwenLayerSpec, n: usize, k: usize) -> f32 {
     let hpg = spec.heads_per_group();
     let g = n / hd;
     let r = n % hd;
-    let col = g * hpg * hd + qk_perm(g, r, hd);
+    let col = g * hpg * hd + qk_perm(spec.salt, g, r, hd);
     if k == col {
-        qk_sgn(g, r) as f32
+        qk_sgn(spec.salt, g, r) as f32
     } else {
         0.0
     }
@@ -466,9 +487,9 @@ pub fn layer_wk(spec: &QwenLayerSpec, n: usize, k: usize) -> f32 {
 
 /// Wv [kv_width x hidden]: the signed identity on x's first kv_width
 /// channels (v[m] = +-xn1[m]).
-pub fn layer_wv(_spec: &QwenLayerSpec, n: usize, k: usize) -> f32 {
+pub fn layer_wv(spec: &QwenLayerSpec, n: usize, k: usize) -> f32 {
     if k == n {
-        wv_sgn(n) as f32
+        wv_sgn(spec.salt, n) as f32
     } else {
         0.0
     }
@@ -491,7 +512,7 @@ pub fn layer_wo(spec: &QwenLayerSpec, n: usize, k: usize) -> f32 {
     let off = n % hd;
     let col = g * hpg * hd + off;
     if k == col {
-        -2.0 * wv_sgn(n) as f32
+        -2.0 * wv_sgn(spec.salt, n) as f32
     } else {
         0.0
     }
@@ -504,7 +525,7 @@ pub fn layer_wup(spec: &QwenLayerSpec, n: usize, k: usize) -> f32 {
     let h = spec.hidden();
     let mut w = 0i32;
     for i in 0..8 {
-        let hh = mix3(n as u32, i as u32, 0x5A5A_0000);
+        let hh = mix3(lkey(spec.salt) ^ n as u32, i as u32, 0x5A5A_0000);
         let pos = (hh % h as u32) as usize;
         if k == pos {
             w += ((hh >> 8) % 3) as i32 - 1;
@@ -519,7 +540,7 @@ pub fn layer_wup(spec: &QwenLayerSpec, n: usize, k: usize) -> f32 {
 /// terms).
 pub fn layer_wdown(spec: &QwenLayerSpec, n: usize, k: usize) -> f32 {
     let inter = spec.intermediate;
-    let hh = mix3(n as u32, 0xC0DE_0000, 7);
+    let hh = mix3(lkey(spec.salt) ^ n as u32, 0xC0DE_0000, 7);
     let hot = (hh % inter as u32) as usize;
     if k != hot {
         return 0.0;
@@ -4259,5 +4280,124 @@ mod tests {
     fn dump_layer_blob_tmp() {
         let blob = build_layer_blob(&QwenLayerSpec::scaled(), 1);
         std::fs::write("/tmp/opencode/layer_new.blob", &blob).unwrap();
+    }
+
+    #[test]
+    fn layer_salt_contracts() {
+        // STAGE 16 — the per-layer weight salt: salt 0 is the identity
+        // (the single-layer emitters bit-unchanged), salt != 0 gives
+        // DISTINCT weights that keep every algebraic contract.
+        let mut s0 = QwenLayerSpec::scaled();
+        s0.salt = 0;
+        let mut s1 = QwenLayerSpec::scaled();
+        s1.salt = 1;
+        let h = s0.hidden();
+        // (a) the defaults are unsalted
+        assert_eq!(QwenLayerSpec::scaled().salt, 0);
+        assert_eq!(QwenLayerSpec::full_width().salt, 0);
+        // (b) the weights differ across layers (some entry flips)
+        assert!(
+            (0..h * h)
+                .any(|i| layer_wq(&s0, i / h, i % h) != layer_wq(&s1, i / h, i % h)),
+            "salted Wq must differ from salt-0 Wq"
+        );
+        // (c) Wq/Wk: signed permutations — each row exactly one nonzero
+        // in {+-1}, and Wq's head-h block EQUALS Wk's group block (the
+        // diagonal-dominance contract is salt-invariant)
+        for spec in [&s0, &s1] {
+            let hd = spec.head_dim;
+            for n in 0..spec.kv_width() {
+                let row: Vec<f32> = (0..h).map(|k| layer_wk(spec, n, k)).collect();
+                assert_eq!(
+                    row.iter().filter(|&&v| v != 0.0).count(),
+                    1,
+                    "Wk row {n} must be a signed permutation"
+                );
+                assert_eq!(row.iter().sum::<f32>().abs(), 1.0);
+                let g = n / hd;
+                let r = n % hd;
+                let head = g * spec.heads_per_group(); // first Q head of the group
+                let q_row: Vec<f32> = (0..h)
+                    .map(|k| layer_wq(spec, head * hd + r, k))
+                    .collect();
+                assert_eq!(row, q_row, "Wk group block == Wq head block (salted)");
+            }
+            // (d) Wup: <= 8 integer nonzeros per row
+            for n in 0..spec.intermediate {
+                let row: Vec<f32> = (0..h).map(|k| layer_wup(spec, n, k)).collect();
+                assert!(row.iter().filter(|&&v| v != 0.0).count() <= 8);
+                assert!(row.iter().all(|v| v.fract() == 0.0 && v.abs() <= 8.0));
+            }
+            // (e) Wdown: the one-hot dyadic class — exactly one nonzero
+            // per row, a multiple of 1/256
+            for n in 0..h {
+                let row: Vec<f32> = (0..spec.intermediate)
+                    .map(|k| layer_wdown(spec, n, k))
+                    .collect();
+                assert_eq!(row.iter().filter(|&&v| v != 0.0).count(), 1);
+                let hot = row.iter().copied().find(|&v| v != 0.0).unwrap();
+                assert!((hot * 256.0).fract() == 0.0 && hot.abs() <= 8.0 / 256.0);
+            }
+        }
+    }
+
+    #[test]
+    fn layer_blob_salt_structure() {
+        // the blob STRUCTURE is salt-invariant (same task/barrier/
+        // descriptor counts; only the constant weight bytes differ)
+        let mut s0 = QwenLayerSpec::scaled();
+        s0.salt = 0;
+        let mut s7 = QwenLayerSpec::scaled();
+        s7.salt = 7;
+        let b0 = build_layer_blob(&s0, 1);
+        let b7 = build_layer_blob(&s7, 1);
+        assert_ne!(b0, b7, "salted blob bytes must differ");
+        let e0 = crate::elf::ElfFile::parse(&b0).unwrap();
+        let e7 = crate::elf::ElfFile::parse(&b7).unwrap();
+        for sec in [
+            "task.dpu.invariant.0.0",
+            "task.dpu.variant.0.0",
+            "task.shave.invocation.0.0",
+            "task.dma.0.0",
+            "task.dma.0.1",
+            "program.managedBarrier",
+            "program.workItem",
+        ] {
+            assert_eq!(
+                e0.find(sec).unwrap().data.len(),
+                e7.find(sec).unwrap().data.len(),
+                "section {sec} must be salt-invariant"
+            );
+        }
+    }
+
+    #[test]
+    fn layer_reference_chain() {
+        // STAGE 16 — the CHAINED reference: layer 1's res2 feeds layer
+        // 2's token; each layer maintains its OWN window. Random
+        // fractional inputs (the expf-pin gate class, strict off).
+        let mut s0 = QwenLayerSpec::scaled();
+        s0.salt = 0;
+        let mut s1 = QwenLayerSpec::scaled();
+        s1.salt = 1;
+        let to_f16 = crate::workload_dpu::f32_to_f16_bits_generic_pub;
+        let x: Vec<u16> = (0..s0.hidden())
+            .map(|i| to_f16(0.5 + (i % 7) as f32 * 0.25))
+            .collect();
+        let mut kv0 = vec![0u16; s0.kv_elems()];
+        let mut kv1 = vec![0u16; s1.kv_elems()];
+        let cos = layer_cos_row(&s0, 0);
+        let sin = layer_sin_row(&s0, 0);
+        let mask = layer_mask_rows(&s0, 0, 1);
+        let out0 = layer_reference_chunk(&s0, 0, 1, &[x.clone()], &mut kv0, &[cos.clone()], &[sin.clone()], &mask, false);
+        let out1 = layer_reference_chunk(&s1, 0, 1, &[out0.1.clone()], &mut kv1, &[cos], &[sin], &mask, false);
+        // the two layers computed different transforms on their own
+        // inputs; the chain output differs from layer 1's
+        assert_ne!(out0.1, out1.1, "salted layers must transform differently");
+        assert_ne!(out0.1, out1.1.clone());
+        // each window carries its own layer's K/V rows (the salts
+        // differ, so at least some rows must differ)
+        assert_ne!(kv0, kv1, "per-layer windows are independent");
+        assert!(out1.1.iter().zip(out0.1.iter()).any(|(a, b)| a != b));
     }
 }
