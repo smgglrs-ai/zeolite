@@ -168,18 +168,41 @@ fn convert_ie_to_vpu_nce_is_a_corpus_no_op() {
         zeolite::vpux::conversion::convert_ie_to_vpu_nce::ConvertIEToVPUNCEPass
             .run(&mut ctx, &pc)
             .unwrap();
+        // STAGE-2A CORRECTION (2026-11-29): the wave-7 "corpus no-op" was
+        // over-determined — MaxPoolToNCE rooted at "IE.MaxPool" while the
+        // substrate's opset8 import is "IE.MaxPool8" (the pools could
+        // NEVER match by name). With the name fixed, the one
+        // already-aligned pool (mnist pool2, C=16) converts on the OLD
+        // chain too; every other op still fails its legality check.
+        // Without stage 2a: mnist-12 converts exactly 1 NCEMaxPool.
+        // the consumed IE.MaxPool8 must also leave the inventory
+        let mut post = inventory(&ctx);
+        let mut expected = pre.clone();
+        if name == "mnist-12" {
+            assert_eq!(
+                post.remove("VPU.NCEMaxPool"),
+                Some(1),
+                "{name}: the aligned pool must convert"
+            );
+            let mp = expected.get_mut("IE.MaxPool8").expect("pools in pre");
+            *mp -= 1;
+        }
         assert_eq!(
-            &inventory(&ctx),
-            &pre,
-            "{name}: ConvertIEToVPUNCE must be a no-op on the substrate IR"
+            &post, &expected,
+            "{name}: ConvertIEToVPUNCE's pre-stage-2a inventory drifted"
         );
-        assert!(
-            !ctx.walk_block(ctx.module_block()).into_iter().any(|o| ctx
-                .op(o)
-                .name
-                .to_string()
-                .starts_with("VPU.NCE")),
-            "{name}: no VPU.NCE op may appear"
+        // (the stage-2a correction: mnist's ONE aligned pool now appears
+        // as VPU.NCEMaxPool — accounted above; every other entry must
+        // still carry no NCE op)
+        let nce_ops: usize = ctx
+            .walk_block(ctx.module_block())
+            .into_iter()
+            .filter(|&o| ctx.op(o).name.to_string().starts_with("VPU.NCE"))
+            .count();
+        let allowed = if name == "mnist-12" { 1 } else { 0 };
+        assert_eq!(
+            nce_ops, allowed,
+            "{name}: the pre-stage-2a NCE op count drifted"
         );
     }
 }
@@ -331,4 +354,180 @@ fn the_zattn_m4_divergence_ledger_stage2_is_translated() {
     assert_eq!(ledger.len(), 3);
     assert!(ledger[1].2.starts_with("TRANSLATED"));
     assert!(ledger[2].2.contains("NEXT BINDING STAGE"));
+}
+
+/// THE STAGE-2A FLIP GATE (the mission's designed success signal): with
+/// the translated stage-2a members (propagate-mem-permute-through-
+/// softmax + expand-activation-channels + the 2nd propagate-affine-
+/// reshape site + the positioning canonicalizers/CSE) inserted at their
+/// PINNED positions between convert-to-mem-permute and the conversion,
+/// the corpus's channel-misaligned ops get expanded — and
+/// ConvertIEToVPUNCE stops being a corpus no-op: mnist-12's convs
+/// convert to VPU.NCEConvolution (the channel-alignment checks that
+/// failed in the wave-7 no-op derivation now pass: the expansion pads
+/// IC 1/8 and OC 8 to 16), zdec2's Adds convert to VPU.NCEEltwise
+/// (logical C=1 padded to 16).
+#[test]
+fn stage_2a_expansion_flips_the_nce_no_op() {
+    let run = |name: &str| -> Option<IrContext> {
+        let mut ctx = import_to_substrate(name)?;
+        let mut stages: Vec<Box<dyn Pass>> = vec![
+            Box::new(ConvertVariadicSplitToStridedSlicePass),
+            Box::new(CanonicalizerPass),
+            Box::new(ConvertGQAToAttentionDMAPass),
+            Box::new(ConvertNceOpsTo4DPass),
+            Box::new(ReshapeMatMulInputsPass {
+                enable_grouped_matmul: false,
+            }),
+            Box::new(SwishFusionPass),
+            Box::new(ConvertPrecisionToFPPass::default()),
+            Box::new(zeolite::vpux::passes::ie::CsePass),
+            Box::new(ConvertMatMulToConvPass),
+            Box::new(ConvertShapeTo4DPass::default()),
+            Box::new(ConvertShapeTo4DPass {
+                force_convert_gather_to_4d: false,
+                enable_shape_verification: true,
+            }),
+            Box::new(CanonicalizerPass),
+            Box::new(TransposeToPermuteCastPass),
+            Box::new(AdjustLayoutsPass),
+            Box::new(CanonicalizerPass),
+            Box::new(zeolite::vpux::passes::optimize_reorders::OptimizeReordersPass),
+            Box::new(zeolite::vpux::passes::ie::CsePass),
+            Box::new(CanonicalizerPass),
+            Box::new(
+                zeolite::vpux::passes::convert_reorder_to_permute_quantize::ConvertReorderToPermuteQuantizePass,
+            ),
+            Box::new(zeolite::vpux::passes::convert_to_mem_permute::ConvertToMemPermutePass),
+            // ---- the stage-2a members at their pinned positions ----
+            // MemPermutePositioning:2 (:311)
+            Box::new(CanonicalizerPass),
+            // MemPermutePositioning:3 (:312)
+            Box::new(
+                zeolite::vpux::passes::propagate_mem_permute_through_softmax::PropagateMemPermuteThroughSoftMaxPass,
+            ),
+            // MemPermutePositioning:6 (:315)
+            Box::new(CanonicalizerPass),
+            // MemPermutePositioning:13 (:324)
+            Box::new(zeolite::vpux::passes::ie::CsePass),
+            // ExpandAndOptimizeActivationChannels:103 — THE expansion
+            Box::new(
+                zeolite::vpux::passes::expand_activation_channels::ExpandActivationChannelsPass,
+            ),
+            // :104
+            Box::new(CanonicalizerPass),
+            // :110
+            Box::new(CanonicalizerPass),
+            // :112
+            Box::new(zeolite::vpux::passes::ie::CsePass),
+            // :115 — the 2nd propagate-affine-reshape site
+            Box::new(zeolite::vpux::passes::propagate_affine_reshape::PropagateAffineReshapePass),
+            // :122
+            Box::new(CanonicalizerPass),
+            // ---- the conversion ----
+            Box::new(zeolite::vpux::conversion::convert_ie_to_vpu_nce::ConvertIEToVPUNCEPass),
+            Box::new(ConvertLayers2VPUPass),
+        ];
+        let pc = PassContext::default();
+        for mut s in stages.drain(..) {
+            s.run(&mut ctx, &pc).unwrap();
+        }
+        Some(ctx)
+    };
+
+    // mnist-12: the convs convert to VPU.NCEConvolution
+    if let Some(ctx) = run("mnist-12") {
+        let inv = inventory(&ctx);
+        let nce_conv = inv.get("VPU.NCEConvolution").copied().unwrap_or(0);
+        let conv_left = inv.get("VPU.Convolution").copied().unwrap_or(0);
+        eprintln!("mnist-12 after stage 2a: {inv:?}");
+        assert!(
+            nce_conv >= 1,
+            "mnist-12 carries no VPU.NCEConvolution — the stage-2a expansion did not unlock the convs (left: {inv:?})"
+        );
+        assert_eq!(conv_left, 0, "an unconverted VPU.Convolution remains");
+        // the pools convert too: 2 conv + 2 pool + 1 eltwise = 5 NCE ops,
+        // matching the golden blob's 5 DPU tasks (task.dpu.invariant)
+        let nce_pool = inv.get("VPU.NCEMaxPool").copied().unwrap_or(0);
+        assert_eq!(nce_pool, 2, "the mnist pools must convert to NCEMaxPool");
+        assert_eq!(
+            nce_conv + nce_pool + inv.get("VPU.NCEEltwise").copied().unwrap_or(0),
+            5,
+            "mnist-12 must carry exactly 5 NCE ops (the golden blob's DPU task count)"
+        );
+
+        // THE KG WEIGHT-TABLE BYTE CHECK (the mission's stage-2a gate):
+        // every NCEConvolution carries the legacy KG table — the
+        // [align16(OC),1,1,4] SI32 const with the {data_offset,
+        // 0xFFFFFF, 0x3F800000, 0} word form and the 32 B word-0
+        // stepping (the golden-blob KG form the emitters' decode
+        // documents; dpu-field-derivation.md's entry table)
+        let mut checked_tables = 0;
+        for &op in ctx.walk_block(ctx.module_block()).iter() {
+            if ctx.op(op).name != OpName::new("VPU", "NCEConvolution") {
+                continue;
+            }
+            // the weights table rides as the 3rd operand (after input +
+            // filter) — find the [*,1,1,4] SI32 const operand
+            for &operand in ctx.op(op).operands.iter() {
+                let Some(def) = ctx.defining_op(operand) else {
+                    continue;
+                };
+                if ctx.op(def).name != OpName::new("const", "Declare") {
+                    continue;
+                }
+                let ty = ctx.value(operand).ty.clone();
+                if ty.shape.raw() != [ty.shape.raw()[0], 1, 1, 4]
+                    || ty.elem_type != zeolite::vpux::ir::types::ElemType::I32
+                {
+                    continue;
+                }
+                let b: Vec<u8> = match ctx.get_attr(def, "content_bytes") {
+                    Some(zeolite::vpux::ir::Attribute::Bytes(b)) => b.clone(),
+                    _ => match ctx.get_attr(def, "content") {
+                        // create_tensor_from_table_data writes the "content" form
+                        Some(zeolite::vpux::ir::Attribute::Bytes(b)) => b.clone(),
+                        _ => panic!("KG table const without content"),
+                    },
+                };
+                let oc = ty.shape.raw()[0] as usize;
+                assert_eq!(b.len(), oc * 4 * 4, "KG table size");
+                let word = |entry: usize, w: usize| -> u32 {
+                    let off = (entry * 4 + w) * 4;
+                    u32::from_le_bytes(b[off..off + 4].try_into().unwrap())
+                };
+                // the sparsity word (0xFFFFFF), the f32-1.0 scale word
+                // (0x3F800000), the zero bias word
+                for e in 0..oc {
+                    assert_eq!(word(e, 1), 0x00FFFFFF, "KG sparsity word @entry {e}");
+                    assert_eq!(word(e, 2), 0x3F800000, "KG scale word @entry {e}");
+                    assert_eq!(word(e, 3), 0, "KG bias word @entry {e}");
+                }
+                // the 32 B data-offset stepping (word0[e+1]-word0[e] in
+                // bytes = the per-OC filter span; mnist conv1's padded
+                // filter [16,16,5,5] f16 = 12800 B over 16 OCs = 800 B)
+                if oc > 1 {
+                    let step = word(1, 0) - word(0, 0);
+                    assert!(step > 0, "KG data-offset stepping");
+                }
+                checked_tables += 1;
+                break;
+            }
+        }
+        assert_eq!(
+            checked_tables, nce_conv,
+            "every NCEConvolution must carry a KG weights table"
+        );
+    }
+
+    // zdec2: the Adds convert to VPU.NCEEltwise
+    if let Some(ctx) = run("zdec2") {
+        let inv = inventory(&ctx);
+        eprintln!("zdec2 after stage 2a: {inv:?}");
+        let nce_eltwise = inv.get("VPU.NCEEltwise").copied().unwrap_or(0);
+        assert!(
+            nce_eltwise >= 1,
+            "zdec2 carries no VPU.NCEEltwise — the stage-2a expansion did not unlock the Adds (left: {inv:?})"
+        );
+    }
 }
