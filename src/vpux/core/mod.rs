@@ -13,6 +13,7 @@
 
 pub mod async_deps_info;
 pub mod barrier_info;
+pub mod control_edge_generator;
 pub mod control_edges;
 pub mod cycle_cost_info;
 pub mod execution_group_analysis;
