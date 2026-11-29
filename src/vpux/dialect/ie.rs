@@ -216,6 +216,7 @@ pub fn create_or_fold_reshape(
         // reshape.cpp:129-132 — the folded const carries the same content
         // window with the reshaped type (materializeConstant at `loc`).
         let content = ctx.op(decl).attrs.get("content").cloned();
+        let content_bytes = ctx.op(decl).attrs.get("content_bytes").cloned();
         let new = crate::vpux::ir::create_op_at(
             ctx,
             OpName::new("const", "Declare"),
@@ -226,6 +227,9 @@ pub fn create_or_fold_reshape(
         );
         if let Some(c) = content {
             ctx.set_attr(new, "content", c);
+        }
+        if let Some(cb) = content_bytes {
+            ctx.set_attr(new, "content_bytes", cb);
         }
         return ctx.op(new).results[0];
     }
@@ -266,6 +270,7 @@ pub fn create_or_fold_convert(
     let out_ty = NdType::new(in_ty.shape.clone(), in_ty.order, dst_elem, in_ty.mem_kind);
     if let Some(decl) = const_declare_result(ctx, input) {
         let content = ctx.op(decl).attrs.get("content").cloned();
+        let content_bytes = ctx.op(decl).attrs.get("content_bytes").cloned();
         let new = crate::vpux::ir::create_op_at(
             ctx,
             OpName::new("const", "Declare"),
@@ -276,6 +281,9 @@ pub fn create_or_fold_convert(
         );
         if let Some(c) = content {
             ctx.set_attr(new, "content", c);
+        }
+        if let Some(cb) = content_bytes {
+            ctx.set_attr(new, "content_bytes", cb);
         }
         return ctx.op(new).results[0];
     }

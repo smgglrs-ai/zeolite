@@ -33,6 +33,7 @@
 use crate::vpux::ir::{IrContext, OpName};
 
 pub mod conversion;
+pub mod convert_precision_to_fp;
 pub mod convert_shape_to_4d;
 pub mod drivers;
 pub mod ie;

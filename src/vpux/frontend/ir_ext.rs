@@ -270,6 +270,20 @@ impl IeModule<'_> {
                         },
                         IeAttr::I64Array(xs) => crate::vpux::ir::Attribute::IntArray(xs.clone()),
                         IeAttr::Str(s) => crate::vpux::ir::Attribute::Str(s.clone()),
+                        // const.ContentAttr — the Opaque print form rides
+                        // as "content"; the raw byte window rides as
+                        // "content_bytes" (the payload isSplat/clamp and
+                        // the const-folding waves read).
+                        IeAttr::Content(c) => {
+                            b.ctx().set_attr(
+                                sop,
+                                "content_bytes",
+                                crate::vpux::ir::Attribute::Bytes(c.as_slice().to_vec()),
+                            );
+                            // keep the pre-Bytes print form
+                            // ("Content(Content(N bytes @ off))")
+                            crate::vpux::ir::Attribute::Opaque(format!("Content({c:?})"))
+                        }
                         other => crate::vpux::ir::Attribute::Opaque(format!("{other:?}")),
                     };
                     b.ctx().set_attr(sop, k, attr);

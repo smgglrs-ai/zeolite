@@ -148,6 +148,9 @@ pub enum Attribute {
     IntArray(Vec<i64>),
     /// ArrayAttr of strings.
     StrArray(Vec<String>),
+    /// Raw const-content bytes (Const::ContentAttr's data window) — the
+    /// payload the const-folding paths (isSplat, clamp checks) read.
+    Bytes(Vec<u8>),
     /// Attributes not yet modeled by a typed form — carried without loss.
     Opaque(String),
 }

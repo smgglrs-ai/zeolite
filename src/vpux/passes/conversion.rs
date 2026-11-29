@@ -558,9 +558,20 @@ impl<'c> ConversionDriver<'c> {
         patterns: Vec<Box<dyn ConversionPattern>>,
     ) -> Result<(), String> {
         let mut patterns = patterns;
-        // benefit-ordered, ties in registration order (stable sort desc —
-        // the substrate PatternSet convention).
-        patterns.sort_by(|a, b| b.benefit().cmp(&a.benefit()));
+        // benefit-ordered (descending); ties prefer OP-SPECIFIC patterns
+        // over match-any — PatternApplicator.cpp:155-169 interleaves the
+        // two lists by benefit with a strict <, so the op-specific
+        // pattern wins a tie; registration order within a group (stable
+        // sort).
+        patterns.sort_by(|a, b| {
+            b.benefit().cmp(&a.benefit()).then_with(|| {
+                match (a.root_op().is_some(), b.root_op().is_some()) {
+                    (true, false) => std::cmp::Ordering::Less,
+                    (false, true) => std::cmp::Ordering::Greater,
+                    _ => std::cmp::Ordering::Equal,
+                }
+            })
+        });
 
         let to_convert = self.ctx.walk_block(block);
         for op in to_convert {

@@ -11,6 +11,7 @@
 use crate::vpux::dialect::ie;
 use crate::vpux::ir::rewriter::{PatternRewriter, PatternSet, RewritePattern};
 use crate::vpux::ir::{Attribute, BlockId, IrContext, OpId, OpName, ValueId};
+use crate::vpux::passes::convert_precision_to_fp::ConvertPrecisionToFPPass;
 use crate::vpux::passes::convert_shape_to_4d::ConvertShapeTo4DPass;
 use crate::vpux::passes::drivers;
 use crate::vpux::passes::{Pass, PassContext, PassError, UntranslatedPass};
@@ -794,9 +795,9 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
     ] {
         v.push(gap(id, cite));
     }
-    // :226-231 — AdjustPrecision + ConvertAssignReadValue (corpus f16 →
-    // convert-precision-to-fp fires only on mnist-12; recorded gap)
-    v.push(gap("IE.convert-precision-to-fp", "dialect/IE/transforms/passes/convert_precision_to_fp.cpp (FIRES on mnist-12: f32→f16 — priority next increment)"));
+    // :226-231 — AdjustPrecision + ConvertAssignReadValue
+    // (convert-precision-to-fp FIRES on mnist-12: f32→f16)
+    v.push(pass(ConvertPrecisionToFPPass::default()));
     v.push(gap(
         "IE.convert-precision-to-i32",
         "dialect/IE/transforms/passes/convert_precision_to_i32.cpp",

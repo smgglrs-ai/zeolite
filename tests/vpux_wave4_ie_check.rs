@@ -24,6 +24,7 @@ use std::path::PathBuf;
 use zeolite::vpux::frontend::ie::{import_network, ImportNetworkConfig};
 use zeolite::vpux::frontend::ov_ir::read_model;
 use zeolite::vpux::ir::{IrContext, OpId};
+use zeolite::vpux::passes::convert_precision_to_fp::ConvertPrecisionToFPPass;
 use zeolite::vpux::passes::convert_shape_to_4d::ConvertShapeTo4DPass;
 use zeolite::vpux::passes::ie::{
     build_ie_pipeline_40xx, ConvertMatMulToConvPass, ConvertVariadicSplitToStridedSlicePass,
@@ -99,6 +100,10 @@ fn translated_stages() -> Vec<Stage> {
             pass: Box::new(SwishFusionPass),
         },
         Stage {
+            name: "AdjustPrecision: convert-precision-to-fp",
+            pass: Box::new(ConvertPrecisionToFPPass::default()),
+        },
+        Stage {
             name: "OperationConversion: cse",
             pass: Box::new(zeolite::vpux::passes::ie::CsePass),
         },
@@ -150,6 +155,9 @@ fn zdec2_swish_fusion_fires_and_the_rest_are_provable_noops() {
                 d, "const.Declare: 32->20",
                 "zdec2 operation-conversion CSE delta"
             );
+        } else if s.name.contains("convert-precision-to-fp") {
+            // all-f16 graph — the identity conversion, every op legal
+            assert_eq!(d, "", "zdec2 convert-precision-to-fp delta");
         } else if s.name.contains("convert-shape-to-4d") {
             // ConvertToEfficientOps: convert-shape-to-4d
             // (pipelines.cpp:477) — the universal 4D-ification. Derived
@@ -227,13 +235,69 @@ fn zattn_and_mnist_translated_stage_deltas() {
     //   bias consts (target cast -> folded const each; input already 4D,
     //   output reshape identity-folds); the fc MatMul and the final Add
     //   convert like zdec2's (+4 R +1 C and +2 R +1 C).
-    let expect: &[(&str, &str)] = &[
-        ("zattn-m4", "IE.Reshape: 0->4, const.Declare: 1->2"),
-        ("zattn-rope", ""),
-        ("zattn-gqa-rot", ""),
-        ("mnist-12", "IE.Reshape: 2->8, const.Declare: 8->11"),
+    // (stage-name suffix, per-entry expected delta) — each entry runs the
+    // full translated stage list over a fresh import; stages not named
+    // here must be no-ops.
+    let expect: &[(&str, &str, &str)] = &[
+        ("convert-precision-to-fp", "zattn-m4", ""),
+        ("convert-precision-to-fp", "zattn-rope", ""),
+        ("convert-precision-to-fp", "zattn-gqa-rot", ""),
+        (
+            // mnist f32→f16: the 6 f32 DATA consts (conv weights x2,
+            // biases x2, fc weight, fc bias) each feed exactly one
+            // f32-typed op whose target cast materializes through
+            // createOrFold<IE::ConvertOp> — folding the const
+            // (convert.cpp:63-65) into a new f16 const.Declare at
+            // "<name>.converted_to_f16". The 2 i64 Reshape-shape consts
+            // are not converted (the fp16 elem conversion touches only
+            // f32/f64/i8). The OLD f32 consts stay DEAD (dialect
+            // conversion does not DCE) -> +6. No IE.Convert ops survive.
+            "convert-precision-to-fp",
+            "mnist-12",
+            "const.Declare: 8->14",
+        ),
+        (
+            "convert-shape-to-4d",
+            "zattn-m4",
+            // the 2D MatMul converts — 2 target casts (the lhs arg + the
+            // rhs CONST, the latter folding into a reshaped const.Declare)
+            // + reshape_lhs + reshape_rhs + reshape_out
+            "IE.Reshape: 0->4, const.Declare: 1->2",
+        ),
+        (
+            "convert-shape-to-4d",
+            "zattn-rope",
+            // the single RoPE is all-4D (input AND cos/sin are [1,1,1,N]
+            // block args) — legal, no-op
+            "",
+        ),
+        (
+            "convert-shape-to-4d",
+            "zattn-gqa-rot",
+            // GroupQueryAttention is not in the dynamic-legality table
+            // (legal IE dialect op) — no-op until the attention chain
+            // (convert-gqa-to-attention-dma + decompose-attention) lands
+            "",
+        ),
+        (
+            // post-precision the shapes are unchanged (elem-only
+            // conversion), so the 4D-ification deltas are the pre-
+            // precision ones: the two conv Adds fold their bias target
+            // casts into consts (+2 C), the fc MatMul (+4 R +1 C) and
+            // the final Add (+2 R +1 C).
+            "convert-shape-to-4d",
+            "mnist-12",
+            "IE.Reshape: 2->8, const.Declare: 14->17",
+        ),
     ];
-    for (name, want) in expect {
+    // per entry: the firing stages' expected deltas; everything else
+    // no-op
+    let mut per_entry: std::collections::BTreeMap<&str, Vec<(&str, &str)>> =
+        std::collections::BTreeMap::new();
+    for (stage, name, want) in expect {
+        per_entry.entry(name).or_default().push((stage, want));
+    }
+    for (name, wants) in per_entry {
         let Some(mut ctx) = import_to_substrate(name) else {
             eprintln!("{name}: corpus absent, skipping");
             continue;
@@ -243,14 +307,13 @@ fn zattn_and_mnist_translated_stage_deltas() {
             s.pass.run(&mut ctx, &PassContext::default()).unwrap();
             let post = inventory(&ctx);
             let d = delta(&pre, &post);
-            if s.name.contains("convert-shape-to-4d") {
-                assert_eq!(&d, want, "{name}: convert-shape-to-4d delta");
-            } else {
-                assert_eq!(
+            match wants.iter().find(|(stage, _)| s.name.contains(stage)) {
+                Some((stage, want)) => assert_eq!(&d, want, "{name}: {stage} delta"),
+                None => assert_eq!(
                     d, "",
                     "{name}: {} must be a no-op (inventory drift)",
                     s.name
-                );
+                ),
             }
         }
     }
@@ -270,7 +333,7 @@ fn pinned_pipeline_reaches_the_recorded_gaps_in_order() {
             translated += 1;
         }
     }
-    assert_eq!(translated, 7, "the translated subset shrank");
+    assert_eq!(translated, 8, "the translated subset shrank");
     // the pinned prefix order (NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198)
     assert_eq!(
         &names[..4],
