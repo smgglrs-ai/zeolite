@@ -473,7 +473,7 @@ fn handle_consecutive_ones(
 /// REFERENCE to the outer loop index — `++minimum.shapeIdx` advances
 /// `inIdx` or `outIdx` of the enclosing for loop; modeled here by the
 /// (is_in_side) flag.
-fn create_reassociation_map(in_shape: &[i64], out_shape: &[i64]) -> Option<Vec<Vec<i64>>> {
+pub fn create_reassociation_map(in_shape: &[i64], out_shape: &[i64]) -> Option<Vec<Vec<i64>>> {
     let (in_size, out_size) = (in_shape.len(), out_shape.len());
     let next_dim_is_one =
         |shape: &[i64], index: usize| index + 1 < shape.len() && shape[index + 1] == 1;
@@ -568,7 +568,7 @@ fn create_reassociation_map(in_shape: &[i64], out_shape: &[i64]) -> Option<Vec<V
 /// `inPerm` order pushing their mapped output dims; the input dim order
 /// must not switch on repeated output dims; the result must be a
 /// duplicate-free permutation.
-fn infer_affine_reshape_output_layout(
+pub fn infer_affine_reshape_output_layout(
     in_perm: &[crate::vpux::ir::types::Dim],
     dim_mapping: &[Vec<i64>],
 ) -> Option<DimsOrder> {

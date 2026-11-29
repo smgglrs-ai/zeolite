@@ -43,6 +43,7 @@ pub mod convert_shape_to_4d;
 pub mod drivers;
 pub mod ie;
 pub mod optimize_reorders;
+pub mod propagate_affine_reshape;
 pub mod propagate_transpose;
 pub mod transpose_to_permute_cast;
 

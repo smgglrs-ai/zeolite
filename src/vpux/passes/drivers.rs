@@ -149,6 +149,16 @@ pub fn walk_and_apply_patterns(
 /// `max_iterations`) — the same fixpoint for confluent pattern sets; the
 /// visit ORDER across rounds can differ when several patterns match one
 /// op in sequence (recorded judgment, same as the canonicalizer's).
+/// The driver ALSO erases trivially-dead ops (the processWorklist
+/// trivially-dead branch — GreedyPatternRewriteDriver.cpp pops an op
+/// with all-unused results and erases it); modeled as the local-DCE
+/// sweep after each round (the same form the canonicalizer driver
+/// uses). FIXED 2026-11-29: the driver previously left the orphans the
+/// move-through rewrites produce (dead ARs/Reorders pinning inventories
+/// and blocking the IE->VPU conversion) — the wave-4-era "the greedy
+/// driver does not DCE" judgment is corrected here, re-derived pins
+/// follow (the same driver-bug class as collect_ops_for_patterns'
+/// root-None drop).
 pub fn apply_patterns_greedily(
     ctx: &mut IrContext,
     block: crate::vpux::ir::BlockId,
@@ -163,6 +173,7 @@ pub fn apply_patterns_greedily(
             break;
         }
         changed_any = true;
+        run_local_dce(ctx, block);
     }
     Ok(changed_any)
 }

@@ -342,7 +342,7 @@ impl RewritePattern for MoveTransposeThroughMultiply {
 
 /// The IE ops carrying the IE_EltwiseOp trait (the ops_interfaces.td:347
 /// NativeOpTrait census over the IE ops .td files).
-const ELTWISE_TRAIT_OPS: &[&str] = &[
+pub const ELTWISE_TRAIT_OPS: &[&str] = &[
     "Abs",
     "Acos",
     "Acosh",
@@ -791,19 +791,14 @@ mod tests {
         }
         run_pass(&mut ctx);
         let names = op_names(&ctx, body);
-        // NOTE the reference only does replaceAllUsesWith (:79), leaving
-        // the orig SoftMax trivially dead; this substrate's replace_op
-        // erases it (recorded judgment — the pattern is a corpus no-op,
-        // the difference is unobservable in the gates)
+        // NOTE the reference only does replaceAllUsesWith (:79); the
+        // greedy driver's trivially-dead erasure (drivers.rs, the
+        // 2026-11-29 fix) removes the orphaned ORIGINAL Transpose —
+        // re-derived pin (the pattern is a corpus no-op, the difference
+        // is unobservable in the gates)
         assert_eq!(
             names,
-            vec![
-                "IE.Add",
-                "IE.Transpose",
-                "IE.SoftMax",
-                "IE.Transpose",
-                "func.return"
-            ]
+            vec!["IE.Add", "IE.SoftMax", "IE.Transpose", "func.return"]
         );
         // the new softmax reads the pre-transpose input with the remapped
         // axis (3 -> 2)
@@ -947,15 +942,11 @@ mod tests {
         }
         run_pass(&mut ctx);
         let names = op_names(&ctx, body);
+        // the orphaned original Transpose is erased by the greedy
+        // driver's trivially-dead sweep (drivers.rs, 2026-11-29 fix)
         assert_eq!(
             names,
-            vec![
-                "IE.Add",
-                "IE.Transpose",
-                "IE.Swish",
-                "IE.Transpose",
-                "func.return"
-            ]
+            vec!["IE.Add", "IE.Swish", "IE.Transpose", "func.return"]
         );
         let ops = ctx.walk_block(body);
         let sw = ops
