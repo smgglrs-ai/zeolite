@@ -1478,3 +1478,43 @@ stack: byte-identical blobs on a fixed corpus at the same compile time.
   docs/vpux-translation.md §5. Gates: 397 tests green, `zeolite blob`
   sha256 unchanged, fmt clean.
 
+
+## Stage 21 — THE RING-DISCIPLINE CRACK (the translated scheduler's first payoff)
+
+**LANDED (2026-11-29, branch stage21-ringcrack).** The §8.4.1 mechanism
+statement (wave 4: running the translated barrier_info/scheduler
+machinery on our FFN region reproduced the real compiler's ring
+geometry — 64 reals, stride 63-67, 5-6-deep chains, 64-entry bootstrap,
+paced enqueues) cashed in: the hand-rolled emitters' barrier pool now
+carries the ring discipline, and **the 88-chunk FFN boundary is broken
+— the real 8960 FFN runs in-layer BIT-EXACT** (layer-full default;
+layer-real/model-real --layers 28/token-real/prompt-real all
+untruncated; docs/layer.md §8.4.2 for the full record).
+
+- **The hybrid ring** (workload_layer.rs + workload_shave_act.rs):
+  round-1 stays the identity bootstrap of the first 96 VIDs; round-2+
+  recycles a 64-real ring (4..67) with stride 64 — next_same successors
+  inside the firmware's ~91-entry config-programming reach where the
+  old 92-stride map placed them exactly past it. Plus distributed WI
+  enqueues (the FFN work-item trio enqueues at the last PV head's
+  barrier; ZEOLITE_LAYER_PACE=0 bisects; ZEOLITE_LAYER_RING=0 restores
+  the old map with its stage-18 probes).
+- **The one new mechanism found**: the PURE ring (bootstrap 68, stride
+  64 from VID 4) fails at every width — a parked DMA fill waiting real
+  r is released by whatever config is installed on r at poll time
+  (early-release hazard); the hybrid's identity round-1 keeps every
+  early-polled fill on its OWN config, exactly like the old map. The
+  compiler avoids the same hazard with paced fills (the WLM page
+  split's per-page enqueue DMAs; `start_after`/`clean_after` are
+  documented MEANINGLESS under WLM — barrier_computation.cpp /
+  unroll_fetch_task_ops.cpp:104).
+- **The lm_head stretch, characterized**: the ring generalizes to the
+  standalone streamed GEMV — 384 chunks in one job BIT-EXACT on the
+  exact head shape [1,1536]x[1536,61440]@160 (40.4% of the vocab);
+  the old cap was ~120 chunks. The full-vocab head is no longer
+  barrier-blocked — the blocker is the CMX task-list x slot-size
+  product (~576 B/chunk of descriptor lists vs the 480-KB slot pair).
+  The full head is a 3-pane streaming job — the recorded follow-up.
+- Gates: 627 lib tests + integration green; `zeolite blob` sha256
+  795525b2...c96 UNCHANGED; the full no-regression battery in
+  docs/layer.md §8.5.

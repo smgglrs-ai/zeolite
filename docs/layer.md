@@ -467,21 +467,25 @@ ZEOLITE_LAYER_POOLSKIP, ZEOLITE_LAYER_NOROOT, ZEOLITE_LAYER_BOOTSTRAP,
 ZEOLITE_LAYER_EWAIT (FFN hang localization), and the 32-entry DPU
 profiling-buffer dump on failure.
 
-### 8.4 The FFN boundary — the honest constraint
+### 8.4 The FFN boundary — CRACKED (stage 21; the historical constraint below)
+
+**The boundary is broken (2026-11-29, §8.4.2): the ring-discipline pool
+assignment runs the REAL 8960 FFN in-layer bit-exact — `layer-full`
+defaults to the full width, and layer-real/model-real/token-real/
+prompt-real run the untruncated FFN.** The historical record:
 
 The real 8960 intermediate needs ≥ 104 chunks at every CMX-legal slot
 size (Wup@160 = 56 + Wdown@48/64 = 48/64; bigger chunks overflow the
-slot pair past the workspace). **The maximum legal in-layer FFN is
+slot pair past the workspace). **The maximum legal in-layer FFN WAS
 intermediate 7040** — Wup@176×40 + Wdown@32×48 = exactly 88 chunks,
-78.6% of the real width — and it is what `layer-full` runs by default
-(ZEOLITE_LAYER_INTER=8960 restores the real width and hits the
-boundary; the full-width FFN itself is hardware-proven as the
-standalone rung-1b blob, 1536→8960→Swish→8960→1536 bit-exact). The
+78.6% of the real width — and it was what `layer-full` ran by default
+(ZEOLITE_LAYER_INTER=7040 restores the historical truncation). The
 attention block — the hard part to scale — is at 100% real dims.
 Stage 18 re-derived the boundary as the FFN barrier-span law (§8.3.1)
-— it is a property of our reuse geometry, not a hardware limit (the
-compiler's own 404-barrier geometry runs), so the crack is a
-scheduling-geometry change, recorded for the npu_compiler translation.
+— it was a property of the old reuse geometry, not a hardware limit
+(the compiler's own 404-barrier geometry runs), and the crack was the
+scheduling-geometry change (§8.4.2) predicted by the npu_compiler
+translation's mechanism statement (§8.4.1).
 
 ### 8.4.1 THE MECHANISM STATEMENT — what the real scheduler does differently (stage 20, wave 4)
 
@@ -553,29 +557,111 @@ scheduler increment; without it the translated core schedules data ops
 just-in-time). Neither affects the barrier-geometry conclusions, which
 depend only on the dependency structure and the ring discipline.
 
+### 8.4.2 THE CRACK (stage 21, 2026-11-29) — the 88-chunk boundary is broken, the real 8960 FFN runs
+
+**LANDED.** The emitters' barrier pool assignment now carries the ring
+discipline — and the full-width FFN (intermediate 8960, 120 streamed
+chunks, barrier span 123 > the old law's 91) executes in-layer
+BIT-EXACT. `layer-full` defaults to 8960 (the real Qwen3-1.5B width;
+`ZEOLITE_LAYER_INTER=7040` restores the historical truncation), and
+layer-real / model-real --layers 28 / token-real / prompt-real all run
+the untruncated FFN.
+
+**The geometry that cracked it — the HYBRID ring** (workload_layer.rs
++ workload_shave_act.rs):
+
+| metric | old map (stage 18) | the hybrid ring (stage 21) |
+|---|---|---|
+| round-1 (bootstrap) | identity, first 96 VIDs | identity, first 96 VIDs (UNCHANGED) |
+| round-2+ reals | 4..95 (92 reals) | **4..67 (the 64-real ring)** |
+| reuse stride | 92 | **64 past the first wrap** |
+| chain depth at 204 VIDs | 2 | **3** |
+| enqueue pacing | single tick | **the FFN trio (Wup/Wdown/res2 work items) enqueues at the last PV head's barrier** — causally strictly before every barrier they wait; the SHV work item stays at the tick (its rms1 invocation waits b_in) |
+
+The first wrap keeps stride 92 (round-2 starts at VID 96 = bootstrap
+size + 4); every successor past that is 64 VIDs ahead — inside the
+firmware's ~91-entry config-programming reach (§8.3.1), where the old
+map placed round-2 configs exactly past it. ZEOLITE_LAYER_RING=0
+bisects back to the old map (its stage-18 probes intact);
+ZEOLITE_LAYER_PACE=0 bisects the enqueue pacing; ZEOLITE_LAYER_
+RING=pure reproduces the FAILED pure ring (below).
+
+**Why the pure ring fails — the early-release hazard (hardware-found,
+the one new mechanism this stage):** the faithful BarrierSimulator
+geometry (bootstrap 68, stride 64 from VID 4) deterministically
+corrupts the Wo chunks 2+ at EVERY width — including the previously
+passing 7040. A parked DMA fill waiting real r is released by the
+FIRING of whatever config is installed on r at poll time: the pure
+ring puts Wo's chunk barriers (VIDs 68+) onto reals 4.. whose round-1
+configs (b_rms1, the Wq chain) are still armed when the engine polls
+Wo's early fills — the fill releases at b_rms1's firing and clobbers
+the KG slots. The old map never hit this because its round-1 identity
+bootstrap makes every early-polled fill wait its OWN config, and its
+recycled reals are only waited by deep-FFN fills polled long after the
+round-1 configs fired. The hybrid keeps exactly that property and
+changes only the reuse stride — the compiler's own answer to the same
+hazard is pacing the fills out of the engine's early window (the WLM
+page split's per-page enqueue DMAs, barrier_pages_split.cpp — the
+compiler's `barrier_computation.cpp` simulation enforces the same
+invariant, `to_virtual[real] == vid` at consumption time, and its
+`start_after`/`clean_after` fields are documented as MEANINGLESS under
+WLM — the pacing there is the enqueue distribution, which our
+distributed WI enqueues mirror at work-item granularity).
+
+**The new boundary, characterized honestly:** the ring LIFTED the FFN
+span law from 91 to ~131-150, it did not remove it. Bisected with
+ZEOLITE_LAYER_INTER (Wup@160/Wdown chunking as the emitter picks):
+inter 8960 (span 123) / 10240 / 11264 (span 131) PASS; inter 10752
+(span 151) / 11776 (span 191) / 12288+ FAIL — the signature unchanged
+(attn chunks 2+ corrupt). The real model needs only span 123, so the
+8960 gate is solid; the residue is recorded for the wave-5/6 scheduler
+translation (the full barrier_simulator/barrier_computation port with
+paced fills — the recorded path to a boundary-free geometry).
+
+**The standalone streamed-GEMV generalization (the lm_head stretch):**
+the same hybrid ring in workload_shave_act lifts the standalone
+streamed MatMul from its 128-virtual cap (~120 chunks) to **384
+chunks in one job, bit-exact** — proven on the exact token-path head
+shape [1,1536]x[1536,N]@160 with pseudorandom weights: N=61440 (40.4%
+of the 151936 vocab) PASS, N=69120 fails on the CMX task-list assert.
+The full-vocab NPU lm_head is therefore NO LONGER barrier-blocked: the
+new blocker is the CMX task-list x slot-size product (~576 B of
+descriptor list per 160-wide chunk against the 480-KB double-buffered
+slot pair — the full 950-chunk head's lists alone overflow the
+1.44-MiB workspace). The full head is a PANE-STREAMING result: 3 jobs
+of <= 384 chunks cover the vocab, each well inside the proven
+geometry. Recorded follow-up: wire the real lm_head weights + the pane
+loop into the token path (the host head currently costs ~7.1 s/step in
+the debug build — the NPU pane head is the single biggest remaining
+win in the real-model path).
+
 
 ### 8.5 Gates (all on /dev/accel/accel0)
 
 | gate | result |
 |---|---|
 | (a) t=0 single forward | **PASS** — step 0 of the loop, all 6 outputs bit-exact, 11.5 ms first-run |
-| (b) THE GATE `layer-full --steps 8` | **PASS** — 8/8 steps ALL 6 outputs + kv_history BIT-EXACT (run twice identical), ~4 ms/step steady-state |
-| scaled no-regression | layer --steps 8 (plain + --random), layer-prefill --prompt 4 --hist 2, --prompt 4 --steps 4 PASS; all exec*, decode, copy* PASS; 17 compile fixtures + mnist_full (--exec/--npu-head/--image 0-7) PASS; `zeolite blob` sha256 unchanged; 367 tests green; fmt clean |
+| (b) THE GATE `layer-full --steps 8` at the REAL 8960 (stage 21) | **PASS** — 8/8 steps ALL 6 outputs + kv_history BIT-EXACT, ~4.5 ms/step (PACE on and off) |
+| (b-pre) `layer-full --steps 8` at the historical 7040 | **PASS** — unchanged (the ring is a no-regression there) |
+| real-model chain at 8960 | layer-real --steps 8 PASS (in-envelope); model-real --layers 28 PASS (4.52 ms/layer-submit); token-real --layers 28 PASS; prompt-real PASS |
+| the standalone head shape | 1536x61440@160 (384 chunks, 40.4% of the vocab, one job) BIT-EXACT — the lm_head stretch (§8.4.2) |
+| scaled no-regression | layer --steps 8 (plain + --random, both widths), layer-prefill --prompt 4 --hist 2, --prompt 4 --steps 4 PASS; all exec*, decode, copy* PASS; 15 compile fixtures + mnist_full (--exec/--npu-head/--image 0-7) PASS; `zeolite blob` sha256 unchanged; 627 tests green; fmt clean |
 
-### 8.6 THE STATEMENT
+### 8.6 THE STATEMENT (stage 21)
 
-**The full-width Qwen layer runs on zeolite**: the real 1.5B attention
-geometry (hidden 1536, 12 Q / 2 KV heads at head_dim 128, GQA ratio 6,
-RoPE, masked softmax, both residuals) with all six projections
-weight-streamed through 540-KB double-buffered KG slots and the barrier
-graph on the 96-id pool with multi-round reuse, executing
-autoregressive decode on the NPU bit-exactly against the CPU reference
-at ~4 ms/step — with the FFN at 78.6% of the real width (the
-characterized 88-chunk in-layer streaming boundary) and the full-width
-FFN proven standalone. What remains to the real 1.5B layer is the
-boundary crack (a fill-scheduling change that lets the FFN chains'
-fills drain during the attention), the remaining 27 layers + lm_head,
-and int4-on-the-wire.
+**The REAL full-width Qwen layer runs on zeolite**: the real 1.5B
+geometry — hidden 1536, 12 Q / 2 KV heads at head_dim 128, GQA ratio
+6, RoPE, masked softmax, both residuals, AND the full 8960-wide FFN —
+every projection weight-streamed through 540-KB double-buffered KG
+slots, the barrier graph on the 96-id pool with the 64-real
+ring-discipline reuse (stride 64, §8.4.2), executing autoregressive
+decode on the NPU bit-exactly against the CPU reference at ~4.5
+ms/step. The 88-chunk boundary that capped the FFN at 78.6% width is
+CRACKED; the honest residue: the new span law (~131-150, §8.4.2) and
+the lm_head, whose full-vocab NPU form is a 3-pane streaming job
+(blocked by CMX task-list space, not barriers — the recorded
+follow-up). What remains to the real 1.5B model: the NPU lm_head pane
+loop, int4-on-the-wire, and a release build of the host loop.
 
 ## 9. The multi-layer model — stage 16 (from "a layer" to "a model")
 
