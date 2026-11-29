@@ -757,10 +757,159 @@ pub fn wave3_registry() -> DialectRegistry {
     for d in scheduler_facing_defs() {
         reg.register(d);
     }
+    for d in vpu_corpus_defs() {
+        reg.register(d);
+    }
     for d in ie_corpus_defs() {
         reg.register(d);
     }
     reg
+}
+
+/// The VPU ops the CORPUS crosses the IE→VPU boundary with — the
+/// convert-layers-to-VPU pattern targets (conversion/rewriters/
+/// convert_layers_to_VPU.td + convert_layers_to_VPU.cpp's explicit
+/// rewrites) — plus the NCE ops the ConvertIEToVPUNCE strategy
+/// dispatches on (registry presence only; their conversion patterns are
+/// wave-5 gaps).
+fn vpu_corpus_defs() -> Vec<OpDefinition> {
+    use OpDefinition as D;
+    vec![
+        D::new(
+            "VPU",
+            "SoftMax",
+            "VPU/ops/normalization.td def VPU_SoftMaxOp",
+            "dialect/VPU/IR/ops.cpp",
+            "softmax (RewriteSoftMax)",
+        ),
+        D::new(
+            "VPU",
+            "ReLU",
+            "VPU/ops/activation.td def VPU_ReLUOp",
+            "dialect/VPU/IR/ops.cpp",
+            "ReLU (RewriteReLU)",
+        ),
+        D::new(
+            "VPU",
+            "Sigmoid",
+            "VPU/ops/activation.td def VPU_SigmoidOp",
+            "dialect/VPU/IR/ops.cpp",
+            "sigmoid (RewriteSigmoid)",
+        ),
+        D::new(
+            "VPU",
+            "Swish",
+            "VPU/ops/activation.td def VPU_SwishOp",
+            "dialect/VPU/IR/ops.cpp",
+            "swish (RewriteSwish)",
+        ),
+        D::new(
+            "VPU",
+            "Reshape",
+            "VPU/ops/shape_manipulation.td def VPU_ReshapeOp",
+            "dialect/VPU/IR/ops.cpp",
+            "reshape (RewriteReshape)",
+        ),
+        D::new(
+            "VPU",
+            "PermuteCast",
+            "VPU/ops/data_movement.td def VPU_PermuteCastOp",
+            "dialect/VPU/IR/ops.cpp",
+            "order cast (RewritePermuteCast)",
+        ),
+        D::new(
+            "VPU",
+            "Gather",
+            "VPU/ops/data_movement.td def VPU_GatherOp",
+            "dialect/VPU/IR/ops.cpp",
+            "gather (RewriteGather)",
+        ),
+        D::new(
+            "VPU",
+            "RoPE",
+            "VPU/ops/specialized.td def VPU_RoPEOp",
+            "dialect/VPU/IR/ops.cpp",
+            "rotary position embedding (RewriteRoPE)",
+        ),
+        D::new(
+            "VPU",
+            "Split",
+            "VPU/ops/data_movement.td def VPU_SplitOp",
+            "dialect/VPU/IR/ops.cpp",
+            "split (SplitRewrite)",
+        ),
+        D::new(
+            "VPU",
+            "MaxPool8",
+            "VPU/ops/pooling.td def VPU_MaxPool8Op",
+            "dialect/VPU/IR/ops.cpp",
+            "maxpool v8 (MaxPool8Rewrite)",
+        ),
+        D::new(
+            "VPU",
+            "AttentionDMA",
+            "VPU/ops/specialized.td def VPU_AttentionDMAOp",
+            "dialect/VPU/IR/ops.cpp",
+            "DMA attention (AttentionDMARewrite)",
+        ),
+        // The NCE strategy names (ConvertIEToVPUNCE)
+        D::new(
+            "VPU",
+            "NCEConvolution",
+            "VPU/ops/nce.td def VPU_NCEConvolutionOp",
+            "dialect/VPU/IR/ops/nce_convolution.cpp",
+            "NCE convolution (ConvToNCE)",
+        ),
+        D::new(
+            "VPU",
+            "NCECompressConvolution",
+            "VPU/ops/nce.td def VPU_NCECompressConvolutionOp",
+            "dialect/VPU/IR/ops/nce_compress_convolution.cpp",
+            "compressed-channel NCE conv (ConvToNCE)",
+        ),
+        D::new(
+            "VPU",
+            "NCEMatMul",
+            "VPU/ops/nce.td def VPU_NCEMatMulOp",
+            "dialect/VPU/IR/ops/nce_matmul.cpp",
+            "NCE matmul (MatMulToNCE; isSupported translated)",
+        ),
+        D::new(
+            "VPU",
+            "NCEEltwise",
+            "VPU/ops/nce.td def VPU_NCEEltwiseOp",
+            "dialect/VPU/IR/ops/nce_eltwise.cpp",
+            "NCE eltwise (EltwiseToNCE)",
+        ),
+        D::new(
+            "VPU",
+            "NCEPermute",
+            "VPU/ops/nce.td def VPU_NCEPermuteOp",
+            "dialect/VPU/IR/ops/nce_permute.cpp",
+            "NCE permute (PermuteQuantizeToNCEPermute)",
+        ),
+        D::new(
+            "VPU",
+            "NCEMaxPool",
+            "VPU/ops/nce.td def VPU_NCEMaxPoolOp",
+            "dialect/VPU/IR/ops/nce_max_pool.cpp",
+            "NCE maxpool (MaxPoolToNCE)",
+        ),
+        D::new(
+            "VPU",
+            "NCEAveragePool",
+            "VPU/ops/nce.td def VPU_NCEAveragePoolOp",
+            "dialect/VPU/IR/ops/nce_average_pool.cpp",
+            "NCE avgpool (AveragePoolToNCE)",
+        ),
+        D::new(
+            "VPU",
+            "NCEInterpolate",
+            "VPU/ops/nce.td def VPU_NCEInterpolateOp",
+            "dialect/VPU/IR/ops/nce_interpolate.cpp",
+            "NCE interpolate (ConvertNCEInterpolateToDW consumer)",
+        ),
+    ]
 }
 
 #[cfg(test)]

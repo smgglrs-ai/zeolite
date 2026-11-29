@@ -6,3 +6,4 @@
 pub mod ie;
 pub mod ie_shape;
 pub mod layout_info;
+pub mod vpu;

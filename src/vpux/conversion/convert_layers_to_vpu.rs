@@ -1,0 +1,719 @@
+//! ConvertLayers2VPU — conversion/passes/IE2VPU/convert_layers_to_VPU.cpp
+//! (965 l) + the DRR pattern table
+//! tblgen/vpux/compiler/conversion/rewriters/convert_layers_to_VPU.td
+//! (2354 l), 1:1, corpus-scoped.
+//!
+//! The pass is a FULL conversion (`applyFullConversion`,
+//! convert_layers_to_VPU.cpp:952): the IE dialect is illegal, the
+//! const/VPU/linalg/math/Shave dialects and the func ops +
+//! Core.ReinterpretCast + VPU.AffineReshape are legal
+//! (:895-912). Every other op must be rewritten or the pass fails.
+//!
+//! Patterns translated (corpus-scoped — the ops the five goldens present
+//! at this point):
+//!   DRR table (convert_layers_to_VPU.td): Convert(:58) is reached only
+//!   via unused paths on the corpus; the table entries translated here
+//!   are SoftMax(:73), ReLU(:406), Sigmoid(:421), Reshape(:527),
+//!   MatMul(:1259), Swish(:1312), Gather(:1630), PermuteCast(:1825),
+//!   Convolution(:385), RoPE(:2285).
+//!   C++ rewrites (convert_layers_to_VPU.cpp): SplitRewrite(:173-180),
+//!   MultiplyRewrite(:697-710), AddRewrite(:716-758),
+//!   MaxPool8Rewrite(:477-494), AttentionDMARewrite(:831-846).
+//!
+//! The remaining ~100 DRR entries + the ~30 C++ rewrites are loud gaps:
+//! an IE op without a pattern fails the full conversion by name (never
+//! a silent pass-through).
+//!
+//! NOTABLE REFERENCE FACT recorded here (the wave-4/5 boundary): there
+//! is NO IE.Reorder → VPU conversion pattern anywhere in the conversion
+//! tree — the reorder elimination happens in the untranslated IE-tail
+//! (the optimize-reorders family + convert-reorder-to-permute-quantize,
+//! IE/transforms/pipelines.cpp:264). A corpus entry that still carries
+//! IE.Reorder ops at LowerIE2VPU fails THIS pass loudly — the honest
+//! dependency marker for the IE-tail work.
+
+use crate::vpux::dialect::vpu::ops as vpu;
+use crate::vpux::ir::types::{DimsOrder, NdType};
+use crate::vpux::ir::{Attribute, InsertPos, IrContext, OpId, OpName, ValueId};
+use crate::vpux::passes::conversion::{
+    ConversionDriver, ConversionPattern, ConversionTarget, TypeConverter,
+};
+use crate::vpux::passes::ie::func_bodies;
+use crate::vpux::passes::{Pass, PassContext, PassError};
+
+// The IE op names without a wave-4 `dialect::ie` constant yet (the ops
+// the conversion consumes but no translated IE pass needed by name).
+const IE_ADD: fn() -> OpName = || OpName::new("IE", "Add");
+const IE_RELU: fn() -> OpName = || OpName::new("IE", "ReLU");
+const IE_GATHER: fn() -> OpName = || OpName::new("IE", "Gather");
+const IE_ROPE: fn() -> OpName = || OpName::new("IE", "RoPE");
+
+/// replaceOpWithNewOp<VPU::XOp> — the shared DRR-rename core: same
+/// operands (through the driver mapping), the IE op's result types
+/// (identical tablegen type inference), the attrs carried, the original
+/// location. `extra_attrs` models the attrs the C++ rewrites ADD.
+fn rewrite_rename(
+    rw: &mut ConversionDriver,
+    op: OpId,
+    to: OpName,
+    extra_attrs: Vec<(String, Attribute)>,
+) -> Result<bool, String> {
+    let operands = rw.remapped_operands(op)?;
+    let result_tys: Vec<NdType> = rw
+        .ctx
+        .op(op)
+        .results
+        .iter()
+        .map(|&r| rw.ctx.value(r).ty.clone())
+        .collect();
+    let (loc, attrs) = {
+        let od = rw.ctx.op(op);
+        (od.loc.clone().unwrap_or_default(), od.attrs.clone())
+    };
+    let new = vpu::create_vpu_op_at(
+        rw.ctx,
+        to,
+        operands,
+        result_tys,
+        &loc,
+        InsertPos::Before(op),
+        attrs,
+    );
+    for (k, val) in extra_attrs {
+        rw.ctx.set_attr(new, &k, val);
+    }
+    let results: Vec<ValueId> = rw.ctx.op(new).results.clone();
+    rw.replace_op(op, &results);
+    Ok(true)
+}
+
+/// The optional-operand null guard the DRR `ShouldBeNull` /
+/// `IsNullAttr` constraints encode (e.g. MatMul's bias/scale/zero_points
+/// at convert_layers_to_VPU.td:1264-1268): the substrate's IE ops carry
+/// only the operands the importer built, so a count above `expected`
+/// means an optional operand IS present.
+fn require_no_optional_operands(
+    ctx: &IrContext,
+    op: OpId,
+    expected: usize,
+    what: &str,
+) -> Result<(), String> {
+    if ctx.op(op).operands.len() > expected {
+        return Err(format!("{what} must be null"));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// DRR rename patterns (convert_layers_to_VPU.td)
+// ---------------------------------------------------------------------------
+
+macro_rules! drr_rename {
+    ($pattern:ident, $name:literal, $td:literal, $ie_op:expr, $vpu_op:expr) => {
+        struct $pattern;
+        impl ConversionPattern for $pattern {
+            fn name(&self) -> &'static str {
+                $name
+            }
+            fn reference(&self) -> &'static str {
+                $td
+            }
+            fn root_op(&self) -> Option<OpName> {
+                Some($ie_op())
+            }
+            fn match_and_rewrite(
+                &self,
+                op: OpId,
+                rw: &mut ConversionDriver,
+            ) -> Result<bool, String> {
+                rewrite_rename(rw, op, $vpu_op(), Vec::new())
+            }
+        }
+    };
+}
+
+// convert_layers_to_VPU.td:68-77 — IE.SoftMax -> VPU.SoftMax (the null
+// second operand is the optional mask the substrate IE op never carries)
+drr_rename!(
+    RewriteSoftMax,
+    "RewriteSoftMax",
+    "conversion/rewriters/convert_layers_to_VPU.td:68-77",
+    crate::vpux::dialect::ie::SOFTMAX,
+    vpu::SOFTMAX
+);
+// :399-414 — IE.ReLU -> VPU.ReLU
+drr_rename!(
+    RewriteReLU,
+    "RewriteReLU",
+    "conversion/rewriters/convert_layers_to_VPU.td:399-414",
+    IE_RELU,
+    vpu::RELU
+);
+// :414-429 — IE.Sigmoid -> VPU.Sigmoid
+drr_rename!(
+    RewriteSigmoid,
+    "RewriteSigmoid",
+    "conversion/rewriters/convert_layers_to_VPU.td:414-429",
+    crate::vpux::dialect::ie::SIGMOID,
+    vpu::SIGMOID
+);
+// :520-535 — IE.Reshape -> VPU.Reshape
+drr_rename!(
+    RewriteReshape,
+    "RewriteReshape",
+    "conversion/rewriters/convert_layers_to_VPU.td:520-535",
+    crate::vpux::dialect::ie::RESHAPE,
+    vpu::RESHAPE
+);
+// :1312-1325 — IE.Swish -> VPU.Swish (beta + beta_value carried)
+drr_rename!(
+    RewriteSwish,
+    "RewriteSwish",
+    "conversion/rewriters/convert_layers_to_VPU.td:1305-1325",
+    crate::vpux::dialect::ie::SWISH,
+    vpu::SWISH
+);
+// :1630-1643 — IE.Gather -> VPU.Gather
+drr_rename!(
+    RewriteGather,
+    "RewriteGather",
+    "conversion/rewriters/convert_layers_to_VPU.td:1623-1643",
+    IE_GATHER,
+    vpu::GATHER
+);
+// :1818-1833 — IE.PermuteCast -> VPU.PermuteCast
+drr_rename!(
+    RewritePermuteCast,
+    "RewritePermuteCast",
+    "conversion/rewriters/convert_layers_to_VPU.td:1818-1833",
+    crate::vpux::dialect::ie::PERMUTE_CAST,
+    vpu::PERMUTE_CAST
+);
+// :2278-2293 — IE.RoPE -> VPU.RoPE
+drr_rename!(
+    RewriteRoPE,
+    "RewriteRoPE",
+    "conversion/rewriters/convert_layers_to_VPU.td:2278-2293",
+    IE_ROPE,
+    vpu::ROPE
+);
+
+/// convert_layers_to_VPU.td:375-398 — IE.Convolution -> VPU.Convolution.
+/// The DRR constraints demand scale/zero_points (operands) and
+/// static_scale (attr) null; output_padding/input_padding are dropped
+/// (not built into the VPU op) — none exist on the corpus substrate.
+struct RewriteConvolution;
+impl ConversionPattern for RewriteConvolution {
+    fn name(&self) -> &'static str {
+        "RewriteConvolution"
+    }
+    fn reference(&self) -> &'static str {
+        "conversion/rewriters/convert_layers_to_VPU.td:375-398"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(crate::vpux::dialect::ie::CONVOLUTION())
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut ConversionDriver) -> Result<bool, String> {
+        require_no_optional_operands(rw.ctx, op, 3, "scale")?;
+        if rw.ctx.get_attr(op, "static_scale").is_some() {
+            return Err("static_scale must be null".to_string());
+        }
+        rewrite_rename(rw, op, vpu::CONVOLUTION(), Vec::new())
+    }
+}
+
+/// convert_layers_to_VPU.td:1252-1274 — IE.MatMul -> VPU.MatMul.
+/// bias/scale/zero_points must be null (the corpus importer builds the
+/// 2-operand form).
+struct RewriteMatMul;
+impl ConversionPattern for RewriteMatMul {
+    fn name(&self) -> &'static str {
+        "RewriteMatMul"
+    }
+    fn reference(&self) -> &'static str {
+        "conversion/rewriters/convert_layers_to_VPU.td:1252-1274"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(crate::vpux::dialect::ie::MATMUL())
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut ConversionDriver) -> Result<bool, String> {
+        require_no_optional_operands(rw.ctx, op, 2, "bias")?;
+        rewrite_rename(rw, op, vpu::MATMUL(), Vec::new())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// C++ rewrites (convert_layers_to_VPU.cpp)
+// ---------------------------------------------------------------------------
+
+/// convert_layers_to_VPU.cpp:173-180 `SplitRewrite` — IE.SplitOp ->
+/// VPU.SplitOp (input, axis operand, numSplits, axisValue).
+struct SplitRewrite;
+impl ConversionPattern for SplitRewrite {
+    fn name(&self) -> &'static str {
+        "SplitRewrite"
+    }
+    fn reference(&self) -> &'static str {
+        "conversion/passes/IE2VPU/convert_layers_to_VPU.cpp:173-180"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(OpName::new("IE", "Split"))
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut ConversionDriver) -> Result<bool, String> {
+        rewrite_rename(rw, op, vpu::SPLIT(), Vec::new())
+    }
+}
+
+/// convert_layers_to_VPU.cpp:697-710 `MultiplyRewrite` — the scale
+/// operand must be null; VPU.MultiplyOp keeps auto_broadcast + post_op.
+struct MultiplyRewrite;
+impl ConversionPattern for MultiplyRewrite {
+    fn name(&self) -> &'static str {
+        "MultiplyRewrite"
+    }
+    fn reference(&self) -> &'static str {
+        "conversion/passes/IE2VPU/convert_layers_to_VPU.cpp:697-710"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(crate::vpux::dialect::ie::MULTIPLY())
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut ConversionDriver) -> Result<bool, String> {
+        require_no_optional_operands(rw.ctx, op, 2, "scale")?;
+        rewrite_rename(rw, op, vpu::MULTIPLY(), Vec::new())
+    }
+}
+
+/// convert_layers_to_VPU.cpp:716-758 `AddRewrite` — the scale operand
+/// must be null; equal input ranks; a rank<4 Add is wrapped to 4D
+/// through VPU::ReshapeOp::createOrFold on both inputs and reshaped back
+/// on the output (:736-756).
+struct AddRewrite;
+impl ConversionPattern for AddRewrite {
+    fn name(&self) -> &'static str {
+        "AddRewrite"
+    }
+    fn reference(&self) -> &'static str {
+        "conversion/passes/IE2VPU/convert_layers_to_VPU.cpp:716-758"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(IE_ADD())
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut ConversionDriver) -> Result<bool, String> {
+        require_no_optional_operands(rw.ctx, op, 2, "scale")?;
+        const RANK_4D: usize = 4;
+        let (input1, input2) = {
+            let od = rw.ctx.op(op);
+            (od.operands[0], od.operands[1])
+        };
+        let rank1 = rw.ctx.value(input1).ty.shape.rank();
+        let rank2 = rw.ctx.value(input2).ty.shape.rank();
+        // :730-733 — the input ranks must match
+        if rank1 != rank2 {
+            return Err(format!(
+                "The input ranks are not the same: {rank1} and {rank2}"
+            ));
+        }
+        let operands = rw.remapped_operands(op)?;
+        if rank1 < RANK_4D {
+            // :737-747 — reshapeTo4D: 1-fill the leading dims
+            let reshape_to_4d = |rw: &mut ConversionDriver, input: ValueId| -> OpId {
+                let shape = rw.ctx.value(input).ty.shape.raw().to_vec();
+                let mut new_shape = vec![1i64; RANK_4D - shape.len()];
+                new_shape.extend_from_slice(&shape);
+                let loc = rw.ctx.op(op).loc.clone().unwrap_or_default();
+                vpu::create_reshape(rw.ctx, InsertPos::Before(op), &loc, input, &new_shape)
+            };
+            let in1 = reshape_to_4d(rw, operands[0]);
+            let in2 = reshape_to_4d(rw, operands[1]);
+            let (loc, attrs) = {
+                let od = rw.ctx.op(op);
+                (od.loc.clone().unwrap_or_default(), od.attrs.clone())
+            };
+            let result_tys: Vec<NdType> = rw
+                .ctx
+                .op(op)
+                .results
+                .iter()
+                .map(|&r| rw.ctx.value(r).ty.clone())
+                .collect();
+            let new = vpu::create_vpu_op_at(
+                rw.ctx,
+                vpu::ADD(),
+                vec![rw.ctx.op(in1).results[0], rw.ctx.op(in2).results[0]],
+                // the VPU op produces the 4D form; the original result
+                // type is restored by the trailing reshape
+                vec![retyped_4d(&result_tys[0])],
+                &loc,
+                InsertPos::Before(op),
+                attrs,
+            );
+            // :751-753 — reshape the output back to the original shape
+            let out_shape = result_tys[0].shape.raw().to_vec();
+            let add_out = rw.ctx.op(new).results[0];
+            let loc = rw.ctx.op(op).loc.clone().unwrap_or_default();
+            let back =
+                vpu::create_reshape(rw.ctx, InsertPos::Before(op), &loc, add_out, &out_shape);
+            let back_out = rw.ctx.op(back).results[0];
+            rw.replace_op(op, &[back_out]);
+            return Ok(true);
+        }
+        rewrite_rename(rw, op, vpu::ADD(), Vec::new())
+    }
+}
+
+/// NDTypeInterface::changeShape to the 1-filled 4D form (the substrate
+/// form of the AddRewrite rank-wrap).
+fn retyped_4d(ty: &NdType) -> NdType {
+    let mut s = ty.shape.raw().to_vec();
+    while s.len() < 4 {
+        s.insert(0, 1);
+    }
+    NdType::new(
+        crate::vpux::ir::types::Shape(s),
+        DimsOrder::from_num_dims(4),
+        ty.elem_type,
+        ty.mem_kind,
+    )
+}
+
+/// convert_layers_to_VPU.cpp:477-494 `MaxPool8Rewrite` — the VPU op
+/// carries the IE attrs PLUS initialInputDims/initialOutputDims IntArray
+/// attrs derived from the input/output shapes.
+struct MaxPool8Rewrite;
+impl ConversionPattern for MaxPool8Rewrite {
+    fn name(&self) -> &'static str {
+        "MaxPool8Rewrite"
+    }
+    fn reference(&self) -> &'static str {
+        "conversion/passes/IE2VPU/convert_layers_to_VPU.cpp:477-494"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(OpName::new("IE", "MaxPool8"))
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut ConversionDriver) -> Result<bool, String> {
+        // :481-484 — the initial dims off the SHAPES (pre-conversion)
+        let input_shape = rw
+            .ctx
+            .value(rw.ctx.op(op).operands[0])
+            .ty
+            .shape
+            .raw()
+            .to_vec();
+        let output_shape = rw
+            .ctx
+            .op(op)
+            .results
+            .iter()
+            .map(|&r| rw.ctx.value(r).ty.shape.raw().to_vec())
+            .collect::<Vec<_>>();
+        let mut extra = vec![(
+            "initial_input_dims".to_string(),
+            Attribute::IntArray(input_shape),
+        )];
+        for (i, s) in output_shape.into_iter().enumerate() {
+            extra.push((
+                if i == 0 {
+                    "initial_output_dims".to_string()
+                } else {
+                    format!("initial_output_dims_{i}")
+                },
+                Attribute::IntArray(s),
+            ));
+        }
+        rewrite_rename(rw, op, vpu::MAX_POOL8(), extra)
+    }
+}
+
+/// convert_layers_to_VPU.cpp:831-846 `AttentionDMARewrite` — not a DRR
+/// pattern (the optional presentK/presentV results give a variable
+/// result count); a full operand/attr carry.
+struct AttentionDMARewrite;
+impl ConversionPattern for AttentionDMARewrite {
+    fn name(&self) -> &'static str {
+        "AttentionDMARewrite"
+    }
+    fn reference(&self) -> &'static str {
+        "conversion/passes/IE2VPU/convert_layers_to_VPU.cpp:831-846"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(OpName::new("IE", "AttentionDMA"))
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut ConversionDriver) -> Result<bool, String> {
+        rewrite_rename(rw, op, vpu::ATTENTION_DMA(), Vec::new())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The pass
+// ---------------------------------------------------------------------------
+
+pub struct ConvertLayers2VPUPass;
+
+impl Pass for ConvertLayers2VPUPass {
+    fn name(&self) -> &'static str {
+        "ConvertLayers2VPU"
+    }
+    fn reference(&self) -> &'static str {
+        "conversion/passes/IE2VPU/convert_layers_to_VPU.cpp:881-955"
+    }
+    fn run(&mut self, module: &mut IrContext, _ctx: &PassContext) -> Result<(), PassError> {
+        for body in func_bodies(module) {
+            // :895-912 — the conversion target
+            let mut target = ConversionTarget::new();
+            // addIllegalDialect<IE::IEDialect> — modeled as a
+            // dynamic-legality entry that always fails (the substrate's
+            // illegal-op form). With every IE op illegal, the partial
+            // driver's hard-fail path IS applyFullConversion for the
+            // corpus graphs (all ops are IE/const/func; const and func
+            // are legal, so nothing unknown remains).
+            target.add_dynamically_legal_dialect("IE", Box::new(|_, _, _| false));
+            target.add_legal_dialect("const");
+            target.add_legal_dialect("VPU");
+            target.add_legal_dialect("linalg");
+            target.add_legal_dialect("math");
+            target.add_legal_dialect("Shave");
+            // :903-908 — the pure-host-compile func branch
+            // (config::isPureHostCompileFunc) legalizes arith/scf/tensor;
+            // the corpus has no host-compile funcs — not taken.
+            target.add_legal_op(OpName::new("func", "func"));
+            target.add_legal_op(OpName::new("func", "return"));
+            target.add_legal_op(OpName::new("func", "Call"));
+            target.add_legal_op(OpName::new("Core", "ReinterpretCast"));
+            target.add_legal_op(vpu::AFFINE_RESHAPE());
+
+            // :916-950 — the pattern set (corpus-scoped subset, in the
+            // reference's registration order)
+            let patterns: Vec<Box<dyn ConversionPattern>> = vec![
+                Box::new(SplitRewrite),
+                Box::new(MaxPool8Rewrite),
+                Box::new(MultiplyRewrite),
+                Box::new(AddRewrite),
+                Box::new(AttentionDMARewrite),
+                // populateWithGenerated (the DRR table)
+                Box::new(RewriteSoftMax),
+                Box::new(RewriteConvolution),
+                Box::new(RewriteReLU),
+                Box::new(RewriteSigmoid),
+                Box::new(RewriteReshape),
+                Box::new(RewriteMatMul),
+                Box::new(RewriteSwish),
+                Box::new(RewriteGather),
+                Box::new(RewritePermuteCast),
+                Box::new(RewriteRoPE),
+            ];
+            let mut driver = ConversionDriver::new(
+                module,
+                vec![TypeConverter::new(0, Box::new(|ty: &NdType| ty.clone()))],
+            );
+            driver
+                .apply_partial_conversion(body, &target, patterns)
+                .map_err(|e| PassError {
+                    pass: "ConvertLayers2VPU",
+                    message: e,
+                })?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vpux::ir::types::{ElemType, MemoryKind, Shape};
+    use crate::vpux::ir::{OpBuilder, OpName as N};
+
+    fn f16(shape: Vec<i64>) -> NdType {
+        let rank = shape.len();
+        NdType::new(
+            Shape(shape),
+            DimsOrder::from_num_dims(rank),
+            ElemType::F16,
+            MemoryKind::DDR,
+        )
+    }
+
+    fn build_func(ctx: &mut IrContext) -> crate::vpux::ir::BlockId {
+        let mb = ctx.module_block();
+        let mut b = OpBuilder::new(ctx);
+        let (_f, body) = b.create_with_body(N::new("func", "func"), vec![], vec![], mb);
+        body
+    }
+
+    /// The MatMul rename on the zattn-m4 shape: IE.MatMul [1,1,4,128] x
+    /// [1,1,128,8] -> VPU.MatMul with the same operands/attrs/types.
+    #[test]
+    fn matmul_renames_to_vpu() {
+        let mut ctx = IrContext::default();
+        let body = build_func(&mut ctx);
+        {
+            let arg = ctx.add_block_arg(body, f16(vec![1, 1, 4, 128]));
+            let mut b = OpBuilder::new(&mut ctx);
+            let w = b.create(
+                N::new("const", "Declare"),
+                vec![],
+                vec![f16(vec![1, 1, 128, 8])],
+                body,
+            );
+            let wv = b.ctx().op(w).results[0];
+            let mm = b.create(
+                N::new("IE", "MatMul"),
+                vec![arg, wv],
+                vec![f16(vec![1, 1, 4, 8])],
+                body,
+            );
+            b.ctx().set_attr(mm, "transpose_a", Attribute::Bool(false));
+            b.ctx().set_attr(mm, "transpose_b", Attribute::Bool(true));
+            let mv = b.ctx().op(mm).results[0];
+            b.create(N::new("func", "return"), vec![mv], vec![], body);
+        }
+        ConvertLayers2VPUPass
+            .run(&mut ctx, &PassContext::default())
+            .unwrap();
+        let ops = ctx.walk_block(body);
+        let names: Vec<String> = ops.iter().map(|&o| ctx.op(o).name.to_string()).collect();
+        assert_eq!(
+            names,
+            [
+                "const.Declare".to_string(),
+                "VPU.MatMul".to_string(),
+                "func.return".to_string(),
+            ]
+        );
+        let mm = ops[1];
+        assert_eq!(
+            ctx.get_attr(mm, "transpose_b"),
+            Some(&Attribute::Bool(true)),
+            "the transpose attrs carry"
+        );
+        assert_eq!(
+            ctx.value(ctx.op(mm).results[0]).ty.shape.raw(),
+            &[1, 1, 4, 8]
+        );
+    }
+
+    /// AddRewrite's rank<4 wrap (convert_layers_to_VPU.cpp:736-756): a
+    /// 2D Add becomes reshape x2 + VPU.Add(4D) + reshape back.
+    #[test]
+    fn add_rewrite_wraps_low_rank_to_4d() {
+        let mut ctx = IrContext::default();
+        let body = build_func(&mut ctx);
+        {
+            let a1 = ctx.add_block_arg(body, f16(vec![8, 256]));
+            let a2 = ctx.add_block_arg(body, f16(vec![8, 256]));
+            let mut b = OpBuilder::new(&mut ctx);
+            let add = b.create(
+                N::new("IE", "Add"),
+                vec![a1, a2],
+                vec![f16(vec![8, 256])],
+                body,
+            );
+            b.ctx()
+                .set_attr(add, "auto_broadcast", Attribute::Str("NUMPY".into()));
+            let av = b.ctx().op(add).results[0];
+            b.create(N::new("func", "return"), vec![av], vec![], body);
+        }
+        ConvertLayers2VPUPass
+            .run(&mut ctx, &PassContext::default())
+            .unwrap();
+        let ops = ctx.walk_block(body);
+        let names: Vec<String> = ops.iter().map(|&o| ctx.op(o).name.to_string()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "VPU.Reshape".to_string(),
+                "VPU.Reshape".to_string(),
+                "VPU.Add".to_string(),
+                "VPU.Reshape".to_string(),
+                "func.return".to_string(),
+            ]
+        );
+        // the wrap reshapes are [1,1,8,256]; the Add output is 4D; the
+        // final reshape restores [8,256]
+        assert_eq!(
+            ctx.value(ctx.op(ops[0]).results[0]).ty.shape.raw(),
+            &[1, 1, 8, 256]
+        );
+        assert_eq!(
+            ctx.value(ctx.op(ops[2]).results[0]).ty.shape.raw(),
+            &[1, 1, 8, 256]
+        );
+        assert_eq!(
+            ctx.value(ctx.op(ops[3]).results[0]).ty.shape.raw(),
+            &[8, 256]
+        );
+        // the Add keeps the auto_broadcast attr
+        assert_eq!(
+            ctx.get_attr(ops[2], "auto_broadcast"),
+            Some(&Attribute::Str("NUMPY".into()))
+        );
+    }
+
+    /// The full-conversion hard fail: an IE op with no pattern (Reorder)
+    /// fails the pass by name — the honest IE-tail dependency marker.
+    #[test]
+    fn unconverted_ie_op_fails_loudly() {
+        let mut ctx = IrContext::default();
+        let body = build_func(&mut ctx);
+        {
+            let arg = ctx.add_block_arg(body, f16(vec![1, 8, 4, 4]));
+            let mut b = OpBuilder::new(&mut ctx);
+            let ro = b.create(
+                N::new("IE", "Reorder"),
+                vec![arg],
+                vec![f16(vec![1, 8, 4, 4])],
+                body,
+            );
+            let rv = b.ctx().op(ro).results[0];
+            b.create(N::new("func", "return"), vec![rv], vec![], body);
+        }
+        let err = ConvertLayers2VPUPass
+            .run(&mut ctx, &PassContext::default())
+            .unwrap_err();
+        assert_eq!(err.pass, "ConvertLayers2VPU");
+        assert!(
+            err.message.contains("IE.Reorder"),
+            "the failure must name the op: {}",
+            err.message
+        );
+    }
+
+    /// MaxPool8Rewrite adds the initial dims attrs
+    /// (convert_layers_to_VPU.cpp:481-491).
+    #[test]
+    fn max_pool8_carries_initial_dims() {
+        let mut ctx = IrContext::default();
+        let body = build_func(&mut ctx);
+        {
+            let arg = ctx.add_block_arg(body, f16(vec![1, 8, 12, 12]));
+            let mut b = OpBuilder::new(&mut ctx);
+            let mp = b.create(
+                N::new("IE", "MaxPool8"),
+                vec![arg],
+                vec![f16(vec![1, 8, 6, 6])],
+                body,
+            );
+            b.ctx()
+                .set_attr(mp, "kernel", Attribute::IntArray(vec![2, 2]));
+            let mv = b.ctx().op(mp).results[0];
+            b.create(N::new("func", "return"), vec![mv], vec![], body);
+        }
+        ConvertLayers2VPUPass
+            .run(&mut ctx, &PassContext::default())
+            .unwrap();
+        let ops = ctx.walk_block(body);
+        let mp = ops[0];
+        assert_eq!(ctx.op(mp).name.to_string(), "VPU.MaxPool8");
+        assert_eq!(
+            ctx.get_attr(mp, "initial_input_dims"),
+            Some(&Attribute::IntArray(vec![1, 8, 12, 12]))
+        );
+        assert_eq!(
+            ctx.get_attr(mp, "initial_output_dims"),
+            Some(&Attribute::IntArray(vec![1, 8, 6, 6]))
+        );
+        assert_eq!(
+            ctx.get_attr(mp, "kernel"),
+            Some(&Attribute::IntArray(vec![2, 2]))
+        );
+    }
+}
