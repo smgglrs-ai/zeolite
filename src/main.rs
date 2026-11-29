@@ -4073,11 +4073,13 @@ fn run_layer_gate(
                     job.get_status()
                 );
                 // the DPU profiling buffer: 32 B per workload — which
-                // workloads ran before the deadlock?
+                // workloads ran before the deadlock? (stage-18: the
+                // FULL 32-entry buffer, not just 16 — the boundary
+                // forensics)
                 let prof: &[u8] = unsafe {
-                    std::slice::from_raw_parts(prof_bo.get_base_pointer() as *const u8, 512)
+                    std::slice::from_raw_parts(prof_bo.get_base_pointer() as *const u8, 1024)
                 };
-                for w in 0..16 {
+                for w in 0..32 {
                     let e = &prof[w * 32..w * 32 + 32];
                     let vals: Vec<u32> = (0..8)
                         .map(|k| u32::from_le_bytes(e[k * 4..k * 4 + 4].try_into().unwrap()))
@@ -4085,6 +4087,18 @@ fn run_layer_gate(
                     if vals.iter().any(|&v| v != 0) {
                         println!("  prof workload {w}: {vals:?}");
                     }
+                }
+                // stage-18 forensics: the attn tail — are Wo's chunks 2+
+                // EXACTLY zero (stale/zero KG tables) or garbage (stale
+                // weights)?
+                if std::env::var("ZEOLITE_LAYER_SCHED_DEBUG").is_ok() {
+                    let tail = unsafe { std::slice::from_raw_parts(attn_ptr as *const u16, m * h) };
+                    let z = tail.iter().filter(|&&x| x == 0).count();
+                    println!(
+                        "  attn zeros {z}/{} ; tail[248..280]: {:?}",
+                        m * h,
+                        &tail[248..280.min(m * h)]
+                    );
                 }
                 let nz = |p: *mut c_void, n: usize| -> usize {
                     let v = unsafe { std::slice::from_raw_parts(p as *const u16, n) };

@@ -1641,6 +1641,17 @@ pub fn build_layer_blob_w(
     let b_in = bid("in", &mut bids);
     let b_final = bid("final", &mut bids);
     let b_eout = bid("eout", &mut bids);
+    // ZEOLITE_LAYER_PAD=N — the id-shift bisect hook (stage 18): N
+    // padding barriers right after the dedicated ids, posted by the
+    // tick DMA and consumed by the token DMA (prod=1/cons=1 each — the
+    // dead-barrier rule). Shifts every later virtual id by N without
+    // touching any chunk/fill structure — separates "real-id
+    // assignment" from "structure" on the FFN boundary.
+    let n_pad = std::env::var("ZEOLITE_LAYER_PAD")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0);
+    let b_pad: Vec<u64> = (0..n_pad).map(|_| bid("pad", &mut bids)).collect();
     let b_rms1 = bid("rms1", &mut bids);
     // the projections' barrier sets: a streamed projection carries b_w
     // (its chunk-0 weight fills) + one b_c per non-final chunk (variant
@@ -1702,6 +1713,15 @@ pub fn build_layer_blob_w(
     }
     proj_b_out[4] = bid(proj_out_names[4], &mut bids);
     let b_sw = bid("sw", &mut bids);
+    // ZEOLITE_LAYER_PAD2=N — pads INSIDE the FFN region (between sw and
+    // the down-w barrier): grows the FFN barrier span by N without
+    // adding a single chunk — discriminates "FFN chunk sum" from "FFN
+    // barrier span / real coverage" (the stage-18 bisect).
+    let n_pad2 = std::env::var("ZEOLITE_LAYER_PAD2")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0);
+    let b_pad2: Vec<u64> = (0..n_pad2).map(|_| bid("pd2", &mut bids)).collect();
     // the down projection (g=5): a K-SPLIT streamed layer gives every
     // chunk a b_c (the eltwise waits the last and posts the output
     // barrier); an unsplit one uses the n-1 scheme like every other
@@ -1723,7 +1743,7 @@ pub fn build_layer_blob_w(
     // budget — the scaled emission): pool reals 4..95, chains stepping
     // 92, the bootstrap list = the first 96 virtual ids.
     const N_PHYSICAL_BARRIERS: usize = 96;
-    let phys: Vec<usize> = (0..n_barriers)
+    let mut phys: Vec<usize> = (0..n_barriers)
         .map(|v| {
             if v < N_PHYSICAL_BARRIERS {
                 v
@@ -1732,7 +1752,7 @@ pub fn build_layer_blob_w(
             }
         })
         .collect();
-    let next_same: Vec<u32> = (0..n_barriers)
+    let mut next_same: Vec<u32> = (0..n_barriers)
         .map(|v| {
             if v >= 4 && v + 92 < n_barriers {
                 (v + 92) as u32
@@ -1741,9 +1761,139 @@ pub fn build_layer_blob_w(
             }
         })
         .collect();
-    let bootstrap_list: Vec<u32> = (0..n_barriers.min(N_PHYSICAL_BARRIERS))
-        .map(|v| v as u32)
-        .collect();
+    // ZEOLITE_LAYER_POOLSKIP=<real> (the stage-18 crack probe): remap
+    // the round-2+ pool onto the 91 reals 4..95 minus <real> — the
+    // FFN region's virtual->real coverage then leaves ONE pool real
+    // free (a span of 92 consecutive virtuals otherwise covers every
+    // pool real, and the job deterministically corrupts — the
+    // 88-chunk boundary's mechanism). next_same is recomputed from
+    // the map (same-real successors in virtual order).
+    //
+    // ZEOLITE_LAYER_STRIDE=S: the reuse STRIDE probe (round-2+ virtuals
+    // onto the TOP S pool reals, recycling every S) — S=92 is stock.
+    let stride = std::env::var("ZEOLITE_LAYER_STRIDE")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(92);
+    assert!((8..=92).contains(&stride), "reuse stride must be in 8..=92");
+    //
+    // THE STAGE-18 CRACK (default for streamed layers): the FFN's ROOT
+    // barriers — b_rms2, the streamed Wup/Wdown w barriers and b_sw,
+    // the bits of the Wup/Wdown variant-0 and swish two-bit waits —
+    // must NEVER have their reals re-programmed (a next_same successor
+    // on b_rms2's or b_w(Wup)'s real is the exact discriminator
+    // between every passing and failing config probed: FFN span > 91
+    // puts the successor there, and the job deterministically aborts —
+    // the 88-chunk boundary). The round-2+ pool therefore EXCLUDES the
+    // root reals; late roots that are themselves round-2 virtuals (sw,
+    // Wdown's w at large n) get next_same_id = MAX. ZEOLITE_LAYER_
+    // NOROOT=0 bisects back to the stock 92-stride map. (Stage-18
+    // final state: the root-skip did NOT dissolve the boundary — kept
+    // as an opt-in probe; the default emission is the stock map.)
+    let noroot = matches!(std::env::var("ZEOLITE_LAYER_NOROOT").as_deref(), Ok("1")) && any_stream;
+    if noroot {
+        // the early roots: round-1 virtuals (< 96) whose reals must
+        // never be re-programmed — b_rms2 and the streamed projections'
+        // w barriers that sit below v96 (Wup's at full width; Wdown's
+        // when the ids allow)
+        let mut early_roots: Vec<usize> = vec![b_rms2 as usize];
+        for g in 0..6 {
+            if proj_stream[g].is_some() && proj_b_w[g] != 0 && (proj_b_w[g] as usize) < 96 {
+                early_roots.push(proj_b_w[g] as usize);
+            }
+        }
+        // the late roots: round-2+ virtuals whose reals must not be
+        // re-programmed after they lift — b_sw and the streamed w
+        // barriers at ids >= 96 (Wdown's at full width)
+        let mut late_roots: Vec<usize> = vec![b_sw as usize];
+        for g in 0..6 {
+            if proj_stream[g].is_some() && (proj_b_w[g] as usize) >= 96 {
+                late_roots.push(proj_b_w[g] as usize);
+            }
+        }
+        let pool: Vec<usize> = (4..96).filter(|r| !early_roots.contains(r)).collect();
+        for v in 0..n_barriers {
+            if v >= 96 {
+                phys[v] = pool[(v - 96) % pool.len()];
+            }
+        }
+        for v in 4..n_barriers {
+            next_same[v] = (v + 1..n_barriers)
+                .find(|&v2| phys[v2] == phys[v])
+                .map(|v2| v2 as u32)
+                .unwrap_or(u32::MAX);
+        }
+        for &r in &late_roots {
+            // a late root's real carries no successor: the cycle must
+            // not have wrapped onto it (asserted — the firing-distance
+            // contract would otherwise be violated)
+            assert!(
+                (r + 1..n_barriers).all(|v2| phys[v2] != phys[r]),
+                "late root b{r}'s real {} was reused by a later virtual",
+                phys[r]
+            );
+            next_same[r] = u32::MAX;
+        }
+    } else if stride != 92 {
+        for v in 0..n_barriers {
+            if v >= 96 {
+                phys[v] = (96 - stride) + ((v - 96) % stride);
+            }
+        }
+        for v in 4..n_barriers {
+            next_same[v] = (v + 1..n_barriers)
+                .find(|&v2| phys[v2] == phys[v])
+                .map(|v2| v2 as u32)
+                .unwrap_or(u32::MAX);
+        }
+    } else if let Ok(skip) = std::env::var("ZEOLITE_LAYER_POOLSKIP") {
+        let skip: usize = skip
+            .parse()
+            .expect("ZEOLITE_LAYER_POOLSKIP real id (4..95)");
+        assert!(
+            (4..96).contains(&skip),
+            "pool skip must be a reuse-pool real"
+        );
+        for v in 0..n_barriers {
+            if v >= 96 {
+                let idx = (v - 96) % 91;
+                let mut r = 4 + idx;
+                if r >= skip {
+                    r += 1;
+                }
+                phys[v] = r;
+            } else if v == skip {
+                // the skipped real's round-1 config: no successor —
+                // the real goes free after it closes
+                next_same[v] = u32::MAX;
+            }
+        }
+        for v in 4..n_barriers {
+            // the first later virtual on the SAME real (uniform: the
+            // skipped real's round-1 finds none and stays MAX)
+            next_same[v] = (v + 1..n_barriers)
+                .find(|&v2| phys[v2] == phys[v])
+                .map(|v2| v2 as u32)
+                .unwrap_or(u32::MAX);
+        }
+    }
+    // ZEOLITE_LAYER_BOOTSTRAP=all (the stage-18 crack probe): list
+    // EVERY virtual id in initial_barriers — the runtime pre-programs
+    // all configs onto their reals' barrier FIFOs at job start instead
+    // of walking next_same_id during the inference (the walk is the
+    // span-92 failure's only remaining suspect: the per-real FIFO
+    // queues round-1 then round-2 configs, ordered by the list).
+    let bootstrap_all = matches!(
+        std::env::var("ZEOLITE_LAYER_BOOTSTRAP").as_deref(),
+        Ok("all")
+    );
+    let bootstrap_list: Vec<u32> = if bootstrap_all {
+        (0..n_barriers as u32).collect()
+    } else {
+        (0..n_barriers.min(N_PHYSICAL_BARRIERS))
+            .map(|v| v as u32)
+            .collect()
+    };
     let pm = |v: u64| -> u128 { 1u128 << phys[v as usize] };
     // the managed-table tally: every emitted wait/post mask is recorded
     // here, so the producer/consumer counts are correct BY CONSTRUCTION
@@ -1788,7 +1938,12 @@ pub fn build_layer_blob_w(
     let mut dpu_wi_slots: Vec<u64> = Vec::new();
     let var_slot = std::cell::Cell::new(0usize);
     let inv_idx = std::cell::Cell::new(0usize);
+    // ZEOLITE_LAYER_SCHED_DEBUG: the per-variant (wait, post) PHYSICAL
+    // masks in emission order — the bisection instrument (decode via the
+    // barrier table dump; never affects emission).
+    let sched_masks: std::cell::RefCell<Vec<(u128, u128)>> = std::cell::RefCell::new(Vec::new());
     let mk_task = |wait_mask: u128, post_mask: u128, next_variant: Option<u64>| -> DpuTaskCfg {
+        sched_masks.borrow_mut().push((wait_mask, post_mask));
         let t = DpuTaskCfg {
             inv_idx: inv_idx.get(),
             workload_id: var_slot.get() as u32,
@@ -1851,15 +2006,28 @@ pub fn build_layer_blob_w(
                         } else {
                             wait(&[proj_b_c[g][f - 1]])
                         };
-                        // the LAST chunk of an UNSPLIT projection posts the
-                        // projection's output barrier directly; every other
-                        // chunk posts its fused b_c (a K-split projection's
-                        // last chunk included — its eltwise posts the out)
-                        let post_mask = if f + 1 == flat && !pp.has_eltwise {
-                            post(&[proj_b_out[g]])
+                        // the last chunk of an unsplit streamed
+                        // projection posts the projection's output
+                        // barrier directly; every other chunk posts
+                        // its fused b_c (a K-split projection's last
+                        // chunk included — its eltwise posts the out).
+                        // ZEOLITE_LAYER_PAD2: the up projection's last
+                        // chunk ALSO posts the mid-FFN pads (correctly
+                        // wired probes — posted mid-FFN by a producer,
+                        // consumed by the swish invocation; a
+                        // tick-posted pad inside the FFN region posts
+                        // onto whatever config holds its real at job
+                        // start — the round-1 barrier — and corrupts
+                        // it: an invalid probe, replaced by this one).
+                        let mut post_vs = if f + 1 == flat && !pp.has_eltwise {
+                            vec![proj_b_out[g]]
                         } else {
-                            post(&[proj_b_c[g][f]])
+                            vec![proj_b_c[g][f]]
                         };
+                        if g == 4 && f + 1 == flat && !pp.has_eltwise && !b_pad2.is_empty() {
+                            post_vs.extend_from_slice(&b_pad2);
+                        }
+                        let post_mask = post(&post_vs);
                         let task = mk_task(
                             wait_mask,
                             post_mask,
@@ -2232,7 +2400,11 @@ pub fn build_layer_blob_w(
             w.push(vec![b_res1, b_in]);
         }
         for _ in 0..m {
-            w.push(vec![proj_b_out[4]]); // b_up
+            // the swish invocation waits b_up (and the PAD2 probes —
+            // correctly-wired mid-FFN pads, posted by Wup's last chunk)
+            let mut vs = vec![proj_b_out[4]]; // b_up
+            vs.extend_from_slice(&b_pad2);
+            w.push(vs);
         }
         w
     };
@@ -2398,7 +2570,13 @@ pub fn build_layer_blob_w(
         0,
     ));
     let d_tick = dma00.len();
-    dma00.push(mk(DMA_CFG_B0_TICK, 0, 0, 0, post(&[b_tick]), 0));
+    let mut tick_prod = post(&[b_tick]);
+    let mut token_cons_extra = 0u128;
+    for &p in &b_pad {
+        tick_prod |= post(&[p]);
+        token_cons_extra |= wait(&[p]);
+    }
+    dma00.push(mk(DMA_CFG_B0_TICK, 0, 0, 0, tick_prod, 0));
     let d_token = dma00.len();
     dma00.push(mk(
         DMA_CFG_1D_COPY,
@@ -2406,7 +2584,7 @@ pub fn build_layer_blob_w(
         0,
         act0,
         post(&[b_in]),
-        wait(&[b_tick]),
+        wait(&[b_tick]) | token_cons_extra,
     ));
     let d_cos = dma00.len();
     dma00.push(mk(
@@ -2553,6 +2731,10 @@ pub fn build_layer_blob_w(
     // projection's chunk-0 data fill WAITS the previous streamed
     // projection's output barrier (the shared slot pair is only free
     // then).
+    // ZEOLITE_LAYER_SCHED_DEBUG: the fill schedule in list order —
+    // (list index, g, flat chunk f, slot, data-wait v, data-post v,
+    // table-wait v) — the bisection instrument.
+    let mut fill_log: Vec<(usize, usize, usize, usize, Vec<u64>, u64, Vec<u64>)> = Vec::new();
     macro_rules! emit_fills {
         ($gs:expr) => {
             let first_streamed = (0..6).find(|&g| proj_stream[g].is_some());
@@ -2611,9 +2793,22 @@ pub fn build_layer_blob_w(
                         // round-2 posts onto live round-1 configs at
                         // engine-sweep time — the corruption behind the
                         // FFN-chunk boundary); chunks 0/1's tables post
-                        // identity/early-closed reals — ungated
+                        // identity/early-closed reals — ungated.
+                        // ZEOLITE_LAYER_T01=1 (the stage-18 bisect):
+                        // ALSO gate chunks 0/1's table fills on the
+                        // slot-serialization barrier (their data fills'
+                        // wait) — an ungated chunk-0/1 table fill runs
+                        // at engine-sweep time, DIRECTLY BEHIND its own
+                        // blocked data fill (the engine skips a blocked
+                        // data fill and runs the following descriptor —
+                        // the rung-1b finding), overwriting the KG
+                        // table slot while the PREVIOUS projection's
+                        // chain still reads it.
+                        let t01_gate = std::env::var("ZEOLITE_LAYER_T01").is_ok();
                         let twait = if f >= 2 {
                             wait(&[proj_b_c[g][f - 2]])
+                        } else if f <= 1 && !is_first && t01_gate {
+                            wait(&[prev_streamed_out.unwrap()])
                         } else {
                             0
                         };
@@ -2627,6 +2822,25 @@ pub fn build_layer_blob_w(
                             twait,
                         ));
                         kg_dma[g].push((di, ti));
+                        fill_log.push((
+                            di,
+                            g,
+                            f,
+                            f % 2,
+                            if f <= 1 && !is_first {
+                                vec![prev_streamed_out.unwrap()]
+                            } else if f >= 2 {
+                                vec![proj_b_c[g][f - 2]]
+                            } else {
+                                vec![]
+                            },
+                            dprod_v,
+                            if f >= 2 {
+                                vec![proj_b_c[g][f - 2]]
+                            } else {
+                                vec![]
+                            },
+                        ));
                     }
                 }
                 if proj_stream[g].is_some() {
@@ -2664,9 +2878,27 @@ pub fn build_layer_blob_w(
         ));
     }
 
-    emit_fills!(&[3usize, 4, 5]); // the O/up/down projections — after the refresh
-                                  // --- the CMX list (0.1): the in-blob KV APPEND, the m>1 repacks,
-                                  // and the 6 output DMAs — ALL link-chained, in-order.
+    // ZEOLITE_LAYER_FILLORDER (the stage-18 bisect): the post-refresh
+    // fill-block order. "owd" (default) = O,up,down (the stage-15
+    // order); "wdo" = up,down,O (Wo's fills LAST — the corruption
+    // position probe); "wod" = up,O,down.
+    let fill_order = std::env::var("ZEOLITE_LAYER_FILLORDER").unwrap_or_else(|_| "owd".into());
+    match fill_order.as_str() {
+        "wdo" => {
+            emit_fills!(&[4usize, 5]);
+            emit_fills!(&[3usize]);
+        }
+        "wod" => {
+            emit_fills!(&[4usize]);
+            emit_fills!(&[3usize]);
+            emit_fills!(&[5usize]);
+        }
+        _ => {
+            emit_fills!(&[3usize, 4, 5]); // the O/up/down projections — after the refresh
+        }
+    }
+    // --- the CMX list (0.1): the in-blob KV APPEND, the m>1 repacks,
+    // and the 6 output DMAs — ALL link-chained, in-order.
     let mut dma01: Vec<DmaDescriptor40xx> = Vec::new();
     // (descriptor index, addend) per append — the JIT reloc table.
     let mut append_relocs: Vec<(usize, u64, u64)> = Vec::new(); // (desc, which_slot, addend)
@@ -2776,13 +3008,24 @@ pub fn build_layer_blob_w(
         post(&[b_final]),
         wait(&[b_rk, proj_b_out[2]]), // b_rk | b_v
     );
+    // ZEOLITE_LAYER_EWAIT (the stage-18 forensic): redirect e_layer's
+    // wait to a mid-FFN barrier (up|sw|down) — whether layer_out
+    // arrives localizes the FFN hang (b_up fired? swish ran? the Wdown
+    // chain completed?). The copied res2_region content is garbage for
+    // the non-eout variants — a probe, never a gate.
+    let ewait_v: Vec<u64> = match std::env::var("ZEOLITE_LAYER_EWAIT").as_deref() {
+        Ok("up") => vec![proj_b_out[4]],
+        Ok("sw") => vec![b_sw],
+        Ok("down") => vec![proj_b_out[5]],
+        _ => vec![b_eout],
+    };
     let e_layer = mk(
         DMA_CFG_1D_RESULT,
         layer_bytes as u32,
         res2_region,
         0,
         post(&[b_final]),
-        wait(&[b_eout]),
+        wait(&ewait_v),
     );
     let e_attn = mk(
         DMA_CFG_1D_RESULT,
@@ -2877,6 +3120,76 @@ pub fn build_layer_blob_w(
         mb_bytes.extend_from_slice(unsafe {
             std::slice::from_raw_parts(b as *const _ as *const u8, 24)
         });
+    }
+    // ZEOLITE_LAYER_SCHED_DEBUG — the full schedule dump (the stage-18
+    // bisection instrument; emission-neutral): the barrier table
+    // (virtual id, name, real id, prod/cons counts, next_same_id), the
+    // fill schedule in list order, and the per-variant wait/post masks
+    // with a reconstructed task name (the emission order is
+    // deterministic: the projections' chunk chains, the attention
+    // tasks, the residuals).
+    if std::env::var("ZEOLITE_LAYER_SCHED_DEBUG").is_ok() {
+        eprintln!("--- barrier table (v, name, real, prod, cons, next_same)");
+        for v in 0..n_barriers {
+            eprintln!(
+                "b{v:>4} {:>6} real={:>3} prod={:>2} cons={:>2} next={}",
+                bids[v],
+                phys[v],
+                post_counts[v],
+                wait_counts[v],
+                if next_same[v] == u32::MAX {
+                    "-".to_string()
+                } else {
+                    next_same[v].to_string()
+                }
+            );
+        }
+        eprintln!("--- fill schedule (list_idx, proj, chunk, slot, dwait, dpost, twait)");
+        for (i, g, f, sl, dw, dp, tw) in &fill_log {
+            let nm = |vs: &[u64]| -> String {
+                vs.iter()
+                    .map(|v| v.to_string())
+                    .collect::<Vec<_>>()
+                    .join("+")
+            };
+            eprintln!(
+                "dma00[{i:>3}] g{g} f{f:>3} slot{sl} dwait={} dpost=b{dp} twait={}",
+                nm(dw),
+                nm(tw)
+            );
+        }
+        eprintln!("--- variants (slot, name, wait_phys, post_phys)");
+        let masks = sched_masks.into_inner();
+        let mut names: Vec<String> = Vec::with_capacity(masks.len());
+        let mut push_proj = |names: &mut Vec<String>, g: usize| {
+            if proj_stream[g].is_some() {
+                let extra = usize::from(proj_kc[g].len() > 1);
+                for f in 0..proj_nchunks[g] + extra {
+                    names.push(format!("proj{g}#{f}"));
+                }
+            } else {
+                names.push(format!("proj{g}"));
+            }
+        };
+        push_proj(&mut names, 0);
+        push_proj(&mut names, 1);
+        push_proj(&mut names, 2);
+        for head in 0..qh {
+            names.push(format!("qk{head}"));
+        }
+        names.push("mask".into());
+        for head in 0..qh {
+            names.push(format!("pv{head}"));
+        }
+        push_proj(&mut names, 3);
+        names.push("res1".into());
+        push_proj(&mut names, 4);
+        push_proj(&mut names, 5);
+        names.push("res2".into());
+        for (i, (w, p)) in masks.iter().enumerate() {
+            let nm = names.get(i).cloned().unwrap_or_else(|| "?".into());
+            eprintln!("v{i:>4} {nm:>10} wait={w:#034x} post={p:#034x}");
+        }
     }
 
     // --- work items --------------------------------------------------------------------------
