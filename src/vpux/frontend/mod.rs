@@ -1,5 +1,5 @@
-//! The OV-IR entry point: the vcl marshalling format + the IE import
-//! target (wave 2 fills the deserializer).
+//! The OV-IR entry point: the vcl marshalling format, the OV IR reader and
+//! the IE dialect import (wave 2).
 //!
 //! The vcl C ABI receives the model as a flat byte stream assembled from
 //! the OV IR xml + bin. The format was reverse-engineered from the
@@ -12,10 +12,21 @@
 //!   uint64 bin_size;  uint8 bin[bin_size]
 //!
 //! [`marshal_ov_ir`] is byte-exactly this layout — the golden generator
-//! and (eventually) the translated compiler's frontend entry share it.
+//! and the translated compiler's frontend entry share it, and
+//! [`ov_ir::deserialize_ir_model_base`] is its reader.
 //!
-//! The deserializer itself (frontend/xml_deserializer.cpp, 8.4k l of
-//! frontend/ tree) parses the xml into IE-dialect ops (IE.cpp). Wave 2.
+//! The wave-2 translation under this module:
+//! - [`xml`]   — the pugixml-subset DOM the IR format exercises;
+//! - [`ov_ir`] — the OV IR reader (the reference chain: npu_compiler
+//!   frontend/xml_deserializer.cpp + ov::util::XmlDeserializer);
+//! - [`ie`]    — the IE-dialect import (NGraphImporter, frontend/IE.cpp);
+//! - [`ir_ext`]— the frontend-local IR extensions pending the wave-3
+//!   substrate fill-out (each carries a WAVE-3 RECONCILE note).
+
+pub mod ie;
+pub mod ir_ext;
+pub mod ov_ir;
+pub mod xml;
 
 /// xml_deserializer.cpp:76-160 — assemble the vcl model_ir stream.
 /// `version` must match what vclGetVersion reports as the API version the
