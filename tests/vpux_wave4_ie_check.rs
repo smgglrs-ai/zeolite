@@ -640,8 +640,11 @@ fn pinned_pipeline_reaches_the_recorded_gaps_in_order() {
     }
     // variadic, canonicalizer x4 sites, gqa, nce4d, rmmi x2, swish, bop,
     // fp, cse x3 sites, mm2conv, s4d x2, pt, t2pc, adjlay, opt-ro, PAR,
-    // crpq, ctmp = 25
-    assert_eq!(translated, 25, "the translated subset shrank");
+    // crpq, ctmp = 25 (wave 6); stage 2a splits the wave-6
+    // optimize-mempermute monolithic gap into the per-member pinned list
+    // — the softmax pass + the MemPermutePositioning canonicalizer x2 +
+    // CSE + the expansion canonicalizer (net +7) = 32
+    assert_eq!(translated, 32, "the translated subset shrank");
     // the pinned prefix order (NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198)
     assert_eq!(
         &names[..4],
@@ -666,9 +669,18 @@ fn pinned_pipeline_reaches_the_recorded_gaps_in_order() {
     assert!(at("IE.uniquify-branches") < at("IE.transpose-to-permute-cast"));
     assert!(at("IE.transpose-to-permute-cast") < at("IE.adjust-layouts"));
     assert!(at("IE.adjust-layouts") < at("IE.optimize-reorders"));
+    // the stage-2a split region: optimize-reorders → (fuse-permute-
+    // quantize gap) → convert-reorder-to-permute-quantize →
+    // convert-to-mem-permute → the MemPermutePositioning members — the
+    // translated softmax pass between the positioning canonicalizer and
+    // the optimize-reduce gap (pipelines.cpp:310-313)
+    assert!(at("IE.optimize-reorders") < at("IE.convert-to-mem-permute"));
+    assert!(at("IE.convert-to-mem-permute") < at("IE.propagate-mem-permute-through-softmax"));
     assert!(
-        at("IE.optimize-reorders") < at("IE.optimize-mempermute-and-activation-channels-expand")
+        at("IE.propagate-mem-permute-through-softmax")
+            < at("IE.optimize-reduce-ops-with-mem-permute")
     );
+    assert!(at("IE.optimize-reduce-ops-with-mem-permute") < at("IE.expand-activation-channels"));
 
     // and the real run fails at the FIRST entry
     let Some(mut ctx) = import_to_substrate("zattn-m4") else {

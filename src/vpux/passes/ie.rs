@@ -1107,10 +1107,13 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
         v.push(gap(id, cite));
     }
     v.push(pass(CanonicalizerPass)); // the optimize-reorders tail canonicalizer
-                                     // buildOptimizeMemPermuteAndActivationChannelsExpandPipeline (:243-247)
+                                     // buildOptimizeMemPermuteAndActivationChannelsExpandPipeline
+                                     // (IE/transforms/pipelines.cpp:261-268) — the member list in
+                                     // PINNED ORDER (the wave-6 single gap split per member as
+                                     // stage 2a lands them)
     v.push(gap(
         "IE.fuse-permute-quantize",
-        "dialect/IE/transforms/passes/fuse_permute_quantize.cpp (needs quantized PermuteQuantize chains — the f16 corpus carries none)",
+        "dialect/IE/transforms/passes/fuse_permute_quantize.cpp (:263; needs quantized PermuteQuantize chains — the f16 corpus carries none)",
     ));
     v.push(pass(
         crate::vpux::passes::convert_reorder_to_permute_quantize::ConvertReorderToPermuteQuantizePass,
@@ -1118,9 +1121,93 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
     v.push(pass(
         crate::vpux::passes::convert_to_mem_permute::ConvertToMemPermutePass,
     )); // :310 — TRANSLATED (wave 6): THE reorder eliminator
+        // MemPermutePositioning (:306-329) — the members between
+        // convert-to-mem-permute and the activation-channels expansion
+    v.push(pass(crate::vpux::passes::ie::CanonicalizerPass)); // MemPermutePositioning:2 (:311)
+    v.push(pass(
+        crate::vpux::passes::propagate_mem_permute_through_softmax::PropagateMemPermuteThroughSoftMaxPass,
+    )); // MemPermutePositioning:3 (:312) — TRANSLATED (stage 2a)
     v.push(gap(
-        "IE.optimize-mempermute-and-activation-channels-expand",
-        "dialect/IE/transforms/pipelines.cpp:243-247 (the MemPermute positioning/processing + expand-activation-channels pipelines — the recorded wave-6 residual)",
+        "IE.optimize-reduce-ops-with-mem-permute",
+        "dialect/IE/transforms/passes/optimize_reduce_ops_with_mem_permute.cpp (MemPermutePositioning:4)",
+    ));
+    v.push(gap(
+        "IE.move-permute-post-eltwise",
+        "dialect/IE/transforms/passes/move_permute_post_eltwise.cpp (MemPermutePositioning:5; option default TRUE)",
+    ));
+    v.push(pass(crate::vpux::passes::ie::CanonicalizerPass)); // MemPermutePositioning:6 (:315)
+    v.push(gap(
+        "IE.legalize-nd-mem-permute",
+        "dialect/IE/transforms/passes/legalize_nd_mempermute.cpp (MemPermutePositioning:7; the rank-4 corpus MemPermutes are at LEGAL_RANK — provable no-op, translation pending)",
+    ));
+    v.push(gap(
+        "IE.propagate-mem-permute-before-op",
+        "dialect/IE/transforms/rewriters/propagate_mem_permute_before_op.cpp (MemPermutePositioning:8)",
+    ));
+    v.push(pass(crate::vpux::passes::ie::CanonicalizerPass)); // MemPermutePositioning:10 (:320)
+    v.push(gap(
+        "IE.propagate-mem-permute-through-eltwise",
+        "dialect/IE/transforms/passes/propagate_mem_permute_through_eltwise.cpp (MemPermutePositioning:12; option default TRUE)",
+    ));
+    v.push(pass(crate::vpux::passes::ie::CsePass)); // MemPermutePositioning:13 (:324)
+    v.push(gap(
+        "IE.uniquify-similar-ops",
+        "dialect/IE/transforms/passes/uniquify_similar_ops.cpp (MemPermutePositioning:14)",
+    ));
+    v.push(gap(
+        "IE.adjust-mem-permute-around-op",
+        "dialect/IE/transforms/passes/adjust_mem_permute_around_op.cpp (MemPermutePositioning:16; option default TRUE)",
+    ));
+    // ExpandAndOptimizeActivationChannels (:94-118; enableAdjustConvShapePass default TRUE)
+    v.push(gap(
+        "IE.optimize-avg-pool-with-unaligned-channels",
+        "dialect/IE/transforms/passes/optimize_avg_pool_with_unaligned_channels.cpp (:99)",
+    ));
+    v.push(gap(
+        "IE.adjust-convolution-shape",
+        "dialect/IE/transforms/rewriters/adjust_convolution_shape.cpp (:100)",
+    ));
+    v.push(gap(
+        "IE.adjust-group-conv-shape",
+        "dialect/IE/transforms/passes/adjust_group_conv_shape.cpp (:101)",
+    ));
+    v.push(gap(
+        "IE.expand-activation-channels",
+        "dialect/IE/transforms/passes/expand_activation_channels.cpp (:103 — THE conv/pool/eltwise channel-alignment expansion, the mnist NCE unlock)",
+    ));
+    v.push(pass(crate::vpux::passes::ie::CanonicalizerPass)); // :110
+    v.push(gap(
+        "IE.optimize-slice-expand",
+        "dialect/IE/transforms/passes/optimize_slice_expand.cpp (:111, second pinned site)",
+    ));
+    v.push(gap(
+        "IE.adjust-convolution-weights",
+        "dialect/IE/transforms/passes/adjust_convolution_weights.cpp (:112)",
+    ));
+    v.push(gap(
+        "IE.adjust-convolution-input-shape",
+        "dialect/IE/transforms/passes/adjust_convolution_input_shape.cpp (:113)",
+    ));
+    v.push(gap(
+        "IE.adjust-input-shape",
+        "dialect/IE/transforms/passes/adjust_input_shape.cpp (:114, first of two pinned sites)",
+    ));
+    v.push(pass(crate::vpux::passes::ie::CanonicalizerPass)); // :116
+    v.push(gap(
+        "IE.handle-eltwise-with-small-height",
+        "dialect/IE/transforms/passes/handle_eltwise_with_small_height.cpp (:117)",
+    ));
+    v.push(gap(
+        "IE.propagate-affine-reshape-activation-channels",
+        "the 2nd propagate-affine-reshape site (:115 of the builder — a third runs in DimensionAlignment)",
+    ));
+    v.push(gap(
+        "IE.mem-permute-processing",
+        "dialect/IE/transforms/factories/mem_permute_processing_pipeline_strategy_getter.cpp + passes/convert_mem_permute_to_op.cpp (MemPermuteProcessing :333-341)",
+    ));
+    v.push(gap(
+        "IE.uniquify-branches-tail",
+        "dialect/IE/transforms/passes/uniquify_branches.cpp (:116 of the expansion builder)",
     ));
     v.push(gap(
         "IE.optimize-view-like-ops",

@@ -969,14 +969,24 @@ mod tests {
         );
         {
             let mut b = OpBuilder::new(&mut ctx);
-            let c = b.create(OpName::new("const", "Declare"), vec![], vec![nc.clone()], body);
+            let c = b.create(
+                OpName::new("const", "Declare"),
+                vec![],
+                vec![nc.clone()],
+                body,
+            );
             b.ctx().set_attr(
                 c,
                 "content_bytes",
                 Attribute::Bytes(vec![0u8, 1, 2, 3, 4, 5]),
             );
             let cv = b.ctx().op(c).results[0];
-            let ro = b.create(OpName::new("IE", "Reorder"), vec![cv], vec![cn.clone()], body);
+            let ro = b.create(
+                OpName::new("IE", "Reorder"),
+                vec![cv],
+                vec![cn.clone()],
+                body,
+            );
             b.ctx().op_mut(ro).loc = Some("ro0".into());
             let rv = b.ctx().op(ro).results[0];
             b.create(OpName::new("func", "return"), vec![rv], vec![], body);
