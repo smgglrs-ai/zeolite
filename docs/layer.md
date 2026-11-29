@@ -483,6 +483,77 @@ Stage 18 re-derived the boundary as the FFN barrier-span law (§8.3.1)
 compiler's own 404-barrier geometry runs), so the crack is a
 scheduling-geometry change, recorded for the npu_compiler translation.
 
+### 8.4.1 THE MECHANISM STATEMENT — what the real scheduler does differently (stage 20, wave 4)
+
+**Derived by RUNNING the translated npu_compiler machinery on our FFN
+region's dependency structure** (`tests/vpux_wave4_ffn_gate.rs`: 88
+Wup+Wdown chunks, 4 ops each, double-buffered slot deps — the §8.3.1
+region; the list scheduler, barrier_info's optimization passes, and the
+BarrierSimulator ring walk from barrier_simulator.cpp:421-560 +
+linkNextIds :1007-1020, on 64 hardware reals). The measured geometry:
+
+| metric | real compiler (zbarr200.blob) | our hand-rolled | the translated algorithms on our FFN graph |
+|---|---|---|---|
+| virtual barriers | 404 | 171-223 | 351 (one per dep edge) |
+| transitive reduction / merge | — | — | merges NOTHING (0 removed): a chain graph has no redundant edges |
+| hw reals | 64 | 96 | 64 |
+| reuse stride (next_same distance) | 64 | 92 | **63-67** |
+| configs per real (chain depth) | up to 7 | ≤2 | **5-6** |
+| bootstrap (pre-programmed reals) | 64 | ~96 (all) | **64** |
+| enqueue distribution | across barrier configs | single tick | **89 distinct DMA issue cycles** |
+
+**The mechanism, concretely:**
+
+1. **The real compiler does NOT compress the barrier graph.** Its VPURT
+   lowering creates one virtual barrier per dependency edge, and
+   barrier_info's optimization (the full transitive reduction +
+   same-producer merge, translated and run here) removes NOTHING on a
+   streaming chain — every edge is load-bearing. 351 barriers for our
+   88-chunk region is the same class as the real blob's 404. Our
+   hand-rolled emitters instead try to fit the region into a small pool
+   with aggressive reuse (96 reals, 2 rounds) — the geometry the
+   firmware chokes on.
+
+2. **The reuse geometry is a RING, and its stride is the hardware
+   barrier count.** BarrierSimulator assigns reals from a ring: VIDs are
+   armed eagerly in order until all 64 reals are live (the 64-entry
+   bootstrap), and a real returns to the ring only after its barrier's
+   LAST consumer runs. On our region this yields stride 63-67 and chain
+   depth 5-6 — statistically the zbarr200 geometry, NOT our 92-stride /
+   2-deep one. **The firmware's config-programming walk (the §8.3.1
+   "bounded reach ~91-92" hypothesis) is satisfied BY CONSTRUCTION: the
+   next_same successor of any armed config is ~numBarriers (64) VIDs
+   ahead — comfortably inside the reach — whereas our 92-stride pool
+   places every round-2 config exactly PAST it.** That is why span 91
+   passes and 92 fails in our geometry while the compiler's 404-barrier
+   blob runs clean.
+
+3. **Enqueues are paced, not ticked.** The list scheduler issues each
+   fill DMA at its own cycle (89 distinct DMA issue cycles for 89 DMAs,
+   paced by the double-buffer slot gates), and the WLM page split
+   (barrier_pages_split.cpp) attaches per-page enqueue DMAs to per-page
+   barriers — the distributed work_item_idx/enqueue_count of the real
+   blob. Our emitters post every work item at one tick, which front-
+   loads the config walk.
+
+**The crack, for the hand-rolled emitters:** switch the barrier pool to
+the ring discipline — reuse stride ≈ 64 (the hardware barrier count),
+chains as deep as the region needs, bootstrap = the full real
+population, and paced enqueues. This is a bounded, local change to the
+emitter's pool assignment (the dependency structure, fills and computes
+stay as they are); the firmware interaction it fixes is characterized
+above. (Longer term the wave-5/6 scheduler + assign_physical_barriers
+translation replaces the hand-rolled geometry wholesale — byte-equal to
+the real compiler by construction.)
+
+Honest scope: the cycle costs in the experiment are structural
+stand-ins (the VPUNN boundary, recorded), and the fill/compute overlap
+requires the prefetch pass (prefetch_data_ops.cpp — the recorded next
+scheduler increment; without it the translated core schedules data ops
+just-in-time). Neither affects the barrier-geometry conclusions, which
+depend only on the dependency structure and the ring discipline.
+
+
 ### 8.5 Gates (all on /dev/accel/accel0)
 
 | gate | result |
