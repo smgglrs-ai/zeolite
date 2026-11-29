@@ -1,0 +1,197 @@
+//! The pass-manager skeleton with the REFERENCE pipeline order (wave 0
+//! scaffold; waves 3-7 fill the passes themselves).
+//!
+//! The reference compiles through `DefaultHwStrategy::buildPipeline`
+//! (pipelines/pipeline_strategies.cpp:45-56), which runs, IN THIS ORDER:
+//!
+//!   initializePipeline     (compiler init: platform, HW options)
+//!   buildDebatcherPipeline (OV batch decomposition)
+//!   buildIEPipeline        (IE-dialect passes, per-arch: NPU40XX adds
+//!                           forceAttentionDecomposition = true — 40XX has
+//!                           no native SDPA, dialect_pipeline_strategy.cpp:57)
+//!   buildLowerIE2VPUPipeline
+//!   buildVPUPipeline       (the scheduler-facing dialect: allocation,
+//!                           sparsity, CMX planning, feasible-memory
+//!                           scheduling, workload splitting)
+//!   buildLowerVPU2VPUIPPipeline
+//!   buildVPUIPPipeline     (per-arch lowering to the target dialect:
+//!                           VPUMI40XX register-mapped tasks, ELF emit)
+//!
+//! HARD RULE (the no-KMD-call-reordering rule's compiler-side analog): the
+//! Rust translation runs passes in EXACTLY this order — no pass reordering
+//! vs the reference pipeline, even where a reordering looks behavior-
+//! preserving. Any pass-sequence change risks a different (still valid but
+//! not byte-identical) blob, which fails the byte-equivalence gate.
+//!
+//! The MLIR substrate decision (docs/vpux-translation.md §3) keeps the
+//! pass manager's SHAPE — an operation pass runs over a nesting of
+//! OpPassManagers (`pm.nest<mlir::ModuleOp>()`), passes are registered
+//! with option structs, a pass instrumentation hook exists — because the
+//! reference passes' structure (grab-before/after callbacks, nested pm
+//! targets) is load-bearing for 1:1 transcription.
+
+use crate::vpux::ir::{Module, OpName};
+
+/// The per-pass error type (vpux/utils/core/error.hpp VPUX_THROW).
+#[derive(Debug)]
+pub struct PassError {
+    pub pass: &'static str,
+    pub message: String,
+}
+
+impl std::fmt::Display for PassError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "pass {} failed: {}", self.pass, self.message)
+    }
+}
+
+impl std::error::Error for PassError {}
+
+/// The shared pass context: compilation options (options_mapper.cpp /
+/// compilation_options.cpp), the platform, and the analysis cache the
+/// reference passes read through MLIR's analysis manager. Populated per
+/// wave as the translated passes need it.
+#[derive(Default)]
+pub struct PassContext {
+    /// config::Platform — NPU4000 for the first target arch.
+    pub platform: Option<&'static str>,
+    /// The blob-identifying options that MUST match the golden harness
+    /// invocation (device_id, tiles, options string).
+    pub compile_options: Vec<(String, String)>,
+}
+
+/// mlir::OperationPass<mlir::ModuleOp> shape — one pass over one nesting
+/// level. The reference's ~300 passes each become one implementor.
+pub trait Pass {
+    /// The MLIR pass statistic name (e.g. "IE.seops-to-matmul").
+    fn name(&self) -> &'static str;
+    /// The pass's own citation: the reference .cpp file + line range of
+    /// its runOnOperation (e.g. "dialect/IE/transforms/seops_to_matmul.cpp:30-84").
+    fn reference(&self) -> &'static str;
+    fn run(&mut self, module: &mut Module, ctx: &PassContext) -> Result<(), PassError>;
+}
+
+/// A pass that exists only as a registry entry until its wave lands —
+/// running the pipeline over it is an honest "not yet translated" error,
+/// never a silent no-op (the no-stand-in rule).
+pub struct UntranslatedPass {
+    pub id: &'static str,
+    pub citation: &'static str,
+    pub wave: u32,
+}
+
+impl Pass for UntranslatedPass {
+    fn name(&self) -> &'static str {
+        self.id
+    }
+    fn reference(&self) -> &'static str {
+        self.citation
+    }
+    fn run(&mut self, _m: &mut Module, _ctx: &PassContext) -> Result<(), PassError> {
+        Err(PassError {
+            pass: self.id,
+            message: format!(
+                "wave-{} pass not yet translated (reference: {})",
+                self.wave, self.citation
+            ),
+        })
+    }
+}
+
+/// mlir::OpPassManager — an ordered pass list over one nesting level.
+pub struct OpPassManager {
+    pub target: OpName,
+    pub passes: Vec<Box<dyn Pass>>,
+}
+
+impl Default for OpPassManager {
+    fn default() -> Self {
+        OpPassManager {
+            target: OpName::new("builtin", "module"),
+            passes: Vec::new(),
+        }
+    }
+}
+
+impl OpPassManager {
+    pub fn new(target: OpName) -> OpPassManager {
+        OpPassManager {
+            target,
+            passes: Vec::new(),
+        }
+    }
+
+    /// mlir::PassManager::addPass.
+    pub fn add_pass(&mut self, p: Box<dyn Pass>) {
+        self.passes.push(p);
+    }
+
+    pub fn run(&mut self, module: &mut Module, ctx: &PassContext) -> Result<(), PassError> {
+        for p in self.passes.iter_mut() {
+            p.run(module, ctx)?;
+        }
+        Ok(())
+    }
+}
+
+/// The phase names of the reference DefaultHW pipeline, in order
+/// (pipeline_strategies.cpp:45-56). The wave-N translation fills each
+/// phase with the reference's actual pass sequence read from the
+/// per-dialect `build*Pipeline` implementations
+/// (src/NPU40XX/dialect_pipeline_strategy.cpp +
+/// src/NPU40XX/pipelines_register.cpp + the per-dialect passes.cpp).
+pub const DEFAULT_HW_PHASES: &[&str] = &[
+    "initializePipeline",
+    "buildDebatcherPipeline",
+    "buildIEPipeline",
+    "buildLowerIE2VPUPipeline",
+    "buildVPUPipeline",
+    "buildLowerVPU2VPUIPPipeline",
+    "buildVPUIPPipeline",
+];
+
+/// The NPU40XX default-hw-mode pipeline skeleton: the phases in the
+/// reference order, each holding (initially) only the phase boundary.
+/// `zeolite vpux-pipeline` prints it; the golden gate is the byte-diff,
+/// so the skeleton exists to be FILLED, never reordered.
+pub fn npu40xx_default_hw_pipeline() -> OpPassManager {
+    let mut pm = OpPassManager::new(OpName::new("builtin", "module"));
+    // Phase boundaries are recorded as untranslated passes so an accidental
+    // run fails loudly at the first unimplemented phase.
+    for (i, phase) in DEFAULT_HW_PHASES.iter().enumerate() {
+        pm.add_pass(Box::new(UntranslatedPass {
+            id: *phase,
+            citation: "pipelines/pipeline_strategies.cpp:45-56",
+            wave: 3 + (i as u32 / 2),
+        }));
+    }
+    pm
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_hw_phases_in_reference_order() {
+        assert_eq!(
+            DEFAULT_HW_PHASES,
+            &[
+                "initializePipeline",
+                "buildDebatcherPipeline",
+                "buildIEPipeline",
+                "buildLowerIE2VPUPipeline",
+                "buildVPUPipeline",
+                "buildLowerVPU2VPUIPPipeline",
+                "buildVPUIPPipeline",
+            ]
+        );
+        // Running the skeleton fails LOUDLY at the first phase (no silent
+        // no-ops).
+        let mut pm = npu40xx_default_hw_pipeline();
+        let err = pm
+            .run(&mut Module::default(), &PassContext::default())
+            .unwrap_err();
+        assert_eq!(err.pass, "initializePipeline");
+    }
+}

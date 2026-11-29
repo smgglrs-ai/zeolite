@@ -16,6 +16,7 @@ pub mod onnx;
 pub mod ov_model;
 pub mod uapi;
 pub mod vpu;
+pub mod vpux;
 pub mod vpux_hpi;
 pub mod vpux_loader;
 pub mod workload;

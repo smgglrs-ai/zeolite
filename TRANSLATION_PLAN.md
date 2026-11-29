@@ -1442,3 +1442,38 @@ summary).
   sha256 unchanged
   (795525b2f699354495325f8232216045608c064dcd60e1f0627be7401ec46c96),
   fmt clean.
+
+## Stage 19 — vpux0: THE NPU COMPILER 1:1 TRANSLATION (the next mountain)
+
+**WAVE 0 LANDED (2026-11-29, full plan: docs/vpux-translation.md, corpus:
+docs/vpux-corpus.md).** The foundation for translating the ENTIRE
+npu_compiler (~450k C++ + 76k .td @ 0ce4ad625, the compiler the 1.39.1
+driver ships, id fb82376a2ea) with the same 1:1 methodology as the UMD
+stack: byte-identical blobs on a fixed corpus at the same compile time.
+
+- **The equivalence harness**: a frozen 6-entry corpus (zattn-rope /
+  zattn-gqa-rot / zattn-m4 OV IR subgraphs; zdec2, a generated 2-layer
+  static transformer decoder; mnist-12 with real weights; the full
+  DeepSeek-R1-Distill-Qwen-1.5B OV IR — honestly REJECTED by the real
+  compiler as-shipped, a negative golden to reproduce) with golden blobs
+  + sha256s + compile-time baselines under
+  ~/.cache/zeolite/compiler-goldens/ (scripts/vpux-golden.sh, one model
+  at a time under ulimit -v 6 GB + timeout 300; the Rust vcl driver
+  `zeolite vpux-golden` verified byte-identical to the C++ oracle
+  harness); `zeolite vpux-diff` (strict, ELF section-aware); the
+  scripts/vpux-perf.sh ±20% compile-time runner.
+- **The MLIR substrate decision**: we do NOT translate LLVM/MLIR — a
+  hand-written Rust IR mirrors the ~6 MLIR core structures, the vpux
+  dialect ops are transcribed from .td (citing .td + semantic .cpp) into
+  a DialectRegistry, and the pass manager keeps MLIR's shape with the
+  reference pipeline ORDER pinned (no pass reordering —
+  src/vpux/passes::DEFAULT_HW_PHASES, pipeline_strategies.cpp:45-56).
+- **The vertical slice PROVEN**: `zeolite vpux-emit` (src/vpux/elf_out)
+  re-emits a parsed real-compiler blob through the 1:1 vpux_elf Writer —
+  ALL FIVE corpus goldens byte-identical (plus the hardware-validated
+  golden conv blob, pinned by test). The emit-side container is proven;
+  the remaining translation risk is section CONTENT only.
+- Wave map with honest estimates (8 waves, 59-102 focused sessions):
+  docs/vpux-translation.md §5. Gates: 397 tests green, `zeolite blob`
+  sha256 unchanged, fmt clean.
+

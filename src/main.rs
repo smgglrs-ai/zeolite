@@ -1773,6 +1773,107 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        "vpux-diff" => {
+            // zeolite vpux-diff <a.blob> <b.blob> — the byte-equivalence
+            // gate of the npu_compiler translation: strict (byte-identical
+            // required), structure-aware (per-ELF-section decomposition,
+            // first-divergent offsets). Exit 1 on any difference.
+            let (a, b) = match (args.get(2), args.get(3)) {
+                (Some(a), Some(b)) => (a.clone(), b.clone()),
+                _ => {
+                    eprintln!("usage: zeolite vpux-diff <a.blob> <b.blob>");
+                    std::process::exit(2);
+                }
+            };
+            let ba = std::fs::read(&a).unwrap_or_else(|e| panic!("read {a}: {e}"));
+            let bb = std::fs::read(&b).unwrap_or_else(|e| panic!("read {b}: {e}"));
+            let report = zeolite::vpux::diff::diff_blobs(&ba, &bb);
+            print!("{}", zeolite::vpux::diff::render_report(&report));
+            if report.verdict != zeolite::vpux::diff::Verdict::Identical {
+                std::process::exit(1);
+            }
+        }
+        "vpux-emit" => {
+            // zeolite vpux-emit <in.blob> <out.blob> — the wave-0 vertical
+            // slice: parse a (golden) blob with the 1:1 reader and re-emit
+            // it through the 1:1 vpux_elf Writer. Gated with vpux-diff.
+            let (i, o) = match (args.get(2), args.get(3)) {
+                (Some(i), Some(o)) => (i.clone(), o.clone()),
+                _ => {
+                    eprintln!("usage: zeolite vpux-emit <in.blob> <out.blob>");
+                    std::process::exit(2);
+                }
+            };
+            let blob = std::fs::read(&i).unwrap_or_else(|e| panic!("read {i}: {e}"));
+            match zeolite::vpux::elf_out::roundtrip_emit(&blob) {
+                Ok(out) => {
+                    std::fs::write(&o, &out).unwrap_or_else(|e| panic!("write {o}: {e}"));
+                    println!(
+                        "vpux-emit: re-emitted {} -> {} bytes (vpux-diff to verify)",
+                        blob.len(),
+                        out.len()
+                    );
+                }
+                Err(e) => {
+                    eprintln!("vpux-emit FAILED: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        "vpux-golden" => {
+            // zeolite vpux-golden <model.xml> <model.bin> -o <out.blob>
+            // [--options STR] — the ORACLE: compile an OV IR pair through
+            // the REAL compiler (vcl C ABI, NPU40XX) and write the golden
+            // blob. Prints the compile wall time (the perf baseline).
+            let mut out = String::new();
+            let mut options = String::new();
+            let mut pos = Vec::new();
+            let mut k = 2;
+            while k < args.len() {
+                match args[k].as_str() {
+                    "-o" => {
+                        out = args.get(k + 1).cloned().unwrap_or_default();
+                        k += 2;
+                    }
+                    "--options" => {
+                        options = args.get(k + 1).cloned().unwrap_or_default();
+                        k += 2;
+                    }
+                    p => {
+                        pos.push(p.to_string());
+                        k += 1;
+                    }
+                }
+            }
+            if pos.len() != 2 || out.is_empty() {
+                eprintln!("usage: zeolite vpux-golden <model.xml> <model.bin> -o <out.blob> [--options STR]");
+                std::process::exit(2);
+            }
+            let xml = std::fs::read(&pos[0]).unwrap_or_else(|e| panic!("read {}: {e}", pos[0]));
+            let bin = std::fs::read(&pos[1]).unwrap_or_else(|e| panic!("read {}: {e}", pos[1]));
+            let compiler = zeolite::vpux::vcl::GoldenCompiler::create(None)
+                .unwrap_or_else(|e| panic!("vclCompilerCreate: {e}"));
+            let g = compiler
+                .compile(&xml, &bin, &options)
+                .unwrap_or_else(|e| panic!("vclExecutableCreate: {e}"));
+            std::fs::write(&out, &g.blob).unwrap_or_else(|e| panic!("write {out}: {e}"));
+            println!(
+                "vpux-golden: {} bytes, compile {:.3}s (api {}.{}), wrote {out}",
+                g.blob.len(),
+                g.compile_seconds,
+                g.compiler_version.0,
+                g.compiler_version.1
+            );
+        }
+        "vpux-pipeline" => {
+            // Print the NPU40XX default-hw-mode reference pipeline phases
+            // (the no-pass-reordering contract, in order).
+            let pm = zeolite::vpux::passes::npu40xx_default_hw_pipeline();
+            println!("NPU40XX default-hw-mode reference pipeline phases:");
+            for (i, p) in pm.passes.iter().enumerate() {
+                println!("  {:2}. {} [{}]", i + 1, p.name(), p.reference());
+            }
+        }
         _ => {
             let dev = Device::open(0).expect("failed to open intel_vpu device");
             println!(
