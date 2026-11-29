@@ -20,6 +20,7 @@ pub const STRIDED_SLICE: fn() -> OpName = || OpName::new("IE", "StridedSlice");
 pub const FULLY_CONNECTED: fn() -> OpName = || OpName::new("IE", "FullyConnected");
 pub const PERMUTE_CAST: fn() -> OpName = || OpName::new("IE", "PermuteCast");
 pub const CONVOLUTION: fn() -> OpName = || OpName::new("IE", "Convolution");
+pub const REORDER: fn() -> OpName = || OpName::new("IE", "Reorder");
 
 pub fn is(ctx: &IrContext, op: OpId, name: &OpName) -> bool {
     &ctx.op(op).name == name
@@ -332,4 +333,208 @@ pub fn append_loc_str(base: &str, suffix: &str) -> String {
 /// takeOpLoc (utils/rewriter.hpp:68-75).
 pub fn take_op_loc(ctx: &IrContext, op: OpId, suffix: &str) -> String {
     append_loc_str(&ctx.op(op).loc.clone().unwrap_or_default(), suffix)
+}
+
+// ---------------------------------------------------------------------------
+// IE.ReorderOp (IE/ops/data_movement.td def IE_ReorderOp: operand input,
+// result output, the dst_order AffineMapAttr) + the adjust-layout utils
+// (dialect/IE/utils/adjust_layouts_utils.cpp:24-62).
+// ---------------------------------------------------------------------------
+
+/// The order spelling used for order-carrying attrs (dst_order /
+/// mem_perm) on this substrate: the canonical name when one exists, else
+/// the permutation array — the printed form differs from the reference's
+/// AffineMapAttr but carries the same information (recorded judgment; the
+/// byte gate arbitrates when the emit side reads it).
+pub fn order_attr_str(order: &DimsOrder) -> String {
+    let name = order.canonical_name();
+    if !name.is_empty() {
+        name.to_string()
+    } else {
+        format!(
+            "[{}]",
+            order
+                .to_permutation()
+                .iter()
+                .map(|d| d.0.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    }
+}
+
+/// IE::ReorderOp::create(rewriter, loc, input, dstOrderAffineMap) —
+/// output type = input type with the dims order changed
+/// (data_movement.td: ReorderOp inferReturnTypes = changeDimsOrder).
+pub fn create_reorder(
+    ctx: &mut IrContext,
+    pos: crate::vpux::ir::InsertPos,
+    loc: &str,
+    input: ValueId,
+    dst_order: DimsOrder,
+) -> OpId {
+    let mut out_ty = ctx.value(input).ty.clone();
+    out_ty.order = dst_order;
+    let op = crate::vpux::ir::create_op_at(
+        ctx,
+        REORDER(),
+        vec![input],
+        vec![out_ty],
+        Some(loc.to_string()),
+        pos,
+    );
+    ctx.set_attr(
+        op,
+        "dst_order",
+        Attribute::Opaque(order_attr_str(&dst_order)),
+    );
+    op
+}
+
+/// IE::PermuteCastOp::create(rewriter, loc, input, dstOrder, memPerm)
+/// (specialized.td def IE_PermuteCastOp; result type from
+/// VPU::inferPermuteReturnTypes, dialect/VPU/utils/type_infer.cpp:139-165:
+/// outMemShape = applyPerm(inMemShape, memPerm); outShape =
+/// outOrder.toLogicalOrder(outMemShape)).
+pub fn create_permute_cast(
+    ctx: &mut IrContext,
+    pos: crate::vpux::ir::InsertPos,
+    loc: &str,
+    input: ValueId,
+    dst_order: DimsOrder,
+    mem_perm: DimsOrder,
+) -> Result<OpId, String> {
+    let in_ty = ctx.value(input).ty.clone();
+    // applyPerm(inMemShape, memPerm) — the only memPerm this translation
+    // builds is the minor identity (transpose_to_permute_cast.cpp:71-73);
+    // a non-identity memPerm is a loud gap.
+    let out_mem = if mem_perm.is_identity() {
+        in_ty.mem_shape()
+    } else {
+        return Err(format!(
+            "applyPerm with a non-identity mem_perm ('{mem_perm}') is not translated"
+        ));
+    };
+    let out_shape = dst_order.to_logical_order(&out_mem);
+    let out_ty = NdType::new(out_shape, dst_order, in_ty.elem_type, in_ty.mem_kind);
+    let op = crate::vpux::ir::create_op_at(
+        ctx,
+        PERMUTE_CAST(),
+        vec![input],
+        vec![out_ty],
+        Some(loc.to_string()),
+        pos,
+    );
+    ctx.set_attr(
+        op,
+        "dst_order",
+        Attribute::Opaque(order_attr_str(&dst_order)),
+    );
+    ctx.set_attr(op, "mem_perm", Attribute::Opaque(order_attr_str(&mem_perm)));
+    Ok(op)
+}
+
+/// adjust_layouts_utils.cpp:56-62 `changeDimsOrder` — Value::setType to
+/// the same type with a new order (strides reset to compact, matching
+/// NDTypeInterface::changeDimsOrder).
+pub fn change_dims_order(ctx: &mut IrContext, val: ValueId, new_order: DimsOrder) {
+    let mut ty = ctx.value(val).ty.clone();
+    ty.order = new_order;
+    ty.strides = None;
+    ctx.values[val.0 as usize].ty = ty;
+}
+
+/// mlir::OpOperand::set — swap one operand, maintaining the use list
+/// (the substrate form of `input.set(reorderOp.getOutput())`,
+/// adjust_layouts_utils.cpp:35).
+pub fn set_operand(ctx: &mut IrContext, op: OpId, index: usize, new: ValueId) {
+    let old = ctx.op(op).operands[index];
+    ctx.values[old.0 as usize].uses.retain(|u| u.op != op);
+    ctx.ops[op.0 as usize].operands[index] = new;
+    ctx.values[new.0 as usize]
+        .uses
+        .insert(0, crate::vpux::ir::Use { op, operand: index });
+}
+
+/// mlir::Value::replaceAllUsesExcept (IR/Operation.cpp) — the
+/// insertReorderForOutput form (the except-set has one member: the
+/// just-created Reorder).
+pub fn replace_all_uses_except(ctx: &mut IrContext, from: ValueId, to: ValueId, except: OpId) {
+    let old_uses = std::mem::take(&mut ctx.values[from.0 as usize].uses);
+    let mut moved = Vec::new();
+    for u in &old_uses {
+        if u.op != except {
+            ctx.ops[u.op.0 as usize].operands[u.operand] = to;
+            moved.push(*u);
+        }
+    }
+    // the surviving uses of `from` keep their relative order
+    let remaining: Vec<crate::vpux::ir::Use> =
+        old_uses.into_iter().filter(|u| u.op == except).collect();
+    ctx.values[from.0 as usize].uses = remaining;
+    // prepend the moved uses onto the new value (splice-onto-front, same
+    // as replaceAllUsesWith)
+    let mut new_uses = moved;
+    new_uses.extend(ctx.values[to.0 as usize].uses.iter().copied());
+    ctx.values[to.0 as usize].uses = new_uses;
+}
+
+/// IE::TransposeOp order resolution — the shared `getOrder` utility
+/// (dialect/IE/IR/ops/transpose.cpp:22-55): the order is EITHER the
+/// `order_value` attr (the canonicalized form ConvertConstToAttr builds)
+/// or a constant `order` operand (the imported form), never both; an
+/// empty const order means the reversed-dims default.
+pub fn transpose_order(ctx: &IrContext, op: OpId) -> Option<Vec<i64>> {
+    let od = ctx.op(op);
+    let attr_form = ctx
+        .get_attr(op, "order")
+        .and_then(|a| a.as_int_array())
+        .map(|a| a.to_vec());
+    let operand_form = od.operands.get(1).and_then(|&v| {
+        let def = ctx.defining_op(v)?;
+        if ctx.op(def).name != OpName::new("const", "Declare") {
+            // :42-44 "Only constant input is supported"
+            return None;
+        }
+        // the raw const content window, read as the const's element type
+        let bytes = match ctx.op(def).attrs.get("content_bytes") {
+            Some(crate::vpux::ir::Attribute::Bytes(b)) => b,
+            _ => return None,
+        };
+        let elem = ctx.value(v).ty.elem_type;
+        let width = (elem.bit_width() / 8) as usize;
+        if bytes.len() % width != 0 {
+            return None;
+        }
+        let mut vals = Vec::with_capacity(bytes.len() / width);
+        for chunk in bytes.chunks_exact(width) {
+            let mut b = [0u8; 8];
+            b[..width].copy_from_slice(chunk);
+            vals.push(i64::from_le_bytes(b));
+        }
+        Some(vals)
+    });
+    match (attr_form, operand_form) {
+        // :35-37 "Ambiguous order representation" — the err surfaces as
+        // a None (matchFailed in the callers)
+        (Some(_), Some(_)) => None,
+        (a, b) => a.or(b),
+    }
+}
+
+/// transpose.cpp:28-33 `getDefaultOrder` — the reversed dims.
+pub fn transpose_default_order(rank: usize) -> Vec<i64> {
+    (0..rank as i64).rev().collect()
+}
+
+/// The full `getOrder` (transpose.cpp:22-55): resolve the order and apply
+/// the empty-const default; Err mirrors the two errorAt cases.
+pub fn transpose_get_order(ctx: &IrContext, op: OpId) -> Result<Vec<i64>, String> {
+    let rank = ctx.value(ctx.op(op).operands[0]).ty.shape.rank();
+    match transpose_order(ctx, op) {
+        Some(order) if order.is_empty() => Ok(transpose_default_order(rank)),
+        Some(order) => Ok(order),
+        // :46-48 "Missed order representation"
+        None => Err("TransposeOp missed order representation".to_string()),
+    }
 }
