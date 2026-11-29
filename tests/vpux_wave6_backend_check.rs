@@ -201,9 +201,9 @@ fn the_zattn_m4_divergence_ledger_is_pinned() {
     let ledger: &[(&str, &str, &str)] = &[
         // (stage, owner, status)
         (
-            "VPU DefaultHW pipeline (arch40xx::buildDefaultHWPipeline, 50+ members)",
-            "VPU/transforms/pipelines.cpp:100-186 — AdjustMemorySpace, CMX planning, NCEWorkloads (the DPU workload split), tiling",
-            "GAP (wave 5) — THE PREREQUISITE: nothing reaches LowerVPU2VPUIP without it",
+            "VPU DefaultHW pipeline (arch40xx::buildDefaultHWPipeline, 80 members flattened)",
+            "NPU40XX/dialect/VPU/transforms/pipelines.cpp:100-186 — AdjustMemorySpace, CMX planning, NCEWorkloads (the DPU workload split), tiling",
+            "PINNED + PREFIX-PROVEN (wave 7, tests/vpux_wave7_vpu_default_hw_check.rs): the corpus crosses the no-op-proven prefix UNCHANGED; the in-stage binding member is VPU.TilingStrategyAssignment (the LayerCostModel/VPUNN tiling decision)",
         ),
         (
             "ConvertIEToVPUNCE (the MatMul->NCEMatMul strategy)",
@@ -238,8 +238,12 @@ fn the_zattn_m4_divergence_ledger_is_pinned() {
         .all(|(s, o, _)| !s.is_empty() && !o.is_empty()));
     // the translated slot is exactly the async chain
     assert!(ledger[3].2.starts_with("TRANSLATED"));
-    // and the first blocker is the wave-5 VPU pipeline
-    assert!(ledger[0].2.contains("wave 5"));
+    // stage 1 is pinned + prefix-proven (wave 7); stage 2 is the next
+    // binding stage
+    assert!(ledger[0].2.contains("wave 7"));
+    assert!(ledger[1]
+        .2
+        .contains("zattn-m4's MatMul becomes VPU.NCEMatMul"));
     // the ELF-side gap notes the proven container
     assert!(ledger[5].2.contains("round-trip"));
 }
