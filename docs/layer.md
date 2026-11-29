@@ -351,7 +351,6 @@ boundary crack (a fill-scheduling change that lets the FFN chains'
 fills drain during the attention), the remaining 27 layers + lm_head,
 and int4-on-the-wire.
 
-<<<<<<< HEAD
 ## 9. The multi-layer model — stage 16 (from "a layer" to "a model")
 
 **LANDED (2026-11-29).** `zeolite model --layers L --steps N` chains L
@@ -454,8 +453,8 @@ bit-exactly.
    M=1-only under streaming (the oracle schedule constraint); a
    multi-layer prefill needs either the M>1 streamed form or L×M=1
    submits per prompt token.
-=======
-## 9. The model bookends — stage 16 (`zeolite token`)
+
+## 10. The model bookends — stage 16 (`zeolite token`)
 
 The layer's input and output paths completed (src/bookend.rs): the
 DECODE STEP of the model — token id → embedding row → the full-width
@@ -505,4 +504,3 @@ multi-conv chain machinery, at a CMX budget that forces weight
 streaming per layer anyway). With 28 layers at the measured 4 ms/step
 the NPU floor is ~115 ms/token before the FFN boundary crack and int4
 weights — consistent with the gap doc's §3.5 honest projection.
->>>>>>> stage16-head2
