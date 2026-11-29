@@ -22,11 +22,13 @@ fire — trigger op/shape absent; the citation is the matcher), **gap**
 (not yet translated — the wave-4 increment list). Entries: m4 / rope /
 gqa / zdec2 / mnist.
 
-## Status (2026-11-29, session 2)
+## Status (2026-11-29, session 3)
 
-See docs/vpux-wave4-ie-report.md — the session-2 report: the
-dialect-conversion substrate + four passes translated, the corrected
-fire analyses above, the gate table, and the wave-5 handoff.
+See docs/vpux-wave4-ie-report.md — the session-3 report: adjust-layouts
++ transpose-to-permute-cast TRANSLATED (the layout interface table +
+the NCEInvariant HW/SW gate), the canonicalizer fold hooks landed at
+their pinned sites, the pinned pipeline expanded through the whole
+AdjustLayout stage, and the gate re-derived for every shifted number.
 
 ## The pinned sequence
 
@@ -115,7 +117,7 @@ fire analyses above, the gate table, and the wave-5 handoff.
 - optimize-activations (pipelines.cpp:129-141): swap-convert-with-sw-op, run-f16-f32-convert-on-dpu (mnist post-fp-conversion), the activation rewriter executor (ReLU/Clamp/Swish forms), optimize-tile-op — **gap; mnist-relevant**
 - split-and-map-bilinear (no interpolate) → no-op
 - batch-transformation (pipelines.cpp:63-75): convert-batched-layer-to-1n — all corpus activations are batch-1 (m4's [4,128] dim0 is the M axis of a rank-2 matmul, not a batch dim; the pass keys on NCE op batch N>1 in ≥3D forms) → no-op — gap
-- adjust-layout (pipelines.cpp:213-241): **propagate-affine-reshape, propagate-transpose, adjust-layouts (Reorder insertion for NCE ops), optimize-reorders, fuse-reorders — FIRES on zdec2 (8 Transposes, Reshape chains) and mnist (NCHW→NHWC conv reorders)** — **gap, priority**
+- adjust-layout (pipelines.cpp:213-241): **propagate-affine-reshape, propagate-transpose — gaps** (propagate-affine-reshape is a PROVEN corpus no-op: no IE.AffineReshape exists, gate-asserted); **transpose-to-permute-cast TRANSLATED** ✓ (fires on zdec2/gqa-rot — every Transpose becomes PermuteCast+Reorder); **adjust-layouts TRANSLATED** ✓ (mnist +9 / zdec2 +12 Reorders — the NCE HW layouts; see the session-3 report); uniquify-branches/swap-* /optimize-reorders/fuse-reorders — gaps (matcher-cited no-ops for the swap family; the optimize-reorders family is the recorded next target)
 - optimize-mempermute-and-activation-channels-expand (pipelines.cpp:261-268): expand-activation-channels — mnist conv channels (8? — needs check vs the 16-multiple DPU alignment; MNIST-12 conv1 has 8 filters → **may FIRE**); align-dimensions-for-dpu (dimension-alignment, :270) — same class — **gap, mnist priority**
 - optimize-view-like-ops (pipelines.cpp:24-28): remove-view-like-ops-chain (zdec2 Reshape chains — **may fire**), CSE, uniquify-similar-ops — gap
 - optimize-slice-op (pipelines.cpp:48-57): zdec2 IE.Split/Slice handling — gap
@@ -128,9 +130,9 @@ fire analyses above, the gate table, and the wave-5 handoff.
 1. **convert-shape-to-4d** — DONE ✓ (2026-11-29 session 2)
 2. **convert-precision-to-fp** — DONE ✓ (mnist const 8→14: the 6 f32 data consts fold into f16 consts; the i64 shape consts are untouched; the dead f32 originals stay)
 3. **the gqa attention chain** — DONE ✓ (convert-gqa-to-attention-dma IS the whole chain on 40XX; decompose-attention is a provable no-op post-conversion)
-4. **convert-nce-ops-to-4d** — DONE ✓ (proven corpus no-op) + adjust-layouts/propagate-transpose/propagate-affine-reshape — STILL OPEN (the next session's target)
-5. **batch-op-processing (MatMulInputsTo2d)** — still open, wave-5-blocked (VPU::MatMulOp::isSupported)
-6. **the canonicalizer fold hooks** — still open (the createOrFold identity/const folds landed with items 1-2; the greedy-canonicalizer patterns did not)
+4. **convert-nce-ops-to-4d** — DONE ✓ (proven corpus no-op) + **adjust-layouts — DONE ✓ (2026-11-29 session 3: the layout interface table + NCEInvariant gate + the pass; mnist +9 / zdec2 +12 Reorders)** + **transpose-to-permute-cast — DONE ✓**; propagate-transpose/propagate-affine-reshape — STILL OPEN (affine-reshape is a gate-asserted no-op; propagate-transpose is the next session's first item)
+5. **batch-op-processing (MatMulInputsTo2d)** — still open, wave-5-blocked (VPU::MatMulOp::isSupported — the NCEInvariant chain it sits behind is now translated)
+6. **the canonicalizer fold hooks** — FIRST INSTALLMENT DONE ✓ (2026-11-29 session 3: ConvertConstToAttr + the Reshape/Convert/Reorder folds + dead erasure at the 4 pinned sites); FuseReshapes/ConvertToAffineReshape/the Transpose patterns/the const-dialect dataflow — still open (HOOK_GAPS)
 7. expand-activation-channels + align-dimensions-for-dpu — open
 8. remove-view-like-ops-chain + uniquify-similar-ops — open
 9. The recorded no-op long tail — open
