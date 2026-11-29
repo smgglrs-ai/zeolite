@@ -1,6 +1,12 @@
 # vpux wave-6 oracle — per-op-class inventory at each pinned pipeline
 # position (the translated IE chain + the IE->VPU boundary). Diffable;
 # regenerate with REGENERATE_ORACLE=1 cargo test --test vpux_wave6_oracle.
+#
+# 24-convert-ie-to-vpu-nce (wave 7 stage 2): a PROVEN corpus no-op on
+# the substrate IR — every strategy op falls back to SW by the
+# reference's own legality rules (the derivations in
+# convert_ie_to_vpu_nce.rs + docs/vpux-wave7-nce-report.md); the
+# stage line pins that no-op (a fire here re-pins this oracle).
 == zdec2
 00-imported: IE.Add=4 IE.Gather=1 IE.MatMul=17 IE.Multiply=4 IE.Reshape=8 IE.RoPE=4 IE.Sigmoid=2 IE.SoftMax=2 IE.Split=2 IE.Transpose=8 const.Declare=33 
 01-variadic-split: IE.Add=4 IE.Gather=1 IE.MatMul=17 IE.Multiply=4 IE.Reshape=8 IE.RoPE=4 IE.Sigmoid=2 IE.SoftMax=2 IE.Split=2 IE.Transpose=8 const.Declare=32 
@@ -26,7 +32,8 @@
 21-canon-tail: IE.Add=4 IE.AffineReshape=33 IE.Gather=1 IE.MatMul=17 IE.Multiply=2 IE.PermuteCast=6 IE.Reorder=15 IE.RoPE=4 IE.SoftMax=2 IE.Split=2 IE.Swish=2 const.Declare=15 
 22-convert-reorder-to-permute-quantize: IE.Add=4 IE.AffineReshape=33 IE.Gather=1 IE.MatMul=17 IE.Multiply=2 IE.PermuteCast=6 IE.Reorder=15 IE.RoPE=4 IE.SoftMax=2 IE.Split=2 IE.Swish=2 const.Declare=15 
 23-convert-to-mem-permute: IE.Add=4 IE.AffineReshape=33 IE.Gather=1 IE.MatMul=17 IE.MemPermute=15 IE.Multiply=2 IE.PermuteCast=6 IE.RoPE=4 IE.SoftMax=2 IE.Split=2 IE.Swish=2 const.Declare=15 
-24-convert-layers-to-vpu: VPU.Add=4 VPU.AffineReshape=33 VPU.Gather=1 VPU.MatMul=17 VPU.MemPermute=15 VPU.Multiply=2 VPU.PermuteCast=6 VPU.RoPE=4 VPU.SoftMax=2 VPU.Split=2 VPU.Swish=2 const.Declare=15 
+24-convert-ie-to-vpu-nce: IE.Add=4 IE.AffineReshape=33 IE.Gather=1 IE.MatMul=17 IE.MemPermute=15 IE.Multiply=2 IE.PermuteCast=6 IE.RoPE=4 IE.SoftMax=2 IE.Split=2 IE.Swish=2 const.Declare=15 
+25-convert-layers-to-vpu: VPU.Add=4 VPU.AffineReshape=33 VPU.Gather=1 VPU.MatMul=17 VPU.MemPermute=15 VPU.Multiply=2 VPU.PermuteCast=6 VPU.RoPE=4 VPU.SoftMax=2 VPU.Split=2 VPU.Swish=2 const.Declare=15 
 == zattn-m4
 00-imported: IE.MatMul=1 const.Declare=1 
 01-variadic-split: IE.MatMul=1 const.Declare=1 
@@ -52,7 +59,8 @@
 21-canon-tail: IE.AffineReshape=2 IE.MatMul=1 const.Declare=1 
 22-convert-reorder-to-permute-quantize: IE.AffineReshape=2 IE.MatMul=1 const.Declare=1 
 23-convert-to-mem-permute: IE.AffineReshape=2 IE.MatMul=1 const.Declare=1 
-24-convert-layers-to-vpu: VPU.AffineReshape=2 VPU.MatMul=1 const.Declare=1 
+24-convert-ie-to-vpu-nce: IE.AffineReshape=2 IE.MatMul=1 const.Declare=1 
+25-convert-layers-to-vpu: VPU.AffineReshape=2 VPU.MatMul=1 const.Declare=1 
 == zattn-rope
 00-imported: IE.RoPE=1 
 01-variadic-split: IE.RoPE=1 
@@ -78,7 +86,8 @@
 21-canon-tail: IE.RoPE=1 
 22-convert-reorder-to-permute-quantize: IE.RoPE=1 
 23-convert-to-mem-permute: IE.RoPE=1 
-24-convert-layers-to-vpu: VPU.RoPE=1 
+24-convert-ie-to-vpu-nce: IE.RoPE=1 
+25-convert-layers-to-vpu: VPU.RoPE=1 
 == zattn-gqa-rot
 00-imported: IE.GroupQueryAttention=1 
 01-variadic-split: IE.GroupQueryAttention=1 
@@ -104,7 +113,8 @@
 21-canon-tail: IE.Add=1 IE.AffineReshape=5 IE.AttentionDMA=1 IE.Gather=2 IE.RoPE=2 const.Declare=2 
 22-convert-reorder-to-permute-quantize: IE.Add=1 IE.AffineReshape=5 IE.AttentionDMA=1 IE.Gather=2 IE.RoPE=2 const.Declare=2 
 23-convert-to-mem-permute: IE.Add=1 IE.AffineReshape=5 IE.AttentionDMA=1 IE.Gather=2 IE.RoPE=2 const.Declare=2 
-24-convert-layers-to-vpu: VPU.Add=1 VPU.AffineReshape=5 VPU.AttentionDMA=1 VPU.Gather=2 VPU.RoPE=2 const.Declare=2 
+24-convert-ie-to-vpu-nce: IE.Add=1 IE.AffineReshape=5 IE.AttentionDMA=1 IE.Gather=2 IE.RoPE=2 const.Declare=2 
+25-convert-layers-to-vpu: VPU.Add=1 VPU.AffineReshape=5 VPU.AttentionDMA=1 VPU.Gather=2 VPU.RoPE=2 const.Declare=2 
 == mnist-12
 00-imported: IE.Add=3 IE.Convolution=2 IE.MatMul=1 IE.MaxPool8=2 IE.ReLU=2 IE.Reshape=2 const.Declare=8 
 01-variadic-split: IE.Add=3 IE.Convolution=2 IE.MatMul=1 IE.MaxPool8=2 IE.ReLU=2 IE.Reshape=2 const.Declare=8 
@@ -130,4 +140,5 @@
 21-canon-tail: IE.Add=3 IE.AffineReshape=2 IE.Convolution=2 IE.LayoutCast=3 IE.MatMul=1 IE.MaxPool8=2 IE.ReLU=2 IE.Reorder=2 const.Declare=6 
 22-convert-reorder-to-permute-quantize: IE.Add=3 IE.AffineReshape=2 IE.Convolution=2 IE.LayoutCast=3 IE.MatMul=1 IE.MaxPool8=2 IE.ReLU=2 IE.Reorder=2 const.Declare=6 
 23-convert-to-mem-permute: IE.Add=3 IE.AffineReshape=2 IE.Convolution=2 IE.LayoutCast=3 IE.MatMul=1 IE.MaxPool8=2 IE.MemPermute=2 IE.ReLU=2 const.Declare=6 
-24-convert-layers-to-vpu: VPU.Add=3 VPU.AffineReshape=2 VPU.Convolution=2 VPU.LayoutCast=3 VPU.MatMul=1 VPU.MaxPool8=2 VPU.MemPermute=2 VPU.ReLU=2 const.Declare=6 
+24-convert-ie-to-vpu-nce: IE.Add=3 IE.AffineReshape=2 IE.Convolution=2 IE.LayoutCast=3 IE.MatMul=1 IE.MaxPool8=2 IE.MemPermute=2 IE.ReLU=2 const.Declare=6 
+25-convert-layers-to-vpu: VPU.Add=3 VPU.AffineReshape=2 VPU.Convolution=2 VPU.LayoutCast=3 VPU.MatMul=1 VPU.MaxPool8=2 VPU.MemPermute=2 VPU.ReLU=2 const.Declare=6 

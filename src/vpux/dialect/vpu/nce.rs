@@ -1,0 +1,611 @@
+//! The NCE op surface ConvertIEToVPUNCE builds — 1:1 from
+//! `tblgen/vpux/compiler/dialect/VPU/ops/dpu.td` (the op defs) +
+//! `attributes.td` (PPEMode / EltwiseType / PPEIntAttr) and the arch37xx
+//! PPE factory the NPU40XX compilation registers
+//! (`NPU40XX/interfaces_registry.cpp:34` →
+//! `NPU37XX/dialect/VPU/impl/ppe_factory.cpp` — the 40XX strategy
+//! initializer reuses the 37xx factory everywhere:
+//! `NPU40XX/dialect/VPU/strategies_initializer.cpp`).
+//!
+//! # The weight-table format resolution (golden config)
+//!
+//! `VPU::StrategyFactory40XX::useNewWeightTableFormat` returns FALSE
+//! (NPU40XX/dialect/VPU/strategies_initializer.cpp:117-119): the NPU40XX
+//! compilation uses the LEGACY weight table — one int32 tensor of
+//! OC x 4 words {weightPtr, sparsityPtr, scale, bias}
+//! (`NCESparsity::inferWeightsTableShape`). The split format (NPU6:
+//! data-pointer / sparsity-pointer / scale / bias / zero-point tables,
+//! `NewWeightsTableFormatMapper`) is dead config on this target — its
+//! builder surface is NOT translated (a stand-in would violate the plan);
+//! the useNewWeightTableFormat=false resolution is cited at every
+//! branchpoint that reads it.
+//!
+//! # The PPE attr substrate form
+//!
+//! The reference stores ONE `VPU::PPEIntAttr` on the op (`ppe`); the
+//! substrate carries its .td parameters as individually named op attrs
+//! (`ppe_mode`, `ppe_clamp_low`, ...) — same fields, cited names, the
+//! form stage 3 (bufferize_vpu_nce_ops_interface's PPETask bodies)
+//! reads back. Neutral defaults per attributes.td:318-326.
+
+use crate::vpux::dialect::vpu::ops::{
+    NCE_AVERAGE_POOL, NCE_COMPRESS_CONVOLUTION, NCE_CONVOLUTION, NCE_ELTWISE, NCE_MATMUL,
+    NCE_MAX_POOL, NCE_PERMUTE,
+};
+use crate::vpux::ir::types::NdType;
+use crate::vpux::ir::{create_op_at, Attribute, InsertPos, IrContext, OpId, OpName, ValueId};
+
+/// `VPU_EltwiseType` (attributes.td:156-185) — the i64 enum the
+/// EltwiseTypeAttr stores. The strategy registers ADD only
+/// (convert_IE_to_VPU_NCE_strategy.cpp:85).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum EltwiseType {
+    Add = 0,
+    Subtract = 1,
+    Multiply = 2,
+}
+
+/// `VPU_PPEMode` (attributes.td:248-293) — the i64 enum values.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PpeMode {
+    Noop = 3,
+    Lrelu = 13,
+    Lrelux = 14,
+    Lprelu = 15,
+}
+
+/// `VPU_PPEIntAttr` (attributes.td:313-351) — the legacy-mode PPE
+/// attribute the arch37xx factory builds (PpeFactory::AttrBuilder,
+/// NPU37XX/dialect/VPU/impl/ppe_factory.hpp:31-46 — the field defaults
+/// ARE the .td "Neutral values" list).
+#[derive(Clone, PartialEq, Debug)]
+pub struct PpeIntAttr {
+    pub mode: PpeMode,
+    pub clamp_low: i32,
+    pub clamp_high: i32,
+    pub lrelu_mult: i32,
+    pub lrelu_shift: u32,
+    pub quant_scale: Option<Vec<f64>>,
+    pub quant_mult: Option<Vec<i64>>,
+    pub quant_shift: Option<Vec<i64>>,
+    pub quant_post_shift: Option<i64>,
+    pub in1_quant_mult: Option<Vec<i64>>,
+    pub in2_quant_mult: Option<Vec<i64>>,
+    pub fp_prelu_alpha: f32,
+}
+
+impl Default for PpeIntAttr {
+    fn default() -> Self {
+        PpeIntAttr {
+            mode: PpeMode::Noop,
+            clamp_low: i32::MIN,
+            clamp_high: i32::MAX,
+            lrelu_mult: 1,
+            lrelu_shift: 0,
+            quant_scale: None,
+            quant_mult: None,
+            quant_shift: None,
+            quant_post_shift: None,
+            in1_quant_mult: None,
+            in2_quant_mult: None,
+            fp_prelu_alpha: 1.0,
+        }
+    }
+}
+
+impl PpeIntAttr {
+    /// The substrate attr form: one key per .td parameter.
+    pub fn set_on(&self, ctx: &mut IrContext, op: OpId) {
+        ctx.set_attr(
+            op,
+            "ppe_mode",
+            Attribute::Int {
+                value: self.mode as i64,
+                width: 64,
+            },
+        );
+        ctx.set_attr(
+            op,
+            "ppe_clamp_low",
+            Attribute::Int {
+                value: self.clamp_low as i64,
+                width: 32,
+            },
+        );
+        ctx.set_attr(
+            op,
+            "ppe_clamp_high",
+            Attribute::Int {
+                value: self.clamp_high as i64,
+                width: 32,
+            },
+        );
+        ctx.set_attr(
+            op,
+            "ppe_lrelu_mult",
+            Attribute::Int {
+                value: self.lrelu_mult as i64,
+                width: 32,
+            },
+        );
+        ctx.set_attr(
+            op,
+            "ppe_lrelu_shift",
+            Attribute::Int {
+                value: self.lrelu_shift as i64,
+                width: 32,
+            },
+        );
+        if let Some(qs) = &self.quant_scale {
+            ctx.set_attr(op, "ppe_quant_scale", Attribute::FloatArray(qs.clone()));
+        }
+        if let Some(qm) = &self.quant_mult {
+            ctx.set_attr(op, "ppe_quant_mult", Attribute::IntArray(qm.clone()));
+        }
+        if let Some(qs) = &self.quant_shift {
+            ctx.set_attr(op, "ppe_quant_shift", Attribute::IntArray(qs.clone()));
+        }
+        if let Some(qps) = self.quant_post_shift {
+            ctx.set_attr(
+                op,
+                "ppe_quant_post_shift",
+                Attribute::Int {
+                    value: qps,
+                    width: 64,
+                },
+            );
+        }
+        if let Some(m) = &self.in1_quant_mult {
+            ctx.set_attr(op, "ppe_in1_quant_mult", Attribute::IntArray(m.clone()));
+        }
+        if let Some(m) = &self.in2_quant_mult {
+            ctx.set_attr(op, "ppe_in2_quant_mult", Attribute::IntArray(m.clone()));
+        }
+        ctx.set_attr(
+            op,
+            "ppe_fp_prelu_alpha",
+            Attribute::Float(self.fp_prelu_alpha as f64),
+        );
+    }
+}
+
+/// `computeQuantScale` (ppe_utils.cpp:130-141) — input/output scale
+/// ratio; both non-quantized (the substrate's f16/f32 universe) ⇒ 1.0.
+fn compute_quant_scale(input_quantized: bool, output_quantized: bool) -> Result<f64, String> {
+    if input_quantized || output_quantized {
+        // extractScalesAndZeroPoints — quantized ElemType is a recorded
+        // substrate gap; the branch is unreachable on f16/f32 corpus IR.
+        return Err(
+            "computeQuantScale on quantized types not translated (no quantized ElemType)".into(),
+        );
+    }
+    Ok(1.0)
+}
+
+/// `PpeFactory::retrieveEltwisePPEAttribute`
+/// (NPU37XX/dialect/VPU/impl/ppe_factory.cpp) — the Add path: both
+/// inputs non-quantized ⇒ `quantScale = {computeQuantScale(nullptr,
+/// out)}`; the quantized EltwiseQuantizationApproximation branch is a
+/// loud gap (no quantized types on this substrate).
+fn retrieve_eltwise_ppe_attribute(
+    ctx: &IrContext,
+    op: OpId,
+    builder: PpeIntAttr,
+) -> Result<PpeIntAttr, String> {
+    let od = ctx.op(op);
+    let input_val1_quantized = is_quantized_elem(ctx.value(od.operands[0]).ty.elem_type);
+    let input_val2_quantized = is_quantized_elem(ctx.value(od.operands[1]).ty.elem_type);
+    if input_val1_quantized != input_val2_quantized {
+        return Err("Not supporting mixed precision on the inputs of eltwise!".into());
+    }
+    let mut builder = builder;
+    // layerWithPostOp == nullptr on the substrate IE ops (no post_op attr
+    // is ever built by the importer) — the post-op/clamp callbacks
+    // (callback<IE::ReluAttr>/callback<IE::LeakyReluAttr>, :199-261) are
+    // unreachable; an op carrying post_op/clamp attrs is a loud gap.
+    for key in ["post_op", "clamp"] {
+        if ctx.get_attr(op, key).is_some() {
+            return Err(format!(
+                "PPE post-op/clamp attr '{key}' present — the post-op PPE callbacks are not translated"
+            ));
+        }
+    }
+    let out_quantized = is_quantized_elem(ctx.value(od.results[0]).ty.elem_type);
+    if !input_val1_quantized {
+        if input_val2_quantized {
+            return Err(
+                "Currently not supporting both quantized and non-quantized inputs on the same op"
+                    .into(),
+            );
+        }
+        // :394-397
+        builder.quant_scale = Some(vec![compute_quant_scale(false, out_quantized)?]);
+        return Ok(builder);
+    }
+    Err("EltwiseQuantizationApproximation not translated (quantized eltwise PPE)".into())
+}
+
+/// `PpeFactory::retrieveNonEltwisePPEAttribute` (:263-301) — no post-op,
+/// no clamp, non-quantized output ⇒ the default builder (the quantized
+/// clampLow/clampHigh branch is unreachable on this substrate).
+fn retrieve_non_eltwise_ppe_attribute(
+    ctx: &IrContext,
+    op: OpId,
+    mut builder: PpeIntAttr,
+) -> Result<PpeIntAttr, String> {
+    for key in ["post_op", "clamp"] {
+        if ctx.get_attr(op, key).is_some() {
+            return Err(format!(
+                "PPE post-op/clamp attr '{key}' present — the post-op PPE callbacks are not translated"
+            ));
+        }
+    }
+    if is_quantized_elem(ctx.value(ctx.op(op).results[0]).ty.elem_type) {
+        return Err("quantized-output PPE clamping not translated (no quantized ElemType)".into());
+    }
+    // configureAttrForAvgPool (the IE::AvgPoolOp kernel-scale path) and
+    // calculateFpPReluAlpha (the mixed-precision rescales) — the avg-pool
+    // pattern carries the kernel scale through NewWeightsTableTensors'
+    // constScale instead on non-quantized types; the mixed-precision
+    // alpha rescale needs quant types (loud below if ever reached).
+    let _ = &mut builder;
+    Ok(builder)
+}
+
+/// `PpeFactory::applyStaticScale` (:53-70) — Convolution/Add carry an
+/// optional static_scale FloatAttr folded into quantScale.
+fn apply_static_scale(ctx: &IrContext, op: OpId, builder: &mut PpeIntAttr) -> Result<(), String> {
+    let static_scale = match ctx.get_attr(op, "static_scale") {
+        Some(Attribute::Float(f)) => *f,
+        Some(_) => return Err("static_scale attr of unexpected form".into()),
+        None => 1.0,
+    };
+    if static_scale == 1.0 {
+        return Ok(());
+    }
+    match &mut builder.quant_scale {
+        None => builder.quant_scale = Some(vec![static_scale]),
+        Some(scales) => {
+            for s in scales.iter_mut() {
+                *s *= static_scale;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `PpeFactory::retrievePPEAttribute` (:379-390) — the dispatch the
+/// ConvertIEToVPUNCE patterns call (`VPU::getPpeConfig(ctx).
+/// retrievePPEAttribute(origOp)`). PermuteQuantize keeps its own loud
+/// gap (its scale-halving branch is quant-shaped,
+/// retrievePermuteQuantizePPEAttribute :303-338).
+pub fn retrieve_ppe_attribute(ctx: &IrContext, op: OpId) -> Result<PpeIntAttr, String> {
+    let name = ctx.op(op).name.to_string();
+    let mut builder = PpeIntAttr::default();
+    if name == "IE.PermuteQuantize" {
+        return Err(
+            "retrievePermuteQuantizePPEAttribute not translated (quant-shaped scale halving)"
+                .into(),
+        );
+    } else if is_eltwise_op(&name) {
+        builder = retrieve_eltwise_ppe_attribute(ctx, op, builder)?;
+    } else {
+        builder = retrieve_non_eltwise_ppe_attribute(ctx, op, builder)?;
+    }
+    apply_static_scale(ctx, op, &mut builder)?;
+    Ok(builder)
+}
+
+/// `IE::EltwiseOp` trait — Add/Subtract/Multiply (ops/eltwise.td). The
+/// strategy converts Add only.
+fn is_eltwise_op(name: &str) -> bool {
+    matches!(name, "IE.Add" | "IE.Subtract" | "IE.Multiply")
+}
+
+fn is_quantized_elem(_e: crate::vpux::ir::types::ElemType) -> bool {
+    // The substrate ElemType universe has no quant::QuantizedType member —
+    // every type answers false, making the quantized PPE branches
+    // unreachable rather than silently wrong.
+    false
+}
+
+/// `IE::arch37xx::MPEEngineInfoOpModel::getMPEEngineWithZP`
+/// (NPU37XX/dialect/IE/utils/mpe_engine_info_utils.hpp:19-33) — every
+/// IE op the strategy converts implements the interface on 40XX
+/// (registerMPEEngineInfoOpInterfaces, NPU40XX/interfaces_registry.cpp:34)
+/// and the 37xx model answers MPEEngine37XXAttr{SCL, weightZp,
+/// activationZp}. The ZPs are per-tensor quant zero-points — null on
+/// non-quantized (f16) types. Substrate form: the "mpe_engine" attr.
+pub fn set_mpe_engine_attr(ctx: &mut IrContext, op: OpId) {
+    // getPerTensorZeroPointAttr — null unless the operand type is a
+    // per-tensor UniformQuantizedType (no quantized ElemType here).
+    ctx.set_attr(
+        op,
+        "mpe_engine",
+        Attribute::Opaque("MPEEngine37XX<SCL>".to_string()),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The NCE op builders — VPU::XOp::create at the conversion's insertion
+// point. Each mirrors the .td operand list (dpu.td): the optional
+// operands the pattern passes null are omitted (the substrate's
+// AttrSizedOperandSegments convention: only present operands are built).
+// ---------------------------------------------------------------------------
+
+fn create_nce_op(
+    ctx: &mut IrContext,
+    name: OpName,
+    operands: Vec<ValueId>,
+    result_tys: Vec<NdType>,
+    loc: &str,
+    pos: InsertPos,
+) -> OpId {
+    create_op_at(ctx, name, operands, result_tys, Some(loc.to_string()), pos)
+}
+
+/// dpu.td:812 VPU_NCEEltwiseOp — EltwiseToNCE's target
+/// (convert_IE_to_VPU_NCE.hpp:214-220).
+pub fn create_nce_eltwise(
+    ctx: &mut IrContext,
+    pos: InsertPos,
+    loc: &str,
+    input1: ValueId,
+    input2: ValueId,
+    weight_table_scale: Option<ValueId>,
+    weight_table_bias: Option<ValueId>,
+    eltwise_type: EltwiseType,
+    ppe: &PpeIntAttr,
+    result_ty: NdType,
+) -> OpId {
+    let mut operands = vec![input1, input2];
+    if let Some(s) = weight_table_scale {
+        operands.push(s);
+    }
+    if let Some(b) = weight_table_bias {
+        operands.push(b);
+    }
+    let op = create_nce_op(ctx, NCE_ELTWISE(), operands, vec![result_ty], loc, pos);
+    ctx.set_attr(
+        op,
+        "op_type",
+        Attribute::Int {
+            value: eltwise_type as i64,
+            width: 64,
+        },
+    );
+    ppe.set_on(ctx, op);
+    set_mpe_engine_attr(ctx, op);
+    op
+}
+
+/// dpu.td:137 VPU_NCEConvolutionOp — ConvToNCE's target
+/// (convert_IE_to_VPU_NCE.cpp:307-317).
+#[allow(clippy::too_many_arguments)]
+pub fn create_nce_convolution(
+    ctx: &mut IrContext,
+    pos: InsertPos,
+    loc: &str,
+    input: ValueId,
+    filter: ValueId,
+    weights_table: Option<ValueId>,
+    weight_table_scale: Option<ValueId>,
+    weight_table_bias: Option<ValueId>,
+    weight_zero_points: Option<ValueId>,
+    strides: Vec<i64>,
+    pad: Vec<i64>,
+    raw_filter_shape: Vec<i64>,
+    ppe: &PpeIntAttr,
+    result_ty: NdType,
+) -> OpId {
+    let mut operands = vec![input, filter];
+    for o in [
+        weights_table,
+        weight_table_scale,
+        weight_table_bias,
+        weight_zero_points,
+    ] {
+        if let Some(v) = o {
+            operands.push(v);
+        }
+    }
+    let op = create_nce_op(ctx, NCE_CONVOLUTION(), operands, vec![result_ty], loc, pos);
+    ctx.set_attr(op, "strides", Attribute::IntArray(strides));
+    ctx.set_attr(op, "pad", Attribute::IntArray(pad));
+    ctx.set_attr(
+        op,
+        "static_raw_filter_shape",
+        Attribute::IntArray(raw_filter_shape),
+    );
+    ppe.set_on(ctx, op);
+    set_mpe_engine_attr(ctx, op);
+    op
+}
+
+/// dpu.td NPU_NCECompressConvolutionOp (the compressed-channel conv —
+/// ConvToNCE's isCompressConvSupported branch, :233-241).
+#[allow(clippy::too_many_arguments)]
+pub fn create_nce_compress_convolution(
+    ctx: &mut IrContext,
+    pos: InsertPos,
+    loc: &str,
+    input: ValueId,
+    filter: ValueId,
+    weights_table: Option<ValueId>,
+    strides: Vec<i64>,
+    pad: Vec<i64>,
+    raw_filter_shape: Vec<i64>,
+    cm_sp_pattern: i64,
+    ppe: &PpeIntAttr,
+    result_ty: NdType,
+) -> OpId {
+    let mut operands = vec![input, filter];
+    if let Some(v) = weights_table {
+        operands.push(v);
+    }
+    let op = create_nce_op(
+        ctx,
+        NCE_COMPRESS_CONVOLUTION(),
+        operands,
+        vec![result_ty],
+        loc,
+        pos,
+    );
+    ctx.set_attr(op, "strides", Attribute::IntArray(strides));
+    ctx.set_attr(op, "pad", Attribute::IntArray(pad));
+    ctx.set_attr(
+        op,
+        "static_raw_filter_shape",
+        Attribute::IntArray(raw_filter_shape),
+    );
+    ctx.set_attr(
+        op,
+        "cm_sp_pattern",
+        Attribute::Int {
+            value: cm_sp_pattern,
+            width: 64,
+        },
+    );
+    ppe.set_on(ctx, op);
+    set_mpe_engine_attr(ctx, op);
+    op
+}
+
+/// dpu.td:266 VPU_NCEMatMulOp — MatMulToNCE's target (:479-484).
+#[allow(clippy::too_many_arguments)]
+pub fn create_nce_matmul(
+    ctx: &mut IrContext,
+    pos: InsertPos,
+    loc: &str,
+    input: ValueId,
+    weights: ValueId,
+    weights_table: Option<ValueId>,
+    weight_table_scale: Option<ValueId>,
+    weight_table_bias: Option<ValueId>,
+    weight_zero_points: Option<ValueId>,
+    strides: Vec<i64>,
+    pad: Vec<i64>,
+    raw_filter_shape: Vec<i64>,
+    ppe: &PpeIntAttr,
+    result_ty: NdType,
+) -> OpId {
+    let mut operands = vec![input, weights];
+    for o in [
+        weights_table,
+        weight_table_scale,
+        weight_table_bias,
+        weight_zero_points,
+    ] {
+        if let Some(v) = o {
+            operands.push(v);
+        }
+    }
+    let op = create_nce_op(ctx, NCE_MATMUL(), operands, vec![result_ty], loc, pos);
+    ctx.set_attr(op, "strides", Attribute::IntArray(strides));
+    ctx.set_attr(op, "pad", Attribute::IntArray(pad));
+    ctx.set_attr(
+        op,
+        "static_raw_filter_shape",
+        Attribute::IntArray(raw_filter_shape),
+    );
+    ppe.set_on(ctx, op);
+    set_mpe_engine_attr(ctx, op);
+    op
+}
+
+/// dpu.td:623 VPU_NCEMaxPoolOp — MaxPoolToNCE's target (:678-684).
+#[allow(clippy::too_many_arguments)]
+pub fn create_nce_max_pool(
+    ctx: &mut IrContext,
+    pos: InsertPos,
+    loc: &str,
+    input: ValueId,
+    weight_table_scale: Option<ValueId>,
+    weight_table_bias: Option<ValueId>,
+    kernel: Vec<i64>,
+    strides: Vec<i64>,
+    pad: Vec<i64>,
+    ppe: &PpeIntAttr,
+    result_ty: NdType,
+) -> OpId {
+    let mut operands = vec![input];
+    for o in [weight_table_scale, weight_table_bias] {
+        if let Some(v) = o {
+            operands.push(v);
+        }
+    }
+    let op = create_nce_op(ctx, NCE_MAX_POOL(), operands, vec![result_ty], loc, pos);
+    ctx.set_attr(op, "kernel_size", Attribute::IntArray(kernel));
+    ctx.set_attr(op, "strides", Attribute::IntArray(strides));
+    ctx.set_attr(op, "pad", Attribute::IntArray(pad));
+    ppe.set_on(ctx, op);
+    set_mpe_engine_attr(ctx, op);
+    op
+}
+
+/// dpu.td:733 VPU_NCEAveragePoolOp — AveragePoolToNCE's target (:785-788).
+#[allow(clippy::too_many_arguments)]
+pub fn create_nce_average_pool(
+    ctx: &mut IrContext,
+    pos: InsertPos,
+    loc: &str,
+    input: ValueId,
+    weight_table_scale: Option<ValueId>,
+    weight_table_bias: Option<ValueId>,
+    kernel: Vec<i64>,
+    strides: Vec<i64>,
+    pad: Vec<i64>,
+    ppe: &PpeIntAttr,
+    result_ty: NdType,
+) -> OpId {
+    let mut operands = vec![input];
+    for o in [weight_table_scale, weight_table_bias] {
+        if let Some(v) = o {
+            operands.push(v);
+        }
+    }
+    let op = create_nce_op(ctx, NCE_AVERAGE_POOL(), operands, vec![result_ty], loc, pos);
+    ctx.set_attr(op, "kernel_size", Attribute::IntArray(kernel));
+    ctx.set_attr(op, "strides", Attribute::IntArray(strides));
+    ctx.set_attr(op, "pad", Attribute::IntArray(pad));
+    ppe.set_on(ctx, op);
+    set_mpe_engine_attr(ctx, op);
+    op
+}
+
+/// dpu.td:976 VPU_NCEPermuteOp — PermuteQuantizeToNCEPermute's target
+/// (:816-819).
+pub fn create_nce_permute(
+    ctx: &mut IrContext,
+    pos: InsertPos,
+    loc: &str,
+    input: ValueId,
+    expanded_channels: i64,
+    dst_elem_type: crate::vpux::ir::types::ElemType,
+    dst_order: crate::vpux::ir::types::DimsOrder,
+    ppe: &PpeIntAttr,
+    result_ty: NdType,
+) -> OpId {
+    let op = create_nce_op(ctx, NCE_PERMUTE(), vec![input], vec![result_ty], loc, pos);
+    ctx.set_attr(
+        op,
+        "expanded_channels",
+        Attribute::Int {
+            value: expanded_channels,
+            width: 64,
+        },
+    );
+    ctx.set_attr(
+        op,
+        "dst_elem_type",
+        Attribute::Str(format!("{dst_elem_type:?}")),
+    );
+    ctx.set_attr(
+        op,
+        "dst_order",
+        Attribute::Opaque(dst_order.canonical_name().to_string()),
+    );
+    ppe.set_on(ctx, op);
+    set_mpe_engine_attr(ctx, op);
+    op
+}

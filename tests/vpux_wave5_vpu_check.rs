@@ -93,15 +93,15 @@ fn lower_ie2vpu_pipeline_is_pinned() {
         ],
         "conversion/pipelines.cpp:26-33 buildLowerIE2VPUPipeline order"
     );
-    // the translated subset reports exactly the two NCE gaps
+    // the translated subset reports exactly the remaining NCE gap
+    // (wave 7 stage 2: ConvertIEToVPUNCE is TRANSLATED — a proven
+    // corpus no-op on the substrate IR, see
+    // docs/vpux-wave7-nce-report.md)
     let mut ctx = IrContext::default();
     let skipped =
         zeolite::vpux::conversion::run_translated_subset(&mut ctx, &PassContext::default())
             .unwrap();
-    assert_eq!(
-        skipped,
-        vec!["ConvertDynamicQuantToVPUNCE", "ConvertIEToVPUNCE"]
-    );
+    assert_eq!(skipped, vec!["ConvertDynamicQuantToVPUNCE"]);
 }
 
 /// The wave-4 translated IE subset (tests/vpux_wave4_ie_check.rs) + the

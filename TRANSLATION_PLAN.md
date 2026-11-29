@@ -1727,3 +1727,54 @@ unchanged inventories through the crossed prefixes, the extended
 phase-order chain, the updated divergence ledger); 757 tests green;
 fmt clean; `zeolite blob` sha256 795525b2…c96 unchanged. See
 docs/vpux-wave7-vpu-default-hw-report.md.
+
+
+## Stage 24-nce — ConvertIEToVPUNCE, LEDGER STAGE 2 (wave 7 session 2, branch stage24-nce)
+
+**LANDED (2026-11-29).** Divergence-ledger stage 2 — the IE→VPU NCE
+conversion — TRANSLATED 1:1, with the honest corpus verdict:
+- **The NCE op surface** (dialect/vpu/nce.rs): the seven strategy ops
+  (dpu.td defs) + PPEIntAttr (attributes.td:313-351, the arch37xx
+  factory NPU40XX registers) + MPEEngine37XX{SCL} + EltwiseType; the
+  substrate Attribute enum gained Float/FloatArray (mlir FloatAttr).
+- **The legacy KG weight-table builder** (dialect/vpu/
+  nce_sparsity.rs): getWeightsTable/getMultShiftFunc/getBiasFunc/
+  getWeightPtrStep/inferWeightsTableShape/alignConvWeightsTensor/
+  alignDepthWiseWeightsTensor + the arch37xx converters — under the
+  golden-config resolution useNewWeightTableFormat=FALSE
+  (strategies_initializer.cpp:117-119; the NPU6 split format is dead
+  config, cited not translated). CROSS-CHECKED against the
+  stage-17-int4/dpu-field-derivation KG knowledge: AGREEMENT (the
+  gate test pins the {0, 0xFFFFFF, 0x3F800000, 0} word form +
+  32 B stepping byte-for-byte); one substrate caveat recorded (the
+  const Reorder fold carries unpermuted content bytes).
+- **The conversion** (conversion/convert_ie_to_vpu_nce.rs): the
+  arch37xx strategy targets + all 7 patterns (ConvToNCE,
+  DepthConvToNCE, MaxPoolToNCE, AveragePoolToNCE,
+  PermuteQuantizeToNCEPermute, MatMulToNCE with the 4D→5D transpose
+  chains, EltwiseToNCE<Add>); NCE_STRATEGY_IS_SUPPORTED_GAPS CLOSED
+  (the channel-alignment machinery: isAligned/
+  isInputActTypeSupported/isOutputActTypeSupported + the arch37xx
+  AlignedChannelsOpModel with the conv NCHW⇒1 rule).
+- **THE HONEST CORPUS VERDICT**: the pass is a PROVEN corpus NO-OP on
+  the substrate IR — every strategy op fails its named legality check
+  (mnist convs IC 1/8 vs the 16-channel alignment; zdec2 Adds logical
+  C=1; every corpus MatMul input C ≠ filter C). The reference-compiled
+  golden blobs PROVE the reference routed corpus layers to the DPU
+  (mnist 5 / zdec2 23 DPU tasks, task.dpu.invariant sections) — the
+  remaining NCE divergence is UPSTREAM of the conversion (the IE-tail
+  residual: fuse-add-to-conv-bias, the MemPermute positioning/
+  processing tail, the 2nd propagate-affine-reshape,
+  activation-channels expansion), recorded as ledger stage 2a.
+- **The proof-flip mechanism is gate-proven**: a VPU.NCEEltwise on the
+  corpus-shaped zattn-m4 module breaks the DefaultHW no-op proofs at
+  VPU.EnsureNCEOpsSizeRequirements#1 (the wave-7 success signal,
+  demonstrated synthetically).
+
+**Gates**: tests/vpux_wave7_nce_check.rs (4 tests: the corpus no-op,
+the golden-blob DPU-task evidence, the proof flip, the updated
+ledger) + the oracle re-pinned with the 24-convert-ie-to-vpu-nce
+stage + 4 lib tests (the firing forms + the two SW-fallback
+derivations + the KG byte form); 766 tests green; fmt clean;
+`zeolite blob` sha256 795525b2…c96 unchanged; all five goldens
+verified against manifest.json. See docs/vpux-wave7-nce-report.md.

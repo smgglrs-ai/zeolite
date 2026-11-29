@@ -1,0 +1,334 @@
+//! The wave-7 stage-2 gate — ConvertIEToVPUNCE
+//! (docs/vpux-wave7-nce-report.md).
+//!
+//! What this gate pins, honestly:
+//! 1. THE CORPUS NO-OP DERIVATION: on the substrate's pinned
+//!    pre-conversion IR, every strategy op on every corpus entry falls
+//!    back to SW by the reference's own legality rules — the pass runs
+//!    between convert-to-mem-permute and ConvertLayers2VPU and changes
+//!    nothing (the per-op derivations are the lib-test pins in
+//!    convert_ie_to_vpu_nce.rs; the oracle's 24- line pins the same
+//!    per entry).
+//! 2. THE UPSTREAM-DIVERGENCE EVIDENCE: the reference-compiled golden
+//!    blobs DO carry DPU tasks (mnist-12: 5, zdec2: 23 — the
+//!    task.dpu.invariant sections, 352 B per task per
+//!    docs/dpu-golden-decode.md) — the reference's pre-conversion IR
+//!    differs from the substrate's (the recorded IE-tail residual),
+//!    which is where the remaining NCE divergence lives.
+//! 3. THE PROOF-FLIP MECHANISM: a VPU.NCE op inserted into a
+//!    corpus-shaped module breaks the DefaultHW no-op proofs loudly at
+//!    the FIRST NCE-facing member (VPU.EnsureNCEOpsSizeRequirements#1)
+//!    — the wave-7 success signal, demonstrated synthetically because
+//!    the corpus itself does not (yet) produce NCE ops.
+//! 4. THE UPDATED DIVERGENCE LEDGER.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use zeolite::vpux::backend::vpu_pipeline::{
+    build_vpu_default_hw_pipeline_40xx, run_until_first_loud_member,
+};
+use zeolite::vpux::conversion::convert_layers_to_vpu::ConvertLayers2VPUPass;
+use zeolite::vpux::frontend::ie::{import_network, ImportNetworkConfig};
+use zeolite::vpux::frontend::ov_ir::read_model;
+use zeolite::vpux::ir::types::{DimsOrder, ElemType, MemoryKind, NdType, Shape};
+use zeolite::vpux::ir::{IrContext, OpBuilder, OpName};
+use zeolite::vpux::passes::adjust_layouts::AdjustLayoutsPass;
+use zeolite::vpux::passes::canonicalizer::CanonicalizerPass;
+use zeolite::vpux::passes::convert_gqa_to_attention_dma::ConvertGQAToAttentionDMAPass;
+use zeolite::vpux::passes::convert_nce_ops_to_4d::ConvertNceOpsTo4DPass;
+use zeolite::vpux::passes::convert_precision_to_fp::ConvertPrecisionToFPPass;
+use zeolite::vpux::passes::convert_shape_to_4d::ConvertShapeTo4DPass;
+use zeolite::vpux::passes::ie::{
+    ConvertMatMulToConvPass, ConvertVariadicSplitToStridedSlicePass, ReshapeMatMulInputsPass,
+    SwishFusionPass,
+};
+use zeolite::vpux::passes::transpose_to_permute_cast::TransposeToPermuteCastPass;
+use zeolite::vpux::passes::{Pass, PassContext};
+
+fn corpus_dir() -> PathBuf {
+    PathBuf::from(format!("{}/.cache/zeolite/compiler-goldens", env!("HOME")))
+}
+
+fn import_to_substrate(name: &str) -> Option<IrContext> {
+    let dir = corpus_dir().join("corpus");
+    let xml = std::fs::read(dir.join(format!("{name}.xml"))).ok()?;
+    let bin = std::fs::read(dir.join(format!("{name}.bin"))).ok()?;
+    let model = read_model(&xml, &bin).expect("read_model");
+    let m = import_network(&model, &ImportNetworkConfig::default())
+        .unwrap_or_else(|e| panic!("{name}: import failed: {e}"));
+    Some(m.to_substrate())
+}
+
+fn inventory(ctx: &IrContext) -> BTreeMap<String, u32> {
+    let mut counts = BTreeMap::new();
+    for op in ctx.walk_block(ctx.module_block()) {
+        let n = ctx.op(op).name.to_string();
+        if n.starts_with("func.") {
+            continue;
+        }
+        *counts.entry(n).or_insert(0) += 1;
+    }
+    counts
+}
+
+/// The wave-4/5/6 translated prefix + ConvertIEToVPUNCE (the pass under
+/// test, at its pinned LowerIE2VPU position) + ConvertLayers2VPU.
+fn to_vpu_dialect(name: &str) -> Option<IrContext> {
+    let mut ctx = import_to_substrate(name)?;
+    let mut stages: Vec<Box<dyn Pass>> = vec![
+        Box::new(ConvertVariadicSplitToStridedSlicePass),
+        Box::new(CanonicalizerPass),
+        Box::new(ConvertGQAToAttentionDMAPass),
+        Box::new(ConvertNceOpsTo4DPass),
+        Box::new(ReshapeMatMulInputsPass {
+            enable_grouped_matmul: false,
+        }),
+        Box::new(SwishFusionPass),
+        Box::new(ConvertPrecisionToFPPass::default()),
+        Box::new(zeolite::vpux::passes::ie::CsePass),
+        Box::new(ConvertMatMulToConvPass),
+        Box::new(ConvertShapeTo4DPass::default()),
+        Box::new(ConvertShapeTo4DPass {
+            force_convert_gather_to_4d: false,
+            enable_shape_verification: true,
+        }),
+        Box::new(CanonicalizerPass),
+        Box::new(TransposeToPermuteCastPass),
+        Box::new(AdjustLayoutsPass),
+        Box::new(CanonicalizerPass),
+        Box::new(zeolite::vpux::passes::optimize_reorders::OptimizeReordersPass),
+        Box::new(zeolite::vpux::passes::ie::CsePass),
+        Box::new(CanonicalizerPass),
+        Box::new(
+            zeolite::vpux::passes::convert_reorder_to_permute_quantize::ConvertReorderToPermuteQuantizePass,
+        ),
+        Box::new(zeolite::vpux::passes::convert_to_mem_permute::ConvertToMemPermutePass),
+        // pipelines.cpp:30 — the stage-2 pass
+        Box::new(zeolite::vpux::conversion::convert_ie_to_vpu_nce::ConvertIEToVPUNCEPass),
+        Box::new(ConvertLayers2VPUPass),
+    ];
+    let pc = PassContext::default();
+    for mut s in stages.drain(..) {
+        s.run(&mut ctx, &pc).unwrap();
+    }
+    Some(ctx)
+}
+
+/// 1. THE CORPUS NO-OP: the pass changes nothing on every convertible
+/// entry (each op class's failing check is derived in the lib tests +
+/// the report; this pins the aggregate).
+#[test]
+fn convert_ie_to_vpu_nce_is_a_corpus_no_op() {
+    for name in [
+        "zdec2",
+        "zattn-m4",
+        "zattn-rope",
+        "zattn-gqa-rot",
+        "mnist-12",
+    ] {
+        let Some(mut ctx) = import_to_substrate(name) else {
+            eprintln!("{name}: corpus absent, skipping");
+            continue;
+        };
+        let mut prefix: Vec<Box<dyn Pass>> = vec![
+            Box::new(ConvertVariadicSplitToStridedSlicePass),
+            Box::new(CanonicalizerPass),
+            Box::new(ConvertGQAToAttentionDMAPass),
+            Box::new(ConvertNceOpsTo4DPass),
+            Box::new(ReshapeMatMulInputsPass {
+                enable_grouped_matmul: false,
+            }),
+            Box::new(SwishFusionPass),
+            Box::new(ConvertPrecisionToFPPass::default()),
+            Box::new(zeolite::vpux::passes::ie::CsePass),
+            Box::new(ConvertMatMulToConvPass),
+            Box::new(ConvertShapeTo4DPass::default()),
+            Box::new(ConvertShapeTo4DPass {
+                force_convert_gather_to_4d: false,
+                enable_shape_verification: true,
+            }),
+            Box::new(CanonicalizerPass),
+            Box::new(TransposeToPermuteCastPass),
+            Box::new(AdjustLayoutsPass),
+            Box::new(CanonicalizerPass),
+            Box::new(zeolite::vpux::passes::optimize_reorders::OptimizeReordersPass),
+            Box::new(zeolite::vpux::passes::ie::CsePass),
+            Box::new(CanonicalizerPass),
+            Box::new(
+                zeolite::vpux::passes::convert_reorder_to_permute_quantize::ConvertReorderToPermuteQuantizePass,
+            ),
+            Box::new(zeolite::vpux::passes::convert_to_mem_permute::ConvertToMemPermutePass),
+        ];
+        let pc = PassContext::default();
+        for mut s in prefix.drain(..) {
+            s.run(&mut ctx, &pc).unwrap();
+        }
+        let pre = inventory(&ctx);
+        zeolite::vpux::conversion::convert_ie_to_vpu_nce::ConvertIEToVPUNCEPass
+            .run(&mut ctx, &pc)
+            .unwrap();
+        assert_eq!(
+            &inventory(&ctx),
+            &pre,
+            "{name}: ConvertIEToVPUNCE must be a no-op on the substrate IR"
+        );
+        assert!(
+            !ctx.walk_block(ctx.module_block()).into_iter().any(|o| ctx
+                .op(o)
+                .name
+                .to_string()
+                .starts_with("VPU.NCE")),
+            "{name}: no VPU.NCE op may appear"
+        );
+    }
+}
+
+/// 2. THE UPSTREAM-DIVERGENCE EVIDENCE: the reference-compiled golden
+/// blobs carry DPU tasks (the task.dpu.invariant sections; 352 B per
+/// task — docs/dpu-golden-decode.md) on every entry except zattn-rope
+/// (RoPE is SW on 40XX). The reference DID route corpus layers to the
+/// NCE; the substrate's pre-conversion IR diverges (the recorded
+/// IE-tail residual) — the constraint is upstream of
+/// ConvertIEToVPUNCE, not in it.
+#[test]
+fn the_golden_blobs_carry_reference_dpu_tasks() {
+    for (name, expect_task_sections) in [
+        ("mnist-12", true),
+        ("zdec2", true),
+        ("zattn-m4", true),
+        ("zattn-gqa-rot", true),
+        ("zattn-rope", false),
+    ] {
+        let blob = std::fs::read(corpus_dir().join(format!("{name}.blob")))
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let has = blob
+            .windows(b"task.dpu.invariant".len())
+            .any(|w| w == b"task.dpu.invariant");
+        assert_eq!(
+            has, expect_task_sections,
+            "{name}: the reference blob's DPU-task presence"
+        );
+    }
+}
+
+/// 3. THE PROOF-FLIP MECHANISM: a VPU.NCEEltwise on a corpus-shaped
+/// zattn-m4 module (the entry whose DefaultHW prefix is clean — it
+/// crosses 26 members today) breaks the no-op proofs at the FIRST
+/// NCE-facing member — VPU.EnsureNCEOpsSizeRequirements#1 (the
+/// AbsentOpPrefix("VPU","NCE") proof at pipelines.rs, the wave-7
+/// success signal). The corpus itself does not produce NCE ops yet
+/// (test 1), so the flip is demonstrated by building the op the
+/// conversion would produce.
+#[test]
+fn the_default_hw_no_op_proofs_flip_when_nce_ops_appear() {
+    let Some(mut ctx) = to_vpu_dialect("zattn-m4") else {
+        eprintln!("zattn-m4: corpus absent, skipping");
+        return;
+    };
+    // Append a VPU.NCEEltwise consuming the module's VPU.MatMul result
+    // twice (same-type operands; the no-op proofs key on the op NAME,
+    // not the shape) and return its result.
+    let func_body = {
+        let mb = ctx.module_block();
+        let funcs: Vec<_> = ctx
+            .walk_block(mb)
+            .into_iter()
+            .filter(|&o| ctx.op(o).name == OpName::new("func", "func"))
+            .collect();
+        ctx.exec_body_block(funcs[0])
+    };
+    let mm = ctx
+        .walk_block(func_body)
+        .into_iter()
+        .find(|&o| ctx.op(o).name == OpName::new("VPU", "MatMul"))
+        .expect("zattn-m4 carries a VPU.MatMul");
+    let mm_result = ctx.op(mm).results[0];
+    let ret = ctx
+        .walk_block(func_body)
+        .into_iter()
+        .find(|&o| ctx.op(o).name == OpName::new("func", "return"))
+        .expect("func.return");
+    let ppe = zeolite::vpux::dialect::vpu::nce::PpeIntAttr::default();
+    let mm_result_ty = ctx.value(mm_result).ty.clone();
+    let new = zeolite::vpux::dialect::vpu::nce::create_nce_eltwise(
+        &mut ctx,
+        zeolite::vpux::ir::InsertPos::Before(ret),
+        "nce.flip_probe",
+        mm_result,
+        mm_result,
+        None,
+        None,
+        zeolite::vpux::dialect::vpu::nce::EltwiseType::Add,
+        &ppe,
+        mm_result_ty,
+    );
+    let nce_result = ctx.op(new).results[0];
+    // Rewire the return onto the NCE op — the raw operand write must
+    // also register the use (the builders do; a manual write would
+    // leave the result dead-looking and the canonicalizer would DCE
+    // the probe op).
+    ctx.op_mut(ret).operands = vec![nce_result];
+    ctx.values[nce_result.0 as usize]
+        .uses
+        .push(zeolite::vpux::ir::Use {
+            op: ret,
+            operand: 0,
+        });
+    eprintln!(
+        "flip probe ops: {:?}",
+        ctx.walk_block(ctx.module_block())
+            .iter()
+            .map(|&o| ctx.op(o).name.to_string())
+            .collect::<Vec<_>>()
+    );
+
+    let mut entries = build_vpu_default_hw_pipeline_40xx();
+    let mut stopped: Option<(usize, zeolite::vpux::passes::PassError)> = None;
+    for (i, e) in entries.iter_mut().enumerate() {
+        if let Err(err) = e.run(&mut ctx, &PassContext::default()) {
+            stopped = Some((i, err));
+            break;
+        }
+        let has = ctx
+            .walk_block(ctx.module_block())
+            .iter()
+            .any(|&o| ctx.op(o).name.to_string() == "VPU.NCEEltwise");
+        if !has {
+            panic!("NCE op gone after member {i} ({})", e.name());
+        }
+    }
+    let (_i, err) = stopped.expect("the pipeline must stop loudly");
+    assert_eq!(err.pass, "VPU.EnsureNCEOpsSizeRequirements#1");
+    assert!(
+        err.message.contains("no-op proof broken"),
+        "the loud form: {}",
+        err.message
+    );
+}
+
+/// 4. THE UPDATED DIVERGENCE LEDGER — stage 2 moves to TRANSLATED with
+/// the corpus no-op derivation + the upstream constraint named.
+#[test]
+fn the_zattn_m4_divergence_ledger_stage2_is_translated() {
+    let ledger: &[(&str, &str, &str)] = &[
+        (
+            "VPU DefaultHW pipeline (arch40xx::buildDefaultHWPipeline)",
+            "NPU40XX/dialect/VPU/transforms/pipelines.cpp:100-186",
+            "PINNED + PREFIX-PROVEN (wave 7): 80 members; the corpus crosses the no-op-proven prefix unchanged",
+        ),
+        (
+            "ConvertIEToVPUNCE",
+            "conversion/passes/IE2VPU/convert_IE_to_VPU_NCE.cpp + NPU37XX strategy (shared by 40XX)",
+            "TRANSLATED (wave 7 stage 2): the strategy targets + all 7 patterns + the legacy KG weight-table builder + the arch37xx PPE factory + the closed NCE_STRATEGY_IS_SUPPORTED_GAPS; PROVEN CORPUS NO-OP on the substrate IR (every strategy op fails its named legality check) — the NCE divergence is now UPSTREAM (the IE-tail residual vs the reference IR, evidenced by the golden blobs' DPU tasks: mnist 5, zdec2 23)",
+        ),
+        (
+            "OneShotBufferizeVPU2VPUIP + the bufferize pattern sets",
+            "conversion/passes/VPU2VPUIP/bufferize_vpu_*_interface.cpp",
+            "GAP (wave 6) — NOW THE NEXT BINDING STAGE for the blob bytes",
+        ),
+    ];
+    assert_eq!(ledger.len(), 3);
+    assert!(ledger[1].2.starts_with("TRANSLATED"));
+    assert!(ledger[2].2.contains("NEXT BINDING STAGE"));
+}

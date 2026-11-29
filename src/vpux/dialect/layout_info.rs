@@ -919,6 +919,19 @@ pub mod nce {
         is_attrs_supported(ky, kx, sy, sx, pads)
     }
 
+    /// The pub form the ConvertIEToVPUNCE legality legs call (the pool /
+    /// depthwise isSupported bodies run the same
+    /// `NCEInvariant::isAttrsSupported` check is_supported_conv uses).
+    pub fn is_attrs_supported_pub(
+        ky: i64,
+        kx: i64,
+        sy: i64,
+        sx: i64,
+        pads: &[i64; 4],
+    ) -> Result<bool, String> {
+        is_attrs_supported(ky, kx, sy, sx, pads)
+    }
+
     /// `LayoutInfoOpModelForHW::canBeExecutedOnNCE`
     /// (layout_utils.hpp:100-118). The compilation-mode read
     /// (config::getCompilationMode) is the config-dialect substrate — the

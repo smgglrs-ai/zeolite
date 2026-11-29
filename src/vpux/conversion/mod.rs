@@ -14,6 +14,7 @@
 //! at exactly the compiler.cpp:1108-1110 call order
 //! (buildIEPipeline → buildLowerIE2VPUPipeline → buildVPUPipeline).
 
+pub mod convert_ie_to_vpu_nce;
 pub mod convert_layers_to_vpu;
 
 use crate::vpux::passes::canonicalizer::CanonicalizerPass;
@@ -45,20 +46,13 @@ pub fn build_lower_ie2vpu_pipeline() -> Vec<LowerIe2VpuEntry> {
             citation: "conversion/passes/IE2VPU/convert_dynamic_quant_to_vpu_nce.cpp (139 l)",
             wave: 5,
         }),
-        // pipelines.cpp:30 — the NCE strategy pass: ConvToNCE /
-        // MatMulToNCE / EltwiseToNCE / pool / permute patterns + the
-        // weight-table / PPE / sparsity machinery. The dynamic-legality
-        // isSupported surface it queries is recorded in
-        // dialect/vpu/is_supported.rs (NCE_STRATEGY_IS_SUPPORTED_GAPS).
-        LowerIe2VpuEntry::Gap(UntranslatedPass {
-            id: "ConvertIEToVPUNCE",
-            citation: "conversion/passes/IE2VPU/convert_IE_to_VPU_NCE.cpp (879 l) + NPU37XX/conversion/impl/convert_IE_to_VPU_NCE_strategy.cpp:24-86 (shared by NPU40XX)",
-            wave: 5,
-        }),
+        // pipelines.cpp:30 — the NCE strategy pass: TRANSLATED (wave 7,
+        // stage 2 of the divergence ledger — see
+        // convert_ie_to_vpu_nce.rs for the strategy targets, the
+        // patterns, and the golden-config resolutions).
+        LowerIe2VpuEntry::Pass(Box::new(convert_ie_to_vpu_nce::ConvertIEToVPUNCEPass)),
         // pipelines.cpp:31
-        LowerIe2VpuEntry::Pass(Box::new(
-            convert_layers_to_vpu::ConvertLayers2VPUPass,
-        )),
+        LowerIe2VpuEntry::Pass(Box::new(convert_layers_to_vpu::ConvertLayers2VPUPass)),
         // pipelines.cpp:32 — the default greedy config canonicalizer
         LowerIe2VpuEntry::Pass(Box::new(CanonicalizerPass)),
     ]

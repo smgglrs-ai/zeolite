@@ -148,6 +148,11 @@ pub enum Attribute {
     IntArray(Vec<i64>),
     /// ArrayAttr of strings.
     StrArray(Vec<String>),
+    /// FloatAttr (mlir::FloatAttr) — the f64 fields of the structured
+    /// vpux attrs (PPEIntAttr's quant_scale / fp_prelu_alpha).
+    Float(f64),
+    /// ArrayAttr of FloatAttr (getFPArrayAttr consumers).
+    FloatArray(Vec<f64>),
     /// Raw const-content bytes (Const::ContentAttr's data window) — the
     /// payload the const-folding paths (isSplat, clamp checks) read.
     Bytes(Vec<u8>),

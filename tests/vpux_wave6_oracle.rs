@@ -125,7 +125,13 @@ fn stages() -> Vec<(&'static str, Box<dyn Pass>)> {
             Box::new(zeolite::vpux::passes::convert_to_mem_permute::ConvertToMemPermutePass),
         ),
         (
-            "24-convert-layers-to-vpu",
+            "24-convert-ie-to-vpu-nce",
+            Box::new(
+                zeolite::vpux::conversion::convert_ie_to_vpu_nce::ConvertIEToVPUNCEPass,
+            ),
+        ),
+        (
+            "25-convert-layers-to-vpu",
             Box::new(zeolite::vpux::conversion::convert_layers_to_vpu::ConvertLayers2VPUPass),
         ),
     ]
@@ -138,6 +144,12 @@ fn build_characterization() -> String {
     out.push_str("# vpux wave-6 oracle — per-op-class inventory at each pinned pipeline\n");
     out.push_str("# position (the translated IE chain + the IE->VPU boundary). Diffable;\n");
     out.push_str("# regenerate with REGENERATE_ORACLE=1 cargo test --test vpux_wave6_oracle.\n");
+    out.push_str("#\n");
+    out.push_str("# 24-convert-ie-to-vpu-nce (wave 7 stage 2): a PROVEN corpus no-op on\n");
+    out.push_str("# the substrate IR — every strategy op falls back to SW by the\n");
+    out.push_str("# reference's own legality rules (the derivations in\n");
+    out.push_str("# convert_ie_to_vpu_nce.rs + docs/vpux-wave7-nce-report.md); the\n");
+    out.push_str("# stage line pins that no-op (a fire here re-pins this oracle).\n");
     for name in [
         "zdec2",
         "zattn-m4",

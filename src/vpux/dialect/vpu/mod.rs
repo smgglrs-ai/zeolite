@@ -24,5 +24,7 @@
 //! rule (it operates on VPUIP bufferized ops, which do not exist yet).
 
 pub mod is_supported;
+pub mod nce;
+pub mod nce_sparsity;
 pub mod ops;
 pub mod transforms;
