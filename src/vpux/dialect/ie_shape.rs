@@ -196,25 +196,26 @@ pub fn get_dim_merge_map_with_2_inputs(input1: &[i64], input2: &[i64]) -> Result
 
     // getMergeMap (convert_shape_to_4d.cpp:212-231): runs of dims whose
     // condition value matches the plane dim — such runs can merge.
-    let get_merge_map = |full_shape: &[i64], plane_shape: &[i64], plane_condition: bool| -> MergeMap {
-        let mut dim_map: MergeMap = Vec::new();
-        let mut input_dims_tmp: Vec<i64> = Vec::new();
-        for (i, _) in full_shape.iter().enumerate() {
-            let compare_val: i64 = if plane_condition { 1 } else { full_shape[i] };
-            if compare_val == plane_shape[i] {
-                input_dims_tmp.push(i as i64);
-            } else {
-                if input_dims_tmp.len() > 1 {
-                    dim_map.push(input_dims_tmp.clone());
+    let get_merge_map =
+        |full_shape: &[i64], plane_shape: &[i64], plane_condition: bool| -> MergeMap {
+            let mut dim_map: MergeMap = Vec::new();
+            let mut input_dims_tmp: Vec<i64> = Vec::new();
+            for (i, _) in full_shape.iter().enumerate() {
+                let compare_val: i64 = if plane_condition { 1 } else { full_shape[i] };
+                if compare_val == plane_shape[i] {
+                    input_dims_tmp.push(i as i64);
+                } else {
+                    if input_dims_tmp.len() > 1 {
+                        dim_map.push(input_dims_tmp.clone());
+                    }
+                    input_dims_tmp.clear();
                 }
-                input_dims_tmp.clear();
             }
-        }
-        if input_dims_tmp.len() > 1 {
-            dim_map.push(input_dims_tmp);
-        }
-        dim_map
-    };
+            if input_dims_tmp.len() > 1 {
+                dim_map.push(input_dims_tmp);
+            }
+            dim_map
+        };
 
     // calculateMergeMap (convert_shape_to_4d.cpp:252-289)
     let calculate_merge_map = |full_shape: &[i64], plane_shape: &[i64]| -> MergeMap {
@@ -228,7 +229,10 @@ pub fn get_dim_merge_map_with_2_inputs(input1: &[i64], input2: &[i64]) -> Result
             let mut min_vector: Option<usize> = None; // 0 = plane, 1 = same
 
             // getMinimumIndex(mergeInPlaneDims) then (mergeInSameDims)
-            for (which, dim_mapper) in [(0usize, &mut merge_in_plane_dims), (1, &mut merge_in_same_dims)] {
+            for (which, dim_mapper) in [
+                (0usize, &mut merge_in_plane_dims),
+                (1, &mut merge_in_same_dims),
+            ] {
                 if !dim_mapper.is_empty() && dim_mapper[0][0] < min_index {
                     min_vector = Some(which);
                     min_index = dim_mapper[0][0];
@@ -312,8 +316,8 @@ pub fn get_dim_merge_map_with_2_inputs(input1: &[i64], input2: &[i64]) -> Result
             let mut it = 1;
             while it != dims_can_merge.len() {
                 let prev = it - 1;
-                let merged_max_prod =
-                    get_group_product(&dims_can_merge[prev], max_shape) * get_group_product(&dims_can_merge[it], max_shape);
+                let merged_max_prod = get_group_product(&dims_can_merge[prev], max_shape)
+                    * get_group_product(&dims_can_merge[it], max_shape);
                 let merged_plane_prod = get_group_product(&dims_can_merge[prev], plane_shape)
                     * get_group_product(&dims_can_merge[it], plane_shape);
                 if is_broadcast_compatible(merged_max_prod, merged_plane_prod) {
@@ -411,7 +415,11 @@ pub fn try_and_convert_2_nce_shape(shape1: &mut [i64], shape2: &mut [i64], map: 
         return;
     }
     let find_first_non_trivial_dim = |shape: &[i64]| -> i64 {
-        shape.iter().position(|&d| d > 1).map(|p| p as i64).unwrap_or(shape.len() as i64)
+        shape
+            .iter()
+            .position(|&d| d > 1)
+            .map(|p| p as i64)
+            .unwrap_or(shape.len() as i64)
     };
     let first_non_trivial_dim =
         find_first_non_trivial_dim(shape1).min(find_first_non_trivial_dim(shape2));
@@ -467,9 +475,8 @@ pub fn get_merged_shape_and_axes(input_shape: &[i64], axes: &[i64]) -> (Vec<i64>
 /// convert_shape_to_4d.cpp:2661-2711 `expandSoftmaxTo4DShape`.
 pub fn expand_softmax_to_4d_shape(input_shape: &[i64], axis: i64) -> (Vec<i64>, i64) {
     let rank = input_shape.len() as i64;
-    let is_single_dim_softmax = || {
-        (0..rank as usize).all(|ind| input_shape[ind] == 1 || ind as i64 == axis)
-    };
+    let is_single_dim_softmax =
+        || (0..rank as usize).all(|ind| input_shape[ind] == 1 || ind as i64 == axis);
     let is_two_dim_axis_last_softmax = || rank == 2 && axis == rank - 1;
 
     let mut new_input_shape: Vec<i64> = Vec::new();
@@ -499,7 +506,10 @@ pub fn expand_softmax_to_4d_shape(input_shape: &[i64], axis: i64) -> (Vec<i64>, 
 }
 
 /// convert_shape_to_4d.cpp:2713-2748 `getNewSoftmaxParam`.
-pub fn get_new_softmax_param(input_shape: &[i64], mut axis: i64) -> Result<(Vec<i64>, i64), String> {
+pub fn get_new_softmax_param(
+    input_shape: &[i64],
+    mut axis: i64,
+) -> Result<(Vec<i64>, i64), String> {
     if axis < 0 {
         axis += input_shape.len() as i64;
     }
@@ -558,13 +568,20 @@ mod tests {
             (&[2, 3, 4, 5], vec![vec![0], vec![1, 2], vec![3]]),
         ];
         for (shape, expect) in cases {
-            assert_eq!(get_dim_map_with_first_greater1_dim_as_c(shape), expect, "{shape:?}");
+            assert_eq!(
+                get_dim_map_with_first_greater1_dim_as_c(shape),
+                expect,
+                "{shape:?}"
+            );
         }
     }
 
     #[test]
     fn align_shape_to_4d_pads_leading_ones() {
-        assert_eq!(align_shape_to_4d(&[4, 128], &get_trivial_map(2), false), vec![1, 1, 4, 128]);
+        assert_eq!(
+            align_shape_to_4d(&[4, 128], &get_trivial_map(2), false),
+            vec![1, 1, 4, 128]
+        );
         // extendOnH: 1x512x28 -> 1x512x1x28
         let mut s = vec![1, 512, 28];
         align_shape_to_reference_shape_size(4, &mut s, true).unwrap();
@@ -617,8 +634,17 @@ mod tests {
     #[test]
     fn softmax_param_examples() {
         // expandSoftmaxTo4DShape's own examples (cpp:2663-2669).
-        assert_eq!(expand_softmax_to_4d_shape(&[1, 51], 1), (vec![1, 1, 1, 51], 3));
-        assert_eq!(expand_softmax_to_4d_shape(&[32, 10], 0), (vec![1, 32, 10, 1], 1));
-        assert_eq!(expand_softmax_to_4d_shape(&[1, 32, 10], 1), (vec![1, 32, 10, 1], 1));
+        assert_eq!(
+            expand_softmax_to_4d_shape(&[1, 51], 1),
+            (vec![1, 1, 1, 51], 3)
+        );
+        assert_eq!(
+            expand_softmax_to_4d_shape(&[32, 10], 0),
+            (vec![1, 32, 10, 1], 1)
+        );
+        assert_eq!(
+            expand_softmax_to_4d_shape(&[1, 32, 10], 1),
+            (vec![1, 32, 10, 1], 1)
+        );
     }
 }

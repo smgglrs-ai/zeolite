@@ -22,7 +22,13 @@ fn import_to_substrate(name: &str) -> Option<IrContext> {
 
 #[test]
 fn dump_corpus_shapes() {
-    for name in ["zattn-m4", "zattn-rope", "zattn-gqa-rot", "zdec2", "mnist-12"] {
+    for name in [
+        "zattn-m4",
+        "zattn-rope",
+        "zattn-gqa-rot",
+        "zdec2",
+        "mnist-12",
+    ] {
         let Some(ctx) = import_to_substrate(name) else {
             eprintln!("{name}: absent");
             continue;
