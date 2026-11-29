@@ -94,7 +94,11 @@ mod tests {
         // never touches the body-operand segment.
         let exec1 = ctx.block(body).ops[1];
         let exec2 = ctx.block(body).ops[2];
-        let deps_count = ctx.get_attr(exec2, "async-deps-count").unwrap().as_int().unwrap();
+        let deps_count = ctx
+            .get_attr(exec2, "async-deps-count")
+            .unwrap()
+            .as_int()
+            .unwrap();
         assert_eq!(deps_count, 1);
         assert_eq!(
             ctx.op(exec2).operands[..deps_count as usize],

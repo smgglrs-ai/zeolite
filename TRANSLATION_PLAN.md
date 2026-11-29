@@ -1623,3 +1623,33 @@ reshape. Per item:
 **Gates**: every pipeline number re-derived (see
 docs/vpux-wave4-ie-report.md for the table); 709 tests + fmt green;
 `zeolite blob` sha256 795525b2…c96 unchanged.
+
+## Stage 23-vpuip — THE VPUIP/NPU40XX BACKEND LOWERING (wave 6 session 1, branch stage23-vpuip)
+
+**LANDED (2026-11-29).** The backend tree `src/vpux/backend/` opens:
+- **The async scheduling family TRANSLATED in full** (all four members
+  of buildAsyncSchedulingPipeline, VPUIP/transforms/pipelines.cpp:23-28)
+  + **ConvertAsyncOpsToTasks** (the async→VPURT.Task/barrier bridge,
+  convert_async_ops_to_tasks.cpp:19-231) + **OptimizeAsyncDeps** — the
+  first blob-facing form exists: NCEClusterTask-shaped graphs land in
+  the VPURT.Task/DeclareVirtualBarrier structure with exact
+  wait/update barrier wiring (gate-tested).
+- **THE FIDELITY FINDING**: ExecuteOp's operands are SEGMENTED
+  (deps | body operands) and results are [token, futures...] — the
+  wave-3 update_token_dependencies replaced the whole operand list;
+  fixed with the `async-deps-count` prefix convention.
+- **Every backend pipeline PINNED with the golden-config option
+  resolution** (each default cited to its cl::init): LowerVPU2VPUIP
+  (7 members + the bufferize_*_interface op-conversion decomposition
+  ledger), arch40xx VPUIP DefaultHW (~100 members, PWLM_V0_1_PAGES /
+  enableOpsAsDMA / the sparsity-profiling-ShaveCodeGen-off branches),
+  memory allocation, buildLowerVPUIP2ELFPipeline + both elf subsets.
+- **The honest divergence ledger** for zattn-m4 byte-equivalence (6
+  stages, gate-pinned): the prerequisite is the wave-5 arch40xx VPU
+  DefaultHW pipeline; the ELF container is already proven (wave-0
+  round-trip).
+
+**Gates**: tests/vpux_wave6_backend_check.rs (4 tests: the phase-order
+chain, the option resolution, the corpus-shaped async→VPURT inventory,
+the divergence ledger); 743 tests green; fmt clean; `zeolite blob`
+sha256 795525b2…c96 unchanged. See docs/vpux-wave6-report.md.
