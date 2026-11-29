@@ -181,6 +181,18 @@ drr_rename!(
     IE_GATHER,
     vpu::GATHER
 );
+// convert_layers_to_VPU.td:534-549 — IE.AffineReshape -> VPU.AffineReshape
+// (the dim_mapping/shape_value attrs ride the rename; the IE dialect has no
+// registered const for the op — the canonicalizer builds it the same way)
+const IE_AFFINE_RESHAPE: fn() -> OpName = || OpName::new("IE", "AffineReshape");
+drr_rename!(
+    RewriteAffineReshape,
+    "RewriteAffineReshape",
+    "conversion/rewriters/convert_layers_to_VPU.td:534-549",
+    IE_AFFINE_RESHAPE,
+    vpu::AFFINE_RESHAPE
+);
+
 // :1818-1833 — IE.PermuteCast -> VPU.PermuteCast
 drr_rename!(
     RewritePermuteCast,
@@ -500,6 +512,7 @@ impl Pass for ConvertLayers2VPUPass {
                 Box::new(RewriteGather),
                 Box::new(RewritePermuteCast),
                 Box::new(RewriteRoPE),
+                Box::new(RewriteAffineReshape),
             ];
             let mut driver = ConversionDriver::new(
                 module,

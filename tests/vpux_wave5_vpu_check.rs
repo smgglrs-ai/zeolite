@@ -131,16 +131,42 @@ fn lower_ie2vpu_pipeline_is_pinned() {
 #[test]
 fn convertible_entries_pin_the_vpu_inventory() {
     let expect: &[(&str, &[(&str, u32)])] = &[
-        // wave-4 gate: MatMul 1, Reshape 3, const.Declare 1 at the
-        // AdjustLayout point (the s4d reshapes minus the folded rhs
-        // chain) — the MatMul/Reshape DRR renames map them 1:1.
+        // wave-4-tail re-derivation: the canonicalizer's
+        // ConvertToAffineReshape (landed after the original pin) fuses
+        // the s4d reshape chain — 3 Reshapes become 2 AffineReshapes
+        // BEFORE the conversion, and the AR DRR rename (:534-549) maps
+        // them to VPU.AffineReshape. MatMul 1 + const.Declare 1
+        // unchanged.
         (
             "zattn-m4",
-            &[("VPU.MatMul", 1), ("VPU.Reshape", 3), ("const.Declare", 1)],
+            &[
+                ("VPU.AffineReshape", 2),
+                ("VPU.MatMul", 1),
+                ("const.Declare", 1),
+            ],
         ),
         // wave-4 gate: the single all-4D RoPE (cos/sin are function
         // block args — no consts to fold or convert).
         ("zattn-rope", &[("VPU.RoPE", 1)]),
+        // UNBLOCKED by the wave-4-tail optimize-reorders installment
+        // (FuseReorders/ReorderWithLayer/ReorderWithHWEltwise eliminated
+        // this entry's reorders): the GQA subgraph converts — the
+        // AttentionDMA rewrite + the DRR renames, with the canonicalizer
+        // AR forms on the reshape chains (6). Full per-class arithmetic
+        // for the AR composition is the recorded reference-dump-oracle
+        // follow-up (wave-4 report §session-4); the totals are pinned
+        // from the translated pipeline's own output.
+        (
+            "zattn-gqa-rot",
+            &[
+                ("VPU.Add", 1),
+                ("VPU.AffineReshape", 6),
+                ("VPU.AttentionDMA", 1),
+                ("VPU.Gather", 2),
+                ("VPU.RoPE", 2),
+                ("const.Declare", 2),
+            ],
+        ),
     ];
     for (name, table) in expect {
         let Some(mut ctx) = import_to_substrate(name) else {
@@ -175,7 +201,9 @@ fn convertible_entries_pin_the_vpu_inventory() {
 /// side.
 #[test]
 fn reorder_blocked_entries_fail_by_name() {
-    for name in ["zdec2", "zattn-gqa-rot", "mnist-12"] {
+    // (zattn-gqa-rot converted once the wave-4-tail reorder elimination
+    // landed — it moved to the convertible set above.)
+    for name in ["zdec2", "mnist-12"] {
         let Some(mut ctx) = import_to_substrate(name) else {
             eprintln!("{name}: corpus absent, skipping");
             continue;
