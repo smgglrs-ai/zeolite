@@ -1174,39 +1174,64 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
     v.push(pass(
         crate::vpux::passes::expand_activation_channels::ExpandActivationChannelsPass,
     )); // :103 — TRANSLATED (stage 2a): THE conv/pool/eltwise channel-alignment expansion
-    v.push(pass(crate::vpux::passes::ie::CanonicalizerPass)); // :110
+    v.push(pass(crate::vpux::passes::ie::CanonicalizerPass)); // :104
     v.push(gap(
         "IE.optimize-slice-expand",
-        "dialect/IE/transforms/passes/optimize_slice_expand.cpp (:111, second pinned site)",
+        "dialect/IE/transforms/passes/optimize_slice_expand.cpp (:106)",
     ));
     v.push(gap(
         "IE.adjust-convolution-weights",
-        "dialect/IE/transforms/passes/adjust_convolution_weights.cpp (:112)",
+        "dialect/IE/transforms/passes/adjust_convolution_weights.cpp (:107)",
     ));
     v.push(gap(
         "IE.adjust-convolution-input-shape",
-        "dialect/IE/transforms/passes/adjust_convolution_input_shape.cpp (:113)",
+        "dialect/IE/transforms/passes/adjust_convolution_input_shape.cpp (:108)",
     ));
     v.push(gap(
         "IE.adjust-input-shape",
-        "dialect/IE/transforms/passes/adjust_input_shape.cpp (:114, first of two pinned sites)",
+        "dialect/IE/transforms/passes/adjust_input_shape.cpp (:109, first of two pinned sites)",
     ));
-    v.push(pass(crate::vpux::passes::ie::CanonicalizerPass)); // :116
+    v.push(pass(crate::vpux::passes::ie::CanonicalizerPass)); // :110
+    v.push(gap(
+        "IE.optimize-slice-expand-2",
+        "dialect/IE/transforms/passes/optimize_slice_expand.cpp (:111, second pinned site)",
+    ));
+    v.push(pass(crate::vpux::passes::ie::CsePass)); // :112
+    v.push(gap(
+        "IE.uniquify-similar-ops",
+        "dialect/IE/transforms/passes/uniquify_similar_ops.cpp (:113)",
+    ));
     v.push(gap(
         "IE.handle-eltwise-with-small-height",
-        "dialect/IE/transforms/passes/handle_eltwise_with_small_height.cpp (:117)",
+        "dialect/IE/transforms/passes/handle_eltwise_with_small_height.cpp (:114)",
+    ));
+    // :115 — THE 2ND propagate-affine-reshape SITE (the wave-6 translation
+    // running at its second pinned position; a third runs in
+    // DimensionAlignment :39)
+    v.push(pass(
+        crate::vpux::passes::propagate_affine_reshape::PropagateAffineReshapePass,
     ));
     v.push(gap(
-        "IE.propagate-affine-reshape-activation-channels",
-        "the 2nd propagate-affine-reshape site (:115 of the builder — a third runs in DimensionAlignment)",
+        "IE.uniquify-branches",
+        "dialect/IE/transforms/passes/uniquify_branches.cpp (:116 of the expansion builder)",
     ));
+    v.push(gap(
+        "IE.propagate-expand",
+        "dialect/IE/transforms/passes/propagate_expand.cpp (:118)",
+    ));
+    v.push(gap(
+        "IE.fuse-permute-quantize-expand",
+        "dialect/IE/transforms/passes/fuse_permute_quantize_expand.cpp (:119)",
+    ));
+    v.push(gap(
+        "IE.swap-operations",
+        "dialect/IE/transforms/passes/swap_operations.cpp (:121)",
+    ));
+    v.push(pass(crate::vpux::passes::ie::CanonicalizerPass)); // :122
+                                                              // MemPermuteProcessing (:333-341)
     v.push(gap(
         "IE.mem-permute-processing",
         "dialect/IE/transforms/factories/mem_permute_processing_pipeline_strategy_getter.cpp + passes/convert_mem_permute_to_op.cpp (MemPermuteProcessing :333-341)",
-    ));
-    v.push(gap(
-        "IE.uniquify-branches-tail",
-        "dialect/IE/transforms/passes/uniquify_branches.cpp (:116 of the expansion builder)",
     ));
     v.push(gap(
         "IE.optimize-view-like-ops",
@@ -1218,7 +1243,7 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
     ));
     v.push(gap(
         "IE.dimension-alignment",
-        "dialect/IE/transforms/pipelines.cpp:270 (align-dimensions-for-dpu)",
+        "dialect/IE/transforms/pipelines.cpp:33-44 (AlignDimensionsForDPU, AdjustInputShape-2nd site, canonicalizer, THE 3RD propagate-affine-reshape site :39, OptimizeSliceExpand, canonicalizer)",
     ));
     v.push(gap(
         "IE.final-transformation",
