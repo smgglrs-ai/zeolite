@@ -469,3 +469,74 @@ fn the_zattn_m4_divergence_ledger_is_updated() {
     assert!(ledger[4].2.starts_with("TRANSLATED (wave 9)"));
     assert!(ledger[5].2.starts_with("FIRE-ANALYZED"));
 }
+
+/// 5. THE SECTION-LEVEL DIVERGENCE LEDGER (gate (b) at section
+/// granularity): the golden m4 blob parsed through OUR 1:1 reader
+/// (structural validity of the target form — gate (a)'s read side),
+/// every section mapped to the pass that owns its content and the
+/// current status. The table must stay TOTAL over the golden's
+/// section set: a section appearing without an owner row fails, and a
+/// row going green (TRANSLATED) is the queue advancing.
+#[test]
+fn the_golden_m4_section_ledger() {
+    let blob = std::fs::read(corpus_dir().join("zattn-m4.blob")).expect("golden blob");
+    let elf = zeolite::elf::ElfFile::parse(&blob).expect("the 1:1 reader parses the golden");
+    let names: Vec<&str> = elf.sections.iter().map(|s| s.name.as_str()).collect();
+
+    // (section pattern, owning pass, status) — the divergence ledger
+    let ledger: &[(&str, &str, &str)] = &[
+        // --- the ELF container: PROVEN (wave-0 round-trip, all five
+        // goldens byte-identical through the 1:1 writer) ---
+        (".strtab", "the ELF writer container", "PROVEN (wave-0 round-trip)"),
+        (".symstrtab", "the ELF writer container", "PROVEN (wave-0 round-trip)"),
+        ("symtab", "ELF.AddELFSymbolTable", "CONTAINER PROVEN — content gap (the symbol set comes from the task/buffer forms)"),
+        ("rela.", "ELF.AddELFRelocations + AddRelocationsForDynamicStridesDMAs", "CONTAINER PROVEN — content gap"),
+        // --- the network description ---
+        ("MetadataSection", "ELF.AddNetworkMetadata (the .NPUByte serialization of the net dialect)", "GAP — the ELF lowering"),
+        ("io.NetworkInput", "the net-dialect IO descriptors -> the ELF lowering", "GAP — the ELF lowering (our IR carries the IO as func block args + the importer's descriptors)"),
+        ("io.NetworkOutput", "the net-dialect IO descriptors -> the ELF lowering", "GAP — the ELF lowering"),
+        // --- the constant data ---
+        ("buffer.Constant", "the const.Declare serialization (the @VPU.SW-side consts ride the SW path)", "GAP — the ELF lowering (our const.Declare carries the content)"),
+        // --- the barrier config ---
+        ("program.managedBarrier", "VPURT.AssignPhysicalBarriers + OptimizeBarriersSlotsUsage (the ConfigureBarrier serialization; AddFinalBarrier TRANSLATED wave 9)", "GAP — AssignPhysicalBarriers is the owner"),
+        // --- the DPU task (the stage-2a-dependent half) ---
+        ("task.dpu.invariant", "bufferize_vpu_nce_ops_interface (NCEClusterTask) + ExpandDPUConfig — needs the stage-2a IE-tail residual to fire on m4's MatMul", "GAP — UPSTREAM (stage 2a): the golden routes the MatMul to the DPU, our chain has the SW.Kernel task"),
+        ("task.dpu.variant", "same as task.dpu.invariant", "GAP — UPSTREAM (stage 2a)"),
+        // --- the DMA descriptors: the m4 io DMAs EXIST on our chain ---
+        ("task.dma.", "ConvertTransferOpsToDMAs (TRANSLATED wave 9 — the 2 NNDMA tasks: the input io-copy + the net-result copy) + ConvertVPUIP2VPUMI40XX (the register serialization) + the DPU-act DMAs the golden's 1120-B list also holds (stage 2a)", "PARTIAL — the task form exists; the descriptor SERIALIZATION + the DPU-act descriptors are gaps"),
+        // --- the mapped-inference / WLM machinery ---
+        ("meta.PlatformInfo", "VPUMI40XX.AddPlatformInfo", "GAP — the ELF lowering"),
+        ("program.workItem", "the WLM family (AddBootstrapWorkItems, WlmSplitGraphToPages, FindWlmEnqueueBarrierWithPages)", "GAP — the WLM machinery (fire-analyzed, loud)"),
+        ("program.bootstrap", "VPUMI40XX.AddBootstrapBarriers", "GAP — the WLM machinery"),
+        ("note.MappedInferenceVersion", "VPUMI40XX.AddMappedInferenceVersionOp", "GAP — the ELF lowering"),
+        ("program.mapped_inference", "ConvertVPUIP2VPUMI40XX", "GAP — the ELF lowering (the register-mapped task lists)"),
+        ("program.nnrt_config", "the nnrt config serialization", "GAP — the ELF lowering"),
+        ("perf.metrics", "VPUASM.AddPerformanceMetricsSection (present even with profiling off)", "GAP — the ELF lowering"),
+        ("note.LoaderABIVersion", "ELF.AddABIVersion", "GAP — the ELF lowering"),
+        ("info.compiler.hash", "VPUASM.AddCompilerHash", "GAP — the ELF lowering (the hash inputs are the emitted bytes themselves)"),
+        ("compatibility_string", "ELF.AddCompatibilityString", "GAP — the ELF lowering"),
+        // --- the buffer allocation ---
+        ("program.metadata.cmx", "the logical CMX metadata section (create_logical_section.cpp:56-63 — EmptySection-with-custom-type)", "GAP — the allocation (FeasibleAllocation assigns the CMX ranges; the 1:1 writer emits the section FORM)"),
+        ("buffer.CMX_NN", "VPUIP.FeasibleAllocation + StaticAllocationDDR (the CMX buffer ranges — 1.5 MB: the DPU workspaces, stage-2a-dependent in extent)", "GAP — the allocation"),
+        ("buffer.DDR", "VPUIP.StaticAllocationDDR (the DDR buffer ranges — our 2 allocs + the const + the io buffers)", "GAP — the allocation"),
+        // the null-name section 0
+        ("", "the ELF null section header", "PROVEN (wave-0 round-trip)"),
+    ];
+
+    // the ledger must cover EVERY section of the golden blob
+    for name in &names {
+        let covered = ledger
+            .iter()
+            .any(|(pat, _, _)| pat == name || (!pat.is_empty() && name.starts_with(pat)));
+        assert!(covered, "golden section '{name}' has no ledger row");
+    }
+    // and the load-bearing sections exist with the pinned sizes
+    let find = |n: &str| elf.find(n).expect(n);
+    assert_eq!(find("task.dma.0.0").data.len(), 1120);
+    assert_eq!(find("task.dma.0.1").data.len(), 224);
+    assert_eq!(find("task.dpu.invariant.0.0").data.len(), 352);
+    assert!(find("program.managedBarrier").data.len() == 96);
+    assert_eq!(elf.sections.len(), 33);
+    // the golden parses: gate (a)'s read side through the 1:1 reader
+    // (our own blob emission is the ELF-lowering gap, row by row above)
+}

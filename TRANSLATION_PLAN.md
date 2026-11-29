@@ -1830,3 +1830,53 @@ inventory + the buffer structure + the golden-blob section comparison
 lib tests green; fmt clean; `zeolite blob` sha256 795525b2…c96
 unchanged; all five goldens verified against manifest.json. See
 docs/vpux-wave8-bufz-report.md.
+
+## Stage 24-elfc — the arch40xx VPUIP DefaultHW tail + the io-DMA members (wave 9, branch stage24-elfc)
+
+**Translated** (1:1, corpus-scoped):
+- **AddCopyBetweenSWKernelsAndNetworkIO**
+  (dialect/VPUIP/transforms/passes/add_copy_between_swkernels_and_network_io.cpp):
+  the input-side DDR copy — getRootBlockArgument through pure views,
+  processSwKernelWithInputBlockArg (:174-214) with alloc-at-top +
+  Copy-before-kernel + the replaceUsesWithIf owner gate; the output
+  arm; isIoDmaSwKernel via SW_KERNELS_IO_DMA (sw_utils.hpp:296-298 —
+  AttentionDMA's inputs are not copied); the call/tile-pattern arms
+  loud (corpus-unreachable).
+- **ConvertTransferOpsToDMAs** (convert_copy_to_DMA.cpp:89-95): every
+  VPUIP.Copy → VPUIP.NNDMA (Timestamp = the reference's own 40XX
+  throw).
+- **AddFinalBarrier** (add_final_barrier.cpp:37-45 over
+  barrier_legalization_utils.cpp:341-427 + task.cpp:134-150): both
+  arms — the create arm (a fresh finishing_barrier when a queue-last
+  task updates nothing) and the reuse arm (the exactly-one
+  consumerless queue-last update barrier).
+
+**The fire analysis** (src/vpux/backend/npu40xx/tail.rs): the FULL
+91-member pinned DefaultHW list run in order with every member
+classified — Ran (15) / NoOpProven (27, executable root-op scans +
+member predicates, each cited) / NoOpAnalysis (8) / LoudGap (41, the
+divergence owners: allocation, declarations, the SW task form, the
+barrier-config remainder, the WLM family). The async family +
+ConvertAsyncOpsToTasks + AddFinalBarrier run INSIDE the tail at their
+pinned positions.
+
+**The chain result**: zattn-m4 crosses the whole tail into 1
+SW.Kernel task + 2 NNDMA tasks (the input io-copy + the net-result
+copy) + the final barrier — the golden's task-class shape modulo the
+stage-2a DPU delta. rope: 1 shave + 4 io DMAs (3 Parameters + net
+result); gqa: 6 shave kernels + the Gather io-DMAs.
+
+**The section-level divergence ledger** (gate (b)):
+the_golden_m4_section_ledger parses the golden blob through the 1:1
+reader and maps all 33 sections to their owning passes — the ELF
+container PROVEN (wave-0), task.dma PARTIAL (the task form exists,
+the descriptor serialization is the ELF-lowering gap), task.dpu
+UPSTREAM (stage 2a), the rest GAP with owners named. THE BYTE GATE
+fires only after stage 2a + the allocation/declarations/barrier-config/WLM
+gaps + the ELF lowering itself.
+
+**Gates**: tests/vpux_wave9_tail_check.rs (6 tests: the chain +
+inventory + the fire report + rope/gqa + the final barrier + the
+section ledger) + 746 lib tests green; fmt clean; `zeolite blob`
+sha256 795525b2…c96 unchanged; all five goldens verified against
+manifest.json. See docs/vpux-wave9-tail-report.md.
