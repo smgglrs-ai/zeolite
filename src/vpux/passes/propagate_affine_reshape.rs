@@ -1337,6 +1337,9 @@ impl RewritePattern for MoveThroughAdd {
         if rw.ctx.op(op).name.to_string() != "IE.Add" {
             return Ok(false);
         }
+        if rw.ctx.op(op).operands.len() != 2 {
+            return Ok(false);
+        }
         let (in1, in2) = (rw.ctx.op(op).operands[0], rw.ctx.op(op).operands[1]);
         if rw.ctx.value(in1).ty != rw.ctx.value(in2).ty {
             return Ok(false);
@@ -2106,6 +2109,9 @@ impl RewritePattern for MoveTransposeAffineReshapeThroughAdd {
     }
     fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
         if rw.ctx.op(op).name.to_string() != "IE.Add" {
+            return Ok(false);
+        }
+        if rw.ctx.op(op).operands.len() != 2 {
             return Ok(false);
         }
         let (input1, input2) = (rw.ctx.op(op).operands[0], rw.ctx.op(op).operands[1]);

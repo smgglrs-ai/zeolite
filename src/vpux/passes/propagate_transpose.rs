@@ -29,10 +29,6 @@ pub const PROPAGATE_TRANSPOSE_GAPS: &[&str] = &[
     // :221-270 MoveThroughEltwiseGeneric<IE::AvgPoolOp> + verifyAvgPool
     // (:950-970) — no IE.AvgPool exists in the corpus.
     "MoveThroughEltwiseGeneric<AvgPool> (propagate_transpose.cpp:221-270, 975)",
-    // propagate_transpose_affine_reshape_common.cpp:499-680 — needs an
-    // IE.AffineReshape input; no AffineReshape exists at this pinned
-    // position (the wave-4 gate asserts the precondition).
-    "MoveTransposeAffineReshapeThroughAdd (propagate_transpose_affine_reshape_common.cpp:499-680)",
     // :475-661 — needs an IE.Concat root; none exists in the corpus.
     "MoveConcatThroughTranspose (propagate_transpose.cpp:475-661)",
     // :667-713 — no IE.RMS exists in the corpus.
@@ -670,12 +666,12 @@ impl Pass for PropagateTransposePass {
                 debug_name: "MoveThroughEltwiseGeneric<AvgPool> (gate only)",
                 citation: "propagate_transpose.cpp:221-270, 975",
             }));
-            set.add(Box::new(RootedGate {
-                root: OpName::new("IE", "Add"),
-                gate: GateKind::AffineReshapeOfTranspose,
-                debug_name: "MoveTransposeAffineReshapeThroughAdd (gate only)",
-                citation: "propagate_transpose_affine_reshape_common.cpp:145-276, 499-680",
-            }));
+            // the common rewriter — fully translated in
+            // propagate_affine_reshape.rs (wave 6), registered by BOTH
+            // passes as the reference does (propagate_transpose.cpp:984)
+            set.add(Box::new(
+                crate::vpux::passes::propagate_affine_reshape::MoveTransposeAffineReshapeThroughAdd,
+            ));
             set.add(Box::new(MoveTransposeThroughMultiply));
             set.add(Box::new(MoveThroughOneInputEltwise));
             set.add(Box::new(RootedGate {

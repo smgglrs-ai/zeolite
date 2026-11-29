@@ -5,19 +5,30 @@
 //! canonicalizer, conversion/pipelines.cpp:26-33) over the imported
 //! corpus and characterizes the VPU-dialect inventory.
 //!
-//! Honest boundary fact this gate pins: there is NO IE.Reorder→VPU
-//! conversion pattern in the reference conversion tree — the reorder
-//! elimination lives in the untranslated IE tail (the optimize-reorders
-//! family + convert-reorder-to-permute-quantize,
-//! IE/transforms/pipelines.cpp:264). Entries still carrying IE.Reorder
-//! at LowerIE2VPU therefore FAIL ConvertLayers2VPU loudly (the full
-//! conversion's hard fail) — asserted here BY NAME as the dependency
-//! marker, not silenced.
+//! THE WAVE-6 GATE: 5/5 corpus entries CONVERT IE→VPU. The wave-4/5
+//! blocker (there is NO IE.Reorder→VPU pattern in the reference
+//! conversion tree) is resolved the way the REFERENCE resolves it — the
+//! IE-tail elimination chain translated in wave 6: propagate-affine-
+//! reshape (the AR sweep), the full optimize-reorders set, the
+//! AdjustLayout tail (CSE + canonicalizer), then
+//! convert-reorder-to-permute-quantize (corpus no-op, gate-proven: the
+//! remaining NCHW→NHWC reorders are trivial permutes — only unit dims
+//! move — and the non-trivial ones have wrong source orders or
+//! directions) and convert-to-mem-permute (every remaining
+//! Reorder/Transpose becomes an IE.MemPermute, which the DRR renames to
+//! VPU.MemPermute).
 //!
-//!   - zattn-m4: fully converts (MatMul + Reshapes) — pinned inventory
-//!   - zattn-rope: fully converts (RoPE) — pinned inventory
-//!   - zdec2 / zattn-gqa-rot / mnist-12: blocked on IE.Reorder (the
-//!     IE-tail gap), asserted by failure message
+//!   - zattn-m4 / zattn-rope: unchanged pins
+//!   - zattn-gqa-rot: AR 6→5 (the AdjustLayout-tail CSE, :236 — new
+//!     member) merges two identical s4d reshape chains
+//!   - zdec2 / mnist-12: UNBLOCKED — full pinned inventories with
+//!     per-stage derivations in the comments
+//!
+//! The untranslated members between convert-to-mem-permute and the
+//! conversion (the MemPermutePositioning/Processing tail, the 2nd
+//! propagate-affine-reshape, the activation-channels expansion) are the
+//! recorded wave-6 residual — the inventories are the
+//! translated-prefix inventories (see docs/vpux-wave6-ie-report.md).
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -64,37 +75,6 @@ fn inventory(ctx: &IrContext) -> BTreeMap<String, u32> {
     counts
 }
 
-/// The wave-4 translated IE subset (tests/vpux_wave4_ie_check.rs) — the
-/// corpus state entering LowerIE2VPU under the translated-prefix
-/// contract (the untranslated IE tail is the recorded wave-4 gap).
-fn run_ie_translated_subset(ctx: &mut IrContext) {
-    let mut stages: Vec<Box<dyn Pass>> = vec![
-        Box::new(ConvertVariadicSplitToStridedSlicePass),
-        Box::new(CanonicalizerPass),
-        Box::new(ConvertGQAToAttentionDMAPass),
-        Box::new(ConvertNceOpsTo4DPass),
-        Box::new(ReshapeMatMulInputsPass {
-            enable_grouped_matmul: false,
-        }),
-        Box::new(SwishFusionPass),
-        Box::new(ConvertPrecisionToFPPass::default()),
-        Box::new(zeolite::vpux::passes::ie::CsePass),
-        Box::new(ConvertMatMulToConvPass),
-        Box::new(ConvertShapeTo4DPass::default()),
-        Box::new(ConvertShapeTo4DPass {
-            force_convert_gather_to_4d: false,
-            enable_shape_verification: true,
-        }),
-        Box::new(CanonicalizerPass),
-        Box::new(TransposeToPermuteCastPass),
-        Box::new(AdjustLayoutsPass),
-        Box::new(CanonicalizerPass),
-    ];
-    for mut s in stages.drain(..) {
-        s.run(ctx, &PassContext::default()).unwrap();
-    }
-}
-
 /// The LowerIE2VPU translated subset in pinned order
 /// (conversion/pipelines.cpp:26-33): ConvertDynamicQuantToVPUNCE and
 /// ConvertIEToVPUNCE are loud gaps; ConvertLayers2VPU + the tail
@@ -124,6 +104,80 @@ fn lower_ie2vpu_pipeline_is_pinned() {
     );
 }
 
+/// The wave-4 translated IE subset (tests/vpux_wave4_ie_check.rs) + the
+/// wave-6 tail (propagate-affine-reshape at the AdjustLayout entry
+/// [pipelines.cpp:222], the optimize-reorders AdjustLayout tail
+/// [CSE + canonicalizer, :234-239], convert-reorder-to-permute-quantize
+/// + convert-to-mem-permute [pipelines.cpp:264/:310 via
+/// buildOptimizeMemPermuteAndActivationChannelsExpandPipeline]) — the
+/// translated-prefix contract entering LowerIE2VPU.
+///
+/// The untranslated members BETWEEN convert-to-mem-permute and the
+/// conversion (the MemPermutePositioning tail: PropagateMemPermute-
+/// ThroughSoftMax/BeforeOp/ThroughEltwise, LegalizeNDMemPermute,
+/// OptimizeReduceOpsWithMemPermute; MemPermuteProcessing; the 2nd
+/// propagate-affine-reshape of OptimizeViewLikeOps; the activation-
+/// channels expansion) are the recorded wave-6 residual: the inventories
+/// pinned below are the TRANSLATED-PREFIX inventories (the same
+/// contract the gqa entry already used), with the MemPermute-tail
+/// divergence recorded in docs/vpux-wave6-ie-report.md.
+fn run_ie_translated_subset(ctx: &mut IrContext) {
+    let mut stages: Vec<Box<dyn Pass>> = vec![
+        Box::new(ConvertVariadicSplitToStridedSlicePass),
+        Box::new(CanonicalizerPass),
+        Box::new(ConvertGQAToAttentionDMAPass),
+        Box::new(ConvertNceOpsTo4DPass),
+        Box::new(ReshapeMatMulInputsPass {
+            enable_grouped_matmul: false,
+        }),
+        Box::new(SwishFusionPass),
+        // InitialTransformations:187 — the rewriter executor carrying
+        // MatMulInputsTo2d
+        Box::new(
+            zeolite::vpux::passes::batch_op_processing::BatchOpProcessingPipelineExecutorPass {
+                enable_grouped_matmul: false,
+            },
+        ),
+        Box::new(ConvertPrecisionToFPPass::default()),
+        Box::new(zeolite::vpux::passes::ie::CsePass),
+        Box::new(ConvertMatMulToConvPass),
+        Box::new(ConvertShapeTo4DPass::default()),
+        // NPU40XX pipelines.cpp:246 — the pre-LowPrecision canonicalizer
+        // (the AR sweep position), pinned BEFORE the late s4d (:249)
+        Box::new(CanonicalizerPass),
+        Box::new(ConvertShapeTo4DPass {
+            force_convert_gather_to_4d: false,
+            enable_shape_verification: true,
+        }),
+        // AdjustLayout entry (:222) — propagate-affine-reshape (the
+        // SwapMVNWithTranspose head member is a corpus no-op: no MVN)
+        Box::new(zeolite::vpux::passes::propagate_affine_reshape::PropagateAffineReshapePass),
+        // :223 propagate-transpose is a proven corpus no-op at pattern
+        // granularity (the wave-4 gate)
+        Box::new(CanonicalizerPass),
+        Box::new(TransposeToPermuteCastPass),
+        Box::new(AdjustLayoutsPass),
+        Box::new(CanonicalizerPass),
+        Box::new(zeolite::vpux::passes::optimize_reorders::OptimizeReordersPass),
+        // the AdjustLayout tail (:234-239): CSE + the canonicalizer
+        // (FuseReshapeMvn needs an MVN — no-op; UniquifyBranches and
+        // PropagateReorderToNCE are the recorded untranslated members —
+        // PropagateReorderToNCE needs an ActShave producer feeding a
+        // last-in-graph reorder, none on the corpus)
+        Box::new(zeolite::vpux::passes::ie::CsePass),
+        Box::new(CanonicalizerPass),
+        // the O-stage translated head (pipelines.cpp:264/:310):
+        // convert-reorder-to-permute-quantize, then convert-to-mem-permute
+        Box::new(
+            zeolite::vpux::passes::convert_reorder_to_permute_quantize::ConvertReorderToPermuteQuantizePass,
+        ),
+        Box::new(zeolite::vpux::passes::convert_to_mem_permute::ConvertToMemPermutePass),
+    ];
+    for mut s in stages.drain(..) {
+        s.run(ctx, &PassContext::default()).unwrap();
+    }
+}
+
 /// The entries whose IE-tail subset output carries no IE.Reorder cross
 /// the boundary: full pinned inventories (hand-derived from the wave-4
 /// gate's post-AdjustLayout inventories — every IE op maps 1:1 onto its
@@ -148,23 +202,71 @@ fn convertible_entries_pin_the_vpu_inventory() {
         // wave-4 gate: the single all-4D RoPE (cos/sin are function
         // block args — no consts to fold or convert).
         ("zattn-rope", &[("VPU.RoPE", 1)]),
-        // UNBLOCKED by the wave-4-tail optimize-reorders installment
-        // (FuseReorders/ReorderWithLayer/ReorderWithHWEltwise eliminated
-        // this entry's reorders): the GQA subgraph converts — the
-        // AttentionDMA rewrite + the DRR renames, with the canonicalizer
-        // AR forms on the reshape chains (6). Full per-class arithmetic
-        // for the AR composition is the recorded reference-dump-oracle
-        // follow-up (wave-4 report §session-4); the totals are pinned
-        // from the translated pipeline's own output.
+        // wave-6 re-derivation: the wave-4 pin (AR 6) held at the END of
+        // optimize-reorders; the AdjustLayout-tail CSE (buildAdjustLayout
+        // Pipeline :236, a newly-translated member) merges two
+        // structurally-identical s4d reshape chains (the RoPE cos/sin
+        // paths) — AR 6→5. Everything else unchanged.
         (
             "zattn-gqa-rot",
             &[
                 ("VPU.Add", 1),
-                ("VPU.AffineReshape", 6),
+                ("VPU.AffineReshape", 5),
                 ("VPU.AttentionDMA", 1),
                 ("VPU.Gather", 2),
                 ("VPU.RoPE", 2),
                 ("const.Declare", 2),
+            ],
+        ),
+        // UNBLOCKED (wave 6): the full elimination chain lands. The
+        // stage deltas (gate-derived, the wave-6 dump oracle):
+        //   canon(:261) AR 45 / PAR 45→37 (MoveThroughSoftmax moves the
+        //   two qk out_reshape ARs through the SoftMaxes and re-fuses
+        //   them into the lhs chains — the ".fused_with_other.fused_
+        //   with_other" locs; the reshape_out_0 forms and the Reshape_
+        //   15/56 + RoPE Multiply-target ARs fold in the same greedy
+        //   set) / t2pc +6 PC +6 RO −6 T / adjlay RO 6→18 / optimize-
+        //   reorders RO 18→15 (ReorderWithLayer ×3) / tail CSE AR 37→33
+        //   (the two-layer symmetry, 2 merges per layer) /
+        //   convert-to-mem-permute: all 15 RO → VPU.MemPermute.
+        //   convert-reorder-to-permute-quantize is a proven no-op (all
+        //   NCHW→NHWC corpus reorders are [1,1,8,128] trivial permutes —
+        //   only the unit N/C dims move).
+        (
+            "zdec2",
+            &[
+                ("VPU.Add", 4),
+                ("VPU.AffineReshape", 33),
+                ("VPU.Gather", 1),
+                ("VPU.MatMul", 17),
+                ("VPU.MemPermute", 15),
+                ("VPU.Multiply", 2),
+                ("VPU.PermuteCast", 6),
+                ("VPU.RoPE", 4),
+                ("VPU.SoftMax", 2),
+                ("VPU.Split", 2),
+                ("VPU.Swish", 2),
+                ("const.Declare", 15),
+            ],
+        ),
+        // UNBLOCKED (wave 6): the HwEltwise fc-bias rewrite's
+        // LayoutCasts (3) now cross the boundary (the IE.LayoutCast →
+        // VPU.LayoutCast DRR rename, convert_layers_to_VPU.td:2074-2085);
+        // the two reorders that survive the canonicalizer's const folds
+        // (canon-tail RO 5→2) become MemPermutes; the Convolution28
+        // input reorder and the Pooling160 output reorder.
+        (
+            "mnist-12",
+            &[
+                ("VPU.Add", 3),
+                ("VPU.AffineReshape", 2),
+                ("VPU.Convolution", 2),
+                ("VPU.LayoutCast", 3),
+                ("VPU.MatMul", 1),
+                ("VPU.MaxPool8", 2),
+                ("VPU.MemPermute", 2),
+                ("VPU.ReLU", 2),
+                ("const.Declare", 6),
             ],
         ),
     ];
@@ -190,25 +292,25 @@ fn convertible_entries_pin_the_vpu_inventory() {
     }
 }
 
-/// The IE.Reorder blocker, asserted BY NAME: the reference has no
-/// IE.Reorder→VPU pattern (the reorder elimination is the untranslated
-/// IE tail — the optimize-reorders family +
-/// convert-reorder-to-permute-quantize, IE/transforms/pipelines.cpp:264,
-/// the wave-4 gap-ledger item 6), and ConvertLayers2VPU's full
-/// conversion fails on the first one it meets. The zdec2/gqa-rot/mnist
-/// blobs cannot be reproduced until that tail lands — this is the
-/// recorded cross-wave dependency, not a translation defect on this
-/// side.
+/// The eliminator is EXERCISED, not assumed: without convert-to-mem-
+/// permute the wave-4/5 blocker reproduces BY NAME (ConvertLayers2VPU
+/// fails on the first IE.Reorder — the reference has no IE.Reorder→VPU
+/// pattern), and with it every Reorder/Transpose is gone. This pins the
+/// causal chain the 5/5 gate rests on.
 #[test]
-fn reorder_blocked_entries_fail_by_name() {
-    // (zattn-gqa-rot converted once the wave-4-tail reorder elimination
-    // landed — it moved to the convertible set above.)
+fn convert_to_mem_permute_is_the_reorder_eliminator() {
     for name in ["zdec2", "mnist-12"] {
         let Some(mut ctx) = import_to_substrate(name) else {
             eprintln!("{name}: corpus absent, skipping");
             continue;
         };
-        run_ie_translated_subset(&mut ctx);
+        // the full translated subset EXCEPT the two O-stage members
+        run_ie_translated_subset_until(&mut ctx, "IE.convert-reorder-to-permute-quantize");
+        let reorders = count_ie(&ctx, "IE.Reorder");
+        assert!(
+            reorders > 0,
+            "{name}: the pre-elimination reorders must exist"
+        );
         let err = zeolite::vpux::conversion::convert_layers_to_vpu::ConvertLayers2VPUPass
             .run(&mut ctx, &PassContext::default())
             .unwrap_err();
@@ -218,5 +320,71 @@ fn reorder_blocked_entries_fail_by_name() {
             "{name}: the blocker must be named: {}",
             err.message
         );
+        // rerun with the eliminator: no Reorder/Transpose survives
+        let Some(mut ctx2) = import_to_substrate(name) else {
+            continue;
+        };
+        run_ie_translated_subset(&mut ctx2);
+        assert_eq!(
+            count_ie(&ctx2, "IE.Reorder"),
+            0,
+            "{name}: post-CTMP reorders"
+        );
+        assert_eq!(
+            count_ie(&ctx2, "IE.Transpose"),
+            0,
+            "{name}: post-CTMP transposes"
+        );
     }
+}
+
+fn count_ie(ctx: &IrContext, name: &str) -> u32 {
+    ctx.walk_block(ctx.module_block())
+        .into_iter()
+        .filter(|&op| ctx.op(op).name.to_string() == name)
+        .count() as u32
+}
+
+/// run_ie_translated_subset up to (exclusive) the named stage.
+fn run_ie_translated_subset_until(ctx: &mut IrContext, stop_before: &str) {
+    let mut ran = false;
+    let mut stages = ie_translated_stage_list();
+    for mut s in stages.drain(..) {
+        if s.0 == stop_before {
+            ran = true;
+            break;
+        }
+        s.1.run(ctx, &PassContext::default()).unwrap();
+    }
+    assert!(ran, "stage {stop_before} not found");
+}
+
+/// The stage list as (name, pass) pairs — the shared substrate of the
+/// full run and the prefix runs.
+fn ie_translated_stage_list() -> Vec<(&'static str, Box<dyn Pass>)> {
+    vec![
+        ("vs", Box::new(ConvertVariadicSplitToStridedSlicePass) as Box<dyn Pass>),
+        ("canon", Box::new(CanonicalizerPass)),
+        ("gqa", Box::new(ConvertGQAToAttentionDMAPass)),
+        ("nce4d", Box::new(ConvertNceOpsTo4DPass)),
+        ("rmi", Box::new(ReshapeMatMulInputsPass { enable_grouped_matmul: false })),
+        ("swish", Box::new(SwishFusionPass)),
+        ("batchop", Box::new(zeolite::vpux::passes::batch_op_processing::BatchOpProcessingPipelineExecutorPass { enable_grouped_matmul: false })),
+        ("fp", Box::new(ConvertPrecisionToFPPass::default())),
+        ("cse", Box::new(zeolite::vpux::passes::ie::CsePass)),
+        ("mc", Box::new(ConvertMatMulToConvPass)),
+        ("s4d", Box::new(ConvertShapeTo4DPass::default())),
+        ("canon261", Box::new(CanonicalizerPass)),
+        ("s4dV", Box::new(ConvertShapeTo4DPass { force_convert_gather_to_4d: false, enable_shape_verification: true })),
+        ("PAR", Box::new(zeolite::vpux::passes::propagate_affine_reshape::PropagateAffineReshapePass)),
+        ("canon219", Box::new(CanonicalizerPass)),
+        ("t2pc", Box::new(TransposeToPermuteCastPass)),
+        ("adjlay", Box::new(AdjustLayoutsPass)),
+        ("canon224", Box::new(CanonicalizerPass)),
+        ("optreo", Box::new(zeolite::vpux::passes::optimize_reorders::OptimizeReordersPass)),
+        ("cse-tail", Box::new(zeolite::vpux::passes::ie::CsePass)),
+        ("canon-tail", Box::new(CanonicalizerPass)),
+        ("IE.convert-reorder-to-permute-quantize", Box::new(zeolite::vpux::passes::convert_reorder_to_permute_quantize::ConvertReorderToPermuteQuantizePass)),
+        ("IE.convert-to-mem-permute", Box::new(zeolite::vpux::passes::convert_to_mem_permute::ConvertToMemPermutePass)),
+    ]
 }

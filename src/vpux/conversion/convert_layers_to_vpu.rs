@@ -201,6 +201,35 @@ drr_rename!(
     crate::vpux::dialect::ie::PERMUTE_CAST,
     vpu::PERMUTE_CAST
 );
+// :1800-1812 — IE.MemPermute -> VPU.MemPermute (dst_order/mem_perm ride
+// the rename)
+const IE_MEM_PERMUTE: fn() -> OpName = || OpName::new("IE", "MemPermute");
+drr_rename!(
+    RewriteMemPermute,
+    "RewriteMemPermute",
+    "conversion/rewriters/convert_layers_to_VPU.td:1800-1812",
+    IE_MEM_PERMUTE,
+    vpu::MEM_PERMUTE
+);
+// :2043-2052 — IE.PermuteQuantize -> VPU.PermuteQuantize
+const IE_PERMUTE_QUANTIZE: fn() -> OpName = || OpName::new("IE", "PermuteQuantize");
+drr_rename!(
+    RewritePermuteQuantize,
+    "RewritePermuteQuantize",
+    "conversion/rewriters/convert_layers_to_VPU.td:2043-2052",
+    IE_PERMUTE_QUANTIZE,
+    vpu::PERMUTE_QUANTIZE
+);
+// :2074-2085 — IE.LayoutCast -> VPU.LayoutCast (the ReorderWithHWEltwise
+// output form)
+const IE_LAYOUT_CAST: fn() -> OpName = || OpName::new("IE", "LayoutCast");
+drr_rename!(
+    RewriteLayoutCast,
+    "RewriteLayoutCast",
+    "conversion/rewriters/convert_layers_to_VPU.td:2074-2085",
+    IE_LAYOUT_CAST,
+    vpu::LAYOUT_CAST
+);
 // :2278-2293 — IE.RoPE -> VPU.RoPE
 drr_rename!(
     RewriteRoPE,
@@ -513,6 +542,9 @@ impl Pass for ConvertLayers2VPUPass {
                 Box::new(RewritePermuteCast),
                 Box::new(RewriteRoPE),
                 Box::new(RewriteAffineReshape),
+                Box::new(RewriteMemPermute),
+                Box::new(RewritePermuteQuantize),
+                Box::new(RewriteLayoutCast),
             ];
             let mut driver = ConversionDriver::new(
                 module,
