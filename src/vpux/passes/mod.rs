@@ -32,6 +32,9 @@
 
 use crate::vpux::ir::{IrContext, OpName};
 
+pub mod drivers;
+pub mod ie;
+
 /// The per-pass error type (vpux/utils/core/error.hpp VPUX_THROW).
 #[derive(Debug)]
 pub struct PassError {

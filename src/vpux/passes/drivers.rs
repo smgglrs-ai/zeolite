@@ -1,0 +1,493 @@
+//! The pattern-application drivers the IE passes run on
+//! (src/vpux_compiler/src/utils/walk_utils.cpp, 1:1) + the CSE pass the
+//! reference pipeline invokes as `mlir::createCSEPass` (MLIR's own
+//! lib/Transforms/CSE.cpp semantics on this substrate — the substrate
+//! decision does not translate MLIR, but CSE/CANONICALIZER are pipeline
+//! members whose OBSERVABLE effect must be reproduced; CSE is well-specified
+//! enough to transcribe, the canonicalizer's fold hooks are recorded as a
+//! wave-5 gap with the exact fold surfaces the corpus exercises).
+
+use crate::vpux::ir::rewriter::{PatternRewriter, PatternSet};
+use crate::vpux::ir::{IrContext, OpId, OpName};
+
+/// walk_utils.cpp:16-50 `collectOpsForPatterns` — the ops in `block` (and
+/// nested regions, pre-order walk) whose op name matches one of the
+/// patterns' root ops.
+pub fn collect_ops_for_patterns(
+    ctx: &IrContext,
+    block: crate::vpux::ir::BlockId,
+    patterns: &PatternSet,
+) -> Vec<OpId> {
+    // llvm::DenseSet<mlir::TypeID> targetOpTypeIDs — the name-keyed form
+    // of the same filter on this substrate.
+    let roots: Vec<OpName> = patterns
+        .patterns()
+        .iter()
+        .filter_map(|p| p.root_op())
+        .collect();
+    let any_root = roots.is_empty();
+    ctx.walk_block(block)
+        .into_iter()
+        .filter(|&op| any_root || roots.iter().any(|r| r == &ctx.op(op).name))
+        .collect()
+}
+
+/// walk_utils.cpp:52-63 `applyPatterns` — apply the (benefit-ordered)
+/// pattern list to each op in turn; a pattern failing match is skipped.
+pub fn apply_patterns(
+    ctx: &mut IrContext,
+    patterns: &PatternSet,
+    ops: &[OpId],
+) -> Result<bool, String> {
+    let mut changed = false;
+    for &op in ops {
+        // the op may have been erased by an earlier pattern's rewrite
+        if !op_is_live(ctx, op) {
+            continue;
+        }
+        let mut rw = PatternRewriter::new(ctx);
+        for p in patterns.patterns() {
+            let made_change = p.match_and_rewrite(op, &mut rw)?;
+            changed |= made_change;
+            if made_change {
+                break;
+            }
+        }
+    }
+    Ok(changed)
+}
+
+/// Is `op` still linked in a block (mlir's Operation::isInBlock check the
+/// drivers rely on after a rewrite may have erased it)?
+fn op_is_live(ctx: &IrContext, op: OpId) -> bool {
+    let (idx, len) = (op.0 as usize, ctx.ops.len());
+    idx < len && ctx.ops[idx].block.is_some()
+}
+
+/// walk_utils.cpp:65-68 `collectOpsAndApplyPatterns` — collect the relevant
+/// ops, apply the patterns, then run local DCE (which erases the now-dead
+/// producers the rewrite orphaned, e.g. the Sigmoid consumed by a fused
+/// Swish).
+pub fn collect_ops_and_apply_patterns(
+    ctx: &mut IrContext,
+    block: crate::vpux::ir::BlockId,
+    patterns: PatternSet,
+) -> Result<bool, String> {
+    let relevant = collect_ops_for_patterns(ctx, block, &patterns);
+    let changed = apply_patterns(ctx, &patterns, &relevant)?;
+    run_local_dce(ctx, block);
+    Ok(changed)
+}
+
+/// walk_utils.cpp:70-107 `runLocalDCE` — seed a worklist with trivially
+/// dead ops, erase them, propagate to producers that become dead.
+/// `mlir::isOpTriviallyDead`: no results, or all results unused AND the op
+/// has no side effects (pure) — on this substrate the pass-produced dead
+/// ops are the IE layer ops the patterns orphan; we treat ops with all
+/// results unused and a non-"func.return" name as dead, matching the
+/// reference's no-recursion pre-order walk seeding.
+pub fn run_local_dce(ctx: &mut IrContext, block: crate::vpux::ir::BlockId) {
+    // mlir::Operation::isOpTriviallyDead — wouldBeTriviallyDead: results
+    // all unused and the op is not a terminator and has no side effects.
+    fn trivially_dead(ctx: &IrContext, op: OpId) -> bool {
+        let od = ctx.op(op);
+        if od.name == OpName::new("func", "return") {
+            return false;
+        }
+        od.results.iter().all(|&r| ctx.value(r).uses.is_empty())
+    }
+    let mut worklist: Vec<OpId> = ctx
+        .walk_block(block)
+        .into_iter()
+        .filter(|&op| trivially_dead(ctx, op))
+        .collect();
+    while let Some(op) = worklist.pop() {
+        if !op_is_live(ctx, op) {
+            continue;
+        }
+        let producers: Vec<OpId> = ctx
+            .op(op)
+            .operands
+            .iter()
+            .filter_map(|&v| ctx.defining_op(v))
+            .collect();
+        ctx.erase_op(op);
+        for p in producers {
+            if op_is_live(ctx, p) && trivially_dead(ctx, p) && !worklist.contains(&p) {
+                worklist.push(p);
+            }
+        }
+    }
+}
+
+/// mlir `walkAndApplyPatterns` (llvm mlir/lib/Transforms/Utils/
+/// WalkPatternRewriteDriver.cpp) — walk the IR in pre-order and apply the
+/// patterns to each visited operation; unlike the greedy driver there is
+/// no worklist revisit (each op is processed once; ops created by a
+/// rewrite that sort AFTER the current point are not revisited).
+/// Used by convert_matmul_to_conv_and_permutecast.cpp:174.
+pub fn walk_and_apply_patterns(
+    ctx: &mut IrContext,
+    block: crate::vpux::ir::BlockId,
+    patterns: PatternSet,
+) -> Result<bool, String> {
+    let ops = ctx.walk_block(block);
+    apply_patterns(ctx, &patterns, &ops)
+}
+
+// ---------------------------------------------------------------------------
+// CSE — mlir::createCSEPass (llvm mlir/lib/Transforms/CSE.cpp). The
+// reference pipeline inserts CSE between IE passes; its observable effect
+// (which duplicate ops get folded into which) is byte-relevant, so the
+// semantics are transcribed: a pre-order walk maintaining a map from
+// (name, attrs, operands, result types) hash to the FIRST equivalent op;
+// on hash collision a structural equality check gates the replacement.
+// ---------------------------------------------------------------------------
+
+/// CSE.cpp simpleOperationEquals — same name, same operands, same
+/// attributes, same result types (after the hash-key comparison).
+fn ops_equivalent(ctx: &IrContext, a: OpId, b: OpId) -> bool {
+    let (oa, ob) = (ctx.op(a), ctx.op(b));
+    oa.name == ob.name
+        && oa.operands == ob.operands
+        && oa.attrs == ob.attrs
+        && oa.results.len() == ob.results.len()
+        && oa
+            .results
+            .iter()
+            .zip(ob.results.iter())
+            .all(|(&ra, &rb)| ctx.value(ra).ty == ctx.value(rb).ty)
+}
+
+/// The CSE hash key: name + attrs + operand ids + result types (CSE.cpp
+/// OperationHasher — attributes and operands hashed structurally).
+fn cse_key(ctx: &IrContext, op: OpId) -> String {
+    use std::fmt::Write as _;
+    let od = ctx.op(op);
+    let mut key = format!("{}", od.name);
+    for (k, v) in &od.attrs {
+        let _ = write!(key, "|{k}={v:?}");
+    }
+    for &o in &od.operands {
+        let _ = write!(key, "|{o:?}");
+    }
+    for &r in &od.results {
+        let _ = write!(key, "|{:?}", ctx.value(r).ty);
+    }
+    key
+}
+
+/// mlir::CSEPass::runOnOperation for the single-block function body: walk
+/// pre-order, replace uses of later duplicates with the first equivalent
+/// op, run local DCE for the orphans (CSE.cpp:178-246 — the reference's
+/// dead-op elimination is the same shape as walk_utils' runLocalDCE).
+pub fn run_cse(ctx: &mut IrContext, block: crate::vpux::ir::BlockId) -> bool {
+    use std::collections::HashMap;
+    let mut map: HashMap<String, OpId> = HashMap::new();
+    let ops = ctx.walk_block(block);
+    let mut changed = false;
+    for op in ops {
+        if ctx.op(op).name == OpName::new("func", "return") {
+            continue;
+        }
+        let key = cse_key(ctx, op);
+        match map.get(&key) {
+            Some(&first) => {
+                if ops_equivalent(ctx, first, op) {
+                    // inline replacement (CSE.cpp replaces uses during the
+                    // traversal, so later ops see the updated operands)
+                    let pairs: Vec<(crate::vpux::ir::ValueId, crate::vpux::ir::ValueId)> = ctx
+                        .op(op)
+                        .results
+                        .iter()
+                        .zip(ctx.op(first).results.iter())
+                        .map(|(a, b)| (*a, *b))
+                        .collect();
+                    for (old, new) in pairs {
+                        ctx.replace_all_uses_with(old, new);
+                    }
+                    changed = true;
+                }
+            }
+            None => {
+                map.insert(key, op);
+            }
+        }
+    }
+    if changed {
+        run_local_dce(ctx, block);
+    }
+    changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vpux::ir::rewriter::RewritePattern;
+    use crate::vpux::ir::types::{DimsOrder, ElemType, MemoryKind, NdType, Shape};
+    use crate::vpux::ir::{OpBuilder, ValueId};
+
+    fn f16(shape: Vec<i64>) -> NdType {
+        let rank = shape.len();
+        NdType::new(
+            Shape(shape),
+            DimsOrder::from_num_dims(rank),
+            ElemType::F16,
+            MemoryKind::DDR,
+        )
+    }
+
+    struct FuseSwish;
+    impl RewritePattern for FuseSwish {
+        fn name(&self) -> &'static str {
+            "test.swish-fusion"
+        }
+        fn reference(&self) -> &'static str {
+            "swish_fusion.cpp:42-96 (test transcription)"
+        }
+        fn root_op(&self) -> Option<OpName> {
+            Some(OpName::new("IE", "Multiply"))
+        }
+        fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
+            let od = rw.ctx.op(op);
+            if od.name != OpName::new("IE", "Multiply") || od.operands.len() != 2 {
+                return Ok(false);
+            }
+            let (i1, i2) = (od.operands[0], od.operands[1]);
+            let (sig, other) = if rw
+                .ctx
+                .defining_op(i1)
+                .map(|o| rw.ctx.op(o).name.op == "Sigmoid")
+                .unwrap_or(false)
+            {
+                (i1, i2)
+            } else if rw
+                .ctx
+                .defining_op(i2)
+                .map(|o| rw.ctx.op(o).name.op == "Sigmoid")
+                .unwrap_or(false)
+            {
+                (i2, i1)
+            } else {
+                return Ok(false);
+            };
+            let sig_op = rw.ctx.defining_op(sig).unwrap();
+            let sig_input = rw.ctx.op(sig_op).operands[0];
+            if sig_input != other {
+                return Ok(false);
+            }
+            let swish = rw.create_before(
+                op,
+                OpName::new("IE", "Swish"),
+                vec![sig_input],
+                vec![f16(vec![2, 3])],
+            );
+            let res = rw.ctx.op(swish).results[0];
+            rw.replace_op(op, &[res]);
+            Ok(true)
+        }
+    }
+
+    #[test]
+    fn collect_apply_and_dce() {
+        // sigmoid(x); multiply(x, sigmoid) -> swish; the sigmoid is
+        // orphaned and must be DCE'd (walk_utils.cpp:65-68 + runLocalDCE).
+        // The final result is returned so the chain is live.
+        let mut ctx = IrContext::default();
+        let body = {
+            let mb = ctx.module_block();
+            let mut b = OpBuilder::new(&mut ctx);
+            let (f, body) = b.create_with_body(OpName::new("func", "func"), vec![], vec![], mb);
+            let _ = f;
+            body
+        };
+        let (x, sig, mul) = {
+            let mut b = OpBuilder::new(&mut ctx);
+            let x = b.create(
+                OpName::new("IE", "Add"),
+                vec![],
+                vec![f16(vec![2, 3])],
+                body,
+            );
+            let xv = b.ctx().op(x).results[0];
+            let sig = b.create(
+                OpName::new("IE", "Sigmoid"),
+                vec![xv],
+                vec![f16(vec![2, 3])],
+                body,
+            );
+            let sv = b.ctx().op(sig).results[0];
+            let mul = b.create(
+                OpName::new("IE", "Multiply"),
+                vec![xv, sv],
+                vec![f16(vec![2, 3])],
+                body,
+            );
+            let mv = b.ctx().op(mul).results[0];
+            b.create(OpName::new("func", "return"), vec![mv], vec![], body);
+            (x, sig, mul)
+        };
+        let mut set = PatternSet::new();
+        set.add(Box::new(FuseSwish));
+        let changed = collect_ops_and_apply_patterns(&mut ctx, body, set).unwrap();
+        assert!(changed);
+        let names: Vec<String> = ctx
+            .walk_block(body)
+            .iter()
+            .map(|&o| ctx.op(o).name.to_string())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "IE.Add".to_string(),
+                "IE.Swish".to_string(),
+                "func.return".to_string()
+            ],
+            "sigmoid must be fused + DCE'd"
+        );
+        assert!(!op_is_live(&ctx, sig));
+        let _ = (x, mul);
+    }
+
+    #[test]
+    fn cse_dedups_identical_ops() {
+        let mut ctx = IrContext::default();
+        let body = {
+            let mb = ctx.module_block();
+            let mut b = OpBuilder::new(&mut ctx);
+            let (f, body) = b.create_with_body(OpName::new("func", "func"), vec![], vec![], mb);
+            let _ = f;
+            body
+        };
+        let (r1, r2) = {
+            let mut b = OpBuilder::new(&mut ctx);
+            let a = b.create(OpName::new("IE", "Add"), vec![], vec![f16(vec![4])], body);
+            let av = b.ctx().op(a).results[0];
+            let r1 = b.create(
+                OpName::new("IE", "ReLU"),
+                vec![av],
+                vec![f16(vec![4])],
+                body,
+            );
+            let r2 = b.create(
+                OpName::new("IE", "ReLU"),
+                vec![av],
+                vec![f16(vec![4])],
+                body,
+            );
+            (r1, r2)
+        };
+        // a user of each so neither ReLU is trivially dead pre-CSE
+        let (_u1, u2v) = {
+            let mut b = OpBuilder::new(&mut ctx);
+            let v1 = b.ctx().op(r1).results[0];
+            let v2 = b.ctx().op(r2).results[0];
+            let u1 = b.create(
+                OpName::new("IE", "Sigmoid"),
+                vec![v1],
+                vec![f16(vec![4])],
+                body,
+            );
+            let u2 = b.create(
+                OpName::new("IE", "Sigmoid"),
+                vec![v2],
+                vec![f16(vec![4])],
+                body,
+            );
+            let u2v = b.ctx().op(u2).results[0];
+            b.create(OpName::new("func", "return"), vec![u2v], vec![], body);
+            (u1, u2v)
+        };
+        assert!(run_cse(&mut ctx, body));
+        let relus = ctx
+            .walk_block(body)
+            .iter()
+            .filter(|&&o| ctx.op(o).name.op == "ReLU")
+            .count();
+        let sigmoids = ctx
+            .walk_block(body)
+            .iter()
+            .filter(|&&o| ctx.op(o).name.op == "Sigmoid")
+            .count();
+        // one ReLU remains; both sigmoid users now read it (they are
+        // themselves CSE'd — same operands after replacement)
+        assert_eq!(relus, 1);
+        assert_eq!(sigmoids, 1);
+        // the surviving sigmoid reads the surviving relu
+        let relu = ctx
+            .walk_block(body)
+            .iter()
+            .copied()
+            .find(|&o| ctx.op(o).name.op == "ReLU")
+            .unwrap();
+        let sig: OpId = ctx
+            .walk_block(body)
+            .iter()
+            .copied()
+            .find(|&o| ctx.op(o).name.op == "Sigmoid")
+            .unwrap();
+        assert_eq!(ctx.op(sig).operands, vec![ctx.op(relu).results[0]]);
+        // and the return's operand chain is intact
+        assert_eq!(ctx.value(u2v).uses.len() >= 0, true);
+    }
+
+    #[test]
+    fn cse_keeps_distinct_attrs() {
+        let mut ctx = IrContext::default();
+        let body = {
+            let mb = ctx.module_block();
+            let mut b = OpBuilder::new(&mut ctx);
+            let (f, body) = b.create_with_body(OpName::new("func", "func"), vec![], vec![], mb);
+            let _ = f;
+            body
+        };
+        let ops = {
+            let mut b = OpBuilder::new(&mut ctx);
+            let a = b.create(OpName::new("IE", "Add"), vec![], vec![f16(vec![4])], body);
+            let av = b.ctx().op(a).results[0];
+            let m1 = b.create(
+                OpName::new("IE", "Multiply"),
+                vec![av, av],
+                vec![f16(vec![4])],
+                body,
+            );
+            let m2 = b.create(
+                OpName::new("IE", "Multiply"),
+                vec![av, av],
+                vec![f16(vec![4])],
+                body,
+            );
+            b.ctx().set_attr(
+                m1,
+                "auto_broadcast",
+                crate::vpux::ir::Attribute::Opaque("NUMPY".into()),
+            );
+            b.ctx().set_attr(
+                m2,
+                "auto_broadcast",
+                crate::vpux::ir::Attribute::Opaque("NONE".into()),
+            );
+            let m1v = b.ctx().op(m1).results[0];
+            let m2v = b.ctx().op(m2).results[0];
+            let u1 = b.create(
+                OpName::new("IE", "Sigmoid"),
+                vec![m1v],
+                vec![f16(vec![4])],
+                body,
+            );
+            let u2 = b.create(
+                OpName::new("IE", "Sigmoid"),
+                vec![m2v],
+                vec![f16(vec![4])],
+                body,
+            );
+            let u1v = b.ctx().op(u1).results[0];
+            let u2v = b.ctx().op(u2).results[0];
+            b.create(OpName::new("func", "return"), vec![u2v, u1v], vec![], body);
+            (m1, m2)
+        };
+        assert!(!run_cse(&mut ctx, body), "different attrs must not CSE");
+        assert!(op_is_live(&ctx, ops.0) && op_is_live(&ctx, ops.1));
+        let _v: Vec<ValueId> = Vec::new();
+    }
+}

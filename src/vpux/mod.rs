@@ -34,6 +34,7 @@
 
 pub mod backend;
 pub mod core;
+pub mod dialect;
 pub mod diff;
 pub mod elf_out;
 pub mod frontend;

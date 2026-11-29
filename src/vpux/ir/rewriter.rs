@@ -44,6 +44,42 @@ impl<'c> PatternRewriter<'c> {
         self.ctx.erase_op(op);
     }
 
+    /// mlir::OpBuilder with insertion point set to an existing op: the
+    /// reference patterns do `mlir::OpBuilder builder(origOp)` /
+    /// `rewriter.setInsertionPoint(origOp)` then `create<OpTy>` — the new
+    /// op lands IMMEDIATELY BEFORE the anchor in its block (mlir
+    /// IR/Builders.h OpBuilder::InsertionPoint). Returns the new op.
+    pub fn create_before(
+        &mut self,
+        anchor: OpId,
+        name: crate::vpux::ir::OpName,
+        operands: Vec<ValueId>,
+        result_types: Vec<crate::vpux::ir::types::NdType>,
+    ) -> OpId {
+        let block = self
+            .ctx
+            .op(anchor)
+            .block
+            .expect("create_before anchor has a block");
+        let pos = self
+            .ctx
+            .block(block)
+            .ops
+            .iter()
+            .position(|&o| o == anchor)
+            .expect("anchor in its block");
+        let op = self.ctx.create_op(name, operands, result_types);
+        self.ctx.append_to_block(op, block);
+        // splice to immediately-before the anchor: after the append the
+        // new op is last; insert a copy at the anchor's position and drop
+        // the appended tail copy
+        let appended = self.ctx.block(block).ops.len() - 1;
+        let ops = &mut self.ctx.blocks[block.0 as usize].ops;
+        ops.insert(pos, op);
+        ops.remove(appended + 1);
+        op
+    }
+
     /// PatternRewriter::startOpModification/modifyIrInPlace — attribute
     /// writes go through the context directly; the rewriter exposes the
     /// same setAttr the reference's InPlace updates use.
@@ -65,6 +101,13 @@ pub trait RewritePattern {
     }
     /// The reference .cpp this pattern was transcribed from.
     fn reference(&self) -> &'static str;
+    /// The root operation this pattern matches (`OpRewritePattern<OpT>`'s
+    /// root TypeID) — the collect-drivers only visit ops whose name
+    /// matches a pattern's root (walk_utils.cpp:16-50
+    /// collectOpsForPatterns' targetOpTypeIDs filter). None = any op.
+    fn root_op(&self) -> Option<crate::vpux::ir::OpName> {
+        None
+    }
     fn match_and_rewrite(&self, op: OpId, rewriter: &mut PatternRewriter) -> Result<bool, String>;
 }
 

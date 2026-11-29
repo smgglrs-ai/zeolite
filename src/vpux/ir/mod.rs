@@ -205,7 +205,7 @@ impl Default for IrContext {
 }
 
 impl IrContext {
-    fn create_op(
+    pub(crate) fn create_op(
         &mut self,
         name: OpName,
         operands: Vec<ValueId>,

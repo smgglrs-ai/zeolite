@@ -1,0 +1,1329 @@
+//! The translated IE-dialect passes (wave 4), each 1:1 from
+//! `src/vpux_compiler/src/dialect/IE/transforms/passes/*.cpp`, plus the
+//! NPU40XX DefaultHW IE pipeline assembly in the PINNED reference order
+//! (`NPU40XX/dialect/IE/transforms/pipelines.cpp:174-289`
+//! `IE::arch40xx::buildDefaultHWPipeline`). Passes not yet translated are
+//! registered as [`UntranslatedPass`] entries with their citations —
+//! running the pipeline fails loudly at the first one (no silent no-ops),
+//! and the integration gate runs the TRANSLATED subset in their pinned
+//! positions, characterizing the op inventory after each stage.
+
+use crate::vpux::dialect::ie;
+use crate::vpux::ir::rewriter::{PatternRewriter, PatternSet, RewritePattern};
+use crate::vpux::ir::{Attribute, BlockId, IrContext, OpId, OpName, ValueId};
+use crate::vpux::passes::drivers;
+use crate::vpux::passes::{Pass, PassContext, PassError, UntranslatedPass};
+
+/// The IE pipeline options with the NPU40XX DefaultHW values.
+///
+/// - `enable_grouped_matmul` = false — the .td default
+///   (IE/passes.td:6186-6190 Option "enableGroupedMatMul" default "false");
+///   NPU40XX's setupOptionsCommon does NOT overwrite it (only NPU37XX
+///   pins it explicitly false, NPU37XX/dialect_pipeline_strategy.cpp:45).
+/// - `force_attention_decomposition` = true — NPU40XX has no native SDPA
+///   (NPU40XX/dialect_pipeline_strategy.cpp:46-47).
+pub struct IEPipelineOptions {
+    pub enable_grouped_matmul: bool,
+    pub force_attention_decomposition: bool,
+}
+
+impl Default for IEPipelineOptions {
+    fn default() -> Self {
+        IEPipelineOptions {
+            enable_grouped_matmul: false,
+            force_attention_decomposition: true,
+        }
+    }
+}
+
+/// The func.func body blocks a FunctionPass runs over (mlir
+/// FunctionPass::getOperation → FuncOp; our module holds one main func).
+pub fn func_bodies(ctx: &IrContext) -> Vec<BlockId> {
+    let mb = ctx.module_block();
+    ctx.get_ops_by_name(mb, "func", "func")
+        .into_iter()
+        .flat_map(|f| ctx.op(f).regions.clone())
+        .flat_map(|r| ctx.region(r).blocks.clone())
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// SwishFusionPass — dialect/IE/transforms/passes/swish_fusion.cpp (134 l)
+// ---------------------------------------------------------------------------
+
+/// swish_fusion.cpp:29-96 `SwishFusion` — an OpRewritePattern on
+/// IE.MultiplyOp: a Multiply whose one operand is a Sigmoid of the OTHER
+/// operand becomes IE.Swish(that operand).
+struct SwishFusion;
+
+impl RewritePattern for SwishFusion {
+    fn name(&self) -> &'static str {
+        "SwishFusion"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/IE/transforms/passes/swish_fusion.cpp:29-96"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(ie::MULTIPLY())
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
+        // swish_fusion.cpp:66-69 — the dequantized case: either input of
+        // the Multiply may be the Sigmoid.
+        let od = rw.ctx.op(op);
+        if od.operands.len() != 2 {
+            return Ok(false);
+        }
+        let (i1, i2) = (od.operands[0], od.operands[1]);
+        // swish_fusion.cpp:72-80 — the quantized case (Sigmoid behind a
+        // FakeQuantize) is not exercised by the corpus (no FQ ops); the
+        // pattern's FQ probe is recorded as scoped-out with the citation.
+        let sigmoid_op = [i1, i2].iter().copied().find_map(|v| {
+            let d = rw.ctx.defining_op(v)?;
+            if ie::is(rw.ctx, d, &ie::SIGMOID()) {
+                Some(d)
+            } else {
+                None
+            }
+        });
+        let Some(sigmoid_op) = sigmoid_op else {
+            // matchFailed: "No Sigmoid operation connected to Multiply"
+            return Ok(false);
+        };
+        let sig_input = rw.ctx.op(sigmoid_op).operands[0];
+        // swish_fusion.cpp:86-88 — the Sigmoid's input must be the
+        // Multiply's other operand.
+        if sig_input != i1 && sig_input != i2 {
+            return Ok(false);
+        }
+        // swish_fusion.cpp:90-93
+        let swish = ie::create_swish(rw, op, sig_input);
+        rw.replace_op(op, &[swish]);
+        Ok(true)
+    }
+}
+
+/// swish_fusion.cpp:102-124 `SwishFusionPass::safeRunOnFunc` —
+/// collectOpsAndApplyPatterns (which DCEs the orphaned Sigmoid).
+pub struct SwishFusionPass;
+
+impl Pass for SwishFusionPass {
+    fn name(&self) -> &'static str {
+        "IE.swish-fusion"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/IE/transforms/passes/swish_fusion.cpp:102-124"
+    }
+    fn run(&mut self, module: &mut IrContext, _ctx: &PassContext) -> Result<(), PassError> {
+        for body in func_bodies(module) {
+            let mut set = PatternSet::new();
+            set.add(Box::new(SwishFusion));
+            drivers::collect_ops_and_apply_patterns(module, body, set).map_err(|e| PassError {
+                pass: "IE.swish-fusion",
+                message: e,
+            })?;
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ReshapeMatMulInputsPass — reshape_matmul_inputs.cpp (449 l)
+// ---------------------------------------------------------------------------
+
+/// reshape_matmul_inputs.cpp:28-98 `InputsTo2D` — lift 1D MatMul operands
+/// (and the output) to 2D via Reshape; transpose flags reinterpreted per
+/// the doc table. Only fires when a operand rank is 1.
+fn inputs_to_2d(rw: &mut PatternRewriter, op: OpId) -> Result<bool, String> {
+    let od = rw.ctx.op(op);
+    let (lhs, rhs) = (od.operands[0], od.operands[1]);
+    let out = od.results[0];
+    let lhs_shape = rw.ctx.value(lhs).ty.shape.raw().to_vec();
+    let rhs_shape = rw.ctx.value(rhs).ty.shape.raw().to_vec();
+    let out_shape = rw.ctx.value(out).ty.shape.raw().to_vec();
+    let (lhs_rank, rhs_rank) = (lhs_shape.len(), rhs_shape.len());
+    // reshape_matmul_inputs.cpp:59-61
+    if lhs_rank > 1 && rhs_rank > 1 {
+        return Ok(false);
+    }
+    // reshape_matmul_inputs.cpp:62-67 — all three DimsOrders must be
+    // identity (the substrate types carry rank-canonical orders, which
+    // ARE identity — from_num_dims).
+    let identity = |v: ValueId| rw.ctx.value(v).ty.order.is_identity();
+    if !identity(lhs) || !identity(rhs) || !identity(out) {
+        return Ok(false);
+    }
+    // reshape_matmul_inputs.cpp:68-83
+    let ta = ie::matmul_transpose_a(rw.ctx, op);
+    let tb = ie::matmul_transpose_b(rw.ctx, op);
+    let new_lhs: Vec<i64> = if lhs_rank == 1 {
+        if ta {
+            vec![lhs_shape[0], 1]
+        } else {
+            vec![1, lhs_shape[0]]
+        }
+    } else {
+        lhs_shape.clone()
+    };
+    let new_rhs: Vec<i64> = if rhs_rank == 1 {
+        if tb {
+            vec![1, rhs_shape[0]]
+        } else {
+            vec![rhs_shape[0], 1]
+        }
+    } else {
+        rhs_shape.clone()
+    };
+    // reshape_matmul_inputs.cpp:85-97 — createOrFold<IE::ReshapeOp> (the
+    // fold path is const-dialect canonicalization, recorded gap; create
+    // is the non-fold behavior) + cloneMatMulOp + reshape_out.
+    let reshape_lhs = ie::create_reshape(rw, op, lhs, new_lhs);
+    let reshape_rhs = ie::create_reshape(rw, op, rhs, new_rhs);
+    let new_mm = ie::clone_matmul(rw, op, reshape_lhs, reshape_rhs, None, None);
+    let new_out = rw.ctx.op(new_mm).results[0];
+    let reshape_out = ie::create_reshape(rw, op, new_out, out_shape);
+    rw.replace_op(op, &[reshape_out]);
+    Ok(true)
+}
+
+/// reshape_matmul_inputs.cpp:342-406 `SoftMaxTo4D` — reshape a SoftMax
+/// whose input is a Reshape-of-MatMul to the 4D form aligned with the
+/// reshaped MatMul, adjusting the axis.
+fn softmax_to_4d(rw: &mut PatternRewriter, op: OpId) -> Result<bool, String> {
+    // reshape_matmul_inputs.cpp:344-360 — skipDequantOpIfPresent (FQ/
+    // DynamicDequant — no FQ in the corpus, recorded with the citation);
+    // the input's defining op must be IE.Reshape whose input is a MatMul.
+    let input = rw.ctx.op(op).operands[0];
+    let Some(reshape_op) = rw.ctx.defining_op(input) else {
+        return Ok(false);
+    };
+    if !ie::is(rw.ctx, reshape_op, &ie::RESHAPE()) {
+        return Ok(false);
+    }
+    let reshape_input = rw.ctx.op(reshape_op).operands[0];
+    let Some(mm) = rw.ctx.defining_op(reshape_input) else {
+        return Ok(false);
+    };
+    if !ie::is(rw.ctx, mm, &ie::MATMUL()) {
+        return Ok(false);
+    }
+    let out = rw.ctx.op(op).results[0];
+    let in_shape = rw.ctx.value(input).ty.shape.raw().to_vec();
+    let out_shape = rw.ctx.value(out).ty.shape.raw().to_vec();
+    let (in_rank, out_rank) = (in_shape.len(), out_shape.len());
+    // reshape_matmul_inputs.cpp:372-377
+    if in_rank == 4 && out_rank == 4 && out_shape[0] == 1 {
+        return Ok(false);
+    }
+    if in_rank < 2 {
+        return Ok(false);
+    }
+    // reshape_matmul_inputs.cpp:378-382 — axis must be in the last two dims
+    let mut axis = ie::softmax_axis(rw.ctx, op);
+    if axis < 0 {
+        axis += in_rank as i64;
+    }
+    if axis < (in_rank as i64 - 2) {
+        return Ok(false);
+    }
+    // reshape_matmul_inputs.cpp:383-391
+    let in_batch: i64 = in_shape[..in_rank - 2].iter().product();
+    let new_in_shape = vec![1, in_batch, in_shape[in_rank - 2], in_shape[in_rank - 1]];
+    axis += (new_in_shape.len() as i64) - (in_rank as i64);
+    // reshape_matmul_inputs.cpp:393-405
+    let reshape_in = ie::create_reshape(rw, op, input, new_in_shape);
+    let ty = rw.ctx.value(reshape_in).ty.clone();
+    let new_softmax = rw.create_before(op, ie::SOFTMAX(), vec![reshape_in], vec![ty]);
+    rw.ctx.set_attr(
+        new_softmax,
+        "axis",
+        Attribute::Int {
+            value: axis,
+            width: 64,
+        },
+    );
+    let new_out = rw.ctx.op(new_softmax).results[0];
+    let reshape_out = ie::create_reshape(rw, op, new_out, out_shape);
+    rw.replace_op(op, &[reshape_out]);
+    Ok(true)
+}
+
+/// reshape_matmul_inputs.cpp:408-443 `ReshapeMatMulInputsPass` —
+/// walk(InputsTo2D); the TransposeInputs/CollapseBatch/To4D trio runs
+/// only under enableGroupedMatMul (false on NPU40XX DefaultHW); then
+/// walk(SoftMaxTo4D).
+pub struct ReshapeMatMulInputsPass {
+    pub enable_grouped_matmul: bool,
+}
+
+impl Pass for ReshapeMatMulInputsPass {
+    fn name(&self) -> &'static str {
+        "IE.reshape-matmul-inputs"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/IE/transforms/passes/reshape_matmul_inputs.cpp:408-443"
+    }
+    fn run(&mut self, module: &mut IrContext, _ctx: &PassContext) -> Result<(), PassError> {
+        for body in func_bodies(module) {
+            // func.walk(InputsTo2D) — pre-order walk applying to each op
+            let ops = module.walk_block(body);
+            for op in ops {
+                if !ie::is(module, op, &ie::MATMUL()) {
+                    continue;
+                }
+                let mut rw = PatternRewriter::new(module);
+                inputs_to_2d(&mut rw, op).map_err(|e| PassError {
+                    pass: "IE.reshape-matmul-inputs",
+                    message: e,
+                })?;
+            }
+            if self.enable_grouped_matmul {
+                return Err(PassError {
+                    pass: "IE.reshape-matmul-inputs",
+                    message: "TransposeInputs/CollapseBatch/To4D (grouped-matmul path, \
+                              reshape_matmul_inputs.cpp:100-340) not translated — not on the \
+                              NPU40XX default-hw path (enableGroupedMatMul=false)"
+                        .to_string(),
+                });
+            }
+            let ops = module.walk_block(body);
+            for op in ops {
+                if !ie::is(module, op, &ie::SOFTMAX()) {
+                    continue;
+                }
+                let mut rw = PatternRewriter::new(module);
+                softmax_to_4d(&mut rw, op).map_err(|e| PassError {
+                    pass: "IE.reshape-matmul-inputs",
+                    message: e,
+                })?;
+            }
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ConvertVariadicSplitToStridedSlicePass —
+// convert_variadic_split_to_strided_slice.cpp (117 l)
+// ---------------------------------------------------------------------------
+
+/// convert_variadic_split_to_strided_slice.cpp:25-83 — one StridedSlice
+/// per split output, masks selecting only the split axis.
+struct VariadicSplitRewriter;
+
+impl RewritePattern for VariadicSplitRewriter {
+    fn name(&self) -> &'static str {
+        "VariadicSplitRewriter"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/IE/transforms/passes/convert_variadic_split_to_strided_slice.cpp:25-83"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(ie::VARIADIC_SPLIT())
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
+        let input = rw.ctx.op(op).operands[0];
+        let in_shape = rw.ctx.value(input).ty.shape.raw().to_vec();
+        let rank = in_shape.len();
+        // snapshot the split outputs' types (the op is replaced below)
+        let result_tys: Vec<crate::vpux::ir::types::NdType> = rw
+            .ctx
+            .op(op)
+            .results
+            .iter()
+            .map(|&r| rw.ctx.value(r).ty.clone())
+            .collect();
+        // getInferredAxis / getInferredSplitLengths (VariadicSplitOp .td
+        // inferReturnTypes): axis + num_splits attr → equal split lengths
+        // (the opset1::Split semantics the corpus' xml "Split" carries —
+        // NOTE this pass fires on IE.VariadicSplitOp only, which the
+        // corpus does NOT import; kept translated because PostImport
+        // pins it and the gate asserts the no-op).
+        let axis = rw
+            .ctx
+            .get_attr(op, "axis")
+            .and_then(|a| a.as_int())
+            .unwrap_or(0) as usize;
+        // getInferredSplitLengths: the explicit split_lengths attr, else
+        // equal splits from num_splits (the opset1::Split semantics)
+        let split_lengths: Vec<i64> = match rw.ctx.get_attr(op, "split_lengths") {
+            Some(Attribute::IntArray(v)) => v.clone(),
+            _ => {
+                let num_splits = rw
+                    .ctx
+                    .get_attr(op, "num_splits")
+                    .and_then(|a| a.as_int())
+                    .unwrap_or(1);
+                let split_len = in_shape[axis] / num_splits;
+                (0..num_splits).map(|_| split_len).collect()
+            }
+        };
+
+        let mut slice_values: Vec<ValueId> = Vec::with_capacity(split_lengths.len());
+        let mut split_offset: i64 = 0;
+        for (index, &len) in split_lengths.iter().enumerate() {
+            let mut begins = vec![0i64; rank];
+            let mut ends = in_shape.clone();
+            begins[axis] = split_offset;
+            ends[axis] = split_offset + len;
+            let mut begin_mask = vec![1i64; rank];
+            let mut end_mask = vec![1i64; rank];
+            begin_mask[axis] = 0;
+            end_mask[axis] = 0;
+            let strides = vec![1i64; rank];
+            // the StridedSlice result type: the split's i-th output type
+            let ty = result_tys[index].clone();
+            let slice = rw.create_before(op, ie::STRIDED_SLICE(), vec![input], vec![ty]);
+            for (k, v) in [
+                ("begins", Attribute::IntArray(begins)),
+                ("ends", Attribute::IntArray(ends)),
+                ("strides", Attribute::IntArray(strides)),
+                ("begin_mask", Attribute::IntArray(begin_mask)),
+                ("end_mask", Attribute::IntArray(end_mask)),
+                ("new_axis_mask", Attribute::IntArray(vec![])),
+                ("shrink_axis_mask", Attribute::IntArray(vec![])),
+                ("ellipsis_mask", Attribute::IntArray(vec![])),
+            ] {
+                rw.ctx.set_attr(slice, k, v);
+            }
+            slice_values.push(rw.ctx.op(slice).results[0]);
+            split_offset += len;
+        }
+        rw.replace_op(op, &slice_values);
+        Ok(true)
+    }
+}
+
+/// convert_variadic_split_to_strided_slice.cpp:96-107 — a partial
+/// conversion making VariadicSplit illegal. (Not fired by the corpus.)
+pub struct ConvertVariadicSplitToStridedSlicePass;
+
+impl Pass for ConvertVariadicSplitToStridedSlicePass {
+    fn name(&self) -> &'static str {
+        "IE.convert-variadic-split-to-strided-slice"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/IE/transforms/passes/convert_variadic_split_to_strided_slice.cpp:85-107"
+    }
+    fn run(&mut self, module: &mut IrContext, _ctx: &PassContext) -> Result<(), PassError> {
+        for body in func_bodies(module) {
+            let mut set = PatternSet::new();
+            set.add(Box::new(VariadicSplitRewriter));
+            drivers::collect_ops_and_apply_patterns(module, body, set).map_err(|e| PassError {
+                pass: "IE.convert-variadic-split-to-strided-slice",
+                message: e,
+            })?;
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ConvertMatMulToConvPass — convert_matmul_to_conv_and_permutecast.cpp (185 l)
+// ---------------------------------------------------------------------------
+
+/// convert_matmul_to_conv_and_permutecast.cpp:26-31 `shouldConvertMatMulOp`
+/// — input1 rank 3 or (rank 4 with dim0==1), input2 rank 2.
+fn should_convert_matmul(ctx: &IrContext, op: OpId) -> bool {
+    let od = ctx.op(op);
+    if od.operands.len() != 2 || od.results.is_empty() {
+        return false;
+    }
+    let s1 = ctx.value(od.operands[0]).ty.shape.raw();
+    let s2 = ctx.value(od.operands[1]).ty.shape.raw();
+    (s1.len() == 3 || (s1.len() == 4 && s1[0] == 1)) && s2.len() == 2
+}
+
+struct MatMulToConvConverter;
+
+impl RewritePattern for MatMulToConvConverter {
+    fn name(&self) -> &'static str {
+        "ConvertMatMulToConvPass::MatMulOpConverter"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/IE/transforms/passes/convert_matmul_to_conv_and_permutecast.cpp:54-162"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(ie::MATMUL())
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
+        if !should_convert_matmul(rw.ctx, op) {
+            return Ok(false);
+        }
+        let od = rw.ctx.op(op);
+        let (mut input1, mut input2) = (od.operands[0], od.operands[1]);
+        let out_shape: Vec<i64> = rw.ctx.value(od.results[0]).ty.shape.raw().to_vec();
+        // convert_matmul_to_conv_and_permutecast.cpp:100-114 — normalize
+        // the transpose flags into materialized IE.Transpose ops.
+        if ie::matmul_transpose_a(rw.ctx, op) {
+            input1 = ie::create_transpose(rw, op, input1, vec![0, 2, 1]);
+        }
+        if !ie::matmul_transpose_b(rw.ctx, op) {
+            input2 = ie::create_transpose(rw, op, input2, vec![1, 0]);
+        }
+        // :116-122 — weights reshaped to 4D (append two 1s)
+        let mut w_shape = rw.ctx.value(input2).ty.shape.raw().to_vec();
+        w_shape.push(1);
+        w_shape.push(1);
+        let weight = ie::create_reshape(rw, op, input2, w_shape);
+        // :124-132 — input reshaped to 4D (prepend 1 when rank 3)
+        let mut in_shape = rw.ctx.value(input1).ty.shape.raw().to_vec();
+        if in_shape.len() == 3 {
+            in_shape.insert(0, 1);
+        }
+        let conv_input = ie::create_reshape(rw, op, input1, in_shape);
+        // :134-136 — PermuteCast to NHWC (dst) with NCHW mem_perm
+        let pc_in = {
+            let ty = rw.ctx.value(conv_input).ty.clone();
+            let o = rw.create_before(op, ie::PERMUTE_CAST(), vec![conv_input], vec![ty]);
+            rw.ctx
+                .set_attr(o, "dst_order", Attribute::Opaque("NHWC".into()));
+            rw.ctx
+                .set_attr(o, "mem_perm", Attribute::Opaque("NCHW".into()));
+            rw.ctx.op(o).results[0]
+        };
+        // :140-146 — the Convolution itself (strides 1, pads 0, dilations 1)
+        let conv_out = {
+            // NHWC conv: [N, H, W, C_in] x [O, H, W, C_in] -> [N, H, W, O]
+            let a_shape = rw.ctx.value(pc_in).ty.shape.raw().to_vec();
+            let w_sh = rw.ctx.value(weight).ty.shape.raw().to_vec();
+            let out_shape = vec![a_shape[0], a_shape[1], a_shape[2], w_sh[0]];
+            let elem = rw.ctx.value(pc_in).ty.elem_type;
+            let ty = ie::retyped(out_shape, elem);
+            let o = rw.create_before(op, ie::CONVOLUTION(), vec![pc_in, weight], vec![ty]);
+            for (k, v) in [
+                ("strides", Attribute::IntArray(vec![1, 1])),
+                ("pads_begin", Attribute::IntArray(vec![0, 0])),
+                ("pads_end", Attribute::IntArray(vec![0, 0])),
+                ("dilations", Attribute::IntArray(vec![1, 1])),
+            ] {
+                rw.ctx.set_attr(o, k, v);
+            }
+            rw.ctx.op(o).results[0]
+        };
+        // :150-152 — output PermuteCast back to NCHW
+        let pc_out = {
+            let ty = rw.ctx.value(conv_out).ty.clone();
+            let o = rw.create_before(op, ie::PERMUTE_CAST(), vec![conv_out], vec![ty]);
+            rw.ctx
+                .set_attr(o, "dst_order", Attribute::Opaque("NCHW".into()));
+            rw.ctx
+                .set_attr(o, "mem_perm", Attribute::Opaque("NCHW".into()));
+            rw.ctx.op(o).results[0]
+        };
+        // :154-158 — output reshape to the original MatMul shape
+        let reshape_out = ie::create_reshape(rw, op, pc_out, out_shape);
+        rw.replace_op(op, &[reshape_out]);
+        Ok(true)
+    }
+}
+
+/// convert_matmul_to_conv_and_permutecast.cpp:168-175 —
+/// walkAndApplyPatterns over the func.
+pub struct ConvertMatMulToConvPass;
+
+impl Pass for ConvertMatMulToConvPass {
+    fn name(&self) -> &'static str {
+        "IE.convert-matmul-to-conv"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/IE/transforms/passes/convert_matmul_to_conv_and_permutecast.cpp:168-175"
+    }
+    fn run(&mut self, module: &mut IrContext, _ctx: &PassContext) -> Result<(), PassError> {
+        for body in func_bodies(module) {
+            let mut set = PatternSet::new();
+            set.add(Box::new(MatMulToConvConverter));
+            drivers::walk_and_apply_patterns(module, body, set).map_err(|e| PassError {
+                pass: "IE.convert-matmul-to-conv",
+                message: e,
+            })?;
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CsePass — mlir::createCSEPass as invoked by the reference pipeline
+// ---------------------------------------------------------------------------
+
+pub struct CsePass;
+
+impl Pass for CsePass {
+    fn name(&self) -> &'static str {
+        "mlir.cse"
+    }
+    fn reference(&self) -> &'static str {
+        "llvm mlir/lib/Transforms/CSE.cpp (pipeline member: IE/transforms/pipelines.cpp:26,153,...)"
+    }
+    fn run(&mut self, module: &mut IrContext, _ctx: &PassContext) -> Result<(), PassError> {
+        for body in func_bodies(module) {
+            drivers::run_cse(module, body);
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The NPU40XX DefaultHW IE pipeline, PINNED ORDER
+// (NPU40XX/dialect/IE/transforms/pipelines.cpp:174-289 + the sub-builders
+// it calls, IE/transforms/pipelines.cpp). Translated passes are real;
+// everything else is an UntranslatedPass that fails loudly when run.
+// ---------------------------------------------------------------------------
+
+/// One pipeline entry: either a translated pass or the recorded gap.
+pub enum IEPipelineEntry {
+    Pass(Box<dyn Pass>),
+    Gap(UntranslatedPass),
+}
+
+impl IEPipelineEntry {
+    pub fn name(&self) -> &'static str {
+        match self {
+            IEPipelineEntry::Pass(p) => p.name(),
+            IEPipelineEntry::Gap(g) => g.id,
+        }
+    }
+}
+
+fn gap(id: &'static str, citation: &'static str) -> IEPipelineEntry {
+    IEPipelineEntry::Gap(UntranslatedPass {
+        id,
+        citation,
+        wave: 4,
+    })
+}
+
+fn pass(p: impl Pass + 'static) -> IEPipelineEntry {
+    IEPipelineEntry::Pass(Box::new(p))
+}
+
+/// The pinned pass sequence of `IE::arch40xx::buildDefaultHWPipeline`
+/// (NPU40XX/dialect/IE/transforms/pipelines.cpp:174-289), flattened
+/// through the sub-pipeline builders in IE/transforms/pipelines.cpp.
+/// THE ORDER IS THE CONTRACT (no-pass-reordering rule).
+pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntry> {
+    let mut v: Vec<IEPipelineEntry> = Vec::new();
+    // NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198 — CMX reserve
+    // (VPU-dialect passes living inside the IE pipeline; wave 5)
+    v.push(gap(
+        "VPU.cmx-stack-frames-reserve-mem",
+        "dialect/VPU/transforms/passes/cmx_stack_frames_reserve_mem.cpp",
+    ));
+    v.push(gap(
+        "VPU.cmx-metadata-reserve-mem",
+        "dialect/VPU/transforms/passes/cmx_metadata_reserve_mem.cpp",
+    ));
+    v.push(gap(
+        "VPU.reserve-profiling-mem",
+        "dialect/VPU/transforms/passes/reserve_profiling_mem.cpp",
+    ));
+    v.push(gap(
+        "VPU.sw-kernel-instruction-prefetch-reserve-mem-for-dummy-kernels",
+        "dialect/VPU/transforms/passes/sw_kernel_instruction_prefetch_reserve_mem.cpp",
+    ));
+    // :200 — location verifier start (no IR change)
+    v.push(gap(
+        "locverif.start-location-verifier",
+        "locverif/passes.cpp (verification only, no IR change)",
+    ));
+    // :202 — outlining (functionOutlining unset in the default config →
+    // buildOutliningPipeline adds nothing; pipelines.cpp:270-282)
+    // :205-206 — PostImport + canonicalizer
+    v.push(gap(
+        "IE.input-quantization-restoration",
+        "dialect/IE/transforms/passes/input_quantization_restoration.cpp",
+    ));
+    v.push(gap(
+        "IE.propagate-and-clean-up-fq",
+        "dialect/IE/transforms/passes/propagate_and_clean_up_fq.cpp",
+    ));
+    v.push(pass(ConvertVariadicSplitToStridedSlicePass)); // PostImport:3 (corpus no-op)
+    v.push(pass(CsePass)); // mlir::createCanonicalizerPass — recorded gap (fold hooks); CSE stands in for its dedup half ONLY where the pipeline separately lists CSE. See report.
+                           // :208 — dump statistics (logging, no IR change)
+    v.push(gap(
+        "IE.dump-statistics-of-ie-ops",
+        "dialect/IE/transforms/passes/dump_statistics_of_ie_ops.cpp (logging only)",
+    ));
+    // :210-212 — ReduceNumTilesForSmallModels
+    v.push(gap("IE.reduce-num-tiles-for-small-models", "dialect/IE/transforms/passes/reduce_num_tiles_for_small_models.cpp (needs config::ResourcesOp — wave-5 init)"));
+    // :219-224
+    v.push(gap("IE.arch37xx.initial-low-precision-transformations", "NPU37XX/dialect/IE/transforms/pipelines.cpp buildInitialLowPrecisionTransformationsPipeline"));
+    v.push(gap(
+        "IE.convert-gqa-to-attention-dma",
+        "dialect/IE/transforms/passes/convert_gqa_to_attention_dma.cpp",
+    ));
+    v.push(gap(
+        "IE.optimize-quantization-for-attention",
+        "dialect/IE/transforms/passes/optimize_quantization_for_attention.cpp",
+    ));
+    v.push(gap(
+        "IE.convert-sdpa-to-flash-sdpa",
+        "dialect/IE/transforms/passes/convert_sdpa_to_flash_sdpa.cpp",
+    ));
+    v.push(gap(
+        "IE.resolve-strided-slice",
+        "dialect/IE/transforms/passes/resolve_strided_slice.cpp",
+    ));
+    v.push(gap(
+        "IE.fuse-attention",
+        "dialect/IE/transforms/passes/fuse_attention.cpp",
+    ));
+    v.push(gap(
+        "IE.fuse-sdpa",
+        "dialect/IE/transforms/passes/fuse_sdpa.cpp",
+    ));
+    v.push(gap(
+        "IE.adjust-qkv-transpose-for-unroll-sdpa",
+        "dialect/IE/transforms/passes/adjust_qkv_transpose_for_unroll_sdpa.cpp",
+    ));
+    v.push(gap(
+        "IE.decompose-attention",
+        "dialect/IE/transforms/passes/decompose_attention.cpp",
+    ));
+    // AttentionProcessing:8 — ReshapeMatMulInputs
+    v.push(pass(ReshapeMatMulInputsPass {
+        enable_grouped_matmul: options.enable_grouped_matmul,
+    }));
+    // buildInitialTransformationsPipeline (IE/transforms/pipelines.cpp:147-195)
+    for (id, cite) in [
+        (
+            "IE.fuse-dynamic-quantize",
+            "dialect/IE/transforms/passes/fuse_dynamic_quantize.cpp",
+        ),
+        (
+            "IE.fuse-rms-norm",
+            "dialect/IE/transforms/passes/fuse_rms_norm.cpp",
+        ),
+        (
+            "IE.resolve-strided-slice",
+            "dialect/IE/transforms/passes/resolve_strided_slice.cpp",
+        ),
+        (
+            "IE.optimize-parallel-layers",
+            "dialect/IE/transforms/passes/optimize_parallel_layers.cpp",
+        ),
+        (
+            "IE.decompose-istft",
+            "dialect/IE/transforms/passes/decompose_istft.cpp",
+        ),
+        (
+            "IE.decompose-lstm-sequence",
+            "dialect/IE/transforms/passes/decompose_lstm_sequence.cpp",
+        ),
+        (
+            "IE.decompose-lstm-cell",
+            "dialect/IE/transforms/passes/decompose_lstm_cell.cpp",
+        ),
+        (
+            "IE.decompose-gru-cell",
+            "dialect/IE/transforms/passes/decompose_gru_cell.cpp",
+        ),
+        (
+            "IE.decompose-l2-ops",
+            "dialect/IE/transforms/passes/decompose_l2_ops.cpp",
+        ),
+        (
+            "IE.decompose-softplus",
+            "dialect/IE/transforms/passes/decompose_softplus.cpp",
+        ),
+        ("IE.fuse-rope", "dialect/IE/transforms/passes/fuse_rope.cpp"),
+    ] {
+        v.push(gap(id, cite));
+    }
+    v.push(pass(ReshapeMatMulInputsPass {
+        enable_grouped_matmul: options.enable_grouped_matmul,
+    })); // InitialTransformations:16 (same pass, second pinned site)
+    v.push(pass(SwishFusionPass)); // InitialTransformations:17 — FIRES on zdec2
+    for (id, cite) in [
+        (
+            "IE.fuse-color-conversion",
+            "dialect/IE/transforms/passes/fuse_color_conversion.cpp",
+        ),
+        (
+            "IE.eltwise-fake-quantize-fusion",
+            "dialect/IE/transforms/passes/eltwise_fake_quant_fusion.cpp",
+        ),
+        (
+            "IE.chunk-gated-delta-rule-loop",
+            "dialect/IE/transforms/passes/chunk_gated_delta_rule_loop.cpp",
+        ),
+        (
+            "IE.unroll-tensor-iterator",
+            "dialect/IE/transforms/passes/unroll_tensor_iterator.cpp",
+        ),
+        (
+            "IE.normalize-l2-fusion",
+            "dialect/IE/transforms/passes/normalize_L2_fusion.cpp",
+        ),
+        (
+            "IE.mvn-fusion",
+            "dialect/IE/transforms/passes/mvn_fusion.cpp",
+        ),
+        (
+            "IE.fuse-onehot-select",
+            "dialect/IE/transforms/passes/fuse_onehot_select.cpp",
+        ),
+        (
+            "IE.fuse-ops-to-matmul",
+            "dialect/IE/transforms/passes/fuse_ops_to_matmul.cpp",
+        ),
+        (
+            "IE.decompose-stft",
+            "dialect/IE/transforms/passes/decompose_stft.cpp",
+        ),
+        (
+            "IE.move-multiply-divide-post-op",
+            "dialect/IE/transforms/passes/move_multiply_divide_post_op.cpp",
+        ),
+        (
+            "IE.fuse-normalize-l2-to-rms",
+            "dialect/IE/transforms/passes/fuse_normalize_l2_to_rms.cpp",
+        ),
+        (
+            "IE.unroll-sdpa-pattern",
+            "dialect/IE/transforms/passes/unroll_sdpa_pattern.cpp",
+        ),
+        (
+            "IE.shrink-matmul-groups",
+            "dialect/IE/transforms/passes/shrink_matmul_groups.cpp",
+        ),
+        (
+            "IE.batch-op-processing-pipeline-rewriter-executor",
+            "dialect/IE/transforms/passes/batch_op_processing_pipeline_executor.cpp",
+        ),
+    ] {
+        v.push(gap(id, cite));
+    }
+    // :226-231 — AdjustPrecision + ConvertAssignReadValue (corpus f16 →
+    // convert-precision-to-fp fires only on mnist-12; recorded gap)
+    v.push(gap("IE.convert-precision-to-fp", "dialect/IE/transforms/passes/convert_precision_to_fp.cpp (FIRES on mnist-12: f32→f16 — priority next increment)"));
+    v.push(gap(
+        "IE.convert-precision-to-i32",
+        "dialect/IE/transforms/passes/convert_precision_to_i32.cpp",
+    ));
+    v.push(gap(
+        "IE.use-user-precision",
+        "dialect/IE/transforms/passes/use_user_precision.cpp",
+    ));
+    v.push(gap(
+        "IE.adjust-software-ops-precision",
+        "dialect/IE/transforms/passes/adjust_software_ops_precision.cpp",
+    ));
+    v.push(gap(
+        "IE.adjust-nce-ops-with-i32-inputs",
+        "dialect/IE/transforms/passes/adjust_nce_ops_with_i32_inputs.cpp",
+    ));
+    v.push(gap(
+        "IE.legalize-epsilon-usage",
+        "dialect/IE/transforms/passes/legalize_epsilon_usage.cpp",
+    ));
+    v.push(gap(
+        "IE.convert-assign-read-value-to-returns-and-inputs",
+        "dialect/IE/transforms/passes/convert_assign_and_read_value.cpp",
+    ));
+    // buildOperationConversionPipeline (IE/transforms/pipelines.cpp:420-460)
+    v.push(pass(CsePass)); // :424
+    for (id, cite) in [
+        ("IE.merge-parallel-fully-connected", "dialect/IE/transforms/passes/merge_parallel_fully_connected.cpp"),
+        ("IE.convert-dq-raw-data-type-to-quantized", "dialect/IE/transforms/passes/convert_dynamic_dequantize_raw_data_type_to_quantized.cpp"),
+        ("IE.unroll-group-quantize", "dialect/IE/transforms/passes/unroll_group_quantize.cpp"),
+        ("IE.unroll-fully-connected", "dialect/IE/transforms/passes/unroll_fully_connected.cpp"),
+        ("IE.move-multiply-divide-post-op", "dialect/IE/transforms/passes/move_multiply_divide_post_op.cpp"),
+        ("IE.swap-operations-with-gather-and-slice", "dialect/IE/transforms/passes/swap_operations_with_gather_and_slice.cpp"),
+        ("IE.merge-fully-connected", "dialect/IE/transforms/passes/merge_fully_connected.cpp"),
+    ] {
+        v.push(gap(id, cite));
+    }
+    v.push(pass(ConvertMatMulToConvPass)); // OperationConversion:20 — corpus no-op (matcher)
+    for (id, cite) in [
+        (
+            "IE.decompose-concat-matmul",
+            "dialect/IE/transforms/passes/decompose_concat_matmul.cpp",
+        ),
+        (
+            "IE.convert-extract-image-patches",
+            "dialect/IE/transforms/passes/convert_extract_image_patches.cpp",
+        ),
+        (
+            "IE.swap-eltwise-and-reduce",
+            "dialect/IE/transforms/passes/swap_eltwise_and_reduce.cpp",
+        ),
+        (
+            "IE.convert-reduce-sum-to-conv",
+            "dialect/IE/transforms/passes/convert_reduce_sum_to_conv.cpp",
+        ),
+        (
+            "IE.unroll-reduce-min-all-axes",
+            "dialect/IE/transforms/passes/unroll_reducemin_all_axes.cpp",
+        ),
+        (
+            "IE.convert-reduce-to-pooling",
+            "dialect/IE/transforms/passes/convert_reduce_to_pooling.cpp",
+        ),
+        (
+            "IE.convert-power-to-mult",
+            "dialect/IE/transforms/passes/convert_power_to_mult.cpp",
+        ),
+        (
+            "IE.convert-gather",
+            "dialect/IE/transforms/passes/convert_gather.cpp",
+        ),
+    ] {
+        v.push(gap(id, cite));
+    }
+    // The remaining pinned stages (AdjustShape, SplitLargeOps,
+    // ConvertToEfficientOps, AdjustForVPU, HandleHyperParameters,
+    // ConvertToConvolution, ReorderFakeQuantize, ScaleShift, LowPrecision,
+    // ConvertShapeTo4D, SwapViewOpAndClamp, OptimizeActivations, SplitAndMap,
+    // BatchTransformation, AdjustLayout, OptimizeMemPermute..., OptimizeSlice,
+    // DimensionAlignment, FinalTransformation, Shave apply) are recorded
+    // gaps — the FULL flattened list with per-corpus fire analysis lives in
+    // docs/vpux-wave4-ie-inventory.md (the pinned order there is normative).
+    v.push(gap(
+        "IE.<remaining-stages>",
+        "NPU40XX/dialect/IE/transforms/pipelines.cpp:234-288 — see docs/vpux-wave4-ie-inventory.md for the full flattened pinned list",
+    ));
+    v
+}
+
+#[cfg(test)]
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vpux::ir::types::{DimsOrder, ElemType, MemoryKind, NdType, Shape};
+    use crate::vpux::ir::{BlockId, OpBuilder};
+
+    fn f16(shape: Vec<i64>) -> NdType {
+        let rank = shape.len();
+        NdType::new(
+            Shape(shape),
+            DimsOrder::from_num_dims(rank),
+            ElemType::F16,
+            MemoryKind::DDR,
+        )
+    }
+
+    /// A func.func body — the FunctionPass target (the pass tests must
+    /// build there, not in the module block).
+    fn func_body(ctx: &mut IrContext) -> BlockId {
+        let mb = ctx.module_block();
+        let mut b = OpBuilder::new(ctx);
+        let (_f, body) = b.create_with_body(OpName::new("func", "func"), vec![], vec![], mb);
+        body
+    }
+
+    fn build(
+        ctx: &mut IrContext,
+        name: (&str, &str),
+        operands: Vec<ValueId>,
+        ty: NdType,
+        block: BlockId,
+    ) -> OpId {
+        let mut b = OpBuilder::new(ctx);
+        b.create(OpName::new(name.0, name.1), operands, vec![ty], block)
+    }
+
+    fn ret(ctx: &mut IrContext, block: BlockId, v: ValueId) {
+        let mut b = OpBuilder::new(ctx);
+        b.create(OpName::new("func", "return"), vec![v], vec![], block);
+    }
+
+    #[test]
+    fn swish_fusion_dequantized_case() {
+        // swish_fusion.mlir @DequantizedSwishFusion: sigmoid(arg0);
+        // multiply(arg0, sigmoid) -> swish(arg0)
+        let mut ctx = IrContext::default();
+        let body = func_body(&mut ctx);
+        let (arg, _sig, _mul) = {
+            let mut b = OpBuilder::new(&mut ctx);
+            let arg = b.create(
+                OpName::new("IE", "Add"),
+                vec![],
+                vec![f16(vec![1, 8, 512, 512])],
+                body,
+            );
+            let av = b.ctx().op(arg).results[0];
+            let sig = b.create(
+                OpName::new("IE", "Sigmoid"),
+                vec![av],
+                vec![f16(vec![1, 8, 512, 512])],
+                body,
+            );
+            let sv = b.ctx().op(sig).results[0];
+            let mul = b.create(
+                OpName::new("IE", "Multiply"),
+                vec![av, sv],
+                vec![f16(vec![1, 8, 512, 512])],
+                body,
+            );
+            let mv = b.ctx().op(mul).results[0];
+            b.create(OpName::new("func", "return"), vec![mv], vec![], body);
+            (arg, sig, mul)
+        };
+        SwishFusionPass
+            .run(&mut ctx, &PassContext::default())
+            .unwrap();
+        let ops = ctx.walk_block(body);
+        let names: Vec<String> = ops.iter().map(|&o| ctx.op(o).name.to_string()).collect();
+        // the sigmoid is DCE'd, the multiply replaced by the swish
+        assert_eq!(
+            names,
+            vec![
+                "IE.Add".to_string(),
+                "IE.Swish".to_string(),
+                "func.return".to_string()
+            ]
+        );
+        let swish = ops[1];
+        assert_eq!(ctx.op(swish).operands, vec![ctx.op(arg).results[0]]);
+    }
+
+    #[test]
+    fn swish_fusion_negative_unrelated_multiply() {
+        // swish_fusion.mlir @NoSwishFusion: the sigmoid input is NOT one of
+        // the multiply operands -> no fusion
+        let mut ctx = IrContext::default();
+        let body = func_body(&mut ctx);
+        {
+            let mut b = OpBuilder::new(&mut ctx);
+            let a = b.create(OpName::new("IE", "Add"), vec![], vec![f16(vec![4])], body);
+            let c = b.create(OpName::new("IE", "Add"), vec![], vec![f16(vec![4])], body);
+            let av = b.ctx().op(a).results[0];
+            let cv = b.ctx().op(c).results[0];
+            let sig = b.create(
+                OpName::new("IE", "Sigmoid"),
+                vec![cv],
+                vec![f16(vec![4])],
+                body,
+            );
+            let sv = b.ctx().op(sig).results[0];
+            let mul = b.create(
+                OpName::new("IE", "Multiply"),
+                vec![av, sv],
+                vec![f16(vec![4])],
+                body,
+            );
+            let mv = b.ctx().op(mul).results[0];
+            b.create(OpName::new("func", "return"), vec![mv], vec![], body);
+        }
+        SwishFusionPass
+            .run(&mut ctx, &PassContext::default())
+            .unwrap();
+        let names: Vec<String> = ctx
+            .walk_block(body)
+            .iter()
+            .map(|&o| ctx.op(o).name.to_string())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "IE.Add".to_string(),
+                "IE.Add".to_string(),
+                "IE.Sigmoid".to_string(),
+                "IE.Multiply".to_string(),
+                "func.return".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn reshape_matmul_inputs_1d_operands() {
+        // reshape_matmul_inputs.cpp:39-41 (the doc table): MatMul(32xf16,
+        // 32x64xf16) {ta=tb=false} -> Reshape to [1,32] x [32,64], output
+        // reshaped back to [64].
+        let mut ctx = IrContext::default();
+        let body = func_body(&mut ctx);
+        let (lhs, rhs) = {
+            let mut b = OpBuilder::new(&mut ctx);
+            let lhs = b.create(OpName::new("IE", "Add"), vec![], vec![f16(vec![32])], body);
+            let rhs = b.create(
+                OpName::new("IE", "Add"),
+                vec![],
+                vec![f16(vec![32, 64])],
+                body,
+            );
+            (lhs, rhs)
+        };
+        let mm = {
+            let lv = ctx.op(lhs).results[0];
+            let rv = ctx.op(rhs).results[0];
+            let mm = build(
+                &mut ctx,
+                ("IE", "MatMul"),
+                vec![lv, rv],
+                f16(vec![64]),
+                body,
+            );
+            ctx.set_attr(mm, "transpose_a", Attribute::Bool(false));
+            ctx.set_attr(mm, "transpose_b", Attribute::Bool(false));
+            let mv = ctx.op(mm).results[0];
+            ret(&mut ctx, body, mv);
+            mm
+        };
+        ReshapeMatMulInputsPass {
+            enable_grouped_matmul: false,
+        }
+        .run(&mut ctx, &PassContext::default())
+        .unwrap();
+        let ops = ctx.walk_block(body);
+        let names: Vec<String> = ops.iter().map(|&o| ctx.op(o).name.to_string()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "IE.Add".to_string(),
+                "IE.Add".to_string(),
+                "IE.Reshape".to_string(),
+                "IE.Reshape".to_string(),
+                "IE.MatMul".to_string(),
+                "IE.Reshape".to_string(),
+                "func.return".to_string(),
+            ]
+        );
+        // the first reshape is [1,32] (lhs), the trailing reshape [64]
+        let r_lhs = ops[2];
+        assert_eq!(ctx.value(ctx.op(r_lhs).results[0]).ty.shape.raw(), &[1, 32]);
+        let out = ops[5];
+        assert_eq!(ctx.value(ctx.op(out).results[0]).ty.shape.raw(), &[64]);
+        // the return reads the output reshape
+        let ret_op = ops[6];
+        assert_eq!(ctx.op(ret_op).operands, vec![ctx.op(out).results[0]]);
+        let _ = mm;
+    }
+
+    #[test]
+    fn reshape_matmul_inputs_2d_2d_noop() {
+        // corpus shapes ([4,128]x[128,8]): InputsTo2D returns early
+        let mut ctx = IrContext::default();
+        let body = func_body(&mut ctx);
+        {
+            let mut b = OpBuilder::new(&mut ctx);
+            let lhs = b.create(
+                OpName::new("IE", "Add"),
+                vec![],
+                vec![f16(vec![4, 128])],
+                body,
+            );
+            let rhs = b.create(
+                OpName::new("IE", "Add"),
+                vec![],
+                vec![f16(vec![128, 8])],
+                body,
+            );
+            let lv = b.ctx().op(lhs).results[0];
+            let rv = b.ctx().op(rhs).results[0];
+            let mm = b.create(
+                OpName::new("IE", "MatMul"),
+                vec![lv, rv],
+                vec![f16(vec![4, 8])],
+                body,
+            );
+            let mv = b.ctx().op(mm).results[0];
+            b.create(OpName::new("func", "return"), vec![mv], vec![], body);
+        }
+        let before = ctx.walk_block(body).len();
+        ReshapeMatMulInputsPass {
+            enable_grouped_matmul: false,
+        }
+        .run(&mut ctx, &PassContext::default())
+        .unwrap();
+        assert_eq!(
+            ctx.walk_block(body).len(),
+            before,
+            "2Dx2D must be untouched"
+        );
+    }
+
+    #[test]
+    fn convert_matmul_to_conv_fires_on_3d() {
+        // convert_matmul_to_conv_and_permutecast.cpp:29 — 3D x 2D converts
+        let mut ctx = IrContext::default();
+        let body = func_body(&mut ctx);
+        let (lhs, rhs) = {
+            let mut b = OpBuilder::new(&mut ctx);
+            let lhs = b.create(
+                OpName::new("IE", "Add"),
+                vec![],
+                vec![f16(vec![8, 128, 32])],
+                body,
+            );
+            let rhs = b.create(
+                OpName::new("IE", "Add"),
+                vec![],
+                vec![f16(vec![64, 32])],
+                body,
+            );
+            (lhs, rhs)
+        };
+        {
+            let lv = ctx.op(lhs).results[0];
+            let rv = ctx.op(rhs).results[0];
+            let mm = build(
+                &mut ctx,
+                ("IE", "MatMul"),
+                vec![lv, rv],
+                f16(vec![8, 128, 64]),
+                body,
+            );
+            ctx.set_attr(mm, "transpose_a", Attribute::Bool(false));
+            ctx.set_attr(mm, "transpose_b", Attribute::Bool(true));
+            let mv = ctx.op(mm).results[0];
+            ret(&mut ctx, body, mv);
+        }
+        ConvertMatMulToConvPass
+            .run(&mut ctx, &PassContext::default())
+            .unwrap();
+        let ops = ctx.walk_block(body);
+        let names: Vec<String> = ops.iter().map(|&o| ctx.op(o).name.to_string()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "IE.Add".to_string(),
+                "IE.Add".to_string(),
+                "IE.Reshape".to_string(), // filter_reshape [64,32,1,1] (tb=true: no input_b transpose)
+                "IE.Reshape".to_string(), // before_conv_reshape [1,8,128,32]
+                "IE.PermuteCast".to_string(), // input_permute
+                "IE.Convolution".to_string(), // as_convolution
+                "IE.PermuteCast".to_string(), // output_permute
+                "IE.Reshape".to_string(), // output_reshape
+                "func.return".to_string(),
+            ]
+        );
+        let conv = ops[5];
+        assert_eq!(
+            ctx.get_attr(conv, "strides").and_then(|a| a.as_int_array()),
+            Some(&[1i64, 1][..])
+        );
+    }
+
+    #[test]
+    fn convert_matmul_to_conv_2d_noop() {
+        // the corpus' 2D matmuls (m4 [4,128]x[128,8]) do NOT convert
+        let mut ctx = IrContext::default();
+        let body = func_body(&mut ctx);
+        {
+            let mut b = OpBuilder::new(&mut ctx);
+            let lhs = b.create(
+                OpName::new("IE", "Add"),
+                vec![],
+                vec![f16(vec![4, 128])],
+                body,
+            );
+            let rhs = b.create(
+                OpName::new("IE", "Add"),
+                vec![],
+                vec![f16(vec![128, 8])],
+                body,
+            );
+            let lv = b.ctx().op(lhs).results[0];
+            let rv = b.ctx().op(rhs).results[0];
+            let mm = b.create(
+                OpName::new("IE", "MatMul"),
+                vec![lv, rv],
+                vec![f16(vec![4, 8])],
+                body,
+            );
+            let mv = b.ctx().op(mm).results[0];
+            b.create(OpName::new("func", "return"), vec![mv], vec![], body);
+        }
+        let before = ctx.walk_block(body).len();
+        ConvertMatMulToConvPass
+            .run(&mut ctx, &PassContext::default())
+            .unwrap();
+        assert_eq!(ctx.walk_block(body).len(), before, "2Dx2D must not convert");
+    }
+
+    #[test]
+    fn variadic_split_to_strided_slice() {
+        // convert_variadic_split_to_strided_slice.cpp:41-78 — a [8,4]
+        // VariadicSplit on axis 1 with lengths [1,3] becomes two
+        // StridedSlices with masks on axis 1 only
+        let mut ctx = IrContext::default();
+        let body = func_body(&mut ctx);
+        let input = build(&mut ctx, ("IE", "Add"), vec![], f16(vec![8, 4]), body);
+        let iv = ctx.op(input).results[0];
+        {
+            let mut b = OpBuilder::new(&mut ctx);
+            let op = b.create(
+                OpName::new("IE", "VariadicSplit"),
+                vec![iv],
+                vec![f16(vec![8, 1]), f16(vec![8, 3])],
+                body,
+            );
+            b.ctx().set_attr(
+                op,
+                "axis",
+                Attribute::Int {
+                    value: 1,
+                    width: 64,
+                },
+            );
+            b.ctx()
+                .set_attr(op, "split_lengths", Attribute::IntArray(vec![1, 3]));
+            let (o0, o1) = (b.ctx().op(op).results[0], b.ctx().op(op).results[1]);
+            b.create(OpName::new("func", "return"), vec![o0, o1], vec![], body);
+        }
+        ConvertVariadicSplitToStridedSlicePass
+            .run(&mut ctx, &PassContext::default())
+            .unwrap();
+        let ops = ctx.walk_block(body);
+        assert_eq!(ops.len(), 4, "input + two strided slices + return");
+        let (s0, s1) = (ops[1], ops[2]);
+        for (s, (b, e)) in [(s0, (0, 1)), (s1, (1, 4))] {
+            assert_eq!(ctx.op(s).name.op, "StridedSlice");
+            assert_eq!(
+                ctx.get_attr(s, "begins").and_then(|a| a.as_int_array()),
+                Some(vec![0, b].as_slice())
+            );
+            assert_eq!(
+                ctx.get_attr(s, "ends").and_then(|a| a.as_int_array()),
+                Some(vec![8, e].as_slice())
+            );
+            assert_eq!(
+                ctx.get_attr(s, "begin_mask").and_then(|a| a.as_int_array()),
+                Some(vec![1, 0].as_slice())
+            );
+            assert_eq!(
+                ctx.get_attr(s, "strides").and_then(|a| a.as_int_array()),
+                Some(vec![1, 1].as_slice())
+            );
+        }
+        // the return reads the two slices
+        let ret_op = ops[3];
+        assert_eq!(
+            ctx.op(ret_op).operands,
+            vec![ctx.op(s0).results[0], ctx.op(s1).results[0]]
+        );
+    }
+
+    #[test]
+    fn pinned_pipeline_order_is_the_contract() {
+        let entries = build_ie_pipeline_40xx(&IEPipelineOptions::default());
+        let names: Vec<&str> = entries.iter().map(|e| e.name()).collect();
+        // the pinned prefix: CMX reserve (4 VPU gaps) —
+        // NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198
+        assert_eq!(
+            &names[..4],
+            &[
+                "VPU.cmx-stack-frames-reserve-mem",
+                "VPU.cmx-metadata-reserve-mem",
+                "VPU.reserve-profiling-mem",
+                "VPU.sw-kernel-instruction-prefetch-reserve-mem-for-dummy-kernels",
+            ]
+        );
+        assert!(names.contains(&"IE.swish-fusion"));
+        assert!(names.contains(&"IE.reshape-matmul-inputs"));
+        assert!(names.contains(&"IE.convert-matmul-to-conv"));
+        // running the pipeline fails LOUDLY at the first gap (no silent
+        // no-ops)
+        let mut pm = crate::vpux::passes::OpPassManager::default();
+        for e in entries {
+            match e {
+                IEPipelineEntry::Pass(p) => pm.add_pass(p),
+                IEPipelineEntry::Gap(g) => pm.add_pass(Box::new(g)),
+            }
+        }
+        let err = pm
+            .run(&mut IrContext::default(), &PassContext::default())
+            .unwrap_err();
+        assert_eq!(err.pass, "VPU.cmx-stack-frames-reserve-mem");
+    }
+}

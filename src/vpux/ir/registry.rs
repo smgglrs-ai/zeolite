@@ -454,9 +454,61 @@ fn ie_corpus_defs() -> Vec<OpDefinition> {
         D::new(
             "IE",
             "Softmax",
-            "IE/ops/normalization.td def IE_SoftmaxOp",
+            "IE/ops/activation.td def IE_SoftMaxOp",
             "IE/IR/ops.cpp",
-            "softmax over an axis (zdec2)",
+            "softmax over an axis (zdec2) — fixed citation: SoftMaxOp is an activation.td def",
+        ),
+        // ---- wave 4 (IE dialect lowering): the ops the translated IE
+        // passes create or match. Citations are the .td defs +
+        // semantic .cpp of each op. ----
+        D::new(
+            "IE",
+            "SoftMax",
+            "IE/ops/activation.td def IE_SoftMaxOp",
+            "IE/IR/ops.cpp",
+            "softmax over an axis — the registered op-name spelling (reshape_matmul_inputs.cpp:342 IE::SoftMaxOp)",
+        ),
+        D::new(
+            "IE",
+            "FullyConnected",
+            "IE/ops/convolution.td def IE_FullyConnectedOp",
+            "IE/IR/ops.cpp",
+            "2D fully-connected GEMM (CollapseBatch target, reshape_matmul_inputs.cpp:209)",
+        ),
+        D::new(
+            "IE",
+            "StridedSlice",
+            "IE/ops/data_movement.td def IE_StridedSliceOp",
+            "IE/IR/ops.cpp",
+            "strided slice (ConvertVariadicSplitToStridedSlice target, convert_variadic_split_to_strided_slice.cpp:70)",
+        ),
+        D::new(
+            "IE",
+            "VariadicSplit",
+            "IE/ops/data_movement.td def IE_VariadicSplitOp",
+            "IE/IR/ops.cpp",
+            "variadic split (ConvertVariadicSplitToStridedSlice source)",
+        ),
+        D::new(
+            "IE",
+            "PermuteCast",
+            "IE/ops/specialized.td def IE_PermuteCastOp",
+            "IE/IR/ops.cpp",
+            "layout cast (ConvertMatMulToConv wrapper, convert_matmul_to_conv_and_permutecast.cpp:136)",
+        ),
+        D::new(
+            "IE",
+            "MaxPool8",
+            "IE/ops/pooling.td def IE_MaxPool8Op",
+            "IE/IR/ops.cpp",
+            "opset8 max pooling (the mnist-12 import spelling)",
+        ),
+        D::new(
+            "IE",
+            "AffineReshape",
+            "IE/ops/shape_manipulation.td def IE_AffineReshapeOp",
+            "IE/IR/ops.cpp",
+            "affine reshape (view-like chain pass target)",
         ),
     ]
 }
