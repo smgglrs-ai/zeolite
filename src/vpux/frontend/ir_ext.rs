@@ -253,6 +253,13 @@ impl IeModule<'_> {
                     .collect();
                 let tys: Vec<NdType> = op.result_types.iter().map(lower_type).collect();
                 let sop = b.create(op.name.clone(), operands, tys, body);
+                // createLayerLocation's FusedLoc — carried as the
+                // location-string form (the layer NAME; appendLoc chains
+                // append ".suffix" — utils/rewriter.cpp:450-461). The
+                // node_type half of the FusedLoc metadata is not carried:
+                // it is only read back by name-extraction utilities
+                // (later waves model it if a consumer needs it).
+                b.ctx().op_mut(sop).loc = Some(op.loc.name.clone());
                 for (k, v) in &op.attrs {
                     let attr = match v {
                         IeAttr::Unit => crate::vpux::ir::Attribute::Unit,
@@ -263,6 +270,20 @@ impl IeModule<'_> {
                         },
                         IeAttr::I64Array(xs) => crate::vpux::ir::Attribute::IntArray(xs.clone()),
                         IeAttr::Str(s) => crate::vpux::ir::Attribute::Str(s.clone()),
+                        // const.ContentAttr — the Opaque print form rides
+                        // as "content"; the raw byte window rides as
+                        // "content_bytes" (the payload isSplat/clamp and
+                        // the const-folding waves read).
+                        IeAttr::Content(c) => {
+                            b.ctx().set_attr(
+                                sop,
+                                "content_bytes",
+                                crate::vpux::ir::Attribute::Bytes(c.as_slice().to_vec()),
+                            );
+                            // keep the pre-Bytes print form
+                            // ("Content(Content(N bytes @ off))")
+                            crate::vpux::ir::Attribute::Opaque(format!("Content({c:?})"))
+                        }
                         other => crate::vpux::ir::Attribute::Opaque(format!("{other:?}")),
                     };
                     b.ctx().set_attr(sop, k, attr);

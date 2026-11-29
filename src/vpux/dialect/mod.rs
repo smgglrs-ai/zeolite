@@ -4,3 +4,4 @@
 //! carries the op BEHAVIOR the passes build on.
 
 pub mod ie;
+pub mod ie_shape;

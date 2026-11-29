@@ -22,6 +22,12 @@ fire — trigger op/shape absent; the citation is the matcher), **gap**
 (not yet translated — the wave-4 increment list). Entries: m4 / rope /
 gqa / zdec2 / mnist.
 
+## Status (2026-11-29, session 2)
+
+See docs/vpux-wave4-ie-report.md — the session-2 report: the
+dialect-conversion substrate + four passes translated, the corrected
+fire analyses above, the gate table, and the wave-5 handoff.
+
 ## The pinned sequence
 
 ### A. CMX reservation (pipelines.cpp:191-198) — VPU-dialect passes inside the IE pipeline
@@ -55,13 +61,13 @@ gqa / zdec2 / mnist.
 ### G. Initial low-precision transformations (:222, NPU37XX builder) — no FQ anywhere in the corpus; every pattern is FQ-gated. no-op all (still **gap** for the general translation).
 
 ### H. Attention processing (:223, pipelines.cpp:146-168)
-12. IE.convert-gqa-to-attention-dma — **FIRES on gqa** (IE.GroupQueryAttention → the AttentionDMA pattern) — **gap** (top priority: the gqa-rot entry needs the whole attention chain)
+12. IE.convert-gqa-to-attention-dma — **FIRES on gqa** — **TRANSLATED** ✓ (convert_gqa_to_attention_dma.cpp:111-209; the WHOLE chain on the 40XX path — see 18)
 13. IE.optimize-quantization-for-attention — no-op (no FQ) — gap
 14. IE.convert-sdpa-to-flash-sdpa — no-op (no SDPA; deepseek-only) — gap
 15. IE.resolve-strided-slice — no StridedSlice yet at this point (zdec2's IE.Split is not converted) — no-op — gap
 16. IE.fuse-attention / fuse-sdpa — gated on `enableConvertToAttention` (the 40XX default-hw setup does NOT set it; DefaultHWOptions40XX → false per .td default) → skipped. **On gqa the DECOMPOSE path is what runs** (40XX has no native SDPA — forceAttentionDecomposition=true)
 17. IE.adjust-qkv-transpose-for-unroll-sdpa — gap (gqa path)
-18. IE.decompose-attention (force=true) — **FIRES on gqa** (decomposes to the MatMul/SoftMax/MatMul form) — **gap** (with 12, the gqa-rot critical path)
+18. IE.decompose-attention (force=true) — **no-op on the corpus, CORRECTED (2026-11-29 session 2)**: the pass matches ONLY IE::AttentionOp (decompose_attention.cpp:793), which never exists after member 12 converted the GQA to AttentionDMA — the walk finds nothing. Still **gap** for the general translation.
 19. IE.reshape-matmul-inputs — **TRANSLATED**. Corpus: InputsTo2D no-op (all matmul operands ≥2D); SoftMaxTo4D no-op (zdec2 softmax inputs are rank-4 [1,2,8,8] or not reshape-of-matmul). enableGroupedMatMul=false on 40XX (passes.td:6186 default; no overwrite in NPU40XX setup) → TransposeInputs/CollapseBatch/To4D do not run.
 
 ### I. Initial transformations (:224, pipelines.cpp:147-195)
@@ -86,14 +92,14 @@ gqa / zdec2 / mnist.
 - canonicalizer (:459) — gap
 
 ### K. AdjustShape (pipelines.cpp:201-207)
-- **convert-nce-ops-to-4d: FIRES everywhere with sub-4D NCE ops** — m4 (MatMul 2D), zdec2 (2D matmuls), mnist (post-reshape shapes) — **gap, PRIORITY** (the Reshape-insertion pass that 4D-ifies the compute graph)
+- **convert-nce-ops-to-4d: TRANSLATED** ✓ — and a **PROVEN corpus no-op, CORRECTED (2026-11-29 session 2)**: the pass targets Convolution/Group/TransposedConvolution with 3D inputs and MaxPool/AvgPool — the corpus convs are all 4D and its pools are IE.MaxPool8Op (a DIFFERENT op, outside the target). The earlier "FIRES on m4 (MatMul 2D)" analysis was wrong: MatMul is not an NCE op for this pass (that is convert-shape-to-4d's job).
 - reshape-max-pool, adjust-maxpool-input-shape (mnist MaxPool shape handling — may fire), adapt-shapes-for-scale-shift, resolve-strided-slice: gap
 
 ### L. SplitLargeOps (pipelines.cpp:462-468) — conv3d/interpolate/avgpool-exclude-pad/large-kernels/dynamic-dequant: no-op on corpus — gap
 
 ### M. ConvertToEfficientOps (pipelines.cpp:470-507)
 - convert-divide-to-multiply, reassociate-multiply: no-op (no Divide) — gap
-- **convert-shape-to-4d (:477, and again at :250 with enableShapeVerification=true): FIRES on every entry** (the universal 4D-ification: 1219 l, dialect-conversion over all IE ops) — **gap, THE priority** (the single biggest lever; see §Sub-increments)
+- **convert-shape-to-4d (:477, and again at :250 with enableShapeVerification=true): FIRES on every entry** — **TRANSLATED** ✓ (4972 l, not 1219 — the inventory's line count was stale; the dialect-conversion driver substrate + the machinery + the corpus-exercised converters are in; the specialized converters for ops whose legality says illegal are LOUD stubs). Measured: zdec2 R 8→72 / C 20→33, m4 +4R +1C, mnist +6R +3C, gqa-rot +3R +2C, rope no-op — derivations in the gate + docs/vpux-wave4-ie-report.md.
 - convert-gather-elements, convert-to-spatial-op, convert-subtract-to-add, swap-transpose-concat, convert-split-concat-to-affinereshape, convert-branches-concat-to-conv, swap-operations (zdec2 Multiply/Transpose swaps — may fire), swap-pad, fuse-scale, broadcast-input-for-add, convert-grn-to-normalize-l2, convert-to-scale-shift (zdec2 RoPE multiplies with 1×C constants? the corpus muls are same-shape → no-op; mnist Add with bias vector — the Add bias form, not Multiply → no-op), resolve-scatter-update-by-transpose, convert-groupconv-to-conv, convert-d2s-to-transposed-conv, swap-d2s-scale-shift, convert-reverse-to-dw-conv: gap (mostly no-op on corpus)
 - adjust-for-vpu (pipelines.cpp:377-408): the legalized-conversions list — all conv/transposed-conv/pad/scatter/d2s/s2d classes absent from the corpus → no-op — gap
 - handle-hyper-parameters (pipelines.cpp:509-518): mnist convs are 5x5/stride-1/pad-2 — within limits → no-op; zdec2 no convs — gap
@@ -119,12 +125,12 @@ gqa / zdec2 / mnist.
 
 ## Sub-increment list (priority order for the next wave-4 sessions)
 
-1. **convert-shape-to-4d** (1219 l) — fires on every entry; the Reshape/4D geometry everything downstream keys on
-2. **convert-precision-to-fp** (800 l) + const.ContentAttr clamp/cast — mnist's f32→f16
-3. **the gqa attention chain**: convert-gqa-to-attention-dma → decompose-attention — the gqa-rot entry
-4. **convert-nce-ops-to-4d** + adjust-layouts/propagate-transpose/propagate-affine-reshape — the zdec2/mnist layout geometry
-5. **batch-op-processing (MatMulInputsTo2d)** — zdec2's 4D attention matmuls (needs VPU::MatMulOp::isSupported)
-6. **the canonicalizer fold hooks** — const-dialect dataflow + IE op folds (the biggest MLIR-infra surface; byte-relevant through const folding)
-7. expand-activation-channels + align-dimensions-for-dpu — mnist channel padding
-8. remove-view-like-ops-chain + uniquify-similar-ops — zdec2 reshape chains
-9. The recorded no-op long tail (verify + translate the matchers so the no-ops are PROVEN, not assumed): ~120 passes whose trigger ops the corpus lacks
+1. **convert-shape-to-4d** — DONE ✓ (2026-11-29 session 2)
+2. **convert-precision-to-fp** — DONE ✓ (mnist const 8→14: the 6 f32 data consts fold into f16 consts; the i64 shape consts are untouched; the dead f32 originals stay)
+3. **the gqa attention chain** — DONE ✓ (convert-gqa-to-attention-dma IS the whole chain on 40XX; decompose-attention is a provable no-op post-conversion)
+4. **convert-nce-ops-to-4d** — DONE ✓ (proven corpus no-op) + adjust-layouts/propagate-transpose/propagate-affine-reshape — STILL OPEN (the next session's target)
+5. **batch-op-processing (MatMulInputsTo2d)** — still open, wave-5-blocked (VPU::MatMulOp::isSupported)
+6. **the canonicalizer fold hooks** — still open (the createOrFold identity/const folds landed with items 1-2; the greedy-canonicalizer patterns did not)
+7. expand-activation-channels + align-dimensions-for-dpu — open
+8. remove-view-like-ops-chain + uniquify-similar-ops — open
+9. The recorded no-op long tail — open
