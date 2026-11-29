@@ -111,10 +111,11 @@ pub fn build_memory_allocation_pipeline(options: &Arch40xxDefaultHwOptions) -> V
         "VPUIP.QueryArgsAllocationAnalysis",
         "dialect/VPUIP/transforms/passes/query_args_allocation_analysis.cpp",
     ));
-    v.push(gap(
-        "VPUIP.StaticAllocationDDR",
-        "dialect/VPUIP/transforms/passes/static_allocation.cpp (DDR variant)",
-    ));
+    // :50-52 — StaticAllocationDDR (TRANSLATED, wave 10 — the
+    // buffer.DDR owner: the linear-scan offsets + StaticAlloc rewrite)
+    v.push(BackendEntry::Pass(Box::new(
+        crate::vpux::backend::vpux_ip::static_allocation::StaticAllocationDDRPass,
+    )));
     let _ = options;
     v
 }

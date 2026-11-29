@@ -252,7 +252,10 @@ fn zattn_m4_crosses_the_tail_with_the_io_dmas() {
             ("VPURT.DeclareVirtualBarrier".to_string(), 4),
             ("builtin.module".to_string(), 1), // @VPU.SW
             ("const.Declare".to_string(), 1),
-            ("memref.alloc".to_string(), 2),
+            // WAVE 10: StaticAllocationDDR ran — both memref.allocs
+            // are VPUIP.StaticAlloc with the linear-scan offsets (the
+            // io-copy buffer at 0, the kernel output at 1024)
+            ("VPUIP.StaticAlloc".to_string(), 2),
         ]),
         "the m4 post-tail inventory — full map: {inv:?}"
     );
@@ -354,7 +357,6 @@ fn the_m4_fire_analysis_report() {
     // minus the translated AddFinalBarrier, the WLM machinery)
     for expected in [
         "VPUIP.FeasibleAllocation",
-        "VPUIP.StaticAllocationDDR",
         "VPUIP.ConvertAllocationsToDeclarations",
         "VPUIP.ConvertFuncArgsToDeclarations",
         "VPUIP.UnrollSwKernel",
