@@ -350,3 +350,106 @@ FFN proven standalone. What remains to the real 1.5B layer is the
 boundary crack (a fill-scheduling change that lets the FFN chains'
 fills drain during the attention), the remaining 27 layers + lm_head,
 and int4-on-the-wire.
+
+## 9. The multi-layer model — stage 16 (from "a layer" to "a model")
+
+**LANDED (2026-11-29).** `zeolite model --layers L --steps N` chains L
+full-width Qwen layers: layer i's output IS layer i+1's input, each
+layer with its OWN weights and its OWN KV window, every layer-step
+verified bit-exactly against the chained CPU reference. **L=2 and L=4
+gate PASS** (all 6 outputs per layer per step + every layer's
+kv_history bit-exact, random fractional f16 tokens, run twice
+identical), at **~4.6–4.8 ms/layer-submit NPU** — linear in L
+(~18.6 ms/step at L=4).
+
+### 9.1 The composition design — SEQUENTIAL BLOBS
+
+The full-width layer uses 98.7% of the CMX workspace (cursor
+0x1536C0 of the 0x168000 limit = 1,388,224 of 1,474,560 B; headroom
+86,336 B) and 204 virtual barriers on the 96-id pool. Multi-layer
+composition was evaluated both ways:
+
+- **(a) SEQUENTIAL BLOBS (the design, green)**: L graphs, one per
+  layer, L execute calls per step — the host feeds layer i's
+  `layer_out` as layer i+1's `token` input between submits (a 3-KB
+  device→host→device copy; the reference chain consumes the same
+  device-computed values, so every per-layer gate is exact regardless
+  of the chain). This is how the real system handles
+  NPU-memory-constrained models — one layer's working set resident at
+  a time, the weights re-streamed per layer per step (~66 MB/layer/
+  step through the shared-in-design 540-KB slot pair). Host state per
+  layer: one KV window BO (8 KB here); the cos/sin/mask schedules are
+  shared (position-dependent only).
+- **(b) ONE BLOB with L layers: INFEASIBLE at full width, on two
+  independent measured constraints.** (1) **CMX**: a second in-blob
+  layer adds ~180 KB — its activation set (~100 KB: q_rot, the three
+  score blocks, probs, pv, res1, xn2, the 2×7040 up/swish pair, down,
+  out) + its invariant/variant lists (176 × 576 B ≈ 82 KB, measured
+  0xC4A0 + 0x7D20) + SHV task structures (~4 KB) — against the
+  86,336-B headroom; the KG slot pair is shared (weights stream
+  sequentially) so slots do NOT multiply, but the overage is ~2×.
+  Reclaiming it means shrinking the slot pair below ~490 KB, which
+  drops the max Wup chunk 176→160 and pushes the FFN to 92 chunks —
+  past the **88-chunk in-layer streaming boundary** (§8.3 item 6), the
+  second, independent blocker (already AT 88 at the maximum legal
+  intermediate 7040). The barrier count is NOT the binding constraint:
+  204×L virtual ids on the 96-id pool need ⌈(204L−96)/92⌉ reuse
+  rounds, which the firing-order `next_same_id` mechanism supports in
+  principle. Sequential blobs is the honest fallback — and the real
+  system's own shape.
+
+### 9.2 The per-layer weights — the salt
+
+`QwenLayerSpec::salt` (the layer index) mixes a per-layer key
+(`lkey(salt) = salt·0x9E3779B9`, XOR-identity at 0) into every
+deterministic weight generator: the Wq/Wk shared signed permutation
+(shifted by `salt·104729 mod hd` — still bijective; the head-block ==
+group-block equality that carries the dominance contract reads the
+SAME function on both sides), the Wv/Wo signs, and the Wup/Wdown hash
+mixers. Every algebraic contract is salt-invariant (pinned by tests);
+salt 0 is bit-identical to the single-layer emitters, so all prior
+blobs and gates are unchanged.
+
+### 9.3 The numerics of the chain (why random f16 composes)
+
+The RMSNorm at every layer boundary is self-balancing: whatever
+magnitude layer i's residual stream carries (measured: res2 lands in
+±[1, 30] from the ±[0.25, 2] token class), `xn1 = x·ir·256` with
+`ir = f16(1/√Σx²)` returns the normed row to the same ±[1.6, 13] band
+(the layer-full --random class), so every layer's scores, swish args
+and FFN products stay inside the pinned kernel domains — no integer
+data contract is needed at any depth. The softmax is genuinely
+fractional (not one-hot) on this data; the pinned expf models carry it
+bit-exactly.
+
+### 9.4 The gates (all on /dev/accel/accel0)
+
+| gate | result |
+|---|---|
+| (a) `model --layers 2 --steps 8` | **PASS** — 16/16 layer-steps ALL 6 outputs BIT-EXACT, both layers' kv_history 4096/4096 BIT-EXACT, run twice identical, ~4.8 ms/layer-submit NPU |
+| (b) `model --layers 4 --steps 8` | **PASS** — 32/32 layer-steps + 4×kv_history BIT-EXACT, ~4.6 ms/layer-submit (~18.6 ms/step), linear in L |
+| no-regression | layer-full --steps 8, layer --steps 8 (plain + --random), layer-prefill (--prompt 4 --hist 2, --prompt 4 --steps 4), exec / exec-dpu / exec-dpu-gen / exec-dpu-zgroup / exec-dpu-mm / exec-shave / exec-shave-act / exec-softmax / exec-attn / exec-rope / decode / copy / copy2 / copy3 PASS; all compile fixtures + mnist_full (--exec / --npu-head / --image 0-7) PASS; `zeolite blob` sha256 unchanged (795525b2f699354495325f8232216045608c064dcd60e1f0627be7401ec46c96); 370 tests green; fmt clean |
+
+### 9.5 What the MODEL needs beyond this
+
+1. **The embedding + lm_head**: a token-embedding lookup (a DMA/gather
+   from a DDR table — no compute) and the final
+   hidden→vocab projection (a streamed GEMV exactly like Wq, N=vocab
+   ≈ 151k → ~1182 chunks... needs the chunk-boundary crack or a
+   K-split pane strategy; the mechanics are all proven).
+2. **The 88-chunk boundary crack** (§8.3 item 6): a fill-scheduling
+   change that lets the FFN chains' weight fills drain during the
+   attention — the gate to the real 8960 intermediate AND to fewer,
+   larger chunks at lm_head width.
+3. **int4-on-the-wire** (the gap doc §3.4): the weight-stream traffic
+   is the per-step cost driver (~66 MB/layer/step); int4 weights halve
+   it. The KG table's sparse-map word already carries the sparsity
+   machinery the NCE supports.
+4. **L=28** (the real model): purely mechanical from here — 28 graphs,
+   ~530 MB of blob constants, ~4.7 ms × 28 ≈ 130 ms/step projected at
+   the measured per-layer rate (the debug-build host reference, not
+   the NPU, is the current wall).
+5. **Prefill at depth**: `layer-prefill`'s M>1 chunk machinery is
+   M=1-only under streaming (the oracle schedule constraint); a
+   multi-layer prefill needs either the M>1 streamed form or L×M=1
+   submits per prompt token.

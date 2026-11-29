@@ -883,7 +883,10 @@ fn main() {
                 "--steps {steps} exceeds the max_seq {} window (the static-shape contract)",
                 spec.max_seq
             );
-            assert!(layers >= 2, "a model needs at least 2 layers (use layer-full for 1)");
+            assert!(
+                layers >= 2,
+                "a model needs at least 2 layers (use layer-full for 1)"
+            );
             let ctx = open_vpu_context("model");
             let ok = run_model_gate(&ctx, &spec, layers, steps);
             println!(
@@ -3335,8 +3338,8 @@ fn run_model_gate(
         build_layer_blob, layer_cos_row, layer_mask_rows, layer_reference_chunk, layer_sin_row,
         LAYER_INPUT_COS, LAYER_INPUT_KV, LAYER_INPUT_KV_SLOT_K, LAYER_INPUT_KV_SLOT_V,
         LAYER_INPUT_MASK, LAYER_INPUT_SIN, LAYER_INPUT_TOKEN, LAYER_OUTPUT_ATTN,
-        LAYER_OUTPUT_DBG_PROBS, LAYER_OUTPUT_DBG_SCORES, LAYER_OUTPUT_LAYER,
-        LAYER_OUTPUT_NEW_KV, LAYER_OUTPUT_RES1,
+        LAYER_OUTPUT_DBG_PROBS, LAYER_OUTPUT_DBG_SCORES, LAYER_OUTPUT_LAYER, LAYER_OUTPUT_NEW_KV,
+        LAYER_OUTPUT_RES1,
     };
 
     let h = spec.hidden();
@@ -3422,9 +3425,7 @@ fn run_model_gate(
         // bind layer l's arguments: its OWN window, the shared
         // carrier/token buffers, the per-step slot anchors at
         // position t
-        let bind_args = |graph: &mut zeolite::elf_parser::Graph,
-                         kv_ptr: *mut c_void,
-                         t0: usize| {
+        let bind_args = |graph: &mut zeolite::elf_parser::Graph, kv_ptr: *mut c_void, t0: usize| {
             let props: Vec<zeolite::elf_parser::GraphArgumentProperties> =
                 graph.argument_properties().to_vec();
             for (i, prop) in props.iter().enumerate() {
@@ -3495,9 +3496,7 @@ fn run_model_gate(
         // each layer's REFERENCE the input the hardware actually saw
         // (the device-computed layer_out of the previous layer) so
         // every per-layer gate is exact regardless of the chain
-        let mut shadows: Vec<Vec<u16>> = (0..layers)
-            .map(|_| vec![0u16; spec.kv_elems()])
-            .collect();
+        let mut shadows: Vec<Vec<u16>> = (0..layers).map(|_| vec![0u16; spec.kv_elems()]).collect();
         let seed = std::env::var("ZEOLITE_ATTN_SEED")
             .ok()
             .and_then(|v| u32::from_str_radix(v.trim_start_matches("0x"), 16).ok())
@@ -3645,9 +3644,7 @@ fn run_model_gate(
                     }
                 }
                 if layer_ok {
-                    println!(
-                        "  step {t} layer {l}: ALL 6 outputs BIT-EXACT ({dt:?} NPU job)"
-                    );
+                    println!("  step {t} layer {l}: ALL 6 outputs BIT-EXACT ({dt:?} NPU job)");
                 } else {
                     step_ok = false;
                 }

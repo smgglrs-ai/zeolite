@@ -1,7 +1,10 @@
 //! THE TRANSFORMER LAYER — LLM ladder rung 5 (the RUNG GATE): one full
 //! Qwen-class decoder layer assembled from the rungs 1-4 primitives, on
 //! the NPU, every output verified bit-exactly. `src/workload_layer.rs`
-//! + the `zeolite layer --steps N` host loop.
+//! + the `zeolite layer --steps N` host loop. Stage 16 chains L of
+//! these into a MODEL (`zeolite model --layers L`): the spec's `salt`
+//! field gives every layer its own weights (see the salt notes on
+//! `QwenLayerSpec`); docs/layer.md §9 is the multi-layer report.
 //!
 //! ## 1. The layer, as emitted
 //!
@@ -4297,8 +4300,7 @@ mod tests {
         assert_eq!(QwenLayerSpec::full_width().salt, 0);
         // (b) the weights differ across layers (some entry flips)
         assert!(
-            (0..h * h)
-                .any(|i| layer_wq(&s0, i / h, i % h) != layer_wq(&s1, i / h, i % h)),
+            (0..h * h).any(|i| layer_wq(&s0, i / h, i % h) != layer_wq(&s1, i / h, i % h)),
             "salted Wq must differ from salt-0 Wq"
         );
         // (c) Wq/Wk: signed permutations — each row exactly one nonzero
@@ -4317,9 +4319,7 @@ mod tests {
                 let g = n / hd;
                 let r = n % hd;
                 let head = g * spec.heads_per_group(); // first Q head of the group
-                let q_row: Vec<f32> = (0..h)
-                    .map(|k| layer_wq(spec, head * hd + r, k))
-                    .collect();
+                let q_row: Vec<f32> = (0..h).map(|k| layer_wq(spec, head * hd + r, k)).collect();
                 assert_eq!(row, q_row, "Wk group block == Wq head block (salted)");
             }
             // (d) Wup: <= 8 integer nonzeros per row
@@ -4389,8 +4389,28 @@ mod tests {
         let cos = layer_cos_row(&s0, 0);
         let sin = layer_sin_row(&s0, 0);
         let mask = layer_mask_rows(&s0, 0, 1);
-        let out0 = layer_reference_chunk(&s0, 0, 1, &[x.clone()], &mut kv0, &[cos.clone()], &[sin.clone()], &mask, false);
-        let out1 = layer_reference_chunk(&s1, 0, 1, &[out0.1.clone()], &mut kv1, &[cos], &[sin], &mask, false);
+        let out0 = layer_reference_chunk(
+            &s0,
+            0,
+            1,
+            &[x.clone()],
+            &mut kv0,
+            &[cos.clone()],
+            &[sin.clone()],
+            &mask,
+            false,
+        );
+        let out1 = layer_reference_chunk(
+            &s1,
+            0,
+            1,
+            &[out0.1.clone()],
+            &mut kv1,
+            &[cos],
+            &[sin],
+            &mask,
+            false,
+        );
         // the two layers computed different transforms on their own
         // inputs; the chain output differs from layer 1's
         assert_ne!(out0.1, out1.1, "salted layers must transform differently");

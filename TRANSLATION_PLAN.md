@@ -588,6 +588,37 @@ exec*, decode, copy*, 17 compile fixtures + mnist_full (--exec/
 (795525b2f699354495325f8232216045608c064dcd60e1f0627be7401ec46c96);
 367 tests green; fmt clean.
 
+## Stage 16-multilayer — THE MULTI-LAYER TRANSFORMER (from "a layer" to "a model")
+
+**LANDED (2026-11-29).** `zeolite model --layers L --steps N` (the full
+report: docs/layer.md §9): L chained full-width Qwen layers — layer
+i's output IS layer i+1's input, each layer with its OWN weights (the
+`QwenLayerSpec::salt` layer-index key: every deterministic weight
+generator salted, every algebraic contract salt-invariant, salt 0
+bit-identical to the single-layer emitters) and its OWN KV window
+(maintained end-to-end by that layer's blob in-graph appends).
+COMPOSITION: SEQUENTIAL BLOBS — L graphs, L executes per step, the
+host feeds layer i's layer_out as layer i+1's token between submits
+(the real system's own NPU-memory-constrained shape; the one-blob
+alternative is measured infeasible at full width on two independent
+constraints — CMX headroom 86,336 B vs ~180 KB per extra in-blob
+layer, and the 88-chunk FFN streaming boundary already at its maximum
+— see §9.1 for the budget math). Gates (on /dev/accel/accel0): L=2
+and L=4 at full width (hidden 1536, 12/2 GQA, hd 128, inter 7040) —
+every layer-step ALL 6 outputs + every layer's kv_history BIT-EXACT
+vs the chained CPU reference, random fractional f16 tokens (the RMS
+self-balancing argument in §9.3: the chain needs no integer data
+contract at any depth), run twice identical, ~4.6-4.8 ms/layer-submit
+NPU (linear in L). No-regression: layer-full --steps 8, layer --steps
+8 (plain + --random), layer-prefill (both modes), all exec*, decode,
+copy*, all compile fixtures + mnist_full (--exec/--npu-head/--image
+0-7), `zeolite blob` sha256 unchanged
+(795525b2f699354495325f8232216045608c064dcd60e1f0627be7401ec46c96);
+370 tests green; fmt clean. What the MODEL still needs: the embedding
++ lm_head, the 88-chunk boundary crack (gates both the real 8960 FFN
+and lm_head-width streaming), int4-on-the-wire, L=28 (mechanical),
+prefill-at-depth (§9.5).
+
 ## Stage 9 — SHAVE (act-kernel) compute (beyond the translation plan)
 
 
