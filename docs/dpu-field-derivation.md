@@ -1067,17 +1067,52 @@ blob (per-tensor u4-zp8 weights, scale 2^-2) is pinned as the fixture
   table scale word, the wmode delta; `matmul_reference_impl` models
   the dequantized-code numerics). Selected by `ZEOLITE_MM_I4` on
   `exec-dpu-mm`.
-- **Derived only (the hardware gates, NOT run this session)**:
+- **Derived only (the hardware gates — the stage17-int4 recorded
+  follow-ups, BOTH RUN AND PASSED stage22-qkv)**:
   1. `ZEOLITE_MM_I4=1 ZEOLITE_MM_SPEC=256x64 cargo run -- exec-dpu-mm`
-     — the first int4 hardware gate: [1,256]x[256,64] with i4 weights
-     (scale 2^-8), verified against the dequantized-code CPU
-     reference. The DPU-side decode model it tests: MAC on the
-     sign-extended i4 code, scale applied by the PPE FP pipeline after
-     the accumulation (out = f16(acc·s) — the bias/s pre-division
-     implies scale-after-bias; bias is 0 in this gate).
-  2. The bias/s semantics: a follow-up gate with a nonzero bias
-     (out = f16((acc + bias/s)·s)) — needs a bias-carrying emitter
-     variant (the conv emitter's KG word 3 already does this for f16).
+     — the int4 hardware gate (dequantized-code CPU reference,
+     bit-exact at the integer input class).
+  2. The bias/s semantics — **RESOLVED (stage22-qkv, "The KG word-3
+     bias" below)**: the DPU applies the bias BEFORE the scale,
+     `out = (acc + bias/s)·s`, hardware-pinned by the order
+     discriminator.
+
+## The KG word-3 bias (stage22-qkv)
+
+The PPE FP pipeline's bias/scale ORDER, derived and hardware-pinned:
+
+- **Compiler citation**: `getBiasFunc`
+  (nce_sparsity.cpp:34-105) pre-divides the bias by the filter's
+  quantized scale before storing it in word 3 (:92-99) — a division
+  that only produces the intended effective bias if the hardware
+  applies the scale AFTER the bias add. For f16 in/out with
+  non-quantized weights (the layer blob's class) the stored word is
+  the bias VERBATIM and word 2 is 1.0.
+- **Hardware probe** (the discriminator — f16 weights so the i4 class
+  does not own the scale word, deterministic-integer inputs so both
+  candidate orders are exactly representable in f16):
+  `ZEOLITE_MM_BIAS=3 ZEOLITE_MM_SCALE=0.25 ZEOLITE_MM_SPEC=256x64
+  zeolite exec-dpu-mm` writes word 3 = 3.0 and word 2 = 0.25; the two
+  candidate orders differ by b·(1−s) = 2.25. Result: **M1
+  `(acc + bias)·scale` matches 64/64 BIT-EXACT; M2 `acc·scale + bias`
+  matches 0/64** — the DPU implements M1, bias BEFORE scale.
+  The i4-class corollary (word 3 = b/s per the compiler, word 2 =
+  s = 2^-8): `ZEOLITE_MM_I4=1 ZEOLITE_MM_BIAS=3` — 64/64 BIT-EXACT
+  under `out = f16((acc + b/s)·s)`, i.e. effective bias exactly b.
+  The bare i4 gate (`ZEOLITE_MM_I4=1`, bias 0) is likewise 64/64
+  BIT-EXACT — the int4 format's first hardware gate.
+- **Staged plumbing gate** (s = 1, both orders coincide — isolates the
+  word-3 path): `ZEOLITE_MM_BIAS=5 ZEOLITE_MM_SPEC=256x64` — 64/64
+  BIT-EXACT vs the CPU reference.
+- **K-split caveat**: each K-split partial applies its own PPE
+  post-op, so a bias on a split-K GEMM would be added once per
+  partial — the mm emitter REJECTS bias on split-K layers (the layer
+  blob's q/k/v are K=1536, unsplit; Wdown is split but bias-free).
+- **The layer application** (docs/real-weights.md §10): Wq/Wk/Wv KG
+  entries carry the real bf16→f32 biases (q/k rope-permuted like
+  their rows), the CPU reference adds the same f32 bias pre-round —
+  both sides identical, `layer-real`/`model-real`/`token-real`/
+  `prompt-real` gated.
   3. The nibble order + wmode are byte-pinned against the real
      compiler, so a gate failure would localize to the PPE
      scale/bias-order model alone.

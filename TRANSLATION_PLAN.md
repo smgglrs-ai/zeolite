@@ -1550,3 +1550,42 @@ host GEMV. Full record: docs/layer.md §8.7 + docs/real-weights.md §8.
 - **The headline**: host head 2212 ms/step → NPU 19 ms/step (116x);
   end-to-end NPU compute ~156 ms/step at L=28 — the wall is now the
   CPU reference chain (verification overhead), not the pipeline.
+
+## Stage 22-qkv — THE QKV BIASES (the KG word-3 PPE path, real-model
+## correctness complete)
+
+**LANDED (2026-11-29, branch stage22-qkv).** The last *correctness*
+modification on the real-model list retired: DeepSeek-R1-Distill's
+trained q/k/v biases applied identically to the NPU layer blob (KG
+table word 3) and the CPU reference (f32 accumulator add pre-round).
+Full record: docs/real-weights.md §10, docs/layer.md §8.8,
+docs/dpu-field-derivation.md "The KG word-3 bias (stage22-qkv)".
+
+- **The DPU bias/scale order, HARDWARE-PINNED** (the stage17-int4
+  derived-only follow-up): the PPE FP pipeline computes
+  `out = (acc + word3)·word2` — bias BEFORE scale. The exec-dpu-mm
+  discriminator (f16 weights, word3=3, word2=0.25, integer inputs so
+  both orders are exactly representable): M1 64/64 BIT-EXACT, M2 0/64.
+  Citations: getBiasFunc nce_sparsity.cpp:34-105 (pre-division
+  :92-99), getWeightsTable :204-260. The i4 corollary (word3 = b/s)
+  and the bare i4 gate also 64/64 bit-exact — the int4 format's first
+  hardware gates.
+- **The wiring**: q/k biases rope-permuted like their rows (test-pinned
+  vs the raw bf16); streamed and resident KG entries carry the
+  physical row's bias; `ZEOLITE_REAL_NO_BIAS=1` is the both-sides A/B
+  bisect; the pseudorandom path keeps word 3 = 0 (blob sha256
+  UNCHANGED).
+- **The envelope recharacterization**: the biases peak the attention
+  (scores ±61 vs the bias-free ~0), the softmax amplifies the 1-ulp
+  score noise to 30-55 probs ulps BY CONSTRUCTION — the probs sub-bar
+  is now the score-relative bound `2 + 1024·(e^(Σ|δ|)−1)` (degenerates
+  to the old max-2 bar in the small-score regime; the bias-free A/B
+  passes the ORIGINAL bar unchanged — no emitter regression).
+- **Gates**: layer-real PASS ×2; token-real/model-real --layers 28
+  PASS (argmax / 224-layer-step envelope); prompt-real 8/8 argmax
+  MATCH — the bias CHANGES predictions (bias-free predicted
+  ` Once→upon→a→time→reaching`, biased predicts `,` each step — greedy
+  degeneracy of the windowed prefix, reference agreement is the gate);
+  the full battery + 654 tests + fmt green.
+- **Timing**: none measurable (5.8 ms/step layer, 4.6-4.9
+  ms/layer-submit L=28, head 19 ms — word 3 rides streamed bytes).

@@ -746,6 +746,41 @@ the ODU output class (the envelope shows it is 1-ulp clean, and the
 argmax gate holds); pane-internal fill/compute overlap was NOT
 pursued (the panes serialize on the shared CMX map by construction).
 
+## 8.8 The qkv biases — stage22-qkv (the KG word-3 PPE path)
+
+The real model's trained q/k/v biases ride the projections' KG table
+word 3 (f32 bits; q/k rope-permuted within head blocks exactly like
+their weight rows so entry e carries the bias of the physical row at
+e); the CPU reference adds the same f32 bias to the accumulator
+before the single f16 round. Full record:
+docs/real-weights.md §10 + docs/dpu-field-derivation.md "The KG word-3
+bias (stage22-qkv)".
+
+- **The DPU order, hardware-pinned**: the PPE FP pipeline applies the
+  bias BEFORE the scale — `out = (acc + word3)·word2` (the
+  exec-dpu-mm discriminator: M1 64/64 bit-exact, M2 0/64 at
+  b·(1−s) = 2.25), exactly what getBiasFunc's pre-division of the
+  bias by the weight scale implies (nce_sparsity.cpp:92-99). On this
+  f16 path word 2 = 1.0 → `f16(acc + bias)`, the stage-11 conv-bias
+  model.
+- **The envelope recharacterization** (layer-real's probs sub-bar):
+  the trained biases PEAK the attention — scores reach ±61 where the
+  bias-free class sat near 0 — so the softmax amplifies the
+  irreducible 1-ulp GEMV-order score noise (scores_masked is max 1
+  ulp, CLEANER than bias-free's 375) by e^δ−1 ≈ 3% per lane ≈ 30-55
+  ulp at f16 normal probs. The bar is now score-relative,
+  `2 + 1024·(e^(Σ|δ|)−1)` over the step's differing score lanes: it
+  degenerates to the original max-2-ulp bar in the small-score regime
+  (the bias-free A/B ZEOLITE_REAL_NO_BIAS=1 still passes the ORIGINAL
+  bar) and bounds the amplification in the peaked regime. The
+  within-16-ulp ≥ 0.90 and non-finite-hard bars are UNCHANGED.
+- **Gates**: layer-real (envelope PASS, run twice), model-real
+  --layers 28 (224/224 within bounds), token-real --layers 28 (argmax
+  MATCH), prompt-real (8/8 argmax MATCH — the bias CHANGES the
+  predictions vs the bias-free chain, as expected for a formerly
+  documented modification); the full battery + blob sha256 unchanged.
+  Timing impact: none (word 3 rides bytes that already stream).
+
 ## 9. The multi-layer model — stage 16 (from "a layer" to "a model")
 
 **LANDED (2026-11-29).** `zeolite model --layers L --steps N` chains L

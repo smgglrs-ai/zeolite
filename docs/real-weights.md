@@ -29,7 +29,7 @@ Per the census (docs/llm-npu-gap.md §1.2), confirmed by parse:
   `.../aten::mul/Multiply_1` — found by EDGE WALK (the IR's `<edge>`
   list), not by name (they have none). `model.norm.weight` the same way.
 - **qkv biases**: bf16 Consts, 28 × {1536, 256, 256} — extracted
-  (widened exactly to f32), NOT yet applied (see §5).
+  (widened exactly to f32), APPLIED since stage22-qkv (§10).
 - **RoPE**: the IR's own inv_freq Const `[1,64,1]` (read, not
   recomputed; verified == `10000^(−i/64)` element-wise).
 
@@ -68,7 +68,8 @@ Range reads of layer-0 `q_proj.weight`, a few MB):
    in f32. Gammas round f32→f16 once; cos/sin f64→f16 once. Same on both
    sides. (The real layer-0 gamma carries 12 NEGATIVE values, min
    −0.115 — R1-distill's own trained weights.)
-4. **qkv biases not applied** — see §5.
+4. **qkv biases** — APPLIED (stage22-qkv, §10): the KG word-3 path,
+   hardware-proven, both sides identical. RETIRED as a deviation.
 
 ## 3. Gate outputs — the honest numerics characterization
 
@@ -140,11 +141,10 @@ device layer_out feeds layer l+1's token):
    real 8960 needs ≥ 104 chunks). The standalone rung-1b FFN blob runs
    120 chunks; cracking the boundary (or a multi-job layer split)
    restores 100% of the model.
-2. **The qkv biases** — extracted (bf16 → f32); applying them needs the
-   KG weight-table word-3 bias path (the stage-11 conv-bias mechanism)
-   proven on the GEMV class, plus a PPE-order probe. Recorded
-   follow-up; until then the gates run the model with biases removed
-   (identically on both sides).
+2. **The qkv biases** — **DONE (stage22-qkv, §10)**: the KG weight-table
+   word-3 bias path, hardware-proven on the GEMV class (the order probe:
+   the DPU applies the bias BEFORE the scale), applied identically to
+   blob and reference.
 3. **int4-on-the-wire** — the dequant happens on the host at load
    (the sanctioned first step, gap doc §3.4 option 1); the NCE's
    compressed-weight modes for native int4 KG tables are the separate
@@ -261,11 +261,15 @@ feedback) with the prediction chain matching the same-weights CPU
 reference at every step, on real tokenizer-encoded prompts.
 
 MODIFIED/PENDING (each applied IDENTICALLY to blob and reference):
-1. **FFN width 7040 of 8960** (78.6%) — the 88-chunk in-layer streaming
-   boundary; the full-width FFN is hardware-proven standalone. The
-   un-truncation is the other branch's mission and needs only a
-   constant here.
-2. **qkv biases not applied** (§5.2).
+1. ~~**FFN width 7040 of 8960** (78.6%)~~ — **RETIRED (stage 21, the
+   ring crack)**: every gate runs the full 8960 FFN
+   (`layer-real`/`model-real` print FFN 8960/8960; the truncation code
+   is identity at 8960 and only activates under the
+   ZEOLITE_LAYER_INTER=7040 historical bisect).
+2. ~~**qkv biases not applied** (§5.2)~~ — **RETIRED (stage22-qkv,
+   §10)**: the real biases ride the KG word 3 on the NPU and the f32
+   accumulator add in the reference, both sides identical,
+   hardware-gated.
 3. **The f16 execution class** + the RoPE weight permutation (§2) —
    algebraic identities, not approximations.
 4. **The window is 8 positions** (the static-shape contract) — prompt +
@@ -304,4 +308,108 @@ docs/layer.md §8.7 for the pane math (950 chunks at the proven
   head-to-head": the qkv biases (§5.2), int4-on-the-wire (§5.3), the
   8-position window / prefill-at-depth, and the reference-chain wall
   (verification overhead, not pipeline).
+
+## 10. STAGE 22-QKV — the qkv biases through the KG word-3 PPE path
+
+**LANDED (2026-11-29).** The last *correctness* modification on the
+real-model list: DeepSeek-R1-Distill-Qwen-1.5B's trained q/k/v biases
+(bf16, 28 × {1536, 256, 256}) applied on BOTH sides — the NPU layer
+blob's Wq/Wk/Wv KG tables carry them in descriptor word 3, the CPU
+reference adds the same f32 value to the f32 accumulator before the
+single f16 round. The model is geometrically complete on the QKV path.
+
+### 10.1 The bias-order derivation (citations + the hardware probe)
+
+- **Compiler side** (`npu_compiler`
+  `src/vpux_compiler/src/dialect/VPU/utils/nce_sparsity.cpp`):
+  `getBiasFunc` (:34-105) — for the isFloat path (f16 in/out) with
+  NON-quantized weights the stored word 3 is the bias VERBATIM
+  (filterQuantScales = {1.0}); the pre-division `biasVal /=
+  filterQuantScales[oc]` (:92-99) fires only for quantized weights.
+  `getWeightsTable` (:204-260) writes word 3 = `getBiasFP(oc)`.
+- **DPU side — the order, PINNED ON HARDWARE** (the stage17-int4
+  derived-only follow-up, now gated): with word 2 = s and word 3 = b
+  the PPE FP pipeline computes `out = (acc + b) * s` — the bias is
+  added BEFORE the scale. Evidence: the exec-dpu-mm discriminator
+  (`ZEOLITE_MM_BIAS=3 ZEOLITE_MM_SCALE=0.25 ZEOLITE_MM_SPEC=256x64`,
+  f16 weights, deterministic-integer inputs so both candidates are
+  exactly representable): **M1 `(acc+bias)*scale` matches 64/64
+  BIT-EXACT; M2 `acc*scale+bias` matches 0/64** (they differ by
+  b*(1-s) = 2.25 — far above 1 f16 ulp). This is exactly what the
+  compiler's pre-division implies (storing b/s only makes the
+  effective bias correct under M1), and it retroactively confirms the
+  stage17-int4 derived model `out = (acc + bias/s)*s`.
+- **The staged plumbing gate** (bias path isolated, both orders
+  coincide at s = 1): `ZEOLITE_MM_BIAS=5 ZEOLITE_MM_SPEC=256x64` —
+  64/64 BIT-EXACT NPU vs CPU.
+- On the layer's f16 path the scale word is 1.0, so the DPU computes
+  `f16(acc + bias)` — the same model as the stage-11 chained conv bias
+  (hardware-proven bit-exact there, and the same PPE FP pipeline the
+  layer blob's projections run).
+
+### 10.2 The wiring
+
+- `ov_model::layer_weights`: the q/k bias vectors are PERMUTED within
+  head blocks exactly like their weight rows (physical 2i := logical
+  i, 2i+1 := logical i+hd/2 — the RoPE permutation's bias twin), so
+  `biases[g][n]` is the bias of the row at physical output channel n;
+  v stays natural. Pinned by test against the raw bf16 reads.
+  `ZEOLITE_REAL_NO_BIAS=1` zeroes both sides — the A/B bisect switch.
+- `build_layer_blob_w`: word 3 of every Wq/Wk/Wv KG entry = the f32
+  bits of that entry's physical row's bias (streamed chunks carry the
+  global row's bias; tail entries past `rows` stay 0). The
+  pseudorandom path (rw = None) keeps word 3 = 0 — `zeolite blob`'s
+  sha256 baseline is UNCHANGED
+  (795525b2f699354495325f8232216045608c064dcd60e1f0627be7401ec46c96).
+- `layer_reference_chunk_w`: the q/k/v GEMVs add `bias_at(g, n)` to
+  the f32 accumulator before the f16 round — the PPE order.
+
+### 10.3 The gates (all /dev/accel/accel0, release, run after the
+### device-free check)
+
+- `layer-real` (8 steps, real inputs): envelope WITHIN BOUNDS, PASS,
+  run twice identical. THE HONEST ENVELOPE RECHARACTERIZATION: the
+  trained biases PEAK the attention (scores reach ±61 where the
+  bias-free class sat near 0 — the bias-free A/B
+  ZEOLITE_REAL_NO_BIAS=1 still passes the ORIGINAL bar, proving the
+  emitter path is not regressed). The softmax amplifies the
+  irreducible 1-ulp score noise (scores_masked max 1 ulp, CLEANER
+  than bias-free's 375) by e^δ−1 ≈ 3% per lane — at f16 normal probs
+  (p/ulp(p) ∈ [512,1024)) that is 30-55 ulp BY CONSTRUCTION. The
+  probs sub-bar is now SCORE-RELATIVE: `2 + 1024·(e^(Σ|δ|)−1)` over
+  the step's differing score lanes — it degenerates to the original
+  max-2-ulp bar in the small-score regime and bounds the amplification
+  in the peaked regime (observed max 55 vs bar ~100).
+- `token-real --layers 28 --steps 4` (NPU 3-pane head): every step's
+  argmax MATCHES the biased CPU reference chain; PASS.
+- `model-real --layers 28 --steps 8`: envelope WITHIN BOUNDS on all
+  224 layer-steps; PASS (4.75-4.82 ms/layer-submit, unchanged).
+- `prompt-real` (BOS + "Once upon a time", 8 positions): **8/8 argmax
+  MATCH** vs the biased reference, top-10 overlap 10/10, top-logit
+  deltas ≤ 1e-4. THE BIAS CHANGES PREDICTIONS, as expected for a
+  formerly-documented modification: the bias-free chain predicted
+  ` Once → upon → a → time → reaching` (§6.3); the biased chain
+  predicts `,` (token 11) at every step — greedy-decode degeneracy of
+  the 8-position-window prefix, honestly recorded; the gate is
+  agreement with the biased reference, which holds.
+- No-regression battery: layer, layer-full, layer-prefill, model,
+  token, decode, copy/copy2/copy3, exec, exec-dpu, exec-dpu-gen,
+  exec-dpu-zgroup, exec-dpu-mm, exec-shave, exec-shave-act, exec-rope,
+  exec-softmax, exec-attn, head-real — ALL PASS; all compile fixtures
+  PASS (+ mnist_full_28x28 --npu-head --image 0-31, 32/32);
+  `zeolite blob` sha256 UNCHANGED; 654 tests green; fmt clean.
+
+### 10.4 Timing impact
+
+NONE measurable: 5.8 ms/step layer-real (bias-free 5.85), 4.6-4.9
+ms/layer-submit at L=28, NPU head 19 ms/step — the bias rides the KG
+table bytes that already stream (16 B/entry, word 3 was already
+transferred as zero).
+
+### 10.5 What remains on the real-model list
+
+int4-on-the-wire (§5.3 — the host dequant at load), the 8-position
+window / prefill-at-depth, and the reference-chain wall (verification
+overhead, not pipeline). The FFN width and qkv-bias items are both
+RETIRED — the geometry is complete.
 
