@@ -1210,13 +1210,17 @@ fn main() {
             // FFN chains (their fills bunch up pending behind
             // b_rms2/b_o while the attention runs). The real 8960 FFN
             // needs >= 104 chunks at every CMX-legal slot size — the
-            // maximum legal in-layer FFN is intermediate 7040
-            // (Wup@176 x 40 + Wdown@32 x 48 = exactly 88 chunks,
-            // 78.6% of the real width; the FULL attention block —
-            // hidden 1536, 12/2 heads, hd 128 — is at 100% real dims).
-            // ZEOLITE_LAYER_INTER=8960 restores the real width (and
-            // hits the boundary — the recorded probe).
-            spec.intermediate = 7040;
+            // THE FFN BOUNDARY IS CRACKED (stage 21, the ring
+            // discipline): the full-width 8960 FFN (120 streamed
+            // chunks, barrier span 123 > the old law's 91) runs
+            // in-layer BIT-EXACT — the round-2+ barrier pool now
+            // recycles a 64-real ring with stride 64 (inside the
+            // firmware's config-programming reach) instead of the old
+            // 92-stride map that placed round-2 configs exactly past
+            // it. 8960 is the DEFAULT (the real width); the historical
+            // 88-chunk boundary (intermediate 7040 = 78.6% width) is
+            // restored via ZEOLITE_LAYER_INTER=7040.
+            spec.intermediate = 8960;
             // bisect hook: ZEOLITE_LAYER_INTER / ZEOLITE_LAYER_QH
             if let Ok(v) = std::env::var("ZEOLITE_LAYER_INTER") {
                 spec.intermediate = v.parse().expect("ZEOLITE_LAYER_INTER");
@@ -1349,8 +1353,10 @@ fn main() {
                 );
             };
             if hidden == 1536 {
-                // the in-layer 88-chunk FFN boundary (see layer-full)
-                spec.intermediate = 7040;
+                // the REAL 8960 FFN (the ring crack, stage 21 — see
+                // layer-full); ZEOLITE_LAYER_INTER restores the
+                // historical 7040 truncation
+                spec.intermediate = 8960;
                 if let Ok(v) = std::env::var("ZEOLITE_LAYER_INTER") {
                     spec.intermediate = v.parse().expect("ZEOLITE_LAYER_INTER");
                 }
@@ -1409,7 +1415,7 @@ fn main() {
             // emitter/reference call reads it).
             std::env::set_var("ZEOLITE_LAYER_REAL_SCALE", "1");
             let mut spec = zeolite::workload_layer::QwenLayerSpec::full_width();
-            spec.intermediate = 7040; // the 88-chunk in-layer FFN boundary
+            spec.intermediate = 8960; // the REAL width (the ring crack, stage 21)
             if let Ok(v) = std::env::var("ZEOLITE_LAYER_INTER") {
                 spec.intermediate = v.parse().expect("ZEOLITE_LAYER_INTER");
             }
@@ -1465,7 +1471,7 @@ fn main() {
             }
             std::env::set_var("ZEOLITE_LAYER_REAL_SCALE", "1");
             let mut spec = zeolite::workload_layer::QwenLayerSpec::full_width();
-            spec.intermediate = 7040; // the 88-chunk in-layer FFN boundary
+            spec.intermediate = 8960; // the REAL width (the ring crack, stage 21)
             if let Ok(v) = std::env::var("ZEOLITE_LAYER_INTER") {
                 spec.intermediate = v.parse().expect("ZEOLITE_LAYER_INTER");
             }
@@ -1524,7 +1530,7 @@ fn main() {
             }
             std::env::set_var("ZEOLITE_LAYER_REAL_SCALE", "1");
             let mut spec = zeolite::workload_layer::QwenLayerSpec::full_width();
-            spec.intermediate = 7040; // the 88-chunk in-layer FFN boundary
+            spec.intermediate = 8960; // the REAL width (the ring crack, stage 21)
             if let Ok(v) = std::env::var("ZEOLITE_LAYER_INTER") {
                 spec.intermediate = v.parse().expect("ZEOLITE_LAYER_INTER");
             }
@@ -1586,7 +1592,7 @@ fn main() {
             }
             std::env::set_var("ZEOLITE_LAYER_REAL_SCALE", "1");
             let mut spec = zeolite::workload_layer::QwenLayerSpec::full_width();
-            spec.intermediate = 7040; // the 88-chunk in-layer FFN boundary
+            spec.intermediate = 8960; // the REAL width (the ring crack, stage 21)
             if let Ok(v) = std::env::var("ZEOLITE_LAYER_INTER") {
                 spec.intermediate = v.parse().expect("ZEOLITE_LAYER_INTER");
             }
@@ -1644,7 +1650,7 @@ fn main() {
                 steps = v.parse().expect("ZEOLITE_LAYER_STEPS");
             }
             let mut spec = zeolite::workload_layer::QwenLayerSpec::full_width();
-            spec.intermediate = 7040; // the 88-chunk in-layer FFN boundary (see layer-full)
+            spec.intermediate = 8960; // the REAL width (the ring crack, stage 21) (see layer-full)
             if let Ok(v) = std::env::var("ZEOLITE_LAYER_INTER") {
                 spec.intermediate = v.parse().expect("ZEOLITE_LAYER_INTER");
             }
