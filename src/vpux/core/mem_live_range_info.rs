@@ -59,7 +59,7 @@ pub fn get_inputs_sanitized(ctx: &IrContext, layer: OpId) -> Vec<ValueId> {
             // AttrSizedOperandSegments [inputs, bypass, outputs,
             // bypass] — the leading segment is the input count
             let seg = ctx
-                .get_attr(layer, "operand_segment_sizes")
+                .get_attr(layer, "operandSegmentSizes")
                 .and_then(|a| a.as_int_array())
                 .map(|s| s.to_vec());
             match seg {
@@ -81,7 +81,7 @@ pub fn get_layer_outputs(ctx: &IrContext, layer: OpId) -> Vec<ValueId> {
         }
         "SW.Kernel" => {
             let seg = ctx
-                .get_attr(layer, "operand_segment_sizes")
+                .get_attr(layer, "operandSegmentSizes")
                 .and_then(|a| a.as_int_array())
                 .map(|s| s.to_vec());
             match seg {
@@ -422,7 +422,7 @@ mod tests {
             );
             b.ctx().set_attr(
                 kernel,
-                "operand_segment_sizes",
+                "operandSegmentSizes",
                 Attribute::IntArray(vec![1, 0, 1, 0]),
             );
             (alloc, const_decl, exec0, exec1)

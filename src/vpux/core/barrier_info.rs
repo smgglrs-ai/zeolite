@@ -360,16 +360,18 @@ pub fn get_task_queue_type(
             }
             TaskQueueType::new(ExecutorKind::DPU, id)
         }
-        ("VPUIP", "SwKernel") | ("VPUIP", "SwKernelPlay") => {
+        ("VPUIP", "SW.Kernel") | ("VPUIP", "SwKernelPlay") => {
             let mut id = 0i64;
             if !ignore_index_for_nce {
                 // task.cpp:117-121
                 let tile_index = ctx
-                    .get_attr(inner, "tile-index")
+                    .get_attr(inner, "tileIndex")
+                    .or_else(|| ctx.get_attr(inner, "tile_index"))
                     .and_then(|a| a.as_int())
                     .unwrap_or(0);
                 let list_index = ctx
-                    .get_attr(inner, "list-index")
+                    .get_attr(inner, "listIndex")
+                    .or_else(|| ctx.get_attr(inner, "list_index"))
                     .and_then(|a| a.as_int())
                     .unwrap_or(0);
                 id = get_shave_queue_id_encoding(num_tiles, tile_index, list_index);
@@ -385,10 +387,22 @@ pub fn get_task_queue_type(
                 .get_attr(inner, "port")
                 .and_then(|a| a.as_int())
                 .unwrap_or(0);
+            // ops_interfaces.cpp:534-551 getChannelType: on NPU40XX the
+            // channel is DERIVED from the source operand's memory kind
+            // (the channel attr overrides when set)
             let channel = match ctx.get_attr(inner, "channel").and_then(|a| a.as_int()) {
                 Some(0) => DmaChannelType::DDR,
                 Some(1) => DmaChannelType::CMX,
-                _ => DmaChannelType::NOT_SPECIFIED,
+                _ => match ctx
+                    .op(inner)
+                    .operands
+                    .first()
+                    .map(|&v| ctx.value_type(v).mem_kind)
+                {
+                    Some(crate::vpux::ir::MemoryKind::DDR) => DmaChannelType::DDR,
+                    Some(crate::vpux::ir::MemoryKind::CMX_NN) => DmaChannelType::CMX,
+                    _ => DmaChannelType::NOT_SPECIFIED,
+                },
             };
             TaskQueueType::new(
                 ExecutorKind::DMA_NN,
@@ -413,7 +427,7 @@ pub fn get_task_op_queues(
     let mut queues: BTreeMap<TaskQueueType, Vec<u32>> = BTreeMap::new();
     for op in ctx.walk_block(func_body) {
         let n = ctx.op(op).name.clone();
-        if n.dialect != "VPURT" || n.op != "task" {
+        if n.dialect != "VPURT" || n.op != "Task" {
             continue;
         }
         let q = get_task_queue_type(ctx, op, false, num_tiles);
@@ -1169,7 +1183,7 @@ impl BarrierInfo {
 
         for op in ctx.walk_block(func_block) {
             let n = ctx.op(op).name.clone();
-            if n.dialect == "VPURT" && n.op == "task" {
+            if n.dialect == "VPURT" && n.op == "Task" {
                 self.all_task_ops.push(op);
             } else if n.dialect == "VPURT"
                 && (n.op == "DeclareVirtualBarrier" || n.op == "ConfigureBarrier")
@@ -1199,7 +1213,7 @@ impl BarrierInfo {
             for &user in &ctx.value(barrier_val).uses {
                 let n = ctx.op(user.op).name.clone();
                 assert!(
-                    n.dialect == "VPURT" && n.op == "task",
+                    n.dialect == "VPURT" && n.op == "Task",
                     "Got non-TaskOp barrier user '{n}'"
                 );
             }
@@ -4017,7 +4031,7 @@ pub fn build_task_op(
     operands.extend(update.iter().copied());
     let (task_op, body) = {
         let mut b = crate::vpux::ir::OpBuilder::new(ctx);
-        let (t, body) = b.create_with_body(OpName::new("VPURT", "task"), operands, vec![], block);
+        let (t, body) = b.create_with_body(OpName::new("VPURT", "Task"), operands, vec![], block);
         ctx.set_attr(
             t,
             "operandSegmentSizes",

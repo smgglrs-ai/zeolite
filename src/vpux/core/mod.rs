@@ -15,6 +15,7 @@ pub mod aliases_info;
 pub mod allocation_info;
 pub mod async_deps_info;
 pub mod barrier_info;
+pub mod barrier_simulator;
 pub mod control_edge_generator;
 pub mod control_edges;
 pub mod cycle_cost_info;

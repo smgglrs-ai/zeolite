@@ -355,7 +355,7 @@ mod tests {
             );
             b.ctx().set_attr(
                 kernel,
-                "operand_segment_sizes",
+                "operandSegmentSizes",
                 Attribute::IntArray(vec![1, 0, 1, 0]),
             );
             let kernel_v = b.ctx().op(kernel).results[0];

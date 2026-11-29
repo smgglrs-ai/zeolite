@@ -746,7 +746,7 @@ pub fn bufferize_sw_layer_op(
     );
     ctx.set_attr(
         sw_kernel_op,
-        "operand_segment_sizes",
+        "operandSegmentSizes",
         Attribute::IntArray(vec![
             operands.len() as i64,
             0,

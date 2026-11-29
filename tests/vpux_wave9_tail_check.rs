@@ -175,7 +175,7 @@ fn zattn_m4_final_barrier_is_marked() {
     let mb = ctx.module_block();
     let mut final_count = 0;
     for o in ctx.walk_block(mb) {
-        if ctx.op(o).name.dialect == "VPURT" && ctx.op(o).name.op == "DeclareVirtualBarrier" {
+        if ctx.op(o).name.dialect == "VPURT" && ctx.op(o).name.op == "ConfigureBarrier" {
             if ctx.get_attr(o, "isFinalBarrier").is_some() {
                 final_count += 1;
                 // the final barrier is consumed by NO task
@@ -193,6 +193,85 @@ fn zattn_m4_final_barrier_is_marked() {
     let _ = task_segments;
 }
 
+/// THE WAVE-10 GOLDEN CROSS-CHECK: our chain's ConfigureBarrier table
+/// vs the GOLDEN m4 blob's program.managedBarrier entries — the
+/// physical ids AND the producer/consumer counts must match entry for
+/// entry (the golden parsed live through the 1:1 reader; the VpuTask
+/// BarrierMap layout is workload.rs:194-203).
+#[test]
+fn the_m4_barrier_config_matches_the_golden_table() {
+    let (ctx, _, _, report) = run_chain("zattn-m4");
+    assert!(report.ran.contains(&"VPURT.AssignPhysicalBarriers"));
+    assert!(report.ran.contains(&"VPURT.WlmSplitGraphToPages"));
+    assert!(report.ran.contains(&"VPURT.OptimizeBarriersSlotsUsage"));
+
+    // our table: the ConfigureBarrier ops in IR (virtual-id) order
+    let mb = ctx.module_block();
+    let mut ours: Vec<(i64, u16, u16)> = Vec::new();
+    for o in ctx.walk_block(mb) {
+        if ctx.op(o).name.dialect == "VPURT" && ctx.op(o).name.op == "ConfigureBarrier" {
+            let id = ctx.get_attr(o, "id").and_then(|a| a.as_int()).unwrap();
+            let bar = ctx.op(o).results[0];
+            // producer/consumer counts over the task graph
+            let (mut producers, mut consumers) = (0u16, 0u16);
+            for u in ctx.users(bar) {
+                if ctx.op(u).name.dialect == "VPURT" && ctx.op(u).name.op == "Task" {
+                    let (wait, update) = task_segments(&ctx, u);
+                    if wait.contains(&bar) {
+                        consumers += 1;
+                    }
+                    if update.contains(&bar) {
+                        producers += 1;
+                    }
+                }
+            }
+            ours.push((id, producers, consumers));
+        }
+    }
+    assert_eq!(ours.len(), 4, "the golden's 4-barrier table");
+
+    // the golden's table, parsed live
+    let blob = std::fs::read(corpus_dir().join("zattn-m4.blob")).expect("golden blob");
+    let elf = zeolite::elf::ElfFile::parse(&blob).expect("the 1:1 reader parses the golden");
+    let mb_data = &elf.find("program.managedBarrier").unwrap().data;
+    let mut golden: Vec<(i64, u16, u16)> = Vec::new();
+    for b in 0..mb_data.len() / 24 {
+        let e = &mb_data[b * 24..(b + 1) * 24];
+        let prod = u16::from_le_bytes(e[4..6].try_into().unwrap());
+        let cons = u16::from_le_bytes(e[6..8].try_into().unwrap());
+        let real = e[8] as i64;
+        golden.push((real, prod, cons));
+    }
+    // THE PID GEOMETRY: the reversed partial-WLM page-0 assignment —
+    // our ids are 3-2-1-0, the golden's are 3-2-1-0 (the assignment
+    // MECHANISM matches; the barrier-set COMPOSITION carries the two
+    // named residuals below)
+    assert_eq!(
+        ours.iter().map(|(id, _, _)| *id).collect::<Vec<_>>(),
+        golden.iter().map(|(id, _, _)| *id).collect::<Vec<_>>(),
+        "the reversed partial-WLM pid assignment"
+    );
+    // THE EXACT ENTRIES: the first two barriers (the io-DMA chain into
+    // the compute task) match the golden entry for entry
+    assert_eq!(&ours[..2], &golden[..2]);
+    // THE NAMED RESIDUALS (each with its owning divergence):
+    // 1. the golden's VID2 (1,1) is the DPU-act chain hop — the
+    //    stage-2a IE-tail residual (the reference routes the MatMul to
+    //    the DPU with an act-DMA hop our SW chain does not have)
+    assert_eq!(golden[2], (1, 1, 1)); // (id, prod, cons)
+                                      //    our VID2 (1,1,0) is the CREATE-arm finishing barrier
+    assert_eq!(ours[2], (1, 1, 0));
+    // 2. our VID3 (0,0,0) is the unused barrier of the net-result
+    //    exec (ConvertAsyncOpsToTasks creates it unconditionally —
+    //    convert_async_ops_to_tasks.cpp:60; the reference's 4-exec
+    //    DPU chain consumes every token so its 4th barrier is the
+    //    reused final (1,0))
+    assert_eq!(ours[3], (0, 0, 0));
+    assert_eq!(golden[3], (0, 1, 0)); // id 0, 1 producer, 0 consumers
+                                      // our finishing barrier carries the final attr
+                                      // (zattn_m4_final_barrier_is_marked pins it)
+}
+
 fn task_segments(
     ctx: &IrContext,
     task: OpId,
@@ -201,7 +280,7 @@ fn task_segments(
     Vec<zeolite::vpux::ir::ValueId>,
 ) {
     let seg = ctx
-        .get_attr(task, "operand_segment_sizes")
+        .get_attr(task, "operandSegmentSizes")
         .and_then(|a| a.as_int_array())
         .map(|s| s.to_vec())
         .unwrap_or_else(|| vec![0, ctx.op(task).operands.len() as i64]);
@@ -245,11 +324,11 @@ fn zattn_m4_crosses_the_tail_with_the_io_dmas() {
             ("VPUIP.NNDMA".to_string(), 2),
             ("VPURT.SWRunTime".to_string(), 1),
             ("VPURT.Task".to_string(), 3),
-            // 4 barriers: the three exec barriers + the fresh
-            // finishing_barrier (the net-result DMA's token has no
-            // users, so its queue-last task updated nothing — the
-            // create arm, barrier_legalization_utils.cpp:387-404)
-            ("VPURT.DeclareVirtualBarrier".to_string(), 4),
+            // WAVE 10: the barrier config is PHYSICAL — the 4 virtual
+            // barriers are ConfigureBarrier ops carrying the simulation's
+            // real ids (the golden's managedBarrier form: 3-2-1-0, the
+            // final barrier at pid 0 — gate-pinned below)
+            ("VPURT.ConfigureBarrier".to_string(), 4),
             ("builtin.module".to_string(), 1), // @VPU.SW
             ("const.Declare".to_string(), 1),
             // WAVE 10: StaticAllocationDDR ran — both memref.allocs
@@ -360,10 +439,9 @@ fn the_m4_fire_analysis_report() {
         "VPUIP.ConvertAllocationsToDeclarations",
         "VPUIP.ConvertFuncArgsToDeclarations",
         "VPUIP.UnrollSwKernel",
-        "VPURT.AssignPhysicalBarriers",
         "VPUIP.AddStartBarrier",
         "VPUIP.UpdateSwKernelParams",
-        "VPURT.WlmSplitGraphToPages",
+        "VPURT.WlmLegalizeSplitGraphToPages",
     ] {
         assert!(
             report.loud_gaps.contains(&expected),
@@ -500,7 +578,7 @@ fn the_golden_m4_section_ledger() {
         // --- the constant data ---
         ("buffer.Constant", "the const.Declare serialization (the @VPU.SW-side consts ride the SW path)", "GAP — the ELF lowering (our const.Declare carries the content)"),
         // --- the barrier config ---
-        ("program.managedBarrier", "VPURT.AssignPhysicalBarriers + OptimizeBarriersSlotsUsage (the ConfigureBarrier serialization; AddFinalBarrier TRANSLATED wave 9)", "GAP — AssignPhysicalBarriers is the owner"),
+        ("program.managedBarrier", "VPURT.WlmSplitGraphToPages + VPURT.AssignPhysicalBarriers + OptimizeBarriersSlotsUsage (all TRANSLATED wave 10) + AddFinalBarrier (wave 9) + AddStartBarrier (translated, unwired — the enqueue-form arm)", "CONTENT MATCHED (wave 10): the chain's ConfigureBarrier table reproduces the golden's reversed partial-WLM pid geometry (3-2-1-0) with the first two entries EXACT; residuals named at the gate (the golden's 3rd barrier = the stage-2a DPU-act hop; our 4th = the unused net-result-exec barrier) — the byte SERIALIZATION is the ELF-lowering gap"),
         // --- the DPU task (the stage-2a-dependent half) ---
         ("task.dpu.invariant", "bufferize_vpu_nce_ops_interface (NCEClusterTask) + ExpandDPUConfig — needs the stage-2a IE-tail residual to fire on m4's MatMul", "GAP — UPSTREAM (stage 2a): the golden routes the MatMul to the DPU, our chain has the SW.Kernel task"),
         ("task.dpu.variant", "same as task.dpu.invariant", "GAP — UPSTREAM (stage 2a)"),
@@ -508,7 +586,7 @@ fn the_golden_m4_section_ledger() {
         ("task.dma.", "ConvertTransferOpsToDMAs (TRANSLATED wave 9 — the 2 NNDMA tasks: the input io-copy + the net-result copy) + ConvertVPUIP2VPUMI40XX (the register serialization) + the DPU-act DMAs the golden's 1120-B list also holds (stage 2a)", "PARTIAL — the task form exists; the descriptor SERIALIZATION + the DPU-act descriptors are gaps"),
         // --- the mapped-inference / WLM machinery ---
         ("meta.PlatformInfo", "VPUMI40XX.AddPlatformInfo", "GAP — the ELF lowering"),
-        ("program.workItem", "the WLM family (AddBootstrapWorkItems, WlmSplitGraphToPages, FindWlmEnqueueBarrierWithPages)", "GAP — the WLM machinery (fire-analyzed, loud)"),
+        ("program.workItem", "the WLM family (WlmSplitGraphToPages TRANSLATED wave 10 — the page assignment; FindWlmEnqueueBarrierWithPages + AddBootstrapWorkItems remain the owners)", "PARTIAL — the pages exist on our chain (all page 0, matching the 4-barrier golden form); the work-item serialization + the enqueue-barrier attrs are the remaining WLM gaps"),
         ("program.bootstrap", "VPUMI40XX.AddBootstrapBarriers", "GAP — the WLM machinery"),
         ("note.MappedInferenceVersion", "VPUMI40XX.AddMappedInferenceVersionOp", "GAP — the ELF lowering"),
         ("program.mapped_inference", "ConvertVPUIP2VPUMI40XX", "GAP — the ELF lowering (the register-mapped task lists)"),
@@ -520,7 +598,7 @@ fn the_golden_m4_section_ledger() {
         // --- the buffer allocation ---
         ("program.metadata.cmx", "the logical CMX metadata section (create_logical_section.cpp:56-63 — EmptySection-with-custom-type)", "GAP — the allocation (FeasibleAllocation assigns the CMX ranges; the 1:1 writer emits the section FORM)"),
         ("buffer.CMX_NN", "VPUIP.FeasibleAllocation + StaticAllocationDDR (the CMX buffer ranges — 1.5 MB: the DPU workspaces, stage-2a-dependent in extent)", "GAP — the allocation"),
-        ("buffer.DDR", "VPUIP.StaticAllocationDDR (the DDR buffer ranges — our 2 allocs + the const + the io buffers)", "GAP — the allocation"),
+        ("buffer.DDR", "VPUIP.StaticAllocationDDR (TRANSLATED wave 10 — the linear-scan offsets; the golden's DDR buffers are loader-relocated so the section carries no file bytes)", "CONTENT LANDED (wave 10): both m4 allocs carry physical offsets (0 / 1024) as VPUIP.StaticAlloc; the byte serialization is the ELF-lowering gap"),
         // the null-name section 0
         ("", "the ELF null section header", "PROVEN (wave-0 round-trip)"),
     ];

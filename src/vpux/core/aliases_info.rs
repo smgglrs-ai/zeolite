@@ -282,7 +282,7 @@ impl AliasesInfo {
             // dynamic-shape results) self-aliases
             let operands = ctx.op(op).operands.clone();
             let seg = ctx
-                .get_attr(op, "operand_segment_sizes")
+                .get_attr(op, "operandSegmentSizes")
                 .and_then(|a| a.as_int_array())
                 .map(|s| s.to_vec())
                 .unwrap_or_default();

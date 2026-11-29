@@ -24,6 +24,7 @@
 //!   (VPUIP → VPUMI40XX → VPUASM → NPUReg40XX → ELF).
 
 pub mod add_copy_between_swkernels_and_network_io;
+pub mod add_start_barrier;
 pub mod async_scheduling;
 pub mod convert_async_ops_to_tasks;
 pub mod convert_copy_to_dma;

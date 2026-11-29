@@ -142,7 +142,7 @@ type BlockIdAlias = crate::vpux::ir::BlockId;
 
 /// The SwKernel operand segments on this substrate: inputs ++
 /// dynamicInputShapes ++ output_buffs ++ dynamicOutputShapes, with
-/// `operand_segment_sizes` [in, dynIn, out, dynOut] (ops.td:1135,
+/// `operandSegmentSizes` [in, dynIn, out, dynOut] (ops.td:1135,
 /// AttrSizedOperandSegments — set by bufferize_sw_ops_interface's
 /// initSwKernel construction).
 fn sw_kernel_segments(
@@ -150,7 +150,7 @@ fn sw_kernel_segments(
     op: OpId,
 ) -> (Vec<ValueId>, Vec<ValueId>, Vec<ValueId>, Vec<ValueId>) {
     let seg = ctx
-        .get_attr(op, "operand_segment_sizes")
+        .get_attr(op, "operandSegmentSizes")
         .and_then(|a| a.as_int_array())
         .map(|s| s.to_vec())
         .unwrap_or_else(|| {
@@ -507,7 +507,7 @@ mod tests {
         };
         ctx.set_attr(
             kernel,
-            "operand_segment_sizes",
+            "operandSegmentSizes",
             Attribute::IntArray(vec![1, 0, 1, 0]),
         );
         ctx.set_attr(
@@ -579,7 +579,7 @@ mod tests {
         };
         ctx.set_attr(
             kernel,
-            "operand_segment_sizes",
+            "operandSegmentSizes",
             Attribute::IntArray(vec![1, 0, 1, 0]),
         );
         ctx.set_attr(
