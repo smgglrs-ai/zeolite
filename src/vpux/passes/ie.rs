@@ -1085,12 +1085,11 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
     v.push(pass(CanonicalizerPass)); // :224;
                                      // enableOptimizeReorders = true (passes.hpp:69-71 default) — the
                                      // optimize-reorders family
+    v.push(pass(
+        crate::vpux::passes::optimize_reorders::OptimizeReordersPass,
+    ));
     for (id, cite) in [
         ("IE.fuse-reshape-mvn", "dialect/IE/transforms/passes/fuse_reshape_mvn.cpp (no MVN)"),
-        (
-            "IE.optimize-reorders",
-            "dialect/IE/transforms/passes/optimize_reorders.cpp (1000+ l — the reorder fusion/cancellation chain)",
-        ),
         (
             "IE.optimize-reorders-across-function-calls",
             "dialect/IE/transforms/passes/optimize_reorders_across_function_calls.cpp (no function calls)",

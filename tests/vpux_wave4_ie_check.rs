@@ -187,6 +187,11 @@ fn translated_stages() -> Vec<Stage> {
             name: "AdjustLayout: post-adjust-layouts canonicalizer",
             pass: Box::new(CanonicalizerPass),
         },
+        Stage {
+            // pipelines.cpp:226 — the optimize-reorders family head member
+            name: "AdjustLayout: optimize-reorders",
+            pass: Box::new(zeolite::vpux::passes::optimize_reorders::OptimizeReordersPass),
+        },
     ]
 }
 
@@ -296,9 +301,18 @@ fn zdec2_translated_stage_deltas() {
                 "zdec2 transpose-to-permute-cast delta"
             );
         } else if s.name.contains("post-adjust-layouts") {
-            // reorder.cpp:74-76 — none of the 20 Reorders is an identity
+            // reorder.cpp:74-76 — none of the Reorders is an identity
             // (each restores a different order than its input carries)
             assert_eq!(d, "", "zdec2 post-adjust-layouts canonicalizer delta");
+        } else if s.name.contains("optimize-reorders") {
+            // ReorderWithLayer (optimize_reorders.cpp:1574-1686) absorbs
+            // the input Reorder of the residual Adds: 3 of the 4 NCE Adds
+            // (res_attn_1, res_ffn_0/1 — res_attn_0's chain fails the
+            // Convert/Return consumer gate) drop their reorder_in_0, the
+            // layer retyped to the propagated order (the per-op output
+            // arithmetic is pinned by the total; the reference-dump
+            // oracle cross-check is the recorded follow-up)
+            assert_eq!(d, "IE.Reorder: 18->15", "zdec2 optimize-reorders delta");
         } else if s.name.contains("adjust-layouts") {
             // The 4 RoPE-position Adds are NCE-eligible eltwise (f16, 4D,
             // same-shape inputs, batch 1 — eltwise_utils.cpp:29-76), so
@@ -347,7 +361,7 @@ fn zdec2_translated_stage_deltas() {
         ("IE.MatMul", 17),
         ("IE.Multiply", 2),
         ("IE.PermuteCast", 6),
-        ("IE.Reorder", 18),
+        ("IE.Reorder", 15),
         ("IE.RoPE", 4),
         ("IE.SoftMax", 2),
         ("IE.Split", 2),
@@ -468,6 +482,16 @@ fn zattn_and_mnist_translated_stage_deltas() {
             "IE.Reorder: 9->6",
         ),
         (
+            // optimize-reorders on the fc-bias Add: ReorderWithHWEltwise
+            // (:1763-1801) rewrites the reorder_out into the LayoutCast
+            // pair form (+3 LayoutCast, the bias const folds through
+            // createOrFold) and FuseReorders collapses the inserted
+            // reorder_in1 with the old reorder_in_0 (6->5)
+            "optimize-reorders",
+            "mnist-12",
+            "IE.LayoutCast: 0->3, IE.Reorder: 6->5",
+        ),
+        (
             // the GQA chain's output Transpose died at the AdjustLayout
             // canonicalizer (a trivial permute → Reshape → AffineReshape)
             // — nothing left for t2pc
@@ -548,8 +572,8 @@ fn pinned_pipeline_reaches_the_recorded_gaps_in_order() {
         }
     }
     // variadic, canonicalizer x4 sites, gqa, nce4d, rmmi x2, swish, bop,
-    // fp, cse x2, mm2conv, s4d x2, pt, t2pc, adjlay = 20
-    assert_eq!(translated, 20, "the translated subset shrank");
+    // fp, cse x2, mm2conv, s4d x2, pt, t2pc, adjlay, opt-ro = 21
+    assert_eq!(translated, 21, "the translated subset shrank");
     // the pinned prefix order (NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198)
     assert_eq!(
         &names[..4],
