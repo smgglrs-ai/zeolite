@@ -150,6 +150,9 @@ pub fn create_transpose(
 pub fn create_swish(rw: &mut PatternRewriter, anchor: OpId, input: ValueId) -> ValueId {
     let ty = rw.ctx.value(input).ty.clone();
     let op = rw.create_before(anchor, SWISH(), vec![input], vec![ty]);
+    // swish_fusion.cpp:90 — the Swish keeps the Multiply's location.
+    let loc = rw.ctx.op(anchor).loc.clone();
+    rw.ctx.op_mut(op).loc = loc;
     rw.ctx.set_attr(
         op,
         "beta_value",
@@ -168,4 +171,157 @@ pub fn retyped(shape: Vec<i64>, elem: ElemType) -> NdType {
         elem,
         MemoryKind::DDR,
     )
+}
+
+// ---------------------------------------------------------------------------
+// createOrFold — the builder-with-fold path the reference passes invoke
+// (`builder.createOrFold<IE::ReshapeOp>` / `<IE::ConvertOp>`). The fold
+// semantics are part of the observable IR (identity reshapes vanish,
+// constant inputs fold into new const.Declare ops), transcribed from
+// IE::ReshapeOp::fold (dialect/IE/IR/ops/reshape.cpp:123-137) and
+// IE::ConvertOp::fold (dialect/IE/IR/ops/convert.cpp:59-68).
+// ---------------------------------------------------------------------------
+
+/// Is `value` the result of a `const.Declare` (the Const::ContentAttr
+/// operand of the fold)?
+fn const_declare_result(ctx: &IrContext, value: ValueId) -> Option<OpId> {
+    let def = ctx.defining_op(value)?;
+    if ctx.op(def).name == OpName::new("const", "Declare") {
+        Some(def)
+    } else {
+        None
+    }
+}
+
+/// builder.createOrFold<IE::ReshapeOp>(loc, input, shapeAttr) — the
+/// non-dynamic form (`createReshape`, convert_shape_to_4d.cpp:481-490).
+/// reshape.cpp:125-127: identity reshapes fold to the input;
+/// :129-132: constant inputs fold into a reshaped const.Declare
+/// (ContentAttr.transform().reshape — a metadata transform, the content
+/// bytes ride along unchanged).
+pub fn create_or_fold_reshape(
+    ctx: &mut IrContext,
+    pos: crate::vpux::ir::InsertPos,
+    loc: &str,
+    input: ValueId,
+    shape: Vec<i64>,
+) -> ValueId {
+    let in_ty = ctx.value(input).ty.clone();
+    let out_ty = retyped(shape, in_ty.elem_type);
+    // reshape.cpp:125-127
+    if in_ty == out_ty {
+        return input;
+    }
+    if let Some(decl) = const_declare_result(ctx, input) {
+        // reshape.cpp:129-132 — the folded const carries the same content
+        // window with the reshaped type (materializeConstant at `loc`).
+        let content = ctx.op(decl).attrs.get("content").cloned();
+        let new = crate::vpux::ir::create_op_at(
+            ctx,
+            OpName::new("const", "Declare"),
+            vec![],
+            vec![out_ty],
+            Some(loc.to_string()),
+            pos,
+        );
+        if let Some(c) = content {
+            ctx.set_attr(new, "content", c);
+        }
+        return ctx.op(new).results[0];
+    }
+    let shape_attr = out_ty.shape.raw().to_vec();
+    let op = crate::vpux::ir::create_op_at(
+        ctx,
+        RESHAPE(),
+        vec![input],
+        vec![out_ty],
+        Some(loc.to_string()),
+        pos,
+    );
+    ctx.set_attr(
+        op,
+        "shape",
+        crate::vpux::ir::Attribute::IntArray(shape_attr),
+    );
+    ctx.op(op).results[0]
+}
+
+/// builder.createOrFold<IE::ConvertOp>(loc, input, dstElemType) — the
+/// materializer `setupConvertPrecision` installs
+/// (IE/utils/convert_op_types.cpp:171-185).
+/// convert.cpp:63-65: constant inputs fold into a casted const.Declare
+/// (ContentAttr.transform().castElemType — a value-transforming cast on
+/// the content bytes, metadata-only on this substrate: the window rides
+/// along, the RESULT TYPE carries the new element type). No identity fold
+/// exists for Convert (the materialization is only built when the types
+/// differ).
+pub fn create_or_fold_convert(
+    ctx: &mut IrContext,
+    pos: crate::vpux::ir::InsertPos,
+    loc: &str,
+    input: ValueId,
+    dst_elem: ElemType,
+) -> ValueId {
+    let in_ty = ctx.value(input).ty.clone();
+    let out_ty = NdType::new(in_ty.shape.clone(), in_ty.order, dst_elem, in_ty.mem_kind);
+    if let Some(decl) = const_declare_result(ctx, input) {
+        let content = ctx.op(decl).attrs.get("content").cloned();
+        let new = crate::vpux::ir::create_op_at(
+            ctx,
+            OpName::new("const", "Declare"),
+            vec![],
+            vec![out_ty],
+            Some(loc.to_string()),
+            pos,
+        );
+        if let Some(c) = content {
+            ctx.set_attr(new, "content", c);
+        }
+        return ctx.op(new).results[0];
+    }
+    let op = crate::vpux::ir::create_op_at(
+        ctx,
+        OpName::new("IE", "Convert"),
+        vec![input],
+        vec![out_ty],
+        Some(loc.to_string()),
+        pos,
+    );
+    ctx.set_attr(
+        op,
+        "dst_elem_type",
+        crate::vpux::ir::Attribute::Str(dst_elem.name().to_string()),
+    );
+    ctx.op(op).results[0]
+}
+
+/// vpux::getValueLocation (utils/locations.cpp:28-52): the producing op's
+/// location (per-result suffix for multi-result producers).
+pub fn value_location(ctx: &IrContext, value: ValueId) -> String {
+    match ctx.value(value).def {
+        crate::vpux::ir::ValueDef::OpResult { op, index } => {
+            let base = ctx.op(op).loc.clone().unwrap_or_default();
+            if ctx.op(op).results.len() < 2 {
+                base
+            } else {
+                format!("{base}.res_{index}")
+            }
+        }
+        crate::vpux::ir::ValueDef::BlockArg { .. } => String::new(),
+    }
+}
+
+/// vpux::appendLoc (utils/rewriter.cpp:440-461) on the substrate's
+/// location-string form: "<base>.<suffix>".
+pub fn append_loc_str(base: &str, suffix: &str) -> String {
+    if base.is_empty() {
+        suffix.to_string()
+    } else {
+        format!("{base}.{suffix}")
+    }
+}
+
+/// takeOpLoc (utils/rewriter.hpp:68-75).
+pub fn take_op_loc(ctx: &IrContext, op: OpId, suffix: &str) -> String {
+    append_loc_str(&ctx.op(op).loc.clone().unwrap_or_default(), suffix)
 }

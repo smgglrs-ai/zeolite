@@ -11,6 +11,7 @@
 use crate::vpux::dialect::ie;
 use crate::vpux::ir::rewriter::{PatternRewriter, PatternSet, RewritePattern};
 use crate::vpux::ir::{Attribute, BlockId, IrContext, OpId, OpName, ValueId};
+use crate::vpux::passes::convert_shape_to_4d::ConvertShapeTo4DPass;
 use crate::vpux::passes::drivers;
 use crate::vpux::passes::{Pass, PassContext, PassError, UntranslatedPass};
 
@@ -870,17 +871,60 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
     ] {
         v.push(gap(id, cite));
     }
-    // The remaining pinned stages (AdjustShape, SplitLargeOps,
-    // ConvertToEfficientOps, AdjustForVPU, HandleHyperParameters,
-    // ConvertToConvolution, ReorderFakeQuantize, ScaleShift, LowPrecision,
-    // ConvertShapeTo4D, SwapViewOpAndClamp, OptimizeActivations, SplitAndMap,
-    // BatchTransformation, AdjustLayout, OptimizeMemPermute..., OptimizeSlice,
-    // DimensionAlignment, FinalTransformation, Shave apply) are recorded
+    // The remaining pinned stages (AdjustShape, SplitLargeOps, the
+    // ConvertToEfficientOps members around convert-shape-to-4d,
+    // AdjustForVPU, HandleHyperParameters, ConvertToConvolution,
+    // ReorderFakeQuantize, ScaleShift, LowPrecision, the late
+    // convert-shape-to-4d, SwapViewOpAndClamp, OptimizeActivations,
+    // SplitAndMap, BatchTransformation, AdjustLayout,
+    // OptimizeMemPermute..., OptimizeSlice, DimensionAlignment,
+    // FinalTransformation, Shave apply) are recorded
     // gaps — the FULL flattened list with per-corpus fire analysis lives in
     // docs/vpux-wave4-ie-inventory.md (the pinned order there is normative).
+    // K AdjustShape (pipelines.cpp:201-207)
+    for (id, cite) in [
+        (
+            "IE.convert-nce-ops-to-4d",
+            "dialect/IE/transforms/passes/convert_nce_ops_to_4d.cpp",
+        ),
+        (
+            "IE.reshape-max-pool",
+            "dialect/IE/transforms/passes/reshape_max_pool.cpp",
+        ),
+        (
+            "IE.adjust-maxpool-input-shape",
+            "dialect/IE/transforms/passes/adjust_maxpool_input_shape.cpp",
+        ),
+        (
+            "IE.adapt-shapes-for-scale-shift",
+            "dialect/IE/transforms/passes/adapt_shapes_for_scale_shift.cpp",
+        ),
+        (
+            "IE.resolve-strided-slice",
+            "dialect/IE/transforms/passes/resolve_strided_slice.cpp",
+        ),
+    ] {
+        v.push(gap(id, cite));
+    }
+    // L SplitLargeOps (pipelines.cpp:462-468)
+    v.push(gap(
+        "IE.split-large-ops",
+        "dialect/IE/transforms/pipelines.cpp:462-468 (split_conv3d/interpolate/avgpool/large-kernels/dynamic-dequant)",
+    ));
+    // M ConvertToEfficientOps (pipelines.cpp:470-507): the members before
+    // convert-shape-to-4d (:477)
+    v.push(gap(
+        "IE.convert-divide-to-multiply",
+        "dialect/IE/transforms/passes/convert_divide_to_multiply.cpp",
+    ));
+    v.push(gap(
+        "IE.reassociate-multiply",
+        "dialect/IE/transforms/passes/reassociate_multiply.cpp",
+    ));
+    v.push(pass(ConvertShapeTo4DPass::default())); // :477 — FIRES on every corpus entry
     v.push(gap(
         "IE.<remaining-stages>",
-        "NPU40XX/dialect/IE/transforms/pipelines.cpp:234-288 — see docs/vpux-wave4-ie-inventory.md for the full flattened pinned list",
+        "NPU40XX/dialect/IE/transforms/pipelines.cpp:478-288 — see docs/vpux-wave4-ie-inventory.md for the full flattened pinned list",
     ));
     v
 }

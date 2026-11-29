@@ -1,0 +1,979 @@
+//! ConvertShapeTo4DPass — 1:1 from
+//! `dialect/IE/transforms/passes/convert_shape_to_4d.cpp`
+//! (`IE::arch40xx::buildDefaultHWPipeline` members at
+//! NPU40XX/dialect/IE/transforms/pipelines.cpp:250 + :477 — the pass runs
+//! TWICE in the pinned pipeline; the second run is a no-op by
+//! construction: after the first, every dynamically-checked op is legal).
+//!
+//! Translated here (corpus-driven, per the wave-4 sub-increment list):
+//! - the type converter + reshape materializer (safeRunOnFunc,
+//!   convert_shape_to_4d.cpp:4200-4234, 4109-4180);
+//! - the dynamic-legality table (:4262-4817): the isLegalOp / isLegalDynamicOp
+//!   / is4DLegalOp / isLegalEltwiseOp families, SoftMax, Transpose, Gather,
+//!   Split, Reduce, Broadcast — plus LOUD stubs for the special predicates
+//!   not yet transcribed (an op whose predicate is a stub is treated as
+//!   illegal, so the missing converter fails loudly, never silently);
+//! - GenericConverter (convertGeneric :731-749 + convertWith2Inputs
+//!   :796-935, incl. the Multiply tryAndConvert2NCEShape channel move).
+//!
+//! The specialized converters the corpus does not reach (Softmax, Gather,
+//! Transpose, Split, Concat, TopK, MVN6, StridedSlice, Tile, LSTM*, Pad,
+//! Roll, Reverse, ...) stay recorded gaps: their legality predicates ARE
+//! transcribed, so an op that would need them surfaces as the pass's loud
+//! partial-conversion failure naming the op.
+
+use crate::vpux::dialect::ie;
+use crate::vpux::dialect::ie_shape::{
+    align_shape_to_4d, align_shapes, get_dim_map_generic, get_dim_merge_map_with_2_inputs,
+    get_merged_shape_and_axes, is_trivial_dim, nce_alignment, try_and_convert_2_nce_shape,
+    TARGET_TENSOR_DIM,
+};
+use crate::vpux::ir::types::{DimsOrder, ElemType, MemoryKind, NdType, Shape};
+use crate::vpux::ir::{Attribute, IrContext, OpId, OpName, ValueId};
+use crate::vpux::passes::conversion::{
+    ConversionDriver, ConversionPattern, ConversionTarget, Legality, LegalityFn, MatFn,
+    TypeConverter,
+};
+use crate::vpux::passes::{Pass, PassContext, PassError};
+
+use std::collections::HashMap;
+
+/// The pass options (createConvertShapeTo4DPass(forceConvertGatherTo4D,
+/// enableShapeVerification, log) — the NPU40XX default-hw values are
+/// false/false; the second pinned site (:250) passes
+/// enableShapeVerification=true, which only sets a module attribute).
+pub struct ConvertShapeTo4DPass {
+    pub force_convert_gather_to_4d: bool,
+    pub enable_shape_verification: bool,
+}
+
+impl Default for ConvertShapeTo4DPass {
+    fn default() -> Self {
+        ConvertShapeTo4DPass {
+            force_convert_gather_to_4d: false,
+            enable_shape_verification: false,
+        }
+    }
+}
+
+/// convert_shape_to_4d.cpp:4204-4230 — the main type converter's
+/// addConversion: getDimMapGenericReifyingIfNeeded + alignShapeTo4D, the
+/// type kept when the shape is unchanged. (The unbounded >4D keep is the
+/// dynamic-shape guard; the corpus is static. The per-axis-quantized
+/// elem-type axis shift :4218-4222 needs quant element types the
+/// substrate does not model yet — recorded gap, no corpus reach.)
+fn convert_type_4d(ty: &NdType) -> NdType {
+    let shape = ty.shape.raw();
+    if shape.len() > TARGET_TENSOR_DIM && ty.shape.is_dynamic() {
+        return ty.clone();
+    }
+    let dim_mapper = get_dim_map_generic(shape);
+    let new_shape = align_shape_to_4d(shape, &dim_mapper, false);
+    if shape == new_shape.as_slice() {
+        return ty.clone();
+    }
+    NdType::new(
+        Shape(new_shape),
+        DimsOrder::from_num_dims(TARGET_TENSOR_DIM),
+        ty.elem_type,
+        ty.mem_kind,
+    )
+}
+
+/// buildReshapeMaterializer (convert_shape_to_4d.cpp:4109-4180) — the
+/// non-per-axis, non-bounded path: createOrFold<IE::ReshapeOp> at
+/// appendLoc(loc, "target"/"target_N") (the per-materializer call counts,
+/// :4107-4115). Const inputs fold (reshape.cpp:129-132) through
+/// [`ie::create_or_fold_reshape`].
+fn build_reshape_materializer(suffix: &'static str) -> MatFn {
+    std::rc::Rc::new(
+        move |ctx: &mut IrContext,
+              pos: crate::vpux::ir::InsertPos,
+              loc: &str,
+              dst: &NdType,
+              input: ValueId,
+              counts: &mut HashMap<String, u32>| {
+            // The reference keeps separate counts per materializer
+            // (:4231-4234); keying by (loc, suffix) is the same
+            // disambiguation.
+            let count = counts.entry(format!("{loc}::{suffix}")).or_insert(0);
+            let new_loc = if *count == 0 {
+                ie::append_loc_str(loc, suffix)
+            } else {
+                format!("{}.{suffix}_{count}", loc)
+            };
+            *count += 1;
+            let shape = dst.shape.raw().to_vec();
+            Ok(ie::create_or_fold_reshape(ctx, pos, &new_loc, input, shape))
+        },
+    )
+}
+
+// ---------------------------------------------------------------------------
+// GenericConverter (convert_shape_to_4d.cpp:751-935)
+// ---------------------------------------------------------------------------
+
+/// One GenericConverter<ConcreteOp> instance: the root op name, whether
+/// the 2-input path applies (convertWith2Inputs :796-935), and the
+/// Multiply-only NCE channel move (:879-883).
+pub struct GenericConverter {
+    pub root: OpName,
+    pub two_input: bool,
+    pub nce_shape_move: bool,
+}
+
+impl ConversionPattern for GenericConverter {
+    fn name(&self) -> &'static str {
+        "ConvertShapeTo4DPass::GenericConverter"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/IE/transforms/passes/convert_shape_to_4d.cpp:751-935"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(self.root.clone())
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut ConversionDriver) -> Result<bool, String> {
+        // isPerAxisQuantizedOp (:688-695): the substrate element universe
+        // has no per-axis quantized types — always false on the corpus.
+        if self.two_input {
+            convert_with_2_inputs(op, rw, self.nce_shape_move)
+        } else {
+            convert_generic(op, rw)
+        }
+    }
+}
+
+/// convertGeneric (convert_shape_to_4d.cpp:731-749): clone with the
+/// remapped (adaptor) operands, result types set to the CONVERTED types,
+/// replace.
+fn convert_generic(op: OpId, rw: &mut ConversionDriver) -> Result<bool, String> {
+    let operands = rw.remapped_operands(op)?;
+    let result_tys: Vec<NdType> = rw
+        .ctx
+        .op(op)
+        .results
+        .iter()
+        .map(|&r| rw.convert_type_current(&rw.ctx.value(r).ty))
+        .collect();
+    let new = rw.clone_op(op, operands, result_tys);
+    let results: Vec<ValueId> = rw.ctx.op(new).results.clone();
+    rw.replace_op(op, &results);
+    Ok(true)
+}
+
+/// convertWith2Inputs (convert_shape_to_4d.cpp:796-935).
+fn convert_with_2_inputs(
+    op: OpId,
+    rw: &mut ConversionDriver,
+    nce_shape_move: bool,
+) -> Result<bool, String> {
+    let operands = rw.remapped_operands(op)?; // newArgs.getOperands()
+    let (input1, input2) = (rw.ctx.op(op).operands[0], rw.ctx.op(op).operands[1]); // ORIGINALs
+
+    let shape_one: Vec<i64> = rw.ctx.value(input1).ty.shape.raw().to_vec();
+    let shape_two: Vec<i64> = rw.ctx.value(input2).ty.shape.raw().to_vec();
+    let orig_output_shape: Vec<i64> = rw
+        .ctx
+        .value(rw.ctx.op(op).results[0])
+        .ty
+        .shape
+        .raw()
+        .to_vec();
+
+    let elem_type = rw.ctx.value(rw.ctx.op(op).results[0]).ty.elem_type;
+    let alignment = nce_alignment(elem_type.bit_width());
+    let non_trivial_orig_output_shape_dims = orig_output_shape.iter().filter(|&&d| d > 1).count();
+    let first_non_trivial_index = orig_output_shape
+        .iter()
+        .position(|&d| d > 1)
+        .unwrap_or(orig_output_shape.len());
+
+    let mut extend_on_h = false;
+    // If the dim on firstNonTrivialIndex is aligned, extending on H is
+    // more friendly to NCE ops (:824-831).
+    if orig_output_shape.len() < TARGET_TENSOR_DIM
+        && non_trivial_orig_output_shape_dims > 0
+        && first_non_trivial_index == 1
+        && orig_output_shape[first_non_trivial_index] % alignment == 0
+    {
+        extend_on_h = true;
+    }
+    if rw.ctx.op(op).name == ie::MULTIPLY() && non_trivial_orig_output_shape_dims > 1 {
+        // :832-834 — AddOp in the reference; the substrate keeps the same
+        // special case for Add only.
+        extend_on_h = false;
+    }
+    if rw.ctx.op(op).name == OpName::new("IE", "Add") && non_trivial_orig_output_shape_dims > 1 {
+        extend_on_h = false;
+    }
+    // hasUnboundedOperand (:835, dynamic-shape guard — static corpus).
+
+    let mut in_shape1 = shape_one.clone();
+    let mut in_shape2 = shape_two.clone();
+    // Align dims (:844-853)
+    if in_shape1.len() != in_shape2.len() {
+        extend_on_h = false;
+        // origOp->hasAttr("auto_broadcast") — PRESENCE, not the value
+        let auto_broadcast = rw.ctx.get_attr(op, "auto_broadcast").is_some();
+        if in_shape1.len() < in_shape2.len() {
+            align_shapes(&mut in_shape1, &in_shape2, auto_broadcast)?;
+        } else {
+            align_shapes(&mut in_shape2, &in_shape1, auto_broadcast)?;
+        }
+    }
+
+    let mut dims_can_merge = match get_dim_merge_map_with_2_inputs(&in_shape1, &in_shape2) {
+        Ok(m) => m,
+        // Cannot compute a broadcast-compatible 4D mapping — leave the op
+        // unconverted (:866-870).
+        Err(_) => return Ok(false),
+    };
+
+    let mut new_in_shape1 = align_shape_to_4d(&in_shape1, &dims_can_merge, extend_on_h);
+    let mut new_in_shape2 = align_shape_to_4d(&in_shape2, &dims_can_merge, extend_on_h);
+
+    // The NCE-friendly axis move — MultiplyOp only (:879-883).
+    if nce_shape_move {
+        try_and_convert_2_nce_shape(&mut new_in_shape1, &mut new_in_shape2, &mut dims_can_merge);
+    }
+
+    let mut new_in1 = operands[0];
+    let mut new_in2 = operands[1];
+    if new_in_shape1 != shape_one {
+        new_in1 = create_reshape_rw(rw, op, "reshape_lhs", new_in1, new_in_shape1);
+    }
+    if new_in_shape2 != shape_two {
+        new_in2 = create_reshape_rw(rw, op, "reshape_rhs", new_in2, new_in_shape2);
+    }
+
+    // (:909-931) clone with the new operands; each result type is the
+    // 4D-aligned form of the ORIGINAL result shape under the merge map,
+    // then reshaped back to the original shape (identity folds away —
+    // createOrFold, hence the reference's `resultReshapeOp == result`
+    // check).
+    let orig_results: Vec<ValueId> = rw.ctx.op(op).results.clone();
+    let mut out_tys: Vec<NdType> = Vec::with_capacity(orig_results.len());
+    for &r in &orig_results {
+        let orig_shape: Vec<i64> = rw.ctx.value(r).ty.shape.raw().to_vec();
+        let new_out_shape = align_shape_to_4d(&orig_shape, &dims_can_merge, extend_on_h);
+        let ty = rw.ctx.value(r).ty.clone();
+        out_tys.push(NdType::new(
+            Shape(new_out_shape),
+            DimsOrder::from_num_dims(TARGET_TENSOR_DIM),
+            ty.elem_type,
+            ty.mem_kind,
+        ));
+    }
+    let new_op = rw.clone_op(op, vec![new_in1, new_in2], out_tys);
+    let new_results: Vec<ValueId> = rw.ctx.op(new_op).results.clone();
+    let mut replacements: Vec<ValueId> = Vec::with_capacity(new_results.len());
+    for (i, &result) in new_results.iter().enumerate() {
+        let orig_shape: Vec<i64> = rw.ctx.value(orig_results[i]).ty.shape.raw().to_vec();
+        let reshape_out =
+            create_reshape_rw(rw, op, &format!("reshape_out_{i}"), result, orig_shape);
+        replacements.push(reshape_out);
+    }
+    rw.replace_op(op, &replacements);
+    Ok(true)
+}
+
+/// createReshape (convert_shape_to_4d.cpp:481-490) — createOrFold with
+/// takeOpLoc.
+fn create_reshape_rw(
+    rw: &mut ConversionDriver,
+    anchor: OpId,
+    suffix: &str,
+    input: ValueId,
+    shape: Vec<i64>,
+) -> ValueId {
+    let loc = ie::take_op_loc(rw.ctx, anchor, suffix);
+    ie::create_or_fold_reshape(
+        rw.ctx,
+        crate::vpux::ir::InsertPos::Before(anchor),
+        &loc,
+        input,
+        shape,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// The legality table (convert_shape_to_4d.cpp:4262-4817)
+// ---------------------------------------------------------------------------
+
+fn is_legal_op(ctx: &IrContext, op: OpId, conv: &TypeConverter) -> bool {
+    // IE::hasDynamicTensors(op) || typeConverter.isLegal(op) (:4262-4264)
+    let has_dynamic = |v: ValueId| ctx.value(v).ty.shape.is_dynamic();
+    let od = ctx.op(op);
+    let any_dynamic = od
+        .operands
+        .iter()
+        .chain(od.results.iter())
+        .any(|&v| has_dynamic(v));
+    any_dynamic || conv.is_legal_op(ctx, op)
+}
+
+fn is_4d_legal_op(ctx: &IrContext, op: OpId, _conv: &TypeConverter) -> bool {
+    // is4DLegalOp (:4447-4451)
+    let in_shape = ctx.value(ctx.op(op).operands[0]).ty.shape.raw();
+    let out_dynamic = ctx.value(ctx.op(op).results[0]).ty.shape.is_dynamic();
+    in_shape.len() == TARGET_TENSOR_DIM || out_dynamic
+}
+
+fn all_operands_are_4d(ctx: &IrContext, op: OpId) -> bool {
+    // (:4307-4312)
+    ctx.op(op)
+        .operands
+        .iter()
+        .all(|&v| ctx.value(v).ty.shape.raw().len() == TARGET_TENSOR_DIM)
+}
+
+fn is_legal_eltwise_op(ctx: &IrContext, op: OpId, _conv: &TypeConverter) -> bool {
+    // isLegalEltwiseOp (:4407-4445)
+    if ctx.op(op).operands.len() < 2 {
+        return true;
+    }
+    if all_operands_are_4d(ctx, op) {
+        return true;
+    }
+    // isUnboundedAbove4D (:4314-4319) — dynamic-shape guard, static corpus.
+    let in_shape1 = ctx.value(ctx.op(op).operands[0]).ty.shape.raw().to_vec();
+    let in_shape2 = ctx.value(ctx.op(op).operands[1]).ty.shape.raw().to_vec();
+    if ctx.value(ctx.op(op).operands[0]).ty.shape.is_dynamic()
+        || ctx.value(ctx.op(op).operands[1]).ty.shape.is_dynamic()
+    {
+        return false;
+    }
+    let get_interleaved_region_count = |shape: &[i64]| -> usize {
+        // (:4426-4434)
+        let mut region_count = 1;
+        for i in 0..shape.len() - 1 {
+            if is_trivial_dim(shape[i]) != is_trivial_dim(shape[i + 1]) {
+                region_count += 1;
+            }
+        }
+        region_count
+    };
+    if in_shape1.len() > 4
+        && (get_interleaved_region_count(&in_shape1) > 4
+            || get_interleaved_region_count(&in_shape2) > 4)
+    {
+        return false;
+    }
+    if in_shape1.len() == in_shape2.len() {
+        // failed(getDimMergeMapWith2Inputs(...)) -> legal (leave
+        // unconverted to avoid a fatal error, :4441-4443)
+        return get_dim_merge_map_with_2_inputs(&in_shape1, &in_shape2).is_err();
+    }
+    false
+}
+
+fn is_legal_softmax_op(ctx: &IrContext, op: OpId, conv: &TypeConverter) -> bool {
+    // isLegalSoftMaxOp (:4453-4458): the 5D-vs-tile-count case needs
+    // config::getTileExecutor (wave 5) — loud on reach.
+    let rank = ctx.value(ctx.op(op).operands[0]).ty.shape.raw().len();
+    if rank == 5 {
+        // is5DSoftmaxGroupBiggerThanTileCount (:2768-2782) — wave-5 gap
+        false
+    } else {
+        is_4d_legal_op(ctx, op, conv)
+    }
+}
+
+fn is_legal_transpose_op(ctx: &IrContext, op: OpId, _conv: &TypeConverter) -> bool {
+    // isLegalTransposeOp (:4460-4470): rank==4 or dynamic -> legal; the
+    // merged-permutation path needs the order constant's VALUE
+    // (vpux::getMergedPermutationAndShape, permute_utils) — the substrate
+    // does not carry const bytes yet, loud on reach.
+    let rank = ctx.value(ctx.op(op).operands[0]).ty.shape.raw().len();
+    rank == TARGET_TENSOR_DIM || ctx.value(ctx.op(op).operands[0]).ty.shape.is_dynamic()
+}
+
+fn is_legal_gather_op(ctx: &IrContext, op: OpId, force: bool, _conv: &TypeConverter) -> bool {
+    // isLegalGatherOp (:4480-4510)
+    let axis = ctx
+        .get_attr(op, "axis")
+        .and_then(|a| a.as_int())
+        .unwrap_or(0) as usize;
+    let in_shape = ctx.value(ctx.op(op).operands[0]).ty.shape.raw();
+    let are_dims_before_axis_one = in_shape.iter().take(axis).all(|&d| d == 1);
+    if are_dims_before_axis_one && !force {
+        return true;
+    }
+    let indices_shape = ctx.value(ctx.op(op).operands[1]).ty.shape.raw();
+    let out_shape = ctx.value(ctx.op(op).results[0]).ty.shape.raw();
+    in_shape.len() == TARGET_TENSOR_DIM
+        && out_shape.len() == TARGET_TENSOR_DIM
+        && indices_shape.len() == TARGET_TENSOR_DIM
+}
+
+fn is_legal_split_op(ctx: &IrContext, op: OpId, _conv: &TypeConverter) -> bool {
+    // isLegalSplitOp (:4552-4574)
+    if ctx.get_attr(op, "axis").and_then(|a| a.as_int()).is_none() {
+        return true;
+    }
+    let in_shape = ctx.value(ctx.op(op).operands[0]).ty.shape.raw();
+    let in_shape_rank = in_shape.len();
+    if in_shape_rank <= TARGET_TENSOR_DIM {
+        return true;
+    }
+    let split_axis = ctx.get_attr(op, "axis").and_then(|a| a.as_int()).unwrap() as usize;
+    let num_of_single_dim = in_shape
+        .iter()
+        .enumerate()
+        .filter(|(idx, &d)| *idx != split_axis && d == 1)
+        .count();
+    (in_shape_rank - num_of_single_dim) > TARGET_TENSOR_DIM
+}
+
+fn is_legal_reduce_op(ctx: &IrContext, op: OpId, _conv: &TypeConverter) -> bool {
+    // isLegalReduceOp (:1701-1712)
+    let in_shape = ctx.value(ctx.op(op).operands[0]).ty.shape.raw().to_vec();
+    let out_shape = ctx.value(ctx.op(op).results[0]).ty.shape.raw().to_vec();
+    if in_shape.len() == TARGET_TENSOR_DIM && out_shape.len() == TARGET_TENSOR_DIM {
+        return true;
+    }
+    let axes: Vec<i64> = ctx
+        .get_attr(op, "axes_value")
+        .and_then(|a| a.as_int_array())
+        .map(|a| a.to_vec())
+        .unwrap_or_default();
+    let (merged_input_shape, _) = get_merged_shape_and_axes(&in_shape, &axes);
+    merged_input_shape.len() > TARGET_TENSOR_DIM
+}
+
+fn is_legal_broadcast_op(ctx: &IrContext, op: OpId, _conv: &TypeConverter) -> bool {
+    // isLegalBroadcastOp (:4472-4478)
+    let in_rank = ctx.value(ctx.op(op).operands[0]).ty.shape.raw().len();
+    let out_n = ctx
+        .value(ctx.op(op).results[0])
+        .ty
+        .shape
+        .raw()
+        .first()
+        .copied()
+        .unwrap_or(0);
+    let mode_bidirectional = ctx
+        .get_attr(op, "mode")
+        .map(|a| matches!(a, Attribute::Opaque(s) if s.contains("BIDIRECTIONAL")))
+        .unwrap_or(false);
+    !(mode_bidirectional && in_rank == 5 && out_n == 1)
+}
+
+/// A loud stub for the not-yet-transcribed special predicates: the op is
+/// treated as illegal so the missing converter fails the partial
+/// conversion naming the op (the no-silent-skip discipline).
+fn untranslated_legality() -> LegalityFn {
+    Box::new(|_ctx, _op, _conv| false)
+}
+
+/// The GenericConverter registration list — the ops whose converters are
+/// the shared generic/2-input patterns (patterns.add<GenericConverter...>
+/// :4821-4891). The bool is the 2-input path; Multiply additionally gets
+/// the NCE channel move.
+const GENERIC_CONVERTER_OPS: &[(&str, &str, bool)] = &[
+    ("IE", "Clamp", false),
+    ("IE", "Elu", false),
+    ("IE", "SoftSign", false),
+    ("IE", "ReLU", false),
+    ("IE", "Sigmoid", false),
+    ("IE", "HSwish", false),
+    ("IE", "Swish", false),
+    ("IE", "Mish", false),
+    ("IE", "Tanh", false),
+    ("IE", "Sin", false),
+    ("IE", "Cos", false),
+    ("IE", "Sqrt", false),
+    ("IE", "Sinh", false),
+    ("IE", "Cosh", false),
+    ("IE", "Asinh", false),
+    ("IE", "Acosh", false),
+    ("IE", "Atanh", false),
+    ("IE", "Exp", false),
+    ("IE", "Gelu", false),
+    ("IE", "Divide", true),
+    ("IE", "Minimum", true),
+    ("IE", "Maximum", true),
+    ("IE", "Power", true),
+    ("IE", "And", true),
+    ("IE", "Equal", true),
+    ("IE", "Less", true),
+    ("IE", "LessEqual", true),
+    ("IE", "NotEqual", true),
+    ("IE", "Greater", true),
+    ("IE", "GreaterEqual", true),
+    ("IE", "IsInf", false),
+    ("IE", "IsFinite", false),
+    ("IE", "LogicalNot", false),
+    ("IE", "LogicalOr", true),
+    ("IE", "LogicalXor", true),
+    ("IE", "BitwiseAnd", true),
+    ("IE", "BitwiseOr", true),
+    ("IE", "BitwiseXor", true),
+    ("IE", "BitwiseNot", false),
+    ("IE", "BitwiseRightShift", true),
+    ("IE", "BitwiseLeftShift", true),
+    ("IE", "Abs", false),
+    ("IE", "Atan", false),
+    ("IE", "Asin", false),
+    ("IE", "Log", false),
+    ("IE", "Acos", false),
+    ("IE", "PRelu", false),
+    ("IE", "Round", false),
+    ("IE", "Convert", false),
+    ("IE", "LeakyRelu", false),
+    ("IE", "Floor", false),
+    ("IE", "FloorMod", true),
+    ("IE", "Mod", true),
+    ("IE", "Add", true),
+    ("IE", "Multiply", true),
+    ("IE", "MatMul", true),
+    ("IE", "Subtract", true),
+    ("IE", "SquaredDifference", false),
+    ("IE", "Erf", false),
+    ("IE", "DynamicDequantize", false),
+    ("IE", "DynamicQuantize", false),
+    ("IE", "FakeConvert", false),
+    ("IE", "Sign", false),
+    ("IE", "SoftPlus", false),
+    ("IE", "QuantizeCast", false),
+    ("IE", "Quantize", false),
+    ("IE", "Dequantize", false),
+    ("IE", "RoPE", false),
+    ("IE", "FlashSDPA", false),
+];
+
+impl Pass for ConvertShapeTo4DPass {
+    fn name(&self) -> &'static str {
+        "IE.convert-shape-to-4d"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/IE/transforms/passes/convert_shape_to_4d.cpp:4200-4953 (safeRunOnFunc)"
+    }
+    fn run(&mut self, module: &mut IrContext, _ctx: &PassContext) -> Result<(), PassError> {
+        let pass = "IE.convert-shape-to-4d";
+        // safeRunOnFunc runs per function; the module walk covers the one
+        // main func (func.func first — MLIR applyPartialConversion(func)
+        // walks the func and its body).
+        let block = module.module_block();
+        let force_gather = self.force_convert_gather_to_4d;
+
+        let converter = {
+            let mut tc = TypeConverter::new(0, Box::new(convert_type_4d));
+            tc.target_mat = Some(build_reshape_materializer("target"));
+            tc.source_mat = Some(build_reshape_materializer("source"));
+            tc
+        };
+
+        let mut target = ConversionTarget::new();
+        // (:4698-4703)
+        target.add_legal_dialect("const");
+        target.add_legal_dialect("IE");
+        target.add_legal_op(OpName::new("builtin", "module"));
+        target.add_legal_op(OpName::new("func", "func"));
+        target.add_legal_op(OpName::new("func", "return"));
+
+        // The dynamic-legality table (:4704-4817). The shared predicates
+        // are plain functions, boxed fresh per registration.
+        for name in [
+            "Clamp",
+            "Elu",
+            "SoftSign",
+            "ReLU",
+            "Sigmoid",
+            "HSwish",
+            "Swish",
+            "Mish",
+            "Tanh",
+            "Sin",
+            "Cos",
+            "Sqrt",
+            "Sinh",
+            "Cosh",
+            "Asinh",
+            "Acosh",
+            "Atanh",
+            "Exp",
+            "Sign",
+            "SoftPlus",
+            "FlashSDPA",
+            "IsInf",
+            "IsFinite",
+            "LogicalNot",
+            "BitwiseNot",
+            "Abs",
+            "Atan",
+            "Asin",
+            "Log",
+            "Acos",
+            "Round",
+            "LeakyRelu",
+            "Floor",
+            "SquaredDifference",
+            "Convert",
+            "Concat",
+            "Interpolate",
+            "Erf",
+            "DynamicDequantize",
+            "DynamicQuantize",
+            "Quantize",
+            "Dequantize",
+            "RoPE",
+        ] {
+            target.add_dynamic_op(OpName::new("IE", name), Box::new(is_legal_op));
+        }
+        target.add_dynamic_op(
+            OpName::new("IE", "Gelu"),
+            Box::new(|ctx, op, conv| conv.is_legal_op(ctx, op)),
+        );
+        for name in [
+            "Divide",
+            "Minimum",
+            "Maximum",
+            "Power",
+            "And",
+            "ScaleShift",
+            "Equal",
+            "NotEqual",
+            "Less",
+            "Select",
+            "LessEqual",
+            "Greater",
+            "GreaterEqual",
+            "LogicalOr",
+            "LogicalXor",
+            "BitwiseAnd",
+            "BitwiseOr",
+            "BitwiseXor",
+            "BitwiseRightShift",
+            "BitwiseLeftShift",
+            "Add",
+            "Multiply",
+            "MatMul",
+            "Subtract",
+            "FloorMod",
+            "Mod",
+        ] {
+            target.add_dynamic_op(OpName::new("IE", name), Box::new(is_legal_eltwise_op));
+        }
+        for name in [
+            "TopK",
+            "MVN6",
+            "StridedSlice",
+            "LogSoftmax",
+            "RandomUniform",
+            "GRUGates",
+            "LSTMGates",
+            "LSTMCell",
+        ] {
+            target.add_dynamic_op(OpName::new("IE", name), Box::new(is_4d_legal_op));
+        }
+        for name in ["LSTMSequence", "FakeConvert", "ReverseSequence", "RMS"] {
+            target.add_dynamic_op(
+                OpName::new("IE", name),
+                Box::new(|ctx, op, _c| all_operands_are_4d(ctx, op)),
+            );
+        }
+        for name in [
+            "ReduceL1",
+            "ReduceL2",
+            "ReduceLogicalAnd",
+            "ReduceLogicalOr",
+            "ReduceMax",
+            "ReduceMean",
+            "ReduceMin",
+            "ReduceProd",
+            "ReduceSum",
+            "ReduceSquare",
+        ] {
+            target.add_dynamic_op(OpName::new("IE", name), Box::new(is_legal_reduce_op));
+        }
+        target.add_dynamic_op(OpName::new("IE", "SoftMax"), Box::new(is_legal_softmax_op));
+        target.add_dynamic_op(
+            OpName::new("IE", "Transpose"),
+            Box::new(is_legal_transpose_op),
+        );
+        target.add_dynamic_op(
+            OpName::new("IE", "Gather"),
+            Box::new(move |ctx, op, conv| is_legal_gather_op(ctx, op, force_gather, conv)),
+        );
+        target.add_dynamic_op(OpName::new("IE", "Split"), Box::new(is_legal_split_op));
+        target.add_dynamic_op(
+            OpName::new("IE", "Broadcast"),
+            Box::new(is_legal_broadcast_op),
+        );
+        // The special predicates not yet transcribed — loud (illegal =>
+        // the missing converter fails naming the op).
+        for name in [
+            "PRelu",
+            "FakeQuantize",
+            "QuantizeCast",
+            "SDPA",
+            "Attention",
+            "AttentionDMA",
+            "Tile",
+            "Roll",
+            "Reverse",
+            "NormalizeL2",
+            "CumSum",
+            "OneHot",
+            "Pad",
+            "ScatterElementsUpdate",
+            "GatherND",
+            "GatherElements",
+        ] {
+            target.add_dynamic_op(OpName::new("IE", name), untranslated_legality());
+        }
+        let mut patterns: Vec<Box<dyn ConversionPattern>> = Vec::new();
+        for (dialect, op, two_input) in GENERIC_CONVERTER_OPS {
+            patterns.push(Box::new(GenericConverter {
+                root: OpName::new(dialect, op),
+                two_input: *two_input,
+                nce_shape_move: *op == "Multiply",
+            }));
+        }
+
+        let mut driver = ConversionDriver::new(module, vec![converter]);
+        driver
+            .apply_partial_conversion(block, &target, patterns)
+            .map_err(|e| PassError { pass, message: e })?;
+
+        if self.enable_shape_verification {
+            // (:4941-4952) — sets IE::SHAPE_VERIFICATION_ENABLED on the
+            // module; consumed by the layout/VPU stages (wave 5+).
+            module.set_attr(
+                module.root_op,
+                "IE.shape_verification_enabled",
+                Attribute::Unit,
+            );
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vpux::ir::OpBuilder;
+    use crate::vpux::passes::PassContext;
+
+    fn f16(shape: Vec<i64>) -> NdType {
+        let rank = shape.len();
+        NdType::new(
+            Shape(shape),
+            DimsOrder::from_num_dims(rank),
+            ElemType::F16,
+            MemoryKind::DDR,
+        )
+    }
+
+    fn build_func(ctx: &mut IrContext) -> crate::vpux::ir::BlockId {
+        let mb = ctx.module_block();
+        let mut b = OpBuilder::new(ctx);
+        let (_f, body) = b.create_with_body(OpName::new("func", "func"), vec![], vec![], mb);
+        body
+    }
+
+    fn matmul(
+        ctx: &mut IrContext,
+        body: crate::vpux::ir::BlockId,
+        lhs: Vec<i64>,
+        rhs: Vec<i64>,
+    ) -> OpId {
+        let (l, r) = {
+            let mut b = OpBuilder::new(ctx);
+            let l = b.create(
+                OpName::new("IE", "Add"),
+                vec![],
+                vec![f16(lhs.clone())],
+                body,
+            );
+            let r = b.create(
+                OpName::new("IE", "Add"),
+                vec![],
+                vec![f16(rhs.clone())],
+                body,
+            );
+            b.ctx().op_mut(l).loc = Some("lhs".into());
+            b.ctx().op_mut(r).loc = Some("rhs".into());
+            (l, r)
+        };
+        let (lv, rv) = (ctx.op(l).results[0], ctx.op(r).results[0]);
+        let out: Vec<i64> = vec![lhs.iter().product::<i64>() / rhs[0].max(1), rhs[1].clone()];
+        let mm = {
+            let mut b = OpBuilder::new(ctx);
+            let mm = b.create(
+                OpName::new("IE", "MatMul"),
+                vec![lv, rv],
+                vec![f16(out)],
+                body,
+            );
+            b.ctx().op_mut(mm).loc = Some("mm".into());
+            mm
+        };
+        ctx.set_attr(mm, "transpose_a", Attribute::Bool(false));
+        ctx.set_attr(mm, "transpose_b", Attribute::Bool(false));
+        let mv = ctx.op(mm).results[0];
+        let mut b = OpBuilder::new(ctx);
+        b.create(OpName::new("func", "return"), vec![mv], vec![], body);
+        mm
+    }
+
+    #[test]
+    fn matmul_2d_converts_with_target_materializations() {
+        // The m4 corpus shape: MatMul([4,128], [128,8]) — the merge map is
+        // [[0],[],[1]] (see ie_shape tests), so both operands reshape to
+        // [1,4,1,128] / [1,128,1,8] with target casts before them, and the
+        // output reshapes back to [4,8].
+        let mut ctx = IrContext::default();
+        let body = build_func(&mut ctx);
+        matmul(&mut ctx, body, vec![4, 128], vec![128, 8]);
+        ConvertShapeTo4DPass::default()
+            .run(&mut ctx, &PassContext::default())
+            .unwrap();
+        let ops = ctx.walk_block(body);
+        let names: Vec<&str> = ops.iter().map(|&o| ctx.op(o).name.op.as_str()).collect();
+        // the target casts land right after their producers (the Adds);
+        // the pattern's own reshapes sit before the converted MatMul.
+        assert_eq!(
+            names,
+            vec![
+                "Add", "Reshape", "Add", "Reshape", "Reshape", "Reshape", "MatMul", "Reshape",
+                "return"
+            ]
+        );
+        // shapes: the target casts ([1,1,4,128] / [1,1,128,8]), then
+        // reshape_lhs [1,4,1,128], reshape_rhs [1,128,1,8], the 4D
+        // matmul [1,4,1,8], reshape_out [4,8].
+        let shapes: Vec<Vec<i64>> = ops
+            .iter()
+            .flat_map(|&o| {
+                ctx.op(o)
+                    .results
+                    .iter()
+                    .map(|&r| ctx.value(r).ty.shape.raw().to_vec())
+            })
+            .collect();
+        assert_eq!(shapes[1], vec![1, 1, 4, 128]);
+        assert_eq!(shapes[3], vec![1, 1, 128, 8]);
+        assert_eq!(shapes[4], vec![1, 4, 1, 128]);
+        assert_eq!(shapes[5], vec![1, 128, 1, 8]);
+        assert_eq!(shapes[6], vec![1, 4, 1, 8]);
+        assert_eq!(shapes[7], vec![4, 8]);
+        // the return reads the output reshape
+        let ret = ops[8];
+        assert_eq!(ctx.op(ret).operands, vec![ctx.op(ops[7]).results[0]]);
+    }
+
+    #[test]
+    fn same_shape_eltwise_reuses_producer_casts() {
+        // Add([8,128],[8,128]) where operand0 already flows through a
+        // producer's target cast: the Add contributes one new cast (the
+        // other operand's chain reuses it) plus reshape_out — the
+        // ConversionValueMapping reuse semantics.
+        let mut ctx = IrContext::default();
+        let body = build_func(&mut ctx);
+        let mm = matmul(&mut ctx, body, vec![8, 128], vec![128, 128]);
+        let mv = ctx.op(mm).results[0];
+        let add = {
+            let mut b = OpBuilder::new(&mut ctx);
+            let add = b.create(
+                OpName::new("IE", "Add"),
+                vec![mv, mv],
+                vec![f16(vec![8, 128])],
+                body,
+            );
+            b.ctx().op_mut(add).loc = Some("add".into());
+            b.ctx()
+                .set_attr(add, "auto_broadcast", Attribute::Opaque("NUMPY".into()));
+            add
+        };
+        let av = ctx.op(add).results[0];
+        let mut b = OpBuilder::new(&mut ctx);
+        b.create(OpName::new("func", "return"), vec![av], vec![], body);
+        ConvertShapeTo4DPass::default()
+            .run(&mut ctx, &PassContext::default())
+            .unwrap();
+        let new_reshapes: Vec<OpId> = ctx
+            .walk_block(body)
+            .into_iter()
+            .filter(|&o| ctx.op(o).name.op == "Reshape")
+            .collect();
+        // matmul: lhs/rhs target casts + lhs/rhs reshapes + out (5);
+        // add: ONE new target cast (both operands are the same value
+        // here, so a single cast serves both) + reshape_out (2).
+        assert_eq!(new_reshapes.len(), 7, "5 (matmul) + 2 (add)");
+    }
+
+    #[test]
+    fn rank4_rope_stays_but_cos_sin_get_casts() {
+        // The zdec2 RoPE form: input [1,8,2,64] (already 4D — the clone
+        // keeps it), cos/sin [8,32] block-arg-shaped operands get target
+        // casts to [1,1,8,32].
+        let mut ctx = IrContext::default();
+        let body = build_func(&mut ctx);
+        let rope = {
+            let mut b = OpBuilder::new(&mut ctx);
+            let inp = b.create(
+                OpName::new("IE", "Add"),
+                vec![],
+                vec![f16(vec![1, 8, 2, 64])],
+                body,
+            );
+            let cos = b.create(
+                OpName::new("IE", "Add"),
+                vec![],
+                vec![f16(vec![8, 32])],
+                body,
+            );
+            let sin = b.create(
+                OpName::new("IE", "Add"),
+                vec![],
+                vec![f16(vec![8, 32])],
+                body,
+            );
+            let (iv, cv, sv) = (
+                b.ctx().op(inp).results[0],
+                b.ctx().op(cos).results[0],
+                b.ctx().op(sin).results[0],
+            );
+            let rope = b.create(
+                OpName::new("IE", "RoPE"),
+                vec![iv, cv, sv],
+                vec![f16(vec![1, 8, 2, 64])],
+                body,
+            );
+            b.ctx().op_mut(rope).loc = Some("rope".into());
+            let rv = b.ctx().op(rope).results[0];
+            b.create(OpName::new("func", "return"), vec![rv], vec![], body);
+            rope
+        };
+        let _ = rope;
+        ConvertShapeTo4DPass::default()
+            .run(&mut ctx, &PassContext::default())
+            .unwrap();
+        let reshapes: Vec<OpId> = ctx
+            .walk_block(body)
+            .into_iter()
+            .filter(|&o| ctx.op(o).name.op == "Reshape")
+            .collect();
+        assert_eq!(reshapes.len(), 2, "the cos/sin target casts");
+        for &r in &reshapes {
+            assert_eq!(
+                ctx.value(ctx.op(r).results[0]).ty.shape.raw(),
+                &[1, 1, 8, 32]
+            );
+        }
+        // the RoPE clone keeps its 4D result and reads the casts
+        let rope = ctx
+            .walk_block(body)
+            .into_iter()
+            .find(|&o| ctx.op(o).name.op == "RoPE")
+            .unwrap();
+        assert_eq!(
+            ctx.value(ctx.op(rope).results[0]).ty.shape.raw(),
+            &[1, 8, 2, 64]
+        );
+        let cos_cast = ctx.op(rope).operands[1];
+        assert_eq!(ctx.value(cos_cast).ty.shape.raw(), &[1, 1, 8, 32]);
+    }
+}

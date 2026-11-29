@@ -37,74 +37,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::vpux::ir::types::NdType;
-use crate::vpux::ir::{IrContext, OpId, OpName, ValueId};
-
-/// An insertion point (mlir OpBuilder::InsertPoint) — the positions the
-/// conversion driver computes for materializations
-/// (DialectConversion.cpp:55-63 `computeInsertPoint`).
-#[derive(Clone, Copy, Debug)]
-pub enum InsertPos {
-    Before(OpId),
-    After(OpId),
-    BlockStart(crate::vpux::ir::BlockId),
-    BlockEnd(crate::vpux::ir::BlockId),
-}
-
-/// Create an op at `pos` (the raw builder primitive the rewriters share).
-pub fn create_op_at(
-    ctx: &mut IrContext,
-    name: OpName,
-    operands: Vec<ValueId>,
-    result_types: Vec<NdType>,
-    loc: Option<String>,
-    pos: InsertPos,
-) -> OpId {
-    let op = ctx.create_op(name, operands, result_types);
-    if let Some(l) = loc {
-        ctx.op_mut(op).loc = Some(l);
-    }
-    match pos {
-        InsertPos::Before(anchor) => {
-            let block = ctx.op(anchor).block.expect("anchor in block");
-            let p = ctx
-                .block(block)
-                .ops
-                .iter()
-                .position(|&o| o == anchor)
-                .unwrap();
-            ctx.append_to_block(op, block);
-            let ops = &mut ctx.blocks[block.0 as usize].ops;
-            let appended = ops.len() - 1;
-            ops.insert(p, op);
-            ops.remove(appended + 1);
-        }
-        InsertPos::After(anchor) => {
-            let block = ctx.op(anchor).block.expect("anchor in block");
-            let p = ctx
-                .block(block)
-                .ops
-                .iter()
-                .position(|&o| o == anchor)
-                .unwrap();
-            ctx.append_to_block(op, block);
-            let ops = &mut ctx.blocks[block.0 as usize].ops;
-            let appended = ops.len() - 1;
-            ops.insert(p + 1, op);
-            ops.remove(appended + 1);
-        }
-        InsertPos::BlockStart(block) => {
-            ctx.append_to_block(op, block);
-            let ops = &mut ctx.blocks[block.0 as usize].ops;
-            let last = ops.len() - 1;
-            let o = ops.remove(last);
-            ops.insert(0, o);
-        }
-        InsertPos::BlockEnd(block) => {
-            ctx.append_to_block(op, block);
-        }
-    }
-    op
-}
+use crate::vpux::ir::{create_op_at, InsertPos, IrContext, OpId, OpName, ValueId};
 
 /// computeInsertPoint (DialectConversion.cpp:55-63): immediately after the
 /// value's defining op; block arguments resolve to the block start.
@@ -534,6 +467,12 @@ impl<'c> ConversionDriver<'c> {
             self.ctx.set_attr(new, &k, v);
         }
         new
+    }
+
+    /// mlir Operation::result::setType (the in-place retyping the
+    /// conversion patterns perform on cloned results).
+    pub fn set_result_type(&mut self, result: ValueId, ty: NdType) {
+        self.ctx.values[result.0 as usize].ty = ty;
     }
 
     /// OpBuilder::create at the root op's insertion point.

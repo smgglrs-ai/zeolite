@@ -24,6 +24,7 @@ use std::path::PathBuf;
 use zeolite::vpux::frontend::ie::{import_network, ImportNetworkConfig};
 use zeolite::vpux::frontend::ov_ir::read_model;
 use zeolite::vpux::ir::{IrContext, OpId};
+use zeolite::vpux::passes::convert_shape_to_4d::ConvertShapeTo4DPass;
 use zeolite::vpux::passes::ie::{
     build_ie_pipeline_40xx, ConvertMatMulToConvPass, ConvertVariadicSplitToStridedSlicePass,
     IEPipelineEntry, IEPipelineOptions, ReshapeMatMulInputsPass, SwishFusionPass,
@@ -105,6 +106,10 @@ fn translated_stages() -> Vec<Stage> {
             name: "OperationConversion: convert-matmul-to-conv",
             pass: Box::new(ConvertMatMulToConvPass),
         },
+        Stage {
+            name: "ConvertToEfficientOps: convert-shape-to-4d",
+            pass: Box::new(ConvertShapeTo4DPass::default()),
+        },
     ]
 }
 
@@ -145,6 +150,29 @@ fn zdec2_swish_fusion_fires_and_the_rest_are_provable_noops() {
                 d, "const.Declare: 32->20",
                 "zdec2 operation-conversion CSE delta"
             );
+        } else if s.name.contains("convert-shape-to-4d") {
+            // ConvertToEfficientOps: convert-shape-to-4d
+            // (pipelines.cpp:477) — the universal 4D-ification. Derived
+            // from the reference mechanics (convert_shape_to_4d.cpp):
+            // every sub-4D 2-input op (the 13 2D MatMuls: q/kv/o_proj/
+            // up1/up2/down x2 + lm_head) converts via convertWith2Inputs
+            // -> per matmul: 1 target cast on the lhs producer
+            // (materialized as an IE.Reshape), 1 target cast on the rhs
+            // CONST (materialized through createOrFold<IE::ReshapeOp> ->
+            // FOLDS into a reshaped const.Declare, reshape.cpp:129-132),
+            // reshape_lhs + reshape_rhs (the merge-map shapes differ from
+            // the type-converter shapes) + reshape_out = 3 Reshape + 1
+            // const each (39 R + 13 C); the 4 Adds and 2 Multiplies
+            // contribute 1 new target cast + reshape_out each (the other
+            // operand's chain REUSES a producer's cast — the
+            // ConversionValueMapping materialization reuse) = 12 R; the 2
+            // Swish clones take 1 operand cast each = 2 R; the RoPE
+            // cos/sin block args take 2 casts total (the other three
+            // RoPEs reuse them) = 2 R. Total +64 Reshape, +13 const.
+            assert_eq!(
+                d, "IE.Reshape: 8->72, const.Declare: 20->33",
+                "zdec2 convert-shape-to-4d delta"
+            );
         } else if s.name.contains("variadic") {
             // reference-faithful: collectOpsAndApplyPatterns ALWAYS runs
             // runLocalDCE (walk_utils.cpp:65-68), which erases the dead
@@ -160,20 +188,20 @@ fn zdec2_swish_fusion_fires_and_the_rest_are_provable_noops() {
         }
     }
 
-    // final inventory: exactly the swish transformation
+    // final inventory: the swish transformation + the 4D-ification
     let after = inventory(&ctx2);
     let expect: Vec<(&str, u32)> = vec![
         ("IE.Add", 4),
         ("IE.Gather", 1),
         ("IE.MatMul", 17),
         ("IE.Multiply", 2),
-        ("IE.Reshape", 8),
+        ("IE.Reshape", 72),
         ("IE.RoPE", 4),
         ("IE.SoftMax", 2),
         ("IE.Split", 2),
         ("IE.Swish", 2),
         ("IE.Transpose", 8),
-        ("const.Declare", 20),
+        ("const.Declare", 33),
     ];
     let expect: BTreeMap<String, u32> = expect
         .into_iter()
@@ -184,8 +212,28 @@ fn zdec2_swish_fusion_fires_and_the_rest_are_provable_noops() {
 }
 
 #[test]
-fn zattn_and_mnist_translated_passes_are_provable_noops() {
-    for name in ["zattn-m4", "zattn-rope", "zattn-gqa-rot", "mnist-12"] {
+fn zattn_and_mnist_translated_stage_deltas() {
+    // convert-shape-to-4d expectations per entry, derived from the
+    // reference mechanics (see the zdec2 case above for the machinery):
+    // - zattn-m4: the 2D MatMul converts — 2 target casts (the lhs arg +
+    //   the rhs CONST, the latter folding into a reshaped const.Declare)
+    //   + reshape_lhs + reshape_rhs + reshape_out = +4 Reshape +1 const.
+    // - zattn-rope: the single RoPE is all-4D (input AND cos/sin are
+    //   [1,1,1,N] block args) — legal, no-op.
+    // - zattn-gqa-rot: GroupQueryAttention is not in the dynamic-legality
+    //   table (legal IE dialect op) — no-op until the attention chain
+    //   (convert-gqa-to-attention-dma + decompose-attention) lands.
+    // - mnist-12: the two conv-path Adds convert their [8,1,1]/[16,1,1]
+    //   bias consts (target cast -> folded const each; input already 4D,
+    //   output reshape identity-folds); the fc MatMul and the final Add
+    //   convert like zdec2's (+4 R +1 C and +2 R +1 C).
+    let expect: &[(&str, &str)] = &[
+        ("zattn-m4", "IE.Reshape: 0->4, const.Declare: 1->2"),
+        ("zattn-rope", ""),
+        ("zattn-gqa-rot", ""),
+        ("mnist-12", "IE.Reshape: 2->8, const.Declare: 8->11"),
+    ];
+    for (name, want) in expect {
         let Some(mut ctx) = import_to_substrate(name) else {
             eprintln!("{name}: corpus absent, skipping");
             continue;
@@ -194,12 +242,16 @@ fn zattn_and_mnist_translated_passes_are_provable_noops() {
             let pre = inventory(&ctx);
             s.pass.run(&mut ctx, &PassContext::default()).unwrap();
             let post = inventory(&ctx);
-            assert_eq!(
-                delta(&pre, &post),
-                "",
-                "{name}: {} must be a no-op (inventory drift)",
-                s.name
-            );
+            let d = delta(&pre, &post);
+            if s.name.contains("convert-shape-to-4d") {
+                assert_eq!(&d, want, "{name}: convert-shape-to-4d delta");
+            } else {
+                assert_eq!(
+                    d, "",
+                    "{name}: {} must be a no-op (inventory drift)",
+                    s.name
+                );
+            }
         }
     }
 }
@@ -218,7 +270,7 @@ fn pinned_pipeline_reaches_the_recorded_gaps_in_order() {
             translated += 1;
         }
     }
-    assert_eq!(translated, 6, "the translated subset shrank");
+    assert_eq!(translated, 7, "the translated subset shrank");
     // the pinned prefix order (NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198)
     assert_eq!(
         &names[..4],

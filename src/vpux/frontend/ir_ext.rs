@@ -253,6 +253,13 @@ impl IeModule<'_> {
                     .collect();
                 let tys: Vec<NdType> = op.result_types.iter().map(lower_type).collect();
                 let sop = b.create(op.name.clone(), operands, tys, body);
+                // createLayerLocation's FusedLoc — carried as the
+                // location-string form (the layer NAME; appendLoc chains
+                // append ".suffix" — utils/rewriter.cpp:450-461). The
+                // node_type half of the FusedLoc metadata is not carried:
+                // it is only read back by name-extraction utilities
+                // (later waves model it if a consumer needs it).
+                b.ctx().op_mut(sop).loc = Some(op.loc.name.clone());
                 for (k, v) in &op.attrs {
                     let attr = match v {
                         IeAttr::Unit => crate::vpux::ir::Attribute::Unit,

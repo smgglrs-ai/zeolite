@@ -503,6 +503,72 @@ impl<'c> OpBuilder<'c> {
     }
 }
 
+/// An insertion point (mlir OpBuilder::InsertPoint) — where
+/// rewriter-created ops land relative to existing IR.
+pub enum InsertPos {
+    Before(OpId),
+    After(OpId),
+    BlockStart(BlockId),
+    BlockEnd(BlockId),
+}
+
+/// Create an op at `pos` — the raw builder primitive the pattern
+/// rewriters share (mlir OpBuilder::create at a saved insertion point).
+pub fn create_op_at(
+    ctx: &mut IrContext,
+    name: OpName,
+    operands: Vec<ValueId>,
+    result_types: Vec<NdType>,
+    loc: Option<String>,
+    pos: InsertPos,
+) -> OpId {
+    let op = ctx.create_op(name, operands, result_types);
+    if let Some(l) = loc {
+        ctx.op_mut(op).loc = Some(l);
+    }
+    match pos {
+        InsertPos::Before(anchor) => {
+            let block = ctx.op(anchor).block.expect("anchor in block");
+            let p = ctx
+                .block(block)
+                .ops
+                .iter()
+                .position(|&o| o == anchor)
+                .unwrap();
+            ctx.append_to_block(op, block);
+            let ops = &mut ctx.blocks[block.0 as usize].ops;
+            let appended = ops.len() - 1;
+            ops.insert(p, op);
+            ops.remove(appended + 1);
+        }
+        InsertPos::After(anchor) => {
+            let block = ctx.op(anchor).block.expect("anchor in block");
+            let p = ctx
+                .block(block)
+                .ops
+                .iter()
+                .position(|&o| o == anchor)
+                .unwrap();
+            ctx.append_to_block(op, block);
+            let ops = &mut ctx.blocks[block.0 as usize].ops;
+            let appended = ops.len() - 1;
+            ops.insert(p + 1, op);
+            ops.remove(appended + 1);
+        }
+        InsertPos::BlockStart(block) => {
+            ctx.append_to_block(op, block);
+            let ops = &mut ctx.blocks[block.0 as usize].ops;
+            let last = ops.len() - 1;
+            let o = ops.remove(last);
+            ops.insert(0, o);
+        }
+        InsertPos::BlockEnd(block) => {
+            ctx.append_to_block(op, block);
+        }
+    }
+    op
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
