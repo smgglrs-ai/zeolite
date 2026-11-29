@@ -588,6 +588,7 @@ exec*, decode, copy*, 17 compile fixtures + mnist_full (--exec/
 (795525b2f699354495325f8232216045608c064dcd60e1f0627be7401ec46c96);
 367 tests green; fmt clean.
 
+<<<<<<< HEAD
 ## Stage 16-multilayer — THE MULTI-LAYER TRANSFORMER (from "a layer" to "a model")
 
 **LANDED (2026-11-29).** `zeolite model --layers L --steps N` (the full
@@ -618,6 +619,62 @@ copy*, all compile fixtures + mnist_full (--exec/--npu-head/--image
 + lm_head, the 88-chunk boundary crack (gates both the real 8960 FFN
 and lm_head-width streaming), int4-on-the-wire, L=28 (mechanical),
 prefill-at-depth (§9.5).
+=======
+## Stage 16-bookends — THE MODEL BOOKENDS: embedding + lm_head + `token`
+
+**LANDED (2026-11-29).** The transformer's input and output paths
+completed around the full-width NPU layer (`src/bookend.rs`;
+`zeolite token --vocab V --hidden H [--steps N] [--scale]`): the DECODE
+STEP of the model — token id → embedding row → ONE full-width Qwen
+layer on the NPU → lm_head → argmax → the predicted token.
+
+- **The embedding (HOST, ZERO-COPY)**: the [vocab, hidden] f16 matrix
+  lives in one NPU-visible BO; the token id selects the row by POINTER —
+  the layer blob's `token` input argument is bound directly at
+  `embed + id*hidden*2`, so the blob's existing input DMA streams
+  exactly the selected row. No per-step copy, no gather task, no extra
+  barrier. (The NPU-side 1-hot GEMV is recorded, not built: it would
+  stream the whole matrix to multiply it by a basis vector — the
+  pointer binding IS the gather.)
+- **The lm_head (HOST — the sanctioned CPU-head hybrid, stage11-head
+  precedent)**: the layer's `layer_out` returns from the NPU as it
+  already does; the host applies the [hidden, vocab] GEMV in f32 and
+  argmaxes. The NPU-side streamed form is BLOCKED by honest chunk math:
+  vocab 151936 at ≤192-output chunks (two double-buffered KG slots in
+  the 1.36-MiB workspace) = 792+ chunks vs the 120-chunk standalone /
+  88-chunk in-layer proven boundaries — a multi-JOB streaming design,
+  the recorded follow-up.
+- **Numerics**: embedding rows in the expf-pin input band (the
+  layer-full random-token generator class); lm_head weights the dyadic
+  integer contract ([-8,8) x 2^-8, f16-EXACT — pinned), so the host
+  f32 accumulation is order-independent on integer inputs (pinned vs
+  the pairwise tree AND a third hand order).
+
+Gates (on /dev/accel/accel0, PASS in debug AND release with identical
+predictions — a determinism cross-check): `token` 8 steps, random token
+ids — every step ALL 6 layer outputs bit-exact vs the CPU reference,
+logits 1000/1000 bit-exact vs the reference path, the cross-order check
+(k-ascending vs pairwise tree) 0-25 final-ulp diffs with the prediction
+stable, kv_history 4096/4096 bit-exact with NO host append. The scale
+test (`--scale`): the lm_head at the REAL vocab 151936 — 33 ms/step
+multithreaded against a stored 466-MB f16 matrix (14.1 GB/s of weight
+streaming), argmax consistent with the on-the-fly pass. The full decode
+step: npu ~4-5 ms + host lm_head 2 ms (gate vocab) per step. No-regression:
+layer / layer-full / layer-prefill (both modes), all exec* (dpu, dpu-gen,
+dpu-zgroup, dpu-mm, shave, shave-act, rope, softmax, attn), decode, copy*,
+all 14 compile fixtures + mnist_full (--exec/--npu-head/--image 0-7),
+`zeolite blob` sha256 unchanged
+(795525b2f699354495325f8232216045608c064dcd60e1f0627be7401ec46c96);
+372 tests green (367 + 5); fmt clean.
+
+The MODEL SKELETON now assembled: embedding (host) → [full-width layer
+on the NPU] × 1 → lm_head (host) → argmax. What multi-layer needs:
+N layer blobs (or one blob per layer) sharing the KV window BOs with
+per-layer weight streams, and the hidden state passed layer-to-layer
+either through DDR round-trips (the host loop) or CMX-resident chains —
+plus the real 8960 FFN width (the 88-chunk boundary) and real trained
+weights. Everything except the layer count is proven at full width.
+>>>>>>> stage16-head2
 
 ## Stage 9 — SHAVE (act-kernel) compute (beyond the translation plan)
 
