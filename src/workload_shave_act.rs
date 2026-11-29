@@ -4570,4 +4570,31 @@ mod tests {
             assert!(acc.abs() <= 16.0 && acc.fract() == 0.0, "row {n} bound");
         }
     }
+
+    #[test]
+    fn dump_ffn_blob_tmp() {
+        let layers = vec![
+            crate::workload_shave_act::FfnLayer::MatMul(crate::workload_dpu_mm::DpuMatMulSpec {
+                m: 1,
+                k: 256,
+                n: 448,
+                stream: Some(16),
+            }),
+            crate::workload_shave_act::FfnLayer::Swish { n: 448, beta: 1.0 },
+            crate::workload_shave_act::FfnLayer::MatMul(crate::workload_dpu_mm::DpuMatMulSpec {
+                m: 1,
+                k: 448,
+                n: 256,
+                stream: Some(16),
+            }),
+        ];
+        let cfg = crate::workload_shave_act::FfnConfig {
+            input_name: "input",
+            output_name: "output",
+            random_post_act_weights: false,
+            sparse_feeds_act: true,
+        };
+        let blob = crate::workload_shave_act::build_ffn_blob(&layers, &cfg);
+        std::fs::write("/tmp/opencode/ffn_many.blob", &blob).unwrap();
+    }
 }
