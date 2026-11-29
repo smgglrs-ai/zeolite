@@ -124,13 +124,29 @@ pub fn roundtrip_emit(blob: &[u8]) -> Result<Vec<u8>, String> {
                 writer.section_mut(s).set_size(sh.sh_size);
             }
             ty => {
-                // BinaryDataSection<uint8> (export.cpp:36-58): PROGBITS,
-                // NOTE and the VPU_SHT_* metadata/data sections.
-                let s = writer.add_binary_data_section::<u8>(&sec.name, ty);
-                writer.section_mut(s).set_flags(sh.sh_flags);
-                writer.section_mut(s).set_addr_align(sh.sh_addralign);
-                writer.section_mut(s).set_size(sh.sh_size);
-                payloads.push((s, sec.data.clone()));
+                if sh.sh_offset == 0 && sh.sh_size > 0 {
+                    // A LOGICAL section (create_logical_section.cpp:56-63):
+                    // the reference registers it as an EmptySection (no
+                    // file space) then overrides the header type — the
+                    // CMX metadata / CMX workspace sections
+                    // (VPU_SHT_CMX_METADATA / VPU_SHT_CMX_WORKSPACE,
+                    // reader.hpp:76-79: "does not contain data in the
+                    // binary file").
+                    let s = writer.add_empty_section(&sec.name);
+                    writer.section_mut(s).set_type(ty);
+                    writer.section_mut(s).set_flags(sh.sh_flags);
+                    writer.section_mut(s).set_addr_align(sh.sh_addralign);
+                    writer.section_mut(s).set_size(sh.sh_size);
+                } else {
+                    // BinaryDataSection<uint8> (export.cpp:36-58):
+                    // PROGBITS, NOTE and the VPU_SHT_* metadata/data
+                    // sections.
+                    let s = writer.add_binary_data_section::<u8>(&sec.name, ty);
+                    writer.section_mut(s).set_flags(sh.sh_flags);
+                    writer.section_mut(s).set_addr_align(sh.sh_addralign);
+                    writer.section_mut(s).set_size(sh.sh_size);
+                    payloads.push((s, sec.data.clone()));
+                }
             }
         }
     }
@@ -174,6 +190,19 @@ fn elf64_r_type(info: u64) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn roundtrip_of_the_golden_conv_blob_is_identity() {
+        // THE VERTICAL-SLICE GATE: the hardware-validated golden blob
+        // (model.blob — the real compiler's own output for the golden conv
+        // network, incl. its shave sections and DMA symbol tables) must
+        // re-emit byte-identically through the 1:1 reader -> writer chain.
+        // This proves the emit substrate reproduces the real compiler's
+        // ELF container exactly — the contract the backend waves build on.
+        let blob = std::fs::read("model.blob").expect("model.blob fixture");
+        let out = roundtrip_emit(&blob).expect("roundtrip");
+        assert_eq!(blob, out, "golden blob round-trip must be byte-identical");
+    }
 
     #[test]
     fn roundtrip_of_our_own_blob_is_identity() {

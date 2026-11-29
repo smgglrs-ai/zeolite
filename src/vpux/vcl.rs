@@ -32,7 +32,13 @@ pub fn default_loader_path() -> String {
 pub struct GoldenCompiler {
     handle: *mut c_void,
     compiler: vcl_compiler_handle_t,
+    log: vcl_log_handle_t,
     api_version: vcl_version_info_t,
+    /// The compiler properties' version — the model-serializer version the
+    /// xml_deserializer's stream header must carry (model_preprocessor.cpp:
+    /// 533 `currentAPIVersion = compilerProp.version`, :557 the stream
+    /// check). NOT the same as the vcl API version (7.10).
+    serializer_version: vcl_version_info_t,
 }
 
 unsafe impl Send for GoldenCompiler {}
@@ -99,11 +105,52 @@ impl GoldenCompiler {
         if rc != VCL_RESULT_SUCCESS {
             return Err(format!("vclCompilerCreate = {rc:#x}"));
         }
+
+        // model_preprocessor.cpp:533 — the model-serializer version comes
+        // from the compiler PROPERTIES (vclCompilerGetProperties), not the
+        // vcl API version.
+        let get_props: PfnVclCompilerGetProperties = unsafe {
+            sym(handle, "vclCompilerGetProperties")
+                .map_err(|e| format!("{e} (vclCompilerGetProperties)"))?
+        };
+        let mut props = vcl_compiler_properties_t {
+            id: std::ptr::null(),
+            version: vcl_version_info_t::default(),
+            supported_opsets: 0,
+        };
+        let rc = unsafe { get_props(compiler, &mut props) };
+        if rc != VCL_RESULT_SUCCESS {
+            return Err(format!("vclCompilerGetProperties = {rc:#x}"));
+        }
         Ok(GoldenCompiler {
             handle,
             compiler,
+            log: logh,
             api_version: api,
+            serializer_version: props.version,
         })
+    }
+
+    /// vclLogHandleGetString — the compiler log (diagnostics on failure).
+    pub fn log_string(&self) -> String {
+        let logstr: PfnVclLogHandleGetString =
+            match unsafe { sym_or_err(self.handle, "vclLogHandleGetString") } {
+                Ok(f) => f,
+                Err(_) => return String::new(),
+            };
+        if self.log.is_null() {
+            return String::new();
+        }
+        let mut n: usize = 0;
+        if unsafe { logstr(self.log, &mut n, std::ptr::null_mut()) } != VCL_RESULT_SUCCESS || n == 0
+        {
+            return String::new();
+        }
+        let mut buf = vec![0u8; n + 1];
+        if unsafe { logstr(self.log, &mut n, buf.as_mut_ptr() as *mut _) } != VCL_RESULT_SUCCESS {
+            return String::new();
+        }
+        String::from_utf8_lossy(&buf[..n]).into_owned()
     }
 
     pub fn api_version(&self) -> vcl_version_info_t {
@@ -114,7 +161,11 @@ impl GoldenCompiler {
     /// marshalled OV IR. `options` is the compiler options string ("" for
     /// the default-hw-mode pipeline — the harness baseline).
     pub fn compile(&self, xml: &[u8], bin: &[u8], options: &str) -> Result<GoldenOutput, String> {
-        let ir = marshal_ov_ir((self.api_version.major, self.api_version.minor), xml, bin);
+        let ir = marshal_ov_ir(
+            (self.serializer_version.major, self.serializer_version.minor),
+            xml,
+            bin,
+        );
         let c_options = CString::new(options).map_err(|e| e.to_string())?;
 
         let exe_create: PfnVclExecutableCreate =
@@ -128,14 +179,17 @@ impl GoldenCompiler {
             model_ir_data: ir.as_ptr(),
             model_ir_size: ir.len() as u64,
             options: c_options.as_ptr(),
-            options_size: c_options.to_bytes_with_nul().len() as u64,
+            options_size: c_options.to_bytes().len() as u64,
         };
         let mut executable: vcl_executable_handle_t = std::ptr::null_mut();
         let t0 = Instant::now();
         let rc = unsafe { exe_create(self.compiler, edesc, &mut executable) };
         let compile_seconds = t0.elapsed().as_secs_f64();
         if rc != VCL_RESULT_SUCCESS {
-            return Err(format!("vclExecutableCreate = {rc:#x}"));
+            return Err(format!(
+                "vclExecutableCreate = {rc:#x}\n=== compiler log ===\n{}=== end log ===",
+                self.log_string()
+            ));
         }
 
         let mut blob_size: u64 = 0;
