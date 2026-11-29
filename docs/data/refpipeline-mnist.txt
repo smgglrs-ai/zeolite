@@ -1,0 +1,565 @@
+  1. InitResources
+  2. SetupPassTools
+  3. SetupPipelineOptions
+  4. SetTargetIndependentPassOptions
+  5. SetupCustomConstraints
+  6. SetupNpuConstraint
+  7. SetupTilingConstraint
+  8. LoadExternalKernelResources
+  9. CMXStackFramesReserveMem
+ 10. CMXMetadataReserveMem
+ 11. ReserveProfilingMem
+ 12. SWKernelInstructionPrefetchReserveMemForDummyKernels
+ 13. StartLocationVerifierPass
+ 14. InputQuantizationRestoration
+ 15. PropagateAndCleanUpFQ
+ 16. ConvertVariadicSplitToStridedSlice
+ 17. Canonicalizer
+ 18. DumpStatisticsOfIeOps
+ 19. OptDynamicEltwiseWithShapeOf
+ 20. PopulateDynamicDimensionsHW
+ 21. PopulateDynamicDimensionsGeneric
+ 22. StopLocationVerifierPass
+ 23. ResolveShapedTypeResultDimsPass
+ 24. FixDynamicOpsLocations
+ 25. StartLocationVerifierPass
+ 26. LegalizeReifyResultShapesResiduals
+ 27. PadDynamicInputs
+ 28. UseGroupQuantCorrection
+ 29. ReshapeMatMulInputs
+ 30. ConvertScalarToTensor
+ 31. QDQOptimizationAggressive
+ 32. ConsolidateNF4WeightsPattern
+ 33. InitialLowPrecisionTransformationsPipelineRewriterExecutor
+ 34. FuseInputScaleShift
+ 35. ConvertMinMaxToClamp
+ 36. FoldActivationBeforeFQ
+ 37. AdjustFakeQdqParams
+ 38. FuseQuantizationMultiply
+ 39. HandleU16FakeQuantize
+ 40. ConvertGQAToAttentionDMA
+ 41. OptimizeQuantizationForAttention
+ 42. ResolveStridedSlice
+ 43. FuseAttention
+ 44. FuseSDPA
+ 45. Canonicalizer
+ 46. AdjustQKVTransposeForUnrollSDPA
+ 47. Canonicalizer
+ 48. DecomposeAttention
+ 49. ReshapeMatMulInputs
+ 50. FuseDynamicQuantize
+ 51. FuseRMSNorm
+ 52. CSE
+ 53. ResolveStridedSlice
+ 54. OptimizeParallelLayers
+ 55. DecomposeISTFT
+ 56. DecomposeLSTMSequence
+ 57. DecomposeGRUSequence
+ 58. DecomposeLSTMCell
+ 59. DecomposeGRUCell
+ 60. DecomposeL2Ops
+ 61. DecomposeSoftPlus
+ 62. FuseRoPE
+ 63. ReshapeMatMulInputs
+ 64. SwishFusion
+ 65. FuseColorConversion
+ 66. EltwiseFakeQuantizeFusion
+ 67. ChunkGatedDeltaRuleLoop
+ 68. UnrollTensorIterator
+ 69. NormalizeL2Fusion
+ 70. MVNFusion
+ 71. FuseOneHotSelect
+ 72. FuseOpsToMatMul
+ 73. DecomposeSTFT
+ 74. ConvertFFTToConv
+ 75. MoveMultiplyDividePostOp
+ 76. FuseNormalizeL2ToRMS
+ 77. FuseReduceSquare
+ 78. UnrollSDPAPattern
+ 79. ShrinkMatmulGroups
+ 80. BatchOpProcessingPipelineRewriterExecutor
+ 81. Canonicalizer
+ 82. ConvertMVN6ToMVN1
+ 83. ConvertSubGRUSequenceToConv
+ 84. LegalizeConvBackpropData
+ 85. Canonicalizer
+ 86. DilatedConvConvert
+ 87. ConvertSelectToEltwise
+ 88. ConvertPrecisionToFP
+ 89. ConvertPrecisionToI32
+ 90. UseUserPrecision
+ 91. AdjustSoftwareOpsPrecision
+ 92. AdjustNCEOpsWithI32Inputs
+ 93. LegalizeEpsilonUsage
+ 94. Canonicalizer
+ 95. ConvertAssignReadValueToReturnsAndInputs
+ 96. CSE
+ 97. MergeParallelFullyConnected
+ 98. ConvertDQRawDataTypeToQuantized
+ 99. UnrollGroupQuantize
+100. UnrollFullyConnected
+101. ConvertDynamicDequantizeToDequantize
+102. MoveMultiplyDividePostOp
+103. SwapOperationsWithGatherAndSlice
+104. MergeFullyConnected
+105. ConvertMatMulToConv
+106. ConvertFCToConv
+107. DecomposeConcatMatMul
+108. ConvertExtractImagePatches
+109. SwapEltwiseAndReduce
+110. ConvertReduceSumToConv
+111. UnrollReduceMinAllAxes
+112. ConvertReduceToPooling
+113. ConvertPowerToMult
+114. ConvertGather
+115. Canonicalizer
+116. ConvertNceOpsTo4D
+117. ReshapeMaxPool
+118. AdjustMaxPoolInputShape
+119. AdaptShapesForScaleShiftPass
+120. ResolveStridedSlice
+121. UnrollConv3dToConv2d
+122. SplitInterpolateAxes
+123. HandleExcludePadForAvgPool
+124. HandleLargeKernels
+125. ConvertDynamicDequantizeToFakeQuantize
+126. ConvertDivideToMultiply
+127. ReassociateMultiply
+128. ConvertShapeTo4D
+129. Canonicalizer
+130. ConvertGatherElementsToGather
+131. ConvertToSpatialOp
+132. ConvertSubtractToAdd
+133. SwapTransposeConcat
+134. ConvertSplitConcatToAffineReshape
+135. ConvertBranchesConcatToConv
+136. SwapOperations
+137. Canonicalizer
+138. SwapPadLayer
+139. FuseScale
+140. SwapOperations
+141. BroadcastInputForAdd
+142. ConvertGRNToNormalizeL2
+143. ConvertToScaleShift
+144. Canonicalizer
+145. ResolveScatterUpdateByTranspose
+146. ConvertGroupConvToConv
+147. SwapOperations
+148. ConvertDepth2SpaceToTransposedConv
+149. SwapD2SAndScaleShift
+150. ConvertReverseToDWConv
+151. LegalizeDilatedConvolution
+152. ConvertPaddingsToFloorMode
+153. ConvertNearestToStridedConcat
+154. ConvertBilinearToStridedConcatAndConv
+155. ConvertBroadcastToTile
+156. ConvertScatter
+157. ConvertTransposedConv2DToConv2D
+158. ConvertGroupTransposedConvToGroupConv
+159. LegalizeDilatedConvolution
+160. ConvertGroupTransposedConvToTransposedConv
+161. ConvertGroupConvToConv
+162. ConvertUpsamplingToStridedConcat
+163. ConvertNegativePadToSlice
+164. ConvertNonConstantPadToSliceAndConcat
+165. AdjustForVPUPipelineRewriterExecutor
+166. ConvertPadToConcat
+167. ConvertDepth2SpaceLayer
+168. ConvertSpace2DepthLayer
+169. Canonicalizer
+170. OptimizeOpSlice
+171. Canonicalizer
+172. CSE
+173. HandleExcludePadForAvgPool
+174. ResolveStridedSlice
+175. Canonicalizer
+176. HandleLargeKernels
+177. HandleLargeStrides
+178. HandleLargePads
+179. ConvertGroupConvToConv
+180. ConvertStridedSlice2Conv
+181. SwapTransposeWithFQ
+182. SplitConvWithMultipleFQ
+183. Canonicalizer
+184. AdjustScaleShiftForDWConv
+185. ConvertBroadcastToTile
+186. ConvertScaleShiftToDW
+187. Canonicalizer
+188. OptimizeUnalignedQDQSeq
+189. SwapFakeQuantWithReshapeAndStridedSlice
+190. SwapConvertWithReshapeKindOps
+191. AlignScales
+192. AdjustNonZeroFakeQuant
+193. ProcessAsymmetricZeroPointsForMatmul
+194. SplitFakeQuant
+195. Canonicalizer
+196. ConvertDQRawDataTypeToQuantized
+197. ConvertConstantDynamicDequantizeToDequantize
+198. Canonicalizer
+199. ConvertToQuantizedOps
+200. Canonicalizer
+201. PropagateAndFuseQuantizeDequantize
+202. FuseConvertWithQDQ
+203. SwapTransposeWithFQ
+204. PropagateDequantThroughConcat
+205. ConvertWeightsToUnsigned
+206. FuseQuantizedOps
+207. FuseActivationOps
+208. ConvertWeightsToI8
+209. ConvertToPalletizationLUT
+210. ConvertToMixedPrecision
+211. RemoveQuantDequantSeq
+212. ConvertWeightsToUnsigned
+213. ConvertWeightsToI4
+214. FuseQuantizedOps
+215. FuseOutstandingDequant
+216. ConvertToMixedPrecision
+217. FuseOutstandingQuant
+218. Canonicalizer
+219. DequantizeConst
+220. OptimizePrecisionAcrossFunctionCalls
+221. ConvertQuantizeOpsToNceOps
+222. MergeFakeQuant
+223. Canonicalizer
+224. ConvertShapeTo4D
+225. SwapViewOpAndClamp
+226. SwapConvertWithSWOp
+227. RunF16ToF32ConvertOnDPU
+228. OptimizeActivationsPipelineRewriterExecutor
+229. Canonicalizer
+230. OptimizeTileOp
+231. MapBilinearInterpolateOnDPU
+232. ConvertBatchedLayerTo1N
+233. ConvertBroadcastToTile
+234. UnrollBatch
+235. UpstreamSlice
+236. ConvertBranchesConcatToConv
+237. Canonicalizer
+238. SwapMVNWithTranspose
+239. InsertReorderBetweenLayerAndConcat
+240. PropagateAffineReshape
+241. PropagateTranspose
+242. UniquifyBranches
+243. Canonicalizer
+244. SwapTransposeConcat
+245. TransposeToPermuteCast
+246. AdjustLayouts
+247. Canonicalizer
+248. FuseReshapeMvn
+249. OptimizeReorders
+250. OptimizeReordersAcrossFunctionCalls
+251. CSE
+252. UniquifyBranches
+253. PropagateReorderToNCE
+254. FuseReordersPass
+255. Canonicalizer
+256. FusePermuteQuantize
+257. ConvertReorderToPermuteQuantize
+258. ConvertToMemPermute
+259. Canonicalizer
+260. PropagateMemPermuteThroughSoftMax
+261. OptimizeReduceOpsWithMemPermute
+262. MovePermutePostEltwise
+263. Canonicalizer
+264. LegalizeNDMemPermute
+265. PropagateMemPermuteBeforeOp
+266. Canonicalizer
+267. PropagateMemPermuteThroughEltwise
+268. CSE
+269. UniquifySimilarOps
+270. AdjustMemPermuteAroundOp
+271. OptimizeAvgPoolWithUnalignedChannels
+272. AdjustConvolutionShape
+273. AdjustGroupConvShape
+274. ExpandActivationChannels
+275. Canonicalizer
+276. OptimizeSliceExpand
+277. AdjustConvolutionWeights
+278. AdjustConvolutionInputShape
+279. AdjustInputShape
+280. Canonicalizer
+281. OptimizeSliceExpand
+282. CSE
+283. UniquifySimilarOps
+284. HandleEltwiseWithSmallHeight
+285. PropagateAffineReshape
+286. UniquifyBranches
+287. PropagateExpand
+288. FusePermuteQuantizeExpand
+289. SwapOperations
+290. Canonicalizer
+291. MemPermuteProcessingPipelineRewriterExecutor
+292. ConvertMemPermuteToOpPass
+293. Canonicalizer
+294. CSE
+295. UniquifySimilarOps
+296. RemoveViewLikeOpsChainPass
+297. CSE
+298. UniquifySimilarOps
+299. FuseConvWithSlice
+300. OptimizeOpSlice
+301. ConvertParallelSlicesToGather
+302. OptimizeSliceWithStride
+303. AdjustConvolutionShape
+304. AlignDimensionsForDPU
+305. AdjustInputShape
+306. Canonicalizer
+307. PropagateAffineReshape
+308. OptimizeSliceExpand
+309. Canonicalizer
+310. AdaptODUPermutePass
+311. FuseInefficientTileForAdd
+312. ConvertExpandToConvPass
+313. OptimizeIdentityPool
+314. PropagateShapeCast
+315. PropagatePermuteCast
+316. MoveDynamicDequantizeToUser
+317. ApplyExternalKernelConfigs
+318. DumpStatisticsOfIeOps
+319. StopLocationVerifierPass
+320. ConvertDynamicQuantToVPUNCE
+321. ConvertIEToVPUNCE
+322. ConvertLayers2VPU
+323. Canonicalizer
+324. MaterializeScratchBuffers
+325. HandleExternalKernelTilingRequirements
+326. ConcatRepeatingBlocksOutlining
+327. Canonicalizer
+328. ConvertOpToDMAForPerformantExecution
+329. MoveConvertAroundViewLikeOps
+330. AdjustForOptimizedLayers
+331. DetectionOutputDecomposition
+332. SplitRealDFTOps
+333. AdjustLSTMCellInputs
+334. Canonicalizer
+335. SplitSEOps
+336. LowerOpsToSENCE
+337. FuseConvertPass
+338. EnsureNCEOpsSizeRequirements
+339. OptimizeConcat
+340. SparsifyWeights
+341. RecomputeSparsityPtrs
+342. WrapOpsInSparsifyDesparsifyPairs
+343. OptimizeSparsifyDesparsifyPairs
+344. FuseSparsityOps
+345. OptimizeSparsityOps
+346. AddSparsityMapToSparseActivations
+347. Canonicalizer
+348. LowerSparsityOps
+349. AddExplicitPaddingBeforeNCEPermute
+350. DetectInPlaceEltwise
+351. CostModelAnalysisConstruct
+352. DecomposeMVN
+353. MultiClusterStrategyAssignment
+354. ConvertNCEInterpolateToDW
+355. ManualStrategyUtils
+356. SplitGRUSequence
+357. ApplyTilingMVN1Sum
+358. TileLSTMSequence
+359. EnsureNCEOpsSizeRequirements
+360. OptimizeConcat
+361. FlashSDPATiling
+362. TilingStrategyAssignment
+363. PrintNNCacheStatistics
+364. ConvolutionSplitOverInputChannel
+365. EfficientIROrder
+366. WrapVerticalFusionRegion
+367. ManualStrategyUtils
+368. MoveViewOpsToVF
+369. MergeVfSubgraphs
+370. PrintNNCacheStatistics
+371. EfficientIROrder
+372. UnrollUnusedVerticalFusionRegion
+373. ManualStrategyUtils
+374. VerticalFusionOutlining
+375. Canonicalizer
+376. VfTiling
+377. Canonicalizer
+378. OutputPipelineTiling
+379. PrintNNCacheStatistics
+380. ManualStrategyUtils
+381. ApplyTiling
+382. Canonicalizer
+383. CorrectStorageElementTableSeSizeForSEPDWConv
+384. BoundedTensorsToDynamicDimsMask
+385. MakeOpsWithDistributedTensor
+386. ComputeInterpolateCoordinates
+387. MakeDistributedCopies
+388. AdjustDistributedTensorAroundOps
+389. DynamicDimsMaskToBoundedTensors
+390. AdjustMemorySpace
+391. OptimizeSharedInputCopyForConcat
+392. OptimizeConcat
+393. Canonicalizer
+394. CMXConcat
+395. Canonicalizer
+396. MoveReflectPadToCMX
+397. MoveTensorOpsToCMX
+398. SplitNCEOpsOntoWorkloads
+399. CorrectNCEWorkloads
+400. ComputeNCEInputWorkloads
+401. ShiftOutputWorkloadsForHalo
+402. Canonicalizer
+403. AdjustDynamicOpsBeforeBufferization
+404. LegalizeDynamicShapeConcatForSWLayers
+405. ExternalKernelMemSpaceAdjustment
+406. AdjustMemorySpaceForSHVOps
+407. OutlineEntireMainContent
+408. OneShotBufferizeVPU2VPUIP
+409. UngroupBoundedBuffersAsFuncArgs
+410. ConvertDynamicMemrefsToBoundedBuffers
+411. AddBuffersForNetResults
+412. Canonicalizer
+413. UngroupBoundedBuffers
+414. Canonicalizer
+415. CostModelAnalysisConstruct
+416. TileActShaveKernelTask
+417. MovePureViewOpBeforeCopy
+418. WrapWithPermuteAsNNDMA
+419. OptimizeExpandSubview
+420. ConvertExpand
+421. Canonicalizer
+422. ConvertEltwiseToInPlace
+423. SetMemorySpace
+424. ComputeSEBasePtrs
+425. ConvertSETablesToConstants
+426. PropagateSparsityCompression
+427. UngroupBufferSectionRewriterExecutor
+428. OptimizeDMACopies
+429. OptimizeCopies
+430. OptimizeConcatViewCopies
+431. FuseDDRCopiesIntoConcats
+432. OptimizeParallelCopies
+433. OptimizeSubviewCopies
+434. FuseLastCopy
+435. OptimizeTileOpAsNNDMA
+436. ConvertDynamicReshapeToInPlace
+437. InsertCopyForEltwiseInPlaceInput
+438. OptimizeConvertDMAOp
+439. ConvertToDMA
+440. AddCopyBetweenSWKernelsAndNetworkIO
+441. ConvertVPUIPCopyToSWCopy
+442. CopyOpTiling
+443. Canonicalizer
+444. ConvWeightsCompression
+445. ComputeSESizes
+446. FuseConstants
+447. Swizzling
+448. LegalizeRepeatingFuncCalls
+449. Canonicalizer
+450. ConvertTransferOpsToDMAs
+451. LegalizeStridedDmas
+452. MoveDeclarationsToTop
+453. WrapIntoAsyncRegions
+454. MoveViewOpsIntoAsyncRegions
+455. MoveWaitResultToAsyncBlockArgs
+456. CalculateAsyncRegionCycleCost
+457. FeasibleAllocation
+458. PrintNNCacheStatistics
+459. QueryArgsAllocationAnalysis
+460. StaticAllocation
+461. OptimizeAsyncDeps
+462. PatchWeightsTable
+463. AddSwKernelCacheHandlingOps
+464. BreakDataFlow
+465. ConvertAllocationsToDeclarations
+466. LinearizeCallOps
+467. ConvertAsyncOpsToTasks
+468. Canonicalizer
+469. ConvertFuncArgsToDeclarations
+470. ConvertViewOpsToDeclarations
+471. Canonicalizer
+472. MoveDeclarationsToTop
+473. AssignShvLogicalTaskIndex
+474. UnrollSwKernel
+475. UnrollDistributedOps
+476. BatchMatMulToMatMul
+477. DetectDMASplitCandidate
+478. NNDMATiling
+479. SegmentHalos
+480. ComputeHaloRegionForDPUTaskOp
+481. FlattenSparseWeightsTypes
+482. ComputeSESizes
+483. AdjustInputDataForExplicitSETable
+484. UnrollDMAAnalysis
+485. UnrollDepthToSpaceDMA
+486. UnrollSpaceToDepthDMA
+487. UnrollPermuteDMA
+488. UnrollUpsamplingDMA
+489. UnrollExpandDMA
+490. UnrollPerAxisTileDMA
+491. UnrollGatherDMA
+492. InvalidateUnrollDMAAnalysis
+493. ApplySwizzling
+494. ResolveDMAWithSwizzling
+495. SplitDMAToBalanceLoad
+496. DispatchedInliner
+497. LegalizeNNDMADimSizes
+498. SplitLargeInvariants
+499. SplitControlGraph
+500. BarrierOptimization
+501. SimplifySchedule
+502. AddSwKernelInstructionPrefetch
+503. InsertBarrierToMarkTheEndOfDescriptorGroup
+504. AddPlaceholderFetchDMAsPWLM
+505. AddFinalBarrier
+506. AddStartBarrier
+507. WlmSplitGraphToPages
+508. WlmLegalizeSplitGraphToPages
+509. DMAOutOfOrderOptimization
+510. AssignPhysicalBarriers
+511. OptimizeBarriersSlotsUsage
+512. UpdateSwKernelParams
+513. Canonicalizer
+514. FindWlmEnqueueBarrierWithPages
+515. InferenceExecutionAnalysis
+516. CostModelAnalysisDestroy
+517. DumpStatisticsOfTaskOpsPass
+518. CheckWlmPageSplitConstraints
+519. AddPlatformInfo
+520. SetupTaskDescriptorConstraints
+521. ConvertVPUIP2VPUMI40XX
+522. SetupProfilingVPUMI40XX
+523. Canonicalizer
+524. ReorderMPIOps
+525. GroupExecutionOps
+526. ConvertFetchDmasToFetchTaskOps
+527. ResolveWLMTaskLocation
+528. UnGroupExecutionOps
+529. PropagateFinalBarrier
+530. Canonicalizer
+531. NextSameIdAssignment
+532. UnrollFetchTaskOps
+533. AddEnqueueOps
+534. AddBootstrapBarriers
+535. AddBootstrapWorkItems
+536. SplitEnqueueOps
+537. UpdateFetchDMAForSkipDMAs
+538. LinkEnqueueTargets
+539. UnrollEnqueueOps
+540. ReorderMPIOps
+541. DumpStatisticsOfWlmOps
+542. HoistInputOutputs
+543. AddMappedInferenceVersionOp
+544. ConvertVPUMI40XX2VPUASM
+545. AddPerformanceMetricsSection
+546. AddABIVersion
+547. AddELFSymbolTable
+548. FinalizeSkipDmaChains
+549. SetEntryPoint
+550. AddNetworkMetadata
+551. AddProfilingSection
+552. AddCompilerHash
+553. ExpandDPUConfig
+554. UpdateELFSectionFlags
+555. ConvertVPUASM2NPUReg40XX
+556. ConvertVPUIPDPU2NPUReg40XX
+557. DeduceDynamicMappedInferenceVersion
+558. AddCompatibilityString
+559. HandleAlignmentRequirements
+560. SetOpOffsets
+561. SetCMXSymbolValue
+562. AddRelocationsForDynamicStridesDmas
+563. AddELFRelocations
+564. RemoveRedundantRegisterSections
+565. RemoveEmptyELFSections

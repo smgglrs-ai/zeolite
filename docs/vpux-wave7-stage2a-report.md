@@ -9,46 +9,81 @@ which is the designed success signal. The KG weight tables the stage-2
 builder generates are byte-checked against the golden form
 ({data_offset, 0xFFFFFF, 0x3F800000, 0}, per-OC stepping).
 
-## (a) The reference-side dump — the build (evidence infrastructure)
+## (a) The reference-side dump — **RUN, THE EVIDENCE IS IN**
 
-The recorded follow-up ("the reference-side IE_NPU_IR_PRINTING_FILTER
-dump") required a DEVELOPER build of the reference compiler: the
-release wheel's .so compiles the printing env vars out
-(`developer_config.cpp:37-50` is `VPUX_DEVELOPER_BUILD || !NDEBUG`-
-gated — confirmed empirically: no IR printed). Built, from the pinned
-revisions:
+The recorded follow-up required a DEVELOPER build of the reference
+compiler (the release wheel's .so compiles the printing env vars out,
+`developer_config.cpp:37-50` — confirmed empirically). Built from the
+pinned revisions (OV @ `88f8c6bf7c46` from openvino_config.json +
+npu_compiler @ `0ce4ad625`, preset developer-build-release), with two
+semantics-free build-config patches (a restricted-PATH reconfigure
+dropping a stale `find_program(VALGRIND)` cache hit; GCC 16.2
+`-Werror` false-positive suppressions) and one missing target built
+afterwards (`openvino_ir_frontend` — the model reader needs the IR FE
+plugin, which `ov_dev_targets` does not build).
 
-- **OpenVINO** at `88f8c6bf7c46` (npu_compiler's openvino_config.json
-  pin, = the wheel's compiler-ID commit): ov_dev_targets +
-  openvino_intel_npu_plugin + compile_tool, Release —
-  `~/.cache/zeolite/ov-src/build-x86_64/Release`.
-- **npu_compiler** at `0ce4ad625` (the revision every citation in this
-  repo names): preset `developer-build-release` (VPUX_DEVELOPER_BUILD),
-  ENABLE_TESTS=OFF, thirdparty/llvm-project built from source.
-  Artifacts land in the OV build's bin dir
-  (`libopenvino_intel_npu_compiler.so` +
-  `libopenvino_intel_npu_compiler_loader.so`); the loader dlopens the
-  compiler .so from its own directory
-  (vcl_compiler_loader.cpp:30-33).
-- **Two local build-config patches** (recorded, semantics-free): a
-  restricted-PATH reconfigure to drop a stale `find_program(VALGRIND)`
-  cache hit without callgrind headers (valgrind-devel has since been
-  installed), and `-Wno-error=maybe-uninitialized /
-  -Wno-error=unused-but-set-variable` for GCC 16.2 false positives the
-  repo's validated compilers (GCC 11.4+/Clang 17) do not emit.
-- Harness: `scripts/vpux-refdump.sh` (stage the loader+compiler pair,
-  drive `zeolite vpux-golden` with
-  `IE_NPU_IR_PRINTING_FILTER=ConvertIEToVPUNCE
-  IE_NPU_IR_PRINTING_ORDER=BEFORE`, memory protocol: one model,
-  ulimit -v 6000000, timeout 300, dumps under
-  `~/.cache/zeolite/refdump/`) + `scripts/vpux-refdump-diff.py` (parse
-  the dump into the wave-6 oracle's per-op-class inventory format and
-  diff against the substrate's stage-24 lines — the diff IS the work
-  list).
+**The dumps** (committed under docs/data/):
+- `mnist-12-pre-ConvertIEToVPUNCE.ir` (26 lines) +
+  `zdec2-pre-ConvertIEToVPUNCE.ir` (155 lines) — the ground-truth
+  pre-conversion IR the reference actually had.
+- `refpipeline-mnist.txt` — the FULL ordered 565-member pipeline
+  trace (IE → VPU DefaultHW → VPUIP → ... → ELF), extracted from a
+  `.*`-filter BEFORE_AFTER dump: the per-pass inventory deltas show
+  exactly which member fires what.
 
-**Status at session end: the compiler .so is in its final link** (the
-~500-static-library link of the developer build). The dump run is the
-first command of the follow-up session; the harness above is ready.
+**The dump's verdict on the stage-2a work list:**
+
+1. **The pinned member order is VALIDATED**: the dump's members
+   258-310 (ConvertToMemPermute → …the whole stage-2a region… →
+   AdaptODUPermute) match the split member list in
+   `build_ie_pipeline_40xx` line-for-line (softmax positioning :260,
+   the expansion :274, OptimizeSliceExpand :276/:281, the 2nd PAR
+   :285, MemPermuteProcessing :291-295, DimensionAlignment's 3rd PAR
+   :307).
+2. **The reference's ConvertIEToVPUNCE output on mnist = VPU.NCE ×5**
+   ("Before ConvertLayers2VPU: VPU.NCE 5, MPEEngine37XX 5, PPEInt 5")
+   — **the same 5-NCE-op count my stage-2a chain produces** (the
+   composition differs: theirs 3 conv + 2 pool — the FC as a conv and
+   the Adds as conv biases; mine 2 conv + 2 pool + 1 eltwise).
+3. **The mnist Adds are folded BEFORE the conversion, not converted**:
+   the trace shows `Canonicalizer` folds one Add (the zero-splat fold,
+   add.cpp's `fold`), `ConvertToScaleShift` (:143 of the real order)
+   converts the other two to ScaleShift, and a later Canonicalizer +
+   `ConvertScaleShiftToDW`/AdjustScaleShift chain folds them INTO THE
+   CONVS' BIAS OPERANDS (the dump's convs carry 3 operands + fused
+   `post_op = #IE.Relu<>`). The mission's named "fuse-add-to-conv-bias"
+   is REAL on 40XX but arrives via the ScaleShift route, not the
+   NPU60XX pass.
+4. **The MatMul → padded 1×1 Convolution** (`convert-matmul-to-conv` +
+   the expansion's OC pad 10→16 + the final [1,10] slice) — our
+   substrate keeps VPU.MatMul (SW).
+5. **The MemPermute tail collapses everything**: the reference enters
+   the region with MemPermute ×4 + Reorder ×13 pre-AdjustLayout (we:
+   2 + 9), `PropagateMemPermuteThroughSoftMax` FIRES on mnist (PermuteCast
+   ×3 + one MemPermute consumed — ours is a no-op on our different
+   pre-state), and exits with ZERO MemPermute/LayoutCast (the
+   positioning + OptimizeSliceExpand + MemPermuteProcessing collapse
+   them all; we exit with MemPermute ×2 + LayoutCast ×3).
+6. **The expansion fires with the same forms my translation builds**
+   (input Expand [0,15,0,0], the filter's `PadWithZero<[8,15,0,0]>` =
+   my OC+IC pads, the bias' [0,8,0,0]) — but the reference then
+   COLLAPSES most Expand/Slice pairs via OptimizeSliceExpand (exit:
+   1 Expand + 1 Slice on mnist; we carry 5 + 3).
+7. **zdec2's pre-conversion IR**: IE.Convolution ×17 (every MatMul
+   became a conv), Add ×4, MemPermute ×2, PermuteCast ×37, ShapeCast
+   ×11 — a very different composition from our (MatMul 17, MemPermute
+   19, AR 25); the full diff is the follow-up work list.
+
+The remaining stage-2a translation work list, now dump-derived (in
+pinned order): MovePermutePostEltwise (:262), PropagateMemPermuteBeforeOp
+(:265), PropagateMemPermuteThroughEltwise (:267), AdjustMemPermuteAroundOp
+(:270), AdjustConvolutionShape (:272), **OptimizeSliceExpand (:276/:281 —
+collapses the Expand/Slice pairs)**, AdjustConvolutionWeights (:277),
+AdjustConvolutionInputShape (:278), AdjustInputShape (:279),
+MemPermuteProcessing (:291-295), and — for the mnist composition to
+match the reference exactly — the ConvertToScaleShift route (:143 +
+the ScaleShift→conv-bias folding) and convert-matmul-to-conv's FC
+forms.
 
 ## (b) Per-pass translation status (pinned order, all cited)
 
@@ -124,18 +159,20 @@ swap-operations — MemPermuteProcessing correctly AFTER the expansion.
 
 ## Honest residual (recorded, not hidden)
 
-1. The reference dump has NOT yet been run (the developer-build .so is
-   in its final link at session end) — the work list above is
-   inference-from-source, as the wave-7 report's was; the dump diff
-   (`scripts/vpux-refdump.sh` + `vpux-refdump-diff.py`) is the first
-   follow-up and may REORDER the remaining priorities (e.g. show the
-   reference's pre-conversion IR differs in ways the current
-   translations don't yet model).
-2. The surviving Expand/Slice pairs (mnist 4+2, zdec2 8+4) — the
-   reference's optimize-slice-expand collapses Expand→op→Slice chains;
-   untested whether the golden blobs' task mix matches with them
-   present.
+1. The dump IS in (§a) — the remaining work list is now
+   dump-derived. The biggest deltas vs the reference's pre-conversion
+   IR: the Adds-as-conv-biases route (ConvertToScaleShift + the
+   ScaleShift folding), the MatMul→conv conversion for zdec2's 17
+   matmuls, the MemPermute tail's full collapse, and
+   OptimizeSliceExpand.
+2. The surviving Expand/Slice pairs (mnist 5+3, zdec2 8+4) — the
+   reference exits the region with 1+1 on mnist (OptimizeSliceExpand
+   collapses the pairs).
 3. The MemPermute tail is untranslated; zdec2's 19 MemPermutes flow to
-   ConvertLayers2VPU as VPU.MemPermute (the reference's positioning +
-   processing would change that inventory).
-4. mnist's 2 remaining VPU.Add (1 of 3 converted).
+   ConvertLayers2VPU as VPU.MemPermute (the reference exits with 2).
+4. mnist's 2 remaining VPU.Add (the reference has none — they are conv
+   biases).
+5. The reference developer build produces a byte-DIFFERENT blob than
+   the wheel (85936 vs 86000 B on mnist — the developer build carries
+   extra dev sections); the golden-sha equivalence check must use the
+   wheel .so (the vpux-golden.sh path), which is unchanged.

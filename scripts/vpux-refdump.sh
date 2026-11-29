@@ -38,7 +38,10 @@
 set -euo pipefail
 
 NPU=/home/fdupont/Code/github.com/openvinotoolkit/npu_compiler
-NPU_BIN=$NPU/build-x86_64/Release/bin
+# the npu_compiler build's CMAKE_*_OUTPUT_DIRECTORY points at the OV
+# build's bin dir (the developer-package inherit) — the loader + the
+# compiler .so both land there
+NPU_BIN=$HOME/.cache/zeolite/ov-src/bin/intel64/Release
 OV_LIB=$HOME/.cache/zeolite/ov-src/bin/intel64/Release/lib
 STAGE=~/.cache/zeolite/refdump/stage
 OUT=~/.cache/zeolite/refdump
