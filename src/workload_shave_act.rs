@@ -911,6 +911,14 @@ pub struct FfnConfig<'a> {
     /// dyadic rows everywhere (the honest diagnostic — the exec
     /// harness reports the mismatch count, expected 1-ulp class).
     pub random_post_act_weights: bool,
+    /// REAL WEIGHTS (the lm_head pane path, stage 22): when set, GEMM
+    /// layer j's weight at [n][k] is `real_mm_weights[j][n*K + k]` (f16
+    /// bits, row-major [N][K]) — the dequanted real matrix, used
+    /// IDENTICALLY by the blob builder and `ffn_reference` (the honest
+    /// model: real-fractional rows make the f32 accumulation
+    /// order-dependent — the stage-14 GEMV-order class, envelope-gated,
+    /// never bit-exact). The act-kernel integer classes do not apply.
+    pub real_mm_weights: Option<&'a [Vec<u16>]>,
     /// RUNG 1b (gate c): GEMM layers whose OUTPUT feeds an act kernel
     /// use the SPARSE integer class — <=4 nonzeros in {-1, +1} per row
     /// (hot positions keyed by (j, n)) — so the row sum stays an
@@ -933,6 +941,7 @@ impl<'a> Default for FfnConfig<'a> {
             output_name: "output",
             random_post_act_weights: false,
             sparse_feeds_act: false,
+            real_mm_weights: None,
         }
     }
 }
@@ -951,6 +960,23 @@ impl<'a> Default for FfnConfig<'a> {
 ///   `random_post_act_weights` (the honest diagnostic).
 /// - Every other layer uses the rung-1 dyadic class.
 pub fn ffn_weight(layers: &[FfnLayer], j: usize, n: usize, k: usize, cfg: &FfnConfig) -> f32 {
+    // REAL WEIGHTS (stage 22): the dequanted f16 matrix — returned as
+    // the exact f32 value of the f16 bits (lossless; the emission sites
+    // round-trip it back to the SAME bits, the reference multiplies the
+    // exact value). Dimension-checked once per call — cheap and catches
+    // pad/shape mistakes at build time.
+    if let Some(ws) = cfg.real_mm_weights {
+        let w = &ws[j];
+        assert_eq!(
+            w.len(),
+            layers[j].n() * layers[j].k(),
+            "real weight matrix {j}: {} elements != {}x{} (row-major [N][K] required)",
+            w.len(),
+            layers[j].n(),
+            layers[j].k()
+        );
+        return crate::workload_dpu::f16_bits_to_f32_pub(w[n * layers[j].k() + k]);
+    }
     let feeds_act = layers
         .get(j + 1)
         .map(|l| {
