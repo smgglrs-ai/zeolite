@@ -315,6 +315,157 @@ the emitted masks (correct by construction).
    blob runs 120 chunks (re-verified on this hardware), so it is the
    interaction with the layer's late-rooted FFN chains (their fills
    bunch up pending behind b_rms2/b_o while the attention runs).
+   **STAGE 18 (2026-11-29) — the boundary RE-DERIVED as a BARRIER-SPAN
+   law, not a chunk law** (full bisect table below): the FFN region's
+   barrier span — the virtual barriers from Wup's w to down, = FFN
+   chunks + 3, equivalently everything firing after b_rms2 — must be
+   ≤ 91. Correctly-wired pad barriers INSIDE the FFN region (posted by
+   Wup's last chunk, consumed by the swish invocation) fail the
+   PASSING 88-chunk config at span 92 with the identical signature;
+   pads BEFORE the region (span unchanged) pass at up to 183 total
+   barriers. A dozen mechanism hypotheses were eliminated by dedicated
+   probes (see §8.3.1). The law is contextual, not absolute: the
+   standalone FFN blob passes at span ~107 (round-1-heavy region) and
+   the REAL COMPILER's own 404-barrier blob (zbarr200.blob) RUNS on
+   this hardware (44.7-ms job, stage-18 run) with a different reuse
+   geometry: 64 reals, 64-stride chains up to 7 configs deep, a
+   64-entry bootstrap and WI enqueues distributed across barriers —
+   so the boundary is our 96-real/92-stride/2-deep/tick-enqueue
+   geometry interacting with the firmware's managed-schedule player,
+   and the real scheduler's own logic (the npu_compiler translation)
+   is the recorded path to the crack.
+
+### 8.3.1 The stage-18 boundary bisection (the span law + the eliminated hypotheses)
+
+All on /dev/accel/accel0, `layer-full --steps 1` (the failure is
+per-job, step 0), deterministic across runs. "FFN span" = the count of
+virtual barriers from Wup's `w` to `down` (the last bid) = Wup+Wdown
+chunks + 3 = everything firing after b_rms2.
+
+**The failure signature, decomposed** (ZEOLITE_LAYER_INTER=8960 and
+every failing config below): job status 256 after the ~60-s watchdog;
+`attn` output has EXACTLY chunks 0/1 valid (256/1536 nonzero, chunks
+2+ bit-zero — Wo computed on stale/zero KG tables); `res1` IS complete
+(e_res1 ran ⇒ b_res1 ⇒ b_o fired ⇒ **the Wo chain COMPLETED** — it is
+corrupted, not hung); `layer_out` zero ⇒ b_eout never fired ⇒ the FFN
+hung. The EWAIT probe (redirecting e_layer's wait to b_up/b_sw/b_down)
+returns status 14 with layer_out still zero at ALL THREE — **b_up
+never fires: the WUP chain is the one that hangs** (or never starts).
+
+**The pass/fail boundary table** (chunk sizes via ZEOLITE_LAYER_STREAM
+= c0..c5; pads via the ZEOLITE_LAYER_PAD hooks, correctly wired — see
+below):
+
+| config | FFN chunks | FFN span | n_barriers | dma00 | result |
+|---|---|---|---|---|---|
+| inter 7040 stock (Wup@176×40 + Wdown@32×48) | 88 | 91 | 171 | 271 | **PASS** |
+| Wo@96 (16 Wo chunks) | 88 | 91 | 175 | 277 | **PASS** |
+| Wq@64 + Wo@64 (24/24 chunks) | 88 | 91 | 179 | 283 | **PASS** |
+| inter 6400 Wup@160×40 (same slot geometry as the fails) | 88 | 91 | 171 | 269 | **PASS** |
+| stock + PAD=4 / 12 (pads BEFORE the FFN region) | 88 | 91 | 175/183 | 275/283 | **PASS** |
+| inter 6560 Wup@160×41 | 89 | 92 | 172 | 273 | FAIL |
+| inter 6720 / 6880 (Wup 42/43) | 90/91 | 93/94 | 173/174 | 274/275 | FAIL |
+| inter 7040 Wup@160×44 | 92 | 95 | 175 | 277 | FAIL |
+| inter 7040 Wup@128×55 | 103 | 106 | — | — | FAIL |
+| inter 7040 Wdown@16 (96 chunks) | 136 | 139 | 223 | 375 | FAIL |
+| inter 4096 Wup@128×32 + Wdown@16×96 | 128 | 131 | 211 | 349 | FAIL |
+| inter 8960 stock (Wup@160×56 + Wdown@48×64) | 120 | 123 | 204 | 333 | FAIL |
+| stock 88 + PAD2=1 (ONE correctly-wired pad INSIDE the FFN region) | **88** | **92** | 172 | 271 | **FAIL** |
+| stock 88 + PAD2=2 / 4 | 88 | 93/95 | 173/175 | 271 | FAIL |
+
+The PAD2 rows are the discriminator: FFN chunks, fills, variants and
+descriptors all IDENTICAL to the passing stock config; ONE extra
+correctly-wired mid-FFN barrier (posted by Wup's last chunk, consumed
+by the swish invocation — a tick-posted pad inside the region is an
+INVALID probe: its post lands on whatever config holds its real at
+job start, the round-1 barrier, and corrupts it) flips it to the
+identical failure. The boundary is the SPAN, not the chunks.
+
+**Eliminated hypotheses** (each with its dedicated probe):
+
+1. **Fill/descriptor/chunk counts**: Wo@96 and Wq@64+Wo@64 add chunks
+   and fills — pass; PAD2 adds zero fills — fails.
+2. **Total barrier/descriptor counts**: 183-barrier / 283-descriptor
+   configs pass; 172/273 fails; Wo@96 (175/277) passes where Wup@160
+   (175/277 — IDENTICAL counts) fails.
+3. **Virtual-id assignment/alignment**: PAD shifts (1..12) on failing
+   configs change nothing; the passing Wo@96 vs failing Wup@160 pair
+   shares the same id layout for the whole FFN region.
+4. **Real-id coverage of the FFN region** ("leave one pool real
+   free"): ZEOLITE_LAYER_POOLSKIP=79 remaps the round-2 pool onto 91
+   reals (footprint ≤ 91, real 79 never reprogrammed) — still fails.
+5. **Root-real reprogramming** (a next_same successor on b_rms2's or
+   b_w(Wup)'s real — the exact discriminator in the stock map):
+   ZEOLITE_LAYER_NOROOT=1 excludes the reals of rms2/all six w
+   barriers/sw from the pool and forces next_same_id=MAX on the late
+   roots — verified in the emission — still fails.
+6. **Just-in-time arming** (late barriers arming from in-FFN
+   namesakes): ZEOLITE_LAYER_STRIDE=48/60/64 (reuse stride shrink onto
+   the top-S reals) — still fails.
+7. **Early chunk-0/1 table-fill slot corruption**: ZEOLITE_LAYER_T01=1
+   gates chunks 0/1's table fills on the slot-serialization barrier —
+   still fails.
+8. **Bootstrap pre-programming**: ZEOLITE_LAYER_BOOTSTRAP=all (every
+   virtual id in initial_barriers) — instant status-12 failure (the
+   runtime will not pre-program round-2 configs).
+9. **The window refresh / in-blob appends**: ZEOLITE_INBLOB_KV=0
+   (host-append, no refresh, no append descriptors) fails EARLIER
+   (all outputs zero — even the attention never drained).
+10. **Fill-list order** (the recorded stage-15 crack hypothesis):
+    ZEOLITE_LAYER_FILLORDER=wdo/wod (FFN fills before Wo's, after the
+    refresh) — the PASSING 88-chunk config deadlocks with nothing
+    past the K/V projections: **the DMA list executes in order with
+    head-of-line blocking — the engine cannot skip past the FFN's
+    late-rooted blocked fills to reach the refresh**. The two-sided
+    fill/refresh split (finding 2) is load-bearing and the recorded
+    "let the FFN fills drain during the attention" is INFEASIBLE as
+    stated: the fills are inherently paced by the double-buffered
+    slots (fill f+2 is gated on variant f's b_c) — no fill can run
+    more than ~2 chunks ahead of compute at ANY slot count of 2, and
+    CMX cannot hold more slots at full width.
+11. **CMX layout / slot sizes / fill byte counts**: inter 6400
+    Wup@160 passes with the same 0x78000 slot pair and the same fill
+    data sizes as failing configs; FFN fill BYTES are chunking-
+    invariant (2·inter·hidden·2) and inter 6560 fails with FEWER
+    bytes than the passing inter 7040.
+
+**What survives — the span law, and its context**: the FFN-region
+barrier span ≤ 91 in the in-layer context (a ~76-80-barrier pre-FFN
+region, 16 round-1 FFN barriers, the rest round-2). The law is NOT a
+hardware count limit: the standalone rung-1b FFN blob passes at span
+~107 (its region is round-1-heavy — 92 of ~110 barriers are
+bootstrap-installed), and the REAL COMPILER's own 404-virtual-barrier
+blob (zbarr200.blob, the zgroup-stage compiler-as-oracle artifact)
+**was executed on this hardware this stage** (`zeolite exec`, 44.7-ms
+job, clean completion — its copy-check mismatch is the expected
+conv-vs-copy artifact): 404 barriers on **64 reals** (a permutation,
+not identity), **next_same stride 64** (one 52-stride segment), chains
+up to **7 configs per real**, a **64-entry bootstrap**, and **WI
+enqueues distributed across barrier configs** (work_item_idx/enqueue_
+count on many entries) rather than our single tick-time enqueue of all
+work items. The boundary is therefore a property of OUR reuse geometry
+(96 reals / 92-stride / ≤2 configs per real / one tick enqueue)
+interacting with the firmware's managed-schedule player. The best
+remaining hypothesis: the player's config-programming walk (the
+next_same_id traversal that installs round-2+ configs) has a bounded
+reach (~91-92 entries past its current position, or an aggregate
+armed-config budget the deep-chain/distributed-enqueue geometry stays
+under); the compiler's own scheduler avoids it by construction. The
+1:1 npu_compiler translation (the successor initiative) recovers that
+logic from source — its barrier-reuse/bootstrap/enqueue emission
+(add_bootstrap_barriers.cpp and the barrier-map scheduling files) is
+where the real crack lives.
+
+**Forensic tooling added** (all env-gated, emission-neutral by
+default; the stock emission and the `zeolite blob` sha256 baseline are
+unchanged): ZEOLITE_LAYER_SCHED_DEBUG (the full barrier table
+v/name/real/prod/cons/next_same + the fill schedule in list order +
+per-variant wait/post masks, and the attn-tail zero forensics on
+failure), ZEOLITE_LAYER_PAD/PAD2 (correctly-wired span probes),
+ZEOLITE_LAYER_T01, ZEOLITE_LAYER_FILLORDER, ZEOLITE_LAYER_STRIDE,
+ZEOLITE_LAYER_POOLSKIP, ZEOLITE_LAYER_NOROOT, ZEOLITE_LAYER_BOOTSTRAP,
+ZEOLITE_LAYER_EWAIT (FFN hang localization), and the 32-entry DPU
+profiling-buffer dump on failure.
 
 ### 8.4 The FFN boundary — the honest constraint
 
@@ -327,6 +478,10 @@ intermediate 7040** — Wup@176×40 + Wdown@32×48 = exactly 88 chunks,
 boundary; the full-width FFN itself is hardware-proven as the
 standalone rung-1b blob, 1536→8960→Swish→8960→1536 bit-exact). The
 attention block — the hard part to scale — is at 100% real dims.
+Stage 18 re-derived the boundary as the FFN barrier-span law (§8.3.1)
+— it is a property of our reuse geometry, not a hardware limit (the
+compiler's own 404-barrier geometry runs), so the crack is a
+scheduling-geometry change, recorded for the npu_compiler translation.
 
 ### 8.5 Gates (all on /dev/accel/accel0)
 

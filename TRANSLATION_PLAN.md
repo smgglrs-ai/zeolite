@@ -718,6 +718,56 @@ first step). Gates: the full no-regression battery (38 PASS incl. blob
 sha; corrupt/matmul/single_conv the expected-fail negatives), 382
 tests green, fmt clean.
 
+## Stage 18-ffncrack — THE 88-CHUNK BOUNDARY RE-DERIVED (the span law; input to the npu_compiler translation)
+
+**LANDED (2026-11-29, worktree stage18-ffncrack — a characterization
+stage, not a crack).** The mission was the 88-chunk in-layer FFN
+streaming boundary (docs/layer.md §8.3 item 6 / §8.4). The outcome:
+the boundary is **NOT a chunk count — it is the FFN region's BARRIER
+SPAN** (the virtual barriers from Wup's w to down, = FFN chunks + 3,
+equivalently everything firing after b_rms2): span ≤ 91 passes, span
+≥ 92 fails, with the identical deterministic signature (Wo completes
+— b_o fires — but computes chunks 2+ on exact-zero KG tables; the
+WUP chain then hangs, b_up never fires; watchdog status 256 ~60 s).
+The discriminator probe: ONE correctly-wired pad barrier inside the
+FFN region (posted by Wup's last chunk, consumed by the swish
+invocation) fails the PASSING 88-chunk config with zero chunk/fill/
+descriptor changes. Eleven mechanism hypotheses eliminated by
+dedicated env-gated probes (chunk counts, barrier/descriptor totals,
+id alignment, real-id coverage, root-real reprogramming, just-in-time
+arming, early table fills, bootstrap pre-programming, the refresh,
+fill-list order — which reconfirmed in-order head-of-line DMA list
+semantics and killed the recorded "fills drain during the attention"
+crack as CMX-infeasible: fills are slot-paced by construction — and
+CMX layout; the full table is docs/layer.md §8.3.1).
+
+**The decisive context**: the real compiler's own 404-barrier blob
+(zbarr200.blob) was EXECUTED on /dev/accel/accel0 this stage (44.7-ms
+clean job) — its reuse geometry (64 reals, a permutation; 64-stride
+next_same chains up to 7 configs per real; 64-entry bootstrap; WI
+enqueues distributed across barrier configs instead of our single
+tick-time enqueue of all work items) does NOT hit any ~91-span wall.
+The boundary is therefore a property of our 96-real/92-stride/2-deep/
+tick-enqueue geometry interacting with the firmware's managed-
+schedule player — and the real scheduler's logic is exactly what the
+1:1 npu_compiler translation recovers from source (its barrier-reuse/
+bootstrap/enqueue emission — add_bootstrap_barriers.cpp and the
+barrier-map scheduling files — is where the crack lives). Best
+remaining hypothesis: the player's config-programming walk has a
+bounded reach (~91-92 entries past its current position, or an
+aggregate armed-config budget) that the deep-chain/distributed-
+enqueue geometry stays under.
+
+Forensic tooling added to workload_layer.rs (all env-gated,
+emission-neutral by default): ZEOLITE_LAYER_SCHED_DEBUG (barrier
+table + fill schedule + per-variant masks + failure forensics),
+PAD/PAD2, T01, FILLORDER, STRIDE, POOLSKIP, NOROOT, BOOTSTRAP, EWAIT.
+Gates: the default emission is stock — layer-full --steps 8, layer
+--steps 8, layer-prefill, exec/exec-dpu/exec-dpu-mm/exec-shave-act,
+decode, copy/copy2 PASS on hardware; `zeolite blob` sha256 unchanged
+(795525b2f699354495325f8232216045608c064dcd60e1f0627be7401ec46c96);
+389 tests green; fmt clean.
+
 ## Stage 9 — SHAVE (act-kernel) compute (beyond the translation plan)
 
 
