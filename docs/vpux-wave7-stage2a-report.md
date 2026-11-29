@@ -77,19 +77,36 @@ swap-operations — MemPermuteProcessing correctly AFTER the expansion.
   tests/vpux_wave7_nce_check.rs): the full pinned chain (wave-5/6
   prefix + the stage-2a members + ConvertIEToVPUNCE +
   ConvertLayers2VPU) —
-  - mnist-12: `VPU.NCEConvolution=2, VPU.NCEEltwise=1`, zero
-    unconverted VPU.Convolution; every NCEConvolution carries the KG
-    weights table with the golden word form (sparsity 0x00FFFFFF,
-    scale 0x3F800000, bias 0, per-OC data-offset stepping);
+  - mnist-12: **NCEConvolution ×2 + NCEMaxPool ×2 + NCEEltwise ×1 =
+    exactly 5 NCE ops, matching the golden blob's 5 DPU tasks**
+    (task.dpu.invariant); zero unconverted VPU.Convolution; every
+    NCEConvolution carries the KG weights table with the golden word
+    form (sparsity 0x00FFFFFF, scale 0x3F800000, bias 0, per-OC
+    data-offset stepping);
   - zdec2: `VPU.NCEEltwise=4` (every Add).
-  The wave-7 `convert_ie_to_vpu_nce_is_a_corpus_no_op` gate stays
-  valid as the WITHOUT-stage-2a derivation.
+  The wave-7 `convert_ie_to_vpu_nce_is_a_corpus_no_op` gate re-derived:
+  pre-stage-2a, mnist converts exactly its one already-aligned pool
+  (see the name-bug correction below).
+- **THREE more root causes found + fixed on the way** (the pool
+  conversion):
+  1. **a wave-7 latent name bug**: MaxPoolToNCE rooted at `IE.MaxPool`
+     while the substrate's opset8 import is `IE.MaxPool8` — the pools
+     could NEVER match by name; the wave-7 "corpus no-op" was
+     over-determined;
+  2. the pool rounding check read the Enum→Opaque print form via
+     `as_str` (always None → "not supported" → the expansion never
+     fired on pools);
+  3. IE.MaxPool8's dead opset8 indices output (2 results vs the
+     reference's 1) broke replaceOp — first-result replacement with
+     the extras asserted unused.
 - No-regression: 754 lib tests + all 13 test binaries green, fmt,
   `zeolite blob` sha256 795525b2…c96 unchanged, all five goldens
   verified against manifest.json (one golden, zattn-m4.xml, was
   accidentally clobbered by a mis-aimed `zeolite blob` invocation and
   RESTORED byte-exact from the `zoracle_attn 2` generator — sha
   38746a5d… re-verified; the generator is the recorded corpus source).
+  The wave-6 oracle re-pinned with the derivation documented (mnist
+  stage 24/25: MaxPool8 2→1 + NCEMaxPool 1).
 - The wave-4 pinned-count gate re-derived three times (25→32→33→36)
   as the split exposed real pinned sites.
 
@@ -99,7 +116,7 @@ swap-operations — MemPermuteProcessing correctly AFTER the expansion.
 |---|---|---|
 | 1 | VPU DefaultHW pipeline | PINNED + PREFIX-PROVEN (wave 7) |
 | 2 | ConvertIEToVPUNCE | TRANSLATED (wave 7) — **NO LONGER A CORPUS NO-OP (stage 2a): mnist NCEConvolution ×2, zdec2 NCEEltwise ×4** |
-| 2a | the IE-tail residual | **PARTIALLY CLOSED (this session)**: softmax positioning + expand-activation-channels + the 2nd PAR + the Expand/Slice renames TRANSLATED, the pinned member list completed; REMAINING: the MemPermute tail (move-permute-post-eltwise, before-op, through-eltwise, adjust-around-op, mem-permute-processing/convert-to-op) + optimize-slice-expand (collapses the surviving Expand/Slice pairs — 4 Expand + 2 Slice remain on mnist) + adjust-input-shape/conv-shape members + the reference dump run itself (the .so link finishes; scripts/vpux-refdump.sh) + the MNIST remaining 2 VPU.Add (the reference's full tail may convert them) |
+| 2a | the IE-tail residual | **PARTIALLY CLOSED (this session)**: softmax positioning + expand-activation-channels + the 2nd PAR + the Expand/Slice renames TRANSLATED, the pinned member list completed, THREE more wave-7 latent bugs fixed (the MaxPool name bug, the rounding attr form, the MaxPool8 2-result replaceOp); **mnist-12 = exactly 5 NCE ops (the golden's DPU task count), zdec2 = NCEEltwise ×4**; REMAINING: the MemPermute tail (move-permute-post-eltwise, before-op, through-eltwise, adjust-around-op, mem-permute-processing/convert-to-op) + optimize-slice-expand (collapses the surviving Expand/Slice pairs — 5 Expand + 3 Slice remain on mnist) + adjust-input-shape/conv-shape members + the ScaleShift processing for mnist's 2 const-bias Adds (broadcast-input-for-add correctly declines them; the reference routes Add(1xCx1x1 const) → ScaleShift → DW conv) + the reference dump run itself (the .so link finishes; scripts/vpux-refdump.sh) |
 | 3 | OneShotBufferizeVPU2VPUIP + the bufferize pattern sets | GAP — the next binding stage for the blob bytes |
 | 4 | async scheduling + ConvertAsyncOpsToTasks | TRANSLATED (wave 6) |
 | 5 | the VPUIP DefaultHW tail | GAPS — order + options pinned |
