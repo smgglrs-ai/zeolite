@@ -50,12 +50,10 @@
 //! # Honest model deviations (applied to BOTH the blob and the reference —
 //! # the gate's standard: same weights, same op order)
 //!
-//! 1. **FFN width truncation**: the in-layer graph's hardware-proven
-//!    88-chunk streaming boundary caps the FFN at intermediate 7040 of the
-//!    real 8960 (docs/layer.md §8.3). Real gate/up weights are truncated to
-//!    their first `intermediate` rows, down to its first `intermediate`
-//!    columns: THE MODEL IS MODIFIED (78.6% of the FFN channels survive).
-//!    The full-width 8960 FFN is hardware-proven standalone (rung 1b).
+//! 1. **FFN width**: NONE — the full 8960 FFN runs in every path (the
+//!    stage-21 ring crack, docs/layer.md §8.4.2; the truncation code
+//!    below is identity at intermediate 8960 and only activates under
+//!    the ZEOLITE_LAYER_INTER=7040 historical bisect).
 //! 2. **The RoPE channel permutation**: the blob's rope kernel is
 //!    INTERLEAVED (pair (2i, 2i+1), docs/attn-window.md §1) while the real
 //!    model uses NeoX rotate-half (pair (d, d + hd/2)). We fold the NeoX

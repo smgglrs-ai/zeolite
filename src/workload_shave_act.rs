@@ -1903,30 +1903,42 @@ pub fn build_ffn_blob(layers: &[FfnLayer], cfg: &FfnConfig) -> Vec<u8> {
     // With <= BUDGET virtual barriers this is the identity one-shot map
     // (the resident emission, byte-unchanged).
     const N_PHYSICAL_BARRIERS: usize = 96;
-    assert!(
-        n_barriers <= 128,
-        "virtual barrier ids exceed the 128-bit masks"
-    );
+    // the ring crack (stage 21) lifted the 128-virtual cap: the masks
+    // address PHYSICAL ids (<= 95, the 96-id RAM budget) and round-2+
+    // virtuals recycle the 64-real ring — any virtual count is
+    // addressable
     // The dedicated early ids (0..3: tick, b1, b_final, b_eout) are
     // NEVER reused: e0's bootstrap-registered wait targets b_eout and
     // the job-completion check targets b_final — both must land on
     // their OWN config at registration time (hardware-probed: a shared
     // real deadlocks the job — the bootstrap wait consumes the wrong
     // config's consumer slot and the chain never completes). The reuse
-    // pool is reals 4..95 (92 ids): round-2 virtuals (96..127, the
-    // emitter's 128-virtual cap) map to real v-92, chained from their
-    // round-1 namesake (next_same[v] = v+92).
+    // pool is the 64-REAL RING 4..67 (the stage-21 ring crack, the
+    // same hybrid as the layer emitter): round-1 stays the identity
+    // bootstrap of the first 96 VIDs, round-2+ recycles the ring with
+    // stride 64 — every next_same successor past the first wrap sits
+    // 64 VIDs ahead, inside the firmware's ~91-entry config-
+    // programming reach (the layer emitter's §8.4.2 crack; the old
+    // 92-stride map placed round-2 configs exactly past it).
     let mut phys: Vec<usize> = vec![0; n_barriers];
     let mut next_same: Vec<u32> = vec![u32::MAX; n_barriers];
     let mut bootstrap_list: Vec<u32> = Vec::new();
+    const N_RING_REALS: usize = 64;
     for v in 0..n_barriers {
-        phys[v] = if v < 96 { v } else { v - 92 };
-        if (4..96).contains(&v) && v + 92 < n_barriers {
-            next_same[v] = (v + 92) as u32;
-        }
+        phys[v] = if v < 96 {
+            v
+        } else {
+            4 + ((v - 96) % N_RING_REALS)
+        };
         if v < 96 {
             bootstrap_list.push(v as u32);
         }
+    }
+    for v in 4..n_barriers {
+        next_same[v] = (v + 1..n_barriers)
+            .find(|&v2| phys[v2] == phys[v])
+            .map(|v2| v2 as u32)
+            .unwrap_or(u32::MAX);
     }
     // All mask computations below address PHYSICAL ids.
     let pm = |v: u64| -> u128 { 1u128 << phys[v as usize] };
