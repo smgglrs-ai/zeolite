@@ -1454,20 +1454,23 @@ fn main() {
             // layer-real envelope AND every step's prediction matches the
             // CPU reference chain's argmax; top-10 overlap and top-logit
             // deltas reported.
-            //   --steps N    the decode length (default 4 — the host head
-            //                is full-vocab per step, ~seconds)
+            //   --steps N    the decode length (default 4)
             //   --layers N   the layer count (default 1; 28 = the full
             //                DeepSeek-R1-Distill-Qwen-1.5B skeleton)
-            //   --npu-head   THE NPU 3-PANE LM_HEAD (stage 22): the
-            //                full-vocab GEMV on the NPU (3 streamed-GEMM
-            //                pane blobs, real weights) instead of the
-            //                host head — the reference chain keeps the
-            //                exact host head; the gate (argmax match per
-            //                step) is UNCHANGED. Default OFF (host head)
-            //                until gated.
+            //   --host-head  restore the HOST head (the pre-stage-22
+            //                default: the full-vocab GEMV on the CPU,
+            //                ~2.2 s/step release). The DEFAULT since
+            //                stage 22 is the NPU 3-PANE LM_HEAD (3
+            //                streamed-GEMM pane blobs, real weights,
+            //                ~19 ms/step — gated in docs/layer.md §8.7:
+            //                envelope max 1 ulp per pane + argmax MATCH
+            //                on every gated step, standalone + chained
+            //                at L=1 and L=28); the reference chain
+            //                always keeps the exact host head and the
+            //                gate (argmax match per step) is UNCHANGED.
             let mut steps: usize = 4;
             let mut layers: usize = 1;
-            let mut npu_head = false;
+            let mut npu_head = true;
             let mut it = args.iter().skip(2);
             while let Some(a) = it.next() {
                 match a.as_str() {
@@ -1476,6 +1479,7 @@ fn main() {
                         layers = it.next().and_then(|v| v.parse().ok()).expect("--layers N")
                     }
                     "--npu-head" => npu_head = true,
+                    "--host-head" => npu_head = false,
                     other => panic!("unknown token-real flag {other}"),
                 }
             }
