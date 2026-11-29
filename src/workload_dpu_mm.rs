@@ -424,6 +424,37 @@ pub fn mm_i4_scale() -> Option<f32> {
     v.parse::<f32>().ok().filter(|s| *s > 0.0)
 }
 
+/// The KG word-3 BIAS probe hook (stage22-qkv): ZEOLITE_MM_BIAS=<f32>
+/// writes a uniform per-output-channel bias into every KG table entry's
+/// word 3 (f32 bits; for the i4 class it is PRE-DIVIDED by the scale
+/// word, exactly the compiler's getBiasFunc isFloat path,
+/// nce_sparsity.cpp:76-105) and switches the CPU reference to the same
+/// post-accumulate add. Unset = bias 0 — byte-identical emission.
+pub fn mm_bias() -> Option<f32> {
+    std::env::var("ZEOLITE_MM_BIAS")
+        .ok()
+        .and_then(|v| v.parse::<f32>().ok())
+        .filter(|b| b.is_finite())
+}
+
+/// The KG word-2 PPE FP scale override (the ORDER probe's discriminator,
+/// f16 weight class only — the i4 class owns its scale word):
+/// ZEOLITE_MM_SCALE=<f32>, default 1.0. With word 3 = b and word 2 = s
+/// the two candidate PPE orders differ by b*(1-s):
+///   M1 (the derived order — getBiasFunc's pre-division implies it):
+///        out = (acc + b) * s
+///   M2:   out = acc * s + b
+/// The exec-dpu-mm gate prints BOTH candidates' match counts; M1
+/// matching (and M2 not, at b*(1-s) >> 1 f16 ulp) pins the order on
+/// hardware.
+pub fn mm_ppe_scale() -> f32 {
+    std::env::var("ZEOLITE_MM_SCALE")
+        .ok()
+        .and_then(|v| v.parse::<f32>().ok())
+        .filter(|s| *s > 0.0 && s.is_finite())
+        .unwrap_or(1.0)
+}
+
 /// The effective (dequantized) weight under the i4 class: the quantized
 /// code times the scale — what the DPU MAC computes against (the code
 /// sign-extended, the scale applied by the PPE FP pipeline after the
@@ -439,7 +470,14 @@ pub fn mm_weight_eff(layer: usize, n: usize, k: usize, scale: f32) -> f32 {
 /// is exact in f32 — this is IEEE f16 addition), matching the K-split
 /// eltwise add. Unsplit layers: a single f32->f16 round.
 pub fn matmul_reference(layers: &[DpuMatMulSpec], input_f16: &[u16]) -> Vec<u16> {
-    matmul_reference_impl(layers, input_f16, mm_i4_scale())
+    matmul_reference_order(
+        layers,
+        input_f16,
+        mm_i4_scale(),
+        mm_bias(),
+        mm_ppe_scale(),
+        true,
+    )
 }
 
 /// The reference under an EXPLICIT weight class (the test entry — no
@@ -448,6 +486,26 @@ pub fn matmul_reference_impl(
     layers: &[DpuMatMulSpec],
     input_f16: &[u16],
     i4_scale: Option<f32>,
+) -> Vec<u16> {
+    matmul_reference_order(layers, input_f16, i4_scale, None, 1.0, true)
+}
+
+/// The reference under an EXPLICIT bias/scale/order (the stage22-qkv
+/// probe entry): `bias` rides the KG word 3 (pre-divided by the scale
+/// word for the i4 class, verbatim for f16 — getBiasFunc's isFloat
+/// path), `ppe_scale` overrides the f16 class's word 2 (default 1.0),
+/// and `bias_pre_scale` selects the PPE FP pipeline order:
+/// true = M1, out = (acc + word3) * word2 (the DERIVED order — the
+/// compiler's pre-division of the bias only makes the effective bias
+/// correct under it); false = M2, out = acc * word2 + word3 (the
+/// discriminated-against candidate).
+pub fn matmul_reference_order(
+    layers: &[DpuMatMulSpec],
+    input_f16: &[u16],
+    i4_scale: Option<f32>,
+    bias: Option<f32>,
+    ppe_scale: f32,
+    bias_pre_scale: bool,
 ) -> Vec<u16> {
     let f16 = |h: u16| crate::workload_dpu::f16_bits_to_f32_pub(h);
     let to_f16 = |x: f32| crate::workload_dpu::f32_to_f16_bits_generic_pub(x);
@@ -473,6 +531,15 @@ pub fn matmul_reference_impl(
                 Some(s) => crate::kg_i4::i4_code(mm_weight(j, n, k), s) as f32,
                 None => mm_weight(j, n, k),
             };
+            // stage22-qkv: the KG word 3 bias (pre-divided by the scale
+            // word for the i4 class — getBiasFunc's isFloat path) and
+            // the PPE FP pipeline order (M1: bias BEFORE the scale).
+            let sc = i4s.unwrap_or(ppe_scale);
+            let b_word = match (i4s, bias) {
+                (Some(s), Some(b)) => b / s,
+                (_, Some(b)) => b,
+                (_, None) => 0.0,
+            };
             let mut partials: Vec<Vec<u16>> = Vec::with_capacity(chunks.len());
             let mut off = 0usize;
             for &c in &chunks {
@@ -482,9 +549,13 @@ pub fn matmul_reference_impl(
                     for k in 0..c {
                         acc += w(n, off + k) * f16(row[off + k]);
                     }
-                    p[n] = to_f16(match i4s {
-                        Some(s) => acc * s,
-                        None => acc,
+                    p[n] = to_f16(match (i4s, bias) {
+                        (_, None) => match i4s {
+                            Some(s) => acc * s,
+                            None => acc,
+                        },
+                        _ if bias_pre_scale => (acc + b_word) * sc,
+                        _ => acc * sc + b_word,
                     });
                 }
                 partials.push(p);
@@ -534,7 +605,7 @@ pub fn matmul_reference_impl(
 ///       b_final = the terminal barrier)
 /// ```
 pub fn build_dpu_mm_blob(layers: &[DpuMatMulSpec], cfg: &DpuGenConfig) -> Vec<u8> {
-    build_dpu_mm_blob_impl(layers, cfg, mm_i4_scale())
+    build_dpu_mm_blob_probe(layers, cfg, mm_i4_scale(), mm_bias(), mm_ppe_scale())
 }
 
 /// The blob builder under an EXPLICIT weight class (the test entry —
@@ -545,7 +616,33 @@ pub fn build_dpu_mm_blob_impl(
     cfg: &DpuGenConfig,
     i4_scale: Option<f32>,
 ) -> Vec<u8> {
+    build_dpu_mm_blob_probe(layers, cfg, i4_scale, None, 1.0)
+}
+
+/// The blob builder under an EXPLICIT bias/scale (the stage22-qkv probe
+/// entry): `bias` rides every KG table entry's word 3 (f32 bits,
+/// PRE-DIVIDED by the scale word for the i4 class — the compiler's
+/// getBiasFunc isFloat path, nce_sparsity.cpp:76-105), `ppe_scale`
+/// overrides the f16 class's word 2 (default 1.0). A bias is only
+/// modeled on unsplit-K GEMMs: each K-split partial applies its own PPE
+/// post-op, so a split layer would add the bias once per partial.
+pub fn build_dpu_mm_blob_probe(
+    layers: &[DpuMatMulSpec],
+    cfg: &DpuGenConfig,
+    i4_scale: Option<f32>,
+    bias: Option<f32>,
+    ppe_scale: f32,
+) -> Vec<u8> {
     assert!(!layers.is_empty(), "at least one GEMM layer");
+    if bias.is_some() {
+        for (j, mm) in layers.iter().enumerate() {
+            assert!(
+                mm.k_chunks().len() == 1,
+                "layer {j}: a KG word-3 bias is only modeled on unsplit-K GEMMs \
+                 (each K-split partial applies its own PPE bias add)"
+            );
+        }
+    }
     for (j, mm) in layers.iter().enumerate() {
         assert!(
             mm.stream.is_none(),
@@ -718,17 +815,25 @@ pub fn build_dpu_mm_blob_impl(
             }
             // KG table: {data_off relative to wt_base (= kg_data_off in the
             // CMX plan = 0x240 + stride*n); sparsity 0xFFFFFF; scale (1.0
-            // f16 / the i4 per-tensor dequant scale); 0}.
+            // f16 / the i4 per-tensor dequant scale / the probe override);
+            // bias (stage22-qkv: the word-3 probe — 0 on the default path,
+            // PRE-DIVIDED by the scale word for the i4 class per
+            // getBiasFunc's isFloat path)}.
             let kg_table_off = align_up(constant.len(), 64);
             constant.resize(kg_table_off + kg_count * 16, 0);
+            let scale_word = i4_scale.unwrap_or(ppe_scale);
+            let bias_word = match (i4_scale, bias) {
+                (Some(s), Some(b)) => b / s,
+                (_, Some(b)) => b,
+                (_, None) => 0.0,
+            };
             for e in 0..kg_count {
                 let off = kg_table_off + 16 * e;
                 let data_off = 0x240 + kg_stride * e;
                 constant[off..off + 4].copy_from_slice(&(data_off as u32).to_le_bytes());
                 constant[off + 4..off + 8].copy_from_slice(&0x00ff_ffffu32.to_le_bytes());
-                let scale_word = i4_scale.unwrap_or(1.0);
                 constant[off + 8..off + 12].copy_from_slice(&scale_word.to_le_bytes());
-                constant[off + 12..off + 16].copy_from_slice(&0u32.to_le_bytes());
+                constant[off + 12..off + 16].copy_from_slice(&bias_word.to_le_bytes());
             }
             pj.push(MmKgPlacement {
                 kg_data_off,
