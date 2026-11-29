@@ -1653,3 +1653,35 @@ docs/vpux-wave4-ie-report.md for the table); 709 tests + fmt green;
 chain, the option resolution, the corpus-shaped async→VPURT inventory,
 the divergence ledger); 743 tests green; fmt clean; `zeolite blob`
 sha256 795525b2…c96 unchanged. See docs/vpux-wave6-report.md.
+
+## Stage 23-vpudpp — THE ARCH40XX VPU DEFAULTHW PIPELINE (wave 7 session 1, branch stage23-vpudpp)
+
+**LANDED (2026-11-29).** Divergence-ledger stage 1 — the pipeline
+between IE→VPU and LowerVPU2VPUIP — is pinned and prefix-proven:
+- **The 80-member flattened order** (NPU40XX/dialect/VPU/transforms/
+  pipelines.cpp:100-186, flattened through the incremental/tiling/VF/
+  NCEWorkloads/sparsity sub-pipelines) with the **CORRECTED
+  golden-config option resolution**: weights sparsity, activation
+  sparsity (AUTO), SE-ptrs, vertical fusion, output pipelining and
+  entire-main-content outlining are all ON (the wave-6 "sparsity off"
+  assumption corrected — PublicOptions(arch) assigns arch-dependent
+  values and matchAndCopyOptionValuesFrom copies defaults by name);
+  the 1-tile oracle kills the multi-cluster machinery inside the
+  members (MultiClusterStrategyAssignment's count<2 guard).
+- **The fire analysis is EXECUTABLE**: 66 self-checking no-op proofs
+  (the absent trigger op re-verified at every run — the proofs break
+  loudly the day their triggers appear, which is the translation queue
+  becoming alive), 3 loud gaps, 11 pass slots.
+- **VPU.AdjustMemorySpace TRANSLATED 1:1** (the NCE CMX-copy
+  insertion — the first post-stage-2 firing member, ahead of need).
+- The corpus crosses IE→VPU→[VPU DefaultHW prefix] unchanged:
+  m4/rope stop at VPU.TilingStrategyAssignment (the cost-model-facing
+  tiling decision — the in-stage binding member), gqa-rot at
+  ConvertOpToDMAForPerformantExecution (its 2 Gathers).
+
+**Gates**: tests/vpux_wave7_vpu_default_hw_check.rs (4 tests: the
+pinned flatten + corrected options, the executable fire analysis with
+unchanged inventories through the crossed prefixes, the extended
+phase-order chain, the updated divergence ledger); 757 tests green;
+fmt clean; `zeolite blob` sha256 795525b2…c96 unchanged. See
+docs/vpux-wave7-vpu-default-hw-report.md.

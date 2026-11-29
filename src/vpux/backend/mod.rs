@@ -12,6 +12,7 @@
 
 pub mod lower_vpu2_vpuip;
 pub mod npu40xx;
+pub mod vpu_pipeline;
 pub mod vpurt;
 pub mod vpux_ip;
 

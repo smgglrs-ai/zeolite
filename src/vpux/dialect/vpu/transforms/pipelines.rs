@@ -1,0 +1,990 @@
+//! `VPU::arch40xx::buildDefaultHWPipeline` — the VPU-dialect DefaultHW
+//! pipeline of NPU40XX, PINNED 1:1 in its flattened, option-resolved
+//! form (NPU40XX/dialect/VPU/transforms/pipelines.cpp:100-186 @ 0ce4ad625,
+//! flattened through `buildIncrementalPipeline` (:21-75),
+//! `buildTilingPipeline` (dialect/VPU/transforms/pipelines.cpp:171-227),
+//! `buildVFPipeline` (:292-320), `buildNCEWorkloadsPipeline`
+//! (NPU40XX :80-93), `buildWeightsSparsityPipeline` (dialect :125-133)
+//! and `buildActivationSparsityPipeline` (dialect :101-119)).
+//!
+//! # The golden-config option resolution (CORRECTED vs wave 6)
+//!
+//! The vcl harness compiles DefaultHW from the option DEFAULTS (the
+//! empty COMPILATION_MODE_PARAMS parse) with the oracle device
+//! descriptor (device_id 0x643E, **tile_count = 1** —
+//! model_preprocessor.cpp:138-153 `getValidTileValue`: no user
+//! MAX_TILES ⇒ the tile count IS the device descriptor's). The
+//! dialect-pipeline options are `DefaultHWOptions40XX`
+//! (NPU40XX/pipeline_options.hpp:22-31) — a multiple inheritance of the
+//! IE/VPU/VPUIP arch40xx option sets over ONE virtually-shared
+//! `mlir::detail::PassOptions` base (the fork's PassOptions.h:
+//! `PassPipelineOptions<T> : public virtual detail::PassOptions`), so
+//! every same-named option copies UNCONDITIONALLY by argument name
+//! through the converting constructors
+//! (`matchAndCopyOptionValuesFrom`, the fork's PassRegistry.cpp:280-291
+//! — it copies `getValue()`, default values included). Resolved:
+//!
+//! | option | value | citation |
+//! |---|---|---|
+//! | enableSMPipeline | false | VPU DefaultHWOptionsDialectBase, dialect/VPU/transforms/passes.hpp:766-768 |
+//! | enableConcatRepeatingBlockOutlining | **true** | core/pipelines_options.hpp:150-152 |
+//! | enableSEPtrsOperations | **true** | PublicOptions(arch) ctor, core/public_options.hpp:69-71 + 173-177 (`arch >= NPU40XX`) |
+//! | enableWeightsSparsity | **true** | core/public_options.hpp:66-67 (cl::init(true)) |
+//! | enableActivationSparsity | **"auto" ⇒ ENABLED** | PublicOptions(arch) ctor (:58-66, :173-177) + sparsity_utils.cpp:50-55 (AUTO counts as enabled) |
+//! | actSparsityProfile | "S0" | NPU40XX VU passes.hpp:36-38 (⇒ the S1-only FuseSparsityOps(false) member is dropped) |
+//! | enableShaveCodeGen | false | core/pipelines_options.hpp:296-298 |
+//! | enableScfComputeOpsOutlining | false | core:215-217 |
+//! | enableBoundedTensorsToDynamicDimsMask | **true** | core:217-219 |
+//! | enableEntireMainContentOutlining | **true** | core:229-232 |
+//! | enableVerticalFusion | **true** | VPU DefaultHWOptionsDialectBase passes.hpp:788-790 — copied BY NAME into MCAndTilingOptionsBase/TilingOptions (their own init is false) |
+//! | enableVerticalFusionPipelining ("pipelining") | **true** | core:152-155 (DefaultHWOptionsBase) → TilingOptions by name |
+//! | enableOutputPipelining | **true** | public_options.hpp:87-89 → TilingOptions by name |
+//! | enablePrefetchTiling ("prefetching") | true | core:148-150 |
+//! | enableVPUNNCostForTiling | true | NPU40XX VU passes.hpp:41-44 |
+//! | enableTilingFullSearchSpace | false | NPU40XX VU passes.hpp:39-41 |
+//! | enableLegacyConvSplitOverIC | true | TilingOptions' own init (dialect passes.hpp:144-147; no same-named source) |
+//! | enableReorderConcatBranches | true | DefaultHWOptionsDeviceBase, NPU40XX/core/pipelines_options.hpp:32-35 |
+//! | enableExplicitDistributionInfoAttr | true | NPU40XX/core/pipelines_options.hpp:25-28 |
+//! | workloadManagementMode | PWLM_V0_1_PAGES | PublicOptions ctor skips 40XX (:178-180) + MCAndTilingOptionsBase init |
+//! | enableWeightsSwizzling | true | NPU40XX/core/pipelines_options.hpp:41-44 |
+//! | tile executor count | **1** | the oracle device descriptor (see above) |
+//!
+//! The wave-6 module doc recorded "sparsity OFF" for the DefaultHW
+//! option set — that is CORRECTED here: weights sparsity, activation
+//! sparsity (AUTO) and SE-ptrs operations are all ON in the golden
+//! config (they are opt-OUT options). The 40XX reference lit test
+//! `default_hw_mode_40XX.mlir` confirms the members run (and
+//! `#const.Sparsify<false>` + GroupSparseTensor appears on NCE weights).
+//! The 1-tile oracle then kills the whole multi-cluster/distributed
+//! machinery INSIDE those members (see the fire analysis).
+//!
+//! # The fire analysis discipline
+//!
+//! Every member is one of three kinds, and the kinds are LOAD-BEARING:
+//! - [`VpuEntry::Pass`] — translated 1:1 (runs its real logic).
+//! - [`VpuEntry::NoOp`] — a PROVEN no-op: the reference matcher/guard
+//!   provably cannot fire on the IR the pipeline sees. The proof is
+//!   SELF-CHECKING at run time (the absent trigger op must still be
+//!   absent); the day a trigger appears — e.g. when stage 2
+//!   (ConvertIEToVPUNCE) lands NCE ops — the proof FAILS LOUDLY and
+//!   names the translation debt. A `ConfigGuard` proof is a guard that
+//!   lives in the REFERENCE itself (e.g. `tileOp.getCount() < 2`).
+//! - [`VpuEntry::Gap`] — untranslated and corpus-relevant (or not yet
+//!   assessable); running it errors loudly.
+
+use crate::vpux::dialect::vpu::transforms::adjust_memory_space::AdjustMemorySpacePass;
+use crate::vpux::ir::{IrContext, OpName};
+use crate::vpux::passes::canonicalizer::CanonicalizerPass;
+use crate::vpux::passes::{Pass, PassContext, PassError, UntranslatedPass};
+
+/// VPU ops implementing `VPU::NCEOpInterface` (the AdjustMemorySpace /
+/// workloads-split trigger class) — tblgen/vpux/compiler/dialect/VPU/
+/// ops/nce.td + the NCE ops declared under ops/{convolution,pooling,
+/// reduce}.td with the interface. The registry-known corpus set.
+pub const NCE_INTERFACE_OPS: &[&str] = &[
+    "NCEConvolution",
+    "NCECompressConvolution",
+    "NCEDepthConvolution",
+    "NCEMatMul",
+    "NCEEltwise",
+    "NCEPermute",
+    "NCEMaxPool",
+    "NCEAveragePool",
+    "NCEInterpolate",
+    "NCEReduce",
+    "NCEGroupConvolution",
+];
+
+/// VPU ops implementing `VPU::TilingBuilderOpInterface` that the corpus
+/// can produce (the TilingStrategyAssignment / OutputPipelineTiling
+/// trigger class) — per-op trait lists in tblgen .../VPU/ops/*.td:
+/// MatMul (convolution.td:169-177), RoPE (specialized.td:643-651),
+/// Gather (data_movement.td:375-383), Add (eltwise.td:14-23).
+pub const TILING_BUILDER_CORPUS_OPS: &[&str] = &["MatMul", "RoPE", "Gather", "Add"];
+
+/// VPU ops implementing `VPU::VerticalFusionOpInterface` among the
+/// corpus ops (WrapVerticalFusionRegion's trigger class):
+/// RoPE (specialized.td:647 — AND `isVFSupported()` defaults to TRUE,
+/// ops_interfaces.td:683-690, RoPE does not override it) and
+/// Add (eltwise.td:24). MatMul/Gather do NOT implement it.
+pub const VF_INTERFACE_CORPUS_OPS: &[(&str, bool)] = &[("RoPE", true), ("Add", true)];
+
+// ---------------------------------------------------------------------------
+// The entry kinds
+// ---------------------------------------------------------------------------
+
+/// The condition under which a reference member provably cannot fire.
+pub enum NoOpCondition {
+    /// No op with this exact name exists anywhere in the module (the
+    /// reference pattern's root op / the pass's walk target).
+    AbsentOp(&'static str, &'static str),
+    /// No op with any of these names exists (multi-pattern roots).
+    AbsentOps(&'static [(&'static str, &'static str)]),
+    /// No op whose name starts with this prefix exists (the
+    /// `VPU.NCE*` interface class).
+    AbsentOpPrefix(&'static str, &'static str),
+    /// A run-time predicate over the module (the precise firing
+    /// precondition, checked — not assumed).
+    Predicate(&'static str, fn(&IrContext) -> bool),
+    /// The guard lives in the REFERENCE itself (an early return under
+    /// the golden config, or a type/op class this substrate cannot
+    /// produce). Cited; cannot be re-checked at run time.
+    ConfigGuard,
+}
+
+/// A member proven not to fire — with the self-checking proof.
+pub struct ProvenNoOpPass {
+    pub id: &'static str,
+    pub citation: &'static str,
+    pub condition: NoOpCondition,
+}
+
+fn op_exists(ctx: &IrContext, dialect: &str, name: &str) -> bool {
+    ctx.walk_block(ctx.module_block())
+        .into_iter()
+        .any(|o| ctx.op(o).name == OpName::new(dialect, name))
+}
+
+fn op_prefix_exists(ctx: &IrContext, dialect: &str, prefix: &str) -> bool {
+    ctx.walk_block(ctx.module_block())
+        .into_iter()
+        .any(|o| ctx.op(o).name.dialect == dialect && ctx.op(o).name.op.starts_with(prefix))
+}
+
+impl ProvenNoOpPass {
+    /// The proof check — `Ok(())` when it holds, the loud translation
+    /// debt when it does not.
+    pub fn verify(&self, ctx: &IrContext) -> Result<(), PassError> {
+        let broken = |detail: String| PassError {
+            pass: self.id,
+            message: format!(
+                "no-op proof broken on this IR ({detail}) — the member FIRES here and is \
+                 untranslated; reference: {}",
+                self.citation
+            ),
+        };
+        match &self.condition {
+            NoOpCondition::AbsentOp(d, n) => {
+                if op_exists(ctx, d, n) {
+                    return Err(broken(format!("{d}.{n} is present")));
+                }
+            }
+            NoOpCondition::AbsentOps(names) => {
+                for (d, n) in *names {
+                    if op_exists(ctx, d, n) {
+                        return Err(broken(format!("{d}.{n} is present")));
+                    }
+                }
+            }
+            NoOpCondition::AbsentOpPrefix(d, p) => {
+                if op_prefix_exists(ctx, d, p) {
+                    return Err(broken(format!("a {d}.{p}* op is present")));
+                }
+            }
+            NoOpCondition::Predicate(desc, f) => {
+                if !f(ctx) {
+                    return Err(broken(desc.to_string()));
+                }
+            }
+            NoOpCondition::ConfigGuard => {}
+        }
+        Ok(())
+    }
+}
+
+impl Pass for ProvenNoOpPass {
+    fn name(&self) -> &'static str {
+        self.id
+    }
+    fn reference(&self) -> &'static str {
+        self.citation
+    }
+    fn run(&mut self, ctx: &mut IrContext, _pc: &PassContext) -> Result<(), PassError> {
+        self.verify(ctx)
+    }
+}
+
+/// One VPU DefaultHW pipeline entry.
+pub enum VpuEntry {
+    Pass(Box<dyn Pass>),
+    NoOp(ProvenNoOpPass),
+    Gap(UntranslatedPass),
+}
+
+impl VpuEntry {
+    pub fn name(&self) -> &'static str {
+        match self {
+            VpuEntry::Pass(p) => p.name(),
+            VpuEntry::NoOp(n) => n.id,
+            VpuEntry::Gap(g) => g.name(),
+        }
+    }
+
+    /// Run one entry (the gap errors loudly, as everywhere).
+    pub fn run(&mut self, ctx: &mut IrContext, pc: &PassContext) -> Result<(), PassError> {
+        match self {
+            VpuEntry::Pass(p) => p.run(ctx, pc),
+            VpuEntry::NoOp(n) => n.run(ctx, pc),
+            VpuEntry::Gap(g) => g.run(ctx, pc),
+        }
+    }
+}
+
+fn gap(id: &'static str, citation: &'static str) -> VpuEntry {
+    VpuEntry::Gap(UntranslatedPass {
+        id,
+        citation,
+        wave: 7,
+    })
+}
+
+fn noop(id: &'static str, citation: &'static str, condition: NoOpCondition) -> VpuEntry {
+    VpuEntry::NoOp(ProvenNoOpPass {
+        id,
+        citation,
+        condition,
+    })
+}
+
+fn canon() -> VpuEntry {
+    VpuEntry::Pass(Box::new(VpuCanonicalizerSlot))
+}
+
+/// The `mlir::createCanonicalizerPass` slots of this pipeline run over
+/// VPU-dialect IR. The substrate canonicalizer
+/// ([`CanonicalizerPass`], wave 4) carries the IE fold hooks; the VPU
+/// fold surface that could additionally fire is `VPU::AffineReshapeOp::
+/// fold` (identity or const-input forms, IR/ops/affine_reshape.cpp:
+/// 842-857) — the corpus ARs are neither, and this slot ASSERTS that
+/// (a fold form appearing here is a loud divergence: the reference
+/// would fold it, the substrate cannot yet).
+pub struct VpuCanonicalizerSlot;
+
+impl Pass for VpuCanonicalizerSlot {
+    fn name(&self) -> &'static str {
+        "mlir.canonicalizer"
+    }
+    fn reference(&self) -> &'static str {
+        "the mlir canonicalizer slots of NPU40XX/dialect/VPU/transforms/pipelines.cpp (:112, :121, :164, :167, :173 + the sub-pipeline slots) over VPU IR"
+    }
+    fn run(&mut self, ctx: &mut IrContext, pc: &PassContext) -> Result<(), PassError> {
+        CanonicalizerPass.run(ctx, pc)?;
+        if !no_foldable_vpu_form(ctx) {
+            return Err(PassError {
+                pass: "mlir.canonicalizer",
+                message: "a VPU fold form is present (identity or const-fed \
+                          VPU.AffineReshape — affine_reshape.cpp:842-857) that the \
+                          substrate canonicalizer cannot fold"
+                    .into(),
+            });
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The corpus no-op predicates (each cites its reference precondition)
+// ---------------------------------------------------------------------------
+
+/// outline_entire_main_content.cpp:74-79 — the pass early-returns unless
+/// main contains a MIX of func.call and non-call ops. The single-function
+/// corpus has no calls at all.
+fn main_has_no_call_noncall_mix(ctx: &IrContext) -> bool {
+    for &f in &ctx.walk_block(ctx.module_block()) {
+        if ctx.op(f).name != OpName::new("func", "func") {
+            continue;
+        }
+        let body = ctx.exec_body_block(f);
+        let mut has_call = false;
+        let mut has_non_call = false;
+        for &o in &ctx.block(body).ops {
+            let n = &ctx.op(o).name;
+            if n == &OpName::new("func", "return") {
+                continue;
+            }
+            if n == &OpName::new("func", "call") {
+                has_call = true;
+            } else {
+                has_non_call = true;
+            }
+        }
+        if has_call && has_non_call {
+            return false;
+        }
+    }
+    true
+}
+
+/// efficient_ir_order.cpp:70-90 — the reorders act on NCE/SW-interface
+/// compute-op sequences (multiple compute ops feeding common consumers)
+/// and on Concat branches. With at most ONE compute op in a function and
+/// no Concat, no rewrite can apply.
+fn at_most_one_compute_op_and_no_concat(ctx: &IrContext) -> bool {
+    // the corpus-relevant SW-interface ops (per-op trait lists in
+    // tblgen .../VPU/ops/*.td): MatMul/RoPE/Gather/Add + the NCE class
+    let mut compute: Vec<&str> = TILING_BUILDER_CORPUS_OPS.to_vec();
+    compute.extend_from_slice(NCE_INTERFACE_OPS);
+    for &f in &ctx.walk_block(ctx.module_block()) {
+        if ctx.op(f).name != OpName::new("func", "func") {
+            continue;
+        }
+        let body = ctx.exec_body_block(f);
+        let n = ctx
+            .block(body)
+            .ops
+            .iter()
+            .filter(|&&o| {
+                let od = ctx.op(o);
+                (od.name.dialect == "VPU" && compute.contains(&od.name.op.as_str()))
+                    || (od.name.dialect == "VPU" && od.name.op.starts_with("NCE"))
+            })
+            .count();
+        if n > 1 {
+            return false;
+        }
+        if op_prefix_exists_in(ctx, body, "VPU", "Concat") {
+            return false;
+        }
+    }
+    true
+}
+
+fn op_prefix_exists_in(
+    ctx: &IrContext,
+    block: crate::vpux::ir::BlockId,
+    dialect: &str,
+    prefix: &str,
+) -> bool {
+    ctx.walk_block(block)
+        .into_iter()
+        .any(|o| ctx.op(o).name.dialect == dialect && ctx.op(o).name.op.starts_with(prefix))
+}
+
+/// sparsify_weights.cpp:150-176 — every candidate must be a
+/// `VPU::SparseOpInterface` op that `supportsSparseWeights` (which
+/// requires `VPU::NCEOpInterface` with a weights-table operand and
+/// ≥8-bit weights). No VPU.NCE* op ⇒ the walk finds nothing.
+fn no_nce_op(ctx: &IrContext) -> bool {
+    !op_prefix_exists(ctx, "VPU", "NCE")
+}
+
+/// wrap_vf_rewriter (v1):11-42 — `opNeedsTobeWrapped` requires the op to
+/// implement `VPU::VerticalFusionOpInterface`; on the corpus only
+/// RoPE/Add do (see VF_INTERFACE_CORPUS_OPS).
+fn no_vf_interface_op(ctx: &IrContext) -> bool {
+    !VF_INTERFACE_CORPUS_OPS
+        .iter()
+        .any(|(n, _)| op_exists(ctx, "VPU", n))
+}
+
+/// The AffineReshapeOp fold (IR/ops/affine_reshape.cpp:842-857) fires
+/// only on identity reshapes (in==out type) or const-fed inputs; the
+/// other corpus VPU ops carry no fold/canonicalize hooks (their .td
+/// trait lists have no hasFolder/hasCanonicalizer). The canonicalizer
+/// slots therefore observe no change — asserted, not assumed.
+fn no_foldable_vpu_form(ctx: &IrContext) -> bool {
+    for &o in &ctx.walk_block(ctx.module_block()) {
+        let od = ctx.op(o);
+        if od.name == OpName::new("VPU", "AffineReshape") {
+            let input = od.operands[0];
+            let input_ty = ctx.value_type(input).clone();
+            let output_ty = ctx.value(od.results[0]).ty.clone();
+            if input_ty == output_ty {
+                return false;
+            }
+            if let Some(def) = ctx.defining_op(input) {
+                if ctx.op(def).name == OpName::new("const", "Declare") {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// make_ops_with_distributed_tensor.cpp:76-79 — the walk body requires a
+/// `multiClusterStrategy` attr on the clustered op; MultiClusterStrategy
+/// Assignment is a 1-tile no-op (ConfigGuard below) so no op carries one.
+fn no_multicluster_strategy_attr(ctx: &IrContext) -> bool {
+    ctx.walk_block(ctx.module_block())
+        .into_iter()
+        .all(|o| ctx.get_attr(o, "multiClusterStrategy").is_none())
+}
+
+// ---------------------------------------------------------------------------
+// The pinned flattened pipeline
+// ---------------------------------------------------------------------------
+
+/// `VPU::arch40xx::buildDefaultHWPipeline` — the resolved golden-config
+/// member order. THE ORDER IS NORMATIVE.
+pub fn build_vpu_default_hw_pipeline_40xx() -> Vec<VpuEntry> {
+    let mut v: Vec<VpuEntry> = Vec::new();
+
+    // ---- NPU40XX/dialect/VPU/transforms/pipelines.cpp:102-121 ----
+    v.push(noop(
+        "Shave.MaterializeScratchBuffers",
+        "dialect/Shave/transforms/passes/materialize_scratch_buffers.cpp:118-120 — walks Shave::ExternalKernelOp",
+        NoOpCondition::AbsentOp("Shave", "ExternalKernel"),
+    ));
+    v.push(noop(
+        "Shave.HandleExternalKernelTilingRequirements",
+        "dialect/Shave/transforms/passes/handle_external_kernel_tiling_requirements.cpp — external kernels only",
+        NoOpCondition::AbsentOp("Shave", "ExternalKernel"),
+    ));
+    // :105-110 — enableConcatRepeatingBlockOutlining = true
+    v.push(noop(
+        "VPU.ConcatRepeatingBlocksOutlining",
+        "dialect/VPU/transforms/passes/concat_repeating_blocks_outlining.cpp (813 l) — Concat-input repeating blocks",
+        NoOpCondition::AbsentOp("VPU", "Concat"),
+    ));
+    v.push(canon()); // :112
+    v.push(noop(
+        "VPU.ConvertOpToDMAForPerformantExecution",
+        "dialect/VPU/transforms/passes/convert_op_to_dma_for_performant_execution.cpp:90,247,322,399,478 — ALL five patterns (ExpandIndices/TileGatherElement/TileGatherIndices/ConvertGatherDMATo4D/MoveToDMAGather) root at VPU.GatherOp/VPU.GatherDMAOp; CORPUS-RELEVANT on zattn-gqa-rot (2 VPU.Gather) where the gather legality gates decide firing",
+        NoOpCondition::AbsentOps(&[("VPU", "Gather"), ("VPU", "GatherDMA")]),
+    ));
+    v.push(noop(
+        "VPU.MoveConvertAroundViewLikeOps",
+        "dialect/VPU/transforms/passes/move_convert_around_viewlike_ops.cpp:30-170 — every pattern needs a VPU.ConvertOp",
+        NoOpCondition::AbsentOp("VPU", "Convert"),
+    ));
+    v.push(noop(
+        "VPU.AdjustForOptimizedLayers",
+        "dialect/VPU/transforms/passes/adjust_for_optimized_layers.cpp (941 l) — patterns root at VPU.SoftMax (:99), VPU.Multiply (:369) and AdjustShapeForUnaryMultiShave<Gelu/Convert/Swish> (:914-916)",
+        NoOpCondition::AbsentOps(&[
+            ("VPU", "SoftMax"),
+            ("VPU", "Multiply"),
+            ("VPU", "Gelu"),
+            ("VPU", "Convert"),
+            ("VPU", "Swish"),
+        ]),
+    ));
+    v.push(noop(
+        "VPU.DetectionOutputDecomposition",
+        "dialect/VPU/transforms/passes/detection_output_decomposition.cpp:168 — VPU.DetectionOutputOp",
+        NoOpCondition::AbsentOp("VPU", "DetectionOutput"),
+    ));
+    v.push(noop(
+        "VPU.SplitRealDFTOps",
+        "dialect/VPU/transforms/passes/split_real_dft_ops.cpp:102-171,248-249 — VPU.RDFT/IRDFT/DFT/IDFT",
+        NoOpCondition::AbsentOps(&[
+            ("VPU", "RDFT"),
+            ("VPU", "IRDFT"),
+            ("VPU", "DFT"),
+            ("VPU", "IDFT"),
+        ]),
+    ));
+    v.push(noop(
+        "VPU.AdjustLSTMCellInputs",
+        "dialect/VPU/transforms/passes/adjust_lstmcell_inputs.cpp:35 — VPU.LSTMCellOp",
+        NoOpCondition::AbsentOp("VPU", "LSTMCell"),
+    ));
+    v.push(canon()); // :121
+                     // :123-125 — enableSEPtrsOperations = true on 40XX (PublicOptions
+                     // arch ctor) — the members RUN; their patterns:
+    v.push(noop(
+        "VPU.SplitSEOps",
+        "dialect/VPU/transforms/passes/split_se_ops.cpp:62,198 — VPU.InterpolateOp / VPU.RollOp roots",
+        NoOpCondition::AbsentOps(&[("VPU", "Interpolate"), ("VPU", "Roll")]),
+    ));
+    v.push(noop(
+        "VPU.LowerOpsToSENCE",
+        "dialect/VPU/transforms/passes/lower_ops_to_se_nce.cpp:217,401,669,934,1100 — Interpolate/TransposedConvolution/GroupConvolution/Pad/Roll roots",
+        NoOpCondition::AbsentOps(&[
+            ("VPU", "Interpolate"),
+            ("VPU", "TransposedConvolution"),
+            ("VPU", "GroupConvolution"),
+            ("VPU", "Pad"),
+            ("VPU", "Roll"),
+        ]),
+    ));
+    v.push(noop(
+        "VPU.FuseConvert",
+        "dialect/VPU/transforms/passes/fuse_convert.cpp:31,96 — VPU.ConvertOp / VPU.GroupQuantCorrectionOp roots",
+        NoOpCondition::AbsentOps(&[("VPU", "Convert"), ("VPU", "GroupQuantCorrection")]),
+    ));
+    // :130-133 — EnsureNCEOpsSizeRequirements(true, true, SKIP_NONE,
+    // SKIP_NONE, false)
+    v.push(noop(
+        "VPU.EnsureNCEOpsSizeRequirements#1",
+        "dialect/VPU/transforms/passes/ensure_nce_ops_size_requirements.cpp (1083 l) — VPU::NCEOpInterface ops",
+        NoOpCondition::AbsentOpPrefix("VPU", "NCE"),
+    ));
+    v.push(noop(
+        "VPU.OptimizeConcat#1",
+        "dialect/VPU/transforms/passes/optimize_concat.cpp (752 l) — VPU.ConcatOp",
+        NoOpCondition::AbsentOp("VPU", "Concat"),
+    ));
+    // :137 — enableWeightsSparsity = true: buildWeightsSparsityPipeline
+    // (dialect/VPU/transforms/pipelines.cpp:125-133)
+    v.push(noop(
+        "VPU.SparsifyWeights",
+        "dialect/VPU/transforms/passes/sparsify_weights.cpp:150-176 — candidates are VPU::SparseOpInterface ops that supportsSparseWeights (NCEOpInterface + weights table + >=8-bit weights); the 40XX lit test fires it on NCE weights",
+        NoOpCondition::Predicate("no VPU.NCE* op — the candidate walk finds nothing", no_nce_op),
+    ));
+    v.push(noop(
+        "VPU.RecomputeSparsityPtrs",
+        "dialect/VPU/transforms/passes/recompute_sparsity_ptrs.cpp — recomputes the sparsity-map pointers of const.Declare ops sparsified by SparsifyWeights (VPU.GroupSparseTensor forms)",
+        NoOpCondition::AbsentOp("VPU", "GroupSparseTensor"),
+    ));
+    // :138-141 — enableActivationSparsity = "auto" ⇒ ENABLED
+    // (sparsity_utils.cpp:50-55): buildActivationSparsityPipeline
+    // (dialect/VPU/transforms/pipelines.cpp:101-119), profile S0
+    v.push(noop(
+        "VPU.WrapOpsInSparsifyDesparsifyPairs",
+        "dialect/VPU/transforms/passes/wrap_ops_in_sparsify_desparsify.cpp:146-156 — acts only on SparseOpInterface ops whose operand/result is ALREADY a VPU.SparseTensorType",
+        NoOpCondition::ConfigGuard,
+    ));
+    // (S1-only FuseSparsityOps(fuseSparsify=false) dropped: profile S0)
+    v.push(noop(
+        "VPU.OptimizeSparsifyDesparsifyPairs",
+        "dialect/VPU/transforms/passes/optimize_sparsify_desparsify_pairs.cpp — Sparsify/Desparsify op pairs",
+        NoOpCondition::AbsentOps(&[("VPU", "Sparsify"), ("VPU", "Desparsify")]),
+    ));
+    v.push(noop(
+        "VPU.FuseSparsityOps",
+        "dialect/VPU/transforms/passes/fuse_sparsity_ops.cpp — Sparsify/Desparsify forms",
+        NoOpCondition::AbsentOps(&[("VPU", "Sparsify"), ("VPU", "Desparsify")]),
+    ));
+    v.push(noop(
+        "VPU.OptimizeSparsityOps",
+        "dialect/VPU/transforms/passes/optimize_sparsity_ops.cpp — sparse-typed ops",
+        NoOpCondition::ConfigGuard,
+    ));
+    v.push(noop(
+        "VPU.AddSparsityMapToSparseActivations",
+        "dialect/VPU/transforms/passes/add_sparsity_map_to_sparse_activations.cpp — sparse activations",
+        NoOpCondition::ConfigGuard,
+    ));
+    v.push(canon()); // dialect/VPU/transforms/pipelines.cpp:118
+    v.push(noop(
+        "VPU.LowerSparsityOps",
+        "dialect/VPU/transforms/passes/lower_sparsity_ops.cpp — VPU.Sparsify/Desparsify lowering",
+        NoOpCondition::AbsentOps(&[("VPU", "Sparsify"), ("VPU", "Desparsify")]),
+    ));
+    v.push(noop(
+        "VPU.AddExplicitPaddingBeforeNCEPermute",
+        "dialect/VPU/transforms/passes/add_explicit_padding_before_nce_permute.cpp — VPU.NCEPermute",
+        NoOpCondition::AbsentOp("VPU", "NCEPermute"),
+    ));
+    v.push(noop(
+        "VPU.DetectInPlaceEltwise",
+        "dialect/VPU/transforms/passes/detect_in_place_eltwise.cpp:30 — VPU.NCEEltwiseOp",
+        NoOpCondition::AbsentOp("VPU", "NCEEltwise"),
+    ));
+    v.push(noop(
+        "VPU.CostModelAnalysisConstruct",
+        "dialect/VPU/transforms/passes/cost_model_analysis_construct.cpp:36-51 — constructs the cached CostModelAnalysis/LayerCostModelAnalysis; NO IR mutation",
+        NoOpCondition::ConfigGuard,
+    ));
+    // :149-150 — enableShaveCodeGen = false (dropped)
+    // :152-157 — enableSMPipeline = false ⇒ buildIncrementalPipeline
+    // (NPU40XX :21-75)
+    v.push(noop(
+        "VPU.DecomposeMVN",
+        "dialect/VPU/transforms/passes/decompose_mvn.cpp:114 — VPU.MVNOp",
+        NoOpCondition::AbsentOp("VPU", "MVN"),
+    ));
+    v.push(noop(
+        "VPU.MultiClusterStrategyAssignment",
+        "dialect/VPU/transforms/passes/multi_cluster_strategy_assignment.cpp:93-95 — `if (tileOp.getCount() < 2) return;` and the oracle device descriptor configures ONE tile (model_preprocessor.cpp:138-153)",
+        NoOpCondition::ConfigGuard,
+    ));
+    v.push(noop(
+        "VPU.ConvertNCEInterpolateToDW",
+        "dialect/VPU/transforms/passes/convert_nce_interpolate_to_dw.cpp — VPU.NCEInterpolate",
+        NoOpCondition::AbsentOp("VPU", "NCEInterpolate"),
+    ));
+    v.push(noop(
+        "VPU.ManualStrategyUtils#1",
+        "dialect/VPU/transforms/passes/manual_strategy_utils.cpp — write/read-strategy/dump flags all false in the golden config ⇒ nothing to do",
+        NoOpCondition::ConfigGuard,
+    ));
+    v.push(noop(
+        "VPU.SplitGRUSequence",
+        "dialect/VPU/transforms/passes/split_gru_sequence.cpp:108 — VPU.GRUSequenceOp",
+        NoOpCondition::AbsentOp("VPU", "GRUSequence"),
+    ));
+    v.push(noop(
+        "VPU.ApplyTilingMVN1Sum",
+        "dialect/VPU/transforms/passes/apply_tiling_mvn1sum.cpp:220,265 — VPU.MVN1SumOp",
+        NoOpCondition::AbsentOp("VPU", "MVN1Sum"),
+    ));
+    v.push(noop(
+        "VPU.TileLSTMSequence",
+        "dialect/VPU/transforms/passes/tile_lstm_sequence.cpp:39 — VPU.LSTMSequenceOp",
+        NoOpCondition::AbsentOp("VPU", "LSTMSequence"),
+    ));
+    // :36-40 — the second EnsureNCEOpsSizeRequirements (dequant-weight
+    // ensurance false here)
+    v.push(noop(
+        "VPU.EnsureNCEOpsSizeRequirements#2",
+        "NPU40XX/dialect/VPU/transforms/pipelines.cpp:36-40 — VPU::NCEOpInterface ops",
+        NoOpCondition::AbsentOpPrefix("VPU", "NCE"),
+    ));
+    v.push(noop(
+        "VPU.OptimizeConcat#2",
+        "NPU40XX/dialect/VPU/transforms/pipelines.cpp:41 — VPU.ConcatOp",
+        NoOpCondition::AbsentOp("VPU", "Concat"),
+    ));
+    // ---- buildTilingPipeline (dialect/VPU/transforms/pipelines.cpp:171-227) ----
+    v.push(noop(
+        "VPU.FlashSDPATiling",
+        "dialect/VPU/transforms/passes/flash_sdpa_tiling.cpp (1222 l) — VPU.SDPA ops",
+        NoOpCondition::AbsentOp("VPU", "SDPA"),
+    ));
+    v.push(gap(
+        "VPU.TilingStrategyAssignment",
+        "dialect/VPU/transforms/passes/tiling_strategy_assignment.cpp:180-221 — walks VPU::TilingBuilderOpInterface (MatMul/RoPE/Gather/Add on the corpus) and assigns via the LayerCostModel/VPUNN TemporalTilingDriver — THE first cost-model-facing member; probable no-op on the corpus shapes (all buffers <= 4 KB) but NOT provable without the cost model",
+    ));
+    // (enablePrintStatistics = false — the stats members dropped)
+    // :183-185 — enableLegacyConvSplitOverIC = true
+    v.push(noop(
+        "VPU.ConvolutionSplitOverInputChannel",
+        "dialect/VPU/transforms/passes/convolution_split_over_input_channel.cpp — VPU.Convolution",
+        NoOpCondition::AbsentOp("VPU", "Convolution"),
+    ));
+    // :186-190 — enableVerticalFusion = true ⇒ buildVFPipeline
+    // (dialect/VPU/transforms/pipelines.cpp:292-320)
+    v.push(noop(
+        "VPU.WrapVerticalFusionRegion",
+        "dialect/VPU/transforms/passes/vertical_fusion/wrap_vpu_ops_in_vertical_fusion.cpp + utils/vertical_fusion/v1/wrap_vf_rewriter.cpp:11-42 — VPU::VerticalFusionOpInterface ops (RoPE/Add on the corpus; isVFSupported defaults true); no such op on zattn-m4",
+        NoOpCondition::Predicate("no VerticalFusionOpInterface op present", no_vf_interface_op),
+    ));
+    v.push(noop(
+        "VPU.ManualStrategyUtils#2",
+        "dialect/VPU/transforms/pipelines.cpp:295-297 — flags all false",
+        NoOpCondition::ConfigGuard,
+    ));
+    v.push(noop(
+        "VPU.MoveViewOpsToVerticalFusion",
+        "dialect/VPU/transforms/passes/vertical_fusion/move_view_ops_to_vf.cpp — view ops INSIDE VPU.VerticalFusion regions",
+        NoOpCondition::AbsentOp("VPU", "VerticalFusion"),
+    ));
+    // (workloadManagementMode = PWLM_V0_1_PAGES ⇒ PatternBasedVF dropped)
+    v.push(noop(
+        "VPU.MergeVfSubgraphs",
+        "dialect/VPU/transforms/passes/vertical_fusion/merge_vertical_fusion_subgraphs.cpp — VPU.VerticalFusion regions",
+        NoOpCondition::AbsentOp("VPU", "VerticalFusion"),
+    ));
+    v.push(VpuEntry::Pass(Box::new(EfficientIROrderNoOpOrGap)));
+    v.push(noop(
+        "VPU.UnrollUnusedVerticalFusionRegion",
+        "dialect/VPU/transforms/passes/vertical_fusion/unroll_unused_vertical_fusion.cpp — VPU.VerticalFusion regions",
+        NoOpCondition::AbsentOp("VPU", "VerticalFusion"),
+    ));
+    v.push(noop(
+        "VPU.ManualStrategyUtils#3",
+        "dialect/VPU/transforms/pipelines.cpp:305-307 — flags all false",
+        NoOpCondition::ConfigGuard,
+    ));
+    // (enableVerticalFusionOutlining = true)
+    v.push(noop(
+        "VPU.VerticalFusionOutlining",
+        "dialect/VPU/transforms/passes/vertical_fusion/vertical_fusion_outlining.cpp — VPU.VerticalFusion regions",
+        NoOpCondition::AbsentOp("VPU", "VerticalFusion"),
+    ));
+    v.push(canon()); // :312
+    v.push(noop(
+        "VPU.VfTiling",
+        "dialect/VPU/transforms/passes/vertical_fusion/vertical_fusion_tiling.cpp — VPU.VerticalFusion regions",
+        NoOpCondition::AbsentOp("VPU", "VerticalFusion"),
+    ));
+    v.push(canon()); // :319
+                     // :206-216 — !scf && enableOutputPipelining = true &&
+                     // !enableTilingFullSearchSpace
+    v.push(gap(
+        "VPU.OutputPipelineTiling",
+        "dialect/VPU/transforms/passes/output_pipeline_tiling.cpp:167 — walks VPU::TilingBuilderOpInterface (MatMul/RoPE/Gather/Add on the corpus); chained behind TilingStrategyAssignment",
+    ));
+    v.push(noop(
+        "VPU.ManualStrategyUtils#4",
+        "dialect/VPU/transforms/pipelines.cpp:213-216 — the outputPipelining-context variant, flags all false",
+        NoOpCondition::ConfigGuard,
+    ));
+    v.push(gap(
+        "VPU.ApplyTiling",
+        "dialect/VPU/transforms/passes/apply_tiling.cpp — applies the tiling_strategy attrs TilingStrategyAssignment assigns (none exist while that member is untranslated, but its firing set is the same corpus ops)",
+    ));
+    v.push(canon()); // :225
+    v.push(noop(
+        "VPU.CorrectStorageElementTableSeSizeForSEPDWConv",
+        "dialect/VPU/transforms/passes/correct_storage_element_table_sesize_for_sep_dwconv.cpp:35 — VPU.StorageElementTableOp",
+        NoOpCondition::AbsentOp("VPU", "StorageElementTable"),
+    ));
+    // (enableScfComputeOpsOutlining = false ⇒ no pm.nest; same pm)
+    // :54-55 — enableBoundedTensorsToDynamicDimsMask = true
+    v.push(noop(
+        "VPU.BoundedTensorsToDynamicDimsMask",
+        "dialect/VPU/transforms/passes/dynamic_tensor_bounds_to_static_shape.cpp:52-66 — walks VPU::BoundsRepresentationInterface ops (the dynamic-dims representation; none in a static-shape compile)",
+        NoOpCondition::ConfigGuard,
+    ));
+    v.push(noop(
+        "VPU.MakeOpsWithDistributedTensor",
+        "dialect/VPU/transforms/passes/make_ops_with_distributed_tensor.cpp:76-79 — the walk body requires a multiClusterStrategy attr; MultiClusterStrategyAssignment is a 1-tile no-op so no op carries one",
+        NoOpCondition::Predicate("no op carries a multiClusterStrategy attr", no_multicluster_strategy_attr),
+    ));
+    v.push(noop(
+        "VPU.ComputeInterpolateCoordinates",
+        "dialect/VPU/transforms/passes/compute_interpolate_coordinates.cpp — VPU.Interpolate",
+        NoOpCondition::AbsentOp("VPU", "Interpolate"),
+    ));
+    v.push(noop(
+        "VPU.MakeDistributedCopies",
+        "dialect/VPU/transforms/passes/make_distributed_copies.cpp — VPU.Copy feeding distributed-typed users; no distributed types exist while MC assignment is a 1-tile no-op",
+        NoOpCondition::ConfigGuard,
+    ));
+    v.push(noop(
+        "VPU.AdjustDistributedTensorAroundOps",
+        "dialect/VPU/transforms/passes/adjust_distributed_tensor_type_around_ops.cpp — distributed-typed operands/results",
+        NoOpCondition::ConfigGuard,
+    ));
+    v.push(noop(
+        "VPU.DynamicDimsMaskToBoundedTensors",
+        "dialect/VPU/transforms/passes/dynamic_tensor_bounds_to_static_shape.cpp (the inverse member) — dynamic-dims-mask types",
+        NoOpCondition::ConfigGuard,
+    ));
+    // ---- back in buildDefaultHWPipeline :161-184 ----
+    v.push(VpuEntry::Pass(Box::new(AdjustMemorySpacePass)));
+    v.push(noop(
+        "VPU.OptimizeSharedInputCopyForConcat",
+        "dialect/VPU/transforms/passes/optimize_shared_input_copy_for_concat.cpp:87 — VPU.ConcatOp",
+        NoOpCondition::AbsentOp("VPU", "Concat"),
+    ));
+    v.push(noop(
+        "VPU.OptimizeConcat#3",
+        "NPU40XX/dialect/VPU/transforms/pipelines.cpp:163 — VPU.ConcatOp",
+        NoOpCondition::AbsentOp("VPU", "Concat"),
+    ));
+    v.push(canon()); // :164
+    v.push(noop(
+        "VPU.CMXConcat",
+        "dialect/VPU/transforms/passes/cmx_concat.cpp:1628 — walks VPU.ConcatOp",
+        NoOpCondition::AbsentOp("VPU", "Concat"),
+    ));
+    v.push(canon()); // :167
+    v.push(noop(
+        "VPU.MoveReflectPadToCMX",
+        "dialect/VPU/transforms/passes/move_reflect_pad_to_cmx.cpp:365 — walks VPU.ConcatOp (reflect-pad concat patterns)",
+        NoOpCondition::AbsentOp("VPU", "Concat"),
+    ));
+    v.push(noop(
+        "VPU.MoveTensorOpsToCMX",
+        "dialect/VPU/transforms/passes/move_tensor_ops_to_cmx.cpp:44,75 — VPU::NCEOpInterface walks + tensor::InsertSliceOp",
+        NoOpCondition::AbsentOpPrefix("VPU", "NCE"),
+    ));
+    // ---- buildNCEWorkloadsPipeline (NPU40XX :80-93, scf off) ----
+    v.push(noop(
+        "VPU.SplitNCEOpsOntoWorkloads",
+        "dialect/VPU/transforms/passes/split_nce_ops_onto_workloads.cpp:40,70 — VPU::NCEOpInterface patterns",
+        NoOpCondition::AbsentOpPrefix("VPU", "NCE"),
+    ));
+    v.push(noop(
+        "VPU.CorrectNCEWorkloads",
+        "dialect/VPU/transforms/passes/correct_nce_workloads.cpp — NCE workload attrs",
+        NoOpCondition::AbsentOpPrefix("VPU", "NCE"),
+    ));
+    v.push(noop(
+        "VPU.ComputeNCEInputWorkloads",
+        "dialect/VPU/transforms/passes/compute_nce_input_workloads.cpp — NCE input workload attrs",
+        NoOpCondition::AbsentOpPrefix("VPU", "NCE"),
+    ));
+    v.push(noop(
+        "VPU.ShiftOutputWorkloadsForHalo",
+        "dialect/VPU/transforms/passes/shift_output_workloads_for_halo.cpp — NCE halo workloads",
+        NoOpCondition::AbsentOpPrefix("VPU", "NCE"),
+    ));
+    v.push(canon()); // :173
+                     // (enableSCFTiling = false ⇒ ConvertTensorPadToVPUPad dropped)
+    v.push(noop(
+        "VPU.AdjustDynamicOpsBeforeBufferization",
+        "conversion/passes/VPU2VPUIP/adjust_dynamic_ops_before_bufferization.cpp:35 — VPU.UnsqueezeOp pattern (dynamic-shape forms)",
+        NoOpCondition::AbsentOp("VPU", "Unsqueeze"),
+    ));
+    v.push(noop(
+        "VPU.LegalizeDynamicShapeConcatForSWLayers",
+        "dialect/VPU/transforms/passes/legalize_dynamic_shape_concat_for_sw_layers.cpp:23,95 — VPU.ConcatOp (dynamic shapes)",
+        NoOpCondition::AbsentOp("VPU", "Concat"),
+    ));
+    v.push(noop(
+        "Shave.ExternalKernelMemSpaceAdjustment",
+        "dialect/Shave/transforms/passes/external_kernel_mem_space_adjustment.cpp — external kernels only",
+        NoOpCondition::AbsentOp("Shave", "ExternalKernel"),
+    ));
+    v.push(noop(
+        "VPU.AdjustMemorySpaceForSHVOps",
+        "dialect/VPU/transforms/passes/adjust_memory_space_for_shv_ops.cpp:57 — walks VPUIP::SoftwareLayerOpInterface (a POST-LowerVPU2VPUIP op class; none exist at the VPU stage)",
+        NoOpCondition::ConfigGuard,
+    ));
+    // :184-185 — enableEntireMainContentOutlining = TRUE (core:229-232)
+    v.push(noop(
+        "VPU.OutlineEntireMainContent",
+        "dialect/VPU/transforms/passes/outline_entire_main_content.cpp:74-79 — early return unless main mixes func.call and non-call ops; the 40XX lit test fires it on call-carrying mains (default ON, corrected vs the wave-6 assumption)",
+        NoOpCondition::Predicate(
+            "main contains a call/non-call mix — the outlining fires",
+            main_has_no_call_noncall_mix,
+        ),
+    ));
+    v
+}
+
+// ---------------------------------------------------------------------------
+// EfficientIROrder — the honest split member
+// ---------------------------------------------------------------------------
+
+/// efficient_ir_order.cpp — walks NCE/SW-interface compute-op sequences
+/// and Concat branches. On zattn-m4/zattn-rope (ONE compute op per
+/// function, no Concat) the reorder provably cannot apply; on
+/// zattn-gqa-rot (RoPE/Add/Gather — five+ compute ops) it is
+/// corpus-relevant and untranslated — the proof fails LOUDLY there,
+/// which IS the fire analysis made executable.
+pub struct EfficientIROrderNoOpOrGap;
+
+impl Pass for EfficientIROrderNoOpOrGap {
+    fn name(&self) -> &'static str {
+        "VPU.EfficientIROrder"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/VPU/transforms/passes/efficient_ir_order.cpp (518 l) — reorderOperationsInVFBlock + the compute-op/concat reorders (:70-90, :267)"
+    }
+    fn run(&mut self, ctx: &mut IrContext, _pc: &PassContext) -> Result<(), PassError> {
+        if at_most_one_compute_op_and_no_concat(ctx) {
+            return Ok(());
+        }
+        Err(PassError {
+            pass: "VPU.EfficientIROrder",
+            message: format!(
+                "the no-op proof broken: >1 SW/NCE compute op (or a Concat) — the reorder \
+                 fires here and is untranslated; reference: {}",
+                self.reference()
+            ),
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The pipeline driver (run until the first loud member)
+// ---------------------------------------------------------------------------
+
+/// Run the pipeline over `ctx` — every member must succeed; the loud
+/// gaps/no-op-proof failures surface as errors (the honest chain form).
+pub fn run_vpu_default_hw_pipeline(
+    entries: &mut [VpuEntry],
+    ctx: &mut IrContext,
+    pc: &PassContext,
+) -> Result<(), PassError> {
+    for e in entries.iter_mut() {
+        e.run(ctx, pc)?;
+    }
+    Ok(())
+}
+
+/// The structural-chain form: run until the FIRST loud member, returning
+/// its name (the binding constraint) — used by the gate to pin where the
+/// corpus stops today.
+pub fn run_until_first_loud_member(
+    entries: &mut [VpuEntry],
+    ctx: &mut IrContext,
+    pc: &PassContext,
+) -> (usize, Result<(), PassError>) {
+    for (i, e) in entries.iter_mut().enumerate() {
+        if let Err(e) = e.run(ctx, pc) {
+            return (i, Err(e));
+        }
+    }
+    (entries.len(), Ok(()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pipeline_order_is_pinned() {
+        let names: Vec<&str> = build_vpu_default_hw_pipeline_40xx()
+            .iter()
+            .map(|e| e.name())
+            .collect();
+        // the load-bearing neighbors (the full order is the contract):
+        assert_eq!(names.first().unwrap(), &"Shave.MaterializeScratchBuffers");
+        // the SE pair sits right after the canon at :121
+        let canon2 = names.iter().position(|n| *n == "VPU.SplitSEOps").unwrap();
+        assert_eq!(names[canon2 - 1], "mlir.canonicalizer");
+        // AdjustMemorySpace sits right before OptimizeSharedInputCopyForConcat
+        let ams = names
+            .iter()
+            .position(|n| *n == "VPU.AdjustMemorySpace")
+            .unwrap();
+        assert_eq!(names[ams + 1], "VPU.OptimizeSharedInputCopyForConcat");
+        // the workloads four are contiguous, before the canon at :173
+        let split = names
+            .iter()
+            .position(|n| *n == "VPU.SplitNCEOpsOntoWorkloads")
+            .unwrap();
+        assert_eq!(
+            &names[split..split + 4],
+            &[
+                "VPU.SplitNCEOpsOntoWorkloads",
+                "VPU.CorrectNCEWorkloads",
+                "VPU.ComputeNCEInputWorkloads",
+                "VPU.ShiftOutputWorkloadsForHalo",
+            ]
+        );
+        // the last member is OutlineEntireMainContent (ON by default)
+        assert_eq!(names.last().unwrap(), &"VPU.OutlineEntireMainContent");
+        // TilingStrategyAssignment < ConvolutionSplitOverInputChannel
+        // < WrapVerticalFusionRegion (the tiling-pipeline flatten)
+        let tsa = names
+            .iter()
+            .position(|n| *n == "VPU.TilingStrategyAssignment")
+            .unwrap();
+        assert_eq!(names[tsa + 1], "VPU.ConvolutionSplitOverInputChannel");
+        assert_eq!(names[tsa + 2], "VPU.WrapVerticalFusionRegion");
+    }
+
+    #[test]
+    fn member_kinds_are_counted() {
+        let entries = build_vpu_default_hw_pipeline_40xx();
+        let n = entries.len();
+        let gaps = entries
+            .iter()
+            .filter(|e| matches!(e, VpuEntry::Gap(_)))
+            .count();
+        let passes = entries
+            .iter()
+            .filter(|e| matches!(e, VpuEntry::Pass(_)))
+            .count();
+        // the wave-7 pinned flatten: 80 members — 3 loud gaps
+        // (TilingStrategyAssignment, OutputPipelineTiling, ApplyTiling),
+        // 2 translated members (AdjustMemorySpace +
+        // EfficientIROrder-as-no-op-or-gap) + the canonicalizer slots;
+        // ConvertOpToDMAForPerformantExecution is a no-op-or-loud proof
+        // member (all five pattern roots are VPU.Gather/GatherDMA)
+        assert_eq!(n, 80, "the flattened member count");
+        assert_eq!(gaps, 3);
+        assert!(passes >= 2);
+    }
+
+    #[test]
+    fn noop_proof_fails_loudly_when_the_trigger_appears() {
+        let mut ctx = crate::vpux::ir::IrContext::default();
+        let mb = ctx.module_block();
+        let mut b = crate::vpux::ir::OpBuilder::new(&mut ctx);
+        let (_f, body) = b.create_with_body(OpName::new("func", "func"), vec![], vec![], mb);
+        let ty = crate::vpux::ir::types::NdType::new(
+            crate::vpux::ir::types::Shape(vec![2, 3]),
+            crate::vpux::ir::types::DimsOrder::from_num_dims(2),
+            crate::vpux::ir::types::ElemType::F16,
+            crate::vpux::ir::MemoryKind::DDR,
+        );
+        b.create(OpName::new("VPU", "NCEEltwise"), vec![], vec![ty], body);
+        let p = ProvenNoOpPass {
+            id: "VPU.DetectInPlaceEltwise",
+            citation: "test",
+            condition: NoOpCondition::AbsentOp("VPU", "NCEEltwise"),
+        };
+        assert!(p.verify(&ctx).is_err(), "the proof must break loudly");
+        let err = p.verify(&ctx).unwrap_err();
+        assert!(err.message.contains("no-op proof broken"));
+    }
+}
