@@ -1278,3 +1278,48 @@ identification. **docs/expf-pins.md is the full report.**
 - The DPU GEMV summation order measured (~0.1%/element 1-ulp class on
   fractional multi-term rows; no simple candidate order fits — the
   constraint analysis and probe hooks are the follow-up entry).
+
+## Stage 17-int4 — THE NATIVE INT4 COMPRESSED-WEIGHT FORMAT (KG-table class)
+
+**LANDED (2026-11-29, offline-analysis path — NO hardware this session;
+the hardware gates are recorded follow-ups).** The NPU40XX KG-table
+int4 weight format derived compiler-as-oracle (the zgroup-stage vcl
+method, harness /tmp/opencode/zoracle_i4.cpp, ten probe modes) and
+pinned BYTE-EXACTLY against the real compiler's own blob
+(`src/kg_i4_oracle_m6.bin` + `src/kg_i4.rs`). Full field tables, line
+citations and the negative results: **docs/dpu-field-derivation.md
+"The native INT4 compressed-weight format"** (this entry is the
+summary).
+
+- **The format**: wmode = I4 (3) is the ONLY register delta vs the f16
+  conv; the KG table entry's word 2 becomes the f32 PER-TENSOR weight
+  dequant scale (word 3 = bias/s, pre-divided — the PPE applies the
+  scale after the bias add); the KG data packs per-OC i4 sets
+  (align16(ceil(elems/2)) stride, HALF the f16 bytes) of two's-
+  complement nibbles (u4-zp8 code − 8), 2/byte in 16-channel
+  kk-groups with channel 2m in the LOW nibble.
+- **The honest finding on "int4-gq"**: per-GROUP (and even per-channel)
+  scales DO NOT EXIST in the NPU40XX legacy KG table — genuinely
+  per-channel quantized weights are dequantized back to f16 by the
+  compiler itself (oracle-probed, three independent probe shapes). The
+  native class is per-tensor-scale i4; f16 group scales would need a
+  different mechanism (NPU60XX's new weights-table format, or a SHAVE
+  dequant stage).
+- **Implemented**: `src/kg_i4.rs` (quantizer, packer, decode-roundtrip,
+  table builder, the byte-exact fixture pin) + the i4 weight class in
+  the M-GEMM blob emitter and CPU reference
+  (`build_dpu_mm_blob_impl`/`matmul_reference_impl` with an explicit
+  weight class; `ZEOLITE_MM_I4=1` on exec-dpu-mm). The f16 emission is
+  byte-identical to the pre-stage emission.
+- **THE HARDWARE GATES (not run — this session was barred from the
+  device)**: (1) `ZEOLITE_MM_I4=1 ZEOLITE_MM_SPEC=256x64 cargo run --
+  exec-dpu-mm` — [1,256]x[256,64] with i4 weights at scale 2^-8 vs the
+  dequantized-code reference; (2) a bias-carrying variant for the
+  bias/s model; (3) optionally ZEOLITE_MM_RANDOM for the
+  accumulation-class probe.
+- Gates this session (host-side only): 382 tests green (375 + 7: the
+  oracle fixture byte-pin, the nibble order, the stride rule, the code
+  rule, the bias pre-division, the M-GEMM i4 emission), `zeolite blob`
+  sha256 unchanged
+  (795525b2f699354495325f8232216045608c064dcd60e1f0627be7401ec46c96),
+  fmt clean.

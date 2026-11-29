@@ -992,3 +992,110 @@ the layer integration must extend the reuse mapping beyond two rounds
 streaming machinery into workload_layer.rs's own builder. The FFN at
 full width (the rung gate) is landed; the layer integration is the
 recorded follow-up.
+
+## The native INT4 compressed-weight format (stage17-int4)
+
+**The question**: what is the NPU40XX KG-table "compressed mode" for
+int4 weights — which IR weight layouts (e.g. int4-gq: i4 + group
+scales) map to which KG encodings, and how does the DPU expand int4
+into MAC operands?
+
+**Method — compiler-as-oracle** (the zgroup-stage harness pattern,
+`/tmp/opencode/zoracle_i4.cpp`): the real driver compiler (v1.39.1,
+`libopenvino_intel_npu_compiler_loader.so`, compiler id fb82376a2ea)
+driven through the vcl C ABI (LNL 0x643E → NPU4000) on OV models
+`Parameter f16 [1,16,8,8] → Conv(FQ(levels=16) weights, 3x3 pad 1) →
+Result`, with u8 act/out FakeQuantize wrappers as the
+weights-quantization retention trigger. Ten probe modes; the canonical
+blob (per-tensor u4-zp8 weights, scale 2^-2) is pinned as the fixture
+`src/kg_i4_oracle_m6.bin` and reproduced BYTE-EXACTLY by
+`src/kg_i4.rs` (the `oracle_m6_fixture_byte_exact` test).
+
+### The format (every rule double-pinned: source line + oracle bytes)
+
+| piece | rule | source |
+|---|---|---|
+| register delta | **wmode = I4 (3), tensor_mode bits 0..3 — and NOTHING ELSE**: the oracle's i4 conv invariant differs from its f16 conv twin by EXACTLY the wmode nibble (0x03350800 → 0x03350803); amode stays FP16, mpe_cfg stays 0, kernel_pad_cfg/PPE/odu_cfg verbatim | VpuInputTensorDType::I4 = 0x03, vpu_nce_hw_40xx.h:563-575; lowerToRegCommonIDUWeightsOp, lower_to_registers.hpp:274-275 (getTensorMode :95-96) |
+| MPE class | f16 activations × i4 weights is NATIVE: the MPE multiplies the f16 activation by the sign-extended i4 code; mpe_mode/mpe_cfg unchanged (the oracle carries 0) | VpuMpeActivationWeightDtype (vpu_nce_hw_40xx.h:578-588) exists for the weight side; the oracle's mpe_cfg = 0 |
+| KG table entry | 16 B per OC, count = align16(OC): `{u32 data_ptr (16-B-aligned steps); u32 0x00FFFFFF; f32 scale; f32 bias}` | WEIGHT_TABLE_NUM_ELEMENTS_PER_OC = 4 (nce_invariant.hpp:27); getWeightsTable (nce_sparsity.cpp:235-250); SPARSITY_PTR_WHEN_NO_SPARSITY (nce_sparsity.hpp:30, masked nce_sparsity.cpp:179-183) |
+| scale word | **f32 bits of the PER-TENSOR weight dequant scale** (f16 in/out: exactly wScale) — the oracle's word = 0x3E800000 (0.25) | getMultShiftFunc: rescale = wScale·inScale/outScale (nce_sparsity.hpp:96-104); arch37xx::getScale returns toHex(rescale) for FloatType inputs (nce_sparsity_converters.cpp:14-21; the NPU37XX/40XX factory, factories/nce_sparsity_converters.cpp:18-21) |
+| bias word | f32 bits of **bias / wScale** — the compiler PRE-DIVIDES the bias by the weight scale before storing, i.e. the PPE FP pipeline applies the scale AFTER the bias add: out = (acc + bias/s)·s (the derived model — the hardware gate below confirms) | getBiasFunc's isFloat path (nce_sparsity.cpp:92-99) |
+| KG data | per-OC set of IC·KY·KX i4 codes; set stride = **align16(ceil(elems/2))** bytes (the oracle: 144 elems → 72 → 80 B, ptr steps 0x50, 8-B zero tail) | VPU_WEIGHT_SET_BYTE_ALIGNMENT = 16 (nce_invariant.hpp:39); getAlignment(i4) = 32 elems (nce_invariant.cpp:135-137) |
+| the code | **clamp(round((w − low)/step), 0, 15) − 8** — the u4 zp=8 asymmetric code shifted into two's-complement i4 | changeStorageTypeToI4 (convert_weights_to_i4.cpp:159-186: offset = (storageMax+1)/2 = 8) |
+| the packing | 2 codes/byte in 16-channel kk-groups: the set is `[kk = 0..KY·KX][16 channels]`, byte m of each group holds channel **2m in the LOW nibble, 2m+1 in the HIGH** | derived from the oracle by permutation intersection over all 32 channels (uniquely pinned 144/144); NOTE: the OPPOSITE nibble order from Const's unpackSubByteData (convert_elem_type.cpp:30-55) — the NCE-facing packing is not the const-dialect unpack order |
+| variant weight_size | IC·KY·KX ELEMENTS — unchanged from f16 (the oracle's i4 conv carries 0x90 = 144, same as f16) | buildIDUWeightSet's CONV rule |
+| weight_num | align16(OC); OC<16 emits REAL tail entries stepping into zero data (the oracle's OC=8 blob: 16 entries, 16 sets) | nce_sparsity.cpp:142-153 + the mode-9 oracle |
+
+### The envelope (oracle-probed negatives — recorded so they are not retried)
+
+- **Per-channel weight scales are NOT supported**: a genuinely
+  per-channel FQ (varying bounds, zp still 8, f16-exact power-of-two
+  ranges) makes the compiler DEQUANTIZE the weights back to f16 (const
+  grows to table + OC·IC·KY·KX·2, wmode = 0; harness modes 3/5/7).
+  Only the per-tensor (or per-channel-UNIFORM, which canonicalizes to
+  per-tensor) class keeps i4 on the wire. The KG table's per-OC scale
+  word exists but the pipeline never emits a varying one for sub-byte
+  weights.
+- **IC must be a multiple of 16**: IC = 8 (the channel-expand case)
+  also dequantizes to f16 (mode 8) — the 16-channel kk-group packing
+  has no sub-16 form on this path.
+- **f16 GROUP scales do not exist in this format**: the mission's
+  "int4-gq" (i4 + per-group f16 scales) has no NPU40XX KG-table
+  representation — the legacy table is per-tensor-scale only. (The
+  NPU60XX "new weights table format" — separate scale/bias/zero-point
+  tables, f8 scale classes — is a different architecture, out of
+  scope here.)
+- **The retention trigger in OV IR terms**: the quantized-weights FQ
+  (u4, zp = 8, per-tensor) surviving the pipeline — which the harness
+  only achieved with a u8 act FQ present. With bare f16 activations
+  the SAME weights dequantize — and the mode-0 blob is then internally
+  INCONSISTENT (wmode = 0 while the table ptrs step 80-B i4 sets; the
+  mode-0 vs mode-2 blob diff is exactly the wmode byte). The sanctioned
+  emission is the mode-6 class: wmode = I4 with i4 data. The probable
+  explanation: the f16-out PPE path expects dequantized weights and
+  the quantized-out path keeps them — recorded as a compiler-internal
+  detail, not something the emitter needs to reproduce.
+
+### What is implemented vs derived-only
+
+- **Implemented** (`src/kg_i4.rs`, all host-side): the quantizer
+  (`i4_code`), the set packer/unpacker (`pack_i4_set`/`decode_i4_set`
+  — decode-roundtrip verified), the KG table entry builder
+  (`kg_table_entry`), the byte-exact oracle fixture pin, and the i4
+  weight class in the M-GEMM blob emitter
+  (`build_dpu_mm_blob_impl(.., Some(scale))` — the KG data halves, the
+  table scale word, the wmode delta; `matmul_reference_impl` models
+  the dequantized-code numerics). Selected by `ZEOLITE_MM_I4` on
+  `exec-dpu-mm`.
+- **Derived only (the hardware gates, NOT run this session)**:
+  1. `ZEOLITE_MM_I4=1 ZEOLITE_MM_SPEC=256x64 cargo run -- exec-dpu-mm`
+     — the first int4 hardware gate: [1,256]x[256,64] with i4 weights
+     (scale 2^-8), verified against the dequantized-code CPU
+     reference. The DPU-side decode model it tests: MAC on the
+     sign-extended i4 code, scale applied by the PPE FP pipeline after
+     the accumulation (out = f16(acc·s) — the bias/s pre-division
+     implies scale-after-bias; bias is 0 in this gate).
+  2. The bias/s semantics: a follow-up gate with a nonzero bias
+     (out = f16((acc + bias/s)·s)) — needs a bias-carrying emitter
+     variant (the conv emitter's KG word 3 already does this for f16).
+  3. The nibble order + wmode are byte-pinned against the real
+     compiler, so a gate failure would localize to the PPE
+     scale/bias-order model alone.
+
+### The honest gaps
+
+- The exact PPE FP-pipeline ORDER (bias-then-scale vs scale-then-bias)
+  is derived from the compiler's bias pre-division, not from hardware.
+- Whether the MPE accumulates i4×f16 products in f32 (the model) or a
+  wider/different internal class is unverified — the gate's
+  integer-code contract (codes ∈ [-8,7], integer activations) makes
+  both orders exact, so gate (1) passing does not distinguish them; a
+  fractional-input probe (ZEOLITE_MM_RANDOM) would.
+- The KG-data nibble order is pinned for the DENSE 16-multiple-IC
+  path only (the oracle's IC=16); the oracle never emits sub-16 i4
+  sets (dequantized), so no sub-16 form is derived.
+- The BTC (bit-compactor) DMA compression path (compress_weights_btc
+  .cpp — a DIFFERENT mechanism: whole constant sections ≥4 KB
+  compressed on the wire, decompressed by the DMA engine at fill
+  time) is documented here as out of scope; it composes with any
+  weight class but was not probed.
