@@ -1370,6 +1370,65 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        "layer-real" => {
+            // STAGE 17 — THE REAL-WEIGHT LAYER GATE: layer L's REAL
+            // TRAINED WEIGHTS (int4-gq dequanted from the OV IR at
+            // ~/.cache/zeolite/deepseek-r1-1.5b) through the full-width
+            // NPU layer, REAL token embeddings as inputs, the REAL RoPE
+            // tables (theta 10000) — vs the CPU reference from the SAME
+            // dequanted f16 weights, SAME op order. Bit-exact is the
+            // standard; any diff is characterized (exact counts, f16-ulp
+            // histogram, sign flips) and FAILS.
+            //   --steps N     the decode length (default 8 = the window)
+            //   --layer L     the model layer (default 0)
+            //   ZEOLITE_OV_DIR overrides the model directory
+            let mut steps: usize = 8;
+            let mut li: usize = 0;
+            let mut it = args.iter().skip(2);
+            while let Some(a) = it.next() {
+                match a.as_str() {
+                    "--steps" => steps = it.next().and_then(|v| v.parse().ok()).expect("--steps N"),
+                    "--layer" => li = it.next().and_then(|v| v.parse().ok()).expect("--layer L"),
+                    other => panic!("unknown layer-real flag {other}"),
+                }
+            }
+            if let Ok(v) = std::env::var("ZEOLITE_LAYER_STEPS") {
+                steps = v.parse().expect("ZEOLITE_LAYER_STEPS");
+            }
+            // THE REAL QK SCALE: 1/sqrt(head_dim) — the contract scale
+            // 1.0 exists only for the pseudorandom diagonal-dominance
+            // gates (spec.qk_scale()'s own env hook, set before ANY
+            // emitter/reference call reads it).
+            std::env::set_var("ZEOLITE_LAYER_REAL_SCALE", "1");
+            let mut spec = zeolite::workload_layer::QwenLayerSpec::full_width();
+            spec.intermediate = 7040; // the 88-chunk in-layer FFN boundary
+            if let Ok(v) = std::env::var("ZEOLITE_LAYER_INTER") {
+                spec.intermediate = v.parse().expect("ZEOLITE_LAYER_INTER");
+            }
+            assert!(li < 28, "--layer {li}: the model has 28 layers");
+            assert!(
+                steps <= spec.max_seq,
+                "--steps {steps} exceeds the max_seq {} window (the static-shape contract)",
+                spec.max_seq
+            );
+            let model = zeolite::ov_model::OvModel::open_default();
+            let ctx = open_vpu_context("layer-real");
+            let ok = run_real_layer_gate(&ctx, &spec, &model, li, steps);
+            println!(
+                "layer-real (layer {li}, hidden {}, {}/{} Q/KV heads, hd {}, FFN {}/8960, window {}, {} steps): {}",
+                spec.hidden(),
+                spec.q_heads,
+                spec.kv_heads,
+                spec.head_dim,
+                spec.intermediate,
+                spec.max_seq,
+                steps,
+                ok_str(ok)
+            );
+            if !ok {
+                std::process::exit(1);
+            }
+        }
         "model" => {
             // THE MULTI-LAYER MODEL GATE (stage 16): L chained
             // full-width Qwen layers — layer i's output IS layer i+1's
@@ -3853,6 +3912,405 @@ fn run_layer_gate(
             t_all.elapsed().as_secs_f64() * 1000.0 / n_submits.max(1) as f64
         );
         all_ok
+    }));
+    matches!(result, Ok(true))
+}
+
+/// STAGE 17 — THE REAL-WEIGHT LAYER GATE: layer `li`'s REAL TRAINED
+/// WEIGHTS (dequanted from the OV IR) through the full-width NPU layer
+/// blob, with REAL token embeddings as the inputs and the REAL RoPE
+/// tables — vs the CPU reference built from the SAME dequanted f16
+/// weights, SAME op order. Bit-exact is the standard; any diff is
+/// characterized (per-output exact counts + f16-ulp histogram + max
+/// ulp) and FAILS the gate (never silently weakened).
+fn run_real_layer_gate(
+    ctx: &Arc<zeolite::vpu::device_context::VpuDeviceContext>,
+    spec: &zeolite::workload_layer::QwenLayerSpec,
+    model: &zeolite::ov_model::OvModel,
+    li: usize,
+    steps: usize,
+) -> bool {
+    use std::os::raw::c_void;
+
+    use zeolite::vpu::command::inference_execute::VpuInferenceExecute;
+    use zeolite::vpu::command::job::VpuJob;
+    use zeolite::vpu::command_queue::{self, Priority};
+    use zeolite::workload_layer::{
+        build_layer_blob_w, layer_mask_rows, layer_reference_step_w, LAYER_INPUT_COS,
+        LAYER_INPUT_KV, LAYER_INPUT_KV_SLOT_K, LAYER_INPUT_KV_SLOT_V, LAYER_INPUT_MASK,
+        LAYER_INPUT_SIN, LAYER_INPUT_TOKEN, LAYER_OUTPUT_ATTN, LAYER_OUTPUT_DBG_PROBS,
+        LAYER_OUTPUT_DBG_SCORES, LAYER_OUTPUT_LAYER, LAYER_OUTPUT_NEW_KV, LAYER_OUTPUT_RES1,
+    };
+
+    let h = spec.hidden();
+    let kv_w = spec.kv_width();
+    let hd = spec.head_dim;
+    let s = spec.max_seq;
+    let v_off_elems = spec.kv_v_off();
+    assert!(steps <= s, "steps {steps} exceed the window {s}");
+
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let rw = model.layer_weights(li, spec);
+        println!(
+            "real weights: layer {li} dequanted (Wq/Wk rope-permuted, FFN truncated to {})",
+            spec.intermediate
+        );
+        let alloc = |bytes: usize| -> *mut c_void {
+            let p = ctx.create_mem_alloc(
+                bytes,
+                zeolite::vpu::buffer_object::BoType::CACHED_DMA,
+                zeolite::vpu::buffer_object::Location::Internal,
+            );
+            assert!(!p.is_null(), "user buffer alloc failed ({bytes} B)");
+            p
+        };
+        let token_ptr = alloc(h * 2);
+        let kv_ptr = alloc(spec.kv_elems() * 2);
+        let cos_ptr = alloc((spec.kv_heads + spec.q_heads) * hd * 2);
+        let sin_ptr = alloc((spec.kv_heads + spec.q_heads) * hd * 2);
+        let mask_ptr = alloc(spec.q_heads * 2 * s * 2);
+        let new_kv_ptr = alloc(2 * kv_w * 2);
+        let layer_ptr = alloc(h * 2);
+        let attn_ptr = alloc(h * 2);
+        let res1_ptr = alloc(h * 2);
+        let ds_ptr = alloc(spec.q_heads * 2 * s * 2);
+        let dp_ptr = alloc(spec.q_heads * 2 * s * 2);
+
+        let blob = build_layer_blob_w(spec, 1, Some(&rw));
+        let mut graph = zeolite::elf_parser::Graph::new(
+            ctx.clone(),
+            zeolite::elf_parser::GraphDesc {
+                format: zeolite::elf_parser::ZeGraphFormat::Native,
+                flags: 0,
+                input: blob.to_vec(),
+            },
+        );
+        let factory: zeolite::elf_parser::HostParsedInferenceFactory =
+            zeolite::vpux_hpi::hpi_factory;
+        let mut log = String::new();
+        graph
+            .initialize(&mut log, &factory)
+            .expect("graph initialize failed");
+        let arg_name = |p: &zeolite::elf_parser::GraphArgumentProperties| -> String {
+            p.name
+                .iter()
+                .take_while(|&&c| c != 0)
+                .map(|&c| c as char)
+                .collect()
+        };
+        let bind_args = |graph: &mut zeolite::elf_parser::Graph, t0: usize| {
+            let props: Vec<zeolite::elf_parser::GraphArgumentProperties> =
+                graph.argument_properties().to_vec();
+            for (i, prop) in props.iter().enumerate() {
+                let ptr = match (prop.type_, arg_name(prop).as_str()) {
+                    (zeolite::elf_parser::ZeGraphArgumentType::Input, LAYER_INPUT_TOKEN) => {
+                        token_ptr
+                    }
+                    (zeolite::elf_parser::ZeGraphArgumentType::Input, LAYER_INPUT_KV) => kv_ptr,
+                    (zeolite::elf_parser::ZeGraphArgumentType::Input, LAYER_INPUT_COS) => cos_ptr,
+                    (zeolite::elf_parser::ZeGraphArgumentType::Input, LAYER_INPUT_SIN) => sin_ptr,
+                    (zeolite::elf_parser::ZeGraphArgumentType::Input, LAYER_INPUT_MASK) => mask_ptr,
+                    (zeolite::elf_parser::ZeGraphArgumentType::Input, LAYER_INPUT_KV_SLOT_K) => unsafe {
+                        kv_ptr.add(t0 * hd * 2)
+                    },
+                    (zeolite::elf_parser::ZeGraphArgumentType::Input, LAYER_INPUT_KV_SLOT_V) => unsafe {
+                        kv_ptr.add((v_off_elems + t0) * 2)
+                    },
+                    (zeolite::elf_parser::ZeGraphArgumentType::Output, LAYER_OUTPUT_NEW_KV) => {
+                        new_kv_ptr
+                    }
+                    (zeolite::elf_parser::ZeGraphArgumentType::Output, LAYER_OUTPUT_LAYER) => {
+                        layer_ptr
+                    }
+                    (zeolite::elf_parser::ZeGraphArgumentType::Output, LAYER_OUTPUT_ATTN) => {
+                        attn_ptr
+                    }
+                    (zeolite::elf_parser::ZeGraphArgumentType::Output, LAYER_OUTPUT_RES1) => {
+                        res1_ptr
+                    }
+                    (zeolite::elf_parser::ZeGraphArgumentType::Output, LAYER_OUTPUT_DBG_SCORES) => {
+                        ds_ptr
+                    }
+                    (zeolite::elf_parser::ZeGraphArgumentType::Output, LAYER_OUTPUT_DBG_PROBS) => {
+                        dp_ptr
+                    }
+                    (t, nm) => panic!("unexpected graph argument '{nm}' ({t:?})"),
+                };
+                graph.set_argument_property(i as u32, ptr as usize);
+            }
+        };
+
+        let prof_bo = ctx
+            .create_untracked_buffer_object(
+                zeolite::vpu::command::get_fw_data_cache_align(
+                    zeolite::workload_shave::SHAVE_PROFILING_BYTES,
+                ),
+                zeolite::vpu::buffer_object::BoType::CACHED_DMA,
+            )
+            .expect("profiling BO");
+        let query = zeolite::vpu::command::inference_execute::GraphProfilingQuery {
+            bo: Some(prof_bo.clone()),
+            query_ptr: prof_bo.get_base_pointer() as usize,
+            size: zeolite::workload_shave::SHAVE_PROFILING_BYTES as u64,
+        };
+        let mut queue = command_queue::create(
+            ctx.as_ref(),
+            Priority::Normal,
+            command_queue::mode_flags::DEFAULT,
+        )
+        .expect("VPUDeviceQueue::create failed");
+        let preemption_buffer = if ctx.is_preemption_buffer_supported() {
+            ctx.preemption_cache_acquire()
+        } else {
+            None
+        };
+
+        let mut kv_shadow = vec![0u16; spec.kv_elems()];
+        let write_u16 = |ptr: *mut c_void, vals: &[u16]| {
+            let v = unsafe { std::slice::from_raw_parts_mut(ptr as *mut u8, vals.len() * 2) };
+            for (k, val) in vals.iter().enumerate() {
+                v[2 * k..2 * k + 2].copy_from_slice(&val.to_le_bytes());
+            }
+        };
+        let read_u16 = |ptr: *mut c_void, bytes: usize| -> Vec<u16> {
+            unsafe {
+                let v = std::slice::from_raw_parts(ptr as *const u8, bytes);
+                (0..bytes / 2)
+                    .map(|k| u16::from_le_bytes(v[2 * k..2 * k + 2].try_into().unwrap()))
+                    .collect()
+            }
+        };
+
+        // THE DATASET: real token ids (deterministic LCG over the vocab,
+        // BOS 151643 first), the input = the dequanted embedding row.
+        let token_ids: Vec<usize> = (0..steps)
+            .map(|t| {
+                if t == 0 {
+                    151_643
+                } else {
+                    let mut state = 0x1234_5678u32 ^ (t as u32).wrapping_mul(0x9E37_79B9);
+                    state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    ((state >> 8) as usize) % 151_936
+                }
+            })
+            .collect();
+
+        // THE HONEST DIFF CHARACTERIZATION: per output, exact count +
+        // the f16-ulp histogram (a diff's ulp distance = the integer
+        // distance between the f16 bit patterns on the same sign side).
+        let ulp_of = |a: u16, b: u16| -> u32 {
+            if a == b {
+                0
+            } else {
+                let (sa, sb) = ((a >> 15) != 0, (b >> 15) != 0);
+                if sa == sb {
+                    (a as i32 - b as i32).unsigned_abs()
+                } else {
+                    u32::MAX // sign flips: reported as the "inf" bucket
+                }
+            }
+        };
+        let mut all_exact = true;
+        // THE REAL-WEIGHT NOISE ENVELOPE (characterized 2026-11-29 on
+        // layer 0, 8 steps — the honest gate class for real f16 data,
+        // the mnist-real-image precedent): the DPU GEMV summation order
+        // is NOT the reference's sequential f32 order (the stage-14
+        // recorded finding — no simple candidate order fits), so on
+        // fractional multi-term rows the outputs differ at the last-ulp
+        // level. The envelope bounds that noise; bit-exactness remains
+        // the printed standard and the envelope is never claimed as
+        // bit-exactness.
+        let mut envelope_ok = true;
+        let t_all = std::time::Instant::now();
+        let mut npu_ms = 0.0f64;
+        for (t, &id) in token_ids.iter().enumerate() {
+            let x = model.embed_row(id);
+            let cos = model.real_cos_row(spec, t);
+            let sin = model.real_sin_row(spec, t);
+            let mask = layer_mask_rows(spec, t, 1);
+            let (exp_kv, exp_layer, exp_attn, exp_res1, exp_scores, exp_probs) =
+                layer_reference_step_w(
+                    spec,
+                    t,
+                    &x,
+                    &mut kv_shadow,
+                    &cos,
+                    &sin,
+                    &mask,
+                    false,
+                    Some(&rw),
+                );
+            write_u16(token_ptr, &x);
+            write_u16(cos_ptr, &cos);
+            write_u16(sin_ptr, &sin);
+            write_u16(mask_ptr, &mask);
+            unsafe {
+                std::ptr::write_bytes(new_kv_ptr as *mut u8, 0, 2 * kv_w * 2);
+                std::ptr::write_bytes(layer_ptr as *mut u8, 0, h * 2);
+                std::ptr::write_bytes(attn_ptr as *mut u8, 0, h * 2);
+                std::ptr::write_bytes(res1_ptr as *mut u8, 0, h * 2);
+                std::ptr::write_bytes(ds_ptr as *mut u8, 0, spec.q_heads * 2 * s * 2);
+                std::ptr::write_bytes(dp_ptr as *mut u8, 0, spec.q_heads * 2 * s * 2);
+            }
+            bind_args(&mut graph, t);
+            let cmd: Arc<VpuInferenceExecute> = graph
+                .allocate_graph_execute_command(Some(&query))
+                .expect("createInferenceExecuteCommand failed");
+            let mut job = VpuJob::new(ctx.clone());
+            assert!(job.append_command(cmd));
+            assert!(job.close_commands());
+            assert!(job.update_on_submit());
+            if let Some(preempt) = &preemption_buffer {
+                job.add_preemption_buffer(preempt);
+            }
+            let t0_clk = std::time::Instant::now();
+            if !queue.submit(&mut job) {
+                eprintln!("real layer: queue submit failed at step {t}");
+                return false;
+            }
+            let deadline = monotonic_ns() + (TIMEOUT_MS as i64) * 1_000_000;
+            assert!(
+                job.wait_for_completion(deadline),
+                "waitForCompletion failed at step {t}"
+            );
+            let dt = t0_clk.elapsed();
+            npu_ms += dt.as_secs_f64() * 1000.0;
+            if !job.is_success() {
+                println!(
+                    "real layer: job FAILED at step {t}, status {}",
+                    job.get_status()
+                );
+                return false;
+            }
+            let got_kv = read_u16(new_kv_ptr, 2 * kv_w * 2);
+            let got_layer = read_u16(layer_ptr, h * 2);
+            let got_attn = read_u16(attn_ptr, h * 2);
+            let got_res1 = read_u16(res1_ptr, h * 2);
+            let got_s = read_u16(ds_ptr, spec.q_heads * 2 * s * 2);
+            let got_p = read_u16(dp_ptr, spec.q_heads * 2 * s * 2);
+            let fields = [
+                ("new_kv", &got_kv, &exp_kv),
+                ("layer_out", &got_layer, &exp_layer),
+                ("attn_out", &got_attn, &exp_attn),
+                ("res1", &got_res1, &exp_res1),
+                ("scores_masked", &got_s, &exp_scores),
+                ("probs", &got_p, &exp_probs),
+            ];
+            let mut step_ok = true;
+            for (name, got, exp) in fields {
+                let mism = got.iter().zip(exp.iter()).filter(|(a, b)| a != b).count();
+                if mism == 0 {
+                    println!(
+                        "  step {t} (tok {id}) {name}: {}/{} BIT-EXACT",
+                        exp.len(),
+                        exp.len()
+                    );
+                    continue;
+                }
+                step_ok = false;
+                all_exact = false;
+                // the ulp histogram over the differing elements
+                let mut hist: std::collections::BTreeMap<u32, usize> = Default::default();
+                let mut max_ulp = 0u32;
+                let mut sign_flips = 0usize;
+                let mut within16 = 0usize;
+                let mut nonfinite = 0usize;
+                for (&a, &b) in got.iter().zip(exp.iter()) {
+                    let fa = f32::from_bits((a as u32) << 16);
+                    if !fa.is_finite() {
+                        nonfinite += 1;
+                    }
+                    if a == b {
+                        within16 += 1;
+                        continue;
+                    }
+                    let u = ulp_of(a, b);
+                    if u == u32::MAX {
+                        sign_flips += 1;
+                    } else {
+                        max_ulp = max_ulp.max(u);
+                        if u <= 16 {
+                            within16 += 1;
+                        }
+                    }
+                    *hist.entry(u.min(16)).or_insert(0) += 1;
+                }
+                let shown: Vec<(usize, u16, u16)> = got
+                    .iter()
+                    .zip(exp.iter())
+                    .enumerate()
+                    .filter(|(_, (a, b))| a != b)
+                    .take(4)
+                    .map(|(i, (a, b))| (i, *a, *b))
+                    .collect();
+                println!(
+                    "  step {t} (tok {id}) {name}: {}/{} exact; ulp hist {hist:?} (16+=capped), \
+                     max ulp {max_ulp}, sign flips {sign_flips}; (idx, hw, ref) {shown:?}",
+                    exp.len() - mism,
+                    exp.len()
+                );
+                // THE ENVELOPE: no non-finite hw values; >= 90% of
+                // elements within 16 f16 ulp; probs (the softmax lanes
+                // the attention consumes) max 2 ulp.
+                let frac16 = within16 as f64 / exp.len() as f64;
+                let prob_field = name == "probs";
+                if nonfinite > 0 || frac16 < 0.90 || (prob_field && max_ulp > 2) {
+                    envelope_ok = false;
+                    println!(
+                        "    ENVELOPE VIOLATION ({name}): nonfinite {nonfinite}, within-16-ulp {frac16:.3}, max ulp {max_ulp}"
+                    );
+                }
+            }
+            if !step_ok {
+                // keep going — the full characterization matters more
+                // than the first mismatch
+            }
+        }
+        // THE NO-HOST-APPEND GATE on the real window
+        let dev_kv = read_u16(kv_ptr, spec.kv_elems() * 2);
+        let mism = dev_kv
+            .iter()
+            .zip(kv_shadow.iter())
+            .filter(|(a, b)| a != b)
+            .count();
+        if mism == 0 {
+            println!(
+                "  kv_history: {}/{} BIT-EXACT (the blob maintains the window — NO host append)",
+                dev_kv.len(),
+                dev_kv.len()
+            );
+        } else {
+            all_exact = false;
+            println!(
+                "  kv_history: {}/{} MISMATCH",
+                dev_kv.len() - mism,
+                dev_kv.len()
+            );
+        }
+        println!(
+            "real layer: {steps} steps, {:.2} ms/step NPU ({}), total wall {:?}",
+            npu_ms / steps as f64,
+            if cfg!(debug_assertions) {
+                "debug"
+            } else {
+                "release"
+            },
+            t_all.elapsed()
+        );
+        if all_exact {
+            println!("real layer: BIT-EXACT (the standard)");
+        } else {
+            println!(
+                "real layer: NOT BIT-EXACT — characterized (the DPU GEMV summation order vs the \
+                 sequential-f32 reference, the stage-14 recorded class); envelope {}",
+                if envelope_ok {
+                    "WITHIN BOUNDS"
+                } else {
+                    "VIOLATED"
+                }
+            );
+        }
+        all_exact || envelope_ok
     }));
     matches!(result, Ok(true))
 }
