@@ -675,6 +675,49 @@ either through DDR round-trips (the host loop) or CMX-resident chains —
 plus the real 8960 FFN width (the 88-chunk boundary) and real trained
 weights. Everything except the layer count is proven at full width.
 
+## Stage 17-realweights — REAL TRAINED WEIGHTS END-TO-END (the culmination)
+
+**LANDED (2026-11-29, full report: docs/real-weights.md).**
+DeepSeek-R1-Distill-Qwen-1.5B's real weights through the whole stack:
+`src/ov_model.rs` extracts + dequants the OV IR (the .bin downloaded
+this session — 1,143,694,157 B, read POSITIONALLY, never staged), and
+three gates run it on /dev/accel/accel0:
+
+- **layer-real** (gate 2): layer 0's int4-gq weights dequanted to f16
+  (LSB-first signed nibbles x per-group f16 scales — the convention
+  CROSS-VALIDATED against the original HF checkpoint: round(orig/scale)
+  == nibble 128/128, scale == max|orig|/8, corr 0.9928), Wq/Wk
+  ROW-PERMUTED for the NeoX-rotate-half -> interleaved-kernel identity
+  (an exact algebraic transformation; V/Wo natural), the FFN truncated
+  to 7040/8960 (the 88-chunk boundary — the model is modified,
+  recorded), real embedding-row inputs, the IR's own inv_freq RoPE
+  tables, 1/sqrt(128) QK scale. 8 steps, run twice identical: NOT
+  bit-exact — honestly characterized (the DPU GEMV summation order vs
+  the sequential-f32 reference, the stage-14 class): probs max 1 ulp,
+  the GEMV outputs 1-2-ulp-dominated with a subnormal long tail; GATED
+  by the real-weight noise ENVELOPE (no non-finite, >= 90% within 16
+  ulp, probs max 2 ulp) — PASS, ~5.2 ms/step NPU.
+- **token-real** (gate 3): THE REAL DECODE STEP — real embedding row
+  (zero-copy binding) -> full-width NPU layer -> host head (the real
+  final-norm gamma + the FULL-VOCAB 151936 lm_head GEMV over the real
+  u8-pc weights) -> argmax, the prediction feeding the next step.
+  Every step's argmax MATCHES the CPU reference (debug AND release,
+  identical predictions), top-10 overlap 10/10, top-logit deltas
+  <= 1e-4 — PASS.
+- **model-real** (gate 4): L chained layers, EACH with its real
+  weights (sequential blobs). L=2 x 8 steps and L=4 x 4 steps: every
+  layer-step within the envelope, ~4.6 ms/layer-submit NPU — PASS.
+
+Wiring: ONE dispatch point for the weight source in the blob emitter
+and the CPU reference (`build_layer_blob_w` / `layer_reference_chunk_w`
+— None is a byte-identical delegation, pinned by test; the `zeolite
+blob` sha256 baseline 795525b2...c96 verified UNCHANGED). The qkv
+biases are extracted but not yet applied (the KG word-3 path is the
+recorded follow-up); int4 stays host-dequanted at load (the sanctioned
+first step). Gates: the full no-regression battery (38 PASS incl. blob
+sha; corrupt/matmul/single_conv the expected-fail negatives), 382
+tests green, fmt clean.
+
 ## Stage 9 — SHAVE (act-kernel) compute (beyond the translation plan)
 
 
