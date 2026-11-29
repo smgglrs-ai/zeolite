@@ -836,6 +836,83 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        "token" => {
+            // THE MODEL BOOKENDS GATE (stage 16): the transformer's
+            // input and output paths completed around the full-width
+            // NPU layer — embedding lookup (HOST, zero-copy: the token
+            // input argument is bound directly at the selected row of
+            // the NPU-resident [vocab, hidden] f16 matrix) -> ONE
+            // full-width decoder layer on the NPU (weight-streamed,
+            // in-blob KV append) -> lm_head GEMV (HOST, f32) ->
+            // argmax -> the predicted token. THE DECODE STEP of the
+            // model, minus multi-layer.
+            //   --vocab V      the gate vocab (default 1000; the real
+            //                  151936 is the --scale timing test)
+            //   --hidden H     1536 (full width, default) or 256 (scaled)
+            //   --steps N      the decode length (default 8 = the window)
+            //   --scale        additionally time the lm_head GEMV at
+            //                  the REAL vocab 151936 (weights generated
+            //                  on the fly — no 466-MB matrix stored)
+            //   ZEOLITE_LAYER_STEPS / ZEOLITE_LAYER_INTER as on layer-full
+            let mut vocab: usize = 1000;
+            let mut hidden: usize = 1536;
+            let mut steps: usize = 8;
+            let mut scale = false;
+            let mut it = args.iter().skip(2);
+            while let Some(a) = it.next() {
+                match a.as_str() {
+                    "--vocab" => vocab = it.next().and_then(|v| v.parse().ok()).expect("--vocab V"),
+                    "--hidden" => {
+                        hidden = it.next().and_then(|v| v.parse().ok()).expect("--hidden H")
+                    }
+                    "--steps" => steps = it.next().and_then(|v| v.parse().ok()).expect("--steps N"),
+                    "--scale" => scale = true,
+                    other => panic!("unknown token flag {other}"),
+                }
+            }
+            if let Ok(v) = std::env::var("ZEOLITE_LAYER_STEPS") {
+                steps = v.parse().expect("ZEOLITE_LAYER_STEPS");
+            }
+            let mut spec = if hidden == 1536 {
+                zeolite::workload_layer::QwenLayerSpec::full_width()
+            } else if hidden == 256 {
+                zeolite::workload_layer::QwenLayerSpec::scaled()
+            } else {
+                panic!(
+                    "--hidden {hidden} unsupported: the layer blobs are hardware-proven at \
+                     1536 (full width) and 256 (scaled) only"
+                );
+            };
+            if hidden == 1536 {
+                // the in-layer 88-chunk FFN boundary (see layer-full)
+                spec.intermediate = 7040;
+                if let Ok(v) = std::env::var("ZEOLITE_LAYER_INTER") {
+                    spec.intermediate = v.parse().expect("ZEOLITE_LAYER_INTER");
+                }
+            }
+            assert!(
+                vocab >= 1 && vocab <= 151_936,
+                "--vocab {vocab} outside [1, 151936]"
+            );
+            assert!(
+                steps <= spec.max_seq,
+                "--steps {steps} exceeds the max_seq {} window (the static-shape contract)",
+                spec.max_seq
+            );
+            let ctx = open_vpu_context("token");
+            let ok = run_token_gate(&ctx, &spec, vocab, steps, scale);
+            println!(
+                "token (vocab {vocab}, hidden {}, {}/{} Q/KV heads, {} steps): {}",
+                spec.hidden(),
+                spec.q_heads,
+                spec.kv_heads,
+                steps,
+                ok_str(ok)
+            );
+            if !ok {
+                std::process::exit(1);
+            }
+        }
         "exec-dpu" => {
             // The DPU compute gate: build the conv blob, execute it on the
             // NCE engines, and verify the DPU-computed f16 output against
@@ -3249,6 +3326,476 @@ fn run_layer_gate(
             t_all.elapsed(),
             t_all.elapsed().as_secs_f64() * 1000.0 / n_submits.max(1) as f64
         );
+        all_ok
+    }));
+    matches!(result, Ok(true))
+}
+
+/// THE TOKEN GATE host loop (stage 16, the model bookends): the full
+/// decode step — embedding lookup (HOST, zero-copy: the `token` input
+/// argument points directly at the selected row of the NPU-resident
+/// embedding matrix, so the blob's input DMA streams exactly that row)
+/// -> the full-width layer on the NPU (in-blob KV append, host never
+/// touches the window) -> the host lm_head GEMV -> argmax. Per step the
+/// predicted token must match the CPU reference (embedding -> reference
+/// layer -> reference lm_head -> argmax); the layer outputs stay
+/// bit-exact (the layer gate's contract, re-verified); the logits are
+/// compared BOTH ways the mission demands: NPU-path vs reference-path
+/// (bit-exact — same host GEMV on bit-exact inputs) and k-ascending vs
+/// the pairwise-tree order (the honest cross-order numerics check — ulp
+/// diffs reported, prediction must agree).
+fn run_token_gate(
+    ctx: &Arc<zeolite::vpu::device_context::VpuDeviceContext>,
+    spec: &zeolite::workload_layer::QwenLayerSpec,
+    vocab: usize,
+    steps: usize,
+    scale: bool,
+) -> bool {
+    use std::os::raw::c_void;
+
+    use zeolite::bookend::{
+        argmax, embed_bits, gate_token_id, lm_head_gemv, lm_head_gemv_pairwise, lm_weight,
+    };
+    use zeolite::vpu::command::inference_execute::VpuInferenceExecute;
+    use zeolite::vpu::command::job::VpuJob;
+    use zeolite::vpu::command_queue::{self, Priority};
+    use zeolite::workload_layer::{
+        build_layer_blob, layer_cos_row, layer_mask_rows, layer_reference_chunk, layer_sin_row,
+        LAYER_INPUT_COS, LAYER_INPUT_KV, LAYER_INPUT_KV_SLOT_K, LAYER_INPUT_KV_SLOT_V,
+        LAYER_INPUT_MASK, LAYER_INPUT_SIN, LAYER_INPUT_TOKEN, LAYER_OUTPUT_ATTN,
+        LAYER_OUTPUT_DBG_PROBS, LAYER_OUTPUT_DBG_SCORES, LAYER_OUTPUT_LAYER, LAYER_OUTPUT_NEW_KV,
+        LAYER_OUTPUT_RES1,
+    };
+
+    let h = spec.hidden();
+    let kv_w = spec.kv_width();
+    let hd = spec.head_dim;
+    let s = spec.max_seq;
+    let v_off_elems = spec.kv_v_off();
+
+    let profile = if cfg!(debug_assertions) {
+        "debug"
+    } else {
+        "release"
+    };
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let alloc = |bytes: usize| -> *mut c_void {
+            let p = ctx.create_mem_alloc(
+                bytes,
+                zeolite::vpu::buffer_object::BoType::CACHED_DMA,
+                zeolite::vpu::buffer_object::Location::Internal,
+            );
+            assert!(!p.is_null(), "user buffer alloc failed ({bytes} B)");
+            p
+        };
+        // THE EMBEDDING MATRIX: [vocab, hidden] f16 in ONE NPU-visible
+        // BO — the token id selects the row by POINTER (zero-copy).
+        let embed_bytes = vocab * h * 2;
+        let embed_ptr = alloc(embed_bytes);
+        {
+            let v = unsafe { std::slice::from_raw_parts_mut(embed_ptr as *mut u8, embed_bytes) };
+            for id in 0..vocab {
+                for k in 0..h {
+                    let bits = embed_bits(id, k);
+                    let off = (id * h + k) * 2;
+                    v[off..off + 2].copy_from_slice(&bits.to_le_bytes());
+                }
+            }
+        }
+        let kv_bytes = spec.kv_elems() * 2;
+        let cos_bytes = (spec.kv_heads + spec.q_heads) * hd * 2;
+        let sin_bytes = cos_bytes;
+        let mask_bytes = spec.q_heads * 2 * s * 2;
+        let new_kv_bytes = 2 * kv_w * 2;
+        let layer_bytes = h * 2;
+        let dbg_scores_bytes = spec.q_heads * 2 * s * 2;
+        let kv_ptr = alloc(kv_bytes);
+        let cos_ptr = alloc(cos_bytes);
+        let sin_ptr = alloc(sin_bytes);
+        let mask_ptr = alloc(mask_bytes);
+        let new_kv_ptr = alloc(new_kv_bytes);
+        let layer_ptr = alloc(layer_bytes);
+        let attn_ptr = alloc(layer_bytes);
+        let res1_ptr = alloc(layer_bytes);
+        let ds_ptr = alloc(dbg_scores_bytes);
+        let dp_ptr = alloc(dbg_scores_bytes);
+
+        // ONE decode graph (m=1 — the decode-step shape).
+        let blob = build_layer_blob(spec, 1);
+        let mut graph = zeolite::elf_parser::Graph::new(
+            ctx.clone(),
+            zeolite::elf_parser::GraphDesc {
+                format: zeolite::elf_parser::ZeGraphFormat::Native,
+                flags: 0,
+                input: blob.to_vec(),
+            },
+        );
+        let factory: zeolite::elf_parser::HostParsedInferenceFactory =
+            zeolite::vpux_hpi::hpi_factory;
+        let mut log = String::new();
+        graph
+            .initialize(&mut log, &factory)
+            .expect("graph initialize failed");
+
+        let arg_name = |p: &zeolite::elf_parser::GraphArgumentProperties| -> String {
+            p.name
+                .iter()
+                .take_while(|&&c| c != 0)
+                .map(|&c| c as char)
+                .collect()
+        };
+        // point every argument at its buffer; the TOKEN input binds at
+        // the selected embedding ROW (the zero-copy lookup) and the
+        // slot anchors advance to the step's window slot
+        let bind_args = |graph: &mut zeolite::elf_parser::Graph,
+                         t0: usize,
+                         row_ptr: *mut c_void| {
+            let props: Vec<zeolite::elf_parser::GraphArgumentProperties> =
+                graph.argument_properties().to_vec();
+            for (i, prop) in props.iter().enumerate() {
+                let ptr = match (prop.type_, arg_name(prop).as_str()) {
+                    // THE EMBEDDING LOOKUP: the input DMA streams the
+                    // row this pointer selects — no copy, no gather op.
+                    (zeolite::elf_parser::ZeGraphArgumentType::Input, LAYER_INPUT_TOKEN) => row_ptr,
+                    (zeolite::elf_parser::ZeGraphArgumentType::Input, LAYER_INPUT_KV) => kv_ptr,
+                    (zeolite::elf_parser::ZeGraphArgumentType::Input, LAYER_INPUT_COS) => cos_ptr,
+                    (zeolite::elf_parser::ZeGraphArgumentType::Input, LAYER_INPUT_SIN) => sin_ptr,
+                    (zeolite::elf_parser::ZeGraphArgumentType::Input, LAYER_INPUT_MASK) => mask_ptr,
+                    (zeolite::elf_parser::ZeGraphArgumentType::Input, LAYER_INPUT_KV_SLOT_K) => unsafe {
+                        kv_ptr.add(t0 * hd * 2)
+                    },
+                    (zeolite::elf_parser::ZeGraphArgumentType::Input, LAYER_INPUT_KV_SLOT_V) => unsafe {
+                        kv_ptr.add((v_off_elems + t0) * 2)
+                    },
+                    (zeolite::elf_parser::ZeGraphArgumentType::Output, LAYER_OUTPUT_NEW_KV) => {
+                        new_kv_ptr
+                    }
+                    (zeolite::elf_parser::ZeGraphArgumentType::Output, LAYER_OUTPUT_LAYER) => {
+                        layer_ptr
+                    }
+                    (zeolite::elf_parser::ZeGraphArgumentType::Output, LAYER_OUTPUT_ATTN) => {
+                        attn_ptr
+                    }
+                    (zeolite::elf_parser::ZeGraphArgumentType::Output, LAYER_OUTPUT_RES1) => {
+                        res1_ptr
+                    }
+                    (zeolite::elf_parser::ZeGraphArgumentType::Output, LAYER_OUTPUT_DBG_SCORES) => {
+                        ds_ptr
+                    }
+                    (zeolite::elf_parser::ZeGraphArgumentType::Output, LAYER_OUTPUT_DBG_PROBS) => {
+                        dp_ptr
+                    }
+                    (t, nm) => panic!("unexpected graph argument '{nm}' ({t:?})"),
+                };
+                graph.set_argument_property(i as u32, ptr as usize);
+            }
+        };
+
+        let prof_bo = ctx
+            .create_untracked_buffer_object(
+                zeolite::vpu::command::get_fw_data_cache_align(
+                    zeolite::workload_shave::SHAVE_PROFILING_BYTES,
+                ),
+                zeolite::vpu::buffer_object::BoType::CACHED_DMA,
+            )
+            .expect("profiling BO");
+        let query = zeolite::vpu::command::inference_execute::GraphProfilingQuery {
+            bo: Some(prof_bo.clone()),
+            query_ptr: prof_bo.get_base_pointer() as usize,
+            size: zeolite::workload_shave::SHAVE_PROFILING_BYTES as u64,
+        };
+        let mut queue = command_queue::create(
+            ctx.as_ref(),
+            Priority::Normal,
+            command_queue::mode_flags::DEFAULT,
+        )
+        .expect("VPUDeviceQueue::create failed");
+        let preemption_buffer = if ctx.is_preemption_buffer_supported() {
+            ctx.preemption_cache_acquire()
+        } else {
+            None
+        };
+
+        let mut kv_shadow = vec![0u16; spec.kv_elems()];
+        let seed = std::env::var("ZEOLITE_ATTN_SEED")
+            .ok()
+            .and_then(|v| u32::from_str_radix(v.trim_start_matches("0x"), 16).ok())
+            .unwrap_or(0x1234_5678);
+        let read_u16 = |ptr: *mut c_void, bytes: usize| -> Vec<u16> {
+            unsafe {
+                let v = std::slice::from_raw_parts(ptr as *const u8, bytes);
+                (0..bytes / 2)
+                    .map(|k| u16::from_le_bytes(v[2 * k..2 * k + 2].try_into().unwrap()))
+                    .collect()
+            }
+        };
+        let write_u16 = |ptr: *mut c_void, vals: &[u16]| {
+            let v = unsafe { std::slice::from_raw_parts_mut(ptr as *mut u8, vals.len() * 2) };
+            for (k, val) in vals.iter().enumerate() {
+                v[2 * k..2 * k + 2].copy_from_slice(&val.to_le_bytes());
+            }
+        };
+
+        let mut all_ok = true;
+        let t_all = std::time::Instant::now();
+        let mut last_layer_out: Vec<u16> = Vec::new();
+        let mut lm_total = std::time::Duration::ZERO;
+        let mut npu_total = std::time::Duration::ZERO;
+        for t in 0..steps {
+            // THE EMBEDDING LOOKUP (host): the token id selects the row.
+            let id = gate_token_id(seed, t, vocab);
+            let row_ptr = unsafe { embed_ptr.add(id * h * 2) };
+            let x = read_u16(row_ptr, h * 2);
+
+            let cos = layer_cos_row(spec, t);
+            let sin = layer_sin_row(spec, t);
+            let mask = layer_mask_rows(spec, t, 1);
+            // random fractional f16 inputs (the embedding rows ARE in
+            // the expf-pin band) — no gap regeneration needed
+            let (exp_kv, exp_layer, exp_attn, exp_res1, exp_scores, exp_probs) =
+                layer_reference_chunk(
+                    spec,
+                    t,
+                    1,
+                    &[x],
+                    &mut kv_shadow,
+                    &[cos.clone()],
+                    &[sin.clone()],
+                    &mask,
+                    false,
+                );
+
+            write_u16(cos_ptr, &cos);
+            write_u16(sin_ptr, &sin);
+            write_u16(mask_ptr, &mask);
+            unsafe {
+                std::ptr::write_bytes(new_kv_ptr as *mut u8, 0, new_kv_bytes);
+                std::ptr::write_bytes(layer_ptr as *mut u8, 0, layer_bytes);
+                std::ptr::write_bytes(attn_ptr as *mut u8, 0, layer_bytes);
+                std::ptr::write_bytes(res1_ptr as *mut u8, 0, layer_bytes);
+                std::ptr::write_bytes(ds_ptr as *mut u8, 0, dbg_scores_bytes);
+                std::ptr::write_bytes(dp_ptr as *mut u8, 0, dbg_scores_bytes);
+            }
+
+            bind_args(&mut graph, t, row_ptr);
+            let cmd: Arc<VpuInferenceExecute> = graph
+                .allocate_graph_execute_command(Some(&query))
+                .expect("createInferenceExecuteCommand failed");
+            let mut job = VpuJob::new(ctx.clone());
+            assert!(job.append_command(cmd));
+            assert!(job.close_commands());
+            assert!(job.update_on_submit());
+            if let Some(preempt) = &preemption_buffer {
+                job.add_preemption_buffer(preempt);
+            }
+            let t0_clk = std::time::Instant::now();
+            if !queue.submit(&mut job) {
+                eprintln!("token: queue submit failed at step {t}");
+                return false;
+            }
+            let deadline = monotonic_ns() + (TIMEOUT_MS as i64) * 1_000_000;
+            assert!(
+                job.wait_for_completion(deadline),
+                "waitForCompletion failed at step {t}"
+            );
+            let dt_npu = t0_clk.elapsed();
+            npu_total += dt_npu;
+            if !job.is_success() {
+                println!("token: job FAILED at step {t}, status {}", job.get_status());
+                return false;
+            }
+
+            let got_kv = read_u16(new_kv_ptr, new_kv_bytes);
+            let got_layer = read_u16(layer_ptr, layer_bytes);
+            let got_attn = read_u16(attn_ptr, layer_bytes);
+            let got_res1 = read_u16(res1_ptr, layer_bytes);
+            let got_s = read_u16(ds_ptr, dbg_scores_bytes);
+            let got_p = read_u16(dp_ptr, dbg_scores_bytes);
+            let fields = [
+                ("new_kv", &got_kv, &exp_kv),
+                ("layer_out", &got_layer, &exp_layer),
+                ("attn_out", &got_attn, &exp_attn),
+                ("res1", &got_res1, &exp_res1),
+                ("scores_masked", &got_s, &exp_scores),
+                ("probs", &got_p, &exp_probs),
+            ];
+            let mut step_ok = true;
+            for (name, got, exp) in fields {
+                let mism = got.iter().zip(exp.iter()).filter(|(a, b)| a != b).count();
+                if mism > 0 {
+                    println!(
+                        "  step {t} {name}: {}/{} MISMATCH",
+                        exp.len() - mism,
+                        exp.len()
+                    );
+                    step_ok = false;
+                }
+            }
+            last_layer_out = got_layer.clone();
+
+            // THE lm_head (host) + argmax: the decode step's output.
+            let t_lm = std::time::Instant::now();
+            let logits = lm_head_gemv(h, vocab, &got_layer);
+            let dt_lm = t_lm.elapsed();
+            lm_total += dt_lm;
+            let pred = argmax(&logits);
+            // the reference path: same GEMV on the reference layer_out.
+            let ref_logits = lm_head_gemv(h, vocab, &exp_layer);
+            let ref_pred = argmax(&ref_logits);
+            let logits_bitexact = logits
+                .iter()
+                .zip(ref_logits.iter())
+                .filter(|(a, b)| a == b)
+                .count();
+            // the honest cross-order check (gate (b)): pairwise tree vs
+            // k-ascending — ulp diffs reported, prediction must agree.
+            let pw = lm_head_gemv_pairwise(h, vocab, &got_layer);
+            let pw_pred = argmax(&pw);
+            let ulp_diffs = logits
+                .iter()
+                .zip(pw.iter())
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+            if pred != ref_pred || pred != pw_pred {
+                println!(
+                    "  step {t}: PREDICTION MISMATCH npu={pred} ref={ref_pred} pairwise={pw_pred}"
+                );
+                step_ok = false;
+            }
+            if logits_bitexact != vocab {
+                println!(
+                    "  step {t}: logits {}/{} bit-exact vs reference path",
+                    logits_bitexact, vocab
+                );
+            }
+            if step_ok {
+                println!(
+                    "  step {t}: token {id} -> predicted {pred} (ref {ref_pred}); layer \
+                     bit-exact, logits {logits_bitexact}/{vocab} bit-exact, cross-order \
+                     {ulp_diffs} ulp diffs (pred stable); npu {dt_npu:?} + lm_head \
+                     {:.3} ms ({profile})",
+                    dt_lm.as_secs_f64() * 1000.0
+                );
+            } else {
+                all_ok = false;
+            }
+        }
+
+        // THE NO-HOST-APPEND GATE (as the layer gate): the device window
+        // vs the reference window — bit-exact.
+        let dev_kv = read_u16(kv_ptr, kv_bytes);
+        let mism = dev_kv
+            .iter()
+            .zip(kv_shadow.iter())
+            .filter(|(a, b)| a != b)
+            .count();
+        if mism == 0 {
+            println!(
+                "  kv_history: {}/{} BIT-EXACT (the blob maintains the window — NO host append)",
+                dev_kv.len(),
+                dev_kv.len()
+            );
+        } else {
+            println!(
+                "  kv_history: {}/{} MISMATCH",
+                dev_kv.len() - mism,
+                dev_kv.len()
+            );
+            all_ok = false;
+        }
+        let n_steps = steps.max(1);
+        println!(
+            "  full decode step: THE PIPELINE is npu {:.2} ms/step (submit+wait) + host \
+             lm_head {:.2} ms/step at vocab {vocab} = {:.2} ms/step ({profile}); the {:.2} \
+             ms/step wall additionally carries the CPU reference + cross-order verification",
+            npu_total.as_secs_f64() * 1000.0 / n_steps as f64,
+            lm_total.as_secs_f64() * 1000.0 / n_steps as f64,
+            (npu_total + lm_total).as_secs_f64() * 1000.0 / n_steps as f64,
+            t_all.elapsed().as_secs_f64() * 1000.0 / n_steps as f64,
+        );
+
+        // THE SCALE TEST (not a correctness gate — a timing
+        // measurement): the lm_head GEMV at the REAL Qwen vocab 151936.
+        // Two passes, honestly labeled: ON-THE-FLY (the LCG weight
+        // generation dominates — the no-storage upper bound) and STORED
+        // (a real [151936, 1536] f16 matrix in host RAM, 466 MB — the
+        // real system's weight streaming).
+        if scale {
+            let x = &last_layer_out;
+            let t_big = std::time::Instant::now();
+            let big = lm_head_gemv(h, 151_936, x);
+            let dt = t_big.elapsed();
+            let w_bytes = 151_936usize * h * 2;
+            println!(
+                "  lm_head @ vocab 151936, on-the-fly weights: {:.1} ms ({profile}), \
+                 argmax {}, {:.2} GB/s effective ({w_bytes} B f16, LCG-bound)",
+                dt.as_secs_f64() * 1000.0,
+                argmax(&big),
+                w_bytes as f64 / dt.as_secs_f64() / 1e9
+            );
+            // the stored pass: materialize the f16 matrix once (the
+            // dyadic contract is f16-exact — lossless), then time the
+            // pure streaming GEMV against it. f16->f32 goes through a
+            // 64K-entry LUT (the software bit conversion is the
+            // bottleneck otherwise — the honest streaming-rate
+            // measurement needs conversion off the critical path, the
+            // F16C-class fast path of a real runtime).
+            let mut wmat: Vec<u16> = vec![0u16; 151_936 * h];
+            for v in 0..151_936usize {
+                for k in 0..h {
+                    wmat[v * h + k] =
+                        zeolite::workload_dpu::f32_to_f16_bits_generic_pub(lm_weight(v, k));
+                }
+            }
+            let mut lut = vec![0.0f32; 65536];
+            for i in 0..65536usize {
+                lut[i] = zeolite::workload_dpu::f16_bits_to_f32_pub(i as u16);
+            }
+            let xf: Vec<f32> = x.iter().map(|&b| lut[b as usize]).collect();
+            let t_st = std::time::Instant::now();
+            let n_threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+            let chunk = (151_936 + n_threads - 1) / n_threads;
+            let results: Vec<(usize, f32)> = std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..n_threads)
+                    .map(|ti| {
+                        let lo = ti * chunk;
+                        let hi = (lo + chunk).min(151_936);
+                        let wmat = &wmat;
+                        let lut = &lut;
+                        let xf = &xf;
+                        scope.spawn(move || {
+                            let mut best_v = 0usize;
+                            let mut best = f32::NEG_INFINITY;
+                            for v in lo..hi {
+                                let mut acc = 0.0f32;
+                                let row = &wmat[v * h..(v + 1) * h];
+                                for k in 0..h {
+                                    acc += lut[row[k] as usize] * xf[k];
+                                }
+                                if acc > best {
+                                    best = acc;
+                                    best_v = v;
+                                }
+                            }
+                            (best_v, best)
+                        })
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            let (best_v, _) = results
+                .into_iter()
+                .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap())
+                .unwrap();
+            let dt2 = t_st.elapsed();
+            println!(
+                "  lm_head @ vocab 151936, stored 466-MB f16 matrix, multithreaded: {:.1} ms ({profile}), \
+                 argmax {best_v}, {:.2} GB/s of weight streaming — the real system's \
+                 per-step lm_head cost class",
+                dt2.as_secs_f64() * 1000.0,
+                w_bytes as f64 / dt2.as_secs_f64() / 1e9
+            );
+        }
         all_ok
     }));
     matches!(result, Ok(true))

@@ -4,6 +4,7 @@
 
 pub mod bench;
 pub mod bo;
+pub mod bookend;
 pub mod cmd;
 pub mod device;
 pub mod elf;
