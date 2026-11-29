@@ -12,8 +12,11 @@
 //! docs/vpux-wave3-report.md).
 
 pub mod async_deps_info;
+pub mod barrier_info;
+pub mod control_edge_generator;
 pub mod control_edges;
 pub mod cycle_cost_info;
 pub mod execution_group_analysis;
+pub mod feasible_memory_scheduler;
 pub mod linear_scan;
 pub mod partitioner;
