@@ -1,228 +1,251 @@
-# vpux wave 4 IE — session report (wave-4 session 3, 2026-11-29)
+# vpux wave 4 IE — session report (wave-4 session 4, 2026-11-29)
 
-The layout passes session (session 2's recorded next-session list,
-priority order): **adjust-layouts TRANSLATED** with its full
-interface/NCE substrate, **transpose-to-permute-cast TRANSLATED** (the
-pinned member immediately before it, required for the layout gate to be
-meaningful), and **the canonicalizer fold hooks LANDED** at their four
-pinned `mlir.canonicalizer` sites — the hook surface the layout chain
-provably needs (ConvertConstToAttr + the Reshape/Convert/Reorder folds).
-propagate-transpose and propagate-affine-reshape remain recorded gaps
-with the no-op analysis extended (see (c)). All commits green
-(`cargo test` 669, fmt, `zeolite blob` sha256 795525b2…c96 unchanged).
+The IE-tail session (session 3's handoff list, in order): **MatMulInputsTo2d
+TRANSLATED** (with the wave-5-blocked `VPU::MatMulOp::isSupported`
+translated passes-locally — and the discovery that it is provably
+always-false), **the greedy driver + propagate-transpose TRANSLATED** (a
+proven corpus no-op at pattern granularity — plus a real driver bug fix
+it exposed), **the remaining canonicalizer hooks LANDED** (FuseReshapes,
+ConvertToAffineReshape, the three Transpose patterns — ConvertToAffineReshape
+FLIPPED propagate-affine-reshape from proven-no-op to corpus-relevant),
+and **optimize-reorders LANDED** (the driver + FuseReorders +
+ReorderWithLayer + ReorderWithHWEltwise; 13 patterns as loud gates). All
+commits green (`cargo test` 709, fmt, `zeolite blob` sha256
+795525b2…c96 unchanged).
 
-## (a) Per-pass status
+## (a) Per-item status
 
-### adjust-layouts — TRANSLATED (adjust_layouts.cpp, 146 l)
+### 1. MatMulInputsTo2d — TRANSLATED (batch_op_processing.rs)
 
-The pass proper is a partial conversion: the target marks every op
-dynamically legal iff its (already-inferred) layout info has no changes
-(`!orderInfo.hasChanges()`), `IE::ReorderOp` legal; the single
-`LayerRewriter` (an `OpInterfaceRewritePattern<LayoutInfoOpInterface>`)
-queries `getLayoutInfo`, runs `inferLayoutInfo`, and per differing
-input/output inserts a Reorder (`adjust_layouts_utils.cpp:24-62`:
-insertReorderForInput at `reorder_in_{i}` locs, changeDimsOrder +
-insertReorderForOutput at `reorder_out`). The op is modified IN PLACE
-(startOpModification) — never replaced.
+The pass is the `batch-op-processing-pipeline-rewriter-executor`
+(batch_op_processing_pipeline_executor.cpp:59-70): its strategy registers
+THREE rewriter sets (factories/batch_op_processing_pipeline_strategy_
+getter.cpp:11-21), merged benefit-ordered and run through
+`applyPatternsGreedily` (dynamic_rewriter_executor.cpp:199-229).
+Benefit order (utils/passes.cpp:22-38, getBenefitLevels(5)=[4,3,2,1,0]):
 
-The load-bearing substrate it required (all new this session,
-`src/vpux/dialect/layout_info.rs`):
+- **SwapInputsConverter** (:730-789, benefit 4) — fully translated.
+- **ReshapeNDInputConverter** (:584-701, benefit 3) — fully translated.
+- **MatMulOpConverter** (:450-564, benefit 2) — fully translated,
+  including `sliceTensor` (:62-109) and the DEAD
+  `VPU::MatMulOp::isSupported`/transpose_b branch (see below).
+- EliminateReshapeRoundtripInSDPA + PropagateOpThroughBatchConcat — loud
+  matcher gates (`BATCH_OP_GAPS`): every pattern of both sets needs an
+  `IE.Concat` in a producer position and NO Concat exists in the corpus
+  (the executor pre-checks it).
 
-- **LayerDataInfo/LayerLayoutInfo** (IE/IR/ops_interfaces.cpp:395-450 +
-  ops_interfaces.hpp:35-130) — the per-input/output DimsOrder vectors
-  with change tracking and the rank-check throws.
-- **The layout model table** — the IE ops do NOT declare
-  `LayoutInfoOpInterface` in tablegen; the models are EXTERNAL,
-  registered by `redirectLayoutOpInterfacesForIE`
-  (NPU37XX/dialect/VPU/IR/layout_info.cpp:677-912, registered for NPU40XX
-  through `VPU::arch37xx::registerLayoutInfoOpInterfaces`,
-  NPU40XX/interfaces_registry.cpp:42). The table transcribes the
-  static-model families (SameAny / SameInOutAny / SameInOutDefault /
-  Default / SameInOutSpecific / SameMultipleSpecific / NCHW-NHWC /
-  conv-SW / NHWC-fill — layout_utils.hpp:125-652 +
-  layout_utils.cpp:154-351) and the HW-wrapped NCE ops
-  (Add/Multiply/Subtract, Convolution/GroupConv/TransposedConv,
-  MaxPool/MaxPool8/AvgPool, ReduceMean/ReduceSum, Pad — :854-911) as
-  `LayoutInfoOpModelForHW<Op, SW, HW>` dispatches.
-- **The HW/SW gate**: `canBeExecutedOnNCE` (layout_utils.hpp:100-118) →
-  `VPU::NCEInvariant::isSupported` (nce_invariant.cpp:343-405 — the
-  TypeSwitch; NOTE Multiply is NOT in it, #E157147) →
-  `isNCEEltwiseSupported` (eltwise_utils.cpp:19-137: 4D, same-shape,
-  batch-1, f16-f16 for the pure-float path) and `isSupportedConv` →
-  `isNCEConvSupported` (conv_utils.cpp:43-135) with the NPU40XX
-  constraints (maxKernelSize = arch37xx::DPU_MAX_KERNEL_SIZE = 11,
-  NCE_MAX_STRIDE_SIZE = 8, verifyPads ≤ K/2). The quantized branches
-  (per-axis/per-tensor) are loud errors — no quantized ElemType exists
-  on the substrate yet.
-- **The specialized models are LOUD gaps**
-  (`SPECIALIZED_MODELS_NOT_TRANSLATED`): MVN/MVN6, the Reduce* family,
-  Squeeze/Unsqueeze, AffineReshape, RegionYolo, TopK, LSTMSequence,
-  Interpolate, Roll, SpaceToDepth, YuvToRgb, FlashSDPA — an op reaching
-  the pass with one of these models fails naming the op (never a silent
-  no-interface treatment). None are in the corpus.
+**The wave-5-blocked surface, resolved**: the ledger's blocker citation
+(nce_matmul.cpp:177-207) was WRONG — that is
+`VPU::NCEMatMulOp::isSupported`, the NCEInvariant consumer. The actual
+call (matmul_inputs_to_2d.cpp:456) is `VPU::MatMulOp::isSupported`
+(matmul.cpp:137-140 → the anonymous-namespace `isSupported` :98-129),
+whose `supportedHeightWidthConfigs` set is EMPTY ("The list is empty for
+now, as the operation has efficient DPU support", :121-125) — so
+isSupported returns FALSE for every input on every arch past the gates,
+the transpose_b branch is dead code (translated faithfully, unit-pinned),
+and NO wave-5 dependency actually existed. The function lives
+passes-locally with a `// WAVE-5 RECONCILE:` note (the vpu dialect should
+absorb it).
 
-Corpus outcome: **mnist-12 +9 Reorder** (2 NCE convs × {reorder_in_0
-NCHW→NHWC, reorder_in_1 OIYX→OYXI, reorder_out} + the NCE-eligible
-fc-bias Add × 3); **zdec2 +12 Reorder** (the 4 same-shape f16 4D
-RoPE-position Adds × 3 — the broadcast bias Adds and MaxPool8 stay SW,
-Multiply is not in the TypeSwitch). The conv-bias Adds prove the
-broadcast reject (eltwise_utils.cpp:33-36) fires on the real corpus IR.
+Also fixed en route: `clone_matmul` now RE-INFERS the result type
+(matmul.hpp:34-39 `inferReturnTypes` — it was copying the original's;
+`matmul_result_shape` from the IE matmul.cpp:17-24 doc rules).
 
-### transpose-to-permute-cast — TRANSLATED (120 l)
+Corpus: **zdec2 FIRES** — the four 4D-no-batch attention matmuls
+(qk/pv × 2 layers, [1,2,8,64]×[1,1,64,8] and [1,2,8,8]×[1,1,8,64])
+collapse to 2D×2D via ReshapeNDInputConverter (+3 Reshape each; the 13
+FFN/fc matmuls are a fixpoint). mnist/m4 (2D×2D), gqa (no MatMul left),
+rope: no-op.
 
-`deduceInverseOrder` (transpose_op_utils.cpp:23-56 — the worked example
-is the unit test), the converter (Transpose → PermuteCast(dstOrder,
-memPerm=minor-identity) → Reorder(origOutOrder)), the partial conversion
-making TransposeOp illegal. `PermuteCastOp`'s result type follows
-`VPU::inferPermuteReturnTypes` (type_infer.cpp:139-165:
-outShape = dstOrder.toLogicalOrder(inMemShape) — NOT a plain order
-swap; the first draft got this wrong and the gate caught it).
-The Transpose order resolution transcribes the shared `getOrder`
-(transpose.cpp:22-55): attr form OR const-operand form (the imported
-shape), never both, empty const = reversed dims.
+### 2. propagate-transpose + the greedy driver — TRANSLATED (propagate_transpose.rs)
 
-### The canonicalizer fold hooks — LANDED (the mission's item 4, first installment)
+`apply_patterns_greedily` (drivers.rs, GreedyPatternRewriteDriver.cpp:
+436-478 — the bounded-fixpoint substrate form, maxIterations) landed
+FIRST (the executor needed it). propagate_transpose.cpp (993 l) carries
+ten patterns; four are fully translated (the ones whose root ops exist
+on the corpus):
 
-`mlir.canonicalizer` now runs at its four pinned sites (PostImport
-:205, pre-LowPrecision :257, AdjustLayout :219/:224, optimize-reorders
-tail) carrying:
+- MoveThroughSoftmax (:58-82, the axis remap through the permutation)
+- MoveTransposeThroughMultiply (:272-415, both the broadcast/vector and
+  same-shape paths) + `createOrFold<TransposeOp>`
+- MoveThroughOneInputEltwise (:435-469, with the IE_EltwiseOp trait
+  census from ops_interfaces.td:347)
+- MoveThroughAttentionDMA (:889-930, with isWHSwappingTranspose
+  transpose_op_utils.cpp:43-61 + isAttentionVTransposed
+  infer_output_shape.cpp:1080-1089)
 
-- **ConvertConstToAttr** (transpose.cpp:120-152) — the hook the layout
-  chain provably needs: without it the corpus Transposes keep their
-  order as const operands and `deduceInverseOrder`'s getOrderValue read
-  has nothing to see. Folds the const into the `order` attr
-  (".const_to_attr" loc), the orphaned order consts DCE'd.
-- **The fold hooks session 2 transcribed for createOrFold**, now
-  applied as canonicalizer folds: `IE::ReshapeOp::fold`
-  (reshape.cpp:123-137 — identity + const), `IE::ConvertOp::fold`
-  (convert.cpp:59-68), `IE::ReorderOp::fold` (reorder.cpp:73-85).
-- **Trivially-dead erasure** (the greedy driver's dead-op seeding).
-- Driver form: bounded fixpoint over pre-order walks (the reference's
-  worklist ORDER can differ when several patterns match one op across
-  rounds — recorded judgment; the wired hooks are non-overlapping).
+The six root-absent patterns (MoveThroughSlice, MoveThroughEltwise-
+Generic<AvgPool>, MoveConcatThroughTranspose, MoveTransposeThroughRMS,
+MoveThroughScatterUpdate) plus MoveTransposeAffineReshapeThroughAdd (the
+727-l common rewriter) are loud `RootedGate`s whose first match gates
+are translated (`PROPAGATE_TRANSPOSE_GAPS`).
 
-**Recorded gaps** (`HOOK_GAPS`): FuseTransposes,
-ConvertTrivialTransposeToReshape, CollapseMutualTransposes (the other
-three Transpose patterns), FuseReshapes, ConvertToAffineReshape (the
-Reshape patterns — NOTE ConvertToAffineReshape is what would make
-propagate-affine-reshape corpus-relevant), ConvertOp's patterns, and
-the const-dialect dataflow + per-op canonicalizers of the remaining ~100
-IE ops. The pass does strictly less than the reference at every site —
-the gate pins the resulting inventories as the current contract.
+**The driver bug this exposed**: `collect_ops_for_patterns` dropped
+root-None (OpTrait/OpInterface) patterns' ops in mixed sets — `any_root`
+was `roots.is_empty()` instead of any-pattern-root-None, so the trait
+pattern could NEVER fire. Fixed.
 
-### The pinned pipeline — expanded through the whole AdjustLayout stage
+**Corpus no-op, PROVEN at pattern granularity** (gate-derived, the
+session-3 reach analysis now enforced): zdec2's Transposes feed
+Reshape/MatMul chains — MoveThroughSoftmax needs the SoftMax's input to
+BE the Transpose (it is the qk matmul's out_reshape), MoveTranspose-
+ThroughMultiply needs a Transpose input on the RoPE Multiplies (they
+read Adds/Swishes), MoveThroughOneInputEltwise needs an Eltwise-trait
+consumer (Reshape/MatMul are not), the RootedGates have no roots; gqa's
+pastV is a block arg (no WH-swap Transpose).
 
-`build_ie_pipeline_40xx` now encodes the M-tail (:478-507 members),
-AdjustForVPU, the inter-stage CSE, HandleHyperParameters,
-ConvertToConvolution, ReorderFakeQuantize, the :257 canonicalizer,
-ScaleShift, the 40XX LowPrecision, the late convert-shape-to-4d
-(enableShapeVerification=true), SwapViewOpAndClamp, OptimizeActivations,
-SplitAndMap, BatchTransformation, the full buildAdjustLayoutPipeline
-member list (:212-241 — swap-mvn, insert-reorder-between-layer-and-concat
-(enableForceZMajorConcat=true, passes.hpp:72-74), propagate-affine-
-reshape, propagate-transpose, uniquify-branches, canonicalizer,
-swap-transpose-concat, transpose-to-permute-cast, adjust-layouts,
-canonicalizer, the enableOptimizeReorders=true family
-(passes.hpp:69-71)), then OptimizeMemPermute/ViewLikeOps/SliceOp/
-DimensionAlignment/FinalTransformation/Shave apply. 18 translated
-entries; the rest loud gaps.
+### 3. The remaining canonicalizer hooks — LANDED (canonicalizer.rs)
 
-## (b) The integration gate table (tests/vpux_wave4_ie_check.rs)
+All five HOOK_GAPS patterns from session 3:
 
-Stages run in PINNED order over the imported corpus; every delta below
-is derived in the gate comments (the canonicalizer sites SHIFTED every
-downstream number — re-derived, not rebased):
+- **FuseTransposes** (transpose.cpp:155-203) — the composed-order fusion.
+- **ConvertTrivialTransposeToReshape** (:290-330) + `isTrivialPermute`
+  (permute_utils.cpp:12-38).
+- **CollapseMutualTransposes** (:331-386) — the
+  Transpose→trivial-Reshape→Transpose round-trip collapse (careful: the
+  trivial check reads the RESHAPE's operand/result, not the first
+  transpose's input — the first draft got this wrong and the unit test
+  caught it).
+- **FuseReshapes** (reshape.cpp:155-170).
+- **ConvertToAffineReshape** (:200-222) on the new reassociation
+  substrate: `createReassociationMap` (reshape_utils.cpp:79-183 — the
+  `MinDimension` holds a REFERENCE to the outer loop index; the do-loop's
+  `++minimum.shapeIdx` advances `inIdx`/`outIdx` of the enclosing for —
+  modeled exactly), `handleConsecutiveOnes` (:60-77), and
+  `Const::inferAffineReshapeOutputLayout` (const/utils/affine_reshape.
+  cpp:137-171). NOTE the mapping is the MERGE form the algorithm
+  produces ([[0],[1],[2],[2]] — the reference's own comment), not the
+  pretty split form.
+
+Also fixed: ConvertConstToAttr lacked a name guard — in the mixed
+pattern set it ran on Reshapes ("missed order" errors).
+
+**The consequence (honest, gate-pinned)**: ConvertToAffineReshape
+converts essentially EVERY corpus Reshape with a clear mapping — at its
+pinned position propagate-affine-reshape now sees zdec2=45 / gqa=6 /
+m4=2 / mnist=2 AffineReshapes (gate-asserted) and the 1967-l pass is
+**THE honest remainder** (see (e)).
+
+### 4. optimize-reorders — LANDED, partial (optimize_reorders.rs)
+
+The pass (optimize_reorders.cpp, 2486 l): the greedy set
+(maxIterations ×10, :2457-2458) + the cleanup set (:2464-2469) + the
+final ReorderOp canonicalization (:2471-2475), carrying:
+
+- **FuseReorders** (rewriters/reorder.td:19-25 — the ReorderOp tablegen
+  canonicalization).
+- **ReorderWithLayer** (:1574-1686, the LayoutInfoOp interface pattern
+  that absorbs a Reorder into the consumer layer) on the new
+  `searchOpConsumers`/`isPureViewOp` substrate (analysis.cpp:11-31,
+  ops_interfaces.cpp:512-514) + the Convert/Return consumer gates
+  (:1450-1470) + `isTrivialReorder` (permute_utils.cpp:340-360).
+- **ReorderWithHWEltwise** (:1710-1802) — FULLY translated (the
+  const-bias path fires on mnist's fc Add; the Reorder-input form's
+  MVN/Subtract consumer gate is why zdec2's NCE-Add reorder_outs do NOT
+  reach it — the reference's own gate, :1764-1769), with `IE.LayoutCast`
+  creation + `createOrFold<ReorderOp>` const folds.
+
+The remaining 13 patterns are loud gates with their first match gates
+translated (`OPTIMIZE_REORDERS_GAPS`): ReorderWithShapeChange×3,
+ReorderWithSubView, ExpandWithLayer, ReorderWithSplit, ReorderWithConcat,
+ReorderWithQuantCast, ReorderWithTile, ReorderWithHWAddSlice,
+ReorderWithGroupConv, ReorderWithAddAndGroupConv, ReorderWithEltwise<
+Gelu>, AdjustLayoutForReduceL2, the cleanup trio.
+
+Corpus: **zdec2 FIRES** (RO 18→15: ReorderWithLayer absorbs the
+reorder_in_0 of 3 of the 4 NCE Adds — res_attn_1, res_ffn_0/1;
+res_attn_0's chain fails the Convert/Return consumer gate); **mnist
+FIRES** (LayoutCast 0→3, RO 6→5: the HWEltwise fc-bias rewrite + a
+FuseReorders fusion).
+
+## (b) The IE-pipeline completeness statement (the corpus paths)
+
+Of the ~300-member flattened DefaultHW IE pipeline:
+
+- **Translated and corpus-exercised** (the gate runs them at their
+  pinned positions): 21 passes — variadic-split, canonicalizer ×4
+  sites, gqa→attention-dma, nce4d, reshape-matmul-inputs ×2, swish,
+  batch-op-processing (MatMulInputsTo2d), convert-precision-to-fp, CSE
+  ×2, convert-matmul-to-conv, convert-shape-to-4d ×2, propagate-
+  transpose, transpose-to-permute-cast, adjust-layouts, optimize-
+  reorders.
+- **Translated and proven corpus no-ops** (gate-asserted): decompose-
+  attention (no AttentionOp post-GQA), convert-nce-ops-to-4d, convert-
+  matmul-to-conv, reshape-matmul-inputs, the late s4d, propagate-
+  transpose (pattern-granular proof), variadic-split (+ its local DCE).
+- **Honest remainder** (untranslated, with fire analysis):
+  1. **propagate-affine-reshape** (1967 l) — CORPUS-RELEVANT since the
+     ConvertToAffineReshape landing (45/6/2/2 AffineReshapes at its
+     pinned position). THE largest single item.
+  2. **optimize-reorders, 13 gated patterns** (see OPTIMIZE_REORDERS_
+     GAPS) — none fire on the corpus today (gates prove it); the
+     ShapeChange/GroupConv families fire on other models.
+  3. The canonicalizer's ConvertOp patterns + the const-dialect
+     dataflow + the per-op canonicalizers of the remaining ~100 IE ops
+     (HOOK_GAPS).
+  4. The batch-op executor's SDPA/batch-concat rewrites (BATCH_OP_GAPS
+     — Concat-gated, corpus-absent).
+  5. propagate-transpose's six gated patterns (PROPAGATE_TRANSPOSE_
+     GAPS — root-absent or AffineReshape-of-Transpose-gated).
+  6. The O-stage tail: optimize-mempermute/channels-expand (mnist conv
+     channels), view-like-ops (zdec2 AR chains), slice-op, dimension-
+     alignment, final-transformation, Shave apply/CodeGen (wave 7), the
+     LowPrecision FQ machinery (no FQ — corpus no-op), and the ~120-pass
+     no-op long tail (matcher-cited in the inventory).
+
+## (c) The integration gate table (tests/vpux_wave4_ie_check.rs)
+
+Stages in PINNED order (the canonicalizer sites SHIFTED every downstream
+number again — re-derived, not rebased; the AR-form compositions are
+pinned by total with the created-op loc itemization, and the
+reference-dump oracle cross-check is the recorded follow-up):
 
 | stage | zdec2 | zattn-m4 | zattn-rope | zattn-gqa-rot | mnist-12 |
 |---|---|---|---|---|---|
 | PostImport: variadic-split | C 33→32 (local DCE) | — | — | — | — |
-| PostImport: canonicalizer | **C 32→24** (8 order consts fold + DCE) | — | — | — | **R 2→1, C 8→7** (fc weight const folds, shape const dies) |
+| PostImport: canonicalizer | **AR 0→8, R 8→0, T 8→6, C 32→16** (all 8 Reshapes affine-map; the 2 V-Transposes are trivial permutes chaining as_reshape→fused_with_other→AR, loc-pinned; 8 order + 8 shape-operand consts die) | — | — | — | **AR 0→1, R 2→0, C 8→6** |
 | AttentionProcessing: gqa→attention-dma | — | — | — | +1 Add/AttentionDMA, +2 Gather, −1 GQA, +4 Reshape, +2 RoPE, +1 Transpose, +2 const | — |
 | InitialTransformations: swish-fusion | Mul 4→2, Sig 2→0, Swish 0→2 | — | — | — | — |
-| AdjustPrecision: convert-precision-to-fp | no-op (all f16) | — | — | — | **C 7→13** (6 folded f16 consts; dead f32 originals stay) |
-| OperationConversion: cse | **C 24→18** (6 dup windows of the 24 survivors) | — | — | — | — |
-| ConvertToEfficientOps: convert-shape-to-4d | R 8→72, C 18→31 | R 0→4, C 1→2 | no-op (all-4D) | R 4→7, C 2→4 | **R 1→6, C 13→17** |
+| InitialTransformations: batch-op-processing | **R 0→12** (the four qk/pv matmuls collapse to 2D) | — | — | — | — |
+| AdjustPrecision: convert-precision-to-fp | no-op (all f16) | — | — | — | C 6→12 |
+| OperationConversion: cse | C 16→15 | — | — | — | — |
+| ConvertToEfficientOps: convert-shape-to-4d | **R 12→96, C 15→28** (18 lhs + 19 rhs + 27 out + target casts + 2 in, by created-op loc) | R 0→4, C 1→2 | no-op | R 4→7, C 2→4 | R 0→5, C 12→16 |
 | LateIE: convert-shape-to-4d | no-op | no-op | no-op | no-op | no-op |
-| AdjustLayout: canonicalizer | **R 72→59, C 31→18** (13 reshape_rhs const folds + 13 dead weight consts) | R 4→3, C 2→1 | — | R 7→6, C 4→2 (identity seqlens reshape + 2 dead originals) | **R 6→5, C 17→7** (fc fold + 10 dead: 6 f32 originals, the 4D rhs target, 3 orphaned pre-fold consts) |
-| AdjustLayout: transpose-to-permute-cast | **+8 PermuteCast, +8 Reorder, −8 Transpose** | — | — | +1 PC, +1 RO, −1 TR | — |
-| AdjustLayout: adjust-layouts | **RO 8→20** (4 NCE Adds × 3) | — | — | — | **RO 0→9** (2 NCE convs × 3 + 1 NCE Add × 3) |
-| AdjustLayout: post canonicalizer | no-op | — | — | — | **RO 9→6** (3 const-input Reorder folds) |
+| AdjustLayout: canonicalizer (:261) | **AR 8→45, R 96→0, C 28→15** (the AR sweep) | AR 0→2, R 4→0, C 2→1 | — | **AR 0→6, R 7→0, T 1→0**, C 4→2 | AR 1→2, R 5→0, C 16→6 |
+| AdjustLayout: propagate-transpose (:216) | no-op (pattern-granular proof) | no-op | no-op | no-op | no-op |
+| AdjustLayout: canonicalizer (:219) | no-op | no-op | no-op | no-op | no-op |
+| AdjustLayout: transpose-to-permute-cast | +6 PC, +6 RO, −6 T (the 2 V-Transposes already died) | — | — | no-op (its Transpose died at :261) | — |
+| AdjustLayout: adjust-layouts | RO 6→18 (4 NCE Adds × 3) | — | — | — | RO 0→9 |
+| AdjustLayout: post canonicalizer (:224) | no-op | — | — | — | RO 9→6 (3 const-input Reorder folds) |
+| AdjustLayout: optimize-reorders | **RO 18→15** (ReorderWithLayer × 3) | — | — | — | **LayoutCast 0→3, RO 6→5** (HWEltwise + FuseReorders) |
 
-Plus a new precondition test: **no IE.AffineReshape exists in any
-corpus entry at the AdjustLayout point** — the
-propagate-affine-reshape no-op proof, asserted so a future translator
-is forced to revisit it (ConvertToAffineReshape landing would break it).
+Final zdec2 inventory: Add 4, AffineReshape 45, Gather 1, MatMul 17,
+Multiply 2, PermuteCast 6, Reorder 15, RoPE 4, SoftMax 2, Split 2,
+Swish 2, const 15. Plus the flipped precondition test: the
+AffineReshape counts at the propagate-affine-reshape position
+(zdec2 45 / m4 2 / rope 0 / gqa 6 / mnist 2) are now gate-ASSERTED as
+the input inventory for the next session.
 
-## (c) The remaining gap ledger (what separates the IE pipeline from
-complete on the corpus paths)
+## (d) Wave-6 handoff
 
-The AdjustLayout stage members still open (in pinned order):
-
-1. **propagate-transpose** (993 l + the 727-l common rewriter file) —
-   the cancellation/propagation chain (MoveThroughSoftmax/Slice/
-   Eltwise/Multiply/Concat/RMS/ScatterUpdate/AttentionDMA +
-   MoveTransposeAffineReshapeThroughAdd). Corpus reach at its pinned
-   position (BEFORE the :219 canonicalizer, so the Transposes still
-   exist): the consumer-op matchers need a single-use Transpose input —
-   zdec2's 8 Transposes feed Reshape/MatMul chains (MoveThroughSlice
-   needs Slice, MoveConcatThroughTranspose needs Concat — absent);
-   gqa-rot's AttentionDMA has block-arg pastV (no WH-swap transpose) →
-   MoveThroughAttentionDMA cannot match. LIKELY no-op on the corpus but
-   NOT yet proven at pattern granularity — next session's first item.
-   Needs the greedy driver (applyPatternsGreedily) — the walk-driver
-   used by swish-fusion is not equivalent.
-2. **propagate-affine-reshape** (1967 l) — PROVEN corpus no-op (the
-   gate asserts the precondition); becomes relevant the moment
-   ConvertToAffineReshape (a canonicalizer gap) lands.
-3. **The canonicalizer hook gaps** (`HOOK_GAPS`) — the biggest remaining
-   MLIR-infra surface. FuseReshapes will collapse zdec2's 59-reshape
-   chains hard; ConvertToAffineReshape introduces AffineReshape;
-   FuseTransposes/CollapseMutualTransposes remove Transposes earlier
-   (changing every downstream number again). Expect another full gate
-   re-derivation when they land.
-4. **uniquify-branches** (1113 l) — patterns root at IE.ReorderOp /
-   IE.ConvertOp; at its FIRST pinned site no Reorder exists yet (they
-   appear at transpose-to-permute-cast/adjust-layouts, AFTER it) and no
-   Convert chains — no-op on the corpus by matcher; the SECOND site
-   (post-optimize-reorders) sees Reorders. Gap.
-5. **swap-mvn-with-transpose / swap-transpose-concat /
-   insert-reorder-between-layer-and-concat** — no MVN / no Concat in
-   the corpus (matcher-cited no-ops). Gaps.
-6. **The optimize-reorders family** (enableOptimizeReorders=true):
-   fuse-reshape-mvn, optimize-reorders (~1000 l — the reorder
-   fusion/cancellation chain that would eat most of the 20/9 Reorders
-   adjust-layouts just inserted), optimize-reorders-across-function-
-   calls, uniquify-branches(2), propagate-reorder-to-nce (needs
-   getAdjustConvShapeParameters — adjust_layouts_utils.cpp:209-476),
-   fuse-reorders. Gaps — the natural next-session target after
-   propagate-transpose.
-7. The rest of the O-stage tail (optimize-mempermute/channels-expand,
-   view-like-ops, slice-op, dimension-alignment, final-transformation,
-   Shave apply) + everything before AdjustLayout still gated (MatMulInputsTo2d
-   wave-5-blocked on VPU::MatMulOp::isSupported; expand-activation-channels
-   for mnist; the LowPrecision stage; the ~120-pass no-op long tail).
-
-Also recorded: the layout substrate's own follow-ups — the config
-dialect (compilation-mode attribute reads are hardcoded DefaultHW),
-quantized element types (the eltwise/conv quantized branches), and the
-SEOpInterface surface for Interpolate/Pad/Roll HW eligibility.
-
-## (d) Wave-5 handoff
-
-1. **propagate-transpose + the greedy driver** — the next session's
-   first item (993 + 727 l, pattern-granular corpus-reach proof).
-2. **The remaining canonicalizer hooks** (FuseReshapes,
-   ConvertToAffineReshape, the Transpose patterns) — each landing
-   re-derives the gate; ConvertToAffineReshape unlocks
-   propagate-affine-reshape.
-3. **The optimize-reorders family** — the payoff pass for the Reorders
-   this session started inserting.
-4. Reference-dump oracle (unchanged from session 2's handoff): the
-   developer-config IR printing needs a local npu_compiler build; if
-   wave 5 builds it, these hand-derived gate numbers get cross-checked
-   against real `IE_NPU_IR_PRINTING_FILTER` dumps — the strongest
-   possible validation of the DialectConversion + layout transcription.
-5. MatMulInputsTo2d once VPU::MatMulOp::isSupported exists (wave 5
-   opens the VPU dialect — note this session already translated the
-   NCEInvariant::isSupported CHAIN it sits behind:
-   nce_matmul.cpp:177-207 is the remaining leaf).
+1. **propagate-affine-reshape** (1967 l) — THE remainder. Its input
+   inventory is gate-pinned (see (c)); the AffineReshape dim_mapping
+   rides as the StrArray of comma-joined groups (recorded substrate
+   encoding — the first thing to reconcile is whether the pass reads
+   it back through the same form).
+2. **The reference-dump oracle** (unchanged from session 3's handoff):
+   the AR-form gate compositions (s4d +96, the :261 AR sweep) are
+   pinned by total + loc-itemization; a local npu_compiler build with
+   `IE_NPU_IR_PRINTING_FILTER` would cross-check every number in (c)
+   against real reference dumps — the strongest possible validation.
+3. The optimize-reorders gated patterns (13) — none fire on the corpus;
+   translate as models need them.
+4. The remaining canonicalizer surface (ConvertOp patterns +
+   const-dialect dataflow).
+5. The O-stage tail (channels-expand/dimension-alignment for mnist,
+   view-like-ops for the zdec2 AR chains, slice-op, final-
+   transformation) + ShaveCodeGen (wave 7).
+6. WAVE-5 RECONCILE: `vpu_matmul_is_supported` (batch_op_processing.rs)
+   should move into the vpu dialect when wave 5 lands its ops layer —
+   with the corrected citation (matmul.cpp:96-140, NOT
+   nce_matmul.cpp:177-207).

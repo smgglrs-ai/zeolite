@@ -22,13 +22,20 @@ fire — trigger op/shape absent; the citation is the matcher), **gap**
 (not yet translated — the wave-4 increment list). Entries: m4 / rope /
 gqa / zdec2 / mnist.
 
-## Status (2026-11-29, session 3)
+## Status (2026-11-29, session 4 — the IE-tail session)
 
-See docs/vpux-wave4-ie-report.md — the session-3 report: adjust-layouts
-+ transpose-to-permute-cast TRANSLATED (the layout interface table +
-the NCEInvariant HW/SW gate), the canonicalizer fold hooks landed at
-their pinned sites, the pinned pipeline expanded through the whole
-AdjustLayout stage, and the gate re-derived for every shifted number.
+See docs/vpux-wave4-ie-report.md — the session-4 report: MatMulInputsTo2d
+TRANSLATED (the batch-op-processing executor, with the wave-5-blocked
+VPU::MatMulOp::isSupported translated passes-locally — provably
+always-false, the empty supportedHeightWidthConfigs set), the greedy
+driver + propagate-transpose TRANSLATED (a PROVEN corpus no-op at
+pattern granularity), the remaining canonicalizer hooks LANDED
+(FuseTransposes / ConvertTrivialTransposeToReshape /
+CollapseMutualTransposes / FuseReshapes / ConvertToAffineReshape — which
+FLIPPED propagate-affine-reshape to corpus-relevant, now THE honest
+remainder), and optimize-reorders LANDED (the driver + FuseReorders +
+ReorderWithLayer + ReorderWithHWEltwise; 13 patterns as loud gates).
+Every gate number re-derived; see the report for the table.
 
 ## The pinned sequence
 
@@ -130,9 +137,10 @@ AdjustLayout stage, and the gate re-derived for every shifted number.
 1. **convert-shape-to-4d** — DONE ✓ (2026-11-29 session 2)
 2. **convert-precision-to-fp** — DONE ✓ (mnist const 8→14: the 6 f32 data consts fold into f16 consts; the i64 shape consts are untouched; the dead f32 originals stay)
 3. **the gqa attention chain** — DONE ✓ (convert-gqa-to-attention-dma IS the whole chain on 40XX; decompose-attention is a provable no-op post-conversion)
-4. **convert-nce-ops-to-4d** — DONE ✓ (proven corpus no-op) + **adjust-layouts — DONE ✓ (2026-11-29 session 3: the layout interface table + NCEInvariant gate + the pass; mnist +9 / zdec2 +12 Reorders)** + **transpose-to-permute-cast — DONE ✓**; propagate-transpose/propagate-affine-reshape — STILL OPEN (affine-reshape is a gate-asserted no-op; propagate-transpose is the next session's first item)
-5. **batch-op-processing (MatMulInputsTo2d)** — still open, wave-5-blocked (VPU::MatMulOp::isSupported — the NCEInvariant chain it sits behind is now translated)
-6. **the canonicalizer fold hooks** — FIRST INSTALLMENT DONE ✓ (2026-11-29 session 3: ConvertConstToAttr + the Reshape/Convert/Reorder folds + dead erasure at the 4 pinned sites); FuseReshapes/ConvertToAffineReshape/the Transpose patterns/the const-dialect dataflow — still open (HOOK_GAPS)
-7. expand-activation-channels + align-dimensions-for-dpu — open
-8. remove-view-like-ops-chain + uniquify-similar-ops — open
-9. The recorded no-op long tail — open
+4. **convert-nce-ops-to-4d** — DONE ✓ (proven corpus no-op) + **adjust-layouts — DONE ✓ (session 3)** + **transpose-to-permute-cast — DONE ✓**; **propagate-transpose — DONE ✓ (session 4: the greedy driver + all four corpus-relevant patterns; a PROVEN corpus no-op, gate-derived)**; propagate-affine-reshape — **CORPUS-RELEVANT since session 4** (ConvertToAffineReshape landed; AffineReshapes exist at its pinned position — THE honest remainder, 1967 l)
+5. **batch-op-processing (MatMulInputsTo2d)** — DONE ✓ (session 4: the executor + the three converters; VPU::MatMulOp::isSupported translated passes-locally, provably always-false; FIRES on zdec2's qk/pv matmuls)
+6. **the canonicalizer fold hooks** — DONE ✓ (session 4: ConvertConstToAttr + the Reshape/Convert/Reorder folds + FuseTransposes + ConvertTrivialTransposeToReshape + CollapseMutualTransposes + FuseReshapes + ConvertToAffineReshape; the ConvertOp patterns + the const-dialect dataflow remain in HOOK_GAPS)
+7. **optimize-reorders** — PARTIAL ✓ (session 4: the driver + FuseReorders + ReorderWithLayer + ReorderWithHWEltwise; 13 patterns as loud gates — OPTIMIZE_REORDERS_GAPS)
+8. expand-activation-channels + align-dimensions-for-dpu — open
+9. remove-view-like-ops-chain + uniquify-similar-ops — open (zdec2 AR chains may fire)
+10. The recorded no-op long tail — open
