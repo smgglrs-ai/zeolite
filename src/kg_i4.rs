@@ -242,7 +242,11 @@ mod tests {
             let oracle = &fixture[512 + oc * 80..512 + (oc + 1) * 80];
             assert_eq!(&packed[..], oracle, "OC {oc} weight set");
             // roundtrip: decode(pack(q)) == q
-            assert_eq!(decode_i4_set(&packed, 144), codes.to_vec(), "OC {oc} roundtrip");
+            assert_eq!(
+                decode_i4_set(&packed, 144),
+                codes.to_vec(),
+                "OC {oc} roundtrip"
+            );
         }
     }
 
@@ -258,8 +262,18 @@ mod tests {
         for m in 0..8 {
             let lo = (packed[m] & 0xF) as i8; // ch 2m
             let hi = ((packed[m] >> 4) & 0xF) as i8; // ch 2m+1
-            assert_eq!(lo, (2 * m as i8) & 0xF, "byte {m} low nibble = ch {}", 2 * m);
-            assert_eq!(hi, (2 * m as i8 + 1) & 0xF, "byte {m} high nibble = ch {}", 2 * m + 1);
+            assert_eq!(
+                lo,
+                (2 * m as i8) & 0xF,
+                "byte {m} low nibble = ch {}",
+                2 * m
+            );
+            assert_eq!(
+                hi,
+                (2 * m as i8 + 1) & 0xF,
+                "byte {m} high nibble = ch {}",
+                2 * m + 1
+            );
         }
         // two kk-groups: 32 elems -> 16 B, groups contiguous
         let codes2: Vec<i8> = codes.iter().cloned().chain(codes.iter().cloned()).collect();
