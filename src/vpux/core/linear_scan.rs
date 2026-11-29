@@ -400,7 +400,7 @@ use crate::vpux::ir::{IrContext, OpId, ValueId};
 
 /// linear_scan_handler.hpp: LinearScanHandler — the mlir::Value
 /// instantiation. The value identity is the arena `ValueId`.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct LinearScanHandler {
     default_alignment: AddressType,
     alive_values: std::collections::HashSet<ValueId>,

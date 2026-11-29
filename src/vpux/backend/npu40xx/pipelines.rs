@@ -111,10 +111,11 @@ pub fn build_memory_allocation_pipeline(options: &Arch40xxDefaultHwOptions) -> V
         "VPUIP.QueryArgsAllocationAnalysis",
         "dialect/VPUIP/transforms/passes/query_args_allocation_analysis.cpp",
     ));
-    v.push(gap(
-        "VPUIP.StaticAllocationDDR",
-        "dialect/VPUIP/transforms/passes/static_allocation.cpp (DDR variant)",
-    ));
+    // :50-52 — StaticAllocationDDR (TRANSLATED, wave 10 — the
+    // buffer.DDR owner: the linear-scan offsets + StaticAlloc rewrite)
+    v.push(BackendEntry::Pass(Box::new(
+        crate::vpux::backend::vpux_ip::static_allocation::StaticAllocationDDRPass,
+    )));
     let _ = options;
     v
 }
@@ -362,17 +363,41 @@ pub fn build_vpuip_default_hw_pipeline_40xx(
     v.push(BackendEntry::Pass(Box::new(
         crate::vpux::backend::vpurt::add_final_barrier::AddFinalBarrierPass,
     )));
+    // TRANSLATED (wave 10) but NOT WIRED: the m4/rope arm hinges on
+    // the WLM enqueue form (the reference's compute tasks are ENQUEUED
+    // at the start barrier — managedBarrier[0].work_item_idx — rather
+    // than waiting it); wiring it now would force the synthesize arm
+    // and diverge the 4-barrier golden table. See
+    // backend/vpux_ip/add_start_barrier.rs (both arms translated).
     v.push(gap(
         "VPUIP.AddStartBarrier",
-        "dialect/VPUIP/transforms/passes/add_start_barrier.cpp",
+        "dialect/VPUIP/transforms/passes/add_start_barrier.cpp (TRANSLATED wave 10, not wired — the reuse-vs-synthesize arm hinges on the WLM enqueue form; the golden's 4-entry tables are the arbiter)",
     ));
-    v.push(gap(
-        "VPURT.WlmSplitGraphToPages",
-        "dialect/VPURT/transforms/passes/wlm_split_graph_to_pages.cpp",
-    ));
+    // TRANSLATED (wave 10): the page-assignment core + the IR
+    // stamping (the corpus-dead arms cited in the module doc)
+    v.push(BackendEntry::Pass(Box::new(
+        crate::vpux::backend::vpurt::wlm_split_graph_to_pages::WlmSplitGraphToPagesPass,
+    )));
+    // WlmLegalizeSplitGraphToPages — the m4 DEATH PROOFS (each check
+    // vacuous on the single all-tasks page, cited):
+    // - areNoDepsGoingBeyondNeighborPage (barrier_pages_split.cpp:
+    //   762-775): every dep is INSIDE page 0 — no dep goes beyond a
+    //   neighbor page (there is no neighbor page);
+    // - getLastTasksOnFifoPerPageWithNoUpdBar (:1201+): the DMA FIFO's
+    //   last task (the net-result DMA) updates the final barrier, the
+    //   SHAVE FIFO's last task (the kernel) updates its exec barrier —
+    //   no boundary task lacks an update barrier;
+    // - areBoundaryTasksFromNeighborPagesDependent (:1167+): one page
+    //   → no boundary-task pairs exist between neighbor pages;
+    // - the final verifies (verifyControlGraphSplit /
+    //   isSplitToPagesValid / verifyNoCyclicDeps) hold on the
+    //   single-page split by construction.
+    // The pass body (the legalization rewrites + the handler
+    // re-initialization dance) is the WLM-enqueue session's queue — it
+    // fires only on multi-page graphs.
     v.push(gap(
         "VPURT.WlmLegalizeSplitGraphToPages",
-        "dialect/VPURT/transforms/passes/wlm_legalize_split_graph_to_pages.cpp",
+        "dialect/VPURT/transforms/passes/wlm_legalize_split_graph_to_pages.cpp — PROVABLY NO-OP on the m4 single-page form (all four legalization predicates vacuous, citations above); the rewrite body is the multi-page queue",
     ));
     // :309-311 — WlmInsertDummyDmasInPages (FWLM_V1 only);
     // :312-317 — barrier-programming ALL_BARRIER_DMAS_SCHEDULED branch
@@ -383,14 +408,15 @@ pub fn build_vpuip_default_hw_pipeline_40xx(
         "dialect/VPUIP/transforms/passes/dma_out_of_order_optimization.cpp",
     ));
     // :325-329 — profiling capture (off)
-    v.push(gap(
-        "VPURT.AssignPhysicalBarriers",
-        "dialect/VPURT/transforms/passes/assign_physical_barriers.cpp — the register-level barrier config programming (cross-checked by the stage-21 ring-discipline knowledge)",
-    ));
-    v.push(gap(
-        "VPURT.OptimizeBarriersSlotsUsage",
-        "dialect/VPURT/transforms/passes/optimize_barriers_slots_usage.cpp",
-    ));
+    // TRANSLATED (wave 10): the BarrierSimulator + the WLM page
+    // approach — the program.managedBarrier owner (the golden's
+    // real_id 3-2-1-0 table reproduced at the gate)
+    v.push(BackendEntry::Pass(Box::new(
+        crate::vpux::backend::vpurt::assign_physical_barriers::AssignPhysicalBarriersPass,
+    )));
+    v.push(BackendEntry::Pass(Box::new(
+        crate::vpux::backend::vpurt::optimize_barriers_slots_usage::OptimizeBarriersSlotsUsagePass,
+    )));
     // :337-339 — InsertShaveSubmitSkipDMAs/FindWlmEnqueueDmasBarrier
     // (FWLM_V1 only)
     v.push(gap(

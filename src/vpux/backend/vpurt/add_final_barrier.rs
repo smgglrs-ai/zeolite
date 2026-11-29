@@ -58,7 +58,7 @@ fn task_executor_kind(ctx: &IrContext, task: OpId) -> Result<&'static str, PassE
 /// AttrSizedOperandSegments [wait, update]).
 fn task_barrier_segments(ctx: &IrContext, task: OpId) -> (Vec<ValueId>, Vec<ValueId>) {
     let seg = ctx
-        .get_attr(task, "operand_segment_sizes")
+        .get_attr(task, "operandSegmentSizes")
         .and_then(|a| a.as_int_array())
         .map(|s| s.to_vec())
         .unwrap_or_else(|| vec![0, ctx.op(task).operands.len() as i64]);
@@ -197,7 +197,7 @@ impl Pass for AddFinalBarrierPass {
                         ctx.op_mut(*last).operands = new_operands;
                         ctx.set_attr(
                             *last,
-                            "operand_segment_sizes",
+                            "operandSegmentSizes",
                             crate::vpux::ir::Attribute::IntArray(vec![wait.len() as i64, 1]),
                         );
                     }
@@ -298,12 +298,12 @@ mod tests {
         };
         ctx.set_attr(
             shave_task,
-            "operand_segment_sizes",
+            "operandSegmentSizes",
             Attribute::IntArray(vec![0, 1]),
         );
         ctx.set_attr(
             dma_task,
-            "operand_segment_sizes",
+            "operandSegmentSizes",
             Attribute::IntArray(vec![1, 1]),
         );
 
@@ -349,7 +349,7 @@ mod tests {
         };
         ctx.set_attr(
             dma_task,
-            "operand_segment_sizes",
+            "operandSegmentSizes",
             Attribute::IntArray(vec![0, 0]),
         );
 

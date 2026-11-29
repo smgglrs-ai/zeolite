@@ -172,12 +172,12 @@ fn async_to_vpurt_chain_on_a_corpus_shaped_fixture() {
     let task1 = barrier_of_task[1];
     // task0: no waits (fixture root), updates barrier0 (its token was
     // used — the await feeding task1's exec)
-    let t0_segs = ctx.get_attr(task0, "operand_segment_sizes").unwrap();
+    let t0_segs = ctx.get_attr(task0, "operandSegmentSizes").unwrap();
     assert_eq!(t0_segs.as_int_array().unwrap(), &[0, 1, 0]);
     assert_eq!(ctx.op(task0).operands, vec![barrier0]);
     // task1: waits on barrier0 (the reduced dep set — exec0 is implicit
     // through nothing here, direct dep), no updates (its token unused)
-    let t1_segs = ctx.get_attr(task1, "operand_segment_sizes").unwrap();
+    let t1_segs = ctx.get_attr(task1, "operandSegmentSizes").unwrap();
     assert_eq!(t1_segs.as_int_array().unwrap(), &[1, 0, 0]);
     assert_eq!(ctx.op(task1).operands, vec![barrier0]);
     // each task body holds exactly one NCEClusterTask

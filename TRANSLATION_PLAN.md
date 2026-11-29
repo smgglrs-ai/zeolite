@@ -1880,7 +1880,7 @@ section ledger) + 746 lib tests green; fmt clean; `zeolite blob`
 sha256 795525b2…c96 unchanged; all five goldens verified against
 manifest.json. See docs/vpux-wave9-tail-report.md.
 
-## Stage 24-ieres — the IE-tail residual, LEDGER STAGE 2a (wave 7 session 3, branch stage24-ieres)
+# Stage 24-ieres — the IE-tail residual, LEDGER STAGE 2a (wave 7 session 3, branch stage24-ieres)
 
 **THE GATE FIRES: ConvertIEToVPUNCE is no longer a corpus no-op** —
 mnist-12 carries VPU.NCEConvolution ×2 + VPU.NCEEltwise ×1, zdec2
@@ -1941,3 +1941,60 @@ binaries green; the wave-4 pinned-count gate re-derived 25→36; fmt;
 verified against manifest.json (zattn-m4.xml clobbered by a mis-aimed
 `zeolite blob` and RESTORED byte-exact from the `zoracle_attn 2`
 generator). See docs/vpux-wave7-stage2a-report.md.
+
+## Stage 24-alloc — the allocation + barrier-config + WLM owners (wave 10, branch stage24-alloc)
+
+The loud-gap owners between the wave-9 tail crossing and the ELF
+content serialization, TRANSLATED 1:1 (evidence-first; the golden
+blobs decoded as ground truth before any code):
+
+**The allocation family**: core/aliases_info.cpp (483 l — the full
+interface dispatch on the arena: ViewLike incl. the DMA task ops whose
+getViewSource is the output_buff, MultiView for SW.Kernel, RegionBranch
+for async.execute, await, the default self-root, the memKind filter),
+core/mem_live_range_info.cpp (226 l — isBufAllocOp: const.Declare is
+Pure so NOT an allocation), core/allocation_info.cpp (279 l — THE
+runLinearScan driver, the wave-3 recorded gap, incl. the
+aliases-resolving updateScheduledOpsResourcesForControlEdge), and
+static_allocation.cpp's DDR variant WIRED (memref.alloc →
+VPUIP.StaticAlloc with the linear-scan offsets + the DMA port
+defaulting). m4's allocs carry physical offsets end-to-end (0 / 1024).
+FeasibleAllocation stays loud with a sharpened scope (CMX + cycles;
+all-DDR corpus, stage-2a-dependent extent).
+
+**The barrier-config finalization**: barrier_simulator.cpp (1,023 l —
+the FULL simulation; the legalization arm + BarrierWlmHandler proven
+dead under the assign-pass call), wlm_split_graph_to_pages.cpp's
+assignment core + orderExecutionTasksAndBarriers
+(barrier_legalization_utils.cpp:163-320), assign_physical_barriers.cpp
+(the WLM page approach, partialWlm — the DeclareVirtualBarrier →
+ConfigureBarrier(id=realId) rewrite), optimize_barriers_slots_usage.cpp
+— all WIRED. add_start_barrier.cpp TRANSLATED but deliberately NOT
+WIRED: the ROPE golden (the shave path) carries the identical 4-entry
+managedBarrier table, proving the reference's compute tasks are
+ENQUEUED at the start barrier rather than waiting it — wiring the pass
+on our SW form would force the synthesize arm and diverge the table.
+
+**The WLM family**: the page-assignment core translated; the
+legalization pass PROVABLY NO-OP on the m4 single-page form (all four
+predicates vacuous, cited in pipelines.rs); FindWlmEnqueueBarrierWith
+Pages remains (the enqueue attrs — the golden's
+managedBarrier[0].work_item_idx=2/enqueue_count=1).
+
+**The gates**: the_m4_barrier_config_matches_the_golden_table parses
+the golden's program.managedBarrier LIVE and matches our
+ConfigureBarrier table against it — the reversed partial-WLM pid
+geometry (3-2-1-0) matches, the first two entries EXACT (id, prod,
+cons), the two residuals named with owners (the golden's 3rd barrier
+= the stage-2a DPU-act hop; our 4th = the unused net-result-exec
+barrier). The wave-9 inventory re-pinned (StaticAlloc: 2,
+ConfigureBarrier: 4). Three latent barrier_info fidelity bugs the
+wiring exposed, FIXED (the task/Task op name, the operandSegmentSizes
+attr convention, the SW.Kernel name + the NPU40XX DMA-channel
+derivation from the source memory kind). Cross-checks vs the stage-21
+ring discipline: AGREEMENT (the bootstrap identity-first-use law; the
+reversed enqueue-barrier pid), plus the recorded barrier-budget
+discrepancy (16 under the 1-tile descriptor vs 96 on hardware —
+indiscriminable at m4/rope scale). Report:
+docs/vpux-wave10-alloc-report.md. 804 tests green, fmt, zeolite blob
+sha256 795525b2..c96 unchanged.

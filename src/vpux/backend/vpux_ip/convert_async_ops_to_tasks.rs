@@ -19,7 +19,7 @@
 //!   operands) are the "async-deps-count" prefix convention (see
 //!   AsyncDepsInfo::update_token_dependencies).
 //! - VPURT.Task's AttrSizedOperandSegments (wait/update/enqueue) is the
-//!   flat operand list + the "operand_segment_sizes" IntArray attr.
+//!   flat operand list + the "operandSegmentSizes" IntArray attr.
 //! - The VPURT.Barrier value type has no arena NdType form yet — the
 //!   barrier results carry a placeholder i32 type (the byte gate owns
 //!   the real form; recorded).
@@ -181,7 +181,7 @@ fn inline_async_region(
         );
         ctx.set_attr(
             task,
-            "operand_segment_sizes",
+            "operandSegmentSizes",
             Attribute::IntArray(vec![
                 wait_barriers.len() as i64,
                 update_barriers.len() as i64,
@@ -376,7 +376,7 @@ mod tests {
         // update barrier = the declared one (the exec token had the await
         // as user... the await was erased earlier for having no users —
         // so the token is unused and update is EMPTY)
-        let segs = ctx.get_attr(task, "operand_segment_sizes").unwrap();
+        let segs = ctx.get_attr(task, "operandSegmentSizes").unwrap();
         assert_eq!(segs.as_int_array().unwrap(), &[0, 0, 0]);
     }
 
@@ -423,12 +423,12 @@ mod tests {
         let task2 = ctx.block(body).ops[3];
         // task1 updates barrier1 (its token — exec result 0 — was used by
         // the await feeding the second exec's body)
-        let t1_segs = ctx.get_attr(task1, "operand_segment_sizes").unwrap();
+        let t1_segs = ctx.get_attr(task1, "operandSegmentSizes").unwrap();
         assert_eq!(t1_segs.as_int_array().unwrap(), &[0, 1, 0]);
         assert_eq!(ctx.op(task1).operands, vec![barrier1]);
         // task2 waits on barrier1 (the token dep became the barrier via
         // the exec result replacement)
-        let t2_segs = ctx.get_attr(task2, "operand_segment_sizes").unwrap();
+        let t2_segs = ctx.get_attr(task2, "operandSegmentSizes").unwrap();
         assert_eq!(t2_segs.as_int_array().unwrap(), &[1, 0, 0]);
         assert_eq!(ctx.op(task2).operands, vec![barrier1]);
         // and task2's NNDMA consumes the FIRST task's yielded value (the
@@ -488,7 +488,7 @@ mod tests {
         // FUTURE (result 1), not its token (result 0) — the token is
         // unused in this fixture
         let segs = ctx
-            .get_attr(ctx.block(body).ops[1], "operand_segment_sizes")
+            .get_attr(ctx.block(body).ops[1], "operandSegmentSizes")
             .unwrap();
         assert_eq!(segs.as_int_array().unwrap(), &[0, 0, 0]);
     }
