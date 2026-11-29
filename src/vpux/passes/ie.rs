@@ -12,6 +12,7 @@ use crate::vpux::dialect::ie;
 use crate::vpux::ir::rewriter::{PatternRewriter, PatternSet, RewritePattern};
 use crate::vpux::ir::{Attribute, BlockId, IrContext, OpId, OpName, ValueId};
 use crate::vpux::passes::convert_gqa_to_attention_dma::ConvertGQAToAttentionDMAPass;
+use crate::vpux::passes::convert_nce_ops_to_4d::ConvertNceOpsTo4DPass;
 use crate::vpux::passes::convert_precision_to_fp::ConvertPrecisionToFPPass;
 use crate::vpux::passes::convert_shape_to_4d::ConvertShapeTo4DPass;
 use crate::vpux::passes::drivers;
@@ -881,11 +882,8 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
     // gaps — the FULL flattened list with per-corpus fire analysis lives in
     // docs/vpux-wave4-ie-inventory.md (the pinned order there is normative).
     // K AdjustShape (pipelines.cpp:201-207)
+    v.push(pass(ConvertNceOpsTo4DPass)); // :234 — corpus no-op (PROVEN: convs 4D, pools are MaxPool8)
     for (id, cite) in [
-        (
-            "IE.convert-nce-ops-to-4d",
-            "dialect/IE/transforms/passes/convert_nce_ops_to_4d.cpp",
-        ),
         (
             "IE.reshape-max-pool",
             "dialect/IE/transforms/passes/reshape_max_pool.cpp",

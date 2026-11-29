@@ -25,6 +25,7 @@ use zeolite::vpux::frontend::ie::{import_network, ImportNetworkConfig};
 use zeolite::vpux::frontend::ov_ir::read_model;
 use zeolite::vpux::ir::{IrContext, OpId};
 use zeolite::vpux::passes::convert_gqa_to_attention_dma::ConvertGQAToAttentionDMAPass;
+use zeolite::vpux::passes::convert_nce_ops_to_4d::ConvertNceOpsTo4DPass;
 use zeolite::vpux::passes::convert_precision_to_fp::ConvertPrecisionToFPPass;
 use zeolite::vpux::passes::convert_shape_to_4d::ConvertShapeTo4DPass;
 use zeolite::vpux::passes::ie::{
@@ -93,6 +94,10 @@ fn translated_stages() -> Vec<Stage> {
         Stage {
             name: "AttentionProcessing: convert-gqa-to-attention-dma",
             pass: Box::new(ConvertGQAToAttentionDMAPass),
+        },
+        Stage {
+            name: "AdjustShape: convert-nce-ops-to-4d",
+            pass: Box::new(ConvertNceOpsTo4DPass),
         },
         Stage {
             name: "AttentionProcessing: reshape-matmul-inputs",
@@ -360,7 +365,7 @@ fn pinned_pipeline_reaches_the_recorded_gaps_in_order() {
             translated += 1;
         }
     }
-    assert_eq!(translated, 9, "the translated subset shrank");
+    assert_eq!(translated, 10, "the translated subset shrank");
     // the pinned prefix order (NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198)
     assert_eq!(
         &names[..4],
