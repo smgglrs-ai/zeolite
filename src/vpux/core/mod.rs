@@ -12,6 +12,7 @@
 //! docs/vpux-wave3-report.md).
 
 pub mod async_deps_info;
+pub mod barrier_info;
 pub mod control_edges;
 pub mod cycle_cost_info;
 pub mod execution_group_analysis;

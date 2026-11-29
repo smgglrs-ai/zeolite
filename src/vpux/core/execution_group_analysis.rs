@@ -16,6 +16,8 @@
 
 use std::collections::BTreeMap;
 
+use crate::vpux::ir::IrContext;
+
 /// config::ExecutorKind — the hardware executor resources enum
 /// (tblgen/vpux/compiler/dialect/config/attributes.td:141-157,
 /// def Config_ExecutorKind).
@@ -144,6 +146,80 @@ impl ExecutionGroupAnalysis {
         a.create_sw_task_execution_groups(&sw_weighted);
         a.create_dpu_task_execution_groups(&dpu_weighted);
         a
+    }
+
+    /// ExecutionGroupAnalysis(func) — the IR ctor
+    /// (execution_group_analysis.cpp:15-29): builds BarrierInfo, the task
+    /// queues (VPURT::getTaskOpQueues,
+    /// barrier_legalization_utils.cpp:36-51), the tile count and the
+    /// metadata constraints (config::getConstraint(...)/2 — the NPU40XX
+    /// task-list capacities from wlm_constraint_utils.cpp:12-16: variant
+    /// 128 / invariant 64 / kernel-invo 64 / kernel-range 64, halved),
+    /// then creates the SW + DPU groups with the per-task weights read
+    /// through BarrierInfo (SwKernelOp counts :54-61, DPUTask counts
+    /// :109-121).
+    pub fn new_ir(
+        ctx: &IrContext,
+        func: crate::vpux::ir::OpId,
+        barrier_info: &mut crate::vpux::core::barrier_info::BarrierInfo,
+    ) -> ExecutionGroupAnalysis {
+        let func_body = ctx.exec_body_block(func);
+        barrier_info.build_task_queue_type_map(ctx);
+        let task_queue_maps = crate::vpux::core::barrier_info::get_task_op_queues(
+            ctx,
+            func_body,
+            barrier_info.queue_config.num_tiles,
+            None,
+        );
+
+        // per-task weights through BarrierInfo (the IR path)
+        let mut sw_weights = std::collections::HashMap::new();
+        let mut dpu_weights = std::collections::HashMap::new();
+        for tasks in task_queue_maps.values() {
+            for &t in tasks {
+                let task_op = barrier_info.get_task_op_at_index(ctx, t as usize);
+                let body = ctx.exec_body_block(task_op);
+                let kind = crate::vpux::core::barrier_info::get_executor_kind(ctx, task_op);
+                if kind == ExecutorKind::SHAVE_ACT {
+                    // :56-61 — the number of SwKernel ops in the task body
+                    let count = ctx.block(body).ops.len().max(1);
+                    sw_weights.insert(t, count);
+                } else if kind == ExecutorKind::DPU {
+                    // :109-121 — the DPUTask count of the inner
+                    // NCEClusterTask's variants region
+                    let inner = crate::vpux::core::barrier_info::get_inner_task_op(ctx, task_op);
+                    let regions = &ctx.op(inner).regions;
+                    let count = if regions.is_empty() {
+                        1
+                    } else {
+                        let region = regions[0];
+                        let mut n = 0;
+                        for &block in &ctx.region(region).blocks {
+                            for &op in &ctx.block(block).ops {
+                                let name = &ctx.op(op).name;
+                                if name.dialect == "VPUIP" && name.op == "DPUTask" {
+                                    n += 1;
+                                }
+                            }
+                        }
+                        n.max(1)
+                    };
+                    dpu_weights.insert(t, count);
+                }
+            }
+        }
+
+        let tiles_count = barrier_info.queue_config.dpu_cluster_count;
+        ExecutionGroupAnalysis::with_task_weights(
+            task_queue_maps,
+            sw_weights,
+            dpu_weights,
+            128 / 2,
+            64 / 2,
+            64 / 2,
+            64 / 2,
+            tiles_count,
+        )
     }
 
     /// execution_group_analysis.cpp:42-90 createSWTaskExecutionGroups.
@@ -411,5 +487,83 @@ mod tests {
         assert!(tile0.contains_key(&q0));
         let tile1 = analysis.get_execution_groups_for_tile(1);
         assert!(tile1.contains_key(&q1));
+    }
+}
+
+#[cfg(test)]
+mod ir_ctor_tests {
+    use super::*;
+    use crate::vpux::core::barrier_info::{build_task_op, build_virtual_barrier, BarrierInfo};
+    use crate::vpux::ir::{IrContext, OpBuilder, OpName};
+
+    /// The IR ctor (execution_group_analysis.cpp:15-29): 6 SHAVE_ACT
+    /// tasks + 2 DMA tasks on a barrier chain — groups keyed by the
+    /// queues BarrierInfo built, weights from the task bodies.
+    #[test]
+    fn ir_ctor_groups_from_barrier_info() {
+        let mut ctx = IrContext::default();
+        let mb = ctx.module_block();
+        let body = {
+            let mut b = OpBuilder::new(&mut ctx);
+            let (_f, body) = b.create_with_body(OpName::new("func", "func"), vec![], vec![], mb);
+            body
+        };
+        let b0 = build_virtual_barrier(&mut ctx, body);
+        let b1 = build_virtual_barrier(&mut ctx, body);
+        task_sw(&mut ctx, body, &[b0]);
+        for _ in 0..5 {
+            task_sw(&mut ctx, body, &[]);
+        }
+        task_dma(&mut ctx, body, &[], &[b0]);
+        task_dma(&mut ctx, body, &[b0], &[b1]);
+
+        let func = {
+            let mb = ctx.module_block();
+            ctx.get_ops_by_name(mb, "func", "func")[0]
+        };
+        let mut bi = BarrierInfo::new(&mut ctx, func);
+        let analysis = ExecutionGroupAnalysis::new_ir(&ctx, func, &mut bi);
+
+        let shv_q = TaskQueueType::new(ExecutorKind::SHAVE_ACT, 0);
+        let shv_groups = analysis.get_act_shv_execution_groups();
+        assert!(shv_groups.contains_key(&shv_q));
+        // 6 tasks of weight 1, invocation limit 64/2=32: one group
+        assert_eq!(shv_groups[&shv_q].len(), 1);
+        assert_eq!(shv_groups[&shv_q][0].len(), 6);
+
+        let dma_q = TaskQueueType::new(ExecutorKind::DMA_NN, 0);
+        let dpu_groups = analysis.get_dpu_execution_groups();
+        assert!(!dpu_groups.contains_key(&dma_q));
+        assert_eq!(analysis.tiles_count(), 1);
+    }
+
+    fn task_sw(
+        ctx: &mut IrContext,
+        body: crate::vpux::ir::BlockId,
+        wait: &[crate::vpux::ir::OpId],
+    ) {
+        let w: Vec<crate::vpux::ir::ValueId> = wait.iter().map(|&b| ctx.op(b).results[0]).collect();
+        build_task_op(ctx, body, "SwKernel", w, vec![]);
+    }
+
+    fn task_dma(
+        ctx: &mut IrContext,
+        body: crate::vpux::ir::BlockId,
+        wait: &[crate::vpux::ir::OpId],
+        update: &[crate::vpux::ir::OpId],
+    ) {
+        let w: Vec<crate::vpux::ir::ValueId> = wait.iter().map(|&b| ctx.op(b).results[0]).collect();
+        let u: Vec<crate::vpux::ir::ValueId> =
+            update.iter().map(|&b| ctx.op(b).results[0]).collect();
+        let t = build_task_op(ctx, body, "NNDMA", w, u);
+        let inner = crate::vpux::core::barrier_info::get_inner_task_op(ctx, t);
+        ctx.set_attr(
+            inner,
+            "channel",
+            crate::vpux::ir::Attribute::Int {
+                value: 0,
+                width: 32,
+            },
+        );
     }
 }
