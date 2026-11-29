@@ -756,6 +756,36 @@ pub fn layer_reference_step(
     )
 }
 
+/// The REAL-WEIGHT form (stage 17): identical semantics, the weight
+/// source switched to the dequanted OV IR matrices (`ov_model::
+/// RealLayerWeights` — Wq/Wk rope-permuted, FFN truncated; the gammas
+/// real). `None` is the pseudorandom generators, bit-identical to
+/// `layer_reference_step`.
+pub fn layer_reference_step_w(
+    spec: &QwenLayerSpec,
+    t: usize,
+    x: &[u16],
+    kv_hist: &mut [u16],
+    cos_row: &[u16],
+    sin_row: &[u16],
+    mask_row: &[u16],
+    strict: bool,
+    rw: Option<&crate::ov_model::RealLayerWeights>,
+) -> (Vec<u16>, Vec<u16>, Vec<u16>, Vec<u16>, Vec<u16>, Vec<u16>) {
+    layer_reference_chunk_w(
+        spec,
+        t,
+        1,
+        &[x.to_vec()],
+        kv_hist,
+        &[cos_row.to_vec()],
+        &[sin_row.to_vec()],
+        mask_row,
+        strict,
+        rw,
+    )
+}
+
 /// One full layer CHUNK's reference — m rows at base position t0 (the
 /// prefill path; m=1 is decode). Appends the chunk's K/V rows into
 /// `kv_hist` at slots [t0..t0+m) (the values the blob's in-graph
@@ -784,6 +814,25 @@ pub fn layer_reference_chunk(
     mask_block: &[u16],
     strict: bool,
 ) -> (Vec<u16>, Vec<u16>, Vec<u16>, Vec<u16>, Vec<u16>, Vec<u16>) {
+    layer_reference_chunk_w(
+        spec, t0, m, x_rows, kv_hist, cos_rows, sin_rows, mask_block, strict, None,
+    )
+}
+
+/// The REAL-WEIGHT form (stage 17) — see `layer_reference_step_w`.
+#[allow(clippy::type_complexity)]
+pub fn layer_reference_chunk_w(
+    spec: &QwenLayerSpec,
+    t0: usize,
+    m: usize,
+    x_rows: &[Vec<u16>],
+    kv_hist: &mut [u16],
+    cos_rows: &[Vec<u16>],
+    sin_rows: &[Vec<u16>],
+    mask_block: &[u16],
+    strict: bool,
+    rw: Option<&crate::ov_model::RealLayerWeights>,
+) -> (Vec<u16>, Vec<u16>, Vec<u16>, Vec<u16>, Vec<u16>, Vec<u16>) {
     let f16 = crate::workload_dpu::f16_bits_to_f32_pub;
     let to_f16 = crate::workload_dpu::f32_to_f16_bits_generic_pub;
     let h = spec.hidden();
@@ -801,6 +850,34 @@ pub fn layer_reference_chunk(
     }
     assert_eq!(kv_hist.len(), spec.kv_elems());
 
+    // THE WEIGHT SOURCE (stage 17): the pseudorandom generators, or the
+    // dequanted real matrices — one dispatch point, every consumer below.
+    let wat = |g: usize, n: usize, k: usize| -> f32 {
+        match rw {
+            Some(r) => r.wat(g, n, k),
+            None => [
+                layer_wq,
+                layer_wk,
+                layer_wv,
+                layer_wo,
+                layer_wup,
+                layer_wdown,
+            ][g](spec, n, k),
+        }
+    };
+    let gamma1_at = |i: usize| -> u16 {
+        match rw {
+            Some(r) => r.gamma1[i],
+            None => to_f16(layer_gamma1(i)),
+        }
+    };
+    let gamma2_at = |i: usize| -> u16 {
+        match rw {
+            Some(r) => r.gamma2[i],
+            None => to_f16(layer_gamma2(i)),
+        }
+    };
+
     // --- per row: RMSNorm 1, the Q/K/V projections, RoPE
     let mut xn1_all = Vec::with_capacity(m * h);
     let mut q_all = Vec::with_capacity(m * h);
@@ -816,7 +893,7 @@ pub fn layer_reference_chunk(
         }
         acc1 += LAYER_EPS;
         let xn1: Vec<u16> = (0..h)
-            .map(|i| rms_reference(x[i], to_f16(layer_gamma1(i)), acc1))
+            .map(|i| rms_reference(x[i], gamma1_at(i), acc1))
             .collect();
         if strict {
             for (i, &v) in xn1.iter().enumerate() {
@@ -836,9 +913,9 @@ pub fn layer_reference_chunk(
                 })
                 .collect()
         };
-        let q = gemv(&|n, k| layer_wq(spec, n, k), h);
-        let k = gemv(&|n, k| layer_wk(spec, n, k), kv);
-        let v = gemv(&|n, k| layer_wv(spec, n, k), kv);
+        let q = gemv(&|n, k| wat(0, n, k), h);
+        let k = gemv(&|n, k| wat(1, n, k), kv);
+        let v = gemv(&|n, k| wat(2, n, k), kv);
 
         // RoPE (the pinned f16-arithmetic model; per-row schedules at
         // position t0+c — the Q row over the [R0|R0|R1|R1] slice, the
@@ -925,7 +1002,7 @@ pub fn layer_reference_chunk(
             let n = idx % h;
             let mut acc = 0.0f32;
             for col in 0..h {
-                acc += layer_wo(spec, n, col) * f16(attn[c * h + col]);
+                acc += wat(3, n, col) * f16(attn[c * h + col]);
             }
             to_f16(acc)
         })
@@ -958,7 +1035,7 @@ pub fn layer_reference_chunk(
         }
         acc2 += LAYER_EPS;
         let xn2: Vec<u16> = (0..h)
-            .map(|i| rms_reference(res1[c * h + i], to_f16(layer_gamma2(i)), acc2))
+            .map(|i| rms_reference(res1[c * h + i], gamma2_at(i), acc2))
             .collect();
         xn2_all.extend_from_slice(&xn2);
     }
@@ -968,7 +1045,7 @@ pub fn layer_reference_chunk(
             let n = idx % spec.intermediate;
             let mut acc = 0.0f32;
             for k in 0..h {
-                acc += layer_wup(spec, n, k) * f16(xn2_all[c * h + k]);
+                acc += wat(4, n, k) * f16(xn2_all[c * h + k]);
             }
             // (the band/integer asserts are STRICT-ONLY: a TRIAL run
             // may miss the one-hot gap contract and overflow res1 to
@@ -1001,8 +1078,7 @@ pub fn layer_reference_chunk(
             for &ch in &down_chunks {
                 let mut acc = 0.0f32;
                 for k in 0..ch {
-                    acc +=
-                        layer_wdown(spec, n, off + k) * f16(act[c * spec.intermediate + off + k]);
+                    acc += wat(5, n, off + k) * f16(act[c * spec.intermediate + off + k]);
                 }
                 partials.push(to_f16(acc));
                 off += ch;
@@ -1040,6 +1116,32 @@ pub fn layer_reference_chunk(
 /// per-row causal mask. Both carry the in-blob KV append (§3) unless
 /// ZEOLITE_INBLOB_KV=0 (the rung-4/5 host-append bisect).
 pub fn build_layer_blob(spec: &QwenLayerSpec, m: usize) -> Vec<u8> {
+    build_layer_blob_w(spec, m, None)
+}
+
+/// The REAL-WEIGHT form (stage 17): identical emission, the constant
+/// section's projection weights and gammas switched to the dequanted
+/// OV IR matrices (`ov_model::RealLayerWeights`). `None` is
+/// bit-identical to `build_layer_blob` (the delegation), so the
+/// pseudorandom blob path and the `zeolite blob` sha256 baseline cannot
+/// move.
+pub fn build_layer_blob_w(
+    spec: &QwenLayerSpec,
+    m: usize,
+    rw: Option<&crate::ov_model::RealLayerWeights>,
+) -> Vec<u8> {
+    if let Some(r) = rw {
+        // the real matrices must sit at the spec's projection dims (the
+        // FFN truncation contract of ov_model::layer_weights)
+        for (g, &dim) in r.dims.iter().enumerate() {
+            assert_eq!(
+                dim,
+                spec.proj_dims()[g],
+                "real projection {g} dims {dim:?} != spec {:?}",
+                spec.proj_dims()[g]
+            );
+        }
+    }
     let h = spec.hidden();
     let kv = spec.kv_width();
     let hd = spec.head_dim;
@@ -1387,7 +1489,10 @@ pub fn build_layer_blob(spec: &QwenLayerSpec, m: usize) -> Vec<u8> {
                             let n = c * chunk_n + e;
                             for k in 0..kch {
                                 let off = data_off + kg_stride * e + 2 * k;
-                                let bits = to_f16(weight_fns[g](spec, n, k_off + k));
+                                let bits = match rw {
+                                    Some(r) => r.w[g][n * r.dims[g].1 + k_off + k],
+                                    None => to_f16(weight_fns[g](spec, n, k_off + k)),
+                                };
                                 constant[off..off + 2].copy_from_slice(&bits.to_le_bytes());
                             }
                         }
@@ -1419,7 +1524,10 @@ pub fn build_layer_blob(spec: &QwenLayerSpec, m: usize) -> Vec<u8> {
                 for n in 0..rows {
                     for k in 0..cols {
                         let off = data_off + kg_stride * n + 2 * k;
-                        let bits = to_f16(weight_fns[g](spec, n, k));
+                        let bits = match rw {
+                            Some(r) => r.w[g][n * r.dims[g].1 + k],
+                            None => to_f16(weight_fns[g](spec, n, k)),
+                        };
                         constant[off..off + 2].copy_from_slice(&bits.to_le_bytes());
                     }
                 }
@@ -1456,13 +1564,19 @@ pub fn build_layer_blob(spec: &QwenLayerSpec, m: usize) -> Vec<u8> {
     let gamma1_off = align_up(constant.len(), 64);
     constant.resize(gamma1_off + h * 2, 0);
     for i in 0..h {
-        let bits = to_f16(layer_gamma1(i));
+        let bits = match rw {
+            Some(r) => r.gamma1[i],
+            None => to_f16(layer_gamma1(i)),
+        };
         constant[gamma1_off + 2 * i..gamma1_off + 2 * i + 2].copy_from_slice(&bits.to_le_bytes());
     }
     let gamma2_off = align_up(constant.len(), 64);
     constant.resize(gamma2_off + h * 2, 0);
     for i in 0..h {
-        let bits = to_f16(layer_gamma2(i));
+        let bits = match rw {
+            Some(r) => r.gamma2[i],
+            None => to_f16(layer_gamma2(i)),
+        };
         constant[gamma2_off + 2 * i..gamma2_off + 2 * i + 2].copy_from_slice(&bits.to_le_bytes());
     }
     let zero_off = align_up(constant.len(), 64);
@@ -3678,6 +3792,53 @@ fn align_up(v: usize, a: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// STAGE 17: the real-weight threading is a pure delegation —
+    /// `build_layer_blob_w(_, _, None)` must be BYTE-IDENTICAL to the
+    /// pseudorandom emitter (the `zeolite blob` sha256 baseline cannot
+    /// move), and the real matrices flow through the SAME constant
+    /// layout (the blob builds; the gate compares outputs on hardware).
+    #[test]
+    fn blob_w_none_is_byte_identical() {
+        for m in [1usize, 4] {
+            let a = build_layer_blob(&QwenLayerSpec::scaled(), m);
+            let b = build_layer_blob_w(&QwenLayerSpec::scaled(), m, None);
+            assert_eq!(a, b, "m={m}: the None path must be the delegation");
+        }
+        // and the full-width streamed form
+        let a = build_layer_blob(&QwenLayerSpec::full_width(), 1);
+        let b = build_layer_blob_w(&QwenLayerSpec::full_width(), 1, None);
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn blob_w_real_weights_builds() {
+        let dir = std::env::var("ZEOLITE_OV_DIR")
+            .unwrap_or_else(|_| format!("{}/.cache/zeolite/deepseek-r1-1.5b", env!("HOME")));
+        if !std::path::Path::new(&dir)
+            .join("openvino_model.bin")
+            .exists()
+        {
+            eprintln!("SKIP: the OV IR package is not downloaded");
+            return;
+        }
+        let m = crate::ov_model::OvModel::open(std::path::Path::new(&dir));
+        let mut spec = QwenLayerSpec::full_width();
+        spec.intermediate = 7040; // the 88-chunk in-layer boundary
+        let rw = m.layer_weights(0, &spec);
+        let blob = build_layer_blob_w(&spec, 1, Some(&rw));
+        let elf = crate::elf::ElfFile::parse(&blob).unwrap();
+        assert!(
+            elf.sections.len() > 4,
+            "the real-weight blob parses as an ELF"
+        );
+        // the blob differs from the pseudorandom one (real bytes in the
+        // constant section) but has the SAME section count (same shape)
+        let pseudo = build_layer_blob(&spec, 1);
+        let pelf = crate::elf::ElfFile::parse(&pseudo).unwrap();
+        assert_eq!(elf.sections.len(), pelf.sections.len());
+        assert_ne!(blob, pseudo);
+    }
 
     #[test]
     fn layer_blob_structure() {
