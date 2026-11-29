@@ -200,7 +200,11 @@ fn vcl_abi_lifecycle() {
         .unwrap();
     assert!(s.contains("NPU_ENABLE_STRIDES_FOR")); // LNL is NPU40XX
 
-    // compile is honestly deferred
+    // compile is honestly deferred: a NULL model buffer is INVALID_ARGUMENT
+    // (vcl_bridge.cpp:293-296 checks before dispatch; wave 2 made the Rust
+    // path equally safe), and a REAL marshalled model imports through the
+    // translated frontend then fails at the (untranslated) compile step
+    // with UNSUPPORTED_FEATURE.
     assert_eq!(
         compiler
             .import_network(&vcl_executable_desc_t {
@@ -210,9 +214,36 @@ fn vcl_abi_lifecycle() {
                 options_size: 0
             })
             .err(),
+        Some(VCL_RESULT_ERROR_INVALID_ARGUMENT)
+    );
+    // the null-buffer path logs nothing; a REAL marshalled model drives
+    // the translated frontend (import) and fails at the untranslated
+    // compile step, with the reason in the log handle.
+    let stream = zeolite::vpux::frontend::marshal_ov_ir(
+        (8, 5),
+        br#"<net name="t" version="11"><layers>
+        <layer id="0" name="x" type="Parameter" version="opset1">
+          <data shape="1" element_type="f32" />
+          <output><port id="0" precision="FP32"><dim>1</dim></port></output>
+        </layer>
+        <layer id="1" name="r" type="Result" version="opset1">
+          <input><port id="0" precision="FP32"><dim>1</dim></port></input>
+        </layer>
+        </layers>
+        <edges><edge from-layer="0" from-port="0" to-layer="1" to-port="0" /></edges></net>"#,
+        b"",
+    );
+    assert_eq!(
+        compiler
+            .import_network(&vcl_executable_desc_t {
+                model_ir_data: stream.as_ptr(),
+                model_ir_size: stream.len() as u64,
+                options: std::ptr::null(),
+                options_size: 0
+            })
+            .err(),
         Some(VCL_RESULT_ERROR_UNSUPPORTED_FEATURE)
     );
-    // and the reason is in the log handle
     let logger = logger.unwrap();
     let mut log_size = 0usize;
     logger.get_string(&mut log_size, std::ptr::null_mut());

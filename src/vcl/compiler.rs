@@ -183,18 +183,66 @@ impl VpuCompilerL0 {
         )
     }
 
-    /// vcl_compiler.cpp:277-305 — importNetwork. The compile backend
-    /// (vpux_compiler frontend, CompilerLoader -> dlopen'd CiD) is a later
-    /// wave: this returns the documented error until it exists.
+    /// vcl_compiler.cpp:277-305 — importNetwork. The WAVE-2 increment: the
+    /// model bytes now take the real path — the vcl stream split
+    /// (frontend::ov_ir::deserialize_ir_model_base, the translated
+    /// xml_deserializer.cpp:76-169) and the IE-dialect import
+    /// (frontend::ie::import_network, the translated NGraphImporter). The
+    /// COMPILE step (the vpux pass pipeline + ELF emit) is still later
+    /// waves: after a successful import this returns the documented
+    /// UNSUPPORTED_FEATURE error — honest, no stand-ins. An import failure
+    /// surfaces the frontend's error message through the log handle.
     pub fn import_network(
         &self,
-        _desc: &vcl_executable_desc_t,
+        desc: &vcl_executable_desc_t,
     ) -> Result<VpuExecutableL0, vcl_result_t> {
-        self.logger.output_error(
-            "zeolite-vcl: the vpux_compiler frontend is not translated yet (later wave); \
-             model compilation is unavailable in this build",
-        );
-        Err(VCL_RESULT_ERROR_UNSUPPORTED_FEATURE)
+        if desc.model_ir_data.is_null() {
+            // vcl_bridge.cpp:293-296 checks this before dispatch; keep the
+            // direct-call path equally safe.
+            return Err(VCL_RESULT_ERROR_INVALID_ARGUMENT);
+        }
+        let model_ir =
+            unsafe { std::slice::from_raw_parts(desc.model_ir_data, desc.model_ir_size as usize) };
+        // The API version this compiler reports (vclGetVersion).
+        let version = (NPU_COMPILER_VERSION_MAJOR, NPU_COMPILER_VERSION_MINOR);
+        let (xml, bin) =
+            match crate::vpux::frontend::ov_ir::deserialize_ir_model_base(model_ir, version) {
+                Ok(split) => split,
+                Err(e) => {
+                    self.logger.output_error(&format!("InvalidIrError: {e}"));
+                    return Err(VCL_RESULT_ERROR_INVALID_ARGUMENT);
+                }
+            };
+        let model = match crate::vpux::frontend::ov_ir::read_model(xml, bin) {
+            Ok(m) => m,
+            Err(e) => {
+                self.logger.output_error(&format!("read_model: {e}"));
+                return Err(VCL_RESULT_ERROR_INVALID_ARGUMENT);
+            }
+        };
+        match crate::vpux::frontend::ie::import_network(
+            &model,
+            &crate::vpux::frontend::ie::ImportNetworkConfig::default(),
+        ) {
+            Ok(m) => {
+                // The call FAILS with UNSUPPORTED_FEATURE; the error log
+                // explains why: the import succeeded, the compile pipeline
+                // (pass manager + backend) is the later-wave gap.
+                self.logger.output_error(&format!(
+                    "zeolite-vcl: model '{}' imported into the IE dialect ({} ops, {} inputs, \
+                     {} outputs), but the compile pipeline is not translated yet (later wave)",
+                    m.net_name,
+                    m.ops.len(),
+                    m.input_infos.len(),
+                    m.output_infos.len()
+                ));
+                Err(VCL_RESULT_ERROR_UNSUPPORTED_FEATURE)
+            }
+            Err(e) => {
+                self.logger.output_error(&e);
+                Err(VCL_RESULT_ERROR_INVALID_ARGUMENT)
+            }
+        }
     }
 
     /// vcl_compiler.cpp:331-335
@@ -452,6 +500,75 @@ mod tests {
             options: std::ptr::null(),
             options_size: 0,
         });
+        assert_eq!(r.err(), Some(VCL_RESULT_ERROR_INVALID_ARGUMENT));
+    }
+
+    #[test]
+    fn import_network_runs_the_real_frontend() {
+        // A real (tiny) OV IR through the marshalled vcl stream: the import
+        // succeeds, the compile step is honestly UNSUPPORTED_FEATURE.
+        let c = VpuCompilerL0::new(
+            &vcl_compiler_desc_t {
+                version: Default::default(),
+                debug_level: VCL_LOG_INFO as i32,
+            },
+            Some(&lnl_desc()),
+            logger(),
+        )
+        .unwrap();
+        let xml = br#"<?xml version="1.0"?>
+<net name="tiny" version="11">
+	<layers>
+		<layer id="0" name="x" type="Parameter" version="opset1">
+			<data shape="4,128" element_type="f16" />
+			<output><port id="0" precision="FP16"><dim>4</dim><dim>128</dim></port></output>
+		</layer>
+		<layer id="1" name="w" type="Const" version="opset1">
+			<data element_type="f16" shape="128, 8" offset="0" size="2048" />
+			<output><port id="0" precision="FP16"><dim>128</dim><dim>8</dim></port></output>
+		</layer>
+		<layer id="2" name="mm" type="MatMul" version="opset1">
+			<data transpose_a="false" transpose_b="false" />
+			<input>
+				<port id="0" precision="FP16"><dim>4</dim><dim>128</dim></port>
+				<port id="1" precision="FP16"><dim>128</dim><dim>8</dim></port>
+			</input>
+			<output><port id="2" precision="FP16"><dim>4</dim><dim>8</dim></port></output>
+		</layer>
+		<layer id="3" name="y" type="Result" version="opset1">
+			<input><port id="0" precision="FP16"><dim>4</dim><dim>8</dim></port></input>
+		</layer>
+	</layers>
+	<edges>
+		<edge from-layer="0" from-port="0" to-layer="2" to-port="0" />
+		<edge from-layer="1" from-port="0" to-layer="2" to-port="1" />
+		<edge from-layer="2" from-port="2" to-layer="3" to-port="0" />
+	</edges>
+	<rt_info />
+</net>
+"#;
+        let bin = vec![0u8; 2048];
+        let stream = crate::vpux::frontend::marshal_ov_ir(
+            (NPU_COMPILER_VERSION_MAJOR, NPU_COMPILER_VERSION_MINOR),
+            xml,
+            &bin,
+        );
+        let r = c.import_network(&vcl_executable_desc_t {
+            model_ir_data: stream.as_ptr(),
+            model_ir_size: stream.len() as u64,
+            options: std::ptr::null(),
+            options_size: 0,
+        });
+        // The import ran; the compile step is the later-wave gap.
         assert_eq!(r.err(), Some(VCL_RESULT_ERROR_UNSUPPORTED_FEATURE));
+        // A garbage model is rejected as InvalidIrError, not a crash.
+        let bad = b"garbage".to_vec();
+        let r = c.import_network(&vcl_executable_desc_t {
+            model_ir_data: bad.as_ptr(),
+            model_ir_size: bad.len() as u64,
+            options: std::ptr::null(),
+            options_size: 0,
+        });
+        assert_eq!(r.err(), Some(VCL_RESULT_ERROR_INVALID_ARGUMENT));
     }
 }
