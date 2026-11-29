@@ -350,3 +350,54 @@ FFN proven standalone. What remains to the real 1.5B layer is the
 boundary crack (a fill-scheduling change that lets the FFN chains'
 fills drain during the attention), the remaining 27 layers + lm_head,
 and int4-on-the-wire.
+
+## 9. The model bookends — stage 16 (`zeolite token`)
+
+The layer's input and output paths completed (src/bookend.rs): the
+DECODE STEP of the model — token id → embedding row → the full-width
+layer on the NPU → lm_head → argmax → the predicted token, one command.
+
+**The embedding is a pointer, not a task.** The [vocab, hidden] f16
+matrix lives in one NPU-visible BO; per step the layer blob's `token`
+input argument is bound directly at `embed + id*hidden*2`, and the
+blob's existing input DMA streams exactly that row. Zero per-step
+copies, zero extra tasks/barriers — the lookup the OV IR expresses as a
+2.3-million-way `Gather` is a 3-KB row select, and the host (or the
+pointer binding itself) is the right tool. The NPU-side 1-hot GEMV
+formulation is recorded and rejected: it would stream the entire
+embedding matrix per step to multiply it by a basis vector.
+
+**The lm_head stays host** (the stage11-head sanctioned CPU-head
+hybrid): `layer_out` returns from the NPU as it already does; the host
+applies the [hidden, vocab] f32-accumulate GEMV and argmaxes. The
+NPU-side streamed form is blocked by chunk arithmetic, not by will:
+vocab 151936 needs ≤192-output chunks (two double-buffered KG slots in
+the 1.36-MiB workspace) = 792+ chunks, against the 120-chunk standalone
+(rung 1b) and 88-chunk in-layer (§8.3) proven boundaries — an
+order-of-magnitude gap that only a multi-JOB streaming design (re-submit
+per chunk group, partial logits accumulated in DDR) could close.
+Recorded as the follow-up; the host path is what a real system does for
+a head this shape anyway.
+
+**Gates** (debug AND release, identical predictions): 8 steps, random
+token ids, embedding rows in the expf-pin band — every step all 6 layer
+outputs bit-exact, logits 1000/1000 bit-exact vs the reference path
+(same host GEMV on bit-exact inputs — the GEMV itself is pinned by the
+order-independence test under the dyadic integer contract), the
+cross-order check (k-ascending vs pairwise tree) 0-25 final-ulp diffs
+per step with the prediction stable, kv_history bit-exact with no host
+append. Scale test at the real vocab 151936: 33 ms/step multithreaded
+against a stored 466-MB f16 matrix = 14.1 GB/s of weight streaming
+(scalar single-thread: 162 ms / 2.9 GB/s — the LUT conversion path
+matters). The full decode step: **npu ~4-5 ms + host lm_head 2 ms
+(gate vocab) ≈ 7 ms/token** — the model skeleton's per-layer cost.
+
+**The skeleton**: embedding (host) → full-width layer (NPU) → lm_head
+(host) → argmax. Multi-layer composition is the remaining structural
+gap: N layers need either N blob submissions sharing the KV window BOs
+(hidden state through DDR, the host loop — the OV plugin's own design,
+§2.1 of the gap doc) or CMX-resident chaining within one blob (the
+multi-conv chain machinery, at a CMX budget that forces weight
+streaming per layer anyway). With 28 layers at the measured 4 ms/step
+the NPU floor is ~115 ms/token before the FFN boundary crack and int4
+weights — consistent with the gap doc's §3.5 honest projection.
