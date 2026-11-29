@@ -1,4 +1,4 @@
-//! The MLIR-shaped IR substrate (wave 3 fills it 1:1).
+//! The MLIR-shaped IR substrate (wave 3, 1:1 translation target).
 //!
 //! DECISION (docs/vpux-translation.md §3): vpux_compiler is built ON MLIR —
 //! dialects via tablegen (.td), pattern rewrites, a pass manager. We do NOT
@@ -9,33 +9,49 @@
 //!     (llvm-project mlir/include/mlir/IR/{Operation,Region,Block,Value,
 //!      Type,Attributes}.h — shape, not translation)
 //!
-//! and the vpux dialects' OPS are translated from their tablegen definitions
-//! (`npu_compiler/src/vpux_compiler/tblgen/vpux/**.td`) into the
-//! [`DialectRegistry`] below, each entry citing BOTH the .td definition and
-//! the semantic .cpp (ops.cpp / verification / canonicalization). The
-//! reference generation step (mlir-tblgen producing C++ Op classes from
-//! .td) becomes a hand-transcription whose fidelity is gated by the
-//! golden-blob byte-diff — the strongest available check, since every
-//! mis-transcribed op eventually changes emitted bytes.
+//! Unlike the wave-0 scaffold (owning tree), the substrate is an ARENA:
+//! `IrContext` owns flat `Vec`s of ops/blocks/regions/values and every edge
+//! is an index (`OpId`/`BlockId`/`RegionId`/`ValueId`). This is what the
+//! reference's pointer-based analyses (async_deps_info, barrier_info, the
+//! schedulers — all holding `mlir::Operation*` / `mlir::Value` across
+//! mutations) translate onto, and it gives O(1) def-use chains: MLIR's
+//! stable use-lists are observable in output bytes (plan §3), so uses are
+//! kept ORDERED — new uses are pushed to the FRONT of the value's use list,
+//! matching mlir::OpOperand's head insertion (Operation.cpp useEmpty /
+//! addUse).
 //!
-//! Nothing here is a stand-in for existing translated code: blob emission
-//! stays in src/elf (the 1:1 vpux_elf Writer) and blob parsing in
-//! src/elf_parser.rs (the 1:1 ElfParser).
+//! The vpux dialects' OPS are translated from their tablegen definitions
+//! (`npu_compiler/src/vpux_compiler/tblgen/vpux/**.td`) into the
+//! [`DialectRegistry`] (registry.rs), each entry citing BOTH the .td def and
+//! the semantic .cpp.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::fmt;
 
+pub mod registry;
+pub mod rewriter;
+pub mod types;
+
+pub use registry::{DialectRegistry, OpDefinition, VPUX_DIALECTS};
+pub use types::{
+    Bit, Byte, Dim, DimsOrder, ElemType, MemDim, MemShape, MemoryKind, NdType, Shape, Strides,
+    DYNAMIC_DIM, MAX_NUM_DIMS,
+};
+
 /// mlir::OperationName — a dialect-qualified op name ("IE.convolution",
-/// "VPU.NCEConvolution", "VPUIP.NCEClusterTask", "VPURT.task").
-#[derive(Clone, PartialEq, Eq, Hash)]
+/// "async.execute", "func.func").
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct OpName {
-    pub dialect: &'static str,
-    pub op: &'static str,
+    pub dialect: String,
+    pub op: String,
 }
 
 impl OpName {
-    pub const fn new(dialect: &'static str, op: &'static str) -> OpName {
-        OpName { dialect, op }
+    pub fn new(dialect: &str, op: &str) -> OpName {
+        OpName {
+            dialect: dialect.to_string(),
+            op: op.to_string(),
+        }
     }
 }
 
@@ -45,130 +61,564 @@ impl fmt::Display for OpName {
     }
 }
 
-/// mlir::Value — either a block argument or an op result. The def-use chains
-/// the reference pattern rewrites walk are over this identity.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ValueId {
-    BlockArg { block: usize, index: usize },
-    OpResult { op: usize, index: usize },
+/// Arena indices (mlir::Operation* / Block* / Region* / Value handles).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
+pub struct OpId(pub u32);
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
+pub struct BlockId(pub u32);
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
+pub struct RegionId(pub u32);
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
+pub struct ValueId(pub u32);
+
+/// One use of a value: operand slot `operand` of op `op`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct Use {
+    pub op: OpId,
+    pub operand: usize,
 }
 
-/// mlir::Type — the vpux type system (NDTypeInterface: shape, order,
-/// elemType, strides, memSpace) translates onto this. The concrete type
-/// universe is wave-3 work (dialects/core/IR/types).
-#[derive(Clone, Debug, PartialEq)]
-pub enum Type {
-    /// An opaque pass-through for reference types not yet translated.
-    Opaque(String),
+/// Where a value is defined (mlir::Value is either a block argument or an
+/// op result).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum ValueDef {
+    OpResult { op: OpId, index: usize },
+    BlockArg { block: BlockId, index: usize },
 }
 
-/// mlir::Operation — one op instance with operands, results, attributes and
-/// nested regions (structured ops, scf.for over sub-blocks). Trailing
-/// location is dropped only if the reference never reads it; the location
-/// IS part of some emitted names, so it stays (wave 3 wires the real one).
-#[derive(Clone)]
-pub struct Operation {
+pub struct ValueData {
+    pub def: ValueDef,
+    pub ty: NdType,
+    /// MLIR use-list — ordered; new uses are added at the FRONT
+    /// (mlir IR/Operation.cpp: OpOperand links itself as the list head).
+    pub uses: Vec<Use>,
+}
+
+/// mlir::Operation — one op instance.
+pub struct OpData {
     pub name: OpName,
     pub operands: Vec<ValueId>,
-    pub result_types: Vec<Type>,
-    pub attributes: HashMap<&'static str, Attribute>,
-    pub regions: Vec<Region>,
+    pub results: Vec<ValueId>,
+    /// Result types are carried by the ValueData of each result; kept here
+    /// only for op construction.
+    pub regions: Vec<RegionId>,
+    /// Owning block (None for the still-unlinked op during construction).
+    pub block: Option<BlockId>,
+    /// Dictionary of named attributes. BTreeMap: deterministic iteration
+    /// (MLIR's NamedAttrList preserves insertion order; our attribute
+    /// writers sort, which is what the .mlir printer does for opaque dicts
+    /// — the byte gate arbitrates the final form).
+    pub attrs: BTreeMap<String, Attribute>,
+    /// Trailing location — part of some emitted names, so it stays.
+    pub loc: Option<String>,
+}
+
+/// mlir::Block — entry arguments + a list of ops.
+pub struct BlockData {
+    pub parent: RegionId,
+    pub args: Vec<ValueId>,
+    pub ops: Vec<OpId>,
 }
 
 /// mlir::Region — a CFG of blocks (the single-block case is the common one
-/// for vpux function bodies).
-#[derive(Clone, Default)]
-pub struct Region {
-    pub blocks: Vec<Block>,
-}
-
-/// mlir::Block — a list of ops with entry arguments.
-#[derive(Clone, Default)]
-pub struct Block {
-    pub arg_types: Vec<Type>,
-    pub ops: Vec<Operation>,
+/// for vpux function bodies and async.execute bodies).
+pub struct RegionData {
+    pub parent: Option<OpId>,
+    pub blocks: Vec<BlockId>,
 }
 
 /// mlir::Attribute — the attribute storage. The vpux attribute classes
 /// (VPU::PaddingAttr, VPUIP::TaskLocationAttr, ...) are translated from
-/// their .td definitions in wave 3+; until then an opaque payload carries
-/// them without loss.
-#[derive(Clone, Debug, PartialEq)]
+/// their .td definitions in later waves; the primitive universe covers what
+/// the core analyses read (IntegerAttr for async-deps-index, BoolAttr,
+/// StringAttr for symbol names, ArrayAttr).
+#[derive(Clone, PartialEq, Debug)]
 pub enum Attribute {
     Unit,
+    Bool(bool),
+    /// IntegerAttr — APInt with a sign + bit width (width kept for print
+    /// fidelity; values are stored widened).
+    Int {
+        value: i64,
+        width: u32,
+    },
+    /// StringAttr / SymbolRefAttr (flat symbol form).
+    Str(String),
+    /// ArrayAttr of integers (parseIntArrayAttr<int64_t> consumers).
+    IntArray(Vec<i64>),
+    /// ArrayAttr of strings.
+    StrArray(Vec<String>),
+    /// Attributes not yet modeled by a typed form — carried without loss.
     Opaque(String),
 }
 
-/// A module: the top-level symbol table the pass manager runs on
-/// (mlir::ModuleOp / vpux::IE::CNNNetworkOp — the entry IE op the
-/// frontend's import builds, frontend/IE.cpp:60-120).
-#[derive(Clone, Default)]
-pub struct Module {
-    pub body: Region,
-}
-
-/// One dialect's op registry entry, translated from tablegen. `td` cites
-/// the .td def; `cpp` cites the semantic implementation the transcription
-/// was checked against (OpInterface methods, verifiers, builders).
-pub struct OpDefinition {
-    pub name: OpName,
-    pub td: &'static str,
-    pub cpp: &'static str,
-    pub summary: &'static str,
-}
-
-/// The process-wide dialect registry (mlir::DialectRegistry — registration
-/// only; construction order is load-bearing, see init/ in the reference:
-/// vpux compiler init registers dialects before pipelines).
-#[derive(Default)]
-pub struct DialectRegistry {
-    pub ops: HashMap<(&'static str, &'static str), OpDefinition>,
-}
-
-impl DialectRegistry {
-    pub fn register(&mut self, def: OpDefinition) {
-        self.ops.insert((def.name.dialect, def.name.op), def);
+impl Attribute {
+    pub fn as_int(&self) -> Option<i64> {
+        match self {
+            Attribute::Int { value, .. } => Some(*value),
+            _ => None,
+        }
     }
 
-    pub fn lookup(&self, name: &OpName) -> Option<&OpDefinition> {
-        self.ops.get(&(name.dialect, name.op))
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Attribute::Str(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub fn as_int_array(&self) -> Option<&[i64]> {
+        match self {
+            Attribute::IntArray(v) => Some(v),
+            _ => None,
+        }
     }
 }
 
-/// The vpux dialects in dependency order (the reference's init chain:
-/// src/vpux_compiler/src/init — ELF < VPURT < VPUIP < VPU < IE, per
-/// dialect conversion targets). Counts are C++ lines in the reference
-/// tree (translation-wave keys, docs/vpux-translation.md §5).
-pub const VPUX_DIALECTS: &[(&str, &str, &str)] = &[
-    // (dialect, tblgen root, reference .cpp+hpp lines incl. passes)
-    ("IE", "tblgen/vpux/IE", "157,047"),
-    ("VPU", "tblgen/vpux/VPU", "140,708"),
-    ("VPUIP", "tblgen/vpux/VPUIP", "82,153"),
-    ("VPURT", "tblgen/vpux/VPURT", "11,752"),
-    ("const", "tblgen/vpux/const", "9,829"),
-    ("VPUMI40XX", "tblgen/vpux/VPUMI40XX", "6,581"),
-    ("Shave", "tblgen/vpux/Shave", "2,902"),
-    ("VPURegMapped", "tblgen/vpux/VPURegMapped", "1,186"),
-    ("bytecode", "tblgen/vpux/bytecode", "3,805"),
-    ("ELF", "tblgen/vpux/ELF", "3,441"),
-    ("HostExec", "tblgen/vpux/HostExec", "2,291"),
-];
+/// mlir::MLIRContext + the module: the arena owns everything. The root op is
+/// `builtin.module` (mlir::ModuleOp); a `func.func` op inside it carries the
+/// network body the core analyses run on.
+pub struct IrContext {
+    pub ops: Vec<OpData>,
+    pub blocks: Vec<BlockData>,
+    pub regions: Vec<RegionData>,
+    pub values: Vec<ValueData>,
+    pub root_op: OpId,
+}
+
+impl Default for IrContext {
+    fn default() -> Self {
+        let mut ctx = IrContext {
+            ops: Vec::new(),
+            blocks: Vec::new(),
+            regions: Vec::new(),
+            values: Vec::new(),
+            root_op: OpId(0),
+        };
+        ctx.root_op = ctx.create_op(OpName::new("builtin", "module"), vec![], vec![]);
+        let region = ctx.create_region(Some(ctx.root_op));
+        ctx.ops[ctx.root_op.0 as usize].regions.push(region);
+        let block = ctx.create_block(region);
+        ctx.regions[region.0 as usize].blocks.push(block);
+        ctx
+    }
+}
+
+impl IrContext {
+    fn create_op(
+        &mut self,
+        name: OpName,
+        operands: Vec<ValueId>,
+        result_types: Vec<NdType>,
+    ) -> OpId {
+        let id = OpId(self.ops.len() as u32);
+        let uses: Vec<_> = operands
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| Use { op: id, operand: i })
+            .collect();
+        self.ops.push(OpData {
+            name,
+            operands,
+            results: Vec::with_capacity(result_types.len()),
+            regions: Vec::new(),
+            block: None,
+            attrs: BTreeMap::new(),
+            loc: None,
+        });
+        // create the result values, wiring use-lists for the operands
+        for (i, u) in uses.into_iter().enumerate() {
+            let v = self.ops[id.0 as usize].operands[i];
+            // head insertion — see the module doc
+            self.values[v.0 as usize].uses.insert(0, u);
+        }
+        for (i, ty) in result_types.into_iter().enumerate() {
+            let vid = ValueId(self.values.len() as u32);
+            self.values.push(ValueData {
+                def: ValueDef::OpResult { op: id, index: i },
+                ty,
+                uses: Vec::new(),
+            });
+            self.ops[id.0 as usize].results.push(vid);
+        }
+        id
+    }
+
+    fn create_region(&mut self, parent: Option<OpId>) -> RegionId {
+        let id = RegionId(self.regions.len() as u32);
+        self.regions.push(RegionData {
+            parent,
+            blocks: Vec::new(),
+        });
+        id
+    }
+
+    fn create_block(&mut self, parent: RegionId) -> BlockId {
+        let id = BlockId(self.blocks.len() as u32);
+        self.blocks.push(BlockData {
+            parent,
+            args: Vec::new(),
+            ops: Vec::new(),
+        });
+        id
+    }
+
+    /// Append a block argument (mlir::Block::addArgument).
+    pub fn add_block_arg(&mut self, block: BlockId, ty: NdType) -> ValueId {
+        let vid = ValueId(self.values.len() as u32);
+        let index = self.blocks[block.0 as usize].args.len();
+        self.values.push(ValueData {
+            def: ValueDef::BlockArg { block, index },
+            ty,
+            uses: Vec::new(),
+        });
+        self.blocks[block.0 as usize].args.push(vid);
+        vid
+    }
+
+    pub fn op(&self, id: OpId) -> &OpData {
+        &self.ops[id.0 as usize]
+    }
+
+    pub fn op_mut(&mut self, id: OpId) -> &mut OpData {
+        &mut self.ops[id.0 as usize]
+    }
+
+    pub fn block(&self, id: BlockId) -> &BlockData {
+        &self.blocks[id.0 as usize]
+    }
+
+    pub fn region(&self, id: RegionId) -> &RegionData {
+        &self.regions[id.0 as usize]
+    }
+
+    pub fn value(&self, id: ValueId) -> &ValueData {
+        &self.values[id.0 as usize]
+    }
+
+    pub fn value_type(&self, id: ValueId) -> &NdType {
+        &self.values[id.0 as usize].ty
+    }
+
+    /// mlir::Value::getDefiningOp.
+    pub fn defining_op(&self, v: ValueId) -> Option<OpId> {
+        match self.values[v.0 as usize].def {
+            ValueDef::OpResult { op, .. } => Some(op),
+            ValueDef::BlockArg { .. } => None,
+        }
+    }
+
+    /// mlir::Value::getUsers — the ops using this value, in use-list order.
+    pub fn users(&self, v: ValueId) -> Vec<OpId> {
+        let mut seen = Vec::new();
+        for u in &self.values[v.0 as usize].uses {
+            if !seen.contains(&u.op) {
+                seen.push(u.op);
+            }
+        }
+        seen
+    }
+
+    /// mlir::Value::getParentBlock / getParentRegion.
+    pub fn parent_block_of_value(&self, v: ValueId) -> Option<BlockId> {
+        match self.values[v.0 as usize].def {
+            ValueDef::OpResult { op, .. } => self.ops[op.0 as usize].block,
+            ValueDef::BlockArg { block, .. } => Some(block),
+        }
+    }
+
+    /// mlir::Operation::getParentOfType<T> — walk the block/region parent
+    /// chain looking for an op with the given name.
+    pub fn parent_of_type(&self, mut op: OpId, dialect: &str, name: &str) -> Option<OpId> {
+        loop {
+            let block = self.ops[op.0 as usize].block?;
+            let region = self.blocks[block.0 as usize].parent;
+            let parent_op = self.regions[region.0 as usize].parent?;
+            if self.ops[parent_op.0 as usize].name.dialect == dialect
+                && self.ops[parent_op.0 as usize].name.op == name
+            {
+                return Some(parent_op);
+            }
+            op = parent_op;
+        }
+    }
+
+    /// mlir::Region::findAncestorOpInRegion — the deepest ancestor of `op`
+    /// that lives DIRECTLY in `region` (region itself or its sub-regions).
+    pub fn find_ancestor_op_in_region(&self, op: OpId, region: RegionId) -> Option<OpId> {
+        let mut cur = op;
+        loop {
+            let block = self.ops[cur.0 as usize].block?;
+            if self.blocks[block.0 as usize].parent == region {
+                return Some(cur);
+            }
+            cur = self.regions[self.blocks[block.0 as usize].parent.0 as usize].parent?;
+        }
+    }
+
+    /// mlir::Operation::setAttr / getAttr — dictionary access.
+    pub fn set_attr(&mut self, op: OpId, name: &str, attr: Attribute) {
+        self.ops[op.0 as usize].attrs.insert(name.to_string(), attr);
+    }
+
+    pub fn get_attr(&self, op: OpId, name: &str) -> Option<&Attribute> {
+        self.ops[op.0 as usize].attrs.get(name)
+    }
+
+    /// mlir::Operation::walk (pre-order): all ops in `block` and their
+    /// nested regions, in program order.
+    pub fn walk_block(&self, block: BlockId) -> Vec<OpId> {
+        let mut out = Vec::new();
+        for &op in &self.blocks[block.0 as usize].ops {
+            out.push(op);
+            for &r in &self.ops[op.0 as usize].regions {
+                for &b in &self.regions[r.0 as usize].blocks {
+                    out.extend(self.walk_block(b));
+                }
+            }
+        }
+        out
+    }
+
+    /// The `builtin.module` body block.
+    pub fn module_block(&self) -> BlockId {
+        self.regions[self.ops[self.root_op.0 as usize].regions[0].0 as usize].blocks[0]
+    }
+
+    /// func.getOps<T> — ops with the given name directly in a block.
+    pub fn get_ops_by_name(&self, block: BlockId, dialect: &str, name: &str) -> Vec<OpId> {
+        self.blocks[block.0 as usize]
+            .ops
+            .iter()
+            .copied()
+            .filter(|&o| {
+                let od = &self.ops[o.0 as usize];
+                od.name.dialect == dialect && od.name.op == name
+            })
+            .collect()
+    }
+
+    /// mlir::Value::replaceAllUsesWith. Use-list order preservation: the
+    /// old uses (in order) are rewritten and PREPENDED to the new value's
+    /// use list, mirroring MLIR's splice-onto-front behavior
+    /// (IR/Operation.cpp Value::replaceAllUsesWith -> dropUse/addUse).
+    pub fn replace_all_uses_with(&mut self, from: ValueId, to: ValueId) {
+        let old_uses = std::mem::take(&mut self.values[from.0 as usize].uses);
+        for u in &old_uses {
+            self.ops[u.op.0 as usize].operands[u.operand] = to;
+        }
+        let mut new_uses: Vec<Use> = old_uses;
+        new_uses.extend(self.values[to.0 as usize].uses.iter().copied());
+        self.values[to.0 as usize].uses = new_uses;
+    }
+
+    /// mlir::Operation::erase — remove from its block and drop uses.
+    /// (Nested regions are erased wholesale; results must be unused.)
+    pub fn erase_op(&mut self, op: OpId) {
+        let operands = self.ops[op.0 as usize].operands.clone();
+        for v in operands {
+            self.values[v.0 as usize].uses.retain(|u| u.op != op);
+        }
+        let regions: Vec<_> = self.ops[op.0 as usize].regions.clone();
+        for r in regions {
+            self.erase_region(r);
+        }
+        if let Some(block) = self.ops[op.0 as usize].block.take() {
+            self.blocks[block.0 as usize].ops.retain(|&o| o != op);
+        }
+    }
+
+    fn erase_region(&mut self, region: RegionId) {
+        let blocks = std::mem::take(&mut self.regions[region.0 as usize].blocks);
+        for b in blocks {
+            let ops = std::mem::take(&mut self.blocks[b.0 as usize].ops);
+            for o in ops {
+                self.erase_op(o);
+            }
+        }
+    }
+
+    /// mlir::Operation::moveBefore/moveAfter is expressed by the rewriter;
+    /// the raw splice used by async.execute insertion:
+    /// insert `op` into `block` at the end.
+    pub fn append_to_block(&mut self, op: OpId, block: BlockId) {
+        self.ops[op.0 as usize].block = Some(block);
+        self.blocks[block.0 as usize].ops.push(op);
+    }
+
+    /// mlir::async::ExecuteOp::getBody — the single body block of the
+    /// async.execute region (async dialect ops.td: the body region has
+    /// exactly one block).
+    pub fn exec_body_block(&self, exec: OpId) -> BlockId {
+        let region = self.ops[exec.0 as usize].regions[0];
+        self.regions[region.0 as usize].blocks[0]
+    }
+}
+
+/// The construction API (mlir::OpBuilder shape): typed helpers that create
+/// ops with the arena wiring, so the frontend (wave 2+) and the analysis
+/// test builders construct graphs the same way the reference builders do.
+pub struct OpBuilder<'c> {
+    ctx: &'c mut IrContext,
+}
+
+impl<'c> OpBuilder<'c> {
+    pub fn new(ctx: &'c mut IrContext) -> OpBuilder<'c> {
+        OpBuilder { ctx }
+    }
+
+    pub fn ctx(&mut self) -> &mut IrContext {
+        self.ctx
+    }
+
+    /// OpBuilder::create<OpTy> at the end of `block`.
+    pub fn create(
+        &mut self,
+        name: OpName,
+        operands: Vec<ValueId>,
+        result_types: Vec<NdType>,
+        block: BlockId,
+    ) -> OpId {
+        let op = self.ctx.create_op(name, operands, result_types);
+        self.ctx.append_to_block(op, block);
+        op
+    }
+
+    /// Create + add a region with one empty block (async.execute shape).
+    /// Returns (op, bodyBlock).
+    pub fn create_with_body(
+        &mut self,
+        name: OpName,
+        operands: Vec<ValueId>,
+        result_types: Vec<NdType>,
+        block: BlockId,
+    ) -> (OpId, BlockId) {
+        let op = self.ctx.create_op(name, operands, result_types);
+        self.ctx.append_to_block(op, block);
+        let region = self.ctx.create_region(Some(op));
+        self.ctx.op_mut(op).regions.push(region);
+        let body = self.ctx.create_block(region);
+        self.ctx.regions[region.0 as usize].blocks.push(body);
+        (op, body)
+    }
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn f16_1d(n: i64) -> NdType {
+        NdType::new(Shape(vec![n]), DimsOrder::C, ElemType::F16, MemoryKind::DDR)
+    }
+
     #[test]
-    fn op_name_roundtrip() {
-        let n = OpName::new("IE", "convolution");
-        assert_eq!(n.to_string(), "IE.convolution");
-        let mut reg = DialectRegistry::default();
-        reg.register(OpDefinition {
-            name: OpName::new("IE", "convolution"),
-            td: "tblgen/vpux/IE/IR/ops.td (wave 4)",
-            cpp: "dialect/IE/transforms (wave 4)",
-            summary: "placeholder registry entry",
-        });
-        assert!(reg.lookup(&n).is_some());
+    fn arena_def_use() {
+        let mut ctx = IrContext::default();
+        let mb = ctx.module_block();
+        let (a, c, user) = {
+            let mut b = OpBuilder::new(&mut ctx);
+            let a = b.create(OpName::new("IE", "add"), vec![], vec![f16_1d(4)], mb);
+            let c = b.create(OpName::new("IE", "multiply"), vec![], vec![f16_1d(4)], mb);
+            let ra = b.ctx().op(a).results[0];
+            let rc = b.ctx().op(c).results[0];
+            let user = b.create(OpName::new("IE", "add"), vec![ra, rc], vec![f16_1d(4)], mb);
+            (a, c, user)
+        };
+        let ra = ctx.op(a).results[0];
+        // use-lists: ra's front use is the new add
+        assert_eq!(ctx.value(ra).uses[0].op, user);
+        assert_eq!(ctx.defining_op(ra), Some(a));
+        assert_eq!(ctx.users(ra), vec![user]);
+        assert_eq!(
+            ctx.parent_of_type(user, "builtin", "module"),
+            Some(ctx.root_op)
+        );
+    }
+
+    #[test]
+    fn replace_all_uses() {
+        let mut ctx = IrContext::default();
+        let mb = ctx.module_block();
+        let (a, c, u1, u2) = {
+            let mut b = OpBuilder::new(&mut ctx);
+            let a = b.create(OpName::new("IE", "add"), vec![], vec![f16_1d(4)], mb);
+            let c = b.create(OpName::new("IE", "add"), vec![], vec![f16_1d(4)], mb);
+            let ra = b.ctx().op(a).results[0];
+            let u1 = b.create(OpName::new("IE", "relu"), vec![ra], vec![f16_1d(4)], mb);
+            let u2 = b.create(OpName::new("IE", "relu"), vec![ra], vec![f16_1d(4)], mb);
+            (a, c, u1, u2)
+        };
+        let ra = ctx.op(a).results[0];
+        let rc = ctx.op(c).results[0];
+
+        ctx.replace_all_uses_with(ra, rc);
+        assert!(ctx.value(ra).uses.is_empty());
+        assert_eq!(ctx.op(u1).operands, vec![rc]);
+        assert_eq!(ctx.op(u2).operands, vec![rc]);
+        // the moved uses are at the FRONT of rc's list, in old order
+        let uses: Vec<OpId> = ctx.value(rc).uses.iter().map(|u| u.op).collect();
+        assert_eq!(uses, vec![u2, u1]);
+    }
+
+    #[test]
+    fn attr_and_walk() {
+        let mut ctx = IrContext::default();
+        let mb = ctx.module_block();
+        let exec = {
+            let mut b = OpBuilder::new(&mut ctx);
+            let (exec, _body) =
+                b.create_with_body(OpName::new("async", "execute"), vec![], vec![], mb);
+            exec
+        };
+        let body = ctx.exec_body_block(exec);
+        {
+            let mut b = OpBuilder::new(&mut ctx);
+            b.create(OpName::new("VPUIP", "NCEClusterTask"), vec![], vec![], body);
+        }
+        ctx.set_attr(
+            exec,
+            "async-deps-index",
+            Attribute::Int {
+                value: 7,
+                width: 64,
+            },
+        );
+        assert_eq!(
+            ctx.get_attr(exec, "async-deps-index").unwrap().as_int(),
+            Some(7)
+        );
+
+        let walked = ctx.walk_block(mb);
+        // pre-order walk descends into the async.execute body region
+        assert_eq!(walked.len(), 2);
+        assert_eq!(walked[0], exec);
+        let body_ops = ctx.walk_block(ctx.exec_body_block(exec));
+        assert_eq!(body_ops.len(), 1);
+        assert_eq!(
+            ctx.find_ancestor_op_in_region(body_ops[0], ctx.op(exec).regions[0]),
+            Some(body_ops[0])
+        );
+        // ancestor search from a non-contained op fails
+        assert_eq!(
+            ctx.find_ancestor_op_in_region(exec, ctx.op(exec).regions[0]),
+            None
+        );
+    }
+
+    #[test]
+    fn erase_op_drops_uses() {
+        let mut ctx = IrContext::default();
+        let mb = ctx.module_block();
+        let (a, u) = {
+            let mut b = OpBuilder::new(&mut ctx);
+            let a = b.create(OpName::new("IE", "add"), vec![], vec![f16_1d(4)], mb);
+            let ra = b.ctx().op(a).results[0];
+            let u = b.create(OpName::new("IE", "relu"), vec![ra], vec![f16_1d(4)], mb);
+            (a, u)
+        };
+        let ra = ctx.op(a).results[0];
+        ctx.erase_op(u);
+        assert!(ctx.value(ra).uses.is_empty());
+        assert_eq!(ctx.block(mb).ops, vec![a]);
     }
 }

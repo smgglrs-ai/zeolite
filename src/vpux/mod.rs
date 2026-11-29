@@ -33,6 +33,7 @@
 //!                    byte-equivalence gate of the whole project.
 
 pub mod backend;
+pub mod core;
 pub mod diff;
 pub mod elf_out;
 pub mod frontend;

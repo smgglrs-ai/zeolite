@@ -30,7 +30,7 @@
 //! reference passes' structure (grab-before/after callbacks, nested pm
 //! targets) is load-bearing for 1:1 transcription.
 
-use crate::vpux::ir::{Module, OpName};
+use crate::vpux::ir::{IrContext, OpName};
 
 /// The per-pass error type (vpux/utils/core/error.hpp VPUX_THROW).
 #[derive(Debug)]
@@ -68,7 +68,7 @@ pub trait Pass {
     /// The pass's own citation: the reference .cpp file + line range of
     /// its runOnOperation (e.g. "dialect/IE/transforms/seops_to_matmul.cpp:30-84").
     fn reference(&self) -> &'static str;
-    fn run(&mut self, module: &mut Module, ctx: &PassContext) -> Result<(), PassError>;
+    fn run(&mut self, module: &mut IrContext, ctx: &PassContext) -> Result<(), PassError>;
 }
 
 /// A pass that exists only as a registry entry until its wave lands —
@@ -87,7 +87,7 @@ impl Pass for UntranslatedPass {
     fn reference(&self) -> &'static str {
         self.citation
     }
-    fn run(&mut self, _m: &mut Module, _ctx: &PassContext) -> Result<(), PassError> {
+    fn run(&mut self, _m: &mut IrContext, _ctx: &PassContext) -> Result<(), PassError> {
         Err(PassError {
             pass: self.id,
             message: format!(
@@ -126,7 +126,7 @@ impl OpPassManager {
         self.passes.push(p);
     }
 
-    pub fn run(&mut self, module: &mut Module, ctx: &PassContext) -> Result<(), PassError> {
+    pub fn run(&mut self, module: &mut IrContext, ctx: &PassContext) -> Result<(), PassError> {
         for p in self.passes.iter_mut() {
             p.run(module, ctx)?;
         }
@@ -190,7 +190,7 @@ mod tests {
         // no-ops).
         let mut pm = npu40xx_default_hw_pipeline();
         let err = pm
-            .run(&mut Module::default(), &PassContext::default())
+            .run(&mut IrContext::default(), &PassContext::default())
             .unwrap_err();
         assert_eq!(err.pass, "initializePipeline");
     }

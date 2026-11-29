@@ -1,0 +1,12 @@
+//! The npu_compiler CORE analysis layer, translated 1:1 from
+//! `src/vpux_compiler/src/core/` (+ the two scheduler-facing utils
+//! `linear_scan.hpp` / `partitioner.hpp`).
+//!
+//! Wave-3 scope (honest): the dependency graph (async_deps_info), the
+//! linear-scan allocation machinery (partitioner / linear_scan /
+//! linear_scan_handler), cycle-cost bookkeeping (cycle_cost_info), the
+//! execution-group analysis, and the scheduler CONTROL-EDGES framework.
+//! barrier_info (3,781 l), the full feasible_memory_scheduler +
+//! concurrent_scheduler, aliases_info / mem_live_range_info / allocation_info,
+//! tiling and the cost models are the recorded next increments (see
+//! docs/vpux-wave3-report.md).
