@@ -533,9 +533,15 @@ fn pool_is_supported_ie(
         return Ok(false);
     }
     // op.getRoundingType() != FLOOR — the substrate IE pools carry the
-    // importer's default (FLOOR); a different rounding value is loud.
+    // importer's default (FLOOR, the Enum→Opaque print form); a
+    // different rounding value is loud.
     if let Some(r) = ctx.get_attr(op, "rounding_type") {
-        if r.as_str() != Some("FLOOR") {
+        let is_floor = match r {
+            crate::vpux::ir::Attribute::Str(s) => s == "FLOOR",
+            crate::vpux::ir::Attribute::Opaque(s) => s.contains("FLOOR"),
+            _ => false,
+        };
+        if !is_floor {
             return Ok(false);
         }
     }

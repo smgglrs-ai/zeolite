@@ -65,7 +65,7 @@ use crate::vpux::passes::{Pass, PassContext, PassError};
 const IE_MATMUL: fn() -> OpName = || OpName::new("IE", "MatMul");
 const IE_CONVOLUTION: fn() -> OpName = || OpName::new("IE", "Convolution");
 const IE_GROUP_CONVOLUTION: fn() -> OpName = || OpName::new("IE", "GroupConvolution");
-const IE_MAX_POOL: fn() -> OpName = || OpName::new("IE", "MaxPool");
+const IE_MAX_POOL: fn() -> OpName = || OpName::new("IE", "MaxPool8");
 const IE_AVG_POOL: fn() -> OpName = || OpName::new("IE", "AvgPool");
 const IE_ADD: fn() -> OpName = || OpName::new("IE", "Add");
 const IE_PERMUTE_QUANTIZE: fn() -> OpName = || OpName::new("IE", "PermuteQuantize");
@@ -809,7 +809,22 @@ fn pool_to_nce(
         )
     };
     let results = ctx.op(new).results.clone();
-    rw.replace_op(op, &results);
+    // IE.MaxPool8's opset8 form carries the (unused) indices output —
+    // the reference's IE::MaxPoolOp has one result; replace the FIRST
+    // result and require the extras dead.
+    let orig_results = ctx.op(op).results.clone();
+    if orig_results.len() == results.len() {
+        rw.replace_op(op, &results);
+    } else {
+        assert_eq!(results.len(), 1, "pool_to_nce: unexpected NCE result count");
+        for &extra in &orig_results[1..] {
+            assert!(
+                ctx.users(extra).is_empty(),
+                "pool_to_nce: a used extra pool result cannot be dropped"
+            );
+        }
+        rw.replace_op_first(op, results[0]);
+    }
     Ok(true)
 }
 

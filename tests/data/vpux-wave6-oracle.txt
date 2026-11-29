@@ -140,5 +140,5 @@
 21-canon-tail: IE.Add=3 IE.AffineReshape=2 IE.Convolution=2 IE.LayoutCast=3 IE.MatMul=1 IE.MaxPool8=2 IE.ReLU=2 IE.Reorder=2 const.Declare=6 
 22-convert-reorder-to-permute-quantize: IE.Add=3 IE.AffineReshape=2 IE.Convolution=2 IE.LayoutCast=3 IE.MatMul=1 IE.MaxPool8=2 IE.ReLU=2 IE.Reorder=2 const.Declare=6 
 23-convert-to-mem-permute: IE.Add=3 IE.AffineReshape=2 IE.Convolution=2 IE.LayoutCast=3 IE.MatMul=1 IE.MaxPool8=2 IE.MemPermute=2 IE.ReLU=2 const.Declare=6 
-24-convert-ie-to-vpu-nce: IE.Add=3 IE.AffineReshape=2 IE.Convolution=2 IE.LayoutCast=3 IE.MatMul=1 IE.MaxPool8=2 IE.MemPermute=2 IE.ReLU=2 const.Declare=6 
-25-convert-layers-to-vpu: VPU.Add=3 VPU.AffineReshape=2 VPU.Convolution=2 VPU.LayoutCast=3 VPU.MatMul=1 VPU.MaxPool8=2 VPU.MemPermute=2 VPU.ReLU=2 const.Declare=6 
+24-convert-ie-to-vpu-nce: IE.Add=3 IE.AffineReshape=2 IE.Convolution=2 IE.LayoutCast=3 IE.MatMul=1 IE.MaxPool8=1 IE.MemPermute=2 IE.ReLU=2 VPU.NCEMaxPool=1 const.Declare=6 
+25-convert-layers-to-vpu: VPU.Add=3 VPU.AffineReshape=2 VPU.Convolution=2 VPU.LayoutCast=3 VPU.MatMul=1 VPU.MaxPool8=1 VPU.MemPermute=2 VPU.NCEMaxPool=1 VPU.ReLU=2 const.Declare=6 

@@ -431,6 +431,22 @@ impl<'c> ConversionDriver<'c> {
         self.replaced_set.insert(op);
     }
 
+    /// replaceOp on a multi-result op where only the FIRST result has a
+    /// replacement (IE.MaxPool8's dead opset8 indices output): the
+    /// extras map to nothing and must have no uses.
+    pub fn replace_op_first(&mut self, op: OpId, new_value: crate::vpux::ir::ValueId) {
+        let results = self.ctx.op(op).results.clone();
+        for &extra in &results[1..] {
+            assert!(
+                self.ctx.users(extra).is_empty(),
+                "replace_op_first: a used extra result cannot be dropped"
+            );
+        }
+        self.mapping.map(results[0], vec![new_value]);
+        self.replaced.push(op);
+        self.replaced_set.insert(op);
+    }
+
     /// rewriter.eraseOp inside a conversion is a replaceOp with no
     /// replacements.
     pub fn erase_op(&mut self, op: OpId) {

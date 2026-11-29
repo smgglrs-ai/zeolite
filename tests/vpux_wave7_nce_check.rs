@@ -168,18 +168,41 @@ fn convert_ie_to_vpu_nce_is_a_corpus_no_op() {
         zeolite::vpux::conversion::convert_ie_to_vpu_nce::ConvertIEToVPUNCEPass
             .run(&mut ctx, &pc)
             .unwrap();
+        // STAGE-2A CORRECTION (2026-11-29): the wave-7 "corpus no-op" was
+        // over-determined — MaxPoolToNCE rooted at "IE.MaxPool" while the
+        // substrate's opset8 import is "IE.MaxPool8" (the pools could
+        // NEVER match by name). With the name fixed, the one
+        // already-aligned pool (mnist pool2, C=16) converts on the OLD
+        // chain too; every other op still fails its legality check.
+        // Without stage 2a: mnist-12 converts exactly 1 NCEMaxPool.
+        // the consumed IE.MaxPool8 must also leave the inventory
+        let mut post = inventory(&ctx);
+        let mut expected = pre.clone();
+        if name == "mnist-12" {
+            assert_eq!(
+                post.remove("VPU.NCEMaxPool"),
+                Some(1),
+                "{name}: the aligned pool must convert"
+            );
+            let mp = expected.get_mut("IE.MaxPool8").expect("pools in pre");
+            *mp -= 1;
+        }
         assert_eq!(
-            &inventory(&ctx),
-            &pre,
-            "{name}: ConvertIEToVPUNCE must be a no-op on the substrate IR"
+            &post, &expected,
+            "{name}: ConvertIEToVPUNCE's pre-stage-2a inventory drifted"
         );
-        assert!(
-            !ctx.walk_block(ctx.module_block()).into_iter().any(|o| ctx
-                .op(o)
-                .name
-                .to_string()
-                .starts_with("VPU.NCE")),
-            "{name}: no VPU.NCE op may appear"
+        // (the stage-2a correction: mnist's ONE aligned pool now appears
+        // as VPU.NCEMaxPool — accounted above; every other entry must
+        // still carry no NCE op)
+        let nce_ops: usize = ctx
+            .walk_block(ctx.module_block())
+            .into_iter()
+            .filter(|&o| ctx.op(o).name.to_string().starts_with("VPU.NCE"))
+            .count();
+        let allowed = if name == "mnist-12" { 1 } else { 0 };
+        assert_eq!(
+            nce_ops, allowed,
+            "{name}: the pre-stage-2a NCE op count drifted"
         );
     }
 }
@@ -423,6 +446,15 @@ fn stage_2a_expansion_flips_the_nce_no_op() {
             "mnist-12 carries no VPU.NCEConvolution — the stage-2a expansion did not unlock the convs (left: {inv:?})"
         );
         assert_eq!(conv_left, 0, "an unconverted VPU.Convolution remains");
+        // the pools convert too: 2 conv + 2 pool + 1 eltwise = 5 NCE ops,
+        // matching the golden blob's 5 DPU tasks (task.dpu.invariant)
+        let nce_pool = inv.get("VPU.NCEMaxPool").copied().unwrap_or(0);
+        assert_eq!(nce_pool, 2, "the mnist pools must convert to NCEMaxPool");
+        assert_eq!(
+            nce_conv + nce_pool + inv.get("VPU.NCEEltwise").copied().unwrap_or(0),
+            5,
+            "mnist-12 must carry exactly 5 NCE ops (the golden blob's DPU task count)"
+        );
 
         // THE KG WEIGHT-TABLE BYTE CHECK (the mission's stage-2a gate):
         // every NCEConvolution carries the legacy KG table — the

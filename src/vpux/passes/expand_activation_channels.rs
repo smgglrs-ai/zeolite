@@ -459,7 +459,7 @@ fn general_rewrite(
 
     if out_pad == 0 {
         let res = rw.ctx.op(new_op).results[0];
-        rw.replace_op(op, &[res]);
+        replace_first_result(rw, op, res);
         return Ok(true);
     }
     // the meaningful-output slice
@@ -470,8 +470,25 @@ fn general_rewrite(
     let slice_loc = format!("{base}.slice_out");
     let new_val = rw.ctx.op(new_op).results[0];
     let slice = create_slice(rw, op, &slice_loc, new_val, offsets, sizes, out_ty);
-    rw.replace_op(op, &[slice]);
+    replace_first_result(rw, op, slice);
     Ok(true)
+}
+
+/// replaceOpWithNewOp on a possibly multi-result op (IE.MaxPool8's
+/// opset8 form carries the unused indices output): the FIRST result is
+/// replaced by the new value, the extras must be unused (the reference's
+/// IE op has one result — the importer's extra indices output is dead).
+fn replace_first_result(rw: &mut PatternRewriter, op: OpId, new_val: ValueId) {
+    let results = rw.ctx.op(op).results.clone();
+    rw.ctx.replace_all_uses_with(results[0], new_val);
+    for &extra in &results[1..] {
+        let uses = rw.ctx.users(extra);
+        assert!(
+            uses.is_empty(),
+            "expand-activation-channels: an op with a USED extra result cannot be rewritten"
+        );
+    }
+    rw.erase_op(op);
 }
 
 /// Clone `op` with a new input and result type, carrying every attr
