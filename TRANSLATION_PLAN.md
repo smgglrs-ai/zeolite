@@ -2544,3 +2544,69 @@ regresses to form-modulo-the-named-residual until they land.
   root evidence). Report: docs/vpux-dump-round6-report.md. 889 test
   lines green (811 lib), fmt, zeolite blob sha256 795525b2..c96
   unchanged, goldens untouched.
+## Stage 26-r7 (2026-11-30): the IE residual round — the OSE remainder + the greedy-driver fold surface + the EAC filter order; zdec2's per-position Expand/Slice/SC counts ALL equal the live tree and the NCE conversion re-derives ALL 17 convs
+
+**Branch stage26-r7.** The round-6 residual queue closed on the zdec2
+surface; the per-delta bisect (the round-6 tree instrument + a
+stage-wise our-side probe) found three of the four exit deltas were
+OUR translations, not missing passes:
+
+- **OptimizeSliceSoftmaxExpand** (optimize_slice_expand.cpp:1672-1719 +
+  genericOptimizeSliceImplicitExpand :1136-1210 + getExpandAxis
+  expand_utils.cpp:672-679 + getInnermostNonTrivialDim
+  dims_order.cpp:407-416) — the Expand(SoftMax(Slice)) fusion: the
+  softmax moves onto the slice's source at full width, the expand
+  dies, the padded tail is recorded in the softmax's padSize attr
+  (the live member-276 pair: the 2 qk slice_out + 2 pv expand_input
+  removed, the SoftMax retyped [1,16,16,1] with padSize 8). The
+  AUTO_PADDING_IDU skip is default-false (config_option_utils.cpp:
+  47-49). The remaining implicit-expand instantiations
+  (QuantizeCast/HSwish/Swish/Gelu/Clamp), the LayoutCast/ViewLike/
+  ShapeCast-swap/Concat/PRelu/Eltwise/ops-chain families stay the
+  recorded dump-proven-unfired gaps.
+- **The greedy-driver fold step** (drivers.rs
+  apply_patterns_greedily): mlir's applyPatternsAndFoldGreedily — the
+  function the vpux walk_utils applyPatternsGreedily calls — folds
+  operations as part of the worklist; the shared try_fold table
+  gained the IE.Slice (slice.cpp:85-88), IE.ShapeCast
+  (shape_cast.cpp:47-51) and IE.AffineReshape (affine_reshape.cpp:
+  130-139) identity arms. This is what removes the trivial Slice
+  OptimizeExpandSlice creates at OSE-2 (member-281 Slice 4->0), the
+  4 identity ShapeCasts our optimize-reorders created (the +4 SC
+  baseline), and the moved wrap ARs at the 2nd PAR (member-285 AR
+  57->47 — the −10 elimination, now ours exactly).
+- **The member-280 canonicalizer surface**: FuseWithShapeCastOr-
+  AffineReshape (shape_cast.cpp:70-100) + IE::SliceOp::
+  getCanonicalizationPatterns (slice.cpp:170-173:
+  ProcessNegativeOffset + ComposeSlice) — the shapecast daisy-chain
+  fold, SC 12->9 at the exact position.
+- **The EAC filter-order fix** (expand_activation_channels.rs): the
+  padded-filter Concat + zero consts now keep the filter's dims order
+  (the changeShape semantics, expand_utils.cpp:135) — the 2 pv convs
+  previously failed ConvertIEToVPUNCE's OYXI filter-layout check with
+  our rank-canonical NCHW types (the real 15-vs-17 conversion delta).
+- **THE GATE, CORRECTED**: the reference's live ConvertIEToVPUNCE
+  output (137_503, stable to the ELF boundary) is **17
+  VPU.NCE.Convolution + 4 VPU.NCE.Eltwise + 2 VPU.NCE.MaxPool** — the
+  round-5/6 "13 NCEConvolution" gate number was a miscount of the 23
+  NCE ops (the firing table corrected). Ours re-derives **17+4 at
+  stage 24**; the 2 NCE.MaxPool convert at 25 (blocked on the
+  cross-tree IE.MaxPool rename, the byte-gate agent's).
+- The final composition chain (the round-7 report's table): every
+  per-position Expand/Slice/ShapeCast/MP/PC/MaxPool count equals the
+  live tree exactly (23i Expand 7/Slice 4/SC 0; 23j5 Expand 6/SC 12/
+  Slice 4; 23k SC 9; 23l Expand 2/Slice 0/SC 9; 23n the −10; 23r the
+  exit form MP 2/PC 37/PQ 0/MaxPool 2/SC 11/Expand 2/Slice 0). The
+  single named remainder: the +4 AR / −2 Reshape / −2 Concat
+  middle-chain baseline (our 12-canon-prelowprecision population vs
+  the reference's members 150-380 chain — the Reshape_15/56 fusion,
+  nce-ops-to-4d's −8 at its pinned position, optimize-op-slice −4), a
+  middle-segment re-derivation recorded as the round-8 head item if
+  the byte gate needs it.
+- mnist-12 gated (23p MP 1->0 + PC 3 = the live member-291 exit, 24 =
+  3 NCEConvolution + 2 NCEMaxPool, 25 PASSES); the driver-fold
+  side effects re-pinned with derivations (zattn-gqa-rot's batch-op
+  identity Reshape; zdec2's optimize-reorders SC 11 = the reference's
+  pre-conversion SC count). 852 test lines green (817 lib), fmt,
+  zeolite blob sha256 795525b2..c96 unchanged, goldens untouched.
+  Report: docs/vpux-dump-round7-report.md.

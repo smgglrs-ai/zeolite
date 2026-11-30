@@ -1,5 +1,7 @@
 # zdec2 MemPermute-tail per-pass firing table (round 5 instrument,
-# round 6 CORRECTED against a fresh full-pipeline tree)
+# round 6 CORRECTED against a fresh full-pipeline tree,
+# round 7 CORRECTED AGAIN — the conversion gate number + the OSE/canon
+# member rows)
 
 The round-5 per-pass attribution instrument: a full per-pass BEFORE/AFTER
 IR dump of the REAL compiler over zdec2, via the developer-build env vars
@@ -46,6 +48,30 @@ tree-mnist-r6 (mnist-12).
   PC folds inside the greedy run). The round-5 "mnist executor no-op"
   claim was wrong at the member-291 position.
 
+## ROUND-7 CORRECTIONS to the round-6 table (fresh-tree evidence)
+
+- **The "13 NCEConvolution + 4 NCEEltwise" conversion gate number was
+  a ROUND-5 MISCOUNT**: the live tree's ConvertIEToVPUNCE AFTER
+  (137_503_convert-IE-to-VPU-NCE.mlir) carries **17 VPU.NCE.Convolution
+  + 4 VPU.NCE.Eltwise + 2 VPU.NCE.MaxPool** (23 NCE ops — the "13+4"
+  was a mis-decomposition of the 23), and every member from 503 to the
+  ELF boundary keeps 17/4/2. Ours now re-derives 17+4 at stage 24 (the
+  2 NCE.MaxPool convert at 25, blocked on the cross-tree IE.MaxPool
+  rename).
+- The round-6 OSE-2 row's "Expand 6->2, Slice 4->0" is
+  OptimizeExpandSlice + the greedy driver's FOLD (SliceOp::fold,
+  slice.cpp:85-88) — the trivial replacement slice folds in-pass; the
+  round-3 scoped-gap claim "the shapecast family does not fire" is
+  CORRECTED for the member-280 canonicalizer: FuseWithShapeCastOr-
+  AffineReshape (shape_cast.cpp:70-100) folds the shapecast daisy
+  chain, SC 12->9 at the exact position.
+- The OSE-1 (member 276) diff also removes the 2 pv expand_input +
+  2 qk slice_out around the softmaxes — OptimizeSliceSoftmaxExpand
+  (optimize_slice_expand.cpp:1672-1719), translated round 7.
+- The AR 57->47 drop at the second PAR (285) is the MoveThrough*
+  patterns + the greedy driver's AffineReshapeOp identity fold
+  (affine_reshape.cpp:130-139) composing the wrap pairs to identity.
+
 ## The firing table (zdec2; consecutive files compared byte-identical
 ## modulo the header line)
 
@@ -68,10 +94,11 @@ tree-mnist-r6 (mnist-12).
 | **293** | **Canonicalizer** | **FIRES: PC 41->37 (the two PC pairs of each pool conversion fuse)** |
 | 294-295 | CSE, UniquifySimilarOps | no-op (295 byte-identical — the round-6 correction) |
 | **296-320** | RemoveViewLikeOpsChain .. ConvertDynamicQuantToVPUNCE | **ALL no-ops (byte-identical IR from 295 to ConvertIEToVPUNCE — the exit form is reached at 293)** |
-| 321 | ConvertIEToVPUNCE | 13 NCEConvolution + 4 NCEEltwise |
+| 321 | ConvertIEToVPUNCE | **17 NCEConvolution + 4 NCEEltwise + 2 NCEMaxPool (the live 137_503 pair — the round-5/6 "13+4" CORRECTED, see above; ours re-derives 17+4 at stage 24)** |
 
 The exit form the reference reaches: 17 conv / 4 Add / **MP 2 / PC 37 /
 PQ 0** / 43 AR / 2 Concat / 2 Expand / **2 MaxPool** / 2 Reshape / 11
-ShapeCast. OURS (round 6, stage 23r): MP 2 / PC 37 / PQ 0 / MaxPool 2
-MATCH; AR 51 / SC 16 / Expand 4 / Slice 6 are the recorded residuals
-(the OSE-remainder patterns + the pre-existing AR baseline delta).
+ShapeCast. OURS (round 7, stage 23r): MP 2 / PC 37 / PQ 0 / MaxPool 2 /
+SC 11 / Expand 2 / Slice 0 ALL MATCH; AR 47 (+4) / Reshape 0 (−2) /
+Concat 2 (−2) are the middle-chain baseline (the round-7 report's
+named remainder).
