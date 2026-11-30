@@ -36,6 +36,7 @@ pub mod adjust_layouts;
 pub mod batch_op_processing;
 pub mod canonicalizer;
 pub mod conversion;
+pub mod convert_fc_to_conv;
 pub mod convert_gqa_to_attention_dma;
 pub mod convert_nce_ops_to_4d;
 pub mod convert_precision_to_fp;

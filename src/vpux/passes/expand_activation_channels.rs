@@ -307,8 +307,26 @@ pub fn create_or_fold_expand(
                         vec![out_ty],
                     );
                     rw.ctx.op_mut(new).loc = Some(loc.to_string());
+                    // the pass-materialized-const convention: the padded
+                    // payload rides as Bytes under both attr spellings
+                    // (see create_tensor_from_table_data)
                     rw.ctx
-                        .set_attr(new, "content_bytes", Attribute::Bytes(padded));
+                        .set_attr(new, "content_bytes", Attribute::Bytes(padded.clone()));
+                    rw.ctx.set_attr(new, "content", Attribute::Bytes(padded));
+                    return rw.ctx.op(new).results[0];
+                }
+            } else if let Some(Attribute::Bytes(b)) = rw.ctx.get_attr(def, "content") {
+                if let Some(padded) = expand_content_bytes(&in_ty, &pads_begin, &pads_end, b) {
+                    let new = rw.create_before(
+                        anchor,
+                        OpName::new("const", "Declare"),
+                        vec![],
+                        vec![out_ty],
+                    );
+                    rw.ctx.op_mut(new).loc = Some(loc.to_string());
+                    rw.ctx
+                        .set_attr(new, "content_bytes", Attribute::Bytes(padded.clone()));
+                    rw.ctx.set_attr(new, "content", Attribute::Bytes(padded));
                     return rw.ctx.op(new).results[0];
                 }
             }
@@ -540,7 +558,14 @@ fn rewrite_convolution(rw: &mut PatternRewriter, op: OpId) -> Result<bool, Strin
             let bias_val = if out_pad == 0 {
                 bias
             } else {
+                // expand_activation_channels.cpp:167-176 — the bias pads
+                // are rank-matched with the C dim (index 1) carrying the
+                // pad (a [1,OC,1,1] bias pads to [1,OC+pad,1,1]; the
+                // stage-2a form `vec![out_pad]` covered only the 1D
+                // [OC] bias — the FC convs carry the 4D form)
                 let bias_ty = rw.ctx.value(bias).ty.clone();
+                let mut bias_pads_end = vec![0i64; bias_ty.shape.rank()];
+                bias_pads_end[1] = out_pad;
                 let loc = format!(
                     "{}.expand_bias",
                     rw.ctx.op(op).loc.clone().unwrap_or_default()
@@ -551,7 +576,7 @@ fn rewrite_convolution(rw: &mut PatternRewriter, op: OpId) -> Result<bool, Strin
                     &loc,
                     bias,
                     vec![0; bias_ty.shape.rank()],
-                    vec![out_pad],
+                    bias_pads_end,
                 )
             };
             operands.push(bias_val);

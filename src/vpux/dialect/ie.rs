@@ -271,8 +271,17 @@ pub fn create_or_fold_reshape(
     if let Some(decl) = const_declare_result(ctx, input) {
         // reshape.cpp:129-132 — the folded const carries the same content
         // window with the reshaped type (materializeConstant at `loc`).
-        let content = ctx.op(decl).attrs.get("content").cloned();
-        let content_bytes = ctx.op(decl).attrs.get("content_bytes").cloned();
+        // The substrate convention for pass-materialized consts: the
+        // payload rides as Bytes under BOTH attr spellings (the import's
+        // "content" is the Opaque print form; the pass readers — the KG
+        // table builder, the conversion's const content reads — read the
+        // Bytes form, see create_tensor_from_table_data).
+        let payload = ctx
+            .op(decl)
+            .attrs
+            .get("content_bytes")
+            .cloned()
+            .or_else(|| ctx.op(decl).attrs.get("content").cloned());
         let new = crate::vpux::ir::create_op_at(
             ctx,
             OpName::new("const", "Declare"),
@@ -281,11 +290,9 @@ pub fn create_or_fold_reshape(
             Some(loc.to_string()),
             pos,
         );
-        if let Some(c) = content {
-            ctx.set_attr(new, "content", c);
-        }
-        if let Some(cb) = content_bytes {
-            ctx.set_attr(new, "content_bytes", cb);
+        if let Some(c) = payload {
+            ctx.set_attr(new, "content", c.clone());
+            ctx.set_attr(new, "content_bytes", c);
         }
         return ctx.op(new).results[0];
     }

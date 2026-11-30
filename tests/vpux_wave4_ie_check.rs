@@ -130,8 +130,20 @@ fn translated_stages() -> Vec<Stage> {
             ),
         },
         Stage {
+            // trace member 81 — the canonicalizer right after the rewriter
+            // executor: the flattened qk/pv MatMuls hit the MatMul
+            // canonicalization here and become IE.FullyConnected
+            name: "AdjustPrecision: post-batch-op canonicalizer",
+            pass: Box::new(CanonicalizerPass),
+        },
+        Stage {
             name: "AdjustPrecision: convert-precision-to-fp",
             pass: Box::new(ConvertPrecisionToFPPass::default()),
+        },
+        Stage {
+            // trace member 94 — the pre-OperationConversion canonicalizer
+            name: "OperationConversion: pre-conversion canonicalizer",
+            pass: Box::new(CanonicalizerPass),
         },
         Stage {
             name: "OperationConversion: cse",
@@ -140,6 +152,13 @@ fn translated_stages() -> Vec<Stage> {
         Stage {
             name: "OperationConversion: convert-matmul-to-conv",
             pass: Box::new(ConvertMatMulToConvPass),
+        },
+        Stage {
+            // trace member 106 (pipelines.cpp:447-448, enableConvertFCToConv
+            // default TRUE) — every IE.FullyConnected becomes a 1x1
+            // Convolution (the reference dump's 17-Convolutions form)
+            name: "OperationConversion: convert-fc-to-conv",
+            pass: Box::new(zeolite::vpux::passes::convert_fc_to_conv::ConvertFCToConvPass),
         },
         Stage {
             name: "ConvertToEfficientOps: convert-shape-to-4d",
@@ -242,20 +261,56 @@ fn zdec2_translated_stage_deltas() {
                 "zdec2 variadic-split stage delta (no-op + local DCE)"
             );
         } else if s.name.contains("PostImport: mlir.canonicalizer") {
-            // The full hook surface (session 4): ConvertConstToAttr folds
-            // the 8 order consts; ConvertToAffineReshape converts ALL 8
-            // imported Reshapes (each has a clear dim mapping) — 6
-            // directly, 2 via the V-chains whose Transposes are trivial
-            // permutes (ConvertTrivialTransposeToReshape '.as_reshape' →
-            // FuseReshapes '.fused_with_other' → the AR conversion; the
-            // loc chain "Transpose_27.const_to_attr.as_reshape.
-            // fused_with_other" pins it) — so the 2 V-Transposes die
-            // (T 8->6) and the 8 Reshape shape-operand consts lose their
-            // only uses (C 32->16 = 8 order + 8 shape consts, DCE).
+            // The full hook surface (session 4) + THE DUMP-DERIVED ROUND 2
+            // (2026-11-30): the MatMul canonicalization (TransposeInputs +
+            // UseFullyConnected, matmul.cpp:282-287) fires here — the 13
+            // 2D matmuls (every corpus MatMul except the 4D qk/pv quartet
+            // BatchOpProcessing flattens later) become IE.FullyConnected
+            // and their tb-normalizing Transposes fold into the weight
+            // consts (TransposeOp::fold, transpose.cpp:353-372). On the
+            // hook surface: ConvertConstToAttr folds the 8 order consts;
+            // ConvertToAffineReshape converts ALL 8 imported Reshapes —
+            // 6 directly, 2 via the V-chains whose Transposes are trivial
+            // permutes — so the 2 V-Transposes die (T 8->6) and the 8
+            // Reshape shape-operand consts lose their only uses
+            // (C 32->16 = 8 order + 8 shape consts, DCE). The 4 residual
+            // Adds are NOT FC biases (non-const operands) — untouched.
             assert_eq!(
                 d,
-                "IE.AffineReshape: 0->8, IE.Reshape: 8->0, IE.Transpose: 8->6, const.Declare: 32->16",
+                "IE.AffineReshape: 0->10, IE.FullyConnected: 0->13, IE.MatMul: 17->4, IE.Reshape: 8->0, IE.Transpose: 8->6, const.Declare: 32->16",
                 "zdec2 PostImport canonicalizer delta"
+            );
+        } else if s
+            .name
+            .contains("AdjustPrecision: post-batch-op canonicalizer")
+        {
+            // trace member 81 — the canonicalizer right after the rewriter
+            // executor (dump-derived round 2): the 4 flattened qk/pv
+            // MatMuls (MatMulInputsTo2d's 2D clones) hit the MatMul
+            // canonicalization and become IE.FullyConnected (MM 4->0, FC
+            // 13->17); the 12 executor-created Reshapes convert/fuse into
+            // AffineReshapes (R 12->0; AR 10->20 — 2 chain-joins via
+            // FuseReshapes absorb 2 of the 12).
+            assert_eq!(
+                d,
+                "IE.AffineReshape: 10->20, IE.FullyConnected: 13->17, IE.MatMul: 4->0, IE.Reshape: 12->0",
+                "zdec2 post-batch-op canonicalizer delta"
+            );
+        } else if s
+            .name
+            .contains("OperationConversion: pre-conversion canonicalizer")
+        {
+            assert_eq!(d, "", "zdec2 pre-conversion canonicalizer delta");
+        } else if s.name.contains("convert-fc-to-conv") {
+            // trace member 106 — every IE.FullyConnected becomes a 1x1
+            // Convolution: 17 FCs → 17 Convolutions. The Reshape
+            // arithmetic: 17 input reshapes (non-const activations) + 17
+            // output reshapes + the 4 qk/pv weight reshapes (the K/V
+            // operands are computed values — only the 13 linear weights
+            // are consts and fold into const.Declares) = 38.
+            assert_eq!(
+                d, "IE.Convolution: 0->17, IE.FullyConnected: 17->0, IE.Reshape: 0->38",
+                "zdec2 convert-fc-to-conv delta"
             );
         } else if s.name.contains("swish-fusion") {
             // FFN x2: Multiply(gate, Sigmoid(gate)) -> Swish(gate)
@@ -264,14 +319,24 @@ fn zdec2_translated_stage_deltas() {
                 "zdec2 swish-fusion delta"
             );
         } else if s.name.contains("tail cse") {
-            // The AR-pair symmetry: PAR's moved ARs make the two layers'
-            // reshape chains structurally identical — 2 merges per layer
+            // The layer-pair symmetry on the dump-derived-round-2 base:
+            // the two layers' conv/ShapeCast/AR chains are structurally
+            // identical — one AR + one Reorder + one ShapeCast merge per
+            // layer pair (the AR-pair symmetry PAR's moves create).
             assert_eq!(
-                d, "IE.AffineReshape: 37->33",
+                d, "IE.AffineReshape: 24->23, IE.Reorder: 30->29, IE.ShapeCast: 15->12",
                 "zdec2 AdjustLayout tail CSE delta"
             );
         } else if s.name.contains("tail canonicalizer") {
-            assert_eq!(d, "", "zdec2 AdjustLayout tail canonicalizer delta");
+            // the const half of ReorderOp::fold on the reorder surface
+            // the optimize-reorders pass left: the 6 remaining const-fed
+            // Reorders (the qk/pv output reorders + the Adds' const-side
+            // reorder_in_1s) fold into reordered const.Declares
+            // (one-for-one replacements — no const-count delta)
+            assert_eq!(
+                d, "IE.Reorder: 29->23",
+                "zdec2 AdjustLayout tail canonicalizer delta"
+            );
         } else if s.name.contains("cse") {
             // The 16 consts surviving the full-hook canonicalizer (the
             // 15 weight/split consts + 1 duplicate window) CSE to 15.
@@ -304,21 +369,28 @@ fn zdec2_translated_stage_deltas() {
             // per-class arithmetic on the AR form is pinned by the
             // total; the reference-dump oracle — the wave-5 handoff —
             // cross-checks the itemization.)
-            assert_eq!(
-                d, "IE.Reshape: 12->96, const.Declare: 15->28",
-                "zdec2 convert-shape-to-4d delta"
-            );
+            // The universal 4D-ification (dump-derived round 2
+            // re-derivation): the 13 linear convs (ex-FCs, already 4D in
+            // their operands) need no reshape; the 38 FCToConv Reshapes
+            // ride along; the 4D-ification of the remaining 2D ops (the
+            // qk/pv conv chains' reshapes + the Adds/Multiplies/Swish/
+            // RoPE casts + the retargeted AR operand chains) itemizes to
+            // +20 R (38->58); no const folds (the weight consts were
+            // already folded 4D by FCToConv's createOrFold reshapes).
+            assert_eq!(d, "IE.Reshape: 38->58", "zdec2 convert-shape-to-4d delta");
         } else if s.name.contains("LateIE: convert-shape-to-4d") {
             // everything is already 4D where the legality table requires
             assert_eq!(d, "", "zdec2 late convert-shape-to-4d delta");
         } else if s.name.contains("AdjustLayout: mlir.canonicalizer") {
-            // The full hooks on the s4d output: the 13 reshape_rhs const
-            // folds (+13 C, then the dead originals die) and the
-            // ConvertToAffineReshape sweep — ALL remaining Reshapes with
-            // clear mappings become AffineReshapes (the s4d chains
-            // re-associate cleanly): AR 8->45, R 96->0, C 28->15.
+            // The full hooks on the s4d output (dump-derived round 2
+            // re-derivation): the ConvertToAffineReshape sweep — ALL 58
+            // remaining Reshapes with clear mappings become
+            // AffineReshapes (the s4d/FCToConv chains re-associate
+            // cleanly, some chain-joins absorb 7: 58 R die, AR 20->51);
+            // the weight consts were already folded by FCToConv (no
+            // const delta).
             assert_eq!(
-                d, "IE.AffineReshape: 8->45, IE.Reshape: 96->0, const.Declare: 28->15",
+                d, "IE.AffineReshape: 20->51, IE.Reshape: 58->0",
                 "zdec2 AdjustLayout canonicalizer delta"
             );
         } else if s.name.contains("propagate-affine-reshape") {
@@ -328,13 +400,16 @@ fn zdec2_translated_stage_deltas() {
             // re-fuse into the lhs chains — the
             // ".fused_with_other.fused_with_other" locs), the
             // CanonicalizerReshapeSet fusions (Reshape_15/56 chain-joins,
-            // the q/kv reshape_out_0 collapses) and the RoPE
-            // Multiply-target ARs folding into the re-fused chains: net
-            // AR 45->37 (10 deaths, 2 re-fused renames). The Transpose
+            // the q/kv reshape_out_0 collapses; the AR-fusion composition
+            // fix — the fused AR carries its derived dim_mapping) and the
+            // RoPE Multiply-target ARs folding into the re-fused chains:
+            // net AR 51->39 on the dump-derived-round-2 base (the FC
+            // route replaced the 13 matmul reshape chains with conv
+            // reshape chains; 12 net deaths + renames). The Transpose
             // roots of MoveThroughTranspose read MatMul/SoftMax outputs
             // (not ARs) — no fire there.
             assert_eq!(
-                d, "IE.AffineReshape: 45->37",
+                d, "IE.AffineReshape: 51->39",
                 "zdec2 propagate-affine-reshape delta"
             );
         } else if s.name.contains("transpose-to-permute-cast") {
@@ -348,30 +423,42 @@ fn zdec2_translated_stage_deltas() {
                 "zdec2 transpose-to-permute-cast delta"
             );
         } else if s.name.contains("post-adjust-layouts") {
-            // reorder.cpp:74-76 — none of the Reorders is an identity
-            // (each restores a different order than its input carries)
-            assert_eq!(d, "", "zdec2 post-adjust-layouts canonicalizer delta");
+            // reorder.cpp:73-85 — the 13 linear convs' FILTER reorders
+            // (const operands) fold into reordered const.Declares (the
+            // replacement consts replace the originals one-for-one; the
+            // 4 qk/pv filter reorders ride — computed operands). No
+            // identity reorders remain.
+            assert_eq!(
+                d, "IE.Reorder: 69->56",
+                "zdec2 post-adjust-layouts canonicalizer delta"
+            );
         } else if s.name.contains("optimize-reorders") {
-            // ReorderWithLayer (optimize_reorders.cpp:1574-1686) absorbs
-            // the input Reorder of the residual Adds: 3 of the 4 NCE Adds
-            // (res_attn_1, res_ffn_0/1 — res_attn_0's chain fails the
-            // Convert/Return consumer gate) drop their reorder_in_0, the
-            // layer retyped to the propagated order (the per-op output
-            // arithmetic is pinned by the total; the reference-dump
-            // oracle cross-check is the recorded follow-up)
-            assert_eq!(d, "IE.Reorder: 18->15", "zdec2 optimize-reorders delta");
+            // The dump-derived-round-2 base (17 convs carrying reorder
+            // chains): ReorderWithLayer absorbs the convs' input reorders
+            // into the propagated layouts and the bracketing AR/Reorder
+            // chains re-form — the ARs whose reorder pairs are pure
+            // layout casts become ShapeCasts (the reference's pre-
+            // conversion form: PermuteCast 37 + ShapeCast 11 — the same
+            // machinery, our base still carries 37 MemPermutes the tail
+            // has not yet collapsed): Reorder 56->30 (26 absorbed), AR
+            // 39->24, ShapeCast 0->15.
+            assert_eq!(
+                d, "IE.AffineReshape: 39->24, IE.Reorder: 56->30, IE.ShapeCast: 0->15",
+                "zdec2 optimize-reorders delta"
+            );
         } else if s.name.contains("adjust-layouts") {
-            // The 4 RoPE-position Adds are NCE-eligible eltwise (f16, 4D,
-            // same-shape inputs, batch 1 — eltwise_utils.cpp:29-76), so
-            // the HW model (SameInOutDimsOrderOpModel_NHWC) fills NHWC:
-            // each Add gets reorder_in_0 + reorder_in_1 (NCHW->NHWC) and
-            // a retyped NHWC output + reorder_out back to NCHW = +3
-            // Reorders x 4 Adds. The Multiplies are NOT in
+            // The dump-derived-round-2 base: 17 Convolutions (the FC
+            // route's product) are NCE-eligible — each gets reorder_in +
+            // reorder_filter + reorder_out (NCHW->NHWC->OYXI->NCHW) =
+            // +3 x 17; the 4 RoPE-position Adds are NCE-eligible eltwise
+            // (f16, 4D, same-shape inputs, batch 1 — eltwise_utils.cpp:
+            // 29-76): each gets reorder_in_0 + reorder_in_1 + reorder_out
+            // = +3 x 4; total +63 (6->69). The Multiplies are NOT in
             // NCEInvariant::isSupported's TypeSwitch (nce_invariant.cpp:
             // 343-404 lists no Multiply) -> SW SameAny -> no change; the
-            // MatMuls/SoftMax/Gather/Swish/RoPE models keep the current
+            // SoftMax/Gather/Swish/RoPE models keep the current
             // (identity) orders.
-            assert_eq!(d, "IE.Reorder: 6->18", "zdec2 adjust-layouts delta");
+            assert_eq!(d, "IE.Reorder: 6->69", "zdec2 adjust-layouts delta");
         } else if s.name.contains("batch-op-processing") {
             // matmul_inputs_to_2d.cpp:584-701 ReshapeNDInputConverter —
             // the four 4D-no-batch attention matmuls (qk/pv x 2 layers:
@@ -399,20 +486,25 @@ fn zdec2_translated_stage_deltas() {
         }
     }
 
-    // final inventory
+    // final inventory (the dump-derived round 2: the FC route converted
+    // the 17 matmuls into Convolutions — the reference dump's
+    // 17-Convolution form; the MemPermute/ShapeCast composition deltas
+    // vs the reference's pre-conversion IR (MemPermute 2, ShapeCast 11,
+    // PermuteCast 37) are the recorded tail residuals)
     let after = inventory(&ctx2);
     let expect: Vec<(&str, u32)> = vec![
         ("IE.Add", 4),
-        ("IE.AffineReshape", 33),
+        ("IE.AffineReshape", 23),
+        ("IE.Convolution", 17),
         ("IE.Gather", 1),
-        ("IE.MatMul", 17),
         ("IE.Multiply", 2),
         ("IE.PermuteCast", 6),
-        ("IE.Reorder", 15),
+        ("IE.Reorder", 23),
         ("IE.RoPE", 4),
         ("IE.SoftMax", 2),
         ("IE.Split", 2),
         ("IE.Swish", 2),
+        ("IE.ShapeCast", 12),
         ("const.Declare", 15),
     ];
     let expect: BTreeMap<String, u32> = expect
@@ -431,8 +523,12 @@ fn zattn_and_mnist_translated_stage_deltas() {
         (
             "PostImport: mlir.canonicalizer",
             "zattn-m4",
-            // single const, no reshapes/transposes — nothing to fold
-            "",
+            // dump-derived round 2 (verified against the reference dump:
+            // m4's pre-ConvertIEToVPUNCE IR carries the matmul AS a
+            // Convolution [1,128,4,1]x[16,128,1,1]): the 2D MatMul hits
+            // the MatMul canonicalization and becomes IE.FullyConnected
+            // (ConvertFCToConv later makes the conv)
+            "IE.FullyConnected: 0->1, IE.MatMul: 1->0",
         ),
         (
             "convert-gqa-to-attention-dma",
@@ -462,10 +558,10 @@ fn zattn_and_mnist_translated_stage_deltas() {
         (
             "ConvertToEfficientOps: convert-shape-to-4d",
             "zattn-m4",
-            // the 2D MatMul converts — 2 target casts (the lhs arg + the
-            // rhs CONST, the latter folding into a reshaped const.Declare)
-            // + reshape_lhs + reshape_rhs + reshape_out
-            "IE.Reshape: 0->4, const.Declare: 1->2",
+            // dump-derived round 2: the FC route already made the 2D
+            // matmul a 4D-formed conv (FCToConv's reshapes + the folded
+            // const) — nothing left for the 4D-ification
+            "",
         ),
         (
             "ConvertToEfficientOps: convert-shape-to-4d",
@@ -476,47 +572,46 @@ fn zattn_and_mnist_translated_stage_deltas() {
         (
             "ConvertToEfficientOps: convert-shape-to-4d",
             "zattn-gqa-rot",
-            // the session-2 derivation (the AttentionDMA scale/seqLenK
-            // reshapes + the i32 Add's folded offsets const): R 4->7,
-            // C 2->4
-            "IE.Reshape: 4->7, const.Declare: 2->4",
+            // dump-derived round 2: the AttentionDMA reshapes already
+            // became ARs at the member-81 canonicalizer — only the
+            // scale/seqLenK reshapes (+3 R) + the i32 Add's folded
+            // offsets const (+2 C) remain for the 4D-ification
+            "IE.Reshape: 0->3, const.Declare: 2->4",
         ),
         (
             "ConvertToEfficientOps: convert-shape-to-4d",
             "mnist-12",
-            // post-canonicalizer/post-fp: the two conv Adds fold their
-            // bias target casts into consts (+2 C), the fc MatMul (+3 R
-            // +1 C — reshape_lhs/rhs/out + the folded rhs const) and the
-            // final Add (+2 R +1 C)
-            "IE.Reshape: 0->5, const.Declare: 12->16",
+            // dump-derived round 2: the FC route already made everything
+            // 4D where the legality table requires — only the two conv
+            // Adds fold their bias target casts into consts (+2 C)
+            "const.Declare: 6->8",
         ),
         (
             "AdjustLayout: mlir.canonicalizer",
             "zattn-m4",
-            // the s4d-created reshape_rhs on the weight const folds
-            // (reshape.cpp:129-132), the ORIGINAL 2D weight const dies,
-            // and the remaining Reshapes all become AffineReshapes
-            "IE.AffineReshape: 0->2, IE.Reshape: 4->0, const.Declare: 2->1",
+            // dump-derived round 2: the FCToConv reshapes (the conv's
+            // input/output) become AffineReshapes; the weight const was
+            // already folded 4D by FCToConv's createOrFold
+            "IE.AffineReshape: 0->2, IE.Reshape: 2->0",
         ),
         (
             "AdjustLayout: mlir.canonicalizer",
             "zattn-gqa-rot",
             // the s4d seqlens_k reshape ([1,1,1,4] on an already-4D
             // value) is an identity — reshape.cpp:125-127 folds it away;
-            // the s4d-folded consts' originals die; the output Transpose
-            // is a trivial permute (ConvertTrivialTransposeToReshape)
-            // whose Reshape chains into an AffineReshape; the remaining
-            // Reshapes all convert too: AR 0->6, R 7->0, T 1->0, C 4->2
-            "IE.AffineReshape: 0->6, IE.Reshape: 7->0, IE.Transpose: 1->0, const.Declare: 4->2",
+            // the s4d-folded consts' originals die; the remaining
+            // Reshapes all convert (the member-81 ARs ride: 3->6):
+            // AR 3->6, R 3->0, C 4->2
+            "IE.AffineReshape: 3->6, IE.Reshape: 3->0, const.Declare: 4->2",
         ),
         (
             "AdjustLayout: mlir.canonicalizer",
             "mnist-12",
-            // the fc reshape_rhs const fold + the trivially-dead erasure
-            // of the fp/s4d-orphaned consts + the ConvertToAffineReshape
-            // sweep of every remaining Reshape (the 2 ARs: the fc chain +
-            // the final Add's reshape_out): AR 1->2, R 5->0, C 16->6
-            "IE.AffineReshape: 1->2, IE.Reshape: 5->0, const.Declare: 16->6",
+            // dump-derived round 2: the FCToConv reshapes (input/output
+            // of the FC conv) + the s4d Add-cast reshapes convert via
+            // the ConvertToAffineReshape sweep; the orphaned consts die:
+            // AR 1->2, R 2->0, C 8->6
+            "IE.AffineReshape: 1->2, IE.Reshape: 2->0, const.Declare: 8->6",
         ),
         (
             // the post-adjust-layouts canonicalizer: the 3 Reorders
@@ -529,14 +624,14 @@ fn zattn_and_mnist_translated_stage_deltas() {
             "IE.Reorder: 9->6",
         ),
         (
-            // optimize-reorders on the fc-bias Add: ReorderWithHWEltwise
-            // (:1763-1801) rewrites the reorder_out into the LayoutCast
-            // pair form (+3 LayoutCast, the bias const folds through
-            // createOrFold) and FuseReorders collapses the inserted
-            // reorder_in1 with the old reorder_in_0 (6->5)
+            // optimize-reorders on mnist (dump-derived round 2): a no-op —
+            // the fc-bias Add the old ReorderWithHWEltwise fire consumed
+            // is GONE (absorbed into the FullyConnected by FuseFCAndBias
+            // at the PostImport canonicalizer); the two conv-bias Adds
+            // broadcast -> SW SameAny -> untouched
             "optimize-reorders",
             "mnist-12",
-            "IE.LayoutCast: 0->3, IE.Reorder: 6->5",
+            "",
         ),
         (
             // the GQA chain's output Transpose died at the AdjustLayout
@@ -561,27 +656,89 @@ fn zattn_and_mnist_translated_stage_deltas() {
             "IE.Reorder: 0->9",
         ),
         (
-            // the mnist PostImport canonicalizer: the fc weight const
-            // [16,4,4,10] feeding Times212_reshape1 folds into a [256,10]
-            // const (reshape.cpp:129-132) and FuseReshapes fuses the
-            // reshape chain; the fused Reshape has a clear mapping and
-            // becomes an AffineReshape; the weight const and its shape
-            // const die -> AR 0->1, R 2->0, C 8->6
+            // the mnist PostImport canonicalizer (dump-derived round 2):
+            // the fc weight const [16,4,4,10] feeding Times212_reshape1
+            // folds into a [256,10] const (reshape.cpp:129-132) and
+            // FuseReshapes fuses the reshape chain; the fused Reshape
+            // has a clear mapping and becomes an AffineReshape; the
+            // weight const and its shape const die -> AR 0->1, R 2->0,
+            // C 8->6. THE MATMUL CANONICALIZATION (TransposeInputs +
+            // UseFullyConnected + FuseFCAndBias, matmul.cpp:282-287 +
+            // fully_connected.cpp:100-147): the Times212 MatMul's
+            // tb-normalizing Transpose folds the weight const into its
+            // transposed [10,256] form (TransposeOp::fold,
+            // transpose.cpp:353-372), the MatMul becomes the
+            // IE.FullyConnected, and the fc-bias Add (Plus214, const
+            // [1,10]) becomes its bias operand -> MM 1->0, FC 0->1,
+            // Add 3->2
             "PostImport: mlir.canonicalizer",
             "mnist-12",
-            "IE.AffineReshape: 0->1, IE.Reshape: 2->0, const.Declare: 8->6",
+            "IE.Add: 3->2, IE.AffineReshape: 0->1, IE.FullyConnected: 0->1, IE.MatMul: 1->0, IE.Reshape: 2->0, const.Declare: 8->6",
         ),
         (
-            // the mnist AdjustLayout tail canonicalizer (wave 6): the
-            // three const-input reorder folds (reorder.cpp:78-82) — the
-            // HwEltwise rewrite's reorder_in chains feeding the
-            // LayoutCasts fold their const operands; the dead reorders
-            // die with the corrected greedy driver's DCE -> RO 5->2
-            // (the survivors: the Convolution28 input reorder and the
-            // Pooling160 output reorder)
+            // zattn-gqa-rot member-81 canonicalizer (dump-derived round
+            // 2): the AttentionDMA chain's 4 createOrFold Reshapes (the
+            // convert-gqa output) convert/fuse into 3 AffineReshapes and
+            // the output Transpose is a trivial permute that folds away
+            "AdjustPrecision: post-batch-op canonicalizer",
+            "zattn-gqa-rot",
+            "IE.AffineReshape: 0->3, IE.Reshape: 4->0, IE.Transpose: 1->0",
+        ),
+        (
+            // zattn-m4 convert-fc-to-conv (dump-derived round 2): the FC
+            // becomes the 1x1 Convolution (the reference's m4
+            // pre-conversion form, verified against the dump)
+            "OperationConversion: convert-fc-to-conv",
+            "zattn-m4",
+            "IE.Convolution: 0->1, IE.FullyConnected: 1->0, IE.Reshape: 0->2",
+        ),
+        (
+            // zattn-m4 adjust-layouts (dump-derived round 2): the FC-route
+            // conv is NCE-eligible — reorder_in + reorder_filter +
+            // reorder_out (+3; the filter const folds at the next
+            // canonicalizer)
+            "AdjustLayout: adjust-layouts",
+            "zattn-m4",
+            "IE.Reorder: 0->3",
+        ),
+        (
+            // zattn-m4 post-adjust-layouts canonicalizer (round 2): the
+            // conv's const-filter reorder folds into a reordered
+            // const.Declare (reorder.cpp:78-82, one-for-one replacement)
+            "AdjustLayout: post-adjust-layouts canonicalizer",
+            "zattn-m4",
+            "IE.Reorder: 3->2",
+        ),
+        (
+            // the mnist member-94 canonicalizer (dump-derived round 2):
+            // the greedy driver's trivially-dead erasure — the 6 dead
+            // f32 originals the convert-precision pass left (the dialect
+            // conversion does not DCE; the canonicalizer's
+            // GreedyPatternRewriteDriver does, GreedyPatternRewriteDriver
+            // .cpp's isOpTriviallyDead seeding) — the reference's member
+            // 94 erases them exactly here
+            "OperationConversion: pre-conversion canonicalizer",
+            "mnist-12",
+            "const.Declare: 12->6",
+        ),
+        (
+            // the mnist convert-fc-to-conv (trace member 106): the
+            // Times212 FullyConnected becomes the 1x1 Convolution (the
+            // reference's 3rd NCE conv); the input/output reshapes are
+            // real ops (the AR [1,256] activation + the [1,10] output),
+            // the weight/bias consts fold
+            "OperationConversion: convert-fc-to-conv",
+            "mnist-12",
+            "IE.Convolution: 2->3, IE.FullyConnected: 1->0, IE.Reshape: 0->2",
+        ),
+        (
+            // the mnist AdjustLayout tail canonicalizer (dump-derived
+            // round 2): two const-input reorder folds (reorder.cpp:78-82)
+            // — the FC conv's filter/bias reorder chains fold their const
+            // operands -> RO 6->4
             "AdjustLayout: tail canonicalizer",
             "mnist-12",
-            "IE.Reorder: 5->2",
+            "IE.Reorder: 6->4",
         ),
         (
             // the gqa AdjustLayout tail CSE (wave 6): two of the six
@@ -643,8 +800,12 @@ fn pinned_pipeline_reaches_the_recorded_gaps_in_order() {
     // crpq, ctmp = 25 (wave 6); stage 2a splits the wave-6
     // optimize-mempermute monolithic gap into the per-member pinned list
     // — the softmax pass + the MemPermutePositioning canonicalizer x2 +
-    // CSE + the expansion canonicalizer (net +7) = 32; the stage-2a expand-activation-channels pass + the 2nd PAR site + the expansion members (CSE :112, canon :104/:110/:122) = 36
-    assert_eq!(translated, 36, "the translated subset shrank");
+    // CSE + the expansion canonicalizer (net +7) = 32; the stage-2a expand-activation-channels pass + the 2nd PAR site + the expansion members (CSE :112, canon :104/:110/:122) = 36;
+    // THE DUMP-DERIVED ROUND 2 (2026-11-30): the member-17 PostImport
+    // canonicalizer gap becomes a PASS (its MatMul canonicalization
+    // creates the FCs) + the trace's member-81/85/94 canonicalizer
+    // sites + ConvertFCToConv (member 106) = 41
+    assert_eq!(translated, 41, "the translated subset shrank");
     // the pinned prefix order (NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198)
     assert_eq!(
         &names[..4],
@@ -748,8 +909,10 @@ fn affine_reshape_counts_at_the_propagate_affine_reshape_position() {
             .into_iter()
             .filter(|&o| ctx.op(o).name.to_string() == "IE.AffineReshape")
             .count() as u32;
+        // zdec2 re-derived for the dump-derived round 2: the FC route's
+        // 17 conv reshape chains + the reorder-surface AR conversions
         let expect: &[(&str, u32)] = &[
-            ("zdec2", 45),
+            ("zdec2", 51),
             ("zattn-m4", 2),
             ("zattn-rope", 0),
             ("zattn-gqa-rot", 6),

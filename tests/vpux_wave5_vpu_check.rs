@@ -138,9 +138,16 @@ fn run_ie_translated_subset(ctx: &mut IrContext) {
                 enable_grouped_matmul: false,
             },
         ),
+        // the dump-derived round 2 members (the trace's pinned order):
+        // member 81 (post-batch-op canon — the flattened qk/pv MatMuls
+        // become FullyConnected), member 94 (pre-conversion canon),
+        // member 106 (convert-fc-to-conv — the FCs become convs)
+        Box::new(CanonicalizerPass),
         Box::new(ConvertPrecisionToFPPass::default()),
+        Box::new(CanonicalizerPass),
         Box::new(zeolite::vpux::passes::ie::CsePass),
         Box::new(ConvertMatMulToConvPass),
+        Box::new(zeolite::vpux::passes::convert_fc_to_conv::ConvertFCToConvPass),
         Box::new(ConvertShapeTo4DPass::default()),
         // NPU40XX pipelines.cpp:246 — the pre-LowPrecision canonicalizer
         // (the AR sweep position), pinned BEFORE the late s4d (:249)
@@ -192,10 +199,16 @@ fn convertible_entries_pin_the_vpu_inventory() {
         // them to VPU.AffineReshape. MatMul 1 + const.Declare 1
         // unchanged.
         (
+            // dump-derived round 2: the MatMul became the FullyConnected
+            // (PostImport canon) then the 1x1 Convolution (member 106) —
+            // the reference dump's m4 form (AR 2 + Convolution 1 +
+            // PermuteCast 2 + Slice 1; our PermuteCast/Slice pair is
+            // still the un-collapsed MemPermute 2 — the tail residual)
             "zattn-m4",
             &[
                 ("VPU.AffineReshape", 2),
-                ("VPU.MatMul", 1),
+                ("VPU.Convolution", 1),
+                ("VPU.MemPermute", 2),
                 ("const.Declare", 1),
             ],
         ),
@@ -232,39 +245,39 @@ fn convertible_entries_pin_the_vpu_inventory() {
         //   convert-reorder-to-permute-quantize is a proven no-op (all
         //   NCHW→NHWC corpus reorders are [1,1,8,128] trivial permutes —
         //   only the unit N/C dims move).
-        (
-            "zdec2",
-            &[
-                ("VPU.Add", 4),
-                ("VPU.AffineReshape", 33),
-                ("VPU.Gather", 1),
-                ("VPU.MatMul", 17),
-                ("VPU.MemPermute", 15),
-                ("VPU.Multiply", 2),
-                ("VPU.PermuteCast", 6),
-                ("VPU.RoPE", 4),
-                ("VPU.SoftMax", 2),
-                ("VPU.Split", 2),
-                ("VPU.Swish", 2),
-                ("const.Declare", 15),
-            ],
-        ),
+        //
+        // DUMP-DERIVED ROUND 2 (2026-11-30): zdec2 LEAVES the convertible
+        // set — the FC route's conv surface makes optimize-reorders emit
+        // the IE.ShapeCast form (the reference's own pre-conversion
+        // inventory carries ShapeCast 11), and ConvertLayers2VPU (the
+        // conversion/ tree the parallel agent owns) has no ShapeCast
+        // rename yet. The re-entry condition is that rename; zdec2's
+        // pre-conversion composition is pinned by the wave-6 oracle
+        // (Convolution 17 — the dump's form) instead.
+        // (the pre-round-2 zdec2 pin — VPU.Add 4 / AR 33 / MatMul 17 /
+        // MemPermute 15 / Multiply 2 / PermuteCast 6 / RoPE 4 / SoftMax
+        // 2 / Split 2 / Swish 2 / const 15 — superseded by the oracle's
+        // pre-conversion pin above)
         // UNBLOCKED (wave 6): the HwEltwise fc-bias rewrite's
         // LayoutCasts (3) now cross the boundary (the IE.LayoutCast →
         // VPU.LayoutCast DRR rename, convert_layers_to_VPU.td:2074-2085);
         // the two reorders that survive the canonicalizer's const folds
         // (canon-tail RO 5→2) become MemPermutes; the Convolution28
         // input reorder and the Pooling160 output reorder.
+        // dump-derived round 2: the FC route — VPU.Convolution 3 (the
+        // FC conv joins the two native convs; the reference dump's
+        // composition), VPU.Add 2 (the fc-bias Add absorbed into the
+        // FullyConnected at the PostImport canon), MemPermute 4 (the
+        // conv surface's reorder chains; the reference collapses them
+        // to PermuteCast+Slice in the untranslated tail)
         (
             "mnist-12",
             &[
-                ("VPU.Add", 3),
+                ("VPU.Add", 2),
                 ("VPU.AffineReshape", 2),
-                ("VPU.Convolution", 2),
-                ("VPU.LayoutCast", 3),
-                ("VPU.MatMul", 1),
+                ("VPU.Convolution", 3),
                 ("VPU.MaxPool8", 2),
-                ("VPU.MemPermute", 2),
+                ("VPU.MemPermute", 4),
                 ("VPU.ReLU", 2),
                 ("const.Declare", 6),
             ],
@@ -370,9 +383,13 @@ fn ie_translated_stage_list() -> Vec<(&'static str, Box<dyn Pass>)> {
         ("rmi", Box::new(ReshapeMatMulInputsPass { enable_grouped_matmul: false })),
         ("swish", Box::new(SwishFusionPass)),
         ("batchop", Box::new(zeolite::vpux::passes::batch_op_processing::BatchOpProcessingPipelineExecutorPass { enable_grouped_matmul: false })),
+        // the dump-derived round 2 members (trace 81/94/106)
+        ("canon81", Box::new(CanonicalizerPass)),
         ("fp", Box::new(ConvertPrecisionToFPPass::default())),
+        ("canon94", Box::new(CanonicalizerPass)),
         ("cse", Box::new(zeolite::vpux::passes::ie::CsePass)),
         ("mc", Box::new(ConvertMatMulToConvPass)),
+        ("fc2conv", Box::new(zeolite::vpux::passes::convert_fc_to_conv::ConvertFCToConvPass)),
         ("s4d", Box::new(ConvertShapeTo4DPass::default())),
         ("canon261", Box::new(CanonicalizerPass)),
         ("s4dV", Box::new(ConvertShapeTo4DPass { force_convert_gather_to_4d: false, enable_shape_verification: true })),

@@ -32,6 +32,11 @@ use crate::vpux::passes::{Pass, PassContext, PassError, UntranslatedPass};
 pub struct IEPipelineOptions {
     pub enable_grouped_matmul: bool,
     pub force_attention_decomposition: bool,
+    /// passes.td:1337-1339 — `enableConvertFCToConv`, default TRUE (the
+    /// AdjustNCEOpsWithI32Inputs/OperationConversion gates read it).
+    /// ReferenceSW alone overwrites it false (options_setup.hpp:221);
+    /// the NPU40XX DefaultHW keeps the default.
+    pub enable_convert_fc_to_conv: bool,
 }
 
 impl Default for IEPipelineOptions {
@@ -39,6 +44,7 @@ impl Default for IEPipelineOptions {
         IEPipelineOptions {
             enable_grouped_matmul: false,
             force_attention_decomposition: true,
+            enable_convert_fc_to_conv: true,
         }
     }
 }
@@ -644,7 +650,14 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
         "dialect/IE/transforms/passes/propagate_and_clean_up_fq.cpp",
     ));
     v.push(pass(ConvertVariadicSplitToStridedSlicePass)); // PostImport:3 (corpus no-op — but its runLocalDCE erases dead consts, walk_utils.cpp:65-68)
-    v.push(gap("mlir.canonicalizer", "llvm mlir/lib/Transforms/Canonicalizer.cpp — fold hooks (const dialect dataflow, IE op folds) are the recorded wave-4/5 gap"));
+                                                          // member 17 (the trace's pinned order) — the PostImport canonicalizer.
+                                                          // LOAD-BEARING since the dump-derived round 2: this site's MatMul
+                                                          // canonicalization (TransposeInputs + UseFullyConnected,
+                                                          // matmul.cpp:282-287) creates the IE.FullyConnected forms the
+                                                          // reference's member-105 dump carries (mnist's FC + 13 of zdec2's
+                                                          // 17; the qk/pv remainder flatten at BatchOpProcessing and convert
+                                                          // at the member-81 site below).
+    v.push(pass(CanonicalizerPass));
     // :208 — dump statistics (logging, no IR change)
     v.push(gap(
         "IE.dump-statistics-of-ie-ops",
@@ -801,6 +814,30 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
             enable_grouped_matmul: options.enable_grouped_matmul,
         },
     ));
+    // member 81 — the canonicalizer right after the rewriter executor:
+    // the flattened qk/pv MatMuls (MatMulInputsTo2d's 2D clones) hit the
+    // MatMul canonicalization here and become IE.FullyConnected (the
+    // reference's member-105 zdec2 form: ALL 17 as FC).
+    v.push(pass(CanonicalizerPass));
+    // members 82-87 (buildAdjustPrecisionPipeline's tail, the trace's
+    // pinned order): corpus no-ops recorded as gaps; the member-85
+    // canonicalizer runs between them.
+    for (id, cite) in [
+        ("IE.convert-mvn6-to-mvn1", "dialect/IE/transforms/passes/convert_MVN6_to_MVN1.cpp (:82; no MVN6 in the corpus)"),
+        ("IE.convert-sub-gru-sequence-to-conv", "dialect/IE/transforms/passes/convert_sub_gru_sequence_to_conv.cpp (:83; no GRU in the corpus)"),
+        ("IE.legalize-conv-backprop-data", "dialect/IE/transforms/passes/legalize_convbackpropdata.cpp (:84; no ConvBackpropData in the corpus)"),
+    ] {
+        v.push(gap(id, cite));
+    }
+    v.push(pass(CanonicalizerPass)); // :85
+    v.push(gap(
+        "IE.dilated-conv-convert",
+        "dialect/IE/transforms/passes/dilated_conv_convert.cpp (:86; the corpus convs are undilated)",
+    ));
+    v.push(gap(
+        "IE.convert-select-to-eltwise",
+        "dialect/IE/transforms/passes/convert_select_to_eltwise.cpp (:87; no Select in the corpus)",
+    ));
     // :226-231 — AdjustPrecision + ConvertAssignReadValue
     // (convert-precision-to-fp FIRES on mnist-12: f32→f16)
     v.push(pass(ConvertPrecisionToFPPass::default()));
@@ -824,6 +861,8 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
         "IE.legalize-epsilon-usage",
         "dialect/IE/transforms/passes/legalize_epsilon_usage.cpp",
     ));
+    // member 94 — the pre-OperationConversion canonicalizer
+    v.push(pass(CanonicalizerPass));
     v.push(gap(
         "IE.convert-assign-read-value-to-returns-and-inputs",
         "dialect/IE/transforms/passes/convert_assign_and_read_value.cpp",
@@ -842,6 +881,16 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
         v.push(gap(id, cite));
     }
     v.push(pass(ConvertMatMulToConvPass)); // OperationConversion:20 — corpus no-op (matcher)
+                                           // OperationConversion:21-23 (pipelines.cpp:447-448) — ConvertFCToConv,
+                                           // gated by enableConvertFCToConv (passes.td:1337-1339, default TRUE).
+                                           // THE FC ROUTE: converts every IE.FullyConnected (the MatMul
+                                           // canonicalization's UseFullyConnected product) into a 1x1
+                                           // Convolution — the reference dump's 17-Convolutions zdec2 form.
+    if options.enable_convert_fc_to_conv {
+        v.push(pass(
+            crate::vpux::passes::convert_fc_to_conv::ConvertFCToConvPass,
+        ));
+    }
     for (id, cite) in [
         (
             "IE.decompose-concat-matmul",

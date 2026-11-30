@@ -48,6 +48,7 @@ use crate::vpux::passes::{Pass, PassContext, PassError};
 pub const HOOK_GAPS: &[&str] = &[
     "IE.ConvertOp::getCanonicalizationPatterns (convert.cpp:51-56)",
     "the const-dialect dataflow folds + the per-op canonicalizers of the remaining IE ops",
+    "IE.ScaleShiftOp::FuseScaleShifts (scale_shift.cpp:78-162, the const-content product fusion — no corpus chain carries two consecutive ScaleShifts)",
 ];
 
 // ---------------------------------------------------------------------------
@@ -155,6 +156,34 @@ fn try_fold(ctx: &mut IrContext, op: OpId) -> Result<bool, String> {
                 ctx.replace_all_uses_with(results[0], folded);
                 ctx.erase_op(op);
                 return Ok(true);
+            }
+            Ok(false)
+        }
+        // transpose.cpp:353-372
+        "IE.Transpose" => {
+            let input = ctx.op(op).operands[0];
+            // :356-366 — identity order folds to the input (the order is
+            // in the attr form after ConvertConstToAttr)
+            let order = ctx
+                .get_attr(op, "order")
+                .and_then(|a| a.as_int_array())
+                .map(|a| a.to_vec());
+            if let Some(order) = order {
+                let identity: Vec<i64> = (0..ctx.value(input).ty.shape.rank() as i64).collect();
+                if order == identity && ctx.value(input).ty == ctx.value(results[0]).ty {
+                    ctx.replace_all_uses_with(results[0], input);
+                    ctx.erase_op(op);
+                    return Ok(true);
+                }
+                // :368-371 — constant inputs fold into transposed
+                // const.Declares (ContentAttr.transform().transpose)
+                let out_ty = ctx.value(results[0]).ty.clone();
+                if let Some(folded) = fold_const_declare_transpose(ctx, op, out_ty.clone(), &order)
+                {
+                    ctx.replace_all_uses_with(results[0], folded);
+                    ctx.erase_op(op);
+                    return Ok(true);
+                }
             }
             Ok(false)
         }
@@ -277,6 +306,44 @@ fn fold_const_declare(
             _ => None,
         };
         ctx.set_attr(new, "content", permuted.map(Attribute::Bytes).unwrap_or(c));
+    }
+    Some(ctx.op(new).results[0])
+}
+
+/// transpose.cpp:368-371, the const half of `TransposeOp::fold`:
+/// `cst.transform().transpose(orderAttr).get()` — the transposed const
+/// carries the PERMUTED content (both the logical shape and the memory
+/// offsets change; see `transpose_content_bytes`).
+fn fold_const_declare_transpose(
+    ctx: &mut IrContext,
+    op: OpId,
+    out_ty: NdType,
+    order: &[i64],
+) -> Option<ValueId> {
+    let input = ctx.op(op).operands[0];
+    let def = ctx.defining_op(input)?;
+    if ctx.op(def).name != OpName::new("const", "Declare") {
+        return None;
+    }
+    let base_loc = ctx.op(op).loc.clone().unwrap_or_default();
+    let new = crate::vpux::ir::create_op_at(
+        ctx,
+        OpName::new("const", "Declare"),
+        vec![],
+        vec![out_ty.clone()],
+        Some(format!("{base_loc}.transpose")),
+        InsertPos::Before(op),
+    );
+    for key in ["content_bytes", "content"] {
+        if let Some(c) = ctx.op(def).attrs.get(key).cloned() {
+            let permuted = match &c {
+                Attribute::Bytes(b) => {
+                    transpose_content_bytes(&ctx.value(input).ty.clone(), &out_ty, order, b)
+                }
+                _ => None,
+            };
+            ctx.set_attr(new, key, permuted.map(Attribute::Bytes).unwrap_or(c));
+        }
     }
     Some(ctx.op(new).results[0])
 }
@@ -750,6 +817,609 @@ fn single_use(ctx: &crate::vpux::ir::IrContext, v: crate::vpux::ir::ValueId) -> 
 }
 
 // ---------------------------------------------------------------------------
+// IE::getConstParentOp (dialect/IE/utils/const_attributes.cpp:52-64) —
+// walk the defining chain through the pure view/eltwise producers to a
+// const.Declare.
+// ---------------------------------------------------------------------------
+
+fn get_const_parent(ctx: &IrContext, v: ValueId) -> Option<OpId> {
+    let mut parent = ctx.defining_op(v)?;
+    loop {
+        let name = ctx.op(parent).name.to_string();
+        if matches!(
+            name.as_str(),
+            "IE.FakeQuantize"
+                | "IE.Transpose"
+                | "IE.Negative"
+                | "IE.Reshape"
+                | "IE.Broadcast"
+                | "IE.AffineReshape"
+        ) {
+            parent = ctx.defining_op(ctx.op(parent).operands[0])?;
+        } else {
+            break;
+        }
+    }
+    if ctx.op(parent).name == OpName::new("const", "Declare") {
+        Some(parent)
+    } else {
+        None
+    }
+}
+
+/// IE::TransposeOp::fold's const half (transpose.cpp:364-370):
+/// `cst.transform().transpose(orderAttr).get()` — the transposed const
+/// MATERIALIZES the permuted content. For every logical output element,
+/// the byte at the INPUT-order memory offset of the source logical index
+/// moves to the OUTPUT-order memory offset of the destination (the same
+/// element-by-element mapping `expand_content_bytes` uses; a Transpose
+/// permutes the logical shape, the Reorder half only the order).
+fn transpose_content_bytes(
+    in_ty: &NdType,
+    out_ty: &NdType,
+    perm: &[i64],
+    bytes: &[u8],
+) -> Option<Vec<u8>> {
+    let elem_bytes = (in_ty.elem_type.bit_width() / 8) as usize;
+    if elem_bytes == 0 || bytes.len() % elem_bytes != 0 {
+        return None;
+    }
+    let in_shape = in_ty.shape.raw();
+    let out_shape = out_ty.shape.raw();
+    // element strides per MEMORY position, for one order+shape pair
+    let mem_strides = |order: &DimsOrder, shape: &crate::vpux::ir::types::Shape| -> Vec<i64> {
+        let mem = order.to_memory_order(shape);
+        let mut s = vec![1i64; mem.len()];
+        for i in (0..mem.len() - 1).rev() {
+            s[i] = s[i + 1] * mem[i + 1];
+        }
+        s
+    };
+    let in_strides = mem_strides(&in_ty.order, &in_ty.shape);
+    let out_strides = mem_strides(&out_ty.order, &out_ty.shape);
+    let in_perm = in_ty.order.to_permutation();
+    let out_perm = out_ty.order.to_permutation();
+    let rank = out_shape.len();
+    let total: i64 = out_shape.iter().product();
+    let mut out = vec![0u8; total as usize * elem_bytes];
+    let mut oidx = vec![0i64; rank];
+    for _ in 0..total {
+        // the source logical index: in[perm[j]] = out[j]
+        let mut in_idx = vec![0i64; rank];
+        for (j, &p) in perm.iter().enumerate() {
+            in_idx[p as usize] = oidx[j];
+        }
+        let mut off = 0i64;
+        for (p, &dm) in in_perm.iter().enumerate() {
+            off += in_idx[dm.0 as usize] * in_strides[p];
+        }
+        let mut ooff = 0i64;
+        for (p, &dm) in out_perm.iter().enumerate() {
+            ooff += oidx[dm.0 as usize] * out_strides[p];
+        }
+        let (s, t) = (off as usize * elem_bytes, ooff as usize * elem_bytes);
+        out[t..t + elem_bytes].copy_from_slice(&bytes[s..s + elem_bytes]);
+        for d in (0..rank).rev() {
+            oidx[d] += 1;
+            if oidx[d] < out_shape[d] {
+                break;
+            }
+            oidx[d] = 0;
+        }
+    }
+    Some(out)
+}
+
+// ---------------------------------------------------------------------------
+// IE.MatMulOp::getCanonicalizationPatterns (dialect/IE/IR/ops/matmul.cpp:
+// 282-287): TransposeInputs then UseFullyConnected.
+// ---------------------------------------------------------------------------
+
+/// matmul.cpp:98-122 `VPU::MatMulOp::isSupported(arch, ...)` — the
+/// specialized-config set (`supportedHeightWidthConfigs`) is EMPTY ("The
+/// list is empty for now"), so the lookup fails for every shape; the
+/// NPU37XX early-return is also a false. The function is constant-false
+/// — transcribed as the named constant with the citation.
+const VPU_MATMUL_IS_SUPPORTED: bool = false;
+
+/// matmul.cpp:237-243 `isMatmulWithRHSTransposition` — transposeB.
+fn is_matmul_with_rhs_transposition(ctx: &IrContext, op: OpId) -> bool {
+    ie::matmul_transpose_b(ctx, op)
+}
+
+/// matmul.cpp:206-281 `TransposeInputs` — normalize a 2D MatMul into the
+/// canonical transposeA=false / transposeB=true form by materializing
+/// IE.Transpose ops on the non-conforming side. Fires only when
+/// VPU::MatMulOp::isSupported fails (always, above) and the RHS is not
+/// already transposed.
+struct TransposeInputs;
+
+impl RewritePattern for TransposeInputs {
+    fn name(&self) -> &'static str {
+        "TransposeInputs"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/IE/IR/ops/matmul.cpp:206-281"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(ie::MATMUL())
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
+        if rw.ctx.op(op).name != ie::MATMUL() {
+            return Ok(false);
+        }
+        if VPU_MATMUL_IS_SUPPORTED {
+            return Ok(false);
+        }
+        if is_matmul_with_rhs_transposition(rw.ctx, op) {
+            return Ok(false);
+        }
+        // :246-268 — the swap-last-two order per input rank (rank < 2
+        // has no transposed form: transposedOrderAttr == nullptr → the
+        // pattern fails).
+        let swapped_order = |rank: usize| -> Option<Vec<i64>> {
+            if rank < 2 {
+                return None;
+            }
+            let mut perm: Vec<i64> = (0..rank as i64).collect();
+            let last = rank - 1;
+            perm.swap(last - 1, last);
+            Some(perm)
+        };
+        let od = rw.ctx.op(op);
+        let (input1, input2) = (od.operands[0], od.operands[1]);
+        // :270-277 — getInput(!transposeA, input1): keep when already
+        // transposed, else (ta=false) keep too — input1 needs NO
+        // transpose when ta=false... the reference arg is `!getTransposeA()`
+        // with the `if (isTranspose) return input` body: ta=false →
+        // keep; ta=true → materialize the un-transpose.
+        let new_input1 = if ie::matmul_transpose_a(rw.ctx, op) {
+            let rank = rw.ctx.value(input1).ty.shape.rank();
+            let Some(perm) = swapped_order(rank) else {
+                return Ok(false);
+            };
+            ie::create_transpose(rw, op, input1, perm)
+        } else {
+            input1
+        };
+        // :278-282 — getInput(transposeB, input2): tb=false →
+        // materialize the transpose; tb=true → keep.
+        let new_input2 = if ie::matmul_transpose_b(rw.ctx, op) {
+            input2
+        } else {
+            let rank = rw.ctx.value(input2).ty.shape.rank();
+            let Some(perm) = swapped_order(rank) else {
+                return Ok(false);
+            };
+            let v = ie::create_transpose(rw, op, input2, perm);
+            rw.ctx
+                .op_mut(rw.ctx.defining_op(v).expect("transpose just created"))
+                .loc = Some(format!(
+                "{}.input_2",
+                rw.ctx.op(op).loc.clone().unwrap_or_default()
+            ));
+            v
+        };
+        // :284-287 — cloneMatMulOp(input1, input2, ta=false, tb=true)
+        let new_mm = ie::clone_matmul(rw, op, new_input1, new_input2, Some(false), Some(true));
+        let out = rw.ctx.op(new_mm).results[0];
+        rw.replace_op(op, &[out]);
+        Ok(true)
+    }
+}
+
+/// matmul.cpp:165-200 `UseFullyConnected` — a 2D MatMul in the canonical
+/// (ta=false, tb=true) form with matching IC becomes IE.FullyConnected.
+/// (The extended MatMul operands — bias/scale/zero_points — do not exist
+/// on this substrate's MatMul form; the null checks are vacuous, cited.)
+struct UseFullyConnected;
+
+impl RewritePattern for UseFullyConnected {
+    fn name(&self) -> &'static str {
+        "UseFullyConnected"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/IE/IR/ops/matmul.cpp:165-200"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(ie::MATMUL())
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
+        if rw.ctx.op(op).name != ie::MATMUL() {
+            return Ok(false);
+        }
+        // :175-178 — both operands 2D
+        let od = rw.ctx.op(op);
+        if od.operands.len() != 2 {
+            return Ok(false);
+        }
+        let s1 = rw.ctx.value(od.operands[0]).ty.shape.raw().to_vec();
+        let s2 = rw.ctx.value(od.operands[1]).ty.shape.raw().to_vec();
+        if s1.len() != 2 || s2.len() != 2 {
+            return Ok(false);
+        }
+        // :186-190 — no scale/zero points/bias operands (the substrate's
+        // 2-operand MatMul form; the extended-form check is vacuous)
+        // :192 — the canonical flag form
+        if ie::matmul_transpose_a(rw.ctx, op) || !ie::matmul_transpose_b(rw.ctx, op) {
+            return Ok(false);
+        }
+        // :193 — inShape[IC] == weightsShape[IC]
+        if s1[1] != s2[1] {
+            return Ok(false);
+        }
+        // :196-200 — FullyConnectedOp::create(input1, input2, nullptr),
+        // same output type; extendOpLoc(newOp, "as_fc")
+        let out_ty = rw.ctx.value(od.results[0]).ty.clone();
+        let fc = rw.create_before(
+            op,
+            ie::FULLY_CONNECTED(),
+            vec![od.operands[0], od.operands[1]],
+            vec![out_ty],
+        );
+        let base = rw.ctx.op(op).loc.clone().unwrap_or_default();
+        rw.ctx.op_mut(fc).loc = Some(format!("{base}.as_fc"));
+        let out = rw.ctx.op(fc).results[0];
+        rw.replace_op(op, &[out]);
+        Ok(true)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IE.FullyConnectedOp::getCanonicalizationPatterns
+// (dialect/IE/IR/ops/fully_connected.cpp:147-152): FuseFCAndBias.
+// ---------------------------------------------------------------------------
+
+/// fully_connected.cpp:100-147 `FuseFCAndBias` — Add(FC, const [1,C])
+/// with the FC result single-use becomes the FC's bias operand.
+struct FuseFCAndBias;
+
+impl RewritePattern for FuseFCAndBias {
+    fn name(&self) -> &'static str {
+        "FuseFCAndBias"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/IE/IR/ops/fully_connected.cpp:100-147"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(OpName::new("IE", "Add"))
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
+        if rw.ctx.op(op).name != OpName::new("IE", "Add") {
+            return Ok(false);
+        }
+        let od = rw.ctx.op(op);
+        if od.operands.len() != 2 {
+            return Ok(false);
+        }
+        let (input1, input2) = (od.operands[0], od.operands[1]);
+        // :105-107 — the FC result has one use (this Add)
+        if !single_use(rw.ctx, input1) {
+            return Ok(false);
+        }
+        // :109-111 — the bias is const (through the view chain)
+        if get_const_parent(rw.ctx, input2).is_none() {
+            return Ok(false);
+        }
+        // :113-117 — the producer is a bias-less FullyConnected
+        let Some(fc) = rw.ctx.defining_op(input1) else {
+            return Ok(false);
+        };
+        if rw.ctx.op(fc).name != ie::FULLY_CONNECTED() {
+            return Ok(false);
+        }
+        if rw.ctx.op(fc).operands.len() != 2 {
+            return Ok(false);
+        }
+        // :119-131 — both 2D, bias [1,C] with C == fcOutShape[C]
+        let fc_out_shape = rw
+            .ctx
+            .value(rw.ctx.op(fc).results[0])
+            .ty
+            .shape
+            .raw()
+            .to_vec();
+        let bias_shape = rw.ctx.value(input2).ty.shape.raw().to_vec();
+        if fc_out_shape.len() != 2 || bias_shape.len() != 2 {
+            return Ok(false);
+        }
+        if bias_shape[0] != 1 {
+            return Ok(false);
+        }
+        if bias_shape[1] != fc_out_shape[1] {
+            return Ok(false);
+        }
+        // :133-141 — clone the FC, append the bias operand
+        // (insertOperands at the end), extendOpLoc "as_fc"
+        let out_ty = rw.ctx.value(rw.ctx.op(fc).results[0]).ty.clone();
+        let new_fc = rw.create_before(
+            op,
+            ie::FULLY_CONNECTED(),
+            vec![rw.ctx.op(fc).operands[0], rw.ctx.op(fc).operands[1], input2],
+            vec![out_ty],
+        );
+        let base = rw.ctx.op(fc).loc.clone().unwrap_or_default();
+        rw.ctx.op_mut(new_fc).loc = Some(format!("{base}.as_fc"));
+        let out = rw.ctx.op(new_fc).results[0];
+        rw.replace_op(op, &[out]);
+        Ok(true)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IE.ScaleShiftOp::getCanonicalizationPatterns
+// (dialect/IE/IR/ops/scale_shift.cpp:184-189): FuseScaleAndBias,
+// FuseScaleShifts, FuseConvAndBias. FuseScaleShifts (the const-content
+// product fusion, :78-162) is the recorded scoped gap — no corpus chain
+// carries two consecutive ScaleShifts (mnist's two are on disjoint
+// convs), see HOOK_GAPS.
+// ---------------------------------------------------------------------------
+
+/// The ScaleShift operand layout on this substrate: the optional
+/// weights/biases ride as operandSegmentSizes [1, w, b]
+/// (the printed `{operandSegmentSizes = array<i32: 1, 0, 1>}` form).
+fn scale_shift_operands(ctx: &IrContext, op: OpId) -> (Option<ValueId>, Option<ValueId>) {
+    let od = ctx.op(op);
+    let seg = ctx
+        .get_attr(op, "operandSegmentSizes")
+        .and_then(|a| a.as_int_array())
+        .map(|a| a.to_vec());
+    match seg.as_deref() {
+        Some([1, 0, 1]) => (None, od.operands.get(1).copied()),
+        Some([1, 1, 0]) => (od.operands.get(1).copied(), None),
+        Some([1, 1, 1]) => (od.operands.get(1).copied(), od.operands.get(2).copied()),
+        _ => (None, None),
+    }
+}
+
+/// scale_shift.cpp:31-64 `FuseScaleAndBias` — ScaleShift(ScaleShift(x,
+/// weights), biases) with the inner biases absent fuses into one
+/// ScaleShift(x, weights, biases).
+struct FuseScaleAndBias;
+
+impl RewritePattern for FuseScaleAndBias {
+    fn name(&self) -> &'static str {
+        "FuseScaleAndBias"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/IE/IR/ops/scale_shift.cpp:31-64"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(OpName::new("IE", "ScaleShift"))
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
+        if rw.ctx.op(op).name != OpName::new("IE", "ScaleShift") {
+            return Ok(false);
+        }
+        let od = rw.ctx.op(op);
+        let input = od.operands[0];
+        let (weights, biases) = scale_shift_operands(rw.ctx, op);
+        // :37-43 — no weights on the outer, single use, the producer is
+        // a weights-only ScaleShift
+        if weights.is_some() {
+            return Ok(false);
+        }
+        if !single_use(rw.ctx, input) {
+            return Ok(false);
+        }
+        let Some(biases) = biases else {
+            return Ok(false);
+        };
+        let Some(scale_op) = rw.ctx.defining_op(input) else {
+            return Ok(false);
+        };
+        if rw.ctx.op(scale_op).name != OpName::new("IE", "ScaleShift") {
+            return Ok(false);
+        }
+        let (scale_weights, scale_biases) = scale_shift_operands(rw.ctx, scale_op);
+        if scale_biases.is_some() {
+            return Ok(false);
+        }
+        let Some(scale_weights) = scale_weights else {
+            return Ok(false);
+        };
+        // :46-58 — 4D output, C-dim match between weights and biases
+        let mul_out_shape = rw
+            .ctx
+            .value(rw.ctx.op(scale_op).results[0])
+            .ty
+            .shape
+            .raw()
+            .to_vec();
+        let weights_shape = rw.ctx.value(scale_weights).ty.shape.raw().to_vec();
+        let bias_shape = rw.ctx.value(biases).ty.shape.raw().to_vec();
+        if mul_out_shape.len() != 4 {
+            return Ok(false);
+        }
+        if bias_shape.get(1) != weights_shape.get(1) {
+            return Ok(false);
+        }
+        // :60-63 — the fused ScaleShift(input, weights, biases)
+        let out_ty = rw.ctx.value(od.results[0]).ty.clone();
+        let new = rw.create_before(
+            op,
+            OpName::new("IE", "ScaleShift"),
+            vec![rw.ctx.op(scale_op).operands[0], scale_weights, biases],
+            vec![out_ty],
+        );
+        rw.ctx.set_attr(
+            new,
+            "operandSegmentSizes",
+            Attribute::IntArray(vec![1, 1, 1]),
+        );
+        let out = rw.ctx.op(new).results[0];
+        rw.replace_op(op, &[out]);
+        Ok(true)
+    }
+}
+
+/// convolution_utils.cpp:272-283 `isFoldableConstFilter` — the filter is
+/// compile-time constant, unwrapping the view-like producers and Concat.
+fn is_foldable_const_filter(ctx: &IrContext, v: ValueId) -> bool {
+    let Some(parent) = ctx.defining_op(v) else {
+        return false;
+    };
+    let name = ctx.op(parent).name.to_string();
+    if name == "const.Declare" {
+        return true;
+    }
+    if matches!(
+        name.as_str(),
+        "IE.FakeQuantize"
+            | "IE.Transpose"
+            | "IE.Reshape"
+            | "IE.Broadcast"
+            | "IE.AffineReshape"
+            | "IE.DynamicDequantize"
+            | "IE.Concat"
+    ) {
+        return ctx
+            .op(parent)
+            .operands
+            .iter()
+            .all(|&o| is_foldable_const_filter(ctx, o));
+    }
+    false
+}
+
+/// convolution_utils.cpp:296-445 `FuseConvAndBias` — a weights-less
+/// ScaleShift over a single-use Convolution folds into the conv's bias
+/// operand. The GroupConvolution (:369-376) and TransposedConvolution
+/// (:378-395) arms are LOUD (no corpus path reaches them); the
+/// static-scale/scale-operand bias rescaling (:397-418) likewise (the
+/// corpus convs carry neither static_scale nor a scale operand).
+struct FuseConvAndBias;
+
+impl RewritePattern for FuseConvAndBias {
+    fn name(&self) -> &'static str {
+        "FuseConvAndBias"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/IE/utils/convolution_utils.cpp:296-445 (registered scale_shift.cpp:184-189)"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(OpName::new("IE", "ScaleShift"))
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
+        if rw.ctx.op(op).name != OpName::new("IE", "ScaleShift") {
+            return Ok(false);
+        }
+        let od = rw.ctx.op(op);
+        let input = od.operands[0];
+        let (weights, biases) = scale_shift_operands(rw.ctx, op);
+        // :297-306 — weights-less, single-use, const biases
+        if weights.is_some() {
+            return Ok(false);
+        }
+        if !single_use(rw.ctx, input) {
+            return Ok(false);
+        }
+        let Some(biases) = biases else {
+            return Ok(false);
+        };
+        if get_const_parent(rw.ctx, biases).is_none() {
+            return Ok(false);
+        }
+        // :308-318 — the producer (through at most 2 FakeQuantizes —
+        // none on the corpus, the loop is vacuous)
+        let mut producer = rw.ctx.defining_op(input);
+        for _ in 0..2 {
+            match producer {
+                Some(p) if rw.ctx.op(p).name == OpName::new("IE", "FakeQuantize") => {
+                    if !single_use(rw.ctx, rw.ctx.op(p).operands[0]) {
+                        return Ok(false);
+                    }
+                    producer = rw.ctx.defining_op(rw.ctx.op(p).operands[0]);
+                }
+                _ => break,
+            }
+        }
+        let Some(producer) = producer else {
+            return Ok(false);
+        };
+        let producer_name = rw.ctx.op(producer).name.to_string();
+        if producer_name == "IE.GroupConvolution" || producer_name == "IE.TransposedConvolution" {
+            return Err(format!(
+                "FuseConvAndBias: the {producer_name} arm (convolution_utils.cpp:369-395) is not \
+                 translated — no corpus path reaches it"
+            ));
+        }
+        if producer_name != "IE.Convolution" {
+            return Ok(false);
+        }
+        // :322-366 — the Convolution legality chain
+        if !crate::vpux::dialect::layout_info::nce::is_supported_conv(
+            rw.ctx, producer, false, false,
+        )
+        .map_err(|e| format!("FuseConvAndBias verifyKernel: {e}"))?
+        {
+            return Ok(false);
+        }
+        let filter = rw.ctx.op(producer).operands[1];
+        if !is_foldable_const_filter(rw.ctx, filter) {
+            return Ok(false);
+        }
+        if rw.ctx.get_attr(producer, "static_scale").is_some() {
+            return Err(
+                "FuseConvAndBias: the static_scale bias rescaling (convolution_utils.cpp:340-346, \
+                 :397-418) is not translated — no corpus conv carries static_scale"
+                    .into(),
+            );
+        }
+        if rw.ctx.op(producer).operands.len() > 3 {
+            return Err(
+                "FuseConvAndBias: the scale-operand bias rescaling (convolution_utils.cpp:347-359, \
+                 :397-418) is not translated — no corpus conv carries a scale operand"
+                    .into(),
+            );
+        }
+        // :368-380 — the bias shape restrictions: [1, C, 1, 1] with C ==
+        // the conv output's C
+        let conv_out_shape = rw
+            .ctx
+            .value(rw.ctx.op(producer).results[0])
+            .ty
+            .shape
+            .raw()
+            .to_vec();
+        let bias_shape = rw.ctx.value(biases).ty.shape.raw().to_vec();
+        if bias_shape.len() != 4
+            || bias_shape[0] != 1
+            || bias_shape[1] != conv_out_shape[1]
+            || bias_shape[2] != 1
+            || bias_shape[3] != 1
+        {
+            return Ok(false);
+        }
+        // :397-418 — scale == 1 (no static_scale, no scale operand):
+        // the bias passes through unchanged
+        // :421-428 — the producer must not already carry a bias; clone
+        // with the bias operand appended
+        if rw.ctx.op(producer).operands.len() == 3 {
+            return Ok(false);
+        }
+        let out_ty = rw.ctx.value(rw.ctx.op(producer).results[0]).ty.clone();
+        let new_conv = rw.create_before(
+            op,
+            ie::CONVOLUTION(),
+            vec![
+                rw.ctx.op(producer).operands[0],
+                rw.ctx.op(producer).operands[1],
+                biases,
+            ],
+            vec![out_ty],
+        );
+        for (k, v) in rw.ctx.op(producer).attrs.clone() {
+            rw.ctx.set_attr(new_conv, &k, v);
+        }
+        rw.ctx.op_mut(new_conv).loc = rw.ctx.op(producer).loc.clone();
+        let out = rw.ctx.op(new_conv).results[0];
+        rw.replace_op(op, &[out]);
+        Ok(true)
+    }
+}
+
+// ---------------------------------------------------------------------------
 // The pass
 // ---------------------------------------------------------------------------
 
@@ -774,6 +1444,16 @@ impl Pass for CanonicalizerPass {
             set.add(Box::new(CollapseMutualTransposes));
             set.add(Box::new(FuseReshapes));
             set.add(Box::new(ConvertToAffineReshape));
+            // IE.MatMulOp::getCanonicalizationPatterns (matmul.cpp:282-287)
+            set.add(Box::new(TransposeInputs));
+            set.add(Box::new(UseFullyConnected));
+            // IE.FullyConnectedOp::getCanonicalizationPatterns
+            // (fully_connected.cpp:147-152)
+            set.add(Box::new(FuseFCAndBias));
+            // IE.ScaleShiftOp::getCanonicalizationPatterns
+            // (scale_shift.cpp:184-189; FuseScaleShifts is the scoped gap)
+            set.add(Box::new(FuseScaleAndBias));
+            set.add(Box::new(FuseConvAndBias));
             // fold + patterns to fixpoint (the greedy driver's outer
             // loop), with the trivially-dead erasure after each round
             for _ in 0..16 {

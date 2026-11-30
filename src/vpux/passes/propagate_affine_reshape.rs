@@ -2561,7 +2561,38 @@ impl RewritePattern for CanonicalizerReshapeSet {
                 }
             }
             rw.ctx
-                .set_attr(fused_op, "shape", Attribute::IntArray(out_shape));
+                .set_attr(fused_op, "shape", Attribute::IntArray(out_shape.clone()));
+            // the fused op keeping the OUTER name must stay READABLE: an
+            // IE.AffineReshape fusion without a dim_mapping is a stand-in
+            // (ar_dim_mapping fails "missed dim_mapping" downstream).
+            // FuseAffineReshapes (affine_reshape.cpp) composes the
+            // mapping; the substrate form derives it from the fused
+            // input/output shapes (create_reassociation_map — the same
+            // derivation ConvertToAffineReshape uses) and declines the
+            // fusion when the shape pair has no expressible mapping.
+            if name == "IE.AffineReshape" {
+                let prev_in_shape = shape_of(rw.ctx, prev_input);
+                match crate::vpux::passes::canonicalizer::create_reassociation_map(
+                    &prev_in_shape,
+                    &out_shape,
+                ) {
+                    Some(mapping) => {
+                        rw.ctx
+                            .set_attr(fused_op, "dim_mapping", ie::ar_dim_mapping_attr(&mapping));
+                        rw.ctx.set_attr(
+                            fused_op,
+                            "shape_value",
+                            Attribute::IntArray(out_shape.clone()),
+                        );
+                    }
+                    None => {
+                        // not expressible as an AffineReshape — undo the
+                        // just-created fused op and decline
+                        rw.erase_op(fused_op);
+                        return Ok(false);
+                    }
+                }
+            }
             let res = rw.ctx.op(fused_op).results[0];
             rw.replace_op(op, &[res]);
             return Ok(true);

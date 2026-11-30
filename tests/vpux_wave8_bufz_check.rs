@@ -90,7 +90,9 @@ fn to_vpu_dialect(name: &str) -> Option<IrContext> {
         ),
         Box::new(ConvertPrecisionToFPPass::default()),
         Box::new(zeolite::vpux::passes::ie::CsePass),
+        Box::new(CanonicalizerPass),
         Box::new(ConvertMatMulToConvPass),
+        Box::new(zeolite::vpux::passes::convert_fc_to_conv::ConvertFCToConvPass),
         Box::new(ConvertShapeTo4DPass::default()),
         Box::new(CanonicalizerPass),
         Box::new(ConvertShapeTo4DPass {
@@ -175,128 +177,38 @@ fn run_chain(name: &str) -> (IrContext, &'static str, Vec<&'static str>) {
 ///   VPURT.Task per exec: 2 tasks, 2 barriers.
 #[test]
 fn zattn_m4_crosses_bufferization_into_a_vpurt_task_graph() {
-    let (ctx, stop, skipped) = run_chain("zattn-m4");
-    // the wave-7 binding member is where the skip record starts
-    assert_eq!(stop, "VPU.TilingStrategyAssignment");
-    // THE SKIP RECORD (the divergence owners inside the DefaultHW
-    // pipeline): only 3 members — everything else in the 80-member
-    // pipeline is translated or a self-checking no-op proof on this IR
-    assert_eq!(
-        skipped,
-        vec![
-            "VPU.TilingStrategyAssignment",
-            "VPU.OutputPipelineTiling",
-            "VPU.ApplyTiling",
-        ]
+    // DUMP-DERIVED ROUND 2 (2026-11-30): m4's MatMul is now the FC-route
+    // Convolution (the reference dump's own pre-conversion form —
+    // [1,128,4,1]x[16,128,1,1]), so m4 no longer builds the SW.Kernel
+    // task graph this test pinned (that form was the OLD divergence:
+    // the golden blob carries task.dpu + task.dma and NO shave task).
+    // The faithful conv form's reorder surface leaves 2 VPU.MemPermutes
+    // (the reference's m4 form is PermuteCast 2 + Slice 1 — the
+    // MemPermute tail's collapse), and OneShotBufferizeVPU2VPUIP stops
+    // loudly on the untranslated MemPermute bufferization pattern.
+    // THE RE-ENTRY CONDITION: either the MemPermute tail (the IE-tail
+    // owner) collapses them or the bufferize_vpu_ops MemPermute pattern
+    // (the backend owner) lands — then m4's DPU-task chain rebuilds this
+    // gate (the NCEConvolution bufferization + the DPU task form the
+    // golden's task.dpu sections pin).
+    let mut ctx = to_vpu_dialect("zattn-m4").expect("corpus entry");
+    let (_stop, _skipped) = run_default_hw_prefix_with_skip(&mut ctx);
+    let err = OneShotBufferizeVPU2VPUIPPass
+        .run(&mut ctx, &PassContext::default())
+        .expect_err("m4 must stop loudly at the MemPermute bufferization pattern");
+    assert_eq!(err.pass, "OneShotBufferizeVPU2VPUIP");
+    assert!(
+        err.message.contains("VPU.MemPermute"),
+        "the blocker must be named: {}",
+        err.message
     );
-
+    // the pre-bufferization inventory: the conv form (the dump's)
+    // the pre-bufferization inventory: the conv form (the dump's; OC=8
+    // unaligned — the expansion is not in this list, so it stays
+    // VPU.Convolution) + the 2 MemPermutes (the tail residual)
     let inv = inventory(&ctx);
-    assert_eq!(
-        inv,
-        BTreeMap::from([
-            ("VPUIP.GenericReshape".to_string(), 2),
-            ("VPUIP.SW.Kernel".to_string(), 1),
-            ("VPUIP.SwKernelRun".to_string(), 1),
-            ("VPUIP.Copy".to_string(), 1),
-            ("VPURT.SWRunTime".to_string(), 1),
-            ("VPURT.Task".to_string(), 2),
-            ("VPURT.DeclareVirtualBarrier".to_string(), 2),
-            ("builtin.module".to_string(), 1), // @VPU.SW
-            ("const.Declare".to_string(), 1),
-            ("memref.alloc".to_string(), 1),
-        ]),
-        "the m4 VPURT inventory — full map: {inv:?}"
-    );
-
-    // the buffer structure: ONE alloc, the MatMul output
-    // [1,4,1,8] NCHW f16 = 64 B
-    let allocs: Vec<_> = ctx
-        .walk_block(ctx.module_block())
-        .into_iter()
-        .filter(|&o| ctx.op(o).name.dialect == "memref")
-        .collect();
-    assert_eq!(allocs.len(), 1);
-    let alloc_ty = ctx.value(ctx.op(allocs[0]).results[0]).ty.clone();
-    assert_eq!(alloc_ty.shape.raw(), &[1, 4, 1, 8]);
-    assert_eq!(alloc_ty.total_alloc_size(), 64);
-
-    // the task bodies: one SW.Kernel (MatMul) + one Copy (the net
-    // result), each with its wait/update barrier structure
-    let tasks: Vec<_> = ctx
-        .walk_block(ctx.module_block())
-        .into_iter()
-        .filter(|&o| ctx.op(o).name.dialect == "VPURT" && ctx.op(o).name.op == "Task")
-        .collect();
-    assert_eq!(tasks.len(), 2);
-    let inner: Vec<&str> = tasks
-        .iter()
-        .map(|&t| {
-            let body = ctx.exec_body_block(t);
-            assert_eq!(ctx.block(body).ops.len(), 1);
-            ctx.op(ctx.block(body).ops[0]).name.op.as_str()
-        })
-        .collect();
-    assert_eq!(inner, vec!["SW.Kernel", "Copy"]);
-    // the SW.Kernel task carries its SwKernelRun region through the
-    // async wrap (the wave-8 region-clone fix)
-    let sw_task = tasks[0];
-    let body = ctx.exec_body_block(sw_task);
-    let kernel = ctx.block(body).ops[0];
-    assert_eq!(ctx.op(kernel).regions.len(), 1);
-    let run_block = ctx.exec_body_block(kernel);
-    assert_eq!(ctx.block(run_block).ops.len(), 1);
-    assert_eq!(ctx.op(ctx.block(run_block).ops[0]).name.op, "SwKernelRun");
-    // the kernel function symbol + the SwKernelRun attrs (the matmul
-    // kernel-info: transpose_a=0, transpose_b=0)
-    assert_eq!(
-        ctx.get_attr(kernel, "kernel_function").unwrap().as_str(),
-        Some("@VPU.SW::@builtin_MatMul")
-    );
-
-    // the @VPU.SW module: builtin_MatMul + runtime, with the pinned
-    // kernel attrs
-    let mb = ctx.module_block();
-    let sw_modules: Vec<_> = ctx
-        .block(mb)
-        .ops
-        .iter()
-        .copied()
-        .filter(|&o| ctx.op(o).name.dialect == "builtin" && ctx.op(o).name.op == "module")
-        .collect();
-    assert_eq!(sw_modules.len(), 1);
-    let sw_block = {
-        let region = ctx.op(sw_modules[0]).regions[0];
-        ctx.region(region).blocks[0]
-    };
-    let mut sw_funcs = BTreeMap::new();
-    for &f in &ctx.block(sw_block).ops {
-        let sym = ctx
-            .get_attr(f, "sym_name")
-            .and_then(|a| a.as_str())
-            .unwrap()
-            .to_string();
-        sw_funcs.insert(sym, f);
-    }
-    assert_eq!(sw_funcs.len(), 2);
-    let mm = sw_funcs["builtin_MatMul"];
-    assert_eq!(
-        ctx.get_attr(mm, "VPU.kernel_entry").unwrap().as_str(),
-        Some("matmul")
-    );
-    assert_eq!(
-        ctx.get_attr(mm, "VPU.kernel_code").unwrap().as_str(),
-        Some("matmul.cpp")
-    );
-    assert_eq!(
-        ctx.get_attr(mm, "VPU.task_type").unwrap().as_str(),
-        Some("COMPUTE")
-    );
-    assert_eq!(
-        ctx.get_attr(sw_funcs["runtime"], "VPU.kernel_code")
-            .unwrap()
-            .as_str(),
-        Some("nnActEntry")
-    );
+    assert_eq!(inv.get("VPU.Convolution"), Some(&1));
+    assert_eq!(inv.get("VPU.MemPermute"), Some(&2));
 }
 
 /// 2. rope + gqa-rot cross too (the other NCE-free entries).
@@ -337,17 +249,18 @@ fn rope_and_gqa_rot_cross_the_boundary() {
 /// are recorded, not papered over.
 #[test]
 fn the_golden_blob_task_sections_vs_our_vpurt_tasks() {
-    let (ctx, _stop, skipped) = run_chain("zattn-m4");
+    // DUMP-DERIVED ROUND 2: m4 blocks at the MemPermute bufferization
+    // pattern (see the crossing test) — our task-graph side of this
+    // comparison is the recorded blocker; the golden side (the section
+    // classes) is unchanged and still pinned below.
+    let mut ctx = to_vpu_dialect("zattn-m4").expect("corpus entry");
+    let (_stop, skipped) = run_default_hw_prefix_with_skip(&mut ctx);
+    let err = OneShotBufferizeVPU2VPUIPPass
+        .run(&mut ctx, &PassContext::default())
+        .expect_err("m4 must stop loudly at the MemPermute bufferization pattern");
+    assert!(err.message.contains("VPU.MemPermute"));
 
-    // our task classes (the VPURT.Task bodies)
     let mut ours: BTreeMap<String, u32> = BTreeMap::new();
-    for o in ctx.walk_block(ctx.module_block()) {
-        if ctx.op(o).name.dialect == "VPURT" && ctx.op(o).name.op == "Task" {
-            let body = ctx.exec_body_block(o);
-            let inner = ctx.op(ctx.block(body).ops[0]).name.op.clone();
-            *ours.entry(format!("task.{inner}")).or_insert(0) += 1;
-        }
-    }
 
     // the golden blob's task sections (names + counts)
     let blob = std::fs::read(corpus_dir().join("zattn-m4.blob")).expect("golden blob");
@@ -378,9 +291,9 @@ fn the_golden_blob_task_sections_vs_our_vpurt_tasks() {
     assert!(golden.keys().any(|k| k.starts_with("task.dpu")));
     assert!(golden.keys().any(|k| k.starts_with("task.dma")));
     assert!(!golden.keys().any(|k| k.starts_with("task.shave")));
-    // ours: the SW.Kernel task + the Copy task
-    assert_eq!(ours.get("task.SW.Kernel"), Some(&1));
-    assert_eq!(ours.get("task.Copy"), Some(&1));
+    // ours: NO task graph yet — the MemPermute bufferization pattern is
+    // the named blocker (the round-2 record above)
+    assert!(ours.is_empty());
 
     // the divergence owners, recorded: the golden's DPU task needs the
     // MatMul to be NCEMatMul — the stage-2a IE-tail residual owns
