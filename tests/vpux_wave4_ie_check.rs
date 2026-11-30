@@ -115,6 +115,12 @@ fn translated_stages() -> Vec<Stage> {
             pass: Box::new(ConvertGQAToAttentionDMAPass),
         },
         Stage {
+            // STAGE28-GQA: member 43 — the SDPA -> Attention conversion
+            // (a no-op on non-SDPA entries)
+            name: "AttentionProcessing: fuse-attention",
+            pass: Box::new(zeolite::vpux::passes::fuse_attention::FuseAttentionPass),
+        },
+        Stage {
             name: "AdjustShape: convert-nce-ops-to-4d",
             pass: Box::new(ConvertNceOpsTo4DPass),
         },
@@ -564,6 +570,16 @@ fn zattn_and_mnist_translated_stage_deltas() {
             "IE.Add: 0->5, IE.Concat: 0->2, IE.Convert: 0->1, IE.Gather: 0->2, IE.Greater: 0->1, IE.GroupQueryAttention: 1->0, IE.Multiply: 0->8, IE.Reshape: 0->11, IE.SDPA: 0->1, IE.ScatterUpdate: 0->2, IE.Select: 0->1, IE.Subtract: 0->2, IE.Transpose: 0->4, IE.VariadicSplit: 0->2, const.Declare: 0->17",
         ),
         (
+            // STAGE28-GQA (dump-derived, the member-48 position): the
+            // SDPA -> Attention conversion — the V last-two-dims
+            // Transpose ("transpose_v" [1,1,128,4]), the default f32
+            // [1,1,1,1] scale const (1/sqrt(128) = 0.0883883461), and
+            // the IE.Attention over (Q, K, V^T, mask, scale)
+            "AttentionProcessing: fuse-attention",
+            "zattn-gqa-rot",
+            "IE.Attention: 0->1, IE.SDPA: 1->0, IE.Transpose: 4->5, const.Declare: 6->7",
+        ),
+        (
             "convert-variadic-split-to-strided-slice",
             "zattn-gqa-rot",
             // the two RoPE half-splits become per-output StridedSlices
@@ -776,7 +792,9 @@ fn zattn_and_mnist_translated_stage_deltas() {
             // through the converter (+1 const)
             "convert-precision-to-fp",
             "zattn-gqa-rot",
-            "IE.Convert: 1->3, const.Declare: 6->7",
+            // + the fuse-attention scale const rides in (6->7 pre-fusion
+            // base + the f32 scale converted to f16: 7->9)
+            "IE.Convert: 1->3, const.Declare: 7->9",
         ),
         (
             // the dead original const the precision converter left
@@ -784,7 +802,7 @@ fn zattn_and_mnist_translated_stage_deltas() {
             // trivially-dead erasure does — the same mnist-12 form)
             "OperationConversion: pre-conversion canonicalizer",
             "zattn-gqa-rot",
-            "const.Declare: 7->6",
+            "const.Declare: 9->7",
         ),
         (
             // zattn-m4 convert-fc-to-conv (dump-derived round 2): the FC
@@ -883,15 +901,15 @@ fn zattn_and_mnist_translated_stage_deltas() {
         for mut s in translated_stages() {
             let pre = inventory(&ctx);
             // STAGE28-GQA: the decomposed gqa-rot graph stops at the
-            // recorded next gap — the SDPA needs the untranslated
-            // fuse-attention/decompose-attention chain (reference
-            // members 43/48) BEFORE convert-shape-to-4d (member 128)
-            // can legalize it
+            // recorded next gap — the Attention (the SDPA converted at
+            // member 43) needs the untranslated decompose-attention
+            // (reference member 48) BEFORE convert-shape-to-4d (member
+            // 128) can legalize it
             if let Err(e) = s.pass.run(&mut ctx, &PassContext::default()) {
                 assert!(
                     name == "zattn-gqa-rot"
                         && s.name.contains("convert-shape-to-4d")
-                        && e.message.contains("IE.SDPA"),
+                        && e.message.contains("IE.Attention"),
                     "{name}: {} failed unexpectedly: {}",
                     s.name,
                     e.message
@@ -948,8 +966,9 @@ fn pinned_pipeline_reaches_the_recorded_gaps_in_order() {
     // its two expansion-builder sites (members 276/281) = 47; THE
     // DUMP-DERIVED ROUND 4: ConvertBatchedLayerTo1N (member 232, the
     // zdec2 root owner) + AdjustConvolutionInputShape (member 278, the
-    // H/W wrap) = 49
-    assert_eq!(translated, 49, "the translated subset shrank");
+    // H/W wrap) = 49; STAGE28-GQA: + FuseAttention (member 43, the SDPA
+    // arm) = 50
+    assert_eq!(translated, 50, "the translated subset shrank");
     // the pinned prefix order (NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198)
     assert_eq!(
         &names[..4],
@@ -1053,7 +1072,7 @@ fn affine_reshape_counts_at_the_propagate_affine_reshape_position() {
                 assert!(
                     name == "zattn-gqa-rot"
                         && s.name.contains("convert-shape-to-4d")
-                        && e.message.contains("IE.SDPA"),
+                        && e.message.contains("IE.Attention"),
                     "{name}: {} failed unexpectedly: {}",
                     s.name,
                     e.message

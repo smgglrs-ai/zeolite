@@ -684,10 +684,11 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
         "IE.resolve-strided-slice",
         "dialect/IE/transforms/passes/resolve_strided_slice.cpp",
     ));
-    v.push(gap(
-        "IE.fuse-attention",
-        "dialect/IE/transforms/passes/fuse_attention.cpp",
-    ));
+    // STAGE28-GQA: translated (the SDPA arm — createAttentionFromSDPA,
+    // the member-43 owner of gqa-rot's IE.SDPA). The MatMul-pattern
+    // fusions and the AttentionDMA conversions remain corpus no-ops
+    // (loud on reach inside the pass).
+    v.push(pass(crate::vpux::passes::fuse_attention::FuseAttentionPass));
     v.push(gap(
         "IE.fuse-sdpa",
         "dialect/IE/transforms/passes/fuse_sdpa.cpp",

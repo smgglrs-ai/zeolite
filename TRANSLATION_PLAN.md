@@ -2880,3 +2880,20 @@ members, and the mission's bufferization members (unchanged owners,
 reachable after the SDPA chain). The mission's rank-2-vs-4D INDEXED-arm
 item is closed by the root fix. rope + m4 byte gates GREEN, 845 tests
 green, fmt clean, `zeolite blob` sha256 795525b2…c96 unchanged.
+
+### Stage 28-gqa commit 2 — FuseAttentionPass (the SDPA arm, member 43) lands
+
+`src/vpux/passes/fuse_attention.rs`: the SDPA -> IE.Attention
+conversion 1:1 (corpus-scoped) — extractUnbroadcastedInput's peel
+gates (fuse_attention.cpp:542-600), the V last-two-dims "transpose_v",
+the default f32 1/sqrt(E) scale const (the member-48 dump's
+dense<0.0883883461>), isLegalAttentionDMAInputs (:758-809) over the
+{12,3600,3600,16,16} non-flash table (attention_dma_utils.cpp:23-25),
+optimizeAttentionInputs' corpus-no-op proof, and the
+operandSegmentSizes [1,1,1,1,1,0,0] Attention create. Verified against
+the reference's member-48 dump (the exact Attention form). gqa-rot now
+stops at convert-shape-to-4d on the IE.Attention — the next owner is
+IE.decompose-attention (member 48, 813 l), then IE.fuse-rope (62) and
+IE.convert-subtract-to-add (132); ResolveStridedSlice (42, the
+StridedSlice->Slice form) is a named small owner. 846 tests green, fmt
+clean, zeolite blob sha256 unchanged.

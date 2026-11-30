@@ -80,6 +80,8 @@ fn stages() -> Vec<(&'static str, Box<dyn Pass>)> {
         ("01-variadic-split", Box::new(ConvertVariadicSplitToStridedSlicePass) as Box<dyn Pass>),
         ("02-canon-postimport", Box::new(CanonicalizerPass)),
         ("03-gqa-to-attention-dma", Box::new(ConvertGQAToAttentionDMAPass)),
+        // STAGE28-GQA: member 43 — the SDPA -> Attention conversion
+        ("03b-fuse-attention", Box::new(zeolite::vpux::passes::fuse_attention::FuseAttentionPass)),
         ("04-nce-ops-to-4d", Box::new(ConvertNceOpsTo4DPass)),
         (
             "05-reshape-matmul-inputs",
@@ -309,8 +311,9 @@ fn build_characterization() -> String {
     out.push_str("# wave-4 \"convert-gqa-to-attention-dma fires on gqa-rot\" pin is\n");
     out.push_str("# RETRACTED (it pinned our own behavior, not the reference's). gqa-rot\n");
     out.push_str("# now runs to 11-convert-shape-to-4d and stops on the still-whole\n");
-    out.push_str("# IE.SDPA — the named next owners: IE.fuse-attention (member 43,\n");
-    out.push_str("# createAttentionFromSDPA) + IE.decompose-attention (member 48), then\n");
+    out.push_str("# IE.Attention (the SDPA converted at member 43 by the now-translated\n");
+    out.push_str("# FuseAttentionPass) — the named next owner: IE.decompose-attention\n");
+    out.push_str("# (member 48), then\n");
     out.push_str("# IE.fuse-rope (member 62, the RoPE eltwise chains re-fuse — the\n");
     out.push_str("# member-132 dump's IE.RoPE form) and IE.convert-subtract-to-add\n");
     out.push_str("# (member 132) before the ShapeTo4D legality can hold.\n");

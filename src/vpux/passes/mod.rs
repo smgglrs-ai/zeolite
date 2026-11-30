@@ -50,6 +50,7 @@ pub mod convert_to_scale_shift;
 pub mod drivers;
 pub mod expand_activation_channels;
 pub mod fuse_activation_ops;
+pub mod fuse_attention;
 pub mod group_query_attention_decomposition;
 pub mod ie;
 pub mod mem_permute_processing;

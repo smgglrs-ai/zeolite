@@ -83,6 +83,9 @@ fn to_vpu_dialect(name: &str) -> Option<IrContext> {
         Box::new(ConvertVariadicSplitToStridedSlicePass),
         Box::new(CanonicalizerPass),
         Box::new(ConvertGQAToAttentionDMAPass),
+        // STAGE28-GQA: member 43 — the SDPA -> Attention conversion (a
+        // no-op on non-SDPA entries)
+        Box::new(zeolite::vpux::passes::fuse_attention::FuseAttentionPass),
         Box::new(ConvertNceOpsTo4DPass),
         Box::new(ReshapeMatMulInputsPass {
             enable_grouped_matmul: false,
@@ -126,7 +129,7 @@ fn to_vpu_dialect(name: &str) -> Option<IrContext> {
         // chain — reference members 43/48 — before ShapeTo4D legalizes)
         if let Err(e) = s.run(&mut ctx, &pc) {
             assert!(
-                name == "zattn-gqa-rot" && e.message.contains("IE.SDPA"),
+                name == "zattn-gqa-rot" && e.message.contains("IE.Attention"),
                 "{name}: IE stage failed unexpectedly: {}",
                 e.message
             );
@@ -480,17 +483,17 @@ fn rope_and_gqa_rot_cross_the_tail() {
     // gqa-rot (RE-PINNED, STAGE28-GQA): the OV pre-import decomposition
     // lands — the reference's IR entering the IE chain is the DECOMPOSED
     // graph (RoPE eltwise chains + ScatterUpdate + the Greater/Select
-    // mask + the whole SDPA), NOT the AttentionDMA form this arm pinned
-    // before (the GatherDMA/Convert firing pin is RETRACTED with the
-    // wave-4 correction). The chain stops at IE.convert-shape-to-4d on
-    // the still-whole IE.SDPA — the named next owners: IE.fuse-attention
-    // (member 43) + IE.decompose-attention (member 48), then IE.fuse-rope
-    // (member 62) and IE.convert-subtract-to-add (member 132); the
-    // Convert/GatherDMA bufferize members this arm pinned before remain
-    // owners AFTER that chain lands.
+    // mask + the SDPA — converted to IE.Attention at member 43 by the
+    // now-translated FuseAttentionPass), NOT the AttentionDMA form this
+    // arm pinned before. The chain stops at IE.convert-shape-to-4d on
+    // the still-whole IE.Attention — the named next owner:
+    // IE.decompose-attention (member 48, the QK/SoftMax/SV chain), then
+    // IE.fuse-rope (member 62) and IE.convert-subtract-to-add (member
+    // 132); the Convert/GatherDMA bufferize members this arm pinned
+    // before remain owners AFTER that chain lands.
     assert!(
         run_chain_prefix("zattn-gqa-rot").is_none(),
-        "gqa-rot must stop at the IE.SDPA ShapeTo4D gap"
+        "gqa-rot must stop at the IE.Attention ShapeTo4D gap"
     );
 }
 

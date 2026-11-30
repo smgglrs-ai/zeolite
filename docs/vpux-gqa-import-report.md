@@ -98,18 +98,29 @@ root — the import:
 
 ## (c) Where the chain stops now — the named remaining owners
 
+UPDATE (commit 2, same session): **the member-43 owner landed** —
+`FuseAttentionPass` (the SDPA arm, `src/vpux/passes/fuse_attention.rs`):
+the SDPA → `IE.Attention` conversion 1:1 (extractUnbroadcastedInput's
+peel gates, the V last-two-dims "transpose_v", the default f32
+1/sqrt(E) scale const, isLegalAttentionDMAInputs over the
+{12,3600,3600,16,16} non-flash table, optimizeAttentionInputs'
+corpus-no-op proof, the operandSegmentSizes [1,1,1,1,1,0,0] Attention
+create). Verified against the reference's member-48 dump: the exact
+`IE.Attention(Q, K, V^T [1,1,128,4], mask [4,4]f16, f32 scale
+dense<0.0883883461>)` form. The chain now stops at
+`IE.convert-shape-to-4d` on the **IE.Attention**:
+
 The decomposed graph runs through the translated IE members (the
 StridedSplit conversion, the AffineReshape sweep, the precision
 converters — the si32→f16 / i8→f16 mask Converts fire exactly as the
 reference's member-132 dump shows) and stops at
-`IE.convert-shape-to-4d` on the **still-whole IE.SDPA** — in the
-reference the SDPA is long gone by member 128, decomposed by the
-attention chain between members 43 and 48:
+`IE.convert-shape-to-4d` on the **still-whole IE.Attention** — in the
+reference the Attention is decomposed by member 48:
 
 | # | member | owner | state |
 |---|---|---|---|
-| 1 | 43 `IE.fuse-attention` | `createAttentionFromSDPA` (fuse_attention.cpp:471-600) + the SDPA matchers | gap |
-| 2 | 48 `IE.decompose-attention` | `decomposeAttention` (decompose_attention.cpp:99-758, 813 l) — the QK^T/SoftMax(maskAware)/SV MatMul chain the member-132 dump shows as Convolutions | gap |
+| 1 | 43 `IE.fuse-attention` | `createAttentionFromSDPA` (fuse_attention.cpp:471-600) + the SDPA matchers | **TRANSLATED (this session, commit 2)** |
+| 2 | 48 `IE.decompose-attention` | `decomposeAttention` (decompose_attention.cpp:99-758, 813 l) — the QK^T/SoftMax(maskAware)/SV MatMul chain the member-132 dump shows as Convolutions | gap — THE NEXT OWNER |
 | 3 | 62 `IE.fuse-rope` | fuse_rope.cpp (577 l) — the RoPE eltwise chains RE-FUSE into `IE.RoPE` (the member-132 dump's `IE.RoPE{PAIRWISE}` form — the golden's `builtin_RoPE` SHAVE task) | gap |
 | 4 | 132 `IE.convert-subtract-to-add` | the res_0 Subtracts → Add(-x) | gap |
 | 5 | 128 `ConvertShapeTo4D` | TransposeConverter + SelectConverter | **TRANSLATED (this session)** |
@@ -140,4 +151,9 @@ because our graph was the AttentionDMA-path product.
 - The gqa-rot arms in waves 4/5/7/8/9 + the wave-6 oracle are
   RE-PINNED to the decomposed-graph expectations (the stage-delta
   derivation comments carry the dump evidence); the wave-8/9 gqa arms
-  now assert the IE.SDPA stop as the honest state.
+  now assert the IE.Attention stop as the honest state.
+- A form residual to carry into the next session: the reference's
+  member-42 `ResolveStridedSlice` converts the RoPE half-splits'
+  StridedSlices to plain `IE.Slice` (the member-48 dump's form) — our
+  chain keeps StridedSlice until the ShapeTo4D stop; the conversion
+  is a named small owner alongside DecomposeAttention.

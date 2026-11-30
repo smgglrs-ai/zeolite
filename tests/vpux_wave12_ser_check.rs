@@ -76,6 +76,9 @@ fn build_stages() -> Vec<Box<dyn Pass>> {
         Box::new(ConvertVariadicSplitToStridedSlicePass),
         Box::new(CanonicalizerPass),
         Box::new(ConvertGQAToAttentionDMAPass),
+        // STAGE28-GQA: member 43 — the SDPA -> Attention conversion (a
+        // no-op on non-SDPA entries)
+        Box::new(zeolite::vpux::passes::fuse_attention::FuseAttentionPass),
         Box::new(ConvertNceOpsTo4DPass),
         Box::new(ReshapeMatMulInputsPass {
             enable_grouped_matmul: false,

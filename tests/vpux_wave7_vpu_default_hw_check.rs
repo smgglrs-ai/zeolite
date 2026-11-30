@@ -83,6 +83,9 @@ fn to_vpu_dialect(name: &str) -> Option<IrContext> {
         Box::new(ConvertVariadicSplitToStridedSlicePass),
         Box::new(CanonicalizerPass),
         Box::new(ConvertGQAToAttentionDMAPass),
+        // STAGE28-GQA: member 43 — the SDPA -> Attention conversion (a
+        // no-op on non-SDPA entries)
+        Box::new(zeolite::vpux::passes::fuse_attention::FuseAttentionPass),
         Box::new(ConvertNceOpsTo4DPass),
         Box::new(ReshapeMatMulInputsPass {
             enable_grouped_matmul: false,
@@ -120,7 +123,7 @@ fn to_vpu_dialect(name: &str) -> Option<IrContext> {
         // chain — reference members 43/48 — before ShapeTo4D legalizes)
         if let Err(e) = s.run(&mut ctx, &pc) {
             assert!(
-                name == "zattn-gqa-rot" && e.message.contains("IE.SDPA"),
+                name == "zattn-gqa-rot" && e.message.contains("IE.Attention"),
                 "{name}: IE stage failed unexpectedly: {}",
                 e.message
             );
