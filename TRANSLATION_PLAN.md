@@ -2364,3 +2364,60 @@ regresses to form-modulo-the-named-residual until they land.
   count 47→49. Report: docs/vpux-dump-round4-report.md. 792 lib tests
   green, fmt, zeolite blob sha256 795525b2..c96 unchanged, goldens
   untouched.
+
+## Stage 25-r5 — the dump-derived round 5: the PQ elimination lands (PropagateMemPermuteBeforeOp), the MemPermuteProcessing passes translate 1:1, zdec2's ConvertIEToVPUNCE converts; the executor wiring blocked on the upstream order-annotation divergence (branch stage25-r5)
+
+- **THE INSTRUMENT UPGRADE**: a full per-pass BEFORE/AFTER IR file
+  tree of the real compiler over zdec2
+  (IE_NPU_IR_PRINT_TO_FILE_TREE + IE_NPU_PRINT_DEBUG_INFO — the recipe
+  in docs/data/zdec2-mem-permute-tail-firing-table.md) — every pass
+  from member 258 to ConvertIEToVPUNCE attributed byte-exactly, the
+  created ops' loc fingerprints (`in_reshape`, `memperm_NHCW`,
+  `to_maxpool`) pinning the firing rewriters inside the executor.
+- **PropagateMemPermuteBeforeOp 1:1 + WIRED** (member 265, the
+  rewriter file 1734 l → propagate_mem_permute_before_op.rs):
+  PropagatePermuteQuantize (the memPermute arm → replaceWithNewSubGraph
+  + calculateNewPermutation + areReshapedAxesPermutedIntegratedly) +
+  OptimizeMemPermute (the extension-map fallback) + the
+  Reshape/MemPermute canon patterns the pass registers. **THE
+  PQ-ELIMINATION ROUTE**: the 2 qk MP→AR→PQ chains become MP→AR→PC —
+  PQ 2→0 / PC 31→33, the reference's exact member-265 exit numbers
+  (live-pair-verified; the unit test pins every attr). The MoveThrough*
+  family is the recorded scoped gap (dump-proven unfired).
+- **MemPermuteProcessing translated 1:1, unit-gated, NOT yet wired**
+  (members 291-292 → mem_permute_processing.rs): the executor (ONE
+  applyPatternsGreedily over ALL registered families — "all" when
+  rewriterName is unset) with the corpus-fired FuseMemPermuteThroughViewOps
+  + MemPermuteRewriter (fuse-mem-permute.cpp — the MP←viewOps←1x1-conv
+  lift with the `in_reshape` H/W-rebalance ShapeCast, then the in-place
+  ODU fusion retyping the conv output order), the shared
+  VPU::isSupportedPermutation gate, and ConvertMemPermuteToOpPass with
+  ConvertMemPermuteWithPermuteCast + ConvertMemPermuteToMaxPool +
+  isLegalConvertToPool (the pv-filter-MP wrap + identity-pool route,
+  unit-gated op-by-op against the member-292 AFTER dump). The other
+  seven registered families are dump-proven no-ops (recorded gaps).
+- **THE GATE**: PQ 0 landed and dump-verified; **zdec2's
+  ConvertIEToVPUNCE CONVERTS** (15 VPU.NCEConvolution + 4
+  VPU.NCEEltwise, no STAGE-FAILED — the round-4
+  PermuteQuantizeToNCEPermute blocker dissolved). The MP 2 / PC 37 /
+  MaxPool 2 exit form is translated + unit-proven but NOT wired: our
+  pipeline carries NCHV orders on the pv convs where the reference
+  carries NHWC from member 258's own BEFORE (the round-1..4
+  reorder-elimination family's order retype — the ROUND-6 HEAD ITEM,
+  instrumented stage-wise); wiring on our form would over-fire CMTO
+  (MaxPool 4 vs 2) and regress mnist-12's ConvertLayers2VPU (the
+  IE.MaxPool rename, cross-tree).
+- Round-4 finding corrections: the MP 6→2 collapse is the three-step
+  executor (291, MP 6→4 — the fuse-mem-permute.cpp family, NOT the
+  MemPermute canonicalizer) → ConvertMemPermuteToOp (292, MP 4→2 + 2
+  MaxPool) → the 293 canon (PC 41→37); the 2 exit MaxPool are
+  ConvertMemPermuteToMaxPool's identity pools; the AR/Expand/Slice
+  exit deltas are owned by AdjustInputShape (279) + UniquifySimilarOps
+  (283) — both dump-proven firing; members 296-320 are ALL dump-proven
+  no-ops (the exit form is reached at 293's canon).
+- The oracle re-pinned with 23d5 (between the 263/266 canons, the
+  reference's pinned position); the round-6 queue: the
+  order-annotation divergence, AdjustInputShape, UniquifySimilarOps,
+  the +2 reorder delta, the OSE remainder + the cross-tree items.
+  Report: docs/vpux-dump-round5-report.md. 869 tests green (809 lib),
+  fmt, zeolite blob sha256 795525b2..c96 unchanged, goldens untouched.
