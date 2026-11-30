@@ -463,14 +463,12 @@ fn rope_and_gqa_rot_cross_the_tail() {
     // prefix now RUNS the translated ConvertOpToDMA member — the 2
     // Gathers become GatherDMA chains (the dump-derived firing form)
     // and the first loud member moves to VPU.TilingStrategyAssignment
-    // (joining rope/m4). The bufferization BLOCKS on VPU.Convert — the
-    // HONEST record: the pre-session pin (6 SW.Kernels / 30 tasks) was
-    // computed on the SKIP-PROXY IR (unconverted VPU.Gather ops the
-    // reference never carries at this position); the reference lowers
-    // GatherDMA via its own bufferize pattern + UnrollGatherDMA — the
-    // named next gaps for this entry's tail (the si32->i64 Converts now
-    // bufferize as SW.Kernel "convert" layers — the ConvertBufferizeModel
-    // session)
+    // (joining rope/m4). (RE-PINNED, the Convert/GatherDMA/MaxPool
+    // bufferize session): the Convert (SW "convert" kernels), GatherDMA
+    // (VPUIP.GatherDMA + the CMX indices copy + the DDR copy-back) and
+    // MaxPool ("max_pool" kernels) bufferize patterns LANDED — gqa-rot
+    // now CROSSES OneShotBufferize entirely (the oracle-pinned
+    // composition)
     let (mut ctx, stop, _skipped) = run_chain_prefix("zattn-gqa-rot");
     assert_eq!(stop, "VPU.WrapVerticalFusionRegion");
     let inv = inventory(&ctx);
@@ -478,14 +476,14 @@ fn rope_and_gqa_rot_cross_the_tail() {
     assert_eq!(inv.get("VPU.Convert"), Some(&2));
     assert_eq!(inv.get("VPU.Reshape"), Some(&4));
     assert_eq!(inv.get("VPU.Gather"), None);
-    let err = OneShotBufferizeVPU2VPUIPPass
+    OneShotBufferizeVPU2VPUIPPass
         .run(&mut ctx, &PassContext::default())
-        .expect_err("gqa-rot must BLOCK on the untranslated GatherDMA bufferize");
-    assert!(
-        err.message.contains("VPU.GatherDMA"),
-        "the BLOCKED line names the gap: {}",
-        err.message
-    );
+        .expect("gqa-rot crosses OneShotBufferize");
+    let inv = inventory(&ctx);
+    assert_eq!(inv.get("VPUIP.GatherDMA"), Some(&2));
+    assert_eq!(inv.get("VPUIP.SW.Kernel"), Some(&6));
+    assert_eq!(inv.get("VPU.GatherDMA"), None);
+    assert_eq!(inv.get("VPU.Convert"), None);
 }
 
 /// 4. THE UPDATED DIVERGENCE LEDGER — the tail's io-DMA stage moves to
