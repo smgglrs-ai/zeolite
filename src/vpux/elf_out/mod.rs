@@ -223,5 +223,6 @@ mod tests {
     }
 }
 
+pub mod content_sections;
 pub mod task_sections;
 pub mod wlm_sections;

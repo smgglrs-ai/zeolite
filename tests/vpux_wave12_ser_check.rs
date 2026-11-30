@@ -542,3 +542,81 @@ fn our_sections_round_trip_through_the_writer_and_reader() {
         let _ = split(d);
     }
 }
+
+/// THE FIXED-CONTENT GATE: the six ELF-lowering content members are
+/// BYTE-IDENTICAL to BOTH goldens (m4 and rope carry the same bytes
+/// for all six except the perf tick table — the per-blob residual).
+#[test]
+fn the_fixed_content_sections_are_byte_identical_to_the_goldens() {
+    use zeolite::vpux::elf_out::content_sections as cs;
+    for entry in ["zattn-m4", "zattn-rope"] {
+        let blob = std::fs::read(corpus_dir().join(format!("{entry}.blob"))).expect("golden");
+        let elf = zeolite::elf::ElfFile::parse(&blob).expect("reader");
+        assert_eq!(
+            cs::emit_note_mi_version(),
+            elf.find("note.MappedInferenceVersion").unwrap().data,
+            "{entry}: note.MappedInferenceVersion"
+        );
+        assert_eq!(
+            cs::emit_note_abi_version(),
+            elf.find("note.LoaderABIVersion").unwrap().data,
+            "{entry}: note.LoaderABIVersion"
+        );
+        assert_eq!(
+            cs::emit_platform_info(),
+            elf.find("meta.PlatformInfo").unwrap().data,
+            "{entry}: meta.PlatformInfo"
+        );
+        assert_eq!(
+            cs::emit_compatibility_string(),
+            elf.find("compatibility_string").unwrap().data,
+            "{entry}: compatibility_string"
+        );
+        assert_eq!(
+            cs::emit_compiler_hash(),
+            elf.find("info.compiler.hash").unwrap().data,
+            "{entry}: info.compiler.hash"
+        );
+        // perf.metrics: the fixed table is byte-identical; the 25-u64
+        // tick table is PER-BLOB (rope 175, m4 148) — the named
+        // residual (AddPerformanceMetricsSection's tick derivation)
+        let golden = &elf.find("perf.metrics").unwrap().data;
+        let ours = cs::emit_performance_metrics(&[[0; 5]; 5], 0.0);
+        assert_eq!(ours.len(), golden.len());
+        assert_eq!(&ours[0..16], &golden[0..16], "{entry}: freq/bw words");
+        assert_eq!(&ours[216..316], &golden[216..316], "{entry}: the scal LUT");
+        let ticks = u64::from_le_bytes(golden[16..24].try_into().unwrap());
+        // the per-network tick ROWS (uniform across the BW axis on the
+        // corpus: rope [175,143,121,105,92], m4 [148,121,102,89,78]) and
+        // the activity factor are the cost-model residuals
+        let mut rows = [[0u64; 5]; 5];
+        for (r, row) in rows.iter_mut().enumerate() {
+            row.clone_from(&{
+                let mut w = [0u64; 5];
+                for (j, v) in w.iter_mut().enumerate() {
+                    *v = u64::from_le_bytes(
+                        golden[16 + (r * 5 + j) * 8..16 + (r * 5 + j) * 8 + 8]
+                            .try_into()
+                            .unwrap(),
+                    );
+                }
+                w
+            });
+        }
+        let activity = f32::from_le_bytes(golden[316..320].try_into().unwrap());
+        assert!(
+            ticks == 175 || ticks == 148,
+            "{entry}: the per-blob tick value ({ticks})"
+        );
+        assert_eq!(
+            &cs::emit_performance_metrics(&rows, activity)[16..216],
+            &golden[16..216],
+            "{entry}: the uniform tick table"
+        );
+        assert_eq!(
+            &cs::emit_performance_metrics(&rows, activity)[316..320],
+            &golden[316..320],
+            "{entry}: the activity factor round-trips"
+        );
+    }
+}
