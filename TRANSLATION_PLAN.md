@@ -2782,3 +2782,61 @@ Report: docs/vpux-sparsifyweights-report.md.
   FlattenSparseWeightsTypes, zdec2's DetectInPlaceEltwise, and owner B
   (FuseLastCopy's NCE-rooted alias arm) untouched. 904 test lines
   green, fmt clean.
+
+## Stage 27-m4fin (2026-11-30, branch stage27-m4fin) — THE M4 BYTE GATE CLOSED: zattn-m4 IDENTICAL (32528 B, all sections); rope unchanged; both final owners landed
+
+Report: docs/vpux-m4fin-report.md. The mission's two owners:
+
+- **OWNER A (the sparsify-weights emitter side) CLOSED**: the ungroup
+  family (the substrate's VPUIP.UngroupSparseBuffer op at task
+  creation — getIndividualBuffers :245-256 — + the
+  UngroupSparseBuffers pass, RemoveGroupUngroupRewriter 1:1: the
+  grouped Copy decomposes into the per-component Copies, the task's
+  weights/weights_sparsity_map operands resolve to them, the
+  reference's exact 5-operand frame) + PropagateSparsityCompression
+  (the scheme on the sparsified DATA const only — the
+  hasSparsifyTransformation gate) + FlattenSparseWeightsTypes (the
+  three arms, the substrate judgments recorded) + FuseConstants (the
+  fused f16[1,1,1,1240] const + ONE CMX alloc + ONE Copy + the
+  SubView/View chains at 0/128/1112, created at the task position —
+  the exec-wrap order) + PatchWeightsTable (the async-aware
+  getConstAndDma chain + getRootBufferPointer + the relocate
+  compression arm: word0 = 0x18100 + align16(numElems·2) steps with
+  the zero-point bits preserved, word1 = 0x188b0 + 16·oc) + the
+  register deltas (wt_dense cleared via the plan's wt_sparse,
+  wt_offset = 0 static, weight_start = 0x18000, act 0x189C0 / odu
+  0x18DC0 — the allocation moved by the fused 2480-B buffer alone).
+  buffer.Constant.0.constant is byte-exact.
+- **OWNER B (the result-chain fusion) CLOSED, WITH THE ATTRIBUTION
+  CORRECTED**: the reference's FuseLastCopy NO-OPS on m4 (the
+  same-memory-space gate bails on the CMX→DDR result copy — the live
+  trace proves it); the real owners were MovePureViewOpBeforeCopy
+  (both patterns, the greedy fixpoint, the mem-permuted stride
+  recomputation — the cast chain walks onto the CMX SubView) +
+  OptimizeCopies (CopyOpSequence's non-distributed reduce +
+  RemoveUnusedCopyOp — the scratch ladder folds to the golden's
+  single result DMA, the barrier table back at 4 entries) + the
+  emitter's 2-D DMA transaction (reduceDimsForDma over the mem
+  strides: the golden's 0xbffff001 cfg, 16-B rows × 4 at stride 32,
+  the src resolved through the view/NCE-task chains; the SubViews
+  carry the source's strides — a window does not re-densify). The
+  FuseLastCopy NCE-alias arm stays an untranslated gap (no corpus
+  carrier).
+- **Substrate fixes found by the work**: IrContext::set_operand (the
+  direct operands[i] write bypassed the use lists — corrupted RAUWs);
+  the MoveViewOpsIntoAsyncRegions chain fixpoint (view CHAINS now
+  migrate fully); the SE/act-sparsity option resolutions corrected
+  with citations (enableSEPtrsOperations = true for NPU40XX,
+  activation sparsity "auto" = enabled — the SE members added as
+  classified corpus no-ops; Swizzling runs but is a corpus no-op).
+- **THE GATE**: `the_m4_full_blob_diff` now ASSERTS identity —
+  IDENTICAL (32528 bytes), every section; rope IDENTICAL (66224 B)
+  through all three commits. The m4 compile perf: median 1.1 ms vs
+  the C++ baseline 65 ms (ratio 0.017, 59× faster; rope 0.7 ms vs
+  49 ms). All 19 suites green (the wave-6 oracle + the wave-9 SW-form
+  fixture re-pinned with derivations), fmt clean, `zeolite blob`
+  sha256 795525b2..c96 unchanged, goldens untouched.
+- **THE BOARD**: rope + m4 IDENTICAL; mnist-12's next owner
+  VPU.TilingStrategyAssignment (the cost-model class); zdec2's
+  VPU.DetectInPlaceEltwise; gqa-rot's the bufferization members
+  (ConvertOpBufferizeModel + the GatherDMA bufferize).
