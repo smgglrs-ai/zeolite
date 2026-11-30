@@ -2840,3 +2840,71 @@ Report: docs/vpux-m4fin-report.md. The mission's two owners:
   VPU.TilingStrategyAssignment (the cost-model class); zdec2's
   VPU.DetectInPlaceEltwise; gqa-rot's the bufferization members
   (ConvertOpBufferizeModel + the GatherDMA bufferize).
+
+## Stage 28-mnist — THE TILING FAMILY + EFFICIENTIRORDER + THE WORKLOADS FAMILY (mnist-12 crosses the whole VPU DefaultHW stage; the byte-gate owners named from the decoded golden task graph)
+
+**LANDED (2026-11-30/12-01, worktree stage28-mnist — report:
+docs/vpux-mnist-report.md; three signed increments).** The mnist-12
+closing session:
+
+- **VPU.TilingStrategyAssignment + VPU.OutputPipelineTiling +
+  VPU.ApplyTiling TRANSLATED** as dump-proven corpus no-ops with the
+  derivational decline: the refdump at filter "tiling" (all five
+  entries, BEFORE/AFTER) shows the IR byte-identical across the whole
+  family; the decline chain — the builtin strategy table is EMPTY on
+  NPU40XX (50XX/60XX-only registration), full-search/dynamic-align
+  cl::init(false), minNumTiles all-1s, the CMX fit check translated
+  (over-budget → the LOUD VPUNN-strategy-search residual), and every
+  prefetch/pipelining candidate declines at the DEFAULT-FALSE
+  isPrefetchingTilingSupported/isPipeliningTilingSupported interface
+  methods (zero VPU-dialect overrides — the VPUNN query is
+  UNREACHABLE at this stage).
+- **VPU.EfficientIROrder TRANSLATED** (the positional-effect check:
+  every arm declines or moves nothing; a would-move op errors loudly
+  — the emission order IS the blob's task order) +
+  ConvolutionSplitOverInputChannel's no-op condition CORRECTED (the
+  pattern roots on NCE.Convolution and skips tilingStrategy-less /
+  sparsified ops — both declines hold) + WrapVerticalFusionRegion's
+  predicate refined to the wrap+merge+unroll NET-identity derivation
+  (no VFPatternMatcher root: Dequantize/SoftMax/SDPA).
+- **THE WORKLOADS FAMILY**: SplitNCEOpsOntoWorkloads +
+  ComputeNCEInputWorkloads TRANSLATED (numDPU=1/numClusters=1 → the
+  single full-extent workload; the input windows via inputForOutputDim
+  1:1 + the channel rules; the golden's exact DPUTask extents pinned
+  by lib test — conv1 [27,27,15], pool2 [11,11,15]→[3,3,15], the FC
+  conv [0,0,255]→[0,0,15]) + CorrectNCEWorkloads/
+  ShiftOutputWorkloadsForHalo no-op derivations + addDPUTasks (the
+  task's variants region carries the DPUTask entry).
+- **The tail-prefix fixes**: MoveViewOpToTheFrontOfCopy's
+  GenericReshape strides GENERALIZED to the 1:1
+  inferReshapeOutputStrides (m4's form subsumed — its byte gate
+  re-verified IDENTICAL); FuseConstants' no-weight-table arm
+  CORRECTED to the reference's own decline (the MaxPool form).
+- **THE MNIST STATE**: the full chain crosses DefaultHW +
+  bufferization into the 5-NCEClusterTask (3 CONV + 2 MAXPOOL = the
+  golden's count) / 3-fused-constant form and stops at
+  VPUIP.StaticAllocationDDR on the INPUT-CHAIN divergence — the
+  reference (docs/data/mnist-12-convert-async-ops-to-tasks-before.ir,
+  THE DECODED GOLDEN TASK GRAPH) writes the f32->f16 ConvertDMA
+  directly into a strided SubView of the conv's CMX input buffer +
+  a zero-const NNDMA for the C-pad tail; ours stages the expanded
+  activation in DDR. THE NAMED BYTE-GATE OWNERS: (1) the input chain
+  (ConvertOpBufferizeModel, bufferize_sw_ops_interface.cpp:317-333 —
+  the SAME owner gqa-rot blocks on, ZDEC2/GQA RECONCILE) + the EAC
+  zero-pad const DMA; (2) the f16->f32 sink Convert as a SHAVE
+  builtin_Convert exec; (3) the parent_input/parent_output task
+  operands; (4) the SwizzlingSchemeAttr key=5 on the DPU output
+  buffers (a config correction — some swizzling IS on in the golden
+  compile); (5) is_superdense on the 3x3 MaxPool; (6) the emitter's
+  mnist DPU-task derivation (kernel_padding pads — currently
+  hardcoded 0 — and the MAXPOOL task type).
+- **THE BOARD**: rope + m4 IDENTICAL (blobs unchanged, gates green);
+  mnist-12 → the StaticAllocationDDR input-chain boundary; gqa-rot →
+  VPU.AdjustMemorySpaceForSHVOps (the Convert-on-DMA arm); zdec2 →
+  unchanged (DetectInPlaceEltwise, the parallel agent).
+- Gates: m4 + rope byte gates IDENTICAL after every increment; the
+  new mnist boundary gate; 10 new lib tests (the tiling decline, the
+  EfficientIROrder positional check, the workloads extents); all 19
+  suites green (the wave-6 oracle re-pinned for the DPUTask entries),
+  fmt clean, `zeolite blob` sha256 795525b2..c96 unchanged, goldens
+  untouched.
