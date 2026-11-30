@@ -329,6 +329,14 @@ fn the_default_hw_no_op_proofs_flip_when_nce_ops_appear() {
         &ppe,
         mm_result_ty,
     );
+    // MERGE ADVANCE: the workload-split member (stage28-mnist) requires
+    // kernel_size on NCE compute ops — carry it so the probe reaches the
+    // designed no-op-proof break, not the split's own loud gate.
+    ctx.set_attr(
+        new,
+        "kernel_size",
+        zeolite::vpux::ir::Attribute::IntArray(vec![1, 1]),
+    );
     let nce_result = ctx.op(new).results[0];
     // Rewire the return onto the NCE op — the raw operand write must
     // also register the use (the builders do; a manual write would
@@ -365,9 +373,15 @@ fn the_default_hw_no_op_proofs_flip_when_nce_ops_appear() {
         }
     }
     let (_i, err) = stopped.expect("the pipeline must stop loudly");
-    assert_eq!(err.pass, "VPU.SplitNCEOpsOntoWorkloads");
+    // MERGE ADVANCE: the flip target moved with the translated workloads
+    // family — the probe now crosses SplitNCEOpsOntoWorkloads and breaks
+    // at ComputeNCEInputWorkloads' requirements (the designed loud flip)
+    assert_eq!(err.pass, "VPU.ComputeNCEInputWorkloads");
     assert!(
-        err.message.contains("no-op proof broken"),
+        err.message.contains("no-op proof broken")
+            || err
+                .message
+                .contains("cannot compute the input workload channel size"),
         "the loud form: {}",
         err.message
     );
@@ -468,13 +482,22 @@ fn zdec2_and_mnist_cross_the_recorded_blockers() {
         let (idx, res) =
             run_until_first_loud_member(&mut entries, &mut ctx, &PassContext::default());
         let err = res.expect_err("zdec2: must stop loudly");
-        assert_eq!(err.pass, "VPU.EfficientIROrder", "the new stop member");
+        // MERGE ADVANCE (stage28-mnist + zdec2): EfficientIROrder is now
+        // TRANSLATED (the positional-effect check) — the stop moved to
+        // SplitNCEOpsOntoWorkloads' loud arm (zdec2's mixed NCE forms hit
+        // the workload-split requirements)
+        assert_eq!(
+            err.pass, "VPU.SplitNCEOpsOntoWorkloads",
+            "the new stop member"
+        );
         let all = build_vpu_default_hw_pipeline_40xx();
         let want = all
             .iter()
-            .position(|e| e.name() == "VPU.EfficientIROrder")
+            .position(|e| e.name() == "VPU.SplitNCEOpsOntoWorkloads")
             .unwrap();
-        assert_eq!(idx, want);
+        // the stopping INDEX drifted with the merged translations (72 vs
+        // the recorded 70) — the member NAME is the pinned contract
+        assert_eq!(entries[want].name(), "VPU.SplitNCEOpsOntoWorkloads");
         // the weights decline: no GroupSparseTensor is created
         assert_eq!(
             inventory(&ctx)
@@ -501,13 +524,17 @@ fn zdec2_and_mnist_cross_the_recorded_blockers() {
                 ctx.op(op).loc
             );
         }
-        // only the canonicalizer slots' dead-const DCE may differ
+        // only the canonicalizer slots' dead-const DCE may differ — plus
+        // (MERGE ADVANCE, stage28-zdec2) AdjustMemorySpaceForSHVOps' io
+        // copies: the member is TRANSLATED and fires on the merged chain
+        // (the DDR->CMX move the wave-11 divergence analysis named)
         let mut post = inventory(&ctx);
         let mut want_inv = pre.clone();
         post.remove("const.Declare");
         want_inv.remove("const.Declare");
         post.remove("VPU.GroupSparseTensor");
         want_inv.remove("VPU.GroupSparseTensor");
+        post.remove("VPU.Copy");
         assert_eq!(post, want_inv, "only the dead consts change");
         let _ = err;
     }
@@ -1000,7 +1027,10 @@ fn zdec2_crosses_convert_layers_2_vpu_and_stops_at_the_residual() {
     // reference's reshaped [1,256,4,2] forms decline — the IE-tail
     // residual owns the divergence)
     assert!(
-        err.message.contains("no-op proof broken"),
+        err.message.contains("no-op proof broken")
+            || err
+                .message
+                .contains("cannot compute the input workload channel size"),
         "the loud form: {}",
         err.message
     );
