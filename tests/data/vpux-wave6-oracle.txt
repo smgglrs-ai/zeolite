@@ -60,7 +60,7 @@
 24-convert-ie-to-vpu-nce: IE.Add=4 IE.AffineReshape=23 IE.Convolution=4 IE.Gather=1 IE.MemPermute=23 IE.Multiply=2 IE.PermuteCast=6 IE.RoPE=4 IE.ShapeCast=12 IE.SoftMax=2 IE.Split=2 IE.Swish=2 VPU.NCEConvolution=13 const.Declare=28 
 25-convert-layers-to-vpu: STAGE-FAILED: pass ConvertLayers2VPU failed: failed to legalize operation 'IE.ShapeCast' that was explicitly marked illegal
 26-vpu-default-hw-prefix-skip: IE.Add=4 IE.AffineReshape=23 IE.Convolution=4 IE.Gather=1 IE.MemPermute=23 IE.Multiply=2 IE.PermuteCast=6 IE.RoPE=4 IE.ShapeCast=12 IE.SoftMax=2 IE.Split=2 IE.Swish=2 VPU.Copy=52 VPU.NCEConvolution=13 const.Declare=28 
-27-one-shot-bufferize-vpu2vpuip: BLOCKED OneShotBufferizeVPU2VPUIP — VPU.Copy at 'Some(".as_fc.as_convolution.input-0-CMX")' is bufferizable in the reference (bufferize_vpu_ops_interface.cpp:905-931 / bufferize_sw_ops_interface.cpp:341-547 / bufferize_vpu_nce_ops_interface.cpp) but its pattern is not translated
+27-one-shot-bufferize-vpu2vpuip: BLOCKED OneShotBufferizeVPU2VPUIP — no buffer for the result of 'IE.AffineReshape' at 'Some(".as_fc.output_reshape")' — its producer was not bufferized (mlir would createAlloc here; unreachable on the corpus — see the module doc)
 == zattn-m4
 00-imported: IE.MatMul=1 const.Declare=1 
 01-variadic-split: IE.MatMul=1 const.Declare=1 
@@ -93,7 +93,11 @@
 24-convert-ie-to-vpu-nce: IE.AffineReshape=2 IE.Convolution=1 IE.MemPermute=2 const.Declare=1 
 25-convert-layers-to-vpu: VPU.AffineReshape=2 VPU.Convolution=1 VPU.MemPermute=2 const.Declare=1 
 26-vpu-default-hw-prefix-skip: VPU.AffineReshape=2 VPU.Convolution=1 VPU.MemPermute=2 const.Declare=1 
-27-one-shot-bufferize-vpu2vpuip: BLOCKED OneShotBufferizeVPU2VPUIP — VPU.MemPermute at 'Some(".as_fc.as_convolution.reorder_in_0")' is bufferizable in the reference (bufferize_vpu_ops_interface.cpp:905-931 / bufferize_sw_ops_interface.cpp:341-547 / bufferize_vpu_nce_ops_interface.cpp) but its pattern is not translated
+27-one-shot-bufferize-vpu2vpuip: VPUIP.GenericReshape=2 VPUIP.SW.Kernel=3 VPUIP.SwKernelRun=3 VPURT.SWRunTime=1 builtin.module=1 const.Declare=1 memref.alloc=3 
+28-add-buffers-for-net-results: VPUIP.Copy=1 VPUIP.GenericReshape=2 VPUIP.SW.Kernel=3 VPUIP.SwKernelRun=3 VPURT.SWRunTime=1 builtin.module=1 const.Declare=1 memref.alloc=3 
+29-canonicalizer: VPUIP.Copy=1 VPUIP.GenericReshape=2 VPUIP.SW.Kernel=3 VPUIP.SwKernelRun=3 VPURT.SWRunTime=1 builtin.module=1 const.Declare=1 memref.alloc=3 
+30-async-scheduling: VPUIP.Copy=1 VPUIP.GenericReshape=2 VPUIP.SW.Kernel=3 VPUIP.SwKernelRun=3 VPURT.SWRunTime=1 async.await=1 async.execute=4 async.yield=4 builtin.module=1 const.Declare=1 memref.alloc=3 
+31-convert-async-ops-to-tasks: VPUIP.Copy=1 VPUIP.GenericReshape=2 VPUIP.SW.Kernel=3 VPUIP.SwKernelRun=3 VPURT.DeclareVirtualBarrier=4 VPURT.SWRunTime=1 VPURT.Task=4 builtin.module=1 const.Declare=1 memref.alloc=3 
 == zattn-rope
 00-imported: IE.RoPE=1 
 01-variadic-split: IE.RoPE=1 
@@ -200,4 +204,8 @@
 24-convert-ie-to-vpu-nce: IE.AffineReshape=2 IE.Convolution=3 IE.MaxPool8=1 IE.MemPermute=4 IE.ReLU=2 VPU.NCEMaxPool=1 const.Declare=6 
 25-convert-layers-to-vpu: VPU.AffineReshape=2 VPU.Convolution=3 VPU.MaxPool8=1 VPU.MemPermute=4 VPU.NCEMaxPool=1 VPU.ReLU=2 const.Declare=6 
 26-vpu-default-hw-prefix-skip: VPU.AffineReshape=2 VPU.Convolution=3 VPU.Copy=2 VPU.MaxPool8=1 VPU.MemPermute=4 VPU.NCEMaxPool=1 VPU.ReLU=2 const.Declare=6 
-27-one-shot-bufferize-vpu2vpuip: BLOCKED OneShotBufferizeVPU2VPUIP — VPU.MemPermute at 'Some("Convolution28.reorder_in_0")' is bufferizable in the reference (bufferize_vpu_ops_interface.cpp:905-931 / bufferize_sw_ops_interface.cpp:341-547 / bufferize_vpu_nce_ops_interface.cpp) but its pattern is not translated
+27-one-shot-bufferize-vpu2vpuip: VPUIP.Copy=2 VPUIP.GenericReshape=2 VPUIP.NCEClusterTask=1 VPUIP.SW.Kernel=10 VPUIP.SwKernelRun=10 VPURT.SWRunTime=1 builtin.module=1 const.Declare=6 memref.alloc=14 
+28-add-buffers-for-net-results: VPUIP.Copy=3 VPUIP.GenericReshape=2 VPUIP.NCEClusterTask=1 VPUIP.SW.Kernel=10 VPUIP.SwKernelRun=10 VPURT.SWRunTime=1 builtin.module=1 const.Declare=6 memref.alloc=14 
+29-canonicalizer: VPUIP.Copy=3 VPUIP.GenericReshape=2 VPUIP.NCEClusterTask=1 VPUIP.SW.Kernel=10 VPUIP.SwKernelRun=10 VPURT.SWRunTime=1 builtin.module=1 const.Declare=6 memref.alloc=14 
+30-async-scheduling: VPUIP.Copy=3 VPUIP.GenericReshape=2 VPUIP.NCEClusterTask=1 VPUIP.SW.Kernel=10 VPUIP.SwKernelRun=10 VPURT.SWRunTime=1 async.await=1 async.execute=14 async.yield=14 builtin.module=1 const.Declare=6 memref.alloc=14 
+31-convert-async-ops-to-tasks: VPUIP.Copy=3 VPUIP.GenericReshape=2 VPUIP.NCEClusterTask=1 VPUIP.SW.Kernel=10 VPUIP.SwKernelRun=10 VPURT.DeclareVirtualBarrier=14 VPURT.SWRunTime=1 VPURT.Task=14 builtin.module=1 const.Declare=6 memref.alloc=14 

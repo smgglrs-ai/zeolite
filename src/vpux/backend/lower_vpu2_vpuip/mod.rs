@@ -34,6 +34,7 @@
 //! honest.
 
 pub mod add_buffers_for_net_results;
+pub mod nce_cluster_task;
 pub mod one_shot_bufferize;
 pub mod sw_kernel;
 

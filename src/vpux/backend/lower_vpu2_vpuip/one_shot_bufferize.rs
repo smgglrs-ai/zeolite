@@ -63,12 +63,19 @@
 //! |---|---|---|
 //! | const.Declare | const.Declare (buffer type) | bufferize_vpu_ops_interface.cpp:884-893 |
 //! | VPU.AffineReshape / Reshape / Squeeze / Unsqueeze | VPUIP.GenericReshape | :215-224 (the template) |
-//! | VPU.MatMul / RoPE / Add / Gather / AttentionDMA | VPUIP.SW.Kernel (+ VPU.SW module + SwKernelRun) | bufferize_sw_ops_interface.cpp:109-224 |
+//! | VPU.MatMul / RoPE / Add / Gather / AttentionDMA / Convolution / MemPermute / SoftMax / Swish / Multiply | VPUIP.SW.Kernel (+ VPU.SW module + SwKernelRun) | bufferize_sw_ops_interface.cpp:109-224 + the :341-547 attach list |
+//! | VPU.Copy | VPUIP.Copy (+ output buffer) | bufferize_vpu_ops_interface.cpp:137-147 |
+//! | VPU.PermuteCast | VPUIP.PermuteCast (the view form) | :415-429 |
+//! | VPU.Split | VPUIP.SubView + VPUIP.Copy per result | :249-290 |
 //!
 //! Every other bufferizable VPU op (the :905-931 attach list + the SW
-//! attach list :341-547 + the NCE set) fails LOUDLY by name with its
-//! pattern file — no stand-ins.
+//! attach list :341-547 + the NCE set in
+//! bufferize_vpu_nce_ops_interface.cpp) fails LOUDLY by name with its
+//! pattern file — no stand-ins. The NCE set (VPU.NCEConvolution /
+//! NCEMaxPool / NCEEltwise → VPUIP.NCEClusterTask) is translated in
+//! `nce_cluster_task.rs`.
 
+use crate::vpux::backend::lower_vpu2_vpuip::nce_cluster_task;
 use crate::vpux::backend::lower_vpu2_vpuip::sw_kernel::bufferize_sw_layer_op;
 use crate::vpux::ir::{IrContext, OpId, OpName, ValueId};
 use crate::vpux::passes::{Pass, PassContext, PassError};
@@ -243,6 +250,97 @@ fn bufferize_one(ctx: &mut IrContext, op: OpId) -> Result<(), PassError> {
         ("VPU", "MatMul" | "RoPE" | "Add" | "Gather" | "AttentionDMA") => {
             bufferize_sw_layer_op(ctx, op, &PassContext::default())
         }
+        // the SoftwareLayerOpBufferizeModel members the corpus carries
+        // (bufferize_sw_ops_interface.cpp:415 MemPermute / :518
+        // Convolution / SoftMax :352 / Swish :413 / Multiply :373 — the
+        // attach list); their SwKernelOp::getKernelInfo cases live in
+        // sw_kernel.rs
+        (
+            "VPU",
+            "Convolution" | "MemPermute" | "SoftMax" | "Swish" | "Multiply" | "ReLU" | "MaxPool8",
+        ) => bufferize_sw_layer_op(ctx, op, &PassContext::default()),
+        // bufferize_vpu_ops_interface.cpp:137-147 — VPU.CopyOp: one
+        // output buffer, VPUIP.Copy over the bufferized input
+        ("VPU", "Copy") => {
+            let result_tys: Vec<_> = ctx
+                .op(op)
+                .results
+                .iter()
+                .map(|&r| ctx.value(r).ty.clone())
+                .collect();
+            let input = ctx.op(op).operands[0];
+            let alloc = crate::vpux::ir::create_op_at(
+                ctx,
+                OpName::new("memref", "alloc"),
+                vec![],
+                result_tys.clone(),
+                ctx.op(op).loc.clone(),
+                crate::vpux::ir::InsertPos::Before(op),
+            );
+            let buffer = ctx.op(alloc).results[0];
+            let new_op = crate::vpux::ir::create_op_at(
+                ctx,
+                OpName::new("VPUIP", "Copy"),
+                vec![input, buffer],
+                result_tys,
+                ctx.op(op).loc.clone(),
+                crate::vpux::ir::InsertPos::Before(op),
+            );
+            let old_results = ctx.op(op).results.clone();
+            let new_results = ctx.op(new_op).results.clone();
+            for (i, &old) in old_results.iter().enumerate() {
+                ctx.replace_all_uses_with(old, new_results[i]);
+            }
+            ctx.erase_op(op);
+            Ok(())
+        }
+        // bufferize_vpu_ops_interface.cpp:415-429 — VPU.PermuteCastOp: a
+        // VPUIP.PermuteCast over the bufferized input carrying the
+        // dst_order + mem_perm attrs (no allocation — the view form)
+        ("VPU", "PermuteCast") => {
+            let result_tys: Vec<_> = ctx
+                .op(op)
+                .results
+                .iter()
+                .map(|&r| ctx.value(r).ty.clone())
+                .collect();
+            let input = ctx.op(op).operands[0];
+            let new_op = crate::vpux::ir::create_op_at(
+                ctx,
+                OpName::new("VPUIP", "PermuteCast"),
+                vec![input],
+                result_tys,
+                ctx.op(op).loc.clone(),
+                crate::vpux::ir::InsertPos::Before(op),
+            );
+            for key in ["dst_order", "mem_perm"] {
+                if let Some(a) = ctx.get_attr(op, key) {
+                    ctx.set_attr(new_op, key, a.clone());
+                }
+            }
+            let old_results = ctx.op(op).results.clone();
+            let new_results = ctx.op(new_op).results.clone();
+            for (i, &old) in old_results.iter().enumerate() {
+                ctx.replace_all_uses_with(old, new_results[i]);
+            }
+            ctx.erase_op(op);
+            Ok(())
+        }
+        // bufferize_vpu_ops_interface.cpp:249-290 — VPU.SplitOp: per
+        // result a SubView of the bufferized input at the walking axis
+        // offset + a Copy into the result's output buffer
+        ("VPU", "Split") => bufferize_split(ctx, op),
+        // bufferize_vpu_nce_ops_interface.cpp — the NCE members the
+        // corpus reaches (translated in nce_cluster_task.rs)
+        ("VPU", "NCEConvolution") => {
+            nce_cluster_task::bufferize_nce_convolution(ctx, op, &PassContext::default())
+        }
+        ("VPU", "NCEMaxPool") => {
+            nce_cluster_task::bufferize_nce_max_pool(ctx, op, &PassContext::default())
+        }
+        ("VPU", "NCEEltwise") => {
+            nce_cluster_task::bufferize_nce_eltwise(ctx, op, &PassContext::default())
+        }
         // every other bufferizable VPU op: loud, by name, with its
         // pattern file (no stand-ins)
         ("VPU", other) => Err(PassError {
@@ -259,5 +357,460 @@ fn bufferize_one(ctx: &mut IrContext, op: OpId) -> Result<(), PassError> {
         // allowUnknownOps + the opFilter: anything outside the
         // bufferizable surface is left as-is
         _ => Ok(()),
+    }
+}
+
+/// bufferize_vpu_ops_interface.cpp:249-290 — the VPU.SplitOp pattern:
+/// `matchFailed` on a non-constant axis (:254-256); per result i a
+/// `createSubviewOp(newOutputType, input, svOffsets, svSizes)`
+/// (:276-280, dense strides — the nullptr arm) + a `VPUIP.Copy` into
+/// the result's buffer (:282), the offsets walking the split axis by
+/// inputShape[axis] / numSplits (:270, :285).
+///
+/// Substrate judgment: the axis rides as the `axis_value` attr when the
+/// importer folded it (the optimize_reorders convention); the
+/// operand-form axis (a scalar const) resolves through its defining
+/// const.Declare content — the two spellings of getAxisValue().
+fn bufferize_split(ctx: &mut IrContext, op: OpId) -> Result<(), PassError> {
+    let axis = match ctx.get_attr(op, "axis_value").and_then(|a| a.as_int()) {
+        Some(a) => a,
+        None => {
+            // the operand form: operands = [input, axis const]
+            let axis_val = *ctx.op(op).operands.get(1).ok_or_else(|| PassError {
+                pass: PASS,
+                message: format!(
+                    "VPU.Split at '{:?}' has no axis operand and no axis_value attr \
+                     (bufferize_vpu_ops_interface.cpp:254-256)",
+                    ctx.op(op).loc
+                ),
+            })?;
+            let def = ctx.defining_op(axis_val).ok_or_else(|| PassError {
+                pass: PASS,
+                message: format!(
+                    "VPU.Split at '{:?}: the axis operand is not const — matchFailed \
+                     (bufferize_vpu_ops_interface.cpp:254-256)",
+                    ctx.op(op).loc
+                ),
+            })?;
+            let content: Option<Vec<u8>> = match ctx.get_attr(def, "content_bytes") {
+                Some(crate::vpux::ir::Attribute::Bytes(b)) => Some(b.clone()),
+                _ => None,
+            };
+            match content.as_deref() {
+                Some([b0, b1, b2, b3, ..]) => i32::from_le_bytes([*b0, *b1, *b2, *b3]) as i64,
+                _ => {
+                    return Err(PassError {
+                        pass: PASS,
+                        message: format!(
+                            "VPU.Split at '{:?}': the axis const content does not read \
+                             (bufferize_vpu_ops_interface.cpp:254-256)",
+                            ctx.op(op).loc
+                        ),
+                    })
+                }
+            }
+        }
+    };
+    let num_splits = ctx
+        .get_attr(op, "num_splits")
+        .and_then(|a| a.as_int_array())
+        .map(|v| v[0])
+        .or_else(|| ctx.get_attr(op, "num_splits").and_then(|a| a.as_int()))
+        .unwrap_or(ctx.op(op).results.len() as i64);
+    if num_splits <= 0 {
+        return Err(PassError {
+            pass: PASS,
+            message: format!(
+                "Invalid number of splits: {num_splits} (bufferize_vpu_ops_interface.cpp:268)"
+            ),
+        });
+    }
+    let input = ctx.op(op).operands[0];
+    let input_shape = ctx.value(input).ty.shape.raw().to_vec();
+    if axis < 0 || axis as usize >= input_shape.len() {
+        return Err(PassError {
+            pass: PASS,
+            message: format!(
+                "VPU.Split at '{:?}': axis {axis} out of rank {} \
+                 (bufferize_vpu_ops_interface.cpp:260)",
+                ctx.op(op).loc,
+                input_shape.len()
+            ),
+        });
+    }
+    let offset_step = input_shape[axis as usize] / num_splits;
+
+    let result_tys: Vec<_> = ctx
+        .op(op)
+        .results
+        .iter()
+        .map(|&r| ctx.value(r).ty.clone())
+        .collect();
+    let old_results = ctx.op(op).results.clone();
+    let mut new_results: Vec<ValueId> = Vec::with_capacity(result_tys.len());
+    let mut sv_offsets = vec![0i64; input_shape.len()];
+    for (i, ty) in result_tys.iter().enumerate() {
+        let sv_sizes = ty.shape.raw().to_vec();
+        // createSubviewOp(newOutputType, input, svOffsets, svSizes) — the
+        // dense-strides (nullptr) form
+        let sub_view = crate::vpux::ir::create_op_at(
+            ctx,
+            OpName::new("VPUIP", "SubView"),
+            vec![input],
+            vec![ty.clone()],
+            ctx.op(op).loc.clone(),
+            crate::vpux::ir::InsertPos::Before(op),
+        );
+        ctx.set_attr(
+            sub_view,
+            "static_offsets",
+            crate::vpux::ir::Attribute::IntArray(sv_offsets.clone()),
+        );
+        ctx.set_attr(
+            sub_view,
+            "static_sizes",
+            crate::vpux::ir::Attribute::IntArray(sv_sizes.clone()),
+        );
+        let sv_val = ctx.op(sub_view).results[0];
+        // one output buffer per result + Copy(subView, buffer)
+        let alloc = crate::vpux::ir::create_op_at(
+            ctx,
+            OpName::new("memref", "alloc"),
+            vec![],
+            vec![ty.clone()],
+            ctx.op(op).loc.clone(),
+            crate::vpux::ir::InsertPos::Before(op),
+        );
+        let buffer = ctx.op(alloc).results[0];
+        let copy = crate::vpux::ir::create_op_at(
+            ctx,
+            OpName::new("VPUIP", "Copy"),
+            vec![sv_val, buffer],
+            vec![ty.clone()],
+            ctx.op(op).loc.clone(),
+            crate::vpux::ir::InsertPos::Before(op),
+        );
+        new_results.push(ctx.op(copy).results[0]);
+        sv_offsets[axis as usize] += offset_step;
+    }
+    for (i, &old) in old_results.iter().enumerate() {
+        ctx.replace_all_uses_with(old, new_results[i]);
+    }
+    ctx.erase_op(op);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vpux::ir::types::{DimsOrder, ElemType, MemoryKind, NdType, Shape};
+    use crate::vpux::ir::{Attribute, OpBuilder, OpName};
+
+    fn f16(shape: Vec<i64>, order: DimsOrder) -> NdType {
+        NdType::new(Shape(shape), order, ElemType::F16, MemoryKind::DDR)
+    }
+
+    fn build_func(ctx: &mut IrContext) -> crate::vpux::ir::BlockId {
+        let mb = ctx.module_block();
+        let mut b = OpBuilder::new(ctx);
+        let (_f, body) = b.create_with_body(OpName::new("func", "func"), vec![], vec![], mb);
+        body
+    }
+
+    /// The VPU.Convolution SW-model form (bufferize_sw_ops_interface.cpp:518
+    /// + sw_kernel.cpp:3072-3085): SW.Kernel with entry "convolution" and
+    /// the {strides, padsBegin, padsEnd, dilations, group=1} run args.
+    #[test]
+    fn convolution_bufferizes_to_the_sw_kernel_form() {
+        let mut ctx = IrContext::default();
+        let body = build_func(&mut ctx);
+        {
+            let arg = ctx.add_block_arg(body, f16(vec![1, 8, 4, 4], DimsOrder::NCHW));
+            let mut b = OpBuilder::new(&mut ctx);
+            let w = b.create(
+                OpName::new("const", "Declare"),
+                vec![],
+                vec![f16(vec![16, 8, 1, 1], DimsOrder::OYXI)],
+                body,
+            );
+            let wv = b.ctx().op(w).results[0];
+            let conv = b.create(
+                OpName::new("VPU", "Convolution"),
+                vec![arg, wv],
+                vec![f16(vec![1, 16, 4, 4], DimsOrder::NCHW)],
+                body,
+            );
+            for (k, v) in [
+                ("strides", vec![1, 1]),
+                ("pads_begin", vec![0, 0]),
+                ("pads_end", vec![0, 0]),
+                ("dilations", vec![1, 1]),
+            ] {
+                b.ctx().set_attr(conv, k, Attribute::IntArray(v));
+            }
+            let cv = b.ctx().op(conv).results[0];
+            b.create(OpName::new("func", "return"), vec![cv], vec![], body);
+        }
+        OneShotBufferizeVPU2VPUIPPass
+            .run(&mut ctx, &PassContext::default())
+            .unwrap();
+        let ops = ctx.walk_block(body);
+        let sw = ops
+            .iter()
+            .copied()
+            .find(|&o| ctx.op(o).name.op == "SW.Kernel")
+            .expect("the SW.Kernel");
+        // the run args: SwKernelRun's attrs ArrayAttr
+        let run = ops
+            .iter()
+            .copied()
+            .find(|&o| ctx.op(o).name.op == "SwKernelRun")
+            .expect("the SwKernelRun");
+        let args = ctx
+            .get_attr(run, "attrs")
+            .and_then(|a| match a {
+                Attribute::Array(v) => Some(v.clone()),
+                _ => None,
+            })
+            .expect("the run args ArrayAttr");
+        assert_eq!(
+            args.len(),
+            5,
+            "strides, padsBegin, padsEnd, dilations, group"
+        );
+        assert_eq!(args[0], Attribute::IntArray(vec![1, 1]));
+        assert_eq!(args[1], Attribute::IntArray(vec![0, 0]));
+        assert_eq!(args[2], Attribute::IntArray(vec![0, 0]));
+        assert_eq!(args[3], Attribute::IntArray(vec![1, 1]));
+        assert_eq!(
+            args[4],
+            Attribute::Int {
+                value: 1,
+                width: 32
+            },
+            "group = checked_cast<int32_t>(1)"
+        );
+        // the kernel function's entry name (VPU.kernel_entry on the
+        // @VPU.SW builtin func)
+        let kf = ctx
+            .get_attr(sw, "kernel_function")
+            .and_then(|a| a.as_str())
+            .unwrap()
+            .to_string();
+        assert_eq!(kf, "@VPU.SW::@builtin_Convolution");
+        // find the @VPU.SW module and pin the builtin func's attrs
+        let mb = ctx.module_block();
+        for f in ctx.walk_block(mb) {
+            let o = ctx.op(f);
+            if o.name.dialect == "builtin" && o.name.op == "module" {
+                if ctx.get_attr(f, "sym_name").and_then(|a| a.as_str()) != Some("VPU.SW") {
+                    continue;
+                }
+                let region = o.regions[0];
+                let block = ctx.region(region).blocks[0];
+                for &func in &ctx.block(block).ops {
+                    if ctx.op(func).name.op == "func"
+                        && ctx.get_attr(func, "sym_name").and_then(|a| a.as_str())
+                            == Some("builtin_Convolution")
+                    {
+                        assert_eq!(
+                            ctx.get_attr(func, "VPU.kernel_entry")
+                                .and_then(|a| a.as_str()),
+                            Some("convolution"),
+                            "the builtin fn's kernel entry"
+                        );
+                        assert_eq!(
+                            ctx.get_attr(func, "VPU.kernel_code")
+                                .and_then(|a| a.as_str()),
+                            Some("convolution.cpp"),
+                            "the 2-field ctor source file"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// The MemPermute kernel arg (sw_kernel.cpp:1907-1910 +
+    /// sw_utils.cpp:326-341): reversePermutation(memPerm) — pinned
+    /// against the [0,1,2,3]→[0,2,3,1] ⇒ [2,0,1,3] example in
+    /// convert_to_dma_utils.cpp:34-42.
+    #[test]
+    fn mem_permute_kernel_arg_is_the_reversed_permutation() {
+        use crate::vpux::backend::lower_vpu2_vpuip::sw_kernel::reverse_permutation;
+        let mut ctx = IrContext::default();
+        let body = build_func(&mut ctx);
+        {
+            let arg = ctx.add_block_arg(body, f16(vec![1, 4, 8, 8], DimsOrder::NCHW));
+            let mut b = OpBuilder::new(&mut ctx);
+            let mp = b.create(
+                OpName::new("VPU", "MemPermute"),
+                vec![arg],
+                vec![f16(vec![1, 4, 8, 8], DimsOrder::NHWC)],
+                body,
+            );
+            b.ctx().set_attr(
+                mp,
+                "mem_perm",
+                Attribute::Opaque("[0, 2, 3, 1]".to_string()),
+            );
+            let mv = b.ctx().op(mp).results[0];
+            b.create(OpName::new("func", "return"), vec![mv], vec![], body);
+        }
+        OneShotBufferizeVPU2VPUIPPass
+            .run(&mut ctx, &PassContext::default())
+            .unwrap();
+        let ops = ctx.walk_block(body);
+        // the MemPermute takes the SW path (the golden-evidenced corpus
+        // outcome — the zdec2 shave inventory)
+        assert!(ops.iter().any(|&o| ctx.op(o).name.op == "SW.Kernel"));
+        assert_eq!(
+            ops.iter().any(|&o| ctx.op(o).name.op == "MemPermute"),
+            false
+        );
+        // the pure permutation pin: reversePermutation([0,2,3,1]) =
+        // [2,0,1,3] (the convert_to_dma_utils.cpp:34-42 example); the
+        // identity is a fixed point
+        assert_eq!(reverse_permutation(&[0, 2, 3, 1]), vec![2, 0, 1, 3]);
+        assert_eq!(reverse_permutation(&[0, 1, 2, 3]), vec![0, 1, 2, 3]);
+    }
+
+    /// The Split pattern (bufferize_vpu_ops_interface.cpp:249-290): per
+    /// result a SubView at the walking axis offset + a Copy into the
+    /// result's buffer.
+    #[test]
+    fn split_bufferizes_to_subviews_and_copies() {
+        let mut ctx = IrContext::default();
+        let body = build_func(&mut ctx);
+        {
+            let arg = ctx.add_block_arg(body, f16(vec![1, 8, 4, 4], DimsOrder::NCHW));
+            let mut b = OpBuilder::new(&mut ctx);
+            let split = b.create(
+                OpName::new("VPU", "Split"),
+                vec![arg],
+                vec![
+                    f16(vec![1, 4, 4, 4], DimsOrder::NCHW),
+                    f16(vec![1, 4, 4, 4], DimsOrder::NCHW),
+                ],
+                body,
+            );
+            b.ctx()
+                .set_attr(split, "num_splits", Attribute::IntArray(vec![2]));
+            b.ctx().set_attr(
+                split,
+                "axis_value",
+                Attribute::Int {
+                    value: 1,
+                    width: 64,
+                },
+            );
+            let (r0, r1) = (b.ctx().op(split).results[0], b.ctx().op(split).results[1]);
+            b.create(OpName::new("func", "return"), vec![r0, r1], vec![], body);
+        }
+        OneShotBufferizeVPU2VPUIPPass
+            .run(&mut ctx, &PassContext::default())
+            .unwrap();
+        let ops = ctx.walk_block(body);
+        let svs: Vec<_> = ops
+            .iter()
+            .copied()
+            .filter(|&o| ctx.op(o).name.op == "SubView")
+            .collect();
+        assert_eq!(svs.len(), 2, "one SubView per result");
+        let off0 = ctx.get_attr(svs[0], "static_offsets").unwrap().clone();
+        let off1 = ctx.get_attr(svs[1], "static_offsets").unwrap().clone();
+        assert_eq!(off0, Attribute::IntArray(vec![0, 0, 0, 0]));
+        assert_eq!(
+            off1,
+            Attribute::IntArray(vec![0, 4, 0, 0]),
+            "the walking axis offset (inputShape[axis] / numSplits = 4)"
+        );
+        assert_eq!(
+            ops.iter().filter(|&&o| ctx.op(o).name.op == "Copy").count(),
+            2
+        );
+        assert_eq!(
+            ops.iter()
+                .filter(|&&o| ctx.op(o).name.op == "Split")
+                .count(),
+            0,
+            "the Split is erased"
+        );
+    }
+
+    /// The PermuteCast pattern (bufferize_vpu_ops_interface.cpp:415-429):
+    /// a VPUIP.PermuteCast view carrying dst_order + mem_perm, no
+    /// allocation.
+    #[test]
+    fn permute_cast_bufferizes_to_the_view_form() {
+        let mut ctx = IrContext::default();
+        let body = build_func(&mut ctx);
+        {
+            let arg = ctx.add_block_arg(body, f16(vec![1, 4, 8, 8], DimsOrder::NCHW));
+            let mut b = OpBuilder::new(&mut ctx);
+            let pc = b.create(
+                OpName::new("VPU", "PermuteCast"),
+                vec![arg],
+                vec![f16(vec![1, 4, 8, 8], DimsOrder::NHCW)],
+                body,
+            );
+            b.ctx()
+                .set_attr(pc, "dst_order", Attribute::Opaque("NHCW".into()));
+            b.ctx()
+                .set_attr(pc, "mem_perm", Attribute::Opaque("NCHW".into()));
+            let pv = b.ctx().op(pc).results[0];
+            b.create(OpName::new("func", "return"), vec![pv], vec![], body);
+        }
+        OneShotBufferizeVPU2VPUIPPass
+            .run(&mut ctx, &PassContext::default())
+            .unwrap();
+        let ops = ctx.walk_block(body);
+        assert_eq!(
+            ops.iter()
+                .filter(|&&o| ctx.op(o).name.op == "PermuteCast")
+                .count(),
+            1
+        );
+        assert_eq!(
+            ops.iter()
+                .filter(|&&o| ctx.op(o).name.op == "alloc")
+                .count(),
+            0,
+            "the view form allocates nothing"
+        );
+    }
+
+    /// The Copy pattern (bufferize_vpu_ops_interface.cpp:137-147): one
+    /// output buffer + VPUIP.Copy over the bufferized input.
+    #[test]
+    fn copy_bufferizes_to_vpui_p_copy() {
+        let mut ctx = IrContext::default();
+        let body = build_func(&mut ctx);
+        {
+            let arg = ctx.add_block_arg(body, f16(vec![1, 4, 8, 8], DimsOrder::NCHW));
+            let mut b = OpBuilder::new(&mut ctx);
+            let copy = b.create(
+                OpName::new("VPU", "Copy"),
+                vec![arg],
+                vec![f16(vec![1, 4, 8, 8], DimsOrder::NCHW)],
+                body,
+            );
+            let cv = b.ctx().op(copy).results[0];
+            b.create(OpName::new("func", "return"), vec![cv], vec![], body);
+        }
+        OneShotBufferizeVPU2VPUIPPass
+            .run(&mut ctx, &PassContext::default())
+            .unwrap();
+        let ops = ctx.walk_block(body);
+        assert_eq!(
+            ops.iter().filter(|&&o| ctx.op(o).name.op == "Copy").count(),
+            1
+        );
+        assert_eq!(
+            ops.iter()
+                .filter(|&&o| ctx.op(o).name.op == "alloc")
+                .count(),
+            1
+        );
     }
 }

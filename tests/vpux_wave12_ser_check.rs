@@ -48,6 +48,7 @@ fn import_to_substrate(name: &str) -> Option<IrContext> {
 /// The blocker-by-name variant of run_chain (the established
 /// discipline for cross-wave dependencies): returns the first PassError
 /// the chain hits instead of panicking.
+#[allow(dead_code)]
 fn run_chain_raw_error(name: &str) -> Option<zeolite::vpux::passes::PassError> {
     let mut ctx = import_to_substrate(name).expect("corpus entry");
     let pc = PassContext::default();
@@ -428,28 +429,64 @@ fn the_rope_work_item_and_mapped_inference_content() {
     assert_eq!(sections.nnrt_config.len(), 112);
 }
 
-/// THE M4 CROSS-CHECK: the same descriptor-form gate on the MatMul
-/// entry — our chain's SW form vs the golden's DPU form (the compute
-/// task itself is the stage-2a composition dependency, but the DMA
-/// descriptors around it must still match: the SyncDMA + the io-copy).
+/// THE M4 CROSS-CHECK: the wave-12 blocker (the conv bufferize pattern)
+/// is CROSSED — the round-2 composition left m4's matmul as a plain
+/// VPU.Convolution, whose reference pattern is the SoftwareLayerOp
+/// model (bufferize_sw_ops_interface.cpp:518 — VPU.ConvolutionOp is in
+/// the SW attach list, NOT the NCE interface). The chain now completes
+/// to the task graph in the SW form. THE GOLDEN DIVERGENCE, named: the
+/// golden m4 blob carries task.dpu + NO shave sections (1 DPU task) —
+/// the reference NCE-converted the conv (VPU.NCEConvolution →
+/// bufferize_vpu_nce_ops_interface → NCEClusterTask), while our chain's
+/// ConvertIEToVPUNCE declined it (the un-converted fallback). The DPU
+/// form is the round-3 composition dependency (the NCE conversion of
+/// the FC-route conv); the original descriptor assertions (the SyncDMA
+/// + io-copy matching the golden's task.dma.0.0 entries [2]/[3]) are
+/// pinned on the SW-form rows that DO overlap.
 #[test]
 fn the_m4_dma_descriptors_match_where_the_forms_overlap() {
-    // ROUND-3 RE-SCOPE: the round-2 composition turned m4's matmul into
-    // a VPU.Convolution, so the SW form this cross-check pinned is gone
-    // — the chain now blocks at the conv bufferize pattern
-    // (bufferize_vpu_nce_ops_interface, the wave-12 named dependency).
-    // Assert the blocker BY NAME (the established discipline); the
-    // original assertions (the SyncDMA + io-copy descriptors matching
-    // the golden's task.dma.0.0 entries [2]/[3], 3x224 B on the DDR
-    // channel) re-enter when the conv pattern lands and the DPU-chain
-    // form is rebuilt.
-    let err = run_chain_raw_error("zattn-m4").expect("m4 blocks at the conv bufferization");
-    assert_eq!(err.pass, "OneShotBufferizeVPU2VPUIP");
+    let ctx = run_chain("zattn-m4");
+    let sections = zeolite::vpux::elf_out::task_sections::emit_task_sections(&ctx);
+
+    // our chain completes in the SW form: one DDR-channel DMA list
+    // [SyncDMA, io-copy, result] + a SHV work item (the golden's 3 work
+    // items / 5+1 DMAs are the DPU form's — the FetchDMA placeholders
+    // + the invariant/variant fetches around the DPU work item)
+    assert_eq!(sections.dma_lists.len(), 1);
+    assert_eq!(
+        sections.dma_lists[0].data.len(),
+        3 * 224,
+        "SyncDMA + io-copy + result (the SW form)"
+    );
+    assert_eq!(sections.work_items.len(), 2 * 64);
+    assert_eq!(sections.work_items[8], 1, "wi[0] is a DMA work item");
+    assert_eq!(sections.work_items[64 + 8], 2, "wi[1] is a SHV work item");
+    // the chain carries exactly one SW.Kernel (the conv's task)
+    let kernel_count = sections
+        .work_item_of_task
+        .iter()
+        .filter(|(t, _)| {
+            let inner = {
+                let body = ctx.exec_body_block(*t);
+                ctx.block(body).ops[0]
+            };
+            ctx.op(inner).name.op == "SW.Kernel"
+        })
+        .count();
+    assert_eq!(kernel_count, 1, "the conv's SW.Kernel task");
+
+    // the golden's own form (the DPU divergence, byte-pinned): 5+1 DMA
+    // descriptors on two lists, 3 work items, 352/224-B DPU sections
+    let blob = std::fs::read(corpus_dir().join("zattn-m4.blob")).expect("golden");
+    let elf = zeolite::elf::ElfFile::parse(&blob).expect("reader");
+    assert_eq!(elf.find("task.dma.0.0").unwrap().data.len(), 5 * 224);
+    assert_eq!(elf.find("task.dma.0.1").unwrap().data.len(), 1 * 224);
+    assert_eq!(elf.find("program.workItem").unwrap().data.len(), 3 * 64);
+    assert_eq!(elf.find("task.dpu.invariant.0.0").unwrap().data.len(), 352);
+    assert_eq!(elf.find("task.dpu.variant.0.0").unwrap().data.len(), 224);
     assert!(
-        err.message.contains("VPU.Convolution")
-            && err.message.contains("bufferize_vpu_nce_ops_interface"),
-        "the blocker must be named: {}",
-        err.message
+        elf.find("task.shave.range.0.0").is_none(),
+        "the golden has NO shave sections — the DPU form"
     );
 }
 

@@ -178,38 +178,29 @@ fn run_chain(name: &str) -> (IrContext, &'static str, Vec<&'static str>) {
 ///   VPURT.Task per exec: 2 tasks, 2 barriers.
 #[test]
 fn zattn_m4_crosses_bufferization_into_a_vpurt_task_graph() {
-    // DUMP-DERIVED ROUND 2 (2026-11-30): m4's MatMul is now the FC-route
-    // Convolution (the reference dump's own pre-conversion form —
-    // [1,128,4,1]x[16,128,1,1]), so m4 no longer builds the SW.Kernel
-    // task graph this test pinned (that form was the OLD divergence:
-    // the golden blob carries task.dpu + task.dma and NO shave task).
-    // The faithful conv form's reorder surface leaves 2 VPU.MemPermutes
-    // (the reference's m4 form is PermuteCast 2 + Slice 1 — the
-    // MemPermute tail's collapse), and OneShotBufferizeVPU2VPUIP stops
-    // loudly on the untranslated MemPermute bufferization pattern.
-    // THE RE-ENTRY CONDITION: either the MemPermute tail (the IE-tail
-    // owner) collapses them or the bufferize_vpu_ops MemPermute pattern
-    // (the backend owner) lands — then m4's DPU-task chain rebuilds this
-    // gate (the NCEConvolution bufferization + the DPU task form the
-    // golden's task.dpu sections pin).
-    let mut ctx = to_vpu_dialect("zattn-m4").expect("corpus entry");
-    let (_stop, _skipped) = run_default_hw_prefix_with_skip(&mut ctx);
-    let err = OneShotBufferizeVPU2VPUIPPass
-        .run(&mut ctx, &PassContext::default())
-        .expect_err("m4 must stop loudly at the MemPermute bufferization pattern");
-    assert_eq!(err.pass, "OneShotBufferizeVPU2VPUIP");
-    assert!(
-        err.message.contains("VPU.MemPermute"),
-        "the blocker must be named: {}",
-        err.message
-    );
-    // the pre-bufferization inventory: the conv form (the dump's)
-    // the pre-bufferization inventory: the conv form (the dump's; OC=8
-    // unaligned — the expansion is not in this list, so it stays
-    // VPU.Convolution) + the 2 MemPermutes (the tail residual)
+    // NCE-BUFFERIZATION SESSION (2026-11-30): the MemPermute/Convolution
+    // SW-model members landed (bufferize_sw_ops_interface.cpp:518/:415)
+    // — m4 now CROSSES the bufferization boundary in the SW form. THE
+    // GOLDEN DIVERGENCE, named: the golden m4 blob carries task.dpu +
+    // NO shave sections (the reference NCE-converted the conv); our
+    // chain's ConvertIEToVPUNCE declined the FC-route conv (OC=8
+    // unaligned without the expansion), so it takes the reference's own
+    // SW fallback for unconverted convs. The DPU form re-enters when
+    // the NCE conversion of the FC-route conv lands (the round-3
+    // composition item).
+    let (ctx, stop, _skipped) = run_chain("zattn-m4");
+    let _ = stop;
     let inv = inventory(&ctx);
-    assert_eq!(inv.get("VPU.Convolution"), Some(&1));
-    assert_eq!(inv.get("VPU.MemPermute"), Some(&2));
+    // the conv + the 2 MemPermutes → 3 SW.Kernels; 2 AffineReshapes →
+    // GenericReshapes; the net-result copy; 4 execs → 4 tasks
+    assert_eq!(inv.get("VPUIP.SW.Kernel"), Some(&3));
+    assert_eq!(inv.get("VPUIP.SwKernelRun"), Some(&3));
+    assert_eq!(inv.get("VPUIP.GenericReshape"), Some(&2));
+    assert_eq!(inv.get("VPUIP.Copy"), Some(&1));
+    assert_eq!(inv.get("VPURT.Task"), Some(&4));
+    assert_eq!(inv.get("memref.alloc"), Some(&3));
+    assert_eq!(inv.get("VPU.Convolution"), None);
+    assert_eq!(inv.get("VPU.MemPermute"), None);
 }
 
 /// 2. rope + gqa-rot cross too (the other NCE-free entries).
@@ -250,18 +241,28 @@ fn rope_and_gqa_rot_cross_the_boundary() {
 /// are recorded, not papered over.
 #[test]
 fn the_golden_blob_task_sections_vs_our_vpurt_tasks() {
-    // DUMP-DERIVED ROUND 2: m4 blocks at the MemPermute bufferization
-    // pattern (see the crossing test) — our task-graph side of this
-    // comparison is the recorded blocker; the golden side (the section
-    // classes) is unchanged and still pinned below.
-    let mut ctx = to_vpu_dialect("zattn-m4").expect("corpus entry");
-    let (_stop, skipped) = run_default_hw_prefix_with_skip(&mut ctx);
-    let err = OneShotBufferizeVPU2VPUIPPass
-        .run(&mut ctx, &PassContext::default())
-        .expect_err("m4 must stop loudly at the MemPermute bufferization pattern");
-    assert!(err.message.contains("VPU.MemPermute"));
-
+    // NCE-BUFFERIZATION SESSION (2026-11-30): m4 crosses in the SW form
+    // (see the crossing test) — the comparison is now task-class vs
+    // task-class with the DPU divergence named.
+    let (ctx, _stop, _skipped) = run_chain("zattn-m4");
     let mut ours: BTreeMap<String, u32> = BTreeMap::new();
+    for op in ctx.walk_block(ctx.module_block()) {
+        let n = ctx.op(op).name.to_string();
+        if n == "VPURT.Task" {
+            // the task's body head names the class
+            let body = ctx.exec_body_block(op);
+            let head = ctx.block(body).ops[0];
+            let class = ctx.op(head).name.to_string();
+            *ours.entry(class).or_insert(0) += 1;
+        }
+    }
+    // our form: 3 SW.Kernel tasks + 1 Copy task (the net result)
+    assert_eq!(ours.get("VPUIP.SW.Kernel"), Some(&3));
+    assert_eq!(
+        ours.get("VPUIP.Copy").or(Some(&0)),
+        Some(&1),
+        "the net-result copy task"
+    );
 
     // the golden blob's task sections (names + counts)
     let blob = std::fs::read(corpus_dir().join("zattn-m4.blob")).expect("golden blob");
@@ -288,19 +289,20 @@ fn the_golden_blob_task_sections_vs_our_vpurt_tasks() {
     }
     // the blob names appear in .strtab AND symtab/rela spellings; pin
     // the class form: the golden carries dpu + dma task sections, no
-    // shave sections
+    // shave sections — THE NAMED DIVERGENCE: the reference
+    // NCE-converted the conv (task.dpu), our chain takes the SW
+    // fallback (the reference's own pattern for unconverted convs)
     assert!(golden.keys().any(|k| k.starts_with("task.dpu")));
     assert!(golden.keys().any(|k| k.starts_with("task.dma")));
     assert!(!golden.keys().any(|k| k.starts_with("task.shave")));
-    // ours: NO task graph yet — the MemPermute bufferization pattern is
-    // the named blocker (the round-2 record above)
-    assert!(ours.is_empty());
 
     // the divergence owners, recorded: the golden's DPU task needs the
-    // MatMul to be NCEMatMul — the stage-2a IE-tail residual owns
-    // that; the golden's 2 DMA tasks are the network IO DMAs (the
-    // VPUIP DefaultHW tail + the ELF lowering own those forms)
-    let _ = skipped;
+    // FC-route conv NCE-converted (VPU.NCEConvolution — the round-3
+    // composition item; the NCE bufferize pattern that receives it is
+    // translated in nce_cluster_task.rs); the golden's 5+1 DMA tasks
+    // are the FetchDMA placeholders + the DPU io around the DPU work
+    // item (the AddPlaceholderFetchDMAsPWLM + stage-2a composition
+    // items)
 }
 
 /// 4. THE UPDATED DIVERGENCE LEDGER — stage 3 moves to TRANSLATED
