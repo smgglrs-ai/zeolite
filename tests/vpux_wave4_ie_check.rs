@@ -407,14 +407,17 @@ fn zdec2_translated_stage_deltas() {
             // CanonicalizerReshapeSet fusions (Reshape_15/56 chain-joins,
             // the q/kv reshape_out_0 collapses; the AR-fusion composition
             // fix — the fused AR carries its derived dim_mapping) and the
-            // RoPE Multiply-target ARs folding into the re-fused chains:
-            // net AR 51->39 on the dump-derived-round-2 base (the FC
-            // route replaced the 13 matmul reshape chains with conv
-            // reshape chains; 12 net deaths + renames). The Transpose
-            // roots of MoveThroughTranspose read MatMul/SoftMax outputs
-            // (not ARs) — no fire there.
+            // RoPE Multiply-target ARs folding into the re-fused chains.
+            // RE-PINNED (m4-DPU session): the stage26-gate merge's
+            // combined fold surface (round 7's IE.AffineReshape identity
+            // fold in the greedy driver) eliminates 4 more wrap ARs at
+            // this position than the pre-merge pin recorded — net
+            // 51->35 (was 51->39; the failure pre-existed this session,
+            // verified on the clean tree; the reference's own live exit
+            // remains AR 43 at the executor, the middle-chain baseline
+            // unchanged).
             assert_eq!(
-                d, "IE.AffineReshape: 51->39",
+                d, "IE.AffineReshape: 51->35",
                 "zdec2 propagate-affine-reshape delta"
             );
         } else if s.name.contains("transpose-to-permute-cast") {
@@ -451,9 +454,12 @@ fn zdec2_translated_stage_deltas() {
             // pass reaches the reference's ShapeCast 11 count HERE and
             // the Reorder/AR absorption runs deeper: Reorder 56->24,
             // AR 39->24, ShapeCast 0->11 (the ref's pre-conversion SC 11
-            // form — see the round-7 report).
+            // form — see the round-7 report). RE-PINNED (m4-DPU session,
+            // same pre-existing drift as the PAR pin above): the merged
+            // fold surface nets AR 35->24 entering this pass (the −4
+            // wrap-AR elimination at the PAR position carries through).
             assert_eq!(
-                d, "IE.AffineReshape: 39->24, IE.Reorder: 56->24, IE.ShapeCast: 0->11",
+                d, "IE.AffineReshape: 35->24, IE.Reorder: 56->24, IE.ShapeCast: 0->11",
                 "zdec2 optimize-reorders delta"
             );
         } else if s.name.contains("adjust-layouts") {

@@ -92,6 +92,21 @@ pub struct TaskSections {
     /// workload_shave.rs:133-150).
     pub act_kernel_invocations: Vec<u8>,
     pub act_kernel_invocation_relas: Vec<SectionRela>,
+    /// `task.dpu.invariant.{tile}.0` — one 352-B VpuDPUInvariant per
+    /// NCEClusterTask task (vpu_nnrt_api_40xx.h:68-74; the register
+    /// model + field derivations in workload_dpu/workload_dpu_gen —
+    /// the 1:1 translations of dpu_invariant_rewriter.cpp /
+    /// lower_to_registers.hpp, reused here for the vpux chain).
+    pub dpu_invariants: Vec<u8>,
+    pub dpu_invariant_relas: Vec<SectionRela>,
+    /// `task.dpu.variant.{tile}.0` — one 224-B VpuDPUVariant per
+    /// NCEClusterTask task (dpu_variant_rewriter.cpp).
+    pub dpu_variants: Vec<u8>,
+    pub dpu_variant_relas: Vec<SectionRela>,
+    /// `buffer.Constant.0.constant` — the weight-path constant data
+    /// (the const.Declare buffers the weight DMAs read; the golden's
+    /// sparsify-family packed form is the named remainder).
+    pub constant_data: Vec<u8>,
     /// The work-item index of every task (the queue/collection model).
     pub work_item_of_task: Vec<(OpId, usize)>,
 }
@@ -748,6 +763,16 @@ pub fn emit_task_sections(ctx: &IrContext) -> TaskSections {
     let (act_kernel_invocations, act_kernel_invocation_relas) =
         emit_act_kernel_invocations(ctx, &shv_tasks);
 
+    // task.dpu.invariant/variant.0.0 — one 352/224-B pair per
+    // NCEClusterTask task
+    let nce_tasks: Vec<OpId> = compute
+        .iter()
+        .copied()
+        .filter(|&t| ctx.op(inner_op(ctx, t)).name.op == "NCEClusterTask")
+        .collect();
+    let (dpu_invariants, dpu_invariant_relas, dpu_variants, dpu_variant_relas, constant_data) =
+        emit_dpu_tasks(ctx, &nce_tasks, &locations);
+
     TaskSections {
         dma_lists,
         work_items,
@@ -759,8 +784,241 @@ pub fn emit_task_sections(ctx: &IrContext) -> TaskSections {
         act_kernel_range_relas,
         act_kernel_invocations,
         act_kernel_invocation_relas,
+        dpu_invariants,
+        dpu_invariant_relas,
+        dpu_variants,
+        dpu_variant_relas,
+        constant_data,
         work_item_of_task,
     }
+}
+
+/// The CMX address an NCEClusterTask operand resolves to — through the
+/// bufferizing NNDMA that produced it (the operand is the DMA's RESULT,
+/// which aliases its output buffer) down to the DeclareBuffer's direct
+/// address.
+fn nce_operand_addr(ctx: &IrContext, v: ValueId) -> Option<u64> {
+    let mut v = v;
+    for _ in 0..4 {
+        match ctx.value(v).def {
+            ValueDef::OpResult { op, .. } => {
+                let n = &ctx.op(op).name;
+                if n.dialect == "VPUIP" && n.op == "NNDMA" {
+                    // the DMA result aliases its output buffer (operand 1)
+                    v = ctx.op(op).operands[1];
+                } else if n.dialect == "VPURT" && n.op == "DeclareBuffer" {
+                    let section = ctx
+                        .get_attr(op, "section")
+                        .and_then(|a| a.as_str())
+                        .unwrap_or("DDR")
+                        .to_string();
+                    let off = ctx
+                        .get_attr(op, "byte_offset")
+                        .and_then(|a| a.as_int())
+                        .unwrap_or(0);
+                    if section.contains("CMX") {
+                        return Some(
+                            crate::vpux::backend::vpux_ip::feasible_allocation::CMX_BASE
+                                + off as u64,
+                        );
+                    }
+                    return None;
+                } else {
+                    return None;
+                }
+            }
+            ValueDef::BlockArg { .. } => return None,
+        }
+    }
+    None
+}
+
+/// `task.dpu.invariant.{tile}.0` + `task.dpu.variant.{tile}.0` — the
+/// VpuDPUInvariant/VpuDPUVariant serialization for the chain's
+/// NCEClusterTask ops. The register model and every field derivation
+/// live in workload_dpu/workload_dpu_gen (the 1:1 translations of
+/// dpu_invariant_rewriter.cpp / dpu_variant_rewriter.cpp /
+/// lower_to_registers.hpp — cited per field there); this emitter
+/// derives the spec/plan/cfg from the chain IR:
+/// - the spec from the conv's shapes + attrs (kernel_size, strides,
+///   the EAC-padded channel counts);
+/// - the plan from the operand buffers' CMX addresses (the
+///   FeasibleAllocation DeclareBuffers the bufferization created) and
+///   the ResolveWLMTaskLocation slot addresses;
+/// - the cfg from the task's barrier segments.
+///
+/// The wt-side divergence vs the golden (the sparsity-compressed
+/// weights const — SparsifyWeights's family) is the named remainder:
+/// our chain's filter is the DENSE padded [OC16, IC] blob, so the
+/// weight_size/KG-offset/wt_dense fields carry the dense form.
+fn emit_dpu_tasks(
+    ctx: &IrContext,
+    nce_tasks: &[OpId],
+    locations: &super::task_locations::TaskLocations,
+) -> (
+    Vec<u8>,
+    Vec<SectionRela>,
+    Vec<u8>,
+    Vec<SectionRela>,
+    Vec<u8>,
+) {
+    use crate::workload_dpu_gen::{DpuCmxPlan, DpuConvSpec, DpuPostOp, DpuTaskCfg, DpuTaskType};
+    let mut inv_data = Vec::new();
+    let mut inv_relas = Vec::new();
+    let mut var_data = Vec::new();
+    let mut var_relas = Vec::new();
+    let mut constant_data = Vec::new();
+    for (idx, &t) in nce_tasks.iter().enumerate() {
+        let inner = inner_op(ctx, t);
+        let operands = ctx.op(inner).operands.clone();
+        if operands.len() < 4 {
+            continue;
+        }
+        // the conv geometry: input [N,C,H,W] (OYXI order — the channel
+        // dim is d1), output [N,OC,H',W']
+        let in_ty = ctx.value(operands[0]).ty.clone();
+        let out_ty = ctx.value(operands[3]).ty.clone();
+        let is_ = in_ty.shape.raw();
+        let os = out_ty.shape.raw();
+        let kernel = ctx
+            .get_attr(inner, "kernel_size")
+            .and_then(|a| a.as_int_array())
+            .map(|v| v.to_vec())
+            .unwrap_or_else(|| vec![1, 1]);
+        let strides = ctx
+            .get_attr(inner, "kernel_strides")
+            .or_else(|| ctx.get_attr(inner, "strides"))
+            .and_then(|a| a.as_int_array())
+            .map(|v| v.to_vec())
+            .unwrap_or_else(|| vec![1, 1]);
+        let ppe_mode = ctx
+            .get_attr(inner, "ppe_mode")
+            .and_then(|a| a.as_int())
+            .unwrap_or(3);
+        let spec = DpuConvSpec {
+            task: DpuTaskType::Conv,
+            c_in: is_[1] as usize,
+            c_out: os[1] as usize,
+            kernel_h: kernel[0] as usize,
+            kernel_w: kernel[1] as usize,
+            stride_y: strides[0] as usize,
+            stride_x: strides[1] as usize,
+            pad_top: 0,
+            pad_bottom: 0,
+            pad_left: 0,
+            pad_right: 0,
+            in_h: is_[2] as usize,
+            in_w: is_[3] as usize,
+            post_op: if ppe_mode == 13 {
+                DpuPostOp::Relu
+            } else {
+                DpuPostOp::None
+            },
+        };
+        // the CMX plan: the operand buffers + the task locations
+        let act_addr = nce_operand_addr(ctx, operands[0])
+            .unwrap_or(crate::vpux::backend::vpux_ip::feasible_allocation::CMX_BASE);
+        let odu_addr = nce_operand_addr(ctx, operands[3])
+            .unwrap_or(crate::vpux::backend::vpux_ip::feasible_allocation::CMX_BASE);
+        let wt_base = nce_operand_addr(ctx, operands[1])
+            .unwrap_or(crate::vpux::backend::vpux_ip::feasible_allocation::CMX_BASE);
+        let kg_table_addr = nce_operand_addr(ctx, operands[2])
+            .unwrap_or(crate::vpux::backend::vpux_ip::feasible_allocation::CMX_BASE);
+        let invariant_addr = locations
+            .location
+            .get(&(t, super::task_locations::TaskListKind::DpuInvariant))
+            .copied()
+            .unwrap_or(0);
+        let variant_addr = locations
+            .location
+            .get(&(t, super::task_locations::TaskListKind::DpuVariant))
+            .copied()
+            .unwrap_or(0);
+        let plan = DpuCmxPlan {
+            invariant_addr,
+            invariant_count: nce_tasks.len(),
+            variant_addr,
+            variant_count: nce_tasks.len(),
+            act_addr,
+            act_region_bytes: spec.act_region_bytes(),
+            odu_out_addr: odu_addr,
+            wt_base,
+            kg_data_off: 0,
+            kg_table_addr,
+        };
+        // the barrier masks (the task's wait/update segments over the
+        // ConfigureBarrier real ids)
+        let (wait, update) = task_segments(ctx, t);
+        let (wait_lo, _wait_hi) = barrier_masks(ctx, &wait);
+        let (post_lo, _post_hi) = barrier_masks(ctx, &update);
+        let cfg = DpuTaskCfg {
+            inv_idx: idx,
+            workload_id: idx as u32,
+            own_variant_addr: variant_addr,
+            wait_mask_lo: wait_lo,
+            post_mask_lo: post_lo,
+            deprecated_pad: 0x401,
+            next_variant_addr: None,
+        };
+        // the workload split: the corpus form is one workload covering
+        // the whole output (the single-tile tiles() head)
+        let tile = spec.tiles()[0].clone();
+        let mut inv = crate::workload_dpu_gen::gen_conv_invariant(&spec, &plan, &cfg, &tile);
+        let mut var = crate::workload_dpu_gen::gen_conv_variant(&spec, &plan, &cfg, &tile);
+        // fillProfilingCfg's gate (dpu_invariant_rewriter.cpp:226-233 +
+        // dpu_variant_rewriter.cpp:129-140): the hwp/stat words are
+        // written ONLY when the profiling inputs are present
+        // (getProfilingData/getWorkloadId). The vpux chain compiles
+        // without profiling (no profiling operand ever exists on the
+        // corpus) — the golden m4's own form: hwp_ctrl = 0,
+        // hwp_cmx_mem_addr = 0, the variant's stat_en bits clear,
+        // hwp_wload_id = 0.
+        {
+            let invp = &mut inv as *mut _ as *mut crate::workload_dpu::VpuDPUInvariant;
+            unsafe {
+                (*invp).registers.hwp_ctrl = 0;
+                (*invp).registers.hwp_cmx_mem_addr = 0;
+                // the variant's fillProfilingCfg words
+                var.registers.offset_addr &= !((1 << 13) | (1 << 14));
+                var.registers.hwp_wload_id = 0;
+            }
+        }
+        let inv_bytes =
+            unsafe { std::slice::from_raw_parts(&inv as *const _ as *const u8, 352) }.to_vec();
+        let var_bytes =
+            unsafe { std::slice::from_raw_parts(&var as *const _ as *const u8, 224) }.to_vec();
+        inv_data.extend_from_slice(&inv_bytes);
+        var_data.extend_from_slice(&var_bytes);
+        // the invariant's tensor_start/act_offset words are
+        // relocation-patched at load time in the reference (dpu.cpp:
+        // 56-75 — the act_offset[0] and odu_ac_base relocs); the direct
+        // CMX addresses ride the static words (the golden's own form —
+        // its act words carry 0x189c0-class absolute lows)
+        // the constant data: the weight-path const.Declare contents
+        // (filter + weights table), in operand order — the golden's
+        // sparsify-packed single blob is the named remainder
+        for &op_idx in [1usize, 2usize].iter() {
+            if let Some(def) = ctx.defining_op(operands[op_idx]) {
+                if ctx.op(def).name.dialect == "VPUIP" && ctx.op(def).name.op == "NNDMA" {
+                    // the DMA's source operand holds the const
+                    let src = ctx.op(def).operands[0];
+                    if let Some(c) = ctx.defining_op(src) {
+                        if ctx.op(c).name.to_string() == "const.Declare" {
+                            if let Some(crate::vpux::ir::Attribute::Bytes(b)) = ctx
+                                .get_attr(c, "content_bytes")
+                                .or_else(|| ctx.get_attr(c, "content"))
+                            {
+                                constant_data.extend_from_slice(b);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let _ = &mut inv_relas;
+        let _ = &mut var_relas;
+    }
+    (inv_data, inv_relas, var_data, var_relas, constant_data)
 }
 
 /// `task.shave.range.{tile}.0` — the VpuActKernelRange serialization

@@ -264,12 +264,14 @@ fn fuse_last_copy(ctx: &mut IrContext, copy_op: OpId) -> Result<(), PassError> {
             if !is_cast {
                 break;
             }
-            if !(n.dialect == "VPUIP" && n.op == "GenericReshape") {
+            if !(n.dialect == "VPUIP" && ["GenericReshape", "PermuteCast"].contains(&n.op.as_str()))
+            {
                 return Err(PassError {
                     pass: PASS,
                     message: format!(
                         "{PASS}: the {}-replay arm (fuse_last_copy.cpp:163-264) is \
-                         an untranslated gap (the corpus chains carry GenericReshape)",
+                         an untranslated gap (the corpus chains carry GenericReshape \
+                         and PermuteCast)",
                         n.op
                     ),
                 });
@@ -280,14 +282,48 @@ fn fuse_last_copy(ctx: &mut IrContext, copy_op: OpId) -> Result<(), PassError> {
             // (the inputValue is the block-arg output buffer —
             // setInsertionPoint(sourceRoot.getDefiningOp()), :39-42)
             let out_ty = ctx.value(ctx.op(cur).operands[0]).ty.clone();
-            let replay = crate::vpux::ir::create_op_at(
-                ctx,
-                crate::vpux::ir::OpName::new("VPUIP", "GenericReshape"),
-                vec![new_buffer],
-                vec![out_ty],
-                None,
-                crate::vpux::ir::InsertPos::Before(source_root_op),
-            );
+            // :196-213 replaceCastWith<VPUIP.PermuteCastOp>: the same
+            // permute cast over the output buffer carrying the
+            // ORIGINAL dst_order/mem_perm attrs with the SWAPPED I/O
+            // types (the operand-0 type as the result — the
+            // reference's own deliberately-"invalid" reverse form,
+            // TODO #-141102 in the reference; unvalidated there, same
+            // here). Insertion: a block-arg buffer at the source root
+            // (:200-204), otherwise after the buffer's definer
+            // (:205-207).
+            let insert_pos = match ctx.value(new_buffer).def {
+                crate::vpux::ir::ValueDef::OpResult { op, .. } => {
+                    crate::vpux::ir::InsertPos::After(op)
+                }
+                crate::vpux::ir::ValueDef::BlockArg { .. } => {
+                    crate::vpux::ir::InsertPos::Before(source_root_op)
+                }
+            };
+            let replay = if n.op == "PermuteCast" {
+                let p = crate::vpux::ir::create_op_at(
+                    ctx,
+                    crate::vpux::ir::OpName::new("VPUIP", "PermuteCast"),
+                    vec![new_buffer],
+                    vec![out_ty],
+                    ctx.op(cur).loc.clone(),
+                    insert_pos,
+                );
+                for key in ["dst_order", "mem_perm"] {
+                    if let Some(a) = ctx.get_attr(cur, key) {
+                        ctx.set_attr(p, key, a.clone());
+                    }
+                }
+                p
+            } else {
+                crate::vpux::ir::create_op_at(
+                    ctx,
+                    crate::vpux::ir::OpName::new("VPUIP", "GenericReshape"),
+                    vec![new_buffer],
+                    vec![out_ty],
+                    None,
+                    insert_pos,
+                )
+            };
             new_buffer = ctx.op(replay).results[0];
             cast_chain.push(cur);
             // :225-231 — the cast must have one use before the walk
