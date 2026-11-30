@@ -535,6 +535,10 @@ pub struct DpuCmxPlan {
     pub kg_data_off: u32,
     /// KG table (descriptors) CMX address.
     pub kg_table_addr: u64,
+    /// wtSparse — the weights are sparsity-compressed (the fused
+    /// constant form): kernel_pad_cfg's wt_dense bit CLEARED
+    /// (lower_to_registers.hpp:276 `!wtSparse`).
+    pub wt_sparse: bool,
 }
 
 impl DpuCmxPlan {
@@ -552,6 +556,7 @@ impl DpuCmxPlan {
             wt_base: crate::workload_dpu::VPU_WORKSPACE_BASE + 0x18000,
             kg_data_off: 0x240,
             kg_table_addr: crate::workload_dpu::CONV_WT_KGTAB_CMX_ADDR,
+            wt_sparse: false,
         }
     }
 
@@ -659,6 +664,7 @@ impl DpuCmxPlan {
                 wt_base,
                 kg_data_off: 0x240,
                 kg_table_addr,
+                wt_sparse: false,
             });
             prev_odu = Some(odu_out_addr);
         }
@@ -750,7 +756,12 @@ pub fn gen_conv_invariant(
         kpc |= 1 << 4;
     }
     kpc |= 1 << 15; // act_dense
-    kpc |= 1 << 16; // wt_dense
+                    // wt_dense (:276) — SET only when the weights are dense; a
+                    // sparsity-compressed weights set (wtSparse) CLEARS it (the
+                    // golden m4's 0x40208220)
+    if !plan.wt_sparse {
+        kpc |= 1 << 16; // wt_dense
+    }
     kpc |= 1 << 21; // dynamic_bw_en — set for CONV *and* MATMUL alike:
                     // the oracle's z=K tasks carry kernel_pad_cfg =
                     // 0x40218220 (zmm_k1536_n64, bits 5/9/15/16/21/30 —

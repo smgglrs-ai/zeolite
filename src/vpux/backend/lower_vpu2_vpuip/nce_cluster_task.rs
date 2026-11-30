@@ -163,7 +163,9 @@ fn ungroup_sparse_weights(
             mem_kind: val_ty.mem_kind,
             ..map_ty
         };
-        let anchor = ctx.defining_op(weights).expect("grouped value has a producer");
+        let anchor = ctx
+            .defining_op(weights)
+            .expect("grouped value has a producer");
         let ungroup = crate::vpux::ir::create_op_at(
             ctx,
             OpName::new("VPUIP", "UngroupSparseBuffer"),

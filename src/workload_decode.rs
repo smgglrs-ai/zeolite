@@ -390,6 +390,7 @@ pub fn build_decode_blob(spec: &DecodeWindowSpec) -> Vec<u8> {
             wt_base: kg_data - 0x240,
             kg_data_off: 0x240,
             kg_table_addr: kg_table,
+            wt_sparse: false,
         };
         let inv = gen_conv_invariant(&conv_spec, &plan, &task, tile);
         invariant_blobs.push(to_bytes_inv(&inv));

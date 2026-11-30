@@ -271,10 +271,13 @@ pub fn build_vpuip_default_hw_pipeline_40xx(
         "VPUIP.ComputeSESizes",
         "dialect/VPUIP/transforms/passes/compute_se_sizes.cpp (onlyInputsConcatOverC=true) — act sparsity auto=enabled; corpus no-op (no SE forms)",
     ));
-    v.push(gap(
-        "VPUIP.FuseConstants",
-        "dialect/VPUIP/transforms/passes/fuse_constants.cpp",
-    ));
+    // :111 — FuseConstants (TRANSLATED, the stage27-m4fin session:
+    // the golden's single-DMA packed weight constant — the fused
+    // [KG table][compressed weights][sparsity map] const + ONE Copy +
+    // the SubView/View chain replacing the per-piece Copies)
+    v.push(BackendEntry::Pass(Box::new(
+        crate::vpux::backend::vpux_ip::fuse_constants::FuseConstantsPass,
+    )));
     // :136-138 — Swizzling (enableWeightsSwizzling/ActivationSwizzling
     // default off)
     // :125-127 — LegalizeRepeatingFuncCalls RUNS for the default compile:
@@ -312,10 +315,13 @@ pub fn build_vpuip_default_hw_pipeline_40xx(
         crate::vpux::backend::vpux_ip::optimize_async_deps::OptimizeAsyncDepsPass,
     )));
     // :173-175 — PatchPopulateWeightTableWithShave (off)
-    v.push(gap(
-        "VPUIP.PatchWeightsTable",
-        "dialect/VPUIP/transforms/passes/patch_weights_table.cpp",
-    ));
+    // :150 — PatchWeightsTable (TRANSLATED, the stage27-m4fin
+    // session: the fused constant's KG-table word-0/word-1 pointer
+    // patch — the relocateWeightsTablePointers semantics, the decoded
+    // golden's CMX-relative addresses)
+    v.push(BackendEntry::Pass(Box::new(
+        crate::vpux::backend::vpux_ip::patch_weights_table::PatchWeightsTablePass,
+    )));
     v.push(gap(
         "VPUIP.AddSwKernelCacheHandlingOps",
         "dialect/VPUIP/transforms/passes/add_sw_kernel_cache_handling_ops.cpp",

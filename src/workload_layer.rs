@@ -1387,6 +1387,7 @@ pub fn build_layer_blob_w(
                             wt_base: data_slots[f % 2] - 0x240,
                             kg_data_off: 0x240,
                             kg_table_addr: table_slots[f % 2],
+                            wt_sparse: false,
                         });
                         z0s.push((o % pane_w) as u32);
                     }
@@ -2221,6 +2222,7 @@ pub fn build_layer_blob_w(
                         wt_base: pp.resident.unwrap().0 - 0x240,
                         kg_data_off: 0x240,
                         kg_table_addr: pp.resident.unwrap().1,
+                        wt_sparse: false,
                     };
                     let mut inv = gen_conv_invariant(&cs, &plan, &task, &cs.tiles()[0]);
                     inv.barriers.wait_mask_hi = (wait_mask >> 64) as u64;
@@ -2266,6 +2268,7 @@ pub fn build_layer_blob_w(
             wt_base: kv_region + ((head / (qh / kvh)) * s * hd * 2) as u64 - 0x240,
             kg_data_off: 0x240,
             kg_table_addr: qk_tab_cmx[head],
+            wt_sparse: false,
         };
         let post_mask = post(&[b_s[head]]);
         let qk_wait_mask = wait(&qk_wait_vs);
@@ -2339,6 +2342,7 @@ pub fn build_layer_blob_w(
             wt_base: kv_vt_head - 0x240,
             kg_data_off: 0x240,
             kg_table_addr: pv_tab_cmx[head],
+            wt_sparse: false,
         };
         let mut vs = pv_wait_vs.clone();
         vs.push(b_p[head]);

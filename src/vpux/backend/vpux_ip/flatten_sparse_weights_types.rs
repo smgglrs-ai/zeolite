@@ -33,8 +33,8 @@
 //!   the NCE weights operand is excluded exactly as :110-119.
 
 use crate::vpux::ir::types::{DimsOrder, ElemType, MemoryKind, NdType, Shape};
-use crate::vpux::ir::{IrContext, OpId, ValueId};
 use crate::vpux::ir::IrContext as _;
+use crate::vpux::ir::{IrContext, OpId, ValueId};
 use crate::vpux::passes::{Pass, PassContext, PassError};
 
 const PASS: &str = "VPUIP.FlattenSparseWeightsTypes";
@@ -60,9 +60,7 @@ impl Pass for FlattenSparseWeightsTypesPass {
         let nce_weights: Vec<ValueId> = ctx
             .walk_block(ctx.module_block())
             .into_iter()
-            .filter(|&o| {
-                ctx.op(o).name.dialect == "VPUIP" && ctx.op(o).name.op == "NCEClusterTask"
-            })
+            .filter(|&o| ctx.op(o).name.dialect == "VPUIP" && ctx.op(o).name.op == "NCEClusterTask")
             .flat_map(|t| nce_weights_operand(ctx, t))
             .collect();
         // flattenShapes (:123-151): walk every op, flatten the
@@ -99,10 +97,10 @@ fn nce_weights_operand(ctx: &IrContext, task: OpId) -> Option<ValueId> {
         .get_attr(task, "operandSegmentSizes")
         .and_then(|a| a.as_int_array())?;
     let mut idx = 0usize;
-    let mut slot = 0usize;
-    // slot 0 = input (variadic), slot 1 = weights (the target)
+    // the frame order: slot 3 = weights (into_frame — input, the two
+    // absent input slots, then weights)
     for (i, &s) in seg.iter().enumerate() {
-        if i == 1 {
+        if i == 3 {
             return if s > 0 {
                 Some(ctx.op(task).operands[idx])
             } else {
@@ -110,9 +108,7 @@ fn nce_weights_operand(ctx: &IrContext, task: OpId) -> Option<ValueId> {
             };
         }
         idx += s as usize;
-        slot += 1;
     }
-    let _ = slot;
     None
 }
 
@@ -125,7 +121,9 @@ fn nce_weights_operand(ctx: &IrContext, task: OpId) -> Option<ValueId> {
 /// .getAllocSize(ndType.getElementType()).count()`).
 fn flatten_value(ctx: &mut IrContext, v: ValueId) {
     let ty = ctx.value(v).ty.clone();
-    let Some(def) = ctx.defining_op(v) else { return };
+    let Some(def) = ctx.defining_op(v) else {
+        return;
+    };
     let has = COMPRESSION_KEYS
         .iter()
         .any(|k| ctx.get_attr(def, k).is_some());

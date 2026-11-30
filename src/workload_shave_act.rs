@@ -1603,6 +1603,7 @@ pub fn build_ffn_blob(layers: &[FfnLayer], cfg: &FfnConfig) -> Vec<u8> {
                             wt_base: data_slots[f % 2] - 0x240,
                             kg_data_off: 0x240,
                             kg_table_addr: table_slots[f % 2],
+                            wt_sparse: false,
                         });
                         stream_z0.push((o % pane_w) as u32);
                     }
@@ -1642,6 +1643,7 @@ pub fn build_ffn_blob(layers: &[FfnLayer], cfg: &FfnConfig) -> Vec<u8> {
                         wt_base: kg_data - 0x240,
                         kg_data_off: 0x240,
                         kg_table_addr: kg_table,
+                        wt_sparse: false,
                     });
                     k_off += chunk;
                 }

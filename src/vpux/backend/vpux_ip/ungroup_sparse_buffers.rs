@@ -105,7 +105,8 @@ fn remove_group_ungroup(ctx: &mut IrContext, group: OpId) -> Result<bool, PassEr
                     "{PASS}: the group user {} at '{:?}' is not the corpus Copy form — \
                      ungroupOperation's clone over this op class is an untranslated gap \
                      (ungroup_sparse_buffers.cpp:53-54 createUngroupedOp)",
-                    n, ctx.op(user).loc
+                    n,
+                    ctx.op(user).loc
                 ),
             });
         }
@@ -113,10 +114,7 @@ fn remove_group_ungroup(ctx: &mut IrContext, group: OpId) -> Result<bool, PassEr
         // component types in the Copy's OUTPUT memory kind (the
         // reference's individualResultTypes — the group output type's
         // data/sparsity_map fields, :58-66)
-        let out_kind = ctx
-            .value(ctx.op(user).operands[1])
-            .ty
-            .mem_kind;
+        let out_kind = ctx.value(ctx.op(user).operands[1]).ty.mem_kind;
         let data_ty = component_type(ctx, data_in, out_kind);
         let map_ty = component_type(ctx, map_in, out_kind);
         let data_alloc = crate::vpux::ir::create_op_at(
@@ -157,11 +155,20 @@ fn remove_group_ungroup(ctx: &mut IrContext, group: OpId) -> Result<bool, PassEr
             ctx.op(user).loc.clone(),
             InsertPos::Before(user),
         );
-        // the clone carries the user's attrs (mlir clone semantics —
-        // the port/executor fields a Copy-class op may hold)
+        // the clones carry the user's attrs (mlir clone semantics —
+        // the port/executor fields a Copy-class op may hold), EXCEPT
+        // the compression scheme on the sparsity-map clone: the
+        // reference's sm clone types as the plain map component (the
+        // scheme rides the DATA clone — the SparseBufferType's data
+        // field, :58-66)
+        for (k, a) in ctx.op(user).attrs.clone() {
+            if k != "operandSegmentSizes" && !k.starts_with("sparsity_compression_") {
+                ctx.set_attr(map_copy, &k, a.clone());
+            }
+        }
         for (k, a) in ctx.op(user).attrs.clone() {
             if k != "operandSegmentSizes" {
-                ctx.set_attr(map_copy, &k, a.clone());
+                ctx.set_attr(data_copy, &k, a.clone());
             }
         }
         // replaceOpWithNewOp<GroupSparseBufferOp>(user, dataResult,
@@ -171,10 +178,7 @@ fn remove_group_ungroup(ctx: &mut IrContext, group: OpId) -> Result<bool, PassEr
         let new_group = crate::vpux::ir::create_op_at(
             ctx,
             OpName::new("VPUIP", "GroupSparseBuffer"),
-            vec![
-                ctx.op(data_copy).results[0],
-                ctx.op(map_copy).results[0],
-            ],
+            vec![ctx.op(data_copy).results[0], ctx.op(map_copy).results[0]],
             vec![ctx.value(group_res).ty.clone()],
             ctx.op(user).loc.clone(),
             InsertPos::Before(user),

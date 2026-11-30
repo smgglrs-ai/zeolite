@@ -327,10 +327,9 @@ impl Pass for MoveViewOpsIntoAsyncRegionsPass {
 /// move_view_ops_into_async_regions.cpp:28-38 `getOuterViewLikeDeps` +
 /// the AsyncRegionRewriter (:40-64).
 fn move_view_ops_into_async_regions(ctx: &mut IrContext, func_block: BlockId) {
-    // applyPatternsGreedily over async.execute ops — a fixpoint loop;
-    // one round suffices here because the rewrite only ADDS clones of
-    // outer producers into the body (a second round would find the deps
-    // now defined in-block — the greedy driver converges after round 1).
+    // applyPatternsGreedily over async.execute ops — the per-exec
+    // chain fixpoint below drives the convergence (a cloned view's own
+    // producers are outer deps of the clone).
     let exec_ops: Vec<OpId> = ctx
         .block(func_block)
         .ops
@@ -343,52 +342,62 @@ fn move_view_ops_into_async_regions(ctx: &mut IrContext, func_block: BlockId) {
         // getOuterViewLikeDeps: producers of body-op operands that live
         // OUTSIDE the body block and are pure view ops; dedup
         // (SmallPtrSet) + sorted by isBeforeInBlock (program order).
-        let mut outer_deps: Vec<OpId> = Vec::new();
-        for &body_op in &ctx.block(body_block).ops {
-            for &arg in &ctx.op(body_op).operands {
-                if let Some(producer) = ctx.defining_op(arg) {
-                    let producer_block = ctx.op(producer).block;
-                    if producer_block != Some(body_block)
-                        && is_pure_view_op(ctx, producer)
-                        && !outer_deps.contains(&producer)
-                    {
-                        outer_deps.push(producer);
+        // CHAIN FIXPOINT (the stage27-m4fin session): the reference's
+        // applyPatternsGreedily converges over the view CHAINS — a
+        // cloned view's own operands (the SubView under a ViewOp) are
+        // outer deps of the CLONE, so the scan repeats until no outer
+        // pure-view dep remains (the fused-constant SubView/View chain
+        // over the NCE task's region — the single-round form left the
+        // SubViews outside, and the multi-consumer await broke
+        // ConvertAsyncOpsToTasks' RemoveWait).
+        loop {
+            let mut outer_deps: Vec<OpId> = Vec::new();
+            for &body_op in &ctx.block(body_block).ops {
+                for &arg in &ctx.op(body_op).operands {
+                    if let Some(producer) = ctx.defining_op(arg) {
+                        let producer_block = ctx.op(producer).block;
+                        if producer_block != Some(body_block)
+                            && is_pure_view_op(ctx, producer)
+                            && !outer_deps.contains(&producer)
+                        {
+                            outer_deps.push(producer);
+                        }
                     }
                 }
             }
-        }
-        if outer_deps.is_empty() {
-            continue;
-        }
-        outer_deps.sort_by_key(|&o| ctx.op_index_in_block(o));
+            if outer_deps.is_empty() {
+                break;
+            }
+            outer_deps.sort_by_key(|&o| ctx.op_index_in_block(o));
 
-        // clone each producer at the body start; replace its uses WITHIN
-        // the body block with the clone's results
-        for orig in outer_deps {
-            let (name, operands, attrs, loc, result_types) = {
-                let od = ctx.op(orig);
-                (
-                    od.name.clone(),
-                    od.operands.clone(),
-                    od.attrs.clone(),
-                    od.loc.clone(),
-                    od.results
-                        .iter()
-                        .map(|&v| ctx.value(v).ty.clone())
-                        .collect::<Vec<_>>(),
-                )
-            };
-            let new_op = crate::vpux::ir::create_op_at(
-                ctx,
-                name,
-                operands,
-                result_types,
-                loc,
-                InsertPos::BlockStart(body_block),
-            );
-            ctx.op_mut(new_op).attrs = attrs;
-            for (i, &old) in ctx.op(orig).results.clone().iter().enumerate() {
-                ctx.replace_uses_within_block(old, ctx.op(new_op).results[i], body_block);
+            // clone each producer at the body start; replace its uses
+            // WITHIN the body block with the clone's results
+            for orig in outer_deps {
+                let (name, operands, attrs, loc, result_types) = {
+                    let od = ctx.op(orig);
+                    (
+                        od.name.clone(),
+                        od.operands.clone(),
+                        od.attrs.clone(),
+                        od.loc.clone(),
+                        od.results
+                            .iter()
+                            .map(|&v| ctx.value(v).ty.clone())
+                            .collect::<Vec<_>>(),
+                    )
+                };
+                let new_op = crate::vpux::ir::create_op_at(
+                    ctx,
+                    name,
+                    operands,
+                    result_types,
+                    loc,
+                    InsertPos::BlockStart(body_block),
+                );
+                ctx.op_mut(new_op).attrs = attrs;
+                for (i, &old) in ctx.op(orig).results.clone().iter().enumerate() {
+                    ctx.replace_uses_within_block(old, ctx.op(new_op).results[i], body_block);
+                }
             }
         }
     }

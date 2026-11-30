@@ -796,16 +796,47 @@ pub fn emit_task_sections(ctx: &IrContext) -> TaskSections {
 /// The CMX address an NCEClusterTask operand resolves to — through the
 /// bufferizing NNDMA that produced it (the operand is the DMA's RESULT,
 /// which aliases its output buffer) down to the DeclareBuffer's direct
-/// address.
+/// address. The fused-constant form threads a pure-view chain
+/// (ViewOp ← SubView ← the DMA result — FuseConstants' product): the
+/// SubView contributes its BYTE offset (the static offsets in the
+/// SubView's own element units dotted with the compact strides —
+/// getRootBufferPointer's viewOffset walk, patch_weights_table.cpp:
+/// 305-327 "Only SubViewOp is assumed to contribute to offset change"),
+/// the ViewOp is a pure retype.
 fn nce_operand_addr(ctx: &IrContext, v: ValueId) -> Option<u64> {
     let mut v = v;
-    for _ in 0..4 {
+    let mut view_offset: u64 = 0;
+    for _ in 0..8 {
         match ctx.value(v).def {
             ValueDef::OpResult { op, .. } => {
                 let n = &ctx.op(op).name;
                 if n.dialect == "VPUIP" && n.op == "NNDMA" {
                     // the DMA result aliases its output buffer (operand 1)
                     v = ctx.op(op).operands[1];
+                } else if n.dialect == "VPUIP" && n.op == "SubView" {
+                    // the byte offset: static_offsets . compact strides
+                    // of the subview shape, in the subview's element size
+                    let ty = ctx.value(ctx.op(op).results[0]).ty.clone();
+                    let elem_bytes = ((ty.elem_type.bit_width() as i64 + 7) / 8) as u64;
+                    let offsets = ctx
+                        .get_attr(op, "static_offsets")
+                        .and_then(|a| a.as_int_array())
+                        .map(|a| a.to_vec())
+                        .unwrap_or_default();
+                    let shape = ty.shape.raw();
+                    let mut stride: u64 = 1;
+                    let mut off: u64 = 0;
+                    for i in (0..shape.len()).rev() {
+                        off += (offsets.get(i).copied().unwrap_or(0) as u64) * stride;
+                        stride *= shape[i].max(0) as u64;
+                    }
+                    view_offset += off * elem_bytes;
+                    v = ctx.op(op).operands[0];
+                } else if n.dialect == "VPUIP"
+                    && (n.op == "View" || n.op == "ViewOp" || n.op == "GenericReshape")
+                {
+                    // a pure retype — no offset contribution
+                    v = ctx.op(op).operands[0];
                 } else if n.dialect == "VPURT" && n.op == "DeclareBuffer" {
                     let section = ctx
                         .get_attr(op, "section")
@@ -819,7 +850,8 @@ fn nce_operand_addr(ctx: &IrContext, v: ValueId) -> Option<u64> {
                     if section.contains("CMX") {
                         return Some(
                             crate::vpux::backend::vpux_ip::feasible_allocation::CMX_BASE
-                                + off as u64,
+                                + off as u64
+                                + view_offset,
                         );
                     }
                     return None;
@@ -915,15 +947,40 @@ fn emit_dpu_tasks(
                 DpuPostOp::None
             },
         };
-        // the CMX plan: the operand buffers + the task locations
+        // the CMX plan: the operand buffers + the task locations. The
+        // operand frame (into_frame): [input, weights,
+        // weights_sparsity_map, weight_table, output] — the slots 2/3
+        // exist only on the sparsified form (the ungroup family's
+        // product); the pre-ungroup corpus frame was [input, weights,
+        // weight_table, output]
+        let n_op = operands.len();
+        let (out_slot, table_slot) = if n_op >= 5 { (4, 3) } else { (3, 2) };
         let act_addr = nce_operand_addr(ctx, operands[0])
             .unwrap_or(crate::vpux::backend::vpux_ip::feasible_allocation::CMX_BASE);
-        let odu_addr = nce_operand_addr(ctx, operands[3])
+        let odu_addr = nce_operand_addr(ctx, operands[out_slot])
             .unwrap_or(crate::vpux::backend::vpux_ip::feasible_allocation::CMX_BASE);
         let wt_base = nce_operand_addr(ctx, operands[1])
             .unwrap_or(crate::vpux::backend::vpux_ip::feasible_allocation::CMX_BASE);
-        let kg_table_addr = nce_operand_addr(ctx, operands[2])
+        let kg_table_addr = nce_operand_addr(ctx, operands[table_slot])
             .unwrap_or(crate::vpux::backend::vpux_ip::feasible_allocation::CMX_BASE);
+        // THE FUSED-FORM REGISTER DELTAS (the sparsity-compressed
+        // weights — the golden m4's own form):
+        // - wt_offset = 0x0 STATIC (dpu.cpp:114-129 — the reloc's
+        //   source is the INPUT placeholder, "Using input as source
+        //   just as a placeholder", and NO rela section patches the
+        //   invariant in the golden: the KG data resolves via the
+        //   table words themselves, never via wt_offset);
+        // - wt_dense CLEARED (lower_to_registers.hpp:276 !wtSparse —
+        //   the task's weights carry the compression scheme).
+        let fused = ctx.get_attr(inner, "constantsFused").is_some();
+        let wt_sparse = ctx
+            .defining_op(operands[1])
+            .map(|w| ctx.get_attr(w, "sparsity_compression_num_elems").is_some())
+            .unwrap_or(false)
+            || ctx
+                .get_attr(inner, "sparsity_compression_num_elems")
+                .is_some();
+        let wt_base = if fused { 0 } else { wt_base };
         let invariant_addr = locations
             .location
             .get(&(t, super::task_locations::TaskListKind::DpuInvariant))
@@ -945,6 +1002,7 @@ fn emit_dpu_tasks(
             wt_base,
             kg_data_off: 0,
             kg_table_addr,
+            wt_sparse,
         };
         // the barrier masks (the task's wait/update segments over the
         // ConfigureBarrier real ids)
@@ -998,63 +1056,95 @@ fn emit_dpu_tasks(
         // THE PACKED FORM (the golden's single-DMA constant — the
         // SparsifyWeights family's product): a sparse weights operand
         // rides a VPUIP.GroupSparseBuffer over the compacted-data and
-        // sparsity-map consts; the constant section carries the FUSED
-        // layout [KG table][compressed data][sparsity map] in that
-        // order (fuse_constants.cpp's getInputsInFusingOrder :125-173
-        // — the table first, the weights, the sparsity map). THE NAMED
-        // GAPS vs the golden's bytes: (1) the KG-table word-0/word-1
-        // pointers are NOT yet patched to the packed layout
-        // (patch_weights_table.cpp's relocateWeightsTablePointers —
-        // the golden's words are CMX-base-relative: OC0 data at
-        // 0x18100 = the fused buffer 0x18000 + the 0x100 post-table
-        // offset, stepping by align16(numElems*2), the zero-tail OCs
-        // all at the data end, the sparsity ptrs at the map base +
-        // 16*oc); (2) the weight path is still TWO DMAs (the fused
-        // form's ONE Copy is the fuse_constants.cpp composition).
-        let weights_const_chain = |op_idx: usize| -> Option<(Vec<u8>, bool)> {
-            let def = ctx.defining_op(operands[op_idx])?;
-            if ctx.op(def).name.dialect != "VPUIP" || ctx.op(def).name.op != "NNDMA" {
-                return None;
-            }
-            let src = ctx.op(def).operands[0];
-            let src_def = ctx.defining_op(src)?;
-            if ctx.op(src_def).name.to_string() == "VPUIP.GroupSparseBuffer" {
-                // the sparse form: data + map consts, in operand order
-                let mut bytes = Vec::new();
-                for &g in &ctx.op(src_def).operands {
-                    let c = ctx.defining_op(g)?;
-                    if ctx.op(c).name.to_string() != "const.Declare" {
-                        return None;
-                    }
-                    match ctx
-                        .get_attr(c, "content_bytes")
-                        .or_else(|| ctx.get_attr(c, "content"))
-                    {
-                        Some(crate::vpux::ir::Attribute::Bytes(b)) => bytes.extend_from_slice(b),
-                        _ => return None,
-                    }
-                }
-                return Some((bytes, true));
-            }
-            if ctx.op(src_def).name.to_string() == "const.Declare" {
-                match ctx
-                    .get_attr(src_def, "content_bytes")
-                    .or_else(|| ctx.get_attr(src_def, "content"))
+        // the constant data: the weight path's DMA source const. THE
+        // FUSED FORM (fuse_constants.cpp's product — the golden m4's
+        // single-DMA 2480-B packed constant): the task's weight_table
+        // operand threads View ← SubView ← the fused NNDMA, whose
+        // input IS the fused const carrying the whole
+        // [KG table][compressed data][sparsity map] blob in
+        // getInputsInFusingOrder order — the section content is that
+        // const's byte window verbatim. The PRE-fusion form (rope-class
+        // chains without a fused task): the per-operand const chains.
+        let table_slot_for_const = table_slot;
+        let fused_const_bytes = || -> Option<Vec<u8>> {
+            let mut v = operands[table_slot_for_const];
+            for _ in 0..8 {
+                let def = ctx.defining_op(v)?;
+                let n = &ctx.op(def).name;
+                if n.dialect == "VPUIP" && (n.op == "View" || n.op == "ViewOp" || n.op == "SubView")
                 {
-                    Some(crate::vpux::ir::Attribute::Bytes(b)) => Some((b.clone(), false)),
-                    _ => None,
+                    v = ctx.op(def).operands[0];
+                } else if n.dialect == "VPUIP" && n.op == "NNDMA" {
+                    let src = ctx.op(def).operands[0];
+                    let c = ctx.defining_op(src)?;
+                    if ctx.op(c).name.to_string() == "const.Declare" {
+                        return match ctx
+                            .get_attr(c, "content_bytes")
+                            .or_else(|| ctx.get_attr(c, "content"))
+                        {
+                            Some(crate::vpux::ir::Attribute::Bytes(b)) => Some(b.clone()),
+                            _ => None,
+                        };
+                    }
+                    return None;
+                } else {
+                    return None;
                 }
-            } else {
-                None
             }
+            None
         };
-        // the fused order: the KG TABLE first, then the sparse
-        // (data+map) blob — [table][data][map]
-        if let Some((weights_bytes, sparse)) = weights_const_chain(1) {
-            if let Some((table_bytes, _)) = weights_const_chain(2) {
-                constant_data.extend_from_slice(&table_bytes);
-                constant_data.extend_from_slice(&weights_bytes);
-                let _ = sparse;
+        if let Some(bytes) = fused_const_bytes() {
+            constant_data.extend_from_slice(&bytes);
+        } else {
+            // the pre-fusion corpus form: the per-operand consts
+            // ([table][weights] / the grouped data+map window)
+            let weights_const_chain = |op_idx: usize| -> Option<(Vec<u8>, bool)> {
+                let def = ctx.defining_op(operands[op_idx])?;
+                if ctx.op(def).name.dialect != "VPUIP" || ctx.op(def).name.op != "NNDMA" {
+                    return None;
+                }
+                let src = ctx.op(def).operands[0];
+                let src_def = ctx.defining_op(src)?;
+                if ctx.op(src_def).name.to_string() == "VPUIP.GroupSparseBuffer" {
+                    // the sparse form: data + map consts, in operand order
+                    let mut bytes = Vec::new();
+                    for &g in &ctx.op(src_def).operands {
+                        let c = ctx.defining_op(g)?;
+                        if ctx.op(c).name.to_string() != "const.Declare" {
+                            return None;
+                        }
+                        match ctx
+                            .get_attr(c, "content_bytes")
+                            .or_else(|| ctx.get_attr(c, "content"))
+                        {
+                            Some(crate::vpux::ir::Attribute::Bytes(b)) => {
+                                bytes.extend_from_slice(b)
+                            }
+                            _ => return None,
+                        }
+                    }
+                    return Some((bytes, true));
+                }
+                if ctx.op(src_def).name.to_string() == "const.Declare" {
+                    match ctx
+                        .get_attr(src_def, "content_bytes")
+                        .or_else(|| ctx.get_attr(src_def, "content"))
+                    {
+                        Some(crate::vpux::ir::Attribute::Bytes(b)) => Some((b.clone(), false)),
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            };
+            // the fused order: the KG TABLE first, then the sparse
+            // (data+map) blob — [table][data][map]
+            if let Some((weights_bytes, sparse)) = weights_const_chain(1) {
+                if let Some((table_bytes, _)) = weights_const_chain(table_slot_for_const) {
+                    constant_data.extend_from_slice(&table_bytes);
+                    constant_data.extend_from_slice(&weights_bytes);
+                    let _ = sparse;
+                }
             }
         }
         let _ = &mut inv_relas;

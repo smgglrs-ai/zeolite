@@ -582,6 +582,7 @@ pub fn build_attn_blob(spec: &AttnSpec) -> Vec<u8> {
         wt_base: proj_cmxB[g].0 - 0x240,
         kg_data_off: 0x240,
         kg_table_addr: proj_cmxB[g].1,
+        wt_sparse: false,
     };
     let mm_h = DpuMatMulSpec {
         m: 1,
@@ -667,6 +668,7 @@ pub fn build_attn_blob(spec: &AttnSpec) -> Vec<u8> {
             wt_base: kv_k_head - 0x240,
             kg_data_off: 0x240,
             kg_table_addr: qk_tab_cmx[head],
+            wt_sparse: false,
         };
         let wait = (1 << B_RQ) | (1 << B_RK) | (1 << B_IN);
         let post = 1u64 << [B_S0, B_S1][head];
@@ -738,6 +740,7 @@ pub fn build_attn_blob(spec: &AttnSpec) -> Vec<u8> {
             wt_base: kv_vt_head - 0x240,
             kg_data_off: 0x240,
             kg_table_addr: pv_tab_cmx[head],
+            wt_sparse: false,
         };
         let wait = (1 << [B_P0, B_P1][head]) | (1 << B_IN);
         let post = 1u64 << [B_PV0, B_PV1][head];
@@ -772,6 +775,7 @@ pub fn build_attn_blob(spec: &AttnSpec) -> Vec<u8> {
             wt_base: proj_cmxB[3].0 - 0x240,
             kg_data_off: 0x240,
             kg_table_addr: proj_cmxB[3].1,
+            wt_sparse: false,
         };
         push_task(
             &cs_h,

@@ -742,6 +742,7 @@ pub fn build_dpu_mm_blob_probe(
                 wt_base: kg_data - 0x240, // KG[0] at wt_base + 0x240 (the golden rule)
                 kg_data_off: 0x240,
                 kg_table_addr: kg_table,
+                wt_sparse: false,
             });
             k_off += chunk;
         }
@@ -1709,6 +1710,7 @@ mod tests {
             wt_base: 0x4022_8000 - 0x240,
             kg_data_off: 0x240,
             kg_table_addr: 0x4022_8000,
+            wt_sparse: false,
         };
         let task = DpuTaskCfg {
             inv_idx: 0,

@@ -58,11 +58,14 @@ impl Pass for PropagateSparsityCompressionPass {
             let out = ctx.op(c).results[0];
             // the user must be the VPUIP.GroupSparseBuffer (VPUX_THROW
             // :103-107 "Expected weights user to be a
-            // VPUIP.GroupSparseBuffer op")
-            let group = ctx
-                .users(out)
-                .into_iter()
-                .find(|&u| ctx.op(u).name == OpName::new("VPUIP", "GroupSparseBuffer"));
+            // VPUIP.GroupSparseBuffer op") AND the const must be the
+            // DATA operand — hasSparsifyTransformation (:99-101) holds
+            // only for the sparsified weights const, never the
+            // GetSparsityMap const (the group's second operand)
+            let group = ctx.users(out).into_iter().find(|&u| {
+                ctx.op(u).name == OpName::new("VPUIP", "GroupSparseBuffer")
+                    && ctx.op(u).operands.first() == Some(&out)
+            });
             let Some(group) = group else {
                 continue;
             };
@@ -88,7 +91,8 @@ impl Pass for PropagateSparsityCompressionPass {
 /// stop at NCEClusterTask / func.return, recurse into the users.
 fn propagate_down(ctx: &mut IrContext, op: OpId) {
     let n = ctx.op(op).name.clone();
-    if (n.dialect == "VPUIP" && n.op == "NCEClusterTask") || (n.dialect == "func" && n.op == "return")
+    if (n.dialect == "VPUIP" && n.op == "NCEClusterTask")
+        || (n.dialect == "func" && n.op == "return")
     {
         return;
     }
