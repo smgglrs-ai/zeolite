@@ -2650,7 +2650,7 @@ OUR translations, not missing passes:
   the reference build identity).
 - 887 test lines green, fmt, zeolite blob sha256 795525b2..c96
   unchanged, goldens untouched.
-<<<<<<< HEAD
+
 ## Stage 27-m4dpu (2026-11-30, branch stage27-m4dpu) — THE m4 SW-vs-DPU ROUTING CLOSED
 
 The gate session's last named divergence (m4's compute task taking the
@@ -2683,7 +2683,6 @@ fusion through the NCE-rooted alias (FuseLastCopy's named gap — the
 51->39/39->24 re-pinned (pre-existing merge drift, verified on the
 clean tree). 887 test lines green, fmt, zeolite blob sha256
 795525b2..c96 unchanged, goldens untouched.
-=======
 ## Stage 27-vpup2 (2026-11-30, branch stage27-vpup2) — the two VPU-dialect passes land
 
 - **ConvertOpToDMAForPerformantExecution TRANSLATED** (corpus firing
@@ -2722,4 +2721,64 @@ clean tree). 887 test lines green, fmt, zeolite blob sha256
   derivation. 838 lib test lines green, fmt, zeolite blob sha256
   795525b2..c96 unchanged, goldens untouched. Report:
   docs/vpux-dma-nce-passes-report.md.
->>>>>>> stage27-vpup2
+
+## Stage 27-sparse (2026-11-30, branch stage27-sparse) — SparsifyWeights + RecomputeSparsityPtrs land (the VPU-dialect half of the compressed-weight family); the golden m4's packed constant decoded
+
+The m4 blob diff's owner A, shared blocker for m4/mnist-12/zdec2 —
+the per-OC compressed weights and the packed single-DMA constant.
+Report: docs/vpux-sparsifyweights-report.md.
+
+- **VPU.SparsifyWeights TRANSLATED** (sparsify_weights.rs,
+  sparsify_weights.cpp 424 l): the candidate walk + the RATIO strategy
+  at the createSparsifyWeightsPass defaults (0.0625 float / 0.125 int,
+  sparsity_strategy.hpp:22-23) + countNonSparseElementsPerOC 1:1
+  (utils/sparsity.cpp:43-120 — the f16 iszero class, the
+  declared-order reader) + getSparsityRatio (nce_sparsity.cpp:391-421)
+  + the rewrite's three ops (the compacted-data const —
+  Const::SparsifyAttr materialized, const/attributes/sparsify.cpp:
+  126-186, per-OC align16 zero pad; the sparsity-map const —
+  GetSparsityMapAttr materialized, get_sparsity_map.cpp:23-59; the
+  VPU.GroupSparseTensor carrying the SparsityCompressionAttr fields).
+  The fragmentation block and the IDU-autopad skip DERIVED dead
+  (computeOpCount > 350; hasAutoPaddingIDU false,
+  config_option_utils.cpp:47-49).
+- **VPU.RecomputeSparsityPtrs TRANSLATED** (recompute_sparsity_ptrs.rs,
+  131 l): the map-row sparsity-pointer steps through the
+  already-translated patchWeightsTableSparsityPtrs; the
+  canAutopadOutput arm derived dead (hasAutoPaddingODU false).
+- **The bufferize arm**: VPU.GroupSparseTensor → VPUIP.GroupSparseBuffer
+  (bufferize_vpu_ops_interface.cpp:476-494) + the NCE ungroup
+  (createNCEClusterTask's getIndividualBuffers :267-279 — the task's
+  weights + weights_sparsity_map operands, the compression scheme
+  riding the task). The emitter carries the FUSED constant layout
+  [KG table][compressed data][sparsity map] — m4's
+  buffer.Constant.0.constant is now the golden's exact 2480 B.
+- **THE GOLDEN m4 PACKED CONSTANT DECODED** (the report's (b) table —
+  every word): word0 = CMX-base-relative per-OC data addresses
+  (fused-buffer offset 0x18000 + the 0x100 post-table offset +
+  align16(numElems·2) steps, the zero-tail OCs at the data end), word1
+  = the map base + 16·oc, inv wt_offset = 0 (static, the input-
+  placeholder reloc never emitted), var weight_start = the table's CMX
+  address, wt_dense CLEARED. THE OPTION MIS-RESOLUTION CORRECTED:
+  enableWeightsSparsity is TRUE on the backend too
+  (core/public_options.hpp:66-67 — FlattenSparseWeightsTypes RUNS);
+  the int4-derivation cross-check: same table shape, the word0/word1
+  ABSOLUTE-address convention pinned (the generator's wt_offset
+  convention was NOT the vpux chain's).
+- THE GATES: mnist-12 FIRES the compression (3 GroupSparseTensor
+  forms — the EAC IC padding is zero weight data) and JOINS
+  m4/rope/gqa-rot at VPU.TilingStrategyAssignment; zdec2's convs
+  DECLINE the ratio (0 sparsified, derived) and advance to
+  VPU.DetectInPlaceEltwise; the m4 flip probe advances to
+  DetectInPlaceEltwise. Rope byte-identical (66224 B), the 18-section
+  byte-exact set unchanged, `zeolite blob` sha256 795525b2..c96
+  unchanged, goldens untouched.
+- THE REMAINDER (owner A's emitter side, precisely specified): the
+  VPUIP.FuseConstants backend pass (the fused const + ONE Copy + the
+  SubView/View chain — moves the FeasibleAllocation offsets to the
+  golden's), VPUIP.PatchWeightsTable (the relocateWeightsTablePointers
+  semantics tabled in the report), the emitter's register deltas
+  (wt_dense clear, wt_offset 0, weight_start, the 1-DMA form),
+  FlattenSparseWeightsTypes, zdec2's DetectInPlaceEltwise, and owner B
+  (FuseLastCopy's NCE-rooted alias arm) untouched. 904 test lines
+  green, fmt clean.

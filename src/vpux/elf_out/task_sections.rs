@@ -994,25 +994,67 @@ fn emit_dpu_tasks(
         // 56-75 — the act_offset[0] and odu_ac_base relocs); the direct
         // CMX addresses ride the static words (the golden's own form —
         // its act words carry 0x189c0-class absolute lows)
-        // the constant data: the weight-path const.Declare contents
-        // (filter + weights table), in operand order — the golden's
-        // sparsify-packed single blob is the named remainder
-        for &op_idx in [1usize, 2usize].iter() {
-            if let Some(def) = ctx.defining_op(operands[op_idx]) {
-                if ctx.op(def).name.dialect == "VPUIP" && ctx.op(def).name.op == "NNDMA" {
-                    // the DMA's source operand holds the const
-                    let src = ctx.op(def).operands[0];
-                    if let Some(c) = ctx.defining_op(src) {
-                        if ctx.op(c).name.to_string() == "const.Declare" {
-                            if let Some(crate::vpux::ir::Attribute::Bytes(b)) = ctx
-                                .get_attr(c, "content_bytes")
-                                .or_else(|| ctx.get_attr(c, "content"))
-                            {
-                                constant_data.extend_from_slice(b);
-                            }
-                        }
+        // the constant data: the weight-path const.Declare contents.
+        // THE PACKED FORM (the golden's single-DMA constant — the
+        // SparsifyWeights family's product): a sparse weights operand
+        // rides a VPUIP.GroupSparseBuffer over the compacted-data and
+        // sparsity-map consts; the constant section carries the FUSED
+        // layout [KG table][compressed data][sparsity map] in that
+        // order (fuse_constants.cpp's getInputsInFusingOrder :125-173
+        // — the table first, the weights, the sparsity map). THE NAMED
+        // GAPS vs the golden's bytes: (1) the KG-table word-0/word-1
+        // pointers are NOT yet patched to the packed layout
+        // (patch_weights_table.cpp's relocateWeightsTablePointers —
+        // the golden's words are CMX-base-relative: OC0 data at
+        // 0x18100 = the fused buffer 0x18000 + the 0x100 post-table
+        // offset, stepping by align16(numElems*2), the zero-tail OCs
+        // all at the data end, the sparsity ptrs at the map base +
+        // 16*oc); (2) the weight path is still TWO DMAs (the fused
+        // form's ONE Copy is the fuse_constants.cpp composition).
+        let weights_const_chain = |op_idx: usize| -> Option<(Vec<u8>, bool)> {
+            let def = ctx.defining_op(operands[op_idx])?;
+            if ctx.op(def).name.dialect != "VPUIP" || ctx.op(def).name.op != "NNDMA" {
+                return None;
+            }
+            let src = ctx.op(def).operands[0];
+            let src_def = ctx.defining_op(src)?;
+            if ctx.op(src_def).name.to_string() == "VPUIP.GroupSparseBuffer" {
+                // the sparse form: data + map consts, in operand order
+                let mut bytes = Vec::new();
+                for &g in &ctx.op(src_def).operands {
+                    let c = ctx.defining_op(g)?;
+                    if ctx.op(c).name.to_string() != "const.Declare" {
+                        return None;
+                    }
+                    match ctx
+                        .get_attr(c, "content_bytes")
+                        .or_else(|| ctx.get_attr(c, "content"))
+                    {
+                        Some(crate::vpux::ir::Attribute::Bytes(b)) => bytes.extend_from_slice(b),
+                        _ => return None,
                     }
                 }
+                return Some((bytes, true));
+            }
+            if ctx.op(src_def).name.to_string() == "const.Declare" {
+                match ctx
+                    .get_attr(src_def, "content_bytes")
+                    .or_else(|| ctx.get_attr(src_def, "content"))
+                {
+                    Some(crate::vpux::ir::Attribute::Bytes(b)) => Some((b.clone(), false)),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        };
+        // the fused order: the KG TABLE first, then the sparse
+        // (data+map) blob — [table][data][map]
+        if let Some((weights_bytes, sparse)) = weights_const_chain(1) {
+            if let Some((table_bytes, _)) = weights_const_chain(2) {
+                constant_data.extend_from_slice(&table_bytes);
+                constant_data.extend_from_slice(&weights_bytes);
+                let _ = sparse;
             }
         }
         let _ = &mut inv_relas;
