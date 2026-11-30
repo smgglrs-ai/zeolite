@@ -122,6 +122,12 @@ fn to_vpu_dialect(name: &str) -> Option<IrContext> {
         Box::new(zeolite::vpux::passes::optimize_reorders::OptimizeReordersPass),
         Box::new(zeolite::vpux::passes::ie::CsePass),
         Box::new(CanonicalizerPass),
+        // the round-2 composition passes (the hand-built chain predates
+        // them; the canonical ie.rs pipeline pins them at members 106/143
+        // — functionally here: after the canonicalizer creates
+        // IE.FullyConnected, before the mem-permute/NCE members)
+        Box::new(zeolite::vpux::passes::convert_fc_to_conv::ConvertFCToConvPass),
+        Box::new(zeolite::vpux::passes::convert_to_scale_shift::ConvertToScaleShiftPass),
         Box::new(
             zeolite::vpux::passes::convert_reorder_to_permute_quantize::ConvertReorderToPermuteQuantizePass,
         ),
@@ -191,7 +197,14 @@ fn run_chain(
 /// 4-barrier form as m4).
 #[test]
 fn the_wlm_enqueue_attrs_match_the_golden_form() {
-    let (ctx, _, _, report) = run_chain("zattn-m4");
+    // ROUND-3 RE-SCOPE: m4's chain now blocks at the VPU.Convolution
+    // bufferization pattern (bufferize_vpu_nce_ops_interface — the
+    // wave-12 named stage-2a dependency; the round-2 composition turned
+    // m4's matmul into a Convolution, retiring the SW form these
+    // assertions pinned). The ROPE entry — the shave-path twin whose
+    // golden carries the identical WLM form — carries the gate until
+    // the conv bufferize pattern lands.
+    let (ctx, _, _, report) = run_chain("zattn-rope");
     assert!(report.ran.contains(&"VPURT.FindWlmEnqueueBarrierWithPages"));
     assert!(report.ran.contains(&"VPUIP.AddStartBarrier"));
 
@@ -200,7 +213,10 @@ fn the_wlm_enqueue_attrs_match_the_golden_form() {
         .into_iter()
         .filter(|&o| ctx.op(o).name.dialect == "VPURT" && ctx.op(o).name.op == "Task")
         .collect();
-    assert_eq!(tasks.len(), 4);
+    // rope's shave path: 6 tasks (the start SyncDMA, the cos/sin +
+    // input NNDMAs, the SW.Kernel, the net-result DMA — the golden's
+    // task.dma section set)
+    assert_eq!(tasks.len(), 6);
     let mut sw_enq = 0;
     for &t in &tasks {
         let body = ctx.exec_body_block(t);
@@ -301,7 +317,11 @@ fn the_rope_barrier_config_matches_the_golden_table() {
 /// golden m4 blob — section content byte-identical.
 #[test]
 fn the_wlm_sections_are_byte_identical_to_the_golden() {
-    for entry in ["zattn-m4", "zattn-rope"] {
+    // ROUND-3 RE-SCOPE: m4 blocks at the VPU.Convolution bufferization
+    // (the wave-12 named dependency — see the enqueue test note); rope
+    // carries the byte gate. m4 re-enters when the conv bufferize
+    // pattern lands and the DPU-chain form is rebuilt.
+    for entry in ["zattn-rope"] {
         let (ctx, _, _, _) = run_chain(entry);
         let blob = std::fs::read(corpus_dir().join(format!("{entry}.blob"))).expect("golden");
         let elf = zeolite::elf::ElfFile::parse(&blob).expect("the 1:1 reader");

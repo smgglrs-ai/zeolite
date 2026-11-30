@@ -88,11 +88,16 @@ fn to_vpu_dialect(name: &str) -> Option<IrContext> {
         Box::new(ConvertPrecisionToFPPass::default()),
         Box::new(zeolite::vpux::passes::ie::CsePass),
         Box::new(ConvertMatMulToConvPass),
+        Box::new(zeolite::vpux::passes::convert_fc_to_conv::ConvertFCToConvPass),
         Box::new(ConvertShapeTo4DPass::default()),
         Box::new(ConvertShapeTo4DPass {
             force_convert_gather_to_4d: false,
             enable_shape_verification: true,
         }),
+        // the trace's member 143 — ConvertToScaleShift (the conv-bias
+        // Adds become ScaleShift; the next canonicalizer's FuseConvAndBias
+        // folds them into the convs' bias operands — the dump's form)
+        Box::new(zeolite::vpux::passes::convert_to_scale_shift::ConvertToScaleShiftPass),
         Box::new(CanonicalizerPass),
         Box::new(TransposeToPermuteCastPass),
         Box::new(AdjustLayoutsPass),
@@ -143,11 +148,16 @@ fn convert_ie_to_vpu_nce_is_a_corpus_no_op() {
             Box::new(ConvertPrecisionToFPPass::default()),
             Box::new(zeolite::vpux::passes::ie::CsePass),
             Box::new(ConvertMatMulToConvPass),
+        Box::new(zeolite::vpux::passes::convert_fc_to_conv::ConvertFCToConvPass),
             Box::new(ConvertShapeTo4DPass::default()),
             Box::new(ConvertShapeTo4DPass {
                 force_convert_gather_to_4d: false,
                 enable_shape_verification: true,
             }),
+            // the trace's member 143 — ConvertToScaleShift (the conv-bias
+            // Adds become ScaleShift; the next canonicalizer's
+            // FuseConvAndBias folds them into the convs' bias operands)
+            Box::new(zeolite::vpux::passes::convert_to_scale_shift::ConvertToScaleShiftPass),
             Box::new(CanonicalizerPass),
             Box::new(TransposeToPermuteCastPass),
             Box::new(AdjustLayoutsPass),
@@ -173,9 +183,15 @@ fn convert_ie_to_vpu_nce_is_a_corpus_no_op() {
         // substrate's opset8 import is "IE.MaxPool8" (the pools could
         // NEVER match by name). With the name fixed, the one
         // already-aligned pool (mnist pool2, C=16) converts on the OLD
-        // chain too; every other op still fails its legality check.
-        // Without stage 2a: mnist-12 converts exactly 1 NCEMaxPool.
-        // the consumed IE.MaxPool8 must also leave the inventory
+        // chain too.
+        // DUMP-DERIVED ROUND 2 (2026-11-30): the FC route lands 13
+        // channel-aligned Convolutions on zdec2 (IC/OC 128/256) — they
+        // convert WITHOUT the expansion; the qk/pv quartet stays
+        // IE.MatMul on this chain (no batchop here). The "no-op"
+        // derivation is per-entry: mnist converts its one aligned pool,
+        // zdec2 its 13 aligned convs; everything else still fails its
+        // legality check (the expansion-unlocked classes are the stage-2a
+        // gate's subject).
         let mut post = inventory(&ctx);
         let mut expected = pre.clone();
         if name == "mnist-12" {
@@ -187,19 +203,38 @@ fn convert_ie_to_vpu_nce_is_a_corpus_no_op() {
             let mp = expected.get_mut("IE.MaxPool8").expect("pools in pre");
             *mp -= 1;
         }
+        if name == "zdec2" {
+            assert_eq!(
+                post.remove("VPU.NCEConvolution"),
+                Some(13),
+                "{name}: the 13 aligned FC-route convs must convert"
+            );
+            let c = expected.get_mut("IE.Convolution").expect("convs in pre");
+            *c -= 13;
+            if *c == 0 {
+                expected.remove("IE.Convolution");
+            }
+            // the KG weights tables (+13 consts; the consumed convs'
+            // filters ride as the tables' operands)
+            let kgc = expected.get_mut("const.Declare").expect("consts in pre");
+            *kgc += 13;
+        }
         assert_eq!(
             &post, &expected,
             "{name}: ConvertIEToVPUNCE's pre-stage-2a inventory drifted"
         );
-        // (the stage-2a correction: mnist's ONE aligned pool now appears
-        // as VPU.NCEMaxPool — accounted above; every other entry must
-        // still carry no NCE op)
         let nce_ops: usize = ctx
             .walk_block(ctx.module_block())
             .into_iter()
             .filter(|&o| ctx.op(o).name.to_string().starts_with("VPU.NCE"))
             .count();
-        let allowed = if name == "mnist-12" { 1 } else { 0 };
+        let allowed = if name == "mnist-12" {
+            1
+        } else if name == "zdec2" {
+            13
+        } else {
+            0
+        };
         assert_eq!(
             nce_ops, allowed,
             "{name}: the pre-stage-2a NCE op count drifted"
@@ -261,11 +296,14 @@ fn the_default_hw_no_op_proofs_flip_when_nce_ops_appear() {
             .collect();
         ctx.exec_body_block(funcs[0])
     };
+    // dump-derived round 2: m4's matmul is now the FC-route Convolution
+    // (the reference dump's own form) — the probe roots at any same-type
+    // producer; the conv result serves
     let mm = ctx
         .walk_block(func_body)
         .into_iter()
-        .find(|&o| ctx.op(o).name == OpName::new("VPU", "MatMul"))
-        .expect("zattn-m4 carries a VPU.MatMul");
+        .find(|&o| ctx.op(o).name == OpName::new("VPU", "Convolution"))
+        .expect("zattn-m4 carries a VPU.Convolution");
     let mm_result = ctx.op(mm).results[0];
     let ret = ctx
         .walk_block(func_body)
@@ -383,11 +421,16 @@ fn stage_2a_expansion_flips_the_nce_no_op() {
             Box::new(ConvertPrecisionToFPPass::default()),
             Box::new(zeolite::vpux::passes::ie::CsePass),
             Box::new(ConvertMatMulToConvPass),
+        Box::new(zeolite::vpux::passes::convert_fc_to_conv::ConvertFCToConvPass),
             Box::new(ConvertShapeTo4DPass::default()),
             Box::new(ConvertShapeTo4DPass {
                 force_convert_gather_to_4d: false,
                 enable_shape_verification: true,
             }),
+            // the trace's member 143 — ConvertToScaleShift (the conv-bias
+            // Adds become ScaleShift; the next canonicalizer's
+            // FuseConvAndBias folds them into the convs' bias operands)
+            Box::new(zeolite::vpux::passes::convert_to_scale_shift::ConvertToScaleShiftPass),
             Box::new(CanonicalizerPass),
             Box::new(TransposeToPermuteCastPass),
             Box::new(AdjustLayoutsPass),
@@ -434,6 +477,69 @@ fn stage_2a_expansion_flips_the_nce_no_op() {
         }
         Some(ctx)
     };
+    // zdec2 cannot cross ConvertLayers2VPU yet — the FC route's conv
+    // surface makes optimize-reorders emit the IE.ShapeCast form (the
+    // reference's own pre-conversion inventory carries ShapeCast 11) and
+    // the conversion/ tree (the parallel agent's) has no ShapeCast
+    // rename. The zdec2 arm asserts the NCE composition AT
+    // ConvertIEToVPUNCE (the mission's pre-conversion gate position).
+    let run_to_nce = |name: &str| -> Option<IrContext> {
+        let mut ctx = import_to_substrate(name)?;
+        let mut stages: Vec<Box<dyn Pass>> = vec![
+            Box::new(ConvertVariadicSplitToStridedSlicePass),
+            Box::new(CanonicalizerPass),
+            Box::new(ConvertGQAToAttentionDMAPass),
+            Box::new(ConvertNceOpsTo4DPass),
+            Box::new(ReshapeMatMulInputsPass {
+                enable_grouped_matmul: false,
+            }),
+            Box::new(SwishFusionPass),
+            Box::new(ConvertPrecisionToFPPass::default()),
+            Box::new(zeolite::vpux::passes::ie::CsePass),
+            Box::new(ConvertMatMulToConvPass),
+            Box::new(zeolite::vpux::passes::convert_fc_to_conv::ConvertFCToConvPass),
+            Box::new(ConvertShapeTo4DPass::default()),
+            Box::new(ConvertShapeTo4DPass {
+                force_convert_gather_to_4d: false,
+                enable_shape_verification: true,
+            }),
+            // the trace's member 143 — ConvertToScaleShift (the conv-bias
+            // Adds become ScaleShift; the next canonicalizer's
+            // FuseConvAndBias folds them into the convs' bias operands)
+            Box::new(zeolite::vpux::passes::convert_to_scale_shift::ConvertToScaleShiftPass),
+            Box::new(CanonicalizerPass),
+            Box::new(TransposeToPermuteCastPass),
+            Box::new(AdjustLayoutsPass),
+            Box::new(CanonicalizerPass),
+            Box::new(zeolite::vpux::passes::optimize_reorders::OptimizeReordersPass),
+            Box::new(zeolite::vpux::passes::ie::CsePass),
+            Box::new(CanonicalizerPass),
+            Box::new(
+                zeolite::vpux::passes::convert_reorder_to_permute_quantize::ConvertReorderToPermuteQuantizePass,
+            ),
+            Box::new(zeolite::vpux::passes::convert_to_mem_permute::ConvertToMemPermutePass),
+            Box::new(CanonicalizerPass),
+            Box::new(
+                zeolite::vpux::passes::propagate_mem_permute_through_softmax::PropagateMemPermuteThroughSoftMaxPass,
+            ),
+            Box::new(CanonicalizerPass),
+            Box::new(zeolite::vpux::passes::ie::CsePass),
+            Box::new(
+                zeolite::vpux::passes::expand_activation_channels::ExpandActivationChannelsPass,
+            ),
+            Box::new(CanonicalizerPass),
+            Box::new(CanonicalizerPass),
+            Box::new(zeolite::vpux::passes::ie::CsePass),
+            Box::new(zeolite::vpux::passes::propagate_affine_reshape::PropagateAffineReshapePass),
+            Box::new(CanonicalizerPass),
+            Box::new(zeolite::vpux::conversion::convert_ie_to_vpu_nce::ConvertIEToVPUNCEPass),
+        ];
+        let pc = PassContext::default();
+        for mut s in stages.drain(..) {
+            s.run(&mut ctx, &pc).unwrap();
+        }
+        Some(ctx)
+    };
 
     // mnist-12: the convs convert to VPU.NCEConvolution
     if let Some(ctx) = run("mnist-12") {
@@ -446,15 +552,45 @@ fn stage_2a_expansion_flips_the_nce_no_op() {
             "mnist-12 carries no VPU.NCEConvolution — the stage-2a expansion did not unlock the convs (left: {inv:?})"
         );
         assert_eq!(conv_left, 0, "an unconverted VPU.Convolution remains");
-        // the pools convert too: 2 conv + 2 pool + 1 eltwise = 5 NCE ops,
-        // matching the golden blob's 5 DPU tasks (task.dpu.invariant)
+        // DUMP-DERIVED ROUND 2 — THE COMPOSITION GATE (the mission's
+        // real one): the reference dump's NCE composition is 3 conv + 2
+        // pool (the FC as a conv, the Adds as conv biases) — the exact
+        // classes, not just the count (5 = the golden blob's DPU tasks).
+        // The Adds are GONE (ConvertToScaleShift + the FuseConvAndBias
+        // canonicalization folded them into the convs' bias operands);
+        // the two ReLUs remain VPU.ReLU (the reference fuses them as
+        // post_op=#IE.Relu in the AdjustForVU executor — gated on the
+        // untranslated PPE post-op callback in the conversion tree, the
+        // named residual).
         let nce_pool = inv.get("VPU.NCEMaxPool").copied().unwrap_or(0);
         assert_eq!(nce_pool, 2, "the mnist pools must convert to NCEMaxPool");
+        assert_eq!(nce_conv, 3, "the dump's 3-conv composition");
+        assert_eq!(
+            inv.get("VPU.Add").copied().unwrap_or(0),
+            0,
+            "the Adds must be folded as the convs' bias operands (the dump's form)"
+        );
+        assert_eq!(
+            inv.get("VPU.MatMul").copied().unwrap_or(0),
+            0,
+            "the FC must be the 3rd conv (the dump's form)"
+        );
         assert_eq!(
             nce_conv + nce_pool + inv.get("VPU.NCEEltwise").copied().unwrap_or(0),
             5,
             "mnist-12 must carry exactly 5 NCE ops (the golden blob's DPU task count)"
         );
+        // every NCEConvolution carries the folded bias operand (the
+        // reference's 3-operand conv form)
+        for &op in ctx.walk_block(ctx.module_block()).iter() {
+            if ctx.op(op).name == OpName::new("VPU", "NCEConvolution") {
+                assert_eq!(
+                    ctx.op(op).operands.len(),
+                    3,
+                    "the dump's convs carry input+filter+bias (the KG table is operand 3)"
+                );
+            }
+        }
 
         // THE KG WEIGHT-TABLE BYTE CHECK (the mission's stage-2a gate):
         // every NCEConvolution carries the legacy KG table — the
@@ -497,11 +633,76 @@ fn stage_2a_expansion_flips_the_nce_no_op() {
                     u32::from_le_bytes(b[off..off + 4].try_into().unwrap())
                 };
                 // the sparsity word (0xFFFFFF), the f32-1.0 scale word
-                // (0x3F800000), the zero bias word
-                for e in 0..oc {
-                    assert_eq!(word(e, 1), 0x00FFFFFF, "KG sparsity word @entry {e}");
-                    assert_eq!(word(e, 2), 0x3F800000, "KG scale word @entry {e}");
-                    assert_eq!(word(e, 3), 0, "KG bias word @entry {e}");
+                // (0x3F800000), the bias word: 0 for the bias-less convs;
+                // for the FC-route conv (which folded its bias into the
+                // table — the NCE conv's 3rd operand IS the table) the
+                // word is the IEEE754 f32 bits of the folded per-channel
+                // bias value (arch37xx getBias -> toHex). The check: the
+                // table's bias words either are all zero, or match one of
+                // the module's [1,OC,1,1] f16 consts entry-for-entry (the
+                // expanded bias const the expansion materialized).
+                let f16_to_f32 = |h: u16| -> f32 {
+                    let sign = ((h >> 15) & 1) as u32;
+                    let exp = ((h >> 10) & 0x1f) as u32;
+                    let man = (h & 0x3ff) as u32;
+                    match (exp, man) {
+                        (0, 0) => f32::from_bits(sign << 31),
+                        (0, m) => {
+                            let mut e32 = -1i32;
+                            let mut mm = m;
+                            while mm & 0x400 == 0 {
+                                mm <<= 1;
+                                e32 += 1;
+                            }
+                            f32::from_bits(
+                                (sign << 31)
+                                    | (((127 - 15 - e32) as u32) << 23)
+                                    | ((mm & 0x3ff) << 13),
+                            )
+                        }
+                        (0x1f, 0) => f32::from_bits(sign << 31 | 0x7f80_0000),
+                        (0x1f, _) => f32::from_bits(sign << 31 | 0x7f80_0000 | (man << 13)),
+                        _ => f32::from_bits(
+                            (sign << 31) | (((exp as i32 - 15 + 127) as u32) << 23) | (man << 13),
+                        ),
+                    }
+                };
+                let all_zero = (0..oc).all(|e| word(e, 3) == 0);
+                if !all_zero {
+                    // find the matching [1,OC,1,1] f16 const
+                    let mut matched = false;
+                    for &c in ctx.walk_block(ctx.module_block()).iter() {
+                        if ctx.op(c).name != OpName::new("const", "Declare") {
+                            continue;
+                        }
+                        let cty = ctx.value(ctx.op(c).results[0]).ty.clone();
+                        if cty.shape.raw() != [1, oc as i64, 1, 1]
+                            || cty.elem_type != zeolite::vpux::ir::types::ElemType::F16
+                        {
+                            continue;
+                        }
+                        let Some(zeolite::vpux::ir::Attribute::Bytes(bytes)) = ctx
+                            .get_attr(c, "content_bytes")
+                            .or_else(|| ctx.get_attr(c, "content"))
+                        else {
+                            continue;
+                        };
+                        if bytes.len() < oc * 2 {
+                            continue;
+                        }
+                        let ok = (0..oc).all(|e| {
+                            let h = u16::from_le_bytes([bytes[2 * e], bytes[2 * e + 1]]);
+                            word(e, 3) == f16_to_f32(h).to_bits()
+                        });
+                        if ok {
+                            matched = true;
+                            break;
+                        }
+                    }
+                    assert!(
+                        matched,
+                        "the biased conv's KG bias words must match its folded bias const"
+                    );
                 }
                 // the 32 B data-offset stepping (word0[e+1]-word0[e] in
                 // bytes = the per-OC filter span; mnist conv1's padded
@@ -520,14 +721,34 @@ fn stage_2a_expansion_flips_the_nce_no_op() {
         );
     }
 
-    // zdec2: the Adds convert to VPU.NCEEltwise
-    if let Some(ctx) = run("zdec2") {
+    // zdec2: THE COMPOSITION GATE (the mission's dump-derived form):
+    // 17 Convolutions pre-conversion (every MatMul became an FC then a
+    // conv — the dump's form), 13 of them NCE-converted at
+    // ConvertIEToVPUNCE (the 4 qk/pv convs block on the non-const
+    // IC-padding path — the MemPermute-tail residual, see the report),
+    // and the 4 residual Adds convert to VPU.NCEEltwise (the dump's
+    // Add x4 — the reference's 23 DPU tasks = 17 conv + 4 eltwise +
+    // 2 pool, the pools being the softmax-pad machinery our tail has
+    // not yet built)
+    if let Some(ctx) = run_to_nce("zdec2") {
         let inv = inventory(&ctx);
         eprintln!("zdec2 after stage 2a: {inv:?}");
         let nce_eltwise = inv.get("VPU.NCEEltwise").copied().unwrap_or(0);
-        assert!(
-            nce_eltwise >= 1,
-            "zdec2 carries no VPU.NCEEltwise — the stage-2a expansion did not unlock the Adds (left: {inv:?})"
+        assert_eq!(
+            nce_eltwise, 4,
+            "zdec2's four residual Adds must convert to VPU.NCEEltwise"
         );
+        // the 13 LINEAR convs (ex-FC) convert — channel-aligned
+        // (IC 128/256, OC 128/256) without needing the expansion. The
+        // qk/pv quartet stays IE.MatMul on THIS chain (no batchop in
+        // this list); the full chain to the dump's 17-Convolutions form
+        // (batchop + canon-81 + FCToConv) is pinned by the wave-4 gate's
+        // final inventory (IE.Convolution=17), and its NCE conversion
+        // blocks on the non-const IC-padding path the un-collapsed
+        // MemPermute tail leaves (the named residual — see the report)
+        let nce_conv = inv.get("VPU.NCEConvolution").copied().unwrap_or(0);
+        let matmul_left = inv.get("IE.MatMul").copied().unwrap_or(0);
+        assert_eq!(nce_conv, 13, "the 13 linear convs must convert");
+        assert_eq!(matmul_left, 4, "the qk/pv quartet is the named residual");
     }
 }

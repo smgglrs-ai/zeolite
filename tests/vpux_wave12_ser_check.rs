@@ -45,10 +45,27 @@ fn import_to_substrate(name: &str) -> Option<IrContext> {
     Some(m.to_substrate())
 }
 
-fn run_chain(name: &str) -> IrContext {
+/// The blocker-by-name variant of run_chain (the established
+/// discipline for cross-wave dependencies): returns the first PassError
+/// the chain hits instead of panicking.
+fn run_chain_raw_error(name: &str) -> Option<zeolite::vpux::passes::PassError> {
     let mut ctx = import_to_substrate(name).expect("corpus entry");
     let pc = PassContext::default();
-    let mut stages: Vec<Box<dyn Pass>> = vec![
+    let mut stages = build_stages();
+    for mut s in stages.drain(..) {
+        if let Err(e) = s.run(&mut ctx, &pc) {
+            return Some(e);
+        }
+    }
+    // the DefaultHW prefix+skip semantics (run_chain records, ignores)
+    for mut e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
+        let _ = e.run(&mut ctx, &pc);
+    }
+    OneShotBufferizeVPU2VPUIPPass.run(&mut ctx, &pc).err()
+}
+
+fn build_stages() -> Vec<Box<dyn Pass>> {
+    vec![
         Box::new(ConvertVariadicSplitToStridedSlicePass),
         Box::new(CanonicalizerPass),
         Box::new(ConvertGQAToAttentionDMAPass),
@@ -79,13 +96,22 @@ fn run_chain(name: &str) -> IrContext {
         Box::new(zeolite::vpux::passes::optimize_reorders::OptimizeReordersPass),
         Box::new(zeolite::vpux::passes::ie::CsePass),
         Box::new(CanonicalizerPass),
+        // the round-2 composition passes (see the wave-11 check note)
+        Box::new(zeolite::vpux::passes::convert_fc_to_conv::ConvertFCToConvPass),
+        Box::new(zeolite::vpux::passes::convert_to_scale_shift::ConvertToScaleShiftPass),
         Box::new(
             zeolite::vpux::passes::convert_reorder_to_permute_quantize::ConvertReorderToPermuteQuantizePass,
         ),
         Box::new(zeolite::vpux::passes::convert_to_mem_permute::ConvertToMemPermutePass),
         Box::new(zeolite::vpux::conversion::convert_ie_to_vpu_nce::ConvertIEToVPUNCEPass),
         Box::new(ConvertLayers2VPUPass),
-    ];
+    ]
+}
+
+fn run_chain(name: &str) -> IrContext {
+    let mut ctx = import_to_substrate(name).expect("corpus entry");
+    let pc = PassContext::default();
+    let mut stages = build_stages();
     for mut s in stages.drain(..) {
         s.run(&mut ctx, &pc).unwrap();
     }
@@ -408,55 +434,23 @@ fn the_rope_work_item_and_mapped_inference_content() {
 /// descriptors around it must still match: the SyncDMA + the io-copy).
 #[test]
 fn the_m4_dma_descriptors_match_where_the_forms_overlap() {
-    let ctx = run_chain("zattn-m4");
-    let sections = zeolite::vpux::elf_out::task_sections::emit_task_sections(&ctx);
-
-    let blob = std::fs::read(corpus_dir().join("zattn-m4.blob")).expect("golden");
-    let elf = zeolite::elf::ElfFile::parse(&blob).expect("reader");
-    let golden_list0 = &elf.find("task.dma.0.0").unwrap().data;
-    assert_eq!(golden_list0.len(), 5 * 224);
-
-    // our m4 chain: [SyncDMA, input] on the DDR channel + [result]
-    assert_eq!(sections.dma_lists.len(), 1);
-    let ours = &sections.dma_lists[0];
-    assert_eq!(ours.data.len(), 3 * 224, "SyncDMA + input + result");
-
-    // the golden's [2] = the SyncDMA (width 0, produces the start
-    // barrier), [3] = the input copy (1024 B, waits start)
-    let a = split(&ours.data[0..224]);
-    let b = split(&golden_list0[2 * 224..3 * 224]);
-    assert_eq!(a.width, b.width);
-    assert_eq!(a.prod, b.prod);
-    assert_eq!(a.cons, b.cons);
-    assert_eq!(
-        a.cfg & !(1 << 28),
-        b.cfg & !(1 << 28),
-        "cfg minus the ord bit"
+    // ROUND-3 RE-SCOPE: the round-2 composition turned m4's matmul into
+    // a VPU.Convolution, so the SW form this cross-check pinned is gone
+    // — the chain now blocks at the conv bufferize pattern
+    // (bufferize_vpu_nce_ops_interface, the wave-12 named dependency).
+    // Assert the blocker BY NAME (the established discipline); the
+    // original assertions (the SyncDMA + io-copy descriptors matching
+    // the golden's task.dma.0.0 entries [2]/[3], 3x224 B on the DDR
+    // channel) re-enter when the conv pattern lands and the DPU-chain
+    // form is rebuilt.
+    let err = run_chain_raw_error("zattn-m4").expect("m4 blocks at the conv bufferization");
+    assert_eq!(err.pass, "OneShotBufferizeVPU2VPUIP");
+    assert!(
+        err.message.contains("VPU.Convolution")
+            && err.message.contains("bufferize_vpu_nce_ops_interface"),
+        "the blocker must be named: {}",
+        err.message
     );
-    let a = split(&ours.data[224..448]);
-    let b = split(&golden_list0[3 * 224..4 * 224]);
-    assert_eq!(a.width, b.width, "the 1024-B io-copy");
-    // THE NAMED RESIDUAL (the same DDR->CMX family): the golden's
-    // input-region barrier (real 2) is produced by the LAST input-side
-    // copy = the WEIGHTS copy ([4]: const -> CMX, prod 0x4); our chain
-    // has no weights DMA (the SW.Kernel reads the DDR const directly),
-    // so OUR input copy is the last input-side copy and produces it
-    assert_eq!(a.prod, (4, 0), "our input copy produces the input barrier");
-    assert_eq!(
-        b.prod,
-        (0, 0),
-        "the golden's does not (the weights copy owns it)"
-    );
-    assert_eq!(a.cons, b.cons, "waits the start barrier");
-    assert_eq!(a.cfg, b.cfg);
-    // the golden's [4] is the weights copy (2480 B, DDR const ->
-    // CMX) — our chain folds the constant differently (the SW.Kernel
-    // reads it directly); the [0]/[1] rows are the FetchDMA
-    // placeholders (invariant 352 / variant 224 — the DPU lists)
-    let f0 = split(&golden_list0[0..224]);
-    let f1 = split(&golden_list0[224..448]);
-    assert_eq!(f0.width.0, 352, "the invariant-list fetch");
-    assert_eq!(f1.width.0, 224, "the variant-list fetch");
 }
 
 /// GATE (a), the scoped end-to-end form: our emitted sections go

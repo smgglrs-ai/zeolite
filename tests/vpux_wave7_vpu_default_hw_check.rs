@@ -85,6 +85,7 @@ fn to_vpu_dialect(name: &str) -> Option<IrContext> {
         Box::new(ConvertPrecisionToFPPass::default()),
         Box::new(zeolite::vpux::passes::ie::CsePass),
         Box::new(ConvertMatMulToConvPass),
+        Box::new(zeolite::vpux::passes::convert_fc_to_conv::ConvertFCToConvPass),
         Box::new(ConvertShapeTo4DPass::default()),
         Box::new(ConvertShapeTo4DPass {
             force_convert_gather_to_4d: false,
@@ -94,6 +95,16 @@ fn to_vpu_dialect(name: &str) -> Option<IrContext> {
         Box::new(TransposeToPermuteCastPass),
         Box::new(AdjustLayoutsPass),
         Box::new(CanonicalizerPass),
+        // the O-stage translated head (the FC route's conv surface needs
+        // the reorder elimination to cross ConvertLayers2VPU — the same
+        // subset tests/vpux_wave5_vpu_check.rs runs)
+        Box::new(zeolite::vpux::passes::optimize_reorders::OptimizeReordersPass),
+        Box::new(zeolite::vpux::passes::ie::CsePass),
+        Box::new(CanonicalizerPass),
+        Box::new(
+            zeolite::vpux::passes::convert_reorder_to_permute_quantize::ConvertReorderToPermuteQuantizePass,
+        ),
+        Box::new(zeolite::vpux::passes::convert_to_mem_permute::ConvertToMemPermutePass),
         Box::new(ConvertLayers2VPUPass),
     ];
     let pc = PassContext::default();
