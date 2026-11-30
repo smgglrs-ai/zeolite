@@ -2840,3 +2840,51 @@ Report: docs/vpux-m4fin-report.md. The mission's two owners:
   VPU.TilingStrategyAssignment (the cost-model class); zdec2's
   VPU.DetectInPlaceEltwise; gqa-rot's the bufferization members
   (ConvertOpBufferizeModel + the GatherDMA bufferize).
+
+## Stage 28-zdec2 (2026-11-30/12-01, branch stage28-zdec2) — EIGHT MEMBERS: DetectInPlaceEltwise + the tiling family (the ZERO-gap DefaultHW) + the zdec2 Concat unlock + four bufferize owners; m4 crosses the whole chain, gqa-rot crosses OneShotBufferize — docs/vpux-zdec2-report.md
+
+- **VPU.DetectInPlaceEltwise** TRANSLATED 1:1 (detect_in_place_eltwise.rs):
+  the dump-proven zdec2 no-op (BEFORE/AFTER byte-identical — all 4
+  NCEEltwise decline via fitIntoCMX); the pattern's four gates +
+  NCEEltwiseOp::fitIntoCMX complete (the same-operand set, the
+  weight-table slots, getReduceOutputBuffers' single-result arm,
+  calculateAlignedBuffersMemoryRequirement's NPU40XX simulation —
+  now the shared helper) + isCompatibleForInplaceOp.
+- **VPU.TilingStrategyAssignment** TRANSLATED as the decision skeleton
+  (tiling_strategy_assignment.rs): THE FINDING — every attr-setting
+  path is gated BELOW the cost model (the 40XX-empty builtin table,
+  fullSearchSpace off, getTilingMode's CMX fit, the prefetch
+  condition's :371-380 neutral-tile arm); dump-proven no-op; an
+  unfitted op is the LOUD VPUNN boundary. OutputPipelineTiling +
+  ApplyTiling + ConvolutionSplitOverInputChannel +
+  MoveTensorOpsToCMX derived no-ops (the tilingStrategy-attr absence
+  / the tensor-dialect absence) — **the 80-member DefaultHW pipeline
+  has ZERO loud gaps**.
+- **THE ZDEC2 CONCAT UNLOCK**: the IE.Concat -> VPU.Concat DRR rename
+  (td:124-137 — still needed post-round-7, the exit carries
+  VPU.Concat) — zdec2's stage-2a chain COMPLETES ConvertLayers2VPU;
+  THE ORACLE shows zdec2's DefaultHW entry at the REFERENCE'S EXACT
+  EXIT COMPOSITION (NCEConvolution=17 + NCEEltwise=4 + MaxPool=2 +
+  PermuteCast=37).
+- **AdjustForOptimizedLayers** predicate refined with the real decline
+  derivations (dump-proven reference no-op; the hand-route zdec2 stop
+  is the IE-tail residual firing — [8,256,1,1] N=8 Swish, pinned).
+- **The bufferize owners**: ConvertOpBufferizeModel (the SW arm +
+  getKernelImpl's 40XX dispatch + the supportedModes table; the DMA
+  arm LOUD), VPU.GatherDMAOp (the CMX indices copy + the DDR
+  copy-back + the addressing attr), VPU.MaxPoolOp ("max_pool", the
+  front-identity pad), and the mem_perm canonical-name spelling fix
+  (a substrate bug the work exposed). **gqa-rot CROSSES
+  OneShotBufferize** (VPUIP.GatherDMA=2 + SW.Kernel=6 + Copy=7 +
+  alloc=17, oracle-pinned); **zdec2's oracle route advances to
+  VPU.Concat bufferization** ('.as_fc.as_convolution') — the next
+  named owner, then the workloads split (SplitNCEOpsOntoWorkloads +
+  ComputeNCEInputWorkloads — dump-pinned VPU.DPU.Workload regions +
+  minimumHardwareExecutionCost), the VF family (232 dump lines),
+  EfficientIROrder (42 dump lines), and the 23-task blob emission.
+- **The board**: rope + m4 IDENTICAL (m4 now crosses ALL 80 DefaultHW
+  members — the blob unchanged); gqa-rot DefaultHW → the VF family,
+  bufferize CROSSED; mnist/zdec2 (hand route) → EfficientIROrder;
+  zdec2 (oracle route) → the Concat bufferize. All suites green,
+  fmt clean, `zeolite blob` sha256 795525b2..c96 unchanged, goldens
+  untouched.
