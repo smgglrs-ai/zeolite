@@ -432,6 +432,10 @@ fn stage_2a_expansion_flips_the_nce_no_op() {
             // FuseConvAndBias folds them into the convs' bias operands)
             Box::new(zeolite::vpux::passes::convert_to_scale_shift::ConvertToScaleShiftPass),
             Box::new(CanonicalizerPass),
+            // member 165 — the AdjustForVU rewriter executor's
+            // fuse-activation-ops set (dump-derived round 3): the mnist
+            // ReLUs become post_op = #IE.Relu<> on the convs
+            Box::new(zeolite::vpux::passes::fuse_activation_ops::FuseActivationOpsPass),
             Box::new(TransposeToPermuteCastPass),
             Box::new(AdjustLayoutsPass),
             Box::new(CanonicalizerPass),
@@ -508,6 +512,10 @@ fn stage_2a_expansion_flips_the_nce_no_op() {
             // FuseConvAndBias folds them into the convs' bias operands)
             Box::new(zeolite::vpux::passes::convert_to_scale_shift::ConvertToScaleShiftPass),
             Box::new(CanonicalizerPass),
+            // member 165 — the AdjustForVU rewriter executor's
+            // fuse-activation-ops set (dump-derived round 3): the mnist
+            // ReLUs become post_op = #IE.Relu<> on the convs
+            Box::new(zeolite::vpux::passes::fuse_activation_ops::FuseActivationOpsPass),
             Box::new(TransposeToPermuteCastPass),
             Box::new(AdjustLayoutsPass),
             Box::new(CanonicalizerPass),
@@ -556,12 +564,21 @@ fn stage_2a_expansion_flips_the_nce_no_op() {
         // real one): the reference dump's NCE composition is 3 conv + 2
         // pool (the FC as a conv, the Adds as conv biases) — the exact
         // classes, not just the count (5 = the golden blob's DPU tasks).
-        // The Adds are GONE (ConvertToScaleShift + the FuseConvAndBias
-        // canonicalization folded them into the convs' bias operands);
-        // the two ReLUs remain VPU.ReLU (the reference fuses them as
-        // post_op=#IE.Relu in the AdjustForVU executor — gated on the
-        // untranslated PPE post-op callback in the conversion tree, the
-        // named residual).
+        // DUMP-DERIVED ROUND 3 — THE POST_OP ROUTE CLOSES: the reference
+        // dump's member-165 AFTER form carries post_op = #IE.Relu<> on
+        // both convs with the IE.ReLU ops GONE (the AdjustForVU
+        // rewriter executor's fuse-activation-ops set, verified against
+        // a live refdump at the exact position). The PPE post-op
+        // callback (the arch37xx LayerWithPostOpModel's Relu product —
+        // mode=LRELU on non-quantized output) is translated in the
+        // shared dialect tree: the two ReLU-fed convs convert to
+        // NCEConvolution with ppe_mode = LRELU, the third (the FC conv,
+        // no ReLU) stays NOOP.
+        assert_eq!(
+            inv.get("VPU.ReLU").copied().unwrap_or(0),
+            0,
+            "the ReLUs must be fused as post_op (the dump's member-165 form)"
+        );
         let nce_pool = inv.get("VPU.NCEMaxPool").copied().unwrap_or(0);
         assert_eq!(nce_pool, 2, "the mnist pools must convert to NCEMaxPool");
         assert_eq!(nce_conv, 3, "the dump's 3-conv composition");
@@ -582,6 +599,7 @@ fn stage_2a_expansion_flips_the_nce_no_op() {
         );
         // every NCEConvolution carries the folded bias operand (the
         // reference's 3-operand conv form)
+        let mut lrelu_convs = 0usize;
         for &op in ctx.walk_block(ctx.module_block()).iter() {
             if ctx.op(op).name == OpName::new("VPU", "NCEConvolution") {
                 assert_eq!(
@@ -589,8 +607,24 @@ fn stage_2a_expansion_flips_the_nce_no_op() {
                     3,
                     "the dump's convs carry input+filter+bias (the KG table is operand 3)"
                 );
+                // the PPE post-op product: callback<IE::ReluAttr> sets
+                // mode = LRELU (13) on non-quantized output — the two
+                // ReLU-fed convs; the FC conv (no ReLU) stays NOOP (3)
+                let mode = ctx
+                    .get_attr(op, "ppe_mode")
+                    .and_then(|a| a.as_int())
+                    .unwrap_or(3);
+                if mode == 13 {
+                    lrelu_convs += 1;
+                } else {
+                    assert_eq!(mode, 3, "the no-post-op convs stay PPE NOOP");
+                }
             }
         }
+        assert_eq!(
+            lrelu_convs, 2,
+            "the two ReLU-fed convs carry ppe_mode = LRELU (the post_op route's PPE product)"
+        );
 
         // THE KG WEIGHT-TABLE BYTE CHECK (the mission's stage-2a gate):
         // every NCEConvolution carries the legacy KG table — the

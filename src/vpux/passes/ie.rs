@@ -1051,13 +1051,28 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
     ] {
         v.push(gap(id, cite));
     }
-    // buildAdjustForVPUPipeline (pipelines.cpp:377-408) — the legalized
-    // conversion classes are absent from the corpus
+    // buildAdjustForVPUPipeline (pipelines.cpp:377-408) — the flattened
+    // member list (trace members 150-171). The walk/conversion passes
+    // (150-164) target legalized classes absent from the corpus; the
+    // rewriter executor (member 165) carries the fuse-activation-ops
+    // set — TRANSLATED (the dump-derived round 3): the mnist ReLUs
+    // become post_op = #IE.Relu<> on the convs (verified against the
+    // member-165 reference dump).
     v.push(gap(
-        "IE.adjust-for-vpu",
-        "dialect/IE/transforms/pipelines.cpp:377-408 (conv/transposed-conv/pad/scatter/d2s/s2d classes)",
+        "IE.adjust-for-vpu.legalizations",
+        "dialect/IE/transforms/pipelines.cpp:380-393 (trace members 150-164: LegalizeDilatedConvolution x2, ConvertPaddingsToFloorMode, ConvertNearest/Bilinear/Broadcast/Scatter/TransposedConv/GroupTransposedConv/GroupConv/Upsampling/NegativePad/NonConstantPad — no legalized class exists on the corpus)",
     ));
-    // :259 — CSE between the stages
+    v.push(pass(
+        crate::vpux::passes::fuse_activation_ops::FuseActivationOpsPass,
+    )); // member 165 — the AdjustForVU rewriter executor's
+        // fuse-activation-ops set
+    v.push(gap(
+        "IE.adjust-for-vpu.tail",
+        "dialect/IE/transforms/pipelines.cpp:397-405 (trace members 166-168+170: ConvertPadToConcat, ConvertDepth2SpaceLayer, ConvertSpace2DepthLayer, OptimizeOpSlice — no Pad/Depth2Space/Space2Depth on the corpus)",
+    ));
+    v.push(pass(CanonicalizerPass)); // member 169 — the AdjustForVU tail canonicalizer
+    v.push(pass(CanonicalizerPass)); // member 171 — the second tail canonicalizer
+                                     // :259 — CSE between the stages
     v.push(pass(CsePass));
     // buildHandleHyperParametersPipeline (:509-518)
     v.push(gap(

@@ -834,8 +834,11 @@ fn pinned_pipeline_reaches_the_recorded_gaps_in_order() {
     // canonicalizer gap becomes a PASS (its MatMul canonicalization
     // creates the FCs) + the trace's member-81/85/94 canonicalizer
     // sites + ConvertFCToConv (member 106) = 41; + ConvertToScaleShift
-    // (member 143, the round-2 ScaleShift route) = 42
-    assert_eq!(translated, 42, "the translated subset shrank");
+    // (member 143, the round-2 ScaleShift route) = 42; THE DUMP-DERIVED
+    // ROUND 3: the AdjustForVU gap splits — the member-165 rewriter
+    // executor's fuse-activation-ops set becomes a PASS + the tail
+    // canonicalizers at members 169/171 = 45
+    assert_eq!(translated, 45, "the translated subset shrank");
     // the pinned prefix order (NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198)
     assert_eq!(
         &names[..4],

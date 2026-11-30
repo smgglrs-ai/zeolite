@@ -22,6 +22,92 @@ pub const PERMUTE_CAST: fn() -> OpName = || OpName::new("IE", "PermuteCast");
 pub const CONVOLUTION: fn() -> OpName = || OpName::new("IE", "Convolution");
 pub const REORDER: fn() -> OpName = || OpName::new("IE", "Reorder");
 
+/// `IE::PostOpAttr` (ops_interfaces.cpp:186-242 `attributizePostOp`'s
+/// product) — the activation the LayerWithPostOp ops carry as the
+/// `post_op` attr. The substrate stores the attr's MLIR PRINT FORM
+/// (`#IE.Relu<>`, ...) as an Opaque under the same "post_op" key, with
+/// the parameterized fields as sibling attrs (the one-key-per-.td-
+/// parameter convention, cf. the PPE form note in dialect/vpu/nce.rs).
+#[derive(Clone, PartialEq, Debug)]
+pub enum PostOpAttr {
+    Relu,
+    LeakyRelu { negative_slope: f64 },
+    PRelu,
+    Tanh,
+    Sigmoid,
+    Swish { beta: f64 },
+    Gelu,
+    Exp,
+    HSwish,
+}
+
+impl PostOpAttr {
+    /// The MLIR print form (the spelling the reference dumps carry).
+    pub fn print_form(&self) -> String {
+        match self {
+            PostOpAttr::Relu => "#IE.Relu<>".into(),
+            PostOpAttr::LeakyRelu { .. } => "#IE.LeakyRelu<>".into(),
+            PostOpAttr::PRelu => "#IE.PRelu<>".into(),
+            PostOpAttr::Tanh => "#IE.Tanh<>".into(),
+            PostOpAttr::Sigmoid => "#IE.Sigmoid<>".into(),
+            PostOpAttr::Swish { .. } => "#IE.Swish<>".into(),
+            PostOpAttr::Gelu => "#IE.Gelu<>".into(),
+            PostOpAttr::Exp => "#IE.Exp<>".into(),
+            PostOpAttr::HSwish => "#IE.HSwish<>".into(),
+        }
+    }
+
+    /// setPostOpAttr (ops_interfaces.cpp) — the print form under
+    /// "post_op" + the parameterized fields as sibling attrs.
+    pub fn set_on(&self, ctx: &mut IrContext, op: OpId) {
+        ctx.set_attr(op, "post_op", Attribute::Opaque(self.print_form()));
+        if let PostOpAttr::LeakyRelu { negative_slope } = self {
+            ctx.set_attr(
+                op,
+                "post_op_negative_slope",
+                Attribute::Float(*negative_slope),
+            );
+        }
+        if let PostOpAttr::Swish { beta } = self {
+            ctx.set_attr(op, "post_op_beta", Attribute::Float(*beta));
+        }
+    }
+
+    /// getPostOp (ops_interfaces.cpp) — parse the substrate attr form
+    /// back; None when the op carries no post_op.
+    pub fn get(ctx: &IrContext, op: OpId) -> Option<PostOpAttr> {
+        let form = match ctx.get_attr(op, "post_op") {
+            Some(Attribute::Opaque(s)) => s.clone(),
+            Some(_) => return None,
+            None => return None,
+        };
+        let slope = match ctx.get_attr(op, "post_op_negative_slope") {
+            Some(Attribute::Float(f)) => Some(*f),
+            _ => None,
+        };
+        let beta = match ctx.get_attr(op, "post_op_beta") {
+            Some(Attribute::Float(f)) => Some(*f),
+            _ => None,
+        };
+        match form.as_str() {
+            "#IE.Relu<>" => Some(PostOpAttr::Relu),
+            "#IE.LeakyRelu<>" => Some(PostOpAttr::LeakyRelu {
+                negative_slope: slope.unwrap_or(0.01),
+            }),
+            "#IE.PRelu<>" => Some(PostOpAttr::PRelu),
+            "#IE.Tanh<>" => Some(PostOpAttr::Tanh),
+            "#IE.Sigmoid<>" => Some(PostOpAttr::Sigmoid),
+            "#IE.Swish<>" => Some(PostOpAttr::Swish {
+                beta: beta.unwrap_or(1.0),
+            }),
+            "#IE.Gelu<>" => Some(PostOpAttr::Gelu),
+            "#IE.Exp<>" => Some(PostOpAttr::Exp),
+            "#IE.HSwish<>" => Some(PostOpAttr::HSwish),
+            _ => None,
+        }
+    }
+}
+
 pub fn is(ctx: &IrContext, op: OpId, name: &OpName) -> bool {
     &ctx.op(op).name == name
 }

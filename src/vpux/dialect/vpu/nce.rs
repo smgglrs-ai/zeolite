@@ -199,15 +199,21 @@ fn retrieve_eltwise_ppe_attribute(
         return Err("Not supporting mixed precision on the inputs of eltwise!".into());
     }
     let mut builder = builder;
-    // layerWithPostOp == nullptr on the substrate IE ops (no post_op attr
-    // is ever built by the importer) — the post-op/clamp callbacks
-    // (callback<IE::ReluAttr>/callback<IE::LeakyReluAttr>, :199-261) are
-    // unreachable; an op carrying post_op/clamp attrs is a loud gap.
-    for key in ["post_op", "clamp"] {
-        if ctx.get_attr(op, key).is_some() {
-            return Err(format!(
-                "PPE post-op/clamp attr '{key}' present — the post-op PPE callbacks are not translated"
-            ));
+    // :397-403 — an Add implementing LayerWithPostOp takes its builder
+    // from retrieveNonEltwisePPEAttribute (the post-op callback path);
+    // the substrate Add carries a post_op attr only when the registered
+    // producer set attached one (fuse-activation-ops).
+    if let Some(_post_op) = crate::vpux::dialect::ie::PostOpAttr::get(ctx, op) {
+        builder = retrieve_non_eltwise_ppe_attribute(ctx, op, builder)?;
+    } else {
+        // layerWithPostOp == nullptr on the substrate IE ops (no post_op
+        // attr is ever built by the importer) — the post-op/clamp
+        // callbacks (callback<IE::ReluAttr>/callback<IE::LeakyReluAttr>,
+        // :199-261) are unreachable; a clamp attr is a loud gap.
+        if ctx.get_attr(op, "clamp").is_some() {
+            return Err(
+                "PPE clamp attr present — the post-op PPE callbacks are not translated".into(),
+            );
         }
     }
     let out_quantized = is_quantized_elem(ctx.value(od.results[0]).ty.elem_type);
@@ -225,20 +231,69 @@ fn retrieve_eltwise_ppe_attribute(
     Err("EltwiseQuantizationApproximation not translated (quantized eltwise PPE)".into())
 }
 
-/// `PpeFactory::retrieveNonEltwisePPEAttribute` (:263-301) — no post-op,
-/// no clamp, non-quantized output ⇒ the default builder (the quantized
-/// clampLow/clampHigh branch is unreachable on this substrate).
+/// `PpeFactory::callback<IE::ReluAttr>` (NPU37XX/dialect/VPU/impl/
+/// ppe_factory.cpp:199-215) — the non-quantized arm: `builder.mode =
+/// PPEMode::LRELU` (the clampLow/clampHigh storage clamping is the
+/// quantized-type arm — unreachable on this substrate).
+/// `configureAttrForAvgPool` + `calculateFpPReluAlpha` (:95-133): the
+/// avg-pool kernel scale rides NewWeightsTableTensors' constScale on
+/// non-quantized types and the mixed-precision alpha rescale needs
+/// quant types — neither applies (documented in the default builder's
+/// path below).
+fn post_op_callback_relu(builder: PpeIntAttr) -> Result<PpeIntAttr, String> {
+    let mut builder = builder;
+    builder.mode = PpeMode::Lrelu;
+    Ok(builder)
+}
+
+/// `PpeFactory::callback<IE::LeakyReluAttr>` (:217-244) — LOUD: the
+/// lReluMult/lReluShift fields need `PReLUApproximation`
+/// (utils/quantization.cpp:680-696, the fixed-point slope
+/// approximation); no LeakyRelu post-op exists on the corpus.
+fn post_op_callback_leaky_relu(_slope: f64) -> Result<PpeIntAttr, String> {
+    Err(
+        "PPE callback<IE::LeakyReluAttr>: PReLUApproximation (utils/quantization.cpp:680-696) \
+         is not translated — no LeakyRelu post-op exists on the corpus"
+            .into(),
+    )
+}
+
+/// `PpeFactory::retrieveNonEltwisePPEAttribute` (:263-301) — the
+/// post-op dispatch (the arch37xx LayerWithPostOpModel's products on
+/// 40XX). No post-op, no clamp, non-quantized output ⇒ the default
+/// builder (the quantized clampLow/clampHigh branch is unreachable on
+/// this substrate).
 fn retrieve_non_eltwise_ppe_attribute(
     ctx: &IrContext,
     op: OpId,
     mut builder: PpeIntAttr,
 ) -> Result<PpeIntAttr, String> {
-    for key in ["post_op", "clamp"] {
-        if ctx.get_attr(op, key).is_some() {
-            return Err(format!(
-                "PPE post-op/clamp attr '{key}' present — the post-op PPE callbacks are not translated"
-            ));
-        }
+    // layerWithPostOpIfc.getPostOp() — the substrate's PostOpAttr form
+    // (dialect/ie.rs); ops outside the LayerWithPostOp set carry no
+    // post_op attr by construction (the pass only sets it on the
+    // registered producers).
+    if let Some(post_op) = crate::vpux::dialect::ie::PostOpAttr::get(ctx, op) {
+        builder = match post_op {
+            crate::vpux::dialect::ie::PostOpAttr::Relu => post_op_callback_relu(builder)?,
+            crate::vpux::dialect::ie::PostOpAttr::LeakyRelu { negative_slope } => {
+                post_op_callback_leaky_relu(negative_slope)?
+            }
+            other => {
+                return Err(format!(
+                    "Received unknown PPE post-op: {} (the arch37xx isSupportedHWPostOp model \
+                     only admits Relu/LeakyRelu — the pass declines the rest)",
+                    other.print_form()
+                ))
+            }
+        };
+        return Ok(builder);
+    }
+    if ctx.get_attr(op, "clamp").is_some() {
+        return Err(
+            "PPE clamp attr present — the clamp-fusion PPE path (calcClampIntersection, \
+             ppe_factory.cpp:274-296) is not translated; no IE.Clamp exists on the corpus"
+                .into(),
+        );
     }
     if is_quantized_elem(ctx.value(ctx.op(op).results[0]).ty.elem_type) {
         return Err("quantized-output PPE clamping not translated (no quantized ElemType)".into());

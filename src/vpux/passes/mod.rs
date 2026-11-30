@@ -46,6 +46,7 @@ pub mod convert_to_mem_permute;
 pub mod convert_to_scale_shift;
 pub mod drivers;
 pub mod expand_activation_channels;
+pub mod fuse_activation_ops;
 pub mod ie;
 pub mod optimize_reorders;
 pub mod propagate_affine_reshape;

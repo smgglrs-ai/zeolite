@@ -157,6 +157,14 @@ fn run_ie_translated_subset(ctx: &mut IrContext) {
             enable_shape_verification: true,
         }),
         Box::new(zeolite::vpux::passes::convert_to_scale_shift::ConvertToScaleShiftPass),
+        // member 144 — the Canonicalizer whose FuseConvAndBias folds the
+        // ScaleShifts into the convs' bias operands (the ReLUs' producer
+        // becomes the bias-folded conv)
+        Box::new(CanonicalizerPass),
+        // member 165 — the AdjustForVU rewriter executor's
+        // fuse-activation-ops set (dump-derived round 3): the mnist
+        // ReLUs become post_op = #IE.Relu<> on the convs
+        Box::new(zeolite::vpux::passes::fuse_activation_ops::FuseActivationOpsPass),
         // AdjustLayout entry (:222) — propagate-affine-reshape (the
         // SwapMVNWithTranspose head member is a corpus no-op: no MVN)
         Box::new(zeolite::vpux::passes::propagate_affine_reshape::PropagateAffineReshapePass),
@@ -270,8 +278,10 @@ fn convertible_entries_pin_the_vpu_inventory() {
         // conv-bias Adds became ScaleShift (member 143) then folded into
         // the convs' bias operands (FuseConvAndBias) — the dump's form;
         // MemPermute 4 (the reference collapses them to PermuteCast+
-        // Slice in the untranslated tail); the 2 ReLUs remain (the
-        // post_op fusion is gated on the PPE post-op callback)
+        // Slice in the untranslated tail); the ReLUs are GONE (dump-
+        // derived round 3: the member-165 fuse-activation-ops set
+        // fuses them as post_op = #IE.Relu<> on the convs — the PPE
+        // callback in the dialect tree carries mode=LRELU)
         (
             "mnist-12",
             &[
@@ -279,7 +289,6 @@ fn convertible_entries_pin_the_vpu_inventory() {
                 ("VPU.Convolution", 3),
                 ("VPU.MaxPool8", 2),
                 ("VPU.MemPermute", 4),
-                ("VPU.ReLU", 2),
                 ("const.Declare", 6),
             ],
         ),
