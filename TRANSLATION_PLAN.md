@@ -1998,3 +1998,62 @@ discrepancy (16 under the 1-tile descriptor vs 96 on hardware —
 indiscriminable at m4/rope scale). Report:
 docs/vpux-wave10-alloc-report.md. 804 tests green, fmt, zeolite blob
 sha256 795525b2..c96 unchanged.
+
+# Stage 25-ssft — the dump-derived round 2: the composition mechanisms (branch stage25-ssft)
+
+**THE COMPOSITION GATE CLOSES on mnist**: the reference dump's NCE
+composition (3 conv + 2 pool — the FC as a conv, the Adds as conv
+biases) is reproduced EXACTLY — 3 bias-folded VPU.NCEConvolution + 2
+VPU.NCEMaxPool, ZERO VPU.Add, ZERO VPU.MatMul (the flip gate asserts
+the classes, not just the 5-count). zdec2 reaches the dump's
+17-Convolutions pre-conversion form (every MatMul an FC then a conv).
+Gate: `stage_2a_expansion_flips_the_nce_no_op`
+(tests/vpux_wave7_nce_check.rs).
+
+The mechanisms (each verified against a LIVE reference dump at the
+exact pipeline position — scripts/vpux-refdump.sh):
+
+- **THE MATMUL->FULLYCONNECTED->CONV ROUTE**: the IE.MatMul
+  canonicalization (TransposeInputs + UseFullyConnected,
+  matmul.cpp:165-287 — the isSupported gate is constant-false, the
+  supportedHeightWidthConfigs set is empty) converts the 2D canonical
+  matmuls at the member-17 canonicalizer; FuseFCAndBias
+  (fully_connected.cpp:100-147) absorbs the fc-bias Adds; the
+  flattened qk/pv matmuls convert at member 81; ConvertFCToConv
+  (convert_fc_to_conv.cpp, member 106, enableConvertFCToConv default
+  TRUE) makes every FC a 1x1 3-operand Convolution. TRANSLATED +
+  WIRED (the member-17/81/85/94 canonicalizer sites included).
+- **THE SCALESHIFT ROUTE**: ConvertToScaleShift (member 143, the Add
+  arm — the conv-bias Adds become the operandSegmentSizes [1,0,1]
+  ScaleShift the member-143 dump carries) + the ScaleShift
+  canonicalization's FuseConvAndBias (convolution_utils.cpp:296-445)
+  folding them into the convs' bias operands at the next
+  canonicalizer. TRANSLATED + WIRED.
+- **TransposedOp::fold** (transpose.cpp:353-372 — the const transpose
+  materialization) TRANSLATED (the weight consts fold to their
+  transposed forms, matching the dump's Transpose_* const names).
+- **fuse-activation-ops** (the AdjustForVU executor, member 165 — the
+  post_op=#IE.Relu route) NOT WIRED, the named residual: the PPE
+  post-op callback is untranslated in dialect/vpu/nce.rs (any post_op
+  attr errors the PPE retrieval) — wiring it now would break the NCE
+  conversion loudly; the re-entry condition is that callback.
+- **zattn-m4 EVIDENCE CORRECTION**: the reference's m4 carries the
+  matmul AS a Convolution ([1,128,4,1]x[16,128,1,1], fresh refdump) —
+  the SW.Kernel task graph the wave-8/9/10 gates pinned was the OLD
+  divergence (the golden blob carries task.dpu + task.dma, NO shave);
+  the m4 gates re-pinned to the honest blocker (the untranslated
+  VPU.MemPermute bufferization pattern — the re-entry condition).
+- THREE latent substrate bugs fixed on the way (the expansion's
+  rank-1 bias pads, the pass-materialized const content spelling, the
+  PAR AR-fusion's missing dim_mapping).
+- The round-3 queue (the residual list, pinned order): the MemPermute
+  tail (owns zdec2's MemPermute 25->2 / PermuteCast 6->37 collapse,
+  the qk/pv unaligned-IC blocker, AND m4's bufferization re-entry),
+  fuse-activation-ops (behind the PPE callback), OptimizeSliceExpand
+  (mnist's Expand/Slice 3+3 -> 1+1), the Adjust* conv passes, the
+  softmax-pad machinery, and the cross-tree items (the ShapeCast VPU
+  rename, the MemPermute bufferization pattern, the PPE post-op
+  callback — the parallel agent's tree). Report:
+  docs/vpux-dump-round2-report.md (the composition gate table, per
+  entry, ours vs the dump). 819 tests green, fmt, zeolite blob sha256
+  795525b2..c96 unchanged, all five goldens verified.
