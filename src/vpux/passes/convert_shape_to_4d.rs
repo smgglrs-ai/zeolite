@@ -382,6 +382,275 @@ fn create_reshape_rw(
 }
 
 // ---------------------------------------------------------------------------
+// TransposeConverter (convert_shape_to_4d.cpp:2613-2656) + the merged-
+// permutation helpers (utils/permute_utils.cpp:167-289) — STAGE28-GQA:
+// the RoPE 5D transposes reach the >4D arm.
+// ---------------------------------------------------------------------------
+
+/// normalizePermutation (permute_utils.cpp:167-177): re-index the
+/// permutation onto 0..n-1 by rank.
+fn normalize_permutation(vec: &mut [u32]) {
+    let mut sorted = vec.to_vec();
+    sorted.sort_unstable();
+    for v in vec.iter_mut() {
+        let pos = sorted.iter().position(|&s| s == *v).unwrap();
+        *v = pos as u32;
+    }
+}
+
+/// vpux::getMergedPermutationAndShape (permute_utils.cpp:180-249): drop
+/// the size-1 dims from the shape and the permutation, then (when the
+/// surviving rank still exceeds `rank`) merge dims that stay adjacent
+/// before and after the permutation.
+pub fn get_merged_permutation_and_shape(
+    in_shape: &[i64],
+    order: &[i64],
+    rank: usize,
+) -> (Vec<u32>, Vec<i64>) {
+    // origPermVec = DimsOrder::fromAffineMap(permutation).toPermutation()
+    // — the order array itself (the input dims in output order)
+    let orig_perm_vec: Vec<usize> = order.iter().map(|&d| d as usize).collect();
+
+    // Dims with size 1 are dropped (:193-206)
+    let perm_vec: Vec<u32> = orig_perm_vec
+        .iter()
+        .filter(|&&d| in_shape[d] != 1)
+        .map(|&d| d as u32)
+        .collect();
+    let shape_vec: Vec<i64> = in_shape.iter().copied().filter(|&d| d != 1).collect();
+    let mut perm_vec = perm_vec;
+    normalize_permutation(&mut perm_vec);
+
+    if shape_vec.len() < rank {
+        return (perm_vec, shape_vec);
+    }
+
+    // Merge dims that are adjacent before and after permutation
+    // (:215-247). mergedShape is keyed ascending; mergedPermutation
+    // lists the group heads in permutation order.
+    let mut merged_permutation: Vec<u32> = Vec::new();
+    let mut merged_shape_map: std::collections::BTreeMap<u32, i64> = Default::default();
+    let mut j;
+    let mut remaining_rank = perm_vec.len() as i64;
+    let mut i = 0;
+    while i < perm_vec.len() {
+        let mut dim_size = shape_vec[perm_vec[i] as usize];
+        j = i + 1;
+        while j < perm_vec.len() && perm_vec[j - 1] + 1 == perm_vec[j] {
+            if remaining_rank < rank as i64 {
+                break;
+            }
+            dim_size *= shape_vec[perm_vec[j] as usize];
+            remaining_rank -= 1;
+            j += 1;
+        }
+        merged_shape_map.insert(perm_vec[i], dim_size);
+        merged_permutation.push(perm_vec[i]);
+        i = j;
+    }
+    let merged_shape: Vec<i64> = merged_shape_map.values().copied().collect();
+    normalize_permutation(&mut merged_permutation);
+    (merged_permutation, merged_shape)
+}
+
+/// vpux::extendPermutationAndShape (permute_utils.cpp:252-289): pad the
+/// permutation/shape to the target rank with leading 1-dims (the 2D
+/// special case puts the dims on N and W for the NCE/MaxPool forms).
+fn extend_permutation_and_shape(
+    permutation: &mut Vec<u32>,
+    shape: &mut Vec<i64>,
+    target_rank: usize,
+) {
+    const TENSOR_4D_RANK: usize = 4;
+    let pad_size = target_rank as i64 - permutation.len() as i64;
+    if target_rank == TENSOR_4D_RANK && shape.len() == 2 {
+        *permutation = vec![0, 3, 2, 1];
+        *shape = vec![1, shape[0], 1, shape[1]];
+    } else if pad_size > 0 {
+        let mut padded_perm = vec![0u32; target_rank];
+        let mut padded_shape = vec![0i64; target_rank];
+        for i in 0..target_rank {
+            if i < pad_size as usize {
+                padded_perm[i] = i as u32;
+                padded_shape[i] = 1;
+            } else {
+                padded_perm[i] = permutation[i - pad_size as usize] + pad_size as u32;
+                padded_shape[i] = shape[i - pad_size as usize];
+            }
+        }
+        *permutation = padded_perm;
+        *shape = padded_shape;
+    }
+}
+
+/// TransposeConverter (convert_shape_to_4d.cpp:2613-2656): Reshape the
+/// input to the merged 4D shape, Transpose with the reduced permutation,
+/// Reshape back to the original output shape.
+pub struct TransposeConverter;
+
+impl ConversionPattern for TransposeConverter {
+    fn name(&self) -> &'static str {
+        "ConvertShapeTo4DPass::TransposeConverter"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/IE/transforms/passes/convert_shape_to_4d.cpp:2613-2656"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(ie::TRANSPOSE())
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut ConversionDriver) -> Result<bool, String> {
+        let input = rw.ctx.op(op).operands[0];
+        let in_shape: Vec<i64> = rw.ctx.value(input).ty.shape.raw().to_vec();
+        let order = ie::transpose_order(rw.ctx, op)
+            .ok_or_else(|| "TransposeOp missed order representation".to_string())?;
+        let (mut merged_permutation, mut merged_shape) =
+            get_merged_permutation_and_shape(&in_shape, &order, TARGET_TENSOR_DIM);
+        extend_permutation_and_shape(
+            &mut merged_permutation,
+            &mut merged_shape,
+            TARGET_TENSOR_DIM,
+        );
+
+        // inputReshape = createOrFold<IE::ReshapeOp>(input, mergedShape)
+        let input_reshape = create_reshape_rw(rw, op, "reshape_in", input, merged_shape.clone());
+        // Transpose(inputReshape, reducedPermutation)
+        let out_shape: Vec<i64> = merged_permutation
+            .iter()
+            .map(|&p| merged_shape[p as usize])
+            .collect();
+        let elem = rw.ctx.value(input).ty.elem_type;
+        let transpose = rw.create_before(
+            op,
+            ie::TRANSPOSE(),
+            vec![input_reshape],
+            vec![NdType::new(
+                Shape(out_shape),
+                DimsOrder::from_num_dims(TARGET_TENSOR_DIM),
+                elem,
+                rw.ctx.value(input).ty.mem_kind,
+            )],
+        );
+        rw.ctx.set_attr(
+            transpose,
+            "order",
+            Attribute::IntArray(merged_permutation.iter().map(|&p| p as i64).collect()),
+        );
+        let transpose_out = rw.ctx.op(transpose).results[0];
+        // outReshape = Reshape(transposeOut, original output shape)
+        let output_shape: Vec<i64> = rw
+            .ctx
+            .value(rw.ctx.op(op).results[0])
+            .ty
+            .shape
+            .raw()
+            .to_vec();
+        let out_reshape = create_reshape_rw(rw, op, "reshape_out", transpose_out, output_shape);
+        rw.replace_op(op, &[out_reshape]);
+        Ok(true)
+    }
+}
+
+/// SelectConverter (convert_shape_to_4d.cpp:3311-3427): each of the
+/// three inputs is reshaped to its own 4D form (leading 1s, or a
+/// leading-dim merge for 5D), the Select is re-created over them, and
+/// the output is reshaped back. STAGE28-GQA: the mask Select
+/// ([4,4]i8 cond + scalar f16 branches) reaches it.
+pub struct SelectConverter;
+
+impl ConversionPattern for SelectConverter {
+    fn name(&self) -> &'static str {
+        "ConvertShapeTo4DPass::SelectConverter"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/IE/transforms/passes/convert_shape_to_4d.cpp:3311-3427"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(OpName::new("IE", "Select"))
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut ConversionDriver) -> Result<bool, String> {
+        // the to4DShape arm per input (:3340-3417): leading 1s up to 4D,
+        // or the 5D leading-dim merge
+        let to_4d = |shape: &[i64]| -> Result<Vec<i64>, String> {
+            if shape.len() <= 4 {
+                let mut out = vec![1i64; 4 - shape.len()];
+                out.extend_from_slice(shape);
+                Ok(out)
+            } else if shape.len() == 5 {
+                let mut out = shape.to_vec();
+                out[0] *= out[1];
+                out.remove(1);
+                Ok(out)
+            } else {
+                Err(format!("Unimplemented {}D->4D convert", shape.len()))
+            }
+        };
+        let (i1, i2, i3) = (
+            rw.ctx.op(op).operands[0],
+            rw.ctx.op(op).operands[1],
+            rw.ctx.op(op).operands[2],
+        );
+        let new_shape1 = to_4d(rw.ctx.value(i1).ty.shape.raw())?;
+        let new_shape2 = to_4d(rw.ctx.value(i2).ty.shape.raw())?;
+        let new_shape3 = to_4d(rw.ctx.value(i3).ty.shape.raw())?;
+        let in1 = create_reshape_rw(rw, op, "reshape_in1", i1, new_shape1);
+        let in2 = create_reshape_rw(rw, op, "reshape_in2", i2, new_shape2);
+        let in3 = create_reshape_rw(rw, op, "reshape_in3", i3, new_shape3);
+        let out_shape4d = {
+            let (a, b, c) = (
+                to_4d(rw.ctx.value(i1).ty.shape.raw())?,
+                to_4d(rw.ctx.value(i2).ty.shape.raw())?,
+                to_4d(rw.ctx.value(i3).ty.shape.raw())?,
+            );
+            apply_perm_like(&a, &b, &c)
+        };
+        let elem = rw.ctx.value(rw.ctx.op(op).results[0]).ty.elem_type;
+        let new_select = rw.create_before(
+            op,
+            OpName::new("IE", "Select"),
+            vec![in1, in2, in3],
+            vec![NdType::new(
+                Shape(out_shape4d),
+                DimsOrder::from_num_dims(TARGET_TENSOR_DIM),
+                elem,
+                rw.ctx.value(rw.ctx.op(op).results[0]).ty.mem_kind,
+            )],
+        );
+        // the auto_broadcast attr rides over from the original op
+        if let Some(ab) = rw.ctx.get_attr(op, "auto_broadcast").cloned() {
+            rw.ctx.set_attr(new_select, "auto_broadcast", ab);
+        }
+        let select_out = rw.ctx.op(new_select).results[0];
+        let output_shape: Vec<i64> = rw
+            .ctx
+            .value(rw.ctx.op(op).results[0])
+            .ty
+            .shape
+            .raw()
+            .to_vec();
+        let out_reshape = create_reshape_rw(rw, op, "reshape_out", select_out, output_shape);
+        rw.replace_op(op, &[out_reshape]);
+        Ok(true)
+    }
+}
+
+/// The Select's 4D result shape: the reference clones the op with the
+/// type converter's inferred result — the broadcast of the three 4D
+/// inputs (NUMPY): per-dim max where any dim > 1.
+fn apply_perm_like(s1: &[i64], s2: &[i64], s3: &[i64]) -> Vec<i64> {
+    (0..4)
+        .map(|i| {
+            let mut d = 1;
+            for s in [s1, s2, s3] {
+                if s[i] > 1 {
+                    d = d.max(s[i]);
+                }
+            }
+            d
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
 // The legality table (convert_shape_to_4d.cpp:4262-4817)
 // ---------------------------------------------------------------------------
 
@@ -465,12 +734,26 @@ fn is_legal_softmax_op(ctx: &IrContext, op: OpId, conv: &TypeConverter) -> bool 
 }
 
 fn is_legal_transpose_op(ctx: &IrContext, op: OpId, _conv: &TypeConverter) -> bool {
-    // isLegalTransposeOp (:4460-4470): rank==4 or dynamic -> legal; the
-    // merged-permutation path needs the order constant's VALUE
-    // (vpux::getMergedPermutationAndShape, permute_utils) — the substrate
-    // does not carry const bytes yet, loud on reach.
-    let rank = ctx.value(ctx.op(op).operands[0]).ty.shape.raw().len();
-    rank == TARGET_TENSOR_DIM || ctx.value(ctx.op(op).operands[0]).ty.shape.is_dynamic()
+    // isLegalTransposeOp (:4460-4470): the merged shape (the size-1-dropped
+    // + adjacency-merged permutation target) at rank >= 4, an already-4D
+    // input, or a dynamic input keep the op legal. STAGE28-GQA: the
+    // merged-permutation computation (vpux::getMergedPermutationAndShape)
+    // is now translated — the RoPE 5D transposes reach it.
+    let in_ty = ctx.value(ctx.op(op).operands[0]).ty.clone();
+    if in_ty.shape.is_dynamic() {
+        return true;
+    }
+    if in_ty.shape.raw().len() == TARGET_TENSOR_DIM {
+        return true;
+    }
+    let order = match ie::transpose_order(ctx, op) {
+        Some(o) => o,
+        None => return false,
+    };
+    let (merged_perm, merged_shape) =
+        get_merged_permutation_and_shape(in_ty.shape.raw(), &order, TARGET_TENSOR_DIM);
+    let _ = merged_perm;
+    merged_shape.len() >= TARGET_TENSOR_DIM
 }
 
 fn is_legal_gather_op(ctx: &IrContext, op: OpId, force: bool, _conv: &TypeConverter) -> bool {
@@ -817,6 +1100,8 @@ impl Pass for ConvertShapeTo4DPass {
             }));
         }
         patterns.push(Box::new(AttentionDmaConverter));
+        patterns.push(Box::new(TransposeConverter));
+        patterns.push(Box::new(SelectConverter));
 
         let mut driver = ConversionDriver::new(module, vec![converter]);
         driver

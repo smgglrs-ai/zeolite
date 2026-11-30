@@ -74,6 +74,12 @@ fn inventory(ctx: &IrContext) -> BTreeMap<String, u32> {
 fn to_vpu_dialect(name: &str) -> Option<IrContext> {
     let mut ctx = import_to_substrate(name)?;
     let mut stages: Vec<Box<dyn Pass>> = vec![
+        // STAGE28-GQA: the OV pre-import GQA decomposition (the reference
+        // decomposes before import — isGQAFlashEligible declines on the
+        // corpus; a no-op on every non-GQA entry)
+        Box::new(
+            zeolite::vpux::passes::group_query_attention_decomposition::DecomposeGroupQueryAttentionPass,
+        ),
         Box::new(ConvertVariadicSplitToStridedSlicePass),
         Box::new(CanonicalizerPass),
         Box::new(ConvertGQAToAttentionDMAPass),
@@ -109,7 +115,17 @@ fn to_vpu_dialect(name: &str) -> Option<IrContext> {
     ];
     let pc = PassContext::default();
     for mut s in stages.drain(..) {
-        s.run(&mut ctx, &pc).unwrap();
+        // STAGE28-GQA: the decomposed gqa-rot graph's recorded stop (the
+        // SDPA needs the untranslated fuse-attention/decompose-attention
+        // chain — reference members 43/48 — before ShapeTo4D legalizes)
+        if let Err(e) = s.run(&mut ctx, &pc) {
+            assert!(
+                name == "zattn-gqa-rot" && e.message.contains("IE.SDPA"),
+                "{name}: IE stage failed unexpectedly: {}",
+                e.message
+            );
+            return None;
+        }
     }
     Some(ctx)
 }

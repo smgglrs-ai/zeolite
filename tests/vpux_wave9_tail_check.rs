@@ -74,6 +74,12 @@ fn inventory(ctx: &IrContext) -> BTreeMap<String, u32> {
 fn to_vpu_dialect(name: &str) -> Option<IrContext> {
     let mut ctx = import_to_substrate(name)?;
     let mut stages: Vec<Box<dyn Pass>> = vec![
+        // STAGE28-GQA: the OV pre-import GQA decomposition (the reference
+        // decomposes before import — isGQAFlashEligible declines on the
+        // corpus; a no-op on every non-GQA entry)
+        Box::new(
+            zeolite::vpux::passes::group_query_attention_decomposition::DecomposeGroupQueryAttentionPass,
+        ),
         Box::new(ConvertVariadicSplitToStridedSlicePass),
         Box::new(CanonicalizerPass),
         Box::new(ConvertGQAToAttentionDMAPass),
@@ -115,7 +121,17 @@ fn to_vpu_dialect(name: &str) -> Option<IrContext> {
     ];
     let pc = PassContext::default();
     for mut s in stages.drain(..) {
-        s.run(&mut ctx, &pc).unwrap();
+        // STAGE28-GQA: the decomposed gqa-rot graph's recorded stop (the
+        // SDPA needs the untranslated fuse-attention/decompose-attention
+        // chain — reference members 43/48 — before ShapeTo4D legalizes)
+        if let Err(e) = s.run(&mut ctx, &pc) {
+            assert!(
+                name == "zattn-gqa-rot" && e.message.contains("IE.SDPA"),
+                "{name}: IE stage failed unexpectedly: {}",
+                e.message
+            );
+            return None;
+        }
     }
     Some(ctx)
 }
@@ -222,8 +238,10 @@ fn run_chain(
 /// The prefix-only runner (the bufferization-boundary probe — the
 /// gqa-rot arm: the entry whose bufferize BLOCKS on the untranslated
 /// Convert/GatherDMA patterns since ConvertOpToDMA lands).
-fn run_chain_prefix(name: &str) -> (IrContext, &'static str, Vec<&'static str>) {
-    let mut ctx = to_vpu_dialect(name).expect("corpus entry");
+fn run_chain_prefix(name: &str) -> Option<(IrContext, &'static str, Vec<&'static str>)> {
+    // STAGE28-GQA: None propagates the gqa-rot IE-stage stop (the SDPA
+    // gap) — the caller asserts it
+    let mut ctx = to_vpu_dialect(name)?;
     let pc = PassContext::default();
     let mut first_stop = "";
     let mut vpu_skipped = Vec::new();
@@ -235,7 +253,7 @@ fn run_chain_prefix(name: &str) -> (IrContext, &'static str, Vec<&'static str>) 
             vpu_skipped.push(e.name());
         }
     }
-    (ctx, first_stop, vpu_skipped)
+    Some((ctx, first_stop, vpu_skipped))
 }
 
 /// The final-barrier form after the tail: the net-result DMA task's
@@ -459,31 +477,20 @@ fn rope_and_gqa_rot_cross_the_tail() {
         }
     }
 
-    // gqa-rot (RE-PINNED, the ConvertOpToDMA session): the DefaultHW
-    // prefix now RUNS the translated ConvertOpToDMA member — the 2
-    // Gathers become GatherDMA chains (the dump-derived firing form)
-    // and the first loud member moves to VPU.TilingStrategyAssignment
-    // (joining rope/m4). The bufferization BLOCKS on VPU.Convert — the
-    // HONEST record: the pre-session pin (6 SW.Kernels / 30 tasks) was
-    // computed on the SKIP-PROXY IR (unconverted VPU.Gather ops the
-    // reference never carries at this position); the reference lowers
-    // GatherDMA via its own bufferize pattern + UnrollGatherDMA and
-    // the Convert via ConvertOpBufferizeModel (DMA for f32->f16, else
-    // SW layer) — the named next gaps for this entry's tail
-    let (mut ctx, stop, _skipped) = run_chain_prefix("zattn-gqa-rot");
-    assert_eq!(stop, "VPU.TilingStrategyAssignment");
-    let inv = inventory(&ctx);
-    assert_eq!(inv.get("VPU.GatherDMA"), Some(&2));
-    assert_eq!(inv.get("VPU.Convert"), Some(&2));
-    assert_eq!(inv.get("VPU.Reshape"), Some(&4));
-    assert_eq!(inv.get("VPU.Gather"), None);
-    let err = OneShotBufferizeVPU2VPUIPPass
-        .run(&mut ctx, &PassContext::default())
-        .expect_err("gqa-rot must BLOCK on the untranslated Convert/GatherDMA bufferize");
+    // gqa-rot (RE-PINNED, STAGE28-GQA): the OV pre-import decomposition
+    // lands — the reference's IR entering the IE chain is the DECOMPOSED
+    // graph (RoPE eltwise chains + ScatterUpdate + the Greater/Select
+    // mask + the whole SDPA), NOT the AttentionDMA form this arm pinned
+    // before (the GatherDMA/Convert firing pin is RETRACTED with the
+    // wave-4 correction). The chain stops at IE.convert-shape-to-4d on
+    // the still-whole IE.SDPA — the named next owners: IE.fuse-attention
+    // (member 43) + IE.decompose-attention (member 48), then IE.fuse-rope
+    // (member 62) and IE.convert-subtract-to-add (member 132); the
+    // Convert/GatherDMA bufferize members this arm pinned before remain
+    // owners AFTER that chain lands.
     assert!(
-        err.message.contains("VPU.Convert"),
-        "the BLOCKED line names the gap: {}",
-        err.message
+        run_chain_prefix("zattn-gqa-rot").is_none(),
+        "gqa-rot must stop at the IE.SDPA ShapeTo4D gap"
     );
 }
 

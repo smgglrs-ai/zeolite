@@ -355,7 +355,11 @@ impl RewritePattern for VariadicSplitRewriter {
             .ctx
             .get_attr(op, "axis")
             .and_then(|a| a.as_int())
-            .unwrap_or(0) as usize;
+            .unwrap_or(0);
+        // STAGE28-GQA: the negative-axis normalization (VariadicSplitOp's
+        // getInferredAxis — the raw-import form carries axis=-1 on the
+        // RoPE half-split; a negative axis indexes from the end)
+        let axis = if axis < 0 { axis + rank as i64 } else { axis } as usize;
         // getInferredSplitLengths: the explicit split_lengths attr, else
         // equal splits from num_splits (the opset1::Split semantics)
         let split_lengths: Vec<i64> = match rw.ctx.get_attr(op, "split_lengths") {

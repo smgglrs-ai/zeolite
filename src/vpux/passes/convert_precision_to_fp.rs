@@ -253,6 +253,13 @@ pub fn f32_to_f16_bits(v: f32) -> u16 {
     // subnormal or zero
     let mut m = mant | 0x80_0000; // implicit one
     let shift = (-14 - exp + 13) as u32;
+    // STAGE28-GQA: f32 0.0 (exp == -127) makes shift >= 126 — the C++
+    // `m >> shift` reads 0 there (x86 semantics); Rust's checked shift
+    // panics. For shift >= 25 the (24-bit) m is below half the smallest
+    // subnormal — round-to-nearest-even gives 0.
+    if shift >= 25 {
+        return sign;
+    }
     let mut half = m >> shift;
     let round_mask = (1u32 << shift) - 1;
     let round_bits = m & round_mask;

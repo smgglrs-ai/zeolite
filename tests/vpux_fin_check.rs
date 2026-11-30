@@ -48,6 +48,12 @@ fn import_to_substrate(name: &str) -> Option<IrContext> {
 
 fn build_stages() -> Vec<Box<dyn Pass>> {
     vec![
+        // STAGE28-GQA: the OV pre-import GQA decomposition (the reference
+        // decomposes before import — isGQAFlashEligible declines on the
+        // corpus; a no-op on every non-GQA entry)
+        Box::new(
+            zeolite::vpux::passes::group_query_attention_decomposition::DecomposeGroupQueryAttentionPass,
+        ),
         Box::new(ConvertVariadicSplitToStridedSlicePass),
         Box::new(CanonicalizerPass),
         Box::new(ConvertGQAToAttentionDMAPass),

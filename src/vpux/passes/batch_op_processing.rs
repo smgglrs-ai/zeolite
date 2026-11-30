@@ -702,11 +702,109 @@ impl RewritePattern for EliminateReshapeRoundtripInSDPAGate {
 
 // ---------------------------------------------------------------------------
 // The no-op proofs of the two untranslated rewriter sets — every pattern
-// of BOTH sets requires an `IE.Concat` in a specific producer position,
-// and NO Concat exists anywhere in the corpus (the inventory's census).
-// The pass checks the precondition up front and fails LOUDLY if it ever
-// breaks (never a silent no-op).
+// of BOTH sets requires a BATCH-axis `IE.Concat` (axis == the batch dim)
+// in a specific producer position. STAGE28-GQA: the decomposed RoPE
+// carries last-axis Concats — the gates below derive the reference's own
+// decline per op (propagate_op_through_batch_concat.cpp:56-66
+// isBatchConcat + the per-pattern match chains), replacing the old blunt
+// "any Concat" census (a Concat alone was never the pattern's match).
 // ---------------------------------------------------------------------------
+
+/// `isBatchConcat` (propagate_op_through_batch_concat.cpp:56-66): the
+/// per_axis attr exists and equals the batch dim (dim 0 on the corpus'
+/// rank-4 shapes — getBatchDim's first dim).
+fn is_batch_concat(ctx: &IrContext, concat: OpId) -> bool {
+    let Some(axis) = ctx.get_attr(concat, "per_axis").and_then(|a| a.as_int()) else {
+        return false;
+    };
+    let rank = ctx.value(ctx.op(concat).results[0]).ty.shape.raw().len() as i64;
+    if rank == 0 {
+        return false;
+    }
+    let axis = if axis < 0 { axis + rank } else { axis };
+    axis == 0
+}
+
+/// PropagateSoftmax (propagate_op_through_batch_concat.cpp:97-118) —
+/// the corpus tripwire: a SoftMax whose input (directly or through a
+/// single-use Add) is a batch Concat whose every input chains
+/// (single-use Reshape/AffineReshape/Multiply) to a single-use MatMul.
+/// Run as a post-pass detection (NOT inside the merged greedy set: in
+/// the reference the pattern rides the same set, but a corpus graph
+/// that formed the shape would need the untranslated rewrite — the
+/// loud error is the honest record; the corpus never forms it, the
+/// RoPE Concats are last-axis).
+fn propagate_softmax_would_match(ctx: &IrContext, op: OpId) -> bool {
+    if ctx.op(op).name != ie::SOFTMAX() {
+        return false;
+    }
+    let Some(&input) = ctx.op(op).operands.first() else {
+        return false;
+    };
+    let Some(mut producer) = ctx.defining_op(input) else {
+        return false; // block argument
+    };
+    if ctx.op(producer).name == OpName::new("IE", "Add") {
+        if let Some(&add_in) = ctx.op(producer).operands.first() {
+            if let Some(p) = ctx.defining_op(add_in) {
+                producer = p;
+            }
+        }
+    }
+    if ctx.op(producer).name != OpName::new("IE", "Concat") || !is_batch_concat(ctx, producer) {
+        return false;
+    }
+    // isEnabledInput (:103-109): single-use Reshape/AffineReshape/
+    // Multiply chain to a single-use MatMul
+    fn is_enabled(ctx: &IrContext, mut v: ValueId) -> bool {
+        loop {
+            let Some(def) = ctx.defining_op(v) else {
+                return false;
+            };
+            let n = ctx.op(def).name.to_string();
+            if n == "IE.Reshape" || n == "IE.AffineReshape" || n == "IE.Multiply" {
+                if ctx.value(v).uses.len() != 1 {
+                    return false;
+                }
+                v = ctx.op(def).operands[0];
+                continue;
+            }
+            return n == "IE.MatMul" && ctx.value(v).uses.len() == 1;
+        }
+    }
+    ctx.op(producer)
+        .operands
+        .iter()
+        .all(|&i| is_enabled(ctx, i))
+}
+
+/// PropagateReshape<ReshapeT> (propagate_op_through_batch_concat.cpp:
+/// 235-266) — the corpus tripwire: a Reshape/AffineReshape whose input
+/// is a single-use batch Concat (the shape/size gates follow in the
+/// reference; the batch-Concat precondition is the corpus-relevant
+/// one).
+fn propagate_reshape_would_match(ctx: &IrContext, op: OpId) -> bool {
+    let n = ctx.op(op).name.to_string();
+    if n != "IE.Reshape" && n != "IE.AffineReshape" {
+        return false;
+    }
+    let Some(&input) = ctx.op(op).operands.first() else {
+        return false;
+    };
+    // :249-253 — the input shape gates: rank-2 input only (the sliced
+    // 3D-matmul fixture's rank-3 concat output declines here in the
+    // reference too)
+    if ctx.value(input).ty.shape.raw().len() != 2 {
+        return false;
+    }
+    let Some(def) = ctx.defining_op(input) else {
+        return false;
+    };
+    if ctx.op(def).name != OpName::new("IE", "Concat") {
+        return false;
+    }
+    ctx.value(input).uses.len() == 1 && is_batch_concat(ctx, def)
+}
 
 // ---------------------------------------------------------------------------
 // The pass
@@ -731,26 +829,11 @@ impl Pass for BatchOpProcessingPipelineExecutorPass {
     }
     fn run(&mut self, module: &mut IrContext, _ctx: &PassContext) -> Result<(), PassError> {
         for body in func_bodies(module) {
-            // The no-op proof for the two untranslated sets: EVERY pattern
-            // of EliminateReshapeRoundtripInSDPA and PropagateOpThrough-
-            // BatchConcat requires an IE.Concat in a producer position,
-            // and no Concat exists in the corpus (the inventory census).
-            // A pre-existing Concat is the loud error; NOTE a Concat
-            // CREATED by MatMulOpConverter's own slicing would chain into
-            // PropagateReshape in the reference (the merged greedy set
-            // revisits new ops) — recorded in BATCH_OP_GAPS; the corpus
-            // path (ReshapeND, no slicing) never creates one.
-            for op in module.walk_block(body) {
-                if module.op(op).name == OpName::new("IE", "Concat") {
-                    return Err(PassError {
-                        pass: "IE.batch-op-processing-pipeline-rewriter-executor",
-                        message: "an IE.Concat exists — the EliminateReshapeRoundtripInSDPA \
-                                  and PropagateOpThroughBatchConcat rewrites it would reach \
-                                  are not translated (see BATCH_OP_GAPS)"
-                            .to_string(),
-                    });
-                }
-            }
+            // STAGE28-GQA: the old blunt "any Concat" census is replaced
+            // by the translated match gates below (EliminateReshapeRound-
+            // tripInSDPAGate / PropagateSoftmaxGate / PropagateReshape-
+            // Gate) — the decomposed RoPE's last-axis Concats derive the
+            // reference's own decline per op.
             let mut set = PatternSet::new();
             // benefit order (getBenefitLevels(5) = [4,3,2,1,0]):
             set.add(Box::new(SwapInputsConverter)); // 4
@@ -766,6 +849,31 @@ impl Pass for BatchOpProcessingPipelineExecutorPass {
                 pass: "IE.batch-op-processing-pipeline-rewriter-executor",
                 message: e,
             })?;
+            // STAGE28-GQA: the propagate-set tripwires — the translated
+            // match gates of PropagateSoftmax / PropagateReshape run as a
+            // post-pass detection (a corpus graph forming their shapes
+            // needs the untranslated rewrites — loud, never a silent
+            // no-op; the RoPE last-axis Concats derive the decline)
+            for op in module.walk_block(body) {
+                if propagate_softmax_would_match(module, op) {
+                    return Err(PassError {
+                        pass: "IE.batch-op-processing-pipeline-rewriter-executor",
+                        message: "PropagateSoftmax matched (SoftMax over a batch Concat of \
+                                  MatMuls): the rewrite (propagate_op_through_batch_concat.\
+                                  cpp:118-189) is not translated"
+                            .to_string(),
+                    });
+                }
+                if propagate_reshape_would_match(module, op) {
+                    return Err(PassError {
+                        pass: "IE.batch-op-processing-pipeline-rewriter-executor",
+                        message: "PropagateReshape matched (Reshape over a single-use batch \
+                                  Concat): the rewrite (propagate_op_through_batch_concat.\
+                                  cpp:266-290) is not translated"
+                            .to_string(),
+                    });
+                }
+            }
         }
         Ok(())
     }
@@ -822,6 +930,34 @@ mod tests {
         }
         .run(ctx, &PassContext::default())
         .unwrap();
+    }
+
+    /// STAGE28-GQA: the sliced 3D-matmul form (the batch Concat of the
+    /// [8,8] slice matmuls + the output Reshape) is a PropagateReshape
+    /// MATCH in the reference too (its merged greedy set chains into
+    /// the propagate rewrite — the [32,8] rank-2 concat passes the
+    /// :249-266 gates) — our pass errors LOUDLY on it (the rewrite is
+    /// a recorded gap; the corpus never forms the shape, its RoPE
+    /// Concats are last-axis).
+    #[test]
+    fn sliced_3d_matmul_form_trips_the_propagate_reshape_gate() {
+        let mut ctx = IrContext::default();
+        let body = build_func(&mut ctx);
+        build_matmul(
+            &mut ctx,
+            body,
+            f16(vec![4, 8, 64]),
+            f16(vec![4, 64, 8]),
+            f16(vec![4, 8, 8]),
+            false,
+            false,
+        );
+        let err = BatchOpProcessingPipelineExecutorPass {
+            enable_grouped_matmul: false,
+        }
+        .run(&mut ctx, &PassContext::default())
+        .expect_err("the sliced form is a PropagateReshape match");
+        assert!(err.message.contains("PropagateReshape matched"));
     }
 
     /// matmul.cpp:98-129 — supportedHeightWidthConfigs is the EMPTY set,
@@ -925,7 +1061,24 @@ mod tests {
             false,
             false,
         );
-        run_pass(&mut ctx);
+        // STAGE28-GQA: driven through the pattern set directly (the
+        // full pass now errors LOUDLY on this form — the sliced
+        // batch-Concat + output Reshape is a PropagateReshape match in
+        // the reference too; see sliced_3d_matmul_form_trips_the_
+        // propagate_reshape_gate). This test pins the SLICING
+        // converter's mechanics.
+        {
+            let mut set = PatternSet::new();
+            set.add(Box::new(SwapInputsConverter));
+            set.add(Box::new(EliminateReshapeRoundtripInSDPAGate));
+            set.add(Box::new(ReshapeNDInputConverter {
+                enable_grouped_matmul: false,
+            }));
+            set.add(Box::new(MatMulOpConverter {
+                enable_grouped_matmul: false,
+            }));
+            drivers::apply_patterns_greedily(&mut ctx, body, set, 10).unwrap();
+        }
         let matmuls: Vec<OpId> = ctx
             .walk_block(body)
             .into_iter()

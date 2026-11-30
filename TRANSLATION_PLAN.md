@@ -2840,3 +2840,43 @@ Report: docs/vpux-m4fin-report.md. The mission's two owners:
   VPU.TilingStrategyAssignment (the cost-model class); zdec2's
   VPU.DetectInPlaceEltwise; gqa-rot's the bufferization members
   (ConvertOpBufferizeModel + the GatherDMA bufferize).
+
+## Stage 28-gqa (2026-12-01, branch stage28-gqa) — THE ROOT DIVERGENCE: the reference DECOMPOSES gqa-rot's GQA in the OV frontend; the AttentionDMA path retracted; the decomposed graph lands to the SDPA chain
+
+Report: docs/vpux-gqa-import-report.md. The session the mission framed
+as "the bufferization members" turned out to have its real owner at the
+IMPORT: the reference's OV frontend runs
+`ov::pass::GroupQueryAttentionDecomposition` before the IE import
+(gated by `isGQAFlashEligible` — NPU40XX needs optimizationLevel==3 AND
+totalSeqLen >= 512; the corpus GQA has totalSeqLen 4) — the reference's
+gqa-rot IR is the DECOMPOSED graph (RoPE eltwise chains +
+ScatterUpdate + Greater/Select mask + IE.SDPA), NOT the AttentionDMA
+form. The wave-4 "convert-gqa-to-attention-dma fires" pin is RETRACTED
+(it pinned our own un-decomposed import). Landed:
+
+- `DecomposeGroupQueryAttentionPass` (1:1 corpus-scoped from
+  group_query_attention_decomposition.cpp:60-800 + the OV
+  common-opt folds, each cited) at the head of the IE chain —
+  pinned against the reference's raw-import dump (refdump BEFORE
+  ConvertVariadicSplitToStridedSlice) + the canonical ov model
+  (NPU_SERIALIZE_CANONICAL_MODEL=1, all 22 constant values).
+- ConvertShapeTo4D completed: TransposeConverter (:2613-2656, +
+  getMergedPermutationAndShape/extendPermutationAndShape,
+  permute_utils.cpp:167-289 — the RoPE 5D transposes) +
+  SelectConverter (:3311-3427 — the mask Select).
+- The batch-op propagate gates translated (isBatchConcat +
+  PropagateSoftmax/PropagateReshape match chains as post-pass
+  tripwires; the sliced 3D-matmul form pinned as a genuine match).
+- Substrate fixes: f32_to_f16_bits(0.0) shift panic; the
+  VariadicSplit negative-axis normalization.
+
+gqa-rot now stops at IE.convert-shape-to-4d on the still-whole IE.SDPA
+— the named remaining walk: IE.fuse-attention (member 43,
+createAttentionFromSDPA), IE.decompose-attention (member 48, the
+QK/SoftMax/SV chain), IE.fuse-rope (member 62, the chains re-fuse to
+IE.RoPE — the golden's builtin_RoPE task), IE.convert-subtract-to-add
+(member 132), then the VPU conversion of the new op set, the workloads
+members, and the mission's bufferization members (unchanged owners,
+reachable after the SDPA chain). The mission's rank-2-vs-4D INDEXED-arm
+item is closed by the root fix. rope + m4 byte gates GREEN, 845 tests
+green, fmt clean, `zeolite blob` sha256 795525b2…c96 unchanged.
