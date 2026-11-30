@@ -105,6 +105,49 @@ pub fn is_pure_view_op(name: &OpName) -> bool {
     )
 }
 
+/// NDTypeInterface::changeShape — the shape-only change: the order,
+/// elem type and mem space of `ty` are preserved (the reference's
+/// rewrites retype via changeShape on the op's OWN output type, never
+/// through a rank-canonical fresh type — the round-6 order-annotation
+/// divergence root: ie::retyped forced NCHW here, losing the NHWC the
+/// conv carried since AdjustLayouts/OptimizeReorders).
+fn change_shape(ty: &NdType, shape: Vec<i64>) -> NdType {
+    NdType {
+        shape: crate::vpux::ir::types::Shape(shape),
+        order: ty.order,
+        elem_type: ty.elem_type,
+        mem_kind: ty.mem_kind,
+        strides: None,
+    }
+}
+
+/// IE::AffineReshapeOp::create's inferred result type
+/// (dialect/IE/IR/ops/affine_reshape.cpp:34-64
+/// inferReturnTypeComponents): the shape from the `shape_value` attr,
+/// the layout from Const::inferAffineReshapeOutputLayout over the
+/// INPUT's order + the dim_mapping, the elem type + mem space carried
+/// from the input.
+fn affine_reshape_out_type(
+    ctx: &crate::vpux::ir::IrContext,
+    input: ValueId,
+    dim_mapping: &[Vec<i64>],
+    out_shape: &[i64],
+) -> Result<NdType, String> {
+    let in_ty = ctx.value(input).ty.clone();
+    let out_order = crate::vpux::passes::canonicalizer::infer_affine_reshape_output_layout(
+        &in_ty.order.to_permutation(),
+        dim_mapping,
+    )
+    .ok_or_else(|| "AffineReshape layout inference failed".to_string())?;
+    Ok(NdType {
+        shape: crate::vpux::ir::types::Shape(out_shape.to_vec()),
+        order: out_order,
+        elem_type: in_ty.elem_type,
+        mem_kind: in_ty.mem_kind,
+        strides: None,
+    })
+}
+
 /// :450-454 `buildCustomOp` for the Convolution instantiation — the
 /// clone with the new input and the retyped output.
 fn clone_convolution(rw: &mut PatternRewriter, op: OpId, input: ValueId, out_ty: NdType) -> OpId {
@@ -139,14 +182,15 @@ fn expand_dim_to_reshape(
     let new_size = (in_shape[dim_to_expand] + divide - 1) / divide * divide;
     let mut pad_end = vec![0i64; in_shape.len()];
     pad_end[dim_to_expand] = new_size - in_shape[dim_to_expand];
-    // IE::ExpandOp::create — pads_begin/pads_end IntArrays
-    let expand_ty = ie::retyped(
+    // IE::ExpandOp::create — pads_begin/pads_end IntArrays; the output
+    // type is inferred from the input (changeShape, the order kept)
+    let expand_ty = change_shape(
+        &rw.ctx.value(input).ty.clone(),
         {
             let mut s = in_shape.clone();
             s[dim_to_expand] = new_size;
             s
         },
-        rw.ctx.value(input).ty.elem_type,
     );
     let expand = rw.create_before(
         op,
@@ -165,24 +209,24 @@ fn expand_dim_to_reshape(
     rw.ctx.op_mut(expand).loc = Some(format!("{base}.expand"));
     let expand_out = rw.ctx.op(expand).results[0];
     // the conv over the expanded input, output retyped to the padded H/W
+    // (:489-491 targetOutType = op.getOutput().getType().changeShape —
+    // the order preserved)
     let mut target_out = out_shape.clone();
     target_out[dim_to_expand] = new_size;
     let conv = clone_convolution(
         rw,
         op,
         expand_out,
-        ie::retyped(
-            target_out,
-            rw.ctx.value(rw.ctx.op(op).results[0]).ty.elem_type,
-        ),
+        change_shape(&rw.ctx.value(rw.ctx.op(op).results[0]).ty.clone(), target_out),
     );
-    // IE::SliceOp::create — offsets 0, sizes = the ORIGINAL output shape
+    // IE::SliceOp::create — offsets 0, sizes = the ORIGINAL output shape;
+    // the result type inferred from the new conv's output
     let conv_out = rw.ctx.op(conv).results[0];
     let slice = rw.create_before(
         op,
         OpName::new("IE", "Slice"),
         vec![conv_out],
-        vec![rw.ctx.value(rw.ctx.op(op).results[0]).ty.clone()],
+        vec![change_shape(&rw.ctx.value(conv_out).ty.clone(), out_shape.clone())],
     );
     rw.ctx.set_attr(
         slice,
@@ -335,28 +379,32 @@ impl RewritePattern for ReshapeConvInput {
                         && ri_shape[0] == in_shape[0]
                     {
                         // clone over the reshape's input, infer the
-                        // shape, AR back with the out mapping
-                        let out_elem = rw.ctx.value(rw.ctx.op(conv_op).results[0]).ty.elem_type;
+                        // shape (inferReturnTypes SHAPE mode — the
+                        // layout components of the ORIGINAL conv output
+                        // are kept, :702), AR back with the out mapping
+                        let orig_out_ty = rw.ctx.value(rw.ctx.op(conv_op).results[0]).ty.clone();
                         let oc = rw.ctx.value(rw.ctx.op(conv_op).operands[1]).ty.shape.raw()[0];
                         let new_conv = clone_convolution(
                             rw,
                             conv_op,
                             reshape_input,
-                            ie::retyped(vec![ri_shape[0], oc, ri_shape[2], ri_shape[3]], out_elem),
+                            change_shape(
+                                &orig_out_ty,
+                                vec![ri_shape[0], oc, ri_shape[2], ri_shape[3]],
+                            ),
                         );
                         let new_out = rw.ctx.op(new_conv).results[0];
-                        let orig_out_shape = rw
-                            .ctx
-                            .value(rw.ctx.op(conv_op).results[0])
-                            .ty
-                            .shape
-                            .raw()
-                            .to_vec();
+                        let orig_out_shape = orig_out_ty.shape.raw().to_vec();
                         let ar = rw.create_before(
                             conv_op,
                             OpName::new("IE", "AffineReshape"),
                             vec![new_out],
-                            vec![ie::retyped(orig_out_shape.clone(), out_elem)],
+                            vec![affine_reshape_out_type(
+                                rw.ctx,
+                                new_out,
+                                &out_dim_mapping,
+                                &orig_out_shape,
+                            )?],
                         );
                         rw.ctx.set_attr(
                             ar,
@@ -384,19 +432,23 @@ impl RewritePattern for ReshapeConvInput {
         };
         // :731-752 — the tile-divisibility search: numTiles == 1 on
         // this compilation (the module doc) — skipped
-        // :754-771 — the input AffineReshape
+        // :754-771 — the input AffineReshape (IE::AffineReshapeOp::create
+        // — the result type INFERRED from the input: the layout via
+        // Const::inferAffineReshapeOutputLayout, IE/IR/ops/
+        // affine_reshape.cpp:34-64; the round-6 fix — this was
+        // rank-canonical NCHW, the order-annotation divergence root)
         let new_in_shape = vec![in_shape[0], in_shape[1], new_height, new_width];
         let in_dim_mapping: Vec<Vec<i64>> = if align_on_h {
             vec![vec![0], vec![1], vec![2], vec![2, 3]]
         } else {
             vec![vec![0], vec![1], vec![2, 3], vec![3]]
         };
-        let in_elem = rw.ctx.value(input).ty.elem_type;
+        let in_ar_out_ty = affine_reshape_out_type(rw.ctx, input, &in_dim_mapping, &new_in_shape)?;
         let in_ar = rw.create_before(
             conv_op,
             OpName::new("IE", "AffineReshape"),
             vec![input],
-            vec![ie::retyped(new_in_shape.clone(), in_elem)],
+            vec![in_ar_out_ty],
         );
         rw.ctx.set_attr(
             in_ar,
@@ -408,28 +460,28 @@ impl RewritePattern for ReshapeConvInput {
         rw.ctx.op_mut(in_ar).loc = Some(format!("{base}.balance_reshape_in"));
         let in_ar_out = rw.ctx.op(in_ar).results[0];
         // :772-782 — the clone over the reshaped input, output retyped
-        // [N, OC, newH, newW]
-        let out_shape = rw
-            .ctx
-            .value(rw.ctx.op(conv_op).results[0])
-            .ty
-            .shape
-            .raw()
-            .to_vec();
+        // [N, OC, newH, newW] via changeShape on the ORIGINAL conv
+        // output type (the order kept — :778-782)
+        let orig_out_ty = rw.ctx.value(rw.ctx.op(conv_op).results[0]).ty.clone();
+        let out_shape = orig_out_ty.shape.raw().to_vec();
         let oc = rw.ctx.value(rw.ctx.op(conv_op).operands[1]).ty.shape.raw()[0];
         let new_conv = clone_convolution(
             rw,
             conv_op,
             in_ar_out,
-            ie::retyped(vec![out_shape[0], oc, new_height, new_width], in_elem),
+            change_shape(
+                &orig_out_ty,
+                vec![out_shape[0], oc, new_height, new_width],
+            ),
         );
         let new_out = rw.ctx.op(new_conv).results[0];
-        // :783-787 — the output AffineReshape back to the original shape
+        // :783-787 — the output AffineReshape back to the original
+        // shape (the type inferred from the new conv's output)
         let ar = rw.create_before(
             conv_op,
             OpName::new("IE", "AffineReshape"),
             vec![new_out],
-            vec![ie::retyped(out_shape.clone(), in_elem)],
+            vec![affine_reshape_out_type(rw.ctx, new_out, &out_dim_mapping, &out_shape)?],
         );
         rw.ctx.set_attr(
             ar,
