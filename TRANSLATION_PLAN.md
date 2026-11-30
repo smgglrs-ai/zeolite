@@ -2076,3 +2076,73 @@ member list (every member classified: byte-green / no-option /
 corpus-no-op / loud, each with its citation). Report:
 docs/vpux-wave11-ser-report.md. 766 lib tests + all suites green,
 fmt, zeolite blob sha256 795525b2..c96 unchanged, goldens untouched.
+
+## Stage 26-ser — ConvertVPUIP2VPUMI40XX task-section serialization + the fixed-content ELF rows (wave 12, branch stage25-mi40)
+
+The FINAL-SERIALIZATION session: the task-section half of
+ConvertVPUIP2VPUMI40XX + the six fixed-content ELF-lowering members.
+All commits green (829 tests, fmt, `zeolite blob` sha256 795525b2…c96
+unchanged, goldens untouched).
+
+**Landed**:
+- `elf_out/task_sections.rs` — the 224-B VpuDMATask descriptors (the
+  dma_composer.cpp field set with every bit position cited from
+  NPUReg40XX/types.td:744-765 and proven against the golden cfg words
+  0x00010000{A,B,E,F}FFF{F,0}00), the DMAOutOfOrderOptimization corpus
+  model (per-queue first-task rule + the DeclareBuffer-only overlap
+  check, the io windows disjoint), the barrier masks
+  (computeMaskLo/Hi), the 64-B work-item entries, the
+  mapped_inference (1728+704, every field offset byte-proven against
+  the golden incl. the fillBits MASK semantics of the used flags —
+  dpu_used = the tile mask, NOT task presence) + the nnrt_config, and
+  the relocation content model (the descriptor link chain, the
+  address words, the wi_desc_ptr/list refs).
+- `elf_out/content_sections.rs` — note.MappedInferenceVersion,
+  note.LoaderABIVersion, meta.PlatformInfo, compatibility_string,
+  info.compiler.hash, perf.metrics — six sections BYTE-IDENTICAL vs
+  both goldens (perf modulo the named per-network tick-rows/
+  activity-factor derivation).
+
+**The findings**:
+1. **the list-index model corrected**: the DMA descriptor lists are
+   per-QUEUE (tile, channel) with the channel = the DMA direction over
+   the SOURCE memory kind (collectMappedInferenceTaskInfo,
+   dmaDirectionRank=2) — NOT the wave-11 maximal-runs heuristic (which
+   agreed on the reference's CMX form by coincidence). On our DDR
+   chain the kernel lands at wi 1, not 2 — the divergence is the
+   DDR→CMX io-copy destination.
+2. **the FetchDMA placeholders decoded**: the golden's list heads
+   carry 2 placeholder FetchDMAs = the compute task-section
+   descriptor-group fetches (rope: width 40/96 = the range/invocation
+   lists → CMX 0x402040d8/0x402051a0; m4: 352/224 = invariant/
+   variant), src rela'd to the task sections, no barrier masks, and
+   they flip the SyncDMA's ord bit (3rd-on-queue → OOO). Owner:
+   AddPlaceholderFetchDMAsPWLM + ResolveWLMTaskLocation +
+   ConvertFetchDmasToFetchTaskOps.
+3. **the golden's LoaderABIVersion is (1,2,2)** (elf=1.2.2) — the
+   wave-1 constant (1,4,0) was our own blob's form.
+4. **the m4 input-region barrier's producer is the WEIGHTS copy**
+   (golden [4]: const → CMX, prod 0x4) — the SW chain has no weights
+   DMA (the kernel reads the DDR const directly), so our input copy
+   produces it; same DDR→CMX family.
+
+**The gates** (tests/vpux_wave12_ser_check.rs): every DMA task our
+rope chain carries serializes EXACTLY the golden counterpart
+descriptor (cfg/widths/masks/sched/pad; the SyncDMA ord bit and the
+address words excluded BY NAME with owners); the relocation model
+(the link chain + io.NetworkInput srcs + StaticAlloc offsets); the
+work-item/mapped-inference content rows; the m4 overlap form (+
+the weights-copy producer residual); our sections round-trip through
+the 1:1 writer → reader byte-identically; the six fixed-content
+sections byte-identical on both entries.
+
+**Remaining (the named queue)**: the DDR→CMX allocation
+(FeasibleAllocation — the CMX workspace for SW inputs, also owns the
+list-1 split + the weights copy + the result DMA's CMX source), the
+FetchDMA placeholder pass + the WLM task locations, the shave
+range/invocation sections (the SW task serialization), the
+MetadataSection/io.Network* emitters, the perf tick/activity
+cost-model derivation, the ELF symbol/relocation finalization (the
+container is proven; the content model landed this wave), and the
+stage-2a DPU composition (the parallel session). Report:
+docs/vpux-wave12-ser-report.md.
