@@ -222,3 +222,5 @@ mod tests {
         assert_eq!(blob, out, "round-trip must be byte-identical");
     }
 }
+
+pub mod wlm_sections;

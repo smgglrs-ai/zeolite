@@ -590,7 +590,7 @@ fn the_golden_m4_section_ledger() {
         // --- the constant data ---
         ("buffer.Constant", "the const.Declare serialization (the @VPU.SW-side consts ride the SW path)", "GAP — the ELF lowering (our const.Declare carries the content)"),
         // --- the barrier config ---
-        ("program.managedBarrier", "VPURT.WlmSplitGraphToPages + VPURT.AssignPhysicalBarriers + OptimizeBarriersSlotsUsage (all TRANSLATED wave 10) + AddFinalBarrier (wave 9) + AddStartBarrier (translated, unwired — the enqueue-form arm)", "CONTENT MATCHED (wave 10): the chain's ConfigureBarrier table reproduces the golden's reversed partial-WLM pid geometry (3-2-1-0) with the first two entries EXACT; residuals named at the gate (the golden's 3rd barrier = the stage-2a DPU-act hop; our 4th = the unused net-result-exec barrier) — the byte SERIALIZATION is the ELF-lowering gap"),
+        ("program.managedBarrier", "VPURT.WlmSplitGraphToPages + AssignPhysicalBarriers + OptimizeBarriersSlotsUsage + AddFinalBarrier + AddStartBarrier (WIRED wave 11, the golden-proven synthesize arm) + BarrierOptimization (TRANSLATED wave 11 — the rope merge) + FindWlmEnqueueBarrierWithPages (TRANSLATED wave 11 — the enqueue attrs) + the elf_out emitter", "BYTE-IDENTICAL (wave 11, gate (b)): our emitted 96-B section == the golden, m4 AND rope — the full table incl. work_item_idx=2/enqueue_count=1"),
         // --- the DPU task (the stage-2a-dependent half) ---
         ("task.dpu.invariant", "bufferize_vpu_nce_ops_interface (NCEClusterTask) + ExpandDPUConfig — needs the stage-2a IE-tail residual to fire on m4's MatMul", "GAP — UPSTREAM (stage 2a): the golden routes the MatMul to the DPU, our chain has the SW.Kernel task"),
         ("task.dpu.variant", "same as task.dpu.invariant", "GAP — UPSTREAM (stage 2a)"),
@@ -598,8 +598,8 @@ fn the_golden_m4_section_ledger() {
         ("task.dma.", "ConvertTransferOpsToDMAs (TRANSLATED wave 9 — the 2 NNDMA tasks: the input io-copy + the net-result copy) + ConvertVPUIP2VPUMI40XX (the register serialization) + the DPU-act DMAs the golden's 1120-B list also holds (stage 2a)", "PARTIAL — the task form exists; the descriptor SERIALIZATION + the DPU-act descriptors are gaps"),
         // --- the mapped-inference / WLM machinery ---
         ("meta.PlatformInfo", "VPUMI40XX.AddPlatformInfo", "GAP — the ELF lowering"),
-        ("program.workItem", "the WLM family (WlmSplitGraphToPages TRANSLATED wave 10 — the page assignment; FindWlmEnqueueBarrierWithPages + AddBootstrapWorkItems remain the owners)", "PARTIAL — the pages exist on our chain (all page 0, matching the 4-barrier golden form); the work-item serialization + the enqueue-barrier attrs are the remaining WLM gaps"),
-        ("program.bootstrap", "VPUMI40XX.AddBootstrapBarriers", "GAP — the WLM machinery"),
+        ("program.workItem", "ConvertVPUIP2VPUMI40XX + AddBootstrapWorkItems (the work-item vector: the DMA descriptor lists then the compute tasks — the corpus model implemented in elf_out/wlm_sections.rs for the INDEX; the 64-B entries + their relocations remain)", "PARTIAL — the work-item INDEX model matches the golden (the kernel = wi 2, byte-proven through managedBarrier[0].work_item_idx); the entry serialization (wi_desc_ptr relocations, the DMA list split) is the ELF-lowering remainder"),
+        ("program.bootstrap", "VPUMI40XX.AddBootstrapBarriers", "BYTE-IDENTICAL (wave 11, gate (b)): the used pids in ascending order == the golden's [0,1,2,3] (the corpus form of the initial barrier programming)"),
         ("note.MappedInferenceVersion", "VPUMI40XX.AddMappedInferenceVersionOp", "GAP — the ELF lowering"),
         ("program.mapped_inference", "ConvertVPUIP2VPUMI40XX", "GAP — the ELF lowering (the register-mapped task lists)"),
         ("program.nnrt_config", "the nnrt config serialization", "GAP — the ELF lowering"),

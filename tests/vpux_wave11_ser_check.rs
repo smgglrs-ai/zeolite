@@ -295,3 +295,29 @@ fn the_rope_barrier_config_matches_the_golden_table() {
     let enq = u32::from_le_bytes(e0[16..20].try_into().unwrap());
     assert_eq!((wi, enq), (2, 1));
 }
+
+/// GATE (b), THE FIRST BYTE-LEVEL ROWS: our emitted
+/// program.managedBarrier (96 B) and program.bootstrap (16 B) vs the
+/// golden m4 blob — section content byte-identical.
+#[test]
+fn the_wlm_sections_are_byte_identical_to_the_golden() {
+    for entry in ["zattn-m4", "zattn-rope"] {
+        let (ctx, _, _, _) = run_chain(entry);
+        let blob = std::fs::read(corpus_dir().join(format!("{entry}.blob"))).expect("golden");
+        let elf = zeolite::elf::ElfFile::parse(&blob).expect("the 1:1 reader");
+
+        let ours = zeolite::vpux::elf_out::wlm_sections::emit_managed_barrier_section(&ctx);
+        let golden = &elf.find("program.managedBarrier").unwrap().data;
+        assert_eq!(
+            ours, *golden,
+            "{entry}: program.managedBarrier must be byte-identical"
+        );
+
+        let ours = zeolite::vpux::elf_out::wlm_sections::emit_bootstrap_section(&ctx);
+        let golden = &elf.find("program.bootstrap").unwrap().data;
+        assert_eq!(
+            ours, *golden,
+            "{entry}: program.bootstrap must be byte-identical"
+        );
+    }
+}
