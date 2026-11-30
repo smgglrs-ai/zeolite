@@ -2,10 +2,12 @@
 # vpux-perf.sh — the compile-TIME comparison runner (docs/vpux-translation.md §6).
 #
 # "Same perf" = (i) byte-identical blobs => identical device perf by
-# construction; (ii) compile time within ±20% of the C++ compiler per
-# corpus model. This script measures (ii): it runs the perf protocol
-# (same machine, warm page cache, N runs, MEDIAN) against two producers
-# and prints the ratio table.
+# construction; (ii) compile time NOT SLOWER than the C++ compiler
+# (ratio <= 1.2, one-sided — faster than the reference is a PASS with
+# the ratio recorded: the requirement guards against regression, not
+# against improvement). This script measures (ii): it runs the perf
+# protocol (same machine, warm page cache, N runs, MEDIAN) against two
+# producers and prints the ratio table.
 #
 # usage:
 #   scripts/vpux-perf.sh baseline <runs>   # re-measure the C++ oracle baseline
@@ -27,7 +29,7 @@ case "${1:-}" in
 import json, sys
 ours = {r["name"]: r for r in json.load(open(sys.argv[1]))}
 base = {r["name"]: r for r in json.load(open(sys.argv[2]))}
-print(f"{'model':20} {'ours(s)':>9} {'baseline(s)':>12} {'ratio':>7}  gate(±20%)")
+print(f"{'model':20} {'ours(s)':>9} {'baseline(s)':>12} {'ratio':>7}  gate(<=1.2)")
 fail = False
 for name, b in base.items():
     o = ours.get(name)
@@ -36,7 +38,7 @@ for name, b in base.items():
         fail = True
         continue
     ratio = o["compile_seconds_median"] / b["compile_seconds_median"]
-    ok = 0.8 <= ratio <= 1.2
+    ok = ratio <= 1.2  # one-sided: not slower (see the header note)
     fail |= not ok
     print(f"{name:20} {o['compile_seconds_median']:9.3f} {b['compile_seconds_median']:12.3f} "
           f"{ratio:7.3f}  {'PASS' if ok else 'FAIL'}")
