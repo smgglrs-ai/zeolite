@@ -211,6 +211,12 @@ fn dma_channel(ctx: &IrContext, task: OpId) -> u32 {
     }
 }
 
+/// A placeholder FetchDMA task (the AddPlaceholderFetchDMAsPWLM form —
+/// the inner op class the fetch expansion below recognizes).
+fn is_fetch_placeholder(ctx: &IrContext, task: OpId) -> bool {
+    ctx.op(inner_op(ctx, task)).name.op == "FetchDMA"
+}
+
 /// The symbol an address operand resolves to (the AddELFSymbolTable
 /// content model): the net-func block args are the io.NetworkInput
 /// entries; VPUIP.StaticAlloc results are buffer.DDR.0 + offset (the
@@ -238,14 +244,50 @@ fn net_func_block(ctx: &IrContext) -> Option<crate::vpux::ir::BlockId> {
     None
 }
 
+/// The net-func block args that are NETWORK OUTPUTS — the buffers
+/// AddBuffersForNetResults appended (updateFuncOp :34-53: one entry
+/// arg per function result). Detection: an arg written as an inner
+/// task op's output buffer (operand 1) — the io copies read the
+/// inputs (operand 0) and write the outputs (operand 1); the
+/// AddELFSymbolTable content model binds them to io.NetworkOutput.N
+/// (the golden: rela.task.dma.0.1.symtab.io.NetworkOutput[.NetworkOut
+/// put.0] at the result DMA's dst word).
+fn net_output_args(ctx: &IrContext) -> Vec<crate::vpux::ir::ValueId> {
+    let mut outs = Vec::new();
+    if let Some(block) = net_func_block(ctx) {
+        for arg in ctx.block(block).args.clone() {
+            let is_output = ctx.value(arg).uses.iter().any(|u| {
+                let od = ctx.op(u.op);
+                u.operand == 1
+                    && od.name.dialect == "VPUIP"
+                    && matches!(od.name.op.as_str(), "Copy" | "NNDMA" | "SyncDMA")
+            });
+            if is_output {
+                outs.push(arg);
+            }
+        }
+    }
+    outs
+}
+
 fn resolve_addr(ctx: &IrContext, v: ValueId) -> AddrSymbol {
     let net_block = net_func_block(ctx);
     match ctx.value(v).def {
         ValueDef::BlockArg { block, index } => {
             if Some(block) == net_block {
-                AddrSymbol::Reloc {
-                    symbol: format!("io.NetworkInput.{index}"),
-                    addend: 0,
+                // the network-output args (the appended result buffers)
+                // resolve to io.NetworkOutput.N; the rest are the
+                // io.NetworkInput.N entries
+                if let Some(n) = net_output_args(ctx).iter().position(|&a| a == v) {
+                    AddrSymbol::Reloc {
+                        symbol: format!("io.NetworkOutput.{n}"),
+                        addend: 0,
+                    }
+                } else {
+                    AddrSymbol::Reloc {
+                        symbol: format!("io.NetworkInput.{index}"),
+                        addend: 0,
+                    }
                 }
             } else {
                 AddrSymbol::Unresolved("block arg of a non-net function")
@@ -410,7 +452,14 @@ pub fn emit_task_sections(ctx: &IrContext) -> TaskSections {
     // collectMappedInferenceTaskInfo's dmaHeads/dmaCount model
     let mut lists: Vec<(u32, u32, Vec<usize>)> = Vec::new(); // (tile, list, task idxs)
     for (i, &t) in dma_tasks.iter().enumerate() {
-        let channel = dma_channel(ctx, t);
+        let channel = if is_fetch_placeholder(ctx, t) {
+            // the placeholder fetches ride the DDR queue (the
+            // fetchDmaQueueType — DMA_NN port 0, DDR channel,
+            // add_placeholder_fetch_dmas_pwlm.cpp:366-368)
+            0
+        } else {
+            dma_channel(ctx, t)
+        };
         match lists
             .iter_mut()
             .find(|(ti, li, _)| *ti == 0 && *li == channel)
@@ -422,19 +471,50 @@ pub fn emit_task_sections(ctx: &IrContext) -> TaskSections {
     // list order: channel ascending (the golden: 0.0 = DDR, 0.1 = CMX)
     lists.sort_by_key(|(_, l, _)| *l);
 
+    // ResolveWLMTaskLocation's model — the CMX task locations the
+    // fetch dsts and the compute work items' desc_ptr words carry
+    let locations = super::task_locations::TaskLocations::resolve(ctx);
+
     let mut dma_lists = Vec::new();
     for &(tile, list, ref idxs) in &lists {
-        let mut data = Vec::with_capacity(idxs.len() * 224);
-        let mut relas = Vec::new();
-        for (pos, &i) in idxs.iter().enumerate() {
+        // Phase 1 — materialize the descriptor specs: one per queue
+        // entry, with each FetchDMA placeholder expanding into the
+        // primary + secondary list fetch pair (UnrollFetchTaskOps).
+        enum Spec {
+            Fetch(super::task_locations::TaskListKind, String, usize),
+            Real(DmaTaskFields),
+        }
+        let mut specs: Vec<Spec> = Vec::with_capacity(idxs.len());
+        for &i in idxs {
             let t = dma_tasks[i];
             let inner = inner_op(ctx, t);
             let inner_name = ctx.op(inner).name.op.as_str();
             let (wait, update) = task_segments(ctx, t);
-            let f = if inner_name == "SyncDMA" {
+            if inner_name == "FetchDMA" {
+                // THE PLACEHOLDER FETCH EXPANSION (the pass's
+                // downstream — see add_placeholder_fetch_dmas_pwlm.rs):
+                // one FetchTaskOp per execution group, unrolled into
+                // the primary + secondary list fetches
+                // (unroll_fetch_task_ops.cpp:105-137 — the secondary's
+                // previous is the primary; the pair lands where the
+                // placeholder sits on the queue)
+                let executor = ctx
+                    .get_attr(t, "fetch_executor")
+                    .and_then(|a| a.as_str())
+                    .unwrap_or("SHAVE_ACT")
+                    .to_string();
+                let group_idx = ctx
+                    .get_attr(t, "exec_group_idx")
+                    .and_then(|a| a.as_int())
+                    .unwrap_or(0) as usize;
+                let (primary, secondary) =
+                    super::task_locations::TaskListKind::pair_for_executor(&executor);
+                specs.push(Spec::Fetch(primary, executor.clone(), group_idx));
+                specs.push(Spec::Fetch(secondary, executor, group_idx));
+            } else if inner_name == "SyncDMA" {
                 // createSyncDMA's no-transfer form (add_start_barrier
                 // :265-278): width 0, the dummy buffers
-                DmaTaskFields {
+                specs.push(Spec::Real(DmaTaskFields {
                     num_dim: 0,
                     out_of_order: ooo[i],
                     memset_en: true,
@@ -443,11 +523,11 @@ pub fn emit_task_sections(ctx: &IrContext) -> TaskSections {
                     update,
                     src: ctx.op(inner).operands[0],
                     dst: ctx.op(inner).operands[1],
-                }
+                }));
             } else {
                 // the 1D contiguous copy (dma_transaction.cpp:34-38:
                 // srcWidth == srcStride && dstWidth == dstStride -> 0 dims)
-                DmaTaskFields {
+                specs.push(Spec::Real(DmaTaskFields {
                     num_dim: 0,
                     out_of_order: ooo[i],
                     memset_en: false,
@@ -456,35 +536,80 @@ pub fn emit_task_sections(ctx: &IrContext) -> TaskSections {
                     update,
                     src: ctx.op(inner).operands[0],
                     dst: ctx.op(inner).operands[1],
-                }
-            };
-            let (desc, src_sym, dst_sym) = compose_dma_task(ctx, &f);
-            data.extend_from_slice(&desc);
+                }));
+            }
+        }
+        // Phase 2 — serialize positionally: the descriptors, the link
+        // chain, the address words / relas.
+        let mut data = Vec::with_capacity(specs.len() * 224);
+        let mut relas = Vec::new();
+        for (pos, spec) in specs.iter().enumerate() {
             let base = (pos * 224) as u64;
+            match spec {
+                Spec::Fetch(kind, executor, group_idx) => {
+                    let mut b = [0u8; 224];
+                    // the unroll's hardcoded is_out_of_order = TRUE
+                    // (unroll_fetch_task_ops.cpp:113: `true, true,
+                    // false`) — the fetch descriptors are OOO even at
+                    // the queue head (the wave-12 "fetch-task composer
+                    // differs from dma_composer" note, owned)
+                    b[16..24].copy_from_slice(&compose_cfg(0, true, false).to_le_bytes());
+                    // the byte width = entryCount x binaryTaskSize (the
+                    // memref<count, size> views, :64-78)
+                    let count = super::task_locations::TaskLocations::group_entry_count(
+                        ctx, executor, *group_idx, *kind,
+                    )
+                    .unwrap_or(0);
+                    let width = (count * kind.binary_size()) as u32;
+                    b[24..28].copy_from_slice(&width.to_le_bytes());
+                    b[28..32].copy_from_slice(&width.to_le_bytes());
+                    // src: rela'd to the task section (the golden's
+                    // rela.task.dma.0.0.symtab[elfsym.task.*], addend 0)
+                    relas.push(SectionRela {
+                        offset: base + 40,
+                        symbol: kind.section_symbol().into(),
+                        addend: 0,
+                    });
+                    // dst: the DIRECT CMX task location
+                    // (ResolveWLMTaskLocation's slot model)
+                    if let Some(dst) = locations.group_start(ctx, executor, *group_idx, *kind) {
+                        b[48..56].copy_from_slice(&dst.to_le_bytes());
+                    }
+                    // no barrier masks (the first-2-groups placeholders
+                    // carry none — the golden's fetch words at +64..96
+                    // are zero)
+                    data.extend_from_slice(&b);
+                }
+                Spec::Real(f) => {
+                    let (desc, src_sym, dst_sym) = compose_dma_task(ctx, f);
+                    data.extend_from_slice(&desc);
+                    for (off, sym) in [(40u64, src_sym), (48u64, dst_sym)] {
+                        match sym {
+                            AddrSymbol::Reloc { symbol, addend } => relas.push(SectionRela {
+                                offset: base + off,
+                                symbol,
+                                addend,
+                            }),
+                            AddrSymbol::Direct(a) => {
+                                let mut w = [0u8; 8];
+                                w.copy_from_slice(&a.to_le_bytes());
+                                data[(base + off) as usize..(base + off) as usize + 8]
+                                    .copy_from_slice(&w);
+                            }
+                            AddrSymbol::Unresolved(_) => {}
+                        }
+                    }
+                }
+            }
             // the link chain (the golden's rela.task.dma.*.symtab: each
             // descriptor's link word -> the next descriptor's offset in
             // the section; the last stays 0)
-            if pos + 1 < idxs.len() {
+            if pos + 1 < specs.len() {
                 relas.push(SectionRela {
                     offset: base,
                     symbol: format!("task.dma.{tile}.{list}"),
                     addend: ((pos + 1) * 224) as i64,
                 });
-            }
-            for (off, sym) in [(40u64, src_sym), (48u64, dst_sym)] {
-                match sym {
-                    AddrSymbol::Reloc { symbol, addend } => relas.push(SectionRela {
-                        offset: base + off,
-                        symbol,
-                        addend,
-                    }),
-                    AddrSymbol::Direct(a) => {
-                        let mut w = [0u8; 8];
-                        w.copy_from_slice(&a.to_le_bytes());
-                        data[(base + off) as usize..(base + off) as usize + 8].copy_from_slice(&w);
-                    }
-                    AddrSymbol::Unresolved(_) => {}
-                }
             }
         }
         dma_lists.push(DmaListSection {
@@ -533,9 +658,19 @@ pub fn emit_task_sections(ctx: &IrContext) -> TaskSections {
         let is_dpu = ctx.op(inner).name.op == "NCEClusterTask";
         e[8] = if is_dpu { 0 } else { 2 }; // DPU=0, SHV=2
                                            // wi_desc_ptr: the compute task's descriptor-group CMX location
-                                           // (ResolveWLMTaskLocation + the placeholder FetchDMA that copies
-                                           // it there) — the named dependency; the address itself is the
-                                           // WLM task-location machinery, recorded as the residual.
+                                           // — ResolveWLMTaskLocation's slot model (byte-proven: the
+                                           // golden rope's SHV work item carries the invocation location
+                                           // 0x402051a0; the golden m4's DPU work item the variant
+                                           // location 0x4020cb20). The word is DIRECT (the golden's
+                                           // compute work items carry no wi_desc_ptr relocation).
+        let secondary = if is_dpu {
+            super::task_locations::TaskListKind::DpuVariant
+        } else {
+            super::task_locations::TaskListKind::ActKernelInvocation
+        };
+        if let Some(&loc) = locations.location.get(&(t, secondary)) {
+            e[0..8].copy_from_slice(&loc.to_le_bytes());
+        }
         work_items.extend_from_slice(&e);
         work_item_of_task.push((t, n_lists + c));
     }

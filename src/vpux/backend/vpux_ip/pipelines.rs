@@ -225,11 +225,15 @@ pub fn build_optimize_copies_pipeline(enable_ops_as_dma: bool) -> Vec<BackendEnt
             "dialect/VPUIP/transforms/passes/optimize_subview_copies.cpp",
             6,
         ),
-        gap(
-            "VPUIP.FuseLastCopy",
-            "dialect/VPUIP/transforms/passes/fuse_last_copy.cpp",
-            6,
-        ),
+        // :78 — TRANSLATED (the fin session): the copy-fusion family
+        // member that folds the pre-fusion output chain — the ncebuf
+        // session's +1-barrier owner (the copy-back's output_buff is
+        // redirected to the net-result block arg, the last copy and
+        // the scratch alloc die before the async/barrier machinery
+        // runs later in the tail)
+        BackendEntry::Pass(Box::new(
+            crate::vpux::backend::vpux_ip::fuse_last_copy::FuseLastCopyPass,
+        )),
     ];
     if enable_ops_as_dma {
         v.push(gap(

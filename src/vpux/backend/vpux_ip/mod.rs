@@ -24,11 +24,13 @@
 //!   (VPUIP → VPUMI40XX → VPUASM → NPUReg40XX → ELF).
 
 pub mod add_copy_between_swkernels_and_network_io;
+pub mod add_placeholder_fetch_dmas_pwlm;
 pub mod add_start_barrier;
 pub mod async_scheduling;
 pub mod barrier_optimization;
 pub mod convert_async_ops_to_tasks;
 pub mod convert_copy_to_dma;
+pub mod fuse_last_copy;
 pub mod ops;
 pub mod optimize_async_deps;
 pub mod pipelines;

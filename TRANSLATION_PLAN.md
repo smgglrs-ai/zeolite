@@ -2421,3 +2421,44 @@ regresses to form-modulo-the-named-residual until they land.
   the +2 reorder delta, the OSE remainder + the cross-tree items.
   Report: docs/vpux-dump-round5-report.md. 869 tests green (809 lib),
   fmt, zeolite blob sha256 795525b2..c96 unchanged, goldens untouched.
+## Stage 25-fin — the backend finalization: FuseLastCopy + the FetchDMA placeholders + ShaveCodeGen corpus-scoped (branch stage25-fin)
+
+- **FuseLastCopy 1:1** (fuse_last_copy.cpp 343 l → backend/vpux_ip/
+  fuse_last_copy.rs): the full decision tree with the GenericReshape
+  typeCast-replay arm translated (the m4 chain's form); the +1-barrier
+  regression RESOLVED — rope's program.managedBarrier + bootstrap are
+  BYTE-IDENTICAL to the golden again (the wave-11 gate restored), the
+  fused result DMA lands on the CMX channel in the golden's form.
+  The destination-style compute-op aliasing class (the gqa-rot
+  chains) is a NAMED GAP — skipped-and-recorded (the async wrapper's
+  self-referencing region), never a broken rewrite.
+- **AddPlaceholderFetchDMAsPWLM 1:1** (add_placeholder_fetch_dmas_
+  pwlm.cpp 481 l): the first-2-groups arm — one placeholder
+  FetchDMA task per execution group at the DDR queue head, no
+  barriers; the ≥3-groups wiring arms LOUD. Two 1:1 fixes the
+  insertion forced: FetchDMAOp joins the DMA queue-type arms +
+  get_executor_kind (ops.td:2698-2712 DMATypeOpInterface). The
+  wave-12 ord-bit puzzle OWNED: UnrollFetchTaskOps hardcodes
+  is_out_of_order=true (unroll_fetch_task_ops.cpp:113).
+- **ResolveWLMTaskLocation 1:1** (resolve_WLM_task_locations.cpp →
+  elf_out/task_locations.rs): the fixed type order, the absent-type
+  early return, the groupSize×2 windows, the slot = groupCtr +
+  (groupSize − ops) + taskCtr form — byte-proven on ALL THREE goldens
+  (rope/m4/conv; the region base = program.metadata.cmx 0x40203C00).
+  The compute work items' desc_ptr now carries the golden's location.
+- **ShaveCodeGen corpus-scoped** (shave_codegen/): the reference
+  characterized (the on-the-fly pipeline is option-gated OFF in the
+  golden config; the goldens carry the PRECOMPILED act-kernel
+  resources — the external-toolchain HONEST BOUNDARY, the VPUNN
+  treatment); the shave.params emitter TRANSLATED (the 40-B
+  sw_params::MemRefData array + the dims/strides arrays + the
+  self-relative relas) and gated against the golden rope — the
+  headers, the dims arrays, and the rela addend table EXACT.
+- THE BYTE GATE: the full-blob emission remains composition-blocked
+  (the MetadataSection/io payloads + the ELF finalization); the rope
+  task sections are now 6/6 + 1/1 descriptors form-exact with ONE
+  named residual (the io-copy dst CMX workspace words —
+  FeasibleAllocation). Every count in program.mapped_inference equals
+  the golden's. Report: docs/vpux-fin-report.md. 811 lib tests + all
+  suites green, fmt, zeolite blob sha256 795525b2..c96 unchanged,
+  goldens untouched.

@@ -41,4 +41,5 @@ pub mod elf_out;
 pub mod frontend;
 pub mod ir;
 pub mod passes;
+pub mod shave_codegen;
 pub mod vcl;
