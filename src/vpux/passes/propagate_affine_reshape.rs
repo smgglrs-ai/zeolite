@@ -2739,8 +2739,14 @@ mod tests {
         run_pass(&mut ctx);
         let ops = ctx.walk_block(body);
         let names: Vec<String> = ops.iter().map(|&o| ctx.op(o).name.to_string()).collect();
-        assert_eq!(names, vec!["IE.Swish", "IE.AffineReshape", "func.return"]);
-        // the moved AR reads the new Swish's output
+        // ROUND-7: the moved AR is a view-like IDENTITY (its input and
+        // output types are equal — the same [1,8,4] f16 form), so the
+        // greedy driver's fold step (AffineReshapeOp::fold,
+        // affine_reshape.cpp:130-139: "if input and output type are
+        // equal, it's a no-op") removes it, as the reference's driver
+        // does
+        assert_eq!(names, vec!["IE.Swish", "func.return"]);
+        // the return reads the Swish's output directly
         assert_eq!(ctx.op(ops[1]).operands[0], ctx.op(ops[0]).results[0]);
     }
 

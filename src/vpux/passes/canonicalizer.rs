@@ -105,8 +105,11 @@ impl RewritePattern for ConvertConstToAttr {
 // ---------------------------------------------------------------------------
 
 /// Apply one op's `fold` if it fires; returns the replacement value.
-/// (mlir OperationFolder: fold → replaceAllUsesWith + erase.)
-fn try_fold(ctx: &mut IrContext, op: OpId) -> Result<bool, String> {
+/// (mlir OperationFolder: fold → replaceAllUsesWith + erase.) Shared
+/// with the greedy driver (drivers::apply_patterns_greedily folds the
+/// same surface — mlir's applyPatternsAndFoldGreedily, the function
+/// the vpux walk_utils applyPatternsGreedily calls).
+pub(crate) fn try_fold(ctx: &mut IrContext, op: OpId) -> Result<bool, String> {
     let name = ctx.op(op).name.clone();
     let results = ctx.op(op).results.clone();
     match name.to_string().as_str() {
@@ -152,6 +155,57 @@ fn try_fold(ctx: &mut IrContext, op: OpId) -> Result<bool, String> {
                 .map(|p| p.is_identity())
                 .unwrap_or(false);
             if ctx.value(input).ty == ctx.value(results[0]).ty && identity_mem_perm {
+                ctx.replace_all_uses_with(results[0], input);
+                ctx.erase_op(op);
+                return Ok(true);
+            }
+            Ok(false)
+        }
+        // affine_reshape.cpp:130-139 AffineReshapeOp::fold — "This op is
+        // view-like, which means that if input and output type are
+        // equal, it's a no-op." THE round-7 PAR-2 finding: the
+        // reference's second PropagateAffineReshape moves the ACIS wrap
+        // ARs through the downstream Adds/Slices until the inverse
+        // pairs compose to identity — the greedy driver's fold
+        // (applyPatternsAndFoldGreedily) then removes them (member-285
+        // AR 57->47, 10 eliminated); our no-fold driver left 4 of them
+        // standing as moved ".fused_with_other" forms.
+        "IE.AffineReshape" => {
+            let input = ctx.op(op).operands[0];
+            if ctx.value(input).ty == ctx.value(results[0]).ty {
+                ctx.replace_all_uses_with(results[0], input);
+                ctx.erase_op(op);
+                return Ok(true);
+            }
+            Ok(false)
+        }
+        // slice.cpp:85-88 SliceOp::fold — the identity form (input type
+        // == output type) folds to the input. Runs both in the
+        // canonicalizer and inside every greedy driver (mlir's
+        // applyPatternsAndFoldGreedily folds — the vpux utils'
+        // applyPatternsGreedily is that function); it is what removes
+        // the trivial Slice OptimizeExpandSlice creates at the second
+        // OptimizeSliceExpand site (the dump-derived round-7 finding:
+        // the reference's member-281 Slice 4->0 where our pass left
+        // the replaced slice alive).
+        "IE.Slice" => {
+            let input = ctx.op(op).operands[0];
+            if ctx.value(input).ty == ctx.value(results[0]).ty {
+                ctx.replace_all_uses_with(results[0], input);
+                ctx.erase_op(op);
+                return Ok(true);
+            }
+            Ok(false)
+        }
+        // shape_cast.cpp:47-51 ShapeCastOp::fold — the identity form
+        // (input type == output type) folds to the input. The dump
+        // evidence: our optimize-reorders translation creates 4
+        // identity ShapeCasts the reference does not carry (the +4 SC
+        // baseline the round-7 bisect decomposed — the reference's
+        // greedy driver folds them at the first canonicalizer).
+        "IE.ShapeCast" => {
+            let input = ctx.op(op).operands[0];
+            if ctx.value(input).ty == ctx.value(results[0]).ty {
                 ctx.replace_all_uses_with(results[0], input);
                 ctx.erase_op(op);
                 return Ok(true);
@@ -1693,6 +1747,174 @@ impl RewritePattern for MemPermuteConvertToPermuteCast {
     }
 }
 
+/// shape_cast.cpp:70-100 `FuseWithShapeCastOrAffineReshape` — a
+/// ShapeCast whose input is a ShapeCast/AffineReshape with the SAME
+/// dims order reads through: SC(prev.input, origOp.shape). Registered
+/// by IE::ShapeCastOp::getCanonicalizationPatterns (:105-108). THE
+/// round-7 dump finding: the reference's member-280 canonicalizer
+/// folds the shapecast_expand_0 ops whose input is the previous Add's
+/// shapecast_out (the daisy-chained residual-Add SC round trip
+/// [1,16,8,8]→[1,1,8,128]→[1,16,8,8], SC 12->9 at the exact position
+/// — the fused SC then identity-folds to the Add result).
+pub struct FuseWithShapeCastOrAffineReshape;
+impl RewritePattern for FuseWithShapeCastOrAffineReshape {
+    fn name(&self) -> &'static str {
+        "FuseWithShapeCastOrAffineReshape"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/IE/IR/ops/shape_cast.cpp:70-100 (registered :105-108)"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(OpName::new("IE", "ShapeCast"))
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
+        if rw.ctx.op(op).name != OpName::new("IE", "ShapeCast") {
+            return Ok(false);
+        }
+        let input = rw.ctx.op(op).operands[0];
+        let Some(prev) = rw.ctx.defining_op(input) else {
+            return Ok(false);
+        };
+        let prev_name = rw.ctx.op(prev).name.clone();
+        if prev_name != OpName::new("IE", "ShapeCast")
+            && prev_name != OpName::new("IE", "AffineReshape")
+        {
+            return Ok(false);
+        }
+        let prev_input = rw.ctx.op(prev).operands[0];
+        // :80-84 — the dims orders must agree (the fusion is a pure
+        // read-through only in the same layout domain)
+        let input_ty = rw.ctx.value(prev_input).ty.clone();
+        let output_ty = rw.ctx.value(rw.ctx.op(op).results[0]).ty.clone();
+        if input_ty.order != output_ty.order {
+            return Ok(false);
+        }
+        // :86-88 — replaceOpWithNewOp<ShapeCastOp>(origOp,
+        // prevOp->getOperand(0), origOp.getShape())
+        let shape = output_ty.shape.raw().to_vec();
+        let new = rw.create_before(
+            op,
+            OpName::new("IE", "ShapeCast"),
+            vec![prev_input],
+            vec![output_ty],
+        );
+        rw.ctx
+            .set_attr(new, "shape", crate::vpux::ir::Attribute::IntArray(shape));
+        let res = rw.ctx.op(new).results[0];
+        rw.replace_op(op, &[res]);
+        Ok(true)
+    }
+}
+
+/// slice.cpp:111-131 `ComposeSlice` — Slice(Slice(x)) composes into
+/// one Slice on x with the summed offsets (the outer sizes). Registered
+/// by IE::SliceOp::getCanonicalizationPatterns (:170-173, after
+/// ProcessNegativeOffset).
+pub struct ComposeSlice;
+impl RewritePattern for ComposeSlice {
+    fn name(&self) -> &'static str {
+        "ComposeSlice"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/IE/IR/ops/slice.cpp:111-131 (registered :170-173)"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(OpName::new("IE", "Slice"))
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
+        if rw.ctx.op(op).name != OpName::new("IE", "Slice") {
+            return Ok(false);
+        }
+        let input = rw.ctx.op(op).operands[0];
+        let Some(prev) = rw.ctx.defining_op(input) else {
+            return Ok(false);
+        };
+        if rw.ctx.op(prev).name != OpName::new("IE", "Slice") {
+            return Ok(false);
+        }
+        let prev_input = rw.ctx.op(prev).operands[0];
+        let (prev_offsets, _) =
+            crate::vpux::passes::optimize_slice_expand::slice_offsets_sizes_pub(rw.ctx, prev)
+                .unwrap_or_default();
+        let (offsets, sizes) =
+            crate::vpux::passes::optimize_slice_expand::slice_offsets_sizes_pub(rw.ctx, op)
+                .unwrap_or_default();
+        // :120-126 — finalOffsets[i] = producer[i] + outer[i]
+        let mut final_offsets = prev_offsets;
+        for (f, o) in final_offsets.iter_mut().zip(offsets.iter()) {
+            *f += o;
+        }
+        let out_ty = rw.ctx.value(rw.ctx.op(op).results[0]).ty.clone();
+        let new = rw.create_before(
+            op,
+            OpName::new("IE", "Slice"),
+            vec![prev_input],
+            vec![out_ty],
+        );
+        rw.ctx.set_attr(
+            new,
+            "static_offsets",
+            crate::vpux::ir::Attribute::IntArray(final_offsets),
+        );
+        rw.ctx.set_attr(
+            new,
+            "static_sizes",
+            crate::vpux::ir::Attribute::IntArray(sizes),
+        );
+        let res = rw.ctx.op(new).results[0];
+        rw.replace_op(op, &[res]);
+        Ok(true)
+    }
+}
+
+/// slice.cpp:135-165 `ProcessNegativeOffset` — negative static offsets
+/// wrap around by the input dim size (in place). Registered FIRST by
+/// IE::SliceOp::getCanonicalizationPatterns (:170). Dump-proven
+/// corpus no-op (every corpus offset is >= 0) — translated for the
+/// registration's completeness.
+pub struct ProcessNegativeOffset;
+impl RewritePattern for ProcessNegativeOffset {
+    fn name(&self) -> &'static str {
+        "ProcessNegativeOffset"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/IE/IR/ops/slice.cpp:135-165 (registered :170-173)"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(OpName::new("IE", "Slice"))
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
+        if rw.ctx.op(op).name != OpName::new("IE", "Slice") {
+            return Ok(false);
+        }
+        let Some((offsets, _)) =
+            crate::vpux::passes::optimize_slice_expand::slice_offsets_sizes_pub(rw.ctx, op)
+        else {
+            // an IE.Slice without the static form (a substrate anomaly —
+            // the .td requires static offsets) declines, as the
+            // reference's parseIntArrayAttr would fail to match
+            return Ok(false);
+        };
+        if !offsets.iter().any(|&o| o < 0) {
+            return Ok(false);
+        }
+        let input = rw.ctx.op(op).operands[0];
+        let in_shape = rw.ctx.value(input).ty.shape.raw().to_vec();
+        let mut final_offsets = offsets;
+        for (o, dim) in final_offsets.iter_mut().zip(in_shape.iter()) {
+            if *o < 0 {
+                *o += dim;
+            }
+        }
+        rw.ctx.set_attr(
+            op,
+            "static_offsets",
+            crate::vpux::ir::Attribute::IntArray(final_offsets),
+        );
+        Ok(true)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The pass
 // ---------------------------------------------------------------------------
@@ -1739,6 +1961,15 @@ impl Pass for CanonicalizerPass {
             set.add(Box::new(FusePermCastAndMemPerm));
             set.add(Box::new(FuseMemPermuteAndPermuteQuantize));
             set.add(Box::new(MemPermuteConvertToPermuteCast));
+            // IE.ShapeCastOp::getCanonicalizationPatterns
+            // (shape_cast.cpp:105-108) — the round-7 member-280 surface
+            // (the shapecast_expand_0/shapecast_out daisy-chain fold)
+            set.add(Box::new(FuseWithShapeCastOrAffineReshape));
+            // IE.SliceOp::getCanonicalizationPatterns
+            // (slice.cpp:170-173) — ProcessNegativeOffset then
+            // ComposeSlice, the registration order
+            set.add(Box::new(ProcessNegativeOffset));
+            set.add(Box::new(ComposeSlice));
             // fold + patterns to fixpoint (the greedy driver's outer
             // loop), with the trivially-dead erasure after each round
             for _ in 0..16 {

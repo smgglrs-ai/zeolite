@@ -331,19 +331,17 @@ fn zdec2_translated_stage_deltas() {
             // identical — one AR + one Reorder + one ShapeCast merge per
             // layer pair (the AR-pair symmetry PAR's moves create).
             assert_eq!(
-                d, "IE.AffineReshape: 24->23, IE.Reorder: 30->29, IE.ShapeCast: 15->12",
+                d, "IE.AffineReshape: 24->23, IE.Reorder: 24->23, IE.ShapeCast: 11->8",
                 "zdec2 AdjustLayout tail CSE delta"
             );
         } else if s.name.contains("tail canonicalizer") {
-            // the const half of ReorderOp::fold on the reorder surface
-            // the optimize-reorders pass left: the 6 remaining const-fed
-            // Reorders (the qk/pv output reorders + the Adds' const-side
-            // reorder_in_1s) fold into reordered const.Declares
-            // (one-for-one replacements — no const-count delta)
-            assert_eq!(
-                d, "IE.Reorder: 29->23",
-                "zdec2 AdjustLayout tail canonicalizer delta"
-            );
+            // ROUND-7: the const half of ReorderOp::fold on the reorder
+            // surface now fires INSIDE optimize-reorders' own greedy
+            // driver (the fold step this round added —
+            // applyPatternsAndFoldGreedily), so the tail canonicalizer
+            // has nothing left (the old no-fold driver left the 6
+            // const-fed Reorders for this stage)
+            assert_eq!(d, "", "zdec2 AdjustLayout tail canonicalizer delta");
         } else if s.name.contains("cse") {
             // The 16 consts surviving the full-hook canonicalizer (the
             // 15 weight/split consts + 1 duplicate window) CSE to 15.
@@ -447,10 +445,15 @@ fn zdec2_translated_stage_deltas() {
             // layout casts become ShapeCasts (the reference's pre-
             // conversion form: PermuteCast 37 + ShapeCast 11 — the same
             // machinery, our base still carries 37 MemPermutes the tail
-            // has not yet collapsed): Reorder 56->30 (26 absorbed), AR
-            // 39->24, ShapeCast 0->15.
+            // has not yet collapsed): ROUND-7 — the greedy driver's fold
+            // step (applyPatternsAndFoldGreedily) now folds the identity
+            // Reorders/ShapeCasts the old driver left standing, so the
+            // pass reaches the reference's ShapeCast 11 count HERE and
+            // the Reorder/AR absorption runs deeper: Reorder 56->24,
+            // AR 39->24, ShapeCast 0->11 (the ref's pre-conversion SC 11
+            // form — see the round-7 report).
             assert_eq!(
-                d, "IE.AffineReshape: 39->24, IE.Reorder: 56->30, IE.ShapeCast: 0->15",
+                d, "IE.AffineReshape: 39->24, IE.Reorder: 56->24, IE.ShapeCast: 0->11",
                 "zdec2 optimize-reorders delta"
             );
         } else if s.name.contains("adjust-layouts") {
@@ -511,7 +514,7 @@ fn zdec2_translated_stage_deltas() {
         ("IE.SoftMax", 2),
         ("IE.Split", 2),
         ("IE.Swish", 2),
-        ("IE.ShapeCast", 12),
+        ("IE.ShapeCast", 8),
         ("const.Declare", 15),
     ];
     let expect: BTreeMap<String, u32> = expect
@@ -546,6 +549,18 @@ fn zattn_and_mnist_translated_stage_deltas() {
             // tables (Gather + Reshape), RoPE on Q/K, the scale const,
             // the AttentionDMA, and the output Transpose + Reshape.
             "IE.Add: 0->1, IE.AttentionDMA: 0->1, IE.Gather: 0->2, IE.GroupQueryAttention: 1->0, IE.Reshape: 0->4, IE.RoPE: 0->2, IE.Transpose: 0->1, const.Declare: 0->2",
+        ),
+        (
+            // ROUND-7: the batch-op rewriters' own product includes an
+            // identity Reshape (an in2_reshape whose input is already
+            // 2D) — the greedy driver's fold step
+            // (applyPatternsAndFoldGreedily; ReshapeOp::fold's identity
+            // arm, reshape.cpp:125-127) removes it in-pass, exactly as
+            // the reference's driver does (the old no-fold driver left
+            // it standing, pinned as a no-op)
+            "batch-op-processing",
+            "zattn-gqa-rot",
+            "IE.Reshape: 4->3",
         ),
         (
             "convert-precision-to-fp",
@@ -687,12 +702,13 @@ fn zattn_and_mnist_translated_stage_deltas() {
         ),
         (
             // zattn-gqa-rot member-81 canonicalizer (dump-derived round
-            // 2): the AttentionDMA chain's 4 createOrFold Reshapes (the
+            // 2; ROUND-7 count: the batch-op fold leaves 3 Reshapes):
+            // the AttentionDMA chain's createOrFold Reshapes (the
             // convert-gqa output) convert/fuse into 3 AffineReshapes and
             // the output Transpose is a trivial permute that folds away
             "AdjustPrecision: post-batch-op canonicalizer",
             "zattn-gqa-rot",
-            "IE.AffineReshape: 0->3, IE.Reshape: 4->0, IE.Transpose: 1->0",
+            "IE.AffineReshape: 0->3, IE.Reshape: 3->0, IE.Transpose: 1->0",
         ),
         (
             // zattn-m4 convert-fc-to-conv (dump-derived round 2): the FC

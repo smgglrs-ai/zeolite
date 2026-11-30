@@ -168,6 +168,12 @@ fn slice_offsets_sizes(ctx: &IrContext, op: OpId) -> Option<(Vec<i64>, Vec<i64>)
     Some((offsets, sizes))
 }
 
+/// The same reader, shared with the canonicalizer's Slice patterns
+/// (ComposeSlice/ProcessNegativeOffset — slice.cpp:111-165).
+pub(crate) fn slice_offsets_sizes_pub(ctx: &IrContext, op: OpId) -> Option<(Vec<i64>, Vec<i64>)> {
+    slice_offsets_sizes(ctx, op)
+}
+
 /// expand_utils.cpp:306-334 `shouldSkipFoldForSliceExpandDifferentPadding`
 /// — the dynamic-shape arm only; the substrate shape universe is static
 /// (Shape holds i64s), so the fold is never skipped.
@@ -585,6 +591,271 @@ impl RewritePattern for OptimizeExpandSlicePattern {
     }
 }
 
+/// expand_utils.cpp:672-679 `IE::getExpandAxis` — the single dim whose
+/// size differs between the expand's input and result (None when the
+/// differing dims are not exactly one).
+fn get_expand_axis(ctx: &IrContext, expand: OpId) -> Option<usize> {
+    let input = ctx.op(expand).operands[0];
+    let in_shape = ctx.value(input).ty.shape.raw();
+    let out_shape = ctx.value(ctx.op(expand).results[0]).ty.shape.raw();
+    let diffs: Vec<usize> = in_shape
+        .iter()
+        .zip(out_shape.iter())
+        .enumerate()
+        .filter(|(_, (i, o))| i != o)
+        .map(|(idx, _)| idx)
+        .collect();
+    if diffs.len() != 1 {
+        return None;
+    }
+    Some(diffs[0])
+}
+
+/// core/attributes/dims_order.cpp:407-416 `getInnermostNonTrivialDim`
+/// — walking the dims order from the innermost (last) position inward,
+/// the first dim whose size is not 1.
+fn get_innermost_non_trivial_dim(
+    shape: &[i64],
+    order: &crate::vpux::ir::types::DimsOrder,
+) -> Option<usize> {
+    for idx in (0..order.num_dims()).rev() {
+        let dim = order.dim_at(idx).ok()?;
+        if shape[dim.0 as usize] != 1 {
+            return Some(dim.0 as usize);
+        }
+    }
+    None
+}
+
+/// optimize_slice_expand.cpp:1136-1210
+/// `IE::genericOptimizeSliceImplicitExpand` — the Slice →
+/// (single-use, single-operand/result implicit op) → Expand chain
+/// fusion. hasCalculationCost=true restricts to the complete
+/// elimination (patternInShape == patternOutShape); CONVERT_TO_SLICE
+/// rebuilds the implicit op over a new full-width Slice and the
+/// Expand's users read the implicit op directly; CONVERT_TO_EXPAND
+/// rebuilds the implicit op over the Slice's source and re-expands
+/// after it.
+fn generic_optimize_slice_implicit_expand(
+    expand: OpId,
+    implicit_op: OpId,
+    has_calculation_cost: bool,
+    rw: &mut PatternRewriter,
+) -> Result<bool, String> {
+    let ctx = &mut *rw.ctx;
+    // :1137-1140 — one operand, one result, one use
+    if ctx.op(implicit_op).operands.len() != 1
+        || ctx.op(implicit_op).results.len() != 1
+        || ctx.value(ctx.op(implicit_op).results[0]).uses.len() != 1
+    {
+        return Ok(false);
+    }
+    // :1142-1153 — the conv-user autopad skip:
+    // inputCompatibleWithAutoPad && config::hasAutoPaddingIDU —
+    // hasAutoPaddingIDU is the AUTO_PADDING_IDU pass option, default
+    // FALSE (config_option_utils.cpp:47-49 value_or(false)); the
+    // conjunction never fires on the default config (the corpus
+    // config), so the skip is declined here.
+    // :1155-1160 — the implicit op's input must be a Slice
+    let implicit_input = ctx.op(implicit_op).operands[0];
+    let Some(slice) = ctx.defining_op(implicit_input) else {
+        return Ok(false);
+    };
+    if ctx.op(slice).name != OpName::new("IE", "Slice") {
+        return Ok(false);
+    }
+    let source = ctx.op(slice).operands[0];
+    let pattern_in_shape = ctx.value(source).ty.shape.raw().to_vec();
+    let pattern_out_shape = ctx.value(ctx.op(expand).results[0]).ty.shape.raw().to_vec();
+    // :1169-1176 — with calculation cost only the complete elimination
+    if has_calculation_cost && pattern_in_shape != pattern_out_shape {
+        return Ok(false);
+    }
+    let (pads_begin, pads_end) = expand_pads(ctx, expand).unwrap_or_default();
+    let (offsets, sizes) = slice_offsets_sizes(ctx, slice).unwrap_or_default();
+    let Some((first, second, fuse_mode)) = get_slice_expand_fused_parameters(
+        &pattern_in_shape,
+        &pattern_out_shape,
+        &pads_begin,
+        &pads_end,
+        &offsets,
+        &sizes,
+    ) else {
+        return Ok(false);
+    };
+    // the implicit op's result element type survives the retype
+    // (SoftMaxOp::inferReturnTypeComponents, softmax.cpp:28-48: the
+    // input shape + dst elem type + the input's tensor desc)
+    let implicit_res = ctx.op(implicit_op).results[0];
+    let elem = ctx.value(implicit_res).ty.elem_type;
+    match fuse_mode {
+        FuseMode::ConvertToExpand => {
+            // :1188-1197 — implicitOp->getOpOperand(0).set(source),
+            // inferReturnTypes, replaceOpWithNewOp<ExpandOp>(expand,
+            // implicit result, fused pads)
+            set_op_operand(ctx, implicit_op, 0, source);
+            retype_to_input_shape(ctx, implicit_op, elem)?;
+            let out_ty = ctx.value(ctx.op(expand).results[0]).ty.clone();
+            let loc = ctx.op(expand).loc.clone();
+            drop(ctx);
+            let new = rw.create_before(
+                expand,
+                OpName::new("IE", "Expand"),
+                vec![implicit_res],
+                vec![out_ty],
+            );
+            rw.ctx.op_mut(new).loc = loc;
+            rw.ctx
+                .set_attr(new, "pads_begin", Attribute::IntArray(first));
+            rw.ctx
+                .set_attr(new, "pads_end", Attribute::IntArray(second));
+            let out = rw.ctx.op(new).results[0];
+            rw.replace_op(expand, &[out]);
+            Ok(true)
+        }
+        FuseMode::ConvertToSlice => {
+            // :1199-1209 — newSliceOp = Slice(source, fused
+            // offsets/sizes) before the implicit op; implicitOp input =
+            // newSlice; inferReturnTypes; expand's users read the
+            // implicit op; erase the expand
+            let new_in_ty = ctx.value(source).ty.clone();
+            let loc = ctx.op(expand).loc.clone();
+            drop(ctx);
+            let new_slice = rw.create_before(
+                implicit_op,
+                OpName::new("IE", "Slice"),
+                vec![source],
+                vec![new_in_ty],
+            );
+            rw.ctx.op_mut(new_slice).loc = loc;
+            rw.ctx
+                .set_attr(new_slice, "static_offsets", Attribute::IntArray(first));
+            rw.ctx
+                .set_attr(new_slice, "static_sizes", Attribute::IntArray(second));
+            let slice_res = rw.ctx.op(new_slice).results[0];
+            set_op_operand(rw.ctx, implicit_op, 0, slice_res);
+            retype_to_input_shape(rw.ctx, implicit_op, elem)?;
+            rw.replace_op(expand, &[implicit_res]);
+            Ok(true)
+        }
+    }
+}
+
+/// mlir's `op->getOpOperand(i).set(value)` — swap one operand (the
+/// use list follows).
+fn set_op_operand(ctx: &mut IrContext, op: OpId, idx: usize, new_value: crate::vpux::ir::ValueId) {
+    let old = ctx.op(op).operands[idx];
+    ctx.values[old.0 as usize].uses.retain(|u| u.op != op);
+    ctx.values[new_value.0 as usize]
+        .uses
+        .insert(0, crate::vpux::ir::Use { op, operand: idx });
+    ctx.op_mut(op).operands[idx] = new_value;
+}
+
+/// mlir's `vpux::inferReturnTypes(op, InferShapedTypeMode::SHAPE)` for
+/// the single-result eltwise-like ops this pattern rebuilds: the result
+/// type takes the (new) input's shape/desc, keeping its element type.
+fn retype_to_input_shape(
+    ctx: &mut IrContext,
+    op: OpId,
+    elem: crate::vpux::ir::types::ElemType,
+) -> Result<(), String> {
+    let input = ctx.op(op).operands[0];
+    let in_ty = ctx.value(input).ty.clone();
+    let res = ctx.op(op).results[0];
+    let out_ty =
+        crate::vpux::ir::types::NdType::new(in_ty.shape, in_ty.order, elem, in_ty.mem_kind);
+    ctx.values[res.0 as usize].ty = out_ty;
+    Ok(())
+}
+
+/// optimize_slice_expand.cpp:1672-1719 `OptimizeSliceSoftmaxExpand` —
+/// the Expand(SoftMax(Slice)) chain: the softmax moves onto the
+/// slice's source (full width) and the expand dies; the softmax keeps
+/// the padded tail semantics in its padSize attr. THE round-7 dump
+/// finding: the reference's first OptimizeSliceExpand site removes the
+/// 2 qk conv-output Slices + the 2 pv input Expands around the zdec2
+/// softmaxes (Expand 12->7 / Slice 6->4 at member 276, the live
+/// 117_432/433 pair — the SoftMax carries {axisInd, padSize = 8} and
+/// is retyped to the full [1,16,16,1] width).
+struct OptimizeSliceSoftmaxExpandPattern;
+
+impl RewritePattern for OptimizeSliceSoftmaxExpandPattern {
+    fn name(&self) -> &'static str {
+        "OptimizeSliceExpand::OptimizeSliceSoftmaxExpand"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/IE/transforms/passes/optimize_slice_expand.cpp:1672-1719 + genericOptimizeSliceImplicitExpand :1136-1210 (registered :1998)"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(OpName::new("IE", "Expand"))
+    }
+    fn match_and_rewrite(&self, expand: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
+        if rw.ctx.op(expand).name != OpName::new("IE", "Expand") {
+            return Ok(false);
+        }
+        // :1687-1691 — the expand's input must be a SoftMax
+        let input = rw.ctx.op(expand).operands[0];
+        let Some(implicit_op) = rw.ctx.defining_op(input) else {
+            return Ok(false);
+        };
+        if rw.ctx.op(implicit_op).name != OpName::new("IE", "SoftMax") {
+            return Ok(false);
+        }
+        // :1693-1701 — the softmax's axis must be the innermost
+        // non-trivial dim of its input
+        let softmax_in = rw.ctx.op(implicit_op).operands[0];
+        let input_type = rw.ctx.value(softmax_in).ty.clone();
+        let output_shape = input_type.shape.raw().to_vec();
+        let inner_dim = get_innermost_non_trivial_dim(&output_shape, &input_type.order);
+        let axis_idx: usize = rw
+            .ctx
+            .get_attr(implicit_op, "axis")
+            .and_then(|a| a.as_int())
+            .map(|a| a as usize)
+            .ok_or_else(|| "OptimizeSliceSoftmaxExpand: softmax without axis".to_string())?;
+        if inner_dim != Some(axis_idx) {
+            return Ok(false);
+        }
+        // :1703-1704 — the shapes for the padSize update
+        let expanded_shape = rw
+            .ctx
+            .value(rw.ctx.op(expand).results[0])
+            .ty
+            .shape
+            .raw()
+            .to_vec();
+        let implicit_shape = rw
+            .ctx
+            .value(rw.ctx.op(implicit_op).results[0])
+            .ty
+            .shape
+            .raw()
+            .to_vec();
+        let expand_axis = get_expand_axis(rw.ctx, expand);
+        // :1706-1712 — the generic implicit-expand fusion
+        // (hasCalculationCost = true)
+        if !generic_optimize_slice_implicit_expand(expand, implicit_op, true, rw)? {
+            return Ok(false);
+        }
+        // :1714-1718 — update necessary attribute: padSize records the
+        // padded tail the softmax must ignore (the substrate's
+        // snake_case form of the MLIR padSize)
+        if expand_axis == Some(axis_idx) {
+            let expanded_axis_size = expanded_shape[axis_idx] - implicit_shape[axis_idx];
+            rw.ctx.set_attr(
+                implicit_op,
+                "pad_size",
+                Attribute::Int {
+                    value: expanded_axis_size,
+                    width: 64,
+                },
+            );
+        }
+        Ok(true)
+    }
+}
+
 /// optimize_slice_expand.cpp:1986-2024 `OptimizeSliceExpandPass::
 /// safeRunOnFunc` — applyPatternsGreedily over the pattern set (the
 /// translated three + the recorded scoped gaps, see the module doc).
@@ -603,6 +874,11 @@ impl Pass for OptimizeSliceExpandPass {
             set.add(Box::new(FoldSliceExpand));
             set.add(Box::new(OptimizeSliceExpandPattern));
             set.add(Box::new(OptimizeExpandSlicePattern));
+            // :1998 — OptimizeSliceSoftmaxExpand (after the
+            // OptimizeSliceImplicitExpand instantiations, whose middle
+            // ops — QuantizeCast/HSwish/Swish/Gelu/Clamp — do not exist
+            // on the corpus; the recorded scoped gaps)
+            set.add(Box::new(OptimizeSliceSoftmaxExpandPattern));
             drivers::apply_patterns_greedily(module, body, set, 10).map_err(|e| PassError {
                 pass: "IE.optimize-slice-expand",
                 message: e,

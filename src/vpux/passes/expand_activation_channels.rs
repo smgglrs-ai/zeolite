@@ -422,9 +422,15 @@ fn generate_zero_const(
     pad_shape: Vec<i64>,
 ) -> ValueId {
     let rank = pad_shape.len();
+    // inType.changeShape(ShapeRef(padShape)) — the order/elem/mem of
+    // the filter type are KEPT (expand_utils.cpp:135; the round-7
+    // finding: the rank-canonical NCHW here re-typed the EAC-padded
+    // pv filters OIYX where the reference keeps OYXI, and the two pv
+    // convs then failed ConvertIEToVPUNCE's OYXI layout check — the
+    // 15-vs-17 NCEConvolution delta)
     let ty = crate::vpux::ir::types::NdType::new(
         crate::vpux::ir::types::Shape(pad_shape),
-        crate::vpux::ir::types::DimsOrder::from_num_dims(rank),
+        filter_ty.order,
         filter_ty.elem_type,
         filter_ty.mem_kind,
     );
@@ -478,9 +484,12 @@ fn concat_with_zero_const(
         .iter()
         .map(|&v| rw.ctx.value(v).ty.shape.raw()[1])
         .sum();
+    // IE::ConcatOp::create's inferReturnTypeComponents — the operands
+    // agree on the order (the filter + the changeShape zero consts),
+    // so the concat result keeps it (the same round-7 OYXI finding)
     let out_ty = crate::vpux::ir::types::NdType::new(
         crate::vpux::ir::types::Shape(out_shape),
-        crate::vpux::ir::types::DimsOrder::from_num_dims(filter_ty.shape.rank()),
+        filter_ty.order,
         filter_ty.elem_type,
         filter_ty.mem_kind,
     );

@@ -3321,16 +3321,14 @@ mod tests {
         run_pass(&mut ctx);
         let ops = ctx.walk_block(body);
         let names: Vec<String> = ops.iter().map(|&o| ctx.op(o).name.to_string()).collect();
-        assert_eq!(names, vec!["IE.Reorder", "func.return"]);
-        // the fused Reorder keeps the OUTER dst order (NCHW) and reads
-        // the original input — and it is an identity, folded away by the
-        // greedy driver's dead handling? No: the identity fold is a FOLD,
-        // not this pattern — the Reorder remains
+        // ROUND-7: the fused Reorder is an IDENTITY (NCHW arg in, NCHW
+        // result out, same type) — the greedy driver's fold step
+        // (mlir applyPatternsAndFoldGreedily; ReorderOp::fold's identity
+        // arm, reorder.cpp:73-76) folds it away, exactly as the
+        // reference's optimize-reorders driver does
+        assert_eq!(names, vec!["func.return"]);
+        // and the return reads the original argument directly
         assert_eq!(ctx.op(ops[0]).operands, vec![arg]);
-        assert_eq!(
-            ctx.value(ctx.op(ops[0]).results[0]).ty.order,
-            DimsOrder::NCHW
-        );
     }
 
     /// optimize_reorders.cpp:1574-1686 — a Reorder feeding a
@@ -3527,18 +3525,21 @@ mod tests {
         run_pass(&mut ctx);
         let ops = ctx.walk_block(body);
         let names: Vec<String> = ops.iter().map(|&o| ctx.op(o).name.to_string()).collect();
-        // ShapeCast above, a single fused Reorder below (the two reorders
-        // fuse via FuseReorders)
-        assert_eq!(names, vec!["IE.ShapeCast", "IE.Reorder", "func.return"]);
+        // ShapeCast above (ROUND-7: the fused Reorder below is an
+        // identity — the ShapeCast result is already at the outer dst
+        // order NHWC, same type — so the greedy driver's fold step
+        // (applyPatternsAndFoldGreedily; ReorderOp::fold, reorder.cpp:
+        // 73-76) removes it, as the reference's driver does)
+        assert_eq!(names, vec!["IE.ShapeCast", "func.return"]);
         let sc = ops[0];
         // the ShapeCast reads the ORIGINAL input (pre first reorder) at
-        // its input shape; the fused Reorder reads the ShapeCast's result
-        // at the OUTER dst order NHWC
+        // its input shape...
         assert_eq!(ctx.op(sc).loc.as_deref(), Some("rs.shapecast_in"));
         assert_eq!(ctx.value(ctx.op(sc).operands[0]).ty.order, DimsOrder::NHWC);
-        assert_eq!(ctx.op(ops[1]).operands[0], ctx.op(sc).results[0]);
+        // ...and the return reads its result directly at NHWC
+        assert_eq!(ctx.op(ops[1]).operands, vec![ctx.op(sc).results[0]]);
         assert_eq!(
-            ctx.value(ctx.op(ops[1]).results[0]).ty.order,
+            ctx.value(ctx.op(ops[1]).operands[0]).ty.order,
             DimsOrder::NHWC
         );
     }

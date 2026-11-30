@@ -179,7 +179,23 @@ pub fn apply_patterns_greedily(
     for _ in 0..max_iterations {
         let relevant = collect_ops_for_patterns(ctx, block, &patterns);
         let changed = apply_patterns(ctx, &patterns, &relevant)?;
-        if !changed {
+        // mlir's `applyPatternsAndFoldGreedily` — the function the vpux
+        // walk_utils `applyPatternsGreedily` calls — folds operations
+        // as part of the worklist processing (GreedyPatternRewriteDriver
+        // tryToFold; the "AndFold" in the name). The substrate's fold
+        // surface is the shared try_fold table (the same hooks the
+        // canonicalizer runs). ROUND-7: without this the trivial Slice
+        // OptimizeExpandSlice creates at the second OSE site stays
+        // alive where the reference's driver folds it (the member-281
+        // Slice 4->0).
+        let mut folded = false;
+        for op in ctx.walk_block(block) {
+            if ctx.op(op).block.is_none() {
+                continue;
+            }
+            folded |= crate::vpux::passes::canonicalizer::try_fold(ctx, op)?;
+        }
+        if !changed && !folded {
             break;
         }
         changed_any = true;
