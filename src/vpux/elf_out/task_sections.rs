@@ -82,6 +82,16 @@ pub struct TaskSections {
     pub mapped_inference_relas: Vec<SectionRela>,
     /// `program.nnrt_config` (112 B).
     pub nnrt_config: Vec<u8>,
+    /// `task.shave.range.0.0` — one 40-B VpuActKernelRange per SW.Kernel
+    /// task (NPUReg40XX/ops/act_kernel_range.cpp:16-26 + the
+    /// vpu_nnrt_shavert.h:87-103 layout, workload_shave.rs:110-131).
+    pub act_kernel_ranges: Vec<u8>,
+    pub act_kernel_range_relas: Vec<SectionRela>,
+    /// `task.shave.invocation.0.0` — one 96-B VpuActKernelInvocation per
+    /// SW.Kernel task (vpu_nnrt_shavert.h:105-121,
+    /// workload_shave.rs:133-150).
+    pub act_kernel_invocations: Vec<u8>,
+    pub act_kernel_invocation_relas: Vec<SectionRela>,
     /// The work-item index of every task (the queue/collection model).
     pub work_item_of_task: Vec<(OpId, usize)>,
 }
@@ -562,6 +572,18 @@ pub fn emit_task_sections(ctx: &IrContext) -> TaskSections {
     );
     let nnrt = compose_nnrt_config(n_shv > 0);
 
+    // task.shave.range.0.0 + task.shave.invocation.0.0 — one entry per
+    // SW.Kernel task, in task order (the compute-task collection the
+    // mapped inference's act_kernel_ranges/invocations lists reference)
+    let shv_tasks: Vec<OpId> = compute
+        .iter()
+        .copied()
+        .filter(|&t| ctx.op(inner_op(ctx, t)).name.op == "SW.Kernel")
+        .collect();
+    let (act_kernel_ranges, act_kernel_range_relas) = emit_act_kernel_ranges(ctx, &shv_tasks);
+    let (act_kernel_invocations, act_kernel_invocation_relas) =
+        emit_act_kernel_invocations(ctx, &shv_tasks);
+
     TaskSections {
         dma_lists,
         work_items,
@@ -569,8 +591,120 @@ pub fn emit_task_sections(ctx: &IrContext) -> TaskSections {
         mapped_inference: mi,
         mapped_inference_relas: mi_relas,
         nnrt_config: nnrt,
+        act_kernel_ranges,
+        act_kernel_range_relas,
+        act_kernel_invocations,
+        act_kernel_invocation_relas,
         work_item_of_task,
     }
+}
+
+/// `task.shave.range.{tile}.0` — the VpuActKernelRange serialization
+/// (NPUReg40XX/ops/act_kernel_range.cpp:16-26: the reg-mapped
+/// descriptor's storage appended per op; the layout is
+/// vpu_nnrt_shavert.h:87-103 / workload_shave.rs:110-131, 40 B).
+///
+/// The fields: type = WL_KERNEL (0), use_ram_barriers = 0,
+/// kernel_entry = the SHAVE code-window entry convention
+/// (0x1d000000, workload_shave.rs SHAVE_KERNEL_ENTRY),
+/// text_window_base rela'd to `shave.text` (getRelocationInfo
+/// :43-52 — the ptr in text_window_base), code_size = the compiled
+/// kernel text's size — THE SHAVECODEGEN GAP (our chain does not
+/// compile the kernel text; the golden rope carries 0x1130), and
+/// kernel_invo_count = 0 (the count lives in the mapped inference's
+/// TaskReference — the golden's own form).
+fn emit_act_kernel_ranges(ctx: &IrContext, shv_tasks: &[OpId]) -> (Vec<u8>, Vec<SectionRela>) {
+    let mut data = Vec::with_capacity(shv_tasks.len() * 40);
+    let mut relas = Vec::new();
+    for (i, _t) in shv_tasks.iter().enumerate() {
+        let mut r = [0u8; 40];
+        r[0] = 0; // WL_KERNEL
+        r[1] = 0; // use_ram_barriers
+        r[8..16].copy_from_slice(&crate::workload_shave::SHAVE_KERNEL_ENTRY.to_le_bytes());
+        // text_window_base (+16) rela'd to shave.text — the section our
+        // chain does not emit (ShaveCodeGen); the relocation content
+        // model still demands it
+        relas.push(SectionRela {
+            offset: (i * 40 + 16) as u64,
+            symbol: "shave.text".into(),
+            addend: 0,
+        });
+        // code_size (+24): the compiled text size — the ShaveCodeGen gap
+        // (the golden rope's 0x1130); 0 with the divergence named
+        r[24..28].copy_from_slice(&0u32.to_le_bytes());
+        // kernel_invo_count (+32) = 0 (the mapped inference owns it)
+        data.extend_from_slice(&r);
+    }
+    (data, relas)
+}
+
+/// `task.shave.invocation.{tile}.0` — the VpuActKernelInvocation
+/// serialization (vpu_nnrt_shavert.h:105-121 / workload_shave.rs:
+/// 133-150, 96 B). The barrier masks are the task's wait/update masks
+/// over the ConfigureBarrier REAL ids (the same computeMaskLo/Hi the
+/// DMA descriptors carry); the golden rope's form is wait_lo=4 (the
+/// input barrier, real 2) / post_lo=2 (the kernel-exec barrier, real
+/// 1) with the deprecated_pad word 0x401 (the golden's verbatim
+/// content, workload_dpu.rs:232-234).
+fn emit_act_kernel_invocations(ctx: &IrContext, shv_tasks: &[OpId]) -> (Vec<u8>, Vec<SectionRela>) {
+    let mut data = Vec::with_capacity(shv_tasks.len() * 96);
+    let mut relas = Vec::new();
+    for (i, &t) in shv_tasks.iter().enumerate() {
+        let (wait, update) = task_segments(ctx, t);
+        let (wait_lo, wait_hi) = barrier_masks(ctx, &wait);
+        let (post_lo, post_hi) = barrier_masks(ctx, &update);
+        let mut e = [0u8; 96];
+        // range (+0) rela'd to this task's 40-B range entry
+        put_u64(&mut e, 0, 0);
+        relas.push(SectionRela {
+            offset: (i * 96) as u64,
+            symbol: "task.shave.range.0.0".into(),
+            addend: (i * 40) as i64,
+        });
+        // kernel_args (+8) rela'd to shave.params, data_window_base
+        // (+16) rela'd to shave.data — the ShaveCodeGen sections our
+        // chain does not emit (named gaps; the content model demands
+        // the relocations)
+        relas.push(SectionRela {
+            offset: (i * 96 + 8) as u64,
+            symbol: "shave.params".into(),
+            addend: 0,
+        });
+        relas.push(SectionRela {
+            offset: (i * 96 + 16) as u64,
+            symbol: "shave.data".into(),
+            addend: 0,
+        });
+        // perf_packet_out (+24): 0 on the rope golden (the attn
+        // workloads carry the CMX perf address; this chain has no perf
+        // instrumentation)
+        put_u64(&mut e, 24, 0);
+        // barriers (VpuTaskBarrierDependency, workload_dpu.rs:227-235):
+        // wait_hi(+32) wait_lo(+40) post_hi(+48) post_lo(+56)
+        // deprecated_pad(+64)
+        put_u64(&mut e, 32, wait_hi);
+        put_u64(&mut e, 40, wait_lo);
+        put_u64(&mut e, 48, post_hi);
+        put_u64(&mut e, 56, post_lo);
+        put_u64(&mut e, 64, 0x401); // the golden's verbatim deprecated word
+                                    // barriers_sched (+72): start_after/clean_after — 0 (the
+                                    // scheduling-barrier config the rope golden carries as 0)
+        put_u64(&mut e, 72, 0);
+        put_u32(&mut e, 80, i as u32); // invo_index
+        put_u32(&mut e, 84, 0); // invo_tile
+        put_u32(&mut e, 88, i as u32); // kernel_range_index
+        let next = if i + 1 < shv_tasks.len() {
+            // the next invocation's address — the content model's
+            // in-section link (the runtime walks the list); carried as
+            // the section-relative offset the relocation resolves
+            ((i + 1) * 96) as u32
+        } else {
+            0
+        };
+        put_u32(&mut e, 92, next);
+        data.extend_from_slice(&e);
+    }
+    (data, relas)
 }
 
 /// A u64 word writer at an offset.

@@ -3,9 +3,10 @@
 //! and the kernel-info table it consumes
 //! (dialect/VPUIP/IR/ops/sw_kernel.cpp:1188-3363 `SwKernelOp::getKernelInfo`).
 //!
-//! Translated 1:1 for the corpus op set (the ops the three NCE-free
-//! zattn entries carry at the bufferization input): VPU.MatMul,
-//! VPU.RoPE, VPU.Add, VPU.Gather, VPU.AttentionDMA. Every other
+//! Translated 1:1 for the corpus op set (the ops the corpus entries
+//! carry at the bufferization input): VPU.MatMul, VPU.RoPE, VPU.Add,
+//! VPU.Gather, VPU.AttentionDMA, VPU.Convolution, VPU.MemPermute,
+//! VPU.SoftMax, VPU.Swish, VPU.Multiply. Every other
 //! SoftwareLayerOpInterface member (the :341-547 attach list) is a
 //! LOUD gap — no stand-ins.
 //!
@@ -15,9 +16,9 @@
 //! `optionalIoAttr` for AttentionDMA :204-248) are translated with the
 //! corpus-scoped branches; the DMA-convertible CMX-move arm
 //! (`isDMAConvertibleSwOp` = {MemPermute, SpaceToDepth, DepthToSpace,
-//! PerAxisTile} → `moveSwOpToCMX` :151-210) is unreachable on the
-//! corpus (none of those ops reach bufferization untranslated here)
-//! and fails loudly if one ever does.
+//! PerAxisTile} → `moveSwOpToCMX` :151-210) is a NAMED gap — see the
+//! `bufferize_sw_layer_op` doc (MemPermute takes the plain-SW path,
+//! the golden-evidenced corpus outcome; the others fail loudly).
 //!
 //! Substrate modeling judgments (the byte gate arbitrates each):
 //! - mlir SymbolRefAttr's nested form `@VPU.SW::@builtin_X` is carried
@@ -430,6 +431,228 @@ pub fn get_kernel_info(ctx: &IrContext, op: OpId) -> Result<KernelInfo, PassErro
                 &kernel_name,
             ))
         }
+        // :3072-3085 — VPU.ConvolutionOp: {strides, padsBegin, padsEnd,
+        // dilations, group=1} (checked_cast<int32_t>), entry
+        // "convolution". The GroupConvolution arm (:3086-3108) is loud
+        // below — no corpus entry carries one.
+        ("VPU", "Convolution") => {
+            let arr = |key: &str| {
+                ctx.get_attr(op, key)
+                    .and_then(|a| a.as_int_array())
+                    .map(|a| a.to_vec())
+                    .unwrap_or_default()
+            };
+            Ok(KernelInfo::with_entry(
+                vec![
+                    Attribute::IntArray(arr("strides")),
+                    Attribute::IntArray(arr("pads_begin")),
+                    Attribute::IntArray(arr("pads_end")),
+                    Attribute::IntArray(arr("dilations")),
+                    Attribute::Int {
+                        value: 1,
+                        width: 32,
+                    },
+                ],
+                "convolution",
+            ))
+        }
+        // :1907-1910 — VPU.MemPermuteOp: {reversePermutation(memPerm)},
+        // entry "reorder"
+        ("VPU", "MemPermute") => {
+            let mem_perm = parse_mem_perm(ctx, op)?;
+            Ok(KernelInfo::with_entry(
+                vec![Attribute::IntArray(reverse_permutation(&mem_perm))],
+                "reorder",
+            ))
+        }
+        // :1344-1375 + getKernelImpl :984-1012 — VPU.SoftMaxOp:
+        // {axisParam, padSize}, the impl triple from getKernelImpl.
+        // Corpus judgment: no SkipNormalization attr, f16->f16, f32
+        // routes unused, mask-aware OFF (config::isSoftmaxMaskAwareEnabled
+        // reads the SOFTMAX_MASK_AWARE compiler option,
+        // config_option_utils.cpp:234-236 — unset on the golden config;
+        // the op carries no mask_aware/mask operand) → the plain
+        // {"softmax", "softmax.cpp", "softmax"} triple. The
+        // f16->f32/f32/mask-aware triples are the named loud arms.
+        ("VPU", "SoftMax") => {
+            let input = ctx.op(op).operands[0];
+            let axis = ctx
+                .get_attr(op, "axis")
+                .and_then(|a| a.as_int())
+                .ok_or_else(|| PassError {
+                    pass: PASS,
+                    message: format!(
+                        "VPU.SoftMax at '{loc:?}' has no axis attr (sw_kernel.cpp:1346)"
+                    ),
+                })?;
+            let axis_param = compute_reverse_mem_dim(ctx, input, axis);
+            let i_ty = ctx.value(input).ty.clone();
+            let o_ty = ctx.value(ctx.op(op).results[0]).ty.clone();
+            if ctx.get_attr(op, "SkipNormalization").is_some() {
+                return Err(PassError {
+                    pass: PASS,
+                    message: format!(
+                        "VPU.SoftMax at '{loc:?}' carries SkipNormalization — the exp_stabilized \
+                         kernel triple is not translated (sw_kernel.cpp:990-996)"
+                    ),
+                });
+            }
+            if i_ty.elem_type == ElemType::F32 || o_ty.elem_type == ElemType::F32 {
+                return Err(PassError {
+                    pass: PASS,
+                    message: format!(
+                        "VPU.SoftMax at '{loc:?}' hits the fp32 softmax triple — not translated \
+                         (sw_kernel.cpp:1001-1005)"
+                    ),
+                });
+            }
+            Ok(KernelInfo::with_entry_src_layer(
+                vec![
+                    Attribute::Int {
+                        value: axis_param,
+                        width: 64,
+                    },
+                    Attribute::Int {
+                        value: 0,
+                        width: 64,
+                    },
+                ],
+                "softmax",
+                "softmax.cpp",
+                "softmax",
+            ))
+        }
+        // :3002-3053 — VPU.MaxPool8Op: the 10-arg max_pool8 form (the
+        // 3-element attr padding + the 5-dim initial-dims/offsets
+        // padding + the axis shift). The initial_* attrs default to the
+        // input/output shapes and zero offsets (the substrate carries
+        // none — the getOrDefault defaults).
+        ("VPU", "MaxPool8") => {
+            const MAX_ATTR_SZ: usize = 3;
+            const MAX_DIMS_SZ: usize = 5;
+            let arr = |key: &str| {
+                ctx.get_attr(op, key)
+                    .and_then(|a| a.as_int_array())
+                    .map(|a| a.to_vec())
+                    .unwrap_or_default()
+            };
+            let mut kernel_size = arr("kernel");
+            let mut strides = arr("strides");
+            let mut dilations = arr("dilations");
+            let mut pads_begin = arr("pads_begin");
+            let mut pads_end = arr("pads_end");
+            let num_to_insert = MAX_ATTR_SZ - kernel_size.len();
+            for v in [&mut kernel_size, &mut strides, &mut dilations] {
+                let n = num_to_insert;
+                for _ in 0..n {
+                    v.insert(0, 1);
+                }
+            }
+            for v in [&mut pads_begin, &mut pads_end] {
+                let n = num_to_insert;
+                for _ in 0..n {
+                    v.insert(0, 0);
+                }
+            }
+            let input = ctx.op(op).operands[0];
+            let i_shape = ctx.value(input).ty.shape.raw().to_vec();
+            let o_shape = ctx.value(ctx.op(op).results[0]).ty.shape.raw().to_vec();
+            let axis = ctx
+                .get_attr(op, "axis")
+                .and_then(|a| a.as_int())
+                .unwrap_or(0)
+                + MAX_DIMS_SZ as i64
+                - i_shape.len() as i64;
+            let mut initial_input_dims = i_shape.clone();
+            let mut initial_output_dims = o_shape.clone();
+            let mut initial_input_offset = vec![0i64; MAX_DIMS_SZ];
+            let mut initial_output_offset = vec![0i64; MAX_DIMS_SZ];
+            for (v, unit) in [(&mut initial_input_dims, 1), (&mut initial_output_dims, 1)] {
+                let n = MAX_DIMS_SZ - v.len();
+                for _ in 0..n {
+                    v.insert(0, unit);
+                }
+            }
+            let _ = (&mut initial_input_offset, &mut initial_output_offset);
+            Ok(KernelInfo::with_entry(
+                vec![
+                    Attribute::IntArray(kernel_size),
+                    Attribute::IntArray(strides),
+                    Attribute::IntArray(dilations),
+                    Attribute::IntArray(pads_begin),
+                    Attribute::IntArray(pads_end),
+                    Attribute::Int {
+                        value: axis,
+                        width: 64,
+                    },
+                    Attribute::IntArray(initial_input_dims),
+                    Attribute::IntArray(initial_output_dims),
+                    Attribute::IntArray(initial_input_offset),
+                    Attribute::IntArray(initial_output_offset),
+                ],
+                "max_pool8",
+            ))
+        }
+        // :2323-2325 — VPU.ReLUOp: no args, entry "activation_relu"
+        ("VPU", "ReLU") => Ok(KernelInfo::with_entry(vec![], "activation_relu")),
+        // :2319-2321 — VPU.SwishOp: {betaValue}, entry "activation_swish"
+        ("VPU", "Swish") => {
+            let beta = ctx
+                .get_attr(op, "beta_value")
+                .cloned()
+                .ok_or_else(|| PassError {
+                    pass: PASS,
+                    message: format!(
+                        "VPU.Swish at '{loc:?}' has no beta_value attr (sw_kernel.cpp:2320)"
+                    ),
+                })?;
+            Ok(KernelInfo::with_entry(vec![beta], "activation_swish"))
+        }
+        // :1654-1747 — VPU.MultiplyOp: the quantized-output branches are
+        // loud (no quantized corpus entry); the f16 non-quantized path is
+        // the innerBcst3-pattern split. Substrate judgment: NdType carries
+        // no custom strides — hasCompactStridesIgnoringUnitDims
+        // (:1704-1718) is vacuously TRUE.
+        ("VPU", "Multiply") => {
+            let in1 = ctx.op(op).operands[0];
+            let in2 = ctx.op(op).operands[1];
+            let out = ctx.op(op).results[0];
+            let t1 = ctx.value(in1).ty.clone();
+            let t2 = ctx.value(in2).ty.clone();
+            let to = ctx.value(out).ty.clone();
+            if t1.elem_type != ElemType::F16
+                || t2.elem_type != ElemType::F16
+                || to.elem_type != ElemType::F16
+            {
+                return Err(PassError {
+                    pass: PASS,
+                    message: format!(
+                        "VPU.Multiply at '{loc:?}' hits the quantized/non-f16 output branches — \
+                         not translated (sw_kernel.cpp:1659-1688)"
+                    ),
+                });
+            }
+            let is_inner_bcst3 =
+                t1.shape.rank() == 4 && t2.shape.rank() == 4 && to.shape.rank() == 4 && {
+                    let m1 = t1.mem_shape();
+                    let m2 = t2.mem_shape();
+                    let mo = to.mem_shape();
+                    let inner = mo.len() - 1;
+                    let in1_vec = m1[inner] == 3 && m2[inner] == 1;
+                    let in2_vec = m1[inner] == 1 && m2[inner] == 3;
+                    (in1_vec || in2_vec)
+                        && mo[inner] == 3
+                        && (0..inner).all(|d| m1[d] == m2[d] && m1[d] == mo[d])
+                };
+            Ok(KernelInfo::with_entry(
+                vec![],
+                if is_inner_bcst3 {
+                    "eltwise_mul_inner_bcst3"
+                } else {
+                    "eltwise_mul"
+                },
+            ))
+        }
         other => Err(PassError {
             pass: PASS,
             message: format!(
@@ -440,6 +663,47 @@ pub fn get_kernel_info(ctx: &IrContext, op: OpId) -> Result<KernelInfo, PassErro
             ),
         }),
     }
+}
+
+/// sw_utils.cpp:326-341 `reversePermutation` — the kernel-side perm
+/// form: for each srcInd, revPerm[n-1-srcInd] = n-1-origPerm[srcInd].
+/// Substrate judgment: the op's `mem_perm` rides as the Opaque
+/// `"[0, 2, 3, 1]"` spelling (convert_to_mem_permute's convention); the
+/// DimsOrder::fromAffineMap(map).toPermutation() entries .ind()s ARE
+/// that array (the coverity two-step is identity on the permutation
+/// form) — verified against the [0,1,2,3]→[0,2,3,1] ⇒ [2,0,1,3]
+/// example in convert_to_dma_utils.cpp:34-42.
+/// example in convert_to_dma_utils.cpp:34-42.
+pub(crate) fn reverse_permutation(perm: &[i64]) -> Vec<i64> {
+    let n = perm.len();
+    let mut rev = vec![0i64; n];
+    for (src, &p) in perm.iter().enumerate() {
+        rev[n - 1 - src] = (n - 1 - p as usize) as i64;
+    }
+    rev
+}
+
+/// The op's `mem_perm` Opaque "[a, b, c]" spelling → the int vector.
+pub(crate) fn parse_mem_perm(ctx: &IrContext, op: OpId) -> Result<Vec<i64>, PassError> {
+    let raw = match ctx.get_attr(op, "mem_perm") {
+        Some(crate::vpux::ir::Attribute::Opaque(s)) => s.clone(),
+        Some(crate::vpux::ir::Attribute::Str(s)) => s.clone(),
+        _ => {
+            return Err(PassError {
+                pass: PASS,
+                message: format!(
+                    "VPU.MemPermute at '{:?}' has no mem_perm attr (sw_kernel.cpp:1908)",
+                    ctx.op(op).loc
+                ),
+            })
+        }
+    };
+    let inner = raw.trim_start_matches('[').trim_end_matches(']');
+    let parsed: Result<Vec<i64>, _> = inner.split(',').map(|t| t.trim().parse::<i64>()).collect();
+    parsed.map_err(|e| PassError {
+        pass: PASS,
+        message: format!("VPU.MemPermute mem_perm '{raw}' does not parse: {e}"),
+    })
 }
 
 /// sw_utils.cpp:52-64 `getVPUSWModule` — find or create the @VPU.SW
@@ -660,8 +924,18 @@ fn init_sw_kernel(
 
 /// bufferizeSWLayerOp (bufferize_sw_ops_interface.cpp:109-224), the
 /// non-DMA-convertible path. The `isDMAConvertibleSwOp` arm (:99-101,
-/// :214-218 — MemPermute/SpaceToDepth/DepthToSpace/PerAxisTile) is a
-/// loud gap: none of those ops reach this translation today.
+/// :214-218 — MemPermute/SpaceToDepth/DepthToSpace/PerAxisTile →
+/// `moveSwOpToCMX` under the `isLegalAndBeneficialConvertToDMA` gate,
+/// convert_to_dma_utils.cpp:892-920) is a NAMED GAP: the gate's
+/// isBeneficialForUsingPermuteDMA cost model + the later
+/// ConvertSWLayersToDMA machinery are not translated. The corpus
+/// evidence scopes it: zdec2's golden carries 21 shave tasks against
+/// our 28-SW-op inventory (13 non-permute + 15 MemPermute) — the
+/// MemPermutes largely land on the shave path in the reference too (the
+/// plain-SW arm below IS the reference's outcome when the gate is
+/// false); the remainder is the named split. SpaceToDepth/
+/// DepthToSpace/PerAxisTile fail loudly — none reaches bufferization
+/// on the corpus.
 pub fn bufferize_sw_layer_op(
     ctx: &mut IrContext,
     op: OpId,
@@ -670,7 +944,7 @@ pub fn bufferize_sw_layer_op(
     let name = ctx.op(op).name.clone();
     if matches!(
         name.op.as_str(),
-        "MemPermute" | "SpaceToDepth" | "DepthToSpace" | "PerAxisTile"
+        "SpaceToDepth" | "DepthToSpace" | "PerAxisTile"
     ) {
         return Err(PassError {
             pass: PASS,

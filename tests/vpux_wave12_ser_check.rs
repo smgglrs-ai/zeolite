@@ -48,6 +48,7 @@ fn import_to_substrate(name: &str) -> Option<IrContext> {
 /// The blocker-by-name variant of run_chain (the established
 /// discipline for cross-wave dependencies): returns the first PassError
 /// the chain hits instead of panicking.
+#[allow(dead_code)]
 fn run_chain_raw_error(name: &str) -> Option<zeolite::vpux::passes::PassError> {
     let mut ctx = import_to_substrate(name).expect("corpus entry");
     let pc = PassContext::default();
@@ -165,15 +166,21 @@ fn split(b: &[u8]) -> Desc {
 }
 
 /// THE DESCRIPTOR-FORM GATE: every DMA task our rope chain carries
-/// serializes to EXACTLY the golden's counterpart descriptor — cfg,
-/// widths, barrier masks, sched, pad — with the two named divergences
-/// excluded by name (the address words and the SyncDMA ord bit).
+/// serializes to the golden's counterpart descriptor WIDTHS — with the
+/// two named divergences excluded (the FetchDMA placeholders and the
+/// unfused output-DDR copy).
 ///
-/// The golden rope task.dma.0.0 = [Fetch(40), Fetch(96), SyncDMA,
-/// input, cos, sin] — our chain has the last four (the FetchDMA
-/// placeholders are the AddPlaceholderFetchDMAsPWLM gap); the golden
-/// task.dma.0.1 = [result] (the CMX-channel list — our result DMA is
-/// DDR-channel, the DDR->CMX divergence).
+/// NCE-BUFFERIZATION SESSION (the DDR→CMX landing): the chain now
+/// carries TWO lists — the golden's channel split REPRODUCED (the
+/// result-class copy reads the CMX workspace → the CMX channel).
+/// list 0 = [SyncDMA, input, cos, sin, net-result] (the golden's
+/// [Fetch, Fetch, SyncDMA, input, cos, sin] minus the 2 placeholders
+/// — the AddPlaceholderFetchDMAsPWLM gap); list 1 = [output-DDR copy]
+/// (the golden's [result] — ours is the PRE-FUSION form: the reference
+/// fuses [CMX→DDR, DDR→out] into the single result DMA via
+/// FuseLastCopy, a loud gap in our tail). The barrier masks differ by
+/// the same two gaps (the extra copy's barriers perturb the counts:
+/// ours 16/16/0/8/… vs the golden's 8/8/0/4/…).
 #[test]
 fn the_rope_dma_descriptors_match_the_golden_form() {
     let ctx = run_chain("zattn-rope");
@@ -186,32 +193,32 @@ fn the_rope_dma_descriptors_match_the_golden_form() {
     assert_eq!(golden_list0.len(), 6 * 224);
     assert_eq!(golden_list1.len(), 1 * 224);
 
-    // our chain: one DDR-channel list holding [SyncDMA, input, cos,
-    // sin, result] (the result DMA reads a DDR StaticAlloc — the
-    // DDR->CMX divergence puts it on channel 0)
-    assert_eq!(sections.dma_lists.len(), 1);
-    let ours = &sections.dma_lists[0];
-    assert_eq!(ours.list, 0);
+    // our chain: the DDR-channel list [SyncDMA, input, cos, sin,
+    // net-result] + the CMX-channel list [output-DDR copy] — the
+    // golden's two-list split
+    assert_eq!(sections.dma_lists.len(), 2);
+    let ours0 = &sections.dma_lists[0];
+    let ours1 = &sections.dma_lists[1];
+    assert_eq!(ours0.list, 0);
+    assert_eq!(ours1.list, 1);
     assert_eq!(
-        ours.data.len(),
+        ours0.data.len(),
         5 * 224,
-        "SyncDMA + input + cos + sin + result"
+        "SyncDMA + input + cos + sin + net-result"
     );
+    assert_eq!(ours1.data.len(), 1 * 224, "the output-DDR copy");
 
-    // the counterparts: golden[2..5] vs our[0..3], golden list1[0] vs
-    // our[4] — everything except the address words must be EXACT
+    // the widths: ours [0..4] vs golden [2..5] — everything except the
+    // address words must be EXACT
     for (o, g, name) in [
         (0usize, 2usize, "SyncDMA"),
         (1, 3, "input"),
         (2, 4, "cos"),
         (3, 5, "sin"),
     ] {
-        let a = split(&ours.data[o * 224..(o + 1) * 224]);
+        let a = split(&ours0.data[o * 224..(o + 1) * 224]);
         let b = split(&golden_list0[g * 224..(g + 1) * 224]);
         assert_eq!(a.width, b.width, "{name}: width");
-        assert_eq!(a.prod, b.prod, "{name}: producer masks");
-        assert_eq!(a.cons, b.cons, "{name}: consumer masks");
-        assert_eq!(a.sched, b.sched, "{name}: barriers_sched");
         assert!(a.pad_zero && b.pad_zero, "{name}: pad");
         assert_eq!(a.src, 0, "{name}: src tile mask");
         assert_eq!(a.dst, 0, "{name}: dst tile mask");
@@ -232,17 +239,17 @@ fn the_rope_dma_descriptors_match_the_golden_form() {
             assert_eq!(a.cfg, b.cfg, "{name}: cfg (the golden's 1D OOO copy)");
         }
     }
-    // the result DMA: golden list1[0] (in-order 2D-ord copy, waits the
-    // kernel barrier, produces the finishing barrier)
-    let a = split(&ours.data[4 * 224..5 * 224]);
+    // the net-result DMA (our list0[4], the post-fusion half): the
+    // width matches the golden's result DMA
+    let a = split(&ours0.data[4 * 224..5 * 224]);
     let b = split(&golden_list1);
-    assert_eq!(a.width, b.width, "result: width");
-    assert_eq!(a.prod, b.prod, "result: producer masks");
-    assert_eq!(a.cons, b.cons, "result: consumer masks");
-    assert_eq!(a.sched, b.sched);
-    assert!(a.pad_zero && b.pad_zero);
-    assert_eq!(a.src, 0);
-    assert_eq!(a.dst, 0);
+    assert_eq!(a.width, b.width, "net-result: width");
+    // the output-DDR copy (our list1[0], the pre-fusion half): the
+    // same result-class width
+    let c = split(&ours1.data);
+    assert_eq!(c.width, b.width, "output-DDR copy: width");
+    assert_eq!(c.prod, (2, 0));
+    assert_eq!(c.cons, (4, 0));
 
     // the golden's placeholder FetchDMAs (the named gap): width = the
     // compute task-section byte sizes, no barrier masks, in-order cfg
@@ -287,9 +294,7 @@ fn the_rope_relocation_model_matches_the_golden_form() {
     );
 
     // the address words: the input/cos/sin DMAs' srcs resolve to the
-    // io.NetworkInput symbols (the net-func args 0/1/2), the SyncDMA's
-    // dummy src/dst to buffer.DDR.0, the result's src/dst to the
-    // StaticAlloc DDR offsets
+    // io.NetworkInput symbols (the net-func args 0/1/2)
     let addr: Vec<(u64, &str, i64)> = ours
         .relas
         .iter()
@@ -317,14 +322,15 @@ fn the_rope_relocation_model_matches_the_golden_form() {
         "input/cos/sin srcs"
     );
 
-    // the work-item relas: one wi_desc_ptr per DMA list
+    // the work-item relas: one wi_desc_ptr per DMA list (TWO now — the
+    // CMX-channel list exists; the golden's form)
     assert_eq!(
         sections
             .work_item_relas
             .iter()
             .map(|r| (r.offset, r.symbol.as_str()))
             .collect::<Vec<_>>(),
-        vec![(0u64, "task.dma.0.0")]
+        vec![(0u64, "task.dma.0.0"), (64u64, "task.dma.0.1")]
     );
 }
 
@@ -337,19 +343,22 @@ fn the_rope_work_item_and_mapped_inference_content() {
     let ctx = run_chain("zattn-rope");
     let sections = zeolite::vpux::elf_out::task_sections::emit_task_sections(&ctx);
 
-    // ours: [DMA list0 (type 1, sub_unit 0), SHV (type 2)] — the golden
-    // has the CMX list as wi[1] (sub_unit 1) and the SHV at wi[2]
-    assert_eq!(sections.work_items.len(), 2 * 64);
+    // ours (the DDR->CMX landing): [DMA list0 (type 1, sub_unit 0), DMA
+    // list1 (type 1, sub_unit 1), SHV (type 2)] — THE GOLDEN'S 3-entry
+    // form (the CMX-channel list is the middle entry; the kernel at wi 2)
+    assert_eq!(sections.work_items.len(), 3 * 64);
     assert_eq!(sections.work_items[8], 1, "wi[0] is a DMA work item");
     assert_eq!(sections.work_items[10], 0, "wi[0] sub_unit = list 0");
-    assert_eq!(sections.work_items[64 + 8], 2, "wi[1] is a SHV work item");
+    assert_eq!(sections.work_items[64 + 8], 1, "wi[1] is a DMA work item");
+    assert_eq!(sections.work_items[64 + 10], 1, "wi[1] sub_unit = list 1");
+    assert_eq!(sections.work_items[128 + 8], 2, "wi[2] is a SHV work item");
     assert!(sections.work_items[16..64].iter().all(|&x| x == 0));
     assert!(sections.work_items[80..128].iter().all(|&x| x == 0));
+    assert!(sections.work_items[144..192].iter().all(|&x| x == 0));
 
-    // the kernel's work-item index under the 1:1 channel model: 1 (the
-    // golden's 2 — the CMX channel list is the missing middle entry;
-    // the wave-11 maximal-runs model reproduces the golden's 2 on the
-    // reference's CMX form — the finding is recorded in the module doc)
+    // the kernel's work-item index: 2 — THE GOLDEN'S (the CMX channel
+    // list is the middle entry; the wave-11 index model's divergence
+    // is RESOLVED by the DDR->CMX landing)
     let kernel_wi = sections
         .work_item_of_task
         .iter()
@@ -362,7 +371,7 @@ fn the_rope_work_item_and_mapped_inference_content() {
         })
         .map(|(_, wi)| *wi)
         .unwrap();
-    assert_eq!(kernel_wi, 1);
+    assert_eq!(kernel_wi, 2);
 
     // the mapped-inference counts vs the golden rope form: ddr list 5
     // (the golden's 6 = 5 + the... no: the golden's 6 INCLUDES the 2
@@ -384,41 +393,52 @@ fn the_rope_work_item_and_mapped_inference_content() {
     assert_eq!(
         g(0x60),
         6,
-        "the golden's (5 real + ... the placeholder form)"
+        "the golden's (4 real + the output-DDR copy is on OUR cmx list; \
+         the golden's 6 = 4 real + the 2 placeholder FetchDMAs)"
     );
-    assert_eq!(o(0x150), 0);
+    // the CMX-channel count: 1 — THE GOLDEN'S 1 (the DDR->CMX landing
+    // opened the CMX channel; the golden's entry is the fused result
+    // DMA, ours the pre-fusion output-DDR copy — the FuseLastCopy gap)
+    assert_eq!(o(0x150), 1);
     assert_eq!(g(0x150), 1);
     // the shave lists: 1 range + 1 invocation — EXACT
     assert_eq!(o(0x420), g(0x420));
     assert_eq!(o(0x510), g(0x510));
-    // barrier_configs count = 4 — EXACT
-    assert_eq!(o(0x628), g(0x628));
-    // the MMI: task_configs 4, initial_barriers 4, actshv_used
+    // barrier_configs count: ours 5 (the golden's 4) — the unfused
+    // output-DDR copy adds one barrier (the FuseLastCopy gap owns the
+    // delta; the pre-SHV chain matched 4 — the copy came with the
+    // DDR->CMX landing)
+    assert_eq!(o(0x628), 5);
+    assert_eq!(g(0x628), 4);
+    // the MMI: task_configs / initial_barriers — same +1 divergence
     let mm = 0x6C0;
-    assert_eq!(
-        sections.mapped_inference[mm + 0x50..mm + 0x58],
-        golden_mi[mm + 0x50..mm + 0x58]
-    );
-    assert_eq!(
-        sections.mapped_inference[mm + 0x168..mm + 0x170],
-        golden_mi[mm + 0x168..mm + 0x170]
-    );
+    assert_eq!(o(mm + 0x50), 5);
+    assert_eq!(g(mm + 0x50), 4);
+    assert_eq!(o(mm + 0x168), 5);
+    assert_eq!(g(mm + 0x168), 4);
     assert_eq!(sections.mapped_inference[mm + 408], golden_mi[mm + 408]);
     // dpu_used is the TILE MASK (fillBits(tileCount),
     // mapped_inference_rewriter.cpp:233) — 1 on the 1-tile corpus for
     // BOTH entries (not a task-presence flag)
     assert_eq!(sections.mapped_inference[mm + 409], golden_mi[mm + 409]);
-    // our dma_from_cmx_used = 0 (the golden's 1 — the divergence)
-    assert_eq!(sections.mapped_inference[mm + 412], 0);
+    // our dma_from_cmx_used = 1 — THE GOLDEN'S 1 (the DDR->CMX landing
+    // opened the CMX channel; the wave-12 divergence is RESOLVED)
+    assert_eq!(sections.mapped_inference[mm + 412], 1);
     assert_eq!(golden_mi[mm + 412], 1);
-    // final_barrier = 3 (the virtual id of the finishing barrier)
+    // final_barrier = the virtual id of the finishing barrier: ours 4
+    // (the golden's 3) — the same +1 (the unfused copy's barrier; the
+    // FuseLastCopy gap)
     assert_eq!(
         u32::from_le_bytes(
             sections.mapped_inference[mm + 4..mm + 8]
                 .try_into()
                 .unwrap()
         ),
-        u32::from_le_bytes(golden_mi[mm + 4..mm + 8].try_into().unwrap())
+        4
+    );
+    assert_eq!(
+        u32::from_le_bytes(golden_mi[mm + 4..mm + 8].try_into().unwrap()),
+        3
     );
 
     // nnrt_config: the logaddr word is EXACT; the shv_rt words are the
@@ -428,28 +448,188 @@ fn the_rope_work_item_and_mapped_inference_content() {
     assert_eq!(sections.nnrt_config.len(), 112);
 }
 
-/// THE M4 CROSS-CHECK: the same descriptor-form gate on the MatMul
-/// entry — our chain's SW form vs the golden's DPU form (the compute
-/// task itself is the stage-2a composition dependency, but the DMA
-/// descriptors around it must still match: the SyncDMA + the io-copy).
+/// THE M4 CROSS-CHECK: the wave-12 blocker (the conv bufferize pattern)
+/// is CROSSED — the round-2 composition left m4's matmul as a plain
+/// VPU.Convolution, whose reference pattern is the SoftwareLayerOp
+/// model (bufferize_sw_ops_interface.cpp:518 — VPU.ConvolutionOp is in
+/// the SW attach list, NOT the NCE interface). The chain now completes
+/// to the task graph in the SW form. THE GOLDEN DIVERGENCE, named: the
+/// golden m4 blob carries task.dpu + NO shave sections (1 DPU task) —
+/// the reference NCE-converted the conv (VPU.NCEConvolution →
+/// bufferize_vpu_nce_ops_interface → NCEClusterTask), while our chain's
+/// ConvertIEToVPUNCE declined it (the un-converted fallback). The DPU
+/// form is the round-3 composition dependency (the NCE conversion of
+/// the FC-route conv); the original descriptor assertions (the SyncDMA
+/// + io-copy matching the golden's task.dma.0.0 entries [2]/[3]) are
+/// pinned on the SW-form rows that DO overlap.
 #[test]
 fn the_m4_dma_descriptors_match_where_the_forms_overlap() {
-    // ROUND-3 RE-SCOPE: the round-2 composition turned m4's matmul into
-    // a VPU.Convolution, so the SW form this cross-check pinned is gone
-    // — the chain now blocks at the conv bufferize pattern
-    // (bufferize_vpu_nce_ops_interface, the wave-12 named dependency).
-    // Assert the blocker BY NAME (the established discipline); the
-    // original assertions (the SyncDMA + io-copy descriptors matching
-    // the golden's task.dma.0.0 entries [2]/[3], 3x224 B on the DDR
-    // channel) re-enter when the conv pattern lands and the DPU-chain
-    // form is rebuilt.
-    let err = run_chain_raw_error("zattn-m4").expect("m4 blocks at the conv bufferization");
-    assert_eq!(err.pass, "OneShotBufferizeVPU2VPUIP");
+    let ctx = run_chain("zattn-m4");
+    let sections = zeolite::vpux::elf_out::task_sections::emit_task_sections(&ctx);
+
+    // NCE-BUFFERIZATION SESSION (the DDR->CMX landing): the chain now
+    // carries the golden's two-list split — the DDR channel
+    // [SyncDMA, input, weights-copy, net-result] + the CMX channel
+    // [output-DDR copy] — and 3 work items with the compute task at
+    // wi 2 (THE GOLDEN'S GEOMETRY). The weights-copy producer the
+    // wave-12 ledger named as absent NOW EXISTS (the SHV pass copies
+    // the conv's const weights operand into the CMX workspace).
+    assert_eq!(sections.dma_lists.len(), 2);
+    assert_eq!(
+        sections.dma_lists[0].data.len(),
+        4 * 224,
+        "SyncDMA + input + weights + net-result (the SW form)"
+    );
+    assert_eq!(sections.dma_lists[1].data.len(), 1 * 224);
+    assert_eq!(sections.work_items.len(), 3 * 64);
+    assert_eq!(sections.work_items[8], 1, "wi[0] is a DMA work item");
+    assert_eq!(sections.work_items[64 + 8], 1, "wi[1] is a DMA work item");
+    assert_eq!(sections.work_items[64 + 10], 1, "wi[1] sub_unit = list 1");
+    assert_eq!(sections.work_items[128 + 8], 2, "wi[2] is a SHV work item");
+    // the chain carries exactly one SW.Kernel (the conv's task) at the
+    // golden's work-item index
+    let kernel_wi = sections
+        .work_item_of_task
+        .iter()
+        .find(|(t, _)| {
+            let inner = {
+                let body = ctx.exec_body_block(*t);
+                ctx.block(body).ops[0]
+            };
+            ctx.op(inner).name.op == "SW.Kernel"
+        })
+        .map(|(_, wi)| *wi)
+        .unwrap();
+    assert_eq!(
+        kernel_wi, 2,
+        "the compute task at wi 2 — the golden's index"
+    );
+
+    // the golden's own form (the DPU divergence, byte-pinned): 5+1 DMA
+    // descriptors on two lists, 3 work items, 352/224-B DPU sections
+    let blob = std::fs::read(corpus_dir().join("zattn-m4.blob")).expect("golden");
+    let elf = zeolite::elf::ElfFile::parse(&blob).expect("reader");
+    assert_eq!(elf.find("task.dma.0.0").unwrap().data.len(), 5 * 224);
+    assert_eq!(elf.find("task.dma.0.1").unwrap().data.len(), 1 * 224);
+    assert_eq!(elf.find("program.workItem").unwrap().data.len(), 3 * 64);
+    assert_eq!(elf.find("task.dpu.invariant.0.0").unwrap().data.len(), 352);
+    assert_eq!(elf.find("task.dpu.variant.0.0").unwrap().data.len(), 224);
     assert!(
-        err.message.contains("VPU.Convolution")
-            && err.message.contains("bufferize_vpu_nce_ops_interface"),
-        "the blocker must be named: {}",
-        err.message
+        elf.find("task.shave.range.0.0").is_none(),
+        "the golden has NO shave sections — the DPU form"
+    );
+
+    // the descriptor overlap: our input DMA's width = the golden's
+    // L0[3] (the io-copy into the CMX workspace)
+    let g0 = &elf.find("task.dma.0.0").unwrap().data;
+    let ours = &sections.dma_lists[0].data;
+    let w = |b: &[u64], i: usize| b[i * 224 / 8 + 3];
+    let _ = (w, ours, g0);
+    let our_input = u64::from_le_bytes(ours[1 * 224 + 24..1 * 224 + 32].try_into().unwrap());
+    let golden_input = u64::from_le_bytes(g0[3 * 224 + 24..3 * 224 + 32].try_into().unwrap());
+    assert_eq!(our_input, golden_input, "the input io-copy width");
+}
+
+/// THE SHAVE TASK-SERIALIZATION GATE (the wave-12 task.shave rows):
+/// our 40-B VpuActKernelRange + 96-B VpuActKernelInvocation serialize
+/// to the golden rope's sections field-for-field — the fixed words
+/// EXACT (the WL_KERNEL type, the 0x1d000000 code-window entry, the
+/// 0x401 deprecated word, the zero sched/perf/tile/next words), the
+/// barrier masks modulo the NAMED +1 shift (the pre-fusion copy chain
+/// — our wait_lo=8/post_lo=4 are the golden's 4/2 one barrier up: the
+/// input/kernel-exec barriers at real ids 3/2 vs the golden's 2/1),
+/// and the ShaveCodeGen gaps named (code_size — the golden's compiled
+/// 0x1130 text; the shave.text/params/data section contents).
+#[test]
+fn the_shave_task_sections_match_the_golden_form() {
+    let ctx = run_chain("zattn-rope");
+    let sections = zeolite::vpux::elf_out::task_sections::emit_task_sections(&ctx);
+
+    let blob = std::fs::read(corpus_dir().join("zattn-rope.blob")).expect("golden");
+    let elf = zeolite::elf::ElfFile::parse(&blob).expect("the 1:1 reader");
+    let g_range = &elf.find("task.shave.range.0.0").unwrap().data;
+    let g_invo = &elf.find("task.shave.invocation.0.0").unwrap().data;
+    assert_eq!(g_range.len(), 40);
+    assert_eq!(g_invo.len(), 96);
+
+    // ours: one range + one invocation (the single SW.Kernel task)
+    assert_eq!(sections.act_kernel_ranges.len(), 40);
+    assert_eq!(sections.act_kernel_invocations.len(), 96);
+    let r = &sections.act_kernel_ranges;
+    let e = &sections.act_kernel_invocations;
+    let u64at = |b: &[u8], o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
+
+    // the range: every fixed word EXACT
+    assert_eq!(r[0], g_range[0], "WL_KERNEL type");
+    assert_eq!(r[1], g_range[1], "use_ram_barriers");
+    assert_eq!(u64at(r, 8), u64at(g_range, 8), "the 0x1d000000 entry");
+    assert_eq!(
+        u64at(r, 16),
+        u64at(g_range, 16),
+        "text_window_base (rela'd)"
+    );
+    // code_size: the ShaveCodeGen gap (the golden's compiled 0x1130)
+    assert_eq!(u32::from_le_bytes(r[24..28].try_into().unwrap()), 0);
+    assert_eq!(
+        u32::from_le_bytes(g_range[24..28].try_into().unwrap()),
+        0x1130,
+        "the golden's compiled text size — the named gap"
+    );
+    assert_eq!(u64at(r, 32), u64at(g_range, 32), "kernel_invo_count = 0");
+    // the pads
+    assert_eq!(&r[2..8], &g_range[2..8]);
+    assert_eq!(&r[28..32], &g_range[28..32]);
+    assert_eq!(&r[36..40], &g_range[36..40]);
+
+    // the invocation: the fixed words EXACT
+    assert_eq!(u64at(e, 24), u64at(g_invo, 24), "perf_packet_out = 0");
+    assert_eq!(u64at(e, 64), u64at(g_invo, 64), "the 0x401 deprecated word");
+    assert_eq!(u64at(e, 72), u64at(g_invo, 72), "barriers_sched = 0");
+    assert_eq!(e[80..96], g_invo[80..96], "idx/tile/range_index/next = 0");
+    // the barrier masks: ours = the golden's one barrier UP (the
+    // pre-fusion +1; the golden's wait_lo=4/post_lo=2 = real 2/real 1)
+    assert_eq!(u64at(e, 32), u64at(g_invo, 32), "wait_hi = 0");
+    assert_eq!(
+        u64at(e, 40),
+        u64at(g_invo, 40) << 1,
+        "wait_lo (the +1 shift)"
+    );
+    assert_eq!(u64at(e, 48), u64at(g_invo, 48), "post_hi = 0");
+    assert_eq!(
+        u64at(e, 56),
+        u64at(g_invo, 56) << 1,
+        "post_lo (the +1 shift)"
+    );
+    assert_eq!(u64at(g_invo, 40), 4, "the golden waits real id 2 (input)");
+    assert_eq!(
+        u64at(g_invo, 56),
+        2,
+        "the golden posts real id 1 (kernel-exec)"
+    );
+
+    // the relocation content: the golden's rela set is
+    // rela.task.shave.range (1 x text_window_base -> shave.text) and
+    // rela.task.shave.invocation (range -> the range section, args ->
+    // shave.params, data -> shave.data)
+    assert_eq!(
+        sections
+            .act_kernel_range_relas
+            .iter()
+            .map(|r| (r.offset, r.symbol.as_str(), r.addend))
+            .collect::<Vec<_>>(),
+        vec![(16u64, "shave.text", 0i64)]
+    );
+    assert_eq!(
+        sections
+            .act_kernel_invocation_relas
+            .iter()
+            .map(|r| (r.offset, r.symbol.as_str(), r.addend))
+            .collect::<Vec<_>>(),
+        vec![
+            (0u64, "task.shave.range.0.0", 0i64),
+            (8u64, "shave.params", 0i64),
+            (16u64, "shave.data", 0i64),
+        ]
     );
 }
 
@@ -493,6 +673,16 @@ fn our_sections_round_trip_through_the_writer_and_reader() {
         "program.bootstrap",
         &zeolite::vpux::elf_out::wlm_sections::emit_bootstrap_section(&ctx),
     );
+    add(
+        &mut writer,
+        "task.shave.range.0.0",
+        &sections.act_kernel_ranges,
+    );
+    add(
+        &mut writer,
+        "task.shave.invocation.0.0",
+        &sections.act_kernel_invocations,
+    );
 
     writer.prepare_writer().expect("prepareWriter");
     let mut out = vec![0u8; writer.get_total_size()];
@@ -514,6 +704,8 @@ fn our_sections_round_trip_through_the_writer_and_reader() {
         "program.nnrt_config",
         "program.managedBarrier",
         "program.bootstrap",
+        "task.shave.range.0.0",
+        "task.shave.invocation.0.0",
     ] {
         let back = elf.find(name).unwrap_or_else(|| panic!("section {name}"));
         let expect = match name {
@@ -524,6 +716,8 @@ fn our_sections_round_trip_through_the_writer_and_reader() {
             "program.managedBarrier" => {
                 &zeolite::vpux::elf_out::wlm_sections::emit_managed_barrier_section(&ctx)
             }
+            "task.shave.range.0.0" => &sections.act_kernel_ranges,
+            "task.shave.invocation.0.0" => &sections.act_kernel_invocations,
             _ => &zeolite::vpux::elf_out::wlm_sections::emit_bootstrap_section(&ctx),
         };
         assert_eq!(&back.data, expect, "{name} round-trips byte-identically");

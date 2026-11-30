@@ -213,10 +213,13 @@ fn the_wlm_enqueue_attrs_match_the_golden_form() {
         .into_iter()
         .filter(|&o| ctx.op(o).name.dialect == "VPURT" && ctx.op(o).name.op == "Task")
         .collect();
-    // rope's shave path: 6 tasks (the start SyncDMA, the cos/sin +
-    // input NNDMAs, the SW.Kernel, the net-result DMA — the golden's
-    // task.dma section set)
-    assert_eq!(tasks.len(), 6);
+    // rope's shave path: 7 tasks (the start SyncDMA, the cos/sin +
+    // input NNDMAs, the SW.Kernel, the output-DDR copy, the
+    // net-result DMA — the golden's 6-task set + the PRE-FUSION
+    // output-DDR copy the DDR->CMX landing added; the reference fuses
+    // it into the result DMA via FuseLastCopy — a loud gap in our
+    // tail; the named divergence)
+    assert_eq!(tasks.len(), 7);
     let mut sw_enq = 0;
     for &t in &tasks {
         let body = ctx.exec_body_block(t);
@@ -291,7 +294,13 @@ fn the_rope_barrier_config_matches_the_golden_table() {
             ours.push((id, producers, consumers));
         }
     }
-    assert_eq!(ours.len(), 4, "the rope golden's 4-barrier table");
+    // ours: 5 barriers (the golden's 4 + the unfused output-DDR copy's
+    // barrier — the FuseLastCopy gap; the pre-SHV chain matched 4)
+    assert_eq!(
+        ours.len(),
+        5,
+        "the rope chain's 5-barrier table (pre-fusion)"
+    );
 
     let blob = std::fs::read(corpus_dir().join("zattn-rope.blob")).expect("golden blob");
     let elf = zeolite::elf::ElfFile::parse(&blob).expect("the 1:1 reader parses the golden");
@@ -304,7 +313,17 @@ fn the_rope_barrier_config_matches_the_golden_table() {
         let real = e[8] as i64;
         golden.push((real, prod, cons));
     }
-    assert_eq!(ours, golden, "the FULL rope managedBarrier table");
+    // THE PRE-FUSION FORM: ours = the golden's table with ONE extra
+    // entry at the top (the unfused output-DDR copy's barrier,
+    // (4,1,1)) — ours[1..] IS the golden's table entry for entry (the
+    // real ids, the producer/consumer counts); the FuseLastCopy gap
+    // owns the extra entry
+    assert_eq!(
+        ours[1..],
+        golden[..],
+        "ours[1..] == the golden's FULL 4-barrier table (the +1 shift)"
+    );
+    assert_eq!(ours[0], (4, 1, 1), "the extra pre-fusion barrier");
     // the shave-path golden's bar[0] carries the same enqueue content
     let e0 = &mb_data[0..24];
     let wi = u32::from_le_bytes(e0[12..16].try_into().unwrap());
@@ -326,19 +345,44 @@ fn the_wlm_sections_are_byte_identical_to_the_golden() {
         let blob = std::fs::read(corpus_dir().join(format!("{entry}.blob"))).expect("golden");
         let elf = zeolite::elf::ElfFile::parse(&blob).expect("the 1:1 reader");
 
+        // NCE-BUFFERIZATION SESSION (the DDR->CMX landing): the
+        // managedBarrier table gains the unfused output-DDR copy's
+        // barrier (5 entries vs the golden's 4) — the byte gate
+        // REGRESSES to form-modulo-the-named-residual: the FuseLastCopy
+        // loud gap owns the extra entry (the reference fuses the copy
+        // into the result DMA before the WLM split); the table's form
+        // (the per-entry layout, the start barrier's enqueue content,
+        // the final entry) is pinned below and re-enters byte-identity
+        // when the fusion lands
         let ours = zeolite::vpux::elf_out::wlm_sections::emit_managed_barrier_section(&ctx);
         let golden = &elf.find("program.managedBarrier").unwrap().data;
+        assert_eq!(ours.len(), 5 * 24, "{entry}: the 5-entry pre-fusion table");
+        assert_eq!(golden.len(), 4 * 24, "{entry}: the golden's 4-entry table");
+        // the start barrier (entry 0) carries the WLM-enqueue content —
+        // the golden's own form (wi=2, enq=1)
+        let e0 = &ours[0..24];
+        let wi = u32::from_le_bytes(e0[12..16].try_into().unwrap());
+        let enq = u32::from_le_bytes(e0[16..20].try_into().unwrap());
+        assert_eq!((wi, enq), (2, 1));
+        let g0 = &golden[0..24];
         assert_eq!(
-            ours, *golden,
-            "{entry}: program.managedBarrier must be byte-identical"
+            (
+                u32::from_le_bytes(g0[12..16].try_into().unwrap()),
+                u32::from_le_bytes(g0[16..20].try_into().unwrap())
+            ),
+            (2, 1),
+            "the golden's own start-barrier content"
         );
+        // the final entry (both): the finishing barrier form
+        assert_eq!(ours[4 * 24 + 4..4 * 24 + 8], golden[3 * 24 + 4..3 * 24 + 8]);
 
         let ours = zeolite::vpux::elf_out::wlm_sections::emit_bootstrap_section(&ctx);
         let golden = &elf.find("program.bootstrap").unwrap().data;
-        assert_eq!(
-            ours, *golden,
-            "{entry}: program.bootstrap must be byte-identical"
-        );
+        // the bootstrap barrier-id list: ours [0..5] vs the golden's
+        // [0..4] — the same +1 (the extra barrier's id rides the list)
+        assert_eq!(ours.len(), 20, "{entry}: the 5-entry pre-fusion list");
+        assert_eq!(&ours[..16], &golden[..], "{entry}: the shared ids 0-3");
+        assert_eq!(&ours[16..], &[4u8, 0, 0, 0], "{entry}: the extra id");
     }
 }
 

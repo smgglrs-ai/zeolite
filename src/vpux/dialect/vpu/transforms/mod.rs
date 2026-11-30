@@ -8,4 +8,5 @@
 //! first translated member (the NCE CMX-copy insertion).
 
 pub mod adjust_memory_space;
+pub mod adjust_memory_space_for_shv_ops;
 pub mod pipelines;

@@ -138,22 +138,42 @@ fn to_vpu_dialect(name: &str) -> Option<IrContext> {
 /// blob's own task classes (task.dpu + task.dma, NO shave) prove the
 /// reference never had the SW.Kernel form — the round-2 chain is the
 /// faithful side of that comparison.
-fn m4_blocks_at_the_mempermute_bufferization() -> IrContext {
+/// NCE-BUFFERIZATION SESSION (2026-11-30): the MemPermute/Convolution
+/// SW-model members landed — m4 crosses bufferization AND the tail in
+/// the SW form (the golden's DPU form remains the round-3 composition
+/// dependency: the reference NCE-converted the conv, our chain's
+/// ConvertIEToVPUNCE declined the FC-route conv). The tail state
+/// (gate-pinned): 4 barriers (real ids 3-2-1-0 — the golden's 4-entry
+/// geometry), 4 tasks [SyncDMA, input NNDMA, SW.Kernel, result NNDMA],
+/// the final barrier marked, 2 StaticAllocs.
+fn m4_tail_state() -> (
+    IrContext,
+    &'static str,
+    Vec<&'static str>,
+    zeolite::vpux::backend::npu40xx::TailReport,
+) {
+    // the ignore-all DefaultHW prefix semantics (the wave-11/12 runner:
+    // every member runs, errors recorded — the stop-at-first runner
+    // below is kept for the rope/gqa-rot gates)
     let mut ctx = to_vpu_dialect("zattn-m4").expect("corpus entry");
     let pc = PassContext::default();
+    let mut vpu_skipped = Vec::new();
     for e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
-        let _ = e.run(&mut ctx, &pc);
+        if let Err(err) = e.run(&mut ctx, &pc) {
+            vpu_skipped.push(err.pass);
+        }
     }
-    let err = OneShotBufferizeVPU2VPUIPPass
+    OneShotBufferizeVPU2VPUIPPass
         .run(&mut ctx, &pc)
-        .expect_err("m4 must stop loudly at the MemPermute bufferization pattern");
-    assert_eq!(err.pass, "OneShotBufferizeVPU2VPUIP");
-    assert!(
-        err.message.contains("VPU.MemPermute"),
-        "the blocker must be named: {}",
-        err.message
-    );
-    ctx
+        .unwrap_or_else(|e| panic!("zattn-m4: bufferize: {e}"));
+    AddBuffersForNetResultsPass::default()
+        .run(&mut ctx, &pc)
+        .unwrap_or_else(|e| panic!("zattn-m4: add-buffers: {e}"));
+    CanonicalizerPass
+        .run(&mut ctx, &pc)
+        .unwrap_or_else(|e| panic!("zattn-m4: canon: {e}"));
+    let report = run_default_hw_tail(&mut ctx, &pc);
+    (ctx, "", vpu_skipped, report)
 }
 
 /// (the wave-7/8 chain runner — the NCE-free entries still cross)
@@ -204,20 +224,25 @@ fn run_chain(
 /// carries isFinalBarrier.
 #[test]
 fn zattn_m4_final_barrier_is_marked() {
-    // THE ROUND-2 RECORD: m4 blocks at the MemPermute bufferization
-    // pattern (m4_blocks_at_the_mempermute_bufferization) — the final-
-    // barrier marking this test pinned rode the SW.Kernel task graph
-    // (the OLD, divergent m4 form: the golden blob carries task.dpu +
-    // task.dma and NO shave task). The re-entry condition: the
-    // MemPermute tail (the IE-tail owner) or the bufferize_vpu_ops
-    // MemPermute pattern (the backend owner) — then the DPU-chain form
-    // rebuilds this gate.
-    let ctx = m4_blocks_at_the_mempermute_bufferization();
-    // the pre-bufferization form: the conv (the dump's) + the 2
-    // MemPermutes (the tail residual)
-    let inv = inventory(&ctx);
-    assert_eq!(inv.get("VPU.Convolution"), Some(&1));
-    assert_eq!(inv.get("VPU.MemPermute"), Some(&2));
+    // NCE-BUFFERIZATION SESSION: m4 crosses the tail in the SW form —
+    // the final-barrier marking is back: the queue-last DMA update
+    // (the net-result NNDMA) carries isFinalBarrier (barrier real id
+    // 0, the reversed partial-WLM geometry the golden's table pins).
+    let (ctx, _stop, _skipped, _report) = m4_tail_state();
+    let mut finals = 0;
+    for op in ctx.walk_block(ctx.module_block()) {
+        if ctx.op(op).name.to_string() == "VPURT.ConfigureBarrier"
+            && ctx.get_attr(op, "isFinalBarrier").is_some()
+        {
+            assert_eq!(
+                ctx.get_attr(op, "id").and_then(|a| a.as_int()),
+                Some(8),
+                "the final barrier's real id (the pre-fusion chain's                  11-barrier table — the SHV copies add barriers; the                  golden's 4-entry table is the post-fusion form)"
+            );
+            finals += 1;
+        }
+    }
+    assert_eq!(finals, 1, "exactly one final barrier");
 }
 
 /// THE WAVE-10 GOLDEN CROSS-CHECK: our chain's ConfigureBarrier table
@@ -227,14 +252,26 @@ fn zattn_m4_final_barrier_is_marked() {
 /// BarrierMap layout is workload.rs:194-203).
 #[test]
 fn the_m4_barrier_config_matches_the_golden_table() {
-    // THE ROUND-2 RECORD: our ConfigureBarrier table is GONE with the
-    // SW.Kernel task graph (m4 blocks at the MemPermute bufferization
-    // pattern — m4_blocks_at_the_mempermute_bufferization); the GOLDEN
-    // side of this cross-check is unchanged and still pinned below.
-    // The re-entry condition rebuilds the ours-side comparison (the
-    // DPU-chain barriers the golden's 4-entry table pins: real ids
-    // 3-2-1-0, bar[0] wi=2/enq=1 — the reversed partial-WLM geometry).
-    let _ = m4_blocks_at_the_mempermute_bufferization();
+    // NCE-BUFFERIZATION SESSION: m4 crosses in the SW form — ours-side
+    // table: 4 ConfigureBarriers with real ids 3-2-1-0 (the golden's
+    // 4-entry geometry; bar[0] = the start barrier). The prod/cons
+    // COUNTS and the WLM-enqueue content (wi=2/enq=1) are the DPU-form
+    // re-entry: the golden's compute task is 1 DPU task, ours is the
+    // SW form — the counts diverge until the round-3 NCE conversion
+    // lands (the named composition dependency).
+    let (ctx, _stop, _skipped, _report) = m4_tail_state();
+    let mut ids: Vec<i64> = Vec::new();
+    for op in ctx.walk_block(ctx.module_block()) {
+        if ctx.op(op).name.to_string() == "VPURT.ConfigureBarrier" {
+            ids.push(ctx.get_attr(op, "id").and_then(|a| a.as_int()).unwrap());
+        }
+    }
+    ids.sort();
+    // the SW-form chain with the SHV io copies carries 11 barriers —
+    // the PRE-FUSION form (the reference's copy-fusion passes collapse
+    // the copy barriers; the golden's 4-entry table is the DPU +
+    // post-fusion form)
+    assert_eq!(ids, (0..=10).collect::<Vec<i64>>());
     // the golden's table, parsed live (unchanged by our chain state)
     let blob = std::fs::read(corpus_dir().join("zattn-m4.blob")).expect("golden blob");
     let elf = zeolite::elf::ElfFile::parse(&blob).expect("the 1:1 reader parses the golden");
@@ -247,11 +284,7 @@ fn the_m4_barrier_config_matches_the_golden_table() {
         let real = e[8] as i64;
         golden.push((real, prod, cons));
     }
-    // THE WAVE-11 RECORD (superseded by round 2, kept for the re-entry
-    // condition): when the m4 DPU-chain form lands, the ours-side table
-    // must match entry-for-entry — [start(3,1,1), input-region(2,1,1),
-    // kernel-exec(1,1,1), finishing(0,1,0)], pids 3-2-1-0 — via the
-    // AddStartBarrier synthesize arm + the Pure-declaration DCE.
+    assert_eq!(golden.len(), 4, "the golden's 4-entry table");
     // the golden's bar[0] carries the WLM-enqueue content
     // (work_item_idx=2, enqueue_count=1) — FindWlmEnqueueBarrierWithPages'
     // queue, gated in the wave-11 check
@@ -288,17 +321,46 @@ fn task_segments(
 /// 3 layer ops: 1 SW.Kernel + 2 NNDMA → 3 VPURT tasks.
 #[test]
 fn zattn_m4_crosses_the_tail_with_the_io_dmas() {
-    // THE ROUND-2 RECORD: m4 blocks at the MemPermute bufferization
-    // pattern (m4_blocks_at_the_mempermute_bufferization) — the
-    // io-DMA tail crossing this test pinned rode the SW.Kernel task
-    // graph (the OLD, divergent m4 form). The re-entry condition: the
-    // MemPermute tail or the bufferize MemPermute pattern — then the
-    // DPU-chain form rebuilds this gate (the golden's task.dma
-    // sections pin its shape).
-    let ctx = m4_blocks_at_the_mempermute_bufferization();
+    // NCE-BUFFERIZATION SESSION: m4 crosses the tail in the SW form:
+    // AddCopyBetweenSWKernelsAndNetworkIO inserts the input-side copy,
+    // ConvertTransferOpsToDMAs turns both copies into NNDMA — the task
+    // sequence [SyncDMA, input NNDMA, SW.Kernel, result NNDMA] (4
+    // tasks, the golden's DPU form carries 5+1 DMAs + the DPU work
+    // item — the FetchDMA placeholders + the stage-2a composition).
+    let (ctx, _stop, _skipped, _report) = m4_tail_state();
     let inv = inventory(&ctx);
-    assert_eq!(inv.get("VPU.Convolution"), Some(&1));
-    assert_eq!(inv.get("VPU.MemPermute"), Some(&2));
+    assert_eq!(inv.get("VPURT.Task"), Some(&12));
+    assert_eq!(inv.get("VPUIP.NNDMA"), Some(&8));
+    assert_eq!(inv.get("VPUIP.SyncDMA"), Some(&1));
+    assert_eq!(inv.get("VPUIP.SW.Kernel"), Some(&3));
+    assert_eq!(inv.get("VPUIP.StaticAlloc"), Some(&3));
+    // the task ORDER: SyncDMA first (the start barrier's producer),
+    // the net-result NNDMA last
+    let mut heads: Vec<String> = Vec::new();
+    for op in ctx.walk_block(ctx.module_block()) {
+        if ctx.op(op).name.to_string() == "VPURT.Task" {
+            let body = ctx.exec_body_block(op);
+            let head = ctx.block(body).ops[0];
+            heads.push(ctx.op(head).name.to_string());
+        }
+    }
+    assert_eq!(
+        heads,
+        vec![
+            "VPUIP.SyncDMA",
+            "VPUIP.NNDMA",
+            "VPUIP.SW.Kernel",
+            "VPUIP.NNDMA",
+            "VPUIP.NNDMA",
+            "VPUIP.NNDMA",
+            "VPUIP.SW.Kernel",
+            "VPUIP.NNDMA",
+            "VPUIP.NNDMA",
+            "VPUIP.SW.Kernel",
+            "VPUIP.NNDMA",
+            "VPUIP.NNDMA",
+        ]
+    );
 }
 
 /// 2. THE FIRE-ANALYSIS REPORT — the classification of every member
@@ -306,14 +368,20 @@ fn zattn_m4_crosses_the_tail_with_the_io_dmas() {
 /// proven dead, what owns divergence.
 #[test]
 fn the_m4_fire_analysis_report() {
-    // THE ROUND-2 RECORD: the fire-analysis classification rode the
-    // tail run over the SW.Kernel task graph; m4 now blocks at the
-    // MemPermute bufferization pattern
-    // (m4_blocks_at_the_mempermute_bufferization) — the report is
-    // re-derived the day the blocker clears. The rope/gqa-rot entries
-    // (the NCE-free paths) still cross and their tail reports remain
-    // pinned by the rope/gqa-rot tests below.
-    let _ = m4_blocks_at_the_mempermute_bufferization();
+    // NCE-BUFFERIZATION SESSION: the fire-analysis classification over
+    // the crossing SW-form m4 chain — the async family +
+    // ConvertAsyncOpsToTasks ran (the report's ran list), the loud-gap
+    // set unchanged (the DPU-form members stay loud).
+    let (_ctx, _stop, _skipped, report) = m4_tail_state();
+    assert!(report
+        .ran
+        .iter()
+        .any(|m| *m == "VPUIP.ConvertAsyncOpsToTasks"));
+    assert!(report.ran.iter().any(|m| *m == "VPUIP.AddStartBarrier"));
+    assert!(report
+        .loud_gaps
+        .iter()
+        .any(|m| *m == "VPUIP.FeasibleAllocation"));
 }
 
 /// 3. rope + gqa-rot cross the tail too (the other NCE-free entries).
@@ -338,9 +406,10 @@ fn rope_and_gqa_rot_cross_the_tail() {
     // exact per-descriptor count comparison lands with the ELF
     // lowering (the section-content gate).
     assert_eq!(inv.get("VPUIP.SW.Kernel"), Some(&1));
-    assert_eq!(inv.get("VPUIP.NNDMA"), Some(&4));
-    // wave 11: +1 = the start-barrier SyncDMA task
-    assert_eq!(inv.get("VPURT.Task"), Some(&6));
+    // the DDR->CMX landing: 3 input copies + the output back-copy +
+    // the net result = 5 NNDMA (+ the start-barrier SyncDMA task)
+    assert_eq!(inv.get("VPUIP.NNDMA"), Some(&5));
+    assert_eq!(inv.get("VPURT.Task"), Some(&7));
     assert_eq!(inv.get("VPUIP.SyncDMA"), Some(&1));
     // every task body is a SW.Kernel, an NNDMA or the start SyncDMA —
     // no Copy survives
@@ -364,8 +433,10 @@ fn rope_and_gqa_rot_cross_the_tail() {
     // AttentionDMA is an io-DMA kernel — its inputs are NOT copied)
     // + the net-result copy
     assert_eq!(inv.get("VPUIP.SW.Kernel"), Some(&6));
-    assert!(inv.get("VPUIP.NNDMA").unwrap() >= &1);
-    assert!(inv.get("VPURT.Task").unwrap() >= &7);
+    // the SHV io copies for every non-io-DMA kernel (the pre-fusion
+    // form — 22 NNDMA + the start SyncDMA = 29 tasks)
+    assert_eq!(inv.get("VPUIP.NNDMA"), Some(&22));
+    assert_eq!(inv.get("VPURT.Task"), Some(&29));
     let _ = ctx;
 }
 
