@@ -1999,8 +1999,7 @@ indiscriminable at m4/rope scale). Report:
 docs/vpux-wave10-alloc-report.md. 804 tests green, fmt, zeolite blob
 sha256 795525b2..c96 unchanged.
 
-<<<<<<< HEAD
-## Stage 25-ser — the WLM-enqueue remainder + the first BYTE-GREEN sections (wave 11, branch stage25-ser)
+# Stage 25-ser — the WLM-enqueue remainder + the first BYTE-GREEN sections (wave 11, branch stage25-ser)
 
 **The serialization session** (the ELF-lowering stage's opening): the
 AddStartBarrier wiring decision RESOLVED by golden-byte evidence (the
@@ -2147,7 +2146,7 @@ cost-model derivation, the ELF symbol/relocation finalization (the
 container is proven; the content model landed this wave), and the
 stage-2a DPU composition (the parallel session). Report:
 docs/vpux-wave12-ser-report.md.
-=======
+
 # Stage 25-ssft — the dump-derived round 2: the composition mechanisms (branch stage25-ssft)
 
 **THE COMPOSITION GATE CLOSES on mnist**: the reference dump's NCE
@@ -2206,9 +2205,7 @@ exact pipeline position — scripts/vpux-refdump.sh):
   docs/vpux-dump-round2-report.md (the composition gate table, per
   entry, ours vs the dump). 819 tests green, fmt, zeolite blob sha256
   795525b2..c96 unchanged, all five goldens verified.
->>>>>>> stage25-ssft
 
-<<<<<<< HEAD
 ## Stage 25-r3 — the dump-derived round 3: the post_op route + OptimizeSliceExpand + the zdec2 root-owner finding (branch stage25-r3)
 
 The round-2 residual list, worked in pinned order with a live
@@ -2275,7 +2272,6 @@ The round-2 residual list, worked in pinned order with a live
   the LeakyRelu PPE callback (PReLUApproximation). Report:
   docs/vpux-dump-round3-report.md. 842 tests green, fmt, zeolite blob
   sha256 795525b2..c96 unchanged, goldens untouched.
-=======
 # Stage 26-nbuf — the NCE-BUFFERIZATION session: bufferize_vpu_nce_ops_interface + the DDR→CMX mechanism + the shave task serialization (branch stage25-nbuf)
 
 The wave-12 named dependency session. Three commits, all green (789
@@ -2319,4 +2315,3 @@ pre-fusion copy chain adds the +1 barrier (rope 5 vs 4; ours[1..] ==
 the golden's table) — FuseLastCopy/OptimizeDMACopies/OptimizeCopies
 (the loud tail gaps) own it; the wave-11 managedBarrier byte gate
 regresses to form-modulo-the-named-residual until they land.
->>>>>>> stage25-nbuf
