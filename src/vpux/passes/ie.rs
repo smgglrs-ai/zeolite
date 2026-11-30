@@ -1123,20 +1123,20 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
     // buildBatchTransformationPipeline (pipelines.cpp:63-75) — the
     // trace's member 232 (ConvertBatchedLayerTo1N). NOT a corpus no-op
     // (the round-3 dump evidence REFUTES the old batch-1 claim): the
-    // live before/after pair at the exact position shows zdec2's
-    // FC-route convs carry N=16/N=8 forms (the flattened qk/pv head
-    // batch) and the pass creates +34 IE.Transpose (T 6->40, AR 39
+    // live before/after pair at the exact position
+    // (docs/data/zdec2-ConvertBatchedLayerTo1N-{BEFORE,AFTER}.ir) shows
+    // zdec2's FC-route convs carry N=16/N=8 forms (the flattened qk/pv
+    // head batch) and the pass creates +34 IE.Transpose (T 6->40, AR 39
     // unchanged) — THE root owner of the zdec2 composition divergence:
     // those transposes are what t2pc -> adjust-layouts -> optimize-
     // reorders -> convert-to-mem-permute turn into the reference's
     // 24-PermuteCast/6-MemPermute population (ours: 6 PC / 25 MP) and
     // what unblocks the qk/pv IC-padding path. The MemPermute tail
     // (members 262-295) operates DOWNSTREAM of this population.
-    v.push(gap(
-        "IE.batch-transformation",
-        "dialect/IE/transforms/pipelines.cpp:63-75 + passes/convert_batched_layer_to_1n.cpp (751 l; member 232 — FIRES on zdec2: T 6->40; the round-4 head item)",
-    ));
-    // ---- buildAdjustLayoutPipeline (IE/transforms/pipelines.cpp:212-241) ----
+    v.push(pass(
+        crate::vpux::passes::convert_batched_layer_to_1n::ConvertBatchedLayerTo1NPass,
+    )); // member 232 — TRANSLATED (round 4)
+        // ---- buildAdjustLayoutPipeline (IE/transforms/pipelines.cpp:212-241) ----
     v.push(gap(
         "IE.swap-mvn-with-transpose",
         "dialect/IE/transforms/passes/swap_mvn_with_transopose.cpp (no MVN in the corpus)",
@@ -1264,10 +1264,12 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
         "IE.adjust-convolution-weights",
         "dialect/IE/transforms/passes/adjust_convolution_weights.cpp (:107/member 277; PROVEN CORPUS NO-OP by the round-3 live before/after dumps: mnist-12 and zdec2 IR-identical)",
     ));
-    v.push(gap(
-        "IE.adjust-convolution-input-shape",
-        "dialect/IE/transforms/passes/adjust_convolution_input_shape.cpp (:108/member 278; PROVEN NO-OP on mnist-12 by the round-3 live dump; FIRES on zdec2 — the H/W-unaligned convs get the AR→conv→AR wrapping ([1,128,8,1]→AR[1,128,4,2]→conv→AR back) AND the pass owns the softmax-connected machinery (the softmax-user/producer search :583-620 + the padSize/zero-const arms :868 — the reference's [1,16,4,4] softmax/pool forms; round-2's residual item 5 = THIS pass, 1547 l; the round-4 translation item)",
-    ));
+    v.push(pass(
+        crate::vpux::passes::adjust_convolution_input_shape::AdjustConvolutionInputShapePass,
+    )); // :108/member 278 — TRANSLATED (round 4): the H/W-balancing wrap
+        // (all 17 zdec2 convs, AR 27->61 — the live member-278 pair); the
+        // softmax/tile arms are option-gated off at this position and the
+        // remaining patterns are the recorded scoped gaps
     v.push(gap(
         "IE.adjust-input-shape",
         "dialect/IE/transforms/passes/adjust_input_shape.cpp (:109, first of two pinned sites)",

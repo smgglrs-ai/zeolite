@@ -32,10 +32,12 @@
 
 use crate::vpux::ir::{IrContext, OpName};
 
+pub mod adjust_convolution_input_shape;
 pub mod adjust_layouts;
 pub mod batch_op_processing;
 pub mod canonicalizer;
 pub mod conversion;
+pub mod convert_batched_layer_to_1n;
 pub mod convert_fc_to_conv;
 pub mod convert_gqa_to_attention_dma;
 pub mod convert_nce_ops_to_4d;

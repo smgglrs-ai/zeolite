@@ -126,9 +126,26 @@ fn stages() -> Vec<(&'static str, Box<dyn Pass>)> {
             "13d-fuse-activation-ops",
             Box::new(zeolite::vpux::passes::fuse_activation_ops::FuseActivationOpsPass),
         ),
+        // THE DUMP-DERIVED ROUND 4 stage: member 232
+        // (ConvertBatchedLayerTo1N — the zdec2 root owner; the live
+        // before/after pair at the exact position shows T 6->40, all 17
+        // FC-route convs wrapped in the (d2,d1,d0,d3) transpose pairs)
+        (
+            "13e-convert-batched-layer-to-1n",
+            Box::new(zeolite::vpux::passes::convert_batched_layer_to_1n::ConvertBatchedLayerTo1NPass),
+        ),
         (
             "14-propagate-affine-reshape",
             Box::new(zeolite::vpux::passes::propagate_affine_reshape::PropagateAffineReshapePass),
+        ),
+        // member 241 — propagate-transpose at its PINNED position in
+        // buildAdjustLayoutPipeline (pipelines.cpp:221, right after PAR
+        // at :220); a corpus no-op when the wave-6 stage list was pinned
+        // (T was 6), the 232 population is what the reference's own run
+        // shapes (its T 40 enters this pass)
+        (
+            "14a-propagate-transpose",
+            Box::new(zeolite::vpux::passes::propagate_transpose::PropagateTransposePass),
         ),
         ("15-canon-adjustlayout", Box::new(CanonicalizerPass)),
         ("16-transpose-to-permute-cast", Box::new(TransposeToPermuteCastPass)),
@@ -150,6 +167,49 @@ fn stages() -> Vec<(&'static str, Box<dyn Pass>)> {
             "23-convert-to-mem-permute",
             Box::new(zeolite::vpux::passes::convert_to_mem_permute::ConvertToMemPermutePass),
         ),
+        // THE DUMP-DERIVED ROUND 4 tail stages: the MemPermutePositioning
+        // + ExpandAndOptimizeActivationChannels translated members in
+        // their pinned order (ie.rs), which the wave-6 list skipped
+        // (they were no-ops on the pre-232 population). The :311
+        // canonicalizer is where the reference's MemPermute population
+        // collapses (MP 46 -> 6 — the MemPermuteOp canonicalization
+        // patterns, mem_permute.cpp:706-712, landed this round).
+        ("23b-canon-positioning", Box::new(CanonicalizerPass)),
+        (
+            "23c-propagate-mem-permute-through-softmax",
+            Box::new(
+                zeolite::vpux::passes::propagate_mem_permute_through_softmax::PropagateMemPermuteThroughSoftMaxPass,
+            ),
+        ),
+        ("23d-canon-positioning2", Box::new(CanonicalizerPass)),
+        ("23e-canon-positioning3", Box::new(CanonicalizerPass)),
+        ("23f-cse-positioning", Box::new(zeolite::vpux::passes::ie::CsePass)),
+        (
+            "23g-expand-activation-channels",
+            Box::new(zeolite::vpux::passes::expand_activation_channels::ExpandActivationChannelsPass),
+        ),
+        ("23h-canon-expansion", Box::new(CanonicalizerPass)),
+        (
+            "23i-optimize-slice-expand",
+            Box::new(zeolite::vpux::passes::optimize_slice_expand::OptimizeSliceExpandPass),
+        ),
+        (
+            "23j-adjust-convolution-input-shape",
+            Box::new(
+                zeolite::vpux::passes::adjust_convolution_input_shape::AdjustConvolutionInputShapePass,
+            ),
+        ),
+        ("23k-canon-expansion2", Box::new(CanonicalizerPass)),
+        (
+            "23l-optimize-slice-expand-2",
+            Box::new(zeolite::vpux::passes::optimize_slice_expand::OptimizeSliceExpandPass),
+        ),
+        ("23m-cse-expansion", Box::new(zeolite::vpux::passes::ie::CsePass)),
+        (
+            "23n-propagate-affine-reshape-2nd",
+            Box::new(zeolite::vpux::passes::propagate_affine_reshape::PropagateAffineReshapePass),
+        ),
+        ("23o-canon-expansion3", Box::new(CanonicalizerPass)),
         (
             "24-convert-ie-to-vpu-nce",
             Box::new(
