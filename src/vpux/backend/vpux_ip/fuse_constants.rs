@@ -181,7 +181,11 @@ fn fuse_constants(ctx: &mut IrContext, task: OpId) -> Result<(), PassError> {
             }
         }
     }
-    let anchor = ctx.defining_op(slots.input).unwrap_or(task);
+    // the rewriter's insertion point is the NCE op — the fused const /
+    // alloc / Copy land AT the task position (AFTER the activation
+    // copy: the reference's own post-pass op order, the exec-wrap
+    // order the DMA list inherits)
+    let anchor = task;
     let fused_const = crate::vpux::ir::create_op_at(
         ctx,
         OpName::new("const", "Declare"),

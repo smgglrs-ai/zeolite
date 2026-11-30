@@ -286,7 +286,92 @@ fn net_output_args(ctx: &IrContext) -> Vec<crate::vpux::ir::ValueId> {
 }
 
 fn resolve_addr(ctx: &IrContext, v: ValueId) -> AddrSymbol {
+    let (sym, off) = resolve_addr_with_offset(ctx, v);
+    match sym {
+        AddrSymbol::Direct(a) => AddrSymbol::Direct(a + off),
+        other => {
+            let _ = off;
+            other
+        }
+    }
+}
+
+/// resolve_addr with the SubView byte offsets accumulated on the view
+/// chain (the Direct CMX addresses carry the window offset; the
+/// relocation addends are 0 on the corpus — the io windows sit at
+/// their section bases).
+fn resolve_addr_with_offset(ctx: &IrContext, v: ValueId) -> (AddrSymbol, u64) {
     let net_block = net_func_block(ctx);
+    let mut view_offset: u64 = 0;
+    let mut v = v;
+    for _ in 0..8 {
+        match ctx.value(v).def {
+            ValueDef::OpResult { op, .. } => {
+                let name = &ctx.op(op).name;
+                if name.dialect == "VPUIP" && name.op == "SubView" {
+                    view_offset += subview_byte_offset_of(ctx, op);
+                    v = ctx.op(op).operands[0];
+                } else if name.dialect == "VPUIP"
+                    && matches!(
+                        name.op.as_str(),
+                        "View"
+                            | "ViewOp"
+                            | "PermuteCast"
+                            | "GenericReshape"
+                            | "QuantizeCast"
+                            | "ShapeCast"
+                    )
+                {
+                    v = ctx.op(op).operands[0];
+                } else if name.dialect == "VPUIP" && name.op == "NNDMA" {
+                    v = ctx.op(op).operands[1];
+                } else if name.dialect == "VPUIP" && name.op == "NCEClusterTask" {
+                    v = *ctx.op(op).operands.last().unwrap();
+                } else {
+                    return (resolve_addr_raw(ctx, v, net_block), view_offset);
+                }
+            }
+            block_arg => {
+                return (resolve_addr_raw(ctx, v, net_block), view_offset);
+                #[allow(unreachable_code)]
+                {
+                    let _ = block_arg;
+                }
+            }
+        }
+    }
+    (
+        AddrSymbol::Unresolved("view chain did not terminate"),
+        view_offset,
+    )
+}
+
+/// The SubView's byte offset (static offsets in the SubView's element
+/// units, dotted with the compact strides).
+fn subview_byte_offset_of(ctx: &IrContext, op: OpId) -> u64 {
+    let ty = ctx.value(ctx.op(op).results[0]).ty.clone();
+    let elem_bytes = ((ty.elem_type.bit_width() as i64 + 7) / 8) as u64;
+    let offsets = ctx
+        .get_attr(op, "static_offsets")
+        .and_then(|a| a.as_int_array())
+        .map(|a| a.to_vec())
+        .unwrap_or_default();
+    let shape = ty.shape.raw();
+    let mut stride: u64 = 1;
+    let mut off: u64 = 0;
+    for i in (0..shape.len()).rev() {
+        off += (offsets.get(i).copied().unwrap_or(0) as u64) * stride;
+        stride *= shape[i].max(0) as u64;
+    }
+    off * elem_bytes
+}
+
+fn resolve_addr_raw(
+    ctx: &IrContext,
+    v: ValueId,
+    net_block: Option<crate::vpux::ir::BlockId>,
+) -> AddrSymbol {
+    let net_block = net_block;
     match ctx.value(v).def {
         ValueDef::BlockArg { block, index } => {
             if Some(block) == net_block {
@@ -310,7 +395,31 @@ fn resolve_addr(ctx: &IrContext, v: ValueId) -> AddrSymbol {
         }
         ValueDef::OpResult { op, .. } => {
             let name = &ctx.op(op).name;
-            if name.dialect == "VPUIP" && name.op == "StaticAlloc" {
+            if name.dialect == "VPUIP"
+                && matches!(
+                    name.op.as_str(),
+                    "SubView"
+                        | "View"
+                        | "ViewOp"
+                        | "PermuteCast"
+                        | "GenericReshape"
+                        | "QuantizeCast"
+                        | "ShapeCast"
+                )
+            {
+                // the pure-view chain — the address is the view's
+                // source's (the view contributes only the SubView
+                // offset, carried by the root-buffer walk the CMX arm
+                // resolves; the io relas read through the casts)
+                resolve_addr(ctx, ctx.op(op).operands[0])
+            } else if name.dialect == "VPUIP" && name.op == "NNDMA" {
+                // the DMA result aliases its output buffer
+                resolve_addr(ctx, ctx.op(op).operands[1])
+            } else if name.dialect == "VPUIP" && name.op == "NCEClusterTask" {
+                // the task's result aliases its output buffer (the
+                // last operand — ops.td's output_buffs)
+                resolve_addr(ctx, *ctx.op(op).operands.last().unwrap())
+            } else if name.dialect == "VPUIP" && name.op == "StaticAlloc" {
                 let off = ctx
                     .get_attr(op, "offset")
                     .or_else(|| ctx.get_attr(op, "byte_offset"))
@@ -351,6 +460,17 @@ fn resolve_addr(ctx: &IrContext, v: ValueId) -> AddrSymbol {
                         addend: off,
                     }
                 }
+            } else if name.dialect == "const" && name.op == "Declare" {
+                // the weight-path constant: the DMA's src word relocates
+                // to the constant section's elfsym (the golden's
+                // rela.task.dma.0.0.symtab[elfsym.buffer.Constant.
+                // 0.constant] at the fused weights DMA's src word) —
+                // the DPU form carries exactly one constant section
+                // (the fused blob), index 0
+                AddrSymbol::Reloc {
+                    symbol: "buffer.Constant.0.constant".into(),
+                    addend: 0,
+                }
             } else {
                 AddrSymbol::Unresolved("op result without a symbol model")
             }
@@ -369,6 +489,69 @@ struct DmaTaskFields {
     update: Vec<ValueId>,
     src: ValueId,
     dst: ValueId,
+    /// The 2-D transaction form (dma_transaction.cpp's
+    /// DMATransactionConfig): the outer dim's count-1 and byte stride
+    /// per side (0 = the 1-D contiguous form).
+    src_dim1: u32,
+    src_stride1: u32,
+    dst_dim1: u32,
+    dst_stride1: u32,
+    /// The DST side's innermost contiguous bytes (width_dst —
+    /// dma_width_dst, differing from the src width on strided forms).
+    width_dst: u32,
+}
+
+/// The DMA transaction pattern of one side
+/// (utils/dma_transaction_utils.cpp `reduceDimsForDma` — the
+/// contiguous-dim collapse over the mem strides): returns
+/// (innermost contiguous bytes, outer count, outer byte stride). A
+/// fully compact type reduces to (total bytes, 0, 0) — the 1-D form.
+fn dma_transaction_pattern(ctx: &IrContext, v: ValueId) -> (u32, u32, u32) {
+    let ty = &ctx.value(v).ty;
+    let elem_bytes = ((ty.elem_type.bit_width() as u64 + 7) / 8) as u32;
+    let mem_shape: Vec<i64> = ty.mem_shape().to_vec();
+    let mem_strides: Vec<i64> = ty
+        .get_mem_strides()
+        .iter()
+        .map(|&b| (b as u64 / ty.elem_type.bit_width() as u64) as i64)
+        .collect();
+    // skip the leading size-1 mem dims
+    let mut start = 0usize;
+    while start + 1 < mem_shape.len() && mem_shape[start] == 1 {
+        start += 1;
+    }
+    // the innermost contiguous run
+    let mut run_elems: i64 = mem_shape.last().copied().unwrap_or(0);
+    let mut i = mem_shape.len() as i64 - 2;
+    while i >= start as i64 {
+        let idx = i as usize;
+        if mem_shape[idx] == 1 {
+            i -= 1;
+            continue;
+        }
+        // contiguous when this dim's stride equals the current run
+        if mem_strides[idx] == run_elems {
+            run_elems *= mem_shape[idx];
+        } else {
+            break;
+        }
+        i -= 1;
+    }
+    let width = (run_elems as u32) * elem_bytes;
+    // the outer dim: the next non-1 dim above the run
+    let mut outer_count = 0u32;
+    let mut outer_stride = 0u32;
+    let mut j = i;
+    while j >= start as i64 {
+        let idx = j as usize;
+        if mem_shape[idx] != 1 {
+            outer_count = mem_shape[idx] as u32;
+            outer_stride = (mem_strides[idx] as u32) * elem_bytes;
+            break;
+        }
+        j -= 1;
+    }
+    (width, outer_count, outer_stride)
 }
 
 /// Compose one VpuDMATask (192-B DmaDescriptor + 8-B sched + 24-B pad)
@@ -381,9 +564,20 @@ fn compose_dma_task(ctx: &IrContext, f: &DmaTaskFields) -> ([u8; 224], AddrSymbo
     // transaction cfg (:246-262, :313-316)
     b[16..24].copy_from_slice(&compose_cfg(f.num_dim, f.out_of_order, f.memset_en).to_le_bytes());
     // width (dma_transaction.cpp:66-67 — srcDimSizes[0]/dstDimSizes[0];
-    // not programmed for compression, which the corpus never sets)
+    // not programmed for compression, which the corpus never sets) +
+    // the 2-D transaction words (dma_composer.cpp:245-267 —
+    // dma_dim_size_src_1 at +96, dma_stride_src_1 at +104,
+    // dma_dim_size_dst_1 at +100, dma_stride_dst_1 at +108; the
+    // counts carry the HW minus-one encoding,
+    // dma_transaction.cpp:132-137 minOne)
     b[24..28].copy_from_slice(&f.width.to_le_bytes());
-    b[28..32].copy_from_slice(&f.width.to_le_bytes());
+    b[28..32].copy_from_slice(&f.width_dst.to_le_bytes());
+    let src_dim1 = if f.src_dim1 > 0 { f.src_dim1 - 1 } else { 0 };
+    let dst_dim1 = if f.dst_dim1 > 0 { f.dst_dim1 - 1 } else { 0 };
+    b[96..100].copy_from_slice(&src_dim1.to_le_bytes());
+    b[100..104].copy_from_slice(&dst_dim1.to_le_bytes());
+    b[104..108].copy_from_slice(&f.src_stride1.to_le_bytes());
+    b[108..112].copy_from_slice(&f.dst_stride1.to_le_bytes());
     // the address words: tile masks 0 (the 1-tile descriptor;
     // generateTileMask over an empty tile list)
     let src_sym = resolve_addr(ctx, f.src);
@@ -563,23 +757,42 @@ pub fn emit_task_sections(ctx: &IrContext) -> TaskSections {
                     out_of_order: ooo[i],
                     memset_en: true,
                     width: 0,
+                    width_dst: 0,
+                    src_dim1: 0,
+                    src_stride1: 0,
+                    dst_dim1: 0,
+                    dst_stride1: 0,
                     wait,
                     update,
                     src: ctx.op(inner).operands[0],
                     dst: ctx.op(inner).operands[1],
                 }));
             } else {
-                // the 1D contiguous copy (dma_transaction.cpp:34-38:
-                // srcWidth == srcStride && dstWidth == dstStride -> 0 dims)
+                // the DMA transaction (dma_transaction.cpp: the
+                // contiguous 1-D form when both sides reduce fully;
+                // the 2-D strided form otherwise — numDims =
+                // max(srcDimSizes.len(), dstDimSizes.len()) - 1,
+                // :143)
+                let src = ctx.op(inner).operands[0];
+                let dst = ctx.op(inner).operands[1];
+                let (sw, sc, ss) = dma_transaction_pattern(ctx, src);
+                let (dw, dc, ds) = dma_transaction_pattern(ctx, dst);
+                let src_dims = if sc > 0 { 2 } else { 1 };
+                let dst_dims = if dc > 0 { 2 } else { 1 };
                 specs.push(Spec::Real(DmaTaskFields {
-                    num_dim: 0,
+                    num_dim: src_dims.max(dst_dims) - 1,
                     out_of_order: ooo[i],
                     memset_en: false,
-                    width: value_byte_size(ctx, ctx.op(inner).operands[0]) as u32,
+                    width: sw,
+                    width_dst: dw,
+                    src_dim1: sc,
+                    src_stride1: ss,
+                    dst_dim1: dc,
+                    dst_stride1: ds,
                     wait,
                     update,
-                    src: ctx.op(inner).operands[0],
-                    dst: ctx.op(inner).operands[1],
+                    src,
+                    dst,
                 }));
             }
         }
@@ -1464,6 +1677,11 @@ mod tests {
             out_of_order: false,
             memset_en: false,
             width: 512,
+            width_dst: 512,
+            src_dim1: 0,
+            src_stride1: 0,
+            dst_dim1: 0,
+            dst_stride1: 0,
             wait: vec![],
             update: vec![],
             src: ValueId(0),

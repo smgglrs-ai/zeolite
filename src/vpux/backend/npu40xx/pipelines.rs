@@ -164,10 +164,13 @@ pub fn build_vpuip_default_hw_pipeline_40xx(
         "dialect/VPUIP/transforms/passes/tile_act_shave_kernel_task.cpp",
     ));
     // :71
-    v.push(gap(
-        "VPUIP.MovePureViewOpBeforeCopy",
-        "dialect/VPUIP/transforms/passes/move_pure_view_op_before_copy.cpp",
-    ));
+    // :71 — MovePureViewOpBeforeCopy (TRANSLATED, the stage27-m4fin
+    // session: the result-chain view hoist — the SubView/cast chain
+    // moves before the copy-back onto the CMX source, the golden's
+    // single strided result DMA's owner together with OptimizeCopies)
+    v.push(BackendEntry::Pass(Box::new(
+        crate::vpux::backend::vpux_ip::move_pure_view_op_before_copy::MovePureViewOpBeforeCopyPass,
+    )));
     // :73-75 — WrapWithPermuteAsNNDMA (enableOpsAsDMA = true)
     if options.enable_ops_as_dma {
         v.push(gap(

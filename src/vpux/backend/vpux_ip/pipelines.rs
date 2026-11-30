@@ -200,11 +200,13 @@ pub fn build_dma_unrolling_pipeline() -> Vec<BackendEntry> {
 /// include/vpux/compiler/dialect/VPUIP/transforms/passes.hpp:222-225).
 pub fn build_optimize_copies_pipeline(enable_ops_as_dma: bool) -> Vec<BackendEntry> {
     let mut v = vec![
-        gap(
-            "VPUIP.OptimizeCopies",
-            "dialect/VPUIP/transforms/passes/optimize_copies.cpp",
-            6,
-        ),
+        // :72 — OptimizeCopies (TRANSLATED, the stage27-m4fin session:
+        // CopyOpSequence + RemoveUnusedCopyOp, the corpus result-chain
+        // patterns — the scratch-copy ladder the view moves leave
+        // behind folds to the golden's single result Copy)
+        BackendEntry::Pass(Box::new(
+            crate::vpux::backend::vpux_ip::optimize_copies::OptimizeCopiesPass,
+        )),
         gap(
             "VPUIP.OptimizeConcatViewCopies",
             "dialect/VPUIP/transforms/passes/optimize_concat_view_copies.cpp",

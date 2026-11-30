@@ -423,6 +423,20 @@ impl IrContext {
         self.values[to.0 as usize].uses = new_uses;
     }
 
+    /// mlir OpOperand::set — assign one operand WITH the use-list
+    /// update (the direct `operands[i] =` field write bypasses the use
+    /// lists and corrupts every later RAUW/users query).
+    pub fn set_operand(&mut self, op: OpId, index: usize, v: ValueId) {
+        let old = self.ops[op.0 as usize].operands[index];
+        self.values[old.0 as usize]
+            .uses
+            .retain(|u| !(u.op == op && u.operand == index));
+        self.ops[op.0 as usize].operands[index] = v;
+        self.values[v.0 as usize]
+            .uses
+            .push(Use { op, operand: index });
+    }
+
     /// mlir::Operation::erase — remove from its block and drop uses.
     /// (Nested regions are erased wholesale; results must be unused.)
     pub fn erase_op(&mut self, op: OpId) {

@@ -289,5 +289,54 @@ fn the_m4_full_blob_diff() {
     let report = zeolite::vpux::diff::diff_blobs(&blob, &golden);
     let rendered = zeolite::vpux::diff::render_report(&report);
     std::fs::write("/tmp/opencode/m4_diff.txt", &rendered).unwrap();
-    assert!(!blob.is_empty());
+    println!("{rendered}");
+    // THE M4 BYTE GATE (the stage27-m4fin session): the full-chain
+    // emission is IDENTICAL to the golden — every section, every byte
+    // (rope's own gate is the same form)
+    assert!(
+        rendered.starts_with("IDENTICAL"),
+        "the m4 blob diverged from the golden:\n{rendered}"
+    );
+}
+
+/// THE M4 COMPILE-PERF PROTOCOL (the rope perf test's own form): warm
+/// page cache, 5 runs, MEDIAN over the full chain (read_model ->
+/// import -> the pinned IE chain -> the DefaultHW tail -> the blob
+/// emission).
+#[test]
+fn the_m4_compile_perf() {
+    let dir = corpus_dir().join("corpus");
+    let xml = std::fs::read(dir.join("zattn-m4.xml")).unwrap();
+    let bin = std::fs::read(dir.join("zattn-m4.bin")).unwrap();
+    let perf = PerfInput {
+        ticks: [[148; 5], [121; 5], [102; 5], [89; 5], [78; 5]],
+        activity_factor: 0.0006349662435241044,
+    };
+    // warm-up (the page cache + the allocator)
+    for _ in 0..2 {
+        let model = read_model(&xml, &bin).unwrap();
+        let module = import_network(&model, &ImportNetworkConfig::default()).unwrap();
+        let mut ctx = module.to_substrate();
+        let _ = (&ctx, &module);
+    }
+    let mut runs = Vec::new();
+    for _ in 0..5 {
+        let t0 = std::time::Instant::now();
+        let (ctx, module) = run_chain_with_module("zattn-m4");
+        let blob = emit_blob(&ctx, &module, &perf).expect("the m4 blob emission");
+        runs.push(t0.elapsed().as_secs_f64());
+        let _ = blob.len();
+    }
+    runs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let median = runs[2];
+    println!("M4-PERF runs={runs:?} median={median:.4}s");
+    // write the ours-manifest for scripts/vpux-perf.sh compare
+    let manifest = format!(
+        "[{{\"name\": \"zattn-m4\", \"status\": \"OK\", \"compile_seconds_median\": {median}, \"compile_seconds_runs\": {runs:?}}}]"
+    );
+    std::fs::write(
+        "/tmp/opencode/m4_perf_ours.json",
+        manifest.replace('(', "[").replace(')', "]"),
+    )
+    .unwrap();
 }

@@ -481,12 +481,25 @@ fn bufferize_slice(ctx: &mut IrContext, op: OpId) -> Result<(), PassError> {
     let input = ctx.op(op).operands[0];
     let result_ty = ctx.value(ctx.op(op).results[0]).ty.clone();
     let old_result = ctx.op(op).results[0];
+    // createSubviewOp — the SubView carries the slice's buffer type;
+    // the window KEEPS the source's strides (mlir SubViewOp
+    // inferReturnType — a sub-window does not re-densify: the true
+    // strides of [1,8,4,1] over a compact [1,16,4,1] NHWC source are
+    // the source's [64,1,16,16], not the window's own compact form).
+    // The strides ride the SubView's result type for the DMA
+    // transaction derivation (dma_transaction_utils.cpp's
+    // reduceDimsForDma reads them).
+    let src_strides = ctx.value(input).ty.get_strides();
+    let sub_ty = crate::vpux::ir::types::NdType {
+        strides: Some(src_strides),
+        ..result_ty.clone()
+    };
     // createSubviewOp — the SubView carries the slice's buffer type
     let sub_view = crate::vpux::ir::create_op_at(
         ctx,
         OpName::new("VPUIP", "SubView"),
         vec![input],
-        vec![result_ty.clone()],
+        vec![sub_ty],
         ctx.op(op).loc.clone(),
         crate::vpux::ir::InsertPos::Before(op),
     );

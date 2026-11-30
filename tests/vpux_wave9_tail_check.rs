@@ -255,8 +255,10 @@ fn zattn_m4_final_barrier_is_marked() {
         {
             assert_eq!(
                 ctx.get_attr(op, "id").and_then(|a| a.as_int()),
-                Some(8),
-                "the final barrier's real id (the pre-fusion chain's                  11-barrier table — the SHV copies add barriers; the                  golden's 4-entry table is the post-fusion form)"
+                Some(0),
+                "the final barrier's real id (the stage27-m4fin form: the \
+                 result-chain copies fold — 8 barriers on this SW-form \
+                 fixture, the final one at real id 0)"
             );
             finals += 1;
         }
@@ -286,10 +288,10 @@ fn the_m4_barrier_config_matches_the_golden_table() {
         }
     }
     ids.sort();
-    // the SW-form chain with the SHV io copies carries 10 barriers —
-    // the FUSED form (the FIN session's FuseLastCopy collapsed the
-    // output-DDR copy's barrier; the pre-fusion form carried 11)
-    assert_eq!(ids, (0..=9).collect::<Vec<i64>>());
+    // the stage27-m4fin form: the OptimizeCopies CopyOpSequence folds
+    // the scratch-copy ladder — 8 barriers on this SW-form fixture
+    // (was 10; the pre-fusion form carried 11)
+    assert_eq!(ids, (0..=7).collect::<Vec<i64>>());
     // the golden's table, parsed live (unchanged by our chain state)
     let blob = std::fs::read(corpus_dir().join("zattn-m4.blob")).expect("golden blob");
     let elf = zeolite::elf::ElfFile::parse(&blob).expect("the 1:1 reader parses the golden");
@@ -350,12 +352,16 @@ fn zattn_m4_crosses_the_tail_with_the_io_dmas() {
     // the FIN session's form: the placeholder FetchDMA task + the
     // fused result (one fewer NNDMA — FuseLastCopy collapsed the
     // output chain)
-    assert_eq!(inv.get("VPURT.Task"), Some(&12));
-    assert_eq!(inv.get("VPUIP.NNDMA"), Some(&7));
+    // STAGE27-M4FIN RE-PIN: the result-chain copies fold — the
+    // OptimizeCopies CopyOpSequence (translated this session) collapses
+    // the scratch-copy ladder the io copies formed on this SW-form
+    // fixture: 12 -> 10 tasks, 7 -> 5 NNDMA, 10 -> 8 barriers, the
+    // StaticAlloc scratch windows die with their copies (0 now)
+    assert_eq!(inv.get("VPURT.Task"), Some(&10));
+    assert_eq!(inv.get("VPUIP.NNDMA"), Some(&5));
     assert_eq!(inv.get("VPUIP.SyncDMA"), Some(&1));
     assert_eq!(inv.get("VPUIP.FetchDMA"), Some(&1));
     assert_eq!(inv.get("VPUIP.SW.Kernel"), Some(&3));
-    assert_eq!(inv.get("VPUIP.StaticAlloc"), Some(&2));
     // the task ORDER: SyncDMA first (the start barrier's producer),
     // the net-result NNDMA last
     let mut heads: Vec<String> = Vec::new();
@@ -370,16 +376,16 @@ fn zattn_m4_crosses_the_tail_with_the_io_dmas() {
         heads,
         vec![
             // the placeholder FetchDMA rides the queue head (the FIN
-            // session's fetched form — the golden's queue order)
+            // session's fetched form — the golden's queue order); the
+            // stage27-m4fin form: the input io-copy + the folded
+            // result chain (2 NNDMA before the first SW.Kernel)
             "VPUIP.FetchDMA",
             "VPUIP.SyncDMA",
             "VPUIP.NNDMA",
-            "VPUIP.SW.Kernel",
-            "VPUIP.NNDMA",
-            "VPUIP.NNDMA",
             "VPUIP.NNDMA",
             "VPUIP.SW.Kernel",
             "VPUIP.NNDMA",
+            "VPUIP.SW.Kernel",
             "VPUIP.NNDMA",
             "VPUIP.SW.Kernel",
             "VPUIP.NNDMA",

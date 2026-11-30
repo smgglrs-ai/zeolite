@@ -251,7 +251,7 @@ fn patch_task(ctx: &mut IrContext, task: OpId) -> Result<(), PassError> {
     let old_result = ctx.op(table_const).results[0];
     let new_result = ctx.op(new_const).results[0];
     // cstLoadOp->setOperand(0, newConstOp.getOutput())
-    ctx.op_mut(load_dma).operands[0] = new_result;
+    ctx.set_operand(load_dma, 0, new_result);
     let _ = old_result;
     if ctx.users(old_result).is_empty() {
         ctx.erase_op(table_const);
