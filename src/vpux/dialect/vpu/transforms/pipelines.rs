@@ -785,11 +785,13 @@ pub fn build_vpu_default_hw_pipeline_40xx() -> Vec<VpuEntry> {
         "dialect/VPU/transforms/passes/add_explicit_padding_before_nce_permute.cpp — VPU.NCEPermute",
         NoOpCondition::AbsentOp("VPU", "NCEPermute"),
     ));
-    v.push(noop(
-        "VPU.DetectInPlaceEltwise",
-        "dialect/VPU/transforms/passes/detect_in_place_eltwise.cpp:30 — VPU.NCEEltwiseOp",
-        NoOpCondition::AbsentOp("VPU", "NCEEltwise"),
-    ));
+    // TRANSLATED: the in-place detection — a no-op on the whole corpus
+    // (zdec2's 4 NCEEltwise decline via fitIntoCMX: the 2048-B
+    // activations fit the 1.5 MiB CMX — the dump-proven no-op,
+    // docs/vpux-zdec2-report.md); the firing arm is lib-tested
+    v.push(VpuEntry::Pass(Box::new(
+        crate::vpux::dialect::vpu::transforms::detect_in_place_eltwise::DetectInPlaceEltwisePass,
+    )));
     v.push(noop(
         "VPU.CostModelAnalysisConstruct",
         "dialect/VPU/transforms/passes/cost_model_analysis_construct.cpp:36-51 — constructs the cached CostModelAnalysis/LayerCostModelAnalysis; NO IR mutation",

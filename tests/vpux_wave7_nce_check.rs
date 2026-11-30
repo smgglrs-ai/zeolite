@@ -273,13 +273,15 @@ fn the_golden_blobs_carry_reference_dpu_tasks() {
 /// 3. THE PROOF-FLIP MECHANISM: a VPU.NCEEltwise on a corpus-shaped
 /// zattn-m4 module (the entry whose DefaultHW prefix is clean — it
 /// crosses 26 members today) breaks the no-op proofs at the FIRST
-/// NCE-facing member. TWO FLIPS LANDED: first the ConvertOpToDMA +
+/// NCE-facing member. THREE FLIPS LANDED: first the ConvertOpToDMA +
 /// EnsureNCEOpsSizeRequirements session crossed the legality member;
-/// now the SparsifyWeights session TRANSLATED the weights-sparsity
-/// member — the probe's chain (m4's VPU.Convolution is not NCE-form
-/// pre-conversion, so SparsifyWeights itself no-ops here) advances to
-/// the next genuinely-firing untranslated NCE member:
-/// VPU.DetectInPlaceEltwise (the probe's own NCEEltwise).
+/// then the SparsifyWeights session TRANSLATED the weights-sparsity
+/// member; now the DetectInPlaceEltwise session TRANSLATED the
+/// in-place member — the probe's chain (the probe's own NCEEltwise
+/// DECLINES: its activation fits the CMX, the reference's own #65421
+/// arm — the dump-proven zdec2 no-op class) advances to the next loud
+/// member: VPU.TilingStrategyAssignment (the cost-model tiling gap the
+/// whole corpus shares).
 #[test]
 fn the_default_hw_no_op_proofs_flip_when_nce_ops_appear() {
     let Some(mut ctx) = to_vpu_dialect("zattn-m4") else {
@@ -362,17 +364,30 @@ fn the_default_hw_no_op_proofs_flip_when_nce_ops_appear() {
         }
     }
     let (_i, err) = stopped.expect("the pipeline must stop loudly");
-    assert_eq!(err.pass, "VPU.DetectInPlaceEltwise");
+    assert_eq!(err.pass, "VPU.TilingStrategyAssignment");
     assert!(
-        err.message.contains("no-op proof broken"),
+        err.message.contains("not yet translated"),
         "the loud form: {}",
         err.message
     );
+    // THE THIRD FLIP's DERIVATION: the probe's own NCEEltwise crossed
+    // VPU.DetectInPlaceEltwise WITHOUT the in-place mark — the
+    // fitIntoCMX decline (the reference dump at the zdec2 position is
+    // byte-identical BEFORE/AFTER: the same class)
+    let probe = ctx
+        .walk_block(ctx.module_block())
+        .into_iter()
+        .find(|&o| ctx.op(o).name.to_string() == "VPU.NCEEltwise")
+        .expect("the probe eltwise still present");
+    assert!(
+        ctx.get_attr(probe, "is_inplace").is_none(),
+        "the probe's eltwise declines in-place (fitIntoCMX)"
+    );
 }
 
-/// 5. THE CHAIN-CROSSING GATE (the SparsifyWeights session): with
-/// SparsifyWeights + RecomputeSparsityPtrs TRANSLATED, both entries
-/// cross the recorded weights-sparsity blocker —
+/// 5. THE CHAIN-CROSSING GATE (the DetectInPlaceEltwise session): with
+/// SparsifyWeights + RecomputeSparsityPtrs + DetectInPlaceEltwise
+/// TRANSLATED, both entries cross their recorded blockers —
 /// - **mnist-12**: SparsifyWeights FIRES on all 3 convs (3
 ///   VPU.GroupSparseTensor forms — the EAC-expanded IC padding is
 ///   exactly-zero weight data, so the ratio clears the 0.0625
@@ -382,10 +397,12 @@ fn the_default_hw_no_op_proofs_flip_when_nce_ops_appear() {
 ///   — the cost-model member m4/rope/gqa-rot stop at: mnist-12 JOINS
 ///   THE TILINGSTRATEGYASSIGNMENT CLASS;
 /// - **zdec2**: its convs' weights DECLINE the ratio strategy (0
-///   sparsified — the derivation, not an assumption), the chain
-///   crosses both members and stops at **VPU.DetectInPlaceEltwise**
-///   (its 4 NCEEltwise ops — the next genuinely-firing untranslated
-///   member).
+///   sparsified — the derivation, not an assumption), the chain crosses
+///   both members AND DetectInPlaceEltwise (the 4 NCEEltwise ops all
+///   DECLINE in-place — the fitIntoCMX arm; the dump-proven reference
+///   no-op: BEFORE/AFTER byte-identical) and stops at
+///   **VPU.TilingStrategyAssignment** (the cost-model member the WHOLE
+///   corpus now shares).
 #[test]
 fn zdec2_and_mnist_cross_the_recorded_blockers() {
     // mnist-12: the full stage-2a chain + ConvertLayers2VPU (the
@@ -437,19 +454,23 @@ fn zdec2_and_mnist_cross_the_recorded_blockers() {
     // parallel agent's conversion/ tree) — the honest reachable
     // DefaultHW entry today. Both sparsity members cross (the convs'
     // weights decline the ratio strategy — 0 sparsified, the
-    // derivation), and the chain stops at DetectInPlaceEltwise (the 4
-    // NCEEltwise ops)
+    // derivation), DetectInPlaceEltwise crosses (the 4 NCEEltwise ops
+    // DECLINE in-place — fitIntoCMX; the dump-proven reference no-op),
+    // and the chain stops at TilingStrategyAssignment
     if let Some(mut ctx) = stage2a_run_to_nce("zdec2") {
         let pre = inventory(&ctx);
         let mut entries = build_vpu_default_hw_pipeline_40xx();
         let (idx, res) =
             run_until_first_loud_member(&mut entries, &mut ctx, &PassContext::default());
         let err = res.expect_err("zdec2: must stop loudly");
-        assert_eq!(err.pass, "VPU.DetectInPlaceEltwise", "the new stop member");
+        assert_eq!(
+            err.pass, "VPU.TilingStrategyAssignment",
+            "the new stop member"
+        );
         let all = build_vpu_default_hw_pipeline_40xx();
         let want = all
             .iter()
-            .position(|e| e.name() == "VPU.DetectInPlaceEltwise")
+            .position(|e| e.name() == "VPU.TilingStrategyAssignment")
             .unwrap();
         assert_eq!(idx, want);
         // the weights decline: no GroupSparseTensor is created
@@ -461,6 +482,23 @@ fn zdec2_and_mnist_cross_the_recorded_blockers() {
             0,
             "zdec2's convs decline the ratio strategy"
         );
+        // THE DUMP-PROVEN NO-OP: the 4 NCEEltwise ops are still
+        // present, none carrying the in-place mark (the reference's
+        // BEFORE/AFTER dumps at the DetectInPlaceEltwise position are
+        // byte-identical — the fitIntoCMX decline)
+        let eltwise_ops: Vec<_> = ctx
+            .walk_block(ctx.module_block())
+            .into_iter()
+            .filter(|&o| ctx.op(o).name.to_string() == "VPU.NCEEltwise")
+            .collect();
+        assert_eq!(eltwise_ops.len(), 4, "zdec2's 4 NCEEltwise ops");
+        for op in eltwise_ops {
+            assert!(
+                ctx.get_attr(op, "is_inplace").is_none(),
+                "the reference's dump-proven decline at '{:?}'",
+                ctx.op(op).loc
+            );
+        }
         // only the canonicalizer slots' dead-const DCE may differ
         let mut post = inventory(&ctx);
         let mut want_inv = pre.clone();
