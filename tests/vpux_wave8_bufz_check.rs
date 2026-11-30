@@ -164,6 +164,16 @@ fn run_chain(name: &str) -> (IrContext, &'static str, Vec<&'static str>) {
     (ctx, stop, skipped)
 }
 
+/// The prefix-only chain (the bufferization-boundary probe): the
+/// DefaultHW skip record + the un-bufferized context (the gqa-rot arm
+/// — the entry whose bufferize now BLOCKS on the untranslated
+/// Convert/GatherDMA patterns).
+fn run_chain_until_bufferize(name: &str) -> (IrContext, &'static str, Vec<&'static str>) {
+    let mut ctx = to_vpu_dialect(name).expect("corpus entry");
+    let (stop, skipped) = run_default_hw_prefix_with_skip(&mut ctx);
+    (ctx, stop, skipped)
+}
+
 /// 1. THE CHAIN + THE INVENTORY. zattn-m4's post-stage-25 form is
 /// {VPU.MatMul 1, VPU.AffineReshape 2, const.Declare 1}; the bufferized
 /// form (hand-derived from the translated patterns):
@@ -219,25 +229,36 @@ fn rope_and_gqa_rot_cross_the_boundary() {
     assert_eq!(inv.get("VPURT.Task"), Some(&6));
     assert_eq!(inv.get("memref.alloc"), Some(&5));
 
-    let (ctx, stop, _skipped) = run_chain("zattn-gqa-rot");
-    assert_eq!(stop, "VPU.ConvertOpToDMAForPerformantExecution");
+    // gqa-rot (RE-PINNED, the ConvertOpToDMA session): the DefaultHW
+    // prefix now RUNS the translated members instead of skipping them
+    // — ConvertOpToDMAForPerformantExecution FIRES (the 2 cos/sin
+    // Gathers become GatherDMA 2 + Convert 2 + Reshape 4, the
+    // dump-derived firing form) and the first loud member moves to
+    // VPU.TilingStrategyAssignment (joining rope). The bufferization
+    // then BLOCKS on VPU.Convert — the HONEST record: the pre-session
+    // pin (6 SW.Kernels / 24 tasks) was computed on the SKIP-PROXY IR
+    // (the Gathers left unconverted — a form the reference never has
+    // at this position); with the IR matching the reference's real
+    // post-DefaultHW form, the VPU.Convert / VPU.GatherDMA bufferize
+    // patterns (bufferize_sw_ops_interface.cpp's ConvertOpBufferizeModel
+    // — DMA for f32->f16, else SW layer — + the GatherDMA pattern) are
+    // the named next gaps
+    let (mut ctx, stop, _skipped) = run_chain_until_bufferize("zattn-gqa-rot");
+    assert_eq!(stop, "VPU.TilingStrategyAssignment");
     let inv = inventory(&ctx);
-    // {Add 1, AttentionDMA 1, Gather 2, RoPE 2} → 6 SW.Kernels (8
-    // output allocs: Add 1 + AttentionDMA 3 + Gather 2 + RoPE 2) +
-    // GenericReshape 9 (5 outer + 4 clones the async family moved into
-    // exec bodies) + 1 net-result Copy (the entry has 1 output) =
-    // 7 tasks. The DefaultHW prefix+skip fires NOTHING on this entry
-    // (probe-pinned: every member is a no-op or a skipped gap).
-    assert_eq!(inv.get("VPUIP.SW.Kernel"), Some(&6));
-    assert_eq!(inv.get("VPUIP.SwKernelRun"), Some(&6));
-    assert_eq!(inv.get("VPUIP.GenericReshape"), Some(&9));
-    // the SHV pass: every SW op's io copied into CMX and back (the
-    // AttentionDMA is SwIoDma — skipped); the pre-fusion form
-    assert_eq!(inv.get("VPUIP.Copy"), Some(&18));
-    assert_eq!(inv.get("VPURT.Task"), Some(&24));
-    assert_eq!(inv.get("VPURT.DeclareVirtualBarrier"), Some(&24));
-    assert_eq!(inv.get("memref.alloc"), Some(&25));
-    let _ = ctx;
+    // the DMA firing form (the same pin as the wave-7 gate)
+    assert_eq!(inv.get("VPU.GatherDMA"), Some(&2));
+    assert_eq!(inv.get("VPU.Convert"), Some(&2));
+    assert_eq!(inv.get("VPU.Reshape"), Some(&4));
+    assert_eq!(inv.get("VPU.Gather"), None);
+    let err = OneShotBufferizeVPU2VPUIPPass
+        .run(&mut ctx, &PassContext::default())
+        .expect_err("gqa-rot must BLOCK on the untranslated Convert/GatherDMA bufferize");
+    assert!(
+        err.message.contains("VPU.Convert"),
+        "the BLOCKED line names the gap: {}",
+        err.message
+    );
 }
 
 /// 3. THE SECTION-LEVEL vpux-diff vs the golden blob (the honest form):

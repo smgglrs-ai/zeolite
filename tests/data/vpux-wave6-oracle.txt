@@ -109,6 +109,22 @@
 # bufferizable-but-untranslated VPU op (the BLOCKED line names it —
 # the honest no-stand-in record; a BLOCKED line moving is the
 # translation queue advancing).
+#
+# THE CONVERTOP-TO-DMA RE-PIN (the ConvertOpToDMA +
+# EnsureNCEOpsSizeRequirements session): the DefaultHW members
+# are TRANSLATED now (no more skip) — gqa-rot's 2 Gathers become
+# GatherDMA 2 + Convert 2 + Reshape 4 (the dump-derived firing
+# form; Copy 17 -> 3: the SHV memory-space pass now treats the
+# GatherDMAs as SW-io-DMA ops). gqa-rot's 27 line FLIPS from the
+# VPURT.Task graph to BLOCKED-on-VPU.Convert — the HONEST record:
+# the pre-session 27-31 lines were computed on the pre-DMA
+# conversion IR (the skip-proxy left VPU.Gather ops the reference
+# never has at this position); with the IR matching the
+# reference's real post-DefaultHW form, the GatherDMA/Convert
+# bufferize patterns (bufferize_vpu_ops_interface.cpp +
+# UnrollGatherDMA) are the named next gaps. zdec2/mnist-12's 26
+# lines change only via the canonicalizer slots' dead-const DCE
+# (EnsureNCEOpsSizeRequirements is a dump-proven no-op on both).
 == zdec2
 00-imported: IE.Add=4 IE.Gather=1 IE.MatMul=17 IE.Multiply=4 IE.Reshape=8 IE.RoPE=4 IE.Sigmoid=2 IE.SoftMax=2 IE.Split=2 IE.Transpose=8 const.Declare=33 
 01-variadic-split: IE.Add=4 IE.Gather=1 IE.MatMul=17 IE.Multiply=4 IE.Reshape=8 IE.RoPE=4 IE.Sigmoid=2 IE.SoftMax=2 IE.Split=2 IE.Transpose=8 const.Declare=32 
@@ -339,12 +355,8 @@
 23r-canon-exit: IE.Add=1 IE.AffineReshape=5 IE.AttentionDMA=1 IE.Gather=2 IE.RoPE=2 const.Declare=2 
 24-convert-ie-to-vpu-nce: IE.Add=1 IE.AffineReshape=5 IE.AttentionDMA=1 IE.Gather=2 IE.RoPE=2 const.Declare=2 
 25-convert-layers-to-vpu: VPU.Add=1 VPU.AffineReshape=5 VPU.AttentionDMA=1 VPU.Gather=2 VPU.RoPE=2 const.Declare=2 
-26-vpu-default-hw-prefix-skip: VPU.Add=1 VPU.AffineReshape=5 VPU.AttentionDMA=1 VPU.Copy=17 VPU.Gather=2 VPU.RoPE=2 const.Declare=2 
-27-one-shot-bufferize-vpu2vpuip: VPUIP.Copy=17 VPUIP.GenericReshape=5 VPUIP.SW.Kernel=6 VPUIP.SwKernelRun=6 VPURT.SWRunTime=1 builtin.module=1 const.Declare=2 memref.alloc=25 
-28-add-buffers-for-net-results: VPUIP.Copy=18 VPUIP.GenericReshape=5 VPUIP.SW.Kernel=6 VPUIP.SwKernelRun=6 VPURT.SWRunTime=1 builtin.module=1 const.Declare=2 memref.alloc=25 
-29-canonicalizer: VPUIP.Copy=18 VPUIP.GenericReshape=5 VPUIP.SW.Kernel=6 VPUIP.SwKernelRun=6 VPURT.SWRunTime=1 builtin.module=1 const.Declare=2 memref.alloc=25 
-30-async-scheduling: VPUIP.Copy=18 VPUIP.GenericReshape=9 VPUIP.SW.Kernel=6 VPUIP.SwKernelRun=6 VPURT.SWRunTime=1 async.await=1 async.execute=24 async.yield=24 builtin.module=1 const.Declare=2 memref.alloc=25 
-31-convert-async-ops-to-tasks: VPUIP.Copy=18 VPUIP.GenericReshape=9 VPUIP.SW.Kernel=6 VPUIP.SwKernelRun=6 VPURT.DeclareVirtualBarrier=24 VPURT.SWRunTime=1 VPURT.Task=24 builtin.module=1 const.Declare=2 memref.alloc=25 
+26-vpu-default-hw-prefix-skip: VPU.Add=1 VPU.AffineReshape=5 VPU.AttentionDMA=1 VPU.Convert=2 VPU.Copy=3 VPU.GatherDMA=2 VPU.Reshape=4 VPU.RoPE=2 const.Declare=2 
+27-one-shot-bufferize-vpu2vpuip: BLOCKED OneShotBufferizeVPU2VPUIP — VPU.Convert at 'Some("attn.cos_gather")' is bufferizable in the reference (bufferize_vpu_ops_interface.cpp:905-931 / bufferize_sw_ops_interface.cpp:341-547 / bufferize_vpu_nce_ops_interface.cpp) but its pattern is not translated
 == mnist-12
 00-imported: IE.Add=3 IE.Convolution=2 IE.MatMul=1 IE.MaxPool8=2 IE.ReLU=2 IE.Reshape=2 const.Declare=8 
 01-variadic-split: IE.Add=3 IE.Convolution=2 IE.MatMul=1 IE.MaxPool8=2 IE.ReLU=2 IE.Reshape=2 const.Declare=8 

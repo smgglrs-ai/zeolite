@@ -4,9 +4,14 @@
 //!
 //! `pipelines` holds the PINNED flattened order with the golden-config
 //! option resolution and the three entry kinds (translated pass /
-//! self-checking no-op proof / loud gap); `adjust_memory_space` is the
-//! first translated member (the NCE CMX-copy insertion).
+//! self-checking no-op proof / loud gap); the translated members:
+//! `adjust_memory_space` (the NCE CMX-copy insertion),
+//! `convert_op_to_dma_for_performant_execution` (the Gather→GatherDMA
+//! performant conversion) and `ensure_nce_ops_size_requirements` (the
+//! NCE IC/output-size legality).
 
 pub mod adjust_memory_space;
 pub mod adjust_memory_space_for_shv_ops;
+pub mod convert_op_to_dma_for_performant_execution;
+pub mod ensure_nce_ops_size_requirements;
 pub mod pipelines;

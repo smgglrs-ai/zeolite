@@ -219,6 +219,25 @@ fn run_chain(
     (ctx, first_stop, vpu_skipped, report)
 }
 
+/// The prefix-only runner (the bufferization-boundary probe — the
+/// gqa-rot arm: the entry whose bufferize BLOCKS on the untranslated
+/// Convert/GatherDMA patterns since ConvertOpToDMA lands).
+fn run_chain_prefix(name: &str) -> (IrContext, &'static str, Vec<&'static str>) {
+    let mut ctx = to_vpu_dialect(name).expect("corpus entry");
+    let pc = PassContext::default();
+    let mut first_stop = "";
+    let mut vpu_skipped = Vec::new();
+    for e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
+        if let Err(err) = e.run(&mut ctx, &pc) {
+            if first_stop.is_empty() {
+                first_stop = err.pass;
+            }
+            vpu_skipped.push(e.name());
+        }
+    }
+    (ctx, first_stop, vpu_skipped)
+}
+
 /// The final-barrier form after the tail: the net-result DMA task's
 /// update barrier (the queue-last DMA update with no consumers)
 /// carries isFinalBarrier.
@@ -434,22 +453,32 @@ fn rope_and_gqa_rot_cross_the_tail() {
         }
     }
 
-    let (ctx, stop, _skipped, report) = run_chain("zattn-gqa-rot");
-    assert_eq!(stop, "VPU.ConvertOpToDMAForPerformantExecution");
-    assert!(report.ran.contains(&"VPUIP.ConvertTransferOpsToDMAs"));
+    // gqa-rot (RE-PINNED, the ConvertOpToDMA session): the DefaultHW
+    // prefix now RUNS the translated ConvertOpToDMA member — the 2
+    // Gathers become GatherDMA chains (the dump-derived firing form)
+    // and the first loud member moves to VPU.TilingStrategyAssignment
+    // (joining rope/m4). The bufferization BLOCKS on VPU.Convert — the
+    // HONEST record: the pre-session pin (6 SW.Kernels / 30 tasks) was
+    // computed on the SKIP-PROXY IR (unconverted VPU.Gather ops the
+    // reference never carries at this position); the reference lowers
+    // GatherDMA via its own bufferize pattern + UnrollGatherDMA and
+    // the Convert via ConvertOpBufferizeModel (DMA for f32->f16, else
+    // SW layer) — the named next gaps for this entry's tail
+    let (mut ctx, stop, _skipped) = run_chain_prefix("zattn-gqa-rot");
+    assert_eq!(stop, "VPU.TilingStrategyAssignment");
     let inv = inventory(&ctx);
-    // gqa: 6 SW.Kernels + the io copies for the non-io-DMA kernels
-    // reading block args (the Gathers read the q/k/v block args;
-    // AttentionDMA is an io-DMA kernel — its inputs are NOT copied)
-    // + the net-result copy
-    assert_eq!(inv.get("VPUIP.SW.Kernel"), Some(&6));
-    // the SHV io copies for every non-io-DMA kernel (the pre-fusion
-    // form — 22 NNDMA + the start SyncDMA + the placeholder FetchDMA
-    // task = 30 tasks; the gqa output chains root through the kernel
-    // results — the destination-style aliasing gap, left unfused)
-    assert_eq!(inv.get("VPUIP.NNDMA"), Some(&22));
-    assert_eq!(inv.get("VPURT.Task"), Some(&30));
-    let _ = ctx;
+    assert_eq!(inv.get("VPU.GatherDMA"), Some(&2));
+    assert_eq!(inv.get("VPU.Convert"), Some(&2));
+    assert_eq!(inv.get("VPU.Reshape"), Some(&4));
+    assert_eq!(inv.get("VPU.Gather"), None);
+    let err = OneShotBufferizeVPU2VPUIPPass
+        .run(&mut ctx, &PassContext::default())
+        .expect_err("gqa-rot must BLOCK on the untranslated Convert/GatherDMA bufferize");
+    assert!(
+        err.message.contains("VPU.Convert"),
+        "the BLOCKED line names the gap: {}",
+        err.message
+    );
 }
 
 /// 4. THE UPDATED DIVERGENCE LEDGER — the tail's io-DMA stage moves to

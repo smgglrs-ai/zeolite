@@ -28,7 +28,7 @@ use zeolite::vpux::backend::vpu_pipeline::{
 use zeolite::vpux::conversion::convert_layers_to_vpu::ConvertLayers2VPUPass;
 use zeolite::vpux::frontend::ie::{import_network, ImportNetworkConfig};
 use zeolite::vpux::frontend::ov_ir::read_model;
-use zeolite::vpux::ir::IrContext;
+use zeolite::vpux::ir::{IrContext, OpName};
 use zeolite::vpux::passes::adjust_layouts::AdjustLayoutsPass;
 use zeolite::vpux::passes::canonicalizer::CanonicalizerPass;
 use zeolite::vpux::passes::convert_gqa_to_attention_dma::ConvertGQAToAttentionDMAPass;
@@ -168,8 +168,11 @@ fn vpu_default_hw_pipeline_is_pinned_with_the_corrected_options() {
 }
 
 /// 2. THE FIRE ANALYSIS MADE EXECUTABLE. Every convertible corpus entry
-/// crosses the translated/no-op-proven prefix UNCHANGED and stops at
-/// its named binding member.
+/// crosses the translated/no-op-proven prefix and stops at its named
+/// binding member. gqa-rot now CROSSES ConvertOpToDMAForPerformantExecution
+/// (TRANSLATED — its 2 Gathers become GatherDMA+Convert+Reshape chains,
+/// the dump-derived firing form pinned below) and joins m4/rope at the
+/// first cost-model-facing member.
 #[test]
 fn corpus_entries_stop_at_their_named_binding_member() {
     // (entry, expected stop member, expected stop reason)
@@ -186,8 +189,9 @@ fn corpus_entries_stop_at_their_named_binding_member() {
         ),
         (
             "zattn-gqa-rot",
-            "VPU.ConvertOpToDMAForPerformantExecution",
-            "the entry's 2 VPU.Gather ops break the pattern-root no-op proof",
+            "VPU.TilingStrategyAssignment",
+            "CROSSED ConvertOpToDMAForPerformantExecution (the 2 Gathers -> \
+             GatherDMA chains) — joins m4/rope at the cost-model member",
         ),
     ];
     for (name, stop, why) in expect {
@@ -206,15 +210,54 @@ fn corpus_entries_stop_at_their_named_binding_member() {
             err.pass
         );
         // everything before the stop is no-op-proven or translated:
-        // the inventory is UNCHANGED through the prefix
-        assert_eq!(
-            &inventory(&ctx),
-            &pre,
-            "{name}: the crossed prefix must not change the IR"
-        );
+        // the inventory is UNCHANGED through the prefix — except on
+        // gqa-rot, where the TRANSLATED ConvertOpToDMA fires (the
+        // dump-derived firing form pinned below)
+        let post = inventory(&ctx);
+        if *name == "zattn-gqa-rot" {
+            // THE DMA FIRING FORM: per Gather — Reshape(indices) +
+            // Convert(i64) + GatherDMA + the identity output Reshape.
+            // OUR pre-DefaultHW tail carries the rank-2 cache form
+            // (Gather [8,64]f16 axis 0 — the AR sits AFTER the gather),
+            // so the chain matches the reference's ZDEC2 AFTER form
+            // (indices [4,1] i64, NO addressing_mode: axis 0 is
+            // neither C nor H). The reference's own gqa-rot gathers
+            // enter DefaultHW as the [1,1,8,64]/axis-2 4D form (its
+            // IE-tail reshapes the caches BEFORE the gather) and get
+            // addressing_mode = INDEXED — that arm is pinned by the
+            // lib test with the reference's exact shapes (the
+            // pre-DefaultHW shape divergence is the recorded
+            // middle-chain remainder, not this pass's)
+            assert_eq!(post.get("VPU.Gather").copied().unwrap_or(0), 0);
+            assert_eq!(post.get("VPU.GatherDMA").copied().unwrap_or(0), 2);
+            assert_eq!(post.get("VPU.Convert").copied().unwrap_or(0), 2);
+            assert_eq!(
+                post.get("VPU.Reshape").copied().unwrap_or(0),
+                pre.get("VPU.Gather").copied().unwrap_or(0) * 2
+            );
+            assert_eq!(post.get("VPU.RoPE").copied().unwrap_or(0), 2);
+            assert_eq!(post.get("VPU.AttentionDMA").copied().unwrap_or(0), 1);
+            for &op in ctx.walk_block(ctx.module_block()).iter() {
+                if ctx.op(op).name == OpName::new("VPU", "GatherDMA") {
+                    assert_eq!(
+                        ctx.get_attr(op, "axis_value").and_then(|a| a.as_int()),
+                        Some(0)
+                    );
+                    assert!(
+                        ctx.get_attr(op, "addressing_mode").is_none(),
+                        "axis 0 gets no addressing mode (the zdec2-class form)"
+                    );
+                }
+            }
+        } else {
+            assert_eq!(
+                &post, &pre,
+                "{name}: the crossed prefix must not change the IR"
+            );
+        }
         // and the crossed prefix length is the stop member's pinned
-        // position (m4/rope: 26 members; gqa-rot: 4 — its Gather
-        // carrier breaks the pattern-root proof early)
+        // position (m4/rope/gqa-rot: 26 members each — gqa-rot now
+        // crosses the DMA member instead of stopping at it)
         let all = build_vpu_default_hw_pipeline_40xx();
         let want_idx = all.iter().position(|e| e.name() == *stop).unwrap();
         assert_eq!(idx, want_idx, "{name}: the crossed prefix length");

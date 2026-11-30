@@ -398,6 +398,22 @@ fn build_characterization() -> String {
     out.push_str("# bufferizable-but-untranslated VPU op (the BLOCKED line names it —\n");
     out.push_str("# the honest no-stand-in record; a BLOCKED line moving is the\n");
     out.push_str("# translation queue advancing).\n");
+    out.push_str("#\n");
+    out.push_str("# THE CONVERTOP-TO-DMA RE-PIN (the ConvertOpToDMA +\n");
+    out.push_str("# EnsureNCEOpsSizeRequirements session): the DefaultHW members\n");
+    out.push_str("# are TRANSLATED now (no more skip) — gqa-rot's 2 Gathers become\n");
+    out.push_str("# GatherDMA 2 + Convert 2 + Reshape 4 (the dump-derived firing\n");
+    out.push_str("# form; Copy 17 -> 3: the SHV memory-space pass now treats the\n");
+    out.push_str("# GatherDMAs as SW-io-DMA ops). gqa-rot's 27 line FLIPS from the\n");
+    out.push_str("# VPURT.Task graph to BLOCKED-on-VPU.Convert — the HONEST record:\n");
+    out.push_str("# the pre-session 27-31 lines were computed on the pre-DMA\n");
+    out.push_str("# conversion IR (the skip-proxy left VPU.Gather ops the reference\n");
+    out.push_str("# never has at this position); with the IR matching the\n");
+    out.push_str("# reference's real post-DefaultHW form, the GatherDMA/Convert\n");
+    out.push_str("# bufferize patterns (bufferize_vpu_ops_interface.cpp +\n");
+    out.push_str("# UnrollGatherDMA) are the named next gaps. zdec2/mnist-12's 26\n");
+    out.push_str("# lines change only via the canonicalizer slots' dead-const DCE\n");
+    out.push_str("# (EnsureNCEOpsSizeRequirements is a dump-proven no-op on both).\n");
     for name in [
         "zdec2",
         "zattn-m4",
