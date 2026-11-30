@@ -467,9 +467,10 @@ fn rope_and_gqa_rot_cross_the_tail() {
     // HONEST record: the pre-session pin (6 SW.Kernels / 30 tasks) was
     // computed on the SKIP-PROXY IR (unconverted VPU.Gather ops the
     // reference never carries at this position); the reference lowers
-    // GatherDMA via its own bufferize pattern + UnrollGatherDMA and
-    // the Convert via ConvertOpBufferizeModel (DMA for f32->f16, else
-    // SW layer) — the named next gaps for this entry's tail
+    // GatherDMA via its own bufferize pattern + UnrollGatherDMA — the
+    // named next gaps for this entry's tail (the si32->i64 Converts now
+    // bufferize as SW.Kernel "convert" layers — the ConvertBufferizeModel
+    // session)
     let (mut ctx, stop, _skipped) = run_chain_prefix("zattn-gqa-rot");
     assert_eq!(stop, "VPU.WrapVerticalFusionRegion");
     let inv = inventory(&ctx);
@@ -479,9 +480,9 @@ fn rope_and_gqa_rot_cross_the_tail() {
     assert_eq!(inv.get("VPU.Gather"), None);
     let err = OneShotBufferizeVPU2VPUIPPass
         .run(&mut ctx, &PassContext::default())
-        .expect_err("gqa-rot must BLOCK on the untranslated Convert/GatherDMA bufferize");
+        .expect_err("gqa-rot must BLOCK on the untranslated GatherDMA bufferize");
     assert!(
-        err.message.contains("VPU.Convert"),
+        err.message.contains("VPU.GatherDMA"),
         "the BLOCKED line names the gap: {}",
         err.message
     );

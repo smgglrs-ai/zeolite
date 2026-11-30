@@ -251,11 +251,16 @@ fn rope_and_gqa_rot_cross_the_boundary() {
     assert_eq!(inv.get("VPU.Convert"), Some(&2));
     assert_eq!(inv.get("VPU.Reshape"), Some(&4));
     assert_eq!(inv.get("VPU.Gather"), None);
+    // (RE-PINNED, the Convert-bufferize session): the si32->i64 index
+    // Converts now bufferize as SW.Kernel "convert" layers
+    // (ConvertOpBufferizeModel's SW arm — the DMA arm is F32->BF16/F16
+    // only, no corpus member); the bufferization now BLOCKS on the
+    // VPU.GatherDMA pattern — the next named gap
     let err = OneShotBufferizeVPU2VPUIPPass
         .run(&mut ctx, &PassContext::default())
-        .expect_err("gqa-rot must BLOCK on the untranslated Convert/GatherDMA bufferize");
+        .expect_err("gqa-rot must BLOCK on the untranslated GatherDMA bufferize");
     assert!(
-        err.message.contains("VPU.Convert"),
+        err.message.contains("VPU.GatherDMA"),
         "the BLOCKED line names the gap: {}",
         err.message
     );

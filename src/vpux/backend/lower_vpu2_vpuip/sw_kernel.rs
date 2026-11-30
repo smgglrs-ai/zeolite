@@ -329,6 +329,112 @@ pub fn get_kernel_info(ctx: &IrContext, op: OpId) -> Result<KernelInfo, PassErro
                 "gather",
             ))
         }
+        // :1928-1932 — ConvertOp: NO kernel attrs; the entry is
+        // getKernelImpl's (sw_kernel.cpp:926-985) and the layer name is
+        // "convert"
+        ("VPU", "Convert") => {
+            let in_ty = ctx.value_type(ctx.op(op).operands[0]).elem_type;
+            let out_ty = ctx.value_type(ctx.op(op).results[0]).elem_type;
+            // isConfigSupported (:800-880) — the supportedModes table
+            // over the substrate ElemType universe (the NN_* types with
+            // no substrate member — BF8/HF8/NF4/U4/F8 — are
+            // unreachable)
+            let supported = matches!(
+                (in_ty, out_ty),
+                (ElemType::F16, ElemType::F32)
+                    | (ElemType::F32, ElemType::F16)
+                    | (ElemType::I4, ElemType::F16)
+                    | (ElemType::F16, ElemType::I32)
+                    | (ElemType::I32, ElemType::F16)
+                    | (ElemType::U8, ElemType::F16)
+                    | (ElemType::I8, ElemType::F16)
+                    | (ElemType::I32, ElemType::F32)
+                    | (ElemType::I8, ElemType::I32)
+                    | (ElemType::U8, ElemType::I32)
+                    | (ElemType::U8, ElemType::U32)
+                    | (ElemType::I8, ElemType::U32)
+                    | (ElemType::F16, ElemType::U8)
+                    | (ElemType::U8, ElemType::F32)
+                    | (ElemType::F32, ElemType::U32)
+                    | (ElemType::F16, ElemType::U32)
+                    | (ElemType::U32, ElemType::U8)
+                    | (ElemType::U32, ElemType::I8)
+                    | (ElemType::U32, ElemType::I32)
+                    | (ElemType::U32, ElemType::F16)
+                    | (ElemType::U32, ElemType::F32)
+                    | (ElemType::U32, ElemType::I64)
+                    | (ElemType::I8, ElemType::F32)
+                    | (ElemType::I32, ElemType::U8)
+                    | (ElemType::I32, ElemType::I8)
+                    | (ElemType::I32, ElemType::U64)
+                    | (ElemType::I32, ElemType::I64)
+                    | (ElemType::F16, ElemType::I8)
+                    | (ElemType::F32, ElemType::U8)
+                    | (ElemType::F32, ElemType::I8)
+                    | (ElemType::F32, ElemType::I32)
+                    | (ElemType::U16, ElemType::F16)
+                    | (ElemType::F16, ElemType::U16)
+                    | (ElemType::I8, ElemType::I64)
+                    | (ElemType::F16, ElemType::I64)
+                    | (ElemType::F32, ElemType::I64)
+                    | (ElemType::U8, ElemType::I64)
+                    | (ElemType::I64, ElemType::I8)
+                    | (ElemType::I64, ElemType::F32)
+                    | (ElemType::I64, ElemType::U8)
+                    | (ElemType::I64, ElemType::U32)
+                    | (ElemType::I64, ElemType::F16)
+                    | (ElemType::I64, ElemType::I32)
+                    | (ElemType::U64, ElemType::U32)
+                    | (ElemType::U32, ElemType::U64)
+                    | (ElemType::I4, ElemType::I8)
+                    | (ElemType::BF16, ElemType::F16)
+                    | (ElemType::I64, ElemType::F64)
+                    | (ElemType::F64, ElemType::I64)
+                    | (ElemType::I8, ElemType::U8)
+                    | (ElemType::U8, ElemType::I8)
+                    | (ElemType::F64, ElemType::F16)
+                    | (ElemType::F16, ElemType::F64)
+                    | (ElemType::I16, ElemType::F16)
+                    | (ElemType::F16, ElemType::I16)
+            );
+            if !supported {
+                return Err(PassError {
+                    pass: PASS,
+                    message: format!(
+                        "Unsupported ConvertOp configuration: {} -> {} (sw_kernel.cpp:880)",
+                        in_ty.name(),
+                        out_ty.name()
+                    ),
+                });
+            }
+            // getKernelImpl's 40XX arm (:926-985): f16->f32
+            // convert_p00; <=1-byte -> f16 convert_p01; the fp64 pairs
+            // convert_p02; else the generic "convert"
+            let entry = if in_ty == ElemType::F16 && out_ty == ElemType::F32 {
+                ("convert_p00", "convert_p00.cpp")
+            } else if out_ty == ElemType::F16
+                && matches!(
+                    in_ty,
+                    ElemType::I1 | ElemType::I4 | ElemType::I8 | ElemType::U8
+                )
+            {
+                ("convert_p01", "convert_p01.cpp")
+            } else if (in_ty == ElemType::F32 && out_ty == ElemType::F64)
+                || (in_ty == ElemType::F64 && out_ty == ElemType::F32)
+                || (in_ty == ElemType::F64 && out_ty == ElemType::I32)
+                || (in_ty == ElemType::I32 && out_ty == ElemType::F64)
+            {
+                ("convert_p02", "convert_p02.cpp")
+            } else {
+                ("convert", "convert.cpp")
+            };
+            Ok(KernelInfo {
+                args: vec![],
+                entry_name: entry.0.to_string(),
+                source_file_name: entry.1.to_string(),
+                layer_name: "convert".to_string(),
+            })
+        }
         // :3282-3306
         ("VPU", "RoPE") => {
             let mode = rope_mode_of(ctx, op)?;

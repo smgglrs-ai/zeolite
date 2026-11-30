@@ -245,6 +245,30 @@ fn bufferize_one(ctx: &mut IrContext, op: OpId) -> Result<(), PassError> {
             ctx.erase_op(op);
             Ok(())
         }
+        // bufferize_sw_ops_interface.cpp:317-333 — ConvertOpBufferizeModel:
+        // the DMA form (isConvertSupportedOnDMA, NPU40XX/utils.hpp:18-33 —
+        // F32 -> BF16/F16 only) is LOUD on this substrate (no corpus
+        // member; vpux::bufferizeOp's DMA form untranslated); every
+        // corpus Convert (the si32->i64 index casts) takes the SW-layer
+        // arm
+        ("VPU", "Convert") => {
+            let in_ty = ctx.value_type(ctx.op(op).operands[0]).elem_type;
+            let out_ty = ctx.value_type(ctx.op(op).results[0]).elem_type;
+            if in_ty == crate::vpux::ir::types::ElemType::F32
+                && matches!(
+                    out_ty,
+                    crate::vpux::ir::types::ElemType::BF16 | crate::vpux::ir::types::ElemType::F16
+                )
+            {
+                return Err(PassError {
+                    pass: PASS,
+                    message: "the F32->BF16/F16 Convert DMA bufferization \
+                              (NPU40XX/utils.hpp:18-33) is not translated"
+                        .into(),
+                });
+            }
+            bufferize_sw_layer_op(ctx, op, &PassContext::default())
+        }
         // bufferize_sw_ops_interface.cpp:341-547 — the SW-layer members
         // translated in sw_kernel.rs (the corpus set)
         ("VPU", "MatMul" | "RoPE" | "Add" | "Gather" | "AttentionDMA") => {
