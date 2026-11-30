@@ -76,6 +76,7 @@ const VPU_CHANNEL_ALIGNMENT: i64 = 16;
 struct TaskOperands {
     input: ValueId,
     weights: Option<ValueId>,
+    weights_sparsity_map: Option<ValueId>,
     weight_table: Option<ValueId>,
     weight_table_scale: Option<ValueId>,
     weight_table_bias: Option<ValueId>,
@@ -92,7 +93,7 @@ impl TaskOperands {
                                      // the parent_* groups are never present on the corpus
         for v in [
             self.weights,
-            None::<ValueId>, // weights_sparsity_map
+            self.weights_sparsity_map,
             self.weight_table,
             None::<ValueId>, // weight_table_data_ptr
             None::<ValueId>, // weight_table_sp_ptr
@@ -132,6 +133,23 @@ struct KernelFrame {
     kernel_size: Option<Vec<i64>>,
     kernel_strides: Vec<i64>,
     kernel_padding: Vec<i64>,
+}
+
+/// createNCEClusterTask's `getIndividualBuffers` (:267-279) for the
+/// weights operand: a GroupSparseBuffer producer is ungrouped into
+/// (data, sparsityMap); a plain value passes through.
+fn ungroup_sparse_weights(
+    ctx: &mut IrContext,
+    weights: ValueId,
+) -> (Option<ValueId>, Option<ValueId>) {
+    if let Some(def) = ctx.defining_op(weights) {
+        if ctx.op(def).name == OpName::new("VPUIP", "GroupSparseBuffer") {
+            let data = ctx.op(def).operands[0];
+            let map = ctx.op(def).operands[1];
+            return (Some(data), Some(map));
+        }
+    }
+    (Some(weights), None)
 }
 
 /// createNCEClusterTask (:243-331) — the op creation over the params.
@@ -371,12 +389,28 @@ pub fn bufferize_nce_convolution(
         .unwrap_or_default();
 
     let output_ty = ctx.value(ctx.op(op).results[0]).ty.clone();
+    // createNCEClusterTask's getIndividualBuffers (:267-279): a
+    // GroupSparseBuffer weights operand is UNGROUPED — the data and
+    // the sparsity map become separate task operands; the compression
+    // scheme rides the task (the substrate attr form of the
+    // SparseBufferType's SparsityCompressionAttr the reference's task
+    // reads via VPUIP::getSparsityCompressionAttr(weights.getType())).
+    // The NCE weights operand keeps the dense-shaped type on the
+    // reference (setDenseWeightsOperandType); nothing on this substrate
+    // reads the weights operand's shape — the alloc/DMA sizes are
+    // carried by the flattened data const (the FlattenSparseWeights
+    // judgment in the backend chain).
+    let (weights, weights_sparsity_map) = ungroup_sparse_weights(ctx, operands[1]);
+    let sparse_grouped = ctx
+        .defining_op(operands[1])
+        .filter(|&d| ctx.op(d).name == OpName::new("VPUIP", "GroupSparseBuffer"));
     let task = create_nce_cluster_task(
         ctx,
         op,
         TaskOperands {
             input: operands[0],
-            weights: Some(operands[1]),
+            weights,
+            weights_sparsity_map,
             weight_table: Some(operands[2]),
             weight_table_scale: None,
             weight_table_bias: None,
@@ -396,6 +430,21 @@ pub fn bufferize_nce_convolution(
         None,
         output_ty,
     );
+
+    // the sparsity compression attrs ride the task for the downstream
+    // weight-path passes (FuseConstants / PatchWeightsTable / the
+    // emitter's packed-constant form)
+    if let Some(grouped) = sparse_grouped {
+        for key in [
+            "sparsity_compression_axis",
+            "sparsity_compression_num_elems",
+            "sparsity_compression_alignment",
+        ] {
+            if let Some(a) = ctx.get_attr(grouped, key) {
+                ctx.set_attr(task, key, a.clone());
+            }
+        }
+    }
 
     // addDPUTasks (:290) — ZERO DPU tasks on the corpus (the workloads
     // region is the NCEWorkloadsPipeline gap, module doc)
@@ -457,6 +506,7 @@ pub fn bufferize_nce_max_pool(
         TaskOperands {
             input: operands[0],
             weights: None,
+            weights_sparsity_map: None,
             weight_table: None,
             weight_table_scale: None,
             weight_table_bias: None,
@@ -520,6 +570,7 @@ pub fn bufferize_nce_eltwise(
             input: operands[0],
             // :810 — input2 rides the Weights slot (the ELTWISE form)
             weights: Some(operands[1]),
+            weights_sparsity_map: None,
             weight_table: None,
             weight_table_scale: None,
             weight_table_bias: None,

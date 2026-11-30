@@ -734,17 +734,17 @@ pub fn build_vpu_default_hw_pipeline_40xx() -> Vec<VpuEntry> {
         NoOpCondition::AbsentOp("VPU", "Concat"),
     ));
     // :137 — enableWeightsSparsity = true: buildWeightsSparsityPipeline
-    // (dialect/VPU/transforms/pipelines.cpp:125-133)
-    v.push(noop(
-        "VPU.SparsifyWeights",
-        "dialect/VPU/transforms/passes/sparsify_weights.cpp:150-176 — candidates are VPU::SparseOpInterface ops that supportsSparseWeights (NCEOpInterface + weights table + >=8-bit weights); the 40XX lit test fires it on NCE weights",
-        NoOpCondition::Predicate("no VPU.NCE* op — the candidate walk finds nothing", no_nce_op),
-    ));
-    v.push(noop(
-        "VPU.RecomputeSparsityPtrs",
-        "dialect/VPU/transforms/passes/recompute_sparsity_ptrs.cpp — recomputes the sparsity-map pointers of const.Declare ops sparsified by SparsifyWeights (VPU.GroupSparseTensor forms)",
-        NoOpCondition::AbsentOp("VPU", "GroupSparseTensor"),
-    ));
+    // (dialect/VPU/transforms/pipelines.cpp:125-133) — TRANSLATED: the
+    // per-OC compression decision + the GroupSparseTensor form (the
+    // ratio strategy at the createSparsifyWeightsPass defaults)
+    v.push(VpuEntry::Pass(Box::new(
+        crate::vpux::dialect::vpu::transforms::sparsify_weights::SparsifyWeightsPass,
+    )));
+    // TRANSLATED: the KG-table sparsity-pointer patch chained on the
+    // GroupSparseTensor forms
+    v.push(VpuEntry::Pass(Box::new(
+        crate::vpux::dialect::vpu::transforms::recompute_sparsity_ptrs::RecomputeSparsityPtrsPass,
+    )));
     // :138-141 — enableActivationSparsity = "auto" ⇒ ENABLED
     // (sparsity_utils.cpp:50-55): buildActivationSparsityPipeline
     // (dialect/VPU/transforms/pipelines.cpp:101-119), profile S0

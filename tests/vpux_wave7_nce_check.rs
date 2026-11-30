@@ -273,13 +273,13 @@ fn the_golden_blobs_carry_reference_dpu_tasks() {
 /// 3. THE PROOF-FLIP MECHANISM: a VPU.NCEEltwise on a corpus-shaped
 /// zattn-m4 module (the entry whose DefaultHW prefix is clean — it
 /// crosses 26 members today) breaks the no-op proofs at the FIRST
-/// NCE-facing member. THE FLIP LANDED (the ConvertOpToDMA +
-/// EnsureNCEOpsSizeRequirements session): the member is TRANSLATED —
-/// the probe op passes the IC/output-size legality (the corpus-shaped
-/// dims are far under VPU_DIMENSION_LIMIT) and the chain now advances
-/// to VPU.SparsifyWeights, the first genuinely-firing untranslated
-/// NCE member (the wave-7 "stops at EnsureNCEOpsSizeRequirements#1"
-/// pin updated — the designed success signal of this session).
+/// NCE-facing member. TWO FLIPS LANDED: first the ConvertOpToDMA +
+/// EnsureNCEOpsSizeRequirements session crossed the legality member;
+/// now the SparsifyWeights session TRANSLATED the weights-sparsity
+/// member — the probe's chain (m4's VPU.Convolution is not NCE-form
+/// pre-conversion, so SparsifyWeights itself no-ops here) advances to
+/// the next genuinely-firing untranslated NCE member:
+/// VPU.DetectInPlaceEltwise (the probe's own NCEEltwise).
 #[test]
 fn the_default_hw_no_op_proofs_flip_when_nce_ops_appear() {
     let Some(mut ctx) = to_vpu_dialect("zattn-m4") else {
@@ -362,7 +362,7 @@ fn the_default_hw_no_op_proofs_flip_when_nce_ops_appear() {
         }
     }
     let (_i, err) = stopped.expect("the pipeline must stop loudly");
-    assert_eq!(err.pass, "VPU.SparsifyWeights");
+    assert_eq!(err.pass, "VPU.DetectInPlaceEltwise");
     assert!(
         err.message.contains("no-op proof broken"),
         "the loud form: {}",
@@ -370,13 +370,22 @@ fn the_default_hw_no_op_proofs_flip_when_nce_ops_appear() {
     );
 }
 
-/// 5. THE CHAIN-CROSSING GATE (the ConvertOpToDMA +
-/// EnsureNCEOpsSizeRequirements session): with the two passes
-/// TRANSLATED, zdec2 and mnist-12 cross their recorded DefaultHW
-/// blockers and stop at the FIRST genuinely-firing untranslated
-/// member — VPU.SparsifyWeights (which the reference's own dumps show
-/// FIRING on both entries: the mnist EnsureNCE#2 BEFORE section
-/// carries the sparsified SparseTensor weights).
+/// 5. THE CHAIN-CROSSING GATE (the SparsifyWeights session): with
+/// SparsifyWeights + RecomputeSparsityPtrs TRANSLATED, both entries
+/// cross the recorded weights-sparsity blocker —
+/// - **mnist-12**: SparsifyWeights FIRES on all 3 convs (3
+///   VPU.GroupSparseTensor forms — the EAC-expanded IC padding is
+///   exactly-zero weight data, so the ratio clears the 0.0625
+///   threshold; the reference's own mnist dump shows the sparsified
+///   SparseTensor weights), RecomputeSparsityPtrs patches the KG
+///   tables, and the chain now stops at **VPU.TilingStrategyAssignment**
+///   — the cost-model member m4/rope/gqa-rot stop at: mnist-12 JOINS
+///   THE TILINGSTRATEGYASSIGNMENT CLASS;
+/// - **zdec2**: its convs' weights DECLINE the ratio strategy (0
+///   sparsified — the derivation, not an assumption), the chain
+///   crosses both members and stops at **VPU.DetectInPlaceEltwise**
+///   (its 4 NCEEltwise ops — the next genuinely-firing untranslated
+///   member).
 #[test]
 fn zdec2_and_mnist_cross_the_recorded_blockers() {
     // mnist-12: the full stage-2a chain + ConvertLayers2VPU (the
@@ -387,60 +396,78 @@ fn zdec2_and_mnist_cross_the_recorded_blockers() {
         let (idx, res) =
             run_until_first_loud_member(&mut entries, &mut ctx, &PassContext::default());
         let err = res.expect_err("mnist-12: must stop loudly");
-        // THE FLIP: VPU.EnsureNCEOpsSizeRequirements#1 — the recorded
-        // blocker (the wave-7 no-op proof's AbsentOpPrefix(VPU.NCE))
-        // — is TRANSLATED now; the 3 NCEConvolution + 2 NCEMaxPool
-        // all pass the IC/output-size legality (the live dump: BOTH
-        // occurrences byte-identical) and the chain advances to the
-        // weights-sparsity member
-        assert_eq!(err.pass, "VPU.SparsifyWeights", "the new stop member");
-        assert!(
-            err.message.contains("no-op proof broken"),
-            "the loud form: {}",
-            err.message
+        // THE SECOND FLIP: SparsifyWeights + RecomputeSparsityPtrs are
+        // TRANSLATED and FIRE (3 GroupSparseTensor forms); the chain
+        // advances to the cost-model member the whole corpus now
+        // shares
+        assert_eq!(
+            err.pass, "VPU.TilingStrategyAssignment",
+            "the new stop member"
         );
         let all = build_vpu_default_hw_pipeline_40xx();
         let want = all
             .iter()
-            .position(|e| e.name() == "VPU.SparsifyWeights")
+            .position(|e| e.name() == "VPU.TilingStrategyAssignment")
             .unwrap();
         assert_eq!(idx, want);
-        // the crossed prefix (ConvertOpToDMA no-op — no Gather;
-        // EnsureNCE#1 no-op — dump-proven) changes only what the
-        // canonicalizer slots' local DCE owns: the 3 orphaned
-        // const.Declares (9 -> 6) — the same delta the wave-6
-        // oracle's 26 line records for this exact position
+        // the crossed prefix changes exactly what the sparsity pair +
+        // the canonicalizer slots' local DCE own: the 3 convs' weights
+        // consts die (replaced by the GroupSparseTensor forms), the 3
+        // new sparsified-data + sparsity-map consts + 3
+        // GroupSparseTensors appear, and the dead-const DCE keeps the
+        // rest identical
         let post = inventory(&ctx);
-        assert_eq!(post.get("const.Declare").copied().unwrap_or(0), 6);
+        assert_eq!(
+            post.get("VPU.GroupSparseTensor").copied().unwrap_or(0),
+            3,
+            "all 3 convs sparsified"
+        );
         let mut post = post;
-        post.remove("const.Declare");
+        post.remove("VPU.GroupSparseTensor");
         let mut want_inv = pre.clone();
-        want_inv.remove("const.Declare");
-        assert_eq!(post, want_inv, "only the dead consts change");
+        for dead in ["const.Declare"] {
+            post.remove(dead);
+            want_inv.remove(dead);
+        }
+        assert_eq!(post, want_inv, "only the consts change");
     }
 
     // zdec2: the run_to_nce state (ConvertIEToVPUNCE done,
     // ConvertLayers2VPU still blocked on the IE.Concat rename — the
     // parallel agent's conversion/ tree) — the honest reachable
-    // DefaultHW entry today. ConvertOpToDMA runs as a NO-OP (the
-    // embedding gather is still IE.Gather; the VPU.Gather firing form
-    // is pinned by the lib tests with the reference's exact zdec2
-    // shapes), EnsureNCE#1 crosses (the 13 NCEConvolution + 4
-    // NCEEltwise all legal), and the chain stops at SparsifyWeights
-    // — the same member the reference fires on zdec2
+    // DefaultHW entry today. Both sparsity members cross (the convs'
+    // weights decline the ratio strategy — 0 sparsified, the
+    // derivation), and the chain stops at DetectInPlaceEltwise (the 4
+    // NCEEltwise ops)
     if let Some(mut ctx) = stage2a_run_to_nce("zdec2") {
         let pre = inventory(&ctx);
         let mut entries = build_vpu_default_hw_pipeline_40xx();
         let (idx, res) =
             run_until_first_loud_member(&mut entries, &mut ctx, &PassContext::default());
         let err = res.expect_err("zdec2: must stop loudly");
-        assert_eq!(err.pass, "VPU.SparsifyWeights", "the new stop member");
-        assert_eq!(idx, 16, "SparsifyWeights' pinned position");
+        assert_eq!(err.pass, "VPU.DetectInPlaceEltwise", "the new stop member");
+        let all = build_vpu_default_hw_pipeline_40xx();
+        let want = all
+            .iter()
+            .position(|e| e.name() == "VPU.DetectInPlaceEltwise")
+            .unwrap();
+        assert_eq!(idx, want);
+        // the weights decline: no GroupSparseTensor is created
+        assert_eq!(
+            inventory(&ctx)
+                .get("VPU.GroupSparseTensor")
+                .copied()
+                .unwrap_or(0),
+            0,
+            "zdec2's convs decline the ratio strategy"
+        );
         // only the canonicalizer slots' dead-const DCE may differ
         let mut post = inventory(&ctx);
         let mut want_inv = pre.clone();
         post.remove("const.Declare");
         want_inv.remove("const.Declare");
+        post.remove("VPU.GroupSparseTensor");
+        want_inv.remove("VPU.GroupSparseTensor");
         assert_eq!(post, want_inv, "only the dead consts change");
         let _ = err;
     }

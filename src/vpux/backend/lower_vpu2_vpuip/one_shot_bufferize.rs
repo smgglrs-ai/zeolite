@@ -378,6 +378,44 @@ fn bufferize_one(ctx: &mut IrContext, op: OpId) -> Result<(), PassError> {
         // result a SubView of the bufferized input at the walking axis
         // offset + a Copy into the result's output buffer
         ("VPU", "Split") => bufferize_split(ctx, op),
+        // bufferize_vpu_ops_interface.cpp:476-494 — VPU.GroupSparseTensorOp:
+        // a VPUIP.GroupSparseBufferOp over the bufferized data +
+        // sparsity map, carrying isWeights + the sparsity compression
+        // (the substrate attr form of SparsityCompressionAttr)
+        ("VPU", "GroupSparseTensor") => {
+            let operands: Vec<ValueId> = ctx.op(op).operands.clone();
+            let result_tys: Vec<_> = ctx
+                .op(op)
+                .results
+                .iter()
+                .map(|&r| ctx.value(r).ty.clone())
+                .collect();
+            let new_op = crate::vpux::ir::create_op_at(
+                ctx,
+                OpName::new("VPUIP", "GroupSparseBuffer"),
+                operands,
+                result_tys,
+                ctx.op(op).loc.clone(),
+                crate::vpux::ir::InsertPos::Before(op),
+            );
+            for key in [
+                "is_weights",
+                "sparsity_compression_axis",
+                "sparsity_compression_num_elems",
+                "sparsity_compression_alignment",
+            ] {
+                if let Some(a) = ctx.get_attr(op, key) {
+                    ctx.set_attr(new_op, key, a.clone());
+                }
+            }
+            let old_results = ctx.op(op).results.clone();
+            let new_results = ctx.op(new_op).results.clone();
+            for (i, &old) in old_results.iter().enumerate() {
+                ctx.replace_all_uses_with(old, new_results[i]);
+            }
+            ctx.erase_op(op);
+            Ok(())
+        }
         // bufferize_vpu_nce_ops_interface.cpp — the NCE members the
         // corpus reaches (translated in nce_cluster_task.rs)
         ("VPU", "NCEConvolution") => {
