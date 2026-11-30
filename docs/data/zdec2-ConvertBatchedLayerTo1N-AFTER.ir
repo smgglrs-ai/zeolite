@@ -1,0 +1,134 @@
+// -----// IR Dump After ConvertBatchedLayerTo1N (convert-batched-layer-to-1n) //----- //
+func.func @main(%input_ids: tensor<8xsi32>, %cos_cache: tensor<8x32xf16>, %sin_cache: tensor<8x32xf16>) -> tensor<8x96xf16> {
+  %Constant_2 = const.Declare tensor<96x128xf16> = dense_resource<INTERNAL_CONSTANT> : tensor<96x128xf16>
+  %q_0 = const.Declare tensor<128x128x1x1xf16> = dense_resource<INTERNAL_CONSTANT_2> : tensor<128x128xf16>, [#const.Reshape<[128, 128, 1, 1]>]
+  %kv_0 = const.Declare tensor<128x128x1x1xf16> = dense_resource<INTERNAL_CONSTANT_5> : tensor<128x128xf16>, [#const.Reshape<[128, 128, 1, 1]>]
+  %o_proj_0 = const.Declare tensor<128x128x1x1xf16> = dense_resource<INTERNAL_CONSTANT_12> : tensor<128x128xf16>, [#const.Reshape<[128, 128, 1, 1]>]
+  %MatMul_39 = const.Declare tensor<256x128x1x1xf16> = dense_resource<INTERNAL_CONSTANT_13> : tensor<256x128xf16>, [#const.Reshape<[256, 128, 1, 1]>]
+  %MatMul_41 = const.Declare tensor<256x128x1x1xf16> = dense_resource<INTERNAL_CONSTANT_14> : tensor<256x128xf16>, [#const.Reshape<[256, 128, 1, 1]>]
+  %MatMul_46 = const.Declare tensor<128x256x1x1xf16> = dense_resource<INTERNAL_CONSTANT_15> : tensor<128x256xf16>, [#const.Reshape<[128, 256, 1, 1]>]
+  %q_1 = const.Declare tensor<128x128x1x1xf16> = dense_resource<INTERNAL_CONSTANT_16> : tensor<128x128xf16>, [#const.Reshape<[128, 128, 1, 1]>]
+  %kv_1 = const.Declare tensor<128x128x1x1xf16> = dense_resource<INTERNAL_CONSTANT_19> : tensor<128x128xf16>, [#const.Reshape<[128, 128, 1, 1]>]
+  %o_proj_1 = const.Declare tensor<128x128x1x1xf16> = dense_resource<INTERNAL_CONSTANT_26> : tensor<128x128xf16>, [#const.Reshape<[128, 128, 1, 1]>]
+  %MatMul_80 = const.Declare tensor<256x128x1x1xf16> = dense_resource<INTERNAL_CONSTANT_27> : tensor<256x128xf16>, [#const.Reshape<[256, 128, 1, 1]>]
+  %MatMul_82 = const.Declare tensor<256x128x1x1xf16> = dense_resource<INTERNAL_CONSTANT_28> : tensor<256x128xf16>, [#const.Reshape<[256, 128, 1, 1]>]
+  %MatMul_87 = const.Declare tensor<128x256x1x1xf16> = dense_resource<INTERNAL_CONSTANT_29> : tensor<128x256xf16>, [#const.Reshape<[128, 256, 1, 1]>]
+  %lm_head = const.Declare tensor<96x128x1x1xf16> = dense_resource<INTERNAL_CONSTANT_30> : tensor<96x128xf16>, [#const.Reshape<[96, 128, 1, 1]>]
+  %rope_q_0 = IE.AffineReshape(%sin_cache) {dim_mapping = [[0, 1, 2], [3]], shape_value = [1, 1, 8, 32]} : tensor<8x32xf16> -> tensor<1x1x8x32xf16>
+  %rope_q_0_0 = IE.AffineReshape(%cos_cache) {dim_mapping = [[0, 1, 2], [3]], shape_value = [1, 1, 8, 32]} : tensor<8x32xf16> -> tensor<1x1x8x32xf16>
+  %embedding = IE.Gather(%Constant_2, %input_ids) {axis_value = 0 : i64, batch_dims = 0 : i64, indices_rank = 1 : i64} : tensor<96x128xf16>, tensor<8xsi32> -> tensor<8x128xf16>
+  %res_attn_0 = IE.AffineReshape(%embedding) {dim_mapping = [[0, 1, 2], [3]], shape_value = [1, 1, 8, 128]} : tensor<8x128xf16> -> tensor<1x1x8x128xf16>
+  %q_0_1 = IE.AffineReshape(%embedding) {dim_mapping = [[0], [1, 2, 3]], shape_value = [8, 128, 1, 1]} : tensor<8x128xf16> -> tensor<8x128x1x1xf16>
+  %q_0_2 = IE.Transpose(%q_0_1) {order_value = affine_map<(d0, d1, d2, d3) -> (d2, d1, d0, d3)>} : tensor<8x128x1x1xf16> -> tensor<1x128x8x1xf16>
+  %q_0_3 = IE.Convolution(%q_0_2, %q_0) {dilations = [1, 1], pads_begin = [0, 0], pads_end = [0, 0], strides = [1, 1]} : tensor<1x128x8x1xf16>, tensor<128x128x1x1xf16> -> tensor<1x128x8x1xf16>
+  %q_0_4 = IE.Transpose(%q_0_3) {order_value = affine_map<(d0, d1, d2, d3) -> (d2, d1, d0, d3)>} : tensor<1x128x8x1xf16> -> tensor<8x128x1x1xf16>
+  %Reshape_15 = IE.Reshape(%q_0_4) {shape_value = [1, 8, 2, 64]} : tensor<8x128x1x1xf16> -> tensor<1x8x2x64xf16>
+  %rope_q_0_5 = IE.RoPE(%Reshape_15, %rope_q_0_0, %rope_q_0) {mode = #IE.rope_mode<INTERLEAVED>} : tensor<1x8x2x64xf16>, tensor<1x1x8x32xf16>, tensor<1x1x8x32xf16> -> tensor<1x8x2x64xf16>
+  %Transpose_23 = IE.Transpose(%rope_q_0_5) {order_value = affine_map<(d0, d1, d2, d3) -> (d0, d2, d1, d3)>} : tensor<1x8x2x64xf16> -> tensor<1x2x8x64xf16>
+  %kv_0_6 = IE.Transpose(%q_0_1) {order_value = affine_map<(d0, d1, d2, d3) -> (d2, d1, d0, d3)>} : tensor<8x128x1x1xf16> -> tensor<1x128x8x1xf16>
+  %kv_0_7 = IE.Convolution(%kv_0_6, %kv_0) {dilations = [1, 1], pads_begin = [0, 0], pads_end = [0, 0], strides = [1, 1]} : tensor<1x128x8x1xf16>, tensor<128x128x1x1xf16> -> tensor<1x128x8x1xf16>
+  %kv_0_8 = IE.Transpose(%kv_0_7) {order_value = affine_map<(d0, d1, d2, d3) -> (d2, d1, d0, d3)>} : tensor<1x128x8x1xf16> -> tensor<8x128x1x1xf16>
+  %kv_0_9 = IE.AffineReshape(%kv_0_8) {dim_mapping = [[0], [1], [1], [1]], shape_value = [8, 128]} : tensor<8x128x1x1xf16> -> tensor<8x128xf16>
+  %Split_13:2 = IE.Split(%kv_0_9) {axis_value = 1 : i64, num_splits = 2 : i64} : tensor<8x128xf16> -> tensor<8x64xf16>, tensor<8x64xf16>
+  %Reshape_17 = IE.AffineReshape(%Split_13#0) {dim_mapping = [[0, 1, 2], [3]], shape_value = [1, 8, 1, 64]} : tensor<8x64xf16> -> tensor<1x8x1x64xf16>
+  %rope_k_0 = IE.RoPE(%Reshape_17, %rope_q_0_0, %rope_q_0) {mode = #IE.rope_mode<INTERLEAVED>} : tensor<1x8x1x64xf16>, tensor<1x1x8x32xf16>, tensor<1x1x8x32xf16> -> tensor<1x8x1x64xf16>
+  %qk_0 = IE.AffineReshape(%Transpose_23) {dim_mapping = [[0], [0], [0], [1, 2, 3]], shape_value = [16, 64, 1, 1]} : tensor<1x2x8x64xf16> -> tensor<16x64x1x1xf16>
+  %qk_0_10 = IE.AffineReshape(%rope_k_0) {dim_mapping = [[0], [0], [0], [1, 2, 3]], shape_value = [8, 64, 1, 1]} : tensor<1x8x1x64xf16> -> tensor<8x64x1x1xf16>
+  %qk_0_11 = IE.Transpose(%qk_0) {order_value = affine_map<(d0, d1, d2, d3) -> (d2, d1, d0, d3)>} : tensor<16x64x1x1xf16> -> tensor<1x64x16x1xf16>
+  %qk_0_12 = IE.Convolution(%qk_0_11, %qk_0_10) {dilations = [1, 1], pads_begin = [0, 0], pads_end = [0, 0], strides = [1, 1]} : tensor<1x64x16x1xf16>, tensor<8x64x1x1xf16> -> tensor<1x8x16x1xf16>
+  %qk_0_13 = IE.Transpose(%qk_0_12) {order_value = affine_map<(d0, d1, d2, d3) -> (d2, d1, d0, d3)>} : tensor<1x8x16x1xf16> -> tensor<16x8x1x1xf16>
+  %qk_0_14 = IE.AffineReshape(%qk_0_13) {dim_mapping = [[0, 1, 2], [3], [3], [3]], shape_value = [1, 2, 8, 8]} : tensor<16x8x1x1xf16> -> tensor<1x2x8x8xf16>
+  %softmax_0 = IE.SoftMax(%qk_0_14) {axisInd = 3 : i64} : tensor<1x2x8x8xf16> -> tensor<1x2x8x8xf16>
+  %Transpose_27 = IE.AffineReshape(%Split_13#1) {dim_mapping = [[0, 1, 2], [3]], shape_value = [1, 1, 8, 64]} : tensor<8x64xf16> -> tensor<1x1x8x64xf16>
+  %pv_0 = IE.Transpose(%Transpose_27) {order_value = affine_map<(d0, d1, d2, d3) -> (d0, d1, d3, d2)>} : tensor<1x1x8x64xf16> -> tensor<1x1x64x8xf16>
+  %pv_0_15 = IE.AffineReshape(%softmax_0) {dim_mapping = [[0], [0], [0], [1, 2, 3]], shape_value = [16, 8, 1, 1]} : tensor<1x2x8x8xf16> -> tensor<16x8x1x1xf16>
+  %pv_0_16 = IE.AffineReshape(%pv_0) {dim_mapping = [[0], [0], [0], [1, 2, 3]], shape_value = [64, 8, 1, 1]} : tensor<1x1x64x8xf16> -> tensor<64x8x1x1xf16>
+  %pv_0_17 = IE.Transpose(%pv_0_15) {order_value = affine_map<(d0, d1, d2, d3) -> (d2, d1, d0, d3)>} : tensor<16x8x1x1xf16> -> tensor<1x8x16x1xf16>
+  %pv_0_18 = IE.Convolution(%pv_0_17, %pv_0_16) {dilations = [1, 1], pads_begin = [0, 0], pads_end = [0, 0], strides = [1, 1]} : tensor<1x8x16x1xf16>, tensor<64x8x1x1xf16> -> tensor<1x64x16x1xf16>
+  %pv_0_19 = IE.Transpose(%pv_0_18) {order_value = affine_map<(d0, d1, d2, d3) -> (d2, d1, d0, d3)>} : tensor<1x64x16x1xf16> -> tensor<16x64x1x1xf16>
+  %pv_0_20 = IE.AffineReshape(%pv_0_19) {dim_mapping = [[0, 1, 2], [3], [3], [3]], shape_value = [1, 2, 8, 64]} : tensor<16x64x1x1xf16> -> tensor<1x2x8x64xf16>
+  %Transpose_32 = IE.Transpose(%pv_0_20) {order_value = affine_map<(d0, d1, d2, d3) -> (d0, d2, d1, d3)>} : tensor<1x2x8x64xf16> -> tensor<1x8x2x64xf16>
+  %o_proj_0_21 = IE.AffineReshape(%Transpose_32) {dim_mapping = [[0], [0], [1], [1, 2, 3]], shape_value = [8, 128, 1, 1]} : tensor<1x8x2x64xf16> -> tensor<8x128x1x1xf16>
+  %o_proj_0_22 = IE.Transpose(%o_proj_0_21) {order_value = affine_map<(d0, d1, d2, d3) -> (d2, d1, d0, d3)>} : tensor<8x128x1x1xf16> -> tensor<1x128x8x1xf16>
+  %o_proj_0_23 = IE.Convolution(%o_proj_0_22, %o_proj_0) {dilations = [1, 1], pads_begin = [0, 0], pads_end = [0, 0], strides = [1, 1]} : tensor<1x128x8x1xf16>, tensor<128x128x1x1xf16> -> tensor<1x128x8x1xf16>
+  %o_proj_0_24 = IE.Transpose(%o_proj_0_23) {order_value = affine_map<(d0, d1, d2, d3) -> (d2, d1, d0, d3)>} : tensor<1x128x8x1xf16> -> tensor<8x128x1x1xf16>
+  %res_attn_0_25 = IE.AffineReshape(%o_proj_0_24) {dim_mapping = [[0, 1, 2], [3], [3], [3]], shape_value = [1, 1, 8, 128]} : tensor<8x128x1x1xf16> -> tensor<1x1x8x128xf16>
+  %res_attn_0_26 = IE.Add(%res_attn_0, %res_attn_0_25) {auto_broadcast = #IE.auto_broadcast_type<NUMPY>} : tensor<1x1x8x128xf16>, tensor<1x1x8x128xf16> -> tensor<1x1x8x128xf16>
+  %MatMul_39_27 = IE.AffineReshape(%res_attn_0_26) {dim_mapping = [[0], [0], [0], [1, 2, 3]], shape_value = [8, 128, 1, 1]} : tensor<1x1x8x128xf16> -> tensor<8x128x1x1xf16>
+  %MatMul_39_28 = IE.Transpose(%MatMul_39_27) {order_value = affine_map<(d0, d1, d2, d3) -> (d2, d1, d0, d3)>} : tensor<8x128x1x1xf16> -> tensor<1x128x8x1xf16>
+  %MatMul_39_29 = IE.Convolution(%MatMul_39_28, %MatMul_39) {dilations = [1, 1], pads_begin = [0, 0], pads_end = [0, 0], strides = [1, 1]} : tensor<1x128x8x1xf16>, tensor<256x128x1x1xf16> -> tensor<1x256x8x1xf16>
+  %MatMul_39_30 = IE.Transpose(%MatMul_39_29) {order_value = affine_map<(d0, d1, d2, d3) -> (d2, d1, d0, d3)>} : tensor<1x256x8x1xf16> -> tensor<8x256x1x1xf16>
+  %Multiply_43 = IE.AffineReshape(%MatMul_39_30) {dim_mapping = [[0, 1, 2], [3], [3], [3]], shape_value = [1, 1, 8, 256]} : tensor<8x256x1x1xf16> -> tensor<1x1x8x256xf16>
+  %Multiply_43_31 = IE.Swish(%Multiply_43) {beta_value = 1.000000e+00 : f64} : tensor<1x1x8x256xf16> -> tensor<1x1x8x256xf16>
+  %MatMul_41_32 = IE.Transpose(%MatMul_39_27) {order_value = affine_map<(d0, d1, d2, d3) -> (d2, d1, d0, d3)>} : tensor<8x128x1x1xf16> -> tensor<1x128x8x1xf16>
+  %MatMul_41_33 = IE.Convolution(%MatMul_41_32, %MatMul_41) {dilations = [1, 1], pads_begin = [0, 0], pads_end = [0, 0], strides = [1, 1]} : tensor<1x128x8x1xf16>, tensor<256x128x1x1xf16> -> tensor<1x256x8x1xf16>
+  %MatMul_41_34 = IE.Transpose(%MatMul_41_33) {order_value = affine_map<(d0, d1, d2, d3) -> (d2, d1, d0, d3)>} : tensor<1x256x8x1xf16> -> tensor<8x256x1x1xf16>
+  %Multiply_44 = IE.AffineReshape(%MatMul_41_34) {dim_mapping = [[0, 1, 2], [3], [3], [3]], shape_value = [1, 1, 8, 256]} : tensor<8x256x1x1xf16> -> tensor<1x1x8x256xf16>
+  %Multiply_44_35 = IE.Multiply(%Multiply_43_31, %Multiply_44) {auto_broadcast = #IE.auto_broadcast_type<NUMPY>} : tensor<1x1x8x256xf16>, tensor<1x1x8x256xf16> -> tensor<1x1x8x256xf16>
+  %MatMul_46_36 = IE.AffineReshape(%Multiply_44_35) {dim_mapping = [[0], [0], [0], [1, 2, 3]], shape_value = [8, 256, 1, 1]} : tensor<1x1x8x256xf16> -> tensor<8x256x1x1xf16>
+  %MatMul_46_37 = IE.Transpose(%MatMul_46_36) {order_value = affine_map<(d0, d1, d2, d3) -> (d2, d1, d0, d3)>} : tensor<8x256x1x1xf16> -> tensor<1x256x8x1xf16>
+  %MatMul_46_38 = IE.Convolution(%MatMul_46_37, %MatMul_46) {dilations = [1, 1], pads_begin = [0, 0], pads_end = [0, 0], strides = [1, 1]} : tensor<1x256x8x1xf16>, tensor<128x256x1x1xf16> -> tensor<1x128x8x1xf16>
+  %MatMul_46_39 = IE.Transpose(%MatMul_46_38) {order_value = affine_map<(d0, d1, d2, d3) -> (d2, d1, d0, d3)>} : tensor<1x128x8x1xf16> -> tensor<8x128x1x1xf16>
+  %res_ffn_0 = IE.AffineReshape(%MatMul_46_39) {dim_mapping = [[0, 1, 2], [3], [3], [3]], shape_value = [1, 1, 8, 128]} : tensor<8x128x1x1xf16> -> tensor<1x1x8x128xf16>
+  %res_ffn_0_40 = IE.Add(%res_attn_0_26, %res_ffn_0) {auto_broadcast = #IE.auto_broadcast_type<NUMPY>} : tensor<1x1x8x128xf16>, tensor<1x1x8x128xf16> -> tensor<1x1x8x128xf16>
+  %q_1_41 = IE.AffineReshape(%res_ffn_0_40) {dim_mapping = [[0], [0], [0], [1, 2, 3]], shape_value = [8, 128, 1, 1]} : tensor<1x1x8x128xf16> -> tensor<8x128x1x1xf16>
+  %q_1_42 = IE.Transpose(%q_1_41) {order_value = affine_map<(d0, d1, d2, d3) -> (d2, d1, d0, d3)>} : tensor<8x128x1x1xf16> -> tensor<1x128x8x1xf16>
+  %q_1_43 = IE.Convolution(%q_1_42, %q_1) {dilations = [1, 1], pads_begin = [0, 0], pads_end = [0, 0], strides = [1, 1]} : tensor<1x128x8x1xf16>, tensor<128x128x1x1xf16> -> tensor<1x128x8x1xf16>
+  %q_1_44 = IE.Transpose(%q_1_43) {order_value = affine_map<(d0, d1, d2, d3) -> (d2, d1, d0, d3)>} : tensor<1x128x8x1xf16> -> tensor<8x128x1x1xf16>
+  %Reshape_56 = IE.Reshape(%q_1_44) {shape_value = [1, 8, 2, 64]} : tensor<8x128x1x1xf16> -> tensor<1x8x2x64xf16>
+  %rope_q_1 = IE.RoPE(%Reshape_56, %rope_q_0_0, %rope_q_0) {mode = #IE.rope_mode<INTERLEAVED>} : tensor<1x8x2x64xf16>, tensor<1x1x8x32xf16>, tensor<1x1x8x32xf16> -> tensor<1x8x2x64xf16>
+  %Transpose_64 = IE.Transpose(%rope_q_1) {order_value = affine_map<(d0, d1, d2, d3) -> (d0, d2, d1, d3)>} : tensor<1x8x2x64xf16> -> tensor<1x2x8x64xf16>
+  %kv_1_45 = IE.Transpose(%q_1_41) {order_value = affine_map<(d0, d1, d2, d3) -> (d2, d1, d0, d3)>} : tensor<8x128x1x1xf16> -> tensor<1x128x8x1xf16>
+  %kv_1_46 = IE.Convolution(%kv_1_45, %kv_1) {dilations = [1, 1], pads_begin = [0, 0], pads_end = [0, 0], strides = [1, 1]} : tensor<1x128x8x1xf16>, tensor<128x128x1x1xf16> -> tensor<1x128x8x1xf16>
+  %kv_1_47 = IE.Transpose(%kv_1_46) {order_value = affine_map<(d0, d1, d2, d3) -> (d2, d1, d0, d3)>} : tensor<1x128x8x1xf16> -> tensor<8x128x1x1xf16>
+  %kv_1_48 = IE.AffineReshape(%kv_1_47) {dim_mapping = [[0], [1], [1], [1]], shape_value = [8, 128]} : tensor<8x128x1x1xf16> -> tensor<8x128xf16>
+  %Split_54:2 = IE.Split(%kv_1_48) {axis_value = 1 : i64, num_splits = 2 : i64} : tensor<8x128xf16> -> tensor<8x64xf16>, tensor<8x64xf16>
+  %Reshape_58 = IE.AffineReshape(%Split_54#0) {dim_mapping = [[0, 1, 2], [3]], shape_value = [1, 8, 1, 64]} : tensor<8x64xf16> -> tensor<1x8x1x64xf16>
+  %rope_k_1 = IE.RoPE(%Reshape_58, %rope_q_0_0, %rope_q_0) {mode = #IE.rope_mode<INTERLEAVED>} : tensor<1x8x1x64xf16>, tensor<1x1x8x32xf16>, tensor<1x1x8x32xf16> -> tensor<1x8x1x64xf16>
+  %qk_1 = IE.AffineReshape(%Transpose_64) {dim_mapping = [[0], [0], [0], [1, 2, 3]], shape_value = [16, 64, 1, 1]} : tensor<1x2x8x64xf16> -> tensor<16x64x1x1xf16>
+  %qk_1_49 = IE.AffineReshape(%rope_k_1) {dim_mapping = [[0], [0], [0], [1, 2, 3]], shape_value = [8, 64, 1, 1]} : tensor<1x8x1x64xf16> -> tensor<8x64x1x1xf16>
+  %qk_1_50 = IE.Transpose(%qk_1) {order_value = affine_map<(d0, d1, d2, d3) -> (d2, d1, d0, d3)>} : tensor<16x64x1x1xf16> -> tensor<1x64x16x1xf16>
+  %qk_1_51 = IE.Convolution(%qk_1_50, %qk_1_49) {dilations = [1, 1], pads_begin = [0, 0], pads_end = [0, 0], strides = [1, 1]} : tensor<1x64x16x1xf16>, tensor<8x64x1x1xf16> -> tensor<1x8x16x1xf16>
+  %qk_1_52 = IE.Transpose(%qk_1_51) {order_value = affine_map<(d0, d1, d2, d3) -> (d2, d1, d0, d3)>} : tensor<1x8x16x1xf16> -> tensor<16x8x1x1xf16>
+  %qk_1_53 = IE.AffineReshape(%qk_1_52) {dim_mapping = [[0, 1, 2], [3], [3], [3]], shape_value = [1, 2, 8, 8]} : tensor<16x8x1x1xf16> -> tensor<1x2x8x8xf16>
+  %softmax_1 = IE.SoftMax(%qk_1_53) {axisInd = 3 : i64} : tensor<1x2x8x8xf16> -> tensor<1x2x8x8xf16>
+  %Transpose_68 = IE.AffineReshape(%Split_54#1) {dim_mapping = [[0, 1, 2], [3]], shape_value = [1, 1, 8, 64]} : tensor<8x64xf16> -> tensor<1x1x8x64xf16>
+  %pv_1 = IE.Transpose(%Transpose_68) {order_value = affine_map<(d0, d1, d2, d3) -> (d0, d1, d3, d2)>} : tensor<1x1x8x64xf16> -> tensor<1x1x64x8xf16>
+  %pv_1_54 = IE.AffineReshape(%softmax_1) {dim_mapping = [[0], [0], [0], [1, 2, 3]], shape_value = [16, 8, 1, 1]} : tensor<1x2x8x8xf16> -> tensor<16x8x1x1xf16>
+  %pv_1_55 = IE.AffineReshape(%pv_1) {dim_mapping = [[0], [0], [0], [1, 2, 3]], shape_value = [64, 8, 1, 1]} : tensor<1x1x64x8xf16> -> tensor<64x8x1x1xf16>
+  %pv_1_56 = IE.Transpose(%pv_1_54) {order_value = affine_map<(d0, d1, d2, d3) -> (d2, d1, d0, d3)>} : tensor<16x8x1x1xf16> -> tensor<1x8x16x1xf16>
+  %pv_1_57 = IE.Convolution(%pv_1_56, %pv_1_55) {dilations = [1, 1], pads_begin = [0, 0], pads_end = [0, 0], strides = [1, 1]} : tensor<1x8x16x1xf16>, tensor<64x8x1x1xf16> -> tensor<1x64x16x1xf16>
+  %pv_1_58 = IE.Transpose(%pv_1_57) {order_value = affine_map<(d0, d1, d2, d3) -> (d2, d1, d0, d3)>} : tensor<1x64x16x1xf16> -> tensor<16x64x1x1xf16>
+  %pv_1_59 = IE.AffineReshape(%pv_1_58) {dim_mapping = [[0, 1, 2], [3], [3], [3]], shape_value = [1, 2, 8, 64]} : tensor<16x64x1x1xf16> -> tensor<1x2x8x64xf16>
+  %Transpose_73 = IE.Transpose(%pv_1_59) {order_value = affine_map<(d0, d1, d2, d3) -> (d0, d2, d1, d3)>} : tensor<1x2x8x64xf16> -> tensor<1x8x2x64xf16>
+  %o_proj_1_60 = IE.AffineReshape(%Transpose_73) {dim_mapping = [[0], [0], [1], [1, 2, 3]], shape_value = [8, 128, 1, 1]} : tensor<1x8x2x64xf16> -> tensor<8x128x1x1xf16>
+  %o_proj_1_61 = IE.Transpose(%o_proj_1_60) {order_value = affine_map<(d0, d1, d2, d3) -> (d2, d1, d0, d3)>} : tensor<8x128x1x1xf16> -> tensor<1x128x8x1xf16>
+  %o_proj_1_62 = IE.Convolution(%o_proj_1_61, %o_proj_1) {dilations = [1, 1], pads_begin = [0, 0], pads_end = [0, 0], strides = [1, 1]} : tensor<1x128x8x1xf16>, tensor<128x128x1x1xf16> -> tensor<1x128x8x1xf16>
+  %o_proj_1_63 = IE.Transpose(%o_proj_1_62) {order_value = affine_map<(d0, d1, d2, d3) -> (d2, d1, d0, d3)>} : tensor<1x128x8x1xf16> -> tensor<8x128x1x1xf16>
+  %res_attn_1 = IE.AffineReshape(%o_proj_1_63) {dim_mapping = [[0, 1, 2], [3], [3], [3]], shape_value = [1, 1, 8, 128]} : tensor<8x128x1x1xf16> -> tensor<1x1x8x128xf16>
+  %res_attn_1_64 = IE.Add(%res_ffn_0_40, %res_attn_1) {auto_broadcast = #IE.auto_broadcast_type<NUMPY>} : tensor<1x1x8x128xf16>, tensor<1x1x8x128xf16> -> tensor<1x1x8x128xf16>
+  %MatMul_80_65 = IE.AffineReshape(%res_attn_1_64) {dim_mapping = [[0], [0], [0], [1, 2, 3]], shape_value = [8, 128, 1, 1]} : tensor<1x1x8x128xf16> -> tensor<8x128x1x1xf16>
+  %MatMul_80_66 = IE.Transpose(%MatMul_80_65) {order_value = affine_map<(d0, d1, d2, d3) -> (d2, d1, d0, d3)>} : tensor<8x128x1x1xf16> -> tensor<1x128x8x1xf16>
+  %MatMul_80_67 = IE.Convolution(%MatMul_80_66, %MatMul_80) {dilations = [1, 1], pads_begin = [0, 0], pads_end = [0, 0], strides = [1, 1]} : tensor<1x128x8x1xf16>, tensor<256x128x1x1xf16> -> tensor<1x256x8x1xf16>
+  %MatMul_80_68 = IE.Transpose(%MatMul_80_67) {order_value = affine_map<(d0, d1, d2, d3) -> (d2, d1, d0, d3)>} : tensor<1x256x8x1xf16> -> tensor<8x256x1x1xf16>
+  %Multiply_84 = IE.AffineReshape(%MatMul_80_68) {dim_mapping = [[0, 1, 2], [3], [3], [3]], shape_value = [1, 1, 8, 256]} : tensor<8x256x1x1xf16> -> tensor<1x1x8x256xf16>
+  %Multiply_84_69 = IE.Swish(%Multiply_84) {beta_value = 1.000000e+00 : f64} : tensor<1x1x8x256xf16> -> tensor<1x1x8x256xf16>
+  %MatMul_82_70 = IE.Transpose(%MatMul_80_65) {order_value = affine_map<(d0, d1, d2, d3) -> (d2, d1, d0, d3)>} : tensor<8x128x1x1xf16> -> tensor<1x128x8x1xf16>
+  %MatMul_82_71 = IE.Convolution(%MatMul_82_70, %MatMul_82) {dilations = [1, 1], pads_begin = [0, 0], pads_end = [0, 0], strides = [1, 1]} : tensor<1x128x8x1xf16>, tensor<256x128x1x1xf16> -> tensor<1x256x8x1xf16>
+  %MatMul_82_72 = IE.Transpose(%MatMul_82_71) {order_value = affine_map<(d0, d1, d2, d3) -> (d2, d1, d0, d3)>} : tensor<1x256x8x1xf16> -> tensor<8x256x1x1xf16>
+  %Multiply_85 = IE.AffineReshape(%MatMul_82_72) {dim_mapping = [[0, 1, 2], [3], [3], [3]], shape_value = [1, 1, 8, 256]} : tensor<8x256x1x1xf16> -> tensor<1x1x8x256xf16>
+  %Multiply_85_73 = IE.Multiply(%Multiply_84_69, %Multiply_85) {auto_broadcast = #IE.auto_broadcast_type<NUMPY>} : tensor<1x1x8x256xf16>, tensor<1x1x8x256xf16> -> tensor<1x1x8x256xf16>
+  %MatMul_87_74 = IE.AffineReshape(%Multiply_85_73) {dim_mapping = [[0], [0], [0], [1, 2, 3]], shape_value = [8, 256, 1, 1]} : tensor<1x1x8x256xf16> -> tensor<8x256x1x1xf16>
+  %MatMul_87_75 = IE.Transpose(%MatMul_87_74) {order_value = affine_map<(d0, d1, d2, d3) -> (d2, d1, d0, d3)>} : tensor<8x256x1x1xf16> -> tensor<1x256x8x1xf16>
+  %MatMul_87_76 = IE.Convolution(%MatMul_87_75, %MatMul_87) {dilations = [1, 1], pads_begin = [0, 0], pads_end = [0, 0], strides = [1, 1]} : tensor<1x256x8x1xf16>, tensor<128x256x1x1xf16> -> tensor<1x128x8x1xf16>
+  %MatMul_87_77 = IE.Transpose(%MatMul_87_76) {order_value = affine_map<(d0, d1, d2, d3) -> (d2, d1, d0, d3)>} : tensor<1x128x8x1xf16> -> tensor<8x128x1x1xf16>
+  %res_ffn_1 = IE.AffineReshape(%MatMul_87_77) {dim_mapping = [[0, 1, 2], [3], [3], [3]], shape_value = [1, 1, 8, 128]} : tensor<8x128x1x1xf16> -> tensor<1x1x8x128xf16>
+  %res_ffn_1_78 = IE.Add(%res_attn_1_64, %res_ffn_1) {auto_broadcast = #IE.auto_broadcast_type<NUMPY>} : tensor<1x1x8x128xf16>, tensor<1x1x8x128xf16> -> tensor<1x1x8x128xf16>
+  %lm_head_79 = IE.AffineReshape(%res_ffn_1_78) {dim_mapping = [[0], [0], [0], [1, 2, 3]], shape_value = [8, 128, 1, 1]} : tensor<1x1x8x128xf16> -> tensor<8x128x1x1xf16>
+  %lm_head_80 = IE.Transpose(%lm_head_79) {order_value = affine_map<(d0, d1, d2, d3) -> (d2, d1, d0, d3)>} : tensor<8x128x1x1xf16> -> tensor<1x128x8x1xf16>
+  %lm_head_81 = IE.Convolution(%lm_head_80, %lm_head) {dilations = [1, 1], pads_begin = [0, 0], pads_end = [0, 0], strides = [1, 1]} : tensor<1x128x8x1xf16>, tensor<96x128x1x1xf16> -> tensor<1x96x8x1xf16>
+  %lm_head_82 = IE.Transpose(%lm_head_81) {order_value = affine_map<(d0, d1, d2, d3) -> (d2, d1, d0, d3)>} : tensor<1x96x8x1xf16> -> tensor<8x96x1x1xf16>
+  %lm_head_83 = IE.AffineReshape(%lm_head_82) {dim_mapping = [[0], [1], [1], [1]], shape_value = [8, 96]} : tensor<8x96x1x1xf16> -> tensor<8x96xf16>
+  return %lm_head_83 : tensor<8x96xf16>
+}
+

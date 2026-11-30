@@ -410,11 +410,104 @@ fn padding_filter(
     create_or_fold_expand(rw, op, &loc, filter, vec![0; pads_end.len()], pads_end)
 }
 
+/// expand_utils.cpp:133-163 `generateZeroConst` — a zero-filled
+/// const.Declare of the pad shape (the substrate records the content as
+/// the zeroed byte window under BOTH content attr spellings — the
+/// pass-materialized-const convention).
+fn generate_zero_const(
+    rw: &mut PatternRewriter,
+    anchor: OpId,
+    loc: &str,
+    filter_ty: &crate::vpux::ir::types::NdType,
+    pad_shape: Vec<i64>,
+) -> ValueId {
+    let rank = pad_shape.len();
+    let ty = crate::vpux::ir::types::NdType::new(
+        crate::vpux::ir::types::Shape(pad_shape),
+        crate::vpux::ir::types::DimsOrder::from_num_dims(rank),
+        filter_ty.elem_type,
+        filter_ty.mem_kind,
+    );
+    let byte_len = ((ty.num_elements().max(0) as u64)
+        * ((filter_ty.elem_type.bit_width() as u64 + 7) / 8)) as usize;
+    let zero_bytes = vec![0u8; byte_len];
+    let new = rw.create_before(anchor, OpName::new("const", "Declare"), vec![], vec![ty]);
+    rw.ctx.op_mut(new).loc = Some(loc.to_string());
+    rw.ctx
+        .set_attr(new, "content", Attribute::Bytes(zero_bytes.clone()));
+    rw.ctx
+        .set_attr(new, "content_bytes", Attribute::Bytes(zero_bytes));
+    rw.ctx.op(new).results[0]
+}
+
+/// expand_utils.cpp:164-193 `concatWithZeroConst` — the non-const
+/// filter's IC pad as zero consts concatenated around it (the pad
+/// BEFORE the filter = the conv input Slice's channel offset).
+fn concat_with_zero_const(
+    rw: &mut PatternRewriter,
+    anchor: OpId,
+    filter: ValueId,
+    total_ic_pad: i64,
+    slice_channel_offset: i64,
+) -> ValueId {
+    let filter_ty = rw.ctx.value(filter).ty.clone();
+    let filter_shape = filter_ty.shape.raw().to_vec();
+    // :174-186 — the pad split at the slice offset
+    let (first_ic, second_ic) = if slice_channel_offset <= total_ic_pad {
+        (slice_channel_offset, total_ic_pad - slice_channel_offset)
+    } else {
+        (total_ic_pad, 0)
+    };
+    let loc = rw.ctx.op(anchor).loc.clone().unwrap_or_default();
+    let mut concat_inputs: Vec<ValueId> = Vec::new();
+    if first_ic > 0 {
+        let mut shape = filter_shape.clone();
+        shape[1] = first_ic;
+        concat_inputs.push(generate_zero_const(rw, anchor, &loc, &filter_ty, shape));
+    }
+    concat_inputs.push(filter);
+    if second_ic != 0 {
+        let mut shape = filter_shape.clone();
+        shape[1] = second_ic;
+        concat_inputs.push(generate_zero_const(rw, anchor, &loc, &filter_ty, shape));
+    }
+    // IE::ConcatOp::create(loc, inputs, Dims4D::Filter::IC) — the axis-1
+    // concat (the substrate's per_axis form)
+    let mut out_shape = filter_shape;
+    out_shape[1] = concat_inputs
+        .iter()
+        .map(|&v| rw.ctx.value(v).ty.shape.raw()[1])
+        .sum();
+    let out_ty = crate::vpux::ir::types::NdType::new(
+        crate::vpux::ir::types::Shape(out_shape),
+        crate::vpux::ir::types::DimsOrder::from_num_dims(filter_ty.shape.rank()),
+        filter_ty.elem_type,
+        filter_ty.mem_kind,
+    );
+    let concat = rw.create_before(
+        anchor,
+        OpName::new("IE", "Concat"),
+        concat_inputs,
+        vec![out_ty],
+    );
+    rw.ctx.op_mut(concat).loc = Some(loc);
+    rw.ctx.set_attr(
+        concat,
+        "per_axis",
+        Attribute::Int {
+            value: 1,
+            width: 64,
+        },
+    );
+    rw.ctx.op(concat).results[0]
+}
+
 /// expand_utils.cpp:196-250 padConvFilter — the conv filter padding.
 /// The corpus path (a const filter, or OC-only padding) is
 /// paddingFilter; the non-const IC paths build IE.Concat with zero
-/// consts (concatWithZeroConst :164-193) — recorded loud for the
-/// corpus-free general case.
+/// consts (concatWithZeroConst :164-193) — TRANSLATED (round 4): the
+/// 232 un-batching lands the non-const qk/pv filters on this path (the
+/// round-2 IC-pad blocker).
 fn pad_conv_filter(
     rw: &mut PatternRewriter,
     op: OpId,
@@ -433,11 +526,47 @@ fn pad_conv_filter(
     let is_const = def
         .map(|d| rw.ctx.op(d).name == OpName::new("const", "Declare"))
         .unwrap_or(false);
-    if !is_const && in_chan_pad_end != 0 {
-        return Err(
-            "padConvFilter: the non-const IC-padding paths (concatWithZeroConst) are not translated"
-                .into(),
+    // :229-234 — the conv input's defining Slice carries the channel
+    // offset the zero pads must align to
+    let slice_channel_offset = {
+        let input = rw.ctx.op(op).operands[0];
+        match rw.ctx.defining_op(input) {
+            Some(d) if rw.ctx.op(d).name == OpName::new("IE", "Slice") => rw
+                .ctx
+                .get_attr(d, "static_offsets")
+                .and_then(|a| a.as_int_array())
+                .map(|v| v[1])
+                .unwrap_or(0),
+            _ => 0,
+        }
+    };
+    if !is_const && in_chan_pad_end != 0 && out_chan_pad_end == 0 {
+        // :234-237 — the 1-dim expand for a non-const filter
+        return Ok(concat_with_zero_const(
+            rw,
+            op,
+            filter,
+            in_chan_pad_end,
+            slice_channel_offset,
+        ));
+    }
+    if !is_const && in_chan_pad_end != 0 && out_chan_pad_end != 0 {
+        // :238-252 — the 2-dim expand: the IC concat, then the OC expand
+        let padded1 = concat_with_zero_const(rw, op, filter, in_chan_pad_end, slice_channel_offset);
+        let mut pads_oc = vec![0i64; filter_ty.shape.rank()];
+        pads_oc[0] = out_chan_pad_end;
+        let loc = format!(
+            "{}.pad_filter",
+            rw.ctx.op(op).loc.clone().unwrap_or_default()
         );
+        return Ok(create_or_fold_expand(
+            rw,
+            op,
+            &loc,
+            padded1,
+            vec![0; pads_oc.len()],
+            pads_oc,
+        ));
     }
     Ok(padding_filter(rw, op, filter, pads_end))
 }

@@ -2315,3 +2315,52 @@ pre-fusion copy chain adds the +1 barrier (rope 5 vs 4; ours[1..] ==
 the golden's table) — FuseLastCopy/OptimizeDMACopies/OptimizeCopies
 (the loud tail gaps) own it; the wave-11 managedBarrier byte gate
 regresses to form-modulo-the-named-residual until they land.
+
+
+## Stage 25-r4 — the dump-derived round 4: ConvertBatchedLayerTo1N lands, the MemPermute collapse re-owned to the MemPermute canonicalization patterns, the IC-pad blocker resolves (branch stage25-r4)
+
+- **ConvertBatchedLayerTo1N 1:1** (member 232, convert_batched_layer_
+  to_1n.cpp 751 l — the zdec2 root owner the round-3 bisect
+  identified): the full applyPartialConversion structure — the ten
+  dynamically-legal classes with every gate cited, the
+  BaseLayerConverter generic transpose path (the dimPos-swap perm,
+  the value-keyed IRMapping, per-family inferReturnTypes, the output
+  transpose), the eltwise/pool/implicit/conv-input==filter
+  layer-specific arms; the GroupConv route LOUD (no corpus form).
+  Verified against the live before/after pair at the exact position:
+  T 6→40, all 17 FC-route convs wrapped in the (d2,d1,d0,d3) pairs.
+  With propagate-transpose wired at its PINNED position (the wave-6
+  oracle omission corrected), our T entering t2pc is 28 — the
+  reference's own number.
+- **THE MEMPERMUTE COLLAPSE RE-OWNED**: IE.MemPermuteOp::
+  getCanonicalizationPatterns (mem_permute.cpp:706-712) —
+  FuseMemPermutes / FusePermCastAndMemPerm /
+  FuseMemPermuteAndPermuteQuantize / ConvertToPermuteCast + the
+  identity fold — translated into the canonicalizer. The live dump
+  chain proves THESE patterns (not the positioning passes) own the
+  reference's MP 46→6 / PC 24→31 collapse at the :311 canonicalizer;
+  ours: MP 48→6 / PC 24→31, the reference's exact exit numbers.
+  MovePermutePostEltwise / ThroughEltwise / AdjustAroundOp are
+  dump-proven no-ops on zdec2; PropagateMemPermuteBeforeOp (2 qk
+  chains) + MemPermuteProcessing (the final MP 6→2 / PC 31→37) are
+  the round-5 head items.
+- **AdjustConvolutionInputShape 1:1** (member 278, 1547 l): the
+  corpus surface ReshapeConvInput<Convolution> — the AR→conv→AR H/W
+  wrap on all 17 zdec2 convs (AR 27→61, live-pair-verified). The
+  softmax search is OPTION-GATED OFF at the IE position
+  (preferredSpatialAlignment==4 — the round-2 "softmax machinery"
+  attribution corrected: the softmax forms pre-exist the pass); the
+  tile search needs numTiles>1 (the target is 1 tile).
+- **THE QK/PV IC-PAD BLOCKER RESOLVED**: concatWithZeroConst +
+  generateZeroConst + the two non-const padConvFilter arms
+  (expand_utils.cpp:133-252) translated — the non-const filters pad
+  through 2 zero-const Concats (the reference's exact count).
+- Round-3 finding corrections recorded: the "R=0 entering
+  ConvertToMemPermute" was a per-section miscount (true: R=46/PC 24/
+  PQ 2); the MemPermute tail re-owned twice now lands on the
+  canonicalization patterns.
+- The oracle re-pinned with the round-4 stages (13e, 14a, 23b-23o)
+  and per-section derivation comments; the wave-4 translated-subset
+  count 47→49. Report: docs/vpux-dump-round4-report.md. 792 lib tests
+  green, fmt, zeolite blob sha256 795525b2..c96 unchanged, goldens
+  untouched.

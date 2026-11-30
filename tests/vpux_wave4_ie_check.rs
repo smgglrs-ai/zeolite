@@ -838,8 +838,11 @@ fn pinned_pipeline_reaches_the_recorded_gaps_in_order() {
     // ROUND 3: the AdjustForVU gap splits — the member-165 rewriter
     // executor's fuse-activation-ops set becomes a PASS + the tail
     // canonicalizers at members 169/171 = 45; + OptimizeSliceExpand at
-    // its two expansion-builder sites (members 276/281) = 47
-    assert_eq!(translated, 47, "the translated subset shrank");
+    // its two expansion-builder sites (members 276/281) = 47; THE
+    // DUMP-DERIVED ROUND 4: ConvertBatchedLayerTo1N (member 232, the
+    // zdec2 root owner) + AdjustConvolutionInputShape (member 278, the
+    // H/W wrap) = 49
+    assert_eq!(translated, 49, "the translated subset shrank");
     // the pinned prefix order (NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198)
     assert_eq!(
         &names[..4],

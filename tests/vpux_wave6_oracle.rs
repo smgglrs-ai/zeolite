@@ -126,9 +126,26 @@ fn stages() -> Vec<(&'static str, Box<dyn Pass>)> {
             "13d-fuse-activation-ops",
             Box::new(zeolite::vpux::passes::fuse_activation_ops::FuseActivationOpsPass),
         ),
+        // THE DUMP-DERIVED ROUND 4 stage: member 232
+        // (ConvertBatchedLayerTo1N — the zdec2 root owner; the live
+        // before/after pair at the exact position shows T 6->40, all 17
+        // FC-route convs wrapped in the (d2,d1,d0,d3) transpose pairs)
+        (
+            "13e-convert-batched-layer-to-1n",
+            Box::new(zeolite::vpux::passes::convert_batched_layer_to_1n::ConvertBatchedLayerTo1NPass),
+        ),
         (
             "14-propagate-affine-reshape",
             Box::new(zeolite::vpux::passes::propagate_affine_reshape::PropagateAffineReshapePass),
+        ),
+        // member 241 — propagate-transpose at its PINNED position in
+        // buildAdjustLayoutPipeline (pipelines.cpp:221, right after PAR
+        // at :220); a corpus no-op when the wave-6 stage list was pinned
+        // (T was 6), the 232 population is what the reference's own run
+        // shapes (its T 40 enters this pass)
+        (
+            "14a-propagate-transpose",
+            Box::new(zeolite::vpux::passes::propagate_transpose::PropagateTransposePass),
         ),
         ("15-canon-adjustlayout", Box::new(CanonicalizerPass)),
         ("16-transpose-to-permute-cast", Box::new(TransposeToPermuteCastPass)),
@@ -150,6 +167,49 @@ fn stages() -> Vec<(&'static str, Box<dyn Pass>)> {
             "23-convert-to-mem-permute",
             Box::new(zeolite::vpux::passes::convert_to_mem_permute::ConvertToMemPermutePass),
         ),
+        // THE DUMP-DERIVED ROUND 4 tail stages: the MemPermutePositioning
+        // + ExpandAndOptimizeActivationChannels translated members in
+        // their pinned order (ie.rs), which the wave-6 list skipped
+        // (they were no-ops on the pre-232 population). The :311
+        // canonicalizer is where the reference's MemPermute population
+        // collapses (MP 46 -> 6 — the MemPermuteOp canonicalization
+        // patterns, mem_permute.cpp:706-712, landed this round).
+        ("23b-canon-positioning", Box::new(CanonicalizerPass)),
+        (
+            "23c-propagate-mem-permute-through-softmax",
+            Box::new(
+                zeolite::vpux::passes::propagate_mem_permute_through_softmax::PropagateMemPermuteThroughSoftMaxPass,
+            ),
+        ),
+        ("23d-canon-positioning2", Box::new(CanonicalizerPass)),
+        ("23e-canon-positioning3", Box::new(CanonicalizerPass)),
+        ("23f-cse-positioning", Box::new(zeolite::vpux::passes::ie::CsePass)),
+        (
+            "23g-expand-activation-channels",
+            Box::new(zeolite::vpux::passes::expand_activation_channels::ExpandActivationChannelsPass),
+        ),
+        ("23h-canon-expansion", Box::new(CanonicalizerPass)),
+        (
+            "23i-optimize-slice-expand",
+            Box::new(zeolite::vpux::passes::optimize_slice_expand::OptimizeSliceExpandPass),
+        ),
+        (
+            "23j-adjust-convolution-input-shape",
+            Box::new(
+                zeolite::vpux::passes::adjust_convolution_input_shape::AdjustConvolutionInputShapePass,
+            ),
+        ),
+        ("23k-canon-expansion2", Box::new(CanonicalizerPass)),
+        (
+            "23l-optimize-slice-expand-2",
+            Box::new(zeolite::vpux::passes::optimize_slice_expand::OptimizeSliceExpandPass),
+        ),
+        ("23m-cse-expansion", Box::new(zeolite::vpux::passes::ie::CsePass)),
+        (
+            "23n-propagate-affine-reshape-2nd",
+            Box::new(zeolite::vpux::passes::propagate_affine_reshape::PropagateAffineReshapePass),
+        ),
+        ("23o-canon-expansion3", Box::new(CanonicalizerPass)),
         (
             "24-convert-ie-to-vpu-nce",
             Box::new(
@@ -183,7 +243,31 @@ fn build_characterization() -> String {
     out.push_str("# IE.FullyConnected at 07b) and 10b (convert-fc-to-conv, member 106 —\n");
     out.push_str("# every FullyConnected becomes a 1x1 Convolution).\n");
     out.push_str("#\n");
+    out.push_str("# THE DUMP-DERIVED ROUND 4 stages: 13e (member 232\n");
+    out.push_str("# ConvertBatchedLayerTo1N — the zdec2 root owner; the live pair at the\n");
+    out.push_str("# exact position: T 6->40, all 17 FC-route convs in (d2,d1,d0,d3)\n");
+    out.push_str("# transpose pairs, AR 51 unchanged), 14a (propagate-transpose at its\n");
+    out.push_str("# PINNED position between PAR and the :223 canonicalizer — the wave-6\n");
+    out.push_str("# list omission corrected; with it our T entering t2pc is 28, the\n");
+    out.push_str("# reference's own number), and the 23b-23o positioning/expansion\n");
+    out.push_str("# tail. THE ROUND-4 MEMPERMUTE COLLAPSE (per-section dump counts:\n");
+    out.push_str("# the reference enters the :311 canonicalizer with MP 46 / PC 24 /\n");
+    out.push_str("# PQ 2 and leaves it at MP 6 / PC 31 — the MemPermuteOp\n");
+    out.push_str("# canonicalization patterns own the collapse, NOT the positioning\n");
+    out.push_str("# passes; ours: MP 48 -> 6 / PC 24 -> 31, the same exit). The\n");
+    out.push_str("# qk/pv IC-pad blocker RESOLVED at 23g (the non-const\n");
+    out.push_str("# concatWithZeroConst path; 2 Concats = the reference's count) and\n");
+    out.push_str("# the H/W wrap lands at 23j (AR 31->65, the reference's +34).\n");
+    out.push_str("# 24 on zdec2 STAGE-FAILS at PermuteQuantizeToNCEPermute (a\n");
+    out.push_str("# cross-tree conversion/ gap — the reference's own tail eliminates\n");
+    out.push_str("# the 2 PQs before ConvertIEToVPUNCE; the round-5 residual list\n");
+    out.push_str("# owns the remaining MP 6->2 / PQ 2->0 / AR 59->43 collapse).\n");
+    out.push_str("#\n");
     out.push_str("# 25-convert-layers-to-vpu: a STAGE-FAILED line is a recorded cross-tree\n");
+    out.push_str("# gap (the conversion/ backend the parallel agent owns — zdec2's\n");
+    out.push_str("# IE.ShapeCast has no VPU rename there yet); the line regenerates\n");
+    out.push_str("# with the real inventory the day the rename lands.\n");
+    out.push_str("#\n");
     out.push_str("# gap (the conversion/ backend the parallel agent owns — zdec2's\n");
     out.push_str("# IE.ShapeCast has no VPU rename there yet); the line regenerates\n");
     out.push_str("# with the real inventory the day the rename lands.\n");
