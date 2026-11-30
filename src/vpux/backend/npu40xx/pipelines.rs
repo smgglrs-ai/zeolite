@@ -97,13 +97,13 @@ impl Default for Arch40xxDefaultHwOptions {
 /// scheduler entry + the static DDR allocation.
 pub fn build_memory_allocation_pipeline(options: &Arch40xxDefaultHwOptions) -> Vec<BackendEntry> {
     let mut v = vec![
-        // :36-44 FeasibleAllocation — the translated wave-3/5 scheduler
-        // surface (core/feasible_memory_scheduler.cpp) is its engine; the
-        // PASS wrapper is the gap.
-        gap(
-            "VPUIP.FeasibleAllocation",
-            "dialect/VPUIP/transforms/passes/feasible_allocation.cpp + core/feasible_memory_scheduler.cpp (the wave-3/5 translated scheduler is the engine; the pass wrapper + linear-scan/alloc emit are the gap)",
-        ),
+        // :36-44 FeasibleAllocation (TRANSLATED, corpus-scoped — the
+        // CMX workspace owner: the sortUsedBuffers linear-scan order +
+        // the MemRefAllocRewrite; the spilling/eviction/cycle arms are
+        // the recorded corpus-unreached surface)
+        BackendEntry::Pass(Box::new(
+            crate::vpux::backend::vpux_ip::feasible_allocation::FeasibleAllocationPass,
+        )),
     ];
     // :46-48 — PrintNNCacheStatistics gated on enablePrintStatistics (off)
     // :50-52 — AdjustSpillSize gated on enableCompressActivationSpill (off)

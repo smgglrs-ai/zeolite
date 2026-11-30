@@ -151,7 +151,7 @@
 23q-convert-mem-permute-to-op: IE.Add=4 IE.AffineReshape=47 IE.Concat=2 IE.Convolution=17 IE.Expand=2 IE.Gather=1 IE.MaxPool=2 IE.MemPermute=2 IE.Multiply=2 IE.PermuteCast=37 IE.RoPE=4 IE.ShapeCast=11 IE.SoftMax=2 IE.Split=2 IE.Swish=2 const.Declare=16 
 23r-canon-exit: IE.Add=4 IE.AffineReshape=47 IE.Concat=2 IE.Convolution=17 IE.Expand=2 IE.Gather=1 IE.MaxPool=2 IE.MemPermute=2 IE.Multiply=2 IE.PermuteCast=37 IE.RoPE=4 IE.ShapeCast=11 IE.SoftMax=2 IE.Split=2 IE.Swish=2 const.Declare=16 
 24-convert-ie-to-vpu-nce: IE.AffineReshape=47 IE.Concat=2 IE.Expand=2 IE.Gather=1 IE.MaxPool=2 IE.MemPermute=2 IE.Multiply=2 IE.PermuteCast=37 IE.RoPE=4 IE.ShapeCast=11 IE.SoftMax=2 IE.Split=2 IE.Swish=2 VPU.NCEConvolution=17 VPU.NCEEltwise=4 const.Declare=33 
-25-convert-layers-to-vpu: STAGE-FAILED: pass ConvertLayers2VPU failed: failed to legalize operation 'IE.MaxPool' that was explicitly marked illegal
+25-convert-layers-to-vpu: STAGE-FAILED: pass ConvertLayers2VPU failed: failed to legalize operation 'IE.Concat' that was explicitly marked illegal
 26-vpu-default-hw-prefix-skip: IE.AffineReshape=47 IE.Concat=2 IE.Expand=2 IE.Gather=1 IE.MaxPool=2 IE.MemPermute=2 IE.Multiply=2 IE.PermuteCast=37 IE.RoPE=4 IE.ShapeCast=11 IE.SoftMax=2 IE.Split=2 IE.Swish=2 VPU.Copy=80 VPU.NCEConvolution=17 VPU.NCEEltwise=4 const.Declare=33 
 27-one-shot-bufferize-vpu2vpuip: BLOCKED OneShotBufferizeVPU2VPUIP — no buffer for the result of 'IE.AffineReshape' at 'Some(".as_fc.output_reshape")' — its producer was not bufferized (mlir would createAlloc here; unreachable on the corpus — see the module doc)
 == zattn-m4

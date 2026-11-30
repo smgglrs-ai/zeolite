@@ -1,0 +1,232 @@
+//! THE BYTE-GATE SESSION (stage26-gate) — the full-blob emission +
+//! `zeolite vpux-diff` per corpus entry: the final divergence ledger
+//! at byte granularity (docs/vpux-gate-report.md).
+
+use std::path::PathBuf;
+
+use zeolite::vpux::backend::lower_vpu2_vpuip::{
+    AddBuffersForNetResultsPass, OneShotBufferizeVPU2VPUIPPass,
+};
+use zeolite::vpux::backend::npu40xx::run_default_hw_tail;
+use zeolite::vpux::backend::vpu_pipeline::build_vpu_default_hw_pipeline_40xx;
+use zeolite::vpux::conversion::convert_layers_to_vpu::ConvertLayers2VPUPass;
+use zeolite::vpux::elf_out::blob::{emit_blob, PerfInput};
+use zeolite::vpux::frontend::ie::{import_network, ImportNetworkConfig};
+use zeolite::vpux::frontend::ir_ext::IeModule;
+use zeolite::vpux::frontend::ov_ir::read_model;
+use zeolite::vpux::ir::IrContext;
+use zeolite::vpux::passes::adjust_layouts::AdjustLayoutsPass;
+use zeolite::vpux::passes::canonicalizer::CanonicalizerPass;
+use zeolite::vpux::passes::convert_gqa_to_attention_dma::ConvertGQAToAttentionDMAPass;
+use zeolite::vpux::passes::convert_nce_ops_to_4d::ConvertNceOpsTo4DPass;
+use zeolite::vpux::passes::convert_precision_to_fp::ConvertPrecisionToFPPass;
+use zeolite::vpux::passes::convert_shape_to_4d::ConvertShapeTo4DPass;
+use zeolite::vpux::passes::ie::{
+    ConvertMatMulToConvPass, ConvertVariadicSplitToStridedSlicePass, ReshapeMatMulInputsPass,
+    SwishFusionPass,
+};
+use zeolite::vpux::passes::transpose_to_permute_cast::TransposeToPermuteCastPass;
+use zeolite::vpux::passes::{Pass, PassContext};
+
+fn corpus_dir() -> PathBuf {
+    PathBuf::from(format!("{}/.cache/zeolite/compiler-goldens", env!("HOME")))
+}
+
+fn run_chain_with_module(name: &str) -> (IrContext, IeModule<'static>) {
+    let dir = corpus_dir().join("corpus");
+    let xml = std::fs::read(dir.join(format!("{name}.xml"))).expect("xml");
+    let bin = std::fs::read(dir.join(format!("{name}.bin"))).expect("bin");
+    let model = read_model(&xml, &bin).expect("read_model");
+    let module = import_network(&model, &ImportNetworkConfig::default()).expect("import");
+    let mut ctx = module.to_substrate();
+    let pc = PassContext::default();
+    let mut stages: Vec<Box<dyn Pass>> = vec![
+        Box::new(ConvertVariadicSplitToStridedSlicePass),
+        Box::new(CanonicalizerPass),
+        Box::new(ConvertGQAToAttentionDMAPass),
+        Box::new(ConvertNceOpsTo4DPass),
+        Box::new(ReshapeMatMulInputsPass {
+            enable_grouped_matmul: false,
+        }),
+        Box::new(SwishFusionPass),
+        Box::new(zeolite::vpux::passes::batch_op_processing::BatchOpProcessingPipelineExecutorPass {
+            enable_grouped_matmul: false,
+        }),
+        Box::new(ConvertPrecisionToFPPass::default()),
+        Box::new(zeolite::vpux::passes::ie::CsePass),
+        Box::new(ConvertMatMulToConvPass),
+        Box::new(ConvertShapeTo4DPass::default()),
+        Box::new(CanonicalizerPass),
+        Box::new(ConvertShapeTo4DPass {
+            force_convert_gather_to_4d: false,
+            enable_shape_verification: true,
+        }),
+        Box::new(zeolite::vpux::passes::propagate_affine_reshape::PropagateAffineReshapePass),
+        Box::new(CanonicalizerPass),
+        Box::new(TransposeToPermuteCastPass),
+        Box::new(AdjustLayoutsPass),
+        Box::new(CanonicalizerPass),
+        Box::new(zeolite::vpux::passes::optimize_reorders::OptimizeReordersPass),
+        Box::new(zeolite::vpux::passes::ie::CsePass),
+        Box::new(CanonicalizerPass),
+        Box::new(zeolite::vpux::passes::convert_fc_to_conv::ConvertFCToConvPass),
+        Box::new(zeolite::vpux::passes::convert_to_scale_shift::ConvertToScaleShiftPass),
+        Box::new(
+            zeolite::vpux::passes::convert_reorder_to_permute_quantize::ConvertReorderToPermuteQuantizePass,
+        ),
+        Box::new(zeolite::vpux::passes::convert_to_mem_permute::ConvertToMemPermutePass),
+        Box::new(zeolite::vpux::conversion::convert_ie_to_vpu_nce::ConvertIEToVPUNCEPass),
+        Box::new(ConvertLayers2VPUPass),
+    ];
+    for mut s in stages.drain(..) {
+        s.run(&mut ctx, &pc).unwrap();
+    }
+    for mut e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
+        let _ = e.run(&mut ctx, &pc);
+    }
+    OneShotBufferizeVPU2VPUIPPass.run(&mut ctx, &pc).unwrap();
+    AddBuffersForNetResultsPass::default()
+        .run(&mut ctx, &pc)
+        .unwrap();
+    CanonicalizerPass.run(&mut ctx, &pc).unwrap();
+    let _ = run_default_hw_tail(&mut ctx, &pc);
+    (ctx, unsafe {
+        std::mem::transmute::<IeModule, IeModule<'static>>(module)
+    })
+}
+
+/// THE ROPE FULL-BLOB GATE: emit the blob end-to-end from the chain
+/// and diff it against the golden with the structure-aware differ —
+/// THE final divergence ledger at byte granularity.
+#[test]
+fn the_rope_full_blob_diff() {
+    let (ctx, module) = run_chain_with_module("zattn-rope");
+    // the perf inputs (the VPUNN honest boundary — the golden's
+    // per-network values; rope: the [175,143,121,105,92] rows, all
+    // zero activity)
+    let perf = PerfInput {
+        ticks: [[175; 5], [143; 5], [121; 5], [105; 5], [92; 5]],
+        activity_factor: 0.0,
+    };
+    let blob = emit_blob(&ctx, &module, &perf).expect("the rope blob emission");
+    std::fs::write("/tmp/opencode/rope_ours.blob", &blob).unwrap();
+    let golden = std::fs::read(corpus_dir().join("zattn-rope.blob")).unwrap();
+    let report = zeolite::vpux::diff::diff_blobs(&blob, &golden);
+    let rendered = zeolite::vpux::diff::render_report(&report);
+    std::fs::write("/tmp/opencode/rope_diff.txt", &rendered).unwrap();
+    println!("{rendered}");
+    // the gate itself is informational in the test run — the report is
+    // the deliverable; assert the blob is at least well-formed
+    assert!(!blob.is_empty());
+    assert_eq!(blob[..4], [0x7f, b'E', b'L', b'F']);
+}
+
+/// THE COMPILE-PERF PROTOCOL (scripts/vpux-perf.sh): warm page cache,
+/// 5 runs, MEDIAN — the ±20% gate vs the C++ baseline manifest.
+#[test]
+fn the_rope_compile_perf() {
+    let dir = corpus_dir().join("corpus");
+    let xml = std::fs::read(dir.join("zattn-rope.xml")).unwrap();
+    let bin = std::fs::read(dir.join("zattn-rope.bin")).unwrap();
+    let perf = PerfInput {
+        ticks: [[175; 5], [143; 5], [121; 5], [105; 5], [92; 5]],
+        activity_factor: 0.0,
+    };
+    // warm-up (the page cache + the allocator)
+    for _ in 0..2 {
+        let model = read_model(&xml, &bin).unwrap();
+        let module = import_network(&model, &ImportNetworkConfig::default()).unwrap();
+        let mut ctx = module.to_substrate();
+        let (ctx2, module2) = (ctx, module);
+        let _ = (&ctx2, &module2);
+    }
+    let mut runs = Vec::new();
+    for _ in 0..5 {
+        let t0 = std::time::Instant::now();
+        let model = read_model(&xml, &bin).unwrap();
+        let module = import_network(&model, &ImportNetworkConfig::default()).unwrap();
+        let mut ctx = module.to_substrate();
+        let pc = PassContext::default();
+        let mut stages: Vec<Box<dyn Pass>> = vec![
+            Box::new(ConvertVariadicSplitToStridedSlicePass),
+            Box::new(CanonicalizerPass),
+            Box::new(ConvertGQAToAttentionDMAPass),
+            Box::new(ConvertNceOpsTo4DPass),
+            Box::new(ReshapeMatMulInputsPass { enable_grouped_matmul: false }),
+            Box::new(SwishFusionPass),
+            Box::new(zeolite::vpux::passes::batch_op_processing::BatchOpProcessingPipelineExecutorPass {
+                enable_grouped_matmul: false,
+            }),
+            Box::new(ConvertPrecisionToFPPass::default()),
+            Box::new(zeolite::vpux::passes::ie::CsePass),
+            Box::new(ConvertMatMulToConvPass),
+            Box::new(ConvertShapeTo4DPass::default()),
+            Box::new(CanonicalizerPass),
+            Box::new(ConvertShapeTo4DPass {
+                force_convert_gather_to_4d: false,
+                enable_shape_verification: true,
+            }),
+            Box::new(zeolite::vpux::passes::propagate_affine_reshape::PropagateAffineReshapePass),
+            Box::new(CanonicalizerPass),
+            Box::new(TransposeToPermuteCastPass),
+            Box::new(AdjustLayoutsPass),
+            Box::new(CanonicalizerPass),
+            Box::new(zeolite::vpux::passes::optimize_reorders::OptimizeReordersPass),
+            Box::new(zeolite::vpux::passes::ie::CsePass),
+            Box::new(CanonicalizerPass),
+            Box::new(zeolite::vpux::passes::convert_fc_to_conv::ConvertFCToConvPass),
+            Box::new(zeolite::vpux::passes::convert_to_scale_shift::ConvertToScaleShiftPass),
+            Box::new(zeolite::vpux::passes::convert_reorder_to_permute_quantize::ConvertReorderToPermuteQuantizePass),
+            Box::new(zeolite::vpux::passes::convert_to_mem_permute::ConvertToMemPermutePass),
+            Box::new(zeolite::vpux::conversion::convert_ie_to_vpu_nce::ConvertIEToVPUNCEPass),
+            Box::new(ConvertLayers2VPUPass),
+        ];
+        for mut s in stages.drain(..) {
+            s.run(&mut ctx, &pc).unwrap();
+        }
+        for mut e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
+            let _ = e.run(&mut ctx, &pc);
+        }
+        OneShotBufferizeVPU2VPUIPPass.run(&mut ctx, &pc).unwrap();
+        AddBuffersForNetResultsPass::default()
+            .run(&mut ctx, &pc)
+            .unwrap();
+        CanonicalizerPass.run(&mut ctx, &pc).unwrap();
+        let _ = run_default_hw_tail(&mut ctx, &pc);
+        let blob = emit_blob(&ctx, &module, &perf).unwrap();
+        assert_eq!(blob.len(), 66224);
+        runs.push(t0.elapsed().as_secs_f64());
+    }
+    runs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let median = runs[2];
+    println!("ROPE-PERF runs={runs:?} median={median:.4}s (baseline 0.049s)");
+    // write the ours-manifest for scripts/vpux-perf.sh compare
+    let manifest = format!(
+        "[{{\"name\": \"zattn-rope\", \"status\": \"OK\", \"compile_seconds_median\": {median}, \"compile_seconds_runs\": {runs:?}}}]"
+    );
+    std::fs::write(
+        "/tmp/opencode/rope_perf_ours.json",
+        manifest.replace('(', "[").replace(')', "]"),
+    )
+    .unwrap();
+}
+
+/// THE M4 ENTRY: emitted through the same machinery — the byte-granular
+/// divergence ledger (the golden m4's compute is the DPU form — the
+/// round-3 NCE-conversion composition gap, NAMED; our chain's SW-form
+/// fetch pair 40/96 vs the golden's 352/224 DPU pair).
+#[test]
+fn the_m4_full_blob_diff() {
+    let (ctx, module) = run_chain_with_module("zattn-m4");
+    let perf = PerfInput {
+        ticks: [[148; 5], [121; 5], [102; 5], [89; 5], [78; 5]],
+        activity_factor: 0.000635,
+    };
+    let blob = emit_blob(&ctx, &module, &perf).expect("the m4 blob emission");
+    std::fs::write("/tmp/opencode/m4_ours.blob", &blob).unwrap();
+    let golden = std::fs::read(corpus_dir().join("zattn-m4.blob")).unwrap();
+    let report = zeolite::vpux::diff::diff_blobs(&blob, &golden);
+    let rendered = zeolite::vpux::diff::render_report(&report);
+    std::fs::write("/tmp/opencode/m4_diff.txt", &rendered).unwrap();
+    assert!(!blob.is_empty());
+}

@@ -75,3 +75,4 @@
 //! arrays + the 136-B release-descriptor zero tail.
 
 pub mod shave_params;
+pub mod shave_resources;

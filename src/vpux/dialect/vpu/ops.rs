@@ -36,6 +36,9 @@ pub const PERMUTE_QUANTIZE: fn() -> OpName = || OpName::new("VPU", "PermuteQuant
 pub const LAYOUT_CAST: fn() -> OpName = || OpName::new("VPU", "LayoutCast");
 pub const EXPAND: fn() -> OpName = || OpName::new("VPU", "Expand");
 pub const SLICE: fn() -> OpName = || OpName::new("VPU", "Slice");
+pub const SCALE_SHIFT: fn() -> OpName = || OpName::new("VPU", "ScaleShift");
+pub const MAX_POOL: fn() -> OpName = || OpName::new("VPU", "MaxPool");
+pub const SHAPE_CAST: fn() -> OpName = || OpName::new("VPU", "ShapeCast");
 
 /// The NCE op names the ConvertIEToVPUNCE strategy dispatches on
 /// (NPU37XX/conversion/impl/convert_IE_to_VPU_NCE_strategy.cpp:78-85 —

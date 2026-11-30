@@ -223,7 +223,9 @@ mod tests {
     }
 }
 
+pub mod blob;
 pub mod content_sections;
+pub mod metadata_section;
 pub mod task_locations;
 pub mod task_sections;
 pub mod wlm_sections;

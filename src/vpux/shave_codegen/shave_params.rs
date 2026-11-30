@@ -26,20 +26,19 @@
 //!   NN_CMX=2 — getSwParamsLocationFromMemKind, sw_kernel_rewriter
 //!   :95-102: DDR->DDR, CMX_NN->NN_CMX)
 //!
-//! NAMED RESIDUALS on our chain (each with its owner):
-//! 1. **dataAddr** — the CMX workspace addresses (the golden's
-//!    0x40218000/0x40218400/0x40218500/0x40218200): our chain's SW
-//!    buffers are unallocated CMX memref allocs — the
-//!    FeasibleAllocation lineage gap (the same owner as the io-copy
-//!    dst words). Emitted as 0.
-//! 2. **the strides array values** — the golden rope's strides
-//!    ([16,16,16,16] on the [256,1,1,1] input but [16,8,8,8] on the
-//!    [128,1,1,1] cos/sin tables) do not follow the compact-stride
-//!    model this module derives from the IR (the reference's
-//!    `insertBinaryStridesIntoVector` unit-dim normalization,
-//!    VPUASM/utils.cpp:230-260 — the exact rule is the open decode).
-//!    Emitted as the compact memory-order strides with the divergence
-//!    named at the gate.
+//! The two fin-session residuals are CLOSED (this session):
+//! 1. **dataAddr** — the CMX workspace address: the SW buffers are
+//!    FeasibleAllocation's VPURT.DeclareBuffer results; the address =
+//!    the buffer's byte_offset + the CMX base 0x40200000 (the golden
+//!    rope's 0x40218000/0x40218400/0x40218500/0x40218200).
+//! 2. **the strides array values** — `insertBinaryStridesIntoVector`'s
+//!    unit-dim normalization DECODED (VPUASM/utils.cpp:214-250,
+//!    normalizeUnitDimStrides=true): innermost-to-outermost, a size-1
+//!    dim's stride = the inner normalized stride x the inner dim size
+//!    (subview-inherited strides are never multiplied by a loop
+//!    index), then the reversed write. The golden rope's arrays
+//!    ([16,4096,4096,4096] input/out, [16,2048,2048,2048] cos/sin)
+//!    reproduce exactly.
 
 use crate::vpux::ir::types::{ElemType, MemoryKind};
 use crate::vpux::ir::{IrContext, OpId};
@@ -94,6 +93,49 @@ fn kernel_tensors(ctx: &IrContext, task: OpId) -> Vec<crate::vpux::ir::ValueId> 
     inner.operands.clone()
 }
 
+/// The task's operands resolution — the dataAddr of a kernel tensor:
+/// a CMX DeclareBuffer resolves DIRECT (FeasibleAllocation's offset +
+/// the CMX base, set_cmx_symbol_value.cpp:49). A kernel operand that
+/// is a copy's RESULT resolves through the copy's destination buffer
+/// (the async-value forwarding: the kernel reads the buffer the io
+/// copy wrote — the operand chain NNDMA <- DeclareBuffer on the
+/// bufferized chain). Anything else is unresolvable (recorded).
+fn tensor_data_addr(ctx: &IrContext, v: crate::vpux::ir::ValueId) -> Option<u64> {
+    use crate::vpux::ir::ValueDef;
+    match ctx.value(v).def {
+        ValueDef::OpResult { op, .. } => {
+            let name = ctx.op(op).name.clone();
+            if name.dialect == "VPURT" && name.op == "DeclareBuffer" {
+                let section = ctx
+                    .get_attr(op, "section")
+                    .and_then(|a| a.as_str())
+                    .unwrap_or("");
+                let off = ctx
+                    .get_attr(op, "byte_offset")
+                    .and_then(|a| a.as_int())
+                    .unwrap_or(0);
+                if section.contains("CMX") {
+                    Some(crate::vpux::backend::vpux_ip::feasible_allocation::CMX_BASE + off as u64)
+                } else {
+                    None
+                }
+            } else if name.dialect == "VPUIP"
+                && matches!(name.op.as_str(), "NNDMA" | "Copy" | "SyncDMA")
+            {
+                // the copy's result aliases its destination buffer
+                tensor_data_addr(ctx, ctx.op(op).operands[1])
+            } else if name.dialect == "VPUIP" && name.op == "SW.Kernel" {
+                // the kernel's result aliases its output buffer (the
+                // last operand — ops.td:1135's output_buffs)
+                tensor_data_addr(ctx, *ctx.op(op).operands.last().unwrap())
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
 /// Compose the params blob for one SW.Kernel task.
 pub fn emit_shave_params(ctx: &IrContext, task: OpId) -> ShaveParams {
     let tensors = kernel_tensors(ctx, task);
@@ -109,8 +151,11 @@ pub fn emit_shave_params(ctx: &IrContext, task: OpId) -> ShaveParams {
     for (i, &v) in tensors.iter().enumerate() {
         let ty = &ctx.value(v).ty;
         let mut m = [0u8; 40];
-        // dataAddr — the NAMED CMX-workspace residual (0 on our chain)
-        m[0..8].copy_from_slice(&0u64.to_le_bytes());
+        // dataAddr — the tensor's CMX workspace address
+        // (FeasibleAllocation's DeclareBuffer offset + the CMX base;
+        // unresolvable buffers stay 0 with the gap named)
+        let addr = tensor_data_addr(ctx, v).unwrap_or(0);
+        m[0..8].copy_from_slice(&addr.to_le_bytes());
         m[8..12].copy_from_slice(&1u32.to_le_bytes()); // isStatic
         m[12..16].copy_from_slice(&(ty.shape.rank() as u32).to_le_bytes());
         // dimsAddr/stridesAddr: patched by the self-relative relocs
@@ -164,12 +209,30 @@ pub fn emit_shave_params(ctx: &IrContext, task: OpId) -> ShaveParams {
         for i in idxs {
             let ty = ctx.value(tensors[i]).ty.clone();
             strides_offsets[i] = data.len();
-            // the compact memory-order strides in bits, reversed to
-            // match the dims order (the NAMED-residual normalization
-            // question — see the module doc)
+            // insertBinaryStridesIntoVector (VPUASM/utils.cpp:214-250,
+            // normalizeUnitDimStrides = true — kernel_params_rewriter
+            // .cpp:38-45): the unit-dim normalization innermost ->
+            // outermost (a size-1 dim's stride becomes the inner
+            // normalized stride x the inner dim size — subview-inherited
+            // strides are never multiplied by a loop index), then the
+            // REVERSED write. Byte-proven on the golden rope: the
+            // [1,1,1,128] cos/sin tables carry [16,2048,2048,2048]
+            // (the compact model alone would give the same here; the
+            // normalization matters the moment a parent subview widens
+            // a unit-dim stride).
             let mem_strides = ty.get_mem_strides();
-            for s in mem_strides.iter().rev() {
-                data.extend_from_slice(&(*s as i64).to_le_bytes());
+            let mem_shape = ty.mem_shape();
+            let rank = mem_strides.len();
+            let mut normalized = vec![0i64; rank];
+            for i in (0..rank).rev() {
+                if mem_shape[i] == 1 && i + 1 < rank {
+                    normalized[i] = normalized[i + 1] * mem_shape[i + 1] as i64;
+                } else {
+                    normalized[i] = mem_strides[i] as i64;
+                }
+            }
+            for s in normalized.iter().rev() {
+                data.extend_from_slice(&s.to_le_bytes());
             }
         }
     }
@@ -181,8 +244,22 @@ pub fn emit_shave_params(ctx: &IrContext, task: OpId) -> ShaveParams {
     data.extend(std::iter::repeat(0u8).take(tail));
     // the self-relative relocations (the golden's
     // rela.shave.params.symtab — R_VPU_32 at each memref's
-    // dimsAddr/stridesAddr word)
-    for i in 0..n {
+    // dimsAddr/stridesAddr word; the golden's own ORDER: the input
+    // group's dims entries, then its strides entries, then the output
+    // group's dims + strides — mirroring the array layout)
+    for i in 0..inputs.len() {
+        relas.push(ParamsRela {
+            offset: (i * 40 + 16) as u64,
+            addend: dims_offsets[i] as i64,
+        });
+    }
+    for i in 0..inputs.len() {
+        relas.push(ParamsRela {
+            offset: (i * 40 + 20) as u64,
+            addend: strides_offsets[i] as i64,
+        });
+    }
+    for i in inputs.len()..n {
         relas.push(ParamsRela {
             offset: (i * 40 + 16) as u64,
             addend: dims_offsets[i] as i64,
@@ -198,12 +275,12 @@ pub fn emit_shave_params(ctx: &IrContext, task: OpId) -> ShaveParams {
 
 /// The shave task's code_size — `VPUASM::DeclareKernelTextOp::
 /// getBinarySize` (declare_kernel_text.cpp:18-20): the compiled
-/// kernel ELF's .text size. THE BOUNDARY: our chain does not carry
-/// the precompiled kernel resources, so the size is not derivable —
-/// `None` (the range emitter writes 0 with the gap named; the golden
-/// rope's 0x1130 is the boundary's consequence).
-pub fn kernel_code_size(_ctx: &IrContext, _task: OpId) -> Option<u32> {
-    None
+/// kernel ELF's .text size (the prebuild resource —
+/// shave_resources::kernel_entry_of_task resolves the task's kernel).
+pub fn kernel_code_size(ctx: &IrContext, task: OpId) -> Option<u32> {
+    let entry = super::shave_resources::kernel_entry_of_task(ctx, task)?;
+    let text = super::shave_resources::kernel_elf_section(&entry, "4000xx", &[".text"])?;
+    Some(text.len() as u32)
 }
 
 #[cfg(test)]

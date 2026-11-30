@@ -305,8 +305,37 @@ fn resolve_addr(ctx: &IrContext, v: ValueId) -> AddrSymbol {
                     symbol: "buffer.DDR.0".into(),
                     addend: off,
                 }
+            } else if name.dialect == "VPUIP" && name.op == "SW.Kernel" {
+                // the kernel's result aliases its output buffer (the
+                // last operand — ops.td:1135's output_buffs)
+                resolve_addr(ctx, *ctx.op(op).operands.last().unwrap())
             } else if name.dialect == "VPURT" && name.op == "DeclareBuffer" {
-                AddrSymbol::Unresolved("DeclareBuffer section (the const/window buffers)")
+                // The statically-allocated buffer (FeasibleAllocation's
+                // rewrite / StaticAllocation's DeclareBuffer arm). The
+                // CMX workspace form carries the DIRECT address (the
+                // golden's io-copy dsts / result-DMA src are plain words:
+                // 0x40218000-class, no relocations); the DDR form is
+                // buffer.DDR.0 + offset (createAllocOp's section/offset
+                // model, static_allocation.cpp:88-96).
+                let section = ctx
+                    .get_attr(op, "section")
+                    .and_then(|a| a.as_str())
+                    .unwrap_or("DDR")
+                    .to_string();
+                let off = ctx
+                    .get_attr(op, "byte_offset")
+                    .and_then(|a| a.as_int())
+                    .unwrap_or(0);
+                if section.contains("CMX") {
+                    AddrSymbol::Direct(
+                        crate::vpux::backend::vpux_ip::feasible_allocation::CMX_BASE + off as u64,
+                    )
+                } else {
+                    AddrSymbol::Reloc {
+                        symbol: "buffer.DDR.0".into(),
+                        addend: off,
+                    }
+                }
             } else {
                 AddrSymbol::Unresolved("op result without a symbol model")
             }
@@ -751,7 +780,7 @@ pub fn emit_task_sections(ctx: &IrContext) -> TaskSections {
 fn emit_act_kernel_ranges(ctx: &IrContext, shv_tasks: &[OpId]) -> (Vec<u8>, Vec<SectionRela>) {
     let mut data = Vec::with_capacity(shv_tasks.len() * 40);
     let mut relas = Vec::new();
-    for (i, _t) in shv_tasks.iter().enumerate() {
+    for (i, &t) in shv_tasks.iter().enumerate() {
         let mut r = [0u8; 40];
         r[0] = 0; // WL_KERNEL
         r[1] = 0; // use_ram_barriers
@@ -764,9 +793,12 @@ fn emit_act_kernel_ranges(ctx: &IrContext, shv_tasks: &[OpId]) -> (Vec<u8>, Vec<
             symbol: "shave.text".into(),
             addend: 0,
         });
-        // code_size (+24): the compiled text size — the ShaveCodeGen gap
-        // (the golden rope's 0x1130); 0 with the divergence named
-        r[24..28].copy_from_slice(&0u32.to_le_bytes());
+        // code_size (+24): the compiled text size —
+        // DeclareKernelTextOp::getBinarySize (the prebuild resource:
+        // the golden rope's 0x1130 = rope_ilv.4000xx.elf's .text)
+        let code_size =
+            crate::vpux::shave_codegen::shave_params::kernel_code_size(ctx, t).unwrap_or(0);
+        r[24..28].copy_from_slice(&code_size.to_le_bytes());
         // kernel_invo_count (+32) = 0 (the mapped inference owns it)
         data.extend_from_slice(&r);
     }
@@ -784,30 +816,32 @@ fn emit_act_kernel_ranges(ctx: &IrContext, shv_tasks: &[OpId]) -> (Vec<u8>, Vec<
 fn emit_act_kernel_invocations(ctx: &IrContext, shv_tasks: &[OpId]) -> (Vec<u8>, Vec<SectionRela>) {
     let mut data = Vec::with_capacity(shv_tasks.len() * 96);
     let mut relas = Vec::new();
+    let locations = super::task_locations::TaskLocations::resolve(ctx);
     for (i, &t) in shv_tasks.iter().enumerate() {
         let (wait, update) = task_segments(ctx, t);
         let (wait_lo, wait_hi) = barrier_masks(ctx, &wait);
         let (post_lo, post_hi) = barrier_masks(ctx, &update);
         let mut e = [0u8; 96];
-        // range (+0) rela'd to this task's 40-B range entry
-        put_u64(&mut e, 0, 0);
-        relas.push(SectionRela {
-            offset: (i * 96) as u64,
-            symbol: "task.shave.range.0.0".into(),
-            addend: (i * 40) as i64,
-        });
-        // kernel_args (+8) rela'd to shave.params, data_window_base
-        // (+16) rela'd to shave.data — the ShaveCodeGen sections our
-        // chain does not emit (named gaps; the content model demands
-        // the relocations)
-        relas.push(SectionRela {
-            offset: (i * 96 + 8) as u64,
-            symbol: "shave.params".into(),
-            addend: 0,
-        });
+        // range (+0): the DIRECT CMX address of this task's 40-B range
+        // entry (ResolveWLMTaskLocation's slot model — the golden's
+        // invocation carries the plain word, no relocation)
+        if let Some(&loc) = locations
+            .location
+            .get(&(t, super::task_locations::TaskListKind::ActKernelRange))
+        {
+            put_u64(&mut e, 0, loc);
+        }
+        // data_window_base (+16) rela'd to shave.data FIRST, then
+        // kernel_args (+8) rela'd to shave.params (the golden's own
+        // rela order in rela.task.shave.invocation.*.symtab)
         relas.push(SectionRela {
             offset: (i * 96 + 16) as u64,
             symbol: "shave.data".into(),
+            addend: 0,
+        });
+        relas.push(SectionRela {
+            offset: (i * 96 + 8) as u64,
+            symbol: "shave.params".into(),
             addend: 0,
         });
         // perf_packet_out (+24): 0 on the rope golden (the attn
@@ -935,7 +969,7 @@ fn compose_mapped_inference(
         });
         // perf_metrics_mask@0x50 (0), runtime_version@0x54 (the act
         // runtime's version word), use_schedule_embedded_rt@0x58 = 1
-        put_u64(&mut b, 0x630 + 0x54, 0x0010_0090);
+        put_u64(&mut b, 0x630 + 0x54, 0x0001_0009);
         put_u64(&mut b, 0x630 + 0x58, 1);
     }
     // managed_inference (+0x698) -> self + 0x6C0 (the MMI follows
@@ -1005,7 +1039,7 @@ fn compose_nnrt_config(has_shv: bool) -> Vec<u8> {
         // the same shv_rt_configs content the MI carries (the golden:
         // nnrt_config +0x08/+0x54/+0x58 mirror MI +0x638/+0x684/+0x688)
         put_u64(&mut b, 0x08, 0x1c0009a0);
-        put_u64(&mut b, 0x54, 0x0010_0090);
+        put_u64(&mut b, 0x54, 0x0001_0009);
         put_u64(&mut b, 0x58, 1);
     }
     put_u64(&mut b, 0x60, LOGADDR_DMA_HWP);

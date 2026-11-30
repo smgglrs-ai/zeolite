@@ -30,6 +30,7 @@ pub mod async_scheduling;
 pub mod barrier_optimization;
 pub mod convert_async_ops_to_tasks;
 pub mod convert_copy_to_dma;
+pub mod feasible_allocation;
 pub mod fuse_last_copy;
 pub mod ops;
 pub mod optimize_async_deps;

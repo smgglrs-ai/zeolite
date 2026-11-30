@@ -132,6 +132,12 @@ fn the_rope_shave_params_match_the_golden_headers() {
     let ctx = run_chain("zattn-rope");
     let task = shv_task(&ctx);
     let ours = zeolite::vpux::shave_codegen::shave_params::emit_shave_params(&ctx, task);
+    for m in 0..4 {
+        println!(
+            "PARAMS[{m}] dataAddr={:#x}",
+            u64::from_le_bytes(ours.data[m * 40..m * 40 + 8].try_into().unwrap())
+        );
+    }
 
     let blob = std::fs::read(corpus_dir().join("zattn-rope.blob")).expect("golden");
     let elf = zeolite::elf::ElfFile::parse(&blob).expect("reader");
@@ -147,11 +153,16 @@ fn the_rope_shave_params_match_the_golden_headers() {
         let g = &golden[m * 40..(m + 1) * 40];
         let u32at = |b: &[u8], i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap());
         let u64at = |b: &[u8], i: usize| u64::from_le_bytes(b[i..i + 8].try_into().unwrap());
-        // dataAddr (+0): the NAMED CMX-workspace residual (ours 0; the
-        // golden's 0x40218000-class words — the FeasibleAllocation
-        // lineage)
-        assert_eq!(u64at(o, 0), 0);
-        assert!(u64at(g, 0) >= 0x4021_8000 && u64at(g, 0) < 0x4022_0000);
+        // dataAddr (+0): FeasibleAllocation's CMX workspace — THE
+        // GOLDEN'S EXACT WORDS (input 0x40218000, cos 0x40218400, sin
+        // 0x40218500, the output 0x40218200 — the sortUsedBuffers
+        // packing). The fin-session residual is CLOSED.
+        let golden_addrs = [0x4021_8000u64, 0x4021_8400, 0x4021_8500, 0x4021_8200];
+        assert_eq!(
+            u64at(o, 0),
+            golden_addrs[m],
+            "our memref[{m}] dataAddr (the golden's)"
+        );
         assert_eq!(u32at(o, 8), u32at(g, 8), "isStatic = 1");
         assert_eq!(u32at(o, 12), u32at(g, 12), "numDims = 4");
         // dimsAddr/stridesAddr: the self-relative reloc placeholders
@@ -188,18 +199,32 @@ fn the_rope_shave_params_match_the_golden_headers() {
     // (0x10/0x14 per memref) with our array addends
     assert_eq!(
         ours.relas.iter().map(|r| r.offset).collect::<Vec<_>>(),
-        vec![0x10u64, 0x14, 0x38, 0x3c, 0x60, 0x64, 0x88, 0x8c],
-        "the golden's dimsAddr/stridesAddr rela offsets"
+        vec![0x10u64, 0x38, 0x60, 0x14, 0x3c, 0x64, 0x88, 0x8c],
+        "the golden's dimsAddr/stridesAddr rela offsets (the input group's dims, then its strides, then the output's)"
     );
-    // the strides arrays: the NAMED normalization residual — the
-    // golden's [16,8,8,8] on the [128,1,1,1] tables vs our compact
-    // [16,16,16,16] (insertBinaryStridesIntoVector's rule is the open
-    // decode; recorded in the module doc)
-    assert_eq!(
-        ours.relas.iter().map(|r| r.addend).collect::<Vec<_>>(),
-        vec![168i64, 216, 184, 248, 200, 280, 312, 328],
-        "our array offsets (the golden's own 0xa8/0xd8/0xb8/... class)"
-    );
+    // THE FULL-BLOB CHECK: with dataAddr + strides closed, the whole
+    // 488-B params section must be byte-identical to the golden's
+    assert_eq!(&ours.data[..], &golden[..], "the full shave.params blob");
+    // the strides arrays: the insertBinaryStridesIntoVector unit-dim
+    // normalization — byte-exact vs the golden ([16,4096,4096,4096] on
+    // the input/out, [16,2048,2048,2048] on cos/sin)
+    for m in 0..4 {
+        let strides_off = match m {
+            0 => 216,
+            1 => 248,
+            2 => 280,
+            _ => 328,
+        };
+        let ours_s: Vec<i64> = ours.data[strides_off..strides_off + 32]
+            .chunks(8)
+            .map(|c| i64::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let golden_s: Vec<i64> = golden[strides_off..strides_off + 32]
+            .chunks(8)
+            .map(|c| i64::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(ours_s, golden_s, "memref[{m}] strides (memory order)");
+    }
 }
 
 /// THE FIN SUMMARY GATE: the rope chain's post-tail geometry — 4
