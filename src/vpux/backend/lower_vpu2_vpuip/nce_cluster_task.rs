@@ -299,6 +299,35 @@ fn create_nce_cluster_task(
         let block = ctx.create_block(region);
         ctx.regions[region.0 as usize].blocks.push(block);
     }
+    // addDPUTasks (nce_cluster_task.cpp:36-124): one DPUTaskOp per
+    // workload — the VPU op's workload attrs (the workloads family's
+    // product, stage28-mnist) become the task's variant entry, with
+    // the W/H/C out-start/end mapping (:99-117) and the mpe mode
+    let has_workloads = ctx.get_attr(anchor, "workload_out_end").is_some();
+    if has_workloads {
+        let variants_block = ctx.regions[ctx.op(task).regions[0].0 as usize].blocks[0];
+        let dpu_task = crate::vpux::ir::create_op_at(
+            ctx,
+            OpName::new("VPUIP", "DPUTask"),
+            vec![],
+            vec![],
+            ctx.op(anchor).loc.clone(),
+            crate::vpux::ir::InsertPos::BlockEnd(variants_block),
+        );
+        for key in [
+            "workload_in_start",
+            "workload_in_end",
+            "workload_out_start",
+            "workload_out_end",
+        ] {
+            if let Some(a) = ctx.get_attr(anchor, key) {
+                ctx.set_attr(dpu_task, key, a.clone());
+            }
+        }
+        if let Some(mpe) = ctx.get_attr(anchor, "workload_mpe_mode") {
+            ctx.set_attr(dpu_task, "mpe_mode", mpe.clone());
+        }
+    }
     task
 }
 

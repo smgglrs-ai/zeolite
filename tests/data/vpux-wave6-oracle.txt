@@ -236,10 +236,10 @@
 24-convert-ie-to-vpu-nce: IE.AffineReshape=2 IE.PermuteCast=2 IE.Slice=1 VPU.NCEConvolution=1 const.Declare=2 
 25-convert-layers-to-vpu: VPU.AffineReshape=2 VPU.NCEConvolution=1 VPU.PermuteCast=2 VPU.Slice=1 const.Declare=2 
 26-vpu-default-hw-prefix-skip: VPU.AffineReshape=2 VPU.Copy=4 VPU.GroupSparseTensor=1 VPU.NCEConvolution=1 VPU.PermuteCast=2 VPU.Slice=1 const.Declare=3 
-27-one-shot-bufferize-vpu2vpuip: VPUIP.Copy=5 VPUIP.GenericReshape=2 VPUIP.GroupSparseBuffer=1 VPUIP.NCEClusterTask=1 VPUIP.PermuteCast=2 VPUIP.SubView=1 VPUIP.UngroupSparseBuffer=1 const.Declare=3 memref.alloc=6 
-28-add-buffers-for-net-results: VPUIP.Copy=6 VPUIP.GenericReshape=2 VPUIP.GroupSparseBuffer=1 VPUIP.NCEClusterTask=1 VPUIP.PermuteCast=2 VPUIP.SubView=1 VPUIP.UngroupSparseBuffer=1 const.Declare=3 memref.alloc=6 
-29-canonicalizer: VPUIP.Copy=6 VPUIP.GenericReshape=2 VPUIP.GroupSparseBuffer=1 VPUIP.NCEClusterTask=1 VPUIP.PermuteCast=2 VPUIP.SubView=1 VPUIP.UngroupSparseBuffer=1 const.Declare=3 memref.alloc=6 
-30-async-scheduling: VPUIP.Copy=6 VPUIP.GenericReshape=2 VPUIP.GroupSparseBuffer=1 VPUIP.NCEClusterTask=1 VPUIP.PermuteCast=2 VPUIP.SubView=1 VPUIP.UngroupSparseBuffer=1 async.await=2 async.execute=7 async.yield=7 const.Declare=3 memref.alloc=6 
+27-one-shot-bufferize-vpu2vpuip: VPUIP.Copy=5 VPUIP.DPUTask=1 VPUIP.GenericReshape=2 VPUIP.GroupSparseBuffer=1 VPUIP.NCEClusterTask=1 VPUIP.PermuteCast=2 VPUIP.SubView=1 VPUIP.UngroupSparseBuffer=1 const.Declare=3 memref.alloc=6 
+28-add-buffers-for-net-results: VPUIP.Copy=6 VPUIP.DPUTask=1 VPUIP.GenericReshape=2 VPUIP.GroupSparseBuffer=1 VPUIP.NCEClusterTask=1 VPUIP.PermuteCast=2 VPUIP.SubView=1 VPUIP.UngroupSparseBuffer=1 const.Declare=3 memref.alloc=6 
+29-canonicalizer: VPUIP.Copy=6 VPUIP.DPUTask=1 VPUIP.GenericReshape=2 VPUIP.GroupSparseBuffer=1 VPUIP.NCEClusterTask=1 VPUIP.PermuteCast=2 VPUIP.SubView=1 VPUIP.UngroupSparseBuffer=1 const.Declare=3 memref.alloc=6 
+30-async-scheduling: VPUIP.Copy=6 VPUIP.DPUTask=1 VPUIP.GenericReshape=2 VPUIP.GroupSparseBuffer=1 VPUIP.NCEClusterTask=1 VPUIP.PermuteCast=2 VPUIP.SubView=1 VPUIP.UngroupSparseBuffer=1 async.await=2 async.execute=7 async.yield=7 const.Declare=3 memref.alloc=6 
 31-convert-async-ops-to-tasks: BLOCKED VPUIP.ConvertAsyncOpsToTasks — 'async.await' has non 'return' consumer
 == zattn-rope
 00-imported: IE.RoPE=1 
@@ -412,8 +412,8 @@
 24-convert-ie-to-vpu-nce: IE.AffineReshape=2 IE.Expand=1 IE.PermuteCast=3 IE.Slice=1 VPU.NCEConvolution=3 VPU.NCEMaxPool=2 const.Declare=9 
 25-convert-layers-to-vpu: VPU.AffineReshape=2 VPU.Expand=1 VPU.NCEConvolution=3 VPU.NCEMaxPool=2 VPU.PermuteCast=3 VPU.Slice=1 const.Declare=9 
 26-vpu-default-hw-prefix-skip: VPU.AffineReshape=2 VPU.Copy=16 VPU.Expand=1 VPU.GroupSparseTensor=3 VPU.NCEConvolution=3 VPU.NCEMaxPool=2 VPU.PermuteCast=3 VPU.Slice=1 const.Declare=9 
-27-one-shot-bufferize-vpu2vpuip: VPUIP.Copy=17 VPUIP.Expand=1 VPUIP.GenericReshape=2 VPUIP.GroupSparseBuffer=3 VPUIP.NCEClusterTask=5 VPUIP.PermuteCast=3 VPUIP.SubView=1 VPUIP.UngroupSparseBuffer=3 const.Declare=9 memref.alloc=23 
-28-add-buffers-for-net-results: VPUIP.Copy=18 VPUIP.Expand=1 VPUIP.GenericReshape=2 VPUIP.GroupSparseBuffer=3 VPUIP.NCEClusterTask=5 VPUIP.PermuteCast=3 VPUIP.SubView=1 VPUIP.UngroupSparseBuffer=3 const.Declare=9 memref.alloc=23 
-29-canonicalizer: VPUIP.Copy=18 VPUIP.Expand=1 VPUIP.GenericReshape=2 VPUIP.GroupSparseBuffer=3 VPUIP.NCEClusterTask=5 VPUIP.PermuteCast=3 VPUIP.SubView=1 VPUIP.UngroupSparseBuffer=3 const.Declare=9 memref.alloc=23 
-30-async-scheduling: VPUIP.Copy=18 VPUIP.Expand=1 VPUIP.GenericReshape=2 VPUIP.GroupSparseBuffer=3 VPUIP.NCEClusterTask=5 VPUIP.PermuteCast=3 VPUIP.SubView=1 VPUIP.UngroupSparseBuffer=3 async.await=4 async.execute=24 async.yield=24 const.Declare=9 memref.alloc=23 
+27-one-shot-bufferize-vpu2vpuip: VPUIP.Copy=17 VPUIP.DPUTask=5 VPUIP.Expand=1 VPUIP.GenericReshape=2 VPUIP.GroupSparseBuffer=3 VPUIP.NCEClusterTask=5 VPUIP.PermuteCast=3 VPUIP.SubView=1 VPUIP.UngroupSparseBuffer=3 const.Declare=9 memref.alloc=23 
+28-add-buffers-for-net-results: VPUIP.Copy=18 VPUIP.DPUTask=5 VPUIP.Expand=1 VPUIP.GenericReshape=2 VPUIP.GroupSparseBuffer=3 VPUIP.NCEClusterTask=5 VPUIP.PermuteCast=3 VPUIP.SubView=1 VPUIP.UngroupSparseBuffer=3 const.Declare=9 memref.alloc=23 
+29-canonicalizer: VPUIP.Copy=18 VPUIP.DPUTask=5 VPUIP.Expand=1 VPUIP.GenericReshape=2 VPUIP.GroupSparseBuffer=3 VPUIP.NCEClusterTask=5 VPUIP.PermuteCast=3 VPUIP.SubView=1 VPUIP.UngroupSparseBuffer=3 const.Declare=9 memref.alloc=23 
+30-async-scheduling: VPUIP.Copy=18 VPUIP.DPUTask=5 VPUIP.Expand=1 VPUIP.GenericReshape=2 VPUIP.GroupSparseBuffer=3 VPUIP.NCEClusterTask=5 VPUIP.PermuteCast=3 VPUIP.SubView=1 VPUIP.UngroupSparseBuffer=3 async.await=4 async.execute=24 async.yield=24 const.Declare=9 memref.alloc=23 
 31-convert-async-ops-to-tasks: BLOCKED VPUIP.ConvertAsyncOpsToTasks — 'async.await' has non 'return' consumer

@@ -457,6 +457,16 @@ fn no_vf_merge_pattern_root(ctx: &IrContext) -> bool {
         || op_exists(ctx, "VPU", "FlashSDPA"))
 }
 
+/// correct_nce_workloads.cpp's firing set — the invalid-workload
+/// forms (workload_splitter.cpp:45-58): sparse ACTIVATIONS (the
+/// S0-profile sparsity constraint over sparse-typed NCE results — the
+/// corpus's sparsity is weights-only), depthwise convs and NCEPermute
+/// ops. None exists on the corpus.
+fn no_invalid_workload_form(ctx: &IrContext) -> bool {
+    !(op_exists(ctx, "VPU", "NCEDepthConvolution") || op_exists(ctx, "VPU", "NCEPermute"))
+        && !op_exists(ctx, "VPU", "Sparsify")
+}
+
 // ---------------------------------------------------------------------------
 // The Convert-form corpus predicates (the no-op-proof refinements the
 // DMA conversion's created VPU.Convert ops require — each derives the
@@ -1057,25 +1067,36 @@ pub fn build_vpu_default_hw_pipeline_40xx() -> Vec<VpuEntry> {
         NoOpCondition::AbsentOpPrefix("VPU", "NCE"),
     ));
     // ---- buildNCEWorkloadsPipeline (NPU40XX :80-93, scf off) ----
-    v.push(noop(
-        "VPU.SplitNCEOpsOntoWorkloads",
-        "dialect/VPU/transforms/passes/split_nce_ops_onto_workloads.cpp:40,70 — VPU::NCEOpInterface patterns",
-        NoOpCondition::AbsentOpPrefix("VPU", "NCE"),
-    ));
+    // :82 — SplitNCEOpsOntoWorkloads (TRANSLATED, the stage28-mnist
+    // session: the 1-DPU/1-cluster single-full-extent workload — the
+    // corpus derivation, the golden's own DPUTask extents pinned by
+    // lib test)
+    v.push(VpuEntry::Pass(Box::new(
+        crate::vpux::dialect::vpu::transforms::split_nce_ops_onto_workloads::SplitNCEOpsOntoWorkloadsPass,
+    )));
+    // :84 — CorrectNCEWorkloads (the no-op derivation: fires only on
+    // sparse-activation/depthwise/NCEPermute invalid forms — none on
+    // the corpus: weights-only sparsity, no depthwise, no permute)
     v.push(noop(
         "VPU.CorrectNCEWorkloads",
-        "dialect/VPU/transforms/passes/correct_nce_workloads.cpp — NCE workload attrs",
-        NoOpCondition::AbsentOpPrefix("VPU", "NCE"),
+        "dialect/VPU/transforms/passes/correct_nce_workloads.cpp:39-48 + dialect/VPU/interfaces/workload_splitter.cpp:34-58 — correctInvalidWorkload fires only on findInvalidSparseOps/findInvalidDepthwiseOps/findInvalidNCEPermuteOps forms; the corpus has no sparse ACTIVATIONS (weights-only sparsity), no NCEDepthConvolution, no NCEPermute",
+        NoOpCondition::Predicate(
+            "no sparse-activation / depthwise / NCEPermute workload form exists",
+            no_invalid_workload_form,
+        ),
     ));
-    v.push(noop(
-        "VPU.ComputeNCEInputWorkloads",
-        "dialect/VPU/transforms/passes/compute_nce_input_workloads.cpp — NCE input workload attrs",
-        NoOpCondition::AbsentOpPrefix("VPU", "NCE"),
-    ));
+    // :86-88 — ComputeNCEInputWorkloads (TRANSLATED, the
+    // stage28-mnist session: backInferWorkload's receptive fields +
+    // the per-op channel rules)
+    v.push(VpuEntry::Pass(Box::new(
+        crate::vpux::dialect::vpu::transforms::split_nce_ops_onto_workloads::ComputeNCEInputWorkloadsPass,
+    )));
+    // :90 — ShiftOutputWorkloadsForHalo (the walk body REQUIRES a
+    // distributed-typed result — dead at 1 tile)
     v.push(noop(
         "VPU.ShiftOutputWorkloadsForHalo",
-        "dialect/VPU/transforms/passes/shift_output_workloads_for_halo.cpp — NCE halo workloads",
-        NoOpCondition::AbsentOpPrefix("VPU", "NCE"),
+        "dialect/VPU/transforms/passes/shift_output_workloads_for_halo.cpp:113-123 — the walk body returns early unless the result is DistributedTypeInterface-typed (the halo correction is a multi-cluster form); no distributed types exist at 1 tile",
+        NoOpCondition::ConfigGuard,
     ));
     v.push(canon()); // :173
                      // (enableSCFTiling = false ⇒ ConvertTensorPadToVPUPad dropped)
