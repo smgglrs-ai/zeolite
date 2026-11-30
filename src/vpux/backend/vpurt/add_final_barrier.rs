@@ -37,6 +37,10 @@ fn task_executor_kind(ctx: &IrContext, task: OpId) -> Result<&'static str, PassE
     let inner = ctx.block(body).ops[0];
     match ctx.op(inner).name.op.as_str() {
         "SW.Kernel" => Ok("SHAVE_ACT"),
+        // task.cpp:43-49 via the TaskOpInterface — the NCE cluster
+        // task's executor is the DPU (barrier_info.rs's table, the
+        // same derivation)
+        "NCEClusterTask" => Ok("DPU"),
         op if matches!(
             op,
             "NNDMA" | "PermuteDMA" | "GatherDMA" | "ConvertDMA" | "SyncDMA" | "FetchDMA"

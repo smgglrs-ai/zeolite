@@ -2650,3 +2650,35 @@ OUR translations, not missing passes:
   the reference build identity).
 - 887 test lines green, fmt, zeolite blob sha256 795525b2..c96
   unchanged, goldens untouched.
+## Stage 27-m4dpu (2026-11-30, branch stage27-m4dpu) — THE m4 SW-vs-DPU ROUTING CLOSED
+
+The gate session's last named divergence (m4's compute task taking the
+SW.Kernel route) bisected to the GATE CHAIN's composition, not a
+translation: the reference's own m4 trace pins ConvertBatchedLayerTo1N
+(the [4,128,1,1]→[1,128,4,1] batch wrap) + ExpandActivationChannels
+(the OC 8→16 PadWithZero filter) as the forms the NCE conversion
+requires — both already translated, but the gate chain omitted the
+members 13e–23r. The chain now carries the full pinned IE list; m4's
+conv converts (VPU.NCEConvolution at 24) and the chain completes to
+the DPU-form task graph (NCEClusterTask, 3 work items, compute at wi
+2, the DPU fetch pair 352/224 with the golden's relas). Landed with
+it: the VPU.Slice bufferize pattern (:229-243), the VPU.Expand
+bufferize pattern (:168-182 — unblocks mnist-12 to NCEClusterTask=5,
+the golden's own DPU task count, and gqa-rot through 31), the
+FuseLastCopy PermuteCast-replay arm (:196-213), getExecutorKind's
+NCEClusterTask=DPU arm, and the DPU-FORM BLOB EMISSION (elf_out:
+buffer.Constant.0.constant + task.dpu.invariant/variant through
+workload_dpu_gen's 1:1 register model, no shave sections, the
+profiling gates closed — the golden m4's own section set). THE m4
+DIFF: 18 sections byte-exact (workItem, nnrt_config, perf.metrics,
+the symtab, metadata.cmx, the io/mapped-inference relas); the
+remaining bytes tabled word-for-word in docs/vpux-m4dpu-report.md and
+owned by exactly TWO upstream families: (A) SparsifyWeights +
+RecomputeSparsityPtrs (the per-OC compressed weights const — the
+golden's 2480-B single-DMA blob vs our dense 4352-B pair; live dump:
+numElems [118,123,122,120,119,126,118,119]), (B) the result-chain
+fusion through the NCE-rooted alias (FuseLastCopy's named gap — the
++1 barrier and the unfused result DMA). The wave-4 zdec2 pins
+51->39/39->24 re-pinned (pre-existing merge drift, verified on the
+clean tree). 887 test lines green, fmt, zeolite blob sha256
+795525b2..c96 unchanged, goldens untouched.

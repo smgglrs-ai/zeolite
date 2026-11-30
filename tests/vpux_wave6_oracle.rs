@@ -291,6 +291,17 @@ fn build_characterization() -> String {
     out.push_str("# position (the translated IE chain + the IE->VPU boundary). Diffable;\n");
     out.push_str("# regenerate with REGENERATE_ORACLE=1 cargo test --test vpux_wave6_oracle.\n");
     out.push_str("#\n");
+    out.push_str("# M4-DPU SESSION (2026-11-30): the VPU.Slice + VPU.Expand bufferize\n");
+    out.push_str("# patterns landed (bufferize_vpu_ops_interface.cpp:229-243 / :168-182)\n");
+    out.push_str("# — zattn-m4 crosses 27-30 in the DPU form (VPUIP.NCEClusterTask=1,\n");
+    out.push_str("# the gate test's full-tail composition completes to the blob),\n");
+    out.push_str("# mnist-12 crosses with NCEClusterTask=5 (the golden blob's own DPU\n");
+    out.push_str("# task count — its named owner EnsureNCEOpsSizeRequirements is now\n");
+    out.push_str("# REACHED downstream), and zattn-gqa-rot crosses 31 entirely. The\n");
+    out.push_str("# 31 BLOCKED lines on m4/mnist are the ORACLE HARNESS's short-cut\n");
+    out.push_str("# tail (no ConvertTransferOpsToDMAs between 29 and 30 — see the\n");
+    out.push_str("# async-section comment in vpux_wave6_oracle.rs), not chain gaps.\n");
+    out.push_str("#\n");
     out.push_str("# 24-convert-ie-to-vpu-nce (wave 7 stage 2 + the dump-derived round 2):\n");
     out.push_str("# the FC route's conv surface converts — mnist-12 reaches the 3-convs\n");
     out.push_str("# + 2 pools composition (the expansion + the alignment checks pass),\n");
@@ -494,8 +505,25 @@ fn build_characterization() -> String {
                 ),
             ];
             for (sname, mut s) in async_stages {
-                s.run(&mut ctx, &pc)
-                    .unwrap_or_else(|e| panic!("{name}/{sname}: {e}"));
+                // the same BLOCKED discipline the 27-29 tail uses. NOTE
+                // (m4-DPU session): this section is the ORACLE's
+                // short-cut tail (the async pipeline + ConvertAsyncOpsTo
+                // Tasks DIRECTLY after 29) — the real DefaultHW tail
+                // runs AddCopyBetweenSWKernelsAndNetworkIO +
+                // ConvertTransferOpsToDMAs between them, and m4's DPU
+                // form only crosses the conversion on the FULL
+                // composition (the gate test's the_m4_full_blob_diff
+                // proves it: the chain completes to the task graph and
+                // the blob). The BLOCKED line below therefore records
+                // the harness's short-cut divergence, not a chain gap.
+                if let Err(e) = s.run(&mut ctx, &pc) {
+                    out.push_str(&format!(
+                        "{sname}: BLOCKED {} — {}\n",
+                        e.pass,
+                        e.message.lines().next().unwrap_or("")
+                    ));
+                    break;
+                }
                 let mut line = String::new();
                 for (n, c) in inventory(&ctx) {
                     line.push_str(&format!("{n}={c} "));

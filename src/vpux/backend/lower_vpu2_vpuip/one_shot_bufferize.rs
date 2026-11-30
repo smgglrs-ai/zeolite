@@ -326,6 +326,54 @@ fn bufferize_one(ctx: &mut IrContext, op: OpId) -> Result<(), PassError> {
             ctx.erase_op(op);
             Ok(())
         }
+        // bufferize_vpu_ops_interface.cpp:229-243 — VPU.SliceOp: one
+        // SubView of the bufferized input at the op's static offsets/
+        // sizes + a Copy into the allocated output buffer
+        // (createSubviewOp :60-76 + createCopyResult :34-56)
+        ("VPU", "Slice") => bufferize_slice(ctx, op),
+        // bufferize_vpu_ops_interface.cpp:168-182 — VPU.ExpandOp: one
+        // output buffer + a VPUIP.Expand over the bufferized input
+        // carrying the op's pads_begin/pads_end attrs
+        // (copyLoopAttributes :181 — the substrate's loop attrs ride
+        // the rename; the corpus Expands carry none)
+        ("VPU", "Expand") => {
+            let result_tys: Vec<_> = ctx
+                .op(op)
+                .results
+                .iter()
+                .map(|&r| ctx.value(r).ty.clone())
+                .collect();
+            let input = ctx.op(op).operands[0];
+            let alloc = crate::vpux::ir::create_op_at(
+                ctx,
+                OpName::new("memref", "alloc"),
+                vec![],
+                result_tys.clone(),
+                ctx.op(op).loc.clone(),
+                crate::vpux::ir::InsertPos::Before(op),
+            );
+            let buffer = ctx.op(alloc).results[0];
+            let new_op = crate::vpux::ir::create_op_at(
+                ctx,
+                OpName::new("VPUIP", "Expand"),
+                vec![input, buffer],
+                result_tys,
+                ctx.op(op).loc.clone(),
+                crate::vpux::ir::InsertPos::Before(op),
+            );
+            for key in ["pads_begin", "pads_end"] {
+                if let Some(a) = ctx.get_attr(op, key) {
+                    ctx.set_attr(new_op, key, a.clone());
+                }
+            }
+            let old_results = ctx.op(op).results.clone();
+            let new_results = ctx.op(new_op).results.clone();
+            for (i, &old) in old_results.iter().enumerate() {
+                ctx.replace_all_uses_with(old, new_results[i]);
+            }
+            ctx.erase_op(op);
+            Ok(())
+        }
         // bufferize_vpu_ops_interface.cpp:249-290 — VPU.SplitOp: per
         // result a SubView of the bufferized input at the walking axis
         // offset + a Copy into the result's output buffer
@@ -358,6 +406,86 @@ fn bufferize_one(ctx: &mut IrContext, op: OpId) -> Result<(), PassError> {
         // bufferizable surface is left as-is
         _ => Ok(()),
     }
+}
+
+/// bufferize_vpu_ops_interface.cpp:229-243 — the VPU.SliceOp pattern:
+/// `createSubviewOp(newOutType, input, static_offsets, static_sizes)`
+/// (the dense-strides/nullptr arm, :233-234) + one output buffer
+/// (`allocateBuffers` :236-237) + `createCopyResult` (:238 — the
+/// MemRef/DistributedBuffer arm is the plain `VPUIP.Copy(subView,
+/// buffer)` :50-52; the sparse arms are loud below — no corpus Slice is
+/// sparse).
+fn bufferize_slice(ctx: &mut IrContext, op: OpId) -> Result<(), PassError> {
+    let static_offsets = ctx
+        .get_attr(op, "static_offsets")
+        .and_then(|a| a.as_int_array())
+        .ok_or_else(|| PassError {
+            pass: PASS,
+            message: format!(
+                "VPU.Slice at '{:?}' has no static_offsets attr \
+                 (bufferize_vpu_ops_interface.cpp:233)",
+                ctx.op(op).loc
+            ),
+        })?
+        .to_vec();
+    let static_sizes = ctx
+        .get_attr(op, "static_sizes")
+        .and_then(|a| a.as_int_array())
+        .ok_or_else(|| PassError {
+            pass: PASS,
+            message: format!(
+                "VPU.Slice at '{:?}' has no static_sizes attr \
+                 (bufferize_vpu_ops_interface.cpp:233)",
+                ctx.op(op).loc
+            ),
+        })?
+        .to_vec();
+    let input = ctx.op(op).operands[0];
+    let result_ty = ctx.value(ctx.op(op).results[0]).ty.clone();
+    let old_result = ctx.op(op).results[0];
+    // createSubviewOp — the SubView carries the slice's buffer type
+    let sub_view = crate::vpux::ir::create_op_at(
+        ctx,
+        OpName::new("VPUIP", "SubView"),
+        vec![input],
+        vec![result_ty.clone()],
+        ctx.op(op).loc.clone(),
+        crate::vpux::ir::InsertPos::Before(op),
+    );
+    ctx.set_attr(
+        sub_view,
+        "static_offsets",
+        crate::vpux::ir::Attribute::IntArray(static_offsets.to_vec()),
+    );
+    ctx.set_attr(
+        sub_view,
+        "static_sizes",
+        crate::vpux::ir::Attribute::IntArray(static_sizes.to_vec()),
+    );
+    let sv_val = ctx.op(sub_view).results[0];
+    // allocateBuffers(individualBuffers = false) — one output buffer
+    let alloc = crate::vpux::ir::create_op_at(
+        ctx,
+        OpName::new("memref", "alloc"),
+        vec![],
+        vec![result_ty.clone()],
+        ctx.op(op).loc.clone(),
+        crate::vpux::ir::InsertPos::Before(op),
+    );
+    let buffer = ctx.op(alloc).results[0];
+    // createCopyResult — VPUIP.Copy(subView, buffer)
+    let copy = crate::vpux::ir::create_op_at(
+        ctx,
+        OpName::new("VPUIP", "Copy"),
+        vec![sv_val, buffer],
+        vec![result_ty],
+        ctx.op(op).loc.clone(),
+        crate::vpux::ir::InsertPos::Before(op),
+    );
+    let new_result = ctx.op(copy).results[0];
+    ctx.replace_all_uses_with(old_result, new_result);
+    ctx.erase_op(op);
+    Ok(())
 }
 
 /// bufferize_vpu_ops_interface.cpp:249-290 — the VPU.SplitOp pattern:

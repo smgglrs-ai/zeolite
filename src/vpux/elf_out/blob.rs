@@ -71,6 +71,20 @@ fn shv_task(ctx: &IrContext) -> Option<OpId> {
     })
 }
 
+/// The NCEClusterTask task of the chain (the DPU-form compute op — the
+/// m4-DPU session's form: the golden m4 blob carries task.dpu.* and NO
+/// shave sections).
+fn nce_task(ctx: &IrContext) -> Option<OpId> {
+    ctx.walk_block(ctx.module_block()).into_iter().find(|&o| {
+        if ctx.op(o).name.dialect == "VPURT" && ctx.op(o).name.op == "Task" {
+            let body = ctx.exec_body_block(o);
+            let inner = ctx.op(ctx.block(body).ops[0]).name.clone();
+            return inner.dialect == "VPUIP" && inner.op == "NCEClusterTask";
+        }
+        false
+    })
+}
+
 /// The byte size of one DataInfo's user type.
 fn io_byte_size(info: &crate::vpux::frontend::ir_ext::DataInfo) -> u64 {
     let elems: u64 = info
@@ -85,17 +99,33 @@ fn io_byte_size(info: &crate::vpux::frontend::ir_ext::DataInfo) -> u64 {
 /// Assemble the full NPU blob ELF for a chain + its imported module.
 pub fn emit_blob(ctx: &IrContext, module: &IeModule, perf: &PerfInput) -> Result<Vec<u8>, String> {
     // ---- the chain's section content --------------------------------
-    let task = shv_task(ctx).ok_or("no SW.Kernel task (the SHV-form chain)")?;
+    // THE FORM: SHV (the SW.Kernel compute — rope) or DPU (the
+    // NCEClusterTask compute — m4; the golden's DPU blobs carry
+    // task.dpu.invariant/variant + buffer.Constant.0.constant and NO
+    // shave sections at all)
+    let dpu_form = shv_task(ctx).is_none() && nce_task(ctx).is_some();
     let sections = emit_task_sections(ctx);
-    let params = emit_shave_params(ctx, task);
-    let entry = crate::vpux::shave_codegen::shave_resources::kernel_entry_of_task(ctx, task)
-        .ok_or("the kernel entry of the SW.Kernel task does not resolve")?;
-    let shave_text = crate::vpux::shave_codegen::shave_resources::kernel_text(&entry, "4000xx")
-        .ok_or("the shave.text resource")?;
-    let shave_data = crate::vpux::shave_codegen::shave_resources::kernel_data(&entry, "4000xx")
-        .ok_or("the shave.data resource")?;
-    let shave_runtime = crate::vpux::shave_codegen::shave_resources::runtime_text("4000xx")
-        .ok_or("the shave.runtime resource")?;
+    let (params, entry, shave_text, shave_data, shave_runtime) = if dpu_form {
+        (None, None, None, None, None)
+    } else {
+        let task = shv_task(ctx).ok_or("no SW.Kernel task (the SHV-form chain)")?;
+        let params = emit_shave_params(ctx, task);
+        let entry = crate::vpux::shave_codegen::shave_resources::kernel_entry_of_task(ctx, task)
+            .ok_or("the kernel entry of the SW.Kernel task does not resolve")?;
+        let shave_text = crate::vpux::shave_codegen::shave_resources::kernel_text(&entry, "4000xx")
+            .ok_or("the shave.text resource")?;
+        let shave_data = crate::vpux::shave_codegen::shave_resources::kernel_data(&entry, "4000xx")
+            .ok_or("the shave.data resource")?;
+        let shave_runtime = crate::vpux::shave_codegen::shave_resources::runtime_text("4000xx")
+            .ok_or("the shave.runtime resource")?;
+        (
+            Some(params),
+            Some(entry),
+            Some(shave_text),
+            Some(shave_data),
+            Some(shave_runtime),
+        )
+    };
     let metadata = emit_network_metadata(&NetworkMetadataInput {
         arch_name: "NPU4000",
         blob_name: &module.net_name,
@@ -138,31 +168,47 @@ pub fn emit_blob(ctx: &IrContext, module: &IeModule, perf: &PerfInput) -> Result
         writer.section_mut(s).set_size(metadata.len() as u64);
         payloads.push((s, metadata));
     }
-    // 4-6: shave.text/.data/.params (VPU_SHF_PROC_SHAVE = 0x40000000)
-    bin(
-        &mut writer,
-        &mut payloads,
-        "shave.text",
-        0x40000002,
-        1024,
-        shave_text,
-    );
-    bin(
-        &mut writer,
-        &mut payloads,
-        "shave.data",
-        0x40000003,
-        1024,
-        shave_data,
-    );
-    bin(
-        &mut writer,
-        &mut payloads,
-        "shave.params",
-        0x40000002,
-        64,
-        params.data.clone(),
-    );
+    // 4-6: shave.text/.data/.params (VPU_SHF_PROC_SHAVE = 0x40000000) —
+    // the SHV form only; the DPU form emits buffer.Constant.0.constant
+    // + task.dpu.invariant/variant instead (the golden m4's own
+    // section set)
+    if dpu_form {
+        // buffer.Constant.0.constant (flags 0x20000002 — the golden
+        // m4's [4]; the weight-path constant data)
+        bin(
+            &mut writer,
+            &mut payloads,
+            "buffer.Constant.0.constant",
+            0x20000002,
+            64,
+            sections.constant_data.clone(),
+        );
+    } else {
+        bin(
+            &mut writer,
+            &mut payloads,
+            "shave.text",
+            0x40000002,
+            1024,
+            shave_text.clone().unwrap(),
+        );
+        bin(
+            &mut writer,
+            &mut payloads,
+            "shave.data",
+            0x40000003,
+            1024,
+            shave_data.clone().unwrap(),
+        );
+        bin(
+            &mut writer,
+            &mut payloads,
+            "shave.params",
+            0x40000002,
+            64,
+            params.as_ref().unwrap().data.clone(),
+        );
+    }
     // 7: program.managedBarrier (flags 6 = W|A? the golden's 0x6)
     bin(
         &mut writer,
@@ -172,23 +218,44 @@ pub fn emit_blob(ctx: &IrContext, module: &IeModule, perf: &PerfInput) -> Result
         64,
         crate::vpux::elf_out::wlm_sections::emit_managed_barrier_section(ctx),
     );
-    // 8-9: task.shave.range / invocation (flags 0x20000006)
-    bin(
-        &mut writer,
-        &mut payloads,
-        "task.shave.range.0.0",
-        0x20000006,
-        64,
-        sections.act_kernel_ranges.clone(),
-    );
-    bin(
-        &mut writer,
-        &mut payloads,
-        "task.shave.invocation.0.0",
-        0x20000006,
-        64,
-        sections.act_kernel_invocations.clone(),
-    );
+    // 8-9: the SHV form's task.shave.range / invocation (flags
+    // 0x20000006); the DPU form's task.dpu.invariant / variant (flags
+    // 0x20000002 — the golden m4's [6]/[7])
+    if dpu_form {
+        bin(
+            &mut writer,
+            &mut payloads,
+            "task.dpu.invariant.0.0",
+            0x20000002,
+            64,
+            sections.dpu_invariants.clone(),
+        );
+        bin(
+            &mut writer,
+            &mut payloads,
+            "task.dpu.variant.0.0",
+            0x20000002,
+            64,
+            sections.dpu_variants.clone(),
+        );
+    } else {
+        bin(
+            &mut writer,
+            &mut payloads,
+            "task.shave.range.0.0",
+            0x20000006,
+            64,
+            sections.act_kernel_ranges.clone(),
+        );
+        bin(
+            &mut writer,
+            &mut payloads,
+            "task.shave.invocation.0.0",
+            0x20000006,
+            64,
+            sections.act_kernel_invocations.clone(),
+        );
+    }
     // 10-11: task.dma.{tile}.{list}
     for l in &sections.dma_lists {
         bin(
@@ -208,15 +275,17 @@ pub fn emit_blob(ctx: &IrContext, module: &IeModule, perf: &PerfInput) -> Result
         writer.section_mut(s).set_size(d.len() as u64);
         payloads.push((s, d));
     }
-    // 13: shave.runtime
-    bin(
-        &mut writer,
-        &mut payloads,
-        "shave.runtime",
-        0x40000002,
-        1024,
-        shave_runtime,
-    );
+    // 13: shave.runtime — the SHV form only
+    if !dpu_form {
+        bin(
+            &mut writer,
+            &mut payloads,
+            "shave.runtime",
+            0x40000002,
+            1024,
+            shave_runtime.clone().unwrap(),
+        );
+    }
     // 14-15: program.workItem / bootstrap
     bin(
         &mut writer,
@@ -388,6 +457,18 @@ pub fn emit_blob(ctx: &IrContext, module: &IeModule, perf: &PerfInput) -> Result
         CMX_METADATA_RESERVE,
         STT_SECTION as u32,
     ));
+    // the golden m4's DPU-form symtab carries buffer.Constant.0.constant
+    // INSIDE the CMX symbol group (metadata.cmx, Constant, DDR, CMX_NN)
+    let mut constant_sym: Option<(String, Option<usize>, u64, u64, u32)> = None;
+    if dpu_form {
+        constant_sym = Some((
+            "elfsym.buffer.Constant.0.constant".to_string(),
+            None,
+            0,
+            0,
+            STT_SECTION as u32,
+        ));
+    }
     main_syms.push((
         "elfsym.buffer.DDR.0".to_string(),
         Some(ddr_sec),
@@ -402,17 +483,42 @@ pub fn emit_blob(ctx: &IrContext, module: &IeModule, perf: &PerfInput) -> Result
         CMX_AVAILABLE_SIZE,
         STT_SECTION as u32,
     ));
-    for name in [
-        "shave.text",
-        "shave.data",
-        "shave.params",
-        "program.managedBarrier",
-        "task.shave.range.0.0",
-        "task.shave.invocation.0.0",
-        "task.dma.0.0",
-    ] {
+    // the golden m4's DPU-form symtab carries buffer.Constant.0.constant
+    // INSIDE the CMX symbol group (metadata.cmx, Constant, DDR, CMX_NN)
+    if let Some(cs) = constant_sym.take() {
+        main_syms.insert(1, cs);
+    }
+    // the section elfsym entries: the form's own section set, in
+    // section order (the golden m4's symtab: metadata.cmx,
+    // buffer.Constant.0.constant, buffer.DDR.0, buffer.CMX_NN.0,
+    // managedBarrier, task.dpu.*, task.dma.*, PlatformInfo, workItem,
+    // bootstrap, the notes, mapped_inference, nnrt_config, perf, ...)
+    let form_sections: Vec<&str> = if dpu_form {
+        vec![
+            "program.managedBarrier",
+            "task.dpu.invariant.0.0",
+            "task.dpu.variant.0.0",
+        ]
+    } else {
+        vec![
+            "shave.text",
+            "shave.data",
+            "shave.params",
+            "program.managedBarrier",
+            "task.shave.range.0.0",
+            "task.shave.invocation.0.0",
+        ]
+    };
+    for name in &form_sections {
         main_syms.push((format!("elfsym.{name}"), None, 0, 0, STT_SECTION as u32));
     }
+    main_syms.push((
+        "elfsym.task.dma.0.0".to_string(),
+        None,
+        0,
+        0,
+        STT_SECTION as u32,
+    ));
     // the dma lists the chain actually built (rope: 0.0 + 0.1)
     for l in &sections.dma_lists {
         let name = format!("task.dma.{}.{}", l.tile, l.list);
@@ -420,18 +526,23 @@ pub fn emit_blob(ctx: &IrContext, module: &IeModule, perf: &PerfInput) -> Result
             main_syms.push((format!("elfsym.{name}"), None, 0, 0, STT_SECTION as u32));
         }
     }
-    for name in [
-        "meta.PlatformInfo",
-        "shave.runtime",
-        "program.workItem",
-        "program.bootstrap",
-        "note.MappedInferenceVersion",
-        "program.mapped_inference",
-        "program.nnrt_config",
-        "perf.metrics",
-        "note.LoaderABIVersion",
-    ] {
-        main_syms.push((format!("elfsym.{name}"), None, 0, 0, STT_SECTION as u32));
+    {
+        let mut tail: Vec<&str> = vec![
+            "meta.PlatformInfo",
+            "program.workItem",
+            "program.bootstrap",
+            "note.MappedInferenceVersion",
+            "program.mapped_inference",
+            "program.nnrt_config",
+            "perf.metrics",
+            "note.LoaderABIVersion",
+        ];
+        if !dpu_form {
+            tail.insert(1, "shave.runtime");
+        }
+        for name in tail {
+            main_syms.push((format!("elfsym.{name}"), None, 0, 0, STT_SECTION as u32));
+        }
     }
     // the entry symbol (SetEntryPoint): STT OS-specific 10, related to
     // program.mapped_inference
@@ -450,9 +561,15 @@ pub fn emit_blob(ctx: &IrContext, module: &IeModule, perf: &PerfInput) -> Result
         // replay: every section added above, in call order
         let mut replay: Vec<&str> = Vec::new();
         replay.push("MetadataSection");
-        replay.extend(["shave.text", "shave.data", "shave.params"]);
-        replay.push("program.managedBarrier");
-        replay.extend(["task.shave.range.0.0", "task.shave.invocation.0.0"]);
+        if dpu_form {
+            replay.push("buffer.Constant.0.constant");
+            replay.push("program.managedBarrier");
+            replay.extend(["task.dpu.invariant.0.0", "task.dpu.variant.0.0"]);
+        } else {
+            replay.extend(["shave.text", "shave.data", "shave.params"]);
+            replay.push("program.managedBarrier");
+            replay.extend(["task.shave.range.0.0", "task.shave.invocation.0.0"]);
+        }
         let mut dma_names: Vec<String> = Vec::new();
         for l in &sections.dma_lists {
             dma_names.push(format!("task.dma.{}.{}", l.tile, l.list));
@@ -461,7 +578,9 @@ pub fn emit_blob(ctx: &IrContext, module: &IeModule, perf: &PerfInput) -> Result
             replay.push(n);
         }
         replay.push("meta.PlatformInfo");
-        replay.push("shave.runtime");
+        if !dpu_form {
+            replay.push("shave.runtime");
+        }
         replay.extend(["program.workItem", "program.bootstrap"]);
         replay.push("note.MappedInferenceVersion");
         replay.extend(["program.mapped_inference", "program.nnrt_config"]);
@@ -534,15 +653,16 @@ pub fn emit_blob(ctx: &IrContext, module: &IeModule, perf: &PerfInput) -> Result
         Ok(())
     };
 
-    // shave.params: R_VPU_32 (type 4), self-relative, symtab = main
-    {
+    // shave.params: R_VPU_32 (type 4), self-relative, symtab = main —
+    // the SHV form only
+    if !dpu_form {
         let rlt = writer.add_relocation_section("rela.shave.params.symtab");
         writer.section_mut(rlt).set_flags(0x40);
         writer.section_mut(rlt).set_addr_align(4);
         let patched = *sec_index.get("shave.params").unwrap();
         writer.relocation_set_section_to_patch(rlt, patched);
         writer.relocation_set_symbol_table(rlt, st);
-        for r in &params.relas {
+        for r in &params.as_ref().unwrap().relas {
             let e = writer.add_relocation_entry(rlt);
             writer.relocation_mut(rlt, e).set_offset(r.offset);
             writer.relocation_mut(rlt, e).set_type(4); // R_VPU_32
@@ -560,7 +680,7 @@ pub fn emit_blob(ctx: &IrContext, module: &IeModule, perf: &PerfInput) -> Result
     // the task sections' relas — THE GOLDEN'S REGISTRATION ORDER:
     // range, invocation, the DMA lists (plain + io), workItem,
     // mapped_inference, then nnrt_config
-    {
+    if !dpu_form {
         let groups: [(&str, &str, &Vec<SectionRela>); 2] = [
             (
                 "rela.task.shave.range.0.0.symtab",
@@ -656,7 +776,9 @@ pub fn emit_blob(ctx: &IrContext, module: &IeModule, perf: &PerfInput) -> Result
         }
     }
     // program.nnrt_config: the runtime rela (the golden's single entry)
-    {
+    // — the SHV form only (the golden m4's DPU blob carries NO
+    // rela.program.nnrt_config.symtab)
+    if !dpu_form {
         let nnrt_relas = vec![SectionRela {
             offset: 0x10,
             symbol: "shave.runtime".into(),

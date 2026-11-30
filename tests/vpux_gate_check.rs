@@ -40,6 +40,17 @@ fn run_chain_with_module(name: &str) -> (IrContext, IeModule<'static>) {
     let module = import_network(&model, &ImportNetworkConfig::default()).expect("import");
     let mut ctx = module.to_substrate();
     let pc = PassContext::default();
+    // THE FULL PINNED IE CHAIN (the wave-6 oracle's stage list — the
+    // single source of the pipeline composition; the m4-DPU session's
+    // bisect: the gate session's condensed list omitted the members
+    // 13e-23r, so m4's conv entered ConvertIEToVPUNCE in the raw NCHW
+    // OC-8 form (no ConvertBatchedLayerTo1N batch wrap, no
+    // ExpandActivationChannels OC pad) and failed the NCE legality
+    // checks — the SW-vs-DPU divergence's owner. The reference's own
+    // m4 trace pins the two: the [4,128,1,1]->[1,128,4,1] transpose
+    // wrap is ConvertBatchedLayerTo1N's product (the live dump after
+    // member "convert-batched-layer-to-1n"), the OC 8->16
+    // PadWithZero filter const is ExpandActivationChannels').
     let mut stages: Vec<Box<dyn Pass>> = vec![
         Box::new(ConvertVariadicSplitToStridedSlicePass),
         Box::new(CanonicalizerPass),
@@ -52,16 +63,34 @@ fn run_chain_with_module(name: &str) -> (IrContext, IeModule<'static>) {
         Box::new(zeolite::vpux::passes::batch_op_processing::BatchOpProcessingPipelineExecutorPass {
             enable_grouped_matmul: false,
         }),
+        // 07b — member 81 (the flattened qk/pv MatMuls become
+        // FullyConnected)
+        Box::new(CanonicalizerPass),
         Box::new(ConvertPrecisionToFPPass::default()),
+        // 08b — member 94
+        Box::new(CanonicalizerPass),
         Box::new(zeolite::vpux::passes::ie::CsePass),
         Box::new(ConvertMatMulToConvPass),
+        // 10b — member 106 (convert-fc-to-conv)
+        Box::new(zeolite::vpux::passes::convert_fc_to_conv::ConvertFCToConvPass),
         Box::new(ConvertShapeTo4DPass::default()),
+        // 12 — canon-prelowprecision
         Box::new(CanonicalizerPass),
         Box::new(ConvertShapeTo4DPass {
             force_convert_gather_to_4d: false,
             enable_shape_verification: true,
         }),
+        Box::new(zeolite::vpux::passes::convert_to_scale_shift::ConvertToScaleShiftPass),
+        // 13c — member 144 (FuseConvAndBias)
+        Box::new(CanonicalizerPass),
+        // 13d — member 165 (fuse-activation-ops)
+        Box::new(zeolite::vpux::passes::fuse_activation_ops::FuseActivationOpsPass),
+        // 13e — member 232 (ConvertBatchedLayerTo1N — the m4 batch
+        // wrap's owner, the zdec2 root owner)
+        Box::new(zeolite::vpux::passes::convert_batched_layer_to_1n::ConvertBatchedLayerTo1NPass),
         Box::new(zeolite::vpux::passes::propagate_affine_reshape::PropagateAffineReshapePass),
+        // 14a — propagate-transpose at its pinned position
+        Box::new(zeolite::vpux::passes::propagate_transpose::PropagateTransposePass),
         Box::new(CanonicalizerPass),
         Box::new(TransposeToPermuteCastPass),
         Box::new(AdjustLayoutsPass),
@@ -69,12 +98,41 @@ fn run_chain_with_module(name: &str) -> (IrContext, IeModule<'static>) {
         Box::new(zeolite::vpux::passes::optimize_reorders::OptimizeReordersPass),
         Box::new(zeolite::vpux::passes::ie::CsePass),
         Box::new(CanonicalizerPass),
-        Box::new(zeolite::vpux::passes::convert_fc_to_conv::ConvertFCToConvPass),
-        Box::new(zeolite::vpux::passes::convert_to_scale_shift::ConvertToScaleShiftPass),
         Box::new(
             zeolite::vpux::passes::convert_reorder_to_permute_quantize::ConvertReorderToPermuteQuantizePass,
         ),
         Box::new(zeolite::vpux::passes::convert_to_mem_permute::ConvertToMemPermutePass),
+        // 23b-23r — the positioning/expansion tail (the oracle's pinned
+        // order; EAC at 23g is the m4 OC pad's owner)
+        Box::new(CanonicalizerPass),
+        Box::new(
+            zeolite::vpux::passes::propagate_mem_permute_through_softmax::PropagateMemPermuteThroughSoftMaxPass,
+        ),
+        Box::new(CanonicalizerPass),
+        Box::new(
+            zeolite::vpux::passes::propagate_mem_permute_before_op::PropagateMemPermuteBeforeOpPass,
+        ),
+        Box::new(CanonicalizerPass),
+        Box::new(zeolite::vpux::passes::ie::CsePass),
+        Box::new(zeolite::vpux::passes::expand_activation_channels::ExpandActivationChannelsPass),
+        Box::new(CanonicalizerPass),
+        Box::new(zeolite::vpux::passes::optimize_slice_expand::OptimizeSliceExpandPass),
+        Box::new(
+            zeolite::vpux::passes::adjust_convolution_input_shape::AdjustConvolutionInputShapePass,
+        ),
+        Box::new(zeolite::vpux::passes::adjust_input_shape::AdjustInputShapePass),
+        Box::new(CanonicalizerPass),
+        Box::new(zeolite::vpux::passes::optimize_slice_expand::OptimizeSliceExpandPass),
+        Box::new(zeolite::vpux::passes::ie::CsePass),
+        Box::new(zeolite::vpux::passes::propagate_affine_reshape::PropagateAffineReshapePass),
+        Box::new(CanonicalizerPass),
+        Box::new(
+            zeolite::vpux::passes::mem_permute_processing::MemPermuteProcessingPipelineRewriterExecutorPass,
+        ),
+        Box::new(
+            zeolite::vpux::passes::mem_permute_processing::ConvertMemPermuteToOpPass,
+        ),
+        Box::new(CanonicalizerPass),
         Box::new(zeolite::vpux::conversion::convert_ie_to_vpu_nce::ConvertIEToVPUNCEPass),
         Box::new(ConvertLayers2VPUPass),
     ];
@@ -220,7 +278,10 @@ fn the_m4_full_blob_diff() {
     let (ctx, module) = run_chain_with_module("zattn-m4");
     let perf = PerfInput {
         ticks: [[148; 5], [121; 5], [102; 5], [89; 5], [78; 5]],
-        activity_factor: 0.000635,
+        // the golden's exact activity word (0x3a2673dd = 0.00063496624
+        // — the round 0.000635 the gate session pinned misses the
+        // f32 bits; the value is a pinned VPUNN-boundary input)
+        activity_factor: 0.0006349662435241044,
     };
     let blob = emit_blob(&ctx, &module, &perf).expect("the m4 blob emission");
     std::fs::write("/tmp/opencode/m4_ours.blob", &blob).unwrap();
