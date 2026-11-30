@@ -1120,10 +1120,21 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
         "IE.split-and-map-bilinear-interpolate-on-dpu",
         "dialect/IE/transforms/pipelines.cpp (no interpolate in the corpus)",
     ));
-    // buildBatchTransformationPipeline (pipelines.cpp:63-75)
+    // buildBatchTransformationPipeline (pipelines.cpp:63-75) — the
+    // trace's member 232 (ConvertBatchedLayerTo1N). NOT a corpus no-op
+    // (the round-3 dump evidence REFUTES the old batch-1 claim): the
+    // live before/after pair at the exact position shows zdec2's
+    // FC-route convs carry N=16/N=8 forms (the flattened qk/pv head
+    // batch) and the pass creates +34 IE.Transpose (T 6->40, AR 39
+    // unchanged) — THE root owner of the zdec2 composition divergence:
+    // those transposes are what t2pc -> adjust-layouts -> optimize-
+    // reorders -> convert-to-mem-permute turn into the reference's
+    // 24-PermuteCast/6-MemPermute population (ours: 6 PC / 25 MP) and
+    // what unblocks the qk/pv IC-padding path. The MemPermute tail
+    // (members 262-295) operates DOWNSTREAM of this population.
     v.push(gap(
         "IE.batch-transformation",
-        "dialect/IE/transforms/pipelines.cpp:63-75 (convert-batched-layer-to-1n; all corpus activations are batch-1)",
+        "dialect/IE/transforms/pipelines.cpp:63-75 + passes/convert_batched_layer_to_1n.cpp (751 l; member 232 — FIRES on zdec2: T 6->40; the round-4 head item)",
     ));
     // ---- buildAdjustLayoutPipeline (IE/transforms/pipelines.cpp:212-241) ----
     v.push(gap(
@@ -1235,7 +1246,7 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
     ));
     v.push(gap(
         "IE.adjust-convolution-shape",
-        "dialect/IE/transforms/rewriters/adjust_convolution_shape.cpp (:100)",
+        "dialect/IE/transforms/rewriters/adjust_convolution_shape.cpp (:100/member 272 + :303; PROVEN CORPUS NO-OP by the round-3 live before/after dumps at BOTH sites: mnist-12 and zdec2 carry IR-identical before/after — only the dump headers differ)",
     ));
     v.push(gap(
         "IE.adjust-group-conv-shape",
@@ -1251,11 +1262,11 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
         // round-trip fold (verified against the member-276 dump)
     v.push(gap(
         "IE.adjust-convolution-weights",
-        "dialect/IE/transforms/passes/adjust_convolution_weights.cpp (:107)",
+        "dialect/IE/transforms/passes/adjust_convolution_weights.cpp (:107/member 277; PROVEN CORPUS NO-OP by the round-3 live before/after dumps: mnist-12 and zdec2 IR-identical)",
     ));
     v.push(gap(
         "IE.adjust-convolution-input-shape",
-        "dialect/IE/transforms/passes/adjust_convolution_input_shape.cpp (:108)",
+        "dialect/IE/transforms/passes/adjust_convolution_input_shape.cpp (:108/member 278; PROVEN NO-OP on mnist-12 by the round-3 live dump; FIRES on zdec2 — the H/W-unaligned convs get the AR→conv→AR wrapping ([1,128,8,1]→AR[1,128,4,2]→conv→AR back) AND the pass owns the softmax-connected machinery (the softmax-user/producer search :583-620 + the padSize/zero-const arms :868 — the reference's [1,16,4,4] softmax/pool forms; round-2's residual item 5 = THIS pass, 1547 l; the round-4 translation item)",
     ));
     v.push(gap(
         "IE.adjust-input-shape",
@@ -1300,7 +1311,7 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
                                                               // MemPermuteProcessing (:333-341)
     v.push(gap(
         "IE.mem-permute-processing",
-        "dialect/IE/transforms/factories/mem_permute_processing_pipeline_strategy_getter.cpp + passes/convert_mem_permute_to_op.cpp (MemPermuteProcessing :333-341)",
+        "dialect/IE/transforms/factories/mem_permute_processing_pipeline_strategy_getter.cpp + passes/convert_mem_permute_to_op.cpp (MemPermuteProcessing :333-341; ROUND-3 FINDING: the reference enters the tail (member 262) with MemPermute 6 + PermuteCast 31 vs our 25 + 6 — the population difference is created UPSTREAM at member 232 (ConvertBatchedLayerTo1N's +34 transposes, the corrected gap above), so translating the tail cannot close the composition gate until the batch-transformation root lands)",
     ));
     v.push(gap(
         "IE.optimize-view-like-ops",

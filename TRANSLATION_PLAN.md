@@ -2207,3 +2207,70 @@ exact pipeline position — scripts/vpux-refdump.sh):
   entry, ours vs the dump). 819 tests green, fmt, zeolite blob sha256
   795525b2..c96 unchanged, all five goldens verified.
 >>>>>>> stage25-ssft
+
+## Stage 25-r3 — the dump-derived round 3: the post_op route + OptimizeSliceExpand + the zdec2 root-owner finding (branch stage25-r3)
+
+The round-2 residual list, worked in pinned order with a live
+`vpux-refdump.sh` verification at every position:
+
+- **fuse-activation-ops LANDED** (member 165 — the AdjustForVU
+  rewriter executor's set, fuse_activation_ops.cpp 303 l):
+  FusePostOpsRewriter + FuseClampRewriter (the loud no-Corpus arm) +
+  SwapSliceWithActivation in benefit order; attributizePostOp, the
+  arch37xx LayerWithPostOpModel's isSupportedPostOp (Relu declines
+  MaxPool, the Default arm declines zdec2's Swishes — the reference's
+  own dump carries them unconverted), getFusedClamp's no-clamp path.
+  THE PPE POST-OP CALLBACK (ppe_factory.cpp:199-215
+  callback<IE::ReluAttr> — mode=LRELU on non-quantized output) now
+  lives in the shared dialect tree (dialect/vpu/nce.rs), so the NCE
+  conversion's ReLU post_op route FIRES: mnist-12 is now 3
+  VPU.NCEConvolution (2 carrying ppe_mode=LRELU) + 2 NCEMaxPool +
+  ZERO VPU.ReLU/Add/MatMul — the reference dump's exact member-165
+  exit composition (the round-2 named residual CLOSES).
+- **OptimizeSliceExpand LANDED** (members 276/281, the corpus-relevant
+  surface): FoldSliceExpand (the Slice→Expand round-trip fold — the
+  mnist pattern), OptimizeSliceExpand (the full fusion algebra:
+  getFuseMode + getSliceExpandFusedParameters), OptimizeExpandSlice
+  (the reverse), beneficialToKeepExpand IN FULL (the eltwise-chain
+  loop + getShapeCastExpandedShape + getFactors + the NCEInvariant
+  eltwise arm — zdec2's pairs DO feed one-use eltwise ops; the initial
+  loud-arm claim was wrong and the machinery is now faithful).
+  mnist-12's Expand/Slice collapses 3+3 → 1+1 — the reference
+  member-276 dump's exact form.
+- **THE ZDEC2 ROOT-OWNER FINDING** (the round-3 dump investigation,
+  per-section before/after pairs at every candidate position): the
+  MemPermute 25→2 / PermuteCast 6→37 divergence is NOT owned by the
+  MemPermute tail — the reference ENTERS the tail (member 262) with
+  MemPermute 6 + PermuteCast 31 vs our 25 + 6, and the population is
+  created UPSTREAM at **member 232 ConvertBatchedLayerTo1N** (751 l):
+  a live before/after pair shows it creating +34 IE.Transpose on zdec2
+  (T 6→40, AR 39 unchanged — the qk/pv FC-route convs' N=16/N=8 forms
+  are the flattened head batch, REFUTING the old "all corpus
+  activations are batch-1" no-op claim recorded on the gap). Those
+  transposes are what t2pc → adjust-layouts → optimize-reorders →
+  convert-to-mem-permute turn into the reference's 24-PC/6-MP
+  population. The same pass family owns the qk/pv unaligned-IC
+  blocker. The tail passes (MovePermutePostEltwise/BeforeOp/
+  ThroughEltwise/AdjustAroundOp/MemPermuteProcessing) operate
+  DOWNSTREAM of a population we never create — translating them
+  cannot close the composition gate until member 232 lands.
+- **The Adjust* conv passes, fire-analyzed with live dumps**:
+  AdjustConvolutionShape (both sites) + AdjustConvolutionWeights =
+  PROVEN corpus no-ops (mnist-12 AND zdec2 IR-identical before/after);
+  AdjustConvolutionInputShape = no-op on mnist, FIRES on zdec2 (the
+  AR→conv→AR H/W wrapping) AND owns the softmax-connected machinery
+  (the softmax-user/producer search + the padSize/zero-const arms —
+  round-2's residual item 5 is THIS pass).
+- The oracle re-pinned (13c/13d stages — mnist's ReLU lines disappear
+  at 13d); the wave-4 translated-subset count 42→47; the wave-5
+  post-conversion inventory re-pinned (the member-144 canonicalizer
+  added ahead of the executor — FuseConvAndBias is load-bearing: the
+  ReLU's producer becomes the bias-folded conv).
+- The round-4 queue (pinned): (1) ConvertBatchedLayerTo1N (member 232,
+  751 l — the zdec2 root owner), (2) AdjustConvolutionInputShape
+  (member 278, 1547 l — zdec2's H/W wrapping + the softmax-pad
+  machinery), (3) the MemPermute tail (now unblocked-in-principle
+  once 232 lands), (4) OptimizeSliceExpand's remaining ~20 patterns +
+  the LeakyRelu PPE callback (PReLUApproximation). Report:
+  docs/vpux-dump-round3-report.md. 842 tests green, fmt, zeolite blob
+  sha256 795525b2..c96 unchanged, goldens untouched.
