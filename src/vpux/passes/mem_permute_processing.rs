@@ -146,7 +146,9 @@ fn vpu_is_supported_permutation(ctx: &IrContext, nce_op: OpId, permute_op: OpId)
     // at this position are the 1x1 f16 Convolutions
     if !matches!(
         ctx.op(nce_op).name.op.as_str(),
-        "Convolution" | "GroupConvolution" | "MaxPool" | "AvgPool" | "Add"
+        // MaxPool8: the substrate frontend's name for the IE.MaxPool
+        // pool (the OV opset-v8 layer)
+        "Convolution" | "GroupConvolution" | "MaxPool" | "MaxPool8" | "AvgPool" | "Add"
     ) {
         return false;
     }
@@ -210,7 +212,10 @@ fn get_fusable_layer_with_permute(ctx: &IrContext, mp: OpId) -> Option<OpId> {
         "Convolution"
             | "GroupConvolution"
             | "TransposedConvolution"
+            // the substrate frontend's name for the IE.MaxPool pool
+            // (the OV opset-v8 layer; the reference prints it MaxPool)
             | "MaxPool"
+            | "MaxPool8"
             | "AvgPool"
             | "Add"
             | "Interpolate"

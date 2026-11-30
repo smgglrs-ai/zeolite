@@ -210,6 +210,17 @@ fn stages() -> Vec<(&'static str, Box<dyn Pass>)> {
                 zeolite::vpux::passes::adjust_convolution_input_shape::AdjustConvolutionInputShapePass,
             ),
         ),
+        // THE DUMP-DERIVED ROUND 6 stage: member 279
+        // (AdjustInputShape — the residual-Add Expand/Slice wrap moves
+        // into the ShapeCast domain; the live pair at the exact
+        // position: the 4 residual Adds get shapecast_expand_{0,1} +
+        // the in-place retyped result + shapecast_out + expand_out,
+        // Expand 7->6 / ShapeCast 0->12, the ONLY new locs in the
+        // whole member-279 diff)
+        (
+            "23j5-adjust-input-shape",
+            Box::new(zeolite::vpux::passes::adjust_input_shape::AdjustInputShapePass),
+        ),
         ("23k-canon-expansion2", Box::new(CanonicalizerPass)),
         (
             "23l-optimize-slice-expand-2",
@@ -221,6 +232,28 @@ fn stages() -> Vec<(&'static str, Box<dyn Pass>)> {
             Box::new(zeolite::vpux::passes::propagate_affine_reshape::PropagateAffineReshapePass),
         ),
         ("23o-canon-expansion3", Box::new(CanonicalizerPass)),
+        // THE ROUND-6 WIRED TAIL (the round-5 translated-but-blocked
+        // passes — the order-annotation divergence resolved at 23j,
+        // the executor's NHWC gates now ACCEPT): member 291
+        // (MemPermuteProcessingPipelineRewriterExecutor — MP 6->4 via
+        // FuseMemPermuteThroughViewOps + MemPermuteRewriter), member
+        // 292 (ConvertMemPermuteToOp — MP 4->2, +2 identity MaxPool)
+        // and the member-293 canonicalizer (the PC-pair fusion) —
+        // zdec2 reaches the reference's exit form MP 2 / PC 37 /
+        // PQ 0 / MaxPool 2
+        (
+            "23p-mem-permute-processing",
+            Box::new(
+                zeolite::vpux::passes::mem_permute_processing::MemPermuteProcessingPipelineRewriterExecutorPass,
+            ),
+        ),
+        (
+            "23q-convert-mem-permute-to-op",
+            Box::new(
+                zeolite::vpux::passes::mem_permute_processing::ConvertMemPermuteToOpPass,
+            ),
+        ),
+        ("23r-canon-exit", Box::new(CanonicalizerPass)),
         // THE ROUND-5 TRANSLATED-BUT-NOT-YET-WIRED tail (members
         // 291-294, the MemPermuteProcessing pipeline — the executor +
         // ConvertMemPermuteToOp in
@@ -292,23 +325,30 @@ fn build_characterization() -> String {
     out.push_str("# docs/data/zdec2-PropagateMemPermuteBeforeOp-{BEFORE,AFTER}.ir).\n");
     out.push_str("# 24 on zdec2 now CONVERTS (15 VPU.NCEConvolution + 4 VPU.NCEEltwise,\n");
     out.push_str("# no STAGE-FAILED — the PermuteQuantizeToNCEPermute blocker is\n");
-    out.push_str("# dissolved; the reference's 13+4 and the exit MP 2/PC 37 forms are\n");
-    out.push_str("# owned by the upstream order-annotation divergence: our pv convs\n");
-    out.push_str("# carry NCHW where the reference carries NHWC from member 258's own\n");
-    out.push_str("# BEFORE — the round-6 head item; the MemPermuteProcessing passes\n");
-    out.push_str("# (members 291-294) are translated + unit-gated in\n");
-    out.push_str("# mem_permute_processing.rs but NOT yet wired for exactly that\n");
-    out.push_str("# reason). 25 still fails at the pre-existing IE.ShapeCast rename\n");
-    out.push_str("# (cross-tree).\n");
+    out.push_str("# dissolved). THE DUMP-DERIVED ROUND 6: the order-annotation\n");
+    out.push_str("# divergence is RESOLVED at its root (our own 23j translation\n");
+    out.push_str("# built the ReshapeConvInput wrap types with the rank-canonical\n");
+    out.push_str("# NCHW instead of the reference's inferred layouts — fixed 1:1\n");
+    out.push_str("# with changeShape + Const::inferAffineReshapeOutputLayout), 23j5\n");
+    out.push_str("# (member 279 AdjustInputShape) lands, and the round-5\n");
+    out.push_str("# translated-but-blocked tail WIRES: 23p (member 291, MP 6->4),\n");
+    out.push_str("# 23q (member 292, MP 4->2 + the 2 identity MaxPool) and 23r (the\n");
+    out.push_str("# member-293 canon, PC -> 37) — zdec2 reaches the reference's exit\n");
+    out.push_str("# form MP 2 / PC 37 / PQ 0 / MaxPool 2 (the AR 51-vs-43,\n");
+    out.push_str("# SC 16-vs-11, Expand 4-vs-2, Slice 6-vs-0 residuals are owned by\n");
+    out.push_str("# the recorded OSE-remainder + baseline gaps; the 15-vs-13\n");
+    out.push_str("# NCEConvolution delta by the same population). mnist-12 GATES\n");
+    out.push_str("# the round-5 over-fire hazard: the executor now fuses its single\n");
+    out.push_str("# MP into the pool ODU (the reference's own member-291 mnist\n");
+    out.push_str("# behavior), CMTO takes nothing, and 25 PASSES (3 NCEConvolution\n");
+    out.push_str("# + 2 NCEMaxPool). 25 on zdec2 fails at the IE.MaxPool rename\n");
+    out.push_str("# (cross-tree, the conversion/ backend the parallel agent owns).\n");
     out.push_str("#\n");
     out.push_str("# 25-convert-layers-to-vpu: a STAGE-FAILED line is a recorded cross-tree\n");
     out.push_str("# gap (the conversion/ backend the parallel agent owns — zdec2's\n");
-    out.push_str("# IE.ShapeCast has no VPU rename there yet); the line regenerates\n");
-    out.push_str("# with the real inventory the day the rename lands.\n");
-    out.push_str("#\n");
-    out.push_str("# gap (the conversion/ backend the parallel agent owns — zdec2's\n");
-    out.push_str("# IE.ShapeCast has no VPU rename there yet); the line regenerates\n");
-    out.push_str("# with the real inventory the day the rename lands.\n");
+    out.push_str("# IE.MaxPool has no VPU rename there yet, the form the wired tail\n");
+    out.push_str("# now reaches); the line regenerates with the real inventory the\n");
+    out.push_str("# day the rename lands.\n");
     out.push_str("#\n");
     out.push_str("# 26-31 (wave 8 stage 3, the bufferization boundary): the DefaultHW\n");
     out.push_str("# prefix runs with the untranslated tail SKIPPED (each skipped member\n");

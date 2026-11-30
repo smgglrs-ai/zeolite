@@ -158,6 +158,27 @@ fn try_fold(ctx: &mut IrContext, op: OpId) -> Result<bool, String> {
             }
             Ok(false)
         }
+        // permute_cast.cpp:103-107 PermuteCastOp::fold — the identity
+        // form (same types + identity mem_perm) folds to the input
+        // (runs inside the greedy driver the MemPermuteProcessing
+        // executor uses — the mnist residual PC after the pool-ODU
+        // fusion, round 6)
+        "IE.PermuteCast" => {
+            let input = ctx.op(op).operands[0];
+            let identity_mem_perm = ctx
+                .get_attr(op, "mem_perm")
+                .and_then(|a| {
+                    crate::vpux::passes::propagate_mem_permute_through_softmax::parse_order_attr(&a)
+                })
+                .map(|p| p.is_identity())
+                .unwrap_or(false);
+            if ctx.value(input).ty == ctx.value(results[0]).ty && identity_mem_perm {
+                ctx.replace_all_uses_with(results[0], input);
+                ctx.erase_op(op);
+                return Ok(true);
+            }
+            Ok(false)
+        }
         // reorder.cpp:73-85
         "IE.Reorder" => {
             let input = ctx.op(op).operands[0];

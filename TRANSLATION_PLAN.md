@@ -2462,3 +2462,85 @@ regresses to form-modulo-the-named-residual until they land.
   the golden's. Report: docs/vpux-fin-report.md. 811 lib tests + all
   suites green, fmt, zeolite blob sha256 795525b2..c96 unchanged,
   goldens untouched.
+
+## Stage 25-r6 — the dump-derived round 6 (the composition round): the order-annotation divergence resolved AT ITS ROOT (our own round-4 AdjustConvolutionInputShape wrap types), AdjustInputShape (279) lands, the MemPermute tail WIRES — zdec2 reaches the reference's exit form MP 2 / PC 37 / PQ 0 / MaxPool 2, mnist-12 gate-proven clean (branch stage25-r6)
+
+- **THE ORDER-ANNOTATION DIVERGENCE RESOLVED** (the round-5 head item):
+  the bisect (a fresh IE_NPU_IR_PRINT_TO_FILE_TREE over zdec2 at
+  ~/.cache/zeolite/refdump/tree-r6 + a stage-wise OUR-side conv-order
+  trace) proves BOTH sides carry NHWC convs entering member 278 — the
+  reference's own ReshapeConvInput wrap PRESERVES it (the live
+  117_436/437 pair: every balance_reshape_in AR carries {order
+  (d0,d2,d3,d1)} in AND out; the conv clone retyped via changeShape on
+  its own output) — and OUR translation built the wrap types with
+  ie::retyped (the rank-canonical NCHW + DDR fresh type), dropping the
+  NHWC on all 17 convs at 23j exactly. FIXED 1:1 with the reference's
+  builders: change_shape (NDTypeInterface::changeShape) for the
+  conv/Expand/Slice output types + affine_reshape_out_type (the
+  AffineReshapeOp create's inferReturnTypeComponents over
+  Const::inferAffineReshapeOutputLayout — the substrate's existing
+  canonicalizer helper) for all three AR sites. The round-5 framing
+  ("a round-1..4 pass missed") is corrected: a round-4 type-construction
+  bug invisible to the inventory-only oracle.
+- **AdjustInputShape 1:1 + WIRED** (member 279, adjust_input_shape.cpp
+  1939 l → adjust_input_shape.rs, stage 23j5): ExpandEltwiseRewriter<
+  Multiply/Subtract/Add> with the full ExpandEltwisePattern machinery
+  (init :204-449 — the classification gates, the common unexpanded
+  shape, onlyExpandOnDimC + hasEfficientWorkload (numCluster pinned 1)
+  + isLargeOpNeedTiling (FALSE on every corpus site by a 245x margin,
+  recorded) + the getShapeCastExpandedShape target (made pub in
+  optimize_slice_expand.rs) + the AlignedChannels producer-walk
+  override; opCostReduced :451-482; rewrite :484-700 — the
+  shapecast_expand_{0,1}/shapecast_out/expand_out chain, the owner-only
+  use moves with the QuantizeCast-chain walk, the in-place result
+  retype, replaceAllUsesExcept). Live-pair-verified
+  (docs/data/zdec2-AdjustInputShape-{BEFORE,AFTER}.ir): the 4 residual
+  Adds take the exact chain at the [1,16,8,8] target; the ONLY new locs
+  in the reference's whole member-279 diff. The GroupConv/PQ/pooling/
+  batched rewriters + the EltwiseShapeRewriter x20 tail + the const
+  ContentAttr arm are the recorded scoped gaps (dump-proven unfired).
+- **UniquifySimilarOps (283) NOT translated — the round-5 firing claim
+  CORRECTED**: the fresh tree proves it a byte-identical no-op on zdec2
+  (all three of its pipeline runs; the pair 121_442/443: AR 57→57);
+  the AR 61→57 dedup is the canon(280)/CSE(282) pair (our existing
+  23k/23m stages), the AR 57→47 drop is the second PAR (285). The
+  firing-table doc carries the correction.
+- **THE MEMPERMUTE TAIL WIRES** (stages 23p/23q/23r — the round-5
+  unit-proven executor + CMTO + the exit canon): with the NHWC orders
+  in place the executor's corpus gates ACCEPT — zdec2: MP 6→4 at 23p,
+  MP 4→2 + the 2 identity MaxPool + PC→37 at 23q/23r — **THE
+  REFERENCE'S EXIT FORM MP 2 / PC 37 / PQ 0 / MaxPool 2, oracle-pinned
+  at stage 23r**. The remaining exit deltas (AR 51-vs-43, SC 16-vs-11,
+  Expand 4-vs-2, Slice 6-vs-0) are the recorded OSE-remainder +
+  pre-existing AR-baseline gaps; through the population they own the
+  15-vs-13 NCEConvolution conversion delta (24 still converts with no
+  STAGE-FAILED).
+- **THE MNIST-12 OVER-FIRE HAZARD GATED** (the round-5 analysis
+  reproduced then fixed): the first wiring regressed mnist (our CMTO
+  took its single MP → an IE.MaxPool blocking 25) — root-caused against
+  a fresh mnist tree (the reference's own executor fuses that MP into
+  the pool ODU at member 291; the round-5 "mnist executor no-op" claim
+  corrected); fixed by adding MaxPool8 (the substrate frontend's name
+  for the IE.MaxPool pool) to the two layer-name gates +
+  IE.PermuteCastOp::fold (permute_cast.cpp:103-107, the identity form)
+  in the canonicalizer (the reference's greedy driver folds the
+  residual identity PC). FINAL: mnist 23p MP 1→0, 23r PC 3 = the
+  reference's exit, 24 = 3 NCEConvolution + 2 NCEMaxPool, 25 PASSES.
+  zdec2's 25 fails at the IE.MaxPool VPU rename (cross-tree, the
+  backend agent's — the round-5-predicted form, honestly recorded).
+- The IE-pipeline completeness statement: every member from 258 to 321
+  that FIRES on zdec2 now has a translated, wired, dump-verified owner
+  in our stage list; the remaining untranslated members are all
+  dump-proven no-ops (the corrected firing table). The round-7 queue:
+  the OSE remainder (the Expand/Slice/SC exit deltas), the +4 AR
+  baseline + the +2 reorder delta (the AR exit delta + the 15-vs-13
+  conversion population), the cross-tree renames.
+- The oracle re-pinned (REGENERATE_ORACLE=1) with 23j5/23p/23q/23r and
+  the round-6 derivation comments; the live dump pairs archived
+  (zdec2-AdjustInputShape-{BEFORE,AFTER},
+  zdec2-MemPermuteProcessingExecutor-291-{BEFORE,AFTER},
+  mnist-12-MemPermuteProcessingExecutor-291-{BEFORE,AFTER},
+  zdec2-AdjustConvolutionInputShape-order-NHWC-AFTER — the divergence
+  root evidence). Report: docs/vpux-dump-round6-report.md. 889 test
+  lines green (811 lib), fmt, zeolite blob sha256 795525b2..c96
+  unchanged, goldens untouched.
