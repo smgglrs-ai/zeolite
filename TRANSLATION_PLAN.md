@@ -2207,3 +2207,47 @@ exact pipeline position — scripts/vpux-refdump.sh):
   entry, ours vs the dump). 819 tests green, fmt, zeolite blob sha256
   795525b2..c96 unchanged, all five goldens verified.
 >>>>>>> stage25-ssft
+
+# Stage 26-nbuf — the NCE-BUFFERIZATION session: bufferize_vpu_nce_ops_interface + the DDR→CMX mechanism + the shave task serialization (branch stage25-nbuf)
+
+The wave-12 named dependency session. Three commits, all green (789
+lib tests + all suites, fmt, `zeolite blob` sha256 795525b2…c96
+unchanged, goldens untouched, the oracle regenerated). Report:
+docs/vpux-ncebuf-report.md.
+
+**Landed**:
+- `backend/lower_vpu2_vpuip/nce_cluster_task.rs` —
+  bufferize_vpu_nce_ops_interface.cpp 1:1 corpus-scoped (NCEConvolution
+  :446-516 / NCEMaxPool :522-576 / NCEEltwise :777-832 →
+  VPUIP.NCEClusterTask with the 27-group operand frame +
+  operandSegmentSizes, the NCETaskType enum, the kernel attr frame, the
+  PPE attr form, the golden-config operand contracts LOUD; addDPUTasks
+  = ZERO DPU tasks — the NCEWorkloadsPipeline gap feeds the task body).
+- The SW-model members + the bufferize_vpu_ops_interface patterns
+  (Convolution/MemPermute/SoftMax/Swish/Multiply/ReLU/MaxPool8
+  kernel-info cases; Copy :137-147, PermuteCast :415-429 the view form,
+  Split :249-290). THE CITATION CORRECTED: VPU.ConvolutionOp is in the
+  SW attach list (:518 — the unconverted-conv fallback), NOT the NCE
+  interface.
+- `dialect/vpu/transforms/adjust_memory_space_for_shv_ops.rs` — THE
+  DDR→CMX MECHANISM (the wave-11/12 four-residual root; the wrong
+  ConfigGuard no-op corrected: SoftwareLayerOpInterface is attached to
+  the VPU-dialect layer ops, ops.cpp:817-1000 — the pass FIRES).
+- `elf_out/task_sections.rs` — the shave task serialization:
+  task.shave.range (40-B VpuActKernelRange) + task.shave.invocation
+  (96-B VpuActKernelInvocation), field-by-field gated vs the golden
+  rope.
+
+**The gates**: (a) m4's chain CROSSES the conv bufferization (the SW
+form; the golden's DPU form is the round-3 NCE-conversion composition
+dependency — the reference converted the FC-route conv, ours declined
+it); mnist-12 crosses with VPUIP.NCEClusterTask=1 (the NCEMaxPool
+pattern fires on the real chain); zdec2 advances to the ShapeCast
+gap. (b) the section ledger advances: the two-list channel split, the
+3-work-item form with the compute task at wi 2 (the golden's index),
+dma_from_cmx_used=1 (the golden's), m4's weights-copy producer,
+task.shave.range/invocation form-exact. The honest regression: the
+pre-fusion copy chain adds the +1 barrier (rope 5 vs 4; ours[1..] ==
+the golden's table) — FuseLastCopy/OptimizeDMACopies/OptimizeCopies
+(the loud tail gaps) own it; the wave-11 managedBarrier byte gate
+regresses to form-modulo-the-named-residual until they land.
