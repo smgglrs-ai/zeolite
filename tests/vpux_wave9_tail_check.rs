@@ -383,10 +383,9 @@ fn the_m4_fire_analysis_report() {
         .iter()
         .any(|m| *m == "VPUIP.ConvertAsyncOpsToTasks"));
     assert!(report.ran.iter().any(|m| *m == "VPUIP.AddStartBarrier"));
-    assert!(report
-        .loud_gaps
-        .iter()
-        .any(|m| *m == "VPUIP.FeasibleAllocation"));
+    // FeasibleAllocation is TRANSLATED now (the stage-26-gate session:
+    // the corpus-scoped CMX workspace allocation); it must RUN, not gap
+    assert!(report.ran.iter().any(|m| *m == "VPUIP.FeasibleAllocation"));
 }
 
 /// 3. rope + gqa-rot cross the tail too (the other NCE-free entries).

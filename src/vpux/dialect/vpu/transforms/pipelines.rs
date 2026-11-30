@@ -269,6 +269,7 @@ impl Pass for VpuCanonicalizerSlot {
     }
     fn run(&mut self, ctx: &mut IrContext, pc: &PassContext) -> Result<(), PassError> {
         CanonicalizerPass.run(ctx, pc)?;
+        fold_vpu_affine_reshapes(ctx)?;
         if !no_foldable_vpu_form(ctx) {
             return Err(PassError {
                 pass: "mlir.canonicalizer",
@@ -280,6 +281,29 @@ impl Pass for VpuCanonicalizerSlot {
         }
         Ok(())
     }
+}
+
+/// `VPU::AffineReshapeOp::fold` (VPU/IR/ops/affine_reshape.cpp:842-857)
+/// — the identity arm, applied as the greedy driver applies every
+/// `OpFoldResult` fold: replace all uses with the input, erase the op.
+/// (The const-fed ContentAttr arm :849-853 has no corpus form — the
+/// assert below keeps it loud if one ever appears.)
+fn fold_vpu_affine_reshapes(ctx: &mut IrContext) -> Result<(), PassError> {
+    use crate::vpux::ir::OpName;
+    let candidates: Vec<crate::vpux::ir::OpId> = ctx
+        .walk_block(ctx.module_block())
+        .into_iter()
+        .filter(|&o| ctx.op(o).name == OpName::new("VPU", "AffineReshape"))
+        .collect();
+    for op in candidates {
+        let input = ctx.op(op).operands[0];
+        let result = ctx.op(op).results[0];
+        if ctx.value_type(input) == &ctx.value(result).ty {
+            ctx.replace_all_uses_with(result, input);
+            ctx.erase_op(op);
+        }
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------

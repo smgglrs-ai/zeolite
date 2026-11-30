@@ -213,10 +213,13 @@ fn the_rope_dma_descriptors_match_the_golden_form() {
         assert_eq!(a.cons, b.cons, "L0[{i}]: cons masks");
         assert!(a.pad_zero && b.pad_zero, "L0[{i}]: pad");
         if i >= 2 {
-            // the real DMAs' address words are relocations (the words
-            // stay 0; the relas patch them)
+            // the real DMAs' src words are relocations (the io inputs:
+            // the words stay 0; the relas patch them)
             assert_eq!(a.src, 0, "L0[{i}]: src word");
-            assert_eq!(a.dst, 0, "L0[{i}]: dst word");
+            // the DST words are FeasibleAllocation's DIRECT CMX
+            // workspace addresses — the stage-26-gate closure (the
+            // golden's 0x40218000+ words)
+            assert_eq!(a.dst, b.dst, "L0[{i}]: dst word (the CMX workspace)");
         }
         // the address words: the fetch dsts are the DIRECT CMX task
         // locations (ResolveWLMTaskLocation's slot model — EXACT);
@@ -552,12 +555,12 @@ fn the_shave_task_sections_match_the_golden_form() {
         u64at(g_range, 16),
         "text_window_base (rela'd)"
     );
-    // code_size: the ShaveCodeGen gap (the golden's compiled 0x1130)
-    assert_eq!(u32::from_le_bytes(r[24..28].try_into().unwrap()), 0);
+    // code_size: the prebuild resource (rope_ilv.4000xx.elf .text =
+    // the golden's compiled 0x1130) — the stage-26-gate closure
     assert_eq!(
+        u32::from_le_bytes(r[24..28].try_into().unwrap()),
         u32::from_le_bytes(g_range[24..28].try_into().unwrap()),
-        0x1130,
-        "the golden's compiled text size — the named gap"
+        "code_size (the prebuild kernel text)"
     );
     assert_eq!(u64at(r, 32), u64at(g_range, 32), "kernel_invo_count = 0");
     // the pads

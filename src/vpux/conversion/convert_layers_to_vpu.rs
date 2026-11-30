@@ -257,6 +257,38 @@ drr_rename!(
     SLICE,
     vpu::SLICE
 );
+// :354-373 — IE.MaxPool -> VPU.MaxPool (createMaxPoolOp carries input,
+// kernel_size, strides, pads_begin, pads_end, rounding_type, post_op,
+// clamp — the substrate's attrs ride the rename; the DRR's
+// ShouldBeNull guards on scale/static_scale never bind: the substrate
+// IE op carries neither)
+const IE_MAX_POOL: fn() -> OpName = || OpName::new("IE", "MaxPool");
+drr_rename!(
+    RewriteMaxPool,
+    "RewriteMaxPool",
+    "conversion/rewriters/convert_layers_to_VPU.td:354-373",
+    IE_MAX_POOL,
+    vpu::MAX_POOL
+);
+// :2059-2071 — IE.ShapeCast -> VPU.ShapeCast (the shapecast_out chain
+// of the AdjustInputShape rewrites and the MemPermute tail cross here)
+const IE_SHAPE_CAST: fn() -> OpName = || OpName::new("IE", "ShapeCast");
+drr_rename!(
+    RewriteShapeCast,
+    "RewriteShapeCast",
+    "conversion/rewriters/convert_layers_to_VPU.td:2059-2071",
+    IE_SHAPE_CAST,
+    vpu::SHAPE_CAST
+);
+// :1351-1367 — IE.ScaleShift -> VPU.ScaleShift (input/weights/biases)
+const IE_SCALE_SHIFT: fn() -> OpName = || OpName::new("IE", "ScaleShift");
+drr_rename!(
+    RewriteScaleShift,
+    "RewriteScaleShift",
+    "conversion/rewriters/convert_layers_to_VPU.td:1351-1367",
+    IE_SCALE_SHIFT,
+    vpu::SCALE_SHIFT
+);
 
 /// convert_layers_to_VPU.td:375-398 — IE.Convolution -> VPU.Convolution.
 /// The DRR constraints demand scale/zero_points (operands) and
@@ -562,6 +594,9 @@ impl Pass for ConvertLayers2VPUPass {
                 Box::new(RewriteRoPE),
                 Box::new(RewriteExpand),
                 Box::new(RewriteSlice),
+                Box::new(RewriteMaxPool),
+                Box::new(RewriteShapeCast),
+                Box::new(RewriteScaleShift),
                 Box::new(RewriteAffineReshape),
                 Box::new(RewriteMemPermute),
                 Box::new(RewritePermuteQuantize),

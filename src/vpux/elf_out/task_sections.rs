@@ -306,7 +306,32 @@ fn resolve_addr(ctx: &IrContext, v: ValueId) -> AddrSymbol {
                     addend: off,
                 }
             } else if name.dialect == "VPURT" && name.op == "DeclareBuffer" {
-                AddrSymbol::Unresolved("DeclareBuffer section (the const/window buffers)")
+                // The statically-allocated buffer (FeasibleAllocation's
+                // rewrite / StaticAllocation's DeclareBuffer arm). The
+                // CMX workspace form carries the DIRECT address (the
+                // golden's io-copy dsts / result-DMA src are plain words:
+                // 0x40218000-class, no relocations); the DDR form is
+                // buffer.DDR.0 + offset (createAllocOp's section/offset
+                // model, static_allocation.cpp:88-96).
+                let section = ctx
+                    .get_attr(op, "section")
+                    .and_then(|a| a.as_str())
+                    .unwrap_or("DDR")
+                    .to_string();
+                let off = ctx
+                    .get_attr(op, "byte_offset")
+                    .and_then(|a| a.as_int())
+                    .unwrap_or(0);
+                if section.contains("CMX") {
+                    AddrSymbol::Direct(
+                        crate::vpux::backend::vpux_ip::feasible_allocation::CMX_BASE + off as u64,
+                    )
+                } else {
+                    AddrSymbol::Reloc {
+                        symbol: "buffer.DDR.0".into(),
+                        addend: off,
+                    }
+                }
             } else {
                 AddrSymbol::Unresolved("op result without a symbol model")
             }
@@ -751,7 +776,7 @@ pub fn emit_task_sections(ctx: &IrContext) -> TaskSections {
 fn emit_act_kernel_ranges(ctx: &IrContext, shv_tasks: &[OpId]) -> (Vec<u8>, Vec<SectionRela>) {
     let mut data = Vec::with_capacity(shv_tasks.len() * 40);
     let mut relas = Vec::new();
-    for (i, _t) in shv_tasks.iter().enumerate() {
+    for (i, &t) in shv_tasks.iter().enumerate() {
         let mut r = [0u8; 40];
         r[0] = 0; // WL_KERNEL
         r[1] = 0; // use_ram_barriers
@@ -764,9 +789,12 @@ fn emit_act_kernel_ranges(ctx: &IrContext, shv_tasks: &[OpId]) -> (Vec<u8>, Vec<
             symbol: "shave.text".into(),
             addend: 0,
         });
-        // code_size (+24): the compiled text size — the ShaveCodeGen gap
-        // (the golden rope's 0x1130); 0 with the divergence named
-        r[24..28].copy_from_slice(&0u32.to_le_bytes());
+        // code_size (+24): the compiled text size —
+        // DeclareKernelTextOp::getBinarySize (the prebuild resource:
+        // the golden rope's 0x1130 = rope_ilv.4000xx.elf's .text)
+        let code_size =
+            crate::vpux::shave_codegen::shave_params::kernel_code_size(ctx, t).unwrap_or(0);
+        r[24..28].copy_from_slice(&code_size.to_le_bytes());
         // kernel_invo_count (+32) = 0 (the mapped inference owns it)
         data.extend_from_slice(&r);
     }
