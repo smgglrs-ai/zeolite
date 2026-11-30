@@ -3567,6 +3567,14 @@ impl BarrierInfo {
 
         let mut operands = new_wait_barriers.clone();
         operands.extend(new_update_barriers.iter().copied());
+        // drop the task's stale use entries first (mlir's SSA use lists
+        // are automatic; this substrate's are explicit — a rewritten
+        // operand list must not leave phantom uses on REMOVED barrier
+        // values, or the unused-barrier counts diverge; the wave-11
+        // BarrierOptimization merge exposed it)
+        for &v in &ctx.op(task_op).operands.clone() {
+            ctx.values[v.0 as usize].uses.retain(|u| u.op != task_op);
+        }
         ctx.op_mut(task_op).operands = operands;
         ctx.set_attr(
             task_op,

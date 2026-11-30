@@ -62,10 +62,11 @@ fn move_after(ctx: &mut IrContext, op: OpId, anchor: OpId) {
 /// the task ops into readiness order and the barrier ops into
 /// production order (page-aligned when pages exist), then rebuilds the
 /// BarrierInfo over the new order.
-fn order_execution_tasks_and_barriers(
+pub fn order_execution_tasks_and_barriers(
     ctx: &mut IrContext,
     func: OpId,
     barrier_info: &mut BarrierInfo,
+    order_by_consumption: bool,
 ) -> Result<(), PassError> {
     barrier_info.update_ir(ctx);
 
@@ -136,11 +137,18 @@ fn order_execution_tasks_and_barriers(
                 .collect();
             for update_barrier in update_barriers {
                 barrier_info.remove_producer(update_barrier, ready_op);
+                // :190-197 — orderByConsumption=false: order the barrier
+                // at its FIRST producer (the runtime-hang WA,
+                // E#109198/E#104375); true: at its last
+                if !order_by_consumption && !new_barrier_order_set.contains(&update_barrier) {
+                    new_barrier_order.push(update_barrier);
+                    new_barrier_order_set.insert(update_barrier);
+                }
                 if barrier_info
                     .get_barrier_producers(update_barrier)
                     .is_empty()
                 {
-                    if !new_barrier_order_set.contains(&update_barrier) {
+                    if order_by_consumption && !new_barrier_order_set.contains(&update_barrier) {
                         new_barrier_order.push(update_barrier);
                         new_barrier_order_set.insert(update_barrier);
                     }
@@ -286,7 +294,7 @@ impl Pass for WlmSplitGraphToPagesPass {
             let mut barrier_info = BarrierInfo::new(module, func);
 
             // safeRunOnFunc :162 — order, then assign
-            order_execution_tasks_and_barriers(module, func, &mut barrier_info)?;
+            order_execution_tasks_and_barriers(module, func, &mut barrier_info, true)?;
             barrier_info.build_task_queue_type_map(module);
 
             // scheduleLegalizeForShvWithDpu (:79-152): NO sync tasks in

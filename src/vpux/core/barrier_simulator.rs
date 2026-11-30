@@ -91,6 +91,23 @@ pub struct Dependency {
 }
 
 impl VirtualDependencyTracker {
+    /// hpp:69-70 — `VirtualDependencyTracker(): _deps(1)`: dep index 0
+    /// is a PRE-SEEDED EMPTY sentinel; `add` returns 0 for tasks with
+    /// no wait/update barriers, so processSim(dep 0) is a no-op. (The
+    /// wave-11 fix: without the sentinel, dep 0 aliased the FIRST real
+    /// dependency and empty tasks — the FIFO-trimmed middle io-copies —
+    /// re-executed it, corrupting the barrier counts and deadlocking
+    /// the WLM simulation.)
+    pub fn new() -> VirtualDependencyTracker {
+        VirtualDependencyTracker {
+            ids: Vec::new(),
+            deps: vec![Dependency {
+                consumer: (0, 0),
+                producer: (0, 0),
+            }],
+        }
+    }
+
     /// add(TaskOp) (cpp:60-82) — extract wait/update barrier VIDs.
     pub fn add_task(&mut self, waits: &[i64], posts: &[i64]) -> i64 {
         self.add(waits, posts)
@@ -221,7 +238,7 @@ impl BarrierSimulator {
             wlm_page_approach: false,
             barriers: Vec::new(),
             barrier_vid: Vec::new(),
-            vdt: VirtualDependencyTracker::default(),
+            vdt: VirtualDependencyTracker::new(),
             dma_tasks: (0..num_independent_dma_queues)
                 .map(|_| Vec::new())
                 .collect(),

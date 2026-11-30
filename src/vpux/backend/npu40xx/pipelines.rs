@@ -332,11 +332,14 @@ pub fn build_vpuip_default_hw_pipeline_40xx(
         "dialect/VPURT/transforms/passes/split_control_graph.cpp",
     ));
     // :284-285 — BarrierOptimization (linearizeSchedule = false ⇒ RUNS)
+    // TRANSLATED (wave 11, corpus-scoped): the barrier MERGE — the rope
+    // golden's single input-region barrier owner (mergeBarriers +
+    // the FIFO producer trim + postProcessBarrierOps' unused-barrier
+    // erasure)
     if !options.linearize_schedule {
-        v.push(gap(
-            "VPUIP.BarrierOptimization",
-            "dialect/VPUIP/transforms/passes/barrier_optimization.cpp",
-        ));
+        v.push(BackendEntry::Pass(Box::new(
+            crate::vpux::backend::vpux_ip::barrier_optimization::BarrierOptimizationPass,
+        )));
     }
     v.push(gap(
         "VPURT.SimplifySchedule",
@@ -425,10 +428,13 @@ pub fn build_vpuip_default_hw_pipeline_40xx(
     v.push(canon()); // :344
                      // :346-348 — IntermediateBufferOutput (off)
                      // :350-352 — FindWlmEnqueueBarrierWithPages (PWLM_V0_1 — RUNS)
-    v.push(gap(
-        "VPURT.FindWlmEnqueueBarrierWithPages",
-        "dialect/VPURT/transforms/passes/find_wlm_enqueue_barrier_with_pages.cpp",
-    ));
+                     // TRANSLATED (wave 11, corpus-scoped): the enqueue-barrier
+                     // stamping — DMA tasks at bootstrap, non-DMA tasks at the
+                     // start barrier (the golden's managedBarrier[0]
+                     // work_item_idx/enqueue_count content)
+    v.push(BackendEntry::Pass(Box::new(
+        crate::vpux::backend::vpurt::find_wlm_enqueue_barrier_with_pages::FindWlmEnqueueBarrierWithPagesPass,
+    )));
     v.push(gap(
         "VPURT.InferenceExecutionAnalysis",
         "dialect/VPURT/transforms/passes/inference_execution_analysis.cpp",
