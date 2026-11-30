@@ -116,6 +116,16 @@ fn stages() -> Vec<(&'static str, Box<dyn Pass>)> {
             "13b-convert-to-scale-shift",
             Box::new(zeolite::vpux::passes::convert_to_scale_shift::ConvertToScaleShiftPass),
         ),
+        // THE DUMP-DERIVED ROUND 3 stages: member 144 (the
+        // Canonicalizer whose FuseConvAndBias folds the ScaleShifts into
+        // the convs' bias operands) + member 165 (the AdjustForVU
+        // rewriter executor's fuse-activation-ops set — the mnist ReLUs
+        // become post_op = #IE.Relu<> on the bias-folded convs)
+        ("13c-canon-member-144", Box::new(CanonicalizerPass)),
+        (
+            "13d-fuse-activation-ops",
+            Box::new(zeolite::vpux::passes::fuse_activation_ops::FuseActivationOpsPass),
+        ),
         (
             "14-propagate-affine-reshape",
             Box::new(zeolite::vpux::passes::propagate_affine_reshape::PropagateAffineReshapePass),

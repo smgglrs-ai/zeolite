@@ -1,0 +1,843 @@
+//! `IE::createOptimizeSliceExpandPass` — dialect/IE/transforms/passes/
+//! optimize_slice_expand.cpp (2034 l, ~25 patterns), 1:1 (the
+//! corpus-relevant surface).
+//!
+//! The pipeline positions: the trace's members 276 + 281 (the
+//! ExpandAndOptimizeActivationChannels builder's :106/:111 sites — the
+//! two pinned gap slots in build_ie_pipeline_40xx) + member 308 (inside
+//! the DimensionAlignment builder, still the recorded gap). VERIFIED
+//! against a live reference dump at the exact position: mnist-12 BEFORE
+//! member 276 carries Expand x3 + Slice x3 (the expansion's
+//! Slice→Expand round-trips around the pool); AFTER the sites it
+//! carries Expand x1 (the input IC pad) + Slice x1 (the FC conv output
+//! cut) — the two round-trip pairs are folded and the pool reads the
+//! conv output directly (scripts/vpux-refdump.sh mnist-12
+//! OptimizeSliceExpand BEFORE/AFTER).
+//!
+//! safeRunOnFunc's pattern set (:1986-2024) — the translated surface:
+//! - `FoldSliceExpand` (:563-606, registered FIRST) — TRANSLATED: the
+//!   exact round-trip fold (Expand whose input is a Slice with the
+//!   source type == the expand result type and offsets == padsBegin →
+//!   the expand is replaced by the slice's source). THE mnist pattern.
+//! - `OptimizeSliceExpand` (:489-557) — TRANSLATED: the general
+//!   Slice→Expand fusion algebra (getSliceExpandFusedParameters
+//!   :365-406 + getFuseMode :315-326; the CONVERT_TO_SLICE /
+//!   CONVERT_TO_EXPAND per-dim overlap arithmetic). The eltwise
+//!   keep-check's getShapeCastExpandedShape arm is LOUD — no corpus
+//!   Slice→Expand pair feeds a one-use Add/Multiply (verified: mnist's
+//!   expands feed MaxPool/Convolution, zdec2's feed the softmax/
+//!   mempermute chains).
+//! - `OptimizeExpandSlice` (:1092-1133) — TRANSLATED: the reverse
+//!   direction (a Slice among the expand output's users,
+//!   getExpandSliceFusedParameters :443-484).
+//!
+//! The recorded scoped gaps (no corpus path reaches them — the middle
+//! ops / pattern shapes do not exist on the corpus): the
+//! OptimizeSliceImplicitExpand instantiations (QuantizeCast/HSwish/
+//! Swish/Gelu/Clamp middle ops), OptimizeSliceSoftmaxExpand (the
+//! zdec2 softmax-pad form — item 5's machinery, the reference's
+//! SoftMax carries padSize), the LayoutCast/ViewLike/ShapeCast chain
+//! patterns (no LayoutCast/ShapeCast-then-Expand chains on the corpus),
+//! the Concat/PRelu/Eltwise multi-input patterns (no Concat/PRelu; the
+//! eltwise forms need the AdjustInputShapeForEltwise interplay),
+//! OptimizeSliceOpsExpand (the op-chain general form), and
+//! SliceAfterAddForLayoutCastExpandAddRewriter (no LayoutCast).
+
+use crate::vpux::ir::rewriter::{PatternRewriter, RewritePattern};
+use crate::vpux::ir::{Attribute, IrContext, OpId, OpName};
+use crate::vpux::passes::ie::func_bodies;
+use crate::vpux::passes::{drivers, Pass, PassContext, PassError};
+
+/// IE::FuseMode (optimize_slice_expand.hpp) — the fusion product.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FuseMode {
+    ConvertToSlice,
+    ConvertToExpand,
+}
+
+/// optimize_slice_expand.cpp:315-326 `IE::getFuseMode` — all input dims
+/// >= the output dims ⇒ CONVERT_TO_SLICE, else CONVERT_TO_EXPAND.
+fn get_fuse_mode(pattern_in_shape: &[i64], pattern_out_shape: &[i64]) -> FuseMode {
+    assert_eq!(pattern_in_shape.len(), pattern_out_shape.len());
+    if pattern_in_shape
+        .iter()
+        .zip(pattern_out_shape.iter())
+        .all(|(i, o)| i >= o)
+    {
+        FuseMode::ConvertToSlice
+    } else {
+        FuseMode::ConvertToExpand
+    }
+}
+
+type FusedParameters = (Vec<i64>, Vec<i64>, FuseMode);
+
+/// optimize_slice_expand.cpp:365-406 `IE::getSliceExpandFusedParameters`
+/// — Slice→(optional implicit)→Expand: the per-dim overlap arithmetic.
+/// CONVERT_TO_SLICE: newSliceOffsets/newSliceSizes;
+/// CONVERT_TO_EXPAND: newPadsBegin/newPadsEnd.
+fn get_slice_expand_fused_parameters(
+    pattern_in_shape: &[i64],
+    pattern_out_shape: &[i64],
+    expand_pads_begin: &[i64],
+    expand_pads_end: &[i64],
+    slice_offsets: &[i64],
+    slice_static_sizes: &[i64],
+) -> Option<FusedParameters> {
+    let rank = pattern_in_shape.len();
+    let fuse_mode = get_fuse_mode(pattern_in_shape, pattern_out_shape);
+    let mut first = vec![0i64; rank];
+    let mut second = vec![0i64; rank];
+    for idx in 0..rank {
+        let input_len = pattern_in_shape[idx];
+        let slice_offset = slice_offsets[idx];
+        let slice_static_size = slice_static_sizes[idx];
+        let pad_begin = expand_pads_begin[idx];
+        let pad_end = expand_pads_end[idx];
+        let out_data_max_range = slice_offset + slice_static_size + pad_end;
+        if fuse_mode == FuseMode::ConvertToSlice
+            && pad_begin <= slice_offset
+            && out_data_max_range <= input_len
+        {
+            first[idx] = slice_offset - pad_begin;
+            second[idx] = pad_begin + slice_static_size + pad_end;
+        } else if fuse_mode == FuseMode::ConvertToExpand
+            && pad_begin >= slice_offset
+            && out_data_max_range >= input_len
+        {
+            first[idx] = pad_begin - slice_offset;
+            second[idx] = pad_end - (input_len - slice_offset - slice_static_size);
+        } else {
+            return None;
+        }
+    }
+    Some((first, second, fuse_mode))
+}
+
+/// optimize_slice_expand.cpp:443-484 `IE::getExpandSliceFusedParameters`
+/// — Expand→(optional implicit)→Slice: the reverse overlap arithmetic.
+fn get_expand_slice_fused_parameters(
+    pattern_in_shape: &[i64],
+    pattern_out_shape: &[i64],
+    expand_pads_begin: &[i64],
+    slice_offsets: &[i64],
+    slice_static_sizes: &[i64],
+) -> Option<FusedParameters> {
+    let rank = pattern_in_shape.len();
+    let fuse_mode = get_fuse_mode(pattern_in_shape, pattern_out_shape);
+    let mut first = vec![0i64; rank];
+    let mut second = vec![0i64; rank];
+    for idx in 0..rank {
+        let input_len = pattern_in_shape[idx];
+        let slice_offset = slice_offsets[idx];
+        let slice_static_size = slice_static_sizes[idx];
+        let pad_begin = expand_pads_begin[idx];
+        let expand_data_range = pad_begin + input_len;
+        let slice_data_range = slice_offset + slice_static_size;
+        if fuse_mode == FuseMode::ConvertToSlice
+            && pad_begin <= slice_offset
+            && expand_data_range >= slice_data_range
+        {
+            first[idx] = slice_offset - pad_begin;
+            second[idx] = slice_static_size;
+        } else if fuse_mode == FuseMode::ConvertToExpand
+            && pad_begin >= slice_offset
+            && expand_data_range <= slice_data_range
+        {
+            first[idx] = pad_begin - slice_offset;
+            second[idx] = slice_offset + slice_static_size - pad_begin - input_len;
+        } else {
+            return None;
+        }
+    }
+    Some((first, second, fuse_mode))
+}
+
+/// The substrate Expand form: pads_begin/pads_end IntArrays
+/// (IE.ExpandOp's .td params).
+fn expand_pads(ctx: &IrContext, op: OpId) -> Option<(Vec<i64>, Vec<i64>)> {
+    let begin = ctx.get_attr(op, "pads_begin")?.as_int_array()?.to_vec();
+    let end = ctx.get_attr(op, "pads_end")?.as_int_array()?.to_vec();
+    Some((begin, end))
+}
+
+/// The substrate Slice form: static_offsets/static_sizes IntArrays.
+fn slice_offsets_sizes(ctx: &IrContext, op: OpId) -> Option<(Vec<i64>, Vec<i64>)> {
+    let offsets = ctx.get_attr(op, "static_offsets")?.as_int_array()?.to_vec();
+    let sizes = ctx.get_attr(op, "static_sizes")?.as_int_array()?.to_vec();
+    Some((offsets, sizes))
+}
+
+/// expand_utils.cpp:306-334 `shouldSkipFoldForSliceExpandDifferentPadding`
+/// — the dynamic-shape arm only; the substrate shape universe is static
+/// (Shape holds i64s), so the fold is never skipped.
+fn should_skip_fold_for_slice_expand_different_padding() -> bool {
+    false
+}
+
+/// shape_infer.cpp:121-137 `getFactors` — split `total` into `num`
+/// factors (num == 1: the total; num == 2: the balanced pair from the
+/// sqrt down; num > 2: failure).
+fn get_factors(total: i64, num: usize) -> Option<Vec<i64>> {
+    if total < 0 {
+        return None;
+    }
+    if num == 1 {
+        return Some(vec![total]);
+    }
+    if num > 2 {
+        return None;
+    }
+    let mut i = (total as f64).sqrt() as i64;
+    if i < 1 {
+        i = 1;
+    }
+    while i >= 1 {
+        if total % i == 0 {
+            return Some(vec![total / i, i]);
+        }
+        i -= 1;
+    }
+    None
+}
+
+/// shape_infer.cpp:151-211 `IE::getShapeCastExpandedShape` — reorganize
+/// the unexpanded shape so the dims needing alignment are aligned (C
+/// kept aligned when it already is; W aligned on the NHWC→NCHW layout
+/// pair; every changed dim aligned), the rest split from the remaining
+/// size via getFactors. Returns None when the total size is not
+/// divisible by the alignment product.
+fn get_shape_cast_expanded_shape(
+    ctx: &IrContext,
+    op: OpId,
+    expanded_shape: &[i64],
+    unexpanded_shape: &[i64],
+) -> Option<Vec<i64>> {
+    if unexpanded_shape.is_empty() {
+        return None;
+    }
+    let od = ctx.op(op);
+    let input_type = ctx.value(od.operands[0]).ty.clone();
+    let output_type = ctx.value(od.results[0]).ty.clone();
+    let size_to_align = i64::max(
+        crate::vpux::dialect::layout_info::nce::get_alignment(&input_type.elem_type),
+        crate::vpux::dialect::layout_info::nce::get_alignment(&output_type.elem_type),
+    );
+    let total_size: i64 = unexpanded_shape.iter().product();
+    let mut new_expanded_shape = vec![1i64; expanded_shape.len()];
+    let mut dims_to_align = std::collections::BTreeSet::<usize>::new();
+    const C: usize = 1;
+    const W: usize = 3;
+    if unexpanded_shape[C] % size_to_align == 0 {
+        // if the original channel dimension was aligned, keep it
+        new_expanded_shape[C] = size_to_align;
+        dims_to_align.insert(C);
+    }
+    let in_order = input_type.order;
+    let out_order = output_type.order;
+    if in_order == crate::vpux::ir::types::DimsOrder::NHWC
+        && out_order == crate::vpux::ir::types::DimsOrder::NCHW
+        && unexpanded_shape[W] % size_to_align == 0
+    {
+        // if the original width dimension needs to align and is already
+        // aligned, keep it
+        new_expanded_shape[W] = size_to_align;
+        dims_to_align.insert(W);
+    }
+    for (index, value) in expanded_shape.iter().enumerate() {
+        if *value != unexpanded_shape[index] {
+            // other dimensions to expand
+            new_expanded_shape[index] = size_to_align;
+            dims_to_align.insert(index);
+        }
+    }
+    let total_size_to_align = size_to_align.pow(dims_to_align.len() as u32);
+    if total_size % total_size_to_align != 0 {
+        return None;
+    }
+    let remaining_size = total_size / total_size_to_align;
+    let factors = get_factors(
+        remaining_size,
+        unexpanded_shape.len() - 1 - dims_to_align.len(),
+    )?;
+    let mut factor_index = 0;
+    for index in 1..new_expanded_shape.len() {
+        if dims_to_align.contains(&index) {
+            continue;
+        }
+        new_expanded_shape[index] = factors[factor_index];
+        factor_index += 1;
+    }
+    Some(new_expanded_shape)
+}
+
+/// expand_utils.cpp:263-303 `beneficialToKeepExpand` — keep the Expand
+/// when it is beneficial for a downstream eltwise chain (the
+/// AdjustInputShapeForEltwise interplay). The loop: a one-use
+/// NCE-supported eltwise child whose getShapeCastExpandedShape
+/// succeeds; keep when its first user is not a Slice or the slice's
+/// first user is not an Expand; the chain continues through the slice.
+/// The GroupConvolution arm of isEltwiseOp (isEltwiseGroupConv) is
+/// declined — no GroupConvolution exists on the corpus.
+fn beneficial_to_keep_expand(
+    ctx: &IrContext,
+    unexpanded_shape: &[i64],
+    expanded_shape: &[i64],
+    child_op: OpId,
+) -> Result<bool, String> {
+    // childOp->hasOneUse() — an op with no results has no uses
+    if ctx.op(child_op).results.is_empty() || ctx.value(ctx.op(child_op).results[0]).uses.len() != 1
+    {
+        return Ok(false);
+    }
+    let mut child_op = child_op;
+    loop {
+        let name = ctx.op(child_op).name.to_string();
+        let is_eltwise_op = matches!(name.as_str(), "IE.Multiply" | "IE.Subtract" | "IE.Add");
+        if !is_eltwise_op {
+            return Ok(false);
+        }
+        // NCEInvariant::isSupported's Add/Subtract arm
+        // (nce_invariant.cpp:362-384): NCEEltwiseOp::isSupported with
+        // allowDifferentScales/Zp, no layout/channel checks
+        if !crate::vpux::dialect::vpu::is_supported::nce_eltwise_is_supported_ie(
+            ctx, child_op, true, true, false, false,
+        )? {
+            return Ok(false);
+        }
+        if get_shape_cast_expanded_shape(ctx, child_op, expanded_shape, unexpanded_shape).is_none()
+        {
+            return Ok(false);
+        }
+        let child_result = ctx.op(child_op).results[0];
+        let users = ctx.users(child_result);
+        let Some(first_user) = users.first() else {
+            return Ok(true);
+        };
+        if ctx.op(*first_user).name != OpName::new("IE", "Slice") {
+            // sliceChildOp == nullptr → keep
+            return Ok(true);
+        }
+        let slice_result = ctx.op(*first_user).results[0];
+        let slice_users = ctx.users(slice_result);
+        let Some(slice_first) = slice_users.first() else {
+            return Ok(true);
+        };
+        if ctx.op(*slice_first).name != OpName::new("IE", "Expand") {
+            // expandChildOp == nullptr → keep
+            return Ok(true);
+        }
+        // childOp = the slice (the first user of the eltwise's result)
+        child_op = *first_user;
+        if ctx.value(ctx.op(child_op).results[0]).uses.len() != 1 {
+            return Ok(false);
+        }
+    }
+}
+
+/// optimize_slice_expand.cpp:563-606 `IE::FoldSliceExpand` — the exact
+/// round-trip fold (registered FIRST; the mnist pattern).
+struct FoldSliceExpand;
+
+impl RewritePattern for FoldSliceExpand {
+    fn name(&self) -> &'static str {
+        "OptimizeSliceExpand::FoldSliceExpand"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/IE/transforms/passes/optimize_slice_expand.cpp:563-606"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(OpName::new("IE", "Expand"))
+    }
+    fn match_and_rewrite(&self, expand: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
+        if rw.ctx.op(expand).name != OpName::new("IE", "Expand") {
+            return Ok(false);
+        }
+        // :569-573 — the expand's input must be a Slice
+        let input = rw.ctx.op(expand).operands[0];
+        let Some(slice) = rw.ctx.defining_op(input) else {
+            return Ok(false);
+        };
+        if rw.ctx.op(slice).name != OpName::new("IE", "Slice") {
+            return Ok(false);
+        }
+        // :575-579 — the dynamic-shape skip (static on this substrate)
+        if should_skip_fold_for_slice_expand_different_padding() {
+            return Ok(false);
+        }
+        // :582-592 — keep the Expand when beneficial for a downstream
+        // eltwise chain (the one-use gate first, exactly :583)
+        let expand_result = rw.ctx.op(expand).results[0];
+        if rw.ctx.value(expand_result).uses.len() == 1 {
+            let child = rw.ctx.value(expand_result).uses[0].op;
+            let unexpanded_shape = rw.ctx.value(input).ty.shape.raw().to_vec();
+            let expanded_shape = rw.ctx.value(expand_result).ty.shape.raw().to_vec();
+            if beneficial_to_keep_expand(rw.ctx, &unexpanded_shape, &expanded_shape, child)? {
+                return Ok(false);
+            }
+        }
+        // :594-598 — the round-trip: the slice's source type == the
+        // expand's result type AND the slice offsets == the expand
+        // padsBegin
+        let source = rw.ctx.op(slice).operands[0];
+        let (offsets, _) = slice_offsets_sizes(rw.ctx, slice).unwrap_or_default();
+        let (pads_begin, _) = expand_pads(rw.ctx, expand).unwrap_or_default();
+        if rw.ctx.value(source).ty != rw.ctx.value(rw.ctx.op(expand).results[0]).ty
+            || offsets != pads_begin
+        {
+            return Ok(false);
+        }
+        // :600-603 — replaceOp(expandOp, sliceOp.getSource())
+        rw.replace_op(expand, &[source]);
+        Ok(true)
+    }
+}
+
+/// optimize_slice_expand.cpp:489-557 `IE::OptimizeSliceExpand` — the
+/// general Slice→Expand fusion algebra.
+struct OptimizeSliceExpandPattern;
+
+impl RewritePattern for OptimizeSliceExpandPattern {
+    fn name(&self) -> &'static str {
+        "OptimizeSliceExpand::OptimizeSliceExpand"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/IE/transforms/passes/optimize_slice_expand.cpp:489-557"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(OpName::new("IE", "Expand"))
+    }
+    fn match_and_rewrite(&self, expand: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
+        if rw.ctx.op(expand).name != OpName::new("IE", "Expand") {
+            return Ok(false);
+        }
+        let input = rw.ctx.op(expand).operands[0];
+        let Some(slice) = rw.ctx.defining_op(input) else {
+            return Ok(false);
+        };
+        if rw.ctx.op(slice).name != OpName::new("IE", "Slice") {
+            return Ok(false);
+        }
+        if should_skip_fold_for_slice_expand_different_padding() {
+            return Ok(false);
+        }
+        let source = rw.ctx.op(slice).operands[0];
+        let pattern_in_shape = rw.ctx.value(source).ty.shape.raw().to_vec();
+        let pattern_out_shape = rw
+            .ctx
+            .value(rw.ctx.op(expand).results[0])
+            .ty
+            .shape
+            .raw()
+            .to_vec();
+        let (pads_begin, pads_end) = expand_pads(rw.ctx, expand).unwrap_or_default();
+        let (offsets, sizes) = slice_offsets_sizes(rw.ctx, slice).unwrap_or_default();
+        let Some((first, second, fuse_mode)) = get_slice_expand_fused_parameters(
+            &pattern_in_shape,
+            &pattern_out_shape,
+            &pads_begin,
+            &pads_end,
+            &offsets,
+            &sizes,
+        ) else {
+            return Ok(false);
+        };
+        // :512-537 — the eltwise keep-check: only when the pair is NOT a
+        // simple round-trip and the expand feeds a one-use Add/Multiply
+        // (the getShapeCastExpandedShape arm — loud, see the helper)
+        if rw.ctx.value(source).ty != rw.ctx.value(rw.ctx.op(expand).results[0]).ty
+            || offsets != pads_begin
+        {
+            // :517-535 — the eltwise keep-check: a one-use Add/Multiply
+            // child whose getShapeCastExpandedShape succeeds keeps the
+            // expand (the QuantizeCast indirection has no corpus path —
+            // no IE.QuantizeCast exists on the substrate)
+            let expand_result = rw.ctx.op(expand).results[0];
+            let users = rw.ctx.users(expand_result);
+            if let Some(first_user) = users.first() {
+                let child_name = rw.ctx.op(*first_user).name.to_string();
+                let is_eltwise = matches!(child_name.as_str(), "IE.Add" | "IE.Multiply");
+                if users.len() == 1 && is_eltwise {
+                    let unexpanded_shape = rw.ctx.value(input).ty.shape.raw().to_vec();
+                    if get_shape_cast_expanded_shape(
+                        rw.ctx,
+                        *first_user,
+                        &pattern_out_shape,
+                        &unexpanded_shape,
+                    )
+                    .is_some()
+                    {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+        // :539-556 — replaceOpWithNewOp at the expand's position
+        let out_ty = rw.ctx.value(rw.ctx.op(expand).results[0]).ty.clone();
+        let loc = rw.ctx.op(expand).loc.clone();
+        let new = rw.create_before(
+            expand,
+            match fuse_mode {
+                FuseMode::ConvertToExpand => OpName::new("IE", "Expand"),
+                FuseMode::ConvertToSlice => OpName::new("IE", "Slice"),
+            },
+            vec![source],
+            vec![out_ty],
+        );
+        rw.ctx.op_mut(new).loc = loc;
+        match fuse_mode {
+            FuseMode::ConvertToExpand => {
+                rw.ctx
+                    .set_attr(new, "pads_begin", Attribute::IntArray(first));
+                rw.ctx
+                    .set_attr(new, "pads_end", Attribute::IntArray(second));
+            }
+            FuseMode::ConvertToSlice => {
+                rw.ctx
+                    .set_attr(new, "static_offsets", Attribute::IntArray(first));
+                rw.ctx
+                    .set_attr(new, "static_sizes", Attribute::IntArray(second));
+            }
+        }
+        let out = rw.ctx.op(new).results[0];
+        rw.replace_op(expand, &[out]);
+        Ok(true)
+    }
+}
+
+/// optimize_slice_expand.cpp:1092-1133 `IE::OptimizeExpandSlice` — a
+/// Slice among the expand output's users (the reverse direction).
+struct OptimizeExpandSlicePattern;
+
+impl RewritePattern for OptimizeExpandSlicePattern {
+    fn name(&self) -> &'static str {
+        "OptimizeSliceExpand::OptimizeExpandSlice"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/IE/transforms/passes/optimize_slice_expand.cpp:1092-1133"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(OpName::new("IE", "Expand"))
+    }
+    fn match_and_rewrite(&self, expand: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
+        if rw.ctx.op(expand).name != OpName::new("IE", "Expand") {
+            return Ok(false);
+        }
+        let mut made_change = false;
+        // make_early_inc_range over the users — collect first (a rewrite
+        // invalidates the use list)
+        let users = rw.ctx.users(rw.ctx.op(expand).results[0]);
+        for user in users {
+            if rw.ctx.op(user).name != OpName::new("IE", "Slice") {
+                continue;
+            }
+            let input = rw.ctx.op(expand).operands[0];
+            let pattern_in_shape = rw.ctx.value(input).ty.shape.raw().to_vec();
+            let pattern_out_shape = rw
+                .ctx
+                .value(rw.ctx.op(user).results[0])
+                .ty
+                .shape
+                .raw()
+                .to_vec();
+            let (pads_begin, _) = expand_pads(rw.ctx, expand).unwrap_or_default();
+            let (offsets, sizes) = slice_offsets_sizes(rw.ctx, user).unwrap_or_default();
+            let Some((first, second, fuse_mode)) = get_expand_slice_fused_parameters(
+                &pattern_in_shape,
+                &pattern_out_shape,
+                &pads_begin,
+                &offsets,
+                &sizes,
+            ) else {
+                continue;
+            };
+            let out_ty = rw.ctx.value(rw.ctx.op(user).results[0]).ty.clone();
+            let loc = rw.ctx.op(user).loc.clone();
+            let new = rw.create_before(
+                user,
+                match fuse_mode {
+                    FuseMode::ConvertToExpand => OpName::new("IE", "Expand"),
+                    FuseMode::ConvertToSlice => OpName::new("IE", "Slice"),
+                },
+                vec![input],
+                vec![out_ty],
+            );
+            rw.ctx.op_mut(new).loc = loc;
+            match fuse_mode {
+                FuseMode::ConvertToExpand => {
+                    rw.ctx
+                        .set_attr(new, "pads_begin", Attribute::IntArray(first));
+                    rw.ctx
+                        .set_attr(new, "pads_end", Attribute::IntArray(second));
+                }
+                FuseMode::ConvertToSlice => {
+                    rw.ctx
+                        .set_attr(new, "static_offsets", Attribute::IntArray(first));
+                    rw.ctx
+                        .set_attr(new, "static_sizes", Attribute::IntArray(second));
+                }
+            }
+            let out = rw.ctx.op(new).results[0];
+            rw.replace_op(user, &[out]);
+            made_change = true;
+        }
+        Ok(made_change)
+    }
+}
+
+/// optimize_slice_expand.cpp:1986-2024 `OptimizeSliceExpandPass::
+/// safeRunOnFunc` — applyPatternsGreedily over the pattern set (the
+/// translated three + the recorded scoped gaps, see the module doc).
+pub struct OptimizeSliceExpandPass;
+
+impl Pass for OptimizeSliceExpandPass {
+    fn name(&self) -> &'static str {
+        "IE.optimize-slice-expand"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/IE/transforms/passes/optimize_slice_expand.cpp:1986-2024 (the trace's members 276/281/308)"
+    }
+    fn run(&mut self, module: &mut IrContext, _ctx: &PassContext) -> Result<(), PassError> {
+        for body in func_bodies(module) {
+            let mut set = crate::vpux::ir::rewriter::PatternSet::new();
+            set.add(Box::new(FoldSliceExpand));
+            set.add(Box::new(OptimizeSliceExpandPattern));
+            set.add(Box::new(OptimizeExpandSlicePattern));
+            drivers::apply_patterns_greedily(module, body, set, 10).map_err(|e| PassError {
+                pass: "IE.optimize-slice-expand",
+                message: e,
+            })?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vpux::ir::types::{DimsOrder, ElemType, MemoryKind, NdType, Shape};
+    use crate::vpux::ir::{OpBuilder, ValueId};
+
+    fn f16(shape: Vec<i64>) -> NdType {
+        let rank = shape.len();
+        NdType::new(
+            Shape(shape),
+            DimsOrder::from_num_dims(rank),
+            ElemType::F16,
+            MemoryKind::DDR,
+        )
+    }
+
+    fn build_func(ctx: &mut IrContext) -> crate::vpux::ir::BlockId {
+        let mb = ctx.module_block();
+        let mut b = OpBuilder::new(ctx);
+        let (_f, body) = b.create_with_body(OpName::new("func", "func"), vec![], vec![], mb);
+        body
+    }
+
+    fn slice(
+        b: &mut OpBuilder,
+        source: ValueId,
+        offsets: Vec<i64>,
+        sizes: Vec<i64>,
+        out: NdType,
+        block: crate::vpux::ir::BlockId,
+    ) -> OpId {
+        let op = b.create(OpName::new("IE", "Slice"), vec![source], vec![out], block);
+        b.ctx()
+            .set_attr(op, "static_offsets", Attribute::IntArray(offsets));
+        b.ctx()
+            .set_attr(op, "static_sizes", Attribute::IntArray(sizes));
+        op
+    }
+
+    fn expand(
+        b: &mut OpBuilder,
+        input: ValueId,
+        pads_begin: Vec<i64>,
+        pads_end: Vec<i64>,
+        out: NdType,
+        block: crate::vpux::ir::BlockId,
+    ) -> OpId {
+        let op = b.create(OpName::new("IE", "Expand"), vec![input], vec![out], block);
+        b.ctx()
+            .set_attr(op, "pads_begin", Attribute::IntArray(pads_begin));
+        b.ctx()
+            .set_attr(op, "pads_end", Attribute::IntArray(pads_end));
+        op
+    }
+
+    /// The mnist round-trip (verified against the member-276 reference
+    /// dump): Slice [1,16,28,28]→[1,8,28,28] at offset 0 + Expand
+    /// pads_end [0,8,0,0] → the pair folds; the pool reads the conv.
+    #[test]
+    fn slice_expand_round_trip_folds() {
+        let mut ctx = IrContext::default();
+        let body = build_func(&mut ctx);
+        {
+            let mut b = OpBuilder::new(&mut ctx);
+            let conv = b.create(
+                OpName::new("IE", "Convolution"),
+                vec![],
+                vec![f16(vec![1, 16, 28, 28])],
+                body,
+            );
+            let cv = b.ctx().op(conv).results[0];
+            let sl = slice(
+                &mut b,
+                cv,
+                vec![0, 0, 0, 0],
+                vec![1, 8, 28, 28],
+                f16(vec![1, 8, 28, 28]),
+                body,
+            );
+            let sv = b.ctx().op(sl).results[0];
+            let ex = expand(
+                &mut b,
+                sv,
+                vec![0, 0, 0, 0],
+                vec![0, 8, 0, 0],
+                f16(vec![1, 16, 28, 28]),
+                body,
+            );
+            let ev = b.ctx().op(ex).results[0];
+            let pool = b.create(
+                OpName::new("IE", "MaxPool8"),
+                vec![ev],
+                vec![f16(vec![1, 16, 14, 14])],
+                body,
+            );
+            let pv = b.ctx().op(pool).results[0];
+            b.create(OpName::new("func", "return"), vec![pv], vec![], body);
+        }
+        OptimizeSliceExpandPass
+            .run(&mut ctx, &PassContext::default())
+            .unwrap();
+        let ops = ctx.walk_block(body);
+        let names: Vec<String> = ops.iter().map(|&o| ctx.op(o).name.to_string()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "IE.Convolution".to_string(),
+                "IE.MaxPool8".to_string(),
+                "func.return".to_string(),
+            ]
+        );
+        // the pool reads the conv result (the pair folded away)
+        assert_eq!(ctx.op(ops[1]).operands, vec![ctx.op(ops[0]).results[0]]);
+    }
+
+    /// :594-598 — a non-round-trip pair (the offsets != padsBegin)
+    /// declines the fold (the FC conv output cut has no expand).
+    #[test]
+    fn non_round_trip_declines() {
+        let mut ctx = IrContext::default();
+        let body = build_func(&mut ctx);
+        {
+            let mut b = OpBuilder::new(&mut ctx);
+            let conv = b.create(
+                OpName::new("IE", "Convolution"),
+                vec![],
+                vec![f16(vec![1, 16, 28, 28])],
+                body,
+            );
+            let cv = b.ctx().op(conv).results[0];
+            // the slice cuts C 16→4 at offset 0; the expand pads C back
+            // to 16 — NOT a round-trip (offsets [0,0,0,0] != padsBegin
+            // [0,2,0,0]) and the algebra's overlap window does not
+            // close either (padBegin 2 > sliceOffset 0 fails EXPAND,
+            // outDataMaxRange 16 > inputLen 16 fails SLICE on the H dim
+            // arithmetic — the pair is kept)
+            let sl = slice(
+                &mut b,
+                cv,
+                vec![0, 0, 0, 0],
+                vec![1, 4, 28, 28],
+                f16(vec![1, 4, 28, 28]),
+                body,
+            );
+            let sv = b.ctx().op(sl).results[0];
+            let ex = expand(
+                &mut b,
+                sv,
+                vec![0, 2, 0, 0],
+                vec![0, 10, 0, 0],
+                f16(vec![1, 16, 28, 28]),
+                body,
+            );
+            let ev = b.ctx().op(ex).results[0];
+            b.create(OpName::new("func", "return"), vec![ev], vec![], body);
+        }
+        let before = ctx.walk_block(body).len();
+        OptimizeSliceExpandPass
+            .run(&mut ctx, &PassContext::default())
+            .unwrap();
+        assert_eq!(ctx.walk_block(body).len(), before, "the pair is kept");
+    }
+
+    /// getSliceExpandFusedParameters' CONVERT_TO_SLICE arm
+    /// (:340-347): a contained pair fuses into ONE Slice with the
+    /// padded window.
+    #[test]
+    fn contained_pair_fuses_to_slice() {
+        let mut ctx = IrContext::default();
+        let body = build_func(&mut ctx);
+        {
+            let mut b = OpBuilder::new(&mut ctx);
+            let src = b.create(
+                OpName::new("IE", "Add"),
+                vec![],
+                vec![f16(vec![1, 16, 8, 8])],
+                body,
+            );
+            let sv0 = b.ctx().op(src).results[0];
+            // in [1,16,8,8] (all dims >= out) ⇒ CONVERT_TO_SLICE;
+            // slice offset 2 size 4, pads [1,..]-[1,..]: contained
+            let sl = slice(
+                &mut b,
+                sv0,
+                vec![0, 2, 0, 0],
+                vec![1, 4, 8, 8],
+                f16(vec![1, 4, 8, 8]),
+                body,
+            );
+            let sv = b.ctx().op(sl).results[0];
+            let ex = expand(
+                &mut b,
+                sv,
+                vec![0, 1, 0, 0],
+                vec![0, 1, 0, 0],
+                f16(vec![1, 6, 8, 8]),
+                body,
+            );
+            let ev = b.ctx().op(ex).results[0];
+            b.create(OpName::new("func", "return"), vec![ev], vec![], body);
+        }
+        OptimizeSliceExpandPass
+            .run(&mut ctx, &PassContext::default())
+            .unwrap();
+        let ops = ctx.walk_block(body);
+        let names: Vec<String> = ops.iter().map(|&o| ctx.op(o).name.to_string()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "IE.Add".to_string(),
+                "IE.Slice".to_string(),
+                "func.return".to_string(),
+            ]
+        );
+        let sl = ops[1];
+        // newSliceOffset = 2-1 = 1; newSliceSize = 1+4+1 = 6
+        assert_eq!(
+            ctx.get_attr(sl, "static_offsets")
+                .and_then(|a| a.as_int_array()),
+            Some(vec![0, 1, 0, 0].as_slice())
+        );
+        assert_eq!(
+            ctx.get_attr(sl, "static_sizes")
+                .and_then(|a| a.as_int_array()),
+            Some(vec![1, 6, 8, 8].as_slice())
+        );
+        assert_eq!(ctx.op(sl).operands, vec![ctx.op(ops[0]).results[0]]);
+    }
+}

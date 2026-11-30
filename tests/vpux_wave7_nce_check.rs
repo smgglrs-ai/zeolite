@@ -463,8 +463,13 @@ fn stage_2a_expansion_flips_the_nce_no_op() {
             ),
             // :104
             Box::new(CanonicalizerPass),
+            // member 276 — OptimizeSliceExpand (the Slice→Expand
+            // round-trip fold; dump-derived round 3)
+            Box::new(zeolite::vpux::passes::optimize_slice_expand::OptimizeSliceExpandPass),
             // :110
             Box::new(CanonicalizerPass),
+            // member 281 — the second pinned site
+            Box::new(zeolite::vpux::passes::optimize_slice_expand::OptimizeSliceExpandPass),
             // :112
             Box::new(zeolite::vpux::passes::ie::CsePass),
             // :115 — the 2nd propagate-affine-reshape site
@@ -536,7 +541,11 @@ fn stage_2a_expansion_flips_the_nce_no_op() {
                 zeolite::vpux::passes::expand_activation_channels::ExpandActivationChannelsPass,
             ),
             Box::new(CanonicalizerPass),
+            // member 276 — OptimizeSliceExpand
+            Box::new(zeolite::vpux::passes::optimize_slice_expand::OptimizeSliceExpandPass),
             Box::new(CanonicalizerPass),
+            // member 281 — the second pinned site
+            Box::new(zeolite::vpux::passes::optimize_slice_expand::OptimizeSliceExpandPass),
             Box::new(zeolite::vpux::passes::ie::CsePass),
             Box::new(zeolite::vpux::passes::propagate_affine_reshape::PropagateAffineReshapePass),
             Box::new(CanonicalizerPass),
@@ -596,6 +605,21 @@ fn stage_2a_expansion_flips_the_nce_no_op() {
             nce_conv + nce_pool + inv.get("VPU.NCEEltwise").copied().unwrap_or(0),
             5,
             "mnist-12 must carry exactly 5 NCE ops (the golden blob's DPU task count)"
+        );
+        // DUMP-DERIVED ROUND 3 — the OptimizeSliceExpand gate: the
+        // reference's pre-conversion form carries Expand x1 (the input
+        // IC pad) + Slice x1 (the FC conv output cut) — the expansion's
+        // Slice→Expand round-trips around the pool are folded (verified
+        // against the member-276 reference dump BEFORE/AFTER)
+        assert_eq!(
+            inv.get("VPU.Expand").copied().unwrap_or(0),
+            1,
+            "the Slice→Expand round-trips must fold (the dump's 1-Expand form)"
+        );
+        assert_eq!(
+            inv.get("VPU.Slice").copied().unwrap_or(0),
+            1,
+            "the FC conv output cut is the only surviving Slice (the dump's form)"
         );
         // every NCEConvolution carries the folded bias operand (the
         // reference's 3-operand conv form)

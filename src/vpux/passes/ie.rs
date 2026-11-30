@@ -1245,10 +1245,10 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
         crate::vpux::passes::expand_activation_channels::ExpandActivationChannelsPass,
     )); // :103 — TRANSLATED (stage 2a): THE conv/pool/eltwise channel-alignment expansion
     v.push(pass(crate::vpux::passes::ie::CanonicalizerPass)); // :104
-    v.push(gap(
-        "IE.optimize-slice-expand",
-        "dialect/IE/transforms/passes/optimize_slice_expand.cpp (:106)",
-    ));
+    v.push(pass(
+        crate::vpux::passes::optimize_slice_expand::OptimizeSliceExpandPass,
+    )); // :106 / member 276 — TRANSLATED (round 3): the Slice→Expand
+        // round-trip fold (verified against the member-276 dump)
     v.push(gap(
         "IE.adjust-convolution-weights",
         "dialect/IE/transforms/passes/adjust_convolution_weights.cpp (:107)",
@@ -1262,10 +1262,9 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
         "dialect/IE/transforms/passes/adjust_input_shape.cpp (:109, first of two pinned sites)",
     ));
     v.push(pass(crate::vpux::passes::ie::CanonicalizerPass)); // :110
-    v.push(gap(
-        "IE.optimize-slice-expand-2",
-        "dialect/IE/transforms/passes/optimize_slice_expand.cpp (:111, second pinned site)",
-    ));
+    v.push(pass(
+        crate::vpux::passes::optimize_slice_expand::OptimizeSliceExpandPass,
+    )); // :111 / member 281 — the second pinned site
     v.push(pass(crate::vpux::passes::ie::CsePass)); // :112
     v.push(gap(
         "IE.uniquify-similar-ops",
