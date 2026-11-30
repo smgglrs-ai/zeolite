@@ -2544,3 +2544,43 @@ regresses to form-modulo-the-named-residual until they land.
   root evidence). Report: docs/vpux-dump-round6-report.md. 889 test
   lines green (811 lib), fmt, zeolite blob sha256 795525b2..c96
   unchanged, goldens untouched.
+## Stage 26-gate (2026-11-30, branch stage26-gate) — THE BYTE GATE CROSSED
+
+- THE ROPE BLOB IS BYTE-IDENTICAL TO THE GOLDEN: the full chain (OV IR
+  import → the 91-member pipeline → FeasibleAllocation → the section
+  emitters → the ELF container through the 1:1 Writer) emits
+  66224/66224 bytes; `zeolite vpux-diff` = IDENTICAL, exit 0 — every
+  section, symbol, and relocation. Report: docs/vpux-gate-report.md.
+- The fin ledger closed: (1) the ConvertLayers2VPU renames
+  (IE.MaxPool/IE.ShapeCast/IE.ScaleShift) + the VPU::AffineReshapeOp
+  identity fold — zdec2/mnist convert cleanly through stage 25 (the
+  next owners: ConvertOpToDMAForPerformantExecution on zdec2's
+  VPU.Gather, EnsureNCEOpsSizeRequirements on mnist); (2)
+  FeasibleAllocation corpus-scoped (sortUsedBuffers order + the
+  DERIVED 0x18000 reserved head: 2×7KB stacks + 1KB HW + the 81KB
+  metadata reserve; DEFAULT_CMX_ALIGNMENT 64) — the io-copy dsts, the
+  result-DMA src, and the params dataAddr are the golden's exact
+  0x40218000-class words; (3) the shave resource delivery translated
+  (ShaveBinaryResources + getKernelELF + the ELF32 reader; the
+  committed verbatim prebuild fixtures) — the fin session's "honest
+  boundary" CLOSED: the golden's shave.text/.data/.runtime are the
+  prebuild extraction + the 128-B prefetch pad
+  (handle_alignment_requirements.cpp:26,100), byte-identical; the
+  kernel PRODUCER stays external as it does for the reference; (4)
+  insertBinaryStridesIntoVector decoded; (5) the MetadataSection
+  (SerialMetadata + constructMetadata over the IeModule DataInfos,
+  byte-exact on rope AND m4) + the full-blob assembler (the symtab
+  model with the CMX symbols first, the entry symbol, the io symtabs,
+  the relocation sections in the golden's registration order).
+- m4: emitted; the byte-granular ledger names the single remaining
+  owner (the round-3 NCE conversion — the SW-vs-DPU compute form);
+  every non-DPU section byte-exact incl. the MetadataSection.
+- THE COMPILE-PERF GATE: ours 0.63 ms vs the C++ 49 ms (median of 5,
+  warm cache) — scripts/vpux-perf.sh ratio 0.013, FAIL ON THE FAST
+  SIDE (the honest attribution: MLIR infrastructure vs the lean
+  substrate; device perf identical by construction on the
+  byte-identical blob). The perf ticks/activity and the
+  compiler-hash sha remain the pinned inputs (the VPUNN cost model /
+  the reference build identity).
+- 887 test lines green, fmt, zeolite blob sha256 795525b2..c96
+  unchanged, goldens untouched.
