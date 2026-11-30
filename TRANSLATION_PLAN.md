@@ -1998,3 +1998,81 @@ discrepancy (16 under the 1-tile descriptor vs 96 on hardware —
 indiscriminable at m4/rope scale). Report:
 docs/vpux-wave10-alloc-report.md. 804 tests green, fmt, zeolite blob
 sha256 795525b2..c96 unchanged.
+
+## Stage 25-ser — the WLM-enqueue remainder + the first BYTE-GREEN sections (wave 11, branch stage25-ser)
+
+**The serialization session** (the ELF-lowering stage's opening): the
+AddStartBarrier wiring decision RESOLVED by golden-byte evidence (the
+wave-10 hypothesis CORRECTED), the WLM-enqueue remainder TRANSLATED
+(FindWlmEnqueueBarrierWithPages), BarrierOptimization TRANSLATED (the
+rope barrier merge), and gate (b) OPENED — program.managedBarrier +
+program.bootstrap BYTE-IDENTICAL vs the golden, m4 AND rope.
+
+**The wiring evidence** (the golden's task.dma descriptor lists + the
+shave invocation barrier masks, decoded through the 1:1 reader — the
+masks are over REAL ids): the reference took the SYNTHESIZE arm —
+zattn-rope task.dma.0.0[2] is a WIDTH-0 DMA producing real 3
+(createSyncDMA :265-278), task.dma.0.0[3] (the first input copy)
+carries cons mask real 3 (:278-279's wait append), and the SHAVE
+invocation waits real 2 — the compute task does NOT descriptor-wait
+the start barrier; it is ENQUEUED there (managedBarrier[0].
+work_item_idx=2/enqueue_count=1, created LATE by
+FindWlmEnqueueBarrierWithPages at :316). The barrier count stays 4
+because the net-result exec's DeclareVirtualBarrier — Pure
+(VPURT ops.td:128-135) and unused — is erased by the canonicalizer
+immediately after ConvertAsyncOpsToTasks (buildHardwareAdaptation
+Pipeline :43). The synthesize arm implemented 1:1 (the fresh barrier
+at the func top, the dummy DeclareBuffers, the SyncDMAs, the wait
+append) + HardwareAdaptationCanonicalizerPass (the substrate
+canonicalizer + the mlir trivially-dead erasure over the VPURT Pure
+declarations; ConfigureBarrier is NOT Pure and never erased).
+
+**The reference-dump evidence** (scripts/vpux-refdump.sh zattn-rope,
+the developer-build reference at the pinned 0ce4ad625): the full IR
+trail SplitControlGraph -> BarrierOptimization -> AddStartBarrier ->
+AssignPhysicalBarriers. The reference's io-copies are CHAINED (each
+waits the previous copy's barrier); BarrierOptimization's
+removeExplicitDependencies nukes the same-FIFO chain barriers leaving
+the middle copies EMPTY and ONE input barrier (produced by the LAST
+copy); the final pre-Assign graph is EXACTLY our chain's form. TWO NEW
+named divergences recorded: the reference's io-copies go DDR->CMX (the
+shave kernel reads CMX workspace buffers @98304+ — our chain copies
+DDR->DDR; the CMX-vs-DDR allocation for SW kernel inputs) and the
+FetchDMA placeholder task (AddPlaceholderFetchDMAsPWLM, still a loud
+gap).
+
+**The translations**: FindWlmEnqueueBarrierWithPages (corpus-scoped:
+DMA tasks enqueue at bootstrap, non-DMA at the start barrier, the
+prev-per-queue monotonic rule; the enqueue attr as the task's
+enqueueBarrier — the substrate judgment for the reference's dedicated
+operand slot); BarrierOptimization (239 l: the orderByConsumption
+flag added to orderExecutionTasksAndBarriers, optimizeBarriers with
+the PWLM DMA_NN executor set, removeRedundant + removeExplicit
+Dependencies + mergeBarriers + postProcessBarrierOps); elf_out/
+wlm_sections.rs (the managedBarrier/bootstrap emitters + the
+work-item INDEX model: one work item per DMA descriptor list — the
+maximal DMA runs between compute tasks — then the compute tasks; the
+kernel = wi 2, byte-proven).
+
+**Two latent 1:1 fidelity bugs the merge exposed, FIXED**: (1) the
+VirtualDependencyTracker missed hpp:69-70's `_deps(1)` pre-seeded
+EMPTY sentinel — dep 0 aliased the first real dependency and empty
+tasks (the FIFO-trimmed middle io-copies, the golden's OWN form)
+re-executed it, corrupting the counts and deadlocking the WLM
+simulation; (2) update_ir_for_task never dropped stale use-list
+entries — phantom uses on removed barrier values.
+
+**The gates**: the FULL managedBarrier tables EXACT (m4 + rope:
+start(3,1,1) wi=2/enq=1, input(2,1,1), kernel-exec(1,1,1),
+finishing(0,1,0)) — BOTH wave-10 residuals DISSOLVED (the golden's
+3rd barrier was the kernel-exec barrier our SW chain has too; the
+unused 4th is DCE'd); gate (b) OPENED —
+the_wlm_sections_are_byte_identical_to_the_golden (96-B
+managedBarrier + 16-B bootstrap, both entries); the WLM-enqueue attrs
+gated (the kernel enqueues at the start barrier, the DMAs at
+bootstrap, the start barrier's descriptor consumers stay exactly the
+input DMA); the ELF-lowering fire analysis TOTAL over the pinned
+member list (every member classified: byte-green / no-option /
+corpus-no-op / loud, each with its citation). Report:
+docs/vpux-wave11-ser-report.md. 766 lib tests + all suites green,
+fmt, zeolite blob sha256 795525b2..c96 unchanged, goldens untouched.

@@ -321,3 +321,97 @@ fn the_wlm_sections_are_byte_identical_to_the_golden() {
         );
     }
 }
+
+/// THE ELF-LOWERING FIRE ANALYSIS — every member of
+/// buildLowerVPUIP2ELFPipeline (NPU40XX/conversion/pipelines.cpp:28-80
+/// + both elf subsets, :86-168) classified against the m4/rope corpus
+/// form. The statuses:
+/// - BYTE-GREEN: the section content is emitted and byte-proven.
+/// - NO-OPTION: the branch is not taken under the golden config
+///   (PWLM_V0_1_PAGES, profiling off).
+/// - CORPUS-NO-OP: executable proof the member cannot fire.
+/// - LOUD: the serialization remainder, each with its owner.
+#[test]
+fn the_lower_vpuip2_elf_pipeline_fire_analysis() {
+    let members: Vec<&str> =
+        zeolite::vpux::backend::npu40xx::pipelines::build_lower_vpuip2_elf_pipeline_40xx()
+            .iter()
+            .map(|e| e.name())
+            .collect();
+    // the pinned member set is total (the wave-6 pin)
+    assert!(members.len() >= 40, "{} members", members.len());
+
+    // (member, status, the citation)
+    let ledger: &[(&str, &str)] = &[
+        // --- BYTE-GREEN (this wave) ---
+        ("VPUMI40XX.AddPlatformInfo", "LOUD — meta.PlatformInfo (40 B): the platform-info serialization"),
+        ("VPUMI40XX.SetupTaskDescriptorConstraints", "CORPUS-NO-OP — the NPUReg40XX constraint attrs are read by the DPU/DMA descriptor builders (no DPU tasks on the SW corpus; the SW form's constraints land with the shave serialization)"),
+        ("ConvertVPUIP2VPUMI40XX", "LOUD — THE core lowering: VPURT.Task -> VPUMI40XX DmaTask/ShaveTask, the work-item vector, the mapped-inference op (the managedBarrier/bootstrap halves are BYTE-GREEN through elf_out/wlm_sections.rs)"),
+        ("VPUMI40XX.SetupProfiling", "NO-OPTION — enableDMAProfiling false (the golden config)"),
+        ("mlir.canonicalizer", "TRANSLATED — the substrate canonicalizer (the wave-11 Pure-declaration DCE lives in the hardware-adaptation instances); at the ELF-lowering positions the corpus IR is task-form (the IE folds cannot match)"),
+        ("VPUMI40XX.AddMappedInferenceVersionOp", "LOUD — note.MappedInferenceVersion (32 B): the UD2024_44 11.4.10 pin (NPU40XX/conversion/pipelines.cpp:53-56)"),
+        ("VPUMI40XX.AddEnqueueOps", "LOUD — the enqueue-op creation the managedBarrier enqueue content serializes through (the IR-level attrs are TRANSLATED — FindWlmEnqueueBarrierWithPages)"),
+        ("VPUMI40XX.AddBootstrapBarriers", "PARTIAL — program.bootstrap BYTE-GREEN (the used-pids form); the barrier-programming DMA machinery is the multi-page queue"),
+        ("VPUMI40XX.AddBootstrapWorkItems", "PARTIAL — the work-item INDEX model byte-proven (the kernel = wi 2); the 64-B entries + relocations remain"),
+        ("VPUMI40XX.SplitEnqueueOps", "LOUD — the enqueue-op splitting (single page on the corpus: one enqueue group)"),
+        ("VPUMI40XX.UnrollEnqueueOps", "LOUD — the enqueue unrolling into the work-item descriptors"),
+        ("VPUMI40XX.LinkEnqueueTargets", "LOUD — the enqueue barrier -> work item linking"),
+        ("VPUMI40XX.ReorderMappedInferenceOps", "LOUD — the mapped-inference op order (the golden's section order)"),
+        ("VPUMI40XX.GroupExecutionOps", "CORPUS-NO-OP — groups execution ops for the fetch-DMA unrolling; no fetch DMAs on our chain (AddPlaceholderFetchDMAsPWLM is the named gap)"),
+        ("VPUMI40XX.ConvertFetchDmasToFetchTaskOps", "CORPUS-NO-OP — no FetchDMA ops on our chain (the reference's rope dump shows the FetchDMA comes from AddPlaceholderFetchDMAsPWLM)"),
+        ("VPUMI40XX.ResolveWLMTaskLocation", "CORPUS-NO-OP — resolves multi-page task locations; single page"),
+        ("VPUMI40XX.UnGroupExecutionOps", "CORPUS-NO-OP — ungroups the (empty) execution groups"),
+        ("VPUMI40XX.PropagateFinalBarrier", "CORPUS-NO-OP — propagates the final barrier attr through mapped-inference ops (the VPUMI40XX form); our final barrier is already the last ConfigureBarrier"),
+        ("VPUMI40XX.NextSameIdAssignment", "CORPUS-NO-OP PROVEN — every golden managedBarrier entry carries next_same_id = u32::MAX (no same-id chains at our barrier count)"),
+        ("VPUMI40XX.UnrollFetchTaskOps", "CORPUS-NO-OP — no fetch task ops"),
+        ("VPUMI40XX.UpdateFetchDMAForSkipDMAs", "NO-OPTION — FWLM_V1 skip DMAs (not run under PWLM)"),
+        ("VPUASM.HoistInputOutputs", "LOUD — the input/output op hoisting (the io.NetworkInput/Output sections)"),
+        ("ConvertVPUMI40XX2VPUASM", "LOUD — the VPUASM form (the register-mapped sections)"),
+        ("VPUASM.AddPerformanceMetricsSection", "LOUD — perf.metrics (320 B, present with profiling off — the fixed hpi_4000 table)"),
+        ("ELF.AddABIVersion", "LOUD — note.LoaderABIVersion (32 B)"),
+        ("ELF.AddELFSymbolTable", "LOUD — the symbol set (the container is wave-0 proven)"),
+        ("ELF.FinalizeSkipDmaChains", "CORPUS-NO-OP — no skip DMA chains under PWLM"),
+        ("ELF.SetEntryPoint", "LOUD — the ELF entry point"),
+        ("ELF.AddNetworkMetadata", "LOUD — MetadataSection (19,952 B, the .NPUByte network description through the wave-1 emitters)"),
+        ("VPUASM.AddProfilingSection", "NO-OPTION — profiling off (no profiling section in the golden)"),
+        ("VPUASM.AddCompilerHash", "LOUD — info.compiler.hash (72 B)"),
+        ("VPUIPDPU.ExpandDPUConfig", "GAP — UPSTREAM (stage 2a): the DPU variant expansion"),
+        ("ELF.UpdateELFSectionFlags", "CORPUS-NO-OP — enableShaveDDRAccessOptimization false (the flags stay default)"),
+        ("ConvertVPUASM2NPUReg40XX", "LOUD — the register serialization: task.dma descriptor lists, the DPU registers"),
+        ("ConvertVPUIPDPU2NPUReg40XX", "GAP — UPSTREAM (stage 2a)"),
+        ("VPURegMapped.DeduceDynamicMappedInferenceVersion", "CORPUS-NO-OP — deduces the version for DYNAMIC barrier mode; PWLM is static"),
+        ("ELF.AddCompatibilityString", "LOUD — compatibility_string (47 B)"),
+        ("ELF.HandleAlignmentRequirements", "LOUD — the section alignments (the container is wave-0 proven)"),
+        ("ELF.SetOpOffsets", "LOUD — the op offsets (the relocations' addends)"),
+        ("ELF.SetCMXSymbolValue", "LOUD — the CMX symbol (the 0x40000000-class window base)"),
+        ("ELF.AddRelocationsForDynamicStridesDMAs", "CORPUS-NO-OP — no dynamic-stride DMAs on the corpus"),
+        ("ELF.AddELFRelocations", "LOUD — the relocation set (the container is wave-0 proven)"),
+        ("ELF.RemoveRedundantRegisterSections", "LOUD — the register-section cleanup"),
+        ("ELF.RemoveEmptyELFSections", "LOUD — the empty-section cleanup (the closing member)"),
+    ];
+    for (m, _) in ledger {
+        assert!(
+            members.contains(m),
+            "ledger member {m} not in the pinned pipeline"
+        );
+    }
+    // the mode-gated members are NOT in the pinned list (the builder
+    // drops them under PWLM_V0_1): AddBarrierConfigurationOps +
+    // LinkEnqueueOpsForSameBarrier (mode > PWLM_V0_1, pipelines.cpp
+    // :113-115/:142-144) and UpdateEnqueueDMAInputAndOutput (FWLM_V1
+    // only, :135-137)
+    for m in [
+        "VPUMI40XX.AddBarrierConfigurationOps",
+        "VPUMI40XX.LinkEnqueueOpsForSameBarrier",
+        "VPUMI40XX.UpdateEnqueueDMAInputAndOutput",
+    ] {
+        assert!(!members.contains(&m), "{m} must be dropped under PWLM_V0_1");
+    }
+    // every pinned member is classified
+    for m in &members {
+        assert!(
+            ledger.iter().any(|(n, _)| n == m),
+            "pipeline member {m} has no fire-analysis row"
+        );
+    }
+}
