@@ -356,11 +356,14 @@ pub fn build_vpuip_default_hw_pipeline_40xx(
         "dialect/VPURT/transforms/passes/insert_barrier_to_mark_the_end_of_descriptor_group.cpp",
     ));
     // :300-305 — placeholder fetch DMAs (page modes only... PWLM_V0_1
-    // branch: AddPlaceholderFetchDMAsPWLM)
-    v.push(gap(
-        "VPURT.AddPlaceholderFetchDMAsPWLM",
-        "dialect/VPUIP/transforms/passes/add_placeholder_fetch_dmas_pwlm.cpp",
-    ));
+    // branch: AddPlaceholderFetchDMAsPWLM) — TRANSLATED (the fin
+    // session): the compute task-section descriptor-group fetches
+    // (the wave-12 named residual; the first-2-groups arm — the corpus
+    // queues pack into one execution group; the ≥3-groups
+    // barrier-wiring arms are loud)
+    v.push(BackendEntry::Pass(Box::new(
+        crate::vpux::backend::vpux_ip::add_placeholder_fetch_dmas_pwlm::AddPlaceholderFetchDMAsPWLMPass,
+    )));
     // :259 — AddFinalBarrier (TRANSLATED, wave 9; the PWLM_V0_1 arm —
     // verifyBarrierSlots recorded with the slot-assignment owner)
     v.push(BackendEntry::Pass(Box::new(

@@ -267,11 +267,10 @@ fn the_m4_barrier_config_matches_the_golden_table() {
         }
     }
     ids.sort();
-    // the SW-form chain with the SHV io copies carries 11 barriers —
-    // the PRE-FUSION form (the reference's copy-fusion passes collapse
-    // the copy barriers; the golden's 4-entry table is the DPU +
-    // post-fusion form)
-    assert_eq!(ids, (0..=10).collect::<Vec<i64>>());
+    // the SW-form chain with the SHV io copies carries 10 barriers —
+    // the FUSED form (the FIN session's FuseLastCopy collapsed the
+    // output-DDR copy's barrier; the pre-fusion form carried 11)
+    assert_eq!(ids, (0..=9).collect::<Vec<i64>>());
     // the golden's table, parsed live (unchanged by our chain state)
     let blob = std::fs::read(corpus_dir().join("zattn-m4.blob")).expect("golden blob");
     let elf = zeolite::elf::ElfFile::parse(&blob).expect("the 1:1 reader parses the golden");
@@ -329,11 +328,15 @@ fn zattn_m4_crosses_the_tail_with_the_io_dmas() {
     // item — the FetchDMA placeholders + the stage-2a composition).
     let (ctx, _stop, _skipped, _report) = m4_tail_state();
     let inv = inventory(&ctx);
+    // the FIN session's form: the placeholder FetchDMA task + the
+    // fused result (one fewer NNDMA — FuseLastCopy collapsed the
+    // output chain)
     assert_eq!(inv.get("VPURT.Task"), Some(&12));
-    assert_eq!(inv.get("VPUIP.NNDMA"), Some(&8));
+    assert_eq!(inv.get("VPUIP.NNDMA"), Some(&7));
     assert_eq!(inv.get("VPUIP.SyncDMA"), Some(&1));
+    assert_eq!(inv.get("VPUIP.FetchDMA"), Some(&1));
     assert_eq!(inv.get("VPUIP.SW.Kernel"), Some(&3));
-    assert_eq!(inv.get("VPUIP.StaticAlloc"), Some(&3));
+    assert_eq!(inv.get("VPUIP.StaticAlloc"), Some(&2));
     // the task ORDER: SyncDMA first (the start barrier's producer),
     // the net-result NNDMA last
     let mut heads: Vec<String> = Vec::new();
@@ -347,6 +350,9 @@ fn zattn_m4_crosses_the_tail_with_the_io_dmas() {
     assert_eq!(
         heads,
         vec![
+            // the placeholder FetchDMA rides the queue head (the FIN
+            // session's fetched form — the golden's queue order)
+            "VPUIP.FetchDMA",
             "VPUIP.SyncDMA",
             "VPUIP.NNDMA",
             "VPUIP.SW.Kernel",
@@ -357,7 +363,6 @@ fn zattn_m4_crosses_the_tail_with_the_io_dmas() {
             "VPUIP.NNDMA",
             "VPUIP.NNDMA",
             "VPUIP.SW.Kernel",
-            "VPUIP.NNDMA",
             "VPUIP.NNDMA",
         ]
     );
@@ -406,10 +411,13 @@ fn rope_and_gqa_rot_cross_the_tail() {
     // exact per-descriptor count comparison lands with the ELF
     // lowering (the section-content gate).
     assert_eq!(inv.get("VPUIP.SW.Kernel"), Some(&1));
-    // the DDR->CMX landing: 3 input copies + the output back-copy +
-    // the net result = 5 NNDMA (+ the start-barrier SyncDMA task)
-    assert_eq!(inv.get("VPUIP.NNDMA"), Some(&5));
+    // the DDR->CMX landing + the FIN fusion: 3 input copies + the
+    // FUSED result (the output back-copy writes the net-result arg
+    // directly) = 4 NNDMA, + the start-barrier SyncDMA task + the
+    // placeholder FetchDMA task
+    assert_eq!(inv.get("VPUIP.NNDMA"), Some(&4));
     assert_eq!(inv.get("VPURT.Task"), Some(&7));
+    assert_eq!(inv.get("VPUIP.FetchDMA"), Some(&1));
     assert_eq!(inv.get("VPUIP.SyncDMA"), Some(&1));
     // every task body is a SW.Kernel, an NNDMA or the start SyncDMA —
     // no Copy survives
@@ -418,7 +426,10 @@ fn rope_and_gqa_rot_cross_the_tail() {
             let body = ctx.exec_body_block(o);
             let inner = &ctx.op(ctx.block(body).ops[0]).name.op;
             assert!(
-                inner == "SW.Kernel" || inner == "NNDMA" || inner == "SyncDMA",
+                inner == "SW.Kernel"
+                    || inner == "NNDMA"
+                    || inner == "SyncDMA"
+                    || inner == "FetchDMA",
                 "inner={inner}"
             );
         }
@@ -434,9 +445,11 @@ fn rope_and_gqa_rot_cross_the_tail() {
     // + the net-result copy
     assert_eq!(inv.get("VPUIP.SW.Kernel"), Some(&6));
     // the SHV io copies for every non-io-DMA kernel (the pre-fusion
-    // form — 22 NNDMA + the start SyncDMA = 29 tasks)
+    // form — 22 NNDMA + the start SyncDMA + the placeholder FetchDMA
+    // task = 30 tasks; the gqa output chains root through the kernel
+    // results — the destination-style aliasing gap, left unfused)
     assert_eq!(inv.get("VPUIP.NNDMA"), Some(&22));
-    assert_eq!(inv.get("VPURT.Task"), Some(&29));
+    assert_eq!(inv.get("VPURT.Task"), Some(&30));
     let _ = ctx;
 }
 

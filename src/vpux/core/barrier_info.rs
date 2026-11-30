@@ -309,7 +309,9 @@ pub fn get_executor_kind(ctx: &IrContext, task: OpId) -> ExecutorKind {
         ("VPUIP", "NNDMA")
         | ("VPUIP", "SyncDMA")
         | ("VPUIP", "EnqueueDMA")
-        | ("VPUIP", "SkipDMA") => ExecutorKind::DMA_NN,
+        | ("VPUIP", "SkipDMA")
+        // FetchDMAOp::getExecutorKind() = DMA_NN (ops.td:2704-2707)
+        | ("VPUIP", "FetchDMA") => ExecutorKind::DMA_NN,
         _ => ExecutorKind::UNKNOWN,
     }
 }
@@ -381,8 +383,11 @@ pub fn get_task_queue_type(
         ("VPUIP", "NNDMA")
         | ("VPUIP", "SyncDMA")
         | ("VPUIP", "EnqueueDMA")
-        | ("VPUIP", "SkipDMA") => {
-            // task.cpp:122-125
+        | ("VPUIP", "SkipDMA")
+        | ("VPUIP", "FetchDMA") => {
+            // task.cpp:122-125 (FetchDMAOp carries the same
+            // DMATypeOpInterface — ops.td:2698-2712, getExecutorKind()
+            // = DMA_NN)
             let port = ctx
                 .get_attr(inner, "port")
                 .and_then(|a| a.as_int())
