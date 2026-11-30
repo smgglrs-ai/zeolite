@@ -273,11 +273,13 @@ fn the_golden_blobs_carry_reference_dpu_tasks() {
 /// 3. THE PROOF-FLIP MECHANISM: a VPU.NCEEltwise on a corpus-shaped
 /// zattn-m4 module (the entry whose DefaultHW prefix is clean — it
 /// crosses 26 members today) breaks the no-op proofs at the FIRST
-/// NCE-facing member — VPU.EnsureNCEOpsSizeRequirements#1 (the
-/// AbsentOpPrefix("VPU","NCE") proof at pipelines.rs, the wave-7
-/// success signal). The corpus itself does not produce NCE ops yet
-/// (test 1), so the flip is demonstrated by building the op the
-/// conversion would produce.
+/// NCE-facing member. THE FLIP LANDED (the ConvertOpToDMA +
+/// EnsureNCEOpsSizeRequirements session): the member is TRANSLATED —
+/// the probe op passes the IC/output-size legality (the corpus-shaped
+/// dims are far under VPU_DIMENSION_LIMIT) and the chain now advances
+/// to VPU.SparsifyWeights, the first genuinely-firing untranslated
+/// NCE member (the wave-7 "stops at EnsureNCEOpsSizeRequirements#1"
+/// pin updated — the designed success signal of this session).
 #[test]
 fn the_default_hw_no_op_proofs_flip_when_nce_ops_appear() {
     let Some(mut ctx) = to_vpu_dialect("zattn-m4") else {
@@ -360,12 +362,88 @@ fn the_default_hw_no_op_proofs_flip_when_nce_ops_appear() {
         }
     }
     let (_i, err) = stopped.expect("the pipeline must stop loudly");
-    assert_eq!(err.pass, "VPU.EnsureNCEOpsSizeRequirements#1");
+    assert_eq!(err.pass, "VPU.SparsifyWeights");
     assert!(
         err.message.contains("no-op proof broken"),
         "the loud form: {}",
         err.message
     );
+}
+
+/// 5. THE CHAIN-CROSSING GATE (the ConvertOpToDMA +
+/// EnsureNCEOpsSizeRequirements session): with the two passes
+/// TRANSLATED, zdec2 and mnist-12 cross their recorded DefaultHW
+/// blockers and stop at the FIRST genuinely-firing untranslated
+/// member — VPU.SparsifyWeights (which the reference's own dumps show
+/// FIRING on both entries: the mnist EnsureNCE#2 BEFORE section
+/// carries the sparsified SparseTensor weights).
+#[test]
+fn zdec2_and_mnist_cross_the_recorded_blockers() {
+    // mnist-12: the full stage-2a chain + ConvertLayers2VPU (the
+    // existing gate's `run`) — the post-25 VPU-dialect IR
+    if let Some(mut ctx) = stage2a_run("mnist-12") {
+        let pre = inventory(&ctx);
+        let mut entries = build_vpu_default_hw_pipeline_40xx();
+        let (idx, res) =
+            run_until_first_loud_member(&mut entries, &mut ctx, &PassContext::default());
+        let err = res.expect_err("mnist-12: must stop loudly");
+        // THE FLIP: VPU.EnsureNCEOpsSizeRequirements#1 — the recorded
+        // blocker (the wave-7 no-op proof's AbsentOpPrefix(VPU.NCE))
+        // — is TRANSLATED now; the 3 NCEConvolution + 2 NCEMaxPool
+        // all pass the IC/output-size legality (the live dump: BOTH
+        // occurrences byte-identical) and the chain advances to the
+        // weights-sparsity member
+        assert_eq!(err.pass, "VPU.SparsifyWeights", "the new stop member");
+        assert!(
+            err.message.contains("no-op proof broken"),
+            "the loud form: {}",
+            err.message
+        );
+        let all = build_vpu_default_hw_pipeline_40xx();
+        let want = all
+            .iter()
+            .position(|e| e.name() == "VPU.SparsifyWeights")
+            .unwrap();
+        assert_eq!(idx, want);
+        // the crossed prefix (ConvertOpToDMA no-op — no Gather;
+        // EnsureNCE#1 no-op — dump-proven) changes only what the
+        // canonicalizer slots' local DCE owns: the 3 orphaned
+        // const.Declares (9 -> 6) — the same delta the wave-6
+        // oracle's 26 line records for this exact position
+        let post = inventory(&ctx);
+        assert_eq!(post.get("const.Declare").copied().unwrap_or(0), 6);
+        let mut post = post;
+        post.remove("const.Declare");
+        let mut want_inv = pre.clone();
+        want_inv.remove("const.Declare");
+        assert_eq!(post, want_inv, "only the dead consts change");
+    }
+
+    // zdec2: the run_to_nce state (ConvertIEToVPUNCE done,
+    // ConvertLayers2VPU still blocked on the IE.Concat rename — the
+    // parallel agent's conversion/ tree) — the honest reachable
+    // DefaultHW entry today. ConvertOpToDMA runs as a NO-OP (the
+    // embedding gather is still IE.Gather; the VPU.Gather firing form
+    // is pinned by the lib tests with the reference's exact zdec2
+    // shapes), EnsureNCE#1 crosses (the 13 NCEConvolution + 4
+    // NCEEltwise all legal), and the chain stops at SparsifyWeights
+    // — the same member the reference fires on zdec2
+    if let Some(mut ctx) = stage2a_run_to_nce("zdec2") {
+        let pre = inventory(&ctx);
+        let mut entries = build_vpu_default_hw_pipeline_40xx();
+        let (idx, res) =
+            run_until_first_loud_member(&mut entries, &mut ctx, &PassContext::default());
+        let err = res.expect_err("zdec2: must stop loudly");
+        assert_eq!(err.pass, "VPU.SparsifyWeights", "the new stop member");
+        assert_eq!(idx, 16, "SparsifyWeights' pinned position");
+        // only the canonicalizer slots' dead-const DCE may differ
+        let mut post = inventory(&ctx);
+        let mut want_inv = pre.clone();
+        post.remove("const.Declare");
+        want_inv.remove("const.Declare");
+        assert_eq!(post, want_inv, "only the dead consts change");
+        let _ = err;
+    }
 }
 
 /// 4. THE UPDATED DIVERGENCE LEDGER — stage 2 moves to TRANSLATED with
@@ -405,11 +483,10 @@ fn the_zattn_m4_divergence_ledger_stage2_is_translated() {
 /// failed in the wave-7 no-op derivation now pass: the expansion pads
 /// IC 1/8 and OC 8 to 16), zdec2's Adds convert to VPU.NCEEltwise
 /// (logical C=1 padded to 16).
-#[test]
-fn stage_2a_expansion_flips_the_nce_no_op() {
-    let run = |name: &str| -> Option<IrContext> {
-        let mut ctx = import_to_substrate(name)?;
-        let mut stages: Vec<Box<dyn Pass>> = vec![
+/// the full stage-2a chain + ConvertLayers2VPU (the mnist route).
+fn stage2a_run(name: &str) -> Option<IrContext> {
+    let mut ctx = import_to_substrate(name)?;
+    let mut stages: Vec<Box<dyn Pass>> = vec![
             Box::new(ConvertVariadicSplitToStridedSlicePass),
             Box::new(CanonicalizerPass),
             Box::new(ConvertGQAToAttentionDMAPass),
@@ -480,21 +557,23 @@ fn stage_2a_expansion_flips_the_nce_no_op() {
             Box::new(zeolite::vpux::conversion::convert_ie_to_vpu_nce::ConvertIEToVPUNCEPass),
             Box::new(ConvertLayers2VPUPass),
         ];
-        let pc = PassContext::default();
-        for mut s in stages.drain(..) {
-            s.run(&mut ctx, &pc).unwrap();
-        }
-        Some(ctx)
-    };
-    // zdec2 cannot cross ConvertLayers2VPU yet — the FC route's conv
-    // surface makes optimize-reorders emit the IE.ShapeCast form (the
-    // reference's own pre-conversion inventory carries ShapeCast 11) and
-    // the conversion/ tree (the parallel agent's) has no ShapeCast
-    // rename. The zdec2 arm asserts the NCE composition AT
-    // ConvertIEToVPUNCE (the mission's pre-conversion gate position).
-    let run_to_nce = |name: &str| -> Option<IrContext> {
-        let mut ctx = import_to_substrate(name)?;
-        let mut stages: Vec<Box<dyn Pass>> = vec![
+    let pc = PassContext::default();
+    for mut s in stages.drain(..) {
+        s.run(&mut ctx, &pc).unwrap();
+    }
+    Some(ctx)
+}
+// zdec2 cannot cross ConvertLayers2VPU yet — the FC route's conv
+// surface makes optimize-reorders emit the IE.ShapeCast form (the
+// reference's own pre-conversion inventory carries ShapeCast 11) and
+// the conversion/ tree (the parallel agent's) has no ShapeCast
+// rename. The zdec2 arm asserts the NCE composition AT
+// ConvertIEToVPUNCE (the mission's pre-conversion gate position).
+/// the stage-2a chain through ConvertIEToVPUNCE (the zdec2 route —
+/// ConvertLayers2VPU still blocked on the IE.Concat rename).
+fn stage2a_run_to_nce(name: &str) -> Option<IrContext> {
+    let mut ctx = import_to_substrate(name)?;
+    let mut stages: Vec<Box<dyn Pass>> = vec![
             Box::new(ConvertVariadicSplitToStridedSlicePass),
             Box::new(CanonicalizerPass),
             Box::new(ConvertGQAToAttentionDMAPass),
@@ -551,15 +630,17 @@ fn stage_2a_expansion_flips_the_nce_no_op() {
             Box::new(CanonicalizerPass),
             Box::new(zeolite::vpux::conversion::convert_ie_to_vpu_nce::ConvertIEToVPUNCEPass),
         ];
-        let pc = PassContext::default();
-        for mut s in stages.drain(..) {
-            s.run(&mut ctx, &pc).unwrap();
-        }
-        Some(ctx)
-    };
+    let pc = PassContext::default();
+    for mut s in stages.drain(..) {
+        s.run(&mut ctx, &pc).unwrap();
+    }
+    Some(ctx)
+}
 
+#[test]
+fn stage_2a_expansion_flips_the_nce_no_op() {
     // mnist-12: the convs convert to VPU.NCEConvolution
-    if let Some(ctx) = run("mnist-12") {
+    if let Some(ctx) = stage2a_run("mnist-12") {
         let inv = inventory(&ctx);
         let nce_conv = inv.get("VPU.NCEConvolution").copied().unwrap_or(0);
         let conv_left = inv.get("VPU.Convolution").copied().unwrap_or(0);
@@ -788,7 +869,7 @@ fn stage_2a_expansion_flips_the_nce_no_op() {
     // Add x4 — the reference's 23 DPU tasks = 17 conv + 4 eltwise +
     // 2 pool, the pools being the softmax-pad machinery our tail has
     // not yet built)
-    if let Some(ctx) = run_to_nce("zdec2") {
+    if let Some(ctx) = stage2a_run_to_nce("zdec2") {
         let inv = inventory(&ctx);
         eprintln!("zdec2 after stage 2a: {inv:?}");
         let nce_eltwise = inv.get("VPU.NCEEltwise").copied().unwrap_or(0);

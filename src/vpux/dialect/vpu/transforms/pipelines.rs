@@ -73,6 +73,8 @@
 //!   assessable); running it errors loudly.
 
 use crate::vpux::dialect::vpu::transforms::adjust_memory_space::AdjustMemorySpacePass;
+use crate::vpux::dialect::vpu::transforms::convert_op_to_dma_for_performant_execution::ConvertOpToDMAForPerformantExecutionPass;
+use crate::vpux::dialect::vpu::transforms::ensure_nce_ops_size_requirements::EnsureNCEOpsSizeRequirementsPass;
 use crate::vpux::ir::{IrContext, OpName};
 use crate::vpux::passes::canonicalizer::CanonicalizerPass;
 use crate::vpux::passes::{Pass, PassContext, PassError, UntranslatedPass};
@@ -250,6 +252,44 @@ fn canon() -> VpuEntry {
     VpuEntry::Pass(Box::new(VpuCanonicalizerSlot))
 }
 
+// ---------------------------------------------------------------------------
+// The EnsureNCEOpsSizeRequirements call-site slots (the #1/#2 pinned
+// positions keep their names; the two call sites differ only in
+// enableDequantWeightEnsuranceBeforeStrategy)
+// ---------------------------------------------------------------------------
+
+/// dialect/VPU/transforms/pipelines.cpp:130-133 — (true, **true**,
+/// SKIP_NONE, SKIP_NONE, false).
+pub struct EnsureNCEOpsSizeRequirementsSlot1;
+
+impl Pass for EnsureNCEOpsSizeRequirementsSlot1 {
+    fn name(&self) -> &'static str {
+        "VPU.EnsureNCEOpsSizeRequirements#1"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/VPU/transforms/pipelines.cpp:130-133 -> ensure_nce_ops_size_requirements.cpp:802-1069"
+    }
+    fn run(&mut self, ctx: &mut IrContext, pc: &PassContext) -> Result<(), PassError> {
+        EnsureNCEOpsSizeRequirementsPass::new(true).run(ctx, pc)
+    }
+}
+
+/// NPU40XX/dialect/VPU/transforms/pipelines.cpp:36-40 — (true,
+/// **false**, SKIP_NONE, SKIP_NONE, false).
+pub struct EnsureNCEOpsSizeRequirementsSlot2;
+
+impl Pass for EnsureNCEOpsSizeRequirementsSlot2 {
+    fn name(&self) -> &'static str {
+        "VPU.EnsureNCEOpsSizeRequirements#2"
+    }
+    fn reference(&self) -> &'static str {
+        "NPU40XX/dialect/VPU/transforms/pipelines.cpp:36-40 -> ensure_nce_ops_size_requirements.cpp:802-1069"
+    }
+    fn run(&mut self, ctx: &mut IrContext, pc: &PassContext) -> Result<(), PassError> {
+        EnsureNCEOpsSizeRequirementsPass::new(false).run(ctx, pc)
+    }
+}
+
 /// The `mlir::createCanonicalizerPass` slots of this pipeline run over
 /// VPU-dialect IR. The substrate canonicalizer
 /// ([`CanonicalizerPass`], wave 4) carries the IE fold hooks; the VPU
@@ -401,6 +441,149 @@ fn no_vf_interface_op(ctx: &IrContext) -> bool {
         .any(|(n, _)| op_exists(ctx, "VPU", n))
 }
 
+// ---------------------------------------------------------------------------
+// The Convert-form corpus predicates (the no-op-proof refinements the
+// DMA conversion's created VPU.Convert ops require — each derives the
+// reference pattern's own decline)
+// ---------------------------------------------------------------------------
+
+/// move_convert_around_viewlike_ops.cpp — none of the three patterns
+/// can fire:
+/// - MoveConvertAfterOperation<PermuteCast/ShapeCast> (:30-74): a
+///   PermuteCast/ShapeCast whose operand is a single-use Convert that
+///   `isConvertSupportedOnDMA` accepts (f32→f16/bf16 ONLY — NPU40XX
+///   utils.hpp:18-32);
+/// - MoveConvertBeforeAffineReshape (:83-129): a Convert whose input
+///   is an AffineReshape with non-4D output and 4D input;
+/// - MergeConvertBeforeSliceBranches (:164-338): an AffineReshape with
+///   ≥8 Slice users.
+/// The pass-created Converts are si32→i64 with Reshape producers —
+/// every precondition fails (dump-proven on gqa-rot).
+fn no_move_convert_firing_form(ctx: &IrContext) -> bool {
+    for &o in &ctx.walk_block(ctx.module_block()) {
+        let od = ctx.op(o);
+        // pattern 1: view-like op reading a single-use DMA-supported
+        // Convert
+        if od.name.dialect == "VPU" && matches!(od.name.op.as_str(), "PermuteCast" | "ShapeCast") {
+            if let Some(&input) = od.operands.first() {
+                if let Some(def) = ctx.defining_op(input) {
+                    let cd = ctx.op(def);
+                    if cd.name == OpName::new("VPU", "Convert") && ctx.value(input).uses.len() == 1
+                    {
+                        // isConvertSupportedOnDMA: f32 -> f16/bf16
+                        let in_ty = ctx.value_type(cd.operands[0]);
+                        let out_ty = ctx.value_type(cd.results[0]);
+                        if in_ty.elem_type == crate::vpux::ir::types::ElemType::F32
+                            && matches!(
+                                out_ty.elem_type,
+                                crate::vpux::ir::types::ElemType::F16
+                                    | crate::vpux::ir::types::ElemType::BF16
+                            )
+                        {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        // pattern 2: Convert with an AffineReshape input (non-4D out,
+        // 4D in)
+        if od.name == OpName::new("VPU", "Convert") {
+            if let Some(def) = ctx.defining_op(od.operands[0]) {
+                let ad = ctx.op(def);
+                if ad.name == OpName::new("VPU", "AffineReshape") {
+                    let ar_out_rank = ctx.value_type(ad.results[0]).shape.raw().len();
+                    let ar_in_rank = ctx.value_type(ad.operands[0]).shape.raw().len();
+                    if ar_out_rank != 4 && ar_in_rank == 4 {
+                        return false;
+                    }
+                }
+            }
+        }
+        // pattern 3: AffineReshape with >= 8 Slice users
+        if od.name == OpName::new("VPU", "AffineReshape") {
+            let slice_users = ctx
+                .value(od.results[0])
+                .uses
+                .iter()
+                .filter(|u| ctx.op(u.op).name == OpName::new("VPU", "Slice"))
+                .count();
+            if slice_users >= 8 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// adjust_for_optimized_layers.cpp — the SoftMax/Multiply roots stay
+/// absent-op checks; the AdjustShapeForUnaryMultiShave<Convert> arm
+/// (:286-343 + adjustForMultiShaveOptGeneric :240-275) declines on
+/// the two derived conditions the pass-created Converts hit:
+/// - not a 4D NCHW/NHWC shape (the zdec2 [8,1] indices form), or
+/// - N == 1 and the highest non-trivial dim (dims_order.cpp:396-405:
+///   the FIRST order dim with size != 1) already carries the full
+///   tensor — shapeAtTileDim == totalSize (:264) — the gqa-rot
+///   [1,1,4,1] form.
+fn no_adjust_for_optimized_layers_firing_form(ctx: &IrContext) -> bool {
+    for &o in &ctx.walk_block(ctx.module_block()) {
+        let od = ctx.op(o);
+        match od.name.op.as_str() {
+            "SoftMax" | "Multiply" | "Gelu" | "Swish" if od.name.dialect == "VPU" => {
+                return false;
+            }
+            "Convert" if od.name.dialect == "VPU" => {
+                let out_ty = ctx.value_type(od.results[0]);
+                let shape = out_ty.shape.raw();
+                if shape.len() != 4 {
+                    continue; // the order check fails — decline
+                }
+                let is_nchw_nhwc = matches!(out_ty.order.canonical_name(), "NCHW" | "NHWC");
+                if !is_nchw_nhwc {
+                    continue;
+                }
+                // getHighestNonTrivialDim: the first order dim != 1
+                let perm = out_ty.order.to_permutation();
+                let highest = perm.iter().find(|&&d| shape[d.0 as usize] != 1);
+                let total: i64 = shape.iter().product();
+                if let Some(&d) = highest {
+                    let shape_at_tile_dim = shape[d.0 as usize];
+                    if shape[0] == 1 && shape_at_tile_dim == total {
+                        continue; // "no need to adjust" — decline
+                    }
+                }
+                // a Convert whose decline is NOT derivable from the
+                // two corpus conditions — the proof fails loudly
+                return false;
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+/// fuse_convert.cpp:31-96 — FuseD2sConvertRewrite roots at a Convert
+/// with a single-use DepthToSpace input (the dstElemType-fusable
+/// BLOCKS_FIRST/blockSize-2/inCh-16 config);
+/// FuseScalesConvertToGroupQuantCorrectionRewrite roots at
+/// GroupQuantCorrection.
+fn no_fuse_convert_firing_form(ctx: &IrContext) -> bool {
+    for &o in &ctx.walk_block(ctx.module_block()) {
+        let od = ctx.op(o);
+        if od.name == OpName::new("VPU", "Convert") {
+            if let Some(def) = ctx.defining_op(od.operands[0]) {
+                if ctx.op(def).name == OpName::new("VPU", "DepthToSpace") {
+                    return false;
+                }
+            }
+        }
+        if od.name == OpName::new("VPU", "GroupQuantCorrection") {
+            return false;
+        }
+    }
+    true
+}
+
 /// The AffineReshapeOp fold (IR/ops/affine_reshape.cpp:842-857) fires
 /// only on identity reshapes (in==out type) or const-fed inputs; the
 /// other corpus VPU ops carry no fold/canonicalize hooks (their .td
@@ -462,26 +645,34 @@ pub fn build_vpu_default_hw_pipeline_40xx() -> Vec<VpuEntry> {
         NoOpCondition::AbsentOp("VPU", "Concat"),
     ));
     v.push(canon()); // :112
-    v.push(noop(
-        "VPU.ConvertOpToDMAForPerformantExecution",
-        "dialect/VPU/transforms/passes/convert_op_to_dma_for_performant_execution.cpp:90,247,322,399,478 — ALL five patterns (ExpandIndices/TileGatherElement/TileGatherIndices/ConvertGatherDMATo4D/MoveToDMAGather) root at VPU.GatherOp/VPU.GatherDMAOp; CORPUS-RELEVANT on zattn-gqa-rot (2 VPU.Gather) where the gather legality gates decide firing",
-        NoOpCondition::AbsentOps(&[("VPU", "Gather"), ("VPU", "GatherDMA")]),
-    ));
+                     // :105-110 — TRANSLATED (the zdec2/gqa-rot blocker): the
+                     // performant-DMA conversion of VPU.Gather — MoveToDMAGather fires
+                     // on the corpus Gathers (the live BEFORE/AFTER dumps: gqa-rot 2
+                     // Gathers -> GatherDMA+Convert+Reshape chains with
+                     // addressing_mode=INDEXED; zdec2 1 Gather, no addressing mode);
+                     // the element/indices tiling patterns carry 1:1 gates + the loud
+                     // applyTileStrategy gap
+    v.push(VpuEntry::Pass(Box::new(
+        ConvertOpToDMAForPerformantExecutionPass,
+    )));
     v.push(noop(
         "VPU.MoveConvertAroundViewLikeOps",
-        "dialect/VPU/transforms/passes/move_convert_around_viewlike_ops.cpp:30-170 — every pattern needs a VPU.ConvertOp",
-        NoOpCondition::AbsentOp("VPU", "Convert"),
+        "dialect/VPU/transforms/passes/move_convert_around_viewlike_ops.cpp:30-170,164-338 — the three patterns (MoveConvertAfterOperation<PermuteCast/ShapeCast> needs a single-use DMA-supported f32->f16/bf16 Convert producer; MoveConvertBeforeAffineReshape needs a Convert with an AffineReshape input, non-4D out / 4D in; MergeConvertBeforeSliceBranches needs >=8 Slice branches); DUMP-PROVEN no-op on gqa-rot AFTER the DMA conversion (the pass-created si32->i64 Converts fail every precondition)",
+        NoOpCondition::Predicate(
+            "a Convert-feeding PermuteCast/ShapeCast with a DMA-supported Convert \
+             producer, a Convert with an AffineReshape (non-4D out, 4D in) input, \
+             or an >=8-Slice-branch AffineReshape is present",
+            no_move_convert_firing_form,
+        ),
     ));
     v.push(noop(
         "VPU.AdjustForOptimizedLayers",
-        "dialect/VPU/transforms/passes/adjust_for_optimized_layers.cpp (941 l) — patterns root at VPU.SoftMax (:99), VPU.Multiply (:369) and AdjustShapeForUnaryMultiShave<Gelu/Convert/Swish> (:914-916)",
-        NoOpCondition::AbsentOps(&[
-            ("VPU", "SoftMax"),
-            ("VPU", "Multiply"),
-            ("VPU", "Gelu"),
-            ("VPU", "Convert"),
-            ("VPU", "Swish"),
-        ]),
+        "dialect/VPU/transforms/passes/adjust_for_optimized_layers.cpp (941 l) — patterns root at VPU.SoftMax (:99), VPU.Multiply (:369) and AdjustShapeForUnaryMultiShave<Gelu/Convert/Swish> (:914-916, the multi-shave shape adjustment :240-275/:286-343); the pass-created Converts decline the adjustment (not 4D, or the highest non-trivial dim already carries the full tensor); DUMP-PROVEN no-op on gqa-rot post-DMA",
+        NoOpCondition::Predicate(
+            "a SoftMax/Multiply/Gelu/Swish root or a multi-shave-adjustable Convert \
+             is present",
+            no_adjust_for_optimized_layers_firing_form,
+        ),
     ));
     v.push(noop(
         "VPU.DetectionOutputDecomposition",
@@ -524,16 +715,19 @@ pub fn build_vpu_default_hw_pipeline_40xx() -> Vec<VpuEntry> {
     ));
     v.push(noop(
         "VPU.FuseConvert",
-        "dialect/VPU/transforms/passes/fuse_convert.cpp:31,96 — VPU.ConvertOp / VPU.GroupQuantCorrectionOp roots",
-        NoOpCondition::AbsentOps(&[("VPU", "Convert"), ("VPU", "GroupQuantCorrection")]),
+        "dialect/VPU/transforms/passes/fuse_convert.cpp:31,96 — FuseD2sConvertRewrite roots at a VPU.Convert with a VPU.DepthToSpace input; FuseScalesConvertToGroupQuantCorrectionRewrite roots at VPU.GroupQuantCorrection (the pass-created Converts have Reshape producers)",
+        NoOpCondition::Predicate(
+            "a Convert with a DepthToSpace input or a GroupQuantCorrection is present",
+            no_fuse_convert_firing_form,
+        ),
     ));
     // :130-133 — EnsureNCEOpsSizeRequirements(true, true, SKIP_NONE,
-    // SKIP_NONE, false)
-    v.push(noop(
-        "VPU.EnsureNCEOpsSizeRequirements#1",
-        "dialect/VPU/transforms/passes/ensure_nce_ops_size_requirements.cpp (1083 l) — VPU::NCEOpInterface ops",
-        NoOpCondition::AbsentOpPrefix("VPU", "NCE"),
-    ));
+    // SKIP_NONE, false) — TRANSLATED (the mnist-12/zdec2 blocker): the
+    // IC + output-size legality with the 40XX derivations
+    // (maxTileIC = VPU_DIMENSION_LIMIT — the pipeline-aware threshold
+    // is 5010/6010-only); DUMP-PROVEN no-op on mnist-12 AND zdec2 at
+    // BOTH occurrences
+    v.push(VpuEntry::Pass(Box::new(EnsureNCEOpsSizeRequirementsSlot1)));
     v.push(noop(
         "VPU.OptimizeConcat#1",
         "dialect/VPU/transforms/passes/optimize_concat.cpp (752 l) — VPU.ConcatOp",
@@ -640,12 +834,9 @@ pub fn build_vpu_default_hw_pipeline_40xx() -> Vec<VpuEntry> {
         NoOpCondition::AbsentOp("VPU", "LSTMSequence"),
     ));
     // :36-40 — the second EnsureNCEOpsSizeRequirements (dequant-weight
-    // ensurance false here)
-    v.push(noop(
-        "VPU.EnsureNCEOpsSizeRequirements#2",
-        "NPU40XX/dialect/VPU/transforms/pipelines.cpp:36-40 — VPU::NCEOpInterface ops",
-        NoOpCondition::AbsentOpPrefix("VPU", "NCE"),
-    ));
+    // ensurance false here) — TRANSLATED (the same legality; the flag
+    // only gates the VPU.Dequantize-filter skip, no corpus producer)
+    v.push(VpuEntry::Pass(Box::new(EnsureNCEOpsSizeRequirementsSlot2)));
     v.push(noop(
         "VPU.OptimizeConcat#2",
         "NPU40XX/dialect/VPU/transforms/pipelines.cpp:41 — VPU.ConcatOp",
@@ -985,13 +1176,13 @@ mod tests {
             .count();
         // the wave-7 pinned flatten: 80 members — 3 loud gaps
         // (TilingStrategyAssignment, OutputPipelineTiling, ApplyTiling),
-        // 2 translated members (AdjustMemorySpace +
-        // EfficientIROrder-as-no-op-or-gap) + the canonicalizer slots;
-        // ConvertOpToDMAForPerformantExecution is a no-op-or-loud proof
-        // member (all five pattern roots are VPU.Gather/GatherDMA)
+        // the translated members (AdjustMemorySpace +
+        // EfficientIROrder-as-no-op-or-gap + ConvertOpToDMAForPerformantExecution
+        // + the two EnsureNCEOpsSizeRequirements call-site slots) + the
+        // canonicalizer slots
         assert_eq!(n, 80, "the flattened member count");
         assert_eq!(gaps, 3);
-        assert!(passes >= 2);
+        assert!(passes >= 5);
     }
 
     #[test]

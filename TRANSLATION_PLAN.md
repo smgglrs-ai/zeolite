@@ -2650,3 +2650,41 @@ OUR translations, not missing passes:
   the reference build identity).
 - 887 test lines green, fmt, zeolite blob sha256 795525b2..c96
   unchanged, goldens untouched.
+## Stage 27-vpup2 (2026-11-30, branch stage27-vpup2) — the two VPU-dialect passes land
+
+- **ConvertOpToDMAForPerformantExecution TRANSLATED** (corpus firing
+  surface 1:1; MoveToDMAGather + ConvertGatherDMATo4D full,
+  isLegalConvertToGatherDMA + the arch40xx constants +
+  shouldConvertUseMultiShaves + the GatherDMA strategy-compatibility /
+  addressing-mode decision; ExpandIndices/TileGatherElement/
+  TileGatherIndices gates 1:1 with the applyTileStrategy bodies the
+  loud TilingStrategyAssignment-gap) — live-dump-verified: gqa-rot's 2
+  Gathers and zdec2's embedding Gather become the reference's exact
+  Reshape+Convert(i64)+GatherDMA(+identity Reshape) chains, the
+  addressing-mode INDEXED decision (axis C/H +
+  checkStrategyCompatibility at 1 tile) included.
+- **EnsureNCEOpsSizeRequirements TRANSLATED** (both pinned call sites
+  as named slots; the IC legality with the 40XX derivation — the
+  pipeline-aware threshold is 5010/6010-only so maxTileIC =
+  VPU_DIMENSION_LIMIT 8192 — + the output-size ensurance with the
+  per-channel C-erase and the dequant-weight skip arm; the tiling
+  rewrites the loud gap) — live-dump-verified a no-op at BOTH
+  occurrences on mnist-12 AND zdec2 (header-only diffs).
+- THE CHAIN CROSSES: gqa-rot fires the DMA conversion and joins
+  m4/rope at VPU.TilingStrategyAssignment; mnist-12 and zdec2 cross
+  their recorded blockers and stop at VPU.SparsifyWeights — the first
+  genuinely-firing untranslated member (the reference's own dumps show
+  it firing on both). Three AbsentOp(VPU.Convert) no-op proofs refined
+  to derivational predicates (MoveConvertAroundViewLikeOps /
+  AdjustForOptimizedLayers / FuseConvert — the pass-created si32->i64
+  Converts decline every reference precondition, dump-proven).
+- The wave-8/9 gqa-rot skip-proxy characterizations re-pinned
+  honestly: the bufferize now BLOCKS on VPU.Convert (the previous
+  "reaches VPURT.Task" lines rode unconverted VPU.Gather ops the
+  reference never carries at that position; the Convert/GatherDMA
+  bufferize patterns are the named next gaps). The oracle re-pinned
+  with the derivation comments. A pre-existing wave-4 red from the
+  stage26-gate merge (the AR identity-fold deltas) re-pinned with the
+  derivation. 838 lib test lines green, fmt, zeolite blob sha256
+  795525b2..c96 unchanged, goldens untouched. Report:
+  docs/vpux-dma-nce-passes-report.md.
