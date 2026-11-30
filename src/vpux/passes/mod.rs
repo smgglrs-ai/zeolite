@@ -33,6 +33,7 @@
 use crate::vpux::ir::{IrContext, OpName};
 
 pub mod adjust_convolution_input_shape;
+pub mod adjust_input_shape;
 pub mod adjust_layouts;
 pub mod batch_op_processing;
 pub mod canonicalizer;

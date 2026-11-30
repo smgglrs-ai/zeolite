@@ -207,7 +207,7 @@ fn get_factors(total: i64, num: usize) -> Option<Vec<i64>> {
 /// pair; every changed dim aligned), the rest split from the remaining
 /// size via getFactors. Returns None when the total size is not
 /// divisible by the alignment product.
-fn get_shape_cast_expanded_shape(
+pub fn get_shape_cast_expanded_shape(
     ctx: &IrContext,
     op: OpId,
     expanded_shape: &[i64],

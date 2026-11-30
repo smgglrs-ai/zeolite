@@ -184,14 +184,11 @@ fn expand_dim_to_reshape(
     pad_end[dim_to_expand] = new_size - in_shape[dim_to_expand];
     // IE::ExpandOp::create — pads_begin/pads_end IntArrays; the output
     // type is inferred from the input (changeShape, the order kept)
-    let expand_ty = change_shape(
-        &rw.ctx.value(input).ty.clone(),
-        {
-            let mut s = in_shape.clone();
-            s[dim_to_expand] = new_size;
-            s
-        },
-    );
+    let expand_ty = change_shape(&rw.ctx.value(input).ty.clone(), {
+        let mut s = in_shape.clone();
+        s[dim_to_expand] = new_size;
+        s
+    });
     let expand = rw.create_before(
         op,
         OpName::new("IE", "Expand"),
@@ -217,7 +214,10 @@ fn expand_dim_to_reshape(
         rw,
         op,
         expand_out,
-        change_shape(&rw.ctx.value(rw.ctx.op(op).results[0]).ty.clone(), target_out),
+        change_shape(
+            &rw.ctx.value(rw.ctx.op(op).results[0]).ty.clone(),
+            target_out,
+        ),
     );
     // IE::SliceOp::create — offsets 0, sizes = the ORIGINAL output shape;
     // the result type inferred from the new conv's output
@@ -226,7 +226,10 @@ fn expand_dim_to_reshape(
         op,
         OpName::new("IE", "Slice"),
         vec![conv_out],
-        vec![change_shape(&rw.ctx.value(conv_out).ty.clone(), out_shape.clone())],
+        vec![change_shape(
+            &rw.ctx.value(conv_out).ty.clone(),
+            out_shape.clone(),
+        )],
     );
     rw.ctx.set_attr(
         slice,
@@ -469,10 +472,7 @@ impl RewritePattern for ReshapeConvInput {
             rw,
             conv_op,
             in_ar_out,
-            change_shape(
-                &orig_out_ty,
-                vec![out_shape[0], oc, new_height, new_width],
-            ),
+            change_shape(&orig_out_ty, vec![out_shape[0], oc, new_height, new_width]),
         );
         let new_out = rw.ctx.op(new_conv).results[0];
         // :783-787 — the output AffineReshape back to the original
@@ -481,7 +481,12 @@ impl RewritePattern for ReshapeConvInput {
             conv_op,
             OpName::new("IE", "AffineReshape"),
             vec![new_out],
-            vec![affine_reshape_out_type(rw.ctx, new_out, &out_dim_mapping, &out_shape)?],
+            vec![affine_reshape_out_type(
+                rw.ctx,
+                new_out,
+                &out_dim_mapping,
+                &out_shape,
+            )?],
         );
         rw.ctx.set_attr(
             ar,
