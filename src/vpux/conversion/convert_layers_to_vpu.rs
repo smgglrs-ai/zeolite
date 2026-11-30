@@ -143,6 +143,20 @@ drr_rename!(
     crate::vpux::dialect::ie::SOFTMAX,
     vpu::SOFTMAX
 );
+// :124-137 — IE.Concat -> VPU.Concat (the per_axis/static_offsets attrs
+// ride the rename; ConcatOp::create(builder, loc, inputs, per_axis,
+// static_offsets) — the DRR form). THE zdec2 UNLOCK: its 2 Concats
+// (the KV split-cast pad + the layer-1 pair) were the last unrenamed
+// IE ops blocking ConvertLayers2VPU on the zdec2 chain.
+const IE_CONCAT: fn() -> OpName = || OpName::new("IE", "Concat");
+const VPU_CONCAT: fn() -> OpName = || OpName::new("VPU", "Concat");
+drr_rename!(
+    RewriteConcat,
+    "RewriteConcat",
+    "conversion/rewriters/convert_layers_to_VPU.td:124-137",
+    IE_CONCAT,
+    VPU_CONCAT
+);
 // :399-414 — IE.ReLU -> VPU.ReLU
 drr_rename!(
     RewriteReLU,
@@ -583,6 +597,7 @@ impl Pass for ConvertLayers2VPUPass {
                 Box::new(AttentionDMARewrite),
                 // populateWithGenerated (the DRR table)
                 Box::new(RewriteSoftMax),
+                Box::new(RewriteConcat),
                 Box::new(RewriteConvolution),
                 Box::new(RewriteReLU),
                 Box::new(RewriteSigmoid),

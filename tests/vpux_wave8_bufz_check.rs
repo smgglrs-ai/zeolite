@@ -258,14 +258,22 @@ fn rope_and_gqa_rot_cross_the_boundary() {
     assert_eq!(inv.get("VPU.Convert"), Some(&2));
     assert_eq!(inv.get("VPU.Reshape"), Some(&4));
     assert_eq!(inv.get("VPU.Gather"), None);
-    let err = OneShotBufferizeVPU2VPUIPPass
+    // (RE-PINNED, the Convert/GatherDMA/MaxPool bufferize session): the
+    // bufferization now COMPLETES — the si32->i64 index Converts as
+    // SW.Kernel "convert" layers, the GatherDMAs as VPUIP.GatherDMA
+    // with the CMX indices copy + the DDR copy-back, the MaxPools as
+    // "max_pool" kernels (the oracle-pinned composition)
+    OneShotBufferizeVPU2VPUIPPass
         .run(&mut ctx, &PassContext::default())
-        .expect_err("gqa-rot must BLOCK on the untranslated Convert/GatherDMA bufferize");
-    assert!(
-        err.message.contains("VPU.Convert"),
-        "the BLOCKED line names the gap: {}",
-        err.message
-    );
+        .expect("gqa-rot crosses OneShotBufferize");
+    let inv = inventory(&ctx);
+    assert_eq!(inv.get("VPUIP.GatherDMA"), Some(&2));
+    assert_eq!(inv.get("VPUIP.SW.Kernel"), Some(&6));
+    assert_eq!(inv.get("VPUIP.SwKernelRun"), Some(&6));
+    assert_eq!(inv.get("VPUIP.Copy"), Some(&7));
+    assert_eq!(inv.get("memref.alloc"), Some(&17));
+    assert_eq!(inv.get("VPU.GatherDMA"), None);
+    assert_eq!(inv.get("VPU.Convert"), None);
 }
 
 /// 3. THE SECTION-LEVEL vpux-diff vs the golden blob (the honest form):

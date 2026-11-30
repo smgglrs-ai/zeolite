@@ -245,6 +245,157 @@ fn bufferize_one(ctx: &mut IrContext, op: OpId) -> Result<(), PassError> {
             ctx.erase_op(op);
             Ok(())
         }
+        // bufferize_vpu_ops_interface.cpp:631-672 — VPU.GatherDMAOp:
+        // the indices copied into a CMX buffer (the hardware
+        // limitation — gather addressing requires CMX-resident
+        // indices), the output allocated in CMX, the VPUIP.GatherDMA
+        // over them, and the DDR result buffer with the copy-back
+        // (createCopyResult :37-54)
+        ("VPU", "GatherDMA") => {
+            let loc = ctx.op(op).loc.clone();
+            // :638-641 — ABSOLUTE only when the attr says so, else
+            // INDEXED (VPU_GatherAddressingMode: ABSOLUTE=0, INDEXED=1)
+            let addressing =
+                if ctx.get_attr(op, "addressing_mode").and_then(|a| a.as_int()) == Some(0) {
+                    0
+                } else {
+                    1
+                };
+            let operands = ctx.op(op).operands.clone();
+            let (input, indices) = (operands[0], operands[1]);
+            let out_ty = ctx.value_type(ctx.op(op).results[0]).clone();
+
+            // the CMX form of a type (allocateBuffer's memSpaceCMX)
+            let to_cmx = |ty: &crate::vpux::ir::NdType| {
+                let mut cmx = ty.clone();
+                cmx.mem_kind = crate::vpux::ir::types::MemoryKind::CMX_NN;
+                cmx
+            };
+
+            // the indices CMX copy (:657-659)
+            let indices_ty = ctx.value_type(indices).clone();
+            let indices_alloc = crate::vpux::ir::create_op_at(
+                ctx,
+                OpName::new("memref", "alloc"),
+                vec![],
+                vec![to_cmx(&indices_ty)],
+                loc.clone(),
+                crate::vpux::ir::InsertPos::Before(op),
+            );
+            let indices_buff = ctx.op(indices_alloc).results[0];
+            let indices_copy = crate::vpux::ir::create_op_at(
+                ctx,
+                OpName::new("VPUIP", "Copy"),
+                vec![indices, indices_buff],
+                vec![to_cmx(&indices_ty)],
+                loc.clone(),
+                crate::vpux::ir::InsertPos::Before(op),
+            );
+            let indices_cmx = ctx.op(indices_copy).results[0];
+
+            // the output CMX buffer (:661)
+            let out_cmx_alloc = crate::vpux::ir::create_op_at(
+                ctx,
+                OpName::new("memref", "alloc"),
+                vec![],
+                vec![to_cmx(&out_ty)],
+                loc.clone(),
+                crate::vpux::ir::InsertPos::Before(op),
+            );
+            let out_cmx_buff = ctx.op(out_cmx_alloc).results[0];
+
+            // VPUIP.GatherDMAOp::create(input, indices, outputBuff, 0, 0,
+            // 0, addressingMode) — elementSize=0, padding=0, port=0
+            let gather = crate::vpux::ir::create_op_at(
+                ctx,
+                OpName::new("VPUIP", "GatherDMA"),
+                vec![input, indices_cmx, out_cmx_buff],
+                vec![to_cmx(&out_ty)],
+                loc.clone(),
+                crate::vpux::ir::InsertPos::Before(op),
+            );
+            ctx.set_attr(
+                gather,
+                "elementSize",
+                crate::vpux::ir::Attribute::Int {
+                    value: 0,
+                    width: 64,
+                },
+            );
+            ctx.set_attr(
+                gather,
+                "padding",
+                crate::vpux::ir::Attribute::Int {
+                    value: 0,
+                    width: 64,
+                },
+            );
+            ctx.set_attr(
+                gather,
+                "port",
+                crate::vpux::ir::Attribute::Int {
+                    value: 0,
+                    width: 64,
+                },
+            );
+            ctx.set_attr(
+                gather,
+                "addressing_mode",
+                crate::vpux::ir::Attribute::Int {
+                    value: addressing,
+                    width: 64,
+                },
+            );
+            let gather_result = ctx.op(gather).results[0];
+
+            // :663-666 — the DDR result buffer + the copy-back
+            let ddr_alloc = crate::vpux::ir::create_op_at(
+                ctx,
+                OpName::new("memref", "alloc"),
+                vec![],
+                vec![out_ty.clone()],
+                loc.clone(),
+                crate::vpux::ir::InsertPos::Before(op),
+            );
+            let ddr_buff = ctx.op(ddr_alloc).results[0];
+            let copy_back = crate::vpux::ir::create_op_at(
+                ctx,
+                OpName::new("VPUIP", "Copy"),
+                vec![gather_result, ddr_buff],
+                vec![out_ty],
+                loc,
+                crate::vpux::ir::InsertPos::Before(op),
+            );
+            let new_result = ctx.op(copy_back).results[0];
+            let old_result = ctx.op(op).results[0];
+            ctx.replace_all_uses_with(old_result, new_result);
+            ctx.erase_op(op);
+            Ok(())
+        }
+        // bufferize_sw_ops_interface.cpp:317-333 — ConvertOpBufferizeModel:
+        // the DMA form (isConvertSupportedOnDMA, NPU40XX/utils.hpp:18-33 —
+        // F32 -> BF16/F16 only) is LOUD on this substrate (no corpus
+        // member; vpux::bufferizeOp's DMA form untranslated); every
+        // corpus Convert (the si32->i64 index casts) takes the SW-layer
+        // arm
+        ("VPU", "Convert") => {
+            let in_ty = ctx.value_type(ctx.op(op).operands[0]).elem_type;
+            let out_ty = ctx.value_type(ctx.op(op).results[0]).elem_type;
+            if in_ty == crate::vpux::ir::types::ElemType::F32
+                && matches!(
+                    out_ty,
+                    crate::vpux::ir::types::ElemType::BF16 | crate::vpux::ir::types::ElemType::F16
+                )
+            {
+                return Err(PassError {
+                    pass: PASS,
+                    message: "the F32->BF16/F16 Convert DMA bufferization \
+                              (NPU40XX/utils.hpp:18-33) is not translated"
+                        .into(),
+                });
+            }
+            bufferize_sw_layer_op(ctx, op, &PassContext::default())
+        }
         // bufferize_sw_ops_interface.cpp:341-547 — the SW-layer members
         // translated in sw_kernel.rs (the corpus set)
         ("VPU", "MatMul" | "RoPE" | "Add" | "Gather" | "AttentionDMA") => {
@@ -257,7 +408,8 @@ fn bufferize_one(ctx: &mut IrContext, op: OpId) -> Result<(), PassError> {
         // sw_kernel.rs
         (
             "VPU",
-            "Convolution" | "MemPermute" | "SoftMax" | "Swish" | "Multiply" | "ReLU" | "MaxPool8",
+            "Convolution" | "MemPermute" | "SoftMax" | "Swish" | "Multiply" | "ReLU" | "MaxPool8"
+            | "MaxPool",
         ) => bufferize_sw_layer_op(ctx, op, &PassContext::default()),
         // bufferize_vpu_ops_interface.cpp:137-147 — VPU.CopyOp: one
         // output buffer, VPUIP.Copy over the bufferized input

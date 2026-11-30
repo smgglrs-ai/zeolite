@@ -484,14 +484,14 @@ fn rope_and_gqa_rot_cross_the_tail() {
     assert_eq!(inv.get("VPU.Convert"), Some(&2));
     assert_eq!(inv.get("VPU.Reshape"), Some(&4));
     assert_eq!(inv.get("VPU.Gather"), None);
-    let err = OneShotBufferizeVPU2VPUIPPass
+    OneShotBufferizeVPU2VPUIPPass
         .run(&mut ctx, &PassContext::default())
-        .expect_err("gqa-rot must BLOCK on the untranslated Convert/GatherDMA bufferize");
-    assert!(
-        err.message.contains("VPU.Convert"),
-        "the BLOCKED line names the gap: {}",
-        err.message
-    );
+        .expect("gqa-rot crosses OneShotBufferize");
+    let inv = inventory(&ctx);
+    assert_eq!(inv.get("VPUIP.GatherDMA"), Some(&2));
+    assert_eq!(inv.get("VPUIP.SW.Kernel"), Some(&6));
+    assert_eq!(inv.get("VPU.GatherDMA"), None);
+    assert_eq!(inv.get("VPU.Convert"), None);
 }
 
 /// 4. THE UPDATED DIVERGENCE LEDGER — the tail's io-DMA stage moves to

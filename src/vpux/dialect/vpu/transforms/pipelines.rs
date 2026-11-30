@@ -75,6 +75,7 @@
 use crate::vpux::dialect::vpu::transforms::adjust_memory_space::AdjustMemorySpacePass;
 use crate::vpux::dialect::vpu::transforms::convert_op_to_dma_for_performant_execution::ConvertOpToDMAForPerformantExecutionPass;
 use crate::vpux::dialect::vpu::transforms::ensure_nce_ops_size_requirements::EnsureNCEOpsSizeRequirementsPass;
+use crate::vpux::ir::types::DimsOrder;
 use crate::vpux::ir::{IrContext, OpName};
 use crate::vpux::passes::canonicalizer::CanonicalizerPass;
 use crate::vpux::passes::{Pass, PassContext, PassError, UntranslatedPass};
@@ -551,35 +552,140 @@ fn no_move_convert_firing_form(ctx: &IrContext) -> bool {
 ///   the FIRST order dim with size != 1) already carries the full
 ///   tensor — shapeAtTileDim == totalSize (:264) — the gqa-rot
 ///   [1,1,4,1] form.
+/// `config::getTotalNumOfEngines(op, SHAVE_ACT)` — tileCount(1) × the
+/// per-tile SHAVE_ACT executor count (the 1-tile 0x643E device the
+/// goldens target — resources.cpp:186-196, the same pin
+/// barrier_info.rs's QueueConfig carries). The zdec2 declinations
+/// below hold for the whole NPU40XX shave-count family (every count is
+/// far below the 16/256 tile dims involved).
+const NUM_ACT_SHAVES: i64 = 2;
+
+/// adjustForMultiShaveOptGeneric (:226-255) — the shape gather on the
+/// tile dim. Succeeds (=> the adjustment fires) only when dim N != 1 OR
+/// the highest non-trivial dim is smaller than the shave count and not
+/// the whole tensor.
+fn multi_shave_generic_fires(shape: &[i64], order: &DimsOrder, num_act_shaves: i64) -> bool {
+    if order.canonical_name() != "NCHW" && order.canonical_name() != "NHWC" {
+        return false;
+    }
+    // getHighestNonTrivialDim — the first order dim (major to minor)
+    // with shape != 1
+    let perm = order.to_permutation();
+    let Some(&tile) = perm.iter().find(|&&d| shape[d.0 as usize] != 1) else {
+        return false; // 1x1x1x1 — impossible to adjust
+    };
+    let shape_at_tile = shape[tile.0 as usize];
+    let dim_n = perm[0].0 as usize;
+    let max_possible: i64 = shape.iter().product();
+    !(shape[dim_n] == 1 && (shape_at_tile >= num_act_shaves || shape_at_tile == max_possible))
+}
+
 fn no_adjust_for_optimized_layers_firing_form(ctx: &IrContext) -> bool {
     for &o in &ctx.walk_block(ctx.module_block()) {
         let od = ctx.op(o);
         match od.name.op.as_str() {
-            "SoftMax" | "Multiply" | "Gelu" | "Swish" if od.name.dialect == "VPU" => {
-                return false;
-            }
-            "Convert" if od.name.dialect == "VPU" => {
-                let out_ty = ctx.value_type(od.results[0]);
-                let shape = out_ty.shape.raw();
-                if shape.len() != 4 {
-                    continue; // the order check fails — decline
+            "SoftMax" if od.name.dialect == "VPU" => {
+                // AdjustShapeForSoftmax (:99-225): fires only when
+                // adjustForAxisZeroOpt OR adjustForMultiShaveOpt
+                // succeeds
+                let in_ty = ctx.value_type(od.operands[0]);
+                let shape = in_ty.shape.raw();
+                let order = &in_ty.order;
+                let rank = shape.len();
+                let mut axis = ctx
+                    .get_attr(o, "axisInd")
+                    .or_else(|| ctx.get_attr(o, "axis"))
+                    .and_then(|a| a.as_int())
+                    .unwrap_or(-1);
+                if axis < 0 {
+                    axis += rank as i64;
                 }
-                let is_nchw_nhwc = matches!(out_ty.order.canonical_name(), "NCHW" | "NHWC");
-                if !is_nchw_nhwc {
-                    continue;
-                }
-                // getHighestNonTrivialDim: the first order dim != 1
-                let perm = out_ty.order.to_permutation();
-                let highest = perm.iter().find(|&&d| shape[d.0 as usize] != 1);
-                let total: i64 = shape.iter().product();
-                if let Some(&d) = highest {
-                    let shape_at_tile_dim = shape[d.0 as usize];
-                    if shape[0] == 1 && shape_at_tile_dim == total {
-                        continue; // "no need to adjust" — decline
+                // adjustForAxisZeroOpt (:74-90)
+                let perm = order.to_permutation();
+                let lowest_dim = perm
+                    .iter()
+                    .rev()
+                    .find(|&&d| shape[d.0 as usize] > 1)
+                    .copied()
+                    .unwrap_or(perm[rank - 1]);
+                let last_dim_in_mem = perm[rank - 1];
+                let axis_zero_fires =
+                    axis != last_dim_in_mem.0 as i64 && axis == lowest_dim.0 as i64;
+                // adjustForMultiShaveOpt (:152-183) — only NCHW/NHWC;
+                // the tile dim (order.dimAt(1)) must be after the axis
+                // dim, and the tile dim small
+                let mut multi_shave_fires = false;
+                if (order.canonical_name() == "NCHW" || order.canonical_name() == "NHWC")
+                    && rank == 4
+                {
+                    let tile_dim = perm[1];
+                    let axis_pos = perm.iter().position(|&d| d.0 as i64 == axis).unwrap_or(0);
+                    let tile_pos = 1;
+                    if tile_pos < axis_pos {
+                        // getTotalSizeBeforeDim(axisDim)
+                        let max_possible: i64 = perm[..axis_pos]
+                            .iter()
+                            .map(|&d| shape[d.0 as usize])
+                            .product();
+                        let shape_at_tile = shape[tile_dim.0 as usize];
+                        let shape_at_batch = shape[perm[0].0 as usize];
+                        multi_shave_fires = !((shape_at_tile >= NUM_ACT_SHAVES
+                            && shape_at_batch == 1)
+                            || shape_at_tile == max_possible);
                     }
                 }
-                // a Convert whose decline is NOT derivable from the
-                // two corpus conditions — the proof fails loudly
+                if axis_zero_fires || multi_shave_fires {
+                    return false;
+                }
+            }
+            "Multiply" if od.name.dialect == "VPU" => {
+                // AdjustShapeForMultiply (:369-437): equal input types,
+                // non-const inputs, the generic gather
+                let t1 = ctx.value_type(od.operands[0]);
+                let t2 = ctx.value_type(od.operands[1]);
+                let shapes_eq = t1.shape.raw() == t2.shape.raw()
+                    && t1.order == t2.order
+                    && t1.elem_type == t2.elem_type;
+                let const_input = od.operands.iter().any(|&v| {
+                    ctx.defining_op(v)
+                        .map(|d| ctx.op(d).name == OpName::new("const", "Declare"))
+                        .unwrap_or(false)
+                });
+                let out_ty = ctx.value_type(od.results[0]);
+                if shapes_eq
+                    && !const_input
+                    && multi_shave_generic_fires(out_ty.shape.raw(), &out_ty.order, NUM_ACT_SHAVES)
+                {
+                    return false;
+                }
+            }
+            // AdjustShapeForUnaryMultiShave<Gelu/Convert/Swish>
+            // (:286-343): the generic gather AND the any-non-N-dim
+            // second decline
+            "Gelu" | "Convert" | "Swish" if od.name.dialect == "VPU" => {
+                let out_ty = ctx.value_type(od.results[0]);
+                let shape = out_ty.shape.raw();
+                let order = &out_ty.order;
+                if multi_shave_generic_fires(shape, order, NUM_ACT_SHAVES) {
+                    let perm = order.to_permutation();
+                    let dim_n = shape[perm[0].0 as usize];
+                    let any_non_n = perm[1..]
+                        .iter()
+                        .any(|&d| shape[d.0 as usize] >= NUM_ACT_SHAVES);
+                    if !(dim_n == 1 && any_non_n) {
+                        return false;
+                    }
+                }
+            }
+            // the remaining roots (MVN/Reduce*/NCEPermute/NCEMatMul/
+            // NCEAvgPool) are absent from the corpus — presence is loud
+            "MVN" | "NCEPermute" | "NCEMatMul" | "NCEAveragePool" if od.name.dialect == "VPU" => {
+                return false;
+            }
+            "ReduceMin" | "ReduceMax" | "ReduceMean" | "ReduceSum" | "ReduceProd" | "ReduceL1"
+            | "ReduceL2" | "ReduceLogicalAnd" | "ReduceLogicalOr"
+                if od.name.dialect == "VPU" =>
+            {
                 return false;
             }
             _ => {}
@@ -644,7 +750,7 @@ fn no_multicluster_strategy_attr(ctx: &IrContext) -> bool {
         .all(|o| ctx.get_attr(o, "multiClusterStrategy").is_none())
 }
 
-/// convolution_split_over_input_channel.cpp:137-170 — the pattern's
+// convolution_split_over_input_channel.cpp:137-170 — the pattern's
 /// own declines: it roots on VPU.NCE.Convolution ONLY (the
 /// OpRewritePattern<VPU::NCEConvolutionOp>, :47) and skips every op
 /// without a tilingStrategy attr (:163-170) or with sparsified
@@ -654,12 +760,25 @@ fn no_multicluster_strategy_attr(ctx: &IrContext) -> bool {
 /// position carries only the NCE form). DUMP-PROVEN on zattn-m4 (the
 /// IR is byte-identical across the member; its conv IS the
 /// NCE.SparseTensor form — both declines hold).
-fn no_nce_convolution_with_tiling_strategy(ctx: &IrContext) -> bool {
+/// apply_tiling.cpp / output_pipeline_tiling.cpp — both act only on ops
+/// carrying a `tilingStrategy` attr; TilingStrategyAssignment is the
+/// derived no-op above (the dump-proven chain), so no op carries one.
+/// (HEAD's no_nce_convolution_with_tiling_strategy carried the same
+/// walk — merged here.)
+fn no_tiling_strategy_attr(ctx: &IrContext) -> bool {
     ctx.walk_block(ctx.module_block())
         .into_iter()
         .all(|o| ctx.get_attr(o, "tilingStrategy").is_none())
 }
 
+/// move_tensor_ops_to_cmx.cpp:44-75 — both walks root at mlir
+/// tensor-dialect ops (tensor::PadOp :53-56, tensor::InsertSliceOp :66);
+/// the substrate never produces them.
+fn no_tensor_dialect_op(ctx: &IrContext) -> bool {
+    ctx.walk_block(ctx.module_block())
+        .into_iter()
+        .all(|o| ctx.op(o).name.dialect != "tensor")
+}
 // ---------------------------------------------------------------------------
 // The pinned flattened pipeline
 // ---------------------------------------------------------------------------
@@ -827,11 +946,13 @@ pub fn build_vpu_default_hw_pipeline_40xx() -> Vec<VpuEntry> {
         "dialect/VPU/transforms/passes/add_explicit_padding_before_nce_permute.cpp — VPU.NCEPermute",
         NoOpCondition::AbsentOp("VPU", "NCEPermute"),
     ));
-    v.push(noop(
-        "VPU.DetectInPlaceEltwise",
-        "dialect/VPU/transforms/passes/detect_in_place_eltwise.cpp:30 — VPU.NCEEltwiseOp",
-        NoOpCondition::AbsentOp("VPU", "NCEEltwise"),
-    ));
+    // TRANSLATED: the in-place detection — a no-op on the whole corpus
+    // (zdec2's 4 NCEEltwise decline via fitIntoCMX: the 2048-B
+    // activations fit the 1.5 MiB CMX — the dump-proven no-op,
+    // docs/vpux-zdec2-report.md); the firing arm is lib-tested
+    v.push(VpuEntry::Pass(Box::new(
+        crate::vpux::dialect::vpu::transforms::detect_in_place_eltwise::DetectInPlaceEltwisePass,
+    )));
     v.push(noop(
         "VPU.CostModelAnalysisConstruct",
         "dialect/VPU/transforms/passes/cost_model_analysis_construct.cpp:36-51 — constructs the cached CostModelAnalysis/LayerCostModelAnalysis; NO IR mutation",
@@ -899,6 +1020,11 @@ pub fn build_vpu_default_hw_pipeline_40xx() -> Vec<VpuEntry> {
     // default-false interface methods — see the module doc). The VPUNN
     // strategy search (an op that does NOT fit CMX untiled) is the
     // loud residual.
+    // TRANSLATED (the decision skeleton): the cost-model member — the
+    // no-op derivation is VPUNN-free (the builtin table is 40XX-empty,
+    // fullSearchSpace is off, and every attr-setting path is gated by
+    // the CMX fit — the dump-proven zdec2 no-op); an op that does NOT
+    // fit errors LOUDLY (the VPUNN search boundary)
     v.push(VpuEntry::Pass(Box::new(
         crate::vpux::dialect::vpu::transforms::tiling_strategy_assignment::TilingStrategyAssignmentPass,
     )));
@@ -910,10 +1036,7 @@ pub fn build_vpu_default_hw_pipeline_40xx() -> Vec<VpuEntry> {
     v.push(noop(
         "VPU.ConvolutionSplitOverInputChannel",
         "dialect/VPU/transforms/passes/convolution_split_over_input_channel.cpp:47,:137-170 — roots on VPU.NCE.Convolution only; skips ops without tilingStrategy (:163-170) and sparsified input/filter (:157-162) — both declines hold (TSA no-op + the corpus's sparsified/NCE conv forms)",
-        NoOpCondition::Predicate(
-            "no op carries a tilingStrategy attr (the TSA decline — the pattern's own :163-170 skip)",
-            no_nce_convolution_with_tiling_strategy,
-        ),
+        NoOpCondition::Predicate("no op carries a tilingStrategy attr", no_tiling_strategy_attr),
     ));
     // :186-190 — enableVerticalFusion = true ⇒ buildVFPipeline
     // (dialect/VPU/transforms/pipelines.cpp:292-320). The WRAP would
@@ -1063,8 +1186,11 @@ pub fn build_vpu_default_hw_pipeline_40xx() -> Vec<VpuEntry> {
     ));
     v.push(noop(
         "VPU.MoveTensorOpsToCMX",
-        "dialect/VPU/transforms/passes/move_tensor_ops_to_cmx.cpp:44,75 — VPU::NCEOpInterface walks + tensor::InsertSliceOp",
-        NoOpCondition::AbsentOpPrefix("VPU", "NCE"),
+        "dialect/VPU/transforms/passes/move_tensor_ops_to_cmx.cpp:44-75 — BOTH walks root at mlir tensor-dialect ops (the NCE arm requires the input Copy's producer to be a tensor::PadOp :53-56; the second walk roots at tensor::InsertSliceOp :66) — the substrate has no tensor-dialect ops, and AdjustMemorySpace's CMX copies always have layer-op producers",
+        NoOpCondition::Predicate(
+            "a tensor-dialect op is present (the pass's two roots)",
+            no_tensor_dialect_op,
+        ),
     ));
     // ---- buildNCEWorkloadsPipeline (NPU40XX :80-93, scf off) ----
     // :82 — SplitNCEOpsOntoWorkloads (TRANSLATED, the stage28-mnist
@@ -1271,6 +1397,17 @@ mod tests {
         assert_eq!(n, 80, "the flattened member count");
         assert_eq!(gaps, 0);
         assert!(passes >= 8);
+        // the wave-7 pinned flatten: 80 members — the tiling-family
+        // session converted ALL THREE former gaps (TilingStrategyAssignment
+        // — the decision skeleton; OutputPipelineTiling + ApplyTiling —
+        // the tilingStrategy-attr-absence no-ops) — ZERO loud gaps
+        // remain, the translated members (AdjustMemorySpace +
+        // EfficientIROrder-as-no-op-or-gap + ConvertOpToDMAForPerformantExecution
+        // + the two EnsureNCEOpsSizeRequirements call-site slots +
+        // TilingStrategyAssignment) + the canonicalizer slots
+        assert_eq!(n, 80, "the flattened member count");
+        assert_eq!(gaps, 0);
+        assert!(passes >= 5);
     }
 
     #[test]

@@ -329,6 +329,151 @@ pub fn get_kernel_info(ctx: &IrContext, op: OpId) -> Result<KernelInfo, PassErro
                 "gather",
             ))
         }
+        // :1928-1932 — ConvertOp: NO kernel attrs; the entry is
+        // getKernelImpl's (sw_kernel.cpp:926-985) and the layer name is
+        // "convert"
+        ("VPU", "Convert") => {
+            let in_ty = ctx.value_type(ctx.op(op).operands[0]).elem_type;
+            let out_ty = ctx.value_type(ctx.op(op).results[0]).elem_type;
+            // isConfigSupported (:800-880) — the supportedModes table
+            // over the substrate ElemType universe (the NN_* types with
+            // no substrate member — BF8/HF8/NF4/U4/F8 — are
+            // unreachable)
+            let supported = matches!(
+                (in_ty, out_ty),
+                (ElemType::F16, ElemType::F32)
+                    | (ElemType::F32, ElemType::F16)
+                    | (ElemType::I4, ElemType::F16)
+                    | (ElemType::F16, ElemType::I32)
+                    | (ElemType::I32, ElemType::F16)
+                    | (ElemType::U8, ElemType::F16)
+                    | (ElemType::I8, ElemType::F16)
+                    | (ElemType::I32, ElemType::F32)
+                    | (ElemType::I8, ElemType::I32)
+                    | (ElemType::U8, ElemType::I32)
+                    | (ElemType::U8, ElemType::U32)
+                    | (ElemType::I8, ElemType::U32)
+                    | (ElemType::F16, ElemType::U8)
+                    | (ElemType::U8, ElemType::F32)
+                    | (ElemType::F32, ElemType::U32)
+                    | (ElemType::F16, ElemType::U32)
+                    | (ElemType::U32, ElemType::U8)
+                    | (ElemType::U32, ElemType::I8)
+                    | (ElemType::U32, ElemType::I32)
+                    | (ElemType::U32, ElemType::F16)
+                    | (ElemType::U32, ElemType::F32)
+                    | (ElemType::U32, ElemType::I64)
+                    | (ElemType::I8, ElemType::F32)
+                    | (ElemType::I32, ElemType::U8)
+                    | (ElemType::I32, ElemType::I8)
+                    | (ElemType::I32, ElemType::U64)
+                    | (ElemType::I32, ElemType::I64)
+                    | (ElemType::F16, ElemType::I8)
+                    | (ElemType::F32, ElemType::U8)
+                    | (ElemType::F32, ElemType::I8)
+                    | (ElemType::F32, ElemType::I32)
+                    | (ElemType::U16, ElemType::F16)
+                    | (ElemType::F16, ElemType::U16)
+                    | (ElemType::I8, ElemType::I64)
+                    | (ElemType::F16, ElemType::I64)
+                    | (ElemType::F32, ElemType::I64)
+                    | (ElemType::U8, ElemType::I64)
+                    | (ElemType::I64, ElemType::I8)
+                    | (ElemType::I64, ElemType::F32)
+                    | (ElemType::I64, ElemType::U8)
+                    | (ElemType::I64, ElemType::U32)
+                    | (ElemType::I64, ElemType::F16)
+                    | (ElemType::I64, ElemType::I32)
+                    | (ElemType::U64, ElemType::U32)
+                    | (ElemType::U32, ElemType::U64)
+                    | (ElemType::I4, ElemType::I8)
+                    | (ElemType::BF16, ElemType::F16)
+                    | (ElemType::I64, ElemType::F64)
+                    | (ElemType::F64, ElemType::I64)
+                    | (ElemType::I8, ElemType::U8)
+                    | (ElemType::U8, ElemType::I8)
+                    | (ElemType::F64, ElemType::F16)
+                    | (ElemType::F16, ElemType::F64)
+                    | (ElemType::I16, ElemType::F16)
+                    | (ElemType::F16, ElemType::I16)
+            );
+            if !supported {
+                return Err(PassError {
+                    pass: PASS,
+                    message: format!(
+                        "Unsupported ConvertOp configuration: {} -> {} (sw_kernel.cpp:880)",
+                        in_ty.name(),
+                        out_ty.name()
+                    ),
+                });
+            }
+            // getKernelImpl's 40XX arm (:926-985): f16->f32
+            // convert_p00; <=1-byte -> f16 convert_p01; the fp64 pairs
+            // convert_p02; else the generic "convert"
+            let entry = if in_ty == ElemType::F16 && out_ty == ElemType::F32 {
+                ("convert_p00", "convert_p00.cpp")
+            } else if out_ty == ElemType::F16
+                && matches!(
+                    in_ty,
+                    ElemType::I1 | ElemType::I4 | ElemType::I8 | ElemType::U8
+                )
+            {
+                ("convert_p01", "convert_p01.cpp")
+            } else if (in_ty == ElemType::F32 && out_ty == ElemType::F64)
+                || (in_ty == ElemType::F64 && out_ty == ElemType::F32)
+                || (in_ty == ElemType::F64 && out_ty == ElemType::I32)
+                || (in_ty == ElemType::I32 && out_ty == ElemType::F64)
+            {
+                ("convert_p02", "convert_p02.cpp")
+            } else {
+                ("convert", "convert.cpp")
+            };
+            Ok(KernelInfo {
+                args: vec![],
+                entry_name: entry.0.to_string(),
+                source_file_name: entry.1.to_string(),
+                layer_name: "convert".to_string(),
+            })
+        }
+        // :2979-3000 — MaxPoolOp: kernel_size/strides/pads_begin/
+        // pads_end each identity-padded at the FRONT to size 3, the
+        // entry "max_pool"
+        ("VPU", "MaxPool") => {
+            const MAX_ATTR_SZ: usize = 3;
+            let read = |key: &str| -> Vec<i64> {
+                ctx.get_attr(op, key)
+                    .and_then(|a| a.as_int_array())
+                    .map(|a| a.to_vec())
+                    .unwrap_or_default()
+            };
+            let mut kernel_size = read("kernel_size");
+            let mut strides = read("strides");
+            let mut pads_begin = read("pads_begin");
+            let mut pads_end = read("pads_end");
+            // the identity pad at the FRONT (kernel/strides with 1,
+            // pads with 0)
+            while kernel_size.len() < MAX_ATTR_SZ {
+                kernel_size.insert(0, 1);
+            }
+            while strides.len() < MAX_ATTR_SZ {
+                strides.insert(0, 1);
+            }
+            while pads_begin.len() < MAX_ATTR_SZ {
+                pads_begin.insert(0, 0);
+            }
+            while pads_end.len() < MAX_ATTR_SZ {
+                pads_end.insert(0, 0);
+            }
+            Ok(KernelInfo::with_entry(
+                vec![
+                    Attribute::IntArray(kernel_size),
+                    Attribute::IntArray(strides),
+                    Attribute::IntArray(pads_begin),
+                    Attribute::IntArray(pads_end),
+                ],
+                "max_pool",
+            ))
+        }
         // :3282-3306
         ("VPU", "RoPE") => {
             let mode = rope_mode_of(ctx, op)?;
@@ -683,7 +828,33 @@ pub(crate) fn reverse_permutation(perm: &[i64]) -> Vec<i64> {
     rev
 }
 
-/// The op's `mem_perm` Opaque "[a, b, c]" spelling → the int vector.
+/// The canonical-name → DimsOrder table (canonical_name's inverse,
+/// dims_order.cpp:29-75's fromName surface).
+fn dims_order_from_name(name: &str) -> Option<crate::vpux::ir::DimsOrder> {
+    use crate::vpux::ir::DimsOrder as D;
+    Some(match name {
+        "C" => D::C,
+        "NC" => D::NC,
+        "CN" => D::CN,
+        "CHW" => D::CHW,
+        "HWC" => D::HWC,
+        "HCW" => D::HCW,
+        "WHC" => D::WHC,
+        "CWH" => D::CWH,
+        "NCHW" => D::NCHW,
+        "NHWC" => D::NHWC,
+        "NHCW" => D::NHCW,
+        "CHWN" => D::CHWN,
+        _ => return None,
+    })
+}
+
+/// The op's `mem_perm` Opaque "[a, b, c]" spelling → the int vector
+/// (sw_kernel.cpp:1908's DimsOrder::fromAffineMap(mem_perm).
+/// toPermutation() .ind()s). The substrate attr ALSO rides as the
+/// CANONICAL-NAME spelling (order_attr_str's other arm, ie.rs:493-500 —
+/// e.g. "CN" for a rank-2 order): that form converts through
+/// DimsOrder::from_name → to_permutation — the same array.
 pub(crate) fn parse_mem_perm(ctx: &IrContext, op: OpId) -> Result<Vec<i64>, PassError> {
     let raw = match ctx.get_attr(op, "mem_perm") {
         Some(crate::vpux::ir::Attribute::Opaque(s)) => s.clone(),
@@ -700,10 +871,19 @@ pub(crate) fn parse_mem_perm(ctx: &IrContext, op: OpId) -> Result<Vec<i64>, Pass
     };
     let inner = raw.trim_start_matches('[').trim_end_matches(']');
     let parsed: Result<Vec<i64>, _> = inner.split(',').map(|t| t.trim().parse::<i64>()).collect();
-    parsed.map_err(|e| PassError {
-        pass: PASS,
-        message: format!("VPU.MemPermute mem_perm '{raw}' does not parse: {e}"),
-    })
+    match parsed {
+        Ok(v) => Ok(v),
+        Err(array_err) => {
+            // the canonical-name spelling
+            if let Some(order) = dims_order_from_name(&raw) {
+                return Ok(order.to_permutation().iter().map(|d| d.0).collect());
+            }
+            Err(PassError {
+                pass: PASS,
+                message: format!("VPU.MemPermute mem_perm '{raw}' does not parse: {array_err}"),
+            })
+        }
+    }
 }
 
 /// sw_utils.cpp:52-64 `getVPUSWModule` — find or create the @VPU.SW

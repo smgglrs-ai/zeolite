@@ -13,14 +13,11 @@
 pub mod adjust_memory_space;
 pub mod adjust_memory_space_for_shv_ops;
 pub mod convert_op_to_dma_for_performant_execution;
+pub mod detect_in_place_eltwise;
+pub mod efficient_ir_order;
 pub mod ensure_nce_ops_size_requirements;
 pub mod pipelines;
 pub mod recompute_sparsity_ptrs;
 pub mod sparsify_weights;
-// ZDEC2/GQA RECONCILE: the tiling family + EfficientIROrder + the
-// workloads family (stage28-mnist session) — dump-proven corpus
-// no-ops / the positional-effect check / the 1-DPU single-workload
-// derivation with the golden's pinned extents
-pub mod efficient_ir_order;
 pub mod split_nce_ops_onto_workloads;
 pub mod tiling_strategy_assignment;

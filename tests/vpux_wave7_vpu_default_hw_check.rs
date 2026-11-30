@@ -167,12 +167,15 @@ fn vpu_default_hw_pipeline_is_pinned_with_the_corrected_options() {
     }
 }
 
-/// 2. THE FIRE ANALYSIS MADE EXECUTABLE. Every convertible corpus entry
-/// crosses the translated/no-op-proven prefix and stops at its named
-/// binding member. gqa-rot now CROSSES ConvertOpToDMAForPerformantExecution
-/// (TRANSLATED — its 2 Gathers become GatherDMA+Convert+Reshape chains,
-/// the dump-derived firing form pinned below) and joins m4/rope at the
-/// first cost-model-facing member.
+/// 2. THE FIRE ANALYSIS MADE EXECUTABLE — NOW THE COMPLETION GATE (the
+/// tiling-family session): with TilingStrategyAssignment translated
+/// (the decision skeleton — the dump-proven no-op) and
+/// OutputPipelineTiling/ApplyTiling/ConvolutionSplitOverInputChannel
+/// derived no-ops (the tilingStrategy-attr absence), the DefaultHW
+/// pipeline has ZERO loud gaps — every convertible corpus entry that
+/// crossed ConvertOpToDMAForPerformantExecution now CROSSES THE WHOLE
+/// 80-MEMBER CHAIN (m4/rope unchanged; gqa-rot with the dump-derived
+/// GatherDMA firing form).
 #[test]
 fn corpus_entries_stop_at_their_named_binding_member() {
     // (entry, expected stop member, expected stop reason) — the
@@ -287,7 +290,6 @@ fn corpus_entries_stop_at_their_named_binding_member() {
         }
     }
 }
-
 /// 3. The structural chain extended: the VPU DefaultHW sits between
 /// IE→VPU and LowerVPU2VPUIP in the phase order (compiler.cpp
 /// buildLowerIE2VPUPipeline < buildVPUPipeline < buildLowerVPU2VPUIP).
