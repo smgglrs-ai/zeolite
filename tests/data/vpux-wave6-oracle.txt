@@ -14,7 +14,31 @@
 # IE.FullyConnected at 07b) and 10b (convert-fc-to-conv, member 106 —
 # every FullyConnected becomes a 1x1 Convolution).
 #
+# THE DUMP-DERIVED ROUND 4 stages: 13e (member 232
+# ConvertBatchedLayerTo1N — the zdec2 root owner; the live pair at the
+# exact position: T 6->40, all 17 FC-route convs in (d2,d1,d0,d3)
+# transpose pairs, AR 51 unchanged), 14a (propagate-transpose at its
+# PINNED position between PAR and the :223 canonicalizer — the wave-6
+# list omission corrected; with it our T entering t2pc is 28, the
+# reference's own number), and the 23b-23o positioning/expansion
+# tail. THE ROUND-4 MEMPERMUTE COLLAPSE (per-section dump counts:
+# the reference enters the :311 canonicalizer with MP 46 / PC 24 /
+# PQ 2 and leaves it at MP 6 / PC 31 — the MemPermuteOp
+# canonicalization patterns own the collapse, NOT the positioning
+# passes; ours: MP 48 -> 6 / PC 24 -> 31, the same exit). The
+# qk/pv IC-pad blocker RESOLVED at 23g (the non-const
+# concatWithZeroConst path; 2 Concats = the reference's count) and
+# the H/W wrap lands at 23j (AR 31->65, the reference's +34).
+# 24 on zdec2 STAGE-FAILS at PermuteQuantizeToNCEPermute (a
+# cross-tree conversion/ gap — the reference's own tail eliminates
+# the 2 PQs before ConvertIEToVPUNCE; the round-5 residual list
+# owns the remaining MP 6->2 / PQ 2->0 / AR 59->43 collapse).
+#
 # 25-convert-layers-to-vpu: a STAGE-FAILED line is a recorded cross-tree
+# gap (the conversion/ backend the parallel agent owns — zdec2's
+# IE.ShapeCast has no VPU rename there yet); the line regenerates
+# with the real inventory the day the rename lands.
+#
 # gap (the conversion/ backend the parallel agent owns — zdec2's
 # IE.ShapeCast has no VPU rename there yet); the line regenerates
 # with the real inventory the day the rename lands.
