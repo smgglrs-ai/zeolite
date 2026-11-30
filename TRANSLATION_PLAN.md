@@ -2897,3 +2897,25 @@ IE.decompose-attention (member 48, 813 l), then IE.fuse-rope (62) and
 IE.convert-subtract-to-add (132); ResolveStridedSlice (42, the
 StridedSlice->Slice form) is a named small owner. 846 tests green, fmt
 clean, zeolite blob sha256 unchanged.
+
+### Stage 28-gqa commit 3 — DecomposeAttention + FuseRoPE land: gqa-rot crosses the ENTIRE translated IE subset
+
+`src/vpux/passes/decompose_attention.rs` (the corpus arm of
+decompose_attention.cpp: replaceMaskFp16MinWithInf — the mask's f16
+-65504 splat branch becomes f16 -inf, setting maskAware — + the QK
+MatMul / OnResult scale / f16 mask Add / maskAware SoftMax / SV MatMul
+with the WH-swap peel; Step 7's V-preprocessing move proven no-op on
+the corpus) and `src/vpux/passes/fuse_rope.rs` (the pairwise Concat
+pattern, fuse_rope.cpp:321-486 — both RoPE eltwise chains re-fuse to
+IE.RoPE{PAIRWISE}, the golden's builtin_RoPE task; the outer
+deinterleave/reinterleave chains survive per the reference's
+member-132 dump). Substrate fix: isNCEEltwiseSupported's pure-float
+arm declines on non-f16 non-quantized inputs (the i64 seqlens Adds) —
+the reference's own behavior. gqa-rot now crosses the whole IE
+translated subset (3 convs + 2 RoPE + gathers + ScatterUpdates +
+Greater/Select + SoftMax + MaxPools + MemPermutes at the 23r position)
+and stops at ConvertIEToVPUNCE on a [19,19,1,1] MIDDLE CONV our chain
+forms where the reference has two convs — the named next owner (the
+mm2conv/FC route divergence on the qk-class matmul + the EAC padding
+arithmetic). 19 suites green, fmt clean, zeolite blob sha256
+795525b2…c96 unchanged.

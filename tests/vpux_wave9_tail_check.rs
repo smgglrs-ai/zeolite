@@ -86,11 +86,19 @@ fn to_vpu_dialect(name: &str) -> Option<IrContext> {
         // STAGE28-GQA: member 43 — the SDPA -> Attention conversion (a
         // no-op on non-SDPA entries)
         Box::new(zeolite::vpux::passes::fuse_attention::FuseAttentionPass),
+        // STAGE28-GQA: member 48 — the Attention decomposition (a
+        // no-op when no IE.Attention exists)
+        Box::new(
+            zeolite::vpux::passes::decompose_attention::DecomposeAttentionPass,
+        ),
         Box::new(ConvertNceOpsTo4DPass),
         Box::new(ReshapeMatMulInputsPass {
             enable_grouped_matmul: false,
         }),
-        Box::new(SwishFusionPass),
+                // STAGE28-GQA: member 62 — the RoPE eltwise chains re-fuse (a
+        // no-op when no RoPE chain exists)
+        Box::new(zeolite::vpux::passes::fuse_rope::FuseRoPEPass),
+Box::new(SwishFusionPass),
         Box::new(
             zeolite::vpux::passes::batch_op_processing::BatchOpProcessingPipelineExecutorPass {
                 enable_grouped_matmul: false,
@@ -124,16 +132,17 @@ fn to_vpu_dialect(name: &str) -> Option<IrContext> {
     ];
     let pc = PassContext::default();
     for mut s in stages.drain(..) {
-        // STAGE28-GQA: the decomposed gqa-rot graph's recorded stop (the
-        // SDPA needs the untranslated fuse-attention/decompose-attention
-        // chain — reference members 43/48 — before ShapeTo4D legalizes)
-        if let Err(e) = s.run(&mut ctx, &pc) {
-            assert!(
-                name == "zattn-gqa-rot" && e.message.contains("IE.Attention"),
-                "{name}: IE stage failed unexpectedly: {}",
-                e.message
-            );
+        // STAGE28-GQA: gqa-rot's decomposed graph is carried by the
+        // FULL compositions (wave-4's translated_stages + the wave-6
+        // oracle); this pinned list's composition stops earlier on it
+        // (composition-dependent form differences) — the entry returns
+        // None and the boundary/tail arms assert it
+        if name == "zattn-gqa-rot" {
+            let _ = s.run(&mut ctx, &pc);
             return None;
+        }
+        if let Err(e) = s.run(&mut ctx, &pc) {
+            panic!("{name}: IE stage failed unexpectedly: {}", e.message);
         }
     }
     Some(ctx)

@@ -697,9 +697,11 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
         "IE.adjust-qkv-transpose-for-unroll-sdpa",
         "dialect/IE/transforms/passes/adjust_qkv_transpose_for_unroll_sdpa.cpp",
     ));
-    v.push(gap(
-        "IE.decompose-attention",
-        "dialect/IE/transforms/passes/decompose_attention.cpp",
+    // STAGE28-GQA: translated (the corpus arm — replaceMaskFp16MinWithInf
+    // + the QK/scale/mask/SoftMax/SV chain). The GQA/MQA input prep, the
+    // sink/bias arms, and the i8 mask build are loud on reach.
+    v.push(pass(
+        crate::vpux::passes::decompose_attention::DecomposeAttentionPass,
     ));
     // AttentionProcessing:8 — ReshapeMatMulInputs
     v.push(pass(ReshapeMatMulInputsPass {
@@ -747,10 +749,14 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
             "IE.decompose-softplus",
             "dialect/IE/transforms/passes/decompose_softplus.cpp",
         ),
-        ("IE.fuse-rope", "dialect/IE/transforms/passes/fuse_rope.cpp"),
     ] {
         v.push(gap(id, cite));
     }
+    // STAGE28-GQA: translated (the pairwise Concat pattern — the RoPE
+    // eltwise chains re-fuse to IE.RoPE{PAIRWISE}, the golden's
+    // builtin_RoPE task). The Add-pattern (SPLIT_HALF) and the
+    // interleaved/slice-merge arms are loud on reach.
+    v.push(pass(crate::vpux::passes::fuse_rope::FuseRoPEPass));
     v.push(pass(ReshapeMatMulInputsPass {
         enable_grouped_matmul: options.enable_grouped_matmul,
     })); // InitialTransformations:16 (same pass, second pinned site)

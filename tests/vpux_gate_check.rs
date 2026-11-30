@@ -64,11 +64,19 @@ fn run_chain_with_module(name: &str) -> (IrContext, IeModule<'static>) {
         // STAGE28-GQA: member 43 — the SDPA -> Attention conversion (a
         // no-op on non-SDPA entries)
         Box::new(zeolite::vpux::passes::fuse_attention::FuseAttentionPass),
+        // STAGE28-GQA: member 48 — the Attention decomposition (a
+        // no-op when no IE.Attention exists)
+        Box::new(
+            zeolite::vpux::passes::decompose_attention::DecomposeAttentionPass,
+        ),
         Box::new(ConvertNceOpsTo4DPass),
         Box::new(ReshapeMatMulInputsPass {
             enable_grouped_matmul: false,
         }),
-        Box::new(SwishFusionPass),
+                // STAGE28-GQA: member 62 — the RoPE eltwise chains re-fuse (a
+        // no-op when no RoPE chain exists)
+        Box::new(zeolite::vpux::passes::fuse_rope::FuseRoPEPass),
+Box::new(SwishFusionPass),
         Box::new(zeolite::vpux::passes::batch_op_processing::BatchOpProcessingPipelineExecutorPass {
             enable_grouped_matmul: false,
         }),

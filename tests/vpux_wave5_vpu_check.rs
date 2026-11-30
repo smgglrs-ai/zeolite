@@ -135,11 +135,19 @@ fn run_ie_translated_subset(ctx: &mut IrContext) {
         // STAGE28-GQA: member 43 — the SDPA -> Attention conversion (a
         // no-op on non-SDPA entries)
         Box::new(zeolite::vpux::passes::fuse_attention::FuseAttentionPass),
+        // STAGE28-GQA: member 48 — the Attention decomposition (a
+        // no-op when no IE.Attention exists)
+        Box::new(
+            zeolite::vpux::passes::decompose_attention::DecomposeAttentionPass,
+        ),
         Box::new(ConvertNceOpsTo4DPass),
         Box::new(ReshapeMatMulInputsPass {
             enable_grouped_matmul: false,
         }),
-        Box::new(SwishFusionPass),
+                // STAGE28-GQA: member 62 — the RoPE eltwise chains re-fuse (a
+        // no-op when no RoPE chain exists)
+        Box::new(zeolite::vpux::passes::fuse_rope::FuseRoPEPass),
+Box::new(SwishFusionPass),
         // InitialTransformations:187 — the rewriter executor carrying
         // MatMulInputsTo2d
         Box::new(

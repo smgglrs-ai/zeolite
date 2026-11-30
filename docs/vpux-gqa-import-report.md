@@ -98,35 +98,50 @@ root — the import:
 
 ## (c) Where the chain stops now — the named remaining owners
 
-UPDATE (commit 2, same session): **the member-43 owner landed** —
-`FuseAttentionPass` (the SDPA arm, `src/vpux/passes/fuse_attention.rs`):
-the SDPA → `IE.Attention` conversion 1:1 (extractUnbroadcastedInput's
-peel gates, the V last-two-dims "transpose_v", the default f32
-1/sqrt(E) scale const, isLegalAttentionDMAInputs over the
-{12,3600,3600,16,16} non-flash table, optimizeAttentionInputs'
-corpus-no-op proof, the operandSegmentSizes [1,1,1,1,1,0,0] Attention
-create). Verified against the reference's member-48 dump: the exact
-`IE.Attention(Q, K, V^T [1,1,128,4], mask [4,4]f16, f32 scale
-dense<0.0883883461>)` form. The chain now stops at
-`IE.convert-shape-to-4d` on the **IE.Attention**:
+UPDATE (commit 3, same session): **the members-48/62 owners landed** —
+`DecomposeAttentionPass` (the corpus arm of decompose_attention.cpp:
+replaceMaskFp16MinWithInf — the mask's f16 -65504 splat branch becomes
+f16 -inf (0xFC00) — + the QK MatMul (transpose_b) / the OnResult scale
+Multiply / the f16 mask Add / the maskAware SoftMax / the SV MatMul
+(the WH-swap peel, transpose_b=false); Step 7's V-preprocessing move
+is a proven no-op on the corpus — the peeled V's ScatterUpdate
+producer is multi-use) and `FuseRoPEPass` (the pairwise Concat pattern
+of fuse_rope.cpp:321-486 — BOTH RoPE eltwise chains re-fuse to
+`IE.RoPE{PAIRWISE}`, the golden's builtin_RoPE task; the outer
+deinterleave/reinterleave chains survive, exactly the reference's
+member-132 dump form). A substrate fix rode along: the pure-float
+isNCEEltwiseSupported arm now DECLINES on non-f16 non-quantized inputs
+(the i64 seqlens Adds) instead of erroring — the reference's own
+behavior (eltwise_utils.cpp:75-78).
 
-The decomposed graph runs through the translated IE members (the
-StridedSplit conversion, the AffineReshape sweep, the precision
-converters — the si32→f16 / i8→f16 mask Converts fire exactly as the
-reference's member-132 dump shows) and stops at
-`IE.convert-shape-to-4d` on the **still-whole IE.Attention** — in the
-reference the Attention is decomposed by member 48:
+**gqa-rot now crosses the ENTIRE translated IE subset** (the wave-4
+stage deltas + the wave-6 oracle carry the full walk: the 3-convs +
+2-RoPE + gathers + ScatterUpdates + Greater/Select mask + SoftMax +
+MaxPools + MemPermutes composition at the 23r position — the
+reference's pre-VPU shape) and stops at `ConvertIEToVPUNCE`:
+
+**THE NEXT OWNER (named, dump-positioned)**: our chain forms THREE
+convs where the reference has TWO — the middle conv arrives as
+[19,19,1,1] over the [1,16,4,4] scores (the reference's qk conv is
+[16,128,1,1] over the Q). The route divergence is in the
+ConvertMatMulToConv / ConvertFCToConv pair on the qk-class matmul
+(our member-10 mm2conv fires where the reference's FC route carries
+it) compounded by an ExpandActivationChannels padding to 19 — the
+investigation starts at the wave-4 "convert-matmul-to-conv" delta (the
++1 Convolution with no MatMul death) and the EAC expansion arithmetic.
 
 | # | member | owner | state |
 |---|---|---|---|
-| 1 | 43 `IE.fuse-attention` | `createAttentionFromSDPA` (fuse_attention.cpp:471-600) + the SDPA matchers | **TRANSLATED (this session, commit 2)** |
-| 2 | 48 `IE.decompose-attention` | `decomposeAttention` (decompose_attention.cpp:99-758, 813 l) — the QK^T/SoftMax(maskAware)/SV MatMul chain the member-132 dump shows as Convolutions | gap — THE NEXT OWNER |
+| 1 | 43 `IE.fuse-attention` | `createAttentionFromSDPA` | **TRANSLATED (commit 2)** |
+| 2 | 48 `IE.decompose-attention` | `decomposeAttention` | **TRANSLATED (commit 3)** |
+| 3 | 62 `IE.fuse-rope` | the pairwise Concat pattern | **TRANSLATED (commit 3)** |
+| 4 | 132 `IE.convert-subtract-to-add` | the RoPE Subtracts died with the re-fusion — the pass's corpus gate is now the i64 seqlens Adds' decline path (needs verification when the walk reaches it) | carried |
+| 5 | 128 `ConvertShapeTo4D` | TransposeConverter + SelectConverter | **TRANSLATED (commit 1)** |
+| 6 | `ConvertIEToVPUNCE` | the [19,19] middle-conv divergence (above) | **THE NEXT OWNER** |
+| 7 | the DefaultHW workloads/tiling members (NCE DPU workloads for the 3 convs) | loud gaps today | walk pending |
+| 8 | **the mission's bufferization members** (ConvertOpBufferizeModel, GatherDMA bufferize + UnrollGatherDMA, ScatterUpdate/Select/Greater/RoPE/SoftMax bufferize) | the stage27-vpup2 named gaps | unchanged owners |
 | 3 | 62 `IE.fuse-rope` | fuse_rope.cpp (577 l) — the RoPE eltwise chains RE-FUSE into `IE.RoPE` (the member-132 dump's `IE.RoPE{PAIRWISE}` form — the golden's `builtin_RoPE` SHAVE task) | gap |
 | 4 | 132 `IE.convert-subtract-to-add` | the res_0 Subtracts → Add(-x) | gap |
-| 5 | 128 `ConvertShapeTo4D` | TransposeConverter + SelectConverter | **TRANSLATED (this session)** |
-| 6 | the existing IE tail (MatMul→conv, layouts, ConvertIEToVPUNCE, ConvertLayers2VPU for Greater/Select/ScatterUpdate/RoPE/SoftMax) | mostly translated (m4/mnist/rope paths) | walk pending |
-| 7 | the DefaultHW workloads/tiling members (NCE DPU workloads for the 3 convs) | loud gaps today | walk pending |
-| 8 | **the mission's bufferization members** (ConvertOpBufferizeModel, GatherDMA bufferize + UnrollGatherDMA, ScatterUpdate/Select/Greater bufferize) | the stage27-vpup2 named gaps — they become reachable only after 1-7 | unchanged owners |
 
 The mission's item 2 (the rank-2-vs-4D INDEXED-arm divergence) is
 CLOSED BY THE ROOT FIX: the reference's gathers enter the chain from

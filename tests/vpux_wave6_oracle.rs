@@ -82,6 +82,8 @@ fn stages() -> Vec<(&'static str, Box<dyn Pass>)> {
         ("03-gqa-to-attention-dma", Box::new(ConvertGQAToAttentionDMAPass)),
         // STAGE28-GQA: member 43 — the SDPA -> Attention conversion
         ("03b-fuse-attention", Box::new(zeolite::vpux::passes::fuse_attention::FuseAttentionPass)),
+        // STAGE28-GQA: member 48 — the Attention decomposition
+        ("03c-decompose-attention", Box::new(zeolite::vpux::passes::decompose_attention::DecomposeAttentionPass)),
         ("04-nce-ops-to-4d", Box::new(ConvertNceOpsTo4DPass)),
         (
             "05-reshape-matmul-inputs",
@@ -89,7 +91,9 @@ fn stages() -> Vec<(&'static str, Box<dyn Pass>)> {
                 enable_grouped_matmul: false,
             }),
         ),
-        ("06-swish-fusion", Box::new(SwishFusionPass)),
+                // STAGE28-GQA: member 62 — the RoPE re-fusion
+        ("05b-fuse-rope", Box::new(zeolite::vpux::passes::fuse_rope::FuseRoPEPass)),
+("06-swish-fusion", Box::new(SwishFusionPass)),
         (
             "07-batch-op-processing",
             Box::new(

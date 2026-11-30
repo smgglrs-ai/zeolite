@@ -778,12 +778,14 @@ pub mod nce {
                 // reject is unreachable.
             }
             _ => {
-                // per-tensor quantized eltwise (isSupportedEltwiseQuantization)
-                // — quant types are a wave-5 substrate gap; LOUD.
-                return Err(format!(
-                    "isSupportedEltwiseQuantization not translated (quantized eltwise on {})",
-                    ctx.op(op).name
-                ));
+                // STAGE28-GQA: the reference's pure-float arm (:75-78) —
+                // inputs that are neither quantized NOR f16 (the corpus'
+                // i64 seqlens Adds) take the "Non-quantized eltwise
+                // inputs must be f16" DECLINE (the op stays SW); the
+                // per-tensor quantized arm (isSupportedEltwiseQuantization)
+                // needs quant types — a wave-5 substrate gap, LOUD, but
+                // unreachable without them
+                return Ok(false);
             }
         }
         let _ = (allow_different_scales, allow_different_zp);
