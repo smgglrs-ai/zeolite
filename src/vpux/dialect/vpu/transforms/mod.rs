@@ -17,3 +17,8 @@ pub mod ensure_nce_ops_size_requirements;
 pub mod pipelines;
 pub mod recompute_sparsity_ptrs;
 pub mod sparsify_weights;
+// ZDEC2/GQA RECONCILE: the tiling family + EfficientIROrder
+// (stage28-mnist session) — dump-proven corpus no-ops / the
+// positional-effect check with the derivational decline proofs
+pub mod efficient_ir_order;
+pub mod tiling_strategy_assignment;

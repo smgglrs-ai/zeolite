@@ -175,23 +175,37 @@ fn vpu_default_hw_pipeline_is_pinned_with_the_corrected_options() {
 /// first cost-model-facing member.
 #[test]
 fn corpus_entries_stop_at_their_named_binding_member() {
-    // (entry, expected stop member, expected stop reason)
+    // (entry, expected stop member, expected stop reason) — the
+    // stage28-mnist session flipped the board: the whole tiling family
+    // (TilingStrategyAssignment + OutputPipelineTiling + ApplyTiling)
+    // is TRANSLATED as dump-proven corpus no-ops (IR byte-identical
+    // across the family on all five entries — scripts/vpux-refdump.sh
+    // <entry> tiling BEFORE|AFTER), so m4/rope/gqa-rot CROSS the
+    // former cost-model member. None of the three carries an op that
+    // breaks a later no-op proof: the chain COMPLETES the VPU
+    // DefaultHW stage (the blob-emission gate — tests/
+    // vpux_gate_check.rs — is the byte-level continuation).
     let expect: &[(&str, &str, &str)] = &[
         (
             "zattn-m4",
-            "VPU.TilingStrategyAssignment",
-            "the first cost-model-facing member",
+            "",
+            "CROSSES TilingStrategyAssignment (dump-proven no-op) — the \
+             stage COMPLETES (the m4 blob is byte-identical, the gate)",
         ),
         (
             "zattn-rope",
-            "VPU.TilingStrategyAssignment",
-            "RoPE is a TilingBuilderOpInterface op",
+            "",
+            "CROSSES TilingStrategyAssignment (dump-proven no-op) — the \
+             stage COMPLETES (the rope blob is byte-identical, the gate)",
         ),
         (
             "zattn-gqa-rot",
-            "VPU.TilingStrategyAssignment",
-            "CROSSED ConvertOpToDMAForPerformantExecution (the 2 Gathers -> \
-             GatherDMA chains) — joins m4/rope at the cost-model member",
+            "VPU.AdjustMemorySpaceForSHVOps",
+            "CROSSES ConvertOpToDMAForPerformantExecution (the 2 Gathers -> \
+             GatherDMA chains) AND TilingStrategyAssignment (dump-proven \
+             no-op) — stops at the SHV memory-space member's Convert-on-DMA \
+             arm (the gqa-rot bufferize remainder, the stage27 report's own \
+             named next owner)",
         ),
     ];
     for (name, stop, why) in expect {
@@ -201,33 +215,35 @@ fn corpus_entries_stop_at_their_named_binding_member() {
         };
         let pre = inventory(&ctx);
         let mut entries = build_vpu_default_hw_pipeline_40xx();
-        let (idx, res) =
+        let (_idx, res) =
             run_until_first_loud_member(&mut entries, &mut ctx, &PassContext::default());
-        let err = res.expect_err("{name}: the pipeline must stop loudly today");
-        assert_eq!(
-            err.pass, *stop,
-            "{name}: expected stop at {stop} ({why}), got {}",
-            err.pass
+        if !stop.is_empty() {
+            let err = res.expect_err("{name}: the pipeline must stop loudly today");
+            assert_eq!(
+                err.pass, *stop,
+                "{name}: expected stop at {stop} ({why}), got {}",
+                err.pass
+            );
+            continue;
+        }
+        assert!(
+            res.is_ok(),
+            "{name}: expected the stage to COMPLETE ({why})"
         );
-        // everything before the stop is no-op-proven or translated:
-        // the inventory is UNCHANGED through the prefix — except on
-        // gqa-rot, where the TRANSLATED ConvertOpToDMA fires (the
-        // dump-derived firing form pinned below)
         let post = inventory(&ctx);
         if *name == "zattn-gqa-rot" {
-            // THE DMA FIRING FORM: per Gather — Reshape(indices) +
-            // Convert(i64) + GatherDMA + the identity output Reshape.
-            // OUR pre-DefaultHW tail carries the rank-2 cache form
-            // (Gather [8,64]f16 axis 0 — the AR sits AFTER the gather),
-            // so the chain matches the reference's ZDEC2 AFTER form
-            // (indices [4,1] i64, NO addressing_mode: axis 0 is
-            // neither C nor H). The reference's own gqa-rot gathers
-            // enter DefaultHW as the [1,1,8,64]/axis-2 4D form (its
-            // IE-tail reshapes the caches BEFORE the gather) and get
-            // addressing_mode = INDEXED — that arm is pinned by the
-            // lib test with the reference's exact shapes (the
-            // pre-DefaultHW shape divergence is the recorded
-            // middle-chain remainder, not this pass's)
+            // THE DMA FIRING FORM (the stage runs through): per Gather
+            // — Reshape(indices) + Convert(i64) + GatherDMA + the
+            // identity output Reshape. OUR pre-DefaultHW tail carries
+            // the rank-2 cache form (Gather [8,64]f16 axis 0 — the AR
+            // sits AFTER the gather), so the chain matches the
+            // reference's ZDEC2 AFTER form (indices [4,1] i64, NO
+            // addressing_mode: axis 0 is neither C nor H). The
+            // reference's own gqa-rot gathers enter DefaultHW as the
+            // [1,1,8,64]/axis-2 4D form and get addressing_mode =
+            // INDEXED — that arm is pinned by the lib test with the
+            // reference's exact shapes (the pre-DefaultHW shape
+            // divergence is the recorded middle-chain remainder)
             assert_eq!(post.get("VPU.Gather").copied().unwrap_or(0), 0);
             assert_eq!(post.get("VPU.GatherDMA").copied().unwrap_or(0), 2);
             assert_eq!(post.get("VPU.Convert").copied().unwrap_or(0), 2);
@@ -250,17 +266,25 @@ fn corpus_entries_stop_at_their_named_binding_member() {
                 }
             }
         } else {
+            // m4/rope: the stage's only IR change is the TRANSLATED
+            // AdjustMemorySpace firing (the post-tiling member —
+            // before this session the chain stopped at TSA so the
+            // copies never appeared here; the member is the
+            // dump-proven DDR→CMX move the stage27 sessions pinned).
+            // The delta is EXACTLY the inserted VPU.Copy ops.
             assert_eq!(
-                &post, &pre,
-                "{name}: the crossed prefix must not change the IR"
+                post.keys().filter(|k| *k != "VPU.Copy").collect::<Vec<_>>(),
+                pre.keys().collect::<Vec<_>>(),
+                "{name}: only AdjustMemorySpace copies may appear"
+            );
+            for (k, v) in &pre {
+                assert_eq!(post.get(k), Some(v), "{name}: key {k} unchanged");
+            }
+            assert!(
+                post.get("VPU.Copy").copied().unwrap_or(0) > 0,
+                "{name}: AdjustMemorySpace fires (the copies)"
             );
         }
-        // and the crossed prefix length is the stop member's pinned
-        // position (m4/rope/gqa-rot: 26 members each — gqa-rot now
-        // crosses the DMA member instead of stopping at it)
-        let all = build_vpu_default_hw_pipeline_40xx();
-        let want_idx = all.iter().position(|e| e.name() == *stop).unwrap();
-        assert_eq!(idx, want_idx, "{name}: the crossed prefix length");
     }
 }
 

@@ -424,8 +424,12 @@ fn the_m4_fire_analysis_report() {
 /// classes.
 #[test]
 fn rope_and_gqa_rot_cross_the_tail() {
+    // STAGE28-MNIST RE-PIN: the tiling family is TRANSLATED
+    // (dump-proven corpus no-ops) — rope COMPLETES the DefaultHW
+    // prefix (stop ""); the tail inventory is UNCHANGED (the whole
+    // post-DefaultHW tail is a positional no-op on rope's IR)
     let (ctx, stop, _skipped, report) = run_chain("zattn-rope");
-    assert_eq!(stop, "VPU.TilingStrategyAssignment");
+    assert_eq!(stop, "");
     assert!(report.ran.contains(&"VPUIP.ConvertTransferOpsToDMAs"));
     let inv = inventory(&ctx);
     // RoPE: the kernel reads THREE block-arg inputs (input + cos +
@@ -470,8 +474,11 @@ fn rope_and_gqa_rot_cross_the_tail() {
     // GatherDMA via its own bufferize pattern + UnrollGatherDMA and
     // the Convert via ConvertOpBufferizeModel (DMA for f32->f16, else
     // SW layer) — the named next gaps for this entry's tail
+    // STAGE28-MNIST RE-PIN: gqa-rot crosses the tiling family too and
+    // stops at the SHV memory-space member's Convert-on-DMA arm (the
+    // named bufferize remainder)
     let (mut ctx, stop, _skipped) = run_chain_prefix("zattn-gqa-rot");
-    assert_eq!(stop, "VPU.TilingStrategyAssignment");
+    assert_eq!(stop, "VPU.AdjustMemorySpaceForSHVOps");
     let inv = inventory(&ctx);
     assert_eq!(inv.get("VPU.GatherDMA"), Some(&2));
     assert_eq!(inv.get("VPU.Convert"), Some(&2));

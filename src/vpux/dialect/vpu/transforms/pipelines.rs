@@ -441,6 +441,22 @@ fn no_vf_interface_op(ctx: &IrContext) -> bool {
         .any(|(n, _)| op_exists(ctx, "VPU", n))
 }
 
+/// The VFPatternMatcher's three merge patterns root on Dequantize→Conv
+/// chains and SDPA forms (vf_pattern_matcher.cpp:31-34,
+/// patterns/dynamic_dequant_conv_vf_pattern.cpp,
+/// patterns/sdpa_matmul_vf_pattern.cpp, patterns/sdpa_vf_pattern.cpp).
+/// With no root, MergeVfSubgraphs merges nothing and
+/// UnrollUnusedVerticalFusionRegion unwraps every wrapped region —
+/// the wrap+merge+unroll family nets to identity (dump-proven on all
+/// five corpus entries: the IR entering VfTiling is byte-identical to
+/// the IR entering TilingStrategyAssignment).
+fn no_vf_merge_pattern_root(ctx: &IrContext) -> bool {
+    !(op_exists(ctx, "VPU", "Dequantize")
+        || op_exists(ctx, "VPU", "SoftMax")
+        || op_exists(ctx, "VPU", "SDPA")
+        || op_exists(ctx, "VPU", "FlashSDPA"))
+}
+
 // ---------------------------------------------------------------------------
 // The Convert-form corpus predicates (the no-op-proof refinements the
 // DMA conversion's created VPU.Convert ops require — each derives the
@@ -616,6 +632,22 @@ fn no_multicluster_strategy_attr(ctx: &IrContext) -> bool {
     ctx.walk_block(ctx.module_block())
         .into_iter()
         .all(|o| ctx.get_attr(o, "multiClusterStrategy").is_none())
+}
+
+/// convolution_split_over_input_channel.cpp:137-170 — the pattern's
+/// own declines: it roots on VPU.NCE.Convolution ONLY (the
+/// OpRewritePattern<VPU::NCEConvolutionOp>, :47) and skips every op
+/// without a tilingStrategy attr (:163-170) or with sparsified
+/// input/filter types (:157-162). With the TSA decline proven (no
+/// tilingStrategy attr exists anywhere) the pass cannot fire — and no
+/// VPU.Convolution-named op is ever a root (the reference IR at this
+/// position carries only the NCE form). DUMP-PROVEN on zattn-m4 (the
+/// IR is byte-identical across the member; its conv IS the
+/// NCE.SparseTensor form — both declines hold).
+fn no_nce_convolution_with_tiling_strategy(ctx: &IrContext) -> bool {
+    ctx.walk_block(ctx.module_block())
+        .into_iter()
+        .all(|o| ctx.get_attr(o, "tilingStrategy").is_none())
 }
 
 // ---------------------------------------------------------------------------
@@ -848,23 +880,50 @@ pub fn build_vpu_default_hw_pipeline_40xx() -> Vec<VpuEntry> {
         "dialect/VPU/transforms/passes/flash_sdpa_tiling.cpp (1222 l) — VPU.SDPA ops",
         NoOpCondition::AbsentOp("VPU", "SDPA"),
     ));
-    v.push(gap(
-        "VPU.TilingStrategyAssignment",
-        "dialect/VPU/transforms/passes/tiling_strategy_assignment.cpp:180-221 — walks VPU::TilingBuilderOpInterface (MatMul/RoPE/Gather/Add on the corpus) and assigns via the LayerCostModel/VPUNN TemporalTilingDriver — THE first cost-model-facing member; probable no-op on the corpus shapes (all buffers <= 4 KB) but NOT provable without the cost model",
-    ));
+    // :176-179 — TilingStrategyAssignment (TRANSLATED, the
+    // stage28-mnist session: the DUMP-PROVEN corpus no-op — IR
+    // byte-identical across the whole tiling family on all five
+    // entries; the derivational decline: the builtin table is empty on
+    // 40XX, full-search/dynamic-align off, minNumTiles all-1s, and
+    // every prefetch/pipelining candidate declines at the
+    // default-false interface methods — see the module doc). The VPUNN
+    // strategy search (an op that does NOT fit CMX untiled) is the
+    // loud residual.
+    v.push(VpuEntry::Pass(Box::new(
+        crate::vpux::dialect::vpu::transforms::tiling_strategy_assignment::TilingStrategyAssignmentPass,
+    )));
     // (enablePrintStatistics = false — the stats members dropped)
-    // :183-185 — enableLegacyConvSplitOverIC = true
+    // :183-185 — enableLegacyConvSplitOverIC = true (the pattern roots
+    // on VPU.NCE.Convolution and skips every op without a
+    // tilingStrategy attr or with sparsified I/O — both hold on the
+    // corpus: TSA declines, the dump-proven no-op on zattn-m4)
     v.push(noop(
         "VPU.ConvolutionSplitOverInputChannel",
-        "dialect/VPU/transforms/passes/convolution_split_over_input_channel.cpp — VPU.Convolution",
-        NoOpCondition::AbsentOp("VPU", "Convolution"),
+        "dialect/VPU/transforms/passes/convolution_split_over_input_channel.cpp:47,:137-170 — roots on VPU.NCE.Convolution only; skips ops without tilingStrategy (:163-170) and sparsified input/filter (:157-162) — both declines hold (TSA no-op + the corpus's sparsified/NCE conv forms)",
+        NoOpCondition::Predicate(
+            "no op carries a tilingStrategy attr (the TSA decline — the pattern's own :163-170 skip)",
+            no_nce_convolution_with_tiling_strategy,
+        ),
     ));
     // :186-190 — enableVerticalFusion = true ⇒ buildVFPipeline
-    // (dialect/VPU/transforms/pipelines.cpp:292-320)
+    // (dialect/VPU/transforms/pipelines.cpp:292-320). The WRAP would
+    // fire on every isVFSupported single-result op
+    // (wrap_vf_rewriter.cpp:13-42) — but the family NETS to identity
+    // on the corpus (stage28-mnist, dump-proven: the IR entering
+    // VfTiling is byte-identical to the IR entering
+    // TilingStrategyAssignment on all five entries): MergeVfSubgraphs
+    // only merges when a VFPatternMatcher pattern matches
+    // (vf_pattern_matcher.cpp:31-34 — DynamicDequantConv / SDPAMatMul
+    // / SDPA, whose roots are Dequantize/SoftMax/SDPA chains) and
+    // UnrollUnusedVerticalFusionRegion unwraps every unmerged region.
+    // No merge-pattern root exists on the corpus → net identity.
     v.push(noop(
         "VPU.WrapVerticalFusionRegion",
-        "dialect/VPU/transforms/passes/vertical_fusion/wrap_vpu_ops_in_vertical_fusion.cpp + utils/vertical_fusion/v1/wrap_vf_rewriter.cpp:11-42 — VPU::VerticalFusionOpInterface ops (RoPE/Add on the corpus; isVFSupported defaults true); no such op on zattn-m4",
-        NoOpCondition::Predicate("no VerticalFusionOpInterface op present", no_vf_interface_op),
+        "dialect/VPU/transforms/passes/vertical_fusion/wrap_vpu_ops_in_vertical_fusion.cpp + utils/vertical_fusion/v1/wrap_vf_rewriter.cpp:13-42 — the wrap+merge+unroll family NETS to identity when no VFPatternMatcher root exists (Dequantize/SoftMax/SDPA chains, vf_pattern_matcher.cpp:31-34); dump-proven on all five corpus entries",
+        NoOpCondition::Predicate(
+            "no VF-merge pattern root exists (no VPU.Dequantize / VPU.SoftMax / VPU.SDPA) — the wrap nets to the unroll's identity",
+            no_vf_merge_pattern_root,
+        ),
     ));
     v.push(noop(
         "VPU.ManualStrategyUtils#2",
@@ -882,7 +941,12 @@ pub fn build_vpu_default_hw_pipeline_40xx() -> Vec<VpuEntry> {
         "dialect/VPU/transforms/passes/vertical_fusion/merge_vertical_fusion_subgraphs.cpp — VPU.VerticalFusion regions",
         NoOpCondition::AbsentOp("VPU", "VerticalFusion"),
     ));
-    v.push(VpuEntry::Pass(Box::new(EfficientIROrderNoOpOrGap)));
+    // :193 — EfficientIROrder (TRANSLATED, the stage28-mnist session:
+    // the positional-effect check — every arm declines or moves
+    // nothing on the corpus; a would-move op errors loudly)
+    v.push(VpuEntry::Pass(Box::new(
+        crate::vpux::dialect::vpu::transforms::efficient_ir_order::EfficientIROrderPass,
+    )));
     v.push(noop(
         "VPU.UnrollUnusedVerticalFusionRegion",
         "dialect/VPU/transforms/passes/vertical_fusion/unroll_unused_vertical_fusion.cpp — VPU.VerticalFusion regions",
@@ -908,19 +972,23 @@ pub fn build_vpu_default_hw_pipeline_40xx() -> Vec<VpuEntry> {
     v.push(canon()); // :319
                      // :206-216 — !scf && enableOutputPipelining = true &&
                      // !enableTilingFullSearchSpace
-    v.push(gap(
-        "VPU.OutputPipelineTiling",
-        "dialect/VPU/transforms/passes/output_pipeline_tiling.cpp:167 — walks VPU::TilingBuilderOpInterface (MatMul/RoPE/Gather/Add on the corpus); chained behind TilingStrategyAssignment",
-    ));
+                     // :207-208 — OutputPipelineTiling (TRANSLATED, the stage28-mnist
+                     // session: acts only on NCE ops already carrying a tilingStrategy
+                     // attr — none exist while TSA declines; dump-proven no-op)
+    v.push(VpuEntry::Pass(Box::new(
+        crate::vpux::dialect::vpu::transforms::tiling_strategy_assignment::OutputPipelineTilingPass,
+    )));
     v.push(noop(
         "VPU.ManualStrategyUtils#4",
         "dialect/VPU/transforms/pipelines.cpp:213-216 — the outputPipelining-context variant, flags all false",
         NoOpCondition::ConfigGuard,
     ));
-    v.push(gap(
-        "VPU.ApplyTiling",
-        "dialect/VPU/transforms/passes/apply_tiling.cpp — applies the tiling_strategy attrs TilingStrategyAssignment assigns (none exist while that member is untranslated, but its firing set is the same corpus ops)",
-    ));
+    // :219 — ApplyTiling (TRANSLATED, the stage28-mnist session:
+    // applies tilingStrategy attrs — none exist while TSA declines;
+    // dump-proven no-op)
+    v.push(VpuEntry::Pass(Box::new(
+        crate::vpux::dialect::vpu::transforms::tiling_strategy_assignment::ApplyTilingPass,
+    )));
     v.push(canon()); // :225
     v.push(noop(
         "VPU.CorrectStorageElementTableSeSizeForSEPDWConv",
@@ -1174,15 +1242,14 @@ mod tests {
             .iter()
             .filter(|e| matches!(e, VpuEntry::Pass(_)))
             .count();
-        // the wave-7 pinned flatten: 80 members — 3 loud gaps
-        // (TilingStrategyAssignment, OutputPipelineTiling, ApplyTiling),
-        // the translated members (AdjustMemorySpace +
-        // EfficientIROrder-as-no-op-or-gap + ConvertOpToDMAForPerformantExecution
-        // + the two EnsureNCEOpsSizeRequirements call-site slots) + the
-        // canonicalizer slots
+        // the wave-7 pinned flatten: 80 members — the tiling family is
+        // now TRANSLATED (stage28-mnist: TilingStrategyAssignment +
+        // OutputPipelineTiling + ApplyTiling as dump-proven no-ops
+        // with the derivational decline proof) — 0 loud gaps remain in
+        // the VPU DefaultHW stage
         assert_eq!(n, 80, "the flattened member count");
-        assert_eq!(gaps, 3);
-        assert!(passes >= 5);
+        assert_eq!(gaps, 0);
+        assert!(passes >= 8);
     }
 
     #[test]

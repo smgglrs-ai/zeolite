@@ -217,8 +217,12 @@ fn zattn_m4_crosses_bufferization_into_a_vpurt_task_graph() {
 /// 2. rope + gqa-rot cross too (the other NCE-free entries).
 #[test]
 fn rope_and_gqa_rot_cross_the_boundary() {
+    // STAGE28-MNIST RE-PIN: the tiling family is TRANSLATED
+    // (dump-proven corpus no-ops) — rope now COMPLETES the DefaultHW
+    // prefix (stop "") and the bufferized inventory is UNCHANGED (the
+    // whole post-DefaultHW tail is a positional no-op on rope's IR)
     let (ctx, stop, _skipped) = run_chain("zattn-rope");
-    assert_eq!(stop, "VPU.TilingStrategyAssignment");
+    assert_eq!(stop, "");
     let inv = inventory(&ctx);
     // RoPE → SW.Kernel(rope_ilv/rope/…): the DDR->CMX landing adds the
     // SHV io copies (3 inputs + the output back-copy + the net result)
@@ -243,8 +247,11 @@ fn rope_and_gqa_rot_cross_the_boundary() {
     // patterns (bufferize_sw_ops_interface.cpp's ConvertOpBufferizeModel
     // — DMA for f32->f16, else SW layer — + the GatherDMA pattern) are
     // the named next gaps
+    // STAGE28-MNIST RE-PIN: gqa-rot crosses the tiling family too and
+    // stops at the SHV memory-space member's Convert-on-DMA arm (the
+    // named bufferize remainder)
     let (mut ctx, stop, _skipped) = run_chain_until_bufferize("zattn-gqa-rot");
-    assert_eq!(stop, "VPU.TilingStrategyAssignment");
+    assert_eq!(stop, "VPU.AdjustMemorySpaceForSHVOps");
     let inv = inventory(&ctx);
     // the DMA firing form (the same pin as the wave-7 gate)
     assert_eq!(inv.get("VPU.GatherDMA"), Some(&2));

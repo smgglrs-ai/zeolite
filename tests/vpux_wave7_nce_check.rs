@@ -378,9 +378,16 @@ fn the_default_hw_no_op_proofs_flip_when_nce_ops_appear() {
 ///   exactly-zero weight data, so the ratio clears the 0.0625
 ///   threshold; the reference's own mnist dump shows the sparsified
 ///   SparseTensor weights), RecomputeSparsityPtrs patches the KG
-///   tables, and the chain now stops at **VPU.TilingStrategyAssignment**
-///   — the cost-model member m4/rope/gqa-rot stop at: mnist-12 JOINS
-///   THE TILINGSTRATEGYASSIGNMENT CLASS;
+///   tables, and the chain crossed **VPU.TilingStrategyAssignment**
+///   (the stage28-mnist session: the whole tiling family TRANSLATED as
+///   dump-proven corpus no-ops — IR byte-identical across TSA/
+///   OutputPipelineTiling/ApplyTiling on all five entries; the
+///   derivational decline: the builtin strategy table is empty on
+///   40XX, full-search/dynamic-align off, minNumTiles all-1s, and
+///   every prefetch/pipelining candidate declines at the
+///   default-false interface methods) and now stops at
+///   **VPU.EfficientIROrder** — mnist's five NCE compute ops trip the
+///   reorder (the next genuinely-firing untranslated member);
 /// - **zdec2**: its convs' weights DECLINE the ratio strategy (0
 ///   sparsified — the derivation, not an assumption), the chain
 ///   crosses both members and stops at **VPU.DetectInPlaceEltwise**
@@ -396,18 +403,14 @@ fn zdec2_and_mnist_cross_the_recorded_blockers() {
         let (idx, res) =
             run_until_first_loud_member(&mut entries, &mut ctx, &PassContext::default());
         let err = res.expect_err("mnist-12: must stop loudly");
-        // THE SECOND FLIP: SparsifyWeights + RecomputeSparsityPtrs are
-        // TRANSLATED and FIRE (3 GroupSparseTensor forms); the chain
-        // advances to the cost-model member the whole corpus now
-        // shares
-        assert_eq!(
-            err.pass, "VPU.TilingStrategyAssignment",
-            "the new stop member"
-        );
+        // THE THIRD FLIP (stage28-mnist): the tiling family is
+        // TRANSLATED (dump-proven corpus no-ops) and the chain
+        // advances to the compute-op reorder member
+        assert_eq!(err.pass, "VPU.EfficientIROrder", "the new stop member");
         let all = build_vpu_default_hw_pipeline_40xx();
         let want = all
             .iter()
-            .position(|e| e.name() == "VPU.TilingStrategyAssignment")
+            .position(|e| e.name() == "VPU.EfficientIROrder")
             .unwrap();
         assert_eq!(idx, want);
         // the crossed prefix changes exactly what the sparsity pair +
