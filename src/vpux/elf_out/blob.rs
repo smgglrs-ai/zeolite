@@ -1,0 +1,692 @@
+//! THE FULL-BLOB EMITTER — backend/exportToELFCommon (ELF/IR/export.cpp
+//! :32-190): the NPU blob ELF assembled from the chain's section
+//! emitters through the 1:1 vpux_elf Writer (the roundtrip-proven
+//! substrate, elf_out/mod.rs).
+//!
+//! THE SECTION INVENTORY (the golden rope's own order — the reference's
+//! AddNetworkMetadata + the VPUASM lowering's creation order):
+//! MetadataSection, shave.text/.data/.params, program.managedBarrier,
+//! task.shave.range/invocation, task.dma.0.0/.0.1, meta.PlatformInfo,
+//! shave.runtime, program.workItem, program.bootstrap,
+//! note.MappedInferenceVersion, program.mapped_inference,
+//! program.nnrt_config, perf.metrics, note.LoaderABIVersion,
+//! info.compiler.hash, compatibility_string, the io NOBITS sections,
+//! program.metadata.cmx / buffer.DDR.0 / buffer.CMX_NN.0 (logical),
+//! then the symbol tables (io + main) and the relocation sections.
+//!
+//! THE SYMBOL MODEL (AddELFSymbolTable + SetCMXSymbolValue,
+//! set_cmx_symbol_value.cpp:49-89): the main symtab carries one
+//! `elfsym.<section>` per referenced section + the CMX symbols with
+//! their FIXED values — program.metadata.cmx = 0x40203C00 with size
+//! CMX_METADATA_SIZE (0x14400, the 81-KB reserve — NOT the section's
+//! content size), buffer.CMX_NN.0 = 0x40200000 with size 0x17FC00 (the
+//! available CMX), buffer.DDR.0 = 0/0 — plus the `entry` symbol
+//! (SetEntryPoint: STT OS-specific 10, related to
+//! program.mapped_inference). The io sections get their OWN symtabs
+//! (symtab.io.NetworkInput/Output) whose elfsym entries carry the
+//! buffer byte sizes.
+//!
+//! HONEST BOUNDARIES (named at the gate): perf.metrics' ticks +
+//! activity_factor are the LayerCostModel/VPUNN outputs — passed as
+//! pinned per-entry inputs; info.compiler.hash's 40-char sha is the
+//! reference build's own identity — pinned content.
+
+use crate::elf::types::*;
+use crate::elf::writer::{SymbolRef, Writer};
+use crate::vpux::elf_out::content_sections as content;
+use crate::vpux::elf_out::metadata_section::{emit_network_metadata, NetworkMetadataInput};
+use crate::vpux::elf_out::task_sections::{emit_task_sections, SectionRela};
+use crate::vpux::frontend::ir_ext::IeModule;
+use crate::vpux::ir::{IrContext, OpId};
+use crate::vpux::shave_codegen::shave_params::emit_shave_params;
+
+/// The perf-metrics inputs (the VPUNN honest boundary — pinned per
+/// entry; the cost-model derivation is the performance session's).
+pub struct PerfInput {
+    /// VpuPerformanceMetrics::ticks[5][5] — row-major, the per-network
+    /// values (rope: the [175,143,121,105,92] rows).
+    pub ticks: [[u64; 5]; 5],
+    pub activity_factor: f32,
+}
+
+/// The CMX symbol values (SetCMXSymbolValue, set_cmx_symbol_value.cpp).
+const CMX_METADATA_SYMBOL_ADDR: u64 = 0x4020_3C00;
+/// CMX_METADATA_SIZE (platform_resources.hpp:22) — the symbol's size.
+const CMX_METADATA_RESERVE: u64 = 81 * 1024;
+/// getAvailableMemory: CMX_SIZE_1_5MB - HW_RESERVED_CMX.
+const CMX_AVAILABLE_SIZE: u64 = 0x17FC00;
+/// The buffer.CMX_NN.0 SECTION size (the golden's fixed 0x17fa40 — the
+/// logical section's own extent, identical on every corpus golden).
+const CMX_WORKSPACE_SECTION_SIZE: u64 = 0x17FA40;
+
+/// The SW.Kernel task of the chain (the corpus SHV compute op).
+fn shv_task(ctx: &IrContext) -> Option<OpId> {
+    ctx.walk_block(ctx.module_block()).into_iter().find(|&o| {
+        if ctx.op(o).name.dialect == "VPURT" && ctx.op(o).name.op == "Task" {
+            let body = ctx.exec_body_block(o);
+            let inner = ctx.op(ctx.block(body).ops[0]).name.clone();
+            return inner.dialect == "VPUIP" && inner.op == "SW.Kernel";
+        }
+        false
+    })
+}
+
+/// The byte size of one DataInfo's user type.
+fn io_byte_size(info: &crate::vpux::frontend::ir_ext::DataInfo) -> u64 {
+    let elems: u64 = info
+        .user_type
+        .shape
+        .iter()
+        .map(|&d| d.max(0) as u64)
+        .product();
+    elems * ((info.user_type.elem.bit_width() as u64 + 7) / 8)
+}
+
+/// Assemble the full NPU blob ELF for a chain + its imported module.
+pub fn emit_blob(ctx: &IrContext, module: &IeModule, perf: &PerfInput) -> Result<Vec<u8>, String> {
+    // ---- the chain's section content --------------------------------
+    let task = shv_task(ctx).ok_or("no SW.Kernel task (the SHV-form chain)")?;
+    let sections = emit_task_sections(ctx);
+    let params = emit_shave_params(ctx, task);
+    let entry = crate::vpux::shave_codegen::shave_resources::kernel_entry_of_task(ctx, task)
+        .ok_or("the kernel entry of the SW.Kernel task does not resolve")?;
+    let shave_text = crate::vpux::shave_codegen::shave_resources::kernel_text(&entry, "4000xx")
+        .ok_or("the shave.text resource")?;
+    let shave_data = crate::vpux::shave_codegen::shave_resources::kernel_data(&entry, "4000xx")
+        .ok_or("the shave.data resource")?;
+    let shave_runtime = crate::vpux::shave_codegen::shave_resources::runtime_text("4000xx")
+        .ok_or("the shave.runtime resource")?;
+    let metadata = emit_network_metadata(&NetworkMetadataInput {
+        arch_name: "NPU4000",
+        blob_name: &module.net_name,
+        inputs: &module.input_infos,
+        outputs: &module.output_infos,
+        nn_barriers: 0,
+        nn_slice_count: 1,
+        nn_slice_length: (CMX_AVAILABLE_SIZE
+            - crate::vpux::backend::vpux_ip::feasible_allocation::CMX_RESERVED_HEAD)
+            as u32,
+    });
+
+    // ---- the writer --------------------------------------------------
+    let mut writer = Writer::new();
+    let mut payloads: Vec<(usize, Vec<u8>)> = Vec::new();
+    let mut sym_indices: std::collections::HashMap<String, (usize, usize)> =
+        std::collections::HashMap::new(); // "elfsym.<name>" -> (symtab sec, symbol idx)
+
+    // one PROGBITS binary section
+    fn bin(
+        w: &mut Writer,
+        payloads: &mut Vec<(usize, Vec<u8>)>,
+        name: &str,
+        flags: u64,
+        align: u64,
+        data: Vec<u8>,
+    ) -> usize {
+        let s = w.add_binary_data_section::<u8>(name, SHT_PROGBITS);
+        w.section_mut(s).set_flags(flags);
+        w.section_mut(s).set_addr_align(align);
+        w.section_mut(s).set_size(data.len() as u64);
+        payloads.push((s, data));
+        s
+    }
+
+    // 3: MetadataSection (LOUSER+0xaaaaaaa, align 8)
+    {
+        let s = writer.add_binary_data_section::<u8>("MetadataSection", 0x8AAAAAAA);
+        writer.section_mut(s).set_addr_align(8);
+        writer.section_mut(s).set_size(metadata.len() as u64);
+        payloads.push((s, metadata));
+    }
+    // 4-6: shave.text/.data/.params (VPU_SHF_PROC_SHAVE = 0x40000000)
+    bin(
+        &mut writer,
+        &mut payloads,
+        "shave.text",
+        0x40000002,
+        1024,
+        shave_text,
+    );
+    bin(
+        &mut writer,
+        &mut payloads,
+        "shave.data",
+        0x40000003,
+        1024,
+        shave_data,
+    );
+    bin(
+        &mut writer,
+        &mut payloads,
+        "shave.params",
+        0x40000002,
+        64,
+        params.data.clone(),
+    );
+    // 7: program.managedBarrier (flags 6 = W|A? the golden's 0x6)
+    bin(
+        &mut writer,
+        &mut payloads,
+        "program.managedBarrier",
+        0x6,
+        64,
+        crate::vpux::elf_out::wlm_sections::emit_managed_barrier_section(ctx),
+    );
+    // 8-9: task.shave.range / invocation (flags 0x20000006)
+    bin(
+        &mut writer,
+        &mut payloads,
+        "task.shave.range.0.0",
+        0x20000006,
+        64,
+        sections.act_kernel_ranges.clone(),
+    );
+    bin(
+        &mut writer,
+        &mut payloads,
+        "task.shave.invocation.0.0",
+        0x20000006,
+        64,
+        sections.act_kernel_invocations.clone(),
+    );
+    // 10-11: task.dma.{tile}.{list}
+    for l in &sections.dma_lists {
+        bin(
+            &mut writer,
+            &mut payloads,
+            &format!("task.dma.{}.{}", l.tile, l.list),
+            0x20000006,
+            64,
+            l.data.clone(),
+        );
+    }
+    // 12: meta.PlatformInfo (LOUSER+0xaaaaaaf, align 8)
+    {
+        let s = writer.add_binary_data_section::<u8>("meta.PlatformInfo", 0x8AAAAAAF);
+        writer.section_mut(s).set_addr_align(8);
+        let d = content::emit_platform_info();
+        writer.section_mut(s).set_size(d.len() as u64);
+        payloads.push((s, d));
+    }
+    // 13: shave.runtime
+    bin(
+        &mut writer,
+        &mut payloads,
+        "shave.runtime",
+        0x40000002,
+        1024,
+        shave_runtime,
+    );
+    // 14-15: program.workItem / bootstrap
+    bin(
+        &mut writer,
+        &mut payloads,
+        "program.workItem",
+        0x6,
+        64,
+        sections.work_items.clone(),
+    );
+    bin(
+        &mut writer,
+        &mut payloads,
+        "program.bootstrap",
+        0x6,
+        64,
+        crate::vpux::elf_out::wlm_sections::emit_bootstrap_section(ctx),
+    );
+    // 16: note.MappedInferenceVersion (NOTE, align 4)
+    {
+        let s = writer.add_binary_data_section::<u8>("note.MappedInferenceVersion", SHT_NOTE);
+        writer.section_mut(s).set_addr_align(4);
+        let d = content::emit_note_mi_version();
+        writer.section_mut(s).set_size(d.len() as u64);
+        payloads.push((s, d));
+    }
+    // 17-18: program.mapped_inference / nnrt_config
+    bin(
+        &mut writer,
+        &mut payloads,
+        "program.mapped_inference",
+        0x6,
+        64,
+        sections.mapped_inference.clone(),
+    );
+    bin(
+        &mut writer,
+        &mut payloads,
+        "program.nnrt_config",
+        0x6,
+        64,
+        sections.nnrt_config.clone(),
+    );
+    // 19: perf.metrics (LOUSER+0xaaaaaae, align 8)
+    {
+        let s = writer.add_binary_data_section::<u8>("perf.metrics", 0x8AAAAAAE);
+        writer.section_mut(s).set_addr_align(8);
+        let d = content::emit_performance_metrics(&perf.ticks, perf.activity_factor);
+        writer.section_mut(s).set_size(d.len() as u64);
+        payloads.push((s, d));
+    }
+    // 20: note.LoaderABIVersion
+    {
+        let s = writer.add_binary_data_section::<u8>("note.LoaderABIVersion", SHT_NOTE);
+        writer.section_mut(s).set_addr_align(4);
+        let d = content::emit_note_abi_version();
+        writer.section_mut(s).set_size(d.len() as u64);
+        payloads.push((s, d));
+    }
+    // 21: info.compiler.hash (LOUSER+0xaaaaab0, align 8)
+    {
+        let s = writer.add_binary_data_section::<u8>("info.compiler.hash", 0x8AAAAAB0);
+        writer.section_mut(s).set_addr_align(8);
+        let d = content::emit_compiler_hash();
+        writer.section_mut(s).set_size(d.len() as u64);
+        payloads.push((s, d));
+    }
+    // 22: compatibility_string (LOUSER+0xaaaaab2, align 1)
+    {
+        let s = writer.add_binary_data_section::<u8>("compatibility_string", 0x8AAAAAB2);
+        writer.section_mut(s).set_addr_align(1);
+        let d = content::emit_compatibility_string();
+        writer.section_mut(s).set_size(d.len() as u64);
+        payloads.push((s, d));
+    }
+    // 23-26: the io NOBITS sections (W|A + USERINPUT/USEROUTPUT)
+    let mut io_sections: Vec<(String, usize, u64)> = Vec::new(); // name, sec idx, size
+    for (i, info) in module.input_infos.iter().enumerate() {
+        let s = writer.add_empty_section(&format!("io.NetworkInput.{i}"));
+        writer.section_mut(s).set_type(SHT_NOBITS);
+        writer.section_mut(s).set_flags(0x20200003);
+        writer.section_mut(s).set_addr_align(64);
+        let size = io_byte_size(info);
+        writer.section_mut(s).set_size(size);
+        io_sections.push((format!("io.NetworkInput.{i}"), s, size));
+    }
+    for (i, info) in module.output_infos.iter().enumerate() {
+        let s = writer.add_empty_section(&format!("io.NetworkOutput.{i}"));
+        writer.section_mut(s).set_type(SHT_NOBITS);
+        writer.section_mut(s).set_flags(0x20400003);
+        writer.section_mut(s).set_addr_align(64);
+        let size = io_byte_size(info);
+        writer.section_mut(s).set_size(size);
+        io_sections.push((format!("io.NetworkOutput.{i}"), s, size));
+    }
+    // 27-29: the logical sections (no file space)
+    let cmx_meta_sec = {
+        let s = writer.add_empty_section("program.metadata.cmx");
+        writer.section_mut(s).set_type(0x8AAAAAAC);
+        writer.section_mut(s).set_addr_align(1);
+        // the metadata CONTENT size: the task-location region — the
+        // golden's 0x2200 (the reserve is 0x14400; the section carries
+        // the content extent)
+        let size = crate::vpux::elf_out::task_locations::TaskLocations::resolve(ctx)
+            .metadata_content_size();
+        writer.section_mut(s).set_size(size);
+        s
+    };
+    let ddr_sec = {
+        let s = writer.add_empty_section("buffer.DDR.0");
+        writer.section_mut(s).set_type(SHT_NOBITS);
+        writer.section_mut(s).set_flags(0x20000003);
+        writer.section_mut(s).set_addr_align(64);
+        s
+    };
+    let cmx_ws_sec = {
+        let s = writer.add_empty_section("buffer.CMX_NN.0");
+        writer.section_mut(s).set_type(0x8AAAAAAD);
+        writer.section_mut(s).set_addr_align(1);
+        writer.section_mut(s).set_size(CMX_WORKSPACE_SECTION_SIZE);
+        s
+    };
+
+    // ---- the symbol tables -------------------------------------------
+    // 30-31: symtab.io.NetworkInput / Output (flags 0x300000,
+    // sh_info = count+1; the elfsym entries carry the section sizes)
+    let mut io_symtabs: Vec<(String, usize)> = Vec::new(); // io-prefix -> symtab idx
+    for (group, prefix, flag) in [
+        ("io.NetworkInput", "io.NetworkInput.", 0x300000u64),
+        ("io.NetworkOutput", "io.NetworkOutput.", 0x500000u64),
+    ] {
+        let _ = flag;
+        let entries: Vec<&(String, usize, u64)> = io_sections
+            .iter()
+            .filter(|(n, _, _)| n.starts_with(prefix))
+            .collect();
+        if entries.is_empty() {
+            continue;
+        }
+        let st = writer.add_symbol_section(&format!("symtab.{group}"));
+        writer.section_mut(st).set_flags(flag);
+        writer.section_mut(st).set_addr_align(4);
+        writer.symbol_section_set_info(st, (entries.len() + 1) as u32);
+        for (i, (name, sec, size)) in entries.iter().enumerate() {
+            let r = writer.add_symbol_entry(st, &format!("elfsym.{name}"));
+            let s = writer.symbol_mut(r);
+            s.set_value(0);
+            s.set_size(*size as usize);
+            s.set_type(STT_SECTION as u32);
+            s.set_binding(STB_LOCAL as u32);
+            writer.symbol_set_related_section(r, *sec);
+            sym_indices.insert(format!("elfsym.{name}"), (st, i + 1));
+        }
+        let _ = flag;
+        io_symtabs.push((prefix.to_string(), st));
+    }
+    // 32: the main symtab — the elfsym entries for the referenced
+    // sections (in section order), the CMX symbols with their fixed
+    // values, and the entry symbol
+    let st = writer.add_symbol_section("symtab");
+    writer.section_mut(st).set_addr_align(4);
+    let mut main_syms: Vec<(String, Option<usize>, u64, u64, u32)> = Vec::new();
+    // (name, related section, value, size, type) — the CMX symbols
+    // FIRST (the golden's symtab order: metadata.cmx, buffer.DDR.0,
+    // buffer.CMX_NN.0, the section elfsyms in section order, entry)
+    main_syms.push((
+        "elfsym.program.metadata.cmx".to_string(),
+        Some(cmx_meta_sec),
+        CMX_METADATA_SYMBOL_ADDR,
+        CMX_METADATA_RESERVE,
+        STT_SECTION as u32,
+    ));
+    main_syms.push((
+        "elfsym.buffer.DDR.0".to_string(),
+        Some(ddr_sec),
+        0,
+        0,
+        STT_SECTION as u32,
+    ));
+    main_syms.push((
+        "elfsym.buffer.CMX_NN.0".to_string(),
+        Some(cmx_ws_sec),
+        0x40200000,
+        CMX_AVAILABLE_SIZE,
+        STT_SECTION as u32,
+    ));
+    for name in [
+        "shave.text",
+        "shave.data",
+        "shave.params",
+        "program.managedBarrier",
+        "task.shave.range.0.0",
+        "task.shave.invocation.0.0",
+        "task.dma.0.0",
+    ] {
+        main_syms.push((format!("elfsym.{name}"), None, 0, 0, STT_SECTION as u32));
+    }
+    // the dma lists the chain actually built (rope: 0.0 + 0.1)
+    for l in &sections.dma_lists {
+        let name = format!("task.dma.{}.{}", l.tile, l.list);
+        if name != "task.dma.0.0" {
+            main_syms.push((format!("elfsym.{name}"), None, 0, 0, STT_SECTION as u32));
+        }
+    }
+    for name in [
+        "meta.PlatformInfo",
+        "shave.runtime",
+        "program.workItem",
+        "program.bootstrap",
+        "note.MappedInferenceVersion",
+        "program.mapped_inference",
+        "program.nnrt_config",
+        "perf.metrics",
+        "note.LoaderABIVersion",
+    ] {
+        main_syms.push((format!("elfsym.{name}"), None, 0, 0, STT_SECTION as u32));
+    }
+    // the entry symbol (SetEntryPoint): STT OS-specific 10, related to
+    // program.mapped_inference
+    let mapped_inf_sec = main_syms
+        .iter()
+        .position(|(n, ..)| n == "elfsym.program.mapped_inference")
+        .unwrap();
+    let _ = mapped_inf_sec;
+    main_syms.push(("entry".to_string(), None, 0, 0, 10));
+    writer.symbol_section_set_info(st, (main_syms.len() + 1) as u32);
+    // The index map: replay the full registration sequence (the
+    // writer assigns sequential indexes from 3 after its own
+    // SHT_NULL/.strtab/.symstrtab prefix).
+    let mut sec_index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    {
+        // replay: every section added above, in call order
+        let mut replay: Vec<&str> = Vec::new();
+        replay.push("MetadataSection");
+        replay.extend(["shave.text", "shave.data", "shave.params"]);
+        replay.push("program.managedBarrier");
+        replay.extend(["task.shave.range.0.0", "task.shave.invocation.0.0"]);
+        let mut dma_names: Vec<String> = Vec::new();
+        for l in &sections.dma_lists {
+            dma_names.push(format!("task.dma.{}.{}", l.tile, l.list));
+        }
+        for n in &dma_names {
+            replay.push(n);
+        }
+        replay.push("meta.PlatformInfo");
+        replay.push("shave.runtime");
+        replay.extend(["program.workItem", "program.bootstrap"]);
+        replay.push("note.MappedInferenceVersion");
+        replay.extend(["program.mapped_inference", "program.nnrt_config"]);
+        replay.push("perf.metrics");
+        replay.push("note.LoaderABIVersion");
+        replay.push("info.compiler.hash");
+        replay.push("compatibility_string");
+        for (n, _, _) in &io_sections {
+            replay.push(n);
+        }
+        replay.push("program.metadata.cmx");
+        replay.push("buffer.DDR.0");
+        replay.push("buffer.CMX_NN.0");
+        for (i, n) in replay.iter().enumerate() {
+            sec_index.insert(n.to_string(), 3 + i);
+        }
+    }
+    for (i, (name, related, value, size, ty)) in main_syms.iter().enumerate() {
+        let r = writer.add_symbol_entry(st, name);
+        let s = writer.symbol_mut(r);
+        s.set_value(*value);
+        s.set_size(*size as usize);
+        s.set_type(*ty as u32);
+        s.set_binding(STB_LOCAL as u32);
+        let rel = related.or_else(|| {
+            sec_index
+                .get(name.strip_prefix("elfsym.").unwrap_or(name))
+                .copied()
+        });
+        if let Some(rel) = rel {
+            writer.symbol_set_related_section(r, rel);
+        }
+        if name == "entry" {
+            if let Some(rel) = sec_index.get("program.mapped_inference") {
+                writer.symbol_set_related_section(r, *rel);
+            }
+        }
+        sym_indices.insert(name.clone(), (st, i + 1));
+    }
+
+    // ---- the relocation sections --------------------------------------
+    // one rela section per patched section, sh_link = its symtab,
+    // sh_info = the patched section, flags 0x40 (+0x300000 for io)
+    let mut add_relas = |w: &mut Writer,
+                         name: &str,
+                         patched_sec: usize,
+                         symtab_sec: usize,
+                         io_flags: u64,
+                         relas: &[SectionRela]|
+     -> Result<(), String> {
+        let rlt = w.add_relocation_section(name);
+        w.section_mut(rlt).set_flags(io_flags);
+        w.section_mut(rlt).set_addr_align(4);
+        w.relocation_set_section_to_patch(rlt, patched_sec);
+        w.relocation_set_symbol_table(rlt, symtab_sec);
+        for r in relas {
+            let e = w.add_relocation_entry(rlt);
+            w.relocation_mut(rlt, e).set_offset(r.offset);
+            w.relocation_mut(rlt, e).set_type(0); // R_VPU_64
+            w.relocation_mut(rlt, e).set_addend(r.addend);
+            let key = format!("elfsym.{}", r.symbol);
+            let (sec, sym) = *sym_indices.get(&key).ok_or_else(|| {
+                format!("relocation symbol {key} not in any symtab (rela {name})")
+            })?;
+            w.relocation_mut(rlt, e).set_symbol(SymbolRef {
+                section: sec,
+                symbol: sym,
+            });
+        }
+        Ok(())
+    };
+
+    // shave.params: R_VPU_32 (type 4), self-relative, symtab = main
+    {
+        let rlt = writer.add_relocation_section("rela.shave.params.symtab");
+        writer.section_mut(rlt).set_flags(0x40);
+        writer.section_mut(rlt).set_addr_align(4);
+        let patched = *sec_index.get("shave.params").unwrap();
+        writer.relocation_set_section_to_patch(rlt, patched);
+        writer.relocation_set_symbol_table(rlt, st);
+        for r in &params.relas {
+            let e = writer.add_relocation_entry(rlt);
+            writer.relocation_mut(rlt, e).set_offset(r.offset);
+            writer.relocation_mut(rlt, e).set_type(4); // R_VPU_32
+            writer.relocation_mut(rlt, e).set_addend(r.addend);
+            let (sec, sym) = sym_indices
+                .get("elfsym.shave.params")
+                .copied()
+                .ok_or("elfsym.shave.params")?;
+            writer.relocation_mut(rlt, e).set_symbol(SymbolRef {
+                section: sec,
+                symbol: sym,
+            });
+        }
+    }
+    // the task sections' relas — THE GOLDEN'S REGISTRATION ORDER:
+    // range, invocation, the DMA lists (plain + io), workItem,
+    // mapped_inference, then nnrt_config
+    {
+        let groups: [(&str, &str, &Vec<SectionRela>); 2] = [
+            (
+                "rela.task.shave.range.0.0.symtab",
+                "task.shave.range.0.0",
+                &sections.act_kernel_range_relas,
+            ),
+            (
+                "rela.task.shave.invocation.0.0.symtab",
+                "task.shave.invocation.0.0",
+                &sections.act_kernel_invocation_relas,
+            ),
+        ];
+        for (name, patched, relas) in groups {
+            let patched = *sec_index.get(patched).unwrap();
+            add_relas(&mut writer, name, patched, st, 0x40, relas)?;
+        }
+    }
+    // the dma lists: the non-io relas -> symtab; the io relas -> the
+    // matching io symtab (the golden's split: rela.task.dma.X.Y.symtab
+    // + rela.task.dma.X.Y.symtab.io.NetworkInput/Output)
+    for l in &sections.dma_lists {
+        let dma_name = format!("task.dma.{}.{}", l.tile, l.list);
+        let patched = *sec_index.get(&dma_name).unwrap();
+        let mut plain_v = Vec::new();
+        let mut io_in_v = Vec::new();
+        let mut io_out_v = Vec::new();
+        for r in l.relas.clone() {
+            if r.symbol.starts_with("io.NetworkInput.") {
+                io_in_v.push(r);
+            } else if r.symbol.starts_with("io.NetworkOutput.") {
+                io_out_v.push(r);
+            } else {
+                plain_v.push(r);
+            }
+        }
+        if !plain_v.is_empty() {
+            add_relas(
+                &mut writer,
+                &format!("rela.{dma_name}.symtab"),
+                patched,
+                st,
+                0x40,
+                &plain_v,
+            )?;
+        }
+        if !io_in_v.is_empty() {
+            let io_st = *io_symtabs
+                .iter()
+                .find(|(p, _)| p == "io.NetworkInput.")
+                .map(|(_, s)| s)
+                .ok_or("symtab.io.NetworkInput")?;
+            add_relas(
+                &mut writer,
+                &format!("rela.{dma_name}.symtab.io.NetworkInput"),
+                patched,
+                io_st,
+                0x300040,
+                &io_in_v,
+            )?;
+        }
+        if !io_out_v.is_empty() {
+            let io_st = *io_symtabs
+                .iter()
+                .find(|(p, _)| p == "io.NetworkOutput.")
+                .map(|(_, s)| s)
+                .ok_or("symtab.io.NetworkOutput")?;
+            add_relas(
+                &mut writer,
+                &format!("rela.{dma_name}.symtab.io.NetworkOutput"),
+                patched,
+                io_st,
+                0x500040,
+                &io_out_v,
+            )?;
+        }
+    }
+    {
+        let groups: [(&str, &str, &Vec<SectionRela>); 2] = [
+            (
+                "rela.program.workItem.symtab",
+                "program.workItem",
+                &sections.work_item_relas,
+            ),
+            (
+                "rela.program.mapped_inference.symtab",
+                "program.mapped_inference",
+                &sections.mapped_inference_relas,
+            ),
+        ];
+        for (name, patched, relas) in groups {
+            let patched = *sec_index.get(patched).unwrap();
+            add_relas(&mut writer, name, patched, st, 0x40, relas)?;
+        }
+    }
+    // program.nnrt_config: the runtime rela (the golden's single entry)
+    {
+        let nnrt_relas = vec![SectionRela {
+            offset: 0x10,
+            symbol: "shave.runtime".into(),
+            addend: 0,
+        }];
+        let patched = *sec_index.get("program.nnrt_config").unwrap();
+        add_relas(
+            &mut writer,
+            "rela.program.nnrt_config.symtab",
+            patched,
+            st,
+            0x40,
+            &nnrt_relas,
+        )?;
+    }
+
+    // ---- generate ------------------------------------------------------
+    writer
+        .prepare_writer()
+        .map_err(|e| format!("prepareWriter: {e}"))?;
+    let mut out = vec![0u8; writer.get_total_size()];
+    writer
+        .generate_elf(&mut out)
+        .map_err(|e| format!("generateELF: {e}"))?;
+    writer.set_sections_start_addr(out.as_mut_ptr());
+    for (index, data) in payloads {
+        writer
+            .section_mut(index)
+            .append_data_bytes(&data)
+            .map_err(|e| format!("appendData[{index}]: {e}"))?;
+    }
+    Ok(out)
+}

@@ -154,6 +154,8 @@ fn execution_groups(kind: TaskListKind, tasks: &[OpId]) -> Vec<Vec<OpId>> {
 /// The resolved location model: every compute task's per-list CMX
 /// location.
 pub struct TaskLocations {
+    /// the tracker total — the metadata content size
+    content_size: u64,
     /// (task, kind) -> the CMX address
     pub location: std::collections::HashMap<(OpId, TaskListKind), u64>,
 }
@@ -196,7 +198,20 @@ impl TaskLocations {
                 group_ctr = (group_ctr + group_size) % (group_size * 2);
             }
         }
-        TaskLocations { location }
+        TaskLocations {
+            location,
+            content_size: tracker,
+        }
+    }
+
+    /// The metadata region's content size — the tracker total (the
+    /// sum of every PRESENT type's full window: groupSize x 2 slots x
+    /// binary size). THE GOLDEN-PINNED DERIVATION: rope 0x2200 (range
+    /// 0xA00 + invocation 0x1800), m4 0xC800 (invariant 0x5800 +
+    /// variant 0x7000), zdec2/mnist 0xEA00 (all four) — the
+    /// program.metadata.cmx section sizes the goldens carry.
+    pub fn metadata_content_size(&self) -> u64 {
+        self.content_size
     }
 
     /// The group's first task's location on `kind`'s list — the fetch

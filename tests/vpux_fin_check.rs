@@ -199,8 +199,8 @@ fn the_rope_shave_params_match_the_golden_headers() {
     // (0x10/0x14 per memref) with our array addends
     assert_eq!(
         ours.relas.iter().map(|r| r.offset).collect::<Vec<_>>(),
-        vec![0x10u64, 0x14, 0x38, 0x3c, 0x60, 0x64, 0x88, 0x8c],
-        "the golden's dimsAddr/stridesAddr rela offsets"
+        vec![0x10u64, 0x38, 0x60, 0x14, 0x3c, 0x64, 0x88, 0x8c],
+        "the golden's dimsAddr/stridesAddr rela offsets (the input group's dims, then its strides, then the output's)"
     );
     // THE FULL-BLOB CHECK: with dataAddr + strides closed, the whole
     // 488-B params section must be byte-identical to the golden's

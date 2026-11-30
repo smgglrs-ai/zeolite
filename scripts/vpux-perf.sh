@@ -22,7 +22,7 @@ case "${1:-}" in
         exec "$HERE/vpux-golden.sh" --runs "${2:-5}"
         ;;
     compare)
-        [ $# -eq 4 ] || { echo "usage: $0 compare <ours.json> <baseline.json>"; exit 2; }
+        [ $# -eq 3 ] || { echo "usage: $0 compare <ours.json> <baseline.json>"; exit 2; }
         python3 - "$2" "$3" <<'EOF'
 import json, sys
 ours = {r["name"]: r for r in json.load(open(sys.argv[1]))}

@@ -124,6 +124,10 @@ fn tensor_data_addr(ctx: &IrContext, v: crate::vpux::ir::ValueId) -> Option<u64>
             {
                 // the copy's result aliases its destination buffer
                 tensor_data_addr(ctx, ctx.op(op).operands[1])
+            } else if name.dialect == "VPUIP" && name.op == "SW.Kernel" {
+                // the kernel's result aliases its output buffer (the
+                // last operand — ops.td:1135's output_buffs)
+                tensor_data_addr(ctx, *ctx.op(op).operands.last().unwrap())
             } else {
                 None
             }
@@ -240,8 +244,22 @@ pub fn emit_shave_params(ctx: &IrContext, task: OpId) -> ShaveParams {
     data.extend(std::iter::repeat(0u8).take(tail));
     // the self-relative relocations (the golden's
     // rela.shave.params.symtab — R_VPU_32 at each memref's
-    // dimsAddr/stridesAddr word)
-    for i in 0..n {
+    // dimsAddr/stridesAddr word; the golden's own ORDER: the input
+    // group's dims entries, then its strides entries, then the output
+    // group's dims + strides — mirroring the array layout)
+    for i in 0..inputs.len() {
+        relas.push(ParamsRela {
+            offset: (i * 40 + 16) as u64,
+            addend: dims_offsets[i] as i64,
+        });
+    }
+    for i in 0..inputs.len() {
+        relas.push(ParamsRela {
+            offset: (i * 40 + 20) as u64,
+            addend: strides_offsets[i] as i64,
+        });
+    }
+    for i in inputs.len()..n {
         relas.push(ParamsRela {
             offset: (i * 40 + 16) as u64,
             addend: dims_offsets[i] as i64,

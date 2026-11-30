@@ -606,11 +606,9 @@ fn the_shave_task_sections_match_the_golden_form() {
             .iter()
             .map(|r| (r.offset, r.symbol.as_str(), r.addend))
             .collect::<Vec<_>>(),
-        vec![
-            (0u64, "task.shave.range.0.0", 0i64),
-            (8u64, "shave.params", 0i64),
-            (16u64, "shave.data", 0i64),
-        ]
+        // the range word is the DIRECT CMX location now (no rela); the
+        // golden's own order: data_window_base then kernel_args
+        vec![(16u64, "shave.data", 0i64), (8u64, "shave.params", 0i64)]
     );
 }
 
