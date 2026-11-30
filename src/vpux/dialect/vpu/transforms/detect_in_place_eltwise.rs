@@ -58,8 +58,9 @@ const PASS: &str = "VPU.DetectInPlaceEltwise";
 /// (VPU/IR/attributes.cpp:147-156): the config.Resources
 /// availableMemory(CMX_NN) size minus the reserved-memory size (0 — no
 /// reserved-memory declarations on the substrate). The same pin
-/// adjust_memory_space_for_shv_ops.rs carries.
-const TOTAL_AVAILABLE_CMX: i64 = 1_473_536;
+/// adjust_memory_space_for_shv_ops.rs carries. SHARED with the tiling
+/// family (tiling_strategy_assignment.rs).
+pub(crate) const TOTAL_AVAILABLE_CMX: i64 = 1_473_536;
 
 /// `NCEInvariant::WEIGHT_TABLE_NUM_ELEMENTS_PER_OC` (nce_invariant.rs)
 /// — 4 i32 words per OC entry.
@@ -78,7 +79,7 @@ const SWIZZLING_KEY5_ADDRESS_ALIGNMENT_VPUX40XX: i64 = 32_768;
 /// — the allocation simulation: buffers sorted by DECREASING
 /// offset-alignment deficit, then placed at the next
 /// offsetAlignment-multiple start, each rounded up to sizeAlignment.
-fn calculate_aligned_buffers_memory_requirement(
+pub(crate) fn calculate_aligned_buffers_memory_requirement(
     buffers: &[i64],
     offset_alignment: i64,
     size_alignment: i64,
@@ -136,6 +137,11 @@ fn calculate_aligned_buffers_memory_requirement_40xx(buffers: &[i64]) -> Result<
         SWIZZLING_KEY5_ADDRESS_ALIGNMENT_VPUX40XX,
         SWIZZLING_SIZE_ALIGNMENT_VPUX40XX,
     )
+}
+
+/// The NPU40XX-arm requirement — SHARED with the tiling family.
+pub(crate) fn aligned_buffers_requirement_40xx(buffers: &[i64]) -> Result<i64, String> {
+    calculate_aligned_buffers_memory_requirement_40xx(buffers)
 }
 
 /// `NCEInvariant::getWeightsTableSize(op, OC, ...)` (nce_invariant.cpp:

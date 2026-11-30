@@ -167,34 +167,27 @@ fn vpu_default_hw_pipeline_is_pinned_with_the_corrected_options() {
     }
 }
 
-/// 2. THE FIRE ANALYSIS MADE EXECUTABLE. Every convertible corpus entry
-/// crosses the translated/no-op-proven prefix and stops at its named
-/// binding member. gqa-rot now CROSSES ConvertOpToDMAForPerformantExecution
-/// (TRANSLATED — its 2 Gathers become GatherDMA+Convert+Reshape chains,
-/// the dump-derived firing form pinned below) and joins m4/rope at the
-/// first cost-model-facing member.
+/// 2. THE FIRE ANALYSIS MADE EXECUTABLE — NOW THE COMPLETION GATE (the
+/// tiling-family session): with TilingStrategyAssignment translated
+/// (the decision skeleton — the dump-proven no-op) and
+/// OutputPipelineTiling/ApplyTiling/ConvolutionSplitOverInputChannel
+/// derived no-ops (the tilingStrategy-attr absence), the DefaultHW
+/// pipeline has ZERO loud gaps — every convertible corpus entry that
+/// crossed ConvertOpToDMAForPerformantExecution now CROSSES THE WHOLE
+/// 80-MEMBER CHAIN (m4/rope unchanged; gqa-rot with the dump-derived
+/// GatherDMA firing form).
 #[test]
 fn corpus_entries_stop_at_their_named_binding_member() {
-    // (entry, expected stop member, expected stop reason)
-    let expect: &[(&str, &str, &str)] = &[
-        (
-            "zattn-m4",
-            "VPU.TilingStrategyAssignment",
-            "the first cost-model-facing member",
-        ),
-        (
-            "zattn-rope",
-            "VPU.TilingStrategyAssignment",
-            "RoPE is a TilingBuilderOpInterface op",
-        ),
-        (
-            "zattn-gqa-rot",
-            "VPU.TilingStrategyAssignment",
-            "CROSSED ConvertOpToDMAForPerformantExecution (the 2 Gathers -> \
-             GatherDMA chains) — joins m4/rope at the cost-model member",
-        ),
+    // (entry, expected outcome): m4 COMPLETES the whole chain; the
+    // RoPE-carrying entries (rope, gqa-rot) stop at the vertical-fusion
+    // wrap — the reference FIRES it there (RoPE implements
+    // VerticalFusionOpInterface), the family is untranslated
+    let expect: &[(&str, Option<&str>)] = &[
+        ("zattn-m4", None),
+        ("zattn-rope", Some("VPU.WrapVerticalFusionRegion")),
+        ("zattn-gqa-rot", Some("VPU.WrapVerticalFusionRegion")),
     ];
-    for (name, stop, why) in expect {
+    for (name, stop) in expect {
         let Some(mut ctx) = to_vpu_dialect(name) else {
             eprintln!("{name}: corpus absent, skipping");
             continue;
@@ -203,16 +196,30 @@ fn corpus_entries_stop_at_their_named_binding_member() {
         let mut entries = build_vpu_default_hw_pipeline_40xx();
         let (idx, res) =
             run_until_first_loud_member(&mut entries, &mut ctx, &PassContext::default());
-        let err = res.expect_err("{name}: the pipeline must stop loudly today");
-        assert_eq!(
-            err.pass, *stop,
-            "{name}: expected stop at {stop} ({why}), got {}",
-            err.pass
-        );
-        // everything before the stop is no-op-proven or translated:
-        // the inventory is UNCHANGED through the prefix — except on
-        // gqa-rot, where the TRANSLATED ConvertOpToDMA fires (the
-        // dump-derived firing form pinned below)
+        match stop {
+            None => {
+                assert!(
+                    res.is_ok(),
+                    "{name}: the DefaultHW chain must COMPLETE (stopped at member {idx})"
+                );
+                assert_eq!(idx, 80, "{name}: all 80 members crossed");
+            }
+            Some(stop) => {
+                let err = res.expect_err("{name}: the pipeline must stop loudly today");
+                assert_eq!(
+                    err.pass, *stop,
+                    "{name}: expected stop at {stop}, got {}",
+                    err.pass
+                );
+                let all = build_vpu_default_hw_pipeline_40xx();
+                let want_idx = all.iter().position(|e| e.name() == *stop).unwrap();
+                assert_eq!(idx, want_idx, "{name}: the crossed prefix length");
+            }
+        }
+        // everything is no-op-proven or translated: the inventory is
+        // UNCHANGED through the chain — except on gqa-rot, where the
+        // TRANSLATED ConvertOpToDMA fires (the dump-derived firing form
+        // pinned below)
         let post = inventory(&ctx);
         if *name == "zattn-gqa-rot" {
             // THE DMA FIRING FORM: per Gather — Reshape(indices) +
@@ -250,20 +257,21 @@ fn corpus_entries_stop_at_their_named_binding_member() {
                 }
             }
         } else {
+            // the one FIRING translated member on the full chain:
+            // AdjustMemorySpaceForSHVOps inserts the DDR->CMX
+            // VPU.Copy pair around the SW-layer io (the wave-11/12
+            // mechanism) — everything else is unchanged
+            let mut post_nocopy = post.clone();
+            post_nocopy.remove("VPU.Copy");
+            let mut pre_nocopy = pre.clone();
+            pre_nocopy.remove("VPU.Copy");
             assert_eq!(
-                &post, &pre,
-                "{name}: the crossed prefix must not change the IR"
+                post_nocopy, pre_nocopy,
+                "{name}: the crossed chain changes only the CMX copies"
             );
         }
-        // and the crossed prefix length is the stop member's pinned
-        // position (m4/rope/gqa-rot: 26 members each — gqa-rot now
-        // crosses the DMA member instead of stopping at it)
-        let all = build_vpu_default_hw_pipeline_40xx();
-        let want_idx = all.iter().position(|e| e.name() == *stop).unwrap();
-        assert_eq!(idx, want_idx, "{name}: the crossed prefix length");
     }
 }
-
 /// 3. The structural chain extended: the VPU DefaultHW sits between
 /// IE→VPU and LowerVPU2VPUIP in the phase order (compiler.cpp
 /// buildLowerIE2VPUPipeline < buildVPUPipeline < buildLowerVPU2VPUIP).

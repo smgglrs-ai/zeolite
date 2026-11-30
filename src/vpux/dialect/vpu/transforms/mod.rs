@@ -18,3 +18,4 @@ pub mod ensure_nce_ops_size_requirements;
 pub mod pipelines;
 pub mod recompute_sparsity_ptrs;
 pub mod sparsify_weights;
+pub mod tiling_strategy_assignment;

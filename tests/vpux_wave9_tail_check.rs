@@ -425,7 +425,7 @@ fn the_m4_fire_analysis_report() {
 #[test]
 fn rope_and_gqa_rot_cross_the_tail() {
     let (ctx, stop, _skipped, report) = run_chain("zattn-rope");
-    assert_eq!(stop, "VPU.TilingStrategyAssignment");
+    assert_eq!(stop, "VPU.WrapVerticalFusionRegion");
     assert!(report.ran.contains(&"VPUIP.ConvertTransferOpsToDMAs"));
     let inv = inventory(&ctx);
     // RoPE: the kernel reads THREE block-arg inputs (input + cos +
@@ -471,7 +471,7 @@ fn rope_and_gqa_rot_cross_the_tail() {
     // the Convert via ConvertOpBufferizeModel (DMA for f32->f16, else
     // SW layer) — the named next gaps for this entry's tail
     let (mut ctx, stop, _skipped) = run_chain_prefix("zattn-gqa-rot");
-    assert_eq!(stop, "VPU.TilingStrategyAssignment");
+    assert_eq!(stop, "VPU.WrapVerticalFusionRegion");
     let inv = inventory(&ctx);
     assert_eq!(inv.get("VPU.GatherDMA"), Some(&2));
     assert_eq!(inv.get("VPU.Convert"), Some(&2));

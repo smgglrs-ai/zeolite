@@ -273,15 +273,16 @@ fn the_golden_blobs_carry_reference_dpu_tasks() {
 /// 3. THE PROOF-FLIP MECHANISM: a VPU.NCEEltwise on a corpus-shaped
 /// zattn-m4 module (the entry whose DefaultHW prefix is clean — it
 /// crosses 26 members today) breaks the no-op proofs at the FIRST
-/// NCE-facing member. THREE FLIPS LANDED: first the ConvertOpToDMA +
+/// NCE-facing member. FOUR FLIPS LANDED: the ConvertOpToDMA +
 /// EnsureNCEOpsSizeRequirements session crossed the legality member;
-/// then the SparsifyWeights session TRANSLATED the weights-sparsity
-/// member; now the DetectInPlaceEltwise session TRANSLATED the
-/// in-place member — the probe's chain (the probe's own NCEEltwise
-/// DECLINES: its activation fits the CMX, the reference's own #65421
-/// arm — the dump-proven zdec2 no-op class) advances to the next loud
-/// member: VPU.TilingStrategyAssignment (the cost-model tiling gap the
-/// whole corpus shares).
+/// the SparsifyWeights session translated the weights-sparsity member;
+/// the DetectInPlaceEltwise session translated the in-place member (the
+/// probe's own NCEEltwise DECLINES — fitIntoCMX); the tiling-family
+/// session translated TilingStrategyAssignment's decision skeleton and
+/// derived the tilingStrategy-attr-absence no-ops — the probe's chain
+/// now advances to the workloads split: **VPU.SplitNCEOpsOntoWorkloads**
+/// (the genuinely-firing member whose VPU.DPU.Workload regions +
+/// minimumHardwareExecutionCost attrs the zdec2 reference dump pins).
 #[test]
 fn the_default_hw_no_op_proofs_flip_when_nce_ops_appear() {
     let Some(mut ctx) = to_vpu_dialect("zattn-m4") else {
@@ -364,9 +365,9 @@ fn the_default_hw_no_op_proofs_flip_when_nce_ops_appear() {
         }
     }
     let (_i, err) = stopped.expect("the pipeline must stop loudly");
-    assert_eq!(err.pass, "VPU.TilingStrategyAssignment");
+    assert_eq!(err.pass, "VPU.SplitNCEOpsOntoWorkloads");
     assert!(
-        err.message.contains("not yet translated"),
+        err.message.contains("no-op proof broken"),
         "the loud form: {}",
         err.message
     );
@@ -385,24 +386,27 @@ fn the_default_hw_no_op_proofs_flip_when_nce_ops_appear() {
     );
 }
 
-/// 5. THE CHAIN-CROSSING GATE (the DetectInPlaceEltwise session): with
-/// SparsifyWeights + RecomputeSparsityPtrs + DetectInPlaceEltwise
-/// TRANSLATED, both entries cross their recorded blockers —
+/// 5. THE CHAIN-CROSSING GATE (the DetectInPlaceEltwise + tiling-family
+/// session): with SparsifyWeights + RecomputeSparsityPtrs +
+/// DetectInPlaceEltwise + TilingStrategyAssignment + the
+/// tilingStrategy-attr-absence members (OutputPipelineTiling /
+/// ApplyTiling / ConvolutionSplitOverInputChannel) TRANSLATED or
+/// derived no-ops, both entries cross their recorded blockers —
 /// - **mnist-12**: SparsifyWeights FIRES on all 3 convs (3
 ///   VPU.GroupSparseTensor forms — the EAC-expanded IC padding is
 ///   exactly-zero weight data, so the ratio clears the 0.0625
 ///   threshold; the reference's own mnist dump shows the sparsified
 ///   SparseTensor weights), RecomputeSparsityPtrs patches the KG
-///   tables, and the chain now stops at **VPU.TilingStrategyAssignment**
-///   — the cost-model member m4/rope/gqa-rot stop at: mnist-12 JOINS
-///   THE TILINGSTRATEGYASSIGNMENT CLASS;
+///   tables, and the chain now crosses the whole tiling family
+///   (dump-proven no-ops) and stops at **VPU.EfficientIROrder** — the
+///   dump-proven FIRING compute-op reorder;
 /// - **zdec2**: its convs' weights DECLINE the ratio strategy (0
 ///   sparsified — the derivation, not an assumption), the chain crosses
-///   both members AND DetectInPlaceEltwise (the 4 NCEEltwise ops all
-///   DECLINE in-place — the fitIntoCMX arm; the dump-proven reference
-///   no-op: BEFORE/AFTER byte-identical) and stops at
-///   **VPU.TilingStrategyAssignment** (the cost-model member the WHOLE
-///   corpus now shares).
+///   the sparsity pair AND DetectInPlaceEltwise (the 4 NCEEltwise ops
+///   all DECLINE in-place — the fitIntoCMX arm; the dump-proven
+///   reference no-op: BEFORE/AFTER byte-identical) AND the tiling
+///   family, and stops at **VPU.EfficientIROrder** (the reference FIRES
+///   it on zdec2 — the QK-conv/pv-chain reorder, 42 dump diff lines).
 #[test]
 fn zdec2_and_mnist_cross_the_recorded_blockers() {
     // mnist-12: the full stage-2a chain + ConvertLayers2VPU (the
@@ -413,18 +417,18 @@ fn zdec2_and_mnist_cross_the_recorded_blockers() {
         let (idx, res) =
             run_until_first_loud_member(&mut entries, &mut ctx, &PassContext::default());
         let err = res.expect_err("mnist-12: must stop loudly");
-        // THE SECOND FLIP: SparsifyWeights + RecomputeSparsityPtrs are
-        // TRANSLATED and FIRE (3 GroupSparseTensor forms); the chain
-        // advances to the cost-model member the whole corpus now
-        // shares
-        assert_eq!(
-            err.pass, "VPU.TilingStrategyAssignment",
-            "the new stop member"
-        );
+        // THE FOURTH FLIP (the DetectInPlaceEltwise + tiling-family
+        // session): DetectInPlaceEltwise, TilingStrategyAssignment (the
+        // decision skeleton — the dump-proven no-op), OutputPipelineTiling
+        // + ApplyTiling + ConvolutionSplitOverInputChannel (the
+        // tilingStrategy-attr-absence predicates) are all TRANSLATED or
+        // derived no-ops; the chain advances past the cost-model member
+        // to the dump-proven FIRING reorder
+        assert_eq!(err.pass, "VPU.EfficientIROrder", "the new stop member");
         let all = build_vpu_default_hw_pipeline_40xx();
         let want = all
             .iter()
-            .position(|e| e.name() == "VPU.TilingStrategyAssignment")
+            .position(|e| e.name() == "VPU.EfficientIROrder")
             .unwrap();
         assert_eq!(idx, want);
         // the crossed prefix changes exactly what the sparsity pair +
@@ -463,14 +467,11 @@ fn zdec2_and_mnist_cross_the_recorded_blockers() {
         let (idx, res) =
             run_until_first_loud_member(&mut entries, &mut ctx, &PassContext::default());
         let err = res.expect_err("zdec2: must stop loudly");
-        assert_eq!(
-            err.pass, "VPU.TilingStrategyAssignment",
-            "the new stop member"
-        );
+        assert_eq!(err.pass, "VPU.EfficientIROrder", "the new stop member");
         let all = build_vpu_default_hw_pipeline_40xx();
         let want = all
             .iter()
-            .position(|e| e.name() == "VPU.TilingStrategyAssignment")
+            .position(|e| e.name() == "VPU.EfficientIROrder")
             .unwrap();
         assert_eq!(idx, want);
         // the weights decline: no GroupSparseTensor is created
@@ -955,4 +956,51 @@ fn stage_2a_expansion_flips_the_nce_no_op() {
         assert_eq!(nce_conv, 13, "the 13 linear convs must convert");
         assert_eq!(matmul_left, 4, "the qk/pv quartet is the named residual");
     }
+}
+
+/// 6. THE ZDEC2 FULL-CONVERSION CROSSING (the Concat-rename unlock,
+/// the tiling-family session): with the IE.Concat -> VPU.Concat DRR
+/// rename (convert_layers_to_VPU.td:124-137) in the pattern set,
+/// zdec2's stage-2a chain COMPLETES ConvertLayers2VPU — the
+/// previously-recorded stage-25 blocker (the last unrenamed IE op
+/// class on the zdec2 chain). The DefaultHW chain then crosses the
+/// leading members and stops at **VPU.AdjustForOptimizedLayers** —
+/// fired by OUR IR's [8,256,1,1] N=8 Swish/Multiply forms (the
+/// reference's own IR carries the reshaped [1,256,4,2] NHWC forms
+/// where every pattern declines — the dump-proven reference NO-OP at
+/// the position; the divergence owner is the recorded IE-tail
+/// residual, round-7's middle-chain remainder: 13-vs-17 NCE convs,
+/// PC 19-vs-37, the missing NCE.MaxPool pair).
+#[test]
+fn zdec2_crosses_convert_layers_2_vpu_and_stops_at_the_residual() {
+    let Some(mut ctx) = stage2a_run("zdec2") else {
+        eprintln!("zdec2: corpus absent, skipping");
+        return;
+    };
+    // THE UNLOCK: no IE op remains (the two Concats renamed — the
+    // stage2a canonicalizers may fold the renamed forms further, so the
+    // count is not pinned here)
+    let inv = inventory(&ctx);
+    assert!(
+        !inv.keys().any(|k| k.starts_with("IE.")),
+        "ConvertLayers2VPU completes on zdec2 (left: {inv:?})"
+    );
+    let mut entries = build_vpu_default_hw_pipeline_40xx();
+    let (idx, res) = run_until_first_loud_member(&mut entries, &mut ctx, &PassContext::default());
+    let err = res.expect_err("zdec2 (full conversion): must stop loudly");
+    assert_eq!(err.pass, "VPU.AdjustForOptimizedLayers");
+    let all = build_vpu_default_hw_pipeline_40xx();
+    let want = all
+        .iter()
+        .position(|e| e.name() == "VPU.AdjustForOptimizedLayers")
+        .unwrap();
+    assert_eq!(idx, want);
+    // the firing derivation: the N=8 Swish/Multiply forms (the
+    // reference's reshaped [1,256,4,2] forms decline — the IE-tail
+    // residual owns the divergence)
+    assert!(
+        err.message.contains("no-op proof broken"),
+        "the loud form: {}",
+        err.message
+    );
 }
