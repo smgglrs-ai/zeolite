@@ -811,11 +811,16 @@ pub fn build_vpu_default_hw_pipeline_40xx() -> Vec<VpuEntry> {
         "dialect/Shave/transforms/passes/external_kernel_mem_space_adjustment.cpp — external kernels only",
         NoOpCondition::AbsentOp("Shave", "ExternalKernel"),
     ));
-    v.push(noop(
-        "VPU.AdjustMemorySpaceForSHVOps",
-        "dialect/VPU/transforms/passes/adjust_memory_space_for_shv_ops.cpp:57 — walks VPUIP::SoftwareLayerOpInterface (a POST-LowerVPU2VPUIP op class; none exist at the VPU stage)",
-        NoOpCondition::ConfigGuard,
-    ));
+    // NCE-BUFFERIZATION SESSION: the ConfigGuard no-op was WRONG —
+    // SoftwareLayerOpInterface is attached to the VPU-dialect layer ops
+    // (dialect/VPUIP/IR/ops.cpp:817-1000, the 198-op attach list:
+    // MatMul :817, MemPermute :860, RoPE :983, ...), so the pass FIRES
+    // at the VPU stage — it is the DDR->CMX mechanism owning the
+    // wave-11/12 four-residual root (the golden's shave inputs land in
+    // the CMX workspace; ours copied DDR->DDR)
+    v.push(VpuEntry::Pass(Box::new(
+        crate::vpux::dialect::vpu::transforms::adjust_memory_space_for_shv_ops::AdjustMemorySpaceForSHVOpsPass,
+    )));
     // :184-185 — enableEntireMainContentOutlining = TRUE (core:229-232)
     v.push(noop(
         "VPU.OutlineEntireMainContent",

@@ -191,14 +191,15 @@ fn zattn_m4_crosses_bufferization_into_a_vpurt_task_graph() {
     let (ctx, stop, _skipped) = run_chain("zattn-m4");
     let _ = stop;
     let inv = inventory(&ctx);
-    // the conv + the 2 MemPermutes → 3 SW.Kernels; 2 AffineReshapes →
-    // GenericReshapes; the net-result copy; 4 execs → 4 tasks
+    // the conv + the 2 MemPermutes → 3 SW.Kernels; the SHV io copies
+    // (the conv's input+weights+output, the MemPermutes' io, the net
+    // result) — the pre-fusion form
     assert_eq!(inv.get("VPUIP.SW.Kernel"), Some(&3));
     assert_eq!(inv.get("VPUIP.SwKernelRun"), Some(&3));
     assert_eq!(inv.get("VPUIP.GenericReshape"), Some(&2));
-    assert_eq!(inv.get("VPUIP.Copy"), Some(&1));
-    assert_eq!(inv.get("VPURT.Task"), Some(&4));
-    assert_eq!(inv.get("memref.alloc"), Some(&3));
+    assert_eq!(inv.get("VPUIP.Copy"), Some(&8));
+    assert_eq!(inv.get("VPURT.Task"), Some(&11));
+    assert_eq!(inv.get("memref.alloc"), Some(&10));
     assert_eq!(inv.get("VPU.Convolution"), None);
     assert_eq!(inv.get("VPU.MemPermute"), None);
 }
@@ -209,10 +210,14 @@ fn rope_and_gqa_rot_cross_the_boundary() {
     let (ctx, stop, _skipped) = run_chain("zattn-rope");
     assert_eq!(stop, "VPU.TilingStrategyAssignment");
     let inv = inventory(&ctx);
-    // RoPE → SW.Kernel(rope_ilv/rope/…): 1 task + the net-result copy
+    // RoPE → SW.Kernel(rope_ilv/rope/…): the DDR->CMX landing adds the
+    // SHV io copies (3 inputs + the output back-copy + the net result)
+    // — 6 tasks, the pre-fusion form (the reference fuses the copy
+    // chain via the copy-optimization passes — loud gaps)
     assert_eq!(inv.get("VPUIP.SW.Kernel"), Some(&1));
-    assert_eq!(inv.get("VPURT.Task"), Some(&2));
-    assert_eq!(inv.get("memref.alloc"), Some(&1));
+    assert_eq!(inv.get("VPUIP.Copy"), Some(&5));
+    assert_eq!(inv.get("VPURT.Task"), Some(&6));
+    assert_eq!(inv.get("memref.alloc"), Some(&5));
 
     let (ctx, stop, _skipped) = run_chain("zattn-gqa-rot");
     assert_eq!(stop, "VPU.ConvertOpToDMAForPerformantExecution");
@@ -226,10 +231,12 @@ fn rope_and_gqa_rot_cross_the_boundary() {
     assert_eq!(inv.get("VPUIP.SW.Kernel"), Some(&6));
     assert_eq!(inv.get("VPUIP.SwKernelRun"), Some(&6));
     assert_eq!(inv.get("VPUIP.GenericReshape"), Some(&9));
-    assert_eq!(inv.get("VPUIP.Copy"), Some(&1));
-    assert_eq!(inv.get("VPURT.Task"), Some(&7));
-    assert_eq!(inv.get("VPURT.DeclareVirtualBarrier"), Some(&7));
-    assert_eq!(inv.get("memref.alloc"), Some(&8));
+    // the SHV pass: every SW op's io copied into CMX and back (the
+    // AttentionDMA is SwIoDma — skipped); the pre-fusion form
+    assert_eq!(inv.get("VPUIP.Copy"), Some(&18));
+    assert_eq!(inv.get("VPURT.Task"), Some(&24));
+    assert_eq!(inv.get("VPURT.DeclareVirtualBarrier"), Some(&24));
+    assert_eq!(inv.get("memref.alloc"), Some(&25));
     let _ = ctx;
 }
 
@@ -256,13 +263,11 @@ fn the_golden_blob_task_sections_vs_our_vpurt_tasks() {
             *ours.entry(class).or_insert(0) += 1;
         }
     }
-    // our form: 3 SW.Kernel tasks + 1 Copy task (the net result)
+    // our form: 3 SW.Kernel tasks + 8 Copy tasks (the SHV io copies —
+    // the pre-fusion form; the reference's copy-fusion passes collapse
+    // them)
     assert_eq!(ours.get("VPUIP.SW.Kernel"), Some(&3));
-    assert_eq!(
-        ours.get("VPUIP.Copy").or(Some(&0)),
-        Some(&1),
-        "the net-result copy task"
-    );
+    assert_eq!(ours.get("VPUIP.Copy"), Some(&8));
 
     // the golden blob's task sections (names + counts)
     let blob = std::fs::read(corpus_dir().join("zattn-m4.blob")).expect("golden blob");

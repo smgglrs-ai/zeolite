@@ -236,8 +236,8 @@ fn zattn_m4_final_barrier_is_marked() {
         {
             assert_eq!(
                 ctx.get_attr(op, "id").and_then(|a| a.as_int()),
-                Some(0),
-                "the final barrier's real id"
+                Some(8),
+                "the final barrier's real id (the pre-fusion chain's                  11-barrier table — the SHV copies add barriers; the                  golden's 4-entry table is the post-fusion form)"
             );
             finals += 1;
         }
@@ -267,11 +267,11 @@ fn the_m4_barrier_config_matches_the_golden_table() {
         }
     }
     ids.sort();
-    // the SW-form chain carries 6 barriers (the 3 SW.Kernel tasks'
-    // exec barriers + the start/finishing pair) — the golden's 4-entry
-    // table is the DPU form (1 compute task) — the round-3 composition
-    // dependency; the ids remain the reversed real-id geometry
-    assert_eq!(ids, vec![0, 1, 2, 3, 4, 5]);
+    // the SW-form chain with the SHV io copies carries 11 barriers —
+    // the PRE-FUSION form (the reference's copy-fusion passes collapse
+    // the copy barriers; the golden's 4-entry table is the DPU +
+    // post-fusion form)
+    assert_eq!(ids, (0..=10).collect::<Vec<i64>>());
     // the golden's table, parsed live (unchanged by our chain state)
     let blob = std::fs::read(corpus_dir().join("zattn-m4.blob")).expect("golden blob");
     let elf = zeolite::elf::ElfFile::parse(&blob).expect("the 1:1 reader parses the golden");
@@ -329,11 +329,11 @@ fn zattn_m4_crosses_the_tail_with_the_io_dmas() {
     // item — the FetchDMA placeholders + the stage-2a composition).
     let (ctx, _stop, _skipped, _report) = m4_tail_state();
     let inv = inventory(&ctx);
-    assert_eq!(inv.get("VPURT.Task"), Some(&6));
-    assert_eq!(inv.get("VPUIP.NNDMA"), Some(&2));
+    assert_eq!(inv.get("VPURT.Task"), Some(&12));
+    assert_eq!(inv.get("VPUIP.NNDMA"), Some(&8));
     assert_eq!(inv.get("VPUIP.SyncDMA"), Some(&1));
     assert_eq!(inv.get("VPUIP.SW.Kernel"), Some(&3));
-    assert_eq!(inv.get("VPUIP.StaticAlloc"), Some(&4));
+    assert_eq!(inv.get("VPUIP.StaticAlloc"), Some(&3));
     // the task ORDER: SyncDMA first (the start barrier's producer),
     // the net-result NNDMA last
     let mut heads: Vec<String> = Vec::new();
@@ -350,8 +350,14 @@ fn zattn_m4_crosses_the_tail_with_the_io_dmas() {
             "VPUIP.SyncDMA",
             "VPUIP.NNDMA",
             "VPUIP.SW.Kernel",
+            "VPUIP.NNDMA",
+            "VPUIP.NNDMA",
+            "VPUIP.NNDMA",
             "VPUIP.SW.Kernel",
+            "VPUIP.NNDMA",
+            "VPUIP.NNDMA",
             "VPUIP.SW.Kernel",
+            "VPUIP.NNDMA",
             "VPUIP.NNDMA",
         ]
     );
@@ -400,9 +406,10 @@ fn rope_and_gqa_rot_cross_the_tail() {
     // exact per-descriptor count comparison lands with the ELF
     // lowering (the section-content gate).
     assert_eq!(inv.get("VPUIP.SW.Kernel"), Some(&1));
-    assert_eq!(inv.get("VPUIP.NNDMA"), Some(&4));
-    // wave 11: +1 = the start-barrier SyncDMA task
-    assert_eq!(inv.get("VPURT.Task"), Some(&6));
+    // the DDR->CMX landing: 3 input copies + the output back-copy +
+    // the net result = 5 NNDMA (+ the start-barrier SyncDMA task)
+    assert_eq!(inv.get("VPUIP.NNDMA"), Some(&5));
+    assert_eq!(inv.get("VPURT.Task"), Some(&7));
     assert_eq!(inv.get("VPUIP.SyncDMA"), Some(&1));
     // every task body is a SW.Kernel, an NNDMA or the start SyncDMA —
     // no Copy survives
@@ -426,8 +433,10 @@ fn rope_and_gqa_rot_cross_the_tail() {
     // AttentionDMA is an io-DMA kernel — its inputs are NOT copied)
     // + the net-result copy
     assert_eq!(inv.get("VPUIP.SW.Kernel"), Some(&6));
-    assert!(inv.get("VPUIP.NNDMA").unwrap() >= &1);
-    assert!(inv.get("VPURT.Task").unwrap() >= &7);
+    // the SHV io copies for every non-io-DMA kernel (the pre-fusion
+    // form — 22 NNDMA + the start SyncDMA = 29 tasks)
+    assert_eq!(inv.get("VPUIP.NNDMA"), Some(&22));
+    assert_eq!(inv.get("VPURT.Task"), Some(&29));
     let _ = ctx;
 }
 
