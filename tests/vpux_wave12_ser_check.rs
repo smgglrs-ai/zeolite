@@ -530,6 +530,109 @@ fn the_m4_dma_descriptors_match_where_the_forms_overlap() {
     assert_eq!(our_input, golden_input, "the input io-copy width");
 }
 
+/// THE SHAVE TASK-SERIALIZATION GATE (the wave-12 task.shave rows):
+/// our 40-B VpuActKernelRange + 96-B VpuActKernelInvocation serialize
+/// to the golden rope's sections field-for-field — the fixed words
+/// EXACT (the WL_KERNEL type, the 0x1d000000 code-window entry, the
+/// 0x401 deprecated word, the zero sched/perf/tile/next words), the
+/// barrier masks modulo the NAMED +1 shift (the pre-fusion copy chain
+/// — our wait_lo=8/post_lo=4 are the golden's 4/2 one barrier up: the
+/// input/kernel-exec barriers at real ids 3/2 vs the golden's 2/1),
+/// and the ShaveCodeGen gaps named (code_size — the golden's compiled
+/// 0x1130 text; the shave.text/params/data section contents).
+#[test]
+fn the_shave_task_sections_match_the_golden_form() {
+    let ctx = run_chain("zattn-rope");
+    let sections = zeolite::vpux::elf_out::task_sections::emit_task_sections(&ctx);
+
+    let blob = std::fs::read(corpus_dir().join("zattn-rope.blob")).expect("golden");
+    let elf = zeolite::elf::ElfFile::parse(&blob).expect("the 1:1 reader");
+    let g_range = &elf.find("task.shave.range.0.0").unwrap().data;
+    let g_invo = &elf.find("task.shave.invocation.0.0").unwrap().data;
+    assert_eq!(g_range.len(), 40);
+    assert_eq!(g_invo.len(), 96);
+
+    // ours: one range + one invocation (the single SW.Kernel task)
+    assert_eq!(sections.act_kernel_ranges.len(), 40);
+    assert_eq!(sections.act_kernel_invocations.len(), 96);
+    let r = &sections.act_kernel_ranges;
+    let e = &sections.act_kernel_invocations;
+    let u64at = |b: &[u8], o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
+
+    // the range: every fixed word EXACT
+    assert_eq!(r[0], g_range[0], "WL_KERNEL type");
+    assert_eq!(r[1], g_range[1], "use_ram_barriers");
+    assert_eq!(u64at(r, 8), u64at(g_range, 8), "the 0x1d000000 entry");
+    assert_eq!(
+        u64at(r, 16),
+        u64at(g_range, 16),
+        "text_window_base (rela'd)"
+    );
+    // code_size: the ShaveCodeGen gap (the golden's compiled 0x1130)
+    assert_eq!(u32::from_le_bytes(r[24..28].try_into().unwrap()), 0);
+    assert_eq!(
+        u32::from_le_bytes(g_range[24..28].try_into().unwrap()),
+        0x1130,
+        "the golden's compiled text size — the named gap"
+    );
+    assert_eq!(u64at(r, 32), u64at(g_range, 32), "kernel_invo_count = 0");
+    // the pads
+    assert_eq!(&r[2..8], &g_range[2..8]);
+    assert_eq!(&r[28..32], &g_range[28..32]);
+    assert_eq!(&r[36..40], &g_range[36..40]);
+
+    // the invocation: the fixed words EXACT
+    assert_eq!(u64at(e, 24), u64at(g_invo, 24), "perf_packet_out = 0");
+    assert_eq!(u64at(e, 64), u64at(g_invo, 64), "the 0x401 deprecated word");
+    assert_eq!(u64at(e, 72), u64at(g_invo, 72), "barriers_sched = 0");
+    assert_eq!(e[80..96], g_invo[80..96], "idx/tile/range_index/next = 0");
+    // the barrier masks: ours = the golden's one barrier UP (the
+    // pre-fusion +1; the golden's wait_lo=4/post_lo=2 = real 2/real 1)
+    assert_eq!(u64at(e, 32), u64at(g_invo, 32), "wait_hi = 0");
+    assert_eq!(
+        u64at(e, 40),
+        u64at(g_invo, 40) << 1,
+        "wait_lo (the +1 shift)"
+    );
+    assert_eq!(u64at(e, 48), u64at(g_invo, 48), "post_hi = 0");
+    assert_eq!(
+        u64at(e, 56),
+        u64at(g_invo, 56) << 1,
+        "post_lo (the +1 shift)"
+    );
+    assert_eq!(u64at(g_invo, 40), 4, "the golden waits real id 2 (input)");
+    assert_eq!(
+        u64at(g_invo, 56),
+        2,
+        "the golden posts real id 1 (kernel-exec)"
+    );
+
+    // the relocation content: the golden's rela set is
+    // rela.task.shave.range (1 x text_window_base -> shave.text) and
+    // rela.task.shave.invocation (range -> the range section, args ->
+    // shave.params, data -> shave.data)
+    assert_eq!(
+        sections
+            .act_kernel_range_relas
+            .iter()
+            .map(|r| (r.offset, r.symbol.as_str(), r.addend))
+            .collect::<Vec<_>>(),
+        vec![(16u64, "shave.text", 0i64)]
+    );
+    assert_eq!(
+        sections
+            .act_kernel_invocation_relas
+            .iter()
+            .map(|r| (r.offset, r.symbol.as_str(), r.addend))
+            .collect::<Vec<_>>(),
+        vec![
+            (0u64, "task.shave.range.0.0", 0i64),
+            (8u64, "shave.params", 0i64),
+            (16u64, "shave.data", 0i64),
+        ]
+    );
+}
+
 /// GATE (a), the scoped end-to-end form: our emitted sections go
 /// through the 1:1 writer into an ELF container and come back byte-
 /// identical through the 1:1 reader (the wave-0 round-trip contract
@@ -570,6 +673,16 @@ fn our_sections_round_trip_through_the_writer_and_reader() {
         "program.bootstrap",
         &zeolite::vpux::elf_out::wlm_sections::emit_bootstrap_section(&ctx),
     );
+    add(
+        &mut writer,
+        "task.shave.range.0.0",
+        &sections.act_kernel_ranges,
+    );
+    add(
+        &mut writer,
+        "task.shave.invocation.0.0",
+        &sections.act_kernel_invocations,
+    );
 
     writer.prepare_writer().expect("prepareWriter");
     let mut out = vec![0u8; writer.get_total_size()];
@@ -591,6 +704,8 @@ fn our_sections_round_trip_through_the_writer_and_reader() {
         "program.nnrt_config",
         "program.managedBarrier",
         "program.bootstrap",
+        "task.shave.range.0.0",
+        "task.shave.invocation.0.0",
     ] {
         let back = elf.find(name).unwrap_or_else(|| panic!("section {name}"));
         let expect = match name {
@@ -601,6 +716,8 @@ fn our_sections_round_trip_through_the_writer_and_reader() {
             "program.managedBarrier" => {
                 &zeolite::vpux::elf_out::wlm_sections::emit_managed_barrier_section(&ctx)
             }
+            "task.shave.range.0.0" => &sections.act_kernel_ranges,
+            "task.shave.invocation.0.0" => &sections.act_kernel_invocations,
             _ => &zeolite::vpux::elf_out::wlm_sections::emit_bootstrap_section(&ctx),
         };
         assert_eq!(&back.data, expect, "{name} round-trips byte-identically");
