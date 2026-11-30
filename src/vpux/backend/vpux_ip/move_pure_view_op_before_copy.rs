@@ -316,56 +316,122 @@ fn permuted_strides_type(
     })
 }
 
-/// The GenericReshape/ShapeCast stride update: the same memory layout
-/// re-bucketed — the corpus form drops/merges size-1 dims (the
-/// reference's [4,8,1,1] strides [16,1,1,1] -> [4,8] strides [16,1]);
-/// the strides of the surviving dims carry from the source.
+/// The GenericReshape/ShapeCast stride update —
+/// `VPUIP::updateStridesForReshape` (reshape_utils.cpp:164-171) over
+/// `inferReshapeOutputStrides` (:106-162), 1:1 — the general form
+/// (the stage28-mnist session; the former corpus size-1-drop special
+/// case is subsumed: it is the compact-strides arm).
+///
+/// The algorithm: the output gets COMPACT memory strides, except the
+/// single strided input mem dim's stride is carried onto the output
+/// mem dim whose left-product matches (the dims left of it re-derive
+/// compactly). More than one strided input mem dim, or a left-product
+/// mismatch, is the reference's own failure (:110-114/:152-154).
 fn reshaped_strides_type(src_ty: &NdType, out_ty: &NdType) -> Result<NdType, PassError> {
-    // the size-1-drop walk is order-agnostic (the surviving logical
-    // dims align by position; the reference's updateStridesForReshape
-    // covers the same class)
-    let src_strides = src_ty.get_strides();
-    let src_shape = src_ty.shape.raw();
-    let out_shape = out_ty.shape.raw();
-    // walk both logical shapes, dropping the source's size-1 dims
-    let mut logical: Vec<i64> = Vec::with_capacity(out_shape.len());
-    let mut si = 0usize;
-    let mut oi = 0usize;
-    while oi < out_shape.len() {
-        // skip source size-1 dims
-        while si < src_shape.len() && src_shape[si] == 1 {
-            si += 1;
-        }
-        if si >= src_shape.len() || src_shape[si] != out_shape[oi] {
-            return Err(PassError {
-                pass: PASS,
-                message: format!(
-                    "{PASS}: the GenericReshape {src_shape:?} -> {out_shape:?} is not \
-                     the corpus size-1-drop form"
-                ),
-            });
-        }
-        logical.push(src_strides[si] as i64);
-        si += 1;
-        oi += 1;
+    // :107-109 — a size change keeps the declared output strides
+    if src_ty.num_elements() != out_ty.num_elements() {
+        return Ok(out_ty.clone());
     }
-    while si < src_shape.len() {
-        if src_shape[si] != 1 {
-            return Err(PassError {
-                pass: PASS,
-                message: format!(
-                    "{PASS}: the GenericReshape leaves the non-1 source dim {si} \
-                     uncovered"
-                ),
-            });
+    // strides_utils.cpp:12-30 getStridesMemDims — the mem dims whose
+    // stride breaks the compact chain (highest-index first)
+    let elem_bits = out_ty.elem_type.bit_width() as i64;
+    let in_mem_shape = src_ty.mem_shape();
+    let in_mem_strides = src_ty.get_mem_strides();
+    let mut in_strides_mem_dims: Vec<usize> = Vec::new();
+    for ind in (0..in_mem_shape.len()).rev() {
+        if ind == in_mem_shape.len() - 1 {
+            if in_mem_strides[ind] as i64 != elem_bits {
+                in_strides_mem_dims.push(ind);
+            }
+        } else {
+            let prev = ind + 1;
+            if in_mem_strides[ind] as i64 != in_mem_strides[prev] as i64 * in_mem_shape[prev] {
+                in_strides_mem_dims.push(ind);
+            }
         }
-        si += 1;
     }
-    Ok(NdType {
-        strides: Some(logical),
+    // :110-114 — more than one strided mem dim: the reference's own
+    // failure
+    if in_strides_mem_dims.len() > 1 {
+        return Err(PassError {
+            pass: PASS,
+            message: format!(
+                "{PASS}: the GenericReshape source {:?} carries {} \
+                 strided mem dims — inferReshapeOutputStrides declines \
+                 (reshape_utils.cpp:110-114)",
+                src_ty.shape.raw(),
+                in_strides_mem_dims.len()
+            ),
+        });
+    }
+    // :116-120 — the compact output mem strides
+    let out_mem_shape = out_ty.mem_shape();
+    let mut out_mem_strides = vec![0i64; out_mem_shape.len()];
+    if !out_mem_shape.is_empty() {
+        let mut cur = elem_bits;
+        out_mem_strides[out_mem_shape.len() - 1] = cur;
+        for i in (0..out_mem_shape.len() - 1).rev() {
+            cur *= out_mem_shape[i + 1];
+            out_mem_strides[i] = cur;
+        }
+    }
+    let logical = |mem_strides: &[i64]| -> Vec<i64> {
+        let mut logical = vec![0i64; out_ty.shape.rank()];
+        for (pos, d) in out_ty.order.to_permutation().iter().enumerate() {
+            logical[d.0 as usize] = mem_strides[pos];
+        }
+        logical
+    };
+    let with_strides = |strides: Vec<i64>| NdType {
+        strides: Some(strides),
         mem_kind: src_ty.mem_kind,
         ..out_ty.clone()
-    })
+    };
+    // :122-124 — no strided input mem dim: compact output strides
+    if in_strides_mem_dims.is_empty() {
+        return Ok(with_strides(logical(&out_mem_strides)));
+    }
+    // :126-142 — carry the single strided dim's stride onto the
+    // output mem dim with the matching left-product
+    let in_strides_mem_dim = in_strides_mem_dims[0];
+    let mut in_product: i64 = 1;
+    for i in 0..=in_strides_mem_dim {
+        in_product *= in_mem_shape[i];
+    }
+    let mut out_product: i64 = 1;
+    let mut boundary = 0usize;
+    while boundary < out_mem_shape.len() {
+        out_product *= out_mem_shape[boundary];
+        if out_product >= in_product {
+            break;
+        }
+        boundary += 1;
+    }
+    // :144-146 — the left-product mismatch: the reference's own
+    // failure
+    if in_product != 1 && in_product != out_product {
+        return Err(PassError {
+            pass: PASS,
+            message: format!(
+                "{PASS}: the GenericReshape {:?} -> {:?} left-product \
+                 mismatch ({in_product} vs {out_product}) — \
+                 inferReshapeOutputStrides declines (reshape_utils.cpp:144-146)",
+                src_ty.shape.raw(),
+                out_ty.shape.raw()
+            ),
+        });
+    }
+    // :148-157 — the strided carry + the compact-left re-derivation
+    if in_product == out_product {
+        out_mem_strides[boundary] = in_mem_strides[in_strides_mem_dim] as i64;
+        let mut ind = boundary as i64 - 1;
+        while ind >= 0 {
+            out_mem_strides[ind as usize] =
+                out_mem_strides[ind as usize + 1] * out_mem_shape[ind as usize + 1];
+            ind -= 1;
+        }
+    }
+    Ok(with_strides(logical(&out_mem_strides)))
 }
 
 /// mlir Value::setType.

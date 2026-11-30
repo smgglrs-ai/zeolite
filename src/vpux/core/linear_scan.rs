@@ -505,7 +505,13 @@ impl LinearScanHandler {
         }
         match self.val_offsets.get(&val) {
             Some(&a) => a,
-            None => panic!("Value was not allocated"),
+            None => panic!(
+                "linear_scan_handler.cpp:80-89 getAddress: the buffer was \
+                 never allocated by the scan (def op {:?} at {:?}, type {:?})",
+                ctx.defining_op(val).map(|d| ctx.op(d).name.op.clone()),
+                ctx.defining_op(val).map(|d| ctx.op(d).loc.clone()),
+                ctx.value_type(val)
+            ),
         }
     }
 

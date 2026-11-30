@@ -106,14 +106,13 @@ fn fuse_constants(ctx: &mut IrContext, task: OpId) -> Result<(), PassError> {
     // (nce_cluster_task.rs `into_frame`: input, weights,
     // weights_sparsity_map, weight_table, output)
     let slots = task_operand_slots(ctx, task);
-    let weight_table = slots.weight_table.ok_or_else(|| PassError {
-        pass: PASS,
-        message: format!(
-            "{PASS}: NCEClusterTask at '{:?}' has no weight table — the fusion \
-             requires one (fuse_constants.cpp:177-180)",
-            ctx.op(task).loc
-        ),
-    })?;
+    // :215-217 — `if (nceOp.getWeightTable() == nullptr) return
+    // mlir::failure();` — a task with NO weight table (the MaxPool
+    // form) declines the fusion (matchAndRewrite failure, the op is
+    // left alone)
+    let Some(weight_table) = slots.weight_table else {
+        return Ok(());
+    };
     let mut pieces: Vec<Option<Piece>> = Vec::new();
     // slot 0: the weight table (:140-147 — "Couldn't find weight table")
     pieces.push(Some(copy_and_declare(ctx, weight_table, "weight table")?));

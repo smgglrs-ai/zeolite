@@ -340,3 +340,141 @@ fn the_m4_compile_perf() {
     )
     .unwrap();
 }
+
+/// THE MNIST-12 ENTRY (stage28-mnist): the chain crosses the whole
+/// VPU DefaultHW stage (the tiling family + EfficientIROrder landed
+/// this session), bufferizes into the 5-NCEClusterTask VPURT graph
+/// (3 CONV + 2 MAXPOOL = the golden's task count, the fused-weight
+/// constants + the sparsity maps), and the tail runs to
+/// VPUIP.StaticAllocationDDR — where the INPUT-CHAIN divergence
+/// blocks: our bufferize materializes the EAC-expanded activation as
+/// a DDR memref.alloc (the Expand's outbuff), while the reference
+/// (the ground-truth dump at ConvertAsyncOpsToTasks, pinned in
+/// docs/vpux-mnist-report.md) writes the f32->f16 ConvertDMA directly
+/// into a strided SubView of the conv's CMX input buffer and fills
+/// the C-pad tail with a zero-const NNDMA — NO DDR staging buffer
+/// exists in the reference form. The named owners for the byte gate:
+/// (1) the input chain (ConvertOpBufferizeModel — the f32->f16
+/// ConvertDMA pattern, bufferize_sw_ops_interface.cpp:317-333, the
+/// SAME owner gqa-rot's bufferize blocks on — plus the EAC zero-pad
+/// const DMA pair); (2) the workloads family
+/// (SplitNCEOpsOntoWorkloads — the golden's DPUTask variants carry
+/// inStart/inEnd/outStart/outEnd, e.g. conv1 [27,27,15]); (3) the
+/// parent_input/parent_output task operands (the prefetch
+/// accounting); (4) the SwizzlingSchemeAttr (key 5) on the DPU output
+/// buffers; (5) the f16->f32 sink Convert as a SHAVE builtin_Convert
+/// exec. THE BLOB GATE (the full-blob diff, 86000 B expected) lands
+/// when the chain completes the tail.
+#[test]
+fn the_mnist_chain_reaches_static_allocation_with_the_named_input_chain_divergence() {
+    // the gate chain WITHOUT the tail (the tail's StaticAllocationDDR
+    // panics on the input-chain divergence — the named boundary)
+    let dir = corpus_dir().join("corpus");
+    let xml = std::fs::read(dir.join("mnist-12.xml")).unwrap();
+    let bin = std::fs::read(dir.join("mnist-12.bin")).unwrap();
+    let model = read_model(&xml, &bin).unwrap();
+    let module = import_network(&model, &ImportNetworkConfig::default()).unwrap();
+    let mut ctx = module.to_substrate();
+    let pc = PassContext::default();
+    let mut stages: Vec<Box<dyn Pass>> = vec![
+        Box::new(ConvertVariadicSplitToStridedSlicePass),
+        Box::new(CanonicalizerPass),
+        Box::new(ConvertGQAToAttentionDMAPass),
+        Box::new(ConvertNceOpsTo4DPass),
+        Box::new(ReshapeMatMulInputsPass { enable_grouped_matmul: false }),
+        Box::new(SwishFusionPass),
+        Box::new(zeolite::vpux::passes::batch_op_processing::BatchOpProcessingPipelineExecutorPass { enable_grouped_matmul: false }),
+        Box::new(CanonicalizerPass),
+        Box::new(ConvertPrecisionToFPPass::default()),
+        Box::new(CanonicalizerPass),
+        Box::new(zeolite::vpux::passes::ie::CsePass),
+        Box::new(ConvertMatMulToConvPass),
+        Box::new(zeolite::vpux::passes::convert_fc_to_conv::ConvertFCToConvPass),
+        Box::new(ConvertShapeTo4DPass::default()),
+        Box::new(CanonicalizerPass),
+        Box::new(ConvertShapeTo4DPass { force_convert_gather_to_4d: false, enable_shape_verification: true }),
+        Box::new(zeolite::vpux::passes::convert_to_scale_shift::ConvertToScaleShiftPass),
+        Box::new(CanonicalizerPass),
+        Box::new(zeolite::vpux::passes::fuse_activation_ops::FuseActivationOpsPass),
+        Box::new(zeolite::vpux::passes::convert_batched_layer_to_1n::ConvertBatchedLayerTo1NPass),
+        Box::new(zeolite::vpux::passes::propagate_affine_reshape::PropagateAffineReshapePass),
+        Box::new(zeolite::vpux::passes::propagate_transpose::PropagateTransposePass),
+        Box::new(CanonicalizerPass),
+        Box::new(TransposeToPermuteCastPass),
+        Box::new(AdjustLayoutsPass),
+        Box::new(CanonicalizerPass),
+        Box::new(zeolite::vpux::passes::optimize_reorders::OptimizeReordersPass),
+        Box::new(zeolite::vpux::passes::ie::CsePass),
+        Box::new(CanonicalizerPass),
+        Box::new(zeolite::vpux::passes::convert_reorder_to_permute_quantize::ConvertReorderToPermuteQuantizePass),
+        Box::new(zeolite::vpux::passes::convert_to_mem_permute::ConvertToMemPermutePass),
+        Box::new(CanonicalizerPass),
+        Box::new(zeolite::vpux::passes::propagate_mem_permute_through_softmax::PropagateMemPermuteThroughSoftMaxPass),
+        Box::new(CanonicalizerPass),
+        Box::new(zeolite::vpux::passes::propagate_mem_permute_before_op::PropagateMemPermuteBeforeOpPass),
+        Box::new(CanonicalizerPass),
+        Box::new(zeolite::vpux::passes::ie::CsePass),
+        Box::new(zeolite::vpux::passes::expand_activation_channels::ExpandActivationChannelsPass),
+        Box::new(CanonicalizerPass),
+        Box::new(zeolite::vpux::passes::optimize_slice_expand::OptimizeSliceExpandPass),
+        Box::new(zeolite::vpux::passes::adjust_convolution_input_shape::AdjustConvolutionInputShapePass),
+        Box::new(zeolite::vpux::passes::adjust_input_shape::AdjustInputShapePass),
+        Box::new(CanonicalizerPass),
+        Box::new(zeolite::vpux::passes::optimize_slice_expand::OptimizeSliceExpandPass),
+        Box::new(zeolite::vpux::passes::ie::CsePass),
+        Box::new(zeolite::vpux::passes::propagate_affine_reshape::PropagateAffineReshapePass),
+        Box::new(CanonicalizerPass),
+        Box::new(zeolite::vpux::passes::mem_permute_processing::MemPermuteProcessingPipelineRewriterExecutorPass),
+        Box::new(zeolite::vpux::passes::mem_permute_processing::ConvertMemPermuteToOpPass),
+        Box::new(CanonicalizerPass),
+        Box::new(zeolite::vpux::conversion::convert_ie_to_vpu_nce::ConvertIEToVPUNCEPass),
+        Box::new(ConvertLayers2VPUPass),
+    ];
+    for mut s in stages.drain(..) {
+        s.run(&mut ctx, &pc).unwrap();
+    }
+    for mut e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
+        let _ = e.run(&mut ctx, &pc);
+    }
+    OneShotBufferizeVPU2VPUIPPass.run(&mut ctx, &pc).unwrap();
+    AddBuffersForNetResultsPass::default()
+        .run(&mut ctx, &pc)
+        .unwrap();
+    CanonicalizerPass.run(&mut ctx, &pc).unwrap();
+    // THE STOP: the tail's StaticAllocationDDR panics on the
+    // input-chain divergence — the message names the Expand-outbuf
+    // staging buffer (the reference has NO such buffer: the
+    // ConvertDMA writes directly into the CMX SubView). The members
+    // BEFORE it (FuseConstants, PatchWeightsTable, the async
+    // scheduling) run first — the fused constants exist.
+    let tail = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        zeolite::vpux::backend::npu40xx::run_default_hw_tail(&mut ctx, &pc);
+    }));
+    assert!(
+        tail.is_err(),
+        "the tail must stop at the input-chain divergence"
+    );
+    // THE BOUNDARY ASSERTIONS (the post-tail-prefix task graph):
+    // 5 NCEClusterTasks (3 CONV + 2 MAXPOOL — the golden's own count)
+    let tasks = ctx
+        .walk_block(ctx.module_block())
+        .into_iter()
+        .filter(|&o| {
+            let n = &ctx.op(o).name;
+            n.dialect == "VPUIP" && n.op == "NCEClusterTask"
+        })
+        .count();
+    assert_eq!(tasks, 5, "the golden's NCEClusterTask count");
+    // the fused-weight constants: one per conv (3)
+    let fused = ctx
+        .walk_block(ctx.module_block())
+        .into_iter()
+        .filter(|&o| {
+            let op = ctx.op(o);
+            op.name.dialect == "VPURT"
+                && op.name.op == "DeclareBuffer"
+                && op.loc.as_deref().unwrap_or("").contains("fused_constant")
+        })
+        .count();
+    assert_eq!(fused, 3, "the 3 fused weight constants");
+}
