@@ -43,6 +43,7 @@ pub mod convert_precision_to_fp;
 pub mod convert_reorder_to_permute_quantize;
 pub mod convert_shape_to_4d;
 pub mod convert_to_mem_permute;
+pub mod convert_to_scale_shift;
 pub mod drivers;
 pub mod expand_activation_channels;
 pub mod ie;

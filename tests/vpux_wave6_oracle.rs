@@ -113,6 +113,10 @@ fn stages() -> Vec<(&'static str, Box<dyn Pass>)> {
             }),
         ),
         (
+            "13b-convert-to-scale-shift",
+            Box::new(zeolite::vpux::passes::convert_to_scale_shift::ConvertToScaleShiftPass),
+        ),
+        (
             "14-propagate-affine-reshape",
             Box::new(zeolite::vpux::passes::propagate_affine_reshape::PropagateAffineReshapePass),
         ),

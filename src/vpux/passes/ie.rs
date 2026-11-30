@@ -1018,10 +1018,16 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
             "IE.convert-grn-to-normalize-l2",
             "dialect/IE/transforms/passes/convert_grn_to_normalize_l2.cpp",
         ),
-        (
-            "IE.convert-to-scale-shift",
-            "dialect/IE/transforms/passes/convert_to_scale_shift.cpp",
-        ),
+    ] {
+        v.push(gap(id, cite));
+    }
+    // the trace's member 143 — ConvertToScaleShift (the mnist route: the
+    // conv-bias Adds become ScaleShift; the member-144 Canonicalizer's
+    // FuseConvAndBias then folds them into the convs' bias operands)
+    v.push(pass(
+        crate::vpux::passes::convert_to_scale_shift::ConvertToScaleShiftPass,
+    ));
+    for (id, cite) in [
         (
             "IE.resolve-scatter-update-by-transpose",
             "dialect/IE/transforms/passes/resolve_scatter_update_by_transpose.cpp",

@@ -156,6 +156,7 @@ fn run_ie_translated_subset(ctx: &mut IrContext) {
             force_convert_gather_to_4d: false,
             enable_shape_verification: true,
         }),
+        Box::new(zeolite::vpux::passes::convert_to_scale_shift::ConvertToScaleShiftPass),
         // AdjustLayout entry (:222) — propagate-affine-reshape (the
         // SwapMVNWithTranspose head member is a corpus no-op: no MVN)
         Box::new(zeolite::vpux::passes::propagate_affine_reshape::PropagateAffineReshapePass),
@@ -264,16 +265,16 @@ fn convertible_entries_pin_the_vpu_inventory() {
         // the two reorders that survive the canonicalizer's const folds
         // (canon-tail RO 5→2) become MemPermutes; the Convolution28
         // input reorder and the Pooling160 output reorder.
-        // dump-derived round 2: the FC route — VPU.Convolution 3 (the
-        // FC conv joins the two native convs; the reference dump's
-        // composition), VPU.Add 2 (the fc-bias Add absorbed into the
-        // FullyConnected at the PostImport canon), MemPermute 4 (the
-        // conv surface's reorder chains; the reference collapses them
-        // to PermuteCast+Slice in the untranslated tail)
+        // dump-derived round 2 + the ScaleShift route: VPU.Convolution 3
+        // (the FC conv joins the two native convs) and NO VPU.Add — the
+        // conv-bias Adds became ScaleShift (member 143) then folded into
+        // the convs' bias operands (FuseConvAndBias) — the dump's form;
+        // MemPermute 4 (the reference collapses them to PermuteCast+
+        // Slice in the untranslated tail); the 2 ReLUs remain (the
+        // post_op fusion is gated on the PPE post-op callback)
         (
             "mnist-12",
             &[
-                ("VPU.Add", 2),
                 ("VPU.AffineReshape", 2),
                 ("VPU.Convolution", 3),
                 ("VPU.MaxPool8", 2),

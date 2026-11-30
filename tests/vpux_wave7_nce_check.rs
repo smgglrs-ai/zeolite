@@ -94,6 +94,10 @@ fn to_vpu_dialect(name: &str) -> Option<IrContext> {
             force_convert_gather_to_4d: false,
             enable_shape_verification: true,
         }),
+        // the trace's member 143 — ConvertToScaleShift (the conv-bias
+        // Adds become ScaleShift; the next canonicalizer's FuseConvAndBias
+        // folds them into the convs' bias operands — the dump's form)
+        Box::new(zeolite::vpux::passes::convert_to_scale_shift::ConvertToScaleShiftPass),
         Box::new(CanonicalizerPass),
         Box::new(TransposeToPermuteCastPass),
         Box::new(AdjustLayoutsPass),
@@ -150,6 +154,10 @@ fn convert_ie_to_vpu_nce_is_a_corpus_no_op() {
                 force_convert_gather_to_4d: false,
                 enable_shape_verification: true,
             }),
+            // the trace's member 143 — ConvertToScaleShift (the conv-bias
+            // Adds become ScaleShift; the next canonicalizer's
+            // FuseConvAndBias folds them into the convs' bias operands)
+            Box::new(zeolite::vpux::passes::convert_to_scale_shift::ConvertToScaleShiftPass),
             Box::new(CanonicalizerPass),
             Box::new(TransposeToPermuteCastPass),
             Box::new(AdjustLayoutsPass),
@@ -419,6 +427,10 @@ fn stage_2a_expansion_flips_the_nce_no_op() {
                 force_convert_gather_to_4d: false,
                 enable_shape_verification: true,
             }),
+            // the trace's member 143 — ConvertToScaleShift (the conv-bias
+            // Adds become ScaleShift; the next canonicalizer's
+            // FuseConvAndBias folds them into the convs' bias operands)
+            Box::new(zeolite::vpux::passes::convert_to_scale_shift::ConvertToScaleShiftPass),
             Box::new(CanonicalizerPass),
             Box::new(TransposeToPermuteCastPass),
             Box::new(AdjustLayoutsPass),
@@ -491,6 +503,10 @@ fn stage_2a_expansion_flips_the_nce_no_op() {
                 force_convert_gather_to_4d: false,
                 enable_shape_verification: true,
             }),
+            // the trace's member 143 — ConvertToScaleShift (the conv-bias
+            // Adds become ScaleShift; the next canonicalizer's
+            // FuseConvAndBias folds them into the convs' bias operands)
+            Box::new(zeolite::vpux::passes::convert_to_scale_shift::ConvertToScaleShiftPass),
             Box::new(CanonicalizerPass),
             Box::new(TransposeToPermuteCastPass),
             Box::new(AdjustLayoutsPass),
@@ -536,15 +552,45 @@ fn stage_2a_expansion_flips_the_nce_no_op() {
             "mnist-12 carries no VPU.NCEConvolution — the stage-2a expansion did not unlock the convs (left: {inv:?})"
         );
         assert_eq!(conv_left, 0, "an unconverted VPU.Convolution remains");
-        // the pools convert too: 2 conv + 2 pool + 1 eltwise = 5 NCE ops,
-        // matching the golden blob's 5 DPU tasks (task.dpu.invariant)
+        // DUMP-DERIVED ROUND 2 — THE COMPOSITION GATE (the mission's
+        // real one): the reference dump's NCE composition is 3 conv + 2
+        // pool (the FC as a conv, the Adds as conv biases) — the exact
+        // classes, not just the count (5 = the golden blob's DPU tasks).
+        // The Adds are GONE (ConvertToScaleShift + the FuseConvAndBias
+        // canonicalization folded them into the convs' bias operands);
+        // the two ReLUs remain VPU.ReLU (the reference fuses them as
+        // post_op=#IE.Relu in the AdjustForVU executor — gated on the
+        // untranslated PPE post-op callback in the conversion tree, the
+        // named residual).
         let nce_pool = inv.get("VPU.NCEMaxPool").copied().unwrap_or(0);
         assert_eq!(nce_pool, 2, "the mnist pools must convert to NCEMaxPool");
+        assert_eq!(nce_conv, 3, "the dump's 3-conv composition");
+        assert_eq!(
+            inv.get("VPU.Add").copied().unwrap_or(0),
+            0,
+            "the Adds must be folded as the convs' bias operands (the dump's form)"
+        );
+        assert_eq!(
+            inv.get("VPU.MatMul").copied().unwrap_or(0),
+            0,
+            "the FC must be the 3rd conv (the dump's form)"
+        );
         assert_eq!(
             nce_conv + nce_pool + inv.get("VPU.NCEEltwise").copied().unwrap_or(0),
             5,
             "mnist-12 must carry exactly 5 NCE ops (the golden blob's DPU task count)"
         );
+        // every NCEConvolution carries the folded bias operand (the
+        // reference's 3-operand conv form)
+        for &op in ctx.walk_block(ctx.module_block()).iter() {
+            if ctx.op(op).name == OpName::new("VPU", "NCEConvolution") {
+                assert_eq!(
+                    ctx.op(op).operands.len(),
+                    3,
+                    "the dump's convs carry input+filter+bias (the KG table is operand 3)"
+                );
+            }
+        }
 
         // THE KG WEIGHT-TABLE BYTE CHECK (the mission's stage-2a gate):
         // every NCEConvolution carries the legacy KG table — the

@@ -99,6 +99,7 @@ fn to_vpu_dialect(name: &str) -> Option<IrContext> {
             force_convert_gather_to_4d: false,
             enable_shape_verification: true,
         }),
+        Box::new(zeolite::vpux::passes::convert_to_scale_shift::ConvertToScaleShiftPass),
         Box::new(zeolite::vpux::passes::propagate_affine_reshape::PropagateAffineReshapePass),
         Box::new(CanonicalizerPass),
         Box::new(TransposeToPermuteCastPass),

@@ -182,6 +182,13 @@ fn translated_stages() -> Vec<Stage> {
             }),
         },
         Stage {
+            // the trace's member 143 — ConvertToScaleShift (dump-derived
+            // round 2: the conv-bias Adds become ScaleShift; the next
+            // canonicalizer's FuseConvAndBias folds them into the convs)
+            name: "ConvertToEfficientOps: convert-to-scale-shift",
+            pass: Box::new(zeolite::vpux::passes::convert_to_scale_shift::ConvertToScaleShiftPass),
+        },
+        Stage {
             // pipelines.cpp:222 — propagate-affine-reshape, the first
             // AdjustLayout member (wave 6)
             name: "AdjustLayout: propagate-affine-reshape",
@@ -631,7 +638,10 @@ fn zattn_and_mnist_translated_stage_deltas() {
             // broadcast -> SW SameAny -> untouched
             "optimize-reorders",
             "mnist-12",
-            "",
+            // round 2 + the ScaleShift route: the bias-folded convs'
+            // reorder chains (the conv filter/bias const reorders fold
+            // at the next canonicalizer) — 2 absorbed
+            "IE.Reorder: 6->4",
         ),
         (
             // the GQA chain's output Transpose died at the AdjustLayout
@@ -710,6 +720,25 @@ fn zattn_and_mnist_translated_stage_deltas() {
             "IE.Reorder: 3->2",
         ),
         (
+            // the mnist convert-to-scale-shift (trace member 143): the
+            // two conv-bias Adds become ScaleShift (the dump's form; the
+            // AdjustLayout canonicalizer's FuseConvAndBias then folds
+            // them into the convs' bias operands)
+            "ConvertToEfficientOps: convert-to-scale-shift",
+            "mnist-12",
+            "IE.Add: 2->0, IE.ScaleShift: 0->2",
+        ),
+        (
+            // the mnist AdjustLayout canonicalizer after
+            // propagate-transpose: FuseConvAndBias (convolution_utils.cpp:
+            // 296-445) folds the two ScaleShifts into the convs' bias
+            // operands — the reference's member-144 form (this list's
+            // next canonicalizer site after member 143)
+            "AdjustLayout: post-propagate-transpose canonicalizer",
+            "mnist-12",
+            "IE.ScaleShift: 2->0",
+        ),
+        (
             // the mnist member-94 canonicalizer (dump-derived round 2):
             // the greedy driver's trivially-dead erasure — the 6 dead
             // f32 originals the convert-precision pass left (the dialect
@@ -732,13 +761,13 @@ fn zattn_and_mnist_translated_stage_deltas() {
             "IE.Convolution: 2->3, IE.FullyConnected: 1->0, IE.Reshape: 0->2",
         ),
         (
-            // the mnist AdjustLayout tail canonicalizer (dump-derived
-            // round 2): two const-input reorder folds (reorder.cpp:78-82)
-            // — the FC conv's filter/bias reorder chains fold their const
-            // operands -> RO 6->4
+            // the mnist AdjustLayout tail canonicalizer (round 2 + the
+            // ScaleShift route): the const-input reorder folds moved to
+            // the optimize-reorders site (the conv chains re-formed);
+            // nothing left to fold here
             "AdjustLayout: tail canonicalizer",
             "mnist-12",
-            "IE.Reorder: 6->4",
+            "",
         ),
         (
             // the gqa AdjustLayout tail CSE (wave 6): two of the six
@@ -804,8 +833,9 @@ fn pinned_pipeline_reaches_the_recorded_gaps_in_order() {
     // THE DUMP-DERIVED ROUND 2 (2026-11-30): the member-17 PostImport
     // canonicalizer gap becomes a PASS (its MatMul canonicalization
     // creates the FCs) + the trace's member-81/85/94 canonicalizer
-    // sites + ConvertFCToConv (member 106) = 41
-    assert_eq!(translated, 41, "the translated subset shrank");
+    // sites + ConvertFCToConv (member 106) = 41; + ConvertToScaleShift
+    // (member 143, the round-2 ScaleShift route) = 42
+    assert_eq!(translated, 42, "the translated subset shrank");
     // the pinned prefix order (NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198)
     assert_eq!(
         &names[..4],
