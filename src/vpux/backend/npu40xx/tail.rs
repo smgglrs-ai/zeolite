@@ -461,7 +461,12 @@ mod tests {
             // classification still resolves them (LoudGap)
             let _ = covered;
         }
-        assert_eq!(members.len(), 91);
+        // 91 (the wave-6 pin) + the stage27-m4fin sparsity/SE members:
+        // +2 SE-ptrs gaps, +1 PropagateSparsityCompression,
+        // +1 UngroupBufferSection, +1 ComputeSESizes (pre-FuseConsts),
+        // +1 FlattenSparseWeightsTypes, +1 ComputeSESizes (post),
+        // +1 AdjustInputDataForExplicitSETable
+        assert_eq!(members.len(), 99);
         // the two io-DMA members are TRANSLATED (no longer gaps)
         let io_dma: Vec<&str> = members
             .iter()

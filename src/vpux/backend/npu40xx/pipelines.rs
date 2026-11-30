@@ -21,8 +21,13 @@
 //! - enableSegmentedDmaFusion = false (NPU40XX/core/pipelines_options.hpp:43-44)
 //! - enableCompressWeightsBTC = false (NPU40XX VPUIP passes.hpp:44-45)
 //! - linearizeSchedule = false (VPUIP passes.hpp, DefaultHWOptionsDialectBase)
-//! - enableSEPtrsOperations / weights/activation sparsity = false
-//!   (the DefaultHW defaults; SE/sparsity pipelines are opt-in)
+//! - enableSEPtrsOperations / weights/activation sparsity — THE
+//!   CORRECTED RESOLUTION (stage27-sparse + this session): weights
+//!   sparsity TRUE (public_options.hpp:66-67 cl::init(true)), SE ptrs
+//!   TRUE (arch >= NPU40XX), activation sparsity "auto" = enabled
+//!   (sparsity_utils.cpp:50-54) — the sparsity/SE members RUN (the
+//!   golden blob's packed constant is the empirical proof); the SE
+//!   table members are corpus no-ops (no storage-element forms)
 //! - enableIntermediateBufferOutput = false
 //! - isOutliningEnabled(options) → the inlining branch is TAKEN
 //!   (outlining off by default) → isInliningRequired = true →
@@ -68,6 +73,23 @@ pub struct Arch40xxDefaultHwOptions {
     pub linearize_schedule: bool,
     /// core:111, init(false)
     pub enable_profiling: bool,
+    /// core/public_options.hpp:66-67 `enableWeightsSparsity`,
+    /// cl::init(true) — DefaultHWOptionsBase inherits PublicOptions.
+    /// THE CORRECTED RESOLUTION (the stage27-sparse finding): the
+    /// backend-side sparsity members (PropagateSparsityCompression,
+    /// UngroupBufferSection, FlattenSparseWeightsTypes — NPU40XX
+    /// pipelines.cpp:79-87/:173-175) RUN on the golden config.
+    pub enable_weights_sparsity: bool,
+    /// core/public_options.hpp:69-70 `enableSEPtrsOperations` —
+    /// getDefaultEnableSEPtrsOperations: TRUE for arch >= NPU40XX
+    /// (the golden's own config dump: EnableSEPtrsOperations : true).
+    pub enable_se_ptrs_operations: bool,
+    /// core/public_options.hpp:45-47 `enableActivationSparsity`,
+    /// cl::init("auto") — isActSparsityEnabled("auto") = TRUE
+    /// (sparsity_utils.cpp:50-54: AUTO counts as enabled), the golden
+    /// config's form (the ComputeSESizes members at pipelines.cpp:
+    /// 107-109/:176-178 run).
+    pub enable_activation_sparsity: bool,
 }
 
 /// utils/options.hpp:22 `WorkloadManagementMode`.
@@ -88,6 +110,9 @@ impl Default for Arch40xxDefaultHwOptions {
             enable_compress_weights_btc: false,
             linearize_schedule: false,
             enable_profiling: false,
+            enable_weights_sparsity: true,
+            enable_se_ptrs_operations: true,
+            enable_activation_sparsity: true,
         }
     }
 }
@@ -168,6 +193,34 @@ pub fn build_vpuip_default_hw_pipeline_40xx(
         "VPUIP.SetMemorySpace",
         "dialect/VPUIP/transforms/passes/set_memory_space.cpp",
     ));
+    // :75-77 — the SE-ptrs pair (enableSEPtrsOperations = true for
+    // NPU40XX, public_options.hpp:69-70 + getDefaultEnableSEPtrsOperat
+    // ions: arch >= NPU40XX). Corpus no-ops: no storage-element table
+    // exists on any corpus entry (the SE forms ride the act-sparsity
+    // conversion the corpus never fires — the wave-7 derivations).
+    v.push(gap(
+        "VPUIP.ComputeSEBasePtrs",
+        "dialect/VPUIP/transforms/passes/compute_se_base_ptrs.cpp — enableSEPtrsOperations=true (NPU40XX default); corpus no-op (no SE tables)",
+    ));
+    v.push(gap(
+        "VPUIP.ConvertSETablesToConstants",
+        "dialect/VPUIP/transforms/passes/convert_se_tables_to_constants.cpp — enableSEPtrsOperations=true; corpus no-op (no SE tables)",
+    ));
+    // :79-81 — PropagateSparsityCompression (enableWeightsSparsity =
+    // true, the corrected resolution — TRANSLATED, the stage27-m4fin
+    // session: the compression scheme stamped onto the sparsified
+    // const + the down chains)
+    v.push(BackendEntry::Pass(Box::new(
+        crate::vpux::backend::vpux_ip::propagate_sparsity_compression::PropagateSparsityCompressionPass,
+    )));
+    // :83-87 — the ungroup-buffer-section rewriter (enableWeightsSpa
+    // rsity || act sparsity || SE ptrs — all true on the golden
+    // config; TRANSLATED, corpus-scoped: the grouped weight Copy
+    // decomposes into the per-component Copies and the NCE task's
+    // UngroupSparseBuffer operands resolve to them)
+    v.push(BackendEntry::Pass(Box::new(
+        crate::vpux::backend::vpux_ip::ungroup_sparse_buffers::UngroupSparseBuffersPass,
+    )));
     // :97-100 — OptimizeDMACopies + the optimize-copies sub-pipeline
     v.push(gap(
         "VPUIP.OptimizeDMACopies",
@@ -211,6 +264,12 @@ pub fn build_vpuip_default_hw_pipeline_40xx(
     v.push(gap(
         "VPUIP.ConvWeightsCompression",
         "dialect/VPUIP/transforms/passes/conv_weights_compression.cpp",
+    ));
+    // :107-109 — ComputeSESizes(onlyInputsConcatOverC=true) under
+    // isActSparsityEnabled("auto") = true; corpus no-op (no SE forms)
+    v.push(gap(
+        "VPUIP.ComputeSESizes",
+        "dialect/VPUIP/transforms/passes/compute_se_sizes.cpp (onlyInputsConcatOverC=true) — act sparsity auto=enabled; corpus no-op (no SE forms)",
     ));
     v.push(gap(
         "VPUIP.FuseConstants",
@@ -296,6 +355,23 @@ pub fn build_vpuip_default_hw_pipeline_40xx(
     v.push(gap(
         "VPUIP.ComputeHaloRegionForDPUTaskOp",
         "dialect/VPUIP/transforms/passes/compute_halo_region_for_dpu_task_op.cpp",
+    ));
+    // :173-175 — FlattenSparseWeightsTypes (enableWeightsSparsity =
+    // true, the corrected resolution — TRANSLATED, the stage27-m4fin
+    // session: the sparse-typed weight-path values flatten to the u8
+    // byte form)
+    v.push(BackendEntry::Pass(Box::new(
+        crate::vpux::backend::vpux_ip::flatten_sparse_weights_types::FlattenSparseWeightsTypesPass,
+    )));
+    // :176-178 — ComputeSESizes(onlyInputsConcatOverC=false) + :180-182
+    // AdjustInputDataForExplicitSETable (SE ptrs on); corpus no-ops
+    v.push(gap(
+        "VPUIP.ComputeSESizes",
+        "dialect/VPUIP/transforms/passes/compute_se_sizes.cpp (onlyInputsConcatOverC=false, the second NPU40XX slot) — corpus no-op (no SE forms)",
+    ));
+    v.push(gap(
+        "VPUIP.AdjustInputDataForExplicitSETable",
+        "dialect/VPUIP/transforms/passes/adjust_input_data_for_explicit_se_table.cpp — enableSEPtrsOperations=true; corpus no-op (no SE tables)",
     ));
     // :224-239 — sparsity/SE/swizzling resolve/DMA unrolling
     v.extend(vpip::build_dma_unrolling_pipeline());

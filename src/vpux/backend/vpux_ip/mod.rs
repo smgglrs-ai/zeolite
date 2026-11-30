@@ -31,11 +31,14 @@ pub mod barrier_optimization;
 pub mod convert_async_ops_to_tasks;
 pub mod convert_copy_to_dma;
 pub mod feasible_allocation;
+pub mod flatten_sparse_weights_types;
 pub mod fuse_last_copy;
 pub mod ops;
 pub mod optimize_async_deps;
 pub mod pipelines;
+pub mod propagate_sparsity_compression;
 pub mod static_allocation;
+pub mod ungroup_sparse_buffers;
 
 pub use add_copy_between_swkernels_and_network_io::AddCopyBetweenSWKernelsAndNetworkIOPass;
 pub use convert_copy_to_dma::ConvertTransferOpsToDMAsPass;

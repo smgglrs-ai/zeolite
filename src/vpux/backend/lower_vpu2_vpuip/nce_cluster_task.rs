@@ -135,21 +135,67 @@ struct KernelFrame {
     kernel_padding: Vec<i64>,
 }
 
-/// createNCEClusterTask's `getIndividualBuffers` (:267-279) for the
-/// weights operand: a GroupSparseBuffer producer is ungrouped into
-/// (data, sparsityMap); a plain value passes through.
+/// createNCEClusterTask's `getIndividualBuffers` (:245-256, :261-262):
+/// a SparseBuffer-typed value is wrapped in an `UngroupSparseBufferOp`
+/// and the task takes the (data, sparsityMap) components; a plain
+/// value passes through. On this substrate the "SparseBuffer type" of
+/// a value is carried by its producer: a GroupSparseBuffer result, or
+/// a Copy/NNDMA result whose input chain roots at a GroupSparseBuffer
+/// (the bufferization's copy of the grouped value — the type-based
+/// check mapped to the substrate's producer-chain convention).
 fn ungroup_sparse_weights(
     ctx: &mut IrContext,
     weights: ValueId,
 ) -> (Option<ValueId>, Option<ValueId>) {
-    if let Some(def) = ctx.defining_op(weights) {
-        if ctx.op(def).name == OpName::new("VPUIP", "GroupSparseBuffer") {
-            let data = ctx.op(def).operands[0];
-            let map = ctx.op(def).operands[1];
-            return (Some(data), Some(map));
-        }
+    if let Some(group) = sparse_group_producer(ctx, weights) {
+        // VPUIP::UngroupSparseBufferOp::create(rewriter, loc, value)
+        // — the component accessor over the grouped value; the results
+        // carry the group's component types in the VALUE's memory kind
+        // (the SparseBufferType's data/sparsity_map fields)
+        let val_ty = ctx.value(weights).ty.clone();
+        let data_ty = ctx.value(ctx.op(group).operands[0]).ty.clone();
+        let map_ty = ctx.value(ctx.op(group).operands[1]).ty.clone();
+        let data_ty = NdType {
+            mem_kind: val_ty.mem_kind,
+            ..data_ty
+        };
+        let map_ty = NdType {
+            mem_kind: val_ty.mem_kind,
+            ..map_ty
+        };
+        let anchor = ctx.defining_op(weights).expect("grouped value has a producer");
+        let ungroup = crate::vpux::ir::create_op_at(
+            ctx,
+            OpName::new("VPUIP", "UngroupSparseBuffer"),
+            vec![weights],
+            vec![data_ty, map_ty],
+            ctx.op(anchor).loc.clone(),
+            InsertPos::After(anchor),
+        );
+        let data = ctx.op(ungroup).results[0];
+        let map = ctx.op(ungroup).results[1];
+        return (Some(data), Some(map));
     }
     (Some(weights), None)
+}
+
+/// The producer chain rooting a value at a GroupSparseBuffer: the
+/// group itself, or a Copy/NNDMA over a grouped input (the substrate
+/// form of `isa<SparseBufferType>(value.getType())` — the copy keeps
+/// the grouped type in the reference).
+fn sparse_group_producer(ctx: &IrContext, mut v: ValueId) -> Option<OpId> {
+    loop {
+        let def = ctx.defining_op(v)?;
+        let n = &ctx.op(def).name;
+        if n.dialect == "VPUIP" && n.op == "GroupSparseBuffer" {
+            return Some(def);
+        }
+        if n.dialect == "VPUIP" && (n.op == "Copy" || n.op == "NNDMA") {
+            v = ctx.op(def).operands[0];
+            continue;
+        }
+        return None;
+    }
 }
 
 /// createNCEClusterTask (:243-331) — the op creation over the params.
