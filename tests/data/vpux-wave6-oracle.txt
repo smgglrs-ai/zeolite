@@ -29,10 +29,21 @@
 # qk/pv IC-pad blocker RESOLVED at 23g (the non-const
 # concatWithZeroConst path; 2 Concats = the reference's count) and
 # the H/W wrap lands at 23j (AR 31->65, the reference's +34).
-# 24 on zdec2 STAGE-FAILS at PermuteQuantizeToNCEPermute (a
-# cross-tree conversion/ gap — the reference's own tail eliminates
-# the 2 PQs before ConvertIEToVPUNCE; the round-5 residual list
-# owns the remaining MP 6->2 / PQ 2->0 / AR 59->43 collapse).
+# THE DUMP-DERIVED ROUND 5 stage: 23d5 (member 265
+# PropagateMemPermuteBeforeOp — the PQ-ELIMINATION ROUTE: the 2 qk
+# MP->AR->PQ chains become MP->AR->PC, PQ 2->0 / PC 31->33, the
+# reference's exact member-265 exit numbers (the live pair
+# docs/data/zdec2-PropagateMemPermuteBeforeOp-{BEFORE,AFTER}.ir).
+# 24 on zdec2 now CONVERTS (15 VPU.NCEConvolution + 4 VPU.NCEEltwise,
+# no STAGE-FAILED — the PermuteQuantizeToNCEPermute blocker is
+# dissolved; the reference's 13+4 and the exit MP 2/PC 37 forms are
+# owned by the upstream order-annotation divergence: our pv convs
+# carry NCHW where the reference carries NHWC from member 258's own
+# BEFORE — the round-6 head item; the MemPermuteProcessing passes
+# (members 291-294) are translated + unit-gated in
+# mem_permute_processing.rs but NOT yet wired for exactly that
+# reason). 25 still fails at the pre-existing IE.ShapeCast rename
+# (cross-tree).
 #
 # 25-convert-layers-to-vpu: a STAGE-FAILED line is a recorded cross-tree
 # gap (the conversion/ backend the parallel agent owns — zdec2's
@@ -88,19 +99,21 @@
 23b-canon-positioning: IE.Add=4 IE.AffineReshape=31 IE.Convolution=17 IE.Gather=1 IE.MemPermute=6 IE.Multiply=2 IE.PermuteCast=31 IE.PermuteQuantize=2 IE.RoPE=4 IE.ShapeCast=4 IE.SoftMax=2 IE.Split=2 IE.Swish=2 const.Declare=15 
 23c-propagate-mem-permute-through-softmax: IE.Add=4 IE.AffineReshape=31 IE.Convolution=17 IE.Gather=1 IE.MemPermute=6 IE.Multiply=2 IE.PermuteCast=31 IE.PermuteQuantize=2 IE.RoPE=4 IE.ShapeCast=4 IE.SoftMax=2 IE.Split=2 IE.Swish=2 const.Declare=15 
 23d-canon-positioning2: IE.Add=4 IE.AffineReshape=31 IE.Convolution=17 IE.Gather=1 IE.MemPermute=6 IE.Multiply=2 IE.PermuteCast=31 IE.PermuteQuantize=2 IE.RoPE=4 IE.ShapeCast=4 IE.SoftMax=2 IE.Split=2 IE.Swish=2 const.Declare=15 
-23e-canon-positioning3: IE.Add=4 IE.AffineReshape=31 IE.Convolution=17 IE.Gather=1 IE.MemPermute=6 IE.Multiply=2 IE.PermuteCast=31 IE.PermuteQuantize=2 IE.RoPE=4 IE.ShapeCast=4 IE.SoftMax=2 IE.Split=2 IE.Swish=2 const.Declare=15 
-23f-cse-positioning: IE.Add=4 IE.AffineReshape=31 IE.Convolution=17 IE.Gather=1 IE.MemPermute=6 IE.Multiply=2 IE.PermuteCast=31 IE.PermuteQuantize=2 IE.RoPE=4 IE.ShapeCast=4 IE.SoftMax=2 IE.Split=2 IE.Swish=2 const.Declare=15 
-23g-expand-activation-channels: IE.Add=4 IE.AffineReshape=31 IE.Concat=2 IE.Convolution=17 IE.Expand=12 IE.Gather=1 IE.MemPermute=6 IE.Multiply=2 IE.PermuteCast=31 IE.PermuteQuantize=2 IE.RoPE=4 IE.ShapeCast=4 IE.Slice=6 IE.SoftMax=2 IE.Split=2 IE.Swish=2 const.Declare=17 
-23h-canon-expansion: IE.Add=4 IE.AffineReshape=31 IE.Concat=2 IE.Convolution=17 IE.Expand=12 IE.Gather=1 IE.MemPermute=6 IE.Multiply=2 IE.PermuteCast=31 IE.PermuteQuantize=2 IE.RoPE=4 IE.ShapeCast=4 IE.Slice=6 IE.SoftMax=2 IE.Split=2 IE.Swish=2 const.Declare=17 
-23i-optimize-slice-expand: IE.Add=4 IE.AffineReshape=31 IE.Concat=2 IE.Convolution=17 IE.Expand=9 IE.Gather=1 IE.MemPermute=6 IE.Multiply=2 IE.PermuteCast=31 IE.PermuteQuantize=2 IE.RoPE=4 IE.ShapeCast=4 IE.Slice=7 IE.SoftMax=2 IE.Split=2 IE.Swish=2 const.Declare=17 
-23j-adjust-convolution-input-shape: IE.Add=4 IE.AffineReshape=65 IE.Concat=2 IE.Convolution=17 IE.Expand=9 IE.Gather=1 IE.MemPermute=6 IE.Multiply=2 IE.PermuteCast=31 IE.PermuteQuantize=2 IE.RoPE=4 IE.ShapeCast=4 IE.Slice=7 IE.SoftMax=2 IE.Split=2 IE.Swish=2 const.Declare=17 
-23k-canon-expansion2: IE.Add=4 IE.AffineReshape=65 IE.Concat=2 IE.Convolution=17 IE.Expand=9 IE.Gather=1 IE.MemPermute=6 IE.Multiply=2 IE.PermuteCast=31 IE.PermuteQuantize=2 IE.RoPE=4 IE.ShapeCast=4 IE.Slice=7 IE.SoftMax=2 IE.Split=2 IE.Swish=2 const.Declare=17 
-23l-optimize-slice-expand-2: IE.Add=4 IE.AffineReshape=65 IE.Concat=2 IE.Convolution=17 IE.Expand=9 IE.Gather=1 IE.MemPermute=6 IE.Multiply=2 IE.PermuteCast=31 IE.PermuteQuantize=2 IE.RoPE=4 IE.ShapeCast=4 IE.Slice=7 IE.SoftMax=2 IE.Split=2 IE.Swish=2 const.Declare=17 
-23m-cse-expansion: IE.Add=4 IE.AffineReshape=61 IE.Concat=2 IE.Convolution=17 IE.Expand=9 IE.Gather=1 IE.MemPermute=6 IE.Multiply=2 IE.PermuteCast=31 IE.PermuteQuantize=2 IE.RoPE=4 IE.ShapeCast=4 IE.Slice=7 IE.SoftMax=2 IE.Split=2 IE.Swish=2 const.Declare=16 
-23n-propagate-affine-reshape-2nd: IE.Add=4 IE.AffineReshape=59 IE.Concat=2 IE.Convolution=17 IE.Expand=9 IE.Gather=1 IE.MemPermute=6 IE.Multiply=2 IE.PermuteCast=31 IE.PermuteQuantize=2 IE.RoPE=4 IE.ShapeCast=4 IE.Slice=7 IE.SoftMax=2 IE.Split=2 IE.Swish=2 const.Declare=16 
-23o-canon-expansion3: IE.Add=4 IE.AffineReshape=59 IE.Concat=2 IE.Convolution=17 IE.Expand=9 IE.Gather=1 IE.MemPermute=6 IE.Multiply=2 IE.PermuteCast=31 IE.PermuteQuantize=2 IE.RoPE=4 IE.ShapeCast=4 IE.Slice=7 IE.SoftMax=2 IE.Split=2 IE.Swish=2 const.Declare=16 
-24-convert-ie-to-vpu-nce: STAGE-FAILED: pass ConvertIEToVPUNCE failed: PermuteQuantizeToNCEPermute: retrievePermuteQuantizePPEAttribute not translated (quant-shaped scale halving)
-26-vpu-default-hw-prefix-skip: IE.Add=4 IE.AffineReshape=59 IE.Concat=2 IE.Convolution=17 IE.Expand=9 IE.Gather=1 IE.MemPermute=6 IE.Multiply=2 IE.PermuteCast=31 IE.PermuteQuantize=2 IE.RoPE=4 IE.ShapeCast=4 IE.Slice=7 IE.SoftMax=2 IE.Split=2 IE.Swish=2 const.Declare=16 
+23d5-propagate-mem-permute-before-op: IE.Add=4 IE.AffineReshape=31 IE.Convolution=17 IE.Gather=1 IE.MemPermute=6 IE.Multiply=2 IE.PermuteCast=33 IE.RoPE=4 IE.ShapeCast=4 IE.SoftMax=2 IE.Split=2 IE.Swish=2 const.Declare=15 
+23e-canon-positioning3: IE.Add=4 IE.AffineReshape=31 IE.Convolution=17 IE.Gather=1 IE.MemPermute=6 IE.Multiply=2 IE.PermuteCast=33 IE.RoPE=4 IE.ShapeCast=4 IE.SoftMax=2 IE.Split=2 IE.Swish=2 const.Declare=15 
+23f-cse-positioning: IE.Add=4 IE.AffineReshape=31 IE.Convolution=17 IE.Gather=1 IE.MemPermute=6 IE.Multiply=2 IE.PermuteCast=33 IE.RoPE=4 IE.ShapeCast=4 IE.SoftMax=2 IE.Split=2 IE.Swish=2 const.Declare=15 
+23g-expand-activation-channels: IE.Add=4 IE.AffineReshape=31 IE.Concat=2 IE.Convolution=17 IE.Expand=12 IE.Gather=1 IE.MemPermute=6 IE.Multiply=2 IE.PermuteCast=33 IE.RoPE=4 IE.ShapeCast=4 IE.Slice=6 IE.SoftMax=2 IE.Split=2 IE.Swish=2 const.Declare=17 
+23h-canon-expansion: IE.Add=4 IE.AffineReshape=31 IE.Concat=2 IE.Convolution=17 IE.Expand=12 IE.Gather=1 IE.MemPermute=6 IE.Multiply=2 IE.PermuteCast=33 IE.RoPE=4 IE.ShapeCast=4 IE.Slice=6 IE.SoftMax=2 IE.Split=2 IE.Swish=2 const.Declare=17 
+23i-optimize-slice-expand: IE.Add=4 IE.AffineReshape=31 IE.Concat=2 IE.Convolution=17 IE.Expand=9 IE.Gather=1 IE.MemPermute=6 IE.Multiply=2 IE.PermuteCast=33 IE.RoPE=4 IE.ShapeCast=4 IE.Slice=7 IE.SoftMax=2 IE.Split=2 IE.Swish=2 const.Declare=17 
+23j-adjust-convolution-input-shape: IE.Add=4 IE.AffineReshape=65 IE.Concat=2 IE.Convolution=17 IE.Expand=9 IE.Gather=1 IE.MemPermute=6 IE.Multiply=2 IE.PermuteCast=33 IE.RoPE=4 IE.ShapeCast=4 IE.Slice=7 IE.SoftMax=2 IE.Split=2 IE.Swish=2 const.Declare=17 
+23k-canon-expansion2: IE.Add=4 IE.AffineReshape=65 IE.Concat=2 IE.Convolution=17 IE.Expand=9 IE.Gather=1 IE.MemPermute=6 IE.Multiply=2 IE.PermuteCast=33 IE.RoPE=4 IE.ShapeCast=4 IE.Slice=7 IE.SoftMax=2 IE.Split=2 IE.Swish=2 const.Declare=17 
+23l-optimize-slice-expand-2: IE.Add=4 IE.AffineReshape=65 IE.Concat=2 IE.Convolution=17 IE.Expand=9 IE.Gather=1 IE.MemPermute=6 IE.Multiply=2 IE.PermuteCast=33 IE.RoPE=4 IE.ShapeCast=4 IE.Slice=7 IE.SoftMax=2 IE.Split=2 IE.Swish=2 const.Declare=17 
+23m-cse-expansion: IE.Add=4 IE.AffineReshape=61 IE.Concat=2 IE.Convolution=17 IE.Expand=9 IE.Gather=1 IE.MemPermute=6 IE.Multiply=2 IE.PermuteCast=33 IE.RoPE=4 IE.ShapeCast=4 IE.Slice=7 IE.SoftMax=2 IE.Split=2 IE.Swish=2 const.Declare=16 
+23n-propagate-affine-reshape-2nd: IE.Add=4 IE.AffineReshape=59 IE.Concat=2 IE.Convolution=17 IE.Expand=9 IE.Gather=1 IE.MemPermute=6 IE.Multiply=2 IE.PermuteCast=33 IE.RoPE=4 IE.ShapeCast=4 IE.Slice=7 IE.SoftMax=2 IE.Split=2 IE.Swish=2 const.Declare=16 
+23o-canon-expansion3: IE.Add=4 IE.AffineReshape=59 IE.Concat=2 IE.Convolution=17 IE.Expand=9 IE.Gather=1 IE.MemPermute=6 IE.Multiply=2 IE.PermuteCast=33 IE.RoPE=4 IE.ShapeCast=4 IE.Slice=7 IE.SoftMax=2 IE.Split=2 IE.Swish=2 const.Declare=16 
+24-convert-ie-to-vpu-nce: IE.AffineReshape=59 IE.Concat=2 IE.Convolution=2 IE.Expand=9 IE.Gather=1 IE.MemPermute=6 IE.Multiply=2 IE.PermuteCast=33 IE.RoPE=4 IE.ShapeCast=4 IE.Slice=7 IE.SoftMax=2 IE.Split=2 IE.Swish=2 VPU.NCEConvolution=15 VPU.NCEEltwise=4 const.Declare=31 
+25-convert-layers-to-vpu: STAGE-FAILED: pass ConvertLayers2VPU failed: failed to legalize operation 'IE.ShapeCast' that was explicitly marked illegal
+26-vpu-default-hw-prefix-skip: IE.AffineReshape=59 IE.Concat=2 IE.Convolution=2 IE.Expand=9 IE.Gather=1 IE.MemPermute=6 IE.Multiply=2 IE.PermuteCast=33 IE.RoPE=4 IE.ShapeCast=4 IE.Slice=7 IE.SoftMax=2 IE.Split=2 IE.Swish=2 VPU.Copy=72 VPU.NCEConvolution=15 VPU.NCEEltwise=4 const.Declare=31 
 27-one-shot-bufferize-vpu2vpuip: BLOCKED OneShotBufferizeVPU2VPUIP — no buffer for the result of 'IE.AffineReshape' at 'Some(".as_fc.output_reshape")' — its producer was not bufferized (mlir would createAlloc here; unreachable on the corpus — see the module doc)
 == zattn-m4
 00-imported: IE.MatMul=1 const.Declare=1 
@@ -138,6 +151,7 @@
 23b-canon-positioning: IE.AffineReshape=2 IE.Convolution=1 IE.PermuteCast=2 const.Declare=1 
 23c-propagate-mem-permute-through-softmax: IE.AffineReshape=2 IE.Convolution=1 IE.PermuteCast=2 const.Declare=1 
 23d-canon-positioning2: IE.AffineReshape=2 IE.Convolution=1 IE.PermuteCast=2 const.Declare=1 
+23d5-propagate-mem-permute-before-op: IE.AffineReshape=2 IE.Convolution=1 IE.PermuteCast=2 const.Declare=1 
 23e-canon-positioning3: IE.AffineReshape=2 IE.Convolution=1 IE.PermuteCast=2 const.Declare=1 
 23f-cse-positioning: IE.AffineReshape=2 IE.Convolution=1 IE.PermuteCast=2 const.Declare=1 
 23g-expand-activation-channels: IE.AffineReshape=2 IE.Convolution=1 IE.PermuteCast=2 IE.Slice=1 const.Declare=2 
@@ -189,6 +203,7 @@
 23b-canon-positioning: IE.RoPE=1 
 23c-propagate-mem-permute-through-softmax: IE.RoPE=1 
 23d-canon-positioning2: IE.RoPE=1 
+23d5-propagate-mem-permute-before-op: IE.RoPE=1 
 23e-canon-positioning3: IE.RoPE=1 
 23f-cse-positioning: IE.RoPE=1 
 23g-expand-activation-channels: IE.RoPE=1 
@@ -244,6 +259,7 @@
 23b-canon-positioning: IE.Add=1 IE.AffineReshape=5 IE.AttentionDMA=1 IE.Gather=2 IE.RoPE=2 const.Declare=2 
 23c-propagate-mem-permute-through-softmax: IE.Add=1 IE.AffineReshape=5 IE.AttentionDMA=1 IE.Gather=2 IE.RoPE=2 const.Declare=2 
 23d-canon-positioning2: IE.Add=1 IE.AffineReshape=5 IE.AttentionDMA=1 IE.Gather=2 IE.RoPE=2 const.Declare=2 
+23d5-propagate-mem-permute-before-op: IE.Add=1 IE.AffineReshape=5 IE.AttentionDMA=1 IE.Gather=2 IE.RoPE=2 const.Declare=2 
 23e-canon-positioning3: IE.Add=1 IE.AffineReshape=5 IE.AttentionDMA=1 IE.Gather=2 IE.RoPE=2 const.Declare=2 
 23f-cse-positioning: IE.Add=1 IE.AffineReshape=5 IE.AttentionDMA=1 IE.Gather=2 IE.RoPE=2 const.Declare=2 
 23g-expand-activation-channels: IE.Add=1 IE.AffineReshape=5 IE.AttentionDMA=1 IE.Gather=2 IE.RoPE=2 const.Declare=2 
@@ -299,6 +315,7 @@
 23b-canon-positioning: IE.AffineReshape=2 IE.Convolution=3 IE.MaxPool8=2 IE.MemPermute=1 IE.PermuteCast=3 const.Declare=6 
 23c-propagate-mem-permute-through-softmax: IE.AffineReshape=2 IE.Convolution=3 IE.MaxPool8=2 IE.MemPermute=1 IE.PermuteCast=3 const.Declare=6 
 23d-canon-positioning2: IE.AffineReshape=2 IE.Convolution=3 IE.MaxPool8=2 IE.MemPermute=1 IE.PermuteCast=3 const.Declare=6 
+23d5-propagate-mem-permute-before-op: IE.AffineReshape=2 IE.Convolution=3 IE.MaxPool8=2 IE.MemPermute=1 IE.PermuteCast=3 const.Declare=6 
 23e-canon-positioning3: IE.AffineReshape=2 IE.Convolution=3 IE.MaxPool8=2 IE.MemPermute=1 IE.PermuteCast=3 const.Declare=6 
 23f-cse-positioning: IE.AffineReshape=2 IE.Convolution=3 IE.MaxPool8=2 IE.MemPermute=1 IE.PermuteCast=3 const.Declare=6 
 23g-expand-activation-channels: IE.AffineReshape=2 IE.Convolution=3 IE.Expand=3 IE.MaxPool8=2 IE.MemPermute=1 IE.PermuteCast=3 IE.Slice=3 const.Declare=11 

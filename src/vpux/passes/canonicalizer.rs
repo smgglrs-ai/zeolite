@@ -421,7 +421,7 @@ impl RewritePattern for FuseTransposes {
 /// utils/permute_utils.cpp:12-38 `isTrivialPermute` — a permutation is
 /// trivial when, after dropping the mem dims it maps to unit extents,
 /// the remaining positions are non-decreasing.
-fn is_trivial_permute(in_mem_shape: &[i64], perm: &[i64]) -> bool {
+pub fn is_trivial_permute(in_mem_shape: &[i64], perm: &[i64]) -> bool {
     let mut non_trivial: Vec<i64> = Vec::new();
     for &p in perm {
         if in_mem_shape[p as usize] == 1 {
@@ -1544,7 +1544,7 @@ fn fuse_permutations(rw: &mut PatternRewriter, op: OpId, prev_name: &str) -> Res
 }
 
 /// mem_permute.cpp:50-67 `FuseMemPermutes`.
-struct FuseMemPermutes;
+pub struct FuseMemPermutes;
 impl RewritePattern for FuseMemPermutes {
     fn name(&self) -> &'static str {
         "FuseMemPermutes"
@@ -1562,7 +1562,7 @@ impl RewritePattern for FuseMemPermutes {
 
 /// mem_permute.cpp:75-92 `FusePermCastAndMemPerm` — PermuteCast →
 /// MemPermute becomes one MemPermute.
-struct FusePermCastAndMemPerm;
+pub struct FusePermCastAndMemPerm;
 impl RewritePattern for FusePermCastAndMemPerm {
     fn name(&self) -> &'static str {
         "FusePermCastAndMemPerm"
@@ -1581,7 +1581,7 @@ impl RewritePattern for FusePermCastAndMemPerm {
 /// mem_permute.cpp:288-337 `FuseMemPermuteAndPermuteQuantize` — a
 /// MemPermute over a pad-free, pure-permutation PermuteQuantize absorbs
 /// it.
-struct FuseMemPermuteAndPermuteQuantize;
+pub struct FuseMemPermuteAndPermuteQuantize;
 impl RewritePattern for FuseMemPermuteAndPermuteQuantize {
     fn name(&self) -> &'static str {
         "FuseMemPermuteAndPermuteQuantize"
@@ -1627,7 +1627,7 @@ impl RewritePattern for FuseMemPermuteAndPermuteQuantize {
 /// mem_permute.cpp:339-364 `ConvertToPermuteCast` — a MemPermute whose
 /// mem_perm only moves unit memory dims is a PermuteCast (same input,
 /// same dst_order, same mem_perm).
-struct MemPermuteConvertToPermuteCast;
+pub struct MemPermuteConvertToPermuteCast;
 impl RewritePattern for MemPermuteConvertToPermuteCast {
     fn name(&self) -> &'static str {
         "ConvertToPermuteCast (MemPermute)"

@@ -182,6 +182,17 @@ fn stages() -> Vec<(&'static str, Box<dyn Pass>)> {
             ),
         ),
         ("23d-canon-positioning2", Box::new(CanonicalizerPass)),
+        // THE DUMP-DERIVED ROUND 5 stage: member 265
+        // (PropagateMemPermuteBeforeOp — the PQ-elimination route; the
+        // live pair at the exact position: the 2 qk MP->AR->PQ chains
+        // become MP->AR->PC, PQ 2->0, PC 31->33 — the
+        // PermuteQuantizeToNCEPermute STAGE-FAILED dissolves)
+        (
+            "23d5-propagate-mem-permute-before-op",
+            Box::new(
+                zeolite::vpux::passes::propagate_mem_permute_before_op::PropagateMemPermuteBeforeOpPass,
+            ),
+        ),
         ("23e-canon-positioning3", Box::new(CanonicalizerPass)),
         ("23f-cse-positioning", Box::new(zeolite::vpux::passes::ie::CsePass)),
         (
@@ -210,6 +221,22 @@ fn stages() -> Vec<(&'static str, Box<dyn Pass>)> {
             Box::new(zeolite::vpux::passes::propagate_affine_reshape::PropagateAffineReshapePass),
         ),
         ("23o-canon-expansion3", Box::new(CanonicalizerPass)),
+        // THE ROUND-5 TRANSLATED-BUT-NOT-YET-WIRED tail (members
+        // 291-294, the MemPermuteProcessing pipeline — the executor +
+        // ConvertMemPermuteToOp in
+        // mem_permute_processing.rs, 1:1 with citations and unit-gated
+        // against the reference's exact dump forms): the wiring is
+        // BLOCKED on the upstream order-annotation divergence — our
+        // pipeline carries NCHW orders on the pv convs where the
+        // reference carries NHWC from member 258's own BEFORE (the
+        // reorder-elimination family's order retype, a round-1..4
+        // substrate gap), and the executor's corpus gates
+        // (isValidConvOp's NHWC check, fuse-mem-permute.cpp:313-316)
+        // faithfully decline on our form — CMTO would then take all 4
+        // MPs (MaxPool 4 vs the reference's 2) and regress mnist-12's
+        // ConvertLayers2VPU (IE.MaxPool has no VPU rename there, a
+        // cross-tree gap). The round-6 head item owns the divergence;
+        // the stages wire the day it lands.
         (
             "24-convert-ie-to-vpu-nce",
             Box::new(
@@ -258,10 +285,21 @@ fn build_characterization() -> String {
     out.push_str("# qk/pv IC-pad blocker RESOLVED at 23g (the non-const\n");
     out.push_str("# concatWithZeroConst path; 2 Concats = the reference's count) and\n");
     out.push_str("# the H/W wrap lands at 23j (AR 31->65, the reference's +34).\n");
-    out.push_str("# 24 on zdec2 STAGE-FAILS at PermuteQuantizeToNCEPermute (a\n");
-    out.push_str("# cross-tree conversion/ gap — the reference's own tail eliminates\n");
-    out.push_str("# the 2 PQs before ConvertIEToVPUNCE; the round-5 residual list\n");
-    out.push_str("# owns the remaining MP 6->2 / PQ 2->0 / AR 59->43 collapse).\n");
+    out.push_str("# THE DUMP-DERIVED ROUND 5 stage: 23d5 (member 265\n");
+    out.push_str("# PropagateMemPermuteBeforeOp — the PQ-ELIMINATION ROUTE: the 2 qk\n");
+    out.push_str("# MP->AR->PQ chains become MP->AR->PC, PQ 2->0 / PC 31->33, the\n");
+    out.push_str("# reference's exact member-265 exit numbers (the live pair\n");
+    out.push_str("# docs/data/zdec2-PropagateMemPermuteBeforeOp-{BEFORE,AFTER}.ir).\n");
+    out.push_str("# 24 on zdec2 now CONVERTS (15 VPU.NCEConvolution + 4 VPU.NCEEltwise,\n");
+    out.push_str("# no STAGE-FAILED — the PermuteQuantizeToNCEPermute blocker is\n");
+    out.push_str("# dissolved; the reference's 13+4 and the exit MP 2/PC 37 forms are\n");
+    out.push_str("# owned by the upstream order-annotation divergence: our pv convs\n");
+    out.push_str("# carry NCHW where the reference carries NHWC from member 258's own\n");
+    out.push_str("# BEFORE — the round-6 head item; the MemPermuteProcessing passes\n");
+    out.push_str("# (members 291-294) are translated + unit-gated in\n");
+    out.push_str("# mem_permute_processing.rs but NOT yet wired for exactly that\n");
+    out.push_str("# reason). 25 still fails at the pre-existing IE.ShapeCast rename\n");
+    out.push_str("# (cross-tree).\n");
     out.push_str("#\n");
     out.push_str("# 25-convert-layers-to-vpu: a STAGE-FAILED line is a recorded cross-tree\n");
     out.push_str("# gap (the conversion/ backend the parallel agent owns — zdec2's\n");

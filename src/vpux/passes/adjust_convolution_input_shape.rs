@@ -83,7 +83,7 @@ pub const ADJUST_CONVOLUTION_INPUT_SHAPE_GAPS: &[&str] = &[
 /// `IE::isPureViewOp` (dialect/IE/utils/shape_utils.hpp) — the view-like
 /// op set (ShapeCast/AffineReshape/Reshape/Slice/Expand/Squeeze/
 /// Unsqueeze/Flatten/Transpose/MemPermute/PermuteCast/Reorder...).
-fn is_pure_view_op(name: &OpName) -> bool {
+pub fn is_pure_view_op(name: &OpName) -> bool {
     if name.dialect != "IE" {
         return false;
     }
