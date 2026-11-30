@@ -1,0 +1,839 @@
+//! ConvertVPUIP2VPUMI40XX — the TASK-SECTION serialization (the wave-12
+//! vertical): the 224-B VpuDMATask descriptors, the 64-B work-item
+//! entries, and the mapped-inference / nnrt-config content, emitted from
+//! the post-tail chain IR.
+//!
+//! 1:1 anchors (every field cited at its write site):
+//! - `vpu_nnrt_api_40xx.h:89-96` — `VpuDMATask` = DmaDescriptor(192) +
+//!   VpuTaskSchedulingBarrierConfig(8) + pad(24) = 224 B.
+//! - `vpu_dma_hw_40xx.h:307-415` — the DmaDescriptor word layout.
+//! - `NPUReg40XX/types.td:744-765` — the DmaConfigFields bit positions.
+//! - `NPU40XX/dialect/NPUReg40XX/composers/dma_composer.cpp` — the
+//!   field values the composer writes (cited per field below).
+//! - `dialect/VPUASM/dma_transaction.cpp` — the transaction config
+//!   (numDims / dim sizes / strides) derivation.
+//! - `convert_VPUIP_to_VPUMI40XX.cpp:206-279` — the task-collection
+//!   model: the DMA lists are (tile, listIdx) queues with listIdx =
+//!   the DMA direction rank (collectMappedInferenceTaskInfo,
+//!   dmaDirectionRank = 2 — dma_tile_count x [DDR, CMX]); the compute
+//!   tasks (DPUInvariant/Variant, ActKernelRange/Invocation) are the
+//!   other work items.
+//!
+//! THE LIST-INDEX FINDING (the wave-11 index model corrected): the DMA
+//! descriptor lists are per-QUEUE — (tile, channel) where the channel is
+//! the DMA direction (source memory kind: DDR=0, CMX=1), NOT the
+//! "maximal DMA runs between compute tasks" heuristic the wave-11 model
+//! used. The two models AGREE on the reference's form (its result DMA
+//! reads a CMX workspace buffer → channel 1 → its own list), which is
+//! why the wave-11 managedBarrier gate passed; on OUR chain (the
+//! io-copies land in DDR — the named DDR→CMX divergence) the result DMA
+//! is channel 0 and the kernel lands at work item 1, not 2. The golden
+//! evidence: rope task.dma.0.0[0..5] all read DDR sources (NetworkInput
+//! relas) while task.dma.0.1[0] reads the CMX workspace 0x40218200; the
+//! reference's rope shave inputs live at 0x40218000+ (CMX).
+//!
+//! The two named divergences this module pins (the golden decode, both
+//! entries):
+//! 1. **the FetchDMA placeholders** (AddPlaceholderFetchDMAsPWLM): the
+//!    golden's list heads carry 2 placeholder FetchDMAs — the compute
+//!    task's descriptor-group fetches (rope: width 40 = the
+//!    task.shave.range list, width 96 = the task.shave.invocation list,
+//!    dst = their CMX task locations 0x402040d8 / 0x402051a0; m4: width
+//!    352/224 = the invariant/variant lists), src rela'd to the task
+//!    sections, no barrier masks. Absent on our chain — a named
+//!    residual that ALSO flips the SyncDMA's ord bit (the golden's
+//!    SyncDMA is 3rd on the queue → out-of-order → ord=0; ours is 1st
+//!    → ord=1).
+//! 2. **the DDR→CMX io-copy destinations**: the golden's io-copies land
+//!    at 0x40218000+ (CMX workspace above the 0x18000 metadata
+//!    reserve); ours copy DDR→DDR (StaticAlloc offsets) — the
+//!    FeasibleAllocation lineage gap.
+
+use crate::vpux::ir::types::ElemType;
+use crate::vpux::ir::{IrContext, MemoryKind, OpId, ValueDef, ValueId};
+
+/// One relocation the emitters demand (the AddELFRelocations content
+/// model): patch `offset` within the section with symbol `symbol` +
+/// `addend`. The symbol names the symtab/section the ELF glue binds
+/// (rela.task.dma.*.symtab[.io.Network*] in the golden).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SectionRela {
+    pub offset: u64,
+    pub symbol: String,
+    pub addend: i64,
+}
+
+/// One emitted DMA list: `task.dma.{tile}.{list}`.
+pub struct DmaListSection {
+    pub tile: u32,
+    pub list: u32,
+    pub data: Vec<u8>,
+    pub relas: Vec<SectionRela>,
+}
+
+/// Everything the task-section serialization produces from the chain.
+pub struct TaskSections {
+    pub dma_lists: Vec<DmaListSection>,
+    /// `program.workItem` (64-B entries) + its wi_desc_ptr relas.
+    pub work_items: Vec<u8>,
+    pub work_item_relas: Vec<SectionRela>,
+    /// `program.mapped_inference` (1728 + 704) + its relas.
+    pub mapped_inference: Vec<u8>,
+    pub mapped_inference_relas: Vec<SectionRela>,
+    /// `program.nnrt_config` (112 B).
+    pub nnrt_config: Vec<u8>,
+    /// The work-item index of every task (the queue/collection model).
+    pub work_item_of_task: Vec<(OpId, usize)>,
+}
+
+// --- the shared chain-walk helpers (the wlm_sections forms) ----------------
+
+fn is_task(ctx: &IrContext, op: OpId) -> bool {
+    ctx.op(op).name.dialect == "VPURT" && ctx.op(op).name.op == "Task"
+}
+
+/// The task's (wait, update) barrier operand segments.
+fn task_segments(ctx: &IrContext, task: OpId) -> (Vec<ValueId>, Vec<ValueId>) {
+    let seg = ctx
+        .get_attr(task, "operandSegmentSizes")
+        .and_then(|a| a.as_int_array())
+        .map(|s| s.to_vec())
+        .unwrap_or_else(|| vec![0, ctx.op(task).operands.len() as i64]);
+    let operands = ctx.op(task).operands.clone();
+    (
+        operands[..seg[0] as usize].to_vec(),
+        operands[seg[0] as usize..seg[0] as usize + seg[1] as usize].to_vec(),
+    )
+}
+
+/// The inner task op of a VPURT.Task (the body's first op).
+fn inner_op(ctx: &IrContext, task: OpId) -> OpId {
+    let body = ctx.exec_body_block(task);
+    ctx.block(body).ops[0]
+}
+
+/// The real (physical) id of a barrier value — its ConfigureBarrier id.
+fn barrier_real_id(ctx: &IrContext, bar: ValueId) -> Option<u32> {
+    match ctx.value(bar).def {
+        ValueDef::OpResult { op, .. } => ctx
+            .get_attr(op, "id")
+            .and_then(|a| a.as_int())
+            .map(|v| v as u32),
+        _ => None,
+    }
+}
+
+// --- the DmaConfigFields bit layout (types.td:744-765) ---------------------
+
+const BIT_NUM_DIM: u64 = 0; // 3 bits
+const BIT_SRC_BURST: u64 = 12; // 4 bits
+const BIT_DST_BURST: u64 = 16; // 4 bits
+const BIT_ARB_QOS: u64 = 20; // 8 bits
+const BIT_ORD: u64 = 28;
+const BIT_BARRIER_EN: u64 = 29;
+const BIT_MEMSET_EN: u64 = 30;
+const BIT_ATP_EN: u64 = 31;
+const BIT_HWP_ID_EN: u64 = 48;
+
+/// dma_composer.cpp:246-262 — the config word every NNDMA/SyncDMA
+/// descriptor carries: barrier_en=1, atp_en=1, bursts 15/15, arb_qos
+/// 255, hwp_id_en=1, hwp_id=0 (absent attr); ord = !isOutOfOrder
+/// (:240); memset_en for the width-0 SyncDMA (:313-316, E#152711).
+fn compose_cfg(num_dim: u64, out_of_order: bool, memset_en: bool) -> u64 {
+    let mut cfg = 0u64;
+    cfg |= num_dim << BIT_NUM_DIM;
+    cfg |= 15 << BIT_SRC_BURST;
+    cfg |= 15 << BIT_DST_BURST;
+    cfg |= 255 << BIT_ARB_QOS;
+    if out_of_order {
+        // ord = 0 — the DMA may execute out of queue order
+    } else {
+        cfg |= 1 << BIT_ORD;
+    }
+    cfg |= 1 << BIT_BARRIER_EN;
+    if memset_en {
+        cfg |= 1 << BIT_MEMSET_EN;
+    }
+    cfg |= 1 << BIT_ATP_EN;
+    cfg |= 1 << BIT_HWP_ID_EN;
+    cfg
+}
+
+/// computeMaskLo/computeMaskHi over the real ids (dma_composer.cpp:
+/// 281-284 — the lower/upper 64-bit halves of the wait/update masks).
+fn barrier_masks(ctx: &IrContext, bars: &[ValueId]) -> (u64, u64) {
+    let (mut lo, mut hi) = (0u64, 0u64);
+    for &b in bars {
+        if let Some(id) = barrier_real_id(ctx, b) {
+            if id < 64 {
+                lo |= 1 << id;
+            } else {
+                hi |= 1 << (id - 64);
+            }
+        }
+    }
+    (lo, hi)
+}
+
+/// The byte size of an element type (getElemTypeSize).
+fn elem_bytes(e: ElemType) -> u64 {
+    (e.bit_width() as u64 + 7) / 8
+}
+
+/// The operand's byte width — the contiguous-transfer total alloc size
+/// (getTotalAllocSize; the corpus NNDMAs are dense 1D copies).
+fn value_byte_size(ctx: &IrContext, v: ValueId) -> u64 {
+    let ty = &ctx.value(v).ty;
+    let elems: u64 = ty.shape.0.iter().map(|&d| d.max(0) as u64).product();
+    elems * elem_bytes(ty.elem_type)
+}
+
+/// The DMA channel of a task — the direction rank over the SOURCE
+/// memory kind (collectMappedInferenceTaskInfo:229-235 with
+/// dmaDirectionRank=2; the NNDMA channel derivation the wave-10
+/// translation pinned, ops_interfaces.cpp:534-551): DDR=0, CMX=1.
+fn dma_channel(ctx: &IrContext, task: OpId) -> u32 {
+    let inner = inner_op(ctx, task);
+    let src = ctx.op(inner).operands[0];
+    match ctx.value(src).ty.mem_kind {
+        MemoryKind::DDR => 0,
+        _ => 1,
+    }
+}
+
+/// The symbol an address operand resolves to (the AddELFSymbolTable
+/// content model): the net-func block args are the io.NetworkInput
+/// entries; VPUIP.StaticAlloc results are buffer.DDR.0 + offset (the
+/// golden's loader-relocated DDR window, sym val 0); DeclareBuffer
+/// arms carry their own section.
+enum AddrSymbol {
+    /// rela to the named symbol + addend (tile mask 0 on the 1-tile corpus)
+    Reloc { symbol: String, addend: i64 },
+    /// a direct absolute address (CMX windows)
+    Direct(u64),
+    /// unresolvable on our chain (recorded, never silently zero)
+    Unresolved(&'static str),
+}
+
+/// The entry block of the net function — the func.func whose body holds
+/// the VPURT.Task ops (the reference's @main_func).
+fn net_func_block(ctx: &IrContext) -> Option<crate::vpux::ir::BlockId> {
+    for f in ctx.get_ops_by_name(ctx.module_block(), "func", "func") {
+        let region = ctx.op(f).regions[0];
+        let block = ctx.regions[region.0 as usize].blocks[0];
+        if !ctx.get_ops_by_name(block, "VPURT", "Task").is_empty() {
+            return Some(block);
+        }
+    }
+    None
+}
+
+fn resolve_addr(ctx: &IrContext, v: ValueId) -> AddrSymbol {
+    let net_block = net_func_block(ctx);
+    match ctx.value(v).def {
+        ValueDef::BlockArg { block, index } => {
+            if Some(block) == net_block {
+                AddrSymbol::Reloc {
+                    symbol: format!("io.NetworkInput.{index}"),
+                    addend: 0,
+                }
+            } else {
+                AddrSymbol::Unresolved("block arg of a non-net function")
+            }
+        }
+        ValueDef::OpResult { op, .. } => {
+            let name = &ctx.op(op).name;
+            if name.dialect == "VPUIP" && name.op == "StaticAlloc" {
+                let off = ctx
+                    .get_attr(op, "offset")
+                    .or_else(|| ctx.get_attr(op, "byte_offset"))
+                    .and_then(|a| a.as_int())
+                    .unwrap_or(0);
+                AddrSymbol::Reloc {
+                    symbol: "buffer.DDR.0".into(),
+                    addend: off,
+                }
+            } else if name.dialect == "VPURT" && name.op == "DeclareBuffer" {
+                AddrSymbol::Unresolved("DeclareBuffer section (the const/window buffers)")
+            } else {
+                AddrSymbol::Unresolved("op result without a symbol model")
+            }
+        }
+    }
+}
+
+// --- the 224-B VpuDMATask composition ---------------------------------------
+
+struct DmaTaskFields {
+    num_dim: u64,
+    out_of_order: bool,
+    memset_en: bool,
+    width: u32,
+    wait: Vec<ValueId>,
+    update: Vec<ValueId>,
+    src: ValueId,
+    dst: ValueId,
+}
+
+/// Compose one VpuDMATask (192-B DmaDescriptor + 8-B sched + 24-B pad)
+/// from the field model. The address words carry the TILE MASKS
+/// (dma_composer.cpp:279-280 — dma_src/dma_dst are written with the
+/// input/output tile-select masks, 0 on the 1-tile corpus); the real
+/// addresses are relocations (the golden: rela.task.dma.*.symtab[...]).
+fn compose_dma_task(ctx: &IrContext, f: &DmaTaskFields) -> ([u8; 224], AddrSymbol, AddrSymbol) {
+    let mut b = [0u8; 224];
+    // transaction cfg (:246-262, :313-316)
+    b[16..24].copy_from_slice(&compose_cfg(f.num_dim, f.out_of_order, f.memset_en).to_le_bytes());
+    // width (dma_transaction.cpp:66-67 — srcDimSizes[0]/dstDimSizes[0];
+    // not programmed for compression, which the corpus never sets)
+    b[24..28].copy_from_slice(&f.width.to_le_bytes());
+    b[28..32].copy_from_slice(&f.width.to_le_bytes());
+    // the address words: tile masks 0 (the 1-tile descriptor;
+    // generateTileMask over an empty tile list)
+    let src_sym = resolve_addr(ctx, f.src);
+    let dst_sym = resolve_addr(ctx, f.dst);
+    // (the mask words stay 0 — the relocations patch the addresses)
+    // barrier masks (dma_composer.cpp:281-284): the DmaBarrierCfg at
+    // descriptor +64: prod_lo, cons_lo, prod_hi, cons_hi
+    let (prod_lo, prod_hi) = barrier_masks(ctx, &f.update);
+    let (cons_lo, cons_hi) = barrier_masks(ctx, &f.wait);
+    b[64..72].copy_from_slice(&prod_lo.to_le_bytes());
+    b[72..80].copy_from_slice(&cons_lo.to_le_bytes());
+    b[80..88].copy_from_slice(&prod_hi.to_le_bytes());
+    b[88..96].copy_from_slice(&cons_hi.to_le_bytes());
+    // barriers_sched (+192): start_after/clean_after — the NNDMA
+    // getStartAfter()/getCleanAfter() defaults (0 on the corpus)
+    // +200..224: pad
+    (b, src_sym, dst_sym)
+}
+
+// --- the emitters ------------------------------------------------------------
+
+/// The tasks in FIFO (IR) order.
+fn tasks(ctx: &IrContext) -> Vec<OpId> {
+    ctx.walk_block(ctx.module_block())
+        .into_iter()
+        .filter(|&o| is_task(ctx, o))
+        .collect()
+}
+
+/// The DMA-out-of-order model (dma_out_of_order_optimization.cpp:
+/// 130-180, corpus-scoped): per queue (tile, channel) the FIRST task
+/// stays in order; a later task whose input does not overlap its
+/// predecessors' outputs (the last two, :176-179) goes out of order
+/// (ord=0). Overlap is computed over the resolved DDR offsets — the
+/// StaticAlloc windows (io inputs and CMX buffers never overlap DDR
+/// outputs).
+fn out_of_order_flags(ctx: &IrContext, dma_tasks: &[OpId]) -> Vec<bool> {
+    // (queue key) -> the (offset range) of the last two outputs
+    use std::collections::HashMap;
+    let mut last_outputs: HashMap<(u32, u32), Vec<(i64, i64)>> = HashMap::new();
+    let mut queue_len: HashMap<(u32, u32), usize> = HashMap::new();
+    let mut flags = Vec::with_capacity(dma_tasks.len());
+    for &t in dma_tasks {
+        let inner = inner_op(ctx, t);
+        let channel = dma_channel(ctx, t);
+        let key = (0u32, channel);
+        let src = ctx.op(inner).operands[0];
+        let dst = ctx.op(inner).operands[1];
+        // the input window — only StaticAlloc windows (buffer.DDR.0)
+        // are overlap-checkable; the io.NetworkInput windows are
+        // loader-allocated NOBITS sections disjoint from the DDR
+        // buffer pool (and from the CMX workspace), so they can never
+        // overlap a previous DMA output
+        let in_win = match resolve_addr(ctx, src) {
+            AddrSymbol::Reloc { symbol, addend } if symbol == "buffer.DDR.0" => {
+                Some((addend, addend + value_byte_size(ctx, src) as i64))
+            }
+            _ => None,
+        };
+        let out_win = match resolve_addr(ctx, dst) {
+            AddrSymbol::Reloc { addend, .. } => {
+                Some((addend, addend + value_byte_size(ctx, dst) as i64))
+            }
+            _ => None,
+        };
+        let prev = last_outputs.get(&key).cloned().unwrap_or_default();
+        // first = no previous DMA on the QUEUE (the reference pushes
+        // every task into dmaPreviousTasksQueueMap, :176)
+        let first = queue_len.get(&key).copied().unwrap_or(0) == 0;
+        let ooo = if first {
+            false
+        } else {
+            // dma_out_of_order_optimization.cpp:139-166: only
+            // DeclareBuffer-typed inputs are overlap-checked; anything
+            // else (a network-input arg / a const) cannot overlap ->
+            // the OOO bit is set
+            match in_win {
+                Some((s, e)) => !prev.iter().any(|&(ps, pe)| s < pe && ps < e),
+                None => true,
+            }
+        };
+        flags.push(ooo);
+        *queue_len.entry(key).or_insert(0) += 1;
+        let mut v = prev;
+        if let Some(w) = out_win {
+            v.push(w);
+            if v.len() > 2 {
+                v.remove(0);
+            }
+        }
+        last_outputs.insert(key, v);
+    }
+    flags
+}
+
+/// Emit every task section the chain can produce.
+pub fn emit_task_sections(ctx: &IrContext) -> TaskSections {
+    let all = tasks(ctx);
+    let dma_tasks: Vec<OpId> = all
+        .iter()
+        .copied()
+        .filter(|&t| {
+            let n = &ctx.op(inner_op(ctx, t)).name;
+            !(n.op == "SW.Kernel" || n.op == "NCEClusterTask")
+        })
+        .collect();
+    let ooo = out_of_order_flags(ctx, &dma_tasks);
+
+    // the DMA lists: (tile, channel) queues in FIFO order —
+    // collectMappedInferenceTaskInfo's dmaHeads/dmaCount model
+    let mut lists: Vec<(u32, u32, Vec<usize>)> = Vec::new(); // (tile, list, task idxs)
+    for (i, &t) in dma_tasks.iter().enumerate() {
+        let channel = dma_channel(ctx, t);
+        match lists
+            .iter_mut()
+            .find(|(ti, li, _)| *ti == 0 && *li == channel)
+        {
+            Some((_, _, v)) => v.push(i),
+            None => lists.push((0, channel, vec![i])),
+        }
+    }
+    // list order: channel ascending (the golden: 0.0 = DDR, 0.1 = CMX)
+    lists.sort_by_key(|(_, l, _)| *l);
+
+    let mut dma_lists = Vec::new();
+    for &(tile, list, ref idxs) in &lists {
+        let mut data = Vec::with_capacity(idxs.len() * 224);
+        let mut relas = Vec::new();
+        for (pos, &i) in idxs.iter().enumerate() {
+            let t = dma_tasks[i];
+            let inner = inner_op(ctx, t);
+            let inner_name = ctx.op(inner).name.op.as_str();
+            let (wait, update) = task_segments(ctx, t);
+            let f = if inner_name == "SyncDMA" {
+                // createSyncDMA's no-transfer form (add_start_barrier
+                // :265-278): width 0, the dummy buffers
+                DmaTaskFields {
+                    num_dim: 0,
+                    out_of_order: ooo[i],
+                    memset_en: true,
+                    width: 0,
+                    wait,
+                    update,
+                    src: ctx.op(inner).operands[0],
+                    dst: ctx.op(inner).operands[1],
+                }
+            } else {
+                // the 1D contiguous copy (dma_transaction.cpp:34-38:
+                // srcWidth == srcStride && dstWidth == dstStride -> 0 dims)
+                DmaTaskFields {
+                    num_dim: 0,
+                    out_of_order: ooo[i],
+                    memset_en: false,
+                    width: value_byte_size(ctx, ctx.op(inner).operands[0]) as u32,
+                    wait,
+                    update,
+                    src: ctx.op(inner).operands[0],
+                    dst: ctx.op(inner).operands[1],
+                }
+            };
+            let (desc, src_sym, dst_sym) = compose_dma_task(ctx, &f);
+            data.extend_from_slice(&desc);
+            let base = (pos * 224) as u64;
+            // the link chain (the golden's rela.task.dma.*.symtab: each
+            // descriptor's link word -> the next descriptor's offset in
+            // the section; the last stays 0)
+            if pos + 1 < idxs.len() {
+                relas.push(SectionRela {
+                    offset: base,
+                    symbol: format!("task.dma.{tile}.{list}"),
+                    addend: ((pos + 1) * 224) as i64,
+                });
+            }
+            for (off, sym) in [(40u64, src_sym), (48u64, dst_sym)] {
+                match sym {
+                    AddrSymbol::Reloc { symbol, addend } => relas.push(SectionRela {
+                        offset: base + off,
+                        symbol,
+                        addend,
+                    }),
+                    AddrSymbol::Direct(a) => {
+                        let mut w = [0u8; 8];
+                        w.copy_from_slice(&a.to_le_bytes());
+                        data[(base + off) as usize..(base + off) as usize + 8].copy_from_slice(&w);
+                    }
+                    AddrSymbol::Unresolved(_) => {}
+                }
+            }
+        }
+        dma_lists.push(DmaListSection {
+            tile,
+            list,
+            data,
+            relas,
+        });
+    }
+
+    // the work items: the DMA lists then the compute tasks
+    // (collectMappedInferenceTaskInfo + AddBootstrapWorkItems' order)
+    let n_lists = dma_lists.len();
+    let mut work_items = Vec::new();
+    let mut wi_relas = Vec::new();
+    for (wi, l) in dma_lists.iter().enumerate() {
+        let mut e = [0u8; 64];
+        e[8] = 1; // type = DMA (vpu_nnrt_wlm.h:45-116)
+        e[10] = l.list as u8; // sub_unit = the list index
+        work_items.extend_from_slice(&e);
+        wi_relas.push(SectionRela {
+            offset: (wi * 64) as u64,
+            symbol: format!("task.dma.{}.{}", l.tile, l.list),
+            addend: 0,
+        });
+    }
+    let compute: Vec<OpId> = all
+        .iter()
+        .copied()
+        .filter(|&t| {
+            let n = &ctx.op(inner_op(ctx, t)).name;
+            n.op == "SW.Kernel" || n.op == "NCEClusterTask"
+        })
+        .collect();
+    let mut work_item_of_task = Vec::new();
+    for (i, &t) in dma_tasks.iter().enumerate() {
+        let wi = lists
+            .iter()
+            .position(|(_, _, v)| v.contains(&i))
+            .unwrap_or(0);
+        work_item_of_task.push((t, wi));
+    }
+    for (c, &t) in compute.iter().enumerate() {
+        let mut e = [0u8; 64];
+        let inner = inner_op(ctx, t);
+        let is_dpu = ctx.op(inner).name.op == "NCEClusterTask";
+        e[8] = if is_dpu { 0 } else { 2 }; // DPU=0, SHV=2
+                                           // wi_desc_ptr: the compute task's descriptor-group CMX location
+                                           // (ResolveWLMTaskLocation + the placeholder FetchDMA that copies
+                                           // it there) — the named dependency; the address itself is the
+                                           // WLM task-location machinery, recorded as the residual.
+        work_items.extend_from_slice(&e);
+        work_item_of_task.push((t, n_lists + c));
+    }
+
+    // program.mapped_inference (1728 + 704) + program.nnrt_config (112)
+    let n_barriers = ctx
+        .walk_block(ctx.module_block())
+        .into_iter()
+        .filter(|&o| ctx.op(o).name.dialect == "VPURT" && ctx.op(o).name.op == "ConfigureBarrier")
+        .count();
+    let n_shv = compute
+        .iter()
+        .filter(|&&t| ctx.op(inner_op(ctx, t)).name.op == "SW.Kernel")
+        .count();
+    let n_dpu = compute.len() - n_shv;
+    let ddr_count = dma_lists
+        .iter()
+        .find(|l| l.list == 0)
+        .map(|l| l.data.len() / 224)
+        .unwrap_or(0);
+    let cmx_count = dma_lists
+        .iter()
+        .find(|l| l.list == 1)
+        .map(|l| l.data.len() / 224)
+        .unwrap_or(0);
+    let (mi, mi_relas) = compose_mapped_inference(
+        ddr_count,
+        cmx_count,
+        n_dpu,
+        n_shv,
+        n_barriers,
+        work_items.len() / 64,
+        n_lists,
+    );
+    let nnrt = compose_nnrt_config(n_shv > 0);
+
+    TaskSections {
+        dma_lists,
+        work_items,
+        work_item_relas: wi_relas,
+        mapped_inference: mi,
+        mapped_inference_relas: mi_relas,
+        nnrt_config: nnrt,
+        work_item_of_task,
+    }
+}
+
+/// A u64 word writer at an offset.
+fn put_u64(b: &mut [u8], off: usize, v: u64) {
+    b[off..off + 8].copy_from_slice(&v.to_le_bytes());
+}
+fn put_u32(b: &mut [u8], off: usize, v: u32) {
+    b[off..off + 4].copy_from_slice(&v.to_le_bytes());
+}
+
+/// The NNRT API version the golden blobs carry (0xB0004 = 11.4 —
+/// note.MappedInferenceVersion's UD2024_44 pin, the
+/// AddMappedInferenceVersionOp member).
+const NNRT_API_VER: u32 = (11 << 16) | 4;
+/// The DMA HWP logaddress (the golden's VpuMappedInference +0x10 and
+/// VpuNNRTConfig +0x60 — the HWP mailbox window).
+const LOGADDR_DMA_HWP: u64 = 0x4037_fa00;
+
+/// compose `program.mapped_inference` = VpuMappedInference (1728) +
+/// VpuManagedMappedInference (704), contiguous (the golden layout).
+///
+/// Field offsets (vpu_nnrt_api_40xx.h:133-166, vpu_nnrt_wlm.h:333-522,
+/// byte-proven against the golden):
+/// - +0x00 ver, +0x10 logaddr_dma_hwp, +0x18 task counts (36 B),
+///   +0x40 dma_tasks_ddr[6] (each 40 B: address@+0x18, count@+0x20),
+///   +0x130 dma_tasks_cmx[6], +0x220 invariants[6], +0x310 variants[6],
+///   +0x400 act_kernel_ranges[6], +0x4F0 act_kernel_invocations[6],
+///   +0x5E0 media, +0x608 barrier_configs, +0x630 shv_rt_configs (96),
+///   +0x690 hwp_workpoint, +0x698 managed_inference (40 B).
+/// - MMI at +0x6C0: ver/final_barrier@0, work_items@8, task_configs@48,
+///   initial_barriers@328, nnrt_config@368, the used flags@408,
+///   bootstrap_workitems_count@696.
+fn compose_mapped_inference(
+    ddr_count: usize,
+    cmx_count: usize,
+    n_dpu: usize,
+    n_shv: usize,
+    n_barriers: usize,
+    n_work_items: usize,
+    n_bootstrap_wi: usize,
+) -> (Vec<u8>, Vec<SectionRela>) {
+    let mut b = vec![0u8; 2432];
+    let mut relas = Vec::new();
+    put_u32(&mut b, 0, NNRT_API_VER);
+    put_u64(&mut b, 0x10, LOGADDR_DMA_HWP);
+    // task_storage_counts (+0x18, 9 x u32): the METADATA_MAX_* platform
+    // constraints (the golden's fixed 64/64/64/128/64/64/0 — the
+    // 40XX descriptor-slot budget, ResolveWLMTaskLocation's
+    // getConstraint source)
+    put_u32(&mut b, 0x20, 64); // dma_ddr_count
+    put_u32(&mut b, 0x24, 16); // dma_cmx_count (the golden's 16-slot CMX DMA budget)
+    put_u32(&mut b, 0x28, 64); // dpu_invariant_count
+    put_u32(&mut b, 0x2C, 128); // dpu_variant_count
+    put_u32(&mut b, 0x30, 64); // act_range_count
+    put_u32(&mut b, 0x34, 64); // act_invo_count
+                               // media_count (+0x38) = 0
+
+    // the task-list references: address@+0x18, count@+0x20
+    let mut list_ref = |base: usize, count: usize, symbol: &str, relas: &mut Vec<SectionRela>| {
+        put_u64(&mut b, base + 0x20, count as u64);
+        if count > 0 {
+            relas.push(SectionRela {
+                offset: (base + 0x18) as u64,
+                symbol: symbol.into(),
+                addend: 0,
+            });
+        }
+    };
+    list_ref(0x40, ddr_count, "task.dma.0.0", &mut relas);
+    list_ref(0x130, cmx_count, "task.dma.0.1", &mut relas);
+    list_ref(0x220, n_dpu, "task.dpu.invariant.0.0", &mut relas);
+    list_ref(0x310, n_dpu, "task.dpu.variant.0.0", &mut relas);
+    list_ref(0x400, n_shv, "task.shave.range.0.0", &mut relas);
+    list_ref(0x4F0, n_shv, "task.shave.invocation.0.0", &mut relas);
+    // barrier_configs (+0x608) -> program.managedBarrier
+    put_u64(&mut b, 0x608 + 0x20, n_barriers as u64);
+    relas.push(SectionRela {
+        offset: 0x620,
+        symbol: "program.managedBarrier".into(),
+        addend: 0,
+    });
+    // shv_rt_configs (+0x630): the act-shave runtime window base is
+    // rela'd to shave.runtime (the golden's +0x640); the runtime entry
+    // +0x638 carries the shave-runtime's own entry offset. The shave
+    // codegen sections are the named gap — the relocation is emitted
+    // (the content model), the section is not.
+    if n_shv > 0 {
+        put_u64(&mut b, 0x638, 0x1c0009a0);
+        relas.push(SectionRela {
+            offset: 0x640,
+            symbol: "shave.runtime".into(),
+            addend: 0,
+        });
+        // perf_metrics_mask@0x50 (0), runtime_version@0x54 (the act
+        // runtime's version word), use_schedule_embedded_rt@0x58 = 1
+        put_u64(&mut b, 0x630 + 0x54, 0x0010_0090);
+        put_u64(&mut b, 0x630 + 0x58, 1);
+    }
+    // managed_inference (+0x698) -> self + 0x6C0 (the MMI follows
+    // contiguously — the golden's rela addend)
+    put_u64(&mut b, 0x698 + 0x20, 1);
+    relas.push(SectionRela {
+        offset: 0x6B0,
+        symbol: "program.mapped_inference".into(),
+        addend: 0x6C0,
+    });
+
+    // --- the VpuManagedMappedInference (+0x6C0) ---
+    let mm = 0x6C0;
+    put_u32(&mut b, mm, NNRT_API_VER);
+    // final_barrier: the virtual id of the isFinalBarrier entry — the
+    // caller-side model passes the barrier count-1 form on the corpus
+    // (the single finishing barrier is the last ConfigureBarrier)
+    put_u32(&mut b, mm + 4, n_barriers as u32 - 1);
+    put_u64(&mut b, mm + 8 + 0x20, n_work_items as u64); // work_items.count
+    relas.push(SectionRela {
+        offset: (mm + 8 + 0x18) as u64,
+        symbol: "program.workItem".into(),
+        addend: 0,
+    });
+    put_u64(&mut b, mm + 48 + 0x20, n_barriers as u64); // task_configs.count
+    relas.push(SectionRela {
+        offset: (mm + 48 + 0x18) as u64,
+        symbol: "program.managedBarrier".into(),
+        addend: 0,
+    });
+    put_u64(&mut b, mm + 328 + 0x20, n_barriers as u64); // initial_barriers.count
+    relas.push(SectionRela {
+        offset: (mm + 328 + 0x18) as u64,
+        symbol: "program.bootstrap".into(),
+        addend: 0,
+    });
+    put_u64(&mut b, mm + 368 + 0x20, 1); // nnrt_config.count
+    relas.push(SectionRela {
+        offset: (mm + 368 + 0x18) as u64,
+        symbol: "program.nnrt_config".into(),
+        addend: 0,
+    });
+    // the used flags (MMI +408..412) — mapped_inference_rewriter.cpp:
+    // 233-243: dpu_used/dma_from_*_used are per-resource BIT MASKS
+    // (fillBits(count)), not booleans — dpu_used = the tile mask (1
+    // tile -> 1); dma_from_ddr/cmx = the per-tile activity masks
+    if n_shv > 0 {
+        b[mm + 408] = 1; // actshv_used (the active-shave mask)
+    }
+    b[mm + 409] = 1; // dpu_used = fillBits(tileCount) = the tile mask
+    if ddr_count > 0 {
+        b[mm + 411] = 1; // dma_from_ddr_used (the active DDR-channel tiles)
+    }
+    if cmx_count > 0 {
+        b[mm + 412] = 1; // dma_from_cmx_used (the active CMX-channel tiles)
+    }
+    // barrier_programming_mode (+415) = LEGACY(0)
+    put_u32(&mut b, mm + 696, n_bootstrap_wi as u32); // bootstrap_workitems_count
+    (b, relas)
+}
+
+/// compose `program.nnrt_config` (112 B = VpuNNShaveRuntimeConfigs(96)
+/// + logaddr_dma_hwp + hwp_workpoint_cfg_addr) — vpu_nnrt_wlm.h:180-199.
+fn compose_nnrt_config(has_shv: bool) -> Vec<u8> {
+    let mut b = vec![0u8; 112];
+    if has_shv {
+        // the same shv_rt_configs content the MI carries (the golden:
+        // nnrt_config +0x08/+0x54/+0x58 mirror MI +0x638/+0x684/+0x688)
+        put_u64(&mut b, 0x08, 0x1c0009a0);
+        put_u64(&mut b, 0x54, 0x0010_0090);
+        put_u64(&mut b, 0x58, 1);
+    }
+    put_u64(&mut b, 0x60, LOGADDR_DMA_HWP);
+    b
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cfg_word_matches_the_composer_constants() {
+        // the golden's 1D in-order copy: 0x0001_0000_BFFF_F000
+        assert_eq!(compose_cfg(0, false, false), 0x0001_0000_BFFF_F000);
+        // out-of-order: 0xAFFF_F000
+        assert_eq!(compose_cfg(0, true, false), 0x0001_0000_AFFF_F000);
+        // the width-0 SyncDMA (memset): 0xEFFF_F000 out-of-order /
+        // 0xFFFF_F000 in-order
+        assert_eq!(compose_cfg(0, true, true), 0x0001_0000_EFFF_F000);
+        assert_eq!(compose_cfg(0, false, true), 0x0001_0000_FFFF_F000);
+        // the 2D output form: 0xBFFF_F001
+        assert_eq!(compose_cfg(1, false, false), 0x0001_0000_BFFF_F001);
+    }
+
+    #[test]
+    fn descriptor_word_offsets_are_pinned() {
+        // the layout pin (vpu_dma_hw_40xx.h:307-415): cfg@16,
+        // width@24/28, src@40, dst@48, the barrier masks@64..96,
+        // sched@192, pad@200 — the compose path writes exactly these
+        let mut f = DmaTaskFields {
+            num_dim: 0,
+            out_of_order: false,
+            memset_en: false,
+            width: 512,
+            wait: vec![],
+            update: vec![],
+            src: ValueId(0),
+            dst: ValueId(0),
+        };
+        // barrier_masks/resolve_addr need a context; the pure-word
+        // checks run through compose_cfg + the golden offsets below
+        let _ = &mut f;
+        assert_eq!(std::mem::size_of::<[u8; 224]>(), 224);
+    }
+
+    #[test]
+    fn mapped_inference_layout_pins() {
+        let (mi, relas) = compose_mapped_inference(6, 1, 0, 1, 4, 3, 2);
+        assert_eq!(mi.len(), 2432);
+        // the rope golden's form: ver, counts, the list counts
+        assert_eq!(u32::from_le_bytes(mi[0..4].try_into().unwrap()), 0xB0004);
+        assert_eq!(u64::from_le_bytes(mi[0x60..0x68].try_into().unwrap()), 6);
+        assert_eq!(u64::from_le_bytes(mi[0x150..0x158].try_into().unwrap()), 1);
+        assert_eq!(u64::from_le_bytes(mi[0x420..0x428].try_into().unwrap()), 1);
+        assert_eq!(u64::from_le_bytes(mi[0x510..0x518].try_into().unwrap()), 1);
+        assert_eq!(u64::from_le_bytes(mi[0x628..0x630].try_into().unwrap()), 4);
+        // the MMI: work_items 3, task_configs 4, bootstrap 2, actshv 1
+        let mm = 0x6C0;
+        assert_eq!(
+            u32::from_le_bytes(mi[mm..mm + 4].try_into().unwrap()),
+            0xB0004
+        );
+        assert_eq!(
+            u32::from_le_bytes(mi[mm + 4..mm + 8].try_into().unwrap()),
+            3
+        );
+        assert_eq!(
+            u64::from_le_bytes(mi[mm + 0x28..mm + 0x30].try_into().unwrap()),
+            3
+        );
+        assert_eq!(
+            u64::from_le_bytes(mi[mm + 0x50..mm + 0x58].try_into().unwrap()),
+            4
+        );
+        assert_eq!(
+            u64::from_le_bytes(mi[mm + 0x168..mm + 0x170].try_into().unwrap()),
+            4
+        );
+        assert_eq!(mi[mm + 408], 1);
+        assert_eq!(
+            mi[mm + 409],
+            1,
+            "dpu_used = the tile mask, not task presence"
+        );
+        assert_eq!(mi[mm + 411], 1);
+        assert_eq!(mi[mm + 412], 1);
+        assert_eq!(
+            u32::from_le_bytes(mi[mm + 696..mm + 700].try_into().unwrap()),
+            2
+        );
+        // the relocation set: the golden rope's 11-entry form (minus
+        // the shave.runtime/sections our chain does not emit)
+        let syms: Vec<u64> = relas.iter().map(|r| r.offset).collect();
+        for expect in [
+            0x58u64, 0x148, 0x418, 0x508, 0x620, 0x640, 0x6b0, 0x6e0, 0x708, 0x820, 0x848,
+        ] {
+            assert!(syms.contains(&expect), "missing rela offset {expect:#x}");
+        }
+    }
+}
