@@ -17,8 +17,68 @@ use crate::vpux::backend::vpux_ip::async_scheduling::{
 };
 use crate::vpux::backend::vpux_ip::convert_async_ops_to_tasks::ConvertAsyncOpsToTasksPass;
 use crate::vpux::backend::BackendEntry;
+use crate::vpux::ir::IrContext;
 use crate::vpux::passes::canonicalizer::CanonicalizerPass;
-use crate::vpux::passes::UntranslatedPass;
+use crate::vpux::passes::{Pass, PassContext, PassError, UntranslatedPass};
+
+/// The hardware-adaptation canonicalizer — the substrate CanonicalizerPass
+/// plus the mlir trivially-dead erasure for the VPURT Pure declaration ops
+/// (pipelines.cpp:41-43's own comment: "run canonicalization ... to ensure
+/// IR legality").
+///
+/// WHY a wrapper (wave-11 fidelity fix): mlir's
+/// `Operation::isOpTriviallyDead` erases any op whose results are all
+/// unused AND which has no side effects — and VPURT's declarations are
+/// `Pure` in the reference (DeclareVirtualBarrierOp, VPURT ops.td:128-135;
+/// DeclareBufferOp, :69-76). The substrate's local-DCE driver
+/// (passes/drivers.rs) whitelists the IE/VPU/const dialect surface only,
+/// so a dead DeclareVirtualBarrier survived — the wave-9/10 "unused
+/// net-result-exec barrier" residual. In the reference that barrier is
+/// created just as unconditionally (convert_async_ops_to_tasks.cpp:60),
+/// dies just as unused (the exec's token has no users when the await is
+/// on the yielded value), and is ERASED HERE — before AddFinalBarrier
+/// (:259), AddStartBarrier (:273) and AssignPhysicalBarriers (:299),
+/// which is what keeps the golden's managedBarrier table at 4 entries
+/// with the pid geometry 3-2-1-0.
+///
+/// ConfigureBarrierOp is NOT Pure (ops.td:172-180 — no Pure trait) and is
+/// never erased, matching mlir's effect check.
+pub struct HardwareAdaptationCanonicalizerPass;
+
+impl Pass for HardwareAdaptationCanonicalizerPass {
+    fn name(&self) -> &'static str {
+        "mlir.canonicalizer"
+    }
+    fn reference(&self) -> &'static str {
+        "mlir canonicalizer at pipelines.cpp:41-43/:46 — the substrate CanonicalizerPass + the trivially-dead erasure over the VPURT Pure declarations (DeclareVirtualBarrier/DeclareBuffer, ops.td:69-76/128-135; the wave-11 unused-barrier fix)"
+    }
+    fn run(&mut self, module: &mut IrContext, pc: &PassContext) -> Result<(), PassError> {
+        CanonicalizerPass.run(module, pc)?;
+        // the Pure-declaration DCE — erase dead DeclareVirtualBarrier /
+        // DeclareBuffer ops (wouldBeTriviallyDead) to a fixpoint
+        loop {
+            let mut dead: Vec<crate::vpux::ir::OpId> = Vec::new();
+            for o in module.walk_block(module.module_block()) {
+                let od = module.op(o);
+                let pure_decl = od.name.dialect == "VPURT"
+                    && (od.name.op == "DeclareVirtualBarrier" || od.name.op == "DeclareBuffer");
+                if pure_decl
+                    && od.results.iter().all(|&r| module.value(r).uses.is_empty())
+                    && od.block.is_some()
+                {
+                    dead.push(o);
+                }
+            }
+            if dead.is_empty() {
+                break;
+            }
+            for o in dead {
+                module.erase_op(o);
+            }
+        }
+        Ok(())
+    }
+}
 
 /// pipelines.cpp:23-28 `buildAsyncSchedulingPipeline` — all four members
 /// translated (async_scheduling.rs).
@@ -59,8 +119,15 @@ pub fn build_hardware_adaptation_pipeline() -> Vec<BackendEntry> {
         BackendEntry::Pass(Box::new(ConvertAsyncOpsToTasksPass)),
         // :38-39 — canonicalize BEFORE the declaration insertion (the
         // boundary casts on function outputs must fold first — the
-        // reference's own comment)
-        BackendEntry::Pass(Box::new(CanonicalizerPass)),
+        // reference's own comment). The WAVE-11 form: the substrate
+        // canonicalizer + the trivially-dead erasure over the VPURT Pure
+        // declarations — the dead net-result-exec DeclareVirtualBarrier
+        // (created unconditionally by convert_async_ops_to_tasks.cpp:60,
+        // unused because the exec token has no users) is erased HERE in
+        // the reference, before AddFinalBarrier/AddStartBarrier/
+        // AssignPhysicalBarriers — the erasure that keeps the golden's
+        // managedBarrier table at 4 entries (see the pass's module doc).
+        BackendEntry::Pass(Box::new(HardwareAdaptationCanonicalizerPass)),
         gap(
             "VPUIP.ConvertFuncArgsToDeclarations",
             "dialect/VPUIP/transforms/passes/convert_func_args_to_declarations.cpp",
@@ -71,7 +138,7 @@ pub fn build_hardware_adaptation_pipeline() -> Vec<BackendEntry> {
             "dialect/VPUIP/transforms/passes/convert_view_ops_to_declarations.cpp",
             6,
         ),
-        BackendEntry::Pass(Box::new(CanonicalizerPass)),
+        BackendEntry::Pass(Box::new(HardwareAdaptationCanonicalizerPass)),
         BackendEntry::Pass(Box::new(MoveDeclarationsToTopPass)), // Core, :47
     ]
 }

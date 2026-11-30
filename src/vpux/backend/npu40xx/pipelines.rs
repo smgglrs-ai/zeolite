@@ -363,16 +363,15 @@ pub fn build_vpuip_default_hw_pipeline_40xx(
     v.push(BackendEntry::Pass(Box::new(
         crate::vpux::backend::vpurt::add_final_barrier::AddFinalBarrierPass,
     )));
-    // TRANSLATED (wave 10) but NOT WIRED: the m4/rope arm hinges on
-    // the WLM enqueue form (the reference's compute tasks are ENQUEUED
-    // at the start barrier — managedBarrier[0].work_item_idx — rather
-    // than waiting it); wiring it now would force the synthesize arm
-    // and diverge the 4-barrier golden table. See
-    // backend/vpux_ip/add_start_barrier.rs (both arms translated).
-    v.push(gap(
-        "VPUIP.AddStartBarrier",
-        "dialect/VPUIP/transforms/passes/add_start_barrier.cpp (TRANSLATED wave 10, not wired — the reuse-vs-synthesize arm hinges on the WLM enqueue form; the golden's 4-entry tables are the arbiter)",
-    ));
+    // :273 — AddStartBarrier (TRANSLATED wave 10, WIRED wave 11 — the
+    // golden-byte evidence resolved the arm question: the reference
+    // took the SYNTHESIZE arm on the m4/rope form; the golden's
+    // task.dma lists hold the width-0 start-barrier SyncDMA and the
+    // first input DMA waiting real id 3. See
+    // backend/vpux_ip/add_start_barrier.rs (the corrected module doc).
+    v.push(BackendEntry::Pass(Box::new(
+        crate::vpux::backend::vpux_ip::add_start_barrier::AddStartBarrierPass,
+    )));
     // TRANSLATED (wave 10): the page-assignment core + the IR
     // stamping (the corpus-dead arms cited in the module doc)
     v.push(BackendEntry::Pass(Box::new(

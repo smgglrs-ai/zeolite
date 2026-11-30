@@ -8,27 +8,40 @@
 //! no DPU/SHV task. Two arms: REUSE an existing qualifying barrier, or
 //! SYNTHESIZE one plus the SyncDMAs that produce/consume it.
 //!
-//! WIRING DECISION (recorded, the byte gate arbitrates): the pass is
-//! translated and unit-tested but NOT yet wired into the DefaultHW
-//! tail. On this substrate's m4/rope form the first P0/DDR DMA's
-//! update barrier is waited by the COMPUTE task directly (the SW-path
-//! chain has no WLM enqueue indirection), so candidate filter #2
-//! (:172-191) removes every candidate and the pass would take the
-//! SYNTHESIZE arm — a FIFTH barrier plus two SyncDMAs. The golden
-//! blobs (zattn-m4 AND zattn-rope — the shave-path entry carries the
-//! identical 4-entry managedBarrier table) prove the reference took
-//! the REUSE arm: in the reference's PWLM form the compute task is
-//! ENQUEUED at the start barrier (managedBarrier[0].work_item_idx=2,
-//! enqueue_count=1 — the runtime enqueues the work item when the
-//! barrier fires) rather than waiting it in its descriptor. Wiring the
-//! pass before the enqueue-form question is settled
-//! (FindWlmEnqueueBarrierWithPages + the barrier-graph shape
-//! BarrierOptimization produces) would diverge the chain's barrier
-//! count from the golden's table — the divergence would be OURS, not
-//! the reference's. The pass lands with the WLM-enqueue session.
+//! WIRING DECISION (RESOLVED by the golden-byte evidence, wave 11):
+//! the pass IS wired at its pinned tail position (:273, before
+//! WlmSplitGraphToPages) and takes the SYNTHESIZE arm on the m4/rope
+//! form — the golden blobs PROVE it. The evidence (the golden's
+//! task.dma descriptor lists + the shave invocation barrier masks,
+//! decoded through the 1:1 reader):
+//!
+//! - zattn-rope task.dma.0.0[2] is a WIDTH-0 DMA whose prod mask is
+//!   real id 3 — a no-transfer SyncDMA producing the start barrier,
+//!   exactly `createSyncDMA(..., "start_barrier_sync_dma")` (:265-278);
+//! - task.dma.0.0[3] (the first input copy) carries cons mask real 3 —
+//!   `firstDma.getWaitBarriersMutable().append(startBarrier)` (:278-279);
+//! - the SHAVE invocation waits real 2 (the input-region barrier), NOT
+//!   the start barrier — the compute task does not descriptor-wait the
+//!   start barrier; it is ENQUEUED there later
+//!   (FindWlmEnqueueBarrierWithPages: managedBarrier[0].work_item_idx=2,
+//!   enqueue_count=1);
+//! - the total barrier count stays 4 ([start, input-region,
+//!   kernel-exec, finishing]) because the net-result exec's
+//!   DeclareVirtualBarrier — Pure (VPURT ops.td:128-135) and unused
+//!   (the exec token has no users in the reference either) — is
+//!   erased by the canonicalizer that runs immediately after
+//!   ConvertAsyncOpsToTasks (buildHardwareAdaptationPipeline :43),
+//!   BEFORE AddFinalBarrier's CREATE arm and the pid assignment.
+//!
+//! The wave-10 hypothesis ("the reference reused an existing barrier
+//! because the enqueue consumption is not a descriptor wait") is
+//! CORRECTED by this evidence: the enqueue form is created LATE
+//! (FindWlmEnqueueBarrierWithPages at :316), after AddStartBarrier —
+//! at :273 the compute task still descriptor-waits the input barrier,
+//! filter #2 removes every candidate, and the reference synthesized.
 
 use crate::vpux::core::barrier_info::{get_task_op_queues, BarrierInfo};
-use crate::vpux::ir::{IrContext, OpId, ValueId};
+use crate::vpux::ir::{InsertPos, IrContext, OpId, OpName, ValueId};
 use crate::vpux::passes::{Pass, PassContext, PassError};
 
 const PASS: &str = "VPUIP.AddStartBarrier";
@@ -44,6 +57,38 @@ fn task_barrier_segments(ctx: &IrContext, task: OpId) -> (Vec<ValueId>, Vec<Valu
     let wait = operands[..seg[0] as usize].to_vec();
     let update = operands[seg[0] as usize..seg[0] as usize + seg[1] as usize].to_vec();
     (wait, update)
+}
+
+/// Rewrite a task's (wait, update) barrier operand segments WITH the
+/// arena use-list maintenance (the wave-9 fidelity discipline: a direct
+/// `operands` write desyncs the use lists every barrier analysis walks
+/// — barrier_info.rs:1213 reads `value.uses`).
+fn set_task_barrier_operands(
+    ctx: &mut IrContext,
+    task: OpId,
+    wait: &[ValueId],
+    update: &[ValueId],
+) {
+    for &v in &ctx.op(task).operands.clone() {
+        ctx.values[v.0 as usize].uses.retain(|u| u.op != task);
+    }
+    let mut operands = wait.to_vec();
+    operands.extend(update.iter().copied());
+    for (i, &v) in operands.iter().enumerate() {
+        let u = crate::vpux::ir::Use {
+            op: task,
+            operand: i,
+        };
+        if !ctx.values[v.0 as usize].uses.contains(&u) {
+            ctx.values[v.0 as usize].uses.push(u);
+        }
+    }
+    ctx.op_mut(task).operands = operands;
+    ctx.set_attr(
+        task,
+        "operandSegmentSizes",
+        crate::vpux::ir::Attribute::IntArray(vec![wait.len() as i64, update.len() as i64]),
+    );
 }
 
 /// task.cpp:43-49 getExecutorKind.
@@ -219,7 +264,7 @@ impl Pass for AddStartBarrierPass {
         PASS
     }
     fn reference(&self) -> &'static str {
-        "dialect/VPUIP/transforms/passes/add_start_barrier.cpp (translated; NOT wired — see the module doc: the m4/rope arm hinges on the WLM enqueue form, the golden's 4-entry tables are the arbiter)"
+        "dialect/VPUIP/transforms/passes/add_start_barrier.cpp (translated + WIRED, wave 11 — the synthesize arm is the golden-proven form; see the module doc)"
     }
     fn run(&mut self, module: &mut IrContext, _pc: &PassContext) -> Result<(), PassError> {
         let funcs: Vec<OpId> = module
@@ -242,9 +287,12 @@ impl Pass for AddStartBarrierPass {
 
             let (insert_after, first_dma, candidate) =
                 find_start_barrier(module, &mut barrier_info, &queues)?;
-            let _ = (insert_after, first_dma);
+            let _ = insert_after;
 
-            match candidate {
+            // the barrier OP the rest of the pass works with — the
+            // REUSE arm's candidate or the SYNTHESIZE arm's fresh
+            // declaration
+            let barrier_op = match candidate {
                 Some(barrier_idx) => {
                     // the reuse arm (:259-263): mark + loc
                     let barrier_op = barrier_info.get_barrier_op_at_index(barrier_idx);
@@ -254,30 +302,171 @@ impl Pass for AddStartBarrierPass {
                         "isStartBarrier",
                         crate::vpux::ir::Attribute::Unit,
                     );
+                    barrier_op
                 }
                 None => {
-                    // the synthesize arm (:245-258 + :265-278): a fresh
-                    // start barrier + the consuming/producing SyncDMAs.
-                    // NOT REACHED on the wired chain (the module doc);
-                    // translated for the enqueue-form session.
-                    return Err(PassError {
+                    // THE SYNTHESIZE ARM (:245-278) — proven taken by the
+                    // golden blobs (the module doc): a fresh start
+                    // barrier at the top of the IR + the dummy-buffer
+                    // SyncDMAs + the first-DMA wait append.
+                    let start_barrier_op = crate::vpux::ir::create_op_at(
+                        module,
+                        OpName::new("VPURT", "DeclareVirtualBarrier"),
+                        vec![],
+                        vec![crate::vpux::backend::vpux_ip::convert_async_ops_to_tasks::placeholder_barrier_type()],
+                        None,
+                        // :246 — topOfIrInsertPoint = the front of the
+                        // func body's front block
+                        crate::vpux::ir::InsertPos::BlockStart(func_block),
+                    );
+                    let start_barrier_val = module.op(start_barrier_op).results[0];
+
+                    // :250-253 — the dummy buffers (createDummyBuffer,
+                    // utils.cpp:2591-2613: a [0,0,0,0] i32 NCHW
+                    // DeclareBuffer in the DDR section, byte offset 0).
+                    // The reference anchors them at the first
+                    // DeclareBufferOp; this substrate's chain carries
+                    // StaticAlloc instead (ConvertAllocationsToDeclarations
+                    // is a loud gap) — both are created at the func top
+                    // (the builder's fallback insertion), recorded.
+                    let dummy_ty = crate::vpux::ir::types::NdType::new(
+                        crate::vpux::ir::types::Shape(vec![0, 0, 0, 0]),
+                        crate::vpux::ir::types::DimsOrder::from_num_dims(4),
+                        crate::vpux::ir::types::ElemType::I32,
+                        crate::vpux::ir::types::MemoryKind::DDR,
+                    );
+                    let in_buffer = crate::vpux::ir::create_op_at(
+                        module,
+                        OpName::new("VPURT", "DeclareBuffer"),
+                        vec![],
+                        vec![dummy_ty.clone()],
+                        None,
+                        crate::vpux::ir::InsertPos::BlockStart(func_block),
+                    );
+                    module.set_attr(
+                        in_buffer,
+                        "section",
+                        crate::vpux::ir::Attribute::Str("DDR".to_string()),
+                    );
+                    module.set_attr(
+                        in_buffer,
+                        "byte_offset",
+                        crate::vpux::ir::Attribute::Int {
+                            value: 0,
+                            width: 64,
+                        },
+                    );
+                    let out_buffer = crate::vpux::ir::create_op_at(
+                        module,
+                        OpName::new("VPURT", "DeclareBuffer"),
+                        vec![],
+                        vec![dummy_ty],
+                        None,
+                        crate::vpux::ir::InsertPos::BlockStart(func_block),
+                    );
+                    module.set_attr(
+                        out_buffer,
+                        "section",
+                        crate::vpux::ir::Attribute::Str("DDR".to_string()),
+                    );
+                    module.set_attr(
+                        out_buffer,
+                        "byte_offset",
+                        crate::vpux::ir::Attribute::Int {
+                            value: 0,
+                            width: 64,
+                        },
+                    );
+                    let in_val = module.op(in_buffer).results[0];
+                    let out_val = module.op(out_buffer).results[0];
+
+                    // :255-263 — the consuming SyncDMA: only when there
+                    // is no first DMA or it already waits something. The
+                    // corpus form has a first DMA with empty waits — NOT
+                    // taken (the golden's dma lists hold exactly ONE
+                    // width-0 descriptor).
+                    let first_dma_op = first_dma
+                        .map(|idx| barrier_info.get_task_op_at_index(module, idx as usize));
+                    let needs_consumer_sync = match first_dma_op {
+                        None => true,
+                        Some(op) => task_barrier_segments(module, op).0.len() > 0,
+                    };
+                    let mut anchor_task = first_dma_op;
+                    if needs_consumer_sync {
+                        // insert after the last leading FetchDMA
+                        // (syncDmaInsertionPoint) or as the first task
+                        let anchor = match insert_after {
+                            Some(idx) => barrier_info.get_task_op_at_index(module, idx as usize),
+                            None => *module
+                                .block(func_block)
+                                .ops
+                                .iter()
+                                .find(|&&o| {
+                                    module.op(o).name.dialect == "VPURT"
+                                        && module.op(o).name.op == "Task"
+                                })
+                                .ok_or_else(|| PassError {
+                                    pass: PASS,
+                                    message: "can not find a TaskOp to anchor the SyncDMA".into(),
+                                })?,
+                        };
+                        let (task, _body) = create_sync_dma_task(
+                            module,
+                            in_val,
+                            out_val,
+                            vec![start_barrier_val],
+                            vec![],
+                            "start_barrier_consuming_sync_dma",
+                        );
+                        // insert AFTER the anchor (setInsertionPointAfter)
+                        move_task_before(module, task, anchor, true);
+                        anchor_task = Some(task);
+                    }
+
+                    // :265-278 — the producing SyncDMA, inserted BEFORE
+                    // firstDma, updating the start barrier
+                    let before = anchor_task.ok_or_else(|| PassError {
                         pass: PASS,
-                        message: "the synthesize arm (add_start_barrier.cpp:245-278) — the \
-                                  start-barrier creation with the dummy buffers and SyncDMAs — \
-                                  fires only on graphs whose first P0/DDR DMA barrier is consumed \
-                                  by a compute task; see the module doc"
+                        message: "no first DMA to anchor the start-barrier SyncDMA \
+                                  (add_start_barrier.cpp:265-278)"
                             .into(),
-                    });
+                    })?;
+                    let (sync_task, _body) = create_sync_dma_task(
+                        module,
+                        in_val,
+                        out_val,
+                        vec![],
+                        vec![start_barrier_val],
+                        "start_barrier_sync_dma",
+                    );
+                    move_task_before(module, sync_task, before, false);
+
+                    // :278-279 — firstDma waits the start barrier
+                    // (getWaitBarriersMutable().append)
+                    let (wait, update) = task_barrier_segments(module, before);
+                    let mut new_wait = wait;
+                    new_wait.push(start_barrier_val);
+                    set_task_barrier_operands(module, before, &new_wait, &update);
+
+                    // :282-284 — the loc + isStartBarrier mark on the new
+                    // barrier (barrierInfo.addNewBarrier only refreshes
+                    // the analysis's own vector; every later consumer
+                    // rebuilds from IR)
+                    module.op_mut(start_barrier_op).loc = Some("start_barrier".to_string());
+                    module.set_attr(
+                        start_barrier_op,
+                        "isStartBarrier",
+                        crate::vpux::ir::Attribute::Unit,
+                    );
+                    start_barrier_op
                 }
-            }
+            };
 
             // addExplicitDependencyBetweenDmaListsAndStartBarrier
             // (:234-263): the first task of every OTHER DMA queue waits
             // the start barrier (the compiler-barrier-programming guard)
-            if let Some(barrier_idx) = candidate {
-                let start_barrier_val = module
-                    .op(barrier_info.get_barrier_op_at_index(barrier_idx))
-                    .results[0];
+            {
+                let start_barrier_val = module.op(barrier_op).results[0];
                 let dma_port_num = 1; // the QueueConfig default
                 let channels = [
                     crate::vpux::core::barrier_info::DmaChannelType::DDR,
@@ -303,17 +492,9 @@ impl Pass for AddStartBarrierPass {
                                     barrier_info.get_task_op_at_index(module, first as usize);
                                 let (wait, update) = task_barrier_segments(module, task_op);
                                 if wait.is_empty() {
-                                    let mut operands = vec![start_barrier_val];
-                                    operands.extend(update.iter().copied());
-                                    module.op_mut(task_op).operands = operands;
-                                    module.set_attr(
-                                        task_op,
-                                        "operandSegmentSizes",
-                                        crate::vpux::ir::Attribute::IntArray(vec![
-                                            1,
-                                            update.len() as i64,
-                                        ]),
-                                    );
+                                    // waitBarriers.append(startBarrier)
+                                    let new_wait = vec![start_barrier_val];
+                                    set_task_barrier_operands(module, task_op, &new_wait, &update);
                                 }
                             }
                         }
@@ -325,6 +506,71 @@ impl Pass for AddStartBarrierPass {
         }
         Ok(())
     }
+}
+
+/// createSyncDMA (dialect/VPUIP/utils/utils.cpp:2614-2635) — a
+/// VPURT.Task wrapping a VPUIP.SyncDMA between the dummy buffers at
+/// `port`, isOutOfOrder/isCritical false, no profiling/HWP attrs. The
+/// opName lands as the task's loc (NameLoc).
+fn create_sync_dma_task(
+    module: &mut IrContext,
+    input: ValueId,
+    output: ValueId,
+    wait: Vec<ValueId>,
+    update: Vec<ValueId>,
+    op_name: &str,
+) -> (OpId, crate::vpux::ir::BlockId) {
+    let ty = module.value(output).ty.clone();
+    let mut operands = wait.clone();
+    operands.extend(update.iter().copied());
+    let anchor_block = module.module_block();
+    let (task, body) = crate::vpux::ir::OpBuilder::new(module).create_with_body(
+        OpName::new("VPURT", "Task"),
+        operands,
+        vec![],
+        // the builder's block at creation time is replaced by the
+        // caller's move (move_task_before); anchor at the module block
+        // temporarily
+        anchor_block,
+    );
+    let sync = crate::vpux::ir::OpBuilder::new(module).create(
+        OpName::new("VPUIP", "SyncDMA"),
+        vec![input, output],
+        vec![ty],
+        body,
+    );
+    module.set_attr(
+        sync,
+        "port",
+        crate::vpux::ir::Attribute::Int {
+            value: 0,
+            width: 32,
+        },
+    );
+    module.set_attr(
+        task,
+        "operandSegmentSizes",
+        crate::vpux::ir::Attribute::IntArray(vec![wait.len() as i64, update.len() as i64]),
+    );
+    module.op_mut(task).loc = Some(op_name.to_string());
+    (task, body)
+}
+
+/// setInsertionPoint(After(anchor)) / setInsertionPoint(anchor) for a
+/// task created elsewhere: splice it out of its current block position
+/// and land it relative to the anchor.
+fn move_task_before(module: &mut IrContext, task: OpId, anchor: OpId, after: bool) {
+    let block = module.op(anchor).block.expect("anchor in block");
+    // detach from the current position (created at the module block)
+    if let Some(cur) = module.op(task).block {
+        module.blocks[cur.0 as usize].ops.retain(|&o| o != task);
+    }
+    module.append_to_block(task, block);
+    let ops = &mut module.blocks[block.0 as usize].ops;
+    let appended = ops.len() - 1;
+    let p = ops.iter().position(|&o| o == anchor).unwrap();
+    let o = ops.remove(appended);
+    ops.insert(if after { p + 1 } else { p }, o);
 }
 
 #[cfg(test)]

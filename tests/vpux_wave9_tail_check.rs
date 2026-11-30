@@ -242,34 +242,22 @@ fn the_m4_barrier_config_matches_the_golden_table() {
         let real = e[8] as i64;
         golden.push((real, prod, cons));
     }
-    // THE PID GEOMETRY: the reversed partial-WLM page-0 assignment —
-    // our ids are 3-2-1-0, the golden's are 3-2-1-0 (the assignment
-    // MECHANISM matches; the barrier-set COMPOSITION carries the two
-    // named residuals below)
-    assert_eq!(
-        ours.iter().map(|(id, _, _)| *id).collect::<Vec<_>>(),
-        golden.iter().map(|(id, _, _)| *id).collect::<Vec<_>>(),
-        "the reversed partial-WLM pid assignment"
-    );
-    // THE EXACT ENTRIES: the first two barriers (the io-DMA chain into
-    // the compute task) match the golden entry for entry
-    assert_eq!(&ours[..2], &golden[..2]);
-    // THE NAMED RESIDUALS (each with its owning divergence):
-    // 1. the golden's VID2 (1,1) is the DPU-act chain hop — the
-    //    stage-2a IE-tail residual (the reference routes the MatMul to
-    //    the DPU with an act-DMA hop our SW chain does not have)
-    assert_eq!(golden[2], (1, 1, 1)); // (id, prod, cons)
-                                      //    our VID2 (1,1,0) is the CREATE-arm finishing barrier
-    assert_eq!(ours[2], (1, 1, 0));
-    // 2. our VID3 (0,0,0) is the unused barrier of the net-result
-    //    exec (ConvertAsyncOpsToTasks creates it unconditionally —
-    //    convert_async_ops_to_tasks.cpp:60; the reference's 4-exec
-    //    DPU chain consumes every token so its 4th barrier is the
-    //    reused final (1,0))
-    assert_eq!(ours[3], (0, 0, 0));
-    assert_eq!(golden[3], (0, 1, 0)); // id 0, 1 producer, 0 consumers
-                                      // our finishing barrier carries the final attr
-                                      // (zattn_m4_final_barrier_is_marked pins it)
+    // THE FULL TABLE (wave 11): every entry matches the golden exactly —
+    // [start(3,1,1), input-region(2,1,1), kernel-exec(1,1,1),
+    // finishing(0,1,0)] — the AddStartBarrier synthesize arm (wired,
+    // golden-proven) + the Pure-declaration DCE (the dead net-result-exec
+    // barrier erased at the hardware-adaptation canon) resolved BOTH
+    // wave-10 residuals: the golden's 3rd barrier was never a stage-2a
+    // DPU-act hop (it is the kernel-exec barrier, which our SW chain has
+    // too), and our 4th unused barrier is gone.
+    assert_eq!(ours, golden, "the FULL managedBarrier table");
+    // the golden's bar[0] carries the WLM-enqueue content
+    // (work_item_idx=2, enqueue_count=1) — FindWlmEnqueueBarrierWithPages'
+    // queue, gated in the wave-11 check
+    let e0 = &mb_data[0..24];
+    let wi = u32::from_le_bytes(e0[12..16].try_into().unwrap());
+    let enq = u32::from_le_bytes(e0[16..20].try_into().unwrap());
+    assert_eq!((wi, enq), (2, 1));
 }
 
 fn task_segments(
@@ -323,7 +311,8 @@ fn zattn_m4_crosses_the_tail_with_the_io_dmas() {
             ("VPUIP.SwKernelRun".to_string(), 1),
             ("VPUIP.NNDMA".to_string(), 2),
             ("VPURT.SWRunTime".to_string(), 1),
-            ("VPURT.Task".to_string(), 3),
+            // WAVE 11: +1 = the start-barrier SyncDMA task
+            ("VPURT.Task".to_string(), 4),
             // WAVE 10: the barrier config is PHYSICAL — the 4 virtual
             // barriers are ConfigureBarrier ops carrying the simulation's
             // real ids (the golden's managedBarrier form: 3-2-1-0, the
@@ -335,19 +324,25 @@ fn zattn_m4_crosses_the_tail_with_the_io_dmas() {
             // are VPUIP.StaticAlloc with the linear-scan offsets (the
             // io-copy buffer at 0, the kernel output at 1024)
             ("VPUIP.StaticAlloc".to_string(), 2),
+            // WAVE 11: AddStartBarrier wired (the synthesize arm — the
+            // golden-proven form): the width-0 start-barrier SyncDMA
+            // task + the two dummy DeclareBuffers
+            ("VPUIP.SyncDMA".to_string(), 1),
+            ("VPURT.DeclareBuffer".to_string(), 2),
         ]),
         "the m4 post-tail inventory — full map: {inv:?}"
     );
 
-    // the task bodies in exec order: the input io-DMA (the copy was
-    // inserted BEFORE the kernel, :207), the SW.Kernel, the net-result
-    // DMA
+    // the task bodies in exec order (wave 11): the start-barrier
+    // SyncDMA (inserted before the first DMA — add_start_barrier.cpp:265),
+    // the input io-DMA (the copy was inserted BEFORE the kernel, :207),
+    // the SW.Kernel, the net-result DMA
     let tasks: Vec<_> = ctx
         .walk_block(ctx.module_block())
         .into_iter()
         .filter(|&o| ctx.op(o).name.dialect == "VPURT" && ctx.op(o).name.op == "Task")
         .collect();
-    assert_eq!(tasks.len(), 3);
+    assert_eq!(tasks.len(), 4);
     let inner: Vec<&str> = tasks
         .iter()
         .map(|&t| {
@@ -355,12 +350,23 @@ fn zattn_m4_crosses_the_tail_with_the_io_dmas() {
             ctx.op(ctx.block(body).ops[0]).name.op.as_str()
         })
         .collect();
-    assert_eq!(inner, vec!["NNDMA", "SW.Kernel", "NNDMA"]);
+    assert_eq!(inner, vec!["SyncDMA", "NNDMA", "SW.Kernel", "NNDMA"]);
+    // the SyncDMA: waits nothing, updates exactly the start barrier
+    // (the isStartBarrier-marked ConfigureBarrier)
+    let sync_task = tasks[0];
+    let (sw, su) = task_segments(&ctx, sync_task);
+    assert!(sw.is_empty());
+    assert_eq!(su.len(), 1);
+    let start_bar_op = match ctx.value(su[0]).def {
+        zeolite::vpux::ir::ValueDef::OpResult { op, .. } => op,
+        _ => panic!("sync dma update is not a barrier result"),
+    };
+    assert!(ctx.get_attr(start_bar_op, "isStartBarrier").is_some());
 
     // the input NNDMA: source = a view of the func block arg (the
     // network input, cloned into the exec region), destination = the
     // fresh DDR buffer
-    let input_task = tasks[0];
+    let input_task = tasks[1];
     let body = ctx.exec_body_block(input_task);
     let dma = ctx.block(body).ops[0];
     let src = ctx.op(dma).operands[0];
@@ -382,7 +388,7 @@ fn zattn_m4_crosses_the_tail_with_the_io_dmas() {
     // the SW.Kernel reads the input NNDMA's RESULT (the reference
     // replaces the kernel's operand with inputCopyOp — the copy op's
     // result, :211-213)
-    let sw_task = tasks[1];
+    let sw_task = tasks[2];
     let sw_body = ctx.exec_body_block(sw_task);
     let kernel = ctx.block(sw_body).ops[0];
     assert_eq!(
@@ -398,8 +404,9 @@ fn zattn_m4_crosses_the_tail_with_the_io_dmas() {
 fn the_m4_fire_analysis_report() {
     let (_ctx, _stop, _skipped, report) = run_chain("zattn-m4");
 
-    // translated members that ran (the tail's own + the wave-6/8 set)
-    assert!(report.ran.len() >= 15, "ran: {:?}", report.ran);
+    // translated members that ran (the tail's own + the wave-6/8/11 set)
+    assert!(report.ran.len() >= 16, "ran: {:?}", report.ran);
+    assert!(report.ran.contains(&"VPUIP.AddStartBarrier"));
     // the executable no-op proofs (each with its citation)
     let proven: Vec<&str> = report.no_op_proven.iter().map(|(n, _)| *n).collect();
     for expected in [
@@ -439,7 +446,6 @@ fn the_m4_fire_analysis_report() {
         "VPUIP.ConvertAllocationsToDeclarations",
         "VPUIP.ConvertFuncArgsToDeclarations",
         "VPUIP.UnrollSwKernel",
-        "VPUIP.AddStartBarrier",
         "VPUIP.UpdateSwKernelParams",
         "VPURT.WlmLegalizeSplitGraphToPages",
     ] {
@@ -480,13 +486,19 @@ fn rope_and_gqa_rot_cross_the_tail() {
     // lowering (the section-content gate).
     assert_eq!(inv.get("VPUIP.SW.Kernel"), Some(&1));
     assert_eq!(inv.get("VPUIP.NNDMA"), Some(&4));
-    assert_eq!(inv.get("VPURT.Task"), Some(&5));
-    // every task body is a SW.Kernel or an NNDMA — no Copy survives
+    // wave 11: +1 = the start-barrier SyncDMA task
+    assert_eq!(inv.get("VPURT.Task"), Some(&6));
+    assert_eq!(inv.get("VPUIP.SyncDMA"), Some(&1));
+    // every task body is a SW.Kernel, an NNDMA or the start SyncDMA —
+    // no Copy survives
     for o in ctx.walk_block(ctx.module_block()) {
         if ctx.op(o).name.dialect == "VPURT" && ctx.op(o).name.op == "Task" {
             let body = ctx.exec_body_block(o);
             let inner = &ctx.op(ctx.block(body).ops[0]).name.op;
-            assert!(inner == "SW.Kernel" || inner == "NNDMA", "inner={inner}");
+            assert!(
+                inner == "SW.Kernel" || inner == "NNDMA" || inner == "SyncDMA",
+                "inner={inner}"
+            );
         }
     }
 
