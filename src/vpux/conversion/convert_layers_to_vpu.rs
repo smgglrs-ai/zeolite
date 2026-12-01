@@ -491,13 +491,48 @@ impl ConversionPattern for AddRewrite {
         }
         let operands = rw.remapped_operands(op)?;
         if rank1 < RANK_4D {
-            // :737-747 — reshapeTo4D: 1-fill the leading dims
-            let reshape_to_4d = |rw: &mut ConversionDriver, input: ValueId| -> OpId {
+            // :737-747 — reshapeTo4D: 1-fill the leading dims. The
+            // reference builds these with `createOrFold` — the
+            // const-input half of VPU::ReshapeOp::fold (VPU/IR/ops/
+            // reshape.cpp:39-45: `attr.transform().reshape(shape)`)
+            // materializes a RE-WRAPPED const.Declare at the Add's
+            // position (the [1]->[1,1,1,1] seqlens const — the
+            // reference's post-c2V Subtract_462_3 at the chain head,
+            // dump 25839; GQA13: our plain Reshape survived the whole
+            // VPU tail and folded at the bufferize instead, materializing
+            // the 4D const at a LATE body position — the [Subtract,
+            // EAC-out, EAC-in]-vs-[EAC-out, EAC-in, Subtract] band
+            // 3-cycle at the wrap entry).
+            let reshape_to_4d = |rw: &mut ConversionDriver, input: ValueId| -> ValueId {
                 let shape = rw.ctx.value(input).ty.shape.raw().to_vec();
                 let mut new_shape = vec![1i64; RANK_4D - shape.len()];
                 new_shape.extend_from_slice(&shape);
                 let loc = rw.ctx.op(op).loc.clone().unwrap_or_default();
-                vpu::create_reshape(rw.ctx, InsertPos::Before(op), &loc, input, &new_shape)
+                if let Some(def) = rw.ctx.defining_op(input) {
+                    if rw.ctx.op(def).name == OpName::new("const", "Declare") {
+                        let content = rw.ctx.op(def).attrs.get("content").cloned();
+                        let content_bytes = rw.ctx.op(def).attrs.get("content_bytes").cloned();
+                        let out_ty = retyped_4d(&rw.ctx.value(input).ty.clone());
+                        let new = crate::vpux::ir::create_op_at(
+                            rw.ctx,
+                            OpName::new("const", "Declare"),
+                            vec![],
+                            vec![out_ty],
+                            Some(loc),
+                            InsertPos::Before(op),
+                        );
+                        if let Some(c) = content {
+                            rw.ctx.set_attr(new, "content", c);
+                        }
+                        if let Some(cb) = content_bytes {
+                            rw.ctx.set_attr(new, "content_bytes", cb);
+                        }
+                        crate::vpux::dialect::ie::propagate_storage_elem(rw.ctx, new, def);
+                        return rw.ctx.op(new).results[0];
+                    }
+                }
+                let r = vpu::create_reshape(rw.ctx, InsertPos::Before(op), &loc, input, &new_shape);
+                rw.ctx.op(r).results[0]
             };
             let in1 = reshape_to_4d(rw, operands[0]);
             let in2 = reshape_to_4d(rw, operands[1]);
@@ -515,7 +550,7 @@ impl ConversionPattern for AddRewrite {
             let new = vpu::create_vpu_op_at(
                 rw.ctx,
                 vpu::ADD(),
-                vec![rw.ctx.op(in1).results[0], rw.ctx.op(in2).results[0]],
+                vec![in1, in2],
                 // the VPU op produces the 4D form; the original result
                 // type is restored by the trailing reshape
                 vec![retyped_4d(&result_tys[0])],
