@@ -35,7 +35,9 @@ use crate::elf::types::*;
 use crate::elf::writer::{SymbolRef, Writer};
 use crate::vpux::elf_out::content_sections as content;
 use crate::vpux::elf_out::metadata_section::{emit_network_metadata, NetworkMetadataInput};
-use crate::vpux::elf_out::task_sections::{emit_task_sections, SectionRela};
+use crate::vpux::elf_out::task_sections::{
+    emit_task_sections, emit_task_sections_with_shv_params, SectionRela,
+};
 use crate::vpux::frontend::ir_ext::IeModule;
 use crate::vpux::ir::{IrContext, OpId};
 use crate::vpux::shave_codegen::shave_params::emit_shave_params;
@@ -107,28 +109,90 @@ pub fn emit_blob(ctx: &IrContext, module: &IeModule, perf: &PerfInput) -> Result
     // task.dpu.invariant/variant; MNIST2 RECONCILE the union replaces
     // the old binary XOR)
     let dpu_form = nce_task(ctx).is_some();
-    let shv_form = shv_task(ctx).is_some();
-    let sections = emit_task_sections(ctx)?;
-    let (params, entry, shave_text, shave_data, shave_runtime) = if shv_form {
-        let task = shv_task(ctx).ok_or("no SW.Kernel task (the SHV-form chain)")?;
-        let params = emit_shave_params(ctx, task);
-        let entry = crate::vpux::shave_codegen::shave_resources::kernel_entry_of_task(ctx, task)
-            .ok_or("the kernel entry of the SW.Kernel task does not resolve")?;
-        let shave_text = crate::vpux::shave_codegen::shave_resources::kernel_text(&entry, "4000xx")
-            .ok_or("the shave.text resource")?;
-        let shave_data = crate::vpux::shave_codegen::shave_resources::kernel_data(&entry, "4000xx")
-            .ok_or("the shave.data resource")?;
-        let shave_runtime = crate::vpux::shave_codegen::shave_resources::runtime_text("4000xx")
-            .ok_or("the shave.runtime resource")?;
+    // THE MULTI-KERNEL SHV FORM (the zdec7 session): the SW tasks in
+    // task order drive THREE per-task/per-entry aggregates —
+    //   shave.text  = the DISTINCT kernel entries' ".text" in
+    //                 first-use task order, each placed at a
+    //                 1024-B-aligned offset, with ONE section-level
+    //                 128-B prefetch pad at the end (the golden
+    //                 zdec2's own layout: convert@0, rope_ilv@22528,
+    //                 softmax@27648, activation_swish@46080,
+    //                 eltwise_mul@48128, +128 pad = 73184 — pinned
+    //                 member-for-member against the prebuild ELFs);
+    //   shave.data  = the same concat over ".data"/".arg.data" (all
+    //                 empty on the corpus → the 128-B pad alone);
+    //   shave.params = the PER-TASK kernel-args blobs at 64-B-aligned
+    //                 offsets (the invocation relas' addends — the
+    //                 single-task corpora degenerate to the old
+    //                 offset-0 form, byte-proven by the m4/rope
+    //                 gates).
+    // The old form materialized ONE task's entry/params — correct
+    // only for the single-kernel corpora (rope/m4/mnist).
+    let shv_tasks = crate::vpux::elf_out::task_sections::shv_tasks_in_order(ctx);
+    let shv_form = !shv_tasks.is_empty();
+    let sections = if shv_form {
+        // the params model first — the invocation relas need the
+        // offsets
+        let mut params_data: Vec<u8> = Vec::new();
+        let mut params_relas: Vec<crate::vpux::shave_codegen::shave_params::ParamsRela> =
+            Vec::new();
+        let mut shv_params_offsets: Vec<u64> = Vec::with_capacity(shv_tasks.len());
+        for &t in &shv_tasks {
+            let p = emit_shave_params(ctx, t);
+            let base = (params_data.len() + 63) & !63;
+            params_data.resize(base, 0);
+            shv_params_offsets.push(base as u64);
+            params_data.extend_from_slice(&p.data);
+            for r in p.relas {
+                params_relas.push(crate::vpux::shave_codegen::shave_params::ParamsRela {
+                    offset: r.offset + base as u64,
+                    addend: r.addend,
+                });
+            }
+        }
+        let sections = emit_task_sections_with_shv_params(ctx, &shv_params_offsets)?;
         (
-            Some(params),
-            Some(entry),
-            Some(shave_text),
-            Some(shave_data),
-            Some(shave_runtime),
+            sections,
+            Some(crate::vpux::shave_codegen::shave_params::ShaveParams {
+                data: params_data,
+                relas: params_relas,
+            }),
         )
     } else {
-        (None, None, None, None, None)
+        (emit_task_sections(ctx)?, None)
+    };
+    let (sections, params) = sections;
+    let (shave_text, shave_data, shave_runtime) = if shv_form {
+        use crate::vpux::shave_codegen::shave_resources as res;
+        // the distinct kernel entries in first-use task order
+        let mut entries: Vec<String> = Vec::new();
+        for &t in &shv_tasks {
+            let e = res::kernel_entry_of_task(ctx, t)
+                .ok_or("the kernel entry of the SW.Kernel task does not resolve")?;
+            if !entries.contains(&e) {
+                entries.push(e);
+            }
+        }
+        let mut concat = |sections: &[&str]| -> Result<Vec<u8>, String> {
+            let mut data = Vec::new();
+            for e in &entries {
+                let bytes = res::kernel_elf_section(e, "4000xx", sections)
+                    .ok_or(format!("the {sections:?} resource of kernel entry {e}"))?;
+                let base = (data.len() + 1023) & !1023;
+                data.resize(base, 0);
+                data.extend_from_slice(&bytes);
+            }
+            // the section-level VPUX_SHAVE_KERNEL_PREFETCH_PAD
+            data.extend(std::iter::repeat(0u8).take(res::SHAVE_KERNEL_PREFETCH_PAD));
+            Ok(data)
+        };
+        (
+            Some(concat(&[".text"])?),
+            Some(concat(&[".data", ".arg.data"])?),
+            Some(res::runtime_text("4000xx").ok_or("the shave.runtime resource")?),
+        )
+    } else {
+        (None, None, None)
     };
     let metadata = emit_network_metadata(&NetworkMetadataInput {
         arch_name: "NPU4000",

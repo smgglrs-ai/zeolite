@@ -776,7 +776,38 @@ fn collect_constant_slots(
     (slots, data)
 }
 
+/// The SW.Kernel compute tasks in task order — the shared derivation
+/// blob.rs's multi-kernel SHV form (the shave.text entry order + the
+/// per-task shave.params offsets) and this module's
+/// act_kernel_ranges/invocations lists use (the same `compute`
+/// filter, task-graph order).
+pub fn shv_tasks_in_order(ctx: &IrContext) -> Vec<OpId> {
+    tasks(ctx)
+        .into_iter()
+        .filter(|&t| ctx.op(inner_op(ctx, t)).name.op == "SW.Kernel")
+        .collect()
+}
+
 pub fn emit_task_sections(ctx: &IrContext) -> Result<TaskSections, String> {
+    emit_task_sections_inner(ctx, &[])
+}
+
+/// The multi-kernel SHV form: `emit_task_sections` with the per-task
+/// shave.params section offsets (the invocation rela addends — the
+/// golden zdec2's own model: each SW task's kernel args live at their
+/// own 64-B-aligned params offset, rela'd from the invocation's
+/// kernel_args word).
+pub fn emit_task_sections_with_shv_params(
+    ctx: &IrContext,
+    shv_params_offsets: &[u64],
+) -> Result<TaskSections, String> {
+    emit_task_sections_inner(ctx, shv_params_offsets)
+}
+
+fn emit_task_sections_inner(
+    ctx: &IrContext,
+    shv_params_offsets: &[u64],
+) -> Result<TaskSections, String> {
     let all = tasks(ctx);
     let dma_tasks: Vec<OpId> = all
         .iter()
@@ -1167,7 +1198,7 @@ pub fn emit_task_sections(ctx: &IrContext) -> Result<TaskSections, String> {
         .collect();
     let (act_kernel_ranges, act_kernel_range_relas) = emit_act_kernel_ranges(ctx, &shv_tasks);
     let (act_kernel_invocations, act_kernel_invocation_relas) =
-        emit_act_kernel_invocations(ctx, &shv_tasks);
+        emit_act_kernel_invocations(ctx, &shv_tasks, shv_params_offsets);
 
     // task.dpu.invariant/variant.0.0 — one 352/224-B pair per
     // NCEClusterTask task
@@ -1965,7 +1996,11 @@ fn emit_act_kernel_ranges(ctx: &IrContext, shv_tasks: &[OpId]) -> (Vec<u8>, Vec<
 /// input barrier, real 2) / post_lo=2 (the kernel-exec barrier, real
 /// 1) with the deprecated_pad word 0x401 (the golden's verbatim
 /// content, workload_dpu.rs:232-234).
-fn emit_act_kernel_invocations(ctx: &IrContext, shv_tasks: &[OpId]) -> (Vec<u8>, Vec<SectionRela>) {
+fn emit_act_kernel_invocations(
+    ctx: &IrContext,
+    shv_tasks: &[OpId],
+    shv_params_offsets: &[u64],
+) -> (Vec<u8>, Vec<SectionRela>) {
     let mut data = Vec::with_capacity(shv_tasks.len() * 96);
     let mut relas = Vec::new();
     let locations = super::task_locations::TaskLocations::resolve(ctx);
@@ -1994,7 +2029,10 @@ fn emit_act_kernel_invocations(ctx: &IrContext, shv_tasks: &[OpId]) -> (Vec<u8>,
         relas.push(SectionRela {
             offset: (i * 96 + 8) as u64,
             symbol: "shave.params".into(),
-            addend: 0,
+            // the task's kernel-args offset in shave.params (the
+            // golden zdec2's per-task addends — the single-task
+            // corpora degenerate to 0)
+            addend: shv_params_offsets.get(i).copied().unwrap_or(0) as i64,
         });
         // perf_packet_out (+24): 0 on the rope golden (the attn
         // workloads carry the CMX perf address; this chain has no perf
