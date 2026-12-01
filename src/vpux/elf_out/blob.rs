@@ -104,7 +104,7 @@ pub fn emit_blob(ctx: &IrContext, module: &IeModule, perf: &PerfInput) -> Result
     // task.dpu.invariant/variant + buffer.Constant.0.constant and NO
     // shave sections at all)
     let dpu_form = shv_task(ctx).is_none() && nce_task(ctx).is_some();
-    let sections = emit_task_sections(ctx);
+    let sections = emit_task_sections(ctx)?;
     let (params, entry, shave_text, shave_data, shave_runtime) = if dpu_form {
         (None, None, None, None, None)
     } else {

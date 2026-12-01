@@ -317,9 +317,12 @@ fn mnist2_dbg_dump_our_forms() {
     if msg.is_none() {
         // THE BLOB EMISSION + the golden diff (the mission's gate form)
         let module2 = unsafe { std::mem::transmute::<IeModule, IeModule<'static>>(module) };
+        // THE GOLDEN'S OWN perf values (the perf.metrics section of
+        // mnist-12.blob, parsed: rows [494,404,342,296,262], activity
+        // 0.04710538685321808)
         let perf = zeolite::vpux::elf_out::blob::PerfInput {
-            ticks: [[100; 5]; 5],
-            activity_factor: 0.0,
+            ticks: [[494; 5], [404; 5], [342; 5], [296; 5], [262; 5]],
+            activity_factor: 0.04710538685321808,
         };
         match zeolite::vpux::elf_out::blob::emit_blob(&ctx, &module2, &perf) {
             Ok(blob) => {

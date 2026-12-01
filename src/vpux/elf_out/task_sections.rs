@@ -674,7 +674,7 @@ fn out_of_order_flags(ctx: &IrContext, dma_tasks: &[OpId]) -> Vec<bool> {
 }
 
 /// Emit every task section the chain can produce.
-pub fn emit_task_sections(ctx: &IrContext) -> TaskSections {
+pub fn emit_task_sections(ctx: &IrContext) -> Result<TaskSections, String> {
     let all = tasks(ctx);
     let dma_tasks: Vec<OpId> = all
         .iter()
@@ -984,9 +984,9 @@ pub fn emit_task_sections(ctx: &IrContext) -> TaskSections {
         .filter(|&t| ctx.op(inner_op(ctx, t)).name.op == "NCEClusterTask")
         .collect();
     let (dpu_invariants, dpu_invariant_relas, dpu_variants, dpu_variant_relas, constant_data) =
-        emit_dpu_tasks(ctx, &nce_tasks, &locations);
+        emit_dpu_tasks(ctx, &nce_tasks, &locations)?;
 
-    TaskSections {
+    Ok(TaskSections {
         dma_lists,
         work_items,
         work_item_relas: wi_relas,
@@ -1003,7 +1003,7 @@ pub fn emit_task_sections(ctx: &IrContext) -> TaskSections {
         dpu_variant_relas,
         constant_data,
         work_item_of_task,
-    }
+    })
 }
 
 /// The CMX address an NCEClusterTask operand resolves to — through the
@@ -1100,13 +1100,16 @@ fn emit_dpu_tasks(
     ctx: &IrContext,
     nce_tasks: &[OpId],
     locations: &super::task_locations::TaskLocations,
-) -> (
-    Vec<u8>,
-    Vec<SectionRela>,
-    Vec<u8>,
-    Vec<SectionRela>,
-    Vec<u8>,
-) {
+) -> Result<
+    (
+        Vec<u8>,
+        Vec<SectionRela>,
+        Vec<u8>,
+        Vec<SectionRela>,
+        Vec<u8>,
+    ),
+    String,
+> {
     use crate::workload_dpu_gen::{DpuCmxPlan, DpuConvSpec, DpuPostOp, DpuTaskCfg, DpuTaskType};
     let mut inv_data = Vec::new();
     let mut inv_relas = Vec::new();
@@ -1116,13 +1119,72 @@ fn emit_dpu_tasks(
     for (idx, &t) in nce_tasks.iter().enumerate() {
         let inner = inner_op(ctx, t);
         let operands = ctx.op(inner).operands.clone();
-        if operands.len() < 4 {
+        // MNIST2 RECONCILE: the operand frame reads the task's OWN
+        // operandSegmentSizes (the 26-slot .td segmentation the task
+        // creation records) — the parent_input/parent_output groups
+        // (createNCEClusterTask :259-262, ALWAYS present) moved the
+        // output off the old fixed index. Slot map: input=0,
+        // weights=3, weight_table=5, output_buff=20.
+        let seg = ctx
+            .get_attr(inner, "operandSegmentSizes")
+            .and_then(|a| a.as_int_array())
+            .map(|a| a.to_vec())
+            .unwrap_or_default();
+        let slot_operand = |slot: usize| -> Option<ValueId> {
+            let mut op_idx = 0usize;
+            for (i, &sz) in seg.iter().enumerate() {
+                if i == slot {
+                    return if sz == 1 {
+                        operands.get(op_idx).copied()
+                    } else {
+                        None
+                    };
+                }
+                op_idx += sz as usize;
+            }
+            None
+        };
+        let Some(input_v) = slot_operand(0) else {
             continue;
-        }
+        };
+        let Some(output_v) = slot_operand(20) else {
+            continue;
+        };
+        let weights_v = slot_operand(3);
+        let weight_table_v = slot_operand(5);
+        // the task type (NCETaskType): CONV=0, MAXPOOL=2
+        let task_type = ctx
+            .get_attr(inner, "nce_task_type")
+            .and_then(|a| a.as_int())
+            .unwrap_or(0);
+        let dpu_task = match task_type {
+            0 => DpuTaskType::Conv,
+            2 => DpuTaskType::MaxPool,
+            other => {
+                return Err(format!(
+                    "NCEClusterTask at '{:?}': nce_task_type {other} has no DPU serializer \
+                     (task_sections.rs, the CONV/MAXPOOL corpus set)",
+                    ctx.op(inner).loc
+                ))
+            }
+        };
+        // the kernel padding: the [pads_begin.., pads_end..] attr pair
+        // ([begin_y, begin_x, end_y, end_x]) — top/bottom/left/right
+        let pad_attr = ctx
+            .get_attr(inner, "kernel_padding")
+            .and_then(|a| a.as_int_array())
+            .map(|v| v.to_vec())
+            .unwrap_or_else(|| vec![0, 0, 0, 0]);
+        let (pad_top, pad_bottom, pad_left, pad_right) = (
+            *pad_attr.first().unwrap_or(&0),
+            *pad_attr.get(2).unwrap_or(&0),
+            *pad_attr.get(1).unwrap_or(&0),
+            *pad_attr.get(3).unwrap_or(&0),
+        );
         // the conv geometry: input [N,C,H,W] (OYXI order — the channel
         // dim is d1), output [N,OC,H',W']
-        let in_ty = ctx.value(operands[0]).ty.clone();
-        let out_ty = ctx.value(operands[3]).ty.clone();
+        let in_ty = ctx.value(input_v).ty.clone();
+        let out_ty = ctx.value(output_v).ty.clone();
         let is_ = in_ty.shape.raw();
         let os = out_ty.shape.raw();
         let kernel = ctx
@@ -1141,17 +1203,17 @@ fn emit_dpu_tasks(
             .and_then(|a| a.as_int())
             .unwrap_or(3);
         let spec = DpuConvSpec {
-            task: DpuTaskType::Conv,
+            task: dpu_task,
             c_in: is_[1] as usize,
             c_out: os[1] as usize,
             kernel_h: kernel[0] as usize,
             kernel_w: kernel[1] as usize,
             stride_y: strides[0] as usize,
             stride_x: strides[1] as usize,
-            pad_top: 0,
-            pad_bottom: 0,
-            pad_left: 0,
-            pad_right: 0,
+            pad_top: pad_top as usize,
+            pad_bottom: pad_bottom as usize,
+            pad_left: pad_left as usize,
+            pad_right: pad_right as usize,
             in_h: is_[2] as usize,
             in_w: is_[3] as usize,
             post_op: if ppe_mode == 13 {
@@ -1160,21 +1222,19 @@ fn emit_dpu_tasks(
                 DpuPostOp::None
             },
         };
-        // the CMX plan: the operand buffers + the task locations. The
-        // operand frame (into_frame): [input, weights,
-        // weights_sparsity_map, weight_table, output] — the slots 2/3
-        // exist only on the sparsified form (the ungroup family's
-        // product); the pre-ungroup corpus frame was [input, weights,
-        // weight_table, output]
-        let n_op = operands.len();
-        let (out_slot, table_slot) = if n_op >= 5 { (4, 3) } else { (3, 2) };
-        let act_addr = nce_operand_addr(ctx, operands[0])
+        // the CMX plan: the operand buffers + the task locations (the
+        // slot_operand frame above — the MAXPOOL tasks carry no
+        // weights/weight_table, their wt/kg fields resolve to the CMX
+        // base)
+        let act_addr = nce_operand_addr(ctx, input_v)
             .unwrap_or(crate::vpux::backend::vpux_ip::feasible_allocation::CMX_BASE);
-        let odu_addr = nce_operand_addr(ctx, operands[out_slot])
+        let odu_addr = nce_operand_addr(ctx, output_v)
             .unwrap_or(crate::vpux::backend::vpux_ip::feasible_allocation::CMX_BASE);
-        let wt_base = nce_operand_addr(ctx, operands[1])
+        let wt_base = weights_v
+            .and_then(|w| nce_operand_addr(ctx, w))
             .unwrap_or(crate::vpux::backend::vpux_ip::feasible_allocation::CMX_BASE);
-        let kg_table_addr = nce_operand_addr(ctx, operands[table_slot])
+        let kg_table_addr = weight_table_v
+            .and_then(|w| nce_operand_addr(ctx, w))
             .unwrap_or(crate::vpux::backend::vpux_ip::feasible_allocation::CMX_BASE);
         // THE FUSED-FORM REGISTER DELTAS (the sparsity-compressed
         // weights — the golden m4's own form):
@@ -1278,9 +1338,9 @@ fn emit_dpu_tasks(
         // getInputsInFusingOrder order — the section content is that
         // const's byte window verbatim. The PRE-fusion form (rope-class
         // chains without a fused task): the per-operand const chains.
-        let table_slot_for_const = table_slot;
+        let table_slot_for_const = weight_table_v;
         let fused_const_bytes = || -> Option<Vec<u8>> {
-            let mut v = operands[table_slot_for_const];
+            let mut v = table_slot_for_const?;
             for _ in 0..8 {
                 let def = ctx.defining_op(v)?;
                 let n = &ctx.op(def).name;
@@ -1311,8 +1371,8 @@ fn emit_dpu_tasks(
         } else {
             // the pre-fusion corpus form: the per-operand consts
             // ([table][weights] / the grouped data+map window)
-            let weights_const_chain = |op_idx: usize| -> Option<(Vec<u8>, bool)> {
-                let def = ctx.defining_op(operands[op_idx])?;
+            let weights_const_chain = |op_val: Option<ValueId>| -> Option<(Vec<u8>, bool)> {
+                let def = ctx.defining_op(op_val?)?;
                 if ctx.op(def).name.dialect != "VPUIP" || ctx.op(def).name.op != "NNDMA" {
                     return None;
                 }
@@ -1352,8 +1412,8 @@ fn emit_dpu_tasks(
             };
             // the fused order: the KG TABLE first, then the sparse
             // (data+map) blob — [table][data][map]
-            if let Some((weights_bytes, sparse)) = weights_const_chain(1) {
-                if let Some((table_bytes, _)) = weights_const_chain(table_slot_for_const) {
+            if let Some((weights_bytes, sparse)) = weights_const_chain(weights_v) {
+                if let Some((table_bytes, _)) = weights_const_chain(weight_table_v) {
                     constant_data.extend_from_slice(&table_bytes);
                     constant_data.extend_from_slice(&weights_bytes);
                     let _ = sparse;
@@ -1363,7 +1423,7 @@ fn emit_dpu_tasks(
         let _ = &mut inv_relas;
         let _ = &mut var_relas;
     }
-    (inv_data, inv_relas, var_data, var_relas, constant_data)
+    Ok((inv_data, inv_relas, var_data, var_relas, constant_data))
 }
 
 /// `task.shave.range.{tile}.0` — the VpuActKernelRange serialization

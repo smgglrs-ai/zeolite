@@ -90,7 +90,14 @@ impl TaskOperands {
         let mut ops = vec![self.input];
         let mut seg = vec![1, 0, 0]; // input, input_sparsity_map, input_se_table
                                      // the 14 optional single-slot groups (weights .. parent_output);
-                                     // the parent_* groups are never present on the corpus
+                                     // MNIST2 RECONCILE: createNCEClusterTask
+                                     // (:259-262) passes inputData/inputDataSM/
+                                     // inputDataSE as the parent_input group and
+                                     // outputs.data/outputs.sparsityMap as the
+                                     // parent_output group — ALWAYS present (the
+                                     // input data buffer and the output data
+                                     // buffer again); the parent sparsity-map
+                                     // sub-slots stay absent on the corpus
         for v in [
             self.weights,
             self.weights_sparsity_map,
@@ -101,14 +108,14 @@ impl TaskOperands {
             self.weight_table_bias,
             None::<ValueId>, // weight_table_alpha
             self.weight_zero_points,
-            None::<ValueId>, // spr_lookup_table
-            None::<ValueId>, // pallet_lookup_table
-            None::<ValueId>, // parent_input
-            None::<ValueId>, // parent_input_sparsity_map
-            None::<ValueId>, // parent_input_storage_element_table
-            None::<ValueId>, // parent_output
-            None::<ValueId>, // parent_output_sparsity_map
-            None::<ValueId>, // output_ITI_buff (Variadic, empty)
+            None::<ValueId>,        // spr_lookup_table
+            None::<ValueId>,        // pallet_lookup_table
+            Some(self.input),       // parent_input (:259-261 inputData)
+            None::<ValueId>,        // parent_input_sparsity_map
+            None::<ValueId>,        // parent_input_storage_element_table
+            Some(self.output_buff), // parent_output (:262 outputs.data)
+            None::<ValueId>,        // parent_output_sparsity_map
+            None::<ValueId>,        // output_ITI_buff (Variadic, empty)
         ] {
             if let Some(v) = v {
                 ops.push(v);
@@ -345,26 +352,22 @@ fn ppe_attrs_of(ctx: &IrContext, op: OpId) -> Vec<(String, Attribute)> {
 /// isSuperdenseOp (:333-351) — VPU::NCESparsity::isSuperdenseRequired
 /// over the output order/shape/elem type. The distributed-type branch
 /// is unreachable (no distributed types on the substrate).
+/// MNIST2 RECONCILE: TRANSLATED (the stage28-mnist2 session) —
+/// nce_sparsity.cpp:443-455: superdense is required iff the
+/// inner-most MEMORY dim of the output is not aligned to
+/// VPU::NCEInvariant::getAlignment(elemType) (nce_invariant.cpp:135-138
+/// — max(128/elemBits, 16)). THE MNIST FORM: the 3x3 MaxPool's output
+/// [1,16,4,4] NCHW — the innermost mem dim W=4, 4 % 16 != 0 ->
+/// superdense; every NHWC C=16 output declines.
 fn is_superdense_op(ctx: &IrContext, op: OpId) -> Result<bool, PassError> {
     let out_ty = ctx.value(ctx.op(op).results[0]).ty.clone();
-    // NCESparsity::isSuperdenseRequired (nce_sparsity.cpp): the exact
-    // predicate is the ISuperdenseParse kernel's shape gate — on the
-    // compact corpus types the C/IC density rule resolves through the
-    // channel count vs the 16-element sparsity granularity
-    let channels = channel_count(&out_ty);
-    let _ = channels;
-    Err(PassError {
-        pass: PASS,
-        message: format!(
-            "VPU.{} at '{:?}': isSuperdenseOp's NCESparsity::isSuperdenseRequired \
-             predicate is not translated — no corpus output is superdense (the \
-             wave-7 alignment derivations keep every corpus C a 16-multiple or the \
-             misaligned SW fallback); translate nce_sparsity.cpp before relying on \
-             this path (bufferize_vpu_nce_ops_interface.cpp:333-351)",
-            ctx.op(op).name.op,
-            ctx.op(op).loc
-        ),
-    })
+    // getAlignment(elemType)
+    let elem_bits = out_ty.elem_type.bit_width() as i64;
+    let alignment = std::cmp::max(128 / elem_bits, 16);
+    // toMemoryOrder(outShape).back() % alignment
+    let mem_shape = out_ty.mem_shape();
+    let innermost = mem_shape.last().copied().unwrap_or(0);
+    Ok(innermost % alignment != 0)
 }
 
 /// The C position of an NDType in its logical shape (Dims4D::Act::C = 1).
@@ -501,7 +504,7 @@ pub fn bufferize_nce_convolution(
             kernel_padding: pad,
         },
         ppe_attrs_of(ctx, op),
-        false, // is_superdense — the predication gate above
+        is_superdense_op(ctx, op)?, // :479-482
         cm_sp_pattern_of(ctx, operands[0]),
         None,
         None,
@@ -597,7 +600,7 @@ pub fn bufferize_nce_max_pool(
             kernel_padding: pad,
         },
         ppe_attrs_of(ctx, op),
-        false,
+        is_superdense_op(ctx, op)?, // :543-547
         None,
         None,
         None,
@@ -828,10 +831,12 @@ mod tests {
                 .and_then(|a| a.as_int_array()),
             Some(&[0i64, 0, 0, 0][..])
         );
+        // MNIST2 RE-PIN: the parent_input/parent_output groups are
+        // ALWAYS present (createNCEClusterTask :259-262) — 6 operands
         assert_eq!(
             ctx.op(t).operands.len(),
-            4,
-            "input+weights+table+output_buff"
+            6,
+            "input+weights+table+parent_in+parent_out+output_buff"
         );
         let seg = ctx
             .get_attr(t, "operandSegmentSizes")
@@ -839,7 +844,7 @@ mod tests {
             .unwrap()
             .to_vec();
         assert_eq!(seg.len(), 27, "the full .td group frame (ops.td:792-846)");
-        assert_eq!(seg.iter().sum::<i64>(), 4, "4 present operands");
+        assert_eq!(seg.iter().sum::<i64>(), 6, "6 present operands (+parent)");
         // the PPE attrs carried over (addPPETask's substrate form)
         let ppe = kernel_info_args_of_run(&ctx, t);
         assert!(
@@ -904,10 +909,11 @@ mod tests {
                 .and_then(|a| a.as_int_array()),
             Some(&[2i64, 2][..])
         );
+        // MNIST2 RE-PIN: + the parent groups — 4 operands
         assert_eq!(
             ctx.op(t).operands.len(),
-            2,
-            "input + output_buff (no weights/table)"
+            4,
+            "input + parent_in + parent_out + output_buff (no weights/table)"
         );
     }
 
@@ -953,10 +959,11 @@ mod tests {
             ctx.get_attr(t, "eltwise_type").and_then(|a| a.as_int()),
             Some(EltwiseType::Add as i64)
         );
+        // MNIST2 RE-PIN: + the parent groups — 5 operands
         assert_eq!(
             ctx.op(t).operands.len(),
-            3,
-            "input1 + input2(weights slot) + output"
+            5,
+            "input1 + input2(weights slot) + parent_in + parent_out + output"
         );
         assert!(
             ctx.get_attr(t, "kernel_size").is_none(),
