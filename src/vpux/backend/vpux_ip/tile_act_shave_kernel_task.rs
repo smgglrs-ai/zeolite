@@ -884,6 +884,20 @@ fn create_sub_view(
         src_ty.mem_kind,
     );
     sub_ty.strides = Some(src_ty.get_strides());
+    // subview.cpp:447-449 — VPUIP::SubViewOp::fold's identity arm
+    // (`getSource().getType() == getResult().getType()` => the source):
+    // in the reference the greedy driver folds the freshly created
+    // identity views in the same pattern application — the broadcast
+    // [1,1,1,1] operand of a tiled eltwise stays WHOLE (the posids
+    // SubView 4-vs-6 owner; the wrap dump's own form). Applied at the
+    // creation site — the exact point the reference's fold fires. The
+    // type equality is the zero-offset full-size condition (this
+    // substrate encodes the source's derived strides as None, so a
+    // literal NdType == would never see the identity the reference's
+    // MLIR memref comparison sees).
+    if offsets.iter().all(|&o| o == 0) && sizes == src_ty.shape.raw() {
+        return buffer;
+    }
     let sv = crate::vpux::ir::create_op_at(
         ctx,
         OpName::new("VPUIP", "SubView"),

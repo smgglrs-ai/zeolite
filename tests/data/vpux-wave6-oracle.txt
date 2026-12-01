@@ -1,4 +1,15 @@
 # vpux wave-6 oracle — per-op-class inventory at each pinned pipeline
+# STAGE34-GQA12 (2026-12-01): β+δ CLOSED — the VPUIP view-op identity
+# folds translated (generic_reshape.cpp:125-133 GenericReshapeOp::fold
+# identity arm in the canonicalizer; subview.cpp:447-449 SubViewOp::
+# fold identity arm at the TileActShaveKernelTask creation site — the
+# reference's greedy driver folds both in-pass): the gqa boundary
+# GenericReshape 26 -> 24 (29-canonicalizer) / 31 -> 27 (async-
+# scheduling, c2v-entry) and zdec2's 47 -> 46 / 67 -> 64 — the
+# identity views the reference's own dumps show folded (the gqa
+# gather reshape_output GONE, the posids SubView 6 -> 4 = the wrap
+# dump's own form). Every other count unchanged; m4/rope/mnist
+# untouched (all three byte gates green); zdec2 blob-form gates hold.
 # STAGE34-GQA11 (2026-12-01): THE α ROOT CLOSED — the decomposition
 # now emits in the reference's raw-import order (ov::Model::
 # get_ordered_ops = ov::topological_sort, graph_util.hpp:240-278,
@@ -286,9 +297,9 @@
 26-vpu-default-hw-prefix-skip: VPU.AffineReshape=43 VPU.Concat=2 VPU.Convert=1 VPU.Copy=120 VPU.Expand=2 VPU.GatherDMA=1 VPU.MemPermute=2 VPU.Multiply=2 VPU.NCEConvolution=17 VPU.NCEEltwise=4 VPU.NCEMaxPool=2 VPU.PermuteCast=37 VPU.Reshape=4 VPU.RoPE=4 VPU.ShapeCast=11 VPU.SoftMax=2 VPU.Split=2 VPU.Swish=2 const.Declare=33 
 27-one-shot-bufferize-vpu2vpuip: VPUIP.ConcatView=2 VPUIP.Copy=130 VPUIP.DPUTask=23 VPUIP.Expand=2 VPUIP.GatherDMA=1 VPUIP.GenericReshape=47 VPUIP.NCEClusterTask=23 VPUIP.PermuteCast=37 VPUIP.SW.Kernel=13 VPUIP.ShapeCast=11 VPUIP.SubView=8 VPUIP.SwKernelRun=13 VPURT.SWRunTime=1 builtin.module=1 const.Declare=33 memref.alloc=167 
 28-add-buffers-for-net-results: VPUIP.ConcatView=2 VPUIP.Copy=131 VPUIP.DPUTask=23 VPUIP.Expand=2 VPUIP.GatherDMA=1 VPUIP.GenericReshape=47 VPUIP.NCEClusterTask=23 VPUIP.PermuteCast=37 VPUIP.SW.Kernel=13 VPUIP.ShapeCast=11 VPUIP.SubView=8 VPUIP.SwKernelRun=13 VPURT.SWRunTime=1 builtin.module=1 const.Declare=33 memref.alloc=167 
-29-canonicalizer: VPUIP.ConcatView=2 VPUIP.Copy=131 VPUIP.DPUTask=23 VPUIP.Expand=2 VPUIP.GatherDMA=1 VPUIP.GenericReshape=47 VPUIP.NCEClusterTask=23 VPUIP.PermuteCast=37 VPUIP.SW.Kernel=13 VPUIP.ShapeCast=11 VPUIP.SubView=8 VPUIP.SwKernelRun=13 VPURT.SWRunTime=1 builtin.module=1 const.Declare=32 memref.alloc=167 
-30-async-scheduling: VPUIP.ConcatView=2 VPUIP.Copy=131 VPUIP.DPUTask=23 VPUIP.Expand=2 VPUIP.GatherDMA=1 VPUIP.GenericReshape=67 VPUIP.NCEClusterTask=23 VPUIP.PermuteCast=46 VPUIP.SW.Kernel=13 VPUIP.ShapeCast=14 VPUIP.SubView=8 VPUIP.SwKernelRun=13 VPURT.SWRunTime=1 async.await=1 async.execute=170 async.yield=170 builtin.module=1 const.Declare=32 memref.alloc=167 
-31-convert-async-ops-to-tasks: VPUIP.ConcatView=2 VPUIP.Copy=131 VPUIP.DPUTask=23 VPUIP.Expand=2 VPUIP.GatherDMA=1 VPUIP.GenericReshape=67 VPUIP.NCEClusterTask=23 VPUIP.PermuteCast=46 VPUIP.SW.Kernel=13 VPUIP.ShapeCast=14 VPUIP.SubView=8 VPUIP.SwKernelRun=13 VPURT.DeclareVirtualBarrier=170 VPURT.SWRunTime=1 VPURT.Task=168 builtin.module=1 const.Declare=32 memref.alloc=167 
+29-canonicalizer: VPUIP.ConcatView=2 VPUIP.Copy=131 VPUIP.DPUTask=23 VPUIP.Expand=2 VPUIP.GatherDMA=1 VPUIP.GenericReshape=46 VPUIP.NCEClusterTask=23 VPUIP.PermuteCast=37 VPUIP.SW.Kernel=13 VPUIP.ShapeCast=11 VPUIP.SubView=8 VPUIP.SwKernelRun=13 VPURT.SWRunTime=1 builtin.module=1 const.Declare=32 memref.alloc=167 
+30-async-scheduling: VPUIP.ConcatView=2 VPUIP.Copy=131 VPUIP.DPUTask=23 VPUIP.Expand=2 VPUIP.GatherDMA=1 VPUIP.GenericReshape=64 VPUIP.NCEClusterTask=23 VPUIP.PermuteCast=46 VPUIP.SW.Kernel=13 VPUIP.ShapeCast=14 VPUIP.SubView=8 VPUIP.SwKernelRun=13 VPURT.SWRunTime=1 async.await=1 async.execute=170 async.yield=170 builtin.module=1 const.Declare=32 memref.alloc=167 
+31-convert-async-ops-to-tasks: VPUIP.ConcatView=2 VPUIP.Copy=131 VPUIP.DPUTask=23 VPUIP.Expand=2 VPUIP.GatherDMA=1 VPUIP.GenericReshape=64 VPUIP.NCEClusterTask=23 VPUIP.PermuteCast=46 VPUIP.SW.Kernel=13 VPUIP.ShapeCast=14 VPUIP.SubView=8 VPUIP.SwKernelRun=13 VPURT.DeclareVirtualBarrier=170 VPURT.SWRunTime=1 VPURT.Task=168 builtin.module=1 const.Declare=32 memref.alloc=167 
 == zattn-m4
 00-imported: IE.MatMul=1 const.Declare=1 
 00-ov-gqa-decomposition: IE.MatMul=1 const.Declare=1 
@@ -490,9 +501,9 @@
 26-vpu-default-hw-prefix-skip: VPU.Add=3 VPU.AffineReshape=21 VPU.Concat=1 VPU.Convert=4 VPU.Copy=63 VPU.Expand=2 VPU.GatherDMA=2 VPU.Greater=1 VPU.MemPermute=2 VPU.NCEConvolution=2 VPU.NCEEltwise=1 VPU.NCEMaxPool=3 VPU.PermuteCast=16 VPU.Reshape=5 VPU.RoPE=2 VPU.ScatterUpdate=2 VPU.Select=1 VPU.ShapeCast=3 VPU.Slice=1 VPU.SoftMax=1 const.Declare=9 
 27-one-shot-bufferize-vpu2vpuip: VPUIP.ConcatView=1 VPUIP.Copy=70 VPUIP.DPUTask=6 VPUIP.Expand=2 VPUIP.GatherDMA=2 VPUIP.GenericReshape=26 VPUIP.NCEClusterTask=6 VPUIP.PermuteCast=16 VPUIP.SW.Kernel=16 VPUIP.ShapeCast=3 VPUIP.SubView=3 VPUIP.SwKernelRun=16 VPURT.SWRunTime=1 builtin.module=1 const.Declare=9 memref.alloc=95 
 28-add-buffers-for-net-results: VPUIP.ConcatView=1 VPUIP.Copy=71 VPUIP.DPUTask=6 VPUIP.Expand=2 VPUIP.GatherDMA=2 VPUIP.GenericReshape=26 VPUIP.NCEClusterTask=6 VPUIP.PermuteCast=16 VPUIP.SW.Kernel=16 VPUIP.ShapeCast=3 VPUIP.SubView=3 VPUIP.SwKernelRun=16 VPURT.SWRunTime=1 builtin.module=1 const.Declare=9 memref.alloc=95 
-29-canonicalizer: VPUIP.ConcatView=1 VPUIP.Copy=71 VPUIP.DPUTask=6 VPUIP.Expand=2 VPUIP.GatherDMA=2 VPUIP.GenericReshape=26 VPUIP.NCEClusterTask=6 VPUIP.PermuteCast=16 VPUIP.SW.Kernel=16 VPUIP.ShapeCast=3 VPUIP.SubView=3 VPUIP.SwKernelRun=16 VPURT.SWRunTime=1 builtin.module=1 const.Declare=9 memref.alloc=95 
-30-async-scheduling: VPUIP.ConcatView=1 VPUIP.Copy=71 VPUIP.DPUTask=6 VPUIP.Expand=2 VPUIP.GatherDMA=2 VPUIP.GenericReshape=31 VPUIP.NCEClusterTask=6 VPUIP.PermuteCast=16 VPUIP.SW.Kernel=16 VPUIP.ShapeCast=3 VPUIP.SubView=3 VPUIP.SwKernelRun=16 VPURT.SWRunTime=1 async.await=1 async.execute=97 async.yield=97 builtin.module=1 const.Declare=9 memref.alloc=95 
-31-convert-async-ops-to-tasks: VPUIP.ConcatView=1 VPUIP.Copy=71 VPUIP.DPUTask=6 VPUIP.Expand=2 VPUIP.GatherDMA=2 VPUIP.GenericReshape=31 VPUIP.NCEClusterTask=6 VPUIP.PermuteCast=16 VPUIP.SW.Kernel=16 VPUIP.ShapeCast=3 VPUIP.SubView=3 VPUIP.SwKernelRun=16 VPURT.DeclareVirtualBarrier=97 VPURT.SWRunTime=1 VPURT.Task=95 builtin.module=1 const.Declare=9 memref.alloc=95 
+29-canonicalizer: VPUIP.ConcatView=1 VPUIP.Copy=71 VPUIP.DPUTask=6 VPUIP.Expand=2 VPUIP.GatherDMA=2 VPUIP.GenericReshape=24 VPUIP.NCEClusterTask=6 VPUIP.PermuteCast=16 VPUIP.SW.Kernel=16 VPUIP.ShapeCast=3 VPUIP.SubView=3 VPUIP.SwKernelRun=16 VPURT.SWRunTime=1 builtin.module=1 const.Declare=9 memref.alloc=95 
+30-async-scheduling: VPUIP.ConcatView=1 VPUIP.Copy=71 VPUIP.DPUTask=6 VPUIP.Expand=2 VPUIP.GatherDMA=2 VPUIP.GenericReshape=27 VPUIP.NCEClusterTask=6 VPUIP.PermuteCast=16 VPUIP.SW.Kernel=16 VPUIP.ShapeCast=3 VPUIP.SubView=3 VPUIP.SwKernelRun=16 VPURT.SWRunTime=1 async.await=1 async.execute=97 async.yield=97 builtin.module=1 const.Declare=9 memref.alloc=95 
+31-convert-async-ops-to-tasks: VPUIP.ConcatView=1 VPUIP.Copy=71 VPUIP.DPUTask=6 VPUIP.Expand=2 VPUIP.GatherDMA=2 VPUIP.GenericReshape=27 VPUIP.NCEClusterTask=6 VPUIP.PermuteCast=16 VPUIP.SW.Kernel=16 VPUIP.ShapeCast=3 VPUIP.SubView=3 VPUIP.SwKernelRun=16 VPURT.DeclareVirtualBarrier=97 VPURT.SWRunTime=1 VPURT.Task=95 builtin.module=1 const.Declare=9 memref.alloc=95 
 == mnist-12
 00-imported: IE.Add=3 IE.Convolution=2 IE.MatMul=1 IE.MaxPool8=2 IE.ReLU=2 IE.Reshape=2 const.Declare=8 
 00-ov-gqa-decomposition: IE.Add=3 IE.Convolution=2 IE.MatMul=1 IE.MaxPool8=2 IE.ReLU=2 IE.Reshape=2 const.Declare=8 
