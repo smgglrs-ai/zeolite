@@ -94,27 +94,30 @@ pub fn order_execution_tasks_and_barriers(
         })
     };
 
-    // findReadyOpsFromTaskOpQueues (:95-111): loop while any front task
-    // still waits on a barrier, collecting the front tasks whose wait
-    // set is empty
+    // findReadyOpsFromTaskOpQueues (:95-111): the INNER loop repeats
+    // the front scan until every queue's front waits on a barrier —
+    // ONE BATCH per outer iteration, processed only after the batch is
+    // complete (the barrier resets happen between batches, never
+    // inside one — the collection order is the C++'s own)
     while !all_done(&front) {
-        let all_waiting = front.iter().all(|(t, i)| {
-            let q = task_op_queues.get(t).unwrap();
-            if *i >= q.len() {
-                return true;
-            }
-            !barrier_info.get_wait_barriers(q[*i] as usize).is_empty()
-        });
-        if all_waiting {
-            break;
-        }
         let mut ready_ops: Vec<usize> = Vec::new();
-        for (qi, (t, i)) in front.iter_mut().enumerate() {
-            let _ = qi;
-            let q = task_op_queues.get(t).unwrap();
-            if *i < q.len() && barrier_info.get_wait_barriers(q[*i] as usize).is_empty() {
-                ready_ops.push(q[*i] as usize);
-                *i += 1;
+        loop {
+            let all_waiting = front.iter().all(|(t, i)| {
+                let q = task_op_queues.get(t).unwrap();
+                if *i >= q.len() {
+                    return true;
+                }
+                !barrier_info.get_wait_barriers(q[*i] as usize).is_empty()
+            });
+            if all_waiting {
+                break;
+            }
+            for (t, i) in front.iter_mut() {
+                let q = task_op_queues.get(t).unwrap();
+                if *i < q.len() && barrier_info.get_wait_barriers(q[*i] as usize).is_empty() {
+                    ready_ops.push(q[*i] as usize);
+                    *i += 1;
+                }
             }
         }
         if ready_ops.is_empty() {

@@ -310,8 +310,18 @@ pub fn get_executor_kind(ctx: &IrContext, task: OpId) -> ExecutorKind {
         | ("VPUIP", "SyncDMA")
         | ("VPUIP", "EnqueueDMA")
         | ("VPUIP", "SkipDMA")
-        // FetchDMAOp::getExecutorKind() = DMA_NN (ops.td:2704-2707)
-        | ("VPUIP", "FetchDMA") => ExecutorKind::DMA_NN,
+        // FetchDMAOp::getExecutorKind() = DMA_NN (ops.td:2704-2707);
+        // the whole DMATypeOp family carries it (ops.td:68-84 —
+        // ConvertDMA/PermuteDMA/GatherDMA/ReadOnlyDMA/BarProgDMA/
+        // DecompressDMA/CompressDMA)
+        | ("VPUIP", "FetchDMA")
+        | ("VPUIP", "ConvertDMA")
+        | ("VPUIP", "PermuteDMA")
+        | ("VPUIP", "GatherDMA")
+        | ("VPUIP", "ReadOnlyDMA")
+        | ("VPUIP", "BarProgDMA")
+        | ("VPUIP", "DecompressDMA")
+        | ("VPUIP", "CompressDMA") => ExecutorKind::DMA_NN,
         _ => ExecutorKind::UNKNOWN,
     }
 }
