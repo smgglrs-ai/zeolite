@@ -15,6 +15,20 @@
 # const count. Every other count unchanged; m4/rope/mnist
 # untouched (no GQA op — all three byte gates green).
 # position (the translated IE chain + the IE->VPU boundary). Diffable;
+#
+# STAGE35-ZDEC16 (2026-12-01): OperationFolder::insertKnownConstant's
+# CSE ARM LANDED (FoldUtils.cpp:149-153, keyed on the recorded
+# ContentAttr identity: the fold chain for derived consts, STRUCTURAL
+# bytes+type for pass-created dense consts; imports/resources never
+# merge) — zdec2's const.Declare drops are THE REFERENCE'S OWN
+# canonicalizer CSEs: its post-import const band goes 32 -> 16
+# (dump-pinned, the gqa-13 session's refdump series) and its
+# ConvertAsyncOpsToTasks-entry count is 20 (refdump
+# zdec2-ConvertAsyncOpsToTasks-AFTER.ir); our chain now tracks it
+# (23h: 17 -> 16, 26: 33 -> 22, 29/31: 32 -> 21 — the +1 vs the
+# reference's 20 is an inert non-band const, the full-band blob
+# IDENTICAL-section set unaffected). Every other count unchanged;
+# m4/rope/mnist untouched (all three byte gates green).
 # regenerate with REGENERATE_ORACLE=1 cargo test --test vpux_wave6_oracle.
 #
 # STAGE29-ZDEC5 (2026-12-01): IE.PermuteCastOp::getCanonicalizationPatterns
@@ -269,12 +283,12 @@
 23e-canon-positioning3: IE.Add=4 IE.AffineReshape=27 IE.Convolution=17 IE.Gather=1 IE.MemPermute=6 IE.Multiply=2 IE.PermuteCast=33 IE.Reshape=2 IE.RoPE=4 IE.SoftMax=2 IE.Split=2 IE.Swish=2 const.Declare=15 
 23f-cse-positioning: IE.Add=4 IE.AffineReshape=27 IE.Convolution=17 IE.Gather=1 IE.MemPermute=6 IE.Multiply=2 IE.PermuteCast=33 IE.Reshape=2 IE.RoPE=4 IE.SoftMax=2 IE.Split=2 IE.Swish=2 const.Declare=15 
 23g-expand-activation-channels: IE.Add=4 IE.AffineReshape=27 IE.Concat=2 IE.Convolution=17 IE.Expand=12 IE.Gather=1 IE.MemPermute=6 IE.Multiply=2 IE.PermuteCast=33 IE.Reshape=2 IE.RoPE=4 IE.Slice=6 IE.SoftMax=2 IE.Split=2 IE.Swish=2 const.Declare=17 
-23h-canon-expansion: IE.Add=4 IE.AffineReshape=27 IE.Concat=2 IE.Convolution=17 IE.Expand=12 IE.Gather=1 IE.MemPermute=6 IE.Multiply=2 IE.PermuteCast=33 IE.Reshape=2 IE.RoPE=4 IE.Slice=6 IE.SoftMax=2 IE.Split=2 IE.Swish=2 const.Declare=17 
-23i-optimize-slice-expand: IE.Add=4 IE.AffineReshape=27 IE.Concat=2 IE.Convolution=17 IE.Expand=7 IE.Gather=1 IE.MemPermute=6 IE.Multiply=2 IE.PermuteCast=33 IE.Reshape=2 IE.RoPE=4 IE.Slice=4 IE.SoftMax=2 IE.Split=2 IE.Swish=2 const.Declare=17 
-23j-adjust-convolution-input-shape: IE.Add=4 IE.AffineReshape=61 IE.Concat=2 IE.Convolution=17 IE.Expand=7 IE.Gather=1 IE.MemPermute=6 IE.Multiply=2 IE.PermuteCast=33 IE.Reshape=2 IE.RoPE=4 IE.Slice=4 IE.SoftMax=2 IE.Split=2 IE.Swish=2 const.Declare=17 
-23j5-adjust-input-shape: IE.Add=4 IE.AffineReshape=61 IE.Concat=2 IE.Convolution=17 IE.Expand=6 IE.Gather=1 IE.MemPermute=6 IE.Multiply=2 IE.PermuteCast=33 IE.Reshape=2 IE.RoPE=4 IE.ShapeCast=12 IE.Slice=4 IE.SoftMax=2 IE.Split=2 IE.Swish=2 const.Declare=17 
-23k-canon-expansion2: IE.Add=4 IE.AffineReshape=61 IE.Concat=2 IE.Convolution=17 IE.Expand=6 IE.Gather=1 IE.MemPermute=6 IE.Multiply=2 IE.PermuteCast=33 IE.Reshape=2 IE.RoPE=4 IE.ShapeCast=9 IE.Slice=4 IE.SoftMax=2 IE.Split=2 IE.Swish=2 const.Declare=17 
-23l-optimize-slice-expand-2: IE.Add=4 IE.AffineReshape=61 IE.Concat=2 IE.Convolution=17 IE.Expand=2 IE.Gather=1 IE.MemPermute=6 IE.Multiply=2 IE.PermuteCast=33 IE.Reshape=2 IE.RoPE=4 IE.ShapeCast=9 IE.SoftMax=2 IE.Split=2 IE.Swish=2 const.Declare=17 
+23h-canon-expansion: IE.Add=4 IE.AffineReshape=27 IE.Concat=2 IE.Convolution=17 IE.Expand=12 IE.Gather=1 IE.MemPermute=6 IE.Multiply=2 IE.PermuteCast=33 IE.Reshape=2 IE.RoPE=4 IE.Slice=6 IE.SoftMax=2 IE.Split=2 IE.Swish=2 const.Declare=16 
+23i-optimize-slice-expand: IE.Add=4 IE.AffineReshape=27 IE.Concat=2 IE.Convolution=17 IE.Expand=7 IE.Gather=1 IE.MemPermute=6 IE.Multiply=2 IE.PermuteCast=33 IE.Reshape=2 IE.RoPE=4 IE.Slice=4 IE.SoftMax=2 IE.Split=2 IE.Swish=2 const.Declare=16 
+23j-adjust-convolution-input-shape: IE.Add=4 IE.AffineReshape=61 IE.Concat=2 IE.Convolution=17 IE.Expand=7 IE.Gather=1 IE.MemPermute=6 IE.Multiply=2 IE.PermuteCast=33 IE.Reshape=2 IE.RoPE=4 IE.Slice=4 IE.SoftMax=2 IE.Split=2 IE.Swish=2 const.Declare=16 
+23j5-adjust-input-shape: IE.Add=4 IE.AffineReshape=61 IE.Concat=2 IE.Convolution=17 IE.Expand=6 IE.Gather=1 IE.MemPermute=6 IE.Multiply=2 IE.PermuteCast=33 IE.Reshape=2 IE.RoPE=4 IE.ShapeCast=12 IE.Slice=4 IE.SoftMax=2 IE.Split=2 IE.Swish=2 const.Declare=16 
+23k-canon-expansion2: IE.Add=4 IE.AffineReshape=61 IE.Concat=2 IE.Convolution=17 IE.Expand=6 IE.Gather=1 IE.MemPermute=6 IE.Multiply=2 IE.PermuteCast=33 IE.Reshape=2 IE.RoPE=4 IE.ShapeCast=9 IE.Slice=4 IE.SoftMax=2 IE.Split=2 IE.Swish=2 const.Declare=16 
+23l-optimize-slice-expand-2: IE.Add=4 IE.AffineReshape=61 IE.Concat=2 IE.Convolution=17 IE.Expand=2 IE.Gather=1 IE.MemPermute=6 IE.Multiply=2 IE.PermuteCast=33 IE.Reshape=2 IE.RoPE=4 IE.ShapeCast=9 IE.SoftMax=2 IE.Split=2 IE.Swish=2 const.Declare=16 
 23m-cse-expansion: IE.Add=4 IE.AffineReshape=57 IE.Concat=2 IE.Convolution=17 IE.Expand=2 IE.Gather=1 IE.MemPermute=6 IE.Multiply=2 IE.PermuteCast=33 IE.Reshape=2 IE.RoPE=4 IE.ShapeCast=9 IE.SoftMax=2 IE.Split=2 IE.Swish=2 const.Declare=16 
 23n-propagate-affine-reshape-2nd: IE.Add=4 IE.AffineReshape=47 IE.Concat=2 IE.Convolution=17 IE.Expand=2 IE.Gather=1 IE.MemPermute=6 IE.Multiply=2 IE.PermuteCast=33 IE.Reshape=2 IE.RoPE=4 IE.ShapeCast=9 IE.SoftMax=2 IE.Split=2 IE.Swish=2 const.Declare=16 
 23o-canon-expansion3: IE.Add=4 IE.AffineReshape=47 IE.Concat=2 IE.Convolution=17 IE.Expand=2 IE.Gather=1 IE.MemPermute=6 IE.Multiply=2 IE.PermuteCast=33 IE.Reshape=2 IE.RoPE=4 IE.ShapeCast=9 IE.SoftMax=2 IE.Split=2 IE.Swish=2 const.Declare=16 
@@ -283,12 +297,12 @@
 23r-canon-exit: IE.Add=4 IE.AffineReshape=43 IE.Concat=2 IE.Convolution=17 IE.Expand=2 IE.Gather=1 IE.MaxPool=2 IE.MemPermute=2 IE.Multiply=2 IE.PermuteCast=37 IE.Reshape=2 IE.RoPE=4 IE.ShapeCast=11 IE.SoftMax=2 IE.Split=2 IE.Swish=2 const.Declare=16 
 24-convert-ie-to-vpu-nce: IE.AffineReshape=43 IE.Concat=2 IE.Expand=2 IE.Gather=1 IE.MemPermute=2 IE.Multiply=2 IE.PermuteCast=37 IE.Reshape=2 IE.RoPE=4 IE.ShapeCast=11 IE.SoftMax=2 IE.Split=2 IE.Swish=2 VPU.NCEConvolution=17 VPU.NCEEltwise=4 VPU.NCEMaxPool=2 const.Declare=33 
 25-convert-layers-to-vpu: VPU.AffineReshape=43 VPU.Concat=2 VPU.Expand=2 VPU.Gather=1 VPU.MemPermute=2 VPU.Multiply=2 VPU.NCEConvolution=17 VPU.NCEEltwise=4 VPU.NCEMaxPool=2 VPU.PermuteCast=37 VPU.Reshape=2 VPU.RoPE=4 VPU.ShapeCast=11 VPU.SoftMax=2 VPU.Split=2 VPU.Swish=2 const.Declare=33 
-26-vpu-default-hw-prefix-skip: VPU.AffineReshape=43 VPU.Concat=2 VPU.Convert=1 VPU.Copy=120 VPU.Expand=2 VPU.GatherDMA=1 VPU.MemPermute=2 VPU.Multiply=2 VPU.NCEConvolution=17 VPU.NCEEltwise=4 VPU.NCEMaxPool=2 VPU.PermuteCast=37 VPU.Reshape=4 VPU.RoPE=4 VPU.ShapeCast=11 VPU.SoftMax=2 VPU.Split=2 VPU.Swish=2 const.Declare=33 
-27-one-shot-bufferize-vpu2vpuip: VPUIP.ConcatView=2 VPUIP.Copy=130 VPUIP.DPUTask=23 VPUIP.Expand=2 VPUIP.GatherDMA=1 VPUIP.GenericReshape=47 VPUIP.NCEClusterTask=23 VPUIP.PermuteCast=37 VPUIP.SW.Kernel=13 VPUIP.ShapeCast=11 VPUIP.SubView=8 VPUIP.SwKernelRun=13 VPURT.SWRunTime=1 builtin.module=1 const.Declare=33 memref.alloc=167 
-28-add-buffers-for-net-results: VPUIP.ConcatView=2 VPUIP.Copy=131 VPUIP.DPUTask=23 VPUIP.Expand=2 VPUIP.GatherDMA=1 VPUIP.GenericReshape=47 VPUIP.NCEClusterTask=23 VPUIP.PermuteCast=37 VPUIP.SW.Kernel=13 VPUIP.ShapeCast=11 VPUIP.SubView=8 VPUIP.SwKernelRun=13 VPURT.SWRunTime=1 builtin.module=1 const.Declare=33 memref.alloc=167 
-29-canonicalizer: VPUIP.ConcatView=2 VPUIP.Copy=131 VPUIP.DPUTask=23 VPUIP.Expand=2 VPUIP.GatherDMA=1 VPUIP.GenericReshape=46 VPUIP.NCEClusterTask=23 VPUIP.PermuteCast=37 VPUIP.SW.Kernel=13 VPUIP.ShapeCast=11 VPUIP.SubView=8 VPUIP.SwKernelRun=13 VPURT.SWRunTime=1 builtin.module=1 const.Declare=32 memref.alloc=167 
-30-async-scheduling: VPUIP.ConcatView=2 VPUIP.Copy=131 VPUIP.DPUTask=23 VPUIP.Expand=2 VPUIP.GatherDMA=1 VPUIP.GenericReshape=64 VPUIP.NCEClusterTask=23 VPUIP.PermuteCast=46 VPUIP.SW.Kernel=13 VPUIP.ShapeCast=14 VPUIP.SubView=8 VPUIP.SwKernelRun=13 VPURT.SWRunTime=1 async.await=1 async.execute=170 async.yield=170 builtin.module=1 const.Declare=32 memref.alloc=167 
-31-convert-async-ops-to-tasks: VPUIP.ConcatView=2 VPUIP.Copy=131 VPUIP.DPUTask=23 VPUIP.Expand=2 VPUIP.GatherDMA=1 VPUIP.GenericReshape=64 VPUIP.NCEClusterTask=23 VPUIP.PermuteCast=46 VPUIP.SW.Kernel=13 VPUIP.ShapeCast=14 VPUIP.SubView=8 VPUIP.SwKernelRun=13 VPURT.DeclareVirtualBarrier=170 VPURT.SWRunTime=1 VPURT.Task=168 builtin.module=1 const.Declare=32 memref.alloc=167 
+26-vpu-default-hw-prefix-skip: VPU.AffineReshape=43 VPU.Concat=2 VPU.Convert=1 VPU.Copy=120 VPU.Expand=2 VPU.GatherDMA=1 VPU.MemPermute=2 VPU.Multiply=2 VPU.NCEConvolution=17 VPU.NCEEltwise=4 VPU.NCEMaxPool=2 VPU.PermuteCast=37 VPU.Reshape=4 VPU.RoPE=4 VPU.ShapeCast=11 VPU.SoftMax=2 VPU.Split=2 VPU.Swish=2 const.Declare=22 
+27-one-shot-bufferize-vpu2vpuip: VPUIP.ConcatView=2 VPUIP.Copy=130 VPUIP.DPUTask=23 VPUIP.Expand=2 VPUIP.GatherDMA=1 VPUIP.GenericReshape=47 VPUIP.NCEClusterTask=23 VPUIP.PermuteCast=37 VPUIP.SW.Kernel=13 VPUIP.ShapeCast=11 VPUIP.SubView=8 VPUIP.SwKernelRun=13 VPURT.SWRunTime=1 builtin.module=1 const.Declare=22 memref.alloc=167 
+28-add-buffers-for-net-results: VPUIP.ConcatView=2 VPUIP.Copy=131 VPUIP.DPUTask=23 VPUIP.Expand=2 VPUIP.GatherDMA=1 VPUIP.GenericReshape=47 VPUIP.NCEClusterTask=23 VPUIP.PermuteCast=37 VPUIP.SW.Kernel=13 VPUIP.ShapeCast=11 VPUIP.SubView=8 VPUIP.SwKernelRun=13 VPURT.SWRunTime=1 builtin.module=1 const.Declare=22 memref.alloc=167 
+29-canonicalizer: VPUIP.ConcatView=2 VPUIP.Copy=131 VPUIP.DPUTask=23 VPUIP.Expand=2 VPUIP.GatherDMA=1 VPUIP.GenericReshape=46 VPUIP.NCEClusterTask=23 VPUIP.PermuteCast=37 VPUIP.SW.Kernel=13 VPUIP.ShapeCast=11 VPUIP.SubView=8 VPUIP.SwKernelRun=13 VPURT.SWRunTime=1 builtin.module=1 const.Declare=21 memref.alloc=167 
+30-async-scheduling: VPUIP.ConcatView=2 VPUIP.Copy=131 VPUIP.DPUTask=23 VPUIP.Expand=2 VPUIP.GatherDMA=1 VPUIP.GenericReshape=64 VPUIP.NCEClusterTask=23 VPUIP.PermuteCast=46 VPUIP.SW.Kernel=13 VPUIP.ShapeCast=14 VPUIP.SubView=8 VPUIP.SwKernelRun=13 VPURT.SWRunTime=1 async.await=1 async.execute=170 async.yield=170 builtin.module=1 const.Declare=21 memref.alloc=167 
+31-convert-async-ops-to-tasks: VPUIP.ConcatView=2 VPUIP.Copy=131 VPUIP.DPUTask=23 VPUIP.Expand=2 VPUIP.GatherDMA=1 VPUIP.GenericReshape=64 VPUIP.NCEClusterTask=23 VPUIP.PermuteCast=46 VPUIP.SW.Kernel=13 VPUIP.ShapeCast=14 VPUIP.SubView=8 VPUIP.SwKernelRun=13 VPURT.DeclareVirtualBarrier=170 VPURT.SWRunTime=1 VPURT.Task=168 builtin.module=1 const.Declare=21 memref.alloc=167 
 == zattn-m4
 00-imported: IE.MatMul=1 const.Declare=1 
 00-ov-gqa-decomposition: IE.MatMul=1 const.Declare=1 

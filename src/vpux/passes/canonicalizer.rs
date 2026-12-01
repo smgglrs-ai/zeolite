@@ -626,19 +626,32 @@ fn reorder_content_bytes(
 /// const) carries NO identity here and never folds: the reference's
 /// own importer never resource-shares them.
 pub(crate) fn content_attr_of(ctx: &IrContext, op: OpId) -> Option<Attribute> {
-    ctx.op(op).attrs.get("content_attr").cloned()
+    if let Some(k) = ctx.op(op).attrs.get("content_attr") {
+        return Some(k.clone());
+    }
+    // The DENSE-ATTR regime: a pass-created const whose content is a
+    // plain byte value (ContentAttr::get(DenseElementsAttr) in the
+    // reference — e.g. ConvertIEToVPUNCE's per-conv weights tables,
+    // EAC's zero consts) carries STRUCTURAL identity — two such consts
+    // with equal bytes CSE (the reference's own Attr equality; the
+    // zdec2 qk/pv table pairs, dump-pinned: canonicalizer-merged to
+    /// ONE source per kind pre-PatchWeightsTable, the per-task
+    /// relocated copies then landing adjacent to it — the golden's
+    /// kind-major band). The import windows (the Opaque `content`
+    /// form, offset-bearing) and the FuseConstants products (no
+    /// content attr) are RESOURCE-based — distinct, never merged.
+    match ctx.op(op).attrs.get("content") {
+        Some(Attribute::Bytes(b)) => Some(Attribute::Bytes(b.clone())),
+        _ => None,
+    }
 }
 
 /// The derived key a const-materializing fold stamps: the base's
 /// identity (its recorded chain, or — for a chainless base — the base
 /// op's own unique id, the base RESOURCE) + the transform descriptor.
-pub(crate) fn derived_content_attr(
-    ctx: &IrContext,
-    base: OpId,
-    transform: String,
-) -> Attribute {
-    let base_key = content_attr_of(ctx, base)
-        .unwrap_or_else(|| Attribute::Opaque(format!("op{}", base.0)));
+pub(crate) fn derived_content_attr(ctx: &IrContext, base: OpId, transform: String) -> Attribute {
+    let base_key =
+        content_attr_of(ctx, base).unwrap_or_else(|| Attribute::Opaque(format!("op{}", base.0)));
     Attribute::Opaque(format!("{base_key:?}|{transform}"))
 }
 
@@ -2882,8 +2895,8 @@ pub(crate) fn folder_insert_known_constants(
         // THE CSE ARM (FoldUtils.cpp:149-153): a constant whose
         // (dialect, ContentAttr, type) is already registered folds
         // ONTO the earlier op — replaceAllUsesWith + erase, no move.
-        // The gqa-13 recorded gap, now translated: the identity key is
-        // the recorded derivation chain (the substrate's ContentAttr
+        // The gqa-13 recorded gap, now translated: the identity key
+        // is the recorded derivation chain (the substrate's ContentAttr
         // base+chain equality), NOT the materialized bytes — two
         // distinct-resource imports with equal bytes keep distinct
         // `content` window attrs and never merge, while two identical
@@ -2895,8 +2908,9 @@ pub(crate) fn folder_insert_known_constants(
         // attr — e.g. the FuseConstants products, distinct resources
         // in the reference) NEVER folds: None keys are unmergeable.
         if let Some(k) = &key {
-            if let Some((_, _, prev_result)) =
-                registered.iter().find(|(rk, t, _)| rk.as_ref() == Some(k) && *t == res_ty)
+            if let Some((_, _, prev_result)) = registered
+                .iter()
+                .find(|(rk, t, _)| rk.as_ref() == Some(k) && *t == res_ty)
             {
                 ctx.replace_all_uses_with(result, *prev_result);
                 ctx.erase_op(op);
