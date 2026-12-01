@@ -47,17 +47,16 @@ impl VclLogger {
             // Return actual size + 1 for '\0' (vcl_logger.hpp:63-65)
             unsafe { *size = local_log.len() + 1 };
         } else if unsafe { *size } == local_log.len() + 1 {
-            // Copy when the size matches exactly (vcl_logger.hpp:66-68)
+            // Copy when the size matches exactly (vcl_logger.hpp:66-68).
+            // The C++ memcpy's len+1 bytes from c_str() — which is
+            // NUL-terminated BY CONSTRUCTION; a Rust String is NOT (the
+            // byte at [len] is unspecified heap state — the
+            // saved_log_roundtrip test caught it reading garbage). Copy
+            // the len bytes and write the NUL explicitly.
             unsafe {
-                std::ptr::copy_nonoverlapping(
-                    local_log.as_ptr(),
-                    log as *mut u8,
-                    local_log.len() + 1,
-                );
+                std::ptr::copy_nonoverlapping(local_log.as_ptr(), log as *mut u8, local_log.len());
+                std::ptr::write(log.add(local_log.len()) as *mut u8, 0);
             }
-            // ensure NUL termination even if the stored string grew a stale
-            // byte — the C++ memcpy copies len+1 from c_str() which is
-            // NUL-terminated by construction
         } else {
             // vcl_logger.hpp:69-72
             return VCL_RESULT_ERROR_INVALID_ARGUMENT;

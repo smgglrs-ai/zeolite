@@ -2,6 +2,17 @@
 # position (the translated IE chain + the IE->VPU boundary). Diffable;
 # regenerate with REGENERATE_ORACLE=1 cargo test --test vpux_wave6_oracle.
 #
+# STAGE29-MNIST3 (2026-12-01): AdjustMemorySpaceForSHVOps' Convert arm
+# landed (isConvertSupportedOnDMA, NPU40XX/utils.hpp:18-33 — f32->f16/
+# bf16 are DMA-supported, everything else goes to the SHAVE CMX
+# placement) — mnist-12's f16->f32 sink Convert now gets the
+# input-0-CMX + output-DDR copy pair (+2 VPU.Copy, +2 memref.alloc at
+# 27-31; the reference's own sink-chain form — the golden's CMX SW.
+# Kernel), and zdec2's embedding si32->i64 Converts fire the same arm
+# (VPU.Copy 80 -> 116 at 26, TOWARD the reference's own 117 — the
+# zdec3 report's named 37-copy/CMX family owner). m4/rope unchanged
+# (no non-DMA Convert at the pass position — both byte gates green).
+#
 # STAGE28-GQA (2026-12-01): the 00-ov-gqa-decomposition stage — the OV
 # pre-import GroupQueryAttentionDecomposition (openvino group_query_
 # attention_decomposition.cpp:60-800, gated by isGQAFlashEligible —

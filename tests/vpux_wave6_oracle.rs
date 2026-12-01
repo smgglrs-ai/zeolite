@@ -337,6 +337,17 @@ fn build_characterization() -> String {
     out.push_str("# position (the translated IE chain + the IE->VPU boundary). Diffable;\n");
     out.push_str("# regenerate with REGENERATE_ORACLE=1 cargo test --test vpux_wave6_oracle.\n");
     out.push_str("#\n");
+    out.push_str("# STAGE29-MNIST3 (2026-12-01): AdjustMemorySpaceForSHVOps' Convert arm\n");
+    out.push_str("# landed (isConvertSupportedOnDMA, NPU40XX/utils.hpp:18-33 — f32->f16/\n");
+    out.push_str("# bf16 are DMA-supported, everything else goes to the SHAVE CMX\n");
+    out.push_str("# placement) — mnist-12's f16->f32 sink Convert now gets the\n");
+    out.push_str("# input-0-CMX + output-DDR copy pair (+2 VPU.Copy, +2 memref.alloc at\n");
+    out.push_str("# 27-31; the reference's own sink-chain form — the golden's CMX SW.\n");
+    out.push_str("# Kernel), and zdec2's embedding si32->i64 Converts fire the same arm\n");
+    out.push_str("# (VPU.Copy 80 -> 116 at 26, TOWARD the reference's own 117 — the\n");
+    out.push_str("# zdec3 report's named 37-copy/CMX family owner). m4/rope unchanged\n");
+    out.push_str("# (no non-DMA Convert at the pass position — both byte gates green).\n");
+    out.push_str("#\n");
     out.push_str("# STAGE28-GQA (2026-12-01): the 00-ov-gqa-decomposition stage — the OV\n");
     out.push_str("# pre-import GroupQueryAttentionDecomposition (openvino group_query_\n");
     out.push_str("# attention_decomposition.cpp:60-800, gated by isGQAFlashEligible —\n");

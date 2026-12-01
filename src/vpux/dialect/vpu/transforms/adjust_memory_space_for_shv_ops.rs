@@ -26,8 +26,11 @@
 //!   !canBeBufferizedToCopies = false (no BoundedTensorType on the
 //!   substrate); StridedSlice → the stridingLevel computation
 //!   (:50-85); PermuteCast → !canBeBufferizedToCast = false; Convert →
-//!   isConvertSupportedOnDMA — NOT translated (loud; no VPU.Convert
-//!   reaches the pass on the corpus); default → true.
+//!   !isConvertSupportedOnDMA (NPU40XX/utils.hpp:18-33: arch ≥ 40XX —
+//!   always true on the substrate — and input F32 with dst BF16/F16;
+//!   the mnist head f32→f16 Convert is DMA-supported → NOT to shave,
+//!   the f16→f32 sink Convert IS → moveIntoCMX, the sink chain's CMX
+//!   placement owner); default → true.
 //! - **`SwIoDmaOpInterface`** (specialized.td:568-571: AttentionDMA,
 //!   base.td:60-72): both loops return early — the op moves its own
 //!   data. Corpus: gqa-rot's AttentionDMA.
@@ -137,6 +140,30 @@ fn strided_slice_can_be_copies(ctx: &IrContext, op: OpId) -> bool {
     striding_level <= 2
 }
 
+/// isConvertSupportedOnDMA (NPU40XX/utils.hpp:18-33): the arch gate is
+/// NPU40XX+ (always true — the substrate targets the 40XX goldens) and
+/// inputElementType.isF32() && (dst.isBF16() || dst.isF16()).
+fn is_convert_supported_on_dma(ctx: &IrContext, op: OpId) -> Result<bool, PassError> {
+    let od = ctx.op(op);
+    let dst = od
+        .attrs
+        .get("dst_elem_type")
+        .and_then(|a| a.as_str())
+        .ok_or_else(|| PassError {
+            pass: "VPU.AdjustMemorySpaceForSHVOps",
+            message: format!(
+                "VPU.Convert at '{:?}' carries no dst_elem_type attr — the per-axis \
+                 Convert form is not translated (adjust_memory_space_for_shv_ops.cpp:98)",
+                od.loc
+            ),
+        })?;
+    let in_f32 = ctx.value_type(od.operands[0]).elem_type == crate::vpux::ir::types::ElemType::F32;
+    // the attr is stamped by the Convert creation (ie.rs/nce.rs) —
+    // accept both spellings the substrate carries
+    let out_dma = matches!(dst.to_lowercase().as_str(), "f16" | "bf16");
+    Ok(in_f32 && out_dma)
+}
+
 /// willBeBufferizedToShave (:93-101).
 fn will_be_bufferized_to_shave(ctx: &IrContext, op: OpId) -> Result<bool, PassError> {
     let name = ctx.op(op).name.op.as_str();
@@ -148,23 +175,8 @@ fn will_be_bufferized_to_shave(ctx: &IrContext, op: OpId) -> Result<bool, PassEr
         // canBeBufferizedToCast = !BoundedTensorType = true → NOT to
         // shave
         "PermuteCast" => Ok(false),
-        // Convert -> !isConvertSupportedOnDMA (NPU40XX/utils.hpp:18-32):
-        // on NPU40XX, DMA-supported iff the input elem is f32 AND the
-        // dst elem is bf16/f16 — everything else runs on shave.
-        // MNIST/GQA RECONCILE: the stage29-mnist3 session landed the
-        // same arm (the mnist head/tail Converts); the merge reconciles
-        "Convert" => {
-            let input = ctx.op(op).operands[0];
-            let in_f32 = matches!(
-                ctx.value(input).ty.elem_type,
-                crate::vpux::ir::types::ElemType::F32
-            );
-            let dst_f16 = matches!(
-                ctx.value(ctx.op(op).results[0]).ty.elem_type,
-                crate::vpux::ir::types::ElemType::F16 | crate::vpux::ir::types::ElemType::BF16
-            );
-            Ok(!(in_f32 && dst_f16))
-        }
+        // !isConvertSupportedOnDMA (NPU40XX/utils.hpp:18-33)
+        "Convert" => Ok(!is_convert_supported_on_dma(ctx, op)?),
         _ => Ok(true),
     }
 }
@@ -501,6 +513,91 @@ mod tests {
         let ops = ctx.walk_block(body);
         assert!(!ops.iter().any(|&o| ctx.op(o).name.op == "Copy"));
         assert!(!ops.iter().any(|&o| ctx.op(o).name.op == "RoPE"));
+    }
+
+    /// The Convert arm (isConvertSupportedOnDMA, NPU40XX/utils.hpp:18-33):
+    /// f32→f16 is DMA-supported → NOT moved to shave; f16→f32 is NOT
+    /// supported → moved (the mnist sink chain's owner).
+    #[test]
+    fn convert_arm_is_convert_supported_on_dma() {
+        // f16 -> f32: NOT DMA-supported → moveIntoCMX fires
+        let mut ctx = IrContext::default();
+        let body = build_func(&mut ctx);
+        {
+            let a1 = ctx.add_block_arg(body, f16(vec![1, 8], DimsOrder::CWH));
+            let mut b = OpBuilder::new(&mut ctx);
+            let conv = b.create(
+                N::new("VPU", "Convert"),
+                vec![a1],
+                vec![NdType::new(
+                    Shape(vec![1, 8]),
+                    DimsOrder::CWH,
+                    ElemType::F32,
+                    MemoryKind::DDR,
+                )],
+                body,
+            );
+            b.ctx()
+                .set_attr(conv, "dst_elem_type", Attribute::Str("f32".into()));
+            let cv = b.ctx().op(conv).results[0];
+            b.create(N::new("func", "return"), vec![cv], vec![], body);
+        }
+        AdjustMemorySpaceForSHVOpsPass
+            .run(&mut ctx, &PassContext::default())
+            .unwrap();
+        let ops = ctx.walk_block(body);
+        // 1 input copy into CMX + 1 output copy back to DDR
+        assert_eq!(
+            ops.iter().filter(|&&o| ctx.op(o).name.op == "Copy").count(),
+            2
+        );
+        let kernel = ops
+            .iter()
+            .copied()
+            .find(|&o| ctx.op(o).name.op == "Convert")
+            .unwrap();
+        assert_eq!(
+            ctx.value_type(ctx.op(kernel).operands[0]).mem_kind,
+            MemoryKind::CMX_NN
+        );
+        assert_eq!(
+            ctx.value_type(ctx.op(kernel).results[0]).mem_kind,
+            MemoryKind::CMX_NN
+        );
+
+        // f32 -> f16: DMA-supported → untouched (the head ConvertDMA)
+        let mut ctx = IrContext::default();
+        let body = build_func(&mut ctx);
+        {
+            let a1 = ctx.add_block_arg(body, f16(vec![1, 8], DimsOrder::CWH));
+            // operand is f32, dst f16
+            let a2 = ctx.add_block_arg(
+                body,
+                NdType::new(
+                    Shape(vec![1, 8]),
+                    DimsOrder::CWH,
+                    ElemType::F32,
+                    MemoryKind::DDR,
+                ),
+            );
+            let _ = a1;
+            let mut b = OpBuilder::new(&mut ctx);
+            let conv = b.create(
+                N::new("VPU", "Convert"),
+                vec![a2],
+                vec![f16(vec![1, 8], DimsOrder::CWH)],
+                body,
+            );
+            b.ctx()
+                .set_attr(conv, "dst_elem_type", Attribute::Str("f16".into()));
+            let cv = b.ctx().op(conv).results[0];
+            b.create(N::new("func", "return"), vec![cv], vec![], body);
+        }
+        AdjustMemorySpaceForSHVOpsPass
+            .run(&mut ctx, &PassContext::default())
+            .unwrap();
+        let ops = ctx.walk_block(body);
+        assert!(!ops.iter().any(|&o| ctx.op(o).name.op == "Copy"));
     }
 
     /// The all-fit placement: every io enters the CMX indices (the
