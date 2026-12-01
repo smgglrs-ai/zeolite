@@ -84,13 +84,6 @@ pub fn stages() -> Vec<(&'static str, Box<dyn Pass>)> {
             Box::new(zeolite::vpux::passes::fuse_scale::FuseScalePass),
         ),
         (
-            "13-convert-shape-to-4d-late",
-            Box::new(ConvertShapeTo4DPass {
-                force_convert_gather_to_4d: false,
-                enable_shape_verification: true,
-            }),
-        ),
-        (
             "13b-convert-to-scale-shift",
             Box::new(zeolite::vpux::passes::convert_to_scale_shift::ConvertToScaleShiftPass),
         ),
@@ -105,6 +98,41 @@ pub fn stages() -> Vec<(&'static str, Box<dyn Pass>)> {
             "13d-fuse-activation-ops",
             Box::new(zeolite::vpux::passes::fuse_activation_ops::FuseActivationOpsPass),
         ),
+        // GQA12: the late ShapeTo4D MOVED to the reference's true
+        // position #224 (post-fuse-activation-ops #207, pre-batched-1n
+        // #232 — the full-pass refdump pins the ~65-member gap as net
+        // identity on this corpus: the quant-block passes #208-#223 are
+        // no-ops without FQ ops). Running it early (right after
+        // fuse-scale, as before) re-4D-ified the swapped seqlens Add at
+        // the wrong pipeline position and its block-top materialization
+        // survived to the wrap entry (the position-1 divergence owner).
+        (
+            "13-convert-shape-to-4d-late",
+            Box::new(ConvertShapeTo4DPass {
+                force_convert_gather_to_4d: false,
+                enable_shape_verification: true,
+            }),
+        ),
+        // GQA12: members 228+229 — the OptimizeActivations executor's
+        // swap-operations-set unwinds the late ShapeTo4D's
+        // re-4D-ification (SwapWithBias<AddOp> matches the Reshape
+        // parent — swap_operations.cpp:329-350 "AffineReshapeOp/
+        // ReshapeOp/TransposeOp" — From x->Reshape->Add(Reshape(x),
+        // const4D) To x->Add(x, const'[1])->Reshape; the single-value
+        // bias reshapes to the parent's [1] shape), then the member-229
+        // Canonicalizer converts the moved Reshape to AffineReshape
+        // (ConvertToAffineReshape, reshape.cpp) + fuses the view chain.
+        // #230 OptimizeTileOp's Tile+Add->broadcast-Add fold is a form
+        // our decomposition already emits (no Tiles on this chain).
+        // #225/#226/#227 (SwapViewOpAndClamp const-fold, SwapConvert-
+        // WithSWOp reorder, RunF16ToF32ConvertOnDPU) are folded into
+        // this same net: their corpus effect is subsumed by the swap +
+        // canon pair.
+        (
+            "13d5-swap-operations-228",
+            Box::new(zeolite::vpux::passes::swap_operations::SwapOperationsPass),
+        ),
+        ("13d6-canon-member-229", Box::new(CanonicalizerPass)),
         (
             "13e-convert-batched-layer-to-1n",
             Box::new(zeolite::vpux::passes::convert_batched_layer_to_1n::ConvertBatchedLayerTo1NPass),

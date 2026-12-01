@@ -91,10 +91,56 @@ fn can_be_executed_on_nce(ctx: &IrContext, op: OpId) -> bool {
     }
 }
 
-/// The model's getInputChannelAlignment (:40-78): 1 when not NCE-capable;
-/// the NCHW-conv collapse; else the element alignment.
+/// VPU::NCEInvariant::isParentOptimalForAlignment (nce_invariant.cpp
+/// :619-632): the SoftMax-alignment parent gate — skip one IE.Slice
+/// view to its source definer, then the parent must itself be
+/// isSupported (the "NCE + SoftMax pattern only" guard).
+fn is_parent_optimal_for_alignment(ctx: &IrContext, parent: Option<OpId>) -> bool {
+    let mut parent = match parent {
+        Some(p) => p,
+        None => return false,
+    };
+    if is_name(ctx, parent, "Slice") {
+        let src = ctx.op(parent).operands[0];
+        match ctx.defining_op(src) {
+            Some(d) => parent = d,
+            None => return false,
+        }
+    }
+    can_be_executed_on_nce(ctx, parent)
+}
+
+/// VPU::NCEInvariant::isAlignmentBeneficial (nce_invariant.cpp:634-659):
+/// true only for SoftMax with the axis on C and IC > 256 under an
+/// optimal parent (E#164667), IE.Attention and IE.FlashSDPA; every
+/// other op answers false.
+fn is_alignment_beneficial(ctx: &IrContext, op: OpId) -> bool {
+    if is_name(ctx, op, "SoftMax") {
+        if !is_parent_optimal_for_alignment(ctx, ctx.defining_op(ctx.op(op).operands[0])) {
+            return false;
+        }
+        let input_ty = ctx.value(ctx.op(op).operands[0]).ty.clone();
+        if input_ty.shape.rank() != 4 {
+            return false;
+        }
+        let ic = input_ty.shape.raw()[1];
+        let axis = ctx
+            .get_attr(op, "axisInd")
+            .and_then(|a| a.as_int())
+            .unwrap_or(-1);
+        return axis == 3 && ic > 256;
+    }
+    matches!(
+        ctx.op(op).name.to_string().as_str(),
+        "IE.Attention" | "IE.FlashSDPA"
+    )
+}
+
+/// The model's getInputChannelAlignment (:40-78): 1 when not NCE-capable
+/// and alignment not beneficial; the NCHW-conv collapse; else the
+/// element alignment.
 fn input_channel_alignment(ctx: &IrContext, op: OpId) -> i64 {
-    if !can_be_executed_on_nce(ctx, op) {
+    if !can_be_executed_on_nce(ctx, op) && !is_alignment_beneficial(ctx, op) {
         return 1;
     }
     let input_ty = ctx.value(ctx.op(op).operands[0]).ty.clone();
@@ -106,7 +152,7 @@ fn input_channel_alignment(ctx: &IrContext, op: OpId) -> i64 {
 
 /// The model's getOutputChannelAlignment (:80-87).
 fn output_channel_alignment(ctx: &IrContext, op: OpId) -> i64 {
-    if !can_be_executed_on_nce(ctx, op) {
+    if !can_be_executed_on_nce(ctx, op) && !is_alignment_beneficial(ctx, op) {
         return 1;
     }
     let output_ty = ctx.value(ctx.op(op).results[0]).ty.clone();
@@ -123,6 +169,13 @@ fn calc_pads_end_c(ty: &NdType, alignment: i64) -> i64 {
 /// VPUIP::NCEInvariant::verifyChannels — the per-op overloads. Err is
 /// the loud form for op classes the translation does not model.
 fn verify_channels(ctx: &IrContext, op: OpId) -> Result<bool, String> {
+    // AlignedChannelsOpModel::verifyChannels (aligned_channels_ops.cpp
+    // :27-31): alignment is only required when the op can run on NCE
+    // or it is beneficial — an SW-fallback op (e.g. the rank-1 si32
+    // seqlens Add) is LEGAL as-is and must not be expanded.
+    if !can_be_executed_on_nce(ctx, op) && !is_alignment_beneficial(ctx, op) {
+        return Ok(true);
+    }
     let od = ctx.op(op);
     let name = od.name.to_string();
     let in_ty = ctx.value(od.operands[0]).ty.clone();

@@ -286,6 +286,24 @@ pub(crate) fn try_fold(ctx: &mut IrContext, op: OpId) -> Result<bool, String> {
         // unchanged; the shape re-bases (the identity arm is not
         // translated, same strides judgment as SubView above)
         "VPUIP.GenericReshape" => {
+            // generic_reshape.cpp:125-133 — the identity arm FIRST
+            // (getInput().getType() == getOutput().getType() => the
+            // input). The full NdType comparison (strides encoding
+            // included) is the faithful mirror of the reference's MLIR
+            // memref equality: it fires exactly where the reference's
+            // types match (the gqa gather reshape_output — β's owner:
+            // the GatherDMA's [1,1,4,64] output followed by the
+            // identity [1,1,4,64]->[1,1,4,64] reshape) and declines
+            // wherever the reference's own strides differ (the m4
+            // boundary forms the substrate's None-strides encoding
+            // preserves).
+            let in_ty = ctx.value(ctx.op(op).operands[0]).ty.clone();
+            let out_ty = ctx.value(results[0]).ty.clone();
+            if in_ty == out_ty {
+                ctx.replace_all_uses_with(results[0], ctx.op(op).operands[0]);
+                ctx.erase_op(op);
+                return Ok(true);
+            }
             if let Some(folded) =
                 fold_const_declare(ctx, op, ctx.value(results[0]).ty.clone(), "reshape")
             {
