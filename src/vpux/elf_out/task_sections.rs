@@ -1544,9 +1544,7 @@ fn emit_dpu_tasks(
             // boundaries; the single-page m4/mnist corpora chain every
             // variant in list order (their form, unchanged).
             next_variant_addr: nce_tasks.get(idx + 1).and_then(|&tn| {
-                let page_of = |op: OpId| {
-                    ctx.get_attr(op, "wlmPage").and_then(|a| a.as_int())
-                };
+                let page_of = |op: OpId| ctx.get_attr(op, "wlmPage").and_then(|a| a.as_int());
                 if page_of(t) == page_of(tn) {
                     locations
                         .location

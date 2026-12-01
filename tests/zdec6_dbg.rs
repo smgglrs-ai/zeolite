@@ -225,6 +225,38 @@ fn zdec6_dbg_dpu_task_dump() {
     std::fs::write("/tmp/opencode/zdec6-dpu-tasks.txt", out).unwrap();
 }
 
+/// THE zdec2 COMPILE PERF (the m4/mnist protocol: warm cache, 7 runs,
+/// median over the full chain read_model → import → the pinned IE
+/// chain → the DefaultHW tail → the blob emission) vs the reference's
+/// own 0.103 s (zdec2.result.json) — the one-sided not-slower gate
+/// (ratio ≤ 1.2).
+#[test]
+fn zdec6_dbg_compile_perf() {
+    let mut times: Vec<f64> = Vec::new();
+    for _ in 0..7 {
+        let t0 = std::time::Instant::now();
+        let (ctx, module) = run_chain_with_module("zdec2");
+        let perf = PerfInput {
+            ticks: [[175; 5], [143; 5], [121; 5], [105; 5], [92; 5]],
+            activity_factor: 0.0,
+        };
+        let blob = emit_blob(&ctx, &module, &perf).expect("emission");
+        times.push(t0.elapsed().as_secs_f64());
+        assert!(!blob.is_empty());
+    }
+    times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let median = times[3];
+    eprintln!("zdec2 compile: median {median:.4} s (runs {times:?})");
+    std::fs::create_dir_all("/tmp/opencode").unwrap();
+    std::fs::write("/tmp/opencode/zdec2-perf.txt", format!("{median}\n")).unwrap();
+    // the reference's own 0.103 s (zdec2.result.json) — the one-sided
+    // gate: ours must not be > 1.2x the reference
+    assert!(
+        median <= 0.103 * 1.2,
+        "compile perf regression: {median:.4} s vs the reference's 0.103 s"
+    );
+}
+
 /// THE FULL-BLOB DIFF (the mission gate, probe form): the emission +
 /// the structure-aware report vs the golden.
 #[test]

@@ -239,12 +239,41 @@ fn ops_equivalent(ctx: &IrContext, a: OpId, b: OpId) -> bool {
 
 /// The CSE hash key: name + attrs + operand ids + result types (CSE.cpp
 /// OperationHasher — attributes and operands hashed structurally).
+/// PERF (the stage30-zdec6 compile-perf round): the Bytes attr's Debug
+/// print materializes the WHOLE const payload (zdec2's embedding table
+/// is ~600 KB — megabytes of formatted string per op, ~25 ms per CSE
+/// run); the key is only a HASH BUCKET — equivalence is decided by
+/// ops_equivalent's exact attr compare — so the payload rides a
+/// deterministic length+hash fingerprint instead (equal attrs always
+/// produce equal fingerprints; a collision merely costs one rejected
+/// ops_equivalent check).
+fn bytes_fingerprint(b: &[u8]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    b.len().hash(&mut h);
+    b.hash(&mut h);
+    h.finish()
+}
+
+fn attr_key(v: &crate::vpux::ir::Attribute) -> String {
+    match v {
+        crate::vpux::ir::Attribute::Bytes(b) => {
+            format!("Bytes#{:016x}#{}", bytes_fingerprint(b), b.len())
+        }
+        crate::vpux::ir::Attribute::Array(items) => {
+            let inner: Vec<String> = items.iter().map(attr_key).collect();
+            format!("[{}]", inner.join(","))
+        }
+        other => format!("{other:?}"),
+    }
+}
+
 fn cse_key(ctx: &IrContext, op: OpId) -> String {
     use std::fmt::Write as _;
     let od = ctx.op(op);
     let mut key = format!("{}", od.name);
     for (k, v) in &od.attrs {
-        let _ = write!(key, "|{k}={v:?}");
+        let _ = write!(key, "|{k}={}", attr_key(v));
     }
     for &o in &od.operands {
         let _ = write!(key, "|{o:?}");
