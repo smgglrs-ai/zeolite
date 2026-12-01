@@ -217,11 +217,14 @@ pub fn build_optimize_copies_pipeline(enable_ops_as_dma: bool) -> Vec<BackendEnt
             "dialect/VPUIP/transforms/passes/fuse_ddr_copies_into_concats.cpp",
             6,
         ),
-        gap(
-            "VPUIP.OptimizeParallelCopies",
-            "dialect/VPUIP/transforms/passes/optimize_parallel_copies.cpp",
-            6,
-        ),
+        // ZDEC10 RECONCILE: TRANSLATED (this session) — the
+        // parallel-copy sibling fusion (the zdec2 8-vs-2 cos/sin
+        // copy owner: the reference's 197_664→665 dump dedups the
+        // four RoPE ops' cos/sin DDR→CMX copies to the two shared
+        // root buffers; OptimizeDMACopies itself is a no-op there)
+        BackendEntry::Pass(Box::new(
+            crate::vpux::backend::vpux_ip::optimize_parallel_copies::OptimizeParallelCopiesPass,
+        )),
         gap(
             "VPUIP.OptimizeSubviewCopies",
             "dialect/VPUIP/transforms/passes/optimize_subview_copies.cpp",

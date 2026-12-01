@@ -48,6 +48,9 @@ pub mod optimize_async_deps;
 // per-run task split, NPU40XX :158)
 pub mod optimize_convert_dma;
 pub mod optimize_copies;
+// ZDEC10 RECONCILE: NEW module (the parallel-copy sibling fusion —
+// the zdec2 8-vs-2 cos/sin copy owner, this session)
+pub mod optimize_parallel_copies;
 pub mod patch_weights_table;
 pub mod pipelines;
 pub mod propagate_sparsity_compression;
