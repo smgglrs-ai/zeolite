@@ -350,6 +350,166 @@ fn mnist4_nce_operand_chains() {
     }
 }
 
+/// Run the tail member-by-member and print the task order after every
+/// member — the hunt for the pass that puts the ConvertDMA between the
+/// fetch placeholders (the golden keeps [fetch-DPU, fetch-SHV, sync,
+/// ConvertDMA]).
+#[test]
+fn mnist4_tail_task_order_trace() {
+    let dir = corpus_dir().join("corpus");
+    let xml = std::fs::read(dir.join("mnist-12.xml")).unwrap();
+    let bin = std::fs::read(dir.join("mnist-12.bin")).unwrap();
+    let model = read_model(&xml, &bin).unwrap();
+    let module = import_network(&model, &ImportNetworkConfig::default()).unwrap();
+    let mut ctx = module.to_substrate();
+    let pc = PassContext::default();
+    let mut stages: Vec<Box<dyn zeolite::vpux::passes::Pass>> = vec![
+        Box::new(ConvertVariadicSplitToStridedSlicePass),
+        Box::new(CanonicalizerPass),
+        Box::new(ConvertGQAToAttentionDMAPass),
+        Box::new(ConvertNceOpsTo4DPass),
+        Box::new(ReshapeMatMulInputsPass {
+            enable_grouped_matmul: false,
+        }),
+        Box::new(SwishFusionPass),
+        Box::new(zeolite::vpux::passes::batch_op_processing::BatchOpProcessingPipelineExecutorPass {
+            enable_grouped_matmul: false,
+        }),
+        Box::new(CanonicalizerPass),
+        Box::new(ConvertPrecisionToFPPass::default()),
+        Box::new(zeolite::vpux::passes::use_user_precision::UseUserPrecisionPass),
+        Box::new(CanonicalizerPass),
+        Box::new(zeolite::vpux::passes::ie::CsePass),
+        Box::new(ConvertMatMulToConvPass),
+        Box::new(zeolite::vpux::passes::convert_fc_to_conv::ConvertFCToConvPass),
+        Box::new(ConvertShapeTo4DPass::default()),
+        Box::new(CanonicalizerPass),
+        Box::new(ConvertShapeTo4DPass {
+            force_convert_gather_to_4d: false,
+            enable_shape_verification: true,
+        }),
+        Box::new(zeolite::vpux::passes::convert_to_scale_shift::ConvertToScaleShiftPass),
+        Box::new(CanonicalizerPass),
+        Box::new(zeolite::vpux::passes::fuse_activation_ops::FuseActivationOpsPass),
+        Box::new(zeolite::vpux::passes::convert_batched_layer_to_1n::ConvertBatchedLayerTo1NPass),
+        Box::new(zeolite::vpux::passes::propagate_affine_reshape::PropagateAffineReshapePass),
+        Box::new(zeolite::vpux::passes::propagate_transpose::PropagateTransposePass),
+        Box::new(CanonicalizerPass),
+        Box::new(TransposeToPermuteCastPass),
+        Box::new(AdjustLayoutsPass),
+        Box::new(CanonicalizerPass),
+        Box::new(zeolite::vpux::passes::optimize_reorders::OptimizeReordersPass),
+        Box::new(zeolite::vpux::passes::ie::CsePass),
+        Box::new(CanonicalizerPass),
+        Box::new(
+            zeolite::vpux::passes::convert_reorder_to_permute_quantize::ConvertReorderToPermuteQuantizePass,
+        ),
+        Box::new(zeolite::vpux::passes::convert_to_mem_permute::ConvertToMemPermutePass),
+        Box::new(CanonicalizerPass),
+        Box::new(
+            zeolite::vpux::passes::propagate_mem_permute_through_softmax::PropagateMemPermuteThroughSoftMaxPass,
+        ),
+        Box::new(CanonicalizerPass),
+        Box::new(
+            zeolite::vpux::passes::propagate_mem_permute_before_op::PropagateMemPermuteBeforeOpPass,
+        ),
+        Box::new(CanonicalizerPass),
+        Box::new(zeolite::vpux::passes::ie::CsePass),
+        Box::new(zeolite::vpux::passes::expand_activation_channels::ExpandActivationChannelsPass),
+        Box::new(CanonicalizerPass),
+        Box::new(zeolite::vpux::passes::optimize_slice_expand::OptimizeSliceExpandPass),
+        Box::new(zeolite::vpux::passes::adjust_convolution_input_shape::AdjustConvolutionInputShapePass),
+        Box::new(zeolite::vpux::passes::adjust_input_shape::AdjustInputShapePass),
+        Box::new(CanonicalizerPass),
+        Box::new(zeolite::vpux::passes::optimize_slice_expand::OptimizeSliceExpandPass),
+        Box::new(zeolite::vpux::passes::ie::CsePass),
+        Box::new(zeolite::vpux::passes::propagate_affine_reshape::PropagateAffineReshapePass),
+        Box::new(CanonicalizerPass),
+        Box::new(
+            zeolite::vpux::passes::mem_permute_processing::MemPermuteProcessingPipelineRewriterExecutorPass,
+        ),
+        Box::new(zeolite::vpux::passes::mem_permute_processing::ConvertMemPermuteToOpPass),
+        Box::new(CanonicalizerPass),
+        Box::new(zeolite::vpux::conversion::convert_ie_to_vpu_nce::ConvertIEToVPUNCEPass),
+        Box::new(ConvertLayers2VPUPass),
+    ];
+    for mut s in stages.drain(..) {
+        s.run(&mut ctx, &pc).unwrap();
+    }
+    for mut e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
+        let _ = e.run(&mut ctx, &pc);
+    }
+    OneShotBufferizeVPU2VPUIPPass.run(&mut ctx, &pc).unwrap();
+    AddBuffersForNetResultsPass::default()
+        .run(&mut ctx, &pc)
+        .unwrap();
+    CanonicalizerPass.run(&mut ctx, &pc).unwrap();
+    let task_order = |ctx: &IrContext| -> Vec<String> {
+        ctx.walk_block(ctx.module_block())
+            .into_iter()
+            .filter(|&o| ctx.op(o).name.dialect == "VPURT" && ctx.op(o).name.op == "Task")
+            .map(|o| {
+                ctx.op(o)
+                    .loc
+                    .clone()
+                    .unwrap_or_else(|| "?".into())
+                    .split('.')
+                    .next_back()
+                    .unwrap_or("?")
+                    .to_string()
+            })
+            .collect()
+    };
+    let mut prev = task_order(&ctx);
+    for entry in zeolite::vpux::backend::npu40xx::pipelines::build_vpuip_default_hw_pipeline_40xx(
+        &zeolite::vpux::backend::npu40xx::pipelines::Arch40xxDefaultHwOptions::default(),
+    ) {
+        let name = entry.name();
+        if name.contains("WlmSplitGraphToPages") {
+            // the queue assignment the FIFO simulation walks
+            let func = ctx
+                .get_ops_by_name(ctx.module_block(), "func", "func")
+                .into_iter()
+                .next()
+                .unwrap();
+            let queues = zeolite::vpux::core::barrier_info::get_task_op_queues(
+                &ctx,
+                ctx.exec_body_block(func),
+                1,
+                None,
+            );
+            for (q, v) in queues.iter() {
+                let by_index: std::collections::HashMap<u32, String> = ctx
+                    .walk_block(ctx.module_block())
+                    .into_iter()
+                    .filter(|&o| ctx.op(o).name.dialect == "VPURT" && ctx.op(o).name.op == "Task")
+                    .map(|o| {
+                        (
+                            ctx.get_attr(o, "taskIndex")
+                                .and_then(|a| a.as_int())
+                                .unwrap_or(-1) as u32,
+                            ctx.op(o).loc.clone().unwrap_or_default(),
+                        )
+                    })
+                    .collect();
+                let locs: Vec<String> = v
+                    .iter()
+                    .map(|&i| by_index.get(&i).cloned().unwrap_or_default())
+                    .collect();
+                println!("QUEUE {q:?}: {locs:?}");
+            }
+        }
+        let mut e = entry;
+        let _ = e.run(&mut ctx, &pc);
+        let now = task_order(&ctx);
+        if now != prev {
+            println!("ORDER CHANGED after {name}:");
+            println!("  {:?}", now);
+            prev = now;
+        }
+    }
+}
+
 /// Full hex dump of one named section in both blobs (payload bytes).
 #[test]
 fn mnist4_dump_named_section() {

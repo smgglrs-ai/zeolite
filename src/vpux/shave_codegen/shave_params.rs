@@ -142,11 +142,38 @@ pub fn emit_shave_params(ctx: &IrContext, task: OpId) -> ShaveParams {
     let n = tensors.len();
     let mut data = Vec::new();
     let mut relas = Vec::new();
-    // the MemRefData array (the 8-B separator word the golden carries
-    // between the array and the appended dims/strides — observed = 1
-    // on the rope golden, byte-proven; the current common_types.h
-    // carries no such field — recorded as the build-form word)
-    let array_base = n * 40 + 8;
+    // the kernel's SCALAR args — the SwKernelRun's `attrs` (the
+    // KernelInfo.args the sw lowering threads, sw_utils.cpp:321-322):
+    // each serializes as ONE u64 word right after the MemRefData
+    // array (the rope golden's word at 160 = its RoPE mode scalar 1 —
+    // the stage28-fin session had it pinned as an unconditional
+    // "separator" word; the mnist golden's convert kernel carries NO
+    // scalar and its dims start directly at n*40, the +8-B owner of
+    // this session's shave.params 312-vs-304 delta)
+    let body = ctx.exec_body_block(task);
+    let inner_op = ctx.block(body).ops[0];
+    let run = ctx
+        .block(ctx.exec_body_block(inner_op))
+        .ops
+        .iter()
+        .copied()
+        .find(|&o| ctx.op(o).name.dialect == "VPUIP" && ctx.op(o).name.op == "SwKernelRun");
+    let scalar_args: Vec<i64> = run
+        .and_then(|r| ctx.get_attr(r, "attrs"))
+        .and_then(|a| match a {
+            crate::vpux::ir::Attribute::Array(arr) => Some(arr.clone()),
+            _ => None,
+        })
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|a| {
+                    a.as_int()
+                        .or_else(|| a.as_int_array().and_then(|v| v.first().copied()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let array_base = n * 40 + scalar_args.len() * 8;
     // pass 1: the headers
     for (i, &v) in tensors.iter().enumerate() {
         let ty = &ctx.value(v).ty;
@@ -181,8 +208,10 @@ pub fn emit_shave_params(ctx: &IrContext, task: OpId) -> ShaveParams {
         data.extend_from_slice(&m);
         let _ = i;
     }
-    // the separator word (observed 1 on the rope golden)
-    data.extend_from_slice(&1u64.to_le_bytes());
+    // the kernel's scalar args (one u64 word each — see the doc above)
+    for &a in &scalar_args {
+        data.extend_from_slice(&(a as u64).to_le_bytes());
+    }
     // pass 2: the arrays — the INPUT group's dims (i32, minor-to-major)
     // then its strides (i64, bits), then the OUTPUT group's — the
     // golden rope's layout (its rela addends: m0/m1/m2 dims at
