@@ -416,6 +416,22 @@ impl Pass for WlmSplitGraphToPagesPass {
             // of the predecessor's wait barriers and stops consuming
             // its own (map mutations — the IR task operands are
             // re-synced downstream, the setWaitBarriers convention).
+            //
+            // :236-243 — the reference re-initializes a
+            // BarrierPagesSplitHandler over the IR's page assignment
+            // (initializeForLegalization(true)) before the SHV arm:
+            // its ensureBoundaryTasksHaveUpdateBarriers ENFORCE arm
+            // mutates the same BarrierInfo the arm then extends. The
+            // gqa-4 fix: this pass previously ran NEITHER the
+            // enforcement NOR the closing
+            // orderExecutionTasksAndBarriers — the arm's re-wiring
+            // mutations were silently dropped (never updateIR'd into
+            // the IR).
+            {
+                let handler =
+                    crate::vpux::backend::vpurt::wlm_legalize_split_graph_to_pages::PageSplitHandler::initialize_for_legalization(module, func, true);
+                barrier_info = handler.barrier_info;
+            }
             for (queue_type, task_vec) in &task_op_queues {
                 if queue_type.exec_kind
                     != crate::vpux::core::execution_group_analysis::ExecutorKind::SHAVE_ACT
@@ -485,6 +501,11 @@ impl Pass for WlmSplitGraphToPagesPass {
                     );
                 }
             }
+
+            // :245-247 — orderExecutionTasksAndBarriers syncs the
+            // enforcement + re-wiring mutations into the IR (the
+            // updateIR inside).
+            order_execution_tasks_and_barriers(module, func, &mut barrier_info, true)?;
 
             barrier_info.clear_attributes(module);
         }

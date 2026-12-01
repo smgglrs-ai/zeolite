@@ -608,11 +608,11 @@ impl BarrierSimulator {
                     let mut found = None;
                     for pid in 0..to_virtual.len() {
                         if to_virtual[pid] == -1
-                            && !self
+                            && self
                                 .barrier_pid_to_vid_instances_queue_map
                                 .get(&(pid as i64))
-                                .unwrap()
-                                .is_empty()
+                                .map(|q| !q.is_empty())
+                                .unwrap_or(false)
                         {
                             found = Some(pid as i64);
                             break;

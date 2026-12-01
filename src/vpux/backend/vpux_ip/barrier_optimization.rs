@@ -196,7 +196,7 @@ fn merge_barriers(
 /// postProcessBarrierOps (barrier_legalization_utils.cpp:112-135) —
 /// erase the unused barriers (the merged-away/reset ones) and move the
 /// rest to the top of the block, keeping their relative order.
-fn post_process_barrier_ops(ctx: &mut IrContext, func_block: crate::vpux::ir::BlockId) {
+pub(crate) fn post_process_barrier_ops(ctx: &mut IrContext, func_block: crate::vpux::ir::BlockId) {
     let barrier_ops: Vec<OpId> = ctx
         .block(func_block)
         .ops
