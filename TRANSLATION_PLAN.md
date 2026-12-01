@@ -4127,3 +4127,51 @@ Gates: rope + m4 + mnist byte-identical; gqa forms hold
 green (the one failure is the documented zdec6 perf load-flap under
 the parallel agent — standalone GREEN at 0.1141 s); fmt clean; zeolite
 blob sha256 795525b2..c96 unchanged.
+## Stage 35-zdec15 — THE CONSTANT-BAND ROOT DECOMPOSED (the zdec14 "windows vs fused" attribution disproven from the golden's own bytes; the 1192 B + 64 B attributed with zero residual)
+
+**CHARACTERIZATION SESSION (2026-12-01, branch stage35-zdec15; full
+report docs/vpux-zdec15-report.md).** The mission was the zdec14
+report's final root: our fused [table][flattened sparse blob] weight
+constant vs the golden's claimed pieced [table][compressed-weights
+window][sparsity-map window] form. Direct byte comparison DISPROVES
+the premise: our 34816-B fused const (band slot 24576) and the
+golden's (slot 29184) are BYTE-IDENTICAL, as is the 24576-B head —
+the golden reads ONE 34816-B DMA source for the fused const exactly
+as we do; m4 and zdec2 do not differ in band form (FuseWeightsAttr's
+appendContentToVector windows equal the raw folded bytes on this
+corpus; the window semantics live in Const::DeclareOp::serialize's
+getTotalAllocSize sizing, inert here). The "four DMA sources" of the
+zdec14 report are the SIX SMALL CONSTS' own DMAs, not windowed pieces.
+
+The remaining delta decomposes BYTE-EXACTLY (instruments:
+scripts/zdec15-dma-dump.py, scripts/zdec15-band-probe.py,
+tests/zdec15_dbg.rs `zdec15_band_order_probe`, + a 54-run
+Canonicalizer BEFORE/AFTER refdump series):
+- **1024 B** = one duplicated 8x64-f16-zero pad-filter const (ours
+  two — EAC creates it per layer; the reference creates ONE, LATE,
+  first visible at canonicalizer #48-era);
+- **96 B + 72 B** = 7 work-item descriptor relas our emitter
+  over-emits (golden queue-0.0 descriptors [16],[19],[29],[37] and
+  three 0.1 positions are not work-item heads);
+- **= the mission's 1192 B translatable + the 64-B DEB boundary,
+  zero residual**;
+- same-size content roots: the BAND ORDER (golden
+  [Constant_2][six smalls][13 fused]; ours scattered — the golden's
+  order is produced by the reference's REAL mlir canonicalizer
+  REVERSING the top-of-function const sequence at the
+  HardwareAdaptation canonicalizer (run #51 of 54, dump-isolated),
+  after an earlier post-FuseConstants canonicalizer hoist) and the
+  embedding-GatherDMA 2-D row-gather form (golden width-256 lines,
+  stride-0 src with gather indices; ours a flat 24576→64 1-D form —
+  the first dma.0.0 payload divergence +3604 is inside it).
+
+No pipeline code changed (the session's deliverable is the corrected
+decomposition + the instruments; the zdec14 entry point is
+superseded by the report's (e) list: the canonicalizer const
+hooks, the pad-filter provenance, the wi-rela grouping, the
+GatherDMA form). Gates: rope + m4 + mnist blob IDENTICAL; zdec2
+853440 unchanged; the zdec6 perf gate GREEN at median 0.0205 s;
+1040 tests green, 0 failed; fmt clean; zeolite blob sha256
+795525b2f699354495325f8232216045608c064dcd60e1f0627be7401ec46c96
+unchanged; goldens read-only; every cargo through
+scripts/build-sem.sh.
