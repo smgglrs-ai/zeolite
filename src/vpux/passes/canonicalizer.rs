@@ -1824,9 +1824,31 @@ fn fuse_permutations(rw: &mut PatternRewriter, op: OpId, prev_name: &str) -> Res
         "mem_perm",
         Attribute::Opaque(ie::order_attr_str(&total_order)),
     );
-    // takeOpLoc(permuteOp, "memperm_{0}", newMemPerm) — :45
+    // takeOpLoc(permuteOp, "memperm_{0}", newMemPerm) — :45. The {0}
+    // formats via DimsOrder::printFormat (dims_order.cpp:368-374): the
+    // canonical name, else the `[d1, d0, ...]` permutation print (the
+    // reference dumps' `memperm_[d1, d2, d3, d0]` / `memperm_NHCW`
+    // tags). GQA/MNIST RECONCILE: this was previously the raw code
+    // digits (`memperm_9025`) — no gate pins the digits form, and the
+    // reference's own tags are the printFormat spelling.
+    let tag = {
+        let name = total_order.canonical_name();
+        if !name.is_empty() {
+            name.to_string()
+        } else {
+            format!(
+                "[{}]",
+                total_order
+                    .to_permutation()
+                    .iter()
+                    .map(|d| format!("d{}", d.0))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        }
+    };
     let base = rw.ctx.op(op).loc.clone().unwrap_or_default();
-    rw.ctx.op_mut(new).loc = Some(format!("{base}.memperm_{}", total_order.code()));
+    rw.ctx.op_mut(new).loc = Some(format!("{base}.memperm_{tag}"));
     let res = rw.ctx.op(new).results[0];
     rw.replace_op(op, &[res]);
     Ok(true)
@@ -1864,6 +1886,151 @@ impl RewritePattern for FusePermCastAndMemPerm {
     }
     fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
         fuse_permutations(rw, op, "PermuteCast")
+    }
+}
+
+/// permute_cast.cpp:90-93 `IE::PermuteCastOp::getCanonicalizationPatterns`
+/// — the two PC-rooted arms of fusePermutations (permute_infer.hpp:19-61).
+/// The composition core is shared with the MemPermute-rooted patterns
+/// above (the same total-perm derivation, dump-validated there); the
+/// differences per the reference:
+/// - the replacement kind: PC∘PC fuses into a PermuteCast
+///   (`canFuseIntoPermuteCastOp`, permute_infer.hpp:44-49), a PC over a
+///   MemPermute into a MemPermute (:51-58);
+/// - the multi-use gate (:31-37) only applies when the INNER op is a
+///   MemPermute — a PermuteCast inner fuses regardless of its uses;
+/// - the loc tag is takeOpLoc(outer, "memperm_{0}", DimsOrder) —
+///   DimsOrder::printFormat (dims_order.cpp:368-374): the canonical
+///   name, else the `[d1, d0, ...]` permutation print.
+fn fuse_permutations_pc_rooted(
+    rw: &mut PatternRewriter,
+    op: OpId,
+    prev_name: &str,
+) -> Result<bool, String> {
+    if rw.ctx.op(op).name != ie::PERMUTE_CAST() {
+        return Ok(false);
+    }
+    let input = rw.ctx.op(op).operands[0];
+    let Some(prev) = rw.ctx.defining_op(input) else {
+        return Ok(false);
+    };
+    if rw.ctx.op(prev).name != OpName::new("IE", prev_name) {
+        return Ok(false);
+    }
+    // permute_infer.hpp:31-37 — the multi-user decline applies only to
+    // a MemPermute inner (sequential beats parallel for the DPU)
+    if rw.ctx.op(prev).name.op == "MemPermute" {
+        let prev_result = rw.ctx.op(prev).results[0];
+        let uses = rw.ctx.value(prev_result).uses.clone();
+        let one_use = uses.len() == 1;
+        let all_mem_permute = uses.iter().all(|u| rw.ctx.op(u.op).name.op == "MemPermute");
+        if !one_use && !all_mem_permute {
+            return Ok(false);
+        }
+    }
+    let parse = crate::vpux::passes::propagate_mem_permute_through_softmax::parse_order_attr;
+    let cur_perm = parse(
+        rw.ctx
+            .get_attr(op, "mem_perm")
+            .expect("PermuteCast mem_perm"),
+    )
+    .ok_or("FusePermuteCasts: the outer PermuteCast has no mem_perm")?;
+    let prev_perm = parse(
+        rw.ctx
+            .get_attr(prev, "mem_perm")
+            .expect("PermuteCast-rooted inner mem_perm"),
+    )
+    .ok_or("FusePermuteCasts: the inner op has no mem_perm")?;
+    let rank = cur_perm.num_dims();
+    let total: Vec<crate::vpux::ir::types::Dim> = (0..rank)
+        .map(|i| {
+            let cur_pos = cur_perm.dim_at(i).expect("dim_at");
+            prev_perm.dim_at(cur_pos.0 as usize).expect("dim_at")
+        })
+        .collect();
+    let total_order =
+        crate::vpux::ir::types::DimsOrder::from_permutation(&total).map_err(|e| e.to_string())?;
+    // dims_order.cpp:368-374 printFormat — the canonical name, else the
+    // permutation print (`[d1, d0, d2, d3]` in the reference dumps)
+    let tag = {
+        let name = total_order.canonical_name();
+        if !name.is_empty() {
+            name.to_string()
+        } else {
+            format!(
+                "[{}]",
+                total_order
+                    .to_permutation()
+                    .iter()
+                    .map(|d| format!("d{}", d.0))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        }
+    };
+    let out_ty = rw.ctx.value(rw.ctx.op(op).results[0]).ty.clone();
+    let prev_input = rw.ctx.op(prev).operands[0];
+    let dst_order = rw
+        .ctx
+        .get_attr(op, "dst_order")
+        .expect("PermuteCast dst_order")
+        .clone();
+    // canFuseIntoPermuteCastOp (:44-49): both PermuteCast — else the
+    // MemPermute product (:51-58)
+    let replacement = if prev_name == "PermuteCast" {
+        ie::PERMUTE_CAST()
+    } else {
+        OpName::new("IE", "MemPermute")
+    };
+    let new = rw.create_before(op, replacement, vec![prev_input], vec![out_ty]);
+    rw.ctx.set_attr(new, "dst_order", dst_order);
+    rw.ctx.set_attr(
+        new,
+        "mem_perm",
+        Attribute::Opaque(ie::order_attr_str(&total_order)),
+    );
+    // takeOpLoc(permuteOp, "memperm_{0}", DimsOrder) — :45
+    let base = rw.ctx.op(op).loc.clone().unwrap_or_default();
+    rw.ctx.op_mut(new).loc = Some(format!("{base}.memperm_{tag}"));
+    let res = rw.ctx.op(new).results[0];
+    rw.replace_op(op, &[res]);
+    Ok(true)
+}
+
+/// permute_cast.cpp:58-66 + 76-81 `FusePermuteCasts` — the outer
+/// PermuteCast over an inner PermuteCast becomes ONE PermuteCast over
+/// the inner's input with the composed mem_perm.
+pub struct FusePermuteCasts;
+impl RewritePattern for FusePermuteCasts {
+    fn name(&self) -> &'static str {
+        "FusePermuteCasts"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/IE/IR/ops/permute_cast.cpp:58-66,76-81 + utils/permute_infer.hpp:19-61"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(ie::PERMUTE_CAST())
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
+        fuse_permutations_pc_rooted(rw, op, "PermuteCast")
+    }
+}
+
+/// permute_cast.cpp:68-74 + 83-93 `FuseMemPermAndPermCast` — the outer
+/// PermuteCast over an inner MemPermute becomes ONE MemPermute.
+pub struct FuseMemPermAndPermCast;
+impl RewritePattern for FuseMemPermAndPermCast {
+    fn name(&self) -> &'static str {
+        "FuseMemPermAndPermCast"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/IE/IR/ops/permute_cast.cpp:68-74,83-93 + utils/permute_infer.hpp:19-61"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(ie::PERMUTE_CAST())
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
+        fuse_permutations_pc_rooted(rw, op, "MemPermute")
     }
 }
 
@@ -2248,6 +2415,15 @@ impl Pass for CanonicalizerPass {
             set.add(Box::new(FusePermCastAndMemPerm));
             set.add(Box::new(FuseMemPermuteAndPermuteQuantize));
             set.add(Box::new(MemPermuteConvertToPermuteCast));
+            // IE.PermuteCastOp::getCanonicalizationPatterns
+            // (permute_cast.cpp:90-93) — the PC-rooted fusePermutations
+            // arms (the zdec5 res-chain owner: the pv-chain PC+PC pairs
+            // the reference collapses in the canonicalizer right after
+            // ConvertMemPermuteToOp — the un-dumped prefix-125 slot of
+            // buildMemPermuteProcessingPipeline, pipelines.cpp:340-344;
+            // dump-pinned: tree 123_459 -> 127_460, PC 41 -> 37)
+            set.add(Box::new(FusePermuteCasts));
+            set.add(Box::new(FuseMemPermAndPermCast));
             // IE.ConcatOp::getCanonicalizationPatterns
             // (concat.cpp:641-646) — ConvertPerAxisToOffsets, the
             // registration's first arm (the zdec2 Concat gate owner;

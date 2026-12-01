@@ -337,6 +337,18 @@ fn build_characterization() -> String {
     out.push_str("# position (the translated IE chain + the IE->VPU boundary). Diffable;\n");
     out.push_str("# regenerate with REGENERATE_ORACLE=1 cargo test --test vpux_wave6_oracle.\n");
     out.push_str("#\n");
+    out.push_str("# STAGE29-ZDEC5 (2026-12-01): IE.PermuteCastOp::getCanonicalizationPatterns\n");
+    out.push_str("# landed (permute_cast.cpp:90-93 — FusePermuteCasts + FuseMemPermAndPermCast,\n");
+    out.push_str("# the PC-rooted fusePermutations arms) — zdec2's 23r canonicalizer now folds\n");
+    out.push_str("# the pv-chain PC+PC pairs (PC 41 -> 37 at 23r-onward = the reference's own\n");
+    out.push_str("# member-460 form; the fold's owner is the canonicalizer slot right after\n");
+    out.push_str("# ConvertMemPermuteToOp — the un-dumped prefix-125 member of\n");
+    out.push_str("# buildMemPermuteProcessingPipeline, pipelines.cpp:340-344; dump-pinned\n");
+    out.push_str("# tree 123_459 -> 127_460) and gqa-rot's task-graph PC drops 19 -> 16 the\n");
+    out.push_str("# same way (the reference's own PC canonicalization firing on its residual\n");
+    out.push_str("# PC+PC pairs). Every other count unchanged; m4/rope/mnist untouched (no\n");
+    out.push_str("# PC+PC pairs — both byte gates green).\n");
+    out.push_str("#\n");
     out.push_str("# STAGE29-MNIST3 (2026-12-01): AdjustMemorySpaceForSHVOps' Convert arm\n");
     out.push_str("# landed (isConvertSupportedOnDMA, NPU40XX/utils.hpp:18-33 — f32->f16/\n");
     out.push_str("# bf16 are DMA-supported, everything else goes to the SHAVE CMX\n");
