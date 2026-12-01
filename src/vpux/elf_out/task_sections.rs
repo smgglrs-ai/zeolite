@@ -109,6 +109,14 @@ pub struct TaskSections {
     pub constant_data: Vec<u8>,
     /// The work-item index of every task (the queue/collection model).
     pub work_item_of_task: Vec<(OpId, usize)>,
+    // GQA5 RECONCILE: the multi-kernel shave delivery (one
+    // DeclareKernelText/DataOp per DISTINCT kernel + one KernelParamsOp
+    // per SW task) — additive; single-kernel chains byte-identical
+    // (the one-chunk/one-window special case of the same rules).
+    pub shave_text: Vec<u8>,
+    pub shave_data: Vec<u8>,
+    pub shave_params: Vec<u8>,
+    pub shave_params_relas: Vec<crate::vpux::shave_codegen::shave_params::ParamsRela>,
 }
 
 // --- the shared chain-walk helpers (the wlm_sections forms) ----------------
@@ -1165,9 +1173,29 @@ pub fn emit_task_sections(ctx: &IrContext) -> Result<TaskSections, String> {
         .copied()
         .filter(|&t| ctx.op(inner_op(ctx, t)).name.op == "SW.Kernel")
         .collect();
-    let (act_kernel_ranges, act_kernel_range_relas) = emit_act_kernel_ranges(ctx, &shv_tasks);
+    // GQA5 RECONCILE: the multi-kernel shave delivery — the DISTINCT
+    // kernels' merged text/data sections + the per-task params chunks
+    // (single-kernel chains: the one-window/one-chunk special case,
+    // byte-identical to the previous first-task form)
+    let (shave_text, shave_data, kernel_windows, shave_params, shave_params_relas, params_chunk_offsets) =
+        if shv_tasks.is_empty() {
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new())
+        } else {
+            let entries: Vec<String> = shv_tasks
+                .iter()
+                .map(|&t| {
+                    crate::vpux::shave_codegen::shave_resources::kernel_entry_of_task(ctx, t)
+                        .ok_or_else(|| "the kernel entry of a SW.Kernel task does not resolve".to_string())
+                })
+                .collect::<Result<_, _>>()?;
+            let (text, data, windows) =
+                crate::vpux::shave_codegen::shave_resources::merge_kernel_sections(&entries)?;
+            let ps = crate::vpux::shave_codegen::shave_params::emit_shave_params_section(ctx, &shv_tasks);
+            (text, data, windows, ps.data, ps.relas, ps.chunk_offsets)
+        };
+    let (act_kernel_ranges, act_kernel_range_relas) = emit_act_kernel_ranges(ctx, &shv_tasks, &kernel_windows);
     let (act_kernel_invocations, act_kernel_invocation_relas) =
-        emit_act_kernel_invocations(ctx, &shv_tasks);
+        emit_act_kernel_invocations(ctx, &shv_tasks, &params_chunk_offsets);
 
     // task.dpu.invariant/variant.0.0 — one 352/224-B pair per
     // NCEClusterTask task
@@ -1196,6 +1224,10 @@ pub fn emit_task_sections(ctx: &IrContext) -> Result<TaskSections, String> {
         dpu_variant_relas,
         constant_data: const_section_data,
         work_item_of_task,
+        shave_text,
+        shave_data,
+        shave_params,
+        shave_params_relas,
     })
 }
 
@@ -1929,7 +1961,11 @@ fn emit_dpu_tasks(
 /// compile the kernel text; the golden rope carries 0x1130), and
 /// kernel_invo_count = 0 (the count lives in the mapped inference's
 /// TaskReference — the golden's own form).
-fn emit_act_kernel_ranges(ctx: &IrContext, shv_tasks: &[OpId]) -> (Vec<u8>, Vec<SectionRela>) {
+fn emit_act_kernel_ranges(
+    ctx: &IrContext,
+    shv_tasks: &[OpId],
+    kernel_windows: &[usize],
+) -> (Vec<u8>, Vec<SectionRela>) {
     let mut data = Vec::with_capacity(shv_tasks.len() * 40);
     let mut relas = Vec::new();
     for (i, &t) in shv_tasks.iter().enumerate() {
@@ -1937,13 +1973,13 @@ fn emit_act_kernel_ranges(ctx: &IrContext, shv_tasks: &[OpId]) -> (Vec<u8>, Vec<
         r[0] = 0; // WL_KERNEL
         r[1] = 0; // use_ram_barriers
         r[8..16].copy_from_slice(&crate::workload_shave::SHAVE_KERNEL_ENTRY.to_le_bytes());
-        // text_window_base (+16) rela'd to shave.text — the section our
-        // chain does not emit (ShaveCodeGen); the relocation content
-        // model still demands it
+        // text_window_base (+16) rela'd to shave.text + the kernel's
+        // window offset in the merged multi-kernel section (the golden
+        // gqa's per-task addends 0x0/0x7400/0xcc00/…)
         relas.push(SectionRela {
             offset: (i * 40 + 16) as u64,
             symbol: "shave.text".into(),
-            addend: 0,
+            addend: kernel_windows.get(i).copied().unwrap_or(0) as i64,
         });
         // code_size (+24): the compiled text size —
         // DeclareKernelTextOp::getBinarySize (the prebuild resource:
@@ -1965,7 +2001,11 @@ fn emit_act_kernel_ranges(ctx: &IrContext, shv_tasks: &[OpId]) -> (Vec<u8>, Vec<
 /// input barrier, real 2) / post_lo=2 (the kernel-exec barrier, real
 /// 1) with the deprecated_pad word 0x401 (the golden's verbatim
 /// content, workload_dpu.rs:232-234).
-fn emit_act_kernel_invocations(ctx: &IrContext, shv_tasks: &[OpId]) -> (Vec<u8>, Vec<SectionRela>) {
+fn emit_act_kernel_invocations(
+    ctx: &IrContext,
+    shv_tasks: &[OpId],
+    params_chunk_offsets: &[usize],
+) -> (Vec<u8>, Vec<SectionRela>) {
     let mut data = Vec::with_capacity(shv_tasks.len() * 96);
     let mut relas = Vec::new();
     let locations = super::task_locations::TaskLocations::resolve(ctx);
@@ -1994,7 +2034,7 @@ fn emit_act_kernel_invocations(ctx: &IrContext, shv_tasks: &[OpId]) -> (Vec<u8>,
         relas.push(SectionRela {
             offset: (i * 96 + 8) as u64,
             symbol: "shave.params".into(),
-            addend: 0,
+            addend: params_chunk_offsets.get(i).copied().unwrap_or(0) as i64,
         });
         // perf_packet_out (+24): 0 on the rope golden (the attn
         // workloads carry the CMX perf address; this chain has no perf

@@ -302,6 +302,55 @@ pub fn emit_shave_params(ctx: &IrContext, task: OpId) -> ShaveParams {
     ShaveParams { data, relas }
 }
 
+/// The multi-task `shave.params` SECTION — one VPUASM::KernelParamsOp
+/// per SW.Kernel task (kernel_params.cpp:24-44: the params vector,
+/// then the input dims/strides and output dims/strides vectors, all
+/// appended into the ONE section), each chunk placed at the
+/// KernelParamsOp's 64-B alignment requirement
+/// (kernel_params.cpp:61-63, VPUX_DEFAULT_ALIGNMENT), the LAST chunk
+/// left un-padded, then the whole section carrying the 128-B
+/// VPUX_SHAVE_KERNEL_PREFETCH_PAD (HandleAlignmentRequirements) —
+/// byte-proven on the golden gqa (all 20 chunks: starts 0x0/0x140/
+/// 0x280/…, last 0x1740 + arrays-end 240 + 128 = 0x18b0) and the
+/// single-chunk goldens (rope 360+128 = 488, mnist 184+128 = 312 —
+/// the same rule, one chunk).
+pub struct ShaveParamsSection {
+    pub data: Vec<u8>,
+    /// R_VPU_32 self-relative relas, SECTION-absolute offsets.
+    pub relas: Vec<ParamsRela>,
+    /// Each task's chunk offset (the invocation kernel_args addend).
+    pub chunk_offsets: Vec<usize>,
+}
+
+pub fn emit_shave_params_section(ctx: &IrContext, shv_tasks: &[OpId]) -> ShaveParamsSection {
+    let mut data = Vec::new();
+    let mut relas = Vec::new();
+    let mut chunk_offsets = Vec::with_capacity(shv_tasks.len());
+    for (i, &t) in shv_tasks.iter().enumerate() {
+        // the next chunk starts at the 64-B alignment (the writer
+        // honors every KernelParamsOp's alignment requirement)
+        if i > 0 {
+            data.resize((data.len() + 63) & !63, 0);
+        }
+        chunk_offsets.push(data.len());
+        let chunk = emit_shave_params(ctx, t);
+        for r in &chunk.relas {
+            relas.push(ParamsRela {
+                offset: r.offset + data.len() as u64,
+                addend: r.addend + data.len() as i64,
+            });
+        }
+        data.extend_from_slice(&chunk.data);
+    }
+    // the section's 128-B prefetch pad (after the LAST chunk's raw end)
+    data.extend(std::iter::repeat(0u8).take(super::shave_resources::SHAVE_KERNEL_PREFETCH_PAD));
+    ShaveParamsSection {
+        data,
+        relas,
+        chunk_offsets,
+    }
+}
+
 /// The shave task's code_size — `VPUASM::DeclareKernelTextOp::
 /// getBinarySize` (declare_kernel_text.cpp:18-20): the compiled
 /// kernel ELF's .text size (the prebuild resource —

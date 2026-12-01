@@ -109,22 +109,21 @@ pub fn emit_blob(ctx: &IrContext, module: &IeModule, perf: &PerfInput) -> Result
     let dpu_form = nce_task(ctx).is_some();
     let shv_form = shv_task(ctx).is_some();
     let sections = emit_task_sections(ctx)?;
+    // GQA5 RECONCILE: the multi-kernel shave delivery — shave.text/
+    // .data/.params now come from emit_task_sections (the DISTINCT
+    // kernels' merged windows + the per-task params chunks); the old
+    // first-task single-kernel form is the one-task special case
     let (params, entry, shave_text, shave_data, shave_runtime) = if shv_form {
         let task = shv_task(ctx).ok_or("no SW.Kernel task (the SHV-form chain)")?;
-        let params = emit_shave_params(ctx, task);
         let entry = crate::vpux::shave_codegen::shave_resources::kernel_entry_of_task(ctx, task)
             .ok_or("the kernel entry of the SW.Kernel task does not resolve")?;
-        let shave_text = crate::vpux::shave_codegen::shave_resources::kernel_text(&entry, "4000xx")
-            .ok_or("the shave.text resource")?;
-        let shave_data = crate::vpux::shave_codegen::shave_resources::kernel_data(&entry, "4000xx")
-            .ok_or("the shave.data resource")?;
         let shave_runtime = crate::vpux::shave_codegen::shave_resources::runtime_text("4000xx")
             .ok_or("the shave.runtime resource")?;
         (
-            Some(params),
+            Some(sections.shave_params.clone()),
             Some(entry),
-            Some(shave_text),
-            Some(shave_data),
+            Some(sections.shave_text.clone()),
+            Some(sections.shave_data.clone()),
             Some(shave_runtime),
         )
     } else {
@@ -211,7 +210,7 @@ pub fn emit_blob(ctx: &IrContext, module: &IeModule, perf: &PerfInput) -> Result
             "shave.params",
             0x40000002,
             64,
-            params.as_ref().unwrap().data.clone(),
+            params.clone().unwrap(),
         );
     }
     // 7: program.managedBarrier (flags 6 = W|A? the golden's 0x6)
@@ -673,7 +672,7 @@ pub fn emit_blob(ctx: &IrContext, module: &IeModule, perf: &PerfInput) -> Result
         let patched = *sec_index.get("shave.params").unwrap();
         writer.relocation_set_section_to_patch(rlt, patched);
         writer.relocation_set_symbol_table(rlt, st);
-        for r in &params.as_ref().unwrap().relas {
+        for r in &sections.shave_params_relas {
             let e = writer.add_relocation_entry(rlt);
             writer.relocation_mut(rlt, e).set_offset(r.offset);
             writer.relocation_mut(rlt, e).set_type(4); // R_VPU_32

@@ -125,6 +125,73 @@ pub fn kernel_elf_section(entry: &str, arch: &str, sections: &[&str]) -> Option<
     elf32_section(fixture, sections)
 }
 
+/// The multi-kernel `shave.text` / `shave.data` SECTIONS — one
+/// DeclareKernelTextOp/DeclareKernelDataOp per DISTINCT kernel (the
+/// writer dedups by kernelPath), each appended at the op's 1-KiB
+/// VPUX_SHAVE_ALIGNMENT (declare_kernel_text.cpp:27-29 /
+/// declare_kernel_data.cpp:31-33), the whole section then carrying
+/// the 128-B prefetch pad — byte-proven on the golden gqa's 8-kernel
+/// shave.text (0x26360 = eltwise_add@0 + convert@0x7400 +
+/// rope_pairwise@0xcc00 + scatter_update@0xf000 + eltwise_greater@
+/// 0xfc00 + convert_p01@0x1c800 + eltwise_select_p00@0x1d800 +
+/// softmax_inner_mask_aware@0x23800, last end 0x262e0 + 0x80).
+///
+/// Returns (text, data, per-task window offsets in shave.text) — the
+/// task.shave.range text_window_base addends.
+pub fn merge_kernel_sections(
+    entries: &[String],
+) -> Result<(Vec<u8>, Vec<u8>, Vec<usize>), String> {
+    // the DISTINCT kernels in first-use order (the writer's symbol
+    // dedup — every task of one kernel shares its DeclareKernelTextOp)
+    let mut distinct: Vec<&String> = Vec::new();
+    for e in entries {
+        if !distinct.iter().any(|d| d.as_str() == e.as_str()) {
+            distinct.push(e);
+        }
+    }
+    let mut texts: Vec<Option<Vec<u8>>> = Vec::with_capacity(distinct.len());
+    for e in &distinct {
+        texts.push(kernel_elf_section(e, "4000xx", &[".text"]));
+    }
+    if texts.iter().any(|t| t.is_none()) {
+        let missing: Vec<&str> = distinct
+            .iter()
+            .zip(texts.iter())
+            .filter(|(_, t)| t.is_none())
+            .map(|(e, _)| e.as_str())
+            .collect();
+        return Err(format!("the shave.text resource(s) {missing:?}"));
+    }
+    // the window layout: each kernel's text at the 1-KiB alignment
+    let mut windows: Vec<usize> = Vec::with_capacity(distinct.len());
+    let mut text = Vec::new();
+    for t in texts.iter().flatten() {
+        // the next kernel's text at the 1-KiB alignment
+        text.resize((text.len() + 1023) & !1023, 0);
+        windows.push(text.len());
+        text.extend_from_slice(t);
+    }
+    let mut window_of: Vec<usize> = Vec::with_capacity(entries.len());
+    for e in entries {
+        let idx = distinct.iter().position(|d| d.as_str() == e.as_str()).unwrap();
+        window_of.push(windows[idx]);
+    }
+    // the section pad (the LAST kernel's raw end + 128)
+    text.extend(std::iter::repeat(0u8).take(SHAVE_KERNEL_PREFETCH_PAD));
+    // shave.data: the same per-kernel extraction at the same alignment
+    // (every corpus kernel carries an empty .data — the 128-B pad is
+    // the whole section)
+    let mut data = Vec::new();
+    for e in &distinct {
+        let d = kernel_elf_section(e, "4000xx", &[".data", ".arg.data"])
+            .ok_or_else(|| format!("the shave.data resource {e}"))?;
+        data.resize((data.len() + 1023) & !1023, 0);
+        data.extend_from_slice(&d);
+    }
+    data.extend(std::iter::repeat(0u8).take(SHAVE_KERNEL_PREFETCH_PAD));
+    Ok((text, data, window_of))
+}
+
 /// `DeclareKernelTextOp::serialize` (VPUASM/ops/declare_kernel_text.cpp:
 /// 14-20): the ".text" extraction + the 128-B prefetch pad the section
 /// carries (the HandleAlignmentRequirements end pad — see the module
