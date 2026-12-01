@@ -845,7 +845,47 @@ fn dims_order_from_name(name: &str) -> Option<crate::vpux::ir::DimsOrder> {
         "NHWC" => D::NHWC,
         "NHCW" => D::NHCW,
         "CHWN" => D::CHWN,
-        _ => return None,
+        // GQA2 RECONCILE: the general letter decode — every 4-D
+        // permutation has a canonical name (dims_order.cpp:20-70: the
+        // code digits spell the name, N=1/C=2/H=3/W=4 — NCWH=0x1243,
+        // NWHC=0x1432, ...); the table above covers only the members
+        // the earlier corpus reached. The letters map to dims
+        // N=0/C=1/H=2/W=3 (toPermutation), the same array the
+        // reference's DimsOrder::fromAffineMap produces.
+        other => {
+            let letter = |c: u8| match c {
+                b'N' => Some(0i64),
+                b'C' => Some(1),
+                b'H' => Some(2),
+                b'W' => Some(3),
+                _ => None,
+            };
+            let bytes = other.as_bytes();
+            if bytes.len() == 4 && bytes.iter().all(|&c| letter(c).is_some()) && {
+                let mut seen = [false; 4];
+                let mut ok = true;
+                for &c in bytes {
+                    let d = letter(c).unwrap() as usize;
+                    if seen[d] {
+                        ok = false;
+                    }
+                    seen[d] = true;
+                }
+                ok
+            } {
+                match D::from_permutation(
+                    &bytes
+                        .iter()
+                        .map(|&c| crate::vpux::ir::types::Dim(letter(c).unwrap()))
+                        .collect::<Vec<_>>(),
+                ) {
+                    Ok(d) => d,
+                    Err(_) => return None,
+                }
+            } else {
+                return None;
+            }
+        }
     })
 }
 

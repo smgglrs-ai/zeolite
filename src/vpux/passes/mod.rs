@@ -59,6 +59,8 @@ pub mod fuse_activation_ops;
 pub mod fuse_attention;
 pub mod fuse_rope;
 pub mod fuse_scale;
+// GQA2 RECONCILE: member 145 — the axis-2 KV-cache scatters rewrite to
+// the axis-0 form (new module)
 pub mod group_query_attention_decomposition;
 pub mod ie;
 pub mod mem_permute_processing;
@@ -68,6 +70,7 @@ pub mod propagate_affine_reshape;
 pub mod propagate_mem_permute_before_op;
 pub mod propagate_mem_permute_through_softmax;
 pub mod propagate_transpose;
+pub mod resolve_scatter_update_by_transpose;
 pub mod transpose_to_permute_cast;
 // MNIST2 RECONCILE: the net-user-type boundary restoration (IE member
 // 90 — the mnist input/output Convert pair's owner)

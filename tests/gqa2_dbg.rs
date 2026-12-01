@@ -94,6 +94,16 @@ fn stages() -> Vec<(&'static str, Box<dyn Pass>)> {
             Box::new(zeolite::vpux::passes::convert_to_scale_shift::ConvertToScaleShiftPass),
         ),
         ("13c-canon-member-144", Box::new(CanonicalizerPass)),
+        // GQA2 RECONCILE: member 145 — ResolveScatterUpdateByTranspose
+        // (the axis-2 KV-cache scatters rewrite to the axis-0 form;
+        // runs on every entry — the corpus carrier is gqa-rot,
+        // dump-pinned gqa-scatter-BEFORE/AFTER.ir)
+        (
+            "13c5-resolve-scatter-update-by-transpose",
+            Box::new(
+                zeolite::vpux::passes::resolve_scatter_update_by_transpose::ResolveScatterUpdateByTransposePass,
+            ),
+        ),
         (
             "13d-fuse-activation-ops",
             Box::new(zeolite::vpux::passes::fuse_activation_ops::FuseActivationOpsPass),
