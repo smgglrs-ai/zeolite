@@ -69,7 +69,6 @@ use crate::vpux::passes::{Pass, PassContext, PassError};
 pub const PROPAGATE_MEM_PERMUTE_BEFORE_OP_GAPS: &[&str] = &[
     "MoveMemPermuteThroughOp<MVN/Gelu/Sqrt/QuantizeCast/Concat/Slice/StridedSlice/Multiply> + MovePermuteQuantizeThroughOp<Multiply> (propagate_mem_permute_before_op.cpp:621-1171 — no corpus MP has these single users at member 265)",
     "PropagatePermuteThroughConcatSlice (:1208-1433 — no Concat-of-Slices->Permute forms)",
-    "MoveThroughShapeCast (:1454-1538 — no ShapeCast->MP forms)",
     "MoveMemPermuteThroughReshape (:1554-1641 — no Reshape->MP forms)",
     "MoveMemPermuteThroughUpsampling (:949-1089 — no Upsampling ops)",
     "PropagatePermuteQuantize's movePermuteQuantize arm (:341-393 — the non-MemPermute AR->PQ lift; both corpus PQs take the memPermute arm)",
@@ -557,6 +556,179 @@ fn parse_dim_mapping(a: Option<&Attribute>) -> Vec<Vec<i64>> {
 }
 
 // ---------------------------------------------------------------------------
+// MoveThroughShapeCast (:1454-1538)
+// ---------------------------------------------------------------------------
+
+/// :1454-1538 `MoveThroughShapeCast` — a single-use ShapeCast whose only
+/// user is a MemPermute becomes
+///
+/// ```text
+///      PermuteCast(id)          (over the ShapeCast's input)
+///            |
+///      MemPermute(newPerm)      (dst_order identity)
+///            |
+///      ShapeCast                (to the ORIGINAL MemPermute's output
+///            |                   mem shape)
+///      PermuteCast(dstOrder)    (the MemPermute's dst_order, identity
+///                               mem_perm; createOrFold)
+/// ```
+///
+/// The reassociation/integration algebra runs on the MEM shapes
+/// (`getReassociationMap(origReshapeInMemShape, origReshapeOutMemShape)`,
+/// `areReshapedAxesPermutedIntegratedly(..., DimsOrder::NCHW, ...)`) and
+/// `calculateNewPermutation` is called with NCHW/NCHW — the reference's
+/// comment: ShapeCast's reshaped axes must be continuous in memory
+/// shape, so the dim mapping is deduced there. GQA16: this pattern is
+/// the SDPA-output as_fc window's owner — the pv filter chain
+/// [PC transpose_in -> ShapeCast shapecast_in -> MemPermute reorder_in_1]
+/// (the reference's ScaledDotProductAttention_562_39/37/35 at the
+/// member-265 rung, refdump 20025) takes it, and the in-pass MemPermute
+/// canonicalization set then composes the products down to
+/// [MemPermute(scatter) -> PermuteCast] (the refdump 20388 exit form).
+/// NOTE: the reference's setDebugName says "MoveThroughSlice" — an
+/// upstream copy/paste; the class is MoveThroughShapeCast.
+pub struct MoveThroughShapeCast;
+
+impl RewritePattern for MoveThroughShapeCast {
+    fn name(&self) -> &'static str {
+        "MoveThroughShapeCast"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/IE/transforms/rewriters/propagate_mem_permute_before_op.cpp:1454-1538"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(OpName::new("IE", "ShapeCast"))
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
+        if rw.ctx.op(op).name != OpName::new("IE", "ShapeCast") {
+            return Ok(false);
+        }
+        // :1469-1471 — hasOneUse
+        let sc_out = rw.ctx.op(op).results[0];
+        let uses = rw.ctx.value(sc_out).uses.clone();
+        if uses.len() != 1 {
+            return Ok(false);
+        }
+        // :1473-1477 — the single user is a MemPermute
+        let mp = uses[0].op;
+        if rw.ctx.op(mp).name != OpName::new("IE", "MemPermute") {
+            return Ok(false);
+        }
+        let sc_in = rw.ctx.op(op).operands[0];
+        let in_ty = rw.ctx.value(sc_in).ty.clone();
+        let out_ty = rw.ctx.value(sc_out).ty.clone();
+        // :1490-1496 — rank 4 on both sides of the ShapeCast
+        if in_ty.shape.rank() != 4 || out_ty.shape.rank() != 4 {
+            return Ok(false);
+        }
+        let mem_perm =
+            mem_permute_mem_perm(rw.ctx, mp).ok_or("MoveThroughShapeCast: no mem_perm")?;
+        let orig_perm_vec: Vec<i64> = (0..mem_perm.num_dims())
+            .map(|i| mem_perm.dim_at(i).unwrap().0)
+            .collect();
+        let in_mem_shape: Vec<i64> = in_ty.mem_shape().to_vec();
+        let out_mem_shape: Vec<i64> = out_ty.mem_shape().to_vec();
+        // :1498-1510 — the mem-shape reassociation map
+        let Some(mem_dim_mapping) = crate::vpux::passes::canonicalizer::create_reassociation_map(
+            &in_mem_shape,
+            &out_mem_shape,
+        ) else {
+            return Ok(false);
+        };
+        // :1511-1515 — the integrated-split gate (NCHW: mem shapes)
+        let nchw = DimsOrder::NCHW;
+        if !are_reshaped_axes_permuted_integratedly(
+            &mem_dim_mapping,
+            &orig_perm_vec,
+            &nchw,
+            &out_mem_shape,
+        ) {
+            return Ok(false);
+        }
+        // :1518-1521 — the identity input cast
+        let identity = DimsOrder::from_num_dims(in_ty.shape.rank());
+        let input_cast = {
+            let o = rw.create_before(op, ie::PERMUTE_CAST(), vec![sc_in], vec![in_ty.clone()]);
+            rw.ctx.set_attr(
+                o,
+                "dst_order",
+                Attribute::Opaque(ie::order_attr_str(&identity)),
+            );
+            rw.ctx.set_attr(
+                o,
+                "mem_perm",
+                Attribute::Opaque(ie::order_attr_str(&identity)),
+            );
+            rw.ctx.op(o).results[0]
+        };
+        // :1523-1526 — the new MemPermute (dst identity, mem_perm newPerm)
+        let new_perm = calculate_new_permutation(
+            &mem_dim_mapping,
+            &orig_perm_vec,
+            &nchw,
+            &nchw,
+            &in_mem_shape,
+            &out_mem_shape,
+        )?;
+        let new_mem_permute = create_mem_permute(
+            rw,
+            op,
+            &ie::take_op_loc(rw.ctx, op, "mempermute"),
+            input_cast,
+            &identity,
+            &new_perm,
+        );
+        // :1528-1531 — the ShapeCast to the ORIGINAL MemPermute's output
+        // mem shape
+        let mp_out_mem: Vec<i64> = rw
+            .ctx
+            .value(rw.ctx.op(mp).results[0])
+            .ty
+            .mem_shape()
+            .to_vec();
+        let new_shape_cast = {
+            let sc_in_ty = rw
+                .ctx
+                .value(rw.ctx.op(new_mem_permute).results[0])
+                .ty
+                .clone();
+            let out_ty = NdType::new(
+                crate::vpux::ir::types::Shape(mp_out_mem.clone()),
+                sc_in_ty.order,
+                sc_in_ty.elem_type,
+                sc_in_ty.mem_kind,
+            );
+            let o = rw.create_before(
+                op,
+                OpName::new("IE", "ShapeCast"),
+                vec![rw.ctx.op(new_mem_permute).results[0]],
+                vec![out_ty],
+            );
+            rw.ctx.set_attr(o, "shape", Attribute::IntArray(mp_out_mem));
+            rw.ctx.op(o).results[0]
+        };
+        // :1533-1537 — the trailing PermuteCast (the MemPermute's
+        // dst_order, identity mem_perm; createOrFold)
+        let dst_order = mem_permute_dst_order(rw.ctx, mp)
+            .ok_or("MoveThroughShapeCast: the MemPermute has no dst_order")?;
+        let new_permute_cast = ie::create_permute_cast(
+            rw.ctx,
+            crate::vpux::ir::InsertPos::Before(op),
+            &rw.ctx.op(op).loc.clone().unwrap_or_default(),
+            new_shape_cast,
+            dst_order,
+            DimsOrder::from_num_dims(out_ty.shape.rank()),
+        )?;
+        let res = rw.ctx.op(new_permute_cast).results[0];
+        // rewriter.replaceOp(memPermuteOp, newPermuteCast) — the original
+        // ShapeCast goes dead (zero uses) and is erased by the greedy
+        // driver's DCE
+        rw.replace_op(mp, &[res]);
+        Ok(true)
+    }
+}
+
+// ---------------------------------------------------------------------------
 // The pass (:1647-1686)
 // ---------------------------------------------------------------------------
 
@@ -577,6 +749,17 @@ impl Pass for PropagateMemPermuteBeforeOpPass {
             let mut set = PatternSet::new();
             set.add(Box::new(OptimizeMemPermute));
             set.add(Box::new(PropagatePermuteQuantize));
+            // ZDEC2 RECONCILE / GQA16: MoveThroughShapeCast (:1454-1538)
+            // + ConvertShapeCastToPermuteCast (mem_permute.cpp:362-401,
+            // part of IE::MemPermuteOp::getCanonicalizationPatterns
+            // :711) translated — the gqa pv filter chain fires BOTH
+            // (the SDPA-output as_fc window owner); zdec2/mnist carry no
+            // ShapeCast->MemPermute form at this position (the gap
+            // audit re-verified: their member-265 forms are unchanged)
+            set.add(Box::new(MoveThroughShapeCast));
+            set.add(Box::new(
+                crate::vpux::passes::canonicalizer::ConvertShapeCastToPermuteCast,
+            ));
             // IE.ReshapeOp::getCanonicalizationPatterns + IE.MemPermuteOp
             // ::getCanonicalizationPatterns (mem_permute.cpp:706-712) —
             // the round-4 canonicalizer patterns, registered here as the

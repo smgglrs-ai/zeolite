@@ -411,6 +411,63 @@ fn the_mnist_full_blob_diff() {
     );
 }
 
+/// THE GQA FULL-BLOB GATE (the gqa16 mission): emit the gqa-rot blob
+/// end-to-end and byte-compare against the golden — IDENTICAL at
+/// 311384 bytes. The perf inputs are the golden's own perf.metrics
+/// ticks (1219/997/844/731/645 rows, zero activity — decoded from
+/// zattn-gqa-rot.blob's perf.metrics section).
+#[test]
+fn the_gqa_full_blob_diff() {
+    // the gqa chain is the full pinned gqa_stage_list (the gate file's
+    // condensed rope/m4/mnist list omits the gqa-specific precision
+    // members — 08b2 convert-precision-to-i32 co. — and fails the
+    // bufferize legality checks)
+    mod gqa_stages {
+        include!("gqa_stage_list.rs");
+    }
+    let dir = corpus_dir().join("corpus");
+    let xml = std::fs::read(dir.join("zattn-gqa-rot.xml")).unwrap();
+    let bin = std::fs::read(dir.join("zattn-gqa-rot.bin")).unwrap();
+    let model = read_model(&xml, &bin).unwrap();
+    let module = import_network(&model, &ImportNetworkConfig::default()).unwrap();
+    let mut ctx = module.to_substrate();
+    let pc = PassContext::default();
+    for (_n, mut s) in gqa_stages::stages() {
+        s.run(&mut ctx, &pc).unwrap();
+    }
+    ConvertLayers2VPUPass.run(&mut ctx, &pc).unwrap();
+    // GQA15: the lower-IE2VU pipeline's Canonicalizer member
+    // (NPU37XX/conversion/pipelines.cpp:31-35 — the refdump 25839 slot)
+    CanonicalizerPass.run(&mut ctx, &pc).unwrap();
+    for mut e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
+        let _ = e.run(&mut ctx, &pc);
+    }
+    OneShotBufferizeVPU2VPUIPPass.run(&mut ctx, &pc).unwrap();
+    AddBuffersForNetResultsPass::default()
+        .run(&mut ctx, &pc)
+        .unwrap();
+    CanonicalizerPass.run(&mut ctx, &pc).unwrap();
+    let _ = run_default_hw_tail(&mut ctx, &pc);
+    let module = unsafe { std::mem::transmute::<IeModule, IeModule<'static>>(module) };
+    let perf = PerfInput {
+        ticks: [[1219; 5], [997; 5], [844; 5], [731; 5], [645; 5]],
+        // the golden's exact activity word (0x3c1bd263 = 0.00985527 —
+        // a pinned VPUNN-boundary input, same class as mnist's)
+        activity_factor: f32::from_bits(0x3C1B_D263),
+    };
+    let blob = emit_blob(&ctx, &module, &perf).expect("the gqa blob emission");
+    std::fs::write("/tmp/opencode/gqa_ours.blob", &blob).unwrap();
+    let golden = std::fs::read(corpus_dir().join("zattn-gqa-rot.blob")).unwrap();
+    let report = zeolite::vpux::diff::diff_blobs(&blob, &golden);
+    let rendered = zeolite::vpux::diff::render_report(&report);
+    std::fs::write("/tmp/opencode/gqa_diff.txt", &rendered).unwrap();
+    println!("{rendered}");
+    assert!(
+        rendered.starts_with("IDENTICAL"),
+        "the gqa blob diverged from the golden:\n{rendered}"
+    );
+}
+
 /// THE MNIST COMPILE-PERF GATE: the m4/rope protocol (warm cache, 5
 /// runs, median over the full chain) against the reference's own
 /// 0.129 s (mnist-12.result.json) — the one-sided not-slower gate

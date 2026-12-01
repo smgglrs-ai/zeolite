@@ -237,7 +237,16 @@ fn gqa13_eac_out_diff() {
             break;
         }
     }
-    let f = first.unwrap();
+    let f = match first {
+        Some(f) => f,
+        // GQA16: the const band is now byte-identical (the costs +
+        // view-offset closures) — the probe's divergence window is
+        // empty, print the closure and return
+        None => {
+            println!("IDENTICAL — the const band matches the golden");
+            return;
+        }
+    };
     println!("first divergence at {f} (0x{f:x})");
     println!(
         "ours: {:02x?}",
