@@ -183,8 +183,31 @@ pub fn emit_managed_barrier_section(ctx: &IrContext) -> Vec<u8> {
     }
 
     let mut out = Vec::new();
-    for o in ctx.walk_block(ctx.module_block()) {
-        if ctx.op(o).name.dialect == "VPURT" && ctx.op(o).name.op == "ConfigureBarrier" {
+    // setBarrierIDs (VPUMI40XX/wlm_utils.cpp:132-154): the
+    // next_same_id chain — per PHYSICAL id, each ConfigureBarrier (in
+    // program order) points at the NEXT barrier reusing the same pid
+    // (its virtual index = the ConfigureBarrier program-order ordinal);
+    // the chain tails keep -1. The virtual-index model is the
+    // VPURegMapped::IndexType ordinal the ConfigureBarrier results
+    // carry in the reference's final IR.
+    let barriers: Vec<OpId> = ctx
+        .walk_block(ctx.module_block())
+        .into_iter()
+        .filter(|&o| ctx.op(o).name.dialect == "VPURT" && ctx.op(o).name.op == "ConfigureBarrier")
+        .collect();
+    let mut next_same: Vec<u32> = vec![u32::MAX; barriers.len()];
+    {
+        let mut last_of_pid: std::collections::HashMap<i64, usize> = Default::default();
+        for (vid, &b) in barriers.iter().enumerate() {
+            let pid = ctx.get_attr(b, "id").and_then(|a| a.as_int()).unwrap_or(-1);
+            if let Some(&prev) = last_of_pid.get(&pid) {
+                next_same[prev] = vid as u32;
+            }
+            last_of_pid.insert(pid, vid);
+        }
+    }
+    for (i, &o) in barriers.iter().enumerate() {
+        {
             let bar = ctx.op(o).results[0];
             let real_id = ctx.get_attr(o, "id").and_then(|a| a.as_int()).unwrap_or(0) as u8;
             let (mut producers, mut consumers) = (0u16, 0u16);
@@ -201,7 +224,7 @@ pub fn emit_managed_barrier_section(ctx: &IrContext) -> Vec<u8> {
             }
             let (wi, enq) = enqueued_at.get(&o).copied().unwrap_or((0, 0));
             out.extend_from_slice(&barrier_map_entry(
-                u32::MAX,
+                next_same[i],
                 producers,
                 consumers,
                 real_id,
@@ -213,19 +236,26 @@ pub fn emit_managed_barrier_section(ctx: &IrContext) -> Vec<u8> {
     out
 }
 
-/// Emit `program.bootstrap` — the used pids in ascending order (the
-/// initial barrier programming; AddBootstrapBarriers' form).
+/// Emit `program.bootstrap` — AddBootstrapBarriers
+/// (VPUMI40XX/passes/add_bootstrap_barriers.cpp:35-73): walk the
+/// ConfigureBarriers in program order and emit ONE entry per UNIQUE
+/// physical id — the barrier's VIRTUAL index (the VPURegMapped::
+/// IndexType ordinal the BootstrapOp carries through
+/// VPUMI40XX2VPUASM/bootstrap_rewriter.cpp:18-19), in first-encounter
+/// order.
 pub fn emit_bootstrap_section(ctx: &IrContext) -> Vec<u8> {
-    let mut pids: Vec<u32> = ctx
+    let mut seen: std::collections::HashSet<i64> = Default::default();
+    let mut out = Vec::new();
+    for (vid, o) in ctx
         .walk_block(ctx.module_block())
         .into_iter()
         .filter(|&o| ctx.op(o).name.dialect == "VPURT" && ctx.op(o).name.op == "ConfigureBarrier")
-        .map(|o| ctx.get_attr(o, "id").and_then(|a| a.as_int()).unwrap_or(0) as u32)
-        .collect();
-    pids.sort_unstable();
-    let mut out = Vec::with_capacity(pids.len() * 4);
-    for p in pids {
-        out.extend_from_slice(&p.to_le_bytes());
+        .enumerate()
+    {
+        let pid = ctx.get_attr(o, "id").and_then(|a| a.as_int()).unwrap_or(0);
+        if seen.insert(pid) {
+            out.extend_from_slice(&(vid as u32).to_le_bytes());
+        }
     }
     out
 }

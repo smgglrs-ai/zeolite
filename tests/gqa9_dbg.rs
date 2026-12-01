@@ -179,3 +179,49 @@ fn gqa9_const_declare_order() {
         }
     }
 }
+
+#[test]
+fn gqa9_task_sequence() {
+    let (ctx, _m) = emit_gqa_ctx();
+    let mut i = 0;
+    for o in ctx.walk_block(ctx.module_block()) {
+        let d = ctx.op(o).name.clone();
+        if d.dialect == "VPURT" && d.op == "Task" {
+            let body = ctx.exec_body_block(o);
+            let inner = ctx.op(ctx.block(body).ops[0]);
+            let n = inner.name.clone();
+            let page = ctx
+                .get_attr(o, "wlm_page")
+                .and_then(|a| a.as_int())
+                .unwrap_or(-1);
+            let mut io = String::new();
+            if !inner.operands.is_empty() {
+                let mut parts = Vec::new();
+                for &v in inner.operands.iter().take(2) {
+                    let t = &ctx.value(v).ty;
+                    parts.push(format!("{:?}{:?}", t.elem_type, t.shape.raw()));
+                }
+                io = parts.join("->");
+            }
+            println!(
+                "TASK[{i:2}] p{page} {n}.{:?} {io}",
+                ctx.op(o).loc.clone().unwrap_or_default()
+            );
+            i += 1;
+        }
+    }
+}
+
+#[test]
+fn gqa9_barrier_ids() {
+    let (ctx, _m) = emit_gqa_ctx();
+    let mut i = 0;
+    for o in ctx.walk_block(ctx.module_block()) {
+        if ctx.op(o).name.to_string() == "VPURT.ConfigureBarrier" {
+            let pid = ctx.get_attr(o, "id").and_then(|a| a.as_int()).unwrap_or(-1);
+            let loc = ctx.op(o).loc.clone().unwrap_or_default();
+            println!("BAR[{i:2}] pid={pid} {loc}");
+            i += 1;
+        }
+    }
+}
