@@ -3838,3 +3838,57 @@ dedup to the WRONG PASS. The blob: **853368 -> 852056 B (golden
   scripts/build-sem.sh; nothing over 10 MB in /tmp (private
   /tmp/opencode/zdec10_* names); the stage29 WIP stashes in the
   shared stash list left intact.
+
+## stage33-zdec11 (2026-12-01, branch stage33-zdec11) — THE WLM ENQUEUE MACHINERY TRANSLATED (the multi-page FindWlmEnqueueBarrierWithPages + the work-item enqueue-op model + the AddBootstrapBarriers form); the remainder RE-PINNED to the FFN-tail barrier topology (docs/vpux-zdec11-report.md)
+- **(a) THE MULTI-PAGE ENQUEUE ASSIGNMENT** (find_wlm_enqueue_barrier
+  with_pages.rs — was the single-page corpus scope): the FULL
+  getAndLegalizeEnqueueBarrierData (:3479-3563) — per-page enqueue
+  barriers (first barrier of page N-2, page 2 bumped past start),
+  the boundary-task consumer LEGALIZATION (addConsumer, materialized
+  by update_ir — the extra DMA-descriptor wait words), the per-task
+  page/boundary rules, the prev-queue monotonic rule; the boundary
+  census (initializeBoundaryTasksData :500-557 with the fake-SHV-id
+  explicit FIFOs). Probe-verified vs the tree-r6 8_23 oracle.
+- **(b) THE WORK-ITEM MODEL** (elf_out/work_items.rs, NEW): the
+  composed AddEnqueueOps (per-queue same-barrier runs + the
+  EnqueueOpGroupsGraph topo order, DPU->SHV->DMA within a group) +
+  AddBootstrapWorkItems (one WI per uncovered queue head) +
+  LinkEnqueueTargets (DMA/DPU runs -> the chain HEAD; SHV runs ->
+  the first min(2,len) round-robin heads) + UnrollEnqueueOps
+  semantics. task_sections/wlm_sections rewired onto it; THE
+  BOOTSTRAP SECTION = AddBootstrapBarriers 1:1 (first 16 DISTINCT
+  pids in IR order, words = the barriers' virtual indices).
+- **(c) THE ZDEC2 MOVEMENT**: workItem 256 -> 1536 B (24 of the
+  golden's 25 entries; 0-7 BYTE-IDENTICAL), rela.workItem 216 B =
+  EXACT, bootstrap 64 B = EXACT, managedBarrier wi/enq = the
+  golden's [2/3, 5/4, 9/5, 14/5, 19/4, 23/2] pattern. blob
+  852056 -> 853376 (golden 852248; dev-reachable 852184).
+- **(d) THE REMAINDER RE-PINNED (dump-proven, the next root)**: our
+  barrier graph is missing ONE surviving middle barrier — the
+  MatMul_87_274 intermediate (the MatMul_87 DPU's OUTPUT barrier,
+  2 producers, consumed by res_ffn_1; ours wires the DPU output
+  directly into res_ffn_1's input) — plus the FFN-tail topology
+  around it (ours merges the MatMul_87 weights DMA into the
+  Multiply_84 barrier where the reference builds
+  [Multiply_84_272 -> Multiply_85s -> MatMul_87_273 (p3) ->
+  MatMul_87 DPU -> MatMul_87_274 (p2) -> res_ffn_1]; ours:
+  [.. -> Multiply_84s+DMA merged (p3) -> Multiply_85s -> (p2) ->
+  MatMul_87 DPU -> (p1) -> res_ffn_1]). OWNERS: the 49th
+  managedBarrier entry, the 25th work item (DPU lm_head — the
+  lm_head DPU is page-5 non-boundary in ours vs the reference's
+  page-5 BOUNDARY via lm_head_276), the page-1 7-barrier layout
+  (the reference's pre-legalize %MatMul_41@14 no-consumer barrier
+  shifts the page stamping: golden page 2 starts vidx 15, ours 16 —
+  every enqueue barrier index/pid downstream shifts one), the
+  constant-band order (+1024), the CMX cascade, the dma rela
+  link-chain deltas (+168). ROOT CLASS: the async-graph/
+  BarrierOptimization shape (dual-producer barriers ours merges),
+  NOT WLM machinery.
+- Gates: rope + m4 + mnist FULL-BLOB BYTE GATES IDENTICAL
+  (32528/66224/86000 B); 894 tests green (the_gqa_state_pin RED =
+  the inherited gqa8-session base-commit c127555 regression — NOT
+  this change; the WLM passes are dump-proven inert there);
+  compile perf 0.0033/0.0053/0.0166 medians (all three gates
+  green); fmt clean; `zeolite blob` sha256 795525b2..c96 unchanged;
+  goldens untouched; every cargo through scripts/build-sem.sh;
+  nothing over 10 MB in /tmp (private /tmp/opencode/zdec11_* names).
