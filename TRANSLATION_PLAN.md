@@ -3317,3 +3317,65 @@ AdjustMemorySpaceForSHVOps, the same owner gqa-rot blocks on).
 - Gates: m4 + rope FULL-BLOB BYTE GATES IDENTICAL after every commit;
   all 967 tests green; fmt clean; `zeolite blob` sha256
   795525b2..c96 unchanged; goldens untouched (read-only).
+
+## stage30-mnist6 (2026-12-01, branch stage30-mnist6) — THE MNIST GATE CLOSES: the mnist-12 blob is BYTE-IDENTICAL to the golden (86000 B, every section) — the six content diffs closed (the barrier-word family + the weights-compression band + the descriptor names); the folded-cast STORAGE model lands (docs/vpux-mnist6-report.md)
+
+- **THE GATE**: `the_mnist_full_blob_diff` (tests/vpux_gate_check.rs)
+  now ASSERTS identity — the full-chain emission (read_model ->
+  import -> the pinned IE chain -> the DefaultHW tail -> the blob)
+  reproduces the golden's 86000 B byte-for-byte. The compile-perf
+  gate re-verified in the same file (median vs the reference's own
+  0.129 s, one-sided <= 1.2).
+- **The barrier-word family** (the stage30-mnist5 report's "real-id
+  permutation" was ALREADY closed by the mnist5 merge — the dump
+  proves start=7/conv1w=6/.../out16-B=0/SHV-B=9/finishing=8, page 0
+  = EIGHT barriers): the four sections' residual words were three
+  separate roots, each 1:1: (a) the DPU invariant tail + the SHV
+  invocation's group/mask word = `reduceWaitMaskTo8bit` over the
+  wait mask (ELF/utils/utils.cpp:188-204 — the pinned 0x401 replaced
+  by the rule; the golden mnist: inv0 waits id 6 -> 0x4001 ... inv4
+  id 2 -> 0x401, the SHV waits id 0 -> 0x101); (b) pool2's
+  tensor_size0/workload_size0 — the workload's W window is
+  back-inferred exactly like H (inputForOutputDim over the full
+  output width; a stride-3 3x3 pool reads 12 of 14 columns) while
+  the invariant's tensor_size carries the TASK INPUT TYPE's dims
+  (the unsplit task reads the full tensor — the slab view only when
+  H-split, the oracle's own per-slab form preserved); (c) the head
+  ConvertDMA's cfg carries `conversion_cfg =
+  DMA_DATA_CONV_FP32_FP16` (3) — setDMAConversionMode,
+  dma_composer.cpp:33-51, bits 39-41 of DmaConfigFields
+  (vpu_dma_hw_40xx.h:265-305).
+- **THE FOLDED-CAST STORAGE MODEL** (the weights-compression band's
+  root): the reference's `CastElemTypeAttr::transform` is
+  `Content::moveBuffer` (cast_elem_type.cpp:34-38) — an IE.Convert
+  folded onto a const RE-TYPES the buffer; the bytes stay the SOURCE
+  element's storage and EVERY reader converts on the fly
+  (`Content::getValues<T>` dispatches over `getStorageElemType`,
+  const/utils/content.hpp:174-213). The substrate now mirrors this:
+  the fold keeps the byte window + stamps `storage_elem`
+  (ie::create_or_fold_convert), every const fold propagates it
+  (reshape/reorder/subview/transpose/expand — the canonicalizer,
+  optimize_reorders, propagate_transpose, EAC), the reorder moves
+  bytes at the STORAGE granularity (memPermuteTransformation,
+  transformations.cpp:1335-1380), and the readers materialize:
+  the BIAS table read at the SOURCE precision (`getValues<float>`
+  — the golden's KG word-3 carries the un-rounded f32 bias bits),
+  the sparsify + the blob emission at the FINAL type
+  (`const_bytes_at_type`). The i64->i32 arm stays the eager
+  low-word form (the integer cast IS the value conversion).
+- **The sparsify's buffer order**: `generateSparsityMap`
+  (get_sparsity_map.cpp:39-60) indexes the map bits by the BUFFER
+  position (`inputBuffer[inStartIdx + inIdx]` — the MEMORY order),
+  not the logical [ic][ky][kx] decomposition — the EAC-expanded
+  NHWC weights (IC innermost) carry their real values at every
+  IC-stride-th buffer position (the golden's `01 00 01 00...` map
+  rows); the data compaction appends in the same buffer order.
+- **The MetadataSection names**: the Result layer's `output_names`
+  xml attr (xml_deserialize_util.cpp:1411-1419) lands in the
+  result DataInfo's tensor_names (createTensorNamesAttr sorts them;
+  absent attr = the producer's output-port names inherited) — the
+  mOVResults OVNode's tensor_names[0] = "Plus214_Output_0" + the
+  count word.
+- Gates: m4 + rope FULL-BLOB BYTE GATES IDENTICAL; the mnist chain
+  gate green; all tests green; fmt clean; `zeolite blob` sha256
+  795525b2..c96 unchanged; goldens untouched (read-only).

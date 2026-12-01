@@ -364,6 +364,88 @@ fn the_m4_compile_perf() {
     .unwrap();
 }
 
+/// THE MNIST FULL-BLOB GATE (the stage30-mnist6 session): the full-chain
+/// emission is IDENTICAL to the golden — every section, every byte of
+/// the 86000-B blob. The six content diffs the stage30-mnist5 report
+/// tabled are closed: (1) the barrier-word family — the
+/// reduceWaitMaskTo8bit pad rule on the DPU invariant tail + the SHV
+/// invocation, pool2's tensor_size/workload_size (the W
+/// back-inference + the input-TYPE H — the stride-3 pool's unread
+/// tail), and the ConvertDMA's conversion_cfg (DMA_DATA_CONV_FP32_FP16
+/// — the CDMA-side f32->f16); (2) the weights-compression band — the
+/// folded-cast STORAGE model (CastElemTypeAttr::transform =
+/// Content::moveBuffer: the bytes stay the source element's, the
+/// readers convert on the fly — the KG word-3 bias at FULL f32 via
+/// getValues<float>, the sparsify's data/map at the final f16 over the
+/// MEMORY-ordered buffer, the reorder at the storage granularity);
+/// (3) the MetadataSection's mOVResults tensor_names — the Result
+/// layer's output_names xml attr.
+// MNIST6 RECONCILE: additive — the gqa5/zdec7 sessions' entries follow
+// their own gates below.
+#[test]
+fn the_mnist_full_blob_diff() {
+    let (ctx, module) = run_chain_with_module("mnist-12");
+    let perf = PerfInput {
+        ticks: [[494; 5], [404; 5], [342; 5], [296; 5], [262; 5]],
+        // the golden's exact activity word (0x3d40f194 = 0.0471053868
+        // — a pinned VPUNN-boundary input, same class as m4's)
+        activity_factor: f32::from_bits(0x3D40_F194),
+    };
+    let blob = emit_blob(&ctx, &module, &perf).expect("the mnist blob emission");
+    std::fs::write("/tmp/opencode/mnist_ours.blob", &blob).unwrap();
+    let golden = std::fs::read(corpus_dir().join("mnist-12.blob")).unwrap();
+    let report = zeolite::vpux::diff::diff_blobs(&blob, &golden);
+    let rendered = zeolite::vpux::diff::render_report(&report);
+    std::fs::write("/tmp/opencode/mnist_diff.txt", &rendered).unwrap();
+    println!("{rendered}");
+    assert!(
+        rendered.starts_with("IDENTICAL"),
+        "the mnist blob diverged from the golden:\n{rendered}"
+    );
+}
+
+/// THE MNIST COMPILE-PERF GATE: the m4/rope protocol (warm cache, 5
+/// runs, median over the full chain) against the reference's own
+/// 0.129 s (mnist-12.result.json) — the one-sided not-slower gate
+/// (ratio <= 1.2; stage30-mnist5 measured 0.217).
+#[test]
+fn the_mnist_compile_perf() {
+    let perf = PerfInput {
+        ticks: [[494; 5], [404; 5], [342; 5], [296; 5], [262; 5]],
+        activity_factor: f32::from_bits(0x3D40_F194),
+    };
+    // warm-up (the page cache + the allocator)
+    for _ in 0..2 {
+        let (ctx, module) = run_chain_with_module("mnist-12");
+        let _ = (&ctx, &module);
+    }
+    let mut runs = Vec::new();
+    for _ in 0..5 {
+        let t0 = std::time::Instant::now();
+        let (ctx, module) = run_chain_with_module("mnist-12");
+        let blob = emit_blob(&ctx, &module, &perf).expect("the mnist blob emission");
+        runs.push(t0.elapsed().as_secs_f64());
+        let _ = blob.len();
+    }
+    runs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let median = runs[2];
+    println!("MNIST-PERF runs={runs:?} median={median:.4}s");
+    let manifest = format!(
+        "[{{\"name\": \"mnist-12\", \"status\": \"OK\", \"compile_seconds_median\": {median}, \"compile_seconds_runs\": {runs:?}}}]"
+    );
+    std::fs::write(
+        "/tmp/opencode/mnist_perf_ours.json",
+        manifest.replace('(', "[").replace(')', "]"),
+    )
+    .unwrap();
+    // the one-sided gate vs the reference's own median (0.129 s)
+    assert!(
+        median <= 0.129 * 1.2,
+        "the mnist compile perf regressed: {median:.4}s vs the reference's 0.129 s (ratio {:.3})",
+        median / 0.129
+    );
+}
+
 /// THE MNIST-12 ENTRY (stage28-mnist): the chain crosses the whole
 /// VPU DefaultHW stage (the tiling family + EfficientIROrder landed
 /// this session), bufferizes into the 5-NCEClusterTask VPURT graph
