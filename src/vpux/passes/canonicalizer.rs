@@ -1915,6 +1915,83 @@ impl RewritePattern for ProcessNegativeOffset {
     }
 }
 
+// GQA/MNIST RECONCILE: the ConvertPerAxisToOffsets arm of the IE.Concat
+// canonicalizer landed with the zdec2 Concat bufferize — the recorded
+// "no Concat on the corpus" scope note is STALE since the zdec2 EAC
+// unlock (stage28-zdec2). The FuseConcat/FuseSliceConcat/FuseConstConcat
+// arms remain scoped gaps.
+
+/// IE.ConcatOp::getCanonicalizationPatterns' first arm
+/// (dialect/IE/IR/ops/concat.cpp:319-354 — ConvertPerAxisToOffsets): a
+/// per_axis Concat (no static_offsets, no offset/stride in the attr —
+/// the substrate's per_axis Int form carries the bare axis, the builder
+/// defaults offset=0/stride=1) becomes the static_offsets form via
+/// inferOffsetsAttrWithAxis (concat_utils.cpp:132-150 — the running
+/// offset on the concat axis, zeros elsewhere). THE zdec2 GATE OWNER:
+/// the reference's EAC Concats reach the bufferization only through
+/// this canonicalizer arm (dump-pinned: per_axis after EAC,
+/// static_offsets after the next canon slot).
+pub struct ConvertPerAxisToOffsets;
+impl RewritePattern for ConvertPerAxisToOffsets {
+    fn name(&self) -> &'static str {
+        "ConvertPerAxisToOffsets"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/IE/IR/ops/concat.cpp:319-354 + concat_utils.cpp:132-150 (registered concat.cpp:641-646, first)"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(OpName::new("IE", "Concat"))
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
+        if rw.ctx.op(op).name != OpName::new("IE", "Concat") {
+            return Ok(false);
+        }
+        // :332-334 — the already-offsets form declines
+        if rw.ctx.get_attr(op, "static_offsets").is_some() {
+            return Ok(false);
+        }
+        // :336-338 — per_axis offset/stride arms decline; the substrate's
+        // per_axis attr IS the bare axis int (the OpBuilder axis form —
+        // concat.cpp:45-49 never sets offset/stride on this path)
+        let Some(axis) = rw.ctx.get_attr(op, "per_axis").and_then(|a| a.as_int()) else {
+            return Ok(false);
+        };
+        let operands = rw.ctx.op(op).operands.clone();
+        let rank = rw.ctx.value(operands[0]).ty.shape.rank() as i64;
+        // :344-346 — negative axis counts from the end
+        let axis = if axis < 0 { axis + rank } else { axis };
+        // :347-349 — the dynamic-output decline is unreachable on the
+        // static substrate (recorded)
+        // inferOffsetsAttrWithAxis — the running offset walk (the same
+        // walk ie.rs infer_concat_offsets carries, concat_utils.cpp:98-110
+        // vs :132-150)
+        let input_shapes: Vec<Vec<i64>> = operands
+            .iter()
+            .map(|&v| rw.ctx.value(v).ty.shape.raw().to_vec())
+            .collect();
+        let offsets =
+            crate::vpux::dialect::ie::infer_concat_offsets(&input_shapes, axis);
+        let flat: Vec<i64> = offsets.iter().flatten().copied().collect();
+        // replaceOpWithNewOp<IE::ConcatOp>(outType, inputs, offsets)
+        let out_ty = rw.ctx.value(rw.ctx.op(op).results[0]).ty.clone();
+        let new = rw.create_before(
+            op,
+            OpName::new("IE", "Concat"),
+            operands,
+            vec![out_ty],
+        );
+        rw.ctx.op_mut(new).loc = rw.ctx.op(op).loc.clone();
+        rw.ctx.set_attr(
+            new,
+            "static_offsets",
+            crate::vpux::ir::Attribute::IntArray(flat),
+        );
+        let new_res = rw.ctx.op(new).results[0];
+        rw.replace_op(op, &[new_res]);
+        Ok(true)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The pass
 // ---------------------------------------------------------------------------
@@ -1954,13 +2031,21 @@ impl Pass for CanonicalizerPass {
             // (mem_permute.cpp:706-712) — the MemPermute population
             // collapse the round-4 dump chain identified (see the
             // patterns' doc block); the Concat/Expand/ShapeCast/Slice
-            // arms are the recorded scoped gaps (no Concat on the
-            // corpus; the remaining forms need the
+            // arms are the recorded scoped gaps (GQA/MNIST RECONCILE:
+            // ConvertPerAxisToOffsets landed with the zdec2 Concat
+            // bufferize — the "no Concat on the corpus" note is stale
+            // since the EAC unlock; the Fuse* arms need the
             // tryToFindPermuteCastOp search machinery)
             set.add(Box::new(FuseMemPermutes));
             set.add(Box::new(FusePermCastAndMemPerm));
             set.add(Box::new(FuseMemPermuteAndPermuteQuantize));
             set.add(Box::new(MemPermuteConvertToPermuteCast));
+            // IE.ConcatOp::getCanonicalizationPatterns
+            // (concat.cpp:641-646) — ConvertPerAxisToOffsets, the
+            // registration's first arm (the zdec2 Concat gate owner;
+            // FuseConcat/FuseSliceConcat/FuseConstConcat remain scoped
+            // gaps)
+            set.add(Box::new(ConvertPerAxisToOffsets));
             // IE.ShapeCastOp::getCanonicalizationPatterns
             // (shape_cast.cpp:105-108) — the round-7 member-280 surface
             // (the shapecast_expand_0/shapecast_out daisy-chain fold)
