@@ -987,6 +987,16 @@ pub fn emit_task_sections(ctx: &IrContext) -> Result<TaskSections, String> {
     let locations = super::task_locations::TaskLocations::resolve(ctx);
 
     let mut dma_lists = Vec::new();
+    // the work-item model (hoisted — the DMA enqueue-run heads are the
+    // LINK-CHAIN group boundaries: LinkEnqueueTargets
+    // link_enqueue_targets.cpp:132-195 links the tasks of each
+    // enqueue RANGE and shrinks the enqueue to the head, so the
+    // descriptor at a range head has NO incoming link and the
+    // descriptor at a range END has NO outgoing link — the golden's
+    // dma.0.0 chains [0..19][20..24][25..29][30..33][34..37] /
+    // dma.0.1 [0..3][4..5][6..7][8] exactly match its work-item head
+    // relas, dump-pinned against rela.program.workItem.symtab)
+    let wis = super::work_items::build_work_items(ctx);
     for &(tile, list, ref idxs) in &lists {
         // Phase 1 — materialize the descriptor specs: one per queue
         // entry, with each FetchDMA placeholder expanding into the
@@ -1163,6 +1173,17 @@ pub fn emit_task_sections(ctx: &IrContext) -> Result<TaskSections, String> {
         }
         // Phase 2 — serialize positionally: the descriptors, the link
         // chain, the address words / relas.
+        // the run heads on THIS list = the DMA work items' head tasks'
+        // spec positions (the link-chain group boundaries).
+        let head_positions: std::collections::BTreeSet<usize> = wis
+            .iter()
+            .filter_map(|wi| match wi.kind {
+                super::work_items::WiKind::Dma { list: l } if l == list => {
+                    spec_pos.get(&wi.head).copied()
+                }
+                _ => None,
+            })
+            .collect();
         let mut data = Vec::with_capacity(specs.len() * 224);
         let mut relas = Vec::new();
         for (pos, spec) in specs.iter().enumerate() {
@@ -1242,8 +1263,12 @@ pub fn emit_task_sections(ctx: &IrContext) -> Result<TaskSections, String> {
             }
             // the link chain (the golden's rela.task.dma.*.symtab: each
             // descriptor's link word -> the next descriptor's offset in
-            // the section; the last stays 0)
-            if pos + 1 < specs.len() {
+            // the section) — BROKEN AT THE ENQUEUE-RUN BOUNDARIES
+            // (LinkEnqueueTargets :148-154 links only within the
+            // enqueue range; UnrollEnqueueOps keeps the links, so the
+            // range-end descriptor's link word stays 0 and carries NO
+            // relocation).
+            if pos + 1 < specs.len() && !head_positions.contains(&(pos + 1)) {
                 relas.push(SectionRela {
                     offset: base,
                     symbol: format!("task.dma.{tile}.{list}"),
@@ -1269,8 +1294,8 @@ pub fn emit_task_sections(ctx: &IrContext) -> Result<TaskSections, String> {
     // topological sort (DPU -> SHV -> DMA within a group). The
     // wave-11 per-HW-queue form (one DMA-list work item per list +
     // one compute work item per queue) was the m4/mnist-degenerate
-    // special case of this model.
-    let wis = super::work_items::build_work_items(ctx);
+    // special case of this model. (hoisted above the dma_lists loop —
+    // the run heads are also the link-chain group boundaries)
     let mut work_items = Vec::new();
     let mut wi_relas = Vec::new();
     let mut work_item_of_task = Vec::new();
