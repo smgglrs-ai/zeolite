@@ -2919,3 +2919,23 @@ forms where the reference has two convs — the named next owner (the
 mm2conv/FC route divergence on the qk-class matmul + the EAC padding
 arithmetic). 19 suites green, fmt clean, zeolite blob sha256
 795525b2…c96 unchanged.
+
+### Stage 28-gqa commit 4 — THE ROOT-FILTER DRIVER FIX: gqa-rot crosses into the VPU dialect (NCEConvolution 2 + NCEEltwise 1)
+
+SUBSTRATE BUG FOUND AND FIXED: `walk_and_apply_patterns` applied
+ROOTED patterns to every op — mlir's OpRewritePattern<OpT> only ever
+matches OpT (the C++ type system enforces it); this substrate's
+equivalent is the collectOpsForPatterns name filter, which the walk
+skipped. MatMulToConvConverter (root IE.MatMul) converted the gqa mask
+Add (its [1,1,4,4]x[4,4] operands pass shouldConvertMatmul) into a
+bogus [4,4,1,1] conv the reference never forms
+(convert_matmul_to_conv_and_permutecast.cpp has no Add pattern). With
+the filter: gqa-rot forms exactly the reference's two convs and
+crosses ConvertIEToVPUNCE + ConvertLayers2VPU's NCE arm —
+VPU.NCEConvolution 2 + VPU.NCEEltwise 1 + VPU.Copy 11 at the DefaultHW
+prefix (the DPU-form compute the golden's task.dpu sections carry).
+The zdec2 t2pc pin rippled (+1 Transpose) — re-pinned. THE NEXT OWNER:
+ConvertLayers2VPU fails to legalize IE.Convert — the decomposed graph's
+op set needs the conversion/ tree's renames (Convert/Greater/Select/
+ScatterUpdate/RoPE/SoftMax/MaxPool/Gather/MemPermute/...). 19 suites
+green, fmt clean, zeolite blob sha256 795525b2…c96 unchanged.

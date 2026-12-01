@@ -120,15 +120,26 @@ stage deltas + the wave-6 oracle carry the full walk: the 3-convs +
 MaxPools + MemPermutes composition at the 23r position — the
 reference's pre-VPU shape) and stops at `ConvertIEToVPUNCE`:
 
-**THE NEXT OWNER (named, dump-positioned)**: our chain forms THREE
-convs where the reference has TWO — the middle conv arrives as
-[19,19,1,1] over the [1,16,4,4] scores (the reference's qk conv is
-[16,128,1,1] over the Q). The route divergence is in the
-ConvertMatMulToConv / ConvertFCToConv pair on the qk-class matmul
-(our member-10 mm2conv fires where the reference's FC route carries
-it) compounded by an ExpandActivationChannels padding to 19 — the
-investigation starts at the wave-4 "convert-matmul-to-conv" delta (the
-+1 Convolution with no MatMul death) and the EAC expansion arithmetic.
+UPDATE (commit 4): the [19,19] conv was a SUBSTRATE BUG, found and
+fixed — `walk_and_apply_patterns` applied ROOTED patterns to every op
+(mlir's OpRewritePattern<OpT> type-guarantees the root; our substrate's
+equivalent is the name filter, which the walk skipped) —
+MatMulToConvConverter converted the mask Add (its [1,1,4,4]x[4,4]
+operands pass shouldConvertMatmul) into a conv the reference never
+forms. With the root filter, gqa-rot forms EXACTLY the reference's two
+convs and **crosses ConvertIEToVPUNCE + ConvertLayers2VPU's NCE arm:
+VPU.NCEConvolution 2 + VPU.NCEEltwise 1 + VPU.Copy 11** — the
+DPU-form compute the golden's task.dpu sections carry. The zdec2
+t2pc pin rippled (+1 Transpose) — re-pinned.
+
+**THE NEXT OWNER (named)**: `ConvertLayers2VPU` fails to legalize
+**IE.Convert** — the decomposed graph's op set (Convert, Greater,
+Select, ScatterUpdate, RoPE, SoftMax, MaxPool, Gather, MemPermute,
+PermuteCast, ShapeCast, Expand, Slice, Concat) needs the conversion/
+tree's renames (the parallel agents' area for zdec2/mnist — the same
+patterns serve gqa-rot; the i64 seqlens Converts become si32 somewhere
+before the boundary in the reference — the member-132 dump's
+tensor<4xsi32> indices).
 
 | # | member | owner | state |
 |---|---|---|---|

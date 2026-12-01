@@ -454,6 +454,11 @@ fn zdec2_translated_stage_deltas() {
             // SURVIVING Transposes (the 2 V-Transposes already died at
             // PostImport as trivial permutes) becomes
             // PermuteCast(deduceInverseOrder) + Reorder(origOutOrder)
+            // STAGE28-GQA DRIVER FIX ripple: the
+            // walk_and_apply_patterns ROOT FILTER landed (the unfiltered
+            // walk applied rooted patterns to every op) — one more
+            // zdec2 Transpose survives its upstream members to convert
+            // here (6, not 5)
             assert_eq!(
                 d, "IE.PermuteCast: 0->6, IE.Reorder: 0->6, IE.Transpose: 6->0",
                 "zdec2 transpose-to-permute-cast delta"
@@ -654,27 +659,33 @@ fn zattn_and_mnist_translated_stage_deltas() {
             // PermuteCast pair; one RoPE-path Add folds away
             "OperationConversion: convert-matmul-to-conv",
             "zattn-gqa-rot",
-            "IE.Add: 4->3, IE.Convolution: 0->1, IE.PermuteCast: 0->2, IE.Reshape: 0->3, IE.Transpose: 5->6",
+            // STAGE28-GQA DRIVER FIX: the walk_and_apply_patterns root
+            // filter landed — the pass no longer converts the mask Add
+            // (its [1,1,4,4]x[4,4] operands passed shouldConvertMatmul
+            // on the UNFILTERED walk; the reference's pattern is
+            // MatMulOp-typed and never sees it) — a no-op now, exactly
+            // the reference (the FC route carries both matmuls)
+            "",
         ),
         (
             // the deinterleave/reinterleave AR chains around the re-fused
             // RoPE propagate through and chain-join (8 merges)
             "AdjustLayout: propagate-affine-reshape",
             "zattn-gqa-rot",
-            "IE.AffineReshape: 28->20",
+            "IE.AffineReshape: 26->19",
         ),
         (
             // the remaining Transposes (the 5D deinterleave pairs + the
             // RMMI V-transpose) become PermuteCast + Reorder pairs
             "transpose-to-permute-cast",
             "zattn-gqa-rot",
-            "IE.PermuteCast: 0->6, IE.Reorder: 0->6, IE.Transpose: 6->0",
+            "IE.PermuteCast: 0->5, IE.Reorder: 0->5, IE.Transpose: 5->0",
         ),
         (
             // the NCHW→NHWC layout casts for the eltwise/conv surface
             "AdjustLayout: adjust-layouts",
             "zattn-gqa-rot",
-            "IE.Reorder: 6->15",
+            "IE.Reorder: 5->14",
         ),
         (
             // the reorder fusion pass: const-input reorders fold, 2
@@ -682,7 +693,7 @@ fn zattn_and_mnist_translated_stage_deltas() {
             // become ShapeCasts (the [4,64] gathers' NCHW casts)
             "AdjustLayout: optimize-reorders",
             "zattn-gqa-rot",
-            "IE.AffineReshape: 20->18, IE.Reorder: 15->11, IE.ShapeCast: 0->2",
+            "IE.AffineReshape: 19->17, IE.Reorder: 14->10, IE.ShapeCast: 0->2",
         ),
         (
             // the remaining 2 FullyConnected (the qk survivor + the SV
@@ -690,7 +701,10 @@ fn zattn_and_mnist_translated_stage_deltas() {
             // 3-conv composition forms
             "OperationConversion: convert-fc-to-conv",
             "zattn-gqa-rot",
-            "IE.Convolution: 1->3, IE.FullyConnected: 2->0, IE.Reshape: 3->9",
+            // the DRIVER-FIX form: both FCs become the 1x1 Convolutions
+            // (the reference's two-conv composition; the third conv was
+            // the unfiltered-walk artifact)
+            "IE.Convolution: 0->2, IE.FullyConnected: 2->0, IE.Reshape: 0->6",
         ),
         (
             "convert-variadic-split-to-strided-slice",
@@ -783,7 +797,7 @@ fn zattn_and_mnist_translated_stage_deltas() {
             // [4,4] Select, the eltwise chains — the TransposeConverter
             // and SelectConverter landed this session carry the >4D
             // arms); the old pin was the AttentionDMA path's product
-            "IE.Reshape: 9->33, const.Declare: 7->13",
+            "IE.Reshape: 6->29, const.Declare: 7->13",
         ),
         (
             "ConvertToEfficientOps: convert-shape-to-4d",
@@ -809,7 +823,7 @@ fn zattn_and_mnist_translated_stage_deltas() {
             // (16->28), the weight PermuteCasts fold away (the conv
             // weight consts folded 4D), the shape-const operands die
             // (13->7)
-            "IE.AffineReshape: 16->28, IE.PermuteCast: 2->0, IE.Reshape: 33->0, const.Declare: 13->7",
+            "IE.AffineReshape: 16->26, IE.Reshape: 29->0, const.Declare: 13->7",
         ),
         (
             "AdjustLayout: mlir.canonicalizer",
@@ -1210,7 +1224,7 @@ fn affine_reshape_counts_at_the_propagate_affine_reshape_position() {
             // translated subset now (the SDPA decomposed at member 48,
             // the RoPE re-fused at 62) — the AR count at the real
             // propagate-affine-reshape position
-            ("zattn-gqa-rot", 28),
+            ("zattn-gqa-rot", 26),
             ("mnist-12", 2),
         ];
         let want = expect.iter().find(|(n, _)| *n == name).unwrap().1;
