@@ -477,10 +477,18 @@ pub fn create_or_fold_convert(
         // (the i64->i32 arm above is the eager integer form — its low-
         // word re-window IS the value conversion — and needs no
         // storage).
+        // GQA8 RECONCILE: the INTEGER -> FLOAT casts are moveBuffer too
+        // (the reference's Greater const: the i64 [0,1,2,3] folds to an
+        // F16-typed const whose band slot materializes as 8 B of f16 —
+        // getValues<f16> over the i64 storage; the golden's band @0xc0
+        // = 00 00 00 3c 00 40 00 42). Without the storage marker the
+        // 32 B of i64 bytes rode under the F16 type unconverted.
+        let is_int_to_float = in_ty.elem_type.is_integer() && dst_elem.is_float();
         if in_ty.elem_type != dst_elem
-            && in_ty.elem_type.is_float()
-            && dst_elem.is_float()
-            && in_ty.elem_type.bit_width() > dst_elem.bit_width()
+            && ((in_ty.elem_type.is_float()
+                && dst_elem.is_float()
+                && in_ty.elem_type.bit_width() > dst_elem.bit_width())
+                || is_int_to_float)
         {
             ctx.set_attr(
                 new,
@@ -552,6 +560,17 @@ pub fn materialize_elem_bytes(bytes: &[u8], from: ElemType, to: ElemType) -> Vec
             .flat_map(|w| {
                 let h = u16::from_le_bytes([w[0], w[1]]);
                 f16_bits_to_f32_pub(h).to_le_bytes()
+            })
+            .collect(),
+        // GQA8 RECONCILE: the int->float read (getValues<f16> over an
+        // i64 storage — the folded Greater const's own form; the golden
+        // band slot = 8 B of f16 [0,1,2,3])
+        (ElemType::I64, ElemType::F16) => bytes
+            .chunks_exact(8)
+            .flat_map(|w| {
+                let v = i64::from_le_bytes([w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]]);
+                crate::vpux::passes::convert_precision_to_fp::f32_to_f16_bits(v as f32)
+                    .to_le_bytes()
             })
             .collect(),
         _ => unimplemented!("Content::getValues conversion {from:?} -> {to:?} not translated"),

@@ -252,3 +252,84 @@ fn gqa8_task_names() {
         }
     }
 }
+
+/// The Greater/Select SW kernels' operand types (the const-conversion
+/// divergence hunt: the reference's Greater const is f16 8 B, ours
+/// reads 32 B — the i64 form?).
+#[test]
+fn gqa8_greater_operands() {
+    let (ctx, _module2) = emit_gqa_ctx();
+    for o in ctx.walk_block(ctx.module_block()) {
+        let d = ctx.op(o).name.clone();
+        if d.dialect == "VPURT" && d.op == "Task" {
+            let b = ctx.exec_body_block(o);
+            let inner = ctx.op(ctx.block(b).ops[0]).name.clone();
+            if inner.dialect == "VPUIP" && inner.op == "SW.Kernel" {
+                let loc = ctx.op(o).loc.clone().unwrap_or_default();
+                if loc.contains("greater") || loc.contains("select") || loc.contains("vert") {
+                    let inner_id = ctx.block(b).ops[0];
+                    let ops = ctx.op(inner_id).operands.clone();
+                    let tys: Vec<String> = ops
+                        .iter()
+                        .map(|&v| {
+                            let ty = ctx.value(v).ty.clone();
+                            format!("{:?}@{:?}", ty.elem_type, ty.shape.raw())
+                        })
+                        .collect();
+                    println!("GREATERTASK {loc} operands {tys:?}");
+                }
+            }
+        }
+    }
+}
+
+/// The const types + the DMA chains that read them (the Greater const
+/// band item: the reference reads ONE f16 8-B const; ours declares
+/// [1,1,1,4] 32 B — which type, and which DMA reads it?).
+#[test]
+fn gqa8_const_types() {
+    use zeolite::vpux::ir::OpName as ON;
+    let (ctx, _module2) = emit_gqa_ctx();
+    for o in ctx.walk_block(ctx.module_block()) {
+        if ctx.op(o).name == ON::new("const", "Declare") {
+            let ty = ctx.value(ctx.op(o).results[0]).ty.clone();
+            let bytes = zeolite::vpux::dialect::ie::const_bytes_at_type(&ctx, o);
+            println!(
+                "CTYPE {:?} {:?} {} bytes loc={}",
+                ty.elem_type,
+                ty.shape.raw(),
+                bytes.map(|b| b.len()).unwrap_or(0),
+                ctx.op(o).loc.clone().unwrap_or_default()
+            );
+        }
+    }
+}
+
+/// The Greater const's raw payload (the type says F16 [1,1,1,4] = 8 B
+/// but const_bytes_at_type reports 32 — the i64 data under an F16
+/// type?).
+#[test]
+fn gqa8_greater_const_bytes() {
+    use zeolite::vpux::ir::OpName as ON;
+    let (ctx, _module2) = emit_gqa_ctx();
+    for o in ctx.walk_block(ctx.module_block()) {
+        if ctx.op(o).name == ON::new("const", "Declare") {
+            let loc = ctx.op(o).loc.clone().unwrap_or_default();
+            if loc.contains("mask_greater") || loc.contains("vert") || loc.contains("past_seqlen") {
+                let bytes = zeolite::vpux::dialect::ie::const_bytes_at_type(&ctx, o);
+                println!(
+                    "GBYTES {loc} {:02x?}",
+                    bytes
+                        .map(|b| b[..(b.len().min(40))].to_vec())
+                        .unwrap_or_default()
+                );
+            }
+        }
+    }
+    // the golden's constant band bytes at the Greater slot (0xc0..0xd0)
+    let golden = std::fs::read(corpus_dir().join("zattn-gqa-rot.blob")).unwrap();
+    let e = zeolite::elf::ElfFile::parse(&golden).unwrap();
+    let band = e.find("buffer.Constant.0.constant").unwrap().data.clone();
+    println!("GOLD band[0xc0..0xe0] = {:02x?}", &band[0xc0..0xe0]);
+    println!("GOLD band[0x0..0x120] = {:02x?}", &band[0x0..0x120]);
+}

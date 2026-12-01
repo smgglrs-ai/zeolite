@@ -707,6 +707,23 @@ impl ElemType {
         )
     }
 
+    /// The integer element classes (the storage side of the folded
+    /// int->float const casts).
+    pub fn is_integer(&self) -> bool {
+        matches!(
+            self,
+            ElemType::I4
+                | ElemType::I8
+                | ElemType::U8
+                | ElemType::I16
+                | ElemType::U16
+                | ElemType::I32
+                | ElemType::U32
+                | ElemType::I64
+                | ElemType::U64
+        )
+    }
+
     /// The ov/print spelling (used by the frontend and dumps).
     pub fn name(&self) -> &'static str {
         match self {
