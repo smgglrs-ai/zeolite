@@ -178,6 +178,21 @@ fn fuse_constants(ctx: &mut IrContext, task: OpId) -> Result<(), PassError> {
     // the fused const: the FuseWeights content — the byte
     // concatenation in the fusing order [table][weights][sparsity]
     let mut content: Vec<u8> = Vec::with_capacity(total as usize);
+    // GQA/ZDEC2 RECONCILE (zdec14): probe-only — the per-piece sizes
+    // (appendContentToVector copies the TYPE's total-alloc window; the
+    // golden's fused constants carry 1024-B pad tails inside pieces).
+    if std::env::var("ZDEC14_FUSE_DEBUG").is_ok() {
+        eprintln!(
+            "ZDEC14 fuse {}: total={total} pieces={:?}",
+            ctx.op(task).loc.clone().unwrap_or_default(),
+            pieces
+                .iter()
+                .map(|p| p
+                    .as_ref()
+                    .map(|p| (ctx.op(p.declare).loc.clone().unwrap_or_default(), p.bytes)))
+                .collect::<Vec<_>>()
+        );
+    }
     for p in pieces.iter().flatten() {
         match ctx
             .get_attr(p.declare, "content_bytes")

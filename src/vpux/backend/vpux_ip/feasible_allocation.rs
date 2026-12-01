@@ -327,32 +327,11 @@ impl<'a> IrSchedulerModel<'a> {
         }
     }
 
-    /// The isDataOp classification (recomputed for PrefetchDataOps'
-    /// data-op set — the C++ reads it off ScheduledOpInfo).
-    fn data_op_set(&self, deps: &AsyncDepsInfo) -> std::collections::HashSet<usize> {
-        let mut set = std::collections::HashSet::new();
-        for i in 0..self.exec_ops.len() {
-            if self.kinds[i] != ExecutorKind::DMA_NN {
-                continue;
-            }
-            if self.output_ops[i] {
-                continue;
-            }
-            let mut d = self.input_dmas[i];
-            if d {
-                for &dep in deps.get_op_deps_unordered(i) {
-                    if set.contains(&dep) {
-                        d = false;
-                        break;
-                    }
-                }
-            }
-            if d {
-                set.insert(i);
-            }
-        }
-        set
-    }
+    // GQA/ZDEC2 RECONCILE (zdec14): DELETED — the driver-side isDataOp
+    // recompute (a stand-in for ScheduledOpInfo::isDataOp_). The bit is
+    // now captured on ScheduledOp at schedule time
+    // (feasible_memory_scheduler.cpp:2319), which is exactly what the
+    // C++ PrefetchDataOps::init() reads (prefetch_data_ops.cpp:33-36).
 }
 
 impl<'a> SchedulerOpModel for IrSchedulerModel<'a> {
@@ -753,9 +732,12 @@ impl Pass for FeasibleAllocationPass {
         linearize_scheduled_compute_ops(&mut deps_info, &scheduled_ops);
 
         // 4. PrefetchDataOps — the two-FIFO reschedule + the IR reorder
-        let data_op_hint = model.data_op_set(&deps_info);
+        // GQA/ZDEC2 RECONCILE (zdec14): init() reads the isDataOp bit
+        // captured on each ScheduledOp at run-1 schedule time (cpp:2319)
+        // — the driver-side data_op_set recompute was a stand-in that
+        // diverged on prefetched data ops (zdec2's op 11) and is deleted.
         let mut prefetching = PrefetchDataOps::new(scheduled_ops.clone(), &deps_info);
-        if prefetching.enable_data_op_prefetching(data_op_hint) {
+        if prefetching.enable_data_op_prefetching() {
             prefetching.reorder_to_prefetch(module, func_block);
             crate::vpux::backend::vpux_ip::async_scheduling::move_declarations_to_top_pub(
                 module, func_block,

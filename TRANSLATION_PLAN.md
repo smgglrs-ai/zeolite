@@ -4084,3 +4084,46 @@ composes).
   795525b2..c96 unchanged; goldens read-only; every cargo through
   scripts/build-sem.sh. Report: docs/vpux-zdec13-report.md.
 ## stage34-gqa12 (2026-12-01, branch stage34-gqa12) — THE LATE-ShapeTo4D POSITION FIXED + the #225-#232 unwind composed 1:1 + β/δ CLOSED: the wrap entry structurally matches the reference — the band permutation is the pinned remaining owner (310456 of 311384 B). The full-pass refdump's own numbering pins the true order: FuseActivationOps #207's exit is NET IDENTITY through the #208-#223 quant block (a 2-line diff on this FP16 corpus), the late ConvertShapeTo4D is #224 (re-4D-ifying the swapped seqlens Add into the Reshape+4D-Add+Reshape+AR sandwich), and the UNWIND OWNER is the #228 OptimizeActivations executor's swap-operations-set — SwapWithBias<AddOp> matches the plain IE.Reshape parent (swap_operations.cpp:329-350) and returns the chain to [Add[1], Reshape] exactly as the p228→p229 dump shows; the #229 canonicalizer then converts the Reshape to AffineReshape; #230 OptimizeTileOp's Tile+Add→broadcast-Add fold is a form our decomposition already emits. WIRED: 13-convert-shape-to-4d-late MOVED from after-fuse-scale (~#139) to its true #224 slot + the NEW 13d5-swap-operations-228 + 13d6-canon-member-229 — our 13e-entry seqlens chain is now op-for-op the reference's p232 form and the wrap-entry position-1 block-top materialization is GONE (pinned by the new gqa12_late4d_position_pin regression test). The fix exposed and closed a REAL translation gap: ExpandActivationChannels' AlignedChannelsOpModel::verifyChannels guard (NPU37XX/40XX aligned_channels_ops.cpp:27-31 — !canBeExecutedOnNCE && !isAlignmentBeneficial => LEGAL; an SW-fallback op is never expanded) translated 1:1 incl. VPU::NCEInvariant::isAlignmentBeneficial (VPU/utils/nce_invariant.cpp:634-659) + isParentOptimalForAlignment + the same guard in both alignment getters — the rank-1 si32 seqlens Add reaches EAC exactly as in the reference and our translation had panicked in calcPadsEnd. β CLOSED: VPUIP::GenericReshapeOp::fold's identity arm (generic_reshape.cpp:125-133) in the canonicalizer, the full NdType comparison (strides encoding included) mirroring the reference's MLIR memref equality — the gqa gather reshape_output (the identity [1,1,4,64]→[1,1,4,64] after the GatherDMA) folds = the reference's own wrap chain. δ CLOSED: VPUIP::SubViewOp::fold's identity arm (subview.cpp:447-449) applied at the TileActShaveKernelTask creation site (the exact point the reference's greedy driver folds the fresh identity views; the zero-offset+full-size condition is this substrate's encoding of the type equality whose None-strides sources a literal == would never see) — the broadcast [1,1,1,1] posids operand stays WHOLE, wrap SubViews 6→4 (45→39). Wave-6 oracle re-pinned per protocol (GenericReshape gqa 26→24/31→27, zdec2 47→46/67→64 — the reference's own folds). REMAINING OWNER pinned with fresh evidence: the band permutation — the reference's const band at the wrap entry is ALREADY ordered [qk-weight, pv-weight, Subtract_462, EAC-table, Add_557, Greater_558, Add_466, Select, Select] at the UngroupBoundedBuffersAsFuncArgs boundary (MoveDeclarationsToTop does NOT reorder), ours is [Add_557, Greater, Add_466, Subtract, Select, Select, EAC, as_conv, EAC] — the conv-weight consts trail instead of leading; the root is the IE→VPU-boundary op order (where the as_fc filter-reshape consts materialize relative to the seqlens chain), driving buffer.Constant (8960-vs-8928), the DMA order, managedBarrier (720-vs-744) and dpu.variant (1344-vs-1568). Probes: tests/gqa12_dbg.rs (the gather-chain + const-band wrap dumps + the position regression pin). Gates: rope + m4 + mnist FULL-BLOB BYTE GATES IDENTICAL, zdec2 blob-form gates hold (zdec3-check + zdec5/10/11), 1036 tests green (the zdec6/zdec7 perf flaps = the documented concurrent-session load, baseline-reproduced with this session's changes stashed), gqa compile-perf 0.0419 s under load (gate ≤0.089×1.2 GREEN), fmt clean, zeolite blob sha256 795525b2…c96 unchanged, goldens untouched, every cargo through scripts/build-sem.sh (docs/vpux-gqa12-report.md)
+## Stage 34-zdec14 — the pass-2 FIFO root closed; the reorder EXACT; the remaining delta re-attributed to the constant-band structure
+
+**LANDED (2026-12-01, worktree stage34-zdec14 — full report:
+docs/vpux-zdec14-report.md).** zdec2's last scheduler-surface entry
+point is CLOSED: the PrefetchDataOps new order is now IDENTICAL to the
+reference's, position for position (dump-proven by the new recovery
+instrument `scripts/zdec14-ref-order-recover.py` — the run-2
+Scheduled-op (cycleBegin, cycleEnd, type) fingerprints align 76/76
+unique and compose with our run-2 numbering into the ref's reorder
+order). Two 1:1 fixes:
+- `PrefetchDataOps::init()` reads ScheduledOpInfo's `isDataOp_` bit
+  (captured at run-1 schedule time, feasible_memory_scheduler.cpp:2319)
+  — `ScheduledOp` now carries `is_data_op` and the driver-side
+  `data_op_set` recompute stand-in is DELETED. The recompute dropped
+  zdec2's run-1 op 11 (the scheduler's ONE prefetch candidate,
+  ORIGINAL_PREFETCHED — a data op), mis-sorting it into the compute
+  list and placing it (plus the 13/17/70/73 cascade) late in the
+  reorder.
+- the stall-reduce NON-ERASE case re-translated
+  (prefetch_data_ops.cpp:146-159): the C++ re-processes the same stall
+  (no advance); the wrapped second subtraction always satisfies the
+  erase condition — at most two passes per stall (the zdec13
+  "re-loops forever" analysis was wrong; the gqa network exercises the
+  case).
+THE CASCADE re-derived from the corrected schedule: program.metadata.cmx
+(59,904 B) is now BYTE-IDENTICAL to the golden — the zdec12 slot-map
+root (the layer-2 FFN weight chain 105984/175616/102400/178176) CLOSED.
+THE zdec2 GATE (honest form): still DIFFER, 853440 vs the golden 852248
+/ the dev-reachable 852184 (1256 B = 1192 translatable + the 64-B DEB) —
+with the schedule and slot map exact, the remaining delta is
+RE-ATTRIBUTED (correcting zdec12): a CONSTANT-BAND structural root —
+our fused weight constants pack [table][flattened sparse blob] where
+the golden keeps [table][compressed weights window][sparsity map
+window] as separate zero-padded pieces (appendContentToVector's
+type-sized copy windows, const/utils/utils.cpp:291-303; SparsifyAttr's
+zero-filled per-OC packing, const/attributes/sparsify.cpp:116-166) —
+the FuseConstants/UngroupSparseBuffers/FlattenSparseWeightsTypes
+surface, upstream of the scheduler. Probe: ZDEC14_FUSE_DEBUG=1.
+Gates: rope + m4 + mnist byte-identical; gqa forms hold
+(gqa10_async_region_graph green on the fixed stall-reduce); 1029 tests
+green (the one failure is the documented zdec6 perf load-flap under
+the parallel agent — standalone GREEN at 0.1141 s); fmt clean; zeolite
+blob sha256 795525b2..c96 unchanged.

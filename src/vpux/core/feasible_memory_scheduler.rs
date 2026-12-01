@@ -185,6 +185,17 @@ pub struct ScheduledOp {
     pub queue_type: TaskQueueType,
     /// freeCmx_ — the CMX free-space snapshot when the op was scheduled.
     pub free_cmx: usize,
+    /// isDataOp_ (cpp:2319 `scheduled.isDataOp_ = _isDataOp[scheduledOp.op_]`)
+    /// — the scheduler's OWN classification (identifyDataOps, cpp:511-519,
+    /// computed over the pre-linearize deps graph), captured at schedule
+    /// time. GQA/ZDEC2 RECONCILE (zdec14): PrefetchDataOps::init()
+    /// (prefetch_data_ops.cpp:33-36) reads EXACTLY this bit with no
+    /// op-type guard — the old translation recomputed the classification
+    /// post-linearize via a driver-side set, which diverged on zdec2's
+    /// run-1 op 11 (ORIGINAL_PREFETCHED, the scheduler's one prefetch
+    /// candidate: a data op the recompute dropped, mis-sorting it into
+    /// the compute list and placing it late in the run-2 reorder).
+    pub is_data_op: bool,
 }
 
 /// The op-model boundary — everything the reference reads from MLIR +
@@ -647,6 +658,7 @@ impl<'m, M: SchedulerOpModel> FeasibleMemoryScheduler<'m, M> {
             executor_instance_mask: elem.executor_instance_mask.clone(),
             queue_type: elem.queue_type,
             free_cmx,
+            is_data_op: self.is_data_op[elem.op],
         });
     }
 

@@ -81,9 +81,6 @@ const CYCLE_INFO_STALL_DUMMY_OP: usize = usize::MAX;
 pub struct PrefetchDataOps<'d> {
     scheduled_ops: Vec<ScheduledOp>,
     deps_info: &'d AsyncDepsInfo,
-    /// The scheduler's isDataOp classification (the C++ reads it off
-    /// ScheduledOpInfo; this translation recomputes it driver-side).
-    data_op_hint: std::collections::HashSet<usize>,
     /// The computed IR order (reorderToPrefetch's input).
     reorder_count: Vec<usize>,
 
@@ -106,7 +103,6 @@ impl<'d> PrefetchDataOps<'d> {
         PrefetchDataOps {
             scheduled_ops,
             deps_info,
-            data_op_hint: std::collections::HashSet::new(),
             reorder_count: vec![],
             data_op_idx: std::collections::HashSet::new(),
             compute_executor_kind_op_idx: std::collections::HashSet::new(),
@@ -131,12 +127,17 @@ impl<'d> PrefetchDataOps<'d> {
                 // spill DMAs do not exist on the corpus (the recorded
                 // spilling increment) — isSpillWrite/isSpillRead false
                 self.dma_count += 1;
-                // isDataOp from the scheduler's classification: the
-                // ORIGINAL data ops (the C++ reads ScheduledOpInfo's
-                // isDataOp, set from _isDataOp at schedule time)
-                if op.op_type == crate::vpux::core::control_edges::EOpType::OriginalOp
-                    && self.deps_info_is_data_op(op.op)
-                {
+                // GQA/ZDEC2 RECONCILE (zdec14): isDataOp_ ONLY — the C++
+                // (prefetch_data_ops.cpp:33-36) reads ScheduledOpInfo's
+                // isDataOp bit (captured at run-1 schedule time,
+                // feasible_memory_scheduler.cpp:2319) with NO op-type
+                // guard and NO recompute: an ORIGINAL_PREFETCHED data op
+                // (zdec2's run-1 op 11, the scheduler's one prefetch
+                // candidate) STAYS in _dataOpIdx; the old translation's
+                // driver-side recompute dropped it, mis-sorting it into
+                // the compute list and placing it (plus the 13/17/70/73
+                // cascade) late in the run-2 reorder.
+                if op.is_data_op {
                     self.data_op_idx.insert(op.op);
                 }
             } else {
@@ -145,24 +146,10 @@ impl<'d> PrefetchDataOps<'d> {
         }
     }
 
-    /// The scheduler's _isDataOp classification is not carried on
-    /// ScheduledOpInfo in this translation — recompute it over the
-    /// deps graph (isDataOp, feasible_memory_scheduler.cpp:466-509:
-    /// DMA_NN, not an output op, no data-op deps, dest-CMX direction).
-    fn deps_info_is_data_op(&self, op: usize) -> bool {
-        // the model-level facts the driver stamps (see the driver's
-        // model: is_input_dma + output-op set + executor kinds)
-        self.data_op_hint.contains(&op)
-    }
-
     /// enableDataOpPrefetching (:503-537) — the whole flow; returns
     /// true when the IR was reordered (the caller regenerates the deps
     /// info and re-runs the scheduler).
-    pub fn enable_data_op_prefetching(
-        &mut self,
-        data_op_hint: std::collections::HashSet<usize>,
-    ) -> bool {
-        self.data_op_hint = data_op_hint;
+    pub fn enable_data_op_prefetching(&mut self) -> bool {
         self.init();
 
         // :508-512 — decline when dynamic spills dominate (corpus:
@@ -381,9 +368,11 @@ impl<'d> PrefetchDataOps<'d> {
     /// creates stalls" is refuted), and the exact unsigned
     /// wrap/erase-condition semantics of the C++ are load-bearing:
     /// `cyclesFreed -= cost` is UNCONDITIONAL (wrapping) and the erase
-    /// condition tests the POST-subtraction value; the non-erase case
-    /// would re-loop on the same stall in the C++ (the reference's own
-    /// values never hit it — asserted loud here).
+    /// condition tests the POST-subtraction value. GQA RECONCILE
+    /// (zdec14): the non-erase case RE-PROCESSES the same stall (the
+    /// walk does not advance); the wrapped second subtraction always
+    /// satisfies the erase condition, so it terminates — the gqa
+    /// network exercises it.
     fn reduce_prefetch_pipeline_stalls(&mut self, target_rollback: usize) {
         let mut cycles_freed = 0usize;
         // figure out how many stalls need to be eliminated (the reverse
@@ -401,31 +390,41 @@ impl<'d> PrefetchDataOps<'d> {
         ));
 
         // eliminate stalls on prefetch DMA FIFO (the reverse walk with
-        // the running range — rangeEnd persists across iterations)
+        // the running range — rangeEnd persists across iterations).
+        // GQA/ZDEC2 RECONCILE (zdec14): the NON-ERASE case does NOT
+        // re-loop forever — the C++ (prefetch_data_ops.cpp:146-159)
+        // keeps `stallToRemove` where it is and re-processes the SAME
+        // stall: the second `cyclesFreed -= cost` WRAPS (the residual
+        // after a non-erase is < cost), the wrapped value always
+        // satisfies `>= cost`, and the stall is erased on the second
+        // pass — each stall is processed at most twice. The gqa
+        // network hits this (cyclesFreed 2, cost 2: first pass leaves
+        // 0 < 2, second pass wraps and erases).
         let mut work = self.prefetch_pipeline_stalls.clone();
         let mut range_end = usize::MAX;
         let mut i = work.len();
         let mut guard = 0usize;
         while i > last_stall {
-            i -= 1;
             guard += 1;
-            assert!(guard <= work.len() + 1, "stall-reduce did not terminate");
-            let range_begin = work[i].cycle_end();
+            assert!(
+                guard <= 2 * work.len() + 1,
+                "stall-reduce did not terminate (each stall is at most twice)"
+            );
+            let idx = i - 1;
+            let range_begin = work[idx].cycle_end();
             self.update_prefetch_pipeline(range_begin, range_end, cycles_freed);
-            range_end = work[i].cycle_begin;
-            let cost = work[i].cycle_cost;
+            range_end = work[idx].cycle_begin;
+            let cost = work[idx].cycle_cost;
             cycles_freed = cycles_freed.wrapping_sub(cost);
             if cycles_freed >= cost {
-                // erase the current stall; stallToRemove moves down
-                work.remove(i);
-            } else {
-                // the C++ would re-process the same stall forever —
-                // the reference's values never reach this
-                unreachable!(
-                    "PrefetchDataOps stall-reduce non-erase case \
-                     (prefetch_data_ops.cpp:152-158) — cycles_freed={cycles_freed} cost={cost}"
-                );
+                // erase the current stall; the walk advances toward
+                // begin (std::advance(stallToRemove, 1) + erase at
+                // .base() — cpp:154-158)
+                work.remove(idx);
+                i -= 1;
             }
+            // else: re-process the same stall (the C++ loop condition
+            // still holds — stallToRemove did not move)
         }
         self.prefetch_pipeline_stalls = work;
     }
