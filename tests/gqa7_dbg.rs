@@ -10,6 +10,7 @@ use zeolite::vpux::backend::lower_vpu2_vpuip::{
 use zeolite::vpux::backend::npu40xx::run_default_hw_tail;
 use zeolite::vpux::backend::vpu_pipeline::build_vpu_default_hw_pipeline_40xx;
 use zeolite::vpux::conversion::convert_layers_to_vpu::ConvertLayers2VPUPass;
+use zeolite::vpux::elf_out::blob::PerfInput;
 use zeolite::vpux::frontend::ie::{import_network, ImportNetworkConfig};
 use zeolite::vpux::frontend::ir_ext::IeModule;
 use zeolite::vpux::frontend::ov_ir::read_model;
@@ -160,6 +161,167 @@ fn gqa7_alloc_slot_map() {
             println!("REF  {line}");
         }
     }
+}
+
+/// THE gqa COMPILE-PERF GATE (the m4/rope/mnist protocol): median of
+/// 5 warm runs vs the reference's own 0.089 s (zattn-gqa-rot.result
+/// .json), one-sided <= 1.2.
+#[test]
+fn the_gqa_compile_perf() {
+    let perf = PerfInput {
+        ticks: [[0; 5]; 5],
+        activity_factor: 0.0,
+    };
+    for _ in 0..2 {
+        let (ctx, module) = emit_gqa_ctx();
+        let _ = (&ctx, &module);
+    }
+    let mut runs = Vec::new();
+    for _ in 0..5 {
+        let t0 = std::time::Instant::now();
+        let (ctx, module) = emit_gqa_ctx();
+        let blob = zeolite::vpux::elf_out::blob::emit_blob(&ctx, &module, &perf)
+            .expect("the gqa blob emission");
+        runs.push(t0.elapsed().as_secs_f64());
+        let _ = blob.len();
+    }
+    runs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let median = runs[2];
+    println!("GQA-PERF runs={runs:?} median={median:.4}s");
+    // the one-sided gate vs the reference's own median (0.089 s)
+    assert!(
+        median <= 0.089 * 1.2,
+        "the gqa compile perf regressed: {median:.4}s vs the reference's 0.089 s (ratio {:.3})",
+        median / 0.089
+    );
+}
+
+/// THE gqa STATE PIN (non-strict — the full-identity gate lands when
+/// the remaining owners close): the byte-identical section set + the
+/// exact-size sections + the remaining-owner census.
+#[test]
+fn the_gqa_state_pin() {
+    let blob = emit_gqa_blob();
+    let golden = std::fs::read(corpus_dir().join("zattn-gqa-rot.blob")).unwrap();
+    let report = zeolite::vpux::diff::diff_blobs(&blob, &golden);
+    let out = zeolite::vpux::diff::render_report(&report);
+    println!("{out}");
+    // the byte-identical set (the session's closures must hold)
+    for name in [
+        "shave.text",
+        "shave.data",
+        "shave.runtime",
+        "task.shave.range.0.0",
+        "MetadataSection",
+        "program.metadata.cmx",
+        "buffer.CMX_NN.0",
+        "io.NetworkInput.6",
+        "rela.shave.params.symtab",
+        "rela.task.shave.range.0.0.symtab",
+        "symtab",
+        "symtab.io.NetworkInput",
+        "symtab.io.NetworkOutput",
+    ] {
+        let sec = report
+            .sections
+            .iter()
+            .find(|s| s.name == name)
+            .unwrap_or_else(|| panic!("section {name} missing"));
+        assert!(sec.same, "section {name} regressed from byte-identical");
+    }
+    // the exact-size set
+    for (name, size) in [("shave.params", 6320), ("task.shave.invocation.0.0", 1920)] {
+        let sec = report
+            .sections
+            .iter()
+            .find(|s| s.name == name)
+            .unwrap_or_else(|| panic!("section {name} missing"));
+        assert_eq!(
+            sec.a_size, size,
+            "section {name} lost its exact golden size {size}"
+        );
+    }
+    // the remaining-owner census (the honest state — the three roots)
+    let diff_names: Vec<&str> = report
+        .sections
+        .iter()
+        .filter(|s| !s.same)
+        .map(|s| s.name.as_str())
+        .collect();
+    println!("REMAINING DIFF SECTIONS: {diff_names:?}");
+}
+
+/// Which consts do our DMA tasks read (src chain → const.Declare)?
+/// The reference's band carries EVERY DMA-read const (Select/Greater/
+/// Add/Subtract class included), in const.Declare IR order.
+#[test]
+fn gqa7_dma_const_sources() {
+    let (ctx, _module2) = emit_gqa_ctx();
+    for o in ctx.walk_block(ctx.module_block()) {
+        let d = ctx.op(o).name.clone();
+        if d.dialect == "VPURT" && d.op == "Task" {
+            let b = ctx.exec_body_block(o);
+            let inner = ctx.op(ctx.block(b).ops[0]).name.clone();
+            if inner.dialect == "VPUIP" && inner.op.ends_with("DMA") {
+                let inner_id = ctx.block(b).ops[0];
+                let src = ctx.op(inner_id).operands[0];
+                // walk back through views to the defining op
+                let mut v = src;
+                let mut chain = Vec::new();
+                for _ in 0..6 {
+                    let def = match ctx.defining_op(v) {
+                        Some(d) => d,
+                        None => break,
+                    };
+                    chain.push(ctx.op(def).name.to_string());
+                    if ctx.op(def).name.to_string() == "const.Declare" {
+                        let bytes = zeolite::vpux::dialect::ie::const_bytes_at_type(&ctx, def);
+                        println!(
+                            "DMA {} <- {:?} const bytes {}",
+                            inner.op,
+                            chain,
+                            bytes.map(|b| b.len()).unwrap_or(0)
+                        );
+                        break;
+                    }
+                    if ctx.op(def).operands.is_empty() {
+                        println!("DMA {} <- {:?} (no const)", inner.op, chain);
+                        break;
+                    }
+                    v = ctx.op(def).operands[0];
+                }
+            }
+        }
+    }
+}
+
+/// The per-NCE-task constant contributions (the buffer.Constant.0
+/// content owner): which task's weight/table chains resolve and how
+/// many bytes each contributes vs the reference's 8928-B band.
+#[test]
+fn gqa7_constant_inventory() {
+    let (ctx, _module2) = emit_gqa_ctx();
+    let mut total = 0usize;
+    for o in ctx.walk_block(ctx.module_block()) {
+        let dn = ctx.op(o).name.to_string();
+        if dn == "const.Declare" {
+            let bytes = zeolite::vpux::dialect::ie::const_bytes_at_type(&ctx, o);
+            let ty = ctx.value(ctx.op(o).results[0]).ty.clone();
+            match &bytes {
+                Some(b) => {
+                    println!(
+                        "CONST {:?} {:?} {} bytes",
+                        ctx.op(o).loc,
+                        ty.shape.raw(),
+                        b.len()
+                    );
+                    total += b.len();
+                }
+                None => println!("CONST {:?} {:?} UNRESOLVED", ctx.op(o).loc, ty.shape.raw()),
+            }
+        }
+    }
+    println!("TOTAL const bytes: {total}");
 }
 
 /// The per-chunk dataAddr table: ours vs the golden's, with the
