@@ -2877,6 +2877,142 @@ impl RewritePattern for MemPermuteConvertToPermuteCast {
     }
 }
 
+/// mem_permute.cpp:362-401 `ConvertShapeCastToPermuteCast` (registered
+/// by IE::MemPermuteOp::getCanonicalizationPatterns :711) + IE::
+/// tryToFindPermuteCastOp (dialect/IE/utils/permute_utils.cpp:15-30) +
+/// vpux::tryToFindPermutationForPermuteCast (utils/permute_utils.cpp,
+/// the value-matching permutation deduction). A ShapeCast whose input
+/// is a MemPermute — or, when it is not, a single-use ShapeCast whose
+/// single-use user is a PermuteCast whose user is a Reorder (the
+/// ShapeCast -> PermuteCast -> Reorder pattern, :385-399) — becomes ONE
+/// PermuteCast{dst_order = the SC's output order, mem_perm = the
+/// matched permutation} over the SC's input when the two mem shapes
+/// carry the same dim multiset and the matched permutation is trivial
+/// on the input mem shape. GQA16: this folds the MoveThroughShapeCast
+/// product's [MemPermute -> ShapeCast -> PermuteCast] tail down to the
+/// reference's exit PermuteCast (the member-265 rung, refdump 20388).
+pub struct ConvertShapeCastToPermuteCast;
+impl RewritePattern for ConvertShapeCastToPermuteCast {
+    fn name(&self) -> &'static str {
+        "ConvertShapeCastToPermuteCast"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/IE/IR/ops/mem_permute.cpp:362-401 + dialect/IE/utils/permute_utils.cpp:15-30"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(OpName::new("IE", "ShapeCast"))
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
+        if rw.ctx.op(op).name != OpName::new("IE", "ShapeCast") {
+            return Ok(false);
+        }
+        let input = rw.ctx.op(op).operands[0];
+        let sc_out = rw.ctx.op(op).results[0];
+        let sc_uses = rw.ctx.value(sc_out).uses.clone();
+        // :381-399 — if the input is not a MemPermute, only proceed as
+        // part of the ShapeCast -> PermuteCast -> Reorder pattern
+        let input_is_mp = rw
+            .ctx
+            .defining_op(input)
+            .map(|d| rw.ctx.op(d).name == OpName::new("IE", "MemPermute"))
+            .unwrap_or(false);
+        if !input_is_mp {
+            if sc_uses.len() != 1 {
+                return Ok(false);
+            }
+            let pc = sc_uses[0].op;
+            if rw.ctx.op(pc).name != ie::PERMUTE_CAST() {
+                return Ok(false);
+            }
+            let pc_out = rw.ctx.op(pc).results[0];
+            let pc_uses = rw.ctx.value(pc_out).uses.clone();
+            if pc_uses.len() != 1 {
+                return Ok(false);
+            }
+            if rw.ctx.op(pc_uses[0].op).name != OpName::new("IE", "Reorder") {
+                return Ok(false);
+            }
+        }
+        // :401-403 — tryToFindPermuteCastOp(loc, operand, outOrder, shape)
+        let out_ty = rw.ctx.value(sc_out).ty.clone();
+        let Some(perm) =
+            try_to_find_permutation_for_permute_cast(&rw.ctx.value(input).ty.clone(), &out_ty)
+        else {
+            return Ok(false);
+        };
+        let new = rw.create_before(op, ie::PERMUTE_CAST(), vec![input], vec![out_ty.clone()]);
+        rw.ctx.set_attr(
+            new,
+            "dst_order",
+            Attribute::Opaque(ie::order_attr_str(&out_ty.order)),
+        );
+        rw.ctx.set_attr(new, "mem_perm", Attribute::Opaque(ie::order_attr_str(&perm)));
+        let res = rw.ctx.op(new).results[0];
+        rw.replace_op(op, &[res]);
+        Ok(true)
+    }
+}
+
+/// utils/permute_utils.cpp `tryToFindPermutationForPermuteCast` — for a
+/// target (outOrder, outShape), find the permutation under which a
+/// PermuteCast over `in_ty` reaches it: the input/output MEM shapes
+/// must carry the same dim multiset, the permutation is deduced by
+/// VALUE matching (each output mem dim takes the first unused input
+/// position with the same value), and it must be a trivial permute on
+/// the input mem shape whose application reproduces the output mem
+/// shape.
+fn try_to_find_permutation_for_permute_cast(
+    in_ty: &NdType,
+    out_ty: &NdType,
+) -> Option<DimsOrder> {
+    let in_mem: Vec<i64> = in_ty.mem_shape().to_vec();
+    // outOrder.toMemoryOrder(outShape) — the SC result's mem shape
+    let out_mem: Vec<i64> = out_ty.mem_shape().to_vec();
+    // hasSameLogicShape — the multiset gate over the mem shapes
+    let mut remaining = out_mem.clone();
+    for &d in &in_mem {
+        if let Some(pos) = remaining.iter().position(|&x| x == d) {
+            remaining.remove(pos);
+        } else {
+            return None;
+        }
+    }
+    if !remaining.is_empty() {
+        return None;
+    }
+    // the value-matching permutation: permutation[i] = the first unused
+    // input mem position whose value equals out_mem[i]
+    let mut permutation: Vec<i64> = Vec::new();
+    for &ov in &out_mem {
+        let mut matched = false;
+        for (idx, &iv) in in_mem.iter().enumerate() {
+            if iv == ov && !permutation.contains(&(idx as i64)) {
+                permutation.push(idx as i64);
+                matched = true;
+                break;
+            }
+        }
+        if !matched {
+            return None;
+        }
+    }
+    if permutation.len() != in_mem.len() {
+        return None;
+    }
+    // isTrivialPermute(inMemShape, permutationMap)
+    if !is_trivial_permute(&in_mem, &permutation) {
+        return None;
+    }
+    // applyPerm(inMemShape, permutationMap) == outOrder.toMemoryOrder(outShape)
+    let applied: Vec<i64> = permutation.iter().map(|&p| in_mem[p as usize]).collect();
+    if applied != out_mem {
+        return None;
+    }
+    let dims: Vec<crate::vpux::ir::types::Dim> =
+        permutation.iter().map(|&p| crate::vpux::ir::types::Dim(p)).collect();
+    DimsOrder::from_permutation(&dims).ok()
+}
+
 /// shape_cast.cpp:70-100 `FuseWithShapeCastOrAffineReshape` — a
 /// ShapeCast whose input is a ShapeCast/AffineReshape with the SAME
 /// dims order reads through: SC(prev.input, origOp.shape). Registered
@@ -3278,6 +3414,11 @@ impl Pass for CanonicalizerPass {
             set.add(Box::new(FuseMemPermAndPermCast));
             set.add(Box::new(FuseMemPermuteAndPermuteQuantize));
             set.add(Box::new(MemPermuteConvertToPermuteCast));
+            // ZDEC2 RECONCILE / GQA16: mem_permute.cpp:711 — the
+            // reference's MemPermuteOp::getCanonicalizationPatterns also
+            // registers ConvertShapeCastToPermuteCast; translated for the
+            // gqa SDPA-output as_fc window (no zdec2/mnist form fires it)
+            set.add(Box::new(ConvertShapeCastToPermuteCast));
             // IE.PermuteCastOp::getCanonicalizationPatterns
             // (permute_cast.cpp:90-93) — the PC-rooted fusePermutations
             // arms (the zdec5 res-chain owner: the pv-chain PC+PC pairs
