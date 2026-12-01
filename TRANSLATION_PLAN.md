@@ -2841,8 +2841,6 @@ Report: docs/vpux-m4fin-report.md. The mission's two owners:
   VPU.DetectInPlaceEltwise; gqa-rot's the bufferization members
   (ConvertOpBufferizeModel + the GatherDMA bufferize).
 
-<<<<<<< HEAD
-<<<<<<< HEAD
 ## Stage 28-mnist — THE TILING FAMILY + EFFICIENTIRORDER + THE WORKLOADS FAMILY (mnist-12 crosses the whole VPU DefaultHW stage; the byte-gate owners named from the decoded golden task graph)
 
 **LANDED (2026-11-30/12-01, worktree stage28-mnist — report:
@@ -2908,7 +2906,7 @@ closing session:
   new mnist boundary gate; 10 new lib tests (the tiling decline, the
   EfficientIROrder positional check, the workloads extents); all 19
   suites green (the wave-6 oracle re-pinned for the DPUTask entries),
-=======
+
 ## Stage 28-zdec2 (2026-11-30/12-01, branch stage28-zdec2) — EIGHT MEMBERS: DetectInPlaceEltwise + the tiling family (the ZERO-gap DefaultHW) + the zdec2 Concat unlock + four bufferize owners; m4 crosses the whole chain, gqa-rot crosses OneShotBufferize — docs/vpux-zdec2-report.md
 
 - **VPU.DetectInPlaceEltwise** TRANSLATED 1:1 (detect_in_place_eltwise.rs):
@@ -2954,10 +2952,8 @@ closing session:
   members — the blob unchanged); gqa-rot DefaultHW → the VF family,
   bufferize CROSSED; mnist/zdec2 (hand route) → EfficientIROrder;
   zdec2 (oracle route) → the Concat bufferize. All suites green,
->>>>>>> stage28-zdec2
   fmt clean, `zeolite blob` sha256 795525b2..c96 unchanged, goldens
   untouched.
-=======
 ## Stage 28-gqa (2026-12-01, branch stage28-gqa) — THE ROOT DIVERGENCE: the reference DECOMPOSES gqa-rot's GQA in the OV frontend; the AttentionDMA path retracted; the decomposed graph lands to the SDPA chain
 
 Report: docs/vpux-gqa-import-report.md. The session the mission framed
@@ -3055,5 +3051,64 @@ The zdec2 t2pc pin rippled (+1 Transpose) — re-pinned. THE NEXT OWNER:
 ConvertLayers2VPU fails to legalize IE.Convert — the decomposed graph's
 op set needs the conversion/ tree's renames (Convert/Greater/Select/
 ScatterUpdate/RoPE/SoftMax/MaxPool/Gather/MemPermute/...). 19 suites
-green, fmt clean, zeolite blob sha256 795525b2…c96 unchanged.
->>>>>>> stage28-gqa
+green, fmt clean, zeolite blob sha256 795525b2…c96 unchanged.=======
+
+## Stage 28-zdec3 (2026-12-01, branch stage28-zdec3) — THE CONCAT BUFFERIZE + THE PER-AXES CANONICALIZER: zdec2 CROSSES OneShotBufferize AND ENTERS THE VPURT.Task GRAPH; the workloads split verified net-equivalent on zdec2's own dumps — docs/vpux-zdec3-report.md
+
+- **VPU.ConcatOp** bufferized (bufferize_sw_ops_interface.cpp:271-285
+  → bufferize_vpu_ops_interface.cpp:393-409): ONE output buffer
+  (individualBuffers=false), per input a SubView at the
+  static_offsets row + a Copy (rewriteWithOffsets, the firing arm),
+  then VPUIP.ConcatView; the SubView keeps the BASE's compact logical
+  strides (dump-pinned [16,1,16,16] elements); the per_axis/strided
+  arms LOUD.
+- **VPU.ShapeCastOp** (:592-604): VPUIP.ShapeCast + the shape attr
+  (the dedicated overload, not the GenericReshape template).
+- **ConvertPerAxisToOffsets** (concat.cpp:319-354 + concat_utils.cpp
+  :132-150, registered first in the Concat group): the IE.Concat
+  canonicalizer arm the reference's EAC Concats pass through to reach
+  the bufferization as static_offsets — a substrate gap the unlock
+  exposed; landed in canonicalizer.rs with a GQA/MNIST RECONCILE
+  note (the stale "no Concat on the corpus" scope note updated).
+- **THE ORACLE FLIP**: zdec2's 27-line completes (ConcatView=2 +
+  Copy=90 + DPUTask=21 + NCEClusterTask=21 + SW.Kernel=15 +
+  ShapeCast=11 + memref.alloc=127) and 28-31 run — the VPURT.Task
+  graph reached (Task=128).
+- **The workloads split VERIFIED on zdec2** (tests/vpux_zdec3_check.rs):
+  23 VPU.DPU.Workload regions in the reference's OneShot entry (the
+  newly-pinned zdec2-OneShotBufferize-BEFORE.ir), every one the 1-way
+  full-extent tile (numDPU=1 + numClusters=1) — our attr form carries
+  exactly those extents (all 21 NCE ops pinned full-extent);
+  minimumHardwareExecutionCost is VPUNN-scheduling-only, NOT
+  ELF-serialized on either side.
+- **The VF family verified net-identity on zdec2**: fires (232 dump
+  lines) then 0 VerticalFusion regions at the bufferize boundary —
+  pinned. EfficientIROrder's firing form pinned (the qk-conv reorder,
+  42 dump lines; not yet translated).
+- **THE GOLDEN-vs-DEVELOPER-BUILD FINDING**: the zdec2 golden (852248
+  B) reproduces only on the DEB compiler build; the developer build
+  0ce4ad625 (all IR dumps' source) emits 852184 B — 64 bytes, first
+  divergence at byte 1633. Recorded; the gate target stays the golden.
+- **The re-derived remainder** (the honest queue): (1) the IE-tail pv
+  MemPermute chain (the ROOT owner — our pool [1,64,8,2] NWHC vs the
+  reference's [1,64,8,1] NCWH, rank-2 vs rank-4 at the 23q entry;
+  blocks MaxPoolToNCE + the AR/ShapeCast deltas), (2) the NCE CMX-copy
+  family (Copy 80 vs 117), (3) EfficientIROrder's reorder + the
+  copy-fusion tail (Task 128 vs 76, barriers 130 vs 254, NNDMA 39), (4)
+  the 23-task emission through the m4/rope serializer, (5) the 64-byte
+  build attribution at the last mile.
+- Gates: all suites green (20 binaries), fmt clean, `zeolite blob`
+  sha256 795525b2..c96 unchanged, rope + m4 byte gates green, goldens
+  untouched. The merged master's unresolved TRANSLATION_PLAN.md
+  conflict markers (the stage28-mnist/zdec2 entries, both preserved)
+  fixed this session.
+- **STAGE28-ZDEC3 COMMIT 4 (the NCEEltwise kernel-geometry fix)**: the
+  failing-member sweep surfaced SplitNCEOpsOntoWorkloads erroring on
+  zdec2's 4 NCEEltwise (kernel_size attr demanded where the reference
+  returns the NCEEltwiseOpModel CONSTANTS {1,1}/{1,1}/zero-pads —
+  nce_op_interfaces.hpp:71-88; pools read the attr, convs read the raw
+  filter shape); fixed — zdec2's run_to_nce state now crosses ALL 80
+  DefaultHW members with no loud stop (the wave-7 pin re-derived). The
+  full-route loud surface re-tabled: the 8 Concat-family no-op-proof
+  refinements, WrapVerticalFusionRegion's fires-then-identity form,
+  AdjustMemorySpaceForSHVOps' Convert-DMA arm (the 37-copy CMX owner).

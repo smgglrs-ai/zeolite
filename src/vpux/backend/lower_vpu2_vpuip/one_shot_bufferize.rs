@@ -65,6 +65,8 @@
 //! | VPU.AffineReshape / Reshape / Squeeze / Unsqueeze | VPUIP.GenericReshape | :215-224 (the template) |
 //! | VPU.MatMul / RoPE / Add / Gather / AttentionDMA / Convolution / MemPermute / SoftMax / Swish / Multiply | VPUIP.SW.Kernel (+ VPU.SW module + SwKernelRun) | bufferize_sw_ops_interface.cpp:109-224 + the :341-547 attach list |
 //! | VPU.Copy | VPUIP.Copy (+ output buffer) | bufferize_vpu_ops_interface.cpp:137-147 |
+//! | VPU.Concat | memref.alloc + per-input VPUIP.SubView/VPUIP.Copy + VPUIP.ConcatView | bufferize_sw_ops_interface.cpp:271-285 + bufferize_vpu_ops_interface.cpp:352-409 |
+//! | VPU.ShapeCast | VPUIP.ShapeCast (+ shape attr) | bufferize_vpu_ops_interface.cpp:592-604 |
 //! | VPU.PermuteCast | VPUIP.PermuteCast (the view form) | :415-429 |
 //! | VPU.Split | VPUIP.SubView + VPUIP.Copy per result | :249-290 |
 //!
@@ -369,6 +371,47 @@ fn bufferize_one(ctx: &mut IrContext, op: OpId) -> Result<(), PassError> {
             let new_result = ctx.op(copy_back).results[0];
             let old_result = ctx.op(op).results[0];
             ctx.replace_all_uses_with(old_result, new_result);
+            ctx.erase_op(op);
+            Ok(())
+        }
+        // bufferize_sw_ops_interface.cpp:271-285 — ConcatOpBufferizeModel:
+        // canBeBufferizedToCopies (:45-47 — NOT a Core::BoundedTensorType)
+        // then vpux::bufferizeOp(VPU::ConcatOp) — the copies form
+        // (bufferize_vpu_ops_interface.cpp:393-409). The substrate's
+        // NdType is always static (no BoundedTensorType form exists), so
+        // the SoftwareLayerOpBufferizeModel fallback arm is unreachable —
+        // recorded; the per_axis arm of rewriteWithAxis (:298-350) has no
+        // substrate producer (no corpus Concat carries per_axis) — loud,
+        // no stand-in.
+        ("VPU", "Concat") => bufferize_concat(ctx, op),
+        // bufferize_vpu_ops_interface.cpp:592-604 — VPU.ShapeCastOp: a
+        // VPUIP.ShapeCast over the bufferized input carrying the shape
+        // attr (the dedicated overload the VpuGenericOneShotBufferizeModel
+        // at :926 dispatches to — NOT the GenericReshape template)
+        ("VPU", "ShapeCast") => {
+            let result_tys: Vec<_> = ctx
+                .op(op)
+                .results
+                .iter()
+                .map(|&r| ctx.value(r).ty.clone())
+                .collect();
+            let input = ctx.op(op).operands[0];
+            let new_op = crate::vpux::ir::create_op_at(
+                ctx,
+                OpName::new("VPUIP", "ShapeCast"),
+                vec![input],
+                result_tys,
+                ctx.op(op).loc.clone(),
+                crate::vpux::ir::InsertPos::Before(op),
+            );
+            if let Some(a) = ctx.get_attr(op, "shape") {
+                ctx.set_attr(new_op, "shape", a.clone());
+            }
+            let old_results = ctx.op(op).results.clone();
+            let new_results = ctx.op(new_op).results.clone();
+            for (i, &old) in old_results.iter().enumerate() {
+                ctx.replace_all_uses_with(old, new_results[i]);
+            }
             ctx.erase_op(op);
             Ok(())
         }
@@ -831,6 +874,155 @@ fn bufferize_split(ctx: &mut IrContext, op: OpId) -> Result<(), PassError> {
     Ok(())
 }
 
+/// bufferize_sw_ops_interface.cpp:271-285 + bufferize_vpu_ops_interface.cpp
+/// :393-409 — the VPU.ConcatOp copies form:
+/// `allocateBuffers(individualBuffers = false)` — ONE output buffer —
+/// then per input (rewriteWithOffsets :352-389, the static_offsets arm
+/// zdec2 fires) a `createSubviewOp(inputType, outputBuffers[0],
+/// curOffsets, curShape)` (the dense-strides/nullptr form) + a
+/// `createCopyResult` Copy of the bufferized input into the SubView,
+/// then `VPUIP::ConcatViewOp::create(newOutType, results,
+/// outputBuffers[0])`.
+///
+/// The SubView result type keeps the OUTPUT BUFFER's strides — the
+/// pinned dump form (zdec2.AFTER.ir: `memref<64x8x1x1xf16,
+/// {order = #NHWC, strides = [16, 1, 16, 16]}` over the compact
+/// `64x16x1x1` base: logical dims (N,C,H,W), the compact logical
+/// strides of the base) — the same window-keeps-source-strides
+/// judgment bufferize_slice carries.
+fn bufferize_concat(ctx: &mut IrContext, op: OpId) -> Result<(), PassError> {
+    if ctx.get_attr(op, "per_axis").is_some() {
+        return Err(PassError {
+            pass: PASS,
+            message: format!(
+                "VPU.Concat at '{:?}' carries per_axis — rewriteWithAxis \
+                 (bufferize_vpu_ops_interface.cpp:298-350) has no substrate \
+                 producer (no corpus Concat carries it); refusing to stand in",
+                ctx.op(op).loc
+            ),
+        });
+    }
+    if ctx.get_attr(op, "strides").is_some() {
+        return Err(PassError {
+            pass: PASS,
+            message: format!(
+                "VPU.Concat at '{:?}' carries strides — the strided \
+                 rewriteWithOffsets arm (bufferize_vpu_ops_interface.cpp:362-364) \
+                 is not translated",
+                ctx.op(op).loc
+            ),
+        });
+    }
+    let operands: Vec<ValueId> = ctx.op(op).operands.clone();
+    let num_inputs = operands.len();
+    // the substrate's Concat carries the per-input static_offsets as one
+    // flattened IntArray of concatenated rows (the importer convention —
+    // see ie.rs getConcatAxesFromOffsets)
+    let flat_offsets = ctx
+        .get_attr(op, "static_offsets")
+        .and_then(|a| a.as_int_array())
+        .ok_or_else(|| PassError {
+            pass: PASS,
+            message: format!(
+                "VPU.Concat at '{:?}' has no static_offsets attr \
+                 (bufferize_vpu_ops_interface.cpp:356, rewriteWithOffsets)",
+                ctx.op(op).loc
+            ),
+        })?
+        .to_vec();
+    let in_rank = ctx.value(operands[0]).ty.shape.rank();
+    if flat_offsets.len() != num_inputs * in_rank {
+        return Err(PassError {
+            pass: PASS,
+            message: format!(
+                "VPU.Concat at '{:?}': static_offsets has {} values for {} \
+                 inputs of rank {} (bufferize_vpu_ops_interface.cpp:356-364)",
+                ctx.op(op).loc,
+                flat_offsets.len(),
+                num_inputs,
+                in_rank
+            ),
+        });
+    }
+
+    let loc = ctx.op(op).loc.clone();
+    let out_ty = ctx.value_type(ctx.op(op).results[0]).clone();
+    let old_result = ctx.op(op).results[0];
+
+    // allocateBuffers(individualBuffers = false) — ONE output buffer
+    let alloc = crate::vpux::ir::create_op_at(
+        ctx,
+        OpName::new("memref", "alloc"),
+        vec![],
+        vec![out_ty.clone()],
+        loc.clone(),
+        crate::vpux::ir::InsertPos::Before(op),
+    );
+    let out_buff = ctx.op(alloc).results[0];
+    // the window keeps the base buffer's (compact) strides
+    let base_strides = ctx.value_type(out_buff).get_strides();
+
+    // per input: SubView(outputBuffers[0], curOffsets, curShape) + Copy
+    let mut copy_results: Vec<ValueId> = Vec::with_capacity(num_inputs);
+    for (i, &input) in operands.iter().enumerate() {
+        let in_ty = ctx.value_type(input).clone();
+        let sv_sizes = in_ty.shape.raw().to_vec();
+        let sv_offsets = flat_offsets[i * in_rank..(i + 1) * in_rank].to_vec();
+        // createSubviewOp(newInputType, allocatedBufs[0], ...) — the
+        // SubView carries the input's shape/order over the output buffer
+        // with the base's strides
+        let sub_ty = crate::vpux::ir::types::NdType {
+            strides: Some(base_strides.clone()),
+            ..in_ty.clone()
+        };
+        let sub_view = crate::vpux::ir::create_op_at(
+            ctx,
+            OpName::new("VPUIP", "SubView"),
+            vec![out_buff],
+            vec![sub_ty.clone()],
+            loc.clone(),
+            crate::vpux::ir::InsertPos::Before(op),
+        );
+        ctx.set_attr(
+            sub_view,
+            "static_offsets",
+            crate::vpux::ir::Attribute::IntArray(sv_offsets),
+        );
+        ctx.set_attr(
+            sub_view,
+            "static_sizes",
+            crate::vpux::ir::Attribute::IntArray(sv_sizes),
+        );
+        let sv_val = ctx.op(sub_view).results[0];
+        // createCopyResult — VPUIP.Copy(newInput, subView)
+        let copy = crate::vpux::ir::create_op_at(
+            ctx,
+            OpName::new("VPUIP", "Copy"),
+            vec![input, sv_val],
+            vec![sub_ty.clone()],
+            loc.clone(),
+            crate::vpux::ir::InsertPos::Before(op),
+        );
+        copy_results.push(ctx.op(copy).results[0]);
+    }
+
+    // VPUIP::ConcatViewOp::create(newOutType, results, outputBuffers[0])
+    let mut cv_operands = copy_results;
+    cv_operands.push(out_buff);
+    let concat_view = crate::vpux::ir::create_op_at(
+        ctx,
+        OpName::new("VPUIP", "ConcatView"),
+        cv_operands,
+        vec![out_ty],
+        loc,
+        crate::vpux::ir::InsertPos::Before(op),
+    );
+    let new_result = ctx.op(concat_view).results[0];
+    ctx.replace_all_uses_with(old_result, new_result);
+    ctx.erase_op(op);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1143,5 +1335,148 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    /// The zdec2 Concat form (bufferize_sw_ops_interface.cpp:271-285 +
+    /// bufferize_vpu_ops_interface.cpp:352-409), pinned to the reference
+    /// dump (zdec2.AFTER.ir:257-262): ONE output buffer, per input a
+    /// SubView at the static_offsets row + a Copy, then the ConcatView
+    /// over the copy results + the buffer. The SubView keeps the BASE's
+    /// compact logical strides — for the 64x16x1x1 NHWC base that is
+    /// [16, 1, 16, 16] (logical dims N,C,H,W; dump-pinned).
+    #[test]
+    fn concat_bufferizes_to_the_copies_form() {
+        let mut ctx = IrContext::default();
+        let body = build_func(&mut ctx);
+        {
+            let arg = ctx.add_block_arg(body, f16(vec![64, 8, 1, 1], DimsOrder::NHWC));
+            let mut b = OpBuilder::new(&mut ctx);
+            let cst = b.create(
+                OpName::new("const", "Declare"),
+                vec![],
+                vec![f16(vec![64, 8, 1, 1], DimsOrder::NHWC)],
+                body,
+            );
+            let cstv = b.ctx().op(cst).results[0];
+            let concat = b.create(
+                OpName::new("VPU", "Concat"),
+                vec![arg, cstv],
+                vec![f16(vec![64, 16, 1, 1], DimsOrder::NHWC)],
+                body,
+            );
+            b.ctx().set_attr(
+                concat,
+                "static_offsets",
+                Attribute::IntArray(vec![0, 0, 0, 0, 0, 8, 0, 0]),
+            );
+            let cv = b.ctx().op(concat).results[0];
+            b.create(OpName::new("func", "return"), vec![cv], vec![], body);
+        }
+        OneShotBufferizeVPU2VPUIPPass
+            .run(&mut ctx, &PassContext::default())
+            .unwrap();
+        let ops = ctx.walk_block(body);
+        // one output buffer (individualBuffers = false)
+        assert_eq!(
+            ops.iter()
+                .filter(|&&o| ctx.op(o).name.op == "alloc"
+                    && ctx.value_type(ctx.op(o).results[0]).shape.raw() == [64, 16, 1, 1])
+                .count(),
+            1
+        );
+        let subviews: Vec<_> = ops
+            .iter()
+            .copied()
+            .filter(|&o| ctx.op(o).name.op == "SubView")
+            .collect();
+        assert_eq!(subviews.len(), 2, "one SubView per input");
+        let sv0 = subviews[0];
+        assert_eq!(
+            ctx.get_attr(sv0, "static_offsets")
+                .unwrap()
+                .as_int_array()
+                .unwrap(),
+            [0, 0, 0, 0]
+        );
+        let sv1 = subviews[1];
+        assert_eq!(
+            ctx.get_attr(sv1, "static_offsets")
+                .unwrap()
+                .as_int_array()
+                .unwrap(),
+            [0, 8, 0, 0]
+        );
+        // the SubView result keeps the base's compact logical strides
+        // (the dump-pinned [16, 1, 16, 16] elements = [256, 16, 256, 256]
+        // BITS on this substrate — getStrides is bit-majority,
+        // type_interfaces.hpp)
+        assert_eq!(
+            ctx.value_type(ctx.op(sv0).results[0]).get_strides(),
+            vec![256, 16, 256, 256]
+        );
+        assert_eq!(
+            ctx.get_attr(sv0, "static_sizes")
+                .unwrap()
+                .as_int_array()
+                .unwrap(),
+            [64, 8, 1, 1]
+        );
+        // the ConcatView: inputs = the two Copy results, last operand =
+        // the output buffer
+        let cv = ops
+            .iter()
+            .copied()
+            .find(|&o| ctx.op(o).name.op == "ConcatView")
+            .expect("the ConcatView");
+        let cv_ops = ctx.op(cv).operands.clone();
+        assert_eq!(cv_ops.len(), 3);
+        let def_name = |v: ValueId| ctx.op(ctx.defining_op(v).expect("defined")).name.op.clone();
+        assert_eq!(def_name(cv_ops[0]), "Copy");
+        assert_eq!(def_name(cv_ops[1]), "Copy");
+        assert_eq!(def_name(cv_ops[2]), "alloc");
+        // the return now uses the ConcatView result (the RAUW)
+        let ret = ops
+            .iter()
+            .copied()
+            .find(|&o| ctx.op(o).name.op == "return")
+            .unwrap();
+        assert_eq!(ctx.op(ret).operands[0], ctx.op(cv).results[0]);
+    }
+
+    /// VPU.ShapeCast → VPUIP.ShapeCast carrying the shape attr
+    /// (bufferize_vpu_ops_interface.cpp:592-604 — the dedicated overload,
+    /// NOT the GenericReshape template).
+    #[test]
+    fn shape_cast_bufferizes_to_the_vpuip_form() {
+        let mut ctx = IrContext::default();
+        let body = build_func(&mut ctx);
+        {
+            let arg = ctx.add_block_arg(body, f16(vec![1, 16, 4, 4], DimsOrder::NHWC));
+            let mut b = OpBuilder::new(&mut ctx);
+            let sc = b.create(
+                OpName::new("VPU", "ShapeCast"),
+                vec![arg],
+                vec![f16(vec![1, 16, 2, 8], DimsOrder::NHWC)],
+                body,
+            );
+            b.ctx()
+                .set_attr(sc, "shape", Attribute::IntArray(vec![1, 16, 2, 8]));
+            let sv = b.ctx().op(sc).results[0];
+            b.create(OpName::new("func", "return"), vec![sv], vec![], body);
+        }
+        OneShotBufferizeVPU2VPUIPPass
+            .run(&mut ctx, &PassContext::default())
+            .unwrap();
+        let ops = ctx.walk_block(body);
+        let sc = ops
+            .iter()
+            .copied()
+            .find(|&o| ctx.op(o).name == OpName::new("VPUIP", "ShapeCast"))
+            .expect("the VPUIP.ShapeCast");
+        assert_eq!(
+            ctx.get_attr(sc, "shape").unwrap().as_int_array().unwrap(),
+            [1, 16, 2, 8]
+        );
+        assert!(ops.iter().all(|&o| ctx.op(o).name.op != "GenericReshape"));
     }
 }

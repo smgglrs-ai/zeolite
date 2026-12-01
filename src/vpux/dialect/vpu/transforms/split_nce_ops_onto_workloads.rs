@@ -94,6 +94,11 @@ struct KernelGeometry {
 
 fn kernel_geometry(ctx: &IrContext, op: OpId) -> Result<KernelGeometry, PassError> {
     let name = ctx.op(op).name.op.as_str();
+    // GQA/MNIST RECONCILE: the NCEEltwise arm landed with the zdec2
+    // session (stage28-zdec3) — the interface-model constants
+    // (nce_op_interfaces.hpp:71-88 NCEEltwiseOpModel: kernel {1,1},
+    // strides {1,1}, zero pads — NEVER an attr; zdec2's 4
+    // res_attn NCEEltwises trip the old attr demand)
     let kernel = if name == "NCEConvolution"
         || name == "NCECompressConvolution"
         || name == "NCEDepthConvolution"
@@ -111,8 +116,12 @@ fn kernel_geometry(ctx: &IrContext, op: OpId) -> Result<KernelGeometry, PassErro
                     ctx.op(op).loc
                 ),
             })?
+    } else if name == "NCEEltwise" || name == "NCEReduce" {
+        // NCEEltwiseOpModel / NCEReduceOpModel (:71-88 / :301-318) — the
+        // interface constants; the ops carry no kernel attrs
+        vec![1, 1]
     } else {
-        // the pools carry kernel_size
+        // the pools carry kernel_size (NCEPoolOpBaseModel :208-213)
         ctx.get_attr(op, "kernel_size")
             .and_then(|a| a.as_int_array())
             .map(|a| a.to_vec())
