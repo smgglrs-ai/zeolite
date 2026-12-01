@@ -63,10 +63,7 @@ pub fn run_chain_with_module(name: &str) -> (IrContext, IeModule<'static>) {
 
 /// stop_before_fwlm: skip the FindWlmEnqueueBarrierWithPages entry of
 /// the tail pipeline (the zdec18 pre/post-FWLM delta probe).
-pub fn run_chain_opt(
-    name: &str,
-    stop_before_fwlm: bool,
-) -> (IrContext, IeModule<'static>) {
+pub fn run_chain_opt(name: &str, stop_before_fwlm: bool) -> (IrContext, IeModule<'static>) {
     let dir = corpus_dir().join("corpus");
     let xml = std::fs::read(dir.join(format!("{name}.xml"))).expect("xml");
     let bin = std::fs::read(dir.join(format!("{name}.bin"))).expect("bin");

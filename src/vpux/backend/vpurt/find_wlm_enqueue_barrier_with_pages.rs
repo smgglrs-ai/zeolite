@@ -220,7 +220,10 @@ impl Pass for FindWlmEnqueueBarrierWithPagesPass {
             };
             if std::env::var("ZDEC18_FWLM_DEBUG").is_ok() {
                 for p in 0..page_count {
-                    eprintln!("ZDEC18 page {p}: last_boundary={:?}", last_boundary_tasks(p));
+                    eprintln!(
+                        "ZDEC18 page {p}: last_boundary={:?}",
+                        last_boundary_tasks(p)
+                    );
                 }
             }
             // the isBoundaryTask test (:3531-3539) — any update
