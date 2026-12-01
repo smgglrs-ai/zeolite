@@ -481,27 +481,17 @@ pub fn build_vpuip_default_hw_pipeline_40xx(
     v.push(BackendEntry::Pass(Box::new(
         crate::vpux::backend::vpurt::wlm_split_graph_to_pages::WlmSplitGraphToPagesPass,
     )));
-    // WlmLegalizeSplitGraphToPages — the m4 DEATH PROOFS (each check
-    // vacuous on the single all-tasks page, cited):
-    // - areNoDepsGoingBeyondNeighborPage (barrier_pages_split.cpp:
-    //   762-775): every dep is INSIDE page 0 — no dep goes beyond a
-    //   neighbor page (there is no neighbor page);
-    // - getLastTasksOnFifoPerPageWithNoUpdBar (:1201+): the DMA FIFO's
-    //   last task (the net-result DMA) updates the final barrier, the
-    //   SHAVE FIFO's last task (the kernel) updates its exec barrier —
-    //   no boundary task lacks an update barrier;
-    // - areBoundaryTasksFromNeighborPagesDependent (:1167+): one page
-    //   → no boundary-task pairs exist between neighbor pages;
-    // - the final verifies (verifyControlGraphSplit /
-    //   isSplitToPagesValid / verifyNoCyclicDeps) hold on the
-    //   single-page split by construction.
-    // The pass body (the legalization rewrites + the handler
-    // re-initialization dance) is the WLM-enqueue session's queue — it
-    // fires only on multi-page graphs.
-    v.push(gap(
-        "VPURT.WlmLegalizeSplitGraphToPages",
-        "dialect/VPURT/transforms/passes/wlm_legalize_split_graph_to_pages.cpp — PROVABLY NO-OP on the m4 single-page form (all four legalization predicates vacuous, citations above); the rewrite body is the multi-page queue",
-    ));
+    // WlmLegalizeSplitGraphToPages — TRANSLATED (the gqa-4 session):
+    // the page-split legalization owner, the missing piece behind the
+    // gqa-3 AssignPhysicalBarriers deadlock (a task on PageN updating
+    // a PageN+2 barrier cannot be programmed by the WLM pid-reuse
+    // queues). The m4 single-page form stays NO-OP by construction
+    // (every legalization predicate vacuous — the four death proofs
+    // recorded in the gqa-3 notes); gqa's 5-page graph exercises the
+    // full driver sequence.
+    v.push(BackendEntry::Pass(Box::new(
+        crate::vpux::backend::vpurt::wlm_legalize_split_graph_to_pages::WlmLegalizeSplitGraphToPagesPass,
+    )));
     // :309-311 — WlmInsertDummyDmasInPages (FWLM_V1 only);
     // :312-317 — barrier-programming ALL_BARRIER_DMAS_SCHEDULED branch
     // (default LEGACY — not run)
