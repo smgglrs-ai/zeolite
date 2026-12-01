@@ -2838,7 +2838,10 @@ pub(crate) fn folder_insert_known_constants(
         // is a folder-owned constant.
         let block = ctx.op(op).block.expect("const in block");
         let ops = &ctx.block(block).ops;
-        let pos = ops.iter().position(|&o| o == op).expect("const in block ops");
+        let pos = ops
+            .iter()
+            .position(|&o| o == op)
+            .expect("const in block ops");
         if pos == 0 {
             continue;
         }
@@ -2940,12 +2943,11 @@ impl Pass for CanonicalizerPass {
             // the constants BEFORE processWorklist folds and applies
             // patterns.
             for _ in 0..16 {
-                let mut changed = folder_insert_known_constants(module, body).map_err(|e| {
-                    PassError {
+                let mut changed =
+                    folder_insert_known_constants(module, body).map_err(|e| PassError {
                         pass: "mlir.canonicalizer",
                         message: e,
-                    }
-                })?;
+                    })?;
                 let ops = module.walk_block(body);
                 for op in ops {
                     if module.op(op).block.is_none() {

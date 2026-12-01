@@ -62,7 +62,9 @@ fn should_swap_sw_op(ctx: &IrContext, op: OpId) -> bool {
     if out_ty.shape.raw().iter().product::<i64>() < 36000 {
         return false;
     }
-    if !matches!(in_ty.elem_type, crate::vpux::ir::types::ElemType::F16) || !matches!(out_ty.elem_type, crate::vpux::ir::types::ElemType::F32) {
+    if !matches!(in_ty.elem_type, crate::vpux::ir::types::ElemType::F16)
+        || !matches!(out_ty.elem_type, crate::vpux::ir::types::ElemType::F32)
+    {
         return false;
     }
     // hasOneUse on the Convert result
@@ -119,10 +121,12 @@ impl RewritePattern for SwapSWOpWithConvert {
         if !should_swap_sw_op(rw.ctx, op) {
             return Ok(false);
         }
-        Err("SwapSWOpWithConvert matched on an unexercised corpus path — the \
+        Err(
+            "SwapSWOpWithConvert matched on an unexercised corpus path — the \
              new-Convert-after-NCE repositioning (swap_convert_with_sw_op.cpp:107-138) \
              is not translated"
-            .to_string())
+                .to_string(),
+        )
     }
 }
 
@@ -162,7 +166,9 @@ impl RewritePattern for SwapConvertWithEltwiseOp {
         let conv = rw.ctx.op(user);
         let conv_in = rw.ctx.value(conv.operands[0]).ty.clone();
         let conv_out = rw.ctx.value(conv.results[0]).ty.clone();
-        if !conv_in.elem_type.is_integer() || !matches!(conv_out.elem_type, crate::vpux::ir::types::ElemType::F16) {
+        if !conv_in.elem_type.is_integer()
+            || !matches!(conv_out.elem_type, crate::vpux::ir::types::ElemType::F16)
+        {
             return Ok(false);
         }
         // :196-198 — getConstParentOp(input2)
@@ -196,9 +202,11 @@ impl RewritePattern for SwapConvertWithEltwiseOp {
         if out_ty_size(rw.ctx, out) < 1024 {
             return Ok(false);
         }
-        Err("SwapConvertWithEltwiseOp matched on an unexercised corpus path — the \
+        Err(
+            "SwapConvertWithEltwiseOp matched on an unexercised corpus path — the \
              const CastElemType re-creation + eltwise clone (:207-222) is not translated"
-            .to_string())
+                .to_string(),
+        )
     }
 }
 

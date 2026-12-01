@@ -20,15 +20,15 @@ use zeolite::vpux::backend::lower_vpu2_vpuip::{
 };
 use zeolite::vpux::backend::npu40xx::pipelines::build_vpuip_default_hw_pipeline_40xx;
 use zeolite::vpux::backend::npu40xx::pipelines::Arch40xxDefaultHwOptions;
+use zeolite::vpux::backend::npu40xx::run_default_hw_tail;
 use zeolite::vpux::backend::vpu_pipeline::build_vpu_default_hw_pipeline_40xx;
 use zeolite::vpux::conversion::convert_layers_to_vpu::ConvertLayers2VPUPass;
 use zeolite::vpux::frontend::ie::{import_network, ImportNetworkConfig};
-use zeolite::vpux::frontend::ov_ir::read_model;
 use zeolite::vpux::frontend::ir_ext::IeModule;
+use zeolite::vpux::frontend::ov_ir::read_model;
 use zeolite::vpux::ir::IrContext;
-use zeolite::vpux::passes::ie::func_bodies;
-use zeolite::vpux::backend::npu40xx::run_default_hw_tail;
 use zeolite::vpux::passes::canonicalizer::CanonicalizerPass;
+use zeolite::vpux::passes::ie::func_bodies;
 use zeolite::vpux::passes::{Pass, PassContext};
 
 mod gqa_stages {
@@ -114,7 +114,11 @@ fn gqa13_late4d_op_order() {
         ) {
             continue;
         }
-let body = zeolite::vpux::passes::ie::func_bodies(&ctx).into_iter().next().unwrap(); println!("== after {name}:");
+        let body = zeolite::vpux::passes::ie::func_bodies(&ctx)
+            .into_iter()
+            .next()
+            .unwrap();
+        println!("== after {name}:");
         for (i, o) in ctx.walk_block(body).iter().enumerate().take(16) {
             let d = ctx.op(*o);
             let name = format!("{}.{}", d.name.dialect, d.name.op);
@@ -149,7 +153,9 @@ fn gqa13_const_payload_diff() {
         let _ = e.run(&mut ctx, &pc);
     }
     OneShotBufferizeVPU2VPUIPPass.run(&mut ctx, &pc).unwrap();
-    AddBuffersForNetResultsPass::default().run(&mut ctx, &pc).unwrap();
+    AddBuffersForNetResultsPass::default()
+        .run(&mut ctx, &pc)
+        .unwrap();
     CanonicalizerPass.run(&mut ctx, &pc).unwrap();
     run_default_hw_tail(&mut ctx, &pc);
     let module2 = unsafe { std::mem::transmute::<IeModule, IeModule<'static>>(module) };
@@ -207,11 +213,16 @@ fn gqa13_eac_out_diff() {
         let _ = e.run(&mut ctx, &pc);
     }
     OneShotBufferizeVPU2VPUIPPass.run(&mut ctx, &pc).unwrap();
-    AddBuffersForNetResultsPass::default().run(&mut ctx, &pc).unwrap();
+    AddBuffersForNetResultsPass::default()
+        .run(&mut ctx, &pc)
+        .unwrap();
     CanonicalizerPass.run(&mut ctx, &pc).unwrap();
     run_default_hw_tail(&mut ctx, &pc);
     let module2 = unsafe { std::mem::transmute::<IeModule, IeModule<'static>>(module) };
-    let perf = zeolite::vpux::elf_out::blob::PerfInput { ticks: [[0; 5]; 5], activity_factor: 0.0 };
+    let perf = zeolite::vpux::elf_out::blob::PerfInput {
+        ticks: [[0; 5]; 5],
+        activity_factor: 0.0,
+    };
     let blob = zeolite::vpux::elf_out::blob::emit_blob(&ctx, &module2, &perf).unwrap();
     let golden = std::fs::read(corpus_dir().join("zattn-gqa-rot.blob")).unwrap();
     let e = zeolite::elf::ElfFile::parse(&blob).unwrap();
@@ -228,26 +239,45 @@ fn gqa13_eac_out_diff() {
     }
     let f = first.unwrap();
     println!("first divergence at {f} (0x{f:x})");
-    println!("ours: {:02x?}", &ours[f.saturating_sub(16)..(f + 48).min(ours.len())]);
-    println!("gold: {:02x?}", &gold[f.saturating_sub(16)..(f + 48).min(gold.len())]);
+    println!(
+        "ours: {:02x?}",
+        &ours[f.saturating_sub(16)..(f + 48).min(ours.len())]
+    );
+    println!(
+        "gold: {:02x?}",
+        &gold[f.saturating_sub(16)..(f + 48).min(gold.len())]
+    );
     // count differing ranges
     let mut ranges = 0;
     let mut in_range = false;
     for i in 0..ours.len().min(gold.len()) {
         let d = ours[i] != gold[i];
-        if d && !in_range { ranges += 1; in_range = true; }
-        if !d { in_range = false; }
+        if d && !in_range {
+            ranges += 1;
+            in_range = true;
+        }
+        if !d {
+            in_range = false;
+        }
     }
     println!("differing byte ranges: {ranges}");
     // also dump our EAC-out const bytes + the reference EAC-in for comparison
     for o in ctx.walk_block(ctx.module_block()) {
-        if ctx.op(o).name != zeolite::vpux::ir::OpName::new("const", "Declare") { continue; }
+        if ctx.op(o).name != zeolite::vpux::ir::OpName::new("const", "Declare") {
+            continue;
+        }
         let loc = ctx.op(o).loc.clone().unwrap_or_default();
-        if !loc.contains("expand_act_channels") { continue; }
+        if !loc.contains("expand_act_channels") {
+            continue;
+        }
         let ty = ctx.value(ctx.op(o).results[0]).ty.clone();
         let bytes = zeolite::vpux::dialect::ie::const_bytes_at_type(&ctx, o).unwrap_or_default();
         println!("EACCONST {loc:60} {:?} n={}", ty.shape.raw(), bytes.len());
-        let words: Vec<u32> = bytes.chunks(4).filter(|c| c.len() == 4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        let words: Vec<u32> = bytes
+            .chunks(4)
+            .filter(|c| c.len() == 4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
         println!("  words[0..16] = {words:016x?}");
     }
 }
