@@ -277,3 +277,62 @@ fn gqa4_dbg_dump_assign_physical_barriers_entry() {
     }
     assert!(reached, "never reached AssignPhysicalBarriers");
 }
+
+/// THE GQA COMPILE-PERF PROTOCOL (the m4/mnist4 perf tests' own form):
+/// warm page cache, 7 runs, MEDIAN over the full chain (read_model ->
+/// import -> the pinned IE chain -> the DefaultHW prefix + tail -> the
+/// blob emission) — the one-sided <= 1.2 gate vs the reference's own
+/// result.json median (zattn-gqa-rot: 0.089 s).
+#[test]
+fn gqa4_dbg_compile_perf() {
+    use zeolite::vpux::backend::lower_vpu2_vpuip::{
+        AddBuffersForNetResultsPass, OneShotBufferizeVPU2VPUIPPass,
+    };
+    use zeolite::vpux::backend::npu40xx::run_default_hw_tail;
+    use zeolite::vpux::backend::vpu_pipeline::build_vpu_default_hw_pipeline_40xx;
+    use zeolite::vpux::elf_out::blob::{emit_blob, PerfInput};
+    use zeolite::vpux::frontend::ir_ext::IeModule;
+
+    let dir = corpus_dir().join("corpus");
+    let xml = std::fs::read(dir.join("zattn-gqa-rot.xml")).unwrap();
+    let bin = std::fs::read(dir.join("zattn-gqa-rot.bin")).unwrap();
+    let perf = PerfInput {
+        ticks: [[0; 5]; 5],
+        activity_factor: 0.0,
+    };
+    let mut times: Vec<u128> = Vec::new();
+    for _ in 0..7 {
+        let t0 = std::time::Instant::now();
+        let model = read_model(&xml, &bin).unwrap();
+        let module = import_network(&model, &ImportNetworkConfig::default()).unwrap();
+        let mut ctx = module.to_substrate();
+        let pc = PassContext::default();
+        for (_n, mut s) in stages() {
+            s.run(&mut ctx, &pc).unwrap();
+        }
+        ConvertLayers2VPUPass.run(&mut ctx, &pc).unwrap();
+        for mut e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
+            let _ = e.run(&mut ctx, &pc);
+        }
+        OneShotBufferizeVPU2VPUIPPass.run(&mut ctx, &pc).unwrap();
+        AddBuffersForNetResultsPass::default()
+            .run(&mut ctx, &pc)
+            .unwrap();
+        CanonicalizerPass.run(&mut ctx, &pc).unwrap();
+        run_default_hw_tail(&mut ctx, &pc);
+        let module2 = unsafe { std::mem::transmute::<IeModule, IeModule<'static>>(module) };
+        let blob = emit_blob(&ctx, &module2, &perf).unwrap();
+        times.push(t0.elapsed().as_micros());
+        std::hint::black_box(&blob);
+    }
+    times.sort();
+    let median_ms = times[times.len() / 2] as f64 / 1000.0;
+    println!("gqa compile median: {median_ms:.3} ms (runs {times:?})");
+    // the reference's own median (zattn-gqa-rot.result.json): 0.089 s
+    let ours_vs_ref = median_ms / 89.0;
+    println!("ratio ours/reference: {ours_vs_ref:.3} (the one-sided <= 1.2 gate)");
+    assert!(
+        ours_vs_ref <= 1.2,
+        "compile perf regressed: {median_ms:.3} ms vs the reference 89 ms"
+    );
+}
