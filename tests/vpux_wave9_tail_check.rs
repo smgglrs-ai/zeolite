@@ -320,8 +320,12 @@ fn the_m4_barrier_config_matches_the_golden_table() {
     ids.sort();
     // the stage27-m4fin form: the OptimizeCopies CopyOpSequence folds
     // the scratch-copy ladder — 8 barriers on this SW-form fixture
-    // (was 10; the pre-fusion form carried 11)
-    assert_eq!(ids, (0..=7).collect::<Vec<i64>>());
+    // (was 10; the pre-fusion form carried 11). MNIST2 RE-PIN: the
+    // CMXToCMXCopy simple arm (translated for the mnist input chain)
+    // also removes this fixture's two equal-type CMX2CMX copies — the
+    // same end state the full chain's later members reach (the m4
+    // BLOB GATE stays IDENTICAL); 6 barriers on the fixture now
+    assert_eq!(ids, (0..=5).collect::<Vec<i64>>());
     // the golden's table, parsed live (unchanged by our chain state)
     let blob = std::fs::read(corpus_dir().join("zattn-m4.blob")).expect("golden blob");
     let elf = zeolite::elf::ElfFile::parse(&blob).expect("the 1:1 reader parses the golden");
@@ -386,9 +390,13 @@ fn zattn_m4_crosses_the_tail_with_the_io_dmas() {
     // OptimizeCopies CopyOpSequence (translated this session) collapses
     // the scratch-copy ladder the io copies formed on this SW-form
     // fixture: 12 -> 10 tasks, 7 -> 5 NNDMA, 10 -> 8 barriers, the
-    // StaticAlloc scratch windows die with their copies (0 now)
-    assert_eq!(inv.get("VPURT.Task"), Some(&10));
-    assert_eq!(inv.get("VPUIP.NNDMA"), Some(&5));
+    // StaticAlloc scratch windows die with their copies (0 now).
+    // MNIST2 RE-PIN: CMXToCMXCopy's simple arm removes the fixture's
+    // two equal-type CMX2CMX copies (10 -> 8 tasks, 5 -> 3 NNDMA —
+    // the full chain's own end state; the m4 BLOB GATE stays
+    // IDENTICAL)
+    assert_eq!(inv.get("VPURT.Task"), Some(&8));
+    assert_eq!(inv.get("VPUIP.NNDMA"), Some(&3));
     assert_eq!(inv.get("VPUIP.SyncDMA"), Some(&1));
     assert_eq!(inv.get("VPUIP.FetchDMA"), Some(&1));
     assert_eq!(inv.get("VPUIP.SW.Kernel"), Some(&3));
@@ -409,14 +417,16 @@ fn zattn_m4_crosses_the_tail_with_the_io_dmas() {
             // session's fetched form — the golden's queue order); the
             // stage27-m4fin form: the input io-copy + the folded
             // result chain (2 NNDMA before the first SW.Kernel)
+            // MNIST2 RE-PIN: CMXToCMXCopy's simple arm removed the two
+            // equal-type CMX2CMX input copies (the 2nd/6th entries of
+            // the old order — the full chain's own end state; the m4
+            // BLOB GATE stays IDENTICAL)
             "VPUIP.FetchDMA",
             "VPUIP.SyncDMA",
             "VPUIP.NNDMA",
             "VPUIP.NNDMA",
             "VPUIP.SW.Kernel",
-            "VPUIP.NNDMA",
             "VPUIP.SW.Kernel",
-            "VPUIP.NNDMA",
             "VPUIP.SW.Kernel",
             "VPUIP.NNDMA",
         ]

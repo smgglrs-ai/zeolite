@@ -1095,10 +1095,10 @@ fn pinned_pipeline_reaches_the_recorded_gaps_in_order() {
     // its two expansion-builder sites (members 276/281) = 47; THE
     // DUMP-DERIVED ROUND 4: ConvertBatchedLayerTo1N (member 232, the
     // zdec2 root owner) + AdjustConvolutionInputShape (member 278, the
-    // H/W wrap) = 49; STAGE28-GQA: + FuseAttention (member 43, the SDPA
-    // arm) + DecomposeAttention (member 48) + FuseRoPE (member 62) = 52
-    assert_eq!(translated, 52, "the translated subset shrank");
-    // the pinned prefix order (NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198)
+    // H/W wrap) = 49; STAGE28-GQA: + FuseAttention/DecomposeAttention/
+    // FuseRoPE (members 43/48/62) = 52; STAGE28-MNIST2: + UseUserPrecision
+    // (member 90, the net-user-type boundary restoration) = 53
+    assert_eq!(translated, 53, "the translated subset shrank"); // the pinned prefix order (NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198)
     assert_eq!(
         &names[..4],
         &[

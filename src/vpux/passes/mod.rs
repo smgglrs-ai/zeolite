@@ -63,6 +63,9 @@ pub mod propagate_mem_permute_before_op;
 pub mod propagate_mem_permute_through_softmax;
 pub mod propagate_transpose;
 pub mod transpose_to_permute_cast;
+// MNIST2 RECONCILE: the net-user-type boundary restoration (IE member
+// 90 — the mnist input/output Convert pair's owner)
+pub mod use_user_precision;
 
 /// The per-pass error type (vpux/utils/core/error.hpp VPUX_THROW).
 #[derive(Debug)]

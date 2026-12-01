@@ -199,7 +199,7 @@ fn split(b: &[u8]) -> Desc {
 #[test]
 fn the_rope_dma_descriptors_match_the_golden_form() {
     let ctx = run_chain("zattn-rope");
-    let sections = zeolite::vpux::elf_out::task_sections::emit_task_sections(&ctx);
+    let sections = zeolite::vpux::elf_out::task_sections::emit_task_sections(&ctx).unwrap();
 
     let blob = std::fs::read(corpus_dir().join("zattn-rope.blob")).expect("golden");
     let elf = zeolite::elf::ElfFile::parse(&blob).expect("the 1:1 reader");
@@ -271,7 +271,7 @@ fn the_rope_dma_descriptors_match_the_golden_form() {
 #[test]
 fn the_rope_relocation_model_matches_the_golden_form() {
     let ctx = run_chain("zattn-rope");
-    let sections = zeolite::vpux::elf_out::task_sections::emit_task_sections(&ctx);
+    let sections = zeolite::vpux::elf_out::task_sections::emit_task_sections(&ctx).unwrap();
     let ours = &sections.dma_lists[0];
 
     // the link chain: desc[i].link_word -> (i+1)*224 for i < n-1 —
@@ -354,7 +354,7 @@ fn the_rope_relocation_model_matches_the_golden_form() {
 #[test]
 fn the_rope_work_item_and_mapped_inference_content() {
     let ctx = run_chain("zattn-rope");
-    let sections = zeolite::vpux::elf_out::task_sections::emit_task_sections(&ctx);
+    let sections = zeolite::vpux::elf_out::task_sections::emit_task_sections(&ctx).unwrap();
 
     // ours (the DDR->CMX landing): [DMA list0 (type 1, sub_unit 0), DMA
     // list1 (type 1, sub_unit 1), SHV (type 2)] — THE GOLDEN'S 3-entry
@@ -467,7 +467,7 @@ fn the_rope_work_item_and_mapped_inference_content() {
 #[test]
 fn the_m4_dma_descriptors_match_where_the_forms_overlap() {
     let ctx = run_chain("zattn-m4");
-    let sections = zeolite::vpux::elf_out::task_sections::emit_task_sections(&ctx);
+    let sections = zeolite::vpux::elf_out::task_sections::emit_task_sections(&ctx).unwrap();
 
     // FIN SESSION (the fusion + fetch landing): the chain carries the
     // golden's two-list split with the placeholder fetch pair at the
@@ -547,7 +547,7 @@ fn the_m4_dma_descriptors_match_where_the_forms_overlap() {
 #[test]
 fn the_shave_task_sections_match_the_golden_form() {
     let ctx = run_chain("zattn-rope");
-    let sections = zeolite::vpux::elf_out::task_sections::emit_task_sections(&ctx);
+    let sections = zeolite::vpux::elf_out::task_sections::emit_task_sections(&ctx).unwrap();
 
     let blob = std::fs::read(corpus_dir().join("zattn-rope.blob")).expect("golden");
     let elf = zeolite::elf::ElfFile::parse(&blob).expect("the 1:1 reader");
@@ -639,7 +639,7 @@ fn our_sections_round_trip_through_the_writer_and_reader() {
     use zeolite::elf::writer::Writer;
 
     let ctx = run_chain("zattn-rope");
-    let sections = zeolite::vpux::elf_out::task_sections::emit_task_sections(&ctx);
+    let sections = zeolite::vpux::elf_out::task_sections::emit_task_sections(&ctx).unwrap();
 
     let mut writer = Writer::new();
     let mut payloads: Vec<(usize, Vec<u8>)> = Vec::new();

@@ -182,10 +182,14 @@ pub fn build_vpuip_default_hw_pipeline_40xx(
         "VPUIP.OptimizeExpandSubview",
         "dialect/VPUIP/transforms/passes/optimize_expand_subview.cpp",
     ));
-    v.push(gap(
-        "VPUIP.ConvertExpand",
-        "dialect/VPUIP/transforms/passes/convert_expand.cpp",
-    ));
+    // MNIST2 RECONCILE: TRANSLATED (the stage28-mnist2 session) — the
+    // Expand -> shared-zero-const ConcatView decomposition (member 420;
+    // deferExpandToExpandDMA = false for the device compile — the
+    // refdump ground truth: the mnist Expand becomes the ConcatView
+    // chain here)
+    v.push(BackendEntry::Pass(Box::new(
+        crate::vpux::backend::vpux_ip::convert_expand::ConvertExpandPass,
+    )));
     v.push(canon()); // :80
     v.push(gap(
         "VPUIP.ConvertEltwiseToInPlace",
@@ -240,10 +244,13 @@ pub fn build_vpuip_default_hw_pipeline_40xx(
         "VPUIP.InsertCopyForEltwiseInPlaceInput",
         "dialect/VPUIP/transforms/passes/insert_copy_for_eltwise_in_place_input.cpp",
     ));
-    v.push(gap(
-        "VPUIP.OptimizeConvertDMAOp",
-        "dialect/VPUIP/transforms/passes/optimize_convert_dma_op.cpp",
-    ));
+    // MNIST2 RECONCILE: TRANSLATED (the stage28-mnist2 session) —
+    // ConvertDMAViewLikeCopy fuses the Copy into the ConvertDMA (the
+    // input chain's last owner: the head ConvertDMA writes the conv's
+    // CMX SubView directly)
+    v.push(BackendEntry::Pass(Box::new(
+        crate::vpux::backend::vpux_ip::optimize_convert_dma::OptimizeConvertDMAOpPass,
+    )));
     // enableOpsAsDMA = true)
     if options.enable_ops_as_dma {
         v.push(gap(

@@ -217,6 +217,18 @@ drr_rename!(
     crate::vpux::dialect::ie::PERMUTE_CAST,
     vpu::PERMUTE_CAST
 );
+// MNIST2 RECONCILE: :53-62 — IE.Convert -> VPU.Convert (the
+// UseUserPrecision boundary pair rides the rename; the dstElemType
+// attr is carried verbatim by the createConvertOp native code call)
+const IE_CONVERT: fn() -> OpName = || OpName::new("IE", "Convert");
+const VPU_CONVERT: fn() -> OpName = || OpName::new("VPU", "Convert");
+drr_rename!(
+    RewriteConvert,
+    "RewriteConvert",
+    "conversion/rewriters/convert_layers_to_VPU.td:53-62",
+    IE_CONVERT,
+    VPU_CONVERT
+);
 // :1800-1812 — IE.MemPermute -> VPU.MemPermute (dst_order/mem_perm ride
 // the rename)
 const IE_MEM_PERMUTE: fn() -> OpName = || OpName::new("IE", "MemPermute");
@@ -606,6 +618,7 @@ impl Pass for ConvertLayers2VPUPass {
                 Box::new(RewriteSwish),
                 Box::new(RewriteGather),
                 Box::new(RewritePermuteCast),
+                Box::new(RewriteConvert),
                 Box::new(RewriteRoPE),
                 Box::new(RewriteExpand),
                 Box::new(RewriteSlice),

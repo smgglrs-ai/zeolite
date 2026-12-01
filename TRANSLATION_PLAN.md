@@ -2906,7 +2906,6 @@ closing session:
   new mnist boundary gate; 10 new lib tests (the tiling decline, the
   EfficientIROrder positional check, the workloads extents); all 19
   suites green (the wave-6 oracle re-pinned for the DPUTask entries),
-
 ## Stage 28-zdec2 (2026-11-30/12-01, branch stage28-zdec2) — EIGHT MEMBERS: DetectInPlaceEltwise + the tiling family (the ZERO-gap DefaultHW) + the zdec2 Concat unlock + four bufferize owners; m4 crosses the whole chain, gqa-rot crosses OneShotBufferize — docs/vpux-zdec2-report.md
 
 - **VPU.DetectInPlaceEltwise** TRANSLATED 1:1 (detect_in_place_eltwise.rs):
@@ -2954,7 +2953,7 @@ closing session:
   zdec2 (oracle route) → the Concat bufferize. All suites green,
   fmt clean, `zeolite blob` sha256 795525b2..c96 unchanged, goldens
   untouched.
-## Stage 28-gqa (2026-12-01, branch stage28-gqa) — THE ROOT DIVERGENCE: the reference DECOMPOSES gqa-rot's GQA in the OV frontend; the AttentionDMA path retracted; the decomposed graph lands to the SDPA chain
+# Stage 28-gqa (2026-12-01, branch stage28-gqa) — THE ROOT DIVERGENCE: the reference DECOMPOSES gqa-rot's GQA in the OV frontend; the AttentionDMA path retracted; the decomposed graph lands to the SDPA chain
 
 Report: docs/vpux-gqa-import-report.md. The session the mission framed
 as "the bufferization members" turned out to have its real owner at the
@@ -3112,3 +3111,57 @@ green, fmt clean, zeolite blob sha256 795525b2…c96 unchanged.=======
   full-route loud surface re-tabled: the 8 Concat-family no-op-proof
   refinements, WrapVerticalFusionRegion's fires-then-identity form,
   AdjustMemorySpaceForSHVOps' Convert-DMA arm (the 37-copy CMX owner).
+
+## Stage 28-mnist2 (2026-12-01, branch stage28-mnist2) — FIVE INCREMENTS: the input-chain boundary pair (UseUserPrecision + MoveConvertAroundViewLikeOps + the ConvertOp DMA bufferize) + ConvertExpand + the DDR-bounce collapse (CMXToCMXCopy/ConcatViewWithCopy/ConvertDMAViewLikeCopy + the wasInStridedCopy gate) + the task-attr round (parent operands + is_superdense + the operandSegmentSizes serializer) + THE MIXED FORM — the blob EMITS in the golden's 34-section DPU+SHV form — docs/vpux-mnist2-report.md
+
+**LANDED (2026-12-01, worktree stage28-mnist2 — report:
+docs/vpux-mnist2-report.md; five signed increments).** The mnist-12
+chain crossed its recorded input-chain blocker (StaticAllocationDDR —
+the Expand-outbuf staging form is GONE), the whole tail now runs to
+completion, and the emission produces a 62728-B blob in the golden's
+own mixed form — the structure-aware diff names every remaining byte
+owner (the sink chain's CMX placement is the binding one —
+AdjustMemorySpaceForSHVOps, the same owner gqa-rot blocks on).
+
+- **IE.UseUserPrecision** TRANSLATED (use_user_precision.cpp:34-90 +
+  convertFunc): the func signature re-typed onto the net.NetworkInfo
+  USER types (stamped on the func op at to_substrate) — mnist's f32
+  boundary restores the head IE.Convert(f32→f16) + the tail
+  IE.Convert(f16→f32); a dump-proven no-op on the f16/si32 corpus.
+- **VPU.MoveConvertAroundViewLikeOps** TRANSLATED
+  (move_convert_around_viewlike_ops.cpp:30-74): the Convert/view swap
+  (the input chain's head form; patterns 2/3 decline loudly).
+- **ConvertOpBufferizeModel's DMA arm** TRANSLATED
+  (bufferize_vpu_ops_interface.cpp:152-170): VPUIP.ConvertDMA + the
+  copyLoopAttributes surface; the IE.Convert→VPU.Convert DRR rename
+  (td:53-62).
+- **VPUIP.ConvertExpand** TRANSLATED (convert_expand.cpp:373-436): the
+  shared zero-const ConcatView decomposition; the canonicalizer's
+  VPUIP view-op CONST folds (subview/generic_reshape/permute_cast —
+  the identity arms deliberately untranslated, the strides-model
+  boundary the m4 byte gate caught).
+- **The copy-collapse family**: MovePureViewOpBeforeCopy's
+  wasInStridedCopy gate, CopyOpSequence's always-reduce,
+  CMXToCMXCopy's simple arm, ConcatViewWithCopy's non-distributed arm,
+  ConvertDMAViewLikeCopy (member 438) — the inter-task DDR bounces die
+  and the head ConvertDMA writes the conv's CMX SubView directly.
+- **The task attrs**: createNCEClusterTask's parent_input/parent_output
+  (always present), isSuperdenseOp (the innermost-mem-dim alignment
+  rule — the 3x3 MaxPool is superdense), the operandSegmentSizes-based
+  serializer frame (emit_dpu_tasks + PatchWeightsTable), the
+  MAXPOOL task type + the kernel_padding pads.
+- **THE MIXED FORM**: the dpu_form XOR becomes the UNION — the golden
+  mnist blob's 34-section table (DPU + SHV sections both); the golden's
+  perf values parsed and pinned (rows [494,404,342,296,262]).
+- **The remainder** (docs/vpux-mnist2-report.md §d): the sink chain's
+  CMX placement (AdjustMemorySpaceForSHVOps), the zero-pad const in
+  the constant section, the swizzled DPU addresses (the Swizzling
+  member — key=5), the shave.params/superdense register fields, the
+  barrier counts, the MetadataSection field, the nnrt_config rela.
+- Gates: m4 + rope BYTE GATES IDENTICAL after every increment (three
+  over-fires caught by them); the wave-6 oracle + the wave-9 fixtures +
+  the nce_cluster_task operand pins re-pinned with derivation notes;
+  all 936 tests green, fmt clean, `zeolite blob` sha256
+  795525b2..c96 unchanged, goldens untouched. ALSO: the unresolved
+  conflict markers the stage28-zdec2 merge left in this file removed
+  (both stage entries kept).

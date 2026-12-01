@@ -92,15 +92,37 @@ fn patch_task(ctx: &mut IrContext, task: OpId) -> Result<(), PassError> {
     {
         return Ok(());
     }
-    // the operand frame: [input, weights, weights_sparsity_map,
-    // weight_table, output] (the 3-slot sparsified form) or the
-    // pre-ungroup [input, weights, weight_table, output]
+    // the operand frame via the task's OWN operandSegmentSizes (the
+    // 26-slot .td segmentation) — MNIST2 RECONCILE: the
+    // parent_input/parent_output groups (createNCEClusterTask
+    // :259-262, always present) moved the weights/weight_table slots
+    // off the old count-based positions: weights=seg-slot 3,
+    // weights_sparsity_map=4, weight_table=5
     let operands = ctx.op(task).operands.clone();
-    let (weights, sparsity_map, weight_table) = match operands.len() {
-        5 => (operands[1], Some(operands[2]), operands[3]),
-        4 => (operands[1], None, operands[2]),
-        _ => return Ok(()),
+    let seg = ctx
+        .get_attr(task, "operandSegmentSizes")
+        .and_then(|a| a.as_int_array())
+        .map(|a| a.to_vec())
+        .unwrap_or_default();
+    let slot_operand = |slot: usize| -> Option<ValueId> {
+        let mut op_idx = 0usize;
+        for (i, &sz) in seg.iter().enumerate() {
+            if i == slot {
+                return if sz == 1 {
+                    operands.get(op_idx).copied()
+                } else {
+                    None
+                };
+            }
+            op_idx += sz as usize;
+        }
+        None
     };
+    let (weights, sparsity_map, weight_table) =
+        match (slot_operand(3), slot_operand(4), slot_operand(5)) {
+            (Some(w), sm, Some(wt)) => (w, sm, wt),
+            _ => return Ok(()),
+        };
 
     // the weights-table loading chain (the fused arm): the operand's
     // view chain → the loading DMA + its const + the root buffer
