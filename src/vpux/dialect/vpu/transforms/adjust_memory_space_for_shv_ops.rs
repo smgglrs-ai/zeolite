@@ -79,6 +79,14 @@ const SOFTWARE_LAYER_OPS: &[&str] = &[
     // copies, ops 5/6/7 of the pinned schedule), and the qk_matmul
     // pad chain's source space diverged downstream.
     "ScatterUpdate",
+    // GQA8 RECONCILE (2): the reference's trace census on gqa moves
+    // Greater (1) and Select (1) too — both in the attach list
+    // (ops.cpp:795-905). Without them the Greater's const input and
+    // the Select's two f16 consts are read from DDR by the SW kernels
+    // directly (no input-N-CMX DMAs — the golden's ops 10/11/12), and
+    // the converted_to_f16 chains keep their DDR round trips.
+    "Greater",
+    "Select",
 ];
 
 /// The SwIoDmaOpInterface members (VPU/ops/base.td:60-72; the corpus

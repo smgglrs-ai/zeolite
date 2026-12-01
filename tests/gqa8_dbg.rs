@@ -88,22 +88,46 @@ fn gqa8_expand_spaces() {
             let name = entry.name();
             let mut e = entry;
             let _ = e.run(&mut ctx, &pc);
-            // find the op with loc expand_copy_0_12 and report its
-            // destination mem kind
-            let mut report = String::new();
-            for o in ctx.walk_block(ctx.module_block()) {
-                let loc = ctx.op(o).loc.clone().unwrap_or_default();
-                let opname = ctx.op(o).name.to_string();
-                if loc.contains("expand_copy_0_12")
-                    && (opname == "VPUIP.Copy" || opname == "VPUIP.NNDMA")
-                {
-                    let ops = ctx.op(o).operands.clone();
-                    if ops.len() >= 2 {
-                        report = format!("{} -> {:?}", opname, ctx.value(ops[1]).ty.mem_kind);
+            if name == "VPUIP.OptimizeCopies" {
+                // dump the converted_to_f16 chains: every Copy whose
+                // loc mentions converted_to_f16, with its input's
+                // defining op + the parent's output-buffer definer
+                for o in ctx.walk_block(ctx.module_block()) {
+                    let loc = ctx.op(o).loc.clone().unwrap_or_default();
+                    if ctx.op(o).name == OpName::new("VPUIP", "Copy")
+                        && loc.contains("converted_to_f16")
+                    {
+                        let inp = ctx.op(o).operands[0];
+                        let mut chain = Vec::new();
+                        let mut v = inp;
+                        for _ in 0..8 {
+                            match ctx.defining_op(v) {
+                                Some(d) => {
+                                    chain.push(format!(
+                                        "{}.{:?}[{:?}->{:?}]",
+                                        ctx.op(d).name.dialect,
+                                        ctx.op(d).name.op,
+                                        ctx.value(ctx.op(d).operands.first().copied().unwrap_or(v))
+                                            .ty
+                                            .mem_kind,
+                                        ctx.value(v).ty.mem_kind
+                                    ));
+                                    match ctx.op(d).operands.first().copied() {
+                                        Some(x) if !ctx.op(d).operands.is_empty() => v = x,
+                                        _ => break,
+                                    }
+                                }
+                                None => {
+                                    chain.push("blockarg".into());
+                                    break;
+                                }
+                            }
+                        }
+                        println!("CONVCOPY {loc} chain={chain:?}");
                     }
                 }
+                break;
             }
-            println!("BISECT {name:55} {report}");
         }
         return;
     }
