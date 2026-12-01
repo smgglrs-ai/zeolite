@@ -700,6 +700,82 @@ fn out_of_order_flags(ctx: &IrContext, dma_tasks: &[OpId]) -> Vec<bool> {
 }
 
 /// Emit every task section the chain can produce.
+/// The const.Declare a DMA src chain resolves to (the pure-view walk —
+/// the const feeds the DMA directly or through the fold chain's
+/// views).
+fn const_decl_of(ctx: &IrContext, v: ValueId) -> Option<OpId> {
+    let mut v = v;
+    for _ in 0..8 {
+        match ctx.value(v).def {
+            ValueDef::OpResult { op, .. } => {
+                let n = &ctx.op(op).name;
+                if n.dialect == "const" && n.op == "Declare" {
+                    return Some(op);
+                }
+                if n.dialect == "VPUIP"
+                    && matches!(
+                        n.op.as_str(),
+                        "View"
+                            | "ViewOp"
+                            | "SubView"
+                            | "PermuteCast"
+                            | "GenericReshape"
+                            | "ShapeCast"
+                    )
+                {
+                    v = ctx.op(op).operands[0];
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// The constant-section layout: every const a DMA reads, in DMA-task
+/// order, 64-B-aligned starts. Returns (const op -> slot offset, the
+/// section bytes).
+fn collect_constant_slots(
+    ctx: &IrContext,
+    dma_tasks: &[OpId],
+) -> (std::collections::HashMap<OpId, u64>, Vec<u8>) {
+    let mut slots = std::collections::HashMap::new();
+    let mut data: Vec<u8> = Vec::new();
+    for &t in dma_tasks {
+        let inner = inner_op(ctx, t);
+        let n = &ctx.op(inner).name;
+        if !matches!(
+            n.op.as_str(),
+            "NNDMA" | "ConvertDMA" | "PermuteDMA" | "GatherDMA" | "Copy"
+        ) {
+            continue;
+        }
+        let Some(c) = const_decl_of(ctx, ctx.op(inner).operands[0]) else {
+            continue;
+        };
+        if slots.contains_key(&c) {
+            continue;
+        }
+        let Some(bytes) = ctx
+            .get_attr(c, "content_bytes")
+            .or_else(|| ctx.get_attr(c, "content"))
+            .and_then(|a| match a {
+                crate::vpux::ir::Attribute::Bytes(b) => Some(b.clone()),
+                _ => None,
+            })
+        else {
+            continue;
+        };
+        let slot = (data.len() + 63) / 64 * 64;
+        data.resize(slot, 0);
+        data.extend_from_slice(&bytes);
+        slots.insert(c, slot as u64);
+    }
+    (slots, data)
+}
+
 pub fn emit_task_sections(ctx: &IrContext) -> Result<TaskSections, String> {
     let all = tasks(ctx);
     let dma_tasks: Vec<OpId> = all
@@ -711,6 +787,16 @@ pub fn emit_task_sections(ctx: &IrContext) -> Result<TaskSections, String> {
         })
         .collect();
     let ooo = out_of_order_flags(ctx, &dma_tasks);
+
+    // THE CONSTANT SECTION MODEL (the stage29-mnist4 session): every
+    // const.Declare a DMA reads (its src chain) gets a slot in
+    // buffer.Constant — DMA-task order, 64-B-aligned starts (the
+    // golden mnist's own layout: [zero-pad 23552][conv1 fused 1792]
+    // [conv2 fused 7680][fc fused 5888] = 38912 — the zero-pad const
+    // at slot 0 with its 23520 B zero content padded to 23552). The
+    // src relocations carry each const's slot as the addend (the
+    // golden's rela.task.dma.0.0.symtab addends 0/23552/25344/33024).
+    let (const_slots, const_section_data) = collect_constant_slots(ctx, &dma_tasks);
 
     // the DMA lists: (tile, channel) queues in FIFO order —
     // collectMappedInferenceTaskInfo's dmaHeads/dmaCount model
@@ -893,6 +979,23 @@ pub fn emit_task_sections(ctx: &IrContext) -> Result<TaskSections, String> {
                 Spec::Real(f) => {
                     let (desc, src_sym, dst_sym) = compose_dma_task(ctx, f);
                     data.extend_from_slice(&desc);
+                    // the constant src's slot rides the relocation
+                    // addend (the golden's per-const offsets)
+                    let src_sym = match src_sym {
+                        AddrSymbol::Reloc {
+                            symbol,
+                            addend: orig,
+                        } if symbol == "buffer.Constant.0.constant" => {
+                            let slot = const_decl_of(ctx, f.src)
+                                .and_then(|c| const_slots.get(&c).copied())
+                                .unwrap_or(orig as u64);
+                            AddrSymbol::Reloc {
+                                symbol,
+                                addend: slot as i64,
+                            }
+                        }
+                        other => other,
+                    };
                     for (off, sym) in [(40u64, src_sym), (48u64, dst_sym)] {
                         match sym {
                             AddrSymbol::Reloc { symbol, addend } => relas.push(SectionRela {
@@ -1073,7 +1176,7 @@ pub fn emit_task_sections(ctx: &IrContext) -> Result<TaskSections, String> {
         .copied()
         .filter(|&t| ctx.op(inner_op(ctx, t)).name.op == "NCEClusterTask")
         .collect();
-    let (dpu_invariants, dpu_invariant_relas, dpu_variants, dpu_variant_relas, constant_data) =
+    let (dpu_invariants, dpu_invariant_relas, dpu_variants, dpu_variant_relas, _constant_data) =
         emit_dpu_tasks(ctx, &nce_tasks, &locations)?;
 
     Ok(TaskSections {
@@ -1091,7 +1194,7 @@ pub fn emit_task_sections(ctx: &IrContext) -> Result<TaskSections, String> {
         dpu_invariant_relas,
         dpu_variants,
         dpu_variant_relas,
-        constant_data,
+        constant_data: const_section_data,
         work_item_of_task,
     })
 }
