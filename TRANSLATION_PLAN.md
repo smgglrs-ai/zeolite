@@ -3940,3 +3940,46 @@ dedup to the WRONG PASS. The blob: **853368 -> 852056 B (golden
   green); fmt clean; `zeolite blob` sha256 795525b2..c96 unchanged;
   goldens untouched; every cargo through scripts/build-sem.sh;
   nothing over 10 MB in /tmp (private /tmp/opencode/zdec11_* names).
+## Stage 33-zdec12 — THE FFN-TAIL ROOT BISECTED TO THE FEASIBLE-ALLOCATION SLOT-REUSE CHAIN
+
+**PARKED-HONEST (2026-12-01, worktree stage33-zdec12 — a bisect
+session; full report docs/vpux-zdec12-report.md).** The mission was
+zdec2's final dump-proven root (the FFN-tail barrier shape, 853376 vs
+the golden 852248). The bisect is COMPLETE and RE-ATTRIBUTES the root
+(two corrections to the zdec11 report): it is NOT
+barrier_info/updateIR and NOT a missing intermediate — our pre-BO
+graph HAS the %Multiply_84 barrier and the whole res_ffn_1-on tail;
+our BarrierOptimization merges %Multiply_84 into the MatMul_82-output
+barrier because canBarriersBeMerged's condition 2 is vacuously true
+FOR US — in the reference the lm_head weights DMA's WAR wait on
+%MatMul_82_22 (inserted by FeasibleAllocation's
+insertMemoryControlEdges over the LinearScan slot map, where the ref
+reuses the layer-2 FFN weight slots: MatMul_80-w=o_proj_0-w's slot,
+MatMul_82-w=o_proj_1-w's, MatMul_87-w over MatMul_80-w, lm_head-w
+INSIDE MatMul_82-w's span) makes the consumer sets differ and blocks
+the merge. OURS allocates those buffers elsewhere (overlapping
+layer-1 weights), so the WAR edges point at layer-1 DPUs, the join
+barriers die in BO, and the 48-vs-49 barrier / 24-vs-25 workItem /
+page-1 / band / CMX cascade follows. The FIRST divergence is at the
+start of the allocation (q_0-w @98816 vs the ref's @99328 — the ref's
+rope cos/sin tables hold 98816) and in the post-FA schedule order
+(position ~6 of 76: the ref holds cos+sin adjacent; ours interleaves
+the pad_filter/expand chain + the embedding gather — zdec10's
+band-order owner is the SAME root). ROOT CLASS: the
+FeasibleMemoryScheduler round ordering + LinearScan liveness
+fidelity — no bounded local fix (the merge block needs the real WAR
+edge, which needs the ref's slot map, which needs the ref's
+schedule). Machinery landed: tests/zdec12_dbg.rs (the 776/777 graph
+dump + the 704/705 exec-deps/CMX-slot-map probes) +
+scripts/zdec12-ref-graph.py (the ref-MLIR census extractor,
+reproduces ref_777_graph.txt). Gates: rope + m4 + mnist FULL-BLOB
+BYTE GATES IDENTICAL; 1010 tests green (zdec6's zdec2 compile-perf
+gate RED on the documented parallel-agent load flap, 0.124-0.134 s vs
+0.103 — no pipeline code touched); fmt clean; `zeolite blob` sha256
+795525b2f699354495325f8232216045608c064dcd60e1f0627be7401ec46c96
+unchanged; goldens untouched; every cargo through
+scripts/build-sem.sh. NEXT ENTRY: diff our zdec12_deps_705 order
+against the ref 207_705 position-by-position (PrefetchDataOps'
+two-FIFO sibling-copy order, the scheduler round tie-breaking, the
+LinearScan free-slot search — the gqa-9 scheduler-order work
+composes).
