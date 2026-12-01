@@ -2,6 +2,17 @@
 # position (the translated IE chain + the IE->VPU boundary). Diffable;
 # regenerate with REGENERATE_ORACLE=1 cargo test --test vpux_wave6_oracle.
 #
+# STAGE29-MNIST3 (2026-12-01): AdjustMemorySpaceForSHVOps' Convert arm
+# landed (isConvertSupportedOnDMA, NPU40XX/utils.hpp:18-33 — f32->f16/
+# bf16 are DMA-supported, everything else goes to the SHAVE CMX
+# placement) — mnist-12's f16->f32 sink Convert now gets the
+# input-0-CMX + output-DDR copy pair (+2 VPU.Copy, +2 memref.alloc at
+# 27-31; the reference's own sink-chain form — the golden's CMX SW.
+# Kernel), and zdec2's embedding si32->i64 Converts fire the same arm
+# (VPU.Copy 80 -> 116 at 26, TOWARD the reference's own 117 — the
+# zdec3 report's named 37-copy/CMX family owner). m4/rope unchanged
+# (no non-DMA Convert at the pass position — both byte gates green).
+#
 # STAGE28-GQA (2026-12-01): the 00-ov-gqa-decomposition stage — the OV
 # pre-import GroupQueryAttentionDecomposition (openvino group_query_
 # attention_decomposition.cpp:60-800, gated by isGQAFlashEligible —
@@ -201,12 +212,12 @@
 23r-canon-exit: IE.Add=4 IE.AffineReshape=47 IE.Concat=2 IE.Convolution=17 IE.Expand=2 IE.Gather=1 IE.MaxPool=2 IE.MemPermute=2 IE.Multiply=2 IE.PermuteCast=37 IE.RoPE=4 IE.ShapeCast=11 IE.SoftMax=2 IE.Split=2 IE.Swish=2 const.Declare=16 
 24-convert-ie-to-vpu-nce: IE.AffineReshape=47 IE.Concat=2 IE.Expand=2 IE.Gather=1 IE.MaxPool=2 IE.MemPermute=2 IE.Multiply=2 IE.PermuteCast=37 IE.RoPE=4 IE.ShapeCast=11 IE.SoftMax=2 IE.Split=2 IE.Swish=2 VPU.NCEConvolution=17 VPU.NCEEltwise=4 const.Declare=33 
 25-convert-layers-to-vpu: VPU.AffineReshape=47 VPU.Concat=2 VPU.Expand=2 VPU.Gather=1 VPU.MaxPool=2 VPU.MemPermute=2 VPU.Multiply=2 VPU.NCEConvolution=17 VPU.NCEEltwise=4 VPU.PermuteCast=37 VPU.RoPE=4 VPU.ShapeCast=11 VPU.SoftMax=2 VPU.Split=2 VPU.Swish=2 const.Declare=33 
-26-vpu-default-hw-prefix-skip: VPU.AffineReshape=47 VPU.Concat=2 VPU.Convert=1 VPU.Copy=80 VPU.Expand=2 VPU.GatherDMA=1 VPU.MaxPool=2 VPU.MemPermute=2 VPU.Multiply=2 VPU.NCEConvolution=17 VPU.NCEEltwise=4 VPU.PermuteCast=37 VPU.Reshape=2 VPU.RoPE=4 VPU.ShapeCast=11 VPU.SoftMax=2 VPU.Split=2 VPU.Swish=2 const.Declare=33 
-27-one-shot-bufferize-vpu2vpuip: VPUIP.ConcatView=2 VPUIP.Copy=90 VPUIP.DPUTask=21 VPUIP.Expand=2 VPUIP.GatherDMA=1 VPUIP.GenericReshape=49 VPUIP.NCEClusterTask=21 VPUIP.PermuteCast=37 VPUIP.SW.Kernel=15 VPUIP.ShapeCast=11 VPUIP.SubView=8 VPUIP.SwKernelRun=15 VPURT.SWRunTime=1 builtin.module=1 const.Declare=33 memref.alloc=127 
-28-add-buffers-for-net-results: VPUIP.ConcatView=2 VPUIP.Copy=91 VPUIP.DPUTask=21 VPUIP.Expand=2 VPUIP.GatherDMA=1 VPUIP.GenericReshape=49 VPUIP.NCEClusterTask=21 VPUIP.PermuteCast=37 VPUIP.SW.Kernel=15 VPUIP.ShapeCast=11 VPUIP.SubView=8 VPUIP.SwKernelRun=15 VPURT.SWRunTime=1 builtin.module=1 const.Declare=33 memref.alloc=127 
-29-canonicalizer: VPUIP.ConcatView=2 VPUIP.Copy=91 VPUIP.DPUTask=21 VPUIP.Expand=2 VPUIP.GatherDMA=1 VPUIP.GenericReshape=49 VPUIP.NCEClusterTask=21 VPUIP.PermuteCast=37 VPUIP.SW.Kernel=15 VPUIP.ShapeCast=11 VPUIP.SubView=8 VPUIP.SwKernelRun=15 VPURT.SWRunTime=1 builtin.module=1 const.Declare=32 memref.alloc=127 
-30-async-scheduling: VPUIP.ConcatView=2 VPUIP.Copy=91 VPUIP.DPUTask=21 VPUIP.Expand=2 VPUIP.GatherDMA=1 VPUIP.GenericReshape=69 VPUIP.NCEClusterTask=21 VPUIP.PermuteCast=46 VPUIP.SW.Kernel=15 VPUIP.ShapeCast=14 VPUIP.SubView=8 VPUIP.SwKernelRun=15 VPURT.SWRunTime=1 async.await=1 async.execute=130 async.yield=130 builtin.module=1 const.Declare=32 memref.alloc=127 
-31-convert-async-ops-to-tasks: VPUIP.ConcatView=2 VPUIP.Copy=91 VPUIP.DPUTask=21 VPUIP.Expand=2 VPUIP.GatherDMA=1 VPUIP.GenericReshape=69 VPUIP.NCEClusterTask=21 VPUIP.PermuteCast=46 VPUIP.SW.Kernel=15 VPUIP.ShapeCast=14 VPUIP.SubView=8 VPUIP.SwKernelRun=15 VPURT.DeclareVirtualBarrier=130 VPURT.SWRunTime=1 VPURT.Task=128 builtin.module=1 const.Declare=32 memref.alloc=127 
+26-vpu-default-hw-prefix-skip: VPU.AffineReshape=47 VPU.Concat=2 VPU.Convert=1 VPU.Copy=116 VPU.Expand=2 VPU.GatherDMA=1 VPU.MaxPool=2 VPU.MemPermute=2 VPU.Multiply=2 VPU.NCEConvolution=17 VPU.NCEEltwise=4 VPU.PermuteCast=37 VPU.Reshape=2 VPU.RoPE=4 VPU.ShapeCast=11 VPU.SoftMax=2 VPU.Split=2 VPU.Swish=2 const.Declare=33 
+27-one-shot-bufferize-vpu2vpuip: VPUIP.ConcatView=2 VPUIP.Copy=126 VPUIP.DPUTask=21 VPUIP.Expand=2 VPUIP.GatherDMA=1 VPUIP.GenericReshape=49 VPUIP.NCEClusterTask=21 VPUIP.PermuteCast=37 VPUIP.SW.Kernel=15 VPUIP.ShapeCast=11 VPUIP.SubView=8 VPUIP.SwKernelRun=15 VPURT.SWRunTime=1 builtin.module=1 const.Declare=33 memref.alloc=163 
+28-add-buffers-for-net-results: VPUIP.ConcatView=2 VPUIP.Copy=127 VPUIP.DPUTask=21 VPUIP.Expand=2 VPUIP.GatherDMA=1 VPUIP.GenericReshape=49 VPUIP.NCEClusterTask=21 VPUIP.PermuteCast=37 VPUIP.SW.Kernel=15 VPUIP.ShapeCast=11 VPUIP.SubView=8 VPUIP.SwKernelRun=15 VPURT.SWRunTime=1 builtin.module=1 const.Declare=33 memref.alloc=163 
+29-canonicalizer: VPUIP.ConcatView=2 VPUIP.Copy=127 VPUIP.DPUTask=21 VPUIP.Expand=2 VPUIP.GatherDMA=1 VPUIP.GenericReshape=49 VPUIP.NCEClusterTask=21 VPUIP.PermuteCast=37 VPUIP.SW.Kernel=15 VPUIP.ShapeCast=11 VPUIP.SubView=8 VPUIP.SwKernelRun=15 VPURT.SWRunTime=1 builtin.module=1 const.Declare=32 memref.alloc=163 
+30-async-scheduling: VPUIP.ConcatView=2 VPUIP.Copy=127 VPUIP.DPUTask=21 VPUIP.Expand=2 VPUIP.GatherDMA=1 VPUIP.GenericReshape=69 VPUIP.NCEClusterTask=21 VPUIP.PermuteCast=46 VPUIP.SW.Kernel=15 VPUIP.ShapeCast=14 VPUIP.SubView=8 VPUIP.SwKernelRun=15 VPURT.SWRunTime=1 async.await=1 async.execute=166 async.yield=166 builtin.module=1 const.Declare=32 memref.alloc=163 
+31-convert-async-ops-to-tasks: VPUIP.ConcatView=2 VPUIP.Copy=127 VPUIP.DPUTask=21 VPUIP.Expand=2 VPUIP.GatherDMA=1 VPUIP.GenericReshape=69 VPUIP.NCEClusterTask=21 VPUIP.PermuteCast=46 VPUIP.SW.Kernel=15 VPUIP.ShapeCast=14 VPUIP.SubView=8 VPUIP.SwKernelRun=15 VPURT.DeclareVirtualBarrier=166 VPURT.SWRunTime=1 VPURT.Task=164 builtin.module=1 const.Declare=32 memref.alloc=163 
 == zattn-m4
 00-imported: IE.MatMul=1 const.Declare=1 
 00-ov-gqa-decomposition: IE.MatMul=1 const.Declare=1 
@@ -457,9 +468,9 @@
 23r-canon-exit: IE.AffineReshape=3 IE.Convert=2 IE.Convolution=3 IE.Expand=1 IE.MaxPool8=2 IE.PermuteCast=3 IE.Slice=1 const.Declare=6 
 24-convert-ie-to-vpu-nce: IE.AffineReshape=3 IE.Convert=2 IE.Expand=1 IE.PermuteCast=3 IE.Slice=1 VPU.NCEConvolution=3 VPU.NCEMaxPool=2 const.Declare=9 
 25-convert-layers-to-vpu: VPU.AffineReshape=3 VPU.Convert=2 VPU.Expand=1 VPU.NCEConvolution=3 VPU.NCEMaxPool=2 VPU.PermuteCast=3 VPU.Slice=1 const.Declare=9 
-26-vpu-default-hw-prefix-skip: VPU.AffineReshape=3 VPU.Convert=2 VPU.Copy=16 VPU.Expand=1 VPU.GroupSparseTensor=3 VPU.NCEConvolution=3 VPU.NCEMaxPool=2 VPU.PermuteCast=3 VPU.Slice=1 const.Declare=9 
-27-one-shot-bufferize-vpu2vpuip: VPUIP.ConvertDMA=1 VPUIP.Copy=17 VPUIP.DPUTask=5 VPUIP.Expand=1 VPUIP.GenericReshape=3 VPUIP.GroupSparseBuffer=3 VPUIP.NCEClusterTask=5 VPUIP.PermuteCast=3 VPUIP.SW.Kernel=1 VPUIP.SubView=1 VPUIP.SwKernelRun=1 VPUIP.UngroupSparseBuffer=3 VPURT.SWRunTime=1 builtin.module=1 const.Declare=9 memref.alloc=25 
-28-add-buffers-for-net-results: VPUIP.ConvertDMA=1 VPUIP.Copy=18 VPUIP.DPUTask=5 VPUIP.Expand=1 VPUIP.GenericReshape=3 VPUIP.GroupSparseBuffer=3 VPUIP.NCEClusterTask=5 VPUIP.PermuteCast=3 VPUIP.SW.Kernel=1 VPUIP.SubView=1 VPUIP.SwKernelRun=1 VPUIP.UngroupSparseBuffer=3 VPURT.SWRunTime=1 builtin.module=1 const.Declare=9 memref.alloc=25 
-29-canonicalizer: VPUIP.ConvertDMA=1 VPUIP.Copy=18 VPUIP.DPUTask=5 VPUIP.Expand=1 VPUIP.GenericReshape=3 VPUIP.GroupSparseBuffer=3 VPUIP.NCEClusterTask=5 VPUIP.PermuteCast=3 VPUIP.SW.Kernel=1 VPUIP.SubView=1 VPUIP.SwKernelRun=1 VPUIP.UngroupSparseBuffer=3 VPURT.SWRunTime=1 builtin.module=1 const.Declare=9 memref.alloc=25 
-30-async-scheduling: VPUIP.ConvertDMA=1 VPUIP.Copy=18 VPUIP.DPUTask=5 VPUIP.Expand=1 VPUIP.GenericReshape=3 VPUIP.GroupSparseBuffer=3 VPUIP.NCEClusterTask=5 VPUIP.PermuteCast=3 VPUIP.SW.Kernel=1 VPUIP.SubView=1 VPUIP.SwKernelRun=1 VPUIP.UngroupSparseBuffer=3 VPURT.SWRunTime=1 async.await=4 async.execute=26 async.yield=26 builtin.module=1 const.Declare=9 memref.alloc=25 
+26-vpu-default-hw-prefix-skip: VPU.AffineReshape=3 VPU.Convert=2 VPU.Copy=18 VPU.Expand=1 VPU.GroupSparseTensor=3 VPU.NCEConvolution=3 VPU.NCEMaxPool=2 VPU.PermuteCast=3 VPU.Slice=1 const.Declare=9 
+27-one-shot-bufferize-vpu2vpuip: VPUIP.ConvertDMA=1 VPUIP.Copy=19 VPUIP.DPUTask=5 VPUIP.Expand=1 VPUIP.GenericReshape=3 VPUIP.GroupSparseBuffer=3 VPUIP.NCEClusterTask=5 VPUIP.PermuteCast=3 VPUIP.SW.Kernel=1 VPUIP.SubView=1 VPUIP.SwKernelRun=1 VPUIP.UngroupSparseBuffer=3 VPURT.SWRunTime=1 builtin.module=1 const.Declare=9 memref.alloc=27 
+28-add-buffers-for-net-results: VPUIP.ConvertDMA=1 VPUIP.Copy=20 VPUIP.DPUTask=5 VPUIP.Expand=1 VPUIP.GenericReshape=3 VPUIP.GroupSparseBuffer=3 VPUIP.NCEClusterTask=5 VPUIP.PermuteCast=3 VPUIP.SW.Kernel=1 VPUIP.SubView=1 VPUIP.SwKernelRun=1 VPUIP.UngroupSparseBuffer=3 VPURT.SWRunTime=1 builtin.module=1 const.Declare=9 memref.alloc=27 
+29-canonicalizer: VPUIP.ConvertDMA=1 VPUIP.Copy=20 VPUIP.DPUTask=5 VPUIP.Expand=1 VPUIP.GenericReshape=3 VPUIP.GroupSparseBuffer=3 VPUIP.NCEClusterTask=5 VPUIP.PermuteCast=3 VPUIP.SW.Kernel=1 VPUIP.SubView=1 VPUIP.SwKernelRun=1 VPUIP.UngroupSparseBuffer=3 VPURT.SWRunTime=1 builtin.module=1 const.Declare=9 memref.alloc=27 
+30-async-scheduling: VPUIP.ConvertDMA=1 VPUIP.Copy=20 VPUIP.DPUTask=5 VPUIP.Expand=1 VPUIP.GenericReshape=3 VPUIP.GroupSparseBuffer=3 VPUIP.NCEClusterTask=5 VPUIP.PermuteCast=3 VPUIP.SW.Kernel=1 VPUIP.SubView=1 VPUIP.SwKernelRun=1 VPUIP.UngroupSparseBuffer=3 VPURT.SWRunTime=1 async.await=4 async.execute=28 async.yield=28 builtin.module=1 const.Declare=9 memref.alloc=27 
 31-convert-async-ops-to-tasks: BLOCKED VPUIP.ConvertAsyncOpsToTasks — 'async.await' has non 'return' consumer

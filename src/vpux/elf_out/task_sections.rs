@@ -901,6 +901,17 @@ pub fn emit_task_sections(ctx: &IrContext) -> Result<TaskSections, String> {
             n.op == "SW.Kernel" || n.op == "NCEClusterTask"
         })
         .collect();
+    // the compute work items: ONE PER HW QUEUE (task type × tile —
+    // AddBootstrapWorkItems' enqueue covers the whole task chain of
+    // each queue: add_bootstrap_work_items.cpp:78-111 creates ONE
+    // bootstrap EnqueueOp per (TaskType, tile, list) spanning
+    // startTask..endTask, and the enqueue rewriter
+    // (VPUMI40XX2VPUASM/enqueue_rewriter.cpp:42-44) serializes "the
+    // location projection of the FIRST task" as the work item's
+    // wi_desc_ptr. m4/rope pinned this model degenerately (ONE
+    // compute task each — one queue, one task); mnist's 5 DPU tasks
+    // share ONE DPU work item (the golden's 4-entry section: DMA0,
+    // DMA1, DPU, SHV).
     let mut work_item_of_task = Vec::new();
     for (i, &t) in dma_tasks.iter().enumerate() {
         let wi = lists
@@ -909,13 +920,36 @@ pub fn emit_task_sections(ctx: &IrContext) -> Result<TaskSections, String> {
             .unwrap_or(0);
         work_item_of_task.push((t, wi));
     }
-    for (c, &t) in compute.iter().enumerate() {
+    // (kind, tile) -> the queue's tasks in task order
+    let mut queues: Vec<(bool, u32, Vec<OpId>)> = Vec::new();
+    for &t in compute.iter() {
+        let inner = inner_op(ctx, t);
+        let is_dpu = ctx.op(inner).name.op == "NCEClusterTask";
+        let tile = ctx
+            .get_attr(inner, "tile_index")
+            .and_then(|a| a.as_int())
+            .unwrap_or(0) as u32;
+        match queues
+            .iter_mut()
+            .find(|(d, ti, _)| *d == is_dpu && *ti == tile)
+        {
+            Some((_, _, v)) => v.push(t),
+            None => queues.push((is_dpu, tile, vec![t])),
+        }
+    }
+    // the queue order: DPU queues (tile order) then SHV queues —
+    // taskTypesWithListCountPerTile's {DMA, DPUVariant,
+    // ActKernelInvocation} iteration with the DMA lists already
+    // emitted above
+    queues.sort_by_key(|(is_dpu, tile, _)| (!is_dpu as u8, *tile));
+    for (c, (_, _, tasks)) in queues.iter().enumerate() {
+        let t = tasks[0];
         let mut e = [0u8; 64];
         let inner = inner_op(ctx, t);
         let is_dpu = ctx.op(inner).name.op == "NCEClusterTask";
         e[8] = if is_dpu { 0 } else { 2 }; // DPU=0, SHV=2
-                                           // wi_desc_ptr: the compute task's descriptor-group CMX location
-                                           // — ResolveWLMTaskLocation's slot model (byte-proven: the
+                                           // wi_desc_ptr: the queue's FIRST task's descriptor-group CMX
+                                           // location — ResolveWLMTaskLocation's slot model (byte-proven: the
                                            // golden rope's SHV work item carries the invocation location
                                            // 0x402051a0; the golden m4's DPU work item the variant
                                            // location 0x4020cb20). The word is DIRECT (the golden's
@@ -929,7 +963,10 @@ pub fn emit_task_sections(ctx: &IrContext) -> Result<TaskSections, String> {
             e[0..8].copy_from_slice(&loc.to_le_bytes());
         }
         work_items.extend_from_slice(&e);
-        work_item_of_task.push((t, n_lists + c));
+        let wi = n_lists + c;
+        for &tt in tasks {
+            work_item_of_task.push((tt, wi));
+        }
     }
 
     // program.mapped_inference (1728 + 704) + program.nnrt_config (112)
