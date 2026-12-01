@@ -479,25 +479,17 @@ fn zdec2_and_mnist_cross_the_recorded_blockers() {
     if let Some(mut ctx) = stage2a_run_to_nce("zdec2") {
         let pre = inventory(&ctx);
         let mut entries = build_vpu_default_hw_pipeline_40xx();
-        let (idx, res) =
+        let (_idx, res) =
             run_until_first_loud_member(&mut entries, &mut ctx, &PassContext::default());
-        let err = res.expect_err("zdec2: must stop loudly");
-        // MERGE ADVANCE (stage28-mnist + zdec2): EfficientIROrder is now
-        // TRANSLATED (the positional-effect check) — the stop moved to
-        // SplitNCEOpsOntoWorkloads' loud arm (zdec2's mixed NCE forms hit
-        // the workload-split requirements)
-        assert_eq!(
-            err.pass, "VPU.SplitNCEOpsOntoWorkloads",
-            "the new stop member"
+        // STAGE28-ZDEC3 FLIP: the NCEEltwise kernel-geometry fix (the
+        // NCEEltwiseOpModel constants — nce_op_interfaces.hpp:71-88,
+        // kernel {1,1}/strides {1,1}/zero pads, NEVER an attr) closed
+        // SplitNCEOpsOntoWorkloads' loud arm — the run_to_nce state now
+        // CROSSES THE ENTIRE DefaultHW chain (no loud member)
+        assert!(
+            res.is_ok(),
+            "zdec2 (run_to_nce) crosses the whole DefaultHW chain now — got {res:?}"
         );
-        let all = build_vpu_default_hw_pipeline_40xx();
-        let want = all
-            .iter()
-            .position(|e| e.name() == "VPU.SplitNCEOpsOntoWorkloads")
-            .unwrap();
-        // the stopping INDEX drifted with the merged translations (72 vs
-        // the recorded 70) — the member NAME is the pinned contract
-        assert_eq!(entries[want].name(), "VPU.SplitNCEOpsOntoWorkloads");
         // the weights decline: no GroupSparseTensor is created
         assert_eq!(
             inventory(&ctx)
@@ -536,7 +528,6 @@ fn zdec2_and_mnist_cross_the_recorded_blockers() {
         want_inv.remove("VPU.GroupSparseTensor");
         post.remove("VPU.Copy");
         assert_eq!(post, want_inv, "only the dead consts change");
-        let _ = err;
     }
 }
 
