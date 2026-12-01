@@ -1867,6 +1867,136 @@ impl RewritePattern for FusePermCastAndMemPerm {
     }
 }
 
+/// permute_infer.hpp:19-61 with a PERMUTECAST root — the shared body
+/// of the two IE.PermuteCastOp canonicalization patterns
+/// (permute_cast.cpp:60-91). Diverges from `fuse_permutations` (the
+/// MemPermute-rooted twin) at :46-53: when BOTH the outer op and the
+/// inner permute are PermuteCasts the replacement is a PermuteCast
+/// (the outer's type + dst_order over the inner's input); only a
+/// MemPermute inner keeps the MemPermute replacement form.
+fn fuse_permutations_cast(
+    rw: &mut PatternRewriter,
+    op: OpId,
+    prev_name: &str,
+) -> Result<bool, String> {
+    if rw.ctx.op(op).name != ie::PERMUTE_CAST() {
+        return Ok(false);
+    }
+    let input = rw.ctx.op(op).operands[0];
+    let Some(prev) = rw.ctx.defining_op(input) else {
+        return Ok(false);
+    };
+    if rw.ctx.op(prev).name != OpName::new("IE", prev_name) {
+        return Ok(false);
+    }
+    // permute_infer.hpp:31-37 — an inner MemPermute feeding MORE than
+    // one user is only fused when every user is a MemPermute
+    if rw.ctx.op(prev).name.op == "MemPermute" {
+        let prev_result = rw.ctx.op(prev).results[0];
+        let uses = rw.ctx.value(prev_result).uses.clone();
+        let one_use = uses.len() == 1;
+        let all_mem_permute = uses.iter().all(|u| rw.ctx.op(u.op).name.op == "MemPermute");
+        if !one_use && !all_mem_permute {
+            return Ok(false);
+        }
+    }
+    let cur_perm =
+        crate::vpux::passes::propagate_mem_permute_through_softmax::mem_permute_mem_perm(
+            rw.ctx, op,
+        )
+        .ok_or_else(|| {
+            format!(
+                "fusePermutations: the outer PermuteCast has no mem_perm (attrs: {:?}, loc: {:?})",
+                rw.ctx.op(op).attrs,
+                rw.ctx.op(op).loc
+            )
+        })?;
+    let prev_perm =
+        crate::vpux::passes::propagate_mem_permute_through_softmax::mem_permute_mem_perm(
+            rw.ctx, prev,
+        )
+        .ok_or_else(|| format!("fusePermutations: the inner {prev_name} has no mem_perm"))?;
+    let rank = cur_perm.num_dims();
+    let total: Vec<crate::vpux::ir::types::Dim> = (0..rank)
+        .map(|i| {
+            let cur_pos = cur_perm.dim_at(i).expect("dim_at");
+            prev_perm.dim_at(cur_pos.0 as usize).expect("dim_at")
+        })
+        .collect();
+    let total_order =
+        crate::vpux::ir::types::DimsOrder::from_permutation(&total).map_err(|e| e.to_string())?;
+    // permute_infer.hpp:44-60 — the replacement keeps the OUTER op's
+    // type + dst_order, reads the inner op's input
+    let out_ty = rw.ctx.value(rw.ctx.op(op).results[0]).ty.clone();
+    let prev_input = rw.ctx.op(prev).operands[0];
+    let dst_order = rw
+        .ctx
+        .get_attr(op, "dst_order")
+        .expect("PermuteCast dst_order")
+        .clone();
+    let can_fuse_into_permute_cast = rw.ctx.op(prev).name == ie::PERMUTE_CAST();
+    let new_name = if can_fuse_into_permute_cast {
+        ie::PERMUTE_CAST()
+    } else {
+        OpName::new("IE", "MemPermute")
+    };
+    let new = rw.create_before(op, new_name, vec![prev_input], vec![out_ty]);
+    rw.ctx.set_attr(new, "dst_order", dst_order);
+    rw.ctx.set_attr(
+        new,
+        "mem_perm",
+        Attribute::Opaque(ie::order_attr_str(&total_order)),
+    );
+    // takeOpLoc(permuteOp, "memperm_{0}", newMemPerm) — :45
+    let base = rw.ctx.op(op).loc.clone().unwrap_or_default();
+    rw.ctx.op_mut(new).loc = Some(format!("{base}.memperm_{}", total_order.code()));
+    let res = rw.ctx.op(new).results[0];
+    rw.replace_op(op, &[res]);
+    Ok(true)
+}
+
+/// permute_cast.cpp:60-74 `FusePermuteCasts` — the outer PermuteCast
+/// whose input is another PermuteCast becomes ONE PermuteCast over the
+/// inner input with the COMPOSED mem_perm (permute_infer.hpp:19-61,
+/// the canFuseIntoPermuteCastOp arm :46-53). The gqa-rot carrier: the
+/// ConvertMemPermuteToOp products carry PC(PC(x)) ladders around the
+/// value-chain identity MaxPool (the reference's own canonicalizer
+/// collapses them to the single PC form of gqa-c2v-AFTER.ir :59/:61).
+pub struct FusePermuteCasts;
+impl RewritePattern for FusePermuteCasts {
+    fn name(&self) -> &'static str {
+        "FusePermuteCasts"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/IE/IR/ops/permute_cast.cpp:60-74 + utils/permute_infer.hpp:19-61"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(ie::PERMUTE_CAST())
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
+        fuse_permutations_cast(rw, op, "PermuteCast")
+    }
+}
+
+/// permute_cast.cpp:76-91 `FuseMemPermAndPermCast` — MemPermute →
+/// PermuteCast becomes one MemPermute (the else arm of
+/// fusePermutations, permute_infer.hpp:54-59).
+pub struct FuseMemPermAndPermCast;
+impl RewritePattern for FuseMemPermAndPermCast {
+    fn name(&self) -> &'static str {
+        "FuseMemPermAndPermCast"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/IE/IR/ops/permute_cast.cpp:76-91 + utils/permute_infer.hpp:19-61"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(ie::PERMUTE_CAST())
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
+        fuse_permutations_cast(rw, op, "MemPermute")
+    }
+}
+
 /// mem_permute.cpp:288-337 `FuseMemPermuteAndPermuteQuantize` — a
 /// MemPermute over a pad-free, pure-permutation PermuteQuantize absorbs
 /// it.
@@ -2246,6 +2376,8 @@ impl Pass for CanonicalizerPass {
             // tryToFindPermuteCastOp search machinery)
             set.add(Box::new(FuseMemPermutes));
             set.add(Box::new(FusePermCastAndMemPerm));
+            set.add(Box::new(FusePermuteCasts));
+            set.add(Box::new(FuseMemPermAndPermCast));
             set.add(Box::new(FuseMemPermuteAndPermuteQuantize));
             set.add(Box::new(MemPermuteConvertToPermuteCast));
             // IE.ConcatOp::getCanonicalizationPatterns
