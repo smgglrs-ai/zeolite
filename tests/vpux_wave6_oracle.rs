@@ -359,6 +359,17 @@ fn build_characterization() -> String {
     out.push_str("# 17+4+2 = THE REFERENCE'S 23) and gqa-rot's 3 pools convert the same\n");
     out.push_str("# way (the gqa2 session's named next owner, closed by the same fix).\n");
     out.push_str("#\n");
+    out.push_str("# ZDEC4 (same session, the SHV-copy family): the Convert arm of\n");
+    out.push_str("# willBeBufferizedToShave translated (isConvertSupportedOnDMA,\n");
+    out.push_str("# NPU40XX/utils.hpp:18-32 — the si32->i64 embedding Convert is\n");
+    out.push_str("# shave-bound, NOT DMA-supported) — the pass no longer dies at the\n");
+    out.push_str("# graph head: the whole SHV family lands (RoPE 4x3, softmax 2,\n");
+    out.push_str("# Multiply/Swish 4+4, embedding, the qk MemPermutes) — Copy 84->120\n");
+    out.push_str("# vs the reference's 117: the +3 is the res-chain Adds' input-0\n");
+    out.push_str("# copies (ours' residual chains carry the AR/PC forms the reference\n");
+    out.push_str("# collapsed — the AR+3/PC+4/SC-2 IE-tail residual, the named next\n");
+    out.push_str("# owner).\n");
+    out.push_str("#\n");
     out.push_str("# 24-convert-ie-to-vpu-nce (wave 7 stage 2 + the dump-derived round 2):\n");
     out.push_str("# the FC route's conv surface converts — mnist-12 reaches the 3-convs\n");
     out.push_str("# + 2 pools composition (the expansion + the alignment checks pass),\n");

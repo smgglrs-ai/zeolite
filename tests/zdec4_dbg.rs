@@ -258,4 +258,38 @@ fn zdec4_dbg_dump_default_hw_exit() {
         dump_ir(&ctx),
     )
     .unwrap();
+    // the one-pass copy inventory (the dump prints region-nested ops
+    // twice) — name/mem-kind/shape/loc per VPU.Copy, sorted
+    let mut inv: Vec<String> = Vec::new();
+    for op in ctx.walk_block(ctx.module_block()) {
+        let d = ctx.op(op);
+        if d.name.to_string() != "VPU.Copy" {
+            continue;
+        }
+        let it = &ctx.value(d.operands[0]).ty;
+        let ot = &ctx.value(d.results[0]).ty;
+        inv.push(format!(
+            "{} {} -> {} {}",
+            d.loc.clone().unwrap_or_default(),
+            it.shape
+                .raw()
+                .iter()
+                .map(|d| d.to_string())
+                .collect::<Vec<_>>()
+                .join("x"),
+            ot.shape
+                .raw()
+                .iter()
+                .map(|d| d.to_string())
+                .collect::<Vec<_>>()
+                .join("x"),
+            format!("{:?}", ot.mem_kind)
+        ));
+    }
+    inv.sort();
+    std::fs::write(
+        "/tmp/opencode/zdec4-dumps/our-26-copy-inventory.txt",
+        inv.join("\n"),
+    )
+    .unwrap();
 }

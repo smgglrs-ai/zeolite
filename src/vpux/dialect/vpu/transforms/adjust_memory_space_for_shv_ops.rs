@@ -148,15 +148,23 @@ fn will_be_bufferized_to_shave(ctx: &IrContext, op: OpId) -> Result<bool, PassEr
         // canBeBufferizedToCast = !BoundedTensorType = true → NOT to
         // shave
         "PermuteCast" => Ok(false),
-        "Convert" => Err(PassError {
-            pass: "VPU.AdjustMemorySpaceForSHVOps",
-            message: format!(
-                "VPU.Convert at '{:?}' hits isConvertSupportedOnDMA — not translated \
-                 (adjust_memory_space_for_shv_ops.cpp:98-100; no corpus entry carries \
-                 a VPU.Convert at this position)",
-                ctx.op(op).loc
-            ),
-        }),
+        // Convert -> !isConvertSupportedOnDMA (NPU40XX/utils.hpp:18-32):
+        // on NPU40XX, DMA-supported iff the input elem is f32 AND the
+        // dst elem is bf16/f16 — everything else runs on shave.
+        // MNIST/GQA RECONCILE: the stage29-mnist3 session landed the
+        // same arm (the mnist head/tail Converts); the merge reconciles
+        "Convert" => {
+            let input = ctx.op(op).operands[0];
+            let in_f32 = matches!(
+                ctx.value(input).ty.elem_type,
+                crate::vpux::ir::types::ElemType::F32
+            );
+            let dst_f16 = matches!(
+                ctx.value(ctx.op(op).results[0]).ty.elem_type,
+                crate::vpux::ir::types::ElemType::F16 | crate::vpux::ir::types::ElemType::BF16
+            );
+            Ok(!(in_f32 && dst_f16))
+        }
         _ => Ok(true),
     }
 }
