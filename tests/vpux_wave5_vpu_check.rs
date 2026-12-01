@@ -123,14 +123,31 @@ fn lower_ie2vpu_pipeline_is_pinned() {
 /// divergence recorded in docs/vpux-wave6-ie-report.md.
 fn run_ie_translated_subset(ctx: &mut IrContext) {
     let mut stages: Vec<Box<dyn Pass>> = vec![
+        // STAGE28-GQA: the OV pre-import GQA decomposition (the reference
+        // decomposes before import — isGQAFlashEligible declines on the
+        // corpus; a no-op on every non-GQA entry)
+        Box::new(
+            zeolite::vpux::passes::group_query_attention_decomposition::DecomposeGroupQueryAttentionPass,
+        ),
         Box::new(ConvertVariadicSplitToStridedSlicePass),
         Box::new(CanonicalizerPass),
         Box::new(ConvertGQAToAttentionDMAPass),
+        // STAGE28-GQA: member 43 — the SDPA -> Attention conversion (a
+        // no-op on non-SDPA entries)
+        Box::new(zeolite::vpux::passes::fuse_attention::FuseAttentionPass),
+        // STAGE28-GQA: member 48 — the Attention decomposition (a
+        // no-op when no IE.Attention exists)
+        Box::new(
+            zeolite::vpux::passes::decompose_attention::DecomposeAttentionPass,
+        ),
         Box::new(ConvertNceOpsTo4DPass),
         Box::new(ReshapeMatMulInputsPass {
             enable_grouped_matmul: false,
         }),
-        Box::new(SwishFusionPass),
+                // STAGE28-GQA: member 62 — the RoPE eltwise chains re-fuse (a
+        // no-op when no RoPE chain exists)
+        Box::new(zeolite::vpux::passes::fuse_rope::FuseRoPEPass),
+Box::new(SwishFusionPass),
         // InitialTransformations:187 — the rewriter executor carrying
         // MatMulInputsTo2d
         Box::new(
@@ -229,17 +246,12 @@ fn convertible_entries_pin_the_vpu_inventory() {
         // Pipeline :236, a newly-translated member) merges two
         // structurally-identical s4d reshape chains (the RoPE cos/sin
         // paths) — AR 6→5. Everything else unchanged.
-        (
-            "zattn-gqa-rot",
-            &[
-                ("VPU.Add", 1),
-                ("VPU.AffineReshape", 5),
-                ("VPU.AttentionDMA", 1),
-                ("VPU.Gather", 2),
-                ("VPU.RoPE", 2),
-                ("const.Declare", 2),
-            ],
-        ),
+        // STAGE28-GQA RETRACTION: that was the AttentionDMA path's
+        // inventory — the decomposed graph LEAVES the convertible set
+        // until the fuse-attention/decompose-attention chain (reference
+        // members 43/48) lands: convert-shape-to-4d cannot legalize the
+        // still-whole IE.SDPA. The pre-conversion composition is pinned
+        // by the wave-4 gate's stage deltas instead.
         // UNBLOCKED (wave 6): the full elimination chain lands. The
         // stage deltas (gate-derived, the wave-6 dump oracle):
         //   canon(:261) AR 45 / PAR 45→37 (MoveThroughSoftmax moves the

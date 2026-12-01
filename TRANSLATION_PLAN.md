@@ -2842,6 +2842,7 @@ Report: docs/vpux-m4fin-report.md. The mission's two owners:
   (ConvertOpBufferizeModel + the GatherDMA bufferize).
 
 <<<<<<< HEAD
+<<<<<<< HEAD
 ## Stage 28-mnist — THE TILING FAMILY + EFFICIENTIRORDER + THE WORKLOADS FAMILY (mnist-12 crosses the whole VPU DefaultHW stage; the byte-gate owners named from the decoded golden task graph)
 
 **LANDED (2026-11-30/12-01, worktree stage28-mnist — report:
@@ -2956,3 +2957,103 @@ closing session:
 >>>>>>> stage28-zdec2
   fmt clean, `zeolite blob` sha256 795525b2..c96 unchanged, goldens
   untouched.
+=======
+## Stage 28-gqa (2026-12-01, branch stage28-gqa) — THE ROOT DIVERGENCE: the reference DECOMPOSES gqa-rot's GQA in the OV frontend; the AttentionDMA path retracted; the decomposed graph lands to the SDPA chain
+
+Report: docs/vpux-gqa-import-report.md. The session the mission framed
+as "the bufferization members" turned out to have its real owner at the
+IMPORT: the reference's OV frontend runs
+`ov::pass::GroupQueryAttentionDecomposition` before the IE import
+(gated by `isGQAFlashEligible` — NPU40XX needs optimizationLevel==3 AND
+totalSeqLen >= 512; the corpus GQA has totalSeqLen 4) — the reference's
+gqa-rot IR is the DECOMPOSED graph (RoPE eltwise chains +
+ScatterUpdate + Greater/Select mask + IE.SDPA), NOT the AttentionDMA
+form. The wave-4 "convert-gqa-to-attention-dma fires" pin is RETRACTED
+(it pinned our own un-decomposed import). Landed:
+
+- `DecomposeGroupQueryAttentionPass` (1:1 corpus-scoped from
+  group_query_attention_decomposition.cpp:60-800 + the OV
+  common-opt folds, each cited) at the head of the IE chain —
+  pinned against the reference's raw-import dump (refdump BEFORE
+  ConvertVariadicSplitToStridedSlice) + the canonical ov model
+  (NPU_SERIALIZE_CANONICAL_MODEL=1, all 22 constant values).
+- ConvertShapeTo4D completed: TransposeConverter (:2613-2656, +
+  getMergedPermutationAndShape/extendPermutationAndShape,
+  permute_utils.cpp:167-289 — the RoPE 5D transposes) +
+  SelectConverter (:3311-3427 — the mask Select).
+- The batch-op propagate gates translated (isBatchConcat +
+  PropagateSoftmax/PropagateReshape match chains as post-pass
+  tripwires; the sliced 3D-matmul form pinned as a genuine match).
+- Substrate fixes: f32_to_f16_bits(0.0) shift panic; the
+  VariadicSplit negative-axis normalization.
+
+gqa-rot now stops at IE.convert-shape-to-4d on the still-whole IE.SDPA
+— the named remaining walk: IE.fuse-attention (member 43,
+createAttentionFromSDPA), IE.decompose-attention (member 48, the
+QK/SoftMax/SV chain), IE.fuse-rope (member 62, the chains re-fuse to
+IE.RoPE — the golden's builtin_RoPE task), IE.convert-subtract-to-add
+(member 132), then the VPU conversion of the new op set, the workloads
+members, and the mission's bufferization members (unchanged owners,
+reachable after the SDPA chain). The mission's rank-2-vs-4D INDEXED-arm
+item is closed by the root fix. rope + m4 byte gates GREEN, 845 tests
+green, fmt clean, `zeolite blob` sha256 795525b2…c96 unchanged.
+
+### Stage 28-gqa commit 2 — FuseAttentionPass (the SDPA arm, member 43) lands
+
+`src/vpux/passes/fuse_attention.rs`: the SDPA -> IE.Attention
+conversion 1:1 (corpus-scoped) — extractUnbroadcastedInput's peel
+gates (fuse_attention.cpp:542-600), the V last-two-dims "transpose_v",
+the default f32 1/sqrt(E) scale const (the member-48 dump's
+dense<0.0883883461>), isLegalAttentionDMAInputs (:758-809) over the
+{12,3600,3600,16,16} non-flash table (attention_dma_utils.cpp:23-25),
+optimizeAttentionInputs' corpus-no-op proof, and the
+operandSegmentSizes [1,1,1,1,1,0,0] Attention create. Verified against
+the reference's member-48 dump (the exact Attention form). gqa-rot now
+stops at convert-shape-to-4d on the IE.Attention — the next owner is
+IE.decompose-attention (member 48, 813 l), then IE.fuse-rope (62) and
+IE.convert-subtract-to-add (132); ResolveStridedSlice (42, the
+StridedSlice->Slice form) is a named small owner. 846 tests green, fmt
+clean, zeolite blob sha256 unchanged.
+
+### Stage 28-gqa commit 3 — DecomposeAttention + FuseRoPE land: gqa-rot crosses the ENTIRE translated IE subset
+
+`src/vpux/passes/decompose_attention.rs` (the corpus arm of
+decompose_attention.cpp: replaceMaskFp16MinWithInf — the mask's f16
+-65504 splat branch becomes f16 -inf, setting maskAware — + the QK
+MatMul / OnResult scale / f16 mask Add / maskAware SoftMax / SV MatMul
+with the WH-swap peel; Step 7's V-preprocessing move proven no-op on
+the corpus) and `src/vpux/passes/fuse_rope.rs` (the pairwise Concat
+pattern, fuse_rope.cpp:321-486 — both RoPE eltwise chains re-fuse to
+IE.RoPE{PAIRWISE}, the golden's builtin_RoPE task; the outer
+deinterleave/reinterleave chains survive per the reference's
+member-132 dump). Substrate fix: isNCEEltwiseSupported's pure-float
+arm declines on non-f16 non-quantized inputs (the i64 seqlens Adds) —
+the reference's own behavior. gqa-rot now crosses the whole IE
+translated subset (3 convs + 2 RoPE + gathers + ScatterUpdates +
+Greater/Select + SoftMax + MaxPools + MemPermutes at the 23r position)
+and stops at ConvertIEToVPUNCE on a [19,19,1,1] MIDDLE CONV our chain
+forms where the reference has two convs — the named next owner (the
+mm2conv/FC route divergence on the qk-class matmul + the EAC padding
+arithmetic). 19 suites green, fmt clean, zeolite blob sha256
+795525b2…c96 unchanged.
+
+### Stage 28-gqa commit 4 — THE ROOT-FILTER DRIVER FIX: gqa-rot crosses into the VPU dialect (NCEConvolution 2 + NCEEltwise 1)
+
+SUBSTRATE BUG FOUND AND FIXED: `walk_and_apply_patterns` applied
+ROOTED patterns to every op — mlir's OpRewritePattern<OpT> only ever
+matches OpT (the C++ type system enforces it); this substrate's
+equivalent is the collectOpsForPatterns name filter, which the walk
+skipped. MatMulToConvConverter (root IE.MatMul) converted the gqa mask
+Add (its [1,1,4,4]x[4,4] operands pass shouldConvertMatmul) into a
+bogus [4,4,1,1] conv the reference never forms
+(convert_matmul_to_conv_and_permutecast.cpp has no Add pattern). With
+the filter: gqa-rot forms exactly the reference's two convs and
+crosses ConvertIEToVPUNCE + ConvertLayers2VPU's NCE arm —
+VPU.NCEConvolution 2 + VPU.NCEEltwise 1 + VPU.Copy 11 at the DefaultHW
+prefix (the DPU-form compute the golden's task.dpu sections carry).
+The zdec2 t2pc pin rippled (+1 Transpose) — re-pinned. THE NEXT OWNER:
+ConvertLayers2VPU fails to legalize IE.Convert — the decomposed graph's
+op set needs the conversion/ tree's renames (Convert/Greater/Select/
+ScatterUpdate/RoPE/SoftMax/MaxPool/Gather/MemPermute/...). 19 suites
+green, fmt clean, zeolite blob sha256 795525b2…c96 unchanged.
+>>>>>>> stage28-gqa

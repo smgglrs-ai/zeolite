@@ -69,9 +69,21 @@ fn inventory(ctx: &IrContext) -> BTreeMap<String, u32> {
 /// wave-6 chain, from import to the IE->VPU boundary).
 fn stages() -> Vec<(&'static str, Box<dyn Pass>)> {
     vec![
+        // STAGE28-GQA: the OV pre-import GQA decomposition (no-op on
+        // non-GQA entries)
+        (
+            "00-ov-gqa-decomposition",
+            Box::new(
+                zeolite::vpux::passes::group_query_attention_decomposition::DecomposeGroupQueryAttentionPass,
+            ),
+        ),
         ("01-variadic-split", Box::new(ConvertVariadicSplitToStridedSlicePass) as Box<dyn Pass>),
         ("02-canon-postimport", Box::new(CanonicalizerPass)),
         ("03-gqa-to-attention-dma", Box::new(ConvertGQAToAttentionDMAPass)),
+        // STAGE28-GQA: member 43 — the SDPA -> Attention conversion
+        ("03b-fuse-attention", Box::new(zeolite::vpux::passes::fuse_attention::FuseAttentionPass)),
+        // STAGE28-GQA: member 48 — the Attention decomposition
+        ("03c-decompose-attention", Box::new(zeolite::vpux::passes::decompose_attention::DecomposeAttentionPass)),
         ("04-nce-ops-to-4d", Box::new(ConvertNceOpsTo4DPass)),
         (
             "05-reshape-matmul-inputs",
@@ -79,7 +91,9 @@ fn stages() -> Vec<(&'static str, Box<dyn Pass>)> {
                 enable_grouped_matmul: false,
             }),
         ),
-        ("06-swish-fusion", Box::new(SwishFusionPass)),
+                // STAGE28-GQA: member 62 — the RoPE re-fusion
+        ("05b-fuse-rope", Box::new(zeolite::vpux::passes::fuse_rope::FuseRoPEPass)),
+("06-swish-fusion", Box::new(SwishFusionPass)),
         (
             "07-batch-op-processing",
             Box::new(
@@ -290,6 +304,23 @@ fn build_characterization() -> String {
     out.push_str("# vpux wave-6 oracle — per-op-class inventory at each pinned pipeline\n");
     out.push_str("# position (the translated IE chain + the IE->VPU boundary). Diffable;\n");
     out.push_str("# regenerate with REGENERATE_ORACLE=1 cargo test --test vpux_wave6_oracle.\n");
+    out.push_str("#\n");
+    out.push_str("# STAGE28-GQA (2026-12-01): the 00-ov-gqa-decomposition stage — the OV\n");
+    out.push_str("# pre-import GroupQueryAttentionDecomposition (openvino group_query_\n");
+    out.push_str("# attention_decomposition.cpp:60-800, gated by isGQAFlashEligible —\n");
+    out.push_str("# the corpus GQA is NOT flash-eligible on NPU40XX, totalSeqLen 4 <\n");
+    out.push_str("# 512). The reference's IR entering the IE chain is the DECOMPOSED\n");
+    out.push_str("# graph (RoPE eltwise chains + ScatterUpdate + Greater/Select mask +\n");
+    out.push_str("# SDPA), NOT the AttentionDMA form the pre-stage28 chain built — the\n");
+    out.push_str("# wave-4 \"convert-gqa-to-attention-dma fires on gqa-rot\" pin is\n");
+    out.push_str("# RETRACTED (it pinned our own behavior, not the reference's). gqa-rot\n");
+    out.push_str("# now runs to 11-convert-shape-to-4d and stops on the still-whole\n");
+    out.push_str("# IE.Attention (the SDPA converted at member 43 by the now-translated\n");
+    out.push_str("# FuseAttentionPass) — the named next owner: IE.decompose-attention\n");
+    out.push_str("# (member 48), then\n");
+    out.push_str("# IE.fuse-rope (member 62, the RoPE eltwise chains re-fuse — the\n");
+    out.push_str("# member-132 dump's IE.RoPE form) and IE.convert-subtract-to-add\n");
+    out.push_str("# (member 132) before the ShapeTo4D legality can hold.\n");
     out.push_str("#\n");
     out.push_str("# M4-DPU SESSION (2026-11-30): the VPU.Slice + VPU.Expand bufferize\n");
     out.push_str("# patterns landed (bufferize_vpu_ops_interface.cpp:229-243 / :168-182)\n");

@@ -77,14 +77,31 @@ fn inventory(ctx: &IrContext) -> BTreeMap<String, u32> {
 fn to_vpu_dialect(name: &str) -> Option<IrContext> {
     let mut ctx = import_to_substrate(name)?;
     let mut stages: Vec<Box<dyn Pass>> = vec![
+        // STAGE28-GQA: the OV pre-import GQA decomposition (the reference
+        // decomposes before import — isGQAFlashEligible declines on the
+        // corpus; a no-op on every non-GQA entry)
+        Box::new(
+            zeolite::vpux::passes::group_query_attention_decomposition::DecomposeGroupQueryAttentionPass,
+        ),
         Box::new(ConvertVariadicSplitToStridedSlicePass),
         Box::new(CanonicalizerPass),
         Box::new(ConvertGQAToAttentionDMAPass),
+        // STAGE28-GQA: member 43 — the SDPA -> Attention conversion (a
+        // no-op on non-SDPA entries)
+        Box::new(zeolite::vpux::passes::fuse_attention::FuseAttentionPass),
+        // STAGE28-GQA: member 48 — the Attention decomposition (a
+        // no-op when no IE.Attention exists)
+        Box::new(
+            zeolite::vpux::passes::decompose_attention::DecomposeAttentionPass,
+        ),
         Box::new(ConvertNceOpsTo4DPass),
         Box::new(ReshapeMatMulInputsPass {
             enable_grouped_matmul: false,
         }),
-        Box::new(SwishFusionPass),
+                // STAGE28-GQA: member 62 — the RoPE eltwise chains re-fuse (a
+        // no-op when no RoPE chain exists)
+        Box::new(zeolite::vpux::passes::fuse_rope::FuseRoPEPass),
+Box::new(SwishFusionPass),
         Box::new(ConvertPrecisionToFPPass::default()),
         Box::new(zeolite::vpux::passes::ie::CsePass),
         Box::new(ConvertMatMulToConvPass),

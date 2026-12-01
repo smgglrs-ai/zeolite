@@ -143,7 +143,16 @@ pub fn walk_and_apply_patterns(
     block: crate::vpux::ir::BlockId,
     patterns: PatternSet,
 ) -> Result<bool, String> {
-    let ops = ctx.walk_block(block);
+    // STAGE28-GQA FIX: the ROOT-FILTERED op collection (walk_utils.cpp:
+    // 16-50 collectOpsForPatterns — mlir's OpRewritePattern<OpT> only
+    // ever matches OpT, the C++ type system enforces it; this
+    // substrate's equivalent is the name filter). The walk previously
+    // applied rooted patterns to EVERY op — MatMulToConvConverter
+    // converted the gqa mask Add (its [1,1,4,4]x[4,4] operands pass
+    // shouldConvertMatMul) into the bogus [4,4,1,1] conv the reference
+    // never forms (convert_matmul_to_conv_and_permutecast.cpp has no
+    // Add pattern).
+    let ops = collect_ops_for_patterns(ctx, block, &patterns);
     apply_patterns(ctx, &patterns, &ops)
 }
 

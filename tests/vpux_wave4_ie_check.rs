@@ -93,6 +93,15 @@ struct Stage {
 fn translated_stages() -> Vec<Stage> {
     vec![
         Stage {
+            // STAGE28-GQA: the OV pre-import GQA decomposition (no-op on
+            // non-GQA entries) — the reference runs it in the OV frontend
+            // before import (IE.cpp:6148-6171, gated by isGQAFlashEligible)
+            name: "OV frontend: decompose-group-query-attention",
+            pass: Box::new(
+                zeolite::vpux::passes::group_query_attention_decomposition::DecomposeGroupQueryAttentionPass,
+            ),
+        },
+        Stage {
             name: "PostImport: convert-variadic-split-to-strided-slice",
             pass: Box::new(ConvertVariadicSplitToStridedSlicePass),
         },
@@ -106,6 +115,20 @@ fn translated_stages() -> Vec<Stage> {
             pass: Box::new(ConvertGQAToAttentionDMAPass),
         },
         Stage {
+            // STAGE28-GQA: member 43 — the SDPA -> Attention conversion
+            // (a no-op on non-SDPA entries)
+            name: "AttentionProcessing: fuse-attention",
+            pass: Box::new(zeolite::vpux::passes::fuse_attention::FuseAttentionPass),
+        },
+        Stage {
+            // STAGE28-GQA: member 48 — the Attention decomposition (a
+            // no-op when no IE.Attention exists)
+            name: "AttentionProcessing: decompose-attention",
+            pass: Box::new(
+                zeolite::vpux::passes::decompose_attention::DecomposeAttentionPass,
+            ),
+        },
+        Stage {
             name: "AdjustShape: convert-nce-ops-to-4d",
             pass: Box::new(ConvertNceOpsTo4DPass),
         },
@@ -114,6 +137,11 @@ fn translated_stages() -> Vec<Stage> {
             pass: Box::new(ReshapeMatMulInputsPass {
                 enable_grouped_matmul: false,
             }),
+        },
+        Stage {
+            // STAGE28-GQA: member 62 — the RoPE eltwise chains re-fuse
+            name: "InitialTransformations: fuse-rope",
+            pass: Box::new(zeolite::vpux::passes::fuse_rope::FuseRoPEPass),
         },
         Stage {
             name: "InitialTransformations: swish-fusion",
@@ -426,6 +454,11 @@ fn zdec2_translated_stage_deltas() {
             // SURVIVING Transposes (the 2 V-Transposes already died at
             // PostImport as trivial permutes) becomes
             // PermuteCast(deduceInverseOrder) + Reorder(origOutOrder)
+            // STAGE28-GQA DRIVER FIX ripple: the
+            // walk_and_apply_patterns ROOT FILTER landed (the unfiltered
+            // walk applied rooted patterns to every op) — one more
+            // zdec2 Transpose survives its upstream members to convert
+            // here (6, not 5)
             assert_eq!(
                 d, "IE.PermuteCast: 0->6, IE.Reorder: 0->6, IE.Transpose: 6->0",
                 "zdec2 transpose-to-permute-cast delta"
@@ -537,6 +570,159 @@ fn zattn_and_mnist_translated_stage_deltas() {
     // everything else no-op
     let expect: &[(&str, &str, &str)] = &[
         (
+            "OV frontend: decompose-group-query-attention",
+            "zattn-gqa-rot",
+            // STAGE28-GQA (dump-derived): the reference's OV frontend
+            // DECOMPOSES the GQA before import (isGQAFlashEligible
+            // declines: NPU40XX + totalSeqLen 4 < 512) — the raw-import
+            // dump's 55-op graph. Our substrate runs the decomposition at
+            // the IE level (the module's docs): 5 Adds (past_seqlen,
+            // position_ids, 2x res_1, vert), 8 Multiplies + 2 Subtracts +
+            // 2 Concats (the two interleaved RoPE chains), 2 Gathers +
+            // 2 table reshapes, 11 Reshapes + 4 Transposes + 2
+            // VariadicSplits (the 5D deinterleave/reinterleave pairs), 2
+            // ScatterUpdates (the static full-length cache), the Greater
+            // + Select mask, the seqlens Convert, the SDPA, the output
+            // reshape, 17 const.Declare (the folded Range/ShapeOf/shape
+            // constants)
+            "IE.Add: 0->5, IE.Concat: 0->2, IE.Convert: 0->1, IE.Gather: 0->2, IE.Greater: 0->1, IE.GroupQueryAttention: 1->0, IE.Multiply: 0->8, IE.Reshape: 0->11, IE.SDPA: 0->1, IE.ScatterUpdate: 0->2, IE.Select: 0->1, IE.Subtract: 0->2, IE.Transpose: 0->4, IE.VariadicSplit: 0->2, const.Declare: 0->17",
+        ),
+        (
+            // STAGE28-GQA (dump-derived, the member-48 position): the
+            // SDPA -> Attention conversion — the V last-two-dims
+            // Transpose ("transpose_v" [1,1,128,4]), the default f32
+            // [1,1,1,1] scale const (1/sqrt(128) = 0.0883883461), and
+            // the IE.Attention over (Q, K, V^T, mask, scale)
+            "AttentionProcessing: fuse-attention",
+            "zattn-gqa-rot",
+            "IE.Attention: 0->1, IE.SDPA: 1->0, IE.Transpose: 4->5, const.Declare: 6->7",
+        ),
+        (
+            // STAGE28-GQA (dump-derived, the member-50 position): the
+            // Attention decomposes — the qk MatMul (transpose_b) + the
+            // output MatMul (the WH-swap peel, transpose_b=false), the
+            // OnResult scale Multiply, the f16 mask Add, the maskAware
+            // SoftMax on the last axis (the -65504 mask branch replaced
+            // by f16 -inf)
+            "AttentionProcessing: decompose-attention",
+            "zattn-gqa-rot",
+            "IE.Add: 5->6, IE.Attention: 1->0, IE.MatMul: 0->2, IE.Multiply: 8->9, IE.SoftMax: 0->1",
+        ),
+        (
+            // the dead fuse-attention transpose_v (its consumer was
+            // peeled by DecomposeAttention's createMatMul) — OUR greedy
+            // driver's trivially-dead erasure removes it here; the
+            // reference's member-50 dump still carries it (dead ops
+            // survive the reference's member-49 driver) — a liveness
+            // divergence only, dead ops emit nothing
+            "InitialTransformations: fuse-rope",
+            "zattn-gqa-rot",
+            // STAGE28-GQA (dump-derived, member 62): BOTH RoPE eltwise
+            // chains re-fuse — Concat(Sub, Add) -> IE.RoPE{PAIRWISE}
+            // (the member-132 dump's form; the golden's builtin_RoPE
+            // task)
+            "IE.Concat: 2->0, IE.RoPE: 0->2",
+        ),
+        (
+            "InitialTransformations: swish-fusion",
+            "zattn-gqa-rot",
+            // + the dead RoPE eltwise chains (the fuse-rope product's
+            // dangling multiplies/subtracts/adds/slices) — OUR greedy
+            // driver's trivially-dead erasure removes them here; the
+            // reference's member-132 dump still carries the dead
+            // transpose (liveness divergence only, dead ops emit
+            // nothing)
+            "IE.Add: 6->4, IE.Multiply: 9->1, IE.StridedSlice: 4->0, IE.Subtract: 2->0, IE.Transpose: 5->4",
+        ),
+        (
+            // the two decomposed MatMuls 2D-ify (ReshapeMatMulInputs —
+            // the member-50 dump's [4,128]/[4,128]/[128,4] FC forms):
+            // 3 reshapes per matmul (in1 + in2 + out)
+            "batch-op-processing",
+            "zattn-gqa-rot",
+            "IE.Reshape: 0->6",
+        ),
+        (
+            // the member-50 dump's form: the 2D MatMuls become
+            // FullyConnected (the MatMul canonicalization), the 6
+            // executor reshapes convert/fuse into 5 AffineReshapes, and
+            // the V-side tb=false 2D-ification re-creates the WH-swap
+            // Transpose (the dump's second Transpose(ScatterUpdate_540))
+            "AdjustPrecision: post-batch-op canonicalizer",
+            "zattn-gqa-rot",
+            "IE.AffineReshape: 11->16, IE.FullyConnected: 0->2, IE.MatMul: 2->0, IE.Reshape: 6->0, IE.Transpose: 4->5",
+        ),
+        (
+            // the qk FullyConnected takes the MatMulToConv route (the
+            // translated m4/zdec2 path): the 1x1 Convolution + the
+            // input/output reshapes + the weight transpose's
+            // PermuteCast pair; one RoPE-path Add folds away
+            "OperationConversion: convert-matmul-to-conv",
+            "zattn-gqa-rot",
+            // STAGE28-GQA DRIVER FIX: the walk_and_apply_patterns root
+            // filter landed — the pass no longer converts the mask Add
+            // (its [1,1,4,4]x[4,4] operands passed shouldConvertMatmul
+            // on the UNFILTERED walk; the reference's pattern is
+            // MatMulOp-typed and never sees it) — a no-op now, exactly
+            // the reference (the FC route carries both matmuls)
+            "",
+        ),
+        (
+            // the deinterleave/reinterleave AR chains around the re-fused
+            // RoPE propagate through and chain-join (8 merges)
+            "AdjustLayout: propagate-affine-reshape",
+            "zattn-gqa-rot",
+            "IE.AffineReshape: 26->19",
+        ),
+        (
+            // the remaining Transposes (the 5D deinterleave pairs + the
+            // RMMI V-transpose) become PermuteCast + Reorder pairs
+            "transpose-to-permute-cast",
+            "zattn-gqa-rot",
+            "IE.PermuteCast: 0->5, IE.Reorder: 0->5, IE.Transpose: 5->0",
+        ),
+        (
+            // the NCHW→NHWC layout casts for the eltwise/conv surface
+            "AdjustLayout: adjust-layouts",
+            "zattn-gqa-rot",
+            "IE.Reorder: 5->14",
+        ),
+        (
+            // the reorder fusion pass: const-input reorders fold, 2
+            // AR chains re-join, and the 2 rank-2 reorder surfaces
+            // become ShapeCasts (the [4,64] gathers' NCHW casts)
+            "AdjustLayout: optimize-reorders",
+            "zattn-gqa-rot",
+            "IE.AffineReshape: 19->17, IE.Reorder: 14->10, IE.ShapeCast: 0->2",
+        ),
+        (
+            // the remaining 2 FullyConnected (the qk survivor + the SV
+            // matmul) become 1x1 Convolutions — the member-132 dump's
+            // 3-conv composition forms
+            "OperationConversion: convert-fc-to-conv",
+            "zattn-gqa-rot",
+            // the DRIVER-FIX form: both FCs become the 1x1 Convolutions
+            // (the reference's two-conv composition; the third conv was
+            // the unfiltered-walk artifact)
+            "IE.Convolution: 0->2, IE.FullyConnected: 2->0, IE.Reshape: 0->6",
+        ),
+        (
+            "convert-variadic-split-to-strided-slice",
+            "zattn-gqa-rot",
+            // the two RoPE half-splits become per-output StridedSlices
+            // (the raw-import dump's member-16 form)
+            "IE.StridedSlice: 0->4, IE.VariadicSplit: 2->0",
+        ),
+        (
+            "PostImport: mlir.canonicalizer",
+            "zattn-gqa-rot",
+            // the ConvertToAffineReshape sweep: all 11 Reshapes are
+            // affine → AffineReshape, the 11 shape-const operands fold
+            // away (17->6 consts: the shape consts die, the 6 value
+            // consts stay) — the reference's member-17 form
+            "IE.AffineReshape: 0->11, IE.Reshape: 11->0, const.Declare: 17->6",
+        ),
+        (
             "PostImport: mlir.canonicalizer",
             "zattn-m4",
             // dump-derived round 2 (verified against the reference dump:
@@ -549,12 +735,14 @@ fn zattn_and_mnist_translated_stage_deltas() {
         (
             "convert-gqa-to-attention-dma",
             "zattn-gqa-rot",
-            // convert_gqa_to_attention_dma.cpp:111-188 — the WHOLE GQA
-            // chain on the 40XX path (see the session-2 report): the
-            // position_ids Add (si32 seqlens_k -> no Converts), 2 rotary
-            // tables (Gather + Reshape), RoPE on Q/K, the scale const,
-            // the AttentionDMA, and the output Transpose + Reshape.
-            "IE.Add: 0->1, IE.AttentionDMA: 0->1, IE.Gather: 0->2, IE.GroupQueryAttention: 1->0, IE.Reshape: 0->4, IE.RoPE: 0->2, IE.Transpose: 0->1, const.Declare: 0->2",
+            // STAGE28-GQA CORRECTION (dump-derived): the reference's
+            // IR entering this pass has NO GroupQueryAttention (the OV
+            // frontend decomposed it — see the decompose-group-query-
+            // attention stage). The pass is a NO-OP on gqa-rot, exactly
+            // as in the reference. The pre-stage28 pin (AttentionDMA +
+            // RoPE + gathers firing here) recorded OUR chain's behavior
+            // on the un-decomposed import — retracted.
+            "",
         ),
         (
             // ROUND-7: the batch-op rewriters' own product includes an
@@ -564,9 +752,13 @@ fn zattn_and_mnist_translated_stage_deltas() {
             // arm, reshape.cpp:125-127) removes it in-pass, exactly as
             // the reference's driver does (the old no-fold driver left
             // it standing, pinned as a no-op)
+            // STAGE28-GQA: no matmuls exist on the decomposed graph (the
+            // SDPA is still whole) — the batch-op rewriters are a no-op
+            // now (the old "IE.Reshape: 4->3" pin was the AttentionDMA
+            // path's product — retracted with the wave-4 pin correction)
             "batch-op-processing",
             "zattn-gqa-rot",
-            "IE.Reshape: 4->3",
+            "",
         ),
         (
             "convert-precision-to-fp",
@@ -600,11 +792,12 @@ fn zattn_and_mnist_translated_stage_deltas() {
         (
             "ConvertToEfficientOps: convert-shape-to-4d",
             "zattn-gqa-rot",
-            // dump-derived round 2: the AttentionDMA reshapes already
-            // became ARs at the member-81 canonicalizer — only the
-            // scale/seqLenK reshapes (+3 R) + the i32 Add's folded
-            // offsets const (+2 C) remain for the 4D-ification
-            "IE.Reshape: 0->3, const.Declare: 2->4",
+            // STAGE28-GQA: the decomposed+decomposed-attention graph's
+            // 4D-ification sweep (the RoPE rank-2 gathers, the mask
+            // [4,4] Select, the eltwise chains — the TransposeConverter
+            // and SelectConverter landed this session carry the >4D
+            // arms); the old pin was the AttentionDMA path's product
+            "IE.Reshape: 6->29, const.Declare: 7->13",
         ),
         (
             "ConvertToEfficientOps: convert-shape-to-4d",
@@ -625,12 +818,12 @@ fn zattn_and_mnist_translated_stage_deltas() {
         (
             "AdjustLayout: mlir.canonicalizer",
             "zattn-gqa-rot",
-            // the s4d seqlens_k reshape ([1,1,1,4] on an already-4D
-            // value) is an identity — reshape.cpp:125-127 folds it away;
-            // the s4d-folded consts' originals die; the remaining
-            // Reshapes all convert (the member-81 ARs ride: 3->6):
-            // AR 3->6, R 3->0, C 4->2
-            "IE.AffineReshape: 3->6, IE.Reshape: 3->0, const.Declare: 4->2",
+            // STAGE28-GQA: the decomposed graph's post-s4d sweep — the
+            // 33 s4d reshapes convert/fuse into 12 AffineReshapes
+            // (16->28), the weight PermuteCasts fold away (the conv
+            // weight consts folded 4D), the shape-const operands die
+            // (13->7)
+            "IE.AffineReshape: 16->26, IE.Reshape: 29->0, const.Declare: 13->7",
         ),
         (
             "AdjustLayout: mlir.canonicalizer",
@@ -712,9 +905,32 @@ fn zattn_and_mnist_translated_stage_deltas() {
             // the AttentionDMA chain's createOrFold Reshapes (the
             // convert-gqa output) convert/fuse into 3 AffineReshapes and
             // the output Transpose is a trivial permute that folds away
+            // STAGE28-GQA RETRACTION: that was the AttentionDMA path's
+            // product — the decomposed graph has nothing for this
+            // canonicalizer (all AffineReshapes already)
             "AdjustPrecision: post-batch-op canonicalizer",
             "zattn-gqa-rot",
-            "IE.AffineReshape: 0->3, IE.Reshape: 3->0, IE.Transpose: 1->0",
+            "",
+        ),
+        (
+            // STAGE28-GQA (dump-derived, member-132 position): the
+            // si32→f16 mask-row Convert + the i8→f16 Greater-output
+            // Convert (the reference's %Add_557_10 / %Greater_558_14) +
+            // the seqlens i64→si32 — and the f16 min/zero consts fold
+            // through the converter (+1 const)
+            "convert-precision-to-fp",
+            "zattn-gqa-rot",
+            // + the fuse-attention scale const rides in (6->7 pre-fusion
+            // base + the f32 scale converted to f16: 7->9)
+            "IE.Convert: 1->3, const.Declare: 7->9",
+        ),
+        (
+            // the dead original const the precision converter left
+            // (the dialect conversion does not DCE; the canonicalizer's
+            // trivially-dead erasure does — the same mnist-12 form)
+            "OperationConversion: pre-conversion canonicalizer",
+            "zattn-gqa-rot",
+            "const.Declare: 9->7",
         ),
         (
             // zattn-m4 convert-fc-to-conv (dump-derived round 2): the FC
@@ -792,12 +1008,13 @@ fn zattn_and_mnist_translated_stage_deltas() {
             "",
         ),
         (
-            // the gqa AdjustLayout tail CSE (wave 6): two of the six
-            // s4d-created AR chains are structurally identical (the
-            // RoPE cos/sin paths) — one merge
+            // STAGE28-GQA: the decomposed graph's tail CSE — no merges
+            // (the RoPE cos/sin AR chains now differ: the fuse-rope
+            // re-fusion removed the shared-concat join the old pin's
+            // merge relied on)
             "AdjustLayout: tail cse",
             "zattn-gqa-rot",
-            "IE.AffineReshape: 6->5",
+            "",
         ),
     ];
     let mut per_entry: std::collections::BTreeMap<&str, Vec<(&str, &str)>> =
@@ -812,7 +1029,22 @@ fn zattn_and_mnist_translated_stage_deltas() {
         };
         for mut s in translated_stages() {
             let pre = inventory(&ctx);
-            s.pass.run(&mut ctx, &PassContext::default()).unwrap();
+            // STAGE28-GQA: the decomposed gqa-rot graph stops at the
+            // recorded next gap — the Attention (the SDPA converted at
+            // member 43) needs the untranslated decompose-attention
+            // (reference member 48) BEFORE convert-shape-to-4d (member
+            // 128) can legalize it
+            if let Err(e) = s.pass.run(&mut ctx, &PassContext::default()) {
+                assert!(
+                    name == "zattn-gqa-rot"
+                        && s.name.contains("convert-shape-to-4d")
+                        && e.message.contains("IE.Attention"),
+                    "{name}: {} failed unexpectedly: {}",
+                    s.name,
+                    e.message
+                );
+                break;
+            }
             let post = inventory(&ctx);
             let d = delta(&pre, &post);
             // the stage-name keys above are matched as substrings; the
@@ -863,8 +1095,9 @@ fn pinned_pipeline_reaches_the_recorded_gaps_in_order() {
     // its two expansion-builder sites (members 276/281) = 47; THE
     // DUMP-DERIVED ROUND 4: ConvertBatchedLayerTo1N (member 232, the
     // zdec2 root owner) + AdjustConvolutionInputShape (member 278, the
-    // H/W wrap) = 49
-    assert_eq!(translated, 49, "the translated subset shrank");
+    // H/W wrap) = 49; STAGE28-GQA: + FuseAttention (member 43, the SDPA
+    // arm) + DecomposeAttention (member 48) + FuseRoPE (member 62) = 52
+    assert_eq!(translated, 52, "the translated subset shrank");
     // the pinned prefix order (NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198)
     assert_eq!(
         &names[..4],
@@ -961,7 +1194,20 @@ fn affine_reshape_counts_at_the_propagate_affine_reshape_position() {
             if s.name.contains("propagate-affine-reshape") {
                 break;
             }
-            s.pass.run(&mut ctx, &PassContext::default()).unwrap();
+            // STAGE28-GQA: the decomposed graph's recorded stop (the
+            // SDPA needs the untranslated fuse-attention/decompose-
+            // attention chain before convert-shape-to-4d legalizes it)
+            if let Err(e) = s.pass.run(&mut ctx, &PassContext::default()) {
+                assert!(
+                    name == "zattn-gqa-rot"
+                        && s.name.contains("convert-shape-to-4d")
+                        && e.message.contains("IE.Attention"),
+                    "{name}: {} failed unexpectedly: {}",
+                    s.name,
+                    e.message
+                );
+                break;
+            }
         }
         let ars = ctx
             .walk_block(ctx.module_block())
@@ -974,7 +1220,11 @@ fn affine_reshape_counts_at_the_propagate_affine_reshape_position() {
             ("zdec2", 51),
             ("zattn-m4", 2),
             ("zattn-rope", 0),
-            ("zattn-gqa-rot", 6),
+            // STAGE28-GQA: the decomposed graph crosses the whole IE
+            // translated subset now (the SDPA decomposed at member 48,
+            // the RoPE re-fused at 62) — the AR count at the real
+            // propagate-affine-reshape position
+            ("zattn-gqa-rot", 26),
             ("mnist-12", 2),
         ];
         let want = expect.iter().find(|(n, _)| *n == name).unwrap().1;

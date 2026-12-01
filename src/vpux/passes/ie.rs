@@ -355,7 +355,11 @@ impl RewritePattern for VariadicSplitRewriter {
             .ctx
             .get_attr(op, "axis")
             .and_then(|a| a.as_int())
-            .unwrap_or(0) as usize;
+            .unwrap_or(0);
+        // STAGE28-GQA: the negative-axis normalization (VariadicSplitOp's
+        // getInferredAxis — the raw-import form carries axis=-1 on the
+        // RoPE half-split; a negative axis indexes from the end)
+        let axis = if axis < 0 { axis + rank as i64 } else { axis } as usize;
         // getInferredSplitLengths: the explicit split_lengths attr, else
         // equal splits from num_splits (the opset1::Split semantics)
         let split_lengths: Vec<i64> = match rw.ctx.get_attr(op, "split_lengths") {
@@ -680,10 +684,11 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
         "IE.resolve-strided-slice",
         "dialect/IE/transforms/passes/resolve_strided_slice.cpp",
     ));
-    v.push(gap(
-        "IE.fuse-attention",
-        "dialect/IE/transforms/passes/fuse_attention.cpp",
-    ));
+    // STAGE28-GQA: translated (the SDPA arm — createAttentionFromSDPA,
+    // the member-43 owner of gqa-rot's IE.SDPA). The MatMul-pattern
+    // fusions and the AttentionDMA conversions remain corpus no-ops
+    // (loud on reach inside the pass).
+    v.push(pass(crate::vpux::passes::fuse_attention::FuseAttentionPass));
     v.push(gap(
         "IE.fuse-sdpa",
         "dialect/IE/transforms/passes/fuse_sdpa.cpp",
@@ -692,9 +697,11 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
         "IE.adjust-qkv-transpose-for-unroll-sdpa",
         "dialect/IE/transforms/passes/adjust_qkv_transpose_for_unroll_sdpa.cpp",
     ));
-    v.push(gap(
-        "IE.decompose-attention",
-        "dialect/IE/transforms/passes/decompose_attention.cpp",
+    // STAGE28-GQA: translated (the corpus arm — replaceMaskFp16MinWithInf
+    // + the QK/scale/mask/SoftMax/SV chain). The GQA/MQA input prep, the
+    // sink/bias arms, and the i8 mask build are loud on reach.
+    v.push(pass(
+        crate::vpux::passes::decompose_attention::DecomposeAttentionPass,
     ));
     // AttentionProcessing:8 — ReshapeMatMulInputs
     v.push(pass(ReshapeMatMulInputsPass {
@@ -742,10 +749,14 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
             "IE.decompose-softplus",
             "dialect/IE/transforms/passes/decompose_softplus.cpp",
         ),
-        ("IE.fuse-rope", "dialect/IE/transforms/passes/fuse_rope.cpp"),
     ] {
         v.push(gap(id, cite));
     }
+    // STAGE28-GQA: translated (the pairwise Concat pattern — the RoPE
+    // eltwise chains re-fuse to IE.RoPE{PAIRWISE}, the golden's
+    // builtin_RoPE task). The Add-pattern (SPLIT_HALF) and the
+    // interleaved/slice-merge arms are loud on reach.
+    v.push(pass(crate::vpux::passes::fuse_rope::FuseRoPEPass));
     v.push(pass(ReshapeMatMulInputsPass {
         enable_grouped_matmul: options.enable_grouped_matmul,
     })); // InitialTransformations:16 (same pass, second pinned site)
