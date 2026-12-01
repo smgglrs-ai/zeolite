@@ -3165,3 +3165,52 @@ AdjustMemorySpaceForSHVOps, the same owner gqa-rot blocks on).
   795525b2..c96 unchanged, goldens untouched. ALSO: the unresolved
   conflict markers the stage28-zdec2 merge left in this file removed
   (both stage entries kept).
+## stage29-zdec5 (2026-12-01, branch stage29-zdec5) — the res-chain collapse: zdec2's ConvertIEToVPUNCE-entry state is FORM-IDENTICAL to the reference; the emission probe reaches the DPU serializer (docs/vpux-zdec5-report.md)
+
+- **THE MISSION'S BISECT CORRECTION**: every dumped member 460-501
+  (the "post-CMTO PC+PC fusions") is a NO-OP in the reference tree —
+  the real owners are TWO UN-DUMPED canonicalizer slots the tree dump
+  leaves no file for: the prefix-125 canonicalizer right after
+  ConvertMemPermuteToOp (buildMemPermuteProcessingPipeline,
+  pipelines.cpp:340-344 — the PC+PC folds; dump-pinned tree
+  123_459 -> 127_460, PC 41->37) and the prefix-62 canonicalizer at
+  the end of buildOperationConversionPipeline (pipelines.cpp:462 — the
+  AR-pair collapses; dump-pinned tree 61_165 -> 63_166).
+- **IE.PermuteCastOp::getCanonicalizationPatterns** TRANSLATED
+  (permute_cast.cpp:58-93): FusePermuteCasts (the PC-rooted
+  fusePermutations arm, the composed mem_perm) + FuseMemPermAndPermCast
+  (the mirror of the existing MemPermute-rooted pattern); the
+  memperm_ loc tag corrected to DimsOrder::printFormat
+  (dims_order.cpp:368-374 — the reference's `memperm_[d1, d0, ...]` /
+  `memperm_NHCW` spellings; was the raw code digits).
+- **IE.AffineReshapeOp::getCanonicalizationPatterns** TRANSLATED
+  (affine_reshape.cpp:150-241): FuseAffineReshapes (the composed
+  reassociation via the split-permissive create_reassociation_map +
+  the inferAffineReshapeOutputLayout gate, else the NCHW-order Reshape
+  product) + FuseWithReshape (AR over Squeeze/Unsqueeze/Reshape -> one
+  Reshape). THE FLIP: zdec2's c2v entry reads AR=43 PC=37
+  IE.Reshape=2 ShapeCast=11 = the reference's own 137_502 counts, and
+  the (kind, shape-signature) inventory diff is ZERO mismatches across
+  all 135 ops — the zdec4 session's named IE-tail residual
+  (AR+3/PC+4/SC-2) CLOSED at the IE level.
+- **FuseConstants' matchFailed arms** corrected to declines
+  (constant_fusion.cpp:133-153, :204-208): a weights operand whose
+  producer is not a Copy (the zdec2 pv conv's ConcatView
+  activation-sourced weights) DECLINES the task where the substrate
+  errored — the chain now crosses the whole DefaultHW tail on zdec2.
+- **THE EMISSION PROBE** (tests/zdec5_dbg.rs, the
+  `the_zdec2_full_blob_diff` gate in probe form): the emission reaches
+  the DPU task serializer and fails at the NCEEltwise task type (4)
+  — THE NAMED NEXT OWNER (the VPUIPDPU eltwise descriptor, the 4
+  res-chain Add tasks). The emission-entry inventory: NCEClusterTask
+  23=23 and PermuteCast 44=44 IDENTICAL to the reference's exit;
+  Task 85-vs-76, SW.Kernel 13-vs-21 (UnrollSwKernel a recorded gap),
+  GenericReshape 63-vs-52, SubView 38-vs-98; the tail's hard failure
+  is WlmSplitGraphToPages' barrier re-wiring arm
+  (barrier_pages_split.cpp:668-693, zdec2 the first multi-page corpus
+  entry). GQA RECONCILE: the AR canonicalization moves gqa-rot's
+  intermediate stage pins (07b 16->15, AdjustLayout canon 15->20, the
+  PAR position 26->20) — the boundary counts are UNCHANGED.
+- Gates: m4 + rope BYTE GATES IDENTICAL after every increment; all
+  954 tests green, fmt clean, `zeolite blob` sha256 795525b2..c96
+  unchanged, goldens untouched.
