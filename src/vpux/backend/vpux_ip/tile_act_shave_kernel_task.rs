@@ -283,8 +283,17 @@ fn runs_of(ctx: &IrContext, op: OpId) -> Vec<OpId> {
         .collect()
 }
 
-/// The kernel ENTRY NAME (getSwKernelEntryName — the builtin
-/// function's VPU.kernel_entry). Same lookup as convert_to_dma's.
+/// The kernel ENTRY NAME (getSwKernelEntryNameOpt — sw_utils.cpp:
+/// 436-455): the builtin func's `VPU.kernel_name` FIRST (the LAYER
+/// name — for gqa's mask-aware softmax those differ: kernel_name
+/// "softmax" vs kernel_entry "softmax_inner_mask_aware"), falling
+/// back to `VPU.kernel_entry` only when kernel_name is absent (the
+/// reference's own backward-compat arm, :447-450). GQA8 RECONCILE:
+/// the kernel_entry-only read was the task.shave.range regression —
+/// the softmax tiling gates keyed on "softmax_inner_match..." and
+/// never fired (the generic tile dim tiled nothing; 19 SW tasks vs
+/// the golden's 20); the same resolver rule update_sw_kernel_params
+/// and tile_act_shave_kernel::kernel_name_of already carry.
 fn kernel_entry_name(ctx: &IrContext, op: OpId) -> Option<String> {
     let Attribute::Str(kernel_fn) = ctx.get_attr(op, "kernel_function")? else {
         return None;
@@ -294,6 +303,9 @@ fn kernel_entry_name(ctx: &IrContext, op: OpId) -> Option<String> {
         let d = ctx.op(f);
         if d.name.dialect == "func" && d.name.op == "func" {
             if ctx.get_attr(f, "sym_name").and_then(|a| a.as_str()) == Some(func_name) {
+                if let Some(name) = ctx.get_attr(f, "VPU.kernel_name").and_then(|a| a.as_str()) {
+                    return Some(name.to_string());
+                }
                 return ctx
                     .get_attr(f, "VPU.kernel_entry")
                     .and_then(|a| a.as_str())

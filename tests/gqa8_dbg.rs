@@ -141,7 +141,10 @@ fn gqa8_task_names() {
             }
             println!(
                 "TASK {}.{:18} {} {}",
-                inner.dialect, inner.op, io, ctx.op(o).loc.clone().unwrap_or_default()
+                inner.dialect,
+                inner.op,
+                io,
+                ctx.op(o).loc.clone().unwrap_or_default()
             );
         }
     }
