@@ -68,6 +68,17 @@ pub fn stages() -> Vec<(&'static str, Box<dyn Pass>)> {
         ),
         ("11-convert-shape-to-4d", Box::new(ConvertShapeTo4DPass::default())),
         ("12-canon-prelowprecision", Box::new(CanonicalizerPass)),
+        // GQA11: member 136 — SwapOperations (the single-value-bias Add
+        // swap through the AR view; the seqlens chain's [1] Add form) +
+        // the member-137 canonicalizer that follows it in the reference
+        // pipeline (members 130-135 are no-ops on the corpus: no
+        // GatherElements/SpatialOp/Subtract/SwapTransposeConcat/
+        // SplitConcat/BranchesConcat chains)
+        (
+            "12c-swap-operations",
+            Box::new(zeolite::vpux::passes::swap_operations::SwapOperationsPass),
+        ),
+        ("12d-canon-postswap", Box::new(CanonicalizerPass)),
         (
             "12b-fuse-scale",
             Box::new(zeolite::vpux::passes::fuse_scale::FuseScalePass),
