@@ -293,6 +293,20 @@ impl StrategyTargets {
 // The patterns (strategy addPatterns :75-86 + convert_IE_to_VPU_NCE.cpp)
 // ---------------------------------------------------------------------------
 
+/// `origOp.getStaticScaleAttr()` (the WeightsTableParams constScale
+/// source at convert_IE_to_VPU_NCE.cpp:220/:655) — the FloatAttr
+/// FuseScale's FuseStaticScaleToPpe* patterns leave on the conv.
+fn read_static_scale(
+    ctx: &crate::vpux::ir::IrContext,
+    op: crate::vpux::ir::OpId,
+) -> Result<Option<f64>, String> {
+    match ctx.get_attr(op, "static_scale") {
+        None => Ok(None),
+        Some(crate::vpux::ir::Attribute::Float(f)) => Ok(Some(*f)),
+        Some(other) => Err(format!("static_scale attr of unexpected form: {other:?}")),
+    }
+}
+
 /// `ConvToNCE` (convert_IE_to_VPU_NCE.cpp:92-321).
 struct ConvToNCE;
 
@@ -369,6 +383,12 @@ impl ConversionPattern for ConvToNCE {
         // (adaptTypeForPreluAlphaScaling — identity without a prelu
         // post-op; the PPE retrieval above already rejects post-ops).
         let out_ty = ctx.value(ctx.op(op).results[0]).ty.clone();
+        // :220 — origOp.getStaticScaleAttr() threads into the weights
+        // table's constScale (the PPE scale word — the gqa qk conv's
+        // 1/sqrt(128) query scale that FuseScale folded into
+        // static_scale; retrievePPEAttribute folds the SAME value into
+        // the op's PPE quantScale independently).
+        let const_scale = read_static_scale(ctx, op)?;
         // :218-229 — the legacy weights table.
         let params = wt::WeightsTableParams {
             in_elem: ctx.value(input).ty.elem_type,
@@ -376,7 +396,7 @@ impl ConversionPattern for ConvToNCE {
             weights: Some(&filter_ty),
             bias: bias_values.as_deref(),
             oc,
-            const_scale: None,
+            const_scale,
         };
         let weights_table_vec = params.create_weights_table_data()?;
         let wt_shape = wt::infer_weights_table_shape(oc);
@@ -968,13 +988,16 @@ impl ConversionPattern for DepthConvToNCE {
         )?;
         let ppe = nce::retrieve_ppe_attribute(ctx, op)?;
         let out_ty = ctx.value(ctx.op(op).results[0]).ty.clone();
+        // :655 — origOp.getStaticScaleAttr() (the DepthConv twin of the
+        // ConvToNCE :220 threading).
+        let const_scale = read_static_scale(ctx, op)?;
         let params = wt::WeightsTableParams {
             in_elem: ctx.value(operands[0]).ty.elem_type,
             out_elem: out_ty.elem_type,
             weights: Some(&filter_ty),
             bias: bias_values.as_deref(),
             oc,
-            const_scale: None,
+            const_scale,
         };
         let weights_table_vec = params.create_weights_table_data()?;
         let wt_shape = wt::infer_weights_table_shape(oc);

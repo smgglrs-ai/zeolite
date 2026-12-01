@@ -89,8 +89,31 @@ pub fn emit_managed_barrier_section(ctx: &IrContext) -> Vec<u8> {
     let wi_counts = crate::vpux::elf_out::work_items::barrier_wi_counts(&wis);
 
     let mut out = Vec::new();
-    for o in ctx.walk_block(ctx.module_block()) {
-        if ctx.op(o).name.dialect == "VPURT" && ctx.op(o).name.op == "ConfigureBarrier" {
+    // setBarrierIDs (VPUMI40XX/wlm_utils.cpp:132-154): the
+    // next_same_id chain — per PHYSICAL id, each ConfigureBarrier (in
+    // program order) points at the NEXT barrier reusing the same pid
+    // (its virtual index = the ConfigureBarrier program-order ordinal);
+    // the chain tails keep -1. The virtual-index model is the
+    // VPURegMapped::IndexType ordinal the ConfigureBarrier results
+    // carry in the reference's final IR.
+    let barriers: Vec<OpId> = ctx
+        .walk_block(ctx.module_block())
+        .into_iter()
+        .filter(|&o| ctx.op(o).name.dialect == "VPURT" && ctx.op(o).name.op == "ConfigureBarrier")
+        .collect();
+    let mut next_same: Vec<u32> = vec![u32::MAX; barriers.len()];
+    {
+        let mut last_of_pid: std::collections::HashMap<i64, usize> = Default::default();
+        for (vid, &b) in barriers.iter().enumerate() {
+            let pid = ctx.get_attr(b, "id").and_then(|a| a.as_int()).unwrap_or(-1);
+            if let Some(&prev) = last_of_pid.get(&pid) {
+                next_same[prev] = vid as u32;
+            }
+            last_of_pid.insert(pid, vid);
+        }
+    }
+    for (i, &o) in barriers.iter().enumerate() {
+        {
             let bar = ctx.op(o).results[0];
             let real_id = ctx.get_attr(o, "id").and_then(|a| a.as_int()).unwrap_or(0) as u8;
             let (mut producers, mut consumers) = (0u16, 0u16);
@@ -107,7 +130,7 @@ pub fn emit_managed_barrier_section(ctx: &IrContext) -> Vec<u8> {
             }
             let (wi, enq) = wi_counts.get(&o).copied().unwrap_or((0, 0));
             out.extend_from_slice(&barrier_map_entry(
-                u32::MAX,
+                next_same[i],
                 producers,
                 consumers,
                 real_id,
@@ -120,7 +143,7 @@ pub fn emit_managed_barrier_section(ctx: &IrContext) -> Vec<u8> {
 }
 
 /// Emit `program.bootstrap` — AddBootstrapBarriers
-/// (add_bootstrap_barriers.cpp:35-67): the ConfigureBarrier ops in IR
+// (add_bootstrap_barriers.cpp:35-67): the ConfigureBarrier ops in IR
 /// order, one BootstrapOp per NEW pid, the count capped at the number
 /// of available physical barriers — the serialized words are the
 /// bootstrap barriers' VIRTUAL INDICES (the zdec2 golden: [0..14,
