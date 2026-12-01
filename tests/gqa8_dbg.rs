@@ -73,46 +73,125 @@ fn gqa8_expand_spaces() {
         .run(&mut ctx, &pc)
         .unwrap();
     CanonicalizerPass.run(&mut ctx, &pc).unwrap();
-    // stop right before the tail's ConvertExpand
+    // stop right BEFORE / right AFTER the tail's ConvertExpand (env
+    // GQA8_AFTER=1 stops after) and dump every op touching the
+    // expanded buffers (loc expand_copy / expand_subview / the allocs)
     use zeolite::vpux::backend::npu40xx::pipelines::build_vpuip_default_hw_pipeline_40xx;
     use zeolite::vpux::backend::npu40xx::pipelines::Arch40xxDefaultHwOptions;
     use zeolite::vpux::backend::BackendEntry;
-    for entry in build_vpuip_default_hw_pipeline_40xx(&Arch40xxDefaultHwOptions::default()) {
-        if entry.name() == "VPUIP.ConvertExpand" {
-            break;
+    use zeolite::vpux::ir::OpName;
+    // bisect mode (GQA8_BISECT=1): after EVERY tail entry, print the
+    // pad_filter expanded-buffer mem kind (the alloc feeding the
+    // expand_subview_0_12 SubView chain, or its successors)
+    if std::env::var("GQA8_BISECT").is_ok() {
+        for entry in build_vpuip_default_hw_pipeline_40xx(&Arch40xxDefaultHwOptions::default()) {
+            let name = entry.name();
+            let mut e = entry;
+            let _ = e.run(&mut ctx, &pc);
+            // find the op with loc expand_copy_0_12 and report its
+            // destination mem kind
+            let mut report = String::new();
+            for o in ctx.walk_block(ctx.module_block()) {
+                let loc = ctx.op(o).loc.clone().unwrap_or_default();
+                let opname = ctx.op(o).name.to_string();
+                if loc.contains("expand_copy_0_12")
+                    && (opname == "VPUIP.Copy" || opname == "VPUIP.NNDMA")
+                {
+                    let ops = ctx.op(o).operands.clone();
+                    if ops.len() >= 2 {
+                        report = format!("{} -> {:?}", opname, ctx.value(ops[1]).ty.mem_kind);
+                    }
+                }
+            }
+            println!("BISECT {name:55} {report}");
         }
+        return;
+    }
+    let after = std::env::var("GQA8_AFTER").is_ok();
+    for entry in build_vpuip_default_hw_pipeline_40xx(&Arch40xxDefaultHwOptions::default()) {
+        let is_ce = entry.name() == "VPUIP.ConvertExpand";
         let mut e = entry;
         let _ = e.run(&mut ctx, &pc);
-    }
-    for o in ctx.walk_block(ctx.module_block()) {
-        let d = ctx.op(o).name.clone();
-        if d.op.contains("Expand") || d.op.contains("expand") {
-            let in_ty = ctx.value_type(ctx.op(o).operands[0]).clone();
-            let out_ty = ctx.value_type(ctx.op(o).results[0]).clone();
-            println!(
-                "EXPAND {}.{:?} in={:?} {:?} out={:?} {:?} loc={}",
-                d.dialect,
-                d.op,
-                in_ty.mem_kind,
-                in_ty.shape.raw(),
-                out_ty.mem_kind,
-                out_ty.shape.raw(),
-                ctx.op(o).loc.clone().unwrap_or_default()
-            );
+        if is_ce && after {
+            break;
         }
     }
-    // also: any op whose loc mentions expand (the concat-view chain if
-    // ConvertExpand already ran earlier than the named entry)
-    for o in ctx.walk_block(ctx.module_block()) {
+    let ops = ctx.walk_block(ctx.module_block());
+    let mut n_expand = 0;
+    let mut n_copy = 0;
+    let mut n_concat = 0;
+    for &o in &ops {
+        let name = ctx.op(o).name.to_string();
         let loc = ctx.op(o).loc.clone().unwrap_or_default();
-        if loc.contains("expand_copy") {
+        if name == "VPUIP.Expand" {
+            n_expand += 1;
+        }
+        if name == "VPUIP.Copy" && loc.contains("expand") {
+            n_copy += 1;
             println!(
-                "COPY-CHAIN {}.{:?} loc={}",
-                ctx.op(o).name.dialect,
-                ctx.op(o).name.op,
-                loc
+                "XCOPY operands {:?}",
+                ctx.op(o)
+                    .operands
+                    .iter()
+                    .map(|&v| format!("{:?}", ctx.value(v).ty.mem_kind))
+                    .collect::<Vec<_>>()
             );
         }
+        if name == "VPUIP.ConcatView" && loc.contains("as_convolution") {
+            n_concat += 1;
+        }
+    }
+    // the concat chains: who consumes the expanded buffers (the
+    // reference's NCE takes the padded filter straight from DDR)
+    for &o in &ops {
+        if ctx.op(o).name == OpName::new("VPUIP", "ConcatView") {
+            let loc = ctx.op(o).loc.clone().unwrap_or_default();
+            if !loc.contains("as_convolution") {
+                continue;
+            }
+            let res = ctx.op(o).results[0];
+            let users = ctx.users(res);
+            let user_desc = users
+                .iter()
+                .map(|&u| {
+                    format!(
+                        "{}.{:?}@{:?}->{:?}",
+                        ctx.op(u).name.dialect,
+                        ctx.op(u).name.op,
+                        ctx.value(ctx.op(u).operands[0]).ty.mem_kind,
+                        ctx.op(u).operands.get(1).map(|&v| ctx.value(v).ty.mem_kind)
+                    )
+                })
+                .collect::<Vec<_>>();
+            println!("CONCAT loc={loc} users={user_desc:?}");
+        }
+    }
+    println!("COUNTS expand={n_expand} expand-copies={n_copy} concat={n_concat}");
+    let mut touched = Vec::new();
+    for &o in &ops {
+        let loc = ctx.op(o).loc.clone().unwrap_or_default();
+        if loc.contains("expand_copy") || loc.contains("expand_subview") {
+            touched.push(o);
+        }
+    }
+    for o in touched {
+        let name = ctx.op(o).name.to_string();
+        let ops = ctx.op(o).operands.clone();
+        let mut parts = Vec::new();
+        for &v in &ops {
+            let def = ctx.defining_op(v);
+            let defn = def.map(|d| ctx.op(d).name.to_string()).unwrap_or_default();
+            parts.push(format!(
+                "{:?}@{:?}<-{defn}",
+                ctx.value(v).ty.mem_kind,
+                ctx.value(v).ty.shape.raw()
+            ));
+        }
+        println!(
+            "XBUF {name} loc={} operands [{}]",
+            ctx.op(o).loc.clone().unwrap_or_default(),
+            parts.join(", ")
+        );
     }
 }
 

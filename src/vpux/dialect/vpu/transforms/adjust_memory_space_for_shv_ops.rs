@@ -70,6 +70,15 @@ const SOFTWARE_LAYER_OPS: &[&str] = &[
     "Concat",
     "StridedSlice",
     "Convert",
+    // GQA8 RECONCILE: the reference's SoftwareLayerOpModel attach list
+    // (dialect/VPUIP/IR/ops.cpp:795-905) carries VPU::ScatterUpdate —
+    // the gqa KV-cache scatters. Without the arm the scatter operands
+    // stayed DDR-rooted: AddCopyBetweenSWKernelsAndNetworkIO then
+    // inserted the THREE as_reshaped ddr_copy NNDMAs the golden does
+    // NOT carry (the reference's scatter inputs are the input-N-CMX
+    // copies, ops 5/6/7 of the pinned schedule), and the qk_matmul
+    // pad chain's source space diverged downstream.
+    "ScatterUpdate",
 ];
 
 /// The SwIoDmaOpInterface members (VPU/ops/base.td:60-72; the corpus
