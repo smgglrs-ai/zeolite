@@ -358,8 +358,10 @@ fn zdec2_translated_stage_deltas() {
             // the two layers' conv/ShapeCast/AR chains are structurally
             // identical — one AR + one Reorder + one ShapeCast merge per
             // layer pair (the AR-pair symmetry PAR's moves create).
+            // RE-PINNED (zdec4, the AR layout model): the pv unlock's
+            // −2 Reorders carry through (22->21).
             assert_eq!(
-                d, "IE.AffineReshape: 24->23, IE.Reorder: 24->23, IE.ShapeCast: 11->8",
+                d, "IE.AffineReshape: 24->23, IE.Reorder: 22->21, IE.ShapeCast: 11->8",
                 "zdec2 AdjustLayout tail CSE delta"
             );
         } else if s.name.contains("tail canonicalizer") {
@@ -491,8 +493,17 @@ fn zdec2_translated_stage_deltas() {
             // same pre-existing drift as the PAR pin above): the merged
             // fold surface nets AR 35->24 entering this pass (the −4
             // wrap-AR elimination at the PAR position carries through).
+            // RE-PINNED (zdec4 session, the AR layout model): with
+            // AffineReshapeDimsOrderOpModelForSW translated, the pv
+            // filter_reshape ARs propagate the pre-Reorder order
+            // (ReorderWithLayer, the 2026-12-01 pv-chain unlock) — the
+            // 2 transpose_in Reorders (one per layer) no longer survive,
+            // and their reorder_out products fuse with the convs'
+            // reorder_in_1: Reorder 56->22 (was 56->24), AR/ShapeCast
+            // unchanged. The reference's own AFTER pair (tree 101_395)
+            // shows the same single-Reorder pv chain.
             assert_eq!(
-                d, "IE.AffineReshape: 35->24, IE.Reorder: 56->24, IE.ShapeCast: 0->11",
+                d, "IE.AffineReshape: 35->24, IE.Reorder: 56->22, IE.ShapeCast: 0->11",
                 "zdec2 optimize-reorders delta"
             );
         } else if s.name.contains("adjust-layouts") {
@@ -548,7 +559,11 @@ fn zdec2_translated_stage_deltas() {
         ("IE.Gather", 1),
         ("IE.Multiply", 2),
         ("IE.PermuteCast", 6),
-        ("IE.Reorder", 23),
+        // RE-PINNED (zdec4, the AR layout model): 23->21 — the 2 pv
+        // transpose_in Reorders are absorbed by the AR propagation (the
+        // 2026-12-01 pv-chain unlock, ReorderWithLayer on the
+        // filter_reshape AR)
+        ("IE.Reorder", 21),
         ("IE.RoPE", 4),
         ("IE.SoftMax", 2),
         ("IE.Split", 2),

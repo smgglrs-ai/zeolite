@@ -217,9 +217,20 @@ impl StrategyTargets {
                 }
             }),
         );
-        // :52-59 — the pools
+        // :52-59 — the pools (the IE.MaxPool root = the reference's
+        // IE::MaxPoolOp; the MaxPool8 twin = the substrate importer's
+        // legacy name — see MaxPoolToNCE's registration)
         target.add_dynamic_op(
             IE_MAX_POOL(),
+            Box::new(
+                |c, op, _| match vpu_is::nce_max_pool_is_supported_ie(c, op, true, true) {
+                    Ok(b) => !b,
+                    Err(_) => false,
+                },
+            ),
+        );
+        target.add_dynamic_op(
+            OpName::new("IE", "MaxPool"),
             Box::new(
                 |c, op, _| match vpu_is::nce_max_pool_is_supported_ie(c, op, true, true) {
                     Ok(b) => !b,
@@ -697,7 +708,14 @@ fn transpose_output(
 }
 
 /// `MaxPoolToNCE` (convert_IE_to_VPU_NCE.cpp:615-688).
-struct MaxPoolToNCE;
+struct MaxPoolToNCE {
+    /// the reference matches `IE::MaxPoolOp` only; the substrate's ONNX
+    /// importer emits the legacy `IE.MaxPool8` name for the same op (the
+    // MNIST/GQA RECONCILE: the mnist-12 ONNX pools carry MaxPool8 on
+    /// this substrate; the reference's own frontend emits IE.MaxPool —
+    /// both roots route here)
+    root: OpName,
+}
 
 impl ConversionPattern for MaxPoolToNCE {
     fn name(&self) -> &'static str {
@@ -707,7 +725,7 @@ impl ConversionPattern for MaxPoolToNCE {
         "conversion/passes/IE2VPU/convert_IE_to_VPU_NCE.cpp:615-688"
     }
     fn root_op(&self) -> Option<OpName> {
-        Some(IE_MAX_POOL())
+        Some(self.root.clone())
     }
     fn match_and_rewrite(
         &self,
@@ -775,7 +793,17 @@ fn pool_to_nce(
     // The AveragePool new-format avgFactor folding (:734-757) is
     // new-format-only — dead on the 40XX legacy resolution.
     let out_ty = ctx.value(od.results[0]).ty.clone();
-    let kernel = int_array(ctx, op, "kernel");
+    // the IE pools' kernel attr: "kernel" on the substrate's MaxPool8
+    // (the importer form), "kernel_size" on IE.MaxPool (the CMTO's
+    // createIdentityMaxPool product, IE::MaxPoolOp::kernelSize)
+    let kernel = {
+        let k = int_array(ctx, op, "kernel");
+        if k.is_empty() {
+            int_array(ctx, op, "kernel_size")
+        } else {
+            k
+        }
+    };
     let strides = int_array(ctx, op, "strides");
     let mut pad = int_array(ctx, op, "pads_begin");
     pad.extend(int_array(ctx, op, "pads_end"));
@@ -1013,7 +1041,15 @@ impl Pass for ConvertIEToVPUNCEPass {
                 // addPatterns :78-85 order
                 Box::new(ConvToNCE),
                 Box::new(DepthConvToNCE),
-                Box::new(MaxPoolToNCE),
+                // :78-85 registers MaxPoolToNCE<IE::MaxPoolOp> — the
+                // IE.MaxPool root; the MaxPool8 twin covers the
+                // substrate importer's legacy name
+                Box::new(MaxPoolToNCE {
+                    root: OpName::new("IE", "MaxPool"),
+                }),
+                Box::new(MaxPoolToNCE {
+                    root: OpName::new("IE", "MaxPool8"),
+                }),
                 Box::new(AveragePoolToNCE),
                 Box::new(PermuteQuantizeToNCEPermute),
                 Box::new(MatMulToNCE),

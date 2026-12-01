@@ -218,12 +218,13 @@ fn zdec2_nce_workloads_match_the_reference_dump_extents() {
             full_extent += 1;
         }
     }
-    // 21 NCE ops today (the 2 MaxPools remain VPU.MaxPool on the
-    // substrate — the IE-tail pv-chain divergence, the recorded
-    // remainder; the reference has 23)
+    // 23 NCE ops now (zdec4, the 2026-12-01 pv-chain round: the 2
+    // IE.MaxPools convert at 24 — MaxPoolToNCE's root corrected to the
+    // reference's IE::MaxPoolOp) — THE REFERENCE'S OWN DefaultHW-exit
+    // composition (17 conv + 4 eltwise + 2 NCE.MaxPool)
     assert_eq!(
-        nce, 21,
-        "the DefaultHW-exit NCE count (the recorded divergence)"
+        nce, 23,
+        "the DefaultHW-exit NCE count (the reference's own 23)"
     );
     assert_eq!(
         full_extent, nce,

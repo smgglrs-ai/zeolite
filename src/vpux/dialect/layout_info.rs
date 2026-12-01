@@ -359,6 +359,15 @@ pub enum OpLayoutModel {
         sw: Option<StaticModel>,
         hw: StaticModel,
     },
+    /// `AffineReshapeDimsOrderOpModelForSW` (layout_utils.hpp:427-440,
+    /// attached to IE::AffineReshapeOp at NPU37XX layout_info.cpp:836) —
+    /// the op-reading model: `VPU::inferAffineReshapeLayoutInfo`
+    /// (layout_utils.cpp:403-416) → `Const::inferAffineReshapeOutputLayout`
+    /// (const/utils/affine_reshape.cpp:130-171). Landed with the zdec2
+    /// pv-chain unlock (the 2026-12-01 session): the model's absence made
+    /// ReorderWithLayer decline on the pv filter_reshape AR, leaving the
+    /// rank-2 MemPermute chain that blocked MaxPool→NCE.
+    AffineReshape,
 }
 
 /// `LayoutInfoOpModelForHW::canBeExecutedOnNCE` (layout_utils.hpp:100-118)
@@ -370,6 +379,27 @@ pub fn infer_layout_info(
     info: &mut LayerLayoutInfo,
 ) -> Result<(), String> {
     match model {
+        // VPU::inferAffineReshapeLayoutInfo (layout_utils.cpp:403-416)
+        OpLayoutModel::AffineReshape => {
+            // the dim_mapping attr (op->getAttr(dim_mapping), :404-406)
+            let dim_mapping = super::ie::ar_dim_mapping(ctx, op)?;
+            let in_order = info.get_input(0);
+            // Const::inferAffineReshapeOutputLayout
+            // (const/utils/affine_reshape.cpp:130-171 — the canonicalizer
+            // module carries the translation)
+            let Some(out_order) =
+                crate::vpux::passes::canonicalizer::infer_affine_reshape_output_layout(
+                    &in_order.to_permutation(),
+                    &dim_mapping,
+                )
+            else {
+                // :411-413 — no inferable output layout: the default
+                fill_default_layout_info(info)?;
+                return Ok(());
+            };
+            info.set_input(0, in_order)?;
+            info.set_output(0, out_order)
+        }
         OpLayoutModel::Static(m) => m.infer(info),
         OpLayoutModel::Hw { sw, hw } => {
             // canBeExecutedOnNCE: ReferenceSW mode short-circuits to the SW
@@ -442,16 +472,18 @@ pub const SPECIALIZED_MODELS_NOT_TRANSLATED: &[&str] = &[
     "IE.ReduceMin",        // :832
     "IE.ReduceL1",         // :833
     "IE.ReduceL2",         // ReduceL2DimsOrderOpModelForSW (:834, hpp:392-421)
-    "IE.AffineReshape",    // AffineReshapeDimsOrderOpModelForSW (:836, layout_utils.cpp:403-416)
-    "IE.Squeeze",          // SqueezeUnsqueezeDimsOrderOpModelForSW (:842, layout_utils.cpp:585-679)
-    "IE.Unsqueeze",        // :843
-    "IE.RegionYolo",       // RegionYoloDimsOrderOpModelForSW (:845, layout_utils.cpp:488-497)
-    "IE.TopK",             // TopKSameInOutDimsOrderOpModelForSW (:838, hpp:672-690)
-    "IE.LSTMSequence",     // LSTMSequenceDimsOrderOpModel (:761, layout_utils.cpp:514-547)
-    "IE.Interpolate",      // InterpolateDimsOrderOpModelForSW (:895, layout_utils.cpp:450-465)
-    "IE.Roll",             // RollDimsOrderOpModelForSW (:907, layout_utils.cpp:803-806)
-    "IE.YuvToRgb",         // YuvToRgbDimsOrderOpModel_NHWC (:810, layout_utils.cpp:222-230)
-    "IE.FlashSDPA",        // FlashSDPADimsOrderOpModel (:849, hpp:507-562)
+    // "IE.AffineReshape" — AffineReshapeDimsOrderOpModelForSW (:836,
+    // layout_utils.cpp:403-416) TRANSLATED (OpLayoutModel::AffineReshape,
+    // the zdec2 pv-chain unlock)
+    "IE.Squeeze", // SqueezeUnsqueezeDimsOrderOpModelForSW (:842, layout_utils.cpp:585-679)
+    "IE.Unsqueeze", // :843
+    "IE.RegionYolo", // RegionYoloDimsOrderOpModelForSW (:845, layout_utils.cpp:488-497)
+    "IE.TopK",    // TopKSameInOutDimsOrderOpModelForSW (:838, hpp:672-690)
+    "IE.LSTMSequence", // LSTMSequenceDimsOrderOpModel (:761, layout_utils.cpp:514-547)
+    "IE.Interpolate", // InterpolateDimsOrderOpModelForSW (:895, layout_utils.cpp:450-465)
+    "IE.Roll",    // RollDimsOrderOpModelForSW (:907, layout_utils.cpp:803-806)
+    "IE.YuvToRgb", // YuvToRgbDimsOrderOpModel_NHWC (:810, layout_utils.cpp:222-230)
+    "IE.FlashSDPA", // FlashSDPADimsOrderOpModel (:849, hpp:507-562)
 ];
 
 /// The model attached to `name`, or None when the op does not implement
@@ -460,6 +492,10 @@ pub const SPECIALIZED_MODELS_NOT_TRANSLATED: &[&str] = &[
 pub fn ie_op_layout_model(name: &OpName) -> Option<OpLayoutModel> {
     use StaticModel as M;
     let n = name.to_string();
+    // AffineReshapeDimsOrderOpModelForSW (:836) — the op-reading model
+    if n == "IE.AffineReshape" {
+        return Some(OpLayoutModel::AffineReshape);
+    }
     Some(match n.as_str() {
         // ---- the SameAnyDimsOrderOpModelForSW family (:679-749) ----
         "IE.Convert"

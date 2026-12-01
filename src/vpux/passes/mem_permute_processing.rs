@@ -899,10 +899,10 @@ fn create_identity_max_pool(
 }
 
 /// permute_to_pool_utils.cpp:129-268 `isLegalConvertToPool` — the
-/// corpus surface (f16, static, N-first mem_perm, the aligned-IC arm;
-/// the quantized/sub-byte/Expand-parent/NHCW-benefit arms are vacuous
-/// on this corpus — no quant types, no Expand parents, the 2 pv MPs are
-/// NWHC-class not NHCW).
+/// corpus surface (f16, static, N-first mem_perm, the NHCW-benefit
+/// gate, the aligned-IC arm; the quantized/sub-byte/Expand-parent/
+/// Attention-Slice arms are vacuous on this corpus — no quant types,
+/// no Expand/Attention parents).
 fn is_legal_convert_to_pool(in_ty: &NdType, out_ty: &NdType, mem_perm: &DimsOrder) -> bool {
     let in_mem: Vec<i64> = in_ty.mem_shape().to_vec();
     let perm: Vec<i64> = (0..mem_perm.num_dims())
@@ -921,6 +921,20 @@ fn is_legal_convert_to_pool(in_ty: &NdType, out_ty: &NdType, mem_perm: &DimsOrde
     match out_ty.elem_type {
         crate::vpux::ir::types::ElemType::F16 => {}
         _ => return false,
+    }
+    // :203-211 — the NHCW-benefit gate: an NHCW mem_perm below the
+    // PERMUTE_TO_POOLING_THRESHOLD (permute_to_pool_utils.hpp:19,
+    // 32*16*224) stays on the DMA route. LANDED with the zdec2 pv-chain
+    // round: the rope_q MemPermutes ([1,8,2,64], 1024 elems) are
+    // NHCW-class and the reference keeps them MemPermutes — the old
+    // "vacuous on this corpus" note pre-dated the AR layout model (the
+    // pv flip exposed them to this gate).
+    if *mem_perm == DimsOrder::NHCW {
+        const PERMUTE_TO_POOLING_THRESHOLD: i64 = 32 * 16 * 224;
+        let total: i64 = in_ty.shape.raw().iter().product();
+        if total < PERMUTE_TO_POOLING_THRESHOLD {
+            return false;
+        }
     }
     // :213-226 — the pool input under NHWC: N must be 1
     let target_order = get_nhwc_output_layout(mem_perm);
