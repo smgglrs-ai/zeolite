@@ -3004,3 +3004,13 @@ closing session:
   untouched. The merged master's unresolved TRANSLATION_PLAN.md
   conflict markers (the stage28-mnist/zdec2 entries, both preserved)
   fixed this session.
+- **STAGE28-ZDEC3 COMMIT 4 (the NCEEltwise kernel-geometry fix)**: the
+  failing-member sweep surfaced SplitNCEOpsOntoWorkloads erroring on
+  zdec2's 4 NCEEltwise (kernel_size attr demanded where the reference
+  returns the NCEEltwiseOpModel CONSTANTS {1,1}/{1,1}/zero-pads —
+  nce_op_interfaces.hpp:71-88; pools read the attr, convs read the raw
+  filter shape); fixed — zdec2's run_to_nce state now crosses ALL 80
+  DefaultHW members with no loud stop (the wave-7 pin re-derived). The
+  full-route loud surface re-tabled: the 8 Concat-family no-op-proof
+  refinements, WrapVerticalFusionRegion's fires-then-identity form,
+  AdjustMemorySpaceForSHVOps' Convert-DMA arm (the 37-copy CMX owner).

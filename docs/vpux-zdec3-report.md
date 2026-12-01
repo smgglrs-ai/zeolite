@@ -147,7 +147,32 @@ vpux_gate_check` 5/5).
 - The goldens are READ-ONLY and untouched; every refdump this session
   wrote only under ~/.cache/zeolite/refdump/.
 
-No regression at every commit: all suites green (20 test binaries, 866
-lib tests), fmt clean, `zeolite blob` sha256
-795525b2f699354495325f8232216045608c064dcd60e1f0627be7401ec46c96
-unchanged, rope + m4 byte gates green.
+## (e) ADDENDUM (commit 4) — the NCEEltwise kernel-geometry fix
+
+A failing-member sweep of the full oracle route surfaced a real
+substrate bug the per-class inventories had papered over:
+**SplitNCEOpsOntoWorkloads errored on zdec2's 4 NCEEltwise ops**
+("has no kernel_size"). The reference NEVER reads a kernel attr for
+eltwise — `NCEEltwiseOpModel`
+(include/.../interfaces/nce_op_interfaces.hpp:71-88) returns the
+interface CONSTANTS {1,1}/{1,1}/zero-pads (same for NCEReduce; only
+the pool model reads the attr; the conv-like model reads the raw
+filter shape). Fixed in `kernel_geometry` (with a GQA/MNIST RECONCILE
+note — the shared file's mnist-era form demanded the attr).
+
+**THE FLIP**: zdec2's `run_to_nce` state (the wave-7 gate's entry —
+ConvertLayers2VPU blocked, no VPU.Concat) now crosses ALL 80 DefaultHW
+members with NO loud stop (the wave-7 pin re-derived). On the FULL
+oracle route (with the Concat unlock) the remaining loud members —
+the 26-line swallow convention, the recorded refinement surface — are:
+
+| members | the owner |
+|---|---|
+| 2/15/36/63/64/66/68/76 (ConcatRepeatingBlocksOutlining, OptimizeConcat#1/2/3, OptimizeSharedInputCopyForConcat, CMXConcat, MoveReflectPadToCMX, LegalizeDynamicShapeConcatForSWLayers) | the "no VPU.Concat in the corpus" no-op predicates pre-date the zdec2 EAC unlock — the reference's REAL decline conditions (the dump pairs prove the no-ops on zdec2's 2 static_offsets Concats) are the named refinement |
+| 40 WrapVerticalFusionRegion | the net-identity family (verified this session — the wrap fires, nets to identity; the no-op-proof mechanism cannot express fires-then-identity) |
+| 78 AdjustMemorySpaceForSHVOps | the embedding si32→i64 Convert's DMA arm (adjust_memory_space_for_shv_ops.cpp:98-100) — the same owner as the 37-copy CMX family |
+
+No regression at every commit: all suites green (20 test binaries),
+fmt clean, `zeolite blob` sha256 795525b2…c96 unchanged, rope + m4
+byte gates green, goldens untouched.
+
