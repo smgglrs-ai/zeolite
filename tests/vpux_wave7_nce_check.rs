@@ -880,34 +880,14 @@ fn stage_2a_expansion_flips_the_nce_no_op() {
                 // word is the IEEE754 f32 bits of the folded per-channel
                 // bias value (arch37xx getBias -> toHex). The check: the
                 // table's bias words either are all zero, or match one of
-                // the module's [1,OC,1,1] f16 consts entry-for-entry (the
-                // expanded bias const the expansion materialized).
-                let f16_to_f32 = |h: u16| -> f32 {
-                    let sign = ((h >> 15) & 1) as u32;
-                    let exp = ((h >> 10) & 0x1f) as u32;
-                    let man = (h & 0x3ff) as u32;
-                    match (exp, man) {
-                        (0, 0) => f32::from_bits(sign << 31),
-                        (0, m) => {
-                            let mut e32 = -1i32;
-                            let mut mm = m;
-                            while mm & 0x400 == 0 {
-                                mm <<= 1;
-                                e32 += 1;
-                            }
-                            f32::from_bits(
-                                (sign << 31)
-                                    | (((127 - 15 - e32) as u32) << 23)
-                                    | ((mm & 0x3ff) << 13),
-                            )
-                        }
-                        (0x1f, 0) => f32::from_bits(sign << 31 | 0x7f80_0000),
-                        (0x1f, _) => f32::from_bits(sign << 31 | 0x7f80_0000 | (man << 13)),
-                        _ => f32::from_bits(
-                            (sign << 31) | (((exp as i32 - 15 + 127) as u32) << 23) | (man << 13),
-                        ),
-                    }
-                };
+                // the module's [1,OC,1,1] f16 consts entry-for-entry.
+                // STAGE30-MNIST6 RE-PIN: the expanded bias const carries
+                // its f32 STORAGE (the folded cast's moveBuffer form) —
+                // the bias read is `getValues<float>` over the storage
+                // (nce_sparsity.cpp:43+88), so the table's word-3 carries
+                // the UN-ROUNDED f32 bits (the golden mnist-12's own KG
+                // word-3, byte-proven); the old f16-pair reading pinned
+                // the pre-storage-model form.
                 let all_zero = (0..oc).all(|e| word(e, 3) == 0);
                 if !all_zero {
                     // find the matching [1,OC,1,1] f16 const
@@ -928,12 +908,17 @@ fn stage_2a_expansion_flips_the_nce_no_op() {
                         else {
                             continue;
                         };
-                        if bytes.len() < oc * 2 {
+                        if bytes.len() < oc * 4 {
                             continue;
                         }
                         let ok = (0..oc).all(|e| {
-                            let h = u16::from_le_bytes([bytes[2 * e], bytes[2 * e + 1]]);
-                            word(e, 3) == f16_to_f32(h).to_bits()
+                            let f = u32::from_le_bytes([
+                                bytes[4 * e],
+                                bytes[4 * e + 1],
+                                bytes[4 * e + 2],
+                                bytes[4 * e + 3],
+                            ]);
+                            word(e, 3) == f
                         });
                         if ok {
                             matched = true;

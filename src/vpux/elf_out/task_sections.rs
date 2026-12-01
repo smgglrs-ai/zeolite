@@ -158,7 +158,34 @@ const BIT_ORD: u64 = 28;
 const BIT_BARRIER_EN: u64 = 29;
 const BIT_MEMSET_EN: u64 = 30;
 const BIT_ATP_EN: u64 = 31;
+const BIT_CONVERSION_CFG: u64 = 39; // 3 bits
 const BIT_HWP_ID_EN: u64 = 48;
+
+/// vpu_dma_hw_40xx.h:116-121 — DMA_DATA_CONV_FP32_FP16 = 3 (enum 2 is
+/// NA).
+const DMA_DATA_CONV_FP32_FP16: u64 = 3;
+
+/// reduceWaitMaskTo8bit (ELF/utils/utils.cpp:188-204): group = the
+/// 1-based byte index of the lowest nonzero byte of the 64-bit wait
+/// mask, mask = that byte — the "deprecated_pad" word the invariant
+/// tail / SHV invocation carry
+/// (lowerToRegBarrierCfgOpWithDPUInvariantParent,
+/// lower_to_registers.hpp:751-756). Pinned against the oracle
+/// conv-relu-pool-conv blob AND the golden mnist-12 (inv0 waits id 6
+/// -> 0x4001, inv1 id 5 -> 0x2001, inv2 id 4 -> 0x1001, inv3 id 3 ->
+/// 0x801, inv4 id 2 -> 0x401; the SHV invocation waits id 0 -> 0x101).
+fn reduce_wait_mask(m: u64) -> u64 {
+    let mut group = 0u64;
+    let mut mask = 0u64;
+    for (g, byte) in m.to_le_bytes().iter().enumerate() {
+        if *byte != 0 {
+            group = (g + 1) as u64;
+            mask = *byte as u64;
+            break;
+        }
+    }
+    (mask << 8) | group
+}
 
 /// dma_composer.cpp:246-262 — the config word every NNDMA/SyncDMA
 /// descriptor carries: barrier_en=1, atp_en=1, bursts 15/15, arb_qos
@@ -502,6 +529,10 @@ struct DmaTaskFields {
     num_dim: u64,
     out_of_order: bool,
     memset_en: bool,
+    /// dma_cfg_fields_conversion_cfg (dma_composer.cpp:33-51
+    /// setDMAConversionMode): F32->F16 cross-type transfers carry
+    /// DMA_DATA_CONV_FP32_FP16; 0 otherwise.
+    conversion_cfg: u64,
     width: u32,
     wait: Vec<ValueId>,
     update: Vec<ValueId>,
@@ -587,8 +618,13 @@ fn dma_transaction_pattern(ctx: &IrContext, v: ValueId) -> (Vec<u64>, Vec<u64>) 
 /// addresses are relocations (the golden: rela.task.dma.*.symtab[...]).
 fn compose_dma_task(ctx: &IrContext, f: &DmaTaskFields) -> ([u8; 224], AddrSymbol, AddrSymbol) {
     let mut b = [0u8; 224];
-    // transaction cfg (:246-262, :313-316)
-    b[16..24].copy_from_slice(&compose_cfg(f.num_dim, f.out_of_order, f.memset_en).to_le_bytes());
+    // transaction cfg (:246-262, :313-316) + the data-format conversion
+    // (:33-51 setDMAConversionMode — the cross-type F32->F16 transfer
+    // carries DMA_DATA_CONV_FP32_FP16 in dma_cfg_fields_conversion_cfg,
+    // bits 39-41)
+    let mut cfg = compose_cfg(f.num_dim, f.out_of_order, f.memset_en);
+    cfg |= f.conversion_cfg << BIT_CONVERSION_CFG;
+    b[16..24].copy_from_slice(&cfg.to_le_bytes());
     // width (dma_transaction.cpp:66-67 — srcDimSizes[0]/dstDimSizes[0];
     // not programmed for compression, which the corpus never sets) +
     // the 2-D transaction words (dma_composer.cpp:245-267 —
@@ -758,14 +794,10 @@ fn collect_constant_slots(
         if slots.contains_key(&c) {
             continue;
         }
-        let Some(bytes) = ctx
-            .get_attr(c, "content_bytes")
-            .or_else(|| ctx.get_attr(c, "content"))
-            .and_then(|a| match a {
-                crate::vpux::ir::Attribute::Bytes(b) => Some(b.clone()),
-                _ => None,
-            })
-        else {
+        // the const's bytes at its FINAL element type — the folded-cast
+        // consts (Content::moveBuffer) materialize here (getValues<
+        // type.elem>)
+        let Some(bytes) = crate::vpux::dialect::ie::const_bytes_at_type(ctx, c) else {
             continue;
         };
         let slot = (data.len() + 63) / 64 * 64;
@@ -868,6 +900,7 @@ pub fn emit_task_sections(ctx: &IrContext) -> Result<TaskSections, String> {
                     num_dim: 0,
                     out_of_order: ooo[i],
                     memset_en: true,
+                    conversion_cfg: 0,
                     width: 0,
                     width_dst: 0,
                     src_dim1: 0,
@@ -918,10 +951,44 @@ pub fn emit_task_sections(ctx: &IrContext) -> Result<TaskSections, String> {
                 };
                 let (sw, sc, ss) = (inner(&sdims), count(&sdims), line(&sstrides, &sdims));
                 let (dw, dc, ds) = (inner(&ddims), count(&ddims), line(&dstrides, &ddims));
+                // setDMAConversionMode (dma_composer.cpp:33-51): a
+                // cross-type non-quantized FLOAT transfer with F32 src
+                // and F16 dst carries DMA_DATA_CONV_FP32_FP16 (the dst
+                // total must be half the src — the head ConvertDMA's
+                // f32->f16 form; the totals over the transaction
+                // patterns, the strided dst side's innermost width
+                // alone is not the size). The reference THROWS on any
+                // other cross-type pair — unreachable on its own
+                // chains; the non-float mismatches our gqa chain
+                // carries (F16 -> I64 view artifacts, the recorded
+                // chain divergence) are not conversions and keep cfg 0.
+                let src_elem = ctx.value(src).ty.elem_type;
+                let dst_elem = ctx.value(dst).ty.elem_type;
+                let mut conversion_cfg = 0u64;
+                if src_elem != dst_elem && src_elem.is_float() && dst_elem.is_float() {
+                    let src_total = sw as u64 * sc.max(1) as u64;
+                    let dst_total = dw as u64 * dc.max(1) as u64;
+                    if src_elem == ElemType::F32 && dst_elem == ElemType::F16 {
+                        assert_eq!(
+                            src_total,
+                            dst_total * 2,
+                            "Source and destination length do not match (dma_composer.cpp:48-49)"
+                        );
+                        conversion_cfg = DMA_DATA_CONV_FP32_FP16;
+                    } else if src_elem == ElemType::F32 && dst_elem == ElemType::BF16 {
+                        unimplemented!("DMA_DATA_CONV_FP32_BF16 (dma_composer.cpp:42-44)");
+                    } else {
+                        panic!(
+                            "Unsupported DMA data conversion (dma_composer.cpp:45-46): \
+                             {src_elem:?} -> {dst_elem:?}"
+                        );
+                    }
+                }
                 specs.push(Spec::Real(DmaTaskFields {
                     num_dim: sdims.len().max(ddims.len()) as u64 - 1,
                     out_of_order: ooo[i],
                     memset_en: false,
+                    conversion_cfg,
                     width: sw,
                     width_dst: dw,
                     src_dim1: sc,
@@ -1531,7 +1598,12 @@ fn emit_dpu_tasks(
             own_variant_addr: variant_addr,
             wait_mask_lo: wait_lo,
             post_mask_lo: post_lo,
-            deprecated_pad: 0x401,
+            // the invariant tail's group/mask word: the task's own
+            // 8-bit-reduced wait mask (reduceWaitMaskTo8bit,
+            // ELF/utils/utils.cpp:188-204 — pinned against the golden
+            // mnist-12: inv0 waits id 6 -> 0x4001, inv1 -> 0x2001, inv2
+            // -> 0x1001, inv3 -> 0x801, inv4 -> 0x401)
+            deprecated_pad: reduce_wait_mask(wait_lo),
             // THE VARIANT CHAIN (dpu_variant_rewriter.cpp:68-70 +
             // VPUMI40XX2VPUASM dpu_variant_rewriter.cpp:19-30): the
             // variant's NextLink (the previousTask chain the VPUMI40XX
@@ -1840,13 +1912,7 @@ fn emit_dpu_tasks(
                     let src = ctx.op(def).operands[0];
                     let c = ctx.defining_op(src)?;
                     if ctx.op(c).name.to_string() == "const.Declare" {
-                        return match ctx
-                            .get_attr(c, "content_bytes")
-                            .or_else(|| ctx.get_attr(c, "content"))
-                        {
-                            Some(crate::vpux::ir::Attribute::Bytes(b)) => Some(b.clone()),
-                            _ => None,
-                        };
+                        return crate::vpux::dialect::ie::const_bytes_at_type(ctx, c);
                     }
                     return None;
                 } else {
@@ -1875,26 +1941,15 @@ fn emit_dpu_tasks(
                         if ctx.op(c).name.to_string() != "const.Declare" {
                             return None;
                         }
-                        match ctx
-                            .get_attr(c, "content_bytes")
-                            .or_else(|| ctx.get_attr(c, "content"))
-                        {
-                            Some(crate::vpux::ir::Attribute::Bytes(b)) => {
-                                bytes.extend_from_slice(b)
-                            }
-                            _ => return None,
+                        match crate::vpux::dialect::ie::const_bytes_at_type(ctx, c) {
+                            Some(b) => bytes.extend_from_slice(&b),
+                            None => return None,
                         }
                     }
                     return Some((bytes, true));
                 }
                 if ctx.op(src_def).name.to_string() == "const.Declare" {
-                    match ctx
-                        .get_attr(src_def, "content_bytes")
-                        .or_else(|| ctx.get_attr(src_def, "content"))
-                    {
-                        Some(crate::vpux::ir::Attribute::Bytes(b)) => Some((b.clone(), false)),
-                        _ => None,
-                    }
+                    crate::vpux::dialect::ie::const_bytes_at_type(ctx, src_def).map(|b| (b, false))
                 } else {
                     None
                 }
@@ -2007,9 +2062,9 @@ fn emit_act_kernel_invocations(ctx: &IrContext, shv_tasks: &[OpId]) -> (Vec<u8>,
         put_u64(&mut e, 40, wait_lo);
         put_u64(&mut e, 48, post_hi);
         put_u64(&mut e, 56, post_lo);
-        put_u64(&mut e, 64, 0x401); // the golden's verbatim deprecated word
-                                    // barriers_sched (+72): start_after/clean_after — 0 (the
-                                    // scheduling-barrier config the rope golden carries as 0)
+        put_u64(&mut e, 64, reduce_wait_mask(wait_lo)); // the 8-bit-reduced wait mask (the golden mnist's SHV invocation waits id 0 -> 0x101)
+                                                        // barriers_sched (+72): start_after/clean_after — 0 (the
+                                                        // scheduling-barrier config the rope golden carries as 0)
         put_u64(&mut e, 72, 0);
         put_u32(&mut e, 80, i as u32); // invo_index
         put_u32(&mut e, 84, 0); // invo_tile
@@ -2225,6 +2280,7 @@ mod tests {
             num_dim: 0,
             out_of_order: false,
             memset_en: false,
+            conversion_cfg: 0,
             width: 512,
             width_dst: 512,
             src_dim1: 0,

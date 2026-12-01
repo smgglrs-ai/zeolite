@@ -364,6 +364,21 @@ pub struct DpuTile {
     pub in_x: usize,
     pub in_h: usize,
     pub in_w: usize,
+    /// The workload's W window width (backInferPads over the full
+    /// output width, clipped to the tensor — W is never split). The
+    /// workload may read LESS than the input tensor's W: a strided
+    /// pool's last window column ends before the tensor edge (the
+    /// golden mnist pool2: tensor W 14, workload W 12).
+    pub win_w: usize,
+    /// The input TYPE's H — the extent the IDUInActivations word
+    /// carries (the task's input operand dims): the SLAB view height
+    /// when the layer is H-split (the per-slab tasks the reference's
+    /// tiling creates carry per-slab input views — the oracle blob's
+    /// own form), the TASK input tensor's H otherwise (the unsplit
+    /// task reads the full tensor even when the workload window is
+    /// smaller — the golden mnist pool2 carries tensor H 14 with a
+    /// 12-row workload window).
+    pub ts_h: usize,
     /// The tile's IDU pad counts (IDUPaddingOp -> lowerToRegIDUPaddingOp:
     /// 821-826): interior tiles carry 0 — the conv's global pads belong
     /// to the edge tiles only.
@@ -456,6 +471,18 @@ impl DpuConvSpec {
     pub fn tiles(&self) -> Vec<DpuTile> {
         let cap: usize = MAX_WORKLOAD_DIM;
         let (nh, th) = split_dim(self.out_h(), cap);
+        // the W workload window (backInferPads over the FULL output
+        // width — W is never split; the halo goes to the pad counts,
+        // the clipped extent to the workload width)
+        let (w_begin, w_end, w_before, w_after) = input_for_output_dim(
+            0,
+            self.out_w(),
+            self.kernel_w,
+            self.stride_x,
+            self.in_w,
+            self.pad_left,
+            self.pad_right,
+        );
         let mut tiles = Vec::with_capacity(nh);
         for hy in 0..nh {
             let oy = hy * th;
@@ -481,10 +508,12 @@ impl DpuConvSpec {
                 in_x: 0,
                 in_h: ie - iy,
                 in_w: self.in_w,
+                win_w: w_end - w_begin,
+                ts_h: if nh > 1 { ie - iy } else { self.in_h },
                 pad_up: pu,
-                pad_left: self.pad_left,
+                pad_left: w_before,
                 pad_down: pd,
-                pad_right: self.pad_right,
+                pad_right: w_after,
             });
         }
         tiles
@@ -783,11 +812,14 @@ pub fn gen_conv_invariant(
         kpc |= 1 << 22; // dw_wt_sp_ins (MAXPOOL arm)
     }
     r.kernel_pad_cfg = kpc;
-    // tensor_size: x=W_in, y=H_in of the SLAB's input window
-    // (IDUInActivationsOp, lower_to_registers.hpp:218-219 — the oracle's
-    // per-slab invariants carry the slab's extent, not the tensor's); z
-    // per DpuConvSpec::tensor_z.
-    r.tensor_size0 = (tile.in_w as u32) | ((tile.in_h as u32) << 14);
+    // tensor_size: x=W_in, y=H_in of the input the IDU reads — the
+    // task's input operand dims (IDUInActivationsOp over the task's
+    // input TYPE, lower_to_registers.hpp:218-219): the slab view when
+    // H-split (the oracle's per-slab invariants), the FULL input
+    // tensor otherwise — the golden mnist pool2 carries (14,14) while
+    // its workload window is 12x12 (the stride-3 pool's unread tail).
+    // z per DpuConvSpec::tensor_z.
+    r.tensor_size0 = (tile.in_w as u32) | ((tile.ts_h as u32) << 14);
     r.tensor_size1 = spec.tensor_z();
     r.tensor_start = 0; // CONV: the input reloc targets act_offset[0] (dpu.cpp:56-66)
                         // tensor_mode: wmode=amode=0 (FP16, VpuInputTensorDType::FP16=0),
@@ -960,7 +992,7 @@ pub fn gen_conv_variant(
     // placement is the invariant's act_offset (buffer offset), NOT a
     // coordinate — every slab of the real compiler's blobs carries
     // start 0 (probed: coordinate-based placement aborts the job).
-    r.workload_size0 = (tile.in_w as u32) | ((tile.in_h as u32) << 14);
+    r.workload_size0 = (tile.win_w as u32) | ((tile.in_h as u32) << 14);
     r.workload_size1 = align_up(spec.c_in.max(1), 16) as u32
         | ((tile.pad_up as u32) << 14)
         | ((tile.pad_left as u32) << 17)
@@ -2518,6 +2550,8 @@ mod tests {
                 in_x: 0,
                 in_h: 28,
                 in_w: 28,
+                win_w: 28,
+                ts_h: 28,
                 pad_up: 2,
                 pad_left: 2,
                 pad_down: 2,

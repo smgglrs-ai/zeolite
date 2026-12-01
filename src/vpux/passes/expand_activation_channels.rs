@@ -298,8 +298,23 @@ pub fn create_or_fold_expand(
     out_ty.shape = Shape(out_shape);
     if let Some(def) = rw.ctx.defining_op(input) {
         if rw.ctx.op(def).name == OpName::new("const", "Declare") {
+            // PadWithZeroAttr::transform pads the STORAGE bytes
+            // (transformations.cpp: memPermute/pad allocate at
+            // input.getStorageElemType()) — the folded-cast consts carry
+            // their source-element storage (see ie::create_or_fold_
+            // convert); the element stride and the propagated storage
+            // attr follow it.
+            let storage_elem = crate::vpux::dialect::ie::storage_elem_of(rw.ctx, def);
+            let expand_ty = match storage_elem {
+                Some(e) => {
+                    let mut t = in_ty.clone();
+                    t.elem_type = e;
+                    t
+                }
+                None => in_ty.clone(),
+            };
             if let Some(Attribute::Bytes(b)) = rw.ctx.get_attr(def, "content_bytes") {
-                if let Some(padded) = expand_content_bytes(&in_ty, &pads_begin, &pads_end, b) {
+                if let Some(padded) = expand_content_bytes(&expand_ty, &pads_begin, &pads_end, b) {
                     let new = rw.create_before(
                         anchor,
                         OpName::new("const", "Declare"),
@@ -313,10 +328,14 @@ pub fn create_or_fold_expand(
                     rw.ctx
                         .set_attr(new, "content_bytes", Attribute::Bytes(padded.clone()));
                     rw.ctx.set_attr(new, "content", Attribute::Bytes(padded));
+                    if let Some(e) = storage_elem {
+                        rw.ctx
+                            .set_attr(new, "storage_elem", Attribute::Str(e.name().to_string()));
+                    }
                     return rw.ctx.op(new).results[0];
                 }
             } else if let Some(Attribute::Bytes(b)) = rw.ctx.get_attr(def, "content") {
-                if let Some(padded) = expand_content_bytes(&in_ty, &pads_begin, &pads_end, b) {
+                if let Some(padded) = expand_content_bytes(&expand_ty, &pads_begin, &pads_end, b) {
                     let new = rw.create_before(
                         anchor,
                         OpName::new("const", "Declare"),
@@ -327,6 +346,10 @@ pub fn create_or_fold_expand(
                     rw.ctx
                         .set_attr(new, "content_bytes", Attribute::Bytes(padded.clone()));
                     rw.ctx.set_attr(new, "content", Attribute::Bytes(padded));
+                    if let Some(e) = storage_elem {
+                        rw.ctx
+                            .set_attr(new, "storage_elem", Attribute::Str(e.name().to_string()));
+                    }
                     return rw.ctx.op(new).results[0];
                 }
             }

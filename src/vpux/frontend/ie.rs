@@ -301,13 +301,29 @@ impl<'m, 'a> Importer<'m, 'a> {
             );
             let friendly_name =
                 (result.friendly_name != primary_name).then(|| result.friendly_name.clone());
+            // createTensorNamesAttr (IE.cpp:6388-6397): the node's
+            // output-tensor names, SORTED. For a Result the deserializer
+            // put the layer's output_names on the output tensor
+            // (xml_deserialize_util.cpp:1411-1419); when the attr is
+            // absent the input tensor's names are inherited
+            // (add_not_parameter_names — the producer's output-port
+            // names).
+            let mut tensor_names = match &result.output_names {
+                Some(n) => n.clone(),
+                None => producer
+                    .output_ports
+                    .get(out_ordinal)
+                    .and_then(|p| p.names.clone())
+                    .unwrap_or_default(),
+            };
+            tensor_names.sort();
             self.output_infos.push(DataInfo {
                 primary_name,
                 user_type,
                 original_shape: None,
                 friendly_name,
                 input_name: None,
-                tensor_names: Vec::new(),
+                tensor_names,
             });
         }
     }
