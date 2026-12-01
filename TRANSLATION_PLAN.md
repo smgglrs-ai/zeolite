@@ -3656,3 +3656,43 @@ AdjustMemorySpaceForSHVOps, the same owner gqa-rot blocks on).
 - Gates: m4 + rope FULL-BLOB BYTE GATES IDENTICAL (rope REPAIRED),
   979 tests green, fmt clean, `zeolite blob` sha256 795525b2..c96
   unchanged, goldens untouched.
+
+## stage32-gqa7 (2026-12-01, branch stage32-gqa7) — THE gqa-rot CLOSING SESSION: the softmax packed-attrs CLOSED (shave.params at the golden's EXACT 6320 B, its relas IDENTICAL — the "+96-B golden-build floor" retracted), io.NetworkInput.6 CLOSED (UpdateELFSectionFlags), the compile-perf gate GREEN at 0.50x, the remaining 1472 B pinned to THREE interlocked roots (docs/vpux-gqa7-report.md)
+
+- **getSwKernelEntryName's kernel_name preference** (sw_utils.cpp:
+  436-461) translated in update_sw_kernel_params.rs: the builtin
+  func's VPU.kernel_name (the LAYER name — "softmax" even for the
+  mask-aware kernel_entry "softmax_inner_mask_aware") is preferred
+  over VPU.kernel_entry. zdec8's gate read kernel_entry only — right
+  for zdec2, silently not-firing on gqa. With it: gqa's two softmax
+  chunks 192 → 240 B (the generateVpuipSoftmaxAttr region),
+  shave.params EXACT-SIZE, rela.shave.params.symtab IDENTICAL. The
+  remaining params diffs are the dataAddr words alone.
+- **UpdateELFSectionFlags** (update_elf_section_flags.cpp:53-90):
+  io.NetworkInput.N carries VPU_SHF_PROC_DMA iff a DMA op accesses
+  it — computed in emit_blob from the final graph's DMA accessor set
+  (the whole *DMA family: mnist's input-0 reader is a ConvertDMA).
+- **THE ORACLE UPGRADE**: the staged reference build re-run on gqa
+  reproduces every golden section byte-for-byte (only
+  info.compiler.hash differs) — a full section-level ground truth;
+  the LOG_TRACE trace (17658 lines) + the AFTER-FeasibleAllocation
+  IR pin the scheduler and the 42-buffer slot map.
+- **THE THREE ROOTS** (the remaining 1472 B, dependency-ordered):
+  (1) the scheduler task order/count — 29 vs 26 NNDMA, the order
+  diverges after the start barrier; the reference SPILLS 4 SDPA
+  buffers to DDR (buffer.DDR.0 = 8320 B; ours 0 — the spilling arms
+  are the corpus-unreached surface,
+  feasible_memory_scheduler_spilling.hpp); everything barrier/workItem/
+  bootstrap/mapped_inference/perf is downstream. (2) the CMX
+  allocation liveness reuse — 37 vs 42 DeclareBuffers (the five
+  [4,1,1,128] scatter buffers absent; the reuse addresses unbuilt).
+  (3) the constant band — the reference's = ALL 11 DMA-read consts in
+  declare order at final types; ours = the NCE weight chains alone
+  (the Select pair + the deduped Greater missing, the order differs).
+- the_gqa_state_pin (non-strict — the byte-identical + exact-size
+  section sets + the owner census) + the_gqa_compile_perf GREEN
+  (median 0.0449 s vs the reference's 0.089 s = ratio 0.50).
+- Gates: rope + m4 + mnist FULL-BLOB BYTE GATES IDENTICAL, 980 tests
+  green (the KNOWN inherited zdec6 compile-perf gate the only red),
+  fmt clean, `zeolite blob` sha256 795525b2..c96 unchanged, goldens
+  untouched.
