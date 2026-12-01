@@ -1057,11 +1057,16 @@ pub fn build_vpu_default_hw_pipeline_40xx() -> Vec<VpuEntry> {
         "dialect/VPU/transforms/pipelines.cpp:295-297 — flags all false",
         NoOpCondition::ConfigGuard,
     ));
-    v.push(noop(
-        "VPU.MoveViewOpsToVerticalFusion",
-        "dialect/VPU/transforms/passes/vertical_fusion/move_view_ops_to_vf.cpp — view ops INSIDE VPU.VerticalFusion regions",
-        NoOpCondition::AbsentOp("VPU", "VerticalFusion"),
-    ));
+    // (workloadManagementMode = PWLM_V0_1_PAGES ⇒ the v1 rewriter)
+    // TRANSLATED (the stage36-gqa15 session) — the move in its net form
+    // (the wrap+unroll cancellation, dump-proven on the gqa full-pass
+    // refdump segments 366-373: see the module doc): the full v1
+    // MoveViewOpsRewriter predicate chain; on gqa it relocates the rope
+    // output AffineReshape (Reshape_485) from before the seqlens chain
+    // to after the two GatherDMAs — the reference's own op order.
+    v.push(VpuEntry::Pass(Box::new(
+        crate::vpux::dialect::vpu::transforms::move_view_ops_to_vf::MoveViewOpsToVerticalFusionPass,
+    )));
     // (workloadManagementMode = PWLM_V0_1_PAGES ⇒ PatternBasedVF dropped)
     v.push(noop(
         "VPU.MergeVfSubgraphs",

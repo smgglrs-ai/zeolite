@@ -396,6 +396,20 @@ pub(crate) fn try_fold(ctx: &mut IrContext, op: OpId) -> Result<bool, String> {
             }
             Ok(false)
         }
+        // VPU/IR/ops/shape_cast.cpp:288-294 VPU::ShapeCastOp::fold —
+        // the VPU twin of the identity arm above (the GQA15 form fix:
+        // the post-c2V ConvertToShapeCast turns the gather chains'
+        // identity Reshapes into identity ShapeCasts, which the
+        // reference's greedy driver folds at the same canonicalizer)
+        "VPU.ShapeCast" => {
+            let input = ctx.op(op).operands[0];
+            if ctx.value(input).ty == ctx.value(results[0]).ty {
+                ctx.replace_all_uses_with(results[0], input);
+                ctx.erase_op(op);
+                return Ok(true);
+            }
+            Ok(false)
+        }
         // permute_cast.cpp:103-107 PermuteCastOp::fold — the identity
         // form (same types + identity mem_perm) folds to the input
         // (runs inside the greedy driver the MemPermuteProcessing
@@ -1375,6 +1389,193 @@ impl RewritePattern for ConvertToAffineReshape {
             vec![out_ty],
         );
         // replaceOpWithNewOp carries the original op's loc
+        rw.ctx.op_mut(new).loc = rw.ctx.op(op).loc.clone();
+        rw.ctx.set_attr(
+            new,
+            "dim_mapping",
+            Attribute::StrArray(
+                reassociation
+                    .iter()
+                    .map(|g| {
+                        g.iter()
+                            .map(|v| v.to_string())
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    })
+                    .collect(),
+            ),
+        );
+        rw.ctx
+            .set_attr(new, "shape_value", Attribute::IntArray(out_shape));
+        let res = rw.ctx.op(new).results[0];
+        rw.replace_op(op, &[res]);
+        Ok(true)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// VPU::ReshapeOp::getCanonicalizationPatterns
+// (dialect/VPU/IR/ops/reshape.cpp:159-165) — FuseReshapes +
+// ConvertToShapeCast + ConvertToAffineReshape, the VPU-dialect twins of
+// the IE arms above. GQA15: the missing POST-ConvertLayers2VU
+// Canonicalizer member of the lower-IE2VU pipeline
+// (NPU37XX/conversion/pipelines.cpp:31-35: ConvertLayers2VU +
+// Canonicalizer) is where the reference runs these on the VPU tail —
+// dump-pinned (refdump 25839→26020): the scatter_k updates Reshape
+// [1,4,64,2]→[4,1,1,128] becomes VPU.ShapeCast (the identity input
+// order + equal-rank arm), the seqlens Reshapes become AffineReshapes.
+// ---------------------------------------------------------------------------
+
+/// reshape.cpp:86-107 `FuseReshapes` (VPU) — a Reshape over a
+/// single-use Squeeze/Unsqueeze/Reshape/AffineReshape collapses to a
+/// Reshape over the parent's operand.
+struct VpuFuseReshapes;
+
+impl RewritePattern for VpuFuseReshapes {
+    fn name(&self) -> &'static str {
+        "VpuFuseReshapes"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/VPU/IR/ops/reshape.cpp:86-107 (registered :159-165)"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(OpName::new("VPU", "Reshape"))
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
+        if rw.ctx.op(op).name != OpName::new("VPU", "Reshape") {
+            return Ok(false);
+        }
+        let input = rw.ctx.op(op).operands[0];
+        let Some(prev) = rw.ctx.defining_op(input) else {
+            return Ok(false);
+        };
+        // :92-95 — prevOp->hasOneUse()
+        if rw.ctx.value(input).uses.len() != 1 {
+            return Ok(false);
+        }
+        let prev_name = rw.ctx.op(prev).name.to_string();
+        if !matches!(
+            prev_name.as_str(),
+            "VPU.Squeeze" | "VPU.Unsqueeze" | "VPU.Reshape" | "VPU.AffineReshape"
+        ) {
+            return Ok(false);
+        }
+        let prev_input = rw.ctx.op(prev).operands[0];
+        let out_shape = rw
+            .ctx
+            .value(rw.ctx.op(op).results[0])
+            .ty
+            .shape
+            .raw()
+            .to_vec();
+        let out_ty = rw.ctx.value(rw.ctx.op(op).results[0]).ty.clone();
+        let new = rw.create_before(
+            op,
+            OpName::new("VPU", "Reshape"),
+            vec![prev_input],
+            vec![out_ty],
+        );
+        rw.ctx
+            .set_attr(new, "shape_value", Attribute::IntArray(out_shape));
+        let base = rw.ctx.op(op).loc.clone().unwrap_or_default();
+        rw.ctx.op_mut(new).loc = Some(format!("{base}.fused_with_other"));
+        let res = rw.ctx.op(new).results[0];
+        rw.replace_op(op, &[res]);
+        Ok(true)
+    }
+}
+
+/// reshape.cpp:49-76 `ConvertToShapeCast` (VPU) — a Reshape whose input
+/// dims order is IDENTITY and whose in/out ranks are equal becomes a
+/// ShapeCast carrying the shape_value as the shape attr.
+struct VpuConvertToShapeCast;
+
+impl RewritePattern for VpuConvertToShapeCast {
+    fn name(&self) -> &'static str {
+        "VpuConvertToShapeCast"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/VPU/IR/ops/reshape.cpp:49-76 (registered :159-165)"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(OpName::new("VPU", "Reshape"))
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
+        if rw.ctx.op(op).name != OpName::new("VPU", "Reshape") {
+            return Ok(false);
+        }
+        let input = rw.ctx.op(op).operands[0];
+        let in_ty = rw.ctx.value(input).ty.clone();
+        let out_ty = rw.ctx.value(rw.ctx.op(op).results[0]).ty.clone();
+        // :64-65 — inputType.getDimsOrder().isIdentity() && rank equal
+        let perm = in_ty.order.to_permutation();
+        let identity = perm.iter().enumerate().all(|(i, d)| d.0 == i as i64);
+        if !identity || in_ty.shape.raw().len() != out_ty.shape.raw().len() {
+            return Ok(false);
+        }
+        // :67-71 — the shape_value attr must be present. The substrate
+        // encodes IE/VPU Reshape's shape_value under the attr key
+        // `shape` (ie.rs create_reshape + the c2V rename — a uniform
+        // substrate encoding, see the IE.ShapeCast `shape` attr)
+        let Some(Attribute::IntArray(shape)) = rw.ctx.get_attr(op, "shape").cloned() else {
+            return Ok(false);
+        };
+        // :73-75 — VPU.ShapeCast(input, shapeValueAttr)
+        let new = rw.create_before(
+            op,
+            OpName::new("VPU", "ShapeCast"),
+            vec![input],
+            vec![out_ty],
+        );
+        rw.ctx.set_attr(new, "shape", Attribute::IntArray(shape));
+        rw.ctx.op_mut(new).loc = rw.ctx.op(op).loc.clone();
+        let res = rw.ctx.op(new).results[0];
+        rw.replace_op(op, &[res]);
+        Ok(true)
+    }
+}
+
+/// reshape.cpp:112-148 `ConvertToAffineReshape` (VPU) — a Reshape with
+/// a clear reassociation map and an inferable output layout becomes an
+/// AffineReshape.
+struct VpuConvertToAffineReshape;
+
+impl RewritePattern for VpuConvertToAffineReshape {
+    fn name(&self) -> &'static str {
+        "VpuConvertToAffineReshape"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/VPU/IR/ops/reshape.cpp:112-148 (registered :159-165)"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(OpName::new("VPU", "Reshape"))
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
+        if rw.ctx.op(op).name != OpName::new("VPU", "Reshape") {
+            return Ok(false);
+        }
+        let input = rw.ctx.op(op).operands[0];
+        let in_ty = rw.ctx.value(input).ty.clone();
+        let out_ty = rw.ctx.value(rw.ctx.op(op).results[0]).ty.clone();
+        let in_shape = in_ty.shape.raw().to_vec();
+        let out_shape = out_ty.shape.raw().to_vec();
+        // :129-132 — the reassociation map must exist
+        let Some(reassociation) = create_reassociation_map(&in_shape, &out_shape) else {
+            return Ok(false);
+        };
+        // :134-140 — a valid output layout must be inferable
+        if infer_affine_reshape_output_layout(&in_ty.order.to_permutation(), &reassociation)
+            .is_none()
+        {
+            return Ok(false);
+        }
+        // :142-147 — the AffineReshape
+        let new = rw.create_before(
+            op,
+            OpName::new("VPU", "AffineReshape"),
+            vec![input],
+            vec![out_ty],
+        );
         rw.ctx.op_mut(new).loc = rw.ctx.op(op).loc.clone();
         rw.ctx.set_attr(
             new,
@@ -3045,6 +3246,13 @@ impl Pass for CanonicalizerPass {
             set.add(Box::new(CollapseMutualTransposes));
             set.add(Box::new(FuseReshapes));
             set.add(Box::new(ConvertToAffineReshape));
+            // VPU::ReshapeOp::getCanonicalizationPatterns
+            // (VPU/IR/ops/reshape.cpp:159-165) — the VPU twins (fire in
+            // the canonicalizers that see VPU ops: the post-c2V member
+            // and the DefaultHW canon slots)
+            set.add(Box::new(VpuFuseReshapes));
+            set.add(Box::new(VpuConvertToShapeCast));
+            set.add(Box::new(VpuConvertToAffineReshape));
             // IE.MatMulOp::getCanonicalizationPatterns (matmul.cpp:282-287)
             set.add(Box::new(TransposeInputs));
             set.add(Box::new(UseFullyConnected));
