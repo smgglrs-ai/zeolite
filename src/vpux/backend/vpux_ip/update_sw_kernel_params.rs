@@ -56,8 +56,11 @@ fn runs_of(ctx: &IrContext, op: OpId) -> Vec<OpId> {
         .collect()
 }
 
-/// The kernel ENTRY NAME (getSwKernelEntryName — the builtin
-/// function's VPU.kernel_entry).
+/// The kernel ENTRY NAME (getSwKernelEntryName, sw_utils.cpp:436-461):
+/// the builtin func's `VPU.kernel_name` attr FIRST — the layer name
+/// (getKernelImpl's third tuple member: "softmax" even for the
+/// mask-aware entry "softmax_inner_mask_aware" — the gqa form the
+/// gate below must catch), falling back to `VPU.kernel_entry`.
 fn kernel_entry_name(ctx: &IrContext, op: OpId) -> Option<String> {
     let Attribute::Str(kernel_fn) = ctx.get_attr(op, "kernel_function")? else {
         return None;
@@ -67,6 +70,13 @@ fn kernel_entry_name(ctx: &IrContext, op: OpId) -> Option<String> {
         let d = ctx.op(f);
         if d.name.dialect == "func" && d.name.op == "func" {
             if ctx.get_attr(f, "sym_name").and_then(|a| a.as_str()) == Some(func_name) {
+                // sw_utils.cpp:446-450 — kernel_name preferred
+                // ("backward compatibility; kernel_name can be the
+                // same as kernel_entry")
+                if let Some(n) = ctx.get_attr(f, "VPU.kernel_name").and_then(|a| a.as_str())
+                {
+                    return Some(n.to_string());
+                }
                 return ctx
                     .get_attr(f, "VPU.kernel_entry")
                     .and_then(|a| a.as_str())
