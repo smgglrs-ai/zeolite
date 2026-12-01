@@ -2770,6 +2770,90 @@ impl RewritePattern for ConvertPerAxisToOffsets {
 // The pass
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// OperationFolder::insertKnownConstant (FoldUtils.cpp:113-172) — the
+// greedy driver's WORKLIST-POPULATION walk (GreedyPatternRewriteDriver.cpp
+// :828-871, RegionPatternRewriteDriver::simplify) registers every
+// ConstantLike op with the fresh per-iteration folder: a constant whose
+// (dialect, ContentAttr, result type) is already registered is CSE'd onto
+// the earlier op (replaceOp — FoldUtils.cpp:149-153); otherwise the op
+// MOVES TO THE FRONT of the insertion block unless it is already at the
+// front or its previous op is an already-registered constant (the
+// `!isFolderOwnedConstant(op->getPrevNode())` gate, FoldUtils.cpp:160-165
+// — `moveBefore(&insertBlock->front())`; the loc is NOT touched on the
+// same-block move, only on the cross-block arm). Const::DeclareOp is the
+// ConstantLike op here (DeclareOp::fold returns getContentAttr(),
+// const/ops.cpp:48-53 — which is also why processWorklist's own fold
+// SKIPS it, GPRD.cpp:492-496). This is the mechanism that sets the const
+// band order: consts created in-body by folds/decompositions are hoisted
+// to the block front in reverse body order ahead of the import chain
+// (which never moves — each of its members follows a registered const).
+// GQA13: dump-pinned twice on zattn-gqa-rot (the post-EAC canonicalizer
+// hoists the in-body [128,12,1,1] zero-pad to position 1, refdump
+// 21091→21154→21324; the post-c2v canonicalizer hoists Subtract_462_4D,
+// EAC-in, EAC-out to [front, front+1, front+2] in that reverse-body
+// order, refdump 25839→26020).
+// ---------------------------------------------------------------------------
+
+/// The `region.walk` population pass (postorder = body order on the flat
+/// function bodies; the folder's dedup map is per-run, cleared each
+/// simplify() iteration — GPRD.cpp:845).
+pub(crate) fn folder_insert_known_constants(
+    ctx: &mut IrContext,
+    body: crate::vpux::ir::BlockId,
+) -> Result<bool, String> {
+    let consts: Vec<OpId> = ctx
+        .walk_block(body)
+        .into_iter()
+        .filter(|&o| ctx.op(o).name == OpName::new("const", "Declare"))
+        .collect();
+    // foldScopes[insertRegion]: (content, content_bytes, result type) ->
+    // the registered op's result — plus the referencedDialects set (the
+    // ops this folder registered, for isFolderOwnedConstant(prev)).
+    let mut registered: Vec<(NdType, ValueId)> = Vec::new();
+    let mut is_owned: Vec<OpId> = Vec::new();
+    let mut changed = false;
+    for op in consts {
+        if ctx.op(op).block.is_none() {
+            continue; // erased by an earlier CSE in this same walk
+        }
+        let result = ctx.op(op).results[0];
+        let res_ty = ctx.value(result).ty.clone();
+        // THE CSE ARM (FoldUtils.cpp:149-153) IS A RECORDED GAP: the
+        // reference dedupes constants by (dialect, ContentAttr, type) —
+        // the ContentAttr carries the BASE RESOURCE + the whole
+        // transform chain. This substrate materializes folded content
+        // into plain bytes, so two consts with distinct bases/chains
+        // but equal final bytes+type are INDISTINGUISHABLE (zdec2's
+        // post-import band carries such a pair — the reference keeps
+        // both, dump-pinned 32->16; a bytes-keyed CSE over-fires to
+        // 15). No corpus exercises the reference's const-CSE (every
+        // corpus band's reference counts show no folder merges beyond
+        // the fold paths), so the arm is declined rather than
+        // approximated.
+        registered.push((res_ty, result));
+        is_owned.push(op);
+        // the move arm (FoldUtils.cpp:158-165): to the front of the
+        // insertion block unless already at the front or the previous op
+        // is a folder-owned constant.
+        let block = ctx.op(op).block.expect("const in block");
+        let ops = &ctx.block(block).ops;
+        let pos = ops.iter().position(|&o| o == op).expect("const in block ops");
+        if pos == 0 {
+            continue;
+        }
+        let prev = ops[pos - 1];
+        if is_owned.contains(&prev) {
+            continue;
+        }
+        let ops = &mut ctx.blocks[block.0 as usize].ops;
+        let o = ops.remove(pos);
+        ops.insert(0, o);
+        changed = true;
+    }
+    Ok(changed)
+}
+
 pub struct CanonicalizerPass;
 
 impl Pass for CanonicalizerPass {
@@ -2850,10 +2934,19 @@ impl Pass for CanonicalizerPass {
             set.add(Box::new(ProcessNegativeOffset));
             set.add(Box::new(ComposeSlice));
             // fold + patterns to fixpoint (the greedy driver's outer
-            // loop), with the trivially-dead erasure after each round
+            // loop), with the trivially-dead erasure after each round.
+            // Each iteration opens with the WORKLIST-POPULATION walk
+            // (GPRD.cpp:845-855): the OperationFolder registers/hoists
+            // the constants BEFORE processWorklist folds and applies
+            // patterns.
             for _ in 0..16 {
+                let mut changed = folder_insert_known_constants(module, body).map_err(|e| {
+                    PassError {
+                        pass: "mlir.canonicalizer",
+                        message: e,
+                    }
+                })?;
                 let ops = module.walk_block(body);
-                let mut changed = false;
                 for op in ops {
                     if module.op(op).block.is_none() {
                         continue;

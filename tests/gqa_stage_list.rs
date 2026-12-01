@@ -113,6 +113,39 @@ pub fn stages() -> Vec<(&'static str, Box<dyn Pass>)> {
                 enable_shape_verification: true,
             }),
         ),
+        // GQA13: members #225 + #226 (between the late ShapeTo4D #224
+        // and the OptimizeActivations executor #228 — the gqa12 note
+        // "subsumed by the swap + canon pair" was WRONG for #226):
+        //  - #225 SwapViewOpAndClamp: no Clamp on the corpus — the
+        //    pass's observable effect is its local DCE erasing the dead
+        //    [1] Subtract_462 const the late 4D re-structure orphaned
+        //    (refdump 16846→16907);
+        //  - #226 SwapConvertWithSWOp: BOTH pattern families decline on
+        //    gqa, but phase 2 runs mlir::applyPatternsGreedily — the
+        //    REGION greedy driver whose worklist population runs the
+        //    OperationFolder (GPRD.cpp:845-855, cseConstants defaults
+        //    true): the const band sits behind the leading seqlens
+        //    Reshape, so the folder hoists every const to the block
+        //    front in reverse band order (refdump 16907→16967:
+        //    [Subtract4D, Select, Select, Add_466, Greater, Add_557] ->
+        //    [Add_557, Greater, Add_466, Select, Select, Subtract4D]) —
+        //    THE eltwise-band owner.
+        //  - #227 RunF16ToF32ConvertOnDPU: a manual walk (no greedy
+        //    driver, no folder) over f16->f32 converts — none on this
+        //    FP16 corpus, no stage needed (dump-pinned 16967→17027:
+        //    net identity).
+        (
+            "13e0-swap-viewop-and-clamp-225",
+            Box::new(
+                zeolite::vpux::passes::swap_view_op_and_clamp::SwapViewOpAndClampPass,
+            ),
+        ),
+        (
+            "13e1-swap-convert-with-sw-op-226",
+            Box::new(
+                zeolite::vpux::passes::swap_convert_with_sw_op::SwapConvertWithSWOPass,
+            ),
+        ),
         // GQA12: members 228+229 — the OptimizeActivations executor's
         // swap-operations-set unwinds the late ShapeTo4D's
         // re-4D-ification (SwapWithBias<AddOp> matches the Reshape
@@ -124,10 +157,6 @@ pub fn stages() -> Vec<(&'static str, Box<dyn Pass>)> {
         // (ConvertToAffineReshape, reshape.cpp) + fuses the view chain.
         // #230 OptimizeTileOp's Tile+Add->broadcast-Add fold is a form
         // our decomposition already emits (no Tiles on this chain).
-        // #225/#226/#227 (SwapViewOpAndClamp const-fold, SwapConvert-
-        // WithSWOp reorder, RunF16ToF32ConvertOnDPU) are folded into
-        // this same net: their corpus effect is subsumed by the swap +
-        // canon pair.
         (
             "13d5-swap-operations-228",
             Box::new(zeolite::vpux::passes::swap_operations::SwapOperationsPass),

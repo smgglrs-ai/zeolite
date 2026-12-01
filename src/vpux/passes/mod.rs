@@ -72,6 +72,8 @@ pub mod propagate_mem_permute_through_softmax;
 pub mod propagate_transpose;
 pub mod resolve_scatter_update_by_transpose;
 pub mod swap_operations;
+pub mod swap_convert_with_sw_op;
+pub mod swap_view_op_and_clamp;
 pub mod transpose_to_permute_cast;
 // MNIST2 RECONCILE: the net-user-type boundary restoration (IE member
 // 90 — the mnist input/output Convert pair's owner)
