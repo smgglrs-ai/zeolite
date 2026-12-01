@@ -3431,7 +3431,6 @@ AdjustMemorySpaceForSHVOps, the same owner gqa-rot blocks on).
   970 tests green (the inherited zdec2 perf gate the only red); fmt
   clean; `zeolite blob` sha256 795525b2..c96 unchanged; goldens
   untouched.
-<<<<<<< HEAD
 
 ## stage30-mnist6 (2026-12-01, branch stage30-mnist6) — THE MNIST GATE CLOSES: the mnist-12 blob is BYTE-IDENTICAL to the golden (86000 B, every section) — the six content diffs closed (the barrier-word family + the weights-compression band + the descriptor names); the folded-cast STORAGE model lands (docs/vpux-mnist6-report.md)
 
@@ -3543,8 +3542,6 @@ AdjustMemorySpaceForSHVOps, the same owner gqa-rot blocks on).
   change, median 0.287 s — the documented IE-canonicalizer cost);
   fmt clean; `zeolite blob` sha256 795525b2..c96 unchanged; goldens
   untouched (read-only).
-=======
->>>>>>> stage30-zdec7
 
 ## stage31-gqa6 (2026-12-01, branch stage31-gqa6) — gqa-rot: the ConvertToDMA cascade + THE CONVERTS ENTRY-POINT DISAMBIGUATION (shave.text BYTE-IDENTICAL) + the task-set ownership CORRECTED to TileActShaveKernelTask
 
@@ -3599,5 +3596,63 @@ AdjustMemorySpaceForSHVOps, the same owner gqa-rot blocks on).
   the mnist chain + zdec2/mnist/gqa3/gqa4 blob gates green, 973 tests
   green (the inherited zdec6/zdec7 zdec2-compile-perf gate the only
   red — documented red on the inherited HEAD), fmt clean, `zeolite
-  blob` sha256 795525b2..c96 unchanged, goldens untouched.
->>>>>>> stage31-gqa6
+  blob` sha256 795525b2..c96 unchanged, goldens untouched.=======
+
+## stage31-zdec8 (2026-12-01, branch stage31-zdec8) — THE RUN-TILING OWNER CLOSED: TileActShaveKernelTask + UnrollSwKernel + UpdateSwKernelParams; shave.params/range/invocation at the golden's EXACT sizes; the PermuteDMA 2-D transaction; the params pad bug that had silently broken the rope gate (docs/vpux-zdec8-report.md)
+
+- **(a) THE RUN-TILING OWNER**: tile_act_shave_kernel_task.rs NEW
+  (the single-cluster SwKernelRewriter, corpus-scoped — the tile-dim/
+  tiling-support/subview/tiling/backinfer helpers + the rewrite: the
+  per-tile SubViews, the initSwKernel tile-layout body, the
+  ConcatView replacement; the exotic arms loud) + unroll_sw_kernel.rs
+  NEW (the per-run task split + the listIndex stamp — fifo-per-shave
+  ON for NPU40XX). zdec2: 11 SW ops → 21 tasks (RoPE 4→8, SoftMax
+  2→4, Swish 2→4, Multiply 2→4, Convert not tiled) — the golden's
+  own ConvertAsyncOpsToTasks exit form.
+- **(b) THE KEY UNLOCK**: update_sw_kernel_params.rs NEW (the
+  SoftMax family's run-attrs rewrite — generateVpuipSoftmaxAttr 1:1:
+  the packed dims/strides form; THE GQA6 ATTRIBUTION CORRECTED: the
+  "golden-build softmax 14-word region" is THIS pass's product, not
+  a checkout divergence — the words reproduce byte-for-byte modulo
+  the dataAddr). Enablers: the softmax padSize read (our sw lowering
+  hardcoded 0), the params dataAddr delegated to the shared resolver
+  (20 SubView-over-DPU operands were silently 0).
+- **(c) THE PARAMS PAD BUG**: the gqa5-merge per-chunk 128-B tail
+  REMOVED (the golden's chunks are raw content 64-B aligned + ONE
+  section pad; the tail exists only for skip-DMA release
+  descriptors, finalize_skip_dma_chains.cpp:171-175) — THE ROPE GATE
+  WAS SILENTLY RED AT HEAD (its test asserts only well-formedness)
+  and is IDENTICAL again; the fin_check pin re-pinned (360+128=488).
+  Master's stage31-mfix landed the same correction (same root).
+- **(d) THE PERMUTEDMA 2-D TRANSACTION**: getDMATransactionFromPermutation
+  (dma_utils.cpp:123-219) in the DMA serializer — the input's mem
+  dims/strides permuted into the output's dim order (the loop order
+  = the input's linear mem order), reduceDimsForDma on both sides;
+  our 2 PermuteDMA descriptors carry the golden's cfg num_dim=2 +
+  width [0x800,0x800] + the 2-D words (at queue slots 1/5 vs the
+  golden's 0/4 — the task-order owner).
+- **THE zdec2 vpux-diff**: 854488 B (golden 852248; was 848136);
+  shave.params 6344 = EXACT with all 21 chunks at exact extents
+  (contents differ only in the dataAddr CMX words);
+  task.shave.range.0.0 840 + relas BYTE-IDENTICAL;
+  shave.invocation 2016 EXACT; the PermuteDMA section exact in size.
+  The remaining owners: the CMX-queue/DDR task order + the
+  view-composition family (dma.0.0 44 vs 38), the barrier
+  permutation/count (45 vs 49 — mnist6's reduceWaitMaskTo8bit lands
+  the mask words at merge), the constant band, the WLM pages, the
+  CMX address residuals.
+- **THE PERF LEVER**: the recorded 0.254-s regression DOES NOT
+  REPRODUCE — 0.0254 s at the pre-session merge commit and
+  0.026-0.030 s at HEAD (ratio 0.25-0.29 vs the reference's 0.103 s,
+  gate ≤ 1.2 GREEN); the 158+86-ms canonicalizer split likewise (the
+  whole chain is ~26 ms; the zdec6 CSE fingerprint fix verified in
+  place). Attribution: host contention from the parallel sessions
+  (load average 2.5-7.4 during the measurements; the semaphore
+  serializes cargo invocations, not CPU time). No code change made.
+- **THE MERGE RECONCILE** (master's mnist6/mfix/gqa6 landed parallel
+  implementations): the tiling/unroll passes exist on both branches
+  (keep one); the params pad rule identical; the softmax-region
+  attribution corrected; the barrier masks land at merge.
+- Gates: m4 + rope FULL-BLOB BYTE GATES IDENTICAL (rope REPAIRED),
+  979 tests green, fmt clean, `zeolite blob` sha256 795525b2..c96
+  unchanged, goldens untouched.

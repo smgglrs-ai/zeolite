@@ -272,7 +272,7 @@ fn is_fetch_placeholder(ctx: &IrContext, task: OpId) -> bool {
 /// entries; VPUIP.StaticAlloc results are buffer.DDR.0 + offset (the
 /// golden's loader-relocated DDR window, sym val 0); DeclareBuffer
 /// arms carry their own section.
-enum AddrSymbol {
+pub(crate) enum AddrSymbol {
     /// rela to the named symbol + addend (tile mask 0 on the 1-tile corpus)
     Reloc { symbol: String, addend: i64 },
     /// a direct absolute address (CMX windows)
@@ -320,7 +320,11 @@ fn net_output_args(ctx: &IrContext) -> Vec<crate::vpux::ir::ValueId> {
     outs
 }
 
-fn resolve_addr(ctx: &IrContext, v: ValueId) -> AddrSymbol {
+// ZDEC8 RECONCILE: made pub(crate) — the shave-params dataAddr
+// resolution delegates here (the tiled SW.Kernel operands are view
+// chains over DPU outputs; the params MemRefData.dataAddr carries the
+// same resolved direct CMX address the DMA descriptors do)
+pub(crate) fn resolve_addr(ctx: &IrContext, v: ValueId) -> AddrSymbol {
     let (sym, off) = resolve_addr_with_offset(ctx, v);
     match sym {
         AddrSymbol::Direct(a) => AddrSymbol::Direct(a + off),
@@ -568,9 +572,24 @@ struct DmaTaskFields {
 /// (the reference's DMAPattern convention).
 fn dma_transaction_pattern(ctx: &IrContext, v: ValueId) -> (Vec<u64>, Vec<u64>) {
     let ty = &ctx.value(v).ty;
+    let mem_shape: Vec<u64> = ty.mem_shape().iter().map(|&d| d.max(0) as u64).collect();
+    let mem_strides: Vec<u64> = ty.get_mem_strides().iter().map(|&b| b as u64).collect();
     let elem_bits = ty.elem_type.bit_width() as u64;
-    let mut mem_shape: Vec<u64> = ty.mem_shape().iter().map(|&d| d.max(0) as u64).collect();
-    let mut mem_strides: Vec<u64> = ty.get_mem_strides().iter().map(|&b| b as u64).collect();
+    reduce_dims_for_dma(mem_shape, mem_strides, elem_bits)
+}
+
+/// ZDEC8 RECONCILE: the reduce walk split out over explicit
+/// (mem_shape, mem_strides, elem_bits) — the PermuteDMA arm feeds the
+/// PERMUTED mem dims/strides (getDMATransactionFromPermutation,
+/// VPUIP/utils/dma_utils.cpp:123-219).
+fn reduce_dims_for_dma(
+    mem_shape: Vec<u64>,
+    mem_strides: Vec<u64>,
+    elem_bits: u64,
+) -> (Vec<u64>, Vec<u64>) {
+    let elem_bits = elem_bits;
+    let mut mem_shape = mem_shape;
+    let mut mem_strides = mem_strides;
     if mem_shape.is_empty() || mem_strides.is_empty() {
         // the scalar arm (:132-136): a 1-element byte-aligned transfer
         let aligned = elem_bits.div_ceil(8).max(1);
@@ -617,6 +636,87 @@ fn dma_transaction_pattern(ctx: &IrContext, v: ValueId) -> (Vec<u64>, Vec<u64>) 
     out_dims.reverse();
     out_strides.reverse();
     (out_dims, out_strides)
+}
+
+/// ZDEC8: the PermuteDMA transaction — `getDMATransactionFromPermutation`
+/// (VPUIP/utils/dma_utils.cpp:123-219): the input's mem dims/strides
+/// PERMUTED into the output's dim order via the loop order (the
+/// unrolled form's linear mem order of the input —
+/// unroll_permute_dma.cpp:326-330) and the memPerm mapping, then
+/// reduceDimsForDma on both PERMUTED sides. Returns the two reduced
+/// patterns.
+fn permute_dma_transaction_patterns(
+    ctx: &IrContext,
+    src: ValueId,
+    dst: ValueId,
+    mem_perm: &[i64],
+) -> ((Vec<u64>, Vec<u64>), (Vec<u64>, Vec<u64>)) {
+    let in_ty = ctx.value(src).ty.clone();
+    let out_ty = ctx.value(dst).ty.clone();
+    let rank = in_ty.shape.rank();
+    // the permutation vectors: result dim i comes from source dim p[i]
+    let inverse = |p: &[i64]| -> Vec<i64> {
+        let mut q = vec![0i64; p.len()];
+        for (i, &v) in p.iter().enumerate() {
+            q[v as usize] = i as i64;
+        }
+        q
+    };
+    // mappingOrder maps OUT logical dims to IN logical dims (the
+    // memPerm); loopOrder = the input's LINEAR MEM ORDER
+    // (getLinearMemOrder — the dims order's permutation)
+    let mapping_logical_in_to_out = inverse(mem_perm);
+    let linear_mem_in: Vec<i64> = in_ty
+        .order
+        .to_permutation()
+        .iter()
+        .map(|d| d.ind())
+        .collect();
+    let linear_mem_out: Vec<i64> = out_ty
+        .order
+        .to_permutation()
+        .iter()
+        .map(|d| d.ind())
+        .collect();
+    let mapping_in_logical_to_mem = inverse(&linear_mem_in);
+    let mapping_out_logical_to_mem = inverse(&linear_mem_out);
+
+    let in_mem_dims: Vec<u64> = in_ty.mem_shape().iter().map(|&d| d.max(0) as u64).collect();
+    let in_mem_strides: Vec<u64> = in_ty.get_mem_strides().iter().map(|&b| b as u64).collect();
+    let out_mem_dims: Vec<u64> = out_ty
+        .mem_shape()
+        .iter()
+        .map(|&d| d.max(0) as u64)
+        .collect();
+    let out_mem_strides: Vec<u64> = out_ty.get_mem_strides().iter().map(|&b| b as u64).collect();
+
+    // (:197-219) the permuted mem dims/strides — position i takes the
+    // in-mem dim of loopOrder[i], paired with the out-mem dim of the
+    // corresponding out logical dim
+    let mut in_permuted = vec![(0u64, 0u64); rank];
+    let mut out_permuted = vec![(0u64, 0u64); rank];
+    for index in 0..rank {
+        let in_logical = linear_mem_in[index] as usize;
+        let in_mem = mapping_in_logical_to_mem[in_logical] as usize;
+        in_permuted[index] = (in_mem_dims[in_mem], in_mem_strides[in_mem]);
+        let out_logical = mapping_logical_in_to_out[in_logical] as usize;
+        let out_mem = mapping_out_logical_to_mem[out_logical] as usize;
+        out_permuted[index] = (out_mem_dims[out_mem], out_mem_strides[out_mem]);
+    }
+    let elem_in = in_ty.elem_type.bit_width() as u64;
+    let elem_out = out_ty.elem_type.bit_width() as u64;
+    (
+        reduce_dims_for_dma(
+            in_permuted.iter().map(|p| p.0).collect(),
+            in_permuted.iter().map(|p| p.1).collect(),
+            elem_in,
+        ),
+        reduce_dims_for_dma(
+            out_permuted.iter().map(|p| p.0).collect(),
+            out_permuted.iter().map(|p| p.1).collect(),
+            elem_out,
+        ),
+    )
 }
 
 /// Compose one VpuDMATask (192-B DmaDescriptor + 8-B sched + 24-B pad)
@@ -937,8 +1037,30 @@ pub fn emit_task_sections(ctx: &IrContext) -> Result<TaskSections, String> {
                 // reversed strides MINUS the outermost — stride_1 pairs
                 // with the INNERMOST dim (the line stride), the
                 // outermost stride is dropped. numDims = max(rank) - 1.
-                let (sdims, sstrides) = dma_transaction_pattern(ctx, src);
-                let (ddims, dstrides) = dma_transaction_pattern(ctx, dst);
+                // ZDEC8: the PermuteDMA carries the PERMUTED patterns
+                // (getDMATransactionFromPermutation — the mem dims
+                // reordered into the output's dim order via the loop
+                // order + the memPerm mapping, dma_utils.cpp:123-219)
+                let (sdims, sstrides) = if inner_name == "PermuteDMA" {
+                    let mem_perm: Vec<i64> = ctx
+                        .get_attr(inner, "mem_perm")
+                        .and_then(|a| a.as_int_array())
+                        .map(|a| a.to_vec())
+                        .unwrap_or_default();
+                    permute_dma_transaction_patterns(ctx, src, dst, &mem_perm).0
+                } else {
+                    dma_transaction_pattern(ctx, src)
+                };
+                let (ddims, dstrides) = if inner_name == "PermuteDMA" {
+                    let mem_perm: Vec<i64> = ctx
+                        .get_attr(inner, "mem_perm")
+                        .and_then(|a| a.as_int_array())
+                        .map(|a| a.to_vec())
+                        .unwrap_or_default();
+                    permute_dma_transaction_patterns(ctx, src, dst, &mem_perm).1
+                } else {
+                    dma_transaction_pattern(ctx, dst)
+                };
                 let inner = |d: &[u64]| d.last().copied().unwrap_or(0) as u32;
                 // stride_1 pairs with the innermost dim; a 1-D pattern
                 // contributes NO stride word (the reversed-minus-last

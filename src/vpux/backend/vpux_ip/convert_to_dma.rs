@@ -317,7 +317,9 @@ fn satisfies_optimized_mem_permute(
 }
 
 /// `isBeneficialForUsingPermuteDMA` (:220-242).
-fn is_beneficial_for_using_permute_dma(
+// ZDEC8 RECONCILE: made pub(crate) — TileActShaveKernelTask's reorder
+// arm consumes the same gate (tile_act_shave_kernel_task.cpp:845-846)
+pub(crate) fn is_beneficial_for_using_permute_dma(
     in_ty: &crate::vpux::ir::NdType,
     out_ty: &crate::vpux::ir::NdType,
     perm: &[i64],

@@ -353,10 +353,10 @@ pub fn build_vpuip_default_hw_pipeline_40xx(
         "VPUIP.AssignShvLogicalTaskIndex",
         "dialect/VPUIP/transforms/passes/assign_shv_logical_task_index.cpp",
     ));
-    // GQA6 RECONCILE: TRANSLATED (the stage31-gqa6 session — the
-    // per-run task split of the multi-run SwKernels the tiling pass
-    // creates; enableSwKernelFifoPerShaveEngine off on the 40XX
-    // default config — the listIndex stamp is the recorded gap)
+    // :158 — UnrollSwKernel (TRANSLATED; the per-run task split of the
+    // tiled multi-run SW.Kernels + the listIndex stamping — the
+    // fifo-per-shave flag is ON for NPU40XX; the gqa6 session's module
+    // is the same pass, kept under the master path)
     v.push(BackendEntry::Pass(Box::new(
         crate::vpux::backend::vpux_ip::unroll_sw_kernel::UnrollSwKernelPass,
     )));
@@ -519,10 +519,13 @@ pub fn build_vpuip_default_hw_pipeline_40xx(
     )));
     // :337-339 — InsertShaveSubmitSkipDMAs/FindWlmEnqueueDmasBarrier
     // (FWLM_V1 only)
-    v.push(gap(
-        "VPUIP.UpdateSwKernelParams",
-        "dialect/VPUIP/transforms/passes/update_sw_kernel_params.cpp",
-    ));
+    // :325-329 — UpdateSwKernelParams (TRANSLATED, the zdec8
+    // session, corpus-scoped: the SoftMax family's run-attrs rewrite —
+    // the packed dims/strides form; the dynamic-shape and the
+    // exp_stabilized_precalc_max arms are loud gaps)
+    v.push(BackendEntry::Pass(Box::new(
+        crate::vpux::backend::vpux_ip::update_sw_kernel_params::UpdateSwKernelParamsPass,
+    )));
     v.push(canon()); // :344
                      // :346-348 — IntermediateBufferOutput (off)
                      // :350-352 — FindWlmEnqueueBarrierWithPages (PWLM_V0_1 — RUNS)

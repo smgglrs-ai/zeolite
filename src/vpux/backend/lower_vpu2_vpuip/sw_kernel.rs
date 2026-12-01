@@ -719,16 +719,24 @@ pub fn get_kernel_info(ctx: &IrContext, op: OpId) -> Result<KernelInfo, PassErro
                 && i_ty.elem_type == ElemType::F16
                 && o_ty.elem_type == ElemType::F16
                 && axis_param == 0;
-            // sw_kernel.cpp:1352-1365 — the mask-aware threshold packs
+            // sw_kernel.cpp:1348-1352 — padSize = the op's own padSize
+            // attr (OptimizeSliceExpand's Expand(SoftMax(Slice)) fusion
+            // stamps it — the padded tail the softmax must ignore),
+            // default 0
+            let op_pad_size = ctx
+                .get_attr(op, "pad_size")
+                .and_then(|a| a.as_int())
+                .unwrap_or(0);
+            // sw_kernel.cpp:1354-1364 — the mask-aware threshold packs
             // into padSize: bits[15:0] the f16 threshold bits,
             // bits[23:16] the padSize, bits[31:24] the enable 1
             let pad_size = if mask_aware {
                 let thr_f16 = crate::workload_dpu::f32_to_f16_bits_generic_pub(
                     SOFTMAX_MASK_AWARE_THRESHOLD_DEFAULT as f32,
                 ) as u32;
-                ((thr_f16 & 0xFFFF) | (1u32 << 24)) as i64
+                ((thr_f16 & 0xFFFF) | ((op_pad_size as u32 & 0xFF) << 16) | (1u32 << 24)) as i64
             } else {
-                0
+                op_pad_size
             };
             Ok(KernelInfo::with_entry_src_layer(
                 vec![

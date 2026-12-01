@@ -56,6 +56,10 @@ pub mod swizzling;
 pub mod tile_act_shave_kernel;
 pub mod ungroup_sparse_buffers;
 pub mod unroll_sw_kernel;
-
+// ZDEC8 RECONCILE: NEW module (the run-tiling pass — this session)
+pub mod tile_act_shave_kernel_task;
+// ZDEC8 RECONCILE: NEW module (the per-run task unroll — this session)
+// ZDEC8 RECONCILE: NEW module (the softmax run-attrs rewrite — this session)
+pub mod update_sw_kernel_params;
 pub use add_copy_between_swkernels_and_network_io::AddCopyBetweenSWKernelsAndNetworkIOPass;
 pub use convert_copy_to_dma::ConvertTransferOpsToDMAsPass;

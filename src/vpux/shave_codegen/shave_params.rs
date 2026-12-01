@@ -94,12 +94,14 @@ fn kernel_tensors(ctx: &IrContext, task: OpId) -> Vec<crate::vpux::ir::ValueId> 
 }
 
 /// The task's operands resolution — the dataAddr of a kernel tensor:
-/// a CMX DeclareBuffer resolves DIRECT (FeasibleAllocation's offset +
-/// the CMX base, set_cmx_symbol_value.cpp:49). A kernel operand that
-/// is a copy's RESULT resolves through the copy's destination buffer
-/// (the async-value forwarding: the kernel reads the buffer the io
-/// copy wrote — the operand chain NNDMA <- DeclareBuffer on the
-/// bufferized chain). Anything else is unresolvable (recorded).
+/// the SAME resolver the DMA descriptors use (task_sections::
+/// resolve_addr — the view chains over DPU outputs, the SubView
+/// window offsets, the CMX DeclareBuffer bases; the reference's
+/// sw_kernel_rewriter resolves the same chains). Unresolvable
+/// operands stay 0 with the gap named.
+// ZDEC8 RECONCILE: delegated to the shared resolver — the tiled
+// SW.Kernel operands are SubView/view chains over NCEClusterTask
+// outputs, the forms the old local walk could not resolve
 fn tensor_data_addr(ctx: &IrContext, v: crate::vpux::ir::ValueId) -> Option<u64> {
     use crate::vpux::ir::ValueDef;
     match ctx.value(v).def {
@@ -285,8 +287,7 @@ pub fn emit_shave_params(ctx: &IrContext, task: OpId) -> ShaveParams {
     // 488; mnist: 2*40 + 96 = 176 + 128 = 304; gqa's 20-chunk section
     // steps 320/320/320/192/192/384.. content-aligned to 64 with ONE
     // 128-B pad after the last chunk — the golden's byte-scanned
-    // starts 0x0/0x140/0x280/0x3c0/.../0x1740.)    // the self-relative relocations (the golden's
-    // rela.shave.params.symtab — R_VPU_32 at each memref's
+    // starts 0x0/0x140/0x280/0x3c0/.../0x1740.)    // the self-relative relocations (the golden's    // rela.shave.params.symtab — R_VPU_32 at each memref's
     // dimsAddr/stridesAddr word; the golden's own ORDER: the input
     // group's dims entries, then its strides entries, then the output
     // group's dims + strides — mirroring the array layout)

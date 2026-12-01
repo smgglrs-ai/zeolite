@@ -166,8 +166,7 @@ fn the_rope_shave_params_match_the_golden_headers() {
     // 360 + the ONE section-level 128-B prefetch pad
     // (emit_shave_params_section) — the per-chunk tail was the
     // single-chunk special case mistaken for the general form (the
-    // golden gqa's 20 chunks step 320/192/384 content-aligned)    assert_eq!(ours.data.len(), 360, "the golden rope's params chunk size");
-    // the four MemRefData headers: every derivable field EXACT
+    // golden gqa's 20 chunks step 320/192/384 content-aligned)    assert_eq!(ours.data.len(), 360, "the golden rope's params chunk size");    // the four MemRefData headers: every derivable field EXACT
     for m in 0..4 {
         let o = &ours.data[m * 40..(m + 1) * 40];
         let g = &golden[m * 40..(m + 1) * 40];
@@ -234,10 +233,9 @@ fn the_rope_shave_params_match_the_golden_headers() {
     assert!(
         golden[360..].iter().all(|&b| b == 0),
         "the golden's 128-B section pad"
-    );
-    // the strides arrays: the insertBinaryStridesIntoVector unit-dim
-    // normalization — byte-exact vs the golden ([16,4096,4096,4096] on
-    // the input/out, [16,2048,2048,2048] on cos/sin)
+    ); // the strides arrays: the insertBinaryStridesIntoVector unit-dim
+       // normalization — byte-exact vs the golden ([16,4096,4096,4096] on
+       // the input/out, [16,2048,2048,2048] on cos/sin)
     for m in 0..4 {
         let strides_off = match m {
             0 => 216,
