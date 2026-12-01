@@ -1969,17 +1969,11 @@ impl RewritePattern for ConvertPerAxisToOffsets {
             .iter()
             .map(|&v| rw.ctx.value(v).ty.shape.raw().to_vec())
             .collect();
-        let offsets =
-            crate::vpux::dialect::ie::infer_concat_offsets(&input_shapes, axis);
+        let offsets = crate::vpux::dialect::ie::infer_concat_offsets(&input_shapes, axis);
         let flat: Vec<i64> = offsets.iter().flatten().copied().collect();
         // replaceOpWithNewOp<IE::ConcatOp>(outType, inputs, offsets)
         let out_ty = rw.ctx.value(rw.ctx.op(op).results[0]).ty.clone();
-        let new = rw.create_before(
-            op,
-            OpName::new("IE", "Concat"),
-            operands,
-            vec![out_ty],
-        );
+        let new = rw.create_before(op, OpName::new("IE", "Concat"), operands, vec![out_ty]);
         rw.ctx.op_mut(new).loc = rw.ctx.op(op).loc.clone();
         rw.ctx.set_attr(
             new,
