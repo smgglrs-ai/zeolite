@@ -225,3 +225,42 @@ fn gqa9_barrier_ids() {
         }
     }
 }
+
+#[test]
+fn gqa9_task_wiring() {
+    let (ctx, _m) = emit_gqa_ctx();
+    for o in ctx.walk_block(ctx.module_block()) {
+        let d = ctx.op(o).name.clone();
+        if d.dialect == "VPURT" && d.op == "Task" {
+            let body = ctx.exec_body_block(o);
+            let inner = ctx.op(ctx.block(body).ops[0]);
+            let loc = ctx.op(o).loc.clone().unwrap_or_default();
+            let (wv, uv) = {
+                let seg = ctx
+                    .get_attr(o, "operandSegmentSizes")
+                    .and_then(|a| a.as_int_array())
+                    .map(|s| s.to_vec())
+                    .unwrap_or_else(|| vec![0, ctx.op(o).operands.len() as i64]);
+                let operands = ctx.op(o).operands.clone();
+                let w = operands[..seg[0] as usize].to_vec();
+                let u = operands[seg[0] as usize..seg[0] as usize + seg[1] as usize].to_vec();
+                (w, u)
+            };
+            let w: Vec<String> = wv.iter().map(|&v| bar_loc(&ctx, v)).collect();
+            let u: Vec<String> = uv.iter().map(|&v| bar_loc(&ctx, v)).collect();
+            println!(
+                "WIRE {}.{} {loc}\n   waits {w:?}\n   updates {u:?}",
+                inner.name.dialect, inner.name.op
+            );
+        }
+    }
+}
+
+fn bar_loc(ctx: &zeolite::vpux::ir::IrContext, v: zeolite::vpux::ir::ValueId) -> String {
+    match ctx.value(v).def {
+        zeolite::vpux::ir::ValueDef::OpResult { op, .. } => {
+            format!("{}", ctx.op(op).loc.clone().unwrap_or_default())
+        }
+        _ => "?".into(),
+    }
+}

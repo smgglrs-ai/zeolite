@@ -221,6 +221,10 @@ fn the_gqa_state_pin() {
         "symtab",
         "symtab.io.NetworkInput",
         "symtab.io.NetworkOutput",
+        "rela.task.dma.0.1.symtab.io.NetworkOutput",
+        // gqa9: AddBootstrapBarriers 1:1 (the per-unique-pid virtual
+        // index form) — 64 B byte-identical
+        "program.bootstrap",
     ] {
         let sec = report
             .sections

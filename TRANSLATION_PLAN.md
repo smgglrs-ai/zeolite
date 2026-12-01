@@ -3886,3 +3886,45 @@ dedup to the WRONG PASS. The blob: **853368 -> 852056 B (golden
   Output). Gates after every commit: rope + m4 + mnist FULL-BLOB
   BYTE GATES IDENTICAL, zdec2's 21-task form holds, 1008 tests
   green, fmt clean, goldens untouched.
+## stage33-gqa9 (2026-12-01, branch stage33-gqa9) — root 3's CONTENT half (the weights-table PPE scale word: ConvToNCE/DepthConvToNCE now thread origOp.getStaticScaleAttr() into WeightsTableParams' constScale, convert_IE_to_VPU_NCE.cpp:220/:655 — the gqa qk conv's FuseScale-folded 1/sqrt(128) query scale materializes as the golden's f3 04 b5 3d, was 1.0f) + the band assembled in const.Declare IR order (the golden's own model — its first DMA src addend 3392 ≠ its band's first slot 64: the reference's band is declare-ordered, NOT DMA-ordered; our DMA-order form matched mnist/m4/rope/zdec2 only by coincidence) + ROOT 1's program.bootstrap CLOSED TO BYTE-IDENTICAL (setBarrierIDs' next_same_id chain, VPUMI40XX/wlm_utils.cpp:132-154 — per-pid chaining over the ConfigureBarrier program order with the VIRTUAL index; AddBootstrapBarriers, VPUMI40XX/passes/add_bootstrap_barriers.cpp:35-73 — one entry per UNIQUE pid carrying the barrier's virtual index, not all pids sorted) (docs/vpux-gqa9-report.md)
+
+- **(a) the PPE scale chain pinned end-to-end**: the reference's
+  pre-conversion IR carries `IE.Convolution {static_scale =
+  0.0883883461}` (FuseScale's FuseStaticScaleToPpeBackward folded the
+  SDPA query-scale Multiply); ConvToNCE threads it into the weights
+  table's constScale; the float-float PPE word = toHex(constScale) =
+  the golden's own `f3 04 b5 3d` (verified = 1/sqrt(128) exactly).
+  Ours passed const_scale: None at all three sites (fixed at the
+  Conv + DepthConv sites 1:1; MatMulToNCE passes nullptr in the
+  reference too).
+- **(b) the band**: 8898 → 8960 B (golden 8928): the 16-entry
+  weights table landed on the golden's own slot 3456 with the
+  golden's PPE word. The REMAINING band diff is the const.Declare
+  CREATION order (ours [Subtract, Add_466, Greater, Add_557,
+  Select×2, SDPA23, 21, 24, 19, 22] vs the reference's [Select×2,
+  Add_466, Greater, Add_557, SDPA19, Subtract, SDPA21, 22, 23, 24])
+  — the fold re-creation sequence, entangled with the op-order walk
+  — plus the weightsPtr CMX offsets (root 2, 256-B lower).
+- **(c) program.bootstrap 120 B DIFF → OK (64 B, IDENTICAL)** and
+  the managedBarrier chain words now match (the section's first
+  divergence +0 → +16). THE PINNED REMAINING ROOT-1 OWNER: the
+  MISSING 31st barrier = the COS-GATHER's — our cos_gather SW
+  UPDATES the .memperm_NCWH barrier (2 producers; golden prod=1)
+  where the reference keeps a separate Gather_467 barrier the cos
+  GatherDMA waits; plus the reference's sin SW waits THREE barriers
+  (Transpose_517_1, Gather_467, anon) where ours waits one; plus
+  the reference's second barrier block reuses vids [0..7, 9..15]
+  (vid 24 → pid 14) where ours (one fewer) reuses [0..8, 10..13,
+  15]; plus the task ORDER divergence pinned at sequence position 8
+  (the reference's scatter input-0-CMX DMAs before the const DMAs);
+  plus the WLM pages (the reference's tasks carry wlmPage 0..3 —
+  zdec11's concurrent surface).
+- **(d)** the compile-perf gate GREEN (0.0514 s median under the
+  loaded box = 0.58x the reference's 0.089; HEAD measured 0.0665
+  under the same load; the quiet-machine baseline stays 0.0100).
+  gqa blob 309720 → 309656; the byte-identical set GREW
+  (program.bootstrap + rela.task.dma.0.1.symtab.io.NetworkOutput,
+  both asserted in the_gqa_state_pin now). Gates after every
+  commit: rope + m4 + mnist FULL-BLOB BYTE GATES IDENTICAL, 1011
+  tests green, fmt clean, `zeolite blob` sha256 795525b2…c96
+  unchanged, goldens untouched.
