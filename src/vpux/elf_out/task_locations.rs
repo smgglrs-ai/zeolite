@@ -115,12 +115,45 @@ fn inner_of(ctx: &IrContext, task: OpId) -> OpId {
 }
 
 /// The per-type task list in FIFO (IR) order — the compute tasks whose
-/// inner op is the kind's op class.
+/// inner op is the kind's op class. GQA14: the DPU VARIANT list
+/// enumerates the DPUTask ops (one per workload — the reference's
+/// VPUIP2VPUMI40XX conversion creates one VPUMI40XX.DPUVariantOp per
+/// DPUTask, nce_cluster_task_rewriter.cpp's createVPUMI40XXVariant
+/// loop), in FIFO order (NCE task order, workload order within the
+/// task's variants region); the INVARIANT list stays per-NCEClusterTask
+/// (one invariant per task, :110-153).
 fn tasks_of_kind(ctx: &IrContext, kind: TaskListKind) -> Vec<OpId> {
     let (dialect, op) = match kind {
-        TaskListKind::DpuInvariant | TaskListKind::DpuVariant => ("VPUIP", "NCEClusterTask"),
+        TaskListKind::DpuInvariant => ("VPUIP", "NCEClusterTask"),
+        TaskListKind::DpuVariant => ("VPUIP", "DPUTask"),
         TaskListKind::ActKernelRange | TaskListKind::ActKernelInvocation => ("VPUIP", "SW.Kernel"),
     };
+    if kind == TaskListKind::DpuVariant {
+        // walk the NCE tasks' variants regions (the DPUTask ops are
+        // region-nested, not module-level)
+        let mut out = Vec::new();
+        for &t in ctx.walk_block(ctx.module_block()).iter() {
+            let is_nce_task = ctx.op(t).name.dialect == "VPURT" && ctx.op(t).name.op == "Task" && {
+                let i = ctx.op(inner_of(ctx, t)).name.clone();
+                i.dialect == "VPUIP" && i.op == "NCEClusterTask"
+            };
+            if !is_nce_task {
+                continue;
+            }
+            let inner = inner_of(ctx, t);
+            for &r in &ctx.op(inner).regions {
+                for &b in &ctx.region(r).blocks.clone() {
+                    for &sub in &ctx.block(b).ops.clone() {
+                        let sd = ctx.op(sub);
+                        if sd.name.dialect == dialect && sd.name.op == op {
+                            out.push(sub);
+                        }
+                    }
+                }
+            }
+        }
+        return out;
+    }
     ctx.walk_block(ctx.module_block())
         .into_iter()
         .filter(|&t| {

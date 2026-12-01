@@ -103,7 +103,42 @@ pub fn run_local_dce(ctx: &mut IrContext, block: crate::vpux::ir::BlockId) {
         // substrate models) is DCE-able. VPUIP/VPURT/memref/async ops
         // (e.g. the resultless VPUIP.SwKernelRun) are KEPT, as in the
         // reference.
-        if !matches!(od.name.dialect.as_str(), "IE" | "VPU" | "const") {
+        // GQA14: the VPUIP `Pure`-trait ops (tblgen VPUIP/ops.td —
+        // the ops carrying `Pure` in their trait list) are ALSO
+        // trivially dead when resultless-used: the view-like surface
+        // (SubView/ConcatView/PermuteCast/QuantizeCast/GenericReshape/
+        // ShapeCast/View/ExtractFlatSlice + the sparse/bounded-buffer
+        // group casts + StaticAlloc/Stub). This is what erases the
+        // dead inner GR of the position_ids [1]-sandwich at the
+        // post-AddBuffersForNetResults canonicalizer (refdump
+        // 37333→37755: VPUIP GR Subtract_462_18/19 both gone — the
+        // FuseReshapes product leaves the inner [1,1,1,1]→[1] GR with
+        // zero users and the driver's trivially-dead sweep removes
+        // it). NNDMA/Copy/SW.Kernel/PermuteDMA (modeled effects) stay
+        // KEPT.
+        const VPUIP_PURE_OPS: &[&str] = &[
+            "DistributedCast",
+            "NonDistributedCast",
+            "SubView",
+            "ConcatView",
+            "PermuteCast",
+            "QuantizeCast",
+            "GenericReshape",
+            "StaticAlloc",
+            "ShapeCast",
+            "GroupSparseBuffer",
+            "UngroupSparseBuffer",
+            "StorageElementTable",
+            "Stub",
+            "View",
+            "ExtractFlatSlice",
+            "GroupBoundedBuffer",
+            "UngroupBoundedBuffer",
+        ];
+        let dce_able = matches!(od.name.dialect.as_str(), "IE" | "VPU" | "const")
+            || (od.name.dialect.as_str() == "VPUIP"
+                && VPUIP_PURE_OPS.contains(&od.name.op.as_str()));
+        if !dce_able {
             return false;
         }
         od.results.iter().all(|&r| ctx.value(r).uses.is_empty())

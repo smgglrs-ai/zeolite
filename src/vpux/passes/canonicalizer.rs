@@ -1316,6 +1316,67 @@ fn single_use(ctx: &crate::vpux::ir::IrContext, v: crate::vpux::ir::ValueId) -> 
 }
 
 // ---------------------------------------------------------------------------
+// VPUIP::GenericReshapeOp::getCanonicalizationPatterns
+// (VPUIP/IR/ops/generic_reshape.cpp:167-172) — FuseReshapes.
+// GQA14: the [1]-SANDWICH COLLAPSE OWNER. The reference bufferizes the
+// position_ids chain with the AR[1,1,1,1]→[1] + AR[1]→[1,1,1,1] pair
+// intact (refdump 36070: VPUIP GR Subtract_462_18/19) and this pattern
+// — the ONLY VPUIP.GenericReshape canonicalization — collapses the pair
+// at the post-AddBuffersForNetResults canonicalizer (refdump 37333→
+// 37755: both GRs gone, the two consumer Copies re-target the SW.Add's
+// DDR copy directly). The fused GR(GR(x, t1), t2) → GR(x, t2) then hits
+// the identity arm of GenericReshapeOp::fold (generic_reshape.cpp:125,
+// already translated in try_fold) whenever t2 == x's type — the
+// sandwich's exact form — leaving zero reshapes.
+// ---------------------------------------------------------------------------
+
+/// generic_reshape.cpp:144-165 `FuseReshapes` — a GenericReshape whose
+/// input is another GenericReshape fuses into ONE GenericReshape over
+/// the producer's input, keeping the OUTER's output type. NO other
+/// guard (no single-use check — the producer stays for its other
+/// users).
+struct VPUIPFuseReshapes;
+
+impl RewritePattern for VPUIPFuseReshapes {
+    fn name(&self) -> &'static str {
+        "VPUIPFuseReshapes"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/VPUIP/IR/ops/generic_reshape.cpp:144-165 (registered :167-172)"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(OpName::new("VPUIP", "GenericReshape"))
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
+        if rw.ctx.op(op).name != OpName::new("VPUIP", "GenericReshape") {
+            return Ok(false);
+        }
+        let input = rw.ctx.op(op).operands[0];
+        let Some(prev) = rw.ctx.defining_op(input) else {
+            return Ok(false);
+        };
+        if rw.ctx.op(prev).name != OpName::new("VPUIP", "GenericReshape") {
+            return Ok(false);
+        }
+        // replaceOpWithNewOp<VPUIP::GenericReshapeOp>(origOp,
+        // origOp.getOutput().getType(), producerReshapeOp.getInput())
+        // — the new op carries the original's loc
+        let prev_input = rw.ctx.op(prev).operands[0];
+        let out_ty = rw.ctx.value(rw.ctx.op(op).results[0]).ty.clone();
+        let new = rw.create_before(
+            op,
+            OpName::new("VPUIP", "GenericReshape"),
+            vec![prev_input],
+            vec![out_ty],
+        );
+        rw.ctx.op_mut(new).loc = rw.ctx.op(op).loc.clone();
+        let res = rw.ctx.op(new).results[0];
+        rw.replace_op(op, &[res]);
+        Ok(true)
+    }
+}
+
+// ---------------------------------------------------------------------------
 // affine_reshape.cpp:150-241 — IE::AffineReshapeOp::getCanonicalizationPatterns
 // (:245-248): FuseAffineReshapes + FuseWithReshape. The zdec5 res-chain
 // owner: the q-head as_fc output_reshape pairs (AR(8x128x1x1->8x128) +
@@ -2927,6 +2988,11 @@ impl Pass for CanonicalizerPass {
             // 61_165 -> 63_166)
             set.add(Box::new(FuseAffineReshapes));
             set.add(Box::new(FuseWithReshape));
+            // VPUIP::GenericReshapeOp::getCanonicalizationPatterns
+            // (VPUIP/IR/ops/generic_reshape.cpp:167-172) — FuseReshapes,
+            // the GQA14 [1]-sandwich collapse owner (see the pattern's
+            // doc block)
+            set.add(Box::new(VPUIPFuseReshapes));
             // IE.ShapeCastOp::getCanonicalizationPatterns
             // (shape_cast.cpp:105-108) — the round-7 member-280 surface
             // (the shapecast_expand_0/shapecast_out daisy-chain fold)

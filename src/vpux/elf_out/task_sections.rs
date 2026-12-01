@@ -1319,7 +1319,38 @@ pub fn emit_task_sections(ctx: &IrContext) -> Result<TaskSections, String> {
                 } else {
                     super::task_locations::TaskListKind::ActKernelInvocation
                 };
-                if let Some(&loc) = locations.location.get(&(wi.head, secondary)) {
+                if is_dpu {
+                    // GQA14: the variant list is keyed by the DPUTask
+                    // ops (one slot per workload); the work item's
+                    // descriptor pointer = the HEAD task's FIRST
+                    // variant's slot
+                    let inner = inner_op(ctx, wi.head);
+                    let mut first_variant_loc = None;
+                    for &r in &ctx.op(inner).regions {
+                        for &b in &ctx.region(r).blocks.clone() {
+                            for &sub in &ctx.block(b).ops.clone() {
+                                if ctx.op(sub).name.dialect == "VPUIP"
+                                    && ctx.op(sub).name.op == "DPUTask"
+                                {
+                                    first_variant_loc = locations.location.get(&(
+                                        sub,
+                                        super::task_locations::TaskListKind::DpuVariant,
+                                    ));
+                                    break;
+                                }
+                            }
+                            if first_variant_loc.is_some() {
+                                break;
+                            }
+                        }
+                        if first_variant_loc.is_some() {
+                            break;
+                        }
+                    }
+                    if let Some(&loc) = first_variant_loc {
+                        e[0..8].copy_from_slice(&loc.to_le_bytes());
+                    }
+                } else if let Some(&loc) = locations.location.get(&(wi.head, secondary)) {
                     e[0..8].copy_from_slice(&loc.to_le_bytes());
                 }
                 work_item_of_task.push((wi.head, wi_idx));
@@ -1576,6 +1607,42 @@ fn emit_dpu_tasks(
     let mut var_data = Vec::new();
     let mut var_relas = Vec::new();
     let mut constant_data = Vec::new();
+    // GQA14: the per-task DPUTask lists (one DPUTask per workload —
+    // the reference's variants-region product; CorrectNCEWorkloads'
+    // channel split gives the mask_add expand MaxPool TWO, the
+    // dpu.variant 1344-vs-1568 owner) + the flat FIFO variant list —
+    // the VPUIP2VPUMI40XX conversion's variant op order
+    // (nce_cluster_task_rewriter.cpp walks the NCE tasks, each
+    // creating its variants in region order). The flat list sets the
+    // GLOBAL variant indices (var_tag = global idx + 1,
+    // dpu_variant_rewriter.cpp:35-37 — dump-pinned on the golden's
+    // split pair: tags 5/6 over invariant_index 4) and the chain order.
+    let dpu_tasks_of: Vec<Vec<OpId>> = nce_tasks
+        .iter()
+        .map(|&t| {
+            let inner = inner_op(ctx, t);
+            let mut v: Vec<OpId> = Vec::new();
+            for &r in &ctx.op(inner).regions {
+                for &b in &ctx.region(r).blocks.clone() {
+                    for &sub in &ctx.block(b).ops.clone() {
+                        if ctx.op(sub).name.dialect == "VPUIP" && ctx.op(sub).name.op == "DPUTask" {
+                            v.push(sub);
+                        }
+                    }
+                }
+            }
+            v
+        })
+        .collect();
+    let mut flat_variants: Vec<OpId> = Vec::new();
+    let mut flat_variant_parents: Vec<OpId> = Vec::new();
+    for (i, vs) in dpu_tasks_of.iter().enumerate() {
+        for _ in 0..vs.len() {
+            flat_variant_parents.push(nce_tasks[i]);
+        }
+        flat_variants.extend_from_slice(vs);
+    }
+    let total_variants = flat_variants.len();
     for (idx, &t) in nce_tasks.iter().enumerate() {
         let inner = inner_op(ctx, t);
         let operands = ctx.op(inner).operands.clone();
@@ -1755,16 +1822,21 @@ fn emit_dpu_tasks(
                     .copied()
             })
             .unwrap_or(0);
-        let variant_addr = locations
-            .location
-            .get(&(t, super::task_locations::TaskListKind::DpuVariant))
-            .copied()
+        let variant_addr = dpu_tasks_of
+            .get(idx)
+            .and_then(|vs| vs.first().copied())
+            .and_then(|dp| {
+                locations
+                    .location
+                    .get(&(dp, super::task_locations::TaskListKind::DpuVariant))
+                    .copied()
+            })
             .unwrap_or(0);
         let plan = DpuCmxPlan {
             invariant_addr,
             invariant_count: nce_tasks.len(),
             variant_addr,
-            variant_count: nce_tasks.len(),
+            variant_count: total_variants,
             act_addr,
             act_region_bytes: spec.act_region_bytes(),
             odu_out_addr: odu_addr,
@@ -1778,313 +1850,405 @@ fn emit_dpu_tasks(
         let (wait, update) = task_segments(ctx, t);
         let (wait_lo, _wait_hi) = barrier_masks(ctx, &wait);
         let (post_lo, _post_hi) = barrier_masks(ctx, &update);
-        let cfg = DpuTaskCfg {
-            inv_idx: idx,
-            workload_id: idx as u32,
-            own_variant_addr: variant_addr,
-            wait_mask_lo: wait_lo,
-            post_mask_lo: post_lo,
-            // the invariant tail's group/mask word: the task's own
-            // 8-bit-reduced wait mask (reduceWaitMaskTo8bit,
-            // ELF/utils/utils.cpp:188-204 — pinned against the golden
-            // mnist-12: inv0 waits id 6 -> 0x4001, inv1 -> 0x2001, inv2
-            // -> 0x1001, inv3 -> 0x801, inv4 -> 0x401)
-            deprecated_pad: reduce_wait_mask(wait_lo),
-            // THE VARIANT CHAIN (dpu_variant_rewriter.cpp:68-70 +
-            // VPUMI40XX2VPUASM dpu_variant_rewriter.cpp:19-30): the
-            // variant's NextLink (the previousTask chain the VPUMI40XX
-            // variants carry) sets next_sram_job_valid + the next
-            // variant's encoded slot — the DPU prefetches the next sram
-            // job. The chain is built per (TaskType, tileIdx, listIdx)
-            // — enumerateAndChainOperations' chainKey
-            // (convert_VPUIP_to_VPUMI40XX.cpp:78) — and the DPU list
-            // index separates at the WLM PAGE boundary: variants in
-            // different pages never chain. The golden zdec2 (the first
-            // MULTI-PAGE corpus entry): 6 chains, breaks after tasks
-            // 3/9/12/16/21 (+22 the global last) — exactly the page
-            // boundaries; the single-page m4/mnist corpora chain every
-            // variant in list order (their form, unchanged).
-            next_variant_addr: nce_tasks.get(idx + 1).and_then(|&tn| {
-                let page_of = |op: OpId| ctx.get_attr(op, "wlmPage").and_then(|a| a.as_int());
-                if page_of(t) == page_of(tn) {
+        // GQA14: the task's WORKLOAD list — one variant per DPUTask
+        // (the CorrectNCEWorkloads channel split; tasks without a
+        // DPUTask — no workloads attr — keep the single synthesized
+        // tile). The per-variant barrier rule
+        // (lowerToRegBarrierCfgOpWithDPUVariantParent,
+        // lower_to_registers.hpp:1006-1042): a single-variant group
+        // carries both masks; in a multi-variant group ONLY the first
+        // waits and ONLY the last posts (dump-pinned on the golden's
+        // split pair: V4 cbar=0x4000/pbar=0, V5 cbar=0/pbar=0x2000).
+        // The invariant itself carries the task's FULL masks (its own
+        // waitBarriers/updateBarriers sets) — inv_cfg.
+        let task_dpus = &dpu_tasks_of[idx];
+        let var_base: usize = dpu_tasks_of[..idx].iter().map(|v| v.len()).sum();
+        let n_wl = task_dpus.len().max(1);
+        for vi in 0..n_wl {
+            let global_vi = var_base + vi;
+            let dp = task_dpus.get(vi).copied();
+            // the workload tile: the base tile + the C-split z window
+            // from the DPUTask's own attrs (the split workloads' out/in
+            // z coordinates; unsplit tasks leave the defaults)
+            let mut tile = spec.tiles()[0].clone();
+            if let Some(dp) = dp {
+                let ia = |k: &str| {
+                    ctx.get_attr(dp, k)
+                        .and_then(|a| a.as_int_array())
+                        .map(|a| a.to_vec())
+                };
+                if let (Some(os0), Some(oe0), Some(is0), Some(ie0)) = (
+                    ia("workload_out_start"),
+                    ia("workload_out_end"),
+                    ia("workload_in_start"),
+                    ia("workload_in_end"),
+                ) {
+                    if os0[2] != 0 || oe0[2] + 1 != spec.c_out as i64 {
+                        tile.out_z = os0[2] as usize;
+                        tile.out_c = (oe0[2] - os0[2] + 1) as usize;
+                        tile.in_z = is0[2] as usize;
+                        tile.in_c = (ie0[2] - is0[2] + 1) as usize;
+                    }
+                }
+            }
+            let own_addr = dp
+                .and_then(|d| {
                     locations
                         .location
-                        .get(&(tn, super::task_locations::TaskListKind::DpuVariant))
+                        .get(&(d, super::task_locations::TaskListKind::DpuVariant))
                         .copied()
+                })
+                .unwrap_or(variant_addr);
+            let mut cfg = DpuTaskCfg {
+                inv_idx: idx,
+                workload_id: global_vi as u32,
+                own_variant_addr: own_addr,
+                wait_mask_lo: if n_wl == 1 || vi == 0 { wait_lo } else { 0 },
+                post_mask_lo: if n_wl == 1 || vi + 1 == n_wl {
+                    post_lo
                 } else {
-                    None
+                    0
+                },
+                // the invariant tail's group/mask word: the task's own
+                // 8-bit-reduced wait mask (reduceWaitMaskTo8bit,
+                // ELF/utils/utils.cpp:188-204 — pinned against the golden
+                // mnist-12: inv0 waits id 6 -> 0x4001, inv1 -> 0x2001, inv2
+                // -> 0x1001, inv3 -> 0x801, inv4 -> 0x401)
+                deprecated_pad: reduce_wait_mask(wait_lo),
+                // THE VARIANT CHAIN (dpu_variant_rewriter.cpp:68-70 +
+                // VPUMI40XX2VPUASM dpu_variant_rewriter.cpp:19-30): the
+                // variant's NextLink (the previousTask chain the VPUMI40XX
+                // variants carry) sets next_sram_job_valid + the next
+                // variant's encoded slot — the DPU prefetches the next sram
+                // job. The chain is built per (TaskType, tileIdx, listIdx)
+                // — enumerateAndChainOperations' chainKey
+                // (convert_VPUIP_to_VPUMI40XX.cpp:78) — and the DPU list
+                // index separates at the WLM PAGE boundary: variants in
+                // different pages never chain. The golden zdec2 (the first
+                // MULTI-PAGE corpus entry): 6 chains, breaks after tasks
+                // 3/9/12/16/21 (+22 the global last) — exactly the page
+                // boundaries; the single-page m4/mnist corpora chain every
+                // variant in list order (their form, unchanged). GQA14:
+                // the chain walks the FLAT variant list (the split pair
+                // chains V4->V5->V6 — the golden's var_cfg words).
+                next_variant_addr: flat_variants.get(global_vi + 1).and_then(|&dn| {
+                    let pn = flat_variant_parents[global_vi + 1];
+                    let page_of = |op: OpId| ctx.get_attr(op, "wlmPage").and_then(|a| a.as_int());
+                    if page_of(t) == page_of(pn) {
+                        locations
+                            .location
+                            .get(&(dn, super::task_locations::TaskListKind::DpuVariant))
+                            .copied()
+                    } else {
+                        None
+                    }
+                }),
+            };
+            // the invariant's cfg: the task's FULL barrier sets (the
+            // invariant is the scheduling unit — its own
+            // waitBarriers/updateBarriers) + the first variant's own
+            // address (unused by the invariant gen)
+            let cfg_inv = DpuTaskCfg {
+                wait_mask_lo: wait_lo,
+                post_mask_lo: post_lo,
+                own_variant_addr: variant_addr,
+                workload_id: idx as u32,
+                next_variant_addr: cfg.next_variant_addr,
+                ..cfg
+            };
+            // THE ELTWISE ARM (NCETaskType::ELTWISE = 4 — the gqa-4
+            // session): the register model is the hardware-proven
+            // K-split-combine eltwise (workload_dpu_mm's
+            // gen_eltwise_add_* — docs/dpu-field-derivation.md "The
+            // eltwise add"), generalized from the dense z-line 1x1-spatial
+            // form to the NCEEltwise task's shapes: operand A = the
+            // WEIGHTS-slot input (input2 rides the weight pipeline,
+            // nce_cluster_task.rs :810), operand B = the input slot, the
+            // spatial words from the memrefs.
+            let (mut inv, mut var) = if task_type == 4 {
+                let c = ((is_[1] as usize + 15) / 16 * 16).max(16);
+                let (h, w) = (is_[2] as usize, is_[3] as usize);
+                let (oh, ow) = (os[2] as usize, os[3] as usize);
+                let a_elems: usize = weights_v
+                    .map(|wv| ctx.value(wv).ty.shape.raw().iter().product::<i64>().max(0) as usize)
+                    .unwrap_or(c);
+                let a_addr = weights_v
+                    .and_then(|wv| nce_operand_addr(ctx, wv).map(|(a, _)| a))
+                    .unwrap_or(cmx_base);
+                let inv_addr = invariant_addr + 352 * idx as u64;
+                let mut inv = crate::workload_dpu_mm::gen_eltwise_add_invariant_clamped(
+                    c,
+                    a_addr,
+                    act_addr,
+                    odu_addr,
+                    &cfg_inv,
+                    inv_addr,
+                    // the no-clamp default (f32 -0.0 bits 0x8000_0000 —
+                    // the golden gqa eltwise's own lclamp word; -inf was
+                    // the matmul probe's clamped form)
+                    f32::from_bits(0x8000_0000),
+                );
+                let mut var =
+                    crate::workload_dpu_mm::gen_eltwise_add_variant(c, a_addr, &cfg, inv_addr);
+                // the spatial generalization (the matmul form hardcodes the
+                // 1x1 dense z-line; the NCEEltwise task carries its own
+                // H/W — the same word layouts the conv path writes)
+                inv.registers.tensor_size0 = (w as u32) | ((h as u32) << 14);
+                inv.registers.te_dim0 = (oh as u32 - 1) | ((c as u32 - 1) << 13);
+                inv.registers.te_dim1 = ow as u32 - 1;
+                var.registers.workload_size0 = (w as u32) | ((h as u32) << 14);
+                var.registers.te_end0 = (oh as u32 - 1) | ((c as u32 - 1) << 13);
+                var.registers.te_end1 = ow as u32 - 1;
+                // operand A's ELEMENT count (the golden eltwise's
+                // weight_size semantics — the whole A, not per-entry)
+                var.registers.weight_size = a_elems as u32;
+                (inv, var)
+            } else {
+                let mut inv =
+                    crate::workload_dpu_gen::gen_conv_invariant(&spec, &plan, &cfg_inv, &tile);
+                let mut var = crate::workload_dpu_gen::gen_conv_variant(&spec, &plan, &cfg, &tile);
+                // GQA14: the global variant tag (dpu_variant_rewriter.cpp:
+                // 35-37 — taskIdx = the variant's OWN list index + 1;
+                // dump-pinned on the golden's split pair: tags 5/6 over
+                // invariant_index 4). The 1:1 corpora coincide (global ==
+                // inv_idx); the split diverges.
+                var.registers.invar_ptr =
+                    (var.registers.invar_ptr & 0xFFFF) | (((global_vi as u32) + 1) << 16);
+                // the group's invar_lptr_force (dpu_variant_rewriter.cpp:
+                // 73-75 — taskListCfgOp[0].getIsFirstVariant() || a
+                // ForceInvRead): only the FIRST variant of a shared
+                // invariant group carries bit 14 (dump-pinned on the
+                // golden's split pair: V4 0x0652c000, V5 0x06598000); the
+                // single-variant groups all carry it
+                if vi > 0 {
+                    var.registers.var_cfg &= !(1 << 14);
                 }
-            }),
-        };
-        // the workload split: the corpus form is one workload covering
-        // the whole output (the single-tile tiles() head)
-        let tile = spec.tiles()[0].clone();
-        // THE ELTWISE ARM (NCETaskType::ELTWISE = 4 — the gqa-4
-        // session): the register model is the hardware-proven
-        // K-split-combine eltwise (workload_dpu_mm's
-        // gen_eltwise_add_* — docs/dpu-field-derivation.md "The
-        // eltwise add"), generalized from the dense z-line 1x1-spatial
-        // form to the NCEEltwise task's shapes: operand A = the
-        // WEIGHTS-slot input (input2 rides the weight pipeline,
-        // nce_cluster_task.rs :810), operand B = the input slot, the
-        // spatial words from the memrefs.
-        let (mut inv, mut var) = if task_type == 4 {
-            let c = ((is_[1] as usize + 15) / 16 * 16).max(16);
-            let (h, w) = (is_[2] as usize, is_[3] as usize);
-            let (oh, ow) = (os[2] as usize, os[3] as usize);
-            let a_elems: usize = weights_v
-                .map(|wv| ctx.value(wv).ty.shape.raw().iter().product::<i64>().max(0) as usize)
-                .unwrap_or(c);
-            let a_addr = weights_v
-                .and_then(|wv| nce_operand_addr(ctx, wv).map(|(a, _)| a))
-                .unwrap_or(cmx_base);
-            let inv_addr = invariant_addr + 352 * idx as u64;
-            let mut inv = crate::workload_dpu_mm::gen_eltwise_add_invariant_clamped(
-                c,
-                a_addr,
-                act_addr,
-                odu_addr,
-                &cfg,
-                inv_addr,
-                // the no-clamp default (f32 -0.0 bits 0x8000_0000 —
-                // the golden gqa eltwise's own lclamp word; -inf was
-                // the matmul probe's clamped form)
-                f32::from_bits(0x8000_0000),
-            );
-            let mut var =
-                crate::workload_dpu_mm::gen_eltwise_add_variant(c, a_addr, &cfg, inv_addr);
-            // the spatial generalization (the matmul form hardcodes the
-            // 1x1 dense z-line; the NCEEltwise task carries its own
-            // H/W — the same word layouts the conv path writes)
-            inv.registers.tensor_size0 = (w as u32) | ((h as u32) << 14);
-            inv.registers.te_dim0 = (oh as u32 - 1) | ((c as u32 - 1) << 13);
-            inv.registers.te_dim1 = ow as u32 - 1;
-            var.registers.workload_size0 = (w as u32) | ((h as u32) << 14);
-            var.registers.te_end0 = (oh as u32 - 1) | ((c as u32 - 1) << 13);
-            var.registers.te_end1 = ow as u32 - 1;
-            // operand A's ELEMENT count (the golden eltwise's
-            // weight_size semantics — the whole A, not per-entry)
-            var.registers.weight_size = a_elems as u32;
-            (inv, var)
-        } else {
-            let inv = crate::workload_dpu_gen::gen_conv_invariant(&spec, &plan, &cfg, &tile);
-            let var = crate::workload_dpu_gen::gen_conv_variant(&spec, &plan, &cfg, &tile);
-            (inv, var)
-        };
-        // fillProfilingCfg's gate (dpu_invariant_rewriter.cpp:226-233 +
-        // dpu_variant_rewriter.cpp:129-140): the hwp/stat words are
-        // written ONLY when the profiling inputs are present
-        // (getProfilingData/getWorkloadId). The vpux chain compiles
-        // without profiling (no profiling operand ever exists on the
-        // corpus) — the golden m4's own form: hwp_ctrl = 0,
-        // hwp_cmx_mem_addr = 0, the variant's stat_en bits clear,
-        // hwp_wload_id = 0.
-        {
-            let invp = &mut inv as *mut _ as *mut crate::workload_dpu::VpuDPUInvariant;
-            unsafe {
-                (*invp).registers.hwp_ctrl = 0;
-                (*invp).registers.hwp_cmx_mem_addr = 0;
-                // the variant's fillProfilingCfg words
-                var.registers.offset_addr &= !((1 << 13) | (1 << 14));
-                var.registers.hwp_wload_id = 0;
+                // GQA14: the invariant's variant_count = the task's
+                // workload count (the shared-invariant group — golden inv4
+                // = 2; VpuDPUInvariant::variant_count at +344)
+                inv.variant_count = n_wl as u16;
+                (inv, var)
+            };
+            // fillProfilingCfg's gate (dpu_invariant_rewriter.cpp:226-233 +
+            // dpu_variant_rewriter.cpp:129-140): the hwp/stat words are
+            // written ONLY when the profiling inputs are present
+            // (getProfilingData/getWorkloadId). The vpux chain compiles
+            // without profiling (no profiling operand ever exists on the
+            // corpus) — the golden m4's own form: hwp_ctrl = 0,
+            // hwp_cmx_mem_addr = 0, the variant's stat_en bits clear,
+            // hwp_wload_id = 0.
+            {
+                let invp = &mut inv as *mut _ as *mut crate::workload_dpu::VpuDPUInvariant;
+                unsafe {
+                    (*invp).registers.hwp_ctrl = 0;
+                    (*invp).registers.hwp_cmx_mem_addr = 0;
+                    // the variant's fillProfilingCfg words
+                    var.registers.offset_addr &= !((1 << 13) | (1 << 14));
+                    var.registers.hwp_wload_id = 0;
+                }
             }
-        }
-        // THE STAGE29-MNIST4 REGISTER DELTAS (the golden mnist-12's own
-        // forms, each pinned by the blob diff):
-        // - kernel_pad_cfg pad_*_en (bits 1-4) CLEARED: NO lowerToReg
-        //   writer sets them (the only padding words are the variant's
-        //   IDUPadding pad_count fields, lower_to_registers.hpp:812-826)
-        //   — the golden's padded convs ([2,2,2,2] on conv1/conv2)
-        //   carry kpc = 0x40208aa0 with the pad bits clear. The gen's
-        //   pad>0 arm is the divergence (m4's convs are unpadded, so
-        //   its byte gate never caught it).
-        // - odu_cfg memory mode + permutation (expand_dpu_config_
-        //   invariant_odu.cpp:108-128 + 176-192): configurePermuteMode
-        //   maps the OUTPUT dims order onto ODUPermuteDataMode (NHWC ->
-        //   PERMUTE_ZXY = 0, skipped at :230-232; NCHW -> PERMUTE_XYZ
-        //   = 5, the golden pool2's bits 27-29), and
-        //   configureMemoryMode maps isSuperdense onto mode bit 18 (the
-        //   golden's superdense 3x3 MaxPool [1,16,4,4] NCHW — W=4 is
-        //   not 16-aligned, nce_sparsity.cpp:443-455).
-        {
-            let invp = &mut inv as *mut _ as *mut crate::workload_dpu::VpuDPUInvariant;
-            let out_order = out_ty.order.canonical_name().to_string();
-            let out_mem_inner = out_ty.mem_shape().last().copied().unwrap_or(0);
-            let out_elem_bits = out_ty.elem_type.bit_width() as i64;
-            let alignment = std::cmp::max(128 / out_elem_bits, 16);
-            let is_superdense = out_mem_inner % alignment != 0;
-            unsafe {
-                (*invp).registers.kernel_pad_cfg &= !0x1E;
-                // THE STATIC-0 wt_offset (dpu.cpp:114-129 — the reloc's
-                // source is the INPUT placeholder, "Using input as
-                // source just as a placeholder", and NO rela section
-                // patches the DPU invariant in ANY golden: zdec2's 23
-                // tasks and mnist's 5 all carry wt_offset = 0 — fused
-                // convs, non-fused convs AND maxpools; the KG data
-                // resolves via the VARIANT's weight_start + the table
-                // words themselves, never via wt_offset). The gen's
-                // maxpool slab_act form and the non-fused conv's
-                // resolved weights base are divergences the mnist
-                // content-diffs carried.
-                (*invp).registers.wt_offset = 0;
-                // THE MAXPOOL INT-ROUND (expand_dpu_config_invariant_
-                // ppe.cpp:199-201): roundMode = NONE (PPEIntRoundMode
-                // NONE = 3, attributes.td:106-115) lands in ppe_scale's
-                // round field (bits 10-11) — every golden maxpool
-                // carries ppe_scale = 0x00010c00 (mult=1 | round=3)
-                // against the conv's 0x00010000 (RNE = 0).
-                if task_type == 2 {
-                    (*invp).registers.ppe_scale |= 3 << 10;
+            // THE STAGE29-MNIST4 REGISTER DELTAS (the golden mnist-12's own
+            // forms, each pinned by the blob diff):
+            // - kernel_pad_cfg pad_*_en (bits 1-4) CLEARED: NO lowerToReg
+            //   writer sets them (the only padding words are the variant's
+            //   IDUPadding pad_count fields, lower_to_registers.hpp:812-826)
+            //   — the golden's padded convs ([2,2,2,2] on conv1/conv2)
+            //   carry kpc = 0x40208aa0 with the pad bits clear. The gen's
+            //   pad>0 arm is the divergence (m4's convs are unpadded, so
+            //   its byte gate never caught it).
+            // - odu_cfg memory mode + permutation (expand_dpu_config_
+            //   invariant_odu.cpp:108-128 + 176-192): configurePermuteMode
+            //   maps the OUTPUT dims order onto ODUPermuteDataMode (NHWC ->
+            //   PERMUTE_ZXY = 0, skipped at :230-232; NCHW -> PERMUTE_XYZ
+            //   = 5, the golden pool2's bits 27-29), and
+            //   configureMemoryMode maps isSuperdense onto mode bit 18 (the
+            //   golden's superdense 3x3 MaxPool [1,16,4,4] NCHW — W=4 is
+            //   not 16-aligned, nce_sparsity.cpp:443-455).
+            {
+                let invp = &mut inv as *mut _ as *mut crate::workload_dpu::VpuDPUInvariant;
+                let out_order = out_ty.order.canonical_name().to_string();
+                let out_mem_inner = out_ty.mem_shape().last().copied().unwrap_or(0);
+                let out_elem_bits = out_ty.elem_type.bit_width() as i64;
+                let alignment = std::cmp::max(128 / out_elem_bits, 16);
+                let is_superdense = out_mem_inner % alignment != 0;
+                unsafe {
+                    (*invp).registers.kernel_pad_cfg &= !0x1E;
+                    // THE STATIC-0 wt_offset (dpu.cpp:114-129 — the reloc's
+                    // source is the INPUT placeholder, "Using input as
+                    // source just as a placeholder", and NO rela section
+                    // patches the DPU invariant in ANY golden: zdec2's 23
+                    // tasks and mnist's 5 all carry wt_offset = 0 — fused
+                    // convs, non-fused convs AND maxpools; the KG data
+                    // resolves via the VARIANT's weight_start + the table
+                    // words themselves, never via wt_offset). The gen's
+                    // maxpool slab_act form and the non-fused conv's
+                    // resolved weights base are divergences the mnist
+                    // content-diffs carried.
+                    (*invp).registers.wt_offset = 0;
+                    // THE MAXPOOL INT-ROUND (expand_dpu_config_invariant_
+                    // ppe.cpp:199-201): roundMode = NONE (PPEIntRoundMode
+                    // NONE = 3, attributes.td:106-115) lands in ppe_scale's
+                    // round field (bits 10-11) — every golden maxpool
+                    // carries ppe_scale = 0x00010c00 (mult=1 | round=3)
+                    // against the conv's 0x00010000 (RNE = 0).
+                    if task_type == 2 {
+                        (*invp).registers.ppe_scale |= 3 << 10;
+                    }
+                    let mut odu = (*invp).registers.odu_cfg;
+                    // configureDataReuse (expand_dpu_config_invariant_odu.cpp:
+                    // 81-105): the workload's MPEMode maps onto the ODU
+                    // activation-reuse NTHW field (bits 25-26) — CUBOID_4x16 →
+                    // NTHW_4 (1), CUBOID_8x16 → NTHW_8 (2), CUBOID_16x16 →
+                    // NTHW_16 (3); ELTWISE is FORCED to CUBOID_8x16 (:84-86 —
+                    // "Hardware only supports MPE_Mode_CUBOID_8x16 for
+                    // Elementwise addition"; the task's own stamped attr is
+                    // already 8x16 — the Cuboid8MpeModeModel). The gen's
+                    // hardcoded NTHW_16 was the m4/mnist all-tie form; zdec2's
+                    // convs carry the cost-model-selected modes (the golden's
+                    // 0x0402/0x0202 odu words on the C=128/256 convs). The
+                    // stamp rides the task's DPUTask variant entry (the
+                    // workloads family's product — nce_cluster_task.rs's
+                    // addDPUTasks copy).
+                    let dpu_variant_entry = ctx
+                        .op(inner)
+                        .regions
+                        .first()
+                        .and_then(|&r| ctx.regions[r.0 as usize].blocks.first().copied())
+                        .and_then(|b| ctx.block(b).ops.first().copied());
+                    let mpe_mode = dpu_variant_entry
+                        .and_then(|v| ctx.get_attr(v, "mpe_mode"))
+                        .and_then(|a| a.as_int());
+                    let nthw: u32 = match mpe_mode {
+                        Some(4) => 2, // CUBOID_8x16 -> NTHW_8
+                        Some(5) => 1, // CUBOID_4x16 -> NTHW_4
+                        _ => 3,       // CUBOID_16x16 (or untagged) -> NTHW_16
+                    };
+                    odu = (odu & !(3 << 25)) | (nthw << 25);
+                    // configurePermuteMode (bits 27-29; ZXY=0 is the skip
+                    // default — only the non-ZXY modes are written)
+                    let perm: u32 = match out_order.as_str() {
+                        "NWHC" => 1,
+                        "NWCH" => 2,
+                        "NCWH" => 3,
+                        "NHCW" => 4,
+                        "NCHW" => 5,
+                        _ => 0, // NHWC -> PERMUTE_ZXY
+                    };
+                    odu |= perm << 27;
+                    if is_superdense {
+                        odu |= 1 << 18; // MODE_SUPERDENSE
+                    }
+                    // configureSwizzleData (expand_dpu_config_invariant_odu.
+                    // cpp:131-143 + ODUSwizzleDataOp -> lower_to_registers
+                    // .hpp:667-671): the OUTPUT buffer's swizzle key lands
+                    // in odu_cfg bits 21-23 (the golden's swizzled tasks
+                    // carry 0x06a20004 — key 5)
+                    if odu_swizzled {
+                        odu |= 5 << 21;
+                    }
+                    (*invp).registers.odu_cfg = odu;
+                    // IDUActSwizzleOp -> Field_swizzle_key_offset
+                    // (lower_to_registers.hpp:771-775; the field sits at
+                    // bits 6-8 — types.td:504 bf_SwizzleKeyOffsetAddr size
+                    // 3 pos 6): the INPUT buffer's swizzle key on the
+                    // variant (the golden's 0x40000153 — key 5 = 0x140)
+                    if act_swizzled {
+                        var.registers.offset_addr |= 5 << 6;
+                    }
+                    // buildIDUNthwNtk (expand_dpu_config_variant_idu.cpp:
+                    // 116-133): the workload's MPEMode maps onto the
+                    // variant offset_addr's nthw_ntk field (bits 0-1) —
+                    // CUBOID_4x16 → NTHW_NTK_4_16 (1), CUBOID_8x16 →
+                    // NTHW_NTK_8_8 (0), CUBOID_16x16 → NTHW_NTK_16_16 (3);
+                    // ELTWISE forced to 8x16 (:118-120). The gen's hardcoded
+                    // NTHW_NTK_16_16 was the m4 all-tie form; zdec2's golden
+                    // carries the per-task class (0x40000010/11/13 exactly
+                    // following the stamped mpe_mode).
+                    let nthw_ntk: u32 = match mpe_mode {
+                        Some(4) => 0, // CUBOID_8x16 -> NTHW_NTK_8_8
+                        Some(5) => 1, // CUBOID_4x16 -> NTHW_NTK_4_16
+                        _ => 3,       // CUBOID_16x16 -> NTHW_NTK_16_16
+                    };
+                    var.registers.offset_addr = (var.registers.offset_addr & !3) | nthw_ntk;
                 }
-                let mut odu = (*invp).registers.odu_cfg;
-                // configureDataReuse (expand_dpu_config_invariant_odu.cpp:
-                // 81-105): the workload's MPEMode maps onto the ODU
-                // activation-reuse NTHW field (bits 25-26) — CUBOID_4x16 →
-                // NTHW_4 (1), CUBOID_8x16 → NTHW_8 (2), CUBOID_16x16 →
-                // NTHW_16 (3); ELTWISE is FORCED to CUBOID_8x16 (:84-86 —
-                // "Hardware only supports MPE_Mode_CUBOID_8x16 for
-                // Elementwise addition"; the task's own stamped attr is
-                // already 8x16 — the Cuboid8MpeModeModel). The gen's
-                // hardcoded NTHW_16 was the m4/mnist all-tie form; zdec2's
-                // convs carry the cost-model-selected modes (the golden's
-                // 0x0402/0x0202 odu words on the C=128/256 convs). The
-                // stamp rides the task's DPUTask variant entry (the
-                // workloads family's product — nce_cluster_task.rs's
-                // addDPUTasks copy).
-                let dpu_variant_entry = ctx
-                    .op(inner)
-                    .regions
-                    .first()
-                    .and_then(|&r| ctx.regions[r.0 as usize].blocks.first().copied())
-                    .and_then(|b| ctx.block(b).ops.first().copied());
-                let mpe_mode = dpu_variant_entry
-                    .and_then(|v| ctx.get_attr(v, "mpe_mode"))
-                    .and_then(|a| a.as_int());
-                let nthw: u32 = match mpe_mode {
-                    Some(4) => 2, // CUBOID_8x16 -> NTHW_8
-                    Some(5) => 1, // CUBOID_4x16 -> NTHW_4
-                    _ => 3,       // CUBOID_16x16 (or untagged) -> NTHW_16
-                };
-                odu = (odu & !(3 << 25)) | (nthw << 25);
-                // configurePermuteMode (bits 27-29; ZXY=0 is the skip
-                // default — only the non-ZXY modes are written)
-                let perm: u32 = match out_order.as_str() {
-                    "NWHC" => 1,
-                    "NWCH" => 2,
-                    "NCWH" => 3,
-                    "NHCW" => 4,
-                    "NCHW" => 5,
-                    _ => 0, // NHWC -> PERMUTE_ZXY
-                };
-                odu |= perm << 27;
-                if is_superdense {
-                    odu |= 1 << 18; // MODE_SUPERDENSE
-                }
-                // configureSwizzleData (expand_dpu_config_invariant_odu.
-                // cpp:131-143 + ODUSwizzleDataOp -> lower_to_registers
-                // .hpp:667-671): the OUTPUT buffer's swizzle key lands
-                // in odu_cfg bits 21-23 (the golden's swizzled tasks
-                // carry 0x06a20004 — key 5)
-                if odu_swizzled {
-                    odu |= 5 << 21;
-                }
-                (*invp).registers.odu_cfg = odu;
-                // IDUActSwizzleOp -> Field_swizzle_key_offset
-                // (lower_to_registers.hpp:771-775; the field sits at
-                // bits 6-8 — types.td:504 bf_SwizzleKeyOffsetAddr size
-                // 3 pos 6): the INPUT buffer's swizzle key on the
-                // variant (the golden's 0x40000153 — key 5 = 0x140)
-                if act_swizzled {
-                    var.registers.offset_addr |= 5 << 6;
-                }
-                // buildIDUNthwNtk (expand_dpu_config_variant_idu.cpp:
-                // 116-133): the workload's MPEMode maps onto the
-                // variant offset_addr's nthw_ntk field (bits 0-1) —
-                // CUBOID_4x16 → NTHW_NTK_4_16 (1), CUBOID_8x16 →
-                // NTHW_NTK_8_8 (0), CUBOID_16x16 → NTHW_NTK_16_16 (3);
-                // ELTWISE forced to 8x16 (:118-120). The gen's hardcoded
-                // NTHW_NTK_16_16 was the m4 all-tie form; zdec2's golden
-                // carries the per-task class (0x40000010/11/13 exactly
-                // following the stamped mpe_mode).
-                let nthw_ntk: u32 = match mpe_mode {
-                    Some(4) => 0, // CUBOID_8x16 -> NTHW_NTK_8_8
-                    Some(5) => 1, // CUBOID_4x16 -> NTHW_NTK_4_16
-                    _ => 3,       // CUBOID_16x16 -> NTHW_NTK_16_16
-                };
-                var.registers.offset_addr = (var.registers.offset_addr & !3) | nthw_ntk;
             }
-        }
-        // THE ELTWISE REGISTER DELTAS (NCETaskType::ELTWISE = 4 — the
-        // golden zdec2's 4 Add tasks, inv/var[6]/[10]/[17]/[21], each
-        // word pinned by the blob diff vs the conv form). The eltwise
-        // rides the 1x1-conv generator; the deltas:
-        // - tensor_start = operand A >> 4 (dpu.cpp:60-66 — for ELTWISE
-        //   the input reloc targets tensor_start via
-        //   R_VPU_LO_21_RSHIFT_4, NOT act_offset[0]; the golden's
-        //   0x2994 = its A 0x29940 >> 4);
-        // - elops_wload = elop_wload bit 0 (configureWorkload's ELTWISE
-        //   arm, expand_dpu_config_invariant_idu.cpp:217-223) +
-        //   elop_operation bits 27-29 from the eltwise_type (ADD=0 /
-        //   SUBTRACT=1 / MULT=2, :327-338; zdec2's Adds carry 0);
-        // - act_offset[0] = 0 (the reloc moved to tensor_start);
-        // - wt_offset = 0 — "shouldn't be set for ELTWISE"
-        //   (dpu.cpp:112-115);
-        // - elop_scale = a=b=1 (configureEltwiseCfg's identity fp
-        //   scales for a plain f16 add, :244-260; the golden's
-        //   0x00010001);
-        // - ppe_scale_ctrl = 3 + ppe_fp_scale = 1.0f (configureFpPPE's
-        //   ELTWISE class, expand_dpu_config_invariant_ppe.cpp:88-94 —
-        //   the STATIC fp scale override, table-driven never for
-        //   eltwise; the golden's 0x3 / 0x3f800000);
-        // - the variant's weight words (dpu.cpp:242-249, the ELTWISE
-        //   arm of the weight_start reloc): weight_start = operand B
-        //   >> 4 (the task's "weights" slot IS the second input),
-        //   weight_size = operand A's ELEMENT count (the golden's
-        //   0x400 = its [1,16,8,8] A), weight_num = z.
-        if task_type == 4 {
-            let invp = &mut inv as *mut _ as *mut crate::workload_dpu::VpuDPUInvariant;
-            let elop_op = ctx
-                .get_attr(inner, "eltwise_type")
-                .and_then(|a| a.as_int())
-                .unwrap_or(0) as u32;
-            unsafe {
-                (*invp).registers.tensor_start = ((act_addr & 0x1F_FFFF) >> 4) as u32;
-                (*invp).registers.elops_wload = 1 | (elop_op << 27);
-                (*invp).registers.act_offset[0] = 0;
-                (*invp).registers.wt_offset = 0;
-                (*invp).registers.elop_scale = 0x0001_0001;
-                (*invp).registers.ppe_scale_ctrl = 3;
-                (*invp).registers.ppe_fp_scale = 0x3f80_0000; // 1.0f
+            // THE ELTWISE REGISTER DELTAS (NCETaskType::ELTWISE = 4 — the
+            // golden zdec2's 4 Add tasks, inv/var[6]/[10]/[17]/[21], each
+            // word pinned by the blob diff vs the conv form). The eltwise
+            // rides the 1x1-conv generator; the deltas:
+            // - tensor_start = operand A >> 4 (dpu.cpp:60-66 — for ELTWISE
+            //   the input reloc targets tensor_start via
+            //   R_VPU_LO_21_RSHIFT_4, NOT act_offset[0]; the golden's
+            //   0x2994 = its A 0x29940 >> 4);
+            // - elops_wload = elop_wload bit 0 (configureWorkload's ELTWISE
+            //   arm, expand_dpu_config_invariant_idu.cpp:217-223) +
+            //   elop_operation bits 27-29 from the eltwise_type (ADD=0 /
+            //   SUBTRACT=1 / MULT=2, :327-338; zdec2's Adds carry 0);
+            // - act_offset[0] = 0 (the reloc moved to tensor_start);
+            // - wt_offset = 0 — "shouldn't be set for ELTWISE"
+            //   (dpu.cpp:112-115);
+            // - elop_scale = a=b=1 (configureEltwiseCfg's identity fp
+            //   scales for a plain f16 add, :244-260; the golden's
+            //   0x00010001);
+            // - ppe_scale_ctrl = 3 + ppe_fp_scale = 1.0f (configureFpPPE's
+            //   ELTWISE class, expand_dpu_config_invariant_ppe.cpp:88-94 —
+            //   the STATIC fp scale override, table-driven never for
+            //   eltwise; the golden's 0x3 / 0x3f800000);
+            // - the variant's weight words (dpu.cpp:242-249, the ELTWISE
+            //   arm of the weight_start reloc): weight_start = operand B
+            //   >> 4 (the task's "weights" slot IS the second input),
+            //   weight_size = operand A's ELEMENT count (the golden's
+            //   0x400 = its [1,16,8,8] A), weight_num = z.
+            if task_type == 4 {
+                let invp = &mut inv as *mut _ as *mut crate::workload_dpu::VpuDPUInvariant;
+                let elop_op = ctx
+                    .get_attr(inner, "eltwise_type")
+                    .and_then(|a| a.as_int())
+                    .unwrap_or(0) as u32;
+                unsafe {
+                    (*invp).registers.tensor_start = ((act_addr & 0x1F_FFFF) >> 4) as u32;
+                    (*invp).registers.elops_wload = 1 | (elop_op << 27);
+                    (*invp).registers.act_offset[0] = 0;
+                    (*invp).registers.wt_offset = 0;
+                    (*invp).registers.elop_scale = 0x0001_0001;
+                    (*invp).registers.ppe_scale_ctrl = 3;
+                    (*invp).registers.ppe_fp_scale = 0x3f80_0000; // 1.0f
+                }
+                var.registers.weight_size = (spec.c_in * spec.in_h * spec.in_w) as u32;
+                var.registers.weight_num =
+                    crate::workload_dpu_gen::align_up(spec.c_out.max(1), 16) as u32;
+                var.registers.weight_start = ((wt_base & 0x1F_FFFF) >> 4) as u32;
             }
-            var.registers.weight_size = (spec.c_in * spec.in_h * spec.in_w) as u32;
-            var.registers.weight_num =
-                crate::workload_dpu_gen::align_up(spec.c_out.max(1), 16) as u32;
-            var.registers.weight_start = ((wt_base & 0x1F_FFFF) >> 4) as u32;
-        }
-        let inv_bytes =
-            unsafe { std::slice::from_raw_parts(&inv as *const _ as *const u8, 352) }.to_vec();
-        let var_bytes =
-            unsafe { std::slice::from_raw_parts(&var as *const _ as *const u8, 224) }.to_vec();
-        inv_data.extend_from_slice(&inv_bytes);
-        var_data.extend_from_slice(&var_bytes);
-        // the invariant's tensor_start/act_offset words are
-        // relocation-patched at load time in the reference (dpu.cpp:
-        // 56-75 — the act_offset[0] and odu_ac_base relocs); the direct
-        // CMX addresses ride the static words (the golden's own form —
-        // its act words carry 0x189c0-class absolute lows)
-        // the constant data: the weight-path const.Declare contents.
-        // THE PACKED FORM (the golden's single-DMA constant — the
-        // SparsifyWeights family's product): a sparse weights operand
-        // rides a VPUIP.GroupSparseBuffer over the compacted-data and
-        // the constant data: the weight path's DMA source const. THE
-        // FUSED FORM (fuse_constants.cpp's product — the golden m4's
-        // single-DMA 2480-B packed constant): the task's weight_table
-        // operand threads View ← SubView ← the fused NNDMA, whose
-        // input IS the fused const carrying the whole
-        // [KG table][compressed data][sparsity map] blob in
-        // getInputsInFusingOrder order — the section content is that
-        // const's byte window verbatim. The PRE-fusion form (rope-class
-        // chains without a fused task): the per-operand const chains.
+            // GQA14: ONE invariant per NCE task (the first workload's
+            // iteration emits it); every workload's variant emits
+            let var_bytes =
+                unsafe { std::slice::from_raw_parts(&var as *const _ as *const u8, 224) }.to_vec();
+            var_data.extend_from_slice(&var_bytes);
+            if vi == 0 {
+                let inv_bytes =
+                    unsafe { std::slice::from_raw_parts(&inv as *const _ as *const u8, 352) }
+                        .to_vec();
+                inv_data.extend_from_slice(&inv_bytes);
+            }
+        } // the per-workload variant loop
+          // the invariant's tensor_start/act_offset words are
+          // relocation-patched at load time in the reference (dpu.cpp:
+          // 56-75 — the act_offset[0] and odu_ac_base relocs); the direct
+          // CMX addresses ride the static words (the golden's own form —
+          // its act words carry 0x189c0-class absolute lows)
+          // the constant data: the weight-path const.Declare contents.
+          // THE PACKED FORM (the golden's single-DMA constant — the
+          // SparsifyWeights family's product): a sparse weights operand
+          // rides a VPUIP.GroupSparseBuffer over the compacted-data and
+          // the constant data: the weight path's DMA source const. THE
+          // FUSED FORM (fuse_constants.cpp's product — the golden m4's
+          // single-DMA 2480-B packed constant): the task's weight_table
+          // operand threads View ← SubView ← the fused NNDMA, whose
+          // input IS the fused const carrying the whole
+          // [KG table][compressed data][sparsity map] blob in
+          // getInputsInFusingOrder order — the section content is that
+          // const's byte window verbatim. The PRE-fusion form (rope-class
+          // chains without a fused task): the per-operand const chains.
         let table_slot_for_const = weight_table_v;
         let fused_const_bytes = || -> Option<Vec<u8>> {
             let mut v = table_slot_for_const?;

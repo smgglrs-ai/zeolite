@@ -386,6 +386,17 @@ pub struct DpuTile {
     pub pad_left: usize,
     pub pad_down: usize,
     pub pad_right: usize,
+    /// GQA14 — the CorrectNCEWorkloads CHANNEL split (the depthwise
+    /// arm): the workload's OUTPUT channel window [out_z, out_z+out_c)
+    /// and INPUT channel window [in_z, in_z+in_c) in the tensor's
+    /// global z coordinates (the golden's split pair: te_beg_z 0/64,
+    /// te_end_z 63/127, workload_start_z 0/64 — dump-pinned on
+    /// zattn-gqa-rot's mask_add expand MaxPool). Unsplit tiles carry
+    /// [0, C) on both sides.
+    pub out_z: usize,
+    pub out_c: usize,
+    pub in_z: usize,
+    pub in_c: usize,
 }
 
 /// inputForOutputDim (core/tiling.cpp:2293-2338) — the per-tile input
@@ -514,6 +525,12 @@ impl DpuConvSpec {
                 pad_left: w_before,
                 pad_down: pd,
                 pad_right: w_after,
+                // the unsplit channel window (the CorrectNCEWorkloads
+                // split overrides these on the split workloads)
+                out_z: 0,
+                out_c: self.c_out,
+                in_z: 0,
+                in_c: self.c_in,
             });
         }
         tiles
@@ -993,18 +1010,22 @@ pub fn gen_conv_variant(
     // coordinate — every slab of the real compiler's blobs carries
     // start 0 (probed: coordinate-based placement aborts the job).
     r.workload_size0 = (tile.win_w as u32) | ((tile.in_h as u32) << 14);
-    r.workload_size1 = align_up(spec.c_in.max(1), 16) as u32
+    // GQA14: the workload's OWN channel window on the split tiles
+    // (the golden's split pair: wsize1 z = 64 on both, wstart1 = 64 on
+    // the second); the unsplit defaults reproduce the previous
+    // full-C words exactly
+    r.workload_size1 = align_up(tile.in_c.max(1), 16) as u32
         | ((tile.pad_up as u32) << 14)
         | ((tile.pad_left as u32) << 17)
         | ((tile.pad_down as u32) << 20)
         | ((tile.pad_right as u32) << 23);
     r.workload_start0 = 0;
-    r.workload_start1 = 0; // z: full-C_out workloads (no z split)
-                           // offset_addr: nthw_ntk=3 (IDU_NTHW_NTK_16_4 — CUBOID_16x16 forced for
-                           // CONV, buildIDUNthwNtk:133-135), dense_se bit 4 (buildIDUSEDense),
-                           // odu/idu_stat_en bits 13,14 (fillProfilingCfg,
-                           // dpu_variant_rewriter.cpp:129-140), wt_swizzle_sel bit 30
-                           // (dpu_variant_rewriter.cpp:45-46).
+    r.workload_start1 = tile.in_z as u32; // z: the workload's input channel start
+                                          // offset_addr: nthw_ntk=3 (IDU_NTHW_NTK_16_4 — CUBOID_16x16 forced for
+                                          // CONV, buildIDUNthwNtk:133-135), dense_se bit 4 (buildIDUSEDense),
+                                          // odu/idu_stat_en bits 13,14 (fillProfilingCfg,
+                                          // dpu_variant_rewriter.cpp:129-140), wt_swizzle_sel bit 30
+                                          // (dpu_variant_rewriter.cpp:45-46).
     let mut oa: u32 = 3; // NTHW_NTK_16_4
     oa |= 1 << 4; // dense_se
     oa |= 1 << 13; // odu_stat_en (profiling)
@@ -1048,22 +1069,35 @@ pub fn gen_conv_variant(
     // slab chain all carry bit 8 = 0.
     let own_v = ((own_addr & 0x1F_FFFF) >> 5) as u32;
     r.dpu_cfg = 0x43 | ((own_v & 0xFFFE) << 16) | ((own_v & 1) << 14);
-    // te_beg = 0 and te_end = the SLAB's output ends (inclusive):
-    // y = slab out_h-1, x = out_w-1, z = align16(C_out)-1 — SLAB-LOCAL
-    // coordinates inside the slab's own ODU buffer at odu_ac_base (the
-    // real compiler's slabs all carry te_beg = 0 with slab-local te_end;
-    // buildODUOutSubtensor:13-25 -> lower_to_registers.hpp:857-864).
+    // te_beg and te_end = the SLAB's output extents (inclusive):
+    // y = slab out_h-1, x = out_w-1, z = the workload's channel window
+    // end - 1 — SLAB-LOCAL coordinates inside the slab's own ODU
+    // buffer at odu_ac_base (the real compiler's slabs all carry
+    // te_beg = 0 with slab-local te_end; buildODUOutSubtensor:13-25 ->
+    // lower_to_registers.hpp:857-864). GQA14: the CorrectNCEWorkloads
+    // channel split carries GLOBAL z coordinates (the golden's split
+    // pair: te_beg_z 0/64, te_end_z 63/127 — the second workload's
+    // window [64, 128) in the shared output buffer).
     // Register layout te_{beg,end}{0,1}: y:13 | z:13<<13 (bit 13 for z
     // like te_dim, vpu_nce_hw_40xx.h:505-529), x in te_*1.
-    r.te_beg0 = 0;
+    r.te_beg0 = (tile.out_z as u32) << 13;
     r.te_beg1 = 0;
-    r.te_end0 = ((tile.out_h - 1) as u32) | ((align_up(spec.c_out, 16) as u32 - 1) << 13);
+    r.te_end0 = ((tile.out_h - 1) as u32)
+        | (((tile.out_z + align_up(tile.out_c.max(1), 16) - 1) as u32) << 13);
     r.te_end1 = (tile.out_w - 1) as u32;
     // weight_size / weight_num / weight_start (buildIDUWeightSet:29-72 ->
     // lower_to_registers.hpp:836-844; weight_start = KG table offset,
-    // dpu.cpp:228-234).
-    r.weight_size = spec.weight_size();
-    r.weight_num = spec.kg_count() as u32;
+    // dpu.cpp:228-234). GQA14: the split workloads carry their OWN
+    // channel windows (the golden's split pair: wsize/wnum 64/64 —
+    // the per-workload KY*KX*inSizeZ / align16(outSizeZ),
+    // expand_dpu_config_variant_idu.cpp:41-62); unsplit tiles keep the
+    // full-C words.
+    r.weight_size = if spec.is_cm_compressed() {
+        spec.weight_size()
+    } else {
+        (spec.kernel_w * spec.kernel_h * align_up(tile.in_c.max(1), 16)) as u32
+    };
+    r.weight_num = align_up(tile.out_c.max(1), 16) as u32;
     r.weight_start = (plan.kg_table_addr & 0x1F_FFFF) as u32;
     // MAXPOOL: no weight table — weightStart stays 0 (buildIDUWeightSet
     // only shifts in the table offset when hasWeightTable,
@@ -2556,6 +2590,10 @@ mod tests {
                 pad_left: 2,
                 pad_down: 2,
                 pad_right: 2,
+                out_z: 0,
+                out_c: 8,
+                in_z: 0,
+                in_c: 4,
             }
         );
 
