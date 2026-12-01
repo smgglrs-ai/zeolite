@@ -893,13 +893,27 @@ fn out_of_order_flags(ctx: &IrContext, dma_tasks: &[OpId]) -> Vec<bool> {
         } else {
             1
         }];
-        // the input window — only StaticAlloc windows (buffer.DDR.0)
-        // are overlap-checkable; the io.NetworkInput windows are
-        // loader-allocated NOBITS sections disjoint from the DDR
-        // buffer pool (and from the CMX workspace), so they can never
-        // overlap a previous DMA output
+        // the input window — only DIRECTLY buffer-typed inputs are
+        // overlap-checkable (dma_out_of_order_optimization.cpp:141-147:
+        // `inputOperand.getDefiningOp<VPURT::DeclareBufferOp>()` — the
+        // DIRECT defining op; a view chain / an NNDMA result / a const
+        // is NOT walked, the task goes OOO unconditionally). Our
+        // substrate's DeclareBuffer equivalents: the StaticAlloc /
+        // DeclareBuffer forms themselves, not the views over them —
+        // the zdec2 pv-table loads ([30]/[32], ConcatView-defined
+        // over the staging NNDMA) are the golden's OOO form
+        let src_direct_buffer = matches!(
+            ctx.value(src).def,
+            ValueDef::OpResult { op, .. }
+                if matches!(
+                    (&ctx.op(op).name.dialect[..], &ctx.op(op).name.op[..]),
+                    ("VPUIP", "StaticAlloc") | ("VPURT", "DeclareBuffer")
+                )
+        );
         let in_win = match resolve_addr(ctx, src) {
-            AddrSymbol::Reloc { symbol, addend } if symbol == "buffer.DDR.0" => {
+            AddrSymbol::Reloc { symbol, addend }
+                if symbol == "buffer.DDR.0" && src_direct_buffer =>
+            {
                 Some((addend, addend + value_byte_size(ctx, src) as i64))
             }
             _ => None,
@@ -914,6 +928,7 @@ fn out_of_order_flags(ctx: &IrContext, dma_tasks: &[OpId]) -> Vec<bool> {
         // first = no previous DMA on the QUEUE (the reference pushes
         // every task into dmaPreviousTasksQueueMap, :176)
         let first = queue_len.get(&key).copied().unwrap_or(0) == 0;
+        let mut v = prev;
         let ooo = if first {
             false
         } else {
@@ -922,13 +937,24 @@ fn out_of_order_flags(ctx: &IrContext, dma_tasks: &[OpId]) -> Vec<bool> {
             // else (a network-input arg / a const) cannot overlap ->
             // the OOO bit is set
             match in_win {
-                Some((s, e)) => !prev.iter().any(|&(ps, pe)| s < pe && ps < e),
+                Some((s, e)) => {
+                    let overlap = v.iter().any(|&(ps, pe)| s < pe && ps < e);
+                    if overlap {
+                        // :168-170 — the OVERLAP arm CLEARS the queue
+                        // (dmaPreviousTasksQueueMap[id].clear()) before
+                        // pushing this task — the next task is checked
+                        // against THIS task only
+                        v.clear();
+                        false
+                    } else {
+                        true
+                    }
+                }
                 None => true,
             }
         };
         flags.push(ooo);
         *queue_len.entry(key).or_insert(0) += 1;
-        let mut v = prev;
         if let Some(w) = out_win {
             v.push(w);
             if v.len() > 2 {
@@ -1532,6 +1558,23 @@ pub fn emit_task_sections(ctx: &IrContext) -> Result<TaskSections, String> {
         .into_iter()
         .filter(|&o| ctx.op(o).name.dialect == "VPURT" && ctx.op(o).name.op == "ConfigureBarrier")
         .count();
+    // AddBootstrapBarriers (VPUMI40XX/passes/add_bootstrap_barriers.cpp:
+    // 36-61): the bootstrap-barriers count = the number of DISTINCT
+    // physical ids among the ConfigureBarriers in walk order, capped
+    // at the available-barrier budget (the MMI's
+    // taskReferenceCount_MMI_initial_barriers — the golden's 16, NOT
+    // the total barrier count 49)
+    let n_bootstrap_barriers = {
+        let mut seen = std::collections::HashSet::new();
+        ctx.walk_block(ctx.module_block())
+            .into_iter()
+            .filter(|&o| {
+                ctx.op(o).name.dialect == "VPURT" && ctx.op(o).name.op == "ConfigureBarrier"
+            })
+            .filter_map(|o| ctx.get_attr(o, "id").and_then(|a| a.as_int()))
+            .filter(|pid| seen.insert(*pid))
+            .count()
+    };
     let n_shv = compute
         .iter()
         .filter(|&&t| ctx.op(inner_op(ctx, t)).name.op == "SW.Kernel")
@@ -1555,6 +1598,7 @@ pub fn emit_task_sections(ctx: &IrContext) -> Result<TaskSections, String> {
         n_barriers,
         work_items.len() / 64,
         n_bootstrap_wi,
+        n_bootstrap_barriers,
     );
     let nnrt = compose_nnrt_config(n_shv > 0);
 
@@ -2641,6 +2685,7 @@ fn compose_mapped_inference(
     n_barriers: usize,
     n_work_items: usize,
     n_bootstrap_wi: usize,
+    n_bootstrap_barriers: usize,
 ) -> (Vec<u8>, Vec<SectionRela>) {
     let mut b = vec![0u8; 2432];
     let mut relas = Vec::new();
@@ -2727,7 +2772,9 @@ fn compose_mapped_inference(
         symbol: "program.managedBarrier".into(),
         addend: 0,
     });
-    put_u64(&mut b, mm + 328 + 0x20, n_barriers as u64); // initial_barriers.count
+    // initial_barriers.count = BootstrapBarriersCount (the distinct
+    // physical ids, add_bootstrap_barriers.cpp:57-59) — NOT the total
+    put_u64(&mut b, mm + 328 + 0x20, n_bootstrap_barriers as u64);
     relas.push(SectionRela {
         offset: (mm + 328 + 0x18) as u64,
         symbol: "program.bootstrap".into(),
@@ -2825,7 +2872,7 @@ mod tests {
 
     #[test]
     fn mapped_inference_layout_pins() {
-        let (mi, relas) = compose_mapped_inference(6, 1, 0, 1, 4, 3, 2);
+        let (mi, relas) = compose_mapped_inference(6, 1, 0, 1, 4, 3, 2, 4);
         assert_eq!(mi.len(), 2432);
         // the rope golden's form: ver, counts, the list counts
         assert_eq!(u32::from_le_bytes(mi[0..4].try_into().unwrap()), 0xB0004);
