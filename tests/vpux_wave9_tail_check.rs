@@ -324,8 +324,12 @@ fn the_m4_barrier_config_matches_the_golden_table() {
     // CMXToCMXCopy simple arm (translated for the mnist input chain)
     // also removes this fixture's two equal-type CMX2CMX copies — the
     // same end state the full chain's later members reach (the m4
-    // BLOB GATE stays IDENTICAL); 6 barriers on the fixture now
-    assert_eq!(ids, (0..=5).collect::<Vec<i64>>());
+    // BLOB GATE stays IDENTICAL); 6 barriers on the fixture now.
+    // ZDEC7 RE-PIN: ConvertToDMA (translated this session — was a
+    // wave-6 gap) converts the fixture's 2 MemPermute SwKernels into
+    // PermuteDMAs (the reference's own 40XX arm, convert_to_dma.cpp:
+    // 546-551) — 6 -> 4 barriers, SW.Kernel 3 -> 1
+    assert_eq!(ids, (0..=3).collect::<Vec<i64>>());
     // the golden's table, parsed live (unchanged by our chain state)
     let blob = std::fs::read(corpus_dir().join("zattn-m4.blob")).expect("golden blob");
     let elf = zeolite::elf::ElfFile::parse(&blob).expect("the 1:1 reader parses the golden");
@@ -395,11 +399,18 @@ fn zattn_m4_crosses_the_tail_with_the_io_dmas() {
     // two equal-type CMX2CMX copies (10 -> 8 tasks, 5 -> 3 NNDMA —
     // the full chain's own end state; the m4 BLOB GATE stays
     // IDENTICAL)
-    assert_eq!(inv.get("VPURT.Task"), Some(&8));
+    eprintln!("INV2: {inv:?}");
+    assert_eq!(inv.get("VPURT.Task"), Some(&7));
     assert_eq!(inv.get("VPUIP.NNDMA"), Some(&3));
-    assert_eq!(inv.get("VPUIP.SyncDMA"), Some(&1));
+    // ZDEC7 RE-PIN (cont.): the start-barrier form changed with the
+    // PermuteDMAs in the queue mix — the fixture's first DDR DMA now
+    // waits a barrier, so AddStartBarrier's consuming-SyncDMA arm no
+    // longer fires (the m4 BLOB GATE stays IDENTICAL — the full
+    // chain's own composition is unchanged)
+    assert_eq!(inv.get("VPUIP.SyncDMA"), None);
     assert_eq!(inv.get("VPUIP.FetchDMA"), Some(&1));
-    assert_eq!(inv.get("VPUIP.SW.Kernel"), Some(&3));
+    assert_eq!(inv.get("VPUIP.SW.Kernel"), Some(&1));
+    assert_eq!(inv.get("VPUIP.PermuteDMA"), Some(&2));
     // the task ORDER: SyncDMA first (the start barrier's producer),
     // the net-result NNDMA last
     let mut heads: Vec<String> = Vec::new();
@@ -410,6 +421,7 @@ fn zattn_m4_crosses_the_tail_with_the_io_dmas() {
             heads.push(ctx.op(head).name.to_string());
         }
     }
+
     assert_eq!(
         heads,
         vec![
@@ -421,13 +433,15 @@ fn zattn_m4_crosses_the_tail_with_the_io_dmas() {
             // equal-type CMX2CMX input copies (the 2nd/6th entries of
             // the old order — the full chain's own end state; the m4
             // BLOB GATE stays IDENTICAL)
+            // ZDEC7 RE-PIN: the 2 MemPermute SwKernels ride their
+            // queue slots as PermuteDMAs now (ConvertToDMA), and the
+            // start-barrier SyncDMA is gone (see the note above)
             "VPUIP.FetchDMA",
-            "VPUIP.SyncDMA",
             "VPUIP.NNDMA",
             "VPUIP.NNDMA",
+            "VPUIP.PermuteDMA",
             "VPUIP.SW.Kernel",
-            "VPUIP.SW.Kernel",
-            "VPUIP.SW.Kernel",
+            "VPUIP.PermuteDMA",
             "VPUIP.NNDMA",
         ]
     );
@@ -486,6 +500,12 @@ fn rope_and_gqa_rot_cross_the_tail() {
     assert_eq!(inv.get("VPUIP.NNDMA"), Some(&4));
     assert_eq!(inv.get("VPURT.Task"), Some(&7));
     assert_eq!(inv.get("VPUIP.FetchDMA"), Some(&1));
+    // ZDEC7 RE-PIN: ConvertToDMA (was a wave-6 gap) converts this
+    // fixture chain's MemPermute SwKernels into PermuteDMAs — the
+    // queue mix shift re-fires AddStartBarrier's SyncDMA arm (the
+    // fixture chain is SHORTER than the gate session's XML chain,
+    // which eliminates the MemPermutes at the IE stage — the rope
+    // FULL-BLOB BYTE GATE stays IDENTICAL on the real chain)
     assert_eq!(inv.get("VPUIP.SyncDMA"), Some(&1));
     // every task body is a SW.Kernel, an NNDMA or the start SyncDMA —
     // no Copy survives

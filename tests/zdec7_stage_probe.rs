@@ -240,12 +240,16 @@ fn run_chain_with_module(name: &str) -> (IrContext, IeModule<'static>) {
                     }
                 }
             }
-            out.push_str(&format!(
-                "swk {kf} loc={loc} ins={} outs={}{}\n",
-                d.operands.len() - d.results.len(),
-                d.results.len(),
-                runs
-            ));
+            let shapes: Vec<String> = d
+                .operands
+                .iter()
+                .chain(d.results.iter())
+                .map(|&v| {
+                    let t = &ctx.value(v).ty;
+                    format!("{:?}#{:?}", t.shape.raw(), t.order)
+                })
+                .collect();
+            out.push_str(&format!("swk {kf} loc={loc} shapes={shapes:?}{}\n", runs));
         }
     }
     AddBuffersForNetResultsPass::default()

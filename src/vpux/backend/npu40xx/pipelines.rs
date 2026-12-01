@@ -253,10 +253,12 @@ pub fn build_vpuip_default_hw_pipeline_40xx(
     )));
     // enableOpsAsDMA = true)
     if options.enable_ops_as_dma {
-        v.push(gap(
-            "VPUIP.ConvertToDMA",
-            "dialect/VPUIP/transforms/passes/convert_to_dma.cpp",
-        ));
+        // zdec7: TRANSLATED (corpus-scoped — the MemPermute
+        // SwKernel -> PermuteDMA 40XX arm + the gate; the d2s/s2t/
+        // per-axis-tile/upsampling converters are loud gaps)
+        v.push(BackendEntry::Pass(Box::new(
+            crate::vpux::backend::vpux_ip::convert_to_dma::ConvertToDMAPass,
+        )));
     }
     // :100 — the io-copy insertion (TRANSLATED, wave 9)
     v.push(BackendEntry::Pass(Box::new(
