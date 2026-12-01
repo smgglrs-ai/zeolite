@@ -199,6 +199,89 @@ fn zdec9_dbg_stage_timing() {
         let blob = emit_blob(&ctx, &module, &perf).expect("emission");
         stamp("emit_blob", t);
         assert!(!blob.is_empty());
+        // THE TASK-SEQUENCE DUMP (last run only; the reference's
+        // ConvertAsyncOpsToTasks-AFTER comparison form)
+        if wall.is_empty() {
+            let mut out = String::new();
+            for o in ctx.walk_block(ctx.module_block()) {
+                let d = ctx.op(o);
+                if d.name.dialect != "VPURT" || d.name.op != "Task" {
+                    continue;
+                }
+                let body = ctx.exec_body_block(o);
+                let inner = ctx.block(body).ops.first().copied();
+                let inner_name = inner
+                    .map(|i| format!("{}.{}", ctx.op(i).name.dialect, ctx.op(i).name.op))
+                    .unwrap_or_else(|| "?".into());
+                let loc = inner
+                    .map(|i| {
+                        ctx.op(i)
+                            .loc
+                            .clone()
+                            .unwrap_or_default()
+                            .split('.')
+                            .next_back()
+                            .unwrap_or("")
+                            .to_string()
+                    })
+                    .unwrap_or_default();
+                let waits: Vec<String> = d
+                    .operands
+                    .iter()
+                    .map(|&v| match ctx.value(v).def {
+                        zeolite::vpux::ir::ValueDef::OpResult { op, .. } => ctx
+                            .op(op)
+                            .loc
+                            .clone()
+                            .unwrap_or_default()
+                            .split('.')
+                            .next_back()
+                            .unwrap_or("")
+                            .to_string(),
+                        _ => "?".into(),
+                    })
+                    .collect();
+                out.push_str(&format!("{inner_name} {loc} waits=[{}]\n", waits.join(",")));
+                // the NNDMA family dump: direction + the src chain + the
+                // src root (the view-composition owner's work list)
+                if inner_name == "VPUIP.NNDMA" {
+                    let io = &ctx.op(inner.unwrap()).operands;
+                    let dir = format!(
+                        "{:?}->{:?}",
+                        ctx.value(io[0]).ty.mem_kind,
+                        ctx.value(io[1]).ty.mem_kind
+                    );
+                    let (mut chain, mut root) = (String::new(), String::new());
+                    let mut v = io[0];
+                    for _ in 0..8 {
+                        match ctx.value(v).def {
+                            zeolite::vpux::ir::ValueDef::OpResult { op, .. } => {
+                                let n = ctx.op(op).name.clone();
+                                chain.push_str(&format!("{}->", n));
+                                if (n.dialect == "const" && n.op == "Declare")
+                                    || (n.dialect == "VPURT" && n.op == "DeclareBuffer")
+                                {
+                                    root = ctx.op(op).loc.clone().unwrap_or_default();
+                                    break;
+                                }
+                                let ops2 = &ctx.op(op).operands;
+                                if ops2.is_empty() {
+                                    break;
+                                }
+                                v = ops2[0];
+                            }
+                            _ => {
+                                chain.push_str("<arg>");
+                                break;
+                            }
+                        }
+                    }
+                    out.push_str(&format!("NNDMA {loc} {dir} chain={chain} root={root}\n"));
+                }
+            }
+            std::fs::create_dir_all("/tmp/opencode").unwrap();
+            std::fs::write("/tmp/opencode/zdec9-task-seq.txt", out).unwrap();
+        }
         let t = Instant::now();
         drop(ctx);
         drop(module);
