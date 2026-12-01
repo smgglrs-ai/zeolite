@@ -146,6 +146,60 @@ pub(crate) fn try_fold(ctx: &mut IrContext, op: OpId) -> Result<bool, String> {
         // mem_permute.cpp:733-745 MemPermuteOp::fold — the identity form
         // (same types + identity mem_perm) folds to the input; the const
         // half (ContentAttr memPermute) is the const-dialect fold surface
+        // MNIST2 RECONCILE: the VPUIP view-op CONST folds — the
+        // ConvertExpand product's SubView/GenericReshape/PermuteCast
+        // chain over the shared zero const collapses onto the const's
+        // own transformations (the reference's own Canonicalizer at
+        // tail member 421; subview.cpp:447-459, generic_reshape.cpp:
+        // 125-133, permute_cast.cpp:445-452). The IDENTITY arms are
+        // deliberately NOT translated: this substrate's view results
+        // carry None strides where the reference's carry explicit ones
+        // (the m4/gqa-rot byte gates + the wave-8 pins are the
+        // boundary — the reference's own identity folds decline on
+        // those forms)
+        // VPUIP::SubViewOp::fold's const arm (the identity arm is NOT
+        // translated — the reference's type comparison carries the
+        // SubView's explicit strides; this substrate's FuseConstants
+        // subviews keep None strides on both sides, so a plain ==
+        // over-fires — the m4 byte gate is the boundary)
+        "VPUIP.SubView" => {
+            if let Some(folded) = fold_const_subview(ctx, op) {
+                ctx.replace_all_uses_with(results[0], folded);
+                ctx.erase_op(op);
+                return Ok(true);
+            }
+            Ok(false)
+        }
+        // VPUIP::GenericReshapeOp::fold's const arm — the bytes ride
+        // unchanged; the shape re-bases (the identity arm is not
+        // translated, same strides judgment as SubView above)
+        "VPUIP.GenericReshape" => {
+            if let Some(folded) =
+                fold_const_declare(ctx, op, ctx.value(results[0]).ty.clone(), "reshape")
+            {
+                ctx.replace_all_uses_with(results[0], folded);
+                ctx.erase_op(op);
+                return Ok(true);
+            }
+            Ok(false)
+        }
+        // VPUIP::PermuteCastOp::fold's const arm. MNIST2 RECONCILE: the
+        // const arm is SPLAT-ONLY on this substrate (the zero-const
+        // ConvertExpand product): every reference arm (layoutCast /
+        // the fallback reshape+reorder / the trivial memPermute —
+        // permute_cast.cpp:447-479) leaves a splat's bytes unchanged,
+        // so the folded const is the type-order change over the same
+        // window; a NON-splat const declines (the reference's own
+        // per-arm data movement is the m4 chain's byte-verified form —
+        // it keeps the unfolded op, the previously-gated state)
+        "VPUIP.PermuteCast" => {
+            if let Some(folded) = fold_const_declare_splat_permute(ctx, op) {
+                ctx.replace_all_uses_with(results[0], folded);
+                ctx.erase_op(op);
+                return Ok(true);
+            }
+            Ok(false)
+        }
         "IE.MemPermute" => {
             let input = ctx.op(op).operands[0];
             let identity_mem_perm =
@@ -341,6 +395,119 @@ fn reorder_content_bytes(in_ty: &NdType, out_ty: &NdType, bytes: &[u8]) -> Optio
         }
     }
     Some(out)
+}
+
+/// VPUIP::PermuteCastOp::fold's SPLAT const arm (permute_cast.cpp:
+/// 447-479): every reference arm leaves a splat's bytes unchanged —
+/// the folded const is the result type (the order change) over the
+/// same byte window. Non-splat consts DECLINE (the per-arm data
+/// movement is not modeled; the m4 chain's byte-verified unfolded
+/// form is the boundary).
+fn fold_const_declare_splat_permute(ctx: &mut IrContext, op: OpId) -> Option<ValueId> {
+    let input = ctx.op(op).operands[0];
+    let def = ctx.defining_op(input)?;
+    if ctx.op(def).name != OpName::new("const", "Declare") {
+        return None;
+    }
+    let cb = ctx.op(def).attrs.get("content_bytes")?.clone();
+    let bytes = match &cb {
+        crate::vpux::ir::Attribute::Bytes(b) => b.clone(),
+        _ => return None,
+    };
+    // the splat gate: every element-sized window identical
+    let elem_bits = ctx.value(input).ty.elem_type.bit_width() as usize;
+    let elem_bytes = elem_bits / 8;
+    if elem_bytes == 0 || bytes.is_empty() || bytes.len() % elem_bytes != 0 {
+        return None;
+    }
+    let first = &bytes[..elem_bytes];
+    if !bytes.chunks(elem_bytes).all(|c| c == first) {
+        return None;
+    }
+    let out_ty = ctx.value(ctx.op(op).results[0]).ty.clone();
+    let content = ctx.op(def).attrs.get("content").cloned();
+    let base_loc = ctx.op(op).loc.clone().unwrap_or_default();
+    let new = crate::vpux::ir::create_op_at(
+        ctx,
+        OpName::new("const", "Declare"),
+        vec![],
+        vec![out_ty],
+        Some(format!("{base_loc}.reorder")),
+        InsertPos::Before(op),
+    );
+    ctx.set_attr(
+        new,
+        "content_bytes",
+        crate::vpux::ir::Attribute::Bytes(bytes.clone()),
+    );
+    if let Some(c) = content {
+        ctx.set_attr(new, "content", c);
+    }
+    Some(ctx.op(new).results[0])
+}
+
+/// VPUIP::SubViewOp::fold's const half (subview.cpp:451-458 —
+/// `origContent.transform().subview(offset, shape)`): the folded const
+/// carries the byte WINDOW at the linear element offset. MNIST2
+/// RECONCILE: the ConvertExpand product's 1-D full-window subview (the
+/// identity arm takes it above); the general strided window derives
+/// the linear offset from the source's compact strides.
+fn fold_const_subview(ctx: &mut IrContext, op: OpId) -> Option<ValueId> {
+    let input = ctx.op(op).operands[0];
+    let def = ctx.defining_op(input)?;
+    if ctx.op(def).name != OpName::new("const", "Declare") {
+        return None;
+    }
+    let offsets = ctx.get_attr(op, "static_offsets")?.as_int_array()?.to_vec();
+    let sizes = ctx.get_attr(op, "static_sizes")?.as_int_array()?.to_vec();
+    let src_ty = ctx.value(input).ty.clone();
+    let out_ty = ctx.value(ctx.op(op).results[0]).ty.clone();
+    let strides_bits = src_ty.get_strides();
+    let elem_bits = src_ty.elem_type.bit_width() as i64;
+    if elem_bits == 0 || strides_bits.iter().any(|b| b % elem_bits != 0) {
+        return None;
+    }
+    let strides_elems: Vec<i64> = strides_bits.iter().map(|b| b / elem_bits).collect();
+    let linear: i64 = offsets
+        .iter()
+        .zip(strides_elems.iter())
+        .map(|(o, s)| o * s)
+        .sum();
+    let count: i64 = sizes.iter().product();
+    if linear < 0 || count < 0 {
+        return None;
+    }
+    let content = ctx.op(def).attrs.get("content").cloned();
+    let content_bytes = ctx.op(def).attrs.get("content_bytes").cloned();
+    let base_loc = ctx.op(op).loc.clone().unwrap_or_default();
+    let new = crate::vpux::ir::create_op_at(
+        ctx,
+        OpName::new("const", "Declare"),
+        vec![],
+        vec![out_ty],
+        Some(format!("{base_loc}.subview")),
+        InsertPos::Before(op),
+    );
+    if let Some(cb) = content_bytes {
+        if let crate::vpux::ir::Attribute::Bytes(b) = &cb {
+            let elem_bytes = (elem_bits / 8) as usize;
+            let start = (linear as usize) * elem_bytes;
+            let end = start + (count as usize) * elem_bytes;
+            if end > b.len() {
+                ctx.erase_op(new);
+                return None;
+            }
+            ctx.set_attr(
+                new,
+                "content_bytes",
+                crate::vpux::ir::Attribute::Bytes(b[start..end].to_vec()),
+            );
+        }
+    }
+    if let Some(c) = content {
+        ctx.set_attr(new, "content", c);
+    }
+    Some(ctx.op(new).results[0])
 }
 
 /// The const-input halves of the fold hooks: the operand is a

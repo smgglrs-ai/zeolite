@@ -30,6 +30,8 @@ pub mod async_scheduling;
 pub mod barrier_optimization;
 pub mod convert_async_ops_to_tasks;
 pub mod convert_copy_to_dma;
+// MNIST2 RECONCILE: the Expand -> ConcatView decomposition (member 420)
+pub mod convert_expand;
 pub mod feasible_allocation;
 pub mod flatten_sparse_weights_types;
 pub mod fuse_constants;

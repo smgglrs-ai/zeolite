@@ -450,18 +450,16 @@ fn the_mnist_chain_reaches_static_allocation_with_the_named_input_chain_divergen
         .run(&mut ctx, &pc)
         .unwrap();
     CanonicalizerPass.run(&mut ctx, &pc).unwrap();
-    // THE STOP: the tail's StaticAllocationDDR panics on the
-    // input-chain divergence — the message names the Expand-outbuf
-    // staging buffer (the reference has NO such buffer: the
-    // ConvertDMA writes directly into the CMX SubView). The members
-    // BEFORE it (FuseConstants, PatchWeightsTable, the async
-    // scheduling) run first — the fused constants exist.
+    // THE TAIL NOW RUNS TO COMPLETION (the stage28-mnist2 session:
+    // ConvertExpand decomposed the EAC Expand into the shared-zero-
+    // const ConcatView chain — no DDR staging Expand outbuff exists,
+    // StaticAllocationDDR passes)
     let tail = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         zeolite::vpux::backend::npu40xx::run_default_hw_tail(&mut ctx, &pc);
     }));
     assert!(
-        tail.is_err(),
-        "the tail must stop at the input-chain divergence"
+        tail.is_ok(),
+        "the tail must run to completion past StaticAllocationDDR"
     );
     // THE BOUNDARY ASSERTIONS (the post-tail-prefix task graph):
     // 5 NCEClusterTasks (3 CONV + 2 MAXPOOL — the golden's own count)
@@ -486,4 +484,19 @@ fn the_mnist_chain_reaches_static_allocation_with_the_named_input_chain_divergen
         })
         .count();
     assert_eq!(fused, 3, "the 3 fused weight constants");
+    // the input chain: the ConvertDMA task + the zero-const copy task
+    // (the golden's own first two DMA tasks)
+    let convert_dma = ctx
+        .walk_block(ctx.module_block())
+        .into_iter()
+        .filter(|&o| ctx.op(o).name.dialect == "VPUIP" && ctx.op(o).name.op == "ConvertDMA")
+        .count();
+    assert_eq!(convert_dma, 1, "the head ConvertDMA");
+    // the sink: the SHAVE builtin_Convert SW.Kernel
+    let sink = ctx
+        .walk_block(ctx.module_block())
+        .into_iter()
+        .filter(|&o| ctx.op(o).name.dialect == "VPUIP" && ctx.op(o).name.op == "SW.Kernel")
+        .count();
+    assert_eq!(sink, 1, "the f16->f32 SHAVE sink Convert");
 }

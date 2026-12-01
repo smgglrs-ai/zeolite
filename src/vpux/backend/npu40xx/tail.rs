@@ -74,12 +74,7 @@ const ROOT_ABSENT: &[(&str, &[(&str, &str)], &str)] = &[
     (
         "VPUIP.OptimizeExpandSubview",
         &[("VPUIP", "Expand"), ("VPUIP", "SubView")],
-        "optimize_expand_subview.cpp — roots on ExpandOp/SubViewOp chains",
-    ),
-    (
-        "VPUIP.ConvertExpand",
-        &[("VPUIP", "Expand")],
-        "convert_to_dma.cpp:748-779 ExpandConverter — roots on VPUIP.ExpandOp",
+        "optimize_expand_subview.cpp — roots on ExpandOp/SubViewOp chains (the mnist dump: byte-identical IR entering ConvertExpand — the member is a no-op on the corpus)",
     ),
     (
         "VPUIP.ConvertEltwiseToInPlace",

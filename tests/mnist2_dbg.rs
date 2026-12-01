@@ -12,6 +12,7 @@ use zeolite::vpux::backend::npu40xx::run_default_hw_tail;
 use zeolite::vpux::backend::vpu_pipeline::build_vpu_default_hw_pipeline_40xx;
 use zeolite::vpux::conversion::convert_layers_to_vpu::ConvertLayers2VPUPass;
 use zeolite::vpux::frontend::ie::{import_network, ImportNetworkConfig};
+use zeolite::vpux::frontend::ir_ext::IeModule;
 use zeolite::vpux::frontend::ov_ir::read_model;
 use zeolite::vpux::ir::{IrContext, OpId, ValueId};
 use zeolite::vpux::passes::adjust_layouts::AdjustLayoutsPass;
@@ -210,4 +211,23 @@ fn mnist2_dbg_dump_our_forms() {
     });
     println!("TAIL PANIC: {msg:?}");
     std::fs::write("/tmp/opencode/mnist-dumps/our-post-tail.ir", dump_ir(&ctx)).unwrap();
+    if msg.is_none() {
+        // THE BLOB EMISSION + the golden diff (the mission's gate form)
+        let module2 = unsafe { std::mem::transmute::<IeModule, IeModule<'static>>(module) };
+        let perf = zeolite::vpux::elf_out::blob::PerfInput {
+            ticks: [[100; 5]; 5],
+            activity_factor: 0.0,
+        };
+        match zeolite::vpux::elf_out::blob::emit_blob(&ctx, &module2, &perf) {
+            Ok(blob) => {
+                std::fs::write("/tmp/opencode/mnist-dumps/our-mnist.blob", &blob).unwrap();
+                let golden = std::fs::read(corpus_dir().join("mnist-12.blob")).unwrap();
+                let report = zeolite::vpux::diff::diff_blobs(&blob, &golden);
+                let rendered = zeolite::vpux::diff::render_report(&report);
+                std::fs::write("/tmp/opencode/mnist-dumps/mnist-diff.txt", &rendered).unwrap();
+                println!("BLOB {} bytes\n{rendered}", blob.len());
+            }
+            Err(e) => println!("EMIT FAILED: {e}"),
+        }
+    }
 }

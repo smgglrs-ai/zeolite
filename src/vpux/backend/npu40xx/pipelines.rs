@@ -182,10 +182,14 @@ pub fn build_vpuip_default_hw_pipeline_40xx(
         "VPUIP.OptimizeExpandSubview",
         "dialect/VPUIP/transforms/passes/optimize_expand_subview.cpp",
     ));
-    v.push(gap(
-        "VPUIP.ConvertExpand",
-        "dialect/VPUIP/transforms/passes/convert_expand.cpp",
-    ));
+    // MNIST2 RECONCILE: TRANSLATED (the stage28-mnist2 session) — the
+    // Expand -> shared-zero-const ConcatView decomposition (member 420;
+    // deferExpandToExpandDMA = false for the device compile — the
+    // refdump ground truth: the mnist Expand becomes the ConcatView
+    // chain here)
+    v.push(BackendEntry::Pass(Box::new(
+        crate::vpux::backend::vpux_ip::convert_expand::ConvertExpandPass,
+    )));
     v.push(canon()); // :80
     v.push(gap(
         "VPUIP.ConvertEltwiseToInPlace",
