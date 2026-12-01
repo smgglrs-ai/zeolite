@@ -880,15 +880,22 @@ fn const_decl_of(ctx: &IrContext, v: ValueId) -> Option<OpId> {
     None
 }
 
-/// The constant-section layout: every const a DMA reads, in DMA-task
-/// order, 64-B-aligned starts. Returns (const op -> slot offset, the
-/// section bytes).
+/// The constant-section layout: every const a DMA reads, in
+/// const.Declare IR order (the reference's section assembly — the
+/// AFTER-IR dump pins the golden's slot map to the declare order:
+/// Select pair, Add_466, Greater, Add_557, SDPA weights/tables), with
+/// 64-B-aligned starts. The DMA-read SET is computed by walking the
+/// DMA tasks (the same chain walk as the relocation addends); the
+/// gqa8 model (DMA-task order) matched mnist/m4/rope/zdec2 only
+/// because their declare and DMA orders coincide. Returns (const op ->
+/// slot offset, the section bytes).
 fn collect_constant_slots(
     ctx: &IrContext,
     dma_tasks: &[OpId],
 ) -> (std::collections::HashMap<OpId, u64>, Vec<u8>) {
-    let mut slots = std::collections::HashMap::new();
-    let mut data: Vec<u8> = Vec::new();
+    // the DMA-read set (unordered): every const.Declare a DMA's src
+    // chain resolves to
+    let mut read_set: std::collections::HashSet<OpId> = std::collections::HashSet::new();
     for &t in dma_tasks {
         let inner = inner_op(ctx, t);
         let n = &ctx.op(inner).name;
@@ -898,22 +905,31 @@ fn collect_constant_slots(
         ) {
             continue;
         }
-        let Some(c) = const_decl_of(ctx, ctx.op(inner).operands[0]) else {
+        if let Some(c) = const_decl_of(ctx, ctx.op(inner).operands[0]) {
+            read_set.insert(c);
+        }
+    }
+    let mut slots = std::collections::HashMap::new();
+    let mut data: Vec<u8> = Vec::new();
+    // the emit walk: const.Declare program order (MoveDeclarationsToTop
+    // preserves the declare order; the section assembly walks the IR)
+    for o in ctx.walk_block(ctx.module_block()) {
+        if ctx.op(o).name.dialect != "const" || ctx.op(o).name.op != "Declare" {
             continue;
-        };
-        if slots.contains_key(&c) {
+        }
+        if !read_set.contains(&o) {
             continue;
         }
         // the const's bytes at its FINAL element type — the folded-cast
         // consts (Content::moveBuffer) materialize here (getValues<
         // type.elem>)
-        let Some(bytes) = crate::vpux::dialect::ie::const_bytes_at_type(ctx, c) else {
+        let Some(bytes) = crate::vpux::dialect::ie::const_bytes_at_type(ctx, o) else {
             continue;
         };
         let slot = (data.len() + 63) / 64 * 64;
         data.resize(slot, 0);
         data.extend_from_slice(&bytes);
-        slots.insert(c, slot as u64);
+        slots.insert(o, slot as u64);
     }
     (slots, data)
 }
