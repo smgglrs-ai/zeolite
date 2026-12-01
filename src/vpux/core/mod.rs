@@ -25,3 +25,4 @@ pub mod linear_scan;
 pub mod mem_live_range_info;
 pub mod partitioner;
 pub mod prefetch_data_ops;
+pub mod sched_trace;
