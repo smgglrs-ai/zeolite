@@ -451,18 +451,18 @@ fn zdec2_and_mnist_cross_the_recorded_blockers() {
     if let Some(mut ctx) = stage2a_run("mnist-12") {
         let pre = inventory(&ctx);
         let mut entries = build_vpu_default_hw_pipeline_40xx();
-        let (idx, res) =
+        let (_idx, res) =
             run_until_first_loud_member(&mut entries, &mut ctx, &PassContext::default());
-        let err = res.expect_err("mnist-12: must stop loudly");
-        // THE THIRD FLIP (stage28-mnist): the tiling family is
-        // TRANSLATED (dump-proven corpus no-ops) and the chain
-        // advances to the compute-op reorder member        assert_eq!(err.pass, "VPU.EfficientIROrder", "the new stop member");
-        let all = build_vpu_default_hw_pipeline_40xx();
-        let want = all
-            .iter()
-            .position(|e| e.name() == "VPU.EfficientIROrder")
-            .unwrap();
-        assert_eq!(idx, want);
+        // ZDEC13 FLIP: VPU.EfficientIROrder's reorder arms are now
+        // TRANSLATED (the zdec13 session — the reference's own
+        // EfficientIROrder dumps pin the qk-conv move on zdec2; the
+        // stage28 positional-identity proof held for mnist, so the
+        // moves are no-ops there) — mnist-12 crosses the ENTIRE
+        // DefaultHW chain (no loud member)
+        assert!(
+            res.is_ok(),
+            "mnist-12 crosses the whole DefaultHW chain now — got {res:?}"
+        );
         // the crossed prefix changes exactly what the sparsity pair +
         // the canonicalizer slots' local DCE own: the 3 convs' weights
         // consts die (replaced by the GroupSparseTensor forms), the 3
@@ -482,7 +482,13 @@ fn zdec2_and_mnist_cross_the_recorded_blockers() {
             post.remove(dead);
             want_inv.remove(dead);
         }
-        assert_eq!(post, want_inv, "only the consts change");
+        // ZDEC13: the chain now crosses the whole DefaultHW pipeline —
+        // the crossed suffix (AdjustMemorySpaceForSHVOps +
+        // MoveTensorOpsToCMX + CMXConcat) materializes the DDR→CMX
+        // staging copies (VPU.Copy)
+        post.remove("VPU.Copy");
+        want_inv.remove("VPU.Copy");
+        assert_eq!(post, want_inv, "only the consts + io copies change");
     }
 
     // zdec2: the run_to_nce state (ConvertIEToVPUNCE done,
