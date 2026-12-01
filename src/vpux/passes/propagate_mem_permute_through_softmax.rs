@@ -276,7 +276,7 @@ impl RewritePattern for SwapSoftmaxAndMemPermute {
                 width: 64,
             },
         );
-        for attr in ["pad_size", "dst_elem_type", "mask_aware"] {
+        for attr in ["pad_size", "dst_elem_type", "mask_aware", "maskAware"] {
             if let Some(a) = rw.ctx.get_attr(op, attr).cloned() {
                 rw.ctx.set_attr(new_sm, attr, a);
             }
@@ -390,7 +390,7 @@ impl RewritePattern for InsertMemPermuteBeforeAndAfterSoftmax {
                 width: 64,
             },
         );
-        for attr in ["pad_size", "dst_elem_type", "mask_aware"] {
+        for attr in ["pad_size", "dst_elem_type", "mask_aware", "maskAware"] {
             if let Some(a) = rw.ctx.get_attr(op, attr).cloned() {
                 rw.ctx.set_attr(new_sm, attr, a);
             }

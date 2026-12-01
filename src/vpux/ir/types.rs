@@ -430,6 +430,13 @@ impl DimsOrder {
         self.code
     }
 
+    /// dims_order.hpp:114-116 — the permutation code in minor-to-major
+    /// nibble order (the sw_params::MemRefData dimsOrder field's own
+    /// form, sw_kernel_rewriter.cpp:106-108).
+    pub fn inverted_code(&self) -> u64 {
+        self.inverted_code
+    }
+
     /// dims_order.cpp:207-224 hasDim
     pub fn has_dim(&self, d: Dim) -> bool {
         let dim_digit = (d.0 + 1) as u64;

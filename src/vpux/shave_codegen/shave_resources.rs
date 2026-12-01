@@ -138,9 +138,7 @@ pub fn kernel_elf_section(entry: &str, arch: &str, sections: &[&str]) -> Option<
 ///
 /// Returns (text, data, per-task window offsets in shave.text) — the
 /// task.shave.range text_window_base addends.
-pub fn merge_kernel_sections(
-    entries: &[String],
-) -> Result<(Vec<u8>, Vec<u8>, Vec<usize>), String> {
+pub fn merge_kernel_sections(entries: &[String]) -> Result<(Vec<u8>, Vec<u8>, Vec<usize>), String> {
     // the DISTINCT kernels in first-use order (the writer's symbol
     // dedup — every task of one kernel shares its DeclareKernelTextOp)
     let mut distinct: Vec<&String> = Vec::new();
@@ -173,7 +171,10 @@ pub fn merge_kernel_sections(
     }
     let mut window_of: Vec<usize> = Vec::with_capacity(entries.len());
     for e in entries {
-        let idx = distinct.iter().position(|d| d.as_str() == e.as_str()).unwrap();
+        let idx = distinct
+            .iter()
+            .position(|d| d.as_str() == e.as_str())
+            .unwrap();
         window_of.push(windows[idx]);
     }
     // the section pad (the LAST kernel's raw end + 128)

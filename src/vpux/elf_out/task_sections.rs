@@ -1177,23 +1177,40 @@ pub fn emit_task_sections(ctx: &IrContext) -> Result<TaskSections, String> {
     // kernels' merged text/data sections + the per-task params chunks
     // (single-kernel chains: the one-window/one-chunk special case,
     // byte-identical to the previous first-task form)
-    let (shave_text, shave_data, kernel_windows, shave_params, shave_params_relas, params_chunk_offsets) =
-        if shv_tasks.is_empty() {
-            (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new())
-        } else {
-            let entries: Vec<String> = shv_tasks
-                .iter()
-                .map(|&t| {
-                    crate::vpux::shave_codegen::shave_resources::kernel_entry_of_task(ctx, t)
-                        .ok_or_else(|| "the kernel entry of a SW.Kernel task does not resolve".to_string())
-                })
-                .collect::<Result<_, _>>()?;
-            let (text, data, windows) =
-                crate::vpux::shave_codegen::shave_resources::merge_kernel_sections(&entries)?;
-            let ps = crate::vpux::shave_codegen::shave_params::emit_shave_params_section(ctx, &shv_tasks);
-            (text, data, windows, ps.data, ps.relas, ps.chunk_offsets)
-        };
-    let (act_kernel_ranges, act_kernel_range_relas) = emit_act_kernel_ranges(ctx, &shv_tasks, &kernel_windows);
+    let (
+        shave_text,
+        shave_data,
+        kernel_windows,
+        shave_params,
+        shave_params_relas,
+        params_chunk_offsets,
+    ) = if shv_tasks.is_empty() {
+        (
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )
+    } else {
+        let entries: Vec<String> = shv_tasks
+            .iter()
+            .map(|&t| {
+                crate::vpux::shave_codegen::shave_resources::kernel_entry_of_task(ctx, t)
+                    .ok_or_else(|| {
+                        "the kernel entry of a SW.Kernel task does not resolve".to_string()
+                    })
+            })
+            .collect::<Result<_, _>>()?;
+        let (text, data, windows) =
+            crate::vpux::shave_codegen::shave_resources::merge_kernel_sections(&entries)?;
+        let ps =
+            crate::vpux::shave_codegen::shave_params::emit_shave_params_section(ctx, &shv_tasks);
+        (text, data, windows, ps.data, ps.relas, ps.chunk_offsets)
+    };
+    let (act_kernel_ranges, act_kernel_range_relas) =
+        emit_act_kernel_ranges(ctx, &shv_tasks, &kernel_windows);
     let (act_kernel_invocations, act_kernel_invocation_relas) =
         emit_act_kernel_invocations(ctx, &shv_tasks, &params_chunk_offsets);
 

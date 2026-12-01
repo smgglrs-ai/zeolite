@@ -190,19 +190,11 @@ pub fn emit_shave_params(ctx: &IrContext, task: OpId) -> ShaveParams {
         m[16..20].copy_from_slice(&0u32.to_le_bytes());
         m[20..24].copy_from_slice(&0u32.to_le_bytes());
         m[24..28].copy_from_slice(&nn_data_type(ty.elem_type).to_le_bytes());
-        // dimsOrder: the packed permutation — the 4-D identity in
-        // memory order (0x4321, the golden's form on every corpus
-        // tensor)
-        let order: u64 = if ty.shape.rank() == 4 {
-            0x4321
-        } else {
-            // the rank-N identity (dimsOrder fromValue's invertedCode)
-            let mut o = 0u64;
-            for d in 0..ty.shape.rank() {
-                o |= ((ty.shape.rank() - d) as u64) << (8 * d);
-            }
-            o
-        };
+        // dimsOrder: DimsOrder::fromValue(value).invertedCode()
+        // (addTensorArgToVector, sw_kernel_rewriter.cpp:106-108) — the
+        // minor-to-major nibble code (the identity NCHW = 0x4321; the
+        // golden gqa's NHCW softmax tensors carry 0x4231)
+        let order: u64 = ty.order.inverted_code();
         m[28..36].copy_from_slice(&order.to_le_bytes());
         m[36..40].copy_from_slice(&nn_location(ty.mem_kind).to_le_bytes());
         data.extend_from_slice(&m);

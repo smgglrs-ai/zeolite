@@ -199,7 +199,11 @@ fn half_to_f32(bits: u16) -> f32 {
             sign * f32::NAN
         };
     }
-    sign * (1 + mant) as f32 * 2f32.powi(exp - 15 - 10)
+    // (1 + mant/1024) * 2^(exp-15) — the normal f16 decode (the old
+    // form (1+mant)*2^(exp-25) read 0xFBFF as -32768, not -65504 —
+    // the gqa mask splat FP16_MIN was never detected, so the SoftMax
+    // never went mask-aware)
+    sign * (1.0 + mant as f32 / 1024.0) * 2f32.powi(exp - 15)
 }
 
 /// ScalePlacement (:99-115).

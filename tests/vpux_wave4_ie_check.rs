@@ -633,7 +633,12 @@ fn zattn_and_mnist_translated_stage_deltas() {
             // by f16 -inf)
             "AttentionProcessing: decompose-attention",
             "zattn-gqa-rot",
-            "IE.Add: 5->6, IE.Attention: 1->0, IE.MatMul: 0->2, IE.Multiply: 8->9, IE.SoftMax: 0->1",
+            // GQA5: the half_to_f32 fix made replace_mask_fp16_min_with_inf
+            // actually FIRE on gqa's mask Select (the f16 -65504 splat) —
+            // the pass now creates the minus_inf const the reference's own
+            // decompose creates (decompose_attention.cpp:730-745), so the
+            // delta gains the const.Declare 7->8
+            "IE.Add: 5->6, IE.Attention: 1->0, IE.MatMul: 0->2, IE.Multiply: 8->9, IE.SoftMax: 0->1, const.Declare: 7->8",
         ),
         (
             // the dead fuse-attention transpose_v (its consumer was
@@ -659,7 +664,9 @@ fn zattn_and_mnist_translated_stage_deltas() {
             // reference's member-132 dump still carries the dead
             // transpose (liveness divergence only, dead ops emit
             // nothing)
-            "IE.Add: 6->4, IE.Multiply: 9->1, IE.StridedSlice: 4->0, IE.Subtract: 2->0, IE.Transpose: 5->4",
+            // GQA5: the minus_inf const (the mask-aware fix) folds here —
+            // const.Declare 8->7
+            "IE.Add: 6->4, IE.Multiply: 9->1, IE.StridedSlice: 4->0, IE.Subtract: 2->0, IE.Transpose: 5->4, const.Declare: 8->7",
         ),
         (
             // the two decomposed MatMuls 2D-ify (ReshapeMatMulInputs —

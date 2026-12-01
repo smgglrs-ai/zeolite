@@ -47,7 +47,9 @@ fn gqa5_dbg_emit_blob() {
         let _ = e.run(&mut ctx, &pc);
     }
     OneShotBufferizeVPU2VPUIPPass.run(&mut ctx, &pc).unwrap();
-    AddBuffersForNetResultsPass::default().run(&mut ctx, &pc).unwrap();
+    AddBuffersForNetResultsPass::default()
+        .run(&mut ctx, &pc)
+        .unwrap();
     CanonicalizerPass.run(&mut ctx, &pc).unwrap();
     run_default_hw_tail(&mut ctx, &pc);
     // the SW task inventory on the FINAL ctx (the kernel entries the
@@ -63,11 +65,23 @@ fn gqa5_dbg_emit_blob() {
                     .and_then(|a| a.as_str())
                     .unwrap_or("?")
                     .to_string();
-                let entry = zeolite::vpux::shave_codegen::shave_resources::kernel_entry_of_task(
-                    &ctx, o,
-                )
-                .unwrap_or_else(|| "?".into());
-                println!("SWTASK {kf} entry={entry}");
+                let entry =
+                    zeolite::vpux::shave_codegen::shave_resources::kernel_entry_of_task(&ctx, o)
+                        .unwrap_or_else(|| "?".into());
+                let run = {
+                    let inner = ctx.block(body).ops[0];
+                    let rb = ctx.exec_body_block(inner);
+                    ctx.block(rb)
+                        .ops
+                        .iter()
+                        .copied()
+                        .find(|&r| ctx.op(r).name.op == "SwKernelRun")
+                };
+                let run_attrs = run
+                    .and_then(|r| ctx.get_attr(r, "attrs"))
+                    .map(|a| format!("{a:?}"))
+                    .unwrap_or_else(|| "?".into());
+                println!("SWTASK {kf} entry={entry} run_attrs={run_attrs}");
             }
         }
     }

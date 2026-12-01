@@ -672,13 +672,12 @@ pub fn get_kernel_info(ctx: &IrContext, op: OpId) -> Result<KernelInfo, PassErro
         }
         // :1344-1375 + getKernelImpl :984-1012 — VPU.SoftMaxOp:
         // {axisParam, padSize}, the impl triple from getKernelImpl.
-        // Corpus judgment: no SkipNormalization attr, f16->f16, f32
-        // routes unused, mask-aware OFF (config::isSoftmaxMaskAwareEnabled
-        // reads the SOFTMAX_MASK_AWARE compiler option,
-        // config_option_utils.cpp:234-236 — unset on the golden config;
-        // the op carries no mask_aware/mask operand) → the plain
-        // {"softmax", "softmax.cpp", "softmax"} triple. The
-        // f16->f32/f32/mask-aware triples are the named loud arms.
+        // The gqa SDPA decomposition's SoftMax carries maskAware (the
+        // -inf mask chain) with f16->f16 on the innermost axis — the
+        // softmax_inner_mask_aware triple, its padSize carrying the
+        // packed threshold (the golden gqa's attrs [0, 16841711] =
+        // axisParam 0 + 0x0100fbef). The f16->f32/f32/exp_stabilized
+        // triples remain the named loud arms.
         ("VPU", "SoftMax") => {
             let input = ctx.op(op).operands[0];
             let axis = ctx
@@ -711,6 +710,26 @@ pub fn get_kernel_info(ctx: &IrContext, op: OpId) -> Result<KernelInfo, PassErro
                     ),
                 });
             }
+            // getKernelImpl :998-1009 — f16->f16 with the INNERMOST
+            // axis and mask-aware (the op's maskAware attr — the gqa
+            // SDPA decomposition's -inf mask chain sets it — or the
+            // SOFTMAX_MASK_AWARE option) routes to
+            // softmax_inner_mask_aware; else the plain softmax triple
+            let mask_aware = ctx.get_attr(op, "maskAware").is_some()
+                && i_ty.elem_type == ElemType::F16
+                && o_ty.elem_type == ElemType::F16
+                && axis_param == 0;
+            // sw_kernel.cpp:1352-1365 — the mask-aware threshold packs
+            // into padSize: bits[15:0] the f16 threshold bits,
+            // bits[23:16] the padSize, bits[31:24] the enable 1
+            let pad_size = if mask_aware {
+                let thr_f16 = crate::workload_dpu::f32_to_f16_bits_generic_pub(
+                    SOFTMAX_MASK_AWARE_THRESHOLD_DEFAULT as f32,
+                ) as u32;
+                ((thr_f16 & 0xFFFF) | (1u32 << 24)) as i64
+            } else {
+                0
+            };
             Ok(KernelInfo::with_entry_src_layer(
                 vec![
                     Attribute::Int {
@@ -718,12 +737,20 @@ pub fn get_kernel_info(ctx: &IrContext, op: OpId) -> Result<KernelInfo, PassErro
                         width: 64,
                     },
                     Attribute::Int {
-                        value: 0,
+                        value: pad_size,
                         width: 64,
                     },
                 ],
-                "softmax",
-                "softmax.cpp",
+                if mask_aware {
+                    "softmax_inner_mask_aware"
+                } else {
+                    "softmax"
+                },
+                if mask_aware {
+                    "softmax_inner_mask_aware.cpp"
+                } else {
+                    "softmax.cpp"
+                },
                 "softmax",
             ))
         }
