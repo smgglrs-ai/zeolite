@@ -17,6 +17,20 @@
 # PC 11 -> 10 (the same fold class). m4/rope byte gates GREEN
 # (re-verified — no PC-pair on their chains).
 #
+# STAGE29-GQA3 (2): the MoveUpThroughGather attr-name bug fixed
+# (propagate_affine_reshape.rs read the mlir 'axis_value'
+# spelling where the substrate's Gather ops carry 'axis' —
+# the pattern NEVER fired on any importer-created Gather;
+# the gqa walk exposed it). gqa-rot's cos/sin gathers now
+# carry the reference's OWN form (the AR moves above the
+# Gather: [8,64] -> AR [1,1,8,64] -> Gather axis 2, exactly
+# gqa-c2v-AFTER.ir :17-21 vs our old Gather-then-AR); the
+# ripple: gqa's task-graph GenericReshape 33 -> 31 at 30/31
+# (TOWARD the reference's own 23 — the AR-above-Gather form
+# bufferizes with fewer GenericReshapes); the in-AR's result
+# order now derives from the original AR (the rank-2 input
+# order mis-typed the result and broke adjust-layouts).
+#
 # STAGE29-MNIST3 (2026-12-01): AdjustMemorySpaceForSHVOps' Convert arm
 # landed (isConvertSupportedOnDMA, NPU40XX/utils.hpp:18-33 — f32->f16/
 # bf16 are DMA-supported, everything else goes to the SHAVE CMX
@@ -469,8 +483,8 @@
 27-one-shot-bufferize-vpu2vpuip: VPUIP.ConcatView=1 VPUIP.Copy=55 VPUIP.DPUTask=6 VPUIP.Expand=2 VPUIP.GatherDMA=2 VPUIP.GenericReshape=26 VPUIP.NCEClusterTask=6 VPUIP.PermuteCast=16 VPUIP.SW.Kernel=16 VPUIP.ShapeCast=3 VPUIP.SubView=3 VPUIP.SwKernelRun=16 VPURT.SWRunTime=1 builtin.module=1 const.Declare=9 memref.alloc=80 
 28-add-buffers-for-net-results: VPUIP.ConcatView=1 VPUIP.Copy=56 VPUIP.DPUTask=6 VPUIP.Expand=2 VPUIP.GatherDMA=2 VPUIP.GenericReshape=26 VPUIP.NCEClusterTask=6 VPUIP.PermuteCast=16 VPUIP.SW.Kernel=16 VPUIP.ShapeCast=3 VPUIP.SubView=3 VPUIP.SwKernelRun=16 VPURT.SWRunTime=1 builtin.module=1 const.Declare=9 memref.alloc=80 
 29-canonicalizer: VPUIP.ConcatView=1 VPUIP.Copy=56 VPUIP.DPUTask=6 VPUIP.Expand=2 VPUIP.GatherDMA=2 VPUIP.GenericReshape=26 VPUIP.NCEClusterTask=6 VPUIP.PermuteCast=16 VPUIP.SW.Kernel=16 VPUIP.ShapeCast=3 VPUIP.SubView=3 VPUIP.SwKernelRun=16 VPURT.SWRunTime=1 builtin.module=1 const.Declare=9 memref.alloc=80 
-30-async-scheduling: VPUIP.ConcatView=1 VPUIP.Copy=56 VPUIP.DPUTask=6 VPUIP.Expand=2 VPUIP.GatherDMA=2 VPUIP.GenericReshape=33 VPUIP.NCEClusterTask=6 VPUIP.PermuteCast=16 VPUIP.SW.Kernel=16 VPUIP.ShapeCast=3 VPUIP.SubView=3 VPUIP.SwKernelRun=16 VPURT.SWRunTime=1 async.await=1 async.execute=82 async.yield=82 builtin.module=1 const.Declare=9 memref.alloc=80 
-31-convert-async-ops-to-tasks: VPUIP.ConcatView=1 VPUIP.Copy=56 VPUIP.DPUTask=6 VPUIP.Expand=2 VPUIP.GatherDMA=2 VPUIP.GenericReshape=33 VPUIP.NCEClusterTask=6 VPUIP.PermuteCast=16 VPUIP.SW.Kernel=16 VPUIP.ShapeCast=3 VPUIP.SubView=3 VPUIP.SwKernelRun=16 VPURT.DeclareVirtualBarrier=82 VPURT.SWRunTime=1 VPURT.Task=80 builtin.module=1 const.Declare=9 memref.alloc=80 
+30-async-scheduling: VPUIP.ConcatView=1 VPUIP.Copy=56 VPUIP.DPUTask=6 VPUIP.Expand=2 VPUIP.GatherDMA=2 VPUIP.GenericReshape=31 VPUIP.NCEClusterTask=6 VPUIP.PermuteCast=16 VPUIP.SW.Kernel=16 VPUIP.ShapeCast=3 VPUIP.SubView=3 VPUIP.SwKernelRun=16 VPURT.SWRunTime=1 async.await=1 async.execute=82 async.yield=82 builtin.module=1 const.Declare=9 memref.alloc=80 
+31-convert-async-ops-to-tasks: VPUIP.ConcatView=1 VPUIP.Copy=56 VPUIP.DPUTask=6 VPUIP.Expand=2 VPUIP.GatherDMA=2 VPUIP.GenericReshape=31 VPUIP.NCEClusterTask=6 VPUIP.PermuteCast=16 VPUIP.SW.Kernel=16 VPUIP.ShapeCast=3 VPUIP.SubView=3 VPUIP.SwKernelRun=16 VPURT.DeclareVirtualBarrier=82 VPURT.SWRunTime=1 VPURT.Task=80 builtin.module=1 const.Declare=9 memref.alloc=80 
 == mnist-12
 00-imported: IE.Add=3 IE.Convolution=2 IE.MatMul=1 IE.MaxPool8=2 IE.ReLU=2 IE.Reshape=2 const.Declare=8 
 00-ov-gqa-decomposition: IE.Add=3 IE.Convolution=2 IE.MatMul=1 IE.MaxPool8=2 IE.ReLU=2 IE.Reshape=2 const.Declare=8 
