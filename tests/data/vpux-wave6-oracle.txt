@@ -1,4 +1,19 @@
 # vpux wave-6 oracle — per-op-class inventory at each pinned pipeline
+# STAGE34-GQA11 (2026-12-01): THE α ROOT CLOSED — the decomposition
+# now emits in the reference's raw-import order (ov::Model::
+# get_ordered_ops = ov::topological_sort, graph_util.hpp:240-278,
+# walked by the IE importer at IE.cpp:885; dump-pinned against
+# refdump/gqa-rawimport-BEFORE.ir op-for-op): the q-deinterleave
+# chain FIRST, first_mul_cos between the two gathers, the k chain
+# after the q re-interleave; the reshape shape-consts FOLDED into
+# shape_value attrs (the importer's Reshape parser form,
+# IE.cpp:2190-2210) and the ScatterUpdate axis as a 4th const
+# operand (the raw-import form; the new ScatterUpdate-
+# ConvertConstToAttr canonicalizer fold, scatter_update.cpp:33-64,
+# resolves it at the post-import canon) — gqa-rot's stage-00/01
+# const.Declare drops 17 -> 9 = THE REFERENCE'S OWN raw-import
+# const count. Every other count unchanged; m4/rope/mnist
+# untouched (no GQA op — all three byte gates green).
 # position (the translated IE chain + the IE->VPU boundary). Diffable;
 # regenerate with REGENERATE_ORACLE=1 cargo test --test vpux_wave6_oracle.
 #
@@ -412,8 +427,8 @@
 31-convert-async-ops-to-tasks: VPUIP.Copy=5 VPUIP.SW.Kernel=1 VPUIP.SwKernelRun=1 VPURT.DeclareVirtualBarrier=6 VPURT.SWRunTime=1 VPURT.Task=6 builtin.module=1 memref.alloc=5 
 == zattn-gqa-rot
 00-imported: IE.GroupQueryAttention=1 
-00-ov-gqa-decomposition: IE.Add=5 IE.Concat=2 IE.Convert=1 IE.Gather=2 IE.Greater=1 IE.Multiply=8 IE.Reshape=11 IE.SDPA=1 IE.ScatterUpdate=2 IE.Select=1 IE.Subtract=2 IE.Transpose=4 IE.VariadicSplit=2 const.Declare=17 
-01-variadic-split: IE.Add=5 IE.Concat=2 IE.Convert=1 IE.Gather=2 IE.Greater=1 IE.Multiply=8 IE.Reshape=11 IE.SDPA=1 IE.ScatterUpdate=2 IE.Select=1 IE.StridedSlice=4 IE.Subtract=2 IE.Transpose=4 const.Declare=17 
+00-ov-gqa-decomposition: IE.Add=5 IE.Concat=2 IE.Convert=1 IE.Gather=2 IE.Greater=1 IE.Multiply=8 IE.Reshape=11 IE.SDPA=1 IE.ScatterUpdate=2 IE.Select=1 IE.Subtract=2 IE.Transpose=4 IE.VariadicSplit=2 const.Declare=9 
+01-variadic-split: IE.Add=5 IE.Concat=2 IE.Convert=1 IE.Gather=2 IE.Greater=1 IE.Multiply=8 IE.Reshape=11 IE.SDPA=1 IE.ScatterUpdate=2 IE.Select=1 IE.StridedSlice=4 IE.Subtract=2 IE.Transpose=4 const.Declare=9 
 02-canon-postimport: IE.Add=5 IE.AffineReshape=11 IE.Concat=2 IE.Convert=1 IE.Gather=2 IE.Greater=1 IE.Multiply=8 IE.SDPA=1 IE.ScatterUpdate=2 IE.Select=1 IE.StridedSlice=4 IE.Subtract=2 IE.Transpose=4 const.Declare=6 
 03-gqa-to-attention-dma: IE.Add=5 IE.AffineReshape=11 IE.Concat=2 IE.Convert=1 IE.Gather=2 IE.Greater=1 IE.Multiply=8 IE.SDPA=1 IE.ScatterUpdate=2 IE.Select=1 IE.StridedSlice=4 IE.Subtract=2 IE.Transpose=4 const.Declare=6 
 03b-fuse-attention: IE.Add=5 IE.AffineReshape=11 IE.Attention=1 IE.Concat=2 IE.Convert=1 IE.Gather=2 IE.Greater=1 IE.Multiply=8 IE.ScatterUpdate=2 IE.Select=1 IE.StridedSlice=4 IE.Subtract=2 IE.Transpose=5 const.Declare=7 

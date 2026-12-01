@@ -610,9 +610,13 @@ fn zattn_and_mnist_translated_stage_deltas() {
             // VariadicSplits (the 5D deinterleave/reinterleave pairs), 2
             // ScatterUpdates (the static full-length cache), the Greater
             // + Select mask, the seqlens Convert, the SDPA, the output
-            // reshape, 17 const.Declare (the folded Range/ShapeOf/shape
-            // constants)
-            "IE.Add: 0->5, IE.Concat: 0->2, IE.Convert: 0->1, IE.Gather: 0->2, IE.Greater: 0->1, IE.GroupQueryAttention: 1->0, IE.Multiply: 0->8, IE.Reshape: 0->11, IE.SDPA: 0->1, IE.ScatterUpdate: 0->2, IE.Select: 0->1, IE.Subtract: 0->2, IE.Transpose: 0->4, IE.VariadicSplit: 0->2, const.Declare: 0->17",
+            // reshape, 9 const.Declare (STAGE34-GQA11: the reference's
+            // own raw-import const count — the reshape shape-consts
+            // fold into shape_value attrs and the scatter axis rides as
+            // the 4th const operand; the emission order is the
+            // get_ordered_ops topological order, dump-pinned against
+            // gqa-rawimport-BEFORE.ir)
+            "IE.Add: 0->5, IE.Concat: 0->2, IE.Convert: 0->1, IE.Gather: 0->2, IE.Greater: 0->1, IE.GroupQueryAttention: 1->0, IE.Multiply: 0->8, IE.Reshape: 0->11, IE.SDPA: 0->1, IE.ScatterUpdate: 0->2, IE.Select: 0->1, IE.Subtract: 0->2, IE.Transpose: 0->4, IE.VariadicSplit: 0->2, const.Declare: 0->9",
         ),
         (
             // STAGE28-GQA (dump-derived, the member-48 position): the
@@ -753,10 +757,11 @@ fn zattn_and_mnist_translated_stage_deltas() {
             "PostImport: mlir.canonicalizer",
             "zattn-gqa-rot",
             // the ConvertToAffineReshape sweep: all 11 Reshapes are
-            // affine → AffineReshape, the 11 shape-const operands fold
-            // away (17->6 consts: the shape consts die, the 6 value
-            // consts stay) — the reference's member-17 form
-            "IE.AffineReshape: 0->11, IE.Reshape: 11->0, const.Declare: 17->6",
+            // affine → AffineReshape; the 3 remaining shape-derived
+            // consts die (STAGE34-GQA11: 9->6 — the reference's own
+            // raw-import const set, the shape consts already folded at
+            // the decomposition) — the reference's member-17 form
+            "IE.AffineReshape: 0->11, IE.Reshape: 11->0, const.Declare: 9->6",
         ),
         (
             "PostImport: mlir.canonicalizer",

@@ -334,6 +334,21 @@ fn stages() -> Vec<(&'static str, Box<dyn Pass>)> {
 fn build_characterization() -> String {
     let mut out = String::new();
     out.push_str("# vpux wave-6 oracle — per-op-class inventory at each pinned pipeline\n");
+    out.push_str("# STAGE34-GQA11 (2026-12-01): THE α ROOT CLOSED — the decomposition\n");
+    out.push_str("# now emits in the reference's raw-import order (ov::Model::\n");
+    out.push_str("# get_ordered_ops = ov::topological_sort, graph_util.hpp:240-278,\n");
+    out.push_str("# walked by the IE importer at IE.cpp:885; dump-pinned against\n");
+    out.push_str("# refdump/gqa-rawimport-BEFORE.ir op-for-op): the q-deinterleave\n");
+    out.push_str("# chain FIRST, first_mul_cos between the two gathers, the k chain\n");
+    out.push_str("# after the q re-interleave; the reshape shape-consts FOLDED into\n");
+    out.push_str("# shape_value attrs (the importer's Reshape parser form,\n");
+    out.push_str("# IE.cpp:2190-2210) and the ScatterUpdate axis as a 4th const\n");
+    out.push_str("# operand (the raw-import form; the new ScatterUpdate-\n");
+    out.push_str("# ConvertConstToAttr canonicalizer fold, scatter_update.cpp:33-64,\n");
+    out.push_str("# resolves it at the post-import canon) — gqa-rot's stage-00/01\n");
+    out.push_str("# const.Declare drops 17 -> 9 = THE REFERENCE'S OWN raw-import\n");
+    out.push_str("# const count. Every other count unchanged; m4/rope/mnist\n");
+    out.push_str("# untouched (no GQA op — all three byte gates green).\n");
     out.push_str("# position (the translated IE chain + the IE->VPU boundary). Diffable;\n");
     out.push_str("# regenerate with REGENERATE_ORACLE=1 cargo test --test vpux_wave6_oracle.\n");
     out.push_str("#\n");

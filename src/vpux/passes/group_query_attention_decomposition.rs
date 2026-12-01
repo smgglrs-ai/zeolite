@@ -118,21 +118,26 @@ fn create_const_f16(ctx: &mut IrContext, anchor: InsertPos, loc: &str, value_f32
     )
 }
 
-/// The imported IE.Reshape form: (input, shape-const) operands + the
-/// parsed `shape` attr (our parse_reshape, IE.cpp:2190-2236).
+/// The imported IE.Reshape form: 1 data operand + the folded
+/// `shape_value` attr — the IE importer's Reshape parser folds the
+/// constant shape input at import (IE.cpp:2190-2210:
+/// `parseOutShape` + `ReshapeOp::create(builder, loc, inputs[0],
+/// getIntArrayAttr(parsedShape))`; the decomposition's reshapes are
+/// created directly in this folded form — the ov frontend folded the
+/// shape Constant before the import ever saw it, so the reference's
+/// raw-import IR carries no shape-const operands).
 fn reshape(
     ctx: &mut IrContext,
     anchor: InsertPos,
     loc: &str,
     input: ValueId,
-    shape_const: ValueId,
     out_shape: Vec<i64>,
 ) -> ValueId {
     let elem = elem_of(ctx, input);
     let op = create_op_at(
         ctx,
         OpName::new("IE", "Reshape"),
-        vec![input, shape_const],
+        vec![input],
         vec![ty(out_shape.clone(), elem)],
         Some(loc.to_string()),
         anchor,
@@ -225,58 +230,33 @@ fn eltwise(
     ctx.op(op).results[0]
 }
 
-/// `rotaryEmbedding` (:562-660) — the INTERLEAVED arm, corpus-scoped
-/// (rotary_interleaved=true; is_partial_rotary=false — the eligibility
-/// gate already checked 2*cos.shape[-1] == head_size... NOTE: the OV
-/// decomposition supports partial rotary via Slice+ScatterUpdate; the
-/// corpus is full-rotary, the partial arm is loud).
-///
-/// The ov-level ConstantFolding/CommonOptimizations normalizations the
-/// reference's frontend applies to the raw decomposition output are
-/// applied at creation here (each cited): the ShapeOf/Range/Concat
-/// shape constants fold to Const, the Unsqueeze(cos/sin, [0,1]) becomes
-/// a Reshape to [1,1,S,E/2], and the fresh per-call perm const stays a
-/// distinct constant (perm_5d per rotaryEmbedding call — Q and K each
-/// carry their own [0,1,2,4,3], SharedOpOptimization does not merge
-/// them in the reference's canonical model).
-fn rotary_embedding(
+/// `rotaryEmbedding`'s DEINTERLEAVE half (:606-625): the
+/// reshape → transpose(perm_5d) → reshape → VariadicSplit chain,
+/// emitted as a standalone group (the reference's raw-import IR
+/// places the Q copy at graph position 1 — before the seqlens chain —
+/// because the IE importer walks `ov::Model::get_ordered_ops()`, the
+/// `ov::topological_sort` DFS from the results (graph_util.hpp:240-278,
+/// roots = results+sinks+params, model.cpp:283-316; the importer loop
+/// IE.cpp:885), which reaches the Q chain through
+/// Multiply(first*cos) before the seqlens chain).
+fn deinterleave(
     ctx: &mut IrContext,
     anchor: InsertPos,
     base_loc: &str,
     input: ValueId,
-    cos: ValueId,
-    sin: ValueId,
-) -> Result<ValueId, String> {
+    perm_5d: ValueId,
+) -> Vec<ValueId> {
     let in_shape = shape_of(ctx, input);
     let (b, n, s) = (in_shape[0], in_shape[1], in_shape[2]);
     let head_size = *in_shape.last().unwrap();
     let half = head_size / 2;
-    let elem = elem_of(ctx, input);
 
-    // deinterleave_5d = Concat(dim_bns, half_head_size, two) (:612) —
-    // Const [b, n, s, half, 2]
-    let deinterleave_5d = create_const_i64(
-        ctx,
-        anchor,
-        &format!("{base_loc}.deinterleave_5d"),
-        vec![5],
-        &[b, n, s, half, 2],
-    );
     let reshaped_5d = reshape(
         ctx,
         anchor,
         &format!("{base_loc}.reshaped_5d"),
         input,
-        deinterleave_5d,
         vec![b, n, s, half, 2],
-    );
-    // perm_5d [0,1,2,4,3] (:606) — a FRESH const per call
-    let perm_5d = create_const_i64(
-        ctx,
-        anchor,
-        &format!("{base_loc}.perm_5d"),
-        vec![5],
-        &[0, 1, 2, 4, 3],
     );
     let transposed_5d = transpose(
         ctx,
@@ -287,26 +267,14 @@ fn rotary_embedding(
         &[0, 1, 2, 4, 3],
         vec![b, n, s, 2, half],
     );
-    // reshape back to the input shape (:615) — input_shape = ShapeOf
-    // folded to the Const [b,n,s,head_size]
-    let input_shape_const = create_const_i64(
-        ctx,
-        anchor,
-        &format!("{base_loc}.input_shape"),
-        vec![4],
-        &[b, n, s, head_size],
-    );
     let rope_input = reshape(
         ctx,
         anchor,
         &format!("{base_loc}.deinterleaved"),
         transposed_5d,
-        input_shape_const,
         vec![b, n, s, head_size],
     );
-
-    // VariadicSplit(rope_input, axis=-1, [half, half]) (:621-625)
-    let halves = variadic_split(
+    variadic_split(
         ctx,
         anchor,
         &format!("{base_loc}.split"),
@@ -314,19 +282,52 @@ fn rotary_embedding(
         -1,
         vec![half, half],
         vec![vec![b, n, s, half], vec![b, n, s, half]],
-    );
+    )
+}
+
+/// `rotaryEmbedding`'s MATH half (:626-645): res_0/res_1 from the two
+/// halves × cos/sin, the concat, and the re-interleave chain. Split
+/// from the deinterleave so the emission can interleave the two table
+/// gathers around the Q chain's first Multiply (the get_ordered_ops
+/// DFS order: first*cos pulls the cos Gather, then second*sin pulls
+/// the sin Gather — Multiply_489 sits BETWEEN Gather_467 and
+/// Gather_468 in the reference's raw-import IR), so the Q call passes
+/// its already-created first_mul_cos and the K call passes None.
+#[allow(clippy::too_many_arguments)]
+fn rope_math(
+    ctx: &mut IrContext,
+    anchor: InsertPos,
+    base_loc: &str,
+    halves: &[ValueId],
+    cos: ValueId,
+    sin: ValueId,
+    perm_5d: ValueId,
+    first_mul_cos: Option<ValueId>,
+) -> ValueId {
+    let in_shape = shape_of(ctx, cos);
+    let s = in_shape[2];
+    let half = in_shape[3];
+    let elem = elem_of(ctx, cos);
+    let (b, n) = {
+        // b, n from the half's producer chain: [b, n, s, half]
+        let hs = shape_of(ctx, halves[0]);
+        (hs[0], hs[1])
+    };
+    let head_size = 2 * half;
 
     // res_0 = first*cos - second*sin; res_1 = second*cos + first*sin
     // (:626-634)
-    let first_mul_cos = eltwise(
-        ctx,
-        anchor,
-        "Multiply",
-        &format!("{base_loc}.first_mul_cos"),
-        halves[0],
-        cos,
-        ty(vec![b, n, s, half], elem),
-    );
+    let first_mul_cos = first_mul_cos.unwrap_or_else(|| {
+        eltwise(
+            ctx,
+            anchor,
+            "Multiply",
+            &format!("{base_loc}.first_mul_cos"),
+            halves[0],
+            cos,
+            ty(vec![b, n, s, half], elem),
+        )
+    });
     let second_mul_sin = eltwise(
         ctx,
         anchor,
@@ -393,19 +394,11 @@ fn rotary_embedding(
 
     // re-interleave (:642-645): reshape [b,n,s,2,half] → transpose →
     // reshape back
-    let reinterleave_5d = create_const_i64(
-        ctx,
-        anchor,
-        &format!("{base_loc}.reinterleave_5d"),
-        vec![5],
-        &[b, n, s, 2, half],
-    );
     let result_5d = reshape(
         ctx,
         anchor,
         &format!("{base_loc}.result_5d"),
         output,
-        reinterleave_5d,
         vec![b, n, s, 2, half],
     );
     let result_transposed = transpose(
@@ -417,14 +410,13 @@ fn rotary_embedding(
         &[0, 1, 2, 4, 3],
         vec![b, n, s, half, 2],
     );
-    Ok(reshape(
+    reshape(
         ctx,
         anchor,
         &format!("{base_loc}.reinterleaved"),
         result_transposed,
-        input_shape_const,
         vec![b, n, s, head_size],
-    ))
+    )
 }
 
 /// `decompose` (:82-396) — the corpus branch: do_rotary + interleaved,
@@ -455,27 +447,61 @@ fn decompose(ctx: &mut IrContext, gqa: OpId) -> Result<(), String> {
     let s = q_shape[2];
     let head_size = q_shape[3];
 
-    // The mask Select constants (:503-519): typed_zero and the
-    // finite f16 lowest() (NOT -inf — a fully-masked row would
-    // softmax to NaN).
+    // THE EMISSION ORDER (the gqa11 α root fix): the reference's IR
+    // entering the IE chain is the importer's walk of
+    // `ov::Model::get_ordered_ops()` — `ov::topological_sort`
+    // (graph_util.hpp:240-278): a stack DFS from the results that
+    // emits each node after all its inputs, operands visited in
+    // forward order (IE.cpp:885 walks it; the dump-pinned form is
+    // refdump/gqa-rawimport-BEFORE.ir). The ov cpp creates the nodes
+    // in a different order (seqlens chain first), but what reaches
+    // the IE pipeline — and everything downstream: the scheduler
+    // queues, the wait edges, the BO merges — is the SORTED order.
+    // Created here directly in the sorted order:
+    //   [q-deinterleave, seqlens, position_ids, cos-gather,
+    //    q.first_mul_cos, sin-gather, q-rope-math, k-deinterleave,
+    //    k-rope-math, scatters, mask, sdpa, output]
+    //
+    // The CONSTANTS: the reference's raw-import IR carries 9
+    // const.Declares at the function entry (the ov frontend's folded
+    // decomposition constants), in DESCENDING ov-creation order — the
+    // INTERNAL_CONSTANT numbering (21..1) pins the creation order
+    // [q_perm, position_range, one_minus_s, k_perm, scatter_axis,
+    // hori, vert, minus_inf, typed_zero] and the dump lists its
+    // reverse. The Reshape shape constants do not exist in the
+    // reference's IR (the importer folds them into `shape_value`
+    // attrs, IE.cpp:2190-2210 — created folded here).
     let typed_zero = create_const_f16(ctx, before, &format!("{gqa_name}.typed_zero"), 0.0);
     let minus_inf = create_const_f16(ctx, before, &format!("{gqa_name}.minus_inf"), -65504.0);
-
-    // seqlens_k → i64, real_seqlens = seqlens + 1, past_seqlen =
-    // real_seqlens - current_seqlen (:145-150). The OV frontend folds
-    // the chain into Add(Convert(seqlens_k), const(1 - S))
-    // (ConvertSubtractWithConstant + the associative Add fusion —
-    // pinned on the canonical model: Constant_2771 = [1-S]).
-    let convert_459 = create_op_at(
+    let vert_range = create_const_i64(
         ctx,
-        OpName::new("IE", "Convert"),
-        vec![seqlens_k],
-        vec![ty(vec![1], ElemType::I64)],
-        Some(format!("{gqa_name}.seqlens_k_to_si64")),
         before,
+        &format!("{gqa_name}.vert_range"),
+        vec![s, 1],
+        &(0..s).collect::<Vec<i64>>(),
     );
-    ctx.set_attr(convert_459, "dst_elem_type", Attribute::Str("i64".into()));
-    let convert_v = ctx.op(convert_459).results[0];
+    let kv_len = shape_of(ctx, past_key)[2];
+    let hori_range = create_const_i64(
+        ctx,
+        before,
+        &format!("{gqa_name}.hori_range"),
+        vec![1, kv_len],
+        &(0..kv_len).collect::<Vec<i64>>(),
+    );
+    let scatter_axis_const = create_const_i64(
+        ctx,
+        before,
+        &format!("{gqa_name}.scatter_axis"),
+        vec![1],
+        &[2],
+    );
+    let k_perm_5d = create_const_i64(
+        ctx,
+        before,
+        &format!("{gqa_name}.rope_k.perm_5d"),
+        vec![5],
+        &[0, 1, 2, 4, 3],
+    );
     let one_minus_s = create_const_i64(
         ctx,
         before,
@@ -483,14 +509,19 @@ fn decompose(ctx: &mut IrContext, gqa: OpId) -> Result<(), String> {
         vec![1],
         &[1 - s],
     );
-    let past_seqlen = eltwise(
+    let range_const = create_const_i64(
         ctx,
         before,
-        "Add",
-        &format!("{gqa_name}.past_seqlen"),
-        convert_v,
-        one_minus_s,
-        ty(vec![1], ElemType::I64),
+        &format!("{gqa_name}.position_range"),
+        vec![s],
+        &(0..s).collect::<Vec<i64>>(),
+    );
+    let q_perm_5d = create_const_i64(
+        ctx,
+        before,
+        &format!("{gqa_name}.rope_q.perm_5d"),
+        vec![5],
+        &[0, 1, 2, 4, 3],
     );
 
     // do_rotary (:153-175): position_ids = Range(0, S, 1) + past_seqlen
@@ -511,13 +542,47 @@ fn decompose(ctx: &mut IrContext, gqa: OpId) -> Result<(), String> {
              (group_query_attention_decomposition.cpp:602-616 the PAIRS arm)"
         ));
     }
-    let range_const = create_const_i64(
+    let cos_cache = operands[7];
+    let sin_cache = operands[8];
+    let cache_shape = shape_of(ctx, cos_cache);
+    let half = cache_shape[1];
+    if 2 * half != head_size {
+        return Err(format!(
+            "GroupQueryAttention at '{loc}' with partial rotary embedding is not translated \
+             (group_query_attention_decomposition.cpp:578-590 the Slice/ScatterUpdate arm)"
+        ));
+    }
+
+    // The Q deinterleave chain FIRST (get_ordered_ops reaches it
+    // through the rope math's first Multiply, before the seqlens
+    // chain — dump position 1).
+    let q_halves = deinterleave(ctx, before, &format!("{gqa_name}.rope_q"), query, q_perm_5d);
+
+    // seqlens_k → i64, real_seqlens = seqlens + 1, past_seqlen =
+    // real_seqlens - current_seqlen (:145-150). The OV frontend folds
+    // the chain into Add(Convert(seqlens_k), const(1 - S))
+    // (ConvertSubtractWithConstant + the associative Add fusion —
+    // pinned on the canonical model: Constant_2771 = [1-S]).
+    let convert_459 = create_op_at(
+        ctx,
+        OpName::new("IE", "Convert"),
+        vec![seqlens_k],
+        vec![ty(vec![1], ElemType::I64)],
+        Some(format!("{gqa_name}.seqlens_k_to_si64")),
+        before,
+    );
+    ctx.set_attr(convert_459, "dst_elem_type", Attribute::Str("i64".into()));
+    let convert_v = ctx.op(convert_459).results[0];
+    let past_seqlen = eltwise(
         ctx,
         before,
-        &format!("{gqa_name}.position_range"),
-        vec![s],
-        &(0..s).collect::<Vec<i64>>(),
+        "Add",
+        &format!("{gqa_name}.past_seqlen"),
+        convert_v,
+        one_minus_s,
+        ty(vec![1], ElemType::I64),
     );
+
     let position_ids = eltwise(
         ctx,
         before,
@@ -529,18 +594,8 @@ fn decompose(ctx: &mut IrContext, gqa: OpId) -> Result<(), String> {
     );
 
     // cos = Gather(cos_cache, position_ids, axis=0); the Unsqueeze to
-    // [1,1,S,half] (:171-173 + :593-595) — the Unsqueeze normalizes to
-    // a Reshape (canonical form).
-    let cos_cache = operands[7];
-    let sin_cache = operands[8];
-    let cache_shape = shape_of(ctx, cos_cache);
-    let half = cache_shape[1];
-    if 2 * half != head_size {
-        return Err(format!(
-            "GroupQueryAttention at '{loc}' with partial rotary embedding is not translated \
-             (group_query_attention_decomposition.cpp:578-590 the Slice/ScatterUpdate arm)"
-        ));
-    }
+    // [1,1,S,half] (:171-173 + :593-595) — the importer-folds the
+    // Unsqueeze into the Reshape's shape_value (canonical form).
     let make_rotary_table = |ctx: &mut IrContext, cache: ValueId, name: &str| -> ValueId {
         let gather = create_op_at(
             ctx,
@@ -576,56 +631,81 @@ fn decompose(ctx: &mut IrContext, gqa: OpId) -> Result<(), String> {
             ctx.set_attr(gather, k, v);
         }
         let gathered = ctx.op(gather).results[0];
-        let shape_const = create_const_i64(
-            ctx,
-            before,
-            &format!("{gqa_name}.{name}_unsqueeze"),
-            vec![4],
-            &[1, 1, s, half],
-        );
         reshape(
             ctx,
             before,
             &format!("{gqa_name}.{name}_4d"),
             gathered,
-            shape_const,
             vec![1, 1, s, half],
         )
     };
     let cos = make_rotary_table(ctx, cos_cache, "cos");
+    // The Q rope math's first Multiply sits BETWEEN the two gathers
+    // in the sorted order (Multiply_489 between Gather_467 and
+    // Gather_468 — the DFS emits first*cos once its cos input is
+    // ready, then descends into second*sin which pulls the sin
+    // Gather). Emit the whole math after the sin gather in two
+    // halves... no — the exact sorted order interleaves: first_mul_cos
+    // BEFORE the sin gather. Created in that order here.
+    let q_first_mul_cos = eltwise(
+        ctx,
+        before,
+        "Multiply",
+        &format!("{gqa_name}.rope_q.first_mul_cos"),
+        q_halves[0],
+        cos,
+        ty(vec![b, n, s, half], elem_of(ctx, query)),
+    );
     let sin = make_rotary_table(ctx, sin_cache, "sin");
+    // The rest of the Q math continues from the already-created
+    // first_mul_cos (the sorted order interleaves it before the sin
+    // gather).
+    let q_rope_out = rope_math(
+        ctx,
+        before,
+        &format!("{gqa_name}.rope_q"),
+        &q_halves,
+        cos,
+        sin,
+        q_perm_5d,
+        Some(q_first_mul_cos),
+    );
 
-    // Q = rotaryEmbedding(Q, cos, sin, interleaved); K = same (:173-174)
-    let q_rot = rotary_embedding(ctx, before, &format!("{gqa_name}.rope_q"), query, cos, sin)?;
-    let k_rot = rotary_embedding(ctx, before, &format!("{gqa_name}.rope_k"), key, cos, sin)?;
+    // The K chain (deinterleave + math) right after the Q
+    // re-interleave — the DFS descends into it from ScatterUpdate's
+    // updates input.
+    let k_halves = deinterleave(ctx, before, &format!("{gqa_name}.rope_k"), key, k_perm_5d);
+    let k_rope_out = rope_math(
+        ctx,
+        before,
+        &format!("{gqa_name}.rope_k"),
+        &k_halves,
+        cos,
+        sin,
+        k_perm_5d,
+        None,
+    );
 
     // Static full-length cache (:275-288): ScatterUpdate the current
-    // K/V in at [past_seqlen, past_seqlen+S) along axis 2. The ov form
-    // carries the axis as a Constant input; the reference's PostImport
-    // canonicalizer folds it into the axis attr — created folded here.
-    let scatter_axis = 2i64;
+    // K/V in at [past_seqlen, past_seqlen+S) along axis 2. The ov
+    // form carries the axis as a Constant input (the raw-import
+    // 4-operand form); ScatterUpdateOp::ConvertConstToAttr
+    // (scatter_update.cpp:33-64) folds it into axis_value at the
+    // first canonicalizer run.
     let make_scatter =
         |ctx: &mut IrContext, past: ValueId, updates: ValueId, name: &str| -> ValueId {
             let out_shape = shape_of(ctx, past);
             let op = create_op_at(
                 ctx,
                 OpName::new("IE", "ScatterUpdate"),
-                vec![past, position_ids, updates],
+                vec![past, position_ids, updates, scatter_axis_const],
                 vec![ty(out_shape, elem_of(ctx, past))],
                 Some(format!("{gqa_name}.{name}")),
                 before,
             );
-            ctx.set_attr(
-                op,
-                "axis_value",
-                Attribute::Int {
-                    value: scatter_axis,
-                    width: 64,
-                },
-            );
             ctx.op(op).results[0]
         };
-    let k_full = make_scatter(ctx, past_key, k_rot, "scatter_k");
+    let k_full = make_scatter(ctx, past_key, k_rope_out, "scatter_k");
     let v_full = make_scatter(ctx, past_value, value, "scatter_v");
     let present_k = k_full;
     let present_v = v_full;
@@ -652,21 +732,6 @@ fn decompose(ctx: &mut IrContext, gqa: OpId) -> Result<(), String> {
     // vert_range = Unsqueeze(Range(0, S), 1) + past_seqlen, masked =
     // Greater(hori, vert) — the Ranges fold to Consts ([1,S] / [S,1])
     // and the vert Add keeps the dynamic past_seqlen.
-    let kv_len = shape_of(ctx, k_full)[2];
-    let hori = create_const_i64(
-        ctx,
-        before,
-        &format!("{gqa_name}.hori_range"),
-        vec![1, kv_len],
-        &(0..kv_len).collect::<Vec<i64>>(),
-    );
-    let vert_range = create_const_i64(
-        ctx,
-        before,
-        &format!("{gqa_name}.vert_range"),
-        vec![s, 1],
-        &(0..s).collect::<Vec<i64>>(),
-    );
     let vert = eltwise(
         ctx,
         before,
@@ -679,7 +744,7 @@ fn decompose(ctx: &mut IrContext, gqa: OpId) -> Result<(), String> {
     let greater = create_op_at(
         ctx,
         OpName::new("IE", "Greater"),
-        vec![hori, vert],
+        vec![hori_range, vert],
         vec![ty(vec![s, kv_len], ElemType::I8)],
         Some(format!("{gqa_name}.mask_greater")),
         before,
@@ -719,7 +784,7 @@ fn decompose(ctx: &mut IrContext, gqa: OpId) -> Result<(), String> {
     let sdpa = create_op_at(
         ctx,
         OpName::new("IE", "SDPA"),
-        vec![q_rot, k_full, v_full, mask],
+        vec![q_rope_out, k_full, v_full, mask],
         vec![ty(vec![b, n, s, head_size], elem_of(ctx, query))],
         Some(format!("{gqa_name}.sdpa")),
         before,
@@ -734,19 +799,11 @@ fn decompose(ctx: &mut IrContext, gqa: OpId) -> Result<(), String> {
     // Output (:388-393): Transpose(perm 0,2,1,3) + Reshape(dim_merge
     // [0,0,-1], special_zero) — the pair folds to the single Reshape
     // [b, s, n*head] (canonical form: Constant_2861 = [1,4,128]).
-    let output_shape_const = create_const_i64(
-        ctx,
-        before,
-        &format!("{gqa_name}.output_shape"),
-        vec![3],
-        &[b, s, n * head_size],
-    );
     let output = reshape(
         ctx,
         before,
         &format!("{gqa_name}.output_reshape"),
         sdpa_out,
-        output_shape_const,
         vec![b, s, n * head_size],
     );
 

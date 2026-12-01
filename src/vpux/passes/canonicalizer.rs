@@ -52,6 +52,71 @@ pub const HOOK_GAPS: &[&str] = &[
 ];
 
 // ---------------------------------------------------------------------------
+// IE.ScatterUpdateOp::ConvertConstToAttr (scatter_update.cpp:33-64)
+// ---------------------------------------------------------------------------
+
+// GQA11: the axis const operand folds into the axis_value attr (the
+// raw-import 4-operand form → the post-canonicalizer 3-operand form;
+// dump-pinned gqa-rawimport-BEFORE.ir vs gqa-mm2conv-BEFORE.ir).
+struct ScatterUpdateConvertConstToAttr;
+
+impl RewritePattern for ScatterUpdateConvertConstToAttr {
+    fn name(&self) -> &'static str {
+        "ScatterUpdateConvertConstToAttr"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/IE/IR/ops/scatter_update.cpp:33-64"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(OpName::new("IE", "ScatterUpdate"))
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
+        // :48-50 — already in attr form (axis operand dropped)
+        if rw.ctx.op(op).operands.len() < 4 {
+            return Ok(false);
+        }
+        let axis_const = rw.ctx.defining_op(rw.ctx.op(op).operands[3]);
+        let Some(axis_const) = axis_const else {
+            return Ok(false);
+        };
+        if rw.ctx.op(axis_const).name != OpName::new("const", "Declare") {
+            return Ok(false);
+        }
+        // :56-58 — only splat axis constants
+        let bytes = match rw.ctx.get_attr(axis_const, "content_bytes") {
+            Some(Attribute::Bytes(b)) => b,
+            _ => return Ok(false),
+        };
+        if bytes.len() != 8 {
+            return Ok(false);
+        }
+        let axis = i64::from_le_bytes(bytes[..8].try_into().unwrap());
+        // replaceOpWithNewOp<IE::ScatterUpdateOp>(type, input, indices,
+        // updates, /*axis=*/nullptr, I64IntegerAttr(axis))
+        let loc = rw.ctx.op(op).loc.clone().unwrap_or_default();
+        let out_ty = rw.ctx.value(rw.ctx.op(op).results[0]).ty.clone();
+        let new = rw.create_before(
+            op,
+            OpName::new("IE", "ScatterUpdate"),
+            rw.ctx.op(op).operands[..3].to_vec(),
+            vec![out_ty],
+        );
+        rw.ctx.op_mut(new).loc = Some(loc);
+        rw.ctx.set_attr(
+            new,
+            "axis_value",
+            Attribute::Int {
+                value: axis,
+                width: 64,
+            },
+        );
+        let new_result = rw.ctx.op(new).results[0];
+        rw.replace_op(op, &[new_result]);
+        Ok(true)
+    }
+}
+
+// ---------------------------------------------------------------------------
 // IE.TransposeOp::ConvertConstToAttr (transpose.cpp:120-152)
 // ---------------------------------------------------------------------------
 
@@ -2703,6 +2768,7 @@ impl Pass for CanonicalizerPass {
             // (transpose.cpp:393-398) then ReshapeOp's (reshape.cpp:230-233)
             let mut set = PatternSet::new();
             set.add(Box::new(ConvertConstToAttr));
+            set.add(Box::new(ScatterUpdateConvertConstToAttr));
             set.add(Box::new(FuseTransposes));
             set.add(Box::new(ConvertTrivialTransposeToReshape));
             set.add(Box::new(CollapseMutualTransposes));
