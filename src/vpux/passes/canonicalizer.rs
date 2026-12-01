@@ -432,26 +432,93 @@ fn reorder_content_bytes(
     let in_strides = mem_strides(&in_ty.order);
     let out_strides = mem_strides(&out_ty.order);
     let rank = shape.len();
+    // PERF (the stage32-zdec9 compile-perf round): the per-element
+    // offset DOT PRODUCTS (O(rank) each, debug-built) dominated the
+    // zdec2 chain (~100 ms in the member-30 canonicalizer over the
+    // embedding-class consts); the offsets are linear in the logical
+    // index, so the odometer below maintains them INCREMENTALLY —
+    // the (in_off, out_off) sequence is exactly the dot-product
+    // sequence (the m4/rope/mnist byte gates pin the equivalence).
+    let coef = |strides: &[i64], perm: &[crate::vpux::ir::types::Dim]| {
+        let mut c = vec![0i64; rank];
+        for (p, &dm) in perm.iter().enumerate() {
+            c[dm.0 as usize] = strides[p];
+        }
+        c
+    };
+    let in_c = coef(&in_strides, &in_perm);
+    let out_c = coef(&out_strides, &out_perm);
+    // PERF (the stage32-zdec9 round, part 2): when the innermost
+    // non-trivial logical dim is CONTIGUOUS IN BOTH ORDERS (equal
+    // coefficients — the degenerate KY=KX=1 conv-weight reorders),
+    // the whole run block-copies (the element loop is the same
+    // permutation, just vectorized over the run).
+    let mut bulk_dim: Option<usize> = None;
+    {
+        let mut d = rank;
+        while d > 0 {
+            d -= 1;
+            if shape[d] > 1 {
+                // contiguity in BOTH orders — equal AND unit stride
+                // (a stride-c run is not a memcpy)
+                if in_c[d] == 1 && out_c[d] == 1 {
+                    bulk_dim = Some(d);
+                }
+                break;
+            }
+        }
+    }
     let mut idx = vec![0i64; rank];
     let mut out = vec![0u8; bytes.len()];
+    let mut in_off = 0i64;
+    let mut out_off = 0i64;
+    if let Some(d) = bulk_dim {
+        let run = shape[d] as usize * elem_bytes;
+        let outer: usize = shape[..d].iter().product::<i64>() as usize;
+        for _ in 0..outer {
+            let (i, o) = (in_off as usize * elem_bytes, out_off as usize * elem_bytes);
+            out[o..o + run].copy_from_slice(&bytes[i..i + run]);
+            // odometer over the dims below d (dims above d are all
+            // trivial — shape 1)
+            let mut e = d;
+            loop {
+                if e == 0 {
+                    break;
+                }
+                e -= 1;
+                idx[e] += 1;
+                in_off += in_c[e];
+                out_off += out_c[e];
+                if idx[e] < shape[e] {
+                    break;
+                }
+                idx[e] = 0;
+                in_off -= shape[e] * in_c[e];
+                out_off -= shape[e] * out_c[e];
+            }
+        }
+        return Some(out);
+    }
     for _ in 0..(bytes.len() / elem_bytes) {
-        let mut in_off = 0i64;
-        let mut out_off = 0i64;
-        for (p, &d) in in_perm.iter().enumerate() {
-            in_off += idx[d.0 as usize] * in_strides[p];
-        }
-        for (p, &d) in out_perm.iter().enumerate() {
-            out_off += idx[d.0 as usize] * out_strides[p];
-        }
         let (i, o) = (in_off as usize * elem_bytes, out_off as usize * elem_bytes);
         out[o..o + elem_bytes].copy_from_slice(&bytes[i..i + elem_bytes]);
-        // next logical index (last logical dim fastest)
-        for d in (0..rank).rev() {
+        // next logical index (last logical dim fastest), offsets
+        // maintained incrementally
+        let mut d = rank;
+        loop {
+            if d == 0 {
+                break;
+            }
+            d -= 1;
             idx[d] += 1;
+            in_off += in_c[d];
+            out_off += out_c[d];
             if idx[d] < shape[d] {
                 break;
             }
             idx[d] = 0;
+            in_off -= shape[d] * in_c[d];
+            out_off -= shape[d] * out_c[d];
         }
     }
     Some(out)
@@ -606,6 +673,11 @@ fn fold_const_declare(
     if let Some(cb) = content_bytes {
         // reorder.cpp:60-64 — the reordered const carries the PERMUTED
         // window, not the original bytes.
+        // PERF (the stage32-zdec9 compile-perf round): consts carry
+        // the SAME window under both attr keys — one permutation
+        // serves both when the bytes are equal (behavior-identical;
+        // the m4/rope/mnist byte gates pin it).
+        let same_as_content = content.as_ref() == Some(&cb);
         let permuted = match (&cb, kind) {
             (Attribute::Bytes(b), "reorder") => {
                 let in_ty = ctx.value(input).ty.clone();
@@ -614,11 +686,13 @@ fn fold_const_declare(
             }
             _ => None,
         };
-        ctx.set_attr(
-            new,
-            "content_bytes",
-            permuted.map(Attribute::Bytes).unwrap_or(cb),
-        );
+        let value = permuted.map(Attribute::Bytes).unwrap_or(cb);
+        ctx.set_attr(new, "content_bytes", value.clone());
+        if same_as_content {
+            ctx.set_attr(new, "content", value);
+            crate::vpux::dialect::ie::propagate_storage_elem(ctx, new, def);
+            return Some(ctx.op(new).results[0]);
+        }
     }
     if let Some(c) = content {
         let permuted = match (&c, kind) {
@@ -659,7 +733,19 @@ fn fold_const_declare_transpose(
         Some(format!("{base_loc}.transpose")),
         InsertPos::Before(op),
     );
-    for key in ["content_bytes", "content"] {
+    let both_windows_equal = {
+        // PERF (the stage32-zdec9 round): identical windows under both
+        // attr keys — one transpose serves both (behavior-identical)
+        let cb = ctx.op(def).attrs.get("content_bytes");
+        let c = ctx.op(def).attrs.get("content");
+        cb.is_some() && c.is_some() && cb == c
+    };
+    let keys: Vec<&str> = if both_windows_equal {
+        vec!["content_bytes"]
+    } else {
+        vec!["content_bytes", "content"]
+    };
+    for key in keys {
         if let Some(c) = ctx.op(def).attrs.get(key).cloned() {
             let permuted = match &c {
                 Attribute::Bytes(b) => {
@@ -667,7 +753,11 @@ fn fold_const_declare_transpose(
                 }
                 _ => None,
             };
-            ctx.set_attr(new, key, permuted.map(Attribute::Bytes).unwrap_or(c));
+            let value = permuted.map(Attribute::Bytes).unwrap_or(c);
+            ctx.set_attr(new, key, value.clone());
+            if both_windows_equal {
+                ctx.set_attr(new, "content", value);
+            }
         }
     }
     crate::vpux::dialect::ie::propagate_storage_elem(ctx, new, def);
@@ -1351,29 +1441,86 @@ fn transpose_content_bytes(
     let rank = out_shape.len();
     let total: i64 = out_shape.iter().product();
     let mut out = vec![0u8; total as usize * elem_bytes];
+    // PERF (the stage32-zdec9 compile-perf round): the offsets are
+    // linear in oidx — maintained incrementally instead of the
+    // per-element O(rank) dot products + the per-element in_idx Vec
+    // allocation (~41 ms on the zdec2 embedding consts, debug-built);
+    // the (off, ooff) sequence is identical (the byte gates pin it).
+    let inv_pos = |perm: &[crate::vpux::ir::types::Dim], dim: i64| -> i64 {
+        perm.iter().position(|d| d.0 == dim).unwrap() as i64
+    };
+    // coefficient of oidx[j] in off: in_idx[perm[j]] = oidx[j], and
+    // in_idx[p] rides in_strides at p's position in in_perm
+    let in_c: Vec<i64> = (0..rank as i64)
+        .map(|j| in_strides[inv_pos(&in_perm, perm[j as usize]) as usize])
+        .collect();
+    let out_c: Vec<i64> = (0..rank as i64)
+        .map(|j| out_strides[inv_pos(&out_perm, j) as usize])
+        .collect();
     let mut oidx = vec![0i64; rank];
+    let mut off = 0i64;
+    let mut ooff = 0i64;
+    // PERF (part 2): the bulk-run arm — when the innermost non-trivial
+    // out dim is contiguous in BOTH source and destination (equal
+    // coefficients), the run block-copies (the element loop over the
+    // run is the same permutation).
+    let mut bulk_dim: Option<usize> = None;
+    {
+        let mut d = rank;
+        while d > 0 {
+            d -= 1;
+            if out_shape[d] > 1 {
+                // contiguity in BOTH — equal AND unit stride
+                if in_c[d] == 1 && out_c[d] == 1 {
+                    bulk_dim = Some(d);
+                }
+                break;
+            }
+        }
+    }
+    if let Some(d) = bulk_dim {
+        let run = out_shape[d] as usize * elem_bytes;
+        let outer: usize = out_shape[..d].iter().product::<i64>() as usize;
+        for _ in 0..outer {
+            let (s, t) = (off as usize * elem_bytes, ooff as usize * elem_bytes);
+            out[t..t + run].copy_from_slice(&bytes[s..s + run]);
+            let mut e = d;
+            loop {
+                if e == 0 {
+                    break;
+                }
+                e -= 1;
+                oidx[e] += 1;
+                off += in_c[e];
+                ooff += out_c[e];
+                if oidx[e] < out_shape[e] {
+                    break;
+                }
+                oidx[e] = 0;
+                off -= out_shape[e] * in_c[e];
+                ooff -= out_shape[e] * out_c[e];
+            }
+        }
+        return Some(out);
+    }
     for _ in 0..total {
-        // the source logical index: in[perm[j]] = out[j]
-        let mut in_idx = vec![0i64; rank];
-        for (j, &p) in perm.iter().enumerate() {
-            in_idx[p as usize] = oidx[j];
-        }
-        let mut off = 0i64;
-        for (p, &dm) in in_perm.iter().enumerate() {
-            off += in_idx[dm.0 as usize] * in_strides[p];
-        }
-        let mut ooff = 0i64;
-        for (p, &dm) in out_perm.iter().enumerate() {
-            ooff += oidx[dm.0 as usize] * out_strides[p];
-        }
         let (s, t) = (off as usize * elem_bytes, ooff as usize * elem_bytes);
         out[t..t + elem_bytes].copy_from_slice(&bytes[s..s + elem_bytes]);
-        for d in (0..rank).rev() {
+        let mut d = rank;
+        loop {
+            if d == 0 {
+                break;
+            }
+            d -= 1;
             oidx[d] += 1;
+            off += in_c[d];
+            ooff += out_c[d];
             if oidx[d] < out_shape[d] {
                 break;
             }
             oidx[d] = 0;
+            off -= out_shape[d] * in_c[d];
+            ooff -= out_shape[d] * out_c[d];
         }
     }
     Some(out)
