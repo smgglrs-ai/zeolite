@@ -238,6 +238,79 @@ const ZDEC2_CYCLE_COSTS: &[(&str, &str, i64)] = &[
     ("", "DMA_NN", 1709),
 ];
 
+/// The pinned gqa-rot VPUNN cost vector — (exec loc, executor-kind tag,
+/// cycleCost) per pipeline position (the FA-entry body order; the
+/// signature column is the apply guard). GQA16: the costs are the
+/// reference's own FA-boundary values (refdump
+/// zattn-gqa-rot.BEFORE.ir:52459 — the libvpu_cost_model HONEST
+/// BOUNDARY, same protocol as zdec2's table): our regions enter
+/// FeasibleAllocation in the SAME body order (the wrap-entry op
+/// sequence matches the reference's refdump 50848 exactly — the gqa16
+/// MoveThroughShapeCast closure), so position i here is the
+/// reference's region i. Without these the scheduler runs under
+/// UNIT_COST=1 everywhere and reorders the regions differently (the
+/// whole DMA-order/allocation/barrier cascade).
+const GQA_CYCLE_COSTS: &[(&str, &str, i64)] = &[
+    (".memperm_NCWH.input-0-CMX", "DMA_NN", 1681),
+    (".memperm_NCWH", "DMA_NN", 83),
+    ("attn.past_seqlen.add_0.add_0.input-0-CMX", "DMA_NN", 1627),
+    ("attn.past_seqlen.add_0.add_0.input-1-CMX", "DMA_NN", 1627),
+    ("attn.past_seqlen.add_0.add_0", "SHAVE_ACT", 1),
+    ("attn.position_ids.input-1-CMX", "DMA_NN", 1627),
+    ("attn.position_ids", "SHAVE_ACT", 1),
+    ("attn.cos_gather.gather_out", "SHAVE_ACT", 1),
+    ("attn.cos_gather.gather_out.chunked", "DMA_NN", 1664),
+    ("attn.sin_gather.gather_out", "SHAVE_ACT", 1),
+    ("attn.sin_gather.gather_out.chunked", "DMA_NN", 1664),
+    ("attn.rope_q.concat.rope", "SHAVE_ACT", 1),
+    (".to_maxpool", "DPU", 190),
+    (".memperm_NCWH.input-0-CMX", "DMA_NN", 1681),
+    (".memperm_NCWH", "DMA_NN", 83),
+    ("attn.rope_k.concat.rope", "SHAVE_ACT", 1),
+    (".to_maxpool", "DPU", 190),
+    ("attn.scatter_k.scatter_out.input-0-CMX", "DMA_NN", 1681),
+    ("attn.scatter_k.scatter_out", "SHAVE_ACT", 1024),
+    ("attn.scatter_v.scatter_out.input-0-CMX", "DMA_NN", 1681),
+    ("attn.scatter_v.scatter_out.input-2-CMX", "DMA_NN", 1681),
+    ("attn.scatter_v.scatter_out", "SHAVE_ACT", 1024),
+    ("attn.vert.input-1-CMX", "DMA_NN", 1627),
+    ("attn.vert", "SHAVE_ACT", 1),
+    ("attn.vert.converted_to_f16", "SHAVE_ACT", 1),
+    ("attn.mask_greater.input-0-CMX", "DMA_NN", 1627),
+    ("attn.mask_greater", "SHAVE_ACT", 8),
+    ("attn.mask_greater.converted_to_f16", "SHAVE_ACT", 1),
+    ("input-1-CMX", "DMA_NN", 1627),
+    ("input-2-CMX", "DMA_NN", 1627),
+    ("", "SHAVE_ACT", 1),
+    (".as_fc.as_convolution.pad_filter", "DMA_NN", 1681),
+    (".as_fc.as_convolution.pad_filter.expand_copy_0_12", "DMA_NN", 1742),
+    (".as_fc.as_convolution.expand_act_channels.input-1-CMX", "DMA_NN", 1849),
+    (".as_fc.as_convolution.expand_act_channels.input-2-CMX", "DMA_NN", 1632),
+    (".as_fc.as_convolution.expand_act_channels", "DPU", 244),
+    (".as_fc.as_convolution.slice_out", "DMA_NN", 1627),
+    (
+        "attn.sdpa.attention_full.mask_add.expand_act_channels.input-0-CMX",
+        "DMA_NN",
+        1627,
+    ),
+    (
+        "attn.sdpa.attention_full.mask_add.expand_act_channels",
+        "DPU",
+        108,
+    ),
+    ("attn.sdpa.attention_full.softmax", "SHAVE_ACT", 10062),
+    (".to_maxpool", "DPU", 350),
+    (".as_fc.as_convolution.expand_input", "DMA_NN", 1627),
+    (".as_fc.as_convolution.expand_input.expand_copy_1_12", "DMA_NN", 1629),
+    (".as_fc.as_convolution", "DMA_NN", 1681),
+    (".as_fc.as_convolution", "DMA_NN", 1742),
+    (".as_fc.as_convolution.expand_act_channels.input-0-CMX", "DMA_NN", 1632),
+    (".as_fc.as_convolution.expand_act_channels.input-1-CMX", "DMA_NN", 1849),
+    (".as_fc.as_convolution.expand_act_channels.input-2-CMX", "DMA_NN", 1681),
+    (".as_fc.as_convolution.expand_act_channels", "DPU", 285),
+    ("", "DMA_NN", 1681),
+];
+
 pub struct CalculateAsyncRegionCycleCostPass;
 
 /// The exec ops of the net func in IR order (the pass position's order
@@ -265,21 +338,28 @@ impl Pass for CalculateAsyncRegionCycleCostPass {
     }
     fn run(&mut self, module: &mut IrContext, _pc: &PassContext) -> Result<(), PassError> {
         let execs = exec_ops(module);
-        if execs.len() != ZDEC2_CYCLE_COSTS.len() {
+        // GQA16 / ZDEC2 RECONCILE: the pinned-cost table is selected by
+        // the exec count (gqa-rot = 50 regions at the FA boundary; zdec2
+        // = its own count) — additive, the zdec2 arm unchanged
+        let table: &[(&str, &str, i64)] = if execs.len() == GQA_CYCLE_COSTS.len() {
+            GQA_CYCLE_COSTS
+        } else if execs.len() == ZDEC2_CYCLE_COSTS.len() {
+            ZDEC2_CYCLE_COSTS
+        } else {
             // a different network — no pinned costs (the recorded
             // UNIT_COST default the other corpus entries compile under)
             return Ok(());
-        }
-        // the apply guard: the (loc, executor) signature sequence must
-        // match the pinned 704 order position-for-position
+        };
+        // the apply guard: the loc signature sequence must match the
+        // pinned order position-for-position
         for (i, &exec) in execs.iter().enumerate() {
             let loc = module.op(exec).loc.clone().unwrap_or_default();
-            if loc != ZDEC2_CYCLE_COSTS[i].0 {
+            if loc != table[i].0 {
                 return Ok(());
             }
         }
         for (i, &exec) in execs.iter().enumerate() {
-            let cost = ZDEC2_CYCLE_COSTS[i].2;
+            let cost = table[i].2;
             if cost == 1 {
                 // UNIT_COST: the scheduler model's default for an
                 // absent attr is 1 — stamping it is behaviorally

@@ -333,6 +333,17 @@ pub fn resolve_addr(ctx: &IrContext, v: ValueId) -> AddrSymbol {
     let (sym, off) = resolve_addr_with_offset(ctx, v);
     match sym {
         AddrSymbol::Direct(a) => AddrSymbol::Direct(a + off),
+        // GQA16: the view offset ALSO lands on the relocation addend —
+        // the gqa DDR pad windows (the as_fc pad_filter/expand_input
+        // const copies into [12,128]/[128,12] SubViews at +1024/+8
+        // bytes) are Reloc dsts whose addends carry the window offset
+        // (the golden's buffer.DDR.0+1024/+4104/+4232); the previous
+        // corpus entries' windows all sat at their section bases (the
+        // recorded "addends are 0" assumption — +0 there, unchanged)
+        AddrSymbol::Reloc { symbol, addend } => AddrSymbol::Reloc {
+            symbol,
+            addend: addend + off as i64,
+        },
         other => {
             let _ = off;
             other
