@@ -103,54 +103,17 @@ fn kernel_tensors(ctx: &IrContext, task: OpId) -> Vec<crate::vpux::ir::ValueId> 
 // SW.Kernel operands are SubView/view chains over NCEClusterTask
 // outputs, the forms the old local walk could not resolve
 fn tensor_data_addr(ctx: &IrContext, v: crate::vpux::ir::ValueId) -> Option<u64> {
-    use crate::vpux::ir::ValueDef;
-    match ctx.value(v).def {
-        ValueDef::OpResult { op, .. } => {
-            let name = ctx.op(op).name.clone();
-            if name.dialect == "VPURT" && name.op == "DeclareBuffer" {
-                let section = ctx
-                    .get_attr(op, "section")
-                    .and_then(|a| a.as_str())
-                    .unwrap_or("");
-                let off = ctx
-                    .get_attr(op, "byte_offset")
-                    .and_then(|a| a.as_int())
-                    .unwrap_or(0);
-                if section.contains("CMX") {
-                    Some(crate::vpux::backend::vpux_ip::feasible_allocation::CMX_BASE + off as u64)
-                } else {
-                    None
-                }
-            } else if name.dialect == "VPUIP" && name.op == "SubView" {
-                // GQA6 RECONCILE: the tiling pass's per-tile operand —
-                // the tile's address = the base buffer's + the tile's
-                // byte offset (offsets x strides, logical order, bits)
-                let base = tensor_data_addr(ctx, ctx.op(op).operands[0])?;
-                let ty = ctx.value(v).ty.clone();
-                let offsets = ctx
-                    .get_attr(op, "static_offsets")
-                    .and_then(|a| a.as_int_array())
-                    .map(|a| a.to_vec())
-                    .unwrap_or_default();
-                let strides = ty.get_strides();
-                let mut byte_offset: u64 = 0;
-                for (d, &off) in offsets.iter().enumerate() {
-                    byte_offset += (off as i64 * strides[d] as i64).max(0) as u64 / 8;
-                }
-                Some(base + byte_offset)
-            } else if name.dialect == "VPUIP"
-                && matches!(name.op.as_str(), "NNDMA" | "Copy" | "SyncDMA")
-            {
-                // the copy's result aliases its destination buffer
-                tensor_data_addr(ctx, ctx.op(op).operands[1])
-            } else if name.dialect == "VPUIP" && name.op == "SW.Kernel" {
-                // the kernel's result aliases its output buffer (the
-                // last operand — ops.td:1135's output_buffs)
-                tensor_data_addr(ctx, *ctx.op(op).operands.last().unwrap())
-            } else {
-                None
-            }
-        }
+    // ZDEC17: the delegation the ZDEC8 comment names, actually landed.
+    // The local walk knew DeclareBuffer/SubView/NNDMA/SW.Kernel but
+    // NOT the GenericReshape/PermuteCast/NCEClusterTask chains — the
+    // zdec2 rope kernels' X inputs (SubView <- GR <- PermuteCast <-
+    // GR <- NCEClusterTask) resolved to 0 where the golden carries
+    // the conv-output CMX window (shave.params +128 = 0x4022a140).
+    // The shared resolver carries the same arms PLUS the view casts,
+    // the NCE task, the base-strides SubView offset, and the
+    // unrolled-kernel result-index alias fix.
+    match crate::vpux::elf_out::task_sections::resolve_addr(ctx, v) {
+        crate::vpux::elf_out::task_sections::AddrSymbol::Direct(a) => Some(a),
         _ => None,
     }
 }

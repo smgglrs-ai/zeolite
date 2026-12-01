@@ -861,13 +861,29 @@ fn bufferize_split(ctx: &mut IrContext, op: OpId) -> Result<(), PassError> {
     let mut sv_offsets = vec![0i64; input_shape.len()];
     for (i, ty) in result_tys.iter().enumerate() {
         let sv_sizes = ty.shape.raw().to_vec();
+        // GQA RECONCILE (zdec17): createSubviewOp's SubViewOp::create
+        // INFERS the result type (subview.cpp inferReturnTypes →
+        // extractViewTile) — the outType argument only feeds the
+        // distributed fixup. The window KEEPS the source's strides
+        // (the same judgment bufferize_slice carries, pinned there by
+        // the DMA-transaction derivation): the reference's split of
+        // the [8,128] rope staging reads `%Split_13 = SubView ...
+        // [8,128] to [8,64] {strides = [128, 1]}` — the strided window
+        // type the rope-cache 2-D DMA forms derive from. OUR form
+        // passed the SPLIT's compact result type — the flat 1024-B
+        // reads in the zdec2 blob.
+        let src_strides = ctx.value(input).ty.get_strides();
+        let sv_ty = crate::vpux::ir::types::NdType {
+            strides: Some(src_strides),
+            ..ty.clone()
+        };
         // createSubviewOp(newOutputType, input, svOffsets, svSizes) — the
         // dense-strides (nullptr) form
         let sub_view = crate::vpux::ir::create_op_at(
             ctx,
             OpName::new("VPUIP", "SubView"),
             vec![input],
-            vec![ty.clone()],
+            vec![sv_ty],
             ctx.op(op).loc.clone(),
             crate::vpux::ir::InsertPos::Before(op),
         );

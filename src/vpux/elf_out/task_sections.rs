@@ -333,10 +333,18 @@ pub fn resolve_addr(ctx: &IrContext, v: ValueId) -> AddrSymbol {
     let (sym, off) = resolve_addr_with_offset(ctx, v);
     match sym {
         AddrSymbol::Direct(a) => AddrSymbol::Direct(a + off),
-        other => {
-            let _ = off;
-            other
-        }
+        // GQA RECONCILE (zdec17): the SubView byte offset rides the
+        // RELOC addend too — the rope staging's second-half window
+        // ([0,64] over the [8,128] DDR alloc = +128 B) is the golden's
+        // rela.task.dma.0.0 addend 8320 (base 8192 + 128). The former
+        // discard was pinned when every corpus reloc window sat at its
+        // section base (offset 0) — the rope staging is the first
+        // windowed DDR read.
+        AddrSymbol::Reloc { symbol, addend } => AddrSymbol::Reloc {
+            symbol,
+            addend: addend + off as i64,
+        },
+        other => other,
     }
 }
 
@@ -455,7 +463,7 @@ fn resolve_addr_raw(
                 AddrSymbol::Unresolved("block arg of a non-net function")
             }
         }
-        ValueDef::OpResult { op, .. } => {
+        ValueDef::OpResult { op, index } => {
             let name = &ctx.op(op).name;
             if name.dialect == "VPUIP"
                 && matches!(
@@ -492,9 +500,22 @@ fn resolve_addr_raw(
                     addend: off,
                 }
             } else if name.dialect == "VPUIP" && name.op == "SW.Kernel" {
-                // the kernel's result aliases its output buffer (the
-                // last operand — ops.td:1135's output_buffs)
-                resolve_addr(ctx, *ctx.op(op).operands.last().unwrap())
+                // the kernel's result i aliases output_buffs[i] — the
+                // LAST n_results operands (AttrSizedOperandSegments,
+                // ops.td:1135: inputs ++ output_buffs; the same split
+                // tile_act_shave_kernel_task's output_buff_operands
+                // carries). The unrolled kernel concatenates the tiles'
+                // operand lists — operands.last() picked the LAST
+                // TILE's buffer for EVERY result (the zdec2 rope PermuteDMA
+                // src +1024: the layer-0 concat read from tile_1's
+                // window 0x40218800 instead of tile_0's 0x40218400)
+                let n_out = ctx.op(op).results.len();
+                let n_ops = ctx.op(op).operands.len();
+                let out_idx = n_ops.checked_sub(n_out).map(|b| b + index);
+                match out_idx.and_then(|i| ctx.op(op).operands.get(i)) {
+                    Some(&buf) => resolve_addr(ctx, buf),
+                    None => resolve_addr(ctx, *ctx.op(op).operands.last().unwrap()),
+                }
             } else if name.dialect == "VPURT" && name.op == "DeclareBuffer" {
                 // The statically-allocated buffer (FeasibleAllocation's
                 // rewrite / StaticAllocation's DeclareBuffer arm). The
@@ -562,6 +583,15 @@ struct DmaTaskFields {
     src_stride1: u32,
     dst_dim1: u32,
     dst_stride1: u32,
+    /// GQA RECONCILE (zdec17): the THIRD transaction dim —
+    /// dma_64_bit_word_14/15 (types.td:949-973): dim_size_src_2 @+112,
+    /// dim_size_dst_2 @+116, stride_src_2 @+120, stride_dst_2 @+124
+    /// (the golden's 3-D rope-output writes: dst [8,2,128]/
+    /// [2048,128,1024] -> dst_dim2 = 7, dst_stride2 = 128).
+    src_dim2: u32,
+    src_stride2: u32,
+    dst_dim2: u32,
+    dst_stride2: u32,
     /// The DST side's innermost contiguous bytes (width_dst —
     /// dma_width_dst, differing from the src width on strided forms).
     width_dst: u32,
@@ -654,6 +684,17 @@ fn reduce_dims_for_dma(
 /// unroll_permute_dma.cpp:326-330) and the memPerm mapping, then
 /// reduceDimsForDma on both PERMUTED sides. Returns the two reduced
 /// patterns.
+/// GQA RECONCILE (zdec17): pub mirror for the zdec17 probe (the 3-D
+/// rope-output write patterns).
+pub fn permute_dma_transaction_patterns_pub(
+    ctx: &IrContext,
+    src: ValueId,
+    dst: ValueId,
+    mem_perm: &[i64],
+) -> ((Vec<u64>, Vec<u64>), (Vec<u64>, Vec<u64>)) {
+    permute_dma_transaction_patterns(ctx, src, dst, mem_perm)
+}
+
 fn permute_dma_transaction_patterns(
     ctx: &IrContext,
     src: ValueId,
@@ -757,6 +798,16 @@ fn compose_dma_task(ctx: &IrContext, f: &DmaTaskFields) -> ([u8; 224], AddrSymbo
     b[100..104].copy_from_slice(&dst_dim1.to_le_bytes());
     b[104..108].copy_from_slice(&f.src_stride1.to_le_bytes());
     b[108..112].copy_from_slice(&f.dst_stride1.to_le_bytes());
+    // dma_64_bit_word_14/15 (types.td:949-973): dim_size_src_2 @+112,
+    // dim_size_dst_2 @+116, stride_src_2 @+120, stride_dst_2 @+124 —
+    // the same minus-one encoding (the golden's 3-D rope-output
+    // writes: dst pattern [8,2,128]/[2048,128,1024] -> 7 and 128)
+    let src_dim2 = if f.src_dim2 > 1 { f.src_dim2 - 1 } else { 0 };
+    let dst_dim2 = if f.dst_dim2 > 1 { f.dst_dim2 - 1 } else { 0 };
+    b[112..116].copy_from_slice(&src_dim2.to_le_bytes());
+    b[116..120].copy_from_slice(&dst_dim2.to_le_bytes());
+    b[120..124].copy_from_slice(&f.src_stride2.to_le_bytes());
+    b[124..128].copy_from_slice(&f.dst_stride2.to_le_bytes());
     // setGatherMode (NPU40XX/dialect/NPUReg40XX/composers/
     // dma_composer.cpp:120-157) — the GatherDMA list form, applied
     // AFTER the transaction words (the reference's compose order):
@@ -842,13 +893,27 @@ fn out_of_order_flags(ctx: &IrContext, dma_tasks: &[OpId]) -> Vec<bool> {
         } else {
             1
         }];
-        // the input window — only StaticAlloc windows (buffer.DDR.0)
-        // are overlap-checkable; the io.NetworkInput windows are
-        // loader-allocated NOBITS sections disjoint from the DDR
-        // buffer pool (and from the CMX workspace), so they can never
-        // overlap a previous DMA output
+        // the input window — only DIRECTLY buffer-typed inputs are
+        // overlap-checkable (dma_out_of_order_optimization.cpp:141-147:
+        // `inputOperand.getDefiningOp<VPURT::DeclareBufferOp>()` — the
+        // DIRECT defining op; a view chain / an NNDMA result / a const
+        // is NOT walked, the task goes OOO unconditionally). Our
+        // substrate's DeclareBuffer equivalents: the StaticAlloc /
+        // DeclareBuffer forms themselves, not the views over them —
+        // the zdec2 pv-table loads ([30]/[32], ConcatView-defined
+        // over the staging NNDMA) are the golden's OOO form
+        let src_direct_buffer = matches!(
+            ctx.value(src).def,
+            ValueDef::OpResult { op, .. }
+                if matches!(
+                    (&ctx.op(op).name.dialect[..], &ctx.op(op).name.op[..]),
+                    ("VPUIP", "StaticAlloc") | ("VPURT", "DeclareBuffer")
+                )
+        );
         let in_win = match resolve_addr(ctx, src) {
-            AddrSymbol::Reloc { symbol, addend } if symbol == "buffer.DDR.0" => {
+            AddrSymbol::Reloc { symbol, addend }
+                if symbol == "buffer.DDR.0" && src_direct_buffer =>
+            {
                 Some((addend, addend + value_byte_size(ctx, src) as i64))
             }
             _ => None,
@@ -863,6 +928,7 @@ fn out_of_order_flags(ctx: &IrContext, dma_tasks: &[OpId]) -> Vec<bool> {
         // first = no previous DMA on the QUEUE (the reference pushes
         // every task into dmaPreviousTasksQueueMap, :176)
         let first = queue_len.get(&key).copied().unwrap_or(0) == 0;
+        let mut v = prev;
         let ooo = if first {
             false
         } else {
@@ -871,13 +937,24 @@ fn out_of_order_flags(ctx: &IrContext, dma_tasks: &[OpId]) -> Vec<bool> {
             // else (a network-input arg / a const) cannot overlap ->
             // the OOO bit is set
             match in_win {
-                Some((s, e)) => !prev.iter().any(|&(ps, pe)| s < pe && ps < e),
+                Some((s, e)) => {
+                    let overlap = v.iter().any(|&(ps, pe)| s < pe && ps < e);
+                    if overlap {
+                        // :168-170 — the OVERLAP arm CLEARS the queue
+                        // (dmaPreviousTasksQueueMap[id].clear()) before
+                        // pushing this task — the next task is checked
+                        // against THIS task only
+                        v.clear();
+                        false
+                    } else {
+                        true
+                    }
+                }
                 None => true,
             }
         };
         flags.push(ooo);
         *queue_len.entry(key).or_insert(0) += 1;
-        let mut v = prev;
         if let Some(w) = out_win {
             v.push(w);
             if v.len() > 2 {
@@ -1094,6 +1171,10 @@ pub fn emit_task_sections(ctx: &IrContext) -> Result<TaskSections, String> {
                     src_stride1: 0,
                     dst_dim1: 0,
                     dst_stride1: 0,
+                    src_dim2: 0,
+                    src_stride2: 0,
+                    dst_dim2: 0,
+                    dst_stride2: 0,
                     wait,
                     update,
                     src: ctx.op(inner).operands[0],
@@ -1172,6 +1253,27 @@ pub fn emit_task_sections(ctx: &IrContext) -> Result<TaskSections, String> {
                 };
                 let (sw, sc, ss) = (inner(&sdims), count(&sdims), line(&sstrides, &sdims));
                 let (dw, dc, ds) = (inner(&ddims), count(&ddims), line(&dstrides, &ddims));
+                // the THIRD dim (getDMATransactionConfigFromTransaction's
+                // config[2] = the pattern's third-from-inner dim, stride =
+                // the second-from-inner stride — dma_transaction.cpp:122-144;
+                // the corpus never exceeds 3 dims, the reference's
+                // dims 3-5 stay 0 with it)
+                let count2 = |d: &[u64]| {
+                    if d.len() > 2 {
+                        d[d.len() - 3] as u32
+                    } else {
+                        0
+                    }
+                };
+                let line2 = |s: &[u64], d: &[u64]| {
+                    if d.len() > 2 {
+                        s[s.len() - 2] as u32
+                    } else {
+                        0
+                    }
+                };
+                let (sc2, ss2) = (count2(&sdims), line2(&sstrides, &sdims));
+                let (dc2, ds2) = (count2(&ddims), line2(&dstrides, &ddims));
                 // setDMAConversionMode (dma_composer.cpp:33-51): a
                 // cross-type non-quantized FLOAT transfer with F32 src
                 // and F16 dst carries DMA_DATA_CONV_FP32_FP16 (the dst
@@ -1216,6 +1318,10 @@ pub fn emit_task_sections(ctx: &IrContext) -> Result<TaskSections, String> {
                     src_stride1: ss,
                     dst_dim1: dc,
                     dst_stride1: ds,
+                    src_dim2: sc2,
+                    src_stride2: ss2,
+                    dst_dim2: dc2,
+                    dst_stride2: ds2,
                     wait,
                     update,
                     src,
@@ -1452,6 +1558,23 @@ pub fn emit_task_sections(ctx: &IrContext) -> Result<TaskSections, String> {
         .into_iter()
         .filter(|&o| ctx.op(o).name.dialect == "VPURT" && ctx.op(o).name.op == "ConfigureBarrier")
         .count();
+    // AddBootstrapBarriers (VPUMI40XX/passes/add_bootstrap_barriers.cpp:
+    // 36-61): the bootstrap-barriers count = the number of DISTINCT
+    // physical ids among the ConfigureBarriers in walk order, capped
+    // at the available-barrier budget (the MMI's
+    // taskReferenceCount_MMI_initial_barriers — the golden's 16, NOT
+    // the total barrier count 49)
+    let n_bootstrap_barriers = {
+        let mut seen = std::collections::HashSet::new();
+        ctx.walk_block(ctx.module_block())
+            .into_iter()
+            .filter(|&o| {
+                ctx.op(o).name.dialect == "VPURT" && ctx.op(o).name.op == "ConfigureBarrier"
+            })
+            .filter_map(|o| ctx.get_attr(o, "id").and_then(|a| a.as_int()))
+            .filter(|pid| seen.insert(*pid))
+            .count()
+    };
     let n_shv = compute
         .iter()
         .filter(|&&t| ctx.op(inner_op(ctx, t)).name.op == "SW.Kernel")
@@ -1475,6 +1598,7 @@ pub fn emit_task_sections(ctx: &IrContext) -> Result<TaskSections, String> {
         n_barriers,
         work_items.len() / 64,
         n_bootstrap_wi,
+        n_bootstrap_barriers,
     );
     let nnrt = compose_nnrt_config(n_shv > 0);
 
@@ -2561,6 +2685,7 @@ fn compose_mapped_inference(
     n_barriers: usize,
     n_work_items: usize,
     n_bootstrap_wi: usize,
+    n_bootstrap_barriers: usize,
 ) -> (Vec<u8>, Vec<SectionRela>) {
     let mut b = vec![0u8; 2432];
     let mut relas = Vec::new();
@@ -2647,7 +2772,9 @@ fn compose_mapped_inference(
         symbol: "program.managedBarrier".into(),
         addend: 0,
     });
-    put_u64(&mut b, mm + 328 + 0x20, n_barriers as u64); // initial_barriers.count
+    // initial_barriers.count = BootstrapBarriersCount (the distinct
+    // physical ids, add_bootstrap_barriers.cpp:57-59) — NOT the total
+    put_u64(&mut b, mm + 328 + 0x20, n_bootstrap_barriers as u64);
     relas.push(SectionRela {
         offset: (mm + 328 + 0x18) as u64,
         symbol: "program.bootstrap".into(),
@@ -2727,6 +2854,10 @@ mod tests {
             src_stride1: 0,
             dst_dim1: 0,
             dst_stride1: 0,
+            src_dim2: 0,
+            src_stride2: 0,
+            dst_dim2: 0,
+            dst_stride2: 0,
             wait: vec![],
             update: vec![],
             src: ValueId(0),
@@ -2741,7 +2872,7 @@ mod tests {
 
     #[test]
     fn mapped_inference_layout_pins() {
-        let (mi, relas) = compose_mapped_inference(6, 1, 0, 1, 4, 3, 2);
+        let (mi, relas) = compose_mapped_inference(6, 1, 0, 1, 4, 3, 2, 4);
         assert_eq!(mi.len(), 2432);
         // the rope golden's form: ver, counts, the list counts
         assert_eq!(u32::from_le_bytes(mi[0..4].try_into().unwrap()), 0xB0004);
