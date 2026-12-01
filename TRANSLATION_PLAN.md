@@ -4178,3 +4178,85 @@ unchanged; goldens read-only; every cargo through
 scripts/build-sem.sh.
 ## stage35-gqa14 (2026-12-01, branch stage35-gqa14) — TWO OF THE THREE PINNED CASCADE OWNERS CLOSED, EVERY SECTION SIZE-IDENTICAL, THE BLOB DELTA DOWN TO +96 B (311480 vs 311384 — 4 extra rela.task.dma entries): (1) THE [1]-SANDWICH COLLAPSE — VPUIP::GenericReshapeOp::getCanonicalizationPatterns translated 1:1 (FuseReshapes, VPUIP/IR/ops/generic_reshape.cpp:144-165: GR(GR(x,t1),t2) -> GR(x,t2), NO guard) + the VPUIP Pure-trait ops added to run_local_dce's trivially-dead surface (the tblgen VPUIP/ops.td Pure list: SubView/ConcatView/PermuteCast/QuantizeCast/GenericReshape/ShapeCast/View/ExtractFlatSlice + the sparse/bounded group casts + StaticAlloc/Stub — NNDMA/Copy/SW.Kernel/PermuteDMA keep their modeled effects and stay KEPT). The mechanism, dump-pinned on the refdump: the position_ids pair (VPUIP GR Subtract_462_18/19 at the 36070 bufferize) collapses at the post-AddBuffersForNetResults canonicalizer (37333→37755) — FuseReshapes fuses the pair onto the SW.Add's [1,1,1,1] result, the already-translated identity fold removes the fused GR, and the driver's trivially-dead sweep erases the orphaned inner GR. RESULT: program.managedBarrier 744 = 744 (the +3 ConfigureBarriers closed). (2) THE dpu.variant +224 — VPU.CorrectNCEWorkloads TRANSLATED (the DEPTHWISE arm): the old no-op predicate only checked NCEDepthConvolution, but isDepthwiseOp (nce_utils.cpp:63-65) ALSO classifies NCEMaxPool/NCEAveragePool — the mask_add expand MaxPool ([1,128,4,1]) carries a C=128 workload, invalid against supportedChannelsDW {64,32,16} (arch37xx table, reused by NPU40XX), and splitWorkloadChannel's greedy max→min split (dpu_tiler.cpp:132-148) gives TWO 64-channel workloads (dump-pinned: 1 workload before the pass, 2 after — 7 DPUWorkloads over 6 NCE tasks = 7 VpuDPUVariant entries). The plumbing: workload_c_split/in_z_split attrs through ComputeNCEInputWorkloads (per-workload back-inferred z windows) + addDPUTasks (one VPUIP.DPUTask per workload with its own C-offset out / z-offset in tiles) + task_locations (the DpuVariant list enumerates DPUTask ops — DpuInvariant stays per-NCE-task) + emit_dpu_tasks per-workload (ONE invariant with variant_count = the group size — golden inv4 = 2 — + the per-variant barrier rule first-waits/last-posts (lowerToRegBarrierCfgOpWithDPUVariantParent) + the GLOBAL variant tag (var_tag = list idx+1: golden tags 5/6 over invariant_index 4) + invar_lptr_force bit 14 only on the group's FIRST variant) + DpuTile's channel window (out_z/out_c/in_z/in_c: the golden pair's te_beg_z 0/64, te_end_z 63/127, workload_start_z 0/64, wsize1/wsize/wnum 64/64/64) + the work-item descriptor pointer re-keyed to the head task's first DPUTask (the m4/mnist workItem regression the gates caught). RESULT: task.dpu.variant.0.0 1568 = 1568; OUR variant 4 BYTE-IDENTICAL to the golden's V4 in every decoded word. THE REMAINING +96 B + the content cascades (managedBarrier +198, dpu.invariant/variant barrier-id + CMX-address classes, the EAC-in const's 0x20-low CMX pointers at +3457, task.dma/mapped_inference/perf.metrics) are ALL downstream of the op-ORDER owners — the gqa13 cascade items (2)+(3), now precisely entry-pointed: the rope-GR position is owned by VPU.MoveViewOpsToVF (the VF wrap/move/unroll family, ~3000 lines: wrap_vf_rewriter + move_view_ops_rewriter v1 + unroll_unused_vertical_fusion — the reference wraps 36 VPU.VerticalFusion regions on gqa and MoveViewOpsToVF relocates Reshape_485 into the Concat_497 region, refdump segments 368→369, where the unroll LEAVES it after the GatherDMAs) and the ShapeCast forms (the reference's VPUIP.ShapeCast at the scatter/SDPA sites vs our GenericReshape — an upstream IE/VPU-conversion form choice, adjacent to zdec15's band surface). Gates: rope + m4 + mnist FULL-BLOB BYTE GATES IDENTICAL (vpux_gate_check 7/7), zdec2 forms hold (zdec3-check, fin-check, wave9-tail green), 1040 tests green (the zdec6 perf flap = the documented concurrent zdec15 load — baseline-reproduced 0.2742 s UNMODIFIED vs 0.1581 s with these changes under the same load), gqa compile-perf GREEN (median 0.0538 s vs 0.089 baseline), fmt clean, zeolite blob sha256 795525b2..c96 unchanged, goldens untouched, every cargo through scripts/build-sem.sh (docs/vpux-gqa14-report.md)
 ## stage35-gqa13 (2026-12-01, branch stage35-gqa13) — THE BAND-ORDER OWNER CLOSED: MLIR's OperationFolder::insertKnownConstant translated 1:1 (the greedy driver's worklist-population const-hoisting — FoldUtils.cpp:113-172 + GPRD.cpp:845-855, cseConstants defaults true so it runs at EVERY applyPatternsGreedily/canonicalizer site) + the two missing IE stages #225 SwapViewOpAndClamp / #226 SwapConvertWithSWOp landed + the c2V AddRewrite createOrFold gap fixed (VPU::ReshapeOp::fold's const half, VPU/IR/ops/reshape.cpp:39-45 — the rank-wrap now materializes the re-wrapped 4D const.Declare AT THE ADD's POSITION instead of leaving a Reshape that folded at the bufferize): the wrap-entry const band now matches the reference's 11-const order EXACTLY ([qk-reorder, pv-reorder, EAC-out, EAC-in, Subtract_462, zero-pad, Add_557, Greater_558, Add_466, Select, Select]) and buffer.Constant.0 is SIZE-IDENTICAL (8928=8928; was 8960-vs-8928) — 310456 of 311384 B. THE MECHANISM (dump-pinned at three refdump rungs: the post-EAC canonicalizer hoists the in-body zero-pad to position 1 at 21091→21324; the post-c2V canonicalizer hoists Subtract4D/EAC-in/EAC-out in reverse body order at 25839→26020; #226's applyPatternsGreedily REVERSES the whole band behind the leading seqlens Reshape at 16907→16967 — the "#226 net cosmetic" the gqa12 report recorded is byte-relevant, THE eltwise-band owner): consts created in-body are hoisted to the block front in reverse body order ahead of the never-moving import chain. The folder's const-CSE arm is a RECORDED GAP (the substrate's materialized-bytes key cannot express ContentAttr base+chain identity — zdec2's 32→16 band keeps a same-bytes pair the reference keeps distinct; no corpus exercises the reference's const-CSE, so the arm is declined rather than approximated). #227 RunF16ToF32ConvertOnDPU is a manual walk with no greedy driver — no stage (16967→17027 net identity). THE REMAINING CASCADE pinned as a full wrap-sequence diff (tests/gqa13_wrap_seq.rs vs refdump 50848): (1) the reference's [1]-sandwich tail (AR[1]+AR[1,1,1,1] — present through its whole VPU tail AND the bufferize at 36070) collapses between 36070 and the wrap (the MovePureViewOpBeforeCopy / post-ConvertExpand Canonicalizer / TileActShaveKernelTask window) while ours carries GR[1]+GR[1,1,1,1] to the wrap; (2) the rope output GR position (ours after the PermuteDMA, the reference's Reshape_485 after the GatherDMAs); (3) VPUIP.ShapeCast forms at two sites where ours emits GenericReshape/PermuteCast — driving the +3 ConfigureBarriers (720-vs-744), dpu.variant +224, and the EAC-in weight-table's 0x20-low CMX pointers (the +3457 const-band payload divergence). Gates: rope + m4 + mnist FULL-BLOB BYTE GATES IDENTICAL, zdec2 forms hold (the wave-4 stage deltas at the corrected 32→16 census), 1036 tests green (the zdec6 perf flap = the documented concurrent zdec14 load, baseline-reproduced 0.194 s UNMODIFIED vs 0.1345 s with these changes), gqa compile-perf gate GREEN, fmt clean, zeolite blob sha256 795525b2…c96 unchanged, goldens untouched, every cargo through scripts/build-sem.sh (docs/vpux-gqa13-report.md)
+## Stage 35-zdec16 — THE FOUR zdec15 ROOTS CLOSED: the const-CSE arm landed (fold-chain + structural regimes — the gqa-13 recorded gap translated with the reference's own mechanism), the DMA link chain broken at the enqueue-run boundaries, and the GatherDMA list form composed — zdec2 is SIZE-IDENTICAL WITH THE GOLDEN at 852248 (was 853440), buffer.Constant.0 + workItem + both dma-rela counts + shave.params + dpu.variant + mapped_inference + perf.metrics byte-identical
+
+**LANDED (2026-12-01, worktree stage35-zdec16 — full report:
+docs/vpux-zdec16-report.md).** The zdec15 four-root mission, closed
+as six signed increments:
+
+1. **The const-CSE arm of OperationFolder::insertKnownConstant**
+   (FoldUtils.cpp:149-153 — the gqa-13 recorded gap): the
+   (ContentAttr, type) key RECORDED on this substrate in the
+   reference's two regimes — the FOLD CHAIN (every const-
+   materializing canonicalizer fold stamps `content_attr` = the
+   base op's unique id, the append-only OpId as the base RESOURCE,
+   + the transform descriptor) and the DENSE-ATTR structural regime
+   (pass-created byte-content consts — the weights tables, EAC
+   zeros — keyed by an FNV-1a of the bytes + the exact type);
+   imports (the offset-bearing Opaque windows) and FuseConstants
+   products are resource-keyed and NEVER merge (the gqa over-merge
+   class — a first offset-keyed form exploded gqa's shave.text
+   +7216 and was re-keyed). THE PAD-FILTER PAIR: both layers'
+   SubView+Reshape+PermuteCast chains over the ONE ConvertExpand
+   bucket const (the root-2 provenance pinned from the refdump:
+   `global_expand_const` appears between canonicalizers #46/#47,
+   reshaped 8x64 between #47/#48 — convert_expand.cpp:235-346
+   getZeroConstOps) now fold onto ONE const — buffer.Constant.0
+   SIZE-IDENTICAL 677888=677888 (the +1024-B root).
+2. **The wi-rela grouping**: the DMA descriptor link chain BROKEN AT
+   THE ENQUEUE-RUN BOUNDARIES (LinkEnqueueTargets
+   link_enqueue_targets.cpp:132-195 links only within the enqueue
+   range; the range-end descriptor's link word stays 0 with no
+   relocation) — the run heads = the DMA work items' head spec
+   positions (dump-pinned against the golden's own byte-identical
+   rela.program.workItem.symtab: dma.0.0 chains
+   [0..19][20..24][25..29][30..33][34..37], dma.0.1
+   [0..3][4..5][6..7][8]) — rela.task.dma.0.0 1848→1752, 0.1
+   336→264 (the +96+72-B root), and the blob lands at the golden's
+   FULL 852248 (the DEB 64-B boundary composed away).
+3. **The band ORDER**: the structural CSE merges the per-conv qk/pv
+   weights tables to one source per kind (the reference's own
+   32→16 band, dump-pinned) and PatchWeightsTable's relocated copy
+   now inserts BEFORE the source (patch_weights_table.cpp:129-130
+   `mlir::OpBuilder builder(cstOp)`; our InsertPos::After was the
+   deviation) so the tail canonicalizer's reverse-body-order hoist
+   lands [Constant_2][EAC-z][qk_L1][qk_L0][pv_L1][pv_L0][pad][13
+   fused] — buffer.Constant.0 BYTE-IDENTICAL. The wave-6 oracle
+   re-pinned per the documented protocol (the const drops ARE the
+   reference's own CSE counts).
+4. **The GatherDMA list form**: the DST operand is operands[2]
+   (input, indices, outputBuff — bufferize_vpu_ops_interface.cpp
+   :646) and setGatherMode translated (dma_composer.cpp:120-157:
+   the elementSize row, src_list_cfg=DMA_LIST_REL_INDEX @35, the
+   RAW index count into the +96 word shared by list_size_src/
+   dim_size_src_1, the indices address into dma_list_addr_src +112
+   OVERLAPPING dim_size_src_2 — types.td:923-963) — descriptor
+   [16] byte-identical (numDims stays 0: the "2-D row form" is the
+   GATHER LIST encoding).
+5. **The gather-output alias cascade**: resolve_addr's DMA-result
+   alias step now takes operands[2] for gathers (the DPU invariants
+   pointed at the 64-B indices alloc) — shave.params,
+   task.shave.invocation, task.dpu.variant,
+   program.mapped_inference, perf.metrics, rela.shave.params ALL
+   drop out of the diff.
+6. **Perf**: the structural key hashed (FNV-1a, not Vec clones) —
+   zdec2 compile median 0.0277 s (GREEN, bar 0.1236).
+
+THE REMAINING zdec2 diff (one coherent root-cluster, all same-size
+at 852248=852248): the RoPE staging — task.dma.0.0 descs
+[17][18][28][29] (the golden's 8x128B-at-stride-256 cache reads vs
+our flat 1024) + [30][32], task.dma.0.1 descs [0][4] (the golden's
+3-D rope-output writes), the six DDR staging addends
+(1024/2064/5120/6160/8320/128 vs 0/2048/4096/6144/8192/0),
+dpu.invariant's four rope-buffer CMX pointers (16 B), and two
+managedBarrier consumer counts (3 vs 4 on barriers 24/39). Entry
+point: the VPUASM-stage rope views (the [1,1,2,32] NCHW-strided CMX
+buffers, refdump zdec2.BEFORE.ir:539-542) + the cos/sin
+NetworkInput staging chain.
+
+Gates: rope + m4 + mnist FULL-BLOB BYTE IDENTICAL, gqa state_pin +
+wrap-seq + blob form hold (310456), 1046 tests green 0 failed, fmt
+clean, zeolite blob sha256
+795525b2f699354495325f8232216045608c064dcd60e1f0627be7401ec46c96
+unchanged, goldens read-only, every cargo through
+scripts/build-sem.sh.

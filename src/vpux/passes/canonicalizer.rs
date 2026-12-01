@@ -607,6 +607,72 @@ fn reorder_content_bytes(
     Some(out)
 }
 
+/// The ContentAttr identity for the folder's CSE key (FoldUtils.cpp:
+/// 115-125 — the (dialect, ContentAttr, type) triple): the reference
+/// compares the BASE RESOURCE + the whole transform chain. This
+/// substrate materializes folded content into plain bytes, so the
+/// identity is RECORDED at the fold sites: every const-materializing
+/// fold stamps the derived const with `content_attr` = the base op's
+/// unique id + this fold's transform descriptor (subview window /
+/// reshape type / permute order). The base id is the OpId — ops are
+/// append-only in IrContext (create_op pushes; erase_op keeps the
+/// slot), so an OpId is a globally-unique creation identity, the
+/// substrate's spelling of the reference's per-const base RESOURCE
+/// (the OV importer hands every const op its own resource — two
+/// imports sharing a .bin window stay DISTINCT, the gqa over-merge
+/// this key must not make). Two consts CSE iff the recorded chain and
+/// the result type are equal — the reference's ContentAttr equality.
+/// A const with NO recorded chain (an import const, or a pass-created
+/// const) carries NO identity here and never folds: the reference's
+/// own importer never resource-shares them.
+pub(crate) fn content_attr_of(ctx: &IrContext, op: OpId) -> Option<Attribute> {
+    if let Some(k) = ctx.op(op).attrs.get("content_attr") {
+        return Some(k.clone());
+    }
+    // The DENSE-ATTR regime: a pass-created const whose content is a
+    // plain byte value (ContentAttr::get(DenseElementsAttr) in the
+    // reference — e.g. ConvertIEToVPUNCE's per-conv weights tables,
+    // EAC's zero consts) carries STRUCTURAL identity — two such consts
+    // with equal bytes CSE (the reference's own Attr equality; the
+    // zdec2 qk/pv table pairs, dump-pinned: canonicalizer-merged to
+    // ONE source per kind pre-PatchWeightsTable, the per-task
+    // relocated copies then landing adjacent to it — the golden's
+    // kind-major band). The import windows (the Opaque `content`
+    // form, offset-bearing) and the FuseConstants products (no
+    // content attr) are RESOURCE-based — distinct, never merged.
+    // PERF: the structural key is a 64-bit FNV-1a hash of the bytes,
+    // not the bytes themselves (the folder walk queries every const
+    // at every canonicalizer iteration — cloning the windows dominated
+    // the zdec2 compile; the hash is compared WITH the exact type,
+    // and the survivors' real bytes are byte-gated by the blob diff)
+    match ctx.op(op).attrs.get("content") {
+        Some(Attribute::Bytes(b)) => Some(Attribute::Int {
+            value: fnv1a(b) as i64,
+            width: 64,
+        }),
+        _ => None,
+    }
+}
+
+/// FNV-1a over a byte window (the structural-key hash above).
+fn fnv1a(b: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &x in b {
+        h ^= x as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// The derived key a const-materializing fold stamps: the base's
+/// identity (its recorded chain, or — for a chainless base — the base
+/// op's own unique id, the base RESOURCE) + the transform descriptor.
+pub(crate) fn derived_content_attr(ctx: &IrContext, base: OpId, transform: String) -> Attribute {
+    let base_key =
+        content_attr_of(ctx, base).unwrap_or_else(|| Attribute::Opaque(format!("op{}", base.0)));
+    Attribute::Opaque(format!("{base_key:?}|{transform}"))
+}
+
 /// VPUIP::PermuteCastOp::fold's SPLAT const arm (permute_cast.cpp:
 /// 447-479): every reference arm leaves a splat's bytes unchanged —
 /// the folded const is the result type (the order change) over the
@@ -636,6 +702,7 @@ fn fold_const_declare_splat_permute(ctx: &mut IrContext, op: OpId) -> Option<Val
     }
     let out_ty = ctx.value(ctx.op(op).results[0]).ty.clone();
     let content = ctx.op(def).attrs.get("content").cloned();
+    let derived_key = derived_content_attr(ctx, def, format!("reorder::{out_ty:?}"));
     let base_loc = ctx.op(op).loc.clone().unwrap_or_default();
     let new = crate::vpux::ir::create_op_at(
         ctx,
@@ -653,6 +720,7 @@ fn fold_const_declare_splat_permute(ctx: &mut IrContext, op: OpId) -> Option<Val
     if let Some(c) = content {
         ctx.set_attr(new, "content", c);
     }
+    ctx.set_attr(new, "content_attr", derived_key);
     crate::vpux::dialect::ie::propagate_storage_elem(ctx, new, def);
     Some(ctx.op(new).results[0])
 }
@@ -718,6 +786,11 @@ fn fold_const_subview(ctx: &mut IrContext, op: OpId) -> Option<ValueId> {
     if let Some(c) = content {
         ctx.set_attr(new, "content", c);
     }
+    ctx.set_attr(
+        new,
+        "content_attr",
+        derived_content_attr(ctx, def, format!("subview@{linear}+{count}")),
+    );
     crate::vpux::dialect::ie::propagate_storage_elem(ctx, new, def);
     Some(ctx.op(new).results[0])
 }
@@ -773,6 +846,11 @@ fn fold_const_declare(
         ctx.set_attr(new, "content_bytes", value.clone());
         if same_as_content {
             ctx.set_attr(new, "content", value);
+            ctx.set_attr(
+                new,
+                "content_attr",
+                derived_content_attr(ctx, def, format!("{kind}::{out_ty_for_perm:?}")),
+            );
             crate::vpux::dialect::ie::propagate_storage_elem(ctx, new, def);
             return Some(ctx.op(new).results[0]);
         }
@@ -788,6 +866,11 @@ fn fold_const_declare(
         };
         ctx.set_attr(new, "content", permuted.map(Attribute::Bytes).unwrap_or(c));
     }
+    ctx.set_attr(
+        new,
+        "content_attr",
+        derived_content_attr(ctx, def, format!("{kind}::{out_ty_for_perm:?}")),
+    );
     crate::vpux::dialect::ie::propagate_storage_elem(ctx, new, def);
     Some(ctx.op(new).results[0])
 }
@@ -843,6 +926,11 @@ fn fold_const_declare_transpose(
             }
         }
     }
+    ctx.set_attr(
+        new,
+        "content_attr",
+        derived_content_attr(ctx, def, format!("transpose::{order:?}::{out_ty:?}")),
+    );
     crate::vpux::dialect::ie::propagate_storage_elem(ctx, new, def);
     Some(ctx.op(new).results[0])
 }
@@ -2868,10 +2956,12 @@ pub(crate) fn folder_insert_known_constants(
         .into_iter()
         .filter(|&o| ctx.op(o).name == OpName::new("const", "Declare"))
         .collect();
-    // foldScopes[insertRegion]: (content, content_bytes, result type) ->
+    // foldScopes[insertRegion]: (ContentAttr identity, result type) ->
     // the registered op's result — plus the referencedDialects set (the
     // ops this folder registered, for isFolderOwnedConstant(prev)).
-    let mut registered: Vec<(NdType, ValueId)> = Vec::new();
+    // The identity is the ContentAttr surrogate (content_attr_of): the
+    // recorded fold chain, or the import `content` window attr.
+    let mut registered: Vec<(Option<Attribute>, NdType, ValueId)> = Vec::new();
     let mut is_owned: Vec<OpId> = Vec::new();
     let mut changed = false;
     for op in consts {
@@ -2880,19 +2970,34 @@ pub(crate) fn folder_insert_known_constants(
         }
         let result = ctx.op(op).results[0];
         let res_ty = ctx.value(result).ty.clone();
-        // THE CSE ARM (FoldUtils.cpp:149-153) IS A RECORDED GAP: the
-        // reference dedupes constants by (dialect, ContentAttr, type) —
-        // the ContentAttr carries the BASE RESOURCE + the whole
-        // transform chain. This substrate materializes folded content
-        // into plain bytes, so two consts with distinct bases/chains
-        // but equal final bytes+type are INDISTINGUISHABLE (zdec2's
-        // post-import band carries such a pair — the reference keeps
-        // both, dump-pinned 32->16; a bytes-keyed CSE over-fires to
-        // 15). No corpus exercises the reference's const-CSE (every
-        // corpus band's reference counts show no folder merges beyond
-        // the fold paths), so the arm is declined rather than
-        // approximated.
-        registered.push((res_ty, result));
+        let key = content_attr_of(ctx, op);
+        // THE CSE ARM (FoldUtils.cpp:149-153): a constant whose
+        // (dialect, ContentAttr, type) is already registered folds
+        // ONTO the earlier op — replaceAllUsesWith + erase, no move.
+        // The gqa-13 recorded gap, now translated: the identity key
+        // is the recorded derivation chain (the substrate's ContentAttr
+        // base+chain equality), NOT the materialized bytes — two
+        // distinct-resource imports with equal bytes keep distinct
+        // `content` window attrs and never merge, while two identical
+        // fold chains off the same base collide exactly as the
+        // reference's ContentAttr equality does (the zdec2 pad-filter
+        // pair: both layers' SubView+Reshape+PermuteCast chains over
+        // the ONE ConvertExpand bucket const). A const with NO
+        // recorded identity (no content_attr chain, no content window
+        // attr — e.g. the FuseConstants products, distinct resources
+        // in the reference) NEVER folds: None keys are unmergeable.
+        if let Some(k) = &key {
+            if let Some((_, _, prev_result)) = registered
+                .iter()
+                .find(|(rk, t, _)| rk.as_ref() == Some(k) && *t == res_ty)
+            {
+                ctx.replace_all_uses_with(result, *prev_result);
+                ctx.erase_op(op);
+                changed = true;
+                continue;
+            }
+        }
+        registered.push((key, res_ty, result));
         is_owned.push(op);
         // the move arm (FoldUtils.cpp:158-165): to the front of the
         // insertion block unless already at the front or the previous op

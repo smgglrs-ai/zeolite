@@ -268,7 +268,15 @@ fn patch_task(ctx: &mut IrContext, task: OpId) -> Result<(), PassError> {
 
     // the patched const (:131-134): a NEW const.Declare with the
     // relocated content, the DMA's input rewired, the old erased when
-    // use-free
+    // use-free. INSERTED BEFORE THE SOURCE — the reference's
+    // `mlir::OpBuilder builder(cstOp)` insertion point (:129-130) —
+    // so a SHARED source's per-task copies stack in TASK-walk order
+    // [copyA][copyB][src] (the zdec2 kind-pair: the const-CSE'd table
+    // source serves both layers' DMAs; After-insertion stacked them
+    // pair-REVERSED, and the tail canonicalizer's reverse-body-order
+    // front-hoist then flipped the pairs the wrong way — the golden's
+    // [qk_L1][qk_L0][pv_L1][pv_L0] band needs pair-FORWARD copies
+    // here)
     let bytes = window;
     let ty = ctx.value(ctx.op(table_const).results[0]).ty.clone();
     let new_const = crate::vpux::ir::create_op_at(
@@ -277,7 +285,7 @@ fn patch_task(ctx: &mut IrContext, task: OpId) -> Result<(), PassError> {
         vec![],
         vec![ty],
         ctx.op(table_const).loc.clone(),
-        InsertPos::After(table_const),
+        InsertPos::Before(table_const),
     );
     ctx.set_attr(new_const, "content_bytes", Attribute::Bytes(bytes));
     let old_result = ctx.op(table_const).results[0];

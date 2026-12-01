@@ -565,6 +565,10 @@ struct DmaTaskFields {
     /// The DST side's innermost contiguous bytes (width_dst —
     /// dma_width_dst, differing from the src width on strided forms).
     width_dst: u32,
+    /// GatherDMA only: the indices operand (operands[1]) — the
+    /// setGatherMode hook (dma_composer.cpp:120-157) writes the list
+    /// words off it.
+    gather_indices: Option<ValueId>,
 }
 
 /// The DMA transaction pattern of one side — `reduceDimsForDma`
@@ -753,6 +757,38 @@ fn compose_dma_task(ctx: &IrContext, f: &DmaTaskFields) -> ([u8; 224], AddrSymbo
     b[100..104].copy_from_slice(&dst_dim1.to_le_bytes());
     b[104..108].copy_from_slice(&f.src_stride1.to_le_bytes());
     b[108..112].copy_from_slice(&f.dst_stride1.to_le_bytes());
+    // setGatherMode (NPU40XX/dialect/NPUReg40XX/composers/
+    // dma_composer.cpp:120-157) — the GatherDMA list form, applied
+    // AFTER the transaction words (the reference's compose order):
+    // elementSize = numOutputElements / numIndicesElements *
+    // elemOutSize (one gathered row), src_list_cfg =
+    // DMA_LIST_REL_INDEX (2 bits @35 — the INDEXED default), the
+    // list size (RAW count, no minus-one) into the word SHARED with
+    // dma_dim_size_src_1 (types.td:923-933 reg_dma_list_size /
+    // reg_dma_dim_size both at 0x60), dma_dim_size_dst_1 = 0,
+    // dma_stride_dst_1 = elementSize, dma_width_src = elementSize,
+    // and the indices buffer address into dma_list_addr_src (+112
+    // lo — reg_dma_list_addr at 0x70, types.td:957-963, overlapping
+    // dma_dim_size_src_2)
+    if let Some(indices) = f.gather_indices {
+        let out_ty = ctx.value_type(f.dst);
+        let idx_ty = ctx.value_type(indices);
+        let num_out = out_ty.num_elements().max(1) as u64;
+        let num_idx = idx_ty.num_elements().max(1) as u64;
+        let elem_out_bytes = (out_ty.elem_type.bit_width() as u64 / 8).max(1);
+        let element_size = ((num_out / num_idx) * elem_out_bytes) as u32;
+        // DMA_LIST_REL_INDEX = 2 (vpu_dma_hw_40xx.h:108-112), 2 bits
+        // @35
+        cfg |= 2u64 << 35;
+        b[16..24].copy_from_slice(&cfg.to_le_bytes());
+        b[24..28].copy_from_slice(&element_size.to_le_bytes());
+        b[96..100].copy_from_slice(&(num_idx as u32).to_le_bytes());
+        b[100..104].copy_from_slice(&0u32.to_le_bytes());
+        b[108..112].copy_from_slice(&element_size.to_le_bytes());
+        if let AddrSymbol::Direct(a) = resolve_addr(ctx, indices) {
+            b[112..120].copy_from_slice(&a.to_le_bytes());
+        }
+    }
     // the address words: tile masks 0 (the 1-tile descriptor;
     // generateTileMask over an empty tile list)
     let src_sym = resolve_addr(ctx, f.src);
@@ -800,7 +836,12 @@ fn out_of_order_flags(ctx: &IrContext, dma_tasks: &[OpId]) -> Vec<bool> {
         let channel = dma_channel(ctx, t);
         let key = (0u32, channel);
         let src = ctx.op(inner).operands[0];
-        let dst = ctx.op(inner).operands[1];
+        // GatherDMA's output is operands[2] (input, indices, outputBuff)
+        let dst = ctx.op(inner).operands[if ctx.op(inner).name.op == "GatherDMA" {
+            2
+        } else {
+            1
+        }];
         // the input window — only StaticAlloc windows (buffer.DDR.0)
         // are overlap-checkable; the io.NetworkInput windows are
         // loader-allocated NOBITS sections disjoint from the DDR
@@ -987,6 +1028,16 @@ pub fn emit_task_sections(ctx: &IrContext) -> Result<TaskSections, String> {
     let locations = super::task_locations::TaskLocations::resolve(ctx);
 
     let mut dma_lists = Vec::new();
+    // the work-item model (hoisted — the DMA enqueue-run heads are the
+    // LINK-CHAIN group boundaries: LinkEnqueueTargets
+    // link_enqueue_targets.cpp:132-195 links the tasks of each
+    // enqueue RANGE and shrinks the enqueue to the head, so the
+    // descriptor at a range head has NO incoming link and the
+    // descriptor at a range END has NO outgoing link — the golden's
+    // dma.0.0 chains [0..19][20..24][25..29][30..33][34..37] /
+    // dma.0.1 [0..3][4..5][6..7][8] exactly match its work-item head
+    // relas, dump-pinned against rela.program.workItem.symtab)
+    let wis = super::work_items::build_work_items(ctx);
     for &(tile, list, ref idxs) in &lists {
         // Phase 1 — materialize the descriptor specs: one per queue
         // entry, with each FetchDMA placeholder expanding into the
@@ -1047,6 +1098,7 @@ pub fn emit_task_sections(ctx: &IrContext) -> Result<TaskSections, String> {
                     update,
                     src: ctx.op(inner).operands[0],
                     dst: ctx.op(inner).operands[1],
+                    gather_indices: None,
                 }));
             } else {
                 spec_pos.insert(t, specs.len());
@@ -1056,7 +1108,17 @@ pub fn emit_task_sections(ctx: &IrContext) -> Result<TaskSections, String> {
                 // max(srcDimSizes.len(), dstDimSizes.len()) - 1,
                 // :143)
                 let src = ctx.op(inner).operands[0];
-                let dst = ctx.op(inner).operands[1];
+                // GatherDMA's operand layout is (input, indices,
+                // outputBuff) — bufferize_vpu_ops_interface.cpp:646
+                // — the DST is operands[2]; the indices ride the
+                // setGatherMode hook below
+                let is_gather = inner_name == "GatherDMA";
+                let dst = ctx.op(inner).operands[if is_gather { 2 } else { 1 }];
+                let gather_indices = if is_gather {
+                    Some(ctx.op(inner).operands[1])
+                } else {
+                    None
+                };
                 // the reduced transaction patterns (reduceDimsForDma +
                 // getDMATransactionConfigFromTransaction,
                 // dma_transaction.cpp:122-144): the pattern lists are in
@@ -1158,11 +1220,23 @@ pub fn emit_task_sections(ctx: &IrContext) -> Result<TaskSections, String> {
                     update,
                     src,
                     dst,
+                    gather_indices,
                 }));
             }
         }
         // Phase 2 — serialize positionally: the descriptors, the link
         // chain, the address words / relas.
+        // the run heads on THIS list = the DMA work items' head tasks'
+        // spec positions (the link-chain group boundaries).
+        let head_positions: std::collections::BTreeSet<usize> = wis
+            .iter()
+            .filter_map(|wi| match wi.kind {
+                super::work_items::WiKind::Dma { list: l } if l == list => {
+                    spec_pos.get(&wi.head).copied()
+                }
+                _ => None,
+            })
+            .collect();
         let mut data = Vec::with_capacity(specs.len() * 224);
         let mut relas = Vec::new();
         for (pos, spec) in specs.iter().enumerate() {
@@ -1242,8 +1316,12 @@ pub fn emit_task_sections(ctx: &IrContext) -> Result<TaskSections, String> {
             }
             // the link chain (the golden's rela.task.dma.*.symtab: each
             // descriptor's link word -> the next descriptor's offset in
-            // the section; the last stays 0)
-            if pos + 1 < specs.len() {
+            // the section) — BROKEN AT THE ENQUEUE-RUN BOUNDARIES
+            // (LinkEnqueueTargets :148-154 links only within the
+            // enqueue range; UnrollEnqueueOps keeps the links, so the
+            // range-end descriptor's link word stays 0 and carries NO
+            // relocation).
+            if pos + 1 < specs.len() && !head_positions.contains(&(pos + 1)) {
                 relas.push(SectionRela {
                     offset: base,
                     symbol: format!("task.dma.{tile}.{list}"),
@@ -1269,8 +1347,8 @@ pub fn emit_task_sections(ctx: &IrContext) -> Result<TaskSections, String> {
     // topological sort (DPU -> SHV -> DMA within a group). The
     // wave-11 per-HW-queue form (one DMA-list work item per list +
     // one compute work item per queue) was the m4/mnist-degenerate
-    // special case of this model.
-    let wis = super::work_items::build_work_items(ctx);
+    // special case of this model. (hoisted above the dma_lists loop —
+    // the run heads are also the link-chain group boundaries)
     let mut work_items = Vec::new();
     let mut wi_relas = Vec::new();
     let mut work_item_of_task = Vec::new();
@@ -1510,8 +1588,12 @@ fn nce_operand_addr(ctx: &IrContext, v: ValueId) -> Option<(u64, bool)> {
                         "NNDMA" | "ConvertDMA" | "GatherDMA" | "PermuteDMA"
                     )
                 {
-                    // the DMA result aliases its output buffer (operand 1)
-                    v = ctx.op(op).operands[1];
+                    // the DMA result aliases its output buffer — operand
+                    // 1, EXCEPT GatherDMA whose layout is (input,
+                    // indices, outputBuff)
+                    // (bufferize_vpu_ops_interface.cpp:646)
+                    let out_idx = if n.op == "GatherDMA" { 2 } else { 1 };
+                    v = ctx.op(op).operands[out_idx];
                 } else if n.dialect == "VPUIP" && n.op == "SubView" {
                     // the byte offset: static_offsets . the BASE buffer's
                     // strides (subview_byte_offset_of — see its doc)
@@ -2649,6 +2731,7 @@ mod tests {
             update: vec![],
             src: ValueId(0),
             dst: ValueId(0),
+            gather_indices: None,
         };
         // barrier_masks/resolve_addr need a context; the pure-word
         // checks run through compose_cfg + the golden offsets below
