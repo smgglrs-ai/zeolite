@@ -39,6 +39,12 @@ pub const SLICE: fn() -> OpName = || OpName::new("VPU", "Slice");
 pub const SCALE_SHIFT: fn() -> OpName = || OpName::new("VPU", "ScaleShift");
 pub const MAX_POOL: fn() -> OpName = || OpName::new("VPU", "MaxPool");
 pub const SHAPE_CAST: fn() -> OpName = || OpName::new("VPU", "ShapeCast");
+// GQA2 RECONCILE: the ScatterUpdate/Greater/Select renames
+// (convert_layers_to_VPU) — additive consts, no behavior change
+pub const GREATER: fn() -> OpName = || OpName::new("VPU", "Greater");
+pub const SELECT: fn() -> OpName = || OpName::new("VPU", "Select");
+pub const SCATTER_UPDATE: fn() -> OpName = || OpName::new("VPU", "ScatterUpdate");
+pub const SCATTER_UPDATE_SW_DMA: fn() -> OpName = || OpName::new("VPU", "ScatterUpdateSwDma");
 
 /// The NCE op names the ConvertIEToVPUNCE strategy dispatches on
 /// (NPU37XX/conversion/impl/convert_IE_to_VPU_NCE_strategy.cpp:78-85 —

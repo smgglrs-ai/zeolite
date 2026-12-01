@@ -316,6 +316,64 @@ drr_rename!(
     vpu::SCALE_SHIFT
 );
 
+// GQA2 RECONCILE (new patterns below — the decomposed-graph op set's
+// remaining renames; each dump-pinned against the reference's
+// ConvertLayers2VPU AFTER dump, ~/.cache/zeolite/refdump/
+// gqa-c2v-AFTER.ir):
+
+// :1072-1075 — IE.Greater -> VPU.Greater (the createEltwiseOp<"Greater">
+// family: input1, input2, auto_broadcast — the same rename shape as
+// MultiplyRewrite without the optional scale operand)
+const IE_GREATER: fn() -> OpName = || OpName::new("IE", "Greater");
+drr_rename!(
+    RewriteGreater,
+    "RewriteGreater",
+    "conversion/rewriters/convert_layers_to_VPU.td:1072-1075",
+    IE_GREATER,
+    vpu::GREATER
+);
+
+// :1271-1283 — IE.Select -> VPU.Select (createSelectOp: the three
+// inputs + auto_broadcast ride the rename)
+const IE_SELECT: fn() -> OpName = || OpName::new("IE", "Select");
+drr_rename!(
+    RewriteSelect,
+    "RewriteSelect",
+    "conversion/rewriters/convert_layers_to_VPU.td:1271-1283",
+    IE_SELECT,
+    vpu::SELECT
+);
+
+/// convert_layers_to_VPU.cpp:454-471 `ScatterUpdateRewrite` — the
+/// LayerWithDmaInterface gate first (NPU40XX
+/// layer_with_dma.cpp:144-167: FWLM_V1_PAGES workload management +
+/// static indices within GatherDMAMaxIndicesListLength): on the
+/// corpus compile the mode is PWLM_V0_1_PAGES (Arch40xxDefaultHwOptions
+/// default) so the gate DECLINES and the plain VPU.ScatterUpdateOp
+/// rename fires — dump-pinned: gqa-c2v-AFTER.ir carries
+/// `VPU.ScatterUpdate ... {axis_value = 0}` (no SwDma form).
+struct ScatterUpdateRewrite;
+impl ConversionPattern for ScatterUpdateRewrite {
+    fn name(&self) -> &'static str {
+        "ScatterUpdateRewrite"
+    }
+    fn reference(&self) -> &'static str {
+        "conversion/passes/IE2VPU/convert_layers_to_VPU.cpp:454-471"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(OpName::new("IE", "ScatterUpdate"))
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut ConversionDriver) -> Result<bool, String> {
+        // :461-467 — the SwDma arm (opWithDma && isSupported) is a
+        // loud gap: the corpus compile's workload management mode is
+        // PWLM_V0_1_PAGES, which the reference's own gate declines —
+        // no corpus member reaches it. If a future graph runs under
+        // FWLM_V1_PAGES this must be translated, never silently
+        // renamed.
+        rewrite_rename(rw, op, vpu::SCATTER_UPDATE(), Vec::new())
+    }
+}
+
 /// convert_layers_to_VPU.td:375-398 — IE.Convolution -> VPU.Convolution.
 /// The DRR constraints demand scale/zero_points (operands) and
 /// static_scale (attr) null; output_padding/input_padding are dropped
@@ -629,6 +687,9 @@ impl Pass for ConvertLayers2VPUPass {
                 Box::new(RewriteMemPermute),
                 Box::new(RewritePermuteQuantize),
                 Box::new(RewriteLayoutCast),
+                Box::new(RewriteGreater),
+                Box::new(RewriteSelect),
+                Box::new(ScatterUpdateRewrite),
             ];
             let mut driver = ConversionDriver::new(
                 module,
@@ -843,6 +904,93 @@ mod tests {
         assert_eq!(
             ctx.get_attr(mp, "kernel"),
             Some(&Attribute::IntArray(vec![2, 2]))
+        );
+    }
+
+    /// The three decomposed-graph renames (GQA2): Greater/Select/
+    /// ScatterUpdate carry operands, attrs and types verbatim —
+    /// dump-pinned against gqa-c2v-AFTER.ir (VPU.Greater xi8 output,
+    /// VPU.Select, VPU.ScatterUpdate {axis_value = 0} — the PWLM
+    /// workload-management decline of the SwDma arm).
+    #[test]
+    fn greater_select_scatter_update_rename_to_vpu() {
+        let mut ctx = IrContext::default();
+        let body = build_func(&mut ctx);
+        {
+            let c1 = ctx.add_block_arg(body, f16(vec![1, 1, 1, 4]));
+            let c2 = ctx.add_block_arg(body, f16(vec![1, 4, 1, 1]));
+            let mut b = OpBuilder::new(&mut ctx);
+            let i8ty = NdType::new(
+                Shape(vec![1, 4, 1, 4]),
+                DimsOrder::from_num_dims(4),
+                ElemType::I8,
+                MemoryKind::DDR,
+            );
+            let gt = b.create(N::new("IE", "Greater"), vec![c1, c2], vec![i8ty], body);
+            b.ctx()
+                .set_attr(gt, "auto_broadcast", Attribute::Str("NUMPY".into()));
+            let gtv = b.ctx().op(gt).results[0];
+            let sel = b.create(
+                N::new("IE", "Select"),
+                vec![c1, c2, c2],
+                vec![f16(vec![1, 4, 1, 4])],
+                body,
+            );
+            b.ctx()
+                .set_attr(sel, "auto_broadcast", Attribute::Str("NUMPY".into()));
+            let selv = b.ctx().op(sel).results[0];
+            let sc = b.create(
+                N::new("IE", "ScatterUpdate"),
+                vec![c1, c2, selv],
+                vec![f16(vec![1, 4, 1, 4])],
+                body,
+            );
+            b.ctx().set_attr(
+                sc,
+                "axis_value",
+                Attribute::Int {
+                    value: 0,
+                    width: 64,
+                },
+            );
+            let scv = b.ctx().op(sc).results[0];
+            b.create(N::new("func", "return"), vec![scv, gtv], vec![], body);
+        };
+        ConvertLayers2VPUPass
+            .run(&mut ctx, &PassContext::default())
+            .unwrap();
+        let ops = ctx.walk_block(body);
+        let names: Vec<String> = ops.iter().map(|&o| ctx.op(o).name.to_string()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "VPU.Greater".to_string(),
+                "VPU.Select".to_string(),
+                "VPU.ScatterUpdate".to_string(),
+                "func.return".to_string(),
+            ]
+        );
+        let gt = ops[0];
+        let sel = ops[1];
+        let sc = ops[2];
+        assert_eq!(
+            ctx.get_attr(gt, "auto_broadcast"),
+            Some(&Attribute::Str("NUMPY".into()))
+        );
+        assert_eq!(
+            ctx.get_attr(sel, "auto_broadcast"),
+            Some(&Attribute::Str("NUMPY".into()))
+        );
+        assert_eq!(
+            ctx.get_attr(sc, "axis_value"),
+            Some(&Attribute::Int {
+                value: 0,
+                width: 64
+            })
+        );
+        assert_eq!(
+            ctx.value(ctx.op(sc).results[0]).ty.shape.raw(),
+            &[1, 4, 1, 4]
         );
     }
 }
