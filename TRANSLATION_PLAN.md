@@ -3050,7 +3050,7 @@ The zdec2 t2pc pin rippled (+1 Transpose) — re-pinned. THE NEXT OWNER:
 ConvertLayers2VPU fails to legalize IE.Convert — the decomposed graph's
 op set needs the conversion/ tree's renames (Convert/Greater/Select/
 ScatterUpdate/RoPE/SoftMax/MaxPool/Gather/MemPermute/...). 19 suites
-green, fmt clean, zeolite blob sha256 795525b2…c96 unchanged.=======
+green, fmt clean, zeolite blob sha256 795525b2…c96 unchanged.
 
 ## Stage 28-zdec3 (2026-12-01, branch stage28-zdec3) — THE CONCAT BUFFERIZE + THE PER-AXES CANONICALIZER: zdec2 CROSSES OneShotBufferize AND ENTERS THE VPURT.Task GRAPH; the workloads split verified net-equivalent on zdec2's own dumps — docs/vpux-zdec3-report.md
 
@@ -3165,7 +3165,6 @@ AdjustMemorySpaceForSHVOps, the same owner gqa-rot blocks on).
   795525b2..c96 unchanged, goldens untouched. ALSO: the unresolved
   conflict markers the stage28-zdec2 merge left in this file removed
   (both stage entries kept).
-<<<<<<< HEAD
 ## stage29-zdec5 (2026-12-01, branch stage29-zdec5) — the res-chain collapse: zdec2's ConvertIEToVPUNCE-entry state is FORM-IDENTICAL to the reference; the emission probe reaches the DPU serializer (docs/vpux-zdec5-report.md)
 
 - **THE MISSION'S BISECT CORRECTION**: every dumped member 460-501
@@ -3215,7 +3214,7 @@ AdjustMemorySpaceForSHVOps, the same owner gqa-rot blocks on).
 - Gates: m4 + rope BYTE GATES IDENTICAL after every increment; all
   954 tests green, fmt clean, `zeolite blob` sha256 795525b2..c96
   unchanged, goldens untouched.
-=======
+
 ## stage29-gqa3 (2026-12-01, branch stage29-gqa3) — the members-165-240 fold family + the walk to the emission (docs/vpux-gqa3-report.md)
 
 - **FusePermuteCasts + FuseMemPermAndPermCast** (permute_cast.cpp:60-91
@@ -3253,4 +3252,68 @@ AdjustMemorySpaceForSHVOps, the same owner gqa-rot blocks on).
 - Gates: m4 + rope FULL-BLOB BYTE GATES IDENTICAL after every
   increment; all 955 tests green; fmt clean; `zeolite blob` sha256
   795525b2..c96 unchanged; goldens untouched.
->>>>>>> stage29-gqa3
+
+## stage30-zdec6 (2026-12-01, branch stage30-zdec6) — THE NCEEltwise DPU serializer + the workload MPE-mode selection: THE zdec2 BLOB EMITS (the first full-blob diff); the compile-perf gate PASSES (docs/vpux-zdec6-report.md)
+
+- **THE WORKLOAD MPE-MODE SELECTION** (split_nce_ops_onto_workloads.rs):
+  getNCEHeuristicMPEMode's per-op interface models replace the
+  always-CUBOID_16x16 stamp — getMpeModeForConv (nce_utils.cpp:43-61)
+  with the PAIR tie-break (the costs land in std::pair<double,
+  MPEMode> and min_element compares pairs → a cost tie picks the
+  smallest enum 16x16=3 < 8x16=4 < 4x16=5, attributes.td:224-240);
+  NCEEltwise → Cuboid8MpeModeModel, pools → Cuboid16MpeModeModel
+  (NPU37XX nce_op_interfaces.cpp:17-24, 73-74). Corpus-pinned on
+  zdec2's all-23 refdump mpe modes while holding m4/mnist at their
+  byte-gated values.
+- **THE NCEEltwise DPU SERIALIZER** (task_sections.rs): task_type 4
+  rides the 1x1-conv generator + the eltwise register deltas, every
+  word pinned by the golden's 4 Add tasks — tensor_start = A>>4
+  (dpu.cpp:60-66), elops_wload + elop_operation (expand_dpu_config_
+  invariant_idu.cpp:217-223, :327-338), act_offset[0] = 0, wt_offset =
+  0, elop_scale a=b=1, ppe_scale_ctrl = 3 + ppe_fp_scale = 1.0f
+  (configureFpPPE's ELTWISE class), the variant weight words
+  (dpu.cpp:242-249: weight_start = B>>4, weight_size = A's element
+  count, weight_num = z). THE STATIC-0 wt_offset for EVERY task (no
+  rela section patches the DPU invariant in any golden — the KG data
+  resolves via the variant's weight_start) + THE MAXPOOL INT-ROUND
+  NONE=3 (expand_dpu_config_invariant_ppe.cpp:199-201 → ppe_scale
+  0x00010c00 on every golden maxpool). The emitter consumes the
+  stamped mpe_mode (odu nthw + variant offset_addr nthw_ntk,
+  configureDataReuse + buildIDUNthwNtk) + the GatherDMA/PermuteDMA
+  arms in nce_operand_addr (the embedding-gather chains).
+- **THE PAGE-GATED DPU VARIANT CHAIN**: the next_sram_job link breaks
+  at the WLM page boundary (enumerateAndChainOperations' chainKey
+  (TaskType, tileIdx, listIdx), convert_VPUIP_to_VPUMI40XX.cpp:76-84)
+  — the golden zdec2's 6 chains; the single-page m4/mnist form
+  unchanged.
+- **THE zdec2 vpux-diff** (the first full-blob diff, 791496 vs 852248
+  B): MetadataSection, both symtabs, both strtabs, metadata.cmx, the
+  CMX workspace SIZE, PlatformInfo, nnrt_config, both notes,
+  compiler.hash, compatibility_string ALL OK; the DPU sections at the
+  golden's EXACT extents with every register FORM byte-correct — the
+  remainder is the CMX allocation (acts 0xc0000-class vs golden
+  0x18000-class), the barrier/task ORDER (the maxpool/expand-conv
+  swap at slots 2/3 + 13/14; 56 vs 49 barriers), the WLM page
+  structure (workItem 256 vs 1600 — WlmLegalizeSplitGraphToPages +
+  the page assignment), the SW.Kernel coverage (13 vs 21 — the
+  isLegalAndBeneficialConvertToDMA cost model: 8 MemPermutes run as
+  SW in the reference, as NNDMA in ours; UnrollSwKernel itself is a
+  provable NO-OP on our single-run-per-task form) and the constant
+  content band. The DEB-vs-developer 64-byte attribution note applies
+  to the remaining last-mile diffs.
+- **THE COMPILE-PERF GATE PASSES**: median 0.039-0.100 s vs the
+  reference's 0.103 s = ratio 0.38-0.97 (≤ 1.2) — the enabler: the CSE
+  key's Bytes fingerprint (the old key Debug-formatted the whole
+  ~600 KB const payload per op per pass, ~25 ms per CSE run;
+  equivalence is decided by the exact attr compare, so the payload
+  rides a deterministic hash).
+- **THE CONCURRENT-AGENT CORPUS INCIDENT**: the shared corpus input
+  zattn-m4.xml was overwritten mid-session with an ELF blob (7808 B —
+  the `one-dma.blob` size class) by a concurrent session's misdirected
+  write; RESTORED to the manifest's pinned sha256 38746a5da204…
+  747ef477 via the deterministic zoracle_attn 2 generator (xml+bin
+  hashes verified). The unresolved merge markers the stage29 merges
+  left in this file were also resolved (both stage entries kept).
+- Gates: m4 + rope FULL-BLOB BYTE GATES IDENTICAL after every commit;
+  all 967 tests green; fmt clean; `zeolite blob` sha256
+  795525b2..c96 unchanged; goldens untouched (read-only).
