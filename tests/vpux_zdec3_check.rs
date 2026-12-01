@@ -218,12 +218,15 @@ fn zdec2_nce_workloads_match_the_reference_dump_extents() {
             full_extent += 1;
         }
     }
-    // 21 NCE ops today (the 2 MaxPools remain VPU.MaxPool on the
-    // substrate — the IE-tail pv-chain divergence, the recorded
-    // remainder; the reference has 23)
+    // GQA2 RECONCILE: 23 NCE ops — the reference's OWN count (the
+    // stage28-zdec3 pin's 21 recorded the 2 unconverted MaxPools as
+    // the divergence; the plain-IE.MaxPool MaxPoolToNCE root — the
+    // reference's convert_IE_to_VPU_NCE_strategy.cpp:80,120 — converts
+    // them, dump-proven by zdec2.BEFORE.ir's own VPU.NCE.MaxPool
+    // products)
     assert_eq!(
-        nce, 21,
-        "the DefaultHW-exit NCE count (the recorded divergence)"
+        nce, 23,
+        "the DefaultHW-exit NCE count (the reference's own)"
     );
     assert_eq!(
         full_extent, nce,

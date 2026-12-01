@@ -110,6 +110,14 @@ fn stages() -> Vec<(&'static str, Box<dyn Pass>)> {
         // Convolution)
         ("07b-canon-postbatchop", Box::new(CanonicalizerPass)),
         ("08-convert-precision-to-fp", Box::new(ConvertPrecisionToFPPass::default())),
+        // GQA2 RECONCILE: member 89 — ConvertPrecisionToI32 (the si64 ->
+        // si32 boundary; runs on every entry in the reference's
+        // pipeline — the gqa-rot seqlens chain is the corpus carrier,
+        // dump-pinned gqa-i32-AFTER.ir; a no-op on the i64-free entries)
+        (
+            "08b2-convert-precision-to-i32",
+            Box::new(zeolite::vpux::passes::convert_precision_to_i32::ConvertPrecisionToI32Pass),
+        ),
         // MNIST2 RECONCILE: IE member 90 — the net-user-type boundary
         // restoration (fires only on mnist: the f32 input/output pair)
         (
@@ -125,6 +133,14 @@ fn stages() -> Vec<(&'static str, Box<dyn Pass>)> {
         ),
         ("11-convert-shape-to-4d", Box::new(ConvertShapeTo4DPass::default())),
         ("12-canon-prelowprecision", Box::new(CanonicalizerPass)),
+        // GQA2 RECONCILE: member 139 — FuseScale (the SDPA scale
+        // Multiply folds into the qk conv's static_scale; runs on
+        // every entry — the corpus carrier is gqa-rot,
+        // dump-pinned gqa-fusescale-BEFORE.ir; a no-op elsewhere)
+        (
+            "12b-fuse-scale",
+            Box::new(zeolite::vpux::passes::fuse_scale::FuseScalePass),
+        ),
         (
             "13-convert-shape-to-4d-late",
             Box::new(ConvertShapeTo4DPass {
@@ -142,6 +158,16 @@ fn stages() -> Vec<(&'static str, Box<dyn Pass>)> {
         // rewriter executor's fuse-activation-ops set — the mnist ReLUs
         // become post_op = #IE.Relu<> on the bias-folded convs)
         ("13c-canon-member-144", Box::new(CanonicalizerPass)),
+        // GQA2 RECONCILE: member 145 — ResolveScatterUpdateByTranspose
+        // (the axis-2 KV-cache scatters rewrite to the axis-0 form;
+        // runs on every entry — the corpus carrier is gqa-rot,
+        // dump-pinned gqa-scatter-BEFORE/AFTER.ir)
+        (
+            "13c5-resolve-scatter-update-by-transpose",
+            Box::new(
+                zeolite::vpux::passes::resolve_scatter_update_by_transpose::ResolveScatterUpdateByTransposePass,
+            ),
+        ),
         (
             "13d-fuse-activation-ops",
             Box::new(zeolite::vpux::passes::fuse_activation_ops::FuseActivationOpsPass),

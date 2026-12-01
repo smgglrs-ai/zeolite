@@ -227,6 +227,18 @@ impl StrategyTargets {
                 },
             ),
         );
+        // GQA2 RECONCILE: the plain IE.MaxPool root (the reference's
+        // own addDynamicallyLegalOp<IE::MaxPoolOp> — the ConvertMemPer
+        // muteToOp products on gqa-rot)
+        target.add_dynamic_op(
+            OpName::new("IE", "MaxPool"),
+            Box::new(
+                |c, op, _| match vpu_is::nce_max_pool_is_supported_ie(c, op, true, true) {
+                    Ok(b) => !b,
+                    Err(_) => false,
+                },
+            ),
+        );
         target.add_dynamic_op(
             IE_AVG_POOL(),
             Box::new(|c, op, _| {
@@ -696,18 +708,22 @@ fn transpose_output(
     Ok(ctx.op(reshape_op).results[0])
 }
 
-/// `MaxPoolToNCE` (convert_IE_to_VPU_NCE.cpp:615-688).
-struct MaxPoolToNCE;
+/// `MaxPoolToNCE` (convert_IE_to_VPU_NCE.cpp:615-688 — the pattern
+/// roots IE.MaxPoolOp; this substrate additionally roots the MaxPool8
+/// variant the mnist import produces, the same conversion body).
+struct MaxPoolToNCE {
+    root: OpName,
+}
 
 impl ConversionPattern for MaxPoolToNCE {
     fn name(&self) -> &'static str {
         "MaxPoolToNCE"
     }
     fn reference(&self) -> &'static str {
-        "conversion/passes/IE2VPU/convert_IE_to_VPU_NCE.cpp:615-688"
+        "conversion/passes/IE2VPU/convert_IE_to_VPU_NCE.cpp:615-688 + NPU37XX/conversion/impl/convert_IE_to_VPU_NCE_strategy.cpp:80,120"
     }
     fn root_op(&self) -> Option<OpName> {
-        Some(IE_MAX_POOL())
+        Some(self.root.clone())
     }
     fn match_and_rewrite(
         &self,
@@ -775,7 +791,12 @@ fn pool_to_nce(
     // The AveragePool new-format avgFactor folding (:734-757) is
     // new-format-only — dead on the 40XX legacy resolution.
     let out_ty = ctx.value(od.results[0]).ty.clone();
-    let kernel = int_array(ctx, op, "kernel");
+    // IE.MaxPoolOp carries kernel_size; the MaxPool8 import form
+    // carries kernel — both spell the same array
+    let mut kernel = int_array(ctx, op, "kernel");
+    if kernel.is_empty() {
+        kernel = int_array(ctx, op, "kernel_size");
+    }
     let strides = int_array(ctx, op, "strides");
     let mut pad = int_array(ctx, op, "pads_begin");
     pad.extend(int_array(ctx, op, "pads_end"));
@@ -1013,7 +1034,12 @@ impl Pass for ConvertIEToVPUNCEPass {
                 // addPatterns :78-85 order
                 Box::new(ConvToNCE),
                 Box::new(DepthConvToNCE),
-                Box::new(MaxPoolToNCE),
+                Box::new(MaxPoolToNCE {
+                    root: IE_MAX_POOL(),
+                }),
+                Box::new(MaxPoolToNCE {
+                    root: OpName::new("IE", "MaxPool"),
+                }),
                 Box::new(AveragePoolToNCE),
                 Box::new(PermuteQuantizeToNCEPermute),
                 Box::new(MatMulToNCE),

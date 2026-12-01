@@ -134,6 +134,53 @@ pub(crate) fn try_fold(ctx: &mut IrContext, op: OpId) -> Result<bool, String> {
         }
         // convert.cpp:59-68
         "IE.Convert" => {
+            // GQA2 RECONCILE: IE.ConvertOp carries mlir's CastOpInterface
+            // (IE/ops/data_type.td:24) — the interface's built-in identity
+            // fold (mlir/lib/Interfaces/CastInterfaces.cpp, registered
+            // through hasFolder=1) removes IDENTITY casts — plus the
+            // IE-specific FuseConverts chain pattern (below). The
+            // reference's member-89 ConvertPrecisionToI32 leaves
+            // Convert(Convert(seqlens,si64),si32) pairs that EXACTLY these
+            // folds collapse at the member-94 canonicalizer (dump-pinned:
+            // gqa-i32-AFTER.ir carries the pair, the member-96 CSE AFTER
+            // carries neither).
+            let input = ctx.op(op).operands[0];
+            let out_ty = ctx.value(results[0]).ty.clone();
+            // the identity fold: in == out -> the input
+            if ctx.value(input).ty == out_ty {
+                ctx.replace_all_uses_with(results[0], input);
+                ctx.erase_op(op);
+                return Ok(true);
+            }
+            // the chain fold: FuseConverts (IE/rewriters/convert.td:16-22,
+            // registered as "fuse-converts" through
+            // registerConvertOpRewriters — convert.cpp:56) —
+            // Convert(Convert(x, t1), t2) -> Convert(x, t2), no type
+            // guard (the DRR pattern's own form; dump-pinned on the
+            // member-89 pair Convert(seqlens,si64)+Convert(->si32) and
+            // the Add_557 si64->f16 chain, both gone by member 96)
+            if let Some(def) = ctx.defining_op(input) {
+                if ctx.op(def).name == OpName::new("IE", "Convert") {
+                    let inner_input = ctx.op(def).operands[0];
+                    let dst = ctx.get_attr(op, "dst_elem_type").cloned();
+                    let loc = ctx.op(op).loc.clone().unwrap_or_default();
+                    let collapsed = crate::vpux::ir::create_op_at(
+                        ctx,
+                        OpName::new("IE", "Convert"),
+                        vec![inner_input],
+                        vec![out_ty],
+                        Some(loc),
+                        InsertPos::Before(op),
+                    );
+                    if let Some(d) = dst {
+                        ctx.set_attr(collapsed, "dst_elem_type", d);
+                    }
+                    let new_v = ctx.op(collapsed).results[0];
+                    ctx.replace_all_uses_with(results[0], new_v);
+                    ctx.erase_op(op);
+                    return Ok(true);
+                }
+            }
             if let Some(folded) =
                 fold_const_declare(ctx, op, ctx.value(results[0]).ty.clone(), "convert")
             {

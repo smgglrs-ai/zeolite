@@ -483,6 +483,13 @@ fn bufferize_one(ctx: &mut IrContext, op: OpId) -> Result<(), PassError> {
             "Convolution" | "MemPermute" | "SoftMax" | "Swish" | "Multiply" | "ReLU" | "MaxPool8"
             | "MaxPool",
         ) => bufferize_sw_layer_op(ctx, op, &PassContext::default()),
+        // GQA2 RECONCILE: bufferize_sw_ops_interface.cpp:443 —
+        // VPU::ScatterUpdateOp::attachInterface<SoftwareLayerOpBuffer
+        //izeModel> (the builtin_ScatterUpdate SW kernel); :452 Greater,
+        // :492 Select (the mask chain's SW kernels)
+        ("VPU", "ScatterUpdate" | "Greater" | "Select") => {
+            bufferize_sw_layer_op(ctx, op, &PassContext::default())
+        }
         // bufferize_vpu_ops_interface.cpp:137-147 — VPU.CopyOp: one
         // output buffer, VPUIP.Copy over the bufferized input
         ("VPU", "Copy") => {

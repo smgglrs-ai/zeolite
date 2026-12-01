@@ -38,6 +38,12 @@ use crate::vpux::passes::{Pass, PassContext, PassError};
 /// vpux::benefitHigh = 3 (utils/passes.cpp:19).
 const BENEFIT_HIGH: u32 = 3;
 
+// GQA2 RECONCILE: the shared convert_op_types.cpp machinery
+// (setupConvertPrecision / ConvertOpTypes / ConvertFuncSignature /
+// RemoveDuplicatingConvert / runConvertPrecision) is now pub(crate) —
+// convert_precision_to_i32.rs (member 89, the si64->si32 boundary) is
+// the second consumer of the same 1:1 translation. No behavior change.
+
 /// IE/utils/convert_op_types.cpp:171-185 — the `convert` materializer
 /// both source and target hooks share: createOrFold<IE::ConvertOp> at
 /// appendLoc(getValueLocation(input), "converted_to_{dstElem}").
@@ -66,7 +72,7 @@ fn convert_materializer() -> MatFn {
 
 /// setupConvertPrecision (convert_op_types.cpp:168-170): the type
 /// conversion is changeElemType(elemTypeConversionCb(elemType)).
-fn setup_convert_precision(
+pub(crate) fn setup_convert_precision(
     id: usize,
     elem_cb: impl Fn(ElemType) -> ElemType + 'static,
 ) -> TypeConverter {
@@ -96,7 +102,7 @@ fn fp16_elem(elem: ElemType) -> ElemType {
 
 /// ConvertOpTypes (convert_op_types.cpp:24-63) — the match-any
 /// clone-and-retype pattern (MatchAnyOpTypeTag, benefitHigh).
-struct ConvertOpTypes;
+pub(crate) struct ConvertOpTypes;
 
 impl ConversionPattern for ConvertOpTypes {
     fn name(&self) -> &'static str {
@@ -135,7 +141,7 @@ impl ConversionPattern for ConvertOpTypes {
 /// mechanics reduce to for a single function with no preserved args; the
 /// function RESULT types live on func.return's operands, converted by
 /// ConvertOpTypes).
-struct ConvertFuncSignature;
+pub(crate) struct ConvertFuncSignature;
 
 impl ConversionPattern for ConvertFuncSignature {
     fn name(&self) -> &'static str {
@@ -170,7 +176,10 @@ impl ConversionPattern for ConvertFuncSignature {
 /// RemoveDuplicatingConvert (convert_op_types.cpp:134-160) — merge
 /// identical (input, output type) Converts, keeping the earliest in the
 /// block.
-fn remove_duplicating_convert(ctx: &mut IrContext, block: crate::vpux::ir::BlockId) -> bool {
+pub(crate) fn remove_duplicating_convert(
+    ctx: &mut IrContext,
+    block: crate::vpux::ir::BlockId,
+) -> bool {
     let ops = ctx.walk_block(block);
     let mut converts: Vec<OpId> = ops
         .into_iter()
@@ -212,7 +221,7 @@ fn remove_duplicating_convert(ctx: &mut IrContext, block: crate::vpux::ir::Block
 /// runConvertPrecision (convert_op_types.cpp:200-226 + the
 /// runConvertOpTypes body): partial conversion over the MODULE with the
 /// two patterns, then the greedy dedup cleanup.
-fn run_convert_precision(
+pub(crate) fn run_convert_precision(
     module: &mut IrContext,
     converter: TypeConverter,
     target: ConversionTarget,

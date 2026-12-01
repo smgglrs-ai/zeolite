@@ -157,16 +157,19 @@
 07-batch-op-processing: IE.Add=4 IE.AffineReshape=10 IE.FullyConnected=13 IE.Gather=1 IE.MatMul=4 IE.Multiply=2 IE.Reshape=12 IE.RoPE=4 IE.SoftMax=2 IE.Split=2 IE.Swish=2 IE.Transpose=6 const.Declare=16 
 07b-canon-postbatchop: IE.Add=4 IE.AffineReshape=20 IE.FullyConnected=17 IE.Gather=1 IE.Multiply=2 IE.RoPE=4 IE.SoftMax=2 IE.Split=2 IE.Swish=2 IE.Transpose=6 const.Declare=16 
 08-convert-precision-to-fp: IE.Add=4 IE.AffineReshape=20 IE.FullyConnected=17 IE.Gather=1 IE.Multiply=2 IE.RoPE=4 IE.SoftMax=2 IE.Split=2 IE.Swish=2 IE.Transpose=6 const.Declare=16 
-08c-use-user-precision: IE.Add=4 IE.AffineReshape=20 IE.FullyConnected=17 IE.Gather=1 IE.Multiply=2 IE.RoPE=4 IE.SoftMax=2 IE.Split=2 IE.Swish=2 IE.Transpose=6 const.Declare=16 
+08b2-convert-precision-to-i32: IE.Add=4 IE.AffineReshape=20 IE.FullyConnected=17 IE.Gather=1 IE.Multiply=2 IE.RoPE=4 IE.SoftMax=2 IE.Split=2 IE.Swish=2 IE.Transpose=6 const.Declare=18 
+08c-use-user-precision: IE.Add=4 IE.AffineReshape=20 IE.FullyConnected=17 IE.Gather=1 IE.Multiply=2 IE.RoPE=4 IE.SoftMax=2 IE.Split=2 IE.Swish=2 IE.Transpose=6 const.Declare=18 
 08b-canon-preconversion: IE.Add=4 IE.AffineReshape=20 IE.FullyConnected=17 IE.Gather=1 IE.Multiply=2 IE.RoPE=4 IE.SoftMax=2 IE.Split=2 IE.Swish=2 IE.Transpose=6 const.Declare=16 
 09-cse: IE.Add=4 IE.AffineReshape=20 IE.FullyConnected=17 IE.Gather=1 IE.Multiply=2 IE.RoPE=4 IE.SoftMax=2 IE.Split=2 IE.Swish=2 IE.Transpose=6 const.Declare=15 
 10-convert-matmul-to-conv: IE.Add=4 IE.AffineReshape=20 IE.FullyConnected=17 IE.Gather=1 IE.Multiply=2 IE.RoPE=4 IE.SoftMax=2 IE.Split=2 IE.Swish=2 IE.Transpose=6 const.Declare=15 
 10b-convert-fc-to-conv: IE.Add=4 IE.AffineReshape=20 IE.Convolution=17 IE.Gather=1 IE.Multiply=2 IE.Reshape=38 IE.RoPE=4 IE.SoftMax=2 IE.Split=2 IE.Swish=2 IE.Transpose=6 const.Declare=15 
 11-convert-shape-to-4d: IE.Add=4 IE.AffineReshape=20 IE.Convolution=17 IE.Gather=1 IE.Multiply=2 IE.Reshape=58 IE.RoPE=4 IE.SoftMax=2 IE.Split=2 IE.Swish=2 IE.Transpose=6 const.Declare=15 
 12-canon-prelowprecision: IE.Add=4 IE.AffineReshape=51 IE.Convolution=17 IE.Gather=1 IE.Multiply=2 IE.RoPE=4 IE.SoftMax=2 IE.Split=2 IE.Swish=2 IE.Transpose=6 const.Declare=15 
+12b-fuse-scale: IE.Add=4 IE.AffineReshape=51 IE.Convolution=17 IE.Gather=1 IE.Multiply=2 IE.RoPE=4 IE.SoftMax=2 IE.Split=2 IE.Swish=2 IE.Transpose=6 const.Declare=15 
 13-convert-shape-to-4d-late: IE.Add=4 IE.AffineReshape=51 IE.Convolution=17 IE.Gather=1 IE.Multiply=2 IE.RoPE=4 IE.SoftMax=2 IE.Split=2 IE.Swish=2 IE.Transpose=6 const.Declare=15 
 13b-convert-to-scale-shift: IE.Add=4 IE.AffineReshape=51 IE.Convolution=17 IE.Gather=1 IE.Multiply=2 IE.RoPE=4 IE.SoftMax=2 IE.Split=2 IE.Swish=2 IE.Transpose=6 const.Declare=15 
 13c-canon-member-144: IE.Add=4 IE.AffineReshape=51 IE.Convolution=17 IE.Gather=1 IE.Multiply=2 IE.RoPE=4 IE.SoftMax=2 IE.Split=2 IE.Swish=2 IE.Transpose=6 const.Declare=15 
+13c5-resolve-scatter-update-by-transpose: IE.Add=4 IE.AffineReshape=51 IE.Convolution=17 IE.Gather=1 IE.Multiply=2 IE.RoPE=4 IE.SoftMax=2 IE.Split=2 IE.Swish=2 IE.Transpose=6 const.Declare=15 
 13d-fuse-activation-ops: IE.Add=4 IE.AffineReshape=51 IE.Convolution=17 IE.Gather=1 IE.Multiply=2 IE.RoPE=4 IE.SoftMax=2 IE.Split=2 IE.Swish=2 IE.Transpose=6 const.Declare=15 
 13e-convert-batched-layer-to-1n: IE.Add=4 IE.AffineReshape=51 IE.Convolution=17 IE.Gather=1 IE.Multiply=2 IE.RoPE=4 IE.SoftMax=2 IE.Split=2 IE.Swish=2 IE.Transpose=40 const.Declare=15 
 14-propagate-affine-reshape: IE.Add=4 IE.AffineReshape=35 IE.Convolution=17 IE.Gather=1 IE.Multiply=2 IE.RoPE=4 IE.SoftMax=2 IE.Split=2 IE.Swish=2 IE.Transpose=40 const.Declare=15 
@@ -199,14 +202,14 @@
 23p-mem-permute-processing: IE.Add=4 IE.AffineReshape=47 IE.Concat=2 IE.Convolution=17 IE.Expand=2 IE.Gather=1 IE.MemPermute=4 IE.Multiply=2 IE.PermuteCast=33 IE.RoPE=4 IE.ShapeCast=11 IE.SoftMax=2 IE.Split=2 IE.Swish=2 const.Declare=16 
 23q-convert-mem-permute-to-op: IE.Add=4 IE.AffineReshape=47 IE.Concat=2 IE.Convolution=17 IE.Expand=2 IE.Gather=1 IE.MaxPool=2 IE.MemPermute=2 IE.Multiply=2 IE.PermuteCast=37 IE.RoPE=4 IE.ShapeCast=11 IE.SoftMax=2 IE.Split=2 IE.Swish=2 const.Declare=16 
 23r-canon-exit: IE.Add=4 IE.AffineReshape=47 IE.Concat=2 IE.Convolution=17 IE.Expand=2 IE.Gather=1 IE.MaxPool=2 IE.MemPermute=2 IE.Multiply=2 IE.PermuteCast=37 IE.RoPE=4 IE.ShapeCast=11 IE.SoftMax=2 IE.Split=2 IE.Swish=2 const.Declare=16 
-24-convert-ie-to-vpu-nce: IE.AffineReshape=47 IE.Concat=2 IE.Expand=2 IE.Gather=1 IE.MaxPool=2 IE.MemPermute=2 IE.Multiply=2 IE.PermuteCast=37 IE.RoPE=4 IE.ShapeCast=11 IE.SoftMax=2 IE.Split=2 IE.Swish=2 VPU.NCEConvolution=17 VPU.NCEEltwise=4 const.Declare=33 
-25-convert-layers-to-vpu: VPU.AffineReshape=47 VPU.Concat=2 VPU.Expand=2 VPU.Gather=1 VPU.MaxPool=2 VPU.MemPermute=2 VPU.Multiply=2 VPU.NCEConvolution=17 VPU.NCEEltwise=4 VPU.PermuteCast=37 VPU.RoPE=4 VPU.ShapeCast=11 VPU.SoftMax=2 VPU.Split=2 VPU.Swish=2 const.Declare=33 
-26-vpu-default-hw-prefix-skip: VPU.AffineReshape=47 VPU.Concat=2 VPU.Convert=1 VPU.Copy=80 VPU.Expand=2 VPU.GatherDMA=1 VPU.MaxPool=2 VPU.MemPermute=2 VPU.Multiply=2 VPU.NCEConvolution=17 VPU.NCEEltwise=4 VPU.PermuteCast=37 VPU.Reshape=2 VPU.RoPE=4 VPU.ShapeCast=11 VPU.SoftMax=2 VPU.Split=2 VPU.Swish=2 const.Declare=33 
-27-one-shot-bufferize-vpu2vpuip: VPUIP.ConcatView=2 VPUIP.Copy=90 VPUIP.DPUTask=21 VPUIP.Expand=2 VPUIP.GatherDMA=1 VPUIP.GenericReshape=49 VPUIP.NCEClusterTask=21 VPUIP.PermuteCast=37 VPUIP.SW.Kernel=15 VPUIP.ShapeCast=11 VPUIP.SubView=8 VPUIP.SwKernelRun=15 VPURT.SWRunTime=1 builtin.module=1 const.Declare=33 memref.alloc=127 
-28-add-buffers-for-net-results: VPUIP.ConcatView=2 VPUIP.Copy=91 VPUIP.DPUTask=21 VPUIP.Expand=2 VPUIP.GatherDMA=1 VPUIP.GenericReshape=49 VPUIP.NCEClusterTask=21 VPUIP.PermuteCast=37 VPUIP.SW.Kernel=15 VPUIP.ShapeCast=11 VPUIP.SubView=8 VPUIP.SwKernelRun=15 VPURT.SWRunTime=1 builtin.module=1 const.Declare=33 memref.alloc=127 
-29-canonicalizer: VPUIP.ConcatView=2 VPUIP.Copy=91 VPUIP.DPUTask=21 VPUIP.Expand=2 VPUIP.GatherDMA=1 VPUIP.GenericReshape=49 VPUIP.NCEClusterTask=21 VPUIP.PermuteCast=37 VPUIP.SW.Kernel=15 VPUIP.ShapeCast=11 VPUIP.SubView=8 VPUIP.SwKernelRun=15 VPURT.SWRunTime=1 builtin.module=1 const.Declare=32 memref.alloc=127 
-30-async-scheduling: VPUIP.ConcatView=2 VPUIP.Copy=91 VPUIP.DPUTask=21 VPUIP.Expand=2 VPUIP.GatherDMA=1 VPUIP.GenericReshape=69 VPUIP.NCEClusterTask=21 VPUIP.PermuteCast=46 VPUIP.SW.Kernel=15 VPUIP.ShapeCast=14 VPUIP.SubView=8 VPUIP.SwKernelRun=15 VPURT.SWRunTime=1 async.await=1 async.execute=130 async.yield=130 builtin.module=1 const.Declare=32 memref.alloc=127 
-31-convert-async-ops-to-tasks: VPUIP.ConcatView=2 VPUIP.Copy=91 VPUIP.DPUTask=21 VPUIP.Expand=2 VPUIP.GatherDMA=1 VPUIP.GenericReshape=69 VPUIP.NCEClusterTask=21 VPUIP.PermuteCast=46 VPUIP.SW.Kernel=15 VPUIP.ShapeCast=14 VPUIP.SubView=8 VPUIP.SwKernelRun=15 VPURT.DeclareVirtualBarrier=130 VPURT.SWRunTime=1 VPURT.Task=128 builtin.module=1 const.Declare=32 memref.alloc=127 
+24-convert-ie-to-vpu-nce: IE.AffineReshape=47 IE.Concat=2 IE.Expand=2 IE.Gather=1 IE.MemPermute=2 IE.Multiply=2 IE.PermuteCast=37 IE.RoPE=4 IE.ShapeCast=11 IE.SoftMax=2 IE.Split=2 IE.Swish=2 VPU.NCEConvolution=17 VPU.NCEEltwise=4 VPU.NCEMaxPool=2 const.Declare=33 
+25-convert-layers-to-vpu: VPU.AffineReshape=47 VPU.Concat=2 VPU.Expand=2 VPU.Gather=1 VPU.MemPermute=2 VPU.Multiply=2 VPU.NCEConvolution=17 VPU.NCEEltwise=4 VPU.NCEMaxPool=2 VPU.PermuteCast=37 VPU.RoPE=4 VPU.ShapeCast=11 VPU.SoftMax=2 VPU.Split=2 VPU.Swish=2 const.Declare=33 
+26-vpu-default-hw-prefix-skip: VPU.AffineReshape=47 VPU.Concat=2 VPU.Convert=1 VPU.Copy=84 VPU.Expand=2 VPU.GatherDMA=1 VPU.MemPermute=2 VPU.Multiply=2 VPU.NCEConvolution=17 VPU.NCEEltwise=4 VPU.NCEMaxPool=2 VPU.PermuteCast=37 VPU.Reshape=2 VPU.RoPE=4 VPU.ShapeCast=11 VPU.SoftMax=2 VPU.Split=2 VPU.Swish=2 const.Declare=33 
+27-one-shot-bufferize-vpu2vpuip: VPUIP.ConcatView=2 VPUIP.Copy=94 VPUIP.DPUTask=23 VPUIP.Expand=2 VPUIP.GatherDMA=1 VPUIP.GenericReshape=49 VPUIP.NCEClusterTask=23 VPUIP.PermuteCast=37 VPUIP.SW.Kernel=13 VPUIP.ShapeCast=11 VPUIP.SubView=8 VPUIP.SwKernelRun=13 VPURT.SWRunTime=1 builtin.module=1 const.Declare=33 memref.alloc=131 
+28-add-buffers-for-net-results: VPUIP.ConcatView=2 VPUIP.Copy=95 VPUIP.DPUTask=23 VPUIP.Expand=2 VPUIP.GatherDMA=1 VPUIP.GenericReshape=49 VPUIP.NCEClusterTask=23 VPUIP.PermuteCast=37 VPUIP.SW.Kernel=13 VPUIP.ShapeCast=11 VPUIP.SubView=8 VPUIP.SwKernelRun=13 VPURT.SWRunTime=1 builtin.module=1 const.Declare=33 memref.alloc=131 
+29-canonicalizer: VPUIP.ConcatView=2 VPUIP.Copy=95 VPUIP.DPUTask=23 VPUIP.Expand=2 VPUIP.GatherDMA=1 VPUIP.GenericReshape=49 VPUIP.NCEClusterTask=23 VPUIP.PermuteCast=37 VPUIP.SW.Kernel=13 VPUIP.ShapeCast=11 VPUIP.SubView=8 VPUIP.SwKernelRun=13 VPURT.SWRunTime=1 builtin.module=1 const.Declare=32 memref.alloc=131 
+30-async-scheduling: VPUIP.ConcatView=2 VPUIP.Copy=95 VPUIP.DPUTask=23 VPUIP.Expand=2 VPUIP.GatherDMA=1 VPUIP.GenericReshape=69 VPUIP.NCEClusterTask=23 VPUIP.PermuteCast=46 VPUIP.SW.Kernel=13 VPUIP.ShapeCast=14 VPUIP.SubView=8 VPUIP.SwKernelRun=13 VPURT.SWRunTime=1 async.await=1 async.execute=134 async.yield=134 builtin.module=1 const.Declare=32 memref.alloc=131 
+31-convert-async-ops-to-tasks: VPUIP.ConcatView=2 VPUIP.Copy=95 VPUIP.DPUTask=23 VPUIP.Expand=2 VPUIP.GatherDMA=1 VPUIP.GenericReshape=69 VPUIP.NCEClusterTask=23 VPUIP.PermuteCast=46 VPUIP.SW.Kernel=13 VPUIP.ShapeCast=14 VPUIP.SubView=8 VPUIP.SwKernelRun=13 VPURT.DeclareVirtualBarrier=134 VPURT.SWRunTime=1 VPURT.Task=132 builtin.module=1 const.Declare=32 memref.alloc=131 
 == zattn-m4
 00-imported: IE.MatMul=1 const.Declare=1 
 00-ov-gqa-decomposition: IE.MatMul=1 const.Declare=1 
@@ -222,6 +225,7 @@
 07-batch-op-processing: IE.FullyConnected=1 const.Declare=1 
 07b-canon-postbatchop: IE.FullyConnected=1 const.Declare=1 
 08-convert-precision-to-fp: IE.FullyConnected=1 const.Declare=1 
+08b2-convert-precision-to-i32: IE.FullyConnected=1 const.Declare=1 
 08c-use-user-precision: IE.FullyConnected=1 const.Declare=1 
 08b-canon-preconversion: IE.FullyConnected=1 const.Declare=1 
 09-cse: IE.FullyConnected=1 const.Declare=1 
@@ -229,9 +233,11 @@
 10b-convert-fc-to-conv: IE.Convolution=1 IE.Reshape=2 const.Declare=1 
 11-convert-shape-to-4d: IE.Convolution=1 IE.Reshape=2 const.Declare=1 
 12-canon-prelowprecision: IE.AffineReshape=2 IE.Convolution=1 const.Declare=1 
+12b-fuse-scale: IE.AffineReshape=2 IE.Convolution=1 const.Declare=1 
 13-convert-shape-to-4d-late: IE.AffineReshape=2 IE.Convolution=1 const.Declare=1 
 13b-convert-to-scale-shift: IE.AffineReshape=2 IE.Convolution=1 const.Declare=1 
 13c-canon-member-144: IE.AffineReshape=2 IE.Convolution=1 const.Declare=1 
+13c5-resolve-scatter-update-by-transpose: IE.AffineReshape=2 IE.Convolution=1 const.Declare=1 
 13d-fuse-activation-ops: IE.AffineReshape=2 IE.Convolution=1 const.Declare=1 
 13e-convert-batched-layer-to-1n: IE.AffineReshape=2 IE.Convolution=1 IE.Transpose=2 const.Declare=1 
 14-propagate-affine-reshape: IE.AffineReshape=2 IE.Convolution=1 IE.Transpose=2 const.Declare=1 
@@ -287,6 +293,7 @@
 07-batch-op-processing: IE.RoPE=1 
 07b-canon-postbatchop: IE.RoPE=1 
 08-convert-precision-to-fp: IE.RoPE=1 
+08b2-convert-precision-to-i32: IE.RoPE=1 
 08c-use-user-precision: IE.RoPE=1 
 08b-canon-preconversion: IE.RoPE=1 
 09-cse: IE.RoPE=1 
@@ -294,9 +301,11 @@
 10b-convert-fc-to-conv: IE.RoPE=1 
 11-convert-shape-to-4d: IE.RoPE=1 
 12-canon-prelowprecision: IE.RoPE=1 
+12b-fuse-scale: IE.RoPE=1 
 13-convert-shape-to-4d-late: IE.RoPE=1 
 13b-convert-to-scale-shift: IE.RoPE=1 
 13c-canon-member-144: IE.RoPE=1 
+13c5-resolve-scatter-update-by-transpose: IE.RoPE=1 
 13d-fuse-activation-ops: IE.RoPE=1 
 13e-convert-batched-layer-to-1n: IE.RoPE=1 
 14-propagate-affine-reshape: IE.RoPE=1 
@@ -352,52 +361,59 @@
 07-batch-op-processing: IE.Add=4 IE.AffineReshape=11 IE.Convert=1 IE.Gather=2 IE.Greater=1 IE.MatMul=2 IE.Multiply=1 IE.Reshape=6 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.SoftMax=1 IE.Transpose=4 const.Declare=7 
 07b-canon-postbatchop: IE.Add=4 IE.AffineReshape=16 IE.Convert=1 IE.FullyConnected=2 IE.Gather=2 IE.Greater=1 IE.Multiply=1 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.SoftMax=1 IE.Transpose=5 const.Declare=7 
 08-convert-precision-to-fp: IE.Add=4 IE.AffineReshape=16 IE.Convert=3 IE.FullyConnected=2 IE.Gather=2 IE.Greater=1 IE.Multiply=1 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.SoftMax=1 IE.Transpose=5 const.Declare=9 
-08c-use-user-precision: IE.Add=4 IE.AffineReshape=16 IE.Convert=3 IE.FullyConnected=2 IE.Gather=2 IE.Greater=1 IE.Multiply=1 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.SoftMax=1 IE.Transpose=5 const.Declare=9 
-08b-canon-preconversion: IE.Add=4 IE.AffineReshape=16 IE.Convert=3 IE.FullyConnected=2 IE.Gather=2 IE.Greater=1 IE.Multiply=1 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.SoftMax=1 IE.Transpose=5 const.Declare=7 
-09-cse: IE.Add=4 IE.AffineReshape=16 IE.Convert=3 IE.FullyConnected=2 IE.Gather=2 IE.Greater=1 IE.Multiply=1 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.SoftMax=1 IE.Transpose=5 const.Declare=7 
-10-convert-matmul-to-conv: IE.Add=4 IE.AffineReshape=16 IE.Convert=3 IE.FullyConnected=2 IE.Gather=2 IE.Greater=1 IE.Multiply=1 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.SoftMax=1 IE.Transpose=5 const.Declare=7 
-10b-convert-fc-to-conv: IE.Add=4 IE.AffineReshape=16 IE.Convert=3 IE.Convolution=2 IE.Gather=2 IE.Greater=1 IE.Multiply=1 IE.Reshape=6 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.SoftMax=1 IE.Transpose=5 const.Declare=7 
-11-convert-shape-to-4d: IE.Add=4 IE.AffineReshape=16 IE.Convert=3 IE.Convolution=2 IE.Gather=2 IE.Greater=1 IE.Multiply=1 IE.Reshape=29 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.SoftMax=1 IE.Transpose=5 const.Declare=13 
-12-canon-prelowprecision: IE.Add=4 IE.AffineReshape=26 IE.Convert=3 IE.Convolution=2 IE.Gather=2 IE.Greater=1 IE.Multiply=1 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.SoftMax=1 IE.Transpose=5 const.Declare=7 
-13-convert-shape-to-4d-late: IE.Add=4 IE.AffineReshape=26 IE.Convert=3 IE.Convolution=2 IE.Gather=2 IE.Greater=1 IE.Multiply=1 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.SoftMax=1 IE.Transpose=5 const.Declare=7 
-13b-convert-to-scale-shift: IE.Add=4 IE.AffineReshape=26 IE.Convert=3 IE.Convolution=2 IE.Gather=2 IE.Greater=1 IE.Multiply=1 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.SoftMax=1 IE.Transpose=5 const.Declare=7 
-13c-canon-member-144: IE.Add=4 IE.AffineReshape=26 IE.Convert=3 IE.Convolution=2 IE.Gather=2 IE.Greater=1 IE.Multiply=1 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.SoftMax=1 IE.Transpose=5 const.Declare=7 
-13d-fuse-activation-ops: IE.Add=4 IE.AffineReshape=26 IE.Convert=3 IE.Convolution=2 IE.Gather=2 IE.Greater=1 IE.Multiply=1 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.SoftMax=1 IE.Transpose=5 const.Declare=7 
-13e-convert-batched-layer-to-1n: IE.Add=4 IE.AffineReshape=26 IE.Convert=3 IE.Convolution=2 IE.Gather=2 IE.Greater=1 IE.Multiply=1 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.SoftMax=1 IE.Transpose=9 const.Declare=7 
-14-propagate-affine-reshape: IE.Add=4 IE.AffineReshape=19 IE.Convert=3 IE.Convolution=2 IE.Gather=2 IE.Greater=1 IE.Multiply=1 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.SoftMax=1 IE.Transpose=9 const.Declare=7 
-14a-propagate-transpose: IE.Add=4 IE.AffineReshape=19 IE.Convert=3 IE.Convolution=2 IE.Gather=2 IE.Greater=1 IE.Multiply=1 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.SoftMax=1 IE.Transpose=9 const.Declare=7 
-15-canon-adjustlayout: IE.Add=4 IE.AffineReshape=19 IE.Convert=3 IE.Convolution=2 IE.Gather=2 IE.Greater=1 IE.Multiply=1 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.SoftMax=1 IE.Transpose=9 const.Declare=7 
-16-transpose-to-permute-cast: IE.Add=4 IE.AffineReshape=19 IE.Convert=3 IE.Convolution=2 IE.Gather=2 IE.Greater=1 IE.Multiply=1 IE.PermuteCast=9 IE.Reorder=9 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.SoftMax=1 const.Declare=7 
-17-adjust-layouts: IE.Add=4 IE.AffineReshape=19 IE.Convert=3 IE.Convolution=2 IE.Gather=2 IE.Greater=1 IE.Multiply=1 IE.PermuteCast=9 IE.Reorder=18 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.SoftMax=1 const.Declare=7 
-18-canon-postadjust: IE.Add=4 IE.AffineReshape=19 IE.Convert=3 IE.Convolution=2 IE.Gather=2 IE.Greater=1 IE.Multiply=1 IE.PermuteCast=9 IE.Reorder=18 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.SoftMax=1 const.Declare=7 
-19-optimize-reorders: IE.Add=4 IE.AffineReshape=19 IE.Convert=3 IE.Convolution=2 IE.Gather=2 IE.Greater=1 IE.Multiply=1 IE.PermuteCast=9 IE.Reorder=16 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.SoftMax=1 const.Declare=7 
-20-cse-tail: IE.Add=4 IE.AffineReshape=19 IE.Convert=3 IE.Convolution=2 IE.Gather=2 IE.Greater=1 IE.Multiply=1 IE.PermuteCast=9 IE.Reorder=16 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.SoftMax=1 const.Declare=7 
-21-canon-tail: IE.Add=4 IE.AffineReshape=19 IE.Convert=3 IE.Convolution=2 IE.Gather=2 IE.Greater=1 IE.Multiply=1 IE.PermuteCast=9 IE.Reorder=16 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.SoftMax=1 const.Declare=7 
-22-convert-reorder-to-permute-quantize: IE.Add=4 IE.AffineReshape=19 IE.Convert=3 IE.Convolution=2 IE.Gather=2 IE.Greater=1 IE.Multiply=1 IE.PermuteCast=9 IE.Reorder=16 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.SoftMax=1 const.Declare=7 
-23-convert-to-mem-permute: IE.Add=4 IE.AffineReshape=19 IE.Convert=3 IE.Convolution=2 IE.Gather=2 IE.Greater=1 IE.MemPermute=16 IE.Multiply=1 IE.PermuteCast=9 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.SoftMax=1 const.Declare=7 
-23b-canon-positioning: IE.Add=4 IE.AffineReshape=19 IE.Convert=3 IE.Convolution=2 IE.Gather=2 IE.Greater=1 IE.MemPermute=7 IE.Multiply=1 IE.PermuteCast=9 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.SoftMax=1 const.Declare=7 
-23c-propagate-mem-permute-through-softmax: IE.Add=4 IE.AffineReshape=19 IE.Convert=3 IE.Convolution=2 IE.Gather=2 IE.Greater=1 IE.MemPermute=9 IE.Multiply=1 IE.PermuteCast=9 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.SoftMax=1 const.Declare=7 
-23d-canon-positioning2: IE.Add=4 IE.AffineReshape=19 IE.Convert=3 IE.Convolution=2 IE.Gather=2 IE.Greater=1 IE.MemPermute=7 IE.Multiply=1 IE.PermuteCast=11 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.SoftMax=1 const.Declare=7 
-23d5-propagate-mem-permute-before-op: IE.Add=4 IE.AffineReshape=19 IE.Convert=3 IE.Convolution=2 IE.Gather=2 IE.Greater=1 IE.MemPermute=7 IE.Multiply=1 IE.PermuteCast=11 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.SoftMax=1 const.Declare=7 
-23e-canon-positioning3: IE.Add=4 IE.AffineReshape=19 IE.Convert=3 IE.Convolution=2 IE.Gather=2 IE.Greater=1 IE.MemPermute=7 IE.Multiply=1 IE.PermuteCast=11 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.SoftMax=1 const.Declare=7 
-23f-cse-positioning: IE.Add=4 IE.AffineReshape=19 IE.Convert=3 IE.Convolution=2 IE.Gather=2 IE.Greater=1 IE.MemPermute=7 IE.Multiply=1 IE.PermuteCast=11 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.SoftMax=1 const.Declare=7 
-23g-expand-activation-channels: IE.Add=4 IE.AffineReshape=19 IE.Concat=1 IE.Convert=3 IE.Convolution=2 IE.Expand=4 IE.Gather=2 IE.Greater=1 IE.MemPermute=7 IE.Multiply=1 IE.PermuteCast=11 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.Slice=2 IE.SoftMax=1 const.Declare=8 
-23h-canon-expansion: IE.Add=4 IE.AffineReshape=19 IE.Concat=1 IE.Convert=3 IE.Convolution=2 IE.Expand=4 IE.Gather=2 IE.Greater=1 IE.MemPermute=7 IE.Multiply=1 IE.PermuteCast=11 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.Slice=2 IE.SoftMax=1 const.Declare=8 
-23i-optimize-slice-expand: IE.Add=4 IE.AffineReshape=19 IE.Concat=1 IE.Convert=3 IE.Convolution=2 IE.Expand=4 IE.Gather=2 IE.Greater=1 IE.MemPermute=7 IE.Multiply=1 IE.PermuteCast=11 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.Slice=2 IE.SoftMax=1 const.Declare=8 
-23j-adjust-convolution-input-shape: IE.Add=4 IE.AffineReshape=19 IE.Concat=1 IE.Convert=3 IE.Convolution=2 IE.Expand=4 IE.Gather=2 IE.Greater=1 IE.MemPermute=7 IE.Multiply=1 IE.PermuteCast=11 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.Slice=2 IE.SoftMax=1 const.Declare=8 
-23j5-adjust-input-shape: IE.Add=4 IE.AffineReshape=19 IE.Concat=1 IE.Convert=3 IE.Convolution=2 IE.Expand=3 IE.Gather=2 IE.Greater=1 IE.MemPermute=7 IE.Multiply=1 IE.PermuteCast=11 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.ShapeCast=3 IE.Slice=2 IE.SoftMax=1 const.Declare=8 
-23k-canon-expansion2: IE.Add=4 IE.AffineReshape=19 IE.Concat=1 IE.Convert=3 IE.Convolution=2 IE.Expand=3 IE.Gather=2 IE.Greater=1 IE.MemPermute=7 IE.Multiply=1 IE.PermuteCast=11 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.ShapeCast=3 IE.Slice=2 IE.SoftMax=1 const.Declare=8 
-23l-optimize-slice-expand-2: IE.Add=4 IE.AffineReshape=19 IE.Concat=1 IE.Convert=3 IE.Convolution=2 IE.Expand=2 IE.Gather=2 IE.Greater=1 IE.MemPermute=7 IE.Multiply=1 IE.PermuteCast=11 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.ShapeCast=3 IE.Slice=1 IE.SoftMax=1 const.Declare=8 
-23m-cse-expansion: IE.Add=4 IE.AffineReshape=19 IE.Concat=1 IE.Convert=3 IE.Convolution=2 IE.Expand=2 IE.Gather=2 IE.Greater=1 IE.MemPermute=7 IE.Multiply=1 IE.PermuteCast=11 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.ShapeCast=3 IE.Slice=1 IE.SoftMax=1 const.Declare=8 
-23n-propagate-affine-reshape-2nd: IE.Add=4 IE.AffineReshape=19 IE.Concat=1 IE.Convert=3 IE.Convolution=2 IE.Expand=2 IE.Gather=2 IE.Greater=1 IE.MemPermute=7 IE.Multiply=1 IE.PermuteCast=11 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.ShapeCast=3 IE.Slice=1 IE.SoftMax=1 const.Declare=8 
-23o-canon-expansion3: IE.Add=4 IE.AffineReshape=19 IE.Concat=1 IE.Convert=3 IE.Convolution=2 IE.Expand=2 IE.Gather=2 IE.Greater=1 IE.MemPermute=7 IE.Multiply=1 IE.PermuteCast=11 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.ShapeCast=3 IE.Slice=1 IE.SoftMax=1 const.Declare=8 
-23p-mem-permute-processing: IE.Add=4 IE.AffineReshape=19 IE.Concat=1 IE.Convert=3 IE.Convolution=2 IE.Expand=2 IE.Gather=2 IE.Greater=1 IE.MemPermute=7 IE.Multiply=1 IE.PermuteCast=11 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.ShapeCast=3 IE.Slice=1 IE.SoftMax=1 const.Declare=8 
-23q-convert-mem-permute-to-op: IE.Add=4 IE.AffineReshape=19 IE.Concat=1 IE.Convert=3 IE.Convolution=2 IE.Expand=2 IE.Gather=2 IE.Greater=1 IE.MaxPool=3 IE.MemPermute=4 IE.Multiply=1 IE.PermuteCast=17 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.ShapeCast=3 IE.Slice=1 IE.SoftMax=1 const.Declare=8 
-23r-canon-exit: IE.Add=4 IE.AffineReshape=19 IE.Concat=1 IE.Convert=3 IE.Convolution=2 IE.Expand=2 IE.Gather=2 IE.Greater=1 IE.MaxPool=3 IE.MemPermute=4 IE.Multiply=1 IE.PermuteCast=17 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.ShapeCast=3 IE.Slice=1 IE.SoftMax=1 const.Declare=8 
-24-convert-ie-to-vpu-nce: IE.Add=3 IE.AffineReshape=19 IE.Concat=1 IE.Convert=3 IE.Expand=2 IE.Gather=2 IE.Greater=1 IE.MaxPool=3 IE.MemPermute=4 IE.Multiply=1 IE.PermuteCast=17 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.ShapeCast=3 IE.Slice=1 IE.SoftMax=1 VPU.NCEConvolution=2 VPU.NCEEltwise=1 const.Declare=10 
-25-convert-layers-to-vpu: STAGE-FAILED: pass ConvertLayers2VPU failed: failed to legalize operation 'IE.ScatterUpdate' that was explicitly marked illegal
-26-vpu-default-hw-prefix-skip: IE.Add=3 IE.AffineReshape=19 IE.Concat=1 IE.Convert=3 IE.Expand=2 IE.Gather=2 IE.Greater=1 IE.MaxPool=3 IE.MemPermute=4 IE.Multiply=1 IE.PermuteCast=17 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.ShapeCast=3 IE.Slice=1 IE.SoftMax=1 VPU.Copy=11 VPU.NCEConvolution=2 VPU.NCEEltwise=1 const.Declare=10 
-27-one-shot-bufferize-vpu2vpuip: BLOCKED OneShotBufferizeVPU2VPUIP — no buffer for the result of 'IE.AffineReshape' at 'Some("attn.output_reshape.fused_with_other")' — its producer was not bufferized (mlir would createAlloc here; unreachable on the corpus — see the module doc)
+08b2-convert-precision-to-i32: IE.Add=4 IE.AffineReshape=16 IE.Convert=5 IE.FullyConnected=2 IE.Gather=2 IE.Greater=1 IE.Multiply=1 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.SoftMax=1 IE.Transpose=5 const.Declare=12 
+08c-use-user-precision: IE.Add=4 IE.AffineReshape=16 IE.Convert=5 IE.FullyConnected=2 IE.Gather=2 IE.Greater=1 IE.Multiply=1 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.SoftMax=1 IE.Transpose=5 const.Declare=12 
+08b-canon-preconversion: IE.Add=4 IE.AffineReshape=16 IE.Convert=2 IE.FullyConnected=2 IE.Gather=2 IE.Greater=1 IE.Multiply=1 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.SoftMax=1 IE.Transpose=5 const.Declare=7 
+09-cse: IE.Add=4 IE.AffineReshape=16 IE.Convert=2 IE.FullyConnected=2 IE.Gather=2 IE.Greater=1 IE.Multiply=1 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.SoftMax=1 IE.Transpose=5 const.Declare=7 
+10-convert-matmul-to-conv: IE.Add=4 IE.AffineReshape=16 IE.Convert=2 IE.FullyConnected=2 IE.Gather=2 IE.Greater=1 IE.Multiply=1 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.SoftMax=1 IE.Transpose=5 const.Declare=7 
+10b-convert-fc-to-conv: IE.Add=4 IE.AffineReshape=16 IE.Convert=2 IE.Convolution=2 IE.Gather=2 IE.Greater=1 IE.Multiply=1 IE.Reshape=6 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.SoftMax=1 IE.Transpose=5 const.Declare=7 
+11-convert-shape-to-4d: IE.Add=4 IE.AffineReshape=16 IE.Convert=2 IE.Convolution=2 IE.Gather=2 IE.Greater=1 IE.Multiply=1 IE.Reshape=29 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.SoftMax=1 IE.Transpose=5 const.Declare=13 
+12-canon-prelowprecision: IE.Add=4 IE.AffineReshape=26 IE.Convert=2 IE.Convolution=2 IE.Gather=2 IE.Greater=1 IE.Multiply=1 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.SoftMax=1 IE.Transpose=5 const.Declare=7 
+12b-fuse-scale: IE.Add=4 IE.AffineReshape=26 IE.Convert=2 IE.Convolution=2 IE.Gather=2 IE.Greater=1 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.SoftMax=1 IE.Transpose=5 const.Declare=7 
+13-convert-shape-to-4d-late: IE.Add=4 IE.AffineReshape=26 IE.Convert=2 IE.Convolution=2 IE.Gather=2 IE.Greater=1 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.SoftMax=1 IE.Transpose=5 const.Declare=7 
+13b-convert-to-scale-shift: IE.Add=4 IE.AffineReshape=26 IE.Convert=2 IE.Convolution=2 IE.Gather=2 IE.Greater=1 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.SoftMax=1 IE.Transpose=5 const.Declare=7 
+13c-canon-member-144: IE.Add=4 IE.AffineReshape=26 IE.Convert=2 IE.Convolution=2 IE.Gather=2 IE.Greater=1 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.SoftMax=1 IE.Transpose=5 const.Declare=6 
+13c5-resolve-scatter-update-by-transpose: IE.Add=4 IE.AffineReshape=26 IE.Convert=2 IE.Convolution=2 IE.Gather=2 IE.Greater=1 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.SoftMax=1 IE.Transpose=11 const.Declare=6 
+13d-fuse-activation-ops: IE.Add=4 IE.AffineReshape=26 IE.Convert=2 IE.Convolution=2 IE.Gather=2 IE.Greater=1 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.SoftMax=1 IE.Transpose=11 const.Declare=6 
+13e-convert-batched-layer-to-1n: IE.Add=4 IE.AffineReshape=26 IE.Convert=2 IE.Convolution=2 IE.Gather=2 IE.Greater=1 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.SoftMax=1 IE.Transpose=15 const.Declare=6 
+14-propagate-affine-reshape: IE.Add=4 IE.AffineReshape=19 IE.Convert=2 IE.Convolution=2 IE.Gather=2 IE.Greater=1 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.SoftMax=1 IE.Transpose=15 const.Declare=6 
+14a-propagate-transpose: IE.Add=4 IE.AffineReshape=19 IE.Convert=2 IE.Convolution=2 IE.Gather=2 IE.Greater=1 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.SoftMax=1 IE.Transpose=15 const.Declare=6 
+15-canon-adjustlayout: IE.Add=4 IE.AffineReshape=23 IE.Convert=2 IE.Convolution=2 IE.Gather=2 IE.Greater=1 IE.Reshape=1 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.SoftMax=1 IE.Transpose=9 const.Declare=6 
+16-transpose-to-permute-cast: IE.Add=4 IE.AffineReshape=23 IE.Convert=2 IE.Convolution=2 IE.Gather=2 IE.Greater=1 IE.PermuteCast=9 IE.Reorder=9 IE.Reshape=1 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.SoftMax=1 const.Declare=6 
+17-adjust-layouts: IE.Add=4 IE.AffineReshape=23 IE.Convert=2 IE.Convolution=2 IE.Gather=2 IE.Greater=1 IE.PermuteCast=9 IE.Reorder=18 IE.Reshape=1 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.SoftMax=1 const.Declare=6 
+18-canon-postadjust: IE.Add=4 IE.AffineReshape=23 IE.Convert=2 IE.Convolution=2 IE.Gather=2 IE.Greater=1 IE.PermuteCast=9 IE.Reorder=18 IE.Reshape=1 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.SoftMax=1 const.Declare=6 
+19-optimize-reorders: IE.Add=4 IE.AffineReshape=23 IE.Convert=2 IE.Convolution=2 IE.Gather=2 IE.Greater=1 IE.PermuteCast=9 IE.Reorder=16 IE.Reshape=1 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.SoftMax=1 const.Declare=6 
+20-cse-tail: IE.Add=4 IE.AffineReshape=23 IE.Convert=2 IE.Convolution=2 IE.Gather=2 IE.Greater=1 IE.PermuteCast=9 IE.Reorder=16 IE.Reshape=1 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.SoftMax=1 const.Declare=6 
+21-canon-tail: IE.Add=4 IE.AffineReshape=23 IE.Convert=2 IE.Convolution=2 IE.Gather=2 IE.Greater=1 IE.PermuteCast=9 IE.Reorder=16 IE.Reshape=1 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.SoftMax=1 const.Declare=6 
+22-convert-reorder-to-permute-quantize: IE.Add=4 IE.AffineReshape=23 IE.Convert=2 IE.Convolution=2 IE.Gather=2 IE.Greater=1 IE.PermuteCast=9 IE.Reorder=16 IE.Reshape=1 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.SoftMax=1 const.Declare=6 
+23-convert-to-mem-permute: IE.Add=4 IE.AffineReshape=23 IE.Convert=2 IE.Convolution=2 IE.Gather=2 IE.Greater=1 IE.MemPermute=16 IE.PermuteCast=9 IE.Reshape=1 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.SoftMax=1 const.Declare=6 
+23b-canon-positioning: IE.Add=4 IE.AffineReshape=23 IE.Convert=2 IE.Convolution=2 IE.Gather=2 IE.Greater=1 IE.MemPermute=5 IE.PermuteCast=9 IE.Reshape=1 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.SoftMax=1 const.Declare=6 
+23c-propagate-mem-permute-through-softmax: IE.Add=4 IE.AffineReshape=23 IE.Convert=2 IE.Convolution=2 IE.Gather=2 IE.Greater=1 IE.MemPermute=7 IE.PermuteCast=9 IE.Reshape=1 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.SoftMax=1 const.Declare=6 
+23d-canon-positioning2: IE.Add=4 IE.AffineReshape=23 IE.Convert=2 IE.Convolution=2 IE.Gather=2 IE.Greater=1 IE.MemPermute=5 IE.PermuteCast=11 IE.Reshape=1 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.SoftMax=1 const.Declare=6 
+23d5-propagate-mem-permute-before-op: IE.Add=4 IE.AffineReshape=22 IE.Convert=2 IE.Convolution=2 IE.Gather=2 IE.Greater=1 IE.MemPermute=5 IE.PermuteCast=11 IE.Reshape=1 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.SoftMax=1 const.Declare=6 
+23e-canon-positioning3: IE.Add=4 IE.AffineReshape=22 IE.Convert=2 IE.Convolution=2 IE.Gather=2 IE.Greater=1 IE.MemPermute=5 IE.PermuteCast=11 IE.Reshape=1 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.SoftMax=1 const.Declare=6 
+23f-cse-positioning: IE.Add=4 IE.AffineReshape=22 IE.Convert=2 IE.Convolution=2 IE.Gather=2 IE.Greater=1 IE.MemPermute=5 IE.PermuteCast=11 IE.Reshape=1 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.SoftMax=1 const.Declare=6 
+23g-expand-activation-channels: IE.Add=4 IE.AffineReshape=22 IE.Concat=1 IE.Convert=2 IE.Convolution=2 IE.Expand=4 IE.Gather=2 IE.Greater=1 IE.MemPermute=5 IE.PermuteCast=11 IE.Reshape=1 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.Slice=2 IE.SoftMax=1 const.Declare=7 
+23h-canon-expansion: IE.Add=4 IE.AffineReshape=22 IE.Concat=1 IE.Convert=2 IE.Convolution=2 IE.Expand=4 IE.Gather=2 IE.Greater=1 IE.MemPermute=5 IE.PermuteCast=11 IE.Reshape=1 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.Slice=2 IE.SoftMax=1 const.Declare=7 
+23i-optimize-slice-expand: IE.Add=4 IE.AffineReshape=22 IE.Concat=1 IE.Convert=2 IE.Convolution=2 IE.Expand=4 IE.Gather=2 IE.Greater=1 IE.MemPermute=5 IE.PermuteCast=11 IE.Reshape=1 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.Slice=2 IE.SoftMax=1 const.Declare=7 
+23j-adjust-convolution-input-shape: IE.Add=4 IE.AffineReshape=22 IE.Concat=1 IE.Convert=2 IE.Convolution=2 IE.Expand=4 IE.Gather=2 IE.Greater=1 IE.MemPermute=5 IE.PermuteCast=11 IE.Reshape=1 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.Slice=2 IE.SoftMax=1 const.Declare=7 
+23j5-adjust-input-shape: IE.Add=4 IE.AffineReshape=22 IE.Concat=1 IE.Convert=2 IE.Convolution=2 IE.Expand=3 IE.Gather=2 IE.Greater=1 IE.MemPermute=5 IE.PermuteCast=11 IE.Reshape=1 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.ShapeCast=3 IE.Slice=2 IE.SoftMax=1 const.Declare=7 
+23k-canon-expansion2: IE.Add=4 IE.AffineReshape=22 IE.Concat=1 IE.Convert=2 IE.Convolution=2 IE.Expand=3 IE.Gather=2 IE.Greater=1 IE.MemPermute=5 IE.PermuteCast=11 IE.Reshape=1 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.ShapeCast=3 IE.Slice=2 IE.SoftMax=1 const.Declare=7 
+23l-optimize-slice-expand-2: IE.Add=4 IE.AffineReshape=22 IE.Concat=1 IE.Convert=2 IE.Convolution=2 IE.Expand=2 IE.Gather=2 IE.Greater=1 IE.MemPermute=5 IE.PermuteCast=11 IE.Reshape=1 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.ShapeCast=3 IE.Slice=1 IE.SoftMax=1 const.Declare=7 
+23m-cse-expansion: IE.Add=4 IE.AffineReshape=22 IE.Concat=1 IE.Convert=2 IE.Convolution=2 IE.Expand=2 IE.Gather=2 IE.Greater=1 IE.MemPermute=5 IE.PermuteCast=11 IE.Reshape=1 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.ShapeCast=3 IE.Slice=1 IE.SoftMax=1 const.Declare=7 
+23n-propagate-affine-reshape-2nd: IE.Add=4 IE.AffineReshape=21 IE.Concat=1 IE.Convert=2 IE.Convolution=2 IE.Expand=2 IE.Gather=2 IE.Greater=1 IE.MemPermute=5 IE.PermuteCast=11 IE.Reshape=1 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.ShapeCast=3 IE.Slice=1 IE.SoftMax=1 const.Declare=7 
+23o-canon-expansion3: IE.Add=4 IE.AffineReshape=21 IE.Concat=1 IE.Convert=2 IE.Convolution=2 IE.Expand=2 IE.Gather=2 IE.Greater=1 IE.MemPermute=5 IE.PermuteCast=11 IE.Reshape=1 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.ShapeCast=3 IE.Slice=1 IE.SoftMax=1 const.Declare=7 
+23p-mem-permute-processing: IE.Add=4 IE.AffineReshape=21 IE.Concat=1 IE.Convert=2 IE.Convolution=2 IE.Expand=2 IE.Gather=2 IE.Greater=1 IE.MemPermute=5 IE.PermuteCast=11 IE.Reshape=1 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.ShapeCast=3 IE.Slice=1 IE.SoftMax=1 const.Declare=7 
+23q-convert-mem-permute-to-op: IE.Add=4 IE.AffineReshape=21 IE.Concat=1 IE.Convert=2 IE.Convolution=2 IE.Expand=2 IE.Gather=2 IE.Greater=1 IE.MaxPool=3 IE.MemPermute=2 IE.PermuteCast=19 IE.Reshape=1 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.ShapeCast=3 IE.Slice=1 IE.SoftMax=1 const.Declare=7 
+23r-canon-exit: IE.Add=4 IE.AffineReshape=21 IE.Concat=1 IE.Convert=2 IE.Convolution=2 IE.Expand=2 IE.Gather=2 IE.Greater=1 IE.MaxPool=3 IE.MemPermute=2 IE.PermuteCast=19 IE.Reshape=1 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.ShapeCast=3 IE.Slice=1 IE.SoftMax=1 const.Declare=7 
+24-convert-ie-to-vpu-nce: IE.Add=3 IE.AffineReshape=21 IE.Concat=1 IE.Convert=2 IE.Expand=2 IE.Gather=2 IE.Greater=1 IE.MemPermute=2 IE.PermuteCast=19 IE.Reshape=1 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.ShapeCast=3 IE.Slice=1 IE.SoftMax=1 VPU.NCEConvolution=2 VPU.NCEEltwise=1 VPU.NCEMaxPool=3 const.Declare=9 
+25-convert-layers-to-vpu: VPU.Add=3 VPU.AffineReshape=21 VPU.Concat=1 VPU.Convert=2 VPU.Expand=2 VPU.Gather=2 VPU.Greater=1 VPU.MemPermute=2 VPU.NCEConvolution=2 VPU.NCEEltwise=1 VPU.NCEMaxPool=3 VPU.PermuteCast=19 VPU.Reshape=1 VPU.RoPE=2 VPU.ScatterUpdate=2 VPU.Select=1 VPU.ShapeCast=3 VPU.Slice=1 VPU.SoftMax=1 const.Declare=9 
+26-vpu-default-hw-prefix-skip: VPU.Add=3 VPU.AffineReshape=21 VPU.Concat=1 VPU.Convert=4 VPU.Copy=23 VPU.Expand=2 VPU.GatherDMA=2 VPU.Greater=1 VPU.MemPermute=2 VPU.NCEConvolution=2 VPU.NCEEltwise=1 VPU.NCEMaxPool=3 VPU.PermuteCast=19 VPU.Reshape=5 VPU.RoPE=2 VPU.ScatterUpdate=2 VPU.Select=1 VPU.ShapeCast=3 VPU.Slice=1 VPU.SoftMax=1 const.Declare=9 
+27-one-shot-bufferize-vpu2vpuip: VPUIP.ConcatView=1 VPUIP.Copy=30 VPUIP.DPUTask=6 VPUIP.Expand=2 VPUIP.GatherDMA=2 VPUIP.GenericReshape=26 VPUIP.NCEClusterTask=6 VPUIP.PermuteCast=19 VPUIP.SW.Kernel=16 VPUIP.ShapeCast=3 VPUIP.SubView=3 VPUIP.SwKernelRun=16 VPURT.SWRunTime=1 builtin.module=1 const.Declare=9 memref.alloc=55 
+28-add-buffers-for-net-results: VPUIP.ConcatView=1 VPUIP.Copy=31 VPUIP.DPUTask=6 VPUIP.Expand=2 VPUIP.GatherDMA=2 VPUIP.GenericReshape=26 VPUIP.NCEClusterTask=6 VPUIP.PermuteCast=19 VPUIP.SW.Kernel=16 VPUIP.ShapeCast=3 VPUIP.SubView=3 VPUIP.SwKernelRun=16 VPURT.SWRunTime=1 builtin.module=1 const.Declare=9 memref.alloc=55 
+29-canonicalizer: VPUIP.ConcatView=1 VPUIP.Copy=31 VPUIP.DPUTask=6 VPUIP.Expand=2 VPUIP.GatherDMA=2 VPUIP.GenericReshape=26 VPUIP.NCEClusterTask=6 VPUIP.PermuteCast=19 VPUIP.SW.Kernel=16 VPUIP.ShapeCast=3 VPUIP.SubView=3 VPUIP.SwKernelRun=16 VPURT.SWRunTime=1 builtin.module=1 const.Declare=9 memref.alloc=55 
+30-async-scheduling: VPUIP.ConcatView=1 VPUIP.Copy=31 VPUIP.DPUTask=6 VPUIP.Expand=2 VPUIP.GatherDMA=2 VPUIP.GenericReshape=33 VPUIP.NCEClusterTask=6 VPUIP.PermuteCast=19 VPUIP.SW.Kernel=16 VPUIP.ShapeCast=3 VPUIP.SubView=3 VPUIP.SwKernelRun=16 VPURT.SWRunTime=1 async.await=1 async.execute=57 async.yield=57 builtin.module=1 const.Declare=9 memref.alloc=55 
+31-convert-async-ops-to-tasks: VPUIP.ConcatView=1 VPUIP.Copy=31 VPUIP.DPUTask=6 VPUIP.Expand=2 VPUIP.GatherDMA=2 VPUIP.GenericReshape=33 VPUIP.NCEClusterTask=6 VPUIP.PermuteCast=19 VPUIP.SW.Kernel=16 VPUIP.ShapeCast=3 VPUIP.SubView=3 VPUIP.SwKernelRun=16 VPURT.DeclareVirtualBarrier=57 VPURT.SWRunTime=1 VPURT.Task=55 builtin.module=1 const.Declare=9 memref.alloc=55 
 == mnist-12
 00-imported: IE.Add=3 IE.Convolution=2 IE.MatMul=1 IE.MaxPool8=2 IE.ReLU=2 IE.Reshape=2 const.Declare=8 
 00-ov-gqa-decomposition: IE.Add=3 IE.Convolution=2 IE.MatMul=1 IE.MaxPool8=2 IE.ReLU=2 IE.Reshape=2 const.Declare=8 
@@ -413,6 +429,7 @@
 07-batch-op-processing: IE.Add=2 IE.AffineReshape=1 IE.Convolution=2 IE.FullyConnected=1 IE.MaxPool8=2 IE.ReLU=2 const.Declare=6 
 07b-canon-postbatchop: IE.Add=2 IE.AffineReshape=1 IE.Convolution=2 IE.FullyConnected=1 IE.MaxPool8=2 IE.ReLU=2 const.Declare=6 
 08-convert-precision-to-fp: IE.Add=2 IE.AffineReshape=1 IE.Convolution=2 IE.FullyConnected=1 IE.MaxPool8=2 IE.ReLU=2 const.Declare=12 
+08b2-convert-precision-to-i32: IE.Add=2 IE.AffineReshape=1 IE.Convolution=2 IE.FullyConnected=1 IE.MaxPool8=2 IE.ReLU=2 const.Declare=12 
 08c-use-user-precision: IE.Add=2 IE.AffineReshape=1 IE.Convert=2 IE.Convolution=2 IE.FullyConnected=1 IE.MaxPool8=2 IE.ReLU=2 const.Declare=12 
 08b-canon-preconversion: IE.Add=2 IE.AffineReshape=1 IE.Convert=2 IE.Convolution=2 IE.FullyConnected=1 IE.MaxPool8=2 IE.ReLU=2 const.Declare=6 
 09-cse: IE.Add=2 IE.AffineReshape=1 IE.Convert=2 IE.Convolution=2 IE.FullyConnected=1 IE.MaxPool8=2 IE.ReLU=2 const.Declare=6 
@@ -420,9 +437,11 @@
 10b-convert-fc-to-conv: IE.Add=2 IE.AffineReshape=1 IE.Convert=2 IE.Convolution=3 IE.MaxPool8=2 IE.ReLU=2 IE.Reshape=2 const.Declare=6 
 11-convert-shape-to-4d: IE.Add=2 IE.AffineReshape=1 IE.Convert=2 IE.Convolution=3 IE.MaxPool8=2 IE.ReLU=2 IE.Reshape=4 const.Declare=8 
 12-canon-prelowprecision: IE.Add=2 IE.AffineReshape=3 IE.Convert=2 IE.Convolution=3 IE.MaxPool8=2 IE.ReLU=2 const.Declare=6 
+12b-fuse-scale: IE.Add=2 IE.AffineReshape=3 IE.Convert=2 IE.Convolution=3 IE.MaxPool8=2 IE.ReLU=2 const.Declare=6 
 13-convert-shape-to-4d-late: IE.Add=2 IE.AffineReshape=3 IE.Convert=2 IE.Convolution=3 IE.MaxPool8=2 IE.ReLU=2 const.Declare=6 
 13b-convert-to-scale-shift: IE.AffineReshape=3 IE.Convert=2 IE.Convolution=3 IE.MaxPool8=2 IE.ReLU=2 IE.ScaleShift=2 const.Declare=6 
 13c-canon-member-144: IE.AffineReshape=3 IE.Convert=2 IE.Convolution=3 IE.MaxPool8=2 IE.ReLU=2 const.Declare=6 
+13c5-resolve-scatter-update-by-transpose: IE.AffineReshape=3 IE.Convert=2 IE.Convolution=3 IE.MaxPool8=2 IE.ReLU=2 const.Declare=6 
 13d-fuse-activation-ops: IE.AffineReshape=3 IE.Convert=2 IE.Convolution=3 IE.MaxPool8=2 const.Declare=6 
 13e-convert-batched-layer-to-1n: IE.AffineReshape=3 IE.Convert=2 IE.Convolution=3 IE.MaxPool8=2 const.Declare=6 
 14-propagate-affine-reshape: IE.AffineReshape=3 IE.Convert=2 IE.Convolution=3 IE.MaxPool8=2 const.Declare=6 

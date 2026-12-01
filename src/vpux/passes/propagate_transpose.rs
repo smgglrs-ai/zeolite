@@ -33,8 +33,6 @@ pub const PROPAGATE_TRANSPOSE_GAPS: &[&str] = &[
     "MoveConcatThroughTranspose (propagate_transpose.cpp:475-661)",
     // :667-713 — no IE.RMS exists in the corpus.
     "MoveTransposeThroughRMS (propagate_transpose.cpp:667-713)",
-    // :719-867 — no IE.ScatterUpdate exists in the corpus.
-    "MoveThroughScatterUpdate (propagate_transpose.cpp:719-867)",
 ];
 
 // ---------------------------------------------------------------------------
@@ -501,6 +499,93 @@ fn is_attention_v_transposed(k_shape: &[i64], v_shape: &[i64]) -> bool {
 
 struct MoveThroughAttentionDMA;
 
+/// GQA2 RECONCILE: MoveThroughScatterUpdate (propagate_transpose.cpp:
+/// 719-867) — the corpus-reached arm. The full matchPattern
+/// (:735-789) + the newAxisValue DMA gate (:820-830); the
+/// newAxisValue==0 REWRITE arm (:832-861) has no corpus carrier
+/// (every corpus scatter declines at the DMA gate below) and stays a
+/// loud gap.
+struct MoveThroughScatterUpdate;
+
+impl RewritePattern for MoveThroughScatterUpdate {
+    fn name(&self) -> &'static str {
+        "MoveThroughScatterUpdate"
+    }
+    fn reference(&self) -> &'static str {
+        "propagate_transpose.cpp:719-867"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(OpName::new("IE", "ScatterUpdate"))
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
+        // matchPattern (:737-789)
+        let od = rw.ctx.op(op);
+        if od.operands.len() < 3 {
+            return Ok(false);
+        }
+        let input = od.operands[0];
+        let Some(pre_t) = rw.ctx.defining_op(input) else {
+            return Ok(false);
+        };
+        if rw.ctx.op(pre_t).name != ie::TRANSPOSE() || !has_one_use(rw.ctx, input) {
+            return Ok(false);
+        }
+        let Some(Attribute::Int { value: axis, .. }) = rw.ctx.get_attr(op, "axis_value").cloned()
+        else {
+            return Ok(false);
+        };
+        let data_rank = rw.ctx.value(input).ty.shape.rank() as i64;
+        let mut axis = axis;
+        if axis < 0 {
+            axis += data_rank;
+        }
+        if !(0..data_rank).contains(&axis) {
+            return Ok(false);
+        }
+        let updates_rank = rw.ctx.value(od.operands[2]).ty.shape.rank() as i64;
+        if updates_rank < data_rank {
+            return Ok(false);
+        }
+        if !has_one_use(rw.ctx, od.results[0]) {
+            return Ok(false);
+        }
+        let users = rw.ctx.users(od.results[0]);
+        let Some(post_t) = users.first().copied() else {
+            return Ok(false);
+        };
+        if rw.ctx.op(post_t).name != ie::TRANSPOSE() {
+            return Ok(false);
+        }
+        let pre_order = ie::transpose_get_order(rw.ctx, pre_t)?;
+        let post_order = ie::transpose_get_order(rw.ctx, post_t)?;
+        // :773-774 — the post-transpose must be the inverse of the pre
+        let mut inv_pre = vec![0i64; pre_order.len()];
+        for (i, &p) in pre_order.iter().enumerate() {
+            inv_pre[p as usize] = i as i64;
+        }
+        if inv_pre != post_order {
+            return Ok(false);
+        }
+        // :815-817 — newAxisValue = the axis position in the
+        // pre-transposed domain
+        let new_axis = pre_order[axis as usize];
+        // :820-830 — the SW kernel only supports axis=0; a non-zero
+        // new axis needs the LayerWithDma path, which the corpus
+        // compile declines (PWLM_V0_1_PAGES — the same gate the
+        // ScatterUpdateSwDma rename declines on). The corpus form
+        // (pre order [2,0,1,3], axis 0 -> newAxisValue 2) lands HERE.
+        if new_axis != 0 {
+            return Ok(false);
+        }
+        Err(
+            "MoveThroughScatterUpdate matched with newAxisValue == 0 — the rewrite arm \
+             (propagate_transpose.cpp:832-861, computeUpdatesPermutation) is not translated \
+             (no corpus carrier: every corpus scatter declines at the DMA gate)"
+                .to_string(),
+        )
+    }
+}
+
 impl RewritePattern for MoveThroughAttentionDMA {
     fn name(&self) -> &'static str {
         "MoveThroughAttentionDMA"
@@ -686,12 +771,7 @@ impl Pass for PropagateTransposePass {
                 debug_name: "MoveTransposeThroughRMS (gate only)",
                 citation: "propagate_transpose.cpp:667-713",
             }));
-            set.add(Box::new(RootedGate {
-                root: OpName::new("IE", "ScatterUpdate"),
-                gate: GateKind::TransposeProducer,
-                debug_name: "MoveThroughScatterUpdate (gate only)",
-                citation: "propagate_transpose.cpp:719-867",
-            }));
+            set.add(Box::new(MoveThroughScatterUpdate));
             set.add(Box::new(MoveThroughAttentionDMA));
             drivers::apply_patterns_greedily(module, body, set, 10).map_err(|e| PassError {
                 pass: "IE.propagate-transpose",

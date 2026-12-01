@@ -43,6 +43,11 @@ pub mod convert_fc_to_conv;
 pub mod convert_gqa_to_attention_dma;
 pub mod convert_nce_ops_to_4d;
 pub mod convert_precision_to_fp;
+// GQA2 RECONCILE: member 89 — the si64->si32 boundary pass (new module,
+// the shared convert_op_types machinery in convert_precision_to_fp)
+pub mod convert_precision_to_i32;
+// GQA2 RECONCILE: member 139 — the SDPA scale Multiply folds into the
+// qk conv's static_scale (new module)
 pub mod convert_reorder_to_permute_quantize;
 pub mod convert_shape_to_4d;
 pub mod convert_to_mem_permute;
@@ -53,6 +58,9 @@ pub mod expand_activation_channels;
 pub mod fuse_activation_ops;
 pub mod fuse_attention;
 pub mod fuse_rope;
+pub mod fuse_scale;
+// GQA2 RECONCILE: member 145 — the axis-2 KV-cache scatters rewrite to
+// the axis-0 form (new module)
 pub mod group_query_attention_decomposition;
 pub mod ie;
 pub mod mem_permute_processing;
@@ -62,6 +70,7 @@ pub mod propagate_affine_reshape;
 pub mod propagate_mem_permute_before_op;
 pub mod propagate_mem_permute_through_softmax;
 pub mod propagate_transpose;
+pub mod resolve_scatter_update_by_transpose;
 pub mod transpose_to_permute_cast;
 // MNIST2 RECONCILE: the net-user-type boundary restoration (IE member
 // 90 — the mnist input/output Convert pair's owner)
