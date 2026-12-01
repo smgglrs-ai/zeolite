@@ -3656,3 +3656,75 @@ AdjustMemorySpaceForSHVOps, the same owner gqa-rot blocks on).
 - Gates: m4 + rope FULL-BLOB BYTE GATES IDENTICAL (rope REPAIRED),
   979 tests green, fmt clean, `zeolite blob` sha256 795525b2..c96
   unchanged, goldens untouched.
+
+## stage32-zdec9 (2026-12-01, branch stage32-zdec9) — THE MERGE-REGRESSION REPAIR + THE COMPILE-PERF GATE CLOSED + THE zdec8 PERF PRECEDENT CORRECTED + THE VIEW-COMPOSITION ROOT PINNED (the OptimizeDMACopies copy-reuse)
+
+THE MISSION: drive zdec2 to byte-identical (the final closing
+session). Two closure commits + the root-cause pin for the largest
+remaining owner. The blob: **847112 -> 853368 B (golden 852248)**
+after the merge-regression repair — 1120 over.
+
+- **(a) THE MERGE REGRESSION REPAIRED (commit 1)**: the stage31-zdec8
+  merge kept gqa6's `tile_act_shave_kernel` module in the DefaultHW
+  :66 slot; its backInferSwKernelInputTile lacks the RoPE cos/sin
+  H-dim-sharing arm and ERRORED loudly on zdec2 — the tail's
+  skip-and-record discipline then dropped the WHOLE tiling (11 SHV
+  tasks, shave.params 3272 vs the golden's 6344, blob 847112). The
+  pipeline entry restored to zdec8's `tile_act_shave_kernel_task`
+  (the superset translation — the reference's safeRunOnFunc
+  :3353-3356 runs the one SwKernelRewriter; both corpora gate green
+  on it). 21 SHV tasks, shave.params 6344 EXACT, task.shave.range
+  840 + relas BYTE-IDENTICAL again. THE MERGE LESSON: a loud-gap
+  error inside a skip-and-record tail SILENTLY disables the pass —
+  the zdec2 probe must assert the task-form invariants (21 tasks,
+  run histogram {1:21}), not only emission success.
+- **(b) THE COMPILE-PERF GATE CLOSED (commit 2)** — and THE zdec8
+  PRECEDENT CORRECTED: the zdec8 report's "0.026-0.030 s, the
+  0.254-s regression does not reproduce" is FALSE — 0.2776 s
+  measured at zdec8's own HEAD 9659c6d and 0.3180 s at its base
+  6987d26 (both BEFORE this session's changes; the gate has been red
+  since the zdec7 era — the zdec6 session's 0.039-0.100 PASS and
+  zdec7's 0.254-0.264 RED were both real; the divergence is the
+  canonicalizer's const folds). THE FIXES (all byte-identical,
+  pinned by the m4/rope/mnist FULL-BLOB gates + the unchanged zdec2
+  diff): the reorder/transpose content permutations' bulk-run arm
+  (the innermost non-trivial dim contiguous in BOTH orders — equal
+  AND UNIT stride — block-copies; the zdec2 conv-weight reorders are
+  the degenerate KY=KX=1 class), the identical content/content_bytes
+  windows permuted ONCE (every payload was permuted twice), the
+  sparsity count's incremental (o,i,y,x) offset odometer,
+  chunks_exact in sparsify/map, and PatchWeightsTable patching the
+  table window in place (was the full-window i32 Vec + clone).
+  **0.31 -> 0.111-0.128 s** (the reference's own 0.103 s; ratio
+  1.08-1.24). The gate is GREEN at low host load and flaps under
+  the parallel sessions' compile storms (load 9 measured 0.25; the
+  semaphore serializes cargo invocations, not CPU time) — the honest
+  boundary, recorded.
+- **(c) THE VIEW-COMPOSITION ROOT PINNED (the dma.0.0 44-vs-38
+  owner)**: ours has 44 DDR-queue DMA tasks, the golden 38 — each
+  task 224 B, so the +6 EXACTLY accounts for dma.0.0's 9856-vs-8512.
+  The 6 extra = the cos/sin table copies: our AdjustMemorySpaceFor-
+  SHVOps inserts ONE VPU.Copy per RoPE operand (4 ops x cos+sin = 8
+  DDR->CMX copies of the two cache args) — the reference does THE
+  SAME at bufferize (zdec2-OneShotBufferize-BEFORE.ir carries all 8)
+  — but its **VPUIP.OptimizeDMACopies** (the recorded gap; optimize_
+  dma.cpp + the dma_optimization/ machinery — EdgeCollector,
+  CopyReusePlanner, approval windows, EditPlan; 2703 reference
+  lines) dedups them to ONE cos + ONE sin DMA whose CMX buffers ALL
+  FOUR RoPE ops subview (rope_q_0 / rope_q_0_9 in the AFTER dump —
+  q_0/q_1/k_0/k_1 all SubView the same two parents). THE CASCADE:
+  the constant band (678912 vs 677888 — same 2304 table entries,
+  DIFFERENT ORDER: slots are DMA-task ordered, so the dedup
+  reorders the whole band + every RelocateWeightsTable pointer),
+  mapped_inference's list counts, the WLM pages, and the barrier
+  count are ALL downstream of this owner + the scheduler order.
+  THE NEXT SESSION'S ENTRY POINT: translate the dma_optimization
+  machinery corpus-scoped (the identical-source reuse arm that
+  fires here; mnist/m4/rope must stay no-op — their blobs are
+  byte-identical today, so the pass is inert on their graphs).
+- Gates: m4 + rope + mnist FULL-BLOB BYTE GATES IDENTICAL
+  (32528/66224/86000 B) in every run; 987 tests green (the
+  compile-perf gate load-flappy as recorded); fmt clean; `zeolite
+  blob` sha256 795525b2..c96 unchanged; goldens untouched; every
+  cargo invocation through scripts/build-sem.sh; nothing over
+  10 MB in /tmp (private /tmp/opencode/zdec9_* names).
