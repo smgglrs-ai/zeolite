@@ -69,9 +69,48 @@ use crate::vpux::passes::{Pass, PassContext, PassError};
 
 const PASS: &str = "VPU.SplitNCEOpsOntoWorkloads";
 
-/// attributes.td:226-233 — the MPEMode enum: CUBOID_16x16 = 3 (the
-/// f16 heuristic form, getNCEHeuristicMPEMode).
+/// attributes.td:224-240 — the MPEMode enum values (the pair
+/// tie-break's second element): CUBOID_16x16 = 3, CUBOID_8x16 = 4,
+/// CUBOID_4x16 = 5.
 const MPE_CUBOID_16X16: i64 = 3;
+const MPE_CUBOID_8X16: i64 = 4;
+const MPE_CUBOID_4X16: i64 = 5;
+
+/// `getMpeModeForConv` (dialect/VPU/utils/nce_utils.cpp:43-61): the
+/// cost-minimal cuboid grid over the OUTPUT shape [N, C, H, W] —
+/// `cost = numWeightGrids*H*W + numActivationGrids*C` with
+/// `numWeightGrids = ceil(C/oc)`, `numActivationGrids =
+/// ceil(H/h)*ceil(W/w)`. The costs land in `std::pair<double,
+/// MPEMode>` and `min_element` compares PAIRS — on a cost tie the
+/// numerically-SMALLEST MPEMode wins (16x16=3 < 8x16=4 < 4x16=5,
+/// attributes.td:232-234), NOT the first grid in the array. The
+/// CUBOID_MPE_GRIDS table (nce_utils.cpp:22-26): 4x16 {w=8, h=8,
+/// oc=256}, 8x16 {w=16, h=8, oc=128}, 16x16 {w=16, h=16, oc=64}.
+/// Corpus-pinned on zdec2's all-23 refdump mpe modes (the
+/// ConvertAsyncOpsToTasks exit): (128,4,2)→8x16 (136/136 tie with
+/// 4x16 → the smaller enum), (256,4,2)→4x16 (unique min), (16,4,4)
+/// and (64,2,8)→16x16 (all-tie → 16x16), (96,4,2)→8x16; m4's
+/// (16,4,1)→16x16 (all-tie) and mnist's (16,26,26)/(16,24,24)→16x16
+/// (unique min) — the same rule holds the green gates.
+fn get_mpe_mode_for_conv(c: i64, h: i64, w: i64) -> i64 {
+    const GRIDS: [(i64, i64, i64, i64); 3] = [
+        // (mode, width, height, outputChannels) — CUBOID_MPE_GRIDS
+        (MPE_CUBOID_4X16, 8, 8, 256),
+        (MPE_CUBOID_8X16, 16, 8, 128),
+        (MPE_CUBOID_16X16, 16, 16, 64),
+    ];
+    let mut best = (f64::INFINITY, i64::MAX);
+    for &(mode, gw, gh, oc) in &GRIDS {
+        let num_weight_grids = (c as f64 / oc as f64).ceil();
+        let num_act_grids = (h as f64 / gh as f64).ceil() * (w as f64 / gw as f64).ceil();
+        let cost = num_weight_grids * (h * w) as f64 + num_act_grids * c as f64;
+        // the pair compare: (cost, mode) — min_element semantics
+        if (cost, mode) < best {
+            best = (cost, mode);
+        }
+    }
+    best.1
+}
 
 fn is_nce_op(name: &OpName) -> bool {
     name.dialect == "VPU" && NCE_INTERFACE_OPS.contains(&name.op.as_str())
@@ -229,10 +268,14 @@ impl Pass for SplitNCEOpsOntoWorkloadsPass {
                 if ctx.get_attr(op, "workload_out_end").is_some() {
                     continue;
                 }
-                // the mpe mode: f16/f16 → CUBOID_16x16
-                // (getNCEHeuristicMPEMode; the golden's own value on
-                // every task). Other type combos are the loud
-                // unclassified surface.
+                // the mpe mode: getNCEHeuristicMPEMode → the per-op
+                // interface model (NPU37XX/dialect/VPU/impl/
+                // nce_op_interfaces.cpp:17-24, 73-74 — the models the
+                // 40XX chain registers): CONV → getMpeModeForConv (the
+                // cost+pair-tie-break rule); ELTWISE → Cuboid8MpeModeModel
+                // (ALWAYS CUBOID_8x16); MAXPOOL/pools → Cuboid16MpeModeModel.
+                // The 5-D (grouped-matmul) output shape forces CUBOID_16x16
+                // (workload_split_utils.cpp:163-166).
                 let out_ty = ctx.value(ctx.op(op).results[0]).ty.clone();
                 let in_ty = ctx.value(ctx.op(op).operands[0]).ty.clone();
                 use crate::vpux::ir::types::ElemType::*;
@@ -242,7 +285,7 @@ impl Pass for SplitNCEOpsOntoWorkloadsPass {
                         message: format!(
                             "VPU.{} at '{:?}' has a {:?}->{:?} type pair — \
                              getNCEHeuristicMPEMode's form is not classified \
-                             (the corpus is f16->f16 = CUBOID_16x16)",
+                             (the corpus is f16->f16)",
                             name.op,
                             ctx.op(op).loc,
                             in_ty.elem_type,
@@ -250,10 +293,21 @@ impl Pass for SplitNCEOpsOntoWorkloadsPass {
                         ),
                     });
                 }
+                let os = out_ty.shape.raw();
+                let mpe_mode = if os.len() == 5 {
+                    MPE_CUBOID_16X16
+                } else if name.op == "NCEEltwise" {
+                    MPE_CUBOID_8X16
+                } else if name.op == "NCEConvolution" {
+                    get_mpe_mode_for_conv(os[1], os[2], os[3])
+                } else {
+                    // MAXPOOL/AveragePool/DepthConvolution/Permute —
+                    // Cuboid16MpeModeModel (nce_op_interfaces.cpp:71-73, 95)
+                    MPE_CUBOID_16X16
+                };
                 // the output tile: the full extent, W/H/C coords (the
                 // DPUTask's print order — the dump's own [W-1, H-1,
                 // OC-1])
-                let os = out_ty.shape.raw();
                 let out_end = [os[3] - 1, os[2] - 1, os[1] - 1];
                 ctx.set_attr(
                     op,
@@ -269,7 +323,7 @@ impl Pass for SplitNCEOpsOntoWorkloadsPass {
                     op,
                     "workload_mpe_mode",
                     crate::vpux::ir::Attribute::Int {
-                        value: MPE_CUBOID_16X16,
+                        value: mpe_mode,
                         width: 32,
                     },
                 );
