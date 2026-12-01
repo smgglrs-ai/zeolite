@@ -474,6 +474,66 @@ pub fn get_kernel_info(ctx: &IrContext, op: OpId) -> Result<KernelInfo, PassErro
                 "max_pool",
             ))
         }
+        // :1280-1285 — ScatterUpdateOp: the axis in the kernel-FW dim
+        // encoding (computeReverseMemDim, sw_utils.cpp:348-359 —
+        // nDims-1-memDim), the entry "scatter_update"
+        ("VPU", "ScatterUpdate") => {
+            let axis = match ctx.get_attr(op, "axis_value") {
+                Some(Attribute::Int { value, .. }) => *value,
+                _ => {
+                    return Err(PassError {
+                        pass: PASS,
+                        message: format!(
+                            "VPU.ScatterUpdate at '{:?}' has no axis_value (sw_kernel.cpp:1282)",
+                            ctx.op(op).loc
+                        ),
+                    })
+                }
+            };
+            let input = ctx.op(op).operands[0];
+            let in_ty = ctx.value(input).ty.clone();
+            let rank = in_ty.shape.rank() as i64;
+            let mut dim = axis;
+            if dim < 0 {
+                dim += rank;
+            }
+            // toMemDim(Dim(dim)) — the dim's position in the memory
+            // order; the reverse encoding subtracts from nDims-1
+            let perm = in_ty.order.to_permutation();
+            let mem_dim = perm
+                .iter()
+                .position(|&p| p.ind() == dim)
+                .map(|p| p as i64)
+                .unwrap_or(dim);
+            let axis_param = rank - 1 - mem_dim;
+            Ok(KernelInfo::with_entry(
+                vec![Attribute::Int {
+                    value: axis_param,
+                    width: 64,
+                }],
+                "scatter_update",
+            ))
+        }
+        // :1773-1775 — GreaterOp: no attrs, the entry
+        // "eltwise_greater"
+        ("VPU", "Greater") => Ok(KernelInfo::with_entry(Vec::new(), "eltwise_greater")),
+        // :2870-2873 — SelectOp: getKernelImpl (sw_kernel.cpp:1102-1110)
+        // — si32 outputs eltwise_select_p01, the f16 default
+        // eltwise_select_p00; the layer name "eltwise_select"
+        ("VPU", "Select") => {
+            let out_ty = ctx.value(ctx.op(op).results[0]).ty.elem_type;
+            let (entry, src) = if out_ty == ElemType::I32 {
+                ("eltwise_select_p01", "eltwise_select_p01.cpp")
+            } else {
+                ("eltwise_select_p00", "eltwise_select_p00.cpp")
+            };
+            Ok(KernelInfo::with_entry_src_layer(
+                Vec::new(),
+                entry,
+                src,
+                "eltwise_select",
+            ))
+        }
         // :3282-3306
         ("VPU", "RoPE") => {
             let mode = rope_mode_of(ctx, op)?;
