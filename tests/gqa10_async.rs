@@ -139,3 +139,36 @@ fn gqa10_op_order_at_wrap() {
         println!("OP {}.{} {loc}", n.dialect, n.op);
     }
 }
+
+/// The op order after EVERY IE-tail stage (the mechanical bisect for
+/// the decomposition-order root α: diff each stage's list against the
+/// reference's dump at the matching pipeline position).
+#[test]
+fn gqa10_op_order_per_stage() {
+    let dir = corpus_dir().join("corpus");
+    let xml = std::fs::read(dir.join("zattn-gqa-rot.xml")).unwrap();
+    let bin = std::fs::read(dir.join("zattn-gqa-rot.bin")).unwrap();
+    let model = read_model(&xml, &bin).unwrap();
+    let module = import_network(&model, &ImportNetworkConfig::default()).unwrap();
+    let mut ctx = module.to_substrate();
+    let pc = PassContext::default();
+    for (name, mut s) in stages() {
+        s.run(&mut ctx, &pc).unwrap();
+        let mut ops = Vec::new();
+        for o in ctx.walk_block(ctx.module_block()) {
+            let n = ctx.op(o).name.clone();
+            if n.dialect == "IE" || n.dialect == "VPU" || n.dialect == "VPUIP" {
+                ops.push(format!("{}.{}", n.dialect, n.op));
+            }
+        }
+        // the compact census: op-type counts + the first 12 locs
+        let mut counts: std::collections::BTreeMap<String, usize> = Default::default();
+        for o in ctx.walk_block(ctx.module_block()) {
+            let n = ctx.op(o).name.clone();
+            if n.dialect == "IE" || n.dialect == "VPU" || n.dialect == "VPUIP" {
+                *counts.entry(format!("{}.{}", n.dialect, n.op)).or_default() += 1;
+            }
+        }
+        println!("STAGE {name}: {counts:?}");
+    }
+}

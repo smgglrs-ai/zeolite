@@ -180,8 +180,12 @@ report documented with HEAD-solo evidence.
   staged developer build).
 - New probes landed: `tests/gqa10_dbg.rs` (the BO-entry wiring, the
   barrier inventory, the per-tail-pass wiring bisect) and
-  `tests/gqa10_async.rs` (the async-region dep graph + the op order
-  at the wrap entry — the two sides of the root).
+  `tests/gqa10_async.rs` (the async-region dep graph, the op order at
+  the wrap entry, and `gqa10_op_order_per_stage` — the per-IE-tail-
+  stage op-census trace, the mechanical bisect for α: run each stage,
+  diff the census/loc list against the reference's dump at the
+  matching pipeline position via
+  `scripts/vpux-refdump.sh zattn-gqa-rot <pass-regex> BEFORE`).
 
 ## The board
 
