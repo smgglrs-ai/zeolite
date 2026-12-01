@@ -458,15 +458,10 @@ fn no_vf_merge_pattern_root(ctx: &IrContext) -> bool {
         || op_exists(ctx, "VPU", "FlashSDPA"))
 }
 
-/// correct_nce_workloads.cpp's firing set — the invalid-workload
-/// forms (workload_splitter.cpp:45-58): sparse ACTIVATIONS (the
-/// S0-profile sparsity constraint over sparse-typed NCE results — the
-/// corpus's sparsity is weights-only), depthwise convs and NCEPermute
-/// ops. None exists on the corpus.
-fn no_invalid_workload_form(ctx: &IrContext) -> bool {
-    !(op_exists(ctx, "VPU", "NCEDepthConvolution") || op_exists(ctx, "VPU", "NCEPermute"))
-        && !op_exists(ctx, "VPU", "Sparsify")
-}
+// (correct_nce_workloads.cpp's remaining declined arms — the
+// sparse-activation and NCEPermute forms — are declined INSIDE
+// CorrectNCEWorkloadsPass's depthwise-class walk: no SparseTensorType
+// results and no VPU.NCEPermute exist on the corpus)
 
 // ---------------------------------------------------------------------------
 // The Convert-form corpus predicates (the no-op-proof refinements the
@@ -1199,17 +1194,13 @@ pub fn build_vpu_default_hw_pipeline_40xx() -> Vec<VpuEntry> {
     v.push(VpuEntry::Pass(Box::new(
         crate::vpux::dialect::vpu::transforms::split_nce_ops_onto_workloads::SplitNCEOpsOntoWorkloadsPass,
     )));
-    // :84 — CorrectNCEWorkloads (the no-op derivation: fires only on
-    // sparse-activation/depthwise/NCEPermute invalid forms — none on
-    // the corpus: weights-only sparsity, no depthwise, no permute)
-    v.push(noop(
-        "VPU.CorrectNCEWorkloads",
-        "dialect/VPU/transforms/passes/correct_nce_workloads.cpp:39-48 + dialect/VPU/interfaces/workload_splitter.cpp:34-58 — correctInvalidWorkload fires only on findInvalidSparseOps/findInvalidDepthwiseOps/findInvalidNCEPermuteOps forms; the corpus has no sparse ACTIVATIONS (weights-only sparsity), no NCEDepthConvolution, no NCEPermute",
-        NoOpCondition::Predicate(
-            "no sparse-activation / depthwise / NCEPermute workload form exists",
-            no_invalid_workload_form,
-        ),
-    ));
+    // :84 — CorrectNCEWorkloads (TRANSLATED, the GQA14 session: the
+    // DEPTHWISE arm — the mask_add expand NCE.MaxPool's C=128 workload
+    // splits into 2x64, the dpu.variant 1344-vs-1568 owner; the
+    // sparse-activation/NCEPermute arms decline on the corpus)
+    v.push(VpuEntry::Pass(Box::new(
+        crate::vpux::dialect::vpu::transforms::split_nce_ops_onto_workloads::CorrectNCEWorkloadsPass,
+    )));
     // :86-88 — ComputeNCEInputWorkloads (TRANSLATED, the
     // stage28-mnist session: backInferWorkload's receptive fields +
     // the per-op channel rules)

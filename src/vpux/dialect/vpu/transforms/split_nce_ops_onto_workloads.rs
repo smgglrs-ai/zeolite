@@ -363,6 +363,91 @@ impl Pass for ComputeNCEInputWorkloadsPass {
                     // op class the split declined); nothing to compute
                     continue;
                 };
+                // GQA14: the CorrectNCEWorkloads channel split — the
+                // per-workload input tiles. The W/H windows are shared
+                // (the split is channel-only); each workload's z window
+                // is its own output channel range when it aligns (the
+                // pools'/DW's aligned-channels rule per workload,
+                // compute_nce_ops_input_workload.cpp:33-90), the full
+                // input otherwise. Stored as `workload_in_z_split` —
+                // the per-workload input z STARTS (the sizes ride
+                // `workload_c_split`).
+                if let Some(c_split) = ctx
+                    .get_attr(op, "workload_c_split")
+                    .and_then(|a| a.as_int_array())
+                    .map(|a| a.to_vec())
+                {
+                    let geom = kernel_geometry(ctx, op)?;
+                    let in_ty = ctx.value(ctx.op(op).operands[0]).ty.clone();
+                    let is_ = in_ty.shape.raw();
+                    let (in_y_begin, in_y_end) = input_for_output_dim(
+                        0,
+                        out_end[1] + 1,
+                        geom.ky,
+                        geom.sy,
+                        is_[2],
+                        geom.pad_top,
+                        geom.pad_bottom,
+                    )?;
+                    let (in_x_begin, in_x_end) = input_for_output_dim(
+                        0,
+                        out_end[0] + 1,
+                        geom.kx,
+                        geom.sx,
+                        is_[3],
+                        geom.pad_left,
+                        geom.pad_right,
+                    )?;
+                    let full_ic = channels(&in_ty)?;
+                    let alignment = 16i64;
+                    let mut z_starts = Vec::new();
+                    let mut c_off = 0i64;
+                    for &s in &c_split {
+                        z_starts.push(if s % alignment == 0 {
+                            c_off
+                        } else if full_ic % alignment == 0 {
+                            0
+                        } else {
+                            return Err(PassError {
+                                pass: "VPU.ComputeNCEInputWorkloads",
+                                message: format!(
+                                    "VPU.{} at '{:?}': cannot compute the \
+                                     split workload's input channel window \
+                                     (out {s}, in {full_ic} — neither aligns)",
+                                    name.op,
+                                    ctx.op(op).loc
+                                ),
+                            });
+                        });
+                        c_off += s;
+                    }
+                    ctx.set_attr(
+                        op,
+                        "workload_in_z_split",
+                        crate::vpux::ir::Attribute::IntArray(z_starts.clone()),
+                    );
+                    // the shared W/H window rides the single-workload
+                    // attrs (the task creation reads them per workload)
+                    ctx.set_attr(
+                        op,
+                        "workload_in_start",
+                        crate::vpux::ir::Attribute::IntArray(vec![
+                            in_x_begin,
+                            in_y_begin,
+                            z_starts[0],
+                        ]),
+                    );
+                    ctx.set_attr(
+                        op,
+                        "workload_in_end",
+                        crate::vpux::ir::Attribute::IntArray(vec![
+                            in_x_end - 1,
+                            in_y_end - 1,
+                            z_starts[0] + c_split[0] - 1,
+                        ]),
+                    );
+                    continue;
+                }
                 let geom = kernel_geometry(ctx, op)?;
                 let in_ty = ctx.value(ctx.op(op).operands[0]).ty.clone();
                 let is_ = in_ty.shape.raw();
@@ -443,6 +528,139 @@ impl Pass for ComputeNCEInputWorkloadsPass {
                         in_z_end - 1,
                     ]),
                 );
+            }
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// VPU.CorrectNCEWorkloads — WorkloadSplitter::correctInvalidWorkload
+// (workload_splitter.cpp:34-139), the GQA14 translation (the DEPTHWISE
+// arm). Dump-pinned on the gqa refdump: the mask_add expand NCE.MaxPool
+// ([1,128,4,1], the bufferize's ScaledDotProductAttention_562_204)
+// carries ONE full-extent workload after SplitNCEOpsOntoWorkloads
+// (outSizes [1,128,4,1], the dump before CorrectNCEWorkloads) and TWO
+// 64-channel workloads after it ([0,0,0,0]+[1,64,4,1] and
+// [0,64,0,0]+[1,64,4,1]) — the dpu.variant 1344-vs-1568 owner (7
+// VpuDPUVariant entries vs our 6: ONE variant per DPUWorkload,
+// nce_cluster_task_rewriter.cpp's per-dpuTask createVPUMI40XXVariant).
+//
+// The mechanism: isDepthwiseOp (nce_utils.cpp:63-65) classifies
+// NCEMaxPool/NCEAveragePool/NCEDepthConvolution as depthwise-class;
+// findInvalidDepthwiseOps (workload_splitter.cpp:370-398) flags such an
+// op when a workload's channel count is NOT in supportedChannelsDW =
+// arch37xx::supportedChannelsForNPU37XX = {64, 32, 16}
+// (NPU40XX/dialect/VPU/strategies_initializer.cpp:104-106 — the 40XX
+// factory reuses the 37XX table); splitWorkload (:567-655) then splits
+// the workload's C range into splitWorkloadChannel's greedy max→min
+// decomposition (dpu_tiler.cpp:132-148: while wlChannel >= sc: emit sc)
+// and DROPS the recorded input workload (the preserveInputWorkload
+// guard requires exactly one new workload, :600-607 — a channel split
+// re-reads different input channel ranges) — ComputeNCEInputWorkloads,
+// which runs right after, back-infers each new workload's input tile.
+//
+// The other two invalid arms decline on the corpus (loud records):
+// findInvalidSparseOps requires a SparseTensorType RESULT
+// (workload_splitter.cpp:340-368 — the corpus's sparsity is
+// weights-only); findInvalidNCEPermuteOps requires an NCEPermute op
+// (:400-428 — none exists).
+// ---------------------------------------------------------------------------
+
+/// nce_utils.cpp:63-65 `isDepthwiseOp`.
+fn is_depthwise_op(name: &OpName) -> bool {
+    name.dialect == "VPU"
+        && matches!(
+            name.op.as_str(),
+            "NCEDepthConvolution" | "NCEMaxPool" | "NCEAveragePool"
+        )
+}
+
+/// arch37xx::supportedChannelsForNPU37XX (nce_workload_channels.hpp:12)
+/// — max→min order, the splitWorkloadChannel contract
+/// (dpu_tiler.cpp:127: "Numbers in supportedChannels should be reversed
+/// order from max to min").
+const SUPPORTED_CHANNELS_DW: [i64; 3] = [64, 32, 16];
+
+/// dpu_tiler.cpp:132-148 `splitWorkloadChannel` — the greedy max→min
+/// decomposition. Returns None on a non-representable remainder (the
+/// C++ logs and returns the empty list; the caller throws).
+fn split_workload_channel(wl_channel: i64, supported: &[i64]) -> Option<Vec<i64>> {
+    let mut sizes = Vec::new();
+    let mut rest = wl_channel;
+    for &sc in supported {
+        while rest >= sc {
+            sizes.push(sc);
+            rest -= sc;
+        }
+    }
+    if rest != 0 {
+        return None;
+    }
+    Some(sizes)
+}
+
+pub struct CorrectNCEWorkloadsPass;
+
+impl Pass for CorrectNCEWorkloadsPass {
+    fn name(&self) -> &'static str {
+        "VPU.CorrectNCEWorkloads"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/VPU/transforms/passes/correct_nce_workloads.cpp:39-48 + dialect/VPU/interfaces/workload_splitter.cpp:34-139 (correctInvalidWorkload, the depthwise arm)"
+    }
+    fn run(&mut self, ctx: &mut IrContext, _pc: &PassContext) -> Result<(), PassError> {
+        for body in func_bodies(ctx) {
+            for op in ctx.walk_block(body) {
+                let name = ctx.op(op).name.clone();
+                if !is_nce_op(&name) || !is_depthwise_op(&name) {
+                    continue;
+                }
+                // the single-workload attr form the split pass stamped
+                let Some(out_end) = ctx
+                    .get_attr(op, "workload_out_end")
+                    .and_then(|a| a.as_int_array())
+                    .map(|a| a.to_vec())
+                else {
+                    continue;
+                };
+                // findInvalidDepthwiseOps: the workload channel count
+                // must be a supported DW channel
+                let wl_channels = out_end[2] + 1;
+                if SUPPORTED_CHANNELS_DW.contains(&wl_channels) {
+                    continue;
+                }
+                // splitWorkloadChannel (:610-616) — the greedy split;
+                // a non-representable remainder is the C++ throw
+                let Some(sizes) = split_workload_channel(wl_channels, &SUPPORTED_CHANNELS_DW)
+                else {
+                    return Err(PassError {
+                        pass: "VPU.CorrectNCEWorkloads",
+                        message: format!(
+                            "VPU.{} at '{:?}': splitWorkloadChannel failed — \
+                             workload channel {wl_channels} is not a \
+                             combination of {SUPPORTED_CHANNELS_DW:?} \
+                             (workload_splitter.cpp:610-616)",
+                            name.op,
+                            ctx.op(op).loc
+                        ),
+                    });
+                };
+                // splitWorkload (:626-654): the new workloads carry the
+                // SAME W/H extents and mpe mode, the C range split at
+                // the workload's channel offset; the recorded INPUT
+                // workload is dropped (the preserveInputWorkload guard)
+                // — ComputeNCEInputWorkloads back-infers per workload.
+                // Substrate encoding: the channel-split list rides the
+                // `workload_c_split` attr next to the split pass's
+                // single-workload W/H attrs.
+                ctx.set_attr(
+                    op,
+                    "workload_c_split",
+                    crate::vpux::ir::Attribute::IntArray(sizes),
+                );
+                ctx.op_mut(op).attrs.remove("workload_in_start");
+                ctx.op_mut(op).attrs.remove("workload_in_end");
             }
         }
         Ok(())

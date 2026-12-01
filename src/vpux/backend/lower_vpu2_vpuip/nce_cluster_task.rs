@@ -309,30 +309,70 @@ fn create_nce_cluster_task(
     // addDPUTasks (nce_cluster_task.cpp:36-124): one DPUTaskOp per
     // workload — the VPU op's workload attrs (the workloads family's
     // product, stage28-mnist) become the task's variant entry, with
-    // the W/H/C out-start/end mapping (:99-117) and the mpe mode
+    // the W/H/C out-start/end mapping (:99-117) and the mpe mode.
+    // GQA14: the CorrectNCEWorkloads channel split — one DPUTask per
+    // SPLIT workload (the reference's own form: the mask_add expand
+    // MaxPool's two 64-channel DPUTasks, the dpu.variant
+    // 1344-vs-1568 owner), each carrying its own C-offset out tile and
+    // z-offset in tile (splitWorkload's per-workload offsets,
+    // workload_splitter.cpp:626-654).
     let has_workloads = ctx.get_attr(anchor, "workload_out_end").is_some();
     if has_workloads {
         let variants_block = ctx.regions[ctx.op(task).regions[0].0 as usize].blocks[0];
-        let dpu_task = crate::vpux::ir::create_op_at(
-            ctx,
-            OpName::new("VPUIP", "DPUTask"),
-            vec![],
-            vec![],
-            ctx.op(anchor).loc.clone(),
-            crate::vpux::ir::InsertPos::BlockEnd(variants_block),
-        );
-        for key in [
-            "workload_in_start",
-            "workload_in_end",
-            "workload_out_start",
-            "workload_out_end",
-        ] {
-            if let Some(a) = ctx.get_attr(anchor, key) {
-                ctx.set_attr(dpu_task, key, a.clone());
+        let c_split = ctx
+            .get_attr(anchor, "workload_c_split")
+            .and_then(|a| a.as_int_array())
+            .map(|a| a.to_vec());
+        let z_starts = ctx
+            .get_attr(anchor, "workload_in_z_split")
+            .and_then(|a| a.as_int_array())
+            .map(|a| a.to_vec());
+        // the per-workload (out C offset, in z start, size) triples
+        let workloads: Vec<(i64, i64, i64)> = match (&c_split, &z_starts) {
+            (Some(sizes), Some(zs)) if sizes.len() == zs.len() && sizes.len() > 1 => sizes
+                .iter()
+                .zip(zs.iter())
+                .scan(0i64, |c_off, (&s, &z)| {
+                    let pair = (*c_off, z, s);
+                    *c_off += s;
+                    Some(pair)
+                })
+                .collect(),
+            _ => vec![(0, 0, -1)], // -1: the unsplit form, z untouched
+        };
+        for (c_off, z_off, size) in workloads {
+            let dpu_task = crate::vpux::ir::create_op_at(
+                ctx,
+                OpName::new("VPUIP", "DPUTask"),
+                vec![],
+                vec![],
+                ctx.op(anchor).loc.clone(),
+                crate::vpux::ir::InsertPos::BlockEnd(variants_block),
+            );
+            for key in [
+                "workload_in_start",
+                "workload_in_end",
+                "workload_out_start",
+                "workload_out_end",
+            ] {
+                if let Some(Attribute::IntArray(a)) = ctx.get_attr(anchor, key) {
+                    let mut a = a.to_vec();
+                    // splitWorkload's per-workload z coordinates
+                    // (workload_splitter.cpp:636-645): out z =
+                    // c_off..c_off+size-1, in z = z_off..z_off+size-1
+                    if size >= 0 && a.len() == 3 {
+                        a[2] = if key.starts_with("workload_out") {
+                            c_off
+                        } else {
+                            z_off
+                        } + if key.ends_with("end") { size - 1 } else { 0 };
+                    }
+                    ctx.set_attr(dpu_task, key, Attribute::IntArray(a));
+                }
             }
-        }
-        if let Some(mpe) = ctx.get_attr(anchor, "workload_mpe_mode") {
-            ctx.set_attr(dpu_task, "mpe_mode", mpe.clone());
+            if let Some(mpe) = ctx.get_attr(anchor, "workload_mpe_mode") {
+                ctx.set_attr(dpu_task, "mpe_mode", mpe.clone());
+            }
         }
     }
     task
