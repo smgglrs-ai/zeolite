@@ -3317,3 +3317,70 @@ AdjustMemorySpaceForSHVOps, the same owner gqa-rot blocks on).
 - Gates: m4 + rope FULL-BLOB BYTE GATES IDENTICAL after every commit;
   all 967 tests green; fmt clean; `zeolite blob` sha256
   795525b2..c96 unchanged; goldens untouched (read-only).
+
+## stage30-zdec7 (2026-12-01, branch stage30-zdec7) — THE MULTI-KERNEL SHV FORM + ConvertToDMA: shave.text/.data BYTE-IDENTICAL on zdec2; the SW-coverage attribution CORRECTED (docs/vpux-zdec7-report.md)
+
+- **THE CASCADE MEASURED** (zdec2 re-emitted under the merged
+  stage30-mnist5 scheduler): the blob held 791496 B in section frame
+  but the machinery landed — barriers 56 -> 44 (golden 49), bootstrap
+  224 -> 176 (golden 64), and EVERY DPU address word moved into the
+  golden's 0x18000-class head-of-map (the two-run FeasibleAllocation
+  + PrefetchDataOps round structure works on zdec2's 71-buffer graph;
+  the per-task DPU diff dropped to 3-8 words: small CMX offset deltas
+  + the maxpool/expand-conv order swap at slots 2/3+13/14 + the
+  barrier mask words).
+- **THE MULTI-KERNEL SHV FORM** (blob.rs + task_sections.rs): the old
+  SHV emitter materialized ONE task's kernel entry — correct only for
+  the single-kernel corpora. Now shave.text = the DISTINCT kernel
+  entries' .text in first-use task order at 1024-B-aligned offsets +
+  ONE section-level 128-B prefetch pad (the golden's own layout,
+  pinned member-for-member against the prebuild ELFs), shave.data the
+  same concat, shave.params the PER-TASK kernel-args blobs at
+  64-B-aligned offsets with the invocation relas carrying each task's
+  offset as the addend (the golden's per-task addends 0x0/0x80/…).
+- **VPUIP.ConvertToDMA TRANSLATED** (convert_to_dma.rs, corpus-scoped,
+  was a wave-6 gap): the isLegalAndBeneficialConvertToDMA gate
+  (satisfiesOptimizedMemPermute + the distribution check +
+  getPermuteDMASubInputShapes: the merged-input-shape consolidation,
+  the double-sortIndex merged perm, the sub-byte rule, the 40XX
+  plane split) + the SwKernelMemPermuteConverter's 40XX arm (arch >
+  NPU37XX: ONE PermuteDMA(input, outputBuf, memPerm) — the 37XX split
+  arms and the d2s/s2t/tile/upsampling/expand converters are loud
+  gaps). THE IDENTIFICATION: our 2 MemPermute SW kernels ARE the
+  golden's 2 PermuteDMA ops (identical shapes + perm, only loc
+  strings differ) — both convert, exactly the golden's outcome.
+- **THE CORRECTED ATTRIBUTION** (the zdec6 ledger was INVERTED): the
+  golden runs ZERO MemPermute SW kernels; the 21-vs-13 SW-task delta
+  is TileActShaveKernelTask's 2-shave run tiling
+  (MAX_SHAVES_PER_TILE_2 = 2), NOT "8 MemPermutes as SW".
+- **THE zdec2 DIFF NOW**: 848136 B (golden 852248, was 791496 at
+  session start): shave.text/.data IDENTICAL (73184/128),
+  task.dma.0.1 at the EXACT golden size 2016 (9 CMX tasks; the
+  golden's 2 PermuteDMA descriptors carry the 2-D cfg word …002 ours
+  serializes …000 — the permuted transaction words), MetadataSection/
+  PlatformInfo/notes/compiler.hash/nnrt_config/metadata.cmx/CMX
+  workspace/symtabs/strtabs ALL OK. The byte-granular remainder (the
+  dependency-ordered ledger): (1) TileActShaveKernelTask (11 ops/11
+  runs vs 11/21 — shave.params 4424 vs 6344, range 440 vs 840,
+  invocation 1056 vs 2016 + the run-attrs updates); (2) the
+  PermuteDMA 2-D transaction + the dma.0.0 queue composition (44 vs
+  38 DDR tasks — the view-composition family: SubView 38 vs 98,
+  GenericReshape 63 vs 52); (3) the constant band (678912 vs
+  677888); (4) the barrier real-id permutation + managedBarrier 45
+  vs 49 + the 2/3+13/14 task-order swap; (5) the WLM pages (workItem
+  256 vs 1600, bootstrap 180 vs 64); (6) the small CMX address
+  residuals in the DPU invariants.
+- **THE HONEST PERF STATE**: the zdec2 compile-perf gate
+  (zdec6_dbg_compile_perf) is RED ON THE INHERITED HEAD — 0.254 s
+  median at the stage30-zdec6 merge commit (where the session report
+  recorded 0.039-0.100 s) and 0.264 s at this branch's HEAD before
+  any zdec7 change; the emission itself is 6 ms (split-probed) — the
+  cost is the IE chain (two mlir.canonicalizer runs at 158+86 ms
+  dominate; the named lever for the next session).
+- Gates: m4 + rope FULL-BLOB BYTE GATES IDENTICAL after every commit
+  (the wave9 m4/rope FIXTURE states re-pinned — the fixture chains
+  carry MemPermute SwKernels the XML chains eliminate at the IE
+  stage; ConvertToDMA converts them per the reference's own arm);
+  970 tests green (the inherited zdec2 perf gate the only red); fmt
+  clean; `zeolite blob` sha256 795525b2..c96 unchanged; goldens
+  untouched.
