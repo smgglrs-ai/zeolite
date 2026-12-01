@@ -1106,7 +1106,11 @@ pub fn emit_task_sections(ctx: &IrContext) -> Result<TaskSections, String> {
 /// getRootBufferPointer's viewOffset walk, patch_weights_table.cpp:
 /// 305-327 "Only SubViewOp is assumed to contribute to offset change"),
 /// the ViewOp is a pure retype.
-fn nce_operand_addr(ctx: &IrContext, v: ValueId) -> Option<u64> {
+/// The operand's (CMX address, swizzled) — the walk resolves the view
+/// chain to the root DeclareBuffer; `swizzled` reports the buffer's
+/// swizzlingKey attr (the Swizzling pass's stamp — the emitter's
+/// odu_cfg swizzle_key / variant swizzle_key_offset sources).
+fn nce_operand_addr(ctx: &IrContext, v: ValueId) -> Option<(u64, bool)> {
     let mut v = v;
     let mut view_offset: u64 = 0;
     for _ in 0..8 {
@@ -1155,11 +1159,12 @@ fn nce_operand_addr(ctx: &IrContext, v: ValueId) -> Option<u64> {
                         .and_then(|a| a.as_int())
                         .unwrap_or(0);
                     if section.contains("CMX") {
-                        return Some(
+                        return Some((
                             crate::vpux::backend::vpux_ip::feasible_allocation::CMX_BASE
                                 + off as u64
                                 + view_offset,
-                        );
+                            ctx.get_attr(op, "swizzlingKey").is_some(),
+                        ));
                     }
                     return None;
                 } else {
@@ -1320,16 +1325,19 @@ fn emit_dpu_tasks(
         // slot_operand frame above — the MAXPOOL tasks carry no
         // weights/weight_table, their wt/kg fields resolve to the CMX
         // base)
-        let act_addr = nce_operand_addr(ctx, input_v)
-            .unwrap_or(crate::vpux::backend::vpux_ip::feasible_allocation::CMX_BASE);
-        let odu_addr = nce_operand_addr(ctx, output_v)
-            .unwrap_or(crate::vpux::backend::vpux_ip::feasible_allocation::CMX_BASE);
+        let act_resolved = nce_operand_addr(ctx, input_v);
+        let odu_resolved = nce_operand_addr(ctx, output_v);
+        let cmx_base = crate::vpux::backend::vpux_ip::feasible_allocation::CMX_BASE;
+        let act_addr = act_resolved.map(|(a, _)| a).unwrap_or(cmx_base);
+        let odu_addr = odu_resolved.map(|(a, _)| a).unwrap_or(cmx_base);
+        let act_swizzled = act_resolved.map(|(_, s)| s).unwrap_or(false);
+        let odu_swizzled = odu_resolved.map(|(_, s)| s).unwrap_or(false);
         let wt_base = weights_v
-            .and_then(|w| nce_operand_addr(ctx, w))
-            .unwrap_or(crate::vpux::backend::vpux_ip::feasible_allocation::CMX_BASE);
+            .and_then(|w| nce_operand_addr(ctx, w).map(|(a, _)| a))
+            .unwrap_or(cmx_base);
         let kg_table_addr = weight_table_v
-            .and_then(|w| nce_operand_addr(ctx, w))
-            .unwrap_or(crate::vpux::backend::vpux_ip::feasible_allocation::CMX_BASE);
+            .and_then(|w| nce_operand_addr(ctx, w).map(|(a, _)| a))
+            .unwrap_or(cmx_base);
         // THE FUSED-FORM REGISTER DELTAS (the sparsity-compressed
         // weights — the golden m4's own form):
         // - wt_offset = 0x0 STATIC (dpu.cpp:114-129 — the reloc's
@@ -1474,7 +1482,23 @@ fn emit_dpu_tasks(
                 if is_superdense {
                     odu |= 1 << 18; // MODE_SUPERDENSE
                 }
+                // configureSwizzleData (expand_dpu_config_invariant_odu.
+                // cpp:131-143 + ODUSwizzleDataOp -> lower_to_registers
+                // .hpp:667-671): the OUTPUT buffer's swizzle key lands
+                // in odu_cfg bits 21-23 (the golden's swizzled tasks
+                // carry 0x06a20004 — key 5)
+                if odu_swizzled {
+                    odu |= 5 << 21;
+                }
                 (*invp).registers.odu_cfg = odu;
+                // IDUActSwizzleOp -> Field_swizzle_key_offset
+                // (lower_to_registers.hpp:771-775; the field sits at
+                // bits 6-8 — types.td:504 bf_SwizzleKeyOffsetAddr size
+                // 3 pos 6): the INPUT buffer's swizzle key on the
+                // variant (the golden's 0x40000153 — key 5 = 0x140)
+                if act_swizzled {
+                    var.registers.offset_addr |= 5 << 6;
+                }
             }
         }
         let inv_bytes =

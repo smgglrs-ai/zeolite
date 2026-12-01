@@ -45,6 +45,7 @@ pub mod patch_weights_table;
 pub mod pipelines;
 pub mod propagate_sparsity_compression;
 pub mod static_allocation;
+pub mod swizzling;
 pub mod ungroup_sparse_buffers;
 
 pub use add_copy_between_swkernels_and_network_io::AddCopyBetweenSWKernelsAndNetworkIOPass;
