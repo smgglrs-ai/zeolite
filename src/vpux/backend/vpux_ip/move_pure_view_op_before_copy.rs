@@ -213,21 +213,43 @@ fn move_view_op_to_the_front_of_copy(ctx: &mut IrContext, cast: OpId) -> Result<
     let copy_out_ty = ctx.value(copy_out_buff).ty.clone();
     let view_out_ty = ctx.value(ctx.op(cast).results[0]).ty.clone();
 
-    // :351-372 — the new cast type: the cast's output shape/elem in
-    // the COPY INPUT's memory space, strides recomputed over the new
-    // source (updateStridesForReshape / changeStrides)
-    let new_ty = match ctx.op(cast).name.op.as_str() {
-        "PermuteCast" => {
-            let mem_perm = parse_mem_perm(ctx, cast)?;
-            permuted_strides_type(&copy_in_ty, &view_out_ty, &mem_perm)?
+    // MNIST2 RECONCILE: the wasInStridedCopy gate (:327-374) — the
+    // stride recompute happens ONLY when the ORIGINAL copy input was
+    // strided; a compact copy input keeps the cast's own type with
+    // only the memory space moved (newViewOpOutputType =
+    // viewOpOutputType.changeMemSpace(copyOpInputType.getMemSpace())
+    // :324). The m4 chain's copy inputs were strided SubViews (the
+    // recompute was byte-verified); the mnist inter-task chains read
+    // the tasks' compact output buffers — the compact form is the
+    // reference's own product (the CopyOpSequence/CMXToCMXCopy pair's
+    // type-equality gate depends on it).
+    let in_strided = match &copy_in_ty.strides {
+        Some(s) => {
+            let mut compact_ty = copy_in_ty.clone();
+            compact_ty.strides = None;
+            *s != compact_ty.get_strides()
         }
-        "GenericReshape" | "ShapeCast" => reshaped_strides_type(&copy_in_ty, &view_out_ty)?,
-        "QuantizeCast" => NdType {
-            strides: Some(copy_in_ty.get_strides()),
+        None => false,
+    };
+    let new_ty = if !in_strided {
+        NdType {
             mem_kind: copy_in_ty.mem_kind,
             ..view_out_ty.clone()
-        },
-        _ => return Ok(false),
+        }
+    } else {
+        match ctx.op(cast).name.op.as_str() {
+            "PermuteCast" => {
+                let mem_perm = parse_mem_perm(ctx, cast)?;
+                permuted_strides_type(&copy_in_ty, &view_out_ty, &mem_perm)?
+            }
+            "GenericReshape" | "ShapeCast" => reshaped_strides_type(&copy_in_ty, &view_out_ty)?,
+            "QuantizeCast" => NdType {
+                strides: Some(copy_in_ty.get_strides()),
+                mem_kind: copy_in_ty.mem_kind,
+                ..view_out_ty.clone()
+            },
+            _ => return Ok(false),
+        }
     };
 
     // :393-395 — retarget the cast in place: input = the Copy's input,

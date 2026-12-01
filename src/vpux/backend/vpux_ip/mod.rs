@@ -39,6 +39,7 @@ pub mod fuse_last_copy;
 pub mod move_pure_view_op_before_copy;
 pub mod ops;
 pub mod optimize_async_deps;
+pub mod optimize_convert_dma;
 pub mod optimize_copies;
 pub mod patch_weights_table;
 pub mod pipelines;

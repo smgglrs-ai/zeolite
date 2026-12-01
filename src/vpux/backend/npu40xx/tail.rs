@@ -92,11 +92,6 @@ const ROOT_ABSENT: &[(&str, &[(&str, &str)], &str)] = &[
         "insert_copy_for_eltwise_in_place_input.cpp — roots on eltwise ops",
     ),
     (
-        "VPUIP.OptimizeConvertDMAOp",
-        &[("VPUIP", "ConvertDMA")],
-        "optimize_convert_dma_op.cpp — roots on VPUIP.ConvertDMAOp",
-    ),
-    (
         "VPUIP.OptimizeConcatViewCopies",
         &[("VPUIP", "ConcatView")],
         "optimize_concatview_copies.cpp — roots on VPUIP.ConcatViewOp",

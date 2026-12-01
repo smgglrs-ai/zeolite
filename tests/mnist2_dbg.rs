@@ -111,9 +111,55 @@ fn build_stages() -> Vec<Box<dyn Pass>> {
     ]
 }
 
-/// Print the whole module's ops in a pseudo-MLIR form (name, loc,
-/// operand/result types, attrs) — the session's diff substrate.
-pub fn dump_ir(ctx: &IrContext) -> String {
+/// A deep copy of the arena (the boundary probes run passes on a
+/// snapshot) — the arena structs are not Clone (the mlir-arena
+/// decision), so the copy is field-by-field.
+fn clone_ctx(ctx: &IrContext) -> IrContext {
+    let mut out = IrContext::default();
+    out.ops = ctx
+        .ops
+        .iter()
+        .map(|o| zeolite::vpux::ir::OpData {
+            name: o.name.clone(),
+            operands: o.operands.clone(),
+            results: o.results.clone(),
+            regions: o.regions.clone(),
+            block: o.block,
+            attrs: o.attrs.clone(),
+            loc: o.loc.clone(),
+        })
+        .collect();
+    out.blocks = ctx
+        .blocks
+        .iter()
+        .map(|b| zeolite::vpux::ir::BlockData {
+            parent: b.parent,
+            args: b.args.clone(),
+            ops: b.ops.clone(),
+        })
+        .collect();
+    out.regions = ctx
+        .regions
+        .iter()
+        .map(|r| zeolite::vpux::ir::RegionData {
+            parent: r.parent,
+            blocks: r.blocks.clone(),
+        })
+        .collect();
+    out.values = ctx
+        .values
+        .iter()
+        .map(|v| zeolite::vpux::ir::ValueData {
+            def: v.def,
+            ty: v.ty.clone(),
+            uses: v.uses.clone(),
+        })
+        .collect();
+    out.root_op = ctx.root_op;
+    out
+}
+
+fn dump_ir(ctx: &IrContext) -> String {
     let mut out = String::new();
     for op in ctx.walk_block(ctx.module_block()) {
         dump_op(ctx, op, 0, &mut out);
@@ -200,6 +246,60 @@ fn mnist2_dbg_dump_our_forms() {
         dump_ir(&ctx),
     )
     .unwrap();
+    // the member-417..438 boundary probes (the input chain's forms)
+    {
+        let mut c2 = clone_ctx(&ctx);
+        zeolite::vpux::backend::vpux_ip::move_pure_view_op_before_copy::MovePureViewOpBeforeCopyPass
+            .run(&mut c2, &pc)
+            .unwrap();
+        zeolite::vpux::backend::vpux_ip::convert_expand::ConvertExpandPass
+            .run(&mut c2, &pc)
+            .unwrap();
+        CanonicalizerPass.run(&mut c2, &pc).unwrap();
+        zeolite::vpux::backend::vpux_ip::optimize_copies::OptimizeCopiesPass
+            .run(&mut c2, &pc)
+            .unwrap();
+        std::fs::write(
+            "/tmp/opencode/mnist-dumps/our-post-optimize-copies.ir",
+            dump_ir(&c2),
+        )
+        .unwrap();
+        zeolite::vpux::backend::vpux_ip::optimize_convert_dma::OptimizeConvertDMAOpPass
+            .run(&mut c2, &pc)
+            .unwrap();
+        std::fs::write(
+            "/tmp/opencode/mnist-dumps/our-post-optimize-convert-dma.ir",
+            dump_ir(&c2),
+        )
+        .unwrap();
+    }
+    // THE REAL-TAIL member-by-member probe: run the pinned tail entries
+    // in order, dumping the IR entering OptimizeConvertDMAOp (the
+    // isolated probe fires — find what the real sequence changes)
+    {
+        let mut c3 = clone_ctx(&ctx);
+        for mut entry in
+            zeolite::vpux::backend::npu40xx::pipelines::build_vpuip_default_hw_pipeline_40xx(
+                &zeolite::vpux::backend::npu40xx::pipelines::Arch40xxDefaultHwOptions::default(),
+            )
+        {
+            let name = entry.name();
+            if name == "VPUIP.OptimizeConvertDMAOp" {
+                std::fs::write(
+                    "/tmp/opencode/mnist-dumps/our-real-pre-convert-dma.ir",
+                    dump_ir(&c3),
+                )
+                .unwrap();
+            }
+            let r =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| entry.run(&mut c3, &pc)));
+            if r.is_err() {
+                println!("C3 PANIC at member {name}");
+                std::fs::write("/tmp/opencode/mnist-dumps/our-c3-panic.ir", dump_ir(&c3)).unwrap();
+                break;
+            }
+        }
+    }
     let tail = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         run_default_hw_tail(&mut ctx, &pc)
     }));
@@ -210,6 +310,9 @@ fn mnist2_dbg_dump_our_forms() {
             .unwrap_or_default()
     });
     println!("TAIL PANIC: {msg:?}");
+    if msg.is_some() {
+        std::fs::write("/tmp/opencode/mnist-dumps/our-panic.ir", dump_ir(&ctx)).unwrap();
+    }
     std::fs::write("/tmp/opencode/mnist-dumps/our-post-tail.ir", dump_ir(&ctx)).unwrap();
     if msg.is_none() {
         // THE BLOB EMISSION + the golden diff (the mission's gate form)
