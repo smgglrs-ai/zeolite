@@ -158,12 +158,16 @@ pub fn build_vpuip_default_hw_pipeline_40xx(
         "VPU.CostModelAnalysisConstruct",
         "dialect/VPU/transforms/passes/cost_model_analysis.cpp",
     ));
-    // :66
-    // GQA6 RECONCILE: TRANSLATED (the stage31-gqa6 session — the
-    // non-cluster SwKernelRewriter corpus-scoped: the subview tiling
-    // arm; the copy arm is a loud gap, no corpus op takes it)
+    // :66 — TileActShaveKernelTask (TRANSLATED — safeRunOnFunc
+    // :3353-3356 runs SwKernelRewriter; the zdec8/zdec9 session's
+    // tile_act_shave_kernel_task.rs is the superset translation: it
+    // carries the RoPE cos/sin H-dim-sharing back-inference arm
+    // (backInferSwKernelInputTile) that zdec2's rope tiling needs —
+    // the stage31 merge's gqa6-only module ERRORED loudly there and
+    // the tail skip dropped the whole tiling; both corpora gate green
+    // on this one)
     v.push(BackendEntry::Pass(Box::new(
-        crate::vpux::backend::vpux_ip::tile_act_shave_kernel::TileActShaveKernelTaskPass,
+        crate::vpux::backend::vpux_ip::tile_act_shave_kernel_task::TileActShaveKernelTaskPass,
     )));
     // :71
     // :71 — MovePureViewOpBeforeCopy (TRANSLATED, the stage27-m4fin

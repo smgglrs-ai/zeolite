@@ -432,26 +432,46 @@ fn reorder_content_bytes(
     let in_strides = mem_strides(&in_ty.order);
     let out_strides = mem_strides(&out_ty.order);
     let rank = shape.len();
+    // PERF (the stage32-zdec9 compile-perf round): the per-element
+    // offset DOT PRODUCTS (O(rank) each, debug-built) dominated the
+    // zdec2 chain (~100 ms in the member-30 canonicalizer over the
+    // embedding-class consts); the offsets are linear in the logical
+    // index, so the odometer below maintains them INCREMENTALLY —
+    // the (in_off, out_off) sequence is exactly the dot-product
+    // sequence (the m4/rope/mnist byte gates pin the equivalence).
+    let coef = |strides: &[i64], perm: &[crate::vpux::ir::types::Dim]| {
+        let mut c = vec![0i64; rank];
+        for (p, &dm) in perm.iter().enumerate() {
+            c[dm.0 as usize] = strides[p];
+        }
+        c
+    };
+    let in_c = coef(&in_strides, &in_perm);
+    let out_c = coef(&out_strides, &out_perm);
     let mut idx = vec![0i64; rank];
     let mut out = vec![0u8; bytes.len()];
+    let mut in_off = 0i64;
+    let mut out_off = 0i64;
     for _ in 0..(bytes.len() / elem_bytes) {
-        let mut in_off = 0i64;
-        let mut out_off = 0i64;
-        for (p, &d) in in_perm.iter().enumerate() {
-            in_off += idx[d.0 as usize] * in_strides[p];
-        }
-        for (p, &d) in out_perm.iter().enumerate() {
-            out_off += idx[d.0 as usize] * out_strides[p];
-        }
         let (i, o) = (in_off as usize * elem_bytes, out_off as usize * elem_bytes);
         out[o..o + elem_bytes].copy_from_slice(&bytes[i..i + elem_bytes]);
-        // next logical index (last logical dim fastest)
-        for d in (0..rank).rev() {
+        // next logical index (last logical dim fastest), offsets
+        // maintained incrementally
+        let mut d = rank;
+        loop {
+            if d == 0 {
+                break;
+            }
+            d -= 1;
             idx[d] += 1;
+            in_off += in_c[d];
+            out_off += out_c[d];
             if idx[d] < shape[d] {
                 break;
             }
             idx[d] = 0;
+            in_off -= shape[d] * in_c[d];
+            out_off -= shape[d] * out_c[d];
         }
     }
     Some(out)
@@ -1351,29 +1371,43 @@ fn transpose_content_bytes(
     let rank = out_shape.len();
     let total: i64 = out_shape.iter().product();
     let mut out = vec![0u8; total as usize * elem_bytes];
+    // PERF (the stage32-zdec9 compile-perf round): the offsets are
+    // linear in oidx — maintained incrementally instead of the
+    // per-element O(rank) dot products + the per-element in_idx Vec
+    // allocation (~41 ms on the zdec2 embedding consts, debug-built);
+    // the (off, ooff) sequence is identical (the byte gates pin it).
+    let inv_pos = |perm: &[crate::vpux::ir::types::Dim], dim: i64| -> i64 {
+        perm.iter().position(|d| d.0 == dim).unwrap() as i64
+    };
+    // coefficient of oidx[j] in off: in_idx[perm[j]] = oidx[j], and
+    // in_idx[p] rides in_strides at p's position in in_perm
+    let in_c: Vec<i64> = (0..rank as i64)
+        .map(|j| in_strides[inv_pos(&in_perm, perm[j as usize]) as usize])
+        .collect();
+    let out_c: Vec<i64> = (0..rank as i64)
+        .map(|j| out_strides[inv_pos(&out_perm, j) as usize])
+        .collect();
     let mut oidx = vec![0i64; rank];
+    let mut off = 0i64;
+    let mut ooff = 0i64;
     for _ in 0..total {
-        // the source logical index: in[perm[j]] = out[j]
-        let mut in_idx = vec![0i64; rank];
-        for (j, &p) in perm.iter().enumerate() {
-            in_idx[p as usize] = oidx[j];
-        }
-        let mut off = 0i64;
-        for (p, &dm) in in_perm.iter().enumerate() {
-            off += in_idx[dm.0 as usize] * in_strides[p];
-        }
-        let mut ooff = 0i64;
-        for (p, &dm) in out_perm.iter().enumerate() {
-            ooff += oidx[dm.0 as usize] * out_strides[p];
-        }
         let (s, t) = (off as usize * elem_bytes, ooff as usize * elem_bytes);
         out[t..t + elem_bytes].copy_from_slice(&bytes[s..s + elem_bytes]);
-        for d in (0..rank).rev() {
+        let mut d = rank;
+        loop {
+            if d == 0 {
+                break;
+            }
+            d -= 1;
             oidx[d] += 1;
+            off += in_c[d];
+            ooff += out_c[d];
             if oidx[d] < out_shape[d] {
                 break;
             }
             oidx[d] = 0;
+            off -= out_shape[d] * in_c[d];
+            ooff -= out_shape[d] * out_c[d];
         }
     }
     Some(out)
