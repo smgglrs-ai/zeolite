@@ -217,7 +217,9 @@ impl StrategyTargets {
                 }
             }),
         );
-        // :52-59 — the pools
+        // :52-59 — the pools (the IE.MaxPool root = the reference's
+        // IE::MaxPoolOp; the MaxPool8 twin = the substrate importer's
+        // legacy name — see MaxPoolToNCE's registration)
         target.add_dynamic_op(
             IE_MAX_POOL(),
             Box::new(
@@ -230,6 +232,15 @@ impl StrategyTargets {
         // GQA2 RECONCILE: the plain IE.MaxPool root (the reference's
         // own addDynamicallyLegalOp<IE::MaxPoolOp> — the ConvertMemPer
         // muteToOp products on gqa-rot)
+        target.add_dynamic_op(
+            OpName::new("IE", "MaxPool"),
+            Box::new(
+                |c, op, _| match vpu_is::nce_max_pool_is_supported_ie(c, op, true, true) {
+                    Ok(b) => !b,
+                    Err(_) => false,
+                },
+            ),
+        );
         target.add_dynamic_op(
             OpName::new("IE", "MaxPool"),
             Box::new(
@@ -708,7 +719,7 @@ fn transpose_output(
     Ok(ctx.op(reshape_op).results[0])
 }
 
-/// `MaxPoolToNCE` (convert_IE_to_VPU_NCE.cpp:615-688 — the pattern
+// `MaxPoolToNCE` (convert_IE_to_VPU_NCE.cpp:615-688 — the pattern
 /// roots IE.MaxPoolOp; this substrate additionally roots the MaxPool8
 /// variant the mnist import produces, the same conversion body).
 struct MaxPoolToNCE {

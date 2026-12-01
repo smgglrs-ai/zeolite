@@ -196,9 +196,24 @@ impl RewritePattern for ReorderWithLayer {
             return Ok(false);
         }
         // NOTE :1593-1611 — the Tile (isBeneficialReorderFuse/
-        // isBeneficialSwitch) and AffineReshape-before-MemPermute skips:
-        // no IE.Tile / IE.MemPermute exists in the corpus (recorded with
-        // the citations).
+        // isBeneficialSwitch) skips: no IE.Tile exists in the corpus
+        // (recorded with the citations).
+        // :1604-1611 — skip reorder propagation for an AffineReshape with
+        // changed data rank whose output's FIRST user is a MemPermute (the
+        // back-inference error guard). Translated with the zdec2 pv-chain
+        // round — MemPermutes exist from ConvertToMemPermute on.
+        if name.to_string() == "IE.AffineReshape" {
+            let in_rank = rw.ctx.value(operands[0]).ty.shape.rank();
+            let out_rank = rw.ctx.value(rw.ctx.op(op).results[0]).ty.shape.rank();
+            if in_rank != out_rank {
+                let out = rw.ctx.op(op).results[0];
+                if let Some(first_use) = rw.ctx.value(out).uses.first() {
+                    if rw.ctx.op(first_use.op).name.to_string() == "IE.MemPermute" {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
         // :1612-1627 — skip when the Reorder only feeds (through view
         // ops) a Return, or a size-increasing Convert that returns
         if let Some(consumer) = get_convert_or_return_op_consumer(rw.ctx, arg_reorder) {
