@@ -3165,6 +3165,7 @@ AdjustMemorySpaceForSHVOps, the same owner gqa-rot blocks on).
   795525b2..c96 unchanged, goldens untouched. ALSO: the unresolved
   conflict markers the stage28-zdec2 merge left in this file removed
   (both stage entries kept).
+<<<<<<< HEAD
 ## stage29-zdec5 (2026-12-01, branch stage29-zdec5) — the res-chain collapse: zdec2's ConvertIEToVPUNCE-entry state is FORM-IDENTICAL to the reference; the emission probe reaches the DPU serializer (docs/vpux-zdec5-report.md)
 
 - **THE MISSION'S BISECT CORRECTION**: every dumped member 460-501
@@ -3214,3 +3215,42 @@ AdjustMemorySpaceForSHVOps, the same owner gqa-rot blocks on).
 - Gates: m4 + rope BYTE GATES IDENTICAL after every increment; all
   954 tests green, fmt clean, `zeolite blob` sha256 795525b2..c96
   unchanged, goldens untouched.
+=======
+## stage29-gqa3 (2026-12-01, branch stage29-gqa3) — the members-165-240 fold family + the walk to the emission (docs/vpux-gqa3-report.md)
+
+- **FusePermuteCasts + FuseMemPermAndPermCast** (permute_cast.cpp:60-91
+  + permute_infer.hpp:19-61): the IE.PermuteCastOp canonicalization
+  patterns — PC(PC(x)) composes into ONE PC with the composed mem_perm
+  (the canFuseIntoPermuteCastOp arm). gqa boundary PC 19→16 (the
+  pre-pool PC exactly the reference's c2v form); zdec2 PC 41→37 = the
+  reference's OWN number (live dump zdec2-c2vnce-BEFORE.ir).
+- **MoveUpThroughGather attr-name bug**: the translation read
+  'axis_value' where the substrate's Gathers carry 'axis' — never fired
+  on importer Gathers; fixed + the in-AR result order from the original
+  AR. The cos/sin gathers now the reference's own AR-above-Gather form.
+- **THREE decline-as-error bugs** (the gqa walk's catches): (1)
+  MovePureViewOpBeforeCopy's inferReshapeOutputStrides declines are
+  PATTERN declines (move_pure_view_op_before_copy.cpp:385-388), not
+  pass errors; (2) FuseConstants' null-copyOp return is a matchFailed
+  TASK decline (constant_fusion.cpp:206-209 — gqa's sv conv ConcatView
+  weights = the reference's own decline); (3) PatchWeightsTable's
+  getRootBufferPointer root-not-DeclareBuffer arm returns the
+  defaultValue 0 (patch_weights_table.cpp:292-297).
+- **The WLM SHV page re-wiring arm** (barrier_pages_split.cpp:663-698):
+  a SHV task with a smaller page than its FIFO predecessor is
+  re-assigned + barrier-re-wired (producers added to the predecessor's
+  wait barriers unless isDepFromTaskToBarrier; the task re-consumes
+  them; map-only, the setWaitBarriers convention). gqa's 19-SW.Kernel
+  graph is the first corpus carrier.
+- **The gqa emission walk** (tests/gqa3_dbg.rs
+  gqa3_dbg_full_chain_emission_probe): crosses MovePureViewOpBeforeCopy
+  → FuseConstants → PatchWeightsTable → WlmSplitGraphToPages; STOPS at
+  VPURT.AssignPhysicalBarriers ("Barrier simulation (with WLM page)
+  failed: blocked at DMA [12, 0]; DPU 0/6; ACT 8/16; BAR 27/39") — the
+  named next owner. The boundary remainder: the mm2conv value-chain
+  factoring (AR(.input_2)+Transpose vs the reference's plain ov
+  Transpose) + the seqlens Broadcast/RS family.
+- Gates: m4 + rope FULL-BLOB BYTE GATES IDENTICAL after every
+  increment; all 955 tests green; fmt clean; `zeolite blob` sha256
+  795525b2..c96 unchanged; goldens untouched.
+>>>>>>> stage29-gqa3

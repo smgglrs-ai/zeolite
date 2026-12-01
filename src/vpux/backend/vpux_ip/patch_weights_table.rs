@@ -139,20 +139,27 @@ fn patch_task(ctx: &mut IrContext, task: OpId) -> Result<(), PassError> {
     // the fused form's baseOffset = the table root buffer's byte
     // offset (the fused DeclareBuffer the table SubView roots at)
     let base_offset = root_offset;
+    // :292-297 — getRootBufferPointer(weights, 0): a weights operand
+    // whose root is not a DeclareBuffer takes the DEFAULT VALUE 0 (the
+    // un-fused task's relocation base — gqa's sv conv, the ConcatView
+    // weights the reference's own FuseConstants declined)
+    let weights_ptr_val = weights_ptr.unwrap_or(0);
 
     // getWeightTableSize (:172-192) — the fused arm
-    let weights_ptr = weights_ptr.ok_or_else(|| PassError {
-        pass: PASS,
-        message: format!(
-            "{PASS}: the weights operand of the task at '{:?}' has no root buffer — \
-             getRootBufferPointer failed (patch_weights_table.cpp:289-327)",
-            ctx.op(task).loc
-        ),
-    })?;
-    let table_size = if weights_ptr > base_offset {
-        weights_ptr - base_offset
+    let table_size = if let Some(weights_ptr) = weights_ptr {
+        if weights_ptr > base_offset {
+            weights_ptr - base_offset
+        } else {
+            // unfused: the table type's total size (:188-192)
+            let ty = ctx.value(weight_table).ty.clone();
+            ty.shape.total_size().unwrap_or(0) * (ty.elem_type.bit_width() as i64) / 8
+        }
     } else {
-        // unfused: the table type's total size (:188-192)
+        // :292-297 — getRootBufferPointer's root-not-a-DeclareBuffer
+        // arm RETURNS the defaultValue (0): the un-fused task whose
+        // weights root isn't a DeclareBuffer (gqa's sv conv — the
+        // ConcatView-backed weights the reference's own FuseConstants
+        // declined) keeps the table type's total size
         let ty = ctx.value(weight_table).ty.clone();
         ty.shape.total_size().unwrap_or(0) * (ty.elem_type.bit_width() as i64) / 8
     };
@@ -222,7 +229,7 @@ fn patch_task(ctx: &mut IrContext, task: OpId) -> Result<(), PassError> {
         for oc in 0..oc_count {
             // the zero-point bits preserved (:344-347)
             let zero_point = patched[oc * NUM_ELEM_PER_OC] & 0xF000_0000u32 as i32;
-            let mut new_address = (weights_ptr as i64 + ptr_offset) as i32;
+            let mut new_address = (weights_ptr_val + ptr_offset) as i32;
             new_address |= zero_point;
             patched[oc * NUM_ELEM_PER_OC] = new_address;
             // word1 — the placeholder gate (:351-353)
@@ -242,7 +249,7 @@ fn patch_task(ctx: &mut IrContext, task: OpId) -> Result<(), PassError> {
         let step = words[NUM_ELEM_PER_OC] & 0x0FFF_FFFF;
         for oc in 0..oc_count {
             let zero_point = patched[oc * NUM_ELEM_PER_OC] & 0xF000_0000u32 as i32;
-            let mut new_address = (weights_ptr as i64 + (oc as i64 * step as i64)) as i32;
+            let mut new_address = (weights_ptr_val + (oc as i64 * step as i64)) as i32;
             new_address |= zero_point;
             patched[oc * NUM_ELEM_PER_OC] = new_address;
             if patched[oc * NUM_ELEM_PER_OC + 1] != SPARSITY_PTR_WHEN_NO_SPARSITY {

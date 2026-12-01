@@ -240,9 +240,22 @@ fn move_view_op_to_the_front_of_copy(ctx: &mut IrContext, cast: OpId) -> Result<
         match ctx.op(cast).name.op.as_str() {
             "PermuteCast" => {
                 let mem_perm = parse_mem_perm(ctx, cast)?;
-                permuted_strides_type(&copy_in_ty, &view_out_ty, &mem_perm)?
+                // move_pure_view_op_before_copy.cpp:385-388 — a stride
+                // update failure is the rewriter's own DECLINE (the
+                // copy stays; the walk continues), not a pass error
+                match permuted_strides_type(&copy_in_ty, &view_out_ty, &mem_perm) {
+                    Ok(t) => t,
+                    Err(_) => return Ok(false),
+                }
             }
-            "GenericReshape" | "ShapeCast" => reshaped_strides_type(&copy_in_ty, &view_out_ty)?,
+            "GenericReshape" | "ShapeCast" => {
+                // :385-388 — "Failed to update strides" logs and
+                // returns mlir::failure() — the graceful decline
+                match reshaped_strides_type(&copy_in_ty, &view_out_ty) {
+                    Ok(t) => t,
+                    Err(_) => return Ok(false),
+                }
+            }
             "QuantizeCast" => NdType {
                 strides: Some(copy_in_ty.get_strides()),
                 mem_kind: copy_in_ty.mem_kind,

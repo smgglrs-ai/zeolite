@@ -2032,7 +2032,7 @@ impl RewritePattern for FusePermCastAndMemPerm {
     }
 }
 
-/// permute_cast.cpp:90-93 `IE::PermuteCastOp::getCanonicalizationPatterns`
+// permute_cast.cpp:90-93 `IE::PermuteCastOp::getCanonicalizationPatterns`
 /// — the two PC-rooted arms of fusePermutations (permute_infer.hpp:19-61).
 /// The composition core is shared with the MemPermute-rooted patterns
 /// above (the same total-perm derivation, dump-validated there); the
@@ -2140,9 +2140,16 @@ fn fuse_permutations_pc_rooted(
     Ok(true)
 }
 
-/// permute_cast.cpp:58-66 + 76-81 `FusePermuteCasts` — the outer
+// permute_cast.cpp:58-66 + 76-81 `FusePermuteCasts` — the outer
 /// PermuteCast over an inner PermuteCast becomes ONE PermuteCast over
-/// the inner's input with the composed mem_perm.
+
+/// permute_cast.cpp:60-74 `FusePermuteCasts` — the outer PermuteCast
+/// whose input is another PermuteCast becomes ONE PermuteCast over the
+/// inner input with the COMPOSED mem_perm (permute_infer.hpp:19-61,
+/// the canFuseIntoPermuteCastOp arm :46-53). The gqa-rot carrier: the
+/// ConvertMemPermuteToOp products carry PC(PC(x)) ladders around the
+/// value-chain identity MaxPool (the reference's own canonicalizer
+/// collapses them to the single PC form of gqa-c2v-AFTER.ir :59/:61).
 pub struct FusePermuteCasts;
 impl RewritePattern for FusePermuteCasts {
     fn name(&self) -> &'static str {
@@ -2556,6 +2563,8 @@ impl Pass for CanonicalizerPass {
             // tryToFindPermuteCastOp search machinery)
             set.add(Box::new(FuseMemPermutes));
             set.add(Box::new(FusePermCastAndMemPerm));
+            set.add(Box::new(FusePermuteCasts));
+            set.add(Box::new(FuseMemPermAndPermCast));
             set.add(Box::new(FuseMemPermuteAndPermuteQuantize));
             set.add(Box::new(MemPermuteConvertToPermuteCast));
             // IE.PermuteCastOp::getCanonicalizationPatterns

@@ -407,7 +407,15 @@ impl Pass for WlmSplitGraphToPagesPass {
             // NPU40XX default) so the monotonicity check RUNS: a SHV
             // task's page may not be smaller than its FIFO
             // predecessor's. The m4 SHAVE FIFO holds ONE task — the
-            // check passes with no mutation.
+            // check passes with no mutation. The gqa carrier: the
+            // 19-SW.Kernel graph crosses FIFO pages — the barrier
+            // RE-WIRING arm fires (:663-693): the task is re-assigned
+            // to the predecessor's page, its wait barriers' producers
+            // are added to the predecessor's wait barriers (unless a
+            // dependency already exists), the task becomes a consumer
+            // of the predecessor's wait barriers and stops consuming
+            // its own (map mutations — the IR task operands are
+            // re-synced downstream, the setWaitBarriers convention).
             for (queue_type, task_vec) in &task_op_queues {
                 if queue_type.exec_kind
                     != crate::vpux::core::execution_group_analysis::ExecutorKind::SHAVE_ACT
@@ -417,17 +425,64 @@ impl Pass for WlmSplitGraphToPagesPass {
                 for i in 1..task_vec.len() {
                     let task_ind = task_vec[i] as usize;
                     let prev = task_vec[i - 1] as usize;
-                    if task_page[task_ind] < task_page[prev] {
+                    if task_page[task_ind] >= task_page[prev] {
+                        continue;
+                    }
+                    // :669-671 — the predecessor must have wait
+                    // barriers to depend on (VPUX_THROW)
+                    let prev_wait_bars: Vec<usize> = barrier_info
+                        .get_wait_barriers(prev)
+                        .iter()
+                        .copied()
+                        .collect();
+                    if prev_wait_bars.is_empty() {
                         return Err(PassError {
                             pass: PASS,
                             message: format!(
-                                "Task {task_ind}(page {}) has smaller page assignment than previous \
-                                 task {prev}(page {}) on same cluster — the barrier re-wiring arm \
-                                 (barrier_pages_split.cpp:668-693) is not translated for this shape",
-                                task_page[task_ind], task_page[prev]
+                                "Previous task {prev} has no wait barriers to depend on \
+                                 to fix page assignment (barrier_pages_split.cpp:669-671)"
                             ),
                         });
                     }
+                    // :675-693 — the re-wiring
+                    let task_wait_bars: Vec<usize> = barrier_info
+                        .get_wait_barriers(task_ind)
+                        .iter()
+                        .copied()
+                        .collect();
+                    let mut dep_cache = None;
+                    for &task_wait_bar in &task_wait_bars {
+                        let producers: Vec<usize> = barrier_info
+                            .get_barrier_producers(task_wait_bar)
+                            .iter()
+                            .copied()
+                            .collect();
+                        for &prev_wait_bar in &prev_wait_bars {
+                            for &producer in &producers {
+                                if barrier_info.is_dep_from_task_to_barrier(
+                                    module,
+                                    producer,
+                                    prev_wait_bar,
+                                    &mut dep_cache,
+                                ) {
+                                    continue;
+                                }
+                                barrier_info.add_producer(prev_wait_bar, producer);
+                            }
+                            barrier_info.add_consumer(prev_wait_bar, task_ind);
+                        }
+                        barrier_info.remove_consumer(task_wait_bar, task_ind);
+                    }
+                    task_page[task_ind] = task_page[prev];
+                    let task_op = barrier_info.get_task_op_at_index(module, task_ind);
+                    module.set_attr(
+                        task_op,
+                        "wlmPage",
+                        Attribute::Int {
+                            value: task_page[prev] as i64,
+                            width: 32,
+                        },
+                    );
                 }
             }
 

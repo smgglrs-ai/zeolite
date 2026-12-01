@@ -124,9 +124,8 @@ fn fuse_constants(ctx: &mut IrContext, task: OpId) -> Result<(), PassError> {
     let Some(weight_table_piece) = copy_and_declare(ctx, weight_table, "weight table")? else {
         return Ok(());
     };
-    pieces.push(Some(weight_table_piece));
-    // slot 1: the weights (:149-165 — the Copy must have ONE use and a
-    // const input; a non-const weights input declines the fusion)
+    pieces.push(Some(weight_table_piece)); // slot 1: the weights (:149-165 — the Copy must have ONE use and a
+                                           // const input; a non-const weights input declines the fusion)
     if let Some(w) = slots.weights {
         if ctx.users(w).len() != 1 {
             // "Weights Copy Op has more than one use" — matchFailed
@@ -366,7 +365,16 @@ fn copy_and_declare(
                 }));
             }
         }
-        // spilled: the next Copy up the chain
+        // spilled: the next Copy up the chain — the reference breaks
+        // the walk (declareOp stays null, the task declines) when the
+        // next producer is neither a Copy nor a const
+        if ctx.defining_op(input).is_none() {
+            return Ok(None);
+        }
+        let next_name = ctx.op(ctx.defining_op(input).unwrap()).name.clone();
+        if !(next_name.dialect == "VPUIP" && (next_name.op == "Copy" || next_name.op == "NNDMA")) {
+            return Ok(None);
+        }
         v = input;
     }
 }

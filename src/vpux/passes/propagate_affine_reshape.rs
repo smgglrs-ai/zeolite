@@ -1672,7 +1672,7 @@ impl RewritePattern for MoveUpThroughGather {
         if shape_of(rw.ctx, input).len() != shape_of(rw.ctx, rw.ctx.op(op).results[0]).len() {
             return Ok(false);
         }
-        if rw.ctx.get_attr(op, "axis_value").is_none() {
+        if rw.ctx.get_attr(op, "axis").is_none() {
             return Ok(false);
         }
         // :1840-1843 — the single user is an AffineReshape
@@ -1692,7 +1692,7 @@ impl RewritePattern for MoveUpThroughGather {
         };
         let orig_axis = positive_axis_ind(
             rw.ctx
-                .get_attr(op, "axis_value")
+                .get_attr(op, "axis")
                 .and_then(|a| a.as_int())
                 .unwrap_or(0),
             shape_of(rw.ctx, input).len(),
@@ -1741,7 +1741,11 @@ impl RewritePattern for MoveUpThroughGather {
         let mut new_in_shape = out_shape.clone();
         new_in_shape[new_axis as usize] = gather_in_shape[orig_axis as usize];
         let dim_mapping = ie::ar_dim_mapping(rw.ctx, ar)?;
-        let in_order = rw.ctx.value(input).ty.order;
+        // the in-AR's result order — the ORIGINAL AR's output order (the
+        // reference's new AR [8,64]->[1,1,8,64] lands in the same rank-4
+        // default order the original unsqueeze produced; passing the
+        // rank-2 INPUT order would mis-type the result)
+        let in_order = rw.ctx.value(rw.ctx.op(ar).results[0]).ty.order;
         let ar_loc = ie::take_op_loc(rw.ctx, op, "reshape_in");
         let in_ar = ie::create_affine_reshape(
             rw.ctx,
@@ -1769,7 +1773,7 @@ impl RewritePattern for MoveUpThroughGather {
         }
         rw.ctx.set_attr(
             new_gather,
-            "axis_value",
+            "axis",
             Attribute::Int {
                 value: new_axis,
                 width: 64,
@@ -2776,7 +2780,7 @@ mod tests {
             );
             b.ctx().set_attr(
                 g,
-                "axis_value",
+                "axis",
                 Attribute::Int {
                     value: 0,
                     width: 64,
@@ -2825,7 +2829,7 @@ mod tests {
             &[1, 4, 6]
         );
         assert_eq!(
-            ctx.get_attr(new_g, "axis_value").and_then(|a| a.as_int()),
+            ctx.get_attr(new_g, "axis").and_then(|a| a.as_int()),
             Some(1)
         );
     }
