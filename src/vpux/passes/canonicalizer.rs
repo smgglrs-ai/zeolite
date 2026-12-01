@@ -635,15 +635,33 @@ pub(crate) fn content_attr_of(ctx: &IrContext, op: OpId) -> Option<Attribute> {
     // EAC's zero consts) carries STRUCTURAL identity — two such consts
     // with equal bytes CSE (the reference's own Attr equality; the
     // zdec2 qk/pv table pairs, dump-pinned: canonicalizer-merged to
-    /// ONE source per kind pre-PatchWeightsTable, the per-task
-    /// relocated copies then landing adjacent to it — the golden's
-    /// kind-major band). The import windows (the Opaque `content`
-    /// form, offset-bearing) and the FuseConstants products (no
-    /// content attr) are RESOURCE-based — distinct, never merged.
+    // ONE source per kind pre-PatchWeightsTable, the per-task
+    // relocated copies then landing adjacent to it — the golden's
+    // kind-major band). The import windows (the Opaque `content`
+    // form, offset-bearing) and the FuseConstants products (no
+    // content attr) are RESOURCE-based — distinct, never merged.
+    // PERF: the structural key is a 64-bit FNV-1a hash of the bytes,
+    // not the bytes themselves (the folder walk queries every const
+    // at every canonicalizer iteration — cloning the windows dominated
+    // the zdec2 compile; the hash is compared WITH the exact type,
+    // and the survivors' real bytes are byte-gated by the blob diff)
     match ctx.op(op).attrs.get("content") {
-        Some(Attribute::Bytes(b)) => Some(Attribute::Bytes(b.clone())),
+        Some(Attribute::Bytes(b)) => Some(Attribute::Int {
+            value: fnv1a(b) as i64,
+            width: 64,
+        }),
         _ => None,
     }
+}
+
+/// FNV-1a over a byte window (the structural-key hash above).
+fn fnv1a(b: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &x in b {
+        h ^= x as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
 }
 
 /// The derived key a const-materializing fold stamps: the base's
