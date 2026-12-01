@@ -155,6 +155,10 @@ Box::new(SwishFusionPass),
         Box::new(CanonicalizerPass),
         Box::new(zeolite::vpux::conversion::convert_ie_to_vpu_nce::ConvertIEToVPUNCEPass),
         Box::new(ConvertLayers2VPUPass),
+        // GQA15: the lower-IE2VU pipeline's Canonicalizer member
+        // (NPU37XX/conversion/pipelines.cpp:31-35 — ConvertLayers2VU +
+        // Canonicalizer; the reference refdump 25839 slot)
+        Box::new(CanonicalizerPass),
     ];
     for mut s in stages.drain(..) {
         s.run(&mut ctx, &pc).unwrap();
@@ -261,6 +265,9 @@ fn the_rope_compile_perf() {
             Box::new(zeolite::vpux::passes::convert_to_mem_permute::ConvertToMemPermutePass),
             Box::new(zeolite::vpux::conversion::convert_ie_to_vpu_nce::ConvertIEToVPUNCEPass),
             Box::new(ConvertLayers2VPUPass),
+            // GQA15: the lower-IE2VU pipeline's Canonicalizer member
+            // (NPU37XX/conversion/pipelines.cpp:31-35)
+            Box::new(CanonicalizerPass),
         ];
         for mut s in stages.drain(..) {
             s.run(&mut ctx, &pc).unwrap();
@@ -537,6 +544,10 @@ fn the_mnist_chain_reaches_static_allocation_with_the_named_input_chain_divergen
         Box::new(CanonicalizerPass),
         Box::new(zeolite::vpux::conversion::convert_ie_to_vpu_nce::ConvertIEToVPUNCEPass),
         Box::new(ConvertLayers2VPUPass),
+        // GQA15: the lower-IE2VU pipeline's Canonicalizer member
+        // (NPU37XX/conversion/pipelines.cpp:31-35 — ConvertLayers2VU +
+        // Canonicalizer; the reference refdump 25839 slot)
+        Box::new(CanonicalizerPass),
     ];
     for mut s in stages.drain(..) {
         s.run(&mut ctx, &pc).unwrap();

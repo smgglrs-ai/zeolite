@@ -334,6 +334,21 @@ fn stages() -> Vec<(&'static str, Box<dyn Pass>)> {
 fn build_characterization() -> String {
     let mut out = String::new();
     out.push_str("# vpux wave-6 oracle — per-op-class inventory at each pinned pipeline\n");
+    out.push_str("# STAGE36-GQA15 (2026-12-01): VPU::ReshapeOp::getCanonicalizationPatterns\n");
+    out.push_str("# LANDED (VPU/IR/ops/reshape.cpp:159-165 — VpuFuseReshapes +\n");
+    out.push_str("# VpuConvertToShapeCast + VpuConvertToAffineReshape) + the MISSING\n");
+    out.push_str("# post-ConvertLayers2VPU Canonicalizer member of the lower-IE2VPU\n");
+    out.push_str("# pipeline recovered (NPU37XX/conversion/pipelines.cpp:31-35 — the\n");
+    out.push_str("# reference refdump 25839 slot; the wave-6 harness picks the\n");
+    out.push_str("# conversions up in its canon slots). The reference's OWN post-c2V\n");
+    out.push_str("# census on gqa (refdump 26020, the MaterializeScratchBuffers entry):\n");
+    out.push_str("# VPU.AffineReshape=22 VPU.ShapeCast=4 VPU.Reshape=0 — our stage-26\n");
+    out.push_str("# gqa form (AR=23 SC=4 Reshape=0; the +1 AR is the SDPA-output as_fc\n");
+    out.push_str("# window's residual form delta, pinned at the wrap entry).\n");
+    out.push_str("# zdec2-class stage 26: AR 43->44 SC 11->13 Reshape 4->0; the\n");
+    out.push_str("# VPUIP-side stages carry the GR->ShapeCast shift of the same\n");
+    out.push_str("# conversions. m4/rope/mnist byte gates UNCHANGED (green).\n");
+    out.push_str("#\n");
     out.push_str("# STAGE34-GQA11 (2026-12-01): THE α ROOT CLOSED — the decomposition\n");
     out.push_str("# now emits in the reference's raw-import order (ov::Model::\n");
     out.push_str("# get_ordered_ops = ov::topological_sort, graph_util.hpp:240-278,\n");

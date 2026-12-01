@@ -37,6 +37,11 @@ pub fn emit_gqa_ctx() -> (zeolite::vpux::ir::IrContext, IeModule<'static>) {
         s.run(&mut ctx, &pc).unwrap();
     }
     ConvertLayers2VPUPass.run(&mut ctx, &pc).unwrap();
+    // GQA15: the lower-IE2VU pipeline's Canonicalizer member
+    // (NPU37XX/conversion/pipelines.cpp:31-35 — the refdump 25839 slot)
+    zeolite::vpux::passes::canonicalizer::CanonicalizerPass
+        .run(&mut ctx, &pc)
+        .unwrap();
     for mut e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
         let _ = e.run(&mut ctx, &pc);
     }
