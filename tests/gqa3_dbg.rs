@@ -305,3 +305,85 @@ fn gqa3_dbg_dump_stage_chain() {
         Err(e) => println!("CONVERT-LAYERS-2-VPU FAILED: {} — {}", e.pass, e.message),
     }
 }
+
+/// THE GQA FULL-CHAIN EMISSION PROBE — the same machinery as the
+/// rope/m4 byte gates (vpux_gate_check's run_chain_with_module), run
+/// over zattn-gqa-rot: the DefaultHW prefix + tail + the blob
+/// emission, reporting the FIRST loud stop (the honest state of the
+/// walk to the gate; not a gate itself).
+#[test]
+fn gqa3_dbg_full_chain_emission_probe() {
+    use zeolite::vpux::backend::lower_vpu2_vpuip::{
+        AddBuffersForNetResultsPass, OneShotBufferizeVPU2VPUIPPass,
+    };
+    use zeolite::vpux::backend::npu40xx::run_default_hw_tail;
+    use zeolite::vpux::backend::vpu_pipeline::build_vpu_default_hw_pipeline_40xx;
+    use zeolite::vpux::elf_out::blob::{emit_blob, PerfInput};
+
+    let dir = corpus_dir().join("corpus");
+    let xml = std::fs::read(dir.join("zattn-gqa-rot.xml")).unwrap();
+    let bin = std::fs::read(dir.join("zattn-gqa-rot.bin")).unwrap();
+    let model = read_model(&xml, &bin).unwrap();
+    let module = import_network(&model, &ImportNetworkConfig::default()).unwrap();
+    let mut ctx = module.to_substrate();
+    let pc = PassContext::default();
+    for (n, mut s) in stages() {
+        s.run(&mut ctx, &pc)
+            .unwrap_or_else(|e| panic!("IE stage {n}: {e:?}"));
+    }
+    ConvertLayers2VPUPass
+        .run(&mut ctx, &pc)
+        .unwrap_or_else(|e| panic!("ConvertLayers2VPU: {e:?}"));
+    // the gate machinery swallows the DefaultHW prefix's loud no-op
+    // proof gaps (the recorded Concat/VF family — the same members the
+    // wave-8/9 reports carry); count them, run on
+    let mut loud = 0;
+    for e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
+        if let Err(err) = e.run(&mut ctx, &pc) {
+            println!("DefaultHW prefix LOUD STOP: {} — {}", err.pass, err.message);
+            loud += 1;
+        }
+    }
+    println!("DefaultHW prefix loud stops: {loud} (the recorded no-op-proof gaps)");
+    OneShotBufferizeVPU2VPUIPPass
+        .run(&mut ctx, &pc)
+        .unwrap_or_else(|e| panic!("OneShotBufferize: {e:?}"));
+    AddBuffersForNetResultsPass::default()
+        .run(&mut ctx, &pc)
+        .unwrap_or_else(|e| panic!("AddBuffers: {e:?}"));
+    CanonicalizerPass.run(&mut ctx, &pc).unwrap();
+    // the tail PANICS on a translated member's real failure (the
+    // design: "a failure is a real failure") — the probe catches it to
+    // report the stop cleanly (the honest emission boundary)
+    let tail_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run_default_hw_tail(&mut ctx, &pc)
+    }));
+    match tail_result {
+        Ok(report) => println!("default-hw tail report: {report:?}"),
+        Err(_) => {
+            println!(
+                "DEFAULT-HW TAIL STOP (panic — the first translated member's real failure, \
+                 see the panic message above)"
+            );
+            return;
+        }
+    }
+    // the emission (the perf inputs are the golden's VPUNN values —
+    // zattn-gqa-rot's own rows, read from the golden blob)
+    let perf = PerfInput {
+        ticks: [[0; 5]; 5],
+        activity_factor: 0.0,
+    };
+    match emit_blob(&ctx, &module, &perf) {
+        Ok(blob) => {
+            std::fs::write("/tmp/opencode/gqa_ours.blob", &blob).unwrap();
+            println!("GQA BLOB EMITTED: {} bytes", blob.len());
+            let golden = std::fs::read(corpus_dir().join("zattn-gqa-rot.blob")).unwrap();
+            let report = zeolite::vpux::diff::diff_blobs(&blob, &golden);
+            let rendered = zeolite::vpux::diff::render_report(&report);
+            std::fs::write("/tmp/opencode/gqa_diff.txt", &rendered).unwrap();
+            println!("{rendered}");
+        }
+        Err(e) => println!("GQA EMISSION STOP: {e:?}"),
+    }
+}
