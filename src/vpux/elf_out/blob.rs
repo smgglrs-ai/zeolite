@@ -367,11 +367,48 @@ pub fn emit_blob(ctx: &IrContext, module: &IeModule, perf: &PerfInput) -> Result
         payloads.push((s, d));
     }
     // 23-26: the io NOBITS sections (W|A + USERINPUT/USEROUTPUT)
+    // UpdateELFSectionFlags (update_elf_section_flags.cpp:53-90): the
+    // io sections carry VPU_SHF_PROC_DMA (0x20000000) IFF a DMA op
+    // accesses them (the DDRMemoryAccessingOp loop ORs the accessor
+    // flag into every accessed ALLOC section) — the golden's
+    // io.NetworkInput.6 (the 4-B input no DMA reads) stays
+    // 0x200003 while every DMA-fetched input carries 0x20200003.
+    // GQA7 RECONCILE: additive — the flag set computed from the final
+    // graph's DMA accessor set (the old form hardcoded 0x20200003 for
+    // every input, which coincidentally matched every DMA-read input).
+    let dma_accessed_inputs: std::collections::HashSet<usize> = ctx
+        .walk_block(ctx.module_block())
+        .into_iter()
+        .filter(|&t| {
+            let d = ctx.op(t).name.clone();
+            d.dialect == "VPURT" && d.op == "Task" && {
+                let b = ctx.exec_body_block(t);
+                let inner = ctx.op(ctx.block(b).ops[0]).name.clone();
+                inner.dialect == "VPUIP" && inner.op.ends_with("DMA")
+            }
+        })
+        .filter_map(|t| {
+            let b = ctx.exec_body_block(t);
+            let inner = ctx.block(b).ops[0];
+            let src = *ctx.op(inner).operands.first()?;
+            match crate::vpux::elf_out::task_sections::resolve_addr(ctx, src) {
+                crate::vpux::elf_out::task_sections::AddrSymbol::Reloc { symbol, .. } => {
+                    symbol.strip_prefix("io.NetworkInput.")?.parse().ok()
+                }
+                _ => None,
+            }
+        })
+        .collect();
     let mut io_sections: Vec<(String, usize, u64)> = Vec::new(); // name, sec idx, size
     for (i, info) in module.input_infos.iter().enumerate() {
         let s = writer.add_empty_section(&format!("io.NetworkInput.{i}"));
         writer.section_mut(s).set_type(SHT_NOBITS);
-        writer.section_mut(s).set_flags(0x20200003);
+        let flags = if dma_accessed_inputs.contains(&i) {
+            0x2020_0003
+        } else {
+            0x0020_0003
+        };
+        writer.section_mut(s).set_flags(flags);
         writer.section_mut(s).set_addr_align(64);
         let size = io_byte_size(info);
         writer.section_mut(s).set_size(size);

@@ -73,8 +73,7 @@ fn kernel_entry_name(ctx: &IrContext, op: OpId) -> Option<String> {
                 // sw_utils.cpp:446-450 — kernel_name preferred
                 // ("backward compatibility; kernel_name can be the
                 // same as kernel_entry")
-                if let Some(n) = ctx.get_attr(f, "VPU.kernel_name").and_then(|a| a.as_str())
-                {
+                if let Some(n) = ctx.get_attr(f, "VPU.kernel_name").and_then(|a| a.as_str()) {
                     return Some(n.to_string());
                 }
                 return ctx

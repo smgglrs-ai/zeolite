@@ -272,7 +272,9 @@ fn is_fetch_placeholder(ctx: &IrContext, task: OpId) -> bool {
 /// entries; VPUIP.StaticAlloc results are buffer.DDR.0 + offset (the
 /// golden's loader-relocated DDR window, sym val 0); DeclareBuffer
 /// arms carry their own section.
-pub(crate) enum AddrSymbol {
+// GQA7 RECONCILE: pub (was pub(crate)) — the io-flags probe + the
+// UpdateELFSectionFlags accessor computation read it from test binaries
+pub enum AddrSymbol {
     /// rela to the named symbol + addend (tile mask 0 on the 1-tile corpus)
     Reloc { symbol: String, addend: i64 },
     /// a direct absolute address (CMX windows)
@@ -324,7 +326,7 @@ fn net_output_args(ctx: &IrContext) -> Vec<crate::vpux::ir::ValueId> {
 // resolution delegates here (the tiled SW.Kernel operands are view
 // chains over DPU outputs; the params MemRefData.dataAddr carries the
 // same resolved direct CMX address the DMA descriptors do)
-pub(crate) fn resolve_addr(ctx: &IrContext, v: ValueId) -> AddrSymbol {
+pub fn resolve_addr(ctx: &IrContext, v: ValueId) -> AddrSymbol {
     let (sym, off) = resolve_addr_with_offset(ctx, v);
     match sym {
         AddrSymbol::Direct(a) => AddrSymbol::Direct(a + off),
