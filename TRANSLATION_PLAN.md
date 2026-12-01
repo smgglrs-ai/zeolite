@@ -4083,3 +4083,46 @@ composes).
   to the translated-move milestone); fmt clean; zeolite blob sha256
   795525b2..c96 unchanged; goldens read-only; every cargo through
   scripts/build-sem.sh. Report: docs/vpux-zdec13-report.md.
+## Stage 34-zdec14 — the pass-2 FIFO root closed; the reorder EXACT; the remaining delta re-attributed to the constant-band structure
+
+**LANDED (2026-12-01, worktree stage34-zdec14 — full report:
+docs/vpux-zdec14-report.md).** zdec2's last scheduler-surface entry
+point is CLOSED: the PrefetchDataOps new order is now IDENTICAL to the
+reference's, position for position (dump-proven by the new recovery
+instrument `scripts/zdec14-ref-order-recover.py` — the run-2
+Scheduled-op (cycleBegin, cycleEnd, type) fingerprints align 76/76
+unique and compose with our run-2 numbering into the ref's reorder
+order). Two 1:1 fixes:
+- `PrefetchDataOps::init()` reads ScheduledOpInfo's `isDataOp_` bit
+  (captured at run-1 schedule time, feasible_memory_scheduler.cpp:2319)
+  — `ScheduledOp` now carries `is_data_op` and the driver-side
+  `data_op_set` recompute stand-in is DELETED. The recompute dropped
+  zdec2's run-1 op 11 (the scheduler's ONE prefetch candidate,
+  ORIGINAL_PREFETCHED — a data op), mis-sorting it into the compute
+  list and placing it (plus the 13/17/70/73 cascade) late in the
+  reorder.
+- the stall-reduce NON-ERASE case re-translated
+  (prefetch_data_ops.cpp:146-159): the C++ re-processes the same stall
+  (no advance); the wrapped second subtraction always satisfies the
+  erase condition — at most two passes per stall (the zdec13
+  "re-loops forever" analysis was wrong; the gqa network exercises the
+  case).
+THE CASCADE re-derived from the corrected schedule: program.metadata.cmx
+(59,904 B) is now BYTE-IDENTICAL to the golden — the zdec12 slot-map
+root (the layer-2 FFN weight chain 105984/175616/102400/178176) CLOSED.
+THE zdec2 GATE (honest form): still DIFFER, 853440 vs the golden 852248
+/ the dev-reachable 852184 (1256 B = 1192 translatable + the 64-B DEB) —
+with the schedule and slot map exact, the remaining delta is
+RE-ATTRIBUTED (correcting zdec12): a CONSTANT-BAND structural root —
+our fused weight constants pack [table][flattened sparse blob] where
+the golden keeps [table][compressed weights window][sparsity map
+window] as separate zero-padded pieces (appendContentToVector's
+type-sized copy windows, const/utils/utils.cpp:291-303; SparsifyAttr's
+zero-filled per-OC packing, const/attributes/sparsify.cpp:116-166) —
+the FuseConstants/UngroupSparseBuffers/FlattenSparseWeightsTypes
+surface, upstream of the scheduler. Probe: ZDEC14_FUSE_DEBUG=1.
+Gates: rope + m4 + mnist byte-identical; gqa forms hold
+(gqa10_async_region_graph green on the fixed stall-reduce); 1029 tests
+green (the one failure is the documented zdec6 perf load-flap under
+the parallel agent — standalone GREEN at 0.1141 s); fmt clean; zeolite
+blob sha256 795525b2..c96 unchanged.
