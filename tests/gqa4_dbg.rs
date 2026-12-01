@@ -179,6 +179,16 @@ fn dump_sim_graph(ctx: &IrContext, path: &str) {
             ctx.block(b).ops[0]
         };
         let iname = ctx.op(inner).name.op.clone();
+        let extra = if iname == "NCEClusterTask" {
+            format!(
+                " t{}",
+                ctx.get_attr(inner, "nce_task_type")
+                    .and_then(|a| a.as_int())
+                    .unwrap_or(-1)
+            )
+        } else {
+            String::new()
+        };
         let (class, q) = match iname.as_str() {
             "NCEClusterTask" => ("DPU".to_string(), String::new()),
             "SW.Kernel" => ("ACT".to_string(), String::new()),
@@ -198,7 +208,7 @@ fn dump_sim_graph(ctx: &IrContext, path: &str) {
             }
         };
         out.push_str(&format!(
-            "T {class}{q} waits={:?} updates={:?}\n",
+            "T {class}{q}{extra} waits={:?} updates={:?}\n",
             waits, updates
         ));
     }

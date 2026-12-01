@@ -1362,6 +1362,7 @@ fn emit_dpu_tasks(
         let dpu_task = match task_type {
             0 => DpuTaskType::Conv,
             2 => DpuTaskType::MaxPool,
+            4 => DpuTaskType::Conv, // the ELTWISE arm branches on task_type below
             other => {
                 return Err(format!(
                     "NCEClusterTask at '{:?}': nce_task_type {other} has no DPU serializer \
@@ -1393,12 +1394,14 @@ fn emit_dpu_tasks(
             .get_attr(inner, "kernel_size")
             .and_then(|a| a.as_int_array())
             .map(|v| v.to_vec())
+            .filter(|v| !v.is_empty())
             .unwrap_or_else(|| vec![1, 1]);
         let strides = ctx
             .get_attr(inner, "kernel_strides")
             .or_else(|| ctx.get_attr(inner, "strides"))
             .and_then(|a| a.as_int_array())
             .map(|v| v.to_vec())
+            .filter(|v| !v.is_empty())
             .unwrap_or_else(|| vec![1, 1]);
         let ppe_mode = ctx
             .get_attr(inner, "ppe_mode")
@@ -1524,8 +1527,58 @@ fn emit_dpu_tasks(
         // the workload split: the corpus form is one workload covering
         // the whole output (the single-tile tiles() head)
         let tile = spec.tiles()[0].clone();
-        let mut inv = crate::workload_dpu_gen::gen_conv_invariant(&spec, &plan, &cfg, &tile);
-        let mut var = crate::workload_dpu_gen::gen_conv_variant(&spec, &plan, &cfg, &tile);
+        // THE ELTWISE ARM (NCETaskType::ELTWISE = 4 — the gqa-4
+        // session): the register model is the hardware-proven
+        // K-split-combine eltwise (workload_dpu_mm's
+        // gen_eltwise_add_* — docs/dpu-field-derivation.md "The
+        // eltwise add"), generalized from the dense z-line 1x1-spatial
+        // form to the NCEEltwise task's shapes: operand A = the
+        // WEIGHTS-slot input (input2 rides the weight pipeline,
+        // nce_cluster_task.rs :810), operand B = the input slot, the
+        // spatial words from the memrefs.
+        let (mut inv, mut var) = if task_type == 4 {
+            let c = ((is_[1] as usize + 15) / 16 * 16).max(16);
+            let (h, w) = (is_[2] as usize, is_[3] as usize);
+            let (oh, ow) = (os[2] as usize, os[3] as usize);
+            let a_elems: usize = weights_v
+                .map(|wv| ctx.value(wv).ty.shape.raw().iter().product::<i64>().max(0) as usize)
+                .unwrap_or(c);
+            let a_addr = weights_v
+                .and_then(|wv| nce_operand_addr(ctx, wv).map(|(a, _)| a))
+                .unwrap_or(cmx_base);
+            let inv_addr = invariant_addr + 352 * idx as u64;
+            let mut inv = crate::workload_dpu_mm::gen_eltwise_add_invariant_clamped(
+                c,
+                a_addr,
+                act_addr,
+                odu_addr,
+                &cfg,
+                inv_addr,
+                // the no-clamp default (f32 -0.0 bits 0x8000_0000 —
+                // the golden gqa eltwise's own lclamp word; -inf was
+                // the matmul probe's clamped form)
+                f32::from_bits(0x8000_0000),
+            );
+            let mut var =
+                crate::workload_dpu_mm::gen_eltwise_add_variant(c, a_addr, &cfg, inv_addr);
+            // the spatial generalization (the matmul form hardcodes the
+            // 1x1 dense z-line; the NCEEltwise task carries its own
+            // H/W — the same word layouts the conv path writes)
+            inv.registers.tensor_size0 = (w as u32) | ((h as u32) << 14);
+            inv.registers.te_dim0 = (oh as u32 - 1) | ((c as u32 - 1) << 13);
+            inv.registers.te_dim1 = ow as u32 - 1;
+            var.registers.workload_size0 = (w as u32) | ((h as u32) << 14);
+            var.registers.te_end0 = (oh as u32 - 1) | ((c as u32 - 1) << 13);
+            var.registers.te_end1 = ow as u32 - 1;
+            // operand A's ELEMENT count (the golden eltwise's
+            // weight_size semantics — the whole A, not per-entry)
+            var.registers.weight_size = a_elems as u32;
+            (inv, var)
+        } else {
+            let inv = crate::workload_dpu_gen::gen_conv_invariant(&spec, &plan, &cfg, &tile);
+            let var = crate::workload_dpu_gen::gen_conv_variant(&spec, &plan, &cfg, &tile);
+            (inv, var)
+        };
         // fillProfilingCfg's gate (dpu_invariant_rewriter.cpp:226-233 +
         // dpu_variant_rewriter.cpp:129-140): the hwp/stat words are
         // written ONLY when the profiling inputs are present
