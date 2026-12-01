@@ -5,11 +5,11 @@
 use std::path::PathBuf;
 
 use zeolite::vpux::backend::vpu_pipeline::build_vpu_default_hw_pipeline_40xx;
+use zeolite::vpux::backend::vpux_ip::ops::EXECUTOR_ATTR_NAME;
 use zeolite::vpux::conversion::convert_layers_to_vpu::ConvertLayers2VPUPass;
 use zeolite::vpux::frontend::ie::{import_network, ImportNetworkConfig};
 use zeolite::vpux::frontend::ov_ir::read_model;
 use zeolite::vpux::passes::ie::func_bodies;
-use zeolite::vpux::backend::vpux_ip::ops::EXECUTOR_ATTR_NAME;
 use zeolite::vpux::passes::{Pass, PassContext};
 
 mod gqa_stages {
@@ -81,8 +81,7 @@ fn gqa16_vchain_stage_bisect() {
                 ctx.defining_op(v)
                     .map(|p| {
                         let dl = ctx.op(p).loc.clone().unwrap_or_default();
-                        dl.contains("scatter_v.scatter_out")
-                            || chain_locs.contains(&dl)
+                        dl.contains("scatter_v.scatter_out") || chain_locs.contains(&dl)
                     })
                     .unwrap_or(false)
             });
@@ -101,9 +100,7 @@ fn gqa16_vchain_stage_bisect() {
                     .first()
                     .map(|&v| format!("{:?}", ctx.value_type(v)))
                     .unwrap_or_default();
-                lines.push(format!(
-                    "CHAIN {name:22} {loc:56} in{in_locs:?} -> {oty}"
-                ));
+                lines.push(format!("CHAIN {name:22} {loc:56} in{in_locs:?} -> {oty}"));
                 chain_locs.push(loc.clone());
             }
         }
@@ -159,7 +156,8 @@ fn gqa16_sw_operand_def_chains() {
                 for _ in 0..8 {
                     match ctx.value(cur).def {
                         zeolite::vpux::ir::ValueDef::OpResult { op, .. } => {
-                            let name = format!("{}.{}", ctx.op(op).name.dialect, ctx.op(op).name.op);
+                            let name =
+                                format!("{}.{}", ctx.op(op).name.dialect, ctx.op(op).name.op);
                             let loc = ctx.op(op).loc.clone().unwrap_or_default();
                             chain.push(format!("{name}@{loc}"));
                             if ctx.op(op).operands.is_empty() {
@@ -172,7 +170,9 @@ fn gqa16_sw_operand_def_chains() {
                             let region = ctx.block(block).parent;
                             let parent = ctx.region(region).parent;
                             let pname = parent
-                                .map(|p| format!("{}.{}", ctx.op(p).name.dialect, ctx.op(p).name.op))
+                                .map(|p| {
+                                    format!("{}.{}", ctx.op(p).name.dialect, ctx.op(p).name.op)
+                                })
                                 .unwrap_or_else(|| "?".into());
                             chain.push(format!("ARG[{index}]of{pname}"));
                             if let Some(p) = parent {
@@ -256,14 +256,16 @@ fn gqa16_final_task_barrier_graph() {
             let waits: Vec<usize> = d.operands[..nw]
                 .iter()
                 .filter_map(|&v| {
-                    ctx.defining_op(v).and_then(|p| barrier_idx.get(&p).copied())
+                    ctx.defining_op(v)
+                        .and_then(|p| barrier_idx.get(&p).copied())
                 })
                 .collect();
             let nu = seg.get(1).copied().unwrap_or(0) as usize;
             let ups: Vec<usize> = d.operands[nw..nw + nu]
                 .iter()
                 .filter_map(|&v| {
-                    ctx.defining_op(v).and_then(|p| barrier_idx.get(&p).copied())
+                    ctx.defining_op(v)
+                        .and_then(|p| barrier_idx.get(&p).copied())
                 })
                 .collect();
             let b = ctx.exec_body_block(o);
@@ -347,7 +349,10 @@ fn gqa16_region_costs_at_feasible_alloc() {
             .map(|p| ctx.op(p).name.op.clone())
             .unwrap_or_default();
         let all_keys: Vec<String> = d.attrs.iter().map(|(k, _)| k.clone()).collect();
-        println!("COST loc={:?} {executor:10} {cost:6} yield={yield_kind}@{yield_loc} keys={all_keys:?}", d.loc);
+        println!(
+            "COST loc={:?} {executor:10} {cost:6} yield={yield_kind}@{yield_loc} keys={all_keys:?}",
+            d.loc
+        );
     }
 }
 

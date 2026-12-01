@@ -629,9 +629,10 @@ impl RewritePattern for MoveThroughShapeCast {
         let in_mem_shape: Vec<i64> = in_ty.mem_shape().to_vec();
         let out_mem_shape: Vec<i64> = out_ty.mem_shape().to_vec();
         // :1498-1510 — the mem-shape reassociation map
-        let Some(mem_dim_mapping) =
-            crate::vpux::passes::canonicalizer::create_reassociation_map(&in_mem_shape, &out_mem_shape)
-        else {
+        let Some(mem_dim_mapping) = crate::vpux::passes::canonicalizer::create_reassociation_map(
+            &in_mem_shape,
+            &out_mem_shape,
+        ) else {
             return Ok(false);
         };
         // :1511-1515 — the integrated-split gate (NCHW: mem shapes)
@@ -679,9 +680,18 @@ impl RewritePattern for MoveThroughShapeCast {
         );
         // :1528-1531 — the ShapeCast to the ORIGINAL MemPermute's output
         // mem shape
-        let mp_out_mem: Vec<i64> = rw.ctx.value(rw.ctx.op(mp).results[0]).ty.mem_shape().to_vec();
+        let mp_out_mem: Vec<i64> = rw
+            .ctx
+            .value(rw.ctx.op(mp).results[0])
+            .ty
+            .mem_shape()
+            .to_vec();
         let new_shape_cast = {
-            let sc_in_ty = rw.ctx.value(rw.ctx.op(new_mem_permute).results[0]).ty.clone();
+            let sc_in_ty = rw
+                .ctx
+                .value(rw.ctx.op(new_mem_permute).results[0])
+                .ty
+                .clone();
             let out_ty = NdType::new(
                 crate::vpux::ir::types::Shape(mp_out_mem.clone()),
                 sc_in_ty.order,
@@ -694,8 +704,7 @@ impl RewritePattern for MoveThroughShapeCast {
                 vec![rw.ctx.op(new_mem_permute).results[0]],
                 vec![out_ty],
             );
-            rw.ctx
-                .set_attr(o, "shape", Attribute::IntArray(mp_out_mem));
+            rw.ctx.set_attr(o, "shape", Attribute::IntArray(mp_out_mem));
             rw.ctx.op(o).results[0]
         };
         // :1533-1537 — the trailing PermuteCast (the MemPermute's

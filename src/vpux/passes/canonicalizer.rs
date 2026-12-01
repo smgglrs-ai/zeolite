@@ -2946,7 +2946,11 @@ impl RewritePattern for ConvertShapeCastToPermuteCast {
             "dst_order",
             Attribute::Opaque(ie::order_attr_str(&out_ty.order)),
         );
-        rw.ctx.set_attr(new, "mem_perm", Attribute::Opaque(ie::order_attr_str(&perm)));
+        rw.ctx.set_attr(
+            new,
+            "mem_perm",
+            Attribute::Opaque(ie::order_attr_str(&perm)),
+        );
         let res = rw.ctx.op(new).results[0];
         rw.replace_op(op, &[res]);
         Ok(true)
@@ -2961,10 +2965,7 @@ impl RewritePattern for ConvertShapeCastToPermuteCast {
 /// position with the same value), and it must be a trivial permute on
 /// the input mem shape whose application reproduces the output mem
 /// shape.
-fn try_to_find_permutation_for_permute_cast(
-    in_ty: &NdType,
-    out_ty: &NdType,
-) -> Option<DimsOrder> {
+fn try_to_find_permutation_for_permute_cast(in_ty: &NdType, out_ty: &NdType) -> Option<DimsOrder> {
     let in_mem: Vec<i64> = in_ty.mem_shape().to_vec();
     // outOrder.toMemoryOrder(outShape) — the SC result's mem shape
     let out_mem: Vec<i64> = out_ty.mem_shape().to_vec();
@@ -3008,8 +3009,10 @@ fn try_to_find_permutation_for_permute_cast(
     if applied != out_mem {
         return None;
     }
-    let dims: Vec<crate::vpux::ir::types::Dim> =
-        permutation.iter().map(|&p| crate::vpux::ir::types::Dim(p)).collect();
+    let dims: Vec<crate::vpux::ir::types::Dim> = permutation
+        .iter()
+        .map(|&p| crate::vpux::ir::types::Dim(p))
+        .collect();
     DimsOrder::from_permutation(&dims).ok()
 }
 

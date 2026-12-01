@@ -283,9 +283,21 @@ const GQA_CYCLE_COSTS: &[(&str, &str, i64)] = &[
     ("input-2-CMX", "DMA_NN", 1627),
     ("", "SHAVE_ACT", 1),
     (".as_fc.as_convolution.pad_filter", "DMA_NN", 1681),
-    (".as_fc.as_convolution.pad_filter.expand_copy_0_12", "DMA_NN", 1742),
-    (".as_fc.as_convolution.expand_act_channels.input-1-CMX", "DMA_NN", 1849),
-    (".as_fc.as_convolution.expand_act_channels.input-2-CMX", "DMA_NN", 1632),
+    (
+        ".as_fc.as_convolution.pad_filter.expand_copy_0_12",
+        "DMA_NN",
+        1742,
+    ),
+    (
+        ".as_fc.as_convolution.expand_act_channels.input-1-CMX",
+        "DMA_NN",
+        1849,
+    ),
+    (
+        ".as_fc.as_convolution.expand_act_channels.input-2-CMX",
+        "DMA_NN",
+        1632,
+    ),
     (".as_fc.as_convolution.expand_act_channels", "DPU", 244),
     (".as_fc.as_convolution.slice_out", "DMA_NN", 1627),
     (
@@ -301,12 +313,28 @@ const GQA_CYCLE_COSTS: &[(&str, &str, i64)] = &[
     ("attn.sdpa.attention_full.softmax", "SHAVE_ACT", 10062),
     (".to_maxpool", "DPU", 350),
     (".as_fc.as_convolution.expand_input", "DMA_NN", 1627),
-    (".as_fc.as_convolution.expand_input.expand_copy_1_12", "DMA_NN", 1629),
+    (
+        ".as_fc.as_convolution.expand_input.expand_copy_1_12",
+        "DMA_NN",
+        1629,
+    ),
     (".as_fc.as_convolution", "DMA_NN", 1681),
     (".as_fc.as_convolution", "DMA_NN", 1742),
-    (".as_fc.as_convolution.expand_act_channels.input-0-CMX", "DMA_NN", 1632),
-    (".as_fc.as_convolution.expand_act_channels.input-1-CMX", "DMA_NN", 1849),
-    (".as_fc.as_convolution.expand_act_channels.input-2-CMX", "DMA_NN", 1681),
+    (
+        ".as_fc.as_convolution.expand_act_channels.input-0-CMX",
+        "DMA_NN",
+        1632,
+    ),
+    (
+        ".as_fc.as_convolution.expand_act_channels.input-1-CMX",
+        "DMA_NN",
+        1849,
+    ),
+    (
+        ".as_fc.as_convolution.expand_act_channels.input-2-CMX",
+        "DMA_NN",
+        1681,
+    ),
     (".as_fc.as_convolution.expand_act_channels", "DPU", 285),
     ("", "DMA_NN", 1681),
 ];
