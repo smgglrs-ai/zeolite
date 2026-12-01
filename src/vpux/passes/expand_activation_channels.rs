@@ -207,7 +207,10 @@ fn verify_channels(ctx: &IrContext, op: OpId) -> Result<bool, String> {
 /// logical dims begin/end with zero elements (the Const::ContentAttr
 /// expand transform — the same materialization class the reorder fold
 /// carries).
-fn expand_content_bytes(
+// GQA/ZDEC2 RECONCILE (zdec13): pub(crate) for the optimize-slice-expand
+// chain pattern's const zero-pad arm (optimize_slice_expand.cpp:743-766
+// padConstOnExpandAxis) — same byte-level PadWithZero semantics.
+pub(crate) fn expand_content_bytes(
     in_ty: &NdType,
     pads_begin: &[i64],
     pads_end: &[i64],
