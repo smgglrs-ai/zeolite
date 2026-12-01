@@ -94,7 +94,13 @@ fn read_const_f64s(
         return Ok(None);
     };
     let n = ty.shape.raw().iter().product::<i64>() as usize;
-    let elem = ty.elem_type;
+    // getBiasFunc's `bias.fold().getValues<float>`
+    // (dialect/VPU/utils/nce_sparsity.cpp:43+88): the values convert
+    // from the STORAGE element — a folded-cast const (the f32 bytes
+    // re-typed f16 by CastElemTypeAttr::moveBuffer) reads at its FULL
+    // source precision here (the golden mnist's KG word-3 bias words
+    // carry the un-rounded f32 bits).
+    let elem = crate::vpux::dialect::ie::storage_elem_of(ctx, def).unwrap_or(ty.elem_type);
     let width = elem.bit_width() as usize;
     if bytes.len() < n * (width / 8) {
         return Err(format!(

@@ -396,8 +396,21 @@ pub(crate) fn try_fold(ctx: &mut IrContext, op: OpId) -> Result<bool, String> {
 /// Reorder fold carried stale-order bytes (load-bearing for the KG
 /// weight-table builder the moment a conv fires: it reads the filter
 /// content in the declared order).
-fn reorder_content_bytes(in_ty: &NdType, out_ty: &NdType, bytes: &[u8]) -> Option<Vec<u8>> {
-    let elem_bytes = (in_ty.elem_type.bit_width() / 8) as usize;
+fn reorder_content_bytes(
+    in_ty: &NdType,
+    out_ty: &NdType,
+    bytes: &[u8],
+    storage_elem: Option<crate::vpux::ir::types::ElemType>,
+) -> Option<Vec<u8>> {
+    // memPermuteTransformation moves the STORAGE bytes
+    // (const/utils/transformations.cpp:1335-1380 — the element size is
+    // `getElemTypeSize(input.getStorageElemType())`): a folded-cast
+    // const (the f32 bytes re-typed f16) permutes at its SOURCE
+    // element width, never the re-typed header's
+    let elem_bytes = match storage_elem {
+        Some(e) => (e.bit_width() / 8) as usize,
+        None => (in_ty.elem_type.bit_width() / 8) as usize,
+    };
     if elem_bytes == 0 || bytes.len() % elem_bytes != 0 {
         return None;
     }
@@ -490,6 +503,7 @@ fn fold_const_declare_splat_permute(ctx: &mut IrContext, op: OpId) -> Option<Val
     if let Some(c) = content {
         ctx.set_attr(new, "content", c);
     }
+    crate::vpux::dialect::ie::propagate_storage_elem(ctx, new, def);
     Some(ctx.op(new).results[0])
 }
 
@@ -554,6 +568,7 @@ fn fold_const_subview(ctx: &mut IrContext, op: OpId) -> Option<ValueId> {
     if let Some(c) = content {
         ctx.set_attr(new, "content", c);
     }
+    crate::vpux::dialect::ie::propagate_storage_elem(ctx, new, def);
     Some(ctx.op(new).results[0])
 }
 
@@ -594,7 +609,8 @@ fn fold_const_declare(
         let permuted = match (&cb, kind) {
             (Attribute::Bytes(b), "reorder") => {
                 let in_ty = ctx.value(input).ty.clone();
-                reorder_content_bytes(&in_ty, &out_ty_for_perm, b)
+                let storage = crate::vpux::dialect::ie::storage_elem_of(ctx, def);
+                reorder_content_bytes(&in_ty, &out_ty_for_perm, b, storage)
             }
             _ => None,
         };
@@ -608,12 +624,14 @@ fn fold_const_declare(
         let permuted = match (&c, kind) {
             (Attribute::Bytes(b), "reorder") => {
                 let in_ty = ctx.value(input).ty.clone();
-                reorder_content_bytes(&in_ty, &out_ty_for_perm, b)
+                let storage = crate::vpux::dialect::ie::storage_elem_of(ctx, def);
+                reorder_content_bytes(&in_ty, &out_ty_for_perm, b, storage)
             }
             _ => None,
         };
         ctx.set_attr(new, "content", permuted.map(Attribute::Bytes).unwrap_or(c));
     }
+    crate::vpux::dialect::ie::propagate_storage_elem(ctx, new, def);
     Some(ctx.op(new).results[0])
 }
 
@@ -652,6 +670,7 @@ fn fold_const_declare_transpose(
             ctx.set_attr(new, key, permuted.map(Attribute::Bytes).unwrap_or(c));
         }
     }
+    crate::vpux::dialect::ie::propagate_storage_elem(ctx, new, def);
     Some(ctx.op(new).results[0])
 }
 

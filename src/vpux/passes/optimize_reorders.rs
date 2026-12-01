@@ -363,6 +363,7 @@ fn create_or_fold_reorder(
             if let Some(cb) = content_bytes {
                 rw.ctx.set_attr(new, "content_bytes", cb);
             }
+            crate::vpux::dialect::ie::propagate_storage_elem(rw.ctx, new, decl);
             return rw.ctx.op(new).results[0];
         }
     }

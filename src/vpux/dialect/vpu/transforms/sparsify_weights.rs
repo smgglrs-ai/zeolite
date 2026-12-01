@@ -387,12 +387,18 @@ fn find_existing_grouped_view(ctx: &IrContext, weights_op: OpId) -> Option<Value
 }
 
 fn const_content(ctx: &IrContext, op: OpId) -> Option<Vec<u8>> {
-    ctx.get_attr(op, "content")
-        .or_else(|| ctx.get_attr(op, "content_bytes"))
-        .and_then(|a| match a {
-            Attribute::Bytes(b) => Some(b.clone()),
-            _ => None,
-        })
+    // getValues<StorageType> — the sparsify family reads the content at
+    // its FINAL element type (get_sparsity_map.cpp's
+    // content.getValues<StorageType>), converting from the storage on
+    // the fly (Content::getValues, const/utils/content.hpp:198-213)
+    crate::vpux::dialect::ie::const_bytes_at_type(ctx, op).or_else(|| {
+        ctx.get_attr(op, "content")
+            .or_else(|| ctx.get_attr(op, "content_bytes"))
+            .and_then(|a| match a {
+                Attribute::Bytes(b) => Some(b.clone()),
+                _ => None,
+            })
+    })
 }
 
 fn align_up(v: i64, align: i64) -> i64 {
@@ -548,7 +554,10 @@ pub fn sparsify_content(content: &[u8], ty: &NdType) -> Result<Vec<u8>, String> 
             content.len()
         ));
     }
-    let reader = LogicalReader::new(ty);
+    // The values are read in the tensor's BUFFER (memory) order —
+    // getValues<StorageType> iterates the storage sequentially; the OC
+    // block is the outermost memory dim (the weights orders all carry
+    // OC outermost: N in the NHWC form, O in OIYX).
     let is_sparsity_value = |bytes: &[u8]| -> bool {
         match ty.elem_type {
             ElemType::F16 | ElemType::BF16 => {
@@ -561,13 +570,10 @@ pub fn sparsify_content(content: &[u8], ty: &NdType) -> Result<Vec<u8>, String> 
         }
     };
     let mut out = Vec::new();
-    for o in 0..oc {
-        for p in 0..workload_size as i64 {
-            let i = p / (ky * kx);
-            let y = (p % (ky * kx)) / kx;
-            let x = p % kx;
-            let idx = reader.elem_at_logical(&[o, i, y, x]);
-            let b = &content[idx * elem_bytes..(idx + 1) * elem_bytes];
+    for o in 0..oc as usize {
+        let base = o * workload_size * elem_bytes;
+        for p in 0..workload_size {
+            let b = &content[base + p * elem_bytes..base + (p + 1) * elem_bytes];
             if !is_sparsity_value(b) {
                 out.extend_from_slice(b);
             }
@@ -604,7 +610,6 @@ pub fn sparsity_map_content(content: &[u8], ty: &NdType) -> Result<Vec<u8>, Stri
             content.len()
         ));
     }
-    let reader = LogicalReader::new(ty);
     let aligned_wl_bits = align_up(workload_size as i64, 128) as usize;
     let map_row_bytes = aligned_wl_bits / 8;
     let mut out = vec![0u8; oc as usize * map_row_bytes];
@@ -619,18 +624,21 @@ pub fn sparsity_map_content(content: &[u8], ty: &NdType) -> Result<Vec<u8>, Stri
             _ => bytes.iter().all(|&b| b == 0),
         }
     };
-    for o in 0..oc {
-        let row_start = o as usize * map_row_bytes;
-        for in_idx in 0..workload_size {
-            let i = (in_idx as i64) / (ky * kx);
-            let y = ((in_idx as i64) % (ky * kx)) / kx;
-            let x = (in_idx as i64) % kx;
-            let idx = reader.elem_at_logical(&[o, i, y, x]);
-            let b = &content[idx * elem_bytes..(idx + 1) * elem_bytes];
+    // generateSparsityMap (get_sparsity_map.cpp:39-60): the bit index
+    // is the BUFFER position within the OC block —
+    // `inputBuffer[inStartIdx + inIdx]` iterates the storage
+    // sequentially (the MEMORY order, not the logical [ic][ky][kx]
+    // decomposition). The EAC-expanded weights (NHWC, IC innermost)
+    // carry their real values at every IC-stride-th buffer position.
+    for o in 0..oc as usize {
+        let base = o * workload_size * elem_bytes;
+        let row_start = o * map_row_bytes;
+        for p in 0..workload_size {
+            let b = &content[base + p * elem_bytes..base + (p + 1) * elem_bytes];
             if !is_sparsity_value(b) {
                 // :45-54 — outIdx = oc*rowBytes + in_idx/8, bit
                 // shift = in_idx % 8.
-                out[row_start + in_idx / 8] |= 1 << (in_idx % 8);
+                out[row_start + p / 8] |= 1 << (p % 8);
             }
         }
     }

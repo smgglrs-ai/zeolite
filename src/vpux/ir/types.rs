@@ -726,6 +726,28 @@ impl ElemType {
             ElemType::U64 => "u64",
         }
     }
+
+    /// The inverse of `name` (the attr round-trip for the storage-elem
+    /// model).
+    pub fn from_name(s: &str) -> Option<ElemType> {
+        Some(match s {
+            "f16" => ElemType::F16,
+            "f32" => ElemType::F32,
+            "bf16" => ElemType::BF16,
+            "f64" => ElemType::F64,
+            "boolean" => ElemType::I1,
+            "i4" => ElemType::I4,
+            "i8" => ElemType::I8,
+            "i16" => ElemType::I16,
+            "i32" => ElemType::I32,
+            "i64" => ElemType::I64,
+            "u8" => ElemType::U8,
+            "u16" => ElemType::U16,
+            "u32" => ElemType::U32,
+            "u64" => ElemType::U64,
+            _ => return None,
+        })
+    }
 }
 
 /// NDTypeInterface (dialect/core/interfaces/type_interfaces.hpp): the shape/

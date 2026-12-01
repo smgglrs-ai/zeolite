@@ -380,6 +380,11 @@ pub fn create_or_fold_reshape(
             ctx.set_attr(new, "content", c.clone());
             ctx.set_attr(new, "content_bytes", c);
         }
+        // the folded const keeps the source-element storage (the
+        // CastElemType moveBuffer model — see create_or_fold_convert)
+        if let Some(a) = ctx.op(decl).attrs.get("storage_elem").cloned() {
+            ctx.set_attr(new, "storage_elem", a);
+        }
         return ctx.op(new).results[0];
     }
     let shape_attr = out_ty.shape.raw().to_vec();
@@ -402,19 +407,19 @@ pub fn create_or_fold_reshape(
 /// builder.createOrFold<IE::ConvertOp>(loc, input, dstElemType) — the
 /// materializer `setupConvertPrecision` installs
 /// (IE/utils/convert_op_types.cpp:171-185).
-/// convert.cpp:63-65: constant inputs fold into a casted const.Declare
-/// (ContentAttr.transform().castElemType — a value-transforming cast on
-/// the content bytes). GQA2 RECONCILE: the reference's ContentAttr
-/// carries the cast as a TRANSFORM (materialized at emission); this
-/// substrate materializes content_bytes directly, so the cast is BAKED
-/// into the bytes here. Only the corpus-reached pair is value-correct
-/// today (i64 -> i32: the little-endian low word of each element —
-/// the reference's castElemType<i32> semantics for the index consts);
-/// every other elem pair keeps the byte window unchanged (the
-/// pre-GQA2 pinned behavior — no corpus member folds a const through
-/// any other pair; a future pair must add its cast, loudly). No
-/// identity fold exists for Convert (the materialization is only
-/// built when the types differ).
+/// convert.cpp:63-65 (ConvertOp::fold): constant inputs fold into a
+/// casted const.Declare carrying `attr.transform().castElemType(dst)`.
+/// GQA2 RECONCILE: the reference's CastElemTypeAttr::transform is
+/// `Content::moveBuffer` (cast_elem_type.cpp:34-38) — the cast
+/// RE-TYPES the buffer, the bytes stay the SOURCE element's storage,
+/// and every reader converts on the fly (`Content::getValues<T>`
+/// dispatches over getStorageElemType, const/utils/content.hpp:198).
+/// The substrate mirrors this: the float casts keep the byte window
+/// and stamp `storage_elem` (the readers — the bias table read at the
+/// source precision, the sparsify/blob reads at the final type —
+/// materialize through ie::const_bytes_at_type); the i64 -> i32 pair
+/// stays the eager low-word re-window (the integer cast IS the value
+/// conversion there — the zdec index consts' own form).
 pub fn create_or_fold_convert(
     ctx: &mut IrContext,
     pos: crate::vpux::ir::InsertPos,
@@ -464,6 +469,25 @@ pub fn create_or_fold_convert(
             };
             ctx.set_attr(new, "content_bytes", cb);
         }
+        // CastElemTypeAttr::transform = Content::moveBuffer
+        // (cast_elem_type.cpp:34-38): a float cast RE-TYPES the buffer —
+        // the bytes stay the SOURCE element's storage and the readers
+        // convert on the fly (getValues<T> over getStorageElemType,
+        // const/utils/content.hpp:198-213). Record the source element
+        // (the i64->i32 arm above is the eager integer form — its low-
+        // word re-window IS the value conversion — and needs no
+        // storage).
+        if in_ty.elem_type != dst_elem
+            && in_ty.elem_type.is_float()
+            && dst_elem.is_float()
+            && in_ty.elem_type.bit_width() > dst_elem.bit_width()
+        {
+            ctx.set_attr(
+                new,
+                "storage_elem",
+                crate::vpux::ir::Attribute::Str(in_ty.elem_type.name().to_string()),
+            );
+        }
         return ctx.op(new).results[0];
     }
     let op = crate::vpux::ir::create_op_at(
@@ -480,6 +504,111 @@ pub fn create_or_fold_convert(
         crate::vpux::ir::Attribute::Str(dst_elem.name().to_string()),
     );
     ctx.op(op).results[0]
+}
+
+// --- the folded-cast storage model -------------------------------------------
+//
+// `Const::CastElemTypeAttr::transform` is `Content::moveBuffer`
+// (cast_elem_type.cpp:34-38): the cast RE-TYPES the buffer — the bytes
+// stay the SOURCE element's storage, and every reader converts on the
+// fly (`Content::getValues<T>`, const/utils/content.hpp:174-213 —
+// "convert element type on the fly", dispatched over
+// `getStorageElemType()`). A folded float cast therefore keeps the
+// source bytes: the bias reader (`getValues<float>` over an f32
+// storage, nce_sparsity.cpp:43+88) reads the FULL source precision,
+// while the sparsify/blob readers (`getValues<f16>` — the content's
+// FINAL type) get the converted values.
+//
+// The substrate records the source element as the `storage_elem` attr
+// on the re-typed const; the readers materialize through
+// `materialize_elem_bytes`.
+
+/// The folded const's storage element (the pre-cast element the bytes
+/// are actually stored in) — None when the bytes match the type.
+pub fn storage_elem_of(ctx: &IrContext, op: OpId) -> Option<ElemType> {
+    let name = ctx.get_attr(op, "storage_elem").and_then(|a| a.as_str())?;
+    ElemType::from_name(name)
+}
+
+/// `Content::getValues<T>` — convert the storage bytes to the
+/// destination element (the on-the-fly conversion over
+/// getStorageElemType). F32→F16 is the golden mnist's own path (the
+/// compressed weights band); the identity and the widenings cover the
+/// remaining corpus forms.
+pub fn materialize_elem_bytes(bytes: &[u8], from: ElemType, to: ElemType) -> Vec<u8> {
+    if from == to {
+        return bytes.to_vec();
+    }
+    match (from, to) {
+        (ElemType::F32, ElemType::F16) => bytes
+            .chunks_exact(4)
+            .flat_map(|w| {
+                let v = f32::from_le_bytes([w[0], w[1], w[2], w[3]]);
+                crate::vpux::passes::convert_precision_to_fp::f32_to_f16_bits(v).to_le_bytes()
+            })
+            .collect(),
+        (ElemType::F16, ElemType::F32) => bytes
+            .chunks_exact(2)
+            .flat_map(|w| {
+                let h = u16::from_le_bytes([w[0], w[1]]);
+                f16_bits_to_f32_pub(h).to_le_bytes()
+            })
+            .collect(),
+        _ => unimplemented!("Content::getValues conversion {from:?} -> {to:?} not translated"),
+    }
+}
+
+/// f16 bits -> f32 (the widening half of the on-the-fly conversion).
+pub fn f16_bits_to_f32_pub(h: u16) -> f32 {
+    let sign = ((h >> 15) & 1) as u32;
+    let exp = ((h >> 10) & 0x1f) as u32;
+    let frac = (h & 0x3ff) as u32;
+    let bits = match exp {
+        0 => {
+            if frac == 0 {
+                sign << 31
+            } else {
+                let mut e: i32 = -1;
+                let mut f = frac as i32;
+                while f & 0x400 == 0 {
+                    f <<= 1;
+                    e -= 1;
+                }
+                f &= 0x3ff;
+                (sign << 31) | (((127 - 15 + 1 + e) as u32) << 23) | ((f as u32) << 13)
+            }
+        }
+        0x1f => (sign << 31) | (0xff << 23) | (frac << 13),
+        _ => (sign << 31) | ((exp + 127 - 15) << 23) | (frac << 13),
+    };
+    f32::from_bits(bits)
+}
+
+/// Propagate the folded-cast storage elem from one const to its fold
+/// product (every const fold that carries the content window over must
+/// keep the storage — the reference's transforms all operate on
+/// `getStorageElemType()` buffers).
+pub fn propagate_storage_elem(ctx: &mut IrContext, new: OpId, from: OpId) {
+    if let Some(a) = ctx.op(from).attrs.get("storage_elem").cloned() {
+        ctx.set_attr(new, "storage_elem", a);
+    }
+}
+
+/// A const's content bytes materialized at its FINAL element type (the
+/// `getValues<type.elem>` read — the blob-side and sparsify-side form).
+pub fn const_bytes_at_type(ctx: &IrContext, op: OpId) -> Option<Vec<u8>> {
+    let bytes = ctx
+        .get_attr(op, "content_bytes")
+        .or_else(|| ctx.get_attr(op, "content"))?;
+    let bytes = match bytes {
+        crate::vpux::ir::Attribute::Bytes(b) => b,
+        _ => return None,
+    };
+    let to = ctx.value(ctx.op(op).results[0]).ty.elem_type;
+    match storage_elem_of(ctx, op) {
+        Some(from) if from != to => Some(materialize_elem_bytes(&bytes, from, to)),
+        _ => Some(bytes.to_vec()),
+    }
 }
 
 /// vpux::getValueLocation (utils/locations.cpp:28-52): the producing op's

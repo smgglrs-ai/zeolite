@@ -220,6 +220,11 @@ pub struct OvLayer {
     /// `<data>` attributes in document order (the OV op's visit_attributes
     /// reads them by name; order preserved for the custom-op attr path).
     pub data: Vec<(String, String)>,
+    /// The Result layer's `output_names` xml attr
+    /// (xml_deserialize_util.cpp:1413-1419: a Result's output tensor
+    /// takes these names; when the attr is absent the input tensor's
+    /// names are inherited). None on non-Result layers / absent attrs.
+    pub output_names: Option<Vec<String>>,
     /// The `.bin` window when this is a Constant.
     pub const_decl: Option<ConstDecl>,
     /// Producer per real input port: (ordered-op index, output port id
@@ -625,6 +630,17 @@ pub fn read_model<'a>(xml: &'a [u8], bin: &'a [u8]) -> Result<OvModel<'a>, Strin
             .map(|dn| dn.attrs.iter().cloned().collect())
             .unwrap_or_default();
 
+        // xml_deserialize_util.cpp:1411-1419 — the Result's
+        // output_names layer attr (deserialize_tensor_names:
+        // comma-separated).
+        let output_names = if raw.type_name == "Result" {
+            raw.xml
+                .attr("output_names")
+                .map(|n| n.split(',').map(|s| s.to_string()).collect::<Vec<_>>())
+        } else {
+            None
+        };
+
         let layer = OvLayer {
             layer_id: raw.layer_id,
             version: raw.version.clone(),
@@ -633,6 +649,7 @@ pub fn read_model<'a>(xml: &'a [u8], bin: &'a [u8]) -> Result<OvModel<'a>, Strin
             input_ports: raw.input_ports.clone(),
             output_ports: raw.output_ports.clone(),
             data,
+            output_names,
             const_decl,
             inputs,
         };
