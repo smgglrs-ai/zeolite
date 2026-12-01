@@ -58,6 +58,15 @@ pub fn corpus_dir() -> PathBuf {
 }
 
 pub fn run_chain_with_module(name: &str) -> (IrContext, IeModule<'static>) {
+    run_chain_opt(name, false)
+}
+
+/// stop_before_fwlm: skip the FindWlmEnqueueBarrierWithPages entry of
+/// the tail pipeline (the zdec18 pre/post-FWLM delta probe).
+pub fn run_chain_opt(
+    name: &str,
+    stop_before_fwlm: bool,
+) -> (IrContext, IeModule<'static>) {
     let dir = corpus_dir().join("corpus");
     let xml = std::fs::read(dir.join(format!("{name}.xml"))).expect("xml");
     let bin = std::fs::read(dir.join(format!("{name}.bin"))).expect("bin");
@@ -145,6 +154,9 @@ pub fn run_chain_with_module(name: &str) -> (IrContext, IeModule<'static>) {
     let mut skipped: Vec<String> = Vec::new();
     for entry in build_vpuip_default_hw_pipeline_40xx(&Arch40xxDefaultHwOptions::default()) {
         let mut e = entry;
+        if stop_before_fwlm && e.name().contains("FindWlmEnqueueBarrier") {
+            continue;
+        }
         if let Err(err) = e.run(&mut ctx, &pc) {
             skipped.push(format!(
                 "{}: {}",
