@@ -361,7 +361,7 @@ fn zdec2_translated_stage_deltas() {
             // RE-PINNED (zdec4, the AR layout model): the pv unlock's
             // −2 Reorders carry through (22->21).
             assert_eq!(
-                d, "IE.AffineReshape: 24->23, IE.Reorder: 22->21, IE.ShapeCast: 11->8",
+                d, "IE.AffineReshape: 20->19, IE.Reorder: 22->21, IE.ShapeCast: 11->8",
                 "zdec2 AdjustLayout tail CSE delta"
             );
         } else if s.name.contains("tail canonicalizer") {
@@ -423,9 +423,14 @@ fn zdec2_translated_stage_deltas() {
             // AffineReshapes (the s4d/FCToConv chains re-associate
             // cleanly, some chain-joins absorb 7: 58 R die, AR 20->51);
             // the weight consts were already folded by FCToConv (no
-            // const delta).
+            // const delta). STAGE29-ZDEC5: FuseAffineReshapes +
+            // FuseWithReshape (affine_reshape.cpp:245-248) now fold the
+            // as_fc output_reshape AR pairs — 8 pairs compose (6 stay
+            // AR, the 2 q-heads become plain Reshapes: the reference's
+            // own prefix-62 canonicalizer form, tree 61_165 -> 63_166):
+            // AR 20->43, Reshape 58->2.
             assert_eq!(
-                d, "IE.AffineReshape: 20->51, IE.Reshape: 58->0",
+                d, "IE.AffineReshape: 20->43, IE.Reshape: 58->2",
                 "zdec2 AdjustLayout canonicalizer delta"
             );
         } else if s.name.contains("propagate-affine-reshape") {
@@ -445,9 +450,12 @@ fn zdec2_translated_stage_deltas() {
             // 51->35 (was 51->39; the failure pre-existed this session,
             // verified on the clean tree; the reference's own live exit
             // remains AR 43 at the executor, the middle-chain baseline
-            // unchanged).
+            // unchanged). STAGE29-ZDEC5: FuseAffineReshapes/FuseWithReshape
+            // compose the as_fc output_reshape pairs earlier in the chain
+            // (the reference's prefix-62 canonicalizer) — the position
+            // enters at 43 instead of 51: 43->31.
             assert_eq!(
-                d, "IE.AffineReshape: 51->35",
+                d, "IE.AffineReshape: 43->31",
                 "zdec2 propagate-affine-reshape delta"
             );
         } else if s.name.contains("transpose-to-permute-cast") {
@@ -503,7 +511,7 @@ fn zdec2_translated_stage_deltas() {
             // unchanged. The reference's own AFTER pair (tree 101_395)
             // shows the same single-Reorder pv chain.
             assert_eq!(
-                d, "IE.AffineReshape: 35->24, IE.Reorder: 56->22, IE.ShapeCast: 0->11",
+                d, "IE.AffineReshape: 31->20, IE.Reorder: 56->22, IE.ShapeCast: 0->11",
                 "zdec2 optimize-reorders delta"
             );
         } else if s.name.contains("adjust-layouts") {
@@ -554,7 +562,11 @@ fn zdec2_translated_stage_deltas() {
     let after = inventory(&ctx2);
     let expect: Vec<(&str, u32)> = vec![
         ("IE.Add", 4),
-        ("IE.AffineReshape", 23),
+        // STAGE29-ZDEC5: the AR canonicalization folds the as_fc
+        // output_reshape pairs (the reference's own form): 23 -> 19,
+        // +2 IE.Reshape (the q-head pair)
+        ("IE.AffineReshape", 19),
+        ("IE.Reshape", 2),
         ("IE.Convolution", 17),
         ("IE.Gather", 1),
         ("IE.Multiply", 2),
@@ -665,7 +677,9 @@ fn zattn_and_mnist_translated_stage_deltas() {
             // Transpose (the dump's second Transpose(ScatterUpdate_540))
             "AdjustPrecision: post-batch-op canonicalizer",
             "zattn-gqa-rot",
-            "IE.AffineReshape: 11->16, IE.FullyConnected: 0->2, IE.MatMul: 2->0, IE.Reshape: 6->0, IE.Transpose: 4->5",
+            // STAGE29-ZDEC5: FuseAffineReshapes folds one AR pair here
+            // (11->15, was 11->16 — the reference's own canonicalization)
+            "IE.AffineReshape: 11->15, IE.FullyConnected: 0->2, IE.MatMul: 2->0, IE.Reshape: 6->0, IE.Transpose: 4->5",
         ),
         (
             // the qk FullyConnected takes the MatMulToConv route (the
@@ -687,7 +701,7 @@ fn zattn_and_mnist_translated_stage_deltas() {
             // RoPE propagate through and chain-join (8 merges)
             "AdjustLayout: propagate-affine-reshape",
             "zattn-gqa-rot",
-            "IE.AffineReshape: 26->19",
+            "IE.AffineReshape: 20->19",
         ),
         (
             // the remaining Transposes (the 5D deinterleave pairs + the
@@ -837,8 +851,12 @@ fn zattn_and_mnist_translated_stage_deltas() {
             // 33 s4d reshapes convert/fuse into 12 AffineReshapes
             // (16->28), the weight PermuteCasts fold away (the conv
             // weight consts folded 4D), the shape-const operands die
-            // (13->7)
-            "IE.AffineReshape: 16->26, IE.Reshape: 29->0, const.Declare: 13->7",
+            // (13->7). STAGE29-ZDEC5 RECONCILE: FuseAffineReshapes/
+            // FuseWithReshape (affine_reshape.cpp:245-248, the reference's
+            // own canonicalization) now fold 6 AR pairs inside this sweep
+            // (15->20; the boundary state is unchanged — the folds move,
+            // the net graph does not)
+            "IE.AffineReshape: 15->20, IE.Reshape: 29->0, const.Declare: 13->7",
         ),
         (
             "AdjustLayout: mlir.canonicalizer",
@@ -1232,14 +1250,20 @@ fn affine_reshape_counts_at_the_propagate_affine_reshape_position() {
         // zdec2 re-derived for the dump-derived round 2: the FC route's
         // 17 conv reshape chains + the reorder-surface AR conversions
         let expect: &[(&str, u32)] = &[
-            ("zdec2", 51),
+            // STAGE29-ZDEC5: FuseAffineReshapes/FuseWithReshape compose
+            // the as_fc output_reshape pairs (the reference's prefix-62
+            // canonicalizer): 51 -> 43 at this position
+            ("zdec2", 43),
             ("zattn-m4", 2),
             ("zattn-rope", 0),
             // STAGE28-GQA: the decomposed graph crosses the whole IE
             // translated subset now (the SDPA decomposed at member 48,
             // the RoPE re-fused at 62) — the AR count at the real
             // propagate-affine-reshape position
-            ("zattn-gqa-rot", 26),
+            // STAGE29-ZDEC5 RECONCILE: the AR canonicalization folds 6
+            // pairs before this position (26 -> 20; the boundary state
+            // is unchanged)
+            ("zattn-gqa-rot", 20),
             ("mnist-12", 2),
         ];
         let want = expect.iter().find(|(n, _)| *n == name).unwrap().1;

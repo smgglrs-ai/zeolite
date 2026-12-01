@@ -1124,6 +1124,149 @@ fn single_use(ctx: &crate::vpux::ir::IrContext, v: crate::vpux::ir::ValueId) -> 
 }
 
 // ---------------------------------------------------------------------------
+// affine_reshape.cpp:150-241 — IE::AffineReshapeOp::getCanonicalizationPatterns
+// (:245-248): FuseAffineReshapes + FuseWithReshape. The zdec5 res-chain
+// owner: the q-head as_fc output_reshape pairs (AR(8x128x1x1->8x128) +
+// AR(8x128->1x8x2x64)) the reference collapses in the canonicalizer at
+// the end of buildOperationConversionPipeline (the un-dumped prefix-62
+// slot, between convert-gather and convert-nce-ops-to-4d; dump-pinned
+// tree 61_165 -> 63_166: the pair becomes ONE IE.Reshape over the conv
+// output — the reference keeps exactly 2 IE.Reshapes to the c2v entry).
+// ---------------------------------------------------------------------------
+
+/// affine_reshape.cpp:150-202 `FuseAffineReshapes` — the outer
+/// AffineReshape over an inner AffineReshape: ONE AffineReshape when the
+/// composed reassociation is expressible AND its inferred output layout
+/// equals the outer's, else (output order NCHW) ONE plain Reshape over
+/// the inner's input.
+struct FuseAffineReshapes;
+
+impl RewritePattern for FuseAffineReshapes {
+    fn name(&self) -> &'static str {
+        "FuseAffineReshapes"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/IE/IR/ops/affine_reshape.cpp:150-202 (registered :245-248)"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(OpName::new("IE", "AffineReshape"))
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
+        if rw.ctx.op(op).name != OpName::new("IE", "AffineReshape") {
+            return Ok(false);
+        }
+        let input = rw.ctx.op(op).operands[0];
+        let Some(prev) = rw.ctx.defining_op(input) else {
+            return Ok(false);
+        };
+        if rw.ctx.op(prev).name != OpName::new("IE", "AffineReshape") {
+            return Ok(false);
+        }
+        let prev_input = rw.ctx.op(prev).operands[0];
+        let in_shape = rw.ctx.value(prev_input).ty.shape.raw().to_vec();
+        let out_ty = rw.ctx.value(rw.ctx.op(op).results[0]).ty.clone();
+        let out_shape = out_ty.shape.raw().to_vec();
+        let in_order = rw.ctx.value(prev_input).ty.order;
+        // :174-191 — the composed reassociation over the INNER's input
+        // shape -> the OUTER's output shape
+        if let Some(reassociation) = create_reassociation_map(&in_shape, &out_shape) {
+            // :177-191 — an AR only when the inferred output layout
+            // equals the outer's actual output order
+            if let Some(layout) =
+                infer_affine_reshape_output_layout(&in_order.to_permutation(), &reassociation)
+            {
+                if layout == out_ty.order {
+                    let new = rw.create_before(
+                        op,
+                        OpName::new("IE", "AffineReshape"),
+                        vec![prev_input],
+                        vec![out_ty],
+                    );
+                    // replaceOpWithNewOp carries the original op's loc
+                    rw.ctx.op_mut(new).loc = rw.ctx.op(op).loc.clone();
+                    rw.ctx.set_attr(
+                        new,
+                        "dim_mapping",
+                        Attribute::StrArray(
+                            reassociation
+                                .iter()
+                                .map(|g| {
+                                    g.iter()
+                                        .map(|v| v.to_string())
+                                        .collect::<Vec<_>>()
+                                        .join(",")
+                                })
+                                .collect(),
+                        ),
+                    );
+                    rw.ctx
+                        .set_attr(new, "shape_value", Attribute::IntArray(out_shape));
+                    let res = rw.ctx.op(new).results[0];
+                    rw.replace_op(op, &[res]);
+                    return Ok(true);
+                }
+            }
+        }
+        // :194-201 — Reshape's output dim order is limited to NCHW, so
+        // the compiler will not fuse the ops otherwise
+        if out_ty.order != DimsOrder::NCHW {
+            return Ok(false);
+        }
+        let new = rw.create_before(op, ie::RESHAPE(), vec![prev_input], vec![out_ty]);
+        rw.ctx.op_mut(new).loc = rw.ctx.op(op).loc.clone();
+        rw.ctx
+            .set_attr(new, "shape", Attribute::IntArray(out_shape));
+        let res = rw.ctx.op(new).results[0];
+        rw.replace_op(op, &[res]);
+        Ok(true)
+    }
+}
+
+/// affine_reshape.cpp:208-239 `FuseWithReshape` — the outer AffineReshape
+/// over a Squeeze/Unsqueeze/Reshape becomes ONE plain Reshape over the
+/// inner's input (if the result is a valid AffineReshape, Reshape's own
+/// canonicalizer re-converts it).
+struct FuseWithReshape;
+
+impl RewritePattern for FuseWithReshape {
+    fn name(&self) -> &'static str {
+        "FuseWithReshape"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/IE/IR/ops/affine_reshape.cpp:208-239 (registered :245-248)"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(OpName::new("IE", "AffineReshape"))
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
+        if rw.ctx.op(op).name != OpName::new("IE", "AffineReshape") {
+            return Ok(false);
+        }
+        let input = rw.ctx.op(op).operands[0];
+        let Some(prev) = rw.ctx.defining_op(input) else {
+            return Ok(false);
+        };
+        if !matches!(
+            rw.ctx.op(prev).name.to_string().as_str(),
+            "IE.Squeeze" | "IE.Unsqueeze" | "IE.Reshape"
+        ) {
+            return Ok(false);
+        }
+        let prev_input = rw.ctx.op(prev).operands[0];
+        let out_ty = rw.ctx.value(rw.ctx.op(op).results[0]).ty.clone();
+        let out_shape = out_ty.shape.raw().to_vec();
+        let new = rw.create_before(op, ie::RESHAPE(), vec![prev_input], vec![out_ty]);
+        // replaceOpWithNewOp carries the original op's loc
+        rw.ctx.op_mut(new).loc = rw.ctx.op(op).loc.clone();
+        rw.ctx
+            .set_attr(new, "shape", Attribute::IntArray(out_shape));
+        let res = rw.ctx.op(new).results[0];
+        rw.replace_op(op, &[res]);
+        Ok(true)
+    }
+}
+
+// ---------------------------------------------------------------------------
 // IE::getConstParentOp (dialect/IE/utils/const_attributes.cpp:52-64) —
 // walk the defining chain through the pure view/eltwise producers to a
 // const.Declare.
@@ -2430,6 +2573,14 @@ impl Pass for CanonicalizerPass {
             // FuseConcat/FuseSliceConcat/FuseConstConcat remain scoped
             // gaps)
             set.add(Box::new(ConvertPerAxisToOffsets));
+            // IE.AffineReshapeOp::getCanonicalizationPatterns
+            // (affine_reshape.cpp:245-248) — FuseAffineReshapes +
+            // FuseWithReshape, the zdec5 res-chain owner (the q-head
+            // as_fc output_reshape pairs the reference collapses at
+            // the un-dumped prefix-62 canonicalizer; dump-pinned tree
+            // 61_165 -> 63_166)
+            set.add(Box::new(FuseAffineReshapes));
+            set.add(Box::new(FuseWithReshape));
             // IE.ShapeCastOp::getCanonicalizationPatterns
             // (shape_cast.cpp:105-108) — the round-7 member-280 surface
             // (the shapecast_expand_0/shapecast_out daisy-chain fold)

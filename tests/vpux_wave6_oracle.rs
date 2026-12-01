@@ -349,6 +349,16 @@ fn build_characterization() -> String {
     out.push_str("# PC+PC pairs). Every other count unchanged; m4/rope/mnist untouched (no\n");
     out.push_str("# PC+PC pairs — both byte gates green).\n");
     out.push_str("#\n");
+    out.push_str("# STAGE29-ZDEC5 (2): FuseAffineReshapes + FuseWithReshape landed\n");
+    out.push_str("# (affine_reshape.cpp:245-248) — the as_fc output_reshape AR pairs now\n");
+    out.push_str("# compose (the reference's un-dumped prefix-62 canonicalizer, tree\n");
+    out.push_str("# 61_165 -> 63_166): zdec2's AR 47 -> 43 + IE.Reshape 0 -> 2 at the\n");
+    out.push_str("# c2v entry = THE REFERENCE'S OWN 137_502 FORM (the shape-signature\n");
+    out.push_str("# inventory matches op-for-op, 135/135); the fold fires from the\n");
+    out.push_str("# AdjustLayout canon onward (20-cse-tail AR 31 -> 27 = the reference's\n");
+    out.push_str("# member-397 count). gqa-rot's boundary is UNCHANGED (one early AR pair\n");
+    out.push_str("# folds at 07b, the boundary counts net out); m4/rope/mnist untouched.\n");
+    out.push_str("#\n");
     out.push_str("# STAGE29-MNIST3 (2026-12-01): AdjustMemorySpaceForSHVOps' Convert arm\n");
     out.push_str("# landed (isConvertSupportedOnDMA, NPU40XX/utils.hpp:18-33 — f32->f16/\n");
     out.push_str("# bf16 are DMA-supported, everything else goes to the SHAVE CMX\n");
