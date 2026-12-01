@@ -836,7 +836,12 @@ fn out_of_order_flags(ctx: &IrContext, dma_tasks: &[OpId]) -> Vec<bool> {
         let channel = dma_channel(ctx, t);
         let key = (0u32, channel);
         let src = ctx.op(inner).operands[0];
-        let dst = ctx.op(inner).operands[1];
+        // GatherDMA's output is operands[2] (input, indices, outputBuff)
+        let dst = ctx.op(inner).operands[if ctx.op(inner).name.op == "GatherDMA" {
+            2
+        } else {
+            1
+        }];
         // the input window — only StaticAlloc windows (buffer.DDR.0)
         // are overlap-checkable; the io.NetworkInput windows are
         // loader-allocated NOBITS sections disjoint from the DDR
@@ -1552,8 +1557,12 @@ fn nce_operand_addr(ctx: &IrContext, v: ValueId) -> Option<(u64, bool)> {
                         "NNDMA" | "ConvertDMA" | "GatherDMA" | "PermuteDMA"
                     )
                 {
-                    // the DMA result aliases its output buffer (operand 1)
-                    v = ctx.op(op).operands[1];
+                    // the DMA result aliases its output buffer — operand
+                    // 1, EXCEPT GatherDMA whose layout is (input,
+                    // indices, outputBuff)
+                    // (bufferize_vpu_ops_interface.cpp:646)
+                    let out_idx = if n.op == "GatherDMA" { 2 } else { 1 };
+                    v = ctx.op(op).operands[out_idx];
                 } else if n.dialect == "VPUIP" && n.op == "SubView" {
                     // the byte offset: static_offsets . the BASE buffer's
                     // strides (subview_byte_offset_of — see its doc)
