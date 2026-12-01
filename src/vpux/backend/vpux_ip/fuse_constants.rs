@@ -114,8 +114,17 @@ fn fuse_constants(ctx: &mut IrContext, task: OpId) -> Result<(), PassError> {
         return Ok(());
     };
     let mut pieces: Vec<Option<Piece>> = Vec::new();
-    // slot 0: the weight table (:140-147 — "Couldn't find weight table")
-    pieces.push(Some(copy_and_declare(ctx, weight_table, "weight table")?));
+    // slot 0: the weight table (:140-147 — "Couldn't find weight table"
+    // is matchFailed: the pattern DECLINES the task, the op is left
+    // alone). STAGE29-ZDEC5: the zdec2 pv conv's weights are the
+    // ConcatView result (an "activation tensor" weights source, :149-
+    // 152 "Non constant layer weights") — the reference declines the
+    // whole task there; the substrate's loud Err was a pass FAILURE
+    // where the reference's matchAndRewrite returns failure.
+    let Some(weight_table_piece) = copy_and_declare(ctx, weight_table, "weight table")? else {
+        return Ok(());
+    };
+    pieces.push(Some(weight_table_piece));
     // slot 1: the weights (:149-165 — the Copy must have ONE use and a
     // const input; a non-const weights input declines the fusion)
     if let Some(w) = slots.weights {
@@ -123,7 +132,12 @@ fn fuse_constants(ctx: &mut IrContext, task: OpId) -> Result<(), PassError> {
             // "Weights Copy Op has more than one use" — matchFailed
             return Ok(());
         }
-        pieces.push(Some(copy_and_declare(ctx, w, "weights")?));
+        let Some(piece) = copy_and_declare(ctx, w, "weights")? else {
+            // "Weights Copy Op missing" / "Non constant layer weights"
+            // (:137-139, :149-152) — matchFailed, the task is skipped
+            return Ok(());
+        };
+        pieces.push(Some(piece));
     } else {
         pieces.push(None);
     }
@@ -132,7 +146,10 @@ fn fuse_constants(ctx: &mut IrContext, task: OpId) -> Result<(), PassError> {
         if ctx.users(m).len() != 1 {
             return Ok(());
         }
-        pieces.push(Some(copy_and_declare(ctx, m, "weights sparsity map")?));
+        let Some(piece) = copy_and_declare(ctx, m, "weights sparsity map")? else {
+            return Ok(());
+        };
+        pieces.push(Some(piece));
     } else {
         pieces.push(None);
     }
@@ -290,36 +307,29 @@ fn fuse_constants(ctx: &mut IrContext, task: OpId) -> Result<(), PassError> {
 /// spilled Copies (`while (declareOp == nullptr)` :223-232). A
 /// ShapeCast-defined operand declines (:204-208); a block-arg operand
 /// declines (no defining Copy).
-fn copy_and_declare(ctx: &mut IrContext, operand: ValueId, what: &str) -> Result<Piece, PassError> {
+fn copy_and_declare(
+    ctx: &mut IrContext,
+    operand: ValueId,
+    what: &str,
+) -> Result<Option<Piece>, PassError> {
     let mut v = operand;
     loop {
-        let def = ctx.defining_op(v).ok_or_else(|| PassError {
-            pass: PASS,
-            message: format!(
-                "{PASS}: the {what} operand is a block argument — no defining Copy \
-                 (constant_fusion.cpp:206-208)"
-            ),
-        })?;
+        // getCopyAndDeclareOpForFusion (utils/constant_fusion.cpp:198-
+        // 235) leaves copyOp NULL for every non-Copy producer — a block
+        // arg, a ShapeCast ("Don't fuse constants defined in ShapeCast
+        // for now", :204-208), or any other op (the zdec2 pv conv's
+        // ConcatView "activation tensor" weights) — and the caller's
+        // matchFailed DECLINES the task (matchAndRewrite failure, the
+        // op is left alone)
+        let Some(def) = ctx.defining_op(v) else {
+            return Ok(None);
+        };
         let n = ctx.op(def).name.clone();
         if n.dialect == "VPUIP" && n.op == "ShapeCast" {
-            // "Don't fuse constants defined in ShapeCast for now"
-            return Err(PassError {
-                pass: PASS,
-                message: format!(
-                    "{PASS}: the {what} operand is defined by a ShapeCast — the \
-                     reference declines the fusion (constant_fusion.cpp:204-208)"
-                ),
-            });
+            return Ok(None);
         }
         if !(n.dialect == "VPUIP" && (n.op == "Copy" || n.op == "NNDMA")) {
-            return Err(PassError {
-                pass: PASS,
-                message: format!(
-                    "{PASS}: the {what} operand's producer {} is not a Copy — the \
-                     corpus form is the per-piece Copy (constant_fusion.cpp:206-209)",
-                    n
-                ),
-            });
+            return Ok(None);
         }
         let input = ctx.op(def).operands[0];
         if let Some(decl) = ctx.defining_op(input) {
@@ -349,11 +359,11 @@ fn copy_and_declare(ctx: &mut IrContext, operand: ValueId, what: &str) -> Result
                 } else {
                     ty.shape.total_size().unwrap_or(0) * (ty.elem_type.bit_width() as i64) / 8
                 };
-                return Ok(Piece {
+                return Ok(Some(Piece {
                     copy: def,
                     declare: decl,
                     bytes,
-                });
+                }));
             }
         }
         // spilled: the next Copy up the chain
