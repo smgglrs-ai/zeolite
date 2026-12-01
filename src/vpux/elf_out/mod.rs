@@ -229,3 +229,4 @@ pub mod metadata_section;
 pub mod task_locations;
 pub mod task_sections;
 pub mod wlm_sections;
+pub mod work_items;

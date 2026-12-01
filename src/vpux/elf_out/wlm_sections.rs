@@ -79,108 +79,14 @@ fn task_class(ctx: &IrContext, task: OpId) -> &'static str {
     }
 }
 
-/// The work-item index of every task under the corpus model: the DMA
-/// descriptor lists (the maximal DMA runs between compute tasks, in
-/// FIFO/IR order) then the compute tasks (IR order).
-fn work_item_indices(ctx: &IrContext) -> Vec<(OpId, usize)> {
-    let tasks: Vec<OpId> = ctx
-        .walk_block(ctx.module_block())
-        .into_iter()
-        .filter(|&o| is_task(ctx, o))
-        .collect();
-    // the DMA list boundaries: a list ends when a compute task sits
-    // between it and the next DMA task
-    let mut dma_list_count = 0usize;
-    let mut prev_class = "compute"; // no list is open at the start
-                                    // the DMA lists are PER FIFO: a list is a maximal run of consecutive
-                                    // tasks ON THE SAME DMA QUEUE (the queue's FIFO — a compute task
-                                    // from another queue sitting between two of the FIFO's tasks in IR
-                                    // order does NOT break the list; the two CMX-queue tasks around the
-                                    // SHV kernel stay one list — add_enqueue_ops' per-FIFO walk)
-    let queue_of: Vec<crate::vpux::core::barrier_info::TaskQueueType> = tasks
-        .iter()
-        .map(|&t| crate::vpux::core::barrier_info::get_task_queue_type(ctx, t, false, 1))
-        .collect();
-    // a new list starts at the queue's first task or when the enqueue
-    // state changes (the enqueue-op boundary — add_enqueue_ops'
-    // lastDmaWithNoEnqueue runs); tasks of OTHER queues sitting between
-    // two of the queue's tasks in IR order do NOT break the list
-    let mut list_of: Vec<usize> = Vec::with_capacity(tasks.len());
-    let mut prev_enq_on_queue: std::collections::HashMap<
-        crate::vpux::core::barrier_info::TaskQueueType,
-        Option<OpId>,
-    > = std::collections::HashMap::new();
-    for (i, &t) in tasks.iter().enumerate() {
-        let class = task_class(ctx, t);
-        if class == "DMA" {
-            let enq = match ctx.get_attr(t, "enqueueBarrier") {
-                Some(crate::vpux::ir::Attribute::Int { value, .. }) => Some(OpId(*value as u32)),
-                _ => None,
-            };
-            let starts_list = prev_enq_on_queue.get(&queue_of[i]) != Some(&enq);
-            if starts_list {
-                dma_list_count += 1;
-            }
-            list_of.push(dma_list_count - 1);
-            prev_enq_on_queue.insert(queue_of[i], enq);
-        } else {
-            list_of.push(usize::MAX); // placeholder, filled below
-        }
-    }
-    // the work items: [dma list 0, dma list 1, ..., compute tasks...]
-    let mut out = Vec::with_capacity(tasks.len());
-    let mut compute_wi = dma_list_count;
-    for (i, &t) in tasks.iter().enumerate() {
-        if list_of[i] == usize::MAX {
-            out.push((t, compute_wi));
-            compute_wi += 1;
-        } else {
-            out.push((t, list_of[i]));
-        }
-    }
-    out
-}
-
 /// Emit `program.managedBarrier` — the ConfigureBarrier table in
-/// virtual-id (IR declaration) order.
+/// virtual-id (IR declaration) order. The work_item_idx /
+/// enqueue_count words come from the work-item model (elf_out/
+/// work_items.rs): the FIRST work item enqueued at the barrier and
+/// the final per-task enqueue census (the unrolled EnqueueOp users).
 pub fn emit_managed_barrier_section(ctx: &IrContext) -> Vec<u8> {
-    // the enqueue attrs: barrier op -> (work_item_idx, enqueue_count)
-    let wi_of_task: std::collections::HashMap<OpId, usize> =
-        work_item_indices(ctx).into_iter().collect();
-    // the enqueue form (add_enqueue_ops' runs): one ENQUEUE OP per
-    // maximal run of consecutive same-queue tasks sharing the enqueue
-    // barrier — the managed barrier's (work_item_idx, enqueue_count)
-    // points at the run heads ("New enqueue for task N at barrier B"
-    // then "Enqueue task N+1 with previous task" — one op per run)
-    let tasks_ordered: Vec<OpId> = ctx
-        .walk_block(ctx.module_block())
-        .into_iter()
-        .filter(|&o| is_task(ctx, o))
-        .collect();
-    let mut enqueued_at: std::collections::HashMap<OpId, (u32, u32)> =
-        std::collections::HashMap::new();
-    let mut prev_run: Option<(crate::vpux::core::barrier_info::TaskQueueType, OpId)> = None;
-    for &o in &tasks_ordered {
-        let enq = match ctx.get_attr(o, "enqueueBarrier") {
-            Some(crate::vpux::ir::Attribute::Int { value, .. }) => Some(OpId(*value as u32)),
-            _ => None,
-        };
-        let queue = crate::vpux::core::barrier_info::get_task_queue_type(ctx, o, false, 1);
-        match enq {
-            Some(bar_op) => {
-                let starts_run = prev_run.map(|(q, _)| q != queue).unwrap_or(true);
-                if starts_run {
-                    let wi = wi_of_task.get(&o).copied().unwrap_or(0) as u32;
-                    let e = enqueued_at.entry(bar_op).or_insert((wi, 0));
-                    e.1 += 1;
-                }
-                prev_run = Some((queue, bar_op));
-            }
-            None => {
-                prev_run = None;
-            }
-        }
-    }
+    let wis = crate::vpux::elf_out::work_items::build_work_items(ctx);
+    let wi_counts = crate::vpux::elf_out::work_items::barrier_wi_counts(&wis);
 
     let mut out = Vec::new();
     for o in ctx.walk_block(ctx.module_block()) {
@@ -199,7 +105,7 @@ pub fn emit_managed_barrier_section(ctx: &IrContext) -> Vec<u8> {
                     }
                 }
             }
-            let (wi, enq) = enqueued_at.get(&o).copied().unwrap_or((0, 0));
+            let (wi, enq) = wi_counts.get(&o).copied().unwrap_or((0, 0));
             out.extend_from_slice(&barrier_map_entry(
                 u32::MAX,
                 producers,
@@ -213,19 +119,37 @@ pub fn emit_managed_barrier_section(ctx: &IrContext) -> Vec<u8> {
     out
 }
 
-/// Emit `program.bootstrap` — the used pids in ascending order (the
-/// initial barrier programming; AddBootstrapBarriers' form).
+/// Emit `program.bootstrap` — AddBootstrapBarriers
+/// (add_bootstrap_barriers.cpp:35-67): the ConfigureBarrier ops in IR
+/// order, one BootstrapOp per NEW pid, the count capped at the number
+/// of available physical barriers — the serialized words are the
+/// bootstrap barriers' VIRTUAL INDICES (the zdec2 golden: [0..14,
+/// 23] — the first sixteen DISTINCT pids, pid 15 first occurring at
+/// vidx 23). On the small corpora the distinct-pid order is ascending
+/// so this generalizes the wave-11 sorted-pids form byte-exactly.
 pub fn emit_bootstrap_section(ctx: &IrContext) -> Vec<u8> {
-    let mut pids: Vec<u32> = ctx
-        .walk_block(ctx.module_block())
-        .into_iter()
-        .filter(|&o| ctx.op(o).name.dialect == "VPURT" && ctx.op(o).name.op == "ConfigureBarrier")
-        .map(|o| ctx.get_attr(o, "id").and_then(|a| a.as_int()).unwrap_or(0) as u32)
-        .collect();
-    pids.sort_unstable();
-    let mut out = Vec::with_capacity(pids.len() * 4);
-    for p in pids {
-        out.extend_from_slice(&p.to_le_bytes());
+    let num_available =
+        crate::vpux::backend::vpurt::wlm_split_graph_to_pages::NUM_AVAILABLE_BARRIERS;
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    let mut vidx = 0usize;
+    for o in ctx.walk_block(ctx.module_block()) {
+        if ctx.op(o).name.dialect != "VPURT" || ctx.op(o).name.op != "ConfigureBarrier" {
+            continue;
+        }
+        let pid = ctx.get_attr(o, "id").and_then(|a| a.as_int()).unwrap_or(0) as i64;
+        let this_vidx = vidx;
+        vidx += 1;
+        if seen.contains(&pid) {
+            continue;
+        }
+        // the reference's break check (:56-58) fires AFTER creating
+        // the (numAvailable+1)-th op — the count stays capped
+        if (out.len() / 4) >= num_available as usize {
+            break;
+        }
+        seen.insert(pid);
+        out.extend_from_slice(&(this_vidx as u32).to_le_bytes());
     }
     out
 }
