@@ -3453,6 +3453,16 @@ AdjustMemorySpaceForSHVOps, the same owner gqa-rot blocks on).
   2/4/8-BIT int in ONLY); ours had all four on p01. RESULT:
   **shave.text + shave.data BYTE-IDENTICAL to the golden; blob
   307544 of 311384**.
+- COMMIT 4 (the same session): TileActShaveKernelTask + UnrollSwKernel
+  TRANSLATED (the subview arm; the copy arm a loud gap no corpus op
+  takes) + the params section-tail correction (no per-chunk 128-B
+  tail — the golden's chunks are content-aligned with ONE
+  section-level pad) + the dataAddr SubView arm. THE gqa TASK SET IS
+  THE GOLDEN'S (20 SW tasks, the exact sequence/shapes;
+  task.shave.range.0.0 BYTE-IDENTICAL) — the blob 309912 of 311384
+  (472 B: the CMX addresses, the softmax 14-word golden-build region,
+  the constant band, the barrier graph, io.NetworkInput.6). zdec2
+  848136 → 847112 (its own tiling; its remainder its own session).
 - **THE OWNERSHIP CORRECTION (dump-proven)**: the 14-vs-20 SW task
   delta is NOT the mm2conv/seqlens boundary forms (gqa5's board,
   retracted) — the reference's gqa-split-entry.ir task sequence is

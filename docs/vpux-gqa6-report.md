@@ -1,4 +1,29 @@
-# vpux stage31-gqa6 (2026-12-01, branch stage31-gqa6) — THE CASCADE LANDED (gqa's 2 MemPermutes → PermuteDMA), THE CONVERTS QUESTION CLOSED (the entry-point disambiguation — shave.text BYTE-IDENTICAL), and THE TASK-SET OWNERSHIP CORRECTED: the 14-vs-20 delta is TileActShaveKernelTask, NOT the boundary forms (dump-proven, the implementation plan pinned) — gqa-rot's blob 293496 → 307544 B of the golden's 311384
+# vpux stage31-gqa6 (2026-12-01, branch stage31-gqa6) — THE CASCADE LANDED (ConvertToDMA), THE CONVERTS QUESTION CLOSED (shave.text BYTE-IDENTICAL), THE TASK-SET OWNERSHIP CORRECTED **AND CLOSED** (TileActShaveKernelTask + UnrollSwKernel translated — 20 SW tasks, the golden's exact sequence/shapes) — gqa-rot's blob 293496 → **309912 B of the golden's 311384 (472 B left, 99.85%)**
+
+> POSTSCRIPT (commit 4 — the report's §(c) plan was implemented the
+> same session): the tiling pass + the unroll LANDED. THE gqa TASK
+> SET IS THE GOLDEN'S: 20 SW tasks, op-for-op
+> `add[1,1,1,1] / add[1,1,1,2]x2 / convert(i64)x2 / rope[1,1,2,128]x4
+> / scatterx2 / add[1,1,2,1]x2 / convert(f16) / greater[1,2,1,4]x2 /
+> convert_p01 / select / softmax[1,1,2,4]x2` — and
+> **task.shave.range.0.0 is BYTE-IDENTICAL (800 B + relas)**, with
+> shave.text/.data/.runtime, MetadataSection, PlatformInfo,
+> metadata.cmx, the CMX workspace, nnrt_config and every symtab/
+> strtab/notes section IDENTICAL. The blob: 309912 of 311384.
+> Two further corrections landed with it: (1) the params SECTION-TAIL
+> rule — NO per-chunk 128-B tail (the golden's 20 chunks are
+> CONTENT-aligned, byte-scanned starts 0x0/0x140/.../0x1740, ONE
+> section-level 128-B pad; the old per-chunk tail was the
+> single-chunk special case mistaken for the general form — the
+> rope/mn fin_check pins re-pinned, both gates still IDENTICAL);
+> (2) the params dataAddr gained the SubView arm (base + the tile's
+> byte offset). The remaining 472 B: the CMX allocation addresses
+> (shave.params +1 B-class, DPU invariants, DMA descriptors), the
+> softmax 14-word golden-build region (+96 B, characterized), the
+> constant band (+160 B, +0), the barrier graph (840 vs 744 +
+> workItem/bootstrap/mapped_inference/perf consequences), and
+> io.NetworkInput.6 (the recorded root). zdec2 moved 848136 → 847112
+> (its own run-tiling + the tail correction; non-strict report test).
 
 THE MISSION: (1) re-emit gqa under ConvertToDMA (the zdec7 cascade),
 (2) the remaining owners in dependency order, (3) THE GATE
@@ -195,7 +220,7 @@ golden-build-vs-checkout divergence class: +48 B per softmax chunk
 |---|---|---|
 | zattn-rope | IDENTICAL (66224 B) — unchanged | — (done) |
 | zattn-m4 | IDENTICAL (32528 B) — unchanged | — (done) |
-| zattn-gqa-rot | EMITS (307544 B vs 311384) — **shave.text/.data BYTE-IDENTICAL**, the Converts question closed | (1) TileActShaveKernelTask (subview arm: add/rope/softmax; copy arm: greater) + UnrollSwKernel (per-run tasks) + the ConcatView fold — closes the task count 14→20 and most of the address-class cascade; (2) the params SubView dataAddr arm; (3) the constant band; (4) the softmax 14-word region (characterized floor); (5) io.NetworkInput.6; (6) then the barrier permutation (mnist-6's pad rule) |
+| zattn-gqa-rot | EMITS (309912 B vs 311384 = 99.85%) — **shave.text/.data/.runtime, task.shave.range, MetadataSection, metadata.cmx, the CMX workspace, symtabs ALL BYTE-IDENTICAL**; 20 SW tasks = the golden's set | (1) the CMX allocation addresses (the dataAddr words — the allocation rounds over the NEW 20-task buffer set); (2) the softmax 14-word golden-build region (+96 B, characterized); (3) the constant band (+160 B); (4) the barrier graph (840 vs 744 + the workItem/bootstrap/mapped_inference/perf cascade); (5) io.NetworkInput.6 (the recorded root); (6) then the barrier permutation (mnist-6's pad rule — not landed) |
 
 ## The next session's entry points
 
