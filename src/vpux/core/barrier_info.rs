@@ -384,7 +384,14 @@ pub fn get_task_queue_type(
         | ("VPUIP", "SyncDMA")
         | ("VPUIP", "EnqueueDMA")
         | ("VPUIP", "SkipDMA")
-        | ("VPUIP", "FetchDMA") => {
+        | ("VPUIP", "FetchDMA")
+        | ("VPUIP", "ConvertDMA")
+        | ("VPUIP", "PermuteDMA")
+        | ("VPUIP", "GatherDMA")
+        | ("VPUIP", "ReadOnlyDMA")
+        | ("VPUIP", "BarProgDMA")
+        | ("VPUIP", "DecompressDMA")
+        | ("VPUIP", "CompressDMA") => {
             // task.cpp:122-125 (FetchDMAOp carries the same
             // DMATypeOpInterface — ops.td:2698-2712, getExecutorKind()
             // = DMA_NN)

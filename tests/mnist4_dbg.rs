@@ -466,6 +466,45 @@ fn mnist4_tail_task_order_trace() {
             })
             .collect()
     };
+    let barrier_wiring = |ctx: &IrContext| -> Vec<String> {
+        // each task: loc + the wait/update barrier DECL locs
+        let mut val_name = std::collections::HashMap::new();
+        for o in ctx.walk_block(ctx.module_block()) {
+            if ctx.op(o).name.dialect == "VPURT" && ctx.op(o).name.op == "DeclareVirtualBarrier" {
+                let l = ctx.op(o).loc.clone().unwrap_or_else(|| "?".into());
+                let short = l.split('.').next_back().unwrap_or("?").to_string();
+                val_name.insert(ctx.op(o).results[0], short);
+            }
+        }
+        ctx.walk_block(ctx.module_block())
+            .into_iter()
+            .filter(|&o| ctx.op(o).name.dialect == "VPURT" && ctx.op(o).name.op == "Task")
+            .map(|o| {
+                let seg = ctx
+                    .get_attr(o, "operandSegmentSizes")
+                    .and_then(|a| a.as_int_array())
+                    .map(|a| a.to_vec())
+                    .unwrap_or_default();
+                let ops = ctx.op(o).operands.clone();
+                let nw = seg.first().copied().unwrap_or(0) as usize;
+                let nu = seg.get(1).copied().unwrap_or(0) as usize;
+                let wait: Vec<String> = ops[..nw]
+                    .iter()
+                    .map(|&v| val_name.get(&v).cloned().unwrap_or_else(|| "?".into()))
+                    .collect();
+                let update: Vec<String> = ops[nw..nw + nu]
+                    .iter()
+                    .map(|&v| val_name.get(&v).cloned().unwrap_or_else(|| "?".into()))
+                    .collect();
+                format!(
+                    "{} wait={:?} update={:?}",
+                    ctx.op(o).loc.clone().unwrap_or_default(),
+                    wait,
+                    update
+                )
+            })
+            .collect()
+    };
     let mut prev = task_order(&ctx);
     for entry in zeolite::vpux::backend::npu40xx::pipelines::build_vpuip_default_hw_pipeline_40xx(
         &zeolite::vpux::backend::npu40xx::pipelines::Arch40xxDefaultHwOptions::default(),
@@ -512,6 +551,12 @@ fn mnist4_tail_task_order_trace() {
             println!("ORDER CHANGED after {name}:");
             println!("  {:?}", now);
             prev = now;
+        }
+        if name.contains("WlmSplitGraphToPages") {
+            println!("BARRIER WIRING after WlmSplit:");
+            for t in barrier_wiring(&ctx) {
+                println!("  {t}");
+            }
         }
     }
 }
