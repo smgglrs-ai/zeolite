@@ -221,6 +221,9 @@ struct IrSchedulerModel<'a> {
     used: Vec<Vec<ValueId>>,
     out_bufs: Vec<Vec<ValueId>>,
     buffer_pos: HashMap<ValueId, usize>,
+    /// GQA/ZDEC2 RECONCILE (zdec13): the trace labels (alloc ordinal +
+    /// dims — the reference prints the alloc's SSA form).
+    labels: HashMap<ValueId, String>,
 }
 
 impl<'a> IrSchedulerModel<'a> {
@@ -282,10 +285,30 @@ impl<'a> IrSchedulerModel<'a> {
         }
         // the defining-op IR positions (the sortUsedBuffers tie-break)
         let mut buffer_pos = HashMap::new();
+        let mut labels = HashMap::new();
         for (pos, &op) in ctx.block(func_block).ops.iter().enumerate() {
             if is_alloc_op(ctx, op) {
                 for &r in &ctx.op(op).results {
                     buffer_pos.insert(r, pos);
+                    let ty = ctx.value_type(r);
+                    let dims = ty
+                        .shape
+                        .raw()
+                        .iter()
+                        .map(|d| d.to_string())
+                        .collect::<Vec<_>>()
+                        .join("x");
+                    let elem = match ty.elem_type {
+                        crate::vpux::ir::types::ElemType::F16 => "f16",
+                        crate::vpux::ir::types::ElemType::F32 => "f32",
+                        crate::vpux::ir::types::ElemType::I64 => "i64",
+                        crate::vpux::ir::types::ElemType::I32 => "si32",
+                        crate::vpux::ir::types::ElemType::I8 => "si8",
+                        crate::vpux::ir::types::ElemType::U8 => "u8",
+                        crate::vpux::ir::types::ElemType::BF16 => "bf16",
+                        _ => "?",
+                    };
+                    labels.insert(r, format!("buf<{dims}x{elem}>"));
                 }
             }
         }
@@ -300,6 +323,7 @@ impl<'a> IrSchedulerModel<'a> {
             used,
             out_bufs,
             buffer_pos,
+            labels,
         }
     }
 
@@ -361,6 +385,12 @@ impl<'a> SchedulerOpModel for IrSchedulerModel<'a> {
     }
     fn buffer_def_pos(&self, buffer: ValueId) -> usize {
         self.buffer_pos.get(&buffer).copied().unwrap_or(0)
+    }
+    fn buffer_label(&self, buffer: ValueId) -> String {
+        self.labels
+            .get(&buffer)
+            .cloned()
+            .unwrap_or_else(|| format!("{buffer:?}"))
     }
 }
 
@@ -712,6 +742,7 @@ impl Pass for FeasibleAllocationPass {
             .collect::<Vec<_>>();
 
         // 2. run 1 — the initial schedule
+        crate::vpux::core::sched_trace::strace("=== ZDEC13: run 1 (initial schedule) ===");
         let (live1, scan1) = (live_range_info.clone(), build_scan(module, func_block));
         let mut scheduler1 =
             FeasibleMemoryScheduler::new(&model, graph, live1, scan1, out_degree.clone(), 1);
@@ -736,6 +767,7 @@ impl Pass for FeasibleAllocationPass {
         }
 
         // 5. run 2 — the final schedule + THE FINAL SCAN
+        crate::vpux::core::sched_trace::strace("=== ZDEC13: run 2 (post-prefetch reorder) ===");
         let aliases2 = AliasesInfo::with_mem_kind(module, func_block, Some(MemoryKind::CMX_NN));
         let live2 = MemLiveRangeInfo::new(module, func_block, &aliases2, Some(MemoryKind::CMX_NN));
         let model2 = IrSchedulerModel::build(module, func_block, &deps_info, &live2);
