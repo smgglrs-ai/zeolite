@@ -238,6 +238,20 @@ fn zdec8_dbg_the_full_blob_diff() {
             h
         }
     );
+    // the PermuteDMA operands' defining ops (the 2-D transaction owner)
+    for o in ctx.walk_block(ctx.module_block()) {
+        if ctx.op(o).name.dialect == "VPUIP" && ctx.op(o).name.op == "PermuteDMA" {
+            for (i, &v) in ctx.op(o).operands.iter().enumerate() {
+                let def = match ctx.value(v).def {
+                    zeolite::vpux::ir::ValueDef::OpResult { op, .. } => {
+                        format!("{}", ctx.op(op).name)
+                    }
+                    _ => "<arg>".into(),
+                };
+                eprintln!("ZDEC8-PERMUTE operand {i}: {def}");
+            }
+        }
+    }
     std::fs::write(
         "/tmp/opencode/zdec8-emission-entry-inventory.txt",
         inventory(&ctx),
