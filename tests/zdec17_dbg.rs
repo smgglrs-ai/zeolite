@@ -230,6 +230,11 @@ fn def_chain(ctx: &IrContext, v: zeolite::vpux::ir::ValueId) -> String {
                             .and_then(|a| a.as_int())
                             .unwrap_or(0)
                     ),
+                    ("VPUIP", "SubView") => format!(
+                        " sv_off={:?} sv_sz={:?}",
+                        o.attrs.get("static_offsets").and_then(|a| a.as_int_array()),
+                        o.attrs.get("static_sizes").and_then(|a| a.as_int_array())
+                    ),
                     _ => String::new(),
                 };
                 out.push_str(&format!(" <- {}.{}{}", o.name.dialect, o.name.op, extra));
@@ -270,7 +275,12 @@ fn zdec17_rope_chain_dump() {
                 ty_str(&ctx, op.results[0]),
                 op.loc.clone().unwrap_or_default()
             ));
-        } else if d == "VPUIP" && matches!(n, "NNDMA" | "PermuteDMA" | "ConvertDMA") {
+        } else if d == "VPUIP"
+            && matches!(
+                n,
+                "NNDMA" | "PermuteDMA" | "ConvertDMA" | "SW.Kernel" | "ConcatView"
+            )
+        {
             out.push_str(&format!(
                 "walk#{i:4} {d}.{n} loc={} port={:?} ooo={:?} txn_has={}\n",
                 op.loc.clone().unwrap_or_default(),
@@ -280,6 +290,86 @@ fn zdec17_rope_chain_dump() {
             ));
             for (k, &v) in op.operands.iter().enumerate() {
                 out.push_str(&format!("    op{k}: {}\n", def_chain(&ctx, v)));
+            }
+            if d == "VPUIP" && n == "PermuteDMA" {
+                // the manual resolve trace (the +1024 hunt)
+                let mut v = op.operands[0];
+                for step in 0..10 {
+                    match ctx.value(v).def {
+                        zeolite::vpux::ir::ValueDef::OpResult { op: d_op, .. } => {
+                            let o = ctx.op(d_op);
+                            let offs = o
+                                .attrs
+                                .get("static_offsets")
+                                .and_then(|a| a.as_int_array().map(|x| x.to_vec()));
+                            out.push_str(&format!(
+                                "    TRACE{step}: {}.{} offs={offs:?} nops={}\n",
+                                o.name.dialect,
+                                o.name.op,
+                                o.operands.len()
+                            ));
+                            match (&o.name.dialect[..], &o.name.op[..]) {
+                                ("VPUIP", "SubView") => v = o.operands[0],
+                                ("VPUIP", "ConcatView") => v = o.operands[0],
+                                ("VPUIP", "SW.Kernel") => {
+                                    if step == 1 {
+                                        for (k, &vv) in o.operands.iter().enumerate() {
+                                            out.push_str(&format!(
+                                                "    KOP{k}: {}\n",
+                                                def_chain(&ctx, vv)
+                                            ));
+                                        }
+                                    }
+                                    v = *o.operands.last().unwrap();
+                                }
+                                ("VPURT", "DeclareBuffer") => break,
+                                ("VPUIP", "NNDMA") => v = o.operands[1],
+                                _ => v = *o.operands.first().unwrap(),
+                            }
+                        }
+                        _ => break,
+                    }
+                }
+            }
+            if d == "VPUIP" && n == "PermuteDMA" && op.attrs.get("mem_perm").is_some() {
+                let mem_perm: Vec<i64> = op
+                    .attrs
+                    .get("mem_perm")
+                    .and_then(|a| a.as_int_array())
+                    .map(|a| a.to_vec())
+                    .unwrap_or_default();
+                let (s, dd) =
+                    zeolite::vpux::elf_out::task_sections::permute_dma_transaction_patterns_pub(
+                        &ctx,
+                        op.operands[0],
+                        op.operands[1],
+                        &mem_perm,
+                    );
+                out.push_str(&format!("    PATTERNS src dims={s:?} dst dims={dd:?}\n"));
+            }
+            if d == "VPUIP" && matches!(n, "NNDMA" | "PermuteDMA" | "ConvertDMA") {
+                let fmt_sym = |s: zeolite::vpux::elf_out::task_sections::AddrSymbol| match s {
+                    zeolite::vpux::elf_out::task_sections::AddrSymbol::Direct(a) => {
+                        format!("Direct({a:#x})")
+                    }
+                    zeolite::vpux::elf_out::task_sections::AddrSymbol::Reloc { symbol, addend } => {
+                        format!("Reloc({symbol}+{addend})")
+                    }
+                    zeolite::vpux::elf_out::task_sections::AddrSymbol::Unresolved(u) => {
+                        format!("Unresolved({u})")
+                    }
+                };
+                if op.operands.len() >= 2 {
+                    let s =
+                        zeolite::vpux::elf_out::task_sections::resolve_addr(&ctx, op.operands[0]);
+                    let dd =
+                        zeolite::vpux::elf_out::task_sections::resolve_addr(&ctx, op.operands[1]);
+                    out.push_str(&format!(
+                        "    RESOLVE src={} dst={}\n",
+                        fmt_sym(s),
+                        fmt_sym(dd)
+                    ));
+                }
             }
             if let Some(t) = op.attrs.get("dma_transaction") {
                 out.push_str(&format!("    txn: {t:?}\n"));

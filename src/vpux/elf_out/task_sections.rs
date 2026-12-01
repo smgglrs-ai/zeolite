@@ -463,7 +463,7 @@ fn resolve_addr_raw(
                 AddrSymbol::Unresolved("block arg of a non-net function")
             }
         }
-        ValueDef::OpResult { op, .. } => {
+        ValueDef::OpResult { op, index } => {
             let name = &ctx.op(op).name;
             if name.dialect == "VPUIP"
                 && matches!(
@@ -500,9 +500,22 @@ fn resolve_addr_raw(
                     addend: off,
                 }
             } else if name.dialect == "VPUIP" && name.op == "SW.Kernel" {
-                // the kernel's result aliases its output buffer (the
-                // last operand — ops.td:1135's output_buffs)
-                resolve_addr(ctx, *ctx.op(op).operands.last().unwrap())
+                // the kernel's result i aliases output_buffs[i] — the
+                // LAST n_results operands (AttrSizedOperandSegments,
+                // ops.td:1135: inputs ++ output_buffs; the same split
+                // tile_act_shave_kernel_task's output_buff_operands
+                // carries). The unrolled kernel concatenates the tiles'
+                // operand lists — operands.last() picked the LAST
+                // TILE's buffer for EVERY result (the zdec2 rope PermuteDMA
+                // src +1024: the layer-0 concat read from tile_1's
+                // window 0x40218800 instead of tile_0's 0x40218400)
+                let n_out = ctx.op(op).results.len();
+                let n_ops = ctx.op(op).operands.len();
+                let out_idx = n_ops.checked_sub(n_out).map(|b| b + index);
+                match out_idx.and_then(|i| ctx.op(op).operands.get(i)) {
+                    Some(&buf) => resolve_addr(ctx, buf),
+                    None => resolve_addr(ctx, *ctx.op(op).operands.last().unwrap()),
+                }
             } else if name.dialect == "VPURT" && name.op == "DeclareBuffer" {
                 // The statically-allocated buffer (FeasibleAllocation's
                 // rewrite / StaticAllocation's DeclareBuffer arm). The
@@ -570,6 +583,15 @@ struct DmaTaskFields {
     src_stride1: u32,
     dst_dim1: u32,
     dst_stride1: u32,
+    /// GQA RECONCILE (zdec17): the THIRD transaction dim —
+    /// dma_64_bit_word_14/15 (types.td:949-973): dim_size_src_2 @+112,
+    /// dim_size_dst_2 @+116, stride_src_2 @+120, stride_dst_2 @+124
+    /// (the golden's 3-D rope-output writes: dst [8,2,128]/
+    /// [2048,128,1024] -> dst_dim2 = 7, dst_stride2 = 128).
+    src_dim2: u32,
+    src_stride2: u32,
+    dst_dim2: u32,
+    dst_stride2: u32,
     /// The DST side's innermost contiguous bytes (width_dst —
     /// dma_width_dst, differing from the src width on strided forms).
     width_dst: u32,
@@ -662,6 +684,17 @@ fn reduce_dims_for_dma(
 /// unroll_permute_dma.cpp:326-330) and the memPerm mapping, then
 /// reduceDimsForDma on both PERMUTED sides. Returns the two reduced
 /// patterns.
+/// GQA RECONCILE (zdec17): pub mirror for the zdec17 probe (the 3-D
+/// rope-output write patterns).
+pub fn permute_dma_transaction_patterns_pub(
+    ctx: &IrContext,
+    src: ValueId,
+    dst: ValueId,
+    mem_perm: &[i64],
+) -> ((Vec<u64>, Vec<u64>), (Vec<u64>, Vec<u64>)) {
+    permute_dma_transaction_patterns(ctx, src, dst, mem_perm)
+}
+
 fn permute_dma_transaction_patterns(
     ctx: &IrContext,
     src: ValueId,
@@ -765,6 +798,16 @@ fn compose_dma_task(ctx: &IrContext, f: &DmaTaskFields) -> ([u8; 224], AddrSymbo
     b[100..104].copy_from_slice(&dst_dim1.to_le_bytes());
     b[104..108].copy_from_slice(&f.src_stride1.to_le_bytes());
     b[108..112].copy_from_slice(&f.dst_stride1.to_le_bytes());
+    // dma_64_bit_word_14/15 (types.td:949-973): dim_size_src_2 @+112,
+    // dim_size_dst_2 @+116, stride_src_2 @+120, stride_dst_2 @+124 —
+    // the same minus-one encoding (the golden's 3-D rope-output
+    // writes: dst pattern [8,2,128]/[2048,128,1024] -> 7 and 128)
+    let src_dim2 = if f.src_dim2 > 1 { f.src_dim2 - 1 } else { 0 };
+    let dst_dim2 = if f.dst_dim2 > 1 { f.dst_dim2 - 1 } else { 0 };
+    b[112..116].copy_from_slice(&src_dim2.to_le_bytes());
+    b[116..120].copy_from_slice(&dst_dim2.to_le_bytes());
+    b[120..124].copy_from_slice(&f.src_stride2.to_le_bytes());
+    b[124..128].copy_from_slice(&f.dst_stride2.to_le_bytes());
     // setGatherMode (NPU40XX/dialect/NPUReg40XX/composers/
     // dma_composer.cpp:120-157) — the GatherDMA list form, applied
     // AFTER the transaction words (the reference's compose order):
@@ -1102,6 +1145,10 @@ pub fn emit_task_sections(ctx: &IrContext) -> Result<TaskSections, String> {
                     src_stride1: 0,
                     dst_dim1: 0,
                     dst_stride1: 0,
+                    src_dim2: 0,
+                    src_stride2: 0,
+                    dst_dim2: 0,
+                    dst_stride2: 0,
                     wait,
                     update,
                     src: ctx.op(inner).operands[0],
@@ -1180,6 +1227,27 @@ pub fn emit_task_sections(ctx: &IrContext) -> Result<TaskSections, String> {
                 };
                 let (sw, sc, ss) = (inner(&sdims), count(&sdims), line(&sstrides, &sdims));
                 let (dw, dc, ds) = (inner(&ddims), count(&ddims), line(&dstrides, &ddims));
+                // the THIRD dim (getDMATransactionConfigFromTransaction's
+                // config[2] = the pattern's third-from-inner dim, stride =
+                // the second-from-inner stride — dma_transaction.cpp:122-144;
+                // the corpus never exceeds 3 dims, the reference's
+                // dims 3-5 stay 0 with it)
+                let count2 = |d: &[u64]| {
+                    if d.len() > 2 {
+                        d[d.len() - 3] as u32
+                    } else {
+                        0
+                    }
+                };
+                let line2 = |s: &[u64], d: &[u64]| {
+                    if d.len() > 2 {
+                        s[s.len() - 2] as u32
+                    } else {
+                        0
+                    }
+                };
+                let (sc2, ss2) = (count2(&sdims), line2(&sstrides, &sdims));
+                let (dc2, ds2) = (count2(&ddims), line2(&dstrides, &ddims));
                 // setDMAConversionMode (dma_composer.cpp:33-51): a
                 // cross-type non-quantized FLOAT transfer with F32 src
                 // and F16 dst carries DMA_DATA_CONV_FP32_FP16 (the dst
@@ -1224,6 +1292,10 @@ pub fn emit_task_sections(ctx: &IrContext) -> Result<TaskSections, String> {
                     src_stride1: ss,
                     dst_dim1: dc,
                     dst_stride1: ds,
+                    src_dim2: sc2,
+                    src_stride2: ss2,
+                    dst_dim2: dc2,
+                    dst_stride2: ds2,
                     wait,
                     update,
                     src,
@@ -2735,6 +2807,10 @@ mod tests {
             src_stride1: 0,
             dst_dim1: 0,
             dst_stride1: 0,
+            src_dim2: 0,
+            src_stride2: 0,
+            dst_dim2: 0,
+            dst_stride2: 0,
             wait: vec![],
             update: vec![],
             src: ValueId(0),
