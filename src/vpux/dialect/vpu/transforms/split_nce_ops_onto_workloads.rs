@@ -101,8 +101,7 @@ fn get_mpe_mode_for_conv(c: i64, h: i64, w: i64) -> i64 {
     ];
     let mut best = (f64::INFINITY, i64::MAX);
     for &(mode, gw, gh, oc) in &GRIDS {
-        let num_weight_grids =
-            (c as f64 / oc as f64).ceil();
+        let num_weight_grids = (c as f64 / oc as f64).ceil();
         let num_act_grids = (h as f64 / gh as f64).ceil() * (w as f64 / gw as f64).ceil();
         let cost = num_weight_grids * (h * w) as f64 + num_act_grids * c as f64;
         // the pair compare: (cost, mode) — min_element semantics

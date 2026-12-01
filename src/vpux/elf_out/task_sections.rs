@@ -1221,7 +1221,10 @@ fn nce_operand_addr(ctx: &IrContext, v: ValueId) -> Option<(u64, bool)> {
             ValueDef::OpResult { op, .. } => {
                 let n = &ctx.op(op).name;
                 if n.dialect == "VPUIP"
-                    && matches!(n.op.as_str(), "NNDMA" | "ConvertDMA" | "GatherDMA" | "PermuteDMA")
+                    && matches!(
+                        n.op.as_str(),
+                        "NNDMA" | "ConvertDMA" | "GatherDMA" | "PermuteDMA"
+                    )
                 {
                     // the DMA result aliases its output buffer (operand 1)
                     v = ctx.op(op).operands[1];
@@ -1403,14 +1406,22 @@ fn emit_dpu_tasks(
         // NCEEltwiseOpModel's constants — kernel {1,1}, strides {1,1}
         // — are never attrs; our task creation may stamp an EMPTY
         // array): the 1x1/no-stride default
-        let kernel = if kernel.is_empty() { vec![1, 1] } else { kernel };
+        let kernel = if kernel.is_empty() {
+            vec![1, 1]
+        } else {
+            kernel
+        };
         let strides = ctx
             .get_attr(inner, "kernel_strides")
             .or_else(|| ctx.get_attr(inner, "strides"))
             .and_then(|a| a.as_int_array())
             .map(|v| v.to_vec())
             .unwrap_or_else(|| vec![1, 1]);
-        let strides = if strides.is_empty() { vec![1, 1] } else { strides };
+        let strides = if strides.is_empty() {
+            vec![1, 1]
+        } else {
+            strides
+        };
         let ppe_mode = ctx
             .get_attr(inner, "ppe_mode")
             .and_then(|a| a.as_int())
@@ -1523,13 +1534,27 @@ fn emit_dpu_tasks(
             // variant's NextLink (the previousTask chain the VPUMI40XX
             // variants carry) sets next_sram_job_valid + the next
             // variant's encoded slot — the DPU prefetches the next sram
-            // job. The 5 NCE tasks' variants chain in LIST order, the
-            // last terminates (the golden's var[0..3] carry valid=1).
+            // job. The chain is built per (TaskType, tileIdx, listIdx)
+            // — enumerateAndChainOperations' chainKey
+            // (convert_VPUIP_to_VPUMI40XX.cpp:78) — and the DPU list
+            // index separates at the WLM PAGE boundary: variants in
+            // different pages never chain. The golden zdec2 (the first
+            // MULTI-PAGE corpus entry): 6 chains, breaks after tasks
+            // 3/9/12/16/21 (+22 the global last) — exactly the page
+            // boundaries; the single-page m4/mnist corpora chain every
+            // variant in list order (their form, unchanged).
             next_variant_addr: nce_tasks.get(idx + 1).and_then(|&tn| {
-                locations
-                    .location
-                    .get(&(tn, super::task_locations::TaskListKind::DpuVariant))
-                    .copied()
+                let page_of = |op: OpId| {
+                    ctx.get_attr(op, "wlmPage").and_then(|a| a.as_int())
+                };
+                if page_of(t) == page_of(tn) {
+                    locations
+                        .location
+                        .get(&(tn, super::task_locations::TaskListKind::DpuVariant))
+                        .copied()
+                } else {
+                    None
+                }
             }),
         };
         // the workload split: the corpus form is one workload covering
@@ -1627,9 +1652,9 @@ fn emit_dpu_tasks(
                     .and_then(|v| ctx.get_attr(v, "mpe_mode"))
                     .and_then(|a| a.as_int());
                 let nthw: u32 = match mpe_mode {
-                    Some(4) => 2,  // CUBOID_8x16 -> NTHW_8
-                    Some(5) => 1,  // CUBOID_4x16 -> NTHW_4
-                    _ => 3,        // CUBOID_16x16 (or untagged) -> NTHW_16
+                    Some(4) => 2, // CUBOID_8x16 -> NTHW_8
+                    Some(5) => 1, // CUBOID_4x16 -> NTHW_4
+                    _ => 3,       // CUBOID_16x16 (or untagged) -> NTHW_16
                 };
                 odu = (odu & !(3 << 25)) | (nthw << 25);
                 // configurePermuteMode (bits 27-29; ZXY=0 is the skip
@@ -1673,12 +1698,11 @@ fn emit_dpu_tasks(
                 // carries the per-task class (0x40000010/11/13 exactly
                 // following the stamped mpe_mode).
                 let nthw_ntk: u32 = match mpe_mode {
-                    Some(4) => 0,  // CUBOID_8x16 -> NTHW_NTK_8_8
-                    Some(5) => 1,  // CUBOID_4x16 -> NTHW_NTK_4_16
-                    _ => 3,        // CUBOID_16x16 -> NTHW_NTK_16_16
+                    Some(4) => 0, // CUBOID_8x16 -> NTHW_NTK_8_8
+                    Some(5) => 1, // CUBOID_4x16 -> NTHW_NTK_4_16
+                    _ => 3,       // CUBOID_16x16 -> NTHW_NTK_16_16
                 };
-                var.registers.offset_addr =
-                    (var.registers.offset_addr & !3) | nthw_ntk;
+                var.registers.offset_addr = (var.registers.offset_addr & !3) | nthw_ntk;
             }
         }
         // THE ELTWISE REGISTER DELTAS (NCETaskType::ELTWISE = 4 — the
@@ -1724,10 +1748,8 @@ fn emit_dpu_tasks(
                 (*invp).registers.ppe_fp_scale = 0x3f80_0000; // 1.0f
             }
             var.registers.weight_size = (spec.c_in * spec.in_h * spec.in_w) as u32;
-            var.registers.weight_num = crate::workload_dpu_gen::align_up(
-                spec.c_out.max(1),
-                16,
-            ) as u32;
+            var.registers.weight_num =
+                crate::workload_dpu_gen::align_up(spec.c_out.max(1), 16) as u32;
             var.registers.weight_start = ((wt_base & 0x1F_FFFF) >> 4) as u32;
         }
         let inv_bytes =

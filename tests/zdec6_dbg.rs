@@ -214,7 +214,11 @@ fn zdec6_dbg_dpu_task_dump() {
         }
         out.push_str(&format!(
             "{:?} ty={:?} mpe={mpe:?} elt={elt:?} fused={fused} in={:?} out={:?} chain={}\n",
-            d.loc, ty, in_ty.shape.raw(), out_ty.shape.raw(), chain
+            d.loc,
+            ty,
+            in_ty.shape.raw(),
+            out_ty.shape.raw(),
+            chain
         ));
     }
     std::fs::create_dir_all("/tmp/opencode").unwrap();
