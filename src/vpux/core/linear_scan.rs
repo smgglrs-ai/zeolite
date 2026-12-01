@@ -406,6 +406,7 @@ pub struct LinearScanHandler {
     alive_values: std::collections::HashSet<ValueId>,
     dynamic_spill_values: std::collections::HashSet<ValueId>,
     val_offsets: HashMap<ValueId, AddressType>,
+    val_alignments: HashMap<ValueId, AddressType>,
     size_cache: HashMap<ValueId, AddressType>,
     max_allocated_size: u64,
 }
@@ -483,6 +484,34 @@ impl LinearScanHandler {
             .or_insert_with(|| ctx.value_type(val).total_alloc_size());
     }
 
+    /// The raw cache-fill variant (linear_scan_handler.cpp:64-74's insert
+    /// with an explicit size — the scheduler's model boundary registers
+    /// sizes it resolved through its own walk).
+    pub fn register_size_raw(&mut self, val: ValueId, size: AddressType) {
+        self.size_cache.entry(val).or_insert(size);
+    }
+
+    /// linear_scan_handler.cpp:116-118 getAliveValues.
+    pub fn alive_values(&self) -> Vec<ValueId> {
+        self.alive_values.iter().copied().collect()
+    }
+
+    /// The per-value alignment registration (linear_scan_handler.cpp:76-78
+    /// reads vpux::getAlignment(val, default) — the defining op's
+    /// `alignment` attr, else the default; the arena stores it op-side,
+    /// so the driver registers it alongside the size).
+    pub fn register_alignment(&mut self, val: ValueId, alignment: AddressType) {
+        self.val_alignments.entry(val).or_insert(alignment);
+    }
+
+    /// vpux::getAlignment with the registered override.
+    pub fn get_alignment_of(&self, val: ValueId) -> AddressType {
+        self.val_alignments
+            .get(&val)
+            .copied()
+            .unwrap_or(self.default_alignment)
+    }
+
     /// linear_scan_handler.cpp:76-78 getAlignment — vpux::getAlignment(val,
     /// default): memref alignment attr or the default. Values without an
     /// explicit "alignment" attribute take the default.
@@ -542,7 +571,7 @@ impl ScanHandler<ValueId> for LinearScanHandler {
     }
 
     fn get_alignment(&self, r: &ValueId) -> AddressType {
-        LinearScanHandler::get_alignment(self, *r)
+        LinearScanHandler::get_alignment_of(self, *r)
     }
 
     fn get_address(&self, r: &ValueId) -> AddressType {

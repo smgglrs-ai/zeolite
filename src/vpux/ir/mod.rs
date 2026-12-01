@@ -520,6 +520,9 @@ impl IrContext {
     /// `anchor` (both must be in blocks; cross-block moves allowed, the
     /// async passes use it within the func block).
     pub fn move_before(&mut self, op: OpId, anchor: OpId) {
+        if op == anchor {
+            return; // self-move is a no-op
+        }
         let src_block = self.ops[op.0 as usize].block.expect("op in block");
         if let Some(b) = self.ops[op.0 as usize].block {
             self.blocks[b.0 as usize].ops.retain(|&o| o != op);
@@ -532,6 +535,27 @@ impl IrContext {
             .expect("anchor in its block");
         self.ops[op.0 as usize].block = Some(dst_block);
         self.blocks[dst_block.0 as usize].ops.insert(p, op);
+        let _ = src_block;
+    }
+
+    /// mlir::Operation::moveAfter(Operation*) — move `op` to just after
+    /// `anchor` (the prefetch reorder's placement primitive).
+    pub fn move_after(&mut self, op: OpId, anchor: OpId) {
+        if op == anchor {
+            return; // self-move is a no-op
+        }
+        let src_block = self.ops[op.0 as usize].block.expect("op in block");
+        if let Some(b) = self.ops[op.0 as usize].block {
+            self.blocks[b.0 as usize].ops.retain(|&o| o != op);
+        }
+        let dst_block = self.ops[anchor.0 as usize].block.expect("anchor in block");
+        let p = self.blocks[dst_block.0 as usize]
+            .ops
+            .iter()
+            .position(|&o| o == anchor)
+            .expect("anchor in its block");
+        self.ops[op.0 as usize].block = Some(dst_block);
+        self.blocks[dst_block.0 as usize].ops.insert(p + 1, op);
         let _ = src_block;
     }
 
