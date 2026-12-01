@@ -14,6 +14,7 @@ use zeolite::vpux::backend::npu40xx::run_default_hw_tail;
 use zeolite::vpux::backend::vpu_pipeline::build_vpu_default_hw_pipeline_40xx;
 use zeolite::vpux::conversion::convert_layers_to_vpu::ConvertLayers2VPUPass;
 use zeolite::vpux::frontend::ie::{import_network, ImportNetworkConfig};
+use zeolite::vpux::frontend::ir_ext::IeModule;
 use zeolite::vpux::frontend::ov_ir::read_model;
 use zeolite::vpux::ir::{IrContext, OpId};
 use zeolite::vpux::passes::adjust_layouts::AdjustLayoutsPass;
@@ -202,18 +203,9 @@ fn mnist4_dpu_variant_chain_decode() {
     }
 }
 
-/// Print the defining-op chain of every NCEClusterTask's input/output
-/// slot-0/slot-20 operands (the nce_operand_addr walk).
-#[test]
-fn mnist4_nce_operand_chains() {
-    let dir = corpus_dir().join("corpus");
-    let xml = std::fs::read(dir.join("mnist-12.xml")).unwrap();
-    let bin = std::fs::read(dir.join("mnist-12.bin")).unwrap();
-    let model = read_model(&xml, &bin).unwrap();
-    let module = import_network(&model, &ImportNetworkConfig::default()).unwrap();
-    let mut ctx = module.to_substrate();
-    let pc = PassContext::default();
-    let mut stages: Vec<Box<dyn zeolite::vpux::passes::Pass>> = vec![
+/// The pinned IE chain (the gate test's own stage list).
+fn build_stages_pub() -> Vec<Box<dyn zeolite::vpux::passes::Pass>> {
+    vec![
         Box::new(ConvertVariadicSplitToStridedSlicePass),
         Box::new(CanonicalizerPass),
         Box::new(ConvertGQAToAttentionDMAPass),
@@ -282,7 +274,21 @@ fn mnist4_nce_operand_chains() {
         Box::new(CanonicalizerPass),
         Box::new(zeolite::vpux::conversion::convert_ie_to_vpu_nce::ConvertIEToVPUNCEPass),
         Box::new(ConvertLayers2VPUPass),
-    ];
+    ]
+}
+
+/// Print the defining-op chain of every NCEClusterTask's input/output
+/// slot-0/slot-20 operands (the nce_operand_addr walk).
+#[test]
+fn mnist4_nce_operand_chains() {
+    let dir = corpus_dir().join("corpus");
+    let xml = std::fs::read(dir.join("mnist-12.xml")).unwrap();
+    let bin = std::fs::read(dir.join("mnist-12.bin")).unwrap();
+    let model = read_model(&xml, &bin).unwrap();
+    let module = import_network(&model, &ImportNetworkConfig::default()).unwrap();
+    let mut ctx = module.to_substrate();
+    let pc = PassContext::default();
+    let mut stages = build_stages_pub();
     for mut s in stages.drain(..) {
         s.run(&mut ctx, &pc).unwrap();
     }
@@ -539,4 +545,55 @@ fn mnist4_dump_named_section() {
             None => println!("=== {label} {which} NOT PRESENT ==="),
         }
     }
+}
+
+/// THE MNIST COMPILE-PERF PROTOCOL (the m4 perf test's own form): warm
+/// page cache, 5 runs, MEDIAN over the full chain (read_model ->
+/// import -> the pinned IE chain -> the DefaultHW tail -> the blob
+/// emission) — the one-sided <= 1.2 gate vs the reference's own
+/// result.json median.
+#[test]
+fn mnist4_compile_perf() {
+    let dir = corpus_dir().join("corpus");
+    let xml = std::fs::read(dir.join("mnist-12.xml")).unwrap();
+    let bin = std::fs::read(dir.join("mnist-12.bin")).unwrap();
+    let perf = zeolite::vpux::elf_out::blob::PerfInput {
+        ticks: [[494; 5], [404; 5], [342; 5], [296; 5], [262; 5]],
+        activity_factor: 0.04710538685321808,
+    };
+    let mut times: Vec<u128> = Vec::new();
+    for _ in 0..7 {
+        let t0 = std::time::Instant::now();
+        let model = read_model(&xml, &bin).unwrap();
+        let module = import_network(&model, &ImportNetworkConfig::default()).unwrap();
+        let mut ctx = module.to_substrate();
+        let pc = PassContext::default();
+        let mut stages = build_stages_pub();
+        for mut s in stages.drain(..) {
+            s.run(&mut ctx, &pc).unwrap();
+        }
+        for mut e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
+            let _ = e.run(&mut ctx, &pc);
+        }
+        OneShotBufferizeVPU2VPUIPPass.run(&mut ctx, &pc).unwrap();
+        AddBuffersForNetResultsPass::default()
+            .run(&mut ctx, &pc)
+            .unwrap();
+        CanonicalizerPass.run(&mut ctx, &pc).unwrap();
+        run_default_hw_tail(&mut ctx, &pc);
+        let module2 = unsafe { std::mem::transmute::<IeModule, IeModule<'static>>(module) };
+        let blob = zeolite::vpux::elf_out::blob::emit_blob(&ctx, &module2, &perf).unwrap();
+        times.push(t0.elapsed().as_micros());
+        std::hint::black_box(&blob);
+    }
+    times.sort();
+    let median_ms = times[times.len() / 2] as f64 / 1000.0;
+    println!("mnist compile median: {median_ms:.3} ms (runs {times:?})");
+    // the reference's own median (mnist-12.result.json): 0.129 s
+    let ours_vs_ref = median_ms / 129.0;
+    println!("ratio ours/reference: {ours_vs_ref:.3} (the one-sided <= 1.2 gate)");
+    assert!(
+        ours_vs_ref <= 1.2,
+        "compile perf regressed: {median_ms:.3} ms vs the reference 129 ms"
+    );
 }

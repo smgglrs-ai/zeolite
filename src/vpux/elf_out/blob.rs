@@ -587,7 +587,9 @@ pub fn emit_blob(ctx: &IrContext, module: &IeModule, perf: &PerfInput) -> Result
             replay.push(n);
         }
         replay.push("meta.PlatformInfo");
-        if !dpu_form {
+        // the SHV-form gate (the mixed form registers shave.runtime —
+        // the old XOR gate skipped it and shifted every later index)
+        if shv_form {
             replay.push("shave.runtime");
         }
         replay.extend(["program.workItem", "program.bootstrap"]);
@@ -784,10 +786,13 @@ pub fn emit_blob(ctx: &IrContext, module: &IeModule, perf: &PerfInput) -> Result
             add_relas(&mut writer, name, patched, st, 0x40, relas)?;
         }
     }
-    // program.nnrt_config: the runtime rela (the golden's single entry)
-    // — the SHV form only (the golden m4's DPU blob carries NO
-    // rela.program.nnrt_config.symtab)
-    if !dpu_form {
+    // program.nnrt_config: the runtime rela (the golden's single entry
+    // — actShaveRt, R_VPU_64 at shv_rt_configs.act_rt_window_base,
+    // nnrt_config.cpp:97-101) — the SHV-form gate (the golden m4's
+    // pure-DPU blob carries NO rela.program.nnrt_config.symtab; the
+    // golden mnist's MIXED form carries it — the stage28-mnist2 XOR
+    // gate dropped it on the mixed form)
+    if shv_form {
         let nnrt_relas = vec![SectionRela {
             offset: 0x10,
             symbol: "shave.runtime".into(),
