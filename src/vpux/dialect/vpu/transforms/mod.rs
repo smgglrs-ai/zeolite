@@ -18,6 +18,7 @@ pub mod efficient_ir_order;
 // MNIST2 RECONCILE: the Convert/view swap (the input chain's owner)
 pub mod ensure_nce_ops_size_requirements;
 pub mod move_convert_around_viewlike_ops;
+pub mod move_view_ops_to_vf;
 pub mod pipelines;
 pub mod recompute_sparsity_ptrs;
 pub mod sparsify_weights;
