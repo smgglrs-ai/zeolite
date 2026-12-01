@@ -1,47 +1,48 @@
-//! FindWlmEnqueueBarrierWithPages — translated 1:1 (corpus-scoped)
-//! from npu_compiler
+//! FindWlmEnqueueBarrierWithPages — translated 1:1 from npu_compiler
 //! `src/vpux_compiler/src/dialect/VPURT/transforms/passes/
 //! find_wlm_enqueue_barrier_with_pages.cpp` (84 l) over the
 //! BarrierPagesSplitHandler enqueue core
-//! (`dialect/VPURT/interfaces/barrier_pages_split.cpp`).
+//! (`dialect/VPURT/interfaces/barrier_pages_split.cpp`):
+//! `initializeForEnqueue` (:202-221) + `initializePageSplitData`
+//! (:96-110) + `initializeBoundaryTasksData` (:500-557) +
+//! `updateBoundaryTasksDataForTask` (:374-410) +
+//! `getLastBoundaryTasksForPage` (:599-615) +
+//! `getTaskQueueTypeWithExplicitFifo` (:358-372) and
+//! `getAndLegalizeEnqueueBarrierData` (:3479-3563) — the FULL
+//! multi-page form (the zdec11 session; the wave-11 translation was
+//! the single-page corpus scope).
 //!
-//! THE WLM-ENQUEUE REMAINDER (the wave-11 serialization session): the
-//! pass stamps each task's ENQUEUE barrier — the barrier whose firing
-//! makes the runtime enqueue the task's work item, INSTEAD of the task
-//! descriptor-waiting it. The golden's `managedBarrier[0]` carries the
-//! serialized form (`work_item_idx=2, enqueue_count=1`: the compute
-//! work item is enqueued at the start barrier).
+//! THE ENQUEUE MODEL (the reference's own block comment, :3454-3477):
+//! - Page0 DMAs and non-boundary DMAs in Page1 - enqueue at BOOTSTRAP
+//! - Page0 DPUs/SHVs and non-boundary DPUs/SHVs in Page1 - at the
+//!   start barrier
+//! - Boundary tasks in Page1 - at the Page0 enqueue barrier
+//! - Non-boundary tasks in PageN (N>=2) - at the PageN-2 enqueue
+//!   barrier
+//! - Boundary tasks in PageN (N>=2) - at the PageN-1 enqueue barrier
 //!
-//! The corpus scope (the single all-tasks page — WlmSplitGraphToPages'
-//! assignment, translated wave 10):
-//! - `initializeForEnqueue` (:202-221) reduces to locating the start
-//!   barrier (the isStartBarrier walk — :214-220); findShvSubmitSyncDma
-//!   Tasks/findShvTasksWithDpuOrDma/initPrevPhysBarrierData feed the
-//!   MULTI-PAGE legalization (the `_shvTasksWithDpuPerTile` maps and
-//!   the physical-barrier prev data are read only by
-//!   `getAndLegalizeEnqueueBarrierData`'s page>=2 arms and the FWLM
-//!   skip-DMA machinery — dead on the one-page form, cited per
-//!   member).
-//! - `getAndLegalizeEnqueueBarrierData` (:3479-3563): the page>=2
-//!   enqueue-barrier-per-page vector is EMPTY (pageCount 1); per task
-//!   (:3519-3555): `taskPage == 0` → DMA_NN tasks enqueue at BOOTSTRAP
-//!   (no barrier — :3538-3540), non-DMA tasks enqueue at the START
-//!   barrier (:3541-3543); the prev-task-on-queue monotonic rule
-//!   (:3546-3557) can only propagate a barrier to a later None-task on
-//!   the SAME queue — every DMA task is None (bootstrap) and the SHAVE
-//!   queue holds only the kernel, so no propagation fires on m4/rope.
-//! - the enqueue assignment (:60-72): `taskOp.getEnqueueBarrierMutable
-//!   ().assign(enqBar)` for every task with a barrier.
+//! Each page's enqueue barrier (`enqBarrierPerPageVec`) is the FIRST
+//! barrier of page N-2 (page 2's is bumped past the start barrier,
+//! :3490-3500), LEGALIZED to also be consumed by page N-2's boundary
+//! tasks (addConsumer :3503-3510 — the extra wait words the final DMA
+//! descriptors carry).
+//!
+//! Corpus-scoped gaps (loud, cited): `findShvSubmitSyncDmaTasks`
+//! (:171-199), `findShvTasksWithDpuOrDma` (:127-169) and
+//! `initPrevPhysBarrierData` feed only the FWLM_V1 skip-DMA machinery
+//! and the WlmLegalize page>=2 arms — no SkipDMA op exists on this
+//! corpus (tree-r6 8_23: zero SkipDMAs) and the legalize pass owns
+//! those maps; every member is cited at its use site there.
 //!
 //! Substrate representation: the reference's TaskOp carries the
 //! enqueue barrier as a dedicated operand slot (AttrSizedOperand
 //! Segments' third segment) that does NOT count as a barrier consumer
-//! or producer. This substrate records it as the `enqueueBarrierOp`
+//! or producer. This substrate records it as the `enqueueBarrier`
 //! Int attr (the ConfigureBarrier op id) — same information, no
 //! operand-segment churn in the barrier analyses; the serialization
 //! (elf_out) resolves it. Recorded judgment, byte gate arbitrates.
 
-use crate::vpux::core::barrier_info::{get_executor_kind, get_task_op_queues, BarrierInfo};
+use crate::vpux::core::barrier_info::{get_executor_kind, BarrierInfo};
 use crate::vpux::core::execution_group_analysis::ExecutorKind;
 use crate::vpux::ir::{IrContext, OpId};
 use crate::vpux::passes::{Pass, PassContext, PassError};
@@ -75,11 +76,139 @@ impl Pass for FindWlmEnqueueBarrierWithPagesPass {
 
             let mut barrier_info = BarrierInfo::new(module, func);
             barrier_info.build_task_queue_type_map(module);
-            let queues = get_task_op_queues(module, func_block, 1, None);
 
-            // initializeForEnqueue (:214-220) — locate the start barrier.
-            // VPUX_THROW_UNLESS(_startBarrierIndex.has_value()) in the
-            // reference: a missing start barrier is a loud failure.
+            // initializeForEnqueue (:202-221). The
+            // findShvSubmitSyncDmaTasks/findShvTasksWithDpuOrDma/
+            // initPrevPhysBarrierData members are recorded gaps (the
+            // module doc) — the enqueue core reads none of them.
+
+            // initializePageSplitData (:96-110) — the page count from
+            // the LAST barrier's wlmPage stamp, the assignments read
+            // back from the IR (readTaskPageAssignmentFromIr
+            // :302-317 / readBarrierPageAssignmentFromIr :227-252).
+            let num_barriers = barrier_info.get_num_of_barrier_ops();
+            let last_bar_op = barrier_info.get_barrier_op_at_index(num_barriers - 1);
+            let page_count = module
+                .get_attr(last_bar_op, "wlmPage")
+                .and_then(|a| a.as_int())
+                .map(|p| p as usize + 1)
+                .ok_or_else(|| PassError {
+                    pass: PASS,
+                    message: format!(
+                        "Barrier {last_bar_op:?} does not have page assignment \
+                          (initializePageSplitData — barrier_pages_split.cpp:101-104)"
+                    ),
+                })?;
+            let barrier_to_page: Vec<usize> = (0..num_barriers)
+                .map(|b| {
+                    let bar_op = barrier_info.get_barrier_op_at_index(b);
+                    module
+                        .get_attr(bar_op, "wlmPage")
+                        .and_then(|a| a.as_int())
+                        .map(|p| p as usize)
+                        .ok_or_else(|| PassError {
+                            pass: PASS,
+                            message: format!(
+                                "Barrier {bar_op:?} does not have page assignment \
+                                  (readBarrierPageAssignmentFromIr :234-238)"
+                            ),
+                        })
+                })
+                .collect::<Result<_, _>>()?;
+            let mut first_barrier_in_page: Vec<usize> = vec![0; page_count];
+            for (b, &p) in barrier_to_page.iter().enumerate() {
+                if p > 0 && first_barrier_in_page[p] == 0 {
+                    first_barrier_in_page[p] = b;
+                }
+            }
+            let num_tasks = barrier_info.get_num_of_tasks();
+            let task_to_page: Vec<usize> = (0..num_tasks)
+                .map(|t| {
+                    let task_op = barrier_info.get_task_op_at_index(module, t);
+                    module
+                        .get_attr(task_op, "wlmPage")
+                        .and_then(|a| a.as_int())
+                        .map(|p| p as usize)
+                        .unwrap_or(0)
+                })
+                .collect();
+
+            // initializeBoundaryTasksData (:503-516) +
+            // updateBoundaryTasksDataForTask (:374-410) — per (page,
+            // explicit FIFO) the first task whose update barriers
+            // leave the page, then every later task on that FIFO
+            // extends `last`. getTaskQueueTypeWithExplicitFifo
+            // (:358-372): SHAVE_ACT tasks get a fake per-task id when
+            // isFifoPerShaveEngineEnabled is false (the NPU40XX
+            // default) — the compiler cannot assume two SHV tasks
+            // share an engine.
+            let fifo_per_shave_engine = false;
+            let explicit_fifo = |t: usize| {
+                let q = barrier_info.get_task_queue_type(t);
+                if fifo_per_shave_engine || q.exec_kind != ExecutorKind::SHAVE_ACT {
+                    q
+                } else {
+                    crate::vpux::core::barrier_info::TaskQueueType::new(q.exec_kind, t as i64)
+                }
+            };
+            let mut first_and_last_boundary: Vec<
+                std::collections::BTreeMap<
+                    crate::vpux::core::barrier_info::TaskQueueType,
+                    (usize, usize),
+                >,
+            > = vec![std::collections::BTreeMap::new(); page_count];
+            for t in 0..num_tasks {
+                let task_page = task_to_page[t];
+                let queue = explicit_fifo(t);
+                let wait_bars = barrier_info.get_wait_barriers(t).clone();
+                let update_bars = barrier_info.get_update_barriers(t).clone();
+                if wait_bars.is_empty() && update_bars.is_empty() {
+                    // :379-383 — no page affiliation
+                    continue;
+                }
+                match first_and_last_boundary[task_page].entry(queue) {
+                    std::collections::btree_map::Entry::Vacant(v) => {
+                        // :386-395 — all update barriers in the page:
+                        // not a boundary task
+                        if update_bars
+                            .iter()
+                            .all(|&b| barrier_to_page[b] == task_page)
+                        {
+                            continue;
+                        }
+                        v.insert((t, t));
+                    }
+                    std::collections::btree_map::Entry::Occupied(mut e) => {
+                        if t < e.get().1 {
+                            continue;
+                        }
+                        e.get_mut().1 = t;
+                    }
+                }
+            }
+            // getLastBoundaryTasksForPage (:599-615) — the `last`
+            // member of each FIFO, sorted
+            let last_boundary_tasks = |page: usize| -> Vec<usize> {
+                let mut v: Vec<usize> = first_and_last_boundary[page]
+                    .values()
+                    .map(|&(_, last)| last)
+                    .collect();
+                v.sort_unstable();
+                v
+            };
+            // the isBoundaryTask test (:3531-3539) — any update
+            // barrier in a later page
+            let boundary_task_flags: Vec<bool> = (0..num_tasks)
+                .map(|t| {
+                    let task_page = task_to_page[t];
+                    barrier_info
+                        .get_update_barriers(t)
+                        .iter()
+                        .any(|&b| barrier_to_page[b] > task_page)
+                })
+                .collect();
+
+            // Locate the start barrier (:214-220).
             let mut start_barrier_op: Option<OpId> = None;
             for bar_ind in 0..barrier_info.get_num_of_barrier_ops() {
                 let bar_op = barrier_info.get_barrier_op_at_index(bar_ind);
@@ -97,30 +226,69 @@ impl Pass for FindWlmEnqueueBarrierWithPagesPass {
             let start_barrier_idx =
                 barrier_info.get_index_of_barrier(module, start_barrier_op) as usize;
 
-            // getAndLegalizeEnqueueBarrierData (:3519-3555) — the
-            // single-page form. enqueueBarrierPerTaskVec in task-index
-            // order, with the prev-task-per-queue monotonic rule.
+            // getAndLegalizeEnqueueBarrierData (:3484-3511) — the
+            // per-page enqueue barriers + the boundary-task consumer
+            // legalization.
+            let mut enq_barrier_per_page: Vec<usize> = Vec::with_capacity(page_count);
+            for page_ind in 2..page_count {
+                // Tasks which use barriers from PageN to be enqueued
+                // at a barrier from PageN-2 (:3487-3488)
+                let mut bar_ind = first_barrier_in_page[page_ind - 2];
+                if page_ind == 2 && bar_ind == start_barrier_idx {
+                    // :3490-3500 — the start barrier is Page0/Page1's
+                    // DPU+SHV enqueue target; Page2 must take the next
+                    // one
+                    bar_ind += 1;
+                    if barrier_to_page[bar_ind] != 0 {
+                        return Err(PassError {
+                            pass: PASS,
+                            message: "No available barrier to be used as enqueue \
+                                      barrier for Page 2 tasks (:3497-3499)"
+                                .into(),
+                        });
+                    }
+                }
+                enq_barrier_per_page.push(bar_ind);
+                // :3502-3510 — the boundary tasks of PageN-2 also
+                // CONSUME the enqueue barrier (the legalized extra
+                // waits; barrierInfo.updateIR materializes them)
+                for &boundary_task in &last_boundary_tasks(page_ind - 2) {
+                    barrier_info.add_consumer(bar_ind, boundary_task);
+                }
+            }
+
+            // the per-task assignment (:3513-3557) — task-index order
+            // (the reference's taskInd loop), the queue lookup via the
+            // analysis map
             let mut prev_enq_per_queue: std::collections::BTreeMap<
                 crate::vpux::core::barrier_info::TaskQueueType,
                 Option<usize>,
             > = std::collections::BTreeMap::new();
-            let num_tasks = barrier_info.get_num_of_tasks();
+            let mut enqueue_barrier_per_task: Vec<Option<usize>> =
+                Vec::with_capacity(num_tasks);
             for task_ind in 0..num_tasks {
                 let task_op = barrier_info.get_task_op_at_index(module, task_ind);
                 let queue_type = barrier_info.get_task_queue_type(task_ind);
+                let task_page = task_to_page[task_ind];
 
-                // taskPage == 0 for every task (the single page)
-                let mut enq_bar: Option<usize> =
+                let mut enq_bar = if task_page == 0 || (task_page == 1 && !boundary_task_flags[task_ind]) {
+                    // :3521-3531 — Page 0 / Page 1 non-boundary:
+                    // bootstrap for DMA, the start barrier otherwise
                     if get_executor_kind(module, task_op) == ExecutorKind::DMA_NN {
-                        // "DMA task can be enqueued at bootstrap" (:3538-3540)
                         None
                     } else {
-                        // "Non-DMA task can be enqueued after start barrier"
-                        // (:3541-3543)
                         Some(start_barrier_idx)
-                    };
+                    }
+                } else if boundary_task_flags[task_ind] {
+                    // :3534-3538 — boundary: the previous page's
+                    // enqueue barrier
+                    Some(enq_barrier_per_page[task_page - 1])
+                } else {
+                    // :3540-3543 — non-boundary: two pages before
+                    Some(enq_barrier_per_page[task_page - 2])
+                };
 
-                // the prev-task-on-queue rule (:3546-3557)
+                // the prev-task-on-queue monotonic rule (:3546-3557)
                 if let Some(Some(prev)) = prev_enq_per_queue.get(&queue_type) {
                     match enq_bar {
                         Some(cur) if cur < *prev => enq_bar = Some(*prev),
@@ -129,13 +297,20 @@ impl Pass for FindWlmEnqueueBarrierWithPagesPass {
                     }
                 }
                 prev_enq_per_queue.insert(queue_type, enq_bar);
+                enqueue_barrier_per_task.push(enq_bar);
+            }
 
-                // the assignment (:67-71): taskOp.getEnqueueBarrierMutable
-                // ().assign(enqBar) — only for tasks WITH a barrier
-                if let Some(bar_idx) = enq_bar {
-                    let bar_op = barrier_info.get_barrier_op_at_index(bar_idx);
+            // barrierInfo.updateIR() (:57-58 of the pass driver) — the
+            // legalized consumers become real wait operands
+            barrier_info.update_ir(module);
+
+            // the assignment (:64-71): taskOp.getEnqueueBarrierMutable
+            // ().assign(enqBar) — only for tasks WITH a barrier
+            for (task_ind, enq) in enqueue_barrier_per_task.iter().enumerate() {
+                if let Some(bar_idx) = enq {
+                    let bar_op = barrier_info.get_barrier_op_at_index(*bar_idx);
                     module.set_attr(
-                        task_op,
+                        barrier_info.get_task_op_at_index(module, task_ind),
                         crate::vpux::backend::vpurt::TASK_ENQUEUE_BARRIER,
                         crate::vpux::ir::Attribute::Int {
                             value: bar_op.0 as i64,
@@ -145,8 +320,6 @@ impl Pass for FindWlmEnqueueBarrierWithPagesPass {
                 }
             }
 
-            // barrierInfo.updateIR() (:57-58) — the legalization's added
-            // consumers exist only in the page>=2 arms (none here);
             // clearAttributes (:74)
             barrier_info.clear_attributes(module);
         }
@@ -191,6 +364,14 @@ mod tests {
                 .set_attr(start_op, "isStartBarrier", Attribute::Unit);
             b.ctx().set_attr(
                 start_op,
+                "wlmPage",
+                Attribute::Int {
+                    value: 0,
+                    width: 64,
+                },
+            );
+            b.ctx().set_attr(
+                start_op,
                 "id",
                 Attribute::Int {
                     value: 3,
@@ -202,6 +383,14 @@ mod tests {
                 vec![],
                 vec![placeholder_barrier_type()],
                 body,
+            );
+            b.ctx().set_attr(
+                in_op,
+                "wlmPage",
+                Attribute::Int {
+                    value: 0,
+                    width: 64,
+                },
             );
             b.ctx().set_attr(
                 in_op,
