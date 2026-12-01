@@ -3318,7 +3318,6 @@ AdjustMemorySpaceForSHVOps, the same owner gqa-rot blocks on).
   all 967 tests green; fmt clean; `zeolite blob` sha256
   795525b2..c96 unchanged; goldens untouched (read-only).
 
-<<<<<<< HEAD
 ## stage30-gqa5 (2026-12-01, branch stage30-gqa5) — THE MULTI-KERNEL SHAVE DELIVERY + THE MASK-AWARE SOFTMAX CHAIN: gqa-rot's blob 172648 -> 293496 B of the golden's 311384 (docs/vpux-gqa5-report.md)
 
 - **THE CASCADE MEASURED** (the stage30-mnist5 scheduler machinery on
@@ -3431,7 +3430,8 @@ AdjustMemorySpaceForSHVOps, the same owner gqa-rot blocks on).
   stage; ConvertToDMA converts them per the reference's own arm);
   970 tests green (the inherited zdec2 perf gate the only red); fmt
   clean; `zeolite blob` sha256 795525b2..c96 unchanged; goldens
-  untouched.=======
+  untouched.
+
 ## stage30-mnist6 (2026-12-01, branch stage30-mnist6) — THE MNIST GATE CLOSES: the mnist-12 blob is BYTE-IDENTICAL to the golden (86000 B, every section) — the six content diffs closed (the barrier-word family + the weights-compression band + the descriptor names); the folded-cast STORAGE model lands (docs/vpux-mnist6-report.md)
 
 - **THE GATE**: `the_mnist_full_blob_diff` (tests/vpux_gate_check.rs)
@@ -3493,4 +3493,52 @@ AdjustMemorySpaceForSHVOps, the same owner gqa-rot blocks on).
 - Gates: m4 + rope FULL-BLOB BYTE GATES IDENTICAL; the mnist chain
   gate green; all tests green; fmt clean; `zeolite blob` sha256
   795525b2..c96 unchanged; goldens untouched (read-only).
->>>>>>> stage30-mnist6
+
+## stage31-mfix (2026-12-01, branch stage31-mfix) — THE MERGE-REGRESSION FIX: mnist-12's byte-identical gate restored on the merged master (the stage30-mnist6 x gqa5/zdec7 auto-merge had double-counted the shave.params prefetch pad)
+
+- **THE REGRESSION**: after the stage30-mnist6 merge (7f3dfc4),
+  `the_mnist_full_blob_diff` failed with ONE divergent section —
+  shave.params ours 432 B vs the golden's 304 B (everything else
+  byte-identical). The auto-merge itself dropped NOTHING: all of
+  mnist6's task_sections.rs edits (reduce_wait_mask, the
+  conversion_cfg arm, const_bytes_at_type) survived verbatim; the
+  divergence was a SEMANTIC collision between the two branches'
+  equivalent-looking params models.
+- **THE ROOT (the double-counted pad)**: the mnist6 branch's blob
+  path emitted `emit_shave_params`' chunk DIRECTLY — a form that
+  appended a 128-B zero "release tail" to every chunk and matched the
+  single-chunk goldens by coincidence (chunk-with-tail ==
+  chunk + section-pad when there is exactly one chunk). The gqa5
+  delivery routes the same chains through
+  `emit_shave_params_section`, which appends the 128-B
+  VPUX_SHAVE_KERNEL_PREFETCH_pad at the SECTION level — so the merged
+  tree emitted BOTH: 304 + 128 = 432.
+- **THE REFERENCE MODEL (source-pinned, golden-proven on all three
+  shapes)**: `KernelParamsOp::serializeCached`
+  (kernel_params.cpp:24-44) appends ONLY the params struct + the
+  dims/strides vectors — NO per-chunk tail; `HandleAlignmentRequirements`
+  (handle_alignment_requirements.cpp) pads BETWEEN chunks to the
+  64-B alignment and appends ONE 128-B end pad over the section's
+  VPU_SHF_PROC_SHAVE flag. Numbers: rope chunk 4*40+8+192 = 360,
+  +128 = 488 (golden 488); mnist chunk 2*40+96 = 176, +128 = 304
+  (golden 304); gqa 20 chunks at 0x0/0x140/…, last 0x1740 + 240 +
+  128 = 0x18b0 = 6320 (golden 6320, chunk-start table re-derived
+  from the golden's invocation kernel_args addends — the multi-chunk
+  golden carries NO per-chunk 128-B tails, its inter-chunk zero runs
+  are 22-66 B alignment pads).
+- **THE FIX**: the per-chunk tail removed from `emit_shave_params`
+  (the chunk is now exactly serializeCached's content);
+  `emit_shave_params_section` unchanged (64-B inter-chunk alignment
+  + the one 128-B section pad — the gqa5/zdec7 multi-kernel delivery
+  machinery intact, now on the correct chunk model);
+  `the_rope_shave_params_match_the_golden_headers` (vpux_fin_check)
+  re-pinned to the corrected form (chunk 360 B byte-identical to the
+  golden's first 360 B + the golden's trailing 128 B asserted as the
+  zero prefetch pad). The merge's dangling TRANSLATION_PLAN.md
+  conflict markers also resolved (both stage entries kept).
+- Gates: m4 + rope + mnist FULL-BLOB BYTE GATES IDENTICAL (32528 /
+  66224 / 86000 B); all tests green except the KNOWN inherited
+  zdec6 zdec2-compile-perf gate (red on 7f3dfc4 BEFORE this session's
+  change, median 0.287 s — the documented IE-canonicalizer cost);
+  fmt clean; `zeolite blob` sha256 795525b2..c96 unchanged; goldens
+  untouched (read-only).

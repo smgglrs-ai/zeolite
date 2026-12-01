@@ -259,10 +259,14 @@ pub fn emit_shave_params(ctx: &IrContext, task: OpId) -> ShaveParams {
     }
     let _ = group_marker();
     fn group_marker() {}
-    // the release-descriptor zero tail (the golden rope's 136 B; the
-    // conv decode's "maxNumReleaseDesc release-descriptor area")
-    let tail = 128;
-    data.extend(std::iter::repeat(0u8).take(tail));
+    // NO per-chunk tail: KernelParamsOp::serializeCached
+    // (kernel_params.cpp:24-44) appends ONLY the params struct + the
+    // dims/strides vectors — the 128-B zero tail the single-chunk
+    // goldens carry at their end is the SECTION prefetch pad
+    // (HandleAlignmentRequirements), emitted once by
+    // emit_shave_params_section. (rope: 4*40 + 8 + 192 = 360 + 128 =
+    // 488; mnist: 2*40 + 96 = 176 + 128 = 304 — the merge-regression
+    // double-count, both pads emitted = the 432-vs-304 delta.)
     // the self-relative relocations (the golden's
     // rela.shave.params.symtab — R_VPU_32 at each memref's
     // dimsAddr/stridesAddr word; the golden's own ORDER: the input
@@ -299,13 +303,13 @@ pub fn emit_shave_params(ctx: &IrContext, task: OpId) -> ShaveParams {
 /// then the input dims/strides and output dims/strides vectors, all
 /// appended into the ONE section), each chunk placed at the
 /// KernelParamsOp's 64-B alignment requirement
-/// (kernel_params.cpp:61-63, VPUX_DEFAULT_ALIGNMENT), the LAST chunk
-/// left un-padded, then the whole section carrying the 128-B
-/// VPUX_SHAVE_KERNEL_PREFETCH_PAD (HandleAlignmentRequirements) —
-/// byte-proven on the golden gqa (all 20 chunks: starts 0x0/0x140/
-/// 0x280/…, last 0x1740 + arrays-end 240 + 128 = 0x18b0) and the
-/// single-chunk goldens (rope 360+128 = 488, mnist 184+128 = 312 —
-/// the same rule, one chunk).
+/// (kernel_params.cpp:61-63, VPUX_DEFAULT_ALIGNMENT), then the whole
+/// section carrying the 128-B VPUX_SHAVE_KERNEL_PREFETCH_PAD
+/// (HandleAlignmentRequirements — requiresEndPadding over the
+/// VPU_SHF_PROC_SHAVE flag) — byte-proven on the golden gqa (all 20
+/// chunks: starts 0x0/0x140/0x280/…, last 0x1740 + arrays-end 240 +
+/// 128 = 0x18b0) and the single-chunk goldens (rope 360+128 = 488,
+/// mnist 176+128 = 304 — the same rule, one chunk).
 pub struct ShaveParamsSection {
     pub data: Vec<u8>,
     /// R_VPU_32 self-relative relas, SECTION-absolute offsets.
