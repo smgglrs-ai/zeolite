@@ -4128,3 +4128,51 @@ green (the one failure is the documented zdec6 perf load-flap under
 the parallel agent — standalone GREEN at 0.1141 s); fmt clean; zeolite
 blob sha256 795525b2..c96 unchanged.
 ## stage35-gqa13 (2026-12-01, branch stage35-gqa13) — THE BAND-ORDER OWNER CLOSED: MLIR's OperationFolder::insertKnownConstant translated 1:1 (the greedy driver's worklist-population const-hoisting — FoldUtils.cpp:113-172 + GPRD.cpp:845-855, cseConstants defaults true so it runs at EVERY applyPatternsGreedily/canonicalizer site) + the two missing IE stages #225 SwapViewOpAndClamp / #226 SwapConvertWithSWOp landed + the c2V AddRewrite createOrFold gap fixed (VPU::ReshapeOp::fold's const half, VPU/IR/ops/reshape.cpp:39-45 — the rank-wrap now materializes the re-wrapped 4D const.Declare AT THE ADD's POSITION instead of leaving a Reshape that folded at the bufferize): the wrap-entry const band now matches the reference's 11-const order EXACTLY ([qk-reorder, pv-reorder, EAC-out, EAC-in, Subtract_462, zero-pad, Add_557, Greater_558, Add_466, Select, Select]) and buffer.Constant.0 is SIZE-IDENTICAL (8928=8928; was 8960-vs-8928) — 310456 of 311384 B. THE MECHANISM (dump-pinned at three refdump rungs: the post-EAC canonicalizer hoists the in-body zero-pad to position 1 at 21091→21324; the post-c2V canonicalizer hoists Subtract4D/EAC-in/EAC-out in reverse body order at 25839→26020; #226's applyPatternsGreedily REVERSES the whole band behind the leading seqlens Reshape at 16907→16967 — the "#226 net cosmetic" the gqa12 report recorded is byte-relevant, THE eltwise-band owner): consts created in-body are hoisted to the block front in reverse body order ahead of the never-moving import chain. The folder's const-CSE arm is a RECORDED GAP (the substrate's materialized-bytes key cannot express ContentAttr base+chain identity — zdec2's 32→16 band keeps a same-bytes pair the reference keeps distinct; no corpus exercises the reference's const-CSE, so the arm is declined rather than approximated). #227 RunF16ToF32ConvertOnDPU is a manual walk with no greedy driver — no stage (16967→17027 net identity). THE REMAINING CASCADE pinned as a full wrap-sequence diff (tests/gqa13_wrap_seq.rs vs refdump 50848): (1) the reference's [1]-sandwich tail (AR[1]+AR[1,1,1,1] — present through its whole VPU tail AND the bufferize at 36070) collapses between 36070 and the wrap (the MovePureViewOpBeforeCopy / post-ConvertExpand Canonicalizer / TileActShaveKernelTask window) while ours carries GR[1]+GR[1,1,1,1] to the wrap; (2) the rope output GR position (ours after the PermuteDMA, the reference's Reshape_485 after the GatherDMAs); (3) VPUIP.ShapeCast forms at two sites where ours emits GenericReshape/PermuteCast — driving the +3 ConfigureBarriers (720-vs-744), dpu.variant +224, and the EAC-in weight-table's 0x20-low CMX pointers (the +3457 const-band payload divergence). Gates: rope + m4 + mnist FULL-BLOB BYTE GATES IDENTICAL, zdec2 forms hold (the wave-4 stage deltas at the corrected 32→16 census), 1036 tests green (the zdec6 perf flap = the documented concurrent zdec14 load, baseline-reproduced 0.194 s UNMODIFIED vs 0.1345 s with these changes), gqa compile-perf gate GREEN, fmt clean, zeolite blob sha256 795525b2…c96 unchanged, goldens untouched, every cargo through scripts/build-sem.sh (docs/vpux-gqa13-report.md)
+## Stage 35-zdec15 — THE CONSTANT-BAND ROOT DECOMPOSED (the zdec14 "windows vs fused" attribution disproven from the golden's own bytes; the 1192 B + 64 B attributed with zero residual)
+
+**CHARACTERIZATION SESSION (2026-12-01, branch stage35-zdec15; full
+report docs/vpux-zdec15-report.md).** The mission was the zdec14
+report's final root: our fused [table][flattened sparse blob] weight
+constant vs the golden's claimed pieced [table][compressed-weights
+window][sparsity-map window] form. Direct byte comparison DISPROVES
+the premise: our 34816-B fused const (band slot 24576) and the
+golden's (slot 29184) are BYTE-IDENTICAL, as is the 24576-B head —
+the golden reads ONE 34816-B DMA source for the fused const exactly
+as we do; m4 and zdec2 do not differ in band form (FuseWeightsAttr's
+appendContentToVector windows equal the raw folded bytes on this
+corpus; the window semantics live in Const::DeclareOp::serialize's
+getTotalAllocSize sizing, inert here). The "four DMA sources" of the
+zdec14 report are the SIX SMALL CONSTS' own DMAs, not windowed pieces.
+
+The remaining delta decomposes BYTE-EXACTLY (instruments:
+scripts/zdec15-dma-dump.py, scripts/zdec15-band-probe.py,
+tests/zdec15_dbg.rs `zdec15_band_order_probe`, + a 54-run
+Canonicalizer BEFORE/AFTER refdump series):
+- **1024 B** = one duplicated 8x64-f16-zero pad-filter const (ours
+  two — EAC creates it per layer; the reference creates ONE, LATE,
+  first visible at canonicalizer #48-era);
+- **96 B + 72 B** = 7 work-item descriptor relas our emitter
+  over-emits (golden queue-0.0 descriptors [16],[19],[29],[37] and
+  three 0.1 positions are not work-item heads);
+- **= the mission's 1192 B translatable + the 64-B DEB boundary,
+  zero residual**;
+- same-size content roots: the BAND ORDER (golden
+  [Constant_2][six smalls][13 fused]; ours scattered — the golden's
+  order is produced by the reference's REAL mlir canonicalizer
+  REVERSING the top-of-function const sequence at the
+  HardwareAdaptation canonicalizer (run #51 of 54, dump-isolated),
+  after an earlier post-FuseConstants canonicalizer hoist) and the
+  embedding-GatherDMA 2-D row-gather form (golden width-256 lines,
+  stride-0 src with gather indices; ours a flat 24576→64 1-D form —
+  the first dma.0.0 payload divergence +3604 is inside it).
+
+No pipeline code changed (the session's deliverable is the corrected
+decomposition + the instruments; the zdec14 entry point is
+superseded by the report's (e) list: the canonicalizer const
+hooks, the pad-filter provenance, the wi-rela grouping, the
+GatherDMA form). Gates: rope + m4 + mnist blob IDENTICAL; zdec2
+853440 unchanged; the zdec6 perf gate GREEN at median 0.0205 s;
+1040 tests green, 0 failed; fmt clean; zeolite blob sha256
+795525b2f699354495325f8232216045608c064dcd60e1f0627be7401ec46c96
+unchanged; goldens read-only; every cargo through
+scripts/build-sem.sh.
