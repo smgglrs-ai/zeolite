@@ -28,6 +28,7 @@ pub mod add_placeholder_fetch_dmas_pwlm;
 pub mod add_start_barrier;
 pub mod async_scheduling;
 pub mod barrier_optimization;
+pub mod calculate_async_region_cycle_cost;
 pub mod convert_async_ops_to_tasks;
 pub mod convert_copy_to_dma;
 // MNIST/GQA RECONCILE: the MemPermute SwKernel -> PermuteDMA

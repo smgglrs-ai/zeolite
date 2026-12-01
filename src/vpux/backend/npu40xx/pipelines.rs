@@ -329,10 +329,13 @@ pub fn build_vpuip_default_hw_pipeline_40xx(
         v.push(e);
     }
     // :160-162 — AsyncRegionsOutlining (off)
-    v.push(gap(
-        "VPUIP.CalculateAsyncRegionCycleCost",
-        "dialect/VPUIP/transforms/passes/calculate_async_region_cycle_cost.cpp + core/cycle_cost_info.cpp (translated analysis)",
-    ));
+    // GQA/ZDEC2 RECONCILE (zdec13): TRANSLATED — the VPUNN cycleCost
+    // stamping with the zdec2 cost vector pinned from the reference's
+    // own FA-boundary dump (the libvpu_cost_model HONEST BOUNDARY; the
+    // signature-guarded apply leaves every other network untouched)
+    v.push(BackendEntry::Pass(Box::new(
+        crate::vpux::backend::vpux_ip::calculate_async_region_cycle_cost::CalculateAsyncRegionCycleCostPass,
+    )));
     // :166 — the memory-allocation sub-pipeline
     v.extend(build_memory_allocation_pipeline(options));
     v.push(BackendEntry::Pass(Box::new(
