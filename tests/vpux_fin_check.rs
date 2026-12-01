@@ -161,9 +161,28 @@ fn the_rope_shave_params_match_the_golden_headers() {
     let golden = &elf.find("shave.params").unwrap().data;
     assert_eq!(golden.len(), 488);
 
-    // our blob: 4 memrefs (40 B each) + the separator + the arrays +
-    // the release tail — the golden's SIZE class
-    assert_eq!(ours.data.len(), 488, "the golden rope's params size");
+    // ZDEC8 RE-PIN: the per-chunk 128-B release tail is REMOVED (the
+    // zdec2 golden's chunk sizes are the raw content; the section
+    // carries ONE 128-B prefetch pad after the last chunk — the
+    // rope golden's 360 + 128 = 488). The chunk CONTENT is 360 B; the
+    // SECTION (content + pad) is the golden's 488.
+    assert_eq!(
+        ours.data.len(),
+        360,
+        "the golden rope's params content size"
+    );
+    let section =
+        zeolite::vpux::shave_codegen::shave_params::emit_shave_params_section(&ctx, &[task]);
+    assert_eq!(
+        section.data.len(),
+        488,
+        "the golden rope's params section size"
+    );
+    assert_eq!(
+        &section.data[..],
+        &golden[..],
+        "the full section (content + the 128-B pad)"
+    );
     // the four MemRefData headers: every derivable field EXACT
     for m in 0..4 {
         let o = &ours.data[m * 40..(m + 1) * 40];
@@ -219,9 +238,10 @@ fn the_rope_shave_params_match_the_golden_headers() {
         vec![0x10u64, 0x38, 0x60, 0x14, 0x3c, 0x64, 0x88, 0x8c],
         "the golden's dimsAddr/stridesAddr rela offsets (the input group's dims, then its strides, then the output's)"
     );
-    // THE FULL-BLOB CHECK: with dataAddr + strides closed, the whole
-    // 488-B params section must be byte-identical to the golden's
-    assert_eq!(&ours.data[..], &golden[..], "the full shave.params blob");
+    // THE FULL-BLOB CHECK (ZDEC8 RE-PIN): the content equals the
+    // golden's first 360 B (the section-level check above covers the
+    // full 488 B with the pad)
+    assert_eq!(&ours.data[..], &golden[..360], "the shave.params content");
     // the strides arrays: the insertBinaryStridesIntoVector unit-dim
     // normalization — byte-exact vs the golden ([16,4096,4096,4096] on
     // the input/out, [16,2048,2048,2048] on cos/sin)

@@ -158,11 +158,12 @@ pub fn build_vpuip_default_hw_pipeline_40xx(
         "VPU.CostModelAnalysisConstruct",
         "dialect/VPU/transforms/passes/cost_model_analysis.cpp",
     ));
-    // :66
-    v.push(gap(
-        "VPUIP.TileActShaveKernelTask",
-        "dialect/VPUIP/transforms/passes/tile_act_shave_kernel_task.cpp",
-    ));
+    // :66 — TileActShaveKernelTask (TRANSLATED, the zdec8 session,
+    // corpus-scoped: the single-cluster SwKernelRewriter — the 2-shave
+    // run tiling; the distributed/IoDMA/exotic arms are loud gaps)
+    v.push(BackendEntry::Pass(Box::new(
+        crate::vpux::backend::vpux_ip::tile_act_shave_kernel_task::TileActShaveKernelTaskPass,
+    )));
     // :71
     // :71 — MovePureViewOpBeforeCopy (TRANSLATED, the stage27-m4fin
     // session: the result-chain view hoist — the SubView/cast chain
@@ -351,10 +352,13 @@ pub fn build_vpuip_default_hw_pipeline_40xx(
         "VPUIP.AssignShvLogicalTaskIndex",
         "dialect/VPUIP/transforms/passes/assign_shv_logical_task_index.cpp",
     ));
-    v.push(gap(
-        "VPUIP.UnrollSwKernel",
-        "dialect/VPUIP/transforms/passes/unroll_sw_kernel.cpp",
-    ));
+    // :158 — UnrollSwKernel (TRANSLATED, the zdec8 session,
+    // corpus-scoped: the per-run task split of the tiled multi-run
+    // SW.Kernels + the listIndex stamping — the fifo-per-shave flag is
+    // ON for NPU40XX)
+    v.push(BackendEntry::Pass(Box::new(
+        crate::vpux::backend::vpux_ip::unroll_sw_kernel::UnrollSwKernelPass,
+    )));
     v.push(gap(
         "VPUIP.UnrollDistributedOps",
         "dialect/VPUIP/transforms/passes/unroll_distributed_ops.cpp",
@@ -514,10 +518,13 @@ pub fn build_vpuip_default_hw_pipeline_40xx(
     )));
     // :337-339 — InsertShaveSubmitSkipDMAs/FindWlmEnqueueDmasBarrier
     // (FWLM_V1 only)
-    v.push(gap(
-        "VPUIP.UpdateSwKernelParams",
-        "dialect/VPUIP/transforms/passes/update_sw_kernel_params.cpp",
-    ));
+    // :325-329 — UpdateSwKernelParams (TRANSLATED, the zdec8
+    // session, corpus-scoped: the SoftMax family's run-attrs rewrite —
+    // the packed dims/strides form; the dynamic-shape and the
+    // exp_stabilized_precalc_max arms are loud gaps)
+    v.push(BackendEntry::Pass(Box::new(
+        crate::vpux::backend::vpux_ip::update_sw_kernel_params::UpdateSwKernelParamsPass,
+    )));
     v.push(canon()); // :344
                      // :346-348 — IntermediateBufferOutput (off)
                      // :350-352 — FindWlmEnqueueBarrierWithPages (PWLM_V0_1 — RUNS)

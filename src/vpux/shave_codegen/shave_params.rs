@@ -94,44 +94,17 @@ fn kernel_tensors(ctx: &IrContext, task: OpId) -> Vec<crate::vpux::ir::ValueId> 
 }
 
 /// The task's operands resolution — the dataAddr of a kernel tensor:
-/// a CMX DeclareBuffer resolves DIRECT (FeasibleAllocation's offset +
-/// the CMX base, set_cmx_symbol_value.cpp:49). A kernel operand that
-/// is a copy's RESULT resolves through the copy's destination buffer
-/// (the async-value forwarding: the kernel reads the buffer the io
-/// copy wrote — the operand chain NNDMA <- DeclareBuffer on the
-/// bufferized chain). Anything else is unresolvable (recorded).
+/// the SAME resolver the DMA descriptors use (task_sections::
+/// resolve_addr — the view chains over DPU outputs, the SubView
+/// window offsets, the CMX DeclareBuffer bases; the reference's
+/// sw_kernel_rewriter resolves the same chains). Unresolvable
+/// operands stay 0 with the gap named.
+// ZDEC8 RECONCILE: delegated to the shared resolver — the tiled
+// SW.Kernel operands are SubView/view chains over NCEClusterTask
+// outputs, the forms the old local walk could not resolve
 fn tensor_data_addr(ctx: &IrContext, v: crate::vpux::ir::ValueId) -> Option<u64> {
-    use crate::vpux::ir::ValueDef;
-    match ctx.value(v).def {
-        ValueDef::OpResult { op, .. } => {
-            let name = ctx.op(op).name.clone();
-            if name.dialect == "VPURT" && name.op == "DeclareBuffer" {
-                let section = ctx
-                    .get_attr(op, "section")
-                    .and_then(|a| a.as_str())
-                    .unwrap_or("");
-                let off = ctx
-                    .get_attr(op, "byte_offset")
-                    .and_then(|a| a.as_int())
-                    .unwrap_or(0);
-                if section.contains("CMX") {
-                    Some(crate::vpux::backend::vpux_ip::feasible_allocation::CMX_BASE + off as u64)
-                } else {
-                    None
-                }
-            } else if name.dialect == "VPUIP"
-                && matches!(name.op.as_str(), "NNDMA" | "Copy" | "SyncDMA")
-            {
-                // the copy's result aliases its destination buffer
-                tensor_data_addr(ctx, ctx.op(op).operands[1])
-            } else if name.dialect == "VPUIP" && name.op == "SW.Kernel" {
-                // the kernel's result aliases its output buffer (the
-                // last operand — ops.td:1135's output_buffs)
-                tensor_data_addr(ctx, *ctx.op(op).operands.last().unwrap())
-            } else {
-                None
-            }
-        }
+    match crate::vpux::elf_out::task_sections::resolve_addr(ctx, v) {
+        crate::vpux::elf_out::task_sections::AddrSymbol::Direct(a) => Some(a),
         _ => None,
     }
 }
@@ -259,10 +232,16 @@ pub fn emit_shave_params(ctx: &IrContext, task: OpId) -> ShaveParams {
     }
     let _ = group_marker();
     fn group_marker() {}
-    // the release-descriptor zero tail (the golden rope's 136 B; the
-    // conv decode's "maxNumReleaseDesc release-descriptor area")
-    let tail = 128;
-    data.extend(std::iter::repeat(0u8).take(tail));
+    // ZDEC8 RECONCILE: NO per-chunk release-descriptor tail — the
+    // golden zdec2's chunk sizes are the RAW content aligned to 64
+    // (convert 128, RoPE 360->384, softmax 192, eltwise_mul 264), and
+    // the section carries ONE 128-B prefetch pad after the LAST
+    // chunk's raw end (the zdec2 golden's 5952+264+128 = 6344; the
+    // rope golden's 360+128 = 488). The old per-chunk 128-B tail
+    // (the gqa5 merge's form, never byte-gated — the rope/zdec2
+    // goldens disprove it) is REMOVED; the tail reservation exists
+    // only on KernelParamsOps with skip-DMA release descriptors
+    // (finalize_skip_dma_chains.cpp:171-175 — none on these corpora).
     // the self-relative relocations (the golden's
     // rela.shave.params.symtab — R_VPU_32 at each memref's
     // dimsAddr/stridesAddr word; the golden's own ORDER: the input

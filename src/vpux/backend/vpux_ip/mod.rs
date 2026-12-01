@@ -50,7 +50,13 @@ pub mod pipelines;
 pub mod propagate_sparsity_compression;
 pub mod static_allocation;
 pub mod swizzling;
+// ZDEC8 RECONCILE: NEW module (the run-tiling pass — this session)
+pub mod tile_act_shave_kernel_task;
+// ZDEC8 RECONCILE: NEW module (the per-run task unroll — this session)
+pub mod unroll_sw_kernel;
+// ZDEC8 RECONCILE: NEW module (the softmax run-attrs rewrite — this session)
 pub mod ungroup_sparse_buffers;
+pub mod update_sw_kernel_params;
 
 pub use add_copy_between_swkernels_and_network_io::AddCopyBetweenSWKernelsAndNetworkIOPass;
 pub use convert_copy_to_dma::ConvertTransferOpsToDMAsPass;
