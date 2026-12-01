@@ -79,6 +79,10 @@ fn stages() -> Vec<(&'static str, Box<dyn Pass>)> {
         ("11-convert-shape-to-4d", Box::new(ConvertShapeTo4DPass::default())),
         ("12-canon-prelowprecision", Box::new(CanonicalizerPass)),
         (
+            "12b-fuse-scale",
+            Box::new(zeolite::vpux::passes::fuse_scale::FuseScalePass),
+        ),
+        (
             "13-convert-shape-to-4d-late",
             Box::new(ConvertShapeTo4DPass {
                 force_convert_gather_to_4d: false,

@@ -46,6 +46,8 @@ pub mod convert_precision_to_fp;
 // GQA2 RECONCILE: member 89 — the si64->si32 boundary pass (new module,
 // the shared convert_op_types machinery in convert_precision_to_fp)
 pub mod convert_precision_to_i32;
+// GQA2 RECONCILE: member 139 — the SDPA scale Multiply folds into the
+// qk conv's static_scale (new module)
 pub mod convert_reorder_to_permute_quantize;
 pub mod convert_shape_to_4d;
 pub mod convert_to_mem_permute;
@@ -56,6 +58,7 @@ pub mod expand_activation_channels;
 pub mod fuse_activation_ops;
 pub mod fuse_attention;
 pub mod fuse_rope;
+pub mod fuse_scale;
 pub mod group_query_attention_decomposition;
 pub mod ie;
 pub mod mem_permute_processing;

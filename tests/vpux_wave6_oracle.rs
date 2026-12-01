@@ -133,6 +133,14 @@ fn stages() -> Vec<(&'static str, Box<dyn Pass>)> {
         ),
         ("11-convert-shape-to-4d", Box::new(ConvertShapeTo4DPass::default())),
         ("12-canon-prelowprecision", Box::new(CanonicalizerPass)),
+        // GQA2 RECONCILE: member 139 — FuseScale (the SDPA scale
+        // Multiply folds into the qk conv's static_scale; runs on
+        // every entry — the corpus carrier is gqa-rot,
+        // dump-pinned gqa-fusescale-BEFORE.ir; a no-op elsewhere)
+        (
+            "12b-fuse-scale",
+            Box::new(zeolite::vpux::passes::fuse_scale::FuseScalePass),
+        ),
         (
             "13-convert-shape-to-4d-late",
             Box::new(ConvertShapeTo4DPass {
