@@ -239,11 +239,23 @@ fn move_view_op_to_the_front_of_copy(ctx: &mut IrContext, cast: OpId) -> Result<
     } else {
         match ctx.op(cast).name.op.as_str() {
             "PermuteCast" => {
-                let mem_perm = parse_mem_perm(ctx, cast)?;
-                // move_pure_view_op_before_copy.cpp:385-388 — a stride
-                // update failure is the rewriter's own DECLINE (the
-                // copy stays; the walk continues), not a pass error
-                match permuted_strides_type(&copy_in_ty, &view_out_ty, &mem_perm) {
+                // GQA RECONCILE (zdec17): the reference runs
+                // updateStridesForReshape for the PermuteCast arm TOO
+                // (move_pure_view_op_before_copy.cpp:361-363 —
+                // `mlir::isa<VPUIP::GenericReshapeOp,
+                // VPUIP::PermuteCastOp>(origOp)` is ONE arm calling the
+                // SAME updateStridesForReshape(copyOpInputType,
+                // newViewOpOutputType)); there is no applyPermOnStrides.
+                // The former mem_perm-permutation form (size-1 dims
+                // normalized to the ELEMENT stride) composed
+                // [1,1,128,1] on the zdec2 .to_maxpool chain where the
+                // reference composes [1024,1,128,64] (the COMPACT
+                // back-fill on size-1 dims) — the stride that keeps the
+                // reduceDimsForDma walk compact through the size-1 dim
+                // (the golden's 8x128B-at-stride-256 rope-cache read).
+                // :385-388 — a stride update failure is the rewriter's
+                // own DECLINE (the copy stays; the walk continues)
+                match reshaped_strides_type(&copy_in_ty, &view_out_ty) {
                     Ok(t) => t,
                     Err(_) => return Ok(false),
                 }

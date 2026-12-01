@@ -333,10 +333,18 @@ pub fn resolve_addr(ctx: &IrContext, v: ValueId) -> AddrSymbol {
     let (sym, off) = resolve_addr_with_offset(ctx, v);
     match sym {
         AddrSymbol::Direct(a) => AddrSymbol::Direct(a + off),
-        other => {
-            let _ = off;
-            other
-        }
+        // GQA RECONCILE (zdec17): the SubView byte offset rides the
+        // RELOC addend too — the rope staging's second-half window
+        // ([0,64] over the [8,128] DDR alloc = +128 B) is the golden's
+        // rela.task.dma.0.0 addend 8320 (base 8192 + 128). The former
+        // discard was pinned when every corpus reloc window sat at its
+        // section base (offset 0) — the rope staging is the first
+        // windowed DDR read.
+        AddrSymbol::Reloc { symbol, addend } => AddrSymbol::Reloc {
+            symbol,
+            addend: addend + off as i64,
+        },
+        other => other,
     }
 }
 
