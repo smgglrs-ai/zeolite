@@ -1571,6 +1571,24 @@ fn emit_dpu_tasks(
             unsafe {
                 (*invp).registers.kernel_pad_cfg &= !0x1E;
                 let mut odu = (*invp).registers.odu_cfg;
+                // configureDataReuse (expand_dpu_config_invariant_odu.cpp:
+                // 81-105): the workload's MPEMode maps onto the ODU
+                // activation-reuse NTHW field (bits 25-26) — CUBOID_4x16 →
+                // NTHW_4 (1), CUBOID_8x16 → NTHW_8 (2), CUBOID_16x16 →
+                // NTHW_16 (3); ELTWISE is FORCED to CUBOID_8x16 (:84-86 —
+                // "Hardware only supports MPE_Mode_CUBOID_8x16 for
+                // Elementwise addition"; the task's own stamped attr is
+                // already 8x16 — the Cuboid8MpeModeModel). The gen's
+                // hardcoded NTHW_16 was the m4/mnist all-tie form; zdec2's
+                // convs carry the cost-model-selected modes (the golden's
+                // 0x0402/0x0202 odu words on the C=128/256 convs).
+                let mpe_mode = ctx.get_attr(inner, "mpe_mode").and_then(|a| a.as_int());
+                let nthw: u32 = match mpe_mode {
+                    Some(4) => 2,  // CUBOID_8x16 -> NTHW_8
+                    Some(5) => 1,  // CUBOID_4x16 -> NTHW_4
+                    _ => 3,        // CUBOID_16x16 (or untagged) -> NTHW_16
+                };
+                odu = (odu & !(3 << 25)) | (nthw << 25);
                 // configurePermuteMode (bits 27-29; ZXY=0 is the skip
                 // default — only the non-ZXY modes are written)
                 let perm: u32 = match out_order.as_str() {
@@ -1602,6 +1620,22 @@ fn emit_dpu_tasks(
                 if act_swizzled {
                     var.registers.offset_addr |= 5 << 6;
                 }
+                // buildIDUNthwNtk (expand_dpu_config_variant_idu.cpp:
+                // 116-133): the workload's MPEMode maps onto the
+                // variant offset_addr's nthw_ntk field (bits 0-1) —
+                // CUBOID_4x16 → NTHW_NTK_4_16 (1), CUBOID_8x16 →
+                // NTHW_NTK_8_8 (0), CUBOID_16x16 → NTHW_NTK_16_16 (3);
+                // ELTWISE forced to 8x16 (:118-120). The gen's hardcoded
+                // NTHW_NTK_16_16 was the m4 all-tie form; zdec2's golden
+                // carries the per-task class (0x40000010/11/13 exactly
+                // following the stamped mpe_mode).
+                let nthw_ntk: u32 = match mpe_mode {
+                    Some(4) => 0,  // CUBOID_8x16 -> NTHW_NTK_8_8
+                    Some(5) => 1,  // CUBOID_4x16 -> NTHW_NTK_4_16
+                    _ => 3,        // CUBOID_16x16 -> NTHW_NTK_16_16
+                };
+                var.registers.offset_addr =
+                    (var.registers.offset_addr & !3) | nthw_ntk;
             }
         }
         let inv_bytes =
