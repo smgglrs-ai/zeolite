@@ -71,8 +71,10 @@ fn zdec9_dbg_stage_timing() {
     let xml = std::fs::read(dir.join("zdec2.xml")).expect("xml");
     let bin = std::fs::read(dir.join("zdec2.bin")).expect("bin");
     let mut totals: Vec<(String, f64)> = Vec::new();
+    let mut wall: Vec<f64> = Vec::new();
     for _ in 0..3 {
         totals.clear();
+        let w0 = Instant::now();
         let mut stamp = |name: &str, t0: Instant| {
             totals.push((name.to_string(), t0.elapsed().as_secs_f64()));
         };
@@ -82,7 +84,9 @@ fn zdec9_dbg_stage_timing() {
         let t = Instant::now();
         let module = import_network(&model, &ImportNetworkConfig::default()).expect("import");
         stamp("import", t);
+        let t = Instant::now();
         let mut ctx = module.to_substrate();
+        stamp("to_substrate", t);
         let pc = PassContext::default();
         let mut stages: Vec<Box<dyn Pass>> = vec![
             Box::new(DecomposeGroupQueryAttentionPass),
@@ -160,7 +164,10 @@ fn zdec9_dbg_stage_timing() {
         }
         let t = Instant::now();
         for mut e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
+            let n = e.name();
+            let t2 = Instant::now();
             let _ = e.run(&mut ctx, &pc);
+            stamp(&format!("VPU.DefaultHW[{n}]"), t2);
         }
         stamp("VPU.DefaultHW", t);
         let t = Instant::now();
@@ -192,7 +199,20 @@ fn zdec9_dbg_stage_timing() {
         let blob = emit_blob(&ctx, &module, &perf).expect("emission");
         stamp("emit_blob", t);
         assert!(!blob.is_empty());
+        let t = Instant::now();
+        drop(ctx);
+        drop(module);
+        drop(model);
+        stamp("drops", t);
         let _ = skipped;
+        let stage_sum: f64 = totals.iter().map(|x| x.1).sum();
+        eprintln!(
+            "RUN: wall={:.4} stage_sum={:.4} n_stages={}",
+            w0.elapsed().as_secs_f64(),
+            stage_sum,
+            totals.len()
+        );
+        wall.push(w0.elapsed().as_secs_f64());
     }
     // aggregate over the 3 runs (sum per stage) and print the top 25
     let mut agg: std::collections::HashMap<String, f64> = std::collections::HashMap::new();
@@ -206,4 +226,5 @@ fn zdec9_dbg_stage_timing() {
     for (k, t) in v.iter().take(25) {
         eprintln!("  {t:.4} s  {k}");
     }
+    eprintln!("WALL per run: {wall:?}");
 }

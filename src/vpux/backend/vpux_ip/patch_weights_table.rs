@@ -199,43 +199,49 @@ fn patch_task(ctx: &mut IrContext, task: OpId) -> Result<(), PassError> {
             })
         }
     };
-    let mut words: Vec<i32> = orig
-        .chunks_exact(4)
-        .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect();
+    // PERF (the stage32-zdec9 compile-perf round): the relocation
+    // patches the TABLE WINDOW in place on the single byte copy —
+    // the old form materialized the whole fused window twice more
+    // (the full i32 words Vec + its clone) per task
+    let mut window = orig;
+    let rd = |v: &[u8], i: usize| -> i32 {
+        i32::from_le_bytes([v[i * 4], v[i * 4 + 1], v[i * 4 + 2], v[i * 4 + 3]])
+    };
+    let wr = |v: &mut [u8], i: usize, w: i32| {
+        v[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+    };
     // the relocation applies to the TABLE WINDOW only — on this
     // substrate the fused const carries [table][data][map] as one
     // blob; the reference patches the table const itself (whose extent
     // is the weightTableSize derived above)
-    let num_entries = ((table_size / 4) as usize).min(words.len());
+    let num_entries = ((table_size / 4) as usize).min(window.len() / 4);
     if num_entries < NUM_ELEM_PER_OC * 2 {
         return Ok(());
     }
     // :250-258 — the steps read off the original words (RecomputeSpa
     // rsityPtrs' 0-start/16-step word-1 table; the word-0 zero-point
     // bits masked off before the step math)
-    let data_oc0 = words[0] & 0x0FFF_FFFF;
-    let data_oc1 = words[NUM_ELEM_PER_OC] & 0x0FFF_FFFF;
-    let sparsity_step = words[NUM_ELEM_PER_OC + 1] - words[1];
+    let data_oc0 = rd(&window, 0) & 0x0FFF_FFFF;
+    let data_oc1 = rd(&window, NUM_ELEM_PER_OC) & 0x0FFF_FFFF;
+    let sparsity_step = rd(&window, NUM_ELEM_PER_OC + 1) - rd(&window, 1);
 
     // the relocation (relocate_weights_table.cpp:223-375): channel
     // offset 0, originalOC 0 (canAutopadOutput false on the golden
     // config — auto_padding_utils.cpp:66-82), one cluster, offsets [0]
     let oc_count = num_entries / NUM_ELEM_PER_OC;
-    let mut patched = words.clone();
     if let Some(num_elems) = compression {
         // the compression arm (:308-337): the per-OC align'd steps
         let mut ptr_offset: i64 = 0;
         for oc in 0..oc_count {
             // the zero-point bits preserved (:344-347)
-            let zero_point = patched[oc * NUM_ELEM_PER_OC] & 0xF000_0000u32 as i32;
+            let zero_point = rd(&window, oc * NUM_ELEM_PER_OC) & 0xF000_0000u32 as i32;
             let mut new_address = (weights_ptr_val + ptr_offset) as i32;
             new_address |= zero_point;
-            patched[oc * NUM_ELEM_PER_OC] = new_address;
+            wr(&mut window, oc * NUM_ELEM_PER_OC, new_address);
             // word1 — the placeholder gate (:351-353)
-            if patched[oc * NUM_ELEM_PER_OC + 1] != SPARSITY_PTR_WHEN_NO_SPARSITY {
-                patched[oc * NUM_ELEM_PER_OC + 1] =
-                    sparsity_ptr.wrapping_add((oc as i32).wrapping_mul(sparsity_step));
+            if rd(&window, oc * NUM_ELEM_PER_OC + 1) != SPARSITY_PTR_WHEN_NO_SPARSITY {
+                let w = sparsity_ptr.wrapping_add((oc as i32).wrapping_mul(sparsity_step));
+                wr(&mut window, oc * NUM_ELEM_PER_OC + 1, w);
             }
             // the running step: align(alignment, numElems[oc]·bits/8)
             let bytes = (num_elems[oc] * weights_elem_bit_size + 7) / 8;
@@ -246,15 +252,15 @@ fn patch_task(ctx: &mut IrContext, task: OpId) -> Result<(), PassError> {
         // word-0 delta, word1 by the word-1 delta
         let _ = data_oc1;
         let _ = data_oc0;
-        let step = words[NUM_ELEM_PER_OC] & 0x0FFF_FFFF;
+        let step = rd(&window, NUM_ELEM_PER_OC) & 0x0FFF_FFFF;
         for oc in 0..oc_count {
-            let zero_point = patched[oc * NUM_ELEM_PER_OC] & 0xF000_0000u32 as i32;
+            let zero_point = rd(&window, oc * NUM_ELEM_PER_OC) & 0xF000_0000u32 as i32;
             let mut new_address = (weights_ptr_val + (oc as i64 * step as i64)) as i32;
             new_address |= zero_point;
-            patched[oc * NUM_ELEM_PER_OC] = new_address;
-            if patched[oc * NUM_ELEM_PER_OC + 1] != SPARSITY_PTR_WHEN_NO_SPARSITY {
-                patched[oc * NUM_ELEM_PER_OC + 1] =
-                    sparsity_ptr.wrapping_add((oc as i32).wrapping_mul(sparsity_step));
+            wr(&mut window, oc * NUM_ELEM_PER_OC, new_address);
+            if rd(&window, oc * NUM_ELEM_PER_OC + 1) != SPARSITY_PTR_WHEN_NO_SPARSITY {
+                let w = sparsity_ptr.wrapping_add((oc as i32).wrapping_mul(sparsity_step));
+                wr(&mut window, oc * NUM_ELEM_PER_OC + 1, w);
             }
         }
     }
@@ -263,10 +269,7 @@ fn patch_task(ctx: &mut IrContext, task: OpId) -> Result<(), PassError> {
     // the patched const (:131-134): a NEW const.Declare with the
     // relocated content, the DMA's input rewired, the old erased when
     // use-free
-    let mut bytes = Vec::with_capacity(patched.len() * 4);
-    for w in &patched {
-        bytes.extend_from_slice(&w.to_le_bytes());
-    }
+    let bytes = window;
     let ty = ctx.value(ctx.op(table_const).results[0]).ty.clone();
     let new_const = crate::vpux::ir::create_op_at(
         ctx,
