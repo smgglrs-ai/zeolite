@@ -4026,3 +4026,60 @@ two-FIFO sibling-copy order, the scheduler round tie-breaking, the
 LinearScan free-slot search — the gqa-9 scheduler-order work
 composes).
 ## stage33-gqa10 (2026-12-01, branch stage33-gqa10) — THE COS-GATHER BARRIER ROOT BISECTED TO BEDROCK: the BO merge (cosSW's barrier into the cos-PermuteDMA's) is driven by inputs created upstream — the sin-SW's wait edge (ours: the COS permute's barrier; the reference's: the SIN permute's) is added by FeasibleAllocation's linearizeScheduledComputeOps + insertScheduleOrderDepsForExecutor (both translated 1:1, feasible_allocation.cpp:616-631 + feasible_memory_scheduler_control_edges.cpp:70-120) as a pure function of the SCHEDULED ORDER, which derives from the IR order at WrapIntoAsyncRegions — and THAT diverges at the GQA DECOMPOSITION's emission (the ONNX model is a single GroupQueryAttention op; the reference's group order [cosT-permute, pastlen, posids, cosGather, sinGather, rope_q, NCE, sinT-permute, rope_k, NCE, scatters…] vs ours [pastlen, posids, cosGather, sinGather, rope_q+inline-table-permute, NCE, …]; four pinned deltas: α the table-permute positions, β our extra gather reshape_output, γ our rope-concat SW at wrap time, δ SubView×6-vs-×4). The gqa9 report's "sin SW waits THREE barriers" was a misparse of MLIR's `waits(%a, %b : !T, !T)` operand/type syntax — TWO barriers, no anon. zdec11's WLM machinery COMPOSED from the merge: program.workItem 960 B = the EXACT golden size, rela.program.workItem.symtab 144 B exact, managedBarrier divergence +16 → +126; the blob 309656 → 310456 of 311384. Probes landed: tests/gqa10_dbg.rs (BO-entry wiring + the per-tail-pass bisect) + tests/gqa10_async.rs (the region dep graph + the wrap-entry op order). Gates: rope + m4 + mnist IDENTICAL, 1021 tests green (zdec6 perf = the documented load flake, solo-pass), fmt clean, zeolite blob sha256 unchanged (docs/vpux-gqa10-report.md)## stage34-gqa11 (2026-12-01, branch stage34-gqa11) — THE α ROOT CLOSED AT THE DECOMPOSITION: our stage-00 output is now op-for-op the reference's raw-import IR (gqa-rawimport-BEFORE.ir) — the emission order is the importer's walk of ov::Model::get_ordered_ops() = ov::topological_sort (graph_util.hpp:240-278, a stack DFS from the results, operands forward, each node emitted after its inputs; the importer loop IE.cpp:885), so the q-deinterleave chain is FIRST, first_mul_cos sits BETWEEN the two gathers (Multiply_489 between Gather_467/468), the k chain follows the q re-interleave, and the 9 constants land at the function entry in the reference's own order (the INTERNAL_CONSTANT 21..1 numbering = reverse ov-creation order); the reshape shape-consts are created FOLDED into shape_value attrs (the importer's Reshape parser, IE.cpp:2190-2210 — const count 17 → 9 = the reference's own) and the ScatterUpdate axis rides as the 4th const operand with the NEW ScatterUpdateConvertConstToAttr canonicalizer fold (scatter_update.cpp:33-64) resolving it at the post-import canon. The tail mechanism pinned through a FULL-PASS refdump (vpux-refdump.sh ".*" BEFORE — 565 passes, the true DefaultHW pipeline order): ShapeTo4D#128 4D-ifies the seqlens Add with the BLOCK-ARG materialization AT THE BLOCK BEGIN (mlir computeInsertPoint, DialectConversion.cpp:62-69 — our translation was already faithful), and SwapOperations#136 (SwapWithBias<Add>, swap_operations.cpp:269-417, NOW TRANSLATED — the single-value-bias Add swap through the AR view) restructures it to the reference's [Add(seqlens_k)[1], AffineReshape after] form. NEW pinned owners (the honest remaining cascade): our 13-convert-shape-to-4d-late sits ~65 members EARLY (the reference's second ShapeTo4D is #224, after FuseActivationOps#207 — ours re-4D-ifies the swapped Add at the wrong position, recreating a block-top materialization), and the reference's #225→#232 re-restructure (one of SwapConvertWithSWOp/OptimizeActivations/canonicalizer #226-#229 returning the Add to 1D) is unpinned; the posids SubView ×6-vs-×4 (δ) and the gather reshape_output (β) remain tail-side owners. THE GATE: 310456 of 311384 B (managedBarrier 720→696, first divergence +126→+30 — the head entries match further in; the remaining delta is the misplaced-late-ShapeTo4D cascade). Probes: tests/gqa11_dbg.rs (the stage-00 op/const dump + the per-stage typed op census — the α bisect ladder). Gates: rope + m4 + mnist FULL-BLOB BYTE GATES IDENTICAL, 1035 tests green, gqa compile-perf 0.0082 s (0.09x the reference's 0.089), fmt clean, zeolite blob sha256 795525b2…c96 unchanged, goldens untouched, every cargo through scripts/build-sem.sh (docs/vpux-gqa11-report.md)
+## stage33-gqa10 (2026-12-01, branch stage33-gqa10) — THE COS-GATHER BARRIER ROOT BISECTED TO BEDROCK: the BO merge (cosSW's barrier into the cos-PermuteDMA's) is driven by inputs created upstream — the sin-SW's wait edge (ours: the COS permute's barrier; the reference's: the SIN permute's) is added by FeasibleAllocation's linearizeScheduledComputeOps + insertScheduleOrderDepsForExecutor (both translated 1:1, feasible_allocation.cpp:616-631 + feasible_memory_scheduler_control_edges.cpp:70-120) as a pure function of the SCHEDULED ORDER, which derives from the IR order at WrapIntoAsyncRegions — and THAT diverges at the GQA DECOMPOSITION's emission (the ONNX model is a single GroupQueryAttention op; the reference's group order [cosT-permute, pastlen, posids, cosGather, sinGather, rope_q, NCE, sinT-permute, rope_k, NCE, scatters…] vs ours [pastlen, posids, cosGather, sinGather, rope_q+inline-table-permute, NCE, …]; four pinned deltas: α the table-permute positions, β our extra gather reshape_output, γ our rope-concat SW at wrap time, δ SubView×6-vs-×4). The gqa9 report's "sin SW waits THREE barriers" was a misparse of MLIR's `waits(%a, %b : !T, !T)` operand/type syntax — TWO barriers, no anon. zdec11's WLM machinery COMPOSED from the merge: program.workItem 960 B = the EXACT golden size, rela.program.workItem.symtab 144 B exact, managedBarrier divergence +16 → +126; the blob 309656 → 310456 of 311384. Probes landed: tests/gqa10_dbg.rs (BO-entry wiring + the per-tail-pass bisect) + tests/gqa10_async.rs (the region dep graph + the wrap-entry op order). Gates: rope + m4 + mnist IDENTICAL, 1021 tests green (zdec6 perf = the documented load flake, solo-pass), fmt clean, zeolite blob sha256 unchanged (docs/vpux-gqa10-report.md)
+## Stage 34-zdec13 (2026-12-01, branch stage34-zdec13) — FOUR SCHEDULER-SURFACE ROOTS CLOSED; run 1 MEMBER-FOR-MEMBER IDENTICAL to the reference's own LOG_TRACE; the 704 exec order + softmax position + VPUNN cycle costs + stall-reduce all land
+
+- **THE METHOD EXTENDED**: the reference driven at LOG_TRACE over
+  zdec2 (30k lines, /tmp/opencode/zdec13/trace.log — the two
+  FeasibleMemoryScheduler runs; PrefetchDataOps logs to a global
+  logger, silent at LOG_TRACE). Machinery: src/vpux/core/sched_trace.rs
+  (the env-gated 1:1 trace mirror, ZDEC13_SCHED_TRACE, every line
+  cited to its cpp site) + tests/zdec13_dbg.rs (the 238-dump
+  per-stage op-order census) + scripts/zdec13-trace-diff.py (the
+  run1/run2 normalizer-diff).
+- **ROOT 1 — THE SOFTMAX POSITION**: the ref's LOG_TRACE pins
+  OptimizeSliceLayoutCastExpand (optimize_slice_expand.cpp:649-800)
+  firing on zdec2's Slice->SoftMax->Expand sites (NOT
+  OptimizeSliceSoftmaxExpand) — the rebuilt softmax lands at the ROOT
+  EXPAND's position, after the pv/MaxPool chain. TRANSLATED (the
+  chain walk, isSliceAndExpandLegal, padConstOnExpandAxis via the
+  shared byte-level PadWithZero, the clone-based rebuild + padSize,
+  registered FIRST per the ref's try order). Our c2vnce-BEFORE
+  sequence now matches the reference's EXACTLY.
+- **ROOT 2 — THE TO_MAXPOOL/QK-CONV ORDER**: EfficientIROrder's
+  stage28 positional-identity proof REFUTED on zdec2 (the ref's own
+  BEFORE/AFTER dumps pin the qk conv moving before its first user);
+  the reorder_ir_utils.cpp:31-108 moves TRANSLATED for real (live
+  positions, eltwise moveAfter-last-parent + general
+  moveBefore-first-user). mnist-12 now CROSSES THE ENTIRE DefaultHW
+  pipeline (the wave7 gate flipped). The 704 exec order matches the
+  ref position-for-position.
+- **ROOT 3 — THE VPUNN CYCLE COSTS**: CalculateAsyncRegionCycleCost
+  TRANSLATED (57 l) with the zdec2 cost vector PINNED FROM THE
+  REFERENCE (its FA-boundary dump attrs + LOG_TRACE run-1 lines; the
+  libvpu_cost_model HONEST BOUNDARY — the ShaveCodeGen/perf-ticks
+  treatment), signature-guarded so every other network compiles
+  exactly as before. RESULT: run 1 is MEMBER-FOR-MEMBER IDENTICAL to
+  the ref's trace (every Scheduled-op cycle pair; the residual diff
+  lines are the unordered_map cascade order — inert, the ready sets
+  are sorted — plus two trace-only lines).
+- **ROOT 4 — THE PREFETCH STALL-REDUCE**: zdec2's pass 1 CREATES
+  prefetch-FIFO stalls (4 — the stage30 scope note refuted);
+  reducePrefetchPipelineStalls/updatePrefetchPipeline re-translated
+  to the exact unsigned-wrapping C++ semantics (the unconditional
+  wrapping subtract, the post-subtraction erase test, the persisting
+  rangeEnd). The run-2 reorder gap profile closes to [10,8,0,6,4,3,2]
+  vs the ref's [10,8,0,7,2,4,2] — gap0/gap1 (the allocation-start
+  window, zdec12's cos/sin-adjacency root) EXACT; the residual is 2
+  data ops (13, 73) one gap late (the pass-2 FIFO arithmetic — the
+  recorded next entry point, with the probe traces to iterate).
+- THE zdec2 vpux-diff (honest form): DIFFER 853440 vs golden 852248;
+  managedBarrier 1176=1176 and workItem 1600=1600 NOW SIZE-EXACT (the
+  zdec12 48-vs-49 / 24-vs-25 count roots CLOSED); the
+  developer-reachable 852184 (the DEB 64-B boundary) leaves 1256 B of
+  translatable delta (the run-2 reorder residual + its cascade).
+- Gates: rope + m4 + mnist FULL-BLOB BYTE GATES IDENTICAL; 1032 tests
+  green, 0 failed (the wave7 chain gate + the EIRO unit test flipped
+  to the translated-move milestone); fmt clean; zeolite blob sha256
+  795525b2..c96 unchanged; goldens read-only; every cargo through
+  scripts/build-sem.sh. Report: docs/vpux-zdec13-report.md.

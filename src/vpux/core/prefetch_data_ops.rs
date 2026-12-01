@@ -24,8 +24,11 @@
 use std::collections::HashMap;
 
 use crate::vpux::core::async_deps_info::AsyncDepsInfo;
+// GQA/ZDEC2 RECONCILE (zdec13): probe-only trace lines (the reference's
+// PrefetchDataOps logger is a global logger, silent at LOG_TRACE).
 use crate::vpux::core::execution_group_analysis::ExecutorKind;
 use crate::vpux::core::feasible_memory_scheduler::ScheduledOp;
+use crate::vpux::core::sched_trace::strace;
 use crate::vpux::ir::{BlockId, IrContext};
 
 /// prefetch_data_ops.hpp:33-64 CycleInfo.
@@ -175,7 +178,43 @@ impl<'d> PrefetchDataOps<'d> {
         self.perform_cycle_scheduling();
 
         // :520-523 — merge the FIFOs into the data-op pipeline
+        {
+            let pf: Vec<(usize, usize, usize)> = self
+                .prefetch_pipeline
+                .iter()
+                .map(|c| (c.op_idx, c.cycle_begin, c.cycle_cost))
+                .collect();
+            crate::vpux::core::sched_trace::strace(&format!(
+                "=== ZDEC13: pass-1 prefetch FIFO (run-1 idx, begin, cost): {pf:?} ==="
+            ));
+            let cf = self
+                .executor_pipeline_cycles
+                .get(&ExecutorKind::DMA_NN)
+                .cloned()
+                .unwrap_or_default();
+            let cf: Vec<(usize, usize, usize)> = cf
+                .iter()
+                .map(|c| (c.op_idx, c.cycle_begin, c.cycle_cost))
+                .collect();
+            crate::vpux::core::sched_trace::strace(&format!(
+                "=== ZDEC13: pass-1 compute DMA FIFO (run-1 idx, begin, cost): {cf:?} ==="
+            ));
+            crate::vpux::core::sched_trace::strace(&format!(
+                "=== ZDEC13: pass-1 stalls: {} ===",
+                self.prefetch_pipeline_stalls.len()
+            ));
+        }
         self.create_data_op_pipeline();
+        {
+            let pipe: Vec<(usize, usize, usize)> = self
+                .prefetch_pipeline
+                .iter()
+                .map(|c| (c.op_idx, c.cycle_begin, c.cycle_cost))
+                .collect();
+            crate::vpux::core::sched_trace::strace(&format!(
+                "=== ZDEC13: merged data-op pipeline (run-1 idx, begin, cost): {pipe:?} ==="
+            ));
+        }
 
         // :525-527 — the second scheduling with the DMA order defined
         self.prefetch_ops_defined = true;
@@ -184,6 +223,44 @@ impl<'d> PrefetchDataOps<'d> {
         // :529-533 — the new IR order + the reorder
         let new_op_order = self.get_new_order();
         self.reorder_count = new_op_order.iter().map(|c| c.op_idx).collect();
+        // GQA/ZDEC2 RECONCILE (zdec13): the reorder trace (run-1
+        // indices) — the reference's PrefetchDataOps logger is a global
+        // logger silent at LOG_TRACE, so the oracle is the run-2
+        // schedule numbering; these lines are probe-only.
+        {
+            let mut data: Vec<(usize, usize)> = self
+                .operation_cycles
+                .iter()
+                .filter(|(&op, _)| self.data_op_idx.contains(&op))
+                .map(|(&op, info)| (op, info.cycle_begin))
+                .collect();
+            data.sort();
+            let mut comp: Vec<(usize, usize)> = self
+                .operation_cycles
+                .iter()
+                .filter(|(&op, _)| !self.data_op_idx.contains(&op))
+                .map(|(&op, info)| (op, info.cycle_begin))
+                .collect();
+            comp.sort();
+            crate::vpux::core::sched_trace::strace(&format!(
+                "=== ZDEC13: pass-2 data-op begins (run-1 idx): {data:?} ==="
+            ));
+            crate::vpux::core::sched_trace::strace(&format!(
+                "=== ZDEC13: pass-2 compute-op begins (run-1 idx): {comp:?} ==="
+            ));
+            let pipe: Vec<(usize, usize)> = self
+                .prefetch_pipeline
+                .iter()
+                .map(|c| (c.op_idx, c.cycle_begin))
+                .collect();
+            crate::vpux::core::sched_trace::strace(&format!(
+                "=== ZDEC13: merged data-op pipeline (run-1 idx): {pipe:?} ==="
+            ));
+            crate::vpux::core::sched_trace::strace(&format!(
+                "=== ZDEC13: prefetch new order (run-1 indices): {:?} ===",
+                self.reorder_count
+            ));
+        }
         true
     }
 
@@ -269,13 +346,19 @@ impl<'d> PrefetchDataOps<'d> {
     }
 
     /// updatePrefetchPipeline (:96-120) — move prefetch DMAs earlier to
-    /// remove stalls.
+    /// remove stalls. NOTE (zdec13): `op.cycleBegin_ -= adjustCycles`
+    /// is RAW unsigned arithmetic in the C++ — a begin smaller than
+    /// the adjustment WRAPS (the reference's own values keep it
+    /// in-range; the wrapping is translated faithfully).
     fn update_prefetch_pipeline(
         &mut self,
         from_cycle: usize,
         to_cycle: usize,
         adjust_cycles: usize,
     ) {
+        strace(&format!(
+            "updatePrefetchPipeline from '{from_cycle}' to '{to_cycle}' cycles '{adjust_cycles}'"
+        ));
         for op in self.prefetch_pipeline.iter_mut().rev() {
             if op.cycle_end() > to_cycle {
                 continue;
@@ -283,52 +366,68 @@ impl<'d> PrefetchDataOps<'d> {
             if op.cycle_begin < from_cycle {
                 break;
             }
-            op.cycle_begin -= adjust_cycles;
+            strace(&format!(
+                "adjusting cycle from '{}' to '{}'",
+                op.cycle_begin,
+                op.cycle_begin.wrapping_sub(adjust_cycles)
+            ));
+            op.cycle_begin = op.cycle_begin.wrapping_sub(adjust_cycles);
         }
     }
 
-    /// reducePrefetchPipelineStalls (:125-152).
+    /// reducePrefetchPipelineStalls (:125-158) — GQA/ZDEC2 RECONCILE
+    /// (zdec13): zdec2's pass 1 CREATES prefetch-FIFO stalls (4 on the
+    /// first pass — the stage30 corpus-scope note "the corpus never
+    /// creates stalls" is refuted), and the exact unsigned
+    /// wrap/erase-condition semantics of the C++ are load-bearing:
+    /// `cyclesFreed -= cost` is UNCONDITIONAL (wrapping) and the erase
+    /// condition tests the POST-subtraction value; the non-erase case
+    /// would re-loop on the same stall in the C++ (the reference's own
+    /// values never hit it — asserted loud here).
     fn reduce_prefetch_pipeline_stalls(&mut self, target_rollback: usize) {
         let mut cycles_freed = 0usize;
         // figure out how many stalls need to be eliminated (the reverse
         // iterator walk)
-        let mut last_stall_count = 0usize;
-        for stall in self.prefetch_pipeline_stalls.iter().rev() {
-            if cycles_freed >= target_rollback {
-                break;
-            }
-            cycles_freed += stall.cycle_cost;
-            last_stall_count += 1;
+        let n = self.prefetch_pipeline_stalls.len();
+        let mut last_stall = n; // index one past the last consumed (reverse)
+        while last_stall > 0 && cycles_freed < target_rollback {
+            last_stall -= 1;
+            cycles_freed += self.prefetch_pipeline_stalls[last_stall].cycle_cost;
         }
+        // need to shrink stall in some cases
         cycles_freed = cycles_freed.min(target_rollback);
+        strace(&format!(
+            "Need to get back '{target_rollback}' cycles, can get '{cycles_freed}'"
+        ));
 
-        // eliminate stalls on the prefetch DMA FIFO (the reverse walk
-        // with the running range)
-        let stalls = self.prefetch_pipeline_stalls.clone();
-        let mut remove_count = 0usize;
+        // eliminate stalls on prefetch DMA FIFO (the reverse walk with
+        // the running range — rangeEnd persists across iterations)
+        let mut work = self.prefetch_pipeline_stalls.clone();
         let mut range_end = usize::MAX;
-        let mut cycles_left = cycles_freed;
-        for stall in stalls.iter().take(last_stall_count) {
-            let range_begin = stall.cycle_end();
+        let mut i = work.len();
+        let mut guard = 0usize;
+        while i > last_stall {
+            i -= 1;
+            guard += 1;
+            assert!(guard <= work.len() + 1, "stall-reduce did not terminate");
+            let range_begin = work[i].cycle_end();
             self.update_prefetch_pipeline(range_begin, range_end, cycles_freed);
-            range_end = stall.cycle_begin;
-            let cost = stall.cycle_cost;
-            if cycles_left >= cost {
-                cycles_left -= cost;
-                remove_count += 1;
+            range_end = work[i].cycle_begin;
+            let cost = work[i].cycle_cost;
+            cycles_freed = cycles_freed.wrapping_sub(cost);
+            if cycles_freed >= cost {
+                // erase the current stall; stallToRemove moves down
+                work.remove(i);
             } else {
-                cycles_left = 0;
+                // the C++ would re-process the same stall forever —
+                // the reference's values never reach this
+                unreachable!(
+                    "PrefetchDataOps stall-reduce non-erase case \
+                     (prefetch_data_ops.cpp:152-158) — cycles_freed={cycles_freed} cost={cost}"
+                );
             }
         }
-        // erase the fully-consumed stalls (the front `remove_count`)
-        let keep = stalls.len() - remove_count.min(stalls.len());
-        let drained: Vec<CycleInfo> = self
-            .prefetch_pipeline_stalls
-            .drain(..)
-            .skip(remove_count.min(stalls.len()))
-            .collect();
-        let _ = keep;
-        self.prefetch_pipeline_stalls = drained;
+        self.prefetch_pipeline_stalls = work;
     }
 
     /// schedulePrefetchDMA (:157-184).

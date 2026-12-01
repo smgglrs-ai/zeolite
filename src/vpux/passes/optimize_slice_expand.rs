@@ -856,6 +856,336 @@ impl RewritePattern for OptimizeSliceSoftmaxExpandPattern {
     }
 }
 
+/// optimize_slice_expand.cpp:65-79 `isSliceAndExpandLegal` — the front
+/// Slice and the back Expand must round-trip on ONE common axis (the
+/// slice's shrink axis == the expand's grow axis, source size ==
+/// expand-out size there).
+fn is_slice_and_expand_legal(ctx: &IrContext, slice: OpId, expand: OpId) -> Option<usize> {
+    let source_shape = ctx.value(ctx.op(slice).operands[0]).ty.shape.raw().to_vec();
+    let result_shape = ctx.value(ctx.op(slice).results[0]).ty.shape.raw().to_vec();
+    let slice_axis = get_single_diff_axis(&source_shape, &result_shape)?;
+    let expand_axis = get_expand_axis(ctx, expand)?;
+    if slice_axis != expand_axis {
+        return None;
+    }
+    let out_shape = ctx.value(ctx.op(expand).results[0]).ty.shape.raw().to_vec();
+    if source_shape[slice_axis] != out_shape[expand_axis] {
+        return None;
+    }
+    Some(expand_axis)
+}
+
+/// getSingleDiffAxis — the single dim where the shapes differ.
+fn get_single_diff_axis(a: &[i64], b: &[i64]) -> Option<usize> {
+    let mut diff = None;
+    for (i, (&x, &y)) in a.iter().zip(b.iter()).enumerate() {
+        if x == y {
+            continue;
+        }
+        if diff.is_some() {
+            return None;
+        }
+        diff = Some(i);
+    }
+    diff
+}
+
+/// optimize_slice_expand.cpp:649-800
+/// `IE::OptimizeSliceLayoutCastChainExpand` — collapses the whole
+/// pattern `Slice -> [LayoutCast | Add/Subtract/Multiply/Divide |
+/// SoftMax]* -> Expand` back onto the full (un-sliced) source in one
+/// shot, removing both the front Slice and the back Expand. THE ZDEC13
+/// ROOT: the reference fires THIS pattern (not OptimizeSliceSoftmaxExpand)
+/// on zdec2's `Slice -> SoftMax -> Expand` sites — the ref's LOG_TRACE
+/// pins it (`[OptimizeSliceLayoutCastChainExpand] Got 'IE.Expand' at
+/// pv_0 pad_[0,8,0,0]_expand_input` + `Optimization completed
+/// successfully`), and the rebuilt chain is placed at the EXPAND's
+/// position (the rewriter's clone lands at the root), which moves the
+/// softmax after the pv chain — the op-order divergence that cascades
+/// into the FeasibleAllocation schedule.
+struct OptimizeSliceLayoutCastChainExpandPattern;
+
+impl RewritePattern for OptimizeSliceLayoutCastChainExpandPattern {
+    fn name(&self) -> &'static str {
+        "OptimizeSliceExpand::OptimizeSliceLayoutCastChainExpand"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/IE/transforms/passes/optimize_slice_expand.cpp:649-800 (registered :2005; the ref trace pins it firing on zdec2's pv softmax sites)"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(OpName::new("IE", "Expand"))
+    }
+    fn match_and_rewrite(&self, expand: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
+        if rw.ctx.op(expand).name != OpName::new("IE", "Expand") {
+            return Ok(false);
+        }
+        // :657-661 — the support-op set
+        let is_support_op_type = |name: &OpName| {
+            (name.dialect == "IE"
+                && matches!(
+                    name.op.as_str(),
+                    "LayoutCast" | "SoftMax" | "Add" | "Multiply" | "Subtract" | "Divide"
+                ))
+        };
+        // :666-695 — walk backward from the Expand collecting the
+        // single-non-const-input chain until the front Slice
+        let expand_out_order = rw.ctx.value(rw.ctx.op(expand).results[0]).ty.order.clone();
+        let mut ops: Vec<OpId> = vec![];
+        let mut input_op = {
+            let input = rw.ctx.op(expand).operands[0];
+            match rw.ctx.defining_op(input) {
+                Some(o) => o,
+                None => return Ok(false),
+            }
+        };
+        loop {
+            let name = rw.ctx.op(input_op).name.clone();
+            if !is_support_op_type(&name) {
+                break;
+            }
+            // :669-671 — single use
+            if rw.ctx.op(input_op).results.len() != 1
+                || rw.ctx.value(rw.ctx.op(input_op).results[0]).uses.len() != 1
+            {
+                return Ok(false);
+            }
+            ops.push(input_op);
+            if name.op == "SoftMax" {
+                // :674-682 — the softmax must be rebuildable at full
+                // width: innermost axis + same layout
+                let soft_in = rw.ctx.op(input_op).operands[0];
+                let in_ty = rw.ctx.value(soft_in).ty.clone();
+                let inner = get_innermost_non_trivial_dim(in_ty.shape.raw(), &in_ty.order);
+                let axis: usize = rw
+                    .ctx
+                    .get_attr(input_op, "axis")
+                    .and_then(|a| a.as_int())
+                    .map(|a| a as usize)
+                    .ok_or_else(|| {
+                        "OptimizeSliceLayoutCastChainExpand: softmax without axis".to_string()
+                    })?;
+                if inner != Some(axis) || expand_out_order != in_ty.order {
+                    return Ok(false);
+                }
+            }
+            if matches!(name.op.as_str(), "Add" | "Multiply" | "Subtract" | "Divide") {
+                // :683-690 — getNonConstEltwiseInput: exactly one
+                // non-const input
+                let op0 = rw.ctx.op(input_op).operands[0];
+                let op1 = rw.ctx.op(input_op).operands[1];
+                let def0 = rw.ctx.defining_op(op0);
+                let def1 = rw.ctx.defining_op(op1);
+                let is_const = |d: Option<OpId>| {
+                    d.map(|d| rw.ctx.op(d).name == OpName::new("const", "Declare"))
+                        .unwrap_or(false)
+                };
+                let next = match (is_const(def0), is_const(def1)) {
+                    (true, false) => def1,
+                    (false, true) => def0,
+                    _ => return Ok(false),
+                };
+                input_op = match next {
+                    Some(o) => o,
+                    None => return Ok(false),
+                };
+            } else {
+                let next = rw.ctx.defining_op(rw.ctx.op(input_op).operands[0]);
+                input_op = match next {
+                    Some(o) => o,
+                    None => return Ok(false),
+                };
+            }
+        }
+        if ops.is_empty() {
+            return Ok(false);
+        }
+        // :697-703 — the front Slice, single use
+        if rw.ctx.op(input_op).name != OpName::new("IE", "Slice")
+            || rw.ctx.value(rw.ctx.op(input_op).results[0]).uses.len() != 1
+        {
+            return Ok(false);
+        }
+        let slice = input_op;
+        // :705-709 — the single-axis round trip
+        let Some(expand_axis) = is_slice_and_expand_legal(rw.ctx, slice, expand) else {
+            return Ok(false);
+        };
+        // :712-719 — zero offset/pads_begin on the expand axis
+        let (pads_begin, _pads_end) = expand_pads(rw.ctx, expand).unwrap_or_default();
+        let (offsets, _sizes) = slice_offsets_sizes(rw.ctx, slice).unwrap_or_default();
+        if offsets.get(expand_axis).copied().unwrap_or(0) != 0
+            || pads_begin.get(expand_axis).copied().unwrap_or(0) != 0
+        {
+            return Ok(false);
+        }
+        // :721-726 — the layout relocations must cancel
+        let source = rw.ctx.op(slice).operands[0];
+        let source_order = rw.ctx.value(source).ty.order.clone();
+        if source_order != expand_out_order {
+            return Ok(false);
+        }
+        // :728-766 — padConstOnExpandAxis: a constant operand is
+        // zero-padded on the expand axis (the substrate's byte-level
+        // PadWithZero, the expand-activation-channels helper)
+        let (full_pads_begin, full_pads_end) = expand_pads(rw.ctx, expand).unwrap_or_default();
+        let pad_const_on_expand_axis =
+            |rw: &mut PatternRewriter, const_op: OpId| -> crate::vpux::ir::ValueId {
+                let in_ty = rw.ctx.value(rw.ctx.op(const_op).results[0]).ty.clone();
+                let storage_elem = crate::vpux::dialect::ie::storage_elem_of(rw.ctx, const_op);
+                let pad_ty = match storage_elem {
+                    Some(e) => {
+                        let mut t = in_ty.clone();
+                        t.elem_type = e;
+                        t
+                    }
+                    None => in_ty.clone(),
+                };
+                let bytes = rw
+                    .ctx
+                    .get_attr(const_op, "content_bytes")
+                    .and_then(|a| match a {
+                        Attribute::Bytes(b) => Some(b.clone()),
+                        _ => None,
+                    });
+                let Some(bytes) = bytes else {
+                    return rw.ctx.op(const_op).results[0];
+                };
+                let Some(padded) =
+                    crate::vpux::passes::expand_activation_channels::expand_content_bytes(
+                        &pad_ty,
+                        &full_pads_begin,
+                        &full_pads_end,
+                        &bytes,
+                    )
+                else {
+                    return rw.ctx.op(const_op).results[0];
+                };
+                let out_shape: Vec<i64> = in_ty
+                    .shape
+                    .raw()
+                    .iter()
+                    .zip(full_pads_begin.iter().zip(full_pads_end.iter()))
+                    .map(|(&s, (&b, &e))| s + b + e)
+                    .collect();
+                let mut out_ty = in_ty.clone();
+                out_ty.shape = crate::vpux::ir::types::Shape(out_shape);
+                let loc = rw.ctx.op(const_op).loc.clone();
+                let new = rw.create_before(
+                    expand,
+                    OpName::new("const", "Declare"),
+                    vec![],
+                    vec![out_ty],
+                );
+                rw.ctx.op_mut(new).loc = loc;
+                rw.ctx
+                    .set_attr(new, "content_bytes", Attribute::Bytes(padded.clone()));
+                rw.ctx.set_attr(new, "content", Attribute::Bytes(padded));
+                rw.ctx.op(new).results[0]
+            };
+
+        // :768-795 — rebuild the chain on the full (un-sliced) source.
+        // PLACEMENT (the zdec13 root): the reference's rewriter.clone
+        // lands the rebuilt ops at the ROOT EXPAND's position — the
+        // ref-dump-pinned behavior (the softmax moves after the pv
+        // chain); create each before the expand, front-side first.
+        let expand_out_shape = rw
+            .ctx
+            .value(rw.ctx.op(expand).results[0])
+            .ty
+            .shape
+            .raw()
+            .to_vec();
+        let expand_loc = rw.ctx.op(expand).loc.clone();
+        let mut running = source;
+        for &op in ops.iter().rev() {
+            let name = rw.ctx.op(op).name.clone();
+            let is_eltwise = matches!(name.op.as_str(), "Add" | "Multiply" | "Subtract" | "Divide");
+            let operands: Vec<crate::vpux::ir::ValueId> = if is_eltwise {
+                let vals: Vec<crate::vpux::ir::ValueId> = rw.ctx.op(op).operands.clone();
+                vals.into_iter()
+                    .map(|v| match rw.ctx.defining_op(v) {
+                        Some(d) if rw.ctx.op(d).name == OpName::new("const", "Declare") => {
+                            pad_const_on_expand_axis(rw, d)
+                        }
+                        _ => running,
+                    })
+                    .collect()
+            } else {
+                vec![running]
+            };
+            let old_res_ty = rw.ctx.value(rw.ctx.op(op).results[0]).ty.clone();
+            let new = rw.create_before(
+                expand,
+                name.clone(),
+                operands.clone(),
+                vec![old_res_ty.clone()],
+            );
+            // the clone: copy the attributes (the result type is
+            // re-derived below — inferReturnTypes over the new input)
+            {
+                let keys: Vec<String> = rw.ctx.op(op).attrs.keys().cloned().collect();
+                for key in keys {
+                    if let Some(a) = rw.ctx.get_attr(op, &key).cloned() {
+                        if key != "operandSegmentSizes" {
+                            rw.ctx.set_attr(new, &key, a);
+                        }
+                    }
+                }
+            }
+            let in_ty = rw.ctx.value(operands[0]).ty.clone();
+            let new_ty = crate::vpux::ir::types::NdType::new(
+                in_ty.shape,
+                in_ty.order,
+                old_res_ty.elem_type,
+                in_ty.mem_kind,
+            );
+            let new_res = rw.ctx.op(new).results[0];
+            rw.ctx.values[new_res.0 as usize].ty = new_ty;
+            rw.ctx.op_mut(new).loc = rw.ctx.op(op).loc.clone();
+            // :786-791 — the softmax's padSize records the padded tail
+            if name.op == "SoftMax" {
+                let axis: usize = rw
+                    .ctx
+                    .get_attr(new, "axis")
+                    .and_then(|a| a.as_int())
+                    .map(|a| a as usize)
+                    .unwrap_or(usize::MAX);
+                if axis == expand_axis {
+                    let old_in_shape = rw
+                        .ctx
+                        .value(rw.ctx.op(op).operands[0])
+                        .ty
+                        .shape
+                        .raw()
+                        .to_vec();
+                    let pad_size = expand_out_shape[expand_axis] - old_in_shape[expand_axis];
+                    rw.ctx.set_attr(
+                        new,
+                        "pad_size",
+                        Attribute::Int {
+                            value: pad_size,
+                            width: 64,
+                        },
+                    );
+                }
+            }
+            running = rw.ctx.op(new).results[0];
+        }
+        let _ = expand_loc;
+        // :797-803 — replace the expand, erase the dead originals
+        rw.replace_op(expand, &[running]);
+        for &op in &ops {
+            if rw.ctx.value(rw.ctx.op(op).results[0]).uses.is_empty() {
+                rw.erase_op(op);
+            }
+        }
+        if rw.ctx.value(rw.ctx.op(slice).results[0]).uses.is_empty() {
+            rw.erase_op(slice);
+        }
+        Ok(true)
+    }
+}
+
 /// optimize_slice_expand.cpp:1986-2024 `OptimizeSliceExpandPass::
 /// safeRunOnFunc` — applyPatternsGreedily over the pattern set (the
 /// translated three + the recorded scoped gaps, see the module doc).
@@ -871,6 +1201,12 @@ impl Pass for OptimizeSliceExpandPass {
     fn run(&mut self, module: &mut IrContext, _ctx: &PassContext) -> Result<(), PassError> {
         for body in func_bodies(module) {
             let mut set = crate::vpux::ir::rewriter::PatternSet::new();
+            // :2005 — OptimizeSliceLayoutCastChainExpand; the ref trace
+            // pins it as the FIRST pattern tried on every Expand root
+            // (member 5309) and the one that fires on zdec2's
+            // Slice->SoftMax->Expand sites — registered first to mirror
+            // the reference's effective try order
+            set.add(Box::new(OptimizeSliceLayoutCastChainExpandPattern));
             set.add(Box::new(FoldSliceExpand));
             set.add(Box::new(OptimizeSliceExpandPattern));
             set.add(Box::new(OptimizeExpandSlicePattern));

@@ -42,7 +42,10 @@ pub use crate::vpux::core::control_edges::EOpType;
 pub use crate::vpux::core::execution_group_analysis::{ExecutorKind, TaskQueueType};
 use crate::vpux::core::linear_scan::{LinearScan, LinearScanHandler};
 use crate::vpux::core::mem_live_range_info::MemLiveRangeInfo;
+// GQA/ZDEC2 RECONCILE (zdec13): env-gated probe-only trace (sched_trace) —
+// zero behavior change when ZDEC13_SCHED_TRACE is unset.
 use crate::vpux::core::partitioner::Direction;
+use crate::vpux::core::sched_trace::strace;
 use crate::vpux::ir::{OpId, ValueId};
 
 /// feasible_memory_scheduler.hpp:147-... HeapElement — one scheduled op
@@ -212,6 +215,12 @@ pub trait SchedulerOpModel {
     /// isBeforeInBlock over the buffers' DEFINING ops (the
     /// sortUsedBuffers tie-break, cpp:681-682).
     fn buffer_def_pos(&self, buffer: ValueId) -> usize;
+    /// The trace label for a buffer (the zdec13 probe; the reference
+    /// prints the alloc's SSA form — the driver's model gives the
+    /// alloc ordinal + shape).
+    fn buffer_label(&self, _buffer: ValueId) -> String {
+        format!("{_buffer:?}")
+    }
 }
 
 /// The dependency graph input — the AsyncDepsInfo shape (op → deps,
@@ -325,6 +334,7 @@ impl<'m, M: SchedulerOpModel> FeasibleMemoryScheduler<'m, M> {
         dma_count: usize,
     ) -> Self {
         let num_ops = deps.deps.len();
+        strace("Feasible Memory Scheduler init()");
         // the DEFAULT member initializer (feasible_memory_scheduler.hpp:608-613)
         // + the ctor's DMA-channel loop (cpp:63-68)
         let mut executor_pipelines = BTreeMap::new();
@@ -422,6 +432,7 @@ impl<'m, M: SchedulerOpModel> FeasibleMemoryScheduler<'m, M> {
             if is_compute_executor_kind(kind) {
                 let q = self.model.queue_type(op);
                 self.compute_op_order.entry(q).or_default().push_back(op);
+                strace(&format!("Compute op order: '{op}'"));
             }
             if self.model.is_output_op(op) {
                 self.output_ops.insert(op);
@@ -567,9 +578,13 @@ impl<'m, M: SchedulerOpModel> FeasibleMemoryScheduler<'m, M> {
 
     /// alignExecutors (cpp:405-428).
     fn align_executors(&mut self, next_available_cycle: usize) {
-        for pipelines in self.executor_pipelines.values_mut() {
+        for (q, pipelines) in self.executor_pipelines.iter_mut() {
             for c in pipelines.iter_mut() {
                 *c = (*c).max(next_available_cycle);
+                strace(&format!(
+                    "Aligning executor pipeline {} = {c}",
+                    crate::vpux::core::sched_trace::pipeline_name(q)
+                ));
             }
         }
     }
@@ -610,6 +625,20 @@ impl<'m, M: SchedulerOpModel> FeasibleMemoryScheduler<'m, M> {
     /// population on heap move.
     fn populate_scheduled_ops(&mut self, elem: &HeapElement) {
         let free_cmx = self.scan.total_free_size() as usize;
+        let type_name = match elem.op_type {
+            EOpType::OriginalOp => "ORIGINAL",
+            EOpType::OriginalPrefetchedOp => "ORIGINAL_PREFETCHED",
+            EOpType::OriginalSpillReadOp => "ORIGINAL_SPILL_READ",
+            EOpType::OriginalSpillWriteOp => "ORIGINAL_SPILL_WRITE",
+            EOpType::ImplicitSpillReadOp => "IMPLICIT_SPILL_READ",
+            EOpType::ImplicitSpillWriteOp => "IMPLICIT_SPILL_WRITE",
+            EOpType::ImplicitSpillWriteFragOp => "IMPLICIT_SPILL_WRITE_FRAG",
+            EOpType::LoopOp => "LOOP",
+        };
+        strace(&format!(
+            "Scheduled op: '{}' during cycles: {} -> {}, of type: {type_name}",
+            elem.op, elem.cycle_begin, elem.cycle_end
+        ));
         self.scheduled_ops.push(ScheduledOp {
             op: elem.op,
             op_type: elem.op_type,
@@ -624,6 +653,7 @@ impl<'m, M: SchedulerOpModel> FeasibleMemoryScheduler<'m, M> {
     /// moveFromCycleBeginToCycleEndHeap (cpp:204-219).
     fn move_from_cycle_begin_to_cycle_end_heap(&mut self) {
         for elem in self.cycle_begin_heap.drain() {
+            strace(&format!("Move opIdx '{}'", elem.op));
             self.populate_scheduled_ops(&elem);
             self.cycle_end_heap.insert(elem.clone());
             self.output_ops.remove(&elem.op);
@@ -649,11 +679,16 @@ impl<'m, M: SchedulerOpModel> FeasibleMemoryScheduler<'m, M> {
         let exec_op = self.model.exec_op(elem.op);
         for buffer in self.model.used_buffers(elem.op) {
             if self.live.erase_user(buffer, exec_op) == 0 {
+                strace(&format!(
+                    "Mark buffer as dead, '{}'",
+                    self.model.buffer_label(buffer)
+                ));
                 self.scan.handler_mut().mark_as_dead(buffer);
                 freed = true;
             }
         }
         if freed {
+            strace("Free non alive buffers");
             self.scan.free_dead_ranges();
         }
         freed
@@ -669,6 +704,7 @@ impl<'m, M: SchedulerOpModel> FeasibleMemoryScheduler<'m, M> {
 
     /// distributeReadyOps (cpp:550-578).
     fn distribute_ready_ops(&mut self, ready_ops: Vec<usize>) {
+        strace("Distribute new ready ops");
         for ready_op in ready_ops {
             if self.is_data_op[ready_op] {
                 assert!(
@@ -676,6 +712,7 @@ impl<'m, M: SchedulerOpModel> FeasibleMemoryScheduler<'m, M> {
                     "Operation already in the ready data list '{ready_op}'"
                 );
                 self.ready_data_ops.insert(ready_op);
+                strace(&format!("Add to ready data ops '{ready_op}'"));
                 let new_ready = self.reduce_in_degree_of_adjacent_operations(ready_op);
                 self.distribute_ready_ops(new_ready);
             } else {
@@ -686,12 +723,14 @@ impl<'m, M: SchedulerOpModel> FeasibleMemoryScheduler<'m, M> {
                         "Operation already in ready compute list '{ready_op}'"
                     );
                     self.ready_compute_ops.insert(ready_op);
+                    strace(&format!("Add to ready compute ops '{ready_op}'"));
                 } else {
                     assert!(
                         !self.ready_dma_ops.contains(&ready_op),
                         "Operation already in ready compute DMA list '{ready_op}'"
                     );
                     self.ready_dma_ops.insert(ready_op);
+                    strace(&format!("Add to ready DMA ops '{ready_op}'"));
                 }
             }
         }
@@ -801,7 +840,12 @@ impl<'m, M: SchedulerOpModel> FeasibleMemoryScheduler<'m, M> {
         if buffers.is_empty() {
             return;
         }
+        strace("Allocate memory for the alive buffers");
         for &val in buffers {
+            strace(&format!(
+                "3. Mark as alive '{}'",
+                self.model.buffer_label(val)
+            ));
             self.scan.handler_mut().mark_as_alive(val);
         }
         let sorted = self.sort_used_buffers(buffers);
@@ -835,6 +879,7 @@ impl<'m, M: SchedulerOpModel> FeasibleMemoryScheduler<'m, M> {
     /// scheduleDependencies (cpp:755-791).
     fn schedule_dependencies(&mut self, op: usize) -> usize {
         for val in self.get_non_alive_buffers_used_by_operation(op) {
+            strace(&format!("Mark as alive '{}'", self.model.buffer_label(val)));
             self.scan.handler_mut().mark_as_alive(val);
         }
 
@@ -864,6 +909,8 @@ impl<'m, M: SchedulerOpModel> FeasibleMemoryScheduler<'m, M> {
     fn schedule_op(&mut self, op: usize, op_type: EOpType) -> usize {
         let dep_end_cycle = self.schedule_dependencies(op);
 
+        strace(&format!("Scheduling op: '{op}'"));
+
         let (queue_type, mask, cycle) =
             self.get_current_cycle_and_executor_instance_mask(op, dep_end_cycle);
         let op_cycle_cost = self.model.operation_cycle_cost(op);
@@ -884,6 +931,7 @@ impl<'m, M: SchedulerOpModel> FeasibleMemoryScheduler<'m, M> {
 
     /// unscheduleAllCompletingOps (cpp:593-621).
     fn unschedule_all_completing_ops(&mut self) {
+        strace("1. UNSCHEDULE OPS FROM CYCLE END HEAP");
         let min_scheduled_queue_cycle = self.find_min_scheduled_queue_cycle();
 
         let mut ready_ops = vec![];
@@ -891,6 +939,7 @@ impl<'m, M: SchedulerOpModel> FeasibleMemoryScheduler<'m, M> {
             .cycle_end_heap
             .erase_op_at_or_below_cycle(min_scheduled_queue_cycle);
         for next_op in &removed {
+            strace(&format!("Unschedule opIdx '{}'", next_op.op));
             if self.free_memory_resources(next_op) {
                 self.align_executors(next_op.cycle_end);
             }
@@ -923,6 +972,7 @@ impl<'m, M: SchedulerOpModel> FeasibleMemoryScheduler<'m, M> {
             if op_level > curr_level_limit {
                 continue;
             }
+            strace(&format!("Prefetch candidate: '{data_op}'"));
             sorted_candidates
                 .entry(op_level)
                 .or_default()
@@ -1041,13 +1091,18 @@ impl<'m, M: SchedulerOpModel> FeasibleMemoryScheduler<'m, M> {
                 Some(&f) => f,
                 None => continue,
             };
+            strace(&format!("Next compute op: '{first}'"));
             if !self.ready_compute_ops.contains(&first) {
+                strace(&format!("Not ready {first}"));
                 continue;
             }
             if !self.unscheduled_ops_on_queue(queue) {
                 continue;
             }
             if self.is_no_input_dep_compute_op(first) {
+                strace(&format!(
+                    "Compute op '{first}' depends only on constants so added to lower prio queue"
+                ));
                 no_input_dep_compute_ops.push((first, queue));
             } else {
                 compute_ops.push((first, queue));
@@ -1068,15 +1123,18 @@ impl<'m, M: SchedulerOpModel> FeasibleMemoryScheduler<'m, M> {
                 let mut i = 0;
                 while i < ops.len() {
                     let (op, q) = ops[i];
+                    strace(&format!("Try to schedule compute op: '{op}'"));
                     let mut operation_buffers: BTreeSet<ValueId> =
                         self.get_buffers_to_allocate_for_op(op);
                     operation_buffers.extend(buffers_to_allocate.iter().copied());
                     if !self.can_alloc_buffers(&operation_buffers) {
+                        strace(&format!("Operation does not fit in memory: '{op}'"));
                         i += 1;
                         continue;
                     }
                     *buffers_to_allocate = operation_buffers;
                     compute_op_idx_to_schedule.push(op);
+                    strace(&format!("Compute op to schedule: '{op}'"));
                     compute_ops_to_erase.push((op, q));
                     ops.remove(i);
                 }
@@ -1100,6 +1158,7 @@ impl<'m, M: SchedulerOpModel> FeasibleMemoryScheduler<'m, M> {
         // schedule the compute ops
         let mut scheduled_ops: Vec<(usize, usize)> = vec![];
         for &compute_op_idx in &compute_op_idx_to_schedule {
+            strace(&format!("Scheduling compute op: '{compute_op_idx}'"));
             let op_cycle_end = self.schedule_op(compute_op_idx, EOpType::OriginalOp);
             self.ready_compute_ops.remove(&compute_op_idx);
             scheduled_ops.push((compute_op_idx, op_cycle_end));
@@ -1111,6 +1170,10 @@ impl<'m, M: SchedulerOpModel> FeasibleMemoryScheduler<'m, M> {
             self.prefetch_ops(&scheduled_ops, &mut buffers_to_allocate);
             // cpp:1816-1825 — mark the allocated buffers alive
             for &val in &buffers_to_allocate {
+                strace(&format!(
+                    "5. Mark as alive '{}'",
+                    self.model.buffer_label(val)
+                ));
                 self.scan.handler_mut().mark_as_alive(val);
             }
         }
@@ -1142,6 +1205,7 @@ impl<'m, M: SchedulerOpModel> FeasibleMemoryScheduler<'m, M> {
         let mut scheduled_dma_ops: Vec<(usize, usize)> = vec![];
         let mut ready_ops = vec![];
         for &dma_op_idx in &dma_op_idx_to_schedule {
+            strace(&format!("Scheduling DMA op: '{dma_op_idx}'"));
             let op_cycle_end = self.schedule_op(dma_op_idx, EOpType::OriginalOp);
             self.ready_dma_ops.remove(&dma_op_idx);
             scheduled_dma_ops.push((dma_op_idx, op_cycle_end));
@@ -1174,9 +1238,11 @@ impl<'m, M: SchedulerOpModel> FeasibleMemoryScheduler<'m, M> {
             assert!(stall_guard < 1_000_000, "schedulingLoop did not terminate");
 
             if !self.cycle_begin_heap.is_empty() {
+                strace("0. MOVE FROM CYCLE BEGIN TO CYCLE END HEAP");
                 self.move_from_cycle_begin_to_cycle_end_heap();
             } else {
                 self.unschedule_all_completing_ops();
+                strace("2. SCHEDULE OPS TO CYCLE BEGIN HEAP");
                 self.schedule_compute_ops();
 
                 if self.cycle_begin_heap.is_empty() && self.cycle_end_heap.is_empty() {

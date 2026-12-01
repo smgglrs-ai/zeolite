@@ -63,6 +63,21 @@ fn is_nce_op(name: &OpName) -> bool {
     name.dialect == "VPU" && NCE_INTERFACE_OPS.contains(&name.op.as_str())
 }
 
+/// The op's LIVE position in its own block (isBeforeInBlock's numeric
+/// form — recomputed after every move, exactly as the C++ reads the
+/// block order live during the reversed walk).
+fn live_pos(ctx: &IrContext, op: OpId) -> usize {
+    let block = match ctx.op(op).block {
+        Some(b) => b,
+        None => return usize::MAX,
+    };
+    ctx.block(block)
+        .ops
+        .iter()
+        .position(|&o| o == op)
+        .unwrap_or(usize::MAX)
+}
+
 /// The pass — the positional-effect check over every func body.
 pub struct EfficientIROrderPass;
 
@@ -90,8 +105,16 @@ impl Pass for EfficientIROrderPass {
                 }
             }
             // arm 3: reorderOperations over the NCE ops (the reversed
-            // walk's per-op moves — checked positionally)
-            for &op in &order {
+            // walk's per-op moves — reorder_ir_utils.cpp:31-108).
+            // GQA/ZDEC2 RECONCILE (zdec13): the stage28 positional-
+            // identity proof is REFUTED on zdec2 — the reference's own
+            // EfficientIROrder BEFORE/AFTER dumps pin the move (the qk
+            // NCE.Convolution lands immediately before its first user,
+            // the softmax, AFTER the pv MaxPool chain — both layers).
+            // The moves are now TRANSLATED (the earlier corpus entries
+            // are no-ops by the stage28 proof: every op already sat at
+            // its first user / last parent there).
+            for &op in order.iter().rev() {
                 let name = ctx.op(op).name.clone();
                 if !is_nce_op(&name) {
                     continue;
@@ -130,72 +153,48 @@ impl Pass for EfficientIROrderPass {
                         ),
                     });
                 }
-                // the Eltwise multi-input arm vs the general arm
+                // :38-53 — the EltwiseOp multi-input arm: moveAfter the
+                // LAST parent (all operand definers, block-position
+                // order)
                 let is_eltwise = name.op == "NCEEltwise";
-                let compute_parent_count = operands
-                    .iter()
-                    .filter(|&&v| {
-                        ctx.defining_op(v)
-                            .map(|d| is_nce_op(&ctx.op(d).name))
-                            .unwrap_or(false)
-                    })
-                    .count();
-                if is_eltwise && compute_parent_count > 1 {
-                    // moveAfter(last parent): the op must already sit
-                    // immediately after its last operand-producing op
-                    let mut parent_pos = Vec::new();
-                    for &v in &operands {
-                        if let Some(d) = ctx.defining_op(v) {
-                            if let Some(p) = order.iter().position(|&o| o == d) {
-                                parent_pos.push(p);
-                            }
-                        }
-                    }
-                    let last = parent_pos.iter().max().copied();
-                    let my_pos = order.iter().position(|&o| o == op);
-                    if let (Some(last), Some(me)) = (last, my_pos) {
-                        if me != last + 1 {
-                            return Err(PassError {
-                                pass: PASS,
-                                message: format!(
-                                    "VPU.{} at {:?} would MOVE (the eltwise \
-                                     arm moves it after its last parent, \
-                                     reorder_ir_utils.cpp:38-53) — the \
-                                     positional reorder is not translated; no \
-                                     corpus eltwise moves",
-                                    name.op,
-                                    ctx.op(op).loc
-                                ),
-                            });
+                if is_eltwise && operands.len() > 1 {
+                    let mut parents: Vec<OpId> = operands
+                        .iter()
+                        .filter_map(|&v| ctx.defining_op(v))
+                        .collect();
+                    parents.sort_by_key(|&p| live_pos(ctx, p));
+                    if let Some(&last) = parents.last() {
+                        if last != op {
+                            ctx.move_after(op, last);
                         }
                     }
                     continue;
                 }
-                // the general arm: moveBefore(first user) — the op
-                // must already sit immediately before its first user
-                let mut user_pos: Vec<usize> = Vec::new();
+                // :55-70 — the general arm: moveBefore the FIRST user
+                // (the earliest direct user across all results, the
+                // live block position)
+                let mut first_user: Option<(usize, OpId)> = None;
+                let my_block = ctx.op(op).block;
                 for &r in &results {
                     for u in &ctx.values[r.0 as usize].uses {
-                        if let Some(p) = order.iter().position(|&o| o == u.op) {
-                            user_pos.push(p);
+                        // getFirstUser orders only same-block users
+                        // (analysis.cpp:24-27)
+                        if ctx.op(u.op).block != my_block {
+                            continue;
+                        }
+                        let p = live_pos(ctx, u.op);
+                        if let Some((best, _)) = first_user {
+                            if p < best {
+                                first_user = Some((p, u.op));
+                            }
+                        } else {
+                            first_user = Some((p, u.op));
                         }
                     }
                 }
-                if let Some(first) = user_pos.iter().min().copied() {
-                    let me = order.iter().position(|&o| o == op).unwrap();
-                    if me + 1 != first {
-                        return Err(PassError {
-                            pass: PASS,
-                            message: format!(
-                                "VPU.{} at {:?} would MOVE (the general arm \
-                                 moves it before its first user, \
-                                 reorder_ir_utils.cpp:55-70) — the positional \
-                                 reorder is not translated; on the corpus every \
-                                 NCE op already sits at its first user",
-                                name.op,
-                                ctx.op(op).loc
-                            ),
-                        });
+                if let Some((_, user)) = first_user {
+                    if user != op {
+                        ctx.move_before(op, user);
                     }
                 }
                 // no user → dead op → never moves
@@ -258,10 +257,13 @@ mod tests {
             .expect("the linear chain is already in efficient order");
     }
 
-    /// an op separated from its user by an unrelated op WOULD move —
-    /// the loud error.
+    /// GQA/ZDEC2 RECONCILE (zdec13): the positional moves are now
+    /// TRANSLATED (the stage28 loud-error placeholder is gone — zdec2's
+    /// own dumps pin the reference moving the qk conv to its first
+    /// user). The displaced conv now MOVES to immediately before its
+    /// first user (the pool), jumping the unrelated `other` conv.
     #[test]
-    fn displaced_op_errors_loudly() {
+    fn displaced_op_moves_before_its_first_user() {
         let mut ctx = IrContext::default();
         let mb = ctx.module_block();
         let (body, ret) = {
@@ -300,10 +302,24 @@ mod tests {
             InsertPos::Before(ret),
         );
         ctx.op_mut(ret).operands = vec![ctx.op(pool).results[0]];
-        let err = EfficientIROrderPass
+        EfficientIROrderPass
             .run(&mut ctx, &PassContext::default())
-            .expect_err("the displaced conv must error");
-        assert_eq!(err.pass, PASS);
-        assert!(err.message.contains("MOVE"), "{}", err.message);
+            .expect("the reorder runs");
+        // the conv must now sit IMMEDIATELY before its first user (the
+        // pool), having jumped the unrelated `other` conv
+        let ops: Vec<OpId> = ctx.block(body).ops.clone();
+        let pos = |o: OpId| ops.iter().position(|&x| x == o).unwrap();
+        let (p_conv, p_pool) = (pos(conv), pos(pool));
+        assert_eq!(
+            p_pool,
+            p_conv + 1,
+            "the conv must precede its user directly"
+        );
+        assert!(
+            pos(other) < p_conv,
+            "the unrelated conv must have been jumped (other={}, conv={})",
+            pos(other),
+            p_conv
+        );
     }
 }
