@@ -841,3 +841,11 @@ mod tests {
         assert_eq!(ctx.op(inner_ops[2]).name.op, "yield");
     }
 }
+
+// GQA/ZDEC2 RECONCILE: the pub wrapper below is the stage30-mnist5
+// addition (the FeasibleAllocation driver calls the same helper the
+// pass uses — additive, no behavior change to the pass itself).
+/// The pub form of the helper for in-pass drivers.
+pub fn move_declarations_to_top_pub(ctx: &mut IrContext, block: BlockId) {
+    move_declarations_to_top(ctx, block)
+}

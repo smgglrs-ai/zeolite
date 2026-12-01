@@ -301,6 +301,24 @@ impl AliasesInfo {
                     None => self.add_alias_raw(ctx, result, result),
                 }
             }
+        } else if name.dialect == "VPUIP" && name.op == "NCEClusterTask" {
+            // MultiViewOpInterface on the NCE tasks (ops.td:765-771 —
+            // getViewSource(i) = getLayerViewSource = the i-th
+            // output-side operand, ops_interfaces.cpp:270-279)
+            let operands = ctx.op(op).operands.clone();
+            let results = ctx.op(op).results.clone();
+            let in_num = operands.len();
+            let out_num = results.len();
+            for (i, &result) in results.iter().enumerate() {
+                if !is_bufferized_type(ctx, result) {
+                    continue;
+                }
+                let source = operands.get(in_num - out_num + i).copied();
+                match source {
+                    Some(source) => self.add_alias_raw(ctx, source, result),
+                    None => self.add_alias_raw(ctx, result, result),
+                }
+            }
         } else if name.dialect == "VPUIP" && PURE_VIEW_OPS.contains(&name.op.as_str()) {
             // ViewLikeOpInterface — getViewSource = operand 0
             // (cpp:121-136)

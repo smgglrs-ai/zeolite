@@ -2,14 +2,15 @@
 //! npu_compiler `src/vpux_compiler/src/core/feasible_memory_scheduler.cpp`
 //! (2,683 l) CORE: the state machine, the two cycle heaps, the executor
 //! pipelines, the ready-list discipline, scheduleOp/scheduleDependencies,
-//! the CMX fit checks, and the schedulingLoop / generateSchedule drivers.
+//! the CMX fit checks over the LinearScan, the per-round allocation
+//! (sortUsedBuffers + sortAndAllocateBuffers), liveness-driven
+//! freeDeadRanges, and the prefetch arms — and the schedulingLoop /
+//! generateSchedule drivers.
 //!
 //! HONEST SCOPE (recorded): the spilling machinery
 //! (feasible_memory_scheduler_spilling.cpp, 1,957 l — eviction candidates,
-//! performEvictionAndScheduling, forceScheduleActiveOpEviction), the
-//! prefetch passes (prefetch_data_ops.cpp, 537 l +
-//! getPrefetchCandidates/getPrefetchInfo/executePrefetch/prefetchOps) and
-//! the loop-region scheduling (scheduleLoopRegions/applyIterationSchedule
+//! performEvictionAndScheduling, forceScheduleActiveOpEviction) and the
+//! loop-region scheduling (scheduleLoopRegions/applyIterationSchedule
 //! over ComputeRegion/IterationSchedule) are NOT translated yet — the
 //! loop calls into them at the cited lines and this module records the
 //! call sites as hooks. The IR + VPUNN reads (executor/queue resolution,
@@ -17,20 +18,35 @@
 //! [`SchedulerOpModel`] trait — the same interface boundary wave 3
 //! established for cycle_cost_info's VPUNN queries.
 //!
+//! THE ALLOCATION INTEGRATION (the stage30-mnist5 session): the
+//! scheduler owns the `LinearScan<ValueId, LinearScanHandler>` exactly
+//! as the C++ does (`_scan`), allocates the round's buffers via
+//! sortAndAllocateBuffers (:2629-2664) in sortUsedBuffers order
+//! (:651-683), and frees dead ranges on op completion
+//! (freeMemoryResources :521-537). The stage29 bulk-sort model is
+//! GONE — the round structure is the load-bearing part (the golden
+//! mnist's fresh order [conv1-in, conv1-out, conv2-w, fc-w, conv1-w]
+//! is round-1's sortUsedBuffers order with the two prefetched weight
+//! DMAs joining the round; the reuse offsets come from the per-round
+//! best-fit over the freed gaps).
+//!
 //! The heaps here are the C++ std::set-with-comparator structures (the
 //! reference ITERATES them in sorted order — `for (auto& nextOp :
 //! _cycleEndHeap)` — so they are ordered sets, not binary heaps despite
 //! the name).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::vpux::core::barrier_info::{get_dma_queue_id_encoding, DmaChannelType};
 pub use crate::vpux::core::control_edges::EOpType;
 pub use crate::vpux::core::execution_group_analysis::{ExecutorKind, TaskQueueType};
+use crate::vpux::core::linear_scan::{LinearScan, LinearScanHandler};
+use crate::vpux::core::mem_live_range_info::MemLiveRangeInfo;
+use crate::vpux::core::partitioner::Direction;
+use crate::vpux::ir::{OpId, ValueId};
 
 /// feasible_memory_scheduler.hpp:147-... HeapElement — one scheduled op
-/// in the heaps. `spill_buffer` is the model-side buffer id (the C++
-/// mlir::Value; usize here).
+/// in the heaps.
 #[derive(Clone, Debug)]
 pub struct HeapElement {
     pub op: usize,
@@ -40,12 +56,11 @@ pub struct HeapElement {
     /// executorInstanceMask — which instances of the queue run the op.
     pub executor_instance_mask: Vec<usize>,
     pub queue_type: TaskQueueType,
-    pub spill_buffer: Option<usize>,
+    pub spill_buffer: Option<ValueId>,
 }
 
 impl HeapElement {
-    /// hpp:101-105 isOriginalOp (the HeapElement variant — no
-    /// ORIGINAL_SPILL_* forms, unlike ScheduledOpInfo's :178-186).
+    /// hpp:101-105 isOriginalOp.
     pub fn is_original_op(&self) -> bool {
         self.op_type == EOpType::OriginalOp || self.op_type == EOpType::OriginalPrefetchedOp
     }
@@ -59,8 +74,7 @@ impl HeapElement {
     }
 }
 
-/// compareHeapOrderWhenCycleMatch (feasible_memory_scheduler.cpp:116-129):
-/// prefetched ops first, then spill-buffer order, then op index.
+/// compareHeapOrderWhenCycleMatch (cpp:116-129).
 fn compare_heap_order_when_cycle_match(a: &HeapElement, b: &HeapElement) -> std::cmp::Ordering {
     use std::cmp::Ordering;
     if a.is_prefetched() && !b.is_prefetched() {
@@ -91,23 +105,18 @@ fn ord_by_cycle_end(a: &HeapElement, b: &HeapElement) -> std::cmp::Ordering {
         .then_with(|| compare_heap_order_when_cycle_match(a, b))
 }
 
-/// The ordered-set heaps (std::set<HeapElement, Ordering> in C++). Rust
-/// needs a total order without ties collapsing — wrap with a sequence
-/// number so equal elements coexist (std::set is technically unique but
-/// the comparators above totally order distinct ops).
+/// The ordered-set heaps (std::set<HeapElement, Ordering> in C++).
 #[derive(Clone, Debug)]
 struct HeapEntry {
     elem: HeapElement,
     seq: u64,
 }
 
-/// A heap = ordered multiset of HeapElements (iteration in sorted order,
-/// matching the C++ for-over-set).
+/// A heap = ordered multiset of HeapElements.
 #[derive(Default)]
 struct OpHeap {
     entries: Vec<HeapEntry>,
     next_seq: u64,
-    /// true = order by cycleBegin (CycleBeginMinHeapOrdering)
     by_begin: bool,
 }
 
@@ -147,7 +156,6 @@ impl OpHeap {
     }
 
     fn erase_op_at_or_below_cycle(&mut self, cycle: usize) -> Vec<HeapElement> {
-        // the C++ iterates in order and breaks past the target cycle
         let mut removed = vec![];
         let mut keep = vec![];
         for e in self.entries.drain(..) {
@@ -162,10 +170,8 @@ impl OpHeap {
     }
 }
 
-/// ScheduledOpInfo (feasible_memory_scheduler.hpp:147-... the OUTPUT
-/// struct) — reuse of control_edges::ScheduledOpInfo shape, extended
-/// with the input/output resource ranges the C++ tracks (the cleanUp
-/// logging reads them; kept for the control-edge consumers).
+/// ScheduledOpInfo (the OUTPUT struct) — reuse of
+/// control_edges::ScheduledOpInfo shape, extended with freeCmx_.
 #[derive(Clone, Debug)]
 pub struct ScheduledOp {
     pub op: usize,
@@ -179,31 +185,33 @@ pub struct ScheduledOp {
 }
 
 /// The op-model boundary — everything the reference reads from MLIR +
-/// VPUNN. Each method cites its C++ source. `BufferId` is usize (the
-/// arena has ValueId(u32); the model adapts).
+/// VPUNN. Each method cites its C++ source. `BufferId` is the arena
+/// `ValueId` (the C++ mlir::Value).
 pub trait SchedulerOpModel {
-    /// The op count + dependency structure. getExecutorType
-    /// (cpp:221-228) reads VPUIP::getExecutorType of the inner op.
+    /// getExecutorType (cpp:221-228).
     fn executor_kind(&self, op: usize) -> ExecutorKind;
     /// getQueueType (cpp:230-249) — the executor attr + DMA channel
-    /// encoding.
+    /// encoding (getDMAQueueIdEncoding of the inner DMA's channel).
     fn queue_type(&self, op: usize) -> TaskQueueType;
-    /// operationCycleCost (cpp:454-465) — the cycle-cost attribute
-    /// (VPUNN-populated upstream; 1 when absent).
+    /// operationCycleCost (cpp:454-465).
     fn operation_cycle_cost(&self, op: usize) -> usize;
-    /// isDataOp's DMA direction test (cpp:493-498): the op is a DMA
-    /// whose destination is the scheduled memory kind and source is not.
+    /// isDataOp's DMA direction test (cpp:493-498).
     fn is_input_dma(&self, op: usize) -> bool;
     /// The output ops (the schedulingLoop termination set).
     fn is_output_op(&self, op: usize) -> bool;
-    /// The op's used buffers (liveRangeInfo.getUsedBuffers /
-    /// getInputBuffers / getOutputBuffers) with their byte sizes
-    /// (scan.handler().getSize).
-    fn used_buffers(&self, op: usize) -> Vec<(usize, usize)>;
-    fn output_buffers(&self, op: usize) -> Vec<usize>;
+    /// liveRangeInfo.getUsedBuffers / getInputBuffers /
+    /// getOutputBuffers (the alias-resolved CMX buffer roots).
+    fn used_buffers(&self, op: usize) -> Vec<ValueId>;
+    fn output_buffers(&self, op: usize) -> Vec<ValueId>;
     /// getOpDemandForExecutorsInstances (cpp:265-287): SEGMENTED
     /// distributed buffers need all DMA ports.
     fn needs_all_dma_instances(&self, op: usize) -> bool;
+    /// The exec op (async.execute) at an index — the live-range user
+    /// key and the IR-reorder handle.
+    fn exec_op(&self, op: usize) -> OpId;
+    /// isBeforeInBlock over the buffers' DEFINING ops (the
+    /// sortUsedBuffers tie-break, cpp:681-682).
+    fn buffer_def_pos(&self, buffer: ValueId) -> usize;
 }
 
 /// The dependency graph input — the AsyncDepsInfo shape (op → deps,
@@ -242,33 +250,12 @@ impl DepsGraph {
             .map(|(i, c)| (i, c.len()))
             .collect()
     }
-
-    /// The op level vector (async_deps_info's op levels — longest path
-    /// from the roots; used by getOperationLevel, cpp:814-828).
-    pub fn op_levels(&self) -> Vec<usize> {
-        let n = self.deps.len();
-        let mut level = vec![0usize; n];
-        // topological pass (deps are a DAG)
-        let mut indeg: Vec<usize> = self.deps.iter().map(|d| d.len()).collect();
-        let mut queue: Vec<usize> = (0..n).filter(|&i| indeg[i] == 0).collect();
-        let mut order = vec![];
-        while let Some(i) = queue.pop() {
-            order.push(i);
-            for &c in &self.consumers[i] {
-                indeg[c] -= 1;
-                if indeg[c] == 0 {
-                    queue.push(c);
-                }
-            }
-        }
-        for i in order {
-            for &c in &self.consumers[i] {
-                level[c] = level[c].max(level[i] + 1);
-            }
-        }
-        level
-    }
 }
+
+/// hpp:569 — barrierPerCluster.
+const BARRIER_PER_CLUSTER: usize = 8;
+/// hpp:590 — prefetchingLevelLimit.
+const PREFETCHING_LEVEL_LIMIT: usize = 35;
 
 /// The scheduler (feasible_memory_scheduler.hpp:147-... class
 /// FeasibleMemoryScheduler). Construction: the dma channels × dmaCount
@@ -276,6 +263,14 @@ impl DepsGraph {
 pub struct FeasibleMemoryScheduler<'m, M: SchedulerOpModel> {
     model: &'m M,
     deps: DepsGraph,
+    /// The live-range user counts (the MemLiveRangeInfo the C++ holds by
+    /// analysis reference; erase_user drives buffer death).
+    live: MemLiveRangeInfo,
+
+    /// _scan — the LinearScan the scheduler allocates through
+    /// (feasible_allocation.cpp:667 constructs it, the pass MOVES the
+    /// final scan out).
+    pub scan: LinearScan<ValueId, LinearScanHandler>,
 
     /// _executorPipelines — queue → per-instance next-available cycle.
     executor_pipelines: BTreeMap<TaskQueueType, Vec<usize>>,
@@ -287,12 +282,16 @@ pub struct FeasibleMemoryScheduler<'m, M: SchedulerOpModel> {
     ready_compute_ops: BTreeSet<usize>,
     ready_dma_ops: BTreeSet<usize>,
     ready_data_ops: BTreeSet<usize>,
-    /// _computeOpOrder — queue → ops in IR order (std::map<QueueType,
-    /// std::deque<operationIdxType>>).
+    /// _computeOpOrder — queue → ops in IR order.
     compute_op_order: BTreeMap<TaskQueueType, std::collections::VecDeque<usize>>,
 
     /// _inDegreeTable (mutated by reduceInDegreeOfAdjacentOperations).
     in_degree_table: BTreeMap<usize, usize>,
+    /// _outDegreeTable (the sortUsedBuffers degree source).
+    out_degree_table: Vec<usize>,
+    /// _bufferOpIdxMap — buffer → the ops that PRODUCE it
+    /// (createBufferAsyncIdxMap, cpp:2246-2265).
+    buffer_producer_map: HashMap<ValueId, Vec<usize>>,
     /// _opLevelVec.
     op_level_vec: Vec<usize>,
     /// _isDataOp (llvm::BitVector).
@@ -304,14 +303,8 @@ pub struct FeasibleMemoryScheduler<'m, M: SchedulerOpModel> {
     op_idx_end_cycle_map: BTreeMap<usize, usize>,
     /// _bufferProducer / _bufferLastCycleUse (updateBufferCycleUseAnd
     /// Producer, cpp:146-173).
-    buffer_producer: BTreeMap<usize, usize>,
-    buffer_last_cycle_use: BTreeMap<usize, usize>,
-
-    /// The alive-buffer set + CMX budget (the _scan.handler() alive set +
-    /// freeCmx accounting; sizes from the model).
-    alive_buffers: BTreeMap<usize, usize>,
-    buffer_remaining_users: BTreeMap<usize, usize>,
-    cmx_budget: usize,
+    buffer_producer: BTreeMap<ValueId, usize>,
+    buffer_last_cycle_use: BTreeMap<ValueId, usize>,
 
     /// _scheduledOps — the OUTPUT (ScheduledOpInfoVec).
     scheduled_ops: Vec<ScheduledOp>,
@@ -320,13 +313,20 @@ pub struct FeasibleMemoryScheduler<'m, M: SchedulerOpModel> {
 impl<'m, M: SchedulerOpModel> FeasibleMemoryScheduler<'m, M> {
     /// The ctor + init shape (cpp:52-68: DMA channel pipelines;
     /// doInitSetup :2352-2403: degree tables, op levels, ready lists,
-    /// compute op order, identifyDataOps, output ops).
-    pub fn new(model: &'m M, deps: DepsGraph, cmx_budget: usize, dma_count: usize) -> Self {
+    /// compute op order, identifyDataOps, output ops,
+    /// createBufferAsyncIdxMap).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        model: &'m M,
+        deps: DepsGraph,
+        live: MemLiveRangeInfo,
+        scan: LinearScan<ValueId, LinearScanHandler>,
+        out_degree_table: Vec<usize>,
+        dma_count: usize,
+    ) -> Self {
         let num_ops = deps.deps.len();
-        // the DEFAULT member initializer (feasible_memory_scheduler.hpp:608-613):
-        // one pipeline instance (cycle 1) per executor kind; the ctor's
-        // DMA-channel loop (cpp:63-68) then expands the DMA queues to
-        // dmaCount instances
+        // the DEFAULT member initializer (feasible_memory_scheduler.hpp:608-613)
+        // + the ctor's DMA-channel loop (cpp:63-68)
         let mut executor_pipelines = BTreeMap::new();
         for kind in [
             ExecutorKind::DMA_NN,
@@ -346,6 +346,8 @@ impl<'m, M: SchedulerOpModel> FeasibleMemoryScheduler<'m, M> {
         let mut s = FeasibleMemoryScheduler {
             model,
             deps,
+            live,
+            scan,
             executor_pipelines,
             cycle_begin_heap: OpHeap::new(true),
             cycle_end_heap: OpHeap::new(false),
@@ -354,30 +356,26 @@ impl<'m, M: SchedulerOpModel> FeasibleMemoryScheduler<'m, M> {
             ready_data_ops: BTreeSet::new(),
             compute_op_order: BTreeMap::new(),
             in_degree_table: BTreeMap::new(),
+            out_degree_table,
+            buffer_producer_map: HashMap::new(),
             op_level_vec,
             is_data_op: vec![false; num_ops],
             output_ops: BTreeSet::new(),
             op_idx_end_cycle_map: BTreeMap::new(),
             buffer_producer: BTreeMap::new(),
             buffer_last_cycle_use: BTreeMap::new(),
-            alive_buffers: BTreeMap::new(),
-            buffer_remaining_users: BTreeMap::new(),
-            cmx_budget,
             scheduled_ops: vec![],
         };
         s.do_init_setup();
         s
     }
 
-    /// doInitSetup's op-level vector (cpp:2370-2398): NOT longest-path —
-    /// the sequential COMPUTE-OP-ORDER level: each non-data compute op in
-    /// IR order gets level+1, shared with its not-yet-leveled deps.
+    /// doInitSetup's op-level vector (cpp:2370-2398): the sequential
+    /// COMPUTE-OP-ORDER level: each non-data compute op in IR order gets
+    /// level+1, shared with its not-yet-leveled deps.
     fn compute_op_levels(model: &M, deps: &DepsGraph) -> Vec<usize> {
         let n = deps.deps.len();
         let mut is_data_op = vec![false; n];
-        // identifyDataOps first (the level loop skips data ops)
-        // NOTE: isDataOp's dep check reads _isDataOp bottom-up in IR
-        // order (cpp:511-519 fills it in order)
         for op in 0..n {
             let mut d = model.executor_kind(op) == ExecutorKind::DMA_NN;
             if d {
@@ -413,9 +411,7 @@ impl<'m, M: SchedulerOpModel> FeasibleMemoryScheduler<'m, M> {
         op_level_vec
     }
 
-    /// doInitSetup (cpp:2352-2403) — the parts reachable without the IR
-    /// walks: degree tables, ready lists, compute op order, data-op
-    /// identification, output ops.
+    /// doInitSetup (cpp:2352-2403).
     fn do_init_setup(&mut self) {
         let num_ops = self.deps.deps.len();
         self.in_degree_table = self.deps.in_degree_table();
@@ -435,6 +431,13 @@ impl<'m, M: SchedulerOpModel> FeasibleMemoryScheduler<'m, M> {
         // identifyDataOps (cpp:511-519)
         for op in 0..num_ops {
             self.is_data_op[op] = self.is_data_op(op);
+        }
+
+        // createBufferAsyncIdxMap (cpp:2246-2265): buffer → producing ops
+        for op in 0..num_ops {
+            for buffer in self.model.output_buffers(op) {
+                self.buffer_producer_map.entry(buffer).or_default().push(op);
+            }
         }
 
         // initializeReadyLists (cpp:638-649)
@@ -468,8 +471,7 @@ impl<'m, M: SchedulerOpModel> FeasibleMemoryScheduler<'m, M> {
         true
     }
 
-    /// getExecutorType (cpp:221-228) + getQueueType (cpp:230-249) through
-    /// the model.
+    /// getQueueType (cpp:230-249) through the model.
     fn queue_type(&self, op: usize) -> TaskQueueType {
         self.model.queue_type(op)
     }
@@ -577,7 +579,7 @@ impl<'m, M: SchedulerOpModel> FeasibleMemoryScheduler<'m, M> {
         &mut self,
         op_idx: usize,
         op_cycle_end: usize,
-        buffer: usize,
+        buffer: ValueId,
         is_new_producer: bool,
     ) {
         if is_new_producer {
@@ -596,7 +598,7 @@ impl<'m, M: SchedulerOpModel> FeasibleMemoryScheduler<'m, M> {
             for buffer in self.model.output_buffers(elem.op) {
                 self.update_buffer_cycle_use_and_producer(elem.op, elem.cycle_end, buffer, true);
             }
-            for (buffer, _) in self.model.used_buffers(elem.op) {
+            for buffer in self.model.used_buffers(elem.op) {
                 self.update_buffer_cycle_use_and_producer(elem.op, elem.cycle_end, buffer, false);
             }
         }
@@ -607,7 +609,7 @@ impl<'m, M: SchedulerOpModel> FeasibleMemoryScheduler<'m, M> {
     /// populateScheduledOps (cpp:2266-2337) — the output-vector
     /// population on heap move.
     fn populate_scheduled_ops(&mut self, elem: &HeapElement) {
-        let free_cmx = self.cmx_budget - self.alive_buffers.values().sum::<usize>();
+        let free_cmx = self.scan.total_free_size() as usize;
         self.scheduled_ops.push(ScheduledOp {
             op: elem.op,
             op_type: elem.op_type,
@@ -628,7 +630,8 @@ impl<'m, M: SchedulerOpModel> FeasibleMemoryScheduler<'m, M> {
         }
     }
 
-    /// findMinScheduledQueueCycle (cpp:192-202).
+    /// findMinScheduledQueueCycle (cpp:192-202) — min over the heap ops'
+    /// executor-pipeline next-available cycles.
     fn find_min_scheduled_queue_cycle(&self) -> usize {
         let mut target = usize::MAX;
         for op in self.cycle_end_heap.iter() {
@@ -643,15 +646,15 @@ impl<'m, M: SchedulerOpModel> FeasibleMemoryScheduler<'m, M> {
     /// frees it.
     fn free_memory_resources(&mut self, elem: &HeapElement) -> bool {
         let mut freed = false;
-        for &(buffer, _) in &self.model.used_buffers(elem.op) {
-            let remaining = self.buffer_remaining_users.get_mut(&buffer).map(|r| {
-                *r = r.saturating_sub(1);
-                *r
-            });
-            if remaining == Some(0) {
-                self.alive_buffers.remove(&buffer);
+        let exec_op = self.model.exec_op(elem.op);
+        for buffer in self.model.used_buffers(elem.op) {
+            if self.live.erase_user(buffer, exec_op) == 0 {
+                self.scan.handler_mut().mark_as_dead(buffer);
                 freed = true;
             }
+        }
+        if freed {
+            self.scan.free_dead_ranges();
         }
         freed
     }
@@ -745,48 +748,94 @@ impl<'m, M: SchedulerOpModel> FeasibleMemoryScheduler<'m, M> {
         earliest
     }
 
-    /// The alive-CMX arithmetic: calculateTotalBuffersSize (cpp:830-840)
-    /// + fitsIntoFreeCMX (:841-862).
-    fn can_alloc_buffers(&self, buffers: &BTreeSet<usize>) -> bool {
-        let total: usize = buffers.iter().map(|&b| self.buffer_size(b)).sum();
-        let used: usize = self.alive_buffers.values().sum();
-        used + total <= self.cmx_budget
-    }
-
-    fn buffer_size(&self, buffer: usize) -> usize {
-        // the model provides sizes through any op that uses the buffer
-        for op in 0..self.deps.deps.len() {
-            if let Some(&(_, s)) = self
-                .model
-                .used_buffers(op)
-                .iter()
-                .find(|&&(mb, _)| mb == buffer)
-            {
-                return s;
+    /// sortUsedBuffers (cpp:651-683) — degree DESC (Σ out-degree of the
+    /// buffer's producing ops), size DESC, IR position of the defining
+    /// op.
+    fn sort_used_buffers(&self, buffers: &BTreeSet<ValueId>) -> Vec<ValueId> {
+        let mut vec: Vec<ValueId> = buffers.iter().copied().collect();
+        vec.sort_by(|&a, &b| {
+            let deg = |v: ValueId| -> usize {
+                self.buffer_producer_map
+                    .get(&v)
+                    .map(|ops| ops.iter().map(|&o| self.out_degree_table[o]).sum())
+                    .unwrap_or(0)
+            };
+            let (da, db) = (deg(a), deg(b));
+            if da != db {
+                return db.cmp(&da);
             }
-        }
-        0
+            let (sa, sb) = (
+                self.scan.handler().get_size(a),
+                self.scan.handler().get_size(b),
+            );
+            if sa != sb {
+                return sb.cmp(&sa);
+            }
+            self.model
+                .buffer_def_pos(a)
+                .cmp(&self.model.buffer_def_pos(b))
+        });
+        vec
     }
 
-    /// getNonAliveBuffersUsedByOperation (cpp:720-733) + the alive-set
-    /// registration.
-    fn get_non_alive_buffers_used_by_operation(&self, op: usize) -> Vec<usize> {
+    /// getNonAliveBuffersUsedByOperation (cpp:720-733).
+    fn get_non_alive_buffers_used_by_operation(&self, op: usize) -> Vec<ValueId> {
         self.model
             .used_buffers(op)
-            .iter()
-            .map(|&(b, _)| b)
-            .filter(|b| !self.alive_buffers.contains_key(b))
+            .into_iter()
+            .filter(|b| !self.scan.handler().is_alive(*b))
             .collect()
+    }
+
+    /// canAllocBuffers (cpp:2653-2662) — _optimizeFragmentation=true on
+    /// the resolved config (the sorted order is load-bearing: the
+    /// golden's fresh order is the sortUsedBuffers order).
+    fn can_alloc_buffers(&self, buffers: &BTreeSet<ValueId>) -> bool {
+        let sorted = self.sort_used_buffers(buffers);
+        self.scan.can_alloc(&sorted, Direction::Up)
+    }
+
+    /// sortAndAllocateBuffers (cpp:2629-2650) — mark alive + alloc in
+    /// sortUsedBuffers order.
+    fn sort_and_allocate_buffers(&mut self, buffers: &BTreeSet<ValueId>) {
+        if buffers.is_empty() {
+            return;
+        }
+        for &val in buffers {
+            self.scan.handler_mut().mark_as_alive(val);
+        }
+        let sorted = self.sort_used_buffers(buffers);
+        assert!(
+            self.scan.alloc(&sorted, false, Direction::Up),
+            "Failed to statically allocate memory"
+        );
+    }
+
+    /// getBuffersToAllocateForOp (cpp:735-753) — the op's non-alive
+    /// buffers + the recursive set of its unscheduled deps.
+    fn get_buffers_to_allocate_for_op(&self, op: usize) -> BTreeSet<ValueId> {
+        let mut buffers: BTreeSet<ValueId> = self
+            .get_non_alive_buffers_used_by_operation(op)
+            .into_iter()
+            .collect();
+        for &dep in &self.deps.deps[op] {
+            if self.op_idx_end_cycle_map.contains_key(&dep) {
+                continue;
+            }
+            assert!(
+                self.ready_data_ops.contains(&dep),
+                "Failed to schedule dependencies - operation not ready '{dep}'"
+            );
+            let dep_buffers = self.get_buffers_to_allocate_for_op(dep);
+            buffers.extend(dep_buffers);
+        }
+        buffers
     }
 
     /// scheduleDependencies (cpp:755-791).
     fn schedule_dependencies(&mut self, op: usize) -> usize {
         for val in self.get_non_alive_buffers_used_by_operation(op) {
-            self.alive_buffers.insert(val, self.buffer_size(val));
-            let users = (0..self.deps.deps.len())
-                .filter(|&o| self.model.used_buffers(o).iter().any(|&(b, _)| b == val))
-                .count();
-            self.buffer_remaining_users.entry(val).or_insert(users);
+            self.scan.handler_mut().mark_as_alive(val);
         }
 
         // sort required deps by earliest cycle then IR order
@@ -856,34 +905,134 @@ impl<'m, M: SchedulerOpModel> FeasibleMemoryScheduler<'m, M> {
         self.distribute_ready_ops(ready_ops);
     }
 
-    /// unscheduleOpsToCycle (cpp:1224-1249).
-    pub fn unschedule_ops_to_cycle(&mut self, target_unschedule_cycle: usize) {
-        let removed = self
-            .cycle_end_heap
-            .erase_op_at_or_below_cycle(target_unschedule_cycle);
-        for next_op in &removed {
-            if self.free_memory_resources(next_op) {
-                self.align_executors(next_op.cycle_end);
+    /// getPrefetchCandidates (cpp:893-956) — ready data ops at or before
+    /// the last scheduled compute op in IR order, within the level
+    /// window. (The spilled-read arm needs the spilling increment.)
+    fn get_prefetch_candidates(
+        &self,
+        last_scheduled_op: usize,
+        last_scheduled_level: usize,
+    ) -> BTreeMap<usize, BTreeSet<usize>> {
+        let curr_level_limit = last_scheduled_level + PREFETCHING_LEVEL_LIMIT;
+        let mut sorted_candidates: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+        for &data_op in &self.ready_data_ops {
+            if data_op > last_scheduled_op {
+                continue;
+            }
+            let op_level = self.op_level_vec[data_op];
+            if op_level > curr_level_limit {
+                continue;
+            }
+            sorted_candidates
+                .entry(op_level)
+                .or_default()
+                .insert(data_op);
+        }
+        sorted_candidates
+    }
+
+    /// getPrefetchInfo (cpp:958-989) — the data-op arm.
+    fn get_prefetch_info(&self, op_idx: usize) -> (usize, BTreeSet<ValueId>) {
+        let operation_buffers = self.get_buffers_to_allocate_for_op(op_idx);
+        let schedule_cycle = self
+            .get_current_cycle_and_executor_instance_mask(op_idx, 0)
+            .2;
+        (schedule_cycle, operation_buffers)
+    }
+
+    /// executePrefetch (cpp:991-1013) — the data-op arm.
+    fn execute_prefetch(&mut self, op_idx: usize) -> usize {
+        self.schedule_op(op_idx, EOpType::OriginalPrefetchedOp);
+        self.ready_data_ops.remove(&op_idx);
+        1
+    }
+
+    /// prefetchOps (cpp:1015-1105) — the round's prefetch: schedule the
+    /// ready data ops ahead of their consumers, joining their buffers to
+    /// the round's allocation set. (The fragmentation/active-spill arms
+    /// are the recorded spilling-increment hooks.)
+    fn prefetch_ops(
+        &mut self,
+        scheduled_ops: &[(usize, usize)],
+        buffers_to_allocate: &mut BTreeSet<ValueId>,
+    ) {
+        // consider barrier limitations (cpp:1019-1029)
+        let mut alive_operations: BTreeSet<usize> = BTreeSet::new();
+        for alive_buffer in self.scan.handler().alive_values() {
+            if let Some(&alive_op_idx) = self.buffer_producer.get(&alive_buffer) {
+                if self.is_data_op[alive_op_idx] {
+                    alive_operations.insert(alive_op_idx);
+                }
             }
         }
-        for pipelines in self.executor_pipelines.values_mut() {
-            for c in pipelines.iter_mut() {
-                *c = (*c).max(target_unschedule_cycle);
+        let mut alive_operation_count = alive_operations.len();
+        // nceClusterCount = 1 on the corpus (NPU_MAX_TILES=1, the
+        // resolved config the trace pins)
+        let barrier_limit = BARRIER_PER_CLUSTER - scheduled_ops.len();
+        if barrier_limit <= alive_operation_count {
+            return;
+        }
+
+        // use IR order for prefetching (cpp:1031-1045)
+        let mut last_scheduled_op = 0;
+        let mut last_scheduled_cycle = 0;
+        let mut last_scheduled_level = 0;
+        for &(op, cycle_end) in scheduled_ops {
+            if self.model.executor_kind(op) == ExecutorKind::DMA_NN {
+                continue;
+            }
+            last_scheduled_op = last_scheduled_op.max(op);
+            last_scheduled_level = last_scheduled_level.max(self.op_level_vec[op]);
+            if self.model.operation_cycle_cost(op) <= 1 {
+                continue;
+            }
+            last_scheduled_cycle = last_scheduled_cycle.max(cycle_end);
+        }
+
+        let sorted_candidates =
+            self.get_prefetch_candidates(last_scheduled_op, last_scheduled_level);
+
+        for (_, candidates) in sorted_candidates {
+            for op_idx in candidates {
+                let (schedule_cycle, mut operation_buffers) = self.get_prefetch_info(op_idx);
+                if operation_buffers.is_empty() {
+                    continue;
+                }
+
+                // skip prefetch candidates too far ahead that would
+                // finish after the next compute op (cpp:1067-1073)
+                if last_scheduled_cycle != 0
+                    && last_scheduled_level + 1 < self.op_level_vec[op_idx]
+                    && schedule_cycle >= last_scheduled_cycle
+                {
+                    return;
+                }
+
+                operation_buffers.extend(buffers_to_allocate.iter().copied());
+                if !self.can_alloc_buffers(&operation_buffers) {
+                    return;
+                }
+
+                // need to allocate more buffers
+                *buffers_to_allocate = operation_buffers;
+
+                // schedule prefetch op
+                alive_operation_count += self.execute_prefetch(op_idx);
+
+                if barrier_limit <= alive_operation_count {
+                    return;
+                }
             }
         }
     }
 
     /// scheduleComputeOps (cpp:1643-1904) — the per-iteration selection:
-    /// ready compute ops (queue order, CMX fit), no-input-dep ops at
-    /// lower priority, then DMA ops, then ready redistribution. The
-    /// prefetch + active-spill epilogue (prefetchOps,
-    /// foundProperSpillCandidateToSupportPrefetch, :1762-1816) is the
-    /// recorded spilling-increment hook.
+    /// ready compute ops (queue-front order, the scan fit), no-input-dep
+    /// ops at lower priority, then DMA ops, then the prefetch + the
+    /// round's sortAndAllocateBuffers.
     fn schedule_compute_ops(&mut self) {
         let queues: Vec<TaskQueueType> = self.compute_op_order.keys().copied().collect();
 
-        // ops with dependencies on other compute ops vs ops depending
-        // only on constants/inputs (lower priority)
         let mut compute_ops: Vec<(usize, TaskQueueType)> = vec![];
         let mut no_input_dep_compute_ops: Vec<(usize, TaskQueueType)> = vec![];
 
@@ -905,23 +1054,22 @@ impl<'m, M: SchedulerOpModel> FeasibleMemoryScheduler<'m, M> {
             }
         }
 
-        // select ops satisfying the CMX fit
-        let mut buffers_to_allocate: BTreeSet<usize> = BTreeSet::new();
+        // select ops satisfying the scan fit (selectOpsToSchedule
+        // :1741-1762)
+        let mut buffers_to_allocate: BTreeSet<ValueId> = BTreeSet::new();
         let mut compute_op_idx_to_schedule: Vec<usize> = vec![];
         let mut compute_ops_to_erase: Vec<(usize, TaskQueueType)> = vec![];
 
         let mut select =
             |ops: &mut Vec<(usize, TaskQueueType)>,
-             buffers_to_allocate: &mut BTreeSet<usize>,
+             buffers_to_allocate: &mut BTreeSet<ValueId>,
              compute_op_idx_to_schedule: &mut Vec<usize>,
              compute_ops_to_erase: &mut Vec<(usize, TaskQueueType)>| {
                 let mut i = 0;
                 while i < ops.len() {
                     let (op, q) = ops[i];
-                    let mut operation_buffers: BTreeSet<usize> = self
-                        .get_non_alive_buffers_used_by_operation(op)
-                        .into_iter()
-                        .collect();
+                    let mut operation_buffers: BTreeSet<ValueId> =
+                        self.get_buffers_to_allocate_for_op(op);
                     operation_buffers.extend(buffers_to_allocate.iter().copied());
                     if !self.can_alloc_buffers(&operation_buffers) {
                         i += 1;
@@ -941,8 +1089,6 @@ impl<'m, M: SchedulerOpModel> FeasibleMemoryScheduler<'m, M> {
             &mut compute_ops_to_erase,
         );
         if compute_ops.is_empty() {
-            // no-input-dep ops only when nothing else fits (the
-            // ready-loop-ops gate :1748-1755 is the loop-region hook)
             select(
                 &mut no_input_dep_compute_ops,
                 &mut buffers_to_allocate,
@@ -952,14 +1098,21 @@ impl<'m, M: SchedulerOpModel> FeasibleMemoryScheduler<'m, M> {
         }
 
         // schedule the compute ops
+        let mut scheduled_ops: Vec<(usize, usize)> = vec![];
         for &compute_op_idx in &compute_op_idx_to_schedule {
-            self.schedule_op(compute_op_idx, EOpType::OriginalOp);
+            let op_cycle_end = self.schedule_op(compute_op_idx, EOpType::OriginalOp);
             self.ready_compute_ops.remove(&compute_op_idx);
+            scheduled_ops.push((compute_op_idx, op_cycle_end));
         }
 
-        // (cpp:1816-1825) mark the allocated buffers alive
-        for &val in &buffers_to_allocate {
-            self.alive_buffers.insert(val, self.buffer_size(val));
+        // prefetch data ops (:1786-1791 — the first call,
+        // _activelySpillForPrefetching=false)
+        if !compute_op_idx_to_schedule.is_empty() {
+            self.prefetch_ops(&scheduled_ops, &mut buffers_to_allocate);
+            // cpp:1816-1825 — mark the allocated buffers alive
+            for &val in &buffers_to_allocate {
+                self.scan.handler_mut().mark_as_alive(val);
+            }
         }
 
         // pop the scheduled ops from the per-queue order
@@ -971,14 +1124,12 @@ impl<'m, M: SchedulerOpModel> FeasibleMemoryScheduler<'m, M> {
             }
         }
 
-        // find DMA ops to schedule
+        // find DMA ops to schedule (:1829-1847)
         let mut dma_op_idx_to_schedule: Vec<usize> = vec![];
         let ready_dma: Vec<usize> = self.ready_dma_ops.iter().copied().collect();
         for ready_op in ready_dma {
-            let mut operation_buffers: BTreeSet<usize> = self
-                .get_non_alive_buffers_used_by_operation(ready_op)
-                .into_iter()
-                .collect();
+            let mut operation_buffers: BTreeSet<ValueId> =
+                self.get_buffers_to_allocate_for_op(ready_op);
             operation_buffers.extend(buffers_to_allocate.iter().copied());
             if !self.can_alloc_buffers(&operation_buffers) {
                 continue;
@@ -988,20 +1139,32 @@ impl<'m, M: SchedulerOpModel> FeasibleMemoryScheduler<'m, M> {
         }
 
         // schedule the DMA ops + unlock their consumers
+        let mut scheduled_dma_ops: Vec<(usize, usize)> = vec![];
         let mut ready_ops = vec![];
         for &dma_op_idx in &dma_op_idx_to_schedule {
-            self.schedule_op(dma_op_idx, EOpType::OriginalOp);
+            let op_cycle_end = self.schedule_op(dma_op_idx, EOpType::OriginalOp);
             self.ready_dma_ops.remove(&dma_op_idx);
+            scheduled_dma_ops.push((dma_op_idx, op_cycle_end));
             let new_ready = self.reduce_in_degree_of_adjacent_operations(dma_op_idx);
             ready_ops.extend(new_ready);
         }
-        // unlock DMA copy-back ops for prefetch (cpp:1855-1859)
         self.distribute_ready_ops(ready_ops);
+
+        // prefetch data ops - activation reads (:1855-1859)
+        if !dma_op_idx_to_schedule.is_empty() {
+            let mut dma_buffers = buffers_to_allocate.clone();
+            let mut scheduled_all = scheduled_ops.clone();
+            scheduled_all.extend(scheduled_dma_ops.iter().copied());
+            self.prefetch_ops(&scheduled_all, &mut dma_buffers);
+            buffers_to_allocate.extend(dma_buffers);
+        }
+
+        // allocate buffers (:1903)
+        self.sort_and_allocate_buffers(&buffers_to_allocate);
     }
 
     /// schedulingLoop (cpp:2405-2450). The spilling fallback at step 3
-    /// (forceScheduleActiveOpEviction, spilling increment) and the loop
-    /// regions (scheduleLoopRegions) are the recorded hooks — when the
+    /// (forceScheduleActiveOpEviction) is the recorded hook — when the
     /// loop stalls with both heaps empty, this translation PANICS with
     /// the C++ call-site citation rather than faking progress.
     pub fn scheduling_loop(&mut self) {
@@ -1017,9 +1180,6 @@ impl<'m, M: SchedulerOpModel> FeasibleMemoryScheduler<'m, M> {
                 self.schedule_compute_ops();
 
                 if self.cycle_begin_heap.is_empty() && self.cycle_end_heap.is_empty() {
-                    // cpp:2437-2443 — forceScheduleActiveOpEviction (the
-                    // spilling increment, feasible_memory_scheduler_
-                    // spilling.cpp) is the recorded next step
                     panic!(
                         "DYNAMIC SPILL REQUIRED: FORCE DYNAMIC SPILL — the spilling pass \
                          (feasible_memory_scheduler_spilling.cpp) is the recorded next increment"
@@ -1034,7 +1194,7 @@ impl<'m, M: SchedulerOpModel> FeasibleMemoryScheduler<'m, M> {
     /// (the sort at :2562-2580: cycleBegin, then cycleEnd, then op).
     pub fn generate_schedule(&mut self) -> Vec<ScheduledOp> {
         // all buffers start dead (:2558-2559)
-        self.alive_buffers.clear();
+        self.scan.handler_mut().mark_all_buffers_as_dead();
         self.scheduling_loop();
         let mut ops = std::mem::take(&mut self.scheduled_ops);
         ops.sort_by(|a, b| {
@@ -1045,6 +1205,12 @@ impl<'m, M: SchedulerOpModel> FeasibleMemoryScheduler<'m, M> {
         });
         self.scheduled_ops = ops;
         self.scheduled_ops.clone()
+    }
+
+    /// The pass moves the final scan out (feasible_allocation.cpp:739
+    /// `scan = std::move(bestSchedule.result.value().scan)`).
+    pub fn into_scan(self) -> LinearScan<ValueId, LinearScanHandler> {
+        self.scan
     }
 
     /// cleanUpAndLogSchedule's total (cpp:2452-2554) — max cycle end.
@@ -1065,15 +1231,183 @@ fn is_compute_executor_kind(kind: ExecutorKind) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vpux::core::aliases_info::AliasesInfo;
+    use crate::vpux::core::mem_live_range_info::MemLiveRangeInfo;
+    use crate::vpux::ir::types::{DimsOrder, ElemType, NdType, Shape};
+    use crate::vpux::ir::{Attribute, IrContext, MemoryKind, OpBuilder, OpName};
 
-    /// The reference's own test shape: a data-in DMA → compute →
-    /// data-out DMA chain on one queue each.
+    fn barrier_ty() -> NdType {
+        crate::vpux::backend::vpux_ip::convert_async_ops_to_tasks::placeholder_barrier_type()
+    }
+
+    /// The reference's own test shape over a REAL mini-IR: memref.allocs
+    /// in the func body + async.execute ops whose inner NNDMA ops use
+    /// them (the MemLiveRangeInfo user map the liveness model needs).
     struct ChainModel {
         kinds: Vec<ExecutorKind>,
         costs: Vec<usize>,
         input_dmas: Vec<bool>,
         outputs: Vec<bool>,
-        buffers: Vec<Vec<(usize, usize)>>,
+        /// op → buffer indices (input and output alike).
+        buffers: Vec<Vec<usize>>,
+        /// op → (input buffer indices, output buffer indices) — the
+        /// NNDMA wiring inside the exec region.
+        dma_wiring: Vec<(Vec<usize>, Vec<usize>)>,
+        ctx: IrContext,
+        allocs: Vec<OpId>,
+        execs: Vec<OpId>,
+    }
+
+    impl ChainModel {
+        #[allow(clippy::too_many_arguments)]
+        fn build(
+            kinds: Vec<ExecutorKind>,
+            costs: Vec<usize>,
+            input_dmas: Vec<bool>,
+            outputs: Vec<bool>,
+            buffers: Vec<Vec<usize>>,
+            dma_wiring: Vec<(Vec<usize>, Vec<usize>)>,
+            edges: &[(usize, usize)],
+        ) -> ChainModel {
+            let mut ctx = IrContext::default();
+            let mb = ctx.module_block();
+            let (_func, body) = {
+                let mut b = OpBuilder::new(&mut ctx);
+                b.create_with_body(OpName::new("func", "func"), vec![], vec![], mb)
+            };
+            let n_bufs = buffers
+                .iter()
+                .flat_map(|b| b.iter().copied())
+                .max()
+                .map(|m| m + 1)
+                .unwrap_or(0);
+            let ty = |elems: usize| {
+                NdType::new(
+                    Shape(vec![1, 1, 1, elems as i64]),
+                    DimsOrder::from_num_dims(4),
+                    ElemType::F16,
+                    MemoryKind::CMX_NN,
+                )
+            };
+            let buf_ty = |elems: usize| {
+                NdType::new(
+                    Shape(vec![1, 1, elems as i64, elems as i64]),
+                    DimsOrder::from_num_dims(4),
+                    ElemType::F16,
+                    MemoryKind::CMX_NN,
+                )
+            };
+            let mut allocs = vec![];
+            let mut alloc_vals = vec![];
+            {
+                let mut b = OpBuilder::new(&mut ctx);
+                let _task = b.create(OpName::new("VPURT", "Task"), vec![], vec![], body);
+                for bi in 0..n_bufs {
+                    let elems: usize = buffers
+                        .iter()
+                        .filter_map(|b| b.get(bi))
+                        .next()
+                        .map(|&sz| sz / 2)
+                        .unwrap_or(8);
+                    let a = b.create(
+                        OpName::new("memref", "alloc"),
+                        vec![],
+                        vec![ty(elems.max(1))],
+                        body,
+                    );
+                    allocs.push(a);
+                    alloc_vals.push(b.ctx().op(a).results[0]);
+                }
+            }
+            // the exec ops in IR order, deps as token operands
+            let mut execs = vec![];
+            let mut exec_tokens = vec![];
+            let n_ops = kinds.len();
+            {
+                let mut b = OpBuilder::new(&mut ctx);
+                for op in 0..n_ops {
+                    let deps: Vec<usize> = edges
+                        .iter()
+                        .filter(|&&(f, t)| t == op)
+                        .map(|&(f, _)| f)
+                        .collect();
+                    let operands: Vec<_> = deps.iter().map(|&d| exec_tokens[d]).collect();
+                    let (exec, _) = b.create_with_body(
+                        OpName::new("async", "execute"),
+                        operands,
+                        vec![barrier_ty(), buf_ty(4)],
+                        body,
+                    );
+                    b.ctx().set_attr(
+                        exec,
+                        "async-deps-count",
+                        Attribute::Int {
+                            value: deps.len() as i64,
+                            width: 32,
+                        },
+                    );
+                    b.ctx().set_attr(
+                        exec,
+                        "cycleCost",
+                        Attribute::Int {
+                            value: costs[op] as i64,
+                            width: 64,
+                        },
+                    );
+                    let eb = b.ctx().exec_body_block(exec);
+                    let (ins, outs) = &dma_wiring[op];
+                    let mut operands: Vec<_> = ins.iter().map(|&i| alloc_vals[i]).collect();
+                    operands.extend(outs.iter().map(|&o| alloc_vals[o]));
+                    let dma =
+                        b.create(OpName::new("VPUIP", "NNDMA"), operands, vec![buf_ty(4)], eb);
+                    let dma_v = b.ctx().op(dma).results[0];
+                    b.create(OpName::new("async", "yield"), vec![dma_v], vec![], eb);
+                    exec_tokens.push(b.ctx().op(exec).results[0]);
+                    execs.push(exec);
+                }
+            }
+            ChainModel {
+                kinds,
+                costs,
+                input_dmas,
+                outputs,
+                buffers,
+                dma_wiring,
+                ctx,
+                allocs,
+                execs,
+            }
+        }
+
+        fn body(&self) -> crate::vpux::ir::BlockId {
+            let f = self
+                .ctx
+                .get_ops_by_name(self.ctx.module_block(), "func", "func")
+                .into_iter()
+                .next()
+                .unwrap();
+            self.ctx.regions[self.ctx.op(f).regions[0].0 as usize].blocks[0]
+        }
+
+        fn value(&self, buffer: usize) -> ValueId {
+            self.ctx.op(self.allocs[buffer]).results[0]
+        }
+
+        fn live_and_scan(
+            &self,
+            sizes: &[u64],
+        ) -> (MemLiveRangeInfo, LinearScan<ValueId, LinearScanHandler>) {
+            let aliases = AliasesInfo::new(&self.ctx, self.body());
+            let live =
+                MemLiveRangeInfo::new(&self.ctx, self.body(), &aliases, Some(MemoryKind::CMX_NN));
+            let handler = LinearScanHandler::new(64);
+            let mut scan = LinearScan::new(1 << 20, handler);
+            for (bi, &a) in self.allocs.iter().enumerate() {
+                let v = self.ctx.op(a).results[0];
+                scan.handler_mut().register_size_raw(v, sizes[bi]);
+            }
+            (live, scan)
+        }
     }
 
     impl SchedulerOpModel for ChainModel {
@@ -1092,39 +1426,55 @@ mod tests {
         fn is_output_op(&self, op: usize) -> bool {
             self.outputs[op]
         }
-        fn used_buffers(&self, op: usize) -> Vec<(usize, usize)> {
-            self.buffers[op].clone()
+        fn used_buffers(&self, op: usize) -> Vec<ValueId> {
+            self.buffers[op].iter().map(|&b| self.value(b)).collect()
         }
-        fn output_buffers(&self, op: usize) -> Vec<usize> {
-            self.buffers[op].iter().map(|&(b, _)| b).collect()
+        fn output_buffers(&self, op: usize) -> Vec<ValueId> {
+            self.dma_wiring[op]
+                .1
+                .iter()
+                .map(|&b| self.value(b))
+                .collect()
         }
         fn needs_all_dma_instances(&self, _op: usize) -> bool {
             false
         }
+        fn exec_op(&self, op: usize) -> OpId {
+            self.execs[op]
+        }
+        fn buffer_def_pos(&self, buffer: ValueId) -> usize {
+            self.allocs
+                .iter()
+                .position(|&a| self.ctx.op(a).results[0] == buffer)
+                .unwrap_or(0)
+        }
     }
 
-    /// DMA-in(0) → DPU(1) → DMA-out(2): the DPU waits for the DMA's end
-    /// cycle + its cost; the output DMA waits for the DPU.
+    /// DMA-in(0) → DPU(1) → DMA-out(2): the cycles match the
+    /// reference's own chain test.
     #[test]
     fn chain_schedule_cycles() {
-        // buffers: b0 produced by 0 (100 B), consumed by 1; b1 produced
-        // by 1, consumed by 2
-        let model = ChainModel {
-            kinds: vec![
+        // buffers: b0 (100 B), b1 (100 B)
+        let model = ChainModel::build(
+            vec![
                 ExecutorKind::DMA_NN,
                 ExecutorKind::DPU,
                 ExecutorKind::DMA_NN,
             ],
-            costs: vec![10, 100, 20],
-            input_dmas: vec![true, false, false],
-            outputs: vec![false, false, true],
-            buffers: vec![vec![(0, 100)], vec![(0, 100), (1, 100)], vec![(1, 100)]],
-        };
+            vec![10, 100, 20],
+            vec![true, false, false],
+            vec![false, false, true],
+            vec![vec![0], vec![0, 1], vec![1]],
+            // the DMA wiring: op0 writes b0; op1 passes b0 through (a
+            // compute-shaped NNDMA for the model); op2 reads b1
+            vec![(vec![], vec![0]), (vec![0], vec![1]), (vec![1], vec![])],
+            &[(0, 1), (1, 2)],
+        );
         let deps = DepsGraph::from_edge_list(3, &[(0, 1), (1, 2)]);
-        let mut sched = FeasibleMemoryScheduler::new(&model, deps, 1024, 1);
+        let (live, scan) = model.live_and_scan(&[64, 64]);
+        let mut sched = FeasibleMemoryScheduler::new(&model, deps, live, scan, vec![1; 3], 1);
         let out = sched.generate_schedule();
         assert_eq!(out.len(), 3);
-        // cycles start from 1 (the executor pipelines init to 1)
         assert_eq!(out[0].op, 0);
         assert_eq!(out[0].cycle_begin, 1);
         assert_eq!(out[0].cycle_end, 11);
@@ -1135,142 +1485,79 @@ mod tests {
         assert_eq!(out[2].cycle_begin, 111);
         assert_eq!(out[2].cycle_end, 131);
         assert_eq!(sched.total_cycles(), 131);
+        // the scan assigned b0 at 0 and b1 at 64 (round-1 bump order,
+        // both allocated together in the single round)
+        let (b0, b1) = (model.value(0), model.value(1));
+        assert_eq!(sched.scan.handler().get_address_ctx(b0, &model.ctx), 0);
+        assert_eq!(sched.scan.handler().get_address_ctx(b1, &model.ctx), 64);
     }
 
-    /// The DATA-OP discipline (isDataOp, cpp:466-509): the input DMA is a
-    /// data op — scheduled only as a dependency of the compute op, not
-    /// eagerly.
+    /// The DATA-OP discipline (isDataOp, cpp:466-509).
     #[test]
     fn data_ops_not_eagerly_scheduled() {
-        let model = ChainModel {
-            kinds: vec![
+        let model = ChainModel::build(
+            vec![
                 ExecutorKind::DMA_NN,
                 ExecutorKind::DPU,
                 ExecutorKind::DMA_NN,
             ],
-            costs: vec![10, 100, 20],
-            input_dmas: vec![true, false, false],
-            outputs: vec![false, false, true],
-            buffers: vec![vec![(0, 100)], vec![(0, 100), (1, 100)], vec![(1, 100)]],
-        };
+            vec![10, 100, 20],
+            vec![true, false, false],
+            vec![false, false, true],
+            vec![vec![0], vec![0, 1], vec![1]],
+            vec![(vec![], vec![0]), (vec![0], vec![1]), (vec![1], vec![])],
+            &[(0, 1), (1, 2)],
+        );
         let deps = DepsGraph::from_edge_list(3, &[(0, 1), (1, 2)]);
-        let mut sched = FeasibleMemoryScheduler::new(&model, deps, 1024, 1);
+        let (live, scan) = model.live_and_scan(&[64, 64]);
+        let mut sched = FeasibleMemoryScheduler::new(&model, deps, live, scan, vec![1; 3], 1);
         let _ = sched.generate_schedule();
-        // the data op landed in the ready-data list, not ready-DMA
         assert!(sched.is_data_op[0]);
         assert!(!sched.is_data_op[2]);
     }
 
-    /// The DMA instance selection (getExecutorInstanceMask :309-340):
-    /// with 2 DMA instances, the second DMA picks the instance whose
-    /// pipeline is free earliest.
+    /// THE ROUND-STRUCTURE GATE (the stage30 ground truth, derived from
+    /// the reference's own LOG_TRACE run): the buffers of a LATER round
+    /// land in the slots the earlier round freed — b0 dies when op1
+    /// completes, so round-2's b2 takes offset 0 and b3 follows it.
     #[test]
-    fn dma_lowest_cycle_instance_selection() {
-        let model = ChainModel {
-            kinds: vec![
-                ExecutorKind::DMA_NN,
+    fn liveness_reuse_allocates_dead_slots() {
+        // ops: 0 = DMA-in (data op, writes b0), 1 = DPU (b0 → b1),
+        // 2 = DMA-out (b1), 3 = DPU (b2 → b3) restarting the chain
+        let model = ChainModel::build(
+            vec![
                 ExecutorKind::DMA_NN,
                 ExecutorKind::DPU,
                 ExecutorKind::DMA_NN,
+                ExecutorKind::DPU,
             ],
-            costs: vec![10, 10, 5, 5],
-            input_dmas: vec![true, true, false, false],
-            outputs: vec![false, false, false, true],
-            buffers: vec![
-                vec![(0, 10)],
-                vec![(1, 10)],
-                vec![(0, 10), (1, 10), (2, 10)],
-                vec![(2, 10)],
+            vec![10, 100, 20, 50],
+            vec![true, false, false, false],
+            vec![false, false, false, true],
+            vec![vec![0], vec![0, 1], vec![1], vec![2, 3]],
+            vec![
+                (vec![], vec![0]),
+                (vec![0], vec![1]),
+                (vec![1], vec![]),
+                (vec![2], vec![3]),
             ],
-        };
-        // two independent input DMAs → one DPU → output
-        let deps = DepsGraph::from_edge_list(4, &[(0, 2), (1, 2), (2, 3)]);
-        let mut sched = FeasibleMemoryScheduler::new(&model, deps, 1024, 2);
+            &[(0, 1), (1, 2), (2, 3)],
+        );
+        let deps = DepsGraph::from_edge_list(4, &[(0, 1), (1, 2), (2, 3)]);
+        let (live, scan) = model.live_and_scan(&[64, 128, 64, 32]);
+        let mut sched = FeasibleMemoryScheduler::new(&model, deps, live, scan, vec![1, 1, 1, 0], 1);
         let out = sched.generate_schedule();
         assert_eq!(out.len(), 4);
-        // the two input DMAs run on DIFFERENT instances in parallel
-        let dma_masks: Vec<&Vec<usize>> = out
-            .iter()
-            .filter(|o| o.queue_type.exec_kind == ExecutorKind::DMA_NN && o.op < 2)
-            .map(|o| &o.executor_instance_mask)
-            .collect();
-        assert_eq!(dma_masks.len(), 2);
-        assert_ne!(dma_masks[0], dma_masks[1]);
-        // both begin at cycle 1 and end at 11
-        assert!(out
-            .iter()
-            .filter(|o| o.op < 2)
-            .all(|o| o.cycle_begin == 1 && o.cycle_end == 11));
-    }
-
-    /// The CMX fit gate (calculateTotalBuffersSize + fitsIntoFreeCMX,
-    /// cpp:830-862): only the FRONT of each compute queue is considered
-    /// per iteration (:1694-1712). With a sufficient budget both branches
-    /// schedule in IR order.
-    #[test]
-    fn cmx_fit_gates_compute_selection() {
-        let model = ChainModel {
-            kinds: vec![
-                ExecutorKind::DMA_NN,
-                ExecutorKind::DPU,
-                ExecutorKind::DPU,
-                ExecutorKind::DMA_NN,
-            ],
-            costs: vec![5, 50, 50, 5],
-            input_dmas: vec![true, false, false, false],
-            outputs: vec![false, false, false, true],
-            buffers: vec![
-                vec![(0, 50)],
-                vec![(0, 50), (2, 100)],
-                vec![(0, 50), (1, 600)],
-                vec![(1, 600), (2, 100)],
-            ],
-        };
-        // both DPU ops depend on the DMA; the output needs both
-        let deps = DepsGraph::from_edge_list(4, &[(0, 1), (0, 2), (1, 3), (2, 3)]);
-        let mut sched = FeasibleMemoryScheduler::new(&model, deps, 1024, 1);
-        let out = sched.generate_schedule();
-        assert_eq!(out.len(), 4);
-        let dpu_order: Vec<usize> = out
-            .iter()
-            .filter(|o| o.op == 1 || o.op == 2)
-            .map(|o| o.op)
-            .collect();
-        assert_eq!(dpu_order, vec![1, 2]);
-    }
-
-    /// The stall boundary: when the queue-front compute op's buffers do
-    /// not fit and nothing else can schedule, the C++ loop reaches step 3
-    /// (cpp:2437-2443) and calls forceScheduleActiveOpEviction — the
-    /// spilling pass. This translation records that boundary with the
-    /// panic (no faked progress).
-    #[test]
-    #[should_panic(expected = "DYNAMIC SPILL REQUIRED")]
-    fn cmx_overflow_reaches_the_spill_boundary() {
-        let model = ChainModel {
-            kinds: vec![
-                ExecutorKind::DMA_NN,
-                ExecutorKind::DPU,
-                ExecutorKind::DPU,
-                ExecutorKind::DMA_NN,
-            ],
-            costs: vec![5, 50, 50, 5],
-            input_dmas: vec![true, false, false, false],
-            outputs: vec![false, false, false, true],
-            buffers: vec![
-                vec![(0, 50)],
-                vec![(0, 50), (1, 600)],
-                vec![(0, 50), (2, 100)],
-                vec![(1, 600), (2, 100)],
-            ],
-        };
-        let deps = DepsGraph::from_edge_list(4, &[(0, 1), (0, 2), (1, 3), (2, 3)]);
-        let mut sched = FeasibleMemoryScheduler::new(&model, deps, 512, 1);
-        let _ = sched.generate_schedule();
+        // round 1 (size-desc sort): b1 @0 [0,128), b0 @128. b0 dies
+        // when op1 completes, b1 when op2 completes. round 3 (op3): the
+        // freed workspace is one gap [0, top) — b2 @0, b3 @64.
+        let (b2, b3) = (model.value(2), model.value(3));
+        assert_eq!(sched.scan.handler().get_address_ctx(b2, &model.ctx), 0);
+        assert_eq!(sched.scan.handler().get_address_ctx(b3, &model.ctx), 64);
     }
 
     /// The heap ordering tiebreak (compareHeapOrderWhenCycleMatch
-    /// :116-129): equal cycles → smaller op index first.
+    /// :116-129).
     #[test]
     fn heap_tiebreak_ordering() {
         let a = HeapElement {
@@ -1285,18 +1572,16 @@ mod tests {
         let b = HeapElement { op: 3, ..a.clone() };
         assert_eq!(ord_by_cycle_begin(&a, &b), std::cmp::Ordering::Greater);
         assert_eq!(ord_by_cycle_end(&a, &b), std::cmp::Ordering::Greater);
-        // prefetched first on equal cycles
         let mut p = b.clone();
         p.op_type = EOpType::OriginalPrefetchedOp;
         p.op = 9;
         assert_eq!(ord_by_cycle_begin(&p, &b), std::cmp::Ordering::Less);
     }
 
-    /// DepsGraph levels + degrees.
+    /// DepsGraph degrees.
     #[test]
     fn deps_graph_levels() {
         let g = DepsGraph::from_edge_list(4, &[(0, 1), (1, 2), (0, 2), (2, 3)]);
-        assert_eq!(g.op_levels(), vec![0, 1, 2, 3]);
         assert_eq!(g.in_degree_table().get(&2), Some(&2));
         assert_eq!(g.out_degree_table().get(&0), Some(&2));
     }

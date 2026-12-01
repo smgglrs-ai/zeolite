@@ -58,6 +58,11 @@ struct Op {
     chunk: usize,
 }
 
+// GQA/ZDEC2 RECONCILE (stage30-mnist5): the SchedulerOpModel trait now
+// carries ValueId buffers + the exec-op/IR-position queries (the
+// LinearScan-integrated scheduler); the synthetic FFN region backs onto
+// a real mini-IR (memref.allocs + async.execute/NNDMA bodies) so the
+// MemLiveRangeInfo liveness and the scan sizes are real.
 struct FfnModel {
     ops: Vec<Op>,
     /// cycle costs — fill 100 (weight DMA), up/down 1000 (the GEMM
@@ -65,8 +70,16 @@ struct FfnModel {
     /// recorded boundary); the RATIO compute >> DMA is what shapes the
     /// pipeline.
     costs: Vec<usize>,
-    buffers: Vec<Vec<(usize, usize)>>,
-    out_buffers: Vec<Vec<usize>>,
+    /// op -> (input buffer ids, output buffer ids)
+    buffers: Vec<(Vec<usize>, Vec<usize>)>,
+    /// buffer id -> byte size
+    buf_sizes: std::collections::HashMap<usize, usize>,
+    /// scan-registered sizes for alloc values outside buf_sizes (the
+    /// DMA sink stand-in)
+    scan_sizes: std::collections::HashMap<zeolite::vpux::ir::ValueId, u64>,
+    ctx: zeolite::vpux::ir::IrContext,
+    allocs: std::collections::HashMap<usize, zeolite::vpux::ir::OpId>,
+    execs: Vec<zeolite::vpux::ir::OpId>,
 }
 
 fn build_ops() -> (FfnModel, DepsGraph, Vec<(usize, usize)>) {
@@ -131,14 +144,185 @@ fn build_ops() -> (FfnModel, DepsGraph, Vec<(usize, usize)>) {
         })
         .collect();
 
-    let model = FfnModel {
-        ops,
-        costs,
-        buffers,
-        out_buffers,
-    };
+    // the IR backing: one memref.alloc per distinct buffer id, one
+    // async.execute per op with an NNDMA body wiring the buffers
+    let mut buf_sizes = std::collections::HashMap::new();
+    let mut io = vec![(vec![], vec![]); ops.len()];
+    for i in 0..CHUNKS {
+        let f = fill_of[i];
+        let slot = 100 + (i % 2);
+        buf_sizes.insert(slot, 32 * 1024);
+        buf_sizes.insert(200 + i, 16 * 1024);
+        io[f] = (vec![], vec![slot]);
+        io[f + 1] = (vec![slot], vec![200 + i]);
+        io[f + 2] = (vec![200 + i], vec![200 + i]); // sw in-place
+        io[f + 3] = (vec![200 + i], vec![300]);
+    }
+    buf_sizes.insert(300, 16 * 1024);
+    io[out_op] = (vec![300], vec![]);
+
+    let model = FfnModel::build_ir(ops, costs, io, buf_sizes, Default::default());
     let deps = DepsGraph::from_edge_list(model.ops.len(), &edges);
     (model, deps, edges)
+}
+
+impl FfnModel {
+    fn build_ir(
+        ops: Vec<Op>,
+        costs: Vec<usize>,
+        io: Vec<(Vec<usize>, Vec<usize>)>,
+        buf_sizes: std::collections::HashMap<usize, usize>,
+        mut scan_sizes: std::collections::HashMap<zeolite::vpux::ir::ValueId, u64>,
+    ) -> FfnModel {
+        use zeolite::vpux::ir::types::MemoryKind;
+        use zeolite::vpux::ir::types::{DimsOrder, ElemType, NdType, Shape};
+        use zeolite::vpux::ir::{Attribute, OpBuilder, OpName};
+        let mut ctx = zeolite::vpux::ir::IrContext::default();
+        let mb = ctx.module_block();
+        let (_func, body) = {
+            let mut b = OpBuilder::new(&mut ctx);
+            b.create_with_body(OpName::new("func", "func"), vec![], vec![], mb)
+        };
+        let ty = |elems: usize| {
+            NdType::new(
+                Shape(vec![1, 1, 1, elems as i64]),
+                DimsOrder::from_num_dims(4),
+                ElemType::F16,
+                MemoryKind::CMX_NN,
+            )
+        };
+        let barrier_ty =
+            zeolite::vpux::backend::vpux_ip::convert_async_ops_to_tasks::placeholder_barrier_type();
+        let mut allocs = std::collections::HashMap::new();
+        let mut alloc_vals = std::collections::HashMap::new();
+        // the network-out DMA's sink: a small CMX stand-in buffer (the
+        // CMX-filtered alias analysis covers the DMA result's chain)
+        let sink_val;
+        {
+            let mut b = OpBuilder::new(&mut ctx);
+            let _task = b.create(OpName::new("VPURT", "Task"), vec![], vec![], body);
+            let sink = b.create(OpName::new("memref", "alloc"), vec![], vec![ty(32)], body);
+            sink_val = b.ctx().op(sink).results[0];
+            scan_sizes.insert(sink_val, 64);
+            let mut ids: Vec<_> = buf_sizes.keys().copied().collect();
+            ids.sort();
+            for id in ids {
+                let elems = (buf_sizes[&id] / 2).max(1);
+                let a = b.create(
+                    OpName::new("memref", "alloc"),
+                    vec![],
+                    vec![ty(elems)],
+                    body,
+                );
+                allocs.insert(id, a);
+                alloc_vals.insert(id, b.ctx().op(a).results[0]);
+            }
+        }
+        let mut execs = vec![];
+        {
+            let mut b = OpBuilder::new(&mut ctx);
+            for (op_idx, (ins, outs)) in io.iter().enumerate() {
+                let (exec, _) = b.create_with_body(
+                    OpName::new("async", "execute"),
+                    vec![],
+                    vec![barrier_ty.clone(), ty(4)],
+                    body,
+                );
+                b.ctx().set_attr(
+                    exec,
+                    "async-deps-count",
+                    Attribute::Int {
+                        value: 0,
+                        width: 32,
+                    },
+                );
+                b.ctx().set_attr(
+                    exec,
+                    "cycleCost",
+                    Attribute::Int {
+                        value: costs[op_idx] as i64,
+                        width: 64,
+                    },
+                );
+                let eb = b.ctx().exec_body_block(exec);
+                let mut operands: Vec<_> = ins.iter().map(|&i| alloc_vals[&i]).collect();
+                operands.extend(outs.iter().map(|&o| alloc_vals[&o]));
+                if operands.is_empty() {
+                    unreachable!();
+                }
+                if outs.is_empty() {
+                    // the network-out DMA writes a DDR sink (outside the
+                    // CMX liveness — the NNDMA shape needs an output)
+                    operands.push(sink_val);
+                }
+                let dma = b.create(OpName::new("VPUIP", "NNDMA"), operands, vec![ty(4)], eb);
+                let dma_v = b.ctx().op(dma).results[0];
+                b.create(OpName::new("async", "yield"), vec![dma_v], vec![], eb);
+                execs.push(exec);
+            }
+        }
+        FfnModel {
+            ops,
+            costs,
+            buffers: io,
+            buf_sizes,
+            scan_sizes,
+            ctx,
+            allocs,
+            execs,
+        }
+    }
+
+    fn value(&self, buf: usize) -> zeolite::vpux::ir::ValueId {
+        self.ctx.op(self.allocs[&buf]).results[0]
+    }
+
+    fn body(&self) -> zeolite::vpux::ir::BlockId {
+        let f = self
+            .ctx
+            .get_ops_by_name(self.ctx.module_block(), "func", "func")
+            .into_iter()
+            .next()
+            .unwrap();
+        self.ctx.regions[self.ctx.op(f).regions[0].0 as usize].blocks[0]
+    }
+
+    /// The liveness + scan pair the scheduler ctor takes.
+    fn live_and_scan(
+        &self,
+    ) -> (
+        zeolite::vpux::core::mem_live_range_info::MemLiveRangeInfo,
+        zeolite::vpux::core::linear_scan::LinearScan<
+            zeolite::vpux::ir::ValueId,
+            zeolite::vpux::core::linear_scan::LinearScanHandler,
+        >,
+    ) {
+        use zeolite::vpux::ir::types::MemoryKind;
+        let block = self.body();
+        let aliases = zeolite::vpux::core::aliases_info::AliasesInfo::with_mem_kind(
+            &self.ctx,
+            block,
+            Some(MemoryKind::CMX_NN),
+        );
+        let live = zeolite::vpux::core::mem_live_range_info::MemLiveRangeInfo::new(
+            &self.ctx,
+            block,
+            &aliases,
+            Some(MemoryKind::CMX_NN),
+        );
+        let handler = zeolite::vpux::core::linear_scan::LinearScanHandler::new(64);
+        let mut scan = zeolite::vpux::core::linear_scan::LinearScan::new(64 << 20, handler);
+        for (id, &a) in &self.allocs {
+            let v = self.ctx.op(a).results[0];
+            if let Some(&sz) = self.scan_sizes.get(&v) {
+                scan.handler_mut().register_size_raw(v, sz);
+            } else {
+                scan.handler_mut()
+                    .register_size_raw(v, *self.buf_sizes.get(id).unwrap() as u64);
+            }
+        }
+        (live, scan)
+    }
 }
 
 impl SchedulerOpModel for FfnModel {
@@ -161,14 +345,32 @@ impl SchedulerOpModel for FfnModel {
     fn is_output_op(&self, op: usize) -> bool {
         self.ops[op].kind == OpKind::Out
     }
-    fn used_buffers(&self, op: usize) -> Vec<(usize, usize)> {
-        self.buffers[op].clone()
+    fn used_buffers(&self, op: usize) -> Vec<zeolite::vpux::ir::ValueId> {
+        // getUsedBuffers is a SET (the in-place ops list their buffer on
+        // both sides)
+        let (ins, outs) = &self.buffers[op];
+        let mut seen = std::collections::HashSet::new();
+        ins.iter()
+            .chain(outs.iter())
+            .filter(|b| seen.insert(*b))
+            .map(|&b| self.value(b))
+            .collect()
     }
-    fn output_buffers(&self, op: usize) -> Vec<usize> {
-        self.out_buffers[op].clone()
+    fn output_buffers(&self, op: usize) -> Vec<zeolite::vpux::ir::ValueId> {
+        self.buffers[op].1.iter().map(|&b| self.value(b)).collect()
     }
     fn needs_all_dma_instances(&self, _op: usize) -> bool {
         false
+    }
+    fn exec_op(&self, op: usize) -> zeolite::vpux::ir::OpId {
+        self.execs[op]
+    }
+    fn buffer_def_pos(&self, buffer: zeolite::vpux::ir::ValueId) -> usize {
+        self.allocs
+            .values()
+            .find(|&&a| self.ctx.op(a).results[0] == buffer)
+            .map(|&a| self.ctx.op_index_in_block(a))
+            .unwrap_or(0)
     }
 }
 
@@ -353,7 +555,10 @@ fn ffn_region_scheduler_geometry() {
         deps: deps.deps.clone(),
         consumers: deps.consumers.clone(),
     };
-    let mut sched = FeasibleMemoryScheduler::new(&model, deps_copy, 4 * 1024 * 1024, 1);
+    let (live, scan) = model.live_and_scan();
+    let num_ops = model.ops.len();
+    let out_deg: Vec<usize> = (0..num_ops).map(|i| deps_copy.consumers[i].len()).collect();
+    let mut sched = FeasibleMemoryScheduler::new(&model, deps_copy, live, scan, out_deg, 1);
     let out = sched.generate_schedule();
     assert_eq!(out.len(), num_ops);
 

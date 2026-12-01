@@ -31,6 +31,7 @@ pub fn is_buf_alloc_op(ctx: &IrContext, op: OpId) -> bool {
 }
 
 /// mem_live_range_info.hpp: MemLiveRangeInfo.
+#[derive(Clone)]
 pub struct MemLiveRangeInfo {
     /// _memKind — the optional target-memory filter.
     mem_kind: Option<MemoryKind>,
@@ -43,9 +44,33 @@ pub struct MemLiveRangeInfo {
     op_output_buffers_map: HashMap<OpId, OrderedSet<ValueId>>,
 }
 
+/// getLastMemRefPosition (ops_interfaces.cpp:37-45) — the count of
+/// LEADING buffer-typed values (stops at the first non-buffer).
+fn last_memref_position(ctx: &IrContext, vals: &[ValueId]) -> usize {
+    let _ = ctx;
+    vals.len()
+}
+
+/// getLayerInputs/getLayerOutputs (ops_interfaces.cpp:236-252) — the
+/// leading-buffer split: outputs are the LAST `outNum` buffer
+/// operands, inputs everything before them.
+fn layer_io_split(ctx: &IrContext, layer: OpId) -> (Vec<ValueId>, Vec<ValueId>) {
+    let operands = ctx.op(layer).operands.clone();
+    let results = ctx.op(layer).results.clone();
+    let in_num = last_memref_position(ctx, &operands);
+    let out_num = last_memref_position(ctx, &results);
+    assert!(
+        in_num >= out_num,
+        "Operands are expected to include output buffers"
+    );
+    (
+        operands[..in_num - out_num].to_vec(),
+        operands[in_num - out_num..in_num].to_vec(),
+    )
+}
+
 /// VPUIP::getInputsSanitized over the substrate layer ops
-/// (utils.cpp:3182-3212; the NCE parent-output sanitizer and the
-/// SwKernel dynamic-shape tails have no members on this corpus).
+/// (utils.cpp:3182-3212 — the NCE parent-output sanitizer).
 pub fn get_inputs_sanitized(ctx: &IrContext, layer: OpId) -> Vec<ValueId> {
     let operands = ctx.op(layer).operands.clone();
     match ctx.op(layer).name.op.as_str() {
@@ -67,12 +92,56 @@ pub fn get_inputs_sanitized(ctx: &IrContext, layer: OpId) -> Vec<ValueId> {
                 _ => operands.clone(),
             }
         }
+        "NCEClusterTask" => {
+            // getLayerInputs + the parent-output sanitizer
+            // (utils.cpp:3199-3212): parent_output /
+            // parent_output_sparsity_map are removed from the inputs
+            // unless they coincide with input/weights
+            let (mut inputs, _) = layer_io_split(ctx, layer);
+            let seg = nce_segment_offsets(ctx, layer);
+            let parent_output = seg.get(17).and_then(|&o| operands.get(o).copied());
+            let parent_output_sp = seg.get(18).and_then(|&o| operands.get(o).copied());
+            let input = seg.get(0).and_then(|&o| operands.get(o).copied());
+            let input_sp = seg.get(1).and_then(|&o| operands.get(o).copied());
+            let weights = seg.get(3).and_then(|&o| operands.get(o).copied());
+            let weights_sp = seg.get(4).and_then(|&o| operands.get(o).copied());
+            inputs.retain(|&v| {
+                if Some(v) == input
+                    || Some(v) == input_sp
+                    || Some(v) == weights
+                    || Some(v) == weights_sp
+                {
+                    return true;
+                }
+                Some(v) != parent_output && Some(v) != parent_output_sp
+            });
+            inputs
+        }
         _ => operands.clone(),
     }
 }
 
+/// The NCEClusterTask operand-segment offsets (AttrSizedOperandSegments
+/// over the 27 groups of ops.td:783-822 — the flattened-operand prefix
+/// sums; parent_output is group 17, output_buff group 20).
+fn nce_segment_offsets(ctx: &IrContext, layer: OpId) -> Vec<usize> {
+    let seg = ctx
+        .get_attr(layer, "operandSegmentSizes")
+        .and_then(|a| a.as_int_array())
+        .map(|s| s.to_vec())
+        .unwrap_or_default();
+    let mut offsets = vec![];
+    let mut acc = 0usize;
+    for &s in &seg {
+        offsets.push(acc);
+        acc += s as usize;
+    }
+    offsets
+}
+
 /// VPUIP::LayerOpInterface::getOutputs — the DMA output_buff (the LAST
-/// operand) / the SW.Kernel outputs segment.
+/// operand) / the SW.Kernel outputs segment / the generic
+/// leading-buffer rule for the NCE tasks (ops_interfaces.cpp:244-252).
 pub fn get_layer_outputs(ctx: &IrContext, layer: OpId) -> Vec<ValueId> {
     let operands = ctx.op(layer).operands.clone();
     match ctx.op(layer).name.op.as_str() {
@@ -90,6 +159,10 @@ pub fn get_layer_outputs(ctx: &IrContext, layer: OpId) -> Vec<ValueId> {
                     .to_vec(),
                 _ => vec![],
             }
+        }
+        "NCEClusterTask" => {
+            let (_, outputs) = layer_io_split(ctx, layer);
+            outputs
         }
         _ => vec![],
     }

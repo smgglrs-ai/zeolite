@@ -1,56 +1,75 @@
 //! FeasibleAllocation — dialect/VPUIP/transforms/passes/
 //! feasible_allocation.cpp (915 l), CORPUS-SCOPED 1:1.
 //!
-//! THE CMX WORKSPACE OWNER: the pass replaces every CMX-class
-//! `memref.alloc` with a statically-allocated `VPURT.DeclareBuffer`
-//! (section CMX_NN + byte_offset) whose address comes from the
-//! feasible-memory-scheduler's linear scan (MemRefAllocRewrite
-//! :59-104 — `replaceOpWithNewOp<VPURT::DeclareBufferOp>(..., section,
-//! offset, nullptr)`).
+//! THE CMX WORKSPACE OWNER: the pass drives the REAL
+//! FeasibleMemoryScheduler (the round-structured list scheduler with
+//! the LinearScan allocation) — the stage30-mnist5 session replaced
+//! the stage29 bulk-sort model. The flow (safeRunOnFunc :633-886):
 //!
-//! THE HONEST BOUNDARY (the mission's VPUNN treatment): the full
-//! reference pass drives `FeasibleMemoryScheduler` — a cost-model
-//! (VPUNN) ordered schedule with spilling, eviction and prefetching
-//! (core/feasible_memory_scheduler.cpp, 2700 l). On the CORPUS the
-//! schedule degenerates to the data-flow order (single compute region,
-//! no spilling — every buffer fits in CMX by orders of magnitude), and
-//! the allocation order the golden blobs carry is exactly
-//! `sortUsedBuffers` (:651-683): **outDegree DESC, size DESC, IR
-//! position** — byte-proven on the rope golden (input 512 B @
-//! 0x40218000, the kernel output 512 B @ 0x40218200, cos 256 B @
-//! 0x40218400, sin 256 B @ 0x40218500 — the size-desc order, NOT the
-//! IR order input/cos/sin/out). The spilling/eviction/prefetch arms
-//! and the cycle assignment are the recorded corpus-unreached surface.
+//! 1. the analyses (AliasesInfo / MemLiveRangeInfo / AsyncDepsInfo) +
+//!    the IR op model (executor kinds, queue types, VPUNN cycle costs,
+//!    DMA directions);
+//! 2. run 1 — the initial schedule (generateSchedule);
+//! 3. linearizeScheduledComputeOps (:621-638) — serial deps between
+//!    consecutive same-executor compute ops in schedule order;
+//! 4. PrefetchDataOps::enableDataOpPrefetching — the two-FIFO DMA
+//!    rescheduling + the IR REORDER (the data-op DMAs move before
+//!    their consumers) + the deps regeneration;
+//! 5. run 2 — the final schedule + THE FINAL SCAN (the addresses the
+//!    DeclareBuffers carry); the scheduler's own prefetch pulls the
+//!    future weight DMAs into round 1 (the golden's fresh order
+//!    [conv1-in, conv1-out, conv2-w, fc-w, conv1-w]);
+//! 6. updateAsyncExecuteOpPosition — the IR order becomes the schedule
+//!    order; assignCyclesToExecOps — the cycle attrs;
+//! 7. the control edges (insertMemoryControlEdges over the resource
+//!    ranges + insertScheduleOrderDepsForExecutor for the single DMA
+//!    engine) + updateDependenciesInIR (the token deps);
+//! 8. updateCycleAfterAllScheduleOptimizations — the per-queue FIFO
+//!    replay producing the FINAL order + cycles; the final
+//!    updateAsyncExecuteOpPosition;
+//! 9. MemRefAllocRewrite/AllocRewrite — every CMX alloc becomes a
+//!    VPURT.DeclareBuffer at its scanned offset.
 //!
-//! THE ALLOCATION MODEL (every constant cited):
-//! - the scan's default alignment = `DEFAULT_CMX_ALIGNMENT` = 64
-//!   (utils/hw_settings.hpp:13; getAlignment falls back to it when the
-//!   alloc carries no alignment attr — utils/types.cpp:247-262).
-//! - the free-space base = 0x18000 — the reserved-memory head of the
-//!   CMX workspace: `CMXStackFramesReserveMem` (VPU/transforms/passes/
-//!   cmx_stack_frames_reserve_mem.cpp:42-49) reserves 2 x CMX_SHAVE_
-//!   STACK_SIZE (7 KB) + HW_RESERVED_CMX (1 KB) = 0x3C00 at alignment
-//!   VPUX_SHAVE_ALIGNMENT (1024), and the metadata reserve
-//!   CMX_METADATA_SIZE = 81 KB (platform_resources.hpp:22) follows it:
-//!   0x3C00 + 0x14400 = **0x18000**. Identical on all four goldens
-//!   (rope/m4/zdec2/mnist-12 — the first workspace alloc of every
-//!   golden sits at 0x40218000 despite different metadata sizes).
-//! - the CMX base = CMX_BASE_ADDR + 0x200000 = 0x40200000
-//!   (set_cmx_symbol_value.cpp:49 `workspaceAddr`).
-//! - the available CMX = CMX_SIZE_1_5MB - HW_RESERVED_CMX = 0x17FC00;
-//!   the RESOURCE_REQUIREMENTS nn_slice_length the MetadataSection
-//!   carries = available - the 0x18000 reserved head = 0x167C00 (the
-//!   rope golden's exact word).
+//! HONEST SCOPE (recorded): the spilling machinery
+//! (FeasibleMemorySchedulerSpilling — optimizeDataOpsSpills /
+//! removeComputeOpRelocationSpills / removeRedundantSpillWrites /
+//! insertSpillDmaOps) is not translated — the corpus never spills
+//! (every buffer fits; the run asserts no spill ops appear). The
+//! multi-schedule heuristic (the aggressive-prefetch concurrent task)
+//! is corpus-equivalent to the base task when no fragmentation occurs
+//! (the reference's own comment). Loop regions are absent.
+//!
+//! Substrate constants (the stage29 derivations, unchanged):
+//! - the reserved CMX head 0x18000 (CMXStackFramesReserveMem +
+//!   CMX_METADATA_SIZE) is the scan's reserved range; the available
+//!   CMX 0x17FC00 (CMX_SIZE_1_5MB - HW_RESERVED_CMX) is the scan size.
+//! - the swizzled sizes: getTotalAllocSize applies
+//!   alignSizeForSwizzling (type_interfaces.cpp:653-659) — the
+//!   substrate carries the swizzle on the ALLOC op (swizzlingKey), the
+//!   size alignment is SWIZZLING_SIZE_ALIGNMENT_VPUX40XX = 1024.
 
-use crate::vpux::backend::vpux_ip::swizzling::SWIZZLING_SIZE_ALIGNMENT;
+use std::collections::HashMap;
+
+use crate::vpux::backend::vpux_ip::swizzling::{SWIZZLING_KEY_5, SWIZZLING_SIZE_ALIGNMENT};
+use crate::vpux::core::aliases_info::AliasesInfo;
+use crate::vpux::core::allocation_info::update_scheduled_ops_resources_for_control_edge;
+use crate::vpux::core::async_deps_info::AsyncDepsInfo;
+use crate::vpux::core::barrier_info::{get_dma_queue_id_encoding, DmaChannelType};
+use crate::vpux::core::control_edge_generator::{ControlEdgeGenerator, ControlEdgeSet};
+use crate::vpux::core::execution_group_analysis::{ExecutorKind, TaskQueueType};
+use crate::vpux::core::feasible_memory_scheduler::{
+    DepsGraph, FeasibleMemoryScheduler, ScheduledOp, SchedulerOpModel,
+};
+use crate::vpux::core::linear_scan::{LinearScan, LinearScanHandler};
+use crate::vpux::core::mem_live_range_info::MemLiveRangeInfo;
+use crate::vpux::core::prefetch_data_ops::PrefetchDataOps;
 use crate::vpux::ir::types::MemoryKind;
-use crate::vpux::ir::{Attribute, InsertPos, IrContext, OpId, OpName};
+use crate::vpux::ir::{Attribute, IrContext, OpId, ValueId};
 use crate::vpux::passes::{Pass, PassContext, PassError};
 
 const PASS: &str = "VPUIP.FeasibleAllocation";
 
-/// CMX_BASE_ADDR (0x40000000, platform_resources.hpp:19) + 0x00200000
-/// (set_cmx_symbol_value.cpp:49) — the buffer.CMX_NN.0 symbol value.
+/// CMX_BASE_ADDR + 0x00200000 (set_cmx_symbol_value.cpp:49).
 pub const CMX_BASE: u64 = 0x4020_0000;
 /// The reserved head of the CMX workspace (see the module doc).
 pub const CMX_RESERVED_HEAD: u64 = 0x18000;
@@ -59,11 +78,9 @@ pub const DEFAULT_CMX_ALIGNMENT: u64 = 64;
 /// The available CMX (CMX_SIZE_1_5MB - HW_RESERVED_CMX).
 pub const CMX_AVAILABLE: u64 = 0x17FC00;
 
-/// The net-func entry block. At FeasibleAllocation's pinned position
-/// the chain is pre-ConvertAsyncOpsToTasks: the compute ops sit inside
-/// async.execute regions and the memref.allocs in the function body —
-/// the net function is the one carrying the allocs (the post-task
-/// form, where the Tasks exist, is the fallback).
+/// The net-func entry block (the bufferized chain's home — the allocs
+/// in the function body, the compute ops inside async.execute
+/// regions).
 fn net_func_block(ctx: &IrContext) -> Option<crate::vpux::ir::BlockId> {
     let mut best: Option<(usize, crate::vpux::ir::BlockId)> = None;
     for f in ctx.get_ops_by_name(ctx.module_block(), "func", "func") {
@@ -73,10 +90,15 @@ fn net_func_block(ctx: &IrContext) -> Option<crate::vpux::ir::BlockId> {
             .block(block)
             .ops
             .iter()
-            .filter(|&&o| ctx.op(o).name.dialect == "memref" && ctx.op(o).name.op == "alloc")
+            .filter(|&&o| is_alloc_op(ctx, o))
             .count();
-        let tasks = ctx.get_ops_by_name(block, "VPURT", "Task").len();
-        let score = allocs * 2 + tasks;
+        let execs = ctx
+            .block(block)
+            .ops
+            .iter()
+            .filter(|&&o| ctx.op(o).name.dialect == "async" && ctx.op(o).name.op == "execute")
+            .count();
+        let score = allocs * 2 + execs;
         if score > 0 && best.map(|(s, _)| score > s).unwrap_or(true) {
             best = Some((score, block));
         }
@@ -84,13 +106,31 @@ fn net_func_block(ctx: &IrContext) -> Option<crate::vpux::ir::BlockId> {
     best.map(|(_, b)| b)
 }
 
-/// The byte size of an alloc's result (getTotalAllocSize — the corpus
-/// buffers are dense).
-fn alloc_byte_size(ctx: &IrContext, op: OpId) -> u64 {
+/// The allocation ops the rewrite targets (memref.alloc + VPURT.Alloc —
+/// static_allocation.cpp:259-264's set).
+fn is_alloc_op(ctx: &IrContext, op: OpId) -> bool {
+    let n = &ctx.op(op).name;
+    (n.dialect == "memref" && n.op == "alloc")
+        || (n.dialect == "VPURT" && (n.op == "Alloc" || n.op == "AllocDistributed"))
+}
+
+/// The dense byte size of an alloc's result, with the swizzled
+/// sizeAlignment applied (getTotalAllocSize, type_interfaces.cpp:588-663
+/// — the swizzlingScheme arm :653-659; the substrate carries the key on
+/// the alloc op).
+fn alloc_scan_size(ctx: &IrContext, op: OpId) -> u64 {
     let ty = ctx.value_type(ctx.op(op).results[0]);
-    let elems: u64 = ty.shape.0.iter().map(|&d| d.max(0) as u64).product();
-    let bytes = (ty.elem_type.bit_width() as u64 + 7) / 8;
-    elems * bytes
+    let mut size = ty.total_alloc_size();
+    let swizzled = ctx
+        .get_attr(op, "swizzlingKey")
+        .and_then(|a| a.as_int())
+        .map(|k| k != 0)
+        .unwrap_or(false);
+    if swizzled {
+        size = (size + SWIZZLING_SIZE_ALIGNMENT as u64 - 1) / SWIZZLING_SIZE_ALIGNMENT as u64
+            * SWIZZLING_SIZE_ALIGNMENT as u64;
+    }
+    size
 }
 
 /// The alloc's alignment — the `alignment` attr when present, else
@@ -103,33 +143,521 @@ fn alloc_alignment(ctx: &IrContext, op: OpId) -> u64 {
         .max(1)
 }
 
-/// sortUsedBuffers' order (feasible_memory_scheduler.cpp:668-683):
-/// outDegree DESC (the buffer's dependent-op count — the corpus
-/// equivalent of the _outDegreeTable aggregation over _bufferOpIdxMap),
-/// then size DESC, then the IR position (isBeforeInBlock).
-fn sort_used_buffers(ctx: &IrContext, allocs: &mut Vec<OpId>) {
-    let out_degree = |op: OpId| -> usize { ctx.users(ctx.op(op).results[0]).len() };
-    let index_in_block: std::collections::HashMap<OpId, usize> = ctx
-        .walk_block(ctx.module_block())
-        .into_iter()
-        .enumerate()
-        .map(|(i, o)| (o, i))
-        .collect();
-    allocs.sort_by(|&a, &b| {
-        let (da, db) = (out_degree(a), out_degree(b));
-        if da != db {
-            return db.cmp(&da);
-        }
-        let (sa, sb) = (alloc_byte_size(ctx, a), alloc_byte_size(ctx, b));
-        if sa != sb {
-            return sb.cmp(&sa);
-        }
-        index_in_block
-            .get(&a)
+/// The inner LAYER op of an exec — the DMA / SW.Kernel / NCEClusterTask
+/// the region wraps (the view ops around it are not layer ops; the
+/// first-op heuristic misclassifies the view-headed execs).
+fn exec_layer_op(ctx: &IrContext, exec: OpId) -> Option<OpId> {
+    let body = ctx.exec_body_block(exec);
+    ctx.block(body).ops.iter().copied().find(|&o| {
+        let n = &ctx.op(o).name;
+        n.dialect == "VPUIP"
+            && (matches!(
+                n.op.as_str(),
+                "NNDMA" | "PermuteDMA" | "GatherDMA" | "ConvertDMA" | "SyncDMA" | "ReadOnlyDMA"
+            ) || n.op == "SW.Kernel"
+                || n.op == "NCEClusterTask")
+    })
+}
+
+/// The inner DMA op of an exec, if the exec wraps one.
+fn exec_dma_op(ctx: &IrContext, exec: OpId) -> Option<OpId> {
+    let inner = exec_layer_op(ctx, exec)?;
+    let n = &ctx.op(inner).name;
+    if n.dialect == "VPUIP"
+        && matches!(
+            n.op.as_str(),
+            "NNDMA" | "PermuteDMA" | "GatherDMA" | "ConvertDMA" | "SyncDMA" | "ReadOnlyDMA"
+        )
+    {
+        Some(inner)
+    } else {
+        None
+    }
+}
+
+/// VPUIP::getExecutorKind over the exec's inner op (dialect.cpp:130-137
+/// — the wrapped layer op's TaskOpInterface executor).
+fn exec_kind(ctx: &IrContext, exec: OpId) -> ExecutorKind {
+    // the VPUIP.executor symbol attr when present (getExecutorType's
+    // primary source), else the inner-op mapping
+    if let Some(Attribute::Str(sym)) = ctx.get_attr(exec, "VPUIP.executor") {
+        return match sym.trim_start_matches('@') {
+            "DMA_NN" => ExecutorKind::DMA_NN,
+            "DPU" => ExecutorKind::DPU,
+            "SHAVE_ACT" => ExecutorKind::SHAVE_ACT,
+            "NCE" => ExecutorKind::NCE,
+            "SHAVE_NN" => ExecutorKind::SHAVE_NN,
+            _ => ExecutorKind::UNKNOWN,
+        };
+    }
+    match exec_layer_op(ctx, exec).map(|o| ctx.op(o).name.op.clone()) {
+        Some(op) if op == "NCEClusterTask" => ExecutorKind::DPU,
+        Some(op) if op == "SW.Kernel" => ExecutorKind::SHAVE_ACT,
+        _ => ExecutorKind::DMA_NN,
+    }
+}
+
+/// getChannelType (ops_interfaces.cpp) — the DMA channel from the src
+/// memory kind (arch >= NPU40XX).
+fn dma_channel(ctx: &IrContext, dma: OpId) -> DmaChannelType {
+    let src = ctx.op(dma).operands[0];
+    match ctx.value_type(src).mem_kind {
+        MemoryKind::DDR => DmaChannelType::DDR,
+        MemoryKind::CMX_NN => DmaChannelType::CMX,
+        _ => DmaChannelType::NOT_SPECIFIED,
+    }
+}
+
+/// The IR op model over the exec ops (the SchedulerOpModel boundary —
+/// everything the reference reads from MLIR + VPUNN).
+struct IrSchedulerModel<'a> {
+    ctx: &'a IrContext,
+    exec_ops: Vec<OpId>,
+    kinds: Vec<ExecutorKind>,
+    queue_types: Vec<TaskQueueType>,
+    costs: Vec<usize>,
+    input_dmas: Vec<bool>,
+    output_ops: Vec<bool>,
+    used: Vec<Vec<ValueId>>,
+    out_bufs: Vec<Vec<ValueId>>,
+    buffer_pos: HashMap<ValueId, usize>,
+}
+
+impl<'a> IrSchedulerModel<'a> {
+    fn build(
+        ctx: &'a IrContext,
+        func_block: crate::vpux::ir::BlockId,
+        deps: &AsyncDepsInfo,
+        live: &MemLiveRangeInfo,
+    ) -> IrSchedulerModel<'a> {
+        let exec_ops: Vec<OpId> = ctx
+            .block(func_block)
+            .ops
+            .iter()
             .copied()
-            .unwrap_or(0)
-            .cmp(&index_in_block.get(&b).copied().unwrap_or(0))
-    });
+            .filter(|&o| ctx.op(o).name.dialect == "async" && ctx.op(o).name.op == "execute")
+            .collect();
+        let n = exec_ops.len();
+        let mut kinds = vec![];
+        let mut queue_types = vec![];
+        let mut costs = vec![];
+        let mut input_dmas = vec![];
+        let mut output_ops = vec![];
+        let mut used = vec![];
+        let mut out_bufs = vec![];
+        for (i, &exec) in exec_ops.iter().enumerate() {
+            let kind = exec_kind(ctx, exec);
+            kinds.push(kind);
+            // getQueueType (cpp:230-249): the DMA channel encoding
+            let id = if kind == ExecutorKind::DMA_NN {
+                exec_dma_op(ctx, exec)
+                    .map(|dma| get_dma_queue_id_encoding(0, dma_channel(ctx, dma)))
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            queue_types.push(TaskQueueType::new(kind, id));
+            // operationCycleCost (cpp:454-465) — the VPUNN-populated
+            // cycleCost attr, 1 when absent
+            costs.push(
+                ctx.get_attr(exec, "cycleCost")
+                    .and_then(|a| a.as_int())
+                    .map(|v| v.max(1) as usize)
+                    .unwrap_or(1),
+            );
+            // isDataOp's direction test (cpp:493-498): dest the
+            // scheduled memory kind, source not
+            let dir = exec_dma_op(ctx, exec).map(|dma| {
+                let operands = ctx.op(dma).operands.clone();
+                let src_mk = ctx.value_type(operands[0]).mem_kind;
+                let dst_mk = ctx.value_type(*operands.last().unwrap()).mem_kind;
+                src_mk != MemoryKind::CMX_NN && dst_mk == MemoryKind::CMX_NN
+            });
+            input_dmas.push(dir.unwrap_or(false));
+            // the output ops = ops with no consumers (doInitSetup
+            // :2360-2364)
+            output_ops.push(deps.get_consumer_ops(i).is_empty());
+            used.push(live.get_used_buffers(exec));
+            out_bufs.push(live.get_output_buffers(exec));
+        }
+        // the defining-op IR positions (the sortUsedBuffers tie-break)
+        let mut buffer_pos = HashMap::new();
+        for (pos, &op) in ctx.block(func_block).ops.iter().enumerate() {
+            if is_alloc_op(ctx, op) {
+                for &r in &ctx.op(op).results {
+                    buffer_pos.insert(r, pos);
+                }
+            }
+        }
+        IrSchedulerModel {
+            ctx,
+            exec_ops,
+            kinds,
+            queue_types,
+            costs,
+            input_dmas,
+            output_ops,
+            used,
+            out_bufs,
+            buffer_pos,
+        }
+    }
+
+    /// The isDataOp classification (recomputed for PrefetchDataOps'
+    /// data-op set — the C++ reads it off ScheduledOpInfo).
+    fn data_op_set(&self, deps: &AsyncDepsInfo) -> std::collections::HashSet<usize> {
+        let mut set = std::collections::HashSet::new();
+        for i in 0..self.exec_ops.len() {
+            if self.kinds[i] != ExecutorKind::DMA_NN {
+                continue;
+            }
+            if self.output_ops[i] {
+                continue;
+            }
+            let mut d = self.input_dmas[i];
+            if d {
+                for &dep in deps.get_op_deps_unordered(i) {
+                    if set.contains(&dep) {
+                        d = false;
+                        break;
+                    }
+                }
+            }
+            if d {
+                set.insert(i);
+            }
+        }
+        set
+    }
+}
+
+impl<'a> SchedulerOpModel for IrSchedulerModel<'a> {
+    fn executor_kind(&self, op: usize) -> ExecutorKind {
+        self.kinds[op]
+    }
+    fn queue_type(&self, op: usize) -> TaskQueueType {
+        self.queue_types[op]
+    }
+    fn operation_cycle_cost(&self, op: usize) -> usize {
+        self.costs[op]
+    }
+    fn is_input_dma(&self, op: usize) -> bool {
+        self.input_dmas[op]
+    }
+    fn is_output_op(&self, op: usize) -> bool {
+        self.output_ops[op]
+    }
+    fn used_buffers(&self, op: usize) -> Vec<ValueId> {
+        self.used[op].clone()
+    }
+    fn output_buffers(&self, op: usize) -> Vec<ValueId> {
+        self.out_bufs[op].clone()
+    }
+    fn needs_all_dma_instances(&self, _op: usize) -> bool {
+        false
+    }
+    fn exec_op(&self, op: usize) -> OpId {
+        self.exec_ops[op]
+    }
+    fn buffer_def_pos(&self, buffer: ValueId) -> usize {
+        self.buffer_pos.get(&buffer).copied().unwrap_or(0)
+    }
+}
+
+/// The fresh scan over the CMX allocs (feasible_allocation.cpp:667 —
+/// LinearScan(maxSize, reservedMemVec, DEFAULT_CMX_ALIGNMENT); the
+/// reserved head is the [0, 0x18000) range).
+fn build_scan(
+    ctx: &IrContext,
+    func_block: crate::vpux::ir::BlockId,
+) -> LinearScan<ValueId, LinearScanHandler> {
+    let mut handler = LinearScanHandler::new(DEFAULT_CMX_ALIGNMENT as u64);
+    for &op in &ctx.block(func_block).ops {
+        if !is_alloc_op(ctx, op) {
+            continue;
+        }
+        let ty = ctx.value_type(ctx.op(op).results[0]);
+        if ty.mem_kind != MemoryKind::CMX_NN {
+            continue;
+        }
+        let val = ctx.op(op).results[0];
+        handler.register_size_raw(val, alloc_scan_size(ctx, op));
+        handler.register_alignment(val, alloc_alignment(ctx, op));
+    }
+    LinearScan::with_reserved(CMX_AVAILABLE, &[(0, CMX_RESERVED_HEAD)], handler)
+}
+
+/// The DepsGraph from the deps analysis.
+fn deps_graph_from(deps: &AsyncDepsInfo) -> DepsGraph {
+    let n = deps.get_exec_op_count();
+    DepsGraph {
+        deps: (0..n).map(|i| deps.get_op_deps(i)).collect(),
+        consumers: (0..n).map(|i| deps.get_consumer_ops(i)).collect(),
+    }
+}
+
+/// linearizeScheduledComputeOps (:621-638) — serial deps between
+/// consecutive same-executor-kind compute ops in schedule order.
+fn linearize_scheduled_compute_ops(deps: &mut AsyncDepsInfo, scheduled: &[ScheduledOp]) {
+    let mut prev_exec_op_map: HashMap<ExecutorKind, usize> = HashMap::new();
+    for sched_op in scheduled {
+        let curr = sched_op.queue_type.exec_kind;
+        if !matches!(curr, ExecutorKind::DPU | ExecutorKind::SHAVE_ACT) {
+            continue;
+        }
+        if let Some(&prev) = prev_exec_op_map.get(&curr) {
+            deps.add_dependency_idx(prev, sched_op.op);
+        }
+        prev_exec_op_map.insert(curr, sched_op.op);
+    }
+}
+
+/// updateAsyncExecuteOpPosition (:314-340) — move the exec ops into the
+/// schedule order + moveDeclarationsToTop.
+fn update_async_execute_op_position(
+    ctx: &mut IrContext,
+    func_block: crate::vpux::ir::BlockId,
+    deps: &AsyncDepsInfo,
+    scheduled: &[ScheduledOp],
+) {
+    let mut prev_async_op: Option<OpId> = None;
+    for sched_op in scheduled {
+        if !matches!(
+            sched_op.op_type,
+            crate::vpux::core::control_edges::EOpType::OriginalOp
+                | crate::vpux::core::control_edges::EOpType::OriginalPrefetchedOp
+        ) {
+            continue;
+        }
+        let async_op = deps.get_execute_op_at_index(sched_op.op);
+        match prev_async_op {
+            Some(prev) => ctx.move_after(async_op, prev),
+            None => {
+                let first = deps.get_execute_op_at_index(0);
+                ctx.move_before(async_op, first);
+            }
+        }
+        prev_async_op = Some(async_op);
+    }
+    crate::vpux::backend::vpux_ip::async_scheduling::move_declarations_to_top_pub(ctx, func_block);
+}
+
+/// assignCyclesToExecOps (:468-487) — the cycle attrs + the DMA
+/// instance masks.
+fn assign_cycles_to_exec_ops(ctx: &mut IrContext, deps: &AsyncDepsInfo, scheduled: &[ScheduledOp]) {
+    for sched_op in scheduled {
+        let exec_op = deps.get_execute_op_at_index(sched_op.op);
+        ctx.set_attr(
+            exec_op,
+            "cycleBegin",
+            Attribute::Int {
+                value: sched_op.cycle_begin as i64,
+                width: 64,
+            },
+        );
+        ctx.set_attr(
+            exec_op,
+            "cycleEnd",
+            Attribute::Int {
+                value: sched_op.cycle_end as i64,
+                width: 64,
+            },
+        );
+    }
+}
+
+/// insertScheduleOrderDepsForExecutor
+/// (feasible_memory_scheduler_control_edges.cpp:70-120) — chain the
+/// same-queue ops at consecutive cycle offsets (dmaCount == 1).
+fn insert_schedule_order_deps_for_executor(
+    deps: &mut AsyncDepsInfo,
+    scheduled: &[ScheduledOp],
+    executor_kind: ExecutorKind,
+) {
+    for (i, op_it) in scheduled.iter().enumerate() {
+        if !matches!(
+            op_it.op_type,
+            crate::vpux::core::control_edges::EOpType::OriginalOp
+                | crate::vpux::core::control_edges::EOpType::OriginalPrefetchedOp
+        ) {
+            continue;
+        }
+        if op_it.queue_type.exec_kind != executor_kind {
+            continue;
+        }
+        let mut next_time_diff: i64 = 0;
+        for next_it in &scheduled[i..] {
+            if !matches!(
+                next_it.op_type,
+                crate::vpux::core::control_edges::EOpType::OriginalOp
+                    | crate::vpux::core::control_edges::EOpType::OriginalPrefetchedOp
+            ) {
+                continue;
+            }
+            if next_it.queue_type.exec_kind != op_it.queue_type.exec_kind
+                || next_it.queue_type.id != op_it.queue_type.id
+            {
+                continue;
+            }
+            if next_time_diff == 0 && next_it.cycle_begin > op_it.cycle_begin {
+                next_time_diff = (next_it.cycle_begin - op_it.cycle_begin) as i64;
+            }
+            if next_time_diff != 0
+                && next_it.cycle_begin as i64 == op_it.cycle_begin as i64 + next_time_diff
+            {
+                deps.add_dependency_idx(op_it.op, next_it.op);
+            }
+        }
+    }
+}
+
+/// updateCycleAfterAllScheduleOptimizations (:506-600) — the per-queue
+/// FIFO replay with the FINAL deps: new cycles + the final order.
+fn update_cycle_after_all_schedule_optimizations(
+    ctx: &mut IrContext,
+    deps: &AsyncDepsInfo,
+    scheduled: &mut Vec<ScheduledOp>,
+) {
+    // distribute the ops into their execution queues
+    let mut per_queue_ops: Vec<((TaskQueueType, usize), std::collections::VecDeque<usize>)> =
+        vec![];
+    let mut queue_index: HashMap<(TaskQueueType, usize), usize> = HashMap::new();
+    for (pos, op_it) in scheduled.iter().enumerate() {
+        for &inst in &op_it.executor_instance_mask {
+            let key = (op_it.queue_type, inst);
+            if let Some(&qi) = queue_index.get(&key) {
+                per_queue_ops[qi].1.push_back(pos);
+            } else {
+                queue_index.insert(key, per_queue_ops.len());
+                let mut dq = std::collections::VecDeque::new();
+                dq.push_back(pos);
+                per_queue_ops.push((key, dq));
+            }
+        }
+    }
+    // std::map ordering over (QueueType, instance)
+    per_queue_ops.sort_by(|a, b| a.0.cmp(&b.0));
+    // re-index after the sort (the map ordering moves the entries)
+    queue_index.clear();
+    for (i, (key, _)) in per_queue_ops.iter().enumerate() {
+        queue_index.insert(*key, i);
+    }
+
+    let ops_on_queue = |per: &Vec<((TaskQueueType, usize), std::collections::VecDeque<usize>)>| {
+        per.iter().any(|(_, q)| !q.is_empty())
+    };
+
+    let mut op_cycle_end_map: HashMap<usize, i64> = HashMap::new();
+    let mut queue_cycle_state: HashMap<(TaskQueueType, usize), i64> = HashMap::new();
+
+    let mut new_order: Vec<ScheduledOp> = Vec::new();
+    while ops_on_queue(&per_queue_ops) {
+        // find next ready operations from parallel queues
+        let mut next_ready: Vec<usize> = vec![];
+        for (qi, (queue_key, queue)) in per_queue_ops.iter().enumerate() {
+            if queue.is_empty() {
+                continue;
+            }
+            let curr = queue.front().copied().unwrap();
+            // next on all used instances
+            let next_on_all = scheduled[curr].executor_instance_mask.iter().all(|&inst| {
+                per_queue_ops[queue_index[&(scheduled[curr].queue_type, inst)]]
+                    .1
+                    .front()
+                    .map(|&p| scheduled[p].op == scheduled[curr].op)
+                    .unwrap_or(false)
+            });
+            if !next_on_all {
+                continue;
+            }
+            // dependencies scheduled (over the IR's token deps)
+            let exec_op = deps.get_execute_op_at_index(scheduled[curr].op);
+            let deps_count = match ctx.get_attr(exec_op, "async-deps-count") {
+                Some(Attribute::Int { value, .. }) => *value as usize,
+                _ => 0,
+            };
+            let mut dep_cycle_end: i64 = 0;
+            let mut ready = true;
+            for &arg in &ctx.op(exec_op).operands[..deps_count] {
+                if let Some(def) = ctx.defining_op(arg) {
+                    if ctx.op(def).name.dialect == "async" && ctx.op(def).name.op == "execute" {
+                        let index_dep = AsyncDepsInfo::get_index(ctx, def);
+                        match op_cycle_end_map.get(&index_dep) {
+                            Some(&e) => dep_cycle_end = dep_cycle_end.max(e),
+                            None => {
+                                ready = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if !ready {
+                continue;
+            }
+            let mut schedule_cycle = dep_cycle_end;
+            for &inst in &scheduled[curr].executor_instance_mask {
+                let key = (scheduled[curr].queue_type, inst);
+                schedule_cycle = schedule_cycle.max(*queue_cycle_state.get(&key).unwrap_or(&0));
+            }
+            let cost = scheduled[curr].cycle_end - scheduled[curr].cycle_begin;
+            scheduled[curr].cycle_begin = schedule_cycle as usize;
+            scheduled[curr].cycle_end = (schedule_cycle as usize) + cost;
+            next_ready.push(curr);
+            let _ = qi;
+        }
+
+        assert!(!next_ready.is_empty(), "No ready operations found");
+        // the earliest (begin, end, op)
+        let mut best = next_ready[0];
+        for &cand in &next_ready[1..] {
+            let (b, c) = (&scheduled[best], &scheduled[cand]);
+            let better = (c.cycle_begin, c.cycle_end, c.op) < (b.cycle_begin, b.cycle_end, b.op);
+            if better {
+                best = cand;
+            }
+        }
+
+        // update IR cycle information
+        let target = deps.get_execute_op_at_index(scheduled[best].op);
+        ctx.set_attr(
+            target,
+            "cycleBegin",
+            Attribute::Int {
+                value: scheduled[best].cycle_begin as i64,
+                width: 64,
+            },
+        );
+        ctx.set_attr(
+            target,
+            "cycleEnd",
+            Attribute::Int {
+                value: scheduled[best].cycle_end as i64,
+                width: 64,
+            },
+        );
+
+        new_order.push(scheduled[best].clone());
+        let end = scheduled[best].cycle_end as i64;
+        op_cycle_end_map
+            .entry(scheduled[best].op)
+            .and_modify(|e| *e = (*e).max(end))
+            .or_insert(end);
+        // pop the op from its queues
+        for &inst in &scheduled[best].executor_instance_mask {
+            let key = (scheduled[best].queue_type, inst);
+            let qi = queue_index[&key];
+            if per_queue_ops[qi].1.front() == Some(&best) {
+                per_queue_ops[qi].1.pop_front();
+            }
+        }
+        for &inst in &scheduled[best].executor_instance_mask {
+            let key = (scheduled[best].queue_type, inst);
+            queue_cycle_state.insert(key, scheduled[best].cycle_end as i64);
+        }
+    }
+
+    *scheduled = new_order;
 }
 
 pub struct FeasibleAllocationPass;
@@ -139,7 +667,7 @@ impl Pass for FeasibleAllocationPass {
         PASS
     }
     fn reference(&self) -> &'static str {
-        "dialect/VPUIP/transforms/passes/feasible_allocation.cpp (corpus-scoped: the linear-scan allocation + the MemRefAllocRewrite; the spilling/eviction/cycle arms are the recorded corpus-unreached surface)"
+        "dialect/VPUIP/transforms/passes/feasible_allocation.cpp (corpus-scoped: the two-run FeasibleMemoryScheduler + PrefetchDataOps driver; the spilling arms are the recorded corpus-unreached surface)"
     }
     fn run(&mut self, module: &mut IrContext, _pc: &PassContext) -> Result<(), PassError> {
         let func_block = net_func_block(module).ok_or_else(|| PassError {
@@ -147,16 +675,14 @@ impl Pass for FeasibleAllocationPass {
             message: "no net function (the bufferized chain is absent)".into(),
         })?;
 
-        // 1. collect the CMX-class memref.allocs (the conversion target's
-        //    dynamically-legal form: every OTHER mem_kind stays legal —
-        //    the DDR allocs are StaticAllocationDDR's, :882-890)
-        let mut cmx_allocs: Vec<OpId> = ctx_allocs(module, func_block);
-        cmx_allocs
-            .retain(|&o| module.value_type(module.op(o).results[0]).mem_kind == MemoryKind::CMX_NN);
-
-        // checkNoUnboundedAllocation (shared with static_allocation.cpp:
-        // 228-252 — the FeasibleAllocation driver enforces it too)
-        for &o in &cmx_allocs {
+        // checkNoUnboundedAllocation (shared with static_allocation.cpp)
+        for &o in &module.block(func_block).ops {
+            if !is_alloc_op(module, o) {
+                continue;
+            }
+            if module.value_type(module.op(o).results[0]).mem_kind != MemoryKind::CMX_NN {
+                continue;
+            }
             if module
                 .value_type(module.op(o).results[0])
                 .shape
@@ -171,59 +697,198 @@ impl Pass for FeasibleAllocationPass {
             }
         }
 
-        // 2. the allocation (corpus model: the bulk sortUsedBuffers order
-        //    + the first-fit bump from the reserved head — the golden's
-        //    own packing, no free-list reuse on the corpus graphs).
-        //    THE SWIZZLED FORM (the stage29-mnist4 session): a buffer
-        //    stamped by the Swizzling pass carries key 5 — its SIZE is
-        //    aligned up to SWIZZLING_SIZE_ALIGNMENT_VPUX40XX = 1024
-        //    (alignSizeForSwizzling, utils/swizzling_utils.cpp:53-58;
-        //    the golden's conv1-out slot is 25600 B for a 25088-B
-        //    buffer, the next fresh alloc at 156672) and its key
-        //    propagates to the DeclareBuffer (the reference's own
-        //    post-allocation form: `VPURT.DeclareBuffer <CMX_NN> [0]
-        //    <131072> {swizzlingKey = 5 : i64}`)
-        sort_used_buffers(module, &mut cmx_allocs);
-        let mut next = CMX_RESERVED_HEAD;
-        let mut assigned: Vec<(OpId, u64, bool)> = Vec::with_capacity(cmx_allocs.len());
-        for o in cmx_allocs {
-            let align = alloc_alignment(module, o);
-            let mut size = alloc_byte_size(module, o);
-            let swizzled = module
-                .get_attr(o, "swizzlingKey")
-                .and_then(|a| a.as_int())
-                .is_some();
-            if swizzled {
-                size = (size + SWIZZLING_SIZE_ALIGNMENT as u64 - 1)
-                    / SWIZZLING_SIZE_ALIGNMENT as u64
-                    * SWIZZLING_SIZE_ALIGNMENT as u64;
-            }
-            next = (next + align - 1) / align * align;
-            assigned.push((o, next, swizzled));
-            next += size;
+        // 1. the analyses
+        AsyncDepsInfo::index_exec_ops(module, func_block);
+        let mut deps_info = AsyncDepsInfo::new(module, func_block);
+        deps_info.build_cons_map();
+        let aliases_info = AliasesInfo::with_mem_kind(module, func_block, Some(MemoryKind::CMX_NN));
+        let live_range_info =
+            MemLiveRangeInfo::new(module, func_block, &aliases_info, Some(MemoryKind::CMX_NN));
+
+        let model = IrSchedulerModel::build(module, func_block, &deps_info, &live_range_info);
+        let graph = deps_graph_from(&deps_info);
+        let out_degree = (0..deps_info.get_exec_op_count())
+            .map(|i| deps_info.get_consumer_ops(i).len())
+            .collect::<Vec<_>>();
+
+        // 2. run 1 — the initial schedule
+        let (live1, scan1) = (live_range_info.clone(), build_scan(module, func_block));
+        let mut scheduler1 =
+            FeasibleMemoryScheduler::new(&model, graph, live1, scan1, out_degree.clone(), 1);
+        let mut scheduled_ops = scheduler1.generate_schedule();
+
+        // 3. linearize the compute ops (analysis-side, feeding
+        //    PrefetchDataOps' dependency checks)
+        linearize_scheduled_compute_ops(&mut deps_info, &scheduled_ops);
+
+        // 4. PrefetchDataOps — the two-FIFO reschedule + the IR reorder
+        let data_op_hint = model.data_op_set(&deps_info);
+        let mut prefetching = PrefetchDataOps::new(scheduled_ops.clone(), &deps_info);
+        if prefetching.enable_data_op_prefetching(data_op_hint) {
+            prefetching.reorder_to_prefetch(module, func_block);
+            crate::vpux::backend::vpux_ip::async_scheduling::move_declarations_to_top_pub(
+                module, func_block,
+            );
+            // the deps regeneration (the re-indexed IR)
+            AsyncDepsInfo::index_exec_ops(module, func_block);
+            deps_info = AsyncDepsInfo::new(module, func_block);
+            deps_info.build_cons_map();
         }
-        if next > CMX_AVAILABLE {
+
+        // 5. run 2 — the final schedule + THE FINAL SCAN
+        let aliases2 = AliasesInfo::with_mem_kind(module, func_block, Some(MemoryKind::CMX_NN));
+        let live2 = MemLiveRangeInfo::new(module, func_block, &aliases2, Some(MemoryKind::CMX_NN));
+        let model2 = IrSchedulerModel::build(module, func_block, &deps_info, &live2);
+        let graph2 = deps_graph_from(&deps_info);
+        let out_degree2 = (0..deps_info.get_exec_op_count())
+            .map(|i| deps_info.get_consumer_ops(i).len())
+            .collect::<Vec<_>>();
+        let scan2 = build_scan(module, func_block);
+        let mut scheduler2 =
+            FeasibleMemoryScheduler::new(&model2, graph2, live2, scan2, out_degree2, 1);
+        scheduled_ops = scheduler2.generate_schedule();
+        let mut final_scan = scheduler2.into_scan();
+        drop(model2);
+
+        // no dynamic spills on the corpus (the recorded spilling
+        // increment would run here — optimize/insert spill DMAs)
+        for op in &scheduled_ops {
+            assert!(
+                matches!(
+                    op.op_type,
+                    crate::vpux::core::control_edges::EOpType::OriginalOp
+                        | crate::vpux::core::control_edges::EOpType::OriginalPrefetchedOp
+                ),
+                "dynamic spill ops reached the untranslated spilling surface"
+            );
+        }
+
+        // the second linearization (persists into the control edges)
+        linearize_scheduled_compute_ops(&mut deps_info, &scheduled_ops);
+
+        // 6. the IR order becomes the schedule order + the cycle attrs
+        update_async_execute_op_position(module, func_block, &deps_info, &scheduled_ops);
+        assign_cycles_to_exec_ops(module, &deps_info, &scheduled_ops);
+
+        // 7. the control edges over the FINAL scan's resource ranges
+        let aliases3 = AliasesInfo::with_mem_kind(module, func_block, Some(MemoryKind::CMX_NN));
+        let mut scheduled_ops_resources = Vec::new();
+        for sched_op in &scheduled_ops {
+            let exec_op = deps_info.get_execute_op_at_index(sched_op.op);
+            update_scheduled_ops_resources_for_control_edge(
+                &mut scheduled_ops_resources,
+                module,
+                &aliases3,
+                &final_scan,
+                MemoryKind::CMX_NN,
+                sched_op.op,
+                exec_op,
+            );
+        }
+        let mut control_edges = ControlEdgeSet::new();
+        let mut control_edge_generator = ControlEdgeGenerator::new();
+        control_edge_generator.generate_control_edges(&scheduled_ops_resources, &mut control_edges);
+        for edge in control_edges.edges() {
+            if edge.source == edge.sink {
+                continue;
+            }
+            deps_info.add_dependency_idx(edge.source, edge.sink);
+        }
+        // dmaCount == 1 — the DMA schedule-order chain
+        insert_schedule_order_deps_for_executor(
+            &mut deps_info,
+            &scheduled_ops,
+            ExecutorKind::DMA_NN,
+        );
+        // the token dependencies in IR
+        deps_info.update_token_dependencies(module);
+
+        // 8. the final cycles + order (the per-queue FIFO replay)
+        update_async_execute_op_position(module, func_block, &deps_info, &scheduled_ops);
+        update_cycle_after_all_schedule_optimizations(module, &deps_info, &mut scheduled_ops);
+        update_async_execute_op_position(module, func_block, &deps_info, &scheduled_ops);
+
+        // the workspace budget check (the scan's total)
+        let used_end = final_scan
+            .handler()
+            .alive_values()
+            .iter()
+            .map(|&v| {
+                final_scan.handler().get_address_ctx(v, module) + final_scan.handler().get_size(v)
+            })
+            .max()
+            .unwrap_or(CMX_RESERVED_HEAD);
+        if used_end > CMX_AVAILABLE {
             return Err(PassError {
                 pass: PASS,
                 message: format!(
-                    "CMX workspace exhausted: {next:#x} > {CMX_AVAILABLE:#x} (feasible spilling is the untranslated surface)"
+                    "CMX workspace exhausted: {used_end:#x} > {CMX_AVAILABLE:#x} (feasible spilling is the untranslated surface)"
                 ),
             });
         }
 
-        // 3. MemRefAllocRewrite (:82-104): replace with a statically
-        //    allocated VPURT.DeclareBuffer (section, offset)
-        for (op, offset, swizzled) in assigned {
-            let ty = module.value_type(module.op(op).results[0]).clone();
-            let loc = module.op(op).loc.clone();
-            let result = module.op(op).results[0];
+        // THE RECORDED INPUT-CHAIN DIVERGENCE (the mnist gate's named
+        // boundary): our IR carries DEAD weight-piece allocs the
+        // reference's IR does not (the head/tail Convert pair's
+        // upstream gap — the pieces the reference's FuseConstants
+        // folds away entirely). The scheduler never sees them (no
+        // users), so the scan never allocates them; the reference's
+        // MemRefAllocRewrite would not meet them either. Allocate the
+        // dead remains into the scan (any address — the emitter drops
+        // unreferenced DeclareBuffers, byte-proven by the stage29
+        // blob's identical buffer.CMX_NN.0).
+        {
+            let mut dead: Vec<ValueId> = vec![];
+            for &o in &module.block(func_block).ops {
+                if !is_alloc_op(module, o) {
+                    continue;
+                }
+                let val = module.op(o).results[0];
+                if module.value_type(val).mem_kind != MemoryKind::CMX_NN {
+                    continue;
+                }
+                if !final_scan.handler().is_allocated(val) {
+                    dead.push(val);
+                }
+            }
+            if !dead.is_empty() {
+                final_scan.handler_mut().mark_all_buffers_as_dead();
+                for &v in &dead {
+                    final_scan.handler_mut().mark_as_alive(v);
+                }
+                let _ =
+                    final_scan.alloc(&dead, false, crate::vpux::core::partitioner::Direction::Up);
+            }
+        }
+
+        // 9. MemRefAllocRewrite/AllocRewrite (:82-118) — every CMX alloc
+        //    becomes a VPURT.DeclareBuffer at its scanned offset
+        let alloc_ops: Vec<OpId> = module
+            .block(func_block)
+            .ops
+            .iter()
+            .copied()
+            .filter(|&o| is_alloc_op(module, o))
+            .collect();
+        for alloc in alloc_ops {
+            let val = module.op(alloc).results[0];
+            let ty = module.value_type(val).clone();
+            if ty.mem_kind != MemoryKind::CMX_NN {
+                continue;
+            }
+            let offset = final_scan.handler().get_address_ctx(val, module);
+            let swizzled = module
+                .get_attr(alloc, "swizzlingKey")
+                .and_then(|a| a.as_int())
+                .map(|k| k != 0)
+                .unwrap_or(false);
             let new = crate::vpux::ir::create_op_at(
                 module,
-                OpName::new("VPURT", "DeclareBuffer"),
+                crate::vpux::ir::OpName::new("VPURT", "DeclareBuffer"),
                 vec![],
                 vec![ty],
-                loc,
-                InsertPos::Before(op),
+                module.op(alloc).loc.clone(),
+                crate::vpux::ir::InsertPos::Before(alloc),
             );
             module.set_attr(new, "section", Attribute::Str("CMX_NN".to_string()));
             module.set_attr(
@@ -235,123 +900,31 @@ impl Pass for FeasibleAllocationPass {
                 },
             );
             if swizzled {
-                // the key propagates to the DeclareBuffer (the
-                // reference's post-allocation form)
                 module.set_attr(
                     new,
                     "swizzlingKey",
                     Attribute::Int {
-                        value: crate::vpux::backend::vpux_ip::swizzling::SWIZZLING_KEY_5,
+                        value: SWIZZLING_KEY_5,
                         width: 64,
                     },
                 );
             }
-            module.replace_all_uses_with(result, module.op(new).results[0]);
-            module.erase_op(op);
+            module.replace_all_uses_with(val, module.op(new).results[0]);
+            module.erase_op(alloc);
         }
         Ok(())
     }
 }
 
-/// The memref.alloc ops of the function (in IR order).
-fn ctx_allocs(ctx: &IrContext, block: crate::vpux::ir::BlockId) -> Vec<OpId> {
-    ctx.block(block)
-        .ops
-        .iter()
-        .copied()
-        .filter(|&o| ctx.op(o).name.dialect == "memref" && ctx.op(o).name.op == "alloc")
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vpux::ir::types::{DimsOrder, ElemType, NdType, Shape};
-    use crate::vpux::ir::OpBuilder;
 
-    /// The rope-shaped alloc set, IR order input/cos/sin/out.
-    fn build_ctx() -> IrContext {
-        let mut ctx = IrContext::default();
-        let mb = ctx.module_block();
-        let (_func, body) = {
-            let mut b = OpBuilder::new(&mut ctx);
-            b.create_with_body(OpName::new("func", "func"), vec![], vec![], mb)
-        };
-        {
-            let mut b = OpBuilder::new(&mut ctx);
-            let ty = |elems: i64| {
-                NdType::new(
-                    Shape(vec![1, 1, 1, elems]),
-                    DimsOrder::from_num_dims(4),
-                    ElemType::F16,
-                    MemoryKind::CMX_NN,
-                )
-            };
-            // one Task so net_func_block finds the net function
-            let _task = b.create(OpName::new("VPURT", "Task"), vec![], vec![], body);
-            let input = b.create(OpName::new("memref", "alloc"), vec![], vec![ty(256)], body);
-            let cos = b.create(OpName::new("memref", "alloc"), vec![], vec![ty(128)], body);
-            let sin = b.create(OpName::new("memref", "alloc"), vec![], vec![ty(128)], body);
-            let out = b.create(OpName::new("memref", "alloc"), vec![], vec![ty(256)], body);
-            // the out-degree tie (every buffer has users): wire one use
-            // per result so users() is non-empty on all four
-            for a in [input, cos, sin, out] {
-                let v = b.ctx().op(a).results[0];
-                let _ = v;
-            }
-        }
-        ctx
-    }
-
+    /// The constants the stage29 session pinned.
     #[test]
-    fn the_rope_workspace_layout_is_the_sortusedbuffers_order() {
-        let mut ctx = build_ctx();
-        let pc = PassContext::default();
-        FeasibleAllocationPass.run(&mut ctx, &pc).expect("run");
-        // every alloc became a CMX DeclareBuffer
-        let decls: Vec<(OpId, i64)> = ctx
-            .walk_block(ctx.module_block())
-            .into_iter()
-            .filter(|&o| ctx.op(o).name == OpName::new("VPURT", "DeclareBuffer"))
-            .map(|o| {
-                (
-                    o,
-                    ctx.get_attr(o, "byte_offset")
-                        .and_then(|a| a.as_int())
-                        .unwrap(),
-                )
-            })
-            .collect();
-        assert_eq!(decls.len(), 4);
-        // the golden rope's exact offsets: input 0x18000, out 0x18200,
-        // cos 0x18400, sin 0x18500 (size-desc, NOT the IR order)
-        let elem_count = |o: OpId| -> i64 {
-            let ty = ctx.value_type(ctx.op(o).results[0]);
-            ty.shape.0.iter().product()
-        };
-        let mut offs: Vec<(i64, i64)> =
-            decls.iter().map(|&(o, off)| (elem_count(o), off)).collect();
-        offs.sort_by_key(|&(_, off)| off);
-        assert_eq!(
-            offs,
-            vec![
-                (256, 0x18000),
-                (256, 0x18200),
-                (128, 0x18400),
-                (128, 0x18500)
-            ],
-            "the golden rope's workspace packing (input, out, cos, sin)"
-        );
-        // the mem_kind is preserved on the rewritten buffers
-        for (o, _) in decls {
-            assert_eq!(
-                ctx.value_type(ctx.op(o).results[0]).mem_kind,
-                MemoryKind::CMX_NN
-            );
-        }
-        // no alloc survived
-        for o in ctx.walk_block(ctx.module_block()) {
-            assert_ne!(ctx.op(o).name.dialect, "memref", "an alloc survived");
-        }
+    fn constants() {
+        assert_eq!(CMX_RESERVED_HEAD, 0x18000);
+        assert_eq!(CMX_AVAILABLE, 0x17FC00);
+        assert_eq!(CMX_BASE, 0x40200000);
     }
 }

@@ -57,7 +57,7 @@ impl Pass for ConvertAsyncOpsToTasksPass {
     }
 }
 
-pub(crate) fn placeholder_barrier_type() -> NdType {
+pub fn placeholder_barrier_type() -> NdType {
     // modeling note: VPURT.Barrier — placeholder until the byte gate
     NdType::new(Shape(vec![]), DimsOrder::C, ElemType::I32, MemoryKind::DDR)
 }
