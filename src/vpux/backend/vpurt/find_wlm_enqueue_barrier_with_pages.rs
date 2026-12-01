@@ -170,10 +170,7 @@ impl Pass for FindWlmEnqueueBarrierWithPagesPass {
                     std::collections::btree_map::Entry::Vacant(v) => {
                         // :386-395 — all update barriers in the page:
                         // not a boundary task
-                        if update_bars
-                            .iter()
-                            .all(|&b| barrier_to_page[b] == task_page)
-                        {
+                        if update_bars.iter().all(|&b| barrier_to_page[b] == task_page) {
                             continue;
                         }
                         v.insert((t, t));
@@ -264,29 +261,29 @@ impl Pass for FindWlmEnqueueBarrierWithPagesPass {
                 crate::vpux::core::barrier_info::TaskQueueType,
                 Option<usize>,
             > = std::collections::BTreeMap::new();
-            let mut enqueue_barrier_per_task: Vec<Option<usize>> =
-                Vec::with_capacity(num_tasks);
+            let mut enqueue_barrier_per_task: Vec<Option<usize>> = Vec::with_capacity(num_tasks);
             for task_ind in 0..num_tasks {
                 let task_op = barrier_info.get_task_op_at_index(module, task_ind);
                 let queue_type = barrier_info.get_task_queue_type(task_ind);
                 let task_page = task_to_page[task_ind];
 
-                let mut enq_bar = if task_page == 0 || (task_page == 1 && !boundary_task_flags[task_ind]) {
-                    // :3521-3531 — Page 0 / Page 1 non-boundary:
-                    // bootstrap for DMA, the start barrier otherwise
-                    if get_executor_kind(module, task_op) == ExecutorKind::DMA_NN {
-                        None
+                let mut enq_bar =
+                    if task_page == 0 || (task_page == 1 && !boundary_task_flags[task_ind]) {
+                        // :3521-3531 — Page 0 / Page 1 non-boundary:
+                        // bootstrap for DMA, the start barrier otherwise
+                        if get_executor_kind(module, task_op) == ExecutorKind::DMA_NN {
+                            None
+                        } else {
+                            Some(start_barrier_idx)
+                        }
+                    } else if boundary_task_flags[task_ind] {
+                        // :3534-3538 — boundary: the previous page's
+                        // enqueue barrier
+                        Some(enq_barrier_per_page[task_page - 1])
                     } else {
-                        Some(start_barrier_idx)
-                    }
-                } else if boundary_task_flags[task_ind] {
-                    // :3534-3538 — boundary: the previous page's
-                    // enqueue barrier
-                    Some(enq_barrier_per_page[task_page - 1])
-                } else {
-                    // :3540-3543 — non-boundary: two pages before
-                    Some(enq_barrier_per_page[task_page - 2])
-                };
+                        // :3540-3543 — non-boundary: two pages before
+                        Some(enq_barrier_per_page[task_page - 2])
+                    };
 
                 // the prev-task-on-queue monotonic rule (:3546-3557)
                 if let Some(Some(prev)) = prev_enq_per_queue.get(&queue_type) {

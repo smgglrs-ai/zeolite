@@ -69,6 +69,9 @@ pub struct DmaListSection {
     pub list: u32,
     pub data: Vec<u8>,
     pub relas: Vec<SectionRela>,
+    /// the DMA task -> spec-position map (the work-item heads'
+    /// wi_desc_ptr addends).
+    pub head_spec_pos: std::collections::BTreeMap<OpId, usize>,
 }
 
 /// Everything the task-section serialization produces from the chain.
@@ -977,12 +980,18 @@ pub fn emit_task_sections(ctx: &IrContext) -> Result<TaskSections, String> {
             Real(DmaTaskFields),
         }
         let mut specs: Vec<Spec> = Vec::with_capacity(idxs.len());
+        // the work-item head -> spec position map (the DMA work
+        // items' wi_desc_ptr relas ride the head task's descriptor
+        // offset in THIS list's section)
+        let mut spec_pos: std::collections::BTreeMap<OpId, usize> =
+            std::collections::BTreeMap::new();
         for &i in idxs {
             let t = dma_tasks[i];
             let inner = inner_op(ctx, t);
             let inner_name = ctx.op(inner).name.op.as_str();
             let (wait, update) = task_segments(ctx, t);
             if inner_name == "FetchDMA" {
+                spec_pos.insert(t, specs.len());
                 // THE PLACEHOLDER FETCH EXPANSION (the pass's
                 // downstream — see add_placeholder_fetch_dmas_pwlm.rs):
                 // one FetchTaskOp per execution group, unrolled into
@@ -1006,6 +1015,7 @@ pub fn emit_task_sections(ctx: &IrContext) -> Result<TaskSections, String> {
             } else if inner_name == "SyncDMA" {
                 // createSyncDMA's no-transfer form (add_start_barrier
                 // :265-278): width 0, the dummy buffers
+                spec_pos.insert(t, specs.len());
                 specs.push(Spec::Real(DmaTaskFields {
                     num_dim: 0,
                     out_of_order: ooo[i],
@@ -1023,6 +1033,7 @@ pub fn emit_task_sections(ctx: &IrContext) -> Result<TaskSections, String> {
                     dst: ctx.op(inner).operands[1],
                 }));
             } else {
+                spec_pos.insert(t, specs.len());
                 // the DMA transaction (dma_transaction.cpp: the
                 // contiguous 1-D form when both sides reduce fully;
                 // the 2-D strided form otherwise — numDims =
@@ -1229,25 +1240,78 @@ pub fn emit_task_sections(ctx: &IrContext) -> Result<TaskSections, String> {
             list,
             data,
             relas,
+            head_spec_pos: spec_pos,
         });
     }
 
-    // the work items: the DMA lists then the compute tasks
-    // (collectMappedInferenceTaskInfo + AddBootstrapWorkItems' order)
-    let n_lists = dma_lists.len();
+    // THE WORK ITEMS — the enqueue-op model (elf_out/work_items.rs,
+    // the zdec11 session): the composed AddEnqueueOps +
+    // AddBootstrapWorkItems + LinkEnqueueTargets + UnrollEnqueueOps
+    // census over the tasks' enqueueBarrier attrs — one work item per
+    // DMA/DPU enqueue-run head, the first min(2, len) tasks of each
+    // SHV run, one per bootstrap queue — ordered by the barrier-group
+    // topological sort (DPU -> SHV -> DMA within a group). The
+    // wave-11 per-HW-queue form (one DMA-list work item per list +
+    // one compute work item per queue) was the m4/mnist-degenerate
+    // special case of this model.
+    let wis = super::work_items::build_work_items(ctx);
     let mut work_items = Vec::new();
     let mut wi_relas = Vec::new();
-    for (wi, l) in dma_lists.iter().enumerate() {
-        let mut e = [0u8; 64];
-        e[8] = 1; // type = DMA (vpu_nnrt_wlm.h:45-116)
-        e[10] = l.list as u8; // sub_unit = the list index
-        work_items.extend_from_slice(&e);
-        wi_relas.push(SectionRela {
-            offset: (wi * 64) as u64,
-            symbol: format!("task.dma.{}.{}", l.tile, l.list),
-            addend: 0,
-        });
+    let mut work_item_of_task = Vec::new();
+    // the head task -> spec position map, hoisted per list
+    // (the DMA work item's wi_desc_ptr rela rides the head's
+    // descriptor offset in the list's section)
+    let mut spec_pos_all: std::collections::BTreeMap<(u32, OpId), usize> =
+        std::collections::BTreeMap::new();
+    for l in &dma_lists {
+        for (&t, &p) in &l.head_spec_pos {
+            spec_pos_all.insert((l.list, t), p);
+        }
     }
+    for (wi_idx, wi) in wis.iter().enumerate() {
+        let mut e = [0u8; 64];
+        match wi.kind {
+            super::work_items::WiKind::Dma { list } => {
+                // type = DMA (vpu_nnrt_wlm.h:45-116); sub_unit = the
+                // FIFO; wi_desc_ptr rela'd to the head task's
+                // descriptor offset in the list section
+                e[8] = 1;
+                e[10] = list as u8;
+                let addend = spec_pos_all
+                    .get(&(list, wi.head))
+                    .map(|&p| (p * 224) as i64)
+                    .unwrap_or(0);
+                wi_relas.push(SectionRela {
+                    offset: (wi_idx * 64) as u64,
+                    symbol: format!("task.dma.0.{list}"),
+                    addend,
+                });
+                work_item_of_task.push((wi.head, wi_idx));
+            }
+            kind => {
+                // DPU=0 / SHV=2: wi_desc_ptr = the head task's
+                // descriptor-group CMX location (ResolveWLMTask
+                // Location's slot model — the golden rope's SHV work
+                // item carries the invocation location 0x402051a0;
+                // the golden m4's DPU work item the variant location
+                // 0x4020cb20). The word is DIRECT (the golden's
+                // compute work items carry no wi_desc_ptr relocation).
+                let is_dpu = matches!(kind, super::work_items::WiKind::Dpu);
+                e[8] = if is_dpu { 0 } else { 2 };
+                let secondary = if is_dpu {
+                    super::task_locations::TaskListKind::DpuVariant
+                } else {
+                    super::task_locations::TaskListKind::ActKernelInvocation
+                };
+                if let Some(&loc) = locations.location.get(&(wi.head, secondary)) {
+                    e[0..8].copy_from_slice(&loc.to_le_bytes());
+                }
+                work_item_of_task.push((wi.head, wi_idx));
+            }
+        }
+        work_items.extend_from_slice(&e);
+    }
+    let n_bootstrap_wi = wis.iter().filter(|w| w.barrier.is_none()).count();
     let compute: Vec<OpId> = all
         .iter()
         .copied()
@@ -1256,73 +1320,6 @@ pub fn emit_task_sections(ctx: &IrContext) -> Result<TaskSections, String> {
             n.op == "SW.Kernel" || n.op == "NCEClusterTask"
         })
         .collect();
-    // the compute work items: ONE PER HW QUEUE (task type × tile —
-    // AddBootstrapWorkItems' enqueue covers the whole task chain of
-    // each queue: add_bootstrap_work_items.cpp:78-111 creates ONE
-    // bootstrap EnqueueOp per (TaskType, tile, list) spanning
-    // startTask..endTask, and the enqueue rewriter
-    // (VPUMI40XX2VPUASM/enqueue_rewriter.cpp:42-44) serializes "the
-    // location projection of the FIRST task" as the work item's
-    // wi_desc_ptr. m4/rope pinned this model degenerately (ONE
-    // compute task each — one queue, one task); mnist's 5 DPU tasks
-    // share ONE DPU work item (the golden's 4-entry section: DMA0,
-    // DMA1, DPU, SHV).
-    let mut work_item_of_task = Vec::new();
-    for (i, &t) in dma_tasks.iter().enumerate() {
-        let wi = lists
-            .iter()
-            .position(|(_, _, v)| v.contains(&i))
-            .unwrap_or(0);
-        work_item_of_task.push((t, wi));
-    }
-    // (kind, tile) -> the queue's tasks in task order
-    let mut queues: Vec<(bool, u32, Vec<OpId>)> = Vec::new();
-    for &t in compute.iter() {
-        let inner = inner_op(ctx, t);
-        let is_dpu = ctx.op(inner).name.op == "NCEClusterTask";
-        let tile = ctx
-            .get_attr(inner, "tile_index")
-            .and_then(|a| a.as_int())
-            .unwrap_or(0) as u32;
-        match queues
-            .iter_mut()
-            .find(|(d, ti, _)| *d == is_dpu && *ti == tile)
-        {
-            Some((_, _, v)) => v.push(t),
-            None => queues.push((is_dpu, tile, vec![t])),
-        }
-    }
-    // the queue order: DPU queues (tile order) then SHV queues —
-    // taskTypesWithListCountPerTile's {DMA, DPUVariant,
-    // ActKernelInvocation} iteration with the DMA lists already
-    // emitted above
-    queues.sort_by_key(|(is_dpu, tile, _)| (!is_dpu as u8, *tile));
-    for (c, (_, _, tasks)) in queues.iter().enumerate() {
-        let t = tasks[0];
-        let mut e = [0u8; 64];
-        let inner = inner_op(ctx, t);
-        let is_dpu = ctx.op(inner).name.op == "NCEClusterTask";
-        e[8] = if is_dpu { 0 } else { 2 }; // DPU=0, SHV=2
-                                           // wi_desc_ptr: the queue's FIRST task's descriptor-group CMX
-                                           // location — ResolveWLMTaskLocation's slot model (byte-proven: the
-                                           // golden rope's SHV work item carries the invocation location
-                                           // 0x402051a0; the golden m4's DPU work item the variant
-                                           // location 0x4020cb20). The word is DIRECT (the golden's
-                                           // compute work items carry no wi_desc_ptr relocation).
-        let secondary = if is_dpu {
-            super::task_locations::TaskListKind::DpuVariant
-        } else {
-            super::task_locations::TaskListKind::ActKernelInvocation
-        };
-        if let Some(&loc) = locations.location.get(&(t, secondary)) {
-            e[0..8].copy_from_slice(&loc.to_le_bytes());
-        }
-        work_items.extend_from_slice(&e);
-        let wi = n_lists + c;
-        for &tt in tasks {
-            work_item_of_task.push((tt, wi));
-        }
-    }
 
     // program.mapped_inference (1728 + 704) + program.nnrt_config (112)
     let n_barriers = ctx
@@ -1352,7 +1349,7 @@ pub fn emit_task_sections(ctx: &IrContext) -> Result<TaskSections, String> {
         n_shv,
         n_barriers,
         work_items.len() / 64,
-        n_lists,
+        n_bootstrap_wi,
     );
     let nnrt = compose_nnrt_config(n_shv > 0);
 

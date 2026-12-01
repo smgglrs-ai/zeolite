@@ -164,7 +164,10 @@ fn is_barrier(ctx: &IrContext, op: zeolite::vpux::ir::OpId) -> bool {
 fn task_segments(
     ctx: &IrContext,
     task: zeolite::vpux::ir::OpId,
-) -> (Vec<zeolite::vpux::ir::ValueId>, Vec<zeolite::vpux::ir::ValueId>) {
+) -> (
+    Vec<zeolite::vpux::ir::ValueId>,
+    Vec<zeolite::vpux::ir::ValueId>,
+) {
     let seg = ctx
         .get_attr(task, "operandSegmentSizes")
         .and_then(|a| a.as_int_array())
@@ -215,12 +218,12 @@ fn zdec11_wlm_state() {
         .into_iter()
         .filter(|&o| is_barrier(&ctx, o))
         .collect();
-    out.push_str(&format!("\n== BARRIER TABLE ({} entries)\n", barriers.len()));
-    let vid_of: std::collections::HashMap<zeolite::vpux::ir::OpId, usize> = barriers
-        .iter()
-        .enumerate()
-        .map(|(i, &b)| (b, i))
-        .collect();
+    out.push_str(&format!(
+        "\n== BARRIER TABLE ({} entries)\n",
+        barriers.len()
+    ));
+    let vid_of: std::collections::HashMap<zeolite::vpux::ir::OpId, usize> =
+        barriers.iter().enumerate().map(|(i, &b)| (b, i)).collect();
     for (i, &b) in barriers.iter().enumerate() {
         let val = ctx.op(b).results[0];
         let (mut producers, mut consumers) = (0u16, 0u16);
@@ -276,7 +279,10 @@ fn zdec11_wlm_state() {
             format!("{}.{}", n.dialect, n.op)
         };
         let queue = zeolite::vpux::core::barrier_info::get_task_queue_type(&ctx, t, false, 1);
-        let page = ctx.get_attr(t, "wlmPage").and_then(|a| a.as_int()).unwrap_or(-1);
+        let page = ctx
+            .get_attr(t, "wlmPage")
+            .and_then(|a| a.as_int())
+            .unwrap_or(-1);
         let enq = ctx
             .get_attr(t, zeolite::vpux::backend::vpurt::TASK_ENQUEUE_BARRIER)
             .and_then(|a| a.as_int())
@@ -322,14 +328,20 @@ fn zdec11_wlm_state() {
     // the page census
     let mut page_census: std::collections::BTreeMap<i64, usize> = std::collections::BTreeMap::new();
     for &b in &barriers {
-        let p = ctx.get_attr(b, "wlmPage").and_then(|a| a.as_int()).unwrap_or(-1);
+        let p = ctx
+            .get_attr(b, "wlmPage")
+            .and_then(|a| a.as_int())
+            .unwrap_or(-1);
         *page_census.entry(p).or_insert(0) += 1;
     }
     out.push_str(&format!("\nbarrier pages: {page_census:?}\n"));
     let mut tpage_census: std::collections::BTreeMap<i64, usize> =
         std::collections::BTreeMap::new();
     for &t in &tasks {
-        let p = ctx.get_attr(t, "wlmPage").and_then(|a| a.as_int()).unwrap_or(-1);
+        let p = ctx
+            .get_attr(t, "wlmPage")
+            .and_then(|a| a.as_int())
+            .unwrap_or(-1);
         *tpage_census.entry(p).or_insert(0) += 1;
     }
     out.push_str(&format!("task pages: {tpage_census:?}\n"));
