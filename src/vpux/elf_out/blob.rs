@@ -441,6 +441,37 @@ pub fn emit_blob(ctx: &IrContext, module: &IeModule, perf: &PerfInput) -> Result
         writer.section_mut(s).set_type(SHT_NOBITS);
         writer.section_mut(s).set_flags(0x20000003);
         writer.section_mut(s).set_addr_align(64);
+        // the DDR allocation extent — the largest (offset + size) over
+        // the chain's DDR buffers (the StaticAlloc staging windows and
+        // the DDR DeclareBuffers). Byte-proven across the corpus:
+        // zdec2 10240 (the [8192,10240) staging window), gqa 8320,
+        // rope/m4/mnist 0 (their staging rides CMX/constants — no DDR
+        // allocations). The former unconditioned 0 only matched the
+        // size-0 corpora (the zdec18 last byte: the file's single
+        // remaining diff).
+        let mut extent: u64 = 0;
+        for &o in ctx.walk_block(ctx.module_block()).iter() {
+            let op = ctx.op(o);
+            let is_static = op.name.dialect == "VPUIP" && op.name.op == "StaticAlloc";
+            let is_decl = op.name.dialect == "VPURT" && op.name.op == "DeclareBuffer";
+            if !is_static && !is_decl {
+                continue;
+            }
+            if !op.results.is_empty()
+                && ctx.value(op.results[0]).ty.mem_kind != crate::vpux::ir::types::MemoryKind::DDR
+            {
+                continue;
+            }
+            let off = op
+                .attrs
+                .get("offset")
+                .or_else(|| op.attrs.get("byte_offset"))
+                .and_then(|a| a.as_int())
+                .unwrap_or(0) as u64;
+            let size = ctx.value(op.results[0]).ty.total_alloc_size() as u64;
+            extent = extent.max(off + size);
+        }
+        writer.section_mut(s).set_size(extent);
         s
     };
     let cmx_ws_sec = {

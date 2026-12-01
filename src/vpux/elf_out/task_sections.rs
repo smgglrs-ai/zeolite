@@ -1774,7 +1774,7 @@ fn nce_operand_addr(ctx: &IrContext, v: ValueId) -> Option<(u64, bool)> {
     let mut view_offset: u64 = 0;
     for _ in 0..8 {
         match ctx.value(v).def {
-            ValueDef::OpResult { op, .. } => {
+            ValueDef::OpResult { op, index } => {
                 let n = &ctx.op(op).name;
                 if n.dialect == "VPUIP"
                     && matches!(
@@ -1813,9 +1813,24 @@ fn nce_operand_addr(ctx: &IrContext, v: ValueId) -> Option<(u64, bool)> {
                     v = ctx.op(op).operands[0];
                 } else if n.dialect == "VPUIP" && (n.op == "NCEClusterTask" || n.op == "SW.Kernel")
                 {
-                    // the compute result aliases its output buffer (the
-                    // last operand — the output_buffs group)
-                    v = *ctx.op(op).operands.last().unwrap();
+                    // the compute result aliases its output buffer —
+                    // output_buffs[RESULT INDEX]: the unrolled kernel
+                    // concatenates the tiles' operand lists
+                    // (AttrSizedOperandSegments, ops.td:1135: inputs ++
+                    // output_buffs), so result i is the operand at
+                    // n_ops - n_results + i. The former operands.last()
+                    // picked the LAST tile's buffer for EVERY result —
+                    // the zdec18 root: the NCE act pointers of the
+                    // attention-projection convs landed 0x100/0x800
+                    // past the golden's tile-0 windows (dpu.invariant
+                    // desc4/9/15/20, the zdec17 report's "CMX allocation
+                    // cascade" — the allocation itself is
+                    // byte-identical, only the resolver walk was off).
+                    // The same fix resolve_addr's SW.Kernel arm carries.
+                    let n_out = ctx.op(op).results.len();
+                    let n_ops = ctx.op(op).operands.len();
+                    let out_idx = n_ops.saturating_sub(n_out) + index;
+                    v = ctx.op(op).operands[out_idx.min(n_ops - 1)];
                 } else if n.dialect == "VPURT" && n.op == "DeclareBuffer" {
                     let section = ctx
                         .get_attr(op, "section")
@@ -2196,21 +2211,27 @@ fn emit_dpu_tasks(
                 // variant's NextLink (the previousTask chain the VPUMI40XX
                 // variants carry) sets next_sram_job_valid + the next
                 // variant's encoded slot — the DPU prefetches the next sram
-                // job. The chain is built per (TaskType, tileIdx, listIdx)
-                // — enumerateAndChainOperations' chainKey
-                // (convert_VPUIP_to_VPUMI40XX.cpp:78) — and the DPU list
-                // index separates at the WLM PAGE boundary: variants in
-                // different pages never chain. The golden zdec2 (the first
-                // MULTI-PAGE corpus entry): 6 chains, breaks after tasks
-                // 3/9/12/16/21 (+22 the global last) — exactly the page
-                // boundaries; the single-page m4/mnist corpora chain every
-                // variant in list order (their form, unchanged). GQA14:
-                // the chain walks the FLAT variant list (the split pair
-                // chains V4->V5->V6 — the golden's var_cfg words).
+                // job. LinkEnqueueTargetsPass (link_enqueue_targets.cpp:
+                // 128-141) hard-links every task of an ENQUEUE RANGE into
+                // one chain (the enqueue op then submits only the head) —
+                // the chain CUTS at the enqueue-barrier group boundaries,
+                // NOT the WLM pages (the zdec17 note misattributed the
+                // golden's breaks 3/9/12/16/21 to pages; the page breaks
+                // are 1/3/10/13/17 — only 3 coincides). The golden zdec2
+                // (the first MULTI-ENQUEUE-GROUP corpus entry): breaks
+                // after tasks 3/9/12/16/21 (+22 the global last) — exactly
+                // the enqueueBarrier runs; the single-group m4/mnist
+                // corpora chain every variant in list order (their form,
+                // unchanged). GQA14: the chain walks the FLAT variant list
+                // (the split pair chains V4->V5->V6 — the golden's var_cfg
+                // words).
+                // GQA RECONCILE (zdec18): the predicate change (pages ->
+                // enqueue groups) is additive for single-group corpora.
                 next_variant_addr: flat_variants.get(global_vi + 1).and_then(|&dn| {
                     let pn = flat_variant_parents[global_vi + 1];
-                    let page_of = |op: OpId| ctx.get_attr(op, "wlmPage").and_then(|a| a.as_int());
-                    if page_of(t) == page_of(pn) {
+                    let enq_of =
+                        |op: OpId| ctx.get_attr(op, "enqueueBarrier").and_then(|a| a.as_int());
+                    if enq_of(t).is_some() && enq_of(t) == enq_of(pn) {
                         locations
                             .location
                             .get(&(dn, super::task_locations::TaskListKind::DpuVariant))
@@ -2658,6 +2679,46 @@ fn emit_act_kernel_invocations(
     let mut data = Vec::with_capacity(shv_tasks.len() * 96);
     let mut relas = Vec::new();
     let locations = super::task_locations::TaskLocations::resolve(ctx);
+    // next_aki_wl_addr — LinkEnqueueTargetsPass's SHV round-robin
+    // (link_enqueue_targets.cpp:147-193): with fifo-per-shave-engine
+    // disabled (the NPU40XX config), an enqueue range of >= 3
+    // invocations links TWO lists — invo(i+2).linkToTask(invo(i)) —
+    // so invocation i's chain successor is invocation i+2 of the SAME
+    // enqueue range; KernelInvocationRewriter's findNextInvocation
+    // SymbolRef (kernel_invocation_rewriter.cpp:52-71) then carries
+    // that successor's WLM task-location slot as next_aki (the
+    // R_VPU_32_BIT_OR_B21_B26_UNSET addend, resolved at build — the
+    // golden carries the plain CMX address, no rela). Ranges shorter
+    // than 3 carry NO link (0). The enqueue range = the maximal
+    // contiguous run of SHV tasks sharing the enqueueBarrier stamp.
+    // GQA RECONCILE (zdec18): additive — the former form wrote the
+    // in-section offset (i+1)*96 everywhere.
+    let enq_of = |t: OpId| ctx.get_attr(t, "enqueueBarrier").and_then(|a| a.as_int());
+    let next_aki = |i: usize| -> u64 {
+        let run_barrier = enq_of(shv_tasks[i]);
+        if run_barrier.is_none() {
+            return 0;
+        }
+        let mut start = i;
+        while start > 0 && enq_of(shv_tasks[start - 1]) == run_barrier {
+            start -= 1;
+        }
+        let mut end = i;
+        while end + 1 < shv_tasks.len() && enq_of(shv_tasks[end + 1]) == run_barrier {
+            end += 1;
+        }
+        if end - start + 1 < 3 || i + 2 > end {
+            return 0;
+        }
+        locations
+            .location
+            .get(&(
+                shv_tasks[i + 2],
+                super::task_locations::TaskListKind::ActKernelInvocation,
+            ))
+            .copied()
+            .unwrap_or(0)
+    };
     for (i, &t) in shv_tasks.iter().enumerate() {
         let (wait, update) = task_segments(ctx, t);
         let (wait_lo, wait_hi) = barrier_masks(ctx, &wait);
@@ -2703,15 +2764,8 @@ fn emit_act_kernel_invocations(
         put_u32(&mut e, 80, i as u32); // invo_index
         put_u32(&mut e, 84, 0); // invo_tile
         put_u32(&mut e, 88, i as u32); // kernel_range_index
-        let next = if i + 1 < shv_tasks.len() {
-            // the next invocation's address — the content model's
-            // in-section link (the runtime walks the list); carried as
-            // the section-relative offset the relocation resolves
-            ((i + 1) * 96) as u32
-        } else {
-            0
-        };
-        put_u32(&mut e, 92, next);
+        let next = next_aki(i);
+        put_u32(&mut e, 92, next as u32);
         data.extend_from_slice(&e);
     }
     (data, relas)

@@ -138,13 +138,38 @@ impl Pass for FindWlmEnqueueBarrierWithPagesPass {
             // explicit FIFO) the first task whose update barriers
             // leave the page, then every later task on that FIFO
             // extends `last`. getTaskQueueTypeWithExplicitFifo
-            // (:358-372): SHAVE_ACT tasks get a fake per-task id when
-            // isFifoPerShaveEngineEnabled is false (the NPU40XX
-            // default) — the compiler cannot assume two SHV tasks
-            // share an engine.
+            // (:358-372) over the handler's own getTaskQueueType
+            // (:345-352): the BarrierInfo MAP lookup first, and when
+            // the queue is not initialized there (UNKNOWN — the map
+            // omits SHAVE_ACT when fifo-per-shave-engine is off, the
+            // NPU40XX config) the DIRECT op query
+            // (VPURT::getTaskQueueType(taskOp, false), task.cpp:
+            // 83-121). With the direct result SHAVE_ACT and fifo
+            // disabled, the FAKE per-task id fires — every SHV task
+            // is its own FIFO (the zdec18 root: our map lookup
+            // returned (UNKNOWN, 0) for every SHV task with no
+            // fallback, collapsing softmax_intile_0/1 onto one queue
+            // and keeping only intile_1 as the page's boundary task —
+            // intile_0 lost the enqueue-barrier wait, the
+            // managedBarrier consumer count 3 vs 4 on entries 8/23).
+            // GQA RECONCILE (zdec18): additive — the fallback only
+            // changes SHV tasks the map does not know.
             let fifo_per_shave_engine = false;
-            let explicit_fifo = |t: usize| {
+            let handler_queue_type = |t: usize| {
                 let q = barrier_info.get_task_queue_type(t);
+                if barrier_info.is_task_queue_type_initialized(q) {
+                    return q;
+                }
+                let task_op = barrier_info.get_task_op_at_index(module, t);
+                crate::vpux::core::barrier_info::get_task_queue_type(
+                    module,
+                    task_op,
+                    false,
+                    barrier_info.queue_config.num_tiles,
+                )
+            };
+            let explicit_fifo = |t: usize| {
+                let q = handler_queue_type(t);
                 if fifo_per_shave_engine || q.exec_kind != ExecutorKind::SHAVE_ACT {
                     q
                 } else {
@@ -193,6 +218,14 @@ impl Pass for FindWlmEnqueueBarrierWithPagesPass {
                 v.sort_unstable();
                 v
             };
+            if std::env::var("ZDEC18_FWLM_DEBUG").is_ok() {
+                for p in 0..page_count {
+                    eprintln!(
+                        "ZDEC18 page {p}: last_boundary={:?}",
+                        last_boundary_tasks(p)
+                    );
+                }
+            }
             // the isBoundaryTask test (:3531-3539) — any update
             // barrier in a later page
             let boundary_task_flags: Vec<bool> = (0..num_tasks)
