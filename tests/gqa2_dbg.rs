@@ -62,6 +62,10 @@ fn stages() -> Vec<(&'static str, Box<dyn Pass>)> {
         ("07b-canon-postbatchop", Box::new(CanonicalizerPass)),
         ("08-convert-precision-to-fp", Box::new(ConvertPrecisionToFPPass::default())),
         (
+            "08b2-convert-precision-to-i32",
+            Box::new(zeolite::vpux::passes::convert_precision_to_i32::ConvertPrecisionToI32Pass),
+        ),
+        (
             "08c-use-user-precision",
             Box::new(zeolite::vpux::passes::use_user_precision::UseUserPrecisionPass),
         ),

@@ -110,6 +110,14 @@ fn stages() -> Vec<(&'static str, Box<dyn Pass>)> {
         // Convolution)
         ("07b-canon-postbatchop", Box::new(CanonicalizerPass)),
         ("08-convert-precision-to-fp", Box::new(ConvertPrecisionToFPPass::default())),
+        // GQA2 RECONCILE: member 89 — ConvertPrecisionToI32 (the si64 ->
+        // si32 boundary; runs on every entry in the reference's
+        // pipeline — the gqa-rot seqlens chain is the corpus carrier,
+        // dump-pinned gqa-i32-AFTER.ir; a no-op on the i64-free entries)
+        (
+            "08b2-convert-precision-to-i32",
+            Box::new(zeolite::vpux::passes::convert_precision_to_i32::ConvertPrecisionToI32Pass),
+        ),
         // MNIST2 RECONCILE: IE member 90 — the net-user-type boundary
         // restoration (fires only on mnist: the f32 input/output pair)
         (

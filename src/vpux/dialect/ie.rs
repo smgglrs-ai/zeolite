@@ -404,10 +404,17 @@ pub fn create_or_fold_reshape(
 /// (IE/utils/convert_op_types.cpp:171-185).
 /// convert.cpp:63-65: constant inputs fold into a casted const.Declare
 /// (ContentAttr.transform().castElemType — a value-transforming cast on
-/// the content bytes, metadata-only on this substrate: the window rides
-/// along, the RESULT TYPE carries the new element type). No identity fold
-/// exists for Convert (the materialization is only built when the types
-/// differ).
+/// the content bytes). GQA2 RECONCILE: the reference's ContentAttr
+/// carries the cast as a TRANSFORM (materialized at emission); this
+/// substrate materializes content_bytes directly, so the cast is BAKED
+/// into the bytes here. Only the corpus-reached pair is value-correct
+/// today (i64 -> i32: the little-endian low word of each element —
+/// the reference's castElemType<i32> semantics for the index consts);
+/// every other elem pair keeps the byte window unchanged (the
+/// pre-GQA2 pinned behavior — no corpus member folds a const through
+/// any other pair; a future pair must add its cast, loudly). No
+/// identity fold exists for Convert (the materialization is only
+/// built when the types differ).
 pub fn create_or_fold_convert(
     ctx: &mut IrContext,
     pos: crate::vpux::ir::InsertPos,
@@ -420,6 +427,17 @@ pub fn create_or_fold_convert(
     if let Some(decl) = const_declare_result(ctx, input) {
         let content = ctx.op(decl).attrs.get("content").cloned();
         let content_bytes = ctx.op(decl).attrs.get("content_bytes").cloned();
+        // the baked byte cast (see the doc comment above): i64 -> i32
+        // re-windows each 8-byte LE element to its 4-byte LE low word
+        let cast_bytes = |b: &Vec<u8>| -> Vec<u8> {
+            if in_ty.elem_type == ElemType::I64 && dst_elem == ElemType::I32 {
+                b.chunks_exact(8)
+                    .flat_map(|w| w[..4].to_vec())
+                    .collect::<Vec<u8>>()
+            } else {
+                b.clone()
+            }
+        };
         let new = crate::vpux::ir::create_op_at(
             ctx,
             OpName::new("const", "Declare"),
@@ -429,9 +447,21 @@ pub fn create_or_fold_convert(
             pos,
         );
         if let Some(c) = content {
+            let c = match &c {
+                crate::vpux::ir::Attribute::Bytes(b) => {
+                    crate::vpux::ir::Attribute::Bytes(cast_bytes(b))
+                }
+                other => other.clone(),
+            };
             ctx.set_attr(new, "content", c);
         }
         if let Some(cb) = content_bytes {
+            let cb = match &cb {
+                crate::vpux::ir::Attribute::Bytes(b) => {
+                    crate::vpux::ir::Attribute::Bytes(cast_bytes(b))
+                }
+                other => other.clone(),
+            };
             ctx.set_attr(new, "content_bytes", cb);
         }
         return ctx.op(new).results[0];
