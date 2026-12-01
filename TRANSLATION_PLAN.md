@@ -3767,3 +3767,50 @@ after the merge-regression repair — 1120 over.
   blob` sha256 795525b2..c96 unchanged; goldens untouched; every
   cargo invocation through scripts/build-sem.sh; nothing over
   10 MB in /tmp (private /tmp/opencode/zdec9_* names).
+## stage32-gqa8 (2026-12-01, branch stage32-gqa8) — the zdec9-merge tiling regression CLOSED (getSwKernelEntryNameOpt's kernel_name preference in the unified superset module) + ROOT 1's COUNT half CLOSED (AdjustMemorySpaceForSHVOps' missing ScatterUpdate/Greater/Select arms — the task inventory at the reference's EXACT 26-NNDMA/59-task census) + root 3's folded int→float const cast (docs/vpux-gqa8-report.md)
+
+- **(a) THE TILING RECONCILIATION** (the zdec9-merge side effect):
+  `tile_act_shave_kernel_task::kernel_entry_name` read VPU.kernel_
+  entry only — the reference's getSwKernelEntryNameOpt (sw_utils.
+  cpp:436-455) prefers **VPU.kernel_name** (the LAYER name) with
+  kernel_entry the fallback (:447-450). On gqa's mask-aware softmax
+  they differ ("softmax" vs "softmax_inner_mask_aware") — the tiling
+  gates never fired, 19 SW tasks vs the golden's 20, task.shave.
+  range regressed. Fixed 1:1 (the same rule update_sw_kernel_params
+  and gqa6's kernel_name_of carry); BOTH entries hold (gqa's 20-task
+  range byte-identical, zdec2's 21-task 853368) — the superset
+  module is the ONE unified pass.
+- **(b) THE ROOT-1 REATTRIBUTION (the gqa7 report corrected)**: no
+  spilling fires on gqa ("No data ops spilling identified" in the
+  trace; the 4 SDPA DDR buffers are ConvertExpand's expanded allocs,
+  present in BOTH graphs). The task-graph divergence was
+  **AdjustMemorySpaceForSHVOps' corpus-scoped SOFTWARE_LAYER_OPS
+  list** missing three members of the reference's SoftwareLayerOp
+  Model attach list (dialect/VPUIP/IR/ops.cpp:795-905):
+  - *ScatterUpdate*: without it the scatter operands stayed
+    block-arg-rooted → AddCopyBetweenSWKernelsAndNetworkIO's THREE
+    as_reshapeddr ddr_copy NNDMAs (the golden's ops 5/6/7 are the
+    input-{0,2}-CMX copies instead) + the qk pad chain's source
+    space diverged (ConcatViewWithCopy then fired where the
+    reference declines);
+  - *Greater + Select*: the Greater const / Select-pair const reads
+    (the golden's ops 10/11/12) + the converted_to_f16 DDR round
+    trips.
+  With all three: **26 NNDMA + 20 SW + 6 NCE + 2 Permute + 2 Gather
+  + 2 Fetch + 1 Sync = 59 tasks — the reference's EXACT census**,
+  the 26-name class-for-class mapping against the pinned 50-op
+  schedule. The ORDER half (the scheduler round walk) remains.
+- **(c) ROOT 3's first item**: the folded int→float const cast —
+  create_or_fold_convert's storage_elem marker now covers
+  integer→float (Content::moveBuffer: bytes stay the source storage,
+  readers convert via getValues<T>) + materialize_elem_bytes'
+  (I64, F16) arm; the Greater const materializes as the golden's 8
+  B of f16 [0,1,2,3] (was: 32 B of i64 under an F16 type). The band
+  ORDER (ours DMA-task, the reference const.Declare IR order — whose
+  creation order itself diverges in the IE decomposition) remains.
+- **(d)** the compile-perf gate GREEN at **0.0100 s median = 0.11x**
+  the reference's own 0.089 s. gqa blob 309912 → 309720; the
+  byte-identical set GREW (rela.task.dma.0.1.symtab.io.Network
+  Output). Gates after every commit: rope + m4 + mnist FULL-BLOB
+  BYTE GATES IDENTICAL, zdec2's 21-task form holds, 1008 tests
+  green, fmt clean, goldens untouched.
