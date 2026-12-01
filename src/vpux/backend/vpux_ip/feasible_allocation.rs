@@ -42,6 +42,7 @@
 //!   carries = available - the 0x18000 reserved head = 0x167C00 (the
 //!   rope golden's exact word).
 
+use crate::vpux::backend::vpux_ip::swizzling::SWIZZLING_SIZE_ALIGNMENT;
 use crate::vpux::ir::types::MemoryKind;
 use crate::vpux::ir::{Attribute, InsertPos, IrContext, OpId, OpName};
 use crate::vpux::passes::{Pass, PassContext, PassError};
@@ -172,15 +173,33 @@ impl Pass for FeasibleAllocationPass {
 
         // 2. the allocation (corpus model: the bulk sortUsedBuffers order
         //    + the first-fit bump from the reserved head — the golden's
-        //    own packing, no free-list reuse on the corpus graphs)
+        //    own packing, no free-list reuse on the corpus graphs).
+        //    THE SWIZZLED FORM (the stage29-mnist4 session): a buffer
+        //    stamped by the Swizzling pass carries key 5 — its SIZE is
+        //    aligned up to SWIZZLING_SIZE_ALIGNMENT_VPUX40XX = 1024
+        //    (alignSizeForSwizzling, utils/swizzling_utils.cpp:53-58;
+        //    the golden's conv1-out slot is 25600 B for a 25088-B
+        //    buffer, the next fresh alloc at 156672) and its key
+        //    propagates to the DeclareBuffer (the reference's own
+        //    post-allocation form: `VPURT.DeclareBuffer <CMX_NN> [0]
+        //    <131072> {swizzlingKey = 5 : i64}`)
         sort_used_buffers(module, &mut cmx_allocs);
         let mut next = CMX_RESERVED_HEAD;
-        let mut assigned: Vec<(OpId, u64)> = Vec::with_capacity(cmx_allocs.len());
+        let mut assigned: Vec<(OpId, u64, bool)> = Vec::with_capacity(cmx_allocs.len());
         for o in cmx_allocs {
             let align = alloc_alignment(module, o);
-            let size = alloc_byte_size(module, o);
+            let mut size = alloc_byte_size(module, o);
+            let swizzled = module
+                .get_attr(o, "swizzlingKey")
+                .and_then(|a| a.as_int())
+                .is_some();
+            if swizzled {
+                size = (size + SWIZZLING_SIZE_ALIGNMENT as u64 - 1)
+                    / SWIZZLING_SIZE_ALIGNMENT as u64
+                    * SWIZZLING_SIZE_ALIGNMENT as u64;
+            }
             next = (next + align - 1) / align * align;
-            assigned.push((o, next));
+            assigned.push((o, next, swizzled));
             next += size;
         }
         if next > CMX_AVAILABLE {
@@ -194,7 +213,7 @@ impl Pass for FeasibleAllocationPass {
 
         // 3. MemRefAllocRewrite (:82-104): replace with a statically
         //    allocated VPURT.DeclareBuffer (section, offset)
-        for (op, offset) in assigned {
+        for (op, offset, swizzled) in assigned {
             let ty = module.value_type(module.op(op).results[0]).clone();
             let loc = module.op(op).loc.clone();
             let result = module.op(op).results[0];
@@ -215,6 +234,18 @@ impl Pass for FeasibleAllocationPass {
                     width: 64,
                 },
             );
+            if swizzled {
+                // the key propagates to the DeclareBuffer (the
+                // reference's post-allocation form)
+                module.set_attr(
+                    new,
+                    "swizzlingKey",
+                    Attribute::Int {
+                        value: crate::vpux::backend::vpux_ip::swizzling::SWIZZLING_KEY_5,
+                        width: 64,
+                    },
+                );
+            }
             module.replace_all_uses_with(result, module.op(new).results[0]);
             module.erase_op(op);
         }

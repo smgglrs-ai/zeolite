@@ -288,8 +288,14 @@ pub fn build_vpuip_default_hw_pipeline_40xx(
     v.push(BackendEntry::Pass(Box::new(
         crate::vpux::backend::vpux_ip::fuse_constants::FuseConstantsPass,
     )));
-    // :136-138 — Swizzling (enableWeightsSwizzling/ActivationSwizzling
-    // default off)
+    // :113-115 — Swizzling (TRANSLATED, the stage29-mnist4 session —
+    // THE CONFIG CORRECTION: enableActivationSwizzling DEFAULTS TRUE
+    // on NPU40XX (passes.hpp:47-48); the golden mnist's DeclareBuffers
+    // carry swizzlingKey=5. The weights arm declines on the corpus
+    // (fused consts))
+    v.push(BackendEntry::Pass(Box::new(
+        crate::vpux::backend::vpux_ip::swizzling::SwizzlingPass,
+    )));
     // :125-127 — LegalizeRepeatingFuncCalls RUNS for the default compile:
     // the guard is `if (!DebatcherOptions::isAvailable(options))` —
     // debatch is NOT available for a plain (non-batch) vcl compile, so

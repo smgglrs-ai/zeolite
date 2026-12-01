@@ -311,6 +311,9 @@ fn resolve_addr_with_offset(ctx: &IrContext, v: ValueId) -> (AddrSymbol, u64) {
                 if name.dialect == "VPUIP" && name.op == "SubView" {
                     view_offset += subview_byte_offset_of(ctx, op);
                     v = ctx.op(op).operands[0];
+                } else if name.dialect == "VPUIP" && name.op == "ConcatView" {
+                    // the concat window starts at the first piece's base
+                    v = ctx.op(op).operands[0];
                 } else if name.dialect == "VPUIP"
                     && matches!(
                         name.op.as_str(),
@@ -323,7 +326,9 @@ fn resolve_addr_with_offset(ctx: &IrContext, v: ValueId) -> (AddrSymbol, u64) {
                     )
                 {
                     v = ctx.op(op).operands[0];
-                } else if name.dialect == "VPUIP" && name.op == "NNDMA" {
+                } else if name.dialect == "VPUIP"
+                    && matches!(name.op.as_str(), "NNDMA" | "ConvertDMA")
+                {
                     v = ctx.op(op).operands[1];
                 } else if name.dialect == "VPUIP" && name.op == "NCEClusterTask" {
                     v = *ctx.op(op).operands.last().unwrap();
@@ -346,24 +351,37 @@ fn resolve_addr_with_offset(ctx: &IrContext, v: ValueId) -> (AddrSymbol, u64) {
     )
 }
 
-/// The SubView's byte offset (static offsets in the SubView's element
-/// units, dotted with the compact strides).
+/// The SubView's byte offset — the static offsets (in the SubView's
+/// logical dims) dotted with the BASE buffer's per-dim strides (the
+/// memref SubView semantics: the window sits at
+/// base + Σ offsets[i] * base_strides[i]). The strides come from the
+/// base type's explicit strides (bits, per logical dim) or the compact
+/// strides of the base shape when the base is dense — the SUBVIEW's
+/// own shape is NOT the stride source (the EAC C-tail SubView
+/// [0,1,0,0] over the [1,16,28,28] NHWC buffer offsets by ONE CHANNEL
+/// (2 B), not one H-plane — the golden's zero-pad DMA dst
+/// 0x40218002).
 fn subview_byte_offset_of(ctx: &IrContext, op: OpId) -> u64 {
-    let ty = ctx.value(ctx.op(op).results[0]).ty.clone();
-    let elem_bytes = ((ty.elem_type.bit_width() as i64 + 7) / 8) as u64;
+    let base_ty = ctx.value(ctx.op(op).operands[0]).ty.clone();
+    let elem_bits = base_ty.elem_type.bit_width() as u64;
+    let elem_bytes = elem_bits.div_ceil(8);
     let offsets = ctx
         .get_attr(op, "static_offsets")
         .and_then(|a| a.as_int_array())
         .map(|a| a.to_vec())
         .unwrap_or_default();
-    let shape = ty.shape.raw();
-    let mut stride: u64 = 1;
-    let mut off: u64 = 0;
-    for i in (0..shape.len()).rev() {
-        off += (offsets.get(i).copied().unwrap_or(0) as u64) * stride;
-        stride *= shape[i].max(0) as u64;
-    }
-    off * elem_bytes
+    // the BASE's per-LOGICAL-dim strides in bits — get_strides() (the
+    // explicit attr or the ORDER-AWARE compact strides: a dense NHWC
+    // base's logical C-stride is ONE element, not one H-plane — the
+    // EAC C-tail SubView [0,1,0,0] offsets by 2 B, the golden's
+    // 0x40218002)
+    let base_strides_bits: Vec<u64> = base_ty.get_strides().iter().map(|&b| b as u64).collect();
+    offsets
+        .iter()
+        .zip(base_strides_bits.iter())
+        .map(|(o, s)| (*o as u64).max(0) * (s / elem_bits))
+        .sum::<u64>()
+        * elem_bytes
 }
 
 fn resolve_addr_raw(
@@ -501,57 +519,65 @@ struct DmaTaskFields {
     width_dst: u32,
 }
 
-/// The DMA transaction pattern of one side
-/// (utils/dma_transaction_utils.cpp `reduceDimsForDma` — the
-/// contiguous-dim collapse over the mem strides): returns
-/// (innermost contiguous bytes, outer count, outer byte stride). A
-/// fully compact type reduces to (total bytes, 0, 0) — the 1-D form.
-fn dma_transaction_pattern(ctx: &IrContext, v: ValueId) -> (u32, u32, u32) {
+/// The DMA transaction pattern of one side — `reduceDimsForDma`
+/// (utils/dma_transaction_utils.cpp:120-220, 1:1): the mem shape/strides
+/// extended with the element-size dim (shape push_back elemBits, strides
+/// insert the batch stride at the front), then the innermost-out walk
+/// accumulating compact dims and pushing a (size, stride) pair at every
+/// non-compact boundary. Returns the reduced (dims, strides) lists,
+/// innermost dim in BYTES, outer dims in ELEMENTS, strides in BYTES
+/// (the reference's DMAPattern convention).
+fn dma_transaction_pattern(ctx: &IrContext, v: ValueId) -> (Vec<u64>, Vec<u64>) {
     let ty = &ctx.value(v).ty;
-    let elem_bytes = ((ty.elem_type.bit_width() as u64 + 7) / 8) as u32;
-    let mem_shape: Vec<i64> = ty.mem_shape().to_vec();
-    let mem_strides: Vec<i64> = ty
-        .get_mem_strides()
-        .iter()
-        .map(|&b| (b as u64 / ty.elem_type.bit_width() as u64) as i64)
-        .collect();
-    // skip the leading size-1 mem dims
-    let mut start = 0usize;
-    while start + 1 < mem_shape.len() && mem_shape[start] == 1 {
-        start += 1;
+    let elem_bits = ty.elem_type.bit_width() as u64;
+    let mut mem_shape: Vec<u64> = ty.mem_shape().iter().map(|&d| d.max(0) as u64).collect();
+    let mut mem_strides: Vec<u64> = ty.get_mem_strides().iter().map(|&b| b as u64).collect();
+    if mem_shape.is_empty() || mem_strides.is_empty() {
+        // the scalar arm (:132-136): a 1-element byte-aligned transfer
+        let aligned = elem_bits.div_ceil(8).max(1);
+        return (vec![aligned], vec![aligned]);
     }
-    // the innermost contiguous run
-    let mut run_elems: i64 = mem_shape.last().copied().unwrap_or(0);
-    let mut i = mem_shape.len() as i64 - 2;
-    while i >= start as i64 {
-        let idx = i as usize;
-        if mem_shape[idx] == 1 {
-            i -= 1;
-            continue;
+    // the extension (:139-140): shape += elemSize, strides = batch || strides
+    let batch = mem_strides[0] * mem_shape[0];
+    mem_strides.insert(0, batch);
+    mem_shape.push(elem_bits);
+    // the innermost-out walk (:152-168) — everything in BITS
+    let mut dims: Vec<u64> = Vec::new();
+    let mut strides: Vec<u64> = Vec::new();
+    let mut accumulated: u64 = 1;
+    let mut previous_stride: u64 = 1;
+    for dim in (0..mem_shape.len()).rev() {
+        let size = mem_shape[dim];
+        let stride = mem_strides[dim];
+        accumulated *= size;
+        // non-compact boundary: size * previousStride != stride
+        if size * previous_stride != stride {
+            dims.push(accumulated);
+            strides.push(stride);
+            accumulated = elem_bits;
         }
-        // contiguous when this dim's stride equals the current run
-        if mem_strides[idx] == run_elems {
-            run_elems *= mem_shape[idx];
+        previous_stride = stride;
+    }
+    // the flush (:171-175)
+    if accumulated > elem_bits || dims.is_empty() {
+        dims.push(accumulated);
+        strides.push(mem_strides[0]);
+    }
+    // the byte conversion (:177-200): dim[0] byte-aligned, the outer
+    // dims divided by elemSize, all strides byte-aligned
+    let mut out_dims = Vec::with_capacity(dims.len());
+    for (i, &d) in dims.iter().enumerate() {
+        if i == 0 {
+            out_dims.push(d.div_ceil(8));
         } else {
-            break;
+            out_dims.push(d / elem_bits);
         }
-        i -= 1;
     }
-    let width = (run_elems as u32) * elem_bytes;
-    // the outer dim: the next non-1 dim above the run
-    let mut outer_count = 0u32;
-    let mut outer_stride = 0u32;
-    let mut j = i;
-    while j >= start as i64 {
-        let idx = j as usize;
-        if mem_shape[idx] != 1 {
-            outer_count = mem_shape[idx] as u32;
-            outer_stride = (mem_strides[idx] as u32) * elem_bytes;
-            break;
-        }
-        j -= 1;
-    }
-    (width, outer_count, outer_stride)
+    let mut out_strides: Vec<u64> = strides.iter().map(|&s| s.div_ceil(8)).collect();
+    // reverse to the memref dim order (innermost last)
+    out_dims.reverse();
+    out_strides.reverse();
+    (out_dims, out_strides)
 }
 
 /// Compose one VpuDMATask (192-B DmaDescriptor + 8-B sched + 24-B pad)
@@ -674,6 +700,82 @@ fn out_of_order_flags(ctx: &IrContext, dma_tasks: &[OpId]) -> Vec<bool> {
 }
 
 /// Emit every task section the chain can produce.
+/// The const.Declare a DMA src chain resolves to (the pure-view walk —
+/// the const feeds the DMA directly or through the fold chain's
+/// views).
+fn const_decl_of(ctx: &IrContext, v: ValueId) -> Option<OpId> {
+    let mut v = v;
+    for _ in 0..8 {
+        match ctx.value(v).def {
+            ValueDef::OpResult { op, .. } => {
+                let n = &ctx.op(op).name;
+                if n.dialect == "const" && n.op == "Declare" {
+                    return Some(op);
+                }
+                if n.dialect == "VPUIP"
+                    && matches!(
+                        n.op.as_str(),
+                        "View"
+                            | "ViewOp"
+                            | "SubView"
+                            | "PermuteCast"
+                            | "GenericReshape"
+                            | "ShapeCast"
+                    )
+                {
+                    v = ctx.op(op).operands[0];
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// The constant-section layout: every const a DMA reads, in DMA-task
+/// order, 64-B-aligned starts. Returns (const op -> slot offset, the
+/// section bytes).
+fn collect_constant_slots(
+    ctx: &IrContext,
+    dma_tasks: &[OpId],
+) -> (std::collections::HashMap<OpId, u64>, Vec<u8>) {
+    let mut slots = std::collections::HashMap::new();
+    let mut data: Vec<u8> = Vec::new();
+    for &t in dma_tasks {
+        let inner = inner_op(ctx, t);
+        let n = &ctx.op(inner).name;
+        if !matches!(
+            n.op.as_str(),
+            "NNDMA" | "ConvertDMA" | "PermuteDMA" | "GatherDMA" | "Copy"
+        ) {
+            continue;
+        }
+        let Some(c) = const_decl_of(ctx, ctx.op(inner).operands[0]) else {
+            continue;
+        };
+        if slots.contains_key(&c) {
+            continue;
+        }
+        let Some(bytes) = ctx
+            .get_attr(c, "content_bytes")
+            .or_else(|| ctx.get_attr(c, "content"))
+            .and_then(|a| match a {
+                crate::vpux::ir::Attribute::Bytes(b) => Some(b.clone()),
+                _ => None,
+            })
+        else {
+            continue;
+        };
+        let slot = (data.len() + 63) / 64 * 64;
+        data.resize(slot, 0);
+        data.extend_from_slice(&bytes);
+        slots.insert(c, slot as u64);
+    }
+    (slots, data)
+}
+
 pub fn emit_task_sections(ctx: &IrContext) -> Result<TaskSections, String> {
     let all = tasks(ctx);
     let dma_tasks: Vec<OpId> = all
@@ -685,6 +787,16 @@ pub fn emit_task_sections(ctx: &IrContext) -> Result<TaskSections, String> {
         })
         .collect();
     let ooo = out_of_order_flags(ctx, &dma_tasks);
+
+    // THE CONSTANT SECTION MODEL (the stage29-mnist4 session): every
+    // const.Declare a DMA reads (its src chain) gets a slot in
+    // buffer.Constant — DMA-task order, 64-B-aligned starts (the
+    // golden mnist's own layout: [zero-pad 23552][conv1 fused 1792]
+    // [conv2 fused 7680][fc fused 5888] = 38912 — the zero-pad const
+    // at slot 0 with its 23520 B zero content padded to 23552). The
+    // src relocations carry each const's slot as the addend (the
+    // golden's rela.task.dma.0.0.symtab addends 0/23552/25344/33024).
+    let (const_slots, const_section_data) = collect_constant_slots(ctx, &dma_tasks);
 
     // the DMA lists: (tile, channel) queues in FIFO order —
     // collectMappedInferenceTaskInfo's dmaHeads/dmaCount model
@@ -775,12 +887,39 @@ pub fn emit_task_sections(ctx: &IrContext) -> Result<TaskSections, String> {
                 // :143)
                 let src = ctx.op(inner).operands[0];
                 let dst = ctx.op(inner).operands[1];
-                let (sw, sc, ss) = dma_transaction_pattern(ctx, src);
-                let (dw, dc, ds) = dma_transaction_pattern(ctx, dst);
-                let src_dims = if sc > 0 { 2 } else { 1 };
-                let dst_dims = if dc > 0 { 2 } else { 1 };
+                // the reduced transaction patterns (reduceDimsForDma +
+                // getDMATransactionConfigFromTransaction,
+                // dma_transaction.cpp:122-144): the pattern lists are in
+                // MEMREF order (outermost first); the descriptor's
+                // dim_size words take the dims REVERSED (index 0 = the
+                // innermost width), and the stride words take the
+                // reversed strides MINUS the outermost — stride_1 pairs
+                // with the INNERMOST dim (the line stride), the
+                // outermost stride is dropped. numDims = max(rank) - 1.
+                let (sdims, sstrides) = dma_transaction_pattern(ctx, src);
+                let (ddims, dstrides) = dma_transaction_pattern(ctx, dst);
+                let inner = |d: &[u64]| d.last().copied().unwrap_or(0) as u32;
+                // stride_1 pairs with the innermost dim; a 1-D pattern
+                // contributes NO stride word (the reversed-minus-last
+                // copy is empty — the golden's 1-D src side carries 0)
+                let line = |s: &[u64], d: &[u64]| {
+                    if d.len() > 1 {
+                        s.last().copied().unwrap_or(0) as u32
+                    } else {
+                        0
+                    }
+                };
+                let count = |d: &[u64]| {
+                    if d.len() > 1 {
+                        d[d.len() - 2] as u32
+                    } else {
+                        0
+                    }
+                };
+                let (sw, sc, ss) = (inner(&sdims), count(&sdims), line(&sstrides, &sdims));
+                let (dw, dc, ds) = (inner(&ddims), count(&ddims), line(&dstrides, &ddims));
                 specs.push(Spec::Real(DmaTaskFields {
-                    num_dim: src_dims.max(dst_dims) - 1,
+                    num_dim: sdims.len().max(ddims.len()) as u64 - 1,
                     out_of_order: ooo[i],
                     memset_en: false,
                     width: sw,
@@ -840,6 +979,23 @@ pub fn emit_task_sections(ctx: &IrContext) -> Result<TaskSections, String> {
                 Spec::Real(f) => {
                     let (desc, src_sym, dst_sym) = compose_dma_task(ctx, f);
                     data.extend_from_slice(&desc);
+                    // the constant src's slot rides the relocation
+                    // addend (the golden's per-const offsets)
+                    let src_sym = match src_sym {
+                        AddrSymbol::Reloc {
+                            symbol,
+                            addend: orig,
+                        } if symbol == "buffer.Constant.0.constant" => {
+                            let slot = const_decl_of(ctx, f.src)
+                                .and_then(|c| const_slots.get(&c).copied())
+                                .unwrap_or(orig as u64);
+                            AddrSymbol::Reloc {
+                                symbol,
+                                addend: slot as i64,
+                            }
+                        }
+                        other => other,
+                    };
                     for (off, sym) in [(40u64, src_sym), (48u64, dst_sym)] {
                         match sym {
                             AddrSymbol::Reloc { symbol, addend } => relas.push(SectionRela {
@@ -1020,7 +1176,7 @@ pub fn emit_task_sections(ctx: &IrContext) -> Result<TaskSections, String> {
         .copied()
         .filter(|&t| ctx.op(inner_op(ctx, t)).name.op == "NCEClusterTask")
         .collect();
-    let (dpu_invariants, dpu_invariant_relas, dpu_variants, dpu_variant_relas, constant_data) =
+    let (dpu_invariants, dpu_invariant_relas, dpu_variants, dpu_variant_relas, _constant_data) =
         emit_dpu_tasks(ctx, &nce_tasks, &locations)?;
 
     Ok(TaskSections {
@@ -1038,7 +1194,7 @@ pub fn emit_task_sections(ctx: &IrContext) -> Result<TaskSections, String> {
         dpu_invariant_relas,
         dpu_variants,
         dpu_variant_relas,
-        constant_data,
+        constant_data: const_section_data,
         work_item_of_task,
     })
 }
@@ -1053,40 +1209,48 @@ pub fn emit_task_sections(ctx: &IrContext) -> Result<TaskSections, String> {
 /// getRootBufferPointer's viewOffset walk, patch_weights_table.cpp:
 /// 305-327 "Only SubViewOp is assumed to contribute to offset change"),
 /// the ViewOp is a pure retype.
-fn nce_operand_addr(ctx: &IrContext, v: ValueId) -> Option<u64> {
+/// The operand's (CMX address, swizzled) — the walk resolves the view
+/// chain to the root DeclareBuffer; `swizzled` reports the buffer's
+/// swizzlingKey attr (the Swizzling pass's stamp — the emitter's
+/// odu_cfg swizzle_key / variant swizzle_key_offset sources).
+fn nce_operand_addr(ctx: &IrContext, v: ValueId) -> Option<(u64, bool)> {
     let mut v = v;
     let mut view_offset: u64 = 0;
     for _ in 0..8 {
         match ctx.value(v).def {
             ValueDef::OpResult { op, .. } => {
                 let n = &ctx.op(op).name;
-                if n.dialect == "VPUIP" && n.op == "NNDMA" {
+                if n.dialect == "VPUIP" && (n.op == "NNDMA" || n.op == "ConvertDMA") {
                     // the DMA result aliases its output buffer (operand 1)
                     v = ctx.op(op).operands[1];
                 } else if n.dialect == "VPUIP" && n.op == "SubView" {
-                    // the byte offset: static_offsets . compact strides
-                    // of the subview shape, in the subview's element size
-                    let ty = ctx.value(ctx.op(op).results[0]).ty.clone();
-                    let elem_bytes = ((ty.elem_type.bit_width() as i64 + 7) / 8) as u64;
-                    let offsets = ctx
-                        .get_attr(op, "static_offsets")
-                        .and_then(|a| a.as_int_array())
-                        .map(|a| a.to_vec())
-                        .unwrap_or_default();
-                    let shape = ty.shape.raw();
-                    let mut stride: u64 = 1;
-                    let mut off: u64 = 0;
-                    for i in (0..shape.len()).rev() {
-                        off += (offsets.get(i).copied().unwrap_or(0) as u64) * stride;
-                        stride *= shape[i].max(0) as u64;
-                    }
-                    view_offset += off * elem_bytes;
+                    // the byte offset: static_offsets . the BASE buffer's
+                    // strides (subview_byte_offset_of — see its doc)
+                    view_offset += subview_byte_offset_of(ctx, op);
+                    v = ctx.op(op).operands[0];
+                } else if n.dialect == "VPUIP" && n.op == "ConcatView" {
+                    // the concat's window starts at the FIRST piece's base
+                    // (the EAC concat: piece 0 is the [0,0,0,0] SubView —
+                    // the task input covers the whole buffer)
                     v = ctx.op(op).operands[0];
                 } else if n.dialect == "VPUIP"
-                    && (n.op == "View" || n.op == "ViewOp" || n.op == "GenericReshape")
+                    && matches!(
+                        n.op.as_str(),
+                        "View"
+                            | "ViewOp"
+                            | "GenericReshape"
+                            | "PermuteCast"
+                            | "ShapeCast"
+                            | "QuantizeCast"
+                    )
                 {
                     // a pure retype — no offset contribution
                     v = ctx.op(op).operands[0];
+                } else if n.dialect == "VPUIP" && (n.op == "NCEClusterTask" || n.op == "SW.Kernel")
+                {
+                    // the compute result aliases its output buffer (the
+                    // last operand — the output_buffs group)
+                    v = *ctx.op(op).operands.last().unwrap();
                 } else if n.dialect == "VPURT" && n.op == "DeclareBuffer" {
                     let section = ctx
                         .get_attr(op, "section")
@@ -1098,11 +1262,12 @@ fn nce_operand_addr(ctx: &IrContext, v: ValueId) -> Option<u64> {
                         .and_then(|a| a.as_int())
                         .unwrap_or(0);
                     if section.contains("CMX") {
-                        return Some(
+                        return Some((
                             crate::vpux::backend::vpux_ip::feasible_allocation::CMX_BASE
                                 + off as u64
                                 + view_offset,
-                        );
+                            ctx.get_attr(op, "swizzlingKey").is_some(),
+                        ));
                     }
                     return None;
                 } else {
@@ -1263,16 +1428,19 @@ fn emit_dpu_tasks(
         // slot_operand frame above — the MAXPOOL tasks carry no
         // weights/weight_table, their wt/kg fields resolve to the CMX
         // base)
-        let act_addr = nce_operand_addr(ctx, input_v)
-            .unwrap_or(crate::vpux::backend::vpux_ip::feasible_allocation::CMX_BASE);
-        let odu_addr = nce_operand_addr(ctx, output_v)
-            .unwrap_or(crate::vpux::backend::vpux_ip::feasible_allocation::CMX_BASE);
+        let act_resolved = nce_operand_addr(ctx, input_v);
+        let odu_resolved = nce_operand_addr(ctx, output_v);
+        let cmx_base = crate::vpux::backend::vpux_ip::feasible_allocation::CMX_BASE;
+        let act_addr = act_resolved.map(|(a, _)| a).unwrap_or(cmx_base);
+        let odu_addr = odu_resolved.map(|(a, _)| a).unwrap_or(cmx_base);
+        let act_swizzled = act_resolved.map(|(_, s)| s).unwrap_or(false);
+        let odu_swizzled = odu_resolved.map(|(_, s)| s).unwrap_or(false);
         let wt_base = weights_v
-            .and_then(|w| nce_operand_addr(ctx, w))
-            .unwrap_or(crate::vpux::backend::vpux_ip::feasible_allocation::CMX_BASE);
+            .and_then(|w| nce_operand_addr(ctx, w).map(|(a, _)| a))
+            .unwrap_or(cmx_base);
         let kg_table_addr = weight_table_v
-            .and_then(|w| nce_operand_addr(ctx, w))
-            .unwrap_or(crate::vpux::backend::vpux_ip::feasible_allocation::CMX_BASE);
+            .and_then(|w| nce_operand_addr(ctx, w).map(|(a, _)| a))
+            .unwrap_or(cmx_base);
         // THE FUSED-FORM REGISTER DELTAS (the sparsity-compressed
         // weights — the golden m4's own form):
         // - wt_offset = 0x0 STATIC (dpu.cpp:114-129 — the reloc's
@@ -1291,10 +1459,23 @@ fn emit_dpu_tasks(
                 .get_attr(inner, "sparsity_compression_num_elems")
                 .is_some();
         let wt_base = if fused { 0 } else { wt_base };
-        let invariant_addr = locations
-            .location
-            .get(&(t, super::task_locations::TaskListKind::DpuInvariant))
-            .copied()
+        // THE INVARIANT LIST BASE (the stage29-mnist4 fix): the gen's
+        // register model steps the self-referencing words by
+        // `invariant_addr + 352 * inv_idx` (the slab model) — the
+        // NCE-task slots are CONTIGUOUS (ResolveWLMTaskLocation's slot
+        // walk: slot 27+i for the 5-task group), so the plan must carry
+        // the FIRST task's location and let inv_idx step to its own
+        // slot. The per-task location would DOUBLE-count the stride
+        // (the tm pad_value / invar_ptr words stepped 704 B per task —
+        // the golden's stride is 352).
+        let invariant_addr = nce_tasks
+            .first()
+            .and_then(|&t0| {
+                locations
+                    .location
+                    .get(&(t0, super::task_locations::TaskListKind::DpuInvariant))
+                    .copied()
+            })
             .unwrap_or(0);
         let variant_addr = locations
             .location
@@ -1326,7 +1507,19 @@ fn emit_dpu_tasks(
             wait_mask_lo: wait_lo,
             post_mask_lo: post_lo,
             deprecated_pad: 0x401,
-            next_variant_addr: None,
+            // THE VARIANT CHAIN (dpu_variant_rewriter.cpp:68-70 +
+            // VPUMI40XX2VPUASM dpu_variant_rewriter.cpp:19-30): the
+            // variant's NextLink (the previousTask chain the VPUMI40XX
+            // variants carry) sets next_sram_job_valid + the next
+            // variant's encoded slot — the DPU prefetches the next sram
+            // job. The 5 NCE tasks' variants chain in LIST order, the
+            // last terminates (the golden's var[0..3] carry valid=1).
+            next_variant_addr: nce_tasks.get(idx + 1).and_then(|&tn| {
+                locations
+                    .location
+                    .get(&(tn, super::task_locations::TaskListKind::DpuVariant))
+                    .copied()
+            }),
         };
         // the workload split: the corpus form is one workload covering
         // the whole output (the single-tile tiles() head)
@@ -1349,6 +1542,66 @@ fn emit_dpu_tasks(
                 // the variant's fillProfilingCfg words
                 var.registers.offset_addr &= !((1 << 13) | (1 << 14));
                 var.registers.hwp_wload_id = 0;
+            }
+        }
+        // THE STAGE29-MNIST4 REGISTER DELTAS (the golden mnist-12's own
+        // forms, each pinned by the blob diff):
+        // - kernel_pad_cfg pad_*_en (bits 1-4) CLEARED: NO lowerToReg
+        //   writer sets them (the only padding words are the variant's
+        //   IDUPadding pad_count fields, lower_to_registers.hpp:812-826)
+        //   — the golden's padded convs ([2,2,2,2] on conv1/conv2)
+        //   carry kpc = 0x40208aa0 with the pad bits clear. The gen's
+        //   pad>0 arm is the divergence (m4's convs are unpadded, so
+        //   its byte gate never caught it).
+        // - odu_cfg memory mode + permutation (expand_dpu_config_
+        //   invariant_odu.cpp:108-128 + 176-192): configurePermuteMode
+        //   maps the OUTPUT dims order onto ODUPermuteDataMode (NHWC ->
+        //   PERMUTE_ZXY = 0, skipped at :230-232; NCHW -> PERMUTE_XYZ
+        //   = 5, the golden pool2's bits 27-29), and
+        //   configureMemoryMode maps isSuperdense onto mode bit 18 (the
+        //   golden's superdense 3x3 MaxPool [1,16,4,4] NCHW — W=4 is
+        //   not 16-aligned, nce_sparsity.cpp:443-455).
+        {
+            let invp = &mut inv as *mut _ as *mut crate::workload_dpu::VpuDPUInvariant;
+            let out_order = out_ty.order.canonical_name().to_string();
+            let out_mem_inner = out_ty.mem_shape().last().copied().unwrap_or(0);
+            let out_elem_bits = out_ty.elem_type.bit_width() as i64;
+            let alignment = std::cmp::max(128 / out_elem_bits, 16);
+            let is_superdense = out_mem_inner % alignment != 0;
+            unsafe {
+                (*invp).registers.kernel_pad_cfg &= !0x1E;
+                let mut odu = (*invp).registers.odu_cfg;
+                // configurePermuteMode (bits 27-29; ZXY=0 is the skip
+                // default — only the non-ZXY modes are written)
+                let perm: u32 = match out_order.as_str() {
+                    "NWHC" => 1,
+                    "NWCH" => 2,
+                    "NCWH" => 3,
+                    "NHCW" => 4,
+                    "NCHW" => 5,
+                    _ => 0, // NHWC -> PERMUTE_ZXY
+                };
+                odu |= perm << 27;
+                if is_superdense {
+                    odu |= 1 << 18; // MODE_SUPERDENSE
+                }
+                // configureSwizzleData (expand_dpu_config_invariant_odu.
+                // cpp:131-143 + ODUSwizzleDataOp -> lower_to_registers
+                // .hpp:667-671): the OUTPUT buffer's swizzle key lands
+                // in odu_cfg bits 21-23 (the golden's swizzled tasks
+                // carry 0x06a20004 — key 5)
+                if odu_swizzled {
+                    odu |= 5 << 21;
+                }
+                (*invp).registers.odu_cfg = odu;
+                // IDUActSwizzleOp -> Field_swizzle_key_offset
+                // (lower_to_registers.hpp:771-775; the field sits at
+                // bits 6-8 — types.td:504 bf_SwizzleKeyOffsetAddr size
+                // 3 pos 6): the INPUT buffer's swizzle key on the
+                // variant (the golden's 0x40000153 — key 5 = 0x140)
+                if act_swizzled {
+                    var.registers.offset_addr |= 5 << 6;
+                }
             }
         }
         let inv_bytes =

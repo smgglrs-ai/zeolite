@@ -455,8 +455,9 @@ mod tests {
         // +2 SE-ptrs gaps, +1 PropagateSparsityCompression,
         // +1 UngroupBufferSection, +1 ComputeSESizes (pre-FuseConsts),
         // +1 FlattenSparseWeightsTypes, +1 ComputeSESizes (post),
-        // +1 AdjustInputDataForExplicitSETable
-        assert_eq!(members.len(), 99);
+        // +1 AdjustInputDataForExplicitSETable,
+        // +1 Swizzling (the stage29-mnist4 config correction)
+        assert_eq!(members.len(), 100);
         // the two io-DMA members are TRANSLATED (no longer gaps)
         let io_dma: Vec<&str> = members
             .iter()
