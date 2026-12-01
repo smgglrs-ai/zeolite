@@ -476,16 +476,42 @@ pub fn count_non_sparse_elements_per_oc(content: &[u8], ty: &NdType) -> Result<V
         ));
     }
     let mut elems = vec![0i64; oc as usize];
-    for o in 0..oc {
-        for p in 0..workload_size as i64 {
-            let i = p / (ky * kx);
-            let y = (p % (ky * kx)) / kx;
-            let x = p % kx;
-            let idx = reader.elem_at_logical(&[o, i, y, x]);
-            let b = &content[idx * elem_bytes..(idx + 1) * elem_bytes];
-            if !is_sparsity_value(b) {
-                elems[o as usize] += 1;
+    // PERF (the stage32-zdec9 compile-perf round): the per-element
+    // div/mod decomposition + the O(rank) elem_at_logical dot product
+    // dominated SparsifyWeights on zdec2 (~22 ms, debug-built); the
+    // memory offset is linear in (o,i,y,x) and p iterates them
+    // odometer-style, so the offset is maintained incrementally —
+    // the idx sequence is exactly elem_at_logical's (the m4/mnist
+    // byte gates pin the counts).
+    let reader_coef = |d: usize| -> i64 {
+        for (pos, dm) in reader.perm.iter().enumerate() {
+            if dm.0 as usize == d {
+                return reader.strides[pos];
             }
+        }
+        0
+    };
+    let (c0, c1, c2, c3) = (
+        reader_coef(0),
+        reader_coef(1),
+        reader_coef(2),
+        reader_coef(3),
+    );
+    for o in 0..oc {
+        let mut idx = o * c0;
+        for _ in 0..ic {
+            for _ in 0..ky {
+                for _ in 0..kx {
+                    let i = idx as usize;
+                    let b = &content[i * elem_bytes..(i + 1) * elem_bytes];
+                    if !is_sparsity_value(b) {
+                        elems[o as usize] += 1;
+                    }
+                    idx += c3;
+                }
+                idx += c2 - kx * c3;
+            }
+            idx += c1 - ky * c2;
         }
     }
     Ok(elems)
@@ -570,10 +596,11 @@ pub fn sparsify_content(content: &[u8], ty: &NdType) -> Result<Vec<u8>, String> 
         }
     };
     let mut out = Vec::new();
+    // PERF (the stage32-zdec9 round): chunks_exact over the OC block —
+    // no per-element slice bounds-checks (behavior-identical)
     for o in 0..oc as usize {
         let base = o * workload_size * elem_bytes;
-        for p in 0..workload_size {
-            let b = &content[base + p * elem_bytes..base + (p + 1) * elem_bytes];
+        for b in content[base..base + workload_size * elem_bytes].chunks_exact(elem_bytes) {
             if !is_sparsity_value(b) {
                 out.extend_from_slice(b);
             }
@@ -633,8 +660,12 @@ pub fn sparsity_map_content(content: &[u8], ty: &NdType) -> Result<Vec<u8>, Stri
     for o in 0..oc as usize {
         let base = o * workload_size * elem_bytes;
         let row_start = o * map_row_bytes;
-        for p in 0..workload_size {
-            let b = &content[base + p * elem_bytes..base + (p + 1) * elem_bytes];
+        // PERF (the stage32-zdec9 round): chunks_exact — no per-element
+        // slice bounds-checks (behavior-identical)
+        for (p, b) in content[base..base + workload_size * elem_bytes]
+            .chunks_exact(elem_bytes)
+            .enumerate()
+        {
             if !is_sparsity_value(b) {
                 // :45-54 — outIdx = oc*rowBytes + in_idx/8, bit
                 // shift = in_idx % 8.
