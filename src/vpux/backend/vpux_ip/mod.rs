@@ -43,6 +43,9 @@ pub mod fuse_last_copy;
 pub mod move_pure_view_op_before_copy;
 pub mod ops;
 pub mod optimize_async_deps;
+// GQA6 RECONCILE: TileActShaveKernelTask (the run tiling — the gqa
+// task-set owner, the stage31-gqa6 session) + UnrollSwKernel (the
+// per-run task split, NPU40XX :158)
 pub mod optimize_convert_dma;
 pub mod optimize_copies;
 pub mod patch_weights_table;
@@ -50,7 +53,9 @@ pub mod pipelines;
 pub mod propagate_sparsity_compression;
 pub mod static_allocation;
 pub mod swizzling;
+pub mod tile_act_shave_kernel;
 pub mod ungroup_sparse_buffers;
+pub mod unroll_sw_kernel;
 
 pub use add_copy_between_swkernels_and_network_io::AddCopyBetweenSWKernelsAndNetworkIOPass;
 pub use convert_copy_to_dma::ConvertTransferOpsToDMAsPass;

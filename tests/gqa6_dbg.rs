@@ -107,3 +107,56 @@ fn gqa6_dbg_emit_blob() {
     let report = zeolite::vpux::diff::diff_blobs(&blob, &golden);
     println!("{}", zeolite::vpux::diff::render_report(&report));
 }
+
+/// Debug: the per-task params chunk offsets/lengths.
+#[test]
+fn gqa6_chunk_probe() {
+    let dir = corpus_dir().join("corpus");
+    let xml = std::fs::read(dir.join("zattn-gqa-rot.xml")).unwrap();
+    let bin = std::fs::read(dir.join("zattn-gqa-rot.bin")).unwrap();
+    let model = read_model(&xml, &bin).unwrap();
+    let module = import_network(&model, &ImportNetworkConfig::default()).unwrap();
+    let mut ctx = module.to_substrate();
+    let pc = PassContext::default();
+    for (_n, mut s) in stages() {
+        s.run(&mut ctx, &pc).unwrap();
+    }
+    ConvertLayers2VPUPass.run(&mut ctx, &pc).unwrap();
+    for mut e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
+        let _ = e.run(&mut ctx, &pc);
+    }
+    OneShotBufferizeVPU2VPUIPPass.run(&mut ctx, &pc).unwrap();
+    AddBuffersForNetResultsPass::default()
+        .run(&mut ctx, &pc)
+        .unwrap();
+    CanonicalizerPass.run(&mut ctx, &pc).unwrap();
+    run_default_hw_tail(&mut ctx, &pc);
+    let shv: Vec<_> = ctx
+        .walk_block(ctx.module_block())
+        .into_iter()
+        .filter(|&t| {
+            ctx.op(t).name.dialect == "VPURT" && ctx.op(t).name.op == "Task" && {
+                let b = ctx.exec_body_block(t);
+                let i = ctx.op(ctx.block(b).ops[0]).name.clone();
+                i.dialect == "VPUIP" && i.op == "SW.Kernel"
+            }
+        })
+        .collect();
+    for (i, &t) in shv.iter().enumerate() {
+        let ch = zeolite::vpux::shave_codegen::shave_params::emit_shave_params(&ctx, t);
+        let inner = {
+            let b = ctx.exec_body_block(t);
+            ctx.block(b).ops[0]
+        };
+        let kf = ctx
+            .get_attr(inner, "kernel_function")
+            .and_then(|a| a.as_str())
+            .unwrap_or("?")
+            .to_string();
+        let n_ops = ctx.op(inner).operands.len();
+        println!(
+            "CHUNK {i:2} {kf:40} n_operands={n_ops} len={}",
+            ch.data.len()
+        );
+    }
+}

@@ -119,6 +119,23 @@ fn tensor_data_addr(ctx: &IrContext, v: crate::vpux::ir::ValueId) -> Option<u64>
                 } else {
                     None
                 }
+            } else if name.dialect == "VPUIP" && name.op == "SubView" {
+                // GQA6 RECONCILE: the tiling pass's per-tile operand —
+                // the tile's address = the base buffer's + the tile's
+                // byte offset (offsets x strides, logical order, bits)
+                let base = tensor_data_addr(ctx, ctx.op(op).operands[0])?;
+                let ty = ctx.value(v).ty.clone();
+                let offsets = ctx
+                    .get_attr(op, "static_offsets")
+                    .and_then(|a| a.as_int_array())
+                    .map(|a| a.to_vec())
+                    .unwrap_or_default();
+                let strides = ty.get_strides();
+                let mut byte_offset: u64 = 0;
+                for (d, &off) in offsets.iter().enumerate() {
+                    byte_offset += (off as i64 * strides[d] as i64).max(0) as u64 / 8;
+                }
+                Some(base + byte_offset)
             } else if name.dialect == "VPUIP"
                 && matches!(name.op.as_str(), "NNDMA" | "Copy" | "SyncDMA")
             {
@@ -259,10 +276,15 @@ pub fn emit_shave_params(ctx: &IrContext, task: OpId) -> ShaveParams {
     }
     let _ = group_marker();
     fn group_marker() {}
-    // the release-descriptor zero tail (the golden rope's 136 B; the
-    // conv decode's "maxNumReleaseDesc release-descriptor area")
-    let tail = 128;
-    data.extend(std::iter::repeat(0u8).take(tail));
+    // GQA6 RECONCILE: NO per-chunk tail — the golden's 20-chunk
+    // params section steps 320/320/320/192/192/384.. (the CONTENT
+    // aligned to 64; byte-scanned chunk starts 0x0/0x140/0x280/
+    // 0x3c0/0x480/0x540/0x6c0/.../0x1740), with ONE 128-B section
+    // pad after the LAST chunk (emit_shave_params_section's
+    // SHAVE_KERNEL_PREFETCH_PAD) — the single-chunk goldens (rope
+    // 360+128=488, mnist 184+128=312) are the one-chunk special case
+    // of the same rule; the old per-chunk tail was that special case
+    // mistaken for the general form
     // the self-relative relocations (the golden's
     // rela.shave.params.symtab — R_VPU_32 at each memref's
     // dimsAddr/stridesAddr word; the golden's own ORDER: the input
