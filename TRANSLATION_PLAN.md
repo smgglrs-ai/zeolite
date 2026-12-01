@@ -3317,3 +3317,51 @@ AdjustMemorySpaceForSHVOps, the same owner gqa-rot blocks on).
 - Gates: m4 + rope FULL-BLOB BYTE GATES IDENTICAL after every commit;
   all 967 tests green; fmt clean; `zeolite blob` sha256
   795525b2..c96 unchanged; goldens untouched (read-only).
+
+## stage30-gqa5 (2026-12-01, branch stage30-gqa5) — THE MULTI-KERNEL SHAVE DELIVERY + THE MASK-AWARE SOFTMAX CHAIN: gqa-rot's blob 172648 -> 293496 B of the golden's 311384 (docs/vpux-gqa5-report.md)
+
+- **THE CASCADE MEASURED** (the stage30-mnist5 scheduler machinery on
+  gqa's own diff): barriers at APB entry 39 -> 34 (golden 31),
+  program.managedBarrier 888 -> 816 B (golden 744), bootstrap
+  148 -> 136 (golden 64); the task count 56-vs-59 and the page
+  structure are gqa's OWN boundary-form roots, not the scheduler's.
+- **THE SHAVE.TEXT QUESTION ANSWERED**: the golden's 156512-B section
+  is NOT the multi-kernel unrolled form nor the
+  isLegalAndBeneficalConvertToDMA class — it is the ORDINARY
+  ShaveBinaryResources multi-kernel delivery: 8 DISTINCT prebuild
+  kernels, each DeclareKernelTextOp at the 1-KiB
+  VPUX_SHAVE_ALIGNMENT, + the one 128-B section pad (every offset
+  byte-proven against the golden blob; every ELF in the pinned
+  checkout). The shave.params rule closed with it: one
+  KernelParamsOp per SW task at its 64-B alignment, the last chunk
+  un-padded, + the section pad — all 20 golden chunk boundaries and
+  the single-chunk goldens (rope 488, mnist 312) reproduce.
+- **LANDED**: merge_kernel_sections + emit_shave_params_section + the
+  per-task range text_window_base / invocation kernel_args addends
+  (the golden's own per-task values); the getKernelImpl softmax
+  mask-aware arm (softmax_inner_mask_aware + the threshold packed
+  into padSize — our run attrs [0, 16841711] are the golden's OWN,
+  byte-exact); the MemRefData dimsOrder = invertedCode() fix (the
+  golden's NHCW tensors carry 0x4231, not the hardcoded identity).
+- **TWO REAL BUGS FIXED**: (1) half_to_f32 read the gqa mask splat
+  0xFBFF as -32768 instead of -65504 ((1+mant)*2^(exp-25) instead of
+  (1+mant/1024)*2^(exp-15)) — replace_mask_fp16_min_with_inf never
+  fired, the SoftMax never went mask-aware; (2)
+  propagate_mem_permute_through_softmax carried the attr as
+  'mask_aware' while the IE op stores 'maskAware' — the swap dropped
+  it. Pins updated with the honest cascade (wave-4 stage deltas +
+  the wave-6 oracle characterization regenerated: const.Declare
+  7->8 across 03c..05b — the minus_inf const the reference's own
+  replace creates).
+- **THE REMAINDER** (the report's owner table): the shave.text delta
+  is now PURELY the kernel-set difference (our 2 MemPermute 'reorder'
+  SW tasks the golden eliminated — 33-vs-34 DMA; which Converts
+  exist — mm2conv/boundary forms; 16-vs-20 SW tasks), the CMX
+  address words (the allocation owner on gqa's own graph), the
+  barrier real-id permutation, the constant band, and the softmax
+  params 14-word scalar region (the golden-build-vs-checkout
+  divergence class — the checkout's sw_kernel.cpp does not produce
+  those words).
+- Gates: m4 + rope FULL-BLOB BYTE GATES IDENTICAL after every commit;
+  all 969 tests green; fmt clean; `zeolite blob` sha256
+  795525b2..c96 unchanged; goldens untouched (read-only).
