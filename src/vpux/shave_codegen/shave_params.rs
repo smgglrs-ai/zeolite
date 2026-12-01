@@ -51,6 +51,23 @@ pub struct ParamsRela {
     pub addend: i64,
 }
 
+/// One serialized kernel scalar arg — addBasicAttrToVector's typed
+/// append (sw_kernel_rewriter.cpp:128-138): IntegerAttr as i64 (8 B),
+/// FloatAttr as float (4 B).
+enum ScalarArg {
+    Int(i64),
+    Float(f64),
+}
+
+impl ScalarArg {
+    fn size(&self) -> usize {
+        match self {
+            ScalarArg::Int(_) => 8,
+            ScalarArg::Float(_) => 4,
+        }
+    }
+}
+
 /// The emitted params section.
 pub struct ShaveParams {
     pub data: Vec<u8>,
@@ -126,12 +143,17 @@ pub fn emit_shave_params(ctx: &IrContext, task: OpId) -> ShaveParams {
     let mut relas = Vec::new();
     // the kernel's SCALAR args — the SwKernelRun's `attrs` (the
     // KernelInfo.args the sw lowering threads, sw_utils.cpp:321-322):
-    // each serializes as ONE u64 word right after the MemRefData
-    // array (the rope golden's word at 160 = its RoPE mode scalar 1 —
-    // the stage28-fin session had it pinned as an unconditional
-    // "separator" word; the mnist golden's convert kernel carries NO
-    // scalar and its dims start directly at n*40, the +8-B owner of
-    // this session's shave.params 312-vs-304 delta)
+    // addBasicAttrToVector (sw_kernel_rewriter.cpp:128-138) serializes
+    // each entry TYPED — IntegerAttr as its i64 getSExtValue (8 B),
+    // FloatAttr as a C float (4 B) — appended right after the
+    // MemRefData array. The rope corpus golden's word at 160 is its
+    // INTEGER mode scalar 1 (8 B, dims at 168); the zdec2 golden's
+    // rope chunk carries the FLOAT 1.0f (0x3F800000, 4 B, dims 4 B
+    // past the struct end — the zdec18 root: our old filter coerced
+    // everything to one u64 word and DROPPED non-integer attrs, so
+    // the zdec2 arrays started at the bare struct end with every
+    // dims/strides addend 4 B short). The mnist golden's convert
+    // kernel carries NO scalar and its dims start directly at n*40.
     let body = ctx.exec_body_block(task);
     let inner_op = ctx.block(body).ops[0];
     let run = ctx
@@ -140,22 +162,40 @@ pub fn emit_shave_params(ctx: &IrContext, task: OpId) -> ShaveParams {
         .iter()
         .copied()
         .find(|&o| ctx.op(o).name.dialect == "VPUIP" && ctx.op(o).name.op == "SwKernelRun");
-    let scalar_args: Vec<i64> = run
+    let scalar_args: Vec<ScalarArg> = run
         .and_then(|r| ctx.get_attr(r, "attrs"))
         .and_then(|a| match a {
             crate::vpux::ir::Attribute::Array(arr) => Some(arr.clone()),
+            // a bare attrs attr (no ArrayAttr wrapper): one entry
             _ => None,
         })
         .map(|arr| {
             arr.iter()
-                .filter_map(|a| {
-                    a.as_int()
-                        .or_else(|| a.as_int_array().and_then(|v| v.first().copied()))
+                .filter_map(|a| match a {
+                    crate::vpux::ir::Attribute::Int { value, .. } => {
+                        Some(ScalarArg::Int(*value))
+                    }
+                    crate::vpux::ir::Attribute::Float(f) => Some(ScalarArg::Float(*f)),
+                    // ZDEC18: the rope kernels' FloatAttr rides the
+                    // Opaque form (the IR's print-fidelity encoding of
+                    // an mlir::FloatAttr the structured attrs never
+                    // modeled) — "1.000000e+00 : f64", the f64 text
+                    // before the " : " type suffix
+                    crate::vpux::ir::Attribute::Opaque(s) => {
+                        s.split(" : ").next().and_then(|v| v.parse::<f64>().ok()).map(ScalarArg::Float)
+                    }
+                    // ZDEC18: the documented pre-existing narrow form —
+                    // an IntArray element coerces to its FIRST i64 (the
+                    // corpus kernels that carry it are single-entry)
+                    crate::vpux::ir::Attribute::IntArray(v) => {
+                        v.first().map(|&v| ScalarArg::Int(v))
+                    }
+                    _ => None,
                 })
                 .collect()
         })
         .unwrap_or_default();
-    let array_base = n * 40 + scalar_args.len() * 8;
+    let array_base = n * 40 + scalar_args.iter().map(|a| a.size()).sum::<usize>();
     // pass 1: the headers
     for (i, &v) in tensors.iter().enumerate() {
         let ty = &ctx.value(v).ty;
@@ -182,9 +222,14 @@ pub fn emit_shave_params(ctx: &IrContext, task: OpId) -> ShaveParams {
         data.extend_from_slice(&m);
         let _ = i;
     }
-    // the kernel's scalar args (one u64 word each — see the doc above)
-    for &a in &scalar_args {
-        data.extend_from_slice(&(a as u64).to_le_bytes());
+    // the kernel's scalar args (typed — see the doc above)
+    for a in &scalar_args {
+        match *a {
+            // IntegerAttr: getSExtValue — the i64 append
+            ScalarArg::Int(v) => data.extend_from_slice(&(v as u64).to_le_bytes()),
+            // FloatAttr: static_cast<float> — the 4-B append
+            ScalarArg::Float(f) => data.extend_from_slice(&(f as f32).to_le_bytes()),
+        }
     }
     // pass 2: the arrays — the INPUT group's dims (i32, minor-to-major)
     // then its strides (i64, bits), then the OUTPUT group's — the
