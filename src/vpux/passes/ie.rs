@@ -845,9 +845,12 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
         "IE.convert-precision-to-i32",
         "dialect/IE/transforms/passes/convert_precision_to_i32.cpp",
     ));
-    v.push(gap(
-        "IE.use-user-precision",
-        "dialect/IE/transforms/passes/use_user_precision.cpp",
+    // MNIST2 RECONCILE: member 90 — the net-user-type boundary
+    // restoration (TRANSLATED, the stage28-mnist2 session: the mnist
+    // input/output IE.Convert pair — the ConvertDMA head + the SHAVE
+    // builtin_Convert sink; a dump-proven no-op on the f16/si32 corpus)
+    v.push(pass(
+        crate::vpux::passes::use_user_precision::UseUserPrecisionPass,
     ));
     v.push(gap(
         "IE.adjust-software-ops-precision",

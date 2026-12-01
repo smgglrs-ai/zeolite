@@ -238,6 +238,34 @@ impl IeModule<'_> {
         for info in self.input_infos.iter().take(self.num_args) {
             arg_ids.push(ctx.add_block_arg(body, lower_type(&info.user_type)));
         }
+        // MNIST2 RECONCILE: the net.NetworkInfo user types ride the func
+        // op as attrs — UseUserPrecision (use_user_precision.cpp:51-75)
+        // reads netInfo.getInputsDataInfo()[i].getUserType() at IE member
+        // 90, and this substrate has no net dialect op to carry them.
+        // The data spellings match ElemType::from_data_str (ov_ir.rs).
+        {
+            let input_elems: Vec<String> = self
+                .input_infos
+                .iter()
+                .take(self.num_args)
+                .map(|i| elem_spelling(i.user_type.elem).to_string())
+                .collect();
+            let output_elems: Vec<String> = self
+                .output_infos
+                .iter()
+                .map(|i| elem_spelling(i.user_type.elem).to_string())
+                .collect();
+            ctx.set_attr(
+                func,
+                "net_user_input_elems",
+                crate::vpux::ir::Attribute::StrArray(input_elems),
+            );
+            ctx.set_attr(
+                func,
+                "net_user_output_elems",
+                crate::vpux::ir::Attribute::StrArray(output_elems),
+            );
+        }
         let mut result_ids: Vec<Vec<crate::vpux::ir::ValueId>> = Vec::new();
         {
             let mut b = crate::vpux::ir::OpBuilder::new(&mut ctx);

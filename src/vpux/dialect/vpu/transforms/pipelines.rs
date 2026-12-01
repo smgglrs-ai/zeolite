@@ -816,16 +816,15 @@ pub fn build_vpu_default_hw_pipeline_40xx() -> Vec<VpuEntry> {
     v.push(VpuEntry::Pass(Box::new(
         ConvertOpToDMAForPerformantExecutionPass,
     )));
-    v.push(noop(
-        "VPU.MoveConvertAroundViewLikeOps",
-        "dialect/VPU/transforms/passes/move_convert_around_viewlike_ops.cpp:30-170,164-338 — the three patterns (MoveConvertAfterOperation<PermuteCast/ShapeCast> needs a single-use DMA-supported f32->f16/bf16 Convert producer; MoveConvertBeforeAffineReshape needs a Convert with an AffineReshape input, non-4D out / 4D in; MergeConvertBeforeSliceBranches needs >=8 Slice branches); DUMP-PROVEN no-op on gqa-rot AFTER the DMA conversion (the pass-created si32->i64 Converts fail every precondition)",
-        NoOpCondition::Predicate(
-            "a Convert-feeding PermuteCast/ShapeCast with a DMA-supported Convert \
-             producer, a Convert with an AffineReshape (non-4D out, 4D in) input, \
-             or an >=8-Slice-branch AffineReshape is present",
-            no_move_convert_firing_form,
-        ),
-    ));
+    // MNIST2 RECONCILE: TRANSLATED (the stage28-mnist2 session) — the
+    // UseUserPrecision head Convert(f32->f16) under the input
+    // PermuteCast makes MoveConvertAfterOperation<PermuteCast> FIRE on
+    // mnist (the old dump-proven no-op held only for the pass-created
+    // si32->i64 Converts); the swap produces the reference's own
+    // PermuteCast(f32)->Convert chain (the ConvertDMA fusion's owner)
+    v.push(VpuEntry::Pass(Box::new(
+        crate::vpux::dialect::vpu::transforms::move_convert_around_viewlike_ops::MoveConvertAroundViewLikeOpsPass,
+    )));
     v.push(noop(
         "VPU.AdjustForOptimizedLayers",
         "dialect/VPU/transforms/passes/adjust_for_optimized_layers.cpp (941 l) — patterns root at VPU.SoftMax (:99), VPU.Multiply (:369) and AdjustShapeForUnaryMultiShave<Gelu/Convert/Swish> (:914-916, the multi-shave shape adjustment :240-275/:286-343); the pass-created Converts decline the adjustment (not 4D, or the highest non-trivial dim already carries the full tensor); DUMP-PROVEN no-op on gqa-rot post-DMA",

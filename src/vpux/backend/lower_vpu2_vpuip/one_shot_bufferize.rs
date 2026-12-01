@@ -373,11 +373,15 @@ fn bufferize_one(ctx: &mut IrContext, op: OpId) -> Result<(), PassError> {
             Ok(())
         }
         // bufferize_sw_ops_interface.cpp:317-333 — ConvertOpBufferizeModel:
-        // the DMA form (isConvertSupportedOnDMA, NPU40XX/utils.hpp:18-33 —
-        // F32 -> BF16/F16 only) is LOUD on this substrate (no corpus
-        // member; vpux::bufferizeOp's DMA form untranslated); every
-        // corpus Convert (the si32->i64 index casts) takes the SW-layer
-        // arm
+        // isConvertSupportedOnDMA (NPU40XX/utils.hpp:18-33 — F32 ->
+        // BF16/F16 only) routes the f32->f16 Convert onto the DMA form;
+        // every other Convert (the si32->i64 index casts, the f16->f32
+        // sink) takes the SW-layer arm.
+        // MNIST2 RECONCILE: the DMA form is TRANSLATED (the stage28-mnist2
+        // session — bufferize_vpu_ops_interface.cpp:152-170):
+        // allocateBuffers(individualBuffers=false) + ConvertDMAOp::create
+        // + copyLoopAttributes (none on the corpus — no tiling loop
+        // attrs exist on a plain Convert)
         ("VPU", "Convert") => {
             let in_ty = ctx.value_type(ctx.op(op).operands[0]).elem_type;
             let out_ty = ctx.value_type(ctx.op(op).results[0]).elem_type;
@@ -387,12 +391,37 @@ fn bufferize_one(ctx: &mut IrContext, op: OpId) -> Result<(), PassError> {
                     crate::vpux::ir::types::ElemType::BF16 | crate::vpux::ir::types::ElemType::F16
                 )
             {
-                return Err(PassError {
-                    pass: PASS,
-                    message: "the F32->BF16/F16 Convert DMA bufferization \
-                              (NPU40XX/utils.hpp:18-33) is not translated"
-                        .into(),
-                });
+                let result_tys: Vec<_> = ctx
+                    .op(op)
+                    .results
+                    .iter()
+                    .map(|&r| ctx.value(r).ty.clone())
+                    .collect();
+                let input = ctx.op(op).operands[0];
+                let alloc = crate::vpux::ir::create_op_at(
+                    ctx,
+                    OpName::new("memref", "alloc"),
+                    vec![],
+                    result_tys.clone(),
+                    ctx.op(op).loc.clone(),
+                    crate::vpux::ir::InsertPos::Before(op),
+                );
+                let buffer = ctx.op(alloc).results[0];
+                let new_op = crate::vpux::ir::create_op_at(
+                    ctx,
+                    OpName::new("VPUIP", "ConvertDMA"),
+                    vec![input, buffer],
+                    result_tys,
+                    ctx.op(op).loc.clone(),
+                    crate::vpux::ir::InsertPos::Before(op),
+                );
+                let old_results = ctx.op(op).results.clone();
+                let new_results = ctx.op(new_op).results.clone();
+                for (i, &old) in old_results.iter().enumerate() {
+                    ctx.replace_all_uses_with(old, new_results[i]);
+                }
+                ctx.erase_op(op);
+                return Ok(());
             }
             bufferize_sw_layer_op(ctx, op, &PassContext::default())
         }

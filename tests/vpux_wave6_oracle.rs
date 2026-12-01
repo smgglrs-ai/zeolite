@@ -96,6 +96,12 @@ fn stages() -> Vec<(&'static str, Box<dyn Pass>)> {
         // Convolution)
         ("07b-canon-postbatchop", Box::new(CanonicalizerPass)),
         ("08-convert-precision-to-fp", Box::new(ConvertPrecisionToFPPass::default())),
+        // MNIST2 RECONCILE: IE member 90 — the net-user-type boundary
+        // restoration (fires only on mnist: the f32 input/output pair)
+        (
+            "08c-use-user-precision",
+            Box::new(zeolite::vpux::passes::use_user_precision::UseUserPrecisionPass),
+        ),
         ("08b-canon-preconversion", Box::new(CanonicalizerPass)),
         ("09-cse", Box::new(zeolite::vpux::passes::ie::CsePass)),
         ("10-convert-matmul-to-conv", Box::new(ConvertMatMulToConvPass)),

@@ -67,6 +67,9 @@ fn run_chain_with_module(name: &str) -> (IrContext, IeModule<'static>) {
         // FullyConnected)
         Box::new(CanonicalizerPass),
         Box::new(ConvertPrecisionToFPPass::default()),
+        // MNIST2 RECONCILE: IE member 90 — the net-user-type boundary
+        // restoration (the mnist head/tail Convert pair's owner)
+        Box::new(zeolite::vpux::passes::use_user_precision::UseUserPrecisionPass),
         // 08b — member 94
         Box::new(CanonicalizerPass),
         Box::new(zeolite::vpux::passes::ie::CsePass),
@@ -216,6 +219,9 @@ fn the_rope_compile_perf() {
                 enable_grouped_matmul: false,
             }),
             Box::new(ConvertPrecisionToFPPass::default()),
+            // MNIST2 RECONCILE: IE member 90 — the net-user-type
+            // boundary restoration (no-op on rope)
+            Box::new(zeolite::vpux::passes::use_user_precision::UseUserPrecisionPass),
             Box::new(zeolite::vpux::passes::ie::CsePass),
             Box::new(ConvertMatMulToConvPass),
             Box::new(ConvertShapeTo4DPass::default()),
@@ -386,6 +392,9 @@ fn the_mnist_chain_reaches_static_allocation_with_the_named_input_chain_divergen
         Box::new(zeolite::vpux::passes::batch_op_processing::BatchOpProcessingPipelineExecutorPass { enable_grouped_matmul: false }),
         Box::new(CanonicalizerPass),
         Box::new(ConvertPrecisionToFPPass::default()),
+        // MNIST2 RECONCILE: IE member 90 — the net-user-type boundary
+        // restoration (the mnist head/tail Convert pair's owner)
+        Box::new(zeolite::vpux::passes::use_user_precision::UseUserPrecisionPass),
         Box::new(CanonicalizerPass),
         Box::new(zeolite::vpux::passes::ie::CsePass),
         Box::new(ConvertMatMulToConvPass),
