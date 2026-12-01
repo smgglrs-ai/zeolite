@@ -143,10 +143,38 @@ fn tensor_data_addr(ctx: &IrContext, v: crate::vpux::ir::ValueId) -> Option<u64>
             {
                 // the copy's result aliases its destination buffer
                 tensor_data_addr(ctx, ctx.op(op).operands[1])
+            } else if name.dialect == "VPUIP" && name.op == "PermuteDMA" {
+                // (input, outputBuff) — the result aliases the output
+                tensor_data_addr(ctx, ctx.op(op).operands[1])
+            } else if name.dialect == "VPUIP" && name.op == "GatherDMA" {
+                // (input, indices, outputBuff) — bufferize_vpu_ops_
+                // interface.cpp:646 (the zdec16 layout finding)
+                tensor_data_addr(ctx, ctx.op(op).operands[2])
             } else if name.dialect == "VPUIP" && name.op == "SW.Kernel" {
-                // the kernel's result aliases its output buffer (the
-                // last operand — ops.td:1135's output_buffs)
+                // the kernel's trailing operands are the outputs (one
+                // per result, in order — ops.td:1135's output_buffs);
+                // result i aliases its matching output buffer
+                let n_res = ctx.op(op).results.len();
+                let idx = match ctx.value(v).def {
+                    ValueDef::OpResult { index, .. } => index,
+                    _ => 0,
+                };
+                let n_ops = ctx.op(op).operands.len();
+                tensor_data_addr(ctx, ctx.op(op).operands[n_ops - n_res + idx])
+            } else if name.dialect == "VPUIP" && name.op == "NCEClusterTask" {
                 tensor_data_addr(ctx, *ctx.op(op).operands.last().unwrap())
+            } else if name.dialect == "VPUIP"
+                && matches!(
+                    name.op.as_str(),
+                    "ConcatView" | "GenericReshape" | "PermuteCast" | "ShapeCast" | "View"
+                )
+            {
+                // GQA16: the pure-view chain (address-preserving; the
+                // SubView window offset is the arm above) — the
+                // cost-pinned schedule threads the SW kernels' inputs
+                // through ConcatView/GatherDMA/PermuteDMA producers
+                // (the rope concat pieces over the GatherDMA outputs)
+                tensor_data_addr(ctx, ctx.op(op).operands[0])
             } else {
                 None
             }

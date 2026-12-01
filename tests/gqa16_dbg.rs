@@ -115,6 +115,82 @@ fn gqa16_vchain_stage_bisect() {
     }
 }
 
+/// The def chain of the first SW.Kernel's operands in the final IR —
+/// the zero-dataAddr hunt.
+#[test]
+fn gqa16_sw_operand_def_chains() {
+    let mut ctx = base_ctx();
+    let pc = PassContext::default();
+    for (_n, mut s) in gqa_stages::stages() {
+        s.run(&mut ctx, &pc).unwrap();
+    }
+    ConvertLayers2VPUPass.run(&mut ctx, &pc).unwrap();
+    zeolite::vpux::passes::canonicalizer::CanonicalizerPass
+        .run(&mut ctx, &pc)
+        .unwrap();
+    for mut e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
+        let _ = e.run(&mut ctx, &pc);
+    }
+    zeolite::vpux::backend::lower_vpu2_vpuip::OneShotBufferizeVPU2VPUIPPass
+        .run(&mut ctx, &pc)
+        .unwrap();
+    zeolite::vpux::backend::lower_vpu2_vpuip::AddBuffersForNetResultsPass::default()
+        .run(&mut ctx, &pc)
+        .unwrap();
+    zeolite::vpux::passes::canonicalizer::CanonicalizerPass
+        .run(&mut ctx, &pc)
+        .unwrap();
+    let _ = zeolite::vpux::backend::npu40xx::run_default_hw_tail(&mut ctx, &pc);
+    let body = func_bodies(&ctx).into_iter().next().unwrap();
+    let mut printed = 0;
+    for o in ctx.walk_block(body) {
+        let d = ctx.op(o);
+        if d.name.dialect == "VPUIP" && d.name.op == "SW.Kernel" && printed < 6 {
+            printed += 1;
+            let kf = ctx
+                .get_attr(o, "kernel_function")
+                .and_then(|a| a.as_str())
+                .unwrap_or("?")
+                .to_string();
+            println!("KERNEL {kf}");
+            for (i, &v) in d.operands.iter().enumerate() {
+                let mut chain = vec![];
+                let mut cur = v;
+                for _ in 0..8 {
+                    match ctx.value(cur).def {
+                        zeolite::vpux::ir::ValueDef::OpResult { op, .. } => {
+                            let name = format!("{}.{}", ctx.op(op).name.dialect, ctx.op(op).name.op);
+                            let loc = ctx.op(op).loc.clone().unwrap_or_default();
+                            chain.push(format!("{name}@{loc}"));
+                            if ctx.op(op).operands.is_empty() {
+                                break;
+                            }
+                            cur = ctx.op(op).operands[0];
+                        }
+                        zeolite::vpux::ir::ValueDef::BlockArg { block, index } => {
+                            // the parent op of the block
+                            let region = ctx.block(block).parent;
+                            let parent = ctx.region(region).parent;
+                            let pname = parent
+                                .map(|p| format!("{}.{}", ctx.op(p).name.dialect, ctx.op(p).name.op))
+                                .unwrap_or_else(|| "?".into());
+                            chain.push(format!("ARG[{index}]of{pname}"));
+                            if let Some(p) = parent {
+                                if let Some(&nv) = ctx.op(p).operands.get(index) {
+                                    cur = nv;
+                                    continue;
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+                println!("  ten{i} {chain:?}");
+            }
+        }
+    }
+}
+
 /// The final task barrier graph — waits/updates barrier INDICES per
 /// task (the managedBarrier consumer-count diff hunt).
 #[test]
@@ -140,36 +216,61 @@ fn gqa16_final_task_barrier_graph() {
     zeolite::vpux::passes::canonicalizer::CanonicalizerPass
         .run(&mut ctx, &pc)
         .unwrap();
-    let _ = zeolite::vpux::backend::npu40xx::run_default_hw_tail(&mut ctx, &pc);
+    let entries = zeolite::vpux::backend::npu40xx::pipelines::build_vpuip_default_hw_pipeline_40xx(
+        &zeolite::vpux::backend::npu40xx::pipelines::Arch40xxDefaultHwOptions::default(),
+    );
+    for mut e in entries {
+        if e.name() == "VPUIP.ConvertAsyncOpsToTasks" {
+            break;
+        }
+        let _ = e.run(&mut ctx, &pc);
+    }
+    zeolite::vpux::backend::vpux_ip::convert_async_ops_to_tasks::ConvertAsyncOpsToTasksPass
+        .run(&mut ctx, &pc)
+        .unwrap();
     // barrier ids: order of the barrier ops in the module
+    let fbody = func_bodies(&ctx).into_iter().next().unwrap();
     let mut barrier_idx = std::collections::HashMap::new();
-    for o in ctx.walk_block(ctx.module_block()) {
+    let mut barrier_loc = Vec::new();
+    for o in ctx.block(fbody).ops.clone() {
         let d = ctx.op(o);
-        if (d.name.dialect == "VPURT" && d.name.op == "DeclareVirtualBarrier")
-            || (d.name.dialect == "VPUMI40XX" && d.name.op == "ConfigureBarrier")
-        {
+        if d.name.dialect == "VPURT" && d.name.op == "DeclareVirtualBarrier" {
             let id = barrier_idx.len();
             let loc = d.loc.clone().unwrap_or_default();
+            barrier_loc.push(loc.clone());
             barrier_idx.insert(o, id);
-            println!("BARRIER[{id:2}] {loc}");
         }
     }
-    for o in ctx.walk_block(ctx.module_block()) {
+    for (i, l) in barrier_loc.iter().enumerate() {
+        println!("BARRIER[{i:2}] {l}");
+    }
+    for o in ctx.block(fbody).ops.clone() {
         let d = ctx.op(o);
         if d.name.dialect == "VPURT" && d.name.op == "Task" {
-            let waits: Vec<usize> = d
-                .operands
+            let seg = ctx
+                .get_attr(o, "operandSegmentSizes")
+                .and_then(|a| a.as_int_array())
+                .map(|a| a.to_vec())
+                .unwrap_or_default();
+            let nw = seg.first().copied().unwrap_or(0) as usize;
+            let waits: Vec<usize> = d.operands[..nw]
                 .iter()
                 .filter_map(|&v| {
-                    ctx.defining_op(v)
-                        .and_then(|p| barrier_idx.get(&p).copied())
+                    ctx.defining_op(v).and_then(|p| barrier_idx.get(&p).copied())
+                })
+                .collect();
+            let nu = seg.get(1).copied().unwrap_or(0) as usize;
+            let ups: Vec<usize> = d.operands[nw..nw + nu]
+                .iter()
+                .filter_map(|&v| {
+                    ctx.defining_op(v).and_then(|p| barrier_idx.get(&p).copied())
                 })
                 .collect();
             let b = ctx.exec_body_block(o);
             let inner = ctx.op(ctx.block(b).ops[0]);
             let iname = format!("{}.{}", inner.name.dialect, inner.name.op);
             let iloc = inner.loc.clone().unwrap_or_default();
-            println!("TASKW {iname:22} {iloc:56} waits={waits:?}");
+            println!("TASKW {iname:22} {iloc:56} waits={waits:?} updates={ups:?}");
         }
     }
 }

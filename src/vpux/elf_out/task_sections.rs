@@ -355,6 +355,30 @@ pub fn resolve_addr(ctx: &IrContext, v: ValueId) -> AddrSymbol {
 /// chain (the Direct CMX addresses carry the window offset; the
 /// relocation addends are 0 on the corpus — the io windows sit at
 /// their section bases).
+/// An async.execute body block arg's incoming value: the exec operand
+/// at the same index (the wrap/move-wait passes append operand+arg in
+/// lockstep). None when the block does not belong to an async.execute
+/// or the index is out of range.
+fn async_block_arg_value(
+    ctx: &IrContext,
+    block: crate::vpux::ir::BlockId,
+    index: usize,
+) -> Option<ValueId> {
+    let region = ctx.block(block).parent;
+    let Some(exec) = ctx.region(region).parent else {
+        return None;
+    };
+    let name = &ctx.op(exec).name;
+    // async.execute bodies AND the ConvertAsyncOpsToTasks products
+    // (VPURT.Task bodies) keep the operand+arg lockstep pairing
+    let is_exec = (name.dialect == "async" && name.op == "execute")
+        || (name.dialect == "VPURT" && name.op == "Task");
+    if !is_exec {
+        return None;
+    }
+    ctx.op(exec).operands.get(index).copied()
+}
+
 fn resolve_addr_with_offset(ctx: &IrContext, v: ValueId) -> (AddrSymbol, u64) {
     let net_block = net_func_block(ctx);
     let mut view_offset: u64 = 0;
@@ -385,6 +409,24 @@ fn resolve_addr_with_offset(ctx: &IrContext, v: ValueId) -> (AddrSymbol, u64) {
                     && matches!(name.op.as_str(), "NNDMA" | "ConvertDMA")
                 {
                     v = ctx.op(op).operands[1];
+                } else if name.dialect == "VPUIP" && name.op == "PermuteDMA" {
+                    // (input, outputBuff) — the result aliases the output
+                    v = ctx.op(op).operands[1];
+                } else if name.dialect == "VPUIP" && name.op == "GatherDMA" {
+                    // (input, indices, outputBuff) — bufferize_vpu_ops_
+                    // interface.cpp:646 (the zdec16 layout finding)
+                    v = ctx.op(op).operands[2];
+                } else if name.dialect == "VPUIP" && name.op == "SW.Kernel" {
+                    // the trailing operands are the outputs (one per
+                    // result, in order) — the result i aliases the
+                    // matching output buffer
+                    let n_res = ctx.op(op).results.len();
+                    let idx = match ctx.value(v).def {
+                        ValueDef::OpResult { index, .. } => index,
+                        _ => 0,
+                    };
+                    let n_ops = ctx.op(op).operands.len();
+                    v = ctx.op(op).operands[n_ops - n_res + idx];
                 } else if name.dialect == "VPUIP" && name.op == "NCEClusterTask" {
                     v = *ctx.op(op).operands.last().unwrap();
                 } else {
@@ -392,6 +434,18 @@ fn resolve_addr_with_offset(ctx: &IrContext, v: ValueId) -> (AddrSymbol, u64) {
                 }
             }
             block_arg => {
+                // GQA16: an async.execute body block arg forwards to the
+                // exec's matching operand (MoveWaitResultToAsyncBlockArgs
+                // appends [operand, block arg] in lockstep — the arg IS
+                // the awaited future's inner value; the cost-pinned
+                // schedule makes the SW kernels' view-chain inputs
+                // cross-region, and the chains must walk through)
+                if let ValueDef::BlockArg { block, index } = block_arg {
+                    if let Some(forwarded) = async_block_arg_value(ctx, block, index) {
+                        v = forwarded;
+                        continue;
+                    }
+                }
                 return (resolve_addr_raw(ctx, v, net_block), view_offset);
                 #[allow(unreachable_code)]
                 {
@@ -488,6 +542,23 @@ fn resolve_addr_raw(
             } else if name.dialect == "VPUIP" && name.op == "NNDMA" {
                 // the DMA result aliases its output buffer
                 resolve_addr(ctx, ctx.op(op).operands[1])
+            } else if name.dialect == "VPUIP" && name.op == "PermuteDMA" {
+                // (input, outputBuff)
+                resolve_addr(ctx, ctx.op(op).operands[1])
+            } else if name.dialect == "VPUIP" && name.op == "GatherDMA" {
+                // (input, indices, outputBuff) — bufferize_vpu_ops_
+                // interface.cpp:646
+                resolve_addr(ctx, ctx.op(op).operands[2])
+            } else if name.dialect == "VPUIP" && name.op == "SW.Kernel" {
+                // the trailing operands are the outputs (one per
+                // result, in order)
+                let n_res = ctx.op(op).results.len();
+                let idx = match ctx.value(v).def {
+                    ValueDef::OpResult { index, .. } => index,
+                    _ => 0,
+                };
+                let n_ops = ctx.op(op).operands.len();
+                resolve_addr(ctx, ctx.op(op).operands[n_ops - n_res + idx])
             } else if name.dialect == "VPUIP" && name.op == "NCEClusterTask" {
                 // the task's result aliases its output buffer (the
                 // last operand — ops.td's output_buffs)
