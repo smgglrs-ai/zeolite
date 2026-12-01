@@ -159,10 +159,12 @@ pub fn build_vpuip_default_hw_pipeline_40xx(
         "dialect/VPU/transforms/passes/cost_model_analysis.cpp",
     ));
     // :66
-    v.push(gap(
-        "VPUIP.TileActShaveKernelTask",
-        "dialect/VPUIP/transforms/passes/tile_act_shave_kernel_task.cpp",
-    ));
+    // GQA6 RECONCILE: TRANSLATED (the stage31-gqa6 session — the
+    // non-cluster SwKernelRewriter corpus-scoped: the subview tiling
+    // arm; the copy arm is a loud gap, no corpus op takes it)
+    v.push(BackendEntry::Pass(Box::new(
+        crate::vpux::backend::vpux_ip::tile_act_shave_kernel::TileActShaveKernelTaskPass,
+    )));
     // :71
     // :71 — MovePureViewOpBeforeCopy (TRANSLATED, the stage27-m4fin
     // session: the result-chain view hoist — the SubView/cast chain
@@ -351,10 +353,13 @@ pub fn build_vpuip_default_hw_pipeline_40xx(
         "VPUIP.AssignShvLogicalTaskIndex",
         "dialect/VPUIP/transforms/passes/assign_shv_logical_task_index.cpp",
     ));
-    v.push(gap(
-        "VPUIP.UnrollSwKernel",
-        "dialect/VPUIP/transforms/passes/unroll_sw_kernel.cpp",
-    ));
+    // GQA6 RECONCILE: TRANSLATED (the stage31-gqa6 session — the
+    // per-run task split of the multi-run SwKernels the tiling pass
+    // creates; enableSwKernelFifoPerShaveEngine off on the 40XX
+    // default config — the listIndex stamp is the recorded gap)
+    v.push(BackendEntry::Pass(Box::new(
+        crate::vpux::backend::vpux_ip::unroll_sw_kernel::UnrollSwKernelPass,
+    )));
     v.push(gap(
         "VPUIP.UnrollDistributedOps",
         "dialect/VPUIP/transforms/passes/unroll_distributed_ops.cpp",

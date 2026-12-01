@@ -161,13 +161,12 @@ fn the_rope_shave_params_match_the_golden_headers() {
     let golden = &elf.find("shave.params").unwrap().data;
     assert_eq!(golden.len(), 488);
 
-    // our chunk: 4 memrefs (40 B each) + the separator + the arrays —
-    // 360 B; the golden's remaining 128 B are the SECTION prefetch
-    // pad (HandleAlignmentRequirements), emitted by
-    // emit_shave_params_section — NOT part of the chunk
-    // (KernelParamsOp::serializeCached appends only the params struct
-    // + the dims/strides vectors)
-    assert_eq!(ours.data.len(), 360, "the golden rope's params chunk size");
+    // GQA6 RECONCILE: the params CHUNK is the CONTENT (4 memrefs + the
+    // separator + the arrays, 360 B); the golden section's 488 =
+    // 360 + the ONE section-level 128-B prefetch pad
+    // (emit_shave_params_section) — the per-chunk tail was the
+    // single-chunk special case mistaken for the general form (the
+    // golden gqa's 20 chunks step 320/192/384 content-aligned)    assert_eq!(ours.data.len(), 360, "the golden rope's params chunk size");
     // the four MemRefData headers: every derivable field EXACT
     for m in 0..4 {
         let o = &ours.data[m * 40..(m + 1) * 40];
@@ -223,9 +222,10 @@ fn the_rope_shave_params_match_the_golden_headers() {
         vec![0x10u64, 0x38, 0x60, 0x14, 0x3c, 0x64, 0x88, 0x8c],
         "the golden's dimsAddr/stridesAddr rela offsets (the input group's dims, then its strides, then the output's)"
     );
-    // THE FULL-CHUNK CHECK: with dataAddr + strides closed, the whole
-    // 360-B params chunk must be byte-identical to the golden's, and
-    // the golden's trailing 128 B (the section prefetch pad) zeros
+    // THE FULL-BLOB CHECK: with dataAddr + strides closed, the whole
+    // 488-B params section must be byte-identical to the golden's —
+    // GQA6 RECONCILE: the chunk (360 B) + the ONE section-level 128-B
+    // prefetch pad; the golden's tail bytes must be that pad
     assert_eq!(
         &ours.data[..],
         &golden[..360],
@@ -233,7 +233,7 @@ fn the_rope_shave_params_match_the_golden_headers() {
     );
     assert!(
         golden[360..].iter().all(|&b| b == 0),
-        "the golden's 128-B section prefetch pad"
+        "the golden's 128-B section pad"
     );
     // the strides arrays: the insertBinaryStridesIntoVector unit-dim
     // normalization — byte-exact vs the golden ([16,4096,4096,4096] on

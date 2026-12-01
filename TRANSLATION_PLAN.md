@@ -3431,6 +3431,7 @@ AdjustMemorySpaceForSHVOps, the same owner gqa-rot blocks on).
   970 tests green (the inherited zdec2 perf gate the only red); fmt
   clean; `zeolite blob` sha256 795525b2..c96 unchanged; goldens
   untouched.
+<<<<<<< HEAD
 
 ## stage30-mnist6 (2026-12-01, branch stage30-mnist6) — THE MNIST GATE CLOSES: the mnist-12 blob is BYTE-IDENTICAL to the golden (86000 B, every section) — the six content diffs closed (the barrier-word family + the weights-compression band + the descriptor names); the folded-cast STORAGE model lands (docs/vpux-mnist6-report.md)
 
@@ -3542,3 +3543,61 @@ AdjustMemorySpaceForSHVOps, the same owner gqa-rot blocks on).
   change, median 0.287 s — the documented IE-canonicalizer cost);
   fmt clean; `zeolite blob` sha256 795525b2..c96 unchanged; goldens
   untouched (read-only).
+=======
+>>>>>>> stage30-zdec7
+
+## stage31-gqa6 (2026-12-01, branch stage31-gqa6) — gqa-rot: the ConvertToDMA cascade + THE CONVERTS ENTRY-POINT DISAMBIGUATION (shave.text BYTE-IDENTICAL) + the task-set ownership CORRECTED to TileActShaveKernelTask
+
+- `docs/vpux-gqa6-report.md` is the session report. Committed:
+  (1) the cascade harness (tests/gqa6_dbg.rs) — gqa re-emitted under
+  the merged zdec7 master: the 2 MemPermute `reorder` SW kernels
+  convert to the golden's 2 PermuteDMA ops (blob 293496 → 285016,
+  shave.text 142176 → 133984, 14 SW tasks);
+  (2) `create_builtin_function`'s entry-point disambiguation 1:1
+  (VPUIP utils/sw_utils.cpp:74-108): on an entry mismatch the func
+  name gets `.<kernel_entry>` appended (`builtin_Convert.convert_p01`
+  — verbatim in the reference's own gqa-split-entry.ir) instead of a
+  duplicate-named func that shadowed every same-named task. This
+  answers AND closes the Converts question: the golden keeps
+  2×convert(i32→i64) + 1×convert(i32→f16) + 1×convert_p01(i8→f16)
+  (getKernelImpl sw_kernel.cpp:922-940 — p01 is f16-out with
+  2/4/8-BIT int in ONLY); ours had all four on p01. RESULT:
+  **shave.text + shave.data BYTE-IDENTICAL to the golden; blob
+  307544 of 311384**.
+- COMMIT 4 (the same session): TileActShaveKernelTask + UnrollSwKernel
+  TRANSLATED (the subview arm; the copy arm a loud gap no corpus op
+  takes) + the params section-tail correction (no per-chunk 128-B
+  tail — the golden's chunks are content-aligned with ONE
+  section-level pad) + the dataAddr SubView arm. THE gqa TASK SET IS
+  THE GOLDEN'S (20 SW tasks, the exact sequence/shapes;
+  task.shave.range.0.0 BYTE-IDENTICAL) — the blob 309912 of 311384
+  (472 B: the CMX addresses, the softmax 14-word golden-build region,
+  the constant band, the barrier graph, io.NetworkInput.6). zdec2
+  848136 → 847112 (its own tiling; its remainder its own session).
+- **THE OWNERSHIP CORRECTION (dump-proven)**: the 14-vs-20 SW task
+  delta is NOT the mm2conv/seqlens boundary forms (gqa5's board,
+  retracted) — the reference's gqa-split-entry.ir task sequence is
+  op-for-op OURS with run-tiling applied: TileActShaveKernelTask
+  (DefaultHW :66, the loud gap) + UnrollSwKernel (NPU40XX :158 —
+  one VPURT.Task PER RUN, same barriers). The complete per-op tiling
+  decision table (every gate evaluated against the pinned checkout:
+  add [1,1,1,4]→2 on W, add [1,1,4,1]→2 on C, rope×2→4 on C,
+  greater→2 on H (the COPY arm — the broadcast input breaks
+  mem-contiguity), softmax→2 on C (subview arm), convert×3 + p01
+  untiled (shouldConvertUseMultiShaves thresholds 2048/8192),
+  scatter_update not in SW_KERNELS_SUPPORTING_TILING, select under
+  the 1024-B eltwise gate, the [1,1,1,1] add untiled) sums to exactly
+  the golden's 20. The next session's implementation entry points
+  are pinned in the report §(f).
+- The softmax 14-word scalar region RE-characterized: the golden's
+  two softmax chunks are the two RUNS of one tiled op and their
+  payloads are IDENTICAL ([2,3,4,4,1,1,2,2,4,4,1,1,8,8]) — static
+  per-kernel metadata the pinned checkout does not produce
+  (KernelInfo = {axis, padSize} only); +48 B/chunk, the characterized
+  floor on shave.params.
+- Gates: rope + m4 FULL-BLOB BYTE GATES IDENTICAL after both commits,
+  the mnist chain + zdec2/mnist/gqa3/gqa4 blob gates green, 973 tests
+  green (the inherited zdec6/zdec7 zdec2-compile-perf gate the only
+  red — documented red on the inherited HEAD), fmt clean, `zeolite
+  blob` sha256 795525b2..c96 unchanged, goldens untouched.
+>>>>>>> stage31-gqa6

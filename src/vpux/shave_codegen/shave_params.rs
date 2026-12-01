@@ -119,6 +119,23 @@ fn tensor_data_addr(ctx: &IrContext, v: crate::vpux::ir::ValueId) -> Option<u64>
                 } else {
                     None
                 }
+            } else if name.dialect == "VPUIP" && name.op == "SubView" {
+                // GQA6 RECONCILE: the tiling pass's per-tile operand —
+                // the tile's address = the base buffer's + the tile's
+                // byte offset (offsets x strides, logical order, bits)
+                let base = tensor_data_addr(ctx, ctx.op(op).operands[0])?;
+                let ty = ctx.value(v).ty.clone();
+                let offsets = ctx
+                    .get_attr(op, "static_offsets")
+                    .and_then(|a| a.as_int_array())
+                    .map(|a| a.to_vec())
+                    .unwrap_or_default();
+                let strides = ty.get_strides();
+                let mut byte_offset: u64 = 0;
+                for (d, &off) in offsets.iter().enumerate() {
+                    byte_offset += (off as i64 * strides[d] as i64).max(0) as u64 / 8;
+                }
+                Some(base + byte_offset)
             } else if name.dialect == "VPUIP"
                 && matches!(name.op.as_str(), "NNDMA" | "Copy" | "SyncDMA")
             {
@@ -263,11 +280,12 @@ pub fn emit_shave_params(ctx: &IrContext, task: OpId) -> ShaveParams {
     // (kernel_params.cpp:24-44) appends ONLY the params struct + the
     // dims/strides vectors — the 128-B zero tail the single-chunk
     // goldens carry at their end is the SECTION prefetch pad
-    // (HandleAlignmentRequirements), emitted once by
+    // (HandleAlignmentRequirements), emitted ONCE by
     // emit_shave_params_section. (rope: 4*40 + 8 + 192 = 360 + 128 =
-    // 488; mnist: 2*40 + 96 = 176 + 128 = 304 — the merge-regression
-    // double-count, both pads emitted = the 432-vs-304 delta.)
-    // the self-relative relocations (the golden's
+    // 488; mnist: 2*40 + 96 = 176 + 128 = 304; gqa's 20-chunk section
+    // steps 320/320/320/192/192/384.. content-aligned to 64 with ONE
+    // 128-B pad after the last chunk — the golden's byte-scanned
+    // starts 0x0/0x140/0x280/0x3c0/.../0x1740.)    // the self-relative relocations (the golden's
     // rela.shave.params.symtab — R_VPU_32 at each memref's
     // dimsAddr/stridesAddr word; the golden's own ORDER: the input
     // group's dims entries, then its strides entries, then the output

@@ -1067,19 +1067,36 @@ fn create_builtin_function(
     let func_name = format!("builtin_{}", ctx.op(op).name.op);
 
     // :79-99 — reuse when the existing func's kernel_entry matches;
-    // else disambiguate with ".entry_point" (not reachable on the
-    // corpus: one kernel per op class)
+    // else DISAMBIGUATE by appending "." + the entry point to the name
+    // (sw_utils.cpp:74-108: "builtin_Convert" keeps the first entry,
+    // the mismatching one becomes "builtin_Convert.convert_p01" — the
+    // gqa corpus hits this: the si32->i64/i32->f16 Converts take the
+    // generic "convert" entry while the i8->f16 io-copy takes
+    // "convert_p01"; the golden's shave.text carries BOTH windows)
+    let mut final_name = func_name.clone();
     let sw_block = ctx.exec_body_block_of_module(sw_module);
     for &f in &ctx.block(sw_block).ops {
         if ctx.op(f).name.dialect == "func" && ctx.op(f).name.op == "func" {
-            if ctx.get_attr(f, "sym_name").and_then(|a| a.as_str()) == Some(func_name.as_str()) {
+            if ctx.get_attr(f, "sym_name").and_then(|a| a.as_str()) == Some(final_name.as_str()) {
                 let entry = ctx
                     .get_attr(f, "VPU.kernel_entry")
                     .and_then(|a| a.as_str())
                     .unwrap_or("");
                 if entry == kernel_info.entry_name {
-                    return Attribute::Str(format!("@VPU.SW::@{func_name}"));
+                    return Attribute::Str(format!("@VPU.SW::@{final_name}"));
                 }
+                // :88-99 — the suffixed name, itself reusable
+                final_name = format!("{}.{}", func_name, kernel_info.entry_name);
+                for &f2 in &ctx.block(sw_block).ops {
+                    if ctx.op(f2).name.dialect == "func" && ctx.op(f2).name.op == "func" {
+                        if ctx.get_attr(f2, "sym_name").and_then(|a| a.as_str())
+                            == Some(final_name.as_str())
+                        {
+                            return Attribute::Str(format!("@VPU.SW::@{final_name}"));
+                        }
+                    }
+                }
+                break;
             }
         }
     }
@@ -1102,7 +1119,7 @@ fn create_builtin_function(
     // :106-108 — at the VPU.SW block begin (mlir FuncOp: one body
     // region with one block — the substrate func convention)
     let f = create_func_at_block_begin(ctx, sw_block);
-    ctx.set_attr(f, "sym_name", Attribute::Str(func_name.clone()));
+    ctx.set_attr(f, "sym_name", Attribute::Str(final_name.clone()));
     ctx.set_attr(f, "sym_visibility", Attribute::Str("nested".into()));
     ctx.set_attr(
         f,
@@ -1121,7 +1138,7 @@ fn create_builtin_function(
     );
     ctx.set_attr(f, "VPU.task_type", Attribute::Str("COMPUTE".into()));
     ctx.set_attr(f, "function_type_args", Attribute::StrArray(arg_spellings));
-    Attribute::Str(format!("@VPU.SW::@{func_name}"))
+    Attribute::Str(format!("@VPU.SW::@{final_name}"))
 }
 
 /// A `func.func` at the block begin with one empty body region+block
