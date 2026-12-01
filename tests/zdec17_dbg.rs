@@ -664,3 +664,85 @@ fn zdec17_the_full_blob_diff() {
     eprintln!("{rendered}");
     assert_eq!(blob.len(), 852248);
 }
+
+/// THE BARRIER CONSUMER CENSUS: per ConfigureBarrier (walk order), the
+/// count of tasks waiting on it — the managedBarrier +6 byte (ours 3
+/// vs gold 4 on entries 8/23).
+#[test]
+fn zdec17_barrier_census() {
+    let (ctx, _module) = run_chain_with_module("zdec2");
+    let mut out = String::new();
+    let bars: Vec<zeolite::vpux::ir::OpId> = ctx
+        .walk_block(ctx.module_block())
+        .into_iter()
+        .filter(|&o| ctx.op(o).name.dialect == "VPURT" && ctx.op(o).name.op == "ConfigureBarrier")
+        .collect();
+    // every task's wait set (the waits attr / the barrier operands)
+    let mut wait_counts = vec![0usize; bars.len()];
+    for &t in ctx.walk_block(ctx.module_block()).iter() {
+        let op = ctx.op(t);
+        if op.name.dialect != "VPURT" || op.name.op != "Task" {
+            continue;
+        }
+        for &w in &op.operands {
+            // the task's wait barriers: operands that are ConfigureBarrier results
+            if let zeolite::vpux::ir::ValueDef::OpResult { op: d, .. } = ctx.value(w).def {
+                if ctx.op(d).name.dialect == "VPURT" && ctx.op(d).name.op == "ConfigureBarrier" {
+                    if let Some(i) = bars.iter().position(|&b| b == d) {
+                        wait_counts[i] += 1;
+                    }
+                }
+            }
+        }
+    }
+    for (i, (&b, &c)) in bars.iter().zip(wait_counts.iter()).enumerate() {
+        let id = ctx.get_attr(b, "id").and_then(|a| a.as_int());
+        out.push_str(&format!("barrier[{i:2}] id={id:?} waits={c}\n"));
+    }
+    std::fs::create_dir_all("/tmp/opencode/zdec17").unwrap();
+    std::fs::write("/tmp/opencode/zdec17/barrier_census.txt", &out).unwrap();
+    eprintln!("{out}");
+}
+
+/// THE WAITING-TASK LIST for barriers 8 and 23 (the consumer-count
+/// owners) — which task the emitter's task_segments model misses.
+#[test]
+fn zdec17_barrier_waiters() {
+    let (ctx, _module) = run_chain_with_module("zdec2");
+    let bars: Vec<zeolite::vpux::ir::OpId> = ctx
+        .walk_block(ctx.module_block())
+        .into_iter()
+        .filter(|&o| ctx.op(o).name.dialect == "VPURT" && ctx.op(o).name.op == "ConfigureBarrier")
+        .collect();
+    let mut out = String::new();
+    for want in [8usize, 23usize] {
+        let bar = bars[want];
+        let bar_val = ctx.op(bar).results[0];
+        out.push_str(&format!(
+            "== barrier[{want}] id={:?}\n",
+            ctx.get_attr(bar, "id").and_then(|a| a.as_int())
+        ));
+        for u in ctx.users(bar_val) {
+            let seg = ctx
+                .get_attr(u, "operandSegmentSizes")
+                .and_then(|a| a.as_int_array())
+                .map(|s| s.to_vec());
+            let n_ops = ctx.op(u).operands.len();
+            let pos = ctx.op(u).operands.iter().position(|&v| v == bar_val);
+            let inner = ctx
+                .op(ctx.block(ctx.exec_body_block(u)).ops[0])
+                .name
+                .op
+                .clone();
+            out.push_str(&format!(
+                "  user kind={d}.{n} seg={seg:?} nops={n_ops} bar_pos={pos:?} loc={loc:?}\n",
+                d = ctx.op(u).name.dialect,
+                n = ctx.op(u).name.op,
+                loc = ctx.op(u).loc
+            ));
+        }
+    }
+    std::fs::create_dir_all("/tmp/opencode/zdec17").unwrap();
+    std::fs::write("/tmp/opencode/zdec17/barrier_waiters.txt", &out).unwrap();
+    eprintln!("{out}");
+}
