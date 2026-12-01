@@ -3766,4 +3766,75 @@ after the merge-regression repair — 1120 over.
   compile-perf gate load-flappy as recorded); fmt clean; `zeolite
   blob` sha256 795525b2..c96 unchanged; goldens untouched; every
   cargo invocation through scripts/build-sem.sh; nothing over
-  10 MB in /tmp (private /tmp/opencode/zdec9_* names).
+  10 MB in /tmp (private /tmp/opencode/zdec9_* names).## stage32-zdec10 (2026-12-01, branch stage32-zdec10) — THE 8-vs-2 COS/SIN COPY OWNER CLOSED (OptimizeParallelCopies — THE zdec9 ATTRIBUTION CORRECTED BY THE DUMP) + THE REMAINING CASCADE RE-PINNED (the WLM pages machinery)
+
+THE MISSION: close zdec2's single remaining root owner. The named
+root is closed — but the dump shows the zdec9 report attributed the
+dedup to the WRONG PASS. The blob: **853368 -> 852056 B (golden
+852248)**; task.dma.0.0 lands at the golden's EXACT size (8512 =
+38 DMA tasks, the +6 cos/sin copies gone).
+
+- **(a) THE ATTRIBUTION CORRECTION (tree-r6 dump-proven)**:
+  `VPUIP.OptimizeDMACopies` is a **NO-OP on zdec2** (197_656==657,
+  133 copies both sides). The 8-vs-2 cos/sin dedup fires in
+  **`VPUIP.OptimizeParallelCopies`** (197_664->665: 58->52 copies,
+  90->84 allocs; all four RoPE ops SubView rope_q_0's two surviving
+  copy results — the FIRST in IR order is the greedy root), the
+  third member of the optimize-copies sub-pipeline
+  (pipelines.cpp:75, enableOptimizeConstCopies default TRUE,
+  pipelines_options.hpp:16-17).
+- **(b) THE TRANSLATION** (`backend/vpux_ip/optimize_parallel_
+  copies.rs`, corpus-scoped 1:1 of optimize_parallel_copies.cpp,
+  1461 l): ParallelCopiesRewriter's "ParentOp -> CopyOp" sibling
+  fusion — isCopyFusable's full decision tree (the DDR->CMX gate,
+  the ConcatView-through-views gate, the const.Declare arm incl.
+  the NCE weights/"copyOutput is not weights" declines),
+  hasSiblingCopyFusable's check-3, areEquivalentCopies,
+  updateSiblingCopyOutputBuff, the moveBefore fixups, the
+  driver-DCE alloc erasure. LOUD corpus-declined gaps (cited): the
+  SubView-parent arm + isBeneficialToKeepCopy (zero SubView-defined
+  copy inputs at the position, dump census), the compute-distance
+  maps (vacuously open — no in-place ELTWISE/tiled-CONV users),
+  ParallelToDDRCopiesRewriter, SplatConstRewriter. GATES: task.dma.0.0
+  9856->8512 EXACT; blob 853368->852056; managedBarrier 45->48
+  (golden 49); rope+m4+mnist FULL-BLOB IDENTICAL (the reference's
+  own pass is a no-op on mnist — tree-mnist-r6 197_664==665).
+- **(c) THE CASCADE RE-PINNED** (the copy dedup was necessary but
+  NOT sufficient — the zdec9 "re-derives once the task graph
+  matches" claim is corrected): (1) **THE WLM PAGES/ENQUEUE
+  MACHINERY** — the workItem 4-vs-25 owner (+1344 B): the golden's
+  program.workItem splits the graph into ~6 PAGE SEGMENTS, each
+  with its own [DMA list 0, DMA list 1, DPU, SHV, SHV] work items
+  (ours: the m4/mnist-degenerate 4-entry model — those blobs are
+  byte-identical WITHOUT pages, so the split is zdec2-scale-only);
+  the engine is `dialect/VPURT/interfaces/barrier_pages_split.cpp`
+  (4121 l, pageSize = numPhysBarriers/2) + the family
+  (find_wlm_enqueue_dmas_barrier, wlm_insert_dummy_barriers/dmas_
+  in_pages, the enqueue unrolling) — ALSO owns the barrier count
+  (48 vs 49), the bootstrap (192 vs 64), mapped_inference's counts;
+  THE NEXT SESSION'S ENTRY POINT; (2) the constant-band ORDER
+  (678912 vs 677888, +1024): our DDR-queue task order differs (the
+  sin DMA after the embedding Gather vs the reference's adjacent
+  cos+sin) + the qk/pv weight chains carry a different DMA form
+  (ours: pad_filter/expand_act chains; the reference: separate
+  cst/cst_4 table+weights DMAs — the 256/1024-B slots match by
+  size; block-multiset diff recorded in the report); (3) the CMX
+  address cascade (shave.params content). THE DEB-vs-DEVELOPER
+  64-BYTE BOUNDARY (zdec3 §4) still applies: the golden 852248 is
+  DEB-build-only; the developer build emits 852184 — our remaining
+  TRANSLATABLE delta is 128 B.
+- **(d) gqa SAFETY**: the pass is dump-proven INERT on
+  zattn-gqa-rot (no Copy mutates at the position, SW.Kernel 16
+  before/after); the_gqa_state_pin is RED at the BASE commit
+  c127555 (the zdec9-merge tiling-module regression handed to the
+  gqa-8 session) — not this change.
+- Gates: rope + m4 + mnist FULL-BLOB BYTE GATES IDENTICAL
+  (32528/66224/86000 B); zdec10_dbg 4/4 (the copies-at-position
+  dump, the constant-slot map, the gqa inertness proof, the blob
+  diff); compile perf 0.1396-0.1416 at load 3-4.5 (the zdec9
+  load-flap boundary; 0.187 at load 6 — the parallel sessions'
+  compile storms); fmt clean; `zeolite blob` sha256 795525b2..c96
+  unchanged; goldens untouched; every cargo invocation through
+  scripts/build-sem.sh; nothing over 10 MB in /tmp (private
+  /tmp/opencode/zdec10_* names); the stage29 WIP stashes in the
+  shared stash list left intact.
