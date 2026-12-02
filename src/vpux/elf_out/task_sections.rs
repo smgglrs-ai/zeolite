@@ -1967,6 +1967,37 @@ fn emit_dpu_tasks(
         }
         flat_variants.extend_from_slice(vs);
     }
+    // GQA17: the DPU enqueue runs — per queue, the maximal consecutive
+    // same-enqueueBarrier groups over the NCE tasks (the work-item
+    // model's WiRun grouping; the variant taskLink chains follow it)
+    let run_of_parents: Vec<usize> = {
+        let enq_of = |t: OpId| -> Option<i64> {
+            ctx.get_attr(t, crate::vpux::backend::vpurt::TASK_ENQUEUE_BARRIER)
+                .and_then(|a| a.as_int())
+        };
+        let mut run_of_task: Vec<usize> = Vec::with_capacity(nce_tasks.len());
+        let mut cur_run = 0usize;
+        let mut prev: Option<Option<i64>> = None;
+        for &t in nce_tasks {
+            let bar = enq_of(t);
+            if let Some(p) = prev {
+                if p != bar {
+                    cur_run += 1;
+                }
+            }
+            run_of_task.push(cur_run);
+            prev = Some(bar);
+        }
+        let run_idx_of: std::collections::HashMap<OpId, usize> = nce_tasks
+            .iter()
+            .copied()
+            .zip(run_of_task)
+            .collect();
+        flat_variant_parents
+            .iter()
+            .map(|&p| run_idx_of.get(&p).copied().unwrap_or(0))
+            .collect()
+    };
     let total_variants = flat_variants.len();
     for (idx, &t) in nce_tasks.iter().enumerate() {
         let inner = inner_op(ctx, t);
@@ -2240,26 +2271,29 @@ fn emit_dpu_tasks(
                 // mnist-12: inv0 waits id 6 -> 0x4001, inv1 -> 0x2001, inv2
                 // -> 0x1001, inv3 -> 0x801, inv4 -> 0x401)
                 deprecated_pad: reduce_wait_mask(wait_lo),
+                // GQA17: workload_odu_auto_upd (dpu_cfg bit 8) —
+                // isLastVariant (variantCount > 1 && the group's last,
+                // dpu_variant_rewriter.cpp:69)
+                is_last_variant: n_wl > 1 && vi + 1 == n_wl,
                 // THE VARIANT CHAIN (dpu_variant_rewriter.cpp:68-70 +
                 // VPUMI40XX2VPUASM dpu_variant_rewriter.cpp:19-30): the
                 // variant's NextLink (the previousTask chain the VPUMI40XX
                 // variants carry) sets next_sram_job_valid + the next
                 // variant's encoded slot — the DPU prefetches the next sram
-                // job. The chain is built per (TaskType, tileIdx, listIdx)
-                // — enumerateAndChainOperations' chainKey
-                // (convert_VPUIP_to_VPUMI40XX.cpp:78) — and the DPU list
-                // index separates at the WLM PAGE boundary: variants in
-                // different pages never chain. The golden zdec2 (the first
-                // MULTI-PAGE corpus entry): 6 chains, breaks after tasks
-                // 3/9/12/16/21 (+22 the global last) — exactly the page
-                // boundaries; the single-page m4/mnist corpora chain every
-                // variant in list order (their form, unchanged). GQA14:
-                // the chain walks the FLAT variant list (the split pair
-                // chains V4->V5->V6 — the golden's var_cfg words).
+                // job. GQA17 (dump-pinned on the reference's
+                // ConvertVPUMI40XX2VPUASM-entry IR): the WLM taskLink
+                // chains group by the DPU ENQUEUE RUNS — the maximal
+                // same-enqueueBarrier groups on the DPU queue (the same
+                // grouping the work-item model derives; the golden gqa's
+                // runs [NCE0,NCE1] / [NCE2] / [NCE3,NCE4,NCE5] chain
+                // v0->v1, TERMINATE v2, chain v3->v4->v5->v6 — the
+                // zdec2 page-boundary form is the enqueue-run boundary
+                // there, pages here would chain v2->v3 and break
+                // v3->v4, both wrong). The chain walks the FLAT variant
+                // list; the last variant of a run terminates.
                 next_variant_addr: flat_variants.get(global_vi + 1).and_then(|&dn| {
                     let pn = flat_variant_parents[global_vi + 1];
-                    let page_of = |op: OpId| ctx.get_attr(op, "wlmPage").and_then(|a| a.as_int());
-                    if page_of(t) == page_of(pn) {
+                    if run_of_parents[global_vi + 1] == run_of_parents[global_vi] {
                         locations
                             .location
                             .get(&(dn, super::task_locations::TaskListKind::DpuVariant))

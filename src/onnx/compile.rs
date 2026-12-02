@@ -1132,6 +1132,7 @@ pub fn golden_placement_task_pair(model: &CompiledModel) -> (Vec<u8>, Vec<u8>) {
         post_mask_lo: 0x10,
         deprecated_pad: 0x401,
         next_variant_addr: None,
+        is_last_variant: false,
     };
     let spec = &model.convs[0].spec;
     // The golden conv's single workload covers the whole output.

@@ -926,6 +926,7 @@ pub fn build_dpu_mm_blob_probe(
                 wait_mask_lo: wait_mask,
                 post_mask_lo: post_mask,
                 deprecated_pad: reduce_wait_mask(wait_mask),
+                is_last_variant: false,
                 next_variant_addr: if p + 1 < chain_len {
                     Some(variant_base + slot_off(var_slot + 1))
                 } else {
@@ -962,6 +963,7 @@ pub fn build_dpu_mm_blob_probe(
                 post_mask_lo: post_mask,
                 deprecated_pad: reduce_wait_mask(wait_mask),
                 next_variant_addr: None, // the eltwise terminates the chain
+                is_last_variant: false,
             };
             let inv_addr = invariant_base + 352 * inv_idx as u64;
             let a_addr = plans[j].partials[0].odu_out_addr;
@@ -1720,6 +1722,7 @@ mod tests {
             post_mask_lo: 0x2,
             deprecated_pad: 0x401,
             next_variant_addr: None,
+            is_last_variant: false,
         };
         let inv = gen_conv_invariant(&spec, &plan, &task, &spec.tiles()[0]);
         let var = gen_conv_variant(&spec, &plan, &task, &spec.tiles()[0]);
@@ -2056,6 +2059,7 @@ mod tests {
             post_mask_lo: 0x2,
             deprecated_pad: 0x401,
             next_variant_addr: None,
+            is_last_variant: false,
         };
         let inv =
             gen_eltwise_add_invariant(64, 0x4023_f600, 0x4023_f680, 0x4021_8000, &cfg, 0x4020_66a0);
