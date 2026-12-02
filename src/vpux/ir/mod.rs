@@ -29,6 +29,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 pub mod ie_ops_generated;
+pub mod opsrest_generated;
 pub mod registry;
 pub mod rewriter;
 pub mod types;
