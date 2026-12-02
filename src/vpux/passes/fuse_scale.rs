@@ -184,38 +184,100 @@ fn validate_and_extract(ctx: &IrContext, op: OpId) -> Option<(f32, ValueId)> {
     Some((value, non_const))
 }
 
-/// FuseStaticScaleToPpeBackward<IE::ConvolutionOp> (:278-313) — the
-/// corpus-firing pattern.
-fn fuse_static_scale_backward_conv(ctx: &mut IrContext, op: OpId) -> Result<bool, String> {
+/// FuseStaticScaleToPpeBackward<SupportedOp> (:278-313) — the
+/// corpus-firing pattern, generalized over the SupportedOp template
+/// parameter (Convolution :825, AvgPool :829 — the ReduceSum→AvgPool
+/// SUM-correction Multiplies E produces).
+fn fuse_static_scale_backward(
+    ctx: &mut IrContext,
+    op: OpId,
+    target: &OpName,
+) -> Result<bool, String> {
     let Some((splat, non_const)) = validate_and_extract(ctx, op) else {
         return Ok(false);
     };
     let Some(producer) = ctx.defining_op(non_const) else {
         return Ok(false);
     };
-    let Some(conv) = find_unfused_producer(ctx, producer, &OpName::new("IE", "Convolution")) else {
+    let Some(dest) = find_unfused_producer(ctx, producer, target) else {
         return Ok(false);
     };
     // :291 — the target must have a single use
-    if ctx.users(ctx.op(conv).results[0]).len() != 1 {
+    if ctx.users(ctx.op(dest).results[0]).len() != 1 {
         return Ok(false);
     }
-    // :292-296 — the conv's optional scale OPERAND must be null
-    // (input/filter/bias are the first three)
-    if ctx.op(conv).operands.len() > 3 {
-        return Err("the convolution carries a scale operand — the backward \
-                    fusion declines (fuse_scale.cpp:292-296)"
-            .to_string());
+    if target.op == "Convolution" {
+        // :292-296 — the conv's optional scale OPERAND must be null
+        // (input/filter/bias are the first three)
+        if ctx.op(dest).operands.len() > 3 {
+            return Err("the convolution carries a scale operand — the backward \
+                        fusion declines (fuse_scale.cpp:292-296)"
+                .to_string());
+        }
     }
     // :299-303 — staticScale = (existing or 1.0) * splat
-    let original = match ctx.get_attr(conv, "static_scale") {
+    let original = match ctx.get_attr(dest, "static_scale") {
         Some(Attribute::Float(v)) => *v,
         Some(other) => return Err(format!("unexpected static_scale attr form {other:?}")),
         None => 1.0,
     };
     let new_scale = original * splat as f64;
-    ctx.set_attr(conv, "static_scale", Attribute::Float(new_scale));
+    ctx.set_attr(dest, "static_scale", Attribute::Float(new_scale));
     // :304-305 — replaceAllUsesWith(output, nonConstMultiplyOperand)
+    let out = ctx.op(op).results[0];
+    ctx.replace_all_uses_with(out, non_const);
+    ctx.erase_op(op);
+    Ok(true)
+}
+
+/// findUnfusedConsumer<Op> (utils/walk_utils.hpp:46-75) — walk the
+/// single-use pure-view chain DOWN from the multiply's output; the
+/// terminus must be `want` with no post-op/clamp attr.
+fn find_unfused_consumer(ctx: &IrContext, from: OpId, want: &OpName) -> Option<OpId> {
+    let out = ctx.op(from).results[0];
+    let users = ctx.users(out);
+    if users.len() != 1 {
+        return None;
+    }
+    let mut user = users[0];
+    while is_pure_view_op(&ctx.op(user).name) {
+        let uout = ctx.op(user).results[0];
+        if ctx.users(uout).len() != 1 {
+            return None;
+        }
+        user = ctx.users(uout)[0];
+    }
+    if &ctx.op(user).name != want {
+        return None;
+    }
+    if ctx.get_attr(user, "post_op").is_some() || ctx.get_attr(user, "clamp").is_some() {
+        return None;
+    }
+    Some(user)
+}
+
+/// FuseStaticScaleToPpeForward<SupportedOp> (:317-345) — the pooling arm
+/// (registered for AvgPool at :831; the Convolution form is wrapped in
+/// the scale-check variant at :832).
+fn fuse_static_scale_forward(
+    ctx: &mut IrContext,
+    op: OpId,
+    target: &OpName,
+) -> Result<bool, String> {
+    let Some((splat, non_const)) = validate_and_extract(ctx, op) else {
+        return Ok(false);
+    };
+    let Some(dest) = find_unfused_consumer(ctx, op, target) else {
+        return Ok(false);
+    };
+    // :338-341
+    let original = match ctx.get_attr(dest, "static_scale") {
+        Some(Attribute::Float(v)) => *v,
+        Some(other) => return Err(format!("unexpected static_scale attr form {other:?}")),
+        None => 1.0,
+    };
+    let new_scale = original * splat as f64;
+    ctx.set_attr(dest, "static_scale", Attribute::Float(new_scale));
     let out = ctx.op(op).results[0];
     ctx.replace_all_uses_with(out, non_const);
     ctx.erase_op(op);
@@ -244,14 +306,36 @@ impl Pass for FuseScalePass {
                 .filter(|&o| module.op(o).name == OpName::new("IE", "Multiply"))
                 .collect();
             for op in ops {
-                // the pattern set is corpus-scoped to the ONE firing
-                // pattern (the declines are the module doc's loud
-                // records; the rope/mnist/zdec2 multiplies never match
-                // validateAndExtract's const-splat gate)
-                let _ = fuse_static_scale_backward_conv(module, op).map_err(|e| PassError {
-                    pass: "FuseScale",
-                    message: e,
-                })?;
+                // the pattern set (:826-832) in registration order — the
+                // first matching arm wins per Multiply:
+                // FuseStaticScaleToPpeBackward<Convolution> (:825),
+                // FuseStaticScaleToPpeBackward<AvgPool> (:829),
+                // FuseStaticScaleToWeights<Convolution> (:830 — the
+                // module doc's recorded decline),
+                // FuseStaticScaleToPpeForward<AvgPool> (:831),
+                // FuseStaticScaleToPpeForwardWithScaleCheck<Convolution>
+                // (:832), FuseRoPEQueryScaleToSlicedConvs (:834 — the
+                // numClusters>1 gate). FuseChannelWiseScales and
+                // InsertMultiplyBeforeConcat carry their own declines
+                // (the module doc).
+                for (target, forward) in [
+                    (OpName::new("IE", "Convolution"), false),
+                    (OpName::new("IE", "AvgPool"), false),
+                    (OpName::new("IE", "AvgPool"), true),
+                ] {
+                    let fired = if forward {
+                        fuse_static_scale_forward(module, op, &target)
+                    } else {
+                        fuse_static_scale_backward(module, op, &target)
+                    }
+                    .map_err(|e| PassError {
+                        pass: "FuseScale",
+                        message: e,
+                    })?;
+                    if fired {
+                        break;
+                    }
+                }
             }
         }
         Ok(())

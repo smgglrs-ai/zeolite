@@ -1036,10 +1036,34 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
     ] {
         v.push(gap(id, cite));
     }
-    // L SplitLargeOps (pipelines.cpp:462-468)
+    // L SplitLargeOps (pipelines.cpp:462-468) — the five members in
+    // their pinned order
     v.push(gap(
-        "IE.split-large-ops",
-        "dialect/IE/transforms/pipelines.cpp:462-468 (split_conv3d/interpolate/avgpool/large-kernels/dynamic-dequant)",
+        "IE.unroll-conv3d-to-conv2d",
+        "dialect/IE/transforms/passes/unroll_conv3d_to_conv2d.cpp (:463; no Conv3D on the corpus)",
+    ));
+    v.push(gap(
+        "IE.split-interpolate-axes",
+        "dialect/IE/transforms/passes/split_interpolate_axes.cpp (:464; no Interpolate on the corpus)",
+    ));
+    v.push(gap(
+        "IE.handle-exclude-pad-for-avgpool",
+        "dialect/IE/transforms/passes/handle_exclude_pad_for_avg_pool.cpp (:465; the corpus AvgPools carry no pads)",
+    ));
+    // MILE-6 DSIE (F): TRANSLATED — the GeneralPoolingBase split (the
+    // two-pool cascades the decompression AvgPools [G,1] become:
+    // [6,1]-strides-6 + [2,1] for G=12, [7,1] + [10,1] for G=70), the
+    // static_scale contract (removeStaticScale/updateStaticScale — only
+    // the LAST pool of a cascade keeps it), the padding forms (AvgPool ->
+    // GroupConv, MaxPool -> Slice+Concat), OverlappedMaxPool, and
+    // SliceLargeKernelAvgPool; the conv-side rewriters are loud recorded
+    // gaps (no corpus conv carries a kernel > 11).
+    v.push(pass(
+        crate::vpux::passes::handle_large_kernels::HandleLargeKernelsPass,
+    ));
+    v.push(gap(
+        "IE.convert-dynamic-dequantize-to-fake-quantize",
+        "dialect/IE/transforms/passes/convert_dynamic_dequantize_to_fake_quantize.cpp (:467; no FQ substrate)",
     ));
     // M ConvertToEfficientOps (pipelines.cpp:470-507): the members before
     // convert-shape-to-4d (:477)
@@ -1159,10 +1183,28 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
     v.push(pass(CanonicalizerPass)); // member 171 — the second tail canonicalizer
                                      // :259 — CSE between the stages
     v.push(pass(CsePass));
-    // buildHandleHyperParametersPipeline (:509-518)
+    // buildHandleHyperParametersPipeline (:509-518) — the six members in
+    // their pinned order; the SECOND handle-large-kernels site sees the
+    // pools the L-site already split (kernels within limits → no fire)
     v.push(gap(
-        "IE.handle-hyper-parameters",
-        "dialect/IE/transforms/pipelines.cpp:509-518 (mnist convs 5x5/stride-1/pad-2 are within limits)",
+        "IE.handle-exclude-pad-for-avgpool",
+        "dialect/IE/transforms/passes/handle_exclude_pad_for_avg_pool.cpp (:510; the corpus AvgPools carry no pads)",
+    ));
+    v.push(gap(
+        "IE.resolve-strided-slice",
+        "dialect/IE/transforms/passes/resolve_strided_slice.cpp (:511)",
+    ));
+    v.push(pass(CanonicalizerPass)); // :512
+    v.push(pass(
+        crate::vpux::passes::handle_large_kernels::HandleLargeKernelsPass,
+    )); // :513 — the second pinned site
+    v.push(gap(
+        "IE.handle-large-strides",
+        "dialect/IE/transforms/passes/handle_large_strides.cpp (:514)",
+    ));
+    v.push(gap(
+        "IE.handle-large-pads",
+        "dialect/IE/transforms/passes/handle_large_pads.cpp (:515)",
     ));
     // buildConvertToConvolutionPipeline (:528-531)
     v.push(gap(

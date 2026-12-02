@@ -84,16 +84,16 @@ fn has_dynamic_tensors(ctx: &IrContext, op: OpId) -> bool {
         .any(|&v| ctx.value(v).ty.shape.raw().iter().any(|&d| d < 0))
 }
 
-/// handle_kernels_utils.cpp:127 `isPoolingKernelSizeValid` =
-/// `getFactors(kernelSize, maxKernelSize).has_value()` — the size
-/// splits into two factors each within the DPU max (what
-/// handle-large-kernels will do with it).
+/// handle_kernels_utils.cpp:188-193 `isPoolingKernelSizeValid` =
+/// `getFactors(kernelSize, maxKernelSize).has_value()` — delegated to
+/// the full 1:1 translation in handle_large_kernels (MILE-6: the pad
+/// loop is load-bearing — a size like 13x13=169 factors as (5,34) with
+/// pad 1, which the old no-pad-only predicate wrongly declined).
 fn is_pooling_kernel_size_valid(kernel_size: i64, max_kernel_size: i64) -> bool {
     if kernel_size <= 0 {
         return false;
     }
-    (1..=kernel_size.min(max_kernel_size))
-        .any(|a| kernel_size % a == 0 && kernel_size / a <= max_kernel_size)
+    crate::vpux::passes::handle_large_kernels::get_factors(kernel_size, max_kernel_size).is_some()
 }
 
 // ---------------------------------------------------------------------------
@@ -580,7 +580,11 @@ mod tests {
     fn kernel_validity() {
         assert!(is_pooling_kernel_size_valid(12, 11));
         assert!(is_pooling_kernel_size_valid(70, 11));
-        assert!(!is_pooling_kernel_size_valid(13 * 13, 11));
+        // MILE-6 correction: the reference's getFactors carries the PAD
+        // loop — 169 factors as (5,34) with pad 1, so it IS splittable
+        // (the old no-pad-only predicate wrongly declined it); in fact
+        // every size >= 2 splits (odd K pads to K+1 = 2*((K+1)/2))
+        assert!(is_pooling_kernel_size_valid(13 * 13, 11));
         // the C-axis avoidExpand form: [1, G, 1, OC] -> kernel [G, 1]
         let p = construct_avg_op_params(&[1, 12, 1, 2048], &[1, 1, 1, 2048], &[1], true);
         assert_eq!(p.kernel, vec![12, 1]);

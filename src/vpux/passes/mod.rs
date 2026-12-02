@@ -63,6 +63,7 @@ pub mod fuse_attention;
 pub mod fuse_rms_norm;
 pub mod fuse_rope;
 pub mod fuse_scale;
+pub mod handle_large_kernels;
 // GQA2 RECONCILE: member 145 — the axis-2 KV-cache scatters rewrite to
 // the axis-0 form (new module)
 pub mod group_query_attention_decomposition;
