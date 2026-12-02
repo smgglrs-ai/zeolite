@@ -50,119 +50,13 @@
  ],
  "llm_demand": {
   "distinct_types": 31,
-  "layers_not_importable": 1203,
+  "layers_not_importable": 0,
   "layers_total": 4559,
-  "ranked": [
-   {
-    "count": 543,
-    "in_reference_ie_opset": true,
-    "type": "Convert"
-   },
-   {
-    "count": 117,
-    "in_reference_ie_opset": true,
-    "type": "Concat"
-   },
-   {
-    "count": 113,
-    "in_reference_ie_opset": true,
-    "type": "Slice"
-   },
-   {
-    "count": 69,
-    "in_reference_ie_opset": true,
-    "type": "Unsqueeze"
-   },
-   {
-    "count": 58,
-    "in_reference_ie_opset": true,
-    "type": "Broadcast"
-   },
-   {
-    "count": 57,
-    "in_reference_ie_opset": true,
-    "type": "Power"
-   },
-   {
-    "count": 57,
-    "in_reference_ie_opset": true,
-    "type": "ReduceMean"
-   },
-   {
-    "count": 57,
-    "in_reference_ie_opset": true,
-    "type": "Sqrt"
-   },
-   {
-    "count": 57,
-    "in_reference_ie_opset": true,
-    "type": "Divide"
-   },
-   {
-    "count": 28,
-    "in_reference_ie_opset": true,
-    "type": "ScaledDotProductAttention"
-   },
-   {
-    "count": 28,
-    "in_reference_ie_opset": true,
-    "type": "Swish"
-   },
-   {
-    "count": 5,
-    "in_reference_ie_opset": true,
-    "type": "ShapeOf"
-   },
-   {
-    "count": 3,
-    "in_reference_ie_opset": true,
-    "type": "Range"
-   },
-   {
-    "count": 2,
-    "in_reference_ie_opset": true,
-    "type": "Subtract"
-   },
-   {
-    "count": 2,
-    "in_reference_ie_opset": true,
-    "type": "Squeeze"
-   },
-   {
-    "count": 2,
-    "in_reference_ie_opset": true,
-    "type": "BitwiseAnd"
-   },
-   {
-    "count": 1,
-    "in_reference_ie_opset": true,
-    "type": "Cos"
-   },
-   {
-    "count": 1,
-    "in_reference_ie_opset": true,
-    "type": "Sin"
-   },
-   {
-    "count": 1,
-    "in_reference_ie_opset": true,
-    "type": "LessEqual"
-   },
-   {
-    "count": 1,
-    "in_reference_ie_opset": true,
-    "type": "ReduceProd"
-   },
-   {
-    "count": 1,
-    "in_reference_ie_opset": true,
-    "type": "Select"
-   }
-  ],
-  "types_not_importable": 21
+  "ranked": [],
+  "types_not_importable": 0
  },
  "loud_gap_pct": 28.5,
- "ops_modeled_total": 113,
+ "ops_modeled_total": 349,
  "ops_per_dialect": {
   "?": {
    "modeled": 0,
@@ -197,7 +91,7 @@
    "supply": 2
   },
   "IE": {
-   "modeled": 57,
+   "modeled": 68,
    "supply": 237
   },
   "NPUReg40XX": {
@@ -221,7 +115,7 @@
    "supply": 16
   },
   "VPU": {
-   "modeled": 37,
+   "modeled": 262,
    "supply": 262
   },
   "VPUASM": {
