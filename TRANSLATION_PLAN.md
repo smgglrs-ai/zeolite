@@ -4470,3 +4470,81 @@ GATES: cargo test 1087 green (the five byte gates unchanged), fmt clean,
 unchanged, goldens read-only except the ADDITIVE deepseek-genai entry,
 every cargo through scripts/build-sem.sh. Full report:
 docs/vpux-dsgolden.md.
+
+## stage38-dsimport (2026-12-02, worktree stage38-dsimport) — THE IE IMPORT CROSSES THE WHOLE 4559-LAYER GENAI GRAPH: the per-op parseNode surface for the owner table (20 importer families + the SliceToStridedSlice/ConvertShapeOf3 pre-pass reprises + the ConstantFolding shape-chain evaluator) — `zeolite vpux-walk deepseek-genai` reports IE import COMPLETE, 4787 ops
+
+THE GATE: the walk's stop advanced through every owner and the import now
+COMPLETES — "vpux-walk: IE import COMPLETE (4787 ops)". The stop table
+(before → after each landed increment): Convert_106764 (layer 61) → the
+Gather-axis i32 constant (layer 70) → the first Slice (opset8) → COMPLETE.
+The census (vpux-walk now prints it on success): op inventory IE.Add 257,
+IE.BitwiseAnd 2, IE.Broadcast 58, IE.Concat 117, IE.Convert 545 (543 raw
++ 2 ConvertShapeOf3-inserted), IE.Cos 1, IE.Divide 57, IE.Gather 6,
+IE.LessEqual 1, IE.MatMul 198, IE.Multiply 509, IE.Power 57, IE.Range 3,
+IE.ReduceMean 57, IE.ReduceProd 1, IE.Reshape 369, IE.SDPA 28, IE.Select
+1, IE.ShapeOf 5, IE.Sin 1, IE.Split 1, IE.Sqrt 57, IE.Squeeze 2,
+IE.StridedSlice 113 (all from Slice), IE.Subtract 2, IE.Swish 28,
+IE.Transpose 113, IE.Unsqueeze 69, const.Declare 2129 (1787 raw +
+3x113 Slice-aligned indices + 3 Range folds) — TOTAL 4787. Params: 59
+(input_ids [1,1] i64, attention_mask [1,1152] i64, position_ids [1,1]
+i64, 56 past-KV [1,2,1151,128] f32); results: 57 (logits + 56 present-KV).
+
+THE IMPORTER SURFACE (each 1:1 from IE.cpp @0ce4ad625, per-op citations
+in src/vpux/frontend/ie.rs): Convert (1278-1293), Concat (3190-3206),
+Unsqueeze (2338-2355 — the reference's "Squeeze" error-string quirk kept),
+Squeeze (2700-2736, static path), Broadcast v3 (2432-2468 +
+importBroadcastMode 5321-5333), the binary family Power/Divide/Subtract/
+LessEqual/BitwiseAnd (1398/1752/3701/4134/4221 — the Add/Multiply shape),
+the unary family Sqrt/Sin/Cos (2806/2779/2792), Swish (3453-3472),
+Select (3766-3782), SDPA (3944-3992 — the 5/6-input scalar-mask drop),
+ReduceMean/ReduceProd (2507/2567 + getReduceAxes reduce_infer.cpp:228-243
+— axes const folded, negative-normalized, sorted), ShapeOf (4943-4959),
+Range (4868-4905 + calRangeOutputAttr cal_range_data.hpp:19-31 — the
+const.Declare wins the value map via addOutputs' emplace, IE.cpp:5289-
+5292; the RangeOp is emitted dead, 1:1), and Reshape's chained-shape
+reads (the Const shapes may come from Concat/ShapeOf chains — the folded
+value is what reshape.cpp:31-37 reads).
+
+THE PRE-PASS REPRISES (frontend-local, each citing its ov-src pass — the
+reference runs them in runNGraphPasses IE.cpp:6272-6345 BEFORE the
+import; our reader keeps the RAW graph so the importer performs them
+in-place where the import surface requires):
+- SliceToStridedSlice (convert_slice_to_strided_slice.cpp:56-135): the
+  opset8 Slice has NO IE.cpp parser — the pass rewrites it to StridedSlice
+  (axes normalized, axes_to_mask begin/end masks, the unaligned
+  align_indices fill 0/0/1 folded into synthesized const.Declares —
+  IeAttr::OwnedContent, values computed at import). All 113 corpus
+  Slices take the unaligned path (single non-prefix axes).
+- ConvertShapeOf3 (convert_shapeof3.cpp:26-56): the opset3 ShapeOf with a
+  non-i64 output_type emits IE.ShapeOf (i64) + IE.Convert, def = the
+  Convert — exactly the two nodes the reference imports post-pass.
+- THE CONSTANTFOLDING REPRISE (src/vpux/frontend/shape_eval.rs): the
+  shape-computation chains (ShapeOf→Gather→Reshape/Squeeze→Add, Concat of
+  consts, Split of shapes — the 73-layer closure over the
+  constant-requiring inputs) evaluated on demand, memoized, at exactly
+  the inputs where the reference's parsers read folded constants
+  (Gather axis, Reshape shape, getReduceAxes, get_constant_from_source,
+  Range's getParentNodeAs<Constant>). ShapeOf short-circuits on the
+  SERIALIZED input-port dims — the weight-decompression f32/f16 chains
+  are never value-evaluated. Honest scope: the ops the closure uses
+  (Constant/ShapeOf/Gather/Reshape/Squeeze/Unsqueeze/Concat/Add/Subtract/
+  Multiply/Divide/Power/Sqrt/Convert/ReduceMean/ReduceProd/Split), i64+f64
+  domains, numpy broadcasting.
+
+HONEST SCOPE (the raw-graph import): our module carries the shape-
+computation ops the reference's nGraph passes fold AWAY before import —
+the reference's imported graph is smaller (its ConstantFolding replaces
+the chains with Constants; our StridedSlice/Range/Reshape operands point
+at the raw chain ops where the reference's point at folded Constants).
+The import SURFACE (what the parsers consume) is preserved — the folded
+VALUES are identical — but the next miles (the pass-pipeline walk on the
+LLM graph) must translate the nGraph passes themselves for the
+blob-equivalence contract. Recorded gaps kept: the dynamic-shape paths
+(DynamicReshape/DynamicBroadcast bounds), the runtime ScatterUpdate arm
+of SliceToStridedSlice, the opset1 Broadcast axes-mapping Convert.
+
+GATES: cargo test (full suite) green — the five byte gates unchanged,
+fmt clean, `zeolite blob` sha256
+795525b2f699354495325f8232216045608c064dcd60e1f0627be7401ec46c96
+unchanged, goldens/corpus read-only, every cargo through
+scripts/build-sem.sh. Report: docs/vpux-dsgolden.md (d)-(f).
