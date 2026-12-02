@@ -40,7 +40,9 @@ fn final_ctx() -> zeolite::vpux::ir::IrContext {
         let _ = e.run(&mut ctx, &pc);
     }
     OneShotBufferizeVPU2VPUIPPass.run(&mut ctx, &pc).unwrap();
-    AddBuffersForNetResultsPass::default().run(&mut ctx, &pc).unwrap();
+    AddBuffersForNetResultsPass::default()
+        .run(&mut ctx, &pc)
+        .unwrap();
     CanonicalizerPass.run(&mut ctx, &pc).unwrap();
     let _ = run_default_hw_tail(&mut ctx, &pc);
     ctx
@@ -226,9 +228,168 @@ fn gqa17_duplicate_wait_operands() {
             let iname = format!("{}.{}", ctx.op(inner).name.dialect, ctx.op(inner).name.op);
             let iloc = ctx.op(inner).loc.clone().unwrap_or_default();
             let total: usize = dups.iter().map(|(_, &c)| c).sum();
-            println!("DUPWAIT {iname:22} {iloc:52} n_dup_kinds={} total_extra={}", dups.len(), total - dups.len());
+            println!(
+                "DUPWAIT {iname:22} {iloc:52} n_dup_kinds={} total_extra={}",
+                dups.len(),
+                total - dups.len()
+            );
         }
     }
+}
+
+/// The CMX allocation census (post-FeasibleAllocation DeclareBuffers)
+/// — the act_offset -0x200 hunt.
+#[test]
+fn gqa17_cmx_alloc() {
+    let ctx = final_ctx();
+    let body = func_bodies(&ctx).into_iter().next().unwrap();
+    let mut rows = vec![];
+    let mut names: std::collections::BTreeMap<String, usize> = Default::default();
+    for o in ctx.walk_block(body) {
+        let d = ctx.op(o);
+        let nm = format!("{}.{}", d.name.dialect, d.name.op);
+        if nm.contains("Buffer") || nm.contains("Alloc") {
+            *names.entry(nm.clone()).or_default() += 1;
+        }
+        if !nm.contains("DeclareBuffer") && !nm.contains("StaticAlloc") {
+            continue;
+        }
+        let ty = ctx.value(d.results[0]).ty.clone();
+        if ty.mem_kind != zeolite::vpux::ir::types::MemoryKind::CMX_NN {
+            continue;
+        }
+        let off = ctx
+            .get_attr(o, "byte_offset")
+            .and_then(|a| a.as_int())
+            .unwrap_or(-1);
+        let sz: i64 =
+            ty.shape.raw().iter().product::<i64>() * ((ty.elem_type.bit_width() as i64) / 8).max(1);
+        rows.push((
+            off,
+            sz,
+            nm,
+            d.loc.clone().unwrap_or_default(),
+            d.results[0],
+            o,
+        ));
+    }
+    rows.sort();
+    for (off, sz, nm, loc, val, op) in rows {
+        let _ = (val, op);
+        println!("ALLOC off={off:7} sz={sz:6} {nm:22} {loc}");
+    }
+    // the NCE tasks' input/output resolved windows (the invariant
+    // act/odu derivation surface)
+    let body2 = func_bodies(&ctx).into_iter().next().unwrap();
+    for o in ctx.block(body2).ops.clone() {
+        let d = ctx.op(o);
+        if !(d.name.dialect == "VPURT" && d.name.op == "Task") {
+            continue;
+        }
+        let inner = {
+            let b = ctx.exec_body_block(o);
+            ctx.block(b).ops[0]
+        };
+        let id = ctx.op(inner);
+        if !(id.name.dialect == "VPUIP" && id.name.op == "NCEClusterTask") {
+            continue;
+        }
+        if !id.loc.clone().unwrap_or_default().contains("maxpool") {
+            continue;
+        }
+        // trace the input chain
+        let ops2 = id.operands.clone();
+        let mut cur = ops2[0];
+        for _ in 0..12 {
+            let def = match ctx.defining_op(cur) {
+                Some(p) => p,
+                None => {
+                    println!("  CHAIN arg");
+                    break;
+                }
+            };
+            let dn = format!("{}.{}", ctx.op(def).name.dialect, ctx.op(def).name.op);
+            let dloc = ctx.op(def).loc.clone().unwrap_or_default();
+            let off = ctx
+                .get_attr(def, "byte_offset")
+                .and_then(|a| a.as_int())
+                .unwrap_or(-1);
+            // for ConcatView / SW.Kernel: print ALL operands' defs
+            if dn == "VPUIP.ConcatView" || dn == "VPUIP.SW.Kernel" {
+                let ops3 = ctx.op(def).operands.clone();
+                let defs: Vec<String> = ops3
+                    .iter()
+                    .map(|&v2| {
+                        ctx.defining_op(v2)
+                            .map(|p| {
+                                let pn =
+                                    format!("{}.{}", ctx.op(p).name.dialect, ctx.op(p).name.op);
+                                let poff = ctx
+                                    .get_attr(p, "byte_offset")
+                                    .and_then(|a| a.as_int())
+                                    .unwrap_or(-1);
+                                // the subview offset if applicable
+                                let mut sv = 0i64;
+                                if pn == "VPUIP.SubView" {
+                                    let sub = ctx.op(p).operands.clone();
+                                    if let Some(&s0) = sub.first() {
+                                        if let Some(pp) = ctx.defining_op(s0) {
+                                            if ctx.op(pp).name.op == "DeclareBuffer" {
+                                                sv = ctx
+                                                    .get_attr(pp, "byte_offset")
+                                                    .and_then(|a| a.as_int())
+                                                    .unwrap_or(-1);
+                                            }
+                                        }
+                                    }
+                                }
+                                format!("{pn}@{poff}(buf{sv})")
+                            })
+                            .unwrap_or_else(|| "arg".into())
+                    })
+                    .collect();
+                println!("  CHAIN {dn:22} {dloc:40} byte_offset={off} operands={defs:?}");
+            } else {
+                println!("  CHAIN {dn:22} {dloc:44} byte_offset={off}");
+            }
+            if ctx.op(def).operands.is_empty() {
+                break;
+            }
+            cur = ctx.op(def).operands[0];
+        }
+    }
+    // the DDR static-alloc extent (the buffer.DDR.0 section size hunt)
+    {
+        let body3 = func_bodies(&ctx).into_iter().next().unwrap();
+        let mut ddr = vec![];
+        for o in ctx.walk_block(body3) {
+            let d = ctx.op(o);
+            let nm = format!("{}.{}", d.name.dialect, d.name.op);
+            if nm != "VPUIP.StaticAlloc" {
+                continue;
+            }
+            let ty = ctx.value(d.results[0]).ty.clone();
+            if ty.mem_kind != zeolite::vpux::ir::types::MemoryKind::DDR {
+                continue;
+            }
+            let off = ctx
+                .get_attr(o, "offset")
+                .or_else(|| ctx.get_attr(o, "byte_offset"))
+                .and_then(|a| a.as_int())
+                .unwrap_or(-1);
+            let sz: i64 = ty.shape.raw().iter().product::<i64>()
+                * ((ty.elem_type.bit_width() as i64) / 8).max(1);
+            ddr.push((off, sz, d.loc.clone().unwrap_or_default()));
+        }
+        ddr.sort();
+        let mut end = 0i64;
+        for (off, sz, loc) in &ddr {
+            println!("DDRALLOC off={off:6} sz={sz:6} end={} {loc}", off + sz);
+            end = end.max(off + sz);
+        }
+        println!("DDR EXTENT={end}");
+    }
+    println!("OPNAMES {names:?}");
 }
 
 /// The enqueue-legalization bisect: the vert tiles' wait sets before
@@ -314,14 +475,15 @@ fn gqa17_enqueue_legalization_bisect() {
                     (usize, usize),
                 > = Default::default();
                 for t in 0..nt {
-                    let tp = bi
-                        .get_task_op_at_index(&ctx, t);
+                    let tp = bi.get_task_op_at_index(&ctx, t);
                     let page = ctx
                         .get_attr(tp, "wlmPage")
                         .and_then(|a| a.as_int())
                         .unwrap_or(0) as usize;
                     let q = bi.get_task_queue_type(t);
-                    let q = if q.exec_kind != zeolite::vpux::core::execution_group_analysis::ExecutorKind::SHAVE_ACT {
+                    let q = if q.exec_kind
+                        != zeolite::vpux::core::execution_group_analysis::ExecutorKind::SHAVE_ACT
+                    {
                         q
                     } else {
                         zeolite::vpux::core::barrier_info::TaskQueueType::new(q.exec_kind, t as i64)
@@ -407,7 +569,9 @@ fn final_ctx_pre_tail() -> zeolite::vpux::ir::IrContext {
         let _ = e.run(&mut ctx, &pc);
     }
     OneShotBufferizeVPU2VPUIPPass.run(&mut ctx, &pc).unwrap();
-    AddBuffersForNetResultsPass::default().run(&mut ctx, &pc).unwrap();
+    AddBuffersForNetResultsPass::default()
+        .run(&mut ctx, &pc)
+        .unwrap();
     CanonicalizerPass.run(&mut ctx, &pc).unwrap();
     ctx
 }
@@ -527,7 +691,10 @@ fn gqa17_pid15_users() {
             } else {
                 String::new()
             };
-            println!("  user {name}{inner} n_ops={} seg={seg:?}", ud.operands.len());
+            println!(
+                "  user {name}{inner} n_ops={} seg={seg:?}",
+                ud.operands.len()
+            );
         }
     }
 }
@@ -562,7 +729,11 @@ fn gqa17_dma_src_chains() {
         for _ in 0..10 {
             match ctx.value(cur).def {
                 zeolite::vpux::ir::ValueDef::OpResult { op, .. } => {
-                    chain.push(format!("{}.{}", ctx.op(op).name.dialect, ctx.op(op).name.op));
+                    chain.push(format!(
+                        "{}.{}",
+                        ctx.op(op).name.dialect,
+                        ctx.op(op).name.op
+                    ));
                     if ctx.op(op).operands.is_empty() {
                         break;
                     }
@@ -618,9 +789,7 @@ fn gqa17_variant_census() {
                 }
             }
         }
-        println!(
-            "NCE[{vi}] loc={loc:56} type={ttype} page={page} ndpu={ndpu}"
-        );
+        println!("NCE[{vi}] loc={loc:56} type={ttype} page={page} ndpu={ndpu}");
         vi += 1;
     }
 }

@@ -1862,9 +1862,23 @@ fn nce_operand_addr(ctx: &IrContext, v: ValueId) -> Option<(u64, bool)> {
                     v = ctx.op(op).operands[0];
                 } else if n.dialect == "VPUIP" && (n.op == "NCEClusterTask" || n.op == "SW.Kernel")
                 {
-                    // the compute result aliases its output buffer (the
-                    // last operand — the output_buffs group)
-                    v = *ctx.op(op).operands.last().unwrap();
+                    // the compute result aliases its output buffer —
+                    // GQA17: result i maps to output_buffs[i] (the
+                    // TRAILING operands, one per result in order —
+                    // AttrSizedOperandSegments, the same split
+                    // resolve_addr/resolve_addr_raw carry; the chunked
+                    // rope kernel's maxpool-input resolution walked
+                    // here via the ConcatView's FIRST piece = result 0
+                    // and took operands.last() = the SECOND chunk's
+                    // +512 window — the invariant act_offset was
+                    // 0x200 high)
+                    let n_res = ctx.op(op).results.len();
+                    let idx = match ctx.value(v).def {
+                        ValueDef::OpResult { index, .. } => index,
+                        _ => 0,
+                    };
+                    let n_ops = ctx.op(op).operands.len();
+                    v = ctx.op(op).operands[n_ops - n_res + idx];
                 } else if n.dialect == "VPURT" && n.op == "DeclareBuffer" {
                     let section = ctx
                         .get_attr(op, "section")
@@ -1988,11 +2002,8 @@ fn emit_dpu_tasks(
             run_of_task.push(cur_run);
             prev = Some(bar);
         }
-        let run_idx_of: std::collections::HashMap<OpId, usize> = nce_tasks
-            .iter()
-            .copied()
-            .zip(run_of_task)
-            .collect();
+        let run_idx_of: std::collections::HashMap<OpId, usize> =
+            nce_tasks.iter().copied().zip(run_of_task).collect();
         flat_variant_parents
             .iter()
             .map(|&p| run_idx_of.get(&p).copied().unwrap_or(0))
@@ -2781,19 +2792,20 @@ fn emit_act_kernel_invocations(
         for q_tasks in queues.values() {
             let mut run: Vec<OpId> = Vec::new();
             let mut run_bar: Option<Option<OpId>> = None;
-            let mut flush = |run: &mut Vec<OpId>, next_addr: &mut std::collections::HashMap<OpId, u32>| {
-                for (p, &m) in run.iter().enumerate() {
-                    if let Some(&nxt) = run.get(p + 2) {
-                        if let Some(&a) = locations.location.get(&(
-                            nxt,
-                            super::task_locations::TaskListKind::ActKernelInvocation,
-                        )) {
-                            next_addr.insert(m, a as u32);
+            let mut flush =
+                |run: &mut Vec<OpId>, next_addr: &mut std::collections::HashMap<OpId, u32>| {
+                    for (p, &m) in run.iter().enumerate() {
+                        if let Some(&nxt) = run.get(p + 2) {
+                            if let Some(&a) = locations.location.get(&(
+                                nxt,
+                                super::task_locations::TaskListKind::ActKernelInvocation,
+                            )) {
+                                next_addr.insert(m, a as u32);
+                            }
                         }
                     }
-                }
-                run.clear();
-            };
+                    run.clear();
+                };
             for &t in q_tasks {
                 let bar = enq_of(t);
                 let starts_new = match (&run_bar, &bar) {
@@ -2855,9 +2867,9 @@ fn emit_act_kernel_invocations(
         put_u32(&mut e, 80, i as u32); // invo_index
         put_u32(&mut e, 84, 0); // invo_tile
         put_u32(&mut e, 88, i as u32); // kernel_range_index
-        // GQA17: next_aki_wl_addr — the round-robin chain link (the
-        // next member's resolved invocation-slot address, 0 at the
-        // chain tails; the derivation in the prologue above)
+                                       // GQA17: next_aki_wl_addr — the round-robin chain link (the
+                                       // next member's resolved invocation-slot address, 0 at the
+                                       // chain tails; the derivation in the prologue above)
         put_u32(&mut e, 92, next_aki_of(t));
         data.extend_from_slice(&e);
     }

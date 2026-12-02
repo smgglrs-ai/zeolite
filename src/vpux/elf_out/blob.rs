@@ -441,6 +441,35 @@ pub fn emit_blob(ctx: &IrContext, module: &IeModule, perf: &PerfInput) -> Result
         writer.section_mut(s).set_type(SHT_NOBITS);
         writer.section_mut(s).set_flags(0x20000003);
         writer.section_mut(s).set_addr_align(64);
+        // GQA17: the section carries the DDR STATIC-ALLOCATION EXTENT
+        // (the max offset+size over the StaticAlloc DDR windows — the
+        // golden gqa's 8320 = the as_fc pad window 4224+4096; the
+        // rope/m4/mnist corpora have no DDR static allocs and keep 0)
+        let mut extent = 0u64;
+        for o in ctx.walk_block(ctx.module_block()) {
+            let d = ctx.op(o);
+            if !(d.name.dialect == "VPUIP" && d.name.op == "StaticAlloc") {
+                continue;
+            }
+            let ty = ctx.value(d.results[0]).ty.clone();
+            if ty.mem_kind != crate::vpux::ir::types::MemoryKind::DDR {
+                continue;
+            }
+            let off = ctx
+                .get_attr(o, "offset")
+                .or_else(|| ctx.get_attr(o, "byte_offset"))
+                .and_then(|a| a.as_int())
+                .unwrap_or(0) as u64;
+            let sz: u64 = ty
+                .shape
+                .raw()
+                .iter()
+                .map(|&x| x.max(0) as u64)
+                .product::<u64>()
+                * ((ty.elem_type.bit_width() as u64) / 8).max(1);
+            extent = extent.max(off + sz);
+        }
+        writer.section_mut(s).set_size(extent);
         s
     };
     let cmx_ws_sec = {

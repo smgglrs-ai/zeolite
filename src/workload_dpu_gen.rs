@@ -1073,10 +1073,8 @@ pub fn gen_conv_variant(
     // (bit 8) = isLastVariant (variantCount > 1 && the group's last —
     // dpu_variant_rewriter.cpp:69, the split pair's second carries it).
     let own_v = ((own_addr & 0x1F_FFFF) >> 5) as u32;
-    r.dpu_cfg = 0x43
-        | ((cfg.is_last_variant as u32) << 8)
-        | ((own_v & 0xFFFE) << 16)
-        | ((own_v & 1) << 14);
+    r.dpu_cfg =
+        0x43 | ((cfg.is_last_variant as u32) << 8) | ((own_v & 0xFFFE) << 16) | ((own_v & 1) << 14);
     // te_beg and te_end = the SLAB's output extents (inclusive):
     // y = slab out_h-1, x = out_w-1, z = the workload's channel window
     // end - 1 — SLAB-LOCAL coordinates inside the slab's own ODU
