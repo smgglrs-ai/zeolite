@@ -94,6 +94,12 @@ static ("to_shape was called on a dynamic shape"). Reproducing THIS
 rejection (same vcl_result_t + same error string) is part of equivalence.
 A compilable full-LLM golden needs the OpenVINO NPU genai export (static
 cache window) — recorded as wave-8 corpus work, needs a network download.
+**DONE (2026-12-02, stage38-dsgolden): the `deepseek-genai` corpus entry** —
+the genai export (stateful→stateless + static KV-window reshape, generate
+form; `scripts/dsgolden-export.py`; report docs/vpux-dsgolden.md) is
+ACCEPTED by the real compiler (1.53 GB blob, ~26 s, peak RSS ~7.1 GB).
+It is the wave-8 equivalence target; our chain's first-mile stop today is
+IE.ConvertOp (`zeolite vpux-walk` names the owner table).
 
 The corpus INPUTS (OV IR xml+bin) are regenerated deterministically:
 `zattn-*` by `~/.cache/zeolite/oracle/zoracle_attn <mode> <blob> <prefix>`,
