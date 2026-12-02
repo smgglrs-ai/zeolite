@@ -85,6 +85,13 @@ REGISTRY_FILES = {
     # the phase registries themselves (their gap() citations would
     # poison the index — every gap cites the .cpp it defers)
     "ie.rs",
+    # the GENERATED registry vocabulary tables (stage39-opsie/-opsvpu/
+    # -opsrest): their per-def .cpp citations are def citations, not
+    # emitter implementations — e.g. opsrest_generated.rs cites
+    # convert_allocations_to_declarations.cpp for VPUIP.StaticAlloc's
+    # only mention site, which must not flip the pass census
+    "ie_ops_generated.rs", "op_defs.rs", "interfaces.rs",
+    "opsrest_generated.rs",
 }
 
 
@@ -223,25 +230,22 @@ def classify_passes():
 def our_modeled_ops():
     """Op names our code references, per dialect: every
     OpName::new("Dialect", "Name") (and the const-fn spellings) in
-    src/vpux, PLUS the generated dialect tables' registration forms
-    (stage39-opsvpu: vpux_op_def! / vpu_op_interface! — the registry
-    vocabulary; OPSIE RECONCILE: add the IE generator's form here when
-    it lands). This is the MODELED set — an op referenced anywhere in
-    the translation (matched, created, or imported) — an upper bound on
-    'translated', stated as such in the report."""
+    src/vpux. This is the MODELED set — an op referenced anywhere in
+    the translation (matched, created, or imported).
+
+    stage39-opsrest semantics unification (OPSIE/OPSVPU RECONCILE):
+    the generated dialect tables' registration forms are REGISTRY
+    VOCABULARY, counted in REGISTERED below, not here — 'modeled'
+    reverts to its stage38 meaning (referenced by IR/pass code), so
+    the two columns no longer double-count the same tables."""
     modeled = {}
     pat = re.compile(r'OpName::new\("(\w+)",\s*"(\w+)"\)')
-    # the generated-table registration forms; the mnemonic may carry
-    # dots (NCE.Convolution) which \w+ would miss. NOTE: no trailing
-    # ')' — these macro invocations carry the td/cpp/traits after the
-    # name (unlike the complete OpName::new(...) calls above)
-    gen_pat = re.compile(r'(?:vpux_op_def|vpu_op_interface)!\("(\w+)",\s*"([\w.]+)"')
     for dirpath, _dirs, files in os.walk(SRC_VPUX):
         for fn in files:
             if not fn.endswith(".rs"):
                 continue
             text = open(os.path.join(dirpath, fn), errors="replace").read()
-            for m in list(pat.finditer(text)) + list(gen_pat.finditer(text)):
+            for m in pat.finditer(text):
                 # dialect spelling is normalized to the tablegen prefix
                 # (we write "const", the .td defs are Const_*)
                 modeled.setdefault(m.group(1).lower(), set()).add(m.group(2))
@@ -249,15 +253,25 @@ def our_modeled_ops():
 
 
 # stage39-opsie: the REGISTRY-registered set — op/interface DEFINITIONS
-# in the DialectRegistry (src/vpux/ir/registry.rs + the machine-
-# transcribed ie_ops_generated.rs). A registered op is VOCABULARY (name,
-# traits, operand/result structure, citations) — distinct from MODELED
+# in the DialectRegistry. A registered op is VOCABULARY (name, traits,
+# operand/result structure, citations) — distinct from MODELED
 # (referenced by IR/pass code): an op with no behavioral consumer yet
 # is still a valid registry entry.
-REGISTERED_PAT = re.compile(
-    r'\b(?:D|OpDefinition)::new\(\s*"(\w+)",\s*"(\w+)"'
-    r'|\bie_def\(\s*"(\w+)",\s*"([^"]+)"'
-)
+# stage39-opsrest: EVERY registration form counts — the curated
+# D::new/OpDefinition::new spellings, the IE table's ie_def(, the VPU
+# tables' vpux_op_def!/vpu_op_interface! macros (previously only
+# counted as MODELED — the opsvpu round's 262/262 was the modeled
+# column), and the remaining-dialects table's opsrest_def(. The
+# generated-table forms are excluded from MODELED above so the two
+# columns stay disjoint in what they measure.
+# LIT/DSIMPORT RECONCILE: additive arms; the census data regenerates
+# atomically.
+REGISTERED_FORMS = [
+    re.compile(r'\b(?:D|OpDefinition)::new\(\s*"(\w+)",\s*"([^"]+)"'),
+    re.compile(r'\bie_def\(\s*"(\w+)",\s*"([^"]+)"'),
+    re.compile(r'\bopsrest_def\(\s*"(\w+)",\s*"([^"]+)"'),
+    re.compile(r'\b(?:vpux_op_def|vpu_op_interface)!\(\s*"(\w+)",\s*"([\w.]+)"'),
+]
 
 
 def registry_registered_ops():
@@ -267,10 +281,9 @@ def registry_registered_ops():
             if not fn.endswith(".rs"):
                 continue
             text = open(os.path.join(dirpath, fn), errors="replace").read()
-            for m in REGISTERED_PAT.finditer(text):
-                dialect = m.group(1) or m.group(3)
-                name = m.group(2) or m.group(4)
-                registered.setdefault(dialect.lower(), set()).add(name)
+            for pat in REGISTERED_FORMS:
+                for m in pat.finditer(text):
+                    registered.setdefault(m.group(1).lower(), set()).add(m.group(2))
     return registered
 
 

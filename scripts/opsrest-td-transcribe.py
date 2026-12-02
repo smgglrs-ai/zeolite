@@ -571,24 +571,42 @@ def resolve_cpp(rec, ref, caches):
                 relp = f"{pref}{cand}.cpp"
                 if relp in files_under(root):
                     return f"{rel_root}/{relp}", "per-op file"
-        # 2. the def-name method index (`<X>Op::` definitions)
-        for relp in files_under(root):
+        # 2. the def-name method index (`<X>Op::` definitions);
+        #    transforms/passes files are PASS implementations, not op
+        #    semantics — consulted only when nothing else defines the
+        #    class
+        def is_sem(f):
+            return "/transforms/" not in f and not f.startswith("transforms/")
+        sem = [f for f in files_under(root) if is_sem(f)]
+        tra = [f for f in files_under(root) if not is_sem(f)]
+        for relp in sem + tra:
             text = read(os.path.join(ref, root, relp))
             if re.search(rf"\b{re.escape(cls)}::", text):
-                return f"{rel_root}/{relp}", "def-name method index"
-        # 3. a file MENTIONING the class (generated ops with no
-        # per-class methods — e.g. the bytecode VM instructions whose
-        # serialize is defined via the shared table)
-        mentions = [f for f in files_under(root)
-                    if read(os.path.join(ref, root, f)).find(cls) >= 0]
-        if mentions:
-            prefers = [f for f in mentions if "/ops/" in f or f.startswith("ops")]
-            return f"{rel_root}/{(prefers or mentions)[0]}", "class mention"
-        # 4. interfaces live in ops_interfaces.cpp (root or IR/)
+                how = "def-name method index"
+                if not is_sem(relp):
+                    how += " (transforms)"
+                return f"{rel_root}/{relp}", how
+        # interfaces/traits prefer their ops_interfaces.cpp over any
+        # mention (a transforms pass consuming the interface is not its
+        # definition site)
         if rec["kind"] in ("Interface", "Trait"):
             for relp in ("ops_interfaces.cpp", "IR/ops_interfaces.cpp"):
                 if relp in files_under(root):
                     return f"{rel_root}/{relp}", "interface file"
+        # 3. a file MENTIONING the class (generated ops with no
+        #    per-class methods — e.g. the bytecode VM instructions
+        #    whose serialize is defined via the shared table); semantic
+        #    trees first — a transforms pass that CONSUMES the op is
+        #    not its semantic implementation
+        mentions = [f for f in files_under(root)
+                    if read(os.path.join(ref, root, f)).find(cls) >= 0]
+        if mentions:
+            non_tr = [f for f in mentions if is_sem(f)]
+            prefers = [f for f in non_tr
+                       if "/ops/" in f or f.startswith("ops")]
+            pick = (prefers or non_tr or mentions)[0]
+            how = "class mention" if is_sem(pick) else "class mention (transforms)"
+            return f"{rel_root}/{pick}", how
         # 5. the shared ops.cpp / dialect.cpp / serialize.cpp
         for relp in ("ops.cpp", "IR/ops.cpp", "dialect.cpp", "IR/dialect.cpp",
                      "serialize.cpp", "IR/serialize.cpp"):

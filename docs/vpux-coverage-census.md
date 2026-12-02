@@ -71,22 +71,16 @@ members appear only as ABSENT below).
 silently: 39.4%.** Of the 210 silently-absent, **65 are option-gated
 mentions** (dead under the golden-config resolution — e.g. the entire
 low-precision/FQ family), leaving **145 unconditionally-reachable
-<<<<<<< HEAD
-members with no marker at all**. Ops: **349 of 934 mnemonics modeled
-(37.4%)** — IE 68/237, VPU 262/262 (stage39-opsvpu: the FULL VPU
-dialect table transcribed — see docs/vpux-opsvpu-report.md; "modeled"
-now includes the registry vocabulary, an upper bound on translated),
-VPURT 5/9, VPUIP 12/37 ("modeled" =
-=======
-members with no marker at all**. Ops: **124 of 934 mnemonics modeled
-(13.3%)** — IE 68/237, VPU 37/262, VPURT 5/9, VPUIP 12/37 ("modeled" =
->>>>>>> stage39-opsie
+members with no marker at all**. Ops: **972 of 972 mnemonics
+REGISTERED (100% — the vocabulary phase COMPLETE, stage39
+opsie/opsvpu/opsrest: every supply def of every dialect is a registry
+DEFINITION with citations)**; **131/972 modeled** ("modeled" =
 referenced by our IR/pass code; an upper bound on translated, see
-`coverage-ops.tsv`); **IE REGISTERED 237/237** (stage39-opsie — every IE
-supply row is a registry DEFINITION: 221 ops + 15 `OpInterface` defs +
-1 `NativeOpTrait` def, machine-transcribed by
-`scripts/ie-td-transcribe.py` and self-verified against
-`supply-ops.tsv`, see §4.6); registered across all dialects: 269/934.
+`coverage-ops.tsv` — the per-dialect table in §4.7; the scanner
+semantics were unified by stage39-opsrest: REGISTERED counts every
+registration form, MODELED counts references only); the per-op
+verifier/builder surface is the machine-recorded follow-up
+(`*-behavioral-followups.tsv`).
 Serializer forms: **32/32 relocations and 10/10
 section types — fully covered** by the 1:1 wave-5 `vpux_elf` writer (the
 roundtrip gate). Conversion patterns: 141 `RewritePattern` impls on our
@@ -159,6 +153,49 @@ def surface into the `DialectRegistry`:
   795525b2…c96 unchanged (registry additions are additive vocabulary —
   nothing consumes the new entries yet), 5 new unit tests
   (`ie_ops_generated::tests`).
+
+### 4.7 The stage39-opsrest remaining-dialects batch (the vocabulary phase COMPLETE)
+
+Batch 3 — the FINAL ops batch — transcribed EVERY remaining dialect
+def into the `DialectRegistry` and closed the op-coverage goal table
+at **972/972 registered**. Full report: `docs/vpux-opsrest-report.md`.
+
+- **The supply corrections landed FIRST** (evidence-backed, each
+  pinned file:line): the census's 400-char mnemonic window crossed def
+  boundaries (a phantom `Rodata` op manufactured from an
+  `AttrConstraint` def; two PPETask ops carrying their neighbor's
+  mnemonic), 2nd-template-arg mnemonics were missed (the ENTIRE VPUIP
+  TaskOp family — 21 real ops absent from the committed census), and
+  unprefixed def names parked in a `?` bucket (45 rows — the
+  ELF/const/core trees spell def names bare). Corrected supply:
+  **972 rows / 972 unique (dialect, mnemonic) pairs** (was 952/934
+  with 3 collisions) — the honest denominator was never 934.
+- **The batch**: `scripts/opsrest-td-transcribe.py` (the IE
+  transcriber generalized to every dialect tree; supply-diffed row for
+  row, `--check` drift guard) emitted
+  `src/vpux/ir/opsrest_generated.rs` — **473 defs** (407 ops + 53
+  interfaces + 13 traits) across VPUIP 57, VPUIPDPU 83, VPURT 9,
+  Const 9, Shave 16, VPURegMapped 15, Bytecode 110, ELF 29,
+  ELFNPU37XX 18, VPUMI37XX 21, VPUMI40XX 24, VPUASM 16, Core 7,
+  Config 9, Net 6, HostExec 2, NPUReg40/50/60XX 14 each. All 473
+  semantic-.cpp citations resolved (92 per-op files, 200 def-name
+  method index, 48 class mentions, 48 interface files, 57 shared
+  ops.cpp; 28 into transforms trees, marked). Behavioral debt
+  machine-recorded in `opsrest-behavioral-followups.tsv`.
+- **The scanner semantics unified** (OPSIE/OPSVPU RECONCILE):
+  REGISTERED counts every registration form (incl. the VPU macros,
+  previously missing — VPU read 24/262 registered); MODELED reverts to
+  referenced-only (the generated tables no longer double-count).
+  Final table: registered **972/972**, modeled 131/972 — the
+  behavioral campaign's true starting line.
+- **Also repaired**: the 5881ee6 merge left git conflict markers
+  inside `coverage-ops.tsv` / `coverage-summary.json` (the committed
+  census data was corrupted); the atomic regeneration replaces both.
+  `coverage-passes.tsv` / `llm-gap.tsv` were never conflicted and are
+  byte-identical to HEAD (translated 89, loud gap 152, absent 210 —
+  the pass side is UNCHANGED by this batch).
+- **Gates**: cargo test 1109/0, the five byte gates green, blob
+  sha256 unchanged, fmt clean, generator `--check` no drift.
 
 ### The silently-absent list (owners)
 
@@ -239,21 +276,14 @@ reference for the pass work).
 > 795525b2…c96 unchanged). **This is not "100% of the compiler":** the
 > census measures **16.7% of the reference NPU40XX default-hw pipeline
 > translated** (18.4% counting the emitter-implemented class, 32.1%
-<<<<<<< HEAD
-> counting proven no-ops), **37.4% of the dialect-op surface modeled
-> (the VPU dialect fully transcribed as DEFINITIONS — vocabulary, not
-> behavior; docs/vpux-opsvpu-report.md)**,
+> counting proven no-ops), **100% of the dialect-op surface REGISTERED
+> as vocabulary — 972/972 defs across all 22 dialects (batches
+> opsie/opsie-IE, opsvpu, opsrest; definitions with citations, NOT
+> behavior — 131/972 referenced/modeled, the per-op verifier/builder
+> surface is the machine-recorded follow-up, §4.6/§4.7)**,
 > and **0 of 4559 layers of the first real-LLM target not yet
 > importable** (stage38-dsimport covered all 21 types; the
 > pass-pipeline translation is the remaining gap). The gap lists — 152 loud, 145 unconditionally
-=======
-> counting proven no-ops), **13.3% of the dialect-op surface modeled /
-> 28.8% registered** (the IE dialect's 237 defs are fully registered as
-> vocabulary — batch 1 of the 100%-coverage program; their pass-level
-> behavior is the recorded follow-up, §4.6), and the first real-LLM
-> target is now fully IMPORTABLE (pass-pipeline + blob equivalence on
-> it remain open). The gap lists — 152 loud, 145 unconditionally
->>>>>>> stage39-opsie
 > silently-absent (210 incl. option-gated) — are enumerated, owned, and
 > re-derivable (`coverage-passes.tsv`); they are the wave-4..8 backlog.
 
