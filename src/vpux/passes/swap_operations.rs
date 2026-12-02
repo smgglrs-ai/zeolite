@@ -151,15 +151,19 @@ impl RewritePattern for SwapAddWithBias {
         }
         let parent_input = rw.ctx.op(parent).operands[0];
         let single_value_bias = is_single_value_bias(rw.ctx, bias);
-        // :357-373 — the non-single-value path needs parent rank 4 +
-        // checkOrderCompatible; the corpus carrier is a single-value
-        // bias, the other arm is loud.
+        // (:341-353) — the non-single-value path needs parent rank 4 +
+        // checkOrderCompatible. MILE-3 DSIE2: the LLM graph's
+        // per-channel biases (the ov_ext linear Add chains) reach it.
         if !single_value_bias {
-            return Err(
-                "SwapWithBias: the non-single-value bias arm (alignConstant, \
-                 swap_operations.cpp:86-186) is not translated — no corpus carrier"
-                    .into(),
-            );
+            let parent_input_rank = rw.ctx.value(parent_input).ty.shape.raw().len();
+            if parent_input_rank != 4 {
+                return Ok(false);
+            }
+            let orig_order = rw.ctx.value(activation).ty.order;
+            let parent_order = rw.ctx.value(parent_input).ty.order;
+            if !check_order_compatible(rw.ctx, op, orig_order, parent_order) {
+                return Ok(false);
+            }
         }
         // rewriter.setInsertionPointAfter(origOp) (:375) — the new ops
         // land right AFTER the swapped Add, stacking FORWARD (mlir's
@@ -172,13 +176,22 @@ impl RewritePattern for SwapAddWithBias {
         // (:376-397 — the loop over parentOp operands; the view parents
         // carry one).
         let operand_shape = rw.ctx.value(parent_input).ty.shape.raw().to_vec();
-        let new_const = reshape_single_value_constant(
-            rw.ctx,
-            InsertPos::After(op),
-            &ie::take_op_loc(rw.ctx, op, "reshape_in_0"),
-            operand_shape.len(),
-            bias,
-        )?;
+        let new_const = if single_value_bias {
+            reshape_single_value_constant(
+                rw.ctx,
+                InsertPos::After(op),
+                &ie::take_op_loc(rw.ctx, op, "reshape_in_0"),
+                operand_shape.len(),
+                bias,
+            )?
+        } else {
+            // alignConstant (swap_operations.cpp:86-186) — None is the
+            // reference's "fails to align constant" decline
+            match align_constant(rw.ctx, InsertPos::After(op), parent, bias)? {
+                Some(v) => v,
+                None => return Ok(false),
+            }
+        };
         // the reshaped const may have folded into its producer (no new
         // op) — the Add stacks after whichever op now defines it
         let const_anchor = rw.ctx.defining_op(new_const).unwrap_or(op);
@@ -222,6 +235,237 @@ impl RewritePattern for SwapAddWithBias {
         rw.ctx.replace_all_uses_with(old_out, cloned_out);
         rw.erase_op(op);
         Ok(true)
+    }
+}
+
+/// checkOrderCompatible (swap_operations.cpp:43-77): when the orders
+/// differ, the op's LayoutInfoOpInterface must accept the parent's
+/// order on input 0 and propagate it to the output (the IE-dialect SW
+/// model — the Hw.sw branch of the substrate's table).
+fn check_order_compatible(
+    ctx: &IrContext,
+    op: OpId,
+    orig_order: DimsOrder,
+    parent_order: DimsOrder,
+) -> bool {
+    if orig_order == parent_order {
+        return true;
+    }
+    if parent_order.num_dims() != orig_order.num_dims() {
+        return false;
+    }
+    let Some(model) = crate::vpux::dialect::layout_info::ie_op_layout_model(&ctx.op(op).name)
+    else {
+        return false;
+    };
+    let sw_model = match model {
+        crate::vpux::dialect::layout_info::OpLayoutModel::Static(m) => m,
+        crate::vpux::dialect::layout_info::OpLayoutModel::Hw { sw: Some(m), .. } => m,
+        _ => return false,
+    };
+    let mut info = crate::vpux::dialect::layout_info::LayerLayoutInfo::of(ctx, op);
+    if info.set_input(0, parent_order).is_err() {
+        return false;
+    }
+    if sw_model.infer(&mut info).is_err() {
+        return false;
+    }
+    info.get_input(0) == parent_order && info.get_output(0) == parent_order
+}
+
+/// alignConstant (swap_operations.cpp:86-186) — the non-single-value
+/// bias re-alignment. Returns None for the reference's "cannot align"
+/// decline.
+fn align_constant(
+    ctx: &mut IrContext,
+    pos: InsertPos,
+    parent: OpId,
+    const_input: ValueId,
+) -> Result<Option<ValueId>, String> {
+    let parent_name = ctx.op(parent).name.clone();
+    if parent_name == OpName::new("IE", "Transpose") {
+        // (:177-185) — the inverse-order Transpose of the const
+        let order = ie::transpose_order(ctx, parent)
+            .ok_or_else(|| "Transpose parent without order".to_string())?;
+        // deduceInverseOrder: the inverse permutation
+        let mut inv = vec![0i64; order.len()];
+        for (i, &p) in order.iter().enumerate() {
+            inv[p as usize] = i as i64;
+        }
+        let in_ty = ctx.value(const_input).ty.clone();
+        let out_shape: Vec<i64> = inv.iter().map(|&p| in_ty.shape.raw()[p as usize]).collect();
+        let out_ty = crate::vpux::ir::types::NdType::new(
+            crate::vpux::ir::types::Shape(out_shape),
+            DimsOrder::from_num_dims(inv.len()),
+            in_ty.elem_type,
+            in_ty.mem_kind,
+        );
+        let transpose = crate::vpux::ir::create_op_at(
+            ctx,
+            OpName::new("IE", "Transpose"),
+            vec![const_input],
+            vec![out_ty],
+            Some(ie::take_op_loc(ctx, parent, "transpose_cst")),
+            pos,
+        );
+        ctx.set_attr(
+            transpose,
+            "order",
+            crate::vpux::ir::Attribute::IntArray(inv),
+        );
+        return Ok(Some(ctx.op(transpose).results[0]));
+    }
+    if parent_name != OpName::new("IE", "AffineReshape")
+        && parent_name != OpName::new("IE", "Reshape")
+    {
+        // VPUX_THROW in the reference — loud
+        return Err(format!(
+            "SwapWithBias alignConstant: unsupported parent '{}' (swap_operations.cpp:184)",
+            parent_name
+        ));
+    }
+    // (:89-166) — the Reshape/AffineReshape arm
+    let const_input_shape = ctx.value(const_input).ty.shape.raw().to_vec();
+    let parent_input = ctx.op(parent).operands[0];
+    let parent_input_shape = ctx.value(parent_input).ty.shape.raw().to_vec();
+    // isSplatConst — the splat check gates the AR backtrace
+    let const_decl = ctx
+        .defining_op(const_input)
+        .filter(|&d| ctx.op(d).name == OpName::new("const", "Declare"));
+    let is_splat_const = const_decl
+        .map(|d| {
+            ctx.get_attr(d, "content_bytes")
+                .map(|b| match b {
+                    crate::vpux::ir::Attribute::Bytes(bytes) => {
+                        let ty = &ctx.value(ctx.op(d).results[0]).ty;
+                        let elems = ty.shape.total_size().unwrap_or(1).max(1) as usize;
+                        if elems == 0 || bytes.is_empty() || bytes.len() % elems != 0 {
+                            return true;
+                        }
+                        let per = bytes.len() / elems;
+                        bytes.chunks(per).all(|c| c == &bytes[..per])
+                    }
+                    _ => true,
+                })
+                .unwrap_or(true)
+        })
+        .unwrap_or(false);
+    if parent_name == OpName::new("IE", "AffineReshape") && !is_splat_const {
+        // (:97-151) — the bias non-trivial dim must map back to the
+        // parent's C dim (the whole mapped group carries the bias)
+        let mut const_non_trivial_dim = 1i64;
+        for (d, &s) in const_input_shape.iter().enumerate() {
+            if s > 1 {
+                const_non_trivial_dim = d as i64;
+                break;
+            }
+        }
+        let non_trivial_size = const_input_shape[const_non_trivial_dim as usize];
+        let output_shape = ctx.value(ctx.op(parent).results[0]).ty.shape.raw().to_vec();
+        let dim_mapping = ie::ar_dim_mapping(ctx, parent)?;
+        let mut candidates: Vec<i64> = Vec::new();
+        for (in_dim, group) in dim_mapping.iter().enumerate() {
+            let mut maps_to_bias = false;
+            let mut siblings_trivial = true;
+            for &out_dim in group {
+                if out_dim == const_non_trivial_dim {
+                    maps_to_bias = true;
+                } else if output_shape.get(out_dim as usize).copied().unwrap_or(1) > 1 {
+                    siblings_trivial = false;
+                }
+            }
+            if maps_to_bias
+                && siblings_trivial
+                && parent_input_shape.get(in_dim).copied().unwrap_or(0) == non_trivial_size
+            {
+                candidates.push(in_dim as i64);
+            }
+        }
+        if candidates.len() != 1 || candidates[0] != 1 {
+            return Ok(None);
+        }
+    }
+    // (:153-176) — the size gate + the C-aligned reshape/reorder
+    let parent_input_dim_c = parent_input_shape[1];
+    if const_input_shape.iter().product::<i64>() != parent_input_dim_c {
+        // the splat-float re-shape arm (:156-168)
+        if let Some(decl) = const_decl {
+            if is_splat_const {
+                let ty = ctx.value(const_input).ty.clone();
+                if matches!(
+                    ty.elem_type,
+                    crate::vpux::ir::types::ElemType::F16
+                        | crate::vpux::ir::types::ElemType::F32
+                        | crate::vpux::ir::types::ElemType::BF16
+                        | crate::vpux::ir::types::ElemType::F64
+                ) {
+                    // the splat value at the const's own element width
+                    let bytes = match ctx.get_attr(decl, "content_bytes") {
+                        Some(crate::vpux::ir::Attribute::Bytes(b)) => b.clone(),
+                        _ => return Ok(None),
+                    };
+                    let elems = ty.shape.total_size().unwrap_or(1).max(1) as usize;
+                    let per = if bytes.len() % elems == 0 {
+                        bytes.len() / elems
+                    } else {
+                        return Ok(None);
+                    };
+                    let mut new_shape = vec![1i64; const_input_shape.len()];
+                    new_shape[1] = parent_input_dim_c;
+                    let n = parent_input_dim_c as usize;
+                    let mut new_bytes = Vec::with_capacity(per * n);
+                    for _ in 0..n {
+                        new_bytes.extend_from_slice(&bytes[..per]);
+                    }
+                    let new_ty = crate::vpux::ir::types::NdType::new(
+                        crate::vpux::ir::types::Shape(new_shape),
+                        DimsOrder::from_num_dims(const_input_shape.len()),
+                        ty.elem_type,
+                        ty.mem_kind,
+                    );
+                    let new_const = crate::vpux::ir::create_op_at(
+                        ctx,
+                        OpName::new("const", "Declare"),
+                        vec![],
+                        vec![new_ty],
+                        Some(ie::take_op_loc(ctx, parent, "splt_cst")),
+                        pos,
+                    );
+                    ctx.set_attr(
+                        new_const,
+                        "content_bytes",
+                        crate::vpux::ir::Attribute::Bytes(new_bytes),
+                    );
+                    ie::propagate_storage_elem(ctx, new_const, decl);
+                    return Ok(Some(ctx.op(new_const).results[0]));
+                }
+            }
+        }
+        return Ok(None);
+    }
+    let mut const_shape = vec![1i64; const_input_shape.len()];
+    const_shape[1] = parent_input_dim_c;
+    let const_reshape = ie::create_or_fold_reshape(
+        ctx,
+        pos,
+        &ie::take_op_loc(ctx, parent, "reshape_cst"),
+        const_input,
+        const_shape,
+    );
+    // (:169-176) — the Reorder when the orders differ
+    let out_order = ctx.value(const_reshape).ty.order;
+    let in_order = ctx.value(parent_input).ty.order;
+    if out_order == in_order {
+        Ok(Some(const_reshape))
+    } else {
+        let op = ie::create_reorder(
+            ctx,
+            pos,
+            &ie::append_loc_str(&ie::take_op_loc(ctx, parent, "reshape_cst"), "reorder_cst"),
+            const_reshape,
+            in_order,
+        );
+        Ok(Some(ctx.op(op).results[0]))
     }
 }
 
