@@ -2348,6 +2348,11 @@ fn main() {
                 entries.len()
             );
             let mut pre = census(&ctx);
+            // mile-5 walk table: ZEOLITE_DSIE_FULL_CENSUS=1 prints every
+            // member's FULL type census (the member-boundary bisection
+            // tool — the same evidence class as the reference's
+            // IE_NPU_IR_PRINTING dumps, for our side of the walk).
+            let full_census = std::env::var("ZEOLITE_DSIE_FULL_CENSUS").is_ok();
             let mut stopped_at: Option<&'static str> = None;
             for (i, e) in entries.into_iter().enumerate() {
                 use zeolite::vpux::passes::ie::IEPipelineEntry;
@@ -2372,6 +2377,11 @@ fn main() {
                                 }
                                 deltas.sort_by_key(|(_, d)| d.abs());
                                 let total: u32 = post.values().sum();
+                                if full_census {
+                                    for (t, n) in &post {
+                                        println!("vpux-dsie:   census[{i:>3}] {t:<34} {n}");
+                                    }
+                                }
                                 let d = if deltas.is_empty() {
                                     String::new()
                                 } else {

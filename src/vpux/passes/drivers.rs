@@ -219,10 +219,46 @@ pub fn apply_patterns_greedily(
     patterns: PatternSet,
     max_iterations: usize,
 ) -> Result<bool, String> {
+    apply_patterns_greedily_impl(ctx, block, patterns, max_iterations, true)
+}
+
+/// MILE-5 DSIE (A): the fold-on-entry variant for rewriter executors
+/// that run at a canonicalizer's fold FIXED POINT (initial-low-precision
+/// sits right after the PostImport canonicalizer — every op entering it
+/// is already folded). mlir's driver folds incrementally per worklist
+/// pop; the substrate's whole-block try_fold sweep is the approximation
+/// of THAT cost, and re-sweeping a graph the previous canonicalizer
+/// already folded is pure overhead (the zdec6 compile-perf gate: +45 ms
+/// on a 103 ms compile). Folding only after a round where the patterns
+/// changed something preserves the ROUND-7 contract (the fold exists to
+/// fold what the REWRITES create) at the executor's own entry fixed
+/// point.
+pub fn apply_patterns_greedily_fold_on_change(
+    ctx: &mut IrContext,
+    block: crate::vpux::ir::BlockId,
+    patterns: PatternSet,
+    max_iterations: usize,
+) -> Result<bool, String> {
+    apply_patterns_greedily_impl(ctx, block, patterns, max_iterations, false)
+}
+
+fn apply_patterns_greedily_impl(
+    ctx: &mut IrContext,
+    block: crate::vpux::ir::BlockId,
+    patterns: PatternSet,
+    max_iterations: usize,
+    fold_on_entry: bool,
+) -> Result<bool, String> {
     let mut changed_any = false;
     for _ in 0..max_iterations {
         let relevant = collect_ops_for_patterns(ctx, block, &patterns);
         let changed = apply_patterns(ctx, &patterns, &relevant)?;
+        if !changed && !fold_on_entry {
+            // fold-on-change mode: the pass entered at a canonicalizer's
+            // fold fixed point — a no-change round means there is
+            // nothing the rewrites created left to fold.
+            break;
+        }
         // mlir's `applyPatternsAndFoldGreedily` — the function the vpux
         // walk_utils `applyPatternsGreedily` calls — folds operations
         // as part of the worklist processing (GreedyPatternRewriteDriver

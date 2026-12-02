@@ -1451,6 +1451,7 @@ fn fold_const_declare(
             let key = derived_content_attr(ctx, def, format!("{kind}::{out_ty_for_perm:?}"));
             ctx.set_attr(new, "content_attr", key);
             crate::vpux::dialect::ie::propagate_storage_elem(ctx, new, def);
+            stamp_folded_cast_storage(ctx, new, input, &out_ty_for_perm, kind);
             return Some(ctx.op(new).results[0]);
         }
     }
@@ -1468,7 +1469,43 @@ fn fold_const_declare(
     let key = derived_content_attr(ctx, def, format!("{kind}::{out_ty_for_perm:?}"));
     ctx.set_attr(new, "content_attr", key);
     crate::vpux::dialect::ie::propagate_storage_elem(ctx, new, def);
+    stamp_folded_cast_storage(ctx, new, input, &out_ty_for_perm, kind);
     Some(ctx.op(new).results[0])
+}
+
+/// MILE-5 DSIE (A prerequisite): CastElemTypeAttr::transform is
+/// Content::moveBuffer (const/utils/cast_elem_type.cpp:34-38) — the
+/// bytes keep the SOURCE element's storage and readers convert on the
+/// fly. `create_or_fold_convert` records exactly this for its own
+/// folds; the canonicalizer's convert fold now stamps the same marker
+/// when the base const carried none (the int→float data casts the
+/// ov_ext importer folds — i4/u8→f16 — are what
+/// initial-low-precision's getTrueElemType reads; without the marker
+/// the base content element is lost). Same condition as
+/// create_or_fold_convert: int→float, or float narrowing.
+fn stamp_folded_cast_storage(
+    ctx: &mut IrContext,
+    new: OpId,
+    input: crate::vpux::ir::ValueId,
+    out_ty: &crate::vpux::ir::types::NdType,
+    kind: &str,
+) {
+    if kind != "convert" || ctx.get_attr(new, "storage_elem").is_some() {
+        return;
+    }
+    let in_elem = ctx.value(input).ty.elem_type;
+    let out_elem = out_ty.elem_type;
+    let is_int_to_float = in_elem.is_integer() && out_elem.is_float();
+    if in_elem != out_elem
+        && ((in_elem.is_float() && out_elem.is_float() && in_elem.bit_width() > out_elem.bit_width())
+            || is_int_to_float)
+    {
+        ctx.set_attr(
+            new,
+            "storage_elem",
+            crate::vpux::ir::Attribute::Str(in_elem.name().to_string()),
+        );
+    }
 }
 
 /// transpose.cpp:368-371, the const half of `TransposeOp::fold`:

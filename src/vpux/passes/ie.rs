@@ -670,7 +670,21 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
     // :210-212 — ReduceNumTilesForSmallModels
     v.push(gap("IE.reduce-num-tiles-for-small-models", "dialect/IE/transforms/passes/reduce_num_tiles_for_small_models.cpp (needs config::ResourcesOp — wave-5 init)"));
     // :219-224
-    v.push(gap("IE.arch37xx.initial-low-precision-transformations", "NPU37XX/dialect/IE/transforms/pipelines.cpp buildInitialLowPrecisionTransformationsPipeline"));
+    // :219-224 — MILE-5 DSIE (A, THE ROOT OWNER): TRANSLATED — the
+    // rewriter executor whose arch37xx strategy registers the three
+    // low-precision sets; weights-dequantize-to-dynamic-dequantize
+    // (set 2, 1:1 over the shared WeightsDequantizeStructureInfo
+    // matcher) builds the IE.DynamicDequantize{weights_import_dyn_dequant}
+    // form from the canonical's Convert+Subtract+Multiply chains — the
+    // form unroll-group-quantize (B) and unroll-fully-connected (C,
+    // mile-4) consume. Sets 1/3 (decompose-multi-zp,
+    // consolidate-weights-dequantization) run as translated no-fire
+    // gates + loud recorded gaps. Member-13 evidence: −198 Multiply,
+    // −2 Subtract, +198 DynamicDequantize (the reference's own
+    // probe-ilp{,-after} dumps).
+    v.push(pass(
+        crate::vpux::passes::initial_low_precision_transformations::InitialLowPrecisionTransformationsPipelineRewriterExecutorPass,
+    ));
     v.push(pass(ConvertGQAToAttentionDMAPass)); // :223 — FIRES on gqa-rot
     v.push(gap(
         "IE.optimize-quantization-for-attention",
