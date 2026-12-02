@@ -1,0 +1,284 @@
+{
+ "covered_any_form_pct": 32.1,
+ "demand_names_not_in_supply": [
+  "IE.arch37xx.initial-low-precision-transformations",
+  "IE.batch-op-processing-pipeline-rewriter-executor",
+  "IE.convert-assign-read-value-to-returns-and-inputs",
+  "IE.split-large-ops",
+  "IE.convert-gather-elements",
+  "IE.swap-pad",
+  "IE.swap-d2s-scale-shift",
+  "IE.adjust-for-vpu.legalizations",
+  "IE.adjust-for-vpu.tail",
+  "IE.handle-hyper-parameters",
+  "IE.convert-to-convolution",
+  "IE.reorder-fake-quantize",
+  "IE.scaleshift-processing",
+  "IE.arch40xx.low-precision",
+  "IE.optimize-activations",
+  "IE.split-and-map-bilinear-interpolate-on-dpu",
+  "IE.insert-reorder-between-layer-and-concat",
+  "IE.mem-permute-processing",
+  "IE.optimize-view-like-ops",
+  "IE.optimize-slice-op",
+  "IE.dimension-alignment",
+  "IE.final-transformation",
+  "IE.<remaining-stages>",
+  "VPU.WrapOpsInSparsifyDesparsifyPairs",
+  "VPU.WrapVerticalFusionRegion",
+  "VPU.MoveViewOpsToVerticalFusion",
+  "VPU.MergeVfSubgraphs",
+  "VPU.UnrollUnusedVerticalFusionRegion",
+  "VPU.VfTiling",
+  "VPU.ShiftOutputWorkloadsForHalo",
+  "AddBuffersForNetResults",
+  "VPUIP.PropagateSparsityCompression",
+  "VPUIP.UngroupBufferSectionRewriterExecutor",
+  "VPUIP.FuseDDRCopiesIntoConcats",
+  "VPUIP.CopyOpTiling",
+  "VPUIP.StaticAllocationDDR",
+  "VPUIP.PatchWeightsTable",
+  "VPUIP.UnrollDMAAnalysis",
+  "IE.RevertTileExecutorNum",
+  "VPURT.InsertBarrierToMarkTheEndOfDescriptorGroup",
+  "VPUMI40XX.SetupProfiling",
+  "VPUMI40XX.ReorderMappedInferenceOps",
+  "VPUMI40XX.UnrollFetchTaskOps",
+  "VPUMI40XX.UpdateFetchDMAForSkipDMAs",
+  "VPUMI40XX.ReorderMappedInferenceOps",
+  "VPURegMapped.DeduceDynamicMappedInferenceVersion"
+ ],
+ "llm_demand": {
+  "distinct_types": 31,
+  "layers_not_importable": 1203,
+  "layers_total": 4559,
+  "ranked": [
+   {
+    "count": 543,
+    "in_reference_ie_opset": true,
+    "type": "Convert"
+   },
+   {
+    "count": 117,
+    "in_reference_ie_opset": true,
+    "type": "Concat"
+   },
+   {
+    "count": 113,
+    "in_reference_ie_opset": true,
+    "type": "Slice"
+   },
+   {
+    "count": 69,
+    "in_reference_ie_opset": true,
+    "type": "Unsqueeze"
+   },
+   {
+    "count": 58,
+    "in_reference_ie_opset": true,
+    "type": "Broadcast"
+   },
+   {
+    "count": 57,
+    "in_reference_ie_opset": true,
+    "type": "Power"
+   },
+   {
+    "count": 57,
+    "in_reference_ie_opset": true,
+    "type": "ReduceMean"
+   },
+   {
+    "count": 57,
+    "in_reference_ie_opset": true,
+    "type": "Sqrt"
+   },
+   {
+    "count": 57,
+    "in_reference_ie_opset": true,
+    "type": "Divide"
+   },
+   {
+    "count": 28,
+    "in_reference_ie_opset": true,
+    "type": "ScaledDotProductAttention"
+   },
+   {
+    "count": 28,
+    "in_reference_ie_opset": true,
+    "type": "Swish"
+   },
+   {
+    "count": 5,
+    "in_reference_ie_opset": true,
+    "type": "ShapeOf"
+   },
+   {
+    "count": 3,
+    "in_reference_ie_opset": true,
+    "type": "Range"
+   },
+   {
+    "count": 2,
+    "in_reference_ie_opset": true,
+    "type": "Subtract"
+   },
+   {
+    "count": 2,
+    "in_reference_ie_opset": true,
+    "type": "Squeeze"
+   },
+   {
+    "count": 2,
+    "in_reference_ie_opset": true,
+    "type": "BitwiseAnd"
+   },
+   {
+    "count": 1,
+    "in_reference_ie_opset": true,
+    "type": "Cos"
+   },
+   {
+    "count": 1,
+    "in_reference_ie_opset": true,
+    "type": "Sin"
+   },
+   {
+    "count": 1,
+    "in_reference_ie_opset": true,
+    "type": "LessEqual"
+   },
+   {
+    "count": 1,
+    "in_reference_ie_opset": true,
+    "type": "ReduceProd"
+   },
+   {
+    "count": 1,
+    "in_reference_ie_opset": true,
+    "type": "Select"
+   }
+  ],
+  "types_not_importable": 21
+ },
+ "loud_gap_pct": 28.5,
+ "ops_modeled_total": 113,
+ "ops_per_dialect": {
+  "?": {
+   "modeled": 0,
+   "supply": 29
+  },
+  "Bytecode": {
+   "modeled": 0,
+   "supply": 110
+  },
+  "Config": {
+   "modeled": 0,
+   "supply": 9
+  },
+  "Const": {
+   "modeled": 1,
+   "supply": 9
+  },
+  "Core": {
+   "modeled": 1,
+   "supply": 2
+  },
+  "ELF": {
+   "modeled": 0,
+   "supply": 13
+  },
+  "ELFNPU37XX": {
+   "modeled": 0,
+   "supply": 6
+  },
+  "HostExec": {
+   "modeled": 0,
+   "supply": 2
+  },
+  "IE": {
+   "modeled": 57,
+   "supply": 237
+  },
+  "NPUReg40XX": {
+   "modeled": 0,
+   "supply": 13
+  },
+  "NPUReg50XX": {
+   "modeled": 0,
+   "supply": 13
+  },
+  "NPUReg60XX": {
+   "modeled": 0,
+   "supply": 13
+  },
+  "Net": {
+   "modeled": 0,
+   "supply": 6
+  },
+  "Shave": {
+   "modeled": 0,
+   "supply": 16
+  },
+  "VPU": {
+   "modeled": 37,
+   "supply": 262
+  },
+  "VPUASM": {
+   "modeled": 0,
+   "supply": 12
+  },
+  "VPUIP": {
+   "modeled": 12,
+   "supply": 37
+  },
+  "VPUIPDPU": {
+   "modeled": 0,
+   "supply": 83
+  },
+  "VPUMI37XX": {
+   "modeled": 0,
+   "supply": 18
+  },
+  "VPUMI40XX": {
+   "modeled": 0,
+   "supply": 22
+  },
+  "VPURT": {
+   "modeled": 5,
+   "supply": 9
+  },
+  "VPURegMapped": {
+   "modeled": 0,
+   "supply": 13
+  }
+ },
+ "ops_supply_total": 934,
+ "pass_status_counts": {
+  "ABSENT": 210,
+  "gap": 152,
+  "implemented-unregistered": 19,
+  "noop-analysis": 3,
+  "noop-proven": 45,
+  "noop-root-absent": 22,
+  "translated": 82
+ },
+ "pass_status_counts_gated_mentions": {
+  "ABSENT": 65,
+  "gap": 21,
+  "implemented-unregistered": 4,
+  "noop-proven": 10,
+  "noop-root-absent": 2,
+  "translated": 16
+ },
+ "silently_absent_pct": 39.4,
+ "supply_mention_match_kinds": {
+  "alias": 68,
+  "exact": 347,
+  "implemented-unregistered": 25,
+  "none": 230,
+  "prefix": 8
+ },
+ "supply_pipeline_members_unique": 533,
+ "translated_pct": 15.4
+}

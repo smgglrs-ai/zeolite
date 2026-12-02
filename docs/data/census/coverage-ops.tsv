@@ -1,0 +1,23 @@
+dialect	supply_ops	modeled	modeled_list
+?	29	0	
+Bytecode	110	0	
+Config	9	0	
+Const	9	1	Declare
+Core	2	1	ReinterpretCast
+ELF	13	0	
+ELFNPU37XX	6	0	
+HostExec	2	0	
+IE	237	57	Add,AffineReshape,And,Attention,AttentionDMA,AvgPool,Broadcast,Clamp,Concat,Convert,Convolution,DynamicDequantize,Expand,FakeQuantize,FullyConnected,Gather,Gelu,Greater,GroupConvolution,GroupQueryAttention,GroupTransposedConvolution,Interpolate,LayoutCast,MVN,MatMul,MaxPool,MaxPool8,MemPermute,Multiply,Pad,PermuteCast,PermuteQuantize,Power,QuantizeCast,RMS,Range,ReLU,ReduceL2,Reorder,Reshape,RoPE,SDPA,ScaleShift,ScatterUpdate,Select,ShapeCast,Sigmoid,Slice,SoftMax,Split,StridedSlice,Subtract,Swish,Tile,Transpose,TransposedConvolution,VariadicSplit
+NPUReg40XX	13	0	
+NPUReg50XX	13	0	
+NPUReg60XX	13	0	
+Net	6	0	
+Shave	16	0	
+VPU	262	37	Add,AffineReshape,AttentionDMA,Concat,Convert,Convolution,Copy,DepthToSpace,Dequantize,Expand,Gather,GatherDMA,Greater,GroupQuantCorrection,GroupSparseTensor,LayoutCast,MatMul,MaxPool,MaxPool8,MemPermute,Multiply,PermuteCast,PermuteQuantize,ReLU,Reshape,RoPE,ScaleShift,ScatterUpdate,ScatterUpdateSwDma,Select,ShapeCast,Sigmoid,Slice,SoftMax,Split,Swish,VerticalFusion
+VPUASM	12	0	
+VPUIP	37	12	ConcatView,Copy,DPUTask,Expand,GenericReshape,GroupSparseBuffer,PermuteCast,ShapeCast,StaticAlloc,SubView,Timestamp,UngroupSparseBuffer
+VPUIPDPU	83	0	
+VPUMI37XX	18	0	
+VPUMI40XX	22	0	
+VPURT	9	5	Alloc,ConfigureBarrier,DeclareBuffer,DeclareVirtualBarrier,Task
+VPURegMapped	13	0	

@@ -1,0 +1,179 @@
+# The full-compiler coverage census (stage38-gapcensus)
+
+**The honest audit of where the 5/5 byte-equivalence actually stands
+against the WHOLE reference compiler.** The corpus equivalence claim is
+true and gated (all five entries byte-identical, `vpux_gate_check`), but
+the corpus never carried the full LLM op surface — this census measures
+the gap. Every number below is machine-derived by the committed scripts
+and reproducible; nothing is hand-counted.
+
+## 1. Method + reproducibility
+
+```
+python3 scripts/vpux-census-supply.py     # the reference surface -> docs/data/census/supply-*.tsv
+zeolite vpux-census                       # OUR registry inventory -> docs/data/census/demand-passes.tsv
+python3 scripts/vpux-census-diff.py       # the classification    -> docs/data/census/coverage-*.tsv + summary
+```
+
+- **Supply** = the pinned reference checkout (`npu_compiler` @ 0ce4ad625,
+  compiler id `fb82376a2ea`). Ops from the tablegen dialect trees; passes
+  from a TEXTUAL call-graph walk of the NPU40XX **default-hw-mode**
+  pipeline (the eight roots: `DefaultHwStrategy::buildPipeline`'s seven
+  phases through `DialectPipelineStrategy40XX<DefaultHWSetup40XX>` +
+  `BackendPipelineStrategy40XX::buildELFPipeline`), every `create*Pass`
+  mention resolved through the `passes.td` constructor map (string and
+  `[{ code }]`-block constructors, plus the hand-written factories each
+  pinned by citation). Option-gated members are INCLUDED (marked
+  `gated`). The script FAILS LOUDLY on any unresolved symbol — zero today.
+- **Demand** = `zeolite vpux-census`: the six pipeline phases our chain
+  assembles, entry by entry, with the registry's OWN classification
+  (translated / noop-proven / noop-analysis / noop-option-off /
+  noop-root-absent / gap) — statuses are never hand-assigned.
+- **Diff** = mechanical name matching with a stated normalization
+  (CamelCase↔kebab, `X2Y`→`X-to-Y`, a pinned alias table, a ≥10-char
+  prefix fallback for our registry's occasional abbreviations), plus a
+  name-drift detector (`demand_names_not_in_supply` in the summary — 46
+  entries today, all sub-pipeline structural markers or non-canonical
+  gap ids, listed in the JSON).
+
+## 2. The supply side (the reference compiler, measured)
+
+| Axis | Count | Source |
+|---|---|---|
+| dialect ops, all dialects | **952** (IE 237, VPU 262, VPUIPDPU 83, VPUIP 37, VPUMI40XX 23, Bytecode 110, …) | `supply-ops.tsv` |
+| pass DEFS in all `passes.td` | 621 | `supply-summary.json` |
+| passes REACHABLE from the NPU40XX default-hw pipeline | **533** unique (678 mentions, 145 mentions option-gated, 59 builder functions walked) | `supply-passes.tsv` |
+| conversion pattern classes (`conversion/` cpp+headers) | 162 (+ 138 `patterns.add` sites) | `supply-patterns.tsv` |
+| serializer forms (ELF relocations / section types) | 32 / 10 | `supply-elf-forms.tsv` |
+
+## 3. The demand side (our translation, measured)
+
+The registry carries **421 entries** across the six assembled phases:
+131 translated, 54 noop-proven, 22 noop-root-absent, 5 noop-analysis,
+1 noop-option-off, 208 loud gaps (`demand-passes.tsv`). Two reference
+phases are not assembled at all on our side (initializePipeline /
+buildDebatcherPipeline — their members appear only as ABSENT below).
+
+## 4. THE VERDICT — every supply pass classified (533 unique)
+
+| Class | Count | % | Meaning |
+|---|---|---|---|
+| **translated** | 82 | **15.4%** | a real Pass impl runs in our pinned pipeline |
+| **implemented-unregistered** | 19 | 3.6% | the module EXISTS with 1:1 citations but the registry slot still reads `gap` (AdjustInputShape, LinkEnqueueTargets, ResolveWLMTaskLocation, AddEnqueueOps, …) — a registry-debt finding of this census |
+| **proven no-op** (proven/analysis/option-off/root-absent) | 70 | 13.1% | executable or structural no-op proofs (the fire-analysis tables) |
+| **loud gap** | 152 | **28.5%** | the `UntranslatedPass` marker — errors loudly if ever reached |
+| **silently absent** | 210 | **39.4%** | in the reference pipeline, NO marker on our side — **the dangerous class** |
+
+**Covered in some form: 32.0%. Not covered, loudly: 28.5%. Not covered,
+silently: 39.4%.** Of the 210 silently-absent, **65 are option-gated
+mentions** (dead under the golden-config resolution — e.g. the entire
+low-precision/FQ family), leaving **145 unconditionally-reachable
+members with no marker at all**. Ops: **113 of 934 mnemonics modeled
+(12.1%)** — IE 57/237, VPU 37/262, VPURT 5/9, VPUIP 12/37 ("modeled" =
+referenced by our IR/pass code; an upper bound on translated, see
+`coverage-ops.tsv`). Serializer forms: **32/32 relocations and 10/10
+section types — fully covered** by the 1:1 wave-5 `vpux_elf` writer (the
+roundtrip gate). Conversion patterns: 141 `RewritePattern` impls on our
+side vs 162 reference classes (count-comparable only — no per-pattern
+mapping yet, a recorded follow-up).
+
+### The silently-absent list (owners)
+
+Full list: `coverage-passes.tsv` (filter status `ABSENT`). The top
+owner pipelines, with member counts:
+
+| Owner (reference builder) | ABSENT members | What it is |
+|---|---|---|
+| `VPUIP::arch40xx::buildDefaultHWPipeline` | 29 | the deep VPUIP tail (profiling, WLM variants, DDR stack frames) |
+| `IE::arch40xx::buildLowPrecisionPipeline` | 23 | the FQ/low-precision family — dead for f16 corpora, LIVE for any quantized LLM |
+| `IE::buildAdjustForVPUPipeline` | 17 | shape/conv adjust conversions |
+| `VPU::buildScfComputeOpsOutliningPipeline` | 16 | SCF outlining (parallel compile) |
+| `IE::arch37xx::buildInitialLowPrecisionTransformationsPipeline` | 11 | the 37XX low-precision arm the 40XX pipeline still calls gated |
+| `ShaveCodeGen::buildShaveCodeGenPipeline{IE,VPU,VPUIP}` | 27 | the shave codegen pipeline family |
+| `VPU::buildInitCompilerPipeline` | 8 | initializePipeline — not assembled at all |
+| `IE::buildDebatcherPipeline` | 4 | the debatcher — not assembled at all |
+| `IE::buildDynamicShapeTransformationsPipeline` | 8 | dynamic-shape padding (LIVE for any real LLM input pipeline) |
+
+## 5. The corpus-exercised subset vs the whole
+
+The 5/5 byte-identical gates prove aggregate behavior on: RoPE, GQA+RoPE
+(chunked), MatMul, a 2-layer static decoder, and MNIST-12. That corpus
+exercises **~32% of the supply pipeline surface in some form, and 0 of
+the 210 silently-absent members** (by construction — a silently-absent
+member that fired would have broken the byte gates or crashed loudly).
+The per-member EXECUTABLE no-op classification exists in full only for
+the VPUIP tail (100 members, the fire-analysis tables in
+`backend/npu40xx/tail.rs`); the IE/VPU phases have per-member fire data
+only in the session reports (docs/vpux-dump-round*-report.md,
+docs/data/zdec2-mem-permute-tail-firing-table.md) — machine-classifying
+those phases per corpus entry is a recorded follow-up (§8).
+
+## 6. The LLM demand side (the DeepSeek gap, ranked)
+
+Input: the genai corpus entry
+(`~/.cache/zeolite/deepseek-r1-1.5b-genai/`, the compilable OpenVINO
+NPU genai export — see the dsgolden session's docs/vpux-dsgolden.md:
+the real compiler ACCEPTS it, 1.53 GB blob, ~26 s compile). The census
+parses the model's XML (read-only): **4559 layers, 31 distinct types**.
+Our wave-2 frontend imports 10 types; **21 types / 1203 layers (26.4%)
+are NOT importable** — every one of them IS in the reference IE opset
+(the reference compiles the model; the gap is entirely ours).
+
+Ranked by layer count (the dependency-ordered work list):
+
+| # | OV type | layers | note |
+|---|---|---|---|
+| 1 | Convert | 543 | the int4-gq decompression chains + f16 casts — the single biggest blocker and mostly mechanical |
+| 2 | Concat | 117 | KV-cache writes + head joins |
+| 3 | Slice | 113 | KV-cache reads |
+| 4 | Unsqueeze | 69 | shape plumbing |
+| 5 | Broadcast | 58 | attention mask |
+| 6 | Power / ReduceMean / Sqrt / Divide | 57 each | the RMSNorm quartet (fuses to IE.RMSNorm — check `IE.fuse-rms-norm`, currently ABSENT) |
+| 7 | ScaledDotProductAttention | 28 | IE.SDPA → the 40XX force-decomposition path (partially translated via FuseAttention/DecomposeAttention) |
+| 8 | Swish | 28 | SwiLU FFN (the SwishFusion pattern is translated; the import parser is not) |
+| 9 | ShapeOf 5, Range 3, Subtract 2, Squeeze 2, BitwiseAnd 2, Sin 1, Cos 1, LessEqual 1, ReduceProd 1, Select 1 | 19 | the RoPE/position-id tail |
+
+Dependency order: the frontend parsers first (all 21, they are the
+first-mile stop), then the IE passes their graphs trigger — the census
+cross-references each against §4: the low-precision family stays dead
+(f16 model), but `IE.fuse-rms-norm`, the dynamic-shape
+transformations, and the SDPA decomposition chain are all in the
+silently-absent or gap classes TODAY. The full machine table:
+`llm-gap.tsv`.
+
+## 7. The honest claim restatement
+
+> **"100% byte-equivalence ON THE CORPUS"** — true, gated, and re-verified
+> (5/5 entries, `vpux_gate_check`; `zeolite blob` sha256
+> 795525b2…c96 unchanged). **This is not "100% of the compiler":** the
+> census measures **15.4% of the reference NPU40XX default-hw pipeline
+> translated** (18.9% counting implemented-unregistered modules, 32.0%
+> counting proven no-ops), **12.1% of the dialect-op surface modeled**,
+> and **1203 of 4559 layers of the first real-LLM target not yet
+> importable**. The gap lists — 152 loud, 145 unconditionally
+> silently-absent (210 incl. option-gated) — are enumerated, owned, and
+> re-derivable (`coverage-passes.tsv`); they are the wave-4..8 backlog.
+
+## 8. Census limitations + follow-ups (honest)
+
+- The pass-name match is normalization-based; 46 demand names don't
+  match any supply name (sub-pipeline structural markers and
+  non-canonical gap ids — listed in `coverage-summary.json`). A registry
+  id canonicalization pass would delete this class.
+- **implemented-unregistered (19)**: translated modules whose pipeline
+  slots still read `gap` — the registry underreports real work; flipping
+  those slots is a small, gate-covered cleanup.
+- "modeled" ops is an upper bound (a name referenced ≠ fully
+  translated); a per-op verifier/serializer coverage table is the
+  follow-up.
+- IE/VPU-phase per-member executable fire classification (the VPUIP
+  tail has one) — needed before any "corpus proves X% no-op" claim
+  beyond the tail.
+- Conversion patterns are count-compared (141 vs 162), not
+  name-mapped yet.
+
+Gates: `cargo test` 1081 passed / 1 failed — the failure is
+`zdec6_dbg_compile_perf`, the DOCUMENTED pre-existing merged-HEAD perf
+flap (load-sensitive; re-passed solo in this session). fmt clean. Every
+cargo invocation through `scripts/build-sem.sh`. Goldens and the
+parallel sessions' worktrees untouched (dsgolden read only).

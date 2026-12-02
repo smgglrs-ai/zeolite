@@ -5,3 +5,4 @@ target/
 # (the committed fixtures are src/dpu_golden_{invariant,variant}.bin —
 # do not add a blanket *.bin rule)
 one-dma.blob
+scripts/__pycache__/

@@ -358,6 +358,26 @@ fn member_proof(ctx: &IrContext, name: &str) -> Option<&'static str> {
 }
 
 /// The fire classification for one member against the current IR.
+/// The STATIC fire-class tables, exposed for the demand census
+/// (stage38-gapcensus): every member that carries a no-op proof that
+/// does not depend on corpus IR — analysis-only members, branch-audit
+/// (option-off) members, and the root-absent table (an EXECUTABLE
+/// proof per corpus entry: the pattern's root op classes are absent —
+/// the census labels it `noop-root-absent` with that conditionality).
+pub fn static_no_op_members() -> Vec<(&'static str, &'static str)> {
+    let mut v: Vec<(&'static str, &'static str)> = Vec::new();
+    for (n, _r) in ANALYSIS_ONLY {
+        v.push(("analysis", n));
+    }
+    for (n, _r) in OPTION_OFF {
+        v.push(("option-off", n));
+    }
+    for (n, _roots, _reason) in ROOT_ABSENT {
+        v.push(("root-absent", n));
+    }
+    v
+}
+
 pub fn classify_member(ctx: &IrContext, name: &str) -> FireClass {
     if let Some((_, reason)) = ANALYSIS_ONLY.iter().find(|(n, _)| *n == name) {
         return FireClass::NoOpAnalysis(reason);

@@ -1,0 +1,422 @@
+phase	index	status	name	reference
+IE	0	gap	VPU.cmx-stack-frames-reserve-mem	dialect/VPU/transforms/passes/cmx_stack_frames_reserve_mem.cpp
+IE	1	gap	VPU.cmx-metadata-reserve-mem	dialect/VPU/transforms/passes/cmx_metadata_reserve_mem.cpp
+IE	2	gap	VPU.reserve-profiling-mem	dialect/VPU/transforms/passes/reserve_profiling_mem.cpp
+IE	3	gap	VPU.sw-kernel-instruction-prefetch-reserve-mem-for-dummy-kernels	dialect/VPU/transforms/passes/sw_kernel_instruction_prefetch_reserve_mem.cpp
+IE	4	gap	locverif.start-location-verifier	locverif/passes.cpp (verification only, no IR change)
+IE	5	gap	IE.input-quantization-restoration	dialect/IE/transforms/passes/input_quantization_restoration.cpp
+IE	6	gap	IE.propagate-and-clean-up-fq	dialect/IE/transforms/passes/propagate_and_clean_up_fq.cpp
+IE	7	translated	IE.convert-variadic-split-to-strided-slice	dialect/IE/transforms/passes/convert_variadic_split_to_strided_slice.cpp:85-107
+IE	8	translated	mlir.canonicalizer	llvm mlir/lib/Transforms/Canonicalizer.cpp + GreedyPatternRewriteDriver.cpp (the IE fold/canonicalization hooks — see HOOK_GAPS for the unwired surface)
+IE	9	gap	IE.dump-statistics-of-ie-ops	dialect/IE/transforms/passes/dump_statistics_of_ie_ops.cpp (logging only)
+IE	10	gap	IE.reduce-num-tiles-for-small-models	dialect/IE/transforms/passes/reduce_num_tiles_for_small_models.cpp (needs config::ResourcesOp — wave-5 init)
+IE	11	gap	IE.arch37xx.initial-low-precision-transformations	NPU37XX/dialect/IE/transforms/pipelines.cpp buildInitialLowPrecisionTransformationsPipeline
+IE	12	translated	IE.convert-gqa-to-attention-dma	dialect/IE/transforms/passes/convert_gqa_to_attention_dma.cpp:190-209 (safeRunOnFunc)
+IE	13	gap	IE.optimize-quantization-for-attention	dialect/IE/transforms/passes/optimize_quantization_for_attention.cpp
+IE	14	gap	IE.convert-sdpa-to-flash-sdpa	dialect/IE/transforms/passes/convert_sdpa_to_flash_sdpa.cpp
+IE	15	gap	IE.resolve-strided-slice	dialect/IE/transforms/passes/resolve_strided_slice.cpp
+IE	16	translated	IE.fuse-attention	dialect/IE/transforms/passes/fuse_attention.cpp:974-1034 + :471-505
+IE	17	gap	IE.fuse-sdpa	dialect/IE/transforms/passes/fuse_sdpa.cpp
+IE	18	gap	IE.adjust-qkv-transpose-for-unroll-sdpa	dialect/IE/transforms/passes/adjust_qkv_transpose_for_unroll_sdpa.cpp
+IE	19	translated	IE.decompose-attention	dialect/IE/transforms/passes/decompose_attention.cpp:760-807
+IE	20	translated	IE.reshape-matmul-inputs	dialect/IE/transforms/passes/reshape_matmul_inputs.cpp:408-443
+IE	21	gap	IE.fuse-dynamic-quantize	dialect/IE/transforms/passes/fuse_dynamic_quantize.cpp
+IE	22	gap	IE.fuse-rms-norm	dialect/IE/transforms/passes/fuse_rms_norm.cpp
+IE	23	gap	IE.resolve-strided-slice	dialect/IE/transforms/passes/resolve_strided_slice.cpp
+IE	24	gap	IE.optimize-parallel-layers	dialect/IE/transforms/passes/optimize_parallel_layers.cpp
+IE	25	gap	IE.decompose-istft	dialect/IE/transforms/passes/decompose_istft.cpp
+IE	26	gap	IE.decompose-lstm-sequence	dialect/IE/transforms/passes/decompose_lstm_sequence.cpp
+IE	27	gap	IE.decompose-lstm-cell	dialect/IE/transforms/passes/decompose_lstm_cell.cpp
+IE	28	gap	IE.decompose-gru-cell	dialect/IE/transforms/passes/decompose_gru_cell.cpp
+IE	29	gap	IE.decompose-l2-ops	dialect/IE/transforms/passes/decompose_l2_ops.cpp
+IE	30	gap	IE.decompose-softplus	dialect/IE/transforms/passes/decompose_softplus.cpp
+IE	31	translated	IE.fuse-rope	dialect/IE/transforms/passes/fuse_rope.cpp:32-577
+IE	32	translated	IE.reshape-matmul-inputs	dialect/IE/transforms/passes/reshape_matmul_inputs.cpp:408-443
+IE	33	translated	IE.swish-fusion	dialect/IE/transforms/passes/swish_fusion.cpp:102-124
+IE	34	gap	IE.fuse-color-conversion	dialect/IE/transforms/passes/fuse_color_conversion.cpp
+IE	35	gap	IE.eltwise-fake-quantize-fusion	dialect/IE/transforms/passes/eltwise_fake_quant_fusion.cpp
+IE	36	gap	IE.chunk-gated-delta-rule-loop	dialect/IE/transforms/passes/chunk_gated_delta_rule_loop.cpp
+IE	37	gap	IE.unroll-tensor-iterator	dialect/IE/transforms/passes/unroll_tensor_iterator.cpp
+IE	38	gap	IE.normalize-l2-fusion	dialect/IE/transforms/passes/normalize_L2_fusion.cpp
+IE	39	gap	IE.mvn-fusion	dialect/IE/transforms/passes/mvn_fusion.cpp
+IE	40	gap	IE.fuse-onehot-select	dialect/IE/transforms/passes/fuse_onehot_select.cpp
+IE	41	gap	IE.fuse-ops-to-matmul	dialect/IE/transforms/passes/fuse_ops_to_matmul.cpp
+IE	42	gap	IE.decompose-stft	dialect/IE/transforms/passes/decompose_stft.cpp
+IE	43	gap	IE.move-multiply-divide-post-op	dialect/IE/transforms/passes/move_multiply_divide_post_op.cpp
+IE	44	gap	IE.fuse-normalize-l2-to-rms	dialect/IE/transforms/passes/fuse_normalize_l2_to_rms.cpp
+IE	45	gap	IE.unroll-sdpa-pattern	dialect/IE/transforms/passes/unroll_sdpa_pattern.cpp
+IE	46	gap	IE.shrink-matmul-groups	dialect/IE/transforms/passes/shrink_matmul_groups.cpp
+IE	47	translated	IE.batch-op-processing-pipeline-rewriter-executor	dialect/IE/transforms/passes/batch_op_processing_pipeline_executor.cpp:59-70 + factories/batch_op_processing_pipeline_strategy_getter.cpp:11-21
+IE	48	translated	mlir.canonicalizer	llvm mlir/lib/Transforms/Canonicalizer.cpp + GreedyPatternRewriteDriver.cpp (the IE fold/canonicalization hooks — see HOOK_GAPS for the unwired surface)
+IE	49	gap	IE.convert-mvn6-to-mvn1	dialect/IE/transforms/passes/convert_MVN6_to_MVN1.cpp (:82; no MVN6 in the corpus)
+IE	50	gap	IE.convert-sub-gru-sequence-to-conv	dialect/IE/transforms/passes/convert_sub_gru_sequence_to_conv.cpp (:83; no GRU in the corpus)
+IE	51	gap	IE.legalize-conv-backprop-data	dialect/IE/transforms/passes/legalize_convbackpropdata.cpp (:84; no ConvBackpropData in the corpus)
+IE	52	translated	mlir.canonicalizer	llvm mlir/lib/Transforms/Canonicalizer.cpp + GreedyPatternRewriteDriver.cpp (the IE fold/canonicalization hooks — see HOOK_GAPS for the unwired surface)
+IE	53	gap	IE.dilated-conv-convert	dialect/IE/transforms/passes/dilated_conv_convert.cpp (:86; the corpus convs are undilated)
+IE	54	gap	IE.convert-select-to-eltwise	dialect/IE/transforms/passes/convert_select_to_eltwise.cpp (:87; no Select in the corpus)
+IE	55	translated	IE.convert-precision-to-fp	dialect/IE/transforms/passes/convert_precision_to_fp.cpp:430-789 (safeRunOnModule)
+IE	56	gap	IE.convert-precision-to-i32	dialect/IE/transforms/passes/convert_precision_to_i32.cpp
+IE	57	translated	IE.UseUserPrecision	dialect/IE/transforms/passes/use_user_precision.cpp:34-90 + utils/rewriter.cpp:321-405 (convertFunc)
+IE	58	gap	IE.adjust-software-ops-precision	dialect/IE/transforms/passes/adjust_software_ops_precision.cpp
+IE	59	gap	IE.adjust-nce-ops-with-i32-inputs	dialect/IE/transforms/passes/adjust_nce_ops_with_i32_inputs.cpp
+IE	60	gap	IE.legalize-epsilon-usage	dialect/IE/transforms/passes/legalize_epsilon_usage.cpp
+IE	61	translated	mlir.canonicalizer	llvm mlir/lib/Transforms/Canonicalizer.cpp + GreedyPatternRewriteDriver.cpp (the IE fold/canonicalization hooks — see HOOK_GAPS for the unwired surface)
+IE	62	gap	IE.convert-assign-read-value-to-returns-and-inputs	dialect/IE/transforms/passes/convert_assign_and_read_value.cpp
+IE	63	translated	mlir.cse	llvm mlir/lib/Transforms/CSE.cpp (pipeline member: IE/transforms/pipelines.cpp:26,153,...)
+IE	64	gap	IE.merge-parallel-fully-connected	dialect/IE/transforms/passes/merge_parallel_fully_connected.cpp
+IE	65	gap	IE.convert-dq-raw-data-type-to-quantized	dialect/IE/transforms/passes/convert_dynamic_dequantize_raw_data_type_to_quantized.cpp
+IE	66	gap	IE.unroll-group-quantize	dialect/IE/transforms/passes/unroll_group_quantize.cpp
+IE	67	gap	IE.unroll-fully-connected	dialect/IE/transforms/passes/unroll_fully_connected.cpp
+IE	68	gap	IE.move-multiply-divide-post-op	dialect/IE/transforms/passes/move_multiply_divide_post_op.cpp
+IE	69	gap	IE.swap-operations-with-gather-and-slice	dialect/IE/transforms/passes/swap_operations_with_gather_and_slice.cpp
+IE	70	gap	IE.merge-fully-connected	dialect/IE/transforms/passes/merge_fully_connected.cpp
+IE	71	translated	IE.convert-matmul-to-conv	dialect/IE/transforms/passes/convert_matmul_to_conv_and_permutecast.cpp:168-175
+IE	72	translated	IE.convert-fc-to-conv	dialect/IE/transforms/passes/convert_fc_to_conv.cpp:169-187
+IE	73	gap	IE.decompose-concat-matmul	dialect/IE/transforms/passes/decompose_concat_matmul.cpp
+IE	74	gap	IE.convert-extract-image-patches	dialect/IE/transforms/passes/convert_extract_image_patches.cpp
+IE	75	gap	IE.swap-eltwise-and-reduce	dialect/IE/transforms/passes/swap_eltwise_and_reduce.cpp
+IE	76	gap	IE.convert-reduce-sum-to-conv	dialect/IE/transforms/passes/convert_reduce_sum_to_conv.cpp
+IE	77	gap	IE.unroll-reduce-min-all-axes	dialect/IE/transforms/passes/unroll_reducemin_all_axes.cpp
+IE	78	gap	IE.convert-reduce-to-pooling	dialect/IE/transforms/passes/convert_reduce_to_pooling.cpp
+IE	79	gap	IE.convert-power-to-mult	dialect/IE/transforms/passes/convert_power_to_mult.cpp
+IE	80	gap	IE.convert-gather	dialect/IE/transforms/passes/convert_gather.cpp
+IE	81	translated	IE.convert-nce-ops-to-4d	dialect/IE/transforms/passes/convert_nce_ops_to_4d.cpp:276-312 (safeRunOnFunc)
+IE	82	gap	IE.reshape-max-pool	dialect/IE/transforms/passes/reshape_max_pool.cpp
+IE	83	gap	IE.adjust-maxpool-input-shape	dialect/IE/transforms/passes/adjust_maxpool_input_shape.cpp
+IE	84	gap	IE.adapt-shapes-for-scale-shift	dialect/IE/transforms/passes/adapt_shapes_for_scale_shift.cpp
+IE	85	gap	IE.resolve-strided-slice	dialect/IE/transforms/passes/resolve_strided_slice.cpp
+IE	86	gap	IE.split-large-ops	dialect/IE/transforms/pipelines.cpp:462-468 (split_conv3d/interpolate/avgpool/large-kernels/dynamic-dequant)
+IE	87	gap	IE.convert-divide-to-multiply	dialect/IE/transforms/passes/convert_divide_to_multiply.cpp
+IE	88	gap	IE.reassociate-multiply	dialect/IE/transforms/passes/reassociate_multiply.cpp
+IE	89	translated	IE.convert-shape-to-4d	dialect/IE/transforms/passes/convert_shape_to_4d.cpp:4200-4953 (safeRunOnFunc)
+IE	90	gap	IE.convert-gather-elements	dialect/IE/transforms/passes/convert_gather_elements_to_gather.cpp
+IE	91	gap	IE.convert-to-spatial-op	dialect/IE/transforms/passes/convert_to_spatial_op.cpp
+IE	92	gap	IE.convert-subtract-to-add	dialect/IE/transforms/passes/convert_subtract_to_add.cpp
+IE	93	gap	IE.swap-transpose-concat	dialect/IE/transforms/passes/swap_transpose_with_concat.cpp
+IE	94	gap	IE.convert-split-concat-to-affinereshape	dialect/IE/transforms/passes/convert_split_concat_to_affinereshape.cpp
+IE	95	gap	IE.convert-branches-concat-to-conv	dialect/IE/transforms/passes/convert_branches_concat_to_conv.cpp
+IE	96	gap	IE.swap-operations	dialect/IE/transforms/passes/swap_operations.cpp
+IE	97	gap	IE.swap-pad	dialect/IE/transforms/passes/swap_pad.cpp
+IE	98	gap	IE.fuse-scale	dialect/IE/transforms/passes/fuse_scale.cpp
+IE	99	gap	IE.broadcast-input-for-add	dialect/IE/transforms/passes/broadcast_input_for_add.cpp
+IE	100	gap	IE.convert-grn-to-normalize-l2	dialect/IE/transforms/passes/convert_grn_to_normalize_l2.cpp
+IE	101	translated	IE.convert-to-scale-shift	dialect/IE/transforms/passes/convert_to_scale_shift.cpp:833-845
+IE	102	gap	IE.resolve-scatter-update-by-transpose	dialect/IE/transforms/passes/resolve_scatter_update_by_transpose.cpp
+IE	103	gap	IE.convert-groupconv-to-conv	dialect/IE/transforms/passes/convert_groupconv_to_conv.cpp
+IE	104	gap	IE.convert-d2s-to-transposed-conv	dialect/IE/transforms/passes/convert_d2s_to_transpose_conv.cpp
+IE	105	gap	IE.swap-d2s-scale-shift	dialect/IE/transforms/passes/swap_d2s_scale_shift.cpp
+IE	106	gap	IE.convert-reverse-to-dw-conv	dialect/IE/transforms/passes/convert_reverse_to_dw_conv.cpp
+IE	107	gap	IE.adjust-for-vpu.legalizations	dialect/IE/transforms/pipelines.cpp:380-393 (trace members 150-164: LegalizeDilatedConvolution x2, ConvertPaddingsToFloorMode, ConvertNearest/Bilinear/Broadcast/Scatter/TransposedConv/GroupTransposedConv/GroupConv/Upsampling/NegativePad/NonConstantPad — no legalized class exists on the corpus)
+IE	108	translated	IE.fuse-activation-ops	dialect/IE/transforms/rewriters/fuse_activation_ops.cpp:275-288 (the AdjustForVU rewriter executor's fuse-activation-ops set, member 165)
+IE	109	gap	IE.adjust-for-vpu.tail	dialect/IE/transforms/pipelines.cpp:397-405 (trace members 166-168+170: ConvertPadToConcat, ConvertDepth2SpaceLayer, ConvertSpace2DepthLayer, OptimizeOpSlice — no Pad/Depth2Space/Space2Depth on the corpus)
+IE	110	translated	mlir.canonicalizer	llvm mlir/lib/Transforms/Canonicalizer.cpp + GreedyPatternRewriteDriver.cpp (the IE fold/canonicalization hooks — see HOOK_GAPS for the unwired surface)
+IE	111	translated	mlir.canonicalizer	llvm mlir/lib/Transforms/Canonicalizer.cpp + GreedyPatternRewriteDriver.cpp (the IE fold/canonicalization hooks — see HOOK_GAPS for the unwired surface)
+IE	112	translated	mlir.cse	llvm mlir/lib/Transforms/CSE.cpp (pipeline member: IE/transforms/pipelines.cpp:26,153,...)
+IE	113	gap	IE.handle-hyper-parameters	dialect/IE/transforms/pipelines.cpp:509-518 (mnist convs 5x5/stride-1/pad-2 are within limits)
+IE	114	gap	IE.convert-to-convolution	dialect/IE/transforms/pipelines.cpp:528-531 (convert-groupconv-to-conv + convert-strided-slice-2-conv)
+IE	115	gap	IE.reorder-fake-quantize	dialect/IE/transforms/pipelines.cpp:520-526 (no FQ in the corpus)
+IE	116	translated	mlir.canonicalizer	llvm mlir/lib/Transforms/Canonicalizer.cpp + GreedyPatternRewriteDriver.cpp (the IE fold/canonicalization hooks — see HOOK_GAPS for the unwired surface)
+IE	117	gap	IE.scaleshift-processing	dialect/IE/transforms/pipelines.cpp:410-418 (no ScaleShift created upstream on the corpus)
+IE	118	gap	IE.arch40xx.low-precision	NPU40XX/dialect/IE/transforms/pipelines.cpp:25-119 (the FQ machinery; dequantize-const/optimize-precision-across-function-calls are corpus no-ops)
+IE	119	translated	IE.convert-shape-to-4d	dialect/IE/transforms/passes/convert_shape_to_4d.cpp:4200-4953 (safeRunOnFunc)
+IE	120	gap	IE.swap-view-op-and-clamp	dialect/IE/transforms/passes/swap_viewop_and_clamp.cpp
+IE	121	gap	IE.optimize-activations	dialect/IE/transforms/pipelines.cpp:129-141 (swap-convert-with-sw-op, run-f16-f32-convert-on-dpu, the activation rewriter executor, optimize-tile-op)
+IE	122	gap	IE.split-and-map-bilinear-interpolate-on-dpu	dialect/IE/transforms/pipelines.cpp (no interpolate in the corpus)
+IE	123	translated	IE.convert-batched-layer-to-1n	dialect/IE/transforms/passes/convert_batched_layer_to_1n.cpp:687-741
+IE	124	gap	IE.swap-mvn-with-transpose	dialect/IE/transforms/passes/swap_mvn_with_transopose.cpp (no MVN in the corpus)
+IE	125	gap	IE.insert-reorder-between-layer-and-concat	dialect/IE/transforms/passes/insert_reorder_before_concat.cpp (enableForceZMajorConcat=true, passes.hpp:72-74; no Concat in the corpus)
+IE	126	translated	IE.propagate-affine-reshape	dialect/IE/transforms/passes/propagate_affine_reshape.cpp:1927-1959 (safeRunOnFunc)
+IE	127	translated	IE.propagate-transpose	dialect/IE/transforms/passes/propagate_transpose.cpp:946-987 (safeRunOnFunc)
+IE	128	gap	IE.uniquify-branches	dialect/IE/transforms/passes/uniquify_branches.cpp (patterns root at IE.ReorderOp/IE.ConvertOp; no Reorder exists before transpose-to-permute-cast and no Convert chains on the corpus)
+IE	129	translated	mlir.canonicalizer	llvm mlir/lib/Transforms/Canonicalizer.cpp + GreedyPatternRewriteDriver.cpp (the IE fold/canonicalization hooks — see HOOK_GAPS for the unwired surface)
+IE	130	gap	IE.swap-transpose-concat	dialect/IE/transforms/passes/swap_transpose_with_concat.cpp (no Concat in the corpus)
+IE	131	translated	IE.transpose-to-permute-cast	dialect/IE/transforms/passes/transpose_to_permute_cast.cpp:88-106
+IE	132	translated	IE.adjust-layouts	dialect/IE/transforms/passes/adjust_layouts.cpp:90-136
+IE	133	translated	mlir.canonicalizer	llvm mlir/lib/Transforms/Canonicalizer.cpp + GreedyPatternRewriteDriver.cpp (the IE fold/canonicalization hooks — see HOOK_GAPS for the unwired surface)
+IE	134	translated	IE.optimize-reorders	dialect/IE/transforms/passes/optimize_reorders.cpp:2427-2476 (safeRunOnFunc)
+IE	135	translated	mlir.cse	llvm mlir/lib/Transforms/CSE.cpp (pipeline member: IE/transforms/pipelines.cpp:26,153,...)
+IE	136	gap	IE.fuse-reshape-mvn	dialect/IE/transforms/passes/fuse_reshape_mvn.cpp (no MVN)
+IE	137	gap	IE.optimize-reorders-across-function-calls	dialect/IE/transforms/passes/optimize_reorders_across_function_calls.cpp (no function calls)
+IE	138	gap	IE.uniquify-branches	dialect/IE/transforms/passes/uniquify_branches.cpp (second pinned site)
+IE	139	gap	IE.propagate-reorder-to-nce	dialect/IE/transforms/passes/propagate_reorder_to_nce.cpp
+IE	140	gap	IE.fuse-reorders	dialect/IE/transforms/passes/fuse_reorders.cpp
+IE	141	translated	mlir.canonicalizer	llvm mlir/lib/Transforms/Canonicalizer.cpp + GreedyPatternRewriteDriver.cpp (the IE fold/canonicalization hooks — see HOOK_GAPS for the unwired surface)
+IE	142	gap	IE.fuse-permute-quantize	dialect/IE/transforms/passes/fuse_permute_quantize.cpp (:263; needs quantized PermuteQuantize chains — the f16 corpus carries none)
+IE	143	translated	IE.convert-reorder-to-permute-quantize	dialect/IE/transforms/passes/convert_reorder_to_permute_quantize.cpp:199-215 (safeRunOnFunc)
+IE	144	translated	IE.convert-to-mem-permute	dialect/IE/transforms/passes/convert_to_mem_permute.cpp:122-136 (safeRunOnFunc)
+IE	145	translated	mlir.canonicalizer	llvm mlir/lib/Transforms/Canonicalizer.cpp + GreedyPatternRewriteDriver.cpp (the IE fold/canonicalization hooks — see HOOK_GAPS for the unwired surface)
+IE	146	translated	IE.propagate-mem-permute-through-softmax	dialect/IE/transforms/passes/propagate_mem_permute_through_softmax.cpp:196-214
+IE	147	gap	IE.optimize-reduce-ops-with-mem-permute	dialect/IE/transforms/passes/optimize_reduce_ops_with_mem_permute.cpp (MemPermutePositioning:4)
+IE	148	gap	IE.move-permute-post-eltwise	dialect/IE/transforms/passes/move_permute_post_eltwise.cpp (MemPermutePositioning:5; option default TRUE)
+IE	149	translated	mlir.canonicalizer	llvm mlir/lib/Transforms/Canonicalizer.cpp + GreedyPatternRewriteDriver.cpp (the IE fold/canonicalization hooks — see HOOK_GAPS for the unwired surface)
+IE	150	gap	IE.legalize-nd-mem-permute	dialect/IE/transforms/passes/legalize_nd_mempermute.cpp (MemPermutePositioning:7; the rank-4 corpus MemPermutes are at LEGAL_RANK — provable no-op, translation pending)
+IE	151	gap	IE.propagate-mem-permute-before-op	dialect/IE/transforms/rewriters/propagate_mem_permute_before_op.cpp (MemPermutePositioning:8)
+IE	152	translated	mlir.canonicalizer	llvm mlir/lib/Transforms/Canonicalizer.cpp + GreedyPatternRewriteDriver.cpp (the IE fold/canonicalization hooks — see HOOK_GAPS for the unwired surface)
+IE	153	gap	IE.propagate-mem-permute-through-eltwise	dialect/IE/transforms/passes/propagate_mem_permute_through_eltwise.cpp (MemPermutePositioning:12; option default TRUE)
+IE	154	translated	mlir.cse	llvm mlir/lib/Transforms/CSE.cpp (pipeline member: IE/transforms/pipelines.cpp:26,153,...)
+IE	155	gap	IE.uniquify-similar-ops	dialect/IE/transforms/passes/uniquify_similar_ops.cpp (MemPermutePositioning:14)
+IE	156	gap	IE.adjust-mem-permute-around-op	dialect/IE/transforms/passes/adjust_mem_permute_around_op.cpp (MemPermutePositioning:16; option default TRUE)
+IE	157	gap	IE.optimize-avg-pool-with-unaligned-channels	dialect/IE/transforms/passes/optimize_avg_pool_with_unaligned_channels.cpp (:99)
+IE	158	gap	IE.adjust-convolution-shape	dialect/IE/transforms/rewriters/adjust_convolution_shape.cpp (:100/member 272 + :303; PROVEN CORPUS NO-OP by the round-3 live before/after dumps at BOTH sites: mnist-12 and zdec2 carry IR-identical before/after — only the dump headers differ)
+IE	159	gap	IE.adjust-group-conv-shape	dialect/IE/transforms/passes/adjust_group_conv_shape.cpp (:101)
+IE	160	translated	IE.expand-activation-channels	dialect/IE/transforms/passes/expand_activation_channels.cpp:810-837
+IE	161	translated	mlir.canonicalizer	llvm mlir/lib/Transforms/Canonicalizer.cpp + GreedyPatternRewriteDriver.cpp (the IE fold/canonicalization hooks — see HOOK_GAPS for the unwired surface)
+IE	162	translated	IE.optimize-slice-expand	dialect/IE/transforms/passes/optimize_slice_expand.cpp:1986-2024 (the trace's members 276/281/308)
+IE	163	gap	IE.adjust-convolution-weights	dialect/IE/transforms/passes/adjust_convolution_weights.cpp (:107/member 277; PROVEN CORPUS NO-OP by the round-3 live before/after dumps: mnist-12 and zdec2 IR-identical)
+IE	164	translated	IE.adjust-convolution-input-shape	dialect/IE/transforms/passes/adjust_convolution_input_shape.cpp:1491-1538
+IE	165	gap	IE.adjust-input-shape	dialect/IE/transforms/passes/adjust_input_shape.cpp (:109, first of two pinned sites)
+IE	166	translated	mlir.canonicalizer	llvm mlir/lib/Transforms/Canonicalizer.cpp + GreedyPatternRewriteDriver.cpp (the IE fold/canonicalization hooks — see HOOK_GAPS for the unwired surface)
+IE	167	translated	IE.optimize-slice-expand	dialect/IE/transforms/passes/optimize_slice_expand.cpp:1986-2024 (the trace's members 276/281/308)
+IE	168	translated	mlir.cse	llvm mlir/lib/Transforms/CSE.cpp (pipeline member: IE/transforms/pipelines.cpp:26,153,...)
+IE	169	gap	IE.uniquify-similar-ops	dialect/IE/transforms/passes/uniquify_similar_ops.cpp (:113)
+IE	170	gap	IE.handle-eltwise-with-small-height	dialect/IE/transforms/passes/handle_eltwise_with_small_height.cpp (:114)
+IE	171	translated	IE.propagate-affine-reshape	dialect/IE/transforms/passes/propagate_affine_reshape.cpp:1927-1959 (safeRunOnFunc)
+IE	172	gap	IE.uniquify-branches	dialect/IE/transforms/passes/uniquify_branches.cpp (:116 of the expansion builder)
+IE	173	gap	IE.propagate-expand	dialect/IE/transforms/passes/propagate_expand.cpp (:118)
+IE	174	gap	IE.fuse-permute-quantize-expand	dialect/IE/transforms/passes/fuse_permute_quantize_expand.cpp (:119)
+IE	175	gap	IE.swap-operations	dialect/IE/transforms/passes/swap_operations.cpp (:121)
+IE	176	translated	mlir.canonicalizer	llvm mlir/lib/Transforms/Canonicalizer.cpp + GreedyPatternRewriteDriver.cpp (the IE fold/canonicalization hooks — see HOOK_GAPS for the unwired surface)
+IE	177	gap	IE.mem-permute-processing	dialect/IE/transforms/factories/mem_permute_processing_pipeline_strategy_getter.cpp + passes/convert_mem_permute_to_op.cpp (MemPermuteProcessing :333-341; ROUND-3 FINDING: the reference enters the tail (member 262) with MemPermute 6 + PermuteCast 31 vs our 25 + 6 — the population difference is created UPSTREAM at member 232 (ConvertBatchedLayerTo1N's +34 transposes, the corrected gap above), so translating the tail cannot close the composition gate until the batch-transformation root lands)
+IE	178	gap	IE.optimize-view-like-ops	dialect/IE/transforms/pipelines.cpp:24-28 (remove-view-like-ops-chain, CSE, uniquify-similar-ops)
+IE	179	gap	IE.optimize-slice-op	dialect/IE/transforms/pipelines.cpp:48-57
+IE	180	gap	IE.dimension-alignment	dialect/IE/transforms/pipelines.cpp:33-44 (AlignDimensionsForDPU, AdjustInputShape-2nd site, canonicalizer, THE 3RD propagate-affine-reshape site :39, OptimizeSliceExpand, canonicalizer)
+IE	181	gap	IE.final-transformation	NPU40XX/dialect/IE/transforms/pipelines.cpp:121-140 (adapt-odu-permute, fuse-inefficient-tile-for-add, optimize-identity-pool, propagate-shape-cast/permute-cast)
+IE	182	gap	Shave.apply-external-kernel-configs	dialect/Shave/transforms/passes/apply_external_kernel_configs.cpp (no custom kernels)
+IE	183	gap	IE.<remaining-stages>	NPU40XX/dialect/IE/transforms/pipelines.cpp:289+ (ShaveCodeGen wave 7, the log/dump/locverif tails)
+LowerIE2VPU	0	gap	ConvertDynamicQuantToVPUNCE	conversion/passes/IE2VPU/convert_dynamic_quant_to_vpu_nce.cpp (139 l)
+LowerIE2VPU	1	translated	ConvertIEToVPUNCE	conversion/passes/IE2VPU/convert_IE_to_VPU_NCE.cpp:830-870 + NPU37XX/conversion/impl/convert_IE_to_VPU_NCE_strategy.cpp:24-86
+LowerIE2VPU	2	translated	ConvertLayers2VPU	conversion/passes/IE2VPU/convert_layers_to_VPU.cpp:881-955
+LowerIE2VPU	3	translated	mlir.canonicalizer	llvm mlir/lib/Transforms/Canonicalizer.cpp + GreedyPatternRewriteDriver.cpp (the IE fold/canonicalization hooks — see HOOK_GAPS for the unwired surface)
+VPU	0	noop-proven	Shave.MaterializeScratchBuffers	dialect/Shave/transforms/passes/materialize_scratch_buffers.cpp:118-120 — walks Shave::ExternalKernelOp
+VPU	1	noop-proven	Shave.HandleExternalKernelTilingRequirements	dialect/Shave/transforms/passes/handle_external_kernel_tiling_requirements.cpp — external kernels only
+VPU	2	noop-proven	VPU.ConcatRepeatingBlocksOutlining	dialect/VPU/transforms/passes/concat_repeating_blocks_outlining.cpp (813 l) — Concat-input repeating blocks
+VPU	3	translated	mlir.canonicalizer	the mlir canonicalizer slots of NPU40XX/dialect/VPU/transforms/pipelines.cpp (:112, :121, :164, :167, :173 + the sub-pipeline slots) over VPU IR
+VPU	4	translated	VPU.ConvertOpToDMAForPerformantExecution	dialect/VPU/transforms/passes/convert_op_to_dma_for_performant_execution.cpp:655-675
+VPU	5	translated	VPU.MoveConvertAroundViewLikeOps	dialect/VPU/transforms/passes/move_convert_around_viewlike_ops.cpp:30-170
+VPU	6	noop-proven	VPU.AdjustForOptimizedLayers	dialect/VPU/transforms/passes/adjust_for_optimized_layers.cpp (941 l) — patterns root at VPU.SoftMax (:99), VPU.Multiply (:369) and AdjustShapeForUnaryMultiShave<Gelu/Convert/Swish> (:914-916, the multi-shave shape adjustment :240-275/:286-343); the pass-created Converts decline the adjustment (not 4D, or the highest non-trivial dim already carries the full tensor); DUMP-PROVEN no-op on gqa-rot post-DMA
+VPU	7	noop-proven	VPU.DetectionOutputDecomposition	dialect/VPU/transforms/passes/detection_output_decomposition.cpp:168 — VPU.DetectionOutputOp
+VPU	8	noop-proven	VPU.SplitRealDFTOps	dialect/VPU/transforms/passes/split_real_dft_ops.cpp:102-171,248-249 — VPU.RDFT/IRDFT/DFT/IDFT
+VPU	9	noop-proven	VPU.AdjustLSTMCellInputs	dialect/VPU/transforms/passes/adjust_lstmcell_inputs.cpp:35 — VPU.LSTMCellOp
+VPU	10	translated	mlir.canonicalizer	the mlir canonicalizer slots of NPU40XX/dialect/VPU/transforms/pipelines.cpp (:112, :121, :164, :167, :173 + the sub-pipeline slots) over VPU IR
+VPU	11	noop-proven	VPU.SplitSEOps	dialect/VPU/transforms/passes/split_se_ops.cpp:62,198 — VPU.InterpolateOp / VPU.RollOp roots
+VPU	12	noop-proven	VPU.LowerOpsToSENCE	dialect/VPU/transforms/passes/lower_ops_to_se_nce.cpp:217,401,669,934,1100 — Interpolate/TransposedConvolution/GroupConvolution/Pad/Roll roots
+VPU	13	noop-proven	VPU.FuseConvert	dialect/VPU/transforms/passes/fuse_convert.cpp:31,96 — FuseD2sConvertRewrite roots at a VPU.Convert with a VPU.DepthToSpace input; FuseScalesConvertToGroupQuantCorrectionRewrite roots at VPU.GroupQuantCorrection (the pass-created Converts have Reshape producers)
+VPU	14	translated	VPU.EnsureNCEOpsSizeRequirements#1	dialect/VPU/transforms/pipelines.cpp:130-133 -> ensure_nce_ops_size_requirements.cpp:802-1069
+VPU	15	noop-proven	VPU.OptimizeConcat#1	dialect/VPU/transforms/passes/optimize_concat.cpp (752 l) — VPU.ConcatOp
+VPU	16	translated	VPU.SparsifyWeights	dialect/VPU/transforms/passes/sparsify_weights.cpp:111-403
+VPU	17	translated	VPU.RecomputeSparsityPtrs	dialect/VPU/transforms/passes/recompute_sparsity_ptrs.cpp:44-127
+VPU	18	noop-proven	VPU.WrapOpsInSparsifyDesparsifyPairs	dialect/VPU/transforms/passes/wrap_ops_in_sparsify_desparsify.cpp:146-156 — acts only on SparseOpInterface ops whose operand/result is ALREADY a VPU.SparseTensorType
+VPU	19	noop-proven	VPU.OptimizeSparsifyDesparsifyPairs	dialect/VPU/transforms/passes/optimize_sparsify_desparsify_pairs.cpp — Sparsify/Desparsify op pairs
+VPU	20	noop-proven	VPU.FuseSparsityOps	dialect/VPU/transforms/passes/fuse_sparsity_ops.cpp — Sparsify/Desparsify forms
+VPU	21	noop-proven	VPU.OptimizeSparsityOps	dialect/VPU/transforms/passes/optimize_sparsity_ops.cpp — sparse-typed ops
+VPU	22	noop-proven	VPU.AddSparsityMapToSparseActivations	dialect/VPU/transforms/passes/add_sparsity_map_to_sparse_activations.cpp — sparse activations
+VPU	23	translated	mlir.canonicalizer	the mlir canonicalizer slots of NPU40XX/dialect/VPU/transforms/pipelines.cpp (:112, :121, :164, :167, :173 + the sub-pipeline slots) over VPU IR
+VPU	24	noop-proven	VPU.LowerSparsityOps	dialect/VPU/transforms/passes/lower_sparsity_ops.cpp — VPU.Sparsify/Desparsify lowering
+VPU	25	noop-proven	VPU.AddExplicitPaddingBeforeNCEPermute	dialect/VPU/transforms/passes/add_explicit_padding_before_nce_permute.cpp — VPU.NCEPermute
+VPU	26	translated	VPU.DetectInPlaceEltwise	dialect/VPU/transforms/passes/detect_in_place_eltwise.cpp:30-137
+VPU	27	noop-proven	VPU.CostModelAnalysisConstruct	dialect/VPU/transforms/passes/cost_model_analysis_construct.cpp:36-51 — constructs the cached CostModelAnalysis/LayerCostModelAnalysis; NO IR mutation
+VPU	28	noop-proven	VPU.DecomposeMVN	dialect/VPU/transforms/passes/decompose_mvn.cpp:114 — VPU.MVNOp
+VPU	29	noop-proven	VPU.MultiClusterStrategyAssignment	dialect/VPU/transforms/passes/multi_cluster_strategy_assignment.cpp:93-95 — `if (tileOp.getCount() < 2) return;` and the oracle device descriptor configures ONE tile (model_preprocessor.cpp:138-153)
+VPU	30	noop-proven	VPU.ConvertNCEInterpolateToDW	dialect/VPU/transforms/passes/convert_nce_interpolate_to_dw.cpp — VPU.NCEInterpolate
+VPU	31	noop-proven	VPU.ManualStrategyUtils#1	dialect/VPU/transforms/passes/manual_strategy_utils.cpp — write/read-strategy/dump flags all false in the golden config ⇒ nothing to do
+VPU	32	noop-proven	VPU.SplitGRUSequence	dialect/VPU/transforms/passes/split_gru_sequence.cpp:108 — VPU.GRUSequenceOp
+VPU	33	noop-proven	VPU.ApplyTilingMVN1Sum	dialect/VPU/transforms/passes/apply_tiling_mvn1sum.cpp:220,265 — VPU.MVN1SumOp
+VPU	34	noop-proven	VPU.TileLSTMSequence	dialect/VPU/transforms/passes/tile_lstm_sequence.cpp:39 — VPU.LSTMSequenceOp
+VPU	35	translated	VPU.EnsureNCEOpsSizeRequirements#2	NPU40XX/dialect/VPU/transforms/pipelines.cpp:36-40 -> ensure_nce_ops_size_requirements.cpp:802-1069
+VPU	36	noop-proven	VPU.OptimizeConcat#2	NPU40XX/dialect/VPU/transforms/pipelines.cpp:41 — VPU.ConcatOp
+VPU	37	noop-proven	VPU.FlashSDPATiling	dialect/VPU/transforms/passes/flash_sdpa_tiling.cpp (1222 l) — VPU.SDPA ops
+VPU	38	translated	VPU.TilingStrategyAssignment	dialect/VPU/transforms/passes/tiling_strategy_assignment.cpp:180-313
+VPU	39	noop-proven	VPU.ConvolutionSplitOverInputChannel	dialect/VPU/transforms/passes/convolution_split_over_input_channel.cpp:47,:137-170 — roots on VPU.NCE.Convolution only; skips ops without tilingStrategy (:163-170) and sparsified input/filter (:157-162) — both declines hold (TSA no-op + the corpus's sparsified/NCE conv forms)
+VPU	40	noop-proven	VPU.WrapVerticalFusionRegion	dialect/VPU/transforms/passes/vertical_fusion/wrap_vpu_ops_in_vertical_fusion.cpp + utils/vertical_fusion/v1/wrap_vf_rewriter.cpp:13-42 — the wrap+merge+unroll family NETS to identity when no VFPatternMatcher root exists (Dequantize/SoftMax/SDPA chains, vf_pattern_matcher.cpp:31-34); dump-proven on all five corpus entries
+VPU	41	noop-proven	VPU.ManualStrategyUtils#2	dialect/VPU/transforms/pipelines.cpp:295-297 — flags all false
+VPU	42	translated	VPU.MoveViewOpsToVerticalFusion	dialect/VPU/transforms/passes/vertical_fusion/move_view_ops_to_vf.cpp:45-67 + utils/vertical_fusion/v1/move_view_ops_rewriter.cpp:19-82
+VPU	43	noop-proven	VPU.MergeVfSubgraphs	dialect/VPU/transforms/passes/vertical_fusion/merge_vertical_fusion_subgraphs.cpp — VPU.VerticalFusion regions
+VPU	44	translated	VPU.EfficientIROrder	dialect/VPU/transforms/passes/efficient_ir_order.cpp:475-512 + dialect/VPU/utils/reorder_ir_utils.cpp:31-108
+VPU	45	noop-proven	VPU.UnrollUnusedVerticalFusionRegion	dialect/VPU/transforms/passes/vertical_fusion/unroll_unused_vertical_fusion.cpp — VPU.VerticalFusion regions
+VPU	46	noop-proven	VPU.ManualStrategyUtils#3	dialect/VPU/transforms/pipelines.cpp:305-307 — flags all false
+VPU	47	noop-proven	VPU.VerticalFusionOutlining	dialect/VPU/transforms/passes/vertical_fusion/vertical_fusion_outlining.cpp — VPU.VerticalFusion regions
+VPU	48	translated	mlir.canonicalizer	the mlir canonicalizer slots of NPU40XX/dialect/VPU/transforms/pipelines.cpp (:112, :121, :164, :167, :173 + the sub-pipeline slots) over VPU IR
+VPU	49	noop-proven	VPU.VfTiling	dialect/VPU/transforms/passes/vertical_fusion/vertical_fusion_tiling.cpp — VPU.VerticalFusion regions
+VPU	50	translated	mlir.canonicalizer	the mlir canonicalizer slots of NPU40XX/dialect/VPU/transforms/pipelines.cpp (:112, :121, :164, :167, :173 + the sub-pipeline slots) over VPU IR
+VPU	51	translated	VPU.OutputPipelineTiling	dialect/VPU/transforms/passes/output_pipeline_tiling.cpp:152-262
+VPU	52	noop-proven	VPU.ManualStrategyUtils#4	dialect/VPU/transforms/pipelines.cpp:213-216 — the outputPipelining-context variant, flags all false
+VPU	53	translated	VPU.ApplyTiling	dialect/VPU/transforms/passes/apply_tiling.cpp
+VPU	54	translated	mlir.canonicalizer	the mlir canonicalizer slots of NPU40XX/dialect/VPU/transforms/pipelines.cpp (:112, :121, :164, :167, :173 + the sub-pipeline slots) over VPU IR
+VPU	55	noop-proven	VPU.CorrectStorageElementTableSeSizeForSEPDWConv	dialect/VPU/transforms/passes/correct_storage_element_table_sesize_for_sep_dwconv.cpp:35 — VPU.StorageElementTableOp
+VPU	56	noop-proven	VPU.BoundedTensorsToDynamicDimsMask	dialect/VPU/transforms/passes/dynamic_tensor_bounds_to_static_shape.cpp:52-66 — walks VPU::BoundsRepresentationInterface ops (the dynamic-dims representation; none in a static-shape compile)
+VPU	57	noop-proven	VPU.MakeOpsWithDistributedTensor	dialect/VPU/transforms/passes/make_ops_with_distributed_tensor.cpp:76-79 — the walk body requires a multiClusterStrategy attr; MultiClusterStrategyAssignment is a 1-tile no-op so no op carries one
+VPU	58	noop-proven	VPU.ComputeInterpolateCoordinates	dialect/VPU/transforms/passes/compute_interpolate_coordinates.cpp — VPU.Interpolate
+VPU	59	noop-proven	VPU.MakeDistributedCopies	dialect/VPU/transforms/passes/make_distributed_copies.cpp — VPU.Copy feeding distributed-typed users; no distributed types exist while MC assignment is a 1-tile no-op
+VPU	60	noop-proven	VPU.AdjustDistributedTensorAroundOps	dialect/VPU/transforms/passes/adjust_distributed_tensor_type_around_ops.cpp — distributed-typed operands/results
+VPU	61	noop-proven	VPU.DynamicDimsMaskToBoundedTensors	dialect/VPU/transforms/passes/dynamic_tensor_bounds_to_static_shape.cpp (the inverse member) — dynamic-dims-mask types
+VPU	62	translated	VPU.AdjustMemorySpace	dialect/VPU/transforms/passes/adjust_memory_space.cpp:104-183
+VPU	63	noop-proven	VPU.OptimizeSharedInputCopyForConcat	dialect/VPU/transforms/passes/optimize_shared_input_copy_for_concat.cpp:87 — VPU.ConcatOp
+VPU	64	noop-proven	VPU.OptimizeConcat#3	NPU40XX/dialect/VPU/transforms/pipelines.cpp:163 — VPU.ConcatOp
+VPU	65	translated	mlir.canonicalizer	the mlir canonicalizer slots of NPU40XX/dialect/VPU/transforms/pipelines.cpp (:112, :121, :164, :167, :173 + the sub-pipeline slots) over VPU IR
+VPU	66	noop-proven	VPU.CMXConcat	dialect/VPU/transforms/passes/cmx_concat.cpp:1628 — walks VPU.ConcatOp
+VPU	67	translated	mlir.canonicalizer	the mlir canonicalizer slots of NPU40XX/dialect/VPU/transforms/pipelines.cpp (:112, :121, :164, :167, :173 + the sub-pipeline slots) over VPU IR
+VPU	68	noop-proven	VPU.MoveReflectPadToCMX	dialect/VPU/transforms/passes/move_reflect_pad_to_cmx.cpp:365 — walks VPU.ConcatOp (reflect-pad concat patterns)
+VPU	69	noop-proven	VPU.MoveTensorOpsToCMX	dialect/VPU/transforms/passes/move_tensor_ops_to_cmx.cpp:44-75 — BOTH walks root at mlir tensor-dialect ops (the NCE arm requires the input Copy's producer to be a tensor::PadOp :53-56; the second walk roots at tensor::InsertSliceOp :66) — the substrate has no tensor-dialect ops, and AdjustMemorySpace's CMX copies always have layer-op producers
+VPU	70	translated	VPU.SplitNCEOpsOntoWorkloads	dialect/VPU/transforms/passes/split_nce_ops_onto_workloads.cpp:182-227 + dialect/VPU/utils/workload_split_utils.cpp:200-260
+VPU	71	translated	VPU.CorrectNCEWorkloads	dialect/VPU/transforms/passes/correct_nce_workloads.cpp:39-48 + dialect/VPU/interfaces/workload_splitter.cpp:34-139 (correctInvalidWorkload, the depthwise arm)
+VPU	72	translated	VPU.ComputeNCEInputWorkloads	dialect/VPU/transforms/passes/compute_nce_ops_input_workload.cpp + dialect/VPU/utils/workload_split_utils.cpp:912-1042
+VPU	73	noop-proven	VPU.ShiftOutputWorkloadsForHalo	dialect/VPU/transforms/passes/shift_output_workloads_for_halo.cpp:113-123 — the walk body returns early unless the result is DistributedTypeInterface-typed (the halo correction is a multi-cluster form); no distributed types exist at 1 tile
+VPU	74	translated	mlir.canonicalizer	the mlir canonicalizer slots of NPU40XX/dialect/VPU/transforms/pipelines.cpp (:112, :121, :164, :167, :173 + the sub-pipeline slots) over VPU IR
+VPU	75	noop-proven	VPU.AdjustDynamicOpsBeforeBufferization	conversion/passes/VPU2VPUIP/adjust_dynamic_ops_before_bufferization.cpp:35 — VPU.UnsqueezeOp pattern (dynamic-shape forms)
+VPU	76	noop-proven	VPU.LegalizeDynamicShapeConcatForSWLayers	dialect/VPU/transforms/passes/legalize_dynamic_shape_concat_for_sw_layers.cpp:23,95 — VPU.ConcatOp (dynamic shapes)
+VPU	77	noop-proven	Shave.ExternalKernelMemSpaceAdjustment	dialect/Shave/transforms/passes/external_kernel_mem_space_adjustment.cpp — external kernels only
+VPU	78	translated	VPU.AdjustMemorySpaceForSHVOps	dialect/VPU/transforms/passes/adjust_memory_space_for_shv_ops.cpp:57-89
+VPU	79	noop-proven	VPU.OutlineEntireMainContent	dialect/VPU/transforms/passes/outline_entire_main_content.cpp:74-79 — early return unless main mixes func.call and non-call ops; the 40XX lit test fires it on call-carrying mains (default ON, corrected vs the wave-6 assumption)
+LowerVPU2VPUIP	0	translated	OneShotBufferizeVPU2VPUIP	conversion/passes/VPU2VPUIP/one_shot_bufferize_VPU_to_VPUIP.cpp:41-51 + the bufferizeOp overloads (bufferize_vpu_ops_interface.cpp / bufferize_sw_ops_interface.cpp)
+LowerVPU2VPUIP	1	gap	VPUIP.UngroupBoundedBuffersAsFuncArgs	dialect/VPUIP/transforms/passes/ungroup_bounded_buffers_as_func_args.cpp — derivable corpus no-op (no bounded buffers on static-shape corpus IR)
+LowerVPU2VPUIP	2	gap	VPUIP.ConvertDynamicMemrefsToBoundedBuffers	dialect/VPUIP/transforms/passes/convert_dynamic_memrefs_to_bounded_buffers.cpp — derivable corpus no-op (no dynamic memrefs on corpus IR)
+LowerVPU2VPUIP	3	translated	AddBuffersForNetResults	conversion/passes/VPU2VPUIP/add_buffers_for_net_results.cpp:63-105 + dialect/VPUIP/utils/allocate_buffers_for_net_results.cpp:34-125
+LowerVPU2VPUIP	4	translated	mlir.canonicalizer	llvm mlir/lib/Transforms/Canonicalizer.cpp + GreedyPatternRewriteDriver.cpp (the IE fold/canonicalization hooks — see HOOK_GAPS for the unwired surface)
+LowerVPU2VPUIP	5	gap	VPUIP.UngroupBoundedBuffers	dialect/VPUIP/transforms/passes/ungroup_bounded_buffers.cpp — derivable corpus no-op (no bounded buffers on corpus IR)
+LowerVPU2VPUIP	6	translated	mlir.canonicalizer	llvm mlir/lib/Transforms/Canonicalizer.cpp + GreedyPatternRewriteDriver.cpp (the IE fold/canonicalization hooks — see HOOK_GAPS for the unwired surface)
+VPUIP	0	noop-analysis	VPU.CostModelAnalysisConstruct	dialect/VPU/transforms/passes/cost_model_analysis.cpp
+VPUIP	1	translated	VPUIP.TileActShaveKernelTask	dialect/VPUIP/transforms/passes/tile_act_shave_kernel_task.cpp:3345-3362
+VPUIP	2	translated	VPUIP.MovePureViewOpBeforeCopy	dialect/VPUIP/transforms/passes/move_pure_view_op_before_copy.cpp:122-236 + :434-511 (MoveViewOpToTheFrontOfCopy + MoveSubviewToTheFrontOfCopy, the greedy fixpoint)
+VPUIP	3	noop-root-absent	VPUIP.WrapWithPermuteAsNNDMA	dialect/VPUIP/transforms/passes/wrap_with_permute_as_nn_dma.cpp
+VPUIP	4	noop-root-absent	VPUIP.OptimizeExpandSubview	dialect/VPUIP/transforms/passes/optimize_expand_subview.cpp
+VPUIP	5	translated	VPUIP.ConvertExpand	dialect/VPUIP/transforms/passes/convert_expand.cpp:373-436 (safeRunOnFunc) + :126-172 (applyPadding)
+VPUIP	6	translated	mlir.canonicalizer	llvm mlir/lib/Transforms/Canonicalizer.cpp + GreedyPatternRewriteDriver.cpp (the IE fold/canonicalization hooks — see HOOK_GAPS for the unwired surface)
+VPUIP	7	noop-root-absent	VPUIP.ConvertEltwiseToInPlace	dialect/VPUIP/transforms/passes/convert_eltwise_to_in_place.cpp
+VPUIP	8	gap	VPUIP.SetMemorySpace	dialect/VPUIP/transforms/passes/set_memory_space.cpp
+VPUIP	9	gap	VPUIP.ComputeSEBasePtrs	dialect/VPUIP/transforms/passes/compute_se_base_ptrs.cpp — enableSEPtrsOperations=true (NPU40XX default); corpus no-op (no SE tables)
+VPUIP	10	gap	VPUIP.ConvertSETablesToConstants	dialect/VPUIP/transforms/passes/convert_se_tables_to_constants.cpp — enableSEPtrsOperations=true; corpus no-op (no SE tables)
+VPUIP	11	translated	VPUIP.PropagateSparsityCompression	dialect/VPUIP/transforms/passes/propagate_compression_scheme.cpp:97-127 (safeRunOnFunc + propagateDownSparsityCompression :80-95)
+VPUIP	12	translated	VPUIP.UngroupBufferSectionRewriterExecutor	dialect/VPUIP/transforms/rewriters/ungroup_sparse_buffers.cpp:75-137 (RemoveGroupUngroupRewriter — the ungroup-sparse-buffer strategy the UngroupBufferSectionRewriterExecutor runs, pipelines.cpp:83-87)
+VPUIP	13	gap	VPUIP.OptimizeDMACopies	dialect/VPUIP/transforms/passes/optimize_dma_copies.cpp
+VPUIP	14	translated	VPUIP.OptimizeCopies	dialect/VPUIP/transforms/passes/optimize_copies.cpp:341-399 (RemoveUnusedCopyOp) + :401-726 (CopyOpSequence, the non-distributed reduce arm :532-538) + :970-1179 (CMXToCMXCopy, the simple no-SubView arm :1163-1175)
+VPUIP	15	noop-root-absent	VPUIP.OptimizeConcatViewCopies	dialect/VPUIP/transforms/passes/optimize_concat_view_copies.cpp
+VPUIP	16	noop-root-absent	VPUIP.FuseDDRCopiesIntoConcats	dialect/VPUIP/transforms/passes/fuse_ddr_copies_into_concats.cpp
+VPUIP	17	translated	VPUIP.OptimizeParallelCopies	dialect/VPUIP/transforms/passes/optimize_parallel_copies.cpp (1461 l) — ParallelCopiesRewriter's ParentOp->CopyOp sibling fusion (the zdec2 8-vs-2 cos/sin copy owner)
+VPUIP	18	noop-root-absent	VPUIP.OptimizeSubviewCopies	dialect/VPUIP/transforms/passes/optimize_subview_copies.cpp
+VPUIP	19	translated	VPUIP.FuseLastCopy	dialect/VPUIP/transforms/passes/fuse_last_copy.cpp (343 l) — the copy-fusion family member that folds the pre-fusion output chain (the ncebuf +1-barrier owner)
+VPUIP	20	noop-root-absent	VPUIP.OptimizeTileOpAsNNDMA	dialect/VPUIP/transforms/passes/optimize_tile_op_as_nn_dma.cpp
+VPUIP	21	noop-root-absent	VPUIP.ConvertDynamicReshapeToInPlace	dialect/VPUIP/transforms/passes/convert_dynamic_reshape_to_in_place.cpp
+VPUIP	22	noop-root-absent	VPUIP.InsertCopyForEltwiseInPlaceInput	dialect/VPUIP/transforms/passes/insert_copy_for_eltwise_in_place_input.cpp
+VPUIP	23	translated	VPUIP.OptimizeConvertDMAOp	dialect/VPUIP/transforms/passes/optimize_convert_dma.cpp:76-166 (ConvertDMAViewLikeCopy)
+VPUIP	24	translated	VPUIP.ConvertToDMA	dialect/VPUIP/transforms/passes/convert_to_dma.cpp:1002-1052
+VPUIP	25	translated	VPUIP.AddCopyBetweenSWKernelsAndNetworkIO	dialect/VPUIP/transforms/passes/add_copy_between_swkernels_and_network_io.cpp:528-602
+VPUIP	26	gap	VPUIP.ConvertVPUIPCopyToSWCopy	dialect/VPUIP/transforms/passes/convert_vpui_copy_to_sw_copy.cpp
+VPUIP	27	gap	VPUIP.CopyOpTiling	dialect/VPUIP/transforms/passes/copy_op_tiling.cpp
+VPUIP	28	translated	mlir.canonicalizer	llvm mlir/lib/Transforms/Canonicalizer.cpp + GreedyPatternRewriteDriver.cpp (the IE fold/canonicalization hooks — see HOOK_GAPS for the unwired surface)
+VPUIP	29	noop-root-absent	VPUIP.ConvWeightsCompression	dialect/VPUIP/transforms/passes/conv_weights_compression.cpp
+VPUIP	30	gap	VPUIP.ComputeSESizes	dialect/VPUIP/transforms/passes/compute_se_sizes.cpp (onlyInputsConcatOverC=true) — act sparsity auto=enabled; corpus no-op (no SE forms)
+VPUIP	31	translated	VPUIP.FuseConstants	dialect/VPUIP/transforms/passes/fuse_constants.cpp:175-246 (matchAndRewrite + getInputsInFusingOrder :125-173 + getFusedConstantType :177-206 + replaceConstantsWithFusedConstant :56-79)
+VPUIP	32	translated	VPUIP.Swizzling	dialect/VPUIP/transforms/passes/swizzling.cpp (corpus-scoped: the activation arm — enableActivationSwizzling defaults TRUE on NPU40XX, the config correction; the weights arm declines on fused consts, the eltwise matching loop is the corpus-unreached surface)
+VPUIP	33	gap	VPUIP.LegalizeRepeatingFuncCalls	dialect/VPUIP/transforms/passes/legalize_repeating_func_calls.cpp — runs for the default (see note); corpus no-op (no func.call ops)
+VPUIP	34	translated	mlir.canonicalizer	llvm mlir/lib/Transforms/Canonicalizer.cpp + GreedyPatternRewriteDriver.cpp (the IE fold/canonicalization hooks — see HOOK_GAPS for the unwired surface)
+VPUIP	35	translated	VPUIP.ConvertTransferOpsToDMAs	dialect/VPUIP/transforms/passes/convert_copy_to_DMA.cpp:101-142
+VPUIP	36	gap	VPUIP.LegalizeStridedDMAs	dialect/VPUIP/transforms/passes/legalize_strided_dmas.cpp
+VPUIP	37	translated	Core.MoveDeclarationsToTop	dialect/core/transforms/passes/move_declarations_to_top.cpp:33-40 + core/utils/declaration_utils.cpp:12-32
+VPUIP	38	translated	VPUIP.WrapIntoAsyncRegions	dialect/VPUIP/transforms/passes/async_scheduling/wrap_into_async_regions.cpp:34-103
+VPUIP	39	translated	VPUIP.MoveViewOpsIntoAsyncRegions	dialect/VPUIP/transforms/passes/async_scheduling/move_view_ops_into_async_regions.cpp:20-95
+VPUIP	40	translated	VPUIP.MoveWaitResultToAsyncBlockArgs	dialect/VPUIP/transforms/passes/async_scheduling/move_wait_result_to_async_block_args.cpp:19-108
+VPUIP	41	translated	VPUIP.CalculateAsyncRegionCycleCost	dialect/VPUIP/transforms/passes/calculate_async_region_cycle_cost.cpp (57 l) — the VPUNN cycleCost values pinned from the reference's own FA-boundary dump + LOG_TRACE run-1 (the libvpu_cost_model HONEST BOUNDARY)
+VPUIP	42	translated	VPUIP.FeasibleAllocation	dialect/VPUIP/transforms/passes/feasible_allocation.cpp (corpus-scoped: the two-run FeasibleMemoryScheduler + PrefetchDataOps driver; the spilling arms are the recorded corpus-unreached surface)
+VPUIP	43	noop-analysis	VPUIP.QueryArgsAllocationAnalysis	dialect/VPUIP/transforms/passes/query_args_allocation_analysis.cpp
+VPUIP	44	translated	VPUIP.StaticAllocationDDR	dialect/VPUIP/transforms/passes/static_allocation.cpp (the DDR variant, NPU40XX/dialect/VPUIP/transforms/pipelines.cpp:50-52)
+VPUIP	45	translated	VPUIP.OptimizeAsyncDeps	dialect/VPUIP/transforms/passes/async_scheduling/optimize_async_deps.cpp:34-41
+VPUIP	46	translated	VPUIP.PatchWeightsTable	dialect/VPUIP/transforms/passes/patch_weights_table.cpp:100-134 + dialect/const/attributes/relocate_weights_table.cpp:223-375 (the relocateWeightsTablePointers transform)
+VPUIP	47	gap	VPUIP.AddSwKernelCacheHandlingOps	dialect/VPUIP/transforms/passes/add_sw_kernel_cache_handling_ops.cpp
+VPUIP	48	gap	VPUIP.BreakDataFlow	dialect/VPUIP/transforms/passes/break_data_flow.cpp
+VPUIP	49	gap	VPUIP.ConvertAllocationsToDeclarations	dialect/VPUIP/transforms/passes/convert_allocations_to_declarations.cpp
+VPUIP	50	gap	VPUIP.LinearizeCallOps	dialect/VPUIP/transforms/passes/linearize_call_ops.cpp
+VPUIP	51	translated	VPUIP.ConvertAsyncOpsToTasks	dialect/VPUIP/transforms/passes/convert_async_ops_to_tasks.cpp:19-231
+VPUIP	52	translated	mlir.canonicalizer	mlir canonicalizer at pipelines.cpp:41-43/:46 — the substrate CanonicalizerPass + the trivially-dead erasure over the VPURT Pure declarations (DeclareVirtualBarrier/DeclareBuffer, ops.td:69-76/128-135; the wave-11 unused-barrier fix)
+VPUIP	53	gap	VPUIP.ConvertFuncArgsToDeclarations	dialect/VPUIP/transforms/passes/convert_func_args_to_declarations.cpp
+VPUIP	54	gap	VPUIP.ConvertViewOpsToDeclarations	dialect/VPUIP/transforms/passes/convert_view_ops_to_declarations.cpp
+VPUIP	55	translated	mlir.canonicalizer	mlir canonicalizer at pipelines.cpp:41-43/:46 — the substrate CanonicalizerPass + the trivially-dead erasure over the VPURT Pure declarations (DeclareVirtualBarrier/DeclareBuffer, ops.td:69-76/128-135; the wave-11 unused-barrier fix)
+VPUIP	56	translated	Core.MoveDeclarationsToTop	dialect/core/transforms/passes/move_declarations_to_top.cpp:33-40 + core/utils/declaration_utils.cpp:12-32
+VPUIP	57	gap	VPUIP.AssignShvLogicalTaskIndex	dialect/VPUIP/transforms/passes/assign_shv_logical_task_index.cpp
+VPUIP	58	translated	VPUIP.UnrollSwKernel	dialect/VPUIP/transforms/passes/unroll_sw_kernel.cpp
+VPUIP	59	noop-root-absent	VPUIP.UnrollDistributedOps	dialect/VPUIP/transforms/passes/unroll_distributed_ops.cpp
+VPUIP	60	noop-root-absent	VPUIP.BatchMatMulToMatMul	dialect/VPUIP/transforms/passes/batch_matmul_to_matmul.cpp
+VPUIP	61	gap	VPUIP.DetectDMASplitCandidate	dialect/VPUIP/transforms/passes/detect_dma_split_candidate.cpp
+VPUIP	62	gap	VPUIP.NNDMATiling	dialect/VPUIP/transforms/passes/nn_dma_tiling.cpp
+VPUIP	63	noop-root-absent	VPUIP.SegmentHalos	dialect/VPUIP/transforms/passes/segment_halos.cpp
+VPUIP	64	noop-root-absent	VPUIP.ComputeHaloRegionForDPUTaskOp	dialect/VPUIP/transforms/passes/compute_halo_region_for_dpu_task_op.cpp
+VPUIP	65	translated	VPUIP.FlattenSparseWeightsTypes	dialect/VPUIP/transforms/passes/flatten_sparse_weights_types.cpp:33-158 (setDenseWeightsOperandType + compressConstWeightsType + flattenShapes)
+VPUIP	66	gap	VPUIP.ComputeSESizes	dialect/VPUIP/transforms/passes/compute_se_sizes.cpp (onlyInputsConcatOverC=false, the second NPU40XX slot) — corpus no-op (no SE forms)
+VPUIP	67	gap	VPUIP.AdjustInputDataForExplicitSETable	dialect/VPUIP/transforms/passes/adjust_input_data_for_explicit_se_table.cpp — enableSEPtrsOperations=true; corpus no-op (no SE tables)
+VPUIP	68	noop-analysis	VPUIP.UnrollDMAAnalysis	dialect/VPUIP/transforms/passes/unroll_dma_analysis.cpp
+VPUIP	69	noop-root-absent	VPUIP.UnrollDepthToSpaceDMA	dialect/VPUIP/transforms/passes/unroll_depth_to_space_dma.cpp
+VPUIP	70	noop-root-absent	VPUIP.UnrollSpaceToDepthDMA	dialect/VPUIP/transforms/passes/unroll_space_to_depth_dma.cpp
+VPUIP	71	noop-root-absent	VPUIP.UnrollPermuteDMA	dialect/VPUIP/transforms/passes/unroll_permute_dma.cpp
+VPUIP	72	noop-root-absent	VPUIP.UnrollUpsamplingDMA	dialect/VPUIP/transforms/passes/unroll_upsampling_dma.cpp
+VPUIP	73	noop-root-absent	VPUIP.UnrollExpandDMA	dialect/VPUIP/transforms/passes/unroll_expand_dma.cpp
+VPUIP	74	noop-root-absent	VPUIP.UnrollPerAxisTileDMA	dialect/VPUIP/transforms/passes/unroll_per_axis_tile_dma.cpp
+VPUIP	75	noop-root-absent	VPUIP.UnrollGatherDMA	dialect/VPUIP/transforms/passes/unroll_gather_dma.cpp
+VPUIP	76	noop-analysis	VPUIP.InvalidateUnrollDMAAnalysis	dialect/VPUIP/transforms/passes/unroll_dma_analysis.cpp
+VPUIP	77	gap	VPUIP.SplitDMAToBalanceLoad	dialect/VPUIP/transforms/passes/split_dma_to_balance_load.cpp
+VPUIP	78	noop-option-off	IE.RevertTileExecutorNum	dialect/IE/transforms/passes/revert_tile_executor_num.cpp (DebatcherOpReorderingOptions::create returns nullopt for the default — NOT run; recorded as the branch audit)
+VPUIP	79	gap	VPUIP.DispatchedInliner	dialect/VPUIP/transforms/passes/dispatched_inliner.cpp
+VPUIP	80	gap	VPUIP.LegalizeNNDMADimSizes	dialect/VPUIP/transforms/passes/legalize_nn_dma_dim_sizes.cpp
+VPUIP	81	noop-root-absent	VPUIP.SplitLargeInvariants	dialect/VPUIP/transforms/passes/split_large_invariants.cpp
+VPUIP	82	gap	VPURT.SplitControlGraph	dialect/VPURT/transforms/passes/split_control_graph.cpp
+VPUIP	83	translated	VPUIP.BarrierOptimization	dialect/VPUIP/transforms/passes/barrier_optimization.cpp (239 l, corpus-scoped over the translated BarrierInfo core)
+VPUIP	84	gap	VPURT.SimplifySchedule	dialect/VPURT/transforms/passes/simplify_schedule.cpp
+VPUIP	85	gap	VPUIP.AddSwKernelInstructionPrefetch	dialect/VPUIP/transforms/passes/add_sw_kernel_instruction_prefetch.cpp
+VPUIP	86	gap	VPURT.InsertBarrierToMarkTheEndOfDescriptorGroup	dialect/VPURT/transforms/passes/insert_barrier_to_mark_the_end_of_descriptor_group.cpp
+VPUIP	87	translated	VPURT.AddPlaceholderFetchDMAsPWLM	dialect/VPUIP/transforms/passes/add_placeholder_fetch_dmas_pwlm.cpp (481 l) — the compute task-section descriptor-group fetches (the wave-12 named residual)
+VPUIP	88	translated	VPURT.AddFinalBarrier	dialect/VPURT/transforms/passes/add_final_barrier.cpp:37-45 + dialect/VPURT/utils/barrier_legalization_utils.cpp:341-427
+VPUIP	89	translated	VPUIP.AddStartBarrier	dialect/VPUIP/transforms/passes/add_start_barrier.cpp (translated + WIRED, wave 11 — the synthesize arm is the golden-proven form; see the module doc)
+VPUIP	90	translated	VPURT.WlmSplitGraphToPages	dialect/VPURT/transforms/passes/wlm_split_graph_to_pages.cpp + dialect/VPURT/interfaces/barrier_pages_split.cpp (the assignment core) + dialect/VPURT/utils/barrier_legalization_utils.cpp:163-320 (orderExecutionTasksAndBarriers)
+VPUIP	91	translated	VPURT.WlmLegalizeSplitGraphToPages	dialect/VPURT/transforms/passes/wlm_legalize_split_graph_to_pages.cpp (128 l) + the BarrierPagesSplitHandler legalization subset (barrier_pages_split.cpp)
+VPUIP	92	gap	VPUIP.DMAOutOfOrderOptimization	dialect/VPUIP/transforms/passes/dma_out_of_order_optimization.cpp
+VPUIP	93	translated	VPURT.AssignPhysicalBarriers	dialect/VPURT/transforms/passes/assign_physical_barriers.cpp + dialect/VPURT/interfaces/barrier_simulator.cpp (translated: core/barrier_simulator.rs)
+VPUIP	94	translated	VPURT.OptimizeBarriersSlotsUsage	dialect/VPURT/transforms/passes/optimize_barriers_slots_usage.cpp (over core/barrier_info.rs removeRedundantBarrierProducersAndConsumers + core/barrier_simulator.rs)
+VPUIP	95	translated	VPUIP.UpdateSwKernelParams	dialect/VPUIP/transforms/passes/update_sw_kernel_params.cpp:252-263
+VPUIP	96	translated	mlir.canonicalizer	llvm mlir/lib/Transforms/Canonicalizer.cpp + GreedyPatternRewriteDriver.cpp (the IE fold/canonicalization hooks — see HOOK_GAPS for the unwired surface)
+VPUIP	97	translated	VPURT.FindWlmEnqueueBarrierWithPages	dialect/VPURT/transforms/passes/find_wlm_enqueue_barrier_with_pages.cpp + barrier_pages_split.cpp:202-221/3479-3563 (the enqueue core, corpus-scoped)
+VPUIP	98	gap	VPURT.InferenceExecutionAnalysis	dialect/VPURT/transforms/passes/inference_execution_analysis.cpp
+VPUIP	99	noop-analysis	VPU.CostModelAnalysisDestroy	dialect/VPU/transforms/passes/cost_model_analysis.cpp (destroy)
+LowerVPUIP2ELF	0	gap	VPUMI40XX.AddPlatformInfo	dialect/VPUMI40XX/transforms/passes/add_platform_info.cpp
+LowerVPUIP2ELF	1	gap	VPUMI40XX.SetupTaskDescriptorConstraints	dialect/VPUMI40XX/transforms/passes/setup_task_descriptor_constraints.cpp (NPUReg40XX::getTaskDescriptorConstraintsArgs)
+LowerVPUIP2ELF	2	gap	ConvertVPUIP2VPUMI40XX	NPU40XX/conversion/passes/convert_VPUIP2VPUMI40XX.cpp — the register-mapped task lowering
+LowerVPUIP2ELF	3	gap	VPUMI40XX.SetupProfiling	dialect/VPUMI40XX/transforms/passes/setup_profiling.cpp
+LowerVPUIP2ELF	4	translated	mlir.canonicalizer	llvm mlir/lib/Transforms/Canonicalizer.cpp + GreedyPatternRewriteDriver.cpp (the IE fold/canonicalization hooks — see HOOK_GAPS for the unwired surface)
+LowerVPUIP2ELF	5	gap	VPUMI40XX.ReorderMappedInferenceOps	dialect/VPUMI40XX/transforms/passes/reorder_mapped_inference_ops.cpp
+LowerVPUIP2ELF	6	gap	VPUMI40XX.GroupExecutionOps	dialect/VPUMI40XX/transforms/passes/group_execution_ops.cpp
+LowerVPUIP2ELF	7	gap	VPUMI40XX.ConvertFetchDmasToFetchTaskOps	dialect/VPUMI40XX/transforms/passes/convert_fetch_dmas_to_fetch_task_ops.cpp
+LowerVPUIP2ELF	8	gap	VPUMI40XX.ResolveWLMTaskLocation	dialect/VPUMI40XX/transforms/passes/resolve_wlm_task_location.cpp
+LowerVPUIP2ELF	9	gap	VPUMI40XX.UnGroupExecutionOps	dialect/VPUMI40XX/transforms/passes/group_execution_ops.cpp (ungroup)
+LowerVPUIP2ELF	10	gap	VPUMI40XX.PropagateFinalBarrier	dialect/VPUMI40XX/transforms/passes/propagate_final_barrier.cpp
+LowerVPUIP2ELF	11	translated	mlir.canonicalizer	llvm mlir/lib/Transforms/Canonicalizer.cpp + GreedyPatternRewriteDriver.cpp (the IE fold/canonicalization hooks — see HOOK_GAPS for the unwired surface)
+LowerVPUIP2ELF	12	gap	VPUMI40XX.NextSameIdAssignment	dialect/VPUMI40XX/transforms/passes/next_same_id_assignment.cpp
+LowerVPUIP2ELF	13	gap	VPUMI40XX.UnrollFetchTaskOps	dialect/VPUMI40XX/transforms/passes/unroll_fetch_task_ops.cpp
+LowerVPUIP2ELF	14	gap	VPUMI40XX.AddEnqueueOps	dialect/VPUMI40XX/transforms/passes/add_enqueue_ops.cpp
+LowerVPUIP2ELF	15	gap	VPUMI40XX.AddBootstrapBarriers	dialect/VPUMI40XX/transforms/passes/add_bootstrap_barriers.cpp
+LowerVPUIP2ELF	16	gap	VPUMI40XX.AddBootstrapWorkItems	dialect/VPUMI40XX/transforms/passes/add_bootstrap_work_items.cpp
+LowerVPUIP2ELF	17	gap	VPUMI40XX.SplitEnqueueOps	dialect/VPUMI40XX/transforms/passes/split_enqueue_ops.cpp
+LowerVPUIP2ELF	18	gap	VPUMI40XX.UpdateFetchDMAForSkipDMAs	dialect/VPUMI40XX/transforms/passes/update_fetch_dma_for_skip_dmas.cpp
+LowerVPUIP2ELF	19	gap	VPUMI40XX.LinkEnqueueTargets	dialect/VPUMI40XX/transforms/passes/link_enqueue_targets.cpp
+LowerVPUIP2ELF	20	gap	VPUMI40XX.UnrollEnqueueOps	dialect/VPUMI40XX/transforms/passes/unroll_enqueue_ops.cpp
+LowerVPUIP2ELF	21	gap	VPUMI40XX.ReorderMappedInferenceOps	dialect/VPUMI40XX/transforms/passes/reorder_mapped_inference_ops.cpp (second run, :141)
+LowerVPUIP2ELF	22	gap	VPUASM.HoistInputOutputs	dialect/VPUASM/transforms/passes/hoist_input_outputs.cpp
+LowerVPUIP2ELF	23	gap	VPUMI40XX.AddMappedInferenceVersionOp	dialect/VPUMI40XX/transforms/passes/add_mapped_inference_version_op.cpp — NNRT_API_UD2024_44 (11.4.10) pin, NPU40XX/conversion/pipelines.cpp:53-56
+LowerVPUIP2ELF	24	gap	ConvertVPUMI40XX2VPUASM	NPU40XX/conversion/passes/convert_VPUMI40XX2VPUASM.cpp
+LowerVPUIP2ELF	25	gap	VPUASM.AddPerformanceMetricsSection	dialect/VPUASM/transforms/passes/add_performance_metrics_section.cpp
+LowerVPUIP2ELF	26	gap	ELF.AddABIVersion	dialect/ELF/transforms/passes/add_abi_version.cpp
+LowerVPUIP2ELF	27	gap	ELF.AddELFSymbolTable	dialect/ELF/transforms/passes/add_elf_symbol_table.cpp — drives the 1:1 writer's symbol tables (wave-0 round-trip proved the container)
+LowerVPUIP2ELF	28	gap	ELF.FinalizeSkipDmaChains	dialect/ELF/transforms/passes/finalize_skip_dma_chains.cpp
+LowerVPUIP2ELF	29	gap	ELF.SetEntryPoint	dialect/ELF/transforms/passes/set_entry_point.cpp
+LowerVPUIP2ELF	30	gap	ELF.AddNetworkMetadata	dialect/ELF/transforms/passes/add_network_metadata.cpp
+LowerVPUIP2ELF	31	gap	VPUASM.AddProfilingSection	dialect/VPUASM/transforms/passes/add_profiling_section.cpp
+LowerVPUIP2ELF	32	gap	VPUASM.AddCompilerHash	dialect/VPUASM/transforms/passes/add_compiler_hash.cpp
+LowerVPUIP2ELF	33	gap	VPUIPDPU.ExpandDPUConfig	dialect/VPUIPDPU/transforms/passes/expand_dpu_config.cpp — the DPU variant/IDU/ODU/PPE register expansion
+LowerVPUIP2ELF	34	gap	ELF.UpdateELFSectionFlags	dialect/ELF/transforms/passes/update_elf_section_flags.cpp
+LowerVPUIP2ELF	35	gap	ConvertVPUASM2NPUReg40XX	NPU40XX/conversion/passes/convert_VPUASM2NPUReg40XX.cpp
+LowerVPUIP2ELF	36	gap	ConvertVPUIPDPU2NPUReg40XX	NPU40XX/conversion/passes/convert_VPUIPDPU2NPUReg40XX.cpp
+LowerVPUIP2ELF	37	gap	VPURegMapped.DeduceDynamicMappedInferenceVersion	dialect/VPURegMapped/transforms/passes/deduce_dynamic_mapped_inference_version.cpp
+LowerVPUIP2ELF	38	gap	ELF.AddCompatibilityString	dialect/ELF/transforms/passes/add_compatibility_string.cpp
+LowerVPUIP2ELF	39	gap	ELF.HandleAlignmentRequirements	dialect/ELF/transforms/passes/handle_alignment_requirements.cpp
+LowerVPUIP2ELF	40	gap	ELF.SetOpOffsets	dialect/ELF/transforms/passes/set_op_offsets.cpp
+LowerVPUIP2ELF	41	gap	ELF.SetCMXSymbolValue	dialect/ELF/transforms/passes/set_cmx_symbol_value.cpp
+LowerVPUIP2ELF	42	gap	ELF.AddRelocationsForDynamicStridesDMAs	dialect/ELF/transforms/passes/add_relocations_for_dynamic_strides_dmas.cpp
+LowerVPUIP2ELF	43	gap	ELF.AddELFRelocations	dialect/ELF/transforms/passes/add_elf_relocations.cpp
+LowerVPUIP2ELF	44	gap	ELF.RemoveRedundantRegisterSections	dialect/ELF/transforms/passes/remove_redundant_register_sections.cpp
+LowerVPUIP2ELF	45	gap	ELF.RemoveEmptyELFSections	dialect/ELF/transforms/passes/remove_empty_elf_sections.cpp
