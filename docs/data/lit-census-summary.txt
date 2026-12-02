@@ -1,0 +1,39 @@
+files (all): 1973
+.mlir files: 1909
+suffixes: {'.mlir': 1909, '.xml': 24, '.bin': 21, '.txt': 9, '.cfg': 6, '.md': 2, '.blob': 1, '.in': 1}
+total CHECK occurrences: 213723
+distinct pass flags invoked: 669
+distinct tools: 382
+top tools: platform=3859, vpux-opt=1956, allow-custom-values=472, compilation-mode=354, DefaultHW=295, workload-management-mode=50, vpux-translate=47, HostCompile_Interpreter=46, rewriter=41, FWLM_V1_PAGES=40
+platform coverage (REQUIRES): NPU3720=998, NPU4000=1288, NPU4000)=1, NPU5010=1338, NPU5020=13, NPU6010=1325, NPU6010)=5, NPU60XX=1
+per-directory .mlir counts (top 30):
+  NPU/dialect/IE/passes: 457
+  NPU/dialect/VPU/passes: 393
+  NPU/dialect/VPUIP/passes: 237
+  NPU/dialect/IE/ops: 93
+  NPU/dialect/IE/pipelines: 51
+  NPU/dialect/VPU/ops: 44
+  NPU/conversion/passes/VPU2VPUIP: 36
+  NPU/ShaveCodeGen: 34
+  NPU/pipelines: 34
+  NPU/dialect/VPUMI40XX: 32
+  NPU/conversion/passes/VPUIP2VPUMI40XX: 30
+  NPU/dialect/VPUIP/pipelines: 22
+  NPU/dialect/VPU/pipelines: 21
+  NPU/dialect/VPUIPDPU/passes: 21
+  NPU/conversion/passes/ShaveCodeGen: 20
+  NPU/conversion/passes/IE2VPU: 19
+  NPU/conversion/passes/VPUIP2VPUMI37XX: 18
+  NPU/dialect/bytecode/ops: 18
+  NPU/dialect/VPUIP/ops: 17
+  NPU/utils: 17
+  NPU/dialect/ELF: 16
+  NPU/dialect/VPURT: 16
+  NPU/conversion/pipelines: 15
+  NPU/conversion/passes/AddELFRelocations: 14
+  NPU/dialect/HostExec/passes: 13
+  NPU/dialect/IE/rewriters: 13
+  NPU/conversion/passes/VPUASM2NPUReg50XX: 12
+  NPU/conversion/passes/VPUMI37XX2ELFNPU37XX: 12
+  NPU/conversion/passes/VPUASM2NPUReg40XX: 11
+  NPU/conversion/passes/VPUMI40XX2VPUASM: 11
