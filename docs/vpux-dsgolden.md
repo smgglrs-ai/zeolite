@@ -375,6 +375,25 @@ FOLD-SOUNDNESS PASS.
    the golden doc's owner table noted are the known fires; the refdump
    protocol (`IE_NPU_IR_PRINTING_FILTER=ConvertIEToVPUNCE BEFORE`) gives
    the ground-truth IR at that position for the genai entry.
+   **CAPTURED (2026-12-02, 10:34)**:
+   `~/.cache/zeolite/refdump/ds-ie/deepseek-genai.ConvertIEToVPUNCE.BEFORE.ir`
+   (692 MB; the dump flushed before the host OOM killed the rest of the
+   compile — the artifact is complete, ending in the `func.func @main`
+   return). The machine-derived op census of the graph ENTERING
+   ConvertIEToVPUNCE (~12.4k ops): const.Declare 3121, IE.Slice 3109,
+   IE.Convolution 2998 (the MatMul+Add-bias projections folded to
+   convolutions), IE.PermuteCast 848, IE.AffineReshape 599, IE.ShapeCast
+   420, IE.AvgPool 224, IE.Add 197, IE.Concat 170, IE.LayoutCast 168,
+   IE.Convert 117, IE.Reshape 112, IE.Multiply 85, **IE.RMS 57 (the
+   ReduceMean quartet fused)**, IE.MatMul 56, IE.GroupConvolution 28,
+   **IE.RoPE 28 (the rotary chain fused)**, IE.MaxPool 28,
+   **IE.SoftMax 28 (the SDPA decomposition's survivor — SDPA itself is
+   GONE)**, IE.Swish 28 (kept), IE.Gather 2, IE.BitwiseAnd 2,
+   IE.Expand/Sin/Cos 1 each. This is the IE-dialect walk's gate target.
+   NB (memory discipline, 2026-12-02 10:30 OOM): reference-compiler
+   invocations now REQUIRE a `free -g` gate (≥ 10 GB available, wait up
+   to 30 min) and must run SOLO — the DeepSeek compile peaks at 7.09 GB
+   RSS and collided with concurrent cargo builds (the 30 GB host OOM'd).
 2. **The per-constant fold-VALUE gate**: every synthesized Constant's
    bytes vs the canonical bin (the census gate's value-level
    completion).
