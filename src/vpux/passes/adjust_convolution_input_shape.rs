@@ -113,6 +113,7 @@ pub fn is_pure_view_op(name: &OpName) -> bool {
 /// conv carried since AdjustLayouts/OptimizeReorders).
 fn change_shape(ty: &NdType, shape: Vec<i64>) -> NdType {
     NdType {
+        quant: None,
         shape: crate::vpux::ir::types::Shape(shape),
         order: ty.order,
         elem_type: ty.elem_type,
@@ -145,6 +146,9 @@ fn affine_reshape_out_type(
         elem_type: in_ty.elem_type,
         mem_kind: in_ty.mem_kind,
         strides: None,
+        // the reference's shape-only re-type keeps the element type
+        // (a quantized element type rides along)
+        quant: in_ty.quant.clone(),
     })
 }
 

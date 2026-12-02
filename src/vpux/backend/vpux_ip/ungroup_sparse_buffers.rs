@@ -250,6 +250,7 @@ fn resolve_plain_groups(ctx: &mut IrContext) -> bool {
 /// (the SparseBufferType's component field, substrate form).
 fn component_type(ctx: &IrContext, v: ValueId, kind: MemoryKind) -> crate::vpux::ir::types::NdType {
     crate::vpux::ir::types::NdType {
+        quant: None,
         mem_kind: kind,
         ..ctx.value(v).ty.clone()
     }

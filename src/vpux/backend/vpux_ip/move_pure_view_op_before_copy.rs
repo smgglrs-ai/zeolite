@@ -233,6 +233,7 @@ fn move_view_op_to_the_front_of_copy(ctx: &mut IrContext, cast: OpId) -> Result<
     };
     let new_ty = if !in_strided {
         NdType {
+            quant: None,
             mem_kind: copy_in_ty.mem_kind,
             ..view_out_ty.clone()
         }

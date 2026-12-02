@@ -200,6 +200,7 @@ impl Pass for UseUserPrecisionPass {
                         elem_type: user_elem,
                         mem_kind: orig_ty.mem_kind,
                         strides: None,
+                        quant: None,
                     };
                     let cvt = crate::vpux::ir::create_op_at(
                         module,

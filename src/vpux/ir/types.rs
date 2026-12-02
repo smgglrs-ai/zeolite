@@ -679,6 +679,7 @@ pub enum ElemType {
     F64,
     I1,
     I4,
+    U4,
     I8,
     I16,
     I32,
@@ -698,7 +699,7 @@ impl ElemType {
             ElemType::BF16 => 16,
             ElemType::F64 => 64,
             ElemType::I1 => 1,
-            ElemType::I4 => 4,
+            ElemType::I4 | ElemType::U4 => 4,
             ElemType::I8 | ElemType::U8 => 8,
             ElemType::I16 | ElemType::U16 => 16,
             ElemType::I32 | ElemType::U32 => 32,
@@ -719,6 +720,7 @@ impl ElemType {
         matches!(
             self,
             ElemType::I4
+                | ElemType::U4
                 | ElemType::I8
                 | ElemType::U8
                 | ElemType::I16
@@ -730,6 +732,41 @@ impl ElemType {
         )
     }
 
+    /// mlir IntegerType signedness for the integer classes: this
+    /// substrate's iN spellings are the ov signed classes, uN the
+    /// unsigned ones (never signless — the DynamicDequantize verifier
+    /// rejects signless input/zp).
+    pub fn is_signed_int(&self) -> bool {
+        matches!(
+            self,
+            ElemType::I4 | ElemType::I8 | ElemType::I16 | ElemType::I32 | ElemType::I64
+        )
+    }
+
+    /// getStorageRange(intType, isSigned) (utils/quantization.cpp:963-984
+    /// — the width-keyed min/max table): the nominal representable
+    /// range of the integer class.
+    pub fn int_storage_range(&self) -> Result<(i64, i64), String> {
+        let signed = self.is_signed_int();
+        match self.bit_width() {
+            64 => {
+                if signed {
+                    Ok((i64::MIN, i64::MAX))
+                } else {
+                    Err("u64 storage range overflows i64".into())
+                }
+            }
+            w if self.is_integer() => {
+                if signed {
+                    Ok((-(1i64 << (w - 1)), (1i64 << (w - 1)) - 1))
+                } else {
+                    Ok((0, (1i64 << w) - 1))
+                }
+            }
+            _ => Err(format!("{} has no integer storage range", self.name())),
+        }
+    }
+
     /// The ov/print spelling (used by the frontend and dumps).
     pub fn name(&self) -> &'static str {
         match self {
@@ -739,6 +776,7 @@ impl ElemType {
             ElemType::F64 => "f64",
             ElemType::I1 => "boolean",
             ElemType::I4 => "i4",
+            ElemType::U4 => "u4",
             ElemType::I8 => "i8",
             ElemType::I16 => "i16",
             ElemType::I32 => "i32",
@@ -751,7 +789,9 @@ impl ElemType {
     }
 
     /// The inverse of `name` (the attr round-trip for the storage-elem
-    /// model).
+    /// model). The mlir quant storage spellings are accepted as aliases
+    /// ('si8'/'ui8'/'ui4' — the quant dialect's own 'i'|'u'|'si'|'ui'
+    /// NumBits forms).
     pub fn from_name(s: &str) -> Option<ElemType> {
         Some(match s {
             "f16" => ElemType::F16,
@@ -759,18 +799,689 @@ impl ElemType {
             "bf16" => ElemType::BF16,
             "f64" => ElemType::F64,
             "boolean" => ElemType::I1,
-            "i4" => ElemType::I4,
-            "i8" => ElemType::I8,
-            "i16" => ElemType::I16,
-            "i32" => ElemType::I32,
-            "i64" => ElemType::I64,
-            "u8" => ElemType::U8,
-            "u16" => ElemType::U16,
-            "u32" => ElemType::U32,
-            "u64" => ElemType::U64,
+            "i4" | "si4" => ElemType::I4,
+            "u4" | "ui4" => ElemType::U4,
+            "i8" | "si8" => ElemType::I8,
+            "i16" | "si16" => ElemType::I16,
+            "i32" | "si32" => ElemType::I32,
+            "i64" | "si64" => ElemType::I64,
+            "u8" | "ui8" => ElemType::U8,
+            "u16" | "ui16" => ElemType::U16,
+            "u32" | "ui32" => ElemType::U32,
+            "u64" | "ui64" => ElemType::U64,
             _ => return None,
         })
     }
+}
+
+// ---------------------------------------------------------------------------
+// The quantized element-type substrate — mlir::quant (QuantTypes.h) +
+// the vpux quantile-types library (core/types/quantile_types).
+//
+// SUBSTRATE DECISION (recorded): mlir models a quantized element type AS
+// the tensor's element type (NDTypeInterface::getElementType returns the
+// mlir::quant::QuantizedType). This substrate keeps `elem_type` as the
+// STORAGE element class (i4/u8/... — the width/sign the allocators and
+// byte windows read, QuantizedType::getStorageTypeIntegralWidth's role)
+// and carries the quantization as an optional decorator `quant` on the
+// NdType. `elem_type` + `quant.is_some()` together ARE the reference's
+// getElementType(); a type with quant=None is the reference's plain
+// (non-quantized) element type. Ops that clone `.ty` propagate the
+// decoration (the reference's type-preserving casts); ops that build a
+// fresh NdType drop it (the reference's elem-changing Converts).
+// ---------------------------------------------------------------------------
+
+/// mlir::quant::QuantizationFlags (QuantTypes.h:43-50) — the only flag
+/// defined: whether the storage type is a signed quantity.
+pub const QUANT_FLAG_SIGNED: u32 = 1;
+
+/// mlir::quant::QuantileType (QuantTypes.h:558-660): a quantile-based
+/// floating point encoding — discrete storage values are totally defined
+/// by the entries of a quantile lookup table (`getQuantiles`), stored in
+/// a `quantile_type`-typed element (f16/f32/...). Used by weight
+/// compression schemes like NF4 and the ui4 palletization LUT
+/// (core/types/quantile_types/types.hpp — the vpux NF4 helper wraps this
+/// with the 16-entry spec table).
+///
+/// `!quant.quantile<ui4:f16, {-1.0,-0.696,0.0,0.079,1.0}, <-8,7>>`
+#[derive(Clone, PartialEq, Debug)]
+pub struct QuantileType {
+    /// getStorageType — the raw storage class ('ui4': width + sign).
+    pub storage: ElemType,
+    /// getQuantileType — the LUT entries' own element type.
+    pub quantile: ElemType,
+    /// getQuantiles — the LUT.
+    pub quantiles: Vec<f64>,
+    /// getStorageMin — the explicit storage minimum, if set.
+    pub storage_min: Option<i64>,
+    /// getStorageMax — the explicit storage maximum, if set.
+    pub storage_max: Option<i64>,
+}
+
+impl QuantileType {
+    /// QuantTypes.h shouldDefaultToSigned — the vpux quantile storage is
+    /// read as signed when its storage class is (types.cpp).
+    pub fn should_default_to_signed(&self) -> bool {
+        matches!(
+            self.storage,
+            ElemType::I4 | ElemType::I8 | ElemType::I16 | ElemType::I32 | ElemType::I64
+        )
+    }
+
+    /// The mlir pretty spelling inside a quant type:
+    /// `quantile<ui4:f16, {...}>` (the storage-only form drops the tail).
+    pub fn to_quant_storage_string(&self) -> String {
+        if self.quantiles.is_empty() {
+            return format!("quantile<{}>", self.storage.name());
+        }
+        let luts: Vec<String> = self.quantiles.iter().map(|q| format!("{q}")).collect();
+        format!(
+            "quantile<{}:{}, {{{}}}>",
+            self.storage.name(),
+            self.quantile.name(),
+            luts.join(",")
+        )
+    }
+}
+
+/// The storage side of a mlir::quant::QuantizedType: either a plain
+/// signed/unsigned integer element or a quantile LUT type
+/// (QuantTypes.h StorageType grammar: 'i'|'u' NumBits | 'quantile').
+#[derive(Clone, PartialEq, Debug)]
+pub enum QuantStorage {
+    Elem(ElemType),
+    Quantile(QuantileType),
+}
+
+impl QuantStorage {
+    pub fn bit_width(&self) -> u32 {
+        match self {
+            QuantStorage::Elem(e) => e.bit_width(),
+            QuantStorage::Quantile(q) => q.storage.bit_width(),
+        }
+    }
+
+    pub fn to_string_form(&self) -> String {
+        match self {
+            QuantStorage::Elem(e) => e.name().to_string(),
+            QuantStorage::Quantile(q) => q.to_quant_storage_string(),
+        }
+    }
+}
+
+/// mlir::quant::QuantizedType — the base contract shared by the uniform
+/// family (QuantTypes.h:58-180): the real_value = scale *
+/// (quantized_value - zero_point) mapping, the storage/expressed type
+/// pair, and the storage range. Two forms on this substrate:
+/// `UniformQuantizedType` (per-tensor) and `UniformQuantizedPerAxisType`
+/// (per-axis, with the quantizedDimension).
+#[derive(Clone, PartialEq, Debug)]
+pub enum QuantizedType {
+    /// mlir::quant::UniformQuantizedType (QuantTypes.h:246-311):
+    /// `!quant.uniform<i8:f32, 1.0:3>`
+    Uniform {
+        /// getFlags (QuantizationFlags::Signed).
+        flags: u32,
+        /// getStorageType.
+        storage: QuantStorage,
+        /// getExpressedType.
+        expressed: ElemType,
+        /// getScale.
+        scale: f64,
+        /// getZeroPoint.
+        zero_point: i64,
+        /// getStorageTypeMin.
+        storage_min: i64,
+        /// getStorageTypeMax.
+        storage_max: i64,
+    },
+    /// mlir::quant::UniformQuantizedPerAxisType (QuantTypes.h:342-406):
+    /// `!quant.uniform<u8:f16:2, {0.001:1, 0.002:2}>`
+    UniformPerAxis {
+        flags: u32,
+        storage: QuantStorage,
+        expressed: ElemType,
+        /// getScales — the i-th scale belongs to the i-th slice of
+        /// quantized_dim.
+        scales: Vec<f64>,
+        /// getZeroPoints.
+        zero_points: Vec<i64>,
+        /// getQuantizedDimension.
+        quantized_dim: i32,
+        storage_min: i64,
+        storage_max: i64,
+    },
+}
+
+impl QuantizedType {
+    /// QuantizedType::getFlags.
+    pub fn flags(&self) -> u32 {
+        match self {
+            QuantizedType::Uniform { flags, .. } | QuantizedType::UniformPerAxis { flags, .. } => {
+                *flags
+            }
+        }
+    }
+
+    /// QuantizedType::isSigned — (flags & Signed) == Signed.
+    pub fn is_signed(&self) -> bool {
+        (self.flags() & QUANT_FLAG_SIGNED) == QUANT_FLAG_SIGNED
+    }
+
+    /// QuantizedType::getStorageType (the storage side, both forms).
+    pub fn storage(&self) -> &QuantStorage {
+        match self {
+            QuantizedType::Uniform { storage, .. }
+            | QuantizedType::UniformPerAxis { storage, .. } => storage,
+        }
+    }
+
+    /// QuantizedType::getExpressedType.
+    pub fn expressed(&self) -> ElemType {
+        match self {
+            QuantizedType::Uniform { expressed, .. }
+            | QuantizedType::UniformPerAxis { expressed, .. } => *expressed,
+        }
+    }
+
+    /// QuantizedType::getStorageTypeMin.
+    pub fn storage_min(&self) -> i64 {
+        match self {
+            QuantizedType::Uniform { storage_min, .. }
+            | QuantizedType::UniformPerAxis { storage_min, .. } => *storage_min,
+        }
+    }
+
+    /// QuantizedType::getStorageTypeMax.
+    pub fn storage_max(&self) -> i64 {
+        match self {
+            QuantizedType::Uniform { storage_max, .. }
+            | QuantizedType::UniformPerAxis { storage_max, .. } => *storage_max,
+        }
+    }
+
+    /// QuantizedType::getStorageTypeIntegralWidth.
+    pub fn storage_integral_width(&self) -> u32 {
+        self.storage().bit_width()
+    }
+
+    /// UniformQuantizedType::isFixedPoint — signed storage, zero zp.
+    pub fn is_fixed_point(&self) -> bool {
+        match self {
+            QuantizedType::Uniform { zero_point, .. } => self.is_signed() && *zero_point == 0,
+            // QuantTypes.h:396-401 — per-axis: signed and NO zero point 0.
+            QuantizedType::UniformPerAxis { zero_points, .. } => {
+                self.is_signed() && !zero_points.iter().any(|&zp| zp == 0)
+            }
+        }
+    }
+
+    /// The mlir pretty spelling (the lit parser/printer round-trip and
+    /// the dstElemType attr form). Storage bounds print only when set
+    /// explicitly (hasStorageTypeBounds); per-axis zps print only when
+    /// some zp != 0 (the reference's own fixtures omit all-zero lists).
+    pub fn to_mlir_string(&self) -> String {
+        let mut storage = self.storage().to_string_form();
+        if self.has_storage_bounds() {
+            storage = format!("{}<{}:{}>", storage, self.storage_min(), self.storage_max());
+        }
+        match self {
+            QuantizedType::Uniform {
+                expressed,
+                scale,
+                zero_point,
+                ..
+            } => {
+                if *zero_point == 0 {
+                    format!("!quant.uniform<{storage}:{}, {scale}>", expressed.name())
+                } else {
+                    format!(
+                        "!quant.uniform<{storage}:{}, {scale}:{zero_point}>",
+                        expressed.name()
+                    )
+                }
+            }
+            QuantizedType::UniformPerAxis {
+                expressed,
+                scales,
+                zero_points,
+                quantized_dim,
+                ..
+            } => {
+                let params: Vec<String> = if zero_points.iter().any(|&zp| zp != 0) {
+                    scales
+                        .iter()
+                        .zip(zero_points.iter())
+                        .map(|(s, z)| format!("{s}:{z}"))
+                        .collect()
+                } else {
+                    scales.iter().map(|s| format!("{s}")).collect()
+                };
+                format!(
+                    "!quant.uniform<{storage}:{}:{quantized_dim}, {{{}}}>",
+                    expressed.name(),
+                    params.join(", ")
+                )
+            }
+        }
+    }
+
+    /// QuantizedType::hasStorageTypeBounds — explicit min/max different
+    /// from the minimum/maximum representable values. On this substrate
+    /// the representable range of the plain storage class is what
+    /// getStorageParams computes; a bound pair differing from it is
+    /// explicit. (Kept conservative: any i64 bounds outside the nominal
+    /// power-of-two range print.)
+    pub fn has_storage_bounds(&self) -> bool {
+        let w = self.storage_integral_width();
+        if w >= 64 {
+            return false;
+        }
+        let (nominal_min, nominal_max) = if self.is_signed() {
+            (-(1i64 << (w - 1)), (1i64 << (w - 1)) - 1)
+        } else {
+            (0, (1i64 << w) - 1)
+        };
+        self.storage_min() != nominal_min || self.storage_max() != nominal_max
+    }
+
+    /// Verify construction invariants (QuantTypes.h verifyInvariants —
+    /// the checks this substrate can express): scales/zeroPoints same
+    /// length, positive scale, storage width.
+    pub fn verify(&self) -> Result<(), String> {
+        let w = self.storage_integral_width();
+        if w == 0 || w > 64 {
+            return Err(format!("QuantizedType storage width {w} out of range"));
+        }
+        if self.storage_min() > self.storage_max() {
+            return Err(format!(
+                "QuantizedType storage range [{}, {}] is empty",
+                self.storage_min(),
+                self.storage_max()
+            ));
+        }
+        match self {
+            QuantizedType::Uniform { scale, .. } => {
+                if !scale.is_finite() || *scale <= 0.0 {
+                    return Err(format!(
+                        "QuantizedType scale {scale} must be finite positive"
+                    ));
+                }
+            }
+            QuantizedType::UniformPerAxis {
+                scales,
+                zero_points,
+                quantized_dim,
+                ..
+            } => {
+                if scales.len() != zero_points.len() {
+                    return Err(format!(
+                        "per-axis scales ({}) and zero points ({}) length mismatch",
+                        scales.len(),
+                        zero_points.len()
+                    ));
+                }
+                if scales.is_empty() {
+                    return Err("per-axis quantization with no scales".into());
+                }
+                if *quantized_dim < 0 {
+                    return Err(format!("negative quantized dimension {quantized_dim}"));
+                }
+                for s in scales {
+                    if !s.is_finite() || *s <= 0.0 {
+                        return Err(format!("QuantizedType scale {s} must be finite positive"));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Display for QuantizedType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.to_mlir_string())
+    }
+}
+
+/// Parse the mlir quant type spelling (the lit fixtures' element types +
+/// the `dstElemType` attr round-trip). Grammar (QuantTypes.h synopses):
+///
+///   quant-type  ::= '!quant.uniform' '<' storage (bounds)? ':'
+///                   expressed (':' dim)? (',' params)? '>'
+///   storage     ::= 'i'N | 'u'N | 'si'N | 'ui'N | 'quantile<'...'>'
+///   bounds      ::= '<' int ':' int '>'
+///   params      ::= double (':' int)? | '{' (double (':' int)?)+ '}'
+///
+/// The expressed type may be omitted entirely (the quant.any-omitted
+/// form the palletization LUT uses: `!quant.uniform<quantile<ui4>>`).
+pub fn parse_quantized_type(text: &str) -> Result<QuantizedType, String> {
+    let s = text.trim();
+    let body = s
+        .strip_prefix("!quant.uniform<")
+        .and_then(|r| r.strip_suffix('>'))
+        .ok_or_else(|| format!("not a !quant.uniform type: {text}"))?;
+
+    // split storage [: expressed [: dim]] [, params] at top level
+    let (head, params) = match find_top_level_comma(body) {
+        Some(pos) => (&body[..pos], Some(body[pos + 1..].trim())),
+        None => (body, None),
+    };
+
+    // storage [+ optional explicit bounds]; `consumed` is the byte length
+    // of the storage form (bounds included) at the head of `head`
+    let (storage_str, bounds, consumed) = parse_storage_with_bounds(head)?;
+    let rest = &head[consumed..];
+
+    let storage = parse_quant_storage(storage_str.trim())?;
+
+    // expressed type (optional), then the per-axis quantized dim
+    let mut parts = rest.split(':').filter(|p| !p.trim().is_empty());
+
+    let expressed_str = parts.next();
+    let dim_str = parts.next();
+
+    // the quantile storage carries its own ':'s — reparse: for the
+    // quantile form the expressed type is the segment AFTER the closing
+    // '>' of the quantile type
+    let (expressed, quantized_dim): (ElemType, Option<i32>) = match storage {
+        QuantStorage::Quantile(_) => {
+            // head = "quantile<...>" [: expressed [: dim]]
+            let after = head
+                .split_once('>')
+                .map(|(_, r)| r)
+                .unwrap_or("")
+                .trim()
+                .trim_start_matches(':')
+                .trim();
+            let mut segs = after.split(':').filter(|p| !p.trim().is_empty());
+            let e = segs.next().map(|p| parse_elem_or_err(p.trim()));
+            let d = segs.next().and_then(|p| p.trim().parse::<i32>().ok());
+            (e.transpose()?.unwrap_or(ElemType::F32), d)
+        }
+        QuantStorage::Elem(_) => (
+            expressed_str
+                .map(|p| parse_elem_or_err(p.trim()))
+                .transpose()?
+                .unwrap_or(ElemType::F32),
+            dim_str.and_then(|p| p.trim().parse::<i32>().ok()),
+        ),
+    };
+
+    let (nominal_min, nominal_max) = storage_nominal_range(&storage)?;
+    let (storage_min, storage_max) = bounds.unwrap_or((nominal_min, nominal_max));
+
+    let parsed: QuantizedType = match (params, quantized_dim) {
+        (None, _) | (Some(""), _) => {
+            // no params: the identity single-scale form is NOT valid mlir
+            // for uniform (params are mandatory) — but the palletization
+            // `!quant.uniform<quantile<ui4>>` form carries none; model it
+            // as the per-tensor identity with the storage's own range.
+            QuantizedType::Uniform {
+                flags: if storage_is_signed(&storage) {
+                    QUANT_FLAG_SIGNED
+                } else {
+                    0
+                },
+                storage,
+                expressed,
+                scale: 1.0,
+                zero_point: 0,
+                storage_min,
+                storage_max,
+            }
+        }
+        (Some(p), None) => {
+            // per-tensor: "1.0" or "1.0:3"
+            let p = p.trim();
+            let (scale, zp) = parse_scale_zp(p)?;
+            QuantizedType::Uniform {
+                flags: if storage_is_signed(&storage) {
+                    QUANT_FLAG_SIGNED
+                } else {
+                    0
+                },
+                storage,
+                expressed,
+                scale,
+                zero_point: zp,
+                storage_min,
+                storage_max,
+            }
+        }
+        (Some(p), Some(dim)) => {
+            // per-axis: "{0.001:1, 0.002}" (zp per pair, default 0)
+            let p = p.trim();
+            let list = p
+                .strip_prefix('{')
+                .and_then(|r| r.strip_suffix('}'))
+                .ok_or_else(|| format!("per-axis params must be a list: {p}"))?;
+            let mut scales = Vec::new();
+            let mut zps = Vec::new();
+            for pair in split_top_level_commas(list) {
+                let (s, z) = parse_scale_zp(pair.trim())?;
+                scales.push(s);
+                zps.push(z);
+            }
+            QuantizedType::UniformPerAxis {
+                flags: if storage_is_signed(&storage) {
+                    QUANT_FLAG_SIGNED
+                } else {
+                    0
+                },
+                storage,
+                expressed,
+                scales,
+                zero_points: zps,
+                quantized_dim: dim,
+                storage_min,
+                storage_max,
+            }
+        }
+    };
+    parsed.verify()?;
+    Ok(parsed)
+}
+
+fn parse_elem_or_err(s: &str) -> Result<ElemType, String> {
+    ElemType::from_name(s).ok_or_else(|| format!("quant expressed type: {s}"))
+}
+
+fn parse_scale_zp(s: &str) -> Result<(f64, i64), String> {
+    match s.split_once(':') {
+        Some((sc, z)) => Ok((
+            sc.trim()
+                .parse::<f64>()
+                .map_err(|e| format!("scale {sc}: {e}"))?,
+            z.trim()
+                .parse::<i64>()
+                .map_err(|e| format!("zero point {z}: {e}"))?,
+        )),
+        None => Ok((s.parse::<f64>().map_err(|e| format!("scale {s}: {e}"))?, 0)),
+    }
+}
+
+/// The storage head + optional explicit `<min:max>` bounds that follow
+/// it (QuantTypes.h storageType grammar). Returns (storage text, bounds,
+/// bytes consumed from the head).
+fn parse_storage_with_bounds(head: &str) -> Result<(&str, Option<(i64, i64)>, usize), String> {
+    if head.starts_with("quantile<") {
+        // find the matching '>' of the quantile type
+        let close = find_matching_angle(head, "quantile<".len() - 1)
+            .ok_or_else(|| format!("unbalanced quantile storage: {head}"))?;
+        let rest = &head[close + 1..];
+        if let Some(bpos) = rest.find('<') {
+            let after = &rest[bpos + 1..];
+            let gt = after.find('>').ok_or("storage bounds")?;
+            let b = &after[..gt];
+            let (mn, mx) = b.split_once(':').ok_or("storage bounds")?;
+            let bounds = (
+                mn.trim()
+                    .parse::<i64>()
+                    .map_err(|e| format!("bound {mn}: {e}"))?,
+                mx.trim()
+                    .parse::<i64>()
+                    .map_err(|e| format!("bound {mx}: {e}"))?,
+            );
+            let consumed = close + 1 + bpos + 1 + gt + 1;
+            return Ok((&head[..close + 1], Some(bounds), consumed));
+        }
+        return Ok((&head[..close + 1], None, close + 1));
+    }
+    // plain storage: an identifier possibly followed by <min:max> — the
+    // bounds end at the FIRST '>' (the rest of the head continues with
+    // ':expressed[:dim]')
+    let end = head.find(['<', ':']).unwrap_or(head.len());
+    let storage = &head[..end];
+    if let Some(rest) = head[end..].strip_prefix('<') {
+        let gt = rest.find('>').ok_or("storage bounds")?;
+        let b = &rest[..gt];
+        let (mn, mx) = b.split_once(':').ok_or("storage bounds")?;
+        let bounds = (
+            mn.trim()
+                .parse::<i64>()
+                .map_err(|e| format!("bound {mn}: {e}"))?,
+            mx.trim()
+                .parse::<i64>()
+                .map_err(|e| format!("bound {mx}: {e}"))?,
+        );
+        let consumed = end + 1 + gt + 1;
+        return Ok((storage, Some(bounds), consumed));
+    }
+    Ok((storage, None, end))
+}
+
+fn parse_quant_storage(s: &str) -> Result<QuantStorage, String> {
+    if let Some(q) = s
+        .strip_prefix("quantile<")
+        .and_then(|r| r.strip_suffix('>'))
+    {
+        // quantile<ui4> (storage-only) | quantile<ui4:f16, {lut}>
+        let (storage_s, rest) = match q.split_once(':') {
+            Some((st, r)) => (st, Some(r)),
+            None => (q, None),
+        };
+        let storage = ElemType::from_name(storage_s.trim())
+            .ok_or_else(|| format!("quantile storage: {storage_s}"))?;
+        match rest {
+            None => Ok(QuantStorage::Quantile(QuantileType {
+                storage,
+                quantile: ElemType::F32,
+                quantiles: Vec::new(),
+                storage_min: None,
+                storage_max: None,
+            })),
+            Some(r) => {
+                let mut segs = r.splitn(2, ", {");
+                let qt = segs.next().unwrap_or("").trim();
+                let quantile =
+                    ElemType::from_name(qt).ok_or_else(|| format!("quantile type: {qt}"))?;
+                let mut quantiles = Vec::new();
+                if let Some(lut) = segs.next() {
+                    let lut = lut
+                        .trim()
+                        .trim_end_matches('>')
+                        .trim()
+                        .trim_end_matches('}');
+                    for v in lut.split(',') {
+                        if !v.trim().is_empty() {
+                            quantiles.push(
+                                v.trim()
+                                    .parse::<f64>()
+                                    .map_err(|e| format!("quantile LUT value {v}: {e}"))?,
+                            );
+                        }
+                    }
+                }
+                Ok(QuantStorage::Quantile(QuantileType {
+                    storage,
+                    quantile,
+                    quantiles,
+                    storage_min: None,
+                    storage_max: None,
+                }))
+            }
+        }
+    } else {
+        let e = ElemType::from_name(s).ok_or_else(|| format!("quant storage type: {s}"))?;
+        Ok(QuantStorage::Elem(e))
+    }
+}
+
+fn storage_is_signed(s: &QuantStorage) -> bool {
+    match s {
+        QuantStorage::Elem(e) => e.is_signed_int(),
+        QuantStorage::Quantile(q) => q.should_default_to_signed(),
+    }
+}
+
+fn storage_nominal_range(s: &QuantStorage) -> Result<(i64, i64), String> {
+    match s {
+        QuantStorage::Quantile(q) => {
+            // getStorageRange(quantileType, shouldDefaultToSigned): the
+            // quantile table's own index range [0, 2^w) when unsigned,
+            // the symmetric signed window when signed.
+            let w = q.storage.bit_width();
+            if w >= 63 {
+                return Err("quantile storage too wide".into());
+            }
+            if q.should_default_to_signed() {
+                Ok((-(1i64 << (w - 1)), (1i64 << (w - 1)) - 1))
+            } else {
+                Ok((0, (1i64 << w) - 1))
+            }
+        }
+        QuantStorage::Elem(e) => e.int_storage_range(),
+    }
+}
+
+fn find_top_level_comma(s: &str) -> Option<usize> {
+    let mut depth = 0i32;
+    for (i, c) in s.char_indices() {
+        match c {
+            '<' | '[' | '{' | '(' => depth += 1,
+            '>' | ']' | '}' | ')' => depth -= 1,
+            ',' if depth == 0 => return Some(i),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn split_top_level_commas(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0usize;
+    for (i, c) in s.char_indices() {
+        match c {
+            '<' | '[' | '{' | '(' => depth += 1,
+            '>' | ']' | '}' | ')' => depth -= 1,
+            ',' if depth == 0 => {
+                out.push(&s[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    out.push(&s[start..]);
+    out
+}
+
+fn find_matching_angle(s: &str, from: usize) -> Option<usize> {
+    let mut depth = 0i32;
+    for (i, c) in s[from..].char_indices() {
+        match c {
+            '<' => depth += 1,
+            '>' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(from + i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// NDTypeInterface (dialect/core/interfaces/type_interfaces.hpp): the shape/
@@ -781,12 +1492,17 @@ pub struct NdType {
     pub shape: Shape,
     /// getDimsOrder.
     pub order: DimsOrder,
-    /// getElementType.
+    /// getElementType — the STORAGE element class when `quant` is set
+    /// (the substrate decision above); the plain element type otherwise.
     pub elem_type: ElemType,
     /// getMemSpace -> getMemoryKind.
     pub mem_kind: MemoryKind,
     /// getStrides — logical order, in bits; None = compact/derivable.
     pub strides: Option<Strides>,
+    /// The quantization decorator: Some(q) == the reference's
+    /// mlir::quant::QuantizedType element type (NDTypeInterface::
+    /// getElementType isa<quant::QuantizedType>).
+    pub quant: Option<std::rc::Rc<QuantizedType>>,
 }
 
 impl NdType {
@@ -802,7 +1518,23 @@ impl NdType {
             elem_type,
             mem_kind,
             strides: None,
+            quant: None,
         }
+    }
+
+    /// The quantized form: same shape/order/memSpace, the quant type as
+    /// the element type (QuantizedType::castFromStorageType — the
+    /// storage-class tensor re-typed at the quant type).
+    pub fn with_quant(&self, quant: std::rc::Rc<QuantizedType>) -> NdType {
+        NdType {
+            quant: Some(quant),
+            ..self.clone()
+        }
+    }
+
+    /// NDTypeInterface::getElementType isa<quant::QuantizedType>.
+    pub fn is_quantized(&self) -> bool {
+        self.quant.is_some()
     }
 
     /// type_interfaces.hpp getMemShape — shape in memory order.
@@ -957,5 +1689,119 @@ mod tests {
         assert_eq!(get_highest_non_trivial_dim(&shape, &order), Some(Dim(1)));
         // dims_order.cpp:407-416: from the minor side = H(2)
         assert_eq!(get_innermost_non_trivial_dim(&shape, &order), Some(Dim(2)));
+    }
+
+    #[test]
+    fn quant_uniform_per_axis_parse_roundtrip() {
+        // the transpose.mlir fixture's own form
+        let t = "!quant.uniform<u8:f16:2, {0.0016649433210784313, 0.0026649433210784313}>";
+        let q = parse_quantized_type(t).unwrap();
+        match &q {
+            QuantizedType::UniformPerAxis {
+                scales,
+                zero_points,
+                quantized_dim,
+                ..
+            } => {
+                assert_eq!(*quantized_dim, 2);
+                assert_eq!(scales.len(), 2);
+                assert_eq!(zero_points, &[0, 0]);
+            }
+            _ => panic!("wrong form"),
+        }
+        assert!(!q.is_signed());
+        assert_eq!(q.storage_min(), 0);
+        assert_eq!(q.storage_max(), 255);
+        assert_eq!(q.storage_integral_width(), 8);
+        assert_eq!(q.expressed(), ElemType::F16);
+        // the printer's scale spelling is Rust's shortest-roundtrip f64
+        // form (the reference's own double print differs in trailing
+        // digits); the load-bearing contract is parse(print(q)) == q
+        let re = parse_quantized_type(&q.to_mlir_string()).unwrap();
+        assert_eq!(re, q);
+        // QuantTypes.h:396-401 — per-axis isFixedPoint: signed + no zp 0
+        assert!(!q.is_fixed_point());
+    }
+
+    #[test]
+    fn quant_uniform_per_axis_bounds_and_zp() {
+        // the affine_reshape.mlir fixture: explicit bounds + i8 storage
+        let t = "!quant.uniform<i8<-127:127>:f16:1, {0.002174197219488189, 0.0013370063361220473}>";
+        let q = parse_quantized_type(t).unwrap();
+        assert!(q.is_signed());
+        assert_eq!(q.storage_min(), -127);
+        assert_eq!(q.storage_max(), 127);
+        assert!(q.has_storage_bounds());
+        assert_eq!(parse_quantized_type(&q.to_mlir_string()).unwrap(), q);
+        // zps present print as pairs
+        let t2 = "!quant.uniform<i8:f16:0, {1.5:3, 2.5:4}>";
+        let q2 = parse_quantized_type(t2).unwrap();
+        match &q2 {
+            QuantizedType::UniformPerAxis { zero_points, .. } => {
+                assert_eq!(zero_points, &[3, 4]);
+            }
+            _ => panic!("wrong form"),
+        }
+        assert_eq!(q2.to_mlir_string(), t2);
+    }
+
+    #[test]
+    fn quant_uniform_per_tensor_and_quantile() {
+        // per-tensor with zp
+        let q = parse_quantized_type("!quant.uniform<i8:f32, 0.5:3>").unwrap();
+        match &q {
+            QuantizedType::Uniform {
+                scale, zero_point, ..
+            } => {
+                assert!(*scale - 0.5 < 1e-12);
+                assert_eq!(*zero_point, 3);
+            }
+            _ => panic!("wrong form"),
+        }
+        assert!(q.is_signed());
+        // UniformQuantizedType::isFixedPoint — signed AND zp == 0
+        assert!(!q.is_fixed_point());
+        assert!(parse_quantized_type("!quant.uniform<i8:f32, 0.5>")
+            .unwrap()
+            .is_fixed_point());
+        // the palletization LUT storage form (expressed omitted)
+        let p = parse_quantized_type("!quant.uniform<quantile<ui4>>").unwrap();
+        match p.storage() {
+            QuantStorage::Quantile(qt) => {
+                assert_eq!(qt.storage, ElemType::U4);
+                assert!(!qt.should_default_to_signed());
+            }
+            _ => panic!("wrong storage"),
+        }
+        assert_eq!(p.storage_integral_width(), 4);
+        assert_eq!(p.storage_min(), 0);
+        assert_eq!(p.storage_max(), 15);
+        // the printer emits the storage by ElemType::name ("u4") + the
+        // identity params; the round-trip contract is re-parse equality
+        // (both 'u4'/'ui4' spellings parse to the same type)
+        assert_eq!(parse_quantized_type(&p.to_mlir_string()).unwrap(), p);
+        // a malformed form declines loudly
+        assert!(parse_quantized_type("!quant.uniform<u8:f16:1, {1.0, -2.0}>").is_err());
+    }
+
+    #[test]
+    fn ndtype_quant_decoration() {
+        // the substrate contract: elem_type stays the storage class,
+        // quant carries the QuantizedType; with_quant keeps shape/order.
+        let base = NdType::new(
+            Shape(vec![16, 128]),
+            DimsOrder::NC,
+            ElemType::I4,
+            MemoryKind::DDR,
+        );
+        let q = std::rc::Rc::new(parse_quantized_type("!quant.uniform<i4:f16, 1.0>").unwrap());
+        let t = base.with_quant(q);
+        assert!(t.is_quantized());
+        assert_eq!(t.elem_type, ElemType::I4);
+        assert_eq!(t.shape.raw(), &[16, 128]);
+        // allocation reads the storage width (QuantizedType::
+        // getStorageTypeIntegralWidth's role)
+        assert_eq!(t.total_alloc_size(), 16 * 128 / 2);
+        assert!(!base.is_quantized());
     }
 }

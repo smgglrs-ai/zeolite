@@ -841,6 +841,7 @@ fn print_elem(e: ElemType) -> &'static str {
         ElemType::U32 => "ui32",
         ElemType::U64 => "ui64",
         ElemType::I4 => "i4",
+        ElemType::U4 => "ui4",
     }
 }
 

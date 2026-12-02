@@ -516,7 +516,7 @@ fn is_unrolling_beneficial(
             // with the weights-import DynDeq chain).
             let width = elem.bit_width() as i64;
             match elem {
-                ElemType::I4 => {}
+                ElemType::I4 | ElemType::U4 => {}
                 ElemType::I8
                 | ElemType::I16
                 | ElemType::U8
