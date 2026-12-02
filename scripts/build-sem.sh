@@ -31,5 +31,5 @@ exec "$@"
 # 14 GB RSS and OOM-killed the host. ulimit -v is the per-process
 # hard cap: a runaway now dies with ENOMEM inside its own process,
 # failing the test loudly, instead of taking the box down.
-# 12 GB virtual — generous for legitimate tests, lethal to runaways.
-ulimit -v 12582912 2>/dev/null || true
+# 6 GB virtual — the honest peak is ~1 GB (cargo+rustc); runaways die here.
+ulimit -v 6291456 2>/dev/null || true
