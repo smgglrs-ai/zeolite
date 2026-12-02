@@ -71,8 +71,11 @@ members appear only as ABSENT below).
 silently: 39.4%.** Of the 210 silently-absent, **65 are option-gated
 mentions** (dead under the golden-config resolution — e.g. the entire
 low-precision/FQ family), leaving **145 unconditionally-reachable
-members with no marker at all**. Ops: **113 of 934 mnemonics modeled
-(12.1%)** — IE 57/237, VPU 37/262, VPURT 5/9, VPUIP 12/37 ("modeled" =
+members with no marker at all**. Ops: **349 of 934 mnemonics modeled
+(37.4%)** — IE 68/237, VPU 262/262 (stage39-opsvpu: the FULL VPU
+dialect table transcribed — see docs/vpux-opsvpu-report.md; "modeled"
+now includes the registry vocabulary, an upper bound on translated),
+VPURT 5/9, VPUIP 12/37 ("modeled" =
 referenced by our IR/pass code; an upper bound on translated, see
 `coverage-ops.tsv`). Serializer forms: **32/32 relocations and 10/10
 section types — fully covered** by the 1:1 wave-5 `vpux_elf` writer (the
@@ -172,9 +175,12 @@ silently-absent or gap classes TODAY. The full machine table:
 > 795525b2…c96 unchanged). **This is not "100% of the compiler":** the
 > census measures **16.7% of the reference NPU40XX default-hw pipeline
 > translated** (18.4% counting the emitter-implemented class, 32.1%
-> counting proven no-ops), **12.1% of the dialect-op surface modeled**,
-> and **1203 of 4559 layers of the first real-LLM target not yet
-> importable**. The gap lists — 152 loud, 145 unconditionally
+> counting proven no-ops), **37.4% of the dialect-op surface modeled
+> (the VPU dialect fully transcribed as DEFINITIONS — vocabulary, not
+> behavior; docs/vpux-opsvpu-report.md)**,
+> and **0 of 4559 layers of the first real-LLM target not yet
+> importable** (stage38-dsimport covered all 21 types; the
+> pass-pipeline translation is the remaining gap). The gap lists — 152 loud, 145 unconditionally
 > silently-absent (210 incl. option-gated) — are enumerated, owned, and
 > re-derivable (`coverage-passes.tsv`); they are the wave-4..8 backlog.
 
