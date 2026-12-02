@@ -1,23 +1,23 @@
-dialect	supply_ops	modeled	modeled_list
-?	29	0	
-Bytecode	110	0	
-Config	9	0	
-Const	9	1	Declare
-Core	2	1	ReinterpretCast
-ELF	13	0	
-ELFNPU37XX	6	0	
-HostExec	2	0	
-IE	237	57	Add,AffineReshape,And,Attention,AttentionDMA,AvgPool,Broadcast,Clamp,Concat,Convert,Convolution,DynamicDequantize,Expand,FakeQuantize,FullyConnected,Gather,Gelu,Greater,GroupConvolution,GroupQueryAttention,GroupTransposedConvolution,Interpolate,LayoutCast,MVN,MatMul,MaxPool,MaxPool8,MemPermute,Multiply,Pad,PermuteCast,PermuteQuantize,Power,QuantizeCast,RMS,Range,ReLU,ReduceL2,Reorder,Reshape,RoPE,SDPA,ScaleShift,ScatterUpdate,Select,ShapeCast,Sigmoid,Slice,SoftMax,Split,StridedSlice,Subtract,Swish,Tile,Transpose,TransposedConvolution,VariadicSplit
-NPUReg40XX	13	0	
-NPUReg50XX	13	0	
-NPUReg60XX	13	0	
-Net	6	0	
-Shave	16	0	
-VPU	262	37	Add,AffineReshape,AttentionDMA,Concat,Convert,Convolution,Copy,DepthToSpace,Dequantize,Expand,Gather,GatherDMA,Greater,GroupQuantCorrection,GroupSparseTensor,LayoutCast,MatMul,MaxPool,MaxPool8,MemPermute,Multiply,PermuteCast,PermuteQuantize,ReLU,Reshape,RoPE,ScaleShift,ScatterUpdate,ScatterUpdateSwDma,Select,ShapeCast,Sigmoid,Slice,SoftMax,Split,Swish,VerticalFusion
-VPUASM	12	0	
-VPUIP	37	12	ConcatView,Copy,DPUTask,Expand,GenericReshape,GroupSparseBuffer,PermuteCast,ShapeCast,StaticAlloc,SubView,Timestamp,UngroupSparseBuffer
-VPUIPDPU	83	0	
-VPUMI37XX	18	0	
-VPUMI40XX	22	0	
-VPURT	9	5	Alloc,ConfigureBarrier,DeclareBuffer,DeclareVirtualBarrier,Task
-VPURegMapped	13	0	
+dialect	supply_ops	modeled	modeled_list	registered	registered_list
+?	29	0		0	
+Bytecode	110	0		0	
+Config	9	0		0	
+Const	9	1	Declare	0	
+Core	2	1	ReinterpretCast	0	
+ELF	13	0		0	
+ELFNPU37XX	6	0		0	
+HostExec	2	0		0	
+IE	237	68	Add,AffineReshape,And,Attention,AttentionDMA,AvgPool,BitwiseAnd,Broadcast,Clamp,Concat,Convert,Convolution,Cos,Divide,DynamicDequantize,Expand,FakeQuantize,FullyConnected,Gather,Gelu,Greater,GroupConvolution,GroupQueryAttention,GroupTransposedConvolution,Interpolate,LayoutCast,LessEqual,MVN,MatMul,MaxPool,MaxPool8,MemPermute,Multiply,Pad,PermuteCast,PermuteQuantize,Power,QuantizeCast,RMS,Range,ReLU,ReduceL2,ReduceMean,ReduceProd,Reorder,Reshape,RoPE,SDPA,ScaleShift,ScatterUpdate,Select,ShapeCast,ShapeOf,Sigmoid,Sin,Slice,SoftMax,Split,Sqrt,Squeeze,StridedSlice,Subtract,Swish,Tile,Transpose,TransposedConvolution,Unsqueeze,VariadicSplit	237	Abs,Acos,Acosh,AdaptiveAvgPool,AdaptiveMaxPool,Add,AffineReshape,AlignedChannelsOpInterface,And,Asin,Asinh,Assign,Atan,Atanh,Attention,AttentionDMA,AvgPool,AvgPool16,BatchNormInference,BatchToSpace,BitwiseAnd,BitwiseLeftShift,BitwiseNot,BitwiseOr,BitwiseRightShift,BitwiseXor,Broadcast,Bucketize,CGCYield,CTCGreedyDecoder,CTCGreedyDecoderSeqLen,Ceiling,Clamp,CodeGenCapsule,Concat,Convert,ConvertLike,Convolution,ConvolutionBackpropData,Cos,Cosh,CumSum,DFT,DeformableConvolution,DeformablePSROIPooling,DepthToSpace,Dequantize,DetectionOutput,Divide,DynamicBroadcast,DynamicDataMask,DynamicDequantize,DynamicExpand,DynamicFakeQuantize,DynamicQuantize,DynamicReshape,DynamicTile,ElemTypeInfoOpInterface,EltwiseOp,Elu,EmbeddingBagOffsetsSum,EmbeddingBagPackedSum,EmbeddingSegmentsSum,Equal,Erf,ErfInv,ExecutorOpInterface,Exp,Expand,ExpandDilated,ExperimentalDetectronROIFeatureExtractor,ExtractImagePatches,Eye,FakeConvert,FakeQuantize,FlashSDPA,Floor,FloorMod,FullyConnected,GRN,GRUCell,GRUGates,GRUSequence,GRUSequenceLastPart,GatedDeltaNet,Gather,GatherElements,GatherND,GatherTree,Gelu,Greater,GreaterEqual,GridSample,GroupConvolution,GroupConvolutionBackpropData,GroupNormalization,GroupQuantCorrection,GroupQueryAttention,GroupTransposedConvolution,HSigmoid,HSwish,HardSigmoid,IDFT,IRDFT,ISTFT,If,Interpolate,Inverse,IsFinite,IsInf,LRN,LRN_IE,LSTMCell,LSTMGates,LSTMSequence,LayerOpInterface,LayerWithDmaInterface,LayerWithPermuteInterface,LayerWithPostOpInterface,LayoutCast,LayoutInfoOpInterface,LeakyRelu,Less,LessEqual,Log,LogSoftmax,LogSoftmaxPeak,LogSoftmaxTopK,LogicalNot,LogicalOr,LogicalXor,Loop,LoopSelect,LoopTerminator,MPEEngineInfoOpInterface,MVN,MVN6,MatMul,MaxPool,MaxPool8,Maximum,MemPermute,Minimum,Mish,Mod,Multiply,Negative,NonMaxSuppression,NonZero,NormalizeIE,NormalizeL2,NotEqual,OneHot,PRelu,PSROIPooling,Pad,PerAxisTile,PermuteCast,PermuteQuantize,Power,Proposal,Quantize,QuantizeCast,QuantizedLayerOpInterface,RDFT,RMS,ROIAlign,ROIPooling,RandomUniform,Range,ReLU,ReadValue,ReduceL1,ReduceL2,ReduceLogicalAnd,ReduceLogicalOr,ReduceMax,ReduceMean,ReduceMin,ReduceProd,ReduceSquare,ReduceSum,RegionYolo,Reorder,ReorgYolo,Reshape,Reverse,ReverseSequence,RoPE,Roll,Round,SDPA,SEOpInterface,STFT,ScaleShift,ScatterElementsUpdate,ScatterNDUpdate,ScatterUpdate,Select,Selu,ShapeCast,ShapeInfoOpInterface,ShapeOf,ShaveCodeGenSupportedOpInterface,ShuffleChannels,Sigmoid,Sign,Sin,Sinh,Slice,SoftMax,SoftPlus,SoftSign,SpaceToBatch,SpaceToDepthOp,Split,Sqrt,SquaredDiff,Squeeze,StridedSlice,Stub,Subtract,Swish,Tan,Tanh,TensorIterator,Tile,TopK,Transpose,TransposedConvolution,UnrollBatchOpInterface,Unsqueeze,Upsampling,VariadicSplit,ViewLikeOpInterface,Yield,YuvToRgb
+NPUReg40XX	13	0		0	
+NPUReg50XX	13	0		0	
+NPUReg60XX	13	0		0	
+Net	6	0		0	
+Shave	16	0		0	
+VPU	262	37	Add,AffineReshape,AttentionDMA,Concat,Convert,Convolution,Copy,DepthToSpace,Dequantize,Expand,Gather,GatherDMA,Greater,GroupQuantCorrection,GroupSparseTensor,LayoutCast,MatMul,MaxPool,MaxPool8,MemPermute,Multiply,PermuteCast,PermuteQuantize,ReLU,Reshape,RoPE,ScaleShift,ScatterUpdate,ScatterUpdateSwDma,Select,ShapeCast,Sigmoid,Slice,SoftMax,Split,Swish,VerticalFusion	24	Add,AffineReshape,Attention,AttentionDMA,Broadcast,Clamp,Concat,Convert,Convolution,Copy,Divide,Gather,MatMul,MaxPool8,Multiply,PermuteCast,ReLU,Reshape,RoPE,Sigmoid,SoftMax,Split,Subtract,Swish
+VPUASM	12	0		0	
+VPUIP	37	12	ConcatView,Copy,DPUTask,Expand,GenericReshape,GroupSparseBuffer,PermuteCast,ShapeCast,StaticAlloc,SubView,Timestamp,UngroupSparseBuffer	3	DPUTask,StaticAlloc,SubView
+VPUIPDPU	83	0		0	
+VPUMI37XX	18	0		0	
+VPUMI40XX	22	0		0	
+VPURT	9	5	Alloc,ConfigureBarrier,DeclareBuffer,DeclareVirtualBarrier,Task	5	Alloc,AllocDistributed,ConfigureBarrier,DeclareBuffer,DeclareVirtualBarrier
+VPURegMapped	13	0		0	

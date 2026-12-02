@@ -71,10 +71,15 @@ members appear only as ABSENT below).
 silently: 39.4%.** Of the 210 silently-absent, **65 are option-gated
 mentions** (dead under the golden-config resolution — e.g. the entire
 low-precision/FQ family), leaving **145 unconditionally-reachable
-members with no marker at all**. Ops: **113 of 934 mnemonics modeled
-(12.1%)** — IE 57/237, VPU 37/262, VPURT 5/9, VPUIP 12/37 ("modeled" =
+members with no marker at all**. Ops: **124 of 934 mnemonics modeled
+(13.3%)** — IE 68/237, VPU 37/262, VPURT 5/9, VPUIP 12/37 ("modeled" =
 referenced by our IR/pass code; an upper bound on translated, see
-`coverage-ops.tsv`). Serializer forms: **32/32 relocations and 10/10
+`coverage-ops.tsv`); **IE REGISTERED 237/237** (stage39-opsie — every IE
+supply row is a registry DEFINITION: 221 ops + 15 `OpInterface` defs +
+1 `NativeOpTrait` def, machine-transcribed by
+`scripts/ie-td-transcribe.py` and self-verified against
+`supply-ops.tsv`, see §4.6); registered across all dialects: 269/934.
+Serializer forms: **32/32 relocations and 10/10
 section types — fully covered** by the 1:1 wave-5 `vpux_elf` writer (the
 roundtrip gate). Conversion patterns: 141 `RewritePattern` impls on our
 side vs 162 reference classes (count-comparable only — no per-pattern
@@ -100,6 +105,52 @@ by the census — the flip moves them from "unregistered" to properly
 registered: the DEMAND registry's loud-gap rows fell 208→191 and its
 translated rows rose 131→139 +9 emitter). All five byte gates green;
 `zeolite blob` sha256 unchanged.
+
+### 4.6 The stage39-opsie IE batch (registered vs modeled — the split)
+
+Batch 1 of the 100%-coverage program transcribed the ENTIRE IE dialect
+def surface into the `DialectRegistry`:
+
+- **The tool**: `scripts/ie-td-transcribe.py` parses the IE tablegen
+  op-definition grammar (def headers, base/trait lists nesting-aware,
+  `ins`/`outs`/`region` tuples) in the pinned checkout and emits
+  `src/vpux/ir/ie_ops_generated.rs` + the behavioral-follow-up ledger
+  `docs/data/census/ie-behavioral-followups.tsv`. It SELF-VERIFIES: the
+  emitted (def, mnemonic, file, line) set is diffed against
+  `supply-ops.tsv` — 237/237 rows matched, the tool fails loudly on
+  drift, so op coverage became mechanical.
+- **The count**: 237 supply rows = **221 ops + 15 `OpInterface` defs +
+  1 `NativeOpTrait` def** (the last 16 are interface/trait defs the
+  supply census counts because their mnemonics contain "Op"; the
+  registry carries them with their true `OpKind` so pass-level
+  interface dispatch — `lookup_dialect("IE",
+  "LayerWithPostOpInterface")` — is first-class). Semantic-.cpp
+  citations resolved for all 237: 210 per-op files by snake-case, 12
+  via a def-name method index (e.g. `IE_LeakyReluOp` lives in
+  `prelu.cpp`, `IE_GroupConvolutionOp` in `convolution.cpp`,
+  `IE_CGYieldOp`/`IE_StubOp` in `codegen_capsule.cpp`), 15 interface
+  files.
+- **What an entry carries**: name, kind, the .td citation
+  (file:line + def name), the semantic .cpp citation, the trait list
+  (`DeclareOpInterfaceMethods<X, ["m"]>` normalized to `X(m)`), the
+  operand tuple, the attribute tuple (split by the stated
+  Attr-type-name heuristic), the result tuple, the region list.
+  Entries are DEFINITIONS — the vocabulary; the pass-level BEHAVIOR is
+  separate work, recorded per op in the ledger
+  (infer_return_types / verifier / custom_builders / regions /
+  canonicalizer / fold flags, machine-detected from the .cpp), never
+  faked.
+- **The census split**: `modeled` (an op our IR/pass code REFERENCES —
+  the old, behavior-adjacent metric) vs `registered` (a def the
+  registry CARRIES — vocabulary). Before/after this batch: IE
+  registered 0 → **237/237**; IE modeled 57 → 68 (the +11 is the
+  stage38-regdebt/dsimport merges' `OpName` references, refreshed by
+  this regeneration — the committed census files predated those
+  merges; nothing in this batch adds modeled references).
+- **Gates**: the five byte gates green, `zeolite blob` sha256
+  795525b2…c96 unchanged (registry additions are additive vocabulary —
+  nothing consumes the new entries yet), 5 new unit tests
+  (`ie_ops_generated::tests`).
 
 ### The silently-absent list (owners)
 
@@ -138,10 +189,16 @@ Input: the genai corpus entry
 (`~/.cache/zeolite/deepseek-r1-1.5b-genai/`, the compilable OpenVINO
 NPU genai export — see the dsgolden session's docs/vpux-dsgolden.md:
 the real compiler ACCEPTS it, 1.53 GB blob, ~26 s compile). The census
-parses the model's XML (read-only): **4559 layers, 31 distinct types**.
-Our wave-2 frontend imports 10 types; **21 types / 1203 layers (26.4%)
-are NOT importable** — every one of them IS in the reference IE opset
-(the reference compiles the model; the gap is entirely ours).
+parses the model's XML (read-only): **4559 layers, 31 distinct types**. STALE-BY-MERGES, NOW REFRESHED (stage39-opsie regeneration):
+the committed `llm-gap.tsv` predated the stage38-dsimport frontend
+completion — re-running the census now reports **0 types / 0 layers not
+importable** (all 21 previously-missing parsers — Convert, Concat,
+Slice, Unsqueeze, Broadcast, the RMSNorm quartet, SDPA, Swish, the RoPE
+tail — landed in `frontend/ie.rs` by the dsimport session; see
+docs/vpux-dsgolden.md). The import SURFACE is complete; the honest
+remaining gap moved to the pass pipeline (which of the reference's
+nGraph/IE passes fire on the 4787-op graph — the recorded next mile)
+and the blob-side NETDESC comparison.
 
 Ranked by layer count (the dependency-ordered work list):
 
@@ -157,13 +214,15 @@ Ranked by layer count (the dependency-ordered work list):
 | 8 | Swish | 28 | SwiLU FFN (the SwishFusion pattern is translated; the import parser is not) |
 | 9 | ShapeOf 5, Range 3, Subtract 2, Squeeze 2, BitwiseAnd 2, Sin 1, Cos 1, LessEqual 1, ReduceProd 1, Select 1 | 19 | the RoPE/position-id tail |
 
-Dependency order: the frontend parsers first (all 21, they are the
-first-mile stop), then the IE passes their graphs trigger — the census
+Dependency order: ~~the frontend parsers first (all 21, they are the
+first-mile stop)~~ — DONE (stage38-dsimport, the refresh above); the
+next mile is the IE passes their graphs trigger — the census
 cross-references each against §4: the low-precision family stays dead
 (f16 model), but `IE.fuse-rms-norm`, the dynamic-shape
 transformations, and the SDPA decomposition chain are all in the
 silently-absent or gap classes TODAY. The full machine table:
-`llm-gap.tsv`.
+`llm-gap.tsv` (now import-complete; keep it as the per-type layer-count
+reference for the pass work).
 
 ## 7. The honest claim restatement
 
@@ -172,9 +231,12 @@ silently-absent or gap classes TODAY. The full machine table:
 > 795525b2…c96 unchanged). **This is not "100% of the compiler":** the
 > census measures **16.7% of the reference NPU40XX default-hw pipeline
 > translated** (18.4% counting the emitter-implemented class, 32.1%
-> counting proven no-ops), **12.1% of the dialect-op surface modeled**,
-> and **1203 of 4559 layers of the first real-LLM target not yet
-> importable**. The gap lists — 152 loud, 145 unconditionally
+> counting proven no-ops), **13.3% of the dialect-op surface modeled /
+> 28.8% registered** (the IE dialect's 237 defs are fully registered as
+> vocabulary — batch 1 of the 100%-coverage program; their pass-level
+> behavior is the recorded follow-up, §4.6), and the first real-LLM
+> target is now fully IMPORTABLE (pass-pipeline + blob equivalence on
+> it remain open). The gap lists — 152 loud, 145 unconditionally
 > silently-absent (210 incl. option-gated) — are enumerated, owned, and
 > re-derivable (`coverage-passes.tsv`); they are the wave-4..8 backlog.
 
@@ -192,15 +254,24 @@ silently-absent or gap classes TODAY. The full machine table:
   in §4. The registry no longer underreports translated work.
 - "modeled" ops is an upper bound (a name referenced ≠ fully
   translated); a per-op verifier/serializer coverage table is the
-  follow-up.
+  follow-up. stage39-opsie split the metric: `registered` (registry
+  vocabulary, IE now 237/237) vs `modeled` (referenced by IR/pass
+  code) — a registered def with no consumer is honest vocabulary, and
+  the behavioral debt per def is machine-recorded in
+  `ie-behavioral-followups.tsv` (the follow-up WORK LIST for the IE
+  batch: infer_return_types, verifiers, builders per op).
 - IE/VPU-phase per-member executable fire classification (the VPUIP
   tail has one) — needed before any "corpus proves X% no-op" claim
   beyond the tail.
 - Conversion patterns are count-compared (141 vs 162), not
   name-mapped yet.
 
-Gates: `cargo test` 1081 passed / 1 failed — the failure is
-`zdec6_dbg_compile_perf`, the DOCUMENTED pre-existing merged-HEAD perf
-flap (load-sensitive; re-passed solo in this session). fmt clean. Every
-cargo invocation through `scripts/build-sem.sh`. Goldens and the
-parallel sessions' worktrees untouched (dsgolden read only).
+Gates: `cargo test` 1103 passed / 3 failed — the failures are the
+DOCUMENTED pre-existing compile-perf flaps (gqa4/zdec6/zdec7
+`_compile_perf`, load-sensitive: the box ran load-average ~19 from the
+parallel opsvpu/lit/dsngraph sessions; gqa4 re-passed solo at ratio
+1.108 vs the 1.2 gate, and zdec6 reproduced the failure AT THE PARENT
+COMMIT under the same load — verified environmental by A/B, the
+dsimport session's method). fmt clean. Every cargo invocation through
+`scripts/build-sem.sh`. Goldens and the parallel sessions' worktrees
+untouched (dsgolden read only).

@@ -3,240 +3,240 @@
 # reference .cpp carries that a pass-level translation still owes.
 # (registry DEFINITIONS are landed; these flags are the follow-up.)
 def	mnemonic	kind	cpp	cpp_resolution	infer_return_types	verifier	custom_builders	regions	canonicalizer	fold	traits	summary
-IE_EluOp	Elu	Op	IE/IR/ops/elu.cpp	per-op file	no	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface;IE_EltwiseOp	InferenceEngine Elu layer
-IE_GeluOp	Gelu	Op	IE/IR/ops/gelu.cpp	per-op file	no	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface;ReifyRankedShapedTypeOpInterface(reifyResultShapes);IE_EltwiseOp	InferenceEngine Gelu layer
-IE_HardSigmoidOp	HardSigmoid	Op	IE/IR/ops/hard_sigmoid.cpp	per-op file	no	no	no	no	no	no	ReifyRankedShapedTypeOpInterface(reifyResultShapes);AttrSizedOperandSegments	InferenceEngine HardSigmoid layer
-IE_HSigmoidOp	HSigmoid	Op	IE/IR/ops/hsigmoid.cpp	per-op file	no	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface;IE_EltwiseOp	InferenceEngine HSigmoid layer
-IE_HSwishOp	HSwish	Op	IE/IR/ops/hswish.cpp	per-op file	no	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface;IE_EltwiseOp	InferenceEngine HSwish layer
+IE_EluOp	Elu	Op	IE/IR/ops/elu.cpp	per-op file	yes	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface;IE_EltwiseOp	InferenceEngine Elu layer
+IE_GeluOp	Gelu	Op	IE/IR/ops/gelu.cpp	per-op file	yes	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface;ReifyRankedShapedTypeOpInterface(reifyResultShapes);IE_EltwiseOp	InferenceEngine Gelu layer
+IE_HardSigmoidOp	HardSigmoid	Op	IE/IR/ops/hard_sigmoid.cpp	per-op file	yes	yes	no	no	yes	no	ReifyRankedShapedTypeOpInterface(reifyResultShapes);AttrSizedOperandSegments	InferenceEngine HardSigmoid layer
+IE_HSigmoidOp	HSigmoid	Op	IE/IR/ops/hsigmoid.cpp	per-op file	yes	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface;IE_EltwiseOp	InferenceEngine HSigmoid layer
+IE_HSwishOp	HSwish	Op	IE/IR/ops/hswish.cpp	per-op file	yes	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface;IE_EltwiseOp	InferenceEngine HSwish layer
 IE_LeakyReluOp	LeakyRelu	Op	IE/IR/ops.cpp	shared fallback	no	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface;IE_EltwiseOp	InferenceEngine LeakyRelu layer
-IE_LogSoftmaxOp	LogSoftmax	Op	IE/IR/ops/log_softmax.cpp	per-op file	no	no	no	no	no	no		InferenceEngine LogSoftmax layer
-IE_MishOp	Mish	Op	IE/IR/ops/mish.cpp	per-op file	no	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface;IE_EltwiseOp	InferenceEngine Mish layer
-IE_PReluOp	PRelu	Op	IE/IR/ops/prelu.cpp	per-op file	no	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface;ReifyRankedShapedTypeOpInterface(reifyResultShapes);IE_EltwiseOp	InferenceEngine PRelu layer
-IE_ReLUOp	ReLU	Op	IE/IR/ops/relu.cpp	per-op file	no	no	no	no	no	no	IE_EltwiseOp;IE_ShaveCodeGenSupportedOpInterface;ReifyRankedShapedTypeOpInterface(reifyResultShapes);StaticShapeOpInterface	InferenceEngine ReLU layer
-IE_SeluOp	Selu	Op	IE/IR/ops/selu.cpp	per-op file	no	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface;IE_EltwiseOp;AttrSizedOperandSegments	InferenceEngine Selu layer
-IE_SigmoidOp	Sigmoid	Op	IE/IR/ops/sigmoid.cpp	per-op file	no	no	no	no	no	no	ReifyRankedShapedTypeOpInterface(reifyResultShapes);IE_EltwiseOp	InferenceEngine Sigmoid layer
-IE_SoftMaxOp	SoftMax	Op	IE/IR/ops/softmax.cpp	per-op file	no	no	no	no	no	no	ReifyRankedShapedTypeOpInterface(reifyResultShapes);IE_ShaveCodeGenSupportedOpInterface	InferenceEngine SoftMax layer
-IE_SoftPlusOp	SoftPlus	Op	IE/IR/ops/softplus.cpp	per-op file	no	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface;IE_EltwiseOp	InferenceEngine SoftPlus layer
-IE_SoftSignOp	SoftSign	Op	IE/IR/ops/softsign.cpp	per-op file	no	no	no	no	no	no	IE_EltwiseOp	InferenceEngine SoftSign layer
-IE_SwishOp	Swish	Op	IE/IR/ops/swish.cpp	per-op file	no	no	no	no	no	no	IE_EltwiseOp	InferenceEngine Swish layer
-IE_AbsOp	Abs	Op	IE/IR/ops/abs.cpp	per-op file	no	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface;IE_EltwiseOp	InferenceEngine Abs layer
-IE_AcosOp	Acos	Op	IE/IR/ops/acos.cpp	per-op file	no	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface;IE_EltwiseOp	InferenceEngine Acos layer
-IE_AcoshOp	Acosh	Op	IE/IR/ops/acosh.cpp	per-op file	no	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface;IE_EltwiseOp	InferenceEngine Acosh layer
-IE_AsinOp	Asin	Op	IE/IR/ops/asin.cpp	per-op file	no	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface;IE_EltwiseOp	InferenceEngine Asin layer
-IE_AsinhOp	Asinh	Op	IE/IR/ops/asinh.cpp	per-op file	no	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface;IE_EltwiseOp	InferenceEngine Asinh layer
-IE_AtanOp	Atan	Op	IE/IR/ops/atan.cpp	per-op file	no	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface;IE_EltwiseOp;ReifyRankedShapedTypeOpInterface(reifyResultShapes)	InferenceEngine Atan layer
-IE_AtanhOp	Atanh	Op	IE/IR/ops/atanh.cpp	per-op file	no	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface;IE_EltwiseOp	InferenceEngine Atanh layer
-IE_CeilingOp	Ceiling	Op	IE/IR/ops/ceiling.cpp	per-op file	no	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface;IE_EltwiseOp	InferenceEngine Ceiling layer
-IE_ClampOp	Clamp	Op	IE/IR/ops/clamp.cpp	per-op file	no	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface;IE_EltwiseOp;ReifyRankedShapedTypeOpInterface(reifyResultShapes)	InferenceEngine Clamp layer
-IE_CosOp	Cos	Op	IE/IR/ops/cos.cpp	per-op file	no	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface;IE_EltwiseOp	InferenceEngine Cos layer
-IE_CoshOp	Cosh	Op	IE/IR/ops/cosh.cpp	per-op file	no	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface;IE_EltwiseOp	InferenceEngine Cosh layer
-IE_CumSumOp	CumSum	Op	IE/IR/ops/cum_sum.cpp	per-op file	no	no	no	no	no	no		InferenceEngine CumSum layer
-IE_ErfOp	Erf	Op	IE/IR/ops/erf.cpp	per-op file	no	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface;IE_EltwiseOp	InferenceEngine Erf layer
-IE_ErfInvOp	ErfInv	Op	IE/IR/ops/erfinv.cpp	per-op file	no	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface;IE_EltwiseOp	InferenceEngine ErfInv layer
-IE_ExpOp	Exp	Op	IE/IR/ops/exp.cpp	per-op file	no	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface;IE_EltwiseOp	InferenceEngine Exp layer
-IE_FloorOp	Floor	Op	IE/IR/ops/floor.cpp	per-op file	no	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface;IE_EltwiseOp	InferenceEngine Floor layer
-IE_InverseOp	Inverse	Op	IE/IR/ops/inverse.cpp	per-op file	no	no	no	no	no	no		InferenceEngine Inverse layer
-IE_LogOp	Log	Op	IE/IR/ops/log.cpp	per-op file	no	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface;IE_EltwiseOp	InferenceEngine Log layer
-IE_NegativeOp	Negative	Op	IE/IR/ops/negative.cpp	per-op file	no	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface;IE_EltwiseOp	InferenceEngine Negative layer
-IE_RoundOp	Round	Op	IE/IR/ops/round.cpp	per-op file	no	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface;IE_EltwiseOp	InferenceEngine Round layer
-IE_SignOp	Sign	Op	IE/IR/ops/sign.cpp	per-op file	no	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface;IE_EltwiseOp	InferenceEngine Sign layer
-IE_SinOp	Sin	Op	IE/IR/ops/sin.cpp	per-op file	no	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface;IE_EltwiseOp	InferenceEngine Sin layer
-IE_SinhOp	Sinh	Op	IE/IR/ops/sinh.cpp	per-op file	no	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface;IE_EltwiseOp	InferenceEngine Sinh layer
-IE_SqrtOp	Sqrt	Op	IE/IR/ops/sqrt.cpp	per-op file	no	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface;IE_EltwiseOp	InferenceEngine Sqrt layer
-IE_TanOp	Tan	Op	IE/IR/ops/tan.cpp	per-op file	no	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface;IE_EltwiseOp	InferenceEngine Tan layer
-IE_TanhOp	Tanh	Op	IE/IR/ops/tanh.cpp	per-op file	no	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface;IE_EltwiseOp;ReifyRankedShapedTypeOpInterface(reifyResultShapes)	InferenceEngine Tanh layer
-IE_BitwiseAndOp	BitwiseAnd	Op	IE/IR/ops/bitwise_and.cpp	per-op file	no	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface;Commutative;IE_EltwiseOp	InferenceEngine BitwiseAndOp layer
-IE_BitwiseNotOp	BitwiseNot	Op	IE/IR/ops/bitwise_not.cpp	per-op file	no	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface;IE_EltwiseOp	InferenceEngine BitwiseNotOp layer
-IE_BitwiseOrOp	BitwiseOr	Op	IE/IR/ops/bitwise_or.cpp	per-op file	no	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface;Commutative;IE_EltwiseOp	InferenceEngine BitwiseOrOp layer
-IE_BitwiseXorOp	BitwiseXor	Op	IE/IR/ops/bitwise_xor.cpp	per-op file	no	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface;Commutative;IE_EltwiseOp	InferenceEngine BitwiseXorOp layer
-IE_BitwiseRightShiftOp	BitwiseRightShift	Op	IE/IR/ops/bitwise_right_shift.cpp	per-op file	no	no	no	no	no	no	IE_EltwiseOp	InferenceEngine BitwiseRightShiftOp layer
-IE_BitwiseLeftShiftOp	BitwiseLeftShift	Op	IE/IR/ops/bitwise_left_shift.cpp	per-op file	no	no	no	no	no	no	IE_EltwiseOp	InferenceEngine BitwiseLeftShiftOp layer
-IE_EqualOp	Equal	Op	IE/IR/ops/equal.cpp	per-op file	no	no	no	no	no	no	IE_EltwiseOp;Commutative;IE_ShaveCodeGenSupportedOpInterface;ReifyRankedShapedTypeOpInterface(reifyResultShapes)	InferenceEngine Equal layer
-IE_GreaterOp	Greater	Op	IE/IR/ops/greater.cpp	per-op file	no	no	no	no	no	no	IE_EltwiseOp;IE_ShaveCodeGenSupportedOpInterface;ReifyRankedShapedTypeOpInterface(reifyResultShapes)	InferenceEngine Greater layer
-IE_GreaterEqualOp	GreaterEqual	Op	IE/IR/ops/greater_equal.cpp	per-op file	no	no	no	no	no	no	IE_EltwiseOp;IE_ShaveCodeGenSupportedOpInterface;ReifyRankedShapedTypeOpInterface(reifyResultShapes)	InferenceEngine GreaterEqual layer
-IE_LessOp	Less	Op	IE/IR/ops/less.cpp	per-op file	no	no	no	no	no	no	IE_EltwiseOp;IE_ShaveCodeGenSupportedOpInterface;ReifyRankedShapedTypeOpInterface(reifyResultShapes)	InferenceEngine Less layer
-IE_LessEqualOp	LessEqual	Op	IE/IR/ops/less_equal.cpp	per-op file	no	no	no	no	no	no	IE_EltwiseOp;IE_ShaveCodeGenSupportedOpInterface;ReifyRankedShapedTypeOpInterface(reifyResultShapes)	InferenceEngine LessEqual layer
-IE_NotEqualOp	NotEqual	Op	IE/IR/ops/not_equal.cpp	per-op file	no	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface;Commutative;IE_EltwiseOp	InferenceEngine NotEqual layer
-IE_IsInfOp	IsInf	Op	IE/IR/ops/isinf.cpp	per-op file	no	no	no	no	no	no	IE_EltwiseOp	InferenceEngine IsInf layer
-IE_IsFiniteOp	IsFinite	Op	IE/IR/ops/isfinite.cpp	per-op file	no	no	no	no	no	no	IE_EltwiseOp	InferenceEngine IsFinite layer
-IE_IfOp	If	Op	IE/IR/ops/if.cpp	per-op file	no	no	no	yes	no	no	InferShapedTypeOpInterface(inferReturnTypeComponents);SingleBlockImplicitTerminator<"YieldOp">;RecursiveMemoryEffects	InferenceEngine Conditional if layer
-IE_LoopOp	Loop	Op	IE/IR/ops/loop.cpp	per-op file	no	no	no	yes	no	no	InferShapedTypeOpInterface(inferReturnTypeComponents);SingleBlockImplicitTerminator<"LoopTerminatorOp">;RecursiveMemoryEffects	InferenceEngine Loop layer
-IE_LoopSelectOp	LoopSelect	Op	IE/IR/ops/loop_select.cpp	per-op file	no	no	no	no	no	no		Select a slice of the input according to collected execution conditions, helping implement Loop Op.
-IE_LoopTerminatorOp	LoopTerminator	Op	IE/IR/ops/loop_terminator.cpp	per-op file	no	no	no	no	no	no	ParentOneOf<["TensorIteratorOp", "LoopOp"]>;RegionBranchTerminatorOpInterface;Pure;Terminator	Terminator for wrapping TensorIterator or Loop body module
-IE_TensorIteratorOp	TensorIterator	Op	IE/IR/ops/tensor_iterator.cpp	per-op file	no	no	no	yes	no	no	InferShapedTypeOpInterface(inferReturnTypeComponents);SingleBlockImplicitTerminator<"LoopTerminatorOp">;RecursiveMemoryEffects	InferenceEngine Tensor Iterator layer
-IE_YieldOp	Yield	Op	IE/IR/ops/yield.cpp	per-op file	no	no	no	no	no	no	HasParent<"IfOp">;RegionBranchTerminatorOpInterface;Pure;Terminator	Terminator for wrapping operation
-IE_ConvolutionOp	Convolution	Op	IE/IR/ops/convolution.cpp	per-op file	no	no	no	no	no	no	AttrSizedOperandSegments;IE_ShapeInfoOpInterface;ReifyRankedShapedTypeOpInterface(reifyResultShapes);StaticShapeOpInterface	InferenceEngine Convolution layer
-IE_ConvolutionBackpropDataOp	ConvolutionBackpropData	Op	IE/IR/ops/convolution_backprop_data.cpp	per-op file	no	no	no	no	no	no		InferenceEngine ConvolutionBackpropData layer
-IE_DeformableConvolutionOp	DeformableConvolution	Op	IE/IR/ops/deformable_convolution.cpp	per-op file	no	no	no	no	no	no		InferenceEngine DeformableConvolution layer
-IE_FullyConnectedOp	FullyConnected	Op	IE/IR/ops/fully_connected.cpp	per-op file	no	no	no	no	no	no	ReifyRankedShapedTypeOpInterface(reifyResultShapes);StaticShapeOpInterface	InferenceEngine FullyConnected layer
+IE_LogSoftmaxOp	LogSoftmax	Op	IE/IR/ops/log_softmax.cpp	per-op file	yes	no	no	no	no	yes		InferenceEngine LogSoftmax layer
+IE_MishOp	Mish	Op	IE/IR/ops/mish.cpp	per-op file	yes	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface;IE_EltwiseOp	InferenceEngine Mish layer
+IE_PReluOp	PRelu	Op	IE/IR/ops/prelu.cpp	per-op file	yes	no	no	no	yes	no	IE_ShaveCodeGenSupportedOpInterface;ReifyRankedShapedTypeOpInterface(reifyResultShapes);IE_EltwiseOp	InferenceEngine PRelu layer
+IE_ReLUOp	ReLU	Op	IE/IR/ops/relu.cpp	per-op file	yes	no	no	no	no	no	IE_EltwiseOp;IE_ShaveCodeGenSupportedOpInterface;ReifyRankedShapedTypeOpInterface(reifyResultShapes);StaticShapeOpInterface	InferenceEngine ReLU layer
+IE_SeluOp	Selu	Op	IE/IR/ops/selu.cpp	per-op file	yes	no	no	no	yes	no	IE_ShaveCodeGenSupportedOpInterface;IE_EltwiseOp;AttrSizedOperandSegments	InferenceEngine Selu layer
+IE_SigmoidOp	Sigmoid	Op	IE/IR/ops/sigmoid.cpp	per-op file	yes	no	no	no	no	no	ReifyRankedShapedTypeOpInterface(reifyResultShapes);IE_EltwiseOp	InferenceEngine Sigmoid layer
+IE_SoftMaxOp	SoftMax	Op	IE/IR/ops/softmax.cpp	per-op file	yes	no	yes	no	yes	yes	ReifyRankedShapedTypeOpInterface(reifyResultShapes);IE_ShaveCodeGenSupportedOpInterface	InferenceEngine SoftMax layer
+IE_SoftPlusOp	SoftPlus	Op	IE/IR/ops/softplus.cpp	per-op file	yes	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface;IE_EltwiseOp	InferenceEngine SoftPlus layer
+IE_SoftSignOp	SoftSign	Op	IE/IR/ops/softsign.cpp	per-op file	yes	no	no	no	no	no	IE_EltwiseOp	InferenceEngine SoftSign layer
+IE_SwishOp	Swish	Op	IE/IR/ops/swish.cpp	per-op file	yes	no	no	no	yes	no	IE_EltwiseOp	InferenceEngine Swish layer
+IE_AbsOp	Abs	Op	IE/IR/ops/abs.cpp	per-op file	yes	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface;IE_EltwiseOp	InferenceEngine Abs layer
+IE_AcosOp	Acos	Op	IE/IR/ops/acos.cpp	per-op file	yes	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface;IE_EltwiseOp	InferenceEngine Acos layer
+IE_AcoshOp	Acosh	Op	IE/IR/ops/acosh.cpp	per-op file	yes	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface;IE_EltwiseOp	InferenceEngine Acosh layer
+IE_AsinOp	Asin	Op	IE/IR/ops/asin.cpp	per-op file	yes	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface;IE_EltwiseOp	InferenceEngine Asin layer
+IE_AsinhOp	Asinh	Op	IE/IR/ops/asinh.cpp	per-op file	yes	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface;IE_EltwiseOp	InferenceEngine Asinh layer
+IE_AtanOp	Atan	Op	IE/IR/ops/atan.cpp	per-op file	yes	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface;IE_EltwiseOp;ReifyRankedShapedTypeOpInterface(reifyResultShapes)	InferenceEngine Atan layer
+IE_AtanhOp	Atanh	Op	IE/IR/ops/atanh.cpp	per-op file	yes	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface;IE_EltwiseOp	InferenceEngine Atanh layer
+IE_CeilingOp	Ceiling	Op	IE/IR/ops/ceiling.cpp	per-op file	yes	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface;IE_EltwiseOp	InferenceEngine Ceiling layer
+IE_ClampOp	Clamp	Op	IE/IR/ops/clamp.cpp	per-op file	yes	yes	no	no	yes	yes	IE_ShaveCodeGenSupportedOpInterface;IE_EltwiseOp;ReifyRankedShapedTypeOpInterface(reifyResultShapes)	InferenceEngine Clamp layer
+IE_CosOp	Cos	Op	IE/IR/ops/cos.cpp	per-op file	yes	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface;IE_EltwiseOp	InferenceEngine Cos layer
+IE_CoshOp	Cosh	Op	IE/IR/ops/cosh.cpp	per-op file	yes	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface;IE_EltwiseOp	InferenceEngine Cosh layer
+IE_CumSumOp	CumSum	Op	IE/IR/ops/cum_sum.cpp	per-op file	yes	yes	no	no	yes	yes		InferenceEngine CumSum layer
+IE_ErfOp	Erf	Op	IE/IR/ops/erf.cpp	per-op file	yes	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface;IE_EltwiseOp	InferenceEngine Erf layer
+IE_ErfInvOp	ErfInv	Op	IE/IR/ops/erfinv.cpp	per-op file	yes	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface;IE_EltwiseOp	InferenceEngine ErfInv layer
+IE_ExpOp	Exp	Op	IE/IR/ops/exp.cpp	per-op file	yes	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface;IE_EltwiseOp	InferenceEngine Exp layer
+IE_FloorOp	Floor	Op	IE/IR/ops/floor.cpp	per-op file	yes	no	no	no	no	yes	IE_ShaveCodeGenSupportedOpInterface;IE_EltwiseOp	InferenceEngine Floor layer
+IE_InverseOp	Inverse	Op	IE/IR/ops/inverse.cpp	per-op file	yes	no	no	no	no	no		InferenceEngine Inverse layer
+IE_LogOp	Log	Op	IE/IR/ops/log.cpp	per-op file	yes	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface;IE_EltwiseOp	InferenceEngine Log layer
+IE_NegativeOp	Negative	Op	IE/IR/ops/negative.cpp	per-op file	yes	no	no	no	yes	no	IE_ShaveCodeGenSupportedOpInterface;IE_EltwiseOp	InferenceEngine Negative layer
+IE_RoundOp	Round	Op	IE/IR/ops/round.cpp	per-op file	yes	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface;IE_EltwiseOp	InferenceEngine Round layer
+IE_SignOp	Sign	Op	IE/IR/ops/sign.cpp	per-op file	yes	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface;IE_EltwiseOp	InferenceEngine Sign layer
+IE_SinOp	Sin	Op	IE/IR/ops/sin.cpp	per-op file	yes	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface;IE_EltwiseOp	InferenceEngine Sin layer
+IE_SinhOp	Sinh	Op	IE/IR/ops/sinh.cpp	per-op file	yes	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface;IE_EltwiseOp	InferenceEngine Sinh layer
+IE_SqrtOp	Sqrt	Op	IE/IR/ops/sqrt.cpp	per-op file	yes	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface;IE_EltwiseOp	InferenceEngine Sqrt layer
+IE_TanOp	Tan	Op	IE/IR/ops/tan.cpp	per-op file	yes	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface;IE_EltwiseOp	InferenceEngine Tan layer
+IE_TanhOp	Tanh	Op	IE/IR/ops/tanh.cpp	per-op file	yes	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface;IE_EltwiseOp;ReifyRankedShapedTypeOpInterface(reifyResultShapes)	InferenceEngine Tanh layer
+IE_BitwiseAndOp	BitwiseAnd	Op	IE/IR/ops/bitwise_and.cpp	per-op file	yes	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface;Commutative;IE_EltwiseOp	InferenceEngine BitwiseAndOp layer
+IE_BitwiseNotOp	BitwiseNot	Op	IE/IR/ops/bitwise_not.cpp	per-op file	yes	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface;IE_EltwiseOp	InferenceEngine BitwiseNotOp layer
+IE_BitwiseOrOp	BitwiseOr	Op	IE/IR/ops/bitwise_or.cpp	per-op file	yes	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface;Commutative;IE_EltwiseOp	InferenceEngine BitwiseOrOp layer
+IE_BitwiseXorOp	BitwiseXor	Op	IE/IR/ops/bitwise_xor.cpp	per-op file	yes	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface;Commutative;IE_EltwiseOp	InferenceEngine BitwiseXorOp layer
+IE_BitwiseRightShiftOp	BitwiseRightShift	Op	IE/IR/ops/bitwise_right_shift.cpp	per-op file	yes	no	no	no	no	no	IE_EltwiseOp	InferenceEngine BitwiseRightShiftOp layer
+IE_BitwiseLeftShiftOp	BitwiseLeftShift	Op	IE/IR/ops/bitwise_left_shift.cpp	per-op file	yes	no	no	no	no	no	IE_EltwiseOp	InferenceEngine BitwiseLeftShiftOp layer
+IE_EqualOp	Equal	Op	IE/IR/ops/equal.cpp	per-op file	yes	no	no	no	no	no	IE_EltwiseOp;Commutative;IE_ShaveCodeGenSupportedOpInterface;ReifyRankedShapedTypeOpInterface(reifyResultShapes)	InferenceEngine Equal layer
+IE_GreaterOp	Greater	Op	IE/IR/ops/greater.cpp	per-op file	yes	no	no	no	no	no	IE_EltwiseOp;IE_ShaveCodeGenSupportedOpInterface;ReifyRankedShapedTypeOpInterface(reifyResultShapes)	InferenceEngine Greater layer
+IE_GreaterEqualOp	GreaterEqual	Op	IE/IR/ops/greater_equal.cpp	per-op file	yes	no	no	no	no	no	IE_EltwiseOp;IE_ShaveCodeGenSupportedOpInterface;ReifyRankedShapedTypeOpInterface(reifyResultShapes)	InferenceEngine GreaterEqual layer
+IE_LessOp	Less	Op	IE/IR/ops/less.cpp	per-op file	yes	no	no	no	no	no	IE_EltwiseOp;IE_ShaveCodeGenSupportedOpInterface;ReifyRankedShapedTypeOpInterface(reifyResultShapes)	InferenceEngine Less layer
+IE_LessEqualOp	LessEqual	Op	IE/IR/ops/less_equal.cpp	per-op file	yes	no	no	no	no	no	IE_EltwiseOp;IE_ShaveCodeGenSupportedOpInterface;ReifyRankedShapedTypeOpInterface(reifyResultShapes)	InferenceEngine LessEqual layer
+IE_NotEqualOp	NotEqual	Op	IE/IR/ops/not_equal.cpp	per-op file	yes	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface;Commutative;IE_EltwiseOp	InferenceEngine NotEqual layer
+IE_IsInfOp	IsInf	Op	IE/IR/ops/isinf.cpp	per-op file	yes	no	no	no	no	no	IE_EltwiseOp	InferenceEngine IsInf layer
+IE_IsFiniteOp	IsFinite	Op	IE/IR/ops/isfinite.cpp	per-op file	yes	no	no	no	no	no	IE_EltwiseOp	InferenceEngine IsFinite layer
+IE_IfOp	If	Op	IE/IR/ops/if.cpp	per-op file	yes	yes	no	yes	no	no	InferShapedTypeOpInterface(inferReturnTypeComponents);SingleBlockImplicitTerminator<"YieldOp">;RecursiveMemoryEffects	InferenceEngine Conditional if layer
+IE_LoopOp	Loop	Op	IE/IR/ops/loop.cpp	per-op file	yes	yes	no	yes	yes	no	InferShapedTypeOpInterface(inferReturnTypeComponents);SingleBlockImplicitTerminator<"LoopTerminatorOp">;RecursiveMemoryEffects	InferenceEngine Loop layer
+IE_LoopSelectOp	LoopSelect	Op	IE/IR/ops/loop_select.cpp	per-op file	yes	yes	no	no	no	no		Select a slice of the input according to collected execution conditions, helping implement Loop Op.
+IE_LoopTerminatorOp	LoopTerminator	Op	IE/IR/ops/loop_terminator.cpp	per-op file	no	yes	no	no	no	no	ParentOneOf<["TensorIteratorOp", "LoopOp"]>;RegionBranchTerminatorOpInterface;Pure;Terminator	Terminator for wrapping TensorIterator or Loop body module
+IE_TensorIteratorOp	TensorIterator	Op	IE/IR/ops/tensor_iterator.cpp	per-op file	yes	yes	no	yes	no	no	InferShapedTypeOpInterface(inferReturnTypeComponents);SingleBlockImplicitTerminator<"LoopTerminatorOp">;RecursiveMemoryEffects	InferenceEngine Tensor Iterator layer
+IE_YieldOp	Yield	Op	IE/IR/ops/yield.cpp	per-op file	no	yes	no	no	no	no	HasParent<"IfOp">;RegionBranchTerminatorOpInterface;Pure;Terminator	Terminator for wrapping operation
+IE_ConvolutionOp	Convolution	Op	IE/IR/ops/convolution.cpp	per-op file	yes	yes	yes	no	yes	no	AttrSizedOperandSegments;IE_ShapeInfoOpInterface;ReifyRankedShapedTypeOpInterface(reifyResultShapes);StaticShapeOpInterface	InferenceEngine Convolution layer
+IE_ConvolutionBackpropDataOp	ConvolutionBackpropData	Op	IE/IR/ops/convolution_backprop_data.cpp	per-op file	yes	no	no	no	no	no		InferenceEngine ConvolutionBackpropData layer
+IE_DeformableConvolutionOp	DeformableConvolution	Op	IE/IR/ops/deformable_convolution.cpp	per-op file	yes	no	no	no	no	no		InferenceEngine DeformableConvolution layer
+IE_FullyConnectedOp	FullyConnected	Op	IE/IR/ops/fully_connected.cpp	per-op file	yes	no	no	no	yes	no	ReifyRankedShapedTypeOpInterface(reifyResultShapes);StaticShapeOpInterface	InferenceEngine FullyConnected layer
 IE_GroupConvolutionOp	GroupConvolution	Op	IE/IR/ops.cpp	shared fallback	no	no	no	no	no	no	IE_ShapeInfoOpInterface	InferenceEngine GroupConvolution layer
-IE_GroupConvolutionBackpropDataOp	GroupConvolutionBackpropData	Op	IE/IR/ops/group_convolution_backprop_data.cpp	per-op file	no	no	no	no	no	no		InferenceEngine GroupConvolutionBackpropData layer
-IE_GroupTransposedConvolutionOp	GroupTransposedConvolution	Op	IE/IR/ops/group_transposed_convolution.cpp	per-op file	no	no	no	no	no	no		GroupTransposedConvolution layer
-IE_MatMulOp	MatMul	Op	IE/IR/ops/matmul.cpp	per-op file	no	no	no	no	no	no	AttrSizedOperandSegments;ReifyRankedShapedTypeOpInterface(reifyResultShapes);StaticShapeOpInterface	InferenceEngine MatMul layer
-IE_TransposedConvolutionOp	TransposedConvolution	Op	IE/IR/ops/transposed_convolution.cpp	per-op file	no	no	no	no	no	no	AttrSizedOperandSegments	TransposedConvolution layer
-IE_BatchToSpace	BatchToSpace	Op	IE/IR/ops/batch_to_space.cpp	per-op file	no	no	no	no	no	no		InferenceEngine BatchToSpace layer
-IE_BroadcastOp	Broadcast	Op	IE/IR/ops/broadcast.cpp	per-op file	no	no	no	no	no	no		InferenceEngine Broadcast layer
-IE_ConcatOp	Concat	Op	IE/IR/ops/concat.cpp	per-op file	no	no	no	no	no	no	ReifyRankedShapedTypeOpInterface(reifyResultShapes)	InferenceEngine Concat layer
-IE_DepthToSpaceOp	DepthToSpace	Op	IE/IR/ops/depth_to_space.cpp	per-op file	no	no	no	no	no	no	ReifyRankedShapedTypeOpInterface(reifyResultShapes)	InferenceEngine DepthToSpace layer
-IE_DynamicBroadcastOp	DynamicBroadcast	Op	IE/IR/ops/dynamic_broadcast.cpp	per-op file	no	no	no	no	no	no		InferenceEngine Broadcast layer for dynamic shapes
-IE_DynamicExpandOp	DynamicExpand	Op	IE/IR/ops/dynamic_expand.cpp	per-op file	no	no	no	no	no	no		DynamicExpand operation
-IE_DynamicTileOp	DynamicTile	Op	IE/IR/ops/dynamic_tile.cpp	per-op file	no	no	no	no	no	no		InferenceEngine Tile layer with dynamic operands
-IE_ExpandOp	Expand	Op	IE/IR/ops/expand.cpp	per-op file	no	no	no	no	no	no		Expand tensor with uninitialized values
-IE_ExpandDilatedOp	ExpandDilated	Op	IE/IR/ops/expand_dilated.cpp	per-op file	no	no	no	no	no	no		Expand tensor with uninitialized values according to dilations
-IE_ExtractImagePatchesOp	ExtractImagePatches	Op	IE/IR/ops/extract_image_patches.cpp	per-op file	no	no	no	no	no	no		InferenceEngine ExtractImagePatches layer
-IE_GatherOp	Gather	Op	IE/IR/ops/gather.cpp	per-op file	no	no	no	no	no	no		InferenceEngine Gather layer
-IE_GatherElementsOp	GatherElements	Op	IE/IR/ops/gather_elements.cpp	per-op file	no	no	no	no	no	no		InferenceEngine GatherElements layer
+IE_GroupConvolutionBackpropDataOp	GroupConvolutionBackpropData	Op	IE/IR/ops/group_convolution_backprop_data.cpp	per-op file	yes	no	no	no	no	no		InferenceEngine GroupConvolutionBackpropData layer
+IE_GroupTransposedConvolutionOp	GroupTransposedConvolution	Op	IE/IR/ops/group_transposed_convolution.cpp	per-op file	yes	no	no	no	no	no		GroupTransposedConvolution layer
+IE_MatMulOp	MatMul	Op	IE/IR/ops/matmul.cpp	per-op file	yes	yes	yes	no	yes	no	AttrSizedOperandSegments;ReifyRankedShapedTypeOpInterface(reifyResultShapes);StaticShapeOpInterface	InferenceEngine MatMul layer
+IE_TransposedConvolutionOp	TransposedConvolution	Op	IE/IR/ops/transposed_convolution.cpp	per-op file	yes	no	no	no	no	no	AttrSizedOperandSegments	TransposedConvolution layer
+IE_BatchToSpace	BatchToSpace	Op	IE/IR/ops/batch_to_space.cpp	per-op file	yes	no	no	no	no	no		InferenceEngine BatchToSpace layer
+IE_BroadcastOp	Broadcast	Op	IE/IR/ops/broadcast.cpp	per-op file	yes	no	no	no	no	yes		InferenceEngine Broadcast layer
+IE_ConcatOp	Concat	Op	IE/IR/ops/concat.cpp	per-op file	yes	no	yes	no	yes	yes	ReifyRankedShapedTypeOpInterface(reifyResultShapes)	InferenceEngine Concat layer
+IE_DepthToSpaceOp	DepthToSpace	Op	IE/IR/ops/depth_to_space.cpp	per-op file	yes	yes	yes	no	no	yes	ReifyRankedShapedTypeOpInterface(reifyResultShapes)	InferenceEngine DepthToSpace layer
+IE_DynamicBroadcastOp	DynamicBroadcast	Op	IE/IR/ops/dynamic_broadcast.cpp	per-op file	yes	no	no	no	no	no		InferenceEngine Broadcast layer for dynamic shapes
+IE_DynamicExpandOp	DynamicExpand	Op	IE/IR/ops/dynamic_expand.cpp	per-op file	yes	no	no	no	no	yes		DynamicExpand operation
+IE_DynamicTileOp	DynamicTile	Op	IE/IR/ops/dynamic_tile.cpp	per-op file	yes	no	no	no	no	no		InferenceEngine Tile layer with dynamic operands
+IE_ExpandOp	Expand	Op	IE/IR/ops/expand.cpp	per-op file	yes	yes	yes	no	no	yes		Expand tensor with uninitialized values
+IE_ExpandDilatedOp	ExpandDilated	Op	IE/IR/ops/expand_dilated.cpp	per-op file	yes	no	no	no	no	yes		Expand tensor with uninitialized values according to dilations
+IE_ExtractImagePatchesOp	ExtractImagePatches	Op	IE/IR/ops/extract_image_patches.cpp	per-op file	yes	no	no	no	no	no		InferenceEngine ExtractImagePatches layer
+IE_GatherOp	Gather	Op	IE/IR/ops/gather.cpp	per-op file	yes	no	no	no	yes	no		InferenceEngine Gather layer
+IE_GatherElementsOp	GatherElements	Op	IE/IR/ops/gather_elements.cpp	per-op file	yes	no	no	no	no	yes		InferenceEngine GatherElements layer
 IE_GatherNDOp	GatherND	Op	IE/IR/ops.cpp	shared fallback	no	no	no	no	no	no		InferenceEngine GatherND layer
-IE_GatherTreeOp	GatherTree	Op	IE/IR/ops/gather_tree.cpp	per-op file	no	no	no	no	no	no		InferenceEngine GatherTree layer
-IE_MemPermuteOp	MemPermute	Op	IE/IR/ops/mem_permute.cpp	per-op file	no	no	no	no	no	no		InferenceEngine MemPermute layer
-IE_PadOp	Pad	Op	IE/IR/ops/pad.cpp	per-op file	no	no	no	no	no	no	AttrSizedOperandSegments	InferenceEngine Pad layer
+IE_GatherTreeOp	GatherTree	Op	IE/IR/ops/gather_tree.cpp	per-op file	yes	yes	no	no	no	no		InferenceEngine GatherTree layer
+IE_MemPermuteOp	MemPermute	Op	IE/IR/ops/mem_permute.cpp	per-op file	yes	no	no	no	yes	yes		InferenceEngine MemPermute layer
+IE_PadOp	Pad	Op	IE/IR/ops/pad.cpp	per-op file	yes	no	no	no	yes	yes	AttrSizedOperandSegments	InferenceEngine Pad layer
 IE_PerAxisTileOp	PerAxisTile	Op	IE/IR/ops.cpp	shared fallback	no	no	no	no	no	no		InferenceEngine per axis Tile layer
-IE_ReorderOp	Reorder	Op	IE/IR/ops/reorder.cpp	per-op file	no	no	no	no	no	no		InferenceEngine Reorder layer
-IE_ReverseOp	Reverse	Op	IE/IR/ops/reverse.cpp	per-op file	no	no	no	no	no	no		Reverse operations reverse specified axis in an input tensor.
-IE_ReverseSequenceOp	ReverseSequence	Op	IE/IR/ops/reverse_sequence.cpp	per-op file	no	no	no	no	no	no		Reverse variable length sequence operation
-IE_RollOp	Roll	Op	IE/IR/ops/roll.cpp	per-op file	no	no	no	no	no	no		InferenceEngine Roll layer
-IE_ScatterElementsUpdateOp	ScatterElementsUpdate	Op	IE/IR/ops/scatter_elements_update.cpp	per-op file	no	no	no	no	no	no		InferenceEngine ScatterElementsUpdate layer
-IE_ScatterNDUpdateOp	ScatterNDUpdate	Op	IE/IR/ops/scatter_nd_update.cpp	per-op file	no	no	no	no	no	no		InferenceEngine ScatterNDUpdate layer
-IE_ScatterUpdateOp	ScatterUpdate	Op	IE/IR/ops/scatter_update.cpp	per-op file	no	no	no	no	no	no		InferenceEngine ScatterUpdate layer
-IE_ShuffleChannelsOp	ShuffleChannels	Op	IE/IR/ops/shuffle_channels.cpp	per-op file	no	no	no	no	no	no	SameOperandsAndResultType;SameOperandsAndResultShape	InferenceEngine ShuffleChannels layer
-IE_SliceOp	Slice	Op	IE/IR/ops/slice.cpp	per-op file	no	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface(shouldJITCompile,shouldJITCompileToEnableFusion)	Extract single slice from tensor
-IE_SpaceToBatch	SpaceToBatch	Op	IE/IR/ops/space_to_batch.cpp	per-op file	no	no	no	no	no	no	AttrSizedOperandSegments	InferenceEngine SpaceToBatch layer
-IE_SpaceToDepthOp	SpaceToDepthOp	Op	IE/IR/ops/space_to_depth.cpp	per-op file	no	no	no	no	no	no		InferenceEngine SpaceToDepthOp layer
-IE_SplitOp	Split	Op	IE/IR/ops/split.cpp	per-op file	no	no	no	no	no	no		InferenceEngine Split layer
-IE_StridedSliceOp	StridedSlice	Op	IE/IR/ops/strided_slice.cpp	per-op file	no	no	no	no	no	no	AttrSizedOperandSegments;IE_ElemTypeInfoOpInterface	InferenceEngine StridedSlice layer
-IE_TileOp	Tile	Op	IE/IR/ops/tile.cpp	per-op file	no	no	no	no	no	no		InferenceEngine Tile layer
-IE_TransposeOp	Transpose	Op	IE/IR/ops/transpose.cpp	per-op file	no	no	no	no	no	no	ReifyRankedShapedTypeOpInterface(reifyResultShapes);StaticShapeOpInterface(requiresStaticShape)	InferenceEngine Transpose layer
-IE_UpsamplingOp	Upsampling	Op	IE/IR/ops/upsampling.cpp	per-op file	no	no	no	no	no	no		InferenceEngine Upsampling layer
-IE_VariadicSplitOp	VariadicSplit	Op	IE/IR/ops/variadic_split.cpp	per-op file	no	no	no	no	no	no		VariadicSplit operation
-IE_ConvertOp	Convert	Op	IE/IR/ops/convert.cpp	per-op file	no	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface(shouldJITCompile);CastOpInterface;ReifyRankedShapedTypeOpInterface(reifyResultShapes);IE_EltwiseOp	InferenceEngine Convert layer
-IE_ConvertLikeOp	ConvertLike	Op	IE/IR/ops/convertlike.cpp	per-op file	no	no	no	no	no	no		InferenceEngine ConvertLike layer
-IE_DequantizeOp	Dequantize	Op	IE/IR/ops/dequantize.cpp	per-op file	no	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface(shouldJITCompile);IE_EltwiseOp	InferenceEngine Dequantize layer
-IE_DynamicDequantizeOp	DynamicDequantize	Op	IE/IR/ops/dynamic_dequantize.cpp	per-op file	no	no	no	no	no	no	IE_EltwiseOp	InferenceEngine Dynamic Dequantize layer
-IE_DynamicFakeQuantizeOp	DynamicFakeQuantize	Op	IE/IR/ops/dynamic_fake_quantize.cpp	per-op file	no	no	no	no	no	no	IE_EltwiseOp	InferenceEngine DynamicFakeQuantize layer
-IE_DynamicQuantizeOp	DynamicQuantize	Op	IE/IR/ops/dynamic_quantize.cpp	per-op file	no	no	no	no	no	no	AttrSizedOperandSegments	InferenceEngine Dynamic-Quantize layer
-IE_FakeConvertOp	FakeConvert	Op	IE/IR/ops/fake_convert.cpp	per-op file	no	no	no	no	no	no	IE_EltwiseOp	InferenceEngine FakeConvert layer
-IE_FakeQuantizeOp	FakeQuantize	Op	IE/IR/ops/fake_quantize.cpp	per-op file	no	no	no	no	no	no	IE_EltwiseOp;ReifyRankedShapedTypeOpInterface(reifyResultShapes);StaticShapeOpInterface	InferenceEngine FakeQuantize layer
-IE_QuantizeOp	Quantize	Op	IE/IR/ops/quantize.cpp	per-op file	no	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface(shouldJITCompile);IE_EltwiseOp	InferenceEngine Quantize layer
-IE_QuantizeCastOp	QuantizeCast	Op	IE/IR/ops/quantize_cast.cpp	per-op file	no	no	no	no	no	no	IE_ViewLikeOpInterface	InferenceEngine Quantize Cast layer
-IE_AddOp	Add	Op	IE/IR/ops/add.cpp	per-op file	no	no	no	no	no	no	Commutative;IE_EltwiseOp;IE_ShaveCodeGenSupportedOpInterface(shouldJITCompile);ReifyRankedShapedTypeOpInterface(reifyResultShapes);StaticShapeOpInterface	InferenceEngine Add layer
-IE_DivideOp	Divide	Op	IE/IR/ops/divide.cpp	per-op file	no	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface;IE_EltwiseOp;ReifyRankedShapedTypeOpInterface(reifyResultShapes)	InferenceEngine Divide layer
-IE_FloorModOp	FloorMod	Op	IE/IR/ops/floor_mod.cpp	per-op file	no	no	no	no	no	no	IE_EltwiseOp;ReifyRankedShapedTypeOpInterface(reifyResultShapes)	InferenceEngine FloorMod layer
-IE_MaximumOp	Maximum	Op	IE/IR/ops/maximum.cpp	per-op file	no	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface;IE_EltwiseOp;ReifyRankedShapedTypeOpInterface(reifyResultShapes)	InferenceEngine Maximum layer
-IE_MinimumOp	Minimum	Op	IE/IR/ops/minimum.cpp	per-op file	no	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface;IE_EltwiseOp;ReifyRankedShapedTypeOpInterface(reifyResultShapes)	InferenceEngine Minimum layer
-IE_ModOp	Mod	Op	IE/IR/ops/mod.cpp	per-op file	no	no	no	no	no	no	IE_EltwiseOp;ReifyRankedShapedTypeOpInterface(reifyResultShapes)	InferenceEngine Mod layer
-IE_MultiplyOp	Multiply	Op	IE/IR/ops/multiply.cpp	per-op file	no	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface;IE_ShapeInfoOpInterface(verifyShapeInfo);ReifyRankedShapedTypeOpInterface(reifyResultShapes);StaticShapeOpInterface(requiresStaticShape);Commutative;IE_EltwiseOp	InferenceEngine Multiply layer
-IE_PowerOp	Power	Op	IE/IR/ops/power.cpp	per-op file	no	no	no	no	no	no	IE_EltwiseOp;ReifyRankedShapedTypeOpInterface(reifyResultShapes)	InferenceEngine Power layer
-IE_ScaleShiftOp	ScaleShift	Op	IE/IR/ops/scale_shift.cpp	per-op file	no	no	no	no	no	no	AttrSizedOperandSegments;IE_EltwiseOp	InferenceEngine ScaleShift layer
-IE_SquaredDifferenceOp	SquaredDiff	Op	IE/IR/ops/squared_diff.cpp	per-op file	no	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface;IE_EltwiseOp	InferenceEngine SquaredDiff layer
-IE_SubtractOp	Subtract	Op	IE/IR/ops/subtract.cpp	per-op file	no	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface;IE_ShapeInfoOpInterface(verifyShapeInfo);IE_EltwiseOp;ReifyRankedShapedTypeOpInterface(reifyResultShapes)	InferenceEngine Subtract layer
+IE_ReorderOp	Reorder	Op	IE/IR/ops/reorder.cpp	per-op file	yes	no	no	no	yes	yes		InferenceEngine Reorder layer
+IE_ReverseOp	Reverse	Op	IE/IR/ops/reverse.cpp	per-op file	yes	no	no	no	yes	no		Reverse operations reverse specified axis in an input tensor.
+IE_ReverseSequenceOp	ReverseSequence	Op	IE/IR/ops/reverse_sequence.cpp	per-op file	yes	no	no	no	yes	yes		Reverse variable length sequence operation
+IE_RollOp	Roll	Op	IE/IR/ops/roll.cpp	per-op file	yes	no	no	no	no	no		InferenceEngine Roll layer
+IE_ScatterElementsUpdateOp	ScatterElementsUpdate	Op	IE/IR/ops/scatter_elements_update.cpp	per-op file	yes	yes	no	no	yes	no		InferenceEngine ScatterElementsUpdate layer
+IE_ScatterNDUpdateOp	ScatterNDUpdate	Op	IE/IR/ops/scatter_nd_update.cpp	per-op file	yes	no	no	no	no	no		InferenceEngine ScatterNDUpdate layer
+IE_ScatterUpdateOp	ScatterUpdate	Op	IE/IR/ops/scatter_update.cpp	per-op file	yes	no	no	no	yes	no		InferenceEngine ScatterUpdate layer
+IE_ShuffleChannelsOp	ShuffleChannels	Op	IE/IR/ops/shuffle_channels.cpp	per-op file	yes	no	no	no	no	no	SameOperandsAndResultType;SameOperandsAndResultShape	InferenceEngine ShuffleChannels layer
+IE_SliceOp	Slice	Op	IE/IR/ops/slice.cpp	per-op file	yes	no	yes	no	yes	yes	IE_ShaveCodeGenSupportedOpInterface(shouldJITCompile,shouldJITCompileToEnableFusion)	Extract single slice from tensor
+IE_SpaceToBatch	SpaceToBatch	Op	IE/IR/ops/space_to_batch.cpp	per-op file	yes	no	no	no	yes	no	AttrSizedOperandSegments	InferenceEngine SpaceToBatch layer
+IE_SpaceToDepthOp	SpaceToDepthOp	Op	IE/IR/ops/space_to_depth.cpp	per-op file	yes	yes	no	no	no	yes		InferenceEngine SpaceToDepthOp layer
+IE_SplitOp	Split	Op	IE/IR/ops/split.cpp	per-op file	yes	yes	no	no	yes	no		InferenceEngine Split layer
+IE_StridedSliceOp	StridedSlice	Op	IE/IR/ops/strided_slice.cpp	per-op file	yes	yes	no	no	yes	yes	AttrSizedOperandSegments;IE_ElemTypeInfoOpInterface	InferenceEngine StridedSlice layer
+IE_TileOp	Tile	Op	IE/IR/ops/tile.cpp	per-op file	yes	no	no	no	yes	yes		InferenceEngine Tile layer
+IE_TransposeOp	Transpose	Op	IE/IR/ops/transpose.cpp	per-op file	yes	no	no	no	yes	yes	ReifyRankedShapedTypeOpInterface(reifyResultShapes);StaticShapeOpInterface(requiresStaticShape)	InferenceEngine Transpose layer
+IE_UpsamplingOp	Upsampling	Op	IE/IR/ops/upsampling.cpp	per-op file	yes	no	no	no	no	no		InferenceEngine Upsampling layer
+IE_VariadicSplitOp	VariadicSplit	Op	IE/IR/ops/variadic_split.cpp	per-op file	yes	yes	no	no	no	no		VariadicSplit operation
+IE_ConvertOp	Convert	Op	IE/IR/ops/convert.cpp	per-op file	yes	yes	no	no	yes	yes	IE_ShaveCodeGenSupportedOpInterface(shouldJITCompile);CastOpInterface;ReifyRankedShapedTypeOpInterface(reifyResultShapes);IE_EltwiseOp	InferenceEngine Convert layer
+IE_ConvertLikeOp	ConvertLike	Op	IE/IR/ops/convertlike.cpp	per-op file	yes	no	no	no	yes	yes		InferenceEngine ConvertLike layer
+IE_DequantizeOp	Dequantize	Op	IE/IR/ops/dequantize.cpp	per-op file	yes	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface(shouldJITCompile);IE_EltwiseOp	InferenceEngine Dequantize layer
+IE_DynamicDequantizeOp	DynamicDequantize	Op	IE/IR/ops/dynamic_dequantize.cpp	per-op file	yes	yes	no	no	no	no	IE_EltwiseOp	InferenceEngine Dynamic Dequantize layer
+IE_DynamicFakeQuantizeOp	DynamicFakeQuantize	Op	IE/IR/ops/dynamic_fake_quantize.cpp	per-op file	yes	yes	no	no	no	no	IE_EltwiseOp	InferenceEngine DynamicFakeQuantize layer
+IE_DynamicQuantizeOp	DynamicQuantize	Op	IE/IR/ops/dynamic_quantize.cpp	per-op file	yes	yes	no	no	no	no	AttrSizedOperandSegments	InferenceEngine Dynamic-Quantize layer
+IE_FakeConvertOp	FakeConvert	Op	IE/IR/ops/fake_convert.cpp	per-op file	yes	yes	no	no	no	no	IE_EltwiseOp	InferenceEngine FakeConvert layer
+IE_FakeQuantizeOp	FakeQuantize	Op	IE/IR/ops/fake_quantize.cpp	per-op file	yes	yes	no	no	yes	yes	IE_EltwiseOp;ReifyRankedShapedTypeOpInterface(reifyResultShapes);StaticShapeOpInterface	InferenceEngine FakeQuantize layer
+IE_QuantizeOp	Quantize	Op	IE/IR/ops/quantize.cpp	per-op file	yes	no	no	no	yes	yes	IE_ShaveCodeGenSupportedOpInterface(shouldJITCompile);IE_EltwiseOp	InferenceEngine Quantize layer
+IE_QuantizeCastOp	QuantizeCast	Op	IE/IR/ops/quantize_cast.cpp	per-op file	yes	yes	no	no	yes	yes	IE_ViewLikeOpInterface	InferenceEngine Quantize Cast layer
+IE_AddOp	Add	Op	IE/IR/ops/add.cpp	per-op file	yes	yes	no	no	no	yes	Commutative;IE_EltwiseOp;IE_ShaveCodeGenSupportedOpInterface(shouldJITCompile);ReifyRankedShapedTypeOpInterface(reifyResultShapes);StaticShapeOpInterface	InferenceEngine Add layer
+IE_DivideOp	Divide	Op	IE/IR/ops/divide.cpp	per-op file	yes	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface;IE_EltwiseOp;ReifyRankedShapedTypeOpInterface(reifyResultShapes)	InferenceEngine Divide layer
+IE_FloorModOp	FloorMod	Op	IE/IR/ops/floor_mod.cpp	per-op file	yes	no	no	no	no	no	IE_EltwiseOp;ReifyRankedShapedTypeOpInterface(reifyResultShapes)	InferenceEngine FloorMod layer
+IE_MaximumOp	Maximum	Op	IE/IR/ops/maximum.cpp	per-op file	yes	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface;IE_EltwiseOp;ReifyRankedShapedTypeOpInterface(reifyResultShapes)	InferenceEngine Maximum layer
+IE_MinimumOp	Minimum	Op	IE/IR/ops/minimum.cpp	per-op file	yes	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface;IE_EltwiseOp;ReifyRankedShapedTypeOpInterface(reifyResultShapes)	InferenceEngine Minimum layer
+IE_ModOp	Mod	Op	IE/IR/ops/mod.cpp	per-op file	yes	no	no	no	no	no	IE_EltwiseOp;ReifyRankedShapedTypeOpInterface(reifyResultShapes)	InferenceEngine Mod layer
+IE_MultiplyOp	Multiply	Op	IE/IR/ops/multiply.cpp	per-op file	yes	yes	no	no	no	yes	IE_ShaveCodeGenSupportedOpInterface;IE_ShapeInfoOpInterface(verifyShapeInfo);ReifyRankedShapedTypeOpInterface(reifyResultShapes);StaticShapeOpInterface(requiresStaticShape);Commutative;IE_EltwiseOp	InferenceEngine Multiply layer
+IE_PowerOp	Power	Op	IE/IR/ops/power.cpp	per-op file	yes	no	no	no	yes	yes	IE_EltwiseOp;ReifyRankedShapedTypeOpInterface(reifyResultShapes)	InferenceEngine Power layer
+IE_ScaleShiftOp	ScaleShift	Op	IE/IR/ops/scale_shift.cpp	per-op file	yes	no	no	no	yes	no	AttrSizedOperandSegments;IE_EltwiseOp	InferenceEngine ScaleShift layer
+IE_SquaredDifferenceOp	SquaredDiff	Op	IE/IR/ops/squared_diff.cpp	per-op file	yes	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface;IE_EltwiseOp	InferenceEngine SquaredDiff layer
+IE_SubtractOp	Subtract	Op	IE/IR/ops/subtract.cpp	per-op file	yes	yes	no	no	no	yes	IE_ShaveCodeGenSupportedOpInterface;IE_ShapeInfoOpInterface(verifyShapeInfo);IE_EltwiseOp;ReifyRankedShapedTypeOpInterface(reifyResultShapes)	InferenceEngine Subtract layer
 IE_DeformablePSROIPoolingOp	DeformablePSROIPooling	Op	IE/IR/ops.cpp	shared fallback	no	no	no	no	no	no		InferenceEngine DeformablePSROIPooling layer
-IE_ExperimentalDetectronROIFeatureExtractorOp	ExperimentalDetectronROIFeatureExtractor	Op	IE/IR/ops/experimental_detectron_roi_feature_extractor.cpp	per-op file	no	no	no	no	no	no		InferenceEngine ExperimentalDetectronROIFeatureExtractor layer
-IE_GridSampleOp	GridSample	Op	IE/IR/ops/grid_sample.cpp	per-op file	no	no	no	no	no	no		InferenceEngine GridSample layer
-IE_InterpolateOp	Interpolate	Op	IE/IR/ops/interpolate.cpp	per-op file	no	no	no	no	no	no	AttrSizedOperandSegments;IE_ShapeInfoOpInterface(verifyShapeInfo);ReifyRankedShapedTypeOpInterface(reifyResultShapes)	InferenceEngine Interpolate layer
-IE_PSROIPoolingOp	PSROIPooling	Op	IE/IR/ops/psroipooling.cpp	per-op file	no	no	no	no	no	no		InferenceEngine PSROIPooling layer
-IE_ROIAlignOp	ROIAlign	Op	IE/IR/ops/roialign.cpp	per-op file	no	no	no	no	no	no	ResultsAreFloatLike	InferenceEngine ROIAlign layer
-IE_ROIPoolingOp	ROIPooling	Op	IE/IR/ops/roipooling.cpp	per-op file	no	no	no	no	no	no		InferenceEngine ROIPooling layer
-IE_YuvToRgbOp	YuvToRgb	Op	IE/IR/ops/yuv_to_rgb.cpp	per-op file	no	no	no	no	no	no	AttrSizedOperandSegments;ReifyRankedShapedTypeOpInterface(reifyResultShapes)	InferenceEngine NV12/I420 to RGB/BGR layer
-IE_AndOp	And	Op	IE/IR/ops/and.cpp	per-op file	no	no	no	no	no	no	IE_EltwiseOp;Commutative;IE_ShaveCodeGenSupportedOpInterface;ReifyRankedShapedTypeOpInterface(reifyResultShapes)	InferenceEngine And layer
-IE_LogicalNotOp	LogicalNot	Op	IE/IR/ops/logical_not.cpp	per-op file	no	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface;IE_EltwiseOp	InferenceEngine Logical Not layer
-IE_LogicalOrOp	LogicalOr	Op	IE/IR/ops/logical_or.cpp	per-op file	no	no	no	no	no	no	IE_EltwiseOp;Commutative;IE_ShaveCodeGenSupportedOpInterface;ReifyRankedShapedTypeOpInterface(reifyResultShapes)	InferenceEngine LogicalOr layer
-IE_LogicalXorOp	LogicalXor	Op	IE/IR/ops/logical_xor.cpp	per-op file	no	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface;Commutative;IE_EltwiseOp	InferenceEngine LogicalXor layer
+IE_ExperimentalDetectronROIFeatureExtractorOp	ExperimentalDetectronROIFeatureExtractor	Op	IE/IR/ops/experimental_detectron_roi_feature_extractor.cpp	per-op file	yes	no	no	no	no	no		InferenceEngine ExperimentalDetectronROIFeatureExtractor layer
+IE_GridSampleOp	GridSample	Op	IE/IR/ops/grid_sample.cpp	per-op file	yes	no	no	no	no	no		InferenceEngine GridSample layer
+IE_InterpolateOp	Interpolate	Op	IE/IR/ops/interpolate.cpp	per-op file	yes	yes	no	no	yes	yes	AttrSizedOperandSegments;IE_ShapeInfoOpInterface(verifyShapeInfo);ReifyRankedShapedTypeOpInterface(reifyResultShapes)	InferenceEngine Interpolate layer
+IE_PSROIPoolingOp	PSROIPooling	Op	IE/IR/ops/psroipooling.cpp	per-op file	yes	no	no	no	no	no		InferenceEngine PSROIPooling layer
+IE_ROIAlignOp	ROIAlign	Op	IE/IR/ops/roialign.cpp	per-op file	yes	no	no	no	no	no	ResultsAreFloatLike	InferenceEngine ROIAlign layer
+IE_ROIPoolingOp	ROIPooling	Op	IE/IR/ops/roipooling.cpp	per-op file	yes	no	no	no	no	no		InferenceEngine ROIPooling layer
+IE_YuvToRgbOp	YuvToRgb	Op	IE/IR/ops/yuv_to_rgb.cpp	per-op file	yes	no	no	no	yes	no	AttrSizedOperandSegments;ReifyRankedShapedTypeOpInterface(reifyResultShapes)	InferenceEngine NV12/I420 to RGB/BGR layer
+IE_AndOp	And	Op	IE/IR/ops/and.cpp	per-op file	yes	no	no	no	no	no	IE_EltwiseOp;Commutative;IE_ShaveCodeGenSupportedOpInterface;ReifyRankedShapedTypeOpInterface(reifyResultShapes)	InferenceEngine And layer
+IE_LogicalNotOp	LogicalNot	Op	IE/IR/ops/logical_not.cpp	per-op file	yes	no	no	no	no	yes	IE_ShaveCodeGenSupportedOpInterface;IE_EltwiseOp	InferenceEngine Logical Not layer
+IE_LogicalOrOp	LogicalOr	Op	IE/IR/ops/logical_or.cpp	per-op file	yes	no	no	no	no	no	IE_EltwiseOp;Commutative;IE_ShaveCodeGenSupportedOpInterface;ReifyRankedShapedTypeOpInterface(reifyResultShapes)	InferenceEngine LogicalOr layer
+IE_LogicalXorOp	LogicalXor	Op	IE/IR/ops/logical_xor.cpp	per-op file	yes	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface;Commutative;IE_EltwiseOp	InferenceEngine LogicalXor layer
 IE_BatchNormInferenceOp	BatchNormInference	Op	IE/IR/ops.cpp	shared fallback	no	no	no	no	no	no		InferenceEngine BatchNormInference layer
-IE_GRNOp	GRN	Op	IE/IR/ops/grn.cpp	per-op file	no	no	no	no	no	no		InferenceEngine GRN layer
-IE_GroupNormalizationOp	GroupNormalization	Op	IE/IR/ops/group_normalization.cpp	per-op file	no	no	no	no	no	no		InferenceEngine GroupNormalization layer
-IE_LRNOp	LRN	Op	IE/IR/ops/lrn.cpp	per-op file	no	no	no	no	no	no		InferenceEngine LRN layer
-IE_LRN_IEOp	LRN_IE	Op	IE/IR/ops/lrn_ie.cpp	per-op file	no	no	no	no	no	no		InferenceEngine LRN_IE layer
-IE_MVNOp	MVN	Op	IE/IR/ops/mvn.cpp	per-op file	no	no	no	no	no	no		InferenceEngine MVN1 layer
-IE_MVN6Op	MVN6	Op	IE/IR/ops/mvn6.cpp	per-op file	no	no	no	no	no	no	AttrSizedOperandSegments	InferenceEngine MVN6 layer
-IE_NormalizeIEOp	NormalizeIE	Op	IE/IR/ops/normalize_ie.cpp	per-op file	no	no	no	no	no	no		InferenceEngine NormalizeIE layer
-IE_NormalizeL2Op	NormalizeL2	Op	IE/IR/ops/normalize_l2.cpp	per-op file	no	no	no	no	no	no		InferenceEngine NormalizeL2 layer
-IE_RMSOp	RMS	Op	IE/IR/ops/rms.cpp	per-op file	no	no	no	no	no	no		InferenceEngine RMS layer
-IE_GatedDeltaNetOp	GatedDeltaNet	Op	IE/IR/ops/gated_delta_net.cpp	per-op file	no	no	no	no	no	no		InferenceEngine GatedDeltaNet layer
-IE_AdaptiveAvgPoolOp	AdaptiveAvgPool	Op	IE/IR/ops/adaptive_avg_pool.cpp	per-op file	no	no	no	no	no	no		InferenceEngine AdaptiveAvgPool layer
-IE_AdaptiveMaxPoolOp	AdaptiveMaxPool	Op	IE/IR/ops/adaptive_max_pool.cpp	per-op file	no	no	no	no	no	no		InferenceEngine AdaptiveMaxPool layer
-IE_AvgPoolOp	AvgPool	Op	IE/IR/ops/avgpool.cpp	per-op file	no	no	no	no	no	no		InferenceEngine AvgPool layer
-IE_AvgPool16Op	AvgPool16	Op	IE/IR/ops/avgpool16.cpp	per-op file	no	no	no	no	no	no		InferenceEngine AvgPool16 layer
-IE_MaxPoolOp	MaxPool	Op	IE/IR/ops/maxpool.cpp	per-op file	no	no	no	no	no	no	ReifyRankedShapedTypeOpInterface(reifyResultShapes);StaticShapeOpInterface	InferenceEngine MaxPool layer
-IE_MaxPool8Op	MaxPool8	Op	IE/IR/ops/maxpool8.cpp	per-op file	no	no	no	no	no	no		InferenceEngine MaxPool8 layer
-IE_CTCGreedyDecoderOp	CTCGreedyDecoder	Op	IE/IR/ops/ctc_greedy_decoder.cpp	per-op file	no	no	no	no	no	no		InferenceEngine CTCGreedyDecoder layer
-IE_CTCGreedyDecoderSeqLenOp	CTCGreedyDecoderSeqLen	Op	IE/IR/ops/ctc_greedy_decoder_seq_len.cpp	per-op file	no	no	no	no	no	no		InferenceEngine CTCGreedyDecoderSeqLen layer
-IE_GRUCellOp	GRUCell	Op	IE/IR/ops/gru_cell.cpp	per-op file	no	no	no	no	no	no		InferenceEngine GRUCell layer
-IE_GRUGatesOp	GRUGates	Op	IE/IR/ops/gru_gates.cpp	per-op file	no	no	no	no	no	no		Computes GRU activation functions
-IE_GRUSequenceOp	GRUSequence	Op	IE/IR/ops/gru_sequence.cpp	per-op file	no	no	no	no	no	no		InferenceEngine GRUSequence layer
-IE_GRUSequenceLastPartOp	GRUSequenceLastPart	Op	IE/IR/ops/gru_sequence_last_part.cpp	per-op file	no	no	no	no	no	no		GRUSequence can be split into two parts, GRUSequenceFirstPart and GRUSequenceLastPart.
-IE_LSTMCellOp	LSTMCell	Op	IE/IR/ops/lstm_cell.cpp	per-op file	no	no	no	no	no	no	AttrSizedOperandSegments	InferenceEngine LSTMCell layer
-IE_LSTMGatesOp	LSTMGates	Op	IE/IR/ops/lstm_gates.cpp	per-op file	no	no	no	no	no	no		Computes LSTM activation functions
-IE_LSTMSequenceOp	LSTMSequence	Op	IE/IR/ops/lstm_sequence.cpp	per-op file	no	no	no	no	no	no	AttrSizedOperandSegments;ReifyRankedShapedTypeOpInterface(reifyResultShapes)	InferenceEngine LSTMSequence layer
-IE_ReduceL1Op	ReduceL1	Op	IE/IR/ops/reduce_l1.cpp	per-op file	no	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface	InferenceEngine ReduceL1 layer
-IE_ReduceL2Op	ReduceL2	Op	IE/IR/ops/reduce_l2.cpp	per-op file	no	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface	InferenceEngine ReduceL2 layer
-IE_ReduceLogicalAndOp	ReduceLogicalAnd	Op	IE/IR/ops/reduce_logical_and.cpp	per-op file	no	no	no	no	no	no		InferenceEngine  ReduceLogicalAnd layer
-IE_ReduceLogicalOrOp	ReduceLogicalOr	Op	IE/IR/ops/reduce_logical_or.cpp	per-op file	no	no	no	no	no	no		InferenceEngine ReduceLogicalOr layer
-IE_ReduceMaxOp	ReduceMax	Op	IE/IR/ops/reduce_max.cpp	per-op file	no	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface	InferenceEngine ReduceMax layer
-IE_ReduceMeanOp	ReduceMean	Op	IE/IR/ops/reduce_mean.cpp	per-op file	no	no	no	no	no	no		InferenceEngine ReduceMean Layer
-IE_ReduceMinOp	ReduceMin	Op	IE/IR/ops/reduce_min.cpp	per-op file	no	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface	InferenceEngine ReduceMin layer
-IE_ReduceProdOp	ReduceProd	Op	IE/IR/ops/reduce_prod.cpp	per-op file	no	no	no	no	no	no		InferenceEngine ReduceProd layer
-IE_ReduceSumOp	ReduceSum	Op	IE/IR/ops/reduce_sum.cpp	per-op file	no	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface	InferenceEngine ReduceSum layer
-IE_ReduceSquareOp	ReduceSquare	Op	IE/IR/ops/reduce_square.cpp	per-op file	no	no	no	no	no	no		InferenceEngine ReduceSquare layer
-IE_AffineReshapeOp	AffineReshape	Op	IE/IR/ops/affine_reshape.cpp	per-op file	no	no	no	no	no	no	IE_ViewLikeOpInterface;IE_ShaveCodeGenSupportedOpInterface(shouldJITCompile,shouldJITCompileToEnableFusion)	AffineReshape layer
-IE_DynamicReshapeOp	DynamicReshape	Op	IE/IR/ops/dynamic_reshape.cpp	per-op file	no	no	no	no	no	no		InferenceEngine Reshape layer for dynamic shapes
-IE_ReshapeOp	Reshape	Op	IE/IR/ops/reshape.cpp	per-op file	no	no	no	no	no	no	IE_ViewLikeOpInterface	InferenceEngine Reshape layer
-IE_ShapeCastOp	ShapeCast	Op	IE/IR/ops/shape_cast.cpp	per-op file	no	no	no	no	no	no	IE_ViewLikeOpInterface	ShapeCast layer
-IE_ShapeOfOp	ShapeOf	Op	IE/IR/ops/shape_of.cpp	per-op file	no	no	no	no	no	no	ReifyRankedShapedTypeOpInterface(reifyResultShapes)	InferenceEngine ShapeOf layer
-IE_SqueezeOp	Squeeze	Op	IE/IR/ops/squeeze.cpp	per-op file	no	no	no	no	no	no	IE_ViewLikeOpInterface	InferenceEngine Squeeze layer
-IE_UnsqueezeOp	Unsqueeze	Op	IE/IR/ops/unsqueeze.cpp	per-op file	no	no	no	no	no	no	ReifyRankedShapedTypeOpInterface(reifyResultShapes);IE_ViewLikeOpInterface	InferenceEngine Unsqueeze layer
-IE_AssignOp	Assign	Op	IE/IR/ops/assign.cpp	per-op file	no	no	no	no	no	no	InferTypeOpInterface;InferShapedTypeOpInterface(inferReturnTypeComponents);IE_LayerOpInterface	InferenceEngine Assign layer
-IE_BucketizeOp	Bucketize	Op	IE/IR/ops/bucketize.cpp	per-op file	no	no	no	no	no	no		InferenceEngine Bucketize layer
+IE_GRNOp	GRN	Op	IE/IR/ops/grn.cpp	per-op file	yes	no	no	no	no	no		InferenceEngine GRN layer
+IE_GroupNormalizationOp	GroupNormalization	Op	IE/IR/ops/group_normalization.cpp	per-op file	yes	no	no	no	no	no		InferenceEngine GroupNormalization layer
+IE_LRNOp	LRN	Op	IE/IR/ops/lrn.cpp	per-op file	yes	no	no	no	yes	no		InferenceEngine LRN layer
+IE_LRN_IEOp	LRN_IE	Op	IE/IR/ops/lrn_ie.cpp	per-op file	yes	no	no	no	no	no		InferenceEngine LRN_IE layer
+IE_MVNOp	MVN	Op	IE/IR/ops/mvn.cpp	per-op file	yes	no	yes	no	yes	no		InferenceEngine MVN1 layer
+IE_MVN6Op	MVN6	Op	IE/IR/ops/mvn6.cpp	per-op file	yes	no	no	no	yes	no	AttrSizedOperandSegments	InferenceEngine MVN6 layer
+IE_NormalizeIEOp	NormalizeIE	Op	IE/IR/ops/normalize_ie.cpp	per-op file	yes	no	no	no	no	no		InferenceEngine NormalizeIE layer
+IE_NormalizeL2Op	NormalizeL2	Op	IE/IR/ops/normalize_l2.cpp	per-op file	yes	yes	no	no	yes	no		InferenceEngine NormalizeL2 layer
+IE_RMSOp	RMS	Op	IE/IR/ops/rms.cpp	per-op file	yes	no	no	no	yes	no		InferenceEngine RMS layer
+IE_GatedDeltaNetOp	GatedDeltaNet	Op	IE/IR/ops/gated_delta_net.cpp	per-op file	yes	yes	no	no	no	no		InferenceEngine GatedDeltaNet layer
+IE_AdaptiveAvgPoolOp	AdaptiveAvgPool	Op	IE/IR/ops/adaptive_avg_pool.cpp	per-op file	yes	no	no	no	no	no		InferenceEngine AdaptiveAvgPool layer
+IE_AdaptiveMaxPoolOp	AdaptiveMaxPool	Op	IE/IR/ops/adaptive_max_pool.cpp	per-op file	yes	no	no	no	no	no		InferenceEngine AdaptiveMaxPool layer
+IE_AvgPoolOp	AvgPool	Op	IE/IR/ops/avgpool.cpp	per-op file	yes	yes	no	no	no	no		InferenceEngine AvgPool layer
+IE_AvgPool16Op	AvgPool16	Op	IE/IR/ops/avgpool16.cpp	per-op file	yes	no	no	no	no	no		InferenceEngine AvgPool16 layer
+IE_MaxPoolOp	MaxPool	Op	IE/IR/ops/maxpool.cpp	per-op file	yes	no	no	no	no	no	ReifyRankedShapedTypeOpInterface(reifyResultShapes);StaticShapeOpInterface	InferenceEngine MaxPool layer
+IE_MaxPool8Op	MaxPool8	Op	IE/IR/ops/maxpool8.cpp	per-op file	yes	yes	no	no	yes	no		InferenceEngine MaxPool8 layer
+IE_CTCGreedyDecoderOp	CTCGreedyDecoder	Op	IE/IR/ops/ctc_greedy_decoder.cpp	per-op file	yes	no	no	no	no	no		InferenceEngine CTCGreedyDecoder layer
+IE_CTCGreedyDecoderSeqLenOp	CTCGreedyDecoderSeqLen	Op	IE/IR/ops/ctc_greedy_decoder_seq_len.cpp	per-op file	yes	no	no	no	no	no		InferenceEngine CTCGreedyDecoderSeqLen layer
+IE_GRUCellOp	GRUCell	Op	IE/IR/ops/gru_cell.cpp	per-op file	yes	no	no	no	no	no		InferenceEngine GRUCell layer
+IE_GRUGatesOp	GRUGates	Op	IE/IR/ops/gru_gates.cpp	per-op file	yes	no	no	no	no	no		Computes GRU activation functions
+IE_GRUSequenceOp	GRUSequence	Op	IE/IR/ops/gru_sequence.cpp	per-op file	yes	no	no	no	no	no		InferenceEngine GRUSequence layer
+IE_GRUSequenceLastPartOp	GRUSequenceLastPart	Op	IE/IR/ops/gru_sequence_last_part.cpp	per-op file	yes	no	no	no	no	no		GRUSequence can be split into two parts, GRUSequenceFirstPart and GRUSequenceLastPart.
+IE_LSTMCellOp	LSTMCell	Op	IE/IR/ops/lstm_cell.cpp	per-op file	yes	no	no	no	no	no	AttrSizedOperandSegments	InferenceEngine LSTMCell layer
+IE_LSTMGatesOp	LSTMGates	Op	IE/IR/ops/lstm_gates.cpp	per-op file	yes	yes	no	no	no	no		Computes LSTM activation functions
+IE_LSTMSequenceOp	LSTMSequence	Op	IE/IR/ops/lstm_sequence.cpp	per-op file	yes	no	no	no	no	no	AttrSizedOperandSegments;ReifyRankedShapedTypeOpInterface(reifyResultShapes)	InferenceEngine LSTMSequence layer
+IE_ReduceL1Op	ReduceL1	Op	IE/IR/ops/reduce_l1.cpp	per-op file	yes	no	no	no	no	yes	IE_ShaveCodeGenSupportedOpInterface	InferenceEngine ReduceL1 layer
+IE_ReduceL2Op	ReduceL2	Op	IE/IR/ops/reduce_l2.cpp	per-op file	yes	no	no	no	no	yes	IE_ShaveCodeGenSupportedOpInterface	InferenceEngine ReduceL2 layer
+IE_ReduceLogicalAndOp	ReduceLogicalAnd	Op	IE/IR/ops/reduce_logical_and.cpp	per-op file	yes	no	no	no	no	yes		InferenceEngine  ReduceLogicalAnd layer
+IE_ReduceLogicalOrOp	ReduceLogicalOr	Op	IE/IR/ops/reduce_logical_or.cpp	per-op file	yes	no	no	no	no	yes		InferenceEngine ReduceLogicalOr layer
+IE_ReduceMaxOp	ReduceMax	Op	IE/IR/ops/reduce_max.cpp	per-op file	yes	no	no	no	no	yes	IE_ShaveCodeGenSupportedOpInterface	InferenceEngine ReduceMax layer
+IE_ReduceMeanOp	ReduceMean	Op	IE/IR/ops/reduce_mean.cpp	per-op file	yes	yes	yes	no	no	yes		InferenceEngine ReduceMean Layer
+IE_ReduceMinOp	ReduceMin	Op	IE/IR/ops/reduce_min.cpp	per-op file	yes	no	no	no	no	yes	IE_ShaveCodeGenSupportedOpInterface	InferenceEngine ReduceMin layer
+IE_ReduceProdOp	ReduceProd	Op	IE/IR/ops/reduce_prod.cpp	per-op file	yes	no	no	no	no	yes		InferenceEngine ReduceProd layer
+IE_ReduceSumOp	ReduceSum	Op	IE/IR/ops/reduce_sum.cpp	per-op file	yes	yes	yes	no	no	yes	IE_ShaveCodeGenSupportedOpInterface	InferenceEngine ReduceSum layer
+IE_ReduceSquareOp	ReduceSquare	Op	IE/IR/ops/reduce_square.cpp	per-op file	yes	no	no	no	no	yes		InferenceEngine ReduceSquare layer
+IE_AffineReshapeOp	AffineReshape	Op	IE/IR/ops/affine_reshape.cpp	per-op file	yes	yes	no	no	yes	yes	IE_ViewLikeOpInterface;IE_ShaveCodeGenSupportedOpInterface(shouldJITCompile,shouldJITCompileToEnableFusion)	AffineReshape layer
+IE_DynamicReshapeOp	DynamicReshape	Op	IE/IR/ops/dynamic_reshape.cpp	per-op file	yes	yes	no	no	yes	no		InferenceEngine Reshape layer for dynamic shapes
+IE_ReshapeOp	Reshape	Op	IE/IR/ops/reshape.cpp	per-op file	yes	no	no	no	yes	yes	IE_ViewLikeOpInterface	InferenceEngine Reshape layer
+IE_ShapeCastOp	ShapeCast	Op	IE/IR/ops/shape_cast.cpp	per-op file	yes	no	no	no	yes	yes	IE_ViewLikeOpInterface	ShapeCast layer
+IE_ShapeOfOp	ShapeOf	Op	IE/IR/ops/shape_of.cpp	per-op file	yes	no	no	no	no	yes	ReifyRankedShapedTypeOpInterface(reifyResultShapes)	InferenceEngine ShapeOf layer
+IE_SqueezeOp	Squeeze	Op	IE/IR/ops/squeeze.cpp	per-op file	yes	no	no	no	yes	yes	IE_ViewLikeOpInterface	InferenceEngine Squeeze layer
+IE_UnsqueezeOp	Unsqueeze	Op	IE/IR/ops/unsqueeze.cpp	per-op file	yes	no	no	no	yes	yes	ReifyRankedShapedTypeOpInterface(reifyResultShapes);IE_ViewLikeOpInterface	InferenceEngine Unsqueeze layer
+IE_AssignOp	Assign	Op	IE/IR/ops/assign.cpp	per-op file	yes	no	no	no	no	no	InferTypeOpInterface;InferShapedTypeOpInterface(inferReturnTypeComponents);IE_LayerOpInterface	InferenceEngine Assign layer
+IE_BucketizeOp	Bucketize	Op	IE/IR/ops/bucketize.cpp	per-op file	yes	yes	no	no	no	no		InferenceEngine Bucketize layer
 IE_CodeGenCapsuleOp	CodeGenCapsule	Op	IE/IR/ops.cpp	shared fallback	no	no	no	yes	no	no	SingleBlockImplicitTerminator<"CGCYieldOp">;IsolatedFromAbove	Provides encapsulation for Shave-targeted code/IR entities
 IE_CGCYieldOp	CGCYield	Op	IE/IR/ops.cpp	shared fallback	no	no	no	no	no	no	HasParent<"CodeGenCapsuleOp">;Pure;Terminator	Terminator & return value specifier for CodeGenCapsules
-IE_DetectionOutputOp	DetectionOutput	Op	IE/IR/ops/detection_output.cpp	per-op file	no	no	no	no	no	no	AttrSizedOperandSegments	InferenceEngine DetectionOutput layer
-IE_DFTOp	DFT	Op	IE/IR/ops/dft.cpp	per-op file	no	no	no	no	no	no	AttrSizedOperandSegments	InferenceEngine DFT layer
-IE_DynamicDataMaskOp	DynamicDataMask	Op	IE/IR/ops/dynamic_data_mask.cpp	per-op file	no	no	no	no	no	no	StaticShapeOpInterface	Create mask to clear garbage from pad area, added by processing dynamic tensors by upper bounds
-IE_EmbeddingBagOffsetsSumOp	EmbeddingBagOffsetsSum	Op	IE/IR/ops/embedding_bag_offsets_sum.cpp	per-op file	no	no	no	no	no	no	AttrSizedOperandSegments	InferenceEngine EmbeddingBagOffsetsSum layer
-IE_EmbeddingBagPackedSumOp	EmbeddingBagPackedSum	Op	IE/IR/ops/embedding_bag_packed_sum.cpp	per-op file	no	no	no	no	no	no		InferenceEngine EmbeddingBagPackedSum layer
-IE_EmbeddingSegmentsSumOp	EmbeddingSegmentsSum	Op	IE/IR/ops/embedding_segments_sum.cpp	per-op file	no	no	no	no	no	no	AttrSizedOperandSegments	InferenceEngine EmbeddingSegmentsSum layer
-IE_EyeOp	Eye	Op	IE/IR/ops/eye.cpp	per-op file	no	no	no	no	no	no	AttrSizedOperandSegments	InferenceEngine Eye layer
-IE_IDFTOp	IDFT	Op	IE/IR/ops/idft.cpp	per-op file	no	no	no	no	no	no	AttrSizedOperandSegments	InferenceEngine IDFT layer
-IE_IRDFTOp	IRDFT	Op	IE/IR/ops/irdft.cpp	per-op file	no	no	no	no	no	no	AttrSizedOperandSegments	InferenceEngine IRDFT layer
-IE_LayoutCastOp	LayoutCast	Op	IE/IR/ops/layout_cast.cpp	per-op file	no	no	no	no	no	no	IE_ViewLikeOpInterface	This layer overrides layout of a given tensor.
-IE_NonMaxSuppressionOp	NonMaxSuppression	Op	IE/IR/ops/non_max_suppression.cpp	per-op file	no	no	no	no	no	no	AttrSizedOperandSegments	InferenceEngine NonMaxSuppression layer
-IE_NonZeroOp	NonZero	Op	IE/IR/ops/non_zero.cpp	per-op file	no	no	no	no	no	no		InferenceEngine NonZero layer
-IE_OneHotOp	OneHot	Op	IE/IR/ops/onehot.cpp	per-op file	no	no	no	no	no	no	AttrSizedOperandSegments	InferenceEngine OneHot layer
-IE_FlashSDPAOp	FlashSDPA	Op	IE/IR/ops/flash_sdpa.cpp	per-op file	no	no	no	no	no	no		Flash Attention SDPA layer
-IE_PermuteCastOp	PermuteCast	Op	IE/IR/ops/permute_cast.cpp	per-op file	no	no	no	no	no	no	IE_ViewLikeOpInterface;IE_ShaveCodeGenSupportedOpInterface(shouldJITCompile,shouldJITCompileToEnableFusion)	InferenceEngine PermuteCast layer
-IE_PermuteQuantizeOp	PermuteQuantize	Op	IE/IR/ops/permute_quantize.cpp	per-op file	no	no	no	no	no	no	IE_ShapeInfoOpInterface;StaticShapeOpInterface;ReifyRankedShapedTypeOpInterface(reifyResultShapes)	InferenceEngine PermuteQuantize layer
-IE_ProposalOp	Proposal	Op	IE/IR/ops/proposal.cpp	per-op file	no	no	no	no	no	no		InferenceEngine Proposal layer
-IE_RandomUniformOp	RandomUniform	Op	IE/IR/ops/random_uniform.cpp	per-op file	no	no	no	no	no	no		InferenceEngine RandomUniform layer
-IE_RangeOp	Range	Op	IE/IR/ops/range.cpp	per-op file	no	no	no	no	no	no		InferenceEngine Range layer
-IE_RDFTOp	RDFT	Op	IE/IR/ops/rdft.cpp	per-op file	no	no	no	no	no	no	AttrSizedOperandSegments	InferenceEngine RDFT layer
-IE_ReadValueOp	ReadValue	Op	IE/IR/ops/read_value.cpp	per-op file	no	no	no	no	no	no	InferTypeOpInterface;InferShapedTypeOpInterface(inferReturnTypeComponents);IE_LayerOpInterface	InferenceEngine ReadValue layer
-IE_RegionYoloOp	RegionYolo	Op	IE/IR/ops/region_yolo.cpp	per-op file	no	no	no	no	no	no		InferenceEngine RegionYolo layer
-IE_ReorgYoloOp	ReorgYolo	Op	IE/IR/ops/reorg_yolo.cpp	per-op file	no	no	no	no	no	no		InferenceEngine ReorgYolo layer
-IE_RoPEOp	RoPE	Op	IE/IR/ops/rope.cpp	per-op file	no	no	no	no	no	no		InferenceEngine RoPE layer
-IE_SDPAOp	SDPA	Op	IE/IR/ops/sdpa.cpp	per-op file	no	no	no	no	no	no	AttrSizedOperandSegments;ReifyRankedShapedTypeOpInterface(reifyResultShapes)	InferenceEngine SDPA layer
-IE_AttentionOp	Attention	Op	IE/IR/ops/attention.cpp	per-op file	no	no	no	no	no	no	AttrSizedOperandSegments;ReifyRankedShapedTypeOpInterface(reifyResultShapes)	InferenceEngine custom SDPA layer
-IE_AttentionDMAOp	AttentionDMA	Op	IE/IR/ops/attention_dma.cpp	per-op file	no	no	no	no	no	no	AttrSizedOperandSegments;SameVariadicResultSize;ReifyRankedShapedTypeOpInterface(reifyResultShapes)	InferenceEngine custom AttentionDMA layer
+IE_DetectionOutputOp	DetectionOutput	Op	IE/IR/ops/detection_output.cpp	per-op file	yes	no	no	no	no	no	AttrSizedOperandSegments	InferenceEngine DetectionOutput layer
+IE_DFTOp	DFT	Op	IE/IR/ops/dft.cpp	per-op file	yes	no	no	no	yes	no	AttrSizedOperandSegments	InferenceEngine DFT layer
+IE_DynamicDataMaskOp	DynamicDataMask	Op	IE/IR/ops/dynamic_data_mask.cpp	per-op file	yes	no	no	no	no	no	StaticShapeOpInterface	Create mask to clear garbage from pad area, added by processing dynamic tensors by upper bounds
+IE_EmbeddingBagOffsetsSumOp	EmbeddingBagOffsetsSum	Op	IE/IR/ops/embedding_bag_offsets_sum.cpp	per-op file	yes	no	no	no	no	no	AttrSizedOperandSegments	InferenceEngine EmbeddingBagOffsetsSum layer
+IE_EmbeddingBagPackedSumOp	EmbeddingBagPackedSum	Op	IE/IR/ops/embedding_bag_packed_sum.cpp	per-op file	yes	no	no	no	no	no		InferenceEngine EmbeddingBagPackedSum layer
+IE_EmbeddingSegmentsSumOp	EmbeddingSegmentsSum	Op	IE/IR/ops/embedding_segments_sum.cpp	per-op file	yes	no	no	no	no	no	AttrSizedOperandSegments	InferenceEngine EmbeddingSegmentsSum layer
+IE_EyeOp	Eye	Op	IE/IR/ops/eye.cpp	per-op file	yes	no	no	no	yes	no	AttrSizedOperandSegments	InferenceEngine Eye layer
+IE_IDFTOp	IDFT	Op	IE/IR/ops/idft.cpp	per-op file	yes	no	no	no	yes	no	AttrSizedOperandSegments	InferenceEngine IDFT layer
+IE_IRDFTOp	IRDFT	Op	IE/IR/ops/irdft.cpp	per-op file	yes	no	no	no	yes	no	AttrSizedOperandSegments	InferenceEngine IRDFT layer
+IE_LayoutCastOp	LayoutCast	Op	IE/IR/ops/layout_cast.cpp	per-op file	yes	yes	no	no	yes	yes	IE_ViewLikeOpInterface	This layer overrides layout of a given tensor.
+IE_NonMaxSuppressionOp	NonMaxSuppression	Op	IE/IR/ops/non_max_suppression.cpp	per-op file	yes	no	no	no	yes	no	AttrSizedOperandSegments	InferenceEngine NonMaxSuppression layer
+IE_NonZeroOp	NonZero	Op	IE/IR/ops/non_zero.cpp	per-op file	yes	no	no	no	no	no		InferenceEngine NonZero layer
+IE_OneHotOp	OneHot	Op	IE/IR/ops/onehot.cpp	per-op file	yes	yes	no	no	yes	no	AttrSizedOperandSegments	InferenceEngine OneHot layer
+IE_FlashSDPAOp	FlashSDPA	Op	IE/IR/ops/flash_sdpa.cpp	per-op file	yes	no	no	no	no	no		Flash Attention SDPA layer
+IE_PermuteCastOp	PermuteCast	Op	IE/IR/ops/permute_cast.cpp	per-op file	yes	no	no	no	yes	yes	IE_ViewLikeOpInterface;IE_ShaveCodeGenSupportedOpInterface(shouldJITCompile,shouldJITCompileToEnableFusion)	InferenceEngine PermuteCast layer
+IE_PermuteQuantizeOp	PermuteQuantize	Op	IE/IR/ops/permute_quantize.cpp	per-op file	yes	yes	no	no	yes	yes	IE_ShapeInfoOpInterface;StaticShapeOpInterface;ReifyRankedShapedTypeOpInterface(reifyResultShapes)	InferenceEngine PermuteQuantize layer
+IE_ProposalOp	Proposal	Op	IE/IR/ops/proposal.cpp	per-op file	yes	no	no	no	no	no		InferenceEngine Proposal layer
+IE_RandomUniformOp	RandomUniform	Op	IE/IR/ops/random_uniform.cpp	per-op file	yes	yes	no	no	no	no		InferenceEngine RandomUniform layer
+IE_RangeOp	Range	Op	IE/IR/ops/range.cpp	per-op file	yes	no	no	no	no	no		InferenceEngine Range layer
+IE_RDFTOp	RDFT	Op	IE/IR/ops/rdft.cpp	per-op file	yes	no	no	no	yes	no	AttrSizedOperandSegments	InferenceEngine RDFT layer
+IE_ReadValueOp	ReadValue	Op	IE/IR/ops/read_value.cpp	per-op file	yes	no	no	no	no	no	InferTypeOpInterface;InferShapedTypeOpInterface(inferReturnTypeComponents);IE_LayerOpInterface	InferenceEngine ReadValue layer
+IE_RegionYoloOp	RegionYolo	Op	IE/IR/ops/region_yolo.cpp	per-op file	yes	no	no	no	no	no		InferenceEngine RegionYolo layer
+IE_ReorgYoloOp	ReorgYolo	Op	IE/IR/ops/reorg_yolo.cpp	per-op file	yes	yes	no	no	no	no		InferenceEngine ReorgYolo layer
+IE_RoPEOp	RoPE	Op	IE/IR/ops/rope.cpp	per-op file	yes	no	no	no	no	no		InferenceEngine RoPE layer
+IE_SDPAOp	SDPA	Op	IE/IR/ops/sdpa.cpp	per-op file	yes	no	no	no	yes	no	AttrSizedOperandSegments;ReifyRankedShapedTypeOpInterface(reifyResultShapes)	InferenceEngine SDPA layer
+IE_AttentionOp	Attention	Op	IE/IR/ops/attention.cpp	per-op file	yes	no	no	no	no	no	AttrSizedOperandSegments;ReifyRankedShapedTypeOpInterface(reifyResultShapes)	InferenceEngine custom SDPA layer
+IE_AttentionDMAOp	AttentionDMA	Op	IE/IR/ops/attention_dma.cpp	per-op file	yes	no	no	no	no	no	AttrSizedOperandSegments;SameVariadicResultSize;ReifyRankedShapedTypeOpInterface(reifyResultShapes)	InferenceEngine custom AttentionDMA layer
 IE_GroupQueryAttentionOp	GroupQueryAttention	Op	IE/IR/ops.cpp	shared fallback	no	no	no	no	no	no	AttrSizedOperandSegments	InferenceEngine GroupQueryAttention layer
-IE_SelectOp	Select	Op	IE/IR/ops/select.cpp	per-op file	no	no	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface;IE_EltwiseOp	InferenceEngine Select layer
+IE_SelectOp	Select	Op	IE/IR/ops/select.cpp	per-op file	yes	yes	no	no	no	no	IE_ShaveCodeGenSupportedOpInterface;IE_EltwiseOp	InferenceEngine Select layer
 IE_StubOp	Stub	Op	IE/IR/ops.cpp	shared fallback	no	no	no	no	no	no	Pure	Substitute operation for stubbing.
-IE_TopKOp	TopK	Op	IE/IR/ops/topk.cpp	per-op file	no	no	no	no	no	no		InferenceEngine TopK layer
+IE_TopKOp	TopK	Op	IE/IR/ops/topk.cpp	per-op file	yes	yes	no	no	yes	no		InferenceEngine TopK layer
 IE_LogSoftmaxTopKOp	LogSoftmaxTopK	Op	IE/IR/ops.cpp	shared fallback	no	no	no	no	no	no		InferenceEngine LogSoftmaxTopK layer
-IE_LogSoftmaxPeakOp	LogSoftmaxPeak	Op	IE/IR/ops/log_softmax_peak.cpp	per-op file	no	no	no	no	no	no		InferenceEngine LogSoftmaxPeak layer
-IE_STFTOp	STFT	Op	IE/IR/ops/stft.cpp	per-op file	no	no	no	no	no	no	AttrSizedOperandSegments	InferenceEngine Short-Time Fourier Transform (STFT) layer
-IE_ISTFTOp	ISTFT	Op	IE/IR/ops/istft.cpp	per-op file	no	no	no	no	no	no		InferenceEngine Inverse Short-Time Fourier Transform (ISTFT) layer
-IE_GroupQuantCorrectionOp	GroupQuantCorrection	Op	IE/IR/ops/group_quant_correction.cpp	per-op file	no	no	no	no	no	no		GroupQuantCorrection applies per-group quantization correction to MatMul
-IE_LayerOpInterface	LayerOpInterface	Interface	IE/IR/ops_interfaces.cpp	interface file	no	no	no	no	no	no		
-IE_LayerWithPostOpInterface	LayerWithPostOpInterface	Interface	IE/IR/ops_interfaces.cpp	interface file	no	no	no	no	no	no		
-IE_LayerWithDmaInterface	LayerWithDmaInterface	Interface	IE/IR/ops_interfaces.cpp	interface file	no	no	no	no	no	no		
-IE_AlignedChannelsOpInterface	AlignedChannelsOpInterface	Interface	IE/IR/ops_interfaces.cpp	interface file	no	no	no	no	no	no		
-IE_ShapeInfoOpInterface	ShapeInfoOpInterface	Interface	IE/IR/ops_interfaces.cpp	interface file	no	no	no	no	no	no		
-IE_QuantizedLayerOpInterface	QuantizedLayerOpInterface	Interface	IE/IR/ops_interfaces.cpp	interface file	no	no	no	no	no	no		
-IE_MPEEngineInfoOpInterface	MPEEngineInfoOpInterface	Interface	IE/IR/ops_interfaces.cpp	interface file	no	no	no	no	no	no		
-IE_LayoutInfoOpInterface	LayoutInfoOpInterface	Interface	IE/IR/ops_interfaces.cpp	interface file	no	no	no	no	no	no		
+IE_LogSoftmaxPeakOp	LogSoftmaxPeak	Op	IE/IR/ops/log_softmax_peak.cpp	per-op file	yes	no	no	no	no	no		InferenceEngine LogSoftmaxPeak layer
+IE_STFTOp	STFT	Op	IE/IR/ops/stft.cpp	per-op file	yes	yes	no	no	no	no	AttrSizedOperandSegments	InferenceEngine Short-Time Fourier Transform (STFT) layer
+IE_ISTFTOp	ISTFT	Op	IE/IR/ops/istft.cpp	per-op file	yes	yes	no	no	no	no		InferenceEngine Inverse Short-Time Fourier Transform (ISTFT) layer
+IE_GroupQuantCorrectionOp	GroupQuantCorrection	Op	IE/IR/ops/group_quant_correction.cpp	per-op file	yes	yes	no	no	no	no		GroupQuantCorrection applies per-group quantization correction to MatMul
+IE_LayerOpInterface	LayerOpInterface	Interface	IE/IR/ops_interfaces.cpp	interface file	no	yes	no	no	no	no		
+IE_LayerWithPostOpInterface	LayerWithPostOpInterface	Interface	IE/IR/ops_interfaces.cpp	interface file	no	yes	no	no	no	no		
+IE_LayerWithDmaInterface	LayerWithDmaInterface	Interface	IE/IR/ops_interfaces.cpp	interface file	no	yes	no	no	no	no		
+IE_AlignedChannelsOpInterface	AlignedChannelsOpInterface	Interface	IE/IR/ops_interfaces.cpp	interface file	no	yes	no	no	no	no		
+IE_ShapeInfoOpInterface	ShapeInfoOpInterface	Interface	IE/IR/ops_interfaces.cpp	interface file	no	yes	no	no	no	no		
+IE_QuantizedLayerOpInterface	QuantizedLayerOpInterface	Interface	IE/IR/ops_interfaces.cpp	interface file	no	yes	no	no	no	no		
+IE_MPEEngineInfoOpInterface	MPEEngineInfoOpInterface	Interface	IE/IR/ops_interfaces.cpp	interface file	no	yes	no	no	no	no		
+IE_LayoutInfoOpInterface	LayoutInfoOpInterface	Interface	IE/IR/ops_interfaces.cpp	interface file	no	yes	no	no	no	no		
 IE_EltwiseOp	EltwiseOp	Trait	IE/IR/ops.cpp	shared fallback	no	no	no	no	no	no		
-IE_ViewLikeOpInterface	ViewLikeOpInterface	Interface	IE/IR/ops_interfaces.cpp	interface file	no	no	no	no	no	no		
-IE_ElemTypeInfoOpInterface	ElemTypeInfoOpInterface	Interface	IE/IR/ops_interfaces.cpp	interface file	no	no	no	no	no	no		
-IE_SEOpInterface	SEOpInterface	Interface	IE/IR/ops_interfaces.cpp	interface file	no	no	no	no	no	no		
-IE_LayerWithPermuteInterface	LayerWithPermuteInterface	Interface	IE/IR/ops_interfaces.cpp	interface file	no	no	no	no	no	no		
-IE_UnrollBatchOpInterface	UnrollBatchOpInterface	Interface	IE/IR/ops_interfaces.cpp	interface file	no	no	no	no	no	no		
-IE_ShaveCodeGenSupportedOpInterface	ShaveCodeGenSupportedOpInterface	Interface	IE/IR/ops_interfaces.cpp	interface file	no	no	no	no	no	no		
-IE_ExecutorOpInterface	ExecutorOpInterface	Interface	IE/IR/ops_interfaces.cpp	interface file	no	no	no	no	no	no		
+IE_ViewLikeOpInterface	ViewLikeOpInterface	Interface	IE/IR/ops_interfaces.cpp	interface file	no	yes	no	no	no	no		
+IE_ElemTypeInfoOpInterface	ElemTypeInfoOpInterface	Interface	IE/IR/ops_interfaces.cpp	interface file	no	yes	no	no	no	no		
+IE_SEOpInterface	SEOpInterface	Interface	IE/IR/ops_interfaces.cpp	interface file	no	yes	no	no	no	no		
+IE_LayerWithPermuteInterface	LayerWithPermuteInterface	Interface	IE/IR/ops_interfaces.cpp	interface file	no	yes	no	no	no	no		
+IE_UnrollBatchOpInterface	UnrollBatchOpInterface	Interface	IE/IR/ops_interfaces.cpp	interface file	no	yes	no	no	no	no		
+IE_ShaveCodeGenSupportedOpInterface	ShaveCodeGenSupportedOpInterface	Interface	IE/IR/ops_interfaces.cpp	interface file	no	yes	no	no	no	no		
+IE_ExecutorOpInterface	ExecutorOpInterface	Interface	IE/IR/ops_interfaces.cpp	interface file	no	yes	no	no	no	no		

@@ -545,8 +545,11 @@ def emit_ledger(defs):
     semantic surface of its .cpp (what a pass-level translation owes)."""
     rows = []
     for d in defs:
+        # the citation is relative to src/vpux_compiler/src/dialect
         cpp_path = os.path.join(
-            os.path.expanduser(DEFAULT_REF), SEMANTIC_IE, d["cpp"]
+            os.path.expanduser(DEFAULT_REF),
+            "src/vpux_compiler/src/dialect",
+            d["cpp"],
         )
         text = read(cpp_path) if os.path.exists(cpp_path) else ""
         flags = {
