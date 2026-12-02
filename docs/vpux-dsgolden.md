@@ -341,7 +341,7 @@ assignment → output remap → rebuild, with Alias pass-throughs) rebuilds
 the `OvModel` in place; synthesized Constants live in the model's
 `owned_weights` (`ConstDecl::owned`). The importer side gained the
 VariadicSplit parser (IE.cpp:5169-5197, axis/split_lengths folded into
-attrs) — the post-pass module imports COMPLETE (3084 IE ops; the raw
+attrs) — the post-pass module imports COMPLETE (3084 IE ops AT THE TIME (the CURRENT importer surface gives 3757 — the figure moved with the importer growth, not the pipeline, see (j.2)); the raw
 import was 4787 — the delta is exactly the folded-away shape ops).
 
 **Honest scope**: (a) the passes are applied in a semantics-preserving
@@ -367,39 +367,146 @@ zeolite vpux-ngraph <genai.xml> <genai.bin> [Model0_canonical.xml]
 Output (2026-12-02): census diff EMPTY (TOTAL 3873 = 3873),
 FOLD-SOUNDNESS PASS.
 
-## (i) Next-mile entry points (updated)
+## (i) Next-mile entry points (updated — mile-3 landed, see (j))
 
-1. **THE THIRD MILE — the IE-dialect pass pipeline** (the recorded
-   (f).(2)): the post-nGraph module (3084 IE ops) now enters
-   `ConvertIEToVPUNCE`-class lowering — the SDPA/Swish decompositions
-   the golden doc's owner table noted are the known fires; the refdump
-   protocol (`IE_NPU_IR_PRINTING_FILTER=ConvertIEToVPUNCE BEFORE`) gives
-   the ground-truth IR at that position for the genai entry.
-   **CAPTURED (2026-12-02, 10:34)**:
-   `~/.cache/zeolite/refdump/ds-ie/deepseek-genai.ConvertIEToVPUNCE.BEFORE.ir`
-   (692 MB; the dump flushed before the host OOM killed the rest of the
-   compile — the artifact is complete, ending in the `func.func @main`
-   return). The machine-derived op census of the graph ENTERING
-   ConvertIEToVPUNCE (~12.4k ops): const.Declare 3121, IE.Slice 3109,
-   IE.Convolution 2998 (the MatMul+Add-bias projections folded to
-   convolutions), IE.PermuteCast 848, IE.AffineReshape 599, IE.ShapeCast
-   420, IE.AvgPool 224, IE.Add 197, IE.Concat 170, IE.LayoutCast 168,
-   IE.Convert 117, IE.Reshape 112, IE.Multiply 85, **IE.RMS 57 (the
-   ReduceMean quartet fused)**, IE.MatMul 56, IE.GroupConvolution 28,
-   **IE.RoPE 28 (the rotary chain fused)**, IE.MaxPool 28,
-   **IE.SoftMax 28 (the SDPA decomposition's survivor — SDPA itself is
-   GONE)**, IE.Swish 28 (kept), IE.Gather 2, IE.BitwiseAnd 2,
-   IE.Expand/Sin/Cos 1 each. This is the IE-dialect walk's gate target.
-   NB (memory discipline, 2026-12-02 10:30 OOM): reference-compiler
-   invocations now REQUIRE a `free -g` gate (≥ 10 GB available, wait up
-   to 30 min) and must run SOLO — the DeepSeek compile peaks at 7.09 GB
-   RSS and collided with concurrent cargo builds (the 30 GB host OOM'd).
-2. **The per-constant fold-VALUE gate**: every synthesized Constant's
-   bytes vs the canonical bin (the census gate's value-level
-   completion).
+1. **THE THIRD MILE — the IE-dialect pass pipeline** — **DONE to
+   member 89/184** (see (j)): the fold-VALUE gate PASSed, the pipeline
+   flipped ON in the default chain, the walk runs the translated
+   members at their pinned positions with per-member wall times, and
+   the IE-exit census diff vs the dump is the honest OPEN gate (30
+   type diffs, every one mapped to a named gap member — (j.4)/(j.6)).
+2. ~~The per-constant fold-VALUE gate~~ — **DONE** ((j.1), PASS).
 3. **The blob-side NETDESC comparison** of the post-pipeline module
-   ((f).(3), unchanged).
-4. Flipping the nGraph pipeline ON in the default chain once (2) lands.
+   ((f).(3), unchanged — needs the IE-exit census to close first).
+4. ~~Flipping the nGraph pipeline ON in the default chain~~ — **DONE**
+   ((j.2)).
+
+## (j) THE THIRD MILE — the IE-dialect pipeline walk (stage40-dsie)
+
+The mile-3 state, 2026-12-02. All three mission items landed, committed
+green at every increment:
+
+### (j.1) The fold-VALUE gate — PASS
+
+`zeolite vpux-foldgate <xml> <bin> <canonical.xml> <canonical.bin>`:
+every Constant of the reference's canonical dump byte-compared against
+our post-nGraph-pass graph. **1371/1371 byte-equal (1030 by name + 341
+by content)** — the reference's fresh `Constant_NNNN` fold names come
+from OV's global node-creation counter (reproducing them needs every
+node constructor in the OV pass machinery — recorded follow-up), so
+phase 2 content-matches the fresh-named set as a (type, shape, bytes)
+multiset.
+
+The gate CAUGHT a real mile-2 bug: **`AlignEltwiseInputRanks`**
+(align_eltwise_input_ranks.cpp:44-76, a MOC member) was mis-classified
+as a no-op in the (h.3) fire analysis — it fires 56× on the neg-scalar
+Convert fold products feeding the rank-4 neg Multiplies (the
+canonical's [1,1,1,1] `Constant_39496`-class). Translated 1:1 into
+`ngraph_passes.rs`; NB the `BinaryElementwiseBitwise` family
+(BitwiseAnd/Or/Xor) is NOT in the pattern's wrap_type set — the raw
+scalar `new_ones` Boolean feeding the mask BitwiseAnd stays UNaligned
+(pinned by the gate). Census stays EXACT (3873 = 3873) and
+FOLD-SOUNDNESS still PASSes.
+
+### (j.2) The pipeline FLIP
+
+`vpux-walk` (the default chain) now mirrors IE.cpp:6272-6345:
+runNGraphPasses runs between deserialize and import.
+`ZEOLITE_NO_NGRAPH=1` bisects to the mile-1 raw-graph characterization.
+genai: 4559 → 3873 layers → IE import COMPLETE **3757 ops** (the
+(i)/(h.4) figure of 3084 was stale — the pre-flip tree also imports
+3757; the importer surface grew since stage38-dsngraph). The corpus
+test reprises keep the raw-graph import (their pinned inventories are
+the raw-surface gates).
+
+### (j.3) THE WALK (`zeolite vpux-dsie`) — member 89 of 184
+
+`zeolite vpux-dsie <xml> <bin> [ref-census.txt]`: the full default
+chain over the LLM graph (deserialize → nGraph passes → IE import →
+the pinned IE DefaultHW pipeline), per-member wall time + census delta
+(the scale-fitness check), and the IE-exit census diffed against the
+dump's own (`scripts/ds-ie-census.sh` — the mem-gated streaming parse
+of the 692 MB dump, committed as `docs/data/census/ds-ie-exit.txt`:
+**12431 ops TOTAL**, mechanically confirming the (i) census + Select
+1 / Tile 1 / ReduceSum 1 the doc omitted). Translated members run at
+their pinned positions; gaps are loud table rows; a failing member
+stops the walk (the exit census = the last COMPLETED member).
+
+The walk table (the fired members; 69 gap rows omitted):
+
+| # | member | wall | census effect |
+|---|---|---|---|
+| 7 | convert-variadic-split-to-strided-slice | 0.5 ms | −171 const, +112 StridedSlice, −56 VariadicSplit |
+| 8 | canonicalizer | 655 ms | −426 Reshape → +426 AffineReshape, −282 Convert |
+| 16 | **fuse-attention** | 0.3 ms | **−28 SDPA, +28 Attention, +28 Transpose, +112 GQA Reshape** |
+| 19 | **decompose-attention** | 0.7 ms | **+56 MatMul, +28 SoftMax, +56 Broadcast, +112 AffineReshape — the SDPA decomposition** |
+| 31 | fuse-rope | 0.1 ms | **NO FIRE** — the LLM rope is the Add/SPLIT_HALF arm (recorded) |
+| 33 | swish-fusion | 0.4 ms | the DCE clears the GQA dance's dead chains (−112 AR, −84 Reshape, −56 Broadcast) |
+| 47 | **batch-op-processing** | 9.9 ms | **+2412 Reshape, +1344 Slice, +616 MatMul, +56 Concat — the matmul unroll + PropagateReshape** |
+| 48 | canonicalizer | 22 ms | **−870 MatMul → +870 FullyConnected** (UseFullyConnected) |
+| 55 | convert-precision-to-fp | 42 ms | +202 Convert, +372 const, **+57 IE.Clamp (insertEpsilonClamp)** |
+| 61/63 | canonicalizer / cse | 17/234 ms | −402 Convert, −307 const |
+| 72 | **convert-fc-to-conv** | 8.5 ms | **−870 FullyConnected → +870 Convolution — the FC→Conv route** |
+| 81 | convert-nce-ops-to-4d | 1.0 ms | (no-op) |
+
+**PERF WALLS (the scale-fitness check)**: the canonicalizer is the
+only >10ms member at 4787-op scale (655 ms at [8], 22 ms at 7529 ops
+post-unroll — the fold surface dominates); CSE 234 ms (the Bytes
+fingerprint hashes whole payloads); everything else sub-10 ms. No
+superlinear blowup: the full walk to member 89 runs in ~1.1 s.
+
+The translated arms this mile opened (each 1:1, cited in-code):
+fuse_attention's extractUnbroadcastedInput Broadcast arm (+ the
+no-Broadcast identity-return fix, :598), optimizeAttentionInputs' GQA
+arm + extractUnbroadcastedMask; decompose_attention's
+prepareAttentionInput (the batch fold with the cancel-out skip + the
+K/V 5D head broadcast), the OnQuery/OnKey scale placement, Step 6's
+reshape_output_batch, Step 7's V-preprocessing clone/move;
+batch_op_processing's full EliminateReshapeRoundtripInSDPA match chain
+(declines pre-unroll, as the reference does) + PropagateReshape;
+convert_precision_to_fp's clampF16 (pre-applied to the stored bytes —
+the realized-value form of the ContentAttr transform) +
+insertEpsilonClamp (+57 IE.Clamp on the RMS eps-Adds).
+
+### (j.4) The IE-exit census state vs the dump — OPEN (30 type diffs)
+
+At the member-89 stop: **ours 9805 vs ref 12431**. Already EXACT or
+near: Concat 169/170, Convert 118/117, Swish/SoftMax/BitwiseAnd exact.
+The remaining deltas map one-to-one onto the gap members AFTER the
+stop or just before it:
+
+| delta | owner (the gap to translate) |
+|---|---|
+| Convolution −2128 (870 vs 2998) | the un-converted MatMul classes (the lm_head/GQA-route FCs — the later conversion sites) |
+| Reshape +2497 / AffineReshape +2127 / Slice −1765 | resolve-strided-slice (member 85) + the shape-canonicalization members after 89 |
+| Slice −1765 total | resolve-strided-slice (112 StridedSlice → Slice) + the unroll's remaining slice forms |
+| ReduceMean +57 / AvgPool −224 / MaxPool −28 / RMS −57 | **convert-reduce-to-pooling (member 78, 923 lines) + fuse-rms-norm (member 22)** — THE blocking gap (member 89 cannot legalize ReduceMean) |
+| PermuteCast −848 / ShapeCast −420 / LayoutCast −168 | transpose-to-permute-cast downstream + adjust-layouts (members after 89) |
+| RoPE −28 | fuse-rope's Add/SPLIT_HALF arm (member 31 — our pairwise-Concat arm is the wrong arm for this graph) |
+| Clamp +57 / Divide+Power+Sqrt+ReduceMean +57×4 | the RMS quartet — collapses into AvgPool+RMS once (78)+(22) land |
+| MatMul −56 | the surviving reference MatMuls (the grouped/1×1 classes the conv route declines) |
+
+### (j.5) Reproduce
+
+```
+zeolite vpux-foldgate ~/.cache/zeolite/deepseek-r1-1.5b-genai/openvino_model{.xml,_model.bin} \
+    ~/.cache/zeolite/refdump/ds-canonical/Model0_canonical.{xml,bin}
+zeolite vpux-dsie <genai.xml> <genai.bin> docs/data/census/ds-ie-exit.txt
+```
+
+### (j.6) Next-mile entry points (ranked by unblocking power)
+
+1. **convert-reduce-to-pooling** (member 78, 923 lines) — unblocks
+   member 89 (convert-shape-to-4d cannot legalize IE.ReduceMean) and
+   produces the AvgPool 224 / MaxPool 28 the exit census carries.
+2. **fuse-rms-norm** (member 22) — the RMS 57 (the ReduceMean quartet
+   fusion; folds the clampF16/epsilon-clamp dance into IE.RMS).
+3. **fuse-rope's Add/SPLIT_HALF arm** (member 31) — the RoPE 28 (the
+   LLM's qwen-style rotate-half rope chain; our translated arm is the
+   pairwise-Concat form).
+4. **resolve-strided-slice** (member 85) — the Slice 3109 class.
+5. The remaining fresh-name reproduction (OV's global node counter) if
+   the blob-side NETDESC comparison ever needs name-level equality.
 
 ## (g) Original first-mile characterization (superseded by (c)-(e))
 
