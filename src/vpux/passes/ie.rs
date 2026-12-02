@@ -888,10 +888,33 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
         ("IE.merge-parallel-fully-connected", "dialect/IE/transforms/passes/merge_parallel_fully_connected.cpp"),
         ("IE.convert-dq-raw-data-type-to-quantized", "dialect/IE/transforms/passes/convert_dynamic_dequantize_raw_data_type_to_quantized.cpp"),
         ("IE.unroll-group-quantize", "dialect/IE/transforms/passes/unroll_group_quantize.cpp"),
-        ("IE.unroll-fully-connected", "dialect/IE/transforms/passes/unroll_fully_connected.cpp"),
-        ("IE.move-multiply-divide-post-op", "dialect/IE/transforms/passes/move_multiply_divide_post_op.cpp"),
-        ("IE.swap-operations-with-gather-and-slice", "dialect/IE/transforms/passes/swap_operations_with_gather_and_slice.cpp"),
-        ("IE.merge-fully-connected", "dialect/IE/transforms/passes/merge_fully_connected.cpp"),
+    ] {
+        v.push(gap(id, cite));
+    }
+    // THE ov_ext int4 K-SPLIT DECOMPRESSION BUILDER (stage41-ds4 mile-4):
+    // the GPTQ unroll — every group-quantized FullyConnected becomes the
+    // per-quant-group slice-FC + Concat + ReduceSum chain (the exit
+    // dump's Conv x12-per-projection population, its AvgPool-sum form,
+    // and the K/128 slices; see docs/vpux-dsgolden.md (j.9)). LOUD
+    // NO-FIRE until the upstream gaps land: the rhs Concat(DynDeq)
+    // pattern is built by IE.arch37xx.initial-low-precision-transformations
+    // (weights-dequantize-to-dynamic-dequantize) + IE.unroll-group-quantize.
+    v.push(pass(
+        crate::vpux::passes::unroll_fully_connected::UnrollFullyConnectedPass,
+    ));
+    for (id, cite) in [
+        (
+            "IE.move-multiply-divide-post-op",
+            "dialect/IE/transforms/passes/move_multiply_divide_post_op.cpp",
+        ),
+        (
+            "IE.swap-operations-with-gather-and-slice",
+            "dialect/IE/transforms/passes/swap_operations_with_gather_and_slice.cpp",
+        ),
+        (
+            "IE.merge-fully-connected",
+            "dialect/IE/transforms/passes/merge_fully_connected.cpp",
+        ),
     ] {
         v.push(gap(id, cite));
     }
