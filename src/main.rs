@@ -2280,7 +2280,7 @@ fn main() {
             };
             let xml = std::fs::read(&x).unwrap_or_else(|e| panic!("read {x}: {e}"));
             let bin = std::fs::read(&b).unwrap_or_else(|e| panic!("read {b}: {e}"));
-            let model = match zeolite::vpux::frontend::ov_ir::read_model(&xml, &bin) {
+            let mut model = match zeolite::vpux::frontend::ov_ir::read_model(&xml, &bin) {
                 Ok(m) => m,
                 Err(e) => {
                     println!("vpux-walk: DESERIALIZE stop: {e}");
@@ -2293,6 +2293,29 @@ fn main() {
                 model.parameter_idxs.len(),
                 model.result_idxs.len()
             );
+            // THE PIPELINE FLIP (mile-3, docs/vpux-dsgolden.md (i).4): the
+            // DEFAULT chain now mirrors the reference's IE.cpp:6272-6345 —
+            // runNGraphPasses runs BETWEEN deserialize and import (the
+            // fold-value gate landed, so the post-pass graph is
+            // value-equivalent to the reference's canonical, not just
+            // census-equivalent). ZEOLITE_NO_NGRAPH=1 bisects back to the
+            // raw-graph import (the mile-1 characterization mode).
+            if std::env::var("ZEOLITE_NO_NGRAPH").ok().as_deref() != Some("1") {
+                match zeolite::vpux::frontend::ngraph_passes::run_ngraph_passes(&mut model) {
+                    Ok(report) => {
+                        println!(
+                            "vpux-walk: nGraph passes run (default chain): {} layers post-pass (folds {:?}, dce {})",
+                            model.layers.len(),
+                            report.folded,
+                            report.dce_removed
+                        );
+                    }
+                    Err(e) => {
+                        println!("vpux-walk: NGRAPH PASS stop: {e}");
+                        std::process::exit(0);
+                    }
+                }
+            }
             match zeolite::vpux::frontend::ie::import_network(
                 &model,
                 &zeolite::vpux::frontend::ie::ImportNetworkConfig::default(),
