@@ -195,6 +195,19 @@ pub struct IrContext {
     pub regions: Vec<RegionData>,
     pub values: Vec<ValueData>,
     pub root_op: OpId,
+    /// STAGE38-OPT (the compile-perf round): the canonicalizer folder's
+    /// content-key memo — OpId -> the derived `content` hash
+    /// (canonicalizer::content_attr_of). SOUND because a const.Declare's
+    /// `content` attr is IMMUTABLE after creation (audited: every
+    /// set_attr("content")/attrs-clone site in src/vpux stamps a NEWLY
+    /// created op; no path rewrites an existing const's content), and
+    /// OpIds are append-only per context. The memo changes no value —
+    /// it caches the exact fnv1a output the caller would recompute —
+    /// so the folder/CSE key partitions are bit-identical (the five
+    // corpus byte gates are the proof).
+    // DSGOLDEN RECONCILE: additive field, no existing construction
+    // sites outside Default.
+    pub(crate) content_key_memo: std::collections::HashMap<OpId, Attribute>,
 }
 
 impl Default for IrContext {
@@ -205,6 +218,7 @@ impl Default for IrContext {
             regions: Vec::new(),
             values: Vec::new(),
             root_op: OpId(0),
+            content_key_memo: std::collections::HashMap::new(),
         };
         ctx.root_op = ctx.create_op(OpName::new("builtin", "module"), vec![], vec![]);
         let region = ctx.create_region(Some(ctx.root_op));

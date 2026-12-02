@@ -639,7 +639,7 @@ fn reorder_content_bytes(
 /// A const with NO recorded chain (an import const, or a pass-created
 /// const) carries NO identity here and never folds: the reference's
 /// own importer never resource-shares them.
-pub(crate) fn content_attr_of(ctx: &IrContext, op: OpId) -> Option<Attribute> {
+pub(crate) fn content_attr_of(ctx: &mut IrContext, op: OpId) -> Option<Attribute> {
     if let Some(k) = ctx.op(op).attrs.get("content_attr") {
         return Some(k.clone());
     }
@@ -654,18 +654,41 @@ pub(crate) fn content_attr_of(ctx: &IrContext, op: OpId) -> Option<Attribute> {
     // kind-major band). The import windows (the Opaque `content`
     // form, offset-bearing) and the FuseConstants products (no
     // content attr) are RESOURCE-based — distinct, never merged.
-    // PERF: the structural key is a 64-bit FNV-1a hash of the bytes,
+    // PERF (the stage32-zdec6 round): the structural key is a 64-bit FNV-1a hash of the bytes,
     // not the bytes themselves (the folder walk queries every const
     // at every canonicalizer iteration — cloning the windows dominated
     // the zdec2 compile; the hash is compared WITH the exact type,
     // and the survivors' real bytes are byte-gated by the blob diff)
-    match ctx.op(op).attrs.get("content") {
+    //
+    // PERF (the stage38-opt round): the hash is recomputed by EVERY
+    // canonicalizer invocation (the chain runs ~15 of them) and by
+    // every greedy-driver fold round over the SAME immutable const —
+    // zdec2's dense weight tables re-hashed megabytes per pass (~23%
+    // of the whole compile's instructions). The memo returns the
+    // EXACT fnv1a value the recomputation would produce (keyed by
+    // OpId, sound because a const's `content` attr is
+    // creation-immutable — see IrContext::content_key_memo), so the
+    // folder's key partition — which gates merges on key equality
+    // ALONE (no exact-bytes backstop in the folder arm) — is
+    // bit-identical; the five corpus byte gates prove it.
+    let cached = ctx
+        .content_key_memo
+        .get(&op)
+        .map(|k| k.clone());
+    if let Some(k) = cached {
+        return Some(k);
+    }
+    let key = match ctx.op(op).attrs.get("content") {
         Some(Attribute::Bytes(b)) => Some(Attribute::Int {
             value: fnv1a(b) as i64,
             width: 64,
         }),
         _ => None,
+    };
+    if let Some(k) = &key {
+        ctx.content_key_memo.insert(op, k.clone());
     }
+    key
 }
 
 /// FNV-1a over a byte window (the structural-key hash above).
@@ -681,7 +704,7 @@ fn fnv1a(b: &[u8]) -> u64 {
 /// The derived key a const-materializing fold stamps: the base's
 /// identity (its recorded chain, or — for a chainless base — the base
 /// op's own unique id, the base RESOURCE) + the transform descriptor.
-pub(crate) fn derived_content_attr(ctx: &IrContext, base: OpId, transform: String) -> Attribute {
+pub(crate) fn derived_content_attr(ctx: &mut IrContext, base: OpId, transform: String) -> Attribute {
     let base_key =
         content_attr_of(ctx, base).unwrap_or_else(|| Attribute::Opaque(format!("op{}", base.0)));
     Attribute::Opaque(format!("{base_key:?}|{transform}"))
@@ -800,11 +823,8 @@ fn fold_const_subview(ctx: &mut IrContext, op: OpId) -> Option<ValueId> {
     if let Some(c) = content {
         ctx.set_attr(new, "content", c);
     }
-    ctx.set_attr(
-        new,
-        "content_attr",
-        derived_content_attr(ctx, def, format!("subview@{linear}+{count}")),
-    );
+    let key = derived_content_attr(ctx, def, format!("subview@{linear}+{count}"));
+    ctx.set_attr(new, "content_attr", key);
     crate::vpux::dialect::ie::propagate_storage_elem(ctx, new, def);
     Some(ctx.op(new).results[0])
 }
@@ -860,11 +880,8 @@ fn fold_const_declare(
         ctx.set_attr(new, "content_bytes", value.clone());
         if same_as_content {
             ctx.set_attr(new, "content", value);
-            ctx.set_attr(
-                new,
-                "content_attr",
-                derived_content_attr(ctx, def, format!("{kind}::{out_ty_for_perm:?}")),
-            );
+            let key = derived_content_attr(ctx, def, format!("{kind}::{out_ty_for_perm:?}"));
+            ctx.set_attr(new, "content_attr", key);
             crate::vpux::dialect::ie::propagate_storage_elem(ctx, new, def);
             return Some(ctx.op(new).results[0]);
         }
@@ -880,11 +897,8 @@ fn fold_const_declare(
         };
         ctx.set_attr(new, "content", permuted.map(Attribute::Bytes).unwrap_or(c));
     }
-    ctx.set_attr(
-        new,
-        "content_attr",
-        derived_content_attr(ctx, def, format!("{kind}::{out_ty_for_perm:?}")),
-    );
+    let key = derived_content_attr(ctx, def, format!("{kind}::{out_ty_for_perm:?}"));
+    ctx.set_attr(new, "content_attr", key);
     crate::vpux::dialect::ie::propagate_storage_elem(ctx, new, def);
     Some(ctx.op(new).results[0])
 }
@@ -940,11 +954,8 @@ fn fold_const_declare_transpose(
             }
         }
     }
-    ctx.set_attr(
-        new,
-        "content_attr",
-        derived_content_attr(ctx, def, format!("transpose::{order:?}::{out_ty:?}")),
-    );
+    let key = derived_content_attr(ctx, def, format!("transpose::{order:?}::{out_ty:?}"));
+    ctx.set_attr(new, "content_attr", key);
     crate::vpux::dialect::ie::propagate_storage_elem(ctx, new, def);
     Some(ctx.op(new).results[0])
 }
