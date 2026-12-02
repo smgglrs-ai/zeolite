@@ -966,6 +966,138 @@ binary directly after any IR-core change).
    Convolution +644 / MatMul −56 divergence reconciles at the G round.
 
 
+### (j.12) MILE-6 — THE LAYOUT MODEL + F LANDED; THE WALK RUNS THE FULL PIPELINE; G ASSESSED (2026-12-02)
+
+**THE MEMBER-132 STOP IS CLEARED — by a CONTRACT BUG, not a missing
+model.** The stop (`VPU::NCEAveragePoolOp::isSupported not translated`)
+was our own mistranslation of `NCEInvariant::isAttrsSupported`
+(nce_invariant.cpp:82-109): the reference RETURNS FALSE on a
+too-large kernel (emptyLogCb drops the message — an NCE DECLINE, the
+SW layout model then decides), it never throws. Our `Err` form failed
+the adjust-layouts legality check and stopped the walk. Fixed to the
+boolean contract, and the TypeSwitch arms WIRED to the already-
+translated legs: MaxPool/AvgPool (nce_max_pool.cpp:82-139 /
+nce_average_pool.cpp:70-130), GroupConvolution (the depthwise leg),
+MatMul (nce_matmul.cpp:177-206, cluster count 1 = the substrate's
+single-cluster config), and the Reduce family's NCE decline
+(NCEReduceOp::isSupported :77-81 — `config::isReduceOpSupportedOnNCE`
+reads REDUCE_SUPPORTED whose backing option `enableIsReduceSupported`
+defaults FALSE, dialect/VPU/transforms/passes.hpp:297-299, and
+SetTargetIndependentPassOptions runs AFTER the IE pipeline).
+
+**The Reduce SW models TRANSLATED** (the (j.11) entry point 1's second
+half): `ReduceDimsOrderOpModelForSW` =
+`VPU::inferReduceLayoutInfo` (layout_utils.cpp:42-59) →
+`IE::calculateReducedOutputLayout` (IE/utils/reduce_infer.cpp:141-168)
+— including the reference's own 1-based-digit vs 0-based-axis
+numbering QUIRK ("axis 1 takes out the digit 1, which is N", the
+reference's type_inference.cpp:311-316 comment), pinned by the
+reference's own test table (reduce_tests.cpp:26-51). IE.ReduceMean/
+ReduceSum get the HwReduce wrapper (HW = FillNhwc, NPU37XX
+layout_info.cpp:887-894); the plain family (ReduceMax/LogicalOr/
+LogicalAnd/Prod/Min/L1, :827-833) leaves
+SPECIALIZED_MODELS_NOT_TRANSLATED.
+
+**F — IE.handle-large-kernels TRANSLATED at BOTH pinned sites**
+(SplitLargeOps pipelines.cpp:465 — the L monolithic gap split into its
+five members — and HandleHyperParameters :513, likewise split): the
+GeneralPoolingBase split (:305-471: the no-overlap legality gate, the
+clone+override mappingNewOp, the first split's stride-equals-kernel
+rule :354-370, the second split's global-pooling stride-1 rule
+:385-387, the padding-accuracy gate :441-455), the AvgPool/MaxPool
+padding forms (GroupConv-with-weightsScaleVal :511-562 / Slice+Concat
+:600-640), the static_scale contract (removeStaticScale/
+updateStaticScale :487-509 — only the LAST pool of a cascade keeps
+it), OverlappedMaxPool (:642-770), SliceLargeKernelAvgPool (:1103-1310
++ getExtendedActivation :102-152), and handle_kernels_utils.cpp IN
+FULL (getFactors/checkFactors/getFactorsWithLimitation/
+calculateKernelsInfo — INCLUDING the PAD loop the old
+convert-reduce-to-pooling predicate omitted; `is_pooling_kernel_size_
+valid` now DELEGATES to it per the no-stand-in rule — the old form
+wrongly declined pad-splittable sizes like 169 = 13², which factors
+(5,34)+pad1). The conv-side rewriters (PadLargeKernel/
+SliceLargeConv/ReshapeLargeConv/SliceLargePrimeKernel/
+ReshapeGlobalConv/SpaceToDepth) are LOUD recorded gaps — no corpus
+conv carries a kernel > 11 (the FC-route convs are 1x1), so a
+would-fire errors naming them.
+
+**fuse-scale's AvgPool arms TRANSLATED**
+(FuseStaticScaleToPpeBackward<AvgPool> :829, Forward :831, +
+findUnfusedConsumer walk_utils.hpp:46-75): the E SUM-correction
+Multiplies fold through the view chain into the cascade's LAST pool —
+the exit dump's own `static_scale = 12.0/70.0 : f32` form.
+
+**THE WALK TABLE (this mile's deltas; the (j.11) rows unchanged):**
+
+| # | member | census effect |
+|---|--------|---------------|
+| 89 | **handle-large-kernels (F, site 1)** | +112 IE.AvgPool (112 → **224 = the reference's 224 EXACT**), 12.5 ms |
+| 102 | **FuseScale (the AvgPool backward arm)** | −112 IE.Multiply (252 → 140; ref 85) |
+| 120 | handle-large-kernels (F, site 2) | NO FIRE as pinned (the split pools are within limits), 2.1 ms |
+| 132+ | the tail | the walk runs the FULL pipeline to member 188, no stop |
+
+**THE EXIT CENSUS at the mile-6 state: ours 31923 ops / 22 type diffs
+(was 24662/20 at the (j.11) stop, 32037/23 pre-F).** Now EXACT:
+AvgPool 224. The remaining mass maps onto:
+
+| delta | owner |
+|---|---|
+| DynamicDequantize +2970 / Convolution +644 / MatMul −56 / const +3000(partial) | **G** — the quant chain (below) |
+| PermuteCast +6354 / AffineReshape +4902 / ShapeCast +225 / MemPermute +84 / Slice +1344 / Reshape −55 / Multiply +55 / Concat +84 | the blocked late tail (mem-permute-processing, optimize-view-like-ops, optimize-slice-op, dimension-alignment, final-transformation — members 178-182) + G's type changes rippling through the layout decisions |
+| Add −85 / GroupConvolution −28 / MaxPool −28 / LayoutCast −168 / Broadcast/StridedSlice/PermuteQuantize +56 / ScaleShift +84 / ReduceSum −1 / Tile −1 | the same tail (LayoutCast comes from the final-transformation propagate-shape-cast/permute-cast; MaxPool/GroupConv from optimize-identity-pool + the G-round conversion sites) |
+
+**G ASSESSED — the substrate is the blocker, not the line count.**
+The DynDeq→quantized-weight absorption chain is: member 65
+(convert-dq-raw-data-type-to-quantized, 118 lines — inserts the
+identity quant.uniform QuantizeCast on every surviving DynDeq input),
+then the arch40xx LowPrecision members (NPU40XX pipelines.cpp:25-119):
+convert-constant-dynamic-dequantize-to-dequantize, **convert-to-
+quantized-ops (THE absorption — the Conv/MatMul consumes the
+quantized weight directly, the DynDeq disappears)**, convert-to-
+mixed-precision, and convert-to-palletization-lut
+(changeWeightTypeToLUT :23-96 — the `!quant.uniform<quantile<ui4>>`
+weight-table form: the u4 storage interpreted as an unsigned LUT index
+into `wgtVal - zeroPoint`). EVERY member reads/writes
+`mlir::quant::QuantizedType` (per-tensor AND per-axis: scale arrays,
+storage min/max, expressed scales) and the quantile-types library —
+**the substrate has NO quantized ElemType** (ElemType is the plain
+F16..U64 set; `is_nce_eltwise_supported` already records the same
+wall). G's first deliverable is therefore the substrate extension:
+ElemType::QuantUniform (per-tensor + per-axis + the quantile LUT
+decorator), the QuantizeCast/Dequantize op forms, and the const
+content-attr quant transforms — THEN the four passes are each small.
+
+**THE HONEST INCIDENT (the blob-misinvocation class, AGAIN, same
+hour):** this session ran `zeolite blob <model.xml> -o …` — the blob
+subcommand's arg is an OUTPUT path (it builds the synthetic one-dma
+blob, it never reads a model) — and OVERWROTE the genai
+openvino_model.xml (7808 bytes). RESTORED via
+`scripts/dsgolden-export.py` (deterministic as pinned), validated by
+the manifest's own sha256 pins: xml `bbd3d129…`, bin `94a77c66…` —
+both EXACT. The lesson from (j.8) is now TWICE-paid: gate invocations
+must be re-checked against the subcommand signature; the correct blob
+gate is `zeolite blob /tmp/…/one-dma.blob && sha256sum` (the recorded
+`795525b2…c96` — unchanged this mile).
+
+**THE MILE-7 ENTRY POINTS (ranked):**
+1. **G's substrate: the quantized ElemType** (QuantUniform per-tensor/
+   per-axis + the quantile LUT form + QuantizeCast) — the prerequisite
+   for the whole G chain; then member 65 (118 lines), then
+   convert-to-quantized-ops (the +2970 DynDeq owner) and the
+   palletization LUT (the ui4 weight tables).
+2. **The late tail** (178-182): mem-permute-processing,
+   optimize-view-like-ops, optimize-slice-op, dimension-alignment,
+   final-transformation — the PermuteCast/AffineReshape mass
+   (+6354/+4902); some of it is downstream of G's type changes, so
+   landing G first avoids translating against a moving graph.
+3. **The MaxPool/GroupConv/LayoutCast owners** (optimize-identity-pool,
+   the G-round conversion sites) once the population converges.
+4. **THE IE-EXIT GATE** (census == 12431, every type exact) — the mile
+   gate; then the walk's NEXT boundary is the VPU dialect on the LLM
+   graph (ConvertIEToVPUNCE — the (i)-census dump's own entry, where
+   the real blob-equivalence work resumes).
+
+
 ## (g) Original first-mile characterization (superseded by (c)-(e))
 
 The old stateful HF export stops at `ShapeOf_86426` (opset3) — the
