@@ -840,6 +840,20 @@ headroom) — the full 184-member walk re-verified under the cap:
 byte-identical census, every member effect equal (timing noise
 only).
 
+**A SECOND self-inflicted wound, caught and repaired the same hour:**
+the blob-gate invocation `zeolite blob <model.xml> <model.bin> -o …`
+was WRONG — the `blob` subcommand takes an OUTPUT path, so the run
+OVERWROTE `~/.cache/zeolite/deepseek-r1-1.5b/openvino_model.xml` (the
+stateful source-model XML) with the 7808-byte one-dma blob (the four
+`ov_model::tests::real_*` failures were the tell). RESTORED from the
+pinned HF repo (`OpenVINO/DeepSeek-R1-Distill-Qwen-1.5B-int4-gq-ov`,
+repo sha 48299f6a — the llm-npu-gap.md §Sources pin); the restore is
+validated by the tests' own byte-level pins (the q_proj offset
+233_841_840 / size 1_179_648 against the intact 1.14-GB bin) — all
+green. Lesson recorded: the `blob` subcommand's arg is an output
+path; gate invocations re-checked against the subcommand's signature
+before running.
+
 ### (j.10) The mile-5 entry points (the decompression chain, ranked)
 
 1. **A — the initial-low-precision rewriter executor** (the root
