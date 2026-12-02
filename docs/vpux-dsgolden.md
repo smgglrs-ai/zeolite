@@ -901,10 +901,11 @@ the reference's own dump-derived delta):**
 | 66 | **unroll-group-quantize (B)** | net +2856 DynDeq (→ **2970 = the reference's 2970**), +112 Concat, +5712 const, 358 ms |
 | 67 | **unroll-fully-connected (C, mile-4 — NOW FIRES)** | +2856 FC, **+112 ReduceSum = the reference's 112**, +2968 Slice, +6048 Reshape |
 | 72 | convert-fc-to-conv (D) | +3642 Convolution (ref exit 2998; the +644 = ours converting the 56 attention MatMul-class FCs the reference leaves as IE.MatMul — recorded divergence to reconcile at the G round) |
-| 132 | **adjust-layouts — THE STOP** | the ReduceSum SW-layout model (ReduceDimsOrderOpModelForSW) — the 112 decompression ReduceSums reach it because E hasn't converted them |
+| 80 | **convert-reduce-to-pooling (E)** | −112 IE.ReduceSum, +112 IE.AvgPool (kernel [G,1]) +112 IE.Multiply (the SUM correction) +224 Reshape +112 Transpose — the reference's own nce4d-boundary arithmetic (its pre-F AvgPool count is 112) |
+| 132 | **adjust-layouts — THE NEW STOP** | `VPU::NCEAveragePoolOp::isSupported` — the AvgPool layout model (E now produces real AvgPools; the ReduceSum SW-layout gap E cleared is gone) |
 
-**The exit census at the stop: ours 26004 ops (was 7565 at mile-4)
-/ 23 type diffs.** Every remaining delta maps onto the E/F/G + tail
+**The exit census at the stop: ours 24662 ops (was 7565 at mile-4,
+26004 pre-E) / 20 type diffs.** Every remaining delta maps onto the E/F/G + tail
 chain: AvgPool −224 / MaxPool −28 / GroupConvolution −28 /
 ReduceSum +111 → E+F+G; DynamicDequantize +2970 / Convolution +644 /
 MatMul −56 → the DynDeq→quantized-weight absorption (G's chain — the
@@ -943,17 +944,12 @@ earlier perf-flake binary (the gate order lesson: run the byte-gate
 binary directly after any IR-core change).
 
 **THE MILE-6 ENTRY POINTS (ranked):**
-1. **E — convert-reduce-to-pooling's ReduceSum arm** (member 78,
-   convert_reduce_to_pooling.cpp:526-570 + generalReduceRewrite
-   :160-366 + constructAvgOpParams :88-165): unblocks THE member-132
-   stop (the ReduceSum SW layout model) and owns AvgPool −224. The
-   gates need the config defaults (isReduceOpSupportedOnNCE,
-   NPU40XX maxKernelSize) + VPU::isNCEReduceSupported (VPU-dialect
-   surface) + the channelReductionChecker; the pinned fire is the
-   C-axis avoidExpandCase form (reshape_in [1,16,G,OC/16] →
-   transpose → AvgPool[kernel G,1] → transpose → reshape_out →
-   Multiply(G) — the exit dump's [1,16,12,128]-input two-pool chains
-   are F's split of exactly this).
+1. **E — LANDED THIS MILE** (member 80): the ReduceSum arm, the
+   avoidExpandCase C-axis form, gates included; the walk's member-132
+   ReduceSum stop is cleared. The NEW first prerequisite is the
+   AvgPool layout model (`VPU::NCEAveragePoolOp::isSupported` +
+   ReduceDimsOrder-class SW models in adjust-layouts) — a
+   VPU-dialect surface gap reached because E produces real AvgPools.
 2. **F — handle-large-kernels' GeneralPoolingBase split** (:305-440 +
    calculateKernelsInfo): the [12,1] → [6,1]-strides-6 +
    [2,1]-static_scale-12 chains (removeStaticScale/updateStaticScale
