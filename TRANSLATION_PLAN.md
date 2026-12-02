@@ -4612,3 +4612,80 @@ fmt clean, `zeolite blob` sha256
 795525b2f699354495325f8232216045608c064dcd60e1f0627be7401ec46c96
 unchanged, goldens/corpus read-only, every cargo through
 scripts/build-sem.sh. Report: docs/vpux-dsgolden.md (d)-(f).
+## stage38-dsngraph (2026-12-02, worktree stage38-dsngraph) — THE NGRAPH PASS-PIPELINE TRANSLATION, GATED AGAINST THE REFERENCE'S OWN POST-PIPELINE DUMP: the graph-level `runNGraphPasses` reprise over the RAW genai module (the firing members 1:1 — MarkDequantization/KeepConstAndDecompression keep-set, the full ConstantFolding sweep, UselessSliceEraser, TransposeToReshape, the NopElimination shape-op family, GroupedSliceToVSplitOptimization, the consumer-side SharedOpOptimization CSE, DCE) — **the post-pipeline census is EXACT vs the reference canonical (3873 = 3873 layers, every type every count; fold-soundness PASS: no over-folding, every surviving name type-agrees)**
+
+THE REFERENCE DUMP (the gate target): the developer-build compiler
+serializes the graph AFTER runNGraphPasses (IE.cpp:6336-6357,
+NPU_SERIALIZE_CANONICAL_MODEL) — `scripts/ds-canonical-dump.sh` captures
+`~/.cache/zeolite/refdump/ds-canonical/Model0_canonical.{xml,bin}`:
+3873 layers from 4559 raw. The canonical BIN carries the folded
+constants' bytes (fold-VALUE ground truth; the u8→f16 zero-point pair
+verified byte-for-byte). Dev-build blob delta vs the golden: −64 B
+(1201a4d7… vs 27e67e8c…), verified INDEPENDENT of the env var by a
+control run — recorded in the script header.
+
+THE FIRE ANALYSIS (docs/vpux-dsgolden.md (h.3), every pass cited):
+FIRES — MarkDequantization (IE.cpp:6290; the 198 int4-gq chain Converts
+kept, zp/scale unmarked per fold_subtract/fold_multiply=true),
+KeepConstAndDecompression (IE.cpp:6300; the 282 serialized
+`decompression`-rt_info bf16 bias Converts kept — the per-layer rt_info
+names now read by ov_ir.rs), ConstantFolding (95 ops fold; ShapeOf
+folds on static input regardless of constness, constant_folding.cpp:
+225-230; BitwiseAnd CANNOT fold — opset13 has NO ov evaluate(),
+bitwise_and.cpp — the canonical keeps both mask BitwiseAnds),
+UselessSliceEraser (the 1 identity mask Slice), TransposeToReshape (all
+113 attention Transposes, trivial at the [1,1] static shapes),
+replace_squeeze_unsqueeze + eliminate_reshape_v1 + EliminateBroadcast
+(the 173 shape-op merges), GroupedSliceToVSplitOptimization (the 56
+RoPE half-split Slice PAIRS → VariadicSplit + synthesized
+axis/lengths Constants), DCE (1026 unreachable). NO-OP (matcher/census
+cited): the opset downgrades, GDN fusion, QDQ, GQA decomposition,
+SDPA-decomposition (enableDecomposeSDPA=false default), NMS/conv/fq/MoE
+fusions, ConvertShapeOf3/StridesOptimization (nothing left to convert),
+LinOpSequenceFusion, SymbolicOptimizations (fully static).
+
+THE TRANSLATION (src/vpux/frontend/ngraph_passes.rs, per-pass
+citations): the keep-set, the graph-level ConstantFolding (15 fold
+evaluator families + write_elems with the byte-exact serialization —
+boolean 1 byte/elem per the canonical dump [an importer
+expected_buffer_size bug found + fixed: it bit-packed boolean], f16 RNE
+for the u8 zero-point folds), the three shape rewrites, the
+consumer-side op CSE (shared_ops_optimization.cpp:125-171 semantics —
+constants are NEVER merged directly, only ops sharing an input value;
+duplicate constants go dead via DCE), and the DCE, over a general
+rewrite machinery (apply_replacements: slot assignment → output remap
+with Alias pass-throughs → rebuild; synthesized Constants in
+OvModel::owned_weights via ConstDecl::owned). ov_ir.rs: per-layer
+rt_info names + the owned-weights channel. ie.rs: the VariadicSplit
+parser (IE.cpp:5169-5197, axis/split_lengths folded into attrs) + the
+constant-size error now names the layer. main.rs: `zeolite vpux-ngraph
+<xml> <bin> [canonical.xml]` — the pass report, the post-pass census,
+the post-pass import (COMPLETE, 3084 IE ops — the 4787→3084 delta is
+exactly the folded-away shape ops), the census diff vs the canonical,
+and the FOLD-SOUNDNESS gate (every removed layer must be removed in the
+canonical; every surviving name must carry the same type) — exit 1 on
+violation.
+
+GATE RESULT (2026-12-02): census diff EMPTY (TOTAL 3873 = 3873),
+FOLD-SOUNDNESS PASS.
+
+HONEST SCOPE: (a) a semantics-preserving composition of the reference's
+interleaved order (MOC's 4 CF runs) — the exact-census fixed point is
+the evidence; (b) the gate is census + name-level type agreement +
+fold soundness, NOT yet per-constant byte equality (spot-verified on
+the zero-point pair; the systematic value gate is the recorded next
+step); (c) OPT-IN (`vpux-ngraph` only) — the default chain untouched,
+the five byte gates stay green; (d) SharedOpOptimization reports 0
+merges on the post-pass graph (the raw duplicates were consumed by the
+earlier rewrites in our composition; the reference's rt_info-skipping
+nodes_are_equal semantics implemented 1:1).
+
+GATES: cargo test 1099 passed (5 new ngraph_passes tests + 1
+expected_buffer_size boolean fix), vpux_gate_check 8/8 (the five
+full-blob byte gates IDENTICAL, release re-verified), fmt clean,
+`zeolite blob` sha256 795525b2f699354495325f8232216045608c064dcd60e1f0627be7401ec46c96
+unchanged, goldens/corpus read-only, every cargo through
+scripts/build-sem.sh. NEXT MILES: (i) the per-constant fold-VALUE gate
+vs the canonical bin; (ii) the IE-dialect pipeline walk (third mile —
+SDPA/Swish decompositions, refdump at ConvertIEToVPUNCE); (iii) flip
+the pipeline into the default chain once (i) lands.

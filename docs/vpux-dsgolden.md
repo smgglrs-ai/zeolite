@@ -199,13 +199,188 @@ param/result types (full listing in the walk output):
   re-inference), the runtime-ScatterUpdate arm of SliceToStridedSlice,
   the opset1 Broadcast axes-mapping i64 Convert.
 - **Next-mile entry points**: (1) the nGraph pass pipeline walk on the
-  LLM graph — which of `runNGraphPasses`' passes (IE.cpp:6272-6345) fire
-  on the genai model and what they rewrite (ConstantFolding's full
-  surface, MarkDequantization/KeepConstPrecision on the int4-gq
-  decompression, SharedOpOptimization, MOCTransformations); (2) the
+  LLM graph — **DONE, see (h)**: the pipeline translation is gated
+  (census EXACT vs the reference's canonical dump); (2) the
   IE-dialect pass pipeline (the SDPA/Swish decompositions the golden
-  doc's owner table noted); (3) the blob-side NETDESC comparison of the
-  4787-op census against the reference's imported module shape.
+  doc's owner table noted) — see (i); (3) the blob-side NETDESC comparison
+  of the post-pipeline module against the reference's imported module
+  shape.
+
+## (h) The nGraph pass-pipeline walk (stage38-dsngraph) — THE SECOND MILE, GATED
+
+The recorded gap in (f) is CLOSED: the graph-level `runNGraphPasses`
+reprise (`src/vpux/frontend/ngraph_passes.rs`, opt-in via
+`zeolite vpux-ngraph`) walks the RAW 4559-layer genai graph through the
+firing members of the reference's pre-import pipeline, and the result
+**matches the reference's own post-pipeline dump op-for-op: the census is
+EXACT (3873 = 3873 layers, every type, every count) and the
+fold-soundness gate PASSes (no layer we remove survives in the reference;
+every surviving name carries the same op type)**.
+
+### (h.1) THE REFERENCE DUMP (the gate target)
+
+The developer-build reference compiler serializes the graph AFTER
+`runNGraphPasses` (IE.cpp:6336-6357, the `NPU_SERIALIZE_CANONICAL_MODEL`
+env var). `scripts/ds-canonical-dump.sh` captures it:
+`~/.cache/zeolite/refdump/ds-canonical/Model0_canonical.{xml,bin}` —
+**3873 layers** (from 4559 raw; −686). The canonical bin carries the
+FOLDED constants' bytes (the fold-VALUE ground truth — the u8→f16
+zero-point fold verified against it byte-for-byte). NB: the dev-build
+blob is 64 B smaller than the golden (1530478680 vs 1530478744,
+`1201a4d7…` vs `27e67e8c…`) — a dev-vs-release-wheel difference
+independent of the env var (control run verified); the XML is a faithful
+dump of the graph state the golden compile saw.
+
+### (h.2) The census diff (raw → canonical, machine-derived)
+
+| op | raw | canonical | owner |
+|---|---|---|---|
+| Const | 1787 | 1371 | CF folds + DCE (679 dead) |
+| Convert | 543 | 483 | 60 folded (56 neg i32→f32 + the u8→f16 zero-point pair) |
+| Unsqueeze | 69 | 0 | 10 folded + 59 → Reshape (nop-elim) |
+| Squeeze | 2 | 0 | folded (const chains) |
+| Transpose | 113 | 0 | TransposeToReshape (all trivial at the [1,1] static shapes) |
+| Slice | 113 | 0 | 112 → 56 VariadicSplit (pairs) + 1 identity (UselessSliceEraser) |
+| Split | 1 | 0 | folded (cos/sin table) |
+| ShapeOf | 5 | 0 | folded (static shapes) |
+| Range | 3 | 0 | folded |
+| Gather | 6 | 2 | 4 folded (shape chains) |
+| LessEqual | 1 | 0 | folded (the boolean mask chain) |
+| ReduceProd | 1 | 0 | folded |
+| Reshape | 369 | 426 | +113 (Transpose) +59 (Unsqueeze) −113 merged chains |
+| VariadicSplit | 0 | 56 | GroupedSliceToVSplit (the RoPE half-splits) |
+| Broadcast | 58 | 56 | 1 folded (rotary identity) + 1 nop-eliminated (identity) |
+| Add/Multiply/Concat | 257/509/117 | 253/508/113 | const-chain folds |
+| MatMul/SDPA/Swish/ReduceMean/Power/Divide/Sqrt/Subtract/Sin/Cos/Select/BitwiseAnd | — | unchanged | survive |
+
+### (h.3) The fire analysis (every pass, IE.cpp:6272-6361 + the
+addCommonOptimizationsPasses/MOC members, @0ce4ad625/88f8c6bf)
+
+**FIRES (translated in `ngraph_passes.rs`):**
+1. `MarkDequantization` (IE.cpp:6290, precisions :6286-6289 incl i4,
+   fold_subtract_const=true; matcher mark_dequantization_subgraph.cpp:
+   213-280) — the int4-gq decompression chains (198 Multiply-matched
+   Converts kept; the zp/scale converts UNmarked per
+   fold_subtract/fold_multiply=true). The skipMarkDequantization callback
+   (IE.cpp) skips only u16/i16 inputs — not ours.
+2. `KeepConstAndDecompression` (IE.cpp:6300; matcher
+   mark_decompression_convert_constant_folding.cpp:80-96) — the 282
+   Converts carrying the SERIALIZED `decompression` rt_info (the
+   compressed export set it on the bf16 bias Converts):
+   disable_constant_folding. (The per-layer rt_info names are now read by
+   ov_ir.rs.)
+3. `ConstantFolding` (IE.cpp:6321/6326 + 4× inside MOC) — the graph-level
+   sweep: 95 ops fold (Convert 60, Unsqueeze 10, ShapeOf 5, Gather 4,
+   Concat 4, Add 4, Range 3, Reshape 2, Squeeze 2, Broadcast 1,
+   LessEqual 1, ReduceProd 1, Split 1, Multiply 1) + 1026 layers DCE'd.
+   ShapeOf folds on static shapes regardless of its input
+   (constant_folding.cpp:225-230). BitwiseAnd CANNOT fold — opset13
+   BitwiseAnd has NO ov evaluate() (src/core/src/op/bitwise_and.cpp) —
+   the canonical keeps both mask BitwiseAnds (their fused_names still
+   absorb the folded input chains via the can_be_folded propagation,
+   constant_folding.cpp:217-222).
+4. `UselessSliceEraser` (StridedSliceOptimization's first member,
+   optimize_strided_slice.cpp:31-56) — the 1 identity Slice (the Select
+   mask slice) → pass-through.
+5. `TransposeToReshape` (moc_transformations.cpp:253) — all 113
+   attention Transposes (non-1 dims ascending along the order, moved
+   dims become literal pattern values, transpose_to_reshape.cpp:34-101).
+6. NopElimination's `replace_squeeze_unsqueeze` +
+   `eliminate_reshape_v1` (nop_elimination.cpp:230-289, :83-131) and
+   `EliminateBroadcast` — the 173 Squeeze/Unsqueeze/Reshape/Broadcast
+   shape-op merges into single Reshapes (+ identity pass-throughs).
+7. `GroupedSliceToVSplitOptimization` (optimize_strided_slice.cpp:
+   292-384) — the 56 RoPE half-split Slice pairs → VariadicSplit (with
+   the axis/split-lengths Constants synthesized).
+8. DCE — unreachable layers removed (the reference's pass-manager
+   cleanup; 679 of the dead are Constants orphaned by the rewrites).
+
+**Provably no-op on this graph (matcher/census cited, NOT run):**
+`ConvertLegacyPrecisionAttribute` (no DisableFP16Compression rt_info),
+`MarkDequantization(u2)` (no u2), `ConvertQuantizeDequantize` (no
+Quantize/Dequantize ops), `GatedDeltaNetFusion` (no GDN), the
+`EliminateScatterUpdate` (no ScatterUpdate), the opset downgrades
+(ScatterElementsUpdate12/Interpolate*/TopK/NMS*/Pad12/SoftMax1/
+Squeeze15/MaxPool*/AvgPool*/Gather1/7/DeformableConv/DetectionOutput —
+none of those opsets present), `GroupQueryAttentionDecomposition` (no
+GQA nodes — SDPA already), `ScaledDotProductAttentionDecompression`
+(enableDecomposeSDPA=false default, IE.hpp:59 + compiler.cpp:203),
+`ConvertShapeOf3`/`StridesOptimization` (no ShapeOf/MaxPool remain),
+`LinOpSequenceFusion` (no LinOpSequence in the canonical),
+`SDPAFusion`/`SwishFusion` (SDPA/Swish already present — fusion creates,
+never decomposes), the conv/fq fusions (no Convolution/FakeQuantize),
+`FuseMOE`/`VectorizedMOE2GEMM` (no MoE), `SymbolicOptimizations` (fully
+static), `MarkSugraphsToKeepInMixedPrecision` (accuracy mode off),
+option-gated members (`enableConvertNMSToStatic` default off,
+weights-separation off). `SharedOpOptimization` (IE.cpp:6309 + MOC:301)
+— the consumer-side op CSE (shared_ops_optimization.cpp:125-171): fires
+as 0 merges on the POST-PASS graph (the raw graph's duplicate ops were
+consumed by the earlier rewrites in our composition; the canonical's
+remaining duplicates differ in fused rt_info, which the reference's
+nodes_are_equal skips — our translation implements the same
+consumer-side semantics).
+
+**Recorded follow-ups (not needed for this graph, kept honest):** the
+MarkDequantization swap_nodes rewrites (no zp/scale Convert|Reshape
+chains exist here), `SliceSequenceToSingleSlice`, `ReshapeSequenceFusion`
+(the nop-elim chain merge covers the corpus chains),
+`AlignEltwiseInputRanks`, `TransposeSinking`, `PullThroughReduce`
+(disabled via IE.cpp:6173), `TransposeConvert`/`TransposeMatMul`.
+
+### (h.4) The translation surface
+
+`src/vpux/frontend/ngraph_passes.rs` (1:1, per-pass citations in the
+module doc): the keep-set (MarkDequantization + KeepConstAndDecompression
+semantics), the graph-level ConstantFolding (fold evaluators for the
+15 op families that fire, `write_elems` serialization with the
+byte-exact rules — boolean is 1 byte/elem per the canonical dump, f16
+RNE for the u8 zero-point folds — both now pinned by
+`expected_buffer_size`/tests), the three shape rewrites, the consumer-side
+CSE, and the DCE. The rewrite machinery (`apply_replacements`: slot
+assignment → output remap → rebuild, with Alias pass-throughs) rebuilds
+the `OvModel` in place; synthesized Constants live in the model's
+`owned_weights` (`ConstDecl::owned`). The importer side gained the
+VariadicSplit parser (IE.cpp:5169-5197, axis/split_lengths folded into
+attrs) — the post-pass module imports COMPLETE (3084 IE ops; the raw
+import was 4787 — the delta is exactly the folded-away shape ops).
+
+**Honest scope**: (a) the passes are applied in a semantics-preserving
+composition of the reference order (the reference interleaves MOC's four
+CF runs with the rewrites; on this static acyclic graph the fixed points
+coincide — the EXACT census is the evidence); (b) the gate compares the
+LAYER-LEVEL census + per-name type agreement + fold soundness, not yet
+the full edge/value equivalence (the folded constants' VALUES are
+spot-verified against the canonical bin — the zero-point pair — but a
+systematic per-constant byte comparison is the recorded next step);
+(c) the pipeline is OPT-IN (`vpux-ngraph` only) — the default import
+chain is untouched (the five byte gates pinned on the raw-graph
+reprises stay green); flipping the default is the end-state once the
+per-constant value gate lands.
+
+### (h.5) Reproduce the gate
+
+```
+scripts/ds-canonical-dump.sh        # the reference dump + the gate
+zeolite vpux-ngraph <genai.xml> <genai.bin> [Model0_canonical.xml]
+```
+
+Output (2026-12-02): census diff EMPTY (TOTAL 3873 = 3873),
+FOLD-SOUNDNESS PASS.
+
+## (i) Next-mile entry points (updated)
+
+1. **THE THIRD MILE — the IE-dialect pass pipeline** (the recorded
+   (f).(2)): the post-nGraph module (3084 IE ops) now enters
+   `ConvertIEToVPUNCE`-class lowering — the SDPA/Swish decompositions
+   the golden doc's owner table noted are the known fires; the refdump
+   protocol (`IE_NPU_IR_PRINTING_FILTER=ConvertIEToVPUNCE BEFORE`) gives
+   the ground-truth IR at that position for the genai entry.
+2. **The per-constant fold-VALUE gate**: every synthesized Constant's
+   bytes vs the canonical bin (the census gate's value-level
+   completion).
+3. **The blob-side NETDESC comparison** of the post-pipeline module
+   ((f).(3), unchanged).
+4. Flipping the nGraph pipeline ON in the default chain once (2) lands.
 
 ## (g) Original first-mile characterization (superseded by (c)-(e))
 
