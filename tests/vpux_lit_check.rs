@@ -148,3 +148,93 @@ fn ie_canonicalize_family() {
 }
 
 use std::fmt::Write as _;
+
+/// The machine-derived PORTABILITY SCAN of the whole reference lit tree
+/// (deliverable (d) of the stage39-lit report): parse every .mlir split
+/// with directives through OUR parser and classify. Ignored by default
+/// (it walks the 1,909-file reference tree); run with
+/// `cargo test --test vpux_lit_check -- --ignored`.
+#[test]
+#[ignore]
+fn lit_tree_portability_scan() {
+    let root = std::path::PathBuf::from(format!(
+        "{}/Code/github.com/openvinotoolkit/npu_compiler/tests/lit",
+        env!("HOME")
+    ));
+    assert!(root.is_dir(), "reference tree missing: {root:?}");
+    let mut tsv = String::from("dir\tn_cases\tn_parse_ok\tn_unsupported\tn_malformed\ttop_unsupported_forms\n");
+    let mut per_dir: BTreeMap<String, (u64, u64, u64, u64, BTreeMap<String, u64>)> =
+        BTreeMap::new();
+    let mut stack = vec![root.clone()];
+    let mut files = Vec::new();
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).expect("read_dir") {
+            let e = e.unwrap();
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.extension().map(|x| x == "mlir").unwrap_or(false) {
+                files.push(p);
+            }
+        }
+    }
+    files.sort();
+    let mut n_skipped_big = 0u64;
+    for f in files {
+        // guard: the bytecode-dialect fixtures carry multi-MB dense
+        // payloads; parse-cost there is not the question this scan asks
+        if f.metadata().map(|m| m.len() > 1_000_000).unwrap_or(false) {
+            n_skipped_big += 1;
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&f) else { continue };
+        let rel = f.strip_prefix(&root).unwrap();
+        let dir = rel.parent().unwrap().to_str().unwrap().to_string();
+        for split in zeolite::vpux::lit::mlir_split_for_scan(&text) {
+            if zeolite::vpux::lit::filecheck::extract_directives(&split).is_empty() {
+                continue;
+            }
+            let e = per_dir.entry(dir.clone()).or_insert((0, 0, 0, 0, BTreeMap::new()));
+            e.0 += 1;
+            match zeolite::vpux::lit::mlir::parse_split(&split) {
+                Ok(_) => e.1 += 1,
+                Err(err) => match err {
+                    zeolite::vpux::lit::mlir::LitError::Unsupported(what) => {
+                        e.2 += 1;
+                        // classify by the first token of the form
+                        let key = what.split(':').next().unwrap_or("?").to_string();
+                        *e.4.entry(key).or_insert(0) += 1;
+                    }
+                    zeolite::vpux::lit::mlir::LitError::Malformed(_) => e.3 += 1,
+                },
+            }
+        }
+    }
+    let (mut tc, mut to, mut tu, mut tm) = (0u64, 0u64, 0u64, 0u64);
+    for (dir, (c, o, u, m, forms)) in &per_dir {
+        tc += c;
+        to += o;
+        tu += u;
+        tm += m;
+        let top = forms
+            .iter()
+            .filter(|(k, _)| *k != &0usize.to_string())
+            .take(3)
+            .map(|(k, v)| format!("{k}x{v}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let _ = writeln!(
+            tsv,
+            "{dir}\t{c}\t{o}\t{u}\t{m}\t{top}"
+        );
+    }
+    let out = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("docs/data/lit-portability.tsv");
+    std::fs::write(&out, tsv).expect("write tsv");
+    eprintln!(
+        "TOTAL cases {tc}: parse-ok {to} ({:.1}%), unsupported {tu} ({:.1}%), malformed {tm} ({:.1}%), files-skipped->1MB {n_skipped_big} -> {out:?}",
+        100.0 * to as f64 / tc as f64,
+        100.0 * tu as f64 / tc as f64,
+        100.0 * tm as f64 / tc as f64
+    );
+}

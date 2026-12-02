@@ -83,6 +83,12 @@ fn split_input(text: &str) -> Vec<String> {
     out
 }
 
+/// The raw `--split-input-file` chunks (exposed for the portability
+/// scan — run_file uses this internally).
+pub fn mlir_split_for_scan(text: &str) -> Vec<String> {
+    split_input(text)
+}
+
 /// The split's func symbol (for reporting).
 fn split_label(split: &mlir::LitSplit) -> String {
     match split.ctx.get_attr(split.func, "sym_name") {
