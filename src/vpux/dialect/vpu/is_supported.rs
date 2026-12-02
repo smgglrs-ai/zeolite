@@ -482,7 +482,10 @@ pub fn nce_depth_convolution_is_supported_ie(
         shrink(pads_begin[1], dx),
         shrink(pads_end[1], dx),
     ];
-    crate::vpux::dialect::layout_info::nce::is_attrs_supported_pub(ky, kx, sy, sx, &pads)?;
+    if !crate::vpux::dialect::layout_info::nce::is_attrs_supported_pub(ky, kx, sy, sx, &pads)? {
+        // isAttrsSupported false declines NCE (conv_utils.cpp:43-96)
+        return Ok(false);
+    }
     if check_channel_alignment {
         // canBeExecutedOnNCE for the alignment model — the depthwise
         // NCEInvariant leg (nce_invariant.cpp:385-390 GroupConvolution).
@@ -582,7 +585,10 @@ fn pool_is_supported_ie(
             return Ok(false);
         }
     }
-    crate::vpux::dialect::layout_info::nce::is_attrs_supported_pub(ky, kx, sy, sx, &pads)?;
+    if !crate::vpux::dialect::layout_info::nce::is_attrs_supported_pub(ky, kx, sy, sx, &pads)? {
+        // nce_invariant.cpp isAttrsSupported returning false declines NCE
+        return Ok(false);
+    }
     let input_ty = ctx.value(od.operands[0]).ty.clone();
     let output_ty = ctx.value(od.results[0]).ty.clone();
     if check_channel_alignment {

@@ -351,8 +351,8 @@ impl StaticModel {
 
 /// One op's model: a static model, or the HW dispatch
 /// (`LayoutInfoOpModelForHW<Op, SW, HW>` — layout_utils.hpp:81-119).
-/// `Hw.sw == None` marks the SW fallback model as a recorded gap (the
-/// Reduce family) — taking that branch is a loud error, never a guess.
+/// `Hw.sw == None` marks the SW fallback model as a recorded gap — taking
+/// that branch is a loud error, never a guess.
 pub enum OpLayoutModel {
     Static(StaticModel),
     Hw {
@@ -368,6 +368,53 @@ pub enum OpLayoutModel {
     /// ReorderWithLayer decline on the pv filter_reshape AR, leaving the
     /// rank-2 MemPermute chain that blocked MaxPool→NCE.
     AffineReshape,
+    /// `ReduceDimsOrderOpModelForSW` (layout_utils.hpp:370-386, attached
+    /// to IE::ReduceMeanOp/IE::ReduceSumOp at NPU37XX layout_info.cpp
+    /// :835-836) — the op-reading SW model:
+    /// `VPU::inferReduceLayoutInfo` (layout_utils.cpp:42-59) →
+    /// `IE::calculateReducedOutputLayout` (IE/utils/reduce_infer.cpp:
+    /// 141-168). The HW halves' NCE dispatch declines (REDUCE_SUPPORTED
+    /// default false — see nce::is_supported), so this branch is the one
+    /// the adjust-layouts walk takes on every surviving Reduce.
+    Reduce,
+    /// The HW wrapper whose SW half is the Reduce model
+    /// (`LayoutInfoOpModelForHW<Op, ReduceDimsOrderOpModelForSW, HW>` —
+    /// NPU37XX layout_info.cpp:835-836 attach IE::ReduceMeanOp/
+    /// IE::ReduceSumOp).
+    HwReduce {
+        hw: StaticModel,
+    },
+}
+
+/// `VPU::inferReduceLayoutInfo` (layout_utils.cpp:42-59) — the axes come
+/// from operand 1 (a constant) or the `axes_value` attr; !keepDims takes
+/// `IE::calculateReducedOutputLayout(mainOrder, axes)`, keepDims keeps the
+/// input order. The substrate importer folds the constant axes operand
+/// into `axes_value` (frontend/ie.rs, the reduce.td spelling), so the
+/// operand form is unreachable here (layout_utils.cpp:46-48).
+fn infer_reduce_layout_info(
+    ctx: &IrContext,
+    op: OpId,
+    info: &mut LayerLayoutInfo,
+) -> Result<(), String> {
+    let axes_vec: Vec<i64> = ctx
+        .get_attr(op, "axes_value")
+        .and_then(|a| a.as_int_array())
+        .map(|a| a.to_vec())
+        .unwrap_or_default();
+    let keep_dims = ctx
+        .get_attr(op, "keep_dims")
+        .map(|a| matches!(a, crate::vpux::ir::Attribute::Bool(true)))
+        .unwrap_or(false);
+    let main_order = info.get_input(0);
+    if !keep_dims {
+        // :53-55 — IE::calculateReducedOutputLayout
+        // (IE/utils/reduce_infer.cpp:141-168)
+        info.set_output(0, calculate_reduced_output_layout(main_order, &axes_vec))
+    } else {
+        // :56-58
+        info.set_output(0, main_order)
+    }
 }
 
 /// `LayoutInfoOpModelForHW::canBeExecutedOnNCE` (layout_utils.hpp:100-118)
@@ -400,6 +447,19 @@ pub fn infer_layout_info(
             info.set_input(0, in_order)?;
             info.set_output(0, out_order)
         }
+        // VPU::inferReduceLayoutInfo (layout_utils.cpp:42-59)
+        OpLayoutModel::Reduce => infer_reduce_layout_info(ctx, op, info),
+        OpLayoutModel::HwReduce { hw } => {
+            // canBeExecutedOnNCE (see the Hw arm) — the reduce's NCE
+            // dispatch declines at the REDUCE_SUPPORTED default (false)
+            // at every IE-pipeline member, so the SW (Reduce) branch is
+            // the live one.
+            if nce::can_be_executed_on_nce(ctx, op)? {
+                hw.infer(info)
+            } else {
+                infer_reduce_layout_info(ctx, op, info)
+            }
+        }
         OpLayoutModel::Static(m) => m.infer(info),
         OpLayoutModel::Hw { sw, hw } => {
             // canBeExecutedOnNCE: ReferenceSW mode short-circuits to the SW
@@ -419,6 +479,39 @@ pub fn infer_layout_info(
             }
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// IE::calculateReducedOutputLayout (IE/utils/reduce_infer.cpp:141-168)
+// ---------------------------------------------------------------------------
+
+/// reduce_infer.cpp:141-168 — the output order when some axes are reduced.
+/// The axes are matched against the DIGITS of the order code, and the digits
+/// hold the dimension index plus one (the reference's own tests spell this
+/// numbering quirk out: "axis 1 takes out the digit 1, which is N" —
+/// tests/unit/.../type_inference.cpp:311-316); translated verbatim, quirk
+/// included. Full reduction gives the single-dim order 0x1.
+pub fn calculate_reduced_output_layout(input_dim_order: DimsOrder, axes: &[i64]) -> DimsOrder {
+    const BITS: u64 = crate::vpux::ir::types::BITS_PER_DIM as u64;
+    let mut input_code_order = input_dim_order.code();
+    let mut output_code_order: u64 = 0;
+    let mut multiply: u64 = 0;
+    while input_code_order != 0 {
+        let digit = (input_code_order % (1 << BITS)) as i64;
+        if !axes.contains(&digit) {
+            // :150-158 — renumber past the reduced smaller axes
+            let num_smaller_reduced_axes = axes.iter().filter(|&&axis| axis < digit).count() as i64;
+            let number_to_insert = digit - num_smaller_reduced_axes;
+            output_code_order += (number_to_insert as u64) * (1u64 << (BITS * multiply));
+            multiply += 1;
+        }
+        input_code_order /= 1 << BITS;
+    }
+    // :164-165 — reducing every dim leaves a single dimension
+    if output_code_order == 0 {
+        output_code_order = 0x1;
+    }
+    DimsOrder::from_code(output_code_order).unwrap_or(DimsOrder::from_num_dims(1))
 }
 
 // ---------------------------------------------------------------------------
@@ -462,16 +555,12 @@ const MULTI_NCHW_NCWH_NHWC_NWHC: &[DimsOrder] = &[
 /// fallback classes) and not yet translated — loud gaps; the pass treats
 /// them as interface-less until wave 5 lands their machinery.
 pub const SPECIALIZED_MODELS_NOT_TRANSLATED: &[&str] = &[
-    "IE.SpaceToDepth",     // SpaceToDepthLayoutInfoOpModelForSW (:681, :236-260)
-    "IE.MVN",              // MVNLayoutInfoOpModelForSW (:825, :266-452)
-    "IE.MVN6",             // SameMultipleInOutDimsOrderOpModelForSW_NCHW_NCWH_NHWC_NWHC (:826)
-    "IE.ReduceMax",        // ReduceDimsOrderOpModelForSW (:828)
-    "IE.ReduceLogicalOr",  // :829
-    "IE.ReduceLogicalAnd", // :830
-    "IE.ReduceProd",       // :831
-    "IE.ReduceMin",        // :832
-    "IE.ReduceL1",         // :833
-    "IE.ReduceL2",         // ReduceL2DimsOrderOpModelForSW (:834, hpp:392-421)
+    "IE.SpaceToDepth", // SpaceToDepthLayoutInfoOpModelForSW (:681, :236-260)
+    "IE.MVN",          // MVNLayoutInfoOpModelForSW (:825, :266-452)
+    "IE.MVN6",         // SameMultipleInOutDimsOrderOpModelForSW_NCHW_NCWH_NHWC_NWHC (:826)
+    // IE.ReduceMax/LogicalOr/LogicalAnd/Prod/Min/L1 (:827-833) — the
+    // plain ReduceDimsOrderOpModelForSW, TRANSLATED (the table arms)
+    "IE.ReduceL2", // ReduceL2DimsOrderOpModelForSW (:834, hpp:392-421)
     // "IE.AffineReshape" — AffineReshapeDimsOrderOpModelForSW (:836,
     // layout_utils.cpp:403-416) TRANSLATED (OpLayoutModel::AffineReshape,
     // the zdec2 pv-chain unlock)
@@ -660,12 +749,21 @@ pub fn ie_op_layout_model(name: &OpName) -> Option<OpLayoutModel> {
             sw: Some(M::SameAny),
             hw: M::FillNhwc,
         },
-        "IE.ReduceMean" | "IE.ReduceSum" => OpLayoutModel::Hw {
-            // The SW half is ReduceDimsOrderOpModelForSW — a recorded
-            // gap (the Reduce* family in
-            // SPECIALIZED_MODELS_NOT_TRANSLATED): taking the SW branch
-            // is a loud error (see infer_layout_info).
-            sw: None,
+        // ---- the plain Reduce family (:827-833,
+        // ReduceDimsOrderOpModelForSW — no HW wrapper) ----
+        "IE.ReduceMax"
+        | "IE.ReduceLogicalOr"
+        | "IE.ReduceLogicalAnd"
+        | "IE.ReduceProd"
+        | "IE.ReduceMin"
+        | "IE.ReduceL1" => OpLayoutModel::Reduce,
+        "IE.ReduceMean" | "IE.ReduceSum" => OpLayoutModel::HwReduce {
+            // NPU37XX layout_info.cpp:887-894 —
+            // LayoutInfoOpModelForHW<Op, ReduceDimsOrderOpModelForSW,
+            // SameInOutDimsOrderOpModel_NHWC>; the SW half (the Reduce
+            // model, layout_utils.cpp:42-59) is TRANSLATED — the NCE
+            // dispatch declines at the REDUCE_SUPPORTED default (see
+            // nce::is_supported), so the walk takes the SW branch.
             hw: M::FillNhwc,
         },
         "IE.Pad" => OpLayoutModel::Hw {
@@ -676,10 +774,10 @@ pub fn ie_op_layout_model(name: &OpName) -> Option<OpLayoutModel> {
     })
 }
 
-// NOTE on "IE.ReduceMean"/"IE.ReduceSum": their SW half is
-// ReduceDimsOrderOpModelForSW (in SPECIALIZED_MODELS_NOT_TRANSLATED via
-// the Reduce* family); a Reduce reaching the SW branch is a loud gap —
-// handled in the pass by refusing to decide (see adjust_layouts.rs).
+// NOTE on the Reduce family: the SW models (ReduceDimsOrderOpModelForSW)
+// are TRANSLATED (OpLayoutModel::Reduce / the HwReduce wrapper); the NCE
+// dispatch declines at the REDUCE_SUPPORTED default (false), so
+// adjust-layouts takes the SW branch on every surviving Reduce.
 
 // ---------------------------------------------------------------------------
 // NCEInvariant::isSupported + the per-op isSupported chains
@@ -702,7 +800,9 @@ pub mod nce {
         std::cmp::max(128 / type_size_in_bits, 16)
     }
 
-    /// nce_invariant.cpp:40-60 `verifyPads`.
+    /// nce_invariant.cpp:40-60 `verifyPads` — returns FALSE (logs via
+    /// logCb; the isSupported call shape passes emptyLogCb, so the
+    /// message is dropped in the reference too).
     fn verify_pads(
         ky: i64,
         kx: i64,
@@ -711,29 +811,25 @@ pub mod nce {
         pad_left: i64,
         pad_right: i64,
     ) -> Result<bool, String> {
-        let bad = |what: &str, pad: i64, k: i64| -> Result<bool, String> {
-            Err(format!(
-                "Unsupported padding '{pad}', must be in range [0, {}] ({what})",
-                k / 2
-            ))
-        };
         if pad_top < 0 || pad_top > ky / 2 {
-            return bad("top", pad_top, ky);
+            return Ok(false);
         }
         if pad_bottom < 0 || pad_bottom > ky / 2 {
-            return bad("bottom", pad_bottom, ky);
+            return Ok(false);
         }
         if pad_left < 0 || pad_left > kx / 2 {
-            return bad("left", pad_left, kx);
+            return Ok(false);
         }
         if pad_right < 0 || pad_right > kx / 2 {
-            return bad("right", pad_right, kx);
+            return Ok(false);
         }
         Ok(true)
     }
 
-    /// nce_invariant.cpp:82-109 `isAttrsSupported` (the corpus-relevant
-    /// branch: maxKernelSize > 0 always on 40XX).
+    /// nce_invariant.cpp:82-109 `isAttrsSupported` — returns false on
+    /// violation (the reference never throws here; a too-large kernel
+    /// DECLINES NCE, it does not fail the pass). The corpus-relevant
+    /// branch: maxKernelSize > 0 always on 40XX.
     fn is_attrs_supported(
         ky: i64,
         kx: i64,
@@ -743,24 +839,16 @@ pub mod nce {
     ) -> Result<bool, String> {
         let max_kernel_size = DPU_MAX_KERNEL_SIZE_40XX;
         if ky > max_kernel_size || ky <= 0 {
-            return Err(format!(
-                "Unsupported kernel height dimension '{ky}', must be in range [1, {max_kernel_size}]"
-            ));
+            return Ok(false);
         }
         if kx > max_kernel_size || kx <= 0 {
-            return Err(format!(
-                "Unsupported kernel width dimension '{kx}', must be in range [1, {max_kernel_size}]"
-            ));
+            return Ok(false);
         }
         if sy > NCE_MAX_STRIDE_SIZE || sy <= 0 {
-            return Err(format!(
-                "Unsupported stride height dimension '{sy}', must be in range [1, {NCE_MAX_STRIDE_SIZE}]"
-            ));
+            return Ok(false);
         }
         if sx > NCE_MAX_STRIDE_SIZE || sx <= 0 {
-            return Err(format!(
-                "Unsupported stride width dimension '{sx}', must be in range [1, {NCE_MAX_STRIDE_SIZE}]"
-            ));
+            return Ok(false);
         }
         verify_pads(ky, kx, pads[0], pads[1], pads[2], pads[3])
     }
@@ -884,7 +972,10 @@ pub mod nce {
             return Ok(false);
         }
         let pads = [pads_begin[0], pads_end[0], pads_begin[1], pads_end[1]]; // top,bottom,left,right
-        is_attrs_supported(ky, kx, sy, sx, &pads)?;
+                                                                             // :55-95 — the attrs gate declines (false) rather than throwing.
+        if !is_attrs_supported(ky, kx, sy, sx, &pads)? {
+            return Ok(false);
+        }
         // :55-95 — the alignment/layout checks.
         if check_channel_alignment {
             return Err("checkChannelAlignment path of isNCEConvSupported not translated".into());
@@ -906,18 +997,21 @@ pub mod nce {
     /// reference implementation is not yet translated are LOUD (Err) so a
     /// corpus op reaching them fails the pass naming the op.
     pub fn is_supported(ctx: &IrContext, op: OpId) -> Result<bool, String> {
+        use crate::vpux::dialect::vpu::is_supported as vpui;
         let name = ctx.op(op).name.to_string();
         // The call shape from LayoutInfoOpModelForHW (layout_utils.hpp:86):
         // checkLayout=false, checkChannelAlignment=false,
         // allowDifferentScales=true, allowDifferentZp=true.
         match name.as_str() {
             "IE.Convolution" => is_supported_conv(ctx, op, false, false),
-            "IE.MaxPool" => Err(
-                "VPU::NCEMaxPoolOp::isSupported not translated (reached on IE.MaxPool)".into(),
-            ),
-            "IE.AvgPool" => Err(
-                "VPU::NCEAveragePoolOp::isSupported not translated (reached on IE.AvgPool)".into(),
-            ),
+            // nce_invariant.cpp:355-358 — VPU::NCEMaxPoolOp::isSupported
+            // (nce_max_pool.cpp:82-139, translated in
+            // dialect/vpu/is_supported.rs).
+            "IE.MaxPool" => vpui::nce_max_pool_is_supported_ie(ctx, op, false, false),
+            // nce_invariant.cpp:359-362 — VPU::NCEAveragePoolOp::isSupported
+            // (nce_average_pool.cpp:70-130: the exclude_pads-with-pads
+            // decline, FLOOR rounding, the attrs gate).
+            "IE.AvgPool" => vpui::nce_average_pool_is_supported_ie(ctx, op, false, false),
             "IE.Add" => is_nce_eltwise_supported(ctx, op, true, true, false, false),
             // #E157147: no layout for NCE multiply — Multiply is NOT in
             // the TypeSwitch (nce_invariant.cpp:350-404 lists Add,
@@ -928,14 +1022,28 @@ pub mod nce {
                 // isEltwiseMultiplySubtractSupported (arch > NPU40XX).
                 Ok(false)
             }
-            "IE.GroupConvolution" => Err(
-                "VPU::NCEDepthConvolutionOp::isSupported not translated (reached on IE.GroupConvolution)"
-                    .into(),
-            ),
-            "IE.MatMul" => Err(
-                "VPU::NCEMatMulOp::isSupported not translated (reached on IE.MatMul)"
-                    .into(),
-            ),
+            // :380-386 — VPU::NCEReduceOp::isSupported
+            // (nce_reduce.cpp:77-107) declines at its FIRST gate:
+            // config::isReduceOpSupportedOnNCE reads the REDUCE_SUPPORTED
+            // constraint (config.ReduceSupported), whose backing option
+            // enableIsReduceSupported defaults FALSE
+            // (dialect/VPU/transforms/passes.hpp:297-299) and is only
+            // written by SetTargetIndependentPassOptions — a VPU-pipeline
+            // member AFTER the IE pipeline. At every IE-pipeline member
+            // (incl. adjust-layouts) the reduce is NCE-declined.
+            "IE.ReduceMean" | "IE.ReduceSum" => Ok(false),
+            // :387-392 — VPU::NCEDepthConvolutionOp::isSupported
+            // (translated in dialect/vpu/is_supported.rs).
+            "IE.GroupConvolution" => {
+                vpui::nce_depth_convolution_is_supported_ie(ctx, op, false, false)
+            }
+            // :400-403 — VPU::NCEMatMulOp::isSupported (translated in
+            // dialect/vpu/is_supported.rs); the cluster count is
+            // config::getTileExecutor(moduleOp).getCount()
+            // (nce_matmul_utils.cpp:38) — the substrate's single-cluster
+            // config (num_tiles 1, the same default barrier_info's
+            // queue_config carries).
+            "IE.MatMul" => vpui::nce_matmul_is_supported_ie(ctx, op, 1, false),
             "IE.FullyConnected" => Ok(true), // :398-401
             _ => Ok(false),                  // :402-404 Default
         }
@@ -1111,7 +1219,12 @@ mod tests {
         assert!(nce::verify_pads_for_test(5, 5, 2, 2, 2, 2));
         assert!(!nce::verify_pads_for_test(5, 5, 3, 2, 2, 2));
         assert!(nce::is_attrs_supported_for_test(5, 5, 1, 1, &[2, 2, 2, 2]).is_ok());
-        assert!(nce::is_attrs_supported_for_test(12, 12, 1, 1, &[0, 0, 0, 0]).is_err());
+        // nce_invariant.cpp:82-109 — a too-large kernel DECLINES (false),
+        // never throws (the emptyLogCb path drops the message).
+        assert_eq!(
+            nce::is_attrs_supported_for_test(12, 12, 1, 1, &[0, 0, 0, 0]),
+            Ok(false)
+        );
         assert_eq!(nce::get_alignment(&ElemType::F16), 16);
         assert_eq!(nce::get_alignment(&ElemType::F32), 16); // 128/32=4 -> max(4,16)
     }
@@ -1119,5 +1232,108 @@ mod tests {
     #[test]
     fn dim_pos_helper_still_used() {
         let _ = Dim(0);
+    }
+
+    /// The reference's own table (tests/unit/vpux_compiler/utils/
+    /// reduce_tests.cpp:26-51 MLIR_ReduceTest.calculateReducedOutputLayout)
+    /// — including the 1-based-digit vs 0-based-axis numbering quirk.
+    #[test]
+    fn calculate_reduced_output_layout_reference_table() {
+        let cases: &[(DimsOrder, &[i64], DimsOrder)] = &[
+            (DimsOrder::NCHW, &[1, 2], DimsOrder::NC),
+            (DimsOrder::NWHC, &[1, 2], DimsOrder::CN),
+            (DimsOrder::NHCW, &[2], DimsOrder::CHW),
+            (DimsOrder::NDHWC, &[2, 3], DimsOrder::CHW),
+            (DimsOrder::NDHWC, &[1, 5], DimsOrder::HWC),
+            (
+                DimsOrder::from_code(0x12345).unwrap(),
+                &[1, 2, 3, 4],
+                DimsOrder::C,
+            ),
+        ];
+        for (input, axes, expected) in cases {
+            assert_eq!(
+                calculate_reduced_output_layout(*input, axes),
+                *expected,
+                "input {input:?} axes {axes:?}"
+            );
+        }
+        // the full-reduction fallback: every digit removed -> 0x1
+        assert_eq!(
+            calculate_reduced_output_layout(DimsOrder::NCHW, &[1, 2, 3, 4]),
+            DimsOrder::C
+        );
+    }
+
+    /// NCEAveragePoolOp::isSupported via the layout dispatch: the
+    /// exclude_pads-with-pads decline + the attrs gate (kernel > 11
+    /// DECLINES, never throws) — the member-132 walk-stop class.
+    #[test]
+    fn avg_pool_layout_dispatch_declines_large_kernel() {
+        let mut ctx = IrContext::default();
+        let body = build_func(&mut ctx);
+        let iv = ctx.add_block_arg(body, f16(vec![1, 16, 24, 128], DimsOrder::NCHW));
+        let pool = {
+            let mut b = OpBuilder::new(&mut ctx);
+            let p = b.create(
+                OpName::new("IE", "AvgPool"),
+                vec![iv],
+                vec![f16(vec![1, 16, 2, 128], DimsOrder::NCHW)],
+                body,
+            );
+            for (k, v) in [
+                ("kernel", crate::vpux::ir::Attribute::IntArray(vec![12, 1])),
+                ("strides", crate::vpux::ir::Attribute::IntArray(vec![1, 1])),
+                (
+                    "pads_begin",
+                    crate::vpux::ir::Attribute::IntArray(vec![0, 0]),
+                ),
+                ("pads_end", crate::vpux::ir::Attribute::IntArray(vec![0, 0])),
+            ] {
+                b.ctx().set_attr(p, k, v);
+            }
+            let pv = b.ctx().op(p).results[0];
+            b.create(OpName::new("func", "return"), vec![pv], vec![], body);
+            p
+        }; // kernel 12 > maxKernelSize 11: NCE-declined (Ok(false)), and the
+           // SW model (SameInOutSpecific) then decides the layouts — no error
+        assert!(!nce::is_supported(&ctx, pool).unwrap());
+        // a within-limits kernel IS NCE-supported (FLOOR, no pads)
+        ctx.set_attr(
+            pool,
+            "kernel",
+            crate::vpux::ir::Attribute::IntArray(vec![6, 1]),
+        );
+        assert!(nce::is_supported(&ctx, pool).unwrap());
+    }
+
+    /// inferReduceLayoutInfo: !keep_dims takes the reduced order, keep_dims
+    /// carries the input order over (layout_utils.cpp:53-58).
+    #[test]
+    fn reduce_sw_model_layout_inference() {
+        let mut ctx = IrContext::default();
+        let body = build_func(&mut ctx);
+        let iv = ctx.add_block_arg(body, f16(vec![1, 16, 48, 400], DimsOrder::NHWC));
+        let mut b = OpBuilder::new(&mut ctx);
+        let rs = b.create(
+            OpName::new("IE", "ReduceSum"),
+            vec![iv],
+            vec![f16(vec![1, 48, 400], DimsOrder::HWC)],
+            body,
+        );
+        b.ctx().set_attr(
+            rs,
+            "axes_value",
+            crate::vpux::ir::Attribute::IntArray(vec![1]),
+        );
+        let rv = b.ctx().op(rs).results[0];
+        b.create(OpName::new("func", "return"), vec![rv], vec![], body);
+        let model = ie_op_layout_model(&OpName::new("IE", "ReduceSum")).unwrap();
+        let mut info = LayerLayoutInfo::of(&ctx, rs);
+        infer_layout_info(&ctx, rs, &model, &mut info).unwrap();
+        // the reference's own expectation (type_inference.cpp:325-337):
+        // NHWC reduced over axis 1 (the digit-1 = N quirk) -> HWC
+        assert_eq!(info.get_output(0), DimsOrder::HWC);
+        assert_eq!(info.get_input(0), DimsOrder::NHWC);
     }
 }
