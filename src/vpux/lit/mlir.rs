@@ -88,8 +88,24 @@ pub fn parse_split(text: &str) -> Result<LitSplit, LitError> {
     let module_block = ctx.module_block();
     let mut aliases = Vec::new();
 
-    // pass 1: collect top-level alias declarations
-    // pass 2: the func
+    // pass 1: collect top-level alias declarations (they precede the
+    // funcs that use them)
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with("//") || !line.starts_with('#') {
+            continue;
+        }
+        let (name, rest) = line
+            .split_once('=')
+            .ok_or_else(|| LitError::Malformed(format!("alias line: {line}")))?;
+        let rest = rest.trim();
+        if !rest.starts_with("affine_map<") {
+            return Err(LitError::Unsupported(format!("alias form: {rest}")));
+        }
+        aliases.push((name.trim().to_string(), rest.to_string()));
+    }
+
+    // pass 2: the funcs
     let mut func: Option<(OpId, crate::vpux::ir::BlockId)> = None;
     let mut ssa_map: HashMap<String, ValueId> = HashMap::new();
 
@@ -106,19 +122,31 @@ pub fn parse_split(text: &str) -> Result<LitSplit, LitError> {
             )));
         }
         if line.starts_with('#') {
-            // #NAME = affine_map<...>
-            let (name, rest) = line
-                .split_once('=')
-                .ok_or_else(|| LitError::Malformed(format!("alias line: {line}")))?;
-            let rest = rest.trim();
-            if !rest.starts_with("affine_map<") {
-                return Err(LitError::Unsupported(format!("alias form: {rest}")));
-            }
-            aliases.push((name.trim().to_string(), rest.to_string()));
-            continue;
+            continue; // already collected in pass 1
         }
         if line.starts_with("func.func") {
-            let (f, body) = parse_func(&mut ctx, module_block, line, &mut lines, &mut ssa_map)?;
+            // the header can span lines (args on continuation lines) —
+            // join until one ends with '{'
+            let mut header = line.to_string();
+            while !header.trim_end().ends_with('{') {
+                match lines.next() {
+                    Some(cont) => {
+                        header.push(' ');
+                        header.push_str(cont.trim());
+                    }
+                    None => {
+                        return Err(LitError::Malformed("unterminated func header".into()))
+                    }
+                }
+            }
+            let (f, body) = parse_func(
+                &mut ctx,
+                module_block,
+                &header,
+                &mut lines,
+                &mut ssa_map,
+                &aliases,
+            )?;
             func = Some((f, body));
             continue;
         }
@@ -142,6 +170,7 @@ fn parse_func(
     header: &str,
     lines: &mut std::iter::Peekable<std::str::Lines<'_>>,
     ssa_map: &mut HashMap<String, ValueId>,
+    aliases: &[(String, String)],
 ) -> Result<(OpId, crate::vpux::ir::BlockId), LitError> {
     // func.func @sym(%arg0: T, ...) -> T {
     let header = header.trim();
@@ -178,7 +207,7 @@ fn parse_func(
             let (name, ty) = arg
                 .split_once(':')
                 .ok_or_else(|| LitError::Malformed(format!("arg: {arg}")))?;
-            let ty = parse_type(ty.trim())?;
+            let ty = parse_type_with_aliases(ty.trim(), aliases)?;
             let vid = ctx.add_block_arg(body, ty);
             ssa_map.insert(name.trim().trim_start_matches('%').to_string(), vid);
         }
@@ -224,14 +253,14 @@ fn parse_func(
         if cont {
             continue;
         }
-        parse_stmt(ctx, body, &stmt, ssa_map)?;
+        parse_stmt(ctx, body, &stmt, ssa_map, aliases)?;
         stmt.clear();
     }
     if !closed {
         return Err(LitError::Malformed("func not closed".into()));
     }
     if !stmt.trim().is_empty() {
-        parse_stmt(ctx, body, stmt.trim(), ssa_map)?;
+        parse_stmt(ctx, body, stmt.trim(), ssa_map, aliases)?;
     }
     Ok((f, body))
 }
@@ -271,6 +300,7 @@ fn parse_stmt(
     body: crate::vpux::ir::BlockId,
     stmt: &str,
     ssa_map: &mut HashMap<String, ValueId>,
+    aliases: &[(String, String)],
 ) -> Result<(), LitError> {
     // return %x : T
     if let Some(rest) = stmt.strip_prefix("return ") {
@@ -304,7 +334,7 @@ fn parse_stmt(
 
     if rest.starts_with("const.Declare") {
         let after = rest["const.Declare".len()..].trim_start();
-        parse_const_declare(ctx, body, after, results, ssa_map)?;
+        parse_const_declare(ctx, body, after, results, ssa_map, aliases)?;
         return Ok(());
     }
 
@@ -339,7 +369,7 @@ fn parse_stmt(
     let result_tys: Vec<NdType> = if let Some((_, res)) = sig.split_once("->") {
         let mut tys = Vec::new();
         for t in split_commas(res.trim())? {
-            tys.push(parse_type(t.trim())?);
+            tys.push(parse_type_with_aliases(t.trim(), aliases)?);
         }
         tys
     } else {
@@ -382,6 +412,7 @@ fn parse_const_declare(
     after: &str,
     results: Option<String>,
     ssa_map: &mut HashMap<String, ValueId>,
+    aliases: &[(String, String)],
 ) -> Result<(), LitError> {
     // tensor<T> = dense<...> : tensor<B>[, [#const...]]
     // result type
@@ -389,7 +420,7 @@ fn parse_const_declare(
         .find('>')
         .ok_or_else(|| LitError::Malformed("const type".into()))?
         + 1;
-    let res_ty = parse_type(after[..ty_end].trim())?;
+    let res_ty = parse_type_with_aliases(after[..ty_end].trim(), aliases)?;
     let after = after[ty_end..].trim_start();
     let after = after
         .strip_prefix('=')
@@ -422,7 +453,7 @@ fn parse_const_declare(
             "const tail: {after_colon}"
         )));
     };
-    let base_ty = parse_type(base_type_text)?;
+    let base_ty = parse_type_with_aliases(base_type_text, aliases)?;
 
     // materialize the dense data as the content window
     let bytes = dense_to_bytes(dense_inner, &base_ty)?;
@@ -455,14 +486,27 @@ fn parse_const_declare(
 // ---------------------------------------------------------------------------
 
 pub fn parse_type(s: &str) -> Result<NdType, LitError> {
+    parse_type_with_aliases(s, &[])
+}
+
+fn parse_type_with_aliases(s: &str, aliases: &[(String, String)]) -> Result<NdType, LitError> {
     let s = s.trim();
-    let inner = s
+    let body = s
         .strip_prefix("tensor<")
         .and_then(|r| r.strip_suffix('>'))
         .ok_or_else(|| LitError::Unsupported(format!("type: {s}")))?;
-    // dims...x elem — split on the LAST 'x' that separates the elem type
+    // the layout attr rides INSIDE the brackets:
+    // 'tensor<1x2x3xf16, {order = #NHWC}>' (NDTypeInterface's print)
+    let (inner, order_name) = match find_top_level(body, ", {") {
+        Some(pos) => {
+            let dims_part = &body[..pos];
+            let attr_part = &body[pos + 1..];
+            (dims_part, Some(parse_layout_attr(attr_part)?))
+        }
+        None => (body, None),
+    };
     let mut parts = inner.split('x').collect::<Vec<_>>();
-    if parts.len() < 2 {
+    if parts.is_empty() {
         return Err(LitError::Unsupported(format!("type: {s}")));
     }
     let elem_str = parts.pop().unwrap().trim();
@@ -470,6 +514,9 @@ pub fn parse_type(s: &str) -> Result<NdType, LitError> {
     let mut shape = Vec::new();
     for p in parts {
         let p = p.trim();
+        if p.is_empty() {
+            continue; // rank-0
+        }
         if p == "?" {
             shape.push(DYNAMIC_DIM);
         } else {
@@ -479,8 +526,102 @@ pub fn parse_type(s: &str) -> Result<NdType, LitError> {
             );
         }
     }
-    let order = DimsOrder::from_num_dims(shape.len());
+    let order = match &order_name {
+        Some(name) => dims_order_from_alias(name)
+            .or_else(|| {
+                // an input-declared affine_map alias (#map = affine_map<...>)
+                aliases
+                    .iter()
+                    .find(|(n, _)| n.trim_start_matches('#') == name)
+                    .and_then(|(_, text)| dims_order_from_map_text(text))
+            })
+            .ok_or_else(|| LitError::Unsupported(format!("layout order: {name}")))?,
+        None => DimsOrder::from_num_dims(shape.len()),
+    };
     Ok(NdType::new(Shape::new(shape), order, elem, MemoryKind::DDR))
+}
+
+/// Find `needle` at delimiter-nesting depth 0 (byte index).
+fn find_top_level(s: &str, needle: &str) -> Option<usize> {
+    let b = s.as_bytes();
+    let n = needle.len();
+    let mut depth_p = 0i32;
+    let mut depth_a = 0i32;
+    let mut prev = 0u8;
+    let mut i = 0usize;
+    while i + n <= b.len() {
+        let c = b[i];
+        match c {
+            b'(' | b'[' | b'{' => depth_p += 1,
+            b')' | b']' | b'}' => depth_p -= 1,
+            b'<' => depth_a += 1,
+            b'>' => {
+                if prev != b'-' {
+                    depth_a -= 1;
+                }
+            }
+            _ => {}
+        }
+        if depth_p == 0 && depth_a == 0 && &s[i..i + n] == needle {
+            return Some(i);
+        }
+        prev = c;
+        i += 1;
+    }
+    None
+}
+
+/// The `{order = #NHWC}` layout attr (NDTypeInterface's print) — keep
+/// the DimsOrder it names.
+fn parse_layout_attr(t: &str) -> Result<String, LitError> {
+    let t = t.trim().trim_start_matches(',');
+    let t = t.trim().trim_start_matches('{').trim_end_matches('}').trim();
+    // 'order = #X' (or 'order=#X'); the dict can carry other entries
+    // too (bounds = ...) — scan the comma-separated entries
+    let entries = t.replace("order=", "order = ");
+    for entry in split_commas(&entries)? {
+        let entry = entry.trim();
+        if let Some(rest) = entry.strip_prefix("order") {
+            let rest = rest.trim().trim_start_matches('=').trim();
+            if let Some(name) = rest.strip_prefix('#') {
+                return Ok(name.to_string());
+            }
+        }
+    }
+    Err(LitError::Unsupported(format!("layout attr: {t}")))
+}
+
+/// The RHS permutation of an affine_map text
+/// ('affine_map<(d0, d1) -> (d1, d0)>' -> [1, 0]).
+fn map_perm(text: &str) -> Option<Vec<i64>> {
+    let rhs = text.split("->").nth(1)?.trim();
+    let open = rhs.find('(')?;
+    let close = rhs.rfind(')')?;
+    let rhs = &rhs[open + 1..close];
+    let mut perm = Vec::new();
+    for part in rhs.split(',') {
+        let d = part.trim().strip_prefix('d')?;
+        perm.push(d.parse::<i64>().ok()?);
+    }
+    Some(perm)
+}
+
+/// A DimsOrder from an affine_map alias text (the RHS permutation).
+fn dims_order_from_map_text(text: &str) -> Option<DimsOrder> {
+    let perm: Vec<crate::vpux::ir::types::Dim> = map_perm(text)?
+        .into_iter()
+        .map(crate::vpux::ir::types::Dim::unchecked)
+        .collect();
+    DimsOrder::from_permutation(&perm).ok()
+}
+
+/// A DimsOrder from its canonical alias name (dims_order.cpp's named
+/// layouts — same table the printer's aliases use).
+fn dims_order_from_alias(name: &str) -> Option<DimsOrder> {
+    ORDER_NAMES
+        .iter()
+        .find(|(n, _)| *n == name)
+        .and_then(|(_, code)| DimsOrder::from_code(*code).ok())
 }
 
 fn parse_elem(s: &str) -> Result<ElemType, LitError> {
@@ -540,7 +681,22 @@ pub fn print_type(t: &NdType) -> String {
             d.to_string()
         })
         .collect();
-    format!("tensor<{}x{}>", dims.join("x"), print_elem(t.elem_type))
+    let mut inner = if dims.is_empty() {
+        print_elem(t.elem_type).to_string()
+    } else {
+        format!("{}x{}", dims.join("x"), print_elem(t.elem_type))
+    };
+    // non-default layouts print INSIDE the brackets:
+    // 'tensor<1x2xf16, {order = #NHWC}>' (NDTypeInterface's print)
+    let default = DimsOrder::from_num_dims(t.shape.rank());
+    if t.order != default {
+        if let Some((name, _)) = ORDER_NAMES.iter().find(|(n, c)| {
+            DimsOrder::from_code(*c).map(|o| o == t.order).unwrap_or(false)
+        }) {
+            inner.push_str(&format!(", {{order = #{name}}}"));
+        }
+    }
+    format!("tensor<{inner}>")
 }
 
 // ---------------------------------------------------------------------------
@@ -865,6 +1021,24 @@ fn print_attr_value(op: &crate::vpux::ir::OpData, key: &str, a: &Attribute) -> O
             v.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(", ")
         ),
         Attribute::Float(f) => fmt_f64(*f),
+        Attribute::StrArray(items) => {
+            // the dim_mapping storage form: groups as comma-joined
+            // strings -> '[[0], [1], [2], [2, 3]]'
+            format!(
+                "[{}]",
+                items
+                    .iter()
+                    .map(|g| format!(
+                        "[{}]",
+                        g.split(',')
+                            .map(|p| p.trim())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        }
         Attribute::Opaque(raw) => raw.clone(),
         Attribute::Bytes(_) => {
             // const content attrs are printed by the const.Declare arm
@@ -1227,17 +1401,8 @@ fn alias_name_for(
 }
 
 fn order_name_of_map(map_text: &str) -> Option<&'static str> {
-    // extract the permutation from "(d0, d1, d3) -> (d0, d1, d3, d2)" —
-    // the RHS order
-    let rhs = map_text.split("->").nth(1)?.trim();
-    let open = rhs.find('(')?;
-    let close = rhs.rfind(')')?;
-    let rhs = &rhs[open + 1..close];
-    let mut perm = Vec::new();
-    for part in rhs.split(',') {
-        let d = part.trim().strip_prefix('d')?;
-        perm.push(d.parse::<u64>().ok()?);
-    }
+    let perm = map_perm(map_text)?;
+    let perm: Vec<u64> = perm.into_iter().map(|d| d as u64).collect();
     // DimsOrder code: the perm digits (+1) packed big-endian in hex
     // nibbles (0x1243 = NCWH = perm [0, 1, 3, 2] — see from_code_const)
     let mut code = 0u64;

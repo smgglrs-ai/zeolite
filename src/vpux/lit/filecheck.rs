@@ -515,7 +515,16 @@ fn match_at(pat: &CompiledPattern, line: &[char], vars: &HashMap<String, String>
 /// Substring search: find the first position >= from where the pattern
 /// matches (FileCheck searches within the line, not anchored).
 fn search_in_line(pat: &CompiledPattern, line: &[char], vars: &HashMap<String, String>) -> Option<(usize, Vec<(String, String)>)> {
-    for start in 0..=line.len() {
+    search_in_line_from(pat, line, 0, vars)
+}
+
+fn search_in_line_from(
+    pat: &CompiledPattern,
+    line: &[char],
+    from: usize,
+    vars: &HashMap<String, String>,
+) -> Option<(usize, Vec<(String, String)>)> {
+    for start in from..=line.len() {
         if let Some(r) = match_at(pat, &line[start..], vars) {
             return Some((start + r.0, r.1));
         }
@@ -575,8 +584,11 @@ pub fn check(output: &str, directives: &[Directive]) -> Result<(), Vec<CheckFail
     // cursor: line index of the next line to consider
     let mut cursor = 0usize;
     // the line the previous positive directive matched (CHECK-NEXT/
-    // CHECK-SAME anchor to it)
+    // CHECK-SAME anchor to it) + the END COLUMN of its match (the
+    // FileCheck cursor — CHECK-SAME continues AFTER it, docs:
+    // "CHECK-SAME ... matches on the same line as the previous match")
     let mut prev_end_line: Option<usize> = None;
+    let mut prev_end_col: usize = 0;
     // CHECK-NOT window: patterns that must not appear before the next
     // positive match (checked when the window closes)
     let mut pending_not: Vec<(usize, CompiledPattern)> = Vec::new();
@@ -654,9 +666,16 @@ pub fn check(output: &str, directives: &[Directive]) -> Result<(), Vec<CheckFail
                 let mut ok = true;
                 for _ in 0..count {
                     let found = if anchored {
+                        let from_col = if d.kind == DirectiveKind::Same {
+                            prev_end_col
+                        } else {
+                            0
+                        };
                         lines
                             .get(start)
-                            .and_then(|l| search_in_line(&c, l, &vars))
+                            .and_then(|l| {
+                                search_in_line_from(&c, l, from_col, &vars)
+                            })
                             .map(|(end, new_vars)| (start, end, new_vars))
                     } else {
                         find_from(&c, &lines, cursor, &vars)
@@ -665,6 +684,7 @@ pub fn check(output: &str, directives: &[Directive]) -> Result<(), Vec<CheckFail
                         Some((li, end, new_vars)) => {
                             vars.extend(new_vars);
                             prev_end_line = Some(li);
+                            prev_end_col = end;
                             // close the NOT window at the match point
                             close_not_window(
                                 &mut pending_not,
