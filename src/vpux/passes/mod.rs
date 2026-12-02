@@ -45,6 +45,7 @@ pub mod convert_nce_ops_to_4d;
 pub mod convert_precision_to_fp;
 // GQA2 RECONCILE: member 89 — the si64->si32 boundary pass (new module,
 // the shared convert_op_types machinery in convert_precision_to_fp)
+pub mod convert_dq_raw_data_type_to_quantized;
 pub mod convert_precision_to_i32;
 // GQA2 RECONCILE: member 139 — the SDPA scale Multiply folds into the
 // qk conv's static_scale (new module)

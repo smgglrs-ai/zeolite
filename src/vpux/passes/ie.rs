@@ -898,22 +898,35 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
     ));
     // buildOperationConversionPipeline (IE/transforms/pipelines.cpp:420-460)
     v.push(pass(CsePass)); // :424
-    for (id, cite) in [(
-        "IE.convert-dq-raw-data-type-to-quantized",
-        "dialect/IE/transforms/passes/convert_dynamic_dequantize_raw_data_type_to_quantized.cpp",
-    )] {
-        v.push(gap(id, cite));
-    }
-    // MILE-5 DSIE (B'): TRANSLATED — the parallel-FC merge (the
-    // dump-pinned B-prime owner, probe-ugq.ir): q+k+v and gate+up FCs
-    // sharing one input merge into single DynDeq(#const.Concat axis 0)
-    // -> AffineReshape -> FC -> per-FC Slices chains — the 84 DynDeq+FC
-    // removals that bring member 66 to the reference's 114/114 and make
-    // B unroll 112 chains (2970 per-group DynDeq at the unroll-fc
-    // boundary). The DynDQ-Reshape order is the translated arm; the
-    // Transpose orders + the direct-const fast path are loud gaps.
+                           // MILE-5 DSIE (B'): TRANSLATED — the parallel-FC merge (the
+                           // dump-pinned B-prime owner, probe-ugq.ir): q+k+v and gate+up FCs
+                           // sharing one input merge into single DynDeq(#const.Concat axis 0)
+                           // -> AffineReshape -> FC -> per-FC Slices chains — the 84 DynDeq+FC
+                           // removals that make this member the reference's 114/114 and make
+                           // B unroll 112 chains (2970 per-group DynDeq at the unroll-fc
+                           // boundary). The DynDQ-Reshape order is the translated arm; the
+                           // Transpose orders + the direct-const fast path are loud gaps.
+                           // ORDER (the reference's own pass profile, refpipeline-mnist.txt
+                           // :97-98, and the TODO #E-225955 comment at pipelines.cpp:428-435):
+                           // the merge runs BEFORE ConvertDQRawDataTypeToQuantized — the
+                           // QuantizeCast would otherwise sit between the DynDeq chains and
+                           // the FCs this pass matches.
     v.push(pass(
         crate::vpux::passes::merge_parallel_fully_connected::MergeParallelFullyConnectedPass,
+    ));
+    // MILE-7 DSIE (G): TRANSLATED — the identity quant.uniform
+    // QuantizeCast on every surviving DynDeq's raw input
+    // (buildOperationConversionPipeline pipelines.cpp:436; the
+    // quantized-ElemType substrate in ir/types.rs).
+    v.push(pass(
+        crate::vpux::passes::convert_dq_raw_data_type_to_quantized::ConvertDQRawDataTypeToQuantizedPass,
+    ));
+    // pipelines.cpp:439-441 — convertDynamicDequantize (on in the
+    // reference's default config, its own pass profile :101): the G
+    // chain member after the unrolls. Recorded gap.
+    v.push(gap(
+        "IE.convert-dynamic-dequantize-to-dequantize",
+        "dialect/IE/transforms/passes/convert_dynamic_dequantize_to_dequantize.cpp (the G chain: DynDeq -> Dequantize after the unrolls)",
     ));
     // MILE-5 DSIE (B): TRANSLATED — the per-group DynDeq split
     // (UnrollDynamicDequantize, the [OC,G,Gs] weights-import DynDeq ->

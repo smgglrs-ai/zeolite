@@ -197,7 +197,7 @@ fn generic_unroll_match_and_rewrite(
     rw: &mut PatternRewriter,
     orig: OpId,
     axes_of: fn(&IrContext, OpId) -> Vec<i64>,
-    split_inputs: fn(&mut PatternRewriter, OpId, usize) -> Vec<ValueId>,
+    split_inputs: fn(&mut PatternRewriter, OpId, usize) -> Result<Vec<ValueId>, String>,
     is_beneficial: fn(&IrContext, OpId) -> bool,
 ) -> Result<bool, String> {
     let result = rw.ctx.op(orig).results[0];
@@ -247,7 +247,7 @@ fn generic_unroll_match_and_rewrite(
             }
         }
     }
-    let chunks = split_inputs(rw, orig, axis as usize);
+    let chunks = split_inputs(rw, orig, axis as usize)?;
     let base_loc = rw.ctx.op(orig).loc.clone().unwrap_or_default();
     let concat = create_concat(
         rw,
@@ -268,13 +268,20 @@ fn generic_unroll_match_and_rewrite(
 /// :184-223 `splitInputs` — split the input (and the weights-import
 /// QuantizeCast producer form), the scale, and the zp; rebuild the
 /// per-group DynamicDequantizes carrying both markers.
-fn unroll_dyn_deq_split_inputs(rw: &mut PatternRewriter, orig: OpId, axis: usize) -> Vec<ValueId> {
+fn unroll_dyn_deq_split_inputs(
+    rw: &mut PatternRewriter,
+    orig: OpId,
+    axis: usize,
+) -> Result<Vec<ValueId>, String> {
     let input_val = rw.ctx.op(orig).operands[0];
     let mut input = split_value(rw, orig, input_val, axis);
-    // :187-198 — the weights-import QuantizeCast form: re-slice the
-    // RAW input and re-cast each chunk (no IE.QuantizeCast exists on
-    // this substrate yet — the const raw form A builds is the pinned
-    // graph's own shape; loud on reach if the form ever appears).
+    // :187-198 — the weights-import QuantizeCast form: re-slice the RAW
+    // input under the cast and re-cast each chunk at the SAME quant type
+    // (`dstElemType` — the QuantizeCast's TypeAttr, the quantized
+    // element type this substrate carries on NdType.quant). MILE-7: with
+    // the quantized-ElemType substrate + convert-dq-raw-data-type-to-
+    // quantized landed, every weights-import DynDeq input now arrives
+    // through exactly this form.
     if rw
         .ctx
         .get_attr(orig, "weights_import_dyn_dequant")
@@ -282,11 +289,40 @@ fn unroll_dyn_deq_split_inputs(rw: &mut PatternRewriter, orig: OpId, axis: usize
     {
         if let Some(producer) = rw.ctx.defining_op(input_val) {
             if rw.ctx.op(producer).name == OpName::new("IE", "QuantizeCast") {
-                unimplemented!(
-                    "UnrollDynamicDequantize: the QuantizeCast weights-import form \
-                     (unroll_group_quantize.cpp:187-198) is not translated — no \
-                     IE.QuantizeCast exists on this substrate"
-                );
+                let raw_input = rw.ctx.op(producer).operands[0];
+                let dst_quant = rw
+                    .ctx
+                    .value(rw.ctx.op(producer).results[0])
+                    .ty
+                    .quant
+                    .clone()
+                    .ok_or_else(|| {
+                        "UnrollDynamicDequantize: the QuantizeCast form without a quantized \
+                         result type (unroll_group_quantize.cpp:190)"
+                            .to_string()
+                    })?;
+                let raw_chunks = split_value(rw, orig, raw_input, axis);
+                let base_loc = rw.ctx.op(orig).loc.clone().unwrap_or_default();
+                input.clear();
+                input.reserve(raw_chunks.len());
+                for (idx, chunk) in raw_chunks.into_iter().enumerate() {
+                    let loc = format!("{base_loc}/slice_d{axis}_{idx}");
+                    let chunk_ty = rw.ctx.value(chunk).ty.clone();
+                    let cast_ty = chunk_ty.with_quant(dst_quant.clone());
+                    let cast = rw.create_before(
+                        orig,
+                        OpName::new("IE", "QuantizeCast"),
+                        vec![chunk],
+                        vec![cast_ty],
+                    );
+                    rw.ctx.op_mut(cast).loc = Some(loc);
+                    rw.ctx.set_attr(
+                        cast,
+                        "dst_elem_type",
+                        crate::vpux::ir::Attribute::Str(dst_quant.to_mlir_string()),
+                    );
+                    input.push(rw.ctx.op(cast).results[0]);
+                }
             }
         }
     }
@@ -341,7 +377,7 @@ fn unroll_dyn_deq_split_inputs(rw: &mut PatternRewriter, orig: OpId, axis: usize
         }
         results.push(rw.ctx.op(ddq).results[0]);
     }
-    results
+    Ok(results)
 }
 
 /// :225-235 `isValidFullyConnectedOp` — the data-bound decode regime
@@ -434,7 +470,11 @@ impl RewritePattern for UnrollDynamicDequantize {
 // shape; no IE.FakeQuantize exists in any pinned corpus graph.
 // ---------------------------------------------------------------------------
 
-fn unroll_fq_split_inputs(rw: &mut PatternRewriter, orig: OpId, axis: usize) -> Vec<ValueId> {
+fn unroll_fq_split_inputs(
+    rw: &mut PatternRewriter,
+    orig: OpId,
+    axis: usize,
+) -> Result<Vec<ValueId>, String> {
     let operands = rw.ctx.op(orig).operands.clone();
     let data = split_value(rw, orig, operands[0], axis);
     let in_low = split_value(rw, orig, operands[1], axis);
@@ -462,7 +502,7 @@ fn unroll_fq_split_inputs(rw: &mut PatternRewriter, orig: OpId, axis: usize) -> 
         }
         results.push(rw.ctx.op(fq).results[0]);
     }
-    results
+    Ok(results)
 }
 
 fn unroll_fq_is_beneficial(_ctx: &IrContext, _orig: OpId) -> bool {

@@ -1157,8 +1157,12 @@ fn pinned_pipeline_reaches_the_recorded_gaps_in_order() {
     // convert-reduce-to-pooling's ReduceSum arm = 67; MILE-6 DSIE (F): +
     // handle-large-kernels at BOTH pinned sites (SplitLargeOps :465 +
     // HandleHyperParameters :513) + the HandleHyperParameters
-    // canonicalizer (:512) = 70
-    assert_eq!(translated, 70, "the translated subset shrank"); // the pinned prefix order (NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198)
+    // canonicalizer (:512) = 70; MILE-7 DSIE (G): + convert-dq-raw-
+    // data-type-to-quantized (the identity quant.uniform QuantizeCast,
+    // moved to its reference position AFTER merge-parallel-FC per the
+    // reference's own pass profile :97-98 + the TODO #E-225955 comment
+    // at pipelines.cpp:428-435) = 71
+    assert_eq!(translated, 71, "the translated subset shrank"); // the pinned prefix order (NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198)
     assert_eq!(
         &names[..4],
         &[
