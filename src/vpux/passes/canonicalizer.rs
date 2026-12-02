@@ -712,10 +712,7 @@ pub(crate) fn content_attr_of(ctx: &mut IrContext, op: OpId) -> Option<Attribute
     // folder's key partition — which gates merges on key equality
     // ALONE (no exact-bytes backstop in the folder arm) — is
     // bit-identical; the five corpus byte gates prove it.
-    let cached = ctx
-        .content_key_memo
-        .get(&op)
-        .map(|k| k.clone());
+    let cached = ctx.content_key_memo.get(&op).map(|k| k.clone());
     if let Some(k) = cached {
         return Some(k);
     }
@@ -745,7 +742,11 @@ fn fnv1a(b: &[u8]) -> u64 {
 /// The derived key a const-materializing fold stamps: the base's
 /// identity (its recorded chain, or — for a chainless base — the base
 /// op's own unique id, the base RESOURCE) + the transform descriptor.
-pub(crate) fn derived_content_attr(ctx: &mut IrContext, base: OpId, transform: String) -> Attribute {
+pub(crate) fn derived_content_attr(
+    ctx: &mut IrContext,
+    base: OpId,
+    transform: String,
+) -> Attribute {
     let base_key =
         content_attr_of(ctx, base).unwrap_or_else(|| Attribute::Opaque(format!("op{}", base.0)));
     Attribute::Opaque(format!("{base_key:?}|{transform}"))

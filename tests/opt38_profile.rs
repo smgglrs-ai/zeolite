@@ -196,5 +196,4 @@ fn opt38_complete_pass_profile() {
     std::fs::create_dir_all("/tmp/opencode").unwrap();
     std::fs::write("/tmp/opencode/opt38_pass_profile.txt", &out).unwrap();
     eprintln!("{out}");
-
 }

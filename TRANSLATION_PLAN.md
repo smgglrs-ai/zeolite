@@ -4426,3 +4426,66 @@ IR dump with resolve traces + SubView offsets + transaction patterns,
 the per-pass snapshots, the pass-time profile, the barrier
 census/waiters probes).
 ## stage36-gqa16 (2026-12-02, branch stage36-gqa16) — THE SDPA-OUTPUT as_fc WINDOW + THREE CASCADE ROOTS CLOSED; THE gqa BLOB IS NOW SIZE-IDENTICAL (311384 = 311384, every ELF section size matches, the +96 B / 4-extra-rela delta GONE) AND 46 OF 52 SECTIONS BYTE-IDENTICAL: (1) THE WINDOW — PropagateMemPermuteBeforeOp's MoveThroughShapeCast TRANSLATED 1:1 (propagate_mem_permute_before_op.cpp:1454-1538: single-use ShapeCast whose user is a MemPermute -> [PC(id) -> MP(newPerm) -> SC -> PC(dst)], the MEM-shape getReassociationMap + areReshapedAxesPermutedIntegratedly@NCHW + calculateNewPermutation NCHW/NCHW gates; a recorded scoped gap — "no ShapeCast->MP forms" — that was zdec2/mnist corpus evidence, FALSE on gqa: the pv filter chain [PC transpose_in -> ShapeCast shapecast_in -> MemPermute reorder_in_1] is IDENTICAL in both trees at member 265, refdump 18764) + ConvertShapeCastToPermuteCast TRANSLATED (mem_permute.cpp:362-401, registered by IE::MemPermuteOp::getCanonicalizationPatterns :711 — with IE::tryToFindPermuteCastOp [dialect/IE/utils/permute_utils.cpp:15-30] + vpux::tryToFindPermutationForPermuteCast [utils/permute_utils.cpp — the value-matching permutation: multiset gate over mem shapes, first-unused-value matching, isTrivialPermute + applyPerm gates]); both wired into PropagateMemPermuteBeforeOpPass + the CanonicalizerPass MemPermute set. NET: the in-pass composition collapses the chain to [MemPermute(scatter) -> PermuteCast] — the refdump 20388/20551 exit form; the wrap-entry op-name sequence matches refdump 50848 EXACTLY. (2) GQA_CYCLE_COSTS PINNED (the zdec2 protocol extended — the reference's own FA-boundary values, refdump 52459; without them our scheduler ran under UNIT_COST=1 and reordered regions differently: the DMA order + the const band + the weight-table bases + every rela.task.dma.symtab now match). (3) resolve_addr CARRIES THE VIEW OFFSET ONTO THE RELOC ADDEND (the recorded "addends are 0" assumption was false for gqa's DDR pad windows — the [12,128]/[128,12] SubViews at +1024/+8; the golden's buffer.DDR.0+1024/+4104/+4232 reproduce). (4) THE RESOLVER PRODUCER ARMS (both task_sections and shave_params::tensor_data_addr): PermuteDMA->[1], GatherDMA->[2] (bufferize_vpu_ops_interface.cpp:646), SW.Kernel's trailing-operand outputs (result i -> operands[n_ops-n_res+i]), the view read-throughs, and the async.execute/VPURT.Task block-arg forwarding — shave.params 6320=6320 BYTE-IDENTICAL. THE GATE the_gqa_full_blob_diff LANDED (vpux_gate_check.rs, the gqa_stage_list chain + the golden's own perf inputs 1219/997/844/731/645 + activity 0x3c1bd263 — perf.metrics OK). SEVEN same-size residuals entry-pointed: barrier[24] consumer 4-vs-3 (one missing wait edge, the mapped_inference 7-vs-6 the same), dpu.invariant's QK-weights slot +0x200 (the ref reuses the rope-concat slot @105920, ours @103616 — a FeasibleAllocation CMX reuse choice), dpu.variant, task.dma.0.0's 2-byte cfg nibble (descs 26/27), task.dma.0.1's 10 bytes, shave.invocation's 68. Gates: rope + m4 + mnist FULL-BLOB BYTE GATES IDENTICAL, zdec2 forms hold (shared-file edits additive with ZDEC2 RECONCILE notes; zdec17's concurrent surface untouched), 979 tests green + the gqa gate's expected honest failure (the gqa13_eac_out_diff probe updated — the const band is now identical), gqa compile-perf GREEN (median 0.0464 s vs 0.089), fmt clean, zeolite blob sha256 795525b2..c96 unchanged, goldens untouched, every cargo through scripts/build-sem.sh (docs/vpux-gqa16-report.md)## stage37-gqa17 (2026-12-02, branch stage37-gqa17) — **THE GATE: the gqa-rot blob is BYTE-IDENTICAL (311384 = 311384, all 52 sections — the_gqa_full_blob_diff GREEN)** — SIX residual roots closed, each dump-pinned against the reference compiler driven directly: (1) program.mapped_inference's DPU VARIANT count = the FLAT FIFO variant count (one per DPUTask, CorrectNCEWorkloads' split gives a task TWO), not the NCE-task count (the gqa16 "7-vs-6 missing-edge" attribution was wrong — it was dpuVariantTasks.size()); (2) task.dma.0.1: the FOURTH transaction dim serialized into dims_3_5/strides_3_5 (+128/+132/+144/+148, the minus-one encoding — config[3] = the pattern's fourth-from-inner dim; the zdec17 "corpus-never-hits" cap retired) + the ord bit: the DMA-out-of-order overlap check resolves the input window WHATEVER the memory (CMX Direct windows join the DDR relocs in in_win AND out_win — the golden keeps the pad_filter NNDMA IN-ORDER, its CMX window [0x40218900,+1024) overlapping the memperm PermuteDMA's output [0x40218c40,+1024) two tasks back on the channel-1 queue; the zdec17 direct-DeclareBuffer gate dropped, subsumed — ZDEC2 RECONCILE note, the pv-table loads stay OOO); (3) program.managedBarrier's pid-15 consumer 4-vs-3: the FindWlmEnqueueBarrierWithPages LEGALIZATION (getAndLegalizeEnqueueBarrierData, barrier_pages_split.cpp:3502-3510 — addConsumer of firstBarrierInPage[N-2] onto page N-2's boundary tasks) — our translation had it but the boundary set collapsed all SHV tasks onto one queue (BarrierInfo::get_task_queue_type returns UNKNOWN for SW when fifo-per-shave-engine is off, so getTaskQueueTypeWithExplicitFifo's per-task fake-id arm never fired); the reference's HANDLER getTaskQueueType (:344-353) FALLS BACK to the direct per-op computation when the map does not cover the kind — the fallback translated, verttile_0 gains the pid-15 wait; (4) task.shave.invocation's next_aki_wl_addr (+92): the WLM's two round-robin fifo chains per SHV enqueue RUN (findNextInvocationSymRef — the next op within 2 whose taskLink points back; dump-pinned chains 0->2->4->6->8->10 / 1->3->5->7->9 / 11->13->15->17 / 12->14->16), the word = the target's resolved invocation-slot LOCATION address (the taskLocation-symbol relocation; our TaskLocations already modeled the slots), 0 at the run tails; (5) task.dpu.variant: the next_sram_job chain groups by the DPU ENQUEUE RUNS (same-enqueueBarrier groups — NOT WLM pages: the zdec2 page-boundary form was a coincidence of that graph) + workload_odu_auto_upd (dpu_cfg bit 8) = isLastVariant (VPUIPDPU dpu_variant_rewriter.cpp:69; DpuTaskCfg gained the field — false in the standalone oracle-pinned emitters, byte-neutral); (6) task.dpu.invariant's act_offset +0x200: nce_operand_addr's SW.Kernel arm now result-index-aware (result i -> operands[n_ops-n_res+i] — it took operands.last() = the SECOND chunk's +512 SubView where the ConcatView piece is result 0) + the last 2 bytes of the whole ELF: buffer.DDR.0's sh_size = the DDR STATIC-ALLOCATION EXTENT (max offset+size over the StaticAlloc DDR windows — gqa's 8320; the no-DDR-alloc corpora keep 0). PERF: the gqa compile median 0.0481 s vs the reference's own 0.089 s (0.54x). GATES: rope + m4 + mnist + **gqa-rot** ALL FOUR full-blob byte gates IDENTICAL (the gqa gate FLIPS GREEN), the full suite 1072 green 0 failed (the zdec2 forms hold; shared-surface edits additive with ZDEC2 RECONCILE notes; zdec18's concurrent surface untouched), fmt clean, zeolite blob sha256 795525b2..c96 unchanged, goldens read-only, every cargo through scripts/build-sem.sh (docs/vpux-gqa17-report.md)
+
+## Stage 38-opt — OPTIMIZATION UNDER EQUIVALENCE (the compile-perf round)
+
+**LANDED (2026-12-02, worktree stage38-opt).** With 5/5 corpus
+entries byte-identical, the optimization pass: **−26.6% of the zdec2
+compile's vpux-instructions (2049.5M → 1505.3M per 2 runs, the
+deterministic callgrind metric — the host carried the concurrent
+sessions' load all session, wall-clock A/B unreliable), all five byte
+gates IDENTICAL after every commit, and the one-sided ≤1.2
+compile-perf gate PASSING ON EVERY ENTRY IN RELEASE: rope 0.045×, m4
+0.060×, mnist 0.052×, gqa 0.120×, zdec2 0.201× the reference's own
+medians (5-22× faster).** Full report: docs/vpux-opt38-report.md.
+
+- **THE PROFILE MAP** (tests/opt38_profile.rs — the complete no-threshold
+  per-pass profile + emit_blob, the zdec17 probe's 40% blind spot
+  closed): the #1 cost was the canonicalizer folder's content key —
+  `content_attr_of` re-hashed every dense const's FULL payload on
+  every canonicalizer iteration of every pass (23.4% of ALL
+  instructions); then the debug-profile ub_checks (~13%), the
+  scheduler/sparsify/folds (mirrors of the reference's own
+  algorithms), and try_fold's per-attempt dispatch String (46.8M).
+- **THE MEMO** (opt38 (1)): `IrContext::content_key_memo` — the
+  folder's content hash cached per const op, keyed by OpId. SOUND:
+  a const.Declare's `content` attr is creation-immutable (audited —
+  every stamp site targets a NEW op), OpIds are append-only, and the
+  memo returns the EXACT fnv1a value (the folder merges on key
+  equality ALONE, so the partition must be — and is — bit-identical).
+  −23.4%.
+- **THE DISPATCH** (opt38 (2)): try_fold's `FoldKind` Copy enum
+  replaces the per-attempt `name.clone()`+`to_string()` triple
+  (32,598 attempts). −4.1%.
+- **THE PROTOCOL** (opt38 (3)): docs/vpux-translation.md §7 — the
+  equivalence protocol for OUTPUT-CHANGING optimizations (class A/B/C
+  taxonomy; the `zeolite vpux-devdiff` device differential design —
+  seeded per-entry inputs, golden-first execution through our own
+  1:1 driver stack, bit-exact output comparison, determinism +
+  negative self-check controls; the section-level diff ledger; the
+  frozen invariants io.*/PlatformInfo/compatibility_string/ELF
+  container; the compiler-hash question). All stage38 optimizations
+  are class A; the differential harness is the recorded follow-up.
+- **THE HONEST FINDING on zdec2's "slower than the reference"**: a
+  measurement-profile artifact — the historical gates compare a
+  DEV-profile Rust build (13% pure ub_checks + 3-10× loop constants)
+  against the reference's -O2 C++ binary. Release-built, the same
+  code is 5× faster than the reference on zdec2 and 8-22× on the
+  rest. Recorded recommendation (not unilaterally changed): the perf
+  gates should pin --release. Debug zdec2 same-window 0.1626 → 0.1268
+  (bar 0.1236, inside the concurrent-load noise band — the flapping
+  gate measured 0.1268-0.2285 on the SAME binary).
+- **THE STRUCTURAL ANALYSIS** (the report's §e): where the arena IR
+  beats MLIR (no per-pass IR copies, no use-list pointer chasing,
+  cheap content interning — the release 5-22× is the arena, not
+  pass cleverness) and where it cannot (the worklist driver — our
+  bounded-fixpoint full walks are the recorded large-model lever,
+  byte-gate-policed; O(n) block insert/erase; native SIMD kernels
+  under -O2).
+- Gates: rope/m4/mnist/gqa/zdec2 FULL-BLOB IDENTICAL after every
+  commit; the full suite green (1081+; the debug-profile perf gates
+  flap with the concurrent sessions' load — load average 3-9 all
+  session); fmt clean; `zeolite blob` sha256
+  795525b2f699354495325f8232216045608c064dcd60e1f0627be7401ec46c96
+  unchanged; goldens read-only; every cargo through
+  scripts/build-sem.sh.
