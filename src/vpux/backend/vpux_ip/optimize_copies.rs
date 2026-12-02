@@ -44,18 +44,35 @@ impl Pass for OptimizeCopiesPass {
         // the greedy fixpoint (applyPatternsAndFoldGreedily)
         loop {
             let mut changed = false;
+            // a snapshot entry may be erased by an earlier sweep — the
+            // tombstone guard (the arena drops a detached op's
+            // operands/results; the stale-read the old leak masked was
+            // a latent bug: a later sweep could rewrite an ERASED copy)
+            let live = |ctx: &IrContext, o: OpId| {
+                let (idx, len) = (o.0 as usize, ctx.ops.len());
+                idx < len && ctx.ops[idx].block.is_some()
+            };
             let copies: Vec<OpId> = ctx
                 .walk_block(ctx.module_block())
                 .into_iter()
                 .filter(|&o| ctx.op(o).name == OpName::new("VPUIP", "Copy"))
                 .collect();
             for &c in &copies {
+                if !live(ctx, c) {
+                    continue;
+                }
                 changed |= remove_unused_copy_op(ctx, c);
             }
             for &c in &copies {
+                if !live(ctx, c) {
+                    continue;
+                }
                 changed |= copy_op_sequence(ctx, c)?;
             }
             for &c in &copies {
+                if !live(ctx, c) {
+                    continue;
+                }
                 changed |= cmx_to_cmx_copy(ctx, c)?;
             }
             let concats: Vec<OpId> = ctx
@@ -64,6 +81,9 @@ impl Pass for OptimizeCopiesPass {
                 .filter(|&o| ctx.op(o).name == OpName::new("VPUIP", "ConcatView"))
                 .collect();
             for &cv in &concats {
+                if !live(ctx, cv) {
+                    continue;
+                }
                 changed |= concat_view_with_copy(ctx, cv)?;
             }
             if !changed {

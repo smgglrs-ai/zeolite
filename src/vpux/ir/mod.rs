@@ -468,6 +468,21 @@ impl IrContext {
         if let Some(block) = self.ops[op.0 as usize].block.take() {
             self.blocks[block.0 as usize].ops.retain(|&o| o != op);
         }
+        // MEMORY HYGIENE (the stage41-ds5 mile-5 walk bound): a detached
+        // op is unreachable (liveness = block.is_some(), op_is_live) and
+        // its OpId is never reused — tombstone it (name/operands/
+        // results/attrs dropped; the const byte windows are the
+        // multi-MB half of a long pipeline's arena — without this every
+        // folded/replaced const leaks its window for the whole compile;
+        // the decompression chain's 2968 per-group slice consts pushed
+        // the walk past its 8-GB bound). Walk snapshots that still hold
+        // the OpId see the empty name and skip.
+        // drop ONLY the attribute payload (the multi-MB const byte
+        // windows — the walk's 8-GB bound); the name/operands/results
+        // stay for the stale readers the gqa blob gate proved
+        // load-bearing (a detached op's operand/result reads still
+        // resolve — see the mile-5 (3) post-mortem in the docs)
+        self.ops[op.0 as usize].attrs = Default::default();
     }
 
     fn erase_region(&mut self, region: RegionId) {

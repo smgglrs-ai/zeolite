@@ -299,6 +299,12 @@ fn unroll_dyn_deq_split_inputs(rw: &mut PatternRewriter, orig: OpId, axis: usize
     }
     let groups = input.len();
     let base_loc = rw.ctx.op(orig).loc.clone().unwrap_or_default();
+    if std::env::var("ZEOLITE_DEBUG_GREEDY_ROUNDS").is_ok() && groups > 100 {
+        eprintln!(
+            "unroll-dyn-deq: splitting {base_loc} into {groups} groups (input shape {:?}, axis {axis})",
+            rw.ctx.value(input_val).ty.shape.raw()
+        );
+    }
     let mut results = Vec::with_capacity(groups);
     for idx in 0..groups {
         let loc = format!("{base_loc}/slice_{idx}");
@@ -553,6 +559,156 @@ mod tests {
             a
         };
         assert_eq!(axes.len(), 1);
+    }
+
+    #[test]
+    fn merged_chain_unrolls_once() {
+        use crate::vpux::ir::types::{DimsOrder, ElemType, MemoryKind, Shape};
+        use crate::vpux::ir::Attribute;
+        use crate::vpux::ir::{OpBuilder, OpName};
+        use crate::vpux::passes::PassContext;
+        const DECLARE: fn() -> OpName = || OpName::new("const", "Declare");
+        fn ty(shape: &[i64], elem: ElemType) -> NdType {
+            NdType::new(
+                Shape(shape.to_vec()),
+                DimsOrder::from_num_dims(shape.len()),
+                elem,
+                MemoryKind::DDR,
+            )
+        }
+        let mut ctx = IrContext::default();
+        let mb = ctx.module_block();
+        let mut b = OpBuilder::new(&mut ctx);
+        let (_func, body) = b.create_with_body(OpName::new("func", "func"), vec![], vec![], mb);
+        // the merged qkv form: const [2048,12,128] si4, scale [2048,12,1] f16
+        let w = b.create(
+            DECLARE(),
+            vec![],
+            vec![ty(&[2048, 12, 128], ElemType::I4)],
+            body,
+        );
+        b.ctx().set_attr(
+            w,
+            "content_bytes",
+            Attribute::Bytes(vec![0u8; 2048 * 12 * 128 / 2]),
+        );
+        let s = b.create(
+            DECLARE(),
+            vec![],
+            vec![ty(&[2048, 12, 1], ElemType::F16)],
+            body,
+        );
+        b.ctx().set_attr(
+            s,
+            "content_bytes",
+            Attribute::Bytes(vec![0u8; 2048 * 12 * 2]),
+        );
+        let wv = b.ctx().op(w).results[0];
+        let sv = b.ctx().op(s).results[0];
+        let ddq = b.create(
+            DYNAMIC_DEQUANTIZE(),
+            vec![wv, sv],
+            vec![ty(&[2048, 12, 128], ElemType::F16)],
+            body,
+        );
+        b.ctx()
+            .set_attr(ddq, "dst_elem_type", Attribute::Str("f16".into()));
+        b.ctx()
+            .set_attr(ddq, "weights_import_dyn_dequant", Attribute::Unit);
+        let ddqv = b.ctx().op(ddq).results[0];
+        let ar = b.create(
+            AFFINE_RESHAPENAME(),
+            vec![ddqv],
+            vec![ty(&[2048, 1536], ElemType::F16)],
+            body,
+        );
+        // the substrate's dim_mapping is PER INPUT DIM (in0->[0],
+        // in1->[1], in2->[1] — the reference's [[0],[1],[1]])
+        b.ctx().set_attr(
+            ar,
+            "dim_mapping",
+            Attribute::StrArray(vec!["0".into(), "1".into(), "1".into()]),
+        );
+        b.ctx()
+            .set_attr(ar, "shape_value", Attribute::IntArray(vec![2048, 1536]));
+        let arv = b.ctx().op(ar).results[0];
+        let lhs = b.create(DECLARE(), vec![], vec![ty(&[1, 1536], ElemType::F16)], body);
+        b.ctx()
+            .set_attr(lhs, "content_bytes", Attribute::Bytes(vec![0u8; 1536 * 2]));
+        let lhsv = b.ctx().op(lhs).results[0];
+        let fc = b.create(
+            FULLY_CONNECTED(),
+            vec![lhsv, arv],
+            vec![ty(&[1, 2048], ElemType::F16)],
+            body,
+        );
+        let fcv = b.ctx().op(fc).results[0];
+        b.create(OpName::new("func", "return"), vec![fcv], vec![], body);
+
+        let mut pass = UnrollGroupQuantizePass;
+        pass.run(&mut ctx, &PassContext::default()).expect("runs");
+        let c1 = {
+            let mut ddq = 0;
+            let mut cat = 0;
+            for o in ctx.walk_block(body) {
+                let n = ctx.op(o).name.to_string();
+                if n == "IE.DynamicDequantize" {
+                    ddq += 1
+                }
+                if n == "IE.Concat" {
+                    cat += 1
+                }
+            }
+            (ddq, cat)
+        };
+        // the second application must be a NO-OP (convergence)
+        pass.run(&mut ctx, &PassContext::default()).expect("runs2");
+        let c2 = {
+            let mut ddq = 0;
+            let mut cat = 0;
+            for o in ctx.walk_block(body) {
+                let n = ctx.op(o).name.to_string();
+                if n == "IE.DynamicDequantize" {
+                    ddq += 1
+                }
+                if n == "IE.Concat" {
+                    cat += 1
+                }
+            }
+            (ddq, cat)
+        };
+        assert_eq!(
+            c1, c2,
+            "the second application must not grow the graph: {c1:?} -> {c2:?}"
+        );
+        let counts = |ctx: &IrContext| {
+            let mut ddq = 0;
+            let mut cat = 0;
+            let mut slc = 0;
+            let mut cst = 0;
+            for o in ctx.walk_block(body) {
+                let n = ctx.op(o).name.to_string();
+                if n == "IE.DynamicDequantize" {
+                    ddq += 1
+                }
+                if n == "IE.Concat" {
+                    cat += 1
+                }
+                if n == "IE.Slice" {
+                    slc += 1
+                }
+                if n == "const.Declare" {
+                    cst += 1
+                }
+            }
+            (ddq, cat, slc, cst)
+        };
+        let (ddq, cat, slc, cst) = counts(&ctx);
+        // 12 per-group DynDeqs, one Concat, slices folded to consts
+        assert_eq!(ddq, 12, "ddq");
+        assert_eq!(cat, 1, "concat");
+        assert_eq!(slc, 0, "slices folded: {slc}");
+        assert_eq!(cst, 25, "consts: 12 input + 12 scale + lhs = 25: {cst}");
     }
 
     /// findAxes over a [OC, G, 1] scale + [OC, G, 1] zp: two axes.

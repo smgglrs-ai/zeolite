@@ -103,6 +103,12 @@ impl Pass for OptimizeParallelCopiesPass {
                 .collect();
             let mut changed = false;
             for &c in &copies {
+                // the tombstone guard: an earlier iteration's rewrite can
+                // erase a snapshot entry (the arena drops a detached op's
+                // operands/results)
+                if ctx.op(c).block.is_none() {
+                    continue;
+                }
                 // :476-478 — a use-free result never matches
                 if ctx.users(ctx.op(c).results[0]).is_empty() {
                     continue;

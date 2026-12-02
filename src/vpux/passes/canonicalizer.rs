@@ -1769,7 +1769,14 @@ fn fold_const_slice(ctx: &mut IrContext, op: OpId) -> Option<ValueId> {
     // the strided gather (bounds-checked; the reference's geometry is
     // always in-bounds on real graphs)
     let first = &bytes[..width];
-    let is_splat = bytes.chunks_exact(width).all(|c| c == first);
+    // PERF (the stage41-ds5 mile-5 walk): the sub-byte widths land at
+    // width=1 where chunks_exact(1) pays an iterator per BYTE — the
+    // u8 scan vectorizes; the multi-byte widths keep the chunk form.
+    let is_splat = if width == 1 {
+        bytes[1..].iter().all(|&b| b == bytes[0])
+    } else {
+        bytes.chunks_exact(width).all(|c| c == first)
+    };
     let window: Vec<u8> = if is_splat {
         let mut w = Vec::with_capacity(count as usize * width);
         for _ in 0..count {
@@ -1786,27 +1793,85 @@ fn fold_const_slice(ctx: &mut IrContext, op: OpId) -> Option<ValueId> {
             strides[i] = strides[i + 1] * src_shape[i + 1];
         }
         let mut w = Vec::with_capacity(count as usize * width);
-        let mut idx = vec![0i64; sizes.len()];
-        'outer: loop {
-            let linear: i64 = offsets
-                .iter()
-                .zip(idx.iter())
-                .zip(strides.iter())
-                .map(|((&o, &i), &s)| (o + i) * s)
-                .sum();
-            if linear < 0 || (linear as usize + 1) * width > bytes.len() {
+        // PERF (the stage41-ds5 mile-5 walk): when the LAST dim is
+        // sliced in full, each outer index selects a CONTIGUOUS run of
+        // sizes[last] elements — gather runs (memcpy) instead of
+        // single elements. The decompression chain's 2968 per-group
+        // [OC,1,Gs] slices are exactly this shape (B's member-66 fold
+        // went from minutes to seconds).
+        let contiguous_tail = sizes.len() > 0
+            && sizes[sizes.len() - 1] == src_shape[src_shape.len() - 1]
+            && src_shape[src_shape.len() - 1] > 1;
+        if contiguous_tail {
+            // The run's bit geometry: a run for the outer multi-index I
+            // starts at element E = Σ (offsets[d]+I[d])·strides[d] and
+            // spans L = sizes[last] elements. BIT-EXACT for the packed
+            // sub-byte types too (si4: the [OC,1,Gs] group slices are
+            // Gs·4-bit = 64 B aligned blocks — the old element-indexed
+            // gather was byte-wrong for them; nobody read the garbage).
+            let bits = elem.bit_width() as i64;
+            let l = sizes[sizes.len() - 1];
+            if l * bits % 8 != 0 {
                 return None;
             }
-            let start = linear as usize * width;
-            w.extend_from_slice(&bytes[start..start + width]);
-            for d in (0..sizes.len()).rev() {
-                idx[d] += 1;
-                if idx[d] < sizes[d] {
-                    continue 'outer;
-                }
-                idx[d] = 0;
+            let run_bytes = (l * bits / 8) as usize;
+            let base_e: i64 = offsets
+                .iter()
+                .zip(strides.iter())
+                .map(|(&o, &s)| o * s)
+                .sum();
+            if base_e * bits % 8 != 0 {
+                return None;
             }
-            break;
+            let outer_sizes = &sizes[..sizes.len() - 1];
+            let mut idx = vec![0i64; outer_sizes.len()];
+            'runs: loop {
+                let e: i64 = base_e
+                    + idx
+                        .iter()
+                        .zip(strides.iter())
+                        .map(|(&i, &s)| i * s)
+                        .sum::<i64>();
+                if e < 0 || e * bits % 8 != 0 {
+                    return None;
+                }
+                let start = (e * bits / 8) as usize;
+                if start + run_bytes > bytes.len() {
+                    return None;
+                }
+                w.extend_from_slice(&bytes[start..start + run_bytes]);
+                for d in (0..outer_sizes.len()).rev() {
+                    idx[d] += 1;
+                    if idx[d] < outer_sizes[d] {
+                        continue 'runs;
+                    }
+                    idx[d] = 0;
+                }
+                break;
+            }
+        } else {
+            let mut idx = vec![0i64; sizes.len()];
+            'outer: loop {
+                let linear: i64 = offsets
+                    .iter()
+                    .zip(idx.iter())
+                    .zip(strides.iter())
+                    .map(|((&o, &i), &s)| (o + i) * s)
+                    .sum();
+                if linear < 0 || (linear as usize + 1) * width > bytes.len() {
+                    return None;
+                }
+                let start = linear as usize * width;
+                w.extend_from_slice(&bytes[start..start + width]);
+                for d in (0..sizes.len()).rev() {
+                    idx[d] += 1;
+                    if idx[d] < sizes[d] {
+                        continue 'outer;
+                    }
+                    idx[d] = 0;
+                }
+                break;
+            }
         }
         w
     };

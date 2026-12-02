@@ -68,6 +68,7 @@ pub mod group_query_attention_decomposition;
 pub mod ie;
 pub mod initial_low_precision_transformations;
 pub mod mem_permute_processing;
+pub mod merge_parallel_fully_connected;
 pub mod optimize_reorders;
 pub mod optimize_slice_expand;
 pub mod propagate_affine_reshape;

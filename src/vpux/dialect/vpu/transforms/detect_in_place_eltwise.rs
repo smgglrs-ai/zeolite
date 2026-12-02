@@ -466,6 +466,12 @@ mod tests {
                 vec![f16(vec![1, 64, 512, 512], nchw)],
                 body,
             );
+            // keep both live through the driver's local-DCE sweep (the
+            // arena drops a detached op's attrs — erase_op's memory
+            // hygiene; the assertions below read them afterwards)
+            let dv = b.ctx().op(decl).results[0];
+            let bv = b.ctx().op(big).results[0];
+            b.create(OpName::new("func", "return"), vec![dv, bv], vec![], body);
             (decl, big)
         };
 

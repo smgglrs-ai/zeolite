@@ -250,7 +250,8 @@ fn apply_patterns_greedily_impl(
     fold_on_entry: bool,
 ) -> Result<bool, String> {
     let mut changed_any = false;
-    for _ in 0..max_iterations {
+    let debug_rounds = std::env::var("ZEOLITE_DEBUG_GREEDY_ROUNDS").is_ok();
+    for round in 0..max_iterations {
         let relevant = collect_ops_for_patterns(ctx, block, &patterns);
         let changed = apply_patterns(ctx, &patterns, &relevant)?;
         if !changed && !fold_on_entry {
@@ -277,6 +278,19 @@ fn apply_patterns_greedily_impl(
         }
         if !changed && !folded {
             break;
+        }
+        if debug_rounds {
+            let ddq = ctx
+                .walk_block(block)
+                .into_iter()
+                .filter(|&o| {
+                    ctx.op(o).name == crate::vpux::ir::OpName::new("IE", "DynamicDequantize")
+                })
+                .count();
+            eprintln!(
+                "greedy round {round}: changed={changed} folded={folded} live_ops={} ddq={ddq}",
+                ctx.walk_block(block).len()
+            );
         }
         changed_any = true;
         run_local_dce(ctx, block);
