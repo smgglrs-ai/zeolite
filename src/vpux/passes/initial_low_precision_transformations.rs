@@ -230,7 +230,11 @@ fn is_on_weights_as_input_path(
             return false;
         };
         let un = ctx.op(user).name.clone();
-        if un == CONVOLUTION() || un == GROUP_CONVOLUTION() || un == MATMUL() || un == FULLY_CONNECTED() {
+        if un == CONVOLUTION()
+            || un == GROUP_CONVOLUTION()
+            || un == MATMUL()
+            || un == FULLY_CONNECTED()
+        {
             // must be the weights (operand 1) input
             return ctx.op(user).operands[1] == result_of(ctx, op);
         }
@@ -259,11 +263,7 @@ fn is_on_weights_as_input_path(
 
 /// fake_quantize_utils.cpp:188-207 `isOnWeightsPath`.
 #[allow(dead_code)]
-fn is_on_weights_path(
-    ctx: &IrContext,
-    op: OpId,
-    low_precision_type: Option<ElemType>,
-) -> bool {
+fn is_on_weights_path(ctx: &IrContext, op: OpId, low_precision_type: Option<ElemType>) -> bool {
     const MAX_CHAIN_LENGTH: usize = 8;
     let mut current = op;
     for _ in 0..MAX_CHAIN_LENGTH {
@@ -288,11 +288,7 @@ fn is_on_weights_path(
 
 impl WeightsDequantizeStructureInfo {
     /// :422-431 `create(Const::DeclareOp)`.
-    pub fn create_from_declare(
-        ctx: &IrContext,
-        orig: OpId,
-        op_user: Option<OpId>,
-    ) -> Option<Self> {
+    pub fn create_from_declare(ctx: &IrContext, orig: OpId, op_user: Option<OpId>) -> Option<Self> {
         let mut info = WeightsDequantizeStructureInfo {
             shift: None,
             scale: None,
@@ -305,11 +301,7 @@ impl WeightsDequantizeStructureInfo {
     }
 
     /// :433-442 `create(IE::ConvertOp)`.
-    pub fn create_from_convert(
-        ctx: &IrContext,
-        orig: OpId,
-        op_user: Option<OpId>,
-    ) -> Option<Self> {
+    pub fn create_from_convert(ctx: &IrContext, orig: OpId, op_user: Option<OpId>) -> Option<Self> {
         let mut info = WeightsDequantizeStructureInfo {
             shift: None,
             scale: None,
@@ -408,7 +400,8 @@ impl WeightsDequantizeStructureInfo {
         }
         // To avoid unwanted matching on WAI cases, check the weights
         // path when the weights are not const.
-        if !self.has_const_weights(ctx) && !is_on_weights_as_input_path(ctx, multiply, self.low_precision_type)
+        if !self.has_const_weights(ctx)
+            && !is_on_weights_as_input_path(ctx, multiply, self.low_precision_type)
         {
             return false;
         }
@@ -606,7 +599,12 @@ impl WeightsDequantizeStructureInfo {
             return out_shape.first().copied().unwrap_or(-1) <= DECODE_MAX_TOKEN_LENGTH;
         }
         if n == CONVOLUTION() {
-            let in_shape = ctx.value(ctx.op(last_op).operands[0]).ty.shape.raw().to_vec();
+            let in_shape = ctx
+                .value(ctx.op(last_op).operands[0])
+                .ty
+                .shape
+                .raw()
+                .to_vec();
             return in_shape.first().copied().unwrap_or(-1) == 1;
         }
         false
@@ -655,12 +653,7 @@ impl WeightsDequantizeStructureInfo {
             // outweigh the runtime dequant overhead.
             const K_MIN_TABLE_SIZE_FOR_I8: i64 = 32 * 1024 * 1024;
             let in_ty = ctx.value(self.input_value).ty.clone();
-            let table_bytes: i64 = in_ty
-                .shape
-                .raw()
-                .iter()
-                .map(|&d| d as i64)
-                .product::<i64>()
+            let table_bytes: i64 = in_ty.shape.raw().iter().map(|&d| d as i64).product::<i64>()
                 * (in_ty.elem_type.bit_width() as i64)
                 / 8;
             if table_bytes < K_MIN_TABLE_SIZE_FOR_I8 {
@@ -727,10 +720,8 @@ impl WeightsDequantizeStructureInfo {
         let count_non_trivial = |shape: &[i64]| shape.iter().filter(|&&d| d != 1).count() as i64;
         if let Some(scale_ty) = self.get_scale_type(ctx) {
             if let Some(shift_ty) = self.get_shift_type(ctx) {
-                if let Some(b) = broadcast_eltwise_shape(
-                    scale_ty.shape.raw(),
-                    shift_ty.shape.raw(),
-                ) {
+                if let Some(b) = broadcast_eltwise_shape(scale_ty.shape.raw(), shift_ty.shape.raw())
+                {
                     return count_non_trivial(&b);
                 }
                 return 0;
@@ -814,12 +805,7 @@ fn create_rank_aligned_zero_point(
         zp_elem,
         shift_ty.mem_kind,
     );
-    let new = rw.create_before(
-        shift_const,
-        DECLARE(),
-        vec![],
-        vec![new_ty],
-    );
+    let new = rw.create_before(shift_const, DECLARE(), vec![], vec![new_ty]);
     rw.ctx.op_mut(new).loc = Some(format!("{loc}.ddq_zp"));
     clone_const_payload(rw.ctx, new, shift_const);
     // CastElemType<zp_elem> over the shift's content: moveBuffer — the
@@ -859,7 +845,9 @@ fn create_implicit_unit_scale(
     let total: usize = new_ty.shape.raw().iter().map(|&d| d as usize).product();
     let one = match dst_type {
         ElemType::F32 => 1.0f32.to_le_bytes().to_vec(),
-        _ => crate::vpux::passes::convert_precision_to_fp::f32_to_f16_bits(1.0).to_le_bytes().to_vec(),
+        _ => crate::vpux::passes::convert_precision_to_fp::f32_to_f16_bits(1.0)
+            .to_le_bytes()
+            .to_vec(),
     };
     let bytes: Vec<u8> = one
         .repeat(total.max(1))
@@ -868,8 +856,10 @@ fn create_implicit_unit_scale(
         .collect();
     let new = rw.create_before(anchor, DECLARE(), vec![], vec![new_ty]);
     rw.ctx.op_mut(new).loc = Some(format!("{loc}.ddq_scale"));
-    rw.ctx.set_attr(new, "content", Attribute::Bytes(bytes.clone()));
-    rw.ctx.set_attr(new, "content_bytes", Attribute::Bytes(bytes));
+    rw.ctx
+        .set_attr(new, "content", Attribute::Bytes(bytes.clone()));
+    rw.ctx
+        .set_attr(new, "content_bytes", Attribute::Bytes(bytes));
     result_of(rw.ctx, new)
 }
 
@@ -931,7 +921,8 @@ fn finish_dynamic_dequantize_rewrite(
     let mark = wd_info.is_data_bound_pattern(rw.ctx)
         || !(zp_elem_type.is_integer() && zp_elem_type.bit_width() == 2);
     if mark {
-        rw.ctx.set_attr(dyn_deq, "weights_import_dyn_dequant", Attribute::Unit);
+        rw.ctx
+            .set_attr(dyn_deq, "weights_import_dyn_dequant", Attribute::Unit);
     }
 
     let ddq_result = result_of(rw.ctx, dyn_deq);
@@ -1066,7 +1057,8 @@ impl RewritePattern for WeightsDequantizeToDynamicDequantizeBlockArgumentRewrite
         if !is_supported_weights_elem_type(input_elem_type) {
             return Ok(false);
         }
-        if wd_info.get_dynamic_scale(rw.ctx).is_some() || wd_info.get_dynamic_shift(rw.ctx).is_some()
+        if wd_info.get_dynamic_scale(rw.ctx).is_some()
+            || wd_info.get_dynamic_shift(rw.ctx).is_some()
         {
             // Dynamic scale or shift; cannot produce compile-time DynDeq.
             return Ok(false);
@@ -1080,12 +1072,7 @@ impl RewritePattern for WeightsDequantizeToDynamicDequantizeBlockArgumentRewrite
             // Per-tensor or per-channel; handled by const rewriter.
             return Ok(false);
         }
-        finish_dynamic_dequantize_rewrite(
-            rw,
-            &wd_info,
-            rw.ctx.op(op).operands[0],
-            input_elem_type,
-        )
+        finish_dynamic_dequantize_rewrite(rw, &wd_info, rw.ctx.op(op).operands[0], input_elem_type)
     }
 }
 
@@ -1207,11 +1194,7 @@ fn initialize_pattern_ops(
 /// PerChannel (:271-298) shape gates — TRUE means a set-1 rewriter
 /// WOULD fire (the rewrite bodies are recorded gaps; the executor
 /// errors loudly).
-fn decompose_multi_zp_would_fire(
-    ctx: &IrContext,
-    orig: OpId,
-    front: OpName,
-) -> bool {
+fn decompose_multi_zp_would_fire(ctx: &IrContext, orig: OpId, front: OpName) -> bool {
     let wd_info = if front == CONVERT() {
         WeightsDequantizeStructureInfo::create_from_convert(ctx, orig, None)
     } else {
@@ -1221,7 +1204,9 @@ fn decompose_multi_zp_would_fire(
         return false;
     };
     let true_elem = get_true_elem_type(ctx, orig);
-    let is_i2 = true_elem.map(|t| t.is_integer() && t.bit_width() == 2).unwrap_or(false);
+    let is_i2 = true_elem
+        .map(|t| t.is_integer() && t.bit_width() == 2)
+        .unwrap_or(false);
 
     // PerChannel (Convert roots only) is gated FIRST in its
     // matchAndRewrite (:275-279) on the
@@ -1281,9 +1266,12 @@ fn consolidate_would_fire(ctx: &IrContext, orig: OpId, front: OpName) -> bool {
         }
         // :370-377 — the static/dynamic combination check.
         if wd_info.has_scale() && wd_info.has_shift() {
-            let ok = (wd_info.get_dynamic_scale(ctx).is_some() && wd_info.get_dynamic_shift(ctx).is_some())
-                || (wd_info.get_static_scale(ctx).is_some() && wd_info.get_static_shift(ctx).is_some())
-                || (wd_info.get_dynamic_scale(ctx).is_some() && wd_info.get_static_shift(ctx).is_some());
+            let ok = (wd_info.get_dynamic_scale(ctx).is_some()
+                && wd_info.get_dynamic_shift(ctx).is_some())
+                || (wd_info.get_static_scale(ctx).is_some()
+                    && wd_info.get_static_shift(ctx).is_some())
+                || (wd_info.get_dynamic_scale(ctx).is_some()
+                    && wd_info.get_static_shift(ctx).is_some());
             if !ok {
                 continue;
             }
@@ -1420,17 +1408,19 @@ impl Pass for InitialLowPrecisionTransformationsPipelineRewriterExecutorPass {
             // (getBenefitLevels(3)); set 2 is the translated arm.
             let mut set = PatternSet::new();
             set.add(Box::new(WeightsDequantizeToDynamicDequantizeConstRewriter)); // benefit 1
-            set.add(Box::new(WeightsDequantizeToDynamicDequantizeBlockArgumentRewriter)); // benefit 1
-            // kNoLimit (executor.cpp:64-67): "quantization-like
-            // patterns are converted to FQ. thus, we have to run
-            // forever until convergence" — the substrate's driver is a
-            // bounded fixpoint; 100 rounds is far past convergence for
-            // this set (the chain rewrite is strictly structure-removing).
-            // The fold-on-change driver variant: this executor sits at
-            // the PostImport canonicalizer's fold fixed point (both
-            // compilers' — the reference's own canonicalizer runs
-            // immediately before at pipelines.cpp:205-206), so a
-            // no-change round has nothing left to fold.
+            set.add(Box::new(
+                WeightsDequantizeToDynamicDequantizeBlockArgumentRewriter,
+            )); // benefit 1
+                // kNoLimit (executor.cpp:64-67): "quantization-like
+                // patterns are converted to FQ. thus, we have to run
+                // forever until convergence" — the substrate's driver is a
+                // bounded fixpoint; 100 rounds is far past convergence for
+                // this set (the chain rewrite is strictly structure-removing).
+                // The fold-on-change driver variant: this executor sits at
+                // the PostImport canonicalizer's fold fixed point (both
+                // compilers' — the reference's own canonicalizer runs
+                // immediately before at pipelines.cpp:205-206), so a
+                // no-change round has nothing left to fold.
             drivers::apply_patterns_greedily_fold_on_change(module, body, set, 100).map_err(
                 |e| PassError {
                     pass: PASS,
@@ -1470,21 +1460,45 @@ mod tests {
         let mut b = OpBuilder::new(&mut ctx);
         let (func, body) = b.create_with_body(OpName::new("func", "func"), vec![], vec![], mb);
 
-        let w = b.create(DECLARE(), vec![], vec![ty(&[8, 2, 16], ElemType::F16)], body);
-        b.ctx().set_attr(w, "content_bytes", Attribute::Bytes(vec![0u8; 64]));
-        b.ctx().set_attr(w, "storage_elem", Attribute::Str("i4".into()));
+        let w = b.create(
+            DECLARE(),
+            vec![],
+            vec![ty(&[8, 2, 16], ElemType::F16)],
+            body,
+        );
+        b.ctx()
+            .set_attr(w, "content_bytes", Attribute::Bytes(vec![0u8; 64]));
+        b.ctx()
+            .set_attr(w, "storage_elem", Attribute::Str("i4".into()));
         let s = b.create(DECLARE(), vec![], vec![ty(&[8, 2, 1], ElemType::F16)], body);
-        b.ctx().set_attr(s, "content_bytes", Attribute::Bytes(vec![0u8; 16]));
+        b.ctx()
+            .set_attr(s, "content_bytes", Attribute::Bytes(vec![0u8; 16]));
         let wv = b.ctx().op(w).results[0];
         let sv = b.ctx().op(s).results[0];
-        let m = b.create(MULTIPLY(), vec![wv, sv], vec![ty(&[8, 2, 16], ElemType::F16)], body);
+        let m = b.create(
+            MULTIPLY(),
+            vec![wv, sv],
+            vec![ty(&[8, 2, 16], ElemType::F16)],
+            body,
+        );
         let mv = b.ctx().op(m).results[0];
-        let ar = b.create(AFFINE_RESHAPENAME(), vec![mv], vec![ty(&[8, 32], ElemType::F16)], body);
+        let ar = b.create(
+            AFFINE_RESHAPENAME(),
+            vec![mv],
+            vec![ty(&[8, 32], ElemType::F16)],
+            body,
+        );
         let arv = b.ctx().op(ar).results[0];
         let lhs = b.create(DECLARE(), vec![], vec![ty(&[1, 32], ElemType::F16)], body);
-        b.ctx().set_attr(lhs, "content_bytes", Attribute::Bytes(vec![0u8; 32]));
+        b.ctx()
+            .set_attr(lhs, "content_bytes", Attribute::Bytes(vec![0u8; 32]));
         let lhsv = b.ctx().op(lhs).results[0];
-        let mm = b.create(MATMUL(), vec![lhsv, arv], vec![ty(&[1, 8], ElemType::F16)], body);
+        let mm = b.create(
+            MATMUL(),
+            vec![lhsv, arv],
+            vec![ty(&[1, 8], ElemType::F16)],
+            body,
+        );
         let mmv = b.ctx().op(mm).results[0];
         b.create(OpName::new("func", "return"), vec![mmv], vec![], body);
 
@@ -1502,12 +1516,24 @@ mod tests {
         // and the AffineReshape are cleaned up (the raw declare and the
         // scale const remain).
         assert_eq!(
-            names.iter().filter(|n| n.as_str() == "IE.DynamicDequantize").count(),
+            names
+                .iter()
+                .filter(|n| n.as_str() == "IE.DynamicDequantize")
+                .count(),
             1,
             "one DynamicDequantize: {names:?}"
         );
-        assert_eq!(names.iter().filter(|n| n.as_str() == "IE.Multiply").count(), 0);
-        assert_eq!(names.iter().filter(|n| n.as_str() == "const.Declare").count(), 3);
+        assert_eq!(
+            names.iter().filter(|n| n.as_str() == "IE.Multiply").count(),
+            0
+        );
+        assert_eq!(
+            names
+                .iter()
+                .filter(|n| n.as_str() == "const.Declare")
+                .count(),
+            3
+        );
         let ddq = ctx
             .walk_block(body)
             .into_iter()
@@ -1517,7 +1543,10 @@ mod tests {
         // the raw declare is re-typed at the base element
         let raw = ctx.defining_op(ctx.op(ddq).operands[0]).unwrap();
         assert_eq!(ctx.value(ctx.op(raw).results[0]).ty.elem_type, ElemType::I4);
-        assert_eq!(ctx.value(ctx.op(raw).results[0]).ty.shape.raw(), &[8, 2, 16]);
+        assert_eq!(
+            ctx.value(ctx.op(raw).results[0]).ty.shape.raw(),
+            &[8, 2, 16]
+        );
         // the MatMul now consumes the DynDeq result (through the
         // surviving AffineReshape)
         assert_eq!(ctx.users(ctx.op(ddq).results[0]).len(), 1);
@@ -1535,18 +1564,32 @@ mod tests {
         let (_func, body) = b.create_with_body(OpName::new("func", "func"), vec![], vec![], mb);
 
         let w = b.create(DECLARE(), vec![], vec![ty(&[8, 4], ElemType::F16)], body);
-        b.ctx().set_attr(w, "content_bytes", Attribute::Bytes(vec![0u8; 16]));
-        b.ctx().set_attr(w, "storage_elem", Attribute::Str("u8".into()));
+        b.ctx()
+            .set_attr(w, "content_bytes", Attribute::Bytes(vec![0u8; 16]));
+        b.ctx()
+            .set_attr(w, "storage_elem", Attribute::Str("u8".into()));
         let zp = b.create(DECLARE(), vec![], vec![ty(&[8, 1], ElemType::F16)], body);
-        b.ctx().set_attr(zp, "content_bytes", Attribute::Bytes(vec![0u8; 8]));
+        b.ctx()
+            .set_attr(zp, "content_bytes", Attribute::Bytes(vec![0u8; 8]));
         let wv = b.ctx().op(w).results[0];
         let zpv = b.ctx().op(zp).results[0];
-        let sub = b.create(SUBTRACT(), vec![wv, zpv], vec![ty(&[8, 4], ElemType::F16)], body);
+        let sub = b.create(
+            SUBTRACT(),
+            vec![wv, zpv],
+            vec![ty(&[8, 4], ElemType::F16)],
+            body,
+        );
         let subv = b.ctx().op(sub).results[0];
         let lhs = b.create(DECLARE(), vec![], vec![ty(&[1, 4], ElemType::F16)], body);
-        b.ctx().set_attr(lhs, "content_bytes", Attribute::Bytes(vec![0u8; 4]));
+        b.ctx()
+            .set_attr(lhs, "content_bytes", Attribute::Bytes(vec![0u8; 4]));
         let lhsv = b.ctx().op(lhs).results[0];
-        let mm = b.create(MATMUL(), vec![lhsv, subv], vec![ty(&[1, 8], ElemType::F16)], body);
+        let mm = b.create(
+            MATMUL(),
+            vec![lhsv, subv],
+            vec![ty(&[1, 8], ElemType::F16)],
+            body,
+        );
         let mmv = b.ctx().op(mm).results[0];
         b.create(OpName::new("func", "return"), vec![mmv], vec![], body);
 
@@ -1562,7 +1605,10 @@ mod tests {
         // operands: raw weights, unit scale, rank-aligned zp
         assert_eq!(ctx.op(ddq).operands.len(), 3);
         let zp_op = ctx.defining_op(ctx.op(ddq).operands[2]).unwrap();
-        assert_eq!(ctx.value(ctx.op(zp_op).results[0]).ty.elem_type, ElemType::U8);
+        assert_eq!(
+            ctx.value(ctx.op(zp_op).results[0]).ty.elem_type,
+            ElemType::U8
+        );
         assert_eq!(ctx.value(ctx.op(zp_op).results[0]).ty.shape.raw(), &[8, 1]);
         assert_eq!(
             ctx.get_attr(zp_op, "storage_elem").and_then(|a| a.as_str()),
@@ -1571,7 +1617,10 @@ mod tests {
         );
         let scale_op = ctx.defining_op(ctx.op(ddq).operands[1]).unwrap();
         // per-output-channel splat-1.0 shape [OC, 1]
-        assert_eq!(ctx.value(ctx.op(scale_op).results[0]).ty.shape.raw(), &[8, 1]);
+        assert_eq!(
+            ctx.value(ctx.op(scale_op).results[0]).ty.shape.raw(),
+            &[8, 1]
+        );
     }
 
     /// An unsupported base element (f32 base, f16 result — a plain
@@ -1583,13 +1632,21 @@ mod tests {
         let mut b = OpBuilder::new(&mut ctx);
         let (_func, body) = b.create_with_body(OpName::new("func", "func"), vec![], vec![], mb);
         let w = b.create(DECLARE(), vec![], vec![ty(&[4, 4], ElemType::F16)], body);
-        b.ctx().set_attr(w, "content_bytes", Attribute::Bytes(vec![0u8; 32]));
-        b.ctx().set_attr(w, "storage_elem", Attribute::Str("f32".into()));
+        b.ctx()
+            .set_attr(w, "content_bytes", Attribute::Bytes(vec![0u8; 32]));
+        b.ctx()
+            .set_attr(w, "storage_elem", Attribute::Str("f32".into()));
         let s = b.create(DECLARE(), vec![], vec![ty(&[4, 1], ElemType::F16)], body);
-        b.ctx().set_attr(s, "content_bytes", Attribute::Bytes(vec![0u8; 8]));
+        b.ctx()
+            .set_attr(s, "content_bytes", Attribute::Bytes(vec![0u8; 8]));
         let wv = b.ctx().op(w).results[0];
         let sv = b.ctx().op(s).results[0];
-        let m = b.create(MULTIPLY(), vec![wv, sv], vec![ty(&[4, 4], ElemType::F16)], body);
+        let m = b.create(
+            MULTIPLY(),
+            vec![wv, sv],
+            vec![ty(&[4, 4], ElemType::F16)],
+            body,
+        );
         let mv = b.ctx().op(m).results[0];
         b.create(OpName::new("func", "return"), vec![mv], vec![], body);
 

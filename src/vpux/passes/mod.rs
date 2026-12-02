@@ -66,6 +66,7 @@ pub mod fuse_scale;
 // the axis-0 form (new module)
 pub mod group_query_attention_decomposition;
 pub mod ie;
+pub mod initial_low_precision_transformations;
 pub mod mem_permute_processing;
 pub mod optimize_reorders;
 pub mod optimize_slice_expand;
@@ -78,8 +79,8 @@ pub mod swap_convert_with_sw_op;
 pub mod swap_operations;
 pub mod swap_view_op_and_clamp;
 pub mod transpose_to_permute_cast;
-pub mod initial_low_precision_transformations;
 pub mod unroll_fully_connected;
+pub mod unroll_group_quantize;
 // MNIST2 RECONCILE: the net-user-type boundary restoration (IE member
 // 90 — the mnist input/output Convert pair's owner)
 pub mod use_user_precision;

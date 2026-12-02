@@ -1150,9 +1150,10 @@ fn pinned_pipeline_reaches_the_recorded_gaps_in_order() {
     // operations at BOTH pinned sites) = 61; MILE-3 DSIE2: + FuseRMSNorm
     // (member 22, the RMS quartet fusion) = 62; MILE-4 DS4: + Unroll
     // FullyConnected (the ov_ext int4 K-split decompression builder) = 63;
-// MILE-5 DSIE (A): + the initial-low-precision rewriter executor (the
-// root owner of the decompression chain) = 64
-    assert_eq!(translated, 64, "the translated subset shrank"); // the pinned prefix order (NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198)
+    // MILE-5 DSIE (A): + the initial-low-precision rewriter executor (the
+    // root owner of the decompression chain) = 64; MILE-5 DSIE (B): +
+    // unroll-group-quantize (the per-group DynDeq split) = 65
+    assert_eq!(translated, 65, "the translated subset shrank"); // the pinned prefix order (NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198)
     assert_eq!(
         &names[..4],
         &[

@@ -1497,7 +1497,9 @@ fn stamp_folded_cast_storage(
     let out_elem = out_ty.elem_type;
     let is_int_to_float = in_elem.is_integer() && out_elem.is_float();
     if in_elem != out_elem
-        && ((in_elem.is_float() && out_elem.is_float() && in_elem.bit_width() > out_elem.bit_width())
+        && ((in_elem.is_float()
+            && out_elem.is_float()
+            && in_elem.bit_width() > out_elem.bit_width())
             || is_int_to_float)
     {
         ctx.set_attr(

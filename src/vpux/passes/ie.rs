@@ -901,10 +901,20 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
     for (id, cite) in [
         ("IE.merge-parallel-fully-connected", "dialect/IE/transforms/passes/merge_parallel_fully_connected.cpp"),
         ("IE.convert-dq-raw-data-type-to-quantized", "dialect/IE/transforms/passes/convert_dynamic_dequantize_raw_data_type_to_quantized.cpp"),
-        ("IE.unroll-group-quantize", "dialect/IE/transforms/passes/unroll_group_quantize.cpp"),
     ] {
         v.push(gap(id, cite));
     }
+    // MILE-5 DSIE (B): TRANSLATED — the per-group DynDeq split
+    // (UnrollDynamicDequantize, the [OC,G,Gs] weights-import DynDeq ->
+    // G per-group [OC,1,Gs] DynDeqs + Concat on the group axis — the
+    // isReshapeOnly rhs form unroll-fully-connected matches). The
+    // FakeQuantize arm is translated against the shared base (no FQ in
+    // any pinned corpus graph). 112 chains fire on the LLM graph (84x12
+    // + 28x70 = 2968 per-group DynDeqs); the two 2-D chains (lm_head,
+    // embed_tokens) decline at the single-axis gate.
+    v.push(pass(
+        crate::vpux::passes::unroll_group_quantize::UnrollGroupQuantizePass,
+    ));
     // THE ov_ext int4 K-SPLIT DECOMPRESSION BUILDER (stage41-ds4 mile-4):
     // the GPTQ unroll — every group-quantized FullyConnected becomes the
     // per-quant-group slice-FC + Concat + ReduceSum chain (the exit
