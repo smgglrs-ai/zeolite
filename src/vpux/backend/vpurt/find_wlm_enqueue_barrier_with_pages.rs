@@ -142,9 +142,29 @@ impl Pass for FindWlmEnqueueBarrierWithPagesPass {
             // isFifoPerShaveEngineEnabled is false (the NPU40XX
             // default) — the compiler cannot assume two SHV tasks
             // share an engine.
+            // GQA17: the handler's getTaskQueueType (:344-353) FALLS
+            // BACK to the direct per-op computation when the
+            // BarrierInfo map does not cover the kind — with
+            // fifo-per-shave-engine off the map holds only
+            // DMA/DPU, so SW tasks must be re-derived as SHAVE_ACT
+            // (the map lookup alone returns UNKNOWN and collapses
+            // every SHV task onto one queue — the golden legalizes
+            // the enqueue barrier onto EVERY boundary SHV task, ours
+            // only onto the queue's last one).
             let fifo_per_shave_engine = false;
             let explicit_fifo = |t: usize| {
-                let q = barrier_info.get_task_queue_type(t);
+                let mapped = barrier_info.get_task_queue_type(t);
+                let q = if barrier_info.is_task_queue_type_initialized(mapped) {
+                    mapped
+                } else {
+                    let task_op = barrier_info.get_task_op_at_index(module, t);
+                    crate::vpux::core::barrier_info::get_task_queue_type(
+                        module,
+                        task_op,
+                        false,
+                        barrier_info.queue_config.num_tiles,
+                    )
+                };
                 if fifo_per_shave_engine || q.exec_kind != ExecutorKind::SHAVE_ACT {
                     q
                 } else {

@@ -166,6 +166,331 @@ fn gqa17_final_barrier_graph() {
     }
 }
 
+/// All tasks with their wlmPage attr — the page/chain-grouping hunt
+/// (the invocation next-pointers + the DPU variant chain).
+#[test]
+fn gqa17_task_pages() {
+    let ctx = final_ctx();
+    let body = func_bodies(&ctx).into_iter().next().unwrap();
+    for o in ctx.block(body).ops.clone() {
+        let d = ctx.op(o);
+        if !(d.name.dialect == "VPURT" && d.name.op == "Task") {
+            continue;
+        }
+        let page = ctx
+            .get_attr(o, "wlmPage")
+            .and_then(|a| a.as_int())
+            .unwrap_or(-1);
+        let inner = {
+            let b = ctx.exec_body_block(o);
+            ctx.block(b).ops[0]
+        };
+        let iname = format!("{}.{}", ctx.op(inner).name.dialect, ctx.op(inner).name.op);
+        let iloc = ctx.op(inner).loc.clone().unwrap_or_default();
+        println!("PAGE {page:2} {iname:22} {iloc}");
+    }
+}
+
+/// The wait-operand DUPLICATION check — a task whose wait list carries
+/// the same (merged) ConfigureBarrier twice (finalizeBarriersLegal
+/// ization counts per OPERAND, not per task).
+#[test]
+fn gqa17_duplicate_wait_operands() {
+    let ctx = final_ctx();
+    let body = func_bodies(&ctx).into_iter().next().unwrap();
+    for o in ctx.block(body).ops.clone() {
+        let d = ctx.op(o);
+        if !(d.name.dialect == "VPURT" && d.name.op == "Task") {
+            continue;
+        }
+        let seg = ctx
+            .get_attr(o, "operandSegmentSizes")
+            .and_then(|a| a.as_int_array())
+            .map(|a| a.to_vec())
+            .unwrap_or_default();
+        let nw = seg.first().copied().unwrap_or(0) as usize;
+        let ops = ctx.op(o).operands.clone();
+        // count duplicate barrier values in the wait segment
+        let mut seen = std::collections::HashMap::new();
+        for &v in &ops[..nw] {
+            if let Some(p) = ctx.defining_op(v) {
+                *seen.entry(p).or_insert(0) += 1;
+            }
+        }
+        let dups: Vec<_> = seen.iter().filter(|(_, &c)| c > 1).collect();
+        if !dups.is_empty() {
+            let inner = {
+                let b = ctx.exec_body_block(o);
+                ctx.block(b).ops[0]
+            };
+            let iname = format!("{}.{}", ctx.op(inner).name.dialect, ctx.op(inner).name.op);
+            let iloc = ctx.op(inner).loc.clone().unwrap_or_default();
+            let total: usize = dups.iter().map(|(_, &c)| c).sum();
+            println!("DUPWAIT {iname:22} {iloc:52} n_dup_kinds={} total_extra={}", dups.len(), total - dups.len());
+        }
+    }
+}
+
+/// The enqueue-legalization bisect: the vert tiles' wait sets before
+/// and after OUR FindWlmEnqueueBarrierWithPages (the missing pid-15
+/// wait on verttile_0 — the golden's addConsumer of page-1's first
+/// barrier to the page-1 boundary tasks).
+#[test]
+fn gqa17_enqueue_legalization_bisect() {
+    use zeolite::vpux::backend::npu40xx::pipelines::{
+        build_vpuip_default_hw_pipeline_40xx, Arch40xxDefaultHwOptions,
+    };
+    let mut ctx = final_ctx_pre_tail();
+    let pc = PassContext::default();
+    let entries = build_vpuip_default_hw_pipeline_40xx(&Arch40xxDefaultHwOptions::default());
+    let dump = |tag: &str, ctx: &zeolite::vpux::ir::IrContext| {
+        let body = func_bodies(ctx).into_iter().next().unwrap();
+        for o in ctx.block(body).ops.clone() {
+            let d = ctx.op(o);
+            if !(d.name.dialect == "VPURT" && d.name.op == "Task") {
+                continue;
+            }
+            let inner = {
+                let b = ctx.exec_body_block(o);
+                ctx.block(b).ops[0]
+            };
+            let iloc = ctx.op(inner).loc.clone().unwrap_or_default();
+            if !iloc.contains("vert") {
+                continue;
+            }
+            let seg = ctx
+                .get_attr(o, "operandSegmentSizes")
+                .and_then(|a| a.as_int_array())
+                .map(|a| a.to_vec())
+                .unwrap_or_default();
+            let nw = seg.first().copied().unwrap_or(0) as usize;
+            let ops = ctx.op(o).operands.clone();
+            let pids: Vec<i64> = ops[..nw]
+                .iter()
+                .map(|&v| {
+                    ctx.defining_op(v)
+                        .and_then(|p| ctx.get_attr(p, "id").and_then(|a| a.as_int()))
+                        .unwrap_or(-1)
+                })
+                .collect();
+            let page = ctx
+                .get_attr(o, "wlmPage")
+                .and_then(|a| a.as_int())
+                .unwrap_or(-1);
+            println!("{tag} {iloc:48} page={page} waits={pids:?}");
+        }
+    };
+    for mut e in entries {
+        let name = e.name().to_string();
+        if name.contains("FindWlmEnqueueBarrierWithPages") {
+            dump("BEFORE", &ctx);
+            // replicate the boundary computation (the pass's own model)
+            {
+                let mut bi = zeolite::vpux::core::barrier_info::BarrierInfo::new(
+                    &mut ctx,
+                    zeolite::vpux::ir::OpId(0),
+                );
+                bi.build_task_queue_type_map(&ctx);
+                let nb = bi.get_num_of_barrier_ops();
+                let b2p: Vec<usize> = (0..nb)
+                    .map(|b| {
+                        let op = bi.get_barrier_op_at_index(b);
+                        ctx.get_attr(op, "wlmPage")
+                            .and_then(|a| a.as_int())
+                            .map(|p| p as usize)
+                            .unwrap_or(0)
+                    })
+                    .collect();
+                let nt = bi.get_num_of_tasks();
+                let mut first_bp: Vec<usize> = vec![0; 4];
+                for (b, &p) in b2p.iter().enumerate() {
+                    if p > 0 && first_bp[p] == 0 {
+                        first_bp[p] = b;
+                    }
+                }
+                println!("REPL first_barrier_in_page={first_bp:?}");
+                let mut m: std::collections::BTreeMap<
+                    (usize, zeolite::vpux::core::barrier_info::TaskQueueType),
+                    (usize, usize),
+                > = Default::default();
+                for t in 0..nt {
+                    let tp = bi
+                        .get_task_op_at_index(&ctx, t);
+                    let page = ctx
+                        .get_attr(tp, "wlmPage")
+                        .and_then(|a| a.as_int())
+                        .unwrap_or(0) as usize;
+                    let q = bi.get_task_queue_type(t);
+                    let q = if q.exec_kind != zeolite::vpux::core::execution_group_analysis::ExecutorKind::SHAVE_ACT {
+                        q
+                    } else {
+                        zeolite::vpux::core::barrier_info::TaskQueueType::new(q.exec_kind, t as i64)
+                    };
+                    if page == 1 {
+                        let inner = {
+                            let b = ctx.exec_body_block(tp);
+                            ctx.block(b).ops[0]
+                        };
+                        println!(
+                            "REPLQ t={t} {}/{} q={:?} id={} q2id={}",
+                            ctx.op(inner).name.dialect,
+                            ctx.op(inner).name.op,
+                            q.exec_kind,
+                            bi.get_task_queue_type(t).id,
+                            q.id
+                        );
+                    }
+                    let w = bi.get_wait_barriers(t).clone();
+                    let u = bi.get_update_barriers(t).clone();
+                    if w.is_empty() && u.is_empty() {
+                        continue;
+                    }
+                    match m.entry((page, q)) {
+                        std::collections::btree_map::Entry::Vacant(v) => {
+                            if u.iter().all(|&b| b2p[b] == page) {
+                                continue;
+                            }
+                            v.insert((t, t));
+                        }
+                        std::collections::btree_map::Entry::Occupied(mut e2) => {
+                            if t < e2.get().1 {
+                                continue;
+                            }
+                            e2.get_mut().1 = t;
+                        }
+                    }
+                }
+                let page1: Vec<(usize, usize)> = m
+                    .iter()
+                    .filter(|((p, _), _)| *p == 1)
+                    .map(|(_, &(f, l))| (f, l))
+                    .collect();
+                println!("REPL page-1 boundary (first,last) pairs: {page1:?}");
+                for &(f, l) in &page1 {
+                    for t in [f, l] {
+                        let op = bi.get_task_op_at_index(&ctx, t);
+                        let inner = {
+                            let b = ctx.exec_body_block(op);
+                            ctx.block(b).ops[0]
+                        };
+                        println!(
+                            "REPL   task {t} = {}.{} {}",
+                            ctx.op(inner).name.dialect,
+                            ctx.op(inner).name.op,
+                            ctx.op(inner).loc.clone().unwrap_or_default()
+                        );
+                    }
+                }
+            }
+            e.run(&mut ctx, &pc).unwrap();
+            dump("AFTER ", &ctx);
+            break;
+        }
+        let _ = e.run(&mut ctx, &pc);
+    }
+}
+
+fn final_ctx_pre_tail() -> zeolite::vpux::ir::IrContext {
+    let dir = corpus_dir().join("corpus");
+    let xml = std::fs::read(dir.join("zattn-gqa-rot.xml")).unwrap();
+    let bin = std::fs::read(dir.join("zattn-gqa-rot.bin")).unwrap();
+    let model = read_model(&xml, &bin).unwrap();
+    let module = import_network(&model, &ImportNetworkConfig::default()).unwrap();
+    let mut ctx = module.to_substrate();
+    let pc = PassContext::default();
+    for (_n, mut s) in gqa_stages::stages() {
+        s.run(&mut ctx, &pc).unwrap();
+    }
+    ConvertLayers2VPUPass.run(&mut ctx, &pc).unwrap();
+    CanonicalizerPass.run(&mut ctx, &pc).unwrap();
+    for mut e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
+        let _ = e.run(&mut ctx, &pc);
+    }
+    OneShotBufferizeVPU2VPUIPPass.run(&mut ctx, &pc).unwrap();
+    AddBuffersForNetResultsPass::default().run(&mut ctx, &pc).unwrap();
+    CanonicalizerPass.run(&mut ctx, &pc).unwrap();
+    ctx
+}
+
+/// The per-ConfigureBarrier consumer census WITH the DPUInvariant
+/// multi-hit rule (getBarrierHitsCount: the invariant hits each waited
+/// barrier once per associated DPUVariant — ops_interfaces.td:50-56).
+#[test]
+fn gqa17_barrier_census_hits() {
+    let ctx = final_ctx();
+    let body = func_bodies(&ctx).into_iter().next().unwrap();
+    // per task: the (wait, update) segments with the emitter's default
+    let seg_of = |t: zeolite::vpux::ir::OpId| -> (usize, usize) {
+        let n = ctx.op(t).operands.len();
+        let seg = ctx
+            .get_attr(t, "operandSegmentSizes")
+            .and_then(|a| a.as_int_array())
+            .map(|a| a.to_vec())
+            .unwrap_or_else(|| vec![0, n as i64]);
+        (seg[0] as usize, seg[1] as usize)
+    };
+    let mut bid = 0usize;
+    for o in ctx.block(body).ops.clone() {
+        let d = ctx.op(o);
+        if !(d.name.dialect == "VPURT" && d.name.op == "ConfigureBarrier") {
+            continue;
+        }
+        let pid = ctx.get_attr(o, "id").and_then(|a| a.as_int()).unwrap_or(-1);
+        let bar = d.results[0];
+        let mut lines = vec![];
+        let (mut producers, mut consumers) = (0u16, 0u16);
+        for u in ctx.users(bar) {
+            if !is_task(&ctx, u) {
+                continue;
+            }
+            let (nw, nu) = seg_of(u);
+            let ops = ctx.op(u).operands.clone();
+            let waits = ops[..nw].contains(&bar);
+            let ups = ops[nw..nw + nu].contains(&bar);
+            if !waits && !ups {
+                continue;
+            }
+            let inner = {
+                let b = ctx.exec_body_block(u);
+                ctx.block(b).ops[0]
+            };
+            let iname = format!("{}.{}", ctx.op(inner).name.dialect, ctx.op(inner).name.op);
+            let iloc = ctx.op(inner).loc.clone().unwrap_or_default();
+            // the DPUInvariant multi-hit: the NCE task's DPUTask count
+            let mut hits = 1u16;
+            if iname == "VPUIP.NCEClusterTask" {
+                let mut ndpu = 0usize;
+                for &r in &ctx.op(inner).regions {
+                    for &b2 in &ctx.region(r).blocks.clone() {
+                        for &sub in &ctx.block(b2).ops.clone() {
+                            if ctx.op(sub).name.dialect == "VPUIP"
+                                && ctx.op(sub).name.op == "DPUTask"
+                            {
+                                ndpu += 1;
+                            }
+                        }
+                    }
+                }
+                hits = ndpu.max(1) as u16;
+            }
+            if waits {
+                consumers += hits;
+            }
+            if ups {
+                producers += hits;
+            }
+            lines.push(format!(
+                "   T {iname:22} {iloc:52} waits={waits} ups={ups} hits={hits}"
+            ));
+        }
+        println!("CBAR[{bid:2}] pid={pid:3} p={producers} c={consumers}");
+        for l in lines {
+            println!("{l}");
+        }
+        bid += 1;
+    }
+}
+
 /// The users of the pid-15 ConfigureBarrier(s) — the missing
 /// consumer-count hunt (golden c=4 vs our c=3).
 #[test]

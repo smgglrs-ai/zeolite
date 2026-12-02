@@ -2707,6 +2707,75 @@ fn emit_act_kernel_invocations(
     let mut data = Vec::with_capacity(shv_tasks.len() * 96);
     let mut relas = Vec::new();
     let locations = super::task_locations::TaskLocations::resolve(ctx);
+    // GQA17: next_aki_wl_addr — the SHV enqueue-run round-robin chains.
+    // kernel_invocation_rewriter.cpp's findNextInvocationSymRef: the
+    // invocation's next link = the next op (within 2) whose taskLink
+    // points back at it — the WLM's two-per-run fifo chains
+    // (linkToPreviousTask over the round-robin fifo assignment,
+    // add_enqueue_ops.cpp). Within one enqueue run (build_work_items'
+    // WiRun — the maximal same-enqueueBarrier group on the SHV queue)
+    // the members alternate the two fifos, so entry at run position p
+    // links to the member at p+2 — the resolved LOCATION address of
+    // that member's invocation slot (the relocation target,
+    // act_kernel_invo.cpp:87-91); run tails and singletons carry 0
+    // (dump-pinned on the golden: run [inv0..inv10] chains
+    // 0->2->4->6->8->10 and 1->3->5->7->9, run [inv11..inv17] chains
+    // 11->13->15->17 and 12->14->16, run [inv18,inv19] is all tails).
+    let next_aki_of = {
+        // the SHV enqueue runs: per queue, maximal consecutive
+        // same-enqueue-barrier groups (the work-item run model)
+        let mut queues: std::collections::BTreeMap<
+            crate::vpux::core::barrier_info::TaskQueueType,
+            Vec<OpId>,
+        > = Default::default();
+        for &t in shv_tasks {
+            queues
+                .entry(crate::vpux::core::barrier_info::get_task_queue_type(
+                    ctx, t, false, 1,
+                ))
+                .or_default()
+                .push(t);
+        }
+        let enq_of = |t: OpId| -> Option<OpId> {
+            ctx.get_attr(t, crate::vpux::backend::vpurt::TASK_ENQUEUE_BARRIER)
+                .and_then(|a| a.as_int())
+                .map(|v| OpId(v as u32))
+        };
+        // task -> the next-chain target's resolved invocation-slot
+        // address (the member 2 run-positions on)
+        let mut next_addr: std::collections::HashMap<OpId, u32> = Default::default();
+        for q_tasks in queues.values() {
+            let mut run: Vec<OpId> = Vec::new();
+            let mut run_bar: Option<Option<OpId>> = None;
+            let mut flush = |run: &mut Vec<OpId>, next_addr: &mut std::collections::HashMap<OpId, u32>| {
+                for (p, &m) in run.iter().enumerate() {
+                    if let Some(&nxt) = run.get(p + 2) {
+                        if let Some(&a) = locations.location.get(&(
+                            nxt,
+                            super::task_locations::TaskListKind::ActKernelInvocation,
+                        )) {
+                            next_addr.insert(m, a as u32);
+                        }
+                    }
+                }
+                run.clear();
+            };
+            for &t in q_tasks {
+                let bar = enq_of(t);
+                let starts_new = match (&run_bar, &bar) {
+                    (Some(prev), cur) => prev != cur,
+                    (None, _) => false,
+                };
+                if starts_new {
+                    flush(&mut run, &mut next_addr);
+                }
+                run_bar = Some(bar);
+                run.push(t);
+            }
+            flush(&mut run, &mut next_addr);
+        }
+        move |t: OpId| -> u32 { next_addr.get(&t).copied().unwrap_or(0) }
+    };
     for (i, &t) in shv_tasks.iter().enumerate() {
         let (wait, update) = task_segments(ctx, t);
         let (wait_lo, wait_hi) = barrier_masks(ctx, &wait);
@@ -2752,15 +2821,10 @@ fn emit_act_kernel_invocations(
         put_u32(&mut e, 80, i as u32); // invo_index
         put_u32(&mut e, 84, 0); // invo_tile
         put_u32(&mut e, 88, i as u32); // kernel_range_index
-        let next = if i + 1 < shv_tasks.len() {
-            // the next invocation's address — the content model's
-            // in-section link (the runtime walks the list); carried as
-            // the section-relative offset the relocation resolves
-            ((i + 1) * 96) as u32
-        } else {
-            0
-        };
-        put_u32(&mut e, 92, next);
+        // GQA17: next_aki_wl_addr — the round-robin chain link (the
+        // next member's resolved invocation-slot address, 0 at the
+        // chain tails; the derivation in the prologue above)
+        put_u32(&mut e, 92, next_aki_of(t));
         data.extend_from_slice(&e);
     }
     (data, relas)
