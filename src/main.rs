@@ -560,6 +560,19 @@ fn main() {
                 .get(2)
                 .cloned()
                 .unwrap_or_else(|| "one-dma.blob".into());
+            // THE TWICE-PAID LESSON (mile-4 + mile-6): `blob <path>` is an
+            // OUTPUT path, and two sessions overwrote source files (a
+            // model XML) with the one-dma blob. Refuse to overwrite an
+            // existing file unless --force — the regression-sha
+            // invocation always writes fresh paths anyway.
+            let force = args.get(3).map(|a| a == "--force").unwrap_or(false);
+            if !force && std::path::Path::new(&path).exists() {
+                eprintln!(
+                    "REFUSING: {path} already exists (zeolite blob writes an OUTPUT; \
+                     pass --force to overwrite)"
+                );
+                std::process::exit(2);
+            }
             let blob = build_one_dma_blob(&OneDmaConfig {
                 byte_len: COPY_SIZE as u32,
                 dtype: DTYPE_U8,
