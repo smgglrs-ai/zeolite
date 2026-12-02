@@ -38,6 +38,7 @@
 
 use crate::vpux::backend::vpux_ip::pipelines as vpip;
 use crate::vpux::backend::BackendEntry;
+use crate::vpux::backend::EmitterImplemented;
 use crate::vpux::passes::canonicalizer::CanonicalizerPass;
 use crate::vpux::passes::UntranslatedPass;
 
@@ -46,6 +47,16 @@ fn gap(id: &'static str, citation: &'static str) -> BackendEntry {
         id,
         citation,
         wave: 6,
+    })
+}
+
+/// A member implemented in the blob emitter (stage38-regdebt flips —
+/// see `EmitterImplemented` for the honesty contract).
+fn emitter(id: &'static str, module: &'static str, citation: &'static str) -> BackendEntry {
+    BackendEntry::Emitter(EmitterImplemented {
+        id,
+        module,
+        citation,
     })
 }
 
@@ -510,9 +521,14 @@ pub fn build_vpuip_default_hw_pipeline_40xx(
     // :312-317 — barrier-programming ALL_BARRIER_DMAS_SCHEDULED branch
     // (default LEGACY — not run)
     // :319-321 — CompressSpillDma (off)
-    v.push(gap(
+    // stage38-regdebt FLIP: the reference's DMA reordering model is
+    // implemented in the emitter (task_sections.rs:962-1024, the
+    // per-queue overlap model, corpus-scoped) — the pipeline-time
+    // entry is the emitter marker
+    v.push(emitter(
         "VPUIP.DMAOutOfOrderOptimization",
-        "dialect/VPUIP/transforms/passes/dma_out_of_order_optimization.cpp",
+        "src/vpux/elf_out/task_sections.rs",
+        "dialect/VPUIP/transforms/passes/dma_out_of_order_optimization.cpp:130-180",
     ));
     // :325-329 — profiling capture (off)
     // TRANSLATED (wave 10): the BarrierSimulator + the WLM page
@@ -590,9 +606,13 @@ pub fn build_lower_vpuip2_elf_pipeline_40xx() -> Vec<BackendEntry> {
         "VPUIPDPU.ExpandDPUConfig",
         "dialect/VPUIPDPU/transforms/passes/expand_dpu_config.cpp — the DPU variant/IDU/ODU/PPE register expansion",
     ));
-    v.push(gap(
+    // stage38-regdebt FLIP: the io-section PROC_DMA flag model is
+    // implemented in the emitter (blob.rs:370-373 — the DDRMemory-
+    // AccessingOp accessor flag OR)
+    v.push(emitter(
         "ELF.UpdateELFSectionFlags",
-        "dialect/ELF/transforms/passes/update_elf_section_flags.cpp",
+        "src/vpux/elf_out/blob.rs",
+        "dialect/ELF/transforms/passes/update_elf_section_flags.cpp:53-90",
     ));
     v.push(gap(
         "ConvertVPUASM2NPUReg40XX",
@@ -618,9 +638,13 @@ pub fn build_lower_vpuip2_elf_pipeline_40xx() -> Vec<BackendEntry> {
         "ELF.SetOpOffsets",
         "dialect/ELF/transforms/passes/set_op_offsets.cpp",
     ));
-    v.push(gap(
+    // stage38-regdebt FLIP: the CMX symbol values are emitted by the
+    // 1:1 symbol model (blob.rs:17-55 the fixed symtab values;
+    // task_locations.rs:13-17 the workspace/metadata split)
+    v.push(emitter(
         "ELF.SetCMXSymbolValue",
-        "dialect/ELF/transforms/passes/set_cmx_symbol_value.cpp",
+        "src/vpux/elf_out/blob.rs",
+        "dialect/ELF/transforms/passes/set_cmx_symbol_value.cpp:49-89",
     ));
     v.push(gap(
         "ELF.AddRelocationsForDynamicStridesDMAs",
@@ -648,7 +672,15 @@ pub fn elf_subset_pipeline_vpumi() -> Vec<BackendEntry> {
     vec![
         gap("VPUMI40XX.ReorderMappedInferenceOps", "dialect/VPUMI40XX/transforms/passes/reorder_mapped_inference_ops.cpp"),
         gap("VPUMI40XX.GroupExecutionOps", "dialect/VPUMI40XX/transforms/passes/group_execution_ops.cpp"),
-        gap("VPUMI40XX.ConvertFetchDmasToFetchTaskOps", "dialect/VPUMI40XX/transforms/passes/convert_fetch_dmas_to_fetch_task_ops.cpp"),
+        // stage38-regdebt FLIP: the fetch-task executor/group model is
+        // implemented in the emitter-side WLM placeholder pass
+        // (add_placeholder_fetch_dmas_pwlm.rs:49-53,
+        // convertTargetToTaskType) — byte-gated via the blob writer
+        emitter(
+            "VPUMI40XX.ConvertFetchDmasToFetchTaskOps",
+            "src/vpux/backend/vpux_ip/add_placeholder_fetch_dmas_pwlm.rs",
+            "dialect/VPUMI40XX/transforms/passes/convert_fetch_dmas_to_fetch_task_ops.cpp:82-99",
+        ),
         gap("VPUMI40XX.ResolveWLMTaskLocation", "dialect/VPUMI40XX/transforms/passes/resolve_wlm_task_location.cpp"),
         gap("VPUMI40XX.UnGroupExecutionOps", "dialect/VPUMI40XX/transforms/passes/group_execution_ops.cpp (ungroup)"),
         gap("VPUMI40XX.PropagateFinalBarrier", "dialect/VPUMI40XX/transforms/passes/propagate_final_barrier.cpp"),
@@ -657,19 +689,52 @@ pub fn elf_subset_pipeline_vpumi() -> Vec<BackendEntry> {
         // :94-95 — UnrollFetchTaskOps for PWLM_V0_1_PAGES (mode != FWLM_V1)
         gap("VPUMI40XX.UnrollFetchTaskOps", "dialect/VPUMI40XX/transforms/passes/unroll_fetch_task_ops.cpp"),
         // :97-99 — AddEnqueueOps (mode != FWLM_V1)
-        gap("VPUMI40XX.AddEnqueueOps", "dialect/VPUMI40XX/transforms/passes/add_enqueue_ops.cpp"),
+        // stage38-regdebt FLIP: the enqueue-op model is implemented in
+        // the emitter (work_items.rs — addPredefinedEnqusForTasksWithFetch
+        // + addPredefinedEnqusForDmas + the EnqueueOpGroupsGraph order)
+        emitter(
+            "VPUMI40XX.AddEnqueueOps",
+            "src/vpux/elf_out/work_items.rs",
+            "dialect/VPUMI40XX/transforms/passes/add_enqueue_ops.cpp:203-335,351-573,611-617",
+        ),
         // :101-103 — the second UnrollFetchTaskOps (mode != PWLM_V0_1) NOT run
         // :105-107 — AddBarrierConfigurationOps (mode > PWLM_V0_1) NOT run
         // :115-117 — AddBootstrapBarriers (mode != FWLM_V1)
-        gap("VPUMI40XX.AddBootstrapBarriers", "dialect/VPUMI40XX/transforms/passes/add_bootstrap_barriers.cpp"),
-        gap("VPUMI40XX.AddBootstrapWorkItems", "dialect/VPUMI40XX/transforms/passes/add_bootstrap_work_items.cpp"),
+        // stage38-regdebt FLIP: emit_bootstrap_section (wlm_sections.rs
+        // :145-149) is the 1:1 bootstrap-barrier serialization
+        emitter(
+            "VPUMI40XX.AddBootstrapBarriers",
+            "src/vpux/elf_out/wlm_sections.rs",
+            "dialect/VPUMI40XX/transforms/passes/add_bootstrap_barriers.cpp:35-67",
+        ),
+        // stage38-regdebt FLIP: the bootstrap work-item placement is
+        // implemented in the emitter (work_items.rs:17-19,78-111)
+        emitter(
+            "VPUMI40XX.AddBootstrapWorkItems",
+            "src/vpux/elf_out/work_items.rs",
+            "dialect/VPUMI40XX/transforms/passes/add_bootstrap_work_items.cpp:78-111",
+        ),
         // :121-123 — SplitEnqueueOps (mode != FWLM_V1)
         gap("VPUMI40XX.SplitEnqueueOps", "dialect/VPUMI40XX/transforms/passes/split_enqueue_ops.cpp"),
         gap("VPUMI40XX.UpdateFetchDMAForSkipDMAs", "dialect/VPUMI40XX/transforms/passes/update_fetch_dma_for_skip_dmas.cpp"),
-        gap("VPUMI40XX.LinkEnqueueTargets", "dialect/VPUMI40XX/transforms/passes/link_enqueue_targets.cpp"),
+        // stage38-regdebt FLIP: the task-link/chain-head model is
+        // implemented in the emitter (work_items.rs:20-23 + the
+        // LINK-CHAIN boundaries in task_sections.rs:1196-1197)
+        emitter(
+            "VPUMI40XX.LinkEnqueueTargets",
+            "src/vpux/elf_out/work_items.rs",
+            "dialect/VPUMI40XX/transforms/passes/link_enqueue_targets.cpp:132-195",
+        ),
         // :130-132 — UpdateEnqueueDMAInputAndOutput (FWLM_V1 only)
         // :133-135 — UnrollEnqueueOps (mode != FWLM_V1)
-        gap("VPUMI40XX.UnrollEnqueueOps", "dialect/VPUMI40XX/transforms/passes/unroll_enqueue_ops.cpp"),
+        // stage38-regdebt FLIP: the enqueue unroll (one work item per
+        // task after the link shrink) is implemented in the emitter
+        // (work_items.rs:24-25,40-76)
+        emitter(
+            "VPUMI40XX.UnrollEnqueueOps",
+            "src/vpux/elf_out/work_items.rs",
+            "dialect/VPUMI40XX/transforms/passes/unroll_enqueue_ops.cpp:40-76",
+        ),
         // :137-139 — LinkEnqueueOpsForSameBarrier (mode > PWLM_V0_1) NOT run
         gap("VPUMI40XX.ReorderMappedInferenceOps", "dialect/VPUMI40XX/transforms/passes/reorder_mapped_inference_ops.cpp (second run, :141)"),
         // :143-145 — DumpStatisticsOfWlmOps (off)

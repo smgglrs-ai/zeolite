@@ -852,9 +852,10 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
     // :226-231 — AdjustPrecision + ConvertAssignReadValue
     // (convert-precision-to-fp FIRES on mnist-12: f32→f16)
     v.push(pass(ConvertPrecisionToFPPass::default()));
-    v.push(gap(
-        "IE.convert-precision-to-i32",
-        "dialect/IE/transforms/passes/convert_precision_to_i32.cpp",
+    // stage38-regdebt FLIP: IE.convert-precision-to-i32 — TRANSLATED
+    // (registry debt; runs in the gqa corpus chain, member 78)
+    v.push(pass(
+        crate::vpux::passes::convert_precision_to_i32::ConvertPrecisionToI32Pass,
     ));
     // MNIST2 RECONCILE: member 90 — the net-user-type boundary
     // restoration (TRANSLATED, the stage28-mnist2 session: the mnist
@@ -1015,15 +1016,22 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
             "IE.convert-branches-concat-to-conv",
             "dialect/IE/transforms/passes/convert_branches_concat_to_conv.cpp",
         ),
-        (
-            "IE.swap-operations",
-            "dialect/IE/transforms/passes/swap_operations.cpp",
-        ),
-        ("IE.swap-pad", "dialect/IE/transforms/passes/swap_pad.cpp"),
-        (
-            "IE.fuse-scale",
-            "dialect/IE/transforms/passes/fuse_scale.cpp",
-        ),
+    ] {
+        v.push(gap(id, cite));
+    }
+    // stage38-regdebt FLIP: IE.swap-operations — TRANSLATED (the
+    // module predates the registry split; runs in the gqa corpus
+    // chain at this position, dump-pinned member 289)
+    v.push(pass(
+        crate::vpux::passes::swap_operations::SwapOperationsPass,
+    ));
+    for (id, cite) in [("IE.swap-pad", "dialect/IE/transforms/passes/swap_pad.cpp")] {
+        v.push(gap(id, cite));
+    }
+    // stage38-regdebt FLIP: IE.fuse-scale — TRANSLATED (same
+    // registry-debt class; runs in the gqa corpus chain)
+    v.push(pass(crate::vpux::passes::fuse_scale::FuseScalePass));
+    for (id, cite) in [
         (
             "IE.broadcast-input-for-add",
             "dialect/IE/transforms/passes/broadcast_input_for_add.cpp",
@@ -1041,11 +1049,12 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
     v.push(pass(
         crate::vpux::passes::convert_to_scale_shift::ConvertToScaleShiftPass,
     ));
+    // stage38-regdebt FLIP: IE.resolve-scatter-update-by-transpose —
+    // TRANSLATED (registry debt; runs in the gqa corpus chain)
+    v.push(pass(
+        crate::vpux::passes::resolve_scatter_update_by_transpose::ResolveScatterUpdateByTransposePass,
+    ));
     for (id, cite) in [
-        (
-            "IE.resolve-scatter-update-by-transpose",
-            "dialect/IE/transforms/passes/resolve_scatter_update_by_transpose.cpp",
-        ),
         (
             "IE.convert-groupconv-to-conv",
             "dialect/IE/transforms/passes/convert_groupconv_to_conv.cpp",
@@ -1120,9 +1129,11 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
         force_convert_gather_to_4d: false,
         enable_shape_verification: true,
     }));
-    v.push(gap(
-        "IE.swap-view-op-and-clamp",
-        "dialect/IE/transforms/passes/swap_viewop_and_clamp.cpp",
+    // stage38-regdebt FLIP: IE.swap-view-op-and-clamp — TRANSLATED
+    // (registry debt; runs in the gqa corpus chain at member 225 —
+    // the driver's local DCE is the load-bearing corpus effect)
+    v.push(pass(
+        crate::vpux::passes::swap_view_op_and_clamp::SwapViewOpAndClampPass,
     ));
     // buildOptimizeActivationsPipeline (pipelines.cpp:129-141)
     v.push(gap(
@@ -1235,10 +1246,12 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
         "IE.legalize-nd-mem-permute",
         "dialect/IE/transforms/passes/legalize_nd_mempermute.cpp (MemPermutePositioning:7; the rank-4 corpus MemPermutes are at LEGAL_RANK — provable no-op, translation pending)",
     ));
-    v.push(gap(
-        "IE.propagate-mem-permute-before-op",
-        "dialect/IE/transforms/rewriters/propagate_mem_permute_before_op.cpp (MemPermutePositioning:8)",
-    ));
+    // stage38-regdebt FLIP: IE.propagate-mem-permute-before-op —
+    // TRANSLATED (registry debt; runs in BOTH corpus chains — the
+    // main gate stages list and the gqa stage list, member 291)
+    v.push(pass(
+        crate::vpux::passes::propagate_mem_permute_before_op::PropagateMemPermuteBeforeOpPass,
+    )); // MemPermutePositioning:8
     v.push(pass(crate::vpux::passes::ie::CanonicalizerPass)); // MemPermutePositioning:10 (:320)
     v.push(gap(
         "IE.propagate-mem-permute-through-eltwise",
@@ -1284,9 +1297,11 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
         // (all 17 zdec2 convs, AR 27->61 — the live member-278 pair); the
         // softmax/tile arms are option-gated off at this position and the
         // remaining patterns are the recorded scoped gaps
-    v.push(gap(
-        "IE.adjust-input-shape",
-        "dialect/IE/transforms/passes/adjust_input_shape.cpp (:109, first of two pinned sites)",
+        // stage38-regdebt FLIP: IE.adjust-input-shape — TRANSLATED
+        // (registry debt; runs in the main gate stages list at its pinned
+        // member-279 position, the zdec2 residual-Add ShapeCast route)
+    v.push(pass(
+        crate::vpux::passes::adjust_input_shape::AdjustInputShapePass,
     ));
     v.push(pass(crate::vpux::passes::ie::CanonicalizerPass)); // :110
     v.push(pass(
@@ -1319,9 +1334,10 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
         "IE.fuse-permute-quantize-expand",
         "dialect/IE/transforms/passes/fuse_permute_quantize_expand.cpp (:119)",
     ));
-    v.push(gap(
-        "IE.swap-operations",
-        "dialect/IE/transforms/passes/swap_operations.cpp (:121)",
+    // stage38-regdebt FLIP: the :121 second swap-operations site —
+    // same translated module as the :486 site
+    v.push(pass(
+        crate::vpux::passes::swap_operations::SwapOperationsPass,
     ));
     v.push(pass(crate::vpux::passes::ie::CanonicalizerPass)); // :122
                                                               // MemPermuteProcessing (:333-341)
