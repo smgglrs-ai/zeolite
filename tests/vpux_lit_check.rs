@@ -90,14 +90,15 @@ fn ie_canonicalize_family() {
                 LitStatus::PassError(e) => format!("PASS-ERROR: {e}"),
                 LitStatus::CheckFail(fs) => format!("CHECK-FAIL: {}", fs.join(" | ")),
             };
-            let _ = writeln!(report, "  [{}] {} — {}", c.split_index, c.label, status_line);
+            let _ = writeln!(
+                report,
+                "  [{}] {} — {}",
+                c.split_index, c.label, status_line
+            );
             match exp {
                 Status::Pass => {
                     if c.status != LitStatus::Pass {
-                        wrong.push(format!(
-                            "{key}: expected Pass, got {:?}",
-                            c.status
-                        ));
+                        wrong.push(format!("{key}: expected Pass, got {:?}", c.status));
                     } else {
                         npass += 1;
                     }
@@ -162,7 +163,9 @@ fn lit_tree_portability_scan() {
         env!("HOME")
     ));
     assert!(root.is_dir(), "reference tree missing: {root:?}");
-    let mut tsv = String::from("dir\tn_cases\tn_parse_ok\tn_unsupported\tn_malformed\ttop_unsupported_forms\n");
+    let mut tsv = String::from(
+        "dir\tn_cases\tn_parse_ok\tn_unsupported\tn_malformed\ttop_unsupported_forms\n",
+    );
     let mut per_dir: BTreeMap<String, (u64, u64, u64, u64, BTreeMap<String, u64>)> =
         BTreeMap::new();
     let mut stack = vec![root.clone()];
@@ -187,14 +190,18 @@ fn lit_tree_portability_scan() {
             n_skipped_big += 1;
             continue;
         }
-        let Ok(text) = std::fs::read_to_string(&f) else { continue };
+        let Ok(text) = std::fs::read_to_string(&f) else {
+            continue;
+        };
         let rel = f.strip_prefix(&root).unwrap();
         let dir = rel.parent().unwrap().to_str().unwrap().to_string();
         for split in zeolite::vpux::lit::mlir_split_for_scan(&text) {
             if zeolite::vpux::lit::filecheck::extract_directives(&split).is_empty() {
                 continue;
             }
-            let e = per_dir.entry(dir.clone()).or_insert((0, 0, 0, 0, BTreeMap::new()));
+            let e = per_dir
+                .entry(dir.clone())
+                .or_insert((0, 0, 0, 0, BTreeMap::new()));
             e.0 += 1;
             match zeolite::vpux::lit::mlir::parse_split(&split) {
                 Ok(_) => e.1 += 1,
@@ -223,13 +230,10 @@ fn lit_tree_portability_scan() {
             .map(|(k, v)| format!("{k}x{v}"))
             .collect::<Vec<_>>()
             .join(", ");
-        let _ = writeln!(
-            tsv,
-            "{dir}\t{c}\t{o}\t{u}\t{m}\t{top}"
-        );
+        let _ = writeln!(tsv, "{dir}\t{c}\t{o}\t{u}\t{m}\t{top}");
     }
-    let out = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("docs/data/lit-portability.tsv");
+    let out =
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("docs/data/lit-portability.tsv");
     std::fs::write(&out, tsv).expect("write tsv");
     eprintln!(
         "TOTAL cases {tc}: parse-ok {to} ({:.1}%), unsupported {tu} ({:.1}%), malformed {tm} ({:.1}%), files-skipped->1MB {n_skipped_big} -> {out:?}",

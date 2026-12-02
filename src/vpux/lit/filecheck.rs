@@ -133,7 +133,9 @@ fn parse_directive(rest: &str, line: usize) -> Option<Directive> {
 
 fn split_word(s: &str) -> (&str, &str) {
     let end = s
-        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '{' || c == '}' || c == '_'))
+        .find(|c: char| {
+            !(c.is_ascii_alphanumeric() || c == '-' || c == '{' || c == '}' || c == '_')
+        })
         .unwrap_or(s.len());
     (&s[..end], &s[end..])
 }
@@ -293,7 +295,10 @@ impl MiniRegex {
         let chars: Vec<char> = s.chars().collect();
         let (pieces, i) = Self::parse_seq(&chars, 0)?;
         if i != chars.len() {
-            return Err(format!("trailing input at {}", &chars[i..].iter().collect::<String>()));
+            return Err(format!(
+                "trailing input at {}",
+                &chars[i..].iter().collect::<String>()
+            ));
         }
         Ok(MiniRegex { pieces })
     }
@@ -443,7 +448,11 @@ fn atom_matches(a: &Atom, c: char) -> bool {
 /// FileCheck semantics — the pattern must consume up to its end, but
 /// may stop before the line's end (FileCheck matches a prefix of the
 /// line; CHECK-SAME continuation relies on this).
-fn match_at(pat: &CompiledPattern, line: &[char], vars: &HashMap<String, String>) -> Option<(usize, Vec<(String, String)>)> {
+fn match_at(
+    pat: &CompiledPattern,
+    line: &[char],
+    vars: &HashMap<String, String>,
+) -> Option<(usize, Vec<(String, String)>)> {
     fn rec(
         segs: &[Segment],
         line: &[char],
@@ -486,8 +495,7 @@ fn match_at(pat: &CompiledPattern, line: &[char], vars: &HashMap<String, String>
                         if pos + len == end {
                             if let Some(next) = rec(&segs[1..], line, end, vars, out) {
                                 if let Some(name) = name {
-                                    let text: String =
-                                        line[pos..end].iter().collect();
+                                    let text: String = line[pos..end].iter().collect();
                                     out.push((name.clone(), text));
                                 }
                                 return Some(next);
@@ -514,7 +522,11 @@ fn match_at(pat: &CompiledPattern, line: &[char], vars: &HashMap<String, String>
 
 /// Substring search: find the first position >= from where the pattern
 /// matches (FileCheck searches within the line, not anchored).
-fn search_in_line(pat: &CompiledPattern, line: &[char], vars: &HashMap<String, String>) -> Option<(usize, Vec<(String, String)>)> {
+fn search_in_line(
+    pat: &CompiledPattern,
+    line: &[char],
+    vars: &HashMap<String, String>,
+) -> Option<(usize, Vec<(String, String)>)> {
     search_in_line_from(pat, line, 0, vars)
 }
 
@@ -545,7 +557,11 @@ pub struct CheckFailure {
 
 impl fmt::Display for CheckFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "line {}: {}: {}", self.line, self.directive, self.message)
+        write!(
+            f,
+            "line {}: {}: {}",
+            self.line, self.directive, self.message
+        )
     }
 }
 
@@ -636,7 +652,10 @@ pub fn check(output: &str, directives: &[Directive]) -> Result<(), Vec<CheckFail
                     }
                 }
             }
-            DirectiveKind::Check | DirectiveKind::Label | DirectiveKind::Next | DirectiveKind::Same
+            DirectiveKind::Check
+            | DirectiveKind::Label
+            | DirectiveKind::Next
+            | DirectiveKind::Same
             | DirectiveKind::Count(_) => {
                 if !dag_group.is_empty() {
                     failures.push(fail(
@@ -673,9 +692,7 @@ pub fn check(output: &str, directives: &[Directive]) -> Result<(), Vec<CheckFail
                         };
                         lines
                             .get(start)
-                            .and_then(|l| {
-                                search_in_line_from(&c, l, from_col, &vars)
-                            })
+                            .and_then(|l| search_in_line_from(&c, l, from_col, &vars))
                             .map(|(end, new_vars)| (start, end, new_vars))
                     } else {
                         find_from(&c, &lines, cursor, &vars)
@@ -789,10 +806,8 @@ fn run_dag(
     // cursor").
     let mut vars = vars.clone();
     let mut last = from;
-    let mut remaining: Vec<(usize, CompiledPattern)> = group
-        .iter()
-        .map(|(i, c)| (*i, clone_pat(c)))
-        .collect();
+    let mut remaining: Vec<(usize, CompiledPattern)> =
+        group.iter().map(|(i, c)| (*i, clone_pat(c))).collect();
     while !remaining.is_empty() {
         let mut progressed = false;
         let mut next = Vec::new();
@@ -889,13 +904,19 @@ mod tests {
     fn variables() {
         assert!(run(
             "%0 = IE.Transpose(%arg0)\nreturn %0\n",
-            &["CHECK: [[V:%.+]] = IE.Transpose", "CHECK-NEXT: return [[V]]"]
+            &[
+                "CHECK: [[V:%.+]] = IE.Transpose",
+                "CHECK-NEXT: return [[V]]"
+            ]
         )
         .is_ok());
         // var reuse with the wrong text fails
         assert!(run(
             "%0 = IE.Transpose(%arg0)\nreturn %1\n",
-            &["CHECK: [[V:%.+]] = IE.Transpose", "CHECK-NEXT: return [[V]]"]
+            &[
+                "CHECK: [[V:%.+]] = IE.Transpose",
+                "CHECK-NEXT: return [[V]]"
+            ]
         )
         .is_err());
     }
@@ -945,21 +966,9 @@ mod tests {
 
     #[test]
     fn check_dag_any_order() {
-        assert!(run(
-            "b\na\nc\n",
-            &["CHECK-DAG: a", "CHECK-DAG: b", "CHECK: c"]
-        )
-        .is_ok());
-        assert!(run(
-            "a\nb\nc\n",
-            &["CHECK-DAG: b", "CHECK-DAG: a", "CHECK: c"]
-        )
-        .is_ok());
-        assert!(run(
-            "a\nz\nc\n",
-            &["CHECK-DAG: b", "CHECK-DAG: a", "CHECK: c"]
-        )
-        .is_err());
+        assert!(run("b\na\nc\n", &["CHECK-DAG: a", "CHECK-DAG: b", "CHECK: c"]).is_ok());
+        assert!(run("a\nb\nc\n", &["CHECK-DAG: b", "CHECK-DAG: a", "CHECK: c"]).is_ok());
+        assert!(run("a\nz\nc\n", &["CHECK-DAG: b", "CHECK-DAG: a", "CHECK: c"]).is_err());
     }
 
     #[test]
@@ -982,19 +991,16 @@ mod tests {
         )
         .is_ok());
         // the second foo search starts after @f2 — a missing one fails
-        assert!(run(
-            "@f1\nfoo\n@f2\nbar\n",
-            &[
-                "CHECK-LABEL: @f2",
-                "CHECK: foo"
-            ]
-        )
-        .is_err());
+        assert!(run("@f1\nfoo\n@f2\nbar\n", &["CHECK-LABEL: @f2", "CHECK: foo"]).is_err());
     }
 
     #[test]
     fn prefix_match_allows_trailing_text() {
         // FileCheck patterns match a PREFIX of the line
-        assert!(run("%x = IE.Add(%a, %b) {extra} : t\n", &["CHECK: IE.Add(%a, %b)"]).is_ok());
+        assert!(run(
+            "%x = IE.Add(%a, %b) {extra} : t\n",
+            &["CHECK: IE.Add(%a, %b)"]
+        )
+        .is_ok());
     }
 }

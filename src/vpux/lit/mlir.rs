@@ -134,9 +134,7 @@ pub fn parse_split(text: &str) -> Result<LitSplit, LitError> {
                         header.push(' ');
                         header.push_str(cont.trim());
                     }
-                    None => {
-                        return Err(LitError::Malformed("unterminated func header".into()))
-                    }
+                    None => return Err(LitError::Malformed("unterminated func header".into())),
                 }
             }
             let (f, body) = parse_func(
@@ -155,13 +153,9 @@ pub fn parse_split(text: &str) -> Result<LitSplit, LitError> {
             line.split_whitespace().next().unwrap_or(line)
         )));
     }
-    let (func, _body) = func
-        .ok_or_else(|| LitError::Malformed("split has no func.func".to_string()))?;
-    Ok(LitSplit {
-        ctx,
-        func,
-        aliases,
-    })
+    let (func, _body) =
+        func.ok_or_else(|| LitError::Malformed("split has no func.func".to_string()))?;
+    Ok(LitSplit { ctx, func, aliases })
 }
 
 fn parse_func(
@@ -186,12 +180,7 @@ fn parse_func(
         .ok_or_else(|| LitError::Malformed("func header args".into()))?;
     let sym = sym.trim().trim_start_matches('@').to_string();
     let arg_list = sig.trim();
-    let ret_ty_text = after
-        .rsplit("->")
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_string();
+    let ret_ty_text = after.rsplit("->").next().unwrap_or("").trim().to_string();
 
     let (f, body) = {
         let mut b = OpBuilder::new(ctx);
@@ -327,7 +316,10 @@ fn parse_stmt(
                 names.len()
             )));
         }
-        (Some(names[0].trim_start_matches('%').to_string()), r.trim_start())
+        (
+            Some(names[0].trim_start_matches('%').to_string()),
+            r.trim_start(),
+        )
     } else {
         (None, stmt)
     };
@@ -376,7 +368,9 @@ fn parse_stmt(
         Vec::new()
     };
     if results.is_some() && result_tys.is_empty() {
-        return Err(LitError::Malformed(format!("op has results but no -> types: {stmt}")));
+        return Err(LitError::Malformed(format!(
+            "op has results but no -> types: {stmt}"
+        )));
     }
 
     let mut operands = Vec::new();
@@ -443,16 +437,14 @@ fn parse_const_declare(
         .trim_start();
     // form: 'tensor<B>' or 'tensor<B>, [#const.Transform<...>, ...]'
     let parts = split_commas(after_colon)?;
-    let (base_type_text, transforms) = if parts.len() == 2 && parts[1].trim_start().starts_with("[#")
-    {
-        (parts[0].trim(), parts[1].trim().to_string())
-    } else if parts.len() == 1 {
-        (parts[0].trim(), String::new())
-    } else {
-        return Err(LitError::Unsupported(format!(
-            "const tail: {after_colon}"
-        )));
-    };
+    let (base_type_text, transforms) =
+        if parts.len() == 2 && parts[1].trim_start().starts_with("[#") {
+            (parts[0].trim(), parts[1].trim().to_string())
+        } else if parts.len() == 1 {
+            (parts[0].trim(), String::new())
+        } else {
+            return Err(LitError::Unsupported(format!("const tail: {after_colon}")));
+        };
     let base_ty = parse_type_with_aliases(base_type_text, aliases)?;
 
     // materialize the dense data as the content window
@@ -470,7 +462,11 @@ fn parse_const_declare(
         "lit_dense_text",
         Attribute::Opaque(dense_inner.to_string()),
     );
-    ctx.set_attr(created, "lit_base_type", Attribute::Opaque(base_type_text.to_string()));
+    ctx.set_attr(
+        created,
+        "lit_base_type",
+        Attribute::Opaque(base_type_text.to_string()),
+    );
     if !transforms.is_empty() {
         ctx.set_attr(created, "lit_transforms", Attribute::Opaque(transforms));
     }
@@ -575,7 +571,11 @@ fn find_top_level(s: &str, needle: &str) -> Option<usize> {
 /// the DimsOrder it names.
 fn parse_layout_attr(t: &str) -> Result<String, LitError> {
     let t = t.trim().trim_start_matches(',');
-    let t = t.trim().trim_start_matches('{').trim_end_matches('}').trim();
+    let t = t
+        .trim()
+        .trim_start_matches('{')
+        .trim_end_matches('}')
+        .trim();
     // 'order = #X' (or 'order=#X'); the dict can carry other entries
     // too (bounds = ...) — scan the comma-separated entries
     let entries = t.replace("order=", "order = ");
@@ -675,10 +675,12 @@ pub fn print_type(t: &NdType) -> String {
         .shape
         .raw()
         .iter()
-        .map(|&d| if d == DYNAMIC_DIM {
-            "?".to_string()
-        } else {
-            d.to_string()
+        .map(|&d| {
+            if d == DYNAMIC_DIM {
+                "?".to_string()
+            } else {
+                d.to_string()
+            }
         })
         .collect();
     let mut inner = if dims.is_empty() {
@@ -691,7 +693,9 @@ pub fn print_type(t: &NdType) -> String {
     let default = DimsOrder::from_num_dims(t.shape.rank());
     if t.order != default {
         if let Some((name, _)) = ORDER_NAMES.iter().find(|(n, c)| {
-            DimsOrder::from_code(*c).map(|o| o == t.order).unwrap_or(false)
+            DimsOrder::from_code(*c)
+                .map(|o| o == t.order)
+                .unwrap_or(false)
         }) {
             inner.push_str(&format!(", {{order = #{name}}}"));
         }
@@ -1018,7 +1022,10 @@ fn print_attr_value(op: &crate::vpux::ir::OpData, key: &str, a: &Attribute) -> O
         Attribute::Int { value, width } => format!("{value} : i{width}"),
         Attribute::IntArray(v) => format!(
             "[{}]",
-            v.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(", ")
+            v.iter()
+                .map(|i| i.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
         ),
         Attribute::Float(f) => fmt_f64(*f),
         Attribute::StrArray(items) => {
@@ -1219,8 +1226,12 @@ pub fn print_split(split: &LitSplit) -> String {
                 names.insert(r, format!("%{counter}"));
                 counter += 1;
             }
-            let res_names: Vec<String> =
-                ctx.op(op).results.iter().map(|&r| name_of(r, &names)).collect();
+            let res_names: Vec<String> = ctx
+                .op(op)
+                .results
+                .iter()
+                .map(|&r| name_of(r, &names))
+                .collect();
             let res = if res_names.is_empty() {
                 String::new()
             } else {
@@ -1229,7 +1240,8 @@ pub fn print_split(split: &LitSplit) -> String {
             if ctx.op(op).name == OpName::new("const", "Declare") {
                 let ty = print_type(&ctx.value(ctx.op(op).results[0]).ty);
                 let (dense_text, base_text, transforms) = const_print_parts(ctx, op);
-                let mut line = format!("  {res}const.Declare {ty} = dense<{dense_text}> : {base_text}");
+                let mut line =
+                    format!("  {res}const.Declare {ty} = dense<{dense_text}> : {base_text}");
                 if !transforms.is_empty() {
                     line.push_str(&format!(", {transforms}"));
                 }
@@ -1325,7 +1337,10 @@ fn const_print_parts(ctx: &IrContext, op: OpId) -> (String, String, String) {
         _ => {
             // a rewritten const: print from the byte window
             let ty = ctx.value(ctx.op(op).results[0]).ty.clone();
-            match ctx.get_attr(op, "content_bytes").or_else(|| ctx.get_attr(op, "content")) {
+            match ctx
+                .get_attr(op, "content_bytes")
+                .or_else(|| ctx.get_attr(op, "content"))
+            {
                 Some(Attribute::Bytes(b)) => bytes_to_dense(b, &ty),
                 _ => "<?>".to_string(),
             }
@@ -1345,11 +1360,7 @@ fn const_print_parts(ctx: &IrContext, op: OpId) -> (String, String, String) {
 fn perm_to_affine_map(perm: &[i64]) -> String {
     let ds: Vec<String> = perm.iter().map(|&d| format!("d{d}")).collect();
     let vars: Vec<String> = (0..perm.len()).map(|i| format!("d{i}")).collect();
-    format!(
-        "affine_map<({}) -> ({})>",
-        vars.join(", "),
-        ds.join(", ")
-    )
+    format!("affine_map<({}) -> ({})>", vars.join(", "), ds.join(", "))
 }
 
 /// The canonical DimsOrder names (dims_order.cpp's named layouts — the
@@ -1438,14 +1449,19 @@ func.func @ConvertConstToAttr(%arg0: tensor<1x16x200x300xf32>) -> tensor<1x16x30
         let out = print_split(&split);
         assert!(out.contains("func.func @ConvertConstToAttr(%arg0: tensor<1x16x200x300xf32>) -> tensor<1x16x300x200xf32> {"), "{out}");
         assert!(
-            out.contains("%0 = const.Declare tensor<4xsi64> = dense<[0, 1, 3, 2]> : tensor<4xsi64>"),
+            out.contains(
+                "%0 = const.Declare tensor<4xsi64> = dense<[0, 1, 3, 2]> : tensor<4xsi64>"
+            ),
             "{out}"
         );
         assert!(
             out.contains("%1 = IE.Transpose(%arg0, %0) : tensor<1x16x200x300xf32>, tensor<4xsi64> -> tensor<1x16x300x200xf32>"),
             "{out}"
         );
-        assert!(out.contains("return %1 : tensor<1x16x300x200xf32>"), "{out}");
+        assert!(
+            out.contains("return %1 : tensor<1x16x300x200xf32>"),
+            "{out}"
+        );
     }
 
     #[test]
@@ -1485,9 +1501,18 @@ func.func @f(%arg0: tensor<2x3x4xf16>, %arg1: tensor<1x3x1xf16>) -> tensor<2x3x4
 
     #[test]
     fn alias_names() {
-        assert_eq!(order_name_of_map("affine_map<(d0, d1, d2, d3) -> (d0, d1, d3, d2)>"), Some("NCWH"));
-        assert_eq!(order_name_of_map("affine_map<(d0, d1, d2, d3) -> (d0, d3, d1, d2)>"), Some("NWCH"));
-        assert_eq!(order_name_of_map("affine_map<(d0, d1) -> (d1, d0)>"), Some("CN"));
+        assert_eq!(
+            order_name_of_map("affine_map<(d0, d1, d2, d3) -> (d0, d1, d3, d2)>"),
+            Some("NCWH")
+        );
+        assert_eq!(
+            order_name_of_map("affine_map<(d0, d1, d2, d3) -> (d0, d3, d1, d2)>"),
+            Some("NWCH")
+        );
+        assert_eq!(
+            order_name_of_map("affine_map<(d0, d1) -> (d1, d0)>"),
+            Some("CN")
+        );
     }
 
     #[test]
