@@ -873,6 +873,102 @@ before running.
    const.Declare tail).
 6. The late-tail gaps (178-181) once the population converges.
 
+### (j.11) MILE-5 STATE — A + B' + B LANDED; THE CHAIN'S REAL SHAPE (2026-12-02)
+
+**THE (j.10) CHAIN CORRECTION — B' IS A REAL MEMBER**: the pinned
+A→G chain missed one owner. The fresh `probe-ugq.ir` member-66
+boundary (BEFORE unroll-group-quantize) shows the reference entering
+B with only **114 DynDeq + 114 FC + 114 QuantizeCast** — not the 198
+A produces. **IE.merge-parallel-fully-connected (member 64)** merged
+q+k+v (`[2048,12,128]` #const.Concat axis 0 + the merged
+`[2048,12,1]` scale) and gate+up (`[17920,12,128]`) per layer — 84
+DynDeq+FC removals (56 qkv + 28 gateup). Without B', B unrolls 196
+chains instead of 112 and every per-group population overshoots.
+`IE.convert-dq-raw-data-type-to-quantized` (member 65, still a gap)
+inserts the identity quant.uniform QuantizeCast on every surviving
+DynDeq input — B's QuantizeCast re-slice arm (:187-198) is the
+consumer.
+
+**THE WALK TABLE (the A/B'/B-landed state; each member's delta equals
+the reference's own dump-derived delta):**
+
+| # | member | census effect |
+|---|--------|---------------|
+| 11 | **initial-low-precision (A)** | −198 IE.Multiply, +198 IE.DynamicDequantize, −2 IE.Subtract — EXACTLY the reference's probe-ilp{,-after} pair |
+| 48 | canonicalizer | +870 FC (the MatMul→FC wave, pre-merge) |
+| 63 | cse | −84 AR |
+| 65 | **merge-parallel-fc (B')** | −84 FC/DynDeq/AR, +140 Slice, −168 const (198 DynDeq → 114) |
+| 66 | **unroll-group-quantize (B)** | net +2856 DynDeq (→ **2970 = the reference's 2970**), +112 Concat, +5712 const, 358 ms |
+| 67 | **unroll-fully-connected (C, mile-4 — NOW FIRES)** | +2856 FC, **+112 ReduceSum = the reference's 112**, +2968 Slice, +6048 Reshape |
+| 72 | convert-fc-to-conv (D) | +3642 Convolution (ref exit 2998; the +644 = ours converting the 56 attention MatMul-class FCs the reference leaves as IE.MatMul — recorded divergence to reconcile at the G round) |
+| 132 | **adjust-layouts — THE STOP** | the ReduceSum SW-layout model (ReduceDimsOrderOpModelForSW) — the 112 decompression ReduceSums reach it because E hasn't converted them |
+
+**The exit census at the stop: ours 26004 ops (was 7565 at mile-4)
+/ 23 type diffs.** Every remaining delta maps onto the E/F/G + tail
+chain: AvgPool −224 / MaxPool −28 / GroupConvolution −28 /
+ReduceSum +111 → E+F+G; DynamicDequantize +2970 / Convolution +644 /
+MatMul −56 → the DynDeq→quantized-weight absorption (G's chain — the
+reference's exit Convs carry `!quant.uniform<quantile<ui4>>` weights);
+PermuteCast −820 / ShapeCast −420 / LayoutCast −168 / AR +7030 /
+Slice +1343 / const +2999 / Concat +83 / Reshape −55 / Multiply +55 /
+Add −85 / Reorder +28 / StridedSlice +56 / Broadcast +56 /
+ScaleShift +84 → the blocked member-132+ tail (adjust-layouts and
+everything after — the layouts/permute machinery + the late folds
+178-181), all downstream of the E-dependent stop.
+
+**THE SUBSTRATE WORK THIS MILE (load-bearing for the rest of A→G):**
+- the canonicalizer's convert fold stamps `storage_elem` (the
+  CastElemType==moveBuffer semantics, cast_elem_type.cpp:34-38) — the
+  i4/u8 base element A's getTrueElemType reads;
+- `apply_patterns_greedily_fold_on_change` — executors at a
+  canonicalizer's fold fixed point skip the whole-block sweep on
+  no-change rounds (the zdec6 compile-perf gate class);
+- the arena's `erase_op` drops the attribute payload (the const byte
+  windows — the multi-MB leak; name/operands/results stay: the gqa
+  blob gate PROVED stale reads of detached ops are load-bearing —
+  the full liveness audit is recorded debt);
+- `fold_const_slice`'s contiguous-run fast path — bit-exact for the
+  packed sub-byte types (the old gather was byte-wrong for si4) and
+  memcpy-based for the 2968 per-group slices;
+- `ZEOLITE_DSIE_FULL_CENSUS=1` (every member's full type census) and
+  `ZEOLITE_DEBUG_GREEDY_ROUNDS=1` (per-round driver instrumentation).
+
+**THE HONEST INCIDENTS (both root-caused, both fixed in-tree):** the
+dim_mapping per-out/per-in convention bug (the 17-minute runaway
+member 66 — the merged AR got [2048,12,128] instead of [2048,1536],
+B split every merged chain on axis 0 into OC groups; two OOM cores
+and the gqa-gate miss it caused along the way); the gqa blob gate
+having been silently skipped by full-suite runs aborting at an
+earlier perf-flake binary (the gate order lesson: run the byte-gate
+binary directly after any IR-core change).
+
+**THE MILE-6 ENTRY POINTS (ranked):**
+1. **E — convert-reduce-to-pooling's ReduceSum arm** (member 78,
+   convert_reduce_to_pooling.cpp:526-570 + generalReduceRewrite
+   :160-366 + constructAvgOpParams :88-165): unblocks THE member-132
+   stop (the ReduceSum SW layout model) and owns AvgPool −224. The
+   gates need the config defaults (isReduceOpSupportedOnNCE,
+   NPU40XX maxKernelSize) + VPU::isNCEReduceSupported (VPU-dialect
+   surface) + the channelReductionChecker; the pinned fire is the
+   C-axis avoidExpandCase form (reshape_in [1,16,G,OC/16] →
+   transpose → AvgPool[kernel G,1] → transpose → reshape_out →
+   Multiply(G) — the exit dump's [1,16,12,128]-input two-pool chains
+   are F's split of exactly this).
+2. **F — handle-large-kernels' GeneralPoolingBase split** (:305-440 +
+   calculateKernelsInfo): the [12,1] → [6,1]-strides-6 +
+   [2,1]-static_scale-12 chains (removeStaticScale/updateStaticScale
+   :367/:397 — the static_scale the ReduceSum arm's Multiply folds
+   into).
+3. **G — convert-to-palletization-lut** (NPU40XX
+   convert_to_palletization_lut_strategy.cpp, changeWeightTypeToLUT
+   :23-96) + the DynDeq→quantized-weight absorption that zeroes the
+   exit's +2970 DynDeq (the reference's Conv/MatMul weights carry
+   the quantile/quant.uniform types — the weight-table machinery).
+4. The member-65 gap (convert-dq-raw-data-type-to-quantized, 118
+   lines, the QuantizeCast bridge) before B's arm is exercised.
+5. The late tail (178-181) once the population converges; the
+   Convolution +644 / MatMul −56 divergence reconciles at the G round.
+
 
 ## (g) Original first-mile characterization (superseded by (c)-(e))
 
