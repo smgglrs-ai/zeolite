@@ -48,7 +48,7 @@ enum Status {
     Unrecorded,
 }
 
-include!("lit_ie_canonicalize_table.rs");
+include!("lit/ie_canonicalize_table.rs");
 
 #[test]
 fn ie_canonicalize_family() {

@@ -2055,6 +2055,214 @@ fn main() {
                 }
             }
         }
+        "vpux-foldgate" => {
+            // zeolite vpux-foldgate <model.xml> <model.bin> <canonical.xml>
+            //   <canonical.bin> — THE FOLD-VALUE GATE (mile-3 item (i).2):
+            // run the nGraph pass pipeline over the RAW graph, then
+            // byte-compare EVERY Constant of the reference's canonical
+            // dump (scripts/ds-canonical-dump.sh — the graph state the
+            // reference serializes AFTER runNGraphPasses, whose .bin
+            // carries the FOLDED constants' bytes) against OUR post-pass
+            // Constant of the same name. The census gate (vpux-ngraph)
+            // proves the layer SET; this gate proves the VALUES — the
+            // value-level completion of the mile-2 equivalence (the
+            // zero-point pair was the spot check; this is the sweep).
+            // Exit 1 on any byte/type/shape/name-set mismatch.
+            let (x, b, cx, cb) = match (args.get(2), args.get(3), args.get(4), args.get(5)) {
+                (Some(x), Some(b), Some(cx), Some(cb)) => {
+                    (x.clone(), b.clone(), cx.clone(), cb.clone())
+                }
+                _ => {
+                    eprintln!(
+                        "usage: zeolite vpux-foldgate <model.xml> <model.bin> <canonical.xml> <canonical.bin>"
+                    );
+                    std::process::exit(2);
+                }
+            };
+            let xml = std::fs::read(&x).unwrap_or_else(|e| panic!("read {x}: {e}"));
+            let bin = std::fs::read(&b).unwrap_or_else(|e| panic!("read {b}: {e}"));
+            let mut model = match zeolite::vpux::frontend::ov_ir::read_model(&xml, &bin) {
+                Ok(m) => m,
+                Err(e) => {
+                    println!("vpux-foldgate: DESERIALIZE stop: {e}");
+                    std::process::exit(1);
+                }
+            };
+            match zeolite::vpux::frontend::ngraph_passes::run_ngraph_passes(&mut model) {
+                Ok(_) => {}
+                Err(e) => {
+                    println!("vpux-foldgate: NGRAPH PASS stop: {e}");
+                    std::process::exit(1);
+                }
+            }
+            // Our post-pass Constants by name: (element_type, shape, the
+            // byte window — `owned` windows index owned_weights, the
+            // pass-synthesized folds; the rest index the original bin).
+            let mut ours: std::collections::HashMap<
+                &str,
+                (&zeolite::vpux::frontend::ov_ir::ElemType, &Vec<i64>, &[u8]),
+            > = std::collections::HashMap::new();
+            for l in &model.layers {
+                if l.type_name != "Constant" {
+                    continue;
+                }
+                let cd = l.const_decl.as_ref().unwrap();
+                let bytes = if cd.owned {
+                    &model.owned_weights[cd.offset as usize..(cd.offset + cd.size) as usize]
+                } else {
+                    &bin[cd.offset as usize..(cd.offset + cd.size) as usize]
+                };
+                ours.insert(
+                    l.friendly_name.as_str(),
+                    (&cd.element_type, &cd.shape, bytes),
+                );
+            }
+            // The canonical side: structure via read_model (the census
+            // gate's own reader — the bin is NOT loaded; each Constant's
+            // bytes are seek-read from the canonical .bin at its
+            // (offset, size), keeping peak RSS at the raw-graph level).
+            let cxml = std::fs::read(&cx).unwrap_or_else(|e| panic!("read {cx}: {e}"));
+            let canon = zeolite::vpux::frontend::ov_ir::read_model(&cxml, &[]).unwrap();
+            let mut cbin = std::io::BufReader::new(
+                std::fs::File::open(&cb).unwrap_or_else(|e| panic!("open {cb}: {e}")),
+            );
+            let (mut compared, mut equal, mut missing, mut mismatched) =
+                (0usize, 0usize, 0usize, 0usize);
+            let mut first_mismatches: Vec<String> = Vec::new();
+            for l in &canon.layers {
+                if l.type_name != "Constant" {
+                    continue;
+                }
+                let cd = l.const_decl.as_ref().unwrap();
+                let mut cbytes = vec![0u8; cd.size as usize];
+                use std::io::{Read, Seek, SeekFrom};
+                cbin.seek(SeekFrom::Start(cd.offset)).unwrap();
+                cbin.read_exact(&mut cbytes).unwrap();
+                compared += 1;
+                let Some(&(ety, shape, bytes)) = ours.get(l.friendly_name.as_str()) else {
+                    // fresh-named on the canonical side — phase 2's set
+                    missing += 1;
+                    continue;
+                };
+                if ety != &cd.element_type || shape != &cd.shape || bytes != cbytes.as_slice() {
+                    mismatched += 1;
+                    let why = if ety != &cd.element_type {
+                        format!("type {:?} vs canonical {:?}", ety, cd.element_type)
+                    } else if shape != &cd.shape {
+                        format!("shape {shape:?} vs canonical {:?}", cd.shape)
+                    } else {
+                        // localize the first differing byte for the report
+                        let pos = bytes
+                            .iter()
+                            .zip(cbytes.iter())
+                            .position(|(a, b)| a != b)
+                            .unwrap_or(bytes.len().min(cd.size as usize));
+                        format!(
+                            "bytes differ at elem {} ({}/{} bytes, our {:02x} vs canonical {:02x})",
+                            pos,
+                            bytes.len(),
+                            cd.size,
+                            bytes.get(pos).copied().unwrap_or(0),
+                            cbytes.get(pos).copied().unwrap_or(0)
+                        )
+                    };
+                    if first_mismatches.len() < 10 {
+                        first_mismatches.push(format!("'{}': {}", l.friendly_name, why));
+                    }
+                } else {
+                    equal += 1;
+                }
+            }
+            println!(
+                "vpux-foldgate: phase 1 — {compared} canonical Constants, {equal} byte-equal by name, {mismatched} value-mismatched, {missing} fresh-named"
+            );
+            // Phase 2 — the naming-artifact set: the canonical's
+            // fresh-named Constants (ConstantFolding's replacements get
+            // OV default names from a global node counter; OUR synthesis
+            // keeps `friendly_name_from` names) matched by CONTENT —
+            // (element_type, shape, bytes) multiset equality. The VALUES
+            // are the gate; reproducing the reference's global-counter
+            // names is a recorded follow-up (they depend on every node
+            // construction in the OV pass machinery).
+            let mut unmatched_pool: Vec<(
+                zeolite::vpux::frontend::ov_ir::ElemType,
+                Vec<i64>,
+                Vec<u8>,
+            )> = Vec::new();
+            for l in &model.layers {
+                if l.type_name != "Constant"
+                    || canon
+                        .layers
+                        .iter()
+                        .any(|c| c.friendly_name == l.friendly_name)
+                {
+                    continue;
+                }
+                let cd = l.const_decl.as_ref().unwrap();
+                let bytes = if cd.owned {
+                    &model.owned_weights[cd.offset as usize..(cd.offset + cd.size) as usize]
+                } else {
+                    &bin[cd.offset as usize..(cd.offset + cd.size) as usize]
+                };
+                unmatched_pool.push((cd.element_type, cd.shape.clone(), bytes.to_vec()));
+            }
+            println!(
+                "vpux-foldgate: phase 2 — {} fresh-named canonical Constants vs {} of ours (content match)",
+                missing, unmatched_pool.len()
+            );
+            let mut content_matched = 0usize;
+            for l in &canon.layers {
+                if l.type_name != "Constant" || ours.contains_key(l.friendly_name.as_str()) {
+                    continue;
+                }
+                let cd = l.const_decl.as_ref().unwrap();
+                let mut cbytes = vec![0u8; cd.size as usize];
+                use std::io::{Read, Seek, SeekFrom};
+                cbin.seek(SeekFrom::Start(cd.offset)).unwrap();
+                cbin.read_exact(&mut cbytes).unwrap();
+                let hit = unmatched_pool
+                    .iter()
+                    .position(|(t, s, b)| *t == cd.element_type && *s == cd.shape && b == &cbytes);
+                match hit {
+                    Some(i) => {
+                        unmatched_pool.swap_remove(i);
+                        content_matched += 1;
+                    }
+                    None => {
+                        if first_mismatches.len() < 10 {
+                            first_mismatches.push(format!(
+                                "'{}' (fresh-named, {:?} {:?}) has no byte-equal counterpart in our post-pass graph",
+                                l.friendly_name, cd.element_type, cd.shape
+                            ));
+                        }
+                    }
+                }
+            }
+            let leftover = unmatched_pool.len();
+            println!(
+                "vpux-foldgate:   {content_matched} content-matched, {leftover} of ours unmatched"
+            );
+            for u in unmatched_pool.iter().take(10) {
+                println!(
+                    "vpux-foldgate:   ours-unmatched: {:?} {:?} first-bytes {:02x?}",
+                    u.0,
+                    u.1,
+                    &u.2[..u.2.len().min(16)]
+                );
+            }
+            for m in &first_mismatches {
+                println!("vpux-foldgate:   {m}");
+            }
+            if mismatched == 0 && missing == content_matched && leftover == 0 {
+                println!(
+                    "vpux-foldgate: FOLD-VALUE gate PASS (every Constant byte-equal; {} by name + {} by content)",
+                    equal, content_matched
+                );
+            } else {
+                println!("vpux-foldgate: FOLD-VALUE gate FAIL");
+                std::process::exit(1);
+            }
+        }
         "vpux-walk" => {
             // zeolite vpux-walk <model.xml> <model.bin> — the FIRST-MILE
             // walk: run OUR translation chain (the wave-2 frontend:

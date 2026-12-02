@@ -92,6 +92,9 @@ pub struct NGraphPassReport {
     pub cse_merged: usize,
     /// DCE: layers removed as unreachable.
     pub dce_removed: usize,
+    /// `AlignEltwiseInputRanks`: Constant inputs of numpy-broadcast
+    /// binary eltwises reshaped to the output rank (1-prepended).
+    pub eltwise_ranks_aligned: usize,
 }
 
 /// `runNGraphPasses` — mutates the model in place (the layer list is
@@ -123,6 +126,11 @@ pub fn run_ngraph_passes(model: &mut OvModel<'_>) -> Result<NGraphPassReport, St
 
     // ---- 3 (round 2): ConstantFolding over the rewritten chains --------
     constant_folding(model, &mut report)?;
+
+    // ---- 3c: AlignEltwiseInputRanks (MOC member) ------------------------
+    // (inside CommonOptimizations AFTER the CF sweeps that fold the
+    // neg-scalar Converts — the aligned Constants are the fold products)
+    align_eltwise_input_ranks(model, &mut report);
 
     // ---- 7: SharedOpOptimization (CSE) ----------------------------------
     shared_op_optimization(model, &mut report);
@@ -1875,6 +1883,143 @@ fn remap_old(
         .get(&(li, oo))
         .copied()
         .or_else(|| Some((base[li], oo)).filter(|_| base[li] != usize::MAX))
+}
+
+// ---------------------------------------------------------------------
+// AlignEltwiseInputRanks (align_eltwise_input_ranks.cpp:44-76 — a MOC
+// member, IE.cpp's addCommonOptimizationsPasses)
+// ---------------------------------------------------------------------
+
+/// The pattern's wrap_type set (:37-41): SquaredDifference,
+/// BinaryElementwiseComparison, BinaryElementwiseLogical,
+/// BinaryElementwiseArithmetic, FakeQuantize. NB the
+/// BinaryElementwiseBitwise family (BitwiseAnd/Or/Xor, opset13) is NOT
+/// in the set — the raw scalar `new_ones` Boolean feeding the mask
+/// BitwiseAnd stays UNaligned in the canonical (pinned by the gate).
+const ALIGN_ELTWISE_TYPES: &[&str] = &[
+    "Add",
+    "Subtract",
+    "Multiply",
+    "Divide",
+    "FloorMod",
+    "Mod",
+    "Power",
+    "SquaredDifference",
+    "Less",
+    "LessEqual",
+    "Greater",
+    "GreaterEqual",
+    "Equal",
+    "NotEqual",
+    "LogicalAnd",
+    "LogicalOr",
+    "LogicalXor",
+    "FakeQuantize",
+];
+
+/// For every numpy-broadcast binary eltwise whose Constant input rank is
+/// lower than the (static) output rank, replace that input with a NEW
+/// Constant of the same bytes and a 1-prepended shape (:59-63
+/// `Constant(*const_node, new_shape)` + `copy_runtime_info`; the orphaned
+/// source Constant is DCE'd by the pass-manager cleanup). FIRES on the
+/// 56 neg-scalar Convert fold products feeding the rank-4 neg Multiplies
+/// — the canonical dump's [1,1,1,1] `Constant_39496`-class constants.
+fn align_eltwise_input_ranks(model: &mut OvModel<'_>, report: &mut NGraphPassReport) {
+    let mut edits: Vec<(usize, usize, OvLayer)> = Vec::new();
+    for (i, l) in model.layers.iter().enumerate() {
+        if !ALIGN_ELTWISE_TYPES.contains(&l.type_name.as_str()) {
+            continue;
+        }
+        // :49-53 — auto_broadcast NUMPY gate (the v1 binary default when
+        // the serialized attr is absent).
+        let ab = l
+            .data
+            .iter()
+            .find(|(k, _)| k == "auto_broadcast")
+            .map(|(_, v)| v.as_str());
+        if ab.is_some() && ab != Some("numpy") {
+            continue;
+        }
+        // :38 pattern::has_static_rank() + :55 the OUTPUT rank
+        let Some(out0) = l.output_ports.first() else {
+            continue;
+        };
+        if out0.dims.iter().any(|d| !matches!(d, Dim::Static(_))) {
+            continue;
+        }
+        let rank = out0.dims.len() as i64;
+        for (j, inp) in l.inputs.iter().enumerate() {
+            let Some((li, _)) = *inp else { continue };
+            let src = &model.layers[li];
+            if src.type_name != "Constant" {
+                continue;
+            }
+            let Some(cd) = src.const_decl.as_ref() else {
+                continue;
+            };
+            let diff = rank - cd.shape.len() as i64;
+            if diff <= 0 {
+                continue;
+            }
+            let mut clone = src.clone();
+            clone.layer_id = model.layers.len() + edits.len();
+            clone.friendly_name = format!("{}.align{}", src.friendly_name, edits.len());
+            let ccd = clone.const_decl.as_mut().unwrap();
+            let mut new_shape = vec![1i64; diff as usize];
+            new_shape.extend_from_slice(&ccd.shape);
+            ccd.shape = new_shape.clone();
+            for p in clone.output_ports.iter_mut() {
+                p.dims = new_shape.iter().map(|&d| Dim::Static(d)).collect();
+            }
+            edits.push((i, j, clone));
+        }
+    }
+    // Apply: insert each clone IMMEDIATELY BEFORE its consumer (the
+    // layer list is in the deserializer's DFS post-order — the
+    // importer requires producers before consumers), remapping every
+    // old layer index.
+    use std::collections::BTreeMap;
+    let mut by_consumer: BTreeMap<usize, Vec<(usize, OvLayer)>> = BTreeMap::new();
+    for (i, j, clone) in edits {
+        by_consumer.entry(i).or_default().push((j, clone));
+    }
+    report.eltwise_ranks_aligned = by_consumer.values().map(|v| v.len()).sum();
+    if by_consumer.is_empty() {
+        return;
+    }
+    let old_layers = std::mem::take(&mut model.layers);
+    let mut map = vec![usize::MAX; old_layers.len()];
+    // (old consumer idx, input port) -> the clone's new index
+    let mut clone_new: std::collections::HashMap<(usize, usize), usize> =
+        std::collections::HashMap::new();
+    let mut new_layers: Vec<OvLayer> =
+        Vec::with_capacity(old_layers.len() + report.eltwise_ranks_aligned);
+    for (i, l) in old_layers.iter().enumerate() {
+        if let Some(eds) = by_consumer.get(&i) {
+            for (j, clone) in eds {
+                clone_new.insert((i, *j), new_layers.len());
+                new_layers.push(clone.clone());
+            }
+        }
+        map[i] = new_layers.len();
+        new_layers.push(l.clone());
+    }
+    for l in new_layers.iter_mut() {
+        for inp in l.inputs.iter_mut() {
+            if let Some((li, oo)) = *inp {
+                if li < old_layers.len() && map[li] != usize::MAX {
+                    *inp = Some((map[li], oo));
+                }
+            }
+        }
+    }
+    // rewire the edited consumer ports to their clones (after the
+    // global remap — the overwrite is the point)
+    for (&(ci, port), &cn) in clone_new.iter() {
+        new_layers[map[ci]].inputs[port] = Some((cn, 0));
+    }
+    model.layers = new_layers;
+    reindex(model);
 }
 
 // ---------------------------------------------------------------------
