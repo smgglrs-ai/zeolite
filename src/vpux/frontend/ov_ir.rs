@@ -196,13 +196,19 @@ pub struct PortData {
 }
 
 /// A Const layer's `<data>` declaration: the weights-provider window
-/// (npu_compiler xml_deserializer.cpp:297-319).
+/// (npu_compiler xml_deserializer.cpp:297-319), or — for a Constant
+/// synthesized by the nGraph pass pipeline (the ConstantFolding reprise,
+/// `frontend/ngraph_passes.rs`) — a window into the model's OWNED buffer
+/// (`OvModel::owned_weights`).
 #[derive(Clone, Debug)]
 pub struct ConstDecl {
     pub element_type: ElemType,
     pub shape: Vec<i64>,
     pub offset: u64,
     pub size: u64,
+    /// True when `offset`/`size` index `OvModel::owned_weights` (a
+    /// pass-synthesized Constant) instead of the serialized `.bin`.
+    pub owned: bool,
 }
 
 /// One parsed layer — the `GenericLayerParams` (xml_deserialize_util.cpp:
@@ -227,6 +233,13 @@ pub struct OvLayer {
     pub output_names: Option<Vec<String>>,
     /// The `.bin` window when this is a Constant.
     pub const_decl: Option<ConstDecl>,
+    /// Per-layer rt_info attribute NAMES (xml_deserialize_util.cpp's
+    /// rt_info deserialization — the nGraph pass pipeline reads marks
+    /// back, e.g. the `decompression` flag the compressed export set on
+    /// the bf16 bias Converts, consumed by `ov::pass::
+    /// KeepConstAndDecompression` IE.cpp:6300). Values are not needed by
+    /// any consumer today (only presence checks) — recorded honestly.
+    pub rt_info: Vec<String>,
     /// Producer per real input port: (ordered-op index, output port id
     /// resolved to the producer's port ordinal). Built during the ordered
     /// creation pass (xml_deserialize_util.cpp:1014-1030).
@@ -270,26 +283,36 @@ pub struct OvModel<'a> {
     pub sink_idxs: Vec<usize>,
     /// The `.bin` bytes (the weights tensor, xml_deserializer.cpp:157-160).
     pub weights: &'a [u8],
+    /// Constants synthesized by the nGraph pass pipeline (folded values,
+    /// TransposeToReshape/VSplit pattern constants) live here; their
+    /// `ConstDecl::owned` windows index this buffer. Empty on a plain
+    /// read_model.
+    pub owned_weights: Vec<u8>,
 }
 
 impl<'a> OvModel<'a> {
     /// The Constant buffer: `set_constant_num_buffer`
     /// (npu_compiler xml_deserializer.cpp:297-319 — the weights provider
     /// hands out the `.bin` window `[offset, offset+size)`).
-    pub fn const_bytes(&self, decl: &ConstDecl) -> Result<&'a [u8], String> {
+    pub fn const_bytes<'s>(&'s self, decl: &ConstDecl) -> Result<&'s [u8], String> {
+        let (buf, what) = if decl.owned {
+            (&self.owned_weights[..], "the pass-synthesized buffer")
+        } else {
+            (self.weights, "the weights buffer")
+        };
         let end = decl
             .offset
             .checked_add(decl.size)
             .ok_or_else(|| "constant offset+size overflow".to_string())?;
-        if end > self.weights.len() as u64 {
+        if end > buf.len() as u64 {
             return Err(format!(
-                "constant window [{}, {}) outside the weights buffer ({} bytes)",
+                "constant window [{}, {}) outside {what} ({} bytes)",
                 decl.offset,
                 end,
-                self.weights.len()
+                buf.len()
             ));
         }
-        Ok(&self.weights[decl.offset as usize..end as usize])
+        Ok(&buf[decl.offset as usize..end as usize])
     }
 }
 
@@ -618,6 +641,7 @@ pub fn read_model<'a>(xml: &'a [u8], bin: &'a [u8]) -> Result<OvModel<'a>, Strin
                 shape,
                 offset,
                 size,
+                owned: false,
             })
         } else {
             None
@@ -641,6 +665,18 @@ pub fn read_model<'a>(xml: &'a [u8], bin: &'a [u8]) -> Result<OvModel<'a>, Strin
             None
         };
 
+        // Per-layer rt_info attribute names (presence checks only —
+        // e.g. `decompression` on the bf16 bias Converts).
+        let rt_info: Vec<String> = raw
+            .xml
+            .child("rt_info")
+            .map(|rt| {
+                rt.children_named("attribute")
+                    .filter_map(|a| a.attr("name").map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+
         let layer = OvLayer {
             layer_id: raw.layer_id,
             version: raw.version.clone(),
@@ -651,6 +687,7 @@ pub fn read_model<'a>(xml: &'a [u8], bin: &'a [u8]) -> Result<OvModel<'a>, Strin
             data,
             output_names,
             const_decl,
+            rt_info,
             inputs,
         };
         index_of.insert(layer_id, layers.len());
@@ -691,6 +728,7 @@ pub fn read_model<'a>(xml: &'a [u8], bin: &'a [u8]) -> Result<OvModel<'a>, Strin
         result_idxs,
         sink_idxs,
         weights: bin,
+        owned_weights: Vec::new(),
     })
 }
 

@@ -1914,6 +1914,147 @@ fn main() {
                 }
             }
         }
+        "vpux-ngraph" => {
+            // zeolite vpux-ngraph <model.xml> <model.bin> [canonical.xml]
+            // — the SECOND MILE walk: run the nGraph pre-import pass
+            // pipeline (ngraph_passes.rs, the runNGraphPasses reprise)
+            // over the RAW deserialized graph, then (a) report the pass
+            // counts, (b) import the POST-PASS module (the walk must
+            // still COMPLETE), (c) when the reference's canonical dump
+            // (scripts/ds-canonical-dump.sh — the graph the reference
+            // serializes AFTER runNGraphPasses, NPU_SERIALIZE_CANONICAL_
+            // MODEL) is given: the census diff + the FOLD-SOUNDNESS gate
+            // (every layer the pipeline removed must be removed in the
+            // reference's canonical too; every surviving name must carry
+            // the same op type). Exit 1 on a soundness violation.
+            let (x, b, canon) = match (args.get(2), args.get(3), args.get(4)) {
+                (Some(x), Some(b), c) => (x.clone(), b.clone(), c.cloned()),
+                _ => {
+                    eprintln!("usage: zeolite vpux-ngraph <model.xml> <model.bin> [canonical.xml]");
+                    std::process::exit(2);
+                }
+            };
+            let xml = std::fs::read(&x).unwrap_or_else(|e| panic!("read {x}: {e}"));
+            let bin = std::fs::read(&b).unwrap_or_else(|e| panic!("read {b}: {e}"));
+            let mut model = match zeolite::vpux::frontend::ov_ir::read_model(&xml, &bin) {
+                Ok(m) => m,
+                Err(e) => {
+                    println!("vpux-ngraph: DESERIALIZE stop: {e}");
+                    std::process::exit(0);
+                }
+            };
+            let before_names: std::collections::BTreeMap<String, String> = model
+                .layers
+                .iter()
+                .map(|l| (l.friendly_name.clone(), l.type_name.clone()))
+                .collect();
+            println!(
+                "vpux-ngraph: raw graph {} layers, {} params, {} results",
+                model.layers.len(),
+                model.parameter_idxs.len(),
+                model.result_idxs.len()
+            );
+            let report = match zeolite::vpux::frontend::ngraph_passes::run_ngraph_passes(&mut model)
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    println!("vpux-ngraph: NGRAPH PASS stop: {e}");
+                    std::process::exit(1);
+                }
+            };
+            println!("vpux-ngraph: pass report: {report:?}");
+            let mut hist = std::collections::BTreeMap::new();
+            for l in &model.layers {
+                *hist.entry(l.type_name.as_str()).or_insert(0usize) += 1;
+            }
+            println!(
+                "vpux-ngraph: post-pass census ({} layers):",
+                model.layers.len()
+            );
+            for (t, n) in &hist {
+                println!("vpux-ngraph:   {t:<28} {n}");
+            }
+            // (b) the post-pass module must still import COMPLETE
+            match zeolite::vpux::frontend::ie::import_network(
+                &model,
+                &zeolite::vpux::frontend::ie::ImportNetworkConfig::default(),
+            ) {
+                Ok(m) => println!(
+                    "vpux-ngraph: post-pass IE import COMPLETE ({} ops)",
+                    m.ops.len()
+                ),
+                Err(e) => {
+                    println!("vpux-ngraph: post-pass IE IMPORT stop: {e}");
+                    std::process::exit(1);
+                }
+            }
+            // (c) the gate vs the reference canonical dump
+            if let Some(cpath) = canon {
+                let cxml = std::fs::read(&cpath).unwrap_or_else(|e| panic!("read {cpath}: {e}"));
+                let canon_model = zeolite::vpux::frontend::ov_ir::read_model(&cxml, &[]).unwrap();
+                let mut canon_hist = std::collections::BTreeMap::new();
+                for l in &canon_model.layers {
+                    *canon_hist.entry(l.type_name.as_str()).or_insert(0usize) += 1;
+                }
+                println!("vpux-ngraph: census diff (ours vs reference canonical):");
+                let mut types: std::collections::BTreeSet<&str> =
+                    hist.keys().chain(canon_hist.keys()).copied().collect();
+                for t in types {
+                    let (a, c) = (
+                        hist.get(t).copied().unwrap_or(0),
+                        canon_hist.get(t).copied().unwrap_or(0),
+                    );
+                    if a != c {
+                        println!(
+                            "vpux-ngraph:   {t:<28} ours {a:>5}  ref {c:>5}  delta {:+}",
+                            a as i64 - c as i64
+                        );
+                    }
+                }
+                println!(
+                    "vpux-ngraph:   TOTAL ours {} ref {}",
+                    model.layers.len(),
+                    canon_model.layers.len()
+                );
+                // fold soundness: our post-pass layer names vs the
+                // canonical's own names.
+                let canon_own: std::collections::HashMap<&str, &str> = canon_model
+                    .layers
+                    .iter()
+                    .map(|l| (l.friendly_name.as_str(), l.type_name.as_str()))
+                    .collect();
+                let mut violations = 0usize;
+                for (name, ty) in &before_names {
+                    let ours_now = model
+                        .layers
+                        .iter()
+                        .find(|l| &l.friendly_name == name)
+                        .map(|l| l.type_name.as_str());
+                    match (ours_now, canon_own.get(name.as_str())) {
+                        (None, Some(_)) => {
+                            // we removed a layer the reference kept
+                            println!("vpux-ngraph: SOUNDNESS VIOLATION: removed '{name}' the canonical keeps as {}", canon_own[name.as_str()]);
+                            violations += 1;
+                        }
+                        (Some(ot), Some(ct)) => {
+                            if ot != *ct {
+                                println!("vpux-ngraph: SOUNDNESS VIOLATION: '{name}' is {ot} ours vs {ct} canonical");
+                                violations += 1;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if violations == 0 {
+                    println!(
+                        "vpux-ngraph: FOLD-SOUNDNESS gate PASS (no over-folding vs the canonical)"
+                    );
+                } else {
+                    println!("vpux-ngraph: FOLD-SOUNDNESS gate FAIL ({violations} violations)");
+                    std::process::exit(1);
+                }
+            }
+        }
         "vpux-walk" => {
             // zeolite vpux-walk <model.xml> <model.bin> — the FIRST-MILE
             // walk: run OUR translation chain (the wave-2 frontend:

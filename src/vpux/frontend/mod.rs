@@ -25,6 +25,7 @@
 
 pub mod ie;
 pub mod ir_ext;
+pub mod ngraph_passes;
 pub mod ov_ir;
 pub mod shape_eval;
 pub mod xml;
