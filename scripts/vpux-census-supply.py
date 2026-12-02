@@ -119,6 +119,63 @@ TD_CTOR_STR_RE = re.compile(r"constructor\s*=\s*\"([^\"]+)\"")
 TD_CTOR_BLOCK_RE = re.compile(r"constructor\s*=\s*\[\{\s*\n\s*((?:\w+::)*create\w+Pass[^\n]*)")
 TD_OP_DEF_RE = re.compile(r"def\s+(\w+)\s*:\s*")
 TD_OP_MNEMONIC_RE = re.compile(r":\s*(\w*Op\w*)\s*<\s*\"([^\"]+)\"")
+# stage39-opsrest: the def AFTER this one in the same file — the
+# mnemonic head window must STOP here (the pre-opsrest 400-char window
+# crossed def boundaries and manufactured phantom ops: def
+# IsNotSymElementsAttr (an AttrConstraint) picked up the NEXT def's
+# "Rodata"; def VPUMI37XX_PPETaskOp picked up the next DPUInvariantOp's
+# mnemonic — both pinned in docs/vpux-opsrest-report.md)
+TD_NEXT_DEF_RE = re.compile(r"\ndef\s+\w+\s*:")
+TD_FIRST_BASE_RE = re.compile(r"def\s+\w+\s*:\s*([\w:]+)\s*<")
+
+# td dir name -> census dialect name (for defs whose names carry no
+# <Dialect>_ prefix — the ELF/const/core trees spell the def names
+# bare: `def DataSectionOp : ELF_Op<"CreateSection">` in
+# dialect/ELF/ops.td. Evidence: the td file's own dialect directory)
+TD_DIR_TO_DIALECT = {
+    "core": "Core", "const": "Const", "net": "Net", "config": "Config",
+}
+
+
+def dialect_from_td_path(rel_path):
+    parts = rel_path.replace(os.sep, "/").split("/")
+    if "dialect" in parts:
+        i = parts.index("dialect")
+        if i + 1 < len(parts):
+            d = parts[i + 1]
+            return TD_DIR_TO_DIALECT.get(d, d)
+    return "?"
+
+
+def first_base_angle_group(span):
+    """The <...> template argument group of the def's first base class,
+    quote-aware (CPred<"..."> strings may contain angle brackets)."""
+    m = TD_FIRST_BASE_RE.match(span)
+    if not m:
+        return None
+    i = m.end() - 1  # at the '<'
+    depth = 0
+    while i < len(span):
+        ch = span[i]
+        if ch == '"':
+            j = i + 1
+            while j < len(span):
+                if span[j] == "\\":
+                    j += 2
+                    continue
+                if span[j] == '"':
+                    break
+                j += 1
+            i = j + 1
+            continue
+        if ch == "<":
+            depth += 1
+        elif ch == ">":
+            depth -= 1
+            if depth == 0:
+                return span[m.end():i]
+        i += 1
+    return None
 
 
 def read(path):
@@ -148,16 +205,38 @@ def census_ops(ref):
         text = read(path)
         # an OP def is `def <Dialect>_<Name>Op :` whose base list contains
         # a `<...>Op<  "Mnemonic"` form (tablegen ops take their mnemonic
-        # as the first template argument of an Op base class)
+        # as an argument of an Op base class). stage39-opsrest: the search
+        # span is bounded at the NEXT def (see TD_NEXT_DEF_RE) and a
+        # fallback reads the first quoted argument of an Op-ish base —
+        # VPUIP_TaskOp<1, "NNDMA", ...> spellings put the mnemonic as the
+        # 2nd template arg and the old 400-char window missed 21 real ops
+        # (the whole VPUIP TaskOp family) or matched a NEIGHBORING def's
+        # mnemonic instead.
+        rel_path = rel(path, tblgen_root)
         for m in TD_OP_DEF_RE.finditer(text):
             name = m.group(1)
-            head = text[m.start() : m.start() + 400]
-            mm = TD_OP_MNEMONIC_RE.search(head)
-            if not mm:
-                continue  # not an op def (interface/attr/struct/bitfield def)
-            dialect = name.split("_", 1)[0] if "_" in name else "?"
+            nxt = TD_NEXT_DEF_RE.search(text, m.start() + 1)
+            span = text[m.start(): nxt.start() if nxt else len(text)]
+            mm = TD_OP_MNEMONIC_RE.search(span)
+            if mm:
+                mnemonic = mm.group(2)
+            else:
+                bm = TD_FIRST_BASE_RE.match(span)
+                if not bm or "Op" not in bm.group(1):
+                    continue  # not an op def (attr/struct/bitfield def)
+                args = first_base_angle_group(span) or ""
+                qs = re.findall(r'"((?:[^"\\]|\\.)*)"', args)
+                if not qs:
+                    continue
+                mnemonic = qs[0]
+            if "_" in name:
+                dialect = name.split("_", 1)[0]
+            else:
+                # unprefixed def name (ELF/const/core trees): the dialect
+                # is the td file's own dialect directory
+                dialect = dialect_from_td_path(rel_path)
             rows.append(
-                (dialect, name, mm.group(2), rel(path, tblgen_root),
+                (dialect, name, mnemonic, rel_path,
                  text.count("\n", 0, m.start()) + 1)
             )
     return rows
