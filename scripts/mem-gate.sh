@@ -28,6 +28,16 @@ avail_gb() { awk '/MemAvailable/ {printf "%d", $2/1048576}' /proc/meminfo; }
 exec 8>"$LOCK"
 flock 8
 
+# THE FIFTH-INCIDENT FIX: mem-gate and build-sem were SEPARATE pools —
+# a 7-GB gated process could run beside a 6-GB cargo build (13 GB on a
+# 13-GB-available, swap-full box = the OOM). UNIFIED: a mem-gated
+# process also holds build-sem's slot, so heavy processes and builds
+# NEVER overlap.
+SEM_DIR=${BUILD_SEM_DIR:-/tmp/opencode/build-sem}
+mkdir -p "$SEM_DIR"
+exec 9>"$SEM_DIR/slot0"
+flock 9
+
 # preflight + wait loop
 while [ "$(avail_gb)" -lt "$MIN_GB" ]; do
     echo "mem-gate: ${MIN_GB}GB required, $(avail_gb)GB available — waiting" >&2
