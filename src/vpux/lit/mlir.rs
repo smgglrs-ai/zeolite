@@ -291,17 +291,21 @@ fn parse_stmt(
     ssa_map: &mut HashMap<String, ValueId>,
     aliases: &[(String, String)],
 ) -> Result<(), LitError> {
-    // return %x : T
+    // return %x : T   |   return %x, %y : T, T
     if let Some(rest) = stmt.strip_prefix("return ") {
         let rest = rest.trim();
-        let (name, _ty) = rest
+        let (names, _ty) = rest
             .split_once(':')
             .ok_or_else(|| LitError::Malformed(format!("return: {rest}")))?;
-        let v = *ssa_map
-            .get(name.trim().trim_start_matches('%'))
-            .ok_or_else(|| LitError::Malformed(format!("unknown ssa {}", name.trim())))?;
+        let mut vals = Vec::new();
+        for name in names.split(',') {
+            let v = *ssa_map
+                .get(name.trim().trim_start_matches('%'))
+                .ok_or_else(|| LitError::Malformed(format!("unknown ssa {}", name.trim())))?;
+            vals.push(v);
+        }
         let mut b = OpBuilder::new(ctx);
-        b.create(OpName::new("func", "return"), vec![v], vec![], body);
+        b.create(OpName::new("func", "return"), vals, vec![], body);
         return Ok(());
     }
     // %res = ...
@@ -327,6 +331,13 @@ fn parse_stmt(
     if rest.starts_with("const.Declare") {
         let after = rest["const.Declare".len()..].trim_start();
         parse_const_declare(ctx, body, after, results, ssa_map, aliases)?;
+        return Ok(());
+    }
+
+    // IE.Slice custom assembly (data_movement.td IE_SliceOp):
+    // `$input $static_offsets $static_sizes attr-dict : type($input) to type(results)`
+    if rest.starts_with("IE.Slice ") {
+        parse_ie_slice(ctx, body, rest, results, ssa_map, aliases)?;
         return Ok(());
     }
 
@@ -386,11 +397,69 @@ fn parse_stmt(
 
     let name = OpName::new(dialect, op);
     let mut b = OpBuilder::new(ctx);
-    let created = b.create(name, operands, result_tys, body);
+    let created = b.create(name.clone(), operands, result_tys, body);
     // attrs
     if !attrs_raw.trim().is_empty() {
         for (k, v) in parse_attr_dict(attrs_raw)? {
+            let v = if k == "dim_mapping" {
+                // the array-of-arrays storage form the passes read
+                // (StrArray of comma-joined groups)
+                nested_int_array_to_str_array(&v).unwrap_or(v)
+            } else if k == "static_offsets" {
+                // the per-input offset rows FLATTENED (the substrate
+                // form concat_offsets_attr re-rows by rank)
+                flatten_nested_int_array(&v).unwrap_or(v)
+            } else if k == "operandSegmentSizes" {
+                // `array<i32: 1, 0, 1>` -> IntArray (the variadic
+                // segment encoding; the pass side reads the IntArray)
+                if let Attribute::Opaque(text) = &v {
+                    if let Some(seg) = text
+                        .trim()
+                        .strip_prefix("array<i32:")
+                        .and_then(|r| r.strip_suffix('>'))
+                        .map(|inner| {
+                            inner
+                                .split(',')
+                                .map(|e| e.trim().parse::<i64>())
+                                .collect::<Result<Vec<_>, _>>()
+                                .ok()
+                        })
+                        .flatten()
+                    {
+                        Attribute::IntArray(seg)
+                    } else {
+                        v
+                    }
+                } else {
+                    v
+                }
+            } else {
+                v
+            };
             ctx.set_attr(created, &storage_key(&k), v);
+        }
+    }
+    // IE.Transpose's `order_value = #alias` (the AttrDict keeps the
+    // alias raw): resolve to the permutation IntArray the substrate's
+    // patterns read (ConvertConstToAttr's IntArray form — the same
+    // values the const-operand form folds to). The alias is either a
+    // canonical DimsOrder name (#NCHW) or an input-declared
+    // affine_map alias (#map = affine_map<(d0..) -> (..)>).
+    if name == OpName::new("IE", "Transpose") {
+        if let Some(Attribute::Opaque(raw)) = ctx.get_attr(created, "order") {
+            if let Some(alias) = raw.trim().strip_prefix('#') {
+                let perm = dims_order_from_alias(alias)
+                    .map(|o| o.to_permutation().iter().map(|d| d.0 as i64).collect())
+                    .or_else(|| {
+                        aliases
+                            .iter()
+                            .find(|(n, _)| n.trim_start_matches('#') == alias)
+                            .and_then(|(_, text)| map_perm(text))
+                    });
+                if let Some(perm) = perm {
+                    ctx.set_attr(created, "order", Attribute::IntArray(perm));
+                }
+            }
         }
     }
     if let Some(r) = results {
@@ -447,8 +516,10 @@ fn parse_const_declare(
         };
     let base_ty = parse_type_with_aliases(base_type_text, aliases)?;
 
-    // materialize the dense data as the content window
-    let bytes = dense_to_bytes(dense_inner, &base_ty)?;
+    // materialize the dense data as the content window — SPLATS STAY
+    // SYMBOLIC (one element + the count the splat stands for, on
+    // `lit_splat_count`; see dense_to_bytes)
+    let (bytes, splat_count) = dense_to_bytes(dense_inner, &base_ty)?;
 
     let created = {
         let mut b = OpBuilder::new(ctx);
@@ -456,19 +527,30 @@ fn parse_const_declare(
     };
     ctx.set_attr(created, "content", Attribute::Bytes(bytes.clone()));
     ctx.set_attr(created, "content_bytes", Attribute::Bytes(bytes));
-    // print fidelity metadata (the printer's raw forms)
-    ctx.set_attr(
-        created,
-        "lit_dense_text",
-        Attribute::Opaque(dense_inner.to_string()),
-    );
+    if let Some(count) = splat_count {
+        ctx.set_attr(
+            created,
+            "lit_splat_count",
+            Attribute::Int {
+                value: count,
+                width: 64,
+            },
+        );
+    }
+    // print fidelity metadata (the printer's raw forms): the base type
+    // text + normalized transform list; the dense text prints from the
+    // byte window (mlir normalizes element spellings on print)
     ctx.set_attr(
         created,
         "lit_base_type",
         Attribute::Opaque(base_type_text.to_string()),
     );
     if !transforms.is_empty() {
-        ctx.set_attr(created, "lit_transforms", Attribute::Opaque(transforms));
+        ctx.set_attr(
+            created,
+            "lit_transforms",
+            Attribute::Opaque(normalize_transforms(&transforms)),
+        );
     }
     if let Some(r) = results {
         let vid = ctx.op(created).results[0];
@@ -480,6 +562,87 @@ fn parse_const_declare(
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
+
+/// `%r = IE.Slice %x [offs] [sizes] {attrs} : ty to ty` (the custom
+/// assembly, data_movement.td IE_SliceOp's assemblyFormat).
+fn parse_ie_slice(
+    ctx: &mut IrContext,
+    body: crate::vpux::ir::BlockId,
+    stmt: &str,
+    results: Option<String>,
+    ssa_map: &mut HashMap<String, ValueId>,
+    aliases: &[(String, String)],
+) -> Result<(), LitError> {
+    let after_op = stmt["IE.Slice".len()..].trim_start();
+    let off_open = after_op
+        .find('[')
+        .ok_or_else(|| LitError::Malformed(format!("IE.Slice offsets: {stmt}")))?;
+    let operand = after_op[..off_open].trim();
+    let input = *ssa_map
+        .get(operand.trim_start_matches('%'))
+        .ok_or_else(|| LitError::Malformed(format!("unknown ssa {operand}")))?;
+    let off_close = matching_bracket(after_op, off_open)
+        .ok_or_else(|| LitError::Malformed("IE.Slice offsets bracket".into()))?;
+    let offsets = parseInt_list(&after_op[off_open..=off_close])?;
+    let rest = after_op[off_close + 1..].trim_start();
+    let size_open = rest
+        .find('[')
+        .ok_or_else(|| LitError::Malformed("IE.Slice sizes".into()))?;
+    let size_close = matching_bracket(rest, size_open)
+        .ok_or_else(|| LitError::Malformed("IE.Slice sizes bracket".into()))?;
+    let sizes = parseInt_list(&rest[size_open..=size_close])?;
+    let rest = rest[size_close + 1..].trim_start();
+    // optional attr-dict
+    let (attrs_raw, rest) = if rest.starts_with('{') {
+        let end = matching_brace(rest, 0).ok_or_else(|| LitError::Malformed("attrs".into()))?;
+        (&rest[1..end], rest[end + 1..].trim_start())
+    } else {
+        ("", rest)
+    };
+    // `: ty to ty`
+    let sig = rest
+        .strip_prefix(':')
+        .ok_or_else(|| LitError::Malformed(format!("IE.Slice sig: {stmt}")))?;
+    let (in_ty_text, out_ty_text) = sig
+        .split_once(" to ")
+        .ok_or_else(|| LitError::Malformed(format!("IE.Slice `to`: {stmt}")))?;
+    let _in_ty = parse_type_with_aliases(in_ty_text.trim(), aliases)?;
+    let out_ty = parse_type_with_aliases(out_ty_text.trim(), aliases)?;
+    let created = {
+        let mut b = OpBuilder::new(ctx);
+        b.create(OpName::new("IE", "Slice"), vec![input], vec![out_ty], body)
+    };
+    ctx.set_attr(created, "static_offsets", Attribute::IntArray(offsets));
+    ctx.set_attr(created, "static_sizes", Attribute::IntArray(sizes));
+    if !attrs_raw.trim().is_empty() {
+        for (k, v) in parse_attr_dict(attrs_raw)? {
+            ctx.set_attr(created, &storage_key(&k), v);
+        }
+    }
+    if let Some(r) = results {
+        let vid = ctx.op(created).results[0];
+        ssa_map.insert(r, vid);
+    }
+    Ok(())
+}
+
+/// `[0, 1, 2]` -> [0, 1, 2]
+fn parseInt_list(bracketed: &str) -> Result<Vec<i64>, LitError> {
+    let t = bracketed.trim();
+    let inner = t
+        .strip_prefix('[')
+        .and_then(|r| r.strip_suffix(']'))
+        .ok_or_else(|| LitError::Malformed(format!("int list: {bracketed}")))?;
+    let mut out = Vec::new();
+    for e in split_commas(inner)? {
+        out.push(
+            e.trim()
+                .parse::<i64>()
+                .map_err(|_| LitError::Malformed(format!("int list elem: {e}")))?,
+        );
+    }
+    Ok(out)
+}
 
 pub fn parse_type(s: &str) -> Result<NdType, LitError> {
     parse_type_with_aliases(s, &[])
@@ -532,7 +695,18 @@ fn parse_type_with_aliases(s: &str, aliases: &[(String, String)]) -> Result<NdTy
                     .and_then(|(_, text)| dims_order_from_map_text(text))
             })
             .ok_or_else(|| LitError::Unsupported(format!("layout order: {name}")))?,
-        None => DimsOrder::from_num_dims(shape.len()),
+        None => {
+            // DimsOrder::fromNumDims caps at MAX_NUM_DIMS (dims_order.cpp
+            // validateNumDims) — a deeper fixture declines loudly
+            // (recorded), never panics the harness
+            if shape.len() > crate::vpux::ir::types::MAX_NUM_DIMS {
+                return Err(LitError::Unsupported(format!(
+                    "tensor rank {} exceeds DimsOrder's MAX_NUM_DIMS",
+                    shape.len()
+                )));
+            }
+            DimsOrder::from_num_dims(shape.len())
+        }
     };
     Ok(NdType::new(Shape::new(shape), order, elem, MemoryKind::DDR))
 }
@@ -707,35 +881,54 @@ pub fn print_type(t: &NdType) -> String {
 // dense data <-> bytes
 // ---------------------------------------------------------------------------
 
+/// The hard materialization bound (defense-in-depth behind the
+/// symbolic-splat model): a single const window larger than this is
+/// declined loudly (Unsupported / a fold decline), never silently
+/// capped. The reference keeps such payloads symbolic too — a
+/// `dense<0.0> : tensor<1024x1024x1024xf32>` fixture (4 GiB of f32)
+/// stays a splat attribute, not an allocation.
+pub const MATERIALIZE_BOUND: usize = 16 << 20;
+
 /// Flatten a dense literal (`[[[1], [0]]]` or splat `2.0`) to the
-/// little-endian byte window of `ty` (splats EXPANDED to the full
-/// element count — the payload the const-folding paths read).
-fn dense_to_bytes(inner: &str, ty: &NdType) -> Result<Vec<u8>, LitError> {
+/// little-endian byte window of `ty`. SPLATS STAY SYMBOLIC: the
+/// window carries ONE element and `Ok((bytes, Some(count)))` reports
+/// the element count the splat stands for (the 2026-12-02 OOM: the
+/// eager expansion of a giant splat fixture allocated 4 GiB in one
+/// `push_elem_bytes` loop and killed the host; the reference's
+/// ContentAttr keeps splats lazy — `isSplat()`/`getSplatValue` never
+/// touch the payload). Nested-list payloads are real data and
+/// materialize in full, bounded by MATERIALIZE_BOUND.
+fn dense_to_bytes(inner: &str, ty: &NdType) -> Result<(Vec<u8>, Option<i64>), LitError> {
     let inner = inner.trim();
-    let total = ty.num_elements().max(0) as usize;
+    let total = ty.num_elements().max(0);
     let is_splat = !inner.starts_with('[');
     let mut out = Vec::new();
-    let count = if is_splat { total } else { 0 };
     if is_splat {
-        for _ in 0..count {
-            push_elem_bytes(inner, ty, &mut out)?;
-        }
-        return Ok(out);
+        push_elem_bytes(inner, ty, &mut out)?;
+        return Ok((out, Some(total)));
     }
     // nested list: flatten
     let mut flat = Vec::new();
     flatten_dense(inner, &mut flat)?;
-    if flat.len() != total {
+    if flat.len() as i64 != total {
         return Err(LitError::Malformed(format!(
             "dense element count {} != tensor total {}",
             flat.len(),
             total
         )));
     }
+    let width = (ty.elem_type.bit_width() / 8).max(1) as usize;
+    if total as usize * width > MATERIALIZE_BOUND {
+        return Err(LitError::Unsupported(format!(
+            "dense payload {} elements exceeds the {}-MiB materialization bound",
+            total,
+            MATERIALIZE_BOUND >> 20
+        )));
+    }
     for e in flat {
         push_elem_bytes(&e, ty, &mut out)?;
     }
-    Ok(out)
+    Ok((out, None))
 }
 
 fn flatten_dense(s: &str, out: &mut Vec<String>) -> Result<(), LitError> {
@@ -897,17 +1090,40 @@ fn fmt_f64(v: f64) -> String {
     )
 }
 
+/// The mlir FLOAT-ATTR spelling (AsmPrinter::printFloat): the %.6e
+/// scientific form when it round-trips exactly, else the shortest
+/// round-trip decimal with a capital-E exponent (`1.0013580322265625E-5`
+/// — the f64 the f32 eps widens to). Dense ELEMENTS keep fmt_f64
+/// (DenseElementsAttr's own printer).
+fn fmt_f64_attr(v: f64) -> String {
+    let sci = fmt_f64(v);
+    if sci.parse::<f64>().map(|p| p == v).unwrap_or(false) {
+        return sci;
+    }
+    let s = format!("{:e}", v); // "1.0013580322265625e-5"
+    s.replace('e', "E")
+}
+
 /// Print a byte window as a dense literal nested by `ty`'s shape.
 fn bytes_to_dense(bytes: &[u8], ty: &NdType) -> String {
-    let total = ty.num_elements().max(0) as usize;
-    let mut elems = Vec::with_capacity(total);
     let w = (ty.elem_type.bit_width() / 8).max(1) as usize;
+    // defensive: a window shorter than the type's element count
+    // (a transform chain mid-materialization) prints the elements it
+    // has — never panics
+    let total = ty
+        .num_elements()
+        .max(0)
+        .min(if w == 0 { 0 } else { (bytes.len() / w) as i64 }) as usize;
+    let mut elems = Vec::with_capacity(total);
     for i in 0..total {
         let b = &bytes[i * w..(i + 1) * w];
         elems.push(elem_to_text(b, ty.elem_type));
     }
-    // splat collapse: the reference prints splats unbracketed
-    if elems.len() > 1 && elems.windows(2).all(|w| w[0] == w[1]) {
+    // splat collapse: the reference prints splats unbracketed — and a
+    // SYMBOLIC splat window (one element standing for the count on
+    // lit_splat_count) prints the same form; a genuinely-1-element
+    // tensor is also a splat in mlir's model (dense<5>)
+    if !elems.is_empty() && elems.windows(2).all(|w| w[0] == w[1]) {
         return elems[0].clone();
     }
     let dims: Vec<i64> = ty.shape.raw().to_vec();
@@ -927,7 +1143,56 @@ fn elem_to_text(b: &[u8], e: ElemType) -> String {
     }
 }
 
+/// Read one element of a byte window as f64 (the const-value readers
+/// the ContentAttr folds compute over — Content::getSplatValue<double>
+/// reads the element at its own type and converts).
+pub fn elem_to_f64(b: &[u8], e: ElemType) -> Option<f64> {
+    macro_rules! int {
+        ($t:ty, unsigned) => {{
+            let w = std::mem::size_of::<$t>();
+            let mut buf = [0u8; 8];
+            buf[..w].copy_from_slice(b.get(..w)?);
+            <$t>::from_le_bytes(buf[..w].try_into().ok()?) as f64
+        }};
+        ($t:ty) => {{
+            let w = std::mem::size_of::<$t>();
+            let mut buf = [0u8; 8];
+            buf[..w].copy_from_slice(b.get(..w)?);
+            <$t>::from_le_bytes(buf[..w].try_into().ok()?) as f64
+        }};
+    }
+    Some(match e {
+        ElemType::F32 => f32::from_le_bytes(b.try_into().ok()?) as f64,
+        ElemType::F64 => f64::from_le_bytes(b.try_into().ok()?),
+        ElemType::F16 => f16_bits_to_f32(u16::from_le_bytes(b.try_into().ok()?)) as f64,
+        ElemType::I8 => int!(i8),
+        ElemType::I16 => int!(i16),
+        ElemType::I32 => int!(i32),
+        ElemType::I64 => int!(i64),
+        ElemType::U8 => int!(u8, unsigned),
+        ElemType::U16 => int!(u16, unsigned),
+        ElemType::U32 => int!(u32, unsigned),
+        ElemType::U64 => int!(u64, unsigned),
+        _ => return None,
+    })
+}
+
+/// Write one f64 element value at `e`'s width (the materialized
+/// windows the ContentAttr folds stamp on `content_bytes`).
+pub fn f64_to_elem_bytes(v: f64, e: ElemType) -> Option<Vec<u8>> {
+    Some(match e {
+        ElemType::F32 => (v as f32).to_le_bytes().to_vec(),
+        ElemType::F64 => v.to_le_bytes().to_vec(),
+        ElemType::F16 => f32_to_f16_bits(v as f32).to_le_bytes().to_vec(),
+        _ => return None,
+    })
+}
+
 fn nest(elems: &[String], dims: &[i64]) -> String {
+    if dims.is_empty() {
+        // rank-0: mlir prints the single element unbracketed
+        return elems.first().cloned().unwrap_or_default();
+    }
     if dims.len() == 1 {
         return format!("[{}]", elems.join(", "));
     }
@@ -935,8 +1200,11 @@ fn nest(elems: &[String], dims: &[i64]) -> String {
     let mut parts = Vec::new();
     let mut i = 0;
     while i < elems.len() {
-        parts.push(nest(&elems[i..i + chunk], &dims[1..]));
-        i += chunk;
+        // defensive: a short window (a transform chain's intermediate
+        // shape) nests the elements it has — never panics
+        let end = (i + chunk).min(elems.len());
+        parts.push(nest(&elems[i..end], &dims[1..]));
+        i = end;
     }
     format!("[{}]", parts.join(", "))
 }
@@ -955,9 +1223,14 @@ fn parse_attr_dict(s: &str) -> Result<Vec<(String, Attribute)>, LitError> {
         if part.is_empty() {
             continue;
         }
-        let (k, v) = part
-            .split_once('=')
-            .ok_or_else(|| LitError::Malformed(format!("attr: {part}")))?;
+        let (k, v) = match part.split_once('=') {
+            Some(kv) => (kv.0.trim().to_string(), kv.1.trim()),
+            // a bare name is mlir's UnitAttr (prints back bare)
+            None => {
+                out.push((part.trim().to_string(), Attribute::Opaque("unit".into())));
+                continue;
+            }
+        };
         let k = k.trim().to_string();
         let v = v.trim();
         let attr: Option<Attribute> = if v == "true" {
@@ -998,6 +1271,48 @@ fn parse_attr_dict(s: &str) -> Result<Vec<(String, Attribute)>, LitError> {
     Ok(out)
 }
 
+/// `[[0], [0, 1], [2]]` (the dim_mapping pretty form) -> StrArray of
+/// comma-joined groups ("0", "0,1", "2") — the substrate storage form
+/// (ar_dim_mapping_attr). Non-integer groups decline (None).
+fn nested_int_array_to_str_array(v: &Attribute) -> Option<Attribute> {
+    let Attribute::Opaque(text) = v else {
+        return None;
+    };
+    let t = text.trim();
+    let inner = t.strip_prefix('[')?.strip_suffix(']')?;
+    let mut groups = Vec::new();
+    for g in split_commas(inner).ok()? {
+        let g = g.trim();
+        let gi = g.strip_prefix('[')?.strip_suffix(']')?;
+        let joined = split_commas(gi)
+            .ok()?
+            .into_iter()
+            .map(|e| e.trim().parse::<i64>().ok().map(|n| n.to_string()))
+            .collect::<Option<Vec<_>>>()?
+            .join(",");
+        groups.push(joined);
+    }
+    Some(Attribute::StrArray(groups))
+}
+
+/// `[[0, 0, 0], [1, 0, 0]]` -> the flat IntArray [0, 0, 0, 1, 0, 0]
+/// (the substrate's static_offsets form). Non-integer rows decline.
+fn flatten_nested_int_array(v: &Attribute) -> Option<Attribute> {
+    let Attribute::Opaque(text) = v else {
+        return None;
+    };
+    let t = text.trim();
+    let inner = t.strip_prefix('[')?.strip_suffix(']')?;
+    let mut flat = Vec::new();
+    for g in split_commas(inner).ok()? {
+        let g = g.trim().strip_prefix('[')?.strip_suffix(']')?;
+        for e in split_commas(g).ok()? {
+            flat.push(e.trim().parse::<i64>().ok()?);
+        }
+    }
+    Some(Attribute::IntArray(flat))
+}
+
 /// pretty-print key -> substrate storage key (the passes' attr names).
 fn storage_key(pretty: &str) -> String {
     match pretty {
@@ -1027,7 +1342,7 @@ fn print_attr_value(op: &crate::vpux::ir::OpData, key: &str, a: &Attribute) -> O
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
-        Attribute::Float(f) => fmt_f64(*f),
+        Attribute::Float(f) => format!("{} : f64", fmt_f64_attr(*f)),
         Attribute::StrArray(items) => {
             // the dim_mapping storage form: groups as comma-joined
             // strings -> '[[0], [1], [2], [2, 3]]'
@@ -1046,7 +1361,13 @@ fn print_attr_value(op: &crate::vpux::ir::OpData, key: &str, a: &Attribute) -> O
                     .join(", ")
             )
         }
-        Attribute::Opaque(raw) => raw.clone(),
+        Attribute::Opaque(raw) => {
+            if raw == "unit" {
+                // the UnitAttr: prints as the bare key
+                return Some(String::new());
+            }
+            raw.clone()
+        }
         Attribute::Bytes(_) => {
             // const content attrs are printed by the const.Declare arm
             return None;
@@ -1196,7 +1517,12 @@ pub fn print_split(split: &LitSplit) -> String {
             "func.func @{}({}) -> {} {{",
             sym,
             args.join(", "),
-            ret_tys.join(", ")
+            // mlir wraps multi-result signatures in parens
+            if ret_tys.len() > 1 {
+                format!("({})", ret_tys.join(", "))
+            } else {
+                ret_tys.join(", ")
+            }
         );
         // SSA renumbering in program order (MLIR printer semantics)
         let mut names: HashMap<ValueId, String> = HashMap::new();
@@ -1248,6 +1574,21 @@ pub fn print_split(split: &LitSplit) -> String {
                 let _ = writeln!(out, "{line}");
                 continue;
             }
+            if ctx.op(op).name == OpName::new("IE", "Slice") {
+                // the custom assembly: $input $offsets $sizes : ty to ty
+                let input = name_of(ctx.op(op).operands[0], &names);
+                let (offs, sizes) = (
+                    int_array_text(ctx.get_attr(op, "static_offsets")),
+                    int_array_text(ctx.get_attr(op, "static_sizes")),
+                );
+                let in_ty = print_type(&ctx.value(ctx.op(op).operands[0]).ty);
+                let out_ty = print_type(&ctx.value(ctx.op(op).results[0]).ty);
+                let _ = writeln!(
+                    out,
+                    "  {res}IE.Slice {input} {offs} {sizes} : {in_ty} to {out_ty}"
+                );
+                continue;
+            }
             let operands: Vec<String> = ctx
                 .op(op)
                 .operands
@@ -1260,6 +1601,17 @@ pub fn print_split(split: &LitSplit) -> String {
                 if k.starts_with("lit_") || k == "content" || k == "content_bytes" {
                     continue;
                 }
+                // default-valued attrs are OMITTED from the printed
+                // dict (mlir's elide behavior): IE.RMS's eps_mode
+                // defaults to ADD (IE/ops/layer_norm.td
+                // DefaultValuedAttr)
+                if k == "eps_mode" && ctx.op(op).name == OpName::new("IE", "RMS") {
+                    if let Attribute::Opaque(t) = v {
+                        if t.contains("ADD") {
+                            continue;
+                        }
+                    }
+                }
                 // Transpose order -> affine_map alias
                 if k == "order" && ctx.op(op).name == OpName::new("IE", "Transpose") {
                     if let Attribute::IntArray(perm) = v {
@@ -1269,8 +1621,59 @@ pub fn print_split(split: &LitSplit) -> String {
                         continue;
                     }
                 }
+                // IE.Reshape prints its shape attr as `shape_value` (the
+                // .td pretty name — reshape.td:IE_ReshapeOp)
+                if k == "shape" && ctx.op(op).name == OpName::new("IE", "Reshape") {
+                    if let Some(txt) = print_attr_value(ctx.op(op), k, v) {
+                        attr_parts.push(format!("shape_value = {txt}"));
+                        continue;
+                    }
+                }
+                // operandSegmentSizes prints in the mlir pretty form
+                // `array<i32: 1, 0, 1>` (the variadic-segment encoding)
+                if k == "operandSegmentSizes" {
+                    if let Attribute::IntArray(seg) = v {
+                        let items: Vec<String> = seg.iter().map(|s| s.to_string()).collect();
+                        attr_parts.push(format!(
+                            "operandSegmentSizes = array<i32: {}>",
+                            items.join(", ")
+                        ));
+                        continue;
+                    }
+                }
+                // IE.Concat's per-input offset rows print nested
+                // (static_offsets = [[..], [..]], one row per operand)
+                if k == "static_offsets"
+                    && ctx.op(op).name == OpName::new("IE", "Concat")
+                    && ctx.op(op).operands.len() > 1
+                {
+                    if let Attribute::IntArray(flat) = v {
+                        let row = flat.len() / ctx.op(op).operands.len();
+                        if row * ctx.op(op).operands.len() == flat.len() && row > 0 {
+                            let rows: Vec<String> = flat
+                                .chunks(row)
+                                .map(|r| {
+                                    format!(
+                                        "[{}]",
+                                        r.iter()
+                                            .map(|i| i.to_string())
+                                            .collect::<Vec<_>>()
+                                            .join(", ")
+                                    )
+                                })
+                                .collect();
+                            attr_parts.push(format!("static_offsets = [{}]", rows.join(", ")));
+                            continue;
+                        }
+                    }
+                }
                 if let Some(txt) = print_attr_value(ctx.op(op), k, v) {
-                    attr_parts.push(format!("{} = {}", pretty_key(k), txt));
+                    if txt.is_empty() {
+                        // the UnitAttr prints bare
+                        attr_parts.push(pretty_key(k));
+                    } else {
+                        attr_parts.push(format!("{} = {}", pretty_key(k), txt));
+                    }
                 }
             }
             let attr_s = if attr_parts.is_empty() {
@@ -1326,41 +1729,122 @@ fn name_of(v: ValueId, names: &HashMap<ValueId, String>) -> String {
         .unwrap_or_else(|| format!("%v{}", v.0))
 }
 
+/// `[0, 1, 2]` from an IntArray attr (the IE.Slice bracket operands).
+fn int_array_text(a: Option<&Attribute>) -> String {
+    match a.and_then(|a| a.as_int_array()) {
+        Some(v) => format!(
+            "[{}]",
+            v.iter()
+                .map(|i| i.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        None => "[?]".to_string(),
+    }
+}
+
 /// The const.Declare print parts: (dense text, base type text,
-/// transform list). Unmodified parsed consts round-trip their source
-/// forms; rewrites that create consts carry only the byte window —
-/// those print the window nested at the result type (the reference's
-/// ContentAttr base+transform print form is a recorded modeling gap).
+/// transform list) — the reference's ContentAttr print form
+/// (const/attributes/content.cpp: the base content printed from its
+/// DATA, then the transform list; base+transform, NOT the folded
+/// window). The dense text is printed from the byte window at the
+/// BASE type — mlir's AsmWriter always normalizes element spellings
+/// (floats in %.6e), so the input's source spelling is not
+/// round-tripped. Folds that create consts stamp the base window on
+/// `lit_base_bytes` (their `content_bytes` carries the MATERIALIZED
+/// window the substrate's consumers read) and append to
+/// `lit_transforms`.
 fn const_print_parts(ctx: &IrContext, op: OpId) -> (String, String, String) {
-    let dense = match ctx.get_attr(op, "lit_dense_text") {
+    let res_ty = ctx.value(ctx.op(op).results[0]).ty.clone();
+    let base_text = match ctx.get_attr(op, "lit_base_type") {
         Some(Attribute::Opaque(s)) => s.clone(),
-        _ => {
-            // a rewritten const: print from the byte window
-            let ty = ctx.value(ctx.op(op).results[0]).ty.clone();
-            match ctx
-                .get_attr(op, "content_bytes")
-                .or_else(|| ctx.get_attr(op, "content"))
-            {
-                Some(Attribute::Bytes(b)) => bytes_to_dense(b, &ty),
-                _ => "<?>".to_string(),
-            }
-        }
+        _ => print_type(&res_ty),
     };
-    let base = match ctx.get_attr(op, "lit_base_type") {
-        Some(Attribute::Opaque(s)) => s.clone(),
-        _ => print_type(&ctx.value(ctx.op(op).results[0]).ty),
+    let base_ty = parse_type(&base_text).unwrap_or_else(|_| res_ty.clone());
+    let window: Option<Vec<u8>> = match ctx.get_attr(op, "lit_base_bytes") {
+        Some(Attribute::Bytes(b)) => Some(b.clone()),
+        _ => match ctx
+            .get_attr(op, "content_bytes")
+            .or_else(|| ctx.get_attr(op, "content"))
+        {
+            Some(Attribute::Bytes(b)) => Some(b.clone()),
+            _ => None,
+        },
+    };
+    let dense = match window {
+        Some(b) => bytes_to_dense(&b, &base_ty),
+        None => "<?>".to_string(),
     };
     let transforms = match ctx.get_attr(op, "lit_transforms") {
         Some(Attribute::Opaque(s)) => s.clone(),
         _ => String::new(),
     };
-    (dense, base, transforms)
+    (dense, base_text, transforms)
+}
+
+/// Normalize a parsed transform list to the reference's print
+/// spellings: `#const.Add<1.0>` parses (mlir accepts the short float
+/// form) but prints as `#const.Add<1.000000e+00 : f64>`
+/// (const/attributes/add.cpp's AsmPrinter form). Every other
+/// transform arg round-trips verbatim (their pretty printers emit
+/// array/int/map spellings that are already canonical).
+pub(crate) fn normalize_transforms(list: &str) -> String {
+    let t = list.trim();
+    let Some(inner) = t.strip_prefix('[').and_then(|r| r.strip_suffix(']')) else {
+        return t.to_string();
+    };
+    let mut parts = Vec::new();
+    for item in split_commas(inner).unwrap_or_default() {
+        let item = item.trim();
+        if let Some(rest) = item.strip_prefix("#const.Add<") {
+            if let Some(arg) = rest.strip_suffix('>') {
+                if let Ok(v) = arg.trim().parse::<f64>() {
+                    parts.push(format!("#const.Add<{} : f64>", fmt_f64(v)));
+                    continue;
+                }
+            }
+        }
+        parts.push(item.to_string());
+    }
+    format!("[{}]", parts.join(", "))
 }
 
 fn perm_to_affine_map(perm: &[i64]) -> String {
     let ds: Vec<String> = perm.iter().map(|&d| format!("d{d}")).collect();
     let vars: Vec<String> = (0..perm.len()).map(|i| format!("d{i}")).collect();
     format!("affine_map<({}) -> ({})>", vars.join(", "), ds.join(", "))
+}
+
+/// The ContentAttr print of a const.Declare — the form embedded inside
+/// nested-content transforms (`#const.Rescale<Content<...>>`,
+/// const/attributes/rescale.cpp's Content operand print):
+/// `dense<...> : base_type` (+ `, [transforms]`).
+pub fn const_content_print(ctx: &IrContext, op: OpId) -> String {
+    let (dense, base, transforms) = const_print_parts(ctx, op);
+    if transforms.is_empty() {
+        format!("dense<{dense}> : {base}")
+    } else {
+        format!("dense<{dense}> : {base}, {transforms}")
+    }
+}
+
+/// `#const.Transpose<#CN>` — the DimsOrder alias for the permutation
+/// (Const::TransposeAttr's print, const/attributes/transpose.cpp: the
+/// order prints as the DimsOrderAttr alias). Non-canonical orders
+/// would print a generated map alias; the canonical name table
+/// covers every order the folded forms carry.
+pub fn transpose_transform_text(order: &[i64]) -> String {
+    let map_text = perm_to_affine_map(order);
+    match order_name_of_map(&map_text) {
+        Some(name) => format!("#const.Transpose<#{name}>"),
+        None => format!("#const.Transpose<{map_text}>"),
+    }
+}
+
+/// The mlir element-type spelling (the CastElemType transform arg and
+/// the Convert dstElemType attr print).
+pub fn print_elem_spelling(e: ElemType) -> &'static str {
+    print_elem(e)
 }
 
 /// The canonical DimsOrder names (dims_order.cpp's named layouts — the

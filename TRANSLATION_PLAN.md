@@ -4693,3 +4693,91 @@ vs the canonical bin; (ii) the IE-dialect pipeline walk (third mile —
 SDPA/Swish decompositions, refdump at ConvertIEToVPUNCE); (iii) flip
 the pipeline into the default chain once (i) lands.
 ## stage40-dsie2 (2026-12-02, branch stage40-dsie2) — THE MILE-3 CONTINUATION: two ranked owners LANDED (fuse-rms-norm member 22 + fuse-rope's Add/SPLIT_HALF arm member 31 — the IE-exit census's IE.RMS 57 and IE.RoPE 28 now EXACT), member 89 UNBLOCKED (the RMSOpConverter/ConcatConverter/BroadcastConverter additions to convert_shape_to_4d), the walk advanced 89 -> 127 (new stops closed: swap-operations' alignConstant non-single-value bias arm at 96, convert-to-scale-shift's both Subtract arms at 101), and THE OWNER MAP CORRECTED FROM THE DUMP: streaming the 692 MB IE-exit dump proved AvgPool 224 lives INSIDE the ov_ext::linear int4 weight-decompression chains (K-split 1x1 Convs with ui4 quantile-LUT weights + Concat + PermuteCast + an AvgPool-sum with static_scale=N, split into the two-pool forms by handle-large-kernels :367/:397), MaxPool 28 is the kernel-[1,1] identity/layout pool on the SDPA output, ReduceSum 1 is process-asymmetric-zero-points' fix chain — and convert-reduce-to-pooling is a NO-OP owner on this graph (the reference's 57 ReduceMeans are ALL consumed by member 22; the member-89 "cannot legalize ReduceMean" stop was the missing member 22). The remaining census mass (Convolution -2128, AvgPool -224, MaxPool -28, PermuteCast -848, ShapeCast/LayoutCast, much of Slice/Reshape) maps to the ov_ext decompression restructure + the layout tail = the corrected mile-4. Also: the importer's reduce attr renamed to the .td spelling axes_value (latent fidelity fix — the pass readers already parsed it). PERF WALLS (recorded): members 89/96 at ~1.6 s each (the new converters under the conversion driver's retry loop + alignConstant's const scans — functionally correct, needs the driver profiling round); the walk stops at member 127 (MoveConcatThroughTranspose :475-661, the rotary table Concat — a genuine next owner, the reference's own graph carries it past member 31). GATES: cargo test green except the two documented environmental perf flaps (gqa4_dbg_compile_perf 115.9 ms + zdec6_dbg_compile_perf 169 ms — BOTH fail identically at stashed clean HEAD under load avg ~10 from the parallel agent sessions; gqa4 re-passed solo), vpux_wave4_ie_check 5/5 (the pinned translated count 61 -> 62 with FuseRMSNorm), the five full-blob byte gates IDENTICAL, fmt clean, `zeolite blob` sha256 795525b2f699354495325f8232216045608c064dcd60e1f0627be7401ec46c96 unchanged, goldens/corpus read-only, every cargo + the 692 MB dump reads through scripts/build-sem.sh / scripts/mem-gate.sh. Report: docs/vpux-dsgolden.md (j.7)/(j.8).
+## stage40-lit2 (2026-12-02, branch stage40-lit2) — THE LIT-HARNESS ROUND 2: 24 of the 26 recorded findings CLOSED, three more families ported (convert-to-scale-shift, propagate-affine-reshape, fuse-rms-norm — 192 new cases, 76 PASS + 116 recorded findings), the portability scan COMPLETED for the first time (13,950 cases: 37.1% parse-ok), and the 14-GB scan OOM fixed PROPERLY (symbolic splat const-declares — the reference's own lazy ContentAttr model — with a 16-MiB loud-decline materialization bound; peak RSS 947 MB).
+
+THE LIVE FINDING LIST (re-derived first — none of the 26 had shifted
+post-master-merges) AND THE CLOSURES (commits b48b93a..8bc1956):
+
+- 9 rows — ONE parse/print root each, not missing patterns: the
+  Transpose order alias (`order_value = #NCHW` stayed Opaque; the
+  identity fold and ConvertTrivialTransposeToReshape existed and never
+  fired), IE.Reshape's `shape_value` pretty key, and the printer's
+  dense normalization (mlir normalizes element spellings; we
+  round-tripped source text). FuseTrivialTransposeAndReshape was
+  NEVER a missing pattern — the reference produces it as the
+  ConvertTrivialTransposeToReshape -> ConvertToAffineReshape ->
+  FuseAffineReshapes CHAIN (grep-verified: no such pattern exists in
+  the reference source). Plus the missing dynamic-tensor guard
+  (transpose.cpp:309-314).
+- 11 rows — the ContentAttr BASE+TRANSFORM print model
+  (lit_base_bytes/lit_base_type/lit_transforms, corpus-gated) + the
+  Multiply/ConvertLike/ScatterElementsUpdate/AffineReshape const
+  folds, each with the reference citation; the Multiply splat-rhs
+  DECLINE is unconditional (multiply.cpp:79 — the first version
+  over-folded and the gate caught it).
+- 4 rows — the IE.Slice custom assembly + the SubView const fold +
+  Const::swapAffineReshapeAndSubView translated 1:1 (the CRR/
+  SwappingHelper machinery, const/utils/affine_reshape.cpp:192-625)
+  as the MoveSubViewBefore arm — the three Swap* cases pin the
+  swapped forms, DoNotSwap keeps the append order.
+- THE 2 REMAINING findings: the !quant.uniform element-type aliases
+  (ConstFoldQuant, FoldConstTransposeWithQuantizeDimChanged) — they
+  need the quant ElemType surface (parse/print/fold semantics); the
+  RECORDED NEXT ENTRY POINT for this family.
+
+MATCHER fixes the newly-firing folds pinned (reference-faithful):
+CHECK-SAME after a CHECK-DAG group anchors to the group's max-line
+match; plain CHECK continues at the previous match's END POSITION
+(same-line rest searchable); the `]]` substitution close skips regex
+character classes (`[[X:%arg[0-9]]]`).
+
+THE THREE NEW FAMILIES (the reference .mlir files copied VERBATIM,
+expectations never rewritten; tables generated then hand-audited):
+convert-to-scale-shift 12/38 PASS (the Multiply arm :598-663 and the
+scalar-broadcast arm :225-273 are the recorded gaps — the corpus only
+exercised the Add/Subtract bias arms); propagate-affine-reshape 53/95
+PASS (the biggest translated-pass tree; the pass-side fix:
+is_convert_beneficial panicked on func.return's empty results);
+fuse-rms-norm 11/59 PASS (the pass fires the classic arm on the lit
+forms; the eps-mode/clamp/select arms and createGamma are the gaps).
+Parser/print surface they exposed: multi-value return, multi-result
+signatures, Concat's nested static_offsets, operandSegmentSizes'
+array<i32> form, unit attrs, mlir's FLOAT-ATTR spelling (%.6e when it
+round-trips exactly, else the shortest capital-E decimal), the
+default-valued-attr elision (IE.RMS eps_mode = ADD — ~50 of the 58
+initial fuse-rms-norm failures), #IE.eps_mode<MAX>.
+
+THE OOM POST-MORTEM (the third of the day, this branch's scan):
+dense_to_bytes expanded splat declares EAGERLY — a
+`dense<0.0> : tensor<1024x1024x1024xf32>` fixture = 4 GiB in one
+loop; the full-tree scan died at 14 GB RSS and killed the host. FIX:
+splats stay SYMBOLIC (one-element window + lit_splat_count — the
+reference's isSplat()/getSplatValue never touch the payload);
+materialization is on-demand and bounded (16 MiB, LOUD decline);
+transposed/nested/sliced windows all bounds-checked. The bounded scan
+then surfaced two previously-unreachable panics (rank > MAX_NUM_DIMS
+in DimsOrder::from_num_dims; validate_permutation indexing the
+used-dim table before range-checking) — both now loud declines. The
+master-side ulimit -v 12 GB backstop (43c847d) is pulled in
+(50581ca).
+
+PORTABILITY (the number, first complete run — the scan could never
+finish before): 13,950 cases — parse-ok 5,171 (37.1%), unsupported
+7,256 (52.0%), malformed 1,523 (10.9%), 1 file skipped >1 MB.
+docs/data/lit-portability.tsv committed; the top-unsupported-forms
+column is the parser worklist (ShaveCodeGen's top-level forms, the
+conversion passes' region forms, quant types).
+
+GATES: cargo test 1139 passed / 1 failed (the documented zdec6
+compile-perf host-load flap — fails identically at stashed clean
+HEAD), the five full-blob byte gates IDENTICAL, fmt clean, `zeolite
+blob` sha256 795525b2f699354495325f8232216045608c064dcd60e1f0627be7401ec46c96
+unchanged, goldens/corpus read-only, every cargo through
+scripts/build-sem.sh (ulimit-capped) and every big parse through
+scripts/mem-gate.sh. NEXT ENTRY POINTS: (1) the quant ElemType
+surface (closes the last 2 ie-canonicalize findings; also the top
+portability blocker class); (2) the per-case audit + closure of the
+116 recorded findings across the three new families (the
+convert-to-scale-shift Multiply arm and fuse-rms-norm's eps arms are
+the highest-value); (3) the portability worklist — region forms
+(scf/loop) and the ShaveCodeGen top-level forms.

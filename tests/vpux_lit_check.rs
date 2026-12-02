@@ -1,25 +1,27 @@
-//! vpux-lit-check — the IE-canonicalize family gate (stage39-lit).
+//! vpux-lit-check — the lit family gates (stage39-lit + the stage40
+//! rounds).
 //!
-//! The reference's own lit tests for `vpux-opt --canonicalize`
-//! (npu_compiler/tests/lit/NPU/dialect/IE/ops/*.mlir), ported VERBATIM
-//! into tests/lit/data/ie-canonicalize/ (expectations = the reference's
-//! own CHECK lines — never rewritten). Each file is split
-//! (--split-input-file), parsed onto the arena, run through OUR
-//! CanonicalizerPass, printed, and checked.
+//! The reference's own lit tests (npu_compiler/tests/lit/NPU/...),
+//! ported VERBATIM into tests/lit/data/<family>/ (expectations = the
+//! reference's own CHECK lines — never rewritten). Each file is split
+//! (--split-input-file), parsed onto the arena, run through OUR pass
+//! chain, printed, and checked.
 //!
-//! THE STATUS TABLE (below) is the honest record: every test case
-//! (file + func label) carries its expected status. `Pass` cases MUST
-//! pass (a regression). `Finding` cases carry the recorded reason
-//! class — the gate asserts they fail for exactly that class, so
-//! fixing a gap requires flipping the row to Pass in this table (a
-//! visible diff), never deleting it.
+//! THE STATUS TABLES (per family) are the honest record: every test
+//! case (file + func label) carries its expected status. `Pass` cases
+//! MUST pass (a regression). `Finding` cases carry the recorded
+//! reason class — the gate asserts they fail, so fixing a gap
+//! requires flipping the row to Pass in the table (a visible diff),
+//! never deleting it.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use zeolite::vpux::lit::{run_file, LitCaseResult, LitStatus};
+use zeolite::vpux::lit::{run_file_chain, LitCaseResult, LitStatus};
 use zeolite::vpux::passes::canonicalizer::CanonicalizerPass;
+use zeolite::vpux::passes::Pass;
 
+#[allow(dead_code)]
 fn data_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/lit/data/ie-canonicalize")
 }
@@ -27,13 +29,16 @@ fn data_dir() -> PathBuf {
 /// The recorded status of one test case, keyed "file.mlir@FuncLabel".
 ///
 /// REASON CLASSES (the findings):
-///  - `pattern-gap:<name>` — the reference's canonicalization pattern
-///    is not implemented on our side (the CHECK expects a rewrite we
-///    do not perform).
+///  - `pattern-gap:<name>` — the reference's pattern is not
+///    implemented on our side (the CHECK expects a rewrite we do not
+///    perform).
+///  - `pattern-divergence:<w>` — our pattern fires differently than
+///    the reference's.
 ///  - `print-form:<what>` — the SEMANTICS are right but our printer /
 ///    const model cannot express the reference's print form.
 ///  - `parser-gap:<what>` — the input uses an mlir form our parser
 ///    does not support yet.
+#[allow(dead_code)]
 fn expected_status(key: &str) -> Status {
     match TABLE.iter().find(|(k, _)| *k == key) {
         Some((_, s)) => s.clone(),
@@ -50,29 +55,41 @@ enum Status {
 
 include!("lit/ie_canonicalize_table.rs");
 
-#[test]
-fn ie_canonicalize_family() {
+/// The generic family gate: run every ported .mlir in
+/// tests/lit/data/<dir>/ through the pass chain, classify each case
+/// against the family's status table (Pass rows are the regression
+/// net; Finding rows assert the recorded divergence still fails).
+fn family_gate(dir: &str, table: &[(&str, Status)], passes: &mut [&mut dyn Pass]) {
+    let data = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/lit/data")
+        .join(dir);
     let mut results: Vec<LitCaseResult> = Vec::new();
-    let mut files: Vec<_> = std::fs::read_dir(data_dir())
-        .expect("lit data dir")
+    let mut files: Vec<_> = std::fs::read_dir(&data)
+        .unwrap_or_else(|_| panic!("lit data dir {data:?}"))
         .filter_map(|e| e.ok())
         .map(|e| e.path())
         .filter(|p| p.extension().map(|x| x == "mlir").unwrap_or(false))
         .collect();
     files.sort();
-    assert!(!files.is_empty(), "no ported lit files found");
+    assert!(!files.is_empty(), "no ported lit files found in {data:?}");
 
     for f in files {
         let name = f.file_name().unwrap().to_str().unwrap().to_string();
         let text = std::fs::read_to_string(&f).expect("read lit file");
-        results.extend(run_file(&name, &text, &mut CanonicalizerPass));
+        results.extend(run_file_chain(&name, &text, passes));
     }
 
-    // group per file for the report
     let mut per_file: BTreeMap<String, Vec<&LitCaseResult>> = BTreeMap::new();
     for r in &results {
         per_file.entry(r.file.clone()).or_default().push(r);
     }
+
+    let expected_status = |key: &str| -> Status {
+        match table.iter().find(|(k, _)| *k == key) {
+            Some((_, s)) => s.clone(),
+            None => Status::Unrecorded,
+        }
+    };
 
     let mut unrecorded = Vec::new();
     let mut wrong = Vec::new();
@@ -131,7 +148,7 @@ fn ie_canonicalize_family() {
         "status-table violations:\n{}\nreport:\n{report}",
         wrong.join("\n")
     );
-    if TABLE.is_empty() {
+    if table.is_empty() {
         // bootstrap mode: no table yet — print the report for table
         // generation and pass (the committed table is required for the
         // gate to be meaningful; this arm exists only for the first run)
@@ -146,6 +163,11 @@ fn ie_canonicalize_family() {
     // the family must stay non-empty on both sides
     assert!(npass > 0, "no passing cases — harness regression");
     assert!(npass + nfind >= 20, "family too small: {npass}+{nfind}");
+}
+
+#[test]
+fn ie_canonicalize_family() {
+    family_gate("ie-canonicalize", TABLE, &mut [&mut CanonicalizerPass]);
 }
 
 use std::fmt::Write as _;
@@ -240,5 +262,40 @@ fn lit_tree_portability_scan() {
         100.0 * to as f64 / tc as f64,
         100.0 * tu as f64 / tc as f64,
         100.0 * tm as f64 / tc as f64
+    );
+}
+
+include!("lit/convert_to_scale_shift_table.rs");
+include!("lit/propagate_affine_reshape_table.rs");
+include!("lit/fuse_rms_norm_table.rs");
+
+#[test]
+fn convert_to_scale_shift_family() {
+    family_gate(
+        "convert-to-scale-shift",
+        CONVERT_TO_SCALE_SHIFT_TABLE,
+        &mut [&mut zeolite::vpux::passes::convert_to_scale_shift::ConvertToScaleShiftPass],
+    );
+}
+
+#[test]
+fn propagate_affine_reshape_family() {
+    family_gate(
+        "propagate-affine-reshape",
+        PROPAGATE_AFFINE_RESHAPE_TABLE,
+        &mut [&mut zeolite::vpux::passes::propagate_affine_reshape::PropagateAffineReshapePass],
+    );
+}
+
+#[test]
+fn fuse_rms_norm_family() {
+    // the reference RUN line: --fuse-rmsnorm --canonicalize
+    family_gate(
+        "fuse-rms-norm",
+        FUSE_RMS_NORM_TABLE,
+        &mut [
+            &mut zeolite::vpux::passes::fuse_rms_norm::FuseRMSNormPass,
+            &mut CanonicalizerPass,
+        ],
     );
 }

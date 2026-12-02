@@ -1,0 +1,64 @@
+dir	n_cases	n_parse_ok	n_unsupported	n_malformed	top_unsupported_forms
+NPU/ShaveCodeGen	171	0	153	18	top-level formx152, typex1
+NPU/conversion/passes	1	0	1	0	top-level formx1
+NPU/conversion/passes/AddELFRelocations	15	0	13	2	top-level formx13
+NPU/conversion/passes/Hostcode2Bytecode	70	0	68	2	top-level formx68
+NPU/conversion/passes/IE2VPU	284	132	145	7	alias formx1, const content formx29, element-type alias declarationx83
+NPU/conversion/passes/ShaveCodeGen	198	0	162	36	element-type alias declarationx6, top-level formx156
+NPU/conversion/passes/VPU2VPUIP	255	90	109	56	dense storage for elem type U32x1, element typex2, element-type alias declarationx48
+NPU/conversion/passes/VPUASM2NPUReg40XX	22	0	22	0	element-type alias declarationx3, top-level formx19
+NPU/conversion/passes/VPUASM2NPUReg50XX	21	0	21	0	element-type alias declarationx2, top-level formx19
+NPU/conversion/passes/VPUASM2NPUReg60xx	14	0	14	0	element-type alias declarationx2, top-level formx12
+NPU/conversion/passes/VPUIP2VPUMI37XX	42	0	42	0	element-type alias declarationx1, top-level formx41
+NPU/conversion/passes/VPUIP2VPUMI37XX/act_shave	5	0	5	0	top-level formx5
+NPU/conversion/passes/VPUIP2VPUMI40XX	82	0	82	0	alias formx1, element-type alias declarationx7, top-level formx74
+NPU/conversion/passes/VPUIP2VPUMI40XX/act_shave	9	0	9	0	top-level formx9
+NPU/conversion/passes/VPUIPDPU2NPUReg40XX	5	0	5	0	top-level formx5
+NPU/conversion/passes/VPUIPDPU2NPUReg50XX	7	0	7	0	top-level formx7
+NPU/conversion/passes/VPUIPDPU2NPUReg60XX	57	0	57	0	element-type alias declarationx26, top-level formx31
+NPU/conversion/passes/VPUMI37XX2ELFNPU37XX	15	0	15	0	element-type alias declarationx2, top-level formx13
+NPU/conversion/passes/VPUMI37XX2ELFNPU37XX/act_shave	6	0	6	0	top-level formx6
+NPU/conversion/passes/VPUMI40XX2VPUASM	33	0	33	0	element-type alias declarationx3, top-level formx30
+NPU/conversion/pipelines	33	7	18	8	const content formx1, element-type alias declarationx1, top-level formx16
+NPU/conversion/pipelines/VPUIP2ELF	3	0	3	0	top-level formx3
+NPU/core/passes	5	0	5	0	top-level formx5
+NPU/dialect/ELF	23	0	16	7	top-level formx16
+NPU/dialect/ELFNPU37XX	4	0	4	0	top-level formx4
+NPU/dialect/HostExec/passes	41	0	41	0	element-type alias declarationx1, top-level formx26, typex14
+NPU/dialect/IE	14	1	13	0	element-type alias declarationx3, top-level formx10
+NPU/dialect/IE/ops	445	317	102	26	alias formx5, const content formx1, element typex7
+NPU/dialect/IE/passes	5194	3120	1851	223	alias formx7, const content formx51, dense storage for elem type U16x1
+NPU/dialect/IE/pipelines	238	87	148	3	alias formx4, element typex4, element-type alias declarationx29
+NPU/dialect/IE/rewriters	90	83	7	0	const content formx1, element-type alias declarationx6
+NPU/dialect/NPU50XX	12	0	12	0	top-level formx12
+NPU/dialect/NPUReg40XX	10	0	10	0	element-type alias declarationx1, top-level formx9
+NPU/dialect/NPUReg60XX	5	0	5	0	top-level formx5
+NPU/dialect/Shave/ops	7	0	5	2	typex5
+NPU/dialect/Shave/passes	50	0	30	20	multiple resultsx2, top-level formx28
+NPU/dialect/VPU/ops	155	46	70	39	alias formx11, const content formx1, dense storage for elem type I1x3
+NPU/dialect/VPU/passes	3552	1016	1764	772	alias formx93, const content formx18, element typex18
+NPU/dialect/VPU/passes/init_compiler	1	0	1	0	top-level formx1
+NPU/dialect/VPU/pipelines	382	244	65	73	element-type alias declarationx22, multiple resultsx5, top-level formx38
+NPU/dialect/VPUASM	6	0	6	0	top-level formx6
+NPU/dialect/VPUIP	1	0	1	0	typex1
+NPU/dialect/VPUIP/ops	53	0	52	1	element-type alias declarationx27, top-level formx5, typex20
+NPU/dialect/VPUIP/passes	1675	1	1549	125	alias formx36, element-type alias declarationx829, top-level formx460
+NPU/dialect/VPUIP/pipelines	42	0	42	0	alias formx1, element-type alias declarationx14, top-level formx27
+NPU/dialect/VPUIP/types	1	0	1	0	element-type alias declarationx1
+NPU/dialect/VPUIPDPU/passes	176	0	176	0	element-type alias declarationx90, top-level formx86
+NPU/dialect/VPUIPDPU/roundtrip	18	0	18	0	top-level formx18
+NPU/dialect/VPUMI37XX/passes	2	0	2	0	top-level formx2
+NPU/dialect/VPUMI40XX	57	0	54	3	element-type alias declarationx2, top-level formx52
+NPU/dialect/VPURT	34	0	18	16	element-type alias declarationx14, top-level formx4
+NPU/dialect/VPURT/ops	3	0	1	2	typex1
+NPU/dialect/VPURegMapped	7	0	0	7	
+NPU/dialect/bytecode	5	0	5	0	top-level formx5
+NPU/dialect/bytecode/ops	31	0	31	0	top-level formx31
+NPU/dialect/bytecode/passes	50	0	50	0	top-level formx50
+NPU/dialect/const/ops	15	2	11	2	top-level formx8, typex3
+NPU/dialect/const/passes	85	18	23	44	alias formx2, const tailx3, element-type alias declarationx6
+NPU/dialect/core/ops	9	5	4	0	top-level formx2, typex2
+NPU/dialect/core/passes	38	0	38	0	top-level formx38
+NPU/large_memory	5	0	5	0	top-level formx5
+NPU/pipelines	45	2	25	18	element-type alias declarationx5, top-level formx20
+NPU/utils	16	0	5	11	alias formx1, element-type alias declarationx3, top-level formx1
