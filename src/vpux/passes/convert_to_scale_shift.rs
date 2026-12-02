@@ -31,7 +31,8 @@
 //! no corpus bias needs them.
 
 use crate::vpux::ir::rewriter::{PatternRewriter, RewritePattern};
-use crate::vpux::ir::{Attribute, IrContext, OpId, OpName, ValueId};
+use crate::vpux::ir::types::{DimsOrder, NdType, Shape};
+use crate::vpux::ir::{Attribute, InsertPos, IrContext, OpId, OpName, ValueId};
 use crate::vpux::passes::ie::func_bodies;
 use crate::vpux::passes::{drivers, Pass, PassContext, PassError};
 
@@ -140,12 +141,91 @@ impl RewritePattern for ConvertBiasToScaleShift {
             return Ok(false);
         }
         if self.root.op == "Subtract" {
-            return Err(
-                "ConvertToScaleShift: the Subtract arms (the reversed scale=-1 form \
-                 convert_to_scale_shift.cpp:441-461 + the bias negation :429-437) are not \
-                 translated — no Subtract exists in the corpus"
-                    .into(),
+            // MILE-3 DSIE2: the LLM mask chain's Subtracts reach the
+            // pass — both arms translated.
+            let operands: Vec<ValueId> = rw.ctx.op(op).operands.clone();
+            let out_result = od.results[0];
+            // (:401-416) — Subtract(const, activation) =>
+            // ScaleShift(activation, scale=-1, bias=const); the
+            // equal-shape form declines.
+            if get_const_parent(rw.ctx, operands[0]).is_some() {
+                // (const, activation) — the reversed form below
+                let (i1, i2) = (operands[0], operands[1]);
+                if rw.ctx.value(i1).ty.shape.raw() == rw.ctx.value(i2).ty.shape.raw() {
+                    return Ok(false);
+                }
+                let mul_out_shape = rw.ctx.value(out_result).ty.shape.raw().to_vec();
+                let activation_input = i1;
+                let bias_const_val = i2;
+                let out_channels = mul_out_shape[1];
+                let elem_type = rw.ctx.value(out_result).ty.elem_type;
+                let scale_ty = NdType::new(
+                    Shape(vec![1, out_channels, 1, 1]),
+                    DimsOrder::from_num_dims(4),
+                    elem_type,
+                    rw.ctx.value(out_result).ty.mem_kind,
+                );
+                let neg_bytes = splat_bytes(elem_type, -1.0, out_channels as usize);
+                let scale_const =
+                    rw.create_before(op, OpName::new("const", "Declare"), vec![], vec![scale_ty]);
+                rw.ctx.op_mut(scale_const).loc = Some(crate::vpux::dialect::ie::append_loc_str(
+                    &rw.ctx.op(op).loc.clone().unwrap_or_default(),
+                    "neg_scale",
+                ));
+                if let Some(bytes) = neg_bytes {
+                    rw.ctx
+                        .set_attr(scale_const, "content_bytes", Attribute::Bytes(bytes));
+                }
+                let scale_val = rw.ctx.op(scale_const).results[0];
+                let out_ty = rw.ctx.value(out_result).ty.clone();
+                let new = rw.create_before(
+                    op,
+                    OpName::new("IE", "ScaleShift"),
+                    vec![activation_input, scale_val, bias_const_val],
+                    vec![out_ty],
+                );
+                rw.ctx.set_attr(
+                    new,
+                    "operandSegmentSizes",
+                    Attribute::IntArray(vec![1, 1, 1]),
+                );
+                let out = rw.ctx.op(new).results[0];
+                rw.replace_op(op, &[out]);
+                return Ok(true);
+            }
+            // (:429-437) — Subtract(activation, const): the bias const
+            // is rescaled by -1
+            let (activation_input, bias_input) = {
+                let (i1, i2) = (operands[0], operands[1]);
+                if get_const_parent(rw.ctx, i1).is_none() {
+                    (i1, i2)
+                } else {
+                    (i2, i1)
+                }
+            };
+            if get_const_parent(rw.ctx, bias_input).is_none() {
+                return Ok(false);
+            }
+            let Some(bias_const) = get_const_parent(rw.ctx, bias_input) else {
+                return Ok(false);
+            };
+            let negated = rescale_const(rw.ctx, InsertPos::Before(op), bias_const, -1.0)?;
+            let negated_val = rw.ctx.op(negated).results[0];
+            let out_ty = rw.ctx.value(out_result).ty.clone();
+            let new = rw.create_before(
+                op,
+                OpName::new("IE", "ScaleShift"),
+                vec![activation_input, negated_val],
+                vec![out_ty],
             );
+            rw.ctx.set_attr(
+                new,
+                "operandSegmentSizes",
+                Attribute::IntArray(vec![1, 0, 1]),
+            );
+            let out = rw.ctx.op(new).results[0];
+            rw.replace_op(op, &[out]);
+            return Ok(true);
         }
         // :354-358 — the activation is the non-const side, the bias the
         // const one
@@ -195,6 +275,88 @@ impl RewritePattern for ConvertBiasToScaleShift {
         rw.replace_op(op, &[out]);
         Ok(true)
     }
+}
+
+/// Const::createFloatConst — the splat byte window at the element type
+/// (f16/f32/f64; bf16 not produced by the corpus paths).
+fn splat_bytes(
+    elem: crate::vpux::ir::types::ElemType,
+    value: f32,
+    count: usize,
+) -> Option<Vec<u8>> {
+    use crate::vpux::ir::types::ElemType;
+    let mut out = Vec::new();
+    for _ in 0..count {
+        match elem {
+            ElemType::F16 => out.extend_from_slice(
+                &crate::vpux::passes::convert_precision_to_fp::f32_to_f16_bits(value).to_le_bytes(),
+            ),
+            ElemType::F32 => out.extend_from_slice(&value.to_le_bytes()),
+            ElemType::F64 => out.extend_from_slice(&(value as f64).to_le_bytes()),
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+/// biasConst.transformContentAttr().rescale(-1.0) — a new const with
+/// every element negated (the byte window at the final element type).
+fn rescale_const(
+    ctx: &mut IrContext,
+    pos: crate::vpux::ir::InsertPos,
+    decl: OpId,
+    factor: f32,
+) -> Result<OpId, String> {
+    let bytes = match ctx.get_attr(decl, "content_bytes") {
+        Some(Attribute::Bytes(b)) => b.clone(),
+        _ => return Err("ConvertToScaleShift: bias const without content".into()),
+    };
+    let ty = ctx.value(ctx.op(decl).results[0]).ty.clone();
+    let per = match ty.elem_type {
+        crate::vpux::ir::types::ElemType::F16 => 2,
+        crate::vpux::ir::types::ElemType::F32 => 4,
+        crate::vpux::ir::types::ElemType::F64 => 8,
+        other => return Err(format!("ConvertToScaleShift: rescale on {other:?} const")),
+    };
+    let mut new_bytes = Vec::with_capacity(bytes.len());
+    for w in bytes.chunks(per) {
+        let v = match per {
+            2 => {
+                let h = u16::from_le_bytes([w[0], w[1]]);
+                crate::vpux::dialect::ie::f16_bits_to_f32_pub(h)
+            }
+            4 => f32::from_le_bytes([w[0], w[1], w[2], w[3]]),
+            _ => f64::from_le_bytes([w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]]) as f32,
+        };
+        let scaled = v * factor;
+        match per {
+            2 => new_bytes.extend_from_slice(
+                &crate::vpux::passes::convert_precision_to_fp::f32_to_f16_bits(scaled)
+                    .to_le_bytes(),
+            ),
+            4 => new_bytes.extend_from_slice(&scaled.to_le_bytes()),
+            _ => new_bytes.extend_from_slice(&(scaled as f64).to_le_bytes()),
+        }
+    }
+    let new = crate::vpux::ir::create_op_at(
+        ctx,
+        OpName::new("const", "Declare"),
+        vec![],
+        vec![ty],
+        Some(crate::vpux::dialect::ie::take_op_loc(
+            ctx,
+            decl_for_loc(ctx, decl),
+            "bias_in",
+        )),
+        pos,
+    );
+    ctx.set_attr(new, "content_bytes", Attribute::Bytes(new_bytes));
+    crate::vpux::dialect::ie::propagate_storage_elem(ctx, new, decl);
+    Ok(new)
+}
+
+fn decl_for_loc(_ctx: &IrContext, decl: OpId) -> OpId {
+    decl
 }
 
 /// convert_to_scale_shift.cpp:833-845 `ConvertToScaleShiftPass::
