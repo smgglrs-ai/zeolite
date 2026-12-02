@@ -56,97 +56,131 @@
   "types_not_importable": 0
  },
  "loud_gap_pct": 28.5,
+<<<<<<< HEAD
  "ops_modeled_total": 349,
+=======
+ "ops_modeled_total": 124,
+>>>>>>> stage39-opsie
  "ops_per_dialect": {
   "?": {
    "modeled": 0,
+   "registered": 0,
    "supply": 29
   },
   "Bytecode": {
    "modeled": 0,
+   "registered": 0,
    "supply": 110
   },
   "Config": {
    "modeled": 0,
+   "registered": 0,
    "supply": 9
   },
   "Const": {
    "modeled": 1,
+   "registered": 0,
    "supply": 9
   },
   "Core": {
    "modeled": 1,
+   "registered": 0,
    "supply": 2
   },
   "ELF": {
    "modeled": 0,
+   "registered": 0,
    "supply": 13
   },
   "ELFNPU37XX": {
    "modeled": 0,
+   "registered": 0,
    "supply": 6
   },
   "HostExec": {
    "modeled": 0,
+   "registered": 0,
    "supply": 2
   },
   "IE": {
    "modeled": 68,
+<<<<<<< HEAD
+=======
+   "registered": 237,
+>>>>>>> stage39-opsie
    "supply": 237
   },
   "NPUReg40XX": {
    "modeled": 0,
+   "registered": 0,
    "supply": 13
   },
   "NPUReg50XX": {
    "modeled": 0,
+   "registered": 0,
    "supply": 13
   },
   "NPUReg60XX": {
    "modeled": 0,
+   "registered": 0,
    "supply": 13
   },
   "Net": {
    "modeled": 0,
+   "registered": 0,
    "supply": 6
   },
   "Shave": {
    "modeled": 0,
+   "registered": 0,
    "supply": 16
   },
   "VPU": {
+<<<<<<< HEAD
    "modeled": 262,
+=======
+   "modeled": 37,
+   "registered": 24,
+>>>>>>> stage39-opsie
    "supply": 262
   },
   "VPUASM": {
    "modeled": 0,
+   "registered": 0,
    "supply": 12
   },
   "VPUIP": {
    "modeled": 12,
+   "registered": 3,
    "supply": 37
   },
   "VPUIPDPU": {
    "modeled": 0,
+   "registered": 0,
    "supply": 83
   },
   "VPUMI37XX": {
    "modeled": 0,
+   "registered": 0,
    "supply": 18
   },
   "VPUMI40XX": {
    "modeled": 0,
+   "registered": 0,
    "supply": 22
   },
   "VPURT": {
    "modeled": 5,
+   "registered": 5,
    "supply": 9
   },
   "VPURegMapped": {
    "modeled": 0,
+   "registered": 0,
    "supply": 13
   }
  },
+ "ops_registered_total": 269,
  "ops_supply_total": 934,
  "pass_status_counts": {
   "ABSENT": 210,

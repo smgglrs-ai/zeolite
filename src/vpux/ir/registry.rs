@@ -14,15 +14,43 @@
 
 use crate::vpux::ir::OpName;
 
+/// What kind of tablegen def a registry entry transcribes. The supply
+/// census counts interface/trait defs as "ops" (its mnemonic regex
+/// matches any base whose name contains "Op" — 16 of IE's 237 rows are
+/// `OpInterface<...>`/`NativeOpTrait<...>` defs in ops_interfaces.td);
+/// the registry carries them with their true kind so pass-level
+/// dispatch on an interface (`lookup_dialect("IE",
+/// "LayerWithPostOpInterface")`) is first-class, not faked as an op.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpKind {
+    Op,
+    Interface,
+    Trait,
+}
+
 /// One dialect's op registry entry, translated from tablegen. `td` cites
 /// the .td def; `cpp` cites the semantic implementation the transcription
 /// was checked against (OpInterface methods, verifiers, builders).
+///
+/// stage39-opsie: the tablegen STRUCTURE — the trait list, the
+/// operand/result tuples, the attribute list, the region list — is
+/// carried by the machine-transcribed entries (ie_ops_generated.rs);
+/// the wave-3 curated entries leave it empty (their .td citations
+/// carry it textually). The pass-level BEHAVIOR (inferReturnTypes,
+/// verifiers) is separate work — see
+/// docs/data/census/ie-behavioral-followups.tsv.
 #[derive(Clone, Debug)]
 pub struct OpDefinition {
     pub name: OpName,
     pub td: &'static str,
     pub cpp: &'static str,
     pub summary: &'static str,
+    pub traits: &'static [&'static str],
+    pub operands: &'static str,
+    pub attributes: &'static str,
+    pub results: &'static str,
+    pub regions: &'static str,
+    pub kind: OpKind,
 }
 
 impl OpDefinition {
@@ -38,7 +66,60 @@ impl OpDefinition {
             td,
             cpp,
             summary,
+            traits: &[],
+            operands: "",
+            attributes: "",
+            results: "",
+            regions: "",
+            kind: OpKind::Op,
         }
+    }
+
+    /// The full constructor the transcribed entries use: name,
+    /// citations, and the tablegen structure (stage39-opsie).
+    #[allow(clippy::too_many_arguments)]
+    pub fn transcribed(
+        dialect: &str,
+        op: &str,
+        td: &'static str,
+        cpp: &'static str,
+        summary: &'static str,
+        traits: &'static [&'static str],
+        operands: &'static str,
+        attributes: &'static str,
+        results: &'static str,
+        regions: &'static str,
+        kind: OpKind,
+    ) -> OpDefinition {
+        OpDefinition {
+            name: OpName::new(dialect, op),
+            td,
+            cpp,
+            summary,
+            traits,
+            operands,
+            attributes,
+            results,
+            regions,
+            kind,
+        }
+    }
+
+    /// Trait/interface membership — the dispatch a pass consumer does
+    /// with C++ `isa<IE::LayerWithPostOpInterface>(op)`. Tablegen
+    /// spells the bracket-list members (e.g. `IE_EltwiseOp`,
+    /// `Commutative`) and the `DeclareOpInterfaceMethods<X, ["m"]>`
+    /// decls (normalized to `X(m1,m2)` by the transcriber).
+    pub fn has_trait(&self, t: &str) -> bool {
+        self.traits
+            .iter()
+            .any(|x| *x == t || x.starts_with(&format!("{t}(")))
+    }
+
+    /// The reference's IE::isViewLikeOp / ViewLikeOpInterface family
+    /// (ops_interfaces.cpp:355) — the view-op passes dispatch on this.
+    pub fn is_view_like(&self) -> bool {
+        self.has_trait("ViewLikeOpInterface") || self.has_trait("IE_ViewLikeOpInterface")
     }
 }
 
@@ -51,7 +132,35 @@ pub struct DialectRegistry {
 }
 
 impl DialectRegistry {
+    /// Register a def. stage39-opsie: re-registering an already-present
+    /// name MERGES instead of duplicating — the transcribed structure
+    /// (traits/operands/results) fills a curated entry without
+    /// overwriting its citations or summary, and a curated re-register
+    /// of a transcribed entry keeps the structure. (OPSVPU RECONCILE:
+    /// additive semantics — first registration's citations win.)
     pub fn register(&mut self, def: OpDefinition) {
+        if let Some(existing) = self
+            .ops
+            .iter_mut()
+            .find(|d| d.name.dialect == def.name.dialect && d.name.op == def.name.op)
+        {
+            if existing.traits.is_empty() {
+                existing.traits = def.traits;
+            }
+            if existing.operands.is_empty() {
+                existing.operands = def.operands;
+            }
+            if existing.attributes.is_empty() {
+                existing.attributes = def.attributes;
+            }
+            if existing.results.is_empty() {
+                existing.results = def.results;
+            }
+            if existing.regions.is_empty() {
+                existing.regions = def.regions;
+            }
+            return;
+        }
         self.ops.push(def);
     }
 
@@ -832,7 +941,10 @@ fn backend_task_defs() -> Vec<OpDefinition> {
 
 /// Build the wave-3 registry (corpus + infrastructure + scheduler-facing
 /// core). Construction order mirrors the reference init chain:
-/// infrastructure < VPURT < VPUIP < VPU < IE.
+/// infrastructure < VPURT < VPUIP < VPU < IE. stage39-opsie: the FULL IE
+/// def surface (all 237 supply rows — ops + interface/trait defs) is
+/// registered after the curated corpus entries; the merge in `register`
+/// fills their structure into the curated entries.
 pub fn wave3_registry() -> DialectRegistry {
     let mut reg = DialectRegistry::default();
     for d in infrastructure_defs() {
@@ -859,10 +971,18 @@ pub fn wave3_registry() -> DialectRegistry {
     for d in ie_corpus_defs() {
         reg.register(d);
     }
+    // both generated batches, additive (corpus defs registered above
+    // win lookup; the full tables only fill unused names)
     for d in crate::vpux::dialect::vpu::op_defs::vpu_op_defs() {
         if reg.lookup(&d.op.name).is_none() {
             reg.register(d.op);
         }
+    }
+    // register() MERGES on collision: the curated entries (registered
+    // above) win the citations, the generated table fills in the
+    // structure — the ie_ops_generated tests pin this
+    for d in crate::vpux::ir::ie_ops_generated::ie_full_defs() {
+        reg.register(d);
     }
     reg
 }

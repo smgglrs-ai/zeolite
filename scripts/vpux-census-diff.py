@@ -248,6 +248,32 @@ def our_modeled_ops():
     return modeled
 
 
+# stage39-opsie: the REGISTRY-registered set — op/interface DEFINITIONS
+# in the DialectRegistry (src/vpux/ir/registry.rs + the machine-
+# transcribed ie_ops_generated.rs). A registered op is VOCABULARY (name,
+# traits, operand/result structure, citations) — distinct from MODELED
+# (referenced by IR/pass code): an op with no behavioral consumer yet
+# is still a valid registry entry.
+REGISTERED_PAT = re.compile(
+    r'\b(?:D|OpDefinition)::new\(\s*"(\w+)",\s*"(\w+)"'
+    r'|\bie_def\(\s*"(\w+)",\s*"([^"]+)"'
+)
+
+
+def registry_registered_ops():
+    registered = {}
+    for dirpath, _dirs, files in os.walk(SRC_VPUX):
+        for fn in files:
+            if not fn.endswith(".rs"):
+                continue
+            text = open(os.path.join(dirpath, fn), errors="replace").read()
+            for m in REGISTERED_PAT.finditer(text):
+                dialect = m.group(1) or m.group(3)
+                name = m.group(2) or m.group(4)
+                registered.setdefault(dialect.lower(), set()).add(name)
+    return registered
+
+
 def frontend_importable():
     """The layer types our wave-2 frontend can import: the string
     literals of parse_node's match arms (src/vpux/frontend/ie.rs — the
@@ -263,15 +289,19 @@ def frontend_importable():
 def classify_ops():
     supply = load_tsv(os.path.join(CENSUS, "supply-ops.tsv"))
     modeled = our_modeled_ops()
+    registered = registry_registered_ops()
     per_dialect = OrderedDict()
     with open(os.path.join(CENSUS, "coverage-ops.tsv"), "w") as f:
-        f.write("dialect\tsupply_ops\tmodeled\tmodeled_list\n")
+        f.write("dialect\tsupply_ops\tmodeled\tmodeled_list\tregistered\tregistered_list\n")
         for d in sorted({r["dialect"] for r in supply}):
             mnems = {r["mnemonic"] for r in supply if r["dialect"] == d}
             ours = modeled.get(d.lower(), set())
+            reg = registered.get(d.lower(), set())
             inter = sorted(mnems & ours)
-            per_dialect[d] = (len(mnems), len(inter))
-            f.write(f"{d}\t{len(mnems)}\t{len(inter)}\t{','.join(inter)}\n")
+            rinter = sorted(mnems & reg)
+            per_dialect[d] = (len(mnems), len(inter), len(rinter))
+            f.write(f"{d}\t{len(mnems)}\t{len(inter)}\t{','.join(inter)}"
+                    f"\t{len(rinter)}\t{','.join(rinter)}\n")
     return per_dialect
 
 
@@ -339,7 +369,9 @@ def main():
         "supply_mention_match_kinds": dict(match_kinds),
         "ops_supply_total": sum(v[0] for v in per_dialect.values()),
         "ops_modeled_total": sum(v[1] for v in per_dialect.values()),
-        "ops_per_dialect": {k: {"supply": v[0], "modeled": v[1]} for k, v in per_dialect.items()},
+        "ops_registered_total": sum(v[2] for v in per_dialect.values()),
+        "ops_per_dialect": {k: {"supply": v[0], "modeled": v[1], "registered": v[2]}
+                            for k, v in per_dialect.items()},
     }
     if llm_rows is not None:
         layers = sum(r["count"] for r in llm_rows)
