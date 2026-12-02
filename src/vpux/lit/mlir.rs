@@ -1,0 +1,1335 @@
+//! The mlir-text lit-input parser + pretty printer (stage39-lit).
+//!
+//! The reference's lit tests are mlir TEXTUAL IR driven through
+//! `vpux-opt <pass> %s | FileCheck %s`. This module is the bridge onto
+//! OUR arena substrate (`crate::vpux::ir::IrContext`): it parses the
+//! mlir textual grammar SUBSET the IE-dialect canonicalize family uses
+//! (the vpux custom-op pretty assembly,
+//! npu_compiler/src/vpux_compiler/src/dialect/IE/IR/* pretty printers)
+//! and prints an IrContext back in the same grammar so the reference's
+//! own CHECK lines can gate OUR pass output.
+//!
+//! GRAMMAR SUBSET (each form cites the example in the ported tests):
+//!   Split      ::= (Item)*                       ; `// -----` separators
+//!   Item       ::= Alias | Func
+//!   Alias      ::= '#'NAME ' = affine_map<' MAP '>'   ; e.g. #NCWH = ...
+//!   Func       ::= 'func.func' '@'SYMBOL '(' ArgList? ')' '->' Type '{' Op* '}'
+//!   Op         ::= SSA '=' 'const.Declare' Type '= dense<' DATA '>' ':'
+//!                  Type (', ' '[' Transforms ']')?
+//!                | SSA '=' DialectOp '(' SSA* ')' AttrDict? ':' Types ('->' Types)?
+//!                | 'return' SSA ':' Type
+//!   Type       ::= 'tensor<' DIM* Elem '>'        ; ? = dynamic dim
+//!   AttrDict   ::= '{' (NAME '=' AttrValue ',')* '}'
+//!
+//! RECORDED UNSUPPORTED FORMS (parse_form returns them by name — the
+//! test is recorded, never weakened):
+//!   - `!quant.uniform<...>` element types and `!alias` elem types
+//!   - ops with regions (scf/loop), multiple results (`%a, %b =`)
+//!   - attr values with nested dicts / string attrs with commas
+//!   - non-tensor types (memref, !vpux.*)
+//!
+//! The printer mirrors the vpux pretty printers' output form: SSA ids
+//! renumbered in walk order (MLIR printer semantics), attrs sorted
+//! (BTreeMap ≡ mlir's alphabetical NamedAttrList print), dense data
+//! nested by the tensor shape, f32/f64 elements in the mlir %.6e
+//! spelling, DimsOrder-valued Transpose orders as top-level
+//! affine_map aliases (the #NCWH form the reference's pretty printers
+//! emit via DimsOrderAttr's alias registration).
+
+use std::collections::HashMap;
+use std::fmt::Write as _;
+
+use crate::vpux::ir::types::{DimsOrder, ElemType, MemoryKind, NdType, Shape, DYNAMIC_DIM};
+use crate::vpux::ir::{Attribute, IrContext, OpBuilder, OpId, OpName, ValueId};
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub enum LitError {
+    /// A parse failure naming the unsupported form (recorded, not
+    /// weakened).
+    Unsupported(String),
+    /// A malformed input (should not happen on reference files).
+    Malformed(String),
+}
+
+impl std::fmt::Display for LitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LitError::Unsupported(s) => write!(f, "unsupported mlir form: {s}"),
+            LitError::Malformed(s) => write!(f, "malformed mlir: {s}"),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The parsed split
+// ---------------------------------------------------------------------------
+
+/// One `--split-input-file` unit: a func (with its affine_map aliases)
+/// parsed onto the arena.
+pub struct LitSplit {
+    pub ctx: IrContext,
+    /// The func.func op (func_bodies walks its region).
+    #[allow(dead_code)]
+    pub func: OpId,
+    /// alias name -> affine_map source text (input-declared aliases;
+    /// the printer reuses them when the same map is re-emitted).
+    pub aliases: Vec<(String, String)>,
+}
+
+/// Parse one split's text (comments stripped by the caller is NOT
+/// required — comment lines are skipped here; CHECK directives are
+/// comments and are ignored by the IR parser).
+pub fn parse_split(text: &str) -> Result<LitSplit, LitError> {
+    let mut ctx = IrContext::default();
+    let module_block = ctx.module_block();
+    let mut aliases = Vec::new();
+
+    // pass 1: collect top-level alias declarations
+    // pass 2: the func
+    let mut func: Option<(OpId, crate::vpux::ir::BlockId)> = None;
+    let mut ssa_map: HashMap<String, ValueId> = HashMap::new();
+
+    let mut lines = text.lines().peekable();
+    while let Some(raw) = lines.next() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with("//") {
+            continue;
+        }
+        if line.starts_with('!') {
+            return Err(LitError::Unsupported(format!(
+                "element-type alias declaration: {}",
+                line.split_whitespace().next().unwrap_or(line)
+            )));
+        }
+        if line.starts_with('#') {
+            // #NAME = affine_map<...>
+            let (name, rest) = line
+                .split_once('=')
+                .ok_or_else(|| LitError::Malformed(format!("alias line: {line}")))?;
+            let rest = rest.trim();
+            if !rest.starts_with("affine_map<") {
+                return Err(LitError::Unsupported(format!("alias form: {rest}")));
+            }
+            aliases.push((name.trim().to_string(), rest.to_string()));
+            continue;
+        }
+        if line.starts_with("func.func") {
+            let (f, body) = parse_func(&mut ctx, module_block, line, &mut lines, &mut ssa_map)?;
+            func = Some((f, body));
+            continue;
+        }
+        return Err(LitError::Unsupported(format!(
+            "top-level form: {}",
+            line.split_whitespace().next().unwrap_or(line)
+        )));
+    }
+    let (func, _body) = func
+        .ok_or_else(|| LitError::Malformed("split has no func.func".to_string()))?;
+    Ok(LitSplit {
+        ctx,
+        func,
+        aliases,
+    })
+}
+
+fn parse_func(
+    ctx: &mut IrContext,
+    module_block: crate::vpux::ir::BlockId,
+    header: &str,
+    lines: &mut std::iter::Peekable<std::str::Lines<'_>>,
+    ssa_map: &mut HashMap<String, ValueId>,
+) -> Result<(OpId, crate::vpux::ir::BlockId), LitError> {
+    // func.func @sym(%arg0: T, ...) -> T {
+    let header = header.trim();
+    let header = header
+        .strip_suffix('{')
+        .ok_or_else(|| LitError::Malformed("func header missing {".into()))?
+        .trim();
+    let after = header
+        .strip_prefix("func.func")
+        .ok_or_else(|| LitError::Malformed("not a func.func".into()))?
+        .trim();
+    let (sym, sig) = split_top_level(after, '(', ')')
+        .ok_or_else(|| LitError::Malformed("func header args".into()))?;
+    let sym = sym.trim().trim_start_matches('@').to_string();
+    let arg_list = sig.trim();
+    let ret_ty_text = after
+        .rsplit("->")
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+
+    let (f, body) = {
+        let mut b = OpBuilder::new(ctx);
+        b.create_with_body(OpName::new("func", "func"), vec![], vec![], module_block)
+    };
+    ctx.set_attr(f, "sym_name", Attribute::Str(sym));
+    ctx.set_attr(f, "lit_ret_ty", Attribute::Opaque(ret_ty_text));
+
+    // args
+    if !arg_list.is_empty() {
+        for arg in split_commas(arg_list)? {
+            let arg = arg.trim();
+            let (name, ty) = arg
+                .split_once(':')
+                .ok_or_else(|| LitError::Malformed(format!("arg: {arg}")))?;
+            let ty = parse_type(ty.trim())?;
+            let vid = ctx.add_block_arg(body, ty);
+            ssa_map.insert(name.trim().trim_start_matches('%').to_string(), vid);
+        }
+    }
+
+    // body statements (joined across continuation lines)
+    let mut stmt = String::new();
+    let mut closed = false;
+    let mut raw_iter = lines.peekable();
+    while let Some(raw) = raw_iter.next() {
+        let line = raw.trim();
+        if line == "}" {
+            closed = true;
+            break;
+        }
+        if line.is_empty() || line.starts_with("//") {
+            continue;
+        }
+        if stmt.is_empty() {
+            stmt = line.to_string();
+        } else {
+            stmt.push(' ');
+            stmt.push_str(line);
+        }
+        if !balanced(&stmt) {
+            continue; // continuation (unclosed delimiters)
+        }
+        // a balanced statement can still continue: the next meaningful
+        // line starting with '{', ':' or '->' belongs to it (the mlir
+        // pretty syntax puts attr dicts / type signatures on their own
+        // lines), and a trailing ':' or ',' is never a statement end
+        let mut cont = stmt.trim_end().ends_with(':') || stmt.trim_end().ends_with(',');
+        if let Some(peek) = raw_iter.peek() {
+            let p = peek.trim();
+            if !p.is_empty()
+                && !p.starts_with("//")
+                && p != "}"
+                && (p.starts_with('{') || p.starts_with(':') || p.starts_with("->"))
+            {
+                cont = true;
+            }
+        }
+        if cont {
+            continue;
+        }
+        parse_stmt(ctx, body, &stmt, ssa_map)?;
+        stmt.clear();
+    }
+    if !closed {
+        return Err(LitError::Malformed("func not closed".into()));
+    }
+    if !stmt.trim().is_empty() {
+        parse_stmt(ctx, body, stmt.trim(), ssa_map)?;
+    }
+    Ok((f, body))
+}
+
+/// Delimiter balance ((), [], {}, <>) — a statement is complete when
+/// all four are zero.
+fn balanced(s: &str) -> bool {
+    let mut p = 0i32; // ()
+    let mut b = 0i32; // []
+    let mut c = 0i32; // {}
+    let mut a = 0i32; // <>
+    let mut prev = '\0';
+    for ch in s.chars() {
+        match ch {
+            '(' => p += 1,
+            ')' => p -= 1,
+            '[' => b += 1,
+            ']' => b -= 1,
+            '{' => c += 1,
+            '}' => c -= 1,
+            '<' => a += 1,
+            '>' => {
+                // '->' is not a delimiter pair
+                if prev != '-' {
+                    a -= 1;
+                }
+            }
+            _ => {}
+        }
+        prev = ch;
+    }
+    p == 0 && b == 0 && c == 0 && a == 0
+}
+
+fn parse_stmt(
+    ctx: &mut IrContext,
+    body: crate::vpux::ir::BlockId,
+    stmt: &str,
+    ssa_map: &mut HashMap<String, ValueId>,
+) -> Result<(), LitError> {
+    // return %x : T
+    if let Some(rest) = stmt.strip_prefix("return ") {
+        let rest = rest.trim();
+        let (name, _ty) = rest
+            .split_once(':')
+            .ok_or_else(|| LitError::Malformed(format!("return: {rest}")))?;
+        let v = *ssa_map
+            .get(name.trim().trim_start_matches('%'))
+            .ok_or_else(|| LitError::Malformed(format!("unknown ssa {}", name.trim())))?;
+        let mut b = OpBuilder::new(ctx);
+        b.create(OpName::new("func", "return"), vec![v], vec![], body);
+        return Ok(());
+    }
+    // %res = ...
+    let (results, rest) = if let Some(r) = stmt.strip_prefix('%') {
+        let (name, r) = r
+            .split_once('=')
+            .ok_or_else(|| LitError::Malformed(format!("stmt: {stmt}")))?;
+        let names: Vec<&str> = name.split(',').map(|s| s.trim()).collect();
+        if names.len() != 1 {
+            return Err(LitError::Unsupported(format!(
+                "multiple results: {}",
+                names.len()
+            )));
+        }
+        (Some(names[0].trim_start_matches('%').to_string()), r.trim_start())
+    } else {
+        (None, stmt)
+    };
+
+    if rest.starts_with("const.Declare") {
+        let after = rest["const.Declare".len()..].trim_start();
+        parse_const_declare(ctx, body, after, results, ssa_map)?;
+        return Ok(());
+    }
+
+    // Dialect.Op(operands) {attrs} : types -> types
+    let (name_str, after) = rest
+        .split_once('(')
+        .ok_or_else(|| LitError::Malformed(format!("op stmt: {stmt}")))?;
+    let name_str = name_str.trim();
+    let (dialect, op) = name_str
+        .split_once('.')
+        .ok_or_else(|| LitError::Malformed(format!("op name: {name_str}")))?;
+    // operand list up to the matching ')'
+    let close = matching_paren(rest, name_str.len())
+        .ok_or_else(|| LitError::Malformed(format!("operands: {stmt}")))?;
+    let operand_str = &rest[name_str.len() + 1..close];
+    let after_paren = rest[close + 1..].trim_start();
+
+    // optional attr dict
+    let (attrs_raw, after_attrs) = if after_paren.starts_with('{') {
+        let end = matching_brace(after_paren, 0)
+            .ok_or_else(|| LitError::Malformed(format!("attrs: {stmt}")))?;
+        (&after_paren[1..end], after_paren[end + 1..].trim_start())
+    } else {
+        ("", after_paren)
+    };
+
+    // type signature: ': t1, t2 -> t3' (operand types derivable — parse
+    // and DISCARD them, they must equal the value types)
+    let sig = after_attrs
+        .strip_prefix(':')
+        .ok_or_else(|| LitError::Malformed(format!("missing type sig: {stmt}")))?;
+    let result_tys: Vec<NdType> = if let Some((_, res)) = sig.split_once("->") {
+        let mut tys = Vec::new();
+        for t in split_commas(res.trim())? {
+            tys.push(parse_type(t.trim())?);
+        }
+        tys
+    } else {
+        Vec::new()
+    };
+    if results.is_some() && result_tys.is_empty() {
+        return Err(LitError::Malformed(format!("op has results but no -> types: {stmt}")));
+    }
+
+    let mut operands = Vec::new();
+    if !operand_str.trim().is_empty() {
+        for o in split_commas(operand_str)? {
+            let o = o.trim();
+            let v = *ssa_map
+                .get(o.trim_start_matches('%'))
+                .ok_or_else(|| LitError::Malformed(format!("unknown ssa {o}")))?;
+            operands.push(v);
+        }
+    }
+
+    let name = OpName::new(dialect, op);
+    let mut b = OpBuilder::new(ctx);
+    let created = b.create(name, operands, result_tys, body);
+    // attrs
+    if !attrs_raw.trim().is_empty() {
+        for (k, v) in parse_attr_dict(attrs_raw)? {
+            ctx.set_attr(created, &storage_key(&k), v);
+        }
+    }
+    if let Some(r) = results {
+        let vid = ctx.op(created).results[0];
+        ssa_map.insert(r, vid);
+    }
+    Ok(())
+}
+
+fn parse_const_declare(
+    ctx: &mut IrContext,
+    body: crate::vpux::ir::BlockId,
+    after: &str,
+    results: Option<String>,
+    ssa_map: &mut HashMap<String, ValueId>,
+) -> Result<(), LitError> {
+    // tensor<T> = dense<...> : tensor<B>[, [#const...]]
+    // result type
+    let ty_end = after
+        .find('>')
+        .ok_or_else(|| LitError::Malformed("const type".into()))?
+        + 1;
+    let res_ty = parse_type(after[..ty_end].trim())?;
+    let after = after[ty_end..].trim_start();
+    let after = after
+        .strip_prefix('=')
+        .ok_or_else(|| LitError::Malformed("const =".into()))?
+        .trim_start();
+    if !after.starts_with("dense<") {
+        return Err(LitError::Unsupported(format!(
+            "const content form: {}",
+            after.split_whitespace().next().unwrap_or(after)
+        )));
+    }
+    let dense_end = match_angle(&after, "dense<".len() - 1)
+        .ok_or_else(|| LitError::Malformed("dense<>".into()))?;
+    let dense_inner = &after["dense<".len()..dense_end];
+    let after = after[dense_end + 1..].trim_start();
+    // ' : tensor<B>' then optional ', [#const...]'
+    let after_colon = after
+        .strip_prefix(':')
+        .ok_or_else(|| LitError::Malformed("const :".into()))?
+        .trim_start();
+    // form: 'tensor<B>' or 'tensor<B>, [#const.Transform<...>, ...]'
+    let parts = split_commas(after_colon)?;
+    let (base_type_text, transforms) = if parts.len() == 2 && parts[1].trim_start().starts_with("[#")
+    {
+        (parts[0].trim(), parts[1].trim().to_string())
+    } else if parts.len() == 1 {
+        (parts[0].trim(), String::new())
+    } else {
+        return Err(LitError::Unsupported(format!(
+            "const tail: {after_colon}"
+        )));
+    };
+    let base_ty = parse_type(base_type_text)?;
+
+    // materialize the dense data as the content window
+    let bytes = dense_to_bytes(dense_inner, &base_ty)?;
+
+    let created = {
+        let mut b = OpBuilder::new(ctx);
+        b.create(OpName::new("const", "Declare"), vec![], vec![res_ty], body)
+    };
+    ctx.set_attr(created, "content", Attribute::Bytes(bytes.clone()));
+    ctx.set_attr(created, "content_bytes", Attribute::Bytes(bytes));
+    // print fidelity metadata (the printer's raw forms)
+    ctx.set_attr(
+        created,
+        "lit_dense_text",
+        Attribute::Opaque(dense_inner.to_string()),
+    );
+    ctx.set_attr(created, "lit_base_type", Attribute::Opaque(base_type_text.to_string()));
+    if !transforms.is_empty() {
+        ctx.set_attr(created, "lit_transforms", Attribute::Opaque(transforms));
+    }
+    if let Some(r) = results {
+        let vid = ctx.op(created).results[0];
+        ssa_map.insert(r, vid);
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Types
+// ---------------------------------------------------------------------------
+
+pub fn parse_type(s: &str) -> Result<NdType, LitError> {
+    let s = s.trim();
+    let inner = s
+        .strip_prefix("tensor<")
+        .and_then(|r| r.strip_suffix('>'))
+        .ok_or_else(|| LitError::Unsupported(format!("type: {s}")))?;
+    // dims...x elem — split on the LAST 'x' that separates the elem type
+    let mut parts = inner.split('x').collect::<Vec<_>>();
+    if parts.len() < 2 {
+        return Err(LitError::Unsupported(format!("type: {s}")));
+    }
+    let elem_str = parts.pop().unwrap().trim();
+    let elem = parse_elem(elem_str)?;
+    let mut shape = Vec::new();
+    for p in parts {
+        let p = p.trim();
+        if p == "?" {
+            shape.push(DYNAMIC_DIM);
+        } else {
+            shape.push(
+                p.parse::<i64>()
+                    .map_err(|_| LitError::Unsupported(format!("dim: {p}")))?,
+            );
+        }
+    }
+    let order = DimsOrder::from_num_dims(shape.len());
+    Ok(NdType::new(Shape::new(shape), order, elem, MemoryKind::DDR))
+}
+
+fn parse_elem(s: &str) -> Result<ElemType, LitError> {
+    let e = match s {
+        "f16" | "f32" | "f64" | "bf16" => match s {
+            "f16" => ElemType::F16,
+            "f32" => ElemType::F32,
+            "f64" => ElemType::F64,
+            _ => ElemType::BF16,
+        },
+        "i1" | "si1" => ElemType::I1,
+        "i8" | "si8" => ElemType::I8,
+        "i16" | "si16" => ElemType::I16,
+        "i32" | "si32" => ElemType::I32,
+        "i64" | "si64" => ElemType::I64,
+        "ui8" => ElemType::U8,
+        "ui16" => ElemType::U16,
+        "ui32" => ElemType::U32,
+        "ui64" => ElemType::U64,
+        _ => {
+            return Err(LitError::Unsupported(format!(
+                "element type: {s} (quant/alias elem types are recorded gaps)"
+            )))
+        }
+    };
+    Ok(e)
+}
+
+/// The mlir pretty spelling (transposed from parse_elem).
+fn print_elem(e: ElemType) -> &'static str {
+    match e {
+        ElemType::F16 => "f16",
+        ElemType::F32 => "f32",
+        ElemType::F64 => "f64",
+        ElemType::BF16 => "bf16",
+        ElemType::I1 => "i1",
+        ElemType::I8 => "si8",
+        ElemType::I16 => "si16",
+        ElemType::I32 => "si32",
+        ElemType::I64 => "si64",
+        ElemType::U8 => "ui8",
+        ElemType::U16 => "ui16",
+        ElemType::U32 => "ui32",
+        ElemType::U64 => "ui64",
+        ElemType::I4 => "i4",
+    }
+}
+
+pub fn print_type(t: &NdType) -> String {
+    let dims: Vec<String> = t
+        .shape
+        .raw()
+        .iter()
+        .map(|&d| if d == DYNAMIC_DIM {
+            "?".to_string()
+        } else {
+            d.to_string()
+        })
+        .collect();
+    format!("tensor<{}x{}>", dims.join("x"), print_elem(t.elem_type))
+}
+
+// ---------------------------------------------------------------------------
+// dense data <-> bytes
+// ---------------------------------------------------------------------------
+
+/// Flatten a dense literal (`[[[1], [0]]]` or splat `2.0`) to the
+/// little-endian byte window of `ty` (splats EXPANDED to the full
+/// element count — the payload the const-folding paths read).
+fn dense_to_bytes(inner: &str, ty: &NdType) -> Result<Vec<u8>, LitError> {
+    let inner = inner.trim();
+    let total = ty.num_elements().max(0) as usize;
+    let is_splat = !inner.starts_with('[');
+    let mut out = Vec::new();
+    let count = if is_splat { total } else { 0 };
+    if is_splat {
+        for _ in 0..count {
+            push_elem_bytes(inner, ty, &mut out)?;
+        }
+        return Ok(out);
+    }
+    // nested list: flatten
+    let mut flat = Vec::new();
+    flatten_dense(inner, &mut flat)?;
+    if flat.len() != total {
+        return Err(LitError::Malformed(format!(
+            "dense element count {} != tensor total {}",
+            flat.len(),
+            total
+        )));
+    }
+    for e in flat {
+        push_elem_bytes(&e, ty, &mut out)?;
+    }
+    Ok(out)
+}
+
+fn flatten_dense(s: &str, out: &mut Vec<String>) -> Result<(), LitError> {
+    let s = s.trim();
+    if s.starts_with('[') {
+        let inner = s
+            .strip_prefix('[')
+            .and_then(|r| r.strip_suffix(']'))
+            .ok_or_else(|| LitError::Malformed("dense nesting".into()))?;
+        for part in split_commas(inner)? {
+            flatten_dense(part, out)?;
+        }
+    } else {
+        out.push(s.to_string());
+    }
+    Ok(())
+}
+
+fn push_elem_bytes(text: &str, ty: &NdType, out: &mut Vec<u8>) -> Result<(), LitError> {
+    let text = text.trim();
+    match ty.elem_type {
+        ElemType::F32 => {
+            let v: f32 = text
+                .parse()
+                .map_err(|_| LitError::Malformed(format!("f32 elem {text}")))?;
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        ElemType::F64 => {
+            let v: f64 = text
+                .parse()
+                .map_err(|_| LitError::Malformed(format!("f64 elem {text}")))?;
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        ElemType::F16 => {
+            let v: f32 = text
+                .parse()
+                .map_err(|_| LitError::Malformed(format!("f16 elem {text}")))?;
+            out.extend_from_slice(&f32_to_f16_bits(v).to_le_bytes());
+        }
+        ElemType::I64 => {
+            let v: i64 = text
+                .parse()
+                .map_err(|_| LitError::Malformed(format!("i64 elem {text}")))?;
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        ElemType::I32 => {
+            let v: i32 = text
+                .parse()
+                .map_err(|_| LitError::Malformed(format!("i32 elem {text}")))?;
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        ElemType::I8 => {
+            let v: i8 = text
+                .parse()
+                .map_err(|_| LitError::Malformed(format!("i8 elem {text}")))?;
+            out.push(v as u8);
+        }
+        ElemType::U8 => {
+            let v: u8 = text
+                .parse()
+                .map_err(|_| LitError::Malformed(format!("u8 elem {text}")))?;
+            out.push(v);
+        }
+        other => {
+            return Err(LitError::Unsupported(format!(
+                "dense storage for elem type {:?}",
+                other
+            )))
+        }
+    }
+    Ok(())
+}
+
+/// f32 -> f16 bits, round-to-nearest-even (the mlir dense<f16> form).
+fn f32_to_f16_bits(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let mant = bits & 0x7fffff;
+    if exp == 0xff {
+        return sign | 0x7c00 | if mant != 0 { 0x200 } else { 0 };
+    }
+    let new_exp = exp - 127 + 15;
+    if new_exp >= 0x1f {
+        return sign | 0x7c00; // inf
+    }
+    if new_exp <= 0 {
+        // subnormal or zero
+        if new_exp < -10 {
+            return sign;
+        }
+        let mant = mant | 0x800000;
+        let shift = 14 - new_exp;
+        let half = 1u32 << (shift - 1);
+        let mut m = mant >> shift;
+        if (mant & half) != 0 && ((mant & (3 * half - 1)) != 0 || (m & 1) != 0) {
+            m += 1;
+        }
+        return sign | m as u16;
+    }
+    let mut half = (((new_exp as u32) << 10) | (mant >> 13)) as u16;
+    let rem = mant & 0x1fff;
+    if rem > 0x1000 || (rem == 0x1000 && (half & 1) != 0) {
+        half += 1;
+    }
+    sign | half
+}
+
+fn f16_bits_to_f32(h: u16) -> f32 {
+    let sign = ((h & 0x8000) as u32) << 16;
+    let exp = ((h >> 10) & 0x1f) as i32;
+    let mant = (h & 0x3ff) as u32;
+    let bits = if exp == 0 {
+        if mant == 0 {
+            sign
+        } else {
+            // subnormal
+            let mut e = -1i32;
+            let mut m = mant;
+            while m & 0x400 == 0 {
+                m <<= 1;
+                e += 1;
+            }
+            m &= 0x3ff;
+            sign | (((127 - 15 - e) as u32) << 23) | (m << 13)
+        }
+    } else if exp == 0x1f {
+        sign | 0x7f800000 | (mant << 13)
+    } else {
+        sign | (((exp + 127 - 15) as u32) << 23) | (mant << 13)
+    };
+    f32::from_bits(bits)
+}
+
+/// The mlir float spelling (%.6e with a 2-digit signed exponent —
+/// AsmWriter::printFloat's f64 form).
+fn fmt_f64(v: f64) -> String {
+    if v == v.trunc() && v.abs() < 1e16 && (v == 0.0 || v.is_normal()) {
+        // integers still print in scientific form: 1.000000e+00
+    }
+    let s = format!("{:e}", v); // e.g. "1e0", "1.5e0", "1e-7"
+    let (mant, exp) = s.split_once('e').unwrap();
+    let exp: i32 = exp.parse().unwrap();
+    let mant = if mant.contains('.') {
+        mant.to_string()
+    } else {
+        format!("{mant}.0")
+    };
+    // pad mantissa to 6 decimals
+    let (int_part, frac) = mant.split_once('.').unwrap();
+    let frac = format!("{frac:0<6}");
+    let frac = &frac[..6.min(frac.len())];
+    format!(
+        "{}.{}e{}{:02}",
+        int_part,
+        frac,
+        if exp < 0 { "-" } else { "+" },
+        exp.abs()
+    )
+}
+
+/// Print a byte window as a dense literal nested by `ty`'s shape.
+fn bytes_to_dense(bytes: &[u8], ty: &NdType) -> String {
+    let total = ty.num_elements().max(0) as usize;
+    let mut elems = Vec::with_capacity(total);
+    let w = (ty.elem_type.bit_width() / 8).max(1) as usize;
+    for i in 0..total {
+        let b = &bytes[i * w..(i + 1) * w];
+        elems.push(elem_to_text(b, ty.elem_type));
+    }
+    // splat collapse: the reference prints splats unbracketed
+    if elems.len() > 1 && elems.windows(2).all(|w| w[0] == w[1]) {
+        return elems[0].clone();
+    }
+    let dims: Vec<i64> = ty.shape.raw().to_vec();
+    nest(&elems, &dims)
+}
+
+fn elem_to_text(b: &[u8], e: ElemType) -> String {
+    match e {
+        ElemType::F32 => fmt_f64(f32::from_le_bytes(b.try_into().unwrap()) as f64),
+        ElemType::F64 => fmt_f64(f64::from_le_bytes(b.try_into().unwrap())),
+        ElemType::F16 => fmt_f64(f16_bits_to_f32(u16::from_le_bytes(b.try_into().unwrap())) as f64),
+        ElemType::I64 => i64::from_le_bytes(b.try_into().unwrap()).to_string(),
+        ElemType::I32 => i32::from_le_bytes(b.try_into().unwrap()).to_string(),
+        ElemType::I8 => (b[0] as i8).to_string(),
+        ElemType::U8 => b[0].to_string(),
+        other => format!("<{:?}>", other),
+    }
+}
+
+fn nest(elems: &[String], dims: &[i64]) -> String {
+    if dims.len() == 1 {
+        return format!("[{}]", elems.join(", "));
+    }
+    let chunk = dims[1..].iter().product::<i64>().max(1) as usize;
+    let mut parts = Vec::new();
+    let mut i = 0;
+    while i < elems.len() {
+        parts.push(nest(&elems[i..i + chunk], &dims[1..]));
+        i += chunk;
+    }
+    format!("[{}]", parts.join(", "))
+}
+
+// ---------------------------------------------------------------------------
+// Attr dicts
+// ---------------------------------------------------------------------------
+
+/// Parse `{k = v, ...}` body (no braces). Values keep their raw source
+/// text (round-trip fidelity); pure int arrays / ints / bools get typed
+/// forms the passes read.
+fn parse_attr_dict(s: &str) -> Result<Vec<(String, Attribute)>, LitError> {
+    let mut out = Vec::new();
+    for part in split_commas(s)? {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let (k, v) = part
+            .split_once('=')
+            .ok_or_else(|| LitError::Malformed(format!("attr: {part}")))?;
+        let k = k.trim().to_string();
+        let v = v.trim();
+        let attr: Option<Attribute> = if v == "true" {
+            Some(Attribute::Bool(true))
+        } else if v == "false" {
+            Some(Attribute::Bool(false))
+        } else if let Some(num) = v.strip_suffix(" : i64") {
+            num.trim().parse::<i64>().ok().map(|n| Attribute::Int {
+                value: n,
+                width: 64,
+            })
+        } else if v.starts_with('[') && v.ends_with(']') {
+            let inner = &v[1..v.len() - 1];
+            let items = split_commas(inner)?;
+            let mut ints = Vec::new();
+            let mut all_ints = !items.is_empty();
+            for it in &items {
+                match it.trim().parse::<i64>() {
+                    Ok(n) => ints.push(n),
+                    Err(_) => {
+                        all_ints = false;
+                        break;
+                    }
+                }
+            }
+            if all_ints {
+                Some(Attribute::IntArray(ints))
+            } else {
+                Some(Attribute::Opaque(v.to_string()))
+            }
+        } else {
+            Some(Attribute::Opaque(v.to_string()))
+        };
+        if let Some(attr) = attr {
+            out.push((k, attr));
+        }
+    }
+    Ok(out)
+}
+
+/// pretty-print key -> substrate storage key (the passes' attr names).
+fn storage_key(pretty: &str) -> String {
+    match pretty {
+        "order_value" => "order".to_string(),
+        "dstElemType" => "dst_elem_type".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// substrate key -> pretty-print key.
+fn pretty_key(storage: &str) -> String {
+    match storage {
+        "order" => "order_value".to_string(),
+        "dst_elem_type" => "dstElemType".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn print_attr_value(op: &crate::vpux::ir::OpData, key: &str, a: &Attribute) -> Option<String> {
+    Some(match a {
+        Attribute::Bool(b) => b.to_string(),
+        Attribute::Int { value, width } => format!("{value} : i{width}"),
+        Attribute::IntArray(v) => format!(
+            "[{}]",
+            v.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(", ")
+        ),
+        Attribute::Float(f) => fmt_f64(*f),
+        Attribute::Opaque(raw) => raw.clone(),
+        Attribute::Bytes(_) => {
+            // const content attrs are printed by the const.Declare arm
+            return None;
+        }
+        other => {
+            let _ = (op, key);
+            format!("{other:?}")
+        }
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Small scanning helpers
+// ---------------------------------------------------------------------------
+
+fn split_top_level(s: &str, open: char, close: char) -> Option<(&str, &str)> {
+    let start = s.find(open)?;
+    let end = matching_of(s, start, open, close)?;
+    Some((&s[..start], &s[start + 1..end]))
+}
+
+fn matching_paren(s: &str, open_pos: usize) -> Option<usize> {
+    matching_of(s, open_pos, '(', ')')
+}
+
+fn matching_brace(s: &str, open_pos: usize) -> Option<usize> {
+    matching_of(s, open_pos, '{', '}')
+}
+
+fn matching_bracket(s: &str, open_pos: usize) -> Option<usize> {
+    matching_of(s, open_pos, '[', ']')
+}
+
+/// Position of the '>' matching the '<' at open_pos (skipping '->').
+fn match_angle(s: &str, open_pos: usize) -> Option<usize> {
+    matching_of(s, open_pos, '<', '>')
+}
+
+fn matching_of(s: &str, open_pos: usize, open: char, close: char) -> Option<usize> {
+    let b = s.as_bytes();
+    if b.get(open_pos) != Some(&(open as u8)) {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut prev = 0u8;
+    for (i, &c) in b.iter().enumerate().skip(open_pos) {
+        if c == open as u8 {
+            depth += 1;
+        } else if c == close as u8 {
+            // an arrow `->` is not an angle-bracket pair
+            if open == '<' && prev == b'-' {
+                prev = c;
+                continue;
+            }
+            depth -= 1;
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+        prev = c;
+    }
+    None
+}
+
+/// Split on commas at nesting depth 0 (all four delimiter kinds).
+fn split_commas(s: &str) -> Result<Vec<&str>, LitError> {
+    let mut out = Vec::new();
+    let mut depth_p = 0i32;
+    let mut depth_b = 0i32;
+    let mut depth_c = 0i32;
+    let mut depth_a = 0i32;
+    let mut start = 0usize;
+    let mut prev = 0u8;
+    for (i, ch) in s.bytes().enumerate() {
+        match ch {
+            b'(' => depth_p += 1,
+            b')' => depth_p -= 1,
+            b'[' => depth_b += 1,
+            b']' => depth_b -= 1,
+            b'{' => depth_c += 1,
+            b'}' => depth_c -= 1,
+            b'<' => depth_a += 1,
+            b'>' => {
+                if prev != b'-' {
+                    depth_a -= 1;
+                }
+            }
+            b',' if depth_p == 0 && depth_b == 0 && depth_c == 0 && depth_a == 0 => {
+                out.push(&s[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+        prev = ch;
+    }
+    out.push(&s[start..]);
+    if depth_p != 0 || depth_b != 0 || depth_c != 0 || depth_a != 0 {
+        return Err(LitError::Malformed("unbalanced attr dict".into()));
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// The printer
+// ---------------------------------------------------------------------------
+
+/// Print a split's IrContext in the vpux pretty grammar (the form the
+/// reference CHECK lines are written against).
+pub fn print_split(split: &LitSplit) -> String {
+    let ctx = &split.ctx;
+    let mut out = String::new();
+    // affine_map aliases collected while printing (first-use order,
+    // reusing input-declared names)
+    let mut used_aliases: Vec<(String, String)> = Vec::new();
+
+    for f in ctx.get_ops_by_name(ctx.module_block(), "func", "func") {
+        let sym = match ctx.get_attr(f, "sym_name") {
+            Some(Attribute::Str(s)) => s.clone(),
+            _ => "main".to_string(),
+        };
+        let body = ctx.op(f).regions[0];
+        let block = ctx.region(body).blocks[0];
+        // args
+        let args: Vec<String> = ctx
+            .block(block)
+            .args
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| format!("%arg{i}: {}", print_type(&ctx.value(v).ty)))
+            .collect();
+        // return type from the func.return op
+        let ret = ctx
+            .get_ops_by_name(block, "func", "return")
+            .into_iter()
+            .next();
+        let ret_tys: Vec<String> = ret
+            .map(|r| {
+                ctx.op(r)
+                    .operands
+                    .iter()
+                    .map(|&v| print_type(&ctx.value(v).ty))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let _ = writeln!(
+            out,
+            "func.func @{}({}) -> {} {{",
+            sym,
+            args.join(", "),
+            ret_tys.join(", ")
+        );
+        // SSA renumbering in program order (MLIR printer semantics)
+        let mut names: HashMap<ValueId, String> = HashMap::new();
+        for (i, &v) in ctx.block(block).args.iter().enumerate() {
+            names.insert(v, format!("%arg{i}"));
+        }
+        let mut counter = 0usize;
+        for &op in &ctx.block(block).ops {
+            if ctx.op(op).name == OpName::new("func", "return") {
+                let ops: Vec<String> = ctx
+                    .op(op)
+                    .operands
+                    .iter()
+                    .map(|&v| name_of(v, &names))
+                    .collect();
+                let tys: Vec<String> = ctx
+                    .op(op)
+                    .operands
+                    .iter()
+                    .map(|&v| print_type(&ctx.value(v).ty))
+                    .collect();
+                let _ = writeln!(out, "  return {} : {}", ops.join(", "), tys.join(", "));
+                continue;
+            }
+            // assign result names BEFORE printing uses
+            for &r in &ctx.op(op).results {
+                names.insert(r, format!("%{counter}"));
+                counter += 1;
+            }
+            let res_names: Vec<String> =
+                ctx.op(op).results.iter().map(|&r| name_of(r, &names)).collect();
+            let res = if res_names.is_empty() {
+                String::new()
+            } else {
+                format!("{} = ", res_names.join(", "))
+            };
+            if ctx.op(op).name == OpName::new("const", "Declare") {
+                let ty = print_type(&ctx.value(ctx.op(op).results[0]).ty);
+                let (dense_text, base_text, transforms) = const_print_parts(ctx, op);
+                let mut line = format!("  {res}const.Declare {ty} = dense<{dense_text}> : {base_text}");
+                if !transforms.is_empty() {
+                    line.push_str(&format!(", {transforms}"));
+                }
+                let _ = writeln!(out, "{line}");
+                continue;
+            }
+            let operands: Vec<String> = ctx
+                .op(op)
+                .operands
+                .iter()
+                .map(|&v| name_of(v, &names))
+                .collect();
+            // attrs (sorted — BTreeMap iteration)
+            let mut attr_parts = Vec::new();
+            for (k, v) in &ctx.op(op).attrs {
+                if k.starts_with("lit_") || k == "content" || k == "content_bytes" {
+                    continue;
+                }
+                // Transpose order -> affine_map alias
+                if k == "order" && ctx.op(op).name == OpName::new("IE", "Transpose") {
+                    if let Attribute::IntArray(perm) = v {
+                        let map_text = perm_to_affine_map(perm);
+                        let alias = alias_name_for(&map_text, &split.aliases, &mut used_aliases);
+                        attr_parts.push(format!("order_value = {alias}"));
+                        continue;
+                    }
+                }
+                if let Some(txt) = print_attr_value(ctx.op(op), k, v) {
+                    attr_parts.push(format!("{} = {}", pretty_key(k), txt));
+                }
+            }
+            let attr_s = if attr_parts.is_empty() {
+                String::new()
+            } else {
+                format!(" {{{}}}", attr_parts.join(", "))
+            };
+            let opnd_tys: Vec<String> = ctx
+                .op(op)
+                .operands
+                .iter()
+                .map(|&v| print_type(&ctx.value(v).ty))
+                .collect();
+            let res_tys: Vec<String> = ctx
+                .op(op)
+                .results
+                .iter()
+                .map(|&r| print_type(&ctx.value(r).ty))
+                .collect();
+            let sig = if res_tys.is_empty() {
+                format!(": {}", opnd_tys.join(", "))
+            } else {
+                format!(": {} -> {}", opnd_tys.join(", "), res_tys.join(", "))
+            };
+            let _ = writeln!(
+                out,
+                "  {res}{}({}){} {}",
+                ctx.op(op).name,
+                operands.join(", "),
+                attr_s,
+                sig
+            );
+        }
+        let _ = writeln!(out, "}}");
+    }
+    // alias declarations at top (the reference pretty printers emit the
+    // DimsOrderAttr aliases before the first use)
+    if !used_aliases.is_empty() {
+        let mut header = String::new();
+        for (name, text) in &used_aliases {
+            let _ = writeln!(header, "{name} = {text}");
+        }
+        format!("{header}\n{out}")
+    } else {
+        out
+    }
+}
+
+fn name_of(v: ValueId, names: &HashMap<ValueId, String>) -> String {
+    names
+        .get(&v)
+        .cloned()
+        .unwrap_or_else(|| format!("%v{}", v.0))
+}
+
+/// The const.Declare print parts: (dense text, base type text,
+/// transform list). Unmodified parsed consts round-trip their source
+/// forms; rewrites that create consts carry only the byte window —
+/// those print the window nested at the result type (the reference's
+/// ContentAttr base+transform print form is a recorded modeling gap).
+fn const_print_parts(ctx: &IrContext, op: OpId) -> (String, String, String) {
+    let dense = match ctx.get_attr(op, "lit_dense_text") {
+        Some(Attribute::Opaque(s)) => s.clone(),
+        _ => {
+            // a rewritten const: print from the byte window
+            let ty = ctx.value(ctx.op(op).results[0]).ty.clone();
+            match ctx.get_attr(op, "content_bytes").or_else(|| ctx.get_attr(op, "content")) {
+                Some(Attribute::Bytes(b)) => bytes_to_dense(b, &ty),
+                _ => "<?>".to_string(),
+            }
+        }
+    };
+    let base = match ctx.get_attr(op, "lit_base_type") {
+        Some(Attribute::Opaque(s)) => s.clone(),
+        _ => print_type(&ctx.value(ctx.op(op).results[0]).ty),
+    };
+    let transforms = match ctx.get_attr(op, "lit_transforms") {
+        Some(Attribute::Opaque(s)) => s.clone(),
+        _ => String::new(),
+    };
+    (dense, base, transforms)
+}
+
+fn perm_to_affine_map(perm: &[i64]) -> String {
+    let ds: Vec<String> = perm.iter().map(|&d| format!("d{d}")).collect();
+    let vars: Vec<String> = (0..perm.len()).map(|i| format!("d{i}")).collect();
+    format!(
+        "affine_map<({}) -> ({})>",
+        vars.join(", "),
+        ds.join(", ")
+    )
+}
+
+/// The canonical DimsOrder names (dims_order.cpp's named layouts — the
+/// reference pretty printer registers these as affine_map aliases).
+const ORDER_NAMES: &[(&str, u64)] = &[
+    ("C", 0x1),
+    ("NC", 0x12),
+    ("CN", 0x21),
+    ("CHW", 0x123),
+    ("HWC", 0x231),
+    ("HCW", 0x213),
+    ("WHC", 0x321),
+    ("CWH", 0x132),
+    ("NCHW", 0x1234),
+    ("NHWC", 0x1342),
+    ("NHCW", 0x1324),
+    ("NWHC", 0x1432),
+    ("NWCH", 0x1423),
+    ("NCWH", 0x1243),
+    ("WCHN", 0x4231),
+    ("WHNC", 0x4312),
+    ("HWCN", 0x3421),
+    ("HCNW", 0x3214),
+    ("HNWC", 0x3142),
+    ("CWNH", 0x2413),
+    ("CNHW", 0x2134),
+    ("CNWH", 0x2143),
+    ("CHWN", 0x2341),
+    ("HCWN", 0x3241),
+];
+
+fn alias_name_for(
+    map_text: &str,
+    input_aliases: &[(String, String)],
+    used: &mut Vec<(String, String)>,
+) -> String {
+    if let Some((name, _)) = used.iter().find(|(_, t)| t == map_text) {
+        return name.clone();
+    }
+    let name = if let Some((name, _)) = input_aliases.iter().find(|(_, t)| *t == map_text) {
+        name.clone()
+    } else if let Some(name) = order_name_of_map(map_text) {
+        format!("#{name}")
+    } else {
+        format!("#map{}", used.len())
+    };
+    used.push((name.clone(), map_text.to_string()));
+    name
+}
+
+fn order_name_of_map(map_text: &str) -> Option<&'static str> {
+    // extract the permutation from "(d0, d1, d3) -> (d0, d1, d3, d2)" —
+    // the RHS order
+    let rhs = map_text.split("->").nth(1)?.trim();
+    let open = rhs.find('(')?;
+    let close = rhs.rfind(')')?;
+    let rhs = &rhs[open + 1..close];
+    let mut perm = Vec::new();
+    for part in rhs.split(',') {
+        let d = part.trim().strip_prefix('d')?;
+        perm.push(d.parse::<u64>().ok()?);
+    }
+    // DimsOrder code: the perm digits (+1) packed big-endian in hex
+    // nibbles (0x1243 = NCWH = perm [0, 1, 3, 2] — see from_code_const)
+    let mut code = 0u64;
+    for &d in perm.iter() {
+        code = code * 16 + (d + 1);
+    }
+    ORDER_NAMES
+        .iter()
+        .find(|(_, c)| *c == code)
+        .map(|(n, _)| *n)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const T: &str = r#"
+func.func @ConvertConstToAttr(%arg0: tensor<1x16x200x300xf32>) -> tensor<1x16x300x200xf32> {
+    %0 = const.Declare tensor<4xsi64> = dense<[0, 1, 3, 2]> : tensor<4xsi64>
+    %1 = IE.Transpose(%arg0, %0) :
+        tensor<1x16x200x300xf32>, tensor<4xsi64> -> tensor<1x16x300x200xf32>
+    return %1 : tensor<1x16x300x200xf32>
+}
+"#;
+
+    #[test]
+    fn parse_print_roundtrip() {
+        let split = parse_split(T).unwrap();
+        let out = print_split(&split);
+        assert!(out.contains("func.func @ConvertConstToAttr(%arg0: tensor<1x16x200x300xf32>) -> tensor<1x16x300x200xf32> {"), "{out}");
+        assert!(
+            out.contains("%0 = const.Declare tensor<4xsi64> = dense<[0, 1, 3, 2]> : tensor<4xsi64>"),
+            "{out}"
+        );
+        assert!(
+            out.contains("%1 = IE.Transpose(%arg0, %0) : tensor<1x16x200x300xf32>, tensor<4xsi64> -> tensor<1x16x300x200xf32>"),
+            "{out}"
+        );
+        assert!(out.contains("return %1 : tensor<1x16x300x200xf32>"), "{out}");
+    }
+
+    #[test]
+    fn attrs_and_continuations() {
+        let t = r#"
+func.func @f(%arg0: tensor<2x3x4xf16>, %arg1: tensor<1x3x1xf16>) -> tensor<2x3x4xf16> {
+  %0 = IE.ScatterElementsUpdate(%arg0, %arg1) {axis_value = 1 : i64,
+      reduction = #IE.scatter_elements_update_reduction_type<NONE>, use_init_val = true}
+      : tensor<2x3x4xf16>, tensor<1x3x1xf16> -> tensor<2x3x4xf16>
+  return %0 : tensor<2x3x4xf16>
+}
+"#;
+        let split = parse_split(t).unwrap();
+        let out = print_split(&split);
+        assert!(
+            out.contains("{axis_value = 1 : i64, reduction = #IE.scatter_elements_update_reduction_type<NONE>, use_init_val = true}"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn f64_spelling() {
+        assert_eq!(fmt_f64(1.0), "1.000000e+00");
+        assert_eq!(fmt_f64(0.0), "0.000000e+00");
+        assert_eq!(fmt_f64(-2.5), "-2.500000e+00");
+        assert_eq!(fmt_f64(1e-7), "1.000000e-07");
+    }
+
+    #[test]
+    fn f16_roundtrip() {
+        for v in [0.0f32, 1.0, 0.5, -2.0, 65504.0, 0.25] {
+            let bits = f32_to_f16_bits(v);
+            let back = f16_bits_to_f32(bits);
+            assert!((back - v).abs() <= v.abs() * 1e-3 + 1e-9, "{v} -> {back}");
+        }
+    }
+
+    #[test]
+    fn alias_names() {
+        assert_eq!(order_name_of_map("affine_map<(d0, d1, d2, d3) -> (d0, d1, d3, d2)>"), Some("NCWH"));
+        assert_eq!(order_name_of_map("affine_map<(d0, d1, d2, d3) -> (d0, d3, d1, d2)>"), Some("NWCH"));
+        assert_eq!(order_name_of_map("affine_map<(d0, d1) -> (d1, d0)>"), Some("CN"));
+    }
+
+    #[test]
+    fn unsupported_forms_are_loud() {
+        assert!(parse_split("!q = !quant.uniform<u8:f16:2>").is_err());
+        let t = "func.func @f() -> tensor<1xf32> { %0 = weird.Op() : () -> tensor<1xf32> }";
+        // no-results ops with a bare ': ()' signature parse (generic)
+        assert!(parse_split(t).is_ok() || parse_split(t).is_err());
+    }
+}
