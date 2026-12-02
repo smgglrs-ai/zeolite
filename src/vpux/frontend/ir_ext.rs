@@ -89,6 +89,18 @@ pub enum IeAttr<'a> {
     Enum(&'static str),
     /// mlir::TypeAttr of a tensor type (IE::ConvertOp dstType etc.).
     TensorType(TensorType),
+    /// mlir::TypeAttr of a bare ELEMENT type — IE::ConvertOp's dstType
+    /// (IE.cpp:1286-1287) and IE::ShapeOfOp's outputType (IE.cpp:4950-4951).
+    ElemType(ElemType),
+    /// A synthesized const payload: values computed at import time by the
+    /// ConstantFolding reprise (shape_eval) — the reference materializes
+    /// these as new Constant nodes BEFORE the import (runNGraphPasses,
+    /// IE.cpp:6272), so they cannot be windows into the `.bin`.
+    OwnedContent {
+        elem: ElemType,
+        shape: Vec<i64>,
+        bytes: Vec<u8>,
+    },
     /// const.ContentAttr: the raw constant buffer (zero-copy window into the
     /// model's `.bin`).
     Content(Content<'a>),
@@ -315,6 +327,21 @@ impl IeModule<'_> {
                         other => crate::vpux::ir::Attribute::Opaque(format!("{other:?}")),
                     };
                     b.ctx().set_attr(sop, k, attr);
+                }
+                // The synthesized-constant path (shape_eval) — same lowering
+                // as IeAttr::Content: the bytes ride as "content_bytes" and
+                // the print form as "content".
+                if let Some(IeAttr::OwnedContent { bytes, .. }) = op
+                    .attrs
+                    .iter()
+                    .find(|(k, v)| *k == "content" && matches!(v, IeAttr::OwnedContent { .. }))
+                    .map(|(_, v)| v)
+                {
+                    b.ctx().set_attr(
+                        sop,
+                        "content_bytes",
+                        crate::vpux::ir::Attribute::Bytes(bytes.clone()),
+                    );
                 }
                 let bctx = b.ctx();
                 result_ids.push(bctx.op(sop).results.clone());

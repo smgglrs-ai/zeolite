@@ -1948,10 +1948,38 @@ fn main() {
                 &model,
                 &zeolite::vpux::frontend::ie::ImportNetworkConfig::default(),
             ) {
-                Ok(m) => println!(
-                    "vpux-walk: IE import COMPLETE ({} ops) — the frontend covers this model",
-                    m.ops.len()
-                ),
+                Ok(m) => {
+                    println!(
+                        "vpux-walk: IE import COMPLETE ({} ops) — the frontend covers this model",
+                        m.ops.len()
+                    );
+                    // THE CENSUS (the next miles' foundation): the op-name
+                    // histogram + the param/result type summary of the
+                    // imported IR.
+                    let mut hist = std::collections::BTreeMap::new();
+                    for op in &m.ops {
+                        *hist.entry(op.name.to_string()).or_insert(0usize) += 1;
+                    }
+                    println!("vpux-walk: IR census — op inventory:");
+                    for (t, n) in &hist {
+                        println!("vpux-walk:   {t:<34} {n}");
+                    }
+                    println!("vpux-walk:   TOTAL {} ops", m.ops.len());
+                    println!("vpux-walk: params ({}):", m.input_infos.len());
+                    for i in &m.input_infos {
+                        println!(
+                            "vpux-walk:   {} : {:?} {:?}",
+                            i.primary_name, i.user_type.shape, i.user_type.elem
+                        );
+                    }
+                    println!("vpux-walk: results ({}):", m.output_infos.len());
+                    for o in &m.output_infos {
+                        println!(
+                            "vpux-walk:   {} : {:?} {:?}",
+                            o.primary_name, o.user_type.shape, o.user_type.elem
+                        );
+                    }
+                }
                 Err(e) => {
                     println!("vpux-walk: IE IMPORT stop: {e}");
                     // The remaining-surface histogram: every layer type the
@@ -1960,16 +1988,28 @@ fn main() {
                     // whole model — the named owners of the next waves.
                     // NB: the deserializer normalizes the IR-v11 "Const"
                     // spelling to "Constant" (ov_ir.rs:375) before dispatch.
+                    // NB: Slice (opset8) has NO IE.cpp parser — the
+                    // reference converts it to StridedSlice pre-import
+                    // (SliceToStridedSlice); our parse_slice performs that
+                    // rewrite (see ie.rs).
                     let covered = [
                         "Parameter",
                         "Result",
                         "Constant",
                         "Add",
                         "Multiply",
+                        "Power",
+                        "Divide",
+                        "Subtract",
+                        "LessEqual",
+                        "BitwiseAnd",
                         "MatMul",
                         "Softmax",
                         "Relu",
                         "Sigmoid",
+                        "Sqrt",
+                        "Sin",
+                        "Cos",
                         "Split",
                         "Convolution",
                         "MaxPool",
@@ -1978,6 +2018,19 @@ fn main() {
                         "Transpose",
                         "RoPE",
                         "GroupQueryAttention",
+                        "Convert",
+                        "Concat",
+                        "Unsqueeze",
+                        "Squeeze",
+                        "Broadcast",
+                        "Swish",
+                        "Select",
+                        "ScaledDotProductAttention",
+                        "ReduceMean",
+                        "ReduceProd",
+                        "ShapeOf",
+                        "Slice",
+                        "Range",
                     ];
                     let mut hist = std::collections::BTreeMap::new();
                     for l in &model.layers {
