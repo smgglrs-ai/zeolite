@@ -330,6 +330,13 @@ fn parse_stmt(
         return Ok(());
     }
 
+    // IE.Slice custom assembly (data_movement.td IE_SliceOp):
+    // `$input $static_offsets $static_sizes attr-dict : type($input) to type(results)`
+    if rest.starts_with("IE.Slice ") {
+        parse_ie_slice(ctx, body, rest, results, ssa_map, aliases)?;
+        return Ok(());
+    }
+
     // Dialect.Op(operands) {attrs} : types -> types
     let (name_str, after) = rest
         .split_once('(')
@@ -511,6 +518,87 @@ fn parse_const_declare(
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
+
+/// `%r = IE.Slice %x [offs] [sizes] {attrs} : ty to ty` (the custom
+/// assembly, data_movement.td IE_SliceOp's assemblyFormat).
+fn parse_ie_slice(
+    ctx: &mut IrContext,
+    body: crate::vpux::ir::BlockId,
+    stmt: &str,
+    results: Option<String>,
+    ssa_map: &mut HashMap<String, ValueId>,
+    aliases: &[(String, String)],
+) -> Result<(), LitError> {
+    let after_op = stmt["IE.Slice".len()..].trim_start();
+    let off_open = after_op
+        .find('[')
+        .ok_or_else(|| LitError::Malformed(format!("IE.Slice offsets: {stmt}")))?;
+    let operand = after_op[..off_open].trim();
+    let input = *ssa_map
+        .get(operand.trim_start_matches('%'))
+        .ok_or_else(|| LitError::Malformed(format!("unknown ssa {operand}")))?;
+    let off_close = matching_bracket(after_op, off_open)
+        .ok_or_else(|| LitError::Malformed("IE.Slice offsets bracket".into()))?;
+    let offsets = parseInt_list(&after_op[off_open..=off_close])?;
+    let rest = after_op[off_close + 1..].trim_start();
+    let size_open = rest
+        .find('[')
+        .ok_or_else(|| LitError::Malformed("IE.Slice sizes".into()))?;
+    let size_close = matching_bracket(rest, size_open)
+        .ok_or_else(|| LitError::Malformed("IE.Slice sizes bracket".into()))?;
+    let sizes = parseInt_list(&rest[size_open..=size_close])?;
+    let rest = rest[size_close + 1..].trim_start();
+    // optional attr-dict
+    let (attrs_raw, rest) = if rest.starts_with('{') {
+        let end = matching_brace(rest, 0).ok_or_else(|| LitError::Malformed("attrs".into()))?;
+        (&rest[1..end], rest[end + 1..].trim_start())
+    } else {
+        ("", rest)
+    };
+    // `: ty to ty`
+    let sig = rest
+        .strip_prefix(':')
+        .ok_or_else(|| LitError::Malformed(format!("IE.Slice sig: {stmt}")))?;
+    let (in_ty_text, out_ty_text) = sig
+        .split_once(" to ")
+        .ok_or_else(|| LitError::Malformed(format!("IE.Slice `to`: {stmt}")))?;
+    let _in_ty = parse_type_with_aliases(in_ty_text.trim(), aliases)?;
+    let out_ty = parse_type_with_aliases(out_ty_text.trim(), aliases)?;
+    let created = {
+        let mut b = OpBuilder::new(ctx);
+        b.create(OpName::new("IE", "Slice"), vec![input], vec![out_ty], body)
+    };
+    ctx.set_attr(created, "static_offsets", Attribute::IntArray(offsets));
+    ctx.set_attr(created, "static_sizes", Attribute::IntArray(sizes));
+    if !attrs_raw.trim().is_empty() {
+        for (k, v) in parse_attr_dict(attrs_raw)? {
+            ctx.set_attr(created, &storage_key(&k), v);
+        }
+    }
+    if let Some(r) = results {
+        let vid = ctx.op(created).results[0];
+        ssa_map.insert(r, vid);
+    }
+    Ok(())
+}
+
+/// `[0, 1, 2]` -> [0, 1, 2]
+fn parseInt_list(bracketed: &str) -> Result<Vec<i64>, LitError> {
+    let t = bracketed.trim();
+    let inner = t
+        .strip_prefix('[')
+        .and_then(|r| r.strip_suffix(']'))
+        .ok_or_else(|| LitError::Malformed(format!("int list: {bracketed}")))?;
+    let mut out = Vec::new();
+    for e in split_commas(inner)? {
+        out.push(
+            e.trim()
+                .parse::<i64>()
+                .map_err(|_| LitError::Malformed(format!("int list elem: {e}")))?,
+        );
+    }
+    Ok(out)
+}
 
 pub fn parse_type(s: &str) -> Result<NdType, LitError> {
     parse_type_with_aliases(s, &[])
@@ -1352,6 +1440,21 @@ pub fn print_split(split: &LitSplit) -> String {
                 let _ = writeln!(out, "{line}");
                 continue;
             }
+            if ctx.op(op).name == OpName::new("IE", "Slice") {
+                // the custom assembly: $input $offsets $sizes : ty to ty
+                let input = name_of(ctx.op(op).operands[0], &names);
+                let (offs, sizes) = (
+                    int_array_text(ctx.get_attr(op, "static_offsets")),
+                    int_array_text(ctx.get_attr(op, "static_sizes")),
+                );
+                let in_ty = print_type(&ctx.value(ctx.op(op).operands[0]).ty);
+                let out_ty = print_type(&ctx.value(ctx.op(op).results[0]).ty);
+                let _ = writeln!(
+                    out,
+                    "  {res}IE.Slice {input} {offs} {sizes} : {in_ty} to {out_ty}"
+                );
+                continue;
+            }
             let operands: Vec<String> = ctx
                 .op(op)
                 .operands
@@ -1436,6 +1539,20 @@ fn name_of(v: ValueId, names: &HashMap<ValueId, String>) -> String {
         .get(&v)
         .cloned()
         .unwrap_or_else(|| format!("%v{}", v.0))
+}
+
+/// `[0, 1, 2]` from an IntArray attr (the IE.Slice bracket operands).
+fn int_array_text(a: Option<&Attribute>) -> String {
+    match a.and_then(|a| a.as_int_array()) {
+        Some(v) => format!(
+            "[{}]",
+            v.iter()
+                .map(|i| i.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        None => "[?]".to_string(),
+    }
 }
 
 /// The const.Declare print parts: (dense text, base type text,

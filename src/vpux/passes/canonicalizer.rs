@@ -491,6 +491,15 @@ pub(crate) fn try_fold(ctx: &mut IrContext, op: OpId) -> Result<bool, String> {
                 ctx.erase_op(op);
                 return Ok(true);
             }
+            // slice.cpp:91-96 — the const half:
+            // `origContent.transform().subview(offset, shape).get()`
+            // (the #const.SubView transform; the MoveSubViewBefore
+            // reorder rides the stamp)
+            if let Some(folded) = fold_const_slice(ctx, op) {
+                ctx.replace_all_uses_with(results[0], folded);
+                ctx.erase_op(op);
+                return Ok(true);
+            }
             Ok(false)
         }
         // shape_cast.cpp:47-51 ShapeCastOp::fold — the identity form
@@ -977,7 +986,17 @@ fn stamp_const_transform(ctx: &mut IrContext, new: OpId, base: OpId, transform: 
                 &ctx.value(ctx.op(base).results[0]).ty,
             ))
         });
-    ctx.set_attr(new, "lit_base_type", base_ty);
+    ctx.set_attr(new, "lit_base_type", base_ty.clone());
+    // const/utils/transformations.cpp:82-207 MoveSubViewBefore — when
+    // a SubView is appended after an AffineReshape transform and the
+    // sliced region is a CRR through it, the pair is REORDERED to
+    // SubView(new params) + AffineReshape(mapping, subview shape)
+    // (prepareAffineReshapeSwap :185-207)
+    let transform = if transform.starts_with("#const.SubView<") {
+        try_swap_subview_before_affine_reshape(ctx, base, &base_ty, &transform).unwrap_or(transform)
+    } else {
+        transform
+    };
     let transforms = match ctx.get_attr(base, "lit_transforms") {
         Some(Attribute::Opaque(t)) if !t.trim().is_empty() => {
             let inner = t.trim().trim_start_matches('[').trim_end_matches(']');
@@ -986,6 +1005,151 @@ fn stamp_const_transform(ctx: &mut IrContext, new: OpId, base: OpId, transform: 
         _ => format!("[{transform}]"),
     };
     ctx.set_attr(new, "lit_transforms", Attribute::Opaque(transforms));
+}
+
+/// The MoveSubViewBefore swap for the (AffineReshape, SubView) pair:
+/// when the base's transform chain ENDS with
+/// `#const.AffineReshape<[[..]], [..]>` and the new SubView's region
+/// is a CRR through it, rewrite the tail into
+/// `#const.SubView<newOff, newShape>, #const.AffineReshape<map, subShape>`.
+/// Needs the reshape's INPUT shape — walked from the base type through
+/// the transforms preceding it (shape-carrying transforms only).
+fn try_swap_subview_before_affine_reshape(
+    ctx: &IrContext,
+    base: OpId,
+    base_ty: &Attribute,
+    sub_view: &str,
+) -> Option<String> {
+    let Attribute::Opaque(chain) = ctx.get_attr(base, "lit_transforms")? else {
+        return None;
+    };
+    let chain = chain.trim().trim_start_matches('[').trim_end_matches(']');
+    let parts = split_transform_list(chain);
+    let last = parts.last()?.trim().to_string();
+    if !last.starts_with("#const.AffineReshape<") {
+        return None;
+    }
+    // parse the trailing AffineReshape: <[[..], [..]], [..]>
+    let ar_inner = last
+        .strip_prefix("#const.AffineReshape<")?
+        .strip_suffix('>')?;
+    let (mapping_text, shape_text) = ar_inner.split_once("], [")?;
+    let mapping = parse_mapping(&format!("{mapping_text}]"))?;
+    let out_shape = parse_shape(shape_text)?;
+    // the SubView being appended: <[offs], [sizes]>
+    let sv_inner = sub_view
+        .strip_prefix("#const.SubView<")?
+        .strip_suffix('>')?;
+    let (off_text, size_text) = sv_inner.split_once("], [")?;
+    let sub_offset = parse_shape(off_text.trim_start_matches('['))?;
+    let sub_shape = parse_shape(size_text)?;
+    // the reshape's input shape: walk the base type through the
+    // PRECEDING transforms
+    let Attribute::Opaque(base_ty_text) = base_ty else {
+        return None;
+    };
+    let mut shape = crate::vpux::lit::mlir::parse_type(base_ty_text)
+        .ok()?
+        .shape
+        .raw()
+        .to_vec();
+    for t in &parts[..parts.len() - 1] {
+        let t = t.trim();
+        if let Some(rest) = t.strip_prefix("#const.Reshape<") {
+            shape = parse_shape(rest.strip_suffix('>')?)?;
+        } else if let Some(rest) = t.strip_prefix("#const.AffineReshape<") {
+            let (_, s) = rest.strip_suffix('>')?.split_once("], [")?;
+            shape = parse_shape(s)?;
+        } else if let Some(rest) = t.strip_prefix("#const.SubView<") {
+            let (o, s) = rest.strip_suffix('>')?.split_once("], [")?;
+            let _offs = parse_shape(o.trim_start_matches('['))?;
+            shape = parse_shape(s)?;
+        } else {
+            return None; // Transpose/Reorder/Add — shape walk unsupported
+        }
+    }
+    let (new_off, new_shape) =
+        swap_ar_subview::swap(&shape, &out_shape, &mapping, &sub_offset, &sub_shape)?;
+    let fmt = |v: &[i64]| {
+        format!(
+            "[{}]",
+            v.iter()
+                .map(|d| d.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    };
+    let mapping_text = mapping
+        .iter()
+        .map(|g| {
+            format!(
+                "[{}]",
+                g.iter()
+                    .map(|d| d.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(format!(
+        "#const.SubView<{}, {}>, #const.AffineReshape<[{}], {}>",
+        fmt(&new_off),
+        fmt(&new_shape),
+        mapping_text,
+        fmt(&sub_shape)
+    ))
+}
+
+/// Split a transform chain body at top-level commas.
+fn split_transform_list(chain: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0usize;
+    let b = chain.as_bytes();
+    for (i, &c) in b.iter().enumerate() {
+        match c {
+            b'<' | b'[' | b'(' => depth += 1,
+            b'>' | b']' | b')' => depth -= 1,
+            b',' if depth == 0 => {
+                out.push(&chain[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    out.push(&chain[start..]);
+    out
+}
+
+/// `[[0], [0, 1], [2]]` -> [[0],[0,1],[2]]
+fn parse_mapping(text: &str) -> Option<Vec<Vec<i64>>> {
+    let t = text.trim();
+    let inner = t.strip_prefix('[')?.strip_suffix(']')?;
+    let mut out = Vec::new();
+    for g in split_transform_list(inner) {
+        let g = g.trim().strip_prefix('[')?.strip_suffix(']')?;
+        let mut group = Vec::new();
+        for e in g.split(',') {
+            group.push(e.trim().parse::<i64>().ok()?);
+        }
+        out.push(group);
+    }
+    Some(out)
+}
+
+/// `4, 2, 3]` / `4, 2, 3` -> [4, 2, 3]
+fn parse_shape(text: &str) -> Option<Vec<i64>> {
+    let t = text.trim().trim_end_matches(']');
+    let mut out = Vec::new();
+    for e in t.split(',') {
+        let e = e.trim();
+        if e.is_empty() {
+            continue;
+        }
+        out.push(e.parse::<i64>().ok()?);
+    }
+    Some(out)
 }
 
 /// The Add biases carried in a (normalized) lit transform list — the
@@ -1011,6 +1175,174 @@ fn lit_add_biases(transforms: &Attribute) -> Vec<f64> {
         }
     }
     out
+}
+
+// ---------------------------------------------------------------------------
+// Const::swapAffineReshapeAndSubView (const/utils/affine_reshape.cpp:
+// 192-366 ShapeHelper/CRR + :368-533 SwappingHelper + :576-625) — the
+// MoveSubViewBefore arm for the (AffineReshape, SubView) pair
+// (const/utils/transformations.cpp:185-207 prepareAffineReshapeSwap):
+// a SubView appended after an AffineReshape transform is reordered
+// BEFORE it when the sliced region is a contiguous rectangular region
+// through the reshape.
+// ---------------------------------------------------------------------------
+
+mod swap_ar_subview {
+    /// affine_reshape.cpp:204-207 sub2ind (row-major linear index).
+    fn sub2ind(shape: &[i64], sub: &[i64]) -> i64 {
+        let mut idx = 0i64;
+        for i in 0..shape.len() {
+            idx = idx * shape[i] + sub[i];
+        }
+        idx
+    }
+
+    /// affine_reshape.cpp:214-217 ind2sub.
+    fn ind2sub(shape: &[i64], ind: i64) -> Vec<i64> {
+        let mut sub = vec![0i64; shape.len()];
+        let mut rem = ind;
+        for i in (0..shape.len()).rev() {
+            sub[i] = rem % shape[i];
+            rem /= shape[i];
+        }
+        sub
+    }
+
+    fn volume(shape: &[i64]) -> i64 {
+        shape.iter().product::<i64>().max(1)
+    }
+
+    /// affine_reshape.cpp:248-250 mapSub.
+    fn map_sub(dst: &[i64], src: &[i64], sub: &[i64]) -> Vec<i64> {
+        ind2sub(dst, sub2ind(src, sub))
+    }
+
+    /// affine_reshape.cpp:254-257 isDenseIn.
+    fn is_dense_in(shape: &[i64], min: &[i64], max: &[i64]) -> bool {
+        let delta = sub2ind(shape, max) - sub2ind(shape, min) + 1;
+        delta == corner_volume(min, max)
+    }
+
+    fn corner_volume(min: &[i64], max: &[i64]) -> i64 {
+        min.iter()
+            .zip(max.iter())
+            .map(|(&lo, &hi)| hi - lo + 1)
+            .product()
+    }
+
+    /// affine_reshape.cpp:268-274 findNonTrivialSubShape (the
+    /// front/back mismatch strip).
+    fn non_trivial_sub_shape(from: &[i64], to: &[i64]) -> (usize, usize, usize, usize) {
+        let mut from_lo = 0;
+        let mut to_lo = 0;
+        while from_lo < from.len() && to_lo < to.len() && from[from_lo] == to[to_lo] {
+            from_lo += 1;
+            to_lo += 1;
+        }
+        let mut from_hi = from.len();
+        let mut to_hi = to.len();
+        while from_hi > from_lo && to_hi > to_lo && from[from_hi - 1] == to[to_hi - 1] {
+            from_hi -= 1;
+            to_hi -= 1;
+        }
+        (from_lo, from_hi, to_lo, to_hi)
+    }
+
+    /// affine_reshape.cpp:334-365 doesSatisfyContiguousRectangularRegion.
+    fn satisfies_crr(from_shape: &[i64], to_shape: &[i64], min: &[i64], max: &[i64]) -> bool {
+        let (fl, fh, tl, th) = non_trivial_sub_shape(from_shape, to_shape);
+        let from_sub = &from_shape[fl..fh];
+        let to_sub = &to_shape[tl..th];
+        if volume(from_sub) == 1 || volume(to_sub) == 1 {
+            return true;
+        }
+        let to_min = &min[tl..th];
+        let to_max = &max[tl..th];
+        if !is_dense_in(to_sub, to_min, to_max) {
+            return false;
+        }
+        let from_min = map_sub(from_sub, to_sub, to_min);
+        let from_max = map_sub(from_sub, to_sub, to_max);
+        corner_volume(&from_min, &from_max) == corner_volume(to_min, to_max)
+    }
+
+    /// affine_reshape.cpp:576-625 swapAffineReshapeAndSubView: on
+    /// success returns (newOffset, newShape) — the SubView's
+    /// parameters placed BEFORE the AffineReshape.
+    pub fn swap(
+        input_shape: &[i64],
+        output_shape: &[i64],
+        dim_mapping: &[Vec<i64>],
+        sub_offset: &[i64],
+        sub_shape: &[i64],
+    ) -> Option<(Vec<i64>, Vec<i64>)> {
+        // SwappingHelper (:368-450): the per-input-dim clusters merged
+        // by shared input OR output dims
+        let mut clusters: Vec<(Vec<i64>, Vec<i64>)> = dim_mapping
+            .iter()
+            .enumerate()
+            .map(|(i, m)| (vec![i as i64], m.clone()))
+            .collect();
+        let mut i = 0;
+        while i < clusters.len() {
+            let mut merged = false;
+            let mut j = i + 1;
+            while j < clusters.len() {
+                let share_from = clusters[j].0.iter().any(|d| clusters[i].0.contains(d));
+                let share_to = clusters[j].1.iter().any(|d| clusters[i].1.contains(d));
+                if share_from || share_to {
+                    let (mut fi, mut ti) = clusters[i].clone();
+                    for d in clusters[j].0.clone() {
+                        if !fi.contains(&d) {
+                            fi.push(d);
+                        }
+                    }
+                    for d in clusters[j].1.clone() {
+                        if !ti.contains(&d) {
+                            ti.push(d);
+                        }
+                    }
+                    clusters[i] = (fi, ti);
+                    clusters.remove(j);
+                    merged = true;
+                    break;
+                }
+                j += 1;
+            }
+            if merged {
+                i = 0;
+            } else {
+                i += 1;
+            }
+        }
+        let mut new_offset = vec![-1i64; input_shape.len()];
+        let mut new_shape = vec![-1i64; input_shape.len()];
+        for (from_dims, to_dims) in &clusters {
+            let from_shape: Vec<i64> = from_dims.iter().map(|&d| input_shape[d as usize]).collect();
+            let to_shape: Vec<i64> = to_dims.iter().map(|&d| output_shape[d as usize]).collect();
+            let to_min: Vec<i64> = to_dims.iter().map(|&d| sub_offset[d as usize]).collect();
+            let to_max: Vec<i64> = to_dims
+                .iter()
+                .map(|&d| sub_offset[d as usize] + sub_shape[d as usize] - 1)
+                .collect();
+            if from_shape.iter().product::<i64>() != to_shape.iter().product::<i64>() {
+                return None;
+            }
+            if !satisfies_crr(&from_shape, &to_shape, &to_min, &to_max) {
+                return None;
+            }
+            let from_min = map_sub(&from_shape, &to_shape, &to_min);
+            let from_max = map_sub(&from_shape, &to_shape, &to_max);
+            for (k, &d) in from_dims.iter().enumerate() {
+                new_offset[d as usize] = from_min[k];
+                new_shape[d as usize] = from_max[k] - from_min[k] + 1;
+            }
+        }
+        if new_offset.iter().any(|&v| v < 0) || new_shape.iter().any(|&v| v < 0) {
+            return None;
+        }
+        Some((new_offset, new_shape))
+    }
 }
 
 /// The const-input halves of the fold hooks: the operand is a
@@ -1335,6 +1667,109 @@ fn fold_const_multiply(ctx: &mut IrContext, op: OpId) -> Option<ValueId> {
     Some(ctx.op(new).results[0])
 }
 
+/// slice.cpp:91-96 — the const half of `IE::SliceOp::fold`: the
+/// sliced window MATERIALIZES (const/attributes/subview.cpp:388-424
+/// — the splat path copies the window, the general path is the
+/// strided gather over the memory order) and
+/// `#const.SubView<offset, shape>` is appended to the base's
+/// transform chain (with the MoveSubViewBefore reorder).
+fn fold_const_slice(ctx: &mut IrContext, op: OpId) -> Option<ValueId> {
+    let input = ctx.op(op).operands[0];
+    let def = ctx.defining_op(input)?;
+    if ctx.op(def).name != OpName::new("const", "Declare") {
+        return None;
+    }
+    let offsets = ctx.get_attr(op, "static_offsets")?.as_int_array()?.to_vec();
+    let sizes = ctx.get_attr(op, "static_sizes")?.as_int_array()?.to_vec();
+    let src_ty = ctx.value(input).ty.clone();
+    let out_ty = ctx.value(ctx.op(op).results[0]).ty.clone();
+    let (bytes, elem) = const_value_window(ctx, def)?;
+    let width = (elem.bit_width() / 8).max(1) as usize;
+    if bytes.is_empty() || bytes.len() % width != 0 {
+        return None;
+    }
+    let src_shape = src_ty.shape.raw();
+    let count: i64 = sizes.iter().product();
+    // the materialized window: splat inputs copy (subview.cpp:397-399
+    // — `if (input.isSplat()) std::copy_n(...)`), general inputs take
+    // the strided gather (bounds-checked; the reference's geometry is
+    // always in-bounds on real graphs)
+    let first = &bytes[..width];
+    let is_splat = bytes.chunks_exact(width).all(|c| c == first);
+    let window: Vec<u8> = if is_splat {
+        let mut w = Vec::with_capacity(count as usize * width);
+        for _ in 0..count {
+            w.extend_from_slice(first);
+        }
+        w
+    } else {
+        if src_shape.len() != sizes.len() {
+            return None;
+        }
+        // row-major strides over the source shape
+        let mut strides = vec![1i64; src_shape.len()];
+        for i in (0..src_shape.len() - 1).rev() {
+            strides[i] = strides[i + 1] * src_shape[i + 1];
+        }
+        let mut w = Vec::with_capacity(count as usize * width);
+        let mut idx = vec![0i64; sizes.len()];
+        'outer: loop {
+            let linear: i64 = offsets
+                .iter()
+                .zip(idx.iter())
+                .zip(strides.iter())
+                .map(|((&o, &i), &s)| (o + i) * s)
+                .sum();
+            if linear < 0 || (linear as usize + 1) * width > bytes.len() {
+                return None;
+            }
+            let start = linear as usize * width;
+            w.extend_from_slice(&bytes[start..start + width]);
+            for d in (0..sizes.len()).rev() {
+                idx[d] += 1;
+                if idx[d] < sizes[d] {
+                    continue 'outer;
+                }
+                idx[d] = 0;
+            }
+            break;
+        }
+        w
+    };
+    let base_loc = ctx.op(op).loc.clone().unwrap_or_default();
+    let new = crate::vpux::ir::create_op_at(
+        ctx,
+        OpName::new("const", "Declare"),
+        vec![],
+        vec![out_ty.clone()],
+        Some(format!("{base_loc}.subview")),
+        InsertPos::Before(op),
+    );
+    ctx.set_attr(new, "content_bytes", Attribute::Bytes(window.clone()));
+    if ctx.op(def).attrs.get("content_bytes") == ctx.op(def).attrs.get("content") {
+        ctx.set_attr(new, "content", Attribute::Bytes(window));
+    }
+    let key = derived_content_attr(ctx, def, format!("subview::{offsets:?}::{out_ty:?}"));
+    ctx.set_attr(new, "content_attr", key);
+    crate::vpux::dialect::ie::propagate_storage_elem(ctx, new, def);
+    let fmt = |v: &[i64]| {
+        format!(
+            "[{}]",
+            v.iter()
+                .map(|d| d.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    };
+    stamp_const_transform(
+        ctx,
+        new,
+        def,
+        format!("#const.SubView<{}, {}>", fmt(&offsets), fmt(&sizes)),
+    );
+    Some(ctx.op(new).results[0])
+}
+
 /// affine_reshape.cpp:138-140 — the const half of
 /// AffineReshapeOp::fold: the window rides unchanged (a reshape's
 /// merge/split mapping preserves the linear element order — the
@@ -1348,11 +1783,22 @@ fn fold_const_affine_reshape(ctx: &mut IrContext, op: OpId) -> Option<ValueId> {
     }
     let mapping = ie::ar_dim_mapping(ctx, op).ok()?;
     // order preservation: every input dim's output target is >= the
-    // previous input dim's (permute-form mappings decline — their
-    // materialization moves bytes, recorded scoping)
+    // previous input dim's. PERMUTE-form mappings keep the fold only
+    // on SPLAT windows (the permutation cannot move a splat's bytes —
+    // the general permute materialization is the recorded scoping)
     let flat: Vec<i64> = mapping.concat();
     if flat.windows(2).any(|w| w[0] > w[1]) {
-        return None;
+        let (bytes, elem) = match const_value_window(ctx, def) {
+            Some(v) => v,
+            None => return None,
+        };
+        let width = (elem.bit_width() / 8).max(1) as usize;
+        if bytes.is_empty() || bytes.len() % width != 0 {
+            return None;
+        }
+        if !bytes.chunks_exact(width).all(|c| c == &bytes[..width]) {
+            return None;
+        }
     }
     let out_ty = ctx.value(ctx.op(op).results[0]).ty.clone();
     let bytes = ctx
