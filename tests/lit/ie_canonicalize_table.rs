@@ -23,10 +23,15 @@
 // affine_reshape,scatter_elements_update,multiply,convert,convertlike}
 // .mlir @ 0ce4ad625 — copied VERBATIM (expectations = the reference's
 // own CHECK lines).
+// MILE-7: the two parser-gap findings are CLOSED — the !quant.uniform
+// element-type surface parses (aliases + per-axis forms), and the
+// ConstFoldQuant / FoldConstTransposeWithQuantizeDimChanged folds
+// reproduce the reference's own outputs (the AR quant-dim remap into
+// the CastElemType transform + the alias-resolving printer).
 pub(crate) static TABLE: &[(&str, Status)] = &[
     ("affine_reshape.mlir@Eliminate", Status::Pass),
     ("affine_reshape.mlir@ConstFold", Status::Pass),
-    ("affine_reshape.mlir@split#2", Status::Finding("parser-gap:quant-element-type (!quant.uniform aliases — the quant type surface)")),
+    ("affine_reshape.mlir@ConstFoldQuant", Status::Pass),
     ("affine_reshape.mlir@FuseWithReshape", Status::Pass),
     ("affine_reshape.mlir@ReshapeChangedToAffineReshape", Status::Pass),
     ("affine_reshape.mlir@FuseWithSqueeze", Status::Pass),
@@ -69,7 +74,7 @@ pub(crate) static TABLE: &[(&str, Status)] = &[
     ("transpose.mlir@ConvertConstToAttr", Status::Pass),
     ("transpose.mlir@FuseTransposes", Status::Pass),
     ("transpose.mlir@FoldConstTranspose", Status::Pass),
-    ("transpose.mlir@split#3", Status::Finding("parser-gap:quant-element-type (!quant.uniform aliases — the quant type surface)")),
+    ("transpose.mlir@FoldConstTransposeWithQuantizeDimChanged", Status::Pass),
     ("transpose.mlir@CollapseTransposes", Status::Pass),
     ("transpose.mlir@DoNotCollapseNonTrivialTransposes", Status::Pass),
     ("transpose.mlir@CollapseTransposesWithSqueeze", Status::Pass),

@@ -1162,6 +1162,10 @@ pub fn parse_quantized_type(text: &str) -> Result<QuantizedType, String> {
         .and_then(|r| r.strip_suffix('>'))
         .ok_or_else(|| format!("not a !quant.uniform type: {text}"))?;
 
+    // the storage's standalone spelling carries the dialect prefix
+    // ('!quant.quantile<...>' inside !quant.uniform) — normalize once
+    // so the byte offsets the storage parser returns stay aligned
+    let body = body.strip_prefix("!quant.").unwrap_or(body);
     // split storage [: expressed [: dim]] [, params] at top level
     let (head, params) = match find_top_level_comma(body) {
         Some(pos) => (&body[..pos], Some(body[pos + 1..].trim())),
@@ -1352,6 +1356,9 @@ fn parse_storage_with_bounds(head: &str) -> Result<(&str, Option<(i64, i64)>, us
 }
 
 fn parse_quant_storage(s: &str) -> Result<QuantStorage, String> {
+    // the '!quant.quantile<...>' standalone spelling (the fixtures'
+    // nested storage form inside !quant.uniform) normalizes here too
+    let s = s.strip_prefix("!quant.").unwrap_or(s);
     if let Some(q) = s
         .strip_prefix("quantile<")
         .and_then(|r| r.strip_suffix('>'))

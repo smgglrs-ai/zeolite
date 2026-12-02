@@ -78,6 +78,11 @@ pub struct LitSplit {
     /// alias name -> affine_map source text (input-declared aliases;
     /// the printer reuses them when the same map is re-emitted).
     pub aliases: Vec<(String, String)>,
+    /// element-type alias name -> the parsed !quant.uniform type
+    /// (input-declared `!qElemType = !quant.uniform<...>` lines; the
+    /// printer reuses the name when the same quant type is re-emitted
+    /// — mlir's own alias table behavior).
+    pub elem_aliases: Vec<(String, std::rc::Rc<crate::vpux::ir::types::QuantizedType>)>,
 }
 
 /// Parse one split's text (comments stripped by the caller is NOT
@@ -87,12 +92,27 @@ pub fn parse_split(text: &str) -> Result<LitSplit, LitError> {
     let mut ctx = IrContext::default();
     let module_block = ctx.module_block();
     let mut aliases = Vec::new();
+    let mut elem_aliases = Vec::new();
 
     // pass 1: collect top-level alias declarations (they precede the
-    // funcs that use them)
+    // funcs that use them) — the '#' affine_map aliases AND the '!'
+    // element-type aliases (!qElemType = !quant.uniform<...>)
     for raw in text.lines() {
         let line = raw.trim();
-        if line.is_empty() || line.starts_with("//") || !line.starts_with('#') {
+        if line.is_empty() || line.starts_with("//") {
+            continue;
+        }
+        if line.starts_with('!') {
+            let (name, rest) = line
+                .split_once('=')
+                .ok_or_else(|| LitError::Malformed(format!("elem alias line: {line}")))?;
+            let rest = rest.trim();
+            let q = crate::vpux::ir::types::parse_quantized_type(rest)
+                .map_err(|e| LitError::Unsupported(format!("element-type alias {name}: {e}")))?;
+            elem_aliases.push((name.trim().to_string(), std::rc::Rc::new(q)));
+            continue;
+        }
+        if !line.starts_with('#') {
             continue;
         }
         let (name, rest) = line
@@ -115,13 +135,7 @@ pub fn parse_split(text: &str) -> Result<LitSplit, LitError> {
         if line.is_empty() || line.starts_with("//") {
             continue;
         }
-        if line.starts_with('!') {
-            return Err(LitError::Unsupported(format!(
-                "element-type alias declaration: {}",
-                line.split_whitespace().next().unwrap_or(line)
-            )));
-        }
-        if line.starts_with('#') {
+        if line.starts_with('!') || line.starts_with('#') {
             continue; // already collected in pass 1
         }
         if line.starts_with("func.func") {
@@ -144,6 +158,7 @@ pub fn parse_split(text: &str) -> Result<LitSplit, LitError> {
                 &mut lines,
                 &mut ssa_map,
                 &aliases,
+                &elem_aliases,
             )?;
             func = Some((f, body));
             continue;
@@ -155,7 +170,12 @@ pub fn parse_split(text: &str) -> Result<LitSplit, LitError> {
     }
     let (func, _body) =
         func.ok_or_else(|| LitError::Malformed("split has no func.func".to_string()))?;
-    Ok(LitSplit { ctx, func, aliases })
+    Ok(LitSplit {
+        ctx,
+        func,
+        aliases,
+        elem_aliases,
+    })
 }
 
 fn parse_func(
@@ -165,6 +185,7 @@ fn parse_func(
     lines: &mut std::iter::Peekable<std::str::Lines<'_>>,
     ssa_map: &mut HashMap<String, ValueId>,
     aliases: &[(String, String)],
+    elem_aliases: &[(String, std::rc::Rc<crate::vpux::ir::types::QuantizedType>)],
 ) -> Result<(OpId, crate::vpux::ir::BlockId), LitError> {
     // func.func @sym(%arg0: T, ...) -> T {
     let header = header.trim();
@@ -196,7 +217,7 @@ fn parse_func(
             let (name, ty) = arg
                 .split_once(':')
                 .ok_or_else(|| LitError::Malformed(format!("arg: {arg}")))?;
-            let ty = parse_type_with_aliases(ty.trim(), aliases)?;
+            let ty = parse_type_with_aliases(ty.trim(), aliases, elem_aliases)?;
             let vid = ctx.add_block_arg(body, ty);
             ssa_map.insert(name.trim().trim_start_matches('%').to_string(), vid);
         }
@@ -242,14 +263,14 @@ fn parse_func(
         if cont {
             continue;
         }
-        parse_stmt(ctx, body, &stmt, ssa_map, aliases)?;
+        parse_stmt(ctx, body, &stmt, ssa_map, aliases, elem_aliases)?;
         stmt.clear();
     }
     if !closed {
         return Err(LitError::Malformed("func not closed".into()));
     }
     if !stmt.trim().is_empty() {
-        parse_stmt(ctx, body, stmt.trim(), ssa_map, aliases)?;
+        parse_stmt(ctx, body, stmt.trim(), ssa_map, aliases, elem_aliases)?;
     }
     Ok((f, body))
 }
@@ -290,6 +311,7 @@ fn parse_stmt(
     stmt: &str,
     ssa_map: &mut HashMap<String, ValueId>,
     aliases: &[(String, String)],
+    elem_aliases: &[(String, std::rc::Rc<crate::vpux::ir::types::QuantizedType>)],
 ) -> Result<(), LitError> {
     // return %x : T   |   return %x, %y : T, T
     if let Some(rest) = stmt.strip_prefix("return ") {
@@ -330,14 +352,14 @@ fn parse_stmt(
 
     if rest.starts_with("const.Declare") {
         let after = rest["const.Declare".len()..].trim_start();
-        parse_const_declare(ctx, body, after, results, ssa_map, aliases)?;
+        parse_const_declare(ctx, body, after, results, ssa_map, aliases, elem_aliases)?;
         return Ok(());
     }
 
     // IE.Slice custom assembly (data_movement.td IE_SliceOp):
     // `$input $static_offsets $static_sizes attr-dict : type($input) to type(results)`
     if rest.starts_with("IE.Slice ") {
-        parse_ie_slice(ctx, body, rest, results, ssa_map, aliases)?;
+        parse_ie_slice(ctx, body, rest, results, ssa_map, aliases, elem_aliases)?;
         return Ok(());
     }
 
@@ -372,7 +394,7 @@ fn parse_stmt(
     let result_tys: Vec<NdType> = if let Some((_, res)) = sig.split_once("->") {
         let mut tys = Vec::new();
         for t in split_commas(res.trim())? {
-            tys.push(parse_type_with_aliases(t.trim(), aliases)?);
+            tys.push(parse_type_with_aliases(t.trim(), aliases, elem_aliases)?);
         }
         tys
     } else {
@@ -476,6 +498,7 @@ fn parse_const_declare(
     results: Option<String>,
     ssa_map: &mut HashMap<String, ValueId>,
     aliases: &[(String, String)],
+    elem_aliases: &[(String, std::rc::Rc<crate::vpux::ir::types::QuantizedType>)],
 ) -> Result<(), LitError> {
     // tensor<T> = dense<...> : tensor<B>[, [#const...]]
     // result type
@@ -483,7 +506,7 @@ fn parse_const_declare(
         .find('>')
         .ok_or_else(|| LitError::Malformed("const type".into()))?
         + 1;
-    let res_ty = parse_type_with_aliases(after[..ty_end].trim(), aliases)?;
+    let res_ty = parse_type_with_aliases(after[..ty_end].trim(), aliases, elem_aliases)?;
     let after = after[ty_end..].trim_start();
     let after = after
         .strip_prefix('=')
@@ -514,7 +537,7 @@ fn parse_const_declare(
         } else {
             return Err(LitError::Unsupported(format!("const tail: {after_colon}")));
         };
-    let base_ty = parse_type_with_aliases(base_type_text, aliases)?;
+    let base_ty = parse_type_with_aliases(base_type_text, aliases, elem_aliases)?;
 
     // materialize the dense data as the content window — SPLATS STAY
     // SYMBOLIC (one element + the count the splat stands for, on
@@ -572,6 +595,7 @@ fn parse_ie_slice(
     results: Option<String>,
     ssa_map: &mut HashMap<String, ValueId>,
     aliases: &[(String, String)],
+    elem_aliases: &[(String, std::rc::Rc<crate::vpux::ir::types::QuantizedType>)],
 ) -> Result<(), LitError> {
     let after_op = stmt["IE.Slice".len()..].trim_start();
     let off_open = after_op
@@ -606,8 +630,8 @@ fn parse_ie_slice(
     let (in_ty_text, out_ty_text) = sig
         .split_once(" to ")
         .ok_or_else(|| LitError::Malformed(format!("IE.Slice `to`: {stmt}")))?;
-    let _in_ty = parse_type_with_aliases(in_ty_text.trim(), aliases)?;
-    let out_ty = parse_type_with_aliases(out_ty_text.trim(), aliases)?;
+    let _in_ty = parse_type_with_aliases(in_ty_text.trim(), aliases, elem_aliases)?;
+    let out_ty = parse_type_with_aliases(out_ty_text.trim(), aliases, elem_aliases)?;
     let created = {
         let mut b = OpBuilder::new(ctx);
         b.create(OpName::new("IE", "Slice"), vec![input], vec![out_ty], body)
@@ -645,10 +669,14 @@ fn parseInt_list(bracketed: &str) -> Result<Vec<i64>, LitError> {
 }
 
 pub fn parse_type(s: &str) -> Result<NdType, LitError> {
-    parse_type_with_aliases(s, &[])
+    parse_type_with_aliases(s, &[], &[])
 }
 
-fn parse_type_with_aliases(s: &str, aliases: &[(String, String)]) -> Result<NdType, LitError> {
+fn parse_type_with_aliases(
+    s: &str,
+    aliases: &[(String, String)],
+    elem_aliases: &[(String, std::rc::Rc<crate::vpux::ir::types::QuantizedType>)],
+) -> Result<NdType, LitError> {
     let s = s.trim();
     let body = s
         .strip_prefix("tensor<")
@@ -669,7 +697,7 @@ fn parse_type_with_aliases(s: &str, aliases: &[(String, String)]) -> Result<NdTy
         return Err(LitError::Unsupported(format!("type: {s}")));
     }
     let elem_str = parts.pop().unwrap().trim();
-    let elem = parse_elem(elem_str)?;
+    let (elem, quant) = parse_elem_full(elem_str, elem_aliases)?;
     let mut shape = Vec::new();
     for p in parts {
         let p = p.trim();
@@ -708,7 +736,9 @@ fn parse_type_with_aliases(s: &str, aliases: &[(String, String)]) -> Result<NdTy
             DimsOrder::from_num_dims(shape.len())
         }
     };
-    Ok(NdType::new(Shape::new(shape), order, elem, MemoryKind::DDR))
+    let mut ty = NdType::new(Shape::new(shape), order, elem, MemoryKind::DDR);
+    ty.quant = quant;
+    Ok(ty)
 }
 
 /// Find `needle` at delimiter-nesting depth 0 (byte index).
@@ -799,6 +829,49 @@ fn dims_order_from_alias(name: &str) -> Option<DimsOrder> {
 }
 
 fn parse_elem(s: &str) -> Result<ElemType, LitError> {
+    let (e, _q) = parse_elem_full(s, &[])?;
+    Ok(e)
+}
+
+/// The element part of a tensor type: the plain classes, an
+/// element-type ALIAS reference (`!qElemType` — the input-declared
+/// !quant.uniform aliases), or an inline `!quant.uniform<...>` type
+/// (mlir's quant dialect element forms; the mile-7 substrate).
+/// Returns the storage element class + the quant decoration.
+fn parse_elem_full(
+    s: &str,
+    elem_aliases: &[(String, std::rc::Rc<crate::vpux::ir::types::QuantizedType>)],
+) -> Result<
+    (
+        ElemType,
+        Option<std::rc::Rc<crate::vpux::ir::types::QuantizedType>>,
+    ),
+    LitError,
+> {
+    if let Some(q_text) = s.strip_prefix('!') {
+        // an alias reference (or an inline !quant.* spelling)
+        if q_text.starts_with("quant.") {
+            let q = crate::vpux::ir::types::parse_quantized_type(s)
+                .map_err(|e| LitError::Unsupported(format!("quant element type: {e}")))?;
+            let storage = match q.storage() {
+                crate::vpux::ir::types::QuantStorage::Elem(e) => *e,
+                crate::vpux::ir::types::QuantStorage::Quantile(qt) => qt.storage,
+            };
+            return Ok((storage, Some(std::rc::Rc::new(q))));
+        }
+        let q = elem_aliases
+            .iter()
+            .find(|(n, _)| n.trim_start_matches('!') == q_text)
+            .map(|(_, q)| q.clone())
+            .ok_or_else(|| {
+                LitError::Unsupported(format!("element-type alias: {s} (not declared)"))
+            })?;
+        let storage = match q.storage() {
+            crate::vpux::ir::types::QuantStorage::Elem(e) => *e,
+            crate::vpux::ir::types::QuantStorage::Quantile(qt) => qt.storage,
+        };
+        return Ok((storage, Some(q)));
+    }
     let e = match s {
         "f16" | "f32" | "f64" | "bf16" => match s {
             "f16" => ElemType::F16,
@@ -807,21 +880,19 @@ fn parse_elem(s: &str) -> Result<ElemType, LitError> {
             _ => ElemType::BF16,
         },
         "i1" | "si1" => ElemType::I1,
+        "i4" | "si4" => ElemType::I4,
+        "ui4" | "u4" => ElemType::U4,
         "i8" | "si8" => ElemType::I8,
         "i16" | "si16" => ElemType::I16,
         "i32" | "si32" => ElemType::I32,
         "i64" | "si64" => ElemType::I64,
-        "ui8" => ElemType::U8,
-        "ui16" => ElemType::U16,
-        "ui32" => ElemType::U32,
-        "ui64" => ElemType::U64,
-        _ => {
-            return Err(LitError::Unsupported(format!(
-                "element type: {s} (quant/alias elem types are recorded gaps)"
-            )))
-        }
+        "ui8" | "u8" => ElemType::U8,
+        "ui16" | "u16" => ElemType::U16,
+        "ui32" | "u32" => ElemType::U32,
+        "ui64" | "u64" => ElemType::U64,
+        _ => return Err(LitError::Unsupported(format!("element type: {s}"))),
     };
-    Ok(e)
+    Ok((e, None))
 }
 
 /// The mlir pretty spelling (transposed from parse_elem).
@@ -846,6 +917,16 @@ fn print_elem(e: ElemType) -> &'static str {
 }
 
 pub fn print_type(t: &NdType) -> String {
+    print_type_in(t, &[])
+}
+
+/// print_type with the split's element-type alias table: a quantized
+/// element type that parse-equals a declared `!qElemType` alias prints
+/// as the alias name (mlir's printer reuses declared type aliases).
+pub fn print_type_in(
+    t: &NdType,
+    elem_aliases: &[(String, std::rc::Rc<crate::vpux::ir::types::QuantizedType>)],
+) -> String {
     let dims: Vec<String> = t
         .shape
         .raw()
@@ -858,10 +939,20 @@ pub fn print_type(t: &NdType) -> String {
             }
         })
         .collect();
+    let elem_part = match &t.quant {
+        Some(q) => {
+            let spelling = q.to_mlir_string();
+            match elem_aliases.iter().find(|(_, aq)| **aq == **q) {
+                Some((name, _)) => name.clone(),
+                None => spelling,
+            }
+        }
+        None => print_elem(t.elem_type).to_string(),
+    };
     let mut inner = if dims.is_empty() {
-        print_elem(t.elem_type).to_string()
+        elem_part
     } else {
-        format!("{}x{}", dims.join("x"), print_elem(t.elem_type))
+        format!("{}x{}", dims.join("x"), elem_part)
     };
     // non-default layouts print INSIDE the brackets:
     // 'tensor<1x2xf16, {order = #NHWC}>' (NDTypeInterface's print)
@@ -1483,6 +1574,7 @@ pub fn print_split(split: &LitSplit) -> String {
     // affine_map aliases collected while printing (first-use order,
     // reusing input-declared names)
     let mut used_aliases: Vec<(String, String)> = Vec::new();
+    let elem_aliases = split.elem_aliases.clone();
 
     for f in ctx.get_ops_by_name(ctx.module_block(), "func", "func") {
         let sym = match ctx.get_attr(f, "sym_name") {
@@ -1497,7 +1589,12 @@ pub fn print_split(split: &LitSplit) -> String {
             .args
             .iter()
             .enumerate()
-            .map(|(i, &v)| format!("%arg{i}: {}", print_type(&ctx.value(v).ty)))
+            .map(|(i, &v)| {
+                format!(
+                    "%arg{i}: {}",
+                    print_type_in(&ctx.value(v).ty, &elem_aliases)
+                )
+            })
             .collect();
         // return type from the func.return op
         let ret = ctx
@@ -1509,7 +1606,7 @@ pub fn print_split(split: &LitSplit) -> String {
                 ctx.op(r)
                     .operands
                     .iter()
-                    .map(|&v| print_type(&ctx.value(v).ty))
+                    .map(|&v| print_type_in(&ctx.value(v).ty, &elem_aliases))
                     .collect()
             })
             .unwrap_or_default();
@@ -1543,7 +1640,7 @@ pub fn print_split(split: &LitSplit) -> String {
                     .op(op)
                     .operands
                     .iter()
-                    .map(|&v| print_type(&ctx.value(v).ty))
+                    .map(|&v| print_type_in(&ctx.value(v).ty, &elem_aliases))
                     .collect();
                 let _ = writeln!(out, "  return {} : {}", ops.join(", "), tys.join(", "));
                 continue;
@@ -1565,12 +1662,15 @@ pub fn print_split(split: &LitSplit) -> String {
                 format!("{} = ", res_names.join(", "))
             };
             if ctx.op(op).name == OpName::new("const", "Declare") {
-                let ty = print_type(&ctx.value(ctx.op(op).results[0]).ty);
+                let ty = print_type_in(&ctx.value(ctx.op(op).results[0]).ty, &elem_aliases);
                 let (dense_text, base_text, transforms) = const_print_parts(ctx, op);
                 let mut line =
                     format!("  {res}const.Declare {ty} = dense<{dense_text}> : {base_text}");
                 if !transforms.is_empty() {
-                    line.push_str(&format!(", {transforms}"));
+                    line.push_str(&format!(
+                        ", {}",
+                        apply_elem_aliases(&transforms, &elem_aliases)
+                    ));
                 }
                 let _ = writeln!(out, "{line}");
                 continue;
@@ -1582,8 +1682,8 @@ pub fn print_split(split: &LitSplit) -> String {
                     int_array_text(ctx.get_attr(op, "static_offsets")),
                     int_array_text(ctx.get_attr(op, "static_sizes")),
                 );
-                let in_ty = print_type(&ctx.value(ctx.op(op).operands[0]).ty);
-                let out_ty = print_type(&ctx.value(ctx.op(op).results[0]).ty);
+                let in_ty = print_type_in(&ctx.value(ctx.op(op).operands[0]).ty, &elem_aliases);
+                let out_ty = print_type_in(&ctx.value(ctx.op(op).results[0]).ty, &elem_aliases);
                 let _ = writeln!(
                     out,
                     "  {res}IE.Slice {input} {offs} {sizes} : {in_ty} to {out_ty}"
@@ -1686,13 +1786,13 @@ pub fn print_split(split: &LitSplit) -> String {
                 .op(op)
                 .operands
                 .iter()
-                .map(|&v| print_type(&ctx.value(v).ty))
+                .map(|&v| print_type_in(&ctx.value(v).ty, &elem_aliases))
                 .collect();
             let res_tys: Vec<String> = ctx
                 .op(op)
                 .results
                 .iter()
-                .map(|&r| print_type(&ctx.value(r).ty))
+                .map(|&r| print_type_in(&ctx.value(r).ty, &elem_aliases))
                 .collect();
             let sig = if res_tys.is_empty() {
                 format!(": {}", opnd_tys.join(", "))
@@ -1827,6 +1927,56 @@ pub fn const_content_print(ctx: &IrContext, op: OpId) -> String {
     } else {
         format!("dense<{dense}> : {base}, {transforms}")
     }
+}
+
+/// Rewrite the full `!quant.uniform<...>` spellings inside a
+/// transform-list text to the declared element-type alias names when
+/// they parse-equal (the reference's printer resolves type aliases in
+/// CastElemType args the same way — the ConstFoldQuant fixture's own
+/// `#const.CastElemType<!qElemType1>` form).
+pub fn apply_elem_aliases(
+    text: &str,
+    elem_aliases: &[(String, std::rc::Rc<crate::vpux::ir::types::QuantizedType>)],
+) -> String {
+    if elem_aliases.is_empty() || !text.contains("!quant.uniform<") {
+        return text.to_string();
+    }
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(pos) = rest.find("!quant.uniform<") {
+        out.push_str(&rest[..pos]);
+        // find the matching '>' of the quant type
+        let mut depth = 0i32;
+        let bytes = rest.as_bytes();
+        let mut end = rest.len();
+        for (i, c) in rest[pos..].char_indices() {
+            match c {
+                '<' => depth += 1,
+                '>' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = pos + i + 1;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let spelling = &rest[pos..end];
+        let parsed = crate::vpux::ir::types::parse_quantized_type(spelling).ok();
+        match parsed.and_then(|q| {
+            elem_aliases
+                .iter()
+                .find(|(_, aq)| **aq == q)
+                .map(|(n, _)| n.clone())
+        }) {
+            Some(name) => out.push_str(&name),
+            None => out.push_str(spelling),
+        }
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// `#const.Transpose<#CN>` — the DimsOrder alias for the permutation
