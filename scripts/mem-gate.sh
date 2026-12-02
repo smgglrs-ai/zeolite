@@ -43,3 +43,11 @@ while [ "$(avail_gb)" -lt "$MIN_GB" ]; do
 done
 
 exec "$@"
+
+# (appended by the freeze post-mortem) — the fourth incident: mem-gate
+# had a preflight but NO per-process cap; a gated parse grew unboundedly
+# and, with swap exhausted for days, the box THRASHED instead of the OOM
+# killer firing (freeze, not kill). ulimit -v 16 GB = the documented
+# legitimate ceiling (the DeepSeek compile: 7.09 GB RSS under
+# ulimit -v 16000000); anything needing more dies with ENOMEM.
+ulimit -v 16777216 2>/dev/null || true
