@@ -78,6 +78,7 @@ pub mod swap_convert_with_sw_op;
 pub mod swap_operations;
 pub mod swap_view_op_and_clamp;
 pub mod transpose_to_permute_cast;
+pub mod unroll_fully_connected;
 // MNIST2 RECONCILE: the net-user-type boundary restoration (IE member
 // 90 — the mnist input/output Convert pair's owner)
 pub mod use_user_precision;

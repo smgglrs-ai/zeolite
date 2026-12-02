@@ -679,6 +679,201 @@ zeolite vpux-dsie <genai.xml> <genai.bin> docs/data/census/ds-ie-exit.txt
 (the walk runs the full pinned pipeline to member 127; the exit
 census is the last completed member's state).
 
+### (j.9) THE MILE-4 ROUND (stage41-ds4, 2026-12-02c) — the ov_ext
+### decompression chain DERIVED dump-first (every owner pinned with
+### source citations), the K-split builder TRANSLATED, the member-127
+### stop CLEARED (the walk now runs the FULL pipeline, 127 → 183)
+
+**THE DERIVATION (the headline, `scripts/ds-ie-probe.sh`).** The (j.7)
+owner guess ("the palletization-LUT strategy is the weight-type source,
+the K-split builder is the pin to make") was REFINED by bisection with
+single-pass reference-compiler IR dumps (`IE_NPU_IR_PRINTING_FILTER`
+per member, mem-gated, dumps under `~/.cache/zeolite/refdump/ds-ie/`).
+Every op in the exit-dump chain carries the CLONED MatMul loc (the
+`_NNNN` suffixes are the MLIR printer's SSA-name uniquing, NOT pass
+loc suffixes), so the builder is only identifiable by dumping at member
+boundaries and counting. The bisection table (Convolution/AvgPool
+counts at the member-`BEFORE` state):
+
+| probe (member) | IE.Convolution | IE.AvgPool | finding |
+|---|---|---|---|
+| BEFORE ConvertFCToConv (~71) | 0 | 0 | the K-split FCs already exist (12 `IE.FullyConnected` per q_proj + Concat + ReduceSum) |
+| BEFORE UnrollFullyConnected (~67) | — | — | **198 DynDeq + 114 FC: the rhs `Concat(DynDeq group)` form exists** |
+| BEFORE ConvertPrecisionToFP (55) | — | — | 198 DynDeq + 198 FC: the weights-import DynDeq form exists |
+| BEFORE DecomposeConcatMatMul (~73) | 2970 | 0 | ConvertFCToConv built the 2970 slice-convs |
+| BEFORE ConvertNceOpsTo4D (~81) | 2970 | 112 | the AvgPool-sums exist (ReduceSum → AvgPool happened in between) |
+| BEFORE HandleLargeKernels site 1 (~86) | 2970 | 112 | the single [12,1] pools |
+| BEFORE ConvertToScaleShift (101) | 2998 | 224 | **+28 convs / 112→224 pools = handle-large-kernels' OWN split (:367/:397)** |
+| exit (ConvertIEToVPUNCE) | 2998 | 224 | stable |
+
+**THE PINNED CHAIN (A→G, every member a named reference file):**
+
+- **A. `IE.arch37xx.initial-low-precision-transformations` (member ~13,
+  our gap)** — the rewriter executor whose 37XX-inherited strategy
+  (NPU40XX strategies_initializer.cpp reuses
+  `arch37xx::InitialLowPrecisionTransformationsPipelineStrategy`,
+  initial_low_precision_transformations_pipeline_strategy.cpp:14-20)
+  registers decompose-multi-zp-quantization →
+  **weights-dequantize-to-dynamic-dequantize**
+  (weights_dequantize_to_dynamic_dequantize.cpp — builds the
+  `IE.DynamicDequantize`{vpux.weights_import_dyn_dequant} form from the
+  canonical's Convert+Add+Multiply chains, via the shared
+  `WeightsDequantizeStructureInfo` matcher) →
+  consolidate-weights-dequantization. THE ROOT OWNER: without it the
+  graph keeps the multiply-heavy dequant chains (our exit Multiply 338
+  vs ref 85).
+- **B. `IE.unroll-group-quantize` (member 66, our gap)** —
+  unroll_group_quantize.cpp:173-287 `UnrollDynamicDequantize`: the
+  [OC, G, Gs] weights-import DynDeq splits into G per-group
+  [OC, 1, Gs] DynDeqs + a Concat on the group axis (the
+  `isReshapeOnly` rhs pattern A's consumer sees).
+- **C. `IE.unroll-fully-connected` (member 67) — THE K-SPLIT
+  DECOMPRESSION BUILDER, TRANSLATED THIS ROUND**
+  (`src/vpux/passes/unroll_fully_connected.rs`, 1:1 with
+  unroll_fully_connected.cpp:44-521): `findMatMulInputs` matches the
+  GPTQ rhs (isTransposeReshape/isReshapeTranspose/isReshapeOnly rooted
+  at a checkConcat-passing Concat of DynamicDequantizes);
+  `isUnrollingBeneficial` (:371-468 — the i4/i2 gates, the
+  memory-bound-decode const-weights arm, the profiled
+  i4-vs-fp16 cost model with the five coefficients);
+  `splitLeftInput` slices the lhs into G chunks of K/G columns;
+  `buildMatMuls` makes the per-group slice-FCs (+ the [1,0] rhs
+  transposes); `reduceSumForAccumulateMatMuls` (:325-346) stacks the
+  [1,1,T,OC] partials → Concat(dim 1) → ReduceSum(axis 1) → Reshape
+  (the data-bound decode regime, `isDataBoundTokenDim` ≤ 16 tokens);
+  `accumulateMatMuls` is the Add-chain form. **The 128-channel slice
+  width is NOT chosen by the pass** — it unrolls by the number of
+  quant GROUPS the weights arrive in (12 × 128 for the K=1536
+  projections, 70 × 128 for down_proj's K=8960; 84×12 + 28×70 + 2 =
+  the reference's 2970 slice-FCs at ConvertFCToConv).
+- **D. `IE.convert-fc-to-conv` (member 72, translated)** — turns each
+  slice-FC into a 1x1 Convolution (IC = the group size).
+- **E. `IE.convert-reduce-to-pooling` (member ~78, our gap)** — the
+  ReduceSum → **AvgPool kernel [G,1] static_scale=G** SUM (mean×G).
+  THE (j.7) CORRECTION-OF-THE-CORRECTION: it is NOT a no-op owner —
+  the 57 ReduceMeans are indeed gone at member 22, but the 112
+  decompression ReduceSums reach it (the exit census's single
+  surviving ReduceSum is process-asymmetric-zero-points').
+- **F. `IE.handle-large-kernels` (SplitLargeOps, member ~86, our
+  gap)** — its OWN effect (+28 convs, 112→224 pools) splits each
+  [G,1] pool into the two-pool chains ([6,1]-strides-6 +
+  [2,1]-scale-12 for G=12; [7,1]+[10,1]-scale-70 for G=70;
+  handle_large_kernels.cpp:367/:397).
+- **G. `IE.arch40xx.low-precision` → convert-to-palletization-lut
+  (member 118, our gap)** — the ui4 quantile-LUT weight TYPES
+  (NPU40XX/dialect/IE/impl/convert_to_palletization_lut_strategy.cpp:
+  the zp-shifted LUT table, `changeWeightTypeToLUT` :23-96; the
+  Convolution/GroupConv/MatMul ConvolutionLUTRewriter pattern set
+  :102-110).
+
+**THE MEMBER-127 STOP CLEARED — MoveConcatThroughTranspose TRANSLATED**
+(propagate_transpose.cpp:475-661, in propagate_transpose.rs):
+findSingleTransposeInput (the largest-input gate, the shared
+`findSingleOpFromLargestInput`), findPostConcatTranspose (direct or
+behind a single-use SoftMax), doTransposesCancel (the composed-map
+identity), validateNonTransposeInputs (const or
+`isTrivialPermute` on the MemShape), the inverse-transpose inputs, the
+per-axis Concat on the transposed axis, and the forwarded output
+Transpose. FIRES on the rotary-table Concat
+(`rotary_emb/aten::cat/Concat`) — **the walk now runs the FULL pinned
+pipeline to member 183** (was the member-127 stop).
+
+**THE WALK TABLE (the new members after the old stop; the full table
+in the session log):**
+
+| # | member | census effect |
+|---|---|---|
+| **127** | **propagate-transpose (WAS THE STOP)** | 1.9 ms — the rotary Concat restructured |
+| 129 | canonicalizer | −57 AR, +29 Reshape, −1 Transpose |
+| 131 | transpose-to-permute-cast | −28 Transpose, +28 Reorder, +28 PermuteCast |
+| 132 | adjust-layouts | +2862 Reorder |
+| 134 | optimize-reorders | −1287 Reorder, +419 ShapeCast, −391 AR |
+| 143/144 | reorder-to-permute-quantize / to-mem-permute | −1518 Reorder, +56 PQ, +1462 MemPermute |
+| 145 | canonicalizer | +1406 PermuteCast (the MemPermute fold) |
+| 160 | expand-activation-channels | +113 Expand, +57 Slice, +1 Concat |
+| 165 | adjust-input-shape | +168 ShapeCast, −56 Expand |
+| 175/176 | swap-operations / canonicalizer | (the AdjustShape tail) |
+| 183 | — | **FULL PIPELINE COMPLETE, no stop** |
+
+**The exit-census state: ours 7565 vs ref 12431** (was 5932 at the
+member-127 stop — the unblocked tail members account for +1633, incl.
+the whole PermuteCast/ShapeCast/MemPermute population now flowing).
+The remaining 22 type diffs map ONE-TO-ONE onto the pinned chain:
+Convolution −2128 / AvgPool −224 / MaxPool −28 / ReduceSum −1 /
+MatMul −56 / GroupConvolution −28 / const.Declare −2543 / Multiply
++253 / Slice −1764 / Concat −28 = **A→G (the decompression)**;
+PermuteCast +586 / ShapeCast +167 / AffineReshape +927 / ScaleShift
++86 / MemPermute +56 / PermuteQuantize +56 / StridedSlice +56 = the
+late-tail members (178-181 gaps: optimize-view-like-ops,
+optimize-slice-op, dimension-alignment, final-transformation) whose
+folds see a different input population until A→G lands — recorded,
+not regression (the reference's own late members remove exactly these
+classes).
+
+**`IE.unroll-fully-connected` runs as a LOUD NO-FIRE on this graph
+today** (member 67, 0.5 ms, no crash): the rhs Concat(DynDeq) pattern
+does not exist until A+B land — the dependency is recorded in the
+module doc and the pipeline comment. This is the staged-translation
+discipline: the builder is in place, 1:1, waiting on its upstream.
+
+Gates this round: `cargo test` **1149 green** (1139 + the three
+unroll-fc tests; the five byte gates unchanged), fmt clean, `zeolite
+blob` sha256 `795525b2…c96` unchanged, the corpus tests (gqa/mnist/
+zdec2/zattn stage deltas) all green — the MoveConcatThroughTranspose
+translation is a no-op on every corpus entry (no Concat+Transpose
+site exists there; the LLM graph is its first fire).
+
+**THE 17:30 FREEZE POST-MORTEM (this session's incident, the fourth
+mem-gate class):** the freezing process was THIS session's
+`zeolite vpux-dsie` walk — measured peak **6.76 GB RSS** (the 1.1 GB
+model bin + the nGraph graph + the 10k-op IE graph + the pipeline
+state), run under only an ad-hoc `ulimit -v 16 GB` while the box had
+~6-13 GB MemAvailable with swap exhausted for days: growth past
+available RAM THRASHED instead of OOM-killing (the old mem-gate had
+a preflight but NO per-process cap). The 692 MB dump reads were
+line-streaming greps (bounded — not the culprit); the six
+ds-ie-probe reference-compiler runs peak at the documented 7.09 GB.
+FIX (pulled from master, 8b0e3f0): mem-gate.sh now caps every gated
+process at `ulimit -v 16 GB`; THIS session additionally bounds the
+walk at **8 GB** (`ulimit -v 8000000`, the measured 6.76 GB peak +
+headroom) — the full 184-member walk re-verified under the cap:
+byte-identical census, every member effect equal (timing noise
+only).
+
+**A SECOND self-inflicted wound, caught and repaired the same hour:**
+the blob-gate invocation `zeolite blob <model.xml> <model.bin> -o …`
+was WRONG — the `blob` subcommand takes an OUTPUT path, so the run
+OVERWROTE `~/.cache/zeolite/deepseek-r1-1.5b/openvino_model.xml` (the
+stateful source-model XML) with the 7808-byte one-dma blob (the four
+`ov_model::tests::real_*` failures were the tell). RESTORED from the
+pinned HF repo (`OpenVINO/DeepSeek-R1-Distill-Qwen-1.5B-int4-gq-ov`,
+repo sha 48299f6a — the llm-npu-gap.md §Sources pin); the restore is
+validated by the tests' own byte-level pins (the q_proj offset
+233_841_840 / size 1_179_648 against the intact 1.14-GB bin) — all
+green. Lesson recorded: the `blob` subcommand's arg is an output
+path; gate invocations re-checked against the subcommand's signature
+before running.
+
+### (j.10) The mile-5 entry points (the decompression chain, ranked)
+
+1. **A — the initial-low-precision rewriter executor** (the root
+   owner): weights-dequantize-to-dynamic-dequantize +
+   decompose-multi-zp + consolidate-weights-dequantization over the
+   shared `WeightsDequantizeStructureInfo` matcher
+   (IE/utils/dynamic_dequantize_utils). Unblocks B, and closes
+   Multiply +253 / most of const.Declare −2543.
+2. **B — unroll-group-quantize** (315 lines, small): the per-group
+   DynDeq split. Unblocks C's fire (the 2970 slice-FC census delta at
+   member 67-72).
+3. **E — convert-reduce-to-pooling's ReduceSum arm** (the AvgPool
+   224 + the static_scale=G sums; rides on C+D).
+4. **F — handle-large-kernels' pool split** (:367/:397 — the 224 →
+   the two-pool chains).
+5. **G — convert-to-palletization-lut** (the ui4 quantile types; the
+   const.Declare tail).
+6. The late-tail gaps (178-181) once the population converges.
+
+
 ## (g) Original first-mile characterization (superseded by (c)-(e))
 
 The old stateful HF export stops at `ShapeOf_86426` (opset3) — the

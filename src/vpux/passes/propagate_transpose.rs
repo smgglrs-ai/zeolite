@@ -4,9 +4,12 @@
 //!
 //! Four patterns are fully translated (the ones whose root ops exist on
 //! the corpus): MoveThroughSoftmax, MoveTransposeThroughMultiply,
-//! MoveThroughOneInputEltwise, MoveThroughAttentionDMA. The other six
+//! MoveThroughOneInputEltwise, MoveThroughAttentionDMA — plus
+//! MoveConcatThroughTranspose (:475-661, translated in the stage41-ds4
+//! mile-4 round: the rotary-table Concat site the LLM walk hits at
+//! member 127). The other five
 //! are loud matcher gates — see [`PROPAGATE_TRANSPOSE_GAPS`]: their root
-//! ops (Slice, AvgPool, Concat, RMS, ScatterUpdate) do not exist in the
+//! ops (Slice, AvgPool, RMS, ScatterUpdate) do not exist in the
 //! corpus and MoveTransposeAffineReshapeThroughAdd needs an
 //! AffineReshape input (gate-asserted absent at this pinned position),
 //! so they are PROVEN no-ops by their first match gates.
@@ -29,8 +32,6 @@ pub const PROPAGATE_TRANSPOSE_GAPS: &[&str] = &[
     // :221-270 MoveThroughEltwiseGeneric<IE::AvgPoolOp> + verifyAvgPool
     // (:950-970) — no IE.AvgPool exists in the corpus.
     "MoveThroughEltwiseGeneric<AvgPool> (propagate_transpose.cpp:221-270, 975)",
-    // :475-661 — needs an IE.Concat root; none exists in the corpus.
-    "MoveConcatThroughTranspose (propagate_transpose.cpp:475-661)",
     // :667-713 — no IE.RMS exists in the corpus.
     "MoveTransposeThroughRMS (propagate_transpose.cpp:667-713)",
 ];
@@ -414,6 +415,264 @@ pub const ELTWISE_TRAIT_OPS: &[&str] = &[
     "Tanh",
 ];
 
+// ---------------------------------------------------------------------------
+// MoveConcatThroughTranspose (:475-661)
+// ---------------------------------------------------------------------------
+
+/// propagate_transpose_affine_reshape_common.cpp:34-37 `isValidComputeOp`:
+/// Conv/GroupConv or an Eltwise-trait op (the same fn the
+/// propagate-affine-reshape module re-exports from here).
+fn is_valid_compute_op(ctx: &IrContext, op: Option<OpId>) -> bool {
+    let Some(op) = op else {
+        return false;
+    };
+    let name = ctx.op(op).name.clone();
+    name == ie::CONVOLUTION() || name == OpName::new("IE", "GroupConvolution") || {
+        ELTWISE_TRAIT_OPS.contains(&name.op.as_str()) && name.dialect == "IE"
+    }
+}
+
+/// :501-515 `findPostConcatTranspose` — the user-side Transpose, directly
+/// or behind a single-use SoftMax (dyn_cast of the SoftMax's first user;
+/// null when that user is not a Transpose).
+fn find_post_concat_transpose(ctx: &IrContext, user: OpId) -> Option<OpId> {
+    if ctx.op(user).name == ie::TRANSPOSE() {
+        return Some(user);
+    }
+    if ctx.op(user).name == ie::SOFTMAX() {
+        let softmax_out = ctx.op(user).results[0];
+        if has_one_use(ctx, softmax_out) {
+            let next = ctx.value(softmax_out).uses[0].op;
+            if ctx.op(next).name == ie::TRANSPOSE() {
+                return Some(next);
+            }
+        }
+    }
+    None
+}
+
+/// :517-525 `doTransposesCancel` — post(pre(x)) = x. With the order
+/// arrays (out[i] = in[order[i]]) that is `pre[post[j]] == j` for every
+/// j; both must be permutations first.
+fn do_transposes_cancel(pre: &[i64], post: &[i64]) -> bool {
+    let is_perm = |p: &[i64]| {
+        let n = p.len();
+        let mut seen = vec![false; n];
+        p.iter().all(|&d| {
+            let d = d as usize;
+            if d >= n || seen[d] {
+                false
+            } else {
+                seen[d] = true;
+                true
+            }
+        })
+    };
+    if !is_perm(pre) || !is_perm(post) || pre.len() != post.len() {
+        return false;
+    }
+    (0..pre.len()).all(|j| pre[post[j] as usize] == j as i64)
+}
+
+/// The inverse of an order array (`inverse[order[i]] = i`) —
+/// `mlir::inversePermutation` on the transpose's order map.
+fn inverse_order(order: &[i64]) -> Vec<i64> {
+    let mut inv = vec![0i64; order.len()];
+    for (i, &d) in order.iter().enumerate() {
+        inv[d as usize] = i as i64;
+    }
+    inv
+}
+
+/// :527-549 `validateNonTransposeInputs` — every non-Transpose input is
+/// either a constant or the inverse transpose is trivial on its MemShape
+/// (utils/permute_utils.cpp:12-38 `isTrivialPermute`).
+fn validate_non_transpose_inputs(
+    ctx: &IrContext,
+    inputs: &[ValueId],
+    inverse_perm: &[i64],
+) -> bool {
+    for &input in inputs {
+        if let Some(def) = ctx.defining_op(input) {
+            if ctx.op(def).name == ie::TRANSPOSE() {
+                continue;
+            }
+            if ctx.op(def).name == OpName::new("const", "Declare") {
+                continue;
+            }
+        }
+        // :537-543 — non-const, non-Transpose: trivial on the MemShape or
+        // the pattern declines
+        let mem_shape = ctx.value(input).ty.mem_shape();
+        if !crate::vpux::passes::canonicalizer::is_trivial_permute(&mem_shape, inverse_perm) {
+            return false;
+        }
+    }
+    true
+}
+
+/// :475-661 `MoveConcatThroughTranspose`.
+///
+/// ```text
+/// Transpose(single, largest input)   [other inputs]
+///        \                               /
+///              Concat(axis)
+///                  |            (directly or behind a single-use SoftMax)
+///              Transpose(order == inverse of the input-side one)
+/// ```
+/// becomes the Concat BELOW the transposes: the largest input's
+/// Transpose is consumed, the other inputs get inverse Transposes (or
+/// none, when constant/trivial), and a single Transpose lands on the
+/// new Concat's output.
+struct MoveConcatThroughTranspose;
+
+impl RewritePattern for MoveConcatThroughTranspose {
+    fn name(&self) -> &'static str {
+        "MoveConcatThroughTranspose"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/IE/transforms/passes/propagate_transpose.cpp:475-661"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(OpName::new("IE", "Concat"))
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
+        if rw.ctx.op(op).name.to_string() != "IE.Concat" {
+            return Ok(false);
+        }
+        // :586-589 — at least two inputs
+        let inputs: Vec<ValueId> = rw.ctx.op(op).operands.clone();
+        if inputs.len() < 2 {
+            return Ok(false);
+        }
+        // :591-595 — exactly one concat axis (concat_utils getConcatAxes)
+        let modified_axes = ie::get_concat_axes(rw.ctx, op);
+        if modified_axes.len() != 1 {
+            return Ok(false);
+        }
+        // :596-599 — the single Transpose from the LARGEST input on the
+        // concat axis (findSingleOpFromLargestInput, :496-499)
+        let Some(single_transpose) = ie::find_single_op_from_largest_input(
+            rw.ctx,
+            &inputs,
+            &modified_axes,
+            &ie::TRANSPOSE(),
+        ) else {
+            return Ok(false);
+        };
+        // :601-605 — ValidateComputeOp: the Transpose's input producer
+        let transpose_input = rw.ctx.op(single_transpose).operands[0];
+        if !is_valid_compute_op(rw.ctx, rw.ctx.defining_op(transpose_input)) {
+            return Ok(false);
+        }
+        // :607-612 — the pre-concat transpose order (attr/operand form,
+        // a permutation)
+        let order = ie::transpose_get_order(rw.ctx, single_transpose)?;
+        {
+            let n = order.len();
+            let mut seen = vec![false; n];
+            if !order.iter().all(|&d| {
+                let d = d as usize;
+                d < n && !std::mem::replace(&mut seen[d], true)
+            }) {
+                return Ok(false);
+            }
+        }
+        // :614-634 — every user's post-concat Transpose, same order for
+        // all users (findPostConcatTranspose :501-515)
+        let concat_out = rw.ctx.op(op).results[0];
+        let mut post_order: Option<Vec<i64>> = None;
+        for u in rw.ctx.value(concat_out).uses.clone() {
+            let Some(current) = find_post_concat_transpose(rw.ctx, u.op) else {
+                return Ok(false);
+            };
+            let current_order = ie::transpose_get_order(rw.ctx, current)?;
+            match &post_order {
+                None => post_order = Some(current_order),
+                Some(saved) if saved == &current_order => {}
+                Some(_) => return Ok(false),
+            }
+        }
+        let post_order = match post_order {
+            Some(o) => o,
+            // an unused concat cannot be rewritten (no users to validate)
+            None => return Ok(false),
+        };
+        // :636-638 — the transposes must cancel
+        if !do_transposes_cancel(&order, &post_order) {
+            return Ok(false);
+        }
+        // :640-641 — validate the non-Transpose inputs against the
+        // inverse permutation
+        let inverse_perm = inverse_order(&order);
+        if !validate_non_transpose_inputs(rw.ctx, &inputs, &inverse_perm) {
+            return Ok(false);
+        }
+        // :643-648 — the new concat axis after the transpose:
+        // dimsPermutation[origConcatAxis] (the input dim landing at the
+        // concat axis position)
+        let orig_concat_axis = *modified_axes.iter().next().unwrap();
+        let new_concat_axis = order[orig_concat_axis as usize] as usize;
+        // :650-660 — build the new inputs: Transpose inputs pass their
+        // pre-transpose value through; the others get an inverse
+        // Transpose
+        let mut new_inputs: Vec<ValueId> = Vec::with_capacity(inputs.len());
+        for (idx, &input) in inputs.iter().enumerate() {
+            let is_transpose = rw
+                .ctx
+                .defining_op(input)
+                .map_or(false, |d| rw.ctx.op(d).name == ie::TRANSPOSE());
+            if is_transpose {
+                let def = rw.ctx.defining_op(input).unwrap();
+                new_inputs.push(rw.ctx.op(def).operands[0]);
+            } else {
+                let inv = ie::create_transpose(rw, op, input, inverse_perm.clone());
+                let inv_def = rw.ctx.defining_op(inv).unwrap();
+                rw.ctx.op_mut(inv_def).loc = Some(ie::take_op_loc(
+                    rw.ctx,
+                    op,
+                    &format!("inv_transpose_in{idx}"),
+                ));
+                new_inputs.push(inv);
+            }
+        }
+        // :652-657 — the new per-axis Concat on the transposed axis
+        let in_ty = rw.ctx.value(new_inputs[0]).ty.clone();
+        let mut out_shape = in_ty.shape.raw().to_vec();
+        out_shape[new_concat_axis] = new_inputs
+            .iter()
+            .map(|&v| rw.ctx.value(v).ty.shape.raw()[new_concat_axis])
+            .sum();
+        let out_ty = crate::vpux::ir::types::NdType::new(
+            crate::vpux::ir::types::Shape(out_shape),
+            crate::vpux::ir::types::DimsOrder::from_num_dims(in_ty.shape.raw().len()),
+            in_ty.elem_type,
+            in_ty.mem_kind,
+        );
+        let new_concat =
+            rw.create_before(op, OpName::new("IE", "Concat"), new_inputs, vec![out_ty]);
+        rw.ctx.op_mut(new_concat).loc = Some(ie::take_op_loc(rw.ctx, op, "as_concat"));
+        rw.ctx.set_attr(
+            new_concat,
+            "per_axis",
+            Attribute::Int {
+                value: new_concat_axis as i64,
+                width: 64,
+            },
+        );
+        let new_concat_out = rw.ctx.op(new_concat).results[0];
+        // :658-661 — the forwarded Transpose on top (the input-side
+        // order), replacing the Concat; the post-concat transposes are
+        // left to cancel against it in later folding
+        let new_transpose = ie::create_transpose(rw, op, new_concat_out, order);
+        let nt = rw.ctx.defining_op(new_transpose).unwrap();
+        let base = ie::take_op_loc(rw.ctx, op, "transpose_out");
+        rw.ctx.op_mut(nt).loc = Some(base);
+        rw.replace_op(op, &[new_transpose]);
+        Ok(true)
+    }
+}
+
 struct MoveThroughOneInputEltwise;
 
 impl RewritePattern for MoveThroughOneInputEltwise {
@@ -760,12 +1019,7 @@ impl Pass for PropagateTransposePass {
             ));
             set.add(Box::new(MoveTransposeThroughMultiply));
             set.add(Box::new(MoveThroughOneInputEltwise));
-            set.add(Box::new(RootedGate {
-                root: OpName::new("IE", "Concat"),
-                gate: GateKind::TransposeProducer,
-                debug_name: "MoveConcatThroughTranspose (gate only)",
-                citation: "propagate_transpose.cpp:475-661",
-            }));
+            set.add(Box::new(MoveConcatThroughTranspose));
             set.add(Box::new(RootedGate {
                 root: OpName::new("IE", "RMS"),
                 gate: GateKind::TransposeProducer,
