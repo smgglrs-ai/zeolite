@@ -258,6 +258,246 @@ fn is_wh_swapping_transpose(ctx: &IrContext, op: OpId) -> bool {
 /// createMatMul (:283-325): the WH-swap peel, the square-matrix
 /// rebuild, and the transpose_b decision.
 #[allow(clippy::too_many_arguments)]
+/// A shape const for a Broadcast target_shape operand — the reference's
+/// `Const::createConst(shapeStorageType [n] i64, values, castElemType
+/// i32)`: an i64-typed const whose content window is i32 (the pinned
+/// narrow-storage-over-type form).
+fn create_i32_shape_const(
+    ctx: &mut IrContext,
+    anchor: InsertPos,
+    loc: &str,
+    values: &[i64],
+) -> ValueId {
+    let t = ty(vec![values.len() as i64], ElemType::I64);
+    let bytes: Vec<u8> = values
+        .iter()
+        .flat_map(|v| (*v as i32).to_le_bytes())
+        .collect();
+    let op = create_op_at(
+        ctx,
+        OpName::new("const", "Declare"),
+        vec![],
+        vec![t],
+        Some(loc.to_string()),
+        anchor,
+    );
+    ctx.set_attr(
+        op,
+        "content",
+        Attribute::Opaque(format!("Content(Content({} bytes @ 0))", bytes.len())),
+    );
+    ctx.set_attr(op, "content_bytes", Attribute::Bytes(bytes));
+    ctx.op(op).results[0]
+}
+
+/// prepareAttentionInput (:125-215) — optionally collapse batch into
+/// channels (Q) or broadcast K/V heads to the Q head count through the
+/// 5D intermediate: [N,8,H,W] -> [N,8,1,H,W] -> [N,8,4,H,W] ->
+/// [N,32,H,W]; batch collapse: [N,C,H,W] -> [1,N*C,H,W].
+fn prepare_attention_input(
+    ctx: &mut IrContext,
+    anchor: InsertPos,
+    loc: &str,
+    input: ValueId,
+    batch_size: i64,
+    current_heads: i64,
+    target_heads: i64,
+    suffix: &str,
+    is_query: bool,
+) -> Result<ValueId, String> {
+    let mut processed = input;
+    // (:135-140) the WH-swap transpose peel
+    if let Some(def) = ctx.defining_op(processed) {
+        if ctx.op(def).name == OpName::new("IE", "Transpose") && is_wh_swapping_transpose(ctx, def)
+        {
+            processed = ctx.op(def).operands[0];
+        }
+    }
+    let input_shape = shape_of(ctx, processed);
+    let rank = input_shape.len();
+    let (l, e) = (input_shape[rank - 2], input_shape[rank - 1]);
+    let mut heads_after_reshape = current_heads;
+    if batch_size > 1 {
+        // (:157-170) the batch fold — Q to [1, B*H, L, E], K/V to
+        // [1, B, L, E]
+        let reshape_target = if is_query {
+            heads_after_reshape = batch_size * current_heads;
+            vec![1, batch_size * current_heads, l, e]
+        } else {
+            heads_after_reshape = batch_size;
+            vec![1, batch_size, l, e]
+        };
+        // (:172-190) look through a preceding reshape whose input
+        // already has the target shape (avoiding a cancel-out pair —
+        // e.g. FuseAttention's batch-merge immediately undone here)
+        let mut skipped_cancel_out = false;
+        if let Some(def) = ctx.defining_op(processed) {
+            let n = ctx.op(def).name.to_string();
+            if n == "IE.AffineReshape" || n == "IE.Reshape" {
+                let src_shape = shape_of(ctx, ctx.op(def).operands[0]);
+                if src_shape == reshape_target {
+                    processed = ctx.op(def).operands[0];
+                    skipped_cancel_out = true;
+                }
+            }
+        }
+        if !skipped_cancel_out {
+            let in_ty = ctx.value(processed).ty.clone();
+            let out_ty = NdType::new(
+                Shape(reshape_target.clone()),
+                in_ty.order,
+                in_ty.elem_type,
+                in_ty.mem_kind,
+            );
+            let r = create_op_at(
+                ctx,
+                OpName::new("IE", "Reshape"),
+                vec![processed],
+                vec![out_ty],
+                Some(crate::vpux::dialect::ie::append_loc_str(
+                    loc,
+                    &format!("{suffix}_reshape"),
+                )),
+                anchor,
+            );
+            ctx.set_attr(r, "shape", Attribute::IntArray(reshape_target));
+            processed = ctx.op(r).results[0];
+        }
+    }
+    // (:193-215) broadcast K/V to the Q head count through the 5D form
+    if !is_query && heads_after_reshape < target_heads {
+        let repeat_factor = target_heads / heads_after_reshape;
+        let n = if batch_size > 1 {
+            1
+        } else if rank == 4 {
+            input_shape[0]
+        } else {
+            1
+        };
+        let heads = heads_after_reshape;
+        // Step 1: AffineReshape to 5D [N, heads, 1, L, E]
+        let shape_5d = vec![n, heads, 1, l, e];
+        let dim_mapping_4to5: Vec<Vec<i64>> = vec![vec![0], vec![1, 2], vec![3], vec![4]];
+        processed = create_affine_reshape(
+            ctx,
+            anchor,
+            &crate::vpux::dialect::ie::append_loc_str(loc, &format!("{suffix}_reshape_5d")),
+            processed,
+            &dim_mapping_4to5,
+            shape_5d,
+        );
+        // Step 2: Broadcast [N, heads, 1, L, E] -> [N, heads, r, L, E]
+        let broadcast_shape = vec![n, heads, repeat_factor, l, e];
+        let shape_const = create_i32_shape_const(
+            ctx,
+            anchor,
+            &crate::vpux::dialect::ie::append_loc_str(loc, &format!("{suffix}_broadcast_5d")),
+            &broadcast_shape,
+        );
+        let in_ty = ctx.value(processed).ty.clone();
+        let out_ty = NdType::new(
+            Shape(broadcast_shape.clone()),
+            in_ty.order,
+            in_ty.elem_type,
+            in_ty.mem_kind,
+        );
+        let b = create_op_at(
+            ctx,
+            OpName::new("IE", "Broadcast"),
+            vec![processed, shape_const],
+            vec![out_ty],
+            Some(crate::vpux::dialect::ie::append_loc_str(
+                loc,
+                &format!("{suffix}_broadcast"),
+            )),
+            anchor,
+        );
+        ctx.set_attr(b, "mode", Attribute::Opaque("BIDIRECTIONAL".into()));
+        processed = ctx.op(b).results[0];
+        // Step 3: AffineReshape back to 4D [N, targetHeads, L, E]
+        let shape_4d = vec![n, target_heads, l, e];
+        let dim_mapping_5to4: Vec<Vec<i64>> = vec![vec![0], vec![1], vec![1], vec![2], vec![3]];
+        processed = create_affine_reshape(
+            ctx,
+            anchor,
+            &crate::vpux::dialect::ie::append_loc_str(loc, &format!("{suffix}_reshape_4d")),
+            processed,
+            &dim_mapping_5to4,
+            shape_4d,
+        );
+    }
+    Ok(processed)
+}
+
+/// IE::AffineReshapeOp::create — the dim_mapping StrArray (comma-joined
+/// groups) + shape_value IntArray, the substrate's array-of-arrays
+/// encoding (the canonicalizer's own form).
+fn create_affine_reshape(
+    ctx: &mut IrContext,
+    anchor: InsertPos,
+    loc: &str,
+    input: ValueId,
+    dim_mapping: &[Vec<i64>],
+    out_shape: Vec<i64>,
+) -> ValueId {
+    let in_ty = ctx.value(input).ty.clone();
+    let out_ty = NdType::new(
+        Shape(out_shape.clone()),
+        in_ty.order,
+        in_ty.elem_type,
+        in_ty.mem_kind,
+    );
+    let r = create_op_at(
+        ctx,
+        OpName::new("IE", "AffineReshape"),
+        vec![input],
+        vec![out_ty],
+        Some(loc.to_string()),
+        anchor,
+    );
+    ctx.set_attr(
+        r,
+        "dim_mapping",
+        Attribute::StrArray(
+            dim_mapping
+                .iter()
+                .map(|g| {
+                    g.iter()
+                        .map(|v| v.to_string())
+                        .collect::<Vec<_>>()
+                        .join(",")
+                })
+                .collect(),
+        ),
+    );
+    ctx.set_attr(r, "shape_value", Attribute::IntArray(out_shape));
+    ctx.op(r).results[0]
+}
+
+/// collectUniquePreprocessingOps (:218-243): walk up from `value`
+/// through producers whose result 0 has exactly ONE use, stopping at a
+/// const or a multi-use producer; reversed to execution order.
+fn collect_unique_preprocessing_ops(ctx: &IrContext, value: ValueId) -> Vec<OpId> {
+    let mut ops = Vec::new();
+    let mut current = value;
+    while let Some(def) = ctx.defining_op(current) {
+        if ctx.op(def).name == OpName::new("const", "Declare") {
+            break;
+        }
+        if ctx.op(def).results.is_empty() || ctx.value(ctx.op(def).results[0]).uses.len() != 1 {
+            break;
+        }
+        ops.push(def);
+        let operand = ctx.op(def).operands.first().copied();
+        match operand {
+            Some(o) => current = o,
+            None => break,
+        }
+    }
+    ops.reverse();
+    ops
+}
+
 fn create_mat_mul(
     ctx: &mut IrContext,
     anchor: InsertPos,
@@ -368,25 +608,128 @@ fn decompose_attention(ctx: &mut IrContext, op: OpId, mask_aware: bool) -> Resul
     } else {
         key_shape[0]
     };
-    let v_heads = {
+    let k_batch = if rank == 4 { key_shape[0] } else { 1 };
+    let (v_heads, v_batch) = {
         let vs = shape_of(ctx, value);
         if rank == 4 {
-            vs[1]
+            (vs[1], vs[0])
         } else {
-            vs[0]
+            (vs[0], 1)
         }
     };
 
-    // The MQA/GQA input prep (:381-434) — the corpus heads are all
-    // equal; any other shape is loud
-    if q_heads > k_heads && q_heads > v_heads {
-        return Err(format!(
-            "DecomposeAttention at '{loc}': the MQA/GQA input preparation \
-             (prepareAttentionInput, decompose_attention.cpp:125-215) is not translated"
-        ));
-    }
+    // The MQA/GQA input prep (:371-434) — TRANSLATED (the LLM fire):
+    // Q folds into the [1, qBatch*qHeads, ...] domain (with the
+    // cancel-out skip over FuseAttention's own GQA reshapes), K/V
+    // broadcast to the Q head count through the 5D form.
+    let mut query_val = query;
+    let mut key_val = key;
+    let mut value_val = value;
+    let mut attention_mask = attention_mask;
     let q_batch_folded = q_heads > k_heads && q_heads > v_heads && q_batch > 1;
-    debug_assert!(!q_batch_folded);
+    if q_heads > k_heads && q_heads > v_heads {
+        if q_batch_folded {
+            query_val = prepare_attention_input(
+                ctx,
+                before,
+                &loc,
+                query_val,
+                q_batch,
+                q_heads,
+                q_batch * q_heads,
+                "q",
+                true,
+            )?;
+            if let Some(mask) = attention_mask {
+                let mask_shape = shape_of(ctx, mask);
+                if mask_shape.len() == 4 && mask_shape[0] == q_batch {
+                    let mut mask_heads = mask_shape[1];
+                    if mask_heads != q_heads {
+                        // (:388-406) broadcast the mask to Q's heads
+                        let broadcast_mask_shape =
+                            vec![q_batch, q_heads, mask_shape[2], mask_shape[3]];
+                        let shape_const = create_i32_shape_const(
+                            ctx,
+                            before,
+                            &crate::vpux::dialect::ie::append_loc_str(
+                                &loc,
+                                "broadcast_mask_gqa_shape_const",
+                            ),
+                            &broadcast_mask_shape,
+                        );
+                        let in_ty = ctx.value(mask).ty.clone();
+                        let out_ty = NdType::new(
+                            Shape(broadcast_mask_shape.clone()),
+                            in_ty.order,
+                            in_ty.elem_type,
+                            in_ty.mem_kind,
+                        );
+                        let b = create_op_at(
+                            ctx,
+                            OpName::new("IE", "Broadcast"),
+                            vec![mask, shape_const],
+                            vec![out_ty],
+                            Some(crate::vpux::dialect::ie::append_loc_str(
+                                &loc,
+                                "broadcast_mask_gqa",
+                            )),
+                            before,
+                        );
+                        ctx.set_attr(b, "mode", Attribute::Opaque("BIDIRECTIONAL".into()));
+                        attention_mask = Some(ctx.op(b).results[0]);
+                        mask_heads = q_heads;
+                    }
+                    // (:409-413) the [1, qBatch*maskHeads, ...] fold
+                    let new_mask_shape =
+                        vec![1, q_batch * mask_heads, mask_shape[2], mask_shape[3]];
+                    let in_ty = ctx.value(attention_mask.unwrap()).ty.clone();
+                    let out_ty = NdType::new(
+                        Shape(new_mask_shape.clone()),
+                        in_ty.order,
+                        in_ty.elem_type,
+                        in_ty.mem_kind,
+                    );
+                    let r = create_op_at(
+                        ctx,
+                        OpName::new("IE", "Reshape"),
+                        vec![attention_mask.unwrap()],
+                        vec![out_ty],
+                        Some(crate::vpux::dialect::ie::append_loc_str(
+                            &loc,
+                            "reshape_mask_gqa",
+                        )),
+                        before,
+                    );
+                    ctx.set_attr(r, "shape", Attribute::IntArray(new_mask_shape));
+                    attention_mask = Some(ctx.op(r).results[0]);
+                }
+            }
+            // the bias fold shares Q's layout (:416-424) — no bias here
+            // (the loud check above)
+        }
+        key_val = prepare_attention_input(
+            ctx,
+            before,
+            &loc,
+            key_val,
+            k_batch,
+            k_heads,
+            q_batch * q_heads,
+            "k",
+            false,
+        )?;
+        value_val = prepare_attention_input(
+            ctx,
+            before,
+            &loc,
+            value_val,
+            v_batch,
+            v_heads,
+            q_batch * q_heads,
+            "v",
+            false,
+        )?;
+    }
 
     // The scale placement (:437-448; forceScaleOnResult is false on the
     // 40XX default config)
@@ -396,8 +739,56 @@ fn decompose_attention(ctx: &mut IrContext, op: OpId, mask_aware: bool) -> Resul
     };
     let scale = scale.unwrap();
 
+    // (:437-448) the OnQuery/OnKey placement scales the operand BEFORE
+    // the QK MatMul (the !forceScaleOnResult path)
+    let mut query_val = query_val;
+    let mut key_val = key_val;
+    match scale_placement {
+        ScalePlacement::OnQuery => {
+            let out = shape_of(ctx, query_val);
+            let elem = elem_of(ctx, query_val);
+            let multiply = create_op_at(
+                ctx,
+                OpName::new("IE", "Multiply"),
+                vec![query_val, scale],
+                vec![ty(out, elem)],
+                Some(crate::vpux::dialect::ie::append_loc_str(
+                    &loc,
+                    "scale_query",
+                )),
+                before,
+            );
+            ctx.set_attr(
+                multiply,
+                "auto_broadcast",
+                Attribute::Opaque("NUMPY".into()),
+            );
+            query_val = ctx.op(multiply).results[0];
+        }
+        ScalePlacement::OnKey => {
+            let out = shape_of(ctx, key_val);
+            let elem = elem_of(ctx, key_val);
+            let multiply = create_op_at(
+                ctx,
+                OpName::new("IE", "Multiply"),
+                vec![key_val, scale],
+                vec![ty(out, elem)],
+                Some(crate::vpux::dialect::ie::append_loc_str(&loc, "scale_key")),
+                before,
+            );
+            ctx.set_attr(
+                multiply,
+                "auto_broadcast",
+                Attribute::Opaque("NUMPY".into()),
+            );
+            key_val = ctx.op(multiply).results[0];
+        }
+        _ => {}
+    }
+
     // Step 1: Q * K^T
-    let (mut attention_scores, _) = create_mat_mul(ctx, before, &loc, query, key, "qk_matmul");
+    let (mut attention_scores, _) =
+        create_mat_mul(ctx, before, &loc, query_val, key_val, "qk_matmul");
 
     // Step 2: the scale on the result (:486-492)
     if scale_placement == ScalePlacement::OnResult {
@@ -420,11 +811,6 @@ fn decompose_attention(ctx: &mut IrContext, op: OpId, mask_aware: bool) -> Resul
             Attribute::Opaque("NUMPY".into()),
         );
         attention_scores = ctx.op(multiply).results[0];
-    } else if scale_placement != ScalePlacement::None {
-        return Err(format!(
-            "DecomposeAttention at '{loc}': the OnQuery/OnKey scale placement \
-             (decompose_attention.cpp:440-448) is not translated"
-        ));
     }
 
     // Step 3: the mask Add (:494-519 — the i8 Select arm is loud; the
@@ -475,40 +861,119 @@ fn decompose_attention(ctx: &mut IrContext, op: OpId, mask_aware: bool) -> Resul
     let softmax_result = ctx.op(softmax).results[0];
 
     // Step 6: softmax * V — the WH-swap peel records vTransposePeeled
-    let (output_matmul, v_transpose_peeled) =
-        create_mat_mul(ctx, before, &loc, softmax_result, value, "output_matmul");
+    let (output_matmul, v_transpose_peeled) = create_mat_mul(
+        ctx,
+        before,
+        &loc,
+        softmax_result,
+        value_val,
+        "output_matmul",
+    );
 
     // Step 7 (:613-660): the V-preprocessing move. On the corpus the
     // peeled V's ScatterUpdate producer is MULTI-use (the new MatMul
     // reads it directly, and the dead transpose still references it) —
     // collectUniquePreprocessingOps stops at once and nothing moves.
     let v_for_preprocessing = if v_transpose_peeled {
-        if let Some(def) = ctx.defining_op(value) {
+        if let Some(def) = ctx.defining_op(value_val) {
             if ctx.op(def).name == OpName::new("IE", "Transpose")
                 && is_wh_swapping_transpose(ctx, def)
             {
                 ctx.op(def).operands[0]
             } else {
-                value
+                value_val
             }
         } else {
-            value
+            value_val
         }
     } else {
-        value
+        value_val
     };
-    if let Some(def) = ctx.defining_op(v_for_preprocessing) {
-        if ctx.op(def).name != OpName::new("const", "Declare")
-            && ctx.value(v_for_preprocessing).uses.len() == 1
-        {
-            return Err(format!(
-                "DecomposeAttention at '{loc}': a single-use V preprocessing chain \
-                 (the clone/move, decompose_attention.cpp:613-660) is not translated"
-            ));
+    // Step 7 (:613-660): move V preprocessing operations right before
+    // the MatMul that uses V — clone the single-use chain (remapping
+    // operand 0 through the clones, loc extended "cloned_{idx}"),
+    // rewire the MatMul's input2, then erase the orphaned originals in
+    // reverse order.
+    let preprocessing_ops = collect_unique_preprocessing_ops(ctx, v_for_preprocessing);
+    if !preprocessing_ops.is_empty() {
+        let matmul = ctx
+            .defining_op(output_matmul)
+            .expect("the output MatMul defines output_matmul");
+        let mut current = ctx.op(preprocessing_ops[0]).operands[0];
+        for (idx, &op) in preprocessing_ops.iter().enumerate() {
+            let od = ctx.op(op);
+            let name = od.name.clone();
+            let mut operands = od.operands.clone();
+            if !operands.is_empty() {
+                operands[0] = current;
+            }
+            let attrs = od.attrs.clone();
+            let result_types: Vec<NdType> = od
+                .results
+                .iter()
+                .map(|&r| ctx.value(r).ty.clone())
+                .collect();
+            let op_loc = od.loc.clone().unwrap_or_default();
+            let clone = create_op_at(
+                ctx,
+                name,
+                operands,
+                result_types,
+                Some(crate::vpux::dialect::ie::append_loc_str(
+                    &op_loc,
+                    &format!("cloned_{idx}"),
+                )),
+                InsertPos::Before(matmul),
+            );
+            for (k, v) in attrs {
+                ctx.set_attr(clone, &k, v);
+            }
+            current = ctx.op(clone).results[0];
+        }
+        // matmulOp->getInput2Mutable().assign(newVInput)
+        ctx.set_operand(matmul, 1, current);
+        // erase the originals that are no longer used (reverse order)
+        for &op in preprocessing_ops.iter().rev() {
+            let live = (op.0 as usize) < ctx.ops.len() && ctx.op(op).block.is_some();
+            if live
+                && ctx
+                    .op(op)
+                    .results
+                    .iter()
+                    .all(|&r| ctx.value(r).uses.is_empty())
+            {
+                ctx.erase_op(op);
+            }
         }
     }
 
-    let final_output = output_matmul;
+    // (:592-600) fold the output back out of the batch-into-channels
+    // domain (qBatchFolded); keep outputMatMul itself unchanged for the
+    // Step 7 V-preprocessing lookup below
+    let mut final_output = output_matmul;
+    if q_batch_folded {
+        let orig_out_shape = shape_of(ctx, ctx.op(op).results[0]);
+        let in_ty = ctx.value(output_matmul).ty.clone();
+        let out_ty = NdType::new(
+            Shape(orig_out_shape.clone()),
+            in_ty.order,
+            in_ty.elem_type,
+            in_ty.mem_kind,
+        );
+        let rb = create_op_at(
+            ctx,
+            OpName::new("IE", "Reshape"),
+            vec![output_matmul],
+            vec![out_ty],
+            Some(crate::vpux::dialect::ie::append_loc_str(
+                &loc,
+                "reshape_output_batch",
+            )),
+            before,
+        );
+        ctx.set_attr(rb, "shape", Attribute::IntArray(orig_out_shape));
+        final_output = ctx.op(rb).results[0];
+    }
     let old = ctx.op(op).results[0];
     ctx.replace_all_uses_with(old, final_output);
     ctx.erase_op(op);

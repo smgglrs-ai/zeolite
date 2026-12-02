@@ -2263,6 +2263,213 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        "vpux-dsie" => {
+            // zeolite vpux-dsie <model.xml> <model.bin> [ref-census.txt]
+            // — THE THIRD-MILE WALK: the full default chain over the LLM
+            // graph (deserialize → nGraph passes → IE import → the IE
+            // DefaultHW pipeline at the PINNED member order), recording
+            // per-member wall time + census delta — the scale-fitness
+            // check at 4787-op scale — and the final IE-exit census,
+            // diffed against the reference dump's own census at the
+            // ConvertIEToVPUNCE entry (scripts/ds-ie-census.sh, the
+            // committed docs/data/census/ds-ie-exit.txt). Translated
+            // members run at their pinned positions; gap members are
+            // recorded loudly in the walk table (never silently
+            // skipped); a translated member FAILING stops the walk (the
+            // graph state after a failed member is not characterizable).
+            let (x, b, rc) = match (args.get(2), args.get(3), args.get(4)) {
+                (Some(x), Some(b), c) => (x.clone(), b.clone(), c.cloned()),
+                _ => {
+                    eprintln!("usage: zeolite vpux-dsie <model.xml> <model.bin> [ref-census.txt]");
+                    std::process::exit(2);
+                }
+            };
+            let xml = std::fs::read(&x).unwrap_or_else(|e| panic!("read {x}: {e}"));
+            let bin = std::fs::read(&b).unwrap_or_else(|e| panic!("read {b}: {e}"));
+            let t0 = std::time::Instant::now();
+            let mut model = match zeolite::vpux::frontend::ov_ir::read_model(&xml, &bin) {
+                Ok(m) => m,
+                Err(e) => {
+                    println!("vpux-dsie: DESERIALIZE stop: {e}");
+                    std::process::exit(1);
+                }
+            };
+            println!(
+                "vpux-dsie: deserialized {} layers ({} s)",
+                model.layers.len(),
+                t0.elapsed().as_secs_f64()
+            );
+            match zeolite::vpux::frontend::ngraph_passes::run_ngraph_passes(&mut model) {
+                Ok(report) => println!(
+                    "vpux-dsie: nGraph passes: {} layers post-pass, dce {} ({:.1} s)",
+                    model.layers.len(),
+                    report.dce_removed,
+                    t0.elapsed().as_secs_f64()
+                ),
+                Err(e) => {
+                    println!("vpux-dsie: NGRAPH PASS stop: {e}");
+                    std::process::exit(1);
+                }
+            }
+            let m = match zeolite::vpux::frontend::ie::import_network(
+                &model,
+                &zeolite::vpux::frontend::ie::ImportNetworkConfig::default(),
+            ) {
+                Ok(m) => m,
+                Err(e) => {
+                    println!("vpux-dsie: IE IMPORT stop: {e}");
+                    std::process::exit(1);
+                }
+            };
+            println!(
+                "vpux-dsie: IE import COMPLETE ({} ops, {:.1} s)",
+                m.ops.len(),
+                t0.elapsed().as_secs_f64()
+            );
+            let mut ctx = m.to_substrate();
+            fn census(
+                ctx: &zeolite::vpux::ir::IrContext,
+            ) -> std::collections::BTreeMap<String, u32> {
+                let mut counts = std::collections::BTreeMap::new();
+                for op in ctx.walk_block(ctx.module_block()) {
+                    let n = ctx.op(op).name.to_string();
+                    if n.starts_with("func.") {
+                        continue;
+                    }
+                    *counts.entry(n).or_insert(0) += 1;
+                }
+                counts
+            }
+            let entries = zeolite::vpux::passes::ie::build_ie_pipeline_40xx(
+                &zeolite::vpux::passes::ie::IEPipelineOptions::default(),
+            );
+            println!(
+                "vpux-dsie: IE pipeline walk — {} pinned members:",
+                entries.len()
+            );
+            let mut pre = census(&ctx);
+            let mut stopped_at: Option<&'static str> = None;
+            for (i, e) in entries.into_iter().enumerate() {
+                use zeolite::vpux::passes::ie::IEPipelineEntry;
+                match e {
+                    IEPipelineEntry::Pass(mut p) => {
+                        let tp = std::time::Instant::now();
+                        match p.run(&mut ctx, &zeolite::vpux::passes::PassContext::default()) {
+                            Ok(()) => {
+                                let ms = tp.elapsed().as_secs_f64() * 1e3;
+                                let post = census(&ctx);
+                                let mut deltas: Vec<(String, i64)> = Vec::new();
+                                let mut types: std::collections::BTreeSet<String> =
+                                    pre.keys().chain(post.keys()).cloned().collect();
+                                for t in types {
+                                    let (a, b) = (
+                                        pre.get(&t).copied().unwrap_or(0) as i64,
+                                        post.get(&t).copied().unwrap_or(0) as i64,
+                                    );
+                                    if a != b {
+                                        deltas.push((t, b - a));
+                                    }
+                                }
+                                deltas.sort_by_key(|(_, d)| d.abs());
+                                let total: u32 = post.values().sum();
+                                let d = if deltas.is_empty() {
+                                    String::new()
+                                } else {
+                                    let top: Vec<String> = deltas
+                                        .iter()
+                                        .rev()
+                                        .take(5)
+                                        .map(|(t, d)| format!("{d:+} {t}"))
+                                        .collect();
+                                    format!("  [{}]", top.join(", "))
+                                }
+                                .to_string();
+                                println!(
+                                    "vpux-dsie: [{i:>3}] PASS {:<58} {:>9.1} ms  {:>5} ops{}",
+                                    p.name(),
+                                    ms,
+                                    total,
+                                    d
+                                );
+                                pre = post;
+                            }
+                            Err(err) => {
+                                println!(
+                                    "vpux-dsie: [{i:>3}] STOP {:<58} FAILED: {}",
+                                    p.name(),
+                                    err
+                                );
+                                stopped_at = Some(p.name());
+                                break;
+                            }
+                        }
+                    }
+                    IEPipelineEntry::Gap(g) => {
+                        println!("vpux-dsie: [{i:>3}] GAP  {}", g.id);
+                    }
+                }
+            }
+            if let Some(s) = stopped_at {
+                println!("vpux-dsie: walk STOPPED at translated member '{s}' (fix or record)");
+                println!("vpux-dsie: (the failed member may have applied patterns before failing — the exit census below is the LAST COMPLETED member's state)");
+            }
+            // THE EXIT CENSUS + the diff vs the reference dump's own.
+            // On a stop, the last completed member's census (the failed
+            // member's partial rewrites are not characterizable).
+            let exit = if stopped_at.is_some() {
+                pre
+            } else {
+                census(&ctx)
+            };
+            let total: u32 = exit.values().sum();
+            println!("vpux-dsie: IE-exit census ({} ops):", total);
+            let mut rows: Vec<(String, u32)> = exit.into_iter().collect();
+            rows.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+            for (t, n) in &rows {
+                println!("vpux-dsie:   {t:<34} {n}");
+            }
+            if let Some(rc) = rc {
+                let mut refc: std::collections::BTreeMap<String, u32> =
+                    std::collections::BTreeMap::new();
+                for line in std::fs::read_to_string(&rc).unwrap_or_default().lines() {
+                    let mut it = line.split('\t');
+                    if let (Some(t), Some(n)) = (it.next(), it.next()) {
+                        if t.trim() == "TOTAL" {
+                            continue;
+                        }
+                        if let Ok(v) = n.trim().parse() {
+                            refc.insert(t.trim().to_string(), v);
+                        }
+                    }
+                }
+                let ref_total: u32 = refc.values().sum();
+                println!(
+                    "vpux-dsie: census diff vs the reference dump (ours {total} vs ref {ref_total}):"
+                );
+                let ours: std::collections::BTreeMap<String, u32> = rows.iter().cloned().collect();
+                let mut types: std::collections::BTreeSet<String> =
+                    ours.keys().chain(refc.keys()).cloned().collect();
+                let mut diffs = 0usize;
+                for t in types {
+                    let (a, c) = (
+                        ours.get(&t).copied().unwrap_or(0),
+                        refc.get(&t).copied().unwrap_or(0),
+                    );
+                    if a != c {
+                        println!(
+                            "vpux-dsie:   {t:<34} ours {a:>5}  ref {c:>5}  delta {:+}",
+                            a as i64 - c as i64
+                        );
+                        diffs += 1;
+                    }
+                }
+                if diffs == 0 && total == ref_total {
+                    println!("vpux-dsie: IE-EXIT CENSUS GATE PASS");
+                } else {
+                    println!("vpux-dsie: IE-EXIT CENSUS GATE OPEN ({diffs} type diffs)",);
+                }
+            }
+        }
         "vpux-walk" => {
             // zeolite vpux-walk <model.xml> <model.bin> — the FIRST-MILE
             // walk: run OUR translation chain (the wave-2 frontend:
