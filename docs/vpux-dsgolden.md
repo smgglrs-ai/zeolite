@@ -370,11 +370,12 @@ FOLD-SOUNDNESS PASS.
 ## (i) Next-mile entry points (updated — mile-3 landed, see (j))
 
 1. **THE THIRD MILE — the IE-dialect pass pipeline** — **DONE to
-   member 89/184** (see (j)): the fold-VALUE gate PASSed, the pipeline
-   flipped ON in the default chain, the walk runs the translated
-   members at their pinned positions with per-member wall times, and
-   the IE-exit census diff vs the dump is the honest OPEN gate (30
-   type diffs, every one mapped to a named gap member — (j.4)/(j.6)).
+   member 127/184** (see (j.7)): fuse-rms-norm + fuse-rope's Add arm
+   LANDED (the RMS 57 / RoPE 28 census deltas closed), member 89
+   unblocked (RMS/Concat/Broadcast converters), the walk table
+   advanced 89 → 127; the owner map CORRECTED from the dump (the
+   AvgPool/MaxPool mass is the ov_ext int4 K-split decompression —
+   mile-4, not convert-reduce-to-pooling).
 2. ~~The per-constant fold-VALUE gate~~ — **DONE** ((j.1), PASS).
 3. **The blob-side NETDESC comparison** of the post-pipeline module
    ((f).(3), unchanged — needs the IE-exit census to close first).
@@ -507,6 +508,176 @@ zeolite vpux-dsie <genai.xml> <genai.bin> docs/data/census/ds-ie-exit.txt
 4. **resolve-strided-slice** (member 85) — the Slice 3109 class.
 5. The remaining fresh-name reproduction (OV's global node counter) if
    the blob-side NETDESC comparison ever needs name-level equality.
+
+### (j.7) THE MILE-3 CONTINUATION (stage40-dsie2, 2026-12-02b) — TWO
+### ranked owners LANDED, the owner map CORRECTED from the dump
+
+**THE OWNER-MAP CORRECTION (dump-evidence, load-bearing).** Streaming
+the 692 MB IE-exit dump (mem-gated) and reading the fused-name locs of
+the missing types REVISED the (j.6) ranking — the previous mapping was
+inferred from pass names, not observed:
+
+- **AvgPool 224 is NOT convert-reduce-to-pooling's product.** Every
+  exit AvgPool sits INSIDE the `ov_ext::linear` int4 weight-
+  decompression chains (locs `...q_proj/ov_ext::linear/MatMul_NNNN`):
+  per projection, K is split into 128-channel slices, each slice runs
+  a 1x1 `IE.Convolution` with a ui4 **quantile-LUT** weight
+  (`!quant.uniform<!quant.quantile<ui4:f16,...>>`), the 12 partials
+  Concat → PermuteCast → Reshape [1,12,128,16] → PermuteCast, and an
+  **AvgPool kernel [12,1] static_scale=12 SUMS the partials** (mean×N)
+  → PermuteCast → AffineReshape [1,OC] → the q/k/v Slices. The
+  two-pool chains in the dump ([6,1]-strides-6 then [2,1]-scale-12;
+  down_proj [7,1]+[10,1]-scale-70) are handle-large-kernels' SPLIT of
+  the single [12,1]/[70,1] pool (:367/:397) — 112 projections × 2
+  pools = 224. The canonical XML carries these as plain
+  MatMul+Convert+fq-Multiply chains (the ov_ext::linear ops survive
+  runNGraphPasses), so the whole restructure happens in the MLIR IE
+  pipeline — the true owner of AvgPool 224, ~1344 of the Convolution
+  2998, and much of the Slice/Reshape/PermuteCast tail. THIS is the
+  mile-4-sized gap, not convert-reduce-to-pooling.
+- **MaxPool 28 is NOT a reduce either**: every exit MaxPool is a
+  kernel-[1,1] pool on the SDPA output whose input/output DimsOrders
+  DIFFER (locs `...scaled_dot_product_attention/...NNNN`, no
+  `as_maxpool` suffix) — an identity/layout-conversion pool inserted
+  by a layout pass (the identity-pool machinery,
+  insert_identity_pool_before_op.cpp class — the exact member is the
+  next dump-anchored pin).
+- **ReduceSum 1** = process-asymmetric-zero-points-for-matmul's
+  zero-point fix chain (Transpose HCNW → ReduceSum → Multiply →
+  Convert → Add, process_asymmetric_zero_points_for_matmul.cpp:357-421).
+- **convert-reduce-to-pooling is a NO-OP owner on this graph**: the
+  reference's 57 ReduceMeans are all consumed by fuse-rms-norm at
+  member 22 (BEFORE 78); no other reduces exist at member 78. The
+  (j.4)/(j.6) "member 89 cannot legalize ReduceMean" stop was the
+  MISSING member 22, not member 78.
+
+**LANDED (the corrected ranked owners 2 and 3):**
+
+1. **fuse-rms-norm (member 22)** — `src/vpux/passes/fuse_rms_norm.rs`,
+   the classic ReduceMean quartet arm 1:1 (getPowerOp/getSqrtAndDivide
+   Ops/getEpsilon[Clamp+Add/Maximum]/getReducedSize/getValidatedGamma
+   incl. the trailing-broadcast arm/createRMSOp; the ReduceSum, Transpose
+   and Select/Multiply-eps arms are loud on reach). FIRES 57×:
+   `+57 IE.RMS, +57 IE.Reshape` (the rank-4 gamma reshape — the
+   reference's own createRMSOp form); the member-33 DCE then clears
+   the dead quartet (−57 Sqrt, −198 Multiply, ...). The +57 ReduceMean
+   / +57×4 quartet / +57 Clamp deltas of (j.4) are CLOSED (the Clamp
+   was the downstream artifact: the reference's member 55 never sees
+   the eps Adds). With it: the importer's reduce attr renamed to the
+   .td spelling `axes_value` (reduce.td; the pass readers already
+   parsed it — a latent fidelity fix), and the member-89 additions
+   below.
+2. **member 89 unblocked** — convert-shape-to-4d gained the reference's
+   three missing converters: **RMSOpConverter** (:1283-1336 +
+   alignRMSShapeTo4D/getBalancedDimIndex), **ConcatConverter**
+   (:2503-2624 + reshapeInputWithMergeMap — the axis-to-dim-2/extendOnH
+   forms, static_offsets remap), **BroadcastConverter** (:3267-3309 +
+   IE::createBroadcast — dim-0 drop, identity fold). The walk now
+   PASSES member 89 (was the mile-3 stop).
+3. **swap-operations (member 96)** — the non-single-value bias arm:
+   checkOrderCompatible (:43-77, via the substrate's SW layout model)
+   + alignConstant (:86-186: the AR dim-mapping backtrace, the
+   splat-float re-shape, the C-aligned reshape+Reorder, the Transpose
+   inverse arm). FIRES on the ov_ext per-channel biases.
+4. **convert-to-scale-shift (member 101)** — both Subtract arms: the
+   reversed scale=−1 form (:401-416, neg-ones scale const) and the
+   bias-const rescale(−1) (:429-437, `transformContentAttr().rescale`).
+   FIRES on the mask chain: `+86 IE.ScaleShift, −84 Add, −2 Subtract`.
+5. **fuse-rope's Add/SPLIT_HALF arm (member 31)** — fuseRoPEPattern
+   (:137-290) 1:1 in fuse_rope.rs (getSliceOrStridedSliceOp's Split-
+   interleaved mark, the concat-operand-1 reshape skip, the canonical-
+   input width logic, the sin-root checks, the H==1 legalRoPEConfigs
+   gate — config::getDefaultLegalRoPEConfigs constraints.cpp:17-19 —
+   the [1,2,1,128] site is (2,128) legal, the cos_reshape, and
+   IE.RoPE{SPLIT_HALF}). FIRES 28×: `+28 IE.RoPE, −28 IE.Add` — the
+   RoPE delta CLOSED (the exit dump's own form:
+   `IE.RoPE(..., cos, sin) {SPLIT_HALF}` on the q/k Transposes).
+
+**THE WALK TABLE (the fired members; the state after this session):**
+
+| # | member | wall | census effect |
+|---|---|---|---|
+| 7 | convert-variadic-split-to-strided-slice | 0.9 ms | −171 const, +112 StridedSlice, −56 VariadicSplit |
+| 16 | fuse-attention | 0.4 ms | −28 SDPA, +28 Attention, +28 Transpose, +112 Reshape |
+| 19 | decompose-attention | 1.2 ms | +56 MatMul, +28 SoftMax, +56 Broadcast, +112 AR |
+| **22** | **fuse-rms-norm (NEW)** | 1.0 ms | **+57 IE.RMS, +57 Reshape — the quartet fused** |
+| **31** | **fuse-rope (NEW FIRE)** | 0.5 ms | **+28 IE.RoPE, −28 Add — SPLIT_HALF** |
+| 33 | swish-fusion (DCE) | 1.3 ms | −200 const, −198 Multiply, −112 AR, −84 Reshape, −57 Sqrt (the dead quartet clears) |
+| 47 | batch-op-processing | 19.7 ms | +2355 Reshape, +1344 Slice, +616 MatMul, +56 Concat |
+| 55 | convert-precision-to-fp | 65.3 ms | +202 Convert, +173 const |
+| 72 | convert-fc-to-conv | 14.6 ms | −870 FC → +870 Convolution |
+| **89** | **convert-shape-to-4d (WAS THE STOP)** | 1590 ms | +928 Reshape, +599 const — PASSES |
+| **96** | **swap-operations** | 1659 ms | −544 const, −6 Reshape (the per-channel bias swaps) |
+| **101** | **convert-to-scale-shift** | 3.9 ms | +86 ScaleShift, −84 Add, −2 Subtract |
+| 108 | fuse-activation-ops | 2.8 ms | (no-op) |
+| 119 | convert-shape-to-4d (late) | 4.1 ms | the second 4D-ify (−3492 ops total window) |
+| 123 | convert-batched-layer-to-1n | 1.7 ms | +2 Transpose |
+| 126 | propagate-affine-reshape | 28.4 ms | −1344 AR, +28 ShapeCast |
+
+**The walk now stops at member 127** (propagate-transpose):
+MoveConcatThroughTranspose's gate matches the rotary cos/sin table
+Concat (`rotary_emb/aten::cat/Concat`) — the full rewrite
+(propagate_transpose.cpp:475-661) is the next owner. NB in the
+reference that Concat ALSO reaches member 127 (it is the table build,
+not the per-layer rope the member-31 fusion consumes) — this is a
+genuine next translation, not a missing-upstream artifact.
+
+**PERF WALLS (the scale-fitness check, honest):** members 89/96 at
+~1.6 s each (was sub-10 ms for everything but the canonicalizer/CSE).
+The new converters run under the partial-conversion driver's retry
+loop and alignConstant scans const byte windows per site; the walls
+are functionally correct but need the driver-level profiling round
+(the same class as the canonicalizer's 655 ms — recorded follow-up,
+not a blocker for census convergence).
+
+**The exit-census state at the member-127 stop: ours 5932 vs ref
+12431.** CLOSED since (j.4): RMS 57/57 EXACT, RoPE 28/28 EXACT, the
+ReduceMean/quartet/Clamp deltas GONE, SoftMax/Swish/Concat near. The
+remaining big deltas map to the CORRECTED owners: Convolution −2128 /
+AvgPool −224 / MaxPool −28 / ReduceSum −1 / GroupConvolution −28 +
+much of PermuteCast −848 / ShapeCast / LayoutCast −168 / Slice /
+Reshape = **the ov_ext int4 K-split decompression + the layout-cast
+tail (mile-4)**; Multiply +253 / AR +1375 / Add −85 = the same
+decompression's fold surface (the reference's decompression REPLACES
+our multiply-heavy dequant chains); MatMul −56 = the surviving
+reference MatMuls (the grouped/1×1 classes the conv route declines —
+fused INTO the decompression). resolve-strided-slice (member 85's
+second site, before 89) remains un-translated but is NOT the Slice
+3109 owner (the decompression is).
+
+### (j.8) The mile-3 gate state + the mile-4 entry points
+
+The mile-3 gate (the IE-exit census matching the dump op-for-op) is
+STILL OPEN — but its shape is now known precisely: the remaining
+census mass is the ov_ext int4 weight-decompression restructure (the
+K-split Conv+AvgPool-sum chains) plus the layout-cast tail, NOT the
+reduce/pooling passes the (j.6) ranking carried. The ranked mile-4
+entry points:
+
+1. **The ov_ext decompression restructure** — find the member that
+   builds the Conv×K/128 + Concat + AvgPool-sum chain from the
+   MatMul+fq-dequant form (candidate sites: the IE MatMul/Conv
+   interfaces + the palletization LUT strategy,
+   NPU40XX/dialect/IE/impl/convert_to_palletization_lut_strategy.cpp —
+   the exit Convs' ui4-quantile weights are its product; the K-split
+   builder is the pin to make, dump-first).
+2. **MoveConcatThroughTranspose** (propagate_transpose.cpp:475-661) —
+   the member-127 stop.
+3. **handle-large-kernels' AvgPool split** (:367/:397) — rides on (1).
+4. **The layout-cast tail** (PermuteCast 848 / ShapeCast 420 /
+   LayoutCast 168 — adjust-layouts + transpose-to-permute-cast, the
+   members after 127).
+5. **resolve-strided-slice** + the identity-pool MaxPool owner (the
+   dump-anchored member pin).
+
+Reproduce:
+
+```
+zeolite vpux-dsie <genai.xml> <genai.bin> docs/data/census/ds-ie-exit.txt
+```
+
+(the walk runs the full pinned pipeline to member 127; the exit
+census is the last completed member's state).
 
 ## (g) Original first-mile characterization (superseded by (c)-(e))
 
