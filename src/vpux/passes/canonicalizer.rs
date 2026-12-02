@@ -1345,6 +1345,37 @@ mod swap_ar_subview {
     }
 }
 
+/// A const's MATERIALIZED value window: (bytes, elem type, element
+/// count) — the raw window for real data, the EXPANDED window for a
+/// symbolic splat (lit_splat_count), bounded by MATERIALIZE_BOUND (a
+/// giant splat fixture declines loudly — the 2026-12-02 OOM class).
+pub(crate) fn materialized_window(
+    ctx: &IrContext,
+    def: OpId,
+) -> Option<(Vec<u8>, crate::vpux::ir::types::ElemType, i64)> {
+    let (bytes, elem) = const_value_window(ctx, def)?;
+    let width = (elem.bit_width() / 8).max(1) as usize;
+    if bytes.is_empty() || bytes.len() % width != 0 {
+        return None;
+    }
+    let count = match ctx.get_attr(def, "lit_splat_count") {
+        Some(Attribute::Int { value, .. }) => *value,
+        _ => (bytes.len() / width) as i64,
+    };
+    if count <= (bytes.len() / width) as i64 {
+        return Some((bytes.to_vec(), elem, count));
+    }
+    // the symbolic splat: expand the single element
+    if count as usize * width > crate::vpux::lit::mlir::MATERIALIZE_BOUND {
+        return None;
+    }
+    let mut out = Vec::with_capacity(count as usize * width);
+    for _ in 0..count {
+        out.extend_from_slice(&bytes[..width]);
+    }
+    Some((out, elem, count))
+}
+
 /// The const-input halves of the fold hooks: the operand is a
 /// const.Declare whose content window rides along; the folded const
 /// carries the same window with the new result type (materializeConstant
@@ -1604,11 +1635,12 @@ fn fold_const_multiply(ctx: &mut IrContext, op: OpId) -> Option<ValueId> {
         return None;
     }
     let out_ty = ctx.value(ctx.op(op).results[0]).ty.clone();
-    // the materialized operand values (base window + Add biases)
+    // the materialized operand values (base window + Add biases; a
+    // symbolic splat expands on demand, bounded)
     let materialize = |def: OpId| -> Option<Vec<f64>> {
-        let (bytes, elem) = const_value_window(ctx, def)?;
+        let (bytes, elem, count) = materialized_window(ctx, def)?;
         let width = (elem.bit_width() / 8).max(1) as usize;
-        if bytes.is_empty() || bytes.len() % width != 0 {
+        if bytes.len() as i64 != count * width as i64 {
             return None;
         }
         let mut vals: Vec<f64> = bytes
@@ -1690,6 +1722,9 @@ fn fold_const_slice(ctx: &mut IrContext, op: OpId) -> Option<ValueId> {
     }
     let src_shape = src_ty.shape.raw();
     let count: i64 = sizes.iter().product();
+    if count < 0 || count as usize * width > crate::vpux::lit::mlir::MATERIALIZE_BOUND {
+        return None;
+    }
     // the materialized window: splat inputs copy (subview.cpp:397-399
     // — `if (input.isSplat()) std::copy_n(...)`), general inputs take
     // the strided gather (bounds-checked; the reference's geometry is
@@ -2953,6 +2988,15 @@ fn transpose_content_bytes(
     let out_perm = out_ty.order.to_permutation();
     let rank = out_shape.len();
     let total: i64 = out_shape.iter().product();
+    // the window must cover the FULL shape (a symbolic splat's 1-elem
+    // window declines — its materialization is bounded elsewhere);
+    // this also bounds the output allocation
+    if total < 0 || bytes.len() as i64 != total * elem_bytes as i64 {
+        return None;
+    }
+    if total as usize * elem_bytes > crate::vpux::lit::mlir::MATERIALIZE_BOUND {
+        return None;
+    }
     let mut out = vec![0u8; total as usize * elem_bytes];
     // PERF (the stage32-zdec9 compile-perf round): the offsets are
     // linear in oidx — maintained incrementally instead of the

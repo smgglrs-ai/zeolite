@@ -400,6 +400,12 @@ impl DimsOrder {
                     d
                 ));
             }
+            // the used-dim table is MAX_NUM_DIMS wide — a deeper
+            // permutation (a rank->8 affine_map alias) declines here
+            // instead of indexing past the table
+            if d.0 as usize >= MAX_NUM_DIMS {
+                return Err(format!("Dim {} is out of DimsOrder permutation range", d));
+            }
             if d.0 as usize >= perm.len() {
                 return Err(format!("Dim {} is out of DimsOrder permutation range", d));
             }

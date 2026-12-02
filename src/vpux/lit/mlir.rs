@@ -516,8 +516,10 @@ fn parse_const_declare(
         };
     let base_ty = parse_type_with_aliases(base_type_text, aliases)?;
 
-    // materialize the dense data as the content window
-    let bytes = dense_to_bytes(dense_inner, &base_ty)?;
+    // materialize the dense data as the content window — SPLATS STAY
+    // SYMBOLIC (one element + the count the splat stands for, on
+    // `lit_splat_count`; see dense_to_bytes)
+    let (bytes, splat_count) = dense_to_bytes(dense_inner, &base_ty)?;
 
     let created = {
         let mut b = OpBuilder::new(ctx);
@@ -525,6 +527,16 @@ fn parse_const_declare(
     };
     ctx.set_attr(created, "content", Attribute::Bytes(bytes.clone()));
     ctx.set_attr(created, "content_bytes", Attribute::Bytes(bytes));
+    if let Some(count) = splat_count {
+        ctx.set_attr(
+            created,
+            "lit_splat_count",
+            Attribute::Int {
+                value: count,
+                width: 64,
+            },
+        );
+    }
     // print fidelity metadata (the printer's raw forms): the base type
     // text + normalized transform list; the dense text prints from the
     // byte window (mlir normalizes element spellings on print)
@@ -683,7 +695,18 @@ fn parse_type_with_aliases(s: &str, aliases: &[(String, String)]) -> Result<NdTy
                     .and_then(|(_, text)| dims_order_from_map_text(text))
             })
             .ok_or_else(|| LitError::Unsupported(format!("layout order: {name}")))?,
-        None => DimsOrder::from_num_dims(shape.len()),
+        None => {
+            // DimsOrder::fromNumDims caps at MAX_NUM_DIMS (dims_order.cpp
+            // validateNumDims) — a deeper fixture declines loudly
+            // (recorded), never panics the harness
+            if shape.len() > crate::vpux::ir::types::MAX_NUM_DIMS {
+                return Err(LitError::Unsupported(format!(
+                    "tensor rank {} exceeds DimsOrder's MAX_NUM_DIMS",
+                    shape.len()
+                )));
+            }
+            DimsOrder::from_num_dims(shape.len())
+        }
     };
     Ok(NdType::new(Shape::new(shape), order, elem, MemoryKind::DDR))
 }
@@ -858,35 +881,54 @@ pub fn print_type(t: &NdType) -> String {
 // dense data <-> bytes
 // ---------------------------------------------------------------------------
 
+/// The hard materialization bound (defense-in-depth behind the
+/// symbolic-splat model): a single const window larger than this is
+/// declined loudly (Unsupported / a fold decline), never silently
+/// capped. The reference keeps such payloads symbolic too — a
+/// `dense<0.0> : tensor<1024x1024x1024xf32>` fixture (4 GiB of f32)
+/// stays a splat attribute, not an allocation.
+pub const MATERIALIZE_BOUND: usize = 16 << 20;
+
 /// Flatten a dense literal (`[[[1], [0]]]` or splat `2.0`) to the
-/// little-endian byte window of `ty` (splats EXPANDED to the full
-/// element count — the payload the const-folding paths read).
-fn dense_to_bytes(inner: &str, ty: &NdType) -> Result<Vec<u8>, LitError> {
+/// little-endian byte window of `ty`. SPLATS STAY SYMBOLIC: the
+/// window carries ONE element and `Ok((bytes, Some(count)))` reports
+/// the element count the splat stands for (the 2026-12-02 OOM: the
+/// eager expansion of a giant splat fixture allocated 4 GiB in one
+/// `push_elem_bytes` loop and killed the host; the reference's
+/// ContentAttr keeps splats lazy — `isSplat()`/`getSplatValue` never
+/// touch the payload). Nested-list payloads are real data and
+/// materialize in full, bounded by MATERIALIZE_BOUND.
+fn dense_to_bytes(inner: &str, ty: &NdType) -> Result<(Vec<u8>, Option<i64>), LitError> {
     let inner = inner.trim();
-    let total = ty.num_elements().max(0) as usize;
+    let total = ty.num_elements().max(0);
     let is_splat = !inner.starts_with('[');
     let mut out = Vec::new();
-    let count = if is_splat { total } else { 0 };
     if is_splat {
-        for _ in 0..count {
-            push_elem_bytes(inner, ty, &mut out)?;
-        }
-        return Ok(out);
+        push_elem_bytes(inner, ty, &mut out)?;
+        return Ok((out, Some(total)));
     }
     // nested list: flatten
     let mut flat = Vec::new();
     flatten_dense(inner, &mut flat)?;
-    if flat.len() != total {
+    if flat.len() as i64 != total {
         return Err(LitError::Malformed(format!(
             "dense element count {} != tensor total {}",
             flat.len(),
             total
         )));
     }
+    let width = (ty.elem_type.bit_width() / 8).max(1) as usize;
+    if total as usize * width > MATERIALIZE_BOUND {
+        return Err(LitError::Unsupported(format!(
+            "dense payload {} elements exceeds the {}-MiB materialization bound",
+            total,
+            MATERIALIZE_BOUND >> 20
+        )));
+    }
     for e in flat {
         push_elem_bytes(&e, ty, &mut out)?;
     }
-    Ok(out)
+    Ok((out, None))
 }
 
 fn flatten_dense(s: &str, out: &mut Vec<String>) -> Result<(), LitError> {
@@ -1077,8 +1119,11 @@ fn bytes_to_dense(bytes: &[u8], ty: &NdType) -> String {
         let b = &bytes[i * w..(i + 1) * w];
         elems.push(elem_to_text(b, ty.elem_type));
     }
-    // splat collapse: the reference prints splats unbracketed
-    if elems.len() > 1 && elems.windows(2).all(|w| w[0] == w[1]) {
+    // splat collapse: the reference prints splats unbracketed — and a
+    // SYMBOLIC splat window (one element standing for the count on
+    // lit_splat_count) prints the same form; a genuinely-1-element
+    // tensor is also a splat in mlir's model (dense<5>)
+    if !elems.is_empty() && elems.windows(2).all(|w| w[0] == w[1]) {
         return elems[0].clone();
     }
     let dims: Vec<i64> = ty.shape.raw().to_vec();
@@ -1155,8 +1200,11 @@ fn nest(elems: &[String], dims: &[i64]) -> String {
     let mut parts = Vec::new();
     let mut i = 0;
     while i < elems.len() {
-        parts.push(nest(&elems[i..i + chunk], &dims[1..]));
-        i += chunk;
+        // defensive: a short window (a transform chain's intermediate
+        // shape) nests the elements it has — never panics
+        let end = (i + chunk).min(elems.len());
+        parts.push(nest(&elems[i..end], &dims[1..]));
+        i = end;
     }
     format!("[{}]", parts.join(", "))
 }
@@ -1469,7 +1517,12 @@ pub fn print_split(split: &LitSplit) -> String {
             "func.func @{}({}) -> {} {{",
             sym,
             args.join(", "),
-            ret_tys.join(", ")
+            // mlir wraps multi-result signatures in parens
+            if ret_tys.len() > 1 {
+                format!("({})", ret_tys.join(", "))
+            } else {
+                ret_tys.join(", ")
+            }
         );
         // SSA renumbering in program order (MLIR printer semantics)
         let mut names: HashMap<ValueId, String> = HashMap::new();
