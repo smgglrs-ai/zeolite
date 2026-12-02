@@ -223,17 +223,25 @@ def classify_passes():
 def our_modeled_ops():
     """Op names our code references, per dialect: every
     OpName::new("Dialect", "Name") (and the const-fn spellings) in
-    src/vpux. This is the MODELED set — an op referenced anywhere in
+    src/vpux, PLUS the generated dialect tables' registration forms
+    (stage39-opsvpu: vpux_op_def! / vpu_op_interface! — the registry
+    vocabulary; OPSIE RECONCILE: add the IE generator's form here when
+    it lands). This is the MODELED set — an op referenced anywhere in
     the translation (matched, created, or imported) — an upper bound on
     'translated', stated as such in the report."""
     modeled = {}
     pat = re.compile(r'OpName::new\("(\w+)",\s*"(\w+)"\)')
+    # the generated-table registration forms; the mnemonic may carry
+    # dots (NCE.Convolution) which \w+ would miss. NOTE: no trailing
+    # ')' — these macro invocations carry the td/cpp/traits after the
+    # name (unlike the complete OpName::new(...) calls above)
+    gen_pat = re.compile(r'(?:vpux_op_def|vpu_op_interface)!\("(\w+)",\s*"([\w.]+)"')
     for dirpath, _dirs, files in os.walk(SRC_VPUX):
         for fn in files:
             if not fn.endswith(".rs"):
                 continue
             text = open(os.path.join(dirpath, fn), errors="replace").read()
-            for m in pat.finditer(text):
+            for m in list(pat.finditer(text)) + list(gen_pat.finditer(text)):
                 # dialect spelling is normalized to the tablegen prefix
                 # (we write "const", the .td defs are Const_*)
                 modeled.setdefault(m.group(1).lower(), set()).add(m.group(2))
