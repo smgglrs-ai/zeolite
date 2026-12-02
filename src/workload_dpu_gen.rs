@@ -751,6 +751,11 @@ pub struct DpuTaskCfg {
     /// Pinned legacy tail (0x401 for the golden conv; see the derivation
     /// doc's residue table).
     pub deprecated_pad: u64,
+    /// GQA17: workload_odu_auto_upd (dpu_cfg bit 8) — the VPUIPDPU
+    /// dpu_variant_rewriter's isLastVariant (dpu_variant_rewriter.cpp
+    /// :69: variantCount > 1 && this is the group's LAST variant; the
+    /// golden gqa's split pair sets it on the second).
+    pub is_last_variant: bool,
     /// Next variant's CMX slot (None = terminate the chain).
     pub next_variant_addr: Option<u64>,
 }
@@ -1065,10 +1070,11 @@ pub fn gen_conv_variant(
     // variant pointer under the preemption workaround encoding
     // (#E-97614, relocation_functions.hpp:115-135: v = (addr & 0x1FFFFF)
     // >> 5; (v & ~1) << 16 | (v & 1) << 14). workload_odu_auto_upd
-    // (bit 8) stays 0 — the golden AND the real compiler's 9-variant
-    // slab chain all carry bit 8 = 0.
+    // (bit 8) = isLastVariant (variantCount > 1 && the group's last —
+    // dpu_variant_rewriter.cpp:69, the split pair's second carries it).
     let own_v = ((own_addr & 0x1F_FFFF) >> 5) as u32;
-    r.dpu_cfg = 0x43 | ((own_v & 0xFFFE) << 16) | ((own_v & 1) << 14);
+    r.dpu_cfg =
+        0x43 | ((cfg.is_last_variant as u32) << 8) | ((own_v & 0xFFFE) << 16) | ((own_v & 1) << 14);
     // te_beg and te_end = the SLAB's output extents (inclusive):
     // y = slab out_h-1, x = out_w-1, z = the workload's channel window
     // end - 1 — SLAB-LOCAL coordinates inside the slab's own ODU
@@ -1571,6 +1577,10 @@ pub fn build_dpu_blob_gen_data(
                 wait_mask_lo: wait_mask,
                 post_mask_lo: post_mask,
                 deprecated_pad: reduce_wait_mask(wait_mask),
+                // GQA17 note: the standalone-blob emitters keep bit 8 = 0
+                // (their oracle-pinned forms; the vpux path derives
+                // isLastVariant from the group shape)
+                is_last_variant: false,
                 next_variant_addr: if chain && k + 1 < t {
                     Some(plans[0].variant_addr + slot_off(var_slot + 1))
                 } else {
@@ -2437,6 +2447,7 @@ mod tests {
             post_mask_lo: 0x10, // b4: conv done
             deprecated_pad: 0x401,
             next_variant_addr: None,
+            is_last_variant: false,
         };
         let inv = gen_conv_invariant(&spec, &plan, &task, &spec.tiles()[0]);
         let var = gen_conv_variant(&spec, &plan, &task, &spec.tiles()[0]);
@@ -2468,6 +2479,7 @@ mod tests {
             post_mask_lo: 0x10,
             deprecated_pad: 0x401,
             next_variant_addr: None,
+            is_last_variant: false,
         };
         let inv = gen_conv_invariant(&spec, &plan, &task, &spec.tiles()[0]);
         let var = gen_conv_variant(&spec, &plan, &task, &spec.tiles()[0]);
@@ -2501,6 +2513,7 @@ mod tests {
             post_mask_lo: 0x4,
             deprecated_pad: 0x401,
             next_variant_addr: None,
+            is_last_variant: false,
         };
         let noop_inv = gen_conv_invariant(&spec, &plan, &task, &spec.tiles()[0]);
         spec.post_op = DpuPostOp::Relu;
@@ -2704,6 +2717,7 @@ mod tests {
             post_mask_lo: 0x8,
             deprecated_pad: 0x201,
             next_variant_addr: None,
+            is_last_variant: false,
         };
         let inv1 = gen_conv_invariant(&tall, &plan, &mk(1), &tiles[1]);
         let r = &inv1.registers;
@@ -2773,6 +2787,7 @@ mod tests {
             post_mask_lo: 0x4,
             deprecated_pad: 0x401,
             next_variant_addr: None,
+            is_last_variant: false,
         };
         let inv = gen_conv_invariant(&spec, &plan, &task, &spec.tiles()[0]);
         let r = &inv.registers;
@@ -3034,6 +3049,7 @@ mod tests {
                 post_mask_lo: 0x4,
                 deprecated_pad: 0x401,
                 next_variant_addr: None,
+                is_last_variant: false,
             };
             gen_conv_invariant(&spec, &plan, &task, &spec.tiles()[0]).registers
         };
@@ -3244,6 +3260,7 @@ mod maxpool_tests {
                 post_mask_lo: 2,
                 deprecated_pad: 0x401,
                 next_variant_addr: None,
+                is_last_variant: false,
             };
             gen_conv_invariant(s, &plan, &task, &s.tiles()[0])
         };
@@ -3301,6 +3318,7 @@ mod maxpool_tests {
             post_mask_lo: 2,
             deprecated_pad: 0x401,
             next_variant_addr: None,
+            is_last_variant: false,
         };
         let var = gen_conv_variant(&pool, &plan, &task, &pool.tiles()[0]);
         let vb = unsafe { std::slice::from_raw_parts(&var as *const _ as *const u8, 224) };

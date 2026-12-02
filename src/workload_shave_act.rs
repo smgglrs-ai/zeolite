@@ -2118,6 +2118,7 @@ pub fn build_ffn_blob(layers: &[FfnLayer], cfg: &FfnConfig) -> Vec<u8> {
                         wait_mask_lo: wait_mask as u64,
                         post_mask_lo: post_mask as u64,
                         deprecated_pad: reduce_wait_mask(wait_mask),
+                        is_last_variant: false,
                         next_variant_addr: if f + 1 < chain_len {
                             Some(variant_base + slot_off(var_slot + 1))
                         } else {
@@ -2159,6 +2160,7 @@ pub fn build_ffn_blob(layers: &[FfnLayer], cfg: &FfnConfig) -> Vec<u8> {
                         post_mask_lo: post_mask as u64,
                         deprecated_pad: reduce_wait_mask(wait_mask),
                         next_variant_addr: None,
+                        is_last_variant: false,
                     };
                     let inv_addr = invariant_base + 352 * inv_idx as u64;
                     let (a_addr, b_addr) = (plans[j].out_p[0], plans[j].out_p[1]);
@@ -2196,6 +2198,7 @@ pub fn build_ffn_blob(layers: &[FfnLayer], cfg: &FfnConfig) -> Vec<u8> {
                     wait_mask_lo: wait_mask as u64,
                     post_mask_lo: post_mask as u64,
                     deprecated_pad: reduce_wait_mask(wait_mask),
+                    is_last_variant: false,
                     next_variant_addr: if p + 1 < chain_len {
                         Some(variant_base + slot_off(var_slot + 1))
                     } else {
@@ -2223,6 +2226,7 @@ pub fn build_ffn_blob(layers: &[FfnLayer], cfg: &FfnConfig) -> Vec<u8> {
                     post_mask_lo: post_mask as u64,
                     deprecated_pad: reduce_wait_mask(wait_mask),
                     next_variant_addr: None,
+                    is_last_variant: false,
                 };
                 let inv_addr = invariant_base + 352 * inv_idx as u64;
                 let a_addr = plans[j].partials[0].odu_out_addr;

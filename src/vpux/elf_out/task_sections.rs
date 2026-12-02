@@ -662,6 +662,18 @@ struct DmaTaskFields {
     src_stride2: u32,
     dst_dim2: u32,
     dst_stride2: u32,
+    /// GQA17: the FOURTH transaction dim — the dims_3_5/strides_3_5
+    /// words (vpu_dma_hw_40xx.h DmaDescriptor +128..+168): the
+    /// scatter-updates DMAs' 4-D dst patterns (dim_size_src_3 @+128,
+    /// dim_size_dst_3 @+132, stride_src_3 @+144, stride_dst_3 @+148,
+    /// the same minus-one count encoding — the golden gqa desc 0/1:
+    /// dst [w=2, 2@128, 64@2, 4@256] -> dims_3_5[+132]=3,
+    /// strides_3_5[+148]=0x100; the corpus never exceeds 4 dims, the
+    /// reference's dim-4/5 words stay 0 with it).
+    src_dim3: u32,
+    src_stride3: u32,
+    dst_dim3: u32,
+    dst_stride3: u32,
     /// The DST side's innermost contiguous bytes (width_dst —
     /// dma_width_dst, differing from the src width on strided forms).
     width_dst: u32,
@@ -878,6 +890,14 @@ fn compose_dma_task(ctx: &IrContext, f: &DmaTaskFields) -> ([u8; 224], AddrSymbo
     b[116..120].copy_from_slice(&dst_dim2.to_le_bytes());
     b[120..124].copy_from_slice(&f.src_stride2.to_le_bytes());
     b[124..128].copy_from_slice(&f.dst_stride2.to_le_bytes());
+    // GQA17: the FOURTH dim — dims_3_5 (+128/+132) + strides_3_5
+    // (+144/+148), the same minus-one count encoding
+    let src_dim3 = if f.src_dim3 > 0 { f.src_dim3 - 1 } else { 0 };
+    let dst_dim3 = if f.dst_dim3 > 0 { f.dst_dim3 - 1 } else { 0 };
+    b[128..132].copy_from_slice(&src_dim3.to_le_bytes());
+    b[132..136].copy_from_slice(&dst_dim3.to_le_bytes());
+    b[144..148].copy_from_slice(&f.src_stride3.to_le_bytes());
+    b[148..152].copy_from_slice(&f.dst_stride3.to_le_bytes());
     // setGatherMode (NPU40XX/dialect/NPUReg40XX/composers/
     // dma_composer.cpp:120-157) — the GatherDMA list form, applied
     // AFTER the transaction words (the reference's compose order):
@@ -963,35 +983,32 @@ fn out_of_order_flags(ctx: &IrContext, dma_tasks: &[OpId]) -> Vec<bool> {
         } else {
             1
         }];
-        // the input window — only DIRECTLY buffer-typed inputs are
-        // overlap-checkable (dma_out_of_order_optimization.cpp:141-147:
-        // `inputOperand.getDefiningOp<VPURT::DeclareBufferOp>()` — the
-        // DIRECT defining op; a view chain / an NNDMA result / a const
-        // is NOT walked, the task goes OOO unconditionally). Our
-        // substrate's DeclareBuffer equivalents: the StaticAlloc /
-        // DeclareBuffer forms themselves, not the views over them —
-        // the zdec2 pv-table loads ([30]/[32], ConcatView-defined
-        // over the staging NNDMA) are the golden's OOO form
-        let src_direct_buffer = matches!(
-            ctx.value(src).def,
-            ValueDef::OpResult { op, .. }
-                if matches!(
-                    (&ctx.op(op).name.dialect[..], &ctx.op(op).name.op[..]),
-                    ("VPUIP", "StaticAlloc") | ("VPURT", "DeclareBuffer")
-                )
-        );
+        // the input window — GQA17: the reference overlap-checks the
+        // input's resolved window WHATEVER the memory (the golden gqa
+        // keeps the pad_filter NNDMA IN-ORDER: its CMX window
+        // [0x40218900,+1024) overlaps the memperm PermuteDMA's output
+        // [0x40218c40,+1024) two tasks back on the channel-1 queue —
+        // a CMX-vs-CMX overlap the DDR-only form could never see).
+        // The window resolves through the view/producer chains
+        // (resolve_addr's arms — the same resolution the descriptor
+        // addresses use); an unresolvable input stays OOO.
+        // ZDEC2 RECONCILE: the zdec17 direct-DeclareBuffer gate was
+        // the corpus-narrow form (the zdec2 pv-table loads' ConcatView
+        // chains resolve to windows that do NOT overlap their queue
+        // predecessors — they stay OOO under the walk too; the gate
+        // is subsumed by the resolved-window check).
         let in_win = match resolve_addr(ctx, src) {
-            AddrSymbol::Reloc { symbol, addend }
-                if symbol == "buffer.DDR.0" && src_direct_buffer =>
-            {
+            AddrSymbol::Reloc { symbol, addend } if symbol == "buffer.DDR.0" => {
                 Some((addend, addend + value_byte_size(ctx, src) as i64))
             }
+            AddrSymbol::Direct(a) => Some((a as i64, a as i64 + value_byte_size(ctx, src) as i64)),
             _ => None,
         };
         let out_win = match resolve_addr(ctx, dst) {
             AddrSymbol::Reloc { addend, .. } => {
                 Some((addend, addend + value_byte_size(ctx, dst) as i64))
             }
+            AddrSymbol::Direct(a) => Some((a as i64, a as i64 + value_byte_size(ctx, dst) as i64)),
             _ => None,
         };
         let prev = last_outputs.get(&key).cloned().unwrap_or_default();
@@ -1245,6 +1262,10 @@ pub fn emit_task_sections(ctx: &IrContext) -> Result<TaskSections, String> {
                     src_stride2: 0,
                     dst_dim2: 0,
                     dst_stride2: 0,
+                    src_dim3: 0,
+                    src_stride3: 0,
+                    dst_dim3: 0,
+                    dst_stride3: 0,
                     wait,
                     update,
                     src: ctx.op(inner).operands[0],
@@ -1344,6 +1365,25 @@ pub fn emit_task_sections(ctx: &IrContext) -> Result<TaskSections, String> {
                 };
                 let (sc2, ss2) = (count2(&sdims), line2(&sstrides, &sdims));
                 let (dc2, ds2) = (count2(&ddims), line2(&dstrides, &ddims));
+                // GQA17: the FOURTH dim — getDMATransactionConfigFrom
+                // Transaction's config[3] (the pattern's fourth-from-inner
+                // dim, stride = the third-from-inner stride)
+                let count3 = |d: &[u64]| {
+                    if d.len() > 3 {
+                        d[d.len() - 4] as u32
+                    } else {
+                        0
+                    }
+                };
+                let line3 = |s: &[u64], d: &[u64]| {
+                    if d.len() > 3 {
+                        s[s.len() - 3] as u32
+                    } else {
+                        0
+                    }
+                };
+                let (sc3, ss3) = (count3(&sdims), line3(&sstrides, &sdims));
+                let (dc3, ds3) = (count3(&ddims), line3(&dstrides, &ddims));
                 // setDMAConversionMode (dma_composer.cpp:33-51): a
                 // cross-type non-quantized FLOAT transfer with F32 src
                 // and F16 dst carries DMA_DATA_CONV_FP32_FP16 (the dst
@@ -1392,6 +1432,10 @@ pub fn emit_task_sections(ctx: &IrContext) -> Result<TaskSections, String> {
                     src_stride2: ss2,
                     dst_dim2: dc2,
                     dst_stride2: ds2,
+                    src_dim3: sc3,
+                    src_stride3: ss3,
+                    dst_dim3: dc3,
+                    dst_stride3: ds3,
                     wait,
                     update,
                     src,
@@ -1660,17 +1704,6 @@ pub fn emit_task_sections(ctx: &IrContext) -> Result<TaskSections, String> {
         .find(|l| l.list == 1)
         .map(|l| l.data.len() / 224)
         .unwrap_or(0);
-    let (mi, mi_relas) = compose_mapped_inference(
-        ddr_count,
-        cmx_count,
-        n_dpu,
-        n_shv,
-        n_barriers,
-        work_items.len() / 64,
-        n_bootstrap_wi,
-        n_bootstrap_barriers,
-    );
-    let nnrt = compose_nnrt_config(n_shv > 0);
 
     // task.shave.range.0.0 + task.shave.invocation.0.0 — one entry per
     // SW.Kernel task, in task order (the compute-task collection the
@@ -1730,6 +1763,22 @@ pub fn emit_task_sections(ctx: &IrContext) -> Result<TaskSections, String> {
         .collect();
     let (dpu_invariants, dpu_invariant_relas, dpu_variants, dpu_variant_relas, _constant_data) =
         emit_dpu_tasks(ctx, &nce_tasks, &locations)?;
+
+    // GQA17: the mapped inference composes AFTER the DPU serialization —
+    // the variants list count is the flat FIFO variant count (one per
+    // DPUTask), not the NCE-task count
+    let (mi, mi_relas) = compose_mapped_inference(
+        ddr_count,
+        cmx_count,
+        n_dpu,
+        dpu_variants.len() / 224,
+        n_shv,
+        n_barriers,
+        work_items.len() / 64,
+        n_bootstrap_wi,
+        n_bootstrap_barriers,
+    );
+    let nnrt = compose_nnrt_config(n_shv > 0);
 
     Ok(TaskSections {
         dma_lists,
@@ -1933,6 +1982,34 @@ fn emit_dpu_tasks(
         }
         flat_variants.extend_from_slice(vs);
     }
+    // GQA17: the DPU enqueue runs — per queue, the maximal consecutive
+    // same-enqueueBarrier groups over the NCE tasks (the work-item
+    // model's WiRun grouping; the variant taskLink chains follow it)
+    let run_of_parents: Vec<usize> = {
+        let enq_of = |t: OpId| -> Option<i64> {
+            ctx.get_attr(t, crate::vpux::backend::vpurt::TASK_ENQUEUE_BARRIER)
+                .and_then(|a| a.as_int())
+        };
+        let mut run_of_task: Vec<usize> = Vec::with_capacity(nce_tasks.len());
+        let mut cur_run = 0usize;
+        let mut prev: Option<Option<i64>> = None;
+        for &t in nce_tasks {
+            let bar = enq_of(t);
+            if let Some(p) = prev {
+                if p != bar {
+                    cur_run += 1;
+                }
+            }
+            run_of_task.push(cur_run);
+            prev = Some(bar);
+        }
+        let run_idx_of: std::collections::HashMap<OpId, usize> =
+            nce_tasks.iter().copied().zip(run_of_task).collect();
+        flat_variant_parents
+            .iter()
+            .map(|&p| run_idx_of.get(&p).copied().unwrap_or(0))
+            .collect()
+    };
     let total_variants = flat_variants.len();
     for (idx, &t) in nce_tasks.iter().enumerate() {
         let inner = inner_op(ctx, t);
@@ -2206,6 +2283,10 @@ fn emit_dpu_tasks(
                 // mnist-12: inv0 waits id 6 -> 0x4001, inv1 -> 0x2001, inv2
                 // -> 0x1001, inv3 -> 0x801, inv4 -> 0x401)
                 deprecated_pad: reduce_wait_mask(wait_lo),
+                // GQA17: workload_odu_auto_upd (dpu_cfg bit 8) —
+                // isLastVariant (variantCount > 1 && the group's last,
+                // dpu_variant_rewriter.cpp:69)
+                is_last_variant: n_wl > 1 && vi + 1 == n_wl,
                 // THE VARIANT CHAIN (dpu_variant_rewriter.cpp:68-70 +
                 // VPUMI40XX2VPUASM dpu_variant_rewriter.cpp:19-30): the
                 // variant's NextLink (the previousTask chain the VPUMI40XX
@@ -2805,6 +2886,12 @@ fn compose_mapped_inference(
     ddr_count: usize,
     cmx_count: usize,
     n_dpu: usize,
+    // GQA17: the DPU VARIANT count — the flat FIFO variant list's
+    // length (one per DPUTask workload, CorrectNCEWorkloads' channel
+    // split gives a task TWO), NOT the NCE-task count the invariant
+    // list carries (mapped_inference_rewriter's
+    // dpuVariantTasks.size() vs dpuInvariantTasks.size()).
+    n_dpu_var: usize,
     n_shv: usize,
     n_barriers: usize,
     n_work_items: usize,
@@ -2841,7 +2928,7 @@ fn compose_mapped_inference(
     list_ref(0x40, ddr_count, "task.dma.0.0", &mut relas);
     list_ref(0x130, cmx_count, "task.dma.0.1", &mut relas);
     list_ref(0x220, n_dpu, "task.dpu.invariant.0.0", &mut relas);
-    list_ref(0x310, n_dpu, "task.dpu.variant.0.0", &mut relas);
+    list_ref(0x310, n_dpu_var, "task.dpu.variant.0.0", &mut relas);
     list_ref(0x400, n_shv, "task.shave.range.0.0", &mut relas);
     list_ref(0x4F0, n_shv, "task.shave.invocation.0.0", &mut relas);
     // barrier_configs (+0x608) -> program.managedBarrier
@@ -2982,6 +3069,10 @@ mod tests {
             src_stride2: 0,
             dst_dim2: 0,
             dst_stride2: 0,
+            src_dim3: 0,
+            src_stride3: 0,
+            dst_dim3: 0,
+            dst_stride3: 0,
             wait: vec![],
             update: vec![],
             src: ValueId(0),
@@ -2996,7 +3087,7 @@ mod tests {
 
     #[test]
     fn mapped_inference_layout_pins() {
-        let (mi, relas) = compose_mapped_inference(6, 1, 0, 1, 4, 3, 2, 4);
+        let (mi, relas) = compose_mapped_inference(6, 1, 0, 1, 1, 4, 3, 2, 4);
         assert_eq!(mi.len(), 2432);
         // the rope golden's form: ver, counts, the list counts
         assert_eq!(u32::from_le_bytes(mi[0..4].try_into().unwrap()), 0xB0004);

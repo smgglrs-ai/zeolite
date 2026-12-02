@@ -378,6 +378,7 @@ pub fn build_decode_blob(spec: &DecodeWindowSpec) -> Vec<u8> {
             post_mask_lo: if layer == 0 { 1u64 << b_k } else { 1u64 << b_v },
             deprecated_pad: reduce_wait_mask(1u64 << b_in),
             next_variant_addr: None,
+            is_last_variant: false,
         };
         let plan = DpuCmxPlan {
             invariant_addr: invariant_base,
