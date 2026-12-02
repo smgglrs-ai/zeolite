@@ -291,17 +291,21 @@ fn parse_stmt(
     ssa_map: &mut HashMap<String, ValueId>,
     aliases: &[(String, String)],
 ) -> Result<(), LitError> {
-    // return %x : T
+    // return %x : T   |   return %x, %y : T, T
     if let Some(rest) = stmt.strip_prefix("return ") {
         let rest = rest.trim();
-        let (name, _ty) = rest
+        let (names, _ty) = rest
             .split_once(':')
             .ok_or_else(|| LitError::Malformed(format!("return: {rest}")))?;
-        let v = *ssa_map
-            .get(name.trim().trim_start_matches('%'))
-            .ok_or_else(|| LitError::Malformed(format!("unknown ssa {}", name.trim())))?;
+        let mut vals = Vec::new();
+        for name in names.split(',') {
+            let v = *ssa_map
+                .get(name.trim().trim_start_matches('%'))
+                .ok_or_else(|| LitError::Malformed(format!("unknown ssa {}", name.trim())))?;
+            vals.push(v);
+        }
         let mut b = OpBuilder::new(ctx);
-        b.create(OpName::new("func", "return"), vec![v], vec![], body);
+        b.create(OpName::new("func", "return"), vals, vec![], body);
         return Ok(());
     }
     // %res = ...
@@ -401,6 +405,34 @@ fn parse_stmt(
                 // the array-of-arrays storage form the passes read
                 // (StrArray of comma-joined groups)
                 nested_int_array_to_str_array(&v).unwrap_or(v)
+            } else if k == "static_offsets" {
+                // the per-input offset rows FLATTENED (the substrate
+                // form concat_offsets_attr re-rows by rank)
+                flatten_nested_int_array(&v).unwrap_or(v)
+            } else if k == "operandSegmentSizes" {
+                // `array<i32: 1, 0, 1>` -> IntArray (the variadic
+                // segment encoding; the pass side reads the IntArray)
+                if let Attribute::Opaque(text) = &v {
+                    if let Some(seg) = text
+                        .trim()
+                        .strip_prefix("array<i32:")
+                        .and_then(|r| r.strip_suffix('>'))
+                        .map(|inner| {
+                            inner
+                                .split(',')
+                                .map(|e| e.trim().parse::<i64>())
+                                .collect::<Result<Vec<_>, _>>()
+                                .ok()
+                        })
+                        .flatten()
+                    {
+                        Attribute::IntArray(seg)
+                    } else {
+                        v
+                    }
+                } else {
+                    v
+                }
             } else {
                 v
             };
@@ -1016,11 +1048,31 @@ fn fmt_f64(v: f64) -> String {
     )
 }
 
+/// The mlir FLOAT-ATTR spelling (AsmPrinter::printFloat): the %.6e
+/// scientific form when it round-trips exactly, else the shortest
+/// round-trip decimal with a capital-E exponent (`1.0013580322265625E-5`
+/// — the f64 the f32 eps widens to). Dense ELEMENTS keep fmt_f64
+/// (DenseElementsAttr's own printer).
+fn fmt_f64_attr(v: f64) -> String {
+    let sci = fmt_f64(v);
+    if sci.parse::<f64>().map(|p| p == v).unwrap_or(false) {
+        return sci;
+    }
+    let s = format!("{:e}", v); // "1.0013580322265625e-5"
+    s.replace('e', "E")
+}
+
 /// Print a byte window as a dense literal nested by `ty`'s shape.
 fn bytes_to_dense(bytes: &[u8], ty: &NdType) -> String {
-    let total = ty.num_elements().max(0) as usize;
-    let mut elems = Vec::with_capacity(total);
     let w = (ty.elem_type.bit_width() / 8).max(1) as usize;
+    // defensive: a window shorter than the type's element count
+    // (a transform chain mid-materialization) prints the elements it
+    // has — never panics
+    let total = ty
+        .num_elements()
+        .max(0)
+        .min(if w == 0 { 0 } else { (bytes.len() / w) as i64 }) as usize;
+    let mut elems = Vec::with_capacity(total);
     for i in 0..total {
         let b = &bytes[i * w..(i + 1) * w];
         elems.push(elem_to_text(b, ty.elem_type));
@@ -1123,9 +1175,14 @@ fn parse_attr_dict(s: &str) -> Result<Vec<(String, Attribute)>, LitError> {
         if part.is_empty() {
             continue;
         }
-        let (k, v) = part
-            .split_once('=')
-            .ok_or_else(|| LitError::Malformed(format!("attr: {part}")))?;
+        let (k, v) = match part.split_once('=') {
+            Some(kv) => (kv.0.trim().to_string(), kv.1.trim()),
+            // a bare name is mlir's UnitAttr (prints back bare)
+            None => {
+                out.push((part.trim().to_string(), Attribute::Opaque("unit".into())));
+                continue;
+            }
+        };
         let k = k.trim().to_string();
         let v = v.trim();
         let attr: Option<Attribute> = if v == "true" {
@@ -1190,6 +1247,24 @@ fn nested_int_array_to_str_array(v: &Attribute) -> Option<Attribute> {
     Some(Attribute::StrArray(groups))
 }
 
+/// `[[0, 0, 0], [1, 0, 0]]` -> the flat IntArray [0, 0, 0, 1, 0, 0]
+/// (the substrate's static_offsets form). Non-integer rows decline.
+fn flatten_nested_int_array(v: &Attribute) -> Option<Attribute> {
+    let Attribute::Opaque(text) = v else {
+        return None;
+    };
+    let t = text.trim();
+    let inner = t.strip_prefix('[')?.strip_suffix(']')?;
+    let mut flat = Vec::new();
+    for g in split_commas(inner).ok()? {
+        let g = g.trim().strip_prefix('[')?.strip_suffix(']')?;
+        for e in split_commas(g).ok()? {
+            flat.push(e.trim().parse::<i64>().ok()?);
+        }
+    }
+    Some(Attribute::IntArray(flat))
+}
+
 /// pretty-print key -> substrate storage key (the passes' attr names).
 fn storage_key(pretty: &str) -> String {
     match pretty {
@@ -1219,7 +1294,7 @@ fn print_attr_value(op: &crate::vpux::ir::OpData, key: &str, a: &Attribute) -> O
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
-        Attribute::Float(f) => fmt_f64(*f),
+        Attribute::Float(f) => format!("{} : f64", fmt_f64_attr(*f)),
         Attribute::StrArray(items) => {
             // the dim_mapping storage form: groups as comma-joined
             // strings -> '[[0], [1], [2], [2, 3]]'
@@ -1238,7 +1313,13 @@ fn print_attr_value(op: &crate::vpux::ir::OpData, key: &str, a: &Attribute) -> O
                     .join(", ")
             )
         }
-        Attribute::Opaque(raw) => raw.clone(),
+        Attribute::Opaque(raw) => {
+            if raw == "unit" {
+                // the UnitAttr: prints as the bare key
+                return Some(String::new());
+            }
+            raw.clone()
+        }
         Attribute::Bytes(_) => {
             // const content attrs are printed by the const.Declare arm
             return None;
@@ -1467,6 +1548,17 @@ pub fn print_split(split: &LitSplit) -> String {
                 if k.starts_with("lit_") || k == "content" || k == "content_bytes" {
                     continue;
                 }
+                // default-valued attrs are OMITTED from the printed
+                // dict (mlir's elide behavior): IE.RMS's eps_mode
+                // defaults to ADD (IE/ops/layer_norm.td
+                // DefaultValuedAttr)
+                if k == "eps_mode" && ctx.op(op).name == OpName::new("IE", "RMS") {
+                    if let Attribute::Opaque(t) = v {
+                        if t.contains("ADD") {
+                            continue;
+                        }
+                    }
+                }
                 // Transpose order -> affine_map alias
                 if k == "order" && ctx.op(op).name == OpName::new("IE", "Transpose") {
                     if let Attribute::IntArray(perm) = v {
@@ -1484,8 +1576,51 @@ pub fn print_split(split: &LitSplit) -> String {
                         continue;
                     }
                 }
+                // operandSegmentSizes prints in the mlir pretty form
+                // `array<i32: 1, 0, 1>` (the variadic-segment encoding)
+                if k == "operandSegmentSizes" {
+                    if let Attribute::IntArray(seg) = v {
+                        let items: Vec<String> = seg.iter().map(|s| s.to_string()).collect();
+                        attr_parts.push(format!(
+                            "operandSegmentSizes = array<i32: {}>",
+                            items.join(", ")
+                        ));
+                        continue;
+                    }
+                }
+                // IE.Concat's per-input offset rows print nested
+                // (static_offsets = [[..], [..]], one row per operand)
+                if k == "static_offsets"
+                    && ctx.op(op).name == OpName::new("IE", "Concat")
+                    && ctx.op(op).operands.len() > 1
+                {
+                    if let Attribute::IntArray(flat) = v {
+                        let row = flat.len() / ctx.op(op).operands.len();
+                        if row * ctx.op(op).operands.len() == flat.len() && row > 0 {
+                            let rows: Vec<String> = flat
+                                .chunks(row)
+                                .map(|r| {
+                                    format!(
+                                        "[{}]",
+                                        r.iter()
+                                            .map(|i| i.to_string())
+                                            .collect::<Vec<_>>()
+                                            .join(", ")
+                                    )
+                                })
+                                .collect();
+                            attr_parts.push(format!("static_offsets = [{}]", rows.join(", ")));
+                            continue;
+                        }
+                    }
+                }
                 if let Some(txt) = print_attr_value(ctx.op(op), k, v) {
-                    attr_parts.push(format!("{} = {}", pretty_key(k), txt));
+                    if txt.is_empty() {
+                        // the UnitAttr prints bare
+                        attr_parts.push(pretty_key(k));
+                    } else {
+                        attr_parts.push(format!("{} = {}", pretty_key(k), txt));
+                    }
                 }
             }
             let attr_s = if attr_parts.is_empty() {

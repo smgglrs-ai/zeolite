@@ -481,7 +481,7 @@ fn create_rms_op(
     ctx.set_attr(
         rms,
         "eps_mode",
-        Attribute::Opaque(format!("Enum(\"{eps_mode}\")")),
+        Attribute::Opaque(format!("#IE.eps_mode<{eps_mode}>")),
     );
     rms
 }

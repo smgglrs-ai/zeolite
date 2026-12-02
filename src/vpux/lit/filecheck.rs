@@ -199,8 +199,11 @@ pub fn compile(pattern: &str, literal: bool, line: usize) -> Result<CompiledPatt
     while i < bytes.len() {
         let c = bytes[i];
         if c == '[' && i + 1 < bytes.len() && bytes[i + 1] == '[' {
-            // [[NAME:REGEX]] or [[NAME]]
-            let Some(close) = find_str(&bytes, i, "]]") else {
+            // [[NAME:REGEX]] or [[NAME]]. The terminating `]]` scan
+            // SKIPS a `]` that closes an open regex character class —
+            // FileCheck's own form `[[NAME:%arg[0-9]]]` defines the
+            // regex `%arg[0-9]` (the class's `]` is not a terminator)
+            let Some(close) = find_subst_close(&bytes, i) else {
                 return Err(CompileError::UnsupportedForm("unterminated [[".into()));
             };
             let inner: String = bytes[i + 2..close].iter().collect();
@@ -262,6 +265,31 @@ fn find_str(chars: &[char], from: usize, needle: &str) -> Option<usize> {
     while i + n.len() <= chars.len() {
         if chars[i..i + n.len()] == n[..] {
             return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// The index of the `]]` closing the `[[` at `open` — skipping `]`
+/// characters that close a regex character class opened inside the
+/// substitution (FileCheck.cpp's pattern parser: `[[X:%arg[0-9]]]`
+/// defines `%arg[0-9]`).
+fn find_subst_close(chars: &[char], open: usize) -> Option<usize> {
+    let mut i = open + 2;
+    let mut class_depth = 0i32;
+    while i < chars.len() {
+        match chars[i] {
+            '[' if class_depth > 0 || i + 1 < chars.len() && chars[i + 1] != '[' => {
+                class_depth += 1
+            }
+            ']' if class_depth > 0 => class_depth -= 1,
+            ']' => {
+                if i + 1 < chars.len() && chars[i + 1] == ']' {
+                    return Some(i);
+                }
+            }
+            _ => {}
         }
         i += 1;
     }

@@ -107,6 +107,18 @@ fn split_label(split: &mlir::LitSplit) -> String {
 /// recorded here; a cross-split-checking file would surface as an
 /// unexpected failure.
 pub fn run_file(file_name: &str, text: &str, pass: &mut dyn Pass) -> Vec<LitCaseResult> {
+    run_file_chain(file_name, text, &mut [pass])
+}
+
+/// Run one ported lit file end-to-end against a CHAIN of our passes
+/// (the reference RUN lines that pipe several passes — e.g.
+/// `--fuse-rmsnorm --canonicalize`): per split, parse -> run each
+/// pass in order -> print -> check that split's directives.
+pub fn run_file_chain(
+    file_name: &str,
+    text: &str,
+    passes: &mut [&mut dyn Pass],
+) -> Vec<LitCaseResult> {
     let mut results = Vec::new();
     for (i, split_text) in split_input(text).into_iter().enumerate() {
         let directives = filecheck::extract_directives(&split_text);
@@ -120,18 +132,27 @@ pub fn run_file(file_name: &str, text: &str, pass: &mut dyn Pass) -> Vec<LitCase
                 mlir::LitError::Unsupported(what) => LitStatus::ParseUnsupported(what),
                 mlir::LitError::Malformed(what) => LitStatus::ParseMalformed(what),
             },
-            Ok(mut split) => match pass.run(&mut split.ctx, &PassContext::default()) {
-                Err(e) => LitStatus::PassError(e.message),
-                Ok(()) => {
-                    let out = mlir::print_split(&split);
-                    match filecheck::check(&out, &directives) {
-                        Ok(()) => LitStatus::Pass,
-                        Err(fails) => {
-                            LitStatus::CheckFail(fails.iter().map(|f| f.to_string()).collect())
+            Ok(mut split) => {
+                let mut err = None;
+                for pass in passes.iter_mut() {
+                    if let Err(e) = pass.run(&mut split.ctx, &PassContext::default()) {
+                        err = Some(e.message);
+                        break;
+                    }
+                }
+                match err {
+                    Some(e) => LitStatus::PassError(e),
+                    None => {
+                        let out = mlir::print_split(&split);
+                        match filecheck::check(&out, &directives) {
+                            Ok(()) => LitStatus::Pass,
+                            Err(fails) => {
+                                LitStatus::CheckFail(fails.iter().map(|f| f.to_string()).collect())
+                            }
                         }
                     }
                 }
-            },
+            }
         };
         results.push(LitCaseResult {
             file: file_name.to_string(),

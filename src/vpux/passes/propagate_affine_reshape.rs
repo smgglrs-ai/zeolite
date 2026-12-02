@@ -1527,12 +1527,12 @@ impl RewritePattern for MoveThroughConvert {
 
 /// :1655-1665 `isConvertBeneficial`.
 fn is_convert_beneficial(ctx: &IrContext, op: OpId) -> bool {
-    let users: Vec<OpId> = ctx
-        .value(ctx.op(op).results[0])
-        .uses
-        .iter()
-        .map(|u| u.op)
-        .collect();
+    // a user with no results (func.return) has no users of its own —
+    // the reference's getUsers() is empty there (:1681-1684)
+    let Some(result) = ctx.op(op).results.first() else {
+        return true;
+    };
+    let users: Vec<OpId> = ctx.value(*result).uses.iter().map(|u| u.op).collect();
     if users.is_empty() {
         return true;
     }
