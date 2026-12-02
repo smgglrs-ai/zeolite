@@ -1097,6 +1097,106 @@ gate is `zeolite blob /tmp/…/one-dma.blob && sha256sum` (the recorded
    graph (ConvertIEToVPUNCE — the (i)-census dump's own entry, where
    the real blob-equivalence work resumes).
 
+### (j.13) MILE-7 — THE SUBSTRATE + G'S ENTRY MEMBER + THE LIT FINDINGS; THE ORDER FIX (2026-12-02)
+
+**THE QUANTIZED ELEMTYPE SUBSTRATE LANDED** (ir/types.rs, 1:1 with
+mlir's quant dialect, thirdparty/llvm-project/mlir/include/mlir/
+Dialect/Quant/IR/QuantTypes.h): `QuantizedType::Uniform` (per-tensor)
++ `UniformPerAxis` — flags/isSigned/getStorageType/getExpressedType/
+storage min-max/integral width/isFixedPoint (incl. the per-axis
+no-zp-0 quirk :396-401); `QuantileType` (the LUT storage,
+:558-660 + the vpux NF4 helper core/types/quantile_types/types.hpp);
+the full `!quant.uniform` grammar parse/print (explicit storage
+bounds, per-axis dim + scale:zp lists, the nested
+`!quant.quantile<...>` storage spelling, the paramless palletization
+`quantile<ui4>` form); `verify()` = the substrate-expressible subset
+of verifyInvariants. **SUBSTRATE DECISION (recorded in types.rs)**:
+`NdType.elem_type` stays the STORAGE class (the allocator/byte-window
+role of getStorageTypeIntegralWidth) and the quantization rides as
+`NdType.quant: Option<Rc<QuantizedType>>` — together they are the
+reference's getElementType(); type CLONES propagate the decoration
+(the reference's type-preserving casts), fresh NdType constructions
+drop it (the elem-changing Converts). ElemType gains U4 (the ui4
+quantile storage class) + is_signed_int/int_storage_range
+(getStorageRange's width table, utils/quantization.cpp:963-984).
+
+**G'S ENTRY MEMBER TRANSLATED — with an ORDER FIX the reference's own
+sources pin.** convert-dq-raw-data-type-to-quantized (the 118-line
+pass, :38-108 IN FULL): getStorageParams (utils/quantization.cpp:
+986-1027 — the integer arm; low-fp/quantile raw spellings decline
+loudly), the Signed flag from the storage class, the identity
+UniformQuantizedType (scale 1.0, zp 0, the DynDeq's own dstElemType
+as expressed), the IE.QuantizeCast insertion (castFromStorageType
+re-type + the TypeAttr as the !quant.uniform spelling). **The
+reference's pass profile (refpipeline-mnist.txt :97-98) and the TODO
+#E-225955 comment (IE/transforms/pipelines.cpp:428-435) put
+MergeParallelFullyConnected BEFORE ConvertDQRaw** — a QuantizeCast
+between the DynDeq chains and the FCs breaks the merge; our flattened
+list had them swapped (the (j.12) "member 65" numbering), corrected.
+The unroll's weights-import QuantizeCast arm (unroll_group_quantize.
+cpp:184-198 — re-slice the RAW input, re-cast each chunk at the SAME
+quant type) replaced the unimplemented!() loud gap.
+
+**THE WALK TABLE (this mile's deltas; every other row byte-identical
+to the (j.12) exit):**
+
+| # | member | census effect |
+|---|--------|---------------|
+| 64 | merge-parallel-fully-connected (B') | the (j.11) deltas, unchanged |
+| 65 | **convert-dq-raw-data-type-to-quantized (G)** | +114 IE.QuantizeCast, 0.5 ms |
+| 67 | unroll-group-quantize (B) | +2856 IE.QuantizeCast (the re-cast arm) +2856 DynDeq — **QuantizeCast total 2970 = the DynDeq count EXACT** |
+
+**THE EXIT CENSUS at the mile-7 state: ours 35007 ops / 23 type diffs
+(was 31923/22).** The 22 (j.12) mappings are unchanged and every
+delta row is byte-identical; the new row is IE.QuantizeCast +2970,
+owned by the REMAINING G chain (the reference's exit has neither
+DynDeq nor QuantizeCast):
+
+| the remaining G chain (pinned order, NPU40XX pipelines.cpp:25-119 + OperationConversion :439) | role |
+|---|---|
+| IE.convert-dynamic-dequantize-to-dequantize (member 66, the gap right after the unrolls — our new pinned gap; convertDynamicDequantize is ON in the reference's default config, its own pass profile :101) | the non-const-scale DynDeqs (a NO-FIRE class on this corpus — our DynDeqs all carry const scales, "handled by the downstream pipeline natively") |
+| IE.convert-constant-dynamic-dequantize-to-dequantize + the canonicalizer that folds the QuantizeCast into the weight const (LowPrecision :47-49) | THE const-scale absorption entry |
+| IE.convert-to-quantized-ops (312 lines — the Convert→QuantizeCast→Dequantize bridge; NOT the +2970 owner per se) + propagate-and-fuse-qdq + fuse-convert-with-qdq + propagate-dequant-through-concat + convert-weights-to-unsigned + fuse-quantized-ops (59 lines) + convert-to-mixed-precision (675) + dequantize-const | the DynDeq/Dequantize consumption into the Conv/MatMul weights — the census convergence mass |
+| IE.convert-to-palletization-lut (enableConvertToPalletizationLUT option — the `!quant.uniform<quantile<ui4>>` weight tables; the substrate now parses/builds the type) | the ui4 LUT form |
+
+**THE TWO ie-canonicalize LIT FINDINGS CLOSED** (the (j.12) rider):
+ConstFoldQuant + FoldConstTransposeWithQuantizeDimChanged now
+reproduce the reference's own outputs byte-for-byte. The lit parser
+parses `!qElemType = !quant.uniform<...>` alias declarations + alias
+refs + inline quant element types onto the substrate; the printer
+re-uses declared alias NAMES for type-equal quants (mlir's own
+alias-table behavior), in type positions AND CastElemType transform
+args; inferElemTypeAffineReshape (const/utils/affine_reshape.cpp:
+14-55) is translated and wired into the AR const-fold's quant arm —
+the folded const's TYPE keeps the input's element type while the
+remapped quant replaces the LAST CastElemType's arg (the
+transformations.cpp composition's changeAxis push — the fixture's own
+`type !qElemType / transform !qElemType1` split pins it). The
+propagate-affine-reshape table re-keyed: 4 former parse gaps now PASS
+outright, 14 record the pass's untranslated quant-IO arms
+(pattern-gap:quant-io), 1 remains a real parse gap (the standalone
+!quant.quantile NF4 form).
+
+**Gates:** cargo test --no-fail-fast 1167 pass / 2 fail = the
+zdec6/zdec7 compile-PERF timing gates under concurrent-session host
+load 5.8-7.6 (stash-A/B-proven unrelated — the WITHOUT-changes arm
+measured SLOWER); every functional gate green incl. the five byte
+gates; fmt clean; `zeolite blob` sha256
+`795525b2…c96` EXACT (the fresh-path invocation — the overwrite
+guard held, no --force needed).
+
+**THE MILE-8 ENTRY POINTS (re-ranked):**
+1. **convert-constant-dynamic-dequantize-to-dequantize + the
+   QuantizeCast-into-the-weight-const canonicalizer fold** (LowPrecision
+   :47-49) — the const-scale absorption entry; the substrate and the
+   QuantizeCast population (2970) are now in place for it.
+2. **fuse-quantized-ops + convert-to-mixed-precision** — the
+   Conv/MatMul weight-type consumption (the census convergence mass).
+3. **The late tail** (178-182) — unchanged from (j.12); landing the G
+   consumption first still avoids translating against a moving graph.
+4. **THE IE-EXIT GATE** (== 12431) then the VPU-dialect boundary
+   (ConvertIEToVPUNCE).
+
 
 ## (g) Original first-mile characterization (superseded by (c)-(e))
 
