@@ -29,7 +29,7 @@
 
 use crate::vpux::dialect::ie;
 use crate::vpux::ir::types::{DimsOrder, ElemType, MemoryKind, NdType, Shape};
-use crate::vpux::ir::{Attribute, IrContext, OpId, OpName, ValueId};
+use crate::vpux::ir::{create_op_at, Attribute, IrContext, OpId, OpName, ValueId};
 use crate::vpux::passes::conversion::{
     ConversionDriver, ConversionPattern, ConversionTarget, MatFn, TypeConverter,
 };
@@ -235,6 +235,26 @@ pub(crate) fn run_convert_precision(
     Ok(())
 }
 
+/// isOverflowSensitiveDataInput (convert_precision_to_fp.cpp:71-90):
+/// the const feeds an IE.Select as a DATA input (input2/input3, not the
+/// condition) or an IE.GatherElements as its data operand (operand 0) —
+/// anchor/lookup tables with dummy ±inf rows.
+fn is_overflow_sensitive_data_input(ctx: &IrContext, const_op: OpId) -> bool {
+    let result = ctx.op(const_op).results[0];
+    for u in &ctx.value(result).uses {
+        let name = ctx.op(u.op).name.op.as_str();
+        let sensitive = match name {
+            "Select" => u.operand != 0,
+            "GatherElements" => u.operand == 0,
+            _ => false,
+        };
+        if sensitive {
+            return true;
+        }
+    }
+    false
+}
+
 /// vpux::type::float16 conversion (round-to-nearest-even) — needed only
 /// for the splat-overflow probe of clampF16.
 pub fn f32_to_f16_bits(v: f32) -> u16 {
@@ -348,9 +368,14 @@ impl Pass for ConvertPrecisionToFPPass {
         }
 
         // E#160869 (:591-607): the const clamp walk. Splat f32/f64 consts
-        // whose value overflows f16 get #const.Clamp (a ContentAttr
-        // transform the substrate does not model — loud on reach);
-        // non-splat consts pass through unclamped.
+        // whose value overflows to ±inf in f16 get #const.Clamp — the
+        // substrate stores REALIZED values, so the clamp is PRE-APPLIED
+        // to the content bytes (the same realized values the reference's
+        // ContentAttr transform produces; the attr-form difference is
+        // the recorded judgment). Non-splat consts pass through
+        // unclamped UNLESS overflow-sensitive (Select data inputs /
+        // GatherElements data operands — loud on reach, the corpus has
+        // none).
         for op in module.walk_block(block) {
             let od = module.op(op);
             if od.name != OpName::new("const", "Declare") {
@@ -362,19 +387,47 @@ impl Pass for ConvertPrecisionToFPPass {
             if !lowering {
                 continue;
             }
-            if is_splat(module, op).unwrap_or(false) {
-                if let Some(v) = splat_f32(module, op) {
-                    if f32_to_f16_bits(v) & 0x7fff > 0x7c00
-                        || (f32_to_f16_bits(v) & 0x7fff) == 0x7c00
-                    {
-                        return Err(PassError {
-                            pass,
-                            message: "clampF16 splat clamp not translated \
-                                      (convert_precision_to_fp.cpp:55-67, ContentAttr transform)"
-                                .to_string(),
-                        });
+            let splat = is_splat(module, op).unwrap_or(false);
+            if !splat && is_overflow_sensitive_data_input(module, op) {
+                return Err(PassError {
+                    pass,
+                    message: "clampF16 non-splat overflow-sensitive const not translated \
+                              (convert_precision_to_fp.cpp:71-90 + :55-67)"
+                        .to_string(),
+                });
+            }
+            if splat {
+                // clampF16 (:57-62): the splat fast path — clamp only
+                // when the f16 conversion overflows to ±inf (isinf; NaN
+                // is not inf)
+                let bytes = match module.get_attr(op, "content_bytes") {
+                    Some(Attribute::Bytes(b)) => b.clone(),
+                    _ => continue,
+                };
+                let (v, is_f64): (f64, bool) = match (elem, bytes.len()) {
+                    (ElemType::F32, 4) => (
+                        f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as f64,
+                        false,
+                    ),
+                    (ElemType::F64, 8) => {
+                        (f64::from_le_bytes(bytes[..8].try_into().unwrap()), true)
                     }
+                    _ => continue,
+                };
+                let f16_bits = f32_to_f16_bits(v as f32);
+                if (f16_bits & 0x7fff) != 0x7c00 {
+                    continue; // in-range (or NaN) splat: no clamp
                 }
+                // (:63-66) clamp(f16Lowest, f16Max) — the realized value
+                const F16_LOWEST: f64 = -65504.0;
+                const F16_MAX: f64 = 65504.0;
+                let clamped = v.clamp(F16_LOWEST, F16_MAX);
+                let new_bytes = if is_f64 {
+                    clamped.to_le_bytes().to_vec()
+                } else {
+                    (clamped as f32).to_le_bytes().to_vec()
+                };
+                module.set_attr(op, "content_bytes", Attribute::Bytes(new_bytes));
             }
         }
 
@@ -570,21 +623,169 @@ impl Pass for ConvertPrecisionToFPPass {
         run_convert_precision(module, select_converter, select_target)
             .map_err(|e| PassError { pass, message: e })?;
 
-        // --- 6. insertEpsilonClamp walks (:773-788) — loud on reach ---
-        for op in module.walk_block(block) {
-            let name = module.op(op).name.op.as_str();
-            if name == "Divide" || name == "Power" {
-                return Err(PassError {
-                    pass,
-                    message: format!(
-                        "insertEpsilonClamp for IE.{name} not translated \
-                         (convert_precision_to_fp.cpp:91-165)"
-                    ),
-                });
+        // --- 6. insertEpsilonClamp walks (:773-788) — TRANSLATED ---
+        // Divide: clamp the denominator producer's output; Power: only
+        // division-like (a negative exponent splat, getExponentSplatVal)
+        // clamps the base producer.
+        let divides: Vec<OpId> = module
+            .walk_block(block)
+            .into_iter()
+            .filter(|&o| module.op(o).name == OpName::new("IE", "Divide"))
+            .collect();
+        for d in divides {
+            let den = module.op(d).operands[1];
+            insert_epsilon_clamp(module, d, module.defining_op(den))?;
+        }
+        let powers: Vec<OpId> = module
+            .walk_block(block)
+            .into_iter()
+            .filter(|&o| module.op(o).name == OpName::new("IE", "Power"))
+            .collect();
+        for p in powers {
+            // (:780-785) powerIsDivisionLike — a negative exponent splat
+            let exponent = exponent_splat_val(module, p);
+            let division_like = exponent.map(|e| e < 0.0).unwrap_or(false);
+            if !division_like {
+                continue;
             }
+            let base = module.op(p).operands[0];
+            insert_epsilon_clamp(module, p, module.defining_op(base))?;
         }
         Ok(())
     }
+}
+
+/// IE::getExponentSplatVal — the Power's exponent operand (input 1) as
+/// a splat f32/f64 const value, through the operand's own type.
+fn exponent_splat_val(ctx: &IrContext, power: OpId) -> Option<f64> {
+    let exp_val = *ctx.op(power).operands.get(1)?;
+    let def = ctx.defining_op(exp_val)?;
+    if ctx.op(def).name != OpName::new("const", "Declare") {
+        return None;
+    }
+    let bytes = match ctx.get_attr(def, "content_bytes") {
+        Some(Attribute::Bytes(b)) => b,
+        _ => return None,
+    };
+    let ty = &ctx.value(exp_val).ty;
+    let elems = ty.shape.total_size().ok()?;
+    if elems == 0 {
+        return None;
+    }
+    match (ty.elem_type, bytes.len() / elems as usize) {
+        (ElemType::F32, 4) => Some(f32::from_le_bytes(bytes[..4].try_into().unwrap()) as f64),
+        (ElemType::F64, 8) => Some(f64::from_le_bytes(bytes[..8].try_into().unwrap())),
+        _ => None,
+    }
+}
+
+/// insertEpsilonClamp (convert_precision_to_fp.cpp:91-165) — insert an
+/// IE.Clamp(1e-4, 65504) after `op`'s result and rewire its (single)
+/// use, preventing f16 divide-by-zero in the subsequent Divide/Power.
+fn insert_epsilon_clamp(
+    module: &mut IrContext,
+    div_like: OpId,
+    mut op: Option<OpId>,
+) -> Result<(), PassError> {
+    const PASS: &str = "IE.convert-precision-to-fp";
+    // (:94-109) a subsequent Select screening out Inf/NaN (through a
+    // chain of single-use Converts) whose opposite data branch is an
+    // all-zero const — skip
+    let div_result = module.op(div_like).results[0];
+    if module.value(div_result).uses.len() == 1 {
+        let mut user = module.value(div_result).uses[0];
+        while module.op(user.op).name == OpName::new("IE", "Convert")
+            && module.value(module.op(user.op).results[0]).uses.len() == 1
+        {
+            user = module.value(module.op(user.op).results[0]).uses[0];
+        }
+        if module.op(user.op).name == OpName::new("IE", "Select") && user.operand > 0 {
+            // the opposite data branch (input3 at dataIndex 1, else
+            // input2) as an all-zero const
+            let zeros_op = if user.operand == 1 {
+                module.op(user.op).operands.get(2)
+            } else {
+                module.op(user.op).operands.get(1)
+            };
+            if let Some(&zv) = zeros_op {
+                if let Some(zd) = module.defining_op(zv) {
+                    if module.op(zd).name == OpName::new("const", "Declare") {
+                        if let Some(Attribute::Bytes(b)) = module.get_attr(zd, "content_bytes") {
+                            if !b.is_empty() && b.iter().all(|&x| x == 0) {
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // (:111-115) skip over Sqrt — the epsilon Add/Max/Clamp sits before it
+    if let Some(o) = op {
+        if module.op(o).name == OpName::new("IE", "Sqrt") {
+            let input = module.op(o).operands[0];
+            op = module.defining_op(input);
+        }
+    }
+    // (:117-120) null / multi-use / const producers decline
+    let Some(op) = op else { return Ok(()) };
+    let result = module.op(op).results[0];
+    if module.value(result).uses.len() != 1 {
+        return Ok(());
+    }
+    if module.op(op).name == OpName::new("const", "Declare") {
+        return Ok(());
+    }
+    // (:122-126) a const first operand declines
+    if let Some(&first) = module.op(op).operands.first() {
+        if let Some(d) = module.defining_op(first) {
+            if module.op(d).name == OpName::new("const", "Declare") {
+                return Ok(());
+            }
+        }
+    }
+    // (:128-149) a Convert wrapping a constant-derived input declines
+    if module.op(op).name == OpName::new("IE", "Convert") {
+        if let Some(src) = module.defining_op(module.op(op).operands[0]) {
+            let n = module.op(src).name.to_string();
+            if n == "const.Declare" {
+                return Ok(());
+            }
+            if n == "IE.DynamicDequantize" || n == "IE.FakeQuantize" {
+                if let Some(&di) = module.op(src).operands.first() {
+                    if let Some(dd) = module.defining_op(di) {
+                        if module.op(dd).name == OpName::new("const", "Declare") {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // (:151-154) the producer's output must already be f16
+    if module.value(result).ty.elem_type != ElemType::F16 {
+        return Ok(());
+    }
+    // (:156-165) IE.Clamp(min, max) after the producer, rewire its use.
+    // min = float16::nearest_non_zero_positive_value (float16.hpp:250
+    // = 1e-4), max = f16 max (65504).
+    let use_ = module.value(result).uses[0];
+    let loc = module.op(op).loc.clone().unwrap_or_default();
+    let in_ty = module.value(result).ty.clone();
+    let clamp = create_op_at(
+        module,
+        OpName::new("IE", "Clamp"),
+        vec![result],
+        vec![in_ty],
+        Some(crate::vpux::dialect::ie::append_loc_str(&loc, "epsilon")),
+        crate::vpux::ir::InsertPos::After(op),
+    );
+    module.set_attr(clamp, "min", Attribute::Float(0.0001));
+    module.set_attr(clamp, "max", Attribute::Float(65504.0));
+    let clamp_out = module.op(clamp).results[0];
+    module.set_operand(use_.op, use_.operand, clamp_out);
+    let _ = PASS;
+    Ok(())
 }
 
 fn conv_args(ctx: &IrContext, func: OpId) -> Vec<ValueId> {

@@ -685,19 +685,78 @@ impl RewritePattern for EliminateReshapeRoundtripInSDPAGate {
                 };
             }
         }
-        let is_sdpa_chain = user
-            .map(|u| rw.ctx.op(u).name == OpName::new("IE", "SoftMax"))
-            .unwrap_or(false);
-        if is_sdpa_chain {
-            return Err(
-                "EliminateReshapeRoundtripInSDPA matched (Reshape-of-Concat -> [Add] -> \
-                 SoftMax, the SDPA unroll chain): the rewrite (eliminate_reshape_\
-                 roundtrip_in_sdpa.cpp:158-254) is not translated"
-                    .to_string(),
-            );
+        let Some(softmax) = user else {
+            return Ok(false);
+        };
+        if rw.ctx.op(softmax).name != OpName::new("IE", "SoftMax") {
+            return Ok(false);
         }
-        Ok(false)
+        // :178-186 — a single-use SoftMax then an INVERSE Reshape
+        // (isInverseReshape :71-74: the pair's input/output shapes swap)
+        let sm_out = rw.ctx.op(softmax).results[0];
+        let Some(inner) = (rw.ctx.value(sm_out).uses.len() == 1)
+            .then(|| rw.ctx.value(sm_out).uses[0].op)
+            .filter(|&u| rw.ctx.op(u).name == ie::RESHAPE())
+        else {
+            return Ok(false);
+        };
+        let outer_in = shape_of_val(rw.ctx, rw.ctx.op(op).operands[0]);
+        let outer_out = shape_of_val(rw.ctx, results[0]);
+        let inner_out = shape_of_val(rw.ctx, rw.ctx.op(inner).results[0]);
+        if !(outer_in == inner_out
+            && outer_out == shape_of_val(rw.ctx, rw.ctx.op(inner).operands[0]))
+        {
+            return Ok(false);
+        }
+        // :188-204 — ALL users of the inner Reshape must be Slices (the
+        // MatMul unroll proof), and their count must equal the Concat's
+        // input count
+        let slice_users: Vec<OpId> = rw
+            .ctx
+            .value(rw.ctx.op(inner).results[0])
+            .uses
+            .iter()
+            .map(|u| u.op)
+            .collect();
+        if slice_users.is_empty()
+            || !slice_users
+                .iter()
+                .all(|&u| rw.ctx.op(u).name == OpName::new("IE", "Slice"))
+        {
+            return Ok(false);
+        }
+        if rw.ctx.op(def).operands.len() != slice_users.len() {
+            return Ok(false);
+        }
+        // :206-224 — the rank is preserved and the SoftMax sits on the
+        // innermost dim with an unchanged size (the axis attr carries
+        // over verbatim into the shrunk domain)
+        let rank = outer_out.len();
+        if outer_in.len() != rank || rank == 0 {
+            return Ok(false);
+        }
+        let axis = rw
+            .ctx
+            .get_attr(softmax, "axis")
+            .and_then(|a| a.as_int())
+            .unwrap_or(0);
+        let axis = if axis < 0 { axis + rank as i64 } else { axis };
+        if axis != rank as i64 - 1 || outer_out[axis as usize] != outer_in[axis as usize] {
+            return Ok(false);
+        }
+        // :226-254 — the FULL match: the rewrite (the shrunk-domain Add
+        // with the tiled mask + the moved SoftMax) is not translated
+        return Err(
+            "EliminateReshapeRoundtripInSDPA FULL MATCH (Reshape-of-Concat -> [Add] -> \
+             SoftMax -> inverse Reshape -> unrolled Slices): the rewrite (eliminate_reshape_\
+             roundtrip_in_sdpa.cpp:226-254) is not translated"
+                .to_string(),
+        );
     }
+}
+
+fn shape_of_val(ctx: &crate::vpux::ir::IrContext, v: crate::vpux::ir::ValueId) -> Vec<i64> {
+    ctx.value(v).ty.shape.raw().to_vec()
 }
 
 // ---------------------------------------------------------------------------
@@ -806,6 +865,132 @@ fn propagate_reshape_would_match(ctx: &IrContext, op: OpId) -> bool {
     ctx.value(input).uses.len() == 1 && is_batch_concat(ctx, def)
 }
 
+/// getBatchDim (propagate_op_through_batch_concat.cpp:35-54): rank 4
+/// → Dim(1) when dim 0 is 1 (else None); rank 3/2 → Dim(0); else None.
+fn get_batch_dim(shape: &[i64]) -> Option<usize> {
+    match shape.len() {
+        4 => {
+            if shape[0] == 1 {
+                Some(1)
+            } else {
+                None
+            }
+        }
+        3 | 2 => Some(0),
+        _ => None,
+    }
+}
+
+/// PropagateReshape<ReshapeT> (:235-290) — TRANSLATED (the LLM fire:
+/// the KV-cache reshape over the single-use batch Concat). Propagates
+/// the Reshape/AffineReshape into per-input 4D Reshapes (the batch dim
+/// set to 1) + a new batch Concat; the orphaned original Concat is
+/// erased. NB the template creates IE.ReshapeOp for BOTH instantiations
+/// (the AffineReshape root only widens the match).
+struct PropagateReshape {
+    root: OpName,
+}
+
+impl RewritePattern for PropagateReshape {
+    fn name(&self) -> &'static str {
+        "propagate-reshape"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/IE/transforms/rewriters/propagate_op_through_batch_concat.cpp:235-290"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(self.root.clone())
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
+        let od = rw.ctx.op(op);
+        if od.name != self.root {
+            return Ok(false);
+        }
+        let Some(&input) = od.operands.first() else {
+            return Ok(false);
+        };
+        // (:241-249) a single-use batch Concat producer (a block-arg
+        // input declines — no defining op)
+        let Some(concat) = rw.ctx.defining_op(input) else {
+            return Ok(false);
+        };
+        if rw.ctx.op(concat).name != OpName::new("IE", "Concat") {
+            return Ok(false);
+        }
+        if rw.ctx.value(input).uses.len() != 1 || !is_batch_concat(rw.ctx, concat) {
+            return Ok(false);
+        }
+        // (:251-255) rank-2 input only
+        if rw.ctx.value(input).ty.shape.raw().len() != 2 {
+            return Ok(false);
+        }
+        // (:257-261) the output's batch dim
+        let output_shape = rw.ctx.value(od.results[0]).ty.shape.raw().to_vec();
+        let Some(batch_dim) = get_batch_dim(&output_shape) else {
+            return Ok(false);
+        };
+        let mut slice_out_shape = output_shape.clone();
+        slice_out_shape[batch_dim] = 1;
+        // (:263-268) the concat input's total must match the sliced 4D
+        // shape's total
+        let concat_inputs = rw.ctx.op(concat).operands.clone();
+        let first_total: i64 = rw
+            .ctx
+            .value(concat_inputs[0])
+            .ty
+            .shape
+            .raw()
+            .iter()
+            .product();
+        if first_total != slice_out_shape.iter().product::<i64>() {
+            return Ok(false);
+        }
+        // (:272-287) the rewrite — per-input 4D Reshapes at the original
+        // op's position, then the new batch Concat
+        let loc = od.loc.clone().unwrap_or_default();
+        let mut new_inputs: Vec<ValueId> = Vec::new();
+        for (i, &ci) in concat_inputs.iter().enumerate() {
+            let in_ty = rw.ctx.value(ci).ty.clone();
+            let out_ty = NdType::new(
+                Shape(slice_out_shape.clone()),
+                in_ty.order,
+                in_ty.elem_type,
+                in_ty.mem_kind,
+            );
+            let r = rw.create_before(op, OpName::new("IE", "Reshape"), vec![ci], vec![out_ty]);
+            rw.ctx.op_mut(r).loc = Some(crate::vpux::dialect::ie::append_loc_str(
+                &loc,
+                &format!("slice_{i}_reshape"),
+            ));
+            rw.ctx
+                .set_attr(r, "shape", Attribute::IntArray(slice_out_shape.clone()));
+            new_inputs.push(rw.ctx.op(r).results[0]);
+        }
+        let concat_loc = rw.ctx.op(concat).loc.clone().unwrap_or_default();
+        let new_concat = create_concat(
+            rw,
+            op,
+            &crate::vpux::dialect::ie::append_loc_str(&concat_loc, "out_concat"),
+            &new_inputs,
+            batch_dim,
+        );
+        // (:289) replaceOp(origOp, newConcat)
+        rw.replace_op(op, &[new_concat]);
+        // (:583-586 the same file's cleanup form) erase the original
+        // concat when no longer used
+        if rw
+            .ctx
+            .op(concat)
+            .results
+            .iter()
+            .all(|&r| rw.ctx.value(r).uses.is_empty())
+        {
+            rw.erase_op(concat);
+        }
+        Ok(true)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The pass
 // ---------------------------------------------------------------------------
@@ -844,16 +1029,26 @@ impl Pass for BatchOpProcessingPipelineExecutorPass {
             set.add(Box::new(MatMulOpConverter {
                 enable_grouped_matmul: self.enable_grouped_matmul,
             })); // 2
-                 // getDefaultGreedyRewriteConfig(): maxIterations = 10
+                 // benefit 0 (index 4): the propagate-op-through-batch-
+                 // concat set — PropagateReshape TRANSLATED (both roots);
+                 // PropagateSoftmax/FakeQuantize/Multiply/MatMul remain
+                 // post-pass tripwires below
+            set.add(Box::new(PropagateReshape {
+                root: ie::RESHAPE(),
+            }));
+            set.add(Box::new(PropagateReshape {
+                root: OpName::new("IE", "AffineReshape"),
+            }));
             drivers::apply_patterns_greedily(module, body, set, 10).map_err(|e| PassError {
                 pass: "IE.batch-op-processing-pipeline-rewriter-executor",
                 message: e,
             })?;
             // STAGE28-GQA: the propagate-set tripwires — the translated
-            // match gates of PropagateSoftmax / PropagateReshape run as a
-            // post-pass detection (a corpus graph forming their shapes
-            // needs the untranslated rewrites — loud, never a silent
-            // no-op; the RoPE last-axis Concats derive the decline)
+            // match gates of PropagateSoftmax run as a post-pass
+            // detection (a corpus graph forming its shape needs the
+            // untranslated rewrite — loud, never a silent no-op; the
+            // RoPE last-axis Concats derive the decline). PropagateReshape
+            // is TRANSLATED above (the greedy set member).
             for op in module.walk_block(body) {
                 if propagate_softmax_would_match(module, op) {
                     return Err(PassError {
@@ -861,15 +1056,6 @@ impl Pass for BatchOpProcessingPipelineExecutorPass {
                         message: "PropagateSoftmax matched (SoftMax over a batch Concat of \
                                   MatMuls): the rewrite (propagate_op_through_batch_concat.\
                                   cpp:118-189) is not translated"
-                            .to_string(),
-                    });
-                }
-                if propagate_reshape_would_match(module, op) {
-                    return Err(PassError {
-                        pass: "IE.batch-op-processing-pipeline-rewriter-executor",
-                        message: "PropagateReshape matched (Reshape over a single-use batch \
-                                  Concat): the rewrite (propagate_op_through_batch_concat.\
-                                  cpp:266-290) is not translated"
                             .to_string(),
                     });
                 }
@@ -932,15 +1118,14 @@ mod tests {
         .unwrap();
     }
 
-    /// STAGE28-GQA: the sliced 3D-matmul form (the batch Concat of the
-    /// [8,8] slice matmuls + the output Reshape) is a PropagateReshape
-    /// MATCH in the reference too (its merged greedy set chains into
-    /// the propagate rewrite — the [32,8] rank-2 concat passes the
-    /// :249-266 gates) — our pass errors LOUDLY on it (the rewrite is
-    /// a recorded gap; the corpus never forms the shape, its RoPE
-    /// Concats are last-axis).
+    /// STAGE40-DSIE: PropagateReshape is TRANSLATED — the sliced
+    /// 3D-matmul form (the batch Concat of the [8,8] slice matmuls +
+    /// the output Reshape the unroll produces) now PROPAGATES: the
+    /// Reshape over the single-use batch Concat is replaced by
+    /// per-input 4D Reshapes + a new batch Concat (the reference's own
+    /// rewrite, propagate_op_through_batch_concat.cpp:266-290).
     #[test]
-    fn sliced_3d_matmul_form_trips_the_propagate_reshape_gate() {
+    fn sliced_3d_matmul_form_propagates_the_reshape() {
         let mut ctx = IrContext::default();
         let body = build_func(&mut ctx);
         build_matmul(
@@ -952,12 +1137,26 @@ mod tests {
             false,
             false,
         );
-        let err = BatchOpProcessingPipelineExecutorPass {
-            enable_grouped_matmul: false,
-        }
-        .run(&mut ctx, &PassContext::default())
-        .expect_err("the sliced form is a PropagateReshape match");
-        assert!(err.message.contains("PropagateReshape matched"));
+        run_pass(&mut ctx);
+        // the propagate rewrite's products: the per-input slice reshapes
+        // + the out_concat (both by their takeOpLoc forms)
+        let reshapes: Vec<String> = ctx
+            .walk_block(body)
+            .iter()
+            .filter(|&&o| ctx.op(o).name == OpName::new("IE", "Reshape"))
+            .filter_map(|&o| ctx.op(o).loc.clone())
+            .collect();
+        assert!(
+            reshapes.iter().any(|l| l.contains("slice_0_reshape")),
+            "the per-input slice reshapes must exist: {reshapes:?}"
+        );
+        let out_concat = ctx
+            .walk_block(body)
+            .iter()
+            .filter(|&&o| ctx.op(o).name == OpName::new("IE", "Concat"))
+            .filter_map(|&o| ctx.op(o).loc.clone())
+            .any(|l| l.contains("out_concat"));
+        assert!(out_concat, "the propagated out_concat must exist");
     }
 
     /// matmul.cpp:98-129 — supportedHeightWidthConfigs is the EMPTY set,
