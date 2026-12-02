@@ -25,3 +25,11 @@ done
 i=$((RANDOM % MAX))
 flock 9 9>"$SEM_DIR/slot$i"
 exec "$@"
+
+# (appended by the 14-GB-test post-mortem) — the semaphore caps
+# CONCURRENCY, not memory: a runaway test (the lit census scan) hit
+# 14 GB RSS and OOM-killed the host. ulimit -v is the per-process
+# hard cap: a runaway now dies with ENOMEM inside its own process,
+# failing the test loudly, instead of taking the box down.
+# 12 GB virtual — generous for legitimate tests, lethal to runaways.
+ulimit -v 12582912 2>/dev/null || true
