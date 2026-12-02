@@ -28,11 +28,13 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+pub mod ie_ops_generated;
 pub mod registry;
 pub mod rewriter;
 pub mod types;
 
-pub use registry::{DialectRegistry, OpDefinition, VPUX_DIALECTS};
+pub use ie_ops_generated::IE_SUPPLY_COUNT;
+pub use registry::{DialectRegistry, OpDefinition, OpKind, VPUX_DIALECTS};
 pub use types::{
     Bit, Byte, Dim, DimsOrder, ElemType, MemDim, MemShape, MemoryKind, NdType, Shape, Strides,
     DYNAMIC_DIM, MAX_NUM_DIMS,
