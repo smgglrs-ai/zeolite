@@ -25,8 +25,8 @@
 use crate::vpux::dialect::ie;
 use crate::vpux::dialect::ie_shape::{
     align_shape_to_4d, align_shape_to_reference_shape_size, align_shapes, get_dim_map_generic,
-    get_dim_merge_map_with_2_inputs, get_merged_shape_and_axes, is_trivial_dim, nce_alignment,
-    try_and_convert_2_nce_shape, MergeMap, TARGET_TENSOR_DIM,
+    get_dim_merge_map_with_2_inputs, get_dim_merge_map_with_3_inputs, get_merged_shape_and_axes,
+    is_trivial_dim, nce_alignment, try_and_convert_2_nce_shape, MergeMap, TARGET_TENSOR_DIM,
 };
 use crate::vpux::ir::types::{DimsOrder, ElemType, MemoryKind, NdType, Shape};
 use crate::vpux::ir::{Attribute, IrContext, OpId, OpName, ValueId};
@@ -765,6 +765,118 @@ impl ConversionPattern for ConcatConverter {
     }
 }
 
+/// FakeQuantizeConverter (convert_shape_to_4d.cpp:938-995 +
+/// extendInputShapeTo4D :448-480): the weights FQ the (j.14) A member
+/// built reaches this pass 3-D; all five operands are reshaped through
+/// the merge map (createOrFold — the const inputs fold the reshape
+/// into their transform chains, the reference's own
+/// `#const.Reshape<[1, 1536, 1, 128]>` product form), the new FQ
+/// carries the levels/broadcast + the precise-scales attrs
+/// (copyPreciseScalesZeroPoints :983), and the output is reshaped back
+/// to the original rank (the consuming view ops compose it away
+/// downstream — the reference's ouq dump consumes the 4-D FQ result
+/// directly).
+pub struct FakeQuantizeConverter;
+
+impl ConversionPattern for FakeQuantizeConverter {
+    fn name(&self) -> &'static str {
+        "ConvertShapeTo4DPass::FakeQuantizeConverter"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/IE/transforms/passes/convert_shape_to_4d.cpp:938-995"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(OpName::new("IE", "FakeQuantize"))
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut ConversionDriver) -> Result<bool, String> {
+        let operands = rw.ctx.op(op).operands.clone();
+        if operands.len() != 5 {
+            return Err(format!(
+                "FakeQuantizeConverter: {} operands (expected 5)",
+                operands.len()
+            ));
+        }
+        // extendInputShapeTo4D (:448-480)
+        let input_shape: Vec<i64> = rw.ctx.value(operands[0]).ty.shape.raw().to_vec();
+        let ref_size = input_shape.len();
+        let ref1_elem_shape = vec![1i64; ref_size];
+        let mut in_low_shape = rw.ctx.value(operands[1]).ty.shape.raw().to_vec();
+        let mut out_low_shape = rw.ctx.value(operands[3]).ty.shape.raw().to_vec();
+        align_shape_to_reference_shape_size(ref_size, &mut in_low_shape, false)?;
+        align_shape_to_reference_shape_size(ref_size, &mut out_low_shape, false)?;
+        let merge_map: MergeMap = if in_low_shape == out_low_shape {
+            get_dim_merge_map_with_2_inputs(&input_shape, &in_low_shape)?
+        } else if ref1_elem_shape == in_low_shape {
+            get_dim_merge_map_with_2_inputs(&input_shape, &out_low_shape)?
+        } else if ref1_elem_shape == out_low_shape {
+            get_dim_merge_map_with_2_inputs(&input_shape, &in_low_shape)?
+        } else {
+            get_dim_merge_map_with_3_inputs(&input_shape, &in_low_shape, &out_low_shape)?
+        };
+        // reshapeInputWithMergeMap (:492-505) over all five operands
+        let mut new_operands = Vec::with_capacity(5);
+        for (i, &v) in operands.iter().enumerate() {
+            let name = match i {
+                0 => "reshape_in",
+                1 => "reshape_in_low",
+                2 => "reshape_in_high",
+                3 => "reshape_out_low",
+                _ => "reshape_out_high",
+            };
+            let mut in_shape = rw.ctx.value(v).ty.shape.raw().to_vec();
+            align_shape_to_reference_shape_size(ref_size, &mut in_shape, false)?;
+            let new_shape = align_shape_to_4d(&in_shape, &merge_map, false);
+            new_operands.push(create_reshape_rw(rw, op, name, v, new_shape));
+        }
+        // the new FQ (:978-982) — same attrs, the precise params copied
+        let in_ty = rw.ctx.value(new_operands[0]).ty.clone();
+        let mut out_shape = rw
+            .ctx
+            .value(rw.ctx.op(op).results[0])
+            .ty
+            .shape
+            .raw()
+            .to_vec();
+        align_shape_to_reference_shape_size(ref_size, &mut out_shape, false)?;
+        let new_out_shape = align_shape_to_4d(&out_shape, &merge_map, false);
+        let out_ty = NdType::new(
+            Shape(new_out_shape),
+            DimsOrder::from_num_dims(TARGET_TENSOR_DIM),
+            in_ty.elem_type,
+            in_ty.mem_kind,
+        );
+        let new_fq = rw.create_before(
+            op,
+            OpName::new("IE", "FakeQuantize"),
+            new_operands,
+            vec![out_ty],
+        );
+        rw.ctx.op_mut(new_fq).loc = Some(ie::take_op_loc(rw.ctx, op, "fq_in"));
+        for key in [
+            "levels_or_low_fp_type",
+            "auto_broadcast",
+            "vpux.fq_precise_scales",
+            "vpux.fq_precise_zero_points",
+        ] {
+            if let Some(a) = rw.ctx.get_attr(op, key).cloned() {
+                rw.ctx.set_attr(new_fq, key, a);
+            }
+        }
+        // (:986-990) — the output reshape back to the original rank
+        let orig_out_shape: Vec<i64> = rw
+            .ctx
+            .value(rw.ctx.op(op).results[0])
+            .ty
+            .shape
+            .raw()
+            .to_vec();
+        let new_fq_out = rw.ctx.op(new_fq).results[0];
+        let out_reshape = create_reshape_rw(rw, op, "reshape_out", new_fq_out, orig_out_shape);
+        rw.replace_op(op, &[out_reshape]);
+        Ok(true)
+    }
+}
+
 /// BroadcastConverter (convert_shape_to_4d.cpp:3267-3309 +
 /// IE::createBroadcast broadcast_utils.cpp:48-58): dim 0 is dropped
 /// from both shapes (the input reshaped, the target shape re-consted),
@@ -1370,7 +1482,6 @@ impl Pass for ConvertShapeTo4DPass {
         // the missing converter fails naming the op).
         for name in [
             "PRelu",
-            "FakeQuantize",
             "QuantizeCast",
             "SDPA",
             "Attention",
@@ -1402,6 +1513,7 @@ impl Pass for ConvertShapeTo4DPass {
         patterns.push(Box::new(RmsConverter));
         patterns.push(Box::new(ConcatConverter));
         patterns.push(Box::new(BroadcastConverter));
+        patterns.push(Box::new(FakeQuantizeConverter));
 
         let mut driver = ConversionDriver::new(module, vec![converter]);
         driver

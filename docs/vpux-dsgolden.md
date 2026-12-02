@@ -1197,6 +1197,83 @@ guard held, no --force needed).
 4. **THE IE-EXIT GATE** (== 12431) then the VPU-dialect boundary
    (ConvertIEToVPUNCE).
 
+### (j.14) MILE-8 (1) — THE G CHAIN'S REAL SHAPE DERIVED DUMP-FIRST;
+### THE A MEMBER + MEMBER 66 + THE QC FOLDS LANDED (2026-12-03)
+
+**THE (j.13) PLAN'S OWNER MODEL WAS WRONG — the dump evidence
+refuted it.** Two fresh reference probes (mem-gated, the established
+`IE_NPU_IR_PRINTING_FILTER` protocol) pinned the actual G chain on
+this corpus:
+
+- **probe-ouq** (BEFORE OptimizeUnalignedQDQSeq — the arch40xx
+  LowPrecision block's FIRST member, NPU40XX pipelines.cpp:29): the
+  reference enters the block with **ZERO DynamicDequantize, ZERO
+  QuantizeCast, ZERO Dequantize — and 2970 IE.FakeQuantize**
+  (levels=16, `vpux.fq_precise_scales`). The +2970 DynDeq population
+  the (j.13) table assigned to "the remaining G chain" inside the
+  block was ALREADY CONSUMED upstream.
+- **probe-ccdd** (BEFORE ConvertConstantDynamicDequantizeToDequantize,
+  block member :47): 2969 DynDeq — all carrying
+  `vpux.synthetic_dyn_dequant` (NOT weights_import), inputs raw si4
+  consts behind explicit QuantizeCasts (the SECOND ConvertDQRaw site
+  :46's product), scales f32 [1,OC,1,1], lm_head's zp ui8.
+
+**THE CORRECTED CHAIN (A→B→66→consumption, every member dump-pinned):**
+
+| member | pass | role |
+|---|---|---|
+| ~88 (SplitLargeOps :467) | **IE.convert-dynamic-dequantize-to-fakequantize** (convert_dynamic_dequantize_to_fakequantize.cpp, 427 lines) | **THE A MEMBER — TRANSLATED THIS ROUND.** DynDeq{weights_import, const scale} → IE.FakeQuantize{levels=2^width, fq_precise_scales/zps, f32-based bounds consts}. The old gap reason ("no FQ substrate") was wrong — the FQ op form was in ie_ops_generated all along. FIRES on our walk: member 91, **+2970 IE.FakeQuantize, -2970 IE.DynamicDequantize, +8908 const.Declare** (the fq_weights re-typed consts + the shared splat bounds), 0.7 s |
+| LowPrecision :29-56 | the block head (optimize-unaligned-qdq-seq … split-fake-quant) | recorded gaps; **SplitFakeQuant (:56) is THE B MEMBER** — its UseConstDequant arm (split_fake_quant.cpp:550-706, :703 the synthetic marker) rebuilds FQ → raw-storage const + DynDeq{synthetic} + f32 scale/u8 zp consts = exactly the ccdd state |
+| :46-49 | the SECOND ConvertDQRaw site + **convert-constant-dynamic-dequantize-to-dequantize (:47)** + the canonicalizer | member 66 **TRANSLATED THIS ROUND** (the full pattern: the synthetic-marker gate, the const scale/zp reads, the per-axis derivation, the ZP sign-extension + broadcasts, the identity-placeholder vs real-quant arms); the **QuantizeCast folds TRANSLATED** (quantize_cast.cpp:57-63 fold — identity, the CastElemType<quant> const re-type, + FuseQuantizeCasts :69-96 — in canonicalizer.rs). NO-FIRE today (the marker's owner is the B member) — the staged-translation discipline, same as unroll-fc's mile-4 state |
+| :51-118 | convert-to-quantized-ops, propagate-and-fuse-qdq, fuse-convert-with-qdq, convert-weights-to-unsigned, **fuse-quantized-ops** (:59 + the NPU37XX strategy's FuseWith* set), convert-weights-to-i8, **convert-to-palletization-lut** (:70 — the exit dump's own !quant.uniform<quantile<ui4:f16,{0..7,-8..-1}>> weight tables PROVE it ran), **convert-to-mixed-precision** (:72/:93, the FloatOut* rewriters), dequantize-const, … | the remaining consumption members — the block is now SPLIT into its pinned member list in ie.rs (was the monolithic arch40xx.low-precision gap), each member a named gap |
+
+**convert-shape-to-4d's FakeQuantizeConverter TRANSLATED**
+(convert_shape_to_4d.cpp:938-995 + extendInputShapeTo4D :448-480): the
+A member's FQs arrive 3-D; all five operands reshape through the merge
+map (createOrFold — the const inputs fold into their transform chains,
+the reference's own `#const.Reshape<[1,1536,1,128]>` product), the
+precise-scales attrs copy forward, the output reshapes back (composed
+away downstream — the reference's ouq dump consumes the 4-D FQ result
+directly). Our member 94: +718 Reshape, +313 const; the member-115
+canonicalizer wave then lands **-17747 Reshape / +9609 AR / -5936
+const** (the composition chains the FQ operand reshapes feed).
+
+**THE WALK TABLE (this round's deltas; every earlier row unchanged):**
+
+| # | member | census effect |
+|---|---|---|
+| 91 | **convert-dynamic-dequantize-to-fakequantize (A)** | +2970 IE.FakeQuantize, -2970 IE.DynamicDequantize, +8908 const.Declare, 0.7 s |
+| 94 | convert-shape-to-4d (the FQ converter) | +718 Reshape, +313 const |
+| 115 | canonicalizer | -17747 Reshape, +9609 AR, -5936 const, -1 Convert (the FQ-fed composition wave) |
+| 135/136/137 | the 2nd ConvertDQRaw + **ccdd (66)** + canonicalizer | NO-FIRE as pinned (the synthetic marker's owner is the B member) |
+| 175 | adjust-layouts | **THE NEW STOP**: `LayerRewriter: New order 'NCHW' doesn't match original rank '2'` — the FQ population reaching the layout models (downstream of the B-member gap; the census below is member 174's state) |
+
+**THE EXIT CENSUS at the mile-8 (1) state: ours 27745 ops / 22 type
+diffs (was 35007/23).** The DynamicDequantize +2970 and QuantizeCast
++2970 rows are GONE (the A member consumed them); the new dominant row
+is **IE.FakeQuantize +2970 — owned by the B member (SplitFakeQuant,
+the next entry point)**. PermuteCast fell 7202→140 and ShapeCast
+645→0 (the member-115 wave); the remaining mass: AR +5237 / const
++6085 / Slice +1343 / Convolution +644 (the B-member + consumption +
+late-tail chain, all downstream of SplitFakeQuant).
+
+**THE MILE-8 (2) ENTRY POINTS (re-ranked, dump-pinned):**
+1. **SplitFakeQuant's UseConstDequant arm** (split_fake_quant.cpp:
+   399-706 + buildDynamicDequantizeScaleZpConsts + the
+   precise-params read our A member now writes) — THE B member: FQ →
+   raw-storage weight consts + DynDeq{synthetic}; unblocks member 66
+   (already translated, waiting) and re-creates the ccdd state.
+2. **convert-to-mixed-precision's FloatOut rewriters + fuse-quantized-
+   ops' FuseWith\* set** — the Dequantize→quantized-conv-weights
+   absorption (the census convergence mass).
+3. **convert-to-palletization-lut** (changeWeightTypeToLUT :23-96 —
+   the ui4 quantile weight tables) + convert-weights-to-i8/unsigned.
+4. The adjust-layouts rank-2 stop + the late tail (178-182) once the
+   population converges.
+5. **THE IE-EXIT GATE** (== 12431, every type exact) — still OPEN at
+   27745/22.
+
+
 
 ## (g) Original first-mile characterization (superseded by (c)-(e))
 

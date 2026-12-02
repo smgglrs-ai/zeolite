@@ -1161,8 +1161,13 @@ fn pinned_pipeline_reaches_the_recorded_gaps_in_order() {
     // data-type-to-quantized (the identity quant.uniform QuantizeCast,
     // moved to its reference position AFTER merge-parallel-FC per the
     // reference's own pass profile :97-98 + the TODO #E-225955 comment
-    // at pipelines.cpp:428-435) = 71
-    assert_eq!(translated, 71, "the translated subset shrank"); // the pinned prefix order (NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198)
+    // at pipelines.cpp:428-435) = 71; MILE-8 DSIE (G): +
+    // convert-dynamic-dequantize-to-fakequantize (the A member,
+    // SplitLargeOps :467) + convert-const-dynamic-dequantize-
+    // to-dequantize (the LowPrecision :47 member) + the
+    // arch40xx LowPrecision block's own canonicalizer/ConvertDQRaw/
+    // fuse-activation-ops translated sites = 78
+    assert_eq!(translated, 80, "the translated subset shrank"); // the pinned prefix order (NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198)
     assert_eq!(
         &names[..4],
         &[

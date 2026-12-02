@@ -1074,9 +1074,19 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
     v.push(pass(
         crate::vpux::passes::handle_large_kernels::HandleLargeKernelsPass,
     ));
-    v.push(gap(
-        "IE.convert-dynamic-dequantize-to-fake-quantize",
-        "dialect/IE/transforms/passes/convert_dynamic_dequantize_to_fake_quantize.cpp (:467; no FQ substrate)",
+    // MILE-8 DSIE (G, the A member): TRANSLATED — the SplitLargeOps
+    // tail (pipelines.cpp:467). DUMP-PINNED OWNER CORRECTION (the
+    // (j.13)/(j.14) round, probe-ouq/probe-ccdd): the reference enters
+    // the arch40xx LowPrecision block with ZERO DynDeq and 2970
+    // IE.FakeQuantize — THIS pass (not the LowPrecision members) is
+    // what consumes the weights-import DynDeq population on the LLM
+    // graph, converting each to the FQ form the FakeQuantize-centric
+    // downstream expects (levels=16, the precise-scales attrs, the
+    // f32-based bounds consts). The old gap reason ("no FQ substrate")
+    // was wrong — the FQ op form has been in ie_ops_generated all
+    // along.
+    v.push(pass(
+        crate::vpux::passes::convert_dynamic_dequantize_to_fakequantize::ConvertDynamicDequantizeToFakeQuantizePass,
     ));
     // M ConvertToEfficientOps (pipelines.cpp:470-507): the members before
     // convert-shape-to-4d (:477)
@@ -1236,12 +1246,143 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
         "IE.scaleshift-processing",
         "dialect/IE/transforms/pipelines.cpp:410-418 (no ScaleShift created upstream on the corpus)",
     ));
-    // arch40xx LowPrecision (NPU40XX pipelines.cpp:25-119) — no FQ
+    // arch40xx LowPrecision (NPU40XX/dialect/IE/transforms/pipelines.cpp:25-119)
+    // — MILE-8 DSIE (G): the block SPLIT into its pinned member list.
+    // DUMP EVIDENCE (probe-ouq = the block entry): the reference enters
+    // with 2970 IE.FakeQuantize and NO DynDeq/QuantizeCast/Dequantize —
+    // the FQ population was built UPSTREAM by the (j.14) A member
+    // (convert-dynamic-dequantize-to-fakequantize, SplitLargeOps :467,
+    // translated above). Inside the block: SplitFakeQuant (:56, the B
+    // member) rebuilds the synthetic DynDeq + raw-storage consts
+    // (probe-ccdd's 2969 DynDeq{vpux.synthetic_dyn_dequant} + QC
+    // population), then member :47/:49 (translated below) + the
+    // consumption members.
     v.push(gap(
-        "IE.arch40xx.low-precision",
-        "NPU40XX/dialect/IE/transforms/pipelines.cpp:25-119 (the FQ machinery; dequantize-const/optimize-precision-across-function-calls are corpus no-ops)",
+        "IE.optimize-unaligned-qdq-seq",
+        "dialect/IE/transforms/passes/optimize_unaligned_qdq_seq.cpp (:29, the LowPrecision head)",
     ));
-    // :264 — the late convert-shape-to-4d (enableShapeVerification=true)
+    v.push(gap(
+        "IE.swap-fake-quant-with-reshape-and-strided-slice",
+        "dialect/IE/transforms/passes/swap_fq_with_reshape_and_strided_slice.cpp (:30)",
+    ));
+    v.push(gap(
+        "IE.swap-convert-with-reshape-kind-ops",
+        "dialect/IE/transforms/passes/swap_convert_with_reshape_kind_ops.cpp (:31)",
+    ));
+    v.push(gap(
+        "IE.align-scales",
+        "dialect/IE/transforms/passes/align_scales.cpp (:33, enableAlignScales default TRUE)",
+    ));
+    v.push(gap(
+        "IE.adjust-non-zero-fake-quant",
+        "dialect/IE/transforms/passes/adjust_non_zero_fake_quant.cpp (:36, default TRUE)",
+    ));
+    // :38-41 — enableMatmulMixedPrecisionDecomposition defaults FALSE
+    v.push(gap(
+        "IE.split-fake-quant",
+        "dialect/IE/transforms/passes/split_fake_quant.cpp (:56, THE B MEMBER — the FQ -> synthetic DynDeq + raw-storage weight consts rebuild; split_fake_quant.cpp:550-706 the const-weights arm, :703 the synthetic marker. THE next translation entry point)",
+    ));
+    v.push(pass(CanonicalizerPass)); // :54 — folds constants before convert-to-dequantize
+    v.push(pass(
+        crate::vpux::passes::convert_dq_raw_data_type_to_quantized::ConvertDQRawDataTypeToQuantizedPass,
+    )); // :46 — the SECOND pinned site (no-fire on quantized inputs; the identity QC look-through)
+        // MILE-8 DSIE (G): TRANSLATED — the const-scale absorption entry
+        // (:47): synthetic DynDeq(const scale[, const zp]) ->
+        // QuantizeCast(embedded quant.uniform type) + Dequantize; the
+        // identity-placeholder and real-quant arms, the per-axis scale-shape
+        // derivation, the ZP sign-extension and scalar broadcasts.
+    v.push(pass(
+        crate::vpux::passes::convert_const_dynamic_dequantize_to_dequantize::ConvertConstantDynamicDequantizeToDequantizePass,
+    ));
+    v.push(pass(CanonicalizerPass)); // :49 — fold the QuantizeCast into the weight const (translated: the QC fold + FuseQuantizeCasts in canonicalizer.rs)
+    v.push(gap(
+        "IE.convert-to-quantized-ops",
+        "dialect/IE/transforms/passes/convert_to_quantized_ops.cpp (:51, 312 lines — the Convert->QuantizeCast->Dequantize bridge arms)",
+    ));
+    v.push(pass(CanonicalizerPass)); // :52
+    v.push(gap(
+        "IE.propagate-and-fuse-quantize-dequantize",
+        "dialect/IE/transforms/passes/propagate_and_fuse_quantize_dequantize.cpp + NPU37XX impl/propagate_and_fuse_quantize_dequantize_strategy.cpp (:53)",
+    ));
+    v.push(gap(
+        "IE.fuse-convert-with-qdq",
+        "dialect/IE/transforms/passes/fuse_convert_with_qdq.cpp (:54)",
+    ));
+    v.push(gap(
+        "IE.swap-transpose-with-fq",
+        "dialect/IE/transforms/passes/swap_transpose_with_fq.cpp (:55, enableSwapTransposeWithFQ default TRUE)",
+    ));
+    v.push(gap(
+        "IE.propagate-dequant-through-concat",
+        "dialect/IE/transforms/passes/propagate_dequant_through_concat.cpp (:57)",
+    ));
+    v.push(gap(
+        "IE.convert-weights-to-unsigned",
+        "dialect/IE/transforms/passes/convert_weights_to_unsigned.cpp (:58)",
+    ));
+    v.push(gap(
+        "IE.fuse-quantized-ops",
+        "dialect/IE/transforms/passes/fuse_quantized_ops.cpp (:59, 59 lines) + NPU37XX impl/fuse_quantized_ops_strategy.cpp (the FuseWith{Conv,GroupConv,Add,Slice,MaxPool,Tile,AveragePool,Concat,Depth2Space,MatMul,PostOp} set)",
+    ));
+    v.push(pass(
+        crate::vpux::passes::fuse_activation_ops::FuseActivationOpsPass,
+    )); // :63 — the LowPrecision site (the comment sequence's own)
+    v.push(gap(
+        "IE.convert-weights-to-i8",
+        "dialect/IE/transforms/passes/convert_weights_to_i8.cpp (:67, enableConvertWeightsToU8I4 default TRUE)",
+    ));
+    v.push(gap(
+        "IE.convert-to-palletization-lut",
+        "NPU40XX/dialect/IE/impl/convert_to_palletization_lut_strategy.cpp (:70, enableConvertToPalletizationLUT — the exit dump's own !quant.uniform<quantile<ui4>> weight tables PROVE it ran on this corpus)",
+    ));
+    v.push(gap(
+        "IE.convert-to-mixed-precision",
+        "dialect/IE/transforms/passes/convert_to_mixed_precision.cpp (:72, 675 lines) + NPU37XX impl/convert_to_mixed_precision_strategy.cpp (the FloatOut* rewriters — THE Dequantize-into-the-conv absorption)",
+    ));
+    v.push(gap(
+        "IE.remove-quant-dequant-seq",
+        "dialect/IE/transforms/passes/remove_quant_dequant_seq.cpp (:74, enableQuantDequantRemoval default TRUE)",
+    ));
+    v.push(gap(
+        "IE.convert-weights-to-unsigned+convert-weights-to-i4",
+        "dialect/IE/transforms/passes/convert_weights_to_{unsigned,i4}.cpp (:77-79, the second U8I4 site)",
+    ));
+    v.push(gap(
+        "IE.fuse-quantized-ops#2",
+        "dialect/IE/transforms/passes/fuse_quantized_ops.cpp (:83, the second site — the ConvertWeightsToUnsigned follow-up)",
+    ));
+    v.push(gap(
+        "IE.fuse-outstanding-dequant",
+        "dialect/IE/transforms/passes/fuse_outstanding_dequant.cpp + NPU37XX impl/fuse_outstanding_dequant_strategy.cpp (:87, default TRUE)",
+    ));
+    v.push(gap(
+        "IE.convert-to-mixed-precision#2",
+        "dialect/IE/transforms/passes/convert_to_mixed_precision.cpp (:93, the second site — serves FuseQuantizedOps and FuseOutstandingDequant)",
+    ));
+    v.push(gap(
+        "IE.fuse-outstanding-quant",
+        "dialect/IE/transforms/passes/fuse_outstanding_quant.cpp + NPU37XX impl/fuse_outstanding_quant_strategy.cpp (:95, default TRUE)",
+    ));
+    v.push(pass(CanonicalizerPass)); // :97
+    v.push(gap(
+        "IE.dequantize-const",
+        "dialect/IE/transforms/passes/dequantize_const.cpp (:99 — the remaining Dequantize-on-const materializer; runtimeDequantizationLimit 512KB / enableRuntimeDequant default FALSE)",
+    ));
+    // :101-102 — enableLogDynamicQuant defaults FALSE
+    v.push(gap(
+        "IE.optimize-precision-across-function-calls",
+        "dialect/IE/transforms/passes/optimize_precision_across_function_calls.cpp (:104; no function calls on the corpus)",
+    ));
+    v.push(gap(
+        "IE.convert-quantize-ops-to-nce",
+        "dialect/IE/transforms/passes/convert_quantize_ops_to_nce_ops.cpp + NPU37XX impl (:113, enableConvertQuantizeOpsToNceOps default TRUE)",
+    ));
+    v.push(gap(
+        "IE.merge-fake-quant",
+        "dialect/IE/transforms/passes/merge_fake_quant.cpp (:116)",
+    ));
+    v.push(pass(CanonicalizerPass)); // :118 — the block-tail canonicalizer
+                                     // :264 — the late convert-shape-to-4d (enableShapeVerification=true)
     v.push(pass(ConvertShapeTo4DPass {
         force_convert_gather_to_4d: false,
         enable_shape_verification: true,

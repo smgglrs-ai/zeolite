@@ -198,6 +198,7 @@ pub(crate) fn try_fold(ctx: &mut IrContext, op: OpId) -> Result<bool, String> {
         Slice,
         ShapeCast,
         VpuShapeCast,
+        QuantizeCast,
         Other,
     }
     let kind = {
@@ -218,6 +219,7 @@ pub(crate) fn try_fold(ctx: &mut IrContext, op: OpId) -> Result<bool, String> {
             ("IE", "Slice") => FoldKind::Slice,
             ("IE", "ShapeCast") => FoldKind::ShapeCast,
             ("VPU", "ShapeCast") => FoldKind::VpuShapeCast,
+            ("IE", "QuantizeCast") => FoldKind::QuantizeCast,
             _ => FoldKind::Other,
         }
     };
@@ -596,6 +598,61 @@ pub(crate) fn try_fold(ctx: &mut IrContext, op: OpId) -> Result<bool, String> {
                     ctx.erase_op(op);
                     return Ok(true);
                 }
+            }
+            Ok(false)
+        }
+        // quantize_cast.cpp:57-63 QuantizeCastOp::fold +
+        // FuseQuantizeCasts (:69-96, registered through
+        // getCanonicalizationPatterns). THE MILE-8 G-chain fold: after
+        // convert-constant-dynamic-dequantize-to-dequantize embeds the
+        // const scales/zps into the QuantizeCast's quant type, THIS
+        // fold re-types the weight const at that quant type
+        // (attr.transform().castElemType(elemType) — the
+        // #const.CastElemType<quant-uniform-spelling> form the
+        // reference's own dumps pin, e.g. probe-ccdd's
+        // `[#const.SubView<...>, #const.Reshape<...>,
+        // #const.ConvertElemType<si8>, #const.CastElemType<si4>]`
+        // chains).
+        FoldKind::QuantizeCast => {
+            let input = ctx.op(op).operands[0];
+            // :58-59 — the identity fold: in == out -> the input
+            if ctx.value(input).ty == ctx.value(results[0]).ty {
+                ctx.replace_all_uses_with(results[0], input);
+                ctx.erase_op(op);
+                return Ok(true);
+            }
+            // FuseQuantizeCasts (:69-96): QC(QC(x, t2), t3) -> QC(x, t3)
+            // (the canonicalization pattern's own form, no type guard)
+            if let Some(def) = ctx.defining_op(input) {
+                if ctx.op(def).name == OpName::new("IE", "QuantizeCast") {
+                    let inner_input = ctx.op(def).operands[0];
+                    let dst = ctx.get_attr(op, "dst_elem_type").cloned();
+                    let out_ty = ctx.value(results[0]).ty.clone();
+                    let loc = ctx.op(op).loc.clone().unwrap_or_default();
+                    let collapsed = crate::vpux::ir::create_op_at(
+                        ctx,
+                        OpName::new("IE", "QuantizeCast"),
+                        vec![inner_input],
+                        vec![out_ty],
+                        Some(loc),
+                        InsertPos::Before(op),
+                    );
+                    if let Some(d) = dst {
+                        ctx.set_attr(collapsed, "dst_elem_type", d);
+                    }
+                    let new_v = ctx.op(collapsed).results[0];
+                    ctx.replace_all_uses_with(results[0], new_v);
+                    ctx.erase_op(op);
+                    return Ok(true);
+                }
+            }
+            // :60-62 — the const arm: CastElemType at the quant type
+            // (the QuantizeCast-into-the-weight-const fold)
+            let out_ty = ctx.value(results[0]).ty.clone();
+            if let Some(folded) = fold_const_quantize_cast(ctx, op, out_ty) {
+                ctx.replace_all_uses_with(results[0], folded);
+                ctx.erase_op(op);
+                return Ok(true);
             }
             Ok(false)
         }
@@ -1510,7 +1567,56 @@ fn stamp_folded_cast_storage(
     }
 }
 
-/// transpose.cpp:368-371, the const half of `TransposeOp::fold`:
+/// quantize_cast.cpp:60-62 — QuantizeCastOp::fold's const arm:
+/// `attr.transform().castElemType(elemType).get()` — the weight const
+/// re-typed at the cast's quant type, the byte window unchanged
+/// (CastElemType's moveBuffer semantics) and the transform chain
+/// extended by `#const.CastElemType<!quant.uniform<...>>`. MILE-8 DSIE
+/// (G): this is the fold that turns the +2970 QuantizeCast population
+/// into quantized weight consts.
+fn fold_const_quantize_cast(
+    ctx: &mut IrContext,
+    op: OpId,
+    out_ty: crate::vpux::ir::types::NdType,
+) -> Option<ValueId> {
+    let input = ctx.op(op).operands[0];
+    let def = ctx.defining_op(input)?;
+    if ctx.op(def).name != OpName::new("const", "Declare") {
+        return None;
+    }
+    // the quant spelling the transform arg carries — the CAST's own
+    // dst_elem_type attr (the quant type the pass embedded)
+    let quant_spelling = ctx
+        .get_attr(op, "dst_elem_type")
+        .and_then(|a| a.as_str().map(|s| s.to_string()))
+        .or_else(|| out_ty.quant.as_ref().map(|q| q.to_mlir_string()))?;
+    let base_loc = ctx.op(op).loc.clone().unwrap_or_default();
+    let new = crate::vpux::ir::create_op_at(
+        ctx,
+        OpName::new("const", "Declare"),
+        vec![],
+        vec![out_ty.clone()],
+        Some(format!("{base_loc}.quantizecast")),
+        InsertPos::Before(op),
+    );
+    for key in ["content", "content_bytes", "content_attr"] {
+        if let Some(a) = ctx.get_attr(def, key).cloned() {
+            ctx.set_attr(new, key, a);
+        }
+    }
+    stamp_const_transform(
+        ctx,
+        new,
+        def,
+        format!("#const.CastElemType<{quant_spelling}>"),
+    );
+    // the bytes keep the SOURCE storage element (moveBuffer): readers
+    // convert through storage_elem just like the convert fold
+    crate::vpux::dialect::ie::propagate_storage_elem(ctx, new, def);
+    Some(ctx.op(new).results[0])
+}
+
+/// quantize_cast.cpp:368-371, the const half of `TransposeOp::fold`:
 /// `cst.transform().transpose(orderAttr).get()` — the transposed const
 /// carries the PERMUTED content (both the logical shape and the memory
 /// offsets change; see `transpose_content_bytes`).
