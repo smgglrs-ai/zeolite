@@ -295,3 +295,137 @@ honest, measurable increment.
    plumbing, trait boundaries) reported with their C++ lines.
 6. **The corpus is frozen.** New corpus entries only ADD (a new arch
    target, a new op class) — never silently change an existing entry.
+
+## 7. The equivalence protocol for OUTPUT-CHANGING optimizations (stage38-opt, 2026-12-02)
+
+The five corpus byte gates prove the STRONGEST equivalence class:
+byte-identical blobs. Every optimization landed to date is in that
+class — the compiler's observable behavior cannot change because its
+output does not change by a single byte. That class is now the
+DEFAULT bar: an optimization that keeps all five gates IDENTICAL is
+proven behavior-preserving BY CONSTRUCTION (device behavior is a pure
+function of the blob bytes + the network inputs) and needs nothing
+else.
+
+This section defines what an optimization that CHANGES the output
+blob must prove instead — the protocol for the next phase (the
+mission-documented follow-up: optimizations that alter emitted bytes,
+e.g. a better scheduler order, a different barrier assignment, a
+fused task the reference does not emit).
+
+### 7.1 The class taxonomy
+
+| class | output bytes | required proof | example |
+|---|---|---|---|
+| **A. byte-identical** | unchanged | the five corpus gates (this is the whole proof) | the stage38-opt content-key memo, the zdec9 odometers |
+| **B. device-equivalent** | changed | §7.2 device differential + §7.3 section ledger + §7.4 frozen invariants | a scheduling-order change that emits a different but dataflow-equal task graph |
+| **C. numerics-envelope** | changed | class B + a DECLARED, per-entry ulp envelope on every network output (the stage17-realweights precedent: no non-finite, ≥90% within N ulp, argmax/prediction agreement where the corpus entry has a semantic output) | a kernel-level fusion that reorders an accumulation |
+
+An output-changing optimization must ALSO keep every OTHER corpus
+entry in class A where it does not fire (the regression discipline:
+the change is gated per entry; an entry whose blob stays
+byte-identical proves the optimization declined on that graph).
+
+### 7.2 The device differential (the class-B gate)
+
+zeolite EXECUTES blobs on the real NPU through its own 1:1 driver
+stack (`Graph::initialize` → `HostParsedInference` →
+`VpuInferenceExecute` on `/dev/accel/accel0`, the `run_blob` /
+`zeolite exec` path, hardware-validated since Stage 4). That is the
+differential instrument:
+
+```
+zeolite vpux-devdiff <golden.blob> <candidate.blob> [--entry NAME]
+```
+
+1. **Input generation (deterministic)**: per corpus entry, a seeded
+   input set derived from the entry's io sections — every
+   `io.NetworkInput` argument shape filled with a seeded PRNG pattern
+   in the argument's declared precision (the zdec2/zattn fixtures
+   already pin input shapes; the seed and generator are recorded in
+   the harness so a failure reproduces bit-exactly). Multiple seeds
+   (≥3) — one seed can be blind to an uninitialized-memory bug.
+2. **Execution**: BOTH blobs run on the SAME device context, same
+   input BOs, one after the other (the golden first — the reference
+   blob is the ground truth by definition of the corpus), job status
+   must be 0 for both. The harness reuses the exec-shave pattern for
+   graph-input JIT binding (the profiling-BO requirement for
+   SHAVE-carrying blobs is part of that pattern).
+3. **Output comparison**: every `io.NetworkOutput` buffer compared
+   BIT-EXACTLY (class B) — copy both back through the DMA_MEM path
+   and memcmp. Any mismatch = exit 1 with the first divergent
+   (argument, byte offset, both values).
+4. **Determinism cross-check**: both blobs run TWICE; a blob whose
+   own two runs differ is rejected before the comparison (a
+   nondeterministic candidate cannot be gated).
+5. **The negative control**: the harness self-checks once per
+   corpus by diffing the golden against ITSELF through the full
+   execute-compare path (must pass) — this catches harness drift
+   (e.g. an input-binding bug that makes every comparison vacuous).
+
+Class C replaces step 3 with the declared envelope (max |Δ|, ulp
+histogram, non-finite count, and — where the entry has one — the
+semantic prediction: mnist-12's digit, zdec2's argmax token) and adds
+the reason the envelope is what it is (which accumulation order
+changed, the cancellation analysis — the bench-probe-q6k
+cancellation-aware-gate precedent).
+
+### 7.3 The section-level diff ledger
+
+`zeolite vpux-diff` already decomposes a divergence per ELF section.
+A class-B/C change lands with a LEDGER: for every section that
+differs, the owner and the reason (the same discipline the zdec16-18
+sessions used to drive zdec2 to byte-identity, now read in the
+opposite direction — not "why do we differ from the golden" but
+"what did we deliberately change and why it is equivalent"). The
+ledger lives in the landing commit message and the session report;
+sections that changed for no documented reason fail review exactly
+as an unexplained gate regression does.
+
+### 7.4 The frozen invariants (byte-identical even under class B/C)
+
+Whatever the optimization does to task/barrier/constant sections,
+these sections must stay BYTE-IDENTICAL because the CONSUMER (the
+1:1 UMD stack, the L0 driver, the firmware) depends on them
+structurally, not semantically:
+
+- `io.*` — the network argument tables (names, shapes, precisions,
+  layouts, order): the L0 graph-extension surface parses these
+  field-for-field (l0diff-pinned); a change here breaks the
+  drop-in contract.
+- `meta.PlatformInfo`, `compatibility_string`, `info.compiler.hash`
+  aside (which records the PRODUCING compiler id — a class-B
+  candidate is by definition not the reference compiler; see 7.5).
+- `.strtab`/`.symstrtab` and every symtab/rela section that the
+  loader resolves by NAME (the ELF container contract; §4).
+- The logical (no-file-space) section inventory — a change to WHICH
+  sections exist is a format change, not an optimization.
+
+### 7.5 The compiler-hash question (recorded, unresolved)
+
+The golden blobs carry `info.compiler.hash` = the reference
+compiler's build id. A class-B candidate has three options: (a) keep
+emitting the reference's hash (dishonest about the producer but
+byte-compatible with anything that pins it), (b) emit its own
+(identity-splitting — the UMD stack treats it as an opaque string,
+but a future cache-key consumer could diverge), (c) gate it. The
+protocol REQUIRES choosing explicitly and recording the choice in
+the ledger; the default until a consumer is shown to care is (a)
+with a `// OPT:` comment at the emit site.
+
+### 7.6 Why this protocol is sound
+
+The device differential closes the loop the byte gates open: class A
+proves the compiler did not change its output; the differential
+proves the changed output computes the same function ON THE HARDWARE
+through the full firmware path — including every behavior the blob
+encoding has that our models do not (the stage18-ffncrack barrier
+geometry, the OOO DMA semantics, the WLM page player). It is the
+same trust ladder as the UMD translation: the only trusted
+components are the firmware and the kernel driver, and the
+differential runs both candidates through exactly those.
+
+**The gates this session (stage38-opt) are all class A** — the
+device differential is DESIGNED here (the harness is the recorded
+follow-up; the corpus blobs' io sections and the exec path it needs
+are already in the tree), not yet built.

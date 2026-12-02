@@ -175,11 +175,52 @@ impl RewritePattern for ConvertConstToAttr {
 /// same surface — mlir's applyPatternsAndFoldGreedily, the function
 /// the vpux walk_utils applyPatternsGreedily calls).
 pub(crate) fn try_fold(ctx: &mut IrContext, op: OpId) -> Result<bool, String> {
-    let name = ctx.op(op).name.clone();
+    // PERF (the stage38-opt round): the match ran on
+    // `name.to_string().as_str()` — a fresh String per fold ATTEMPT
+    // (per op per canonicalizer iteration per pass, 32,598 attempts
+    // on the zdec2 chain = 46.8M instructions of allocation). The
+    // kind is computed from borrowed &strs before any ctx mutation —
+    // the dispatch set is unchanged.
+    #[derive(Clone, Copy, PartialEq)]
+    enum FoldKind {
+        Reshape,
+        Convert,
+        SubView,
+        GenericReshape,
+        PermuteCast,
+        Reorder,
+        Transpose,
+        IePermuteCast,
+        MemPermute,
+        AffineReshape,
+        Slice,
+        ShapeCast,
+        VpuShapeCast,
+        Other,
+    }
+    let kind = {
+        let n = &ctx.op(op).name;
+        match (n.dialect.as_str(), n.op.as_str()) {
+            ("IE", "Reshape") => FoldKind::Reshape,
+            ("IE", "Convert") => FoldKind::Convert,
+            ("VPUIP", "SubView") => FoldKind::SubView,
+            ("VPUIP", "GenericReshape") => FoldKind::GenericReshape,
+            ("VPUIP", "PermuteCast") => FoldKind::PermuteCast,
+            ("IE", "Reorder") => FoldKind::Reorder,
+            ("IE", "Transpose") => FoldKind::Transpose,
+            ("IE", "PermuteCast") => FoldKind::IePermuteCast,
+            ("IE", "MemPermute") => FoldKind::MemPermute,
+            ("IE", "AffineReshape") => FoldKind::AffineReshape,
+            ("IE", "Slice") => FoldKind::Slice,
+            ("IE", "ShapeCast") => FoldKind::ShapeCast,
+            ("VPU", "ShapeCast") => FoldKind::VpuShapeCast,
+            _ => FoldKind::Other,
+        }
+    };
     let results = ctx.op(op).results.clone();
-    match name.to_string().as_str() {
+    match kind {
         // reshape.cpp:123-137
-        "IE.Reshape" => {
+        FoldKind::Reshape => {
             let input = ctx.op(op).operands[0];
             let in_ty = ctx.value(input).ty.clone();
             let out_ty = ctx.value(results[0]).ty.clone();
@@ -198,7 +239,7 @@ pub(crate) fn try_fold(ctx: &mut IrContext, op: OpId) -> Result<bool, String> {
             Ok(false)
         }
         // convert.cpp:59-68
-        "IE.Convert" => {
+        FoldKind::Convert => {
             // GQA2 RECONCILE: IE.ConvertOp carries mlir's CastOpInterface
             // (IE/ops/data_type.td:24) — the interface's built-in identity
             // fold (mlir/lib/Interfaces/CastInterfaces.cpp, registered
@@ -274,7 +315,7 @@ pub(crate) fn try_fold(ctx: &mut IrContext, op: OpId) -> Result<bool, String> {
         // SubView's explicit strides; this substrate's FuseConstants
         // subviews keep None strides on both sides, so a plain ==
         // over-fires — the m4 byte gate is the boundary)
-        "VPUIP.SubView" => {
+        FoldKind::SubView => {
             if let Some(folded) = fold_const_subview(ctx, op) {
                 ctx.replace_all_uses_with(results[0], folded);
                 ctx.erase_op(op);
@@ -285,7 +326,7 @@ pub(crate) fn try_fold(ctx: &mut IrContext, op: OpId) -> Result<bool, String> {
         // VPUIP::GenericReshapeOp::fold's const arm — the bytes ride
         // unchanged; the shape re-bases (the identity arm is not
         // translated, same strides judgment as SubView above)
-        "VPUIP.GenericReshape" => {
+        FoldKind::GenericReshape => {
             // generic_reshape.cpp:125-133 — the identity arm FIRST
             // (getInput().getType() == getOutput().getType() => the
             // input). The full NdType comparison (strides encoding
@@ -322,7 +363,7 @@ pub(crate) fn try_fold(ctx: &mut IrContext, op: OpId) -> Result<bool, String> {
         // window; a NON-splat const declines (the reference's own
         // per-arm data movement is the m4 chain's byte-verified form —
         // it keeps the unfolded op, the previously-gated state)
-        "VPUIP.PermuteCast" => {
+        FoldKind::PermuteCast => {
             if let Some(folded) = fold_const_declare_splat_permute(ctx, op) {
                 ctx.replace_all_uses_with(results[0], folded);
                 ctx.erase_op(op);
@@ -330,7 +371,7 @@ pub(crate) fn try_fold(ctx: &mut IrContext, op: OpId) -> Result<bool, String> {
             }
             Ok(false)
         }
-        "IE.MemPermute" => {
+        FoldKind::MemPermute => {
             let input = ctx.op(op).operands[0];
             let identity_mem_perm =
                 crate::vpux::passes::propagate_mem_permute_through_softmax::mem_permute_mem_perm(
@@ -354,7 +395,7 @@ pub(crate) fn try_fold(ctx: &mut IrContext, op: OpId) -> Result<bool, String> {
         // (applyPatternsAndFoldGreedily) then removes them (member-285
         // AR 57->47, 10 eliminated); our no-fold driver left 4 of them
         // standing as moved ".fused_with_other" forms.
-        "IE.AffineReshape" => {
+        FoldKind::AffineReshape => {
             let input = ctx.op(op).operands[0];
             if ctx.value(input).ty == ctx.value(results[0]).ty {
                 ctx.replace_all_uses_with(results[0], input);
@@ -372,7 +413,7 @@ pub(crate) fn try_fold(ctx: &mut IrContext, op: OpId) -> Result<bool, String> {
         // OptimizeSliceExpand site (the dump-derived round-7 finding:
         // the reference's member-281 Slice 4->0 where our pass left
         // the replaced slice alive).
-        "IE.Slice" => {
+        FoldKind::Slice => {
             let input = ctx.op(op).operands[0];
             if ctx.value(input).ty == ctx.value(results[0]).ty {
                 ctx.replace_all_uses_with(results[0], input);
@@ -387,7 +428,7 @@ pub(crate) fn try_fold(ctx: &mut IrContext, op: OpId) -> Result<bool, String> {
         // identity ShapeCasts the reference does not carry (the +4 SC
         // baseline the round-7 bisect decomposed — the reference's
         // greedy driver folds them at the first canonicalizer).
-        "IE.ShapeCast" => {
+        FoldKind::ShapeCast => {
             let input = ctx.op(op).operands[0];
             if ctx.value(input).ty == ctx.value(results[0]).ty {
                 ctx.replace_all_uses_with(results[0], input);
@@ -401,7 +442,7 @@ pub(crate) fn try_fold(ctx: &mut IrContext, op: OpId) -> Result<bool, String> {
         // the post-c2V ConvertToShapeCast turns the gather chains'
         // identity Reshapes into identity ShapeCasts, which the
         // reference's greedy driver folds at the same canonicalizer)
-        "VPU.ShapeCast" => {
+        FoldKind::VpuShapeCast => {
             let input = ctx.op(op).operands[0];
             if ctx.value(input).ty == ctx.value(results[0]).ty {
                 ctx.replace_all_uses_with(results[0], input);
@@ -415,7 +456,7 @@ pub(crate) fn try_fold(ctx: &mut IrContext, op: OpId) -> Result<bool, String> {
         // (runs inside the greedy driver the MemPermuteProcessing
         // executor uses — the mnist residual PC after the pool-ODU
         // fusion, round 6)
-        "IE.PermuteCast" => {
+        FoldKind::IePermuteCast => {
             let input = ctx.op(op).operands[0];
             let identity_mem_perm = ctx
                 .get_attr(op, "mem_perm")
@@ -432,7 +473,7 @@ pub(crate) fn try_fold(ctx: &mut IrContext, op: OpId) -> Result<bool, String> {
             Ok(false)
         }
         // reorder.cpp:73-85
-        "IE.Reorder" => {
+        FoldKind::Reorder => {
             let input = ctx.op(op).operands[0];
             // :74-76 — identity reorder folds to the input
             if ctx.value(input).ty == ctx.value(results[0]).ty {
@@ -451,7 +492,7 @@ pub(crate) fn try_fold(ctx: &mut IrContext, op: OpId) -> Result<bool, String> {
             Ok(false)
         }
         // transpose.cpp:353-372
-        "IE.Transpose" => {
+        FoldKind::Transpose => {
             let input = ctx.op(op).operands[0];
             // :356-366 — identity order folds to the input (the order is
             // in the attr form after ConvertConstToAttr)
@@ -478,7 +519,7 @@ pub(crate) fn try_fold(ctx: &mut IrContext, op: OpId) -> Result<bool, String> {
             }
             Ok(false)
         }
-        _ => Ok(false),
+        FoldKind::Other => Ok(false),
     }
 }
 
@@ -639,7 +680,7 @@ fn reorder_content_bytes(
 /// A const with NO recorded chain (an import const, or a pass-created
 /// const) carries NO identity here and never folds: the reference's
 /// own importer never resource-shares them.
-pub(crate) fn content_attr_of(ctx: &IrContext, op: OpId) -> Option<Attribute> {
+pub(crate) fn content_attr_of(ctx: &mut IrContext, op: OpId) -> Option<Attribute> {
     if let Some(k) = ctx.op(op).attrs.get("content_attr") {
         return Some(k.clone());
     }
@@ -654,18 +695,38 @@ pub(crate) fn content_attr_of(ctx: &IrContext, op: OpId) -> Option<Attribute> {
     // kind-major band). The import windows (the Opaque `content`
     // form, offset-bearing) and the FuseConstants products (no
     // content attr) are RESOURCE-based — distinct, never merged.
-    // PERF: the structural key is a 64-bit FNV-1a hash of the bytes,
+    // PERF (the stage32-zdec6 round): the structural key is a 64-bit FNV-1a hash of the bytes,
     // not the bytes themselves (the folder walk queries every const
     // at every canonicalizer iteration — cloning the windows dominated
     // the zdec2 compile; the hash is compared WITH the exact type,
     // and the survivors' real bytes are byte-gated by the blob diff)
-    match ctx.op(op).attrs.get("content") {
+    //
+    // PERF (the stage38-opt round): the hash is recomputed by EVERY
+    // canonicalizer invocation (the chain runs ~15 of them) and by
+    // every greedy-driver fold round over the SAME immutable const —
+    // zdec2's dense weight tables re-hashed megabytes per pass (~23%
+    // of the whole compile's instructions). The memo returns the
+    // EXACT fnv1a value the recomputation would produce (keyed by
+    // OpId, sound because a const's `content` attr is
+    // creation-immutable — see IrContext::content_key_memo), so the
+    // folder's key partition — which gates merges on key equality
+    // ALONE (no exact-bytes backstop in the folder arm) — is
+    // bit-identical; the five corpus byte gates prove it.
+    let cached = ctx.content_key_memo.get(&op).map(|k| k.clone());
+    if let Some(k) = cached {
+        return Some(k);
+    }
+    let key = match ctx.op(op).attrs.get("content") {
         Some(Attribute::Bytes(b)) => Some(Attribute::Int {
             value: fnv1a(b) as i64,
             width: 64,
         }),
         _ => None,
+    };
+    if let Some(k) = &key {
+        ctx.content_key_memo.insert(op, k.clone());
     }
+    key
 }
 
 /// FNV-1a over a byte window (the structural-key hash above).
@@ -681,7 +742,11 @@ fn fnv1a(b: &[u8]) -> u64 {
 /// The derived key a const-materializing fold stamps: the base's
 /// identity (its recorded chain, or — for a chainless base — the base
 /// op's own unique id, the base RESOURCE) + the transform descriptor.
-pub(crate) fn derived_content_attr(ctx: &IrContext, base: OpId, transform: String) -> Attribute {
+pub(crate) fn derived_content_attr(
+    ctx: &mut IrContext,
+    base: OpId,
+    transform: String,
+) -> Attribute {
     let base_key =
         content_attr_of(ctx, base).unwrap_or_else(|| Attribute::Opaque(format!("op{}", base.0)));
     Attribute::Opaque(format!("{base_key:?}|{transform}"))
@@ -800,11 +865,8 @@ fn fold_const_subview(ctx: &mut IrContext, op: OpId) -> Option<ValueId> {
     if let Some(c) = content {
         ctx.set_attr(new, "content", c);
     }
-    ctx.set_attr(
-        new,
-        "content_attr",
-        derived_content_attr(ctx, def, format!("subview@{linear}+{count}")),
-    );
+    let key = derived_content_attr(ctx, def, format!("subview@{linear}+{count}"));
+    ctx.set_attr(new, "content_attr", key);
     crate::vpux::dialect::ie::propagate_storage_elem(ctx, new, def);
     Some(ctx.op(new).results[0])
 }
@@ -860,11 +922,8 @@ fn fold_const_declare(
         ctx.set_attr(new, "content_bytes", value.clone());
         if same_as_content {
             ctx.set_attr(new, "content", value);
-            ctx.set_attr(
-                new,
-                "content_attr",
-                derived_content_attr(ctx, def, format!("{kind}::{out_ty_for_perm:?}")),
-            );
+            let key = derived_content_attr(ctx, def, format!("{kind}::{out_ty_for_perm:?}"));
+            ctx.set_attr(new, "content_attr", key);
             crate::vpux::dialect::ie::propagate_storage_elem(ctx, new, def);
             return Some(ctx.op(new).results[0]);
         }
@@ -880,11 +939,8 @@ fn fold_const_declare(
         };
         ctx.set_attr(new, "content", permuted.map(Attribute::Bytes).unwrap_or(c));
     }
-    ctx.set_attr(
-        new,
-        "content_attr",
-        derived_content_attr(ctx, def, format!("{kind}::{out_ty_for_perm:?}")),
-    );
+    let key = derived_content_attr(ctx, def, format!("{kind}::{out_ty_for_perm:?}"));
+    ctx.set_attr(new, "content_attr", key);
     crate::vpux::dialect::ie::propagate_storage_elem(ctx, new, def);
     Some(ctx.op(new).results[0])
 }
@@ -940,11 +996,8 @@ fn fold_const_declare_transpose(
             }
         }
     }
-    ctx.set_attr(
-        new,
-        "content_attr",
-        derived_content_attr(ctx, def, format!("transpose::{order:?}::{out_ty:?}")),
-    );
+    let key = derived_content_attr(ctx, def, format!("transpose::{order:?}::{out_ty:?}"));
+    ctx.set_attr(new, "content_attr", key);
     crate::vpux::dialect::ie::propagate_storage_elem(ctx, new, def);
     Some(ctx.op(new).results[0])
 }
