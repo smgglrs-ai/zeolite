@@ -1914,6 +1914,90 @@ fn main() {
                 }
             }
         }
+        "vpux-walk" => {
+            // zeolite vpux-walk <model.xml> <model.bin> — the FIRST-MILE
+            // walk: run OUR translation chain (the wave-2 frontend:
+            // deserialize_ir_model_base + IE import_network) over an OV IR
+            // pair and characterize where it stops — the named error plus
+            // the op-type histogram of everything at/after the stop (the
+            // owner table for the next waves). Exit 0 always: the walk is
+            // a characterization, not a gate.
+            let (x, b) = match (args.get(2), args.get(3)) {
+                (Some(x), Some(b)) => (x.clone(), b.clone()),
+                _ => {
+                    eprintln!("usage: zeolite vpux-walk <model.xml> <model.bin>");
+                    std::process::exit(2);
+                }
+            };
+            let xml = std::fs::read(&x).unwrap_or_else(|e| panic!("read {x}: {e}"));
+            let bin = std::fs::read(&b).unwrap_or_else(|e| panic!("read {b}: {e}"));
+            let model = match zeolite::vpux::frontend::ov_ir::read_model(&xml, &bin) {
+                Ok(m) => m,
+                Err(e) => {
+                    println!("vpux-walk: DESERIALIZE stop: {e}");
+                    std::process::exit(0);
+                }
+            };
+            println!(
+                "vpux-walk: deserialized {} layers, {} params, {} results",
+                model.layers.len(),
+                model.parameter_idxs.len(),
+                model.result_idxs.len()
+            );
+            match zeolite::vpux::frontend::ie::import_network(
+                &model,
+                &zeolite::vpux::frontend::ie::ImportNetworkConfig::default(),
+            ) {
+                Ok(m) => println!(
+                    "vpux-walk: IE import COMPLETE ({} ops) — the frontend covers this model",
+                    m.ops.len()
+                ),
+                Err(e) => {
+                    println!("vpux-walk: IE IMPORT stop: {e}");
+                    // The remaining-surface histogram: every layer type the
+                    // importer dispatch does not cover (the reference's
+                    // getParser table, IE.cpp:382-604), counted over the
+                    // whole model — the named owners of the next waves.
+                    // NB: the deserializer normalizes the IR-v11 "Const"
+                    // spelling to "Constant" (ov_ir.rs:375) before dispatch.
+                    let covered = [
+                        "Parameter",
+                        "Result",
+                        "Constant",
+                        "Add",
+                        "Multiply",
+                        "MatMul",
+                        "Softmax",
+                        "Relu",
+                        "Sigmoid",
+                        "Split",
+                        "Convolution",
+                        "MaxPool",
+                        "Gather",
+                        "Reshape",
+                        "Transpose",
+                        "RoPE",
+                        "GroupQueryAttention",
+                    ];
+                    let mut hist = std::collections::BTreeMap::new();
+                    for l in &model.layers {
+                        if !covered.contains(&l.type_name.as_str()) {
+                            *hist.entry(l.type_name.clone()).or_insert(0usize) += 1;
+                        }
+                    }
+                    println!("vpux-walk: uncovered layer types (count = the wave-4+ owners):");
+                    let mut total = 0usize;
+                    for (t, n) in hist {
+                        println!("vpux-walk:   {t:<28} {n}");
+                        total += n;
+                    }
+                    println!(
+                        "vpux-walk:   TOTAL {total} of {} layers",
+                        model.layers.len()
+                    );
+                }
+            }
+        }
         "vpux-golden" => {
             // zeolite vpux-golden <model.xml> <model.bin> -o <out.blob>
             // [--options STR] — the ORACLE: compile an OV IR pair through
