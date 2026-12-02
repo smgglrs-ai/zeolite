@@ -708,15 +708,15 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
         enable_grouped_matmul: options.enable_grouped_matmul,
     }));
     // buildInitialTransformationsPipeline (IE/transforms/pipelines.cpp:147-195)
+    v.push(gap(
+        "IE.fuse-dynamic-quantize",
+        "dialect/IE/transforms/passes/fuse_dynamic_quantize.cpp",
+    ));
+    // :152 — MILE-3 DSIE2: TRANSLATED (the classic ReduceMean quartet
+    // arm; the ReduceSum/Transpose/Select-eps arms are loud on reach).
+    // FIRES 57x on the LLM graph (the IE-exit census's IE.RMS 57).
+    v.push(pass(crate::vpux::passes::fuse_rms_norm::FuseRMSNormPass));
     for (id, cite) in [
-        (
-            "IE.fuse-dynamic-quantize",
-            "dialect/IE/transforms/passes/fuse_dynamic_quantize.cpp",
-        ),
-        (
-            "IE.fuse-rms-norm",
-            "dialect/IE/transforms/passes/fuse_rms_norm.cpp",
-        ),
         (
             "IE.resolve-strided-slice",
             "dialect/IE/transforms/passes/resolve_strided_slice.cpp",

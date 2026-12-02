@@ -1147,8 +1147,9 @@ fn pinned_pipeline_reaches_the_recorded_gaps_in_order() {
     // (convert-precision-to-i32, swap-operations, fuse-scale,
     // resolve-scatter-update-by-transpose, swap-view-op-and-clamp,
     // propagate-mem-permute-before-op, adjust-input-shape — swap-
-    // operations at BOTH pinned sites) = 61
-    assert_eq!(translated, 61, "the translated subset shrank"); // the pinned prefix order (NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198)
+    // operations at BOTH pinned sites) = 61; MILE-3 DSIE2: + FuseRMSNorm
+    // (member 22, the RMS quartet fusion) = 62
+    assert_eq!(translated, 62, "the translated subset shrank"); // the pinned prefix order (NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198)
     assert_eq!(
         &names[..4],
         &[

@@ -1437,7 +1437,12 @@ impl<'m, 'a> Importer<'m, 'a> {
             vec![input],
             self.result_types(layer),
             vec![
-                ("axes", IeAttr::I64Array(axes)),
+                // MILE-3 DSIE2: the .td attr spelling (reduce.td:
+                // axes_value:I64ArrayAttr) — the pass readers
+                // (fuse_rms_norm, convert_shape_to_4d, optimize_reorders)
+                // parse `axes_value`; the OV-side `axes` operand is what
+                // the reference importer folds into the attr.
+                ("axes_value", IeAttr::I64Array(axes)),
                 ("keep_dims", IeAttr::Bool(keep_dims)),
             ],
         );
@@ -2027,7 +2032,7 @@ mod tests {
         let m = import(RMS_XML, &bin);
         let rm = &m.ops[1];
         assert_eq!(rm.name.to_string(), "IE.ReduceMean");
-        assert_eq!(rm.attr("axes"), Some(&IeAttr::I64Array(vec![2])));
+        assert_eq!(rm.attr("axes_value"), Some(&IeAttr::I64Array(vec![2])));
         assert_eq!(rm.attr("keep_dims"), Some(&IeAttr::Bool(true)));
         assert_eq!(rm.operands.len(), 1);
     }

@@ -24,9 +24,9 @@
 
 use crate::vpux::dialect::ie;
 use crate::vpux::dialect::ie_shape::{
-    align_shape_to_4d, align_shapes, get_dim_map_generic, get_dim_merge_map_with_2_inputs,
-    get_merged_shape_and_axes, is_trivial_dim, nce_alignment, try_and_convert_2_nce_shape,
-    TARGET_TENSOR_DIM,
+    align_shape_to_4d, align_shape_to_reference_shape_size, align_shapes, get_dim_map_generic,
+    get_dim_merge_map_with_2_inputs, get_merged_shape_and_axes, is_trivial_dim, nce_alignment,
+    try_and_convert_2_nce_shape, MergeMap, TARGET_TENSOR_DIM,
 };
 use crate::vpux::ir::types::{DimsOrder, ElemType, MemoryKind, NdType, Shape};
 use crate::vpux::ir::{Attribute, IrContext, OpId, OpName, ValueId};
@@ -545,6 +545,303 @@ impl ConversionPattern for TransposeConverter {
             .raw()
             .to_vec();
         let out_reshape = create_reshape_rw(rw, op, "reshape_out", transpose_out, output_shape);
+        rw.replace_op(op, &[out_reshape]);
+        Ok(true)
+    }
+}
+
+/// RMSOpConverter (convert_shape_to_4d.cpp:1283-1336 +
+/// alignRMSShapeTo4D :1299-1312): RMS reduces over the innermost dim,
+/// so all outer dims merge into C/H as balanced as possible (the ≤4D
+/// arm pads with leading 1s; the 5D+ arm needs getBalancedDimIndex,
+/// :98-112). MILE-3 DSIE2: the fuse-rms-norm product (the rank-1
+/// gamma) reaches it — the ≤4D arm.
+pub struct RmsConverter;
+
+fn align_rms_shape_to_4d(shape: &[i64]) -> Result<Vec<i64>, String> {
+    const TARGET: usize = 4;
+    let rank = shape.len();
+    if rank <= TARGET {
+        let mut new_shape = vec![1i64; TARGET - rank];
+        new_shape.extend_from_slice(shape);
+        return Ok(new_shape);
+    }
+    // getBalancedDimIndex (:98-112) over the outer dims
+    let merge = &shape[..rank - 1];
+    let (mut dim_h, mut dim_w): (i64, i64) = (1, 1);
+    let (mut front, mut back) = (0usize, merge.len());
+    while front < back {
+        if dim_w < dim_h {
+            back -= 1;
+            dim_w *= merge[back];
+        } else {
+            dim_h *= merge[front];
+            front += 1;
+        }
+    }
+    let merged_c: i64 = merge[..front].iter().product();
+    let merged_h: i64 = merge[front..].iter().product();
+    Ok(vec![1, merged_c, merged_h, shape[rank - 1]])
+}
+
+impl ConversionPattern for RmsConverter {
+    fn name(&self) -> &'static str {
+        "ConvertShapeTo4DPass::RMSOpConverter"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/IE/transforms/passes/convert_shape_to_4d.cpp:1283-1336"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(OpName::new("IE", "RMS"))
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut ConversionDriver) -> Result<bool, String> {
+        let input = rw.ctx.op(op).operands[0];
+        let gamma = rw.ctx.op(op).operands[1];
+        let in_shape: Vec<i64> = rw.ctx.value(input).ty.shape.raw().to_vec();
+        let gamma_shape: Vec<i64> = rw.ctx.value(gamma).ty.shape.raw().to_vec();
+        let new_in_shape = align_rms_shape_to_4d(&in_shape)?;
+        let new_gamma_shape = align_rms_shape_to_4d(&gamma_shape)?;
+        let in_reshape = create_reshape_rw(rw, op, "reshape_in", input, new_in_shape.clone());
+        let gamma_reshape = create_reshape_rw(rw, op, "reshape_gamma", gamma, new_gamma_shape);
+        // IE::RMSOp::create — the result type is the reshaped input's
+        // (RMS keeps the input type).
+        let out_ty = rw.ctx.value(in_reshape).ty.clone();
+        let new_rms = rw.create_before(
+            op,
+            OpName::new("IE", "RMS"),
+            vec![in_reshape, gamma_reshape],
+            vec![out_ty],
+        );
+        for (k, v) in rw.ctx.op(op).attrs.clone() {
+            rw.ctx.set_attr(new_rms, &k, v);
+        }
+        let new_rms_out = rw.ctx.op(new_rms).results[0];
+        let output_shape: Vec<i64> = rw
+            .ctx
+            .value(rw.ctx.op(op).results[0])
+            .ty
+            .shape
+            .raw()
+            .to_vec();
+        let out_reshape = create_reshape_rw(rw, op, "reshape_out", new_rms_out, output_shape);
+        rw.replace_op(op, &[out_reshape]);
+        Ok(true)
+    }
+}
+
+/// ConcatConverter (convert_shape_to_4d.cpp:2503-2624 +
+/// reshapeInputWithMergeMap :492-505): the concat axis moves to dim 2
+/// (or dim 1 on the extendOnH special form — axis 1, output C
+/// 16-aligned, rank<=4); every input is reshaped through the merge
+/// map [before-axis | axis | after-axis] and the output reshaped back.
+/// MILE-3 DSIE2: the LLM graph's rank-2/3 Concats (the SDPA mask
+/// chains) reach it at member 89.
+pub struct ConcatConverter;
+
+impl ConversionPattern for ConcatConverter {
+    fn name(&self) -> &'static str {
+        "ConvertShapeTo4DPass::ConcatConverter"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/IE/transforms/passes/convert_shape_to_4d.cpp:2503-2624"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(OpName::new("IE", "Concat"))
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut ConversionDriver) -> Result<bool, String> {
+        let out_shape: Vec<i64> = rw
+            .ctx
+            .value(rw.ctx.op(op).results[0])
+            .ty
+            .shape
+            .raw()
+            .to_vec();
+        // getConcatAxesFromOffsets — exactly one concat axis
+        let axes = ie::get_concat_axes(rw.ctx, op);
+        if axes.len() != 1 {
+            if std::env::var("TEMPURA_DEBUG").is_err()
+                && std::env::var("ZEOLITE_DEBUG_CONCAT").is_err()
+            {
+                return Ok(false);
+            }
+            eprintln!(
+                "ConcatConverter decline at '{}': axes {:?} out {:?} ins {:?}",
+                rw.ctx.op(op).loc.clone().unwrap_or_default(),
+                axes,
+                out_shape,
+                rw.ctx
+                    .op(op)
+                    .operands
+                    .iter()
+                    .map(|&v| rw.ctx.value(v).ty.shape.raw().to_vec())
+                    .collect::<Vec<_>>()
+            );
+            return Ok(false);
+        }
+        let concat_axis = *axes.iter().next().unwrap() as usize;
+        let shape_rank = out_shape.len();
+        // extendOnH (:2553-2557): axis 1, N==1, C 16-aligned, rank<=4
+        let elem = rw.ctx.value(rw.ctx.op(op).results[0]).ty.elem_type;
+        let alignment = nce_alignment(elem.bit_width());
+        let extend_on_h = out_shape[0] == 1
+            && concat_axis == 1
+            && out_shape[concat_axis] % alignment == 0
+            && shape_rank <= TARGET_TENSOR_DIM;
+        // mergeMap (:2560-2563)
+        let merge_map: MergeMap = vec![
+            (0..concat_axis as i64).collect(),
+            vec![concat_axis as i64],
+            ((concat_axis as i64 + 1)..shape_rank as i64).collect(),
+        ];
+        // reshapeInputWithMergeMap (:492-505) per input
+        let mut new_inputs: Vec<ValueId> = Vec::new();
+        for (i, &input) in rw.ctx.op(op).operands.clone().iter().enumerate() {
+            let mut in_shape = rw.ctx.value(input).ty.shape.raw().to_vec();
+            align_shape_to_reference_shape_size(shape_rank, &mut in_shape, extend_on_h)
+                .map_err(|e| e)?;
+            let new_shape = align_shape_to_4d(&in_shape, &merge_map, extend_on_h);
+            let loc = ie::take_op_loc(rw.ctx, op, &format!("reshape_in_{i}"));
+            new_inputs.push(ie::create_or_fold_reshape(
+                rw.ctx,
+                crate::vpux::ir::InsertPos::Before(op),
+                &loc,
+                input,
+                new_shape,
+            ));
+        }
+        // the new concat (static_offsets form remapped; per_axis/axis
+        // form re-axed) — the axis the merge map put at index 1 (H
+        // extension) or 2
+        let new_axis: usize = if extend_on_h { 1 } else { 2 };
+        let in_ty = rw.ctx.value(new_inputs[0]).ty.clone();
+        let mut new_out_shape = in_ty.shape.raw().to_vec();
+        new_out_shape[new_axis] = new_inputs
+            .iter()
+            .map(|&v| rw.ctx.value(v).ty.shape.raw()[new_axis])
+            .sum();
+        let out_ty = NdType::new(
+            Shape(new_out_shape),
+            DimsOrder::from_num_dims(TARGET_TENSOR_DIM),
+            in_ty.elem_type,
+            in_ty.mem_kind,
+        );
+        let new_concat =
+            rw.create_before(op, OpName::new("IE", "Concat"), new_inputs, vec![out_ty]);
+        rw.ctx.op_mut(new_concat).loc = rw.ctx.op(op).loc.clone();
+        match rw.ctx.get_attr(op, "static_offsets") {
+            Some(Attribute::IntArray(flat)) => {
+                // remapStaticOffsets (:2579-2591): each per-input offset
+                // row's concat-axis component lands at dim 1 (extendOnH)
+                // or 2; the substrate carries the rows concatenated flat.
+                let n_inputs = rw.ctx.op(op).operands.len();
+                let rows: Vec<Vec<i64>> = flat
+                    .chunks(shape_rank)
+                    .take(n_inputs)
+                    .map(|row| {
+                        let mut new_off = vec![0i64; TARGET_TENSOR_DIM];
+                        new_off[new_axis] = row.get(concat_axis).copied().unwrap_or(0);
+                        new_off
+                    })
+                    .collect();
+                let new_flat: Vec<i64> = rows.concat();
+                rw.ctx
+                    .set_attr(new_concat, "static_offsets", Attribute::IntArray(new_flat));
+            }
+            _ => {
+                rw.ctx.set_attr(
+                    new_concat,
+                    "per_axis",
+                    Attribute::Int {
+                        value: new_axis as i64,
+                        width: 64,
+                    },
+                );
+            }
+        }
+        let new_concat_out = rw.ctx.op(new_concat).results[0];
+        let out_reshape = create_reshape_rw(rw, op, "reshape_out", new_concat_out, out_shape);
+        rw.replace_op(op, &[out_reshape]);
+        Ok(true)
+    }
+}
+
+/// BroadcastConverter (convert_shape_to_4d.cpp:3267-3309 +
+/// IE::createBroadcast broadcast_utils.cpp:48-58): dim 0 is dropped
+/// from both shapes (the input reshaped, the target shape re-consted),
+/// the Broadcast re-created over the reduced ranks, the output
+/// reshaped back. MILE-3 DSIE2: the decompose-attention K/V 5D head
+/// broadcasts reach it at member 89.
+pub struct BroadcastConverter;
+
+impl ConversionPattern for BroadcastConverter {
+    fn name(&self) -> &'static str {
+        "ConvertShapeTo4DPass::BroadcastConverter"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/IE/transforms/passes/convert_shape_to_4d.cpp:3267-3309"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(OpName::new("IE", "Broadcast"))
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut ConversionDriver) -> Result<bool, String> {
+        let input = rw.ctx.op(op).operands[0];
+        let in_shape: Vec<i64> = rw.ctx.value(input).ty.shape.raw().to_vec();
+        let out_shape: Vec<i64> = rw
+            .ctx
+            .value(rw.ctx.op(op).results[0])
+            .ty
+            .shape
+            .raw()
+            .to_vec();
+        // (:3286-3292) — drop dim 0 from both shapes
+        let new_input_shape: Vec<i64> = in_shape[1..].to_vec();
+        let new_output_shape: Vec<i64> = out_shape[1..].to_vec();
+        let input_reshape = create_reshape_rw(rw, op, "reshape_in", input, new_input_shape.clone());
+        // IE::createBroadcast (:48-58) — the target-shape const +
+        // BroadcastOp (createOrFold: the identity form folds to the
+        // input when the shapes already match)
+        let elem = rw.ctx.value(input).ty.elem_type;
+        let broadcast_out = if new_input_shape == new_output_shape {
+            input_reshape
+        } else {
+            let shape_ty = NdType::new(
+                Shape(new_output_shape.clone()),
+                DimsOrder::from_num_dims(new_output_shape.len()),
+                ElemType::I64,
+                MemoryKind::DDR,
+            );
+            let shape_bytes: Vec<u8> = new_output_shape
+                .iter()
+                .flat_map(|&d| d.to_le_bytes())
+                .collect();
+            let shape_const =
+                rw.create_before(op, OpName::new("const", "Declare"), vec![], vec![shape_ty]);
+            rw.ctx.op_mut(shape_const).loc = Some(ie::append_loc_str(
+                &rw.ctx.op(op).loc.clone().unwrap_or_default(),
+                "shape",
+            ));
+            rw.ctx
+                .set_attr(shape_const, "content_bytes", Attribute::Bytes(shape_bytes));
+            let out_ty = NdType::new(
+                Shape(new_output_shape.clone()),
+                DimsOrder::from_num_dims(new_output_shape.len()),
+                elem,
+                rw.ctx.value(input).ty.mem_kind,
+            );
+            let mut operands = vec![input_reshape, rw.ctx.op(shape_const).results[0]];
+            // the axes-mapping operand rides along when present
+            if let Some(&am) = rw.ctx.op(op).operands.get(2) {
+                operands.push(am);
+            }
+            let new_broadcast =
+                rw.create_before(op, OpName::new("IE", "Broadcast"), operands, vec![out_ty]);
+            rw.ctx.op_mut(new_broadcast).loc = rw.ctx.op(op).loc.clone();
+            if let Some(m) = rw.ctx.get_attr(op, "mode").cloned() {
+                rw.ctx.set_attr(new_broadcast, "mode", m);
+            }
+            rw.ctx.op(new_broadcast).results[0]
+        };
+        let out_reshape = create_reshape_rw(rw, op, "reshape_out", broadcast_out, out_shape);
         rw.replace_op(op, &[out_reshape]);
         Ok(true)
     }
@@ -1102,6 +1399,9 @@ impl Pass for ConvertShapeTo4DPass {
         patterns.push(Box::new(AttentionDmaConverter));
         patterns.push(Box::new(TransposeConverter));
         patterns.push(Box::new(SelectConverter));
+        patterns.push(Box::new(RmsConverter));
+        patterns.push(Box::new(ConcatConverter));
+        patterns.push(Box::new(BroadcastConverter));
 
         let mut driver = ConversionDriver::new(module, vec![converter]);
         driver

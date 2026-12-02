@@ -57,6 +57,9 @@ pub mod drivers;
 pub mod expand_activation_channels;
 pub mod fuse_activation_ops;
 pub mod fuse_attention;
+// MILE-3 DSIE2: member 22 — the RMS quartet fusion (the IE-exit
+// census's IE.RMS 57; unblocks member 89 by removing the ReduceMeans)
+pub mod fuse_rms_norm;
 pub mod fuse_rope;
 pub mod fuse_scale;
 // GQA2 RECONCILE: member 145 — the axis-2 KV-cache scatters rewrite to
