@@ -48,6 +48,7 @@ pub mod convert_precision_to_fp;
 pub mod convert_precision_to_i32;
 // GQA2 RECONCILE: member 139 — the SDPA scale Multiply folds into the
 // qk conv's static_scale (new module)
+pub mod convert_reduce_to_pooling;
 pub mod convert_reorder_to_permute_quantize;
 pub mod convert_shape_to_4d;
 pub mod convert_to_mem_permute;

@@ -1152,8 +1152,10 @@ fn pinned_pipeline_reaches_the_recorded_gaps_in_order() {
     // FullyConnected (the ov_ext int4 K-split decompression builder) = 63;
     // MILE-5 DSIE (A): + the initial-low-precision rewriter executor (the
     // root owner of the decompression chain) = 64; MILE-5 DSIE (B): +
-    // unroll-group-quantize (the per-group DynDeq split) = 65
-    assert_eq!(translated, 65, "the translated subset shrank"); // the pinned prefix order (NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198)
+    // unroll-group-quantize (the per-group DynDeq split) = 65; MILE-5 (3):
+    // + merge-parallel-fully-connected (B') = 66; MILE-5 (E): +
+    // convert-reduce-to-pooling's ReduceSum arm = 67
+    assert_eq!(translated, 67, "the translated subset shrank"); // the pinned prefix order (NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198)
     assert_eq!(
         &names[..4],
         &[

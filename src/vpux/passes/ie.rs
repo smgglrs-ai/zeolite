@@ -986,10 +986,6 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
             "dialect/IE/transforms/passes/unroll_reducemin_all_axes.cpp",
         ),
         (
-            "IE.convert-reduce-to-pooling",
-            "dialect/IE/transforms/passes/convert_reduce_to_pooling.cpp",
-        ),
-        (
             "IE.convert-power-to-mult",
             "dialect/IE/transforms/passes/convert_power_to_mult.cpp",
         ),
@@ -1000,6 +996,14 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
     ] {
         v.push(gap(id, cite));
     }
+    // MILE-5 DSIE (E): TRANSLATED — the ReduceSum arm (the
+    // decompression ReduceSum -> the AvgPool [G,1] SUM + the
+    // reduction-count Multiply that later folds into static_scale).
+    // The avoidExpandCase C-axis form is the pinned fire (112 chains);
+    // the ReduceMean/Max/Min arms are translated gates + loud gaps.
+    v.push(pass(
+        crate::vpux::passes::convert_reduce_to_pooling::ConvertReduceToPoolingPass,
+    ));
     // The remaining pinned stages (AdjustShape, SplitLargeOps, the
     // ConvertToEfficientOps members around convert-shape-to-4d,
     // AdjustForVPU, HandleHyperParameters, ConvertToConvolution,
