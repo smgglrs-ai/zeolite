@@ -8,9 +8,9 @@
 # BUILDS are not. Every cargo/rustc invocation from any agent session MUST
 # go through this script.
 #
-# MAX concurrent build slots (default 2 — sized for ~30 GB RAM with the
+# MAX concurrent build slots (default 1 — the 2026-12-02 double-OOM: one
 # desktop resident; override with BUILD_SEM_MAX).
-MAX=${BUILD_SEM_MAX:-2}
+MAX=${BUILD_SEM_MAX:-1}
 SEM_DIR=${BUILD_SEM_DIR:-/tmp/opencode/build-sem}
 mkdir -p "$SEM_DIR"
 
