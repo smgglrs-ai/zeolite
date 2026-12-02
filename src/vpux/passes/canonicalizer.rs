@@ -1105,7 +1105,20 @@ impl RewritePattern for ConvertTrivialTransposeToReshape {
         };
         let input = rw.ctx.op(op).operands[0];
         let in_ty = rw.ctx.value(input).ty.clone();
-        // :298-304 — dynamic (bounded) tensors are out (static corpus);
+        // :309-314 — IE.Reshape does not support dynamic shapes (see
+        // reshape.cpp verifier): a trivial transpose that carries
+        // dynamic (bounded) tensors cannot be lowered to IE.Reshape
+        // without losing that information, so keep it as IE.Transpose
+        let out_ty_chk = rw.ctx.value(rw.ctx.op(op).results[0]).ty.clone();
+        let has_dynamic = in_ty
+            .shape
+            .raw()
+            .iter()
+            .chain(out_ty_chk.shape.raw().iter())
+            .any(|&d| d == crate::vpux::ir::types::DYNAMIC_DIM);
+        if has_dynamic {
+            return Ok(false);
+        }
         // :311-316 — the input order must be identity
         if !in_ty.order.is_identity() {
             return Ok(false);

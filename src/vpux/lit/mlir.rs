@@ -386,11 +386,34 @@ fn parse_stmt(
 
     let name = OpName::new(dialect, op);
     let mut b = OpBuilder::new(ctx);
-    let created = b.create(name, operands, result_tys, body);
+    let created = b.create(name.clone(), operands, result_tys, body);
     // attrs
     if !attrs_raw.trim().is_empty() {
         for (k, v) in parse_attr_dict(attrs_raw)? {
             ctx.set_attr(created, &storage_key(&k), v);
+        }
+    }
+    // IE.Transpose's `order_value = #alias` (the AttrDict keeps the
+    // alias raw): resolve to the permutation IntArray the substrate's
+    // patterns read (ConvertConstToAttr's IntArray form — the same
+    // values the const-operand form folds to). The alias is either a
+    // canonical DimsOrder name (#NCHW) or an input-declared
+    // affine_map alias (#map = affine_map<(d0..) -> (..)>).
+    if name == OpName::new("IE", "Transpose") {
+        if let Some(Attribute::Opaque(raw)) = ctx.get_attr(created, "order") {
+            if let Some(alias) = raw.trim().strip_prefix('#') {
+                let perm = dims_order_from_alias(alias)
+                    .map(|o| o.to_permutation().iter().map(|d| d.0 as i64).collect())
+                    .or_else(|| {
+                        aliases
+                            .iter()
+                            .find(|(n, _)| n.trim_start_matches('#') == alias)
+                            .and_then(|(_, text)| map_perm(text))
+                    });
+                if let Some(perm) = perm {
+                    ctx.set_attr(created, "order", Attribute::IntArray(perm));
+                }
+            }
         }
     }
     if let Some(r) = results {
@@ -456,19 +479,20 @@ fn parse_const_declare(
     };
     ctx.set_attr(created, "content", Attribute::Bytes(bytes.clone()));
     ctx.set_attr(created, "content_bytes", Attribute::Bytes(bytes));
-    // print fidelity metadata (the printer's raw forms)
-    ctx.set_attr(
-        created,
-        "lit_dense_text",
-        Attribute::Opaque(dense_inner.to_string()),
-    );
+    // print fidelity metadata (the printer's raw forms): the base type
+    // text + normalized transform list; the dense text prints from the
+    // byte window (mlir normalizes element spellings on print)
     ctx.set_attr(
         created,
         "lit_base_type",
         Attribute::Opaque(base_type_text.to_string()),
     );
     if !transforms.is_empty() {
-        ctx.set_attr(created, "lit_transforms", Attribute::Opaque(transforms));
+        ctx.set_attr(
+            created,
+            "lit_transforms",
+            Attribute::Opaque(normalize_transforms(&transforms)),
+        );
     }
     if let Some(r) = results {
         let vid = ctx.op(created).results[0];
@@ -928,6 +952,10 @@ fn elem_to_text(b: &[u8], e: ElemType) -> String {
 }
 
 fn nest(elems: &[String], dims: &[i64]) -> String {
+    if dims.is_empty() {
+        // rank-0: mlir prints the single element unbracketed
+        return elems.first().cloned().unwrap_or_default();
+    }
     if dims.len() == 1 {
         return format!("[{}]", elems.join(", "));
     }
@@ -1269,6 +1297,14 @@ pub fn print_split(split: &LitSplit) -> String {
                         continue;
                     }
                 }
+                // IE.Reshape prints its shape attr as `shape_value` (the
+                // .td pretty name — reshape.td:IE_ReshapeOp)
+                if k == "shape" && ctx.op(op).name == OpName::new("IE", "Reshape") {
+                    if let Some(txt) = print_attr_value(ctx.op(op), k, v) {
+                        attr_parts.push(format!("shape_value = {txt}"));
+                        continue;
+                    }
+                }
                 if let Some(txt) = print_attr_value(ctx.op(op), k, v) {
                     attr_parts.push(format!("{} = {}", pretty_key(k), txt));
                 }
@@ -1327,34 +1363,66 @@ fn name_of(v: ValueId, names: &HashMap<ValueId, String>) -> String {
 }
 
 /// The const.Declare print parts: (dense text, base type text,
-/// transform list). Unmodified parsed consts round-trip their source
-/// forms; rewrites that create consts carry only the byte window —
-/// those print the window nested at the result type (the reference's
-/// ContentAttr base+transform print form is a recorded modeling gap).
+/// transform list) — the reference's ContentAttr print form
+/// (const/attributes/content.cpp: the base content printed from its
+/// DATA, then the transform list; base+transform, NOT the folded
+/// window). The dense text is printed from the byte window at the
+/// BASE type — mlir's AsmWriter always normalizes element spellings
+/// (floats in %.6e), so the input's source spelling is not
+/// round-tripped. Folds that create consts stamp the base window on
+/// `lit_base_bytes` (their `content_bytes` carries the MATERIALIZED
+/// window the substrate's consumers read) and append to
+/// `lit_transforms`.
 fn const_print_parts(ctx: &IrContext, op: OpId) -> (String, String, String) {
-    let dense = match ctx.get_attr(op, "lit_dense_text") {
+    let res_ty = ctx.value(ctx.op(op).results[0]).ty.clone();
+    let base_text = match ctx.get_attr(op, "lit_base_type") {
         Some(Attribute::Opaque(s)) => s.clone(),
-        _ => {
-            // a rewritten const: print from the byte window
-            let ty = ctx.value(ctx.op(op).results[0]).ty.clone();
-            match ctx
-                .get_attr(op, "content_bytes")
-                .or_else(|| ctx.get_attr(op, "content"))
-            {
-                Some(Attribute::Bytes(b)) => bytes_to_dense(b, &ty),
-                _ => "<?>".to_string(),
-            }
-        }
+        _ => print_type(&res_ty),
     };
-    let base = match ctx.get_attr(op, "lit_base_type") {
-        Some(Attribute::Opaque(s)) => s.clone(),
-        _ => print_type(&ctx.value(ctx.op(op).results[0]).ty),
+    let base_ty = parse_type(&base_text).unwrap_or_else(|_| res_ty.clone());
+    let window: Option<Vec<u8>> = match ctx.get_attr(op, "lit_base_bytes") {
+        Some(Attribute::Bytes(b)) => Some(b.clone()),
+        _ => match ctx.get_attr(op, "content_bytes").or_else(|| ctx.get_attr(op, "content")) {
+            Some(Attribute::Bytes(b)) => Some(b.clone()),
+            _ => None,
+        },
+    };
+    let dense = match window {
+        Some(b) => bytes_to_dense(&b, &base_ty),
+        None => "<?>".to_string(),
     };
     let transforms = match ctx.get_attr(op, "lit_transforms") {
         Some(Attribute::Opaque(s)) => s.clone(),
         _ => String::new(),
     };
-    (dense, base, transforms)
+    (dense, base_text, transforms)
+}
+
+/// Normalize a parsed transform list to the reference's print
+/// spellings: `#const.Add<1.0>` parses (mlir accepts the short float
+/// form) but prints as `#const.Add<1.000000e+00 : f64>`
+/// (const/attributes/add.cpp's AsmPrinter form). Every other
+/// transform arg round-trips verbatim (their pretty printers emit
+/// array/int/map spellings that are already canonical).
+pub(crate) fn normalize_transforms(list: &str) -> String {
+    let t = list.trim();
+    let Some(inner) = t.strip_prefix('[').and_then(|r| r.strip_suffix(']')) else {
+        return t.to_string();
+    };
+    let mut parts = Vec::new();
+    for item in split_commas(inner).unwrap_or_default() {
+        let item = item.trim();
+        if let Some(rest) = item.strip_prefix("#const.Add<") {
+            if let Some(arg) = rest.strip_suffix('>') {
+                if let Ok(v) = arg.trim().parse::<f64>() {
+                    parts.push(format!("#const.Add<{} : f64>", fmt_f64(v)));
+                    continue;
+                }
+            }
+        }
+        parts.push(item.to_string());
+    }
+    format!("[{}]", parts.join(", "))
 }
 
 fn perm_to_affine_map(perm: &[i64]) -> String {
