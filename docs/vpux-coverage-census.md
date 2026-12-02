@@ -49,22 +49,25 @@ python3 scripts/vpux-census-diff.py       # the classification    -> docs/data/c
 ## 3. The demand side (our translation, measured)
 
 The registry carries **421 entries** across the six assembled phases:
-131 translated, 54 noop-proven, 22 noop-root-absent, 5 noop-analysis,
-1 noop-option-off, 208 loud gaps (`demand-passes.tsv`). Two reference
-phases are not assembled at all on our side (initializePipeline /
-buildDebatcherPipeline — their members appear only as ABSENT below).
+139 translated, 9 translated-emitter (stage38-regdebt — the
+emitter-implemented class, see §4.5), 54 noop-proven, 22
+noop-root-absent, 5 noop-analysis, 1 noop-option-off, 191 loud gaps
+(`demand-passes.tsv`). Two reference phases are not assembled at all
+on our side (initializePipeline / buildDebatcherPipeline — their
+members appear only as ABSENT below).
 
 ## 4. THE VERDICT — every supply pass classified (533 unique)
 
 | Class | Count | % | Meaning |
 |---|---|---|---|
-| **translated** | 82 | **15.4%** | a real Pass impl runs in our pinned pipeline |
-| **implemented-unregistered** | 19 | 3.6% | the module EXISTS with 1:1 citations but the registry slot still reads `gap` (AdjustInputShape, LinkEnqueueTargets, ResolveWLMTaskLocation, AddEnqueueOps, …) — a registry-debt finding of this census |
+| **translated** | 89 | **16.7%** | a real Pass impl runs in our pinned pipeline |
+| **translated-emitter** | 9 | 1.7% | the member's logic is implemented in the byte-gated blob EMITTER (`elf_out/**`), registered via the `BackendEntry::Emitter` marker — pipeline-time no-op by design, behavior proven by the five full-blob gates (stage38-regdebt) |
+| **implemented-unregistered** | 3 | 0.6% | census-heuristic FALSE matches, audited stage38-regdebt: `IE.adjust-convolution-shape` (the .cpp is cited only inside mem_permute_processing's recorded-gap list), `locverif.start-location-verifier` (the generic `passes.cpp` basename match), `ELF.handle-alignment-requirements` (shave_resources.rs borrows one constant, :26 — no pass implementation) |
 | **proven no-op** (proven/analysis/option-off/root-absent) | 70 | 13.1% | executable or structural no-op proofs (the fire-analysis tables) |
 | **loud gap** | 152 | **28.5%** | the `UntranslatedPass` marker — errors loudly if ever reached |
 | **silently absent** | 210 | **39.4%** | in the reference pipeline, NO marker on our side — **the dangerous class** |
 
-**Covered in some form: 32.0%. Not covered, loudly: 28.5%. Not covered,
+**Covered in some form: 32.1%. Not covered, loudly: 28.5%. Not covered,
 silently: 39.4%.** Of the 210 silently-absent, **65 are option-gated
 mentions** (dead under the golden-config resolution — e.g. the entire
 low-precision/FQ family), leaving **145 unconditionally-reachable
@@ -76,6 +79,27 @@ section types — fully covered** by the 1:1 wave-5 `vpux_elf` writer (the
 roundtrip gate). Conversion patterns: 141 `RewritePattern` impls on our
 side vs 162 reference classes (count-comparable only — no per-pattern
 mapping yet, a recorded follow-up).
+
+### 4.5 The stage38-regdebt flip audit (the 19 implemented-unregistered rows)
+
+Every one of the 19 census rows audited module-by-module before any
+flip; 16 flipped, 3 left as gaps (honest-milestone — the census's
+file-citation heuristic over-matched):
+
+| Verdict | Members |
+|---|---|
+| **flipped gap→pass** (7, registry slots in `passes/ie.rs`) | IE.adjust-input-shape, IE.convert-precision-to-i32, IE.fuse-scale, IE.propagate-mem-permute-before-op, IE.resolve-scatter-update-by-transpose, IE.swap-operations (both pinned sites :486/:121), IE.swap-view-op-and-clamp — every module already ran in the corpus gate chains (the main `vpux_gate_check` stage list / `gqa_stage_list.rs`); the flip is pure registry bookkeeping, zero activation risk |
+| **flipped gap→Emitter** (9, the new `BackendEntry::Emitter` marker) | VPUIP.DMAOutOfOrderOptimization (task_sections.rs), VPUMI40XX.ConvertFetchDmasToFetchTaskOps (add_placeholder_fetch_dmas_pwlm.rs), AddEnqueueOps / AddBootstrapWorkItems / LinkEnqueueTargets / UnrollEnqueueOps (work_items.rs), AddBootstrapBarriers (wlm_sections.rs), ELF.UpdateELFSectionFlags + ELF.SetCMXSymbolValue (blob.rs) — the logic runs at blob-emit time, byte-gated by the five full-blob gates; the pipeline-time entry is a recorded no-op BY DESIGN |
+| **left gap** (3, false heuristic matches) | IE.adjust-convolution-shape (adjust_convolution_shape.cpp cited only inside mem_permute_processing.rs's recorded-gap list; the standalone pass is dump-proven corpus no-op, unimplemented), locverif.start-location-verifier (the generic `locverif/passes.cpp` basename matched unrelated `utils/passes.cpp` citers; not implemented), ELF.handle-alignment-requirements (shave_resources.rs borrows the one constant at :26; the pass is unimplemented) |
+
+**Before/after (533 supply members):** translated 82→**89** (15.4→
+**16.7%**); implemented-unregistered 19→**3**; NEW translated-emitter
+**9 (1.7%)**; covered-in-some-form 32.0→**32.1%**; loud gap 152 and
+silently-absent 210 unchanged (the 19 were already counted OUT of gap
+by the census — the flip moves them from "unregistered" to properly
+registered: the DEMAND registry's loud-gap rows fell 208→191 and its
+translated rows rose 131→139 +9 emitter). All five byte gates green;
+`zeolite blob` sha256 unchanged.
 
 ### The silently-absent list (owners)
 
@@ -146,8 +170,8 @@ silently-absent or gap classes TODAY. The full machine table:
 > **"100% byte-equivalence ON THE CORPUS"** — true, gated, and re-verified
 > (5/5 entries, `vpux_gate_check`; `zeolite blob` sha256
 > 795525b2…c96 unchanged). **This is not "100% of the compiler":** the
-> census measures **15.4% of the reference NPU40XX default-hw pipeline
-> translated** (18.9% counting implemented-unregistered modules, 32.0%
+> census measures **16.7% of the reference NPU40XX default-hw pipeline
+> translated** (18.4% counting the emitter-implemented class, 32.1%
 > counting proven no-ops), **12.1% of the dialect-op surface modeled**,
 > and **1203 of 4559 layers of the first real-LLM target not yet
 > importable**. The gap lists — 152 loud, 145 unconditionally
@@ -160,9 +184,12 @@ silently-absent or gap classes TODAY. The full machine table:
   match any supply name (sub-pipeline structural markers and
   non-canonical gap ids — listed in `coverage-summary.json`). A registry
   id canonicalization pass would delete this class.
-- **implemented-unregistered (19)**: translated modules whose pipeline
-  slots still read `gap` — the registry underreports real work; flipping
-  those slots is a small, gate-covered cleanup.
+- **implemented-unregistered (was 19, now 3)**: stage38-regdebt
+  audited every one of the 19 census rows: 16 were genuine (7 IE Pass
+  modules flipped gap→pass in the registry; 9 emitter-implemented
+  members flipped to the new `BackendEntry::Emitter` marker), and 3
+  were heuristic FALSE matches, left as gaps with the reason recorded
+  in §4. The registry no longer underreports translated work.
 - "modeled" ops is an upper bound (a name referenced ≠ fully
   translated); a per-op verifier/serializer coverage table is the
   follow-up.

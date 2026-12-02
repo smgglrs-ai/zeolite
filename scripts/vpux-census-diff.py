@@ -137,10 +137,10 @@ def classify_passes():
     demand = load_tsv(os.path.join(CENSUS, "demand-passes.tsv"))
 
     # demand lookup by normalized name -> best status
-    # (translated > noop-* > gap: a member both translated and gapped
-    # under two spellings counts as translated)
-    rank = {"translated": 0, "noop-proven": 1, "noop-analysis": 1,
-            "noop-option-off": 1, "noop-root-absent": 1, "gap": 2}
+    # (translated > translated-emitter > noop-* > gap: a member both
+    # translated and gapped under two spellings counts as translated)
+    rank = {"translated": 0, "translated-emitter": 1, "noop-proven": 2, "noop-analysis": 2,
+            "noop-option-off": 2, "noop-root-absent": 2, "gap": 3}
     dmap = {}
     for r in demand:
         k = PASS_ALIASES.get(norm_pass(r["name"]), norm_pass(r["name"]))
@@ -170,8 +170,8 @@ def classify_passes():
     # dedupe by pass name (a pass appears once per pipeline mention):
     # keep the BEST status across its mentions (translated > noop > gap)
     best = {}
-    rank = {"translated": 0, "implemented-unregistered": 1, "noop-proven": 2, "noop-analysis": 2,
-            "noop-option-off": 2, "noop-root-absent": 2, "gap": 3, "ABSENT": 4}
+    rank = {"translated": 0, "translated-emitter": 1, "implemented-unregistered": 2, "noop-proven": 3, "noop-analysis": 3,
+            "noop-option-off": 3, "noop-root-absent": 3, "gap": 4, "ABSENT": 5}
     for s in supply:
         name = s["pass_name"]
         status, kind, ref = lookup(norm_pass(name))
@@ -319,8 +319,10 @@ def main():
         "pass_status_counts": dict(counts),
         "pass_status_counts_gated_mentions": dict(gated),
         "translated_pct": round(100 * counts["translated"] / supply_total, 1),
+        "translated_emitter_pct": round(100 * counts.get("translated-emitter", 0) / supply_total, 1),
         "covered_any_form_pct": round(
-            100 * (counts["translated"] + counts["implemented-unregistered"]
+            100 * (counts["translated"] + counts.get("translated-emitter", 0)
+                   + counts.get("implemented-unregistered", 0)
                    + counts["noop-proven"] + counts["noop-analysis"]
                    + counts["noop-option-off"] + counts["noop-root-absent"]) / supply_total, 1),
         "loud_gap_pct": round(100 * counts["gap"] / supply_total, 1),

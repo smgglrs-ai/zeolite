@@ -1142,8 +1142,13 @@ fn pinned_pipeline_reaches_the_recorded_gaps_in_order() {
     // zdec2 root owner) + AdjustConvolutionInputShape (member 278, the
     // H/W wrap) = 49; STAGE28-GQA: + FuseAttention/DecomposeAttention/
     // FuseRoPE (members 43/48/62) = 52; STAGE28-MNIST2: + UseUserPrecision
-    // (member 90, the net-user-type boundary restoration) = 53
-    assert_eq!(translated, 53, "the translated subset shrank"); // the pinned prefix order (NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198)
+    // (member 90, the net-user-type boundary restoration) = 53;
+    // STAGE38-REGDEBT: + the seven implemented-unregistered flips
+    // (convert-precision-to-i32, swap-operations, fuse-scale,
+    // resolve-scatter-update-by-transpose, swap-view-op-and-clamp,
+    // propagate-mem-permute-before-op, adjust-input-shape — swap-
+    // operations at BOTH pinned sites) = 61
+    assert_eq!(translated, 61, "the translated subset shrank"); // the pinned prefix order (NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198)
     assert_eq!(
         &names[..4],
         &[

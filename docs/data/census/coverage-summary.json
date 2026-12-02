@@ -257,28 +257,31 @@
  "pass_status_counts": {
   "ABSENT": 210,
   "gap": 152,
-  "implemented-unregistered": 19,
+  "implemented-unregistered": 3,
   "noop-analysis": 3,
   "noop-proven": 45,
   "noop-root-absent": 22,
-  "translated": 82
+  "translated": 89,
+  "translated-emitter": 9
  },
  "pass_status_counts_gated_mentions": {
   "ABSENT": 65,
   "gap": 21,
-  "implemented-unregistered": 4,
+  "implemented-unregistered": 1,
   "noop-proven": 10,
   "noop-root-absent": 2,
-  "translated": 16
+  "translated": 16,
+  "translated-emitter": 3
  },
  "silently_absent_pct": 39.4,
  "supply_mention_match_kinds": {
   "alias": 68,
-  "exact": 347,
-  "implemented-unregistered": 25,
+  "exact": 367,
+  "implemented-unregistered": 5,
   "none": 230,
   "prefix": 8
  },
  "supply_pipeline_members_unique": 533,
- "translated_pct": 15.4
+ "translated_emitter_pct": 1.7,
+ "translated_pct": 16.7
 }

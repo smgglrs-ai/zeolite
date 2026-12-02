@@ -119,6 +119,11 @@ pub fn demand_rows() -> Vec<CensusRow> {
                 reference_of_pass(p.as_ref()),
             ),
             BackendEntry::Gap(g) => ("gap", g.name().to_string(), g.citation.to_string()),
+            BackendEntry::Emitter(em) => (
+                "translated-emitter",
+                em.id.to_string(),
+                format!("{} ({})", em.module, em.citation),
+            ),
         };
         rows.push(CensusRow {
             phase: "LowerVPU2VPUIP",
@@ -143,6 +148,11 @@ pub fn demand_rows() -> Vec<CensusRow> {
                 "translated",
                 p.name().to_string(),
                 reference_of_pass(p.as_ref()),
+            ),
+            BackendEntry::Emitter(em) => (
+                "translated-emitter",
+                em.id.to_string(),
+                format!("{} ({})", em.module, em.citation),
             ),
             BackendEntry::Gap(g) => ("gap", g.name().to_string(), g.citation.to_string()),
         };
@@ -172,6 +182,11 @@ pub fn demand_rows() -> Vec<CensusRow> {
                 "translated",
                 p.name().to_string(),
                 reference_of_pass(p.as_ref()),
+            ),
+            BackendEntry::Emitter(em) => (
+                "translated-emitter",
+                em.id.to_string(),
+                format!("{} ({})", em.module, em.citation),
             ),
             BackendEntry::Gap(g) => ("gap", g.name().to_string(), g.citation.to_string()),
         };

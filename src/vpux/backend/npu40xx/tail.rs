@@ -53,6 +53,10 @@ pub struct TailReport {
     pub no_op_proven: Vec<(&'static str, &'static str)>,
     pub no_op_analysis: Vec<(&'static str, &'static str)>,
     pub loud_gaps: Vec<&'static str>,
+    /// stage38-regdebt: members implemented in the blob emitter —
+    /// pipeline-time no-ops whose logic runs at blob-emit time
+    /// (byte-gated); never divergence owners.
+    pub emitter: Vec<&'static str>,
 }
 
 impl TailReport {
@@ -417,6 +421,7 @@ pub fn run_default_hw_tail_with_options(
         no_op_proven: Vec::new(),
         no_op_analysis: Vec::new(),
         loud_gaps: Vec::new(),
+        emitter: Vec::new(),
     };
     for entry in build_vpuip_default_hw_pipeline_40xx(options) {
         let name = entry.name();
@@ -429,6 +434,12 @@ pub fn run_default_hw_tail_with_options(
                 e.run(ctx, pc)
                     .unwrap_or_else(|err| panic!("tail member {name} failed: {}", err.message));
                 report.ran.push(name);
+            }
+            crate::vpux::backend::BackendEntry::Emitter(_) => {
+                // stage38-regdebt: implemented in the blob emitter —
+                // a pipeline-time no-op BY DESIGN (the logic runs at
+                // blob-emit time, byte-gated); never a loud gap
+                report.emitter.push(name);
             }
             crate::vpux::backend::BackendEntry::Gap(g) => match classify_member(ctx, name) {
                 FireClass::NoOpProven(reason) => report.no_op_proven.push((name, reason)),
