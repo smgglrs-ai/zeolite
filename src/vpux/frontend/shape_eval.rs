@@ -706,7 +706,7 @@ impl<'m, 'a> ShapeEval<'m, 'a> {
 }
 
 /// numpy broadcasting shape (auto_broadcast=numpy).
-fn broadcast_shapes(a: &[i64], b: &[i64]) -> Result<Vec<i64>, String> {
+pub(crate) fn broadcast_shapes(a: &[i64], b: &[i64]) -> Result<Vec<i64>, String> {
     let rank = a.len().max(b.len());
     let mut out = vec![0i64; rank];
     for i in 0..rank {
@@ -733,7 +733,7 @@ fn broadcast_shapes(a: &[i64], b: &[i64]) -> Result<Vec<i64>, String> {
     Ok(out)
 }
 
-fn broadcast_to(t: &EvalTensor, shape: &[i64]) -> Result<EvalTensor, String> {
+pub(crate) fn broadcast_to(t: &EvalTensor, shape: &[i64]) -> Result<EvalTensor, String> {
     if &t.shape == shape {
         return Ok(t.clone());
     }
@@ -795,7 +795,7 @@ fn broadcast_to(t: &EvalTensor, shape: &[i64]) -> Result<EvalTensor, String> {
     }
 }
 
-fn reduce_over<T: Clone>(
+pub(crate) fn reduce_over<T: Clone>(
     v: &[T],
     shape: &[i64],
     axes: &[i64],
@@ -893,7 +893,7 @@ fn reduce_over<T: Clone>(
 }
 
 /// f16 (IEEE half) → f64 — ngraph reads f16 constants as float.
-fn f16_to_f64(bits: u16) -> f64 {
+pub(crate) fn f16_to_f64(bits: u16) -> f64 {
     let sign = if bits & 0x8000 != 0 { -1.0 } else { 1.0 };
     let exp = ((bits >> 10) & 0x1f) as i32;
     let frac = (bits & 0x3ff) as f64;

@@ -395,6 +395,7 @@ impl<'m, 'a> Importer<'m, 'a> {
             "MatMul" => self.parse_matmul(layer),
             "Softmax" => self.parse_softmax(layer),
             "Split" => self.parse_split(layer),
+            "VariadicSplit" => self.parse_variadic_split(layer),
             "Convolution" => self.parse_convolution(layer),
             "MaxPool" => self.parse_max_pool(layer),
             "Gather" => self.parse_gather(layer),
@@ -453,8 +454,8 @@ impl<'m, 'a> Importer<'m, 'a> {
         let expected = tensor_type.expected_buffer_size();
         if expected != decl.size {
             return Err(format!(
-                "Unexpected OV constant buffer size. Expected {expected} bytes, actual {} bytes",
-                decl.size
+                "Unexpected OV constant buffer size. Expected {expected} bytes, actual {} bytes ('{}')",
+                decl.size, layer.friendly_name
             ));
         }
         let content = Content {
@@ -604,6 +605,51 @@ impl<'m, 'a> Importer<'m, 'a> {
     }
 
     /// `parseNode(ov::opset1::Split)` (IE.cpp:1380-1396).
+    /// `parseNode(ov::opset1::VariadicSplit)` (IE.cpp:5169-5197): the
+    /// axis and split_lengths inputs must be Constants (folded into
+    /// attrs, `getIntArrayAttr`); reached after the
+    /// GroupedSliceToVSplitOptimization reprise (ngraph_passes.rs).
+    fn parse_variadic_split(&mut self, layer: &'m OvLayer) -> Result<(), String> {
+        if layer.inputs.len() != 3 {
+            return Err(format!(
+                "nGraph node '{}' has unsupported number of inputs '{}'",
+                layer.friendly_name,
+                layer.inputs.len()
+            ));
+        }
+        let axis = self
+            .input_const(layer, 1)
+            .and_then(|c| self.const_i64_vec(c).ok())
+            .and_then(|v| v.first().copied())
+            .ok_or_else(|| {
+                format!(
+                    "nGraph VariadicSplit node '{}' has unsupported axis input. It must be a Constant node.",
+                    layer.friendly_name
+                )
+            })?;
+        let split_lengths = self
+            .input_const(layer, 2)
+            .and_then(|c| self.const_i64_vec(c).ok())
+            .ok_or_else(|| {
+                format!(
+                    "nGraph VariadicSplit node '{}' has unsupported split_lengths input. It must be a Constant node.",
+                    layer.friendly_name
+                )
+            })?;
+        let input = self.operand(layer, 0)?;
+        self.push_op(
+            layer,
+            OpName::new("IE", "VariadicSplit"),
+            vec![input],
+            self.result_types(layer),
+            vec![
+                ("axis", IeAttr::I64(axis)),
+                ("split_lengths", IeAttr::I64Array(split_lengths)),
+            ],
+        );
+        Ok(())
+    }
+
     fn parse_split(&mut self, layer: &'m OvLayer) -> Result<(), String> {
         if layer.inputs.len() != 2 {
             return Err(format!(

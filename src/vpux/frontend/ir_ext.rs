@@ -67,8 +67,16 @@ impl TensorType {
     /// (`getExpectedBufferSize`, IE.cpp:1219-1223): shape product × elem
     /// size, rounded up to whole bytes.
     pub fn expected_buffer_size(&self) -> u64 {
-        let bits: u128 = self.shape.iter().map(|&d| d.max(0) as u128).product();
-        (((bits * self.elem.bit_width() as u128) + 7) / 8) as u64
+        let n: u128 = self.shape.iter().map(|&d| d.max(0) as u128).product();
+        // ov::Constant byte size = shape_size * element size: boolean is
+        // ONE BYTE per element (the canonical dump's folded boolean
+        // constants pin this: 1152 elems → 1152 bytes); i4/u4 pack two
+        // per byte; everything ≥ 8 bits is byte-aligned.
+        match self.elem {
+            ElemType::Boolean => n as u64,
+            ElemType::I4 | ElemType::U4 => ((n + 1) / 2) as u64,
+            _ => (n * ((self.elem.bit_width() as u128 + 7) / 8)) as u64,
+        }
     }
 }
 
