@@ -256,9 +256,234 @@ fn fuse_rope_pairwise_pattern(ctx: &mut IrContext, concat: OpId) -> Result<bool,
     Ok(true)
 }
 
+/// getSliceOrStridedSliceOp (:42-51): Slice/StridedSlice pass through;
+/// Split marks the interleaved form.
+fn get_slice_or_strided_slice_op(
+    ctx: &IrContext,
+    op: Option<OpId>,
+    is_interleaved: &mut bool,
+) -> Option<OpId> {
+    let op = op?;
+    let n = ctx.op(op).name.to_string();
+    if n == "IE.Slice" || n == "IE.StridedSlice" {
+        return Some(op);
+    }
+    if n == "IE.Split" {
+        *is_interleaved = true;
+        return Some(op);
+    }
+    None
+}
+
+/// getRootTensor (:128-135): walk the Slice/StridedSlice chain to the
+/// base tensor.
+fn get_root_tensor(ctx: &IrContext, mut val: ValueId) -> ValueId {
+    while let Some(def) = ctx.defining_op(val) {
+        let n = ctx.op(def).name.to_string();
+        if (n != "IE.Slice" && n != "IE.StridedSlice") || ctx.op(def).operands.is_empty() {
+            break;
+        }
+        val = ctx.op(def).operands[0];
+    }
+    val
+}
+
+/// fuseRoPEPattern — the FuseRoPEAddPattern (:137-290, the SPLIT_HALF
+/// single-Add form). MILE-3 DSIE2: the LLM's qwen-style rotate-half
+/// rope chain (Add(q·cos, Concat(−x₂, x₁)·sin)) — the IE-exit census's
+/// `IE.RoPE 28` owner at member 31.
+fn fuse_rope_add_pattern(ctx: &mut IrContext, add: OpId) -> Result<bool, String> {
+    let mut is_interleaved = false;
+    let operands = ctx.op(add).operands.clone();
+    if operands.len() != 2 {
+        return Ok(false);
+    }
+    let loc = ctx.op(add).loc.clone().unwrap_or_default();
+
+    let mul_op1 =
+        match skip_reshape_if_present(ctx, operands[0]).map(|o| (o, ctx.op(o).name.to_string())) {
+            Some((o, n)) if n == "IE.Multiply" => o,
+            _ => return Ok(false),
+        };
+    let mul_op2 = match ctx
+        .defining_op(operands[1])
+        .map(|o| (o, ctx.op(o).name.to_string()))
+    {
+        Some((o, n)) if n == "IE.Multiply" => o,
+        _ => return Ok(false),
+    };
+    let concat = match skip_reshape_if_present(ctx, ctx.op(mul_op2).operands[0])
+        .map(|o| (o, ctx.op(o).name.to_string()))
+    {
+        Some((o, n)) if n == "IE.Concat" => o,
+        _ => return Ok(false),
+    };
+    if ctx.op(concat).operands.len() != 2 {
+        return Ok(false);
+    }
+    let concat_operands = ctx.op(concat).operands.clone();
+
+    let mul_op3 = match skip_reshape_if_present(ctx, concat_operands[0])
+        .map(|o| (o, ctx.op(o).name.to_string()))
+    {
+        Some((o, n)) if n == "IE.Multiply" => o,
+        _ => return Ok(false),
+    };
+    // (:163-172) — skip the reshape on concat operand 1 only when it
+    // leads to a StridedSlice/Slice (the stride-2 pattern)
+    let mut concat_input1_op = ctx.defining_op(concat_operands[1]);
+    if let Some(op1) = concat_input1_op {
+        let n = ctx.op(op1).name.to_string();
+        if (n == "IE.AffineReshape" || n == "IE.Reshape")
+            && ctx.value(ctx.op(op1).results[0]).uses.len() == 1
+        {
+            if let Some(underlying) = ctx.defining_op(ctx.op(op1).operands[0]) {
+                let un = ctx.op(underlying).name.to_string();
+                if un == "IE.StridedSlice" || un == "IE.Slice" {
+                    concat_input1_op = Some(underlying);
+                }
+            }
+        }
+    }
+    let Some(strided_slice_op2) =
+        get_slice_or_strided_slice_op(ctx, concat_input1_op, &mut is_interleaved)
+    else {
+        return Ok(false);
+    };
+    let Some(strided_slice_op1) = get_slice_or_strided_slice_op(
+        ctx,
+        skip_reshape_if_present(ctx, ctx.op(mul_op3).operands[0]),
+        &mut is_interleaved,
+    ) else {
+        return Ok(false);
+    };
+    if !is_interleaved {
+        is_interleaved = is_interleaved_strided_slice(ctx, strided_slice_op1, strided_slice_op2);
+    }
+
+    let mut input_cos = ctx.op(mul_op1).operands[1];
+    let mut input_sin = ctx.op(mul_op2).operands[1];
+    let cos_width = *shape_of(ctx, input_cos).last().unwrap();
+    let sin_width = *shape_of(ctx, input_sin).last().unwrap();
+
+    // (:183-199) — the canonical RoPE input
+    let input = if is_interleaved {
+        ctx.op(mul_op1).operands[0]
+    } else {
+        let slice_parent = ctx.op(strided_slice_op1).operands[0];
+        let parent_shape = shape_of(ctx, slice_parent);
+        if parent_shape.len() == 4 && *parent_shape.last().unwrap() == cos_width {
+            slice_parent
+        } else {
+            ctx.op(mul_op1).operands[0]
+        }
+    };
+
+    let input_shape = shape_of(ctx, input);
+    if input_shape.len() != 4 {
+        return Ok(false);
+    }
+    // (:203-208) — the width agreement (input == cos == sin)
+    let input_width = *input_shape.last().unwrap();
+    if input_width != cos_width || input_width != sin_width {
+        return Ok(false);
+    }
+    // (:210-226) — the sin-path slices share the input's root
+    if !is_interleaved {
+        let sin_root = ctx.op(strided_slice_op1).operands[0];
+        if sin_root != ctx.op(strided_slice_op2).operands[0] {
+            return Ok(false);
+        }
+        if get_root_tensor(ctx, input) != get_root_tensor(ctx, sin_root) {
+            return Ok(false);
+        }
+    }
+    // (:228-238) — floating-point operands only
+    let is_float = |v: ValueId| {
+        matches!(
+            elem_of(ctx, v),
+            crate::vpux::ir::types::ElemType::F16
+                | crate::vpux::ir::types::ElemType::F32
+                | crate::vpux::ir::types::ElemType::BF16
+                | crate::vpux::ir::types::ElemType::F64
+        )
+    };
+    if !is_float(input) || !is_float(input_cos) || !is_float(input_sin) {
+        return Ok(false);
+    }
+    // (:240-258) — the H==1 legalRoPEConfigs gate
+    // (config::getDefaultLegalRoPEConfigs, constraints.cpp:17-19)
+    const LEGAL_ROPE_CONFIGS: &[(i64, i64)] = &[
+        (32, 128),
+        (1, 128),
+        (40, 128),
+        (8, 256),
+        (1, 256),
+        (4, 256),
+        (1, 64),
+        (64, 64),
+        (16, 128),
+        (2, 128),
+    ];
+    if input_shape[2] == 1 {
+        let (channel, width) = (input_shape[1], input_shape[3]);
+        if !LEGAL_ROPE_CONFIGS
+            .iter()
+            .any(|&(c, w)| c == channel && w == width)
+        {
+            return Ok(false);
+        }
+    }
+    // (:260-266) — the output inherits the input type
+    if ty_from(ctx, ctx.op(add).results[0]) != ty_from(ctx, input) {
+        return Ok(false);
+    }
+
+    // (:276-281) — the cos reshape when the shapes differ
+    let cos_shape = shape_of(ctx, input_cos);
+    let sin_shape = shape_of(ctx, input_sin);
+    if cos_shape != sin_shape {
+        let sin_ty = ty_from(ctx, input_sin);
+        let reshape = create_op_at(
+            ctx,
+            OpName::new("IE", "Reshape"),
+            vec![input_cos],
+            vec![sin_ty],
+            Some(crate::vpux::dialect::ie::append_loc_str(
+                &loc,
+                "cos_reshape",
+            )),
+            InsertPos::Before(add),
+        );
+        ctx.set_attr(reshape, "shape", Attribute::IntArray(sin_shape));
+        input_cos = ctx.op(reshape).results[0];
+    }
+
+    // (:283-287) — IE.RoPE{SPLIT_HALF|INTERLEAVED} replaces the Add
+    let mode = if is_interleaved {
+        "INTERLEAVED"
+    } else {
+        "SPLIT_HALF"
+    };
+    let rope = create_op_at(
+        ctx,
+        OpName::new("IE", "RoPE"),
+        vec![input, input_cos, input_sin],
+        vec![ty_from(ctx, input)],
+        Some(crate::vpux::dialect::ie::append_loc_str(&loc, "rope")),
+        InsertPos::Before(add),
+    );
+    ctx.set_attr(rope, "mode", Attribute::Opaque(format!("Enum(\"{mode}\")")));
+    let rope_out = ctx.op(rope).results[0];
+    let old = ctx.op(add).results[0];
+    ctx.replace_all_uses_with(old, rope_out);
+    ctx.erase_op(add);
+    Ok(true)
+}
+
 /// FuseRoPEPass — safeRunOnFunc (:558-569): the two patterns over the
-/// func (the Add pattern is the corpus decline — the Concat roots the
-/// corpus match; a full Add-pattern match is loud).
+/// func (the Add pattern is the LLM graph's own arm — the Concat
+/// pattern stays for the gqa corpus).
 pub struct FuseRoPEPass;
 
 impl Pass for FuseRoPEPass {
@@ -270,6 +495,17 @@ impl Pass for FuseRoPEPass {
     }
     fn run(&mut self, module: &mut IrContext, _ctx: &PassContext) -> Result<(), PassError> {
         let body = module.module_block();
+        let adds: Vec<OpId> = module
+            .walk_block(body)
+            .into_iter()
+            .filter(|&op| module.op(op).name == OpName::new("IE", "Add"))
+            .collect();
+        for add in adds {
+            fuse_rope_add_pattern(module, add).map_err(|e| PassError {
+                pass: "IE.fuse-rope",
+                message: e,
+            })?;
+        }
         let concats: Vec<OpId> = module
             .walk_block(body)
             .into_iter()
@@ -281,11 +517,6 @@ impl Pass for FuseRoPEPass {
                 message: e,
             })?;
         }
-        // FuseRoPEAddPattern (fuseRoPEPattern :137-287, the SPLIT_HALF
-        // single-Add form) is NOT translated — on the corpus it declines
-        // (every res_1 Add's mul operands read Slices, not the
-        // Concat-bearing chain the pattern requires); recorded as a gap
-        // in the pass doc.
         Ok(())
     }
 }
