@@ -633,7 +633,11 @@ pub fn check(output: &str, directives: &[Directive]) -> Result<(), Vec<CheckFail
                 if i >= directives.len() || directives[i].kind != DirectiveKind::Dag {
                     if !dag_group.is_empty() {
                         match run_dag(&dag_group, &lines, cursor, &vars) {
-                            Ok((new_cursor, new_vars)) => {
+                            Ok((new_cursor, new_vars, anchor)) => {
+                                if let Some((al, ac)) = anchor {
+                                    prev_end_line = Some(al);
+                                    prev_end_col = ac;
+                                }
                                 close_not_window(
                                     &mut pending_not,
                                     &lines,
@@ -694,6 +698,10 @@ pub fn check(output: &str, directives: &[Directive]) -> Result<(), Vec<CheckFail
                             .get(start)
                             .and_then(|l| search_in_line_from(&c, l, from_col, &vars))
                             .map(|(end, new_vars)| (start, end, new_vars))
+                    } else if let (Some(pl), pc) = (prev_end_line, prev_end_col) {
+                        // FileCheck's plain CHECK continues right after
+                        // the previous match (same line allowed)
+                        find_from_pos(&c, &lines, pl, pc, &vars)
                     } else {
                         find_from(&c, &lines, cursor, &vars)
                     };
@@ -794,18 +802,46 @@ fn find_from(
     None
 }
 
+/// FileCheck's cursor semantics for plain CHECK: the search continues
+/// IMMEDIATELY AFTER the previous match's end position — the rest of
+/// the matched line is searchable (FileCheck.cpp's CurPos advance;
+/// docs: "CHECK: ... matches ... from the position after the previous
+/// match").
+fn find_from_pos(
+    pat: &CompiledPattern,
+    lines: &[Vec<char>],
+    from_line: usize,
+    from_col: usize,
+    vars: &HashMap<String, String>,
+) -> Option<(usize, usize, Vec<(String, String)>)> {
+    if from_line < lines.len() {
+        if let Some((end, new_vars)) = search_in_line_from(pat, &lines[from_line], from_col, vars) {
+            return Some((from_line, end, new_vars));
+        }
+    }
+    for li in from_line + 1..lines.len() {
+        if let Some((end, new_vars)) = search_in_line(pat, &lines[li], vars) {
+            return Some((li, end, new_vars));
+        }
+    }
+    None
+}
+
 fn run_dag(
     group: &[(usize, CompiledPattern)],
     lines: &[Vec<char>],
     from: usize,
     vars: &HashMap<String, String>,
-) -> Result<(usize, HashMap<String, String>), CheckFailure> {
+) -> Result<(usize, HashMap<String, String>, Option<(usize, usize)>), CheckFailure> {
     // every pattern matches somewhere >= from, in any order; the cursor
     // advances to the LAST match (FileCheck docs: "the CHECK-DAG
     // directive... the end of the matching sequence becomes the new
-    // cursor").
+    // cursor"). The max-line match's (line, end col) is returned as
+    // the previous-match anchor — a CHECK-SAME directly after the
+    // group anchors to it (FileCheck's matchSame after a DAG block).
     let mut vars = vars.clone();
     let mut last = from;
+    let mut anchor: Option<(usize, usize)> = None;
     let mut remaining: Vec<(usize, CompiledPattern)> =
         group.iter().map(|(i, c)| (*i, clone_pat(c))).collect();
     while !remaining.is_empty() {
@@ -813,9 +849,12 @@ fn run_dag(
         let mut next = Vec::new();
         for (idx, (di, pat)) in remaining.drain(..).enumerate() {
             let _ = idx;
-            if let Some((li, _, new_vars)) = find_from(&pat, lines, from, &vars) {
+            if let Some((li, end, new_vars)) = find_from(&pat, lines, from, &vars) {
                 vars.extend(new_vars);
                 last = last.max(li + 1);
+                if anchor.map(|(al, _)| li >= al).unwrap_or(true) {
+                    anchor = Some((li, end));
+                }
                 progressed = true;
             } else {
                 next.push((di, pat));
@@ -831,7 +870,7 @@ fn run_dag(
             });
         }
     }
-    Ok((last, vars))
+    Ok((last, vars, anchor))
 }
 
 fn close_not_window(

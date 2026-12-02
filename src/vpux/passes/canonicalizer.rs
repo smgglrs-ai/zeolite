@@ -193,6 +193,8 @@ pub(crate) fn try_fold(ctx: &mut IrContext, op: OpId) -> Result<bool, String> {
         IePermuteCast,
         MemPermute,
         AffineReshape,
+        Multiply,
+        ConvertLike,
         Slice,
         ShapeCast,
         VpuShapeCast,
@@ -211,6 +213,8 @@ pub(crate) fn try_fold(ctx: &mut IrContext, op: OpId) -> Result<bool, String> {
             ("IE", "PermuteCast") => FoldKind::IePermuteCast,
             ("IE", "MemPermute") => FoldKind::MemPermute,
             ("IE", "AffineReshape") => FoldKind::AffineReshape,
+            ("IE", "Multiply") => FoldKind::Multiply,
+            ("IE", "ConvertLike") => FoldKind::ConvertLike,
             ("IE", "Slice") => FoldKind::Slice,
             ("IE", "ShapeCast") => FoldKind::ShapeCast,
             ("VPU", "ShapeCast") => FoldKind::VpuShapeCast,
@@ -402,6 +406,73 @@ pub(crate) fn try_fold(ctx: &mut IrContext, op: OpId) -> Result<bool, String> {
                 ctx.erase_op(op);
                 return Ok(true);
             }
+            // affine_reshape.cpp:138-140 — the const half:
+            // `attr.transform().affineReshape(dimMapping, shapeValue)`
+            // appends #const.AffineReshape to the const's transform
+            // list. BYTE JUDGMENT (the substrate's materialization):
+            // a reshape's merge/split dim mapping preserves the
+            // LINEAR element order (out idx = the same odometer over
+            // the merged dims), so the window rides unchanged — the
+            // fold is declined on PERMUTE-form mappings (groups not
+            // forming the identity sequence 0..rank-1; those need the
+            // reference's full materialization, recorded scoping).
+            if let Some(folded) = fold_const_affine_reshape(ctx, op) {
+                ctx.replace_all_uses_with(results[0], folded);
+                ctx.erase_op(op);
+                return Ok(true);
+            }
+            Ok(false)
+        }
+        // multiply.cpp:59-93 MultiplyOp::fold
+        FoldKind::Multiply => {
+            let lhs = ctx.op(op).operands[0];
+            let rhs = ctx.op(op).operands[1];
+            let lhs_shape = ctx.value(lhs).ty.shape.raw().to_vec();
+            let out_shape = ctx.value(results[0]).ty.shape.raw().to_vec();
+            // :67-70 — a shape change (broadcast) declines
+            if lhs_shape != out_shape {
+                return Ok(false);
+            }
+            // :72-80 — a splat rhs folds to the input at 1.0 and
+            // DECLINES otherwise (the `return nullptr` at :79 is
+            // inside the splat branch — a splat rhs never reaches
+            // the rescale arm, whatever the lhs is)
+            if let Some(rdef) = ctx.defining_op(rhs) {
+                if ctx.op(rdef).name == OpName::new("const", "Declare") {
+                    if let Some(splat) = const_splat_f64(ctx, rdef) {
+                        if (splat - 1.0).abs() < f64::EPSILON {
+                            ctx.replace_all_uses_with(results[0], lhs);
+                            ctx.erase_op(op);
+                            return Ok(true);
+                        }
+                        return Ok(false);
+                    }
+                }
+            }
+            // :82-92 — both operands const with EQUAL shapes:
+            // lhsAttr.transform().rescale(rhsAttr).get()
+            let rhs_shape = ctx.value(rhs).ty.shape.raw().to_vec();
+            if lhs_shape != rhs_shape {
+                return Ok(false);
+            }
+            if let Some(folded) = fold_const_multiply(ctx, op) {
+                ctx.replace_all_uses_with(results[0], folded);
+                ctx.erase_op(op);
+                return Ok(true);
+            }
+            Ok(false)
+        }
+        // convertlike.cpp:55-61 ConvertLikeOp::fold — the identity
+        // form (input type == output type) folds to the input (the
+        // conversion pattern below turns every other form into an
+        // IE.Convert, whose own folds apply)
+        FoldKind::ConvertLike => {
+            let input = ctx.op(op).operands[0];
+            if ctx.value(input).ty == ctx.value(results[0]).ty {
+                ctx.replace_all_uses_with(results[0], input);
+                ctx.erase_op(op);
+                return Ok(true);
+            }
             Ok(false)
         }
         // slice.cpp:85-88 SliceOp::fold — the identity form (input type
@@ -523,8 +594,7 @@ pub(crate) fn try_fold(ctx: &mut IrContext, op: OpId) -> Result<bool, String> {
     }
 }
 
-/// reorder.cpp:60-64, the const half of `ReorderOp::fold`:
-/// `cst.transform().reorder(DimsOrder::fromValue(getOutput())).get()`
+/// reorder.cpp:60-64, the const half of `ReorderOp::fold`:/// `cst.transform().reorder(DimsOrder::fromValue(getOutput())).get()`
 /// MATERIALIZES the reordered content — the storage is rewritten to the
 /// output type's memory order. The byte-level op: for every logical
 /// element, the byte at its INPUT-order memory offset moves to its
@@ -871,6 +941,78 @@ fn fold_const_subview(ctx: &mut IrContext, op: OpId) -> Option<ValueId> {
     Some(ctx.op(new).results[0])
 }
 
+/// Stamp the ContentAttr PRINT metadata on a const-materializing
+/// fold's product. The reference's ContentAttr keeps the transform
+/// chain SYMBOLIC — `cst.transform().X().get()` APPENDS and the print
+/// shows base content + transform list (const/attributes/content.cpp)
+/// — while this substrate's semantics stay the MATERIALIZED window
+/// (`content_bytes`, what every downstream consumer reads). The print
+/// form rides `lit_base_bytes` (the pre-transform window) /
+/// `lit_base_type` / `lit_transforms`.
+///
+/// CORPUS GUARD: the stamp only fires when the base const already
+/// carries lit print metadata (a lit-parsed or already-folded const)
+/// — corpus consts (importer windows, pass-created tables) never
+/// clone their windows here (the stage38-opt round's memo exists
+/// precisely because re-hashing/cloning those windows per fold
+/// dominated the zdec2 compile).
+fn stamp_const_transform(ctx: &mut IrContext, new: OpId, base: OpId, transform: String) {
+    if ctx.get_attr(base, "lit_base_type").is_none()
+        && ctx.get_attr(base, "lit_transforms").is_none()
+    {
+        return;
+    }
+    let base_window = match ctx.get_attr(base, "lit_base_bytes") {
+        Some(w) => Some(w.clone()),
+        _ => ctx.get_attr(base, "content_bytes").cloned(),
+    };
+    if let Some(w) = base_window {
+        ctx.set_attr(new, "lit_base_bytes", w);
+    }
+    let base_ty = ctx
+        .get_attr(base, "lit_base_type")
+        .cloned()
+        .unwrap_or_else(|| {
+            Attribute::Opaque(crate::vpux::lit::mlir::print_type(
+                &ctx.value(ctx.op(base).results[0]).ty,
+            ))
+        });
+    ctx.set_attr(new, "lit_base_type", base_ty);
+    let transforms = match ctx.get_attr(base, "lit_transforms") {
+        Some(Attribute::Opaque(t)) if !t.trim().is_empty() => {
+            let inner = t.trim().trim_start_matches('[').trim_end_matches(']');
+            format!("[{}, {transform}]", inner.trim())
+        }
+        _ => format!("[{transform}]"),
+    };
+    ctx.set_attr(new, "lit_transforms", Attribute::Opaque(transforms));
+}
+
+/// The Add biases carried in a (normalized) lit transform list — the
+/// values `ContentAttr::fold()` applies for the scalar Add transforms
+/// (const/attributes/add.cpp: bias added to every element).
+fn lit_add_biases(transforms: &Attribute) -> Vec<f64> {
+    let Attribute::Opaque(text) = transforms else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut rest = text.as_str();
+    while let Some(pos) = rest.find("#const.Add<") {
+        rest = &rest[pos + "#const.Add<".len()..];
+        if let Some(end) = rest.find('>') {
+            if let Some((num, _ty)) = rest[..end].split_once(" : ") {
+                if let Ok(v) = num.trim().parse::<f64>() {
+                    out.push(v);
+                }
+            }
+            rest = &rest[end..];
+        } else {
+            break;
+        }
+    }
+    out
+}
+
 /// The const-input halves of the fold hooks: the operand is a
 /// const.Declare whose content window rides along; the folded const
 /// carries the same window with the new result type (materializeConstant
@@ -902,6 +1044,27 @@ fn fold_const_declare(
         Some(format!("{base_loc}.{kind}")),
         InsertPos::Before(op),
     );
+    // The ContentAttr print form (the reference keeps these folds
+    // SYMBOLIC: reshape.cpp:129-132 appends #const.Reshape,
+    // convert.cpp:59-68 appends #const.CastElemType — see
+    // stamp_const_transform; the reorder kind stays materialized,
+    // the recorded print gap)
+    match kind {
+        "reshape" => {
+            let shape = out_ty_for_perm.shape.raw();
+            let shape_text = shape
+                .iter()
+                .map(|d| d.to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            stamp_const_transform(ctx, new, def, format!("#const.Reshape<[{shape_text}]>"));
+        }
+        "convert" => {
+            let spelling = crate::vpux::lit::mlir::print_elem_spelling(out_ty_for_perm.elem_type);
+            stamp_const_transform(ctx, new, def, format!("#const.CastElemType<{spelling}>"));
+        }
+        _ => {}
+    }
     if let Some(cb) = content_bytes {
         // reorder.cpp:60-64 — the reordered const carries the PERMUTED
         // window, not the original bytes.
@@ -969,6 +1132,14 @@ fn fold_const_declare_transpose(
         Some(format!("{base_loc}.transpose")),
         InsertPos::Before(op),
     );
+    // the ContentAttr print form: #const.Transpose<#ORDER> appended to
+    // the base's transform list (const/attributes/transpose.cpp)
+    stamp_const_transform(
+        ctx,
+        new,
+        def,
+        crate::vpux::lit::mlir::transpose_transform_text(order),
+    );
     let both_windows_equal = {
         // PERF (the stage32-zdec9 round): identical windows under both
         // attr keys — one transpose serves both (behavior-identical)
@@ -1002,10 +1173,407 @@ fn fold_const_declare_transpose(
     Some(ctx.op(new).results[0])
 }
 
+/// A const's MATERIALIZED splat value as f64 (multiply.cpp:74-75's
+/// `rhsAttr.fold().getSplatValue<double>()`): the window read at its
+/// element type with the scalar Add transforms applied. A non-splat
+/// window or a non-Add transform chain declines.
+fn const_splat_f64(ctx: &IrContext, def: OpId) -> Option<f64> {
+    let (bytes, elem) = const_value_window(ctx, def)?;
+    let width = (elem.bit_width() / 8).max(1) as usize;
+    if bytes.is_empty() || bytes.len() % width != 0 {
+        return None;
+    }
+    let first = &bytes[..width];
+    if !bytes.chunks_exact(width).all(|c| c == first) {
+        return None;
+    }
+    let mut v = crate::vpux::lit::mlir::elem_to_f64(first, elem)?;
+    if let Some(t) = ctx.get_attr(def, "lit_transforms") {
+        for bias in lit_add_biases(t) {
+            v += bias;
+        }
+    }
+    Some(v)
+}
+
+/// A const's value window for the const-folding readers: (bytes,
+/// elem type) — the BASE window at its base element type for a
+/// lit-parsed/folded const, the content window at the result type
+/// otherwise (an import/pass-created const carries no transform
+/// chain). Only SPLAT-PRESERVING, value-neutral transforms ride
+/// (Reshape/AffineReshape/SubView/Transpose/Reorder — a splat stays
+/// the same splat through each, reshape_utils' inferOutputSplat);
+/// value-changing transforms (CastElemType/Rescale/Clamp/...)
+/// decline except the scalar Add, whose bias the readers apply.
+fn const_value_window(
+    ctx: &IrContext,
+    def: OpId,
+) -> Option<(&[u8], crate::vpux::ir::types::ElemType)> {
+    const VALUE_NEUTRAL: &[&str] = &[
+        "#const.Add",
+        "#const.Reshape",
+        "#const.AffineReshape",
+        "#const.SubView",
+        "#const.Transpose",
+        "#const.Reorder",
+        "#const.Broadcast",
+        "#const.Expand",
+    ];
+    if let Some(Attribute::Opaque(t)) = ctx.get_attr(def, "lit_transforms") {
+        let mut rest = t.as_str();
+        while let Some(pos) = rest.find("#const.") {
+            rest = &rest[pos..];
+            let end = rest.find('>').unwrap_or(rest.len());
+            let head = &rest[..end];
+            let name_end = head.find('<').unwrap_or(head.len());
+            let name = &head[..name_end];
+            if !VALUE_NEUTRAL.contains(&name) {
+                return None;
+            }
+            rest = &rest[end..];
+        }
+    }
+    match ctx.get_attr(def, "lit_base_type") {
+        Some(Attribute::Opaque(t)) => {
+            let ty = crate::vpux::lit::mlir::parse_type(t).ok()?;
+            let bytes = match ctx.get_attr(def, "lit_base_bytes") {
+                Some(Attribute::Bytes(b)) => b.as_slice(),
+                _ => match ctx.get_attr(def, "content_bytes") {
+                    Some(Attribute::Bytes(b)) => b.as_slice(),
+                    _ => return None,
+                },
+            };
+            Some((bytes, ty.elem_type))
+        }
+        _ => {
+            let ty = ctx.value(ctx.op(def).results[0]).ty.clone();
+            match ctx.get_attr(def, "content_bytes") {
+                Some(Attribute::Bytes(b)) => Some((b.as_slice(), ty.elem_type)),
+                _ => None,
+            }
+        }
+    }
+}
+
+/// multiply.cpp:89-91 — the both-const arm:
+/// `lhsAttr.transform().rescale(rhsAttr).get()` — the product const
+/// keeps the LHS's base content with a `#const.Rescale<Content<rhs>>`
+/// transform appended (const/attributes/rescale.cpp: the scale is the
+/// rhs's own ContentAttr, printed nested). The substrate's
+/// `content_bytes` carries the MATERIALIZED product.
+fn fold_const_multiply(ctx: &mut IrContext, op: OpId) -> Option<ValueId> {
+    let lhs = ctx.op(op).operands[0];
+    let rhs = ctx.op(op).operands[1];
+    let ldef = ctx.defining_op(lhs)?;
+    let rdef = ctx.defining_op(rhs)?;
+    if ctx.op(ldef).name != OpName::new("const", "Declare")
+        || ctx.op(rdef).name != OpName::new("const", "Declare")
+    {
+        return None;
+    }
+    let out_ty = ctx.value(ctx.op(op).results[0]).ty.clone();
+    // the materialized operand values (base window + Add biases)
+    let materialize = |def: OpId| -> Option<Vec<f64>> {
+        let (bytes, elem) = const_value_window(ctx, def)?;
+        let width = (elem.bit_width() / 8).max(1) as usize;
+        if bytes.is_empty() || bytes.len() % width != 0 {
+            return None;
+        }
+        let mut vals: Vec<f64> = bytes
+            .chunks_exact(width)
+            .map(|c| crate::vpux::lit::mlir::elem_to_f64(c, elem))
+            .collect::<Option<_>>()?;
+        if let Some(t) = ctx.get_attr(def, "lit_transforms") {
+            for bias in lit_add_biases(t) {
+                for v in vals.iter_mut() {
+                    *v += bias;
+                }
+            }
+        }
+        Some(vals)
+    };
+    let lvals = materialize(ldef)?;
+    let rvals = materialize(rdef)?;
+    if lvals.len() != rvals.len() {
+        return None;
+    }
+    let mut product =
+        Vec::with_capacity(lvals.len() * (out_ty.elem_type.bit_width() / 8).max(1) as usize);
+    for (&l, &r) in lvals.iter().zip(rvals.iter()) {
+        product.extend(crate::vpux::lit::mlir::f64_to_elem_bytes(
+            l * r,
+            out_ty.elem_type,
+        )?);
+    }
+    let base_loc = ctx.op(op).loc.clone().unwrap_or_default();
+    let new = crate::vpux::ir::create_op_at(
+        ctx,
+        OpName::new("const", "Declare"),
+        vec![],
+        vec![out_ty.clone()],
+        Some(format!("{base_loc}.multiply")),
+        InsertPos::Before(op),
+    );
+    ctx.set_attr(new, "content_bytes", Attribute::Bytes(product.clone()));
+    if ctx.op(ldef).attrs.get("content_bytes") == ctx.op(ldef).attrs.get("content") {
+        ctx.set_attr(new, "content", Attribute::Bytes(product));
+    }
+    let rhs_key = content_attr_of(ctx, rdef)
+        .map(|k| format!("{k:?}"))
+        .unwrap_or_default();
+    let key = derived_content_attr(ctx, ldef, format!("rescale::{rhs_key}"));
+    ctx.set_attr(new, "content_attr", key);
+    crate::vpux::dialect::ie::propagate_storage_elem(ctx, new, ldef);
+    // the print form: base lhs + Rescale<the rhs's ContentAttr>
+    let rhs_print = crate::vpux::lit::mlir::const_content_print(ctx, rdef);
+    stamp_const_transform(
+        ctx,
+        new,
+        ldef,
+        format!("#const.Rescale<Content<{rhs_print}>>"),
+    );
+    Some(ctx.op(new).results[0])
+}
+
+/// affine_reshape.cpp:138-140 — the const half of
+/// AffineReshapeOp::fold: the window rides unchanged (a reshape's
+/// merge/split mapping preserves the linear element order — the
+/// non-decreasing dim_mapping gate below) and
+/// `#const.AffineReshape<dimMapping, shapeValue>` is appended.
+fn fold_const_affine_reshape(ctx: &mut IrContext, op: OpId) -> Option<ValueId> {
+    let input = ctx.op(op).operands[0];
+    let def = ctx.defining_op(input)?;
+    if ctx.op(def).name != OpName::new("const", "Declare") {
+        return None;
+    }
+    let mapping = ie::ar_dim_mapping(ctx, op).ok()?;
+    // order preservation: every input dim's output target is >= the
+    // previous input dim's (permute-form mappings decline — their
+    // materialization moves bytes, recorded scoping)
+    let flat: Vec<i64> = mapping.concat();
+    if flat.windows(2).any(|w| w[0] > w[1]) {
+        return None;
+    }
+    let out_ty = ctx.value(ctx.op(op).results[0]).ty.clone();
+    let bytes = ctx
+        .get_attr(def, "content_bytes")
+        .or_else(|| ctx.get_attr(def, "content"))?
+        .clone();
+    let base_loc = ctx.op(op).loc.clone().unwrap_or_default();
+    let new = crate::vpux::ir::create_op_at(
+        ctx,
+        OpName::new("const", "Declare"),
+        vec![],
+        vec![out_ty.clone()],
+        Some(format!("{base_loc}.affine_reshape")),
+        InsertPos::Before(op),
+    );
+    ctx.set_attr(new, "content_bytes", bytes.clone());
+    if ctx.op(def).attrs.get("content_bytes") == ctx.op(def).attrs.get("content") {
+        ctx.set_attr(new, "content", bytes);
+    }
+    let key = derived_content_attr(ctx, def, format!("affine_reshape::{mapping:?}::{out_ty:?}"));
+    ctx.set_attr(new, "content_attr", key);
+    crate::vpux::dialect::ie::propagate_storage_elem(ctx, new, def);
+    let mapping_text = mapping
+        .iter()
+        .map(|g| {
+            format!(
+                "[{}]",
+                g.iter()
+                    .map(|d| d.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let shape = out_ty.shape.raw();
+    let shape_text = shape
+        .iter()
+        .map(|d| d.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    stamp_const_transform(
+        ctx,
+        new,
+        def,
+        format!("#const.AffineReshape<[{mapping_text}], [{shape_text}]>"),
+    );
+    Some(ctx.op(new).results[0])
+}
+
 // ---------------------------------------------------------------------------
 // The remaining TransposeOp canonicalization patterns
 // (transpose.cpp:155-386) + the ReshapeOp patterns (reshape.cpp:139-233)
 // ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// IE.ConvertLikeOp::ConvertConvertLikeToConvert (convertlike.cpp:33-53)
+// ---------------------------------------------------------------------------
+
+/// convertlike.cpp:41-48 — every ConvertLike becomes an IE.Convert on
+/// its input with the output's element type (the `like` operand
+/// drops); registered at :50-53.
+struct ConvertConvertLikeToConvert;
+
+impl RewritePattern for ConvertConvertLikeToConvert {
+    fn name(&self) -> &'static str {
+        "ConvertConvertLikeToConvert"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/IE/IR/ops/convertlike.cpp:41-53"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(OpName::new("IE", "ConvertLike"))
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
+        if rw.ctx.op(op).name != OpName::new("IE", "ConvertLike") {
+            return Ok(false);
+        }
+        let input = rw.ctx.op(op).operands[0];
+        let out_ty = rw.ctx.value(rw.ctx.op(op).results[0]).ty.clone();
+        let spelling = crate::vpux::lit::mlir::print_elem_spelling(out_ty.elem_type);
+        let loc = rw.ctx.op(op).loc.clone().unwrap_or_default();
+        let new = rw.create_before(op, OpName::new("IE", "Convert"), vec![input], vec![out_ty]);
+        rw.ctx.op_mut(new).loc = Some(loc);
+        rw.ctx.set_attr(
+            new,
+            "dst_elem_type",
+            Attribute::Opaque(spelling.to_string()),
+        );
+        let res = rw.ctx.op(new).results[0];
+        rw.replace_op(op, &[res]);
+        Ok(true)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IE.ScatterElementsUpdateOp::getCanonicalizationPatterns
+// (scatter_elements_update.cpp:46-118)
+// ---------------------------------------------------------------------------
+
+/// scatter_elements_update.cpp:46-90 ConvertConstToAttr — the axis
+/// const operand folds into the axis_value attr (i32 splat, the
+/// reference's getSplatValue<int32_t>), a NEGATIVE axis normalized by
+/// the input rank; the reduction / use_init_val attrs carry over.
+struct ScatterElementsUpdateConvertConstToAttr;
+
+impl RewritePattern for ScatterElementsUpdateConvertConstToAttr {
+    fn name(&self) -> &'static str {
+        "ScatterElementsUpdateConvertConstToAttr"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/IE/IR/ops/scatter_elements_update.cpp:46-90"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(OpName::new("IE", "ScatterElementsUpdate"))
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
+        if rw.ctx.op(op).name != OpName::new("IE", "ScatterElementsUpdate") {
+            return Ok(false);
+        }
+        if rw.ctx.op(op).operands.len() < 4 {
+            return Ok(false);
+        }
+        let axis_const = rw.ctx.defining_op(rw.ctx.op(op).operands[3]);
+        let Some(axis_const) = axis_const else {
+            return Ok(false);
+        };
+        if rw.ctx.op(axis_const).name != OpName::new("const", "Declare") {
+            return Ok(false);
+        }
+        // :60-62 — only splat axis constants (read as the const's own
+        // element type, the i32 form the reference casts)
+        let Some(axis) = const_splat_f64(rw.ctx, axis_const) else {
+            return Ok(false);
+        };
+        let mut axis_value = axis as i64;
+        // :68-71 — convert negative axis to positive
+        let rank = rw.ctx.value(rw.ctx.op(op).operands[0]).ty.shape.rank() as i64;
+        if axis_value < 0 {
+            axis_value += rank;
+        }
+        let loc = rw.ctx.op(op).loc.clone().unwrap_or_default();
+        let out_ty = rw.ctx.value(rw.ctx.op(op).results[0]).ty.clone();
+        let new = rw.create_before(
+            op,
+            OpName::new("IE", "ScatterElementsUpdate"),
+            rw.ctx.op(op).operands[..3].to_vec(),
+            vec![out_ty],
+        );
+        rw.ctx.op_mut(new).loc = Some(loc);
+        rw.ctx.set_attr(
+            new,
+            "axis_value",
+            Attribute::Int {
+                value: axis_value,
+                width: 64,
+            },
+        );
+        for carry in ["reduction", "use_init_val"] {
+            if let Some(v) = rw.ctx.get_attr(op, carry).cloned() {
+                rw.ctx.set_attr(new, carry, v);
+            }
+        }
+        let new_result = rw.ctx.op(new).results[0];
+        rw.replace_op(op, &[new_result]);
+        Ok(true)
+    }
+}
+
+/// scatter_elements_update.cpp:93-115 FoldScatterSplatInputEqualsUpdates
+/// — NONE reduction with splat input and updates of the SAME value
+/// replaces the op with its input.
+struct ScatterElementsUpdateFoldSplatInputEqualsUpdates;
+
+impl RewritePattern for ScatterElementsUpdateFoldSplatInputEqualsUpdates {
+    fn name(&self) -> &'static str {
+        "ScatterElementsUpdateFoldSplatInputEqualsUpdates"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/IE/IR/ops/scatter_elements_update.cpp:93-115"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(OpName::new("IE", "ScatterElementsUpdate"))
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
+        if rw.ctx.op(op).name != OpName::new("IE", "ScatterElementsUpdate") {
+            return Ok(false);
+        }
+        // :97-99 — only NONE reduction
+        let is_none = match rw.ctx.get_attr(op, "reduction") {
+            Some(Attribute::Opaque(t)) => t.contains("<NONE>"),
+            _ => false,
+        };
+        if !is_none {
+            return Ok(false);
+        }
+        let input = rw.ctx.op(op).operands[0];
+        let updates = rw.ctx.op(op).operands[1 + 1];
+        let Some(idef) = rw.ctx.defining_op(input) else {
+            return Ok(false);
+        };
+        let Some(udef) = rw.ctx.defining_op(updates) else {
+            return Ok(false);
+        };
+        if rw.ctx.op(idef).name != OpName::new("const", "Declare")
+            || rw.ctx.op(udef).name != OpName::new("const", "Declare")
+        {
+            return Ok(false);
+        }
+        // Const::getSplatValue<double> on both
+        let (Some(iv), Some(uv)) = (const_splat_f64(rw.ctx, idef), const_splat_f64(rw.ctx, udef))
+        else {
+            return Ok(false);
+        };
+        if (iv - uv).abs() >= f64::EPSILON {
+            return Ok(false);
+        }
+        rw.replace_op(op, &[input]);
+        Ok(true)
+    }
+}
 
 /// transpose.cpp:155-203 `FuseTransposes` — a Transpose whose input is a
 /// single-use Transpose fuses into one Transpose with the composed order
@@ -3446,6 +4014,14 @@ impl Pass for CanonicalizerPass {
             let mut set = PatternSet::new();
             set.add(Box::new(ConvertConstToAttr));
             set.add(Box::new(ScatterUpdateConvertConstToAttr));
+            // IE.ScatterElementsUpdateOp::getCanonicalizationPatterns
+            // (scatter_elements_update.cpp:117-121) — ConvertConstToAttr
+            // (with the negative-axis normalization) then the splat fold
+            set.add(Box::new(ScatterElementsUpdateConvertConstToAttr));
+            set.add(Box::new(ScatterElementsUpdateFoldSplatInputEqualsUpdates));
+            // IE.ConvertLikeOp::getCanonicalizationPatterns
+            // (convertlike.cpp:50-53)
+            set.add(Box::new(ConvertConvertLikeToConvert));
             set.add(Box::new(FuseTransposes));
             set.add(Box::new(ConvertTrivialTransposeToReshape));
             set.add(Box::new(CollapseMutualTransposes));

@@ -390,6 +390,13 @@ fn parse_stmt(
     // attrs
     if !attrs_raw.trim().is_empty() {
         for (k, v) in parse_attr_dict(attrs_raw)? {
+            let v = if k == "dim_mapping" {
+                // the array-of-arrays storage form the passes read
+                // (StrArray of comma-joined groups)
+                nested_int_array_to_str_array(&v).unwrap_or(v)
+            } else {
+                v
+            };
             ctx.set_attr(created, &storage_key(&k), v);
         }
     }
@@ -951,6 +958,51 @@ fn elem_to_text(b: &[u8], e: ElemType) -> String {
     }
 }
 
+/// Read one element of a byte window as f64 (the const-value readers
+/// the ContentAttr folds compute over — Content::getSplatValue<double>
+/// reads the element at its own type and converts).
+pub fn elem_to_f64(b: &[u8], e: ElemType) -> Option<f64> {
+    macro_rules! int {
+        ($t:ty, unsigned) => {{
+            let w = std::mem::size_of::<$t>();
+            let mut buf = [0u8; 8];
+            buf[..w].copy_from_slice(b.get(..w)?);
+            <$t>::from_le_bytes(buf[..w].try_into().ok()?) as f64
+        }};
+        ($t:ty) => {{
+            let w = std::mem::size_of::<$t>();
+            let mut buf = [0u8; 8];
+            buf[..w].copy_from_slice(b.get(..w)?);
+            <$t>::from_le_bytes(buf[..w].try_into().ok()?) as f64
+        }};
+    }
+    Some(match e {
+        ElemType::F32 => f32::from_le_bytes(b.try_into().ok()?) as f64,
+        ElemType::F64 => f64::from_le_bytes(b.try_into().ok()?),
+        ElemType::F16 => f16_bits_to_f32(u16::from_le_bytes(b.try_into().ok()?)) as f64,
+        ElemType::I8 => int!(i8),
+        ElemType::I16 => int!(i16),
+        ElemType::I32 => int!(i32),
+        ElemType::I64 => int!(i64),
+        ElemType::U8 => int!(u8, unsigned),
+        ElemType::U16 => int!(u16, unsigned),
+        ElemType::U32 => int!(u32, unsigned),
+        ElemType::U64 => int!(u64, unsigned),
+        _ => return None,
+    })
+}
+
+/// Write one f64 element value at `e`'s width (the materialized
+/// windows the ContentAttr folds stamp on `content_bytes`).
+pub fn f64_to_elem_bytes(v: f64, e: ElemType) -> Option<Vec<u8>> {
+    Some(match e {
+        ElemType::F32 => (v as f32).to_le_bytes().to_vec(),
+        ElemType::F64 => v.to_le_bytes().to_vec(),
+        ElemType::F16 => f32_to_f16_bits(v as f32).to_le_bytes().to_vec(),
+        _ => return None,
+    })
+}
+
 fn nest(elems: &[String], dims: &[i64]) -> String {
     if dims.is_empty() {
         // rank-0: mlir prints the single element unbracketed
@@ -1024,6 +1076,30 @@ fn parse_attr_dict(s: &str) -> Result<Vec<(String, Attribute)>, LitError> {
         }
     }
     Ok(out)
+}
+
+/// `[[0], [0, 1], [2]]` (the dim_mapping pretty form) -> StrArray of
+/// comma-joined groups ("0", "0,1", "2") — the substrate storage form
+/// (ar_dim_mapping_attr). Non-integer groups decline (None).
+fn nested_int_array_to_str_array(v: &Attribute) -> Option<Attribute> {
+    let Attribute::Opaque(text) = v else {
+        return None;
+    };
+    let t = text.trim();
+    let inner = t.strip_prefix('[')?.strip_suffix(']')?;
+    let mut groups = Vec::new();
+    for g in split_commas(inner).ok()? {
+        let g = g.trim();
+        let gi = g.strip_prefix('[')?.strip_suffix(']')?;
+        let joined = split_commas(gi)
+            .ok()?
+            .into_iter()
+            .map(|e| e.trim().parse::<i64>().ok().map(|n| n.to_string()))
+            .collect::<Option<Vec<_>>>()?
+            .join(",");
+        groups.push(joined);
+    }
+    Some(Attribute::StrArray(groups))
 }
 
 /// pretty-print key -> substrate storage key (the passes' attr names).
@@ -1382,7 +1458,10 @@ fn const_print_parts(ctx: &IrContext, op: OpId) -> (String, String, String) {
     let base_ty = parse_type(&base_text).unwrap_or_else(|_| res_ty.clone());
     let window: Option<Vec<u8>> = match ctx.get_attr(op, "lit_base_bytes") {
         Some(Attribute::Bytes(b)) => Some(b.clone()),
-        _ => match ctx.get_attr(op, "content_bytes").or_else(|| ctx.get_attr(op, "content")) {
+        _ => match ctx
+            .get_attr(op, "content_bytes")
+            .or_else(|| ctx.get_attr(op, "content"))
+        {
             Some(Attribute::Bytes(b)) => Some(b.clone()),
             _ => None,
         },
@@ -1429,6 +1508,38 @@ fn perm_to_affine_map(perm: &[i64]) -> String {
     let ds: Vec<String> = perm.iter().map(|&d| format!("d{d}")).collect();
     let vars: Vec<String> = (0..perm.len()).map(|i| format!("d{i}")).collect();
     format!("affine_map<({}) -> ({})>", vars.join(", "), ds.join(", "))
+}
+
+/// The ContentAttr print of a const.Declare — the form embedded inside
+/// nested-content transforms (`#const.Rescale<Content<...>>`,
+/// const/attributes/rescale.cpp's Content operand print):
+/// `dense<...> : base_type` (+ `, [transforms]`).
+pub fn const_content_print(ctx: &IrContext, op: OpId) -> String {
+    let (dense, base, transforms) = const_print_parts(ctx, op);
+    if transforms.is_empty() {
+        format!("dense<{dense}> : {base}")
+    } else {
+        format!("dense<{dense}> : {base}, {transforms}")
+    }
+}
+
+/// `#const.Transpose<#CN>` — the DimsOrder alias for the permutation
+/// (Const::TransposeAttr's print, const/attributes/transpose.cpp: the
+/// order prints as the DimsOrderAttr alias). Non-canonical orders
+/// would print a generated map alias; the canonical name table
+/// covers every order the folded forms carry.
+pub fn transpose_transform_text(order: &[i64]) -> String {
+    let map_text = perm_to_affine_map(order);
+    match order_name_of_map(&map_text) {
+        Some(name) => format!("#const.Transpose<#{name}>"),
+        None => format!("#const.Transpose<{map_text}>"),
+    }
+}
+
+/// The mlir element-type spelling (the CastElemType transform arg and
+/// the Convert dstElemType attr print).
+pub fn print_elem_spelling(e: ElemType) -> &'static str {
+    print_elem(e)
 }
 
 /// The canonical DimsOrder names (dims_order.cpp's named layouts — the
