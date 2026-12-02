@@ -1959,6 +1959,14 @@ fn main() {
                 g.compiler_version.1
             );
         }
+        "vpux-census" => {
+            // zeolite vpux-census — the DEMAND-side census (stage38-
+            // gapcensus): every pipeline entry of our translated chain,
+            // phase by phase, with its registry classification
+            // (translated / noop-* / gap) and citation. The committed
+            // docs/data/census/demand-passes.tsv is this output.
+            print!("{}", zeolite::vpux::census::demand_tsv());
+        }
         "vpux-pipeline" => {
             // Print the NPU40XX default-hw-mode reference pipeline phases
             // (the no-pass-reordering contract, in order).

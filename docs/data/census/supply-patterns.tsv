@@ -1,0 +1,335 @@
+kind	name	file	line
+# pattern classes
+class	ArithConstantRewriter	OpConversionPattern	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	87
+class	ArithAddIRewriter	OpConversionPattern	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	112
+class	ArithMulIRewriter	OpConversionPattern	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	131
+class	ArithMinSIRewriter	OpConversionPattern	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	150
+class	ArithMaxSIRewriter	OpConversionPattern	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	169
+class	ArithCmpIRewriter	OpConversionPattern	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	188
+class	ArithSelectRewriter	OpConversionPattern	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	244
+class	ArithIndexCastRewriter	OpConversionPattern	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	264
+class	ArithAddFRewriter	OpConversionPattern	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	285
+class	ArithSubFRewriter	OpConversionPattern	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	307
+class	ArithMulFRewriter	OpConversionPattern	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	329
+class	ArithDivFRewriter	OpConversionPattern	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	351
+class	ArithRemFRewriter	OpConversionPattern	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	373
+class	ArithMaximumFRewriter	OpConversionPattern	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	395
+class	ArithMinimumFRewriter	OpConversionPattern	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	417
+class	MathAbsFRewriter	OpConversionPattern	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	439
+class	ArithNegFRewriter	OpConversionPattern	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	461
+class	MathCeilRewriter	OpConversionPattern	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	483
+class	MathFloorRewriter	OpConversionPattern	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	505
+class	MathRoundEvenRewriter	OpConversionPattern	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	527
+class	MathRoundRewriter	OpConversionPattern	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	551
+class	MathTruncRewriter	OpConversionPattern	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	575
+class	ArithSubIRewriter	OpConversionPattern	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	599
+class	ArithDivSIRewriter	OpConversionPattern	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	618
+class	ArithDivUIRewriter	OpConversionPattern	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	637
+class	ArithMinUIRewriter	OpConversionPattern	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	656
+class	ArithMaxUIRewriter	OpConversionPattern	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	675
+class	ArithRemUIRewriter	OpConversionPattern	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	694
+class	ArithAddUIExtendedRewriter	OpConversionPattern	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	713
+class	ArithMulUIExtendedRewriter	OpConversionPattern	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	738
+class	ArithRemSIRewriter	OpConversionPattern	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	763
+class	MathAbsIRewriter	OpConversionPattern	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	782
+class	BitwiseAndIRewriter	OpConversionPattern	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	801
+class	BitwiseNotIRewriter	OpConversionPattern	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	820
+class	BitwiseXorIRewriter	OpConversionPattern	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	850
+class	BitwiseOrIRewriter	OpConversionPattern	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	875
+class	BitwiseShLIRewriter	OpConversionPattern	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	894
+class	BitwiseShrUIRewriter	OpConversionPattern	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	913
+class	BitwiseShrSIRewriter	OpConversionPattern	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	932
+class	ArithExtSIRewriter	OpConversionPattern	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	951
+class	ArithTruncIRewriter	OpConversionPattern	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	982
+class	ArithSIToFPRewriter	OpConversionPattern	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	1018
+class	ArithFPToSIRewriter	OpConversionPattern	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	1058
+class	ArithExtFRewriter	OpConversionPattern	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	1098
+class	ArithTruncFRewriter	OpConversionPattern	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	1122
+class	FuncCallOpRewriter	OpConversionPattern	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	1146
+class	ReturnRewriter	OpConversionPattern	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	1185
+class	AssertRewriter	OpConversionPattern	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	1206
+class	MemRefAllocRewriter	OpConversionPattern	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	1223
+class	MemRefSubViewRewriter	OpConversionPattern	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	1254
+class	MemRefCastRewriter	OpConversionPattern	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	1305
+class	MemRefReinterpretCastRewriter	OpConversionPattern	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	1327
+class	MemRefViewRewriter	OpConversionPattern	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	1392
+class	MemRefDimRewriter	OpConversionPattern	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	1450
+class	MemRefStoreRewriter	OpConversionPattern	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	1473
+class	MemRefLoadRewriter	OpConversionPattern	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	1499
+class	MemRefGetGlobalRewriter	OpConversionPattern	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	1519
+class	MemRefCopyRewriter	OpConversionPattern	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	1597
+class	AsyncCreateGroupRewriter	OpConversionPattern	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	1667
+class	AsyncAwaitAllRewriter	OpConversionPattern	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	1703
+class	AsyncExecuteWithNestedCallRewriter	OpConversionPattern	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	1741
+class	AsyncAwaitRewriter	OpConversionPattern	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	1890
+class	AsyncAddToGroupRewriter	OpConversionPattern	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	1913
+class	CfBranchRewriter	OpConversionPattern	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	2100
+class	CfCondBranchRewriter	OpConversionPattern	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	2134
+class	CfSwitchRewriter	OpConversionPattern	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	2220
+class	DynamicQuantToVPUNCE	OpRewritePattern	src:passes/IE2VPU/convert_dynamic_quant_to_vpu_nce.cpp	33
+class	IESliceToExtractSlice	OpConversionPattern	src:passes/ShaveCodeGen/convert_data_movement.cpp	21
+class	IEEltwiseToLinalg	OpConversionPattern	src:passes/ShaveCodeGen/convert_eltwise_layers_to_math.cpp	957
+class	IEQuantizeDequantizeToQuant	OpConversionPattern	src:passes/ShaveCodeGen/convert_eltwise_layers_to_math.cpp	974
+class	YieldOpTypeConversion	OpConversionPattern	src:passes/ShaveCodeGen/convert_eltwise_layers_to_math.cpp	1408
+class	IEReduceToLinalg	OpConversionPattern	src:passes/ShaveCodeGen/convert_reduce.cpp	468
+class	IEViewLikeToTensorOps	OpConversionPattern	src:passes/ShaveCodeGen/convert_shape_manipulation.cpp	171
+class	IESoftMaxToLinalg	OpConversionPattern	src:passes/ShaveCodeGen/convert_softmax.cpp	21
+class	SoftmaxDecompose	OpRewritePattern	src:passes/ShaveCodeGen/decompose_aggregate_ops.cpp	152
+class	ExpandCopyRewrite	OpRewritePattern	src:passes/ShaveCodeGen/expand_non_contiguous_memref_copy.cpp	45
+class	UnsqueezeRewrite	OpRewritePattern	src:passes/VPU2VPUIP/adjust_dynamic_ops_before_bufferization.cpp	35
+class	ConvertVPURTConfigureBarrierOp	OpRewritePattern	src:passes/VPUIP2VPUMI37XX/convert_VPUIP_to_VPUMI37XX.cpp	816
+class	ConvToNCE	OpRewritePattern	include:passes/IE2VPU/convert_IE_to_VPU_NCE.hpp	26
+class	MatMulToNCE	OpRewritePattern	include:passes/IE2VPU/convert_IE_to_VPU_NCE.hpp	44
+class	DepthConvToNCE	OpRewritePattern	include:passes/IE2VPU/convert_IE_to_VPU_NCE.hpp	62
+class	MaxPoolToNCE	OpRewritePattern	include:passes/IE2VPU/convert_IE_to_VPU_NCE.hpp	80
+class	AveragePoolToNCE	OpRewritePattern	include:passes/IE2VPU/convert_IE_to_VPU_NCE.hpp	98
+class	PermuteQuantizeToNCEPermute	OpRewritePattern	include:passes/IE2VPU/convert_IE_to_VPU_NCE.hpp	116
+class	EltwiseToNCE	OpRewritePattern	include:passes/IE2VPU/convert_IE_to_VPU_NCE.hpp	134
+class	IfRewrite	OpRewritePattern	include:passes/IE2VPU/convert_layers_to_VPU.hpp	49
+class	CTCGreedyDecoderSeqLenRewrite	OpRewritePattern	include:passes/IE2VPU/convert_layers_to_VPU.hpp	65
+class	ProposalRewrite	OpRewritePattern	include:passes/IE2VPU/convert_layers_to_VPU.hpp	83
+class	SplitRewrite	OpRewritePattern	include:passes/IE2VPU/convert_layers_to_VPU.hpp	99
+class	StubRewrite	OpRewritePattern	include:passes/IE2VPU/convert_layers_to_VPU.hpp	115
+class	NonMaxSuppressionRewrite	OpRewritePattern	include:passes/IE2VPU/convert_layers_to_VPU.hpp	131
+class	InterpolateRewrite	OpRewritePattern	include:passes/IE2VPU/convert_layers_to_VPU.hpp	149
+class	TopKRewrite	OpRewritePattern	include:passes/IE2VPU/convert_layers_to_VPU.hpp	165
+class	GatedDeltaNetRewrite	OpRewritePattern	include:passes/IE2VPU/convert_layers_to_VPU.hpp	181
+class	PadRewrite	OpRewritePattern	include:passes/IE2VPU/convert_layers_to_VPU.hpp	197
+class	ReduceMeanRewrite	OpRewritePattern	include:passes/IE2VPU/convert_layers_to_VPU.hpp	213
+class	AtanRewrite	OpRewritePattern	include:passes/IE2VPU/convert_layers_to_VPU.hpp	229
+class	ScatterUpdateRewrite	OpRewritePattern	include:passes/IE2VPU/convert_layers_to_VPU.hpp	245
+class	MaxPool8Rewrite	OpRewritePattern	include:passes/IE2VPU/convert_layers_to_VPU.hpp	262
+class	NormalizeL2Rewrite	OpRewritePattern	include:passes/IE2VPU/convert_layers_to_VPU.hpp	278
+class	LSTMCellRewrite	OpRewritePattern	include:passes/IE2VPU/convert_layers_to_VPU.hpp	294
+class	LSTMSequenceRewrite	OpRewritePattern	include:passes/IE2VPU/convert_layers_to_VPU.hpp	311
+class	LSTMGatesRewrite	OpRewritePattern	include:passes/IE2VPU/convert_layers_to_VPU.hpp	328
+class	GroupConvolutionRewrite	OpRewritePattern	include:passes/IE2VPU/convert_layers_to_VPU.hpp	344
+class	EmbeddingBagPackedSumRewrite	OpRewritePattern	include:passes/IE2VPU/convert_layers_to_VPU.hpp	361
+class	EmbeddingSegmentsSumRewriter	OpRewritePattern	include:passes/IE2VPU/convert_layers_to_VPU.hpp	379
+class	EmbeddingBagOffsetsSumRewriter	OpRewritePattern	include:passes/IE2VPU/convert_layers_to_VPU.hpp	396
+class	RandomUniformRewrite	OpRewritePattern	include:passes/IE2VPU/convert_layers_to_VPU.hpp	414
+class	GRUCellRewrite	OpRewritePattern	include:passes/IE2VPU/convert_layers_to_VPU.hpp	431
+class	ExperimentalDetectronROIFeatureExtractorRewrite	OpRewritePattern	include:passes/IE2VPU/convert_layers_to_VPU.hpp	447
+class	TransposedConvRewrite	OpRewritePattern	include:passes/IE2VPU/convert_layers_to_VPU.hpp	466
+class	DynamicReshapeRewrite	OpRewritePattern	include:passes/IE2VPU/convert_layers_to_VPU.hpp	484
+class	DynamicTileRewrite	OpRewritePattern	include:passes/IE2VPU/convert_layers_to_VPU.hpp	501
+class	DynamicQuantizeRewrite	OpRewritePattern	include:passes/IE2VPU/convert_layers_to_VPU.hpp	517
+class	AddRewrite	OpRewritePattern	include:passes/IE2VPU/convert_layers_to_VPU.hpp	534
+class	MultiplyRewrite	OpRewritePattern	include:passes/IE2VPU/convert_layers_to_VPU.hpp	550
+class	FlashSDPARewrite	OpRewritePattern	include:passes/IE2VPU/convert_layers_to_VPU.hpp	566
+class	AttentionDMARewrite	OpRewritePattern	include:passes/IE2VPU/convert_layers_to_VPU.hpp	582
+class	LogSoftmaxTopKRewrite	OpRewritePattern	include:passes/IE2VPU/convert_layers_to_VPU.hpp	599
+class	LogSoftmaxPeakRewrite	OpRewritePattern	include:passes/IE2VPU/convert_layers_to_VPU.hpp	616
+class	ActKernelInvocationRewriter	OpRewritePattern	include:rewriters/VPUASM2NPUReg40XX/act_kernel_invocation_rewriter.hpp	15
+class	ActKernelRangeRewriter	OpRewritePattern	include:rewriters/VPUASM2NPUReg40XX/act_kernel_range_rewriter.hpp	15
+class	ActShaveRtRewriter	OpRewritePattern	include:rewriters/VPUASM2NPUReg40XX/act_shave_rewriter.hpp	15
+class	BarrierRewriter	OpRewritePattern	include:rewriters/VPUASM2NPUReg40XX/barrier_configure_rewriter.hpp	15
+class	NNDMARewriter	OpRewritePattern	include:rewriters/VPUASM2NPUReg40XX/dma_rewriter.hpp	15
+class	DpuPVPRewriter	OpRewritePattern	include:rewriters/VPUASM2NPUReg40XX/dpu_pvp_rewriter.hpp	16
+class	ManagedBarrierRewriter	OpRewritePattern	include:rewriters/VPUASM2NPUReg40XX/managed_barrier_rewriter.hpp	15
+class	ManagedMappedInferenceRewriter	OpRewritePattern	include:rewriters/VPUASM2NPUReg40XX/managed_mapped_inference_rewriter.hpp	15
+class	MappedInferenceRewriter	OpRewritePattern	include:rewriters/VPUASM2NPUReg40XX/mapped_inference_rewriter.hpp	15
+class	MappedInferenceVersionRewriter	OpRewritePattern	include:rewriters/VPUASM2NPUReg40XX/mi_version_rewriter.hpp	15
+class	NNRTConfigRewriter	OpRewritePattern	include:rewriters/VPUASM2NPUReg40XX/nnrt_rewriter.hpp	15
+class	WorkItemRewriter	OpRewritePattern	include:rewriters/VPUASM2NPUReg40XX/work_item_rewriter.hpp	15
+class	ActKernelInvocationRewriter	OpRewritePattern	include:rewriters/VPUASM2NPUReg50XX/act_kernel_invocation_rewriter.hpp	15
+class	ActKernelRangeRewriter	OpRewritePattern	include:rewriters/VPUASM2NPUReg50XX/act_kernel_range_rewriter.hpp	15
+class	ActShaveRtRewriter	OpRewritePattern	include:rewriters/VPUASM2NPUReg50XX/act_shave_rewriter.hpp	15
+class	BarrierRewriter	OpRewritePattern	include:rewriters/VPUASM2NPUReg50XX/barrier_configure_rewriter.hpp	15
+class	NNDMARewriter	OpRewritePattern	include:rewriters/VPUASM2NPUReg50XX/dma_rewriter.hpp	15
+class	DpuPVPRewriter	OpRewritePattern	include:rewriters/VPUASM2NPUReg50XX/dpu_pvp_rewriter.hpp	16
+class	ManagedBarrierRewriter	OpRewritePattern	include:rewriters/VPUASM2NPUReg50XX/managed_barrier_rewriter.hpp	15
+class	ManagedMappedInferenceRewriter	OpRewritePattern	include:rewriters/VPUASM2NPUReg50XX/managed_mapped_inference_rewriter.hpp	15
+class	MappedInferenceRewriter	OpRewritePattern	include:rewriters/VPUASM2NPUReg50XX/mapped_inference_rewriter.hpp	15
+class	MappedInferenceVersionRewriter	OpRewritePattern	include:rewriters/VPUASM2NPUReg50XX/mi_version_rewriter.hpp	15
+class	NNRTConfigRewriter	OpRewritePattern	include:rewriters/VPUASM2NPUReg50XX/nnrt_rewriter.hpp	15
+class	WorkItemRewriter	OpRewritePattern	include:rewriters/VPUASM2NPUReg50XX/work_item_rewriter.hpp	15
+class	ActKernelInvocationRewriter	OpRewritePattern	include:rewriters/VPUASM2NPUReg60XX/act_kernel_invocation_rewriter.hpp	15
+class	ActKernelRangeRewriter	OpRewritePattern	include:rewriters/VPUASM2NPUReg60XX/act_kernel_range_rewriter.hpp	15
+class	ActShaveRtRewriter	OpRewritePattern	include:rewriters/VPUASM2NPUReg60XX/act_shave_rewriter.hpp	15
+class	BarrierRewriter	OpRewritePattern	include:rewriters/VPUASM2NPUReg60XX/barrier_configure_rewriter.hpp	15
+class	NNDMARewriter	OpRewritePattern	include:rewriters/VPUASM2NPUReg60XX/dma_rewriter.hpp	15
+class	DpuPVPRewriter	OpRewritePattern	include:rewriters/VPUASM2NPUReg60XX/dpu_pvp_rewriter.hpp	16
+class	ManagedBarrierRewriter	OpRewritePattern	include:rewriters/VPUASM2NPUReg60XX/managed_barrier_rewriter.hpp	15
+class	ManagedMappedInferenceRewriter	OpRewritePattern	include:rewriters/VPUASM2NPUReg60XX/managed_mapped_inference_rewriter.hpp	15
+class	MappedInferenceRewriter	OpRewritePattern	include:rewriters/VPUASM2NPUReg60XX/mapped_inference_rewriter.hpp	15
+class	MappedInferenceVersionRewriter	OpRewritePattern	include:rewriters/VPUASM2NPUReg60XX/mi_version_rewriter.hpp	15
+class	NNRTConfigRewriter	OpRewritePattern	include:rewriters/VPUASM2NPUReg60XX/nnrt_rewriter.hpp	15
+class	WorkItemRewriter	OpRewritePattern	include:rewriters/VPUASM2NPUReg60XX/work_item_rewriter.hpp	15
+class	DPUInvariantRewriter	OpRewritePattern	include:rewriters/VPUIPDPU2NPUReg40XX/dpu_invariant_rewriter.hpp	15
+class	DPUVariantRewriter	OpRewritePattern	include:rewriters/VPUIPDPU2NPUReg40XX/dpu_variant_rewriter.hpp	16
+class	DPUInvariantRewriter	OpRewritePattern	include:rewriters/VPUIPDPU2NPUReg50XX/dpu_invariant_rewriter.hpp	16
+class	DPUVariantRewriter	OpRewritePattern	include:rewriters/VPUIPDPU2NPUReg50XX/dpu_variant_rewriter.hpp	16
+class	DPUInvariantRewriter	OpRewritePattern	include:rewriters/VPUIPDPU2NPUReg60XX/dpu_invariant_rewriter.hpp	16
+class	DPUVariantRewriter	OpRewritePattern	include:rewriters/VPUIPDPU2NPUReg60XX/dpu_variant_rewriter.hpp	16
+# patterns.add registrations
+add	ArithConstantRewriter	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	2585
+add	ArithAddIRewriter	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	2586
+add	ArithMulIRewriter	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	2587
+add	ArithMinSIRewriter	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	2588
+add	ArithMaxSIRewriter	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	2589
+add	ArithCmpIRewriter	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	2590
+add	ArithSelectRewriter	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	2591
+add	ArithIndexCastRewriter	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	2592
+add	ArithAddFRewriter	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	2593
+add	ArithSubFRewriter	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	2594
+add	ArithMulFRewriter	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	2595
+add	ArithDivFRewriter	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	2596
+add	ArithRemFRewriter	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	2597
+add	ArithMaximumFRewriter	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	2598
+add	ArithMinimumFRewriter	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	2599
+add	MathAbsFRewriter	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	2600
+add	ArithNegFRewriter	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	2601
+add	MathCeilRewriter	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	2602
+add	MathFloorRewriter	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	2603
+add	MathRoundEvenRewriter	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	2604
+add	MathRoundRewriter	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	2605
+add	MathTruncRewriter	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	2606
+add	ArithSubIRewriter	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	2607
+add	ArithDivSIRewriter	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	2608
+add	ArithDivUIRewriter	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	2609
+add	ArithMinUIRewriter	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	2610
+add	ArithMaxUIRewriter	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	2611
+add	ArithRemUIRewriter	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	2612
+add	ArithAddUIExtendedRewriter	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	2613
+add	ArithMulUIExtendedRewriter	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	2614
+add	ArithRemSIRewriter	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	2615
+add	MathAbsIRewriter	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	2616
+add	BitwiseAndIRewriter	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	2617
+add	BitwiseNotIRewriter	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	2618
+add	BitwiseXorIRewriter	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	2619
+add	BitwiseOrIRewriter	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	2620
+add	BitwiseShLIRewriter	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	2621
+add	BitwiseShrUIRewriter	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	2622
+add	BitwiseShrSIRewriter	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	2623
+add	ArithExtSIRewriter	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	2624
+add	ArithTruncIRewriter	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	2625
+add	ArithSIToFPRewriter	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	2626
+add	ArithFPToSIRewriter	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	2627
+add	ArithExtFRewriter	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	2628
+add	ArithTruncFRewriter	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	2629
+add	FuncCallOpRewriter	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	2630
+add	ReturnRewriter	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	2631
+add	AssertRewriter	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	2632
+add	MemRefAllocRewriter	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	2633
+add	MemRefSubViewRewriter	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	2634
+add	MemRefViewRewriter	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	2635
+add	MemRefReinterpretCastRewriter	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	2636
+add	MemRefCastRewriter	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	2637
+add	MemRefDimRewriter	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	2638
+add	MemRefStoreRewriter	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	2639
+add	MemRefLoadRewriter	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	2640
+add	MemRefGetGlobalRewriter	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	2641
+add	MemRefCopyRewriter	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	2642
+add	AsyncCreateGroupRewriter	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	2643
+add	AsyncAddToGroupRewriter	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	2644
+add	AsyncAwaitRewriter	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	2645
+add	AsyncAwaitAllRewriter	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	2646
+add	AsyncExecuteWithNestedCallRewriter	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	2647
+add	CfBranchRewriter	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	2648
+add	CfCondBranchRewriter	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	2649
+add	CfSwitchRewriter	src:passes/Hostcode2Bytecode/convert_hostcode_to_bytecode.cpp	2651
+add	DynamicQuantToVPUNCE	src:passes/IE2VPU/convert_dynamic_quant_to_vpu_nce.cpp	125
+add	IfRewrite	src:passes/IE2VPU/convert_layers_to_VPU.cpp	916
+add	CTCGreedyDecoderSeqLenRewrite	src:passes/IE2VPU/convert_layers_to_VPU.cpp	917
+add	ProposalRewrite	src:passes/IE2VPU/convert_layers_to_VPU.cpp	918
+add	SplitRewrite	src:passes/IE2VPU/convert_layers_to_VPU.cpp	919
+add	StubRewrite	src:passes/IE2VPU/convert_layers_to_VPU.cpp	920
+add	NonMaxSuppressionRewrite	src:passes/IE2VPU/convert_layers_to_VPU.cpp	921
+add	InterpolateRewrite	src:passes/IE2VPU/convert_layers_to_VPU.cpp	922
+add	GRUCellRewrite	src:passes/IE2VPU/convert_layers_to_VPU.cpp	923
+add	ExperimentalDetectronROIFeatureExtractorRewrite	src:passes/IE2VPU/convert_layers_to_VPU.cpp	924
+add	TopKRewrite	src:passes/IE2VPU/convert_layers_to_VPU.cpp	925
+add	GatedDeltaNetRewrite	src:passes/IE2VPU/convert_layers_to_VPU.cpp	926
+add	AtanRewrite	src:passes/IE2VPU/convert_layers_to_VPU.cpp	927
+add	ReduceMeanRewrite	src:passes/IE2VPU/convert_layers_to_VPU.cpp	928
+add	ScatterUpdateRewrite	src:passes/IE2VPU/convert_layers_to_VPU.cpp	929
+add	MaxPool8Rewrite	src:passes/IE2VPU/convert_layers_to_VPU.cpp	930
+add	TransposedConvRewrite	src:passes/IE2VPU/convert_layers_to_VPU.cpp	931
+add	NormalizeL2Rewrite	src:passes/IE2VPU/convert_layers_to_VPU.cpp	932
+add	LSTMCellRewrite	src:passes/IE2VPU/convert_layers_to_VPU.cpp	933
+add	LSTMSequenceRewrite	src:passes/IE2VPU/convert_layers_to_VPU.cpp	934
+add	LSTMGatesRewrite	src:passes/IE2VPU/convert_layers_to_VPU.cpp	935
+add	GroupConvolutionRewrite	src:passes/IE2VPU/convert_layers_to_VPU.cpp	936
+add	EmbeddingSegmentsSumRewriter	src:passes/IE2VPU/convert_layers_to_VPU.cpp	937
+add	EmbeddingBagOffsetsSumRewriter	src:passes/IE2VPU/convert_layers_to_VPU.cpp	938
+add	RandomUniformRewrite	src:passes/IE2VPU/convert_layers_to_VPU.cpp	939
+add	DynamicReshapeRewrite	src:passes/IE2VPU/convert_layers_to_VPU.cpp	940
+add	PadRewrite	src:passes/IE2VPU/convert_layers_to_VPU.cpp	941
+add	DynamicTileRewrite	src:passes/IE2VPU/convert_layers_to_VPU.cpp	942
+add	DynamicQuantizeRewrite	src:passes/IE2VPU/convert_layers_to_VPU.cpp	943
+add	AddRewrite	src:passes/IE2VPU/convert_layers_to_VPU.cpp	944
+add	MultiplyRewrite	src:passes/IE2VPU/convert_layers_to_VPU.cpp	945
+add	FlashSDPARewrite	src:passes/IE2VPU/convert_layers_to_VPU.cpp	946
+add	AttentionDMARewrite	src:passes/IE2VPU/convert_layers_to_VPU.cpp	947
+add	LogSoftmaxTopKRewrite	src:passes/IE2VPU/convert_layers_to_VPU.cpp	948
+add	LogSoftmaxPeakRewrite	src:passes/IE2VPU/convert_layers_to_VPU.cpp	949
+add	YieldOpTypeConversion	src:passes/ShaveCodeGen/convert_eltwise_layers_to_math.cpp	1530
+add	SoftmaxDecompose	src:passes/ShaveCodeGen/decompose_aggregate_ops.cpp	172
+add	mlir::math::ErfPolynomialApproximation	src:passes/ShaveCodeGen/expand_layers.cpp	452
+add	vpux::ShaveCodeGen::AsinPolynomialApproximation	src:passes/ShaveCodeGen/expand_layers.cpp	453
+add	vpux::ShaveCodeGen::AcosPolynomialApproximation	src:passes/ShaveCodeGen/expand_layers.cpp	453
+add	ExpandCopyRewrite	src:passes/ShaveCodeGen/expand_non_contiguous_memref_copy.cpp	106
+add	UnsqueezeRewrite	src:passes/VPU2VPUIP/adjust_dynamic_ops_before_bufferization.cpp	97
+add	BarrierRewriter	src:passes/VPUASM2NPUReg40XX/VPUASM2NPUReg40XX.cpp	76
+add	ActShaveRtRewriter	src:passes/VPUASM2NPUReg40XX/VPUASM2NPUReg40XX.cpp	77
+add	ActKernelInvocationRewriter	src:passes/VPUASM2NPUReg40XX/VPUASM2NPUReg40XX.cpp	78
+add	ActKernelRangeRewriter	src:passes/VPUASM2NPUReg40XX/VPUASM2NPUReg40XX.cpp	79
+add	NNRTConfigRewriter	src:passes/VPUASM2NPUReg40XX/VPUASM2NPUReg40XX.cpp	80
+add	ManagedBarrierRewriter	src:passes/VPUASM2NPUReg40XX/VPUASM2NPUReg40XX.cpp	81
+add	MappedInferenceRewriter	src:passes/VPUASM2NPUReg40XX/VPUASM2NPUReg40XX.cpp	82
+add	ManagedMappedInferenceRewriter	src:passes/VPUASM2NPUReg40XX/VPUASM2NPUReg40XX.cpp	83
+add	MappedInferenceVersionRewriter	src:passes/VPUASM2NPUReg40XX/VPUASM2NPUReg40XX.cpp	84
+add	WorkItemRewriter	src:passes/VPUASM2NPUReg40XX/VPUASM2NPUReg40XX.cpp	85
+add	DpuPVPRewriter	src:passes/VPUASM2NPUReg40XX/VPUASM2NPUReg40XX.cpp	86
+add	ActShaveRtRewriter	src:passes/VPUASM2NPUReg50XX/VPUASM2NPUReg50XX.cpp	76
+add	ActKernelInvocationRewriter	src:passes/VPUASM2NPUReg50XX/VPUASM2NPUReg50XX.cpp	77
+add	ActKernelRangeRewriter	src:passes/VPUASM2NPUReg50XX/VPUASM2NPUReg50XX.cpp	78
+add	MappedInferenceRewriter	src:passes/VPUASM2NPUReg50XX/VPUASM2NPUReg50XX.cpp	79
+add	NNRTConfigRewriter	src:passes/VPUASM2NPUReg50XX/VPUASM2NPUReg50XX.cpp	80
+add	WorkItemRewriter	src:passes/VPUASM2NPUReg50XX/VPUASM2NPUReg50XX.cpp	81
+add	ManagedMappedInferenceRewriter	src:passes/VPUASM2NPUReg50XX/VPUASM2NPUReg50XX.cpp	82
+add	ManagedBarrierRewriter	src:passes/VPUASM2NPUReg50XX/VPUASM2NPUReg50XX.cpp	83
+add	BarrierRewriter	src:passes/VPUASM2NPUReg50XX/VPUASM2NPUReg50XX.cpp	84
+add	MappedInferenceVersionRewriter	src:passes/VPUASM2NPUReg50XX/VPUASM2NPUReg50XX.cpp	85
+add	DpuPVPRewriter	src:passes/VPUASM2NPUReg50XX/VPUASM2NPUReg50XX.cpp	86
+add	ActShaveRtRewriter	src:passes/VPUASM2NPUReg60XX/VPUASM2NPUReg60XX.cpp	81
+add	ActKernelInvocationRewriter	src:passes/VPUASM2NPUReg60XX/VPUASM2NPUReg60XX.cpp	82
+add	ActKernelRangeRewriter	src:passes/VPUASM2NPUReg60XX/VPUASM2NPUReg60XX.cpp	83
+add	BarrierRewriter	src:passes/VPUASM2NPUReg60XX/VPUASM2NPUReg60XX.cpp	84
+add	MappedInferenceRewriter	src:passes/VPUASM2NPUReg60XX/VPUASM2NPUReg60XX.cpp	85
+add	NNRTConfigRewriter	src:passes/VPUASM2NPUReg60XX/VPUASM2NPUReg60XX.cpp	86
+add	MappedInferenceVersionRewriter	src:passes/VPUASM2NPUReg60XX/VPUASM2NPUReg60XX.cpp	87
+add	ManagedBarrierRewriter	src:passes/VPUASM2NPUReg60XX/VPUASM2NPUReg60XX.cpp	88
+add	ManagedMappedInferenceRewriter	src:passes/VPUASM2NPUReg60XX/VPUASM2NPUReg60XX.cpp	89
+add	WorkItemRewriter	src:passes/VPUASM2NPUReg60XX/VPUASM2NPUReg60XX.cpp	90
+add	DpuPVPRewriter	src:passes/VPUASM2NPUReg60XX/VPUASM2NPUReg60XX.cpp	91
+add	ConvertVPURTConfigureBarrierOp	src:passes/VPUIP2VPUMI37XX/convert_VPUIP_to_VPUMI37XX.cpp	904
+add	DPUVariantRewriter	src:passes/VPUIPDPU2NPUReg40XX/VPUIPDPU2NPUReg40XX.cpp	94
+add	DPUInvariantRewriter	src:passes/VPUIPDPU2NPUReg40XX/VPUIPDPU2NPUReg40XX.cpp	95
+add	DPUVariantRewriter	src:passes/VPUIPDPU2NPUReg50XX/VPUIPDPU2NPUReg50XX.cpp	81
+add	DPUInvariantRewriter	src:passes/VPUIPDPU2NPUReg50XX/VPUIPDPU2NPUReg50XX.cpp	82
+add	DPUVariantRewriter	src:passes/VPUIPDPU2NPUReg60XX/VPUIPDPU2NPUReg60XX.cpp	71
+add	DPUInvariantRewriter	src:passes/VPUIPDPU2NPUReg60XX/VPUIPDPU2NPUReg60XX.cpp	72
+add	DeclareBufferRewriter	src:passes/VPUMI40XX2VPUASM/VPUMI40XX2VPUASM.cpp	186
+add	DeclareConstBufferRewriter	src:passes/VPUMI40XX2VPUASM/VPUMI40XX2VPUASM.cpp	187
+add	DeclareTaskBufferRewriter	src:passes/VPUMI40XX2VPUASM/VPUMI40XX2VPUASM.cpp	188
+add	NNDMARewriter	src:passes/VPUMI40XX2VPUASM/VPUMI40XX2VPUASM.cpp	189
+add	KernelTextRewriter	src:passes/VPUMI40XX2VPUASM/VPUMI40XX2VPUASM.cpp	190
+add	KernelDataRewriter	src:passes/VPUMI40XX2VPUASM/VPUMI40XX2VPUASM.cpp	191
+add	KernelEntryRewriter	src:passes/VPUMI40XX2VPUASM/VPUMI40XX2VPUASM.cpp	192
+add	KernelParamsRewriter	src:passes/VPUMI40XX2VPUASM/VPUMI40XX2VPUASM.cpp	193
+add	ActShaveRtRewriter	src:passes/VPUMI40XX2VPUASM/VPUMI40XX2VPUASM.cpp	194
+add	KernelRangeRewriter	src:passes/VPUMI40XX2VPUASM/VPUMI40XX2VPUASM.cpp	195
+add	KernelInvocationRewriter	src:passes/VPUMI40XX2VPUASM/VPUMI40XX2VPUASM.cpp	196
+add	DPUVariantRewriter	src:passes/VPUMI40XX2VPUASM/VPUMI40XX2VPUASM.cpp	197
+add	DPUInvariantRewriter	src:passes/VPUMI40XX2VPUASM/VPUMI40XX2VPUASM.cpp	198
+add	ViewTaskRangeRewriter	src:passes/VPUMI40XX2VPUASM/VPUMI40XX2VPUASM.cpp	199
+add	EnqueueRewriter	src:passes/VPUMI40XX2VPUASM/VPUMI40XX2VPUASM.cpp	200
+add	BarrierRewriter	src:passes/VPUMI40XX2VPUASM/VPUMI40XX2VPUASM.cpp	201
+add	MappedInferenceRewriter	src:passes/VPUMI40XX2VPUASM/VPUMI40XX2VPUASM.cpp	203
+add	ProfilingMetadataRewriter	src:passes/VPUMI40XX2VPUASM/VPUMI40XX2VPUASM.cpp	205
+add	BootstrapRewriter	src:passes/VPUMI40XX2VPUASM/VPUMI40XX2VPUASM.cpp	206
+add	PlatformInfoRewriter	src:passes/VPUMI40XX2VPUASM/VPUMI40XX2VPUASM.cpp	207
+add	MappedInferenceVersionRewriter	src:passes/VPUMI40XX2VPUASM/VPUMI40XX2VPUASM.cpp	208
+add	ShaveStackRewriter	src:passes/VPUMI40XX2VPUASM/VPUMI40XX2VPUASM.cpp	209
