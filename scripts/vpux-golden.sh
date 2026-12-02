@@ -45,8 +45,9 @@ done
 
 mkdir -p "$GOLDENS"
 
-entry() { # name xml bin
+entry() { # name xml bin [ulimit_kb] [timeout_s]
     local name=$1 xml=$2 bin=$3
+    local ulim=${4:-6000000} tlim=${5:-300}
     if [ -n "$ONLY" ] && [ "$ONLY" != "$name" ]; then return; fi
     echo "=== $name ==="
     local t_xml t_bin
@@ -55,8 +56,10 @@ entry() { # name xml bin
 
     local times=() rc=0
     for r in $(seq 1 "$RUNS"); do
-        # one model at a time, 6 GB address-space cap, 300 s wall cap
-        if ( ulimit -v 6000000; timeout 300 "$ZEO" vpux-golden "$xml" "$bin" \
+        # one model at a time, address-space cap, wall cap (the deepseek-genai
+        # entry needs more: the reference compiler peaks at ~7.1 GB RSS on the
+        # full 1.5B graph — the 6 GB default cap fails with std::bad_alloc)
+        if ( ulimit -v "$ulim"; timeout "$tlim" "$ZEO" vpux-golden "$xml" "$bin" \
                 -o "$GOLDENS/$name.blob" --options "" ) >"$GOLDENS/$name.log" 2>&1; then
             times+=($(grep -oP 'compile \K[0-9.]+' "$GOLDENS/$name.log" | tail -1 || true))
         else
@@ -90,6 +93,16 @@ entry zdec2           "$CORPUS/zdec2.xml"          "$CORPUS/zdec2.bin"
 entry mnist-12        "$CORPUS/mnist-12.xml"       "$CORPUS/mnist-12.bin"
 entry deepseek-r1-1.5b ~/.cache/zeolite/deepseek-r1-1.5b/openvino_model.xml \
                        ~/.cache/zeolite/deepseek-r1-1.5b/openvino_model.bin
+# The COMPILABLE DeepSeek entry (replaces the negative golden as the
+# equivalence target; the negative entry above stays as the rejection
+# golden): the OpenVINO NPU genai export — the stateful optimum export run
+# through the plugin's own model prep (stateful->stateless + static KV
+# window reshape, scripts/dsgolden-export.py). The reference compiler
+# ACCEPTS this IR (peak RSS ~7.1 GB, compile ~26 s) — hence the raised
+# caps; the 6 GB default fails with std::bad_alloc.
+entry deepseek-genai  ~/.cache/zeolite/deepseek-r1-1.5b-genai/openvino_model.xml \
+                       ~/.cache/zeolite/deepseek-r1-1.5b-genai/openvino_model.bin \
+                       16000000 900
 
 # Roll up the manifest.
 python3 - "$GOLDENS" <<'EOF'

@@ -1,4 +1,6 @@
-# The vpux compiler-equivalence corpus (frozen 2026-11-29)
+# The vpux compiler-equivalence corpus (frozen 2026-11-29; the
+# deepseek-genai entry ADDED 2026-12-02, stage38-dsgolden — corpus policy:
+# new entries only ADD)
 
 The fixed model corpus defining "done" for the npu_compiler translation
 (docs/vpux-translation.md §2). Inputs stay where they are (never copied
@@ -22,6 +24,7 @@ pipeline), vcl API 7.10 / model-serializer 8.5.
 | zdec2 | 35c93c60d1bc…ff25fe47 | e2ff5154515e…ce6285b | `scripts/zoracle_gen_dec.cpp` (seeded LCG, seq 8, hidden 128, 2 q/1 kv heads, FFN 256, vocab 96, 2 layers, 89 ops) |
 | mnist-12 | acd6435b1a31…aca6f6333 | 35f2cca36816…a260b7 | `scripts/zoracle_ir.cpp` over `~/.cache/zeolite/models/mnist-12.onnx` (22 ops, real trained weights) |
 | deepseek-r1-1.5b | 4d423f601986…56b66009 | 4df6e15be6bb…5900765 | in place at `~/.cache/zeolite/deepseek-r1-1.5b/` (1,143,694,157 B bin — read positionally, never staged) |
+| deepseek-genai | (manifest: bbd3d129…bbbfc3) | (manifest: 94a77c66…a4a411) | `scripts/dsgolden-export.py` over `~/.cache/zeolite/deepseek-r1-1.5b/` — the NPU genai export (stateful→stateless + static KV window [1,2,1151,128], generate form); in place at `~/.cache/zeolite/deepseek-r1-1.5b-genai/` |
 
 The `zattn-*` entries are the OV IR transformer subgraphs (single
 internal RoPE / GQA+RoPE / M>1 MatMul); `zdec2` is the multi-layer
@@ -39,6 +42,19 @@ inside the real compiler)
 | zdec2 | 852,248 | c205f108abf4917d4f60e35ad05b3917ce9ac1c7bbd9e83c4dc516a5d74bdcad | 0.103 s |
 | mnist-12 | 86,000 | d4b93d01d9bbc69ca79a9a87b1af0f4981f85cd5ef3aedc1869a39100ec7daef | 0.067 s |
 | deepseek-r1-1.5b | — | — | REJECTED by the real compiler (see below) |
+| deepseek-genai | 1,530,478,744 | 27e67e8cdccaa8027dceee433f15f3c1c8fe97f3afe0d57e1eb63e69549c661e | 32.0 s (median of 3; peak RSS ~7.1 GB — runs under ulimit -v 16000000) |
+
+## The DeepSeek genai entry (the COMPILABLE real-LLM golden)
+
+The full report: **docs/vpux-dsgolden.md**. The OpenVINO NPU genai export
+of DeepSeek-R1-Distill-Qwen-1.5B — the stateful HF/optimum export run
+through the NPU plugin's own model prep (`StatefulToStateless` + the
+static KV-window reshape, generate form: input 1 token, KV window
+1151+1 = MAX_PROMPT_LEN 1024 + MIN_RESPONSE_LEN 128), replicated by
+`scripts/dsgolden-export.py`. The real compiler ACCEPTS it: a 1.53 GB
+blob, compile ~26 s. This is the FUTURE equivalence target (wave 8);
+our chain's first-mile stop today is `IE.ConvertOp` (543 instances —
+`zeolite vpux-walk` names the full owner table).
 
 ## The DeepSeek entry (honest negative golden)
 
@@ -55,10 +71,10 @@ upper bound (e.g. via model reshape) before compilation.
 The KV cache is internal to the graph (no past-KV inputs), so a plain
 `reshape({input_ids: [1,128], attention_mask: [1,128], position_ids:
 [1,128], beam_idx: [1]})` — recorded, tried — still fails deeper in
-(`to_shape was called on a dynamic shape`). A compilable full-LLM golden
-requires the OpenVINO NPU genai export (static cache window); that is
-wave-8 corpus work (needs a network download). Until then, this entry's
-golden is the REJECTION ITSELF: the translation must return the same
+(`to_shape was called on a dynamic shape`). The compilable full-LLM
+golden is NOW IN THE CORPUS as `deepseek-genai` (the OpenVINO NPU genai
+export — see above and docs/vpux-dsgolden.md); this entry stays as the
+REJECTION golden: the translation must return the same
 vcl_result_t and error string on this input.
 
 ## Harness usage
