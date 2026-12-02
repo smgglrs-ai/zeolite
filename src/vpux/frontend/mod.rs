@@ -26,6 +26,7 @@
 pub mod ie;
 pub mod ir_ext;
 pub mod ov_ir;
+pub mod shape_eval;
 pub mod xml;
 
 /// xml_deserializer.cpp:76-160 — assemble the vcl model_ir stream.

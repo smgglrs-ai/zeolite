@@ -89,28 +89,139 @@ The golden lives at `~/.cache/zeolite/compiler-goldens/deepseek-genai.blob`
 deepseek-genai`; the five existing entries are untouched — corpus policy:
 new entries only ADD).
 
-## (c) Our chain's first-mile walk (`zeolite vpux-walk`)
+## (c) Our chain's walk (`zeolite vpux-walk`) — THE IMPORT NOW COMPLETES
 
-New subcommand: `zeolite vpux-walk <xml> <bin>` — runs OUR wave-2 frontend
+`zeolite vpux-walk <xml> <bin>` — runs OUR wave-2 frontend
 (`deserialize_ir_model_base` + `import_network`) and names the stop plus
 the uncovered-op owner table. Results:
 
 | stage | old entry (stateful HF export) | deepseek-genai |
 |---|---|---|
 | deserialize (ov_ir) | PASS — 5012 layers, 4 params, 1 result | **PASS** — 4559 layers, 59 params, 57 results (the v11 `Const` spelling normalized, ov_ir.rs:375) |
-| IE import (wave 2) | stop: `ShapeOf_86426` (opset3) | **stop: `Convert_106764` (layer id 61, opset1)** |
+| IE import (wave 2) | stop: `ShapeOf_86426` (opset3) | **COMPLETE — 4787 ops** (was: stop at `Convert_106764`, layer 61) |
 
-The uncovered layer types past the stop (the wave-4+ owners, whole-model
-counts): Convert 543, Slice 113, Concat 117, Unsqueeze 69, Broadcast 58,
-ReduceMean 57, Power 57, Divide 57, Sqrt 57, ScaledDotProductAttention 28,
-Swish 28, Squeeze 2, Subtract 2, BitwiseAnd 2, Range 3, ShapeOf 5, Sin 1,
-Cos 1, Select 1, LessEqual 1, ReduceProd 1 — **1203 of 4559 layers**. Every
-name is a `dialect/IE` op + `IE.cpp` parser entry (wave 4), except
-SDPA/Swish which the reference decomposes in the IE passes. The walk
+The stop table across the stage38-dsimport increments (each landed op
+family advances the stop; the importer dispatches every layer type):
+
+| increment | stop before | stop after |
+|---|---|---|
+| (start) | `Convert_106764` (layer 61, opset1 Convert) | — |
+| the parseNode surface (Convert, Concat, Unsqueeze, Squeeze, Broadcast, Power/Divide/Subtract/LessEqual/BitwiseAnd, Sqrt/Sin/Cos, Swish, Select, SDPA, ReduceMean/ReduceProd, ShapeOf) | `Convert_106764` (61) | the embedding Gather's **i32** axis constant (layer 70) |
+| integer constants read as i64 (`getSplatValue<int64_t>` semantics — i32 axes/shapes) | Gather axis (70) | the first `Slice` (opset8, layer 121) |
+| SliceToStridedSlice + the ConstantFolding shape-chain evaluator + Range + the chained Reshape shapes | `Slice` (121) | **COMPLETE — 4787 ops** |
+
+The uncovered-op owner table that drove the work (whole-model counts in
+the RAW deserialized graph): Convert 543, Slice 113, Concat 117,
+Unsqueeze 69, Broadcast 58, ReduceMean/Power/Divide/Sqrt 57 each,
+ScaledDotProductAttention 28, Swish 28, Squeeze 2, Subtract 2,
+BitwiseAnd 2, Range 3, ShapeOf 5, Sin 1, Cos 1, Select 1, LessEqual 1,
+ReduceProd 1 — 1203 of 4559 layers, all now dispatched.
+
+## (d) The importer surface (per-op citations, IE.cpp @0ce4ad625)
+
+Every parser is a 1:1 transcription in `src/vpux/frontend/ie.rs`, each
+citing its IE.cpp lines: Convert 1278-1293, Concat 3190-3206, Unsqueeze
+2338-2355 (the reference's "Squeeze" error-string quirk kept verbatim),
+Squeeze 2700-2736 (static path), Broadcast v3 2432-2468 +
+importBroadcastMode 5321-5333, the binary elementwise family
+Power/Divide/Subtract/LessEqual/BitwiseAnd 1398/1752/3701/4134/4221 (the
+Add/Multiply shape, per-op error spellings), the unary family
+Sqrt/Sin/Cos 2806/2779/2792, Swish 3453-3472, Select 3766-3782, SDPA
+3944-3992 (the 5/6-input scalar-mask drop: a totalSize≤1 4th input means
+"no mask"), ReduceMean/ReduceProd 2507/2567 + `getReduceAxes`
+(dialect/IE/utils/reduce_infer.cpp:228-243 — the axes constant is folded,
+negative-normalized, sorted), ShapeOf 4943-4959, Range 4868-4905 +
+`calRangeOutputAttr` (utils/cal_range_data.hpp:19-31 — the f32 loop; the
+const.Declare WINS the value map because `addOutputs` uses
+`_importedVals.emplace`, IE.cpp:5289-5292, so the emitted IE.RangeOp is
+dead — both are emitted, 1:1).
+
+Two ops have NO IE.cpp parser — the reference converts them in the
+nGraph pre-passes (`runNGraphPasses`, IE.cpp:6272-6345) and imports the
+CONVERTED nodes. Our reader keeps the raw graph, so the importer
+performs the conversions in place, each citing its ov-src pass:
+
+- **Slice (opset8)** — `ov::pass::SliceToStridedSlice`
+  (convert_slice_to_strided_slice.cpp:56-135): start/stop/step/axes via
+  `get_constant_from_source`, negative axes normalized against the data
+  rank, `axes_to_mask` begin/end masks, and the UNALIGNED
+  `align_indices` fill (0/0/1 at non-sliced axes) folded into synthesized
+  `const.Declare`s (`IeAttr::OwnedContent` — values computed at import;
+  all 113 corpus Slices take this path: single non-prefix axes).
+- **ShapeOf (opset3)** — `ov::pass::ConvertShapeOf3`
+  (convert_shapeof3.cpp:26-56): a non-i64 output_type emits IE.ShapeOf
+  (i64) + IE.Convert with the def on the Convert — the two nodes the
+  reference imports post-pass.
+
+The third reprise is the **ConstantFolding shape-chain evaluator**
+(`src/vpux/frontend/shape_eval.rs`): the shape-computation chains
+(ShapeOf→Gather→Reshape/Squeeze→Add, Concat of constants, Split of
+shapes — the 73-layer closure over the constant-requiring inputs) are
+evaluated on demand, memoized, at exactly the inputs where the
+reference's parsers read folded constants (Gather axis, Reshape shape,
+getReduceAxes, `get_constant_from_source`, Range's
+`getParentNodeAs<Constant>`). `ShapeOf` short-circuits on the
+SERIALIZED input-port dims (for a static graph they are the evaluated
+shapes the OV deserializer's inference produced) — the
+weight-decompression f32/f16 chains are never value-evaluated.
+
+## (e) The IR census (the next miles' foundation)
+
+`vpux-walk` prints the census on success: the op inventory + the
+param/result types (full listing in the walk output):
+
+- **Ops (4787 total)**: const.Declare 2129, IE.Multiply 509,
+  IE.Convert 545, IE.Reshape 369, IE.Add 257, IE.MatMul 198,
+  IE.Transpose 113, IE.StridedSlice 113, IE.Concat 117, IE.Unsqueeze 69,
+  IE.Broadcast 58, IE.ReduceMean 57, IE.Power 57, IE.Divide 57,
+  IE.Sqrt 57, IE.SDPA 28, IE.Swish 28, IE.Gather 6, IE.ShapeOf 5,
+  IE.Range 3, IE.Subtract 2, IE.Squeeze 2, IE.BitwiseAnd 2,
+  IE.Sin/Cos/LessEqual/ReduceProd/Select/Split 1 each.
+  (const.Declare 2129 = 1787 raw + 3×113 Slice-aligned indices + 3 Range
+  folds; IE.Convert 545 = 543 raw + 2 ConvertShapeOf3-inserted — the
+  census arithmetic closes.)
+- **Params (59)**: input_ids [1,1] i64, attention_mask [1,1152] i64,
+  position_ids [1,1] i64, 56 past-KV `[1,2,1151,128]` f32.
+- **Results (57)**: logits + 56 present-KV.
+
+## (f) Honest scope + the next-mile entry points
+
+- **The raw-graph import**: our module carries the shape-computation ops
+  the reference's nGraph passes fold AWAY before import — the reference's
+  imported graph is smaller (its ConstantFolding replaces the chains with
+  Constants; our StridedSlice/Range/Reshape operands point at the raw
+  chain ops where the reference's point at folded Constants). The import
+  SURFACE (the values the parsers consume) is preserved; the
+  blob-equivalence contract will additionally need the pass-pipeline
+  translation (next mile).
+- Recorded gaps kept (error strings name them): the dynamic-shape paths
+  (DynamicReshape/DynamicBroadcast bounds need OV partial-shape
+  re-inference), the runtime-ScatterUpdate arm of SliceToStridedSlice,
+  the opset1 Broadcast axes-mapping i64 Convert.
+- **Next-mile entry points**: (1) the nGraph pass pipeline walk on the
+  LLM graph — which of `runNGraphPasses`' passes (IE.cpp:6272-6345) fire
+  on the genai model and what they rewrite (ConstantFolding's full
+  surface, MarkDequantization/KeepConstPrecision on the int4-gq
+  decompression, SharedOpOptimization, MOCTransformations); (2) the
+  IE-dialect pass pipeline (the SDPA/Swish decompositions the golden
+  doc's owner table noted); (3) the blob-side NETDESC comparison of the
+  4787-op census against the reference's imported module shape.
+
+## (g) Original first-mile characterization (superseded by (c)-(e))
+
+The old stateful HF export stops at `ShapeOf_86426` (opset3) — the
+stateful->stateless conversion restructures the graph head. The walk
 reproduces the reference's own error-string contract ("[NOT IMPLEMENTED]
-Unsupported operation ...").
+Unsupported operation ..."). Exit 0 always: the walk is a
+characterization, not a gate.
 
-## (d) Honest scope
+UPDATE (stage38-dsimport): with the wave-4 surface the OLD entry's stop
+ADVANCED TOO — `ReadValue_85904` (opset6): the 56 stateful
+ReadValue/Assign KV ops are all that remains uncovered (the stateful KV
+machinery the genai export's stateful→stateless conversion removes;
+112 of 4682 layers). The genai entry itself imports COMPLETE (see (c)).
+
+## (d) Honest scope (the stage38-dsgolden state — see (f) for dsimport)
 
 - The blob is a **compile target, not an execution gate**: 1.5 GB of
   NPU40XX workload for the 1152-token static-window generate step of the

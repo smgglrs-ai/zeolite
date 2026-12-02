@@ -365,6 +365,14 @@ fn corpus_op_attributes_match_reference_semantics() {
 // Gate E: the DeepSeek entry (honest negative — see docs/vpux-corpus.md)
 // ---------------------------------------------------------------------------
 
+// DSIMPORT RECONCILE (stage38-dsimport): the wave-4 importer surface
+// covers the static export's opset past ShapeOf — the import now reads
+// Constants (the axes/shape folds), so the parse-only form (empty
+// weights) stops at the weights-window check. With the real .bin the
+// walk's stop is ReadValue_85904: the 56 stateful ReadValue/Assign KV
+// ops (the stateful KV machinery the genai export replaces) — the
+// recorded gap. The genai entry's import COMPLETES (docs/vpux-dsgolden.md
+// (c)-(e)).
 #[test]
 fn deepseek_entry_parses_import_is_recorded_gap() {
     let xml = match std::fs::read(
@@ -386,20 +394,23 @@ fn deepseek_entry_parses_import_is_recorded_gap() {
     assert_eq!(model.result_idxs.len(), 1);
     assert_eq!(model.sink_idxs.len(), 56, "Assign sinks");
 
-    // The import reaches the unsupported-op throw (the corpus opset does
-    // not cover the DeepSeek opset). The REFERENCE rejects this model
-    // deeper in — at Broadcast_86441 with the "Missing upper bound ..."
-    // throw (IE.cpp:786) — which additionally requires the full dynamic-
-    // shape opset AND OV ngraph partial-shape re-inference. Reproducing
-    // that rejection VERBATIM is the recorded wave-2 follow-up
+    // With the wave-4 surface the import proceeds past ShapeOf (the old
+    // stop) into the constant folds — the empty weights buffer ends it at
+    // the window check. With the real .bin the stop is the stateful KV
+    // machinery (ReadValue_85904, the 56 ReadValue/Assign ops — the
+    // reference's own stateful->stateless conversion removes them; the
+    // genai entry carries the stateless form and imports COMPLETE — see
+    // docs/vpux-dsgolden.md (c)). Reproducing the REFERENCE's deeper
+    // rejection (Broadcast_86441, "Missing upper bound ...", IE.cpp:786)
+    // verbatim additionally needs the full dynamic-shape opset + OV
+    // ngraph partial-shape re-inference — the recorded wave-2 follow-up
     // (docs/vpux-frontend.md, honest gaps).
     match import_network(&model, &ImportNetworkConfig::default()) {
         Ok(_) => panic!("deepseek should not import with the corpus opset"),
         Err(e) => {
-            assert!(
-                e.starts_with("[NOT IMPLEMENTED] Unsupported operation"),
-                "unexpected error class: {e}"
-            );
+            let is_window = e.starts_with("constant window");
+            let is_unsupported = e.starts_with("[NOT IMPLEMENTED] Unsupported operation");
+            assert!(is_window || is_unsupported, "unexpected error class: {e}");
             eprintln!("deepseek import stops at: {e}");
         }
     }
