@@ -199,7 +199,27 @@ fn verify_channels(ctx: &IrContext, op: OpId) -> Result<bool, String> {
             }
             Ok(true)
         }
-        "IE.GroupConvolution" => Err("verifyChannels(IE.GroupConvolution) not translated".into()),
+        "IE.GroupConvolution" => {
+            // the AlignedChannelsOpModel<IE::GroupConvolutionOp> external
+            // model (arch37xx aligned_channels_ops.cpp:27-38, re-used for
+            // 40XX per interfaces_registry.cpp:37-38) — the SAME
+            // VPUIP::NCEInvariant::verifyChannels as Convolution
+            let filter_ty = ctx.value(od.operands[1]).ty.clone();
+            if filter_ty.shape.rank() != 4 {
+                return Ok(false);
+            }
+            let oc = filter_ty.shape.raw()[0];
+            if oc % output_channel_alignment(ctx, op) != 0 {
+                return Ok(false);
+            }
+            if in_ty.order == DimsOrder::NHWC {
+                let ic = filter_ty.shape.raw()[1];
+                if ic % input_channel_alignment(ctx, op) != 0 {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
         "IE.MaxPool8" | "IE.AvgPool" => {
             // verifyPoolChannels :98-118
             if in_ty.shape.rank() != 4 {
@@ -806,6 +826,80 @@ fn rewrite_convolution(rw: &mut PatternRewriter, op: OpId) -> Result<bool, Strin
     general_rewrite(rw, op, op_creator, calc)
 }
 
+/// GroupConvolutionRewriter (:343-396) — the OC-only filter pad (the
+/// DW form's per-group channel; `groups` becomes the PADDED output C),
+/// the bias C pad, and the NCE input/output padding attrs
+/// (getPaddingAttributes :94-105 — hasAutoPadding is off on this
+/// config, the same recorded judgment as the Convolution rewriter).
+fn rewrite_group_convolution(rw: &mut PatternRewriter, op: OpId) -> Result<bool, String> {
+    let op_creator = |rw: &mut PatternRewriter,
+                      expanded_input: ValueId,
+                      _in_pad: i64,
+                      out_pad: i64|
+     -> Result<OpId, String> {
+        let filter = rw.ctx.op(op).operands[1];
+        let filter_ty = rw.ctx.value(filter).ty.clone();
+        let padded_filter = if out_pad == 0 {
+            filter
+        } else {
+            let mut filter_pads_end = vec![0i64; filter_ty.shape.rank()];
+            filter_pads_end[0] = out_pad; // Dims4D::Filter::OC
+            let loc = format!(
+                "{}.expand_filter",
+                rw.ctx.op(op).loc.clone().unwrap_or_default()
+            );
+            create_or_fold_expand(
+                rw,
+                op,
+                &loc,
+                filter,
+                vec![0; filter_pads_end.len()],
+                filter_pads_end,
+            )
+        };
+        let mut operands = vec![expanded_input, padded_filter];
+        if rw.ctx.op(op).operands.len() > 2 {
+            let bias = rw.ctx.op(op).operands[2];
+            let bias_ty = rw.ctx.value(bias).ty.clone();
+            let padded_bias = if out_pad == 0 {
+                bias
+            } else {
+                let mut bias_pads_end = vec![0i64; bias_ty.shape.rank()];
+                bias_pads_end[1] = out_pad; // Dims4D::Act::C
+                let loc = format!(
+                    "{}.expand_bias",
+                    rw.ctx.op(op).loc.clone().unwrap_or_default()
+                );
+                create_or_fold_expand(
+                    rw,
+                    op,
+                    &loc,
+                    bias,
+                    vec![0; bias_pads_end.len()],
+                    bias_pads_end,
+                )
+            };
+            operands.push(padded_bias);
+        }
+        let out_ty = rw.ctx.value(rw.ctx.op(op).results[0]).ty.clone();
+        let new_out = pad_type_c(&out_ty, out_pad);
+        let new_groups = new_out.shape.raw()[1];
+        let new = clone_with(rw, op, op, operands, new_out);
+        // getIntAttr(getContext(), newConvOutShape[C]) — the DW groups
+        // grow with the padded output channels
+        rw.ctx.set_attr(
+            new,
+            "groups",
+            Attribute::Int {
+                value: new_groups,
+                width: 64,
+            },
+        );
+        Ok(new)
+    };
+    general_rewrite(rw, op, op_creator, extract_meaningful_output)
+}
+
 /// MaxPoolRewriter (:96-127) — the MaxPool8 form.
 fn rewrite_max_pool(rw: &mut PatternRewriter, op: OpId) -> Result<bool, String> {
     let op_creator = |rw: &mut PatternRewriter,
@@ -1036,11 +1130,17 @@ impl Pass for ExpandActivationChannelsPass {
                     continue;
                 }
                 if name == "IE.GroupConvolution" {
-                    // the SE-leg + GroupConv rewriter are not translated
-                    return Err(PassError {
-                        pass: "IE.expand-activation-channels",
-                        message: "IE.GroupConvolution on the expansion path — the GroupConvolutionRewriter is not translated".into(),
-                    });
+                    // MILE-13: the GroupConvolutionRewriter (:343-396) —
+                    // the 28 DW convs from ConvertScaleShiftToDW reach
+                    // the expansion (C=12 vs the 16 alignment)
+                    if !verify_channels(ctx, op).unwrap_or(false) {
+                        let mut rw = PatternRewriter::new(ctx);
+                        rewrite_group_convolution(&mut rw, op).map_err(|e| PassError {
+                            pass: "IE.expand-activation-channels",
+                            message: e,
+                        })?;
+                    }
+                    continue;
                 }
                 if !verify_channels(ctx, op).unwrap_or(false) {
                     if !REWRITERS.contains(&name.as_str()) {

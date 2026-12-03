@@ -2008,10 +2008,12 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
         "IE.adjust-convolution-shape",
         "dialect/IE/transforms/rewriters/adjust_convolution_shape.cpp (:100/member 272 + :303; PROVEN CORPUS NO-OP by the round-3 live before/after dumps at BOTH sites: mnist-12 and zdec2 carry IR-identical before/after — only the dump headers differ)",
     ));
-    v.push(gap(
-        "IE.adjust-group-conv-shape",
-        "dialect/IE/transforms/passes/adjust_group_conv_shape.cpp (:101)",
-    ));
+    // MILE-13: TRANSLATED (ReshapeGroupConvInput — the [1,48,1,32]
+    // KeepDimC restructure, the owner that makes the DW GroupConvs
+    // aligned before expand-activation-channels; probe-ds13-eac)
+    v.push(pass(
+        crate::vpux::passes::adjust_groupconv_shape::AdjustGroupConvShapePass,
+    )); // :101
     v.push(pass(
         crate::vpux::passes::expand_activation_channels::ExpandActivationChannelsPass,
     )); // :103 — TRANSLATED (stage 2a): THE conv/pool/eltwise channel-alignment expansion

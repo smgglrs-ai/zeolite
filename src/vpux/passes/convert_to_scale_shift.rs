@@ -304,14 +304,23 @@ fn verify_and_broadcast_multiply_input(
             );
         }
         // transformContentAttr().broadcast(C, outC) — the splat const
-        // re-declared at [1, C, 1, 1]
+        // re-declared at [1, C, 1, 1]. The ContentAttr transform
+        // composes over the const's ORIGINAL content (the f32 storage
+        // under a CastElemType<f16> header) — the broadcast repeats the
+        // STORAGE element window and keeps the storage_elem stamp (the
+        // readers materialize at the declared type on the fly)
         let out_c = new_output_shape[1] as usize;
         let src_ty = rw.ctx.value(rw.ctx.op(input2_const).results[0]).ty.clone();
-        let bytes = crate::vpux::dialect::ie::const_bytes_at_type(rw.ctx, input2_const)
-            .ok_or_else(|| {
-                "ConvertMultiplyToScaleShift: the scale const has no readable content".to_string()
-            })?;
-        let per = match src_ty.elem_type {
+        let bytes = match rw.ctx.get_attr(input2_const, "content_bytes") {
+            Some(Attribute::Bytes(b)) => b.clone(),
+            _ => {
+                return Err(
+                    "ConvertMultiplyToScaleShift: the scale const has no readable content".into(),
+                )
+            }
+        };
+        let storage = crate::vpux::dialect::ie::storage_elem_of(rw.ctx, input2_const);
+        let per = match storage.unwrap_or(src_ty.elem_type) {
             crate::vpux::ir::types::ElemType::F16 => 2usize,
             crate::vpux::ir::types::ElemType::F32 => 4usize,
             other => {

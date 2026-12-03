@@ -184,6 +184,10 @@ fn should_skip_fold_for_slice_expand_different_padding() -> bool {
 /// shape_infer.cpp:121-137 `getFactors` — split `total` into `num`
 /// factors (num == 1: the total; num == 2: the balanced pair from the
 /// sqrt down; num > 2: failure).
+pub(crate) fn get_factors_pub(total: i64, num: usize) -> Option<Vec<i64>> {
+    get_factors(total, num)
+}
+
 fn get_factors(total: i64, num: usize) -> Option<Vec<i64>> {
     if total < 0 {
         return None;
