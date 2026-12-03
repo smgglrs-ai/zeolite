@@ -1713,32 +1713,122 @@ reconcile), the five byte gates PASS (in-suite), fmt clean, `zeolite
 blob` sha256 `795525b2...c96` EXACT (fresh path). The pinned
 translated-subset count re-pinned 95 -> 97.
 
-**THE MILE-12 ENTRY POINTS (re-ranked):**
-1. **The Conv +644 route** (the biggest single row): pinned dump-first
-   from the exit dump's own 56 surviving IE.MatMul ops — they are the
-   RANK-4 GQA attention forms
-   (`tensor<1x2x6x128xf16> {transpose_b}`, the qk/pv pair per layer)
-   that `UseFullyConnected`'s rank-2 gate (matmul.cpp:175-178)
-   declines in the reference; OUR decompose-attention products enter
-   the member-48 canonicalizer 2D (ours exit MatMul 0 — they all
-   convert to FC → Conv). The fix: decompose-attention's
-   prepareAttentionInput GQA arm — the [B, H_kv, S_q×ratio, D] forms
-   the reference produces (heads NOT all equal on this graph: 12Q/2KV
-   — our corpus arm took the no-prep path). The remaining ~560 convs
-   of the row ride the same LP-block unroll composition as the Slice
-   +1344 row.
-2. **The Slice +1344 row**: ours 4453 vs ref 3109 at band entry — the
-   decompression/unroll slice population (batch-op-processing +
-   merge-parallel-fc's slice products).
-3. **The eltwise rows** (Add −85 / ScaleShift +84 / Concat +84):
-   the reference's Add 197 / ScaleShift 0 exit composition vs ours
-   112 / 84 — the low-precision block's Add/ScaleShift route.
-4. **THE BAND ENTRY-POOL composition**: the optimize-reorders
-   Reshape→ShapeCasts (112), the missing LayoutCast class (168), the
-   PC/PQ pool shortfall — each a composition divergence in the
-   adjust-layouts/optimize-reorders storm, not a missing pass.
-5. **ConvertIEToVPUNCE** — the exit dump remains the entry IR; the
-   VPU-dialect walk starts when the gate closes.
+### (j.17) MILE-12 — THE CONV+644 / SLICE+1344 / MATMUL-56 HEADLINE
+### (14024 -> 12202, 20 -> 14 type diffs); TWO DUMP-FIRST REVERSALS +
+### A WALK-STRUCTURE DISCOVERY (the option flip); THE GATE MODEL
+### CORRECTED (2026-12-04)
+
+**The (j.16) entry-point model was WRONG (the sixth reversal).** The
+mile's probes (probe-ds12-da / -da-after, BEFORE/AFTER DecomposeAttention)
+prove the reference's DecomposeAttention products are the
+`[1,12,1,128] x [1,12,1152,128]` broadcast forms — IDENTICAL to ours
+(the GQA 5D head-broadcast runs in BOTH; the (j.16) claim that
+prepareAttentionInput produces the `[B, H_kv, S_q*ratio, D]` forms is
+REFUTED). The exit dump's 56 surviving IE.MatMul
+(`tensor<1x2x6x128xf16> {transpose_b}`) are **`IE.shrink-matmul-groups`'**
+product — member 46 (IE pipelines.cpp:186), Case 1: the shrunk 2-group
+matmul reading the raw un-broadcast K/V (the qk RHS re-based on the
+Broadcast INPUT = the Concat), which UseFullyConnected's rank-2 gate
+then declines at every later canonicalizer. TRANSLATED 1:1
+(shrink_matmul_groups.rs + the check_shrink_matmul_groups matcher):
+**+168 Reshape / −56 Broadcast / −56 AR / −56 const**, and ours now
+exit MatMul 56 = ref 56, Conv −644 → −28.
+
+**THE WALK-STRUCTURE DISCOVERY (the seventh reversal): the option.**
+`enable-grouped-matmul` is **TRUE** on the NPU40XX DefaultHW —
+NPU40XX/core/pipelines_options.hpp:34-36 `llvm::cl::init(true)`, copied
+into IE::TransformOptions / LowPrecisionOptions /
+AttentionProcessingOptions by `matchAndCopyOptionValuesFrom`
+(passes.hpp:436-439); the IE/passes.td "false" default is overridden.
+Dump-proof: probe-ds12-ilp-b (BEFORE the ILP executor) carries
+`Reshape + FullyConnected + Reshape` on all 198 weight matmuls —
+**CollapseBatch's** exact product (reshape_matmul_inputs.cpp:150-218,
+the `[1,1,C] x [K,C] {transpose_b}` LLM weight form). Our walk had run
+the whole chain with the option FALSE, which kept the 198 as IE.MatMul
+into batch-op-processing, whose MatMulInputsTo2d UNROLLED them
+(+1344 Slice +2355 Reshape +616 MatMul) — **the Slice +1344 row's root
+cause**, and the driver of the Conv +644 row (the unrolled slices →
+FC → Conv where the reference had FC from the ILP on). THE FLIP
+LANDED: RMMI's grouped trio translated (rmmi_transpose_inputs +
+collapse_batch + to_4d with the broadcast-expand guard), the
+grouped-matmul cost model translated into dialect/ie.rs
+(isGroupedMatMulBeneficial :169-215 + getExpandedCMXUsagePerGroup +
+isMatmulSoftmaxMatmulAndNotAligned + isGroupBiggerThanTileCount +
+isGroupedMatMulBeneficialToGroupConv, on the NPU4000 dump-pinned
+resources — CMX 1571840 minus 99368 reserved, 1 tile, DPU_MAX_KERNEL_
+SIZE 11), and batch-op's two loud gates now run the real model (the
+GroupConv conversion stays loud behind its B≥16 gate; the DS GQA
+groups are B=2, so both the reference and ours decline the conversion
+— the 56 matmuls survive).
+
+**The missing walk members** (found by the same probes): the arch37xx
+ILP pipeline's LEAD member is RMMI (NPU37XX pipelines.cpp:21) — our
+member 11 had run ONLY the executor, skipping RMMI + 9 members
+(convert-scalar-to-tensor .. handle-u16-fakequantize, now pinned gaps);
+and the AttentionProcessing pipeline carries TWO canonicalizers
+(NPU40XX pipelines.cpp:158/:161 — after fuse-sdpa and after
+adjust-qkv) our walk did not have. RMMI now runs at its THREE pinned
+sites (ILP:21, AttentionProcessing:166, InitialTransformations:166).
+
+**The load-bearing follow-on:** once shrink landed,
+`EliminateReshapeRoundtripInSDPA` FULL-matched at member 59 (the
+shrunk qk output_reshape over the unrolled Concat) — its REWRITE
+(:226-254: buildShrunkMask's per-axis repeats + the tiled-mask Add +
+the moved SoftMax replacing the inner Reshape) is now translated (the
+batch_op gate pattern promoted from gate-only). FIRES: −57 Reshape.
+
+**THE SCALESHIFT +84 ROW — a real bug (the second commit).** Our
+verify_and_broadcast_input returned "proceed" on the reference's
+DECLINE paths: the `[1,1,1,1536]`-form bias Adds put the 1536 on W
+(Dims4D::Act), verifyAndBroadcastInput's `W != 1` gate fails in the
+reference and the pattern declines ALL of them (probe-ds12-css-a: Add
+196 unchanged, ScaleShift 28 from the MULTIPLY pattern only); ours
+converted 84 Adds. Fixed (Ok(false) = decline).
+
+**THE WALK TABLE (the fired members; the census effect per member):**
+
+| # | member | effect |
+|---|---|---|
+| 11 | reshape-matmul-inputs (the ILP lead, grouped=ON) | **+396 Reshape, −198 MatMul, +198 FullyConnected** (CollapseBatch) |
+| 15 | arch37xx.initial-low-precision executor | −198 Multiply, +198 DynamicDequantize (unchanged semantics, now on FC forms) |
+| 58 | **shrink-matmul-groups** | **+168 Reshape, −56 Broadcast, −56 AR, −56 const** |
+| 59 | batch-op executor | −57 Reshape (EliminateReshapeRoundtripInSDPA) |
+| 118 | convert-to-scale-shift | (the fix: no fire — the reference's own decline) |
+| 186-233 | the band | unchanged from mile-11 |
+
+Exit census: **14024/20 → 12202/14** (net −229 vs the reference's
+12431). CLOSED ROWS this mile: Slice +1344, MatMul −56, Conv +644→−28,
+Broadcast +56, MemPermute +84, FakeQuantize +2970, AvgPool −224,
+ScaleShift +84, Add −85→−1.
+
+**THE REMAINING 14 ROWS — the corrected owner map:**
+
+| exit delta | owner (dump-first pinned) |
+|---|---|
+| Multiply +55 / GroupConv −28 / Conv −28 | the reference's ConvertMultiplyToScaleShift (convert_to_scale_shift.cpp:598-663, the scoped gap ours never translated) converts 28 Multiplies → ScaleShift (probe-ds12-css-a), which a later pass lowers to the exit's 28 DW GroupConvs `[1,48,1,32] groups=48` — a TWO-pass chain, both untranslated |
+| StridedSlice +56 | the reference resolves its 112 StridedSlices (ILP-entry products) to Slice/Reshape at resolve-strided-slice (255 l, needs ov make_slice_plan) — our member 7 keeps 56; ours Slice total already equals the ref's, so the resolution RESTRUCTURES (the accounting is per-pass, not just type counts) |
+| PermuteCast −366 / LayoutCast +141 / ShapeCast +57 / Reshape −111 / AR −56 | the late-band view-like composition: ours folds MORE LayoutCasts (member 208-209) and fewer PCs; the reference's MP-fold products + adjust-input-shape's ShapeCasts + the band entry-pool differ (the (j.16) entry-pool row, now the dominant class) |
+| Concat +28 / const +26 | the concat/const residue of the above composition |
+| Add −1 / ReduceSum −1 / Tile −1 | the lm_head/embed ±1 class (unchanged, the (j.14c)/(j.15) record) |
+
+**THE GATE STATE: OPEN at 12202/14** (was 14024/20; the twelve-mile
+gate target == 12431 with every type exact). The remaining −229 is
+entirely the LP-block/band composition above — no single owner; the
+Multiply/GroupConv chain is the biggest pinned pair.
+
+**THE MILE-13 ENTRY POINTS (re-ranked):**
+1. **ConvertMultiplyToScaleShift** (:598-663 + isBeneficialToConvert-
+   MultiplyToScaleShift + needsSpatialTranspose) — then find the
+   ScaleShift→DWGroupConv lowerer (the [1,48,1,32] products' owner;
+   probe BETWEEN css-a and the exit to pin it).
+2. **resolve-strided-slice** (255 l + ov make_slice_plan) — closes
+   StridedSlice +56 and restructures the Slice accounting.
+3. **The late-band view-like pool** (PC/ShapeCast/Reshape/AR/
+   LayoutCast) — per-pass dump diffs at members 186-233; the
+   reference's convert-mem-permute-to-op + adjust-input-shape
+   compositions.
+4. **THE GATE** (== 12431, every type exact) — then ConvertIEToVPUNCE
+   (the VPU-dialect walk, mile-13's real subject).
 
 
 
