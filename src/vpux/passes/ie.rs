@@ -1991,8 +1991,8 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
         crate::vpux::passes::propagate_mem_permute_through_eltwise::PropagateMemPermuteThroughEltwisePass,
     )); // MemPermutePositioning:12 (option default TRUE)
     v.push(pass(crate::vpux::passes::ie::CsePass)); // MemPermutePositioning:13 (:324)
-    // MILE-14 DSIE: IE.uniquify-similar-ops — TRANSLATED (the MemPermute
-    // dedup + PermuteCast insertion, the MP-pool owner)
+                                                    // MILE-14 DSIE: IE.uniquify-similar-ops — TRANSLATED (the MemPermute
+                                                    // dedup + PermuteCast insertion, the MP-pool owner)
     v.push(pass(
         crate::vpux::passes::uniquify_similar_ops::UniquifySimilarOpsPass,
     )); // MemPermutePositioning:14

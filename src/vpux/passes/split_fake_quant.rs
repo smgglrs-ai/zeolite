@@ -436,7 +436,12 @@ impl RewritePattern for UseConstDequant {
             let oz = zps_of(&out_low_vals, &out_high_vals);
             let d = |v: &[i64]| {
                 let uniq: std::collections::BTreeSet<i64> = v.iter().copied().collect();
-                format!("n={} uniq={} first={:?}", v.len(), uniq.len(), &v[..v.len().min(3)])
+                format!(
+                    "n={} uniq={} first={:?}",
+                    v.len(),
+                    uniq.len(),
+                    &v[..v.len().min(3)]
+                )
             };
             println!(
                 "ds14-fq: loc={loc} levels={levels} signed={is_signed} multi_zp={multi_zero_point} in_zp[{}] out_zp[{}]",

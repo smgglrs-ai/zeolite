@@ -1965,3 +1965,108 @@ machinery the genai export's stateful→stateless conversion removes;
 Gates: `cargo test` 1087+ green (the five byte gates unchanged), fmt clean,
 `zeolite blob` sha256 `795525b2…c96` unchanged, goldens read-only except
 the ADDITIVE new entry.
+
+### (j.19) MILE-14 — THE MISSING-112-TRANSPOSES OWNER + THE MP-BAND
+### MEMBER-EXACT PIN + THE lm_head WRONG-PAYLOAD ROOT (12234/10
+### -> 12458/10; the state at member 229 == the reference's 12402
+### EXACTLY)
+
+**The method this mile**: scripts/ds-ie-section-census.py (the
+salvaged tool) over per-member reference probes
+(probe-ds14-early1/-early2/-sfq/-pal/-mpband), diffed against
+ZEOLITE_DSIE_FULL_CENSUS=1 walk censuses at every band member.
+
+**THE ROOT OF THE VIEW-LIKE POOL (the headline)**: the whole
+−311-PermuteCast / −111-Reshape / +113-ShapeCast composition traced to
+ONE upstream drop — the reference enters transpose-to-permute-cast with
+**252 IE.Transpose** (28 fuse-attention + 224 convert-reduce-to-pooling)
+where ours had 140. The 224 = 2 per ReduceSum site: the reference's
+avoidExpandCase bracket in generalReduceRewrite
+(convert_reduce_to_pooling.cpp:291-322) creates reshape_in
+{N,C,HW/16,16} + **transpose_in** [N,W,C,H] + the pool + transpose_out;
+OUR translation had only transpose_out. FIXED 1:1 (the missing
+prologue). With it: TTPC +252 PC = the reference exactly (56→308),
+optimize-reorders no longer converts the 112 Reshapes to ShapeCasts,
+and **our state at member 229 (propagate-affine-reshape #2) equals the
+reference's 12402 EXACTLY** — same total, every class within 1 except
+the MP/LC pool below.
+
+**The AvgPool move-through** (needed by the new transposes): the
+reference's MoveThroughEltwiseGeneric<AvgPool> + verifyAvgPool
+(propagate_transpose.cpp:221-270, 950-970, 975) TRANSLATED — the
+K-split pools' transposes are DECLINED by the isEltwisePooling gate
+(kernel [G,1]), the reference's own census-neutral propagate-transpose.
+
+**uniquify-similar-ops TRANSLATED** (uniquify_similar_ops.cpp:36-137):
+RemoveDuplicatingPermute — the same-operand MemPermute dedup with the
+tryToFindPermutationForPermuteCast rebase
+(utils/permute_utils.cpp:305-359, the trivial-permutation gate) to a
+PermuteCast of the first block-order op. Wired at all three pinned
+sites. Dump-proven no-fire in the reference too (j.15's :325-327
+record; ours fires 0 — the convert-to-mem-permute MPs have distinct
+operands).
+
+**THE MP-BAND TRAJECTORY, member-exact (probe-ds14-mpband, 6
+sections)** — the corrected owner map for the remaining MemPermute /
+PermuteCast pool:
+
+| ref member | census effect |
+|---|---|
+| [202]+[203] convert-to-mem-permute + canon | 650 Reorder → MP, then the canonicalizer leaves **PC 622 / MP 84** (ours: PC 509 / MP 168) |
+| [204]+[205] through-softmax + reduce-ops | +58 MP (→ 142) |
+| [206]+[207] move-permute-post-eltwise + canon | −85 PQ, +142 PC, +137 SC (ours: −56 PQ, +84 PC, +28 MP — different PQ population: 85 vs 56 entering) |
+| [208] legalize-nd-mem-permute | **NO-FIRE** (the j.15 attribution CORRECTED — it fires nothing on this graph) |
+| [209]+[210] propagate-mem-permute-before-op + canon | **−112 MP, +56 PC** (ours: no-fire) |
+| [211] through-eltwise | to PC 820 / MP 28 |
+
+Our divergences in the band: (a) the [202]+[203] canonicalizer leaves
+84 more MPs and 113 fewer PCs (the missing MemPermute canonicalization
+arms: FuseMemPermuteThroughConcat / ThroughExpand /
+EliminateMemPermuteThroughReshapeSlice — mem_permute.cpp:161-660, ours
+has the other five), (b) convert-reorder-to-permute-quantize creates 56
+PQs where the reference has 85, (c) propagate-mem-permute-before-op
+no-fires on our composition, (d) adjust-layouts creates +474 more
+Reorders than the reference on an identical entry state (11468 vs
+11466, the same PC 308/LC 0/R 113) — the LC +84 exit row rides it.
+
+**THE lm_head ±1 CLASS — THE ROOT IS A WRONG CONST PAYLOAD (the
+second headline, finding-#3 corrected)**: the reference's lm_head/embed
+FQs are DECLINED by shouldConvertFakeQuantizeOpForSplit
+(hasRangeWithoutZero — their per-channel out bounds have out-of-[0,255]
+zero-points) and are consumed later; ours converted them via the
+const_dequantized arm because **our lm_head/embed zp consts carry
+garbage payloads**: the cdtfq zp read (storage f16, 303872 bytes)
+yields values like 25632/−0.0043/inf — the bytes are RAW U8 DATA FROM
+THE EMBEDDING TABLE (bin offset 351988, inside
+self.model.embed_tokens.weight @ 6144, NOT the zero_point const @
+1143238368 whose true bytes are [126,129,121,...]). The zp
+const-provenance bug (import/fold/WD-chain — the repro is the
+ZEOLITE_DS14_FQ_DEBUG zp line) is the mile-15 entry point; the
+1:1 calcScaleAndZeroPoint translation
+(utils/quantization.cpp:724-795 — the degenerate-range, contains-zero,
+tiny-scale gates + the qMin offset) was implemented and validated
+against the walk, then held back: with the garbage-zp FQs declined
+faithfully the surviving rank-2 FQs stop the walk at adjust-layouts
+(the reference's own model would throw there too — it never has them).
+Both are recorded on the branch history for mile-15.
+
+**THE GATE: OPEN at 12458/10** (was 12234/10; net −197 → −27).
+Determinism: double-run, byte-equal. The precise remainder:
+
+| exit delta | owner |
+|---|---|
+| MemPermute −140 / PermuteCast −199 / LayoutCast −84 | the MP-band composition above (the [202]+[203] canonicalizer arms + before-op + the adjust-layouts +474 reorders) |
+| Add −1 / Multiply −1 / ReduceSum −1 / Tile −1 / const −4 / Reshape −1 / ShapeCast −1 | the lm_head/embed wrong-payload class (above) |
+
+**The VPU-dialect first stops on the exit IR** (unchanged classes, the
+new composition): the NCE surface (MatMul 56, Convolution 2998,
+GroupConvolution 28 @ [1,48,1,32], MaxPool/AvgPool, Add) against
+convert_ie_to_vpu_nce.rs's dynamic legality closures — (a) the DW
+GroupConvs [1,48,1,32] vs nce_depth_convolution_is_supported_ie, (b)
+the quantized Convolutions' weight forms, (c) the non-NCE classes
+(Slice 3109, PC 649, SC 421, LC 252, Convert 117, RMS 57, RoPE 28,
+SoftMax/Swish/MemPermute 28) are ShapeCastOps/LayoutChanges/SHAVE
+surface.
+
+Gates: cargo test 1213+ pass / 0 fail, fmt clean, `zeolite blob`
+sha256 `795525b2…c96` EXACT (fresh path).

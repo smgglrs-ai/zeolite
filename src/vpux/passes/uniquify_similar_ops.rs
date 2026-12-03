@@ -138,9 +138,7 @@ fn eliminate_duplicated_operation(
         in_ty.elem_type,
         in_ty.mem_kind,
     );
-    let mem_perm = DimsOrder::from_permutation(
-        &perm.iter().map(|&p| Dim(p)).collect::<Vec<_>>(),
-    )?;
+    let mem_perm = DimsOrder::from_permutation(&perm.iter().map(|&p| Dim(p)).collect::<Vec<_>>())?;
     let op = crate::vpux::ir::create_op_at(
         rw.ctx,
         ie::PERMUTE_CAST(),
@@ -149,8 +147,11 @@ fn eliminate_duplicated_operation(
         Some(loc),
         InsertPos::After(first),
     );
-    rw.ctx
-        .set_attr(op, "dst_order", Attribute::Opaque(order_attr_str(&out_ty.order)));
+    rw.ctx.set_attr(
+        op,
+        "dst_order",
+        Attribute::Opaque(order_attr_str(&out_ty.order)),
+    );
     rw.ctx
         .set_attr(op, "mem_perm", Attribute::Opaque(order_attr_str(&mem_perm)));
     let pc_out = rw.ctx.op(op).results[0];

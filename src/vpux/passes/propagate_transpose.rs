@@ -215,7 +215,12 @@ impl RewritePattern for MoveThroughAvgPool {
         // transpose on the cloned output.
         let transpose_input = rw.ctx.op(transpose_op).operands[0];
         let new_ty = rw.ctx.value(transpose_input).ty.clone();
-        let new_op = rw.create_before(op, OpName::new("IE", "AvgPool"), vec![transpose_input], vec![new_ty]);
+        let new_op = rw.create_before(
+            op,
+            OpName::new("IE", "AvgPool"),
+            vec![transpose_input],
+            vec![new_ty],
+        );
         let base_loc = rw.ctx.op(op).loc.clone().unwrap_or_default();
         rw.ctx.op_mut(new_op).loc = Some(ie::append_loc_str(&base_loc, "transpose_eltwise"));
         for (k, v) in rw.ctx.op(op).attrs.clone() {

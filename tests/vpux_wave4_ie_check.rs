@@ -1211,8 +1211,10 @@ fn pinned_pipeline_reaches_the_recorded_gaps_in_order() {
     // + the ScaleShiftProcessing block split (adjust-scale-shift-for-dw +
     // convert-scaleshift-to-dw + the block canonicalizer — the GroupConv
     // row owner) = 109; + adjust-group-conv-shape (the [1,48,1,32]
-    // KeepDimC restructure) = 110
-    assert_eq!(translated, 110, "the translated subset shrank"); // the pinned prefix order (NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198)
+    // KeepDimC restructure) = 110; MILE-14 DSIE: + uniquify-similar-ops
+    // at its THREE pinned sites (the MemPermute dedup, dump-proven
+    // no-fire) = 113
+    assert_eq!(translated, 113, "the translated subset shrank"); // the pinned prefix order (NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198)
     assert_eq!(
         &names[..4],
         &[
