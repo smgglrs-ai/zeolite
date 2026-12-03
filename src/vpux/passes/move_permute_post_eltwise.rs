@@ -42,7 +42,7 @@ use crate::vpux::ir::{Attribute, IrContext, OpId, OpName, ValueId};
 use crate::vpux::passes::drivers;
 use crate::vpux::passes::ie::func_bodies;
 use crate::vpux::passes::propagate_mem_permute_through_softmax::{
-    create_mem_permute, mem_permute_dst_order, mem_permute_mem_perm,
+    create_mem_permute, mem_permute_dst_order, mem_permute_mem_perm, mem_permute_result_type,
 };
 use crate::vpux::passes::{Pass, PassContext, PassError};
 
@@ -503,15 +503,33 @@ impl RewritePattern for PermuteEltwiseRewriter {
             }
             // every input permute is the eltwise's sole reader chain
             let all_parent_of_this = permutes.iter().all(|&p| {
-                !has_multi_branches(rw.ctx, Some(p)) && {
-                    let users = rw.ctx.users(rw.ctx.op(p).results[0]);
-                    users.len() == 1 && users[0] == op
+                let mb = has_multi_branches(rw.ctx, Some(p));
+                let users = rw.ctx.users(rw.ctx.op(p).results[0]);
+                let sole = !mb && users.len() == 1 && users[0] == op;
+                if std::env::var("ZEOLITE_DSIE_MPE_AUDIT").is_ok() && !sole {
+                    eprintln!(
+                        "MPE_AUDIT:     NOT-SOLE eltwise={} permute={} multi_branch={mb} \
+                         users={:?} (op is #{op:?})",
+                        rw.ctx.op(op).loc.clone().unwrap_or_default(),
+                        rw.ctx.op(p).loc.clone().unwrap_or_default(),
+                        users,
+                    );
                 }
+                sole
             });
             if !all_parent_of_this {
                 return false;
             }
             let out_users = rw.ctx.users(result);
+            if std::env::var("ZEOLITE_DSIE_MPE_AUDIT").is_ok()
+                && out_users.len() == 1
+                && rw.ctx.op(out_users[0]).name.op == "ShapeCast"
+            {
+                eprintln!(
+                    "MPE_AUDIT:     OUT-SC eltwise={} shape-cast sole consumer",
+                    rw.ctx.op(op).loc.clone().unwrap_or_default(),
+                );
+            }
             if out_users.len() == 1 && rw.ctx.op(out_users[0]).name.op == "ShapeCast" {
                 return false;
             }
@@ -548,7 +566,8 @@ impl RewritePattern for PermuteEltwiseRewriter {
                 .shape
                 .raw(),
         );
-        let mut can_avoid_shape_cast = pattern_can_avoid_shape_cast(&mapped_shape);
+        let pattern_ok = pattern_can_avoid_shape_cast(&mapped_shape);
+        let mut can_avoid_shape_cast = pattern_ok;
 
         for &cur_permute in &permutes_to_move {
             let permute_output_type = rw.ctx.value(rw.ctx.op(cur_permute).results[0]).ty.clone();
@@ -569,6 +588,17 @@ impl RewritePattern for PermuteEltwiseRewriter {
                 );
                 let new_pc_out_ty = rw.ctx.value(rw.ctx.op(pc).results[0]).ty.clone();
                 let new_mapped_shape = new_pc_out_ty.shape.raw().to_vec();
+                if std::env::var("ZEOLITE_DSIE_MPE_AUDIT").is_ok() {
+                    eprintln!(
+                        "MPE_AUDIT:   eltwise={} moved={} in_layout={:?} eltwise_layout={:?} \
+                         new_mapped_shape={new_mapped_shape:?} aligned={} pattern_ok={pattern_ok}",
+                        rw.ctx.op(op).loc.clone().unwrap_or_default(),
+                        rw.ctx.op(cur_permute).name.op,
+                        permute_input_layouts[0].to_permutation(),
+                        eltwise_input_layout.to_permutation(),
+                        is_channel_aligned(&new_mapped_shape),
+                    );
+                }
                 can_avoid_shape_cast =
                     can_avoid_shape_cast && is_channel_aligned(&new_mapped_shape);
                 if cur_permute == permutes[0] {
@@ -681,6 +711,14 @@ impl RewritePattern for PermuteEltwiseRewriter {
                     .unwrap_or_default();
                 let _ = src_elem;
                 let pure = pure_permute_compatible_spelling(&dst_elem_spelling);
+                if std::env::var("ZEOLITE_DSIE_MPE_AUDIT").is_ok() {
+                    eprintln!(
+                        "MPE_AUDIT: eltwise={} src={} can_avoid_shape_cast={can_avoid_shape_cast} \
+                         pure={pure} dst='{dst_elem_spelling}' mapped_shape={mapped_shape:?}",
+                        rw.ctx.op(op).loc.clone().unwrap_or_default(),
+                        rw.ctx.op(src).name.op,
+                    );
+                }
                 if num_cluster == 1 && can_avoid_shape_cast && pure {
                     let dst_order = mem_permute_dst_order(rw.ctx, src).ok_or("no dst_order")?;
                     let mem_perm = mem_permute_mem_perm(rw.ctx, src).ok_or("no mem_perm")?;
@@ -695,11 +733,28 @@ impl RewritePattern for PermuteEltwiseRewriter {
                 } else {
                     let dst_order = mem_permute_dst_order(rw.ctx, src).ok_or("no dst_order")?;
                     let mem_perm = mem_permute_mem_perm(rw.ctx, src).ok_or("no mem_perm")?;
+                    // PermuteQuantizeOp::create's INFERRED result type
+                    // (the same dst_order+mem_perm form the MemPermute
+                    // branch uses): out mem shape = applyPerm(inMemShape,
+                    // memPerm), out shape = dstOrder.toLogicalOrder — NOT
+                    // the input's type verbatim. The cloned-input form
+                    // left the PQ in the PermuteCast's order, so the
+                    // trailing output ShapeCast (the eltwise output type)
+                    // was a REAL layout cast the canonicalizer could not
+                    // fold — the 27-PQ + SC + MP mask-chain remainder of
+                    // the mile-17 exit census (the reference's own
+                    // post-207 dump carries the FOLDED form: PQ directly
+                    // into the softmax-input MemPermute).
+                    let pq_out_ty = mem_permute_result_type(
+                        &rw.ctx.value(input_value).ty.clone(),
+                        &dst_order,
+                        &mem_perm,
+                    );
                     let pq = rw.create_before(
                         anchor,
                         OpName::new("IE", "PermuteQuantize"),
                         vec![input_value],
-                        vec![rw.ctx.value(input_value).ty.clone()],
+                        vec![pq_out_ty],
                     );
                     let pq_loc = format!(
                         "{}._permutequantize",
