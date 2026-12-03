@@ -139,7 +139,7 @@ fn is_alignment_beneficial(ctx: &IrContext, op: OpId) -> bool {
 /// The model's getInputChannelAlignment (:40-78): 1 when not NCE-capable
 /// and alignment not beneficial; the NCHW-conv collapse; else the
 /// element alignment.
-fn input_channel_alignment(ctx: &IrContext, op: OpId) -> i64 {
+pub(crate) fn input_channel_alignment(ctx: &IrContext, op: OpId) -> i64 {
     if !can_be_executed_on_nce(ctx, op) && !is_alignment_beneficial(ctx, op) {
         return 1;
     }

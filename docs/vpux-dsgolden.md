@@ -1471,6 +1471,148 @@ EXACT (fresh path).
 
 
 
+### (j.15) MILE-10 — THE BAND ATTRIBUTION CORRECTED DUMP-FIRST; THE TAIL
+### LANDS (23124/21 -> 17132/21); THE PRE-BAND DIVERGENCE EXPOSED
+### (2026-12-03b)
+
+**The band-attribution probes (the mile's method).** Two reference
+compiles with the `IE_NPU_IR_PRINTING_FILTER` protocol (case-insensitive
+POSIX ERE, `developer_config.cpp:122-126` — a filter matching MANY pass
+names yields one IR section per boundary in ONE compile):
+`probe-band10` (20 sections, the band head through fuse-permute-quantize)
+and `probe-band10b` (36 sections, the late band through
+dimension-alignment). Both mem-gated, deleted after the streaming census
+extraction (10.3 GB + 21.5 GB).
+
+**THE OWNER-MAP CORRECTION (the fourth dump-first reversal, the
+headline).** The (j.14c) remaining-row owner map attributed the conv/
+const/eltwise mass to the tail band. **WRONG**: the reference enters the
+band (before optimize-activations, our member 164) at **17180 ops
+ALREADY carrying the exit-class population** — Conv 2998 / MatMul 56 /
+GroupConv 28 / const 3120 / Add 197 / Multiply 85 / Reshape 112 /
+Concat 169 / Slice 3108 / Tile 1 / ReduceSum 1. The rows created BEFORE
+the tail (in the low-precision block region, members ~93-161):
+
+| exit delta | created where (dump-pinned) |
+|---|---|
+| const +3110 | ours 6230 vs ref 3120 at band ENTRY — the absorption's dead weight-const population: the reference's driver cleanup erases the originals, ours retains them (the arena shells; the const 9092 -> 3120 drop happens inside the reference's LowPrecision block) |
+| Conv +644 / MM -56 / GC -28 | ours 3642 vs ref 2998+56+28 at band entry — the FC→Conv / K-split route population, fixed before the band |
+| Slice +1344 / StridedSlice +56 | ours 4452 vs ref 3108 at band entry (+56 unresolved StridedSlices) |
+| Add -85 / Multiply +55 / Concat +84 / ScaleShift +84 / Reshape -55(→-83) / Broadcast+PQ+StridedSlice +56 | all present at band entry |
+
+**The tail is NOT where those rows close.** The reference's band folding
+(profiled member-exactly):
+
+| reference position | member | census effect |
+|---|---|---|
+| optimize-activations (:129-141, 4 sections) | — | **VERIFIED NO-FIRE** (17180 at all four boundaries) |
+| AdjustLayout propagate-affine-reshape+transpose | :222 | AR 6619 -> 1494 (-5125) |
+| **uniquify-branches site 1** | :224 | **AR 1494 -> 542 (-952, MoveAffineReshapeBeforeSlice)** |
+| transpose-to-permute-cast + adjust-layouts + canon + optimize-reorders | :227-233 | Reorder peak 6642 -> 3619, LayoutCast +168 |
+| CSE | :235 | -27 const |
+| **uniquify-branches site 2** | :236 | **Reorder 3592 -> 735 (-2857, MoveReorderBeforeSlice)** |
+| propagate-reorder-to-nce / fuse-reorders / fuse-permute-quantize | :237-239 | no-fire |
+| convert-to-mem-permute + canon + softmax-prop + reduce-ops | :310-313 | MP/PC pool: PC 622, MP 142 at move-permute entry |
+| move-permute-post-eltwise + canon | :315 | +142 PC, +137 ShapeCast, -85 PQ |
+| **legalize-nd-mem-permute** (+before-op+canon) | :318 | **-112 MP, +56 PC** |
+| propagate-mem-permute-through-eltwise (+CSE) | :322 | -28 PC, -26 SC |
+| uniquify-similar-ops / adjust-mem-permute-around-op | :325-327 | **no-fire** |
+| avg-pool/adjust-conv-shape/adjust-group-conv | :99-101 | +56 ShapeCast, +27 const |
+| expand-activation-channels + canon | :103 | +251 Expand, +168 Slice |
+| optimize-slice-expand | :106 | -55 Expand |
+| **adjust-convolution-weights** | :107 | **+58 AR** |
+| adjust-convolution-input-shape + adjust-input-shape | :108-109 | -1 AR, +362 SC, -28 Expand |
+| optimize-slice-expand + CSE | :111-112 | -167 Expand, -167 Slice, -26 SC |
+| handle-eltwise / propagate-affine-reshape(3rd) / uniquify-branches(3rd) / propagate-expand / swap-operations | :113-121 | -27 SC; rest no-fire |
+| **MemPermuteProcessing (executor + convert-mem-permute-to-op + canon)** | :333-341 | **-28 MP, +28 MaxPool, +56 PC -> THE EXIT 12431 EXACTLY** |
+| remove-view-like / uniquify-similar / optimize-slice-op block / dimension-alignment | :24-56 | **ALL NO-FIRE — the exit census is already reached** |
+
+**THE TRANSLATED SET (each 1:1, cited in-code):**
+
+| pass | lines | state |
+|---|---|---|
+| **IE.uniquify-branches** | 1113 | **TRANSLATED at all THREE pinned sites** — the MoveLayerBeforeSlice template with all 7 ConcreteOp virtuals (Expand/Reorder/Transpose/PermuteCast/AffineReshape/MemPermute/QuantizeCast: the sameAxis checks, the AR split-dim offset algebra `(offset*newSizeForDim)/sliceSizeVal`, the Reorder alloc-size benefit gate, the QuantizeCast quantile-storage gate), MoveReorderBeforeSplit, MoveReorderBeforeEltwiseOp (the 61-op IE::EltwiseOp trait set + the layout-info support check), FuseChainedConvertsThroughSlices (the IO-traffic guard); seeds IE::ReshapeOp::getCanonicalizationPatterns (FuseReshapes + ConvertToAffineReshape, exposed from the canonicalizer module) |
+| **IE.mem-permute-processing** | — | WIRED at its dsie DefaultHW position (the round-5 translation: the executor + convert-mem-permute-to-op + canonicalizer; previously corpus-chain only) |
+| **IE.adjust-convolution-weights** | 280 | TRANSLATED (AdjustConvWeights: the Expand-over-Concat-of-C-slices weights re-slice; fires +58 AR in the reference — no-fire on OUR walk: our Expand/Concat composition still differs upstream) |
+| **IE.legalize-nd-mem-permute** | 256 | TRANSLATED (decomposeNDPermutation's single-move step chain + the PermuteCast->Reshape->MP-chain->Reshape->PermuteCast lowering; fires -112 MP in the reference — no-fire on ours: our surviving MPs are rank-4) |
+
+**THE WALK TABLE (this mile's deltas):**
+
+| # | member | census effect |
+|---|---|---|
+| 171 | **uniquify-branches (site 1)** | **-2156 IE.AffineReshape** |
+| 181 | **uniquify-branches (site 2)** | **-4088 IE.Reorder** |
+| 193 | legalize-nd-mem-permute | no-fire (our MPs are rank-4) |
+| 206 | adjust-convolution-weights | no-fire (upstream composition) |
+| 215/221 | uniquify-branches (site 3) / the MP block | no-fire, as in the reference |
+
+**THE EXIT CENSUS: ours 17132 / 21 diffs (was 23124/21).** The
+band-owned rows COLLAPSED: AR +1932 -> **+28**, PermuteCast +3385 ->
+**-367**, ShapeCast +225 -> **-111**. Ours now UNDERSHOOTS the
+reference's PC (481 vs 848) and MemPermute (112 vs 0): the remaining
+composition gap is the reference's late MP chain (move-permute-post-
+eltwise + legalize-nd + propagate-through-eltwise + convert-mem-permute-
+to-op: ref MP 142 -> 0 with +226 PC along the way) — **our canonicalizer
+at member 188 folds MemPermute into PermuteCast MORE aggressively than
+the reference's** (ours -677 MP there; ref folds only part, keeping 142
+MP for the late chain), so our MP population is a different composition.
+The recorded gap: the canonicalizer's MemPermute fold rules vs the
+reference's own (mem_permute fold in mlir canonicalizer), plus the two
+untranslated firing members (move-permute-post-eltwise 914 l,
+propagate-mem-permute-through-eltwise 1281 l) and the adjust-conv-shape
+trio (+56 SC).
+
+**THE IE-EXIT GATE: still OPEN at 17132/21 (ref 12431).** The remaining
+4701-op gap is now measured as: the pre-band population divergence
+(const +3110, Conv +644-class, Slice +1344, the eltwise rows — created
+in the low-precision block region, members ~93-161) + the late-MP-chain
+composition above. The mile-11 entry points are re-ranked accordingly
+(see below).
+
+**The ±1 lm_head/embed divergence:** unchanged (the mile-8 symbolic
+const_dequantized arm; rides the const row; the (j.14c) record stands —
+the reference's unmaterialized `castElemType<qType>.dequantize()`
+ContentAttr semantics remain the boundary item).
+
+**The walk's memory:** unchanged from mile-9 — peak 8.71 GB, the walk
+runs under the 12-GB cap (ulimit -v 12000000); arena compaction remains
+the recorded follow-up.
+
+**Gates:** cargo test GREEN (991 lib tests, 7 new: the 3 uniquify-branches
+tests — the AR hoist with the offset algebra, the mismatched-branch
+decline, the Sin/Cos eltwise-group hoist; the 2 adjust-convolution-
+weights tests; the 2 legalize-nd tests — decompose + the rank-5
+legalization); the five byte gates PASS (in-suite); **zdec6_dbg_compile_perf
+= the recorded compile-PERF timing class under host load, A/B-proven
+environmental AGAIN (stash-baseline 0.2183 s vs with-changes 0.1633 s —
+the changes are FASTER than the without-changes arm on the loaded
+host; budget 0.103 s)**; fmt clean; `zeolite blob` sha256
+`795525b2f699354495325f8232216045608c064dcd60e1f0627be7401ec46c96`
+EXACT (fresh path). The pinned translated-subset count re-pinned
+87 -> 95.
+
+**THE MILE-11 ENTRY POINTS (re-ranked by the corrected owner map):**
+1. **The canonicalizer's MemPermute fold** (member 188) — our fold
+   over-collapses the MP population the reference's late chain
+   consumes (MP 677 -> ours ~all folded; ref keeps 142). Diff our
+   fold against the reference's own MemPermute canonicalization
+   patterns; this unblocks the -367 PC / +112 MP exit rows.
+2. **move-permute-post-eltwise** (:315, 914 l — ref +142 PC/+137 SC)
+   and **propagate-mem-permute-through-eltwise** (:322, 1281 l — ref
+   -28 PC/-26 SC).
+3. **The PRE-BAND population** (the low-precision block region,
+   members ~93-161): the const +3110 (the absorption's dead weight
+   consts — the driver-cleanup/DCE semantics), the Conv/MM/GC route,
+   the Slice +1344/StridedSlice +56, and the eltwise rows. THE GATE
+   CANNOT CLOSE IN THE BAND — the next census movement must come from
+   here.
+4. **THE IE-EXIT GATE** (== 12431) — still OPEN at 17132/21.
+5. **ConvertIEToVPUNCE** — unchanged: the exit dump
+   `deepseek-genai.ConvertIEToVPUNCE.BEFORE.ir` is the entry IR; the
+   VPU-dialect walk section starts when the gate closes.
+
+
+
 ## (g) Original first-mile characterization (superseded by (c)-(e))
 
 The old stateful HF export stops at `ShapeOf_86426` (opset3) — the

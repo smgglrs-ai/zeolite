@@ -1174,7 +1174,13 @@ fn pinned_pipeline_reaches_the_recorded_gaps_in_order() {
     // MixedFloatInQuantWeights absorption) + the optimize-view-like-
     // ops block SPLIT (remove-view-like-ops-chain :25 + the block's
     // own CSE :26) = 87
-    assert_eq!(translated, 87, "the translated subset shrank"); // the pinned prefix order (NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198)
+    // own CSE :26) = 87; MILE-10 DSIE: + uniquify-branches at its THREE
+    // pinned sites (:224 AdjustLayout, :236 the optimize-reorders tail,
+    // :116 the expansion builder) + the MemPermuteProcessing block
+    // (the rewriter executor :339 + convert-mem-permute-to-op :340 +
+    // the block canonicalizer :341) + legalize-nd-mem-permute
+    // (MemPermutePositioning:7) + adjust-convolution-weights (:107) = 95
+    assert_eq!(translated, 95, "the translated subset shrank"); // the pinned prefix order (NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198)
     assert_eq!(
         &names[..4],
         &[

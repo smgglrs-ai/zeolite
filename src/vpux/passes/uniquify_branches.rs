@@ -24,9 +24,7 @@
 //! MoveReorderBeforeEltwiseOp, FuseChainedConvertsThroughSlices.
 
 use crate::vpux::dialect::ie;
-use crate::vpux::dialect::layout_info::{
-    ie_op_layout_model, infer_layout_info, LayerLayoutInfo,
-};
+use crate::vpux::dialect::layout_info::{ie_op_layout_model, infer_layout_info, LayerLayoutInfo};
 use crate::vpux::ir::rewriter::{PatternRewriter, PatternSet, RewritePattern};
 use crate::vpux::ir::types::{
     parse_quantized_type, Dim, DimsOrder, ElemType, MemoryKind, NdType, QuantStorage, Shape,
@@ -309,12 +307,10 @@ impl MoveLayerBeforeSlice {
                 let check = |v: ValueId| -> bool {
                     let ty = &ctx.value(v).ty;
                     match ty.quant.as_deref() {
-                        Some(
-                            crate::vpux::ir::types::QuantizedType::UniformPerAxis {
-                                quantized_dim,
-                                ..
-                            },
-                        ) => slice_axes.contains(&(*quantized_dim as usize)),
+                        Some(crate::vpux::ir::types::QuantizedType::UniformPerAxis {
+                            quantized_dim,
+                            ..
+                        }) => slice_axes.contains(&(*quantized_dim as usize)),
                         _ => false,
                     }
                 };
@@ -367,7 +363,12 @@ impl MoveLayerBeforeSlice {
                     let trivial = {
                         let in_order = ctx.value(ctx.op(reorder).operands[0]).ty.order;
                         let out_ty = ctx.value(ctx.op(reorder).results[0]).ty.clone();
-                        let shape = ctx.value(ctx.op(reorder).operands[0]).ty.shape.raw().to_vec();
+                        let shape = ctx
+                            .value(ctx.op(reorder).operands[0])
+                            .ty
+                            .shape
+                            .raw()
+                            .to_vec();
                         is_trivial_reorder_orders(&in_order, &out_ty.order, &shape)
                     };
                     if !trivial {
@@ -379,12 +380,12 @@ impl MoveLayerBeforeSlice {
                 let src_order = ctx.value(root).ty.order;
                 let dst_order = ctx.value(ctx.op(layer_op).results[0]).ty.order;
                 let root_shape = ctx.value(root).ty.shape.raw().to_vec();
-                let new_reorder_size = if is_trivial_reorder_orders(&src_order, &dst_order, &root_shape)
-                {
-                    0
-                } else {
-                    ctx.value(root).ty.total_alloc_size() as i64
-                };
+                let new_reorder_size =
+                    if is_trivial_reorder_orders(&src_order, &dst_order, &root_shape) {
+                        0
+                    } else {
+                        ctx.value(root).ty.total_alloc_size() as i64
+                    };
                 Ok(new_reorder_size <= parallel_reorders_total_size)
             }
             // #E168219 — only beneficial for quantile storage
@@ -396,7 +397,9 @@ impl MoveLayerBeforeSlice {
                 Ok(matches!(
                     parse_quantized_type(&dst).ok().and_then(|q| match q {
                         crate::vpux::ir::types::QuantizedType::Uniform { storage, .. }
-                        | crate::vpux::ir::types::QuantizedType::UniformPerAxis { storage, .. } => {
+                        | crate::vpux::ir::types::QuantizedType::UniformPerAxis {
+                            storage, ..
+                        } => {
                             Some(storage)
                         }
                     }),
@@ -434,8 +437,7 @@ impl MoveLayerBeforeSlice {
                     .filter_map(|i| mem_perm.dim_at(i).ok().map(|d| d.ind()))
                     .collect();
                 Ok(crate::vpux::passes::canonicalizer::is_trivial_permute(
-                    &src_mem,
-                    &perm,
+                    &src_mem, &perm,
                 ))
             }
             LayerKind::AffineReshape => {
@@ -452,7 +454,8 @@ impl MoveLayerBeforeSlice {
                     .shape
                     .raw()
                     .to_vec();
-                let rest_size: i64 = out_shape.iter().product::<i64>() / out_shape[slice_dim as usize];
+                let rest_size: i64 =
+                    out_shape.iter().product::<i64>() / out_shape[slice_dim as usize];
                 if in_shape.iter().product::<i64>() % rest_size != 0 {
                     return Ok(false);
                 }
@@ -508,7 +511,12 @@ impl MoveLayerBeforeSlice {
                 for (i, s) in shape.iter_mut().enumerate() {
                     *s += pads_begin[i] + pads_end[i];
                 }
-                NdType::new(Shape(shape), src_ty.order, src_ty.elem_type, src_ty.mem_kind)
+                NdType::new(
+                    Shape(shape),
+                    src_ty.order,
+                    src_ty.elem_type,
+                    src_ty.mem_kind,
+                )
             }
             LayerKind::Reorder => {
                 let dst_order = dst_order_of(ctx, layer_op)
@@ -522,7 +530,12 @@ impl MoveLayerBeforeSlice {
                 let order = ie::transpose_get_order(ctx, layer_op)?;
                 let in_shape = src_ty.shape.raw().to_vec();
                 let shape: Vec<i64> = order.iter().map(|&o| in_shape[o as usize]).collect();
-                NdType::new(Shape(shape), src_ty.order, src_ty.elem_type, src_ty.mem_kind)
+                NdType::new(
+                    Shape(shape),
+                    src_ty.order,
+                    src_ty.elem_type,
+                    src_ty.mem_kind,
+                )
             }
             LayerKind::PermuteCast | LayerKind::MemPermute => {
                 let mem_perm = mem_perm_of(ctx, layer_op)
@@ -552,8 +565,7 @@ impl MoveLayerBeforeSlice {
                 let rest_size: i64 =
                     out_shape.iter().product::<i64>() / out_shape[slice_dim as usize];
                 let mut new_out_shape = out_shape;
-                new_out_shape[slice_dim as usize] =
-                    in_shape.iter().product::<i64>() / rest_size;
+                new_out_shape[slice_dim as usize] = in_shape.iter().product::<i64>() / rest_size;
                 NdType::new(
                     Shape(new_out_shape),
                     out_ty.order,
@@ -626,10 +638,7 @@ impl MoveLayerBeforeSlice {
                 let origin_order: Vec<i64> = (0..perm.num_dims())
                     .filter_map(|idx| perm.dim_at(idx).ok().map(|d| d.ind()))
                     .collect();
-                Ok(origin_order
-                    .iter()
-                    .map(|&o| sizes[o as usize])
-                    .collect())
+                Ok(origin_order.iter().map(|&o| sizes[o as usize]).collect())
             }
             LayerKind::PermuteCast | LayerKind::MemPermute => {
                 let in_ty = ctx.value(ctx.op(layer_op).operands[0]).ty.clone();
@@ -642,7 +651,9 @@ impl MoveLayerBeforeSlice {
                     .raw()
                     .to_vec())
             }
-            LayerKind::AffineReshape => Ok(int_array(ctx, layer_op, "shape_value").unwrap_or_default()),
+            LayerKind::AffineReshape => {
+                Ok(int_array(ctx, layer_op, "shape_value").unwrap_or_default())
+            }
         }
     }
 
@@ -663,8 +674,7 @@ impl MoveLayerBeforeSlice {
                     .ok_or_else(|| "PermuteCast without dst_order".to_string())?;
                 let mem_perm = mem_perm_of(ctx, layer_op)
                     .ok_or_else(|| "PermuteCast without mem_perm".to_string())?;
-                let old_offsets =
-                    int_array(ctx, slice_op, "static_offsets").unwrap_or_default();
+                let old_offsets = int_array(ctx, slice_op, "static_offsets").unwrap_or_default();
                 let mut new_offsets = vec![0i64; old_offsets.len()];
                 for (idx, &off) in old_offsets.iter().enumerate() {
                     let out_dim = infer_dim_after_permutation(
@@ -685,8 +695,7 @@ impl MoveLayerBeforeSlice {
                     ));
                 }
                 let slice_axis = slice_axes[0];
-                let slice_offset =
-                    int_array(ctx, slice_op, "static_offsets").unwrap_or_default();
+                let slice_offset = int_array(ctx, slice_op, "static_offsets").unwrap_or_default();
                 let slice_size = int_array(ctx, slice_op, "static_sizes").unwrap_or_default();
                 let slice_offset_val = slice_offset[slice_axis];
                 let slice_size_val = slice_size[slice_axis];
@@ -703,7 +712,10 @@ impl MoveLayerBeforeSlice {
                 if (slice_offset_val * new_size_for_dim) % slice_size_val != 0 {
                     return Err(format!(
                         "Non-exact offset mapping for {}: offset={}, newSize={}, sliceSize={}",
-                        ctx.op(slice_op).name, slice_offset_val, new_size_for_dim, slice_size_val
+                        ctx.op(slice_op).name,
+                        slice_offset_val,
+                        new_size_for_dim,
+                        slice_size_val
                     ));
                 }
                 let new_slice_offset = (slice_offset_val * new_size_for_dim) / slice_size_val;
@@ -800,8 +812,11 @@ impl MoveLayerBeforeSlice {
                 "static_offsets",
                 Attribute::IntArray(new_offsets),
             );
-            rw.ctx
-                .set_attr(new_slice, "static_sizes", Attribute::IntArray(new_sizes.clone()));
+            rw.ctx.set_attr(
+                new_slice,
+                "static_sizes",
+                Attribute::IntArray(new_sizes.clone()),
+            );
             let res = rw.ctx.op(new_slice).results[0];
             rw.replace_op(curr_layer_op, &[res]);
         }
@@ -1029,8 +1044,13 @@ impl RewritePattern for MoveReorderBeforeEltwiseOp {
                 )
             })
             .collect();
-        let new_reorder =
-            ie::create_reorder(rw.ctx, InsertPos::After(parent_op), &loc, parent_out, dst_order);
+        let new_reorder = ie::create_reorder(
+            rw.ctx,
+            InsertPos::After(parent_op),
+            &loc,
+            parent_out,
+            dst_order,
+        );
         let new_reorder_out = rw.ctx.op(new_reorder).results[0];
         for (i, (name, eloc, attrs, new_out_ty)) in clones.into_iter().enumerate() {
             let reorder_op = reorder_ops[i];
@@ -1119,7 +1139,10 @@ impl RewritePattern for FuseChainedConvertsThroughSlices {
         let mid_out_bytes = mid_out_ty.total_alloc_size() as i64;
         let mut old_traffic = mid_in_bytes + mid_out_bytes;
         for (_, convert) in &branches {
-            old_traffic += ctx.value(ctx.op(*convert).operands[0]).ty.total_alloc_size() as i64;
+            old_traffic += ctx
+                .value(ctx.op(*convert).operands[0])
+                .ty
+                .total_alloc_size() as i64;
             old_traffic += ctx.value(ctx.op(*convert).results[0]).ty.total_alloc_size() as i64;
         }
         let mut fused_out_ty = mid_in_ty.clone();
@@ -1164,8 +1187,11 @@ impl RewritePattern for FuseChainedConvertsThroughSlices {
             Some(loc),
             InsertPos::Before(op),
         );
-        rw.ctx
-            .set_attr(new_convert, "dst_elem_type", common_dst_type.clone().unwrap());
+        rw.ctx.set_attr(
+            new_convert,
+            "dst_elem_type",
+            common_dst_type.clone().unwrap(),
+        );
         let new_out = rw.ctx.op(new_convert).results[0];
         for (params, convert) in branch_params {
             match params {
@@ -1259,10 +1285,7 @@ mod tests {
         offsets: Vec<i64>,
         loc: &str,
     ) -> OpId {
-        let ty = f16(
-            out_shape,
-            ctx.value(input).ty.order,
-        );
+        let ty = f16(out_shape, ctx.value(input).ty.order);
         let op = create_op_at(
             ctx,
             OpName::new("IE", "Slice"),
@@ -1288,8 +1311,22 @@ mod tests {
         let blk = ctx.region(region).blocks[0];
         let input = ctx.add_block_arg(blk, f16(vec![1, 1024, 6144], DimsOrder::NCHW));
         // slice A: [1,1024,2048] at offset 0; slice B: at offset 4096
-        let sa = make_slice(&mut ctx, blk, input, vec![1, 1024, 2048], vec![0, 0, 0], "sA");
-        let sb = make_slice(&mut ctx, blk, input, vec![1, 1024, 2048], vec![0, 0, 4096], "sB");
+        let sa = make_slice(
+            &mut ctx,
+            blk,
+            input,
+            vec![1, 1024, 2048],
+            vec![0, 0, 0],
+            "sA",
+        );
+        let sb = make_slice(
+            &mut ctx,
+            blk,
+            input,
+            vec![1, 1024, 2048],
+            vec![0, 0, 4096],
+            "sB",
+        );
         // the AR each slice feeds: [1,1024,2048] -> [1,1024,16,128]
         // (input dim 2 splits into output dims 2,3)
         let mk_ar = |ctx: &mut IrContext, slice_out: ValueId| {
@@ -1306,7 +1343,11 @@ mod tests {
                 "dim_mapping",
                 ie::ar_dim_mapping_attr(&[vec![0], vec![1], vec![2, 3]]),
             );
-            ctx.set_attr(ar, "shape_value", Attribute::IntArray(vec![1, 1024, 16, 128]));
+            ctx.set_attr(
+                ar,
+                "shape_value",
+                Attribute::IntArray(vec![1, 1024, 16, 128]),
+            );
             ar
         };
         let sa_out = ctx.op(sa).results[0];
@@ -1325,7 +1366,12 @@ mod tests {
             .copied()
             .find(|o| ctx.op(*o).name == OpName::new("IE", "AffineReshape"))
             .expect("the hoisted AR reads the root");
-        let hoisted_shape = ctx.value(ctx.op(hoisted).results[0]).ty.shape.raw().to_vec();
+        let hoisted_shape = ctx
+            .value(ctx.op(hoisted).results[0])
+            .ty
+            .shape
+            .raw()
+            .to_vec();
         // the slice dim (2 of the root, mapped to [2,3]) scales 3x
         assert_eq!(hoisted_shape, vec![1, 1024, 48, 128]);
         // branch B's slice offset maps 4096 -> 24 on dim 2
@@ -1358,8 +1404,22 @@ mod tests {
         let region = ctx.op(root).regions[0];
         let blk = ctx.region(region).blocks[0];
         let input = ctx.add_block_arg(blk, f16(vec![1, 1024, 6144], DimsOrder::NCHW));
-        let sa = make_slice(&mut ctx, blk, input, vec![1, 1024, 2048], vec![0, 0, 0], "sA");
-        let sb = make_slice(&mut ctx, blk, input, vec![1, 1024, 1024], vec![0, 0, 0], "sB");
+        let sa = make_slice(
+            &mut ctx,
+            blk,
+            input,
+            vec![1, 1024, 2048],
+            vec![0, 0, 0],
+            "sA",
+        );
+        let sb = make_slice(
+            &mut ctx,
+            blk,
+            input,
+            vec![1, 1024, 1024],
+            vec![0, 0, 0],
+            "sB",
+        );
         let mk_ar = |ctx: &mut IrContext, slice_out: ValueId| {
             let ar = create_op_at(
                 ctx,
@@ -1374,7 +1434,11 @@ mod tests {
                 "dim_mapping",
                 ie::ar_dim_mapping_attr(&[vec![0], vec![1], vec![2, 3]]),
             );
-            ctx.set_attr(ar, "shape_value", Attribute::IntArray(vec![1, 1024, 16, 128]));
+            ctx.set_attr(
+                ar,
+                "shape_value",
+                Attribute::IntArray(vec![1, 1024, 16, 128]),
+            );
             ar
         };
         let sa_out = ctx.op(sa).results[0];

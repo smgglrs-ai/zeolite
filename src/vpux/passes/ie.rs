@@ -1450,10 +1450,10 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
     v.push(pass(
         crate::vpux::passes::propagate_transpose::PropagateTransposePass,
     )); // :216 — the cancellation/propagation chain (corpus no-op, gate-proven)
-    // MILE-10 DSIE: IE.uniquify-branches — TRANSLATED
-    // (uniquify_branches.cpp 1:1; probe-band10: the reference FIRES
-    // here — AR 1494 -> 542, MoveAffineReshapeBeforeSlice over the
-    // conv-input slice branches)
+        // MILE-10 DSIE: IE.uniquify-branches — TRANSLATED
+        // (uniquify_branches.cpp 1:1; probe-band10: the reference FIRES
+        // here — AR 1494 -> 542, MoveAffineReshapeBeforeSlice over the
+        // conv-input slice branches)
     v.push(pass(
         crate::vpux::passes::uniquify_branches::UniquifyBranchesPass,
     )); // :224 — AdjustLayout site 1
@@ -1484,13 +1484,18 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
     // (probe-band10: the reference FIRES here — Reorder 3592 -> 735,
     // MoveReorderBeforeSlice collapsing the reorder-per-slice-branch
     // population)
-    v.push(pass(crate::vpux::passes::uniquify_branches::UniquifyBranchesPass)); // :236 — site 2
+    v.push(pass(
+        crate::vpux::passes::uniquify_branches::UniquifyBranchesPass,
+    )); // :236 — site 2
     for (id, cite) in [
         (
             "IE.propagate-reorder-to-nce",
             "dialect/IE/transforms/passes/propagate_reorder_to_nce.cpp",
         ),
-        ("IE.fuse-reorders", "dialect/IE/transforms/passes/fuse_reorders.cpp"),
+        (
+            "IE.fuse-reorders",
+            "dialect/IE/transforms/passes/fuse_reorders.cpp",
+        ),
     ] {
         v.push(gap(id, cite));
     }
@@ -1524,13 +1529,14 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
         "dialect/IE/transforms/passes/move_permute_post_eltwise.cpp (MemPermutePositioning:5; option default TRUE)",
     ));
     v.push(pass(crate::vpux::passes::ie::CanonicalizerPass)); // MemPermutePositioning:6 (:315)
-    v.push(gap(
-        "IE.legalize-nd-mem-permute",
-        "dialect/IE/transforms/passes/legalize_nd_mempermute.cpp (MemPermutePositioning:7; the rank-4 corpus MemPermutes are at LEGAL_RANK — provable no-op, translation pending)",
-    ));
-    // stage38-regdebt FLIP: IE.propagate-mem-permute-before-op —
-    // TRANSLATED (registry debt; runs in BOTH corpus chains — the
-    // main gate stages list and the gqa stage list, member 291)
+                                                              // MILE-10 DSIE: IE.legalize-nd-mem-permute — TRANSLATED
+                                                              // (probe-band10b: FIRES on this corpus — -112 IE.MemPermute)
+    v.push(pass(
+        crate::vpux::passes::legalize_nd_mempermute::LegalizeNDMemPermutePass,
+    )); // MemPermutePositioning:7
+        // stage38-regdebt FLIP: IE.propagate-mem-permute-before-op —
+        // TRANSLATED (registry debt; runs in BOTH corpus chains — the
+        // main gate stages list and the gqa stage list, member 291)
     v.push(pass(
         crate::vpux::passes::propagate_mem_permute_before_op::PropagateMemPermuteBeforeOpPass,
     )); // MemPermutePositioning:8
@@ -1569,10 +1575,12 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
         crate::vpux::passes::optimize_slice_expand::OptimizeSliceExpandPass,
     )); // :106 / member 276 — TRANSLATED (round 3): the Slice→Expand
         // round-trip fold (verified against the member-276 dump)
-    v.push(gap(
-        "IE.adjust-convolution-weights",
-        "dialect/IE/transforms/passes/adjust_convolution_weights.cpp (:107/member 277; PROVEN CORPUS NO-OP by the round-3 live before/after dumps: mnist-12 and zdec2 IR-identical)",
-    ));
+        // MILE-10 DSIE: IE.adjust-convolution-weights — TRANSLATED
+        // (probe-band10b: FIRES on this corpus — +58 IE.AffineReshape at
+        // this position; the old zdec2 no-op pin does not extend here)
+    v.push(pass(
+        crate::vpux::passes::adjust_convolution_weights::AdjustConvolutionWeightsPass,
+    )); // :107/member 277
     v.push(pass(
         crate::vpux::passes::adjust_convolution_input_shape::AdjustConvolutionInputShapePass,
     )); // :108/member 278 — TRANSLATED (round 4): the H/W-balancing wrap
@@ -1605,7 +1613,9 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
         crate::vpux::passes::propagate_affine_reshape::PropagateAffineReshapePass,
     ));
     // MILE-10 DSIE: the :116 uniquify-branches site — TRANSLATED
-    v.push(pass(crate::vpux::passes::uniquify_branches::UniquifyBranchesPass)); // :116 — site 3
+    v.push(pass(
+        crate::vpux::passes::uniquify_branches::UniquifyBranchesPass,
+    )); // :116 — site 3
     v.push(gap(
         "IE.propagate-expand",
         "dialect/IE/transforms/passes/propagate_expand.cpp (:118)",
@@ -1621,11 +1631,11 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
     ));
     v.push(pass(crate::vpux::passes::ie::CanonicalizerPass)); // :122
                                                               // MemPermuteProcessing (:333-341)
-    // MILE-10 DSIE: IE.mem-permute-processing — TRANSLATED (the round-5
-    // module, previously wired only in the corpus chains' stage lists;
-    // now at its dsie DefaultHW position). The block = the rewriter
-    // executor + convert-mem-permute-to-op + canonicalizer
-    // (pipelines.cpp:335-341)
+                                                              // MILE-10 DSIE: IE.mem-permute-processing — TRANSLATED (the round-5
+                                                              // module, previously wired only in the corpus chains' stage lists;
+                                                              // now at its dsie DefaultHW position). The block = the rewriter
+                                                              // executor + convert-mem-permute-to-op + canonicalizer
+                                                              // (pipelines.cpp:335-341)
     v.push(pass(
         crate::vpux::passes::mem_permute_processing::MemPermuteProcessingPipelineRewriterExecutorPass,
     )); // :339 — the executor (8 rewriter families, one greedy apply)
@@ -1633,8 +1643,8 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
         crate::vpux::passes::mem_permute_processing::ConvertMemPermuteToOpPass,
     )); // :340
     v.push(pass(CanonicalizerPass)); // :341
-    // MILE-9 DSIE: the optimize-view-like-ops block SPLIT into its
-    // pinned member list (pipelines.cpp:24-28)
+                                     // MILE-9 DSIE: the optimize-view-like-ops block SPLIT into its
+                                     // pinned member list (pipelines.cpp:24-28)
     v.push(pass(
         crate::vpux::passes::remove_view_like_ops_chain::RemoveViewLikeOpsChainPass,
     )); // :25 — MILE-9 DSIE: TRANSLATED (ViewLikeOpsChainRewriter — the

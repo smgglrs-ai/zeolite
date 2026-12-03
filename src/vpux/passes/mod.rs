@@ -33,6 +33,7 @@
 use crate::vpux::ir::{IrContext, OpName};
 
 pub mod adjust_convolution_input_shape;
+pub mod adjust_convolution_weights;
 pub mod adjust_input_shape;
 pub mod adjust_layouts;
 pub mod batch_op_processing;
@@ -82,6 +83,7 @@ pub mod handle_large_kernels;
 pub mod group_query_attention_decomposition;
 pub mod ie;
 pub mod initial_low_precision_transformations;
+pub mod legalize_nd_mempermute;
 pub mod mem_permute_processing;
 pub mod merge_parallel_fully_connected;
 pub mod optimize_reorders;

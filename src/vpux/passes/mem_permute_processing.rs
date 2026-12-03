@@ -804,7 +804,7 @@ fn try_to_find_permutation_for_permute_cast(
 /// utils/permute_utils.cpp:181-249 `getMergedPermutationAndShape` — the
 /// perm/shape with unit dims dropped and adjacent-before-and-after
 /// dims merged (the non-extending arm: the result rank < target).
-fn get_merged_permutation_and_shape(
+pub(crate) fn get_merged_permutation_and_shape(
     input_ty: &NdType,
     permutation: &DimsOrder,
 ) -> (Vec<u64>, Vec<i64>) {
@@ -839,7 +839,7 @@ fn get_merged_permutation_and_shape(
 /// utils/permute_utils.cpp:251-284 `extendPermutationAndShape` — the
 /// rank-4 extension (the 2D special form [0,3,2,1] / [1,s0,1,s1], else
 /// the leading-ones pad).
-fn extend_permutation_and_shape(
+pub(crate) fn extend_permutation_and_shape(
     permutation: &mut Vec<u64>,
     shape: &mut Vec<i64>,
     target_rank: i64,
