@@ -1450,10 +1450,13 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
     v.push(pass(
         crate::vpux::passes::propagate_transpose::PropagateTransposePass,
     )); // :216 — the cancellation/propagation chain (corpus no-op, gate-proven)
-    v.push(gap(
-        "IE.uniquify-branches",
-        "dialect/IE/transforms/passes/uniquify_branches.cpp (patterns root at IE.ReorderOp/IE.ConvertOp; no Reorder exists before transpose-to-permute-cast and no Convert chains on the corpus)",
-    ));
+    // MILE-10 DSIE: IE.uniquify-branches — TRANSLATED
+    // (uniquify_branches.cpp 1:1; probe-band10: the reference FIRES
+    // here — AR 1494 -> 542, MoveAffineReshapeBeforeSlice over the
+    // conv-input slice branches)
+    v.push(pass(
+        crate::vpux::passes::uniquify_branches::UniquifyBranchesPass,
+    )); // :224 — AdjustLayout site 1
     v.push(pass(CanonicalizerPass)); // :219 — the AdjustLayout canonicalizer
     v.push(gap(
         "IE.swap-transpose-concat",
@@ -1474,10 +1477,15 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
             "IE.optimize-reorders-across-function-calls",
             "dialect/IE/transforms/passes/optimize_reorders_across_function_calls.cpp (no function calls)",
         ),
-        (
-            "IE.uniquify-branches",
-            "dialect/IE/transforms/passes/uniquify_branches.cpp (second pinned site)",
-        ),
+    ] {
+        v.push(gap(id, cite));
+    }
+    // MILE-10 DSIE: the :236 uniquify-branches site — TRANSLATED
+    // (probe-band10: the reference FIRES here — Reorder 3592 -> 735,
+    // MoveReorderBeforeSlice collapsing the reorder-per-slice-branch
+    // population)
+    v.push(pass(crate::vpux::passes::uniquify_branches::UniquifyBranchesPass)); // :236 — site 2
+    for (id, cite) in [
         (
             "IE.propagate-reorder-to-nce",
             "dialect/IE/transforms/passes/propagate_reorder_to_nce.cpp",
@@ -1596,10 +1604,8 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
     v.push(pass(
         crate::vpux::passes::propagate_affine_reshape::PropagateAffineReshapePass,
     ));
-    v.push(gap(
-        "IE.uniquify-branches",
-        "dialect/IE/transforms/passes/uniquify_branches.cpp (:116 of the expansion builder)",
-    ));
+    // MILE-10 DSIE: the :116 uniquify-branches site — TRANSLATED
+    v.push(pass(crate::vpux::passes::uniquify_branches::UniquifyBranchesPass)); // :116 — site 3
     v.push(gap(
         "IE.propagate-expand",
         "dialect/IE/transforms/passes/propagate_expand.cpp (:118)",
@@ -1615,10 +1621,18 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
     ));
     v.push(pass(crate::vpux::passes::ie::CanonicalizerPass)); // :122
                                                               // MemPermuteProcessing (:333-341)
-    v.push(gap(
-        "IE.mem-permute-processing",
-        "dialect/IE/transforms/factories/mem_permute_processing_pipeline_strategy_getter.cpp + passes/convert_mem_permute_to_op.cpp (MemPermuteProcessing :333-341; ROUND-3 FINDING: the reference enters the tail (member 262) with MemPermute 6 + PermuteCast 31 vs our 25 + 6 — the population difference is created UPSTREAM at member 232 (ConvertBatchedLayerTo1N's +34 transposes, the corrected gap above), so translating the tail cannot close the composition gate until the batch-transformation root lands)",
-    ));
+    // MILE-10 DSIE: IE.mem-permute-processing — TRANSLATED (the round-5
+    // module, previously wired only in the corpus chains' stage lists;
+    // now at its dsie DefaultHW position). The block = the rewriter
+    // executor + convert-mem-permute-to-op + canonicalizer
+    // (pipelines.cpp:335-341)
+    v.push(pass(
+        crate::vpux::passes::mem_permute_processing::MemPermuteProcessingPipelineRewriterExecutorPass,
+    )); // :339 — the executor (8 rewriter families, one greedy apply)
+    v.push(pass(
+        crate::vpux::passes::mem_permute_processing::ConvertMemPermuteToOpPass,
+    )); // :340
+    v.push(pass(CanonicalizerPass)); // :341
     // MILE-9 DSIE: the optimize-view-like-ops block SPLIT into its
     // pinned member list (pipelines.cpp:24-28)
     v.push(pass(

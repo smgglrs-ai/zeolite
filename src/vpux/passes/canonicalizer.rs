@@ -2863,6 +2863,14 @@ impl RewritePattern for ConvertToAffineReshape {
     }
 }
 
+/// reshape.cpp:230-234 `IE::ReshapeOp::getCanonicalizationPatterns` as a
+/// PatternSet seeding helper — the pattern list other passes
+/// (uniquify_branches.cpp:1075-1076) graft onto their own sets.
+pub(crate) fn add_reshape_canonicalization_patterns(set: &mut PatternSet) {
+    set.add(Box::new(FuseReshapes));
+    set.add(Box::new(ConvertToAffineReshape));
+}
+
 // ---------------------------------------------------------------------------
 // VPU::ReshapeOp::getCanonicalizationPatterns
 // (dialect/VPU/IR/ops/reshape.cpp:159-165) — FuseReshapes +
