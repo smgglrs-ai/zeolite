@@ -2414,12 +2414,7 @@ fn main() {
                 let sub = trace_loc.as_deref().unwrap_or("");
                 for op in ctx.walk_block(ctx.module_block()) {
                     let od = ctx.op(op);
-                    if !od
-                        .loc
-                        .as_deref()
-                        .map(|l| l.contains(sub))
-                        .unwrap_or(false)
-                    {
+                    if !od.loc.as_deref().map(|l| l.contains(sub)).unwrap_or(false) {
                         continue;
                     }
                     let shapes: Vec<String> = od

@@ -2291,3 +2291,106 @@ with-changes 0.1543 s under load 4.6-7.4; the byte gates GREEN in the
 same binary), fmt clean, `zeolite blob` sha256
 `795525b2f699354495325f8232216045608c064dcd60e1f0627be7401ec46c96`
 EXACT (fresh path), the pinned-subset pin 115 → 117.
+
+### (j.22) MILE-17 — THE K-SPLIT MARSHALLING-CONCAT ROOT FIXED + THE
+### 27-PQ MASK-CHAIN CLASS CLOSED; 12595/6 -> 12514/3
+
+**The method this mile**: three new evidence tools on the walk
+(`ZEOLITE_DSIE_DUMP` — the walk-end IR dump with locs/shapes/producer
+chains; `ZEOLITE_DSIE_TRACE_LOC` — the per-member loc-keyed
+shape-provenance bisect; `ZEOLITE_DSIE_MPE_AUDIT` — the
+move-permute-post-eltwise branch facts), one fresh reference probe
+(`probe-ds17-mpe-after.ir` — the FIRST AFTER-order dump:
+IE_NPU_IR_PRINTING_ORDER=AFTER on MovePermutePostEltwise), and the
+reference C++ itself (move_permute_post_eltwise.cpp +
+generate_tiling.cpp hasMultiBranches, fetched from
+openvinotoolkit/npu_compiler develop — the (j.21) guess that our
+patternCanAvoidShapeCast was mistranslated is REFUTED by it).
+
+**(1) THE MARSHALLING-CONCAT ROOT (the whole 112-class cascade).**
+The (j.21) entry pinned the class (112 MP([0,3,1,2]) over
+marshalling concats) but guessed the owner was "the batch-op K-split
+builder". The TRACE_LOC bisect pinned the REAL owner: **member 185
+IE.propagate-affine-reshape** — its `create_concat` computed the new
+concat's output shape as the per-dim SUM over inputs (12 x
+[1,2048,1,1] concat'd on axis 0 came out **[12, 24576, 12, 12]**
+instead of [12,2048,1,1]). `IE::ConcatOp::create`'s inferred return
+type is per-dim max(offset+size) — the dual of infer_concat_offsets
+(concat_utils.cpp:98-110). The corruption was SILENT: AR dim_mapping
+never validates numel, and the trailing reshape_out carried the
+correct shape, so every census row stayed equal while the corrupted
+shapes population-gated the whole downstream MemPermute band.
+FIXED (commit 1) + unit-pinned (move_through_concat_infers_offsets_shape).
+Effect: member 204 (canon-after-ctmp) now matches the reference
+EXACTLY (-566 MP, +314 PC); the exit deltas MP +167 -> +55,
+PC -113 -> -1, AffineReshape/Reshape EXACT.
+
+**(2) THE 27-PQ MASK-CHAIN CLASS.** With (1) landed, the exit
+remainder was MP +55 / PC -1 / PQ +27 / SC +83, diverging from member
+207 (move-permute-post-eltwise: ours -58 PQ vs ref -85). The
+MPE_AUDIT + the reference's own post-207 dump pinned it:
+`get_output_permute`'s PermuteQuantize branch CLONED the input's type
+as the PQ result — PermuteQuantizeOp::create INFERS it (out mem shape
+= applyPerm(inMemShape, memPerm), out shape = dstOrder.toLogicalOrder;
+the same mem_permute_result_type the MemPermute branch uses). The
+cloned form left the trailing output ShapeCast a REAL layout cast the
+208 canonicalizer could not fold, and the softmax-input MemPermute
+rode on top (PQ + SC + MP per mask chain, 27 x). The reference's
+post-207 chain Add -> SC -> PC -> PQ -> MP -> SoftMax folds to
+Add -> SC -> PC -> SoftMax at 208 — ours now does the same. FIXED
+(commit 2). NOTE: the reference takes the SAME PQ branch — the
+tile-side mask PQ is CSE'd to ONE op with 28 Add users on BOTH sides
+(pmss: PermuteQuantize _2933 has 28 users), so
+patternCanAvoidShapeCast's isParentOfThisEltwise declines on both;
+the (j.21) "the reference consumes all 85" was the 207+208 pair, not
+207 alone.
+
+**WALK (the fired band, post-fix):**
+
+| # | member | census effect |
+|---|---|---|
+| 204 | canonicalizer | **-566 MP, +314 PC = the reference EXACTLY** |
+| 205 | propagate-mem-permute-through-softmax | +56 MP (ref +58) |
+| 207 | move-permute-post-eltwise | +140 PC, +108 SC, -85 PQ (ref +142/+137/-85 after 208) |
+| 210 | propagate-mem-permute-before-op | -56 MP, +28 PC (ref -112, +56) |
+| 236/237 | mem-permute-processing / convert-mem-permute-to-op | +84 PC, -56 MP, +28 MaxPool |
+
+**THE GATE: OPEN at 12514/3** (determinism double-run, walk tables +
+exit census byte-equal). The precise remainder — ONE class, the qk-lhs
+q-activation layout convention:
+
+| exit delta | owner (dump-pinned) |
+|---|---|
+| MemPermute +28 | the qk-lhs chains: ours GroupConv -> SC [1,12,1,128] -> MP(memperm_5155, [0,3,1,2]) -> AR [1,2,6,128] -> MatMul; the reference GroupConv -> SC **[1,128,12,1]** -> PC{identity, NCHW} -> AR -> MatMul |
+| ShapeCast +56 | the same class's accounting: [1,16,4,4] +56, [1,16,12,8] +28, [1,48,1,32] -28, and the [1,12,1,128]-vs-[1,128,12,1] swap (28) |
+| PermuteCast -1 | the tail of the same class |
+
+THE 28-CLASS ROOT (the honest next-mile entry): the reference's
+post-207 dump carries the q activation in the [1,128,12,1] (dim-major)
+mapped form — 207's fires on the q-side chain (the aten::add Add AND
+the scale_query GroupConvolution, the eltwise-GC arm) re-express the
+chain through the C++ output-side products SC(mapped) -> PC ->
+output-permute. Ours fires on the aten::add (audit-pinned: mapped
+[1,128,12,1], can_avoid TRUE) but the resulting chain re-collapses to
+the [1,12,1,128] heads-major form and the qk-lhs MP survives as an
+MP∘MP fusion product (loc ...lhs_reshape.reorder_out.memperm_5155) —
+a non-trivial data permute over [1,12,1,128] (mem shape [1,1,128,12]:
+the perm moves the 128) that ConvertToPermuteCast must decline. The
+q-side shape at shrink-entry is [1,12,1,128] on BOTH sides
+(probe-ds17-smg.ir: Multiply _207 = tensor<1x12x1x128xf32>), so the
+convention diverges INSIDE the 205-207 band — the next mile's entry
+point is our 207 output-side emission (the canAvoid retype loop + the
+GroupConvolution-arm population) against the reference's post-207
+form, with probe-ds17-mpe-after.ir as the diff surface.
+
+**The VPU-dialect first stops on the exit IR** (updated counts): the
+NCE surface (MatMul 56, Convolution 2998, GroupConvolution 28 @
+[1,48,1,32], MaxPool 28, AvgPool 224, Add 197) against
+convert_ie_to_vpu_nce.rs's dynamic legality closures — (a) the DW
+GroupConvs vs nce_depth_convolution_is_supported_ie, (b) the quantized
+Convolutions' weight forms (the i8-zp0 lm_head + the quantile-LUT i4s —
+visible in the exit dump's const.Declare rows:
+`!quant.uniform<!quant.quantile<ui4:f16,...>>` weights [2048,128,1,1]),
+(c) the non-NCE classes (Slice 3109, PC 847, SC 476, LC 168, Convert
+117, RMS 57, RoPE 28, SoftMax/Swish/MP) are ShapeCastOps/
+LayoutChanges/SHAVE surface.
