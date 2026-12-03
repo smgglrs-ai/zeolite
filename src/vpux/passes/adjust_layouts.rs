@@ -41,7 +41,17 @@ fn insert_reorder_for_input(
     dst_order: crate::vpux::ir::types::DimsOrder,
 ) -> Result<(), String> {
     let input = ctx.op(op).operands[input_index];
-    // takeOpLoc(op, "reorder_in_{0}", operandNumber)
+    if std::env::var("ZEOLITE_DSIE_AL_AUDIT").is_ok() {
+        let cur = ctx.value(input).ty.order;
+        let prod = ctx
+            .defining_op(input)
+            .map(|p| ctx.op(p).name.to_string())
+            .unwrap_or_else(|| "arg".into());
+        eprintln!(
+            "AL_AUDIT: reorder_in {input_index} for {} <- {prod} {cur} -> {dst_order}",
+            ctx.op(op).name
+        );
+    } // takeOpLoc(op, "reorder_in_{0}", operandNumber)
     let loc = ie::take_op_loc(ctx, op, &format!("reorder_in_{input_index}"));
     let reorder = ie::create_reorder(ctx, InsertPos::Before(op), &loc, input, dst_order);
     let out = ctx.op(reorder).results[0];
@@ -59,6 +69,14 @@ fn insert_reorder_for_output(
     output: ValueId,
     dst_order: crate::vpux::ir::types::DimsOrder,
 ) -> Result<(), String> {
+    if std::env::var("ZEOLITE_DSIE_AL_AUDIT").is_ok() {
+        eprintln!(
+            "AL_AUDIT: reorder_out for {} {dst_order} shape={:?} elem={:?} hw_eligible",
+            ctx.op(op).name,
+            ctx.value(output).ty.shape.raw(),
+            ctx.value(output).ty.elem_type
+        );
+    }
     let loc = ie::take_op_loc(ctx, op, "reorder_out");
     let reorder = ie::create_reorder(ctx, InsertPos::After(op), &loc, output, dst_order);
     let out = ctx.op(reorder).results[0];

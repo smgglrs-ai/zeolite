@@ -3465,8 +3465,12 @@ mod tests {
         };
         // the reorder_out is replaced by a LayoutCast; the parent Add by
         // a clone reading two LayoutCast(Reorder) chains; the OLD
-        // reorder_in pair stays (dead — the greedy driver does not DCE)
-        assert_eq!(counts("IE.LayoutCast"), 3);
+        // reorder_in pair stays (dead — the greedy driver does not DCE).
+        // MILE-16: the const-side lcast_in2 is the IDENTITY form
+        // (the const-reorder already carried NHWC) — LayoutCastOp::fold
+        // :50-52 removes it (the reference's greedy driver folds it; the
+        // probe-ds16-or dump pins 2 LC per fire on the q/k/v class)
+        assert_eq!(counts("IE.LayoutCast"), 2);
         assert_eq!(counts("IE.Add"), 2, "the original + the clone");
         let ops = ctx.walk_block(body);
         let ret = ops

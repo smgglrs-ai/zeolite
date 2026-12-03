@@ -1219,8 +1219,10 @@ fn pinned_pipeline_reaches_the_recorded_gaps_in_order() {
     // no-fire) = 113; MILE-15 DSIE: + process-asymmetric-zero-points-
     // for-matmul (the LowPrecision head :38-40, the lm_head ±1-class
     // owner) + convert-weights-to-i8 (:67, the u8-zp128 -> i8-zp0
-    // weight shift) = 115
-    assert_eq!(translated, 115, "the translated subset shrank"); // the pinned prefix order (NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198)
+    // weight shift) = 115; MILE-16 DSIE: + broadcast-input-for-add
+    // (:335 — the SDPA-mask runtime Broadcasts) + convert-broadcast-to-
+    // tile (:412 — the mask Tile) = 117
+    assert_eq!(translated, 117, "the translated subset shrank"); // the pinned prefix order (NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198)
     assert_eq!(
         &names[..4],
         &[

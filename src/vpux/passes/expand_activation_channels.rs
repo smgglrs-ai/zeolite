@@ -329,6 +329,14 @@ pub(crate) fn expand_content_bytes(
                 ooff += idx[dm.0 as usize] * out_strides[p];
             }
             let (s, t) = (off as usize * elem_bytes, ooff as usize * elem_bytes);
+            // MILE-16: an inconsistent const window (bytes materialized
+            // at a width the storage stamp no longer matches — the
+            // eager-materialization wound the reference's symbolic
+            // ContentAttr chains never hit) DECLINES the fold; the
+            // caller materializes an Expand op instead
+            if s + elem_bytes > bytes.len() {
+                return None;
+            }
             out[t..t + elem_bytes].copy_from_slice(&bytes[s..s + elem_bytes]);
         }
         for d in (0..rank).rev() {

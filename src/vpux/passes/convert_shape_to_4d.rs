@@ -636,6 +636,148 @@ impl ConversionPattern for RmsConverter {
 /// map [before-axis | axis | after-axis] and the output reshaped back.
 /// MILE-3 DSIE2: the LLM graph's rank-2/3 Concats (the SDPA mask
 /// chains) reach it at member 89.
+// ---------------------------------------------------------------------------
+// TileConverter (convert_shape_to_4d.cpp:1978-2019) +
+// getAdjustedShapeForTile (:601-663) + alignTileShapeRepeatsTo4D
+// (:574-596) — MILE-16: the embed/broadcast class's Tile (the SDPA-mask
+// broadcast converted by convert-broadcast-to-tile) reaches the late
+// convert-shape-to-4d; already-4D Tiles are LEGAL (isLegalTileOp :4614,
+// legal iff getAdjustedShapeForTile has nothing to do).
+// ---------------------------------------------------------------------------
+
+/// :601-663 `getAdjustedShapeForTile` — the (newInShape, newRepeats)
+/// pair aligning the Tile to 4D, or None when nothing to do (the legal
+/// form). First the input/repeat ranks align to the output rank; then
+/// <4D pads with leading 1s, >4D merges un-repeat dims.
+fn get_adjusted_shape_for_tile(ctx: &IrContext, op: OpId) -> Option<(Vec<i64>, Vec<i64>)> {
+    let input = ctx.op(op).operands[0];
+    let mut input_shape: Vec<i64> = ctx.value(input).ty.shape.raw().to_vec();
+    let mut repeat_values: Vec<i64> = ctx
+        .get_attr(op, "repeats_value")
+        .and_then(|a| a.as_int_array())
+        .map(|a| a.to_vec())?;
+    let orig_in_rank = input_shape.len() as i64;
+    let orig_out_rank = ctx.value(ctx.op(op).results[0]).ty.shape.rank() as i64;
+    let repeat_rank = repeat_values.len() as i64;
+    if orig_in_rank == TARGET_TENSOR_DIM as i64
+        && orig_out_rank == TARGET_TENSOR_DIM as i64
+        && repeat_rank == TARGET_TENSOR_DIM as i64
+    {
+        return None;
+    }
+    if orig_in_rank < orig_out_rank {
+        let mut padded = vec![1i64; (orig_out_rank - orig_in_rank) as usize];
+        padded.extend(input_shape.iter().copied());
+        input_shape = padded;
+    }
+    if repeat_rank < orig_out_rank {
+        let mut padded = vec![1i64; (orig_out_rank - repeat_rank) as usize];
+        padded.extend(repeat_values.iter().copied());
+        repeat_values = padded;
+    }
+    let mut new_inshape = input_shape.clone();
+    let mut new_repeats = repeat_values.clone();
+    if orig_out_rank == TARGET_TENSOR_DIM as i64 {
+        Some((new_inshape, new_repeats))
+    } else if orig_out_rank < TARGET_TENSOR_DIM as i64 {
+        for _ in 0..(TARGET_TENSOR_DIM as i64 - orig_out_rank) {
+            new_inshape.insert(0, 1);
+            new_repeats.insert(0, 1);
+        }
+        Some((new_inshape, new_repeats))
+    } else {
+        // :630-648 — merge un-repeat dims (adjacent repeat==1 pairs);
+        // the PAIR test reads the pre-merge repeatValues, the erases
+        // index the merged vectors (i - mergeCnt)
+        let mut merge_cnt: i64 = 0;
+        for i in 0..(orig_out_rank - 1) as usize {
+            if repeat_values[i] == 1 && repeat_values[i + 1] == 1 {
+                let j = (i as i64 - merge_cnt) as usize;
+                new_inshape[j + 1] *= new_inshape[j];
+                new_inshape.remove(j);
+                new_repeats.remove(j);
+                merge_cnt += 1;
+                if merge_cnt == orig_out_rank - TARGET_TENSOR_DIM as i64 {
+                    break;
+                }
+            }
+        }
+        if new_inshape.len() == TARGET_TENSOR_DIM {
+            return Some((new_inshape, new_repeats));
+        }
+        // :650-662 — the 5D special forms
+        if orig_in_rank == 5 && orig_out_rank == 5 && repeat_rank == 5 {
+            return None;
+        }
+        if new_inshape.len() == 5 && new_repeats.len() == 5 {
+            return Some((new_inshape, new_repeats));
+        }
+        None
+    }
+}
+
+/// :1981-2019 `TileConverter` — reshape_in to the adjusted input shape,
+/// the re-typed Tile, reshape_out to the original output shape.
+pub struct TileConverter;
+
+impl ConversionPattern for TileConverter {
+    fn name(&self) -> &'static str {
+        "ConvertShapeTo4DPass::TileConverter"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/IE/transforms/passes/convert_shape_to_4d.cpp:1978-2019"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(OpName::new("IE", "Tile"))
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut ConversionDriver) -> Result<bool, String> {
+        let Some((adjusted_in_shape, adjusted_repeat_value)) =
+            get_adjusted_shape_for_tile(rw.ctx, op)
+        else {
+            return Ok(false);
+        };
+        let input = rw.ctx.op(op).operands[0];
+        let input_reshape =
+            create_reshape_rw(rw, op, "reshape_in", input, adjusted_in_shape.clone());
+        // IE::TileOp::create — the output type inferred: in × repeats
+        let in_ty = rw.ctx.value(input_reshape).ty.clone();
+        let out_shape: Vec<i64> = adjusted_in_shape
+            .iter()
+            .zip(adjusted_repeat_value.iter())
+            .map(|(s, r)| s * r)
+            .collect();
+        let tile_ty = NdType::new(
+            Shape(out_shape),
+            DimsOrder::from_num_dims(adjusted_in_shape.len()),
+            in_ty.elem_type,
+            in_ty.mem_kind,
+        );
+        let tile = rw.create_before(
+            op,
+            OpName::new("IE", "Tile"),
+            vec![input_reshape],
+            vec![tile_ty],
+        );
+        rw.ctx.op_mut(tile).loc = rw.ctx.op(op).loc.clone();
+        rw.ctx.set_attr(
+            tile,
+            "repeats_value",
+            Attribute::IntArray(adjusted_repeat_value),
+        );
+        let tile_out = rw.ctx.op(tile).results[0];
+        let output_shape: Vec<i64> = rw
+            .ctx
+            .value(rw.ctx.op(op).results[0])
+            .ty
+            .shape
+            .raw()
+            .to_vec();
+        let out_reshape = create_reshape_rw(rw, op, "reshape_out", tile_out, output_shape);
+        rw.replace_op(op, &[out_reshape]);
+        Ok(true)
+    }
+}
+
 pub struct ConcatConverter;
 
 impl ConversionPattern for ConcatConverter {
@@ -1486,7 +1628,6 @@ impl Pass for ConvertShapeTo4DPass {
             "SDPA",
             "Attention",
             "AttentionDMA",
-            "Tile",
             "Roll",
             "Reverse",
             "NormalizeL2",
@@ -1499,6 +1640,12 @@ impl Pass for ConvertShapeTo4DPass {
         ] {
             target.add_dynamic_op(OpName::new("IE", name), untranslated_legality());
         }
+        // isLegalTileOp (:4614-4617) — legal iff getAdjustedShapeForTile
+        // has nothing to do (MILE-16: the embed/broadcast Tile is 4D)
+        target.add_dynamic_op(
+            OpName::new("IE", "Tile"),
+            Box::new(|ctx, op, _c| get_adjusted_shape_for_tile(ctx, op).is_none()),
+        );
         let mut patterns: Vec<Box<dyn ConversionPattern>> = Vec::new();
         for (dialect, op, two_input) in GENERIC_CONVERTER_OPS {
             patterns.push(Box::new(GenericConverter {
@@ -1509,6 +1656,7 @@ impl Pass for ConvertShapeTo4DPass {
         }
         patterns.push(Box::new(AttentionDmaConverter));
         patterns.push(Box::new(TransposeConverter));
+        patterns.push(Box::new(TileConverter));
         patterns.push(Box::new(SelectConverter));
         patterns.push(Box::new(RmsConverter));
         patterns.push(Box::new(ConcatConverter));

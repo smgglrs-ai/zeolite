@@ -199,6 +199,7 @@ pub(crate) fn try_fold(ctx: &mut IrContext, op: OpId) -> Result<bool, String> {
         ShapeCast,
         VpuShapeCast,
         QuantizeCast,
+        LayoutCast,
         Other,
     }
     let kind = {
@@ -220,6 +221,7 @@ pub(crate) fn try_fold(ctx: &mut IrContext, op: OpId) -> Result<bool, String> {
             ("IE", "ShapeCast") => FoldKind::ShapeCast,
             ("VPU", "ShapeCast") => FoldKind::VpuShapeCast,
             ("IE", "QuantizeCast") => FoldKind::QuantizeCast,
+            ("IE", "LayoutCast") => FoldKind::LayoutCast,
             _ => FoldKind::Other,
         }
     };
@@ -613,6 +615,29 @@ pub(crate) fn try_fold(ctx: &mut IrContext, op: OpId) -> Result<bool, String> {
         // `[#const.SubView<...>, #const.Reshape<...>,
         // #const.ConvertElemType<si8>, #const.CastElemType<si4>]`
         // chains).
+        // layout_cast.cpp:49-58
+        FoldKind::LayoutCast => {
+            let input = ctx.op(op).operands[0];
+            // :50-52 — the identity fold: in == out -> the input.
+            // MILE-16: this is the fold that removes the const-side
+            // lcast_in2 of ReorderWithHWEltwise's products (the
+            // reference's greedy driver folds them — the LC +84
+            // divergence at optimize-reorders)
+            if ctx.value(input).ty == ctx.value(results[0]).ty {
+                ctx.replace_all_uses_with(results[0], input);
+                ctx.erase_op(op);
+                return Ok(true);
+            }
+            // :54-57 — the const arm: cst.transform().layoutCast(dstOrder)
+            if let Some(folded) =
+                fold_const_declare(ctx, op, ctx.value(results[0]).ty.clone(), "layout_cast")
+            {
+                ctx.replace_all_uses_with(results[0], folded);
+                ctx.erase_op(op);
+                return Ok(true);
+            }
+            Ok(false)
+        }
         FoldKind::QuantizeCast => {
             let input = ctx.op(op).operands[0];
             // :58-59 — the identity fold: in == out -> the input
@@ -1482,6 +1507,13 @@ fn fold_const_declare(
         "convert" => {
             let spelling = crate::vpux::lit::mlir::print_elem_spelling(out_ty_for_perm.elem_type);
             stamp_const_transform(ctx, new, def, format!("#const.CastElemType<{spelling}>"));
+        }
+        // const/attributes/layout_cast.cpp:33-40 — the LayoutCastAttr
+        // print form (the metadata-only transform: the byte window is
+        // unchanged, the dims order retyped)
+        "layout_cast" => {
+            let order = crate::vpux::dialect::ie::order_attr_str(&out_ty_for_perm.order);
+            stamp_const_transform(ctx, new, def, format!("#const.LayoutCast<{order}>"));
         }
         _ => {}
     }
@@ -4394,6 +4426,649 @@ impl RewritePattern for MemPermuteConvertToPermuteCast {
     }
 }
 
+/// mem_permute.cpp's two `AffineMap::compose` sites (:185, :269 —
+/// `memPermuteOp.getMemPerm().compose(innerMemPerm)`) on this
+/// substrate's DimsOrder form: the fusePermutations convention
+/// (permute_infer.hpp:37 — total(i) = inner.dim_at(outer.dim_at(i))).
+fn compose_mem_perms(outer: &DimsOrder, inner: &DimsOrder) -> Result<DimsOrder, String> {
+    let rank = outer.num_dims();
+    let mut total: Vec<crate::vpux::ir::types::Dim> = Vec::with_capacity(rank);
+    for i in 0..rank {
+        let outer_pos = outer.dim_at(i).map_err(|e| e.to_string())?;
+        total.push(
+            inner
+                .dim_at(outer_pos.0 as usize)
+                .map_err(|e| e.to_string())?,
+        );
+    }
+    DimsOrder::from_permutation(&total).map_err(|e| e.to_string())
+}
+
+/// mem_permute.cpp:112-191 `FuseMemPermuteThroughConcat` — a MemPermute
+/// over a one-use Concat whose EVERY input is a consistent MemPermute
+/// becomes a Concat over the inner MemPermutes' inputs (at the
+/// back-permuted axis) followed by ONE MemPermute with the composed
+/// mem_perm. THE MILE-16 MP-BAND ARM 1 of 3 (mem_permute.cpp:706-716's
+/// registration: the reference's [convert-to-mem-permute + canon] state
+/// carries these fusions; ours lacked all three arms — see (j.20)'s
+/// in-band cascade decomposition).
+pub struct FuseMemPermuteThroughConcat;
+impl RewritePattern for FuseMemPermuteThroughConcat {
+    fn name(&self) -> &'static str {
+        "FuseMemPermuteThroughConcat"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/IE/IR/ops/mem_permute.cpp:112-191"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(OpName::new("IE", "MemPermute"))
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
+        use crate::vpux::passes::propagate_mem_permute_through_softmax::{
+            mem_permute_dst_order, mem_permute_mem_perm,
+        };
+        if rw.ctx.op(op).name != OpName::new("IE", "MemPermute") {
+            return Ok(false);
+        }
+        let input = rw.ctx.op(op).operands[0];
+        let Some(concat) = rw.ctx.defining_op(input) else {
+            return Ok(false);
+        };
+        if rw.ctx.op(concat).name != OpName::new("IE", "Concat") {
+            return Ok(false);
+        }
+        // :114-117 — concatOp->hasOneUse()
+        let concat_out = rw.ctx.op(concat).results[0];
+        if rw.ctx.value(concat_out).uses.len() != 1 {
+            return Ok(false);
+        }
+        // :119-131 collectMemPermuteInputs — EVERY input a MemPermute
+        let concat_inputs: Vec<ValueId> = rw.ctx.op(concat).operands.clone();
+        if concat_inputs.is_empty() {
+            return Ok(false);
+        }
+        let mut inner_mps: Vec<OpId> = Vec::with_capacity(concat_inputs.len());
+        for &v in &concat_inputs {
+            let Some(d) = rw.ctx.defining_op(v) else {
+                return Ok(false);
+            };
+            if rw.ctx.op(d).name != OpName::new("IE", "MemPermute") {
+                return Ok(false);
+            }
+            inner_mps.push(d);
+        }
+        let reference_mp = inner_mps[0];
+        // :141-154 validateMemPermuteConsistency — same input order,
+        // dst_order and mem_perm across all the branch MemPermutes
+        let ref_mp_input = rw.ctx.op(reference_mp).operands[0];
+        let ref_in_order = rw.ctx.value(ref_mp_input).ty.order;
+        let ref_dst_order = mem_permute_dst_order(rw.ctx, reference_mp)
+            .ok_or("FuseMemPermuteThroughConcat: ref MemPermute without dst_order")?;
+        let ref_mem_perm = mem_permute_mem_perm(rw.ctx, reference_mp)
+            .ok_or("FuseMemPermuteThroughConcat: ref MemPermute without mem_perm")?;
+        for &mp in &inner_mps {
+            let mp_input = rw.ctx.op(mp).operands[0];
+            if rw.ctx.value(mp_input).ty.order != ref_in_order {
+                return Ok(false);
+            }
+            if mem_permute_dst_order(rw.ctx, mp) != Some(ref_dst_order) {
+                return Ok(false);
+            }
+            if mem_permute_mem_perm(rw.ctx, mp) != Some(ref_mem_perm) {
+                return Ok(false);
+            }
+        }
+        // :156-160 newConcatInputs — the inner MemPermutes' inputs
+        let new_inputs: Vec<ValueId> = inner_mps
+            .iter()
+            .map(|&mp| rw.ctx.op(mp).operands[0])
+            .collect();
+        // :162-163 — the mem shapes of the reference branch output and
+        // the concat output
+        let in_mem_shape: Vec<i64> = rw
+            .ctx
+            .value(rw.ctx.op(reference_mp).results[0])
+            .ty
+            .mem_shape()
+            .to_vec();
+        let out_mem_shape: Vec<i64> = rw.ctx.value(concat_out).ty.mem_shape().to_vec();
+        // :168-181 — find the (single) axis that differs; the concat
+        // axis in the MemPermute-INPUT order space
+        let mut new_concat_axis: i64 = -1;
+        for idx in 0..in_mem_shape.len() {
+            if in_mem_shape[idx] == out_mem_shape[idx] {
+                continue;
+            }
+            if new_concat_axis != -1 {
+                return Ok(false);
+            }
+            // refPerm.getDimPosition(idx): the input dim at output
+            // position idx, then permuteInputOrder.dimAt(...).ind()
+            let perm_pos = ref_mem_perm.dim_at(idx).map_err(|e| e.to_string())?.0;
+            new_concat_axis = ref_in_order
+                .dim_at(perm_pos as usize)
+                .map_err(|e| e.to_string())?
+                .0;
+        }
+        if new_concat_axis < 0 {
+            return Ok(false);
+        }
+        // :183 — the new Concat over the inner inputs (the output type
+        // inferred from the first input: same order, the axis dim
+        // summed)
+        let axis = new_concat_axis as usize;
+        let mut shape = rw.ctx.value(new_inputs[0]).ty.shape.raw().to_vec();
+        shape[axis] = new_inputs
+            .iter()
+            .map(|&v| rw.ctx.value(v).ty.shape.raw()[axis])
+            .sum();
+        let concat_out_ty = NdType::new(
+            crate::vpux::ir::types::Shape(shape),
+            ref_in_order,
+            rw.ctx.value(new_inputs[0]).ty.elem_type,
+            rw.ctx.value(new_inputs[0]).ty.mem_kind,
+        );
+        let new_concat = rw.create_before(
+            op,
+            OpName::new("IE", "Concat"),
+            new_inputs,
+            vec![concat_out_ty],
+        );
+        rw.ctx.op_mut(new_concat).loc = rw.ctx.op(concat).loc.clone();
+        rw.ctx.set_attr(
+            new_concat,
+            "per_axis",
+            Attribute::Int {
+                value: new_concat_axis,
+                width: 64,
+            },
+        );
+        let new_concat_res = rw.ctx.op(new_concat).results[0];
+        // :185-188 — the composed mem_perm and the replacement
+        // MemPermute (the OUTER op's type + dst_order, reading the new
+        // concat)
+        let out_ty = rw.ctx.value(rw.ctx.op(op).results[0]).ty.clone();
+        let composed = {
+            let outer = mem_permute_mem_perm(rw.ctx, op)
+                .ok_or("FuseMemPermuteThroughConcat: outer MemPermute without mem_perm")?;
+            compose_mem_perms(&outer, &ref_mem_perm)?
+        };
+        let dst_order_attr = rw
+            .ctx
+            .get_attr(op, "dst_order")
+            .expect("MemPermute dst_order")
+            .clone();
+        let new_mp = rw.create_before(
+            op,
+            OpName::new("IE", "MemPermute"),
+            vec![new_concat_res],
+            vec![out_ty],
+        );
+        rw.ctx.op_mut(new_mp).loc = rw.ctx.op(op).loc.clone();
+        rw.ctx.set_attr(new_mp, "dst_order", dst_order_attr);
+        rw.ctx.set_attr(
+            new_mp,
+            "mem_perm",
+            Attribute::Opaque(ie::order_attr_str(&composed)),
+        );
+        let res = rw.ctx.op(new_mp).results[0];
+        rw.replace_op(op, &[res]);
+        // the OLD concat is replaced by the new one (its only user was
+        // the outer MemPermute, just redirected)
+        rw.replace_op(concat, &[new_concat_res]);
+        Ok(true)
+    }
+}
+
+/// mem_permute.cpp:208-221 `getNewPaddingAttr` — the expand pads
+/// re-expressed in the permuted order: pad on logical dim ind moves to
+/// the dim that ind's position in `out_order` occupies in `target_order`.
+fn get_new_padding_attr(
+    pads: &[i64],
+    target_order: &DimsOrder,
+    out_order: &DimsOrder,
+) -> Result<Vec<i64>, String> {
+    let mut new_pads = vec![0i64; pads.len()];
+    for (ind, &pad) in pads.iter().enumerate() {
+        if pad != 0 {
+            let dim_pos = out_order
+                .dim_pos(crate::vpux::ir::types::Dim(ind as i64))
+                .map_err(|e| e.to_string())?;
+            let dim = target_order.dim_at(dim_pos).map_err(|e| e.to_string())?;
+            new_pads[dim.0 as usize] = pad;
+        }
+    }
+    Ok(new_pads)
+}
+
+/// mem_permute.cpp:197-282 `FuseMemPermuteThroughExpand` —
+/// MemPermute → Expand → MemPermute where the composed permute is
+/// trivial on the re-permuted expand input becomes Expand' →
+/// PermuteCast. THE MILE-16 MP-BAND ARM 2 of 3.
+pub struct FuseMemPermuteThroughExpand;
+impl RewritePattern for FuseMemPermuteThroughExpand {
+    fn name(&self) -> &'static str {
+        "FuseMemPermuteThroughExpand"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/IE/IR/ops/mem_permute.cpp:197-282"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(OpName::new("IE", "MemPermute"))
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
+        use crate::vpux::passes::propagate_mem_permute_through_softmax::{
+            apply_permutation, mem_permute_mem_perm,
+        };
+        if rw.ctx.op(op).name != OpName::new("IE", "MemPermute") {
+            return Ok(false);
+        }
+        let input = rw.ctx.op(op).operands[0];
+        let Some(expand) = rw.ctx.defining_op(input) else {
+            return Ok(false);
+        };
+        if rw.ctx.op(expand).name != OpName::new("IE", "Expand") {
+            return Ok(false);
+        }
+        // :239-241 — expandOp->getOutput().hasOneUse()
+        let expand_out = rw.ctx.op(expand).results[0];
+        if rw.ctx.value(expand_out).uses.len() != 1 {
+            return Ok(false);
+        }
+        // :244-247 — the expand input is a one-use MemPermute
+        let expand_in = rw.ctx.op(expand).operands[0];
+        let Some(top) = rw.ctx.defining_op(expand_in) else {
+            return Ok(false);
+        };
+        if rw.ctx.op(top).name != OpName::new("IE", "MemPermute") {
+            return Ok(false);
+        }
+        let top_out = rw.ctx.op(top).results[0];
+        if rw.ctx.value(top_out).uses.len() != 1 {
+            return Ok(false);
+        }
+        let top_input = rw.ctx.op(top).operands[0];
+        let top_in_order = rw.ctx.value(top_input).ty.order;
+        let pads_begin: Vec<i64> = rw
+            .ctx
+            .get_attr(expand, "pads_begin")
+            .and_then(|a| a.as_int_array())
+            .map(|a| a.to_vec())
+            .ok_or("FuseMemPermuteThroughExpand: Expand without pads_begin")?;
+        let pads_end: Vec<i64> = rw
+            .ctx
+            .get_attr(expand, "pads_end")
+            .and_then(|a| a.as_int_array())
+            .map(|a| a.to_vec())
+            .ok_or("FuseMemPermuteThroughExpand: Expand without pads_end")?;
+        // :253-256 — the real expanding axis: the top permute's target
+        // order (applyPermutation(topInOrder, memPerm))
+        let top_mem_perm = mem_permute_mem_perm(rw.ctx, top)
+            .ok_or("FuseMemPermuteThroughExpand: top MemPermute without mem_perm")?;
+        let target_order = apply_permutation(&top_in_order, &top_mem_perm);
+        // :256 — DimsOrder::fromValue(topMemPermute.getOutput())
+        let top_out_order = rw.ctx.value(top_out).ty.order;
+        let new_pads_begin = get_new_padding_attr(&pads_begin, &target_order, &top_out_order)?;
+        let new_pads_end = get_new_padding_attr(&pads_end, &target_order, &top_out_order)?;
+        // :261-265 — the new Expand over the TOP MemPermute's input
+        // (the output type inferred: the padded shape, same order)
+        let mut new_expand_shape = rw.ctx.value(top_input).ty.shape.raw().to_vec();
+        for (i, s) in new_expand_shape.iter_mut().enumerate() {
+            *s += new_pads_begin[i] + new_pads_end[i];
+        }
+        let new_expand_ty = NdType::new(
+            crate::vpux::ir::types::Shape(new_expand_shape),
+            top_in_order,
+            rw.ctx.value(top_input).ty.elem_type,
+            rw.ctx.value(top_input).ty.mem_kind,
+        );
+        let new_expand = rw.create_before(
+            op,
+            OpName::new("IE", "Expand"),
+            vec![top_input],
+            vec![new_expand_ty],
+        );
+        rw.ctx.op_mut(new_expand).loc = rw.ctx.op(expand).loc.clone();
+        rw.ctx.set_attr(
+            new_expand,
+            "pads_begin",
+            Attribute::IntArray(new_pads_begin),
+        );
+        rw.ctx
+            .set_attr(new_expand, "pads_end", Attribute::IntArray(new_pads_end));
+        let new_expand_res = rw.ctx.op(new_expand).results[0];
+        // :266-268 — the permute-cast input mem shape
+        let permute_cast_in_mem: Vec<i64> = rw.ctx.value(new_expand_res).ty.mem_shape().to_vec();
+        // :269 — newMemPerm = memPermuteOp.getMemPerm().compose(top's)
+        let new_mem_perm = {
+            let outer = mem_permute_mem_perm(rw.ctx, op)
+                .ok_or("FuseMemPermuteThroughExpand: outer MemPermute without mem_perm")?;
+            compose_mem_perms(&outer, &top_mem_perm)?
+        };
+        // :270-273 — isTrivialPermute gate; on failure the new Expand
+        // is erased and the pattern declines
+        let perm: Vec<i64> = (0..new_mem_perm.num_dims())
+            .map(|i| new_mem_perm.dim_at(i).expect("dim_at").0)
+            .collect();
+        if !is_trivial_permute(&permute_cast_in_mem, &perm) {
+            rw.erase_op(new_expand);
+            return Ok(false);
+        }
+        // :275-279 — the replacement PermuteCast: the OUTER op's output
+        // type, dst_order = THAT TYPE's dims order (not the attr)
+        let out_ty = rw.ctx.value(rw.ctx.op(op).results[0]).ty.clone();
+        let new_pc = rw.create_before(
+            op,
+            ie::PERMUTE_CAST(),
+            vec![new_expand_res],
+            vec![out_ty.clone()],
+        );
+        rw.ctx.op_mut(new_pc).loc = rw.ctx.op(op).loc.clone();
+        rw.ctx.set_attr(
+            new_pc,
+            "dst_order",
+            Attribute::Opaque(ie::order_attr_str(&out_ty.order)),
+        );
+        rw.ctx.set_attr(
+            new_pc,
+            "mem_perm",
+            Attribute::Opaque(ie::order_attr_str(&new_mem_perm)),
+        );
+        let res = rw.ctx.op(new_pc).results[0];
+        rw.replace_op(op, &[res]);
+        Ok(true)
+    }
+}
+
+/// mem_permute.cpp:442-486 `isValidReshapeMapping` — the new
+/// dim_mapping is monotonically non-decreasing, covers all output dims,
+/// and the element count is consistent.
+fn is_valid_reshape_mapping(
+    new_dim_mapping: &[Vec<i64>],
+    new_input_shape: &[i64],
+    slice_out_shape: &[i64],
+) -> bool {
+    let mut prev_max: i64 = -1;
+    for group in new_dim_mapping {
+        if group.is_empty() {
+            return false;
+        }
+        let mut local_prev = prev_max;
+        for &out_idx in group {
+            if out_idx < local_prev {
+                return false;
+            }
+            local_prev = out_idx;
+        }
+        prev_max = local_prev;
+    }
+    let total_in: i64 = new_input_shape.iter().product();
+    let total_out: i64 = slice_out_shape.iter().product();
+    if total_in != total_out {
+        return false;
+    }
+    let mut output_covered = vec![false; slice_out_shape.len()];
+    for group in new_dim_mapping {
+        for &out_idx in group {
+            if out_idx < 0 || out_idx >= slice_out_shape.len() as i64 {
+                return false;
+            }
+            output_covered[out_idx as usize] = true;
+        }
+    }
+    output_covered.iter().all(|&c| c)
+}
+
+/// mem_permute.cpp:416-702 `EliminateMemPermuteThroughReshapeSlice` —
+/// a rank-4 NCHW→NCHW MemPermute whose single user is an AffineReshape
+/// whose users are all size-1 Slices on one dim becomes, per Slice, a
+/// Slice on the MemPermute INPUT (at the back-permuted dim) followed by
+/// a re-permuted AffineReshape; the MemPermute and the original
+/// AffineReshape are erased. THE MILE-16 MP-BAND ARM 3 of 3.
+pub struct EliminateMemPermuteThroughReshapeSlice;
+impl RewritePattern for EliminateMemPermuteThroughReshapeSlice {
+    fn name(&self) -> &'static str {
+        "EliminateMemPermuteThroughReshapeSlice"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/IE/IR/ops/mem_permute.cpp:416-702"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(OpName::new("IE", "MemPermute"))
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
+        use crate::vpux::passes::propagate_mem_permute_through_softmax::mem_permute_mem_perm;
+        if rw.ctx.op(op).name != OpName::new("IE", "MemPermute") {
+            return Ok(false);
+        }
+        let input = rw.ctx.op(op).operands[0];
+        let mp_out = rw.ctx.op(op).results[0];
+        let in_ty = rw.ctx.value(input).ty.clone();
+        let out_ty = rw.ctx.value(mp_out).ty.clone();
+        // Step 1 (:506-513) — rank 4, both orders NCHW
+        if in_ty.shape.rank() != 4 || out_ty.shape.rank() != 4 {
+            return Ok(false);
+        }
+        if in_ty.order != DimsOrder::NCHW || out_ty.order != DimsOrder::NCHW {
+            return Ok(false);
+        }
+        let mem_perm = mem_permute_mem_perm(rw.ctx, op)
+            .ok_or("EliminateMemPermuteThroughReshapeSlice: MemPermute without mem_perm")?;
+        // :517-520 permVec[outPos] = inputDim
+        let perm_vec: Vec<i64> = (0..mem_perm.num_dims())
+            .map(|i| mem_perm.dim_at(i).expect("dim_at").0)
+            .collect();
+        // Step 2 (:522-529) — one user, an AffineReshape
+        let mp_uses = rw.ctx.value(mp_out).uses.clone();
+        if mp_uses.len() != 1 {
+            return Ok(false);
+        }
+        let ar = mp_uses[0].op;
+        if rw.ctx.op(ar).name != OpName::new("IE", "AffineReshape") {
+            return Ok(false);
+        }
+        let ar_out = rw.ctx.op(ar).results[0];
+        let ar_out_shape: Vec<i64> = rw.ctx.value(ar_out).ty.shape.raw().to_vec();
+        // Steps 3 & 4 (:531-577) — every AR user a Slice cutting the
+        // same single dim with size 1
+        let ar_uses = rw.ctx.value(ar_out).uses.clone();
+        let mut slice_ops: Vec<OpId> = Vec::new();
+        let mut slice_dim: i64 = -1;
+        for u in &ar_uses {
+            let slice = u.op;
+            if rw.ctx.op(slice).name != OpName::new("IE", "Slice") {
+                return Ok(false);
+            }
+            let static_offsets: Vec<i64> = rw
+                .ctx
+                .get_attr(slice, "static_offsets")
+                .and_then(|a| a.as_int_array())
+                .map(|a| a.to_vec())
+                .ok_or("EliminateMemPermuteThroughReshapeSlice: Slice without static_offsets")?;
+            let static_sizes: Vec<i64> = rw
+                .ctx
+                .get_attr(slice, "static_sizes")
+                .and_then(|a| a.as_int_array())
+                .map(|a| a.to_vec())
+                .ok_or("EliminateMemPermuteThroughReshapeSlice: Slice without static_sizes")?;
+            let mut cut_dim: i64 = -1;
+            for (d, &sz) in static_sizes.iter().enumerate() {
+                if sz != ar_out_shape[d] {
+                    if cut_dim != -1 {
+                        return Ok(false);
+                    }
+                    cut_dim = d as i64;
+                }
+            }
+            if cut_dim == -1 {
+                return Ok(false);
+            }
+            if static_sizes[cut_dim as usize] != 1 {
+                return Ok(false);
+            }
+            for (d, &off) in static_offsets.iter().enumerate() {
+                if d as i64 != cut_dim && off != 0 {
+                    return Ok(false);
+                }
+            }
+            if slice_dim == -1 {
+                slice_dim = cut_dim;
+            } else if slice_dim != cut_dim {
+                return Ok(false);
+            }
+            slice_ops.push(slice);
+        }
+        if slice_ops.is_empty() || slice_dim < 0 {
+            return Ok(false);
+        }
+        // Step 5 (:579-608) — exactly one non-trivial AR input dim maps
+        // to sliceDim, and it maps exclusively
+        let dim_mapping = ie::ar_dim_mapping(rw.ctx, ar)?;
+        let permute_out_shape: Vec<i64> = out_ty.shape.raw().to_vec();
+        let mut reshape_in_dim: i64 = -1;
+        for (i, group) in dim_mapping.iter().enumerate() {
+            for &out_dim in group {
+                if out_dim == slice_dim && permute_out_shape[i] > 1 {
+                    if reshape_in_dim != -1 {
+                        return Ok(false);
+                    }
+                    reshape_in_dim = i as i64;
+                    break;
+                }
+            }
+        }
+        if reshape_in_dim == -1 {
+            return Ok(false);
+        }
+        if dim_mapping[reshape_in_dim as usize].len() != 1 {
+            return Ok(false);
+        }
+        // Step 6 (:610-614) — origSliceDim via the inverse permutation
+        let permute_in_shape: Vec<i64> = in_ty.shape.raw().to_vec();
+        let orig_slice_dim = perm_vec[reshape_in_dim as usize];
+        // Step 7 (:616-628) — the forward perm and the re-mapped
+        // dim_mapping
+        let mut forward_perm_vec = vec![0i64; perm_vec.len()];
+        for (out_pos, &in_dim) in perm_vec.iter().enumerate() {
+            forward_perm_vec[in_dim as usize] = out_pos as i64;
+        }
+        let mut new_dim_mapping: Vec<Vec<i64>> = Vec::with_capacity(dim_mapping.len());
+        for i in 0..dim_mapping.len() {
+            new_dim_mapping.push(dim_mapping[forward_perm_vec[i] as usize].clone());
+        }
+        // :630-654 — the monotonicity fixup (the sliced dim becomes
+        // size 1; a size-1 dim is a no-op factor and can be remapped to
+        // an adjacent dim's output index; single-entry mappings only)
+        if orig_slice_dim > 0 {
+            let prev_max = *new_dim_mapping[orig_slice_dim as usize - 1].last().unwrap();
+            let cur_min = *new_dim_mapping[orig_slice_dim as usize].first().unwrap();
+            if cur_min < prev_max {
+                if new_dim_mapping[orig_slice_dim as usize].len() != 1
+                    || new_dim_mapping[orig_slice_dim as usize - 1].len() != 1
+                {
+                    return Ok(false);
+                }
+                new_dim_mapping[orig_slice_dim as usize] = vec![prev_max];
+            }
+        } else if orig_slice_dim == 0 && new_dim_mapping.len() > 1 {
+            let next_min = *new_dim_mapping[1].first().unwrap();
+            let cur_max = *new_dim_mapping[0].last().unwrap();
+            if cur_max > next_min {
+                if new_dim_mapping[0].len() != 1 || new_dim_mapping[1].len() != 1 {
+                    return Ok(false);
+                }
+                new_dim_mapping[0] = vec![next_min];
+            }
+        }
+        // :656-664 — validate before emitting
+        let slice_out_shape: Vec<i64> = rw
+            .ctx
+            .value(rw.ctx.op(slice_ops[0]).results[0])
+            .ty
+            .shape
+            .raw()
+            .to_vec();
+        let mut new_input_shape = permute_in_shape.clone();
+        new_input_shape[orig_slice_dim as usize] = 1;
+        if !is_valid_reshape_mapping(&new_dim_mapping, &new_input_shape, &slice_out_shape) {
+            return Ok(false);
+        }
+        // :666-670 — sort the slices by their offset on sliceDim
+        let mut ordered: Vec<(Vec<i64>, OpId)> = slice_ops
+            .into_iter()
+            .map(|s| {
+                let offs: Vec<i64> = rw
+                    .ctx
+                    .get_attr(s, "static_offsets")
+                    .and_then(|a| a.as_int_array())
+                    .map(|a| a.to_vec())
+                    .unwrap_or_default();
+                (offs, s)
+            })
+            .collect();
+        ordered.sort_by_key(|(offs, _)| offs[slice_dim as usize]);
+        // Step 8 (:674-696) — per slice: Slice(origSliceDim) →
+        // AffineReshape
+        for (orig_offset, slice) in ordered {
+            let slice_index = orig_offset[slice_dim as usize];
+            let mut new_offsets = vec![0i64; permute_in_shape.len()];
+            new_offsets[orig_slice_dim as usize] = slice_index;
+            let new_sizes: Vec<i64> = permute_in_shape
+                .iter()
+                .enumerate()
+                .map(|(d, &s)| if d as i64 == orig_slice_dim { 1 } else { s })
+                .collect();
+            let new_slice_ty = NdType::new(
+                crate::vpux::ir::types::Shape(new_sizes.clone()),
+                in_ty.order,
+                in_ty.elem_type,
+                in_ty.mem_kind,
+            );
+            let new_slice = rw.create_before(
+                slice,
+                OpName::new("IE", "Slice"),
+                vec![input],
+                vec![new_slice_ty],
+            );
+            rw.ctx.op_mut(new_slice).loc = rw.ctx.op(slice).loc.clone();
+            rw.ctx.set_attr(
+                new_slice,
+                "static_offsets",
+                Attribute::IntArray(new_offsets),
+            );
+            rw.ctx
+                .set_attr(new_slice, "static_sizes", Attribute::IntArray(new_sizes));
+            let new_slice_res = rw.ctx.op(new_slice).results[0];
+            // the replacement AffineReshape: the ORIGINAL slice's
+            // output type (shape + order)
+            let orig_slice_out_ty = rw.ctx.value(rw.ctx.op(slice).results[0]).ty.clone();
+            let new_ar = rw.create_before(
+                slice,
+                OpName::new("IE", "AffineReshape"),
+                vec![new_slice_res],
+                vec![orig_slice_out_ty],
+            );
+            rw.ctx.op_mut(new_ar).loc = rw.ctx.op(slice).loc.clone();
+            rw.ctx.set_attr(
+                new_ar,
+                "dim_mapping",
+                ie::ar_dim_mapping_attr(&new_dim_mapping),
+            );
+            rw.ctx.set_attr(
+                new_ar,
+                "shape_value",
+                Attribute::IntArray(slice_out_shape.clone()),
+            );
+            let ar_res = rw.ctx.op(new_ar).results[0];
+            rw.replace_op(slice, &[ar_res]);
+        }
+        // :698-699 — the original AffineReshape and MemPermute vanish
+        rw.erase_op(ar);
+        rw.erase_op(op);
+        Ok(true)
+    }
+}
+
 /// mem_permute.cpp:362-401 `ConvertShapeCastToPermuteCast` (registered
 /// by IE::MemPermuteOp::getCanonicalizationPatterns :711) + IE::
 /// tryToFindPermuteCastOp (dialect/IE/utils/permute_utils.cpp:15-30) +
@@ -5138,20 +5813,21 @@ impl Pass for CanonicalizerPass {
             set.add(Box::new(FuseScaleAndBias));
             set.add(Box::new(FuseConvAndBias));
             // IE.MemPermuteOp::getCanonicalizationPatterns
-            // (mem_permute.cpp:706-712) — the MemPermute population
+            // (mem_permute.cpp:706-716) — the MemPermute population
             // collapse the round-4 dump chain identified (see the
-            // patterns' doc block); the Concat/Expand/ShapeCast/Slice
-            // arms are the recorded scoped gaps (GQA/MNIST RECONCILE:
-            // ConvertPerAxisToOffsets landed with the zdec2 Concat
-            // bufferize — the "no Concat on the corpus" note is stale
-            // since the EAC unlock; the Fuse* arms need the
-            // tryToFindPermuteCastOp search machinery)
+            // patterns' doc block); the Concat/Expand arms and
+            // EliminateMemPermuteThroughReshapeSlice LANDED at MILE-16
+            // (the MP-band in-band cascade — the reference's
+            // [ctmp+canon] state); ConvertShapeCastToPermuteCast was
+            // the last scoped gap until the gqa SDPA window landed it
             set.add(Box::new(FuseMemPermutes));
             set.add(Box::new(FusePermCastAndMemPerm));
             set.add(Box::new(FusePermuteCasts));
             set.add(Box::new(FuseMemPermAndPermCast));
             set.add(Box::new(FuseMemPermuteAndPermuteQuantize));
             set.add(Box::new(MemPermuteConvertToPermuteCast));
+            set.add(Box::new(FuseMemPermuteThroughConcat));
+            set.add(Box::new(FuseMemPermuteThroughExpand));
             // reorder.td FuseReorders (IE.ReorderOp::getCanonicalizationPatterns
             // via populateWithGenerated — the R∘R fusion)
             set.add(Box::new(FuseReorders));
@@ -5160,6 +5836,8 @@ impl Pass for CanonicalizerPass {
             // registers ConvertShapeCastToPermuteCast; translated for the
             // gqa SDPA-output as_fc window (no zdec2/mnist form fires it)
             set.add(Box::new(ConvertShapeCastToPermuteCast));
+            // mem_permute.cpp:715 — the last registration arm
+            set.add(Box::new(EliminateMemPermuteThroughReshapeSlice));
             // IE.PermuteCastOp::getCanonicalizationPatterns
             // (permute_cast.cpp:90-93) — the PC-rooted fusePermutations
             // arms (the zdec5 res-chain owner: the pv-chain PC+PC pairs

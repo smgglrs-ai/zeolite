@@ -524,7 +524,7 @@ fn to_4d(rw: &mut PatternRewriter, op: OpId) -> Result<bool, String> {
 
 /// IE::createBroadcast (utils/broadcast.cpp) — the NUMPY-mode Broadcast
 /// with a shape-value const operand (the To4D broadcast-expand arm).
-fn create_broadcast_value(
+pub fn create_broadcast_value(
     rw: &mut PatternRewriter,
     anchor: OpId,
     input: ValueId,
@@ -1567,16 +1567,16 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
     // stage38-regdebt FLIP: IE.fuse-scale — TRANSLATED (same
     // registry-debt class; runs in the gqa corpus chain)
     v.push(pass(crate::vpux::passes::fuse_scale::FuseScalePass));
-    for (id, cite) in [
-        (
-            "IE.broadcast-input-for-add",
-            "dialect/IE/transforms/passes/broadcast_input_for_add.cpp",
-        ),
-        (
-            "IE.convert-grn-to-normalize-l2",
-            "dialect/IE/transforms/passes/convert_grn_to_normalize_l2.cpp",
-        ),
-    ] {
+    // MILE-16: broadcast-input-for-add TRANSLATED — the embed/broadcast
+    // class owner (the SDPA-mask runtime Broadcasts the reference
+    // carries into convert-to-scale-shift, ds15-mid-census Broadcast 28)
+    v.push(pass(
+        crate::vpux::passes::broadcast_input_for_add::BroadcastInputForAddPass,
+    ));
+    for (id, cite) in [(
+        "IE.convert-grn-to-normalize-l2",
+        "dialect/IE/transforms/passes/convert_grn_to_normalize_l2.cpp",
+    )] {
         v.push(gap(id, cite));
     }
     // the trace's member 143 — ConvertToScaleShift (the mnist route: the
@@ -1675,9 +1675,11 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
     v.push(pass(
         crate::vpux::passes::convert_scaleshift_to_depthwise::AdjustScaleShiftForDWConvPass,
     )); // :411 — declines (N == 1 on the whole graph)
-    v.push(gap(
-        "IE.convert-broadcast-to-tile",
-        "dialect/IE/transforms/passes/convert_broadcast_to_tile.cpp (:412; no IE.Broadcast at this member — the walk census)",
+        // :412 — MILE-16: convert-broadcast-to-tile TRANSLATED (the
+        // embed/broadcast class: the SDPA-mask Broadcasts from
+        // broadcast-input-for-add, CSE-folded to one, become the exit Tile)
+    v.push(pass(
+        crate::vpux::passes::convert_broadcast_to_tile::ConvertBroadcastToTilePass,
     ));
     v.push(pass(
         crate::vpux::passes::convert_scaleshift_to_depthwise::ConvertScaleShiftToDWPass,
