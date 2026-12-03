@@ -358,6 +358,9 @@ impl RewritePattern for SlicePlanning {
         Some(ie::STRIDED_SLICE())
     }
     fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
+        if rw.ctx.op(op).name != ie::STRIDED_SLICE() {
+            return Ok(false);
+        }
         if !should_convert_strided_slice(rw.ctx, op) {
             return Ok(false);
         }

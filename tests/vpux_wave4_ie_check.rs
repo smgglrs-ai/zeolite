@@ -731,9 +731,16 @@ fn zattn_and_mnist_translated_stage_deltas() {
             // the reorder fusion pass: const-input reorders fold, 2
             // AR chains re-join, and the 2 rank-2 reorder surfaces
             // become ShapeCasts (the [4,64] gathers' NCHW casts)
+            // MILE-13 REBASE: with ConvertMultiplyToScaleShift landed,
+            // the qk-scale mul is now a ScaleShift at this stage (the
+            // reference's own zattn walk consumed the mul BEFORE
+            // convert-to-scale-shift — refdump zattn-gqa-rot
+            // ConvertToScaleShift BEFORE carries no Multiply; the
+            // earlier consumer is a recorded upstream divergence) —
+            // the ScaleShift keeps its 2 reorders and the AR chain
             "AdjustLayout: optimize-reorders",
             "zattn-gqa-rot",
-            "IE.AffineReshape: 19->17, IE.Reorder: 14->10, IE.ShapeCast: 0->2",
+            "IE.AffineReshape: 19->18, IE.Reorder: 14->12, IE.ShapeCast: 0->1",
         ),
         (
             // the remaining 2 FullyConnected (the qk survivor + the SV
@@ -1012,6 +1019,17 @@ fn zattn_and_mnist_translated_stage_deltas() {
             "IE.Add: 2->0, IE.ScaleShift: 0->2",
         ),
         (
+            // MILE-13: the ConvertMultiplyToScaleShift pattern landed —
+            // zattn-gqa-rot's remaining eltwise mul (the qk-scale form,
+            // a const [1,1,1,1] weights with the C-broadcast arm)
+            // converts, 1:1 with the reference's own lit case
+            // ConvertMultiplyToScaleShift (tests/lit/
+            // convert_to_scale_shift_table.rs, flipped Finding->Pass)
+            "ConvertToEfficientOps: convert-to-scale-shift",
+            "zattn-gqa-rot",
+            "IE.Multiply: 1->0, IE.ScaleShift: 0->1",
+        ),
+        (
             // the mnist AdjustLayout canonicalizer after
             // propagate-transpose: FuseConvAndBias (convolution_utils.cpp:
             // 296-445) folds the two ScaleShifts into the convs' bias
@@ -1189,8 +1207,11 @@ fn pinned_pipeline_reaches_the_recorded_gaps_in_order() {
     // + resolve-strided-slice at its FOUR pinned sites (the StridedSlice
     // +56 row owner) = 105
     // MILE-13 DSIE: + convert-branches-concat-to-conv
-    // (OptimizeSliceMultiplyConcat, the Conv/Slice/Concat/AR row owner) = 106
-    assert_eq!(translated, 106, "the translated subset shrank"); // the pinned prefix order (NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198)
+    // (OptimizeSliceMultiplyConcat, the Conv/Slice/Concat/AR row owner) = 106;
+    // + the ScaleShiftProcessing block split (adjust-scale-shift-for-dw +
+    // convert-scaleshift-to-dw + the block canonicalizer — the GroupConv
+    // row owner) = 109
+    assert_eq!(translated, 109, "the translated subset shrank"); // the pinned prefix order (NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198)
     assert_eq!(
         &names[..4],
         &[

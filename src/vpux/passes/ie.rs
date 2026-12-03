@@ -1668,22 +1668,32 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
     ));
     // :261 — the second canonicalizer
     v.push(pass(CanonicalizerPass));
-    // buildScaleShiftProcessingPipeline (:410-418)
+    // buildScaleShiftProcessingPipeline (:410-418) — MILE-13: the block
+    // SPLIT into its pinned members (the GroupConv −28 row owner —
+    // probe-ds13-css2dw/-after: ConvertScaleShiftToDW fires 28x on the
+    // ConvertMultiplyToScaleShift products)
+    v.push(pass(
+        crate::vpux::passes::convert_scaleshift_to_depthwise::AdjustScaleShiftForDWConvPass,
+    )); // :411 — declines (N == 1 on the whole graph)
     v.push(gap(
-        "IE.scaleshift-processing",
-        "dialect/IE/transforms/pipelines.cpp:410-418 (no ScaleShift created upstream on the corpus)",
+        "IE.convert-broadcast-to-tile",
+        "dialect/IE/transforms/passes/convert_broadcast_to_tile.cpp (:412; no IE.Broadcast at this member — the walk census)",
     ));
-    // arch40xx LowPrecision (NPU40XX/dialect/IE/transforms/pipelines.cpp:25-119)
-    // — MILE-8 DSIE (G): the block SPLIT into its pinned member list.
-    // DUMP EVIDENCE (probe-ouq = the block entry): the reference enters
-    // with 2970 IE.FakeQuantize and NO DynDeq/QuantizeCast/Dequantize —
-    // the FQ population was built UPSTREAM by the (j.14) A member
-    // (convert-dynamic-dequantize-to-fakequantize, SplitLargeOps :467,
-    // translated above). Inside the block: SplitFakeQuant (:56, the B
-    // member) rebuilds the synthetic DynDeq + raw-storage consts
-    // (probe-ccdd's 2969 DynDeq{vpux.synthetic_dyn_dequant} + QC
-    // population), then member :47/:49 (translated below) + the
-    // consumption members.
+    v.push(pass(
+        crate::vpux::passes::convert_scaleshift_to_depthwise::ConvertScaleShiftToDWPass,
+    )); // :413 — FIRES 28x
+    v.push(pass(CanonicalizerPass)); // :416 — the block's trailing canonicalizer
+                                     // arch40xx LowPrecision (NPU40XX/dialect/IE/transforms/pipelines.cpp:25-119)
+                                     // — MILE-8 DSIE (G): the block SPLIT into its pinned member list.
+                                     // DUMP EVIDENCE (probe-ouq = the block entry): the reference enters
+                                     // with 2970 IE.FakeQuantize and NO DynDeq/QuantizeCast/Dequantize —
+                                     // the FQ population was built UPSTREAM by the (j.14) A member
+                                     // (convert-dynamic-dequantize-to-fakequantize, SplitLargeOps :467,
+                                     // translated above). Inside the block: SplitFakeQuant (:56, the B
+                                     // member) rebuilds the synthetic DynDeq + raw-storage consts
+                                     // (probe-ccdd's 2969 DynDeq{vpux.synthetic_dyn_dequant} + QC
+                                     // population), then member :47/:49 (translated below) + the
+                                     // consumption members.
     v.push(gap(
         "IE.optimize-unaligned-qdq-seq",
         "dialect/IE/transforms/passes/optimize_unaligned_qdq_seq.cpp (:29, the LowPrecision head)",

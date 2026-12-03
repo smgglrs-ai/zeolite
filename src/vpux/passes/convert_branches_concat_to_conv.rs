@@ -284,6 +284,9 @@ impl RewritePattern for OptimizeSliceMultiplyConcat {
         Some(OpName::new("IE", "Concat"))
     }
     fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
+        if rw.ctx.op(op).name != OpName::new("IE", "Concat") {
+            return Ok(false);
+        }
         let inputs = match get_valid_concat_inputs(rw.ctx, op) {
             Ok(v) => v,
             Err(_) => return Ok(false),
