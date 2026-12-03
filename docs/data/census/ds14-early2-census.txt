@@ -1,0 +1,69 @@
+mem-gate: 10GB required, 9GB available — waiting
+mem-gate: 10GB required, 9GB available — waiting
+mem-gate: 10GB required, 8GB available — waiting
+=== UnrollFullyConnected (unroll-fully-connected) — TOTAL 10880
+    const.Declare	6118
+    IE.DynamicDequantize	2970
+    IE.AffineReshape	598
+    IE.Concat	197
+    IE.Slice	196
+    IE.Add	196
+    IE.Multiply	140
+    IE.Convert	119
+    IE.FullyConnected	114
+    IE.RMS	57
+    IE.MatMul	56
+    IE.RoPE	28
+    IE.Transpose	28
+    IE.SoftMax	28
+    IE.Swish	28
+    IE.Gather	2
+    IE.BitwiseAnd	2
+    IE.Cos	1
+    IE.Sin	1
+    IE.Select	1
+=== ConvertFCToConv (convert-fc-to-conv) — TOTAL 22752
+    const.Declare	6118
+    IE.Reshape	6048
+    IE.Slice	3164
+    IE.DynamicDequantize	2970
+    IE.FullyConnected	2970
+    IE.AffineReshape	486
+    IE.Concat	197
+    IE.Add	196
+    IE.Multiply	140
+    IE.Convert	119
+    IE.ReduceSum	112
+    IE.RMS	57
+    IE.MatMul	56
+    IE.RoPE	28
+    IE.Transpose	28
+    IE.SoftMax	28
+    IE.Swish	28
+    IE.Gather	2
+    IE.BitwiseAnd	2
+    IE.Cos	1
+    IE.Sin	1
+    IE.Select	1
+=== ConvertReduceToPooling (convert-reduce-to-pooling) — TOTAL 25723
+    IE.AffineReshape	9505
+    const.Declare	6118
+    IE.Slice	3164
+    IE.DynamicDequantize	2970
+    IE.Convolution	2970
+    IE.Concat	197
+    IE.Add	196
+    IE.Multiply	140
+    IE.Convert	119
+    IE.ReduceSum	112
+    IE.RMS	57
+    IE.MatMul	56
+    IE.RoPE	28
+    IE.Transpose	28
+    IE.SoftMax	28
+    IE.Swish	28
+    IE.Gather	2
+    IE.BitwiseAnd	2
+    IE.Cos	1
+    IE.Sin	1
+    IE.Select	1
