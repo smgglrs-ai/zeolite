@@ -95,6 +95,7 @@ pub mod propagate_mem_permute_through_eltwise;
 pub mod propagate_mem_permute_through_softmax;
 pub mod propagate_transpose;
 pub mod resolve_scatter_update_by_transpose;
+pub mod resolve_strided_slice;
 pub mod shrink_matmul_groups;
 pub mod split_fake_quant;
 pub mod swap_convert_with_sw_op;

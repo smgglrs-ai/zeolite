@@ -1185,8 +1185,10 @@ fn pinned_pipeline_reaches_the_recorded_gaps_in_order() {
     // eltwise (MemPermutePositioning:12) — the two firing members = 97;
     // MILE-12 DSIE: + shrink-matmul-groups (:186) + the TWO attention-
     // pipeline canonicalizers (NPU40XX AttentionProcessing :158/:161) +
-    // the ILP pipeline's lead RMMI (arch37xx :21) = 101
-    assert_eq!(translated, 101, "the translated subset shrank"); // the pinned prefix order (NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198)
+    // the ILP pipeline's lead RMMI (arch37xx :21) = 101; MILE-13 DSIE:
+    // + resolve-strided-slice at its FOUR pinned sites (the StridedSlice
+    // +56 row owner) = 105
+    assert_eq!(translated, 105, "the translated subset shrank"); // the pinned prefix order (NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198)
     assert_eq!(
         &names[..4],
         &[

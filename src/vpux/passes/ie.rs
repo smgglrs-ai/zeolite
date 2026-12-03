@@ -1098,9 +1098,11 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
         "IE.convert-sdpa-to-flash-sdpa",
         "dialect/IE/transforms/passes/convert_sdpa_to_flash_sdpa.cpp",
     ));
-    v.push(gap(
-        "IE.resolve-strided-slice",
-        "dialect/IE/transforms/passes/resolve_strided_slice.cpp",
+    // MILE-13: TRANSLATED (the StridedSlice +56 row owner — the
+    // attr-form StridedSlices resolve to IE.Slice at the four pinned
+    // sites; see resolve_strided_slice.rs)
+    v.push(pass(
+        crate::vpux::passes::resolve_strided_slice::ResolveStridedSlicePass,
     ));
     // STAGE28-GQA: translated (the SDPA arm — createAttentionFromSDPA,
     // the member-43 owner of gqa-rot's IE.SDPA). The MatMul-pattern
@@ -1144,11 +1146,11 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
     // arm; the ReduceSum/Transpose/Select-eps arms are loud on reach).
     // FIRES 57x on the LLM graph (the IE-exit census's IE.RMS 57).
     v.push(pass(crate::vpux::passes::fuse_rms_norm::FuseRMSNormPass));
+    // MILE-13: TRANSLATED (resolve-strided-slice, site 2)
+    v.push(pass(
+        crate::vpux::passes::resolve_strided_slice::ResolveStridedSlicePass,
+    ));
     for (id, cite) in [
-        (
-            "IE.resolve-strided-slice",
-            "dialect/IE/transforms/passes/resolve_strided_slice.cpp",
-        ),
         (
             "IE.optimize-parallel-layers",
             "dialect/IE/transforms/passes/optimize_parallel_layers.cpp",
@@ -1464,13 +1466,13 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
             "IE.adapt-shapes-for-scale-shift",
             "dialect/IE/transforms/passes/adapt_shapes_for_scale_shift.cpp",
         ),
-        (
-            "IE.resolve-strided-slice",
-            "dialect/IE/transforms/passes/resolve_strided_slice.cpp",
-        ),
     ] {
         v.push(gap(id, cite));
     }
+    // MILE-13: TRANSLATED (resolve-strided-slice, site 3)
+    v.push(pass(
+        crate::vpux::passes::resolve_strided_slice::ResolveStridedSlicePass,
+    ));
     // L SplitLargeOps (pipelines.cpp:462-468) — the five members in
     // their pinned order
     v.push(gap(
@@ -1635,10 +1637,10 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
         "IE.handle-exclude-pad-for-avgpool",
         "dialect/IE/transforms/passes/handle_exclude_pad_for_avg_pool.cpp (:510; the corpus AvgPools carry no pads)",
     ));
-    v.push(gap(
-        "IE.resolve-strided-slice",
-        "dialect/IE/transforms/passes/resolve_strided_slice.cpp (:511)",
-    ));
+    // MILE-13: TRANSLATED (resolve-strided-slice, site 4 — :511)
+    v.push(pass(
+        crate::vpux::passes::resolve_strided_slice::ResolveStridedSlicePass,
+    )); // :511
     v.push(pass(CanonicalizerPass)); // :512
     v.push(pass(
         crate::vpux::passes::handle_large_kernels::HandleLargeKernelsPass,

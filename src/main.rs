@@ -2386,7 +2386,50 @@ fn main() {
             let mp_audit: Option<usize> = std::env::var("ZEOLITE_DSIE_MP_AUDIT")
                 .ok()
                 .and_then(|v| v.parse().ok());
+            // mile-13: ZEOLITE_DSIE_MUL_AUDIT=<member-idx>|exit prints every
+            // IE.Multiply's loc + operand producer/op-name summary (the
+            // Multiply +55 row owner hunt — which of our 140 exit Multiplies
+            // the reference converted to ScaleShift). A member index prints
+            // after that member; "exit" prints at the walk end.
+            let mul_audit: Option<String> = std::env::var("ZEOLITE_DSIE_MUL_AUDIT")
+                .ok()
+                .filter(|v| !v.is_empty());
             let mut stopped_at: Option<&'static str> = None;
+            let mul_audit_fn = |ctx: &zeolite::vpux::ir::IrContext| {
+                use std::collections::BTreeMap;
+                let mut rows: BTreeMap<String, usize> = BTreeMap::new();
+                for op in ctx.walk_block(ctx.module_block()) {
+                    let od = ctx.op(op);
+                    if od.name != zeolite::vpux::ir::OpName::new("IE", "Multiply") {
+                        continue;
+                    }
+                    let loc = od.loc.clone().unwrap_or_default();
+                    let operands: Vec<String> = od
+                        .operands
+                        .iter()
+                        .map(|&v| {
+                            let ty = &ctx.value(v).ty;
+                            let prod = ctx
+                                .defining_op(v)
+                                .map(|p| ctx.op(p).name.to_string())
+                                .unwrap_or_else(|| "arg".into());
+                            format!("{} {:?}", prod, ty.shape.raw())
+                        })
+                        .collect();
+                    *rows
+                        .entry(format!(
+                            "{} <- {} x {}",
+                            loc,
+                            operands[0],
+                            operands.get(1).map(|s| s.as_str()).unwrap_or("?")
+                        ))
+                        .or_insert(0) += 1;
+                }
+                println!("vpux-dsie: MUL AUDIT ({} rows):", rows.len());
+                for (k, c) in &rows {
+                    println!("vpux-dsie:   {c:>3} x {k}");
+                }
+            };
             for (i, e) in entries.into_iter().enumerate() {
                 use zeolite::vpux::passes::ie::IEPipelineEntry;
                 match e {
@@ -2435,6 +2478,9 @@ fn main() {
                                     d
                                 );
                                 pre = post;
+                                if mul_audit.as_deref() == Some(i.to_string().as_str()) {
+                                    mul_audit_fn(&ctx);
+                                }
                                 if const_audit == Some(i) {
                                     use std::collections::BTreeMap;
                                     let mut by_uses: BTreeMap<usize, usize> = BTreeMap::new();
@@ -2642,6 +2688,9 @@ fn main() {
                 } else {
                     println!("vpux-dsie: IE-EXIT CENSUS GATE OPEN ({diffs} type diffs)",);
                 }
+            }
+            if mul_audit.as_deref() == Some("exit") {
+                mul_audit_fn(&ctx);
             }
         }
         "vpux-walk" => {
