@@ -1188,7 +1188,9 @@ fn pinned_pipeline_reaches_the_recorded_gaps_in_order() {
     // the ILP pipeline's lead RMMI (arch37xx :21) = 101; MILE-13 DSIE:
     // + resolve-strided-slice at its FOUR pinned sites (the StridedSlice
     // +56 row owner) = 105
-    assert_eq!(translated, 105, "the translated subset shrank"); // the pinned prefix order (NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198)
+    // MILE-13 DSIE: + convert-branches-concat-to-conv
+    // (OptimizeSliceMultiplyConcat, the Conv/Slice/Concat/AR row owner) = 106
+    assert_eq!(translated, 106, "the translated subset shrank"); // the pinned prefix order (NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198)
     assert_eq!(
         &names[..4],
         &[

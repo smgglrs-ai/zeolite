@@ -1545,13 +1545,16 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
             "IE.convert-split-concat-to-affinereshape",
             "dialect/IE/transforms/passes/convert_split_concat_to_affinereshape.cpp",
         ),
-        (
-            "IE.convert-branches-concat-to-conv",
-            "dialect/IE/transforms/passes/convert_branches_concat_to_conv.cpp",
-        ),
     ] {
         v.push(gap(id, cite));
     }
+    // MILE-13: TRANSLATED (OptimizeSliceMultiplyConcat — the rotate-half
+    // Slice·(−1)/Concat -> 1x1 Convolution chain, the Conv −28 /
+    // Multiply(neg) −28 row owner; the GroupConv/Conv concat patterns
+    // are the recorded scoped no-fires)
+    v.push(pass(
+        crate::vpux::passes::convert_branches_concat_to_conv::ConvertBranchesConcatToConvPass,
+    ));
     // stage38-regdebt FLIP: IE.swap-operations — TRANSLATED (the
     // module predates the registry split; runs in the gqa corpus
     // chain at this position, dump-pinned member 289)

@@ -4722,6 +4722,216 @@ impl RewritePattern for ConvertPerAxisToOffsets {
     }
 }
 
+/// IE.ConcatOp::getCanonicalizationPatterns' fourth arm
+/// (dialect/IE/IR/ops/concat.cpp:424-486 — FuseConstConcat): a
+/// static_offsets Concat whose every input is a const.Declare folds
+/// into ONE const.Declare (Const::createConcatContentAttr — the
+/// `#const.Concat` content transform; the substrate materializes the
+/// concatenated bytes directly, the same convention as the folded-cast
+/// consts). THE MILE-13 FOLLOW-ON of the branches-concat round: the
+/// 28 weights Concats (per_axis, from OptimizeSliceMultiplyConcat)
+/// reach this arm AFTER ConvertPerAxisToOffsets rewrites them to the
+/// offsets form — the reference's exit dump carries the folded
+/// `[128,128,1,1]` weights const (CSE'd to one `%cst` across layers).
+pub struct FuseConstConcat;
+impl RewritePattern for FuseConstConcat {
+    fn name(&self) -> &'static str {
+        "FuseConstConcat"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/IE/IR/ops/concat.cpp:424-486 (registered concat.cpp:641-646, fourth)"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(OpName::new("IE", "Concat"))
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
+        if rw.ctx.op(op).name != OpName::new("IE", "Concat") {
+            return Ok(false);
+        }
+        // :455-457 — the per_axis form declines (ConvertPerAxisToOffsets
+        // rewrites it first)
+        if rw.ctx.get_attr(op, "per_axis").is_some() {
+            return Ok(false);
+        }
+        let operands = rw.ctx.op(op).operands.clone();
+        // :459-463 — every input a const.Declare
+        let mut consts = Vec::with_capacity(operands.len());
+        for &v in &operands {
+            match rw.ctx.defining_op(v) {
+                Some(c) if rw.ctx.op(c).name == OpName::new("const", "Declare") => {
+                    consts.push(c);
+                }
+                _ => return Ok(false),
+            }
+        }
+        // :465-468 — the static_offsets form
+        let Some(offsets) = rw
+            .ctx
+            .get_attr(op, "static_offsets")
+            .and_then(|a| a.as_int_array())
+            .map(|v| v.to_vec())
+        else {
+            return Ok(false);
+        };
+        let out_ty = rw.ctx.value(rw.ctx.op(op).results[0]).ty.clone();
+        let out_shape = out_ty.shape.raw().to_vec();
+        let rank = out_shape.len();
+        // :470-473 — a single concat axis
+        let axes = crate::vpux::dialect::ie::get_concat_axes_from_offsets(rw.ctx, op, &out_shape);
+        if axes.len() != 1 {
+            return Ok(false);
+        }
+        let axis = *axes.iter().next().unwrap() as usize;
+        // the per-input offset rows (the flattened static_offsets form)
+        let rows: Vec<Vec<i64>> = offsets.chunks(rank).map(|c| c.to_vec()).collect();
+        if rows.len() != consts.len() {
+            return Ok(false);
+        }
+        // the element size — the STORAGE element class when stamped
+        // (the same convention as reorder_content_bytes)
+        let elem_bytes = |c: OpId| -> Option<usize> {
+            let storage = crate::vpux::dialect::ie::storage_elem_of(rw.ctx, c);
+            let e = storage.unwrap_or_else(|| rw.ctx.value(rw.ctx.op(c).results[0]).ty.elem_type);
+            let w = (e.bit_width() / 8) as usize;
+            if w == 0 {
+                None
+            } else {
+                Some(w)
+            }
+        };
+        let first_bytes_len = elem_bytes(consts[0]);
+        let mut input_bytes = Vec::with_capacity(consts.len());
+        for &c in &consts {
+            let eb = elem_bytes(c);
+            if eb.is_none() || eb != first_bytes_len {
+                // mixed element widths — the reference's
+                // createConcatContentAttr would carry per-input casts;
+                // loud decline (no corpus site)
+                return Ok(false);
+            }
+            let bytes = rw
+                .ctx
+                .op(c)
+                .attrs
+                .get("content_bytes")
+                .and_then(|a| match a {
+                    crate::vpux::ir::Attribute::Bytes(b) => Some(b.clone()),
+                    _ => None,
+                });
+            let Some(bytes) = bytes else {
+                return Ok(false);
+            };
+            let expected = rw
+                .ctx
+                .value(rw.ctx.op(c).results[0])
+                .ty
+                .shape
+                .raw()
+                .iter()
+                .product::<i64>() as usize
+                * first_bytes_len.unwrap();
+            if bytes.len() != expected {
+                return Ok(false);
+            }
+            input_bytes.push(bytes);
+        }
+        let elem_bytes = first_bytes_len.unwrap();
+        // per-element assembly: for every LOGICAL output index pick the
+        // covering input + local index, map both through the types'
+        // orders to MEMORY offsets (the same stride machinery as
+        // reorder_content_bytes; createConcatContentAttr's memory-model
+        // — the transform composes in memory space)
+        let mem_strides = |ty: &crate::vpux::ir::types::NdType| -> Vec<i64> {
+            let mem = ty.order.to_memory_order(&ty.shape);
+            let mut s = vec![1i64; mem.len()];
+            for i in (0..mem.len() - 1).rev() {
+                s[i] = s[i + 1] * mem[i + 1];
+            }
+            s
+        };
+        let in_tys: Vec<_> = operands
+            .iter()
+            .map(|&v| rw.ctx.value(v).ty.clone())
+            .collect();
+        let in_strides: Vec<Vec<i64>> = in_tys.iter().map(mem_strides).collect();
+        let out_strides = mem_strides(&out_ty);
+        // coefficient form: logical dim -> memory stride
+        let coef = |strides: &[i64], ty: &crate::vpux::ir::types::NdType| -> Vec<i64> {
+            let perm = ty.order.to_permutation();
+            let mut c = vec![0i64; rank];
+            for (p, &dm) in perm.iter().enumerate() {
+                c[dm.0 as usize] = strides[p];
+            }
+            c
+        };
+        let in_coefs: Vec<Vec<i64>> = in_strides
+            .iter()
+            .zip(in_tys.iter())
+            .map(|(s, t)| coef(s, t))
+            .collect();
+        let out_coef = coef(&out_strides, &out_ty);
+        let mut out_bytes = vec![0u8; out_shape.iter().product::<i64>() as usize * elem_bytes];
+        let mut idx = vec![0i64; rank];
+        'outer: loop {
+            // the covering input: offset row matches on the axis
+            let mut selected: Option<usize> = None;
+            for (i, row) in rows.iter().enumerate() {
+                let covers =
+                    idx[axis] >= row[axis] && idx[axis] < row[axis] + in_tys[i].shape.raw()[axis];
+                if covers {
+                    selected = Some(i);
+                    break;
+                }
+            }
+            let Some(i) = selected else {
+                return Err("FuseConstConcat: no input covers the output index".into());
+            };
+            let local: Vec<i64> = idx
+                .iter()
+                .zip(rows[i].iter())
+                .map(|(&x, &o)| x - o)
+                .collect();
+            let mut in_off = 0i64;
+            let mut out_off = 0i64;
+            for d in 0..rank {
+                in_off += local[d] * in_coefs[i][d];
+                out_off += idx[d] * out_coef[d];
+            }
+            let (a, b) = (in_off as usize * elem_bytes, out_off as usize * elem_bytes);
+            out_bytes[b..b + elem_bytes].copy_from_slice(&input_bytes[i][a..a + elem_bytes]);
+            // odometer
+            for d in (0..rank).rev() {
+                idx[d] += 1;
+                if idx[d] < out_shape[d] {
+                    break;
+                }
+                if d == 0 {
+                    break 'outer;
+                }
+                idx[d] = 0;
+            }
+        }
+        let new = rw.create_before(op, OpName::new("const", "Declare"), vec![], vec![out_ty]);
+        rw.ctx.op_mut(new).loc = rw.ctx.op(op).loc.clone();
+        rw.ctx.set_attr(
+            new,
+            "content",
+            crate::vpux::ir::Attribute::Opaque(format!(
+                "Content(Content({} bytes @ 0))",
+                out_bytes.len()
+            )),
+        );
+        rw.ctx.set_attr(
+            new,
+            "content_bytes",
+            crate::vpux::ir::Attribute::Bytes(out_bytes),
+        );
+        let new_res = rw.ctx.op(new).results[0];
+        rw.replace_op(op, &[new_res]);
+        Ok(true)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The pass
 // ---------------------------------------------------------------------------
@@ -4907,11 +5117,13 @@ impl Pass for CanonicalizerPass {
             set.add(Box::new(FusePermuteCasts));
             set.add(Box::new(FuseMemPermAndPermCast));
             // IE.ConcatOp::getCanonicalizationPatterns
-            // (concat.cpp:641-646) — ConvertPerAxisToOffsets, the
-            // registration's first arm (the zdec2 Concat gate owner;
-            // FuseConcat/FuseSliceConcat/FuseConstConcat remain scoped
+            // (concat.cpp:641-646) — ConvertPerAxisToOffsets then
+            // FuseConstConcat (the registration's 1st and 4th arms; the
+            // zdec2 Concat gate owner + the mile-13 weights-concat
+            // const fold; FuseConcat/FuseSliceConcat remain scoped
             // gaps)
             set.add(Box::new(ConvertPerAxisToOffsets));
+            set.add(Box::new(FuseConstConcat));
             // IE.AffineReshapeOp::getCanonicalizationPatterns
             // (affine_reshape.cpp:245-248) — FuseAffineReshapes +
             // FuseWithReshape, the zdec5 res-chain owner (the q-head
