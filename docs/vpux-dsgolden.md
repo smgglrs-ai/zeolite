@@ -1714,11 +1714,19 @@ blob` sha256 `795525b2...c96` EXACT (fresh path). The pinned
 translated-subset count re-pinned 95 -> 97.
 
 **THE MILE-12 ENTRY POINTS (re-ranked):**
-1. **The Conv +644 route** (the biggest single row): the FC→Conv /
-   unroll composition in the LP block region — ours converts the
-   reference's 28 GroupConv + 56 MatMul classes into plain
-   Convolutions (convert-fc-to-conv's decline arms + the unroll
-   chain's K-split route).
+1. **The Conv +644 route** (the biggest single row): pinned dump-first
+   from the exit dump's own 56 surviving IE.MatMul ops — they are the
+   RANK-4 GQA attention forms
+   (`tensor<1x2x6x128xf16> {transpose_b}`, the qk/pv pair per layer)
+   that `UseFullyConnected`'s rank-2 gate (matmul.cpp:175-178)
+   declines in the reference; OUR decompose-attention products enter
+   the member-48 canonicalizer 2D (ours exit MatMul 0 — they all
+   convert to FC → Conv). The fix: decompose-attention's
+   prepareAttentionInput GQA arm — the [B, H_kv, S_q×ratio, D] forms
+   the reference produces (heads NOT all equal on this graph: 12Q/2KV
+   — our corpus arm took the no-prep path). The remaining ~560 convs
+   of the row ride the same LP-block unroll composition as the Slice
+   +1344 row.
 2. **The Slice +1344 row**: ours 4453 vs ref 3109 at band entry — the
    decompression/unroll slice population (batch-op-processing +
    merge-parallel-fc's slice products).
