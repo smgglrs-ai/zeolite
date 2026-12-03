@@ -404,7 +404,13 @@ fn infer_reduce_layout_info(
         .unwrap_or_default();
     let keep_dims = ctx
         .get_attr(op, "keep_dims")
-        .map(|a| matches!(a, crate::vpux::ir::Attribute::Bool(true)))
+        .map(|a| {
+            // layout_utils.cpp:43-44 — `op->getAttr(keep_dims) != nullptr`:
+            // ANY attr value (the Unit form the pass products carry, or
+            // an explicit Bool) means keep_dims
+            matches!(a, crate::vpux::ir::Attribute::Bool(true))
+                || matches!(a, crate::vpux::ir::Attribute::Unit)
+        })
         .unwrap_or(false);
     let main_order = info.get_input(0);
     if !keep_dims {

@@ -57,6 +57,7 @@ pub mod convert_precision_to_i32;
 pub mod convert_scaleshift_to_depthwise;
 pub mod convert_to_mixed_precision;
 pub mod convert_to_palletization_lut;
+pub mod convert_weights_to_i8;
 // MILE-9 DSIE: the Deq propagation ENABLER (:53 — moves the Dequantize
 // below the weight-side AffineReshape so the absorption can match)
 pub mod propagate_and_fuse_quantize_dequantize;
@@ -93,6 +94,7 @@ pub mod merge_parallel_fully_connected;
 pub mod move_permute_post_eltwise;
 pub mod optimize_reorders;
 pub mod optimize_slice_expand;
+pub mod process_asymmetric_zero_points_for_matmul;
 pub mod propagate_affine_reshape;
 pub mod propagate_mem_permute_before_op;
 pub mod propagate_mem_permute_through_eltwise;

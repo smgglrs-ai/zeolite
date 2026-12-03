@@ -1714,7 +1714,16 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
         "IE.adjust-non-zero-fake-quant",
         "dialect/IE/transforms/passes/adjust_non_zero_fake_quant.cpp (:36, default TRUE)",
     ));
-    // :38-41 — enableMatmulMixedPrecisionDecomposition defaults FALSE
+    // :38-41 — ProcessAsymmetricZeroPointsForMatmul. The passes.hpp
+    // default for enableMatmulMixedPrecisionDecomposition is FALSE, but
+    // the pass RUNS on this compile (dump-pinned, probe-ds15-lp: the
+    // ONLY member between the {Add 196 / Multiply 84 / ReduceSum 0}
+    // entry state and SplitFakeQuant's {Add 197 / Multiply 85 /
+    // ReduceSum 1} entry — the lm_head vocabulary-filter K-split is its
+    // product). MILE-15: TRANSLATED.
+    v.push(pass(
+        crate::vpux::passes::process_asymmetric_zero_points_for_matmul::ProcessAsymmetricZeroPointsForMatmulPass,
+    ));
     // MILE-8 DSIE (G, the B member): TRANSLATED — the UseConstDequant
     // arm (split_fake_quant.cpp:358-706): the weights FQ -> the
     // raw-storage const + IE.DynamicDequantize{vpux.synthetic_dyn_dequant}
@@ -1775,9 +1784,15 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
     v.push(pass(
         crate::vpux::passes::fuse_activation_ops::FuseActivationOpsPass,
     )); // :63 — the LowPrecision site (the comment sequence's own)
-    v.push(gap(
-        "IE.convert-weights-to-i8",
-        "dialect/IE/transforms/passes/convert_weights_to_i8.cpp (:67, enableConvertWeightsToU8I4 default TRUE)",
+        // :67 — MILE-15: TRANSLATED. THE lm_head Dequantize-class owner:
+        // the ProcessAsymmetricZeroPointsForMatmul product leaves the
+        // lm_head weight u8-zp128 behind a Dequantize (mixed-precision's
+        // signedness gate declines unsigned) — this pass shifts it to
+        // i8-zp0 (the reference's exit lm_head filter is
+        // !quant.uniform<i8:f16:0, {...}>, dump-pinned) so the absorption
+        // consumes it.
+    v.push(pass(
+        crate::vpux::passes::convert_weights_to_i8::ConvertWeightsToI8Pass,
     ));
     v.push(pass(
         crate::vpux::passes::convert_to_palletization_lut::ConvertToPalletizationLutPass,

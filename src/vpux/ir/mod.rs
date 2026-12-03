@@ -393,6 +393,13 @@ impl IrContext {
         self.ops[op.0 as usize].attrs.get(name)
     }
 
+    /// mlir::Operation::removeAttr — the discardable-attr removal
+    /// (e.g. IE::clearPreciseScalesZeroPoints drops the FQ's
+    /// vpux.fq_precise_* attrs so later readers recompute).
+    pub fn remove_attr(&mut self, op: OpId, name: &str) {
+        self.ops[op.0 as usize].attrs.remove(name);
+    }
+
     /// mlir::Operation::walk (pre-order): all ops in `block` and their
     /// nested regions, in program order.
     pub fn walk_block(&self, block: BlockId) -> Vec<OpId> {

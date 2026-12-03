@@ -216,7 +216,11 @@ fn calc_scale_and_zero_point(q_min: f64, q_max: f64, r_min: f64, r_max: f64) -> 
     let scale = (r_max - r_min) / (q_max - q_min);
     let min_scale = eps;
     if scale.abs() < min_scale {
-        return Some(if scale < 0.0 { (-min_scale, 0) } else { (min_scale, 0) });
+        return Some(if scale < 0.0 {
+            (-min_scale, 0)
+        } else {
+            (min_scale, 0)
+        });
     }
     // :774-777 — the (|scale| <= eps) arm is dead after the clamp arm
     // above (kept for line parity with :774)
@@ -234,7 +238,11 @@ fn calc_scale_and_zero_point(q_min: f64, q_max: f64, r_min: f64, r_max: f64) -> 
 /// the reference — a failure here); NONE_OR_EXPLICIT leaves both
 /// unchanged (the caller's zip then truncates at the shorter side,
 /// std::zip semantics).
-fn broadcast_range_vals(low: &mut Vec<f64>, high: &mut Vec<f64>, numpy: bool) -> Result<(), String> {
+fn broadcast_range_vals(
+    low: &mut Vec<f64>,
+    high: &mut Vec<f64>,
+    numpy: bool,
+) -> Result<(), String> {
     if low.len() == high.len() {
         return Ok(());
     }
@@ -266,7 +274,7 @@ fn broadcast_range_vals(low: &mut Vec<f64>, high: &mut Vec<f64>, numpy: bool) ->
 /// storage interval from (levels, isSigned), the value broadcast,
 /// then per-element calcScaleAndZeroPoint — ANY element failure fails
 /// the whole derivation.
-fn get_scales_and_zero_points(
+pub(crate) fn get_scales_and_zero_points(
     low_vals: &[f64],
     high_vals: &[f64],
     levels: i64,
@@ -355,8 +363,7 @@ fn fq_is_scalar(low_vals: &[f64], high_vals: &[f64], numpy: bool) -> bool {
     if broadcast_range_vals(&mut lows, &mut highs, numpy).is_err() {
         return false;
     }
-    lows
-        .iter()
+    lows.iter()
         .zip(&highs)
         .all(|(&l, &h)| (h - l).abs() < f64::EPSILON)
 }
@@ -371,7 +378,7 @@ fn fq_is_scalar(low_vals: &[f64], high_vals: &[f64], numpy: bool) -> bool {
 /// levels arm carries NO zp-in-storage-range check — the without-zero
 /// declines surface as calcScaleAndZeroPoint failures here.
 #[allow(clippy::too_many_arguments)]
-fn get_quantized_type(
+pub(crate) fn get_quantized_type(
     low_vals: &[f64],
     high_vals: &[f64],
     low_shape: &[i64],
@@ -758,22 +765,44 @@ impl RewritePattern for UseConstDequant {
             .set_attr(raw_const, "content_bytes", Attribute::Bytes(bytes));
 
         // :618-637 — the scales/zero-points: the precise attrs the A
-        // member stamped (the recompute fallback is the recorded gap)
+        // member stamped, with the MILE-15 recompute fallback
+        // (getScalesAndZeroPointsFromContentAttr over the OUT bounds,
+        // isSigned from the IN low bounds — the path the reference
+        // takes after ProcessAsymmetricZeroPointsForMatmul clears the
+        // precise attrs of the shifted lm_head/embed FQs)
         let (scales, zero_points): (Vec<f32>, Vec<i32>) = {
-            let s = match rw.ctx.get_attr(op, "vpux.fq_precise_scales") {
-                Some(Attribute::FloatArray(v)) => v,
-                _ => {
-                    return Err("SplitFakeQuant: the getScalesAndZeroPointsFromContentAttr \
-                         recompute fallback is not translated (no \
-                         vpux.fq_precise_scales attr) — split_fake_quant.cpp:618-637"
-                        .to_string())
+            let precise = match rw.ctx.get_attr(op, "vpux.fq_precise_scales") {
+                Some(Attribute::FloatArray(v)) => Some(v.clone()),
+                _ => None,
+            };
+            match precise {
+                Some(s) => {
+                    let z = match rw.ctx.get_attr(op, "vpux.fq_precise_zero_points") {
+                        Some(Attribute::IntArray(v)) => v.iter().map(|&v| v as i32).collect(),
+                        _ => vec![0; s.len()],
+                    };
+                    (s.iter().map(|&v| v as f32).collect(), z)
                 }
-            };
-            let z = match rw.ctx.get_attr(op, "vpux.fq_precise_zero_points") {
-                Some(Attribute::IntArray(v)) => v.iter().map(|&v| v as i32).collect(),
-                _ => vec![0; s.len()],
-            };
-            (s.iter().map(|&v| v as f32).collect(), z)
+                None => {
+                    let fallback_signed = in_low_vals.iter().any(|&v| v < 0.0);
+                    let Some((d_scales, d_zps)) = get_scales_and_zero_points(
+                        &out_low_vals,
+                        &out_high_vals,
+                        levels,
+                        fallback_signed,
+                        numpy,
+                    ) else {
+                        return Err("SplitFakeQuant: the getScalesAndZeroPointsFromContentAttr \
+                             recompute over the out bounds failed (a range-without-zero or \
+                             degenerate out bound) — split_fake_quant.cpp:618-637"
+                            .to_string());
+                    };
+                    (
+                        d_scales.iter().map(|&s| s as f32).collect(),
+                        d_zps.iter().map(|&z| z as i32).collect(),
+                    )
+                }
+            }
         };
         if scales.len() != zero_points.len() {
             return Ok(false);
