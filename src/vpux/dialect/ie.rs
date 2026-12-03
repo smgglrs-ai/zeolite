@@ -184,6 +184,245 @@ pub fn clone_matmul(
 /// left-1-padding; batch dims broadcast elementwise; output = batch ++
 /// [M, N]. The 1D squeeze-backs (vector-matrix drops the M axis,
 /// matrix-vector drops N, [M]x[M]→[1]) follow the same doc.
+// ---------------------------------------------------------------------------
+// IE/utils/matmul.cpp — the grouped-matmul cost model (MILE-12: the
+// enable-grouped-matmul TRUE flip needs it; dump-first pinned on the
+// DeepSeek genai walk — the 56 shrunk GQA matmuls hit BOTH call sites).
+// ---------------------------------------------------------------------------
+
+/// The NPU4000 DefaultHW resources (the module config the reference
+/// compile carries — pinned from the reference's own module dump,
+/// probe-ds12-dumpstats-b: `config.Resources 1 of @NCE` with
+/// `MemoryResource 1571840 bytes of @CMX_NN` and the ReservedMemory
+/// modules 16+512+1024+512+82944+15360; `ExecutorResource 1 of @DPU`).
+pub const NPU4000_TOTAL_CMX_BYTES: i64 = 1571840 - (16 + 512 + 1024 + 512 + 82944 + 15360);
+/// getTileExecutor(module)->getCount() — the NCE tile count (1 on the
+/// NPU4000 DefaultHW dump).
+pub const NPU4000_TILE_COUNT: i64 = 1;
+
+/// VPU::NCEInvariant::VPU_CHANNEL_ALIGNMENT (VPUIP/interfaces/
+/// nce_invariant.hpp) + NCEInvariant::getAlignment (float types -> 16).
+const VPU_CHANNEL_ALIGNMENT: i64 = 16;
+/// VPU::NCEInvariant::VPU_DIMENSION_LIMIT.
+const VPU_DIMENSION_LIMIT: i64 = 8192;
+/// VPUIP::NCEInvariant::WEIGHT_TABLE_NUM_ELEMENTS_PER_OC (:26).
+const WEIGHT_TABLE_NUM_ELEMENTS_PER_OC: i64 = 4;
+/// arch37xx::DPU_MAX_KERNEL_SIZE = 11 (NPU37XX/dialect/config/
+/// constraints.hpp:20 — NPU40XX's initializer reuses it,
+/// NPU40XX/dialect/config/constraints_initializer.cpp:26).
+const DPU_MAX_KERNEL_SIZE: i64 = 11;
+
+/// predictElemTypeSizeInBits (IE/utils/matmul.cpp:26-33): float types
+/// count as FP16 (the ConvertPrecisionToFP assumption).
+fn predict_elem_type_size_in_bits(elem: ElemType) -> i64 {
+    match elem {
+        ElemType::F32 | ElemType::F64 | ElemType::F16 | ElemType::BF16 => 16,
+        _ => (elem.bit_width() as i64).max(1),
+    }
+}
+
+/// The 3D matmul shapes ([B, H, IC] / [B, IC, OC]) — strip the leading
+/// dim of a rank>3 shape, folding it into B (matmul.cpp:175-182).
+fn to_3d(shape: &[i64]) -> Vec<i64> {
+    if shape.len() > 3 {
+        let mut s = shape[1..].to_vec();
+        s[0] *= shape[0];
+        s
+    } else {
+        shape.to_vec()
+    }
+}
+
+/// getExpandedCMXUsagePerGroup (IE/utils/matmul.cpp:36-82): the
+/// post-expand-activation-channels CMX estimate per group.
+fn get_expanded_cmx_usage_per_group(
+    ctx: &IrContext,
+    op: OpId,
+    input1_3d: &[i64],
+    input2_3d: &[i64],
+) -> i64 {
+    let ta = matmul_transpose_a(ctx, op);
+    let tb = matmul_transpose_b(ctx, op);
+    // Dims3D::Act = B(0), H(1), IC(2); Filter = B(0), IC(1), OC(2)
+    let sizeof_ic = input1_3d[if ta { 1 } else { 2 }];
+    let sizeof_oc = input2_3d[if tb { 1 } else { 2 }];
+    let input1_elem = ctx.value(ctx.op(op).operands[0]).ty.elem_type;
+    let output_elem = ctx.value(ctx.op(op).results[0]).ty.elem_type;
+    let input2_elem = ctx.value(ctx.op(op).operands[1]).ty.elem_type;
+    let size_of_ice =
+        (sizeof_ic + VPU_CHANNEL_ALIGNMENT - 1) / VPU_CHANNEL_ALIGNMENT * VPU_CHANNEL_ALIGNMENT;
+    let total1: i64 = input1_3d.iter().product();
+    let input1_size_bits = total1 * predict_elem_type_size_in_bits(input1_elem) * size_of_ice
+        / sizeof_ic
+        / input1_3d[0];
+    let input1_size_bytes = input1_size_bits / 8;
+    let size_of_oce =
+        (sizeof_oc + VPU_CHANNEL_ALIGNMENT - 1) / VPU_CHANNEL_ALIGNMENT * VPU_CHANNEL_ALIGNMENT;
+    let input2_size_bits = size_of_ice * size_of_oce * predict_elem_type_size_in_bits(input2_elem);
+    let input2_size_bytes = input2_size_bits / 8;
+    let size_h = if ta { input1_3d[2] } else { input1_3d[1] };
+    let output_size_bits = size_h * size_of_oce * predict_elem_type_size_in_bits(output_elem);
+    let output_size_bytes = output_size_bits / 8;
+    let weight_table_size_bytes = size_of_oce * WEIGHT_TABLE_NUM_ELEMENTS_PER_OC * 4;
+    input1_size_bytes + input2_size_bytes + output_size_bytes + weight_table_size_bytes
+}
+
+/// isGroupBiggerThanTileCount (IE/utils/matmul.cpp:84-93) — E-153097: a
+/// batch equal to the tile count at least fits CMX.
+fn is_group_bigger_than_tile_count(input_shape: &[i64]) -> bool {
+    let num_of_tiles = NPU4000_TILE_COUNT;
+    let batch_size = if input_shape.len() == 3 {
+        input_shape[0]
+    } else {
+        input_shape[1] * input_shape[0]
+    };
+    if num_of_tiles == 3 {
+        batch_size > num_of_tiles
+    } else {
+        batch_size >= num_of_tiles
+    }
+}
+
+/// isMatmulSoftmaxMatmulAndNotAligned (IE/utils/matmul.cpp:95-143): a
+/// Matmul<-Softmax<-Matmul sandwich whose concat-of-matmuls producer is
+/// misaligned with a small batch (the unroll-preference arm).
+fn is_matmul_softmax_matmul_and_not_aligned(ctx: &IrContext, op: OpId) -> bool {
+    let od = ctx.op(op);
+    // :99-105 — a softmax producer on either input
+    let mut softmax = None;
+    for &inp in &[od.operands[0], od.operands[1]] {
+        if let Some(def) = ctx.defining_op(inp) {
+            if ctx.op(def).name == OpName::new("IE", "SoftMax") {
+                softmax = Some(def);
+                break;
+            }
+        }
+    }
+    let Some(softmax) = softmax else {
+        return false;
+    };
+    // :107-118 — walk the softmax input's view-like single-use producers
+    // to a Concat
+    let mut producer = ctx.defining_op(ctx.op(softmax).operands[0]);
+    let mut concat = None;
+    while let Some(p) = producer {
+        let n = ctx.op(p).name.to_string();
+        let is_view_like = n.starts_with("IE.Reshape")
+            || n.starts_with("IE.AffineReshape")
+            || n.starts_with("IE.ShapeCast")
+            || n.starts_with("IE.Transpose")
+            || n.starts_with("IE.PermuteCast")
+            || n.starts_with("IE.View")
+            || n.starts_with("IE.squeeze")
+            || n.starts_with("IE.Unsqueeze");
+        if !is_view_like
+            || ctx.op(p).results.is_empty()
+            || ctx.value(ctx.op(p).results[0]).uses.len() != 1
+        {
+            break;
+        }
+        let next = ctx
+            .op(p)
+            .operands
+            .first()
+            .copied()
+            .and_then(|v| ctx.defining_op(v));
+        if let Some(n) = next {
+            if ctx.op(n).name == OpName::new("IE", "Concat") {
+                concat = Some(n);
+                break;
+            }
+        }
+        producer = next;
+    }
+    let Some(concat) = concat else {
+        return false;
+    };
+    // :123-126 — all the concat's inputs are matmuls
+    let all_inputs_are_matmul = ctx.op(concat).operands.iter().all(|&v| {
+        ctx.defining_op(v)
+            .map(|d| ctx.op(d).name == MATMUL())
+            .unwrap_or(false)
+    });
+    // :128-136 — the channel alignment check
+    let input2 = od.operands[1];
+    let input2_dims = ctx.value(input2).ty.shape.raw().to_vec();
+    let input2_rank = input2_dims.len();
+    let input_channel_dim = input2_dims[if tb_idx(ctx, op) {
+        input2_rank - 1
+    } else {
+        input2_rank - 2
+    }];
+    let output_channel_dim = input2_dims[if tb_idx(ctx, op) {
+        input2_rank - 2
+    } else {
+        input2_rank - 1
+    }];
+    let is_aligned = input_channel_dim % VPU_CHANNEL_ALIGNMENT == 0
+        && output_channel_dim % VPU_CHANNEL_ALIGNMENT == 0;
+    // :138-140 — small batch + misaligned + concat-of-matmuls
+    const BATCH_SIZE_TO_UNROLL: i64 = 10;
+    !is_aligned && input2_dims[input2_rank - 3] < BATCH_SIZE_TO_UNROLL && all_inputs_are_matmul
+}
+
+fn tb_idx(ctx: &IrContext, op: OpId) -> bool {
+    matmul_transpose_b(ctx, op)
+}
+
+/// isGroupedMatMulBeneficial (IE/utils/matmul.cpp:169-215) — "does single
+/// group (2D MatMul) fit into CMX" + the small-output and tile-count
+/// preferences.
+pub fn is_grouped_matmul_beneficial(
+    ctx: &IrContext,
+    op: OpId,
+    input1_shape: &[i64],
+    input2_shape: &[i64],
+) -> bool {
+    let input1_3d = to_3d(input1_shape);
+    let input2_3d = to_3d(input2_shape);
+    let expanded_cmx_usage_per_group =
+        get_expanded_cmx_usage_per_group(ctx, op, &input1_3d, &input2_3d);
+    if is_matmul_softmax_matmul_and_not_aligned(ctx, op) {
+        return false;
+    }
+    // EnsureNCEOpsSizeRequirements: IC out of the NCE dimension limit
+    if input1_3d[2] > VPU_DIMENSION_LIMIT {
+        return false;
+    }
+    // NCEMatMulOp requires the same G on both sides
+    if input1_3d[0] != input2_3d[0] {
+        return false;
+    }
+    // avoid expensive spills when the per-group output is large (#E154850)
+    let out_shape = ctx.value(ctx.op(op).results[0]).ty.shape.raw().to_vec();
+    let output_size: i64 = out_shape.iter().product::<i64>() * 2; // float16Size
+    const PER_GROUP_OUTPUT_SIZE_LIMIT: i64 = 200_000;
+    let small_output_size = output_size / input1_3d[0] < PER_GROUP_OUTPUT_SIZE_LIMIT;
+    let safety_factor = 0.9;
+    let fit_into_cmx = input1_3d[0] == 1
+        || (expanded_cmx_usage_per_group as f64) < NPU4000_TOTAL_CMX_BYTES as f64 * safety_factor;
+    let group_bigger_than_tiles = is_group_bigger_than_tile_count(input1_shape);
+    fit_into_cmx && small_output_size && group_bigger_than_tiles
+}
+
+/// isGroupedMatMulBeneficialToGroupConv (IE/utils/matmul.cpp:145-167).
+pub fn is_grouped_matmul_beneficial_to_group_conv(
+    ctx: &IrContext,
+    op: OpId,
+    input1_shape: &[i64],
+    input2_shape: &[i64],
+) -> bool {
+    let input1_3d = to_3d(input1_shape);
+    let input2_3d = to_3d(input2_shape);
+    let tb = matmul_transpose_b(ctx, op);
+    let input_channel = if tb { input2_3d[1] } else { input2_3d[2] };
+    let output_channel = if tb { input2_3d[2] } else { input2_3d[1] };
+    input1_3d[0] >= VPU_CHANNEL_ALIGNMENT
+        && input2_3d[0] >= VPU_CHANNEL_ALIGNMENT
+        && input_channel <= DPU_MAX_KERNEL_SIZE
+        && output_channel == 1
+}
+
 pub fn matmul_result_shape(s1: &[i64], s2: &[i64], ta: bool, tb: bool) -> Vec<i64> {
     let a_was_1d = s1.len() == 1;
     let b_was_1d = s2.len() == 1;

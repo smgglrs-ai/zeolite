@@ -4973,6 +4973,53 @@ impl Pass for CanonicalizerPass {
 
 #[cfg(test)]
 mod tests {
+    /// MILE-12: the 2D tb=false MatMul normalizes (TransposeInputs
+    /// materializes the input_2 transpose, tb:=true) then converts to
+    /// IE.FullyConnected (UseFullyConnected) — the canonicalizer pair
+    /// the reference runs at every canonicalizer site
+    #[test]
+    fn mm_2d_tb_false_becomes_fc() {
+        use crate::vpux::ir::types::{DimsOrder, ElemType, MemoryKind, NdType, Shape};
+        use crate::vpux::ir::{OpBuilder, OpName};
+        let mut ctx = IrContext::default();
+        let mb = ctx.module_block();
+        fn f32t(s: Vec<i64>) -> NdType {
+            let rank = s.len();
+            NdType::new(
+                Shape(s),
+                DimsOrder::from_num_dims(rank),
+                ElemType::F32,
+                MemoryKind::DDR,
+            )
+        }
+        let mut b = OpBuilder::new(&mut ctx);
+        let (_f, body) = b.create_with_body(OpName::new("func", "func"), vec![], vec![], mb);
+        let arg = ctx.add_block_arg(body, f32t(vec![1, 1536]));
+        let w = ctx.add_block_arg(body, f32t(vec![1536, 1536]));
+        let mut b = OpBuilder::new(&mut ctx);
+        let mm = b.create(
+            OpName::new("IE", "MatMul"),
+            vec![arg, w],
+            vec![f32t(vec![1, 1536])],
+            body,
+        );
+        b.ctx().set_attr(mm, "transpose_a", Attribute::Bool(false));
+        b.ctx().set_attr(mm, "transpose_b", Attribute::Bool(false));
+        let mmv = b.ctx().op(mm).results[0];
+        let _ret = b.create(OpName::new("func", "return"), vec![mmv], vec![], body);
+        CanonicalizerPass
+            .run(&mut ctx, &PassContext::default())
+            .unwrap();
+        let mut names = std::collections::BTreeMap::new();
+        for op in ctx.walk_block(body) {
+            *names.entry(ctx.op(op).name.to_string()).or_insert(0) += 1;
+        }
+        println!("{names:?}");
+        assert!(
+            names.contains_key("IE.FullyConnected"),
+            "expected FC, got {names:?}"
+        );
+    }
     use super::*;
     use crate::vpux::ir::types::{ElemType, MemoryKind, NdType, Shape};
     use crate::vpux::ir::OpBuilder;

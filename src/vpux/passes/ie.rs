@@ -23,10 +23,14 @@ use crate::vpux::passes::{Pass, PassContext, PassError, UntranslatedPass};
 
 /// The IE pipeline options with the NPU40XX DefaultHW values.
 ///
-/// - `enable_grouped_matmul` = false — the .td default
-///   (IE/passes.td:6186-6190 Option "enableGroupedMatMul" default "false");
-///   NPU40XX's setupOptionsCommon does NOT overwrite it (only NPU37XX
-///   pins it explicitly false, NPU37XX/dialect_pipeline_strategy.cpp:45).
+/// - `enable_grouped_matmul` = TRUE — the NPU40XX option
+///   (NPU40XX/core/pipelines_options.hpp:34-36, llvm::cl::init(true)),
+///   copied into IE::TransformOptions/LowPrecisionOptions/
+///   AttentionProcessingOptions by matchAndCopyOptionValuesFrom
+///   (passes.hpp:436-439); the IE/passes.td "false" default is
+///   overridden. MILE-12 dump-first: the reference's ILP-entry carries
+///   CollapseBatch's Reshape+FC products on the 198 weight matmuls
+///   (probe-ds12-ilp-b), which only run under this option.
 /// - `force_attention_decomposition` = true — NPU40XX has no native SDPA
 ///   (NPU40XX/dialect_pipeline_strategy.cpp:46-47).
 pub struct IEPipelineOptions {
@@ -42,7 +46,7 @@ pub struct IEPipelineOptions {
 impl Default for IEPipelineOptions {
     fn default() -> Self {
         IEPipelineOptions {
-            enable_grouped_matmul: false,
+            enable_grouped_matmul: true,
             force_attention_decomposition: true,
             enable_convert_fc_to_conv: true,
         }
@@ -260,6 +264,315 @@ fn softmax_to_4d(rw: &mut PatternRewriter, op: OpId) -> Result<bool, String> {
     Ok(true)
 }
 
+/// reshape_matmul_inputs.cpp:107-148 `TransposeInputs` (the RMMI walker,
+/// NOT the canonicalizer's same-named pattern) — normalize tb=false
+/// matmuls to tb=true by materializing an explicit Transpose on the
+/// non-transposed side, clearing both flags on the clone.
+fn rmmi_transpose_inputs(rw: &mut PatternRewriter, op: OpId) -> Result<bool, String> {
+    // :111-113 — only the tb=false form (isMatmulWithRHSTransposition)
+    if ie::matmul_transpose_a(rw.ctx, op) || ie::matmul_transpose_b(rw.ctx, op) {
+        return Ok(false);
+    }
+    // :115-126 — the swap-last-two order per input rank (rank < 2 has
+    // none: the walker declines)
+    let swapped_order = |rank: usize| -> Option<Vec<i64>> {
+        if rank < 2 {
+            return None;
+        }
+        let mut perm: Vec<i64> = (0..rank as i64).collect();
+        perm.swap(rank - 1, rank - 2);
+        Some(perm)
+    };
+    let od = rw.ctx.op(op);
+    let (input1, input2) = (od.operands[0], od.operands[1]);
+    // :128-140 getInput(!transposeA, input1, "input_1"): ta=false → keep
+    // (the isTranspose arg is TRUE); ta=true → transpose the un-do
+    let input1 = if ie::matmul_transpose_a(rw.ctx, op) {
+        let rank = rw.ctx.value(input1).ty.shape.rank();
+        let Some(perm) = swapped_order(rank) else {
+            return Ok(false);
+        };
+        ie::create_transpose(rw, op, input1, perm)
+    } else {
+        input1
+    };
+    // :141-144 getInput(transposeB, input2, "input_2"): tb=false (the
+    // only form reaching here) → transpose
+    let rank = rw.ctx.value(input2).ty.shape.rank();
+    let Some(perm) = swapped_order(rank) else {
+        return Ok(false);
+    };
+    let input2 = ie::create_transpose(rw, op, input2, perm);
+    // :146-148 — cloneMatMulOp(ta=false, tb=true) replaces the op
+    let new_mm = ie::clone_matmul(rw, op, input1, input2, Some(false), Some(true));
+    let out = rw.ctx.op(new_mm).results[0];
+    rw.replace_op(op, &[out]);
+    Ok(true)
+}
+
+/// appendLoc(value.getLoc(), suffix) — the value's loc is its defining
+/// op's loc (block args have none on this substrate).
+fn value_loc(ctx: &IrContext, v: ValueId, suffix: &str) -> String {
+    let base = ctx
+        .defining_op(v)
+        .and_then(|d| ctx.op(d).loc.clone())
+        .unwrap_or_default();
+    ie::append_loc_str(&base, suffix)
+}
+
+/// reshape_matmul_inputs.cpp:150-218 `CollapseBatch` — a tb=true MatMul
+/// with a unit RHS batch and identity orders becomes
+/// Reshape+FullyConnected+Reshape (the [1,1,C]x[K,C] LLM weight form:
+/// newLhs [lhsBatch, C], the FC, reshape back to the original output).
+fn collapse_batch(rw: &mut PatternRewriter, op: OpId) -> Result<bool, String> {
+    // :151-153
+    if ie::matmul_transpose_a(rw.ctx, op) || !ie::matmul_transpose_b(rw.ctx, op) {
+        return Ok(false);
+    }
+    let od = rw.ctx.op(op);
+    let (lhs, rhs, out) = (od.operands[0], od.operands[1], od.results[0]);
+    let lhs_shape = rw.ctx.value(lhs).ty.shape.raw().to_vec();
+    let rhs_shape = rw.ctx.value(rhs).ty.shape.raw().to_vec();
+    let out_shape = rw.ctx.value(out).ty.shape.raw().to_vec();
+    // :188-190 — the RHS batch (every dim before the last two) must be 1
+    let rhs_batch: i64 = rhs_shape[..rhs_shape.len() - 2].iter().product();
+    if rhs_batch != 1 {
+        return Ok(false);
+    }
+    // :191-199 — identity orders on all three
+    let identity = |v: ValueId| rw.ctx.value(v).ty.order.is_identity();
+    if !identity(lhs) || !identity(rhs) || !identity(out) {
+        return Ok(false);
+    }
+    // :200-202 — newLhsShape = {lhsBatch, lhsShape.back()}
+    let lhs_batch: i64 = lhs_shape[..lhs_shape.len() - 1].iter().product();
+    let rhs_rank = rhs_shape.len();
+    let new_lhs_shape = vec![lhs_batch, *lhs_shape.last().unwrap()];
+    let new_rhs_shape = vec![rhs_shape[rhs_rank - 2], rhs_shape[rhs_rank - 1]];
+    // :204-213 — createOrFold reshapes + FullyConnectedOp + reshape_out
+    let pos = crate::vpux::ir::InsertPos::Before(op);
+    let reshape_lhs = ie::create_or_fold_reshape(
+        rw.ctx,
+        pos,
+        &value_loc(rw.ctx, lhs, "reshape_lhs"),
+        lhs,
+        new_lhs_shape,
+    );
+    let reshape_rhs = ie::create_or_fold_reshape(
+        rw.ctx,
+        pos,
+        &value_loc(rw.ctx, rhs, "reshape_rhs"),
+        rhs,
+        new_rhs_shape,
+    );
+    let fc_out_ty = crate::vpux::dialect::ie::retyped(
+        vec![lhs_batch, rhs_shape[rhs_rank - 2]],
+        rw.ctx.value(lhs).ty.elem_type,
+    );
+    let fc = rw.create_before(
+        op,
+        ie::FULLY_CONNECTED(),
+        vec![reshape_lhs, reshape_rhs],
+        vec![fc_out_ty],
+    );
+    rw.ctx.op_mut(fc).loc = Some(rw.ctx.op(op).loc.clone().unwrap_or_default());
+    let fc_out = rw.ctx.op(fc).results[0];
+    let reshape_out = ie::create_or_fold_reshape(
+        rw.ctx,
+        pos,
+        &value_loc(rw.ctx, out, "reshape_out"),
+        fc_out,
+        out_shape,
+    );
+    rw.replace_op(op, &[reshape_out]);
+    Ok(true)
+}
+
+/// reshape_matmul_inputs.cpp:220-338 `To4D` — flatten a MatMul's batch
+/// dims to the 4D [1, batch, rows, cols] form (with the broadcast-expand
+/// guard when the two operands' batch dims mismatch).
+fn to_4d(rw: &mut PatternRewriter, op: OpId) -> Result<bool, String> {
+    let od = rw.ctx.op(op);
+    let (lhs, rhs, out) = (od.operands[0], od.operands[1], od.results[0]);
+    let lhs_shape = rw.ctx.value(lhs).ty.shape.raw().to_vec();
+    let rhs_shape = rw.ctx.value(rhs).ty.shape.raw().to_vec();
+    let out_shape = rw.ctx.value(out).ty.shape.raw().to_vec();
+    let (lhs_rank, rhs_rank, out_rank) = (lhs_shape.len(), rhs_shape.len(), out_shape.len());
+    // :238-240 — already the 4D unit-N form
+    if lhs_rank == 4 && rhs_rank == 4 && out_rank == 4 && out_shape[0] == 1 {
+        return Ok(false);
+    }
+    // :241-243
+    if lhs_rank < 2 || rhs_rank < 2 {
+        return Ok(false);
+    }
+    // :244-250 — identity orders
+    let identity = |v: ValueId| rw.ctx.value(v).ty.order.is_identity();
+    if !identity(lhs) || !identity(rhs) || !identity(out) {
+        return Ok(false);
+    }
+    // :262-288 — the broadcast-expand guard: flattening is safe when the
+    // per-dim batch sizes match or one side's batch product is 1
+    let num_batch_lhs = lhs_rank - 2;
+    let num_batch_rhs = rhs_rank - 2;
+    let max_batch_dims = num_batch_lhs.max(num_batch_rhs);
+    let aligned = |shape: &[i64], num_batch: usize, i: usize| -> i64 {
+        if i >= max_batch_dims.saturating_sub(num_batch) {
+            shape[i - (max_batch_dims - num_batch)]
+        } else {
+            1
+        }
+    };
+    let mut need_broadcast = false;
+    if num_batch_lhs > 0 && num_batch_rhs > 0 {
+        let lhs_batch_product: i64 = lhs_shape[..lhs_rank - 2].iter().product();
+        let rhs_batch_product: i64 = rhs_shape[..rhs_rank - 2].iter().product();
+        if lhs_batch_product != 1 && rhs_batch_product != 1 {
+            for i in 0..max_batch_dims {
+                let (l, r) = (
+                    aligned(&lhs_shape, num_batch_lhs, i),
+                    aligned(&rhs_shape, num_batch_rhs, i),
+                );
+                if l != r {
+                    if l != 1 && r != 1 {
+                        return Ok(false); // not broadcastable
+                    }
+                    need_broadcast = true;
+                }
+            }
+        }
+    }
+    let pos = crate::vpux::ir::InsertPos::Before(op);
+    let (mut lhs_val, mut rhs_val) = (lhs, rhs);
+    if need_broadcast {
+        // :290-316 — broadcast both operands to the merged batch shape
+        let b: Vec<i64> = (0..max_batch_dims)
+            .map(|i| {
+                aligned(&lhs_shape, num_batch_lhs, i).max(aligned(&rhs_shape, num_batch_rhs, i))
+            })
+            .collect();
+        let mk = |batch: &[i64], rows: i64, cols: i64| -> Vec<i64> {
+            let mut s = batch.to_vec();
+            s.push(rows);
+            s.push(cols);
+            s
+        };
+        let lhs_target = mk(&b, lhs_shape[lhs_rank - 2], lhs_shape[lhs_rank - 1]);
+        let rhs_target = mk(&b, rhs_shape[rhs_rank - 2], rhs_shape[rhs_rank - 1]);
+        if lhs_shape != lhs_target {
+            lhs_val = create_broadcast_value(
+                rw,
+                op,
+                lhs,
+                &lhs_target,
+                &value_loc(rw.ctx, lhs, "broadcast_lhs"),
+            )?;
+        }
+        if rhs_shape != rhs_target {
+            rhs_val = create_broadcast_value(
+                rw,
+                op,
+                rhs,
+                &rhs_target,
+                &value_loc(rw.ctx, rhs, "broadcast_rhs"),
+            )?;
+        }
+    }
+    // :318-338 — the 4D flatten + cloneMatMulOp + reshape_out
+    let broad_lhs = rw.ctx.value(lhs_val).ty.shape.raw().to_vec();
+    let broad_rhs = rw.ctx.value(rhs_val).ty.shape.raw().to_vec();
+    let lhs_batch: i64 = broad_lhs[..broad_lhs.len() - 2].iter().product();
+    let rhs_batch: i64 = broad_rhs[..broad_rhs.len() - 2].iter().product();
+    let new_lhs_shape = vec![
+        1,
+        lhs_batch,
+        broad_lhs[broad_lhs.len() - 2],
+        broad_lhs[broad_lhs.len() - 1],
+    ];
+    let new_rhs_shape = vec![
+        1,
+        rhs_batch,
+        broad_rhs[broad_rhs.len() - 2],
+        broad_rhs[broad_rhs.len() - 1],
+    ];
+    let reshape_lhs = ie::create_or_fold_reshape(
+        rw.ctx,
+        pos,
+        &value_loc(rw.ctx, lhs, "reshape_lhs"),
+        lhs_val,
+        new_lhs_shape,
+    );
+    let reshape_rhs = ie::create_or_fold_reshape(
+        rw.ctx,
+        pos,
+        &value_loc(rw.ctx, rhs, "reshape_rhs"),
+        rhs_val,
+        new_rhs_shape,
+    );
+    let new_mm = ie::clone_matmul(rw, op, reshape_lhs, reshape_rhs, None, None);
+    let new_out = rw.ctx.op(new_mm).results[0];
+    let reshape_out = ie::create_or_fold_reshape(
+        rw.ctx,
+        pos,
+        &value_loc(rw.ctx, out, "reshape_out"),
+        new_out,
+        out_shape,
+    );
+    rw.replace_op(op, &[reshape_out]);
+    Ok(true)
+}
+
+/// IE::createBroadcast (utils/broadcast.cpp) — the NUMPY-mode Broadcast
+/// with a shape-value const operand (the To4D broadcast-expand arm).
+fn create_broadcast_value(
+    rw: &mut PatternRewriter,
+    anchor: OpId,
+    input: ValueId,
+    target: &[i64],
+    loc: &str,
+) -> Result<ValueId, String> {
+    let in_ty = rw.ctx.value(input).ty.clone();
+    let out_ty = crate::vpux::dialect::ie::retyped(target.to_vec(), in_ty.elem_type);
+    // the shape const: i64-typed with i32 storage (the substrate's
+    // pinned narrow-storage form, cf. decompose_attention's
+    // create_i32_shape_const)
+    let shape_ty = crate::vpux::ir::types::NdType::new(
+        crate::vpux::ir::types::Shape(vec![target.len() as i64]),
+        crate::vpux::ir::types::DimsOrder::from_num_dims(1),
+        crate::vpux::ir::types::ElemType::I64,
+        crate::vpux::ir::types::MemoryKind::DDR,
+    );
+    let bytes: Vec<u8> = target
+        .iter()
+        .flat_map(|v| (*v as i32).to_le_bytes())
+        .collect();
+    let cst = rw.create_before(
+        anchor,
+        OpName::new("const", "Declare"),
+        vec![],
+        vec![shape_ty],
+    );
+    rw.ctx.op_mut(cst).loc = Some(loc.to_string());
+    rw.ctx.set_attr(
+        cst,
+        "content",
+        Attribute::Opaque(format!("Content(Content({} bytes @ 0))", bytes.len())),
+    );
+    rw.ctx
+        .set_attr(cst, "content_bytes", Attribute::Bytes(bytes));
+    let shape_val = rw.ctx.op(cst).results[0];
+    let b = rw.create_before(
+        anchor,
+        OpName::new("IE", "Broadcast"),
+        vec![input, shape_val],
+        vec![out_ty],
+    );
+    rw.ctx.op_mut(b).loc = Some(loc.to_string());
+    rw.ctx
+        .set_attr(b, "mode", Attribute::Opaque("NUMPY".into()));
+    Ok(rw.ctx.op(b).results[0])
+}
+
 /// reshape_matmul_inputs.cpp:408-443 `ReshapeMatMulInputsPass` —
 /// walk(InputsTo2D); the TransposeInputs/CollapseBatch/To4D trio runs
 /// only under enableGroupedMatMul (false on NPU40XX DefaultHW); then
@@ -289,14 +602,51 @@ impl Pass for ReshapeMatMulInputsPass {
                     message: e,
                 })?;
             }
+            // :436-440 — the enableGroupedMatMul trio. MILE-12: the NPU40XX
+            // DefaultHW carries enable-grouped-matmul TRUE (NPU40XX/core/
+            // pipelines_options.hpp:34-36 llvm::cl::init(true), copied into
+            // IE::TransformOptions by matchAndCopyOptionValuesFrom —
+            // passes.hpp:436-439; the .td default false is OVERRIDDEN);
+            // dump-proven by probe-ds12-ilp-b: the reference's 198 weight
+            // MatMuls ([1,1,1536]x[1536,1536] {transpose_b}) enter the ILP
+            // executor as Reshape+FullyConnected+Reshape — CollapseBatch's
+            // exact product (:150-218). This is the Slice +1344 row's root
+            // cause: with the option false, ours kept them IE.MatMul into
+            // batch-op-processing, whose MatMulInputsTo2d unrolled them.
             if self.enable_grouped_matmul {
-                return Err(PassError {
-                    pass: "IE.reshape-matmul-inputs",
-                    message: "TransposeInputs/CollapseBatch/To4D (grouped-matmul path, \
-                              reshape_matmul_inputs.cpp:100-340) not translated — not on the \
-                              NPU40XX default-hw path (enableGroupedMatMul=false)"
-                        .to_string(),
-                });
+                let ops = module.walk_block(body);
+                for op in ops {
+                    if !ie::is(module, op, &ie::MATMUL()) {
+                        continue;
+                    }
+                    let mut rw = PatternRewriter::new(module);
+                    rmmi_transpose_inputs(&mut rw, op).map_err(|e| PassError {
+                        pass: "IE.reshape-matmul-inputs",
+                        message: e,
+                    })?;
+                }
+                let ops = module.walk_block(body);
+                for op in ops {
+                    if !ie::is(module, op, &ie::MATMUL()) {
+                        continue;
+                    }
+                    let mut rw = PatternRewriter::new(module);
+                    collapse_batch(&mut rw, op).map_err(|e| PassError {
+                        pass: "IE.reshape-matmul-inputs",
+                        message: e,
+                    })?;
+                }
+                let ops = module.walk_block(body);
+                for op in ops {
+                    if !ie::is(module, op, &ie::MATMUL()) {
+                        continue;
+                    }
+                    let mut rw = PatternRewriter::new(module);
+                    to_4d(&mut rw, op).map_err(|e| PassError {
+                        pass: "IE.reshape-matmul-inputs",
+                        message: e,
+                    })?;
+                }
             }
             let ops = module.walk_block(body);
             for op in ops {
@@ -669,6 +1019,30 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
     ));
     // :210-212 — ReduceNumTilesForSmallModels
     v.push(gap("IE.reduce-num-tiles-for-small-models", "dialect/IE/transforms/passes/reduce_num_tiles_for_small_models.cpp (needs config::ResourcesOp — wave-5 init)"));
+    // :219-224 — the arch37xx InitialLowPrecisionTransformations pipeline
+    // (NPU37XX/dialect/IE/transforms/pipelines.cpp:19-41), MILE-12: the
+    // walk previously ran ONLY the executor (member 11's single row);
+    // the pipeline's OTHER members are now pinned in order. THE LEAD
+    // MEMBER is RMMI with enableGroupedMatMul=true — its CollapseBatch
+    // walker converts the 198 [1,1,C]x[K,C] weight matmuls to
+    // Reshape+FullyConnected+Reshape BEFORE the executor (dump-proven,
+    // probe-ds12-ilp-b), which keeps them out of batch-op-processing's
+    // MatMul unroll (the Slice +1344 row's owner).
+    v.push(pass(ReshapeMatMulInputsPass {
+        enable_grouped_matmul: options.enable_grouped_matmul,
+    }));
+    v.push(gap(
+        "IE.convert-scalar-to-tensor",
+        "dialect/IE/transforms/passes/convert_scalar_to_tensor.cpp (ILP:3)",
+    ));
+    v.push(gap(
+        "IE.qdq-optimization-aggressive",
+        "dialect/IE/transforms/passes/qdq_optimization_aggressive.cpp (ILP:4)",
+    ));
+    v.push(gap(
+        "IE.consolidate-nf4-weights-pattern",
+        "dialect/IE/transforms/passes/consolidate_nf4_weights_pattern.cpp (ILP:5)",
+    ));
     // :219-224
     // :219-224 — MILE-5 DSIE (A, THE ROOT OWNER): TRANSLATED — the
     // rewriter executor whose arch37xx strategy registers the three
@@ -685,6 +1059,36 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
     v.push(pass(
         crate::vpux::passes::initial_low_precision_transformations::InitialLowPrecisionTransformationsPipelineRewriterExecutorPass,
     ));
+    // ILP:7-12 — the executor's tail members (arch37xx
+    // buildInitialLowPrecisionTransformationsPipeline :30-40)
+    for (id, cite) in [
+        (
+            "IE.fuse-input-scale-shift",
+            "dialect/IE/transforms/passes/fuse_input_scale_shift.cpp",
+        ),
+        (
+            "IE.convert-minmax-to-clamp",
+            "dialect/IE/transforms/passes/convert_minmax_to_clamp.cpp",
+        ),
+        (
+            "IE.fold-activation-before-fq",
+            "dialect/IE/transforms/passes/fold_activation_before_fq.cpp",
+        ),
+        (
+            "IE.adjust-fakeqdq-params",
+            "dialect/IE/transforms/passes/adjust_fakeqdq_params.cpp",
+        ),
+        (
+            "IE.fuse-quantization-multiply",
+            "dialect/IE/transforms/passes/fuse_quantization_multiply.cpp",
+        ),
+        (
+            "IE.handle-u16-fakequantize",
+            "dialect/IE/transforms/passes/handle_u16_fake_quantize.cpp",
+        ),
+    ] {
+        v.push(gap(id, cite));
+    }
     v.push(pass(ConvertGQAToAttentionDMAPass)); // :223 — FIRES on gqa-rot
     v.push(gap(
         "IE.optimize-quantization-for-attention",
@@ -707,10 +1111,20 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
         "IE.fuse-sdpa",
         "dialect/IE/transforms/passes/fuse_sdpa.cpp",
     ));
+    // NPU40XX AttentionProcessing :158 — the canonicalizer inside the
+    // enableConvertToAttention block (MILE-12: the walk had been MISSING
+    // this member and the :161 one below — the reference converts the
+    // 198 import MatMuls to FullyConnected HERE (TransposeInputs +
+    // UseFullyConnected), so its batch-op executor never sees them as
+    // MatMul and never unrolls them = the Slice +1344 row's root cause)
+    v.push(pass(CanonicalizerPass));
     v.push(gap(
         "IE.adjust-qkv-transpose-for-unroll-sdpa",
         "dialect/IE/transforms/passes/adjust_qkv_transpose_for_unroll_sdpa.cpp",
     ));
+    // NPU40XX AttentionProcessing :161 — the canonicalizer inside the
+    // enableDecomposeAttention block
+    v.push(pass(CanonicalizerPass));
     // STAGE28-GQA: translated (the corpus arm — replaceMaskFp16MinWithInf
     // + the QK/scale/mask/SoftMax/SV chain). The GQA/MQA input prep, the
     // sink/bias arms, and the i8 mask build are loud on reach.
@@ -824,13 +1238,21 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
             "IE.unroll-sdpa-pattern",
             "dialect/IE/transforms/passes/unroll_sdpa_pattern.cpp",
         ),
-        (
-            "IE.shrink-matmul-groups",
-            "dialect/IE/transforms/passes/shrink_matmul_groups.cpp",
-        ),
     ] {
         v.push(gap(id, cite));
     }
+    // member 46 — ShrinkMatmulGroups (InitialTransformations
+    // pipelines.cpp:186): the GQA matmul group shrink. THE MILE-12
+    // headline: the reference's 56 exit IE.MatMul
+    // (`tensor<1x2x6x128xf16> {transpose_b}`) are this pass's product —
+    // DecomposeAttention's [1,12,...] broadcast forms (identical in
+    // ours, probe-ds12-da-after) shrink to the [1,2,6,...] 2-group form
+    // reading the raw (un-broadcast) K/V, which UseFullyConnected's
+    // rank-2 gate then declines (they stay MatMul at the exit; ours
+    // were 2D-ified and FC->Conv'd = the Conv +644 row).
+    v.push(pass(
+        crate::vpux::passes::shrink_matmul_groups::ShrinkMatmulGroupsPass,
+    ));
     // batch-op-processing (InitialTransformations:187) — the rewriter
     // executor carrying MatMulInputsTo2d (+ the SDPA/batch-concat sets'
     // matcher gates). FIRES on zdec2's qk/pv matmuls.

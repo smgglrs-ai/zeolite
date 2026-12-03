@@ -1182,8 +1182,11 @@ fn pinned_pipeline_reaches_the_recorded_gaps_in_order() {
     // (MemPermutePositioning:7) + adjust-convolution-weights (:107) = 95;
     // MILE-11 DSIE: + move-permute-post-eltwise
     // (MemPermutePositioning:5) + propagate-mem-permute-through-
-    // eltwise (MemPermutePositioning:12) — the two firing members = 97
-    assert_eq!(translated, 97, "the translated subset shrank"); // the pinned prefix order (NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198)
+    // eltwise (MemPermutePositioning:12) — the two firing members = 97;
+    // MILE-12 DSIE: + shrink-matmul-groups (:186) + the TWO attention-
+    // pipeline canonicalizers (NPU40XX AttentionProcessing :158/:161) +
+    // the ILP pipeline's lead RMMI (arch37xx :21) = 101
+    assert_eq!(translated, 101, "the translated subset shrank"); // the pinned prefix order (NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198)
     assert_eq!(
         &names[..4],
         &[
@@ -1196,7 +1199,19 @@ fn pinned_pipeline_reaches_the_recorded_gaps_in_order() {
     // swish-fusion comes AFTER the attention chain and reshape-matmul-inputs
     let at = |n: &str| names.iter().position(|x| *x == n).unwrap();
     assert!(at("IE.reshape-matmul-inputs") < at("IE.swish-fusion"));
-    assert!(at("IE.decompose-attention") < at("IE.reshape-matmul-inputs"));
+    // MILE-12: reshape-matmul-inputs now runs THREE times (the arch37xx
+    // ILP lead member BEFORE the attention pipeline, NPU37XX
+    // pipelines:21; the AttentionProcessing tail, NPU40XX
+    // pipelines:166; the InitialTransformations member, IE
+    // pipelines.cpp:166) — the pinned order assert uses the LAST site
+    let rmmi_sites: Vec<usize> = names
+        .iter()
+        .enumerate()
+        .filter(|(_, x)| **x == "IE.reshape-matmul-inputs")
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(rmmi_sites.len(), 3, "the three pinned RMMI sites");
+    assert!(at("IE.decompose-attention") < rmmi_sites[1]);
     // convert-matmul-to-conv sits in OperationConversion, after the FC passes
     assert!(at("IE.merge-fully-connected") < at("IE.convert-matmul-to-conv"));
     // the AdjustLayout stage: propagate-* BEFORE the canonicalizer BEFORE

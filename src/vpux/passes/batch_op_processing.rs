@@ -30,7 +30,7 @@ use crate::vpux::passes::{Pass, PassContext, PassError};
 pub const BATCH_OP_GAPS: &[&str] = &[
     // eliminate_reshape_roundtrip_in_sdpa.cpp:138-232 — the FULL rewrite
     // (mask tiling into the shrunk domain). The match gate IS translated
-    // (EliminateReshapeRoundtripInSDPAGate below) and is a PROVEN corpus
+    // (EliminateReshapeRoundtripInSDPA below) and is a PROVEN corpus
     // no-op: its root Reshape must have a Concat producer
     // (:154-157) and no Concat exists in the corpus.
     "EliminateReshapeRoundtripInSDPA::matchAndRewrite (eliminate_reshape_roundtrip_in_sdpa.cpp:138-232)",
@@ -313,13 +313,29 @@ impl RewritePattern for MatMulOpConverter {
         if !gate {
             return Ok(false);
         }
-        // :490-501 — the grouped-matmul path (enableGroupedMatMul=false
-        // on the NPU40XX DefaultHW path; loud if ever enabled).
-        if self.enable_grouped_matmul {
-            return Err("the grouped-matmul path (matmul_inputs_to_2d.cpp:490-501, \
-                 isGroupedMatMulBeneficial/convertMatMulToGroupConvolutions) is not \
-                 translated — not on the NPU40XX default-hw path"
-                .to_string());
+        // :490-501 — the grouped-matmul path (MILE-12: the option flip —
+        // the cost model is now translated; convertMatMulToGroupConvolu-
+        // tions stays loud behind the ToGroupConv gate, which needs
+        // B>=16 on both sides — the DS graph's GQA groups are B=2).
+        if self.enable_grouped_matmul
+            && ie::is_grouped_matmul_beneficial(rw.ctx, op, &input1_shape, &input2_shape)
+        {
+            if ie::is_grouped_matmul_beneficial_to_group_conv(
+                rw.ctx,
+                op,
+                &input1_shape,
+                &input2_shape,
+            ) {
+                return Err(
+                    "the GroupConv conversion (convertMatMulToGroupConvolutions, \
+                     matmul_inputs_to_2d.cpp:380-448) is not translated — the \
+                     isGroupedMatMulBeneficialToGroupConv gate passed"
+                        .to_string(),
+                );
+            }
+            // :498-500 — beneficial but not GroupConv-convertible: the
+            // converter declines (the grouped form stays)
+            return Ok(false);
         }
         // :503-505
         let activation_slices = slice_tensor(rw, op, input1, &location, "activation");
@@ -479,17 +495,18 @@ impl RewritePattern for ReshapeNDInputConverter {
                 }
             }
         }
-        // :668-673 — grouped (off on 40XX)
+        // :668-673 — grouped (MILE-12: translated — the cost model in
+        // dialect/ie.rs; a beneficial grouped matmul declines the
+        // N-D reshape, keeping the grouped form)
         if self.enable_grouped_matmul
             && new_in1_shape.len() > 2
             && new_in2_shape.len() > 2
             && new_in1_shape[0] != 1
             && new_in2_shape[0] != 1
         {
-            return Err("the grouped-matmul gate (matmul_inputs_to_2d.cpp:668-673, \
-                 isGroupedMatMulBeneficial) is not translated — not on the \
-                 NPU40XX default-hw path"
-                .to_string());
+            if ie::is_grouped_matmul_beneficial(rw.ctx, op, &new_in1_shape, &new_in2_shape) {
+                return Ok(false);
+            }
         }
         // :678-684 — only convert when the shapes go batch-less, OR the
         // input is NOT the (3D,3D)/(4D-no-batch) form MatMulOpConverter
@@ -634,19 +651,81 @@ impl RewritePattern for SwapInputsConverter {
 // the pass loudly instead of silently skipping).
 // ---------------------------------------------------------------------------
 
-/// eliminate_reshape_roundtrip_in_sdpa.cpp:138-157 — the pattern roots at
-/// IE.Reshape and its FIRST gate requires the Reshape's input to be an
-/// IE.Concat ("the Concat and Slices prove that MatMul unroll has
-/// occurred"). No Concat exists anywhere in the corpus → the pattern
-/// cannot match; if one did, the untranslated rewrite is a loud error.
-struct EliminateReshapeRoundtripInSDPAGate;
+/// eliminate_reshape_roundtrip_in_sdpa.cpp:138-254 — the pattern roots at
+/// IE.Reshape whose input is an IE.Concat ("the Concat and Slices prove
+/// that MatMul unroll has occurred"), walks the single-use SDPA chain
+/// (optional Add -> SoftMax -> inverse Reshape -> all-Slice users), then
+/// folds the round-trip into the shrunk domain (:226-254: the tiled-mask
+/// Add + the moved SoftMax replace the INNER Reshape; the outer
+/// Reshape/Add/SoftMax die by DCE). STAGE28-GQA: the gate-only form
+/// (match + loud error) fired NEVER on the pre-shrink corpus; the
+/// mile-12 ShrinkMatmulGroups translation made the chain REAL (the
+/// shrunk qk output_reshape over the unrolled Concat) — the rewrite is
+/// now translated in full.
+struct EliminateReshapeRoundtripInSDPA;
 
-impl RewritePattern for EliminateReshapeRoundtripInSDPAGate {
+/// buildShrunkMask (:92-124): a mask that Add-broadcasts against
+/// `expanded` made to broadcast against `shrunk` — per axis: unchanged
+/// (mask 1-or-match), growing (mask matches, tiled by the ratio),
+/// shrinking (mask must be 1). Returns None when unsupported.
+fn build_shrunk_mask(
+    rw: &mut PatternRewriter,
+    anchor: OpId,
+    loc: &str,
+    mask: crate::vpux::ir::ValueId,
+    expanded_shape: &[i64],
+    shrunk_shape: &[i64],
+) -> Option<crate::vpux::ir::ValueId> {
+    let mask_shape = shape_of_val(rw.ctx, mask);
+    if mask_shape.len() != expanded_shape.len() {
+        return None;
+    }
+    let mut repeats = vec![1i64; mask_shape.len()];
+    for i in 0..mask_shape.len() {
+        let (expanded_dim, shrunk_dim, mask_dim) =
+            (expanded_shape[i], shrunk_shape[i], mask_shape[i]);
+        if expanded_dim == shrunk_dim {
+            if mask_dim != 1 && mask_dim != expanded_dim {
+                return None;
+            }
+        } else if shrunk_dim > expanded_dim && shrunk_dim % expanded_dim == 0 {
+            // growing axis: tile the mask to cover shrunkDim
+            if mask_dim != expanded_dim {
+                return None;
+            }
+            repeats[i] = shrunk_dim / expanded_dim;
+        } else if expanded_dim > shrunk_dim && expanded_dim % shrunk_dim == 0 {
+            // shrinking axis: the mask must be 1 (broadcast preserved)
+            if mask_dim != 1 {
+                return None;
+            }
+        } else {
+            return None;
+        }
+    }
+    // createOrFold<IE::TileOp>(appendLoc(loc, "mask_tile"), mask,
+    // repeats) — the fold's identity arm (in type == out type) returns
+    // the input; the const-materializing arm is not needed (the corpus
+    // masks are Select products, not consts — recorded scoped gap)
+    let in_ty = rw.ctx.value(mask).ty.clone();
+    let mut out_ty = in_ty.clone();
+    for (i, &r) in repeats.iter().enumerate() {
+        out_ty.shape.0[i] *= r;
+    }
+    if in_ty == out_ty {
+        return Some(mask);
+    }
+    let tile = rw.create_before(anchor, OpName::new("IE", "Tile"), vec![mask], vec![out_ty]);
+    rw.ctx.op_mut(tile).loc = Some(ie::append_loc_str(loc, "mask_tile"));
+    Some(rw.ctx.op(tile).results[0])
+}
+
+impl RewritePattern for EliminateReshapeRoundtripInSDPA {
     fn name(&self) -> &'static str {
-        "EliminateReshapeRoundtripInSDPA (gate only)"
+        "EliminateReshapeRoundtripInSDPA"
     }
     fn reference(&self) -> &'static str {
-        "dialect/IE/transforms/rewriters/eliminate_reshape_roundtrip_in_sdpa.cpp:138-157"
+        "dialect/IE/transforms/rewriters/eliminate_reshape_roundtrip_in_sdpa.cpp:138-254"
     }
     fn root_op(&self) -> Option<OpName> {
         Some(ie::RESHAPE())
@@ -674,21 +753,37 @@ impl RewritePattern for EliminateReshapeRoundtripInSDPAGate {
             } else {
                 None
             };
+        // :164-176 — the optional single-use Add; maskVal = the other
+        // operand
+        let mut add_op: Option<OpId> = None;
+        let mut mask_val: Option<crate::vpux::ir::ValueId> = None;
         if let Some(u) = user {
             if rw.ctx.op(u).name == OpName::new("IE", "Add") {
-                // the Add's single user continues the chain
-                let add_out = rw.ctx.op(u).results[0];
-                user = if rw.ctx.value(add_out).uses.len() == 1 {
-                    Some(rw.ctx.value(add_out).uses[0].op)
+                let od = rw.ctx.op(u);
+                let add_out = od.results[0];
+                if rw.ctx.value(add_out).uses.len() != 1 {
+                    return Ok(false);
+                }
+                if od.operands[0] == results[0] {
+                    mask_val = Some(od.operands[1]);
+                } else if od.operands[1] == results[0] {
+                    mask_val = Some(od.operands[0]);
                 } else {
-                    None
-                };
+                    return Ok(false);
+                }
+                add_op = Some(u);
+                user = Some(rw.ctx.value(add_out).uses[0].op);
             }
         }
         let Some(softmax) = user else {
             return Ok(false);
         };
         if rw.ctx.op(softmax).name != OpName::new("IE", "SoftMax") {
+            return Ok(false);
+        }
+        if rw.ctx.op(softmax).results.len() != 1
+            || rw.ctx.value(rw.ctx.op(softmax).results[0]).uses.len() != 1
+        {
             return Ok(false);
         }
         // :178-186 — a single-use SoftMax then an INVERSE Reshape
@@ -744,14 +839,54 @@ impl RewritePattern for EliminateReshapeRoundtripInSDPAGate {
         if axis != rank as i64 - 1 || outer_out[axis as usize] != outer_in[axis as usize] {
             return Ok(false);
         }
-        // :226-254 — the FULL match: the rewrite (the shrunk-domain Add
-        // with the tiled mask + the moved SoftMax) is not translated
-        return Err(
-            "EliminateReshapeRoundtripInSDPA FULL MATCH (Reshape-of-Concat -> [Add] -> \
-             SoftMax -> inverse Reshape -> unrolled Slices): the rewrite (eliminate_reshape_\
-             roundtrip_in_sdpa.cpp:226-254) is not translated"
-                .to_string(),
-        );
+        // :226-254 — the rewrite: fold the round-trip into the shrunk
+        // domain
+        let mut softmax_input = input;
+        if let Some(add) = add_op {
+            let mask = mask_val.expect("the Add carries the mask");
+            let add_loc = rw.ctx.op(add).loc.clone().unwrap_or_default();
+            let shrunk_mask = build_shrunk_mask(rw, op, &add_loc, mask, &outer_out, &outer_in)
+                .ok_or_else(|| {
+                    // matchFailed("Mask cannot be moved into shrunk
+                    // domain") — the reference declines, we must too
+                    format!(
+                        "EliminateReshapeRoundtripInSDPA at '{add_loc}': buildShrunkMask \
+                             declined (eliminate_reshape_roundtrip_in_sdpa.cpp:230-233)"
+                    )
+                })?;
+            // IE::AddOp::create(takeOpLoc(addOp, "shrunk"), input,
+            // shrunkMask, autoBroadcast, postOp, clamp, outputPadding,
+            // inputPadding) — the attr set carries over; the output type
+            // is INFERRED in the shrunk domain (the outer Reshape's
+            // INPUT type)
+            let out_ty = rw.ctx.value(input).ty.clone();
+            let new_add = rw.create_before(
+                op,
+                OpName::new("IE", "Add"),
+                vec![softmax_input, shrunk_mask],
+                vec![out_ty],
+            );
+            for (k, v) in rw.ctx.op(add).attrs.clone() {
+                rw.ctx.set_attr(new_add, &k, v);
+            }
+            rw.ctx.op_mut(new_add).loc = Some(ie::append_loc_str(&add_loc, "shrunk"));
+            softmax_input = rw.ctx.op(new_add).results[0];
+        }
+        // the moved SoftMax keeps the axis/padSize/dstElemType/maskAware
+        // attrs (the whole attr set on this substrate) and its result
+        // replaces the INNER Reshape's (the shrunk-domain type)
+        let sm_out_ty = rw.ctx.value(softmax_input).ty.clone();
+        let new_softmax = rw.create_before(op, ie::SOFTMAX(), vec![softmax_input], vec![sm_out_ty]);
+        for (k, v) in rw.ctx.op(softmax).attrs.clone() {
+            rw.ctx.set_attr(new_softmax, &k, v);
+        }
+        rw.ctx.op_mut(new_softmax).loc = Some(ie::take_op_loc(rw.ctx, softmax, "shrunk"));
+        // rewriter.replaceOp(innerRe, newSoftmaxOp.getOutput())
+        let inner_result = rw.ctx.op(inner).results[0];
+        let new_result = rw.ctx.op(new_softmax).results[0];
+        rw.ctx.replace_all_uses_with(inner_result, new_result);
+        rw.erase_op(inner);
+        Ok(true)
     }
 }
 
@@ -1022,7 +1157,7 @@ impl Pass for BatchOpProcessingPipelineExecutorPass {
             let mut set = PatternSet::new();
             // benefit order (getBenefitLevels(5) = [4,3,2,1,0]):
             set.add(Box::new(SwapInputsConverter)); // 4
-            set.add(Box::new(EliminateReshapeRoundtripInSDPAGate)); // 3
+            set.add(Box::new(EliminateReshapeRoundtripInSDPA)); // 3
             set.add(Box::new(ReshapeNDInputConverter {
                 enable_grouped_matmul: self.enable_grouped_matmul,
             })); // 3
@@ -1269,7 +1404,7 @@ mod tests {
         {
             let mut set = PatternSet::new();
             set.add(Box::new(SwapInputsConverter));
-            set.add(Box::new(EliminateReshapeRoundtripInSDPAGate));
+            set.add(Box::new(EliminateReshapeRoundtripInSDPA));
             set.add(Box::new(ReshapeNDInputConverter {
                 enable_grouped_matmul: false,
             }));
