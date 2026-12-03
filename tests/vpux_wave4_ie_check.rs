@@ -478,9 +478,12 @@ fn zdec2_translated_stage_deltas() {
             // (const operands) fold into reordered const.Declares (the
             // replacement consts replace the originals one-for-one; the
             // 4 qk/pv filter reorders ride — computed operands). No
-            // identity reorders remain.
+            // identity reorders remain. MILE-15: reorder.td FuseReorders
+            // lands — the 3 R∘R chains of the bracketing layout pairs
+            // fuse too (69->53; the reference's own canon folds R∘R —
+            // the (j.19) +474-reorder over-creation's largest component).
             assert_eq!(
-                d, "IE.Reorder: 69->56",
+                d, "IE.Reorder: 69->53",
                 "zdec2 post-adjust-layouts canonicalizer delta"
             );
         } else if s.name.contains("optimize-reorders") {
@@ -511,7 +514,7 @@ fn zdec2_translated_stage_deltas() {
             // unchanged. The reference's own AFTER pair (tree 101_395)
             // shows the same single-Reorder pv chain.
             assert_eq!(
-                d, "IE.AffineReshape: 31->20, IE.Reorder: 56->22, IE.ShapeCast: 0->11",
+                d, "IE.AffineReshape: 31->20, IE.Reorder: 53->22, IE.ShapeCast: 0->11",
                 "zdec2 optimize-reorders delta"
             );
         } else if s.name.contains("adjust-layouts") {

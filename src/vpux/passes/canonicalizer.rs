@@ -4296,6 +4296,56 @@ impl RewritePattern for FuseMemPermuteAndPermuteQuantize {
     }
 }
 
+/// reorder.td `FuseReorders` (the ONE TD-generated pattern of
+/// IE.ReorderOp::getCanonicalizationPatterns, reorder.cpp:46-48's
+/// populateWithGenerated): Reorder(Reorder(x, o1), o2) becomes
+/// Reorder(x, o2) — reordering to o1 and then to o2 is just reordering
+/// to o2. THE MILE-15 MP-BAND ENTRY FIX: our walk kept 308 of these
+/// chains at the adjust-layouts canonicalizer where the reference
+/// folds them all (probe-ds15-al: the R-after-R producer class is 308
+/// ours / 0 reference at OptimizeReorders entry — the largest single
+/// component of the (j.19) +474-reorder over-creation).
+pub struct FuseReorders;
+impl RewritePattern for FuseReorders {
+    fn name(&self) -> &'static str {
+        "FuseReorders"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/IE/rewriters/reorder.td def FuseReorders (IE.ReorderOp::getCanonicalizationPatterns, reorder.cpp:46-48)"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(OpName::new("IE", "Reorder"))
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
+        if rw.ctx.op(op).name != OpName::new("IE", "Reorder") {
+            return Ok(false);
+        }
+        let input = rw.ctx.op(op).operands[0];
+        let Some(inner) = rw.ctx.defining_op(input) else {
+            return Ok(false);
+        };
+        if rw.ctx.op(inner).name != OpName::new("IE", "Reorder") {
+            return Ok(false);
+        }
+        // (IE_ReorderOp $input, $dstOrder2): the OUTER's input and dst
+        // order, the INNER's operand as $input
+        let inner_input = rw.ctx.op(inner).operands[0];
+        let out_ty = rw.ctx.value(rw.ctx.op(op).results[0]).ty.clone();
+        let fused = rw.create_before(
+            op,
+            OpName::new("IE", "Reorder"),
+            vec![inner_input],
+            vec![out_ty],
+        );
+        if let Some(v) = rw.ctx.get_attr(op, "dst_order").cloned() {
+            rw.ctx.set_attr(fused, "dst_order", v);
+        }
+        let res = rw.ctx.op(fused).results[0];
+        rw.replace_op(op, &[res]);
+        Ok(true)
+    }
+}
+
 /// mem_permute.cpp:339-364 `ConvertToPermuteCast` — a MemPermute whose
 /// mem_perm only moves unit memory dims is a PermuteCast (same input,
 /// same dst_order, same mem_perm).
@@ -5102,6 +5152,9 @@ impl Pass for CanonicalizerPass {
             set.add(Box::new(FuseMemPermAndPermCast));
             set.add(Box::new(FuseMemPermuteAndPermuteQuantize));
             set.add(Box::new(MemPermuteConvertToPermuteCast));
+            // reorder.td FuseReorders (IE.ReorderOp::getCanonicalizationPatterns
+            // via populateWithGenerated — the R∘R fusion)
+            set.add(Box::new(FuseReorders));
             // ZDEC2 RECONCILE / GQA16: mem_permute.cpp:711 — the
             // reference's MemPermuteOp::getCanonicalizationPatterns also
             // registers ConvertShapeCastToPermuteCast; translated for the
@@ -5692,6 +5745,82 @@ mod tests {
         assert_eq!(
             create_reassociation_map(&[2, 3, 4], &[2, 12, 1, 1]).unwrap(),
             vec![vec![0], vec![1], vec![1, 2, 3]]
+        );
+    }
+}
+
+#[cfg(test)]
+mod fuse_reorders_tests {
+    use super::*;
+    use crate::vpux::ir::{IrContext, OpBuilder, OpName};
+    use crate::vpux::passes::canonicalizer::CanonicalizerPass;
+    use crate::vpux::passes::{Pass, PassContext};
+
+    fn f16(shape: Vec<i64>) -> crate::vpux::ir::types::NdType {
+        crate::vpux::ir::types::NdType::new(
+            crate::vpux::ir::types::Shape(shape),
+            crate::vpux::ir::types::DimsOrder::from_num_dims(4),
+            crate::vpux::ir::types::ElemType::F16,
+            crate::vpux::ir::types::MemoryKind::DDR,
+        )
+    }
+
+    /// reorder.td FuseReorders: Reorder(Reorder(x, NCHW), NCWH) becomes
+    /// one Reorder(x, NCWH).
+    #[test]
+    fn fuse_reorders_fires() {
+        let mut ctx = IrContext::default();
+        let module = ctx.module_block();
+        let mut b = OpBuilder::new(&mut ctx);
+        let (_f, body) = b.create_with_body(OpName::new("func", "func"), vec![], vec![], module);
+        let arg = {
+            let c = b.ctx();
+            c.add_block_arg(body, f16(vec![1, 4, 8, 8]))
+        };
+        let inner_ty = {
+            let mut t = f16(vec![1, 4, 8, 8]);
+            t.order = crate::vpux::ir::types::DimsOrder::NCHW;
+            t
+        };
+        let outer_ty = {
+            let mut t = f16(vec![1, 4, 8, 8]);
+            t.order = crate::vpux::ir::types::DimsOrder::NCWH;
+            t
+        };
+        let inner = b.create(
+            OpName::new("IE", "Reorder"),
+            vec![arg],
+            vec![inner_ty],
+            body,
+        );
+        b.ctx()
+            .set_attr(inner, "dst_order", Attribute::Opaque("NCHW".into()));
+        let inner_v = b.ctx().op(inner).results[0];
+        let outer = b.create(
+            OpName::new("IE", "Reorder"),
+            vec![inner_v],
+            vec![outer_ty],
+            body,
+        );
+        b.ctx()
+            .set_attr(outer, "dst_order", Attribute::Opaque("NCWH".into()));
+        let ov = b.ctx().op(outer).results[0];
+        b.create(OpName::new("func", "return"), vec![ov], vec![], body);
+        CanonicalizerPass
+            .run(&mut ctx, &PassContext::default())
+            .unwrap();
+        let reorders: Vec<_> = ctx
+            .walk_block(body)
+            .into_iter()
+            .filter(|&o| ctx.op(o).name == OpName::new("IE", "Reorder"))
+            .collect();
+        assert_eq!(reorders.len(), 1, "the R∘R chain fuses to one Reorder");
+        let r = reorders[0];
+        // the fused reorder reads the ARGUMENT and carries the OUTER dst order
+        assert_eq!(ctx.op(r).operands[0], arg);
+        assert_eq!(
+            ctx.get_attr(r, "dst_order"),
+            Some(&Attribute::Opaque("NCWH".into()))
         );
     }
 }

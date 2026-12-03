@@ -2070,3 +2070,117 @@ surface.
 
 Gates: cargo test 1213+ pass / 0 fail, fmt clean, `zeolite blob`
 sha256 `795525b2…c96` EXACT (fresh path).
+
+### (j.20) MILE-15 — THE lm_head ±1 CLASS CLOSED (THE PAYLOAD BUG +
+### ProcessAsymmetricZeroPointsForMatmul + ConvertWeightsToI8) —
+### 12458/10 -> 12457/7; THE GATE REMAINDER = THE MP BAND + ONE SMALL
+### EMBED CLASS
+
+**The method this mile**: four fresh reference probes (probe-ds15-sfq /
+-mid /-lp /-al, all mem-gated, dumps deleted after the census
+extraction — docs/data/census/ds15-{sfq-in-head,mid,lp,al}-census.txt),
+diffed against ZEOLITE_DSIE_FULL_CENSUS / MP_AUDIT / R_AUDIT walks.
+
+**THE PAYLOAD BUG FIXED (the (j.19) root, finding-#3)**: frontend/ie.rs
+parse_constant built EVERY const.Declare Content as a window into the
+RAW .bin — ignoring ConstDecl::owned (the ConstantFolding reprise's
+synthesized constants index model.owned_weights). The folded zp/scale
+Converts read .bin[351988..] = raw u8 embedding bytes instead of their
+true payloads. FIX: decl.owned consts route through
+IeAttr::OwnedContent. The true zps: lm_head [126,129,121,…] uniq 95,
+embed [124,140,122,…] uniq 98 — all within [71,178].
+
+**THE (j.19) DECLINE MODEL REFUTED — THE REAL lm_head OWNER IS
+ProcessAsymmetricZeroPointsForMatmul**: with the TRUE payloads every
+lm_head/embed FQ range CONTAINS zero (hasRangeWithoutZero cannot fire).
+probe-ds15-lp (17 LP sections) pins the reference's +1 Add / +1
+Multiply / +1 ReduceSum / +1 const AT SplitFakeQuant ENTRY — the ONLY
+member in that window is ProcessAsymmetricZeroPointsForMatmul
+(NPU40XX pipelines.cpp:38-40, between adjust-non-zero-fake-quant and
+split-fake-quant; the passes.hpp option default FALSE is overridden on
+this compile — the dump section exists). The pass was MISSING from our
+pinned member list (recorded "option defaults FALSE"). TRANSLATED 1:1
+(613 l): the 1x1-conv matcher over the FQ | AR{C,W,1,1} | AR→Transpose
+| Transpose→AR{1,H,1,W} filter chains, checkFQ (levels-256 unsigned-u8,
+any zp != 128), the 100MB large-filter / 250.0-ratio benefit gates,
+rewriteFQOutputParams (the f16 out-bound shift by (zp-128)*scale, the
+precise attrs CLEARED), the Transpose(HCNW)→[AR when H%4==0]→
+ReduceSum(C)→Multiply(-diff)→Convert(f16) side chain, the post_op-
+stripped conv clone, the Add(conv, rescale), the rollbacks.
+SplitFakeQuant's getScalesAndZeroPoints recompute fallback (:618-637)
+TRANSLATED (the cleared attrs force it). Honest note: our substrate
+carries the weights at rank 2 where the reference composes the const-
+side 4D reshape — checkReshapeToNxCx1x1 accepts the rank-2 equivalent.
+
+**ConvertWeightsToI8 TRANSLATED (the Dequantize-class owner)**: the
+K-split product leaves the lm_head weight u8-zp128 behind a Dequantize;
+MixedFloatInQuantWeights declines UNSIGNED weights — the reference
+first shifts the weight to i8-zp0 (its exit lm_head conv filter is
+!quant.uniform<i8:f16:0,{…}>, dump-pinned) via convert-weights-to-i8
+(our member-163 GAP → TRANSLATED: the partial conversion over
+Conv/MatMul, isLegalWeightedOp, changeStorageTypeToI8, the payload
+bytes shifted by -128 mod 256).
+
+**THE WALK-CAUGHT SUBSTRATE BUG (the third of the mile)**:
+inferReduceLayoutInfo read keep_dims as Bool(true) only — the
+reference reads ANY attr presence (layout_utils.cpp:43-44); the Unit
+form made the new ReduceSum's output layout rank-3 and adjust-layouts
+FAILED the walk. Fixed.
+
+**FuseReorders LANDED (reorder.td — the R∘R fusion)**: our canonicalizer
+lacked the ONE TD-generated pattern of IE.ReorderOp::
+getCanonicalizationPatterns; probe-ds15-al pins our 308 R-after-R
+chains at OptimizeReorders-entry where the reference has ZERO (the
+largest single component of the (j.19) +474-reorder over-creation).
+TRANSLATED + registered; the zdec2 stage pins re-pinned (69->53) and
+the wave-6 oracle regenerated per its protocol.
+
+**WALK**: member 148 fires [+2 Transpose, +1 const, +1 ReduceSum, +1
+Multiply, +1 Convert] (the reference's exact product); member 163
+fires [+1 const, +1 Dequantize]. EXIT 12457/7 — CLOSED ROWS: Add -1,
+Multiply -1, ReduceSum -1, Dequantize +1, const -1.
+
+**THE GATE: OPEN at 12457/7** (determinism: double-run, censuses
+byte-equal). The precise remainder:
+
+| exit delta | owner (dump-pinned) |
+|---|---|
+| MemPermute +140 / PermuteCast -198 / LayoutCast +84 | the MP band — see below |
+| AffineReshape -1 / Tile -1 / Reshape +1 / ShapeCast +1 | the embed/broadcast small class (the SDPA-mask Broadcast→Tile path + one AR) |
+
+**THE MP-BAND REMAINDER, precisely re-attributed (probe-ds15-al + the
+R_AUDIT)**: the band-ENTRY state differs BEFORE any band member —
+ours enters convert-to-mem-permute at {R 622, PC 308, PQ 56, LC 252}
+vs the reference's {R 650, PC 308, PQ 85, LC 168} (AR/PC equal). The
+producer-class audit at OptimizeReorders-entry decomposes our +477
+reorders: +308 R∘R chains (NOW FIXED by FuseReorders — but the exit
+composition absorbed it: the excess was being folded later anyway),
++112 AvgPool-side, +112 PC-side, +1 Conv, -28 AR, -28 Tile. The LC
++84 rides the adjust-layouts window (ours: R 252→10229 at the pass,
+7119 after its canon, vs the reference's 6642 — the (j.19) +474). The
+in-band cascade then diverges: the reference's [ctmp+canon] leaves
+MP 84 / PC 622 (the three missing canonicalizer arms:
+FuseMemPermuteThroughConcat / ThroughExpand /
+EliminateMemPermuteThroughReshapeSlice — mem_permute.cpp:106-701),
+its [before-op+canon] fires -112 MP / +56 PC (ours no-fires on the
+different entry pool), its move-permute-post-eltwise consumes the PQ
+85 class ours lacks. THE HONEST ORDER: (1) the adjust-layouts
+over-creation root (the +477 decomposition minus the fixed 308), (2)
+the three canonicalizer arms, (3) the before-op fire, (4) the
+embed/broadcast Tile class.
+
+**The VPU-dialect first stops on the exit IR** (unchanged classes):
+the NCE surface (MatMul 56, Convolution 2998, GroupConvolution 28 @
+[1,48,1,32], MaxPool 28, AvgPool 224, Add 196) against
+convert_ie_to_vpu_nce.rs's dynamic legality closures — (a) the DW
+GroupConvs vs nce_depth_convolution_is_supported_ie, (b) the
+quantized Convolutions' weight forms (the i8-zp0 lm_head + the
+quantile-LUT i4s), (c) the non-NCE classes (Slice 3108, PC 650, SC
+421, LC 252, Convert 117, RMS 57, RoPE 28, SoftMax/Swish/MP) are
+ShapeCastOps/LayoutChanges/SHAVE surface.
+
+Gates: cargo test 1220 pass / 0 fail (the pinned-subset pin 113 ->
+115, the zdec2 stage pins re-pinned, the wave-6 oracle regenerated),
+fmt clean, `zeolite blob` sha256
+`795525b2f699354495325f8232216045608c064dcd60e1f0627be7401ec46c96`
+EXACT (fresh path).

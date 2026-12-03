@@ -2394,6 +2394,14 @@ fn main() {
             let mul_audit: Option<String> = std::env::var("ZEOLITE_DSIE_MUL_AUDIT")
                 .ok()
                 .filter(|v| !v.is_empty());
+            // mile-15: ZEOLITE_DSIE_R_AUDIT=<member-idx> prints the
+            // Reorder population grouped by the producer class of the
+            // reordered value (the adjust-layouts over-creation hunt —
+            // the reference's own post-canonicalizer state was probed
+            // at OptimizeReorders-entry, probe-ds15-al).
+            let r_audit: Option<usize> = std::env::var("ZEOLITE_DSIE_R_AUDIT")
+                .ok()
+                .and_then(|v| v.parse().ok());
             let mut stopped_at: Option<&'static str> = None;
             let mul_audit_fn = |ctx: &zeolite::vpux::ir::IrContext| {
                 use std::collections::BTreeMap;
@@ -2480,6 +2488,30 @@ fn main() {
                                 pre = post;
                                 if mul_audit.as_deref() == Some(i.to_string().as_str()) {
                                     mul_audit_fn(&ctx);
+                                }
+                                if r_audit == Some(i) {
+                                    use std::collections::BTreeMap;
+                                    let mut by_prod: BTreeMap<String, usize> = BTreeMap::new();
+                                    for op in ctx.walk_block(ctx.module_block()) {
+                                        if ctx.op(op).name
+                                            != zeolite::vpux::ir::OpName::new("IE", "Reorder")
+                                        {
+                                            continue;
+                                        }
+                                        let input = ctx.op(op).operands[0];
+                                        let prod = ctx
+                                            .defining_op(input)
+                                            .map(|p| ctx.op(p).name.to_string())
+                                            .unwrap_or_else(|| "arg".into());
+                                        *by_prod.entry(prod).or_insert(0) += 1;
+                                    }
+                                    println!(
+                                        "vpux-dsie: R AUDIT after member {i} (total {}):",
+                                        by_prod.values().sum::<usize>()
+                                    );
+                                    for (k, c) in &by_prod {
+                                        println!("vpux-dsie:   {c:>6} x Reorder after {k}");
+                                    }
                                 }
                                 if const_audit == Some(i) {
                                     use std::collections::BTreeMap;

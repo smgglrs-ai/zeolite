@@ -285,7 +285,7 @@
 15-canon-adjustlayout: IE.Add=4 IE.AffineReshape=31 IE.Convolution=17 IE.Gather=1 IE.Multiply=2 IE.Reshape=2 IE.RoPE=4 IE.SoftMax=2 IE.Split=2 IE.Swish=2 IE.Transpose=28 const.Declare=15 
 16-transpose-to-permute-cast: IE.Add=4 IE.AffineReshape=31 IE.Convolution=17 IE.Gather=1 IE.Multiply=2 IE.PermuteCast=28 IE.Reorder=28 IE.Reshape=2 IE.RoPE=4 IE.SoftMax=2 IE.Split=2 IE.Swish=2 const.Declare=15 
 17-adjust-layouts: IE.Add=4 IE.AffineReshape=31 IE.Convolution=17 IE.Gather=1 IE.Multiply=2 IE.PermuteCast=28 IE.Reorder=91 IE.Reshape=2 IE.RoPE=4 IE.SoftMax=2 IE.Split=2 IE.Swish=2 const.Declare=15 
-18-canon-postadjust: IE.Add=4 IE.AffineReshape=31 IE.Convolution=17 IE.Gather=1 IE.Multiply=2 IE.PermuteCast=28 IE.Reorder=78 IE.Reshape=2 IE.RoPE=4 IE.SoftMax=2 IE.Split=2 IE.Swish=2 const.Declare=15 
+18-canon-postadjust: IE.Add=4 IE.AffineReshape=31 IE.Convolution=17 IE.Gather=1 IE.Multiply=2 IE.PermuteCast=28 IE.Reorder=64 IE.Reshape=2 IE.RoPE=4 IE.SoftMax=2 IE.Split=2 IE.Swish=2 const.Declare=15 
 19-optimize-reorders: IE.Add=4 IE.AffineReshape=31 IE.Convolution=17 IE.Gather=1 IE.Multiply=2 IE.PermuteCast=28 IE.Reorder=52 IE.Reshape=2 IE.RoPE=4 IE.SoftMax=2 IE.Split=2 IE.Swish=2 const.Declare=15 
 20-cse-tail: IE.Add=4 IE.AffineReshape=27 IE.Convolution=17 IE.Gather=1 IE.Multiply=2 IE.PermuteCast=24 IE.Reorder=48 IE.Reshape=2 IE.RoPE=4 IE.SoftMax=2 IE.Split=2 IE.Swish=2 const.Declare=15 
 21-canon-tail: IE.Add=4 IE.AffineReshape=27 IE.Convolution=17 IE.Gather=1 IE.Multiply=2 IE.PermuteCast=24 IE.Reorder=48 IE.Reshape=2 IE.RoPE=4 IE.SoftMax=2 IE.Split=2 IE.Swish=2 const.Declare=15 
@@ -353,7 +353,7 @@
 15-canon-adjustlayout: IE.AffineReshape=2 IE.Convolution=1 IE.Transpose=2 const.Declare=1 
 16-transpose-to-permute-cast: IE.AffineReshape=2 IE.Convolution=1 IE.PermuteCast=2 IE.Reorder=2 const.Declare=1 
 17-adjust-layouts: IE.AffineReshape=2 IE.Convolution=1 IE.PermuteCast=2 IE.Reorder=5 const.Declare=1 
-18-canon-postadjust: IE.AffineReshape=2 IE.Convolution=1 IE.PermuteCast=2 IE.Reorder=4 const.Declare=1 
+18-canon-postadjust: IE.AffineReshape=2 IE.Convolution=1 IE.PermuteCast=2 IE.Reorder=3 const.Declare=1 
 19-optimize-reorders: IE.AffineReshape=2 IE.Convolution=1 IE.PermuteCast=2 IE.Reorder=3 const.Declare=1 
 20-cse-tail: IE.AffineReshape=2 IE.Convolution=1 IE.PermuteCast=2 IE.Reorder=3 const.Declare=1 
 21-canon-tail: IE.AffineReshape=2 IE.Convolution=1 IE.PermuteCast=2 IE.Reorder=3 const.Declare=1 
@@ -489,7 +489,7 @@
 15-canon-adjustlayout: IE.Add=4 IE.AffineReshape=22 IE.Convert=2 IE.Convolution=2 IE.Gather=2 IE.Greater=1 IE.Reshape=1 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.SoftMax=1 IE.Transpose=9 const.Declare=6 
 16-transpose-to-permute-cast: IE.Add=4 IE.AffineReshape=22 IE.Convert=2 IE.Convolution=2 IE.Gather=2 IE.Greater=1 IE.PermuteCast=9 IE.Reorder=9 IE.Reshape=1 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.SoftMax=1 const.Declare=6 
 17-adjust-layouts: IE.Add=4 IE.AffineReshape=22 IE.Convert=2 IE.Convolution=2 IE.Gather=2 IE.Greater=1 IE.PermuteCast=9 IE.Reorder=18 IE.Reshape=1 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.SoftMax=1 const.Declare=6 
-18-canon-postadjust: IE.Add=4 IE.AffineReshape=22 IE.Convert=2 IE.Convolution=2 IE.Gather=2 IE.Greater=1 IE.PermuteCast=9 IE.Reorder=18 IE.Reshape=1 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.SoftMax=1 const.Declare=6 
+18-canon-postadjust: IE.Add=4 IE.AffineReshape=22 IE.Convert=2 IE.Convolution=2 IE.Gather=2 IE.Greater=1 IE.PermuteCast=9 IE.Reorder=16 IE.Reshape=1 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.SoftMax=1 const.Declare=6 
 19-optimize-reorders: IE.Add=4 IE.AffineReshape=22 IE.Convert=2 IE.Convolution=2 IE.Gather=2 IE.Greater=1 IE.PermuteCast=9 IE.Reorder=16 IE.Reshape=1 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.SoftMax=1 const.Declare=6 
 20-cse-tail: IE.Add=4 IE.AffineReshape=22 IE.Convert=2 IE.Convolution=2 IE.Gather=2 IE.Greater=1 IE.PermuteCast=9 IE.Reorder=16 IE.Reshape=1 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.SoftMax=1 const.Declare=6 
 21-canon-tail: IE.Add=4 IE.AffineReshape=22 IE.Convert=2 IE.Convolution=2 IE.Gather=2 IE.Greater=1 IE.PermuteCast=9 IE.Reorder=16 IE.Reshape=1 IE.RoPE=2 IE.ScatterUpdate=2 IE.Select=1 IE.SoftMax=1 const.Declare=6 
