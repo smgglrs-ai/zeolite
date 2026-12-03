@@ -5458,6 +5458,241 @@ impl RewritePattern for ConvertPerAxisToOffsets {
 /// reach this arm AFTER ConvertPerAxisToOffsets rewrites them to the
 /// offsets form — the reference's exit dump carries the folded
 /// `[128,128,1,1]` weights const (CSE'd to one `%cst` across layers).
+/// elem_type_info_utils.cpp:370-385 `getConcatAxesFromOffsets` — the
+/// dims where ANY input's shape differs from the output shape.
+fn get_concat_axes_from_offsets(ctx: &IrContext, op: OpId) -> Result<Vec<i64>, String> {
+    let out_shape = ctx.value(ctx.op(op).results[0]).ty.shape.raw().to_vec();
+    let mut axes: Vec<i64> = Vec::new();
+    for &v in &ctx.op(op).operands {
+        let cur = ctx.value(v).ty.shape.raw();
+        for (ind, &d) in out_shape.iter().enumerate() {
+            if cur.get(ind) != Some(&d) && !axes.contains(&(ind as i64)) {
+                axes.push(ind as i64);
+            }
+        }
+    }
+    Ok(axes)
+}
+
+/// concat.cpp:364-418 `FuseConcat` — a static_offsets Concat whose
+/// inputs include same-axis static_offsets Concats splices them flat
+/// (one Concat over the union). THE MILE-16 CANON-AFTER-CTMP ARM (with
+/// FuseSliceConcat — the reference's [ctmp+canon] collapses the
+/// K-split marshalling chains ours keeps as the 112-class MP pool).
+pub struct FuseConcat;
+impl RewritePattern for FuseConcat {
+    fn name(&self) -> &'static str {
+        "FuseConcat"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/IE/IR/ops/concat.cpp:364-418 (registered :641-646, second)"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(OpName::new("IE", "Concat"))
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
+        if rw.ctx.op(op).name != OpName::new("IE", "Concat") {
+            return Ok(false);
+        }
+        // :389-391 — the per_axis form declines (ConvertPerAxisToOffsets
+        // normalizes first)
+        if rw.ctx.get_attr(op, "per_axis").is_some() {
+            return Ok(false);
+        }
+        let out_shape = rw
+            .ctx
+            .value(rw.ctx.op(op).results[0])
+            .ty
+            .shape
+            .raw()
+            .to_vec();
+        let axis_set = get_concat_axes_from_offsets(rw.ctx, op)?;
+        if axis_set.len() != 1 {
+            return Ok(false);
+        }
+        let axis = axis_set[0];
+        // :397-405 getAllInputOp — splice same-axis sub-concats
+        let mut fuse_inputs: Vec<ValueId> = Vec::new();
+        for &v in &rw.ctx.op(op).operands {
+            let Some(prod) = rw.ctx.defining_op(v) else {
+                fuse_inputs.push(v);
+                continue;
+            };
+            if rw.ctx.op(prod).name == OpName::new("IE", "Concat")
+                && rw.ctx.get_attr(prod, "static_offsets").is_some()
+            {
+                let sub_axes = get_concat_axes_from_offsets(rw.ctx, prod)?;
+                if sub_axes.len() == 1 && sub_axes[0] == axis {
+                    fuse_inputs.extend(rw.ctx.op(prod).operands.iter().copied());
+                    continue;
+                }
+            }
+            fuse_inputs.push(v);
+        }
+        if fuse_inputs.len() <= rw.ctx.op(op).operands.len() {
+            return Ok(false);
+        }
+        // :407-412 — the flattened Concat (the axis form; the output
+        // type is the ORIGINAL's — the total shape is unchanged)
+        let out_ty = rw.ctx.value(rw.ctx.op(op).results[0]).ty.clone();
+        let new = rw.create_before(op, OpName::new("IE", "Concat"), fuse_inputs, vec![out_ty]);
+        rw.ctx.op_mut(new).loc = rw.ctx.op(op).loc.clone();
+        rw.ctx.set_attr(
+            new,
+            "per_axis",
+            Attribute::Int {
+                value: axis,
+                width: 64,
+            },
+        );
+        let res = rw.ctx.op(new).results[0];
+        rw.replace_op(op, &[res]);
+        Ok(true)
+    }
+}
+
+/// concat.cpp:509-556 `doSlicesRepresentFullParent` — the slice group
+/// exactly tiles the parent: every offset is 0-or-the-running-size, at
+/// most one offset value exceeds 1, every slice cuts the single axis,
+/// and the running sizes reach the parent shape.
+fn do_slices_represent_full_parent(ctx: &IrContext, slice_ops: &[OpId], axis: i64) -> bool {
+    let first = slice_ops[0];
+    let parent = ctx.op(first).operands[0];
+    let out_shape = ctx.value(parent).ty.shape.raw().to_vec();
+    let rank = out_shape.len();
+    let mut processed_shape = vec![0i64; rank];
+    for &s in slice_ops {
+        let offsets: Vec<i64> = ctx
+            .get_attr(s, "static_offsets")
+            .and_then(|a| a.as_int_array())
+            .map(|a| a.to_vec())
+            .unwrap_or_default();
+        let sizes: Vec<i64> = ctx
+            .get_attr(s, "static_sizes")
+            .and_then(|a| a.as_int_array())
+            .map(|a| a.to_vec())
+            .unwrap_or_default();
+        if offsets.len() != rank || sizes.len() != rank {
+            return false;
+        }
+        // every offset is 0 or the running processed size; at most one
+        // offset VALUE exceeds 1
+        if offsets
+            .iter()
+            .zip(processed_shape.iter())
+            .any(|(&o, &p)| o != 0 && o != p)
+        {
+            return false;
+        }
+        if offsets.iter().filter(|&&o| o > 1).count() > 1 {
+            return false;
+        }
+        // the slice cuts exactly the concat axis
+        let src_shape = ctx.value(ctx.op(s).operands[0]).ty.shape.raw().to_vec();
+        let slice_axes: Vec<i64> = (0..rank)
+            .filter(|&d| src_shape[d] != sizes[d])
+            .map(|d| d as i64)
+            .collect();
+        if slice_axes.len() != 1 || slice_axes[0] != axis {
+            return false;
+        }
+        for d in 0..rank {
+            processed_shape[d] += sizes[d];
+        }
+    }
+    processed_shape == out_shape
+}
+
+/// concat.cpp:499-627 `FuseSliceConcat` — a static_offsets Concat whose
+/// consecutive same-parent Slice inputs tile their parent becomes the
+/// parent itself (the slices vanish; the strided DMA with them).
+pub struct FuseSliceConcat;
+impl RewritePattern for FuseSliceConcat {
+    fn name(&self) -> &'static str {
+        "FuseSliceConcat"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/IE/IR/ops/concat.cpp:499-627 (registered :641-646, third)"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(OpName::new("IE", "Concat"))
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
+        if rw.ctx.op(op).name != OpName::new("IE", "Concat") {
+            return Ok(false);
+        }
+        if rw.ctx.get_attr(op, "per_axis").is_some() {
+            return Ok(false);
+        }
+        let axis_set = get_concat_axes_from_offsets(rw.ctx, op)?;
+        if axis_set.len() != 1 {
+            return Ok(false);
+        }
+        let axis = axis_set[0];
+        // :571-595 getFoldInputsOp — consecutive same-parent Slice
+        // groups that tile the parent collapse to the parent
+        let mut new_inputs: Vec<ValueId> = Vec::new();
+        let mut group: Vec<OpId> = Vec::new();
+        let mut parent: Option<ValueId> = None;
+        let mut handle_last = |new_inputs: &mut Vec<ValueId>, group: &mut Vec<OpId>| {
+            if group.is_empty() {
+                return;
+            }
+            if do_slices_represent_full_parent(rw.ctx, group, axis) {
+                new_inputs.push(rw.ctx.op(group[0]).operands[0]);
+            } else {
+                for &s in group.iter() {
+                    new_inputs.push(rw.ctx.op(s).results[0]);
+                }
+            }
+            group.clear();
+        };
+        for &v in &rw.ctx.op(op).operands {
+            let slice = rw
+                .ctx
+                .defining_op(v)
+                .filter(|&d| rw.ctx.op(d).name == OpName::new("IE", "Slice"));
+            if let Some(s) = slice {
+                let cur_parent = rw.ctx.op(s).operands[0];
+                if Some(cur_parent) != parent {
+                    handle_last(&mut new_inputs, &mut group);
+                    parent = Some(cur_parent);
+                }
+                group.push(s);
+            } else {
+                handle_last(&mut new_inputs, &mut group);
+                parent = None;
+                new_inputs.push(v);
+            }
+        }
+        handle_last(&mut new_inputs, &mut group);
+        if new_inputs.len() >= rw.ctx.op(op).operands.len() {
+            return Ok(false);
+        }
+        // :613-621 — the collapsed form: one input replaces the concat
+        // entirely; several inputs re-concat at the axis
+        if new_inputs.len() > 1 {
+            let out_ty = rw.ctx.value(rw.ctx.op(op).results[0]).ty.clone();
+            let new = rw.create_before(op, OpName::new("IE", "Concat"), new_inputs, vec![out_ty]);
+            rw.ctx.op_mut(new).loc = rw.ctx.op(op).loc.clone();
+            rw.ctx.set_attr(
+                new,
+                "per_axis",
+                Attribute::Int {
+                    value: axis,
+                    width: 64,
+                },
+            );
+            let res = rw.ctx.op(new).results[0];
+            rw.replace_op(op, &[res]);
+        } else {
+            let res = new_inputs[0];
+            rw.replace_op(op, &[res]);
+        }
+        Ok(true)
+    }
+}
+
 pub struct FuseConstConcat;
 impl RewritePattern for FuseConstConcat {
     fn name(&self) -> &'static str {
@@ -5848,12 +6083,13 @@ impl Pass for CanonicalizerPass {
             set.add(Box::new(FusePermuteCasts));
             set.add(Box::new(FuseMemPermAndPermCast));
             // IE.ConcatOp::getCanonicalizationPatterns
-            // (concat.cpp:641-646) — ConvertPerAxisToOffsets then
-            // FuseConstConcat (the registration's 1st and 4th arms; the
-            // zdec2 Concat gate owner + the mile-13 weights-concat
-            // const fold; FuseConcat/FuseSliceConcat remain scoped
-            // gaps)
+            // (concat.cpp:641-646) — all four arms in registration
+            // order (ConvertPerAxisToOffsets, FuseConcat,
+            // FuseSliceConcat, FuseConstConcat; the middle two LANDED
+            // at MILE-16 — the canon-after-ctmp 112-class owner)
             set.add(Box::new(ConvertPerAxisToOffsets));
+            set.add(Box::new(FuseConcat));
+            set.add(Box::new(FuseSliceConcat));
             set.add(Box::new(FuseConstConcat));
             // IE.AffineReshapeOp::getCanonicalizationPatterns
             // (affine_reshape.cpp:245-248) — FuseAffineReshapes +
