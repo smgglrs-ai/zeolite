@@ -594,12 +594,23 @@ fn create_concat(
 ) -> ValueId {
     let rank = offsets[0].len();
     let flat: Vec<i64> = offsets.iter().flat_map(|r| r.iter().copied()).collect();
+    // IE::ConcatOp::create's inferred return type — the offsets form of
+    // the concat type inference (the dual of infer_concat_offsets,
+    // concat_utils.cpp:98-110): per dim, max over inputs of
+    // offset + size. (A per-dim SUM over inputs is WRONG — it scales
+    // every non-axis dim by the input count; the mile-17 marshalling-
+    // concat corruption: 12 x [1,2048,1,1] concat'd on axis 0 came out
+    // [12, 24576, 12, 12] instead of [12, 2048, 1,1], silently — AR
+    // dim_mapping does not validate numel — and the corrupted shapes
+    // population-gated every downstream MemPermute canonicalizer arm.)
     let out_shape: Vec<i64> = (0..rank)
         .map(|d| {
             inputs
                 .iter()
-                .map(|&i| rw.ctx.value(i).ty.shape.raw()[d])
-                .sum()
+                .zip(offsets.iter())
+                .map(|(&i, off)| off[d] + rw.ctx.value(i).ty.shape.raw()[d])
+                .max()
+                .unwrap_or(0)
         })
         .collect();
     let in_ty = rw.ctx.value(inputs[0]).ty.clone();
@@ -2650,6 +2661,82 @@ mod tests {
         b.ctx()
             .set_attr(op, "shape_value", Attribute::IntArray(out_shape2));
         op
+    }
+
+    /// :505-840 MoveThroughConcat — THE MILE-17 MARSHALLING-CONCAT SHAPE
+    /// PIN. Two [1,2048,1,1] args through permutation ARs to
+    /// [1,1,1,2048], concat'd on axis 1. The new concat (over the AR
+    /// parents) must carry the OFFSETS-INFERRED output shape
+    /// [1,2048,1,2] (per-dim max(offset+size) — IE::ConcatOp::create's
+    /// inferred return type), NOT the per-dim input sum [2,4096,2,2]:
+    /// the sum scaled every non-axis dim by the input count on the DS
+    /// graph (12 x [1,2048,1,1] -> [12,24576,12,12]), silently corrupting
+    /// the K-split marshalling chains (AR dim_mapping never validates
+    /// numel) and population-gating the downstream MemPermute arms.
+    #[test]
+    fn move_through_concat_infers_offsets_shape() {
+        let mut ctx = IrContext::default();
+        let body = build_func(&mut ctx);
+        {
+            let mut b = OpBuilder::new(&mut ctx);
+            let mut ars = Vec::new();
+            for _ in 0..2 {
+                let arg = b
+                    .ctx()
+                    .add_block_arg(body, f16(vec![1, 2048, 1, 1], DimsOrder::from_num_dims(4)));
+                // in0->out0, in1->out3, in2->out2, in3->out1 (the
+                // [1,2048,1,1] -> [1,1,1,2048] permutation AR)
+                ars.push(make_ar(
+                    &mut b,
+                    body,
+                    arg,
+                    vec![vec![0], vec![3], vec![2], vec![1]],
+                    vec![1, 1, 1, 2048],
+                ));
+            }
+            let inputs: Vec<ValueId> = {
+                let bctx = b.ctx();
+                ars.iter().map(|&a| bctx.op(a).results[0]).collect()
+            };
+            let cat = b.create(
+                OpName::new("IE", "Concat"),
+                inputs,
+                vec![f16(vec![1, 2, 1, 2048], DimsOrder::from_num_dims(4))],
+                body,
+            );
+            b.ctx().set_attr(
+                cat,
+                "static_offsets",
+                Attribute::IntArray(vec![0, 0, 0, 0, 0, 1, 0, 0]),
+            );
+            let cv = b.ctx().op(cat).results[0];
+            b.create(OpName::new("func", "return"), vec![cv], vec![], body);
+        }
+        run_pass(&mut ctx);
+        for &o in ctx.walk_block(body).iter() {
+            if ctx.op(o).name.to_string() != "IE.Concat" {
+                continue;
+            }
+            let shape = ctx.value(ctx.op(o).results[0]).ty.shape.raw().to_vec();
+            assert_eq!(
+                shape,
+                vec![1, 2048, 1, 2],
+                "the new concat's shape is offsets-inferred, not the per-dim input sum"
+            );
+        }
+        // the return still sees the original [1,2,1,2048] form (the
+        // trailing reshape_out AR)
+        let ret = ctx
+            .walk_block(body)
+            .iter()
+            .copied()
+            .find(|&o| ctx.op(o).name.to_string() == "func.return")
+            .unwrap();
+        let ret_in = ctx.op(ret).operands[0];
+        assert_eq!(
+            ctx.value(ret_in).ty.shape.raw().to_vec(),
+            vec![1, 2, 1, 2048]
+        );
     }
 
     /// :845-879 — the SoftMax moves above its input AffineReshape with the

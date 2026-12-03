@@ -2403,6 +2403,38 @@ fn main() {
                 .ok()
                 .and_then(|v| v.parse().ok());
             let mut stopped_at: Option<&'static str> = None;
+            // mile-17: ZEOLITE_DSIE_TRACE_LOC=<substr> — after EVERY
+            // member, print the ops whose loc contains the substr (name +
+            // result shapes) — the shape-provenance bisect for the
+            // marshalling-concat chains.
+            let trace_loc: Option<String> = std::env::var("ZEOLITE_DSIE_TRACE_LOC")
+                .ok()
+                .filter(|v| !v.is_empty());
+            let trace_loc_fn = |ctx: &zeolite::vpux::ir::IrContext, i: usize| {
+                let sub = trace_loc.as_deref().unwrap_or("");
+                for op in ctx.walk_block(ctx.module_block()) {
+                    let od = ctx.op(op);
+                    if !od
+                        .loc
+                        .as_deref()
+                        .map(|l| l.contains(sub))
+                        .unwrap_or(false)
+                    {
+                        continue;
+                    }
+                    let shapes: Vec<String> = od
+                        .results
+                        .iter()
+                        .map(|&r| format!("{:?}", ctx.value(r).ty.shape.raw()))
+                        .collect();
+                    println!(
+                        "vpux-dsie: TRACE[{i:3}] {} {} [{}]",
+                        od.name,
+                        od.loc.clone().unwrap_or_default(),
+                        shapes.join(",")
+                    );
+                }
+            };
             let mul_audit_fn = |ctx: &zeolite::vpux::ir::IrContext| {
                 use std::collections::BTreeMap;
                 let mut rows: BTreeMap<String, usize> = BTreeMap::new();
@@ -2486,6 +2518,9 @@ fn main() {
                                     d
                                 );
                                 pre = post;
+                                if trace_loc.is_some() {
+                                    trace_loc_fn(&ctx, i);
+                                }
                                 if mul_audit.as_deref() == Some(i.to_string().as_str()) {
                                     mul_audit_fn(&ctx);
                                 }
@@ -2723,6 +2758,58 @@ fn main() {
             }
             if mul_audit.as_deref() == Some("exit") {
                 mul_audit_fn(&ctx);
+            }
+            // mile-17: ZEOLITE_DSIE_DUMP=<path> — the walk-end IR dump
+            // (walk order, name, loc, result shapes, per-operand producer
+            // name+shape, the int-array attrs) — the marshalling-chain
+            // diff surface against the reference's own dumps. ~12k ops,
+            // a few MB, under /tmp/opencode.
+            if let Ok(path) = std::env::var("ZEOLITE_DSIE_DUMP") {
+                use std::fmt::Write as _;
+                let mut out = String::new();
+                for (i, &op) in ctx.walk_block(ctx.module_block()).iter().enumerate() {
+                    let od = ctx.op(op);
+                    let shapes: Vec<String> = od
+                        .results
+                        .iter()
+                        .map(|&r| format!("{:?}", ctx.value(r).ty.shape.raw()))
+                        .collect();
+                    let _ = writeln!(
+                        out,
+                        "walk#{i:5} {} loc={} res=[{}]",
+                        od.name,
+                        od.loc.clone().unwrap_or_default(),
+                        shapes.join(", ")
+                    );
+                    for (k, &v) in od.operands.iter().enumerate() {
+                        let prod = ctx
+                            .defining_op(v)
+                            .map(|p| {
+                                format!(
+                                    "{}@{}",
+                                    ctx.op(p).name.op,
+                                    ctx.op(p).loc.clone().unwrap_or_default()
+                                )
+                            })
+                            .unwrap_or_else(|| "arg".into());
+                        let _ = writeln!(
+                            out,
+                            "    op{k}: <- {prod} {:?}",
+                            ctx.value(v).ty.shape.raw()
+                        );
+                    }
+                    for (k, a) in &od.attrs {
+                        if let Some(arr) = a.as_int_array() {
+                            let _ = writeln!(out, "    {k}={:?}", arr);
+                        } else if let zeolite::vpux::ir::Attribute::Int { value, .. } = a {
+                            let _ = writeln!(out, "    {k}={value}");
+                        } else if let Some(s) = a.as_str() {
+                            let _ = writeln!(out, "    {k}={s:?}");
+                        }
+                    }
+                }
+                std::fs::write(&path, out).unwrap();
+                println!("vpux-dsie: walk-end IR dump written to {path}");
             }
         }
         "vpux-walk" => {
