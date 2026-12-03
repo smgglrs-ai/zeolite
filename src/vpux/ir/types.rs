@@ -1100,13 +1100,28 @@ impl QuantizedType {
                 self.storage_max()
             ));
         }
+        // QuantTypes.cpp:323-330 — the scale range is the expressed
+        // type's [most-negative-largest, largest] (getMinScale =
+        // APFloat::getLargest(negative=true)): NEGATIVE AND ZERO SCALES
+        // ARE LEGAL (the reference's own exit types carry negative
+        // per-axis GPTQ scales, dump-pinned; SplitFakeQuant's
+        // zero-scale-for-dead-channels keeps 0.0)
+        let (min_scale, max_scale) = match self.expressed() {
+            ElemType::F16 => (-65504.0, 65504.0),
+            ElemType::F32 => (-f32::MAX as f64, f32::MAX as f64),
+            _ => (-f64::MAX, f64::MAX),
+        };
+        let check_scale = |s: &f64| -> Result<(), String> {
+            if *s < min_scale || *s > max_scale || s.is_nan() {
+                return Err(format!(
+                    "QuantizedType scale {s} out of expressed type range [{min_scale}, {max_scale}]"
+                ));
+            }
+            Ok(())
+        };
         match self {
             QuantizedType::Uniform { scale, .. } => {
-                if !scale.is_finite() || *scale <= 0.0 {
-                    return Err(format!(
-                        "QuantizedType scale {scale} must be finite positive"
-                    ));
-                }
+                check_scale(scale)?;
             }
             QuantizedType::UniformPerAxis {
                 scales,
@@ -1128,9 +1143,7 @@ impl QuantizedType {
                     return Err(format!("negative quantized dimension {quantized_dim}"));
                 }
                 for s in scales {
-                    if !s.is_finite() || *s <= 0.0 {
-                        return Err(format!("QuantizedType scale {s} must be finite positive"));
-                    }
+                    check_scale(s)?;
                 }
             }
         }
@@ -1787,8 +1800,12 @@ mod tests {
         // identity params; the round-trip contract is re-parse equality
         // (both 'u4'/'ui4' spellings parse to the same type)
         assert_eq!(parse_quantized_type(&p.to_mlir_string()).unwrap(), p);
-        // a malformed form declines loudly
-        assert!(parse_quantized_type("!quant.uniform<u8:f16:1, {1.0, -2.0}>").is_err());
+        // NEGATIVE SCALES ARE LEGAL (QuantTypes.cpp:323-330: the range
+        // is the expressed type's [most-negative-largest, largest] —
+        // the reference's own exit types carry negative GPTQ scales);
+        // the malformed-form declines are the structural ones
+        assert!(parse_quantized_type("!quant.uniform<u8:f16:1, {1.0, -2.0}>").is_ok());
+        assert!(parse_quantized_type("!quant.uniform<u8:f16:1, {}>").is_err());
     }
 
     #[test]

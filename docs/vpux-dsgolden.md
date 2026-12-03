@@ -1273,6 +1273,87 @@ late-tail chain, all downstream of SplitFakeQuant).
 5. **THE IE-EXIT GATE** (== 12431, every type exact) — still OPEN at
    27745/22.
 
+### (j.14b) MILE-8 (2) — THE B MEMBER + THE VERIFIED NEGATIVE-SCALE
+### SUBSTRATE FIX; THE FULL G CHAIN LANDS, THE WALK RUNS END-TO-END
+### WITH NO STOP (2026-12-03)
+
+**SplitFakeQuant's UseConstDequant arm TRANSLATED**
+(split_fake_quant.cpp:358-706): shouldConvertFakeQuantizeOpForSplit's
+gate (the minimal getQuantizedType — the per-tensor splat + the
+per-axis equal-shape arms, ignoreZPCheck per the const-input call
+site), the storage-form gate (`inputAlreadyInStorageForm` — the A
+member's integer-base products skip the numeric Content::quantize arm
+by the reference's own path), hasFQSameZeroPoint FROM THE BOUNDS
+(quantization.cpp:952-989 — not the precise attrs; the reference's own
+lm_head product proves the bounds form is the gate), the raw-storage
+const + buildDynamicDequantizeScaleZpConsts (the f32 scale const; the
+ZP const ONLY when any zp != 0, at the raw storage element — the
+sub-byte zp packing is a loud decline), and the
+`IE.DynamicDequantize{vpux.synthetic_dyn_dequant}` product (:703).
+The UseQuantDequant arm (:240-356), the float-weights workaround
+(:425-461) and the numeric quantize arm (:522-541) are loud recorded
+gaps — no corpus FQ matches them. **The multi-ZP const_dequantized arm
+(:547-560)**: lm_head AND embed take it in our walk (the reference's
+embed did too; its lm_head went the DynDeq arm — a ±1 recorded
+divergence, the hasFQSameZeroPoint bounds computation's own boundary).
+The product is the SYMBOLIC form (the raw window + storage_elem + a
+`const_dequantize` transform stamp): the reference's own product is an
+unmaterialized `castElemType<qType>.dequantize()` ContentAttr —
+materializing the [151936,1536] f16 products costs ~466 MB EACH and
+OOMed the 8-GB walk cap on the first attempt (the honest incident;
+the reference never materializes either).
+
+**THE VERIFIED SUBSTRATE FIX — negative scales are LEGAL.** Member 66's
+first fire failed our `QuantizedType::verify()` ("scale must be finite
+positive") on GPTQ's negative per-channel scales — but the reference's
+own mlir verifier (thirdparty QuantTypes.cpp:323-330) checks only the
+expressed type's [most-negative-largest, largest] range (getMinScale =
+APFloat::getLargest(negative=true)), and the reference's own EXIT
+types carry negative scales (`!quant.uniform<i4:f16:1, {-0.0151...,
+...}>`, dump-pinned). verify() now mirrors the reference's range check
+(± the expressed type's largest finite; NaN rejected; zero legal —
+SplitFakeQuant's zero-scale-for-dead-channels).
+
+**THE WALK — THE FULL G CHAIN LANDS AND THE WALK RUNS THE ENTIRE
+PIPELINE WITH NO STOP (the member-175 adjust-layouts stop is GONE —
+it was an artifact of the FQ population, consumed now):**
+
+| # | member | census effect |
+|---|---|---|
+| 133 | **split-fake-quant (B)** | -2970 IE.FakeQuantize, +2968 IE.DynamicDequantize{synthetic}, -2976 const (lm_head+embed -> the symbolic const_dequantized form), 1.0 s |
+| 135 | convert-dq-raw (the 2nd site) | +2968 IE.QuantizeCast (the raw consts get the identity QC — the ccdd form) |
+| 136 | **convert-const-dyn-deq-to-dequantize (66) — FIRES** | -2968 DynDeq, +2968 QC, +2968 IE.Dequantize, -2968 const, 1.1 s |
+| 137 | the :49 canonicalizer | **-5936 IE.QuantizeCast, +2968 const** (BOTH QC populations fold into quantized weight consts — the QuantizeCast-into-the-weight-const fold) |
+| 162-178 | the shape/layout tail | the Dequantize population flows through convert-shape-to-4d, adjust-layouts (+11626 Reorder), optimize-reorders, convert-to-mem-permute — no stop |
+
+**THE EXIT CENSUS at the mile-8 (2) state: ours 32028 ops / 22 type
+diffs (was 35007/23 at the mile-7 exit).** The DynamicDequantize,
+QuantizeCast AND FakeQuantize rows are ALL GONE — the whole A→B→66
+chain consumed. The remaining mass maps onto the next members:
+
+| delta | owner |
+|---|---|
+| IE.Dequantize +2968 | **the FloatOut absorption** — convert-to-mixed-precision (:72/:93) + fuse-quantized-ops' FuseWith\* + dequantize-const (the recorded mile-8 (3) entry point) |
+| PermuteCast +6353 / AffineReshape +4900 / ShapeCast +225 / MemPermute +84 / Slice +1344 / Convolution +644 | the late tail (178-182: optimize-view-like-ops, optimize-slice-op, dimension-alignment, final-transformation) + the Convolution +644 MatMul-class divergence (reconciles at the mixed-precision round) |
+| Add -85 / Multiply +55 / GroupConvolution -28 / MaxPool -28 / LayoutCast -168 / MatMul -56 / ScaleShift +84 / Broadcast+StridedSlice+PermuteQuantize +56 | the same tail (LayoutCast from final-transformation's propagate-shape-cast/permute-cast; MaxPool/GroupConv from optimize-identity-pool) |
+
+**Gates this round:** the full suite + the five byte gates + fmt +
+the blob sha256 (below). **THE IE-EXIT GATE REMAINS OPEN** at
+32028/22 — the Dequantize +2968 row is the single next owner.
+
+**THE MILE-8 (3) ENTRY POINTS:**
+1. **convert-to-mixed-precision** (the FloatOut\* rewriters +
+   findQuantizedInput/isInputQuantizationSupported/
+   checkRescaledBiasRange/checkRescaledQuantApproximation) +
+   **fuse-quantized-ops** (the NPU37XX FuseWith\* set) — THE
+   Dequantize-into-the-conv-weights absorption; closes the +2968 row
+   and starts the Convolution +644 reconciliation.
+2. **convert-to-palletization-lut** (the ui4 quantile tables) +
+   convert-weights-to-i8/unsigned (the exit's own weight-type forms).
+3. The late tail (178-182).
+4. **THE IE-EXIT GATE** (== 12431) — then the ConvertIEToVPUNCE
+   boundary (mile-9: the VPU dialect on the LLM graph).
+
 
 
 ## (g) Original first-mile characterization (superseded by (c)-(e))

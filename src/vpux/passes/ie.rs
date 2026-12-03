@@ -1278,9 +1278,16 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
         "dialect/IE/transforms/passes/adjust_non_zero_fake_quant.cpp (:36, default TRUE)",
     ));
     // :38-41 — enableMatmulMixedPrecisionDecomposition defaults FALSE
-    v.push(gap(
-        "IE.split-fake-quant",
-        "dialect/IE/transforms/passes/split_fake_quant.cpp (:56, THE B MEMBER — the FQ -> synthetic DynDeq + raw-storage weight consts rebuild; split_fake_quant.cpp:550-706 the const-weights arm, :703 the synthetic marker. THE next translation entry point)",
+    // MILE-8 DSIE (G, the B member): TRANSLATED — the UseConstDequant
+    // arm (split_fake_quant.cpp:358-706): the weights FQ -> the
+    // raw-storage const + IE.DynamicDequantize{vpux.synthetic_dyn_dequant}
+    // + the f32 scale / integer zp consts (the ccdd state). The
+    // UseQuantDequant arm (:240-356), the float-weights workaround
+    // (:425-461) and the numeric Content::quantize arm (:522-541) are
+    // loud recorded gaps — no corpus FQ matches them (the A member's
+    // products are integer-base storage-form consts).
+    v.push(pass(
+        crate::vpux::passes::split_fake_quant::SplitFakeQuantPass,
     ));
     v.push(pass(CanonicalizerPass)); // :54 — folds constants before convert-to-dequantize
     v.push(pass(
