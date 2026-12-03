@@ -2184,3 +2184,110 @@ Gates: cargo test 1220 pass / 0 fail (the pinned-subset pin 113 ->
 fmt clean, `zeolite blob` sha256
 `795525b2f699354495325f8232216045608c064dcd60e1f0627be7401ec46c96`
 EXACT (fresh path).
+
+### (j.21) MILE-16 — THE EMBED/BROADCAST CLASS CLOSED + THE BAND-ENTRY
+### STATE EXACT; the (j.20) decomposition CORRECTED; 12457/7 -> 12595/6
+
+**The method this mile**: two fresh reference probes (probe-ds16-or =
+BEFORE OptimizeReorders — the band-entry producer-class ground truth;
+probe-ds16-pmss = BEFORE PropagateMemPermuteThroughSoftMax — the
+post-[ctmp+canon] pool), extracted as docs/data/census/ds16-{or,pmss}-
+census.txt, plus the committed ds14-mpband/ds15-mid section censuses.
+
+**THE (j.20) BAND-ENTRY DECOMPOSITION CORRECTED (load-bearing).** The
+fresh producer-class audit of probe-ds16-or (total 6642 at
+OptimizeReorders-entry) reads: Conv 2969 / Slice 2968 / AR 170 / Add
+169 / PC 140 / AvgPool 112 / Mul 57 / GC 28 / Tile 28 / Convert 1.
+The (j.20) claim of "+112 AvgPool-side / +112 PC-side" ours-excess is
+REFUTED — the reference carries BOTH classes; ours matched them all
+along. The TRUE entry divergence was ours MISSING 28-after-AR /
+28-after-Add / 28-after-Tile (−84 net): the SDPA-mask broadcast chain.
+The mask Broadcasts are created by **IE.broadcast-input-for-add**
+(broadcast_input_for_add.cpp — member [116], a GAP), CSE-fold to ONE,
+and **IE.convert-broadcast-to-tile** (the adjust-for-vpu :386 +
+scale-shift-block :412 sites) turns it into the exit Tile 1 whose 28
+per-layer consumers take the adjust-layouts reorders.
+
+**THE EMBED/BROADCAST CLASS CLOSED** (mission item 3):
+- `broadcast_input_for_add.rs` TRANSLATED (198 l — BroadcastInputRewriter
+  :57-165: the 4D shape-mismatch gate, the const trivial-C-bias decline,
+  the cross-broadcast CMX gate, extendOpLoc as_add). Fires +28
+  Broadcast — ds15-mid's Broadcast 28 at ConvertToScaleShift entry.
+- `convert_broadcast_to_tile.rs` TRANSLATED (152 l — the NUMPY/
+  BIDIRECTIONAL/EXPLICIT axes, the rank-padding reshape_in, the repeats
+  Tile, the AddUnsqueeze + FuseTileOp canonicalizer followup). Fires
+  −1 Broadcast/+1 Tile/+1 Reshape on the CSE-folded mask — the
+  reference's composition exactly.
+- `convert_shape_to_4d.rs`: TileConverter + getAdjustedShapeForTile +
+  alignTileShapeRepeatsTo4D (:574-663, :1978-2019) + isLegalTileOp
+  (:4614-4617) — the late member was hard-failing on the new Tile.
+- `canonicalizer.rs`: **IE.LayoutCastOp::fold** (:49-58 — identity +
+  const branches, the #const.LayoutCast stamp). THE LC +84 OWNER: the
+  reference's greedy driver folds the const-side lcast_in2 of
+  ReorderWithHWEltwise (probe-ds16-or pins 168 LC = 2/fire on the
+  q/k/v class; ours emitted 252 = 3/fire). LC now 168 EXACT.
+- `expand_activation_channels.rs`: expand_content_bytes DECLINES an
+  inconsistent const window (f16-width bytes under an f32 storage
+  stamp — the eager-materialization wound the reference's symbolic
+  ContentAttr chains never hit; exposed by the LC fold on the q/k/v
+  bias consts).
+
+**WALK (ours now, the fired band members):**
+
+| # | member | census effect |
+|---|---|---|
+| 116 | **broadcast-input-for-add** | **+28 const, +28 Broadcast (the mask Adds)** |
+| 140 | **convert-broadcast-to-tile** | **−1 Broadcast, +1 Tile, +1 Reshape** |
+| 178 | convert-shape-to-4d (TileConverter legal) | (no fire — the Tile is 4D) |
+| 190 | transpose-to-permute-cast | −252 T, +252 R, +252 PC |
+| 191 | adjust-layouts | +10061 R |
+| 192 | canonicalizer (FuseReorders) | −3671 R → **6642 = the reference EXACTLY** |
+| 193 | optimize-reorders | −3024 R, **+168 LC (the reference EXACTLY)** |
+| 202 | convert-reorder-to-permute-quantize | **−85 R, +85 PQ (the reference EXACTLY)** |
+| 203 | convert-to-mem-permute | **−650 R, +650 MP (the reference EXACTLY)** |
+| 204 | canonicalizer | −454 MP, +202 PC (ref: −566, +314) |
+| 205 | propagate-mem-permute-through-softmax | +56 MP (ref +58) |
+| 207 | move-permute-post-eltwise | +168 PC, +108 SC, −58 PQ, +29 MP (ref: +142, +137, −85, −2) |
+| 210 | propagate-mem-permute-before-op | −56 MP, +28 PC (ref: −112, +56) |
+| 236/237 | mem-permute-processing / convert-mem-permute-to-op | +84 PC, −56 MP, +28 MaxPool |
+
+**THE GATE: OPEN at 12595/6** (determinism double-run, censuses
+byte-equal). The precise remainder:
+
+| exit delta | owner (dump-pinned) |
+|---|---|
+| MemPermute +167 / PermuteCast −113 | the canon-after-ctmp 112-class (below) cascading through MPPE/before-op |
+| PermuteQuantize +27 | MPPE consumes 58 of 85 PQ (the reference consumes all 85 — the unconsumed 27 ride the same chains) |
+| ShapeCast +83 | the MPPE SC products on the divergent pool (ref +137 SC on its pool) |
+| AffineReshape −1 / Reshape +1 | the tail of the same cascade (one AR/Reshape swap on the mask chain) |
+
+**THE CANON-AFTER-CTMP 112-CLASS ROOT (the honest next-mile entry).**
+The reference's [ctmp+canon] leaves MP 84 / PC 622; ours 196 / 510.
+The reference's post-canon chain (probe-ds16-pmss): Multiply
+[1,8960,1,1] → PermuteCast → Slice×70 — NO marshalling. OURS carries
+112 MP([0,3,1,2]) over K-split marshalling concats (the
+"reshape_0concat" locs, [70,70,70,107520]-class views) whose inputs
+are raw Convolutions — FuseMemPermuteThroughConcat/FuseSliceConcat/
+FuseConcat (ALL TRANSLATED this mile — the Concat scoped gaps closed)
+correctly decline on the mixed pool. The root is OUR
+batch-op-processing K-split builder emitting marshalling views the
+reference never builds (the census-equal but structure-different
+chains). The three MemPermute arms + the two Concat arms are landed
+and unit-pinned; they are population-gated on this graph today.
+
+**The VPU-dialect first stops on the exit IR** (unchanged classes):
+the NCE surface (MatMul 56, Convolution 2998, GroupConvolution 28 @
+[1,48,1,32], MaxPool 28, AvgPool 224, Add 196) against
+convert_ie_to_vpu_nce.rs's dynamic legality closures — (a) the DW
+GroupConvs vs nce_depth_convolution_is_supported_ie, (b) the
+quantized Convolutions' weight forms (the i8-zp0 lm_head + the
+quantile-LUT i4s), (c) the non-NCE classes (Slice 3108, PC 650, SC
+421, LC 168, Convert 117, RMS 57, RoPE 28, SoftMax/Swish/MP) are
+ShapeCastOps/LayoutChanges/SHAVE surface.
+
+Gates: cargo test 1218 pass / 1 fail (zdec6_dbg_compile_perf — the
+DOCUMENTED load flap, A/B-proven environmental: parent 0.2158 s vs
+with-changes 0.1543 s under load 4.6-7.4; the byte gates GREEN in the
+same binary), fmt clean, `zeolite blob` sha256
+`795525b2f699354495325f8232216045608c064dcd60e1f0627be7401ec46c96`
+EXACT (fresh path), the pinned-subset pin 115 → 117.
