@@ -7,9 +7,10 @@
 //! MoveThroughOneInputEltwise, MoveThroughAttentionDMA — plus
 //! MoveConcatThroughTranspose (:475-661, translated in the stage41-ds4
 //! mile-4 round: the rotary-table Concat site the LLM walk hits at
-//! member 127). The other five
-//! are loud matcher gates — see [`PROPAGATE_TRANSPOSE_GAPS`]: their root
-//! ops (Slice, AvgPool, RMS, ScatterUpdate) do not exist in the
+//! member 127). The other
+//! gates are loud matcher gates — see [`PROPAGATE_TRANSPOSE_GAPS`]:
+//! their root
+//! ops (Slice, RMS, ScatterUpdate) do not exist in the
 //! corpus and MoveTransposeAffineReshapeThroughAdd needs an
 //! AffineReshape input (gate-asserted absent at this pinned position),
 //! so they are PROVEN no-ops by their first match gates.
@@ -30,8 +31,10 @@ pub const PROPAGATE_TRANSPOSE_GAPS: &[&str] = &[
     // the per-user re-slicing). No IE.Slice exists in the corpus.
     "MoveThroughSlice::matchAndRewrite (propagate_transpose.cpp:114-213)",
     // :221-270 MoveThroughEltwiseGeneric<IE::AvgPoolOp> + verifyAvgPool
-    // (:950-970) — no IE.AvgPool exists in the corpus.
-    "MoveThroughEltwiseGeneric<AvgPool> (propagate_transpose.cpp:221-270, 975)",
+    // (:950-970) — fully translated as MoveThroughAvgPool (the K-split
+    // pools' transposes are declined by verifyAvgPool's
+    // isEltwisePooling gate, matching the reference's census-neutral
+    // propagate-transpose).
     // :667-713 — no IE.RMS exists in the corpus.
     "MoveTransposeThroughRMS (propagate_transpose.cpp:667-713)",
 ];
@@ -132,6 +135,101 @@ fn create_or_fold_transpose(
 // ---------------------------------------------------------------------------
 // MoveThroughSoftmax (:45-82)
 // ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// MoveThroughEltwiseGeneric<AvgPool> (:221-270) with verifyAvgPool
+// (:950-970) — clone the pool on the pre-transpose input, re-emit the
+// transpose after it. The verify gate (isEltwisePooling, pooling_utils
+// .hpp:19-40: kernel/strides all 1, pads all 0 + the transpose input
+// not a model input / Convert-of-one) declines the K-split pools
+// (kernel [G,1]) — their transposes stay for TransposeToPermuteCast.
+// ---------------------------------------------------------------------------
+
+/// `IE::isEltwisePooling` (pooling_utils.hpp:19-40).
+fn is_eltwise_pooling(ctx: &IrContext, op: OpId) -> bool {
+    let arr = |k: &str| -> Vec<i64> {
+        ctx.get_attr(op, k)
+            .and_then(|a| a.as_int_array())
+            .map(|a| a.to_vec())
+            .unwrap_or_default()
+    };
+    arr("kernel").iter().all(|&v| v == 1)
+        && arr("strides").iter().all(|&v| v == 1)
+        && arr("pads_begin").iter().all(|&v| v == 0)
+        && arr("pads_end").iter().all(|&v| v == 0)
+}
+
+/// `verifyAvgPool` (:950-970).
+fn verify_avg_pool(ctx: &IrContext, op: OpId) -> bool {
+    if !is_eltwise_pooling(ctx, op) {
+        return false;
+    }
+    let input = ctx.op(op).operands[0];
+    let Some(transpose) = single_use_transpose_input(ctx, input) else {
+        return false;
+    };
+    // Not a model input, not a Convert of a model input (avoids an
+    // nce.permute before the avgPool).
+    let t_in = ctx.op(transpose).operands[0];
+    let Some(t_in_def) = ctx.defining_op(t_in) else {
+        return false;
+    };
+    if ctx.op(t_in_def).name.to_string() == "IE.Convert"
+        && ctx.defining_op(ctx.op(t_in_def).operands[0]).is_none()
+    {
+        return false;
+    }
+    true
+}
+
+struct MoveThroughAvgPool;
+
+impl RewritePattern for MoveThroughAvgPool {
+    fn name(&self) -> &'static str {
+        "MoveThroughEltwiseGeneric<AvgPool>"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/IE/transforms/passes/propagate_transpose.cpp:221-270, 950-970, 975"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(OpName::new("IE", "AvgPool"))
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
+        if rw.ctx.op(op).name != OpName::new("IE", "AvgPool") {
+            return Ok(false);
+        }
+        if rw.ctx.op(op).operands.len() != 1 || rw.ctx.op(op).results.len() != 1 {
+            return Ok(false);
+        }
+        let input = rw.ctx.op(op).operands[0];
+        let Some(transpose_op) = single_use_transpose_input(rw.ctx, input) else {
+            return Ok(false);
+        };
+        let order = ie::transpose_get_order(rw.ctx, transpose_op)?;
+        if !verify_avg_pool(rw.ctx, op) {
+            return Ok(false);
+        }
+        // :259-269 — clone the pool on the pre-transpose input
+        // (inferReturnTypes SHAPE: the eltwise pool keeps the input
+        // shape; the element type is the pool's own), then re-emit the
+        // transpose on the cloned output.
+        let transpose_input = rw.ctx.op(transpose_op).operands[0];
+        let new_ty = rw.ctx.value(transpose_input).ty.clone();
+        let new_op = rw.create_before(op, OpName::new("IE", "AvgPool"), vec![transpose_input], vec![new_ty]);
+        let base_loc = rw.ctx.op(op).loc.clone().unwrap_or_default();
+        rw.ctx.op_mut(new_op).loc = Some(ie::append_loc_str(&base_loc, "transpose_eltwise"));
+        for (k, v) in rw.ctx.op(op).attrs.clone() {
+            rw.ctx.set_attr(new_op, &k, v);
+        }
+        let new_out = rw.ctx.op(new_op).results[0];
+        let new_transpose = ie::create_transpose(rw, op, new_out, order);
+        let nt = rw.ctx.defining_op(new_transpose).unwrap();
+        let base = rw.ctx.op(nt).loc.clone().unwrap_or_default();
+        rw.ctx.op_mut(nt).loc = Some(ie::append_loc_str(&base, "transpose_eltwise_out"));
+        rw.replace_op(op, &[new_transpose]);
+        Ok(true)
+    }
+}
 
 struct MoveThroughSoftmax;
 
@@ -1005,12 +1103,7 @@ impl Pass for PropagateTransposePass {
                 debug_name: "MoveThroughSlice (gate only)",
                 citation: "propagate_transpose.cpp:114-213",
             }));
-            set.add(Box::new(RootedGate {
-                root: OpName::new("IE", "AvgPool"),
-                gate: GateKind::TransposeProducer,
-                debug_name: "MoveThroughEltwiseGeneric<AvgPool> (gate only)",
-                citation: "propagate_transpose.cpp:221-270, 975",
-            }));
+            set.add(Box::new(MoveThroughAvgPool));
             // the common rewriter — fully translated in
             // propagate_affine_reshape.rs (wave 6), registered by BOTH
             // passes as the reference does (propagate_transpose.cpp:984)

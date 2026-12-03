@@ -1991,10 +1991,11 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
         crate::vpux::passes::propagate_mem_permute_through_eltwise::PropagateMemPermuteThroughEltwisePass,
     )); // MemPermutePositioning:12 (option default TRUE)
     v.push(pass(crate::vpux::passes::ie::CsePass)); // MemPermutePositioning:13 (:324)
-    v.push(gap(
-        "IE.uniquify-similar-ops",
-        "dialect/IE/transforms/passes/uniquify_similar_ops.cpp (MemPermutePositioning:14)",
-    ));
+    // MILE-14 DSIE: IE.uniquify-similar-ops — TRANSLATED (the MemPermute
+    // dedup + PermuteCast insertion, the MP-pool owner)
+    v.push(pass(
+        crate::vpux::passes::uniquify_similar_ops::UniquifySimilarOpsPass,
+    )); // MemPermutePositioning:14
     v.push(gap(
         "IE.adjust-mem-permute-around-op",
         "dialect/IE/transforms/passes/adjust_mem_permute_around_op.cpp (MemPermutePositioning:16; option default TRUE)",
@@ -2045,10 +2046,9 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
         crate::vpux::passes::optimize_slice_expand::OptimizeSliceExpandPass,
     )); // :111 / member 281 — the second pinned site
     v.push(pass(crate::vpux::passes::ie::CsePass)); // :112
-    v.push(gap(
-        "IE.uniquify-similar-ops",
-        "dialect/IE/transforms/passes/uniquify_similar_ops.cpp (:113)",
-    ));
+    v.push(pass(
+        crate::vpux::passes::uniquify_similar_ops::UniquifySimilarOpsPass,
+    )); // :113
     v.push(gap(
         "IE.handle-eltwise-with-small-height",
         "dialect/IE/transforms/passes/handle_eltwise_with_small_height.cpp (:114)",
@@ -2098,10 +2098,9 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
         // type-returning pure-view chain bypass; the late-tail
         // AR/PermuteCast roundtrip consumer)
     v.push(pass(CsePass)); // :26
-    v.push(gap(
-        "IE.uniquify-similar-ops",
-        "dialect/IE/transforms/passes/uniquify_similar_ops.cpp (pipelines.cpp:27)",
-    ));
+    v.push(pass(
+        crate::vpux::passes::uniquify_similar_ops::UniquifySimilarOpsPass,
+    )); // pipelines.cpp:27
     v.push(gap(
         "IE.optimize-slice-op",
         "dialect/IE/transforms/pipelines.cpp:48-57",

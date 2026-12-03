@@ -251,7 +251,7 @@ fn general_reduce_rewrite(
     make_pool: fn(&mut PatternRewriter, OpId, ValueId, &PoolingParams) -> Result<ValueId, String>,
 ) -> Result<bool, String> {
     let input = rw.ctx.op(orig).operands[0];
-    let mut input_shape = shape_of(rw.ctx, input);
+    let input_shape = shape_of(rw.ctx, input);
     let output_shape = shape_of(rw.ctx, result_of(rw.ctx, orig));
     let mut axes: Vec<i64> = rw
         .ctx
@@ -317,9 +317,22 @@ fn general_reduce_rewrite(
 
     let params = construct_avg_op_params(&input_shape, &output_shape, &axes, avoid_expand_case);
     let mut cur = input;
-    if params.shape_begin != input_shape {
+    let mut cur_shape = input_shape.clone();
+    if avoid_expand_case {
+        // :291-322 — the channel-aligned bracket: reshape to
+        // {N, C, HW/16, 16} then transpose [N, W, C, H] so the pool's
+        // channel dim is the aligned W (AdjustLayouts rewrites the
+        // transposes to zero-copy PermuteCasts).
+        let new_n = input_shape[0];
+        let new_c = input_shape[1];
+        let new_w = VPU_CHANNEL_ALIGNMENT;
+        let new_h = input_shape[2] * input_shape[3] / new_w;
+        cur = create_reshape(rw, orig, cur, &[new_n, new_c, new_h, new_w]);
+        cur = create_transpose(rw, orig, cur, &[0, 3, 1, 2]); // [N, W, C, H]
+        cur_shape = shape_of(rw.ctx, cur);
+    }
+    if params.shape_begin != cur_shape {
         cur = create_reshape(rw, orig, cur, &params.shape_begin);
-        input_shape = params.shape_begin.clone();
     }
     cur = make_pool(rw, orig, cur, &params)?;
 

@@ -63,6 +63,7 @@ pub mod propagate_and_fuse_quantize_dequantize;
 // MILE-9 DSIE: the late tail — the view-like chain bypass
 pub mod remove_view_like_ops_chain;
 pub mod uniquify_branches;
+pub mod uniquify_similar_ops;
 // GQA2 RECONCILE: member 139 — the SDPA scale Multiply folds into the
 // qk conv's static_scale (new module)
 pub mod convert_reduce_to_pooling;
