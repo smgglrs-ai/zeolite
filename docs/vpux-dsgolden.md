@@ -1833,6 +1833,105 @@ Multiply/GroupConv chain is the biggest pinned pair.
 
 
 
+### (j.18) MILE-13 — THE MULTIPLY/SCALESHIFT/DW CHAIN + RESOLVE-STRIDED-
+### SLICE + BRANCHES-CONCAT + ADJUST-GROUP-CONV-SHAPE: NINE ROWS
+### CLOSED (12202/14 -> 12234/10); the gate's precise remainder
+
+**The four translated passes (every one dump-first pinned, every row
+closure measured by the walk):**
+
+1. **resolve-strided-slice** (resolve_strided_slice.rs, the FOUR pinned
+   sites) — ov's `make_slice_plan` (slice_plan.cpp:15-199) desugaring +
+   `shouldConvertStridedSliceOp` + `SlicePlanning` (:81-232: the
+   stride>1 simplified-retained arm, the reverse-axis Slice/Concat
+   chain, the adjacent-1 rank>4 merge, the reshape_out). **StridedSlice
+   56 -> 0 (row CLOSED)**; the 56 identity windows still fold (the
+   Slice identity fold replaces the StridedSlice fold).
+2. **ConvertBranchesConcatToConv** (convert_branches_concat_to_conv.rs,
+   OptimizeSliceMultiplyConcat :905-1153 + the canonicalizer's
+   FuseConstConcat concat.cpp:424-486): the rotate-half chains
+   `Concat(Slice(q,W=64)·(−1), Slice(q,W=64))` become the 1x1
+   Convolution over the NHWC cast with OC-concat shifted-diagonal
+   weights (probes probe-ds13-bcc/-bcc-after: the ref fires 28x,
+   +28 Conv/−28 Multiply/−56 Slice/+56 PermuteCast/+28 const/Concat 0).
+   **Conv −28, Slice +56, Concat +28, AffineReshape −56 — ALL CLOSED.**
+3. **The Multiply/ScaleShift/DW chain**: ConvertMultiplyToScaleShift
+   (convert_to_scale_shift.rs, :524-662 — the scalar-broadcast arm of
+   verifyAndBroadcastInput included, needsSpatialTranspose +
+   checkIfNeedToCloneOpChain 1:1; the transpose-CREATION and
+   opsVec-nonempty arms loud) + the ScaleShiftProcessing block SPLIT
+   (convert_scaleshift_to_depthwise.rs: AdjustScaleShiftForDWConv
+   declines at N==1, ConvertScaleShiftToDW :63-142 fires 28x —
+   `ScaleShift(add, [1,12,1,1])` becomes
+   `GroupConvolution {groups=12}` with the folded [12,1,1,1] weights;
+   convert-broadcast-to-tile stays a pinned gap, no IE.Broadcast at
+   the member). **GroupConv −28 CLOSED; Multiply +55 -> −1 (the
+   lm_head class).** Four reference lit rows flipped Finding->Pass
+   (ConvertMultiplyToScaleShift, ReversedInputs, WithWeightsFront,
+   COnly).
+4. **AdjustGroupConvShape** (adjust_groupconv_shape.rs,
+   ReshapeGroupConvInput :61-229) — **THE [1,48,1,32] OWNER**
+   (probe-ds13-eac: the ref enters ExpandActivationChannels with the
+   DW GroupConvs already aligned, so the expansion never fires there):
+   KeepDimC lcm(12,16)=48 with the W-borrow 1536/48=32, the
+   OC-broadcast splat weights [48,1,1,1], groups=48, the output
+   ShapeCast back. Plus the EAC GroupConvolutionRewriter (:343-396)
+   and verifyChannels' GroupConvolution arm (the arch37xx
+   AlignedChannelsOpModel re-used for 40XX).
+
+**Three bugs the walk caught (the honest record):** (1) my Multiply
+pattern lacked the root-name guard — the greedy driver hands every
+collected op to every pattern, and the q_proj Add walked into the
+transpose arm; (2) the opsVec-empty "clone" arm is not a clone — both
+branches hand the pattern the broadcast const (the reference's
+`input = ...` rebind never touches the use list); (3) the broadcast
+const materialized f16 bytes but stamped the source's f32 storage_elem
+— the EAC filter pad then read 6 f32 elements out of a 12-element
+window; fixed by broadcasting at the STORAGE width (the ContentAttr
+transform composes over the original content).
+
+**THE WALK TABLE (the fired members this mile):**
+
+| # | member | census effect |
+|---|---|---|
+| 25/35/98/131 | resolve-strided-slice (x4 sites) | −112 StridedSlice, +112 Slice (56 identity windows re-fold later) |
+| 112 | convert-branches-concat-to-conv | −28 Multiply, +28 Conv, −56 Slice, +56 PermuteCast, +28 const |
+| ~118 | convert-to-scale-shift (the Multiply pattern) | −28 Multiply, +28 ScaleShift, +28 const (the C-broadcast [1,12,1,1] weights) |
+| 141 | convert-scaleshift-to-dw | −28 ScaleShift, +28 GroupConvolution |
+| 217 | adjust-group-conv-shape | +56 ShapeCast, +27 const (the [1,48,1,32] pairs; the ref CSEs the weights to one) |
+| 218 | expand-activation-channels | +281 Expand, +141 Slice (the band ops; consumed by the tail) |
+
+**THE GATE STATE: OPEN at 12234/10** (was 12202/14; the twelve-mile
+target == 12431 every type exact). Determinism: two runs, byte-equal
+census. The precise remainder, all the late-band view-like pool plus
+the lm_head class:
+
+| exit delta | owner class |
+|---|---|
+| PermuteCast −311 / ShapeCast +113 / Reshape −111 / LayoutCast +84 / MemPermute +28 / const +4 | the late-band view-like composition (members 190-218: optimize-reorders 192, move-permute-post-eltwise 206, propagate-mem-permute-before-op 209, the uniquify/fold tail) — ours folds a different LayoutCast/PC mix than the reference around the SAME op inventory; per-pass dump diffs at the band members are the mile-14 method (the (j.16)/(j.17) entry-pool record) |
+| Add −1 / Multiply −1 / ReduceSum −1 / Tile −1 | the lm_head/embed ±1 class (the (j.14c)/(j.15) record — one missing lm_head dequant mul + the singletons; the ref's zattn-scale consumer divergence is the pinned upstream owner) |
+
+**The VPU-dialect boundary (mile-14's surface, characterized):** the
+exit IR the conversion faces is dominated by the view classes
+(const.Declare 3125, Slice 3108, Convolution 2970, PermuteCast 537,
+ShapeCast 533, AvgPool 224, Add 196, LayoutCast 252, Convert 117,
+Multiply 84, RMS 57, MatMul 56, GroupConvolution 28 @ [1,48,1,32],
+RoPE/MaxPool/SoftMax/Swish/MemPermute 28 each). Our translated
+ConvertIEToVPUNCE surface (conversion/convert_ie_to_vpu_nce.rs) covers
+the NCE classes (MatMul, Convolution, GroupConvolution, MaxPool/AvgPool,
+Add, PermuteQuantize) with the strategy's dynamic legality closures;
+the first stops are (a) the DW GroupConvs [1,48,1,32] against
+`nce_depth_convolution_is_supported_ie`, (b) the quantile-quantized
+Convolutions' weights, and (c) everything the NCE pass does not own —
+the Slice/ShapeCast/LayoutCast/Convert/RMS/RoPE/SoftMax/Swish classes
+are ConvertIEToVPUShapeCastOps/LayoutChanges/SHAVE-conversion surface,
+not NCE. Closing the ten band rows first (the dump-diff method above)
+keeps the entry IR pinned before the conversion begins.
+
+Gates: cargo test 1213 pass / 0 fail (the five byte gates in-suite;
+the pinned-subset 105 -> 110), fmt clean, `zeolite blob` sha256
+`795525b2…c96` EXACT (fresh path), walk determinism exact.
+
 ## (g) Original first-mile characterization (superseded by (c)-(e))
 
 The old stateful HF export stops at `ShapeOf_86426` (opset3) — the
