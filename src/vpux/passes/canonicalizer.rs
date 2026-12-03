@@ -2026,7 +2026,7 @@ fn fold_const_slice(ctx: &mut IrContext, op: OpId) -> Option<ValueId> {
 /// AffineReshape's dimMapping. Returns None on the C++'s std::nullopt
 /// paths (the ambiguous-merge cases); Some(identity) when the input
 /// element type is not per-axis (carried unchanged).
-fn infer_elem_type_affine_reshape(
+pub(crate) fn infer_elem_type_affine_reshape(
     in_ty: &crate::vpux::ir::types::NdType,
     mapping: &[Vec<i64>],
     out_shape: &[i64],

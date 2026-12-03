@@ -1307,10 +1307,14 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
         "dialect/IE/transforms/passes/convert_to_quantized_ops.cpp (:51, 312 lines — the Convert->QuantizeCast->Dequantize bridge arms)",
     ));
     v.push(pass(CanonicalizerPass)); // :52
-    v.push(gap(
-        "IE.propagate-and-fuse-quantize-dequantize",
-        "dialect/IE/transforms/passes/propagate_and_fuse_quantize_dequantize.cpp + NPU37XX impl/propagate_and_fuse_quantize_dequantize_strategy.cpp (:53)",
-    ));
+    v.push(pass(
+        crate::vpux::passes::propagate_and_fuse_quantize_dequantize::PropagateAndFuseQuantizeDequantizePass,
+    )); // :53 — MILE-9 DSIE: TRANSLATED (PropagateDequantize<Dequantize>
+        // — THE enabler: moves the weight Dequantize below the
+        // AffineReshape, re-typing the AR at the remapped per-axis
+        // quant; probe-ctqo vs probe-fqo pin the reference's own
+        // chain reshaping on this member. FuseDequantizeWithMultiplier
+        // + PropagateQuantize are recorded no-fires on this corpus)
     v.push(gap(
         "IE.fuse-convert-with-qdq",
         "dialect/IE/transforms/passes/fuse_convert_with_qdq.cpp (:54)",
@@ -1338,14 +1342,18 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
         "IE.convert-weights-to-i8",
         "dialect/IE/transforms/passes/convert_weights_to_i8.cpp (:67, enableConvertWeightsToU8I4 default TRUE)",
     ));
-    v.push(gap(
-        "IE.convert-to-palletization-lut",
-        "NPU40XX/dialect/IE/impl/convert_to_palletization_lut_strategy.cpp (:70, enableConvertToPalletizationLUT — the exit dump's own !quant.uniform<quantile<ui4>> weight tables PROVE it ran on this corpus)",
-    ));
-    v.push(gap(
-        "IE.convert-to-mixed-precision",
-        "dialect/IE/transforms/passes/convert_to_mixed_precision.cpp (:72, 675 lines) + NPU37XX impl/convert_to_mixed_precision_strategy.cpp (the FloatOut* rewriters — THE Dequantize-into-the-conv absorption)",
-    ));
+    v.push(pass(
+        crate::vpux::passes::convert_to_palletization_lut::ConvertToPalletizationLutPass,
+    )); // :70 — MILE-9 DSIE: TRANSLATED (the ui4 quantile LUT —
+        // changeWeightTypeToLUT + ConvolutionLUTRewriter; the exit
+        // dump's own !quant.uniform<quantile<ui4:f16,{0..7,-8..-1}>>
+        // weight tables PROVE it ran on this corpus)
+    v.push(pass(
+        crate::vpux::passes::convert_to_mixed_precision::ConvertToMixedPrecisionPass,
+    )); // :72 — MILE-9 DSIE: TRANSLATED (THE Dequantize absorption —
+        // the MixedFloatInQuantWeights pair, default-on via
+        // enableFloatInQuantWeightsMixedMode; the FloatOut*/QuantizeWith*
+        // arms are no-fire classes on this W4A16 corpus, recorded)
     v.push(gap(
         "IE.remove-quant-dequant-seq",
         "dialect/IE/transforms/passes/remove_quant_dequant_seq.cpp (:74, enableQuantDequantRemoval default TRUE)",
@@ -1362,10 +1370,11 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
         "IE.fuse-outstanding-dequant",
         "dialect/IE/transforms/passes/fuse_outstanding_dequant.cpp + NPU37XX impl/fuse_outstanding_dequant_strategy.cpp (:87, default TRUE)",
     ));
-    v.push(gap(
-        "IE.convert-to-mixed-precision#2",
-        "dialect/IE/transforms/passes/convert_to_mixed_precision.cpp (:93, the second site — serves FuseQuantizedOps and FuseOutstandingDequant)",
-    ));
+    v.push(pass(
+        crate::vpux::passes::convert_to_mixed_precision::ConvertToMixedPrecisionPass,
+    )); // :93 — the second site (serves FuseQuantizedOps and
+        // FuseOutstandingDequant; the same translated pass — no-fire
+        // after the :72 absorption consumed the population)
     v.push(gap(
         "IE.fuse-outstanding-quant",
         "dialect/IE/transforms/passes/fuse_outstanding_quant.cpp + NPU37XX impl/fuse_outstanding_quant_strategy.cpp (:95, default TRUE)",

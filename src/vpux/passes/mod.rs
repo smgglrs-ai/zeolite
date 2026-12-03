@@ -49,6 +49,13 @@ pub mod convert_const_dynamic_dequantize_to_dequantize;
 pub mod convert_dq_raw_data_type_to_quantized;
 pub mod convert_dynamic_dequantize_to_fakequantize;
 pub mod convert_precision_to_i32;
+// MILE-9 DSIE: the Dequantize absorption pair — the ui4 palletization
+// LUT (:70) + the MixedFloatInQuantWeights mixed-precision arm (:72)
+pub mod convert_to_mixed_precision;
+pub mod convert_to_palletization_lut;
+// MILE-9 DSIE: the Deq propagation ENABLER (:53 — moves the Dequantize
+// below the weight-side AffineReshape so the absorption can match)
+pub mod propagate_and_fuse_quantize_dequantize;
 // GQA2 RECONCILE: member 139 — the SDPA scale Multiply folds into the
 // qk conv's static_scale (new module)
 pub mod convert_reduce_to_pooling;
