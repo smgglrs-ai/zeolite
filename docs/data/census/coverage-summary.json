@@ -1,5 +1,5 @@
 {
- "covered_any_form_pct": 32.1,
+ "covered_any_form_pct": 35.1,
  "demand_names_not_in_supply": [
   "IE.arch37xx.initial-low-precision-transformations",
   "IE.batch-op-processing-pipeline-rewriter-executor",
@@ -55,8 +55,8 @@
   "ranked": [],
   "types_not_importable": 0
  },
- "loud_gap_pct": 28.5,
- "ops_modeled_total": 131,
+ "loud_gap_pct": 25.5,
+ "ops_modeled_total": 141,
  "ops_per_dialect": {
   "Bytecode": {
    "modeled": 0,
@@ -94,7 +94,7 @@
    "supply": 2
   },
   "IE": {
-   "modeled": 68,
+   "modeled": 78,
    "registered": 237,
    "supply": 237
   },
@@ -168,8 +168,8 @@
  "ops_supply_total": 972,
  "pass_status_counts": {
   "ABSENT": 210,
-  "gap": 152,
-  "implemented-unregistered": 3,
+  "gap": 136,
+  "implemented-unregistered": 19,
   "noop-analysis": 3,
   "noop-proven": 45,
   "noop-root-absent": 22,
@@ -178,8 +178,8 @@
  },
  "pass_status_counts_gated_mentions": {
   "ABSENT": 65,
-  "gap": 21,
-  "implemented-unregistered": 1,
+  "gap": 18,
+  "implemented-unregistered": 4,
   "noop-proven": 10,
   "noop-root-absent": 2,
   "translated": 16,
@@ -188,8 +188,8 @@
  "silently_absent_pct": 39.4,
  "supply_mention_match_kinds": {
   "alias": 68,
-  "exact": 367,
-  "implemented-unregistered": 5,
+  "exact": 341,
+  "implemented-unregistered": 31,
   "none": 230,
   "prefix": 8
  },
