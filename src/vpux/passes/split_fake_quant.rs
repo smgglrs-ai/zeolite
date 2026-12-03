@@ -422,6 +422,28 @@ impl RewritePattern for UseConstDequant {
             levels,
             real_elem,
         );
+        // mile-14 debug: the lm_head/embed arm decision (the reference's
+        // lm_head goes the DynDeq arm — its bounds-derived zps are
+        // all-equal where ours currently are not)
+        if std::env::var("ZEOLITE_DS14_FQ_DEBUG").is_ok() {
+            let zps_of = |lo: &[f64], hi: &[f64]| -> Vec<i64> {
+                lo.iter()
+                    .zip(hi)
+                    .map(|(&l, &h)| (-l / ((h - l) / (levels - 1) as f64)).round() as i64)
+                    .collect()
+            };
+            let iz = zps_of(&in_low_vals, &in_high_vals);
+            let oz = zps_of(&out_low_vals, &out_high_vals);
+            let d = |v: &[i64]| {
+                let uniq: std::collections::BTreeSet<i64> = v.iter().copied().collect();
+                format!("n={} uniq={} first={:?}", v.len(), uniq.len(), &v[..v.len().min(3)])
+            };
+            println!(
+                "ds14-fq: loc={loc} levels={levels} signed={is_signed} multi_zp={multi_zero_point} in_zp[{}] out_zp[{}]",
+                d(&iz),
+                d(&oz)
+            );
+        }
         if multi_zero_point {
             // :547-560 — the const_dequantized arm:
             // `inConstAttr.transform().castElemType(qElemType).dequantize()`

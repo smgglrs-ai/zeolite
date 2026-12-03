@@ -46,7 +46,7 @@ echo "=== genai: dumping IR BEFORE passes matching '$FILTER' -> $STEM.ir ==="
 bash "$(dirname "$0")/mem-gate.sh" bash -c "
     ulimit -v 16000000
     cd '$OUT'
-    timeout 600 '$ZEO' vpux-golden '$MODEL/openvino_model.xml' '$MODEL/openvino_model.bin' \
+    timeout 2400 '$ZEO' vpux-golden '$MODEL/openvino_model.xml' '$MODEL/openvino_model.bin' \
         -o '$STEM.probe.blob' --options ''
 " >"$OUT/$STEM.log" 2>&1 || { echo "compile FAILED (see $OUT/$STEM.log)"; tail -5 "$OUT/$STEM.log"; exit 1; }
 tail -1 "$OUT/$STEM.log"
