@@ -458,17 +458,36 @@ impl<'m, 'a> Importer<'m, 'a> {
                 decl.size, layer.friendly_name
             ));
         }
-        let content = Content {
-            bytes: self.model.weights,
-            offset: decl.offset,
-            size: decl.size,
+        // THE MILE-15 PAYLOAD FIX: a pass-synthesized Constant
+        // (`decl.owned` — the ConstantFolding reprise's folded values,
+        // e.g. the lm_head/embed zp/scale Converts of the compressed
+        // export) has NO `.bin` window: `decl.offset` indexes
+        // `model.owned_weights`. Routing those through the `.bin`
+        // window read garbage (bin offset 351988 landed inside
+        // embed_tokens.weight, not the folded zp payload). The owned
+        // consts are small (folded shape/zp/scale values — the
+        // multi-GB weights are never `owned`), so the copy is bounded;
+        // the `.bin`-backed majority stays the zero-copy Content
+        // window (IE.cpp:1219-1223 — the buffer window contract).
+        let content = if decl.owned {
+            IeAttr::OwnedContent {
+                elem: decl.element_type,
+                shape: tensor_type.shape.clone(),
+                bytes: self.model.const_bytes(decl)?.to_vec(),
+            }
+        } else {
+            IeAttr::Content(Content {
+                bytes: self.model.weights,
+                offset: decl.offset,
+                size: decl.size,
+            })
         };
         self.push_op(
             layer,
             OpName::new("const", "Declare"),
             Vec::new(),
             vec![tensor_type],
-            vec![("content", IeAttr::Content(content))],
+            vec![("content", content)],
         );
         Ok(())
     }

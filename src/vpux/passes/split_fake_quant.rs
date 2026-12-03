@@ -181,10 +181,195 @@ fn is_low_precision_type_range(low: f64, high: f64, levels: i64, is_signed: bool
     }
 }
 
-/// The minimal getQuantizedType (fake_quantize_utils.cpp:262-341) —
-/// the per-tensor splat and the per-axis equal-shape arms (the forms
-/// the A member's bounds consts take). Other broadcast forms decline
-/// (None). `ignore_zp_check` mirrors the const-input call site.
+/// utils/quantization.cpp:724-795 `vpux::calcScaleAndZeroPoint` — the
+/// scale/zp derivation for ONE (rMin, rMax) range at a (qMin, qMax)
+/// storage interval. The failure arms are LOAD-BEARING here (they are
+/// the reference's decline path for the lm_head/embed class): the
+/// degenerate single-scalar range (scale=rMin, zp 0 / the negative
+/// scalar's zp=2 LLVM workaround), the range-without-zero failure
+/// (negative zps are unsupported in the DPU PPE), the tiny-scale
+/// epsilon clamps, and the qMin-offset zp `round(qMin - rMin/scale)`
+/// (NOT `-rMin/scale` — the offset matters for signed storages).
+fn calc_scale_and_zero_point(q_min: f64, q_max: f64, r_min: f64, r_max: f64) -> Option<(f64, i64)> {
+    let eps = f64::EPSILON;
+    // :733-747 — the single-scalar range [r, r]
+    if (r_max - r_min).abs() < eps {
+        let scale = r_min;
+        if scale.abs() < eps {
+            return Some((1.0, 0));
+        }
+        if scale >= eps {
+            return Some((scale, 0));
+        }
+        if scale <= -eps {
+            return Some((scale * -1.0, 2));
+        }
+        return None; // "Unhandled scale value"
+    }
+    // :749-756 — ranges without value zero generate a negative
+    // zero-point which is not supported in the DPU PPE pipeline
+    let contains_zero = (r_min <= 0.0 && r_max >= 0.0) || (r_min >= 0.0 && r_max <= 0.0);
+    if !contains_zero {
+        return None;
+    }
+    // :758-772 — the scale + the tiny-scale epsilon clamps
+    let scale = (r_max - r_min) / (q_max - q_min);
+    let min_scale = eps;
+    if scale.abs() < min_scale {
+        return Some(if scale < 0.0 { (-min_scale, 0) } else { (min_scale, 0) });
+    }
+    // :774-777 — the (|scale| <= eps) arm is dead after the clamp arm
+    // above (kept for line parity with :774)
+    if scale.abs() <= eps {
+        return None;
+    }
+    // :784-788 — the zero point, WITH the qMin offset
+    let x = q_min - r_min / scale;
+    Some((scale, x.round() as i64))
+}
+
+/// IE::broadcastRange (dialect/IE/utils/quantization.hpp:28-51) over
+/// the folded bounds VALUES: equal sizes pass through; NUMPY
+/// replicates the size-1 side (any other size mismatch is a throw in
+/// the reference — a failure here); NONE_OR_EXPLICIT leaves both
+/// unchanged (the caller's zip then truncates at the shorter side,
+/// std::zip semantics).
+fn broadcast_range_vals(low: &mut Vec<f64>, high: &mut Vec<f64>, numpy: bool) -> Result<(), String> {
+    if low.len() == high.len() {
+        return Ok(());
+    }
+    if !numpy {
+        return Ok(());
+    }
+    let n = low.len().max(high.len());
+    let (replicate_low, splat) = if low.len() < high.len() {
+        (true, *low.first().ok_or("empty low bounds")?)
+    } else {
+        (false, *high.first().ok_or("empty high bounds")?)
+    };
+    let src = if replicate_low { &high } else { &low };
+    if src.len() == 1 {
+        // degenerate: both sides size-1 vs size-1 cannot reach here
+        return Err("broadcastRange: both sides are size 1".into());
+    }
+    let out = vec![splat; n];
+    if replicate_low {
+        *low = out;
+    } else {
+        *high = out;
+    }
+    Ok(())
+}
+
+/// `getScalesAndZeroPointsFromContentAttr` (dialect/IE/utils/
+/// quantization.cpp:337-408) over the folded bounds values: the
+/// storage interval from (levels, isSigned), the value broadcast,
+/// then per-element calcScaleAndZeroPoint — ANY element failure fails
+/// the whole derivation.
+fn get_scales_and_zero_points(
+    low_vals: &[f64],
+    high_vals: &[f64],
+    levels: i64,
+    is_signed: bool,
+    numpy: bool,
+) -> Option<(Vec<f64>, Vec<i64>)> {
+    let (mn, mx, _) = storage_params_for_levels(levels, is_signed)?;
+    let mut lows = low_vals.to_vec();
+    let mut highs = high_vals.to_vec();
+    broadcast_range_vals(&mut lows, &mut highs, numpy).ok()?;
+    if lows.len() != highs.len() {
+        return None; // "Low values size should equal high values size"
+    }
+    let mut scales = Vec::with_capacity(lows.len());
+    let mut zps = Vec::with_capacity(lows.len());
+    for (&l, &h) in lows.iter().zip(highs.iter()) {
+        let (s, z) = calc_scale_and_zero_point(mn as f64, mx as f64, l, h)?;
+        scales.push(s);
+        zps.push(z);
+    }
+    Some((scales, zps))
+}
+
+/// `IE::broadcastEltwiseShape` over two shapes (the numpy
+/// right-aligned form): pad the shorter with leading 1s, then the
+/// per-dim broadcast; a mismatch on two non-1 dims fails.
+fn broadcast_shapes(a: &[i64], b: &[i64]) -> Option<Vec<i64>> {
+    let (long, short) = if a.len() >= b.len() { (a, b) } else { (b, a) };
+    let mut out = Vec::with_capacity(long.len());
+    for i in 0..long.len() {
+        let s = if i + short.len() >= long.len() {
+            short[i + short.len() - long.len()]
+        } else {
+            1
+        };
+        let l = long[i];
+        out.push(if l == s {
+            l
+        } else if l == 1 {
+            s
+        } else if s == 1 {
+            l
+        } else {
+            return None;
+        });
+    }
+    Some(out)
+}
+
+/// `IE::getQuantizedDimension` (quantization.cpp:246-263): the single
+/// non-1 dim of the broadcast shape.
+fn get_quantized_dimension(low_shape: &[i64], high_shape: &[i64]) -> Option<usize> {
+    let bc = broadcast_shapes(low_shape, high_shape)?;
+    let mut dim: Option<usize> = None;
+    for (i, &d) in bc.iter().enumerate() {
+        if d != 1 {
+            if dim.is_some() {
+                return None;
+            }
+            dim = Some(i);
+        }
+    }
+    dim
+}
+
+/// `containsValueZero` (split_fake_quant.cpp:127-137) — every
+/// broadcast (low, high) pair's range contains zero (the rMin > rMax
+/// negative-scale signaling ranges count as containing zero).
+fn contains_value_zero(low_vals: &[f64], high_vals: &[f64], numpy: bool) -> bool {
+    let contains_zero =
+        |low: f64, high: f64| (low <= 0.0 && high >= 0.0) || (low >= 0.0 && high <= 0.0);
+    let mut lows = low_vals.to_vec();
+    let mut highs = high_vals.to_vec();
+    if broadcast_range_vals(&mut lows, &mut highs, numpy).is_err() {
+        return false;
+    }
+    lows.iter().zip(&highs).all(|(&l, &h)| contains_zero(l, h))
+}
+
+/// `isScalar` (split_fake_quant.cpp:156-162) — every broadcast IN
+/// (low, high) pair is a single scalar (|high - low| < eps): handled
+/// separately, zero value not required (ZP=0, scale=scalar).
+fn fq_is_scalar(low_vals: &[f64], high_vals: &[f64], numpy: bool) -> bool {
+    let mut lows = low_vals.to_vec();
+    let mut highs = high_vals.to_vec();
+    if broadcast_range_vals(&mut lows, &mut highs, numpy).is_err() {
+        return false;
+    }
+    lows
+        .iter()
+        .zip(&highs)
+        .all(|(&l, &h)| (h - l).abs() < f64::EPSILON)
+}
+
+/// The minimal getQuantizedType (fake_quantize_utils.cpp:262-341 →
+/// quantization.cpp:109-200) — the MILE-15 FAITHFUL FORM: the
+/// scale/zp pairs come from getScalesAndZeroPointsFromContentAttr
+/// (calcScaleAndZeroPoint per element — the qMin-offset zp and the
+/// failure arms), per-axis iff either bound is non-splat, the
+/// equal-zp gate under !ignoreZPCheck, and the quantized dim from the
+/// broadcast shape (getQuantizedDimension). NOTE the reference's
+/// levels arm carries NO zp-in-storage-range check — the without-zero
+/// declines surface as calcScaleAndZeroPoint failures here.
 #[allow(clippy::too_many_arguments)]
 fn get_quantized_type(
     low_vals: &[f64],
@@ -195,89 +380,76 @@ fn get_quantized_type(
     expressed: ElemType,
     is_signed: bool,
     ignore_zp_check: bool,
+    numpy: bool,
 ) -> Option<QuantizedType> {
     let flags = if is_signed { QUANT_FLAG_SIGNED } else { 0 };
     let (mn, mx, storage) = storage_params_for_levels(levels, is_signed)?;
     let storage = QuantStorage::Elem(storage);
-    let denom = (levels - 1) as f64;
+    let (scales, zps) = get_scales_and_zero_points(low_vals, high_vals, levels, is_signed, numpy)?;
     let splat_low = low_vals.windows(2).all(|w| w[0] == w[1]);
     let splat_high = high_vals.windows(2).all(|w| w[0] == w[1]);
-    if splat_low && splat_high && low_vals.len() == 1 && high_vals.len() == 1 {
-        let scale = (high_vals[0] - low_vals[0]) / denom;
-        let zp = (-low_vals[0] / scale).round() as i64;
-        if !ignore_zp_check && !(mn..=mx).contains(&zp) {
-            return None;
-        }
+    let is_per_axis = !splat_low || !splat_high;
+    if !is_per_axis {
         return Some(QuantizedType::Uniform {
             flags,
             storage,
             expressed,
-            scale,
-            zero_point: zp,
+            scale: scales[0],
+            zero_point: zps[0],
             storage_min: mn,
             storage_max: mx,
         });
     }
-    // per-axis: equal, non-scalar shapes (the per-channel out bounds)
-    if low_shape == high_shape && low_vals.len() == high_vals.len() && low_vals.len() > 1 {
-        let quant_dim = low_shape.iter().position(|&d| d != 1)? as i32;
-        let mut scales = Vec::with_capacity(low_vals.len());
-        let mut zps = Vec::with_capacity(low_vals.len());
-        for (&lo, &hi) in low_vals.iter().zip(high_vals.iter()) {
-            let scale = (hi - lo) / denom;
-            let zp = (-lo / scale).round() as i64;
-            if !ignore_zp_check && !(mn..=mx).contains(&zp) {
-                return None;
-            }
-            scales.push(scale);
-            zps.push(zp);
-        }
-        return Some(QuantizedType::UniformPerAxis {
-            flags,
-            storage,
-            expressed,
-            scales,
-            zero_points: zps,
-            quantized_dim: quant_dim,
-            storage_min: mn,
-            storage_max: mx,
-        });
+    // per-axis: the equal-zp gate (only under !ignoreZPCheck) + the
+    // quantized dim from the broadcast shape
+    if !ignore_zp_check && !zps.windows(2).all(|w| w[0] == w[1]) {
+        return None;
     }
-    None
+    let quant_dim = get_quantized_dimension(low_shape, high_shape)? as i32;
+    Some(QuantizedType::UniformPerAxis {
+        flags,
+        storage,
+        expressed,
+        scales,
+        zero_points: zps,
+        quantized_dim: quant_dim,
+        storage_min: mn,
+        storage_max: mx,
+    })
 }
 
-/// hasFQSameZeroPoint (quantization.cpp:952-989) — the zps computed
-/// FROM THE BOUNDS on both sides (getScalesAndZeroPointsFromContentAttr
-/// with isSigned=false), all-equal on each. NOTE the reference's own
-/// lm_head product (probe-ccdd: a LIVE DynDeq{synthetic} with the
-/// splat-128 u8 zp) shows its bounds-derived zps came out equal where
-/// the precise attrs differ — the bounds form is the faithful gate.
+/// hasFQSameZeroPoint (quantization.cpp:952-989) — the MILE-15
+/// FAITHFUL FORM: the zps from getScalesAndZeroPointsFromContentAttr
+/// with isSigned=false on the IN and the OUT bounds separately; both
+/// must be all-equal. A failure of either derivation (the
+/// range-without-zero class) is `false` — MULTI-zero-point, the
+/// const_dequantized arm's gate.
+#[allow(clippy::too_many_arguments)]
 fn has_fq_same_zero_point(
     in_low_vals: &[f64],
     in_high_vals: &[f64],
-    in_low_shape: &[i64],
-    in_high_shape: &[i64],
+    _in_low_shape: &[i64],
+    _in_high_shape: &[i64],
     out_low_vals: &[f64],
     out_high_vals: &[f64],
-    out_low_shape: &[i64],
-    out_high_shape: &[i64],
+    _out_low_shape: &[i64],
+    _out_high_shape: &[i64],
     levels: i64,
     expressed: ElemType,
+    numpy: bool,
 ) -> bool {
-    let zps_of = |lo: &[f64], hi: &[f64], ls: &[i64], hs: &[i64]| -> Option<Vec<i64>> {
-        let q = get_quantized_type(lo, hi, ls, hs, levels, expressed, false, true)?;
-        Some(match q {
-            QuantizedType::Uniform { zero_point, .. } => vec![zero_point],
-            QuantizedType::UniformPerAxis { zero_points, .. } => zero_points,
-        })
-    };
-    let Some(in_zps) = zps_of(in_low_vals, in_high_vals, in_low_shape, in_high_shape) else {
+    let _ = expressed;
+    let Some((_, in_zps)) =
+        get_scales_and_zero_points(in_low_vals, in_high_vals, levels, false, numpy)
+    else {
         return false;
     };
     if !in_zps.windows(2).all(|w| w[0] == w[1]) {
         return false;
     }
-    let Some(out_zps) = zps_of(out_low_vals, out_high_vals, out_low_shape, out_high_shape) else {
+    let Some((_, out_zps)) =
+        get_scales_and_zero_points(out_low_vals, out_high_vals, levels, false, numpy)
+    else {
         return false;
     };
     out_zps.windows(2).all(|w| w[0] == w[1])
@@ -334,6 +506,20 @@ impl RewritePattern for UseConstDequant {
         let out_low_shape = rw.ctx.value(operands[3]).ty.shape.raw().to_vec();
         let in_high_shape = rw.ctx.value(operands[2]).ty.shape.raw().to_vec();
         let out_high_shape = rw.ctx.value(operands[4]).ty.shape.raw().to_vec();
+        // the FQ's auto_broadcast (getAutoBroadcast — every FQ on this
+        // corpus is NUMPY, stamped by the A member)
+        let numpy = matches!(rw.ctx.get_attr(op, "auto_broadcast"), Some(Attribute::Str(s)) if s == "NUMPY");
+        // :175 — hasRangeWithoutZero && !isScalar: the #E-122320
+        // decline (per-channel quantization whose ranges lack value
+        // zero produce negative zps, unsupported on the DPU PPE) — the
+        // FQ stays legal and is consumed by later members (the
+        // lm_head/embed class). THE MILE-15 DECLINE: faithful now that
+        // the zp/scale consts carry their true payloads.
+        let has_range_without_zero = !contains_value_zero(&in_low_vals, &in_high_vals, numpy)
+            || !contains_value_zero(&out_low_vals, &out_high_vals, numpy);
+        if has_range_without_zero && !fq_is_scalar(&in_low_vals, &in_high_vals, numpy) {
+            return Ok(false);
+        }
         // hasNegativeValues(inLowContent) — the signedness from the
         // input bounds
         let is_signed = in_low_vals.iter().any(|&v| v < 0.0);
@@ -346,6 +532,7 @@ impl RewritePattern for UseConstDequant {
             real_elem,
             is_signed,
             true,
+            numpy,
         )
         .is_none()
         {
@@ -360,6 +547,7 @@ impl RewritePattern for UseConstDequant {
             real_elem,
             is_signed,
             true,
+            numpy,
         )
         .is_none()
         {
@@ -421,6 +609,7 @@ impl RewritePattern for UseConstDequant {
             &out_high_shape,
             levels,
             real_elem,
+            numpy,
         );
         // mile-14 debug: the lm_head/embed arm decision (the reference's
         // lm_head goes the DynDeq arm — its bounds-derived zps are
@@ -464,6 +653,7 @@ impl RewritePattern for UseConstDequant {
                 real_elem,
                 is_signed,
                 true,
+                numpy,
             )
             .ok_or_else(|| {
                 "SplitFakeQuant: the const_dequantized arm's qElemType derivation \
