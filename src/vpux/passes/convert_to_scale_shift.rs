@@ -76,20 +76,24 @@ fn is_scale_shift_adaptation_supported(ctx: &IrContext, op: OpId) -> bool {
 /// convert_to_scale_shift.cpp:187-285 `verifyAndBroadcastInput` — the
 /// non-broadcast path: both shapes rank 4, the input [1, C, 1, 1] with
 /// C matching the output's C (or the broadcast arm — loud below).
+/// The mlir `success`/`failure` contract: Ok(true) = proceed with the
+/// conversion, Ok(false) = the pattern DECLINES (verifyAndBroadcastInput
+/// failed — MILE-12: the [1,1,1,1536] W-form bias Adds hit the W != 1
+/// decline; returning "proceed" there was the ScaleShift +84 row's bug).
 fn verify_and_broadcast_input(
     ctx: &IrContext,
     op: OpId,
     input_shape: &[i64],
     output_shape: &[i64],
-) -> Result<(), String> {
+) -> Result<bool, String> {
     if input_shape.len() != 4 || output_shape.len() != 4 {
-        return Ok(());
+        return Ok(false);
     }
     if input_shape[0] != 1 || input_shape[2] != 1 || input_shape[3] != 1 {
-        return Ok(());
+        return Ok(false);
     }
     if input_shape[1] != output_shape[1] && input_shape[1] != 1 {
-        return Ok(());
+        return Ok(false);
     }
     if input_shape[1] != output_shape[1] && input_shape[1] == 1 {
         return Err(format!(
@@ -99,7 +103,7 @@ fn verify_and_broadcast_input(
             ctx.op(op).loc
         ));
     }
-    Ok(())
+    Ok(true)
 }
 
 /// convert_to_scale_shift.cpp:335-452 `ConvertBiasToScaleShift<BiasTypeOp>`
@@ -243,7 +247,9 @@ impl RewritePattern for ConvertBiasToScaleShift {
         // broadcast/spatial-transpose arms are loud)
         let mul_out_shape = rw.ctx.value(od.results[0]).ty.shape.raw().to_vec();
         let biases_shape = rw.ctx.value(bias_input).ty.shape.raw().to_vec();
-        verify_and_broadcast_input(rw.ctx, op, &biases_shape, &mul_out_shape)?;
+        if !verify_and_broadcast_input(rw.ctx, op, &biases_shape, &mul_out_shape)? {
+            return Ok(false);
+        }
         // :429-437 — the Negative/Subtract bias negation: no corpus path
         if rw
             .ctx
