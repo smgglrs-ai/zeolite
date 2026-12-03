@@ -2366,6 +2366,26 @@ fn main() {
             // tool — the same evidence class as the reference's
             // IE_NPU_IR_PRINTING dumps, for our side of the walk).
             let full_census = std::env::var("ZEOLITE_DSIE_FULL_CENSUS").is_ok();
+            // mile-11: ZEOLITE_DSIE_CONST_AUDIT=<member-idx> prints the
+            // const.Declare use-structure after that member (the +3110
+            // dead-weight-const divergence owner hunt — how many uses
+            // each const carries, and which op classes read them).
+            let const_audit: Option<usize> = std::env::var("ZEOLITE_DSIE_CONST_AUDIT")
+                .ok()
+                .and_then(|v| v.parse().ok());
+            // mile-11: ZEOLITE_DSIE_USE_CHECK=1 verifies the use lists
+            // after every member (every use entry owned by a live op
+            // whose operand points back; every live operand present in
+            // its value's use list) and reports the FIRST member with
+            // stale entries — the arena-shell hunt (dead ops holding
+            // use slots on consts block the trivially-dead erasure).
+            let use_check = std::env::var("ZEOLITE_DSIE_USE_CHECK").is_ok();
+            // mile-11: ZEOLITE_DSIE_MP_AUDIT=<member-idx> prints every
+            // MemPermute's mem_perm + producer/user op classes after
+            // that member (the late-MP-chain composition hunt).
+            let mp_audit: Option<usize> = std::env::var("ZEOLITE_DSIE_MP_AUDIT")
+                .ok()
+                .and_then(|v| v.parse().ok());
             let mut stopped_at: Option<&'static str> = None;
             for (i, e) in entries.into_iter().enumerate() {
                 use zeolite::vpux::passes::ie::IEPipelineEntry;
@@ -2415,6 +2435,137 @@ fn main() {
                                     d
                                 );
                                 pre = post;
+                                if const_audit == Some(i) {
+                                    use std::collections::BTreeMap;
+                                    let mut by_uses: BTreeMap<usize, usize> = BTreeMap::new();
+                                    let mut reader_classes: BTreeMap<String, usize> =
+                                        BTreeMap::new();
+                                    let mut zero_use_loc_kinds: BTreeMap<String, usize> =
+                                        BTreeMap::new();
+                                    for op in ctx.walk_block(ctx.module_block()) {
+                                        if ctx.op(op).name
+                                            != zeolite::vpux::ir::OpName::new("const", "Declare")
+                                        {
+                                            continue;
+                                        }
+                                        let n_uses: usize = ctx
+                                            .op(op)
+                                            .results
+                                            .iter()
+                                            .map(|&r| ctx.value(r).uses.len())
+                                            .sum();
+                                        *by_uses.entry(n_uses).or_insert(0) += 1;
+                                        if n_uses == 0 {
+                                            let loc = ctx.op(op).loc.clone().unwrap_or_default();
+                                            let kind = if loc.ends_with(".quantizecast") {
+                                                "quantizecast".to_string()
+                                            } else if loc.contains(".mem_permute_") {
+                                                "mem_permute".to_string()
+                                            } else if loc.contains(".reshape_") {
+                                                "reshape".to_string()
+                                            } else if loc.contains(".convert") {
+                                                "convert".to_string()
+                                            } else {
+                                                "plain".to_string()
+                                            };
+                                            *zero_use_loc_kinds.entry(kind).or_insert(0) += 1;
+                                        }
+                                        for &r in &ctx.op(op).results {
+                                            for u in &ctx.value(r).uses {
+                                                *reader_classes
+                                                    .entry(ctx.op(u.op).name.to_string())
+                                                    .or_insert(0) += 1;
+                                            }
+                                        }
+                                    }
+                                    println!("vpux-dsie: CONST AUDIT after member {i}:");
+                                    for (n, c) in &by_uses {
+                                        println!("vpux-dsie:   consts with {n} uses: {c}");
+                                    }
+                                    for (k, c) in &zero_use_loc_kinds {
+                                        println!("vpux-dsie:   0-use kind {k}: {c}");
+                                    }
+                                    for (k, c) in reader_classes {
+                                        println!("vpux-dsie:   read by {k}: {c}");
+                                    }
+                                }
+                                if use_check {
+                                    // stale: a use entry whose owner is
+                                    // dead, or whose owner operand no
+                                    // longer points at the value
+                                    let mut stale_dead: std::collections::BTreeMap<String, usize> =
+                                        std::collections::BTreeMap::new();
+                                    let mut stale_mismatch = 0usize;
+                                    let mut dangling = 0usize;
+                                    for v in 0..ctx.values.len() {
+                                        let uses = ctx.values[v].uses.clone();
+                                        for u in uses {
+                                            if u.op.0 as usize >= ctx.ops.len() {
+                                                dangling += 1;
+                                                continue;
+                                            }
+                                            let od = &ctx.ops[u.op.0 as usize];
+                                            if od.block.is_none() {
+                                                *stale_dead
+                                                    .entry(od.name.to_string())
+                                                    .or_insert(0) += 1;
+                                            } else if od.operands.get(u.operand).copied()
+                                                != Some(zeolite::vpux::ir::ValueId(v as u32))
+                                            {
+                                                stale_mismatch += 1;
+                                            }
+                                        }
+                                    }
+                                    if !stale_dead.is_empty() || stale_mismatch > 0 || dangling > 0
+                                    {
+                                        println!(
+                                            "vpux-dsie: USE CHECK after member {i}: stale-dead {:?} mismatch {stale_mismatch} dangling {dangling}",
+                                            stale_dead
+                                        );
+                                    }
+                                }
+                                if mp_audit == Some(i) {
+                                    use std::collections::BTreeMap;
+                                    let mut rows: BTreeMap<String, usize> = BTreeMap::new();
+                                    for op in ctx.walk_block(ctx.module_block()) {
+                                        if ctx.op(op).name
+                                            != zeolite::vpux::ir::OpName::new("IE", "MemPermute")
+                                        {
+                                            continue;
+                                        }
+                                        let mem_perm = ctx
+                                            .get_attr(op, "mem_perm")
+                                            .map(|a| format!("{a:?}"))
+                                            .unwrap_or_else(|| "?".into());
+                                        let in_op = ctx.op(op).operands[0];
+                                        let producer = ctx
+                                            .defining_op(in_op)
+                                            .map(|p| ctx.op(p).name.op.clone())
+                                            .unwrap_or_else(|| "arg".into());
+                                        let users: Vec<String> = {
+                                            let r = ctx.op(op).results[0];
+                                            ctx.value(r)
+                                                .uses
+                                                .iter()
+                                                .map(|u| ctx.op(u.op).name.op.clone())
+                                                .collect()
+                                        };
+                                        let users = if users.is_empty() {
+                                            "NONE".to_string()
+                                        } else {
+                                            users.join(",")
+                                        };
+                                        *rows
+                                            .entry(format!(
+                                                "perm={mem_perm} <- {producer} -> {users}"
+                                            ))
+                                            .or_insert(0) += 1;
+                                    }
+                                    println!("vpux-dsie: MP AUDIT after member {i}:");
+                                    for (k, c) in &rows {
+                                        println!("vpux-dsie:   {c:>4} x {k}");
+                                    }
+                                }
                             }
                             Err(err) => {
                                 println!(

@@ -133,8 +133,14 @@ impl RewritePattern for ConvertDQRawDataTypeToQuantized {
             crate::vpux::ir::Attribute::Str(quant.to_mlir_string()),
         );
         let cast_out = rw.ctx.op(cast).results[0];
-        rw.ctx.op_mut(op).operands[0] = cast_out;
         // mlir OpOperand::set — assign WITH the use-list update
+        // (MILE-11: the preceding direct `operands[0] =` write was the
+        // +3110 dead-const row's root cause — it swapped the operand
+        // BEFORE set_operand could unregister the DynDeq's use of the
+        // original weight const, so the const kept a stale use entry
+        // forever, blocked the trivially-dead erasure, and the walk
+        // carried 3082 arena-shell DynDeq uses into the band; found by
+        // the ZEOLITE_DSIE_USE_CHECK use-list audit)
         rw.ctx.set_operand(op, 0, cast_out);
         Ok(true)
     }
