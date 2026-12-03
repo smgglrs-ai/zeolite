@@ -140,7 +140,7 @@ fn get_permutation_from_orders(in_order: &DimsOrder, out_order: &DimsOrder) -> D
 /// the HW compilation mode, the NCE-support of the layer, the >= 8-bit
 /// element, the six N-major ODU orders, the moveD0ToTheFront trivial
 /// fallback and the unit batch.
-fn vpu_is_supported_permutation(ctx: &IrContext, nce_op: OpId, permute_op: OpId) -> bool {
+pub fn vpu_is_supported_permutation(ctx: &IrContext, nce_op: OpId, permute_op: OpId) -> bool {
     // :31-33 — ReferenceSW mode declines (the compilation is DefaultHW)
     // :36-38 — NCEInvariant::isSupported(nceOp): the corpus NCE layers
     // at this position are the 1x1 f16 Convolutions

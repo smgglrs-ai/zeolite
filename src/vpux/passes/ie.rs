@@ -1524,10 +1524,14 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
         "IE.optimize-reduce-ops-with-mem-permute",
         "dialect/IE/transforms/passes/optimize_reduce_ops_with_mem_permute.cpp (MemPermutePositioning:4)",
     ));
-    v.push(gap(
-        "IE.move-permute-post-eltwise",
-        "dialect/IE/transforms/passes/move_permute_post_eltwise.cpp (MemPermutePositioning:5; option default TRUE)",
-    ));
+    // MILE-11 DSIE: IE.move-permute-post-eltwise — TRANSLATED
+    // (move_permute_post_eltwise.cpp 1:1, 914 l; probe-mp11: the
+    // reference fires at this position — +142 PC/+137 SC/-85 PQ in the
+    // :315-321 chain; our walk's MP population feeds ARs, a recorded
+    // no-fire on our composition)
+    v.push(pass(
+        crate::vpux::passes::move_permute_post_eltwise::MovePermutePostEltwisePass,
+    )); // MemPermutePositioning:5 (option default TRUE)
     v.push(pass(crate::vpux::passes::ie::CanonicalizerPass)); // MemPermutePositioning:6 (:315)
                                                               // MILE-10 DSIE: IE.legalize-nd-mem-permute — TRANSLATED
                                                               // (probe-band10b: FIRES on this corpus — -112 IE.MemPermute)
@@ -1541,10 +1545,14 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
         crate::vpux::passes::propagate_mem_permute_before_op::PropagateMemPermuteBeforeOpPass,
     )); // MemPermutePositioning:8
     v.push(pass(crate::vpux::passes::ie::CanonicalizerPass)); // MemPermutePositioning:10 (:320)
-    v.push(gap(
-        "IE.propagate-mem-permute-through-eltwise",
-        "dialect/IE/transforms/passes/propagate_mem_permute_through_eltwise.cpp (MemPermutePositioning:12; option default TRUE)",
-    ));
+                                                              // MILE-11 DSIE: IE.propagate-mem-permute-through-eltwise —
+                                                              // TRANSLATED (propagate_mem_permute_through_eltwise.cpp 1:1,
+                                                              // 1281 l; probe-mp11: the reference fires at :322 — −28 PC/−26 SC
+                                                              // over the :322-324 chain; our walk's MP population feeds ARs, a
+                                                              // recorded no-fire on our composition)
+    v.push(pass(
+        crate::vpux::passes::propagate_mem_permute_through_eltwise::PropagateMemPermuteThroughEltwisePass,
+    )); // MemPermutePositioning:12 (option default TRUE)
     v.push(pass(crate::vpux::passes::ie::CsePass)); // MemPermutePositioning:13 (:324)
     v.push(gap(
         "IE.uniquify-similar-ops",

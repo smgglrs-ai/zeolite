@@ -1179,8 +1179,11 @@ fn pinned_pipeline_reaches_the_recorded_gaps_in_order() {
     // :116 the expansion builder) + the MemPermuteProcessing block
     // (the rewriter executor :339 + convert-mem-permute-to-op :340 +
     // the block canonicalizer :341) + legalize-nd-mem-permute
-    // (MemPermutePositioning:7) + adjust-convolution-weights (:107) = 95
-    assert_eq!(translated, 95, "the translated subset shrank"); // the pinned prefix order (NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198)
+    // (MemPermutePositioning:7) + adjust-convolution-weights (:107) = 95;
+    // MILE-11 DSIE: + move-permute-post-eltwise
+    // (MemPermutePositioning:5) + propagate-mem-permute-through-
+    // eltwise (MemPermutePositioning:12) — the two firing members = 97
+    assert_eq!(translated, 97, "the translated subset shrank"); // the pinned prefix order (NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198)
     assert_eq!(
         &names[..4],
         &[

@@ -1611,6 +1611,128 @@ EXACT (fresh path). The pinned translated-subset count re-pinned
    `deepseek-genai.ConvertIEToVPUNCE.BEFORE.ir` is the entry IR; the
    VPU-dialect walk section starts when the gate closes.
 
+**THE MILE-11 ENTRY POINTS (re-ranked by the corrected owner map):**
+1. **The canonicalizer's MemPermute fold** (member 188) — our fold
+   over-collapses the MP population the reference's late chain
+   consumes (MP 677 -> ours ~all folded; ref keeps 142). Diff our
+   fold against the reference's own MemPermute canonicalization
+   patterns; this unblocks the -367 PC / +112 MP exit rows.
+2. **move-permute-post-eltwise** (:315, 914 l — ref +142 PC/+137 SC)
+   and **propagate-mem-permute-through-eltwise** (:322, 1281 l — ref
+   -28 PC/-26 SC).
+3. **The PRE-BAND population** (the low-precision block region,
+   members ~93-161): the const +3110 (the absorption's dead weight
+   consts — the driver-cleanup/DCE semantics), the Conv/MM/GC route,
+   the Slice +1344/StridedSlice +56, and the eltwise rows. THE GATE
+   CANNOT CLOSE IN THE BAND — the next census movement must come from
+   here.
+4. **THE IE-EXIT GATE** (== 12431) — still OPEN at 17132/21.
+5. **ConvertIEToVPUNCE** — unchanged: the exit dump
+   `deepseek-genai.ConvertIEToVPUNCE.BEFORE.ir` is the entry IR; the
+   VPU-dialect walk section starts when the gate closes.
+
+### (j.16) MILE-11 — THE STALE-USE BUG: THE +3110 CONST ROW CLOSED
+### (17132 -> 14050); THE TWO FIRING MEMBERS TRANSLATED AND FIRING
+### (14050 -> 14024/20); THE MP-FOLD MODEL CORRECTED (2026-12-03c)
+
+**The MP-fold entry point was a misattribution (the fifth dump-first
+reversal).** The mile's probe (`probe-mp11`, one reference compile,
+filter `ConvertToMemPermute|MovePermutePostEltwise|
+PropagateMemPermuteThroughEltwise`, three sections, mem-gated and
+kept as the band evidence): the reference ENTERS convert-to-mem-permute
+with Reorder 650 / PC 308 / PQ 85 and leaves its :311 canonicalizer +
+softmax-prop + reduce-ops at MP 142 / PC 622 — it folds 508/650 = 78%
+of its MP pool. OURS folds 565/677 = 83% at member 188 (341
+trivialized to PC, 224 MP∘MP fusions, 112 kept). The fold RULES and
+their firing fraction MATCH; the (j.15) "our canonicalizer folds
+MemPermute into PermuteCast more aggressively" model is REFUTED. The
+real band divergence is the ENTRY-POOL composition: ours enters
+convert-to-mem-permute with Reorder 677 / PC 140 / PQ 56 / ShapeCast
+112 where the reference has Reorder 650 / PC 308 / PQ 85 / ShapeCast
+0 — ours is missing ~168 PC + ~29 PQ, carries 112 extra ShapeCasts
+(our optimize-reorders' ReorderWithShapeChange converts 112 Reshapes
+the reference keeps as Reshape — its reorder storm composition
+differs in our adjust-layouts' +11626-Reorder population), and never
+creates the reference's 168 LayoutCasts (its ReorderWithHWEltwise
+class — translated, composition-gated on our side).
+
+**THE +3110 CONST ROW — A REAL MEMORY-MANAGEMENT BUG (the headline).**
+The new `ZEOLITE_DSIE_USE_CHECK` walk hook (the use-list consistency
+audit, run after every member) found the corruption in two members:
+member 65 (+114 mismatch) and member 135 (+2968). ROOT CAUSE:
+`convert_dq_raw_data_type_to_quantized`'s DynDeq re-point carried BOTH
+a direct `operands[0] = cast_out` field write AND the correct
+`set_operand` call — the direct write swapped the operand BEFORE
+`set_operand` could unregister the DynDeq's use of the original weight
+const, so the const kept a STALE use entry forever (once the DynDeq is
+erased, its current operands no longer cover the stale slot;
+`erase_op`'s retain can never remove it). The stale entries (3082 at
+the band — 114 + 2968, growing at the pass's two sites) permanently
+blocked the trivially-dead erasure of the absorption's dead weight
+consts: ours 6230 vs ref 3120 at band entry = the (j.15) "arena
+shells" row, which was NOT arena behavior at all. THE FIX: the
+`set_operand` call alone. **The const row is CLOSED: 6230 -> 3149 (ref
+3121, the +28 AR-class residue). USE CHECK now reports ZERO
+stale/mismatch/dangling after every member.** Exit census
+17132/21 -> **14050/21** in one fix.
+
+**THE TWO FIRING MEMBERS — TRANSLATED (and they FIRE on our walk,
+unlike the mile-10 population-gated pair):**
+
+| pass | lines | state |
+|---|---|---|
+| **IE.move-permute-post-eltwise** | 914 | TRANSLATED 1:1 (PermuteEltwiseRewriter for Add/Multiply/Subtract/GroupConvolution/AvgPool: getEltwiseInputPermute's cast-chain walk with the same-dst_order grandparent declines and the padded-PQ gate, isBeneficialToMovePermute's LayerWithPermute absorption gate, patternCanBeConverted's NHWC/layout/elem-type gates, the channel-alignment ShapeCast-avoidance, the neutral-PermuteCast input chain + the ShapeCast→PermuteCast→output-permute tail with replaceAllUsesExcept, the QuantizeCast insert-point walk; PermuteEltwiseDiffLayoutRewriter's chain-mem_perm equality + NCE-side replay; the verifyGroupConv splat-const gate + verifyAvgPool) — **FIRES at member 191: +84 PC, −56 PQ, +28 MP** (the reference's own −85 PQ class; our PQ row CLOSES) |
+| **IE.propagate-mem-permute-through-eltwise** | 1281 | TRANSLATED 1:1 (OptimizeEltwise's MP-above-the-Add propagation with the LayoutCast sandwich + the QuantizeCast re-creation; OptimizeShapeCastedEltwise's aligned form with the N-merge shape algebra + the identity PermuteCasts; SwapMemPermuteWithSoftmax's axis remap through mem_perm; ExtractODUPermuteFromAdd's getPermutationFromOrders + the in-place Add retyping; ExtractODUPermuteFromEltwiseViewOps; OptimizeIdentityPool<AvgPool/MaxPool>; OptimizeEltwiseSequence's eltwise-chain rewiring; the safeRunOnFunc set INCLUDING the PermuteCast/MemPermute canonicalization patterns :1273-1274) — **FIRES at member 196: +84 LayoutCast, +56 PC, −56 MP** |
+
+Exit census after both: **14024 / 20 diffs** (PermuteQuantize row
+CLOSED; PC −367 → −282; LayoutCast −168 → −111; MemPermute +112 →
++84). Our remaining 84 MPs are the AR/Reshape-feeding classes the
+reference's late chain does not carry either — its exit MP 0 comes
+from the 28-MP MaxPool class inside MemPermuteProcessing (no-fire on
+our composition, recorded).
+
+**THE REMAINING 1593-OP GAP (14024 vs 12431), the corrected owner
+map:**
+
+| exit delta | owner |
+|---|---|
+| Conv +644 / GroupConv −28 / MatMul −56 | the FC→Conv route: ours routes 672 more FCs into plain Convolution where the reference keeps 28 GroupConv + 56 MatMul (pre-band, the convert-fc-to-conv/unroll composition) |
+| Slice +1344 / StridedSlice +56 | pre-band (ours 4453 vs ref 3109 at band entry — created in the LP block region) |
+| Add −85 / Multiply +55 / ScaleShift +84 / Concat +84 / Broadcast +56 | pre-band eltwise composition (the reference's Add 197 vs ours 112 at band entry) |
+| MemPermute +84 / PC −282 / ShapeCast −195 / Reshape −83 / LayoutCast −111 / MaxPool −28 | the band entry-pool composition (the missing 168 PC / 29 PQ classes + the optimize-reorders Reshape→ShapeCast divergence + the reference's MaxPool MP class) |
+| AR +28 / const +28 | the residue class |
+
+**The ±1 lm_head/embed divergence:** unchanged (rides the const row's
+residue class; the (j.14c)/(j.15) record stands).
+
+**Gates:** cargo test **1201 pass / 0 fail** (5 new: the 3
+move-permute tests — the lit-table MovePermutePostAdd pair + the f32
+decline; the 2 propagate-through-eltwise tests — the sequence
+propagation + the multi-use decline with the live-consumer DCE
+reconcile), the five byte gates PASS (in-suite), fmt clean, `zeolite
+blob` sha256 `795525b2...c96` EXACT (fresh path). The pinned
+translated-subset count re-pinned 95 -> 97.
+
+**THE MILE-12 ENTRY POINTS (re-ranked):**
+1. **The Conv +644 route** (the biggest single row): the FC→Conv /
+   unroll composition in the LP block region — ours converts the
+   reference's 28 GroupConv + 56 MatMul classes into plain
+   Convolutions (convert-fc-to-conv's decline arms + the unroll
+   chain's K-split route).
+2. **The Slice +1344 row**: ours 4453 vs ref 3109 at band entry — the
+   decompression/unroll slice population (batch-op-processing +
+   merge-parallel-fc's slice products).
+3. **The eltwise rows** (Add −85 / ScaleShift +84 / Concat +84):
+   the reference's Add 197 / ScaleShift 0 exit composition vs ours
+   112 / 84 — the low-precision block's Add/ScaleShift route.
+4. **THE BAND ENTRY-POOL composition**: the optimize-reorders
+   Reshape→ShapeCasts (112), the missing LayoutCast class (168), the
+   PC/PQ pool shortfall — each a composition divergence in the
+   adjust-layouts/optimize-reorders storm, not a missing pass.
+5. **ConvertIEToVPUNCE** — the exit dump remains the entry IR; the
+   VPU-dialect walk starts when the gate closes.
+
+
 
 
 ## (g) Original first-mile characterization (superseded by (c)-(e))
