@@ -1354,6 +1354,121 @@ the blob sha256 (below). **THE IE-EXIT GATE REMAINS OPEN** at
 4. **THE IE-EXIT GATE** (== 12431) — then the ConvertIEToVPUNCE
    boundary (mile-9: the VPU dialect on the LLM graph).
 
+### (j.14c) MILE-9 — THE DEQUANTIZE ABSORPTION LANDS, THE +2968 ROW
+### CLOSED (32028/22 -> 23124/21); THE OWNER MODEL CORRECTED
+### DUMP-FIRST A THIRD TIME (2026-12-03)
+
+**THE (j.14b) OWNER MODEL WAS WRONG AGAIN — and the correction is the
+mile's headline.** Nine fresh reference probes (the established
+`IE_NPU_IR_PRINTING_FILTER` protocol, mem-gated) bracketed the whole
++2968 IE.Dequantize row member-exactly:
+
+| probe (BEFORE the named pass) | Deq | QC | the state |
+|---|---|---|---|
+| probe-ctpl (ConvertToPalletizationLUT :70) | 2970 | 0 | the ccdd fold state — weight consts `[1,OC,1,IC]!quant(dim 1)`, Deq -> AR -> conv |
+| probe-ctqo (ConvertToQuantizedOps :51) | 2969 | 0 | SAME — the :49 canonicalizer did NOT reshape the consts (9589 AR) |
+| probe-fqo sec1 (FuseQuantizedOps :59) | 2969 | 0 | **the chains reshaped**: consts `[OC,IC,1,1]!quant(dim 0)`, Deq -> conv directly (6620 AR — the weight ARs GONE between :51 and :59) |
+| probe-ctmp sec1 (ConvertToMixedPrecision :72) | 5938 | 2968 | palletization's products: the fresh Deq+QC pair cloned per conv |
+| **probe-rqds (RemoveQuantDequantSeq :74)** | **0** | **0** | **THE ABSORPTION — inside :72 itself**; the consts quantile-typed (8904 quantile prints) |
+| probe-fqo sec2 / cwti4 / fod / dqc (:83/:78/:87/:99) | 0 | 0 | nothing left to consume — every later LowPrecision member is a no-fire |
+
+The consumer is **convert-to-mixed-precision's
+`MixedFloatInQuantWeightsRewriter`** (convert_to_mixed_precision.hpp:
+151-244 — cloned onto the quantized weight, the Dequantize dying with
+the driver's cleanup), active because
+`enableFloatInQuantWeightsMixedMode` defaults TRUE (passes.td:7238-
+7244). The (j.13)/(j.14b) models ("FloatOut\* + fuse-quantized-ops")
+are refuted by the same dumps: **FloatOut needs a quantized ACTIVATION
+(findQuantizedInput on operand 0) — this W4A16 corpus has none — and
+the FuseWith\* set is QuantizeOp-rooted (zero IE.Quantize in the
+graph)**. The ENABLER nobody had pinned: **propagate-and-fuse-
+quantize-dequantize (:53)** — `PropagateDequantize<Dequantize>`
+moves the weight Dequantize BELOW the AffineReshape (the AR re-typed
+at the remapped per-axis quant), which is what makes the OC-axis gate
+in findQuantizedInput match at all. OUR walk was missing this member
+entirely: our convs read AR outputs (the axis gate declined, the
+first absorption attempt no-fired).
+
+**THE TRANSLATED CHAIN (each 1:1, citations in-code):**
+
+| member | pass | the translation |
+|---|---|---|
+| :53 | **IE.propagate-and-fuse-quantize-dequantize** | `PropagateDequantize<Dequantize>` (hpp:158-310) — the AffineReshape hop via the mile-7 `inferElemTypeAffineReshape`; FuseDequantizeWithMultiplier + the PropagateQuantize stage are recorded no-fires (the corpus Deqs feed ARs; zero IE.Quantize) |
+| :70 | **IE.convert-to-palletization-lut** | the NPU40XX conversion pass on our ConversionDriver: `isLegalTensorElemForPalletization` + `changeWeightTypeToLUT`'s shifted LUT (the exit dump's own `!quant.uniform<!quant.quantile<ui4:f16,{0..7,-8..-1}>>` tables, test-pinned) + `ConvolutionLUTRewriter` over Conv/GroupConv/MatMul |
+| :72/:93 | **IE.convert-to-mixed-precision** | `MixedFloatInQuantWeights<Conv,GroupConv>` in full + the shared helpers (findQuantizedInput, getLegal\*QuantAxes, isSymmetricQuantType, hasNegativeScales, `approximate<int16_t>`/computeMultShiftApproximation, checkRescaledQuantApproximationForConvBasedOp, the arch37xx isMixPrecisionSupported + NCEInvariant::verifyKernel); FloatOut{Conv,GroupConv,MatMul} down to their activation gates (the deep tails — checkRescaledBiasRange's NCESparsity/PPE machinery — loud on their unreachable paths); the rest recorded no-fires |
+| :25 | **IE.remove-view-like-ops-chain** | the optimize-view-like-ops block head (ViewLikeOpsChainRewriter — the type-returning pure-view chain bypass, the IE ViewLike set: QC/AR/Reshape/ShapeCast/Squeeze/Unsqueeze/LayoutCast/PermuteCast). probe-rvl: the REFERENCE is already at the exit census (AR 599/PC 848) BEFORE this pass — a verified no-fire at this position in both compilers |
+
+convert-weights-to-i8 (:67) and convert-weights-to-unsigned (:58/:77)
+stay recorded gaps — the dump pins them as NO-FIRES on this corpus
+(their targets are the u8:zp-128 and u4:zp-8 / si8 weight classes; the
+corpus weights are i4:zp-0, and the probe chain shows no type changes
+across their boundaries).
+
+**THE WALK TABLE (this mile's deltas; every earlier row unchanged):**
+
+| # | member | census effect |
+|---|---|---|
+| 140 | **propagate-and-fuse-quantize-dequantize** | the ARs re-typed at the remapped per-axis quant (the dead weight ARs clear at the next driver DCE: 146 -2968 AR) |
+| 148 | **convert-to-palletization-lut** | +2968 IE.QuantizeCast, +2968 IE.Dequantize — the reference's exact product (probe-ctmp sec1) |
+| 149 | **convert-to-mixed-precision** | **-5936 IE.Dequantize — THE ABSORPTION (both populations)** |
+| 156 | canonicalizer | -2968 IE.QuantizeCast |
+| 169 | propagate-affine-reshape | -6300 IE.AffineReshape (the composition the re-typed ARs feed) |
+| 221 | remove-view-like-ops-chain | no-fire (as in the reference — probe-rvl) |
+
+**THE EXIT CENSUS at the mile-9 state: ours 23124 ops / 21 type diffs
+(was 32028/22).** The IE.Dequantize +2968 row is CLOSED — the row six
+miles of G-chain work built to. The remaining mass:
+
+| delta | owner |
+|---|---|
+| AR +1932 / PermuteCast +3385 / ShapeCast +225 / MemPermute +84 / Slice +1344 / Concat +84 / Multiply +55 / Add -85 / Reshape -55 | the SHAPE/LAYOUT tail members 162-220 (our recorded gaps: optimize-activations, swap-mvn-with-transpose, insert-reorder-between-layer-and-concat, uniquify-branches, swap-transpose-concat, the mem-permute block gaps, adjust-convolution-weights, uniquify-similar-ops, handle-eltwise-with-small-height, propagate-expand, mem-permute-processing) — probe-rvl pins the reference reaching AR 599/PC 848 BEFORE the late tail, so the whole drop happens in this band |
+| Convolution +644 / MatMul -56 / GroupConv -28 / const +3110 | the conv-population divergence (our FC→Conv route converts the 56 MatMul-class + the reference's shared-const K-split forms the exit keeps distinct — reconciles in the same tail band, the adjust-convolution-weights / merge class) |
+| LayoutCast -168 / MaxPool -28 / ScaleShift +84 / Broadcast+StridedSlice+PermuteQuantize +56 | final-transformation (propagate-shape-cast/permute-cast) + optimize-identity-pool — the block tail |
+| ReduceSum -1 / Tile -1 | the residual singletons (the same tail) |
+
+**THE ±1 lm_head/embed divergence (the mission's item 5):** unchanged
+by the absorption — both take the mile-8 SYMBOLIC const_dequantized
+arm (the raw window + storage_elem + the transform stamp), so they
+never enter the Deq population the absorption consumes; the
+reference's embed did the same, its lm_head went the DynDeq arm (the
+hasFQSameZeroPoint bounds boundary, the recorded (j.14b) divergence).
+The exit census carries it as part of the const +3110 row — resolving
+it needs the reference's unmaterialized `castElemType<qType>.
+dequantize()` ContentAttr semantics on the lm_head chain, recorded as
+the mile-10 boundary item.
+
+**HONEST FINDING — the walk's memory:** the peak RSS is now **8.71 GB**
+(was 6.76 at the mile-3 characterization) — the absorption's clone
+waves (~9k cloned/detached op shells retained by the arena) push the
+walk past the 8-GB `ulimit -v` cap at member 175 (adjust-layouts); the
+walk COMPLETES under a 12-GB cap (the mem-gate's own ceiling is 16).
+The arena compaction (or dead-shell reuse) is the recorded follow-up;
+until then the walk invocation records the 12-GB cap.
+
+**Gates:** cargo test 65 suites GREEN (986 lib tests, 9 new: the LUT
+construction vs the exit dump's own table, the palletization legality
+arms, the conv rewrite, the absorption + its decline arm, frexp, the
+mult-shift approximation class, the propagation + its keep-arm, the
+two view-like chain tests); the five byte gates PASS (vpux_gate_check
+in-suite); fmt clean; `zeolite blob` sha256
+`795525b2f699354495325f8232216045608c064dcd60e1f0627be7401ec46c96`
+EXACT (fresh path).
+
+**THE MILE-10 ENTRY POINTS (the VPU-dialect boundary):**
+1. **The shape/layout tail band (162-220)** — the AR +1932 /
+   PermuteCast +3385 mass; probe-rvl brackets it (6620 AR at :59,
+   599 at rvl-entry). The biggest single members:
+   adjust-convolution-weights (:206, our gap), the mem-permute
+   processing block, uniquify-similar-ops.
+2. **The conv-population reconciliation** (Convolution +644 /
+   MatMul -56 / GroupConv -28) — the FC→Conv route's population vs
+   the reference's exit forms.
+3. **THE IE-EXIT GATE** (== 12431) — still OPEN at 23124/21; the
+   Dequantize row (the largest single row in the census) is closed.
+4. **ConvertIEToVPUNCE** — the VPU dialect on the LLM graph (the
+   next walk section; the exit dump
+   `deepseek-genai.ConvertIEToVPUNCE.BEFORE.ir` is its entry IR).
+
 
 
 ## (g) Original first-mile characterization (superseded by (c)-(e))

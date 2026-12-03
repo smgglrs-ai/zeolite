@@ -1619,9 +1619,17 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
         "IE.mem-permute-processing",
         "dialect/IE/transforms/factories/mem_permute_processing_pipeline_strategy_getter.cpp + passes/convert_mem_permute_to_op.cpp (MemPermuteProcessing :333-341; ROUND-3 FINDING: the reference enters the tail (member 262) with MemPermute 6 + PermuteCast 31 vs our 25 + 6 — the population difference is created UPSTREAM at member 232 (ConvertBatchedLayerTo1N's +34 transposes, the corrected gap above), so translating the tail cannot close the composition gate until the batch-transformation root lands)",
     ));
+    // MILE-9 DSIE: the optimize-view-like-ops block SPLIT into its
+    // pinned member list (pipelines.cpp:24-28)
+    v.push(pass(
+        crate::vpux::passes::remove_view_like_ops_chain::RemoveViewLikeOpsChainPass,
+    )); // :25 — MILE-9 DSIE: TRANSLATED (ViewLikeOpsChainRewriter — the
+        // type-returning pure-view chain bypass; the late-tail
+        // AR/PermuteCast roundtrip consumer)
+    v.push(pass(CsePass)); // :26
     v.push(gap(
-        "IE.optimize-view-like-ops",
-        "dialect/IE/transforms/pipelines.cpp:24-28 (remove-view-like-ops-chain, CSE, uniquify-similar-ops)",
+        "IE.uniquify-similar-ops",
+        "dialect/IE/transforms/passes/uniquify_similar_ops.cpp (pipelines.cpp:27)",
     ));
     v.push(gap(
         "IE.optimize-slice-op",

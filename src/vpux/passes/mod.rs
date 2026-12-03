@@ -56,6 +56,8 @@ pub mod convert_to_palletization_lut;
 // MILE-9 DSIE: the Deq propagation ENABLER (:53 — moves the Dequantize
 // below the weight-side AffineReshape so the absorption can match)
 pub mod propagate_and_fuse_quantize_dequantize;
+// MILE-9 DSIE: the late tail — the view-like chain bypass
+pub mod remove_view_like_ops_chain;
 // GQA2 RECONCILE: member 139 — the SDPA scale Multiply folds into the
 // qk conv's static_scale (new module)
 pub mod convert_reduce_to_pooling;

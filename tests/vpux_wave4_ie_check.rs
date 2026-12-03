@@ -1167,8 +1167,14 @@ fn pinned_pipeline_reaches_the_recorded_gaps_in_order() {
     // to-dequantize (the LowPrecision :47 member) + the
     // arch40xx LowPrecision block's own canonicalizer/ConvertDQRaw/
     // fuse-activation-ops translated sites = 80; MILE-8 (2): +
-    // split-fake-quant (the B member) = 81
-    assert_eq!(translated, 81, "the translated subset shrank"); // the pinned prefix order (NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198)
+    // split-fake-quant (the B member) = 81; MILE-9 DSIE: +
+    // propagate-and-fuse-quantize-dequantize (:53, the Deq
+    // propagation enabler) + convert-to-palletization-lut (:70) +
+    // convert-to-mixed-precision at BOTH sites (:72/:93, the
+    // MixedFloatInQuantWeights absorption) + the optimize-view-like-
+    // ops block SPLIT (remove-view-like-ops-chain :25 + the block's
+    // own CSE :26) = 87
+    assert_eq!(translated, 87, "the translated subset shrank"); // the pinned prefix order (NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198)
     assert_eq!(
         &names[..4],
         &[
