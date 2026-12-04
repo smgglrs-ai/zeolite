@@ -2674,6 +2674,35 @@ fn main() {
                                         println!("vpux-dsie:   {c:>4} x {k}");
                                     }
                                 }
+                                // MILE-19: ARENA COMPACTION between
+                                // members (the mile-9 debt; the walk's
+                                // 6-9 GB peak was ~99% detached corpses).
+                                // Trigger: the dead-ratio threshold —
+                                // more dead ops than live ones. The note
+                                // goes to STDERR so the stdout census
+                                // stays byte-comparable across the
+                                // ZEOLITE_DSIE_NO_COMPACTION bisect.
+                                if std::env::var("ZEOLITE_DSIE_NO_COMPACTION").is_err() {
+                                    let live = ctx.ops.iter().filter(|o| o.block.is_some()).count();
+                                    // ZEOLITE_DSIE_FORCE_COMPACTION: compact
+                                    // after EVERY member (the byte-neutrality
+                                    // test arm — the small corpora never
+                                    // cross the dead-ratio threshold)
+                                    let force =
+                                        std::env::var("ZEOLITE_DSIE_FORCE_COMPACTION").is_ok();
+                                    if force || ctx.ops.len() - live > live {
+                                        let stats = ctx.compact();
+                                        eprintln!(
+                                            "vpux-dsie:      compact: ops {} -> {} \
+                                             values {} -> {} (stale uses dropped: {})",
+                                            stats.ops_before,
+                                            stats.ops_after,
+                                            stats.values_before,
+                                            stats.values_after,
+                                            stats.stale_uses_dropped
+                                        );
+                                    }
+                                }
                             }
                             Err(err) => {
                                 println!(

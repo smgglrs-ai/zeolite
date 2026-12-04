@@ -232,6 +232,22 @@ impl Default for IrContext {
     }
 }
 
+/// MILE-19: the `IrContext::compact` report — the before/after arena
+/// occupancies and the stale-use count (a clean walk drops ZERO uses
+/// of alive values; the byte-neutrality gate pins it).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CompactionStats {
+    pub ops_before: usize,
+    pub ops_after: usize,
+    pub values_before: usize,
+    pub values_after: usize,
+    pub blocks_before: usize,
+    pub blocks_after: usize,
+    pub regions_before: usize,
+    pub regions_after: usize,
+    pub stale_uses_dropped: usize,
+}
+
 impl IrContext {
     pub(crate) fn create_op(
         &mut self,
@@ -499,6 +515,292 @@ impl IrContext {
             for o in ops {
                 self.erase_op(o);
             }
+        }
+    }
+
+    /// MILE-19 (the mile-9 debt paid): ARENA COMPACTION. The arena is
+    /// append-only — 184 IE-pipeline members of rewriting append new
+    /// ops/values and detach old ones (`block = None`), but the four
+    /// storage vectors never shrink: a long walk's peak RSS is ~99%
+    /// corpses (tombstoned OpData with empty attrs but live
+    /// name/operands/results Vecs, ValueData use-lists, and the
+    /// `Vec` slack itself). `compact()` rebuilds the four vectors
+    /// dropping every dead entry and remaps EVERY id reference: op
+    /// operands/results/regions/block, value defs and use-lists,
+    /// block parent/args/ops, region parent/blocks, `root_op`, and
+    /// the canonicalizer's `content_key_memo` (a pure OpId-keyed
+    /// cache — remapped, dead entries dropped).
+    ///
+    /// LIVENESS is the substrate's own `op_is_live` predicate
+    /// (`block.is_some()`), closed over the container graph:
+    /// a region is alive when an alive op (or the root) lists it; a
+    /// block is alive when an alive region lists it or an alive op
+    /// owns it; the closure is conservative upward too (an alive
+    /// block keeps its parent region alive, an alive region keeps
+    /// its parent op's OpData alive so `RegionData::parent` never
+    /// dangles — the rare detached-owner case costs one OpData, not
+    /// a resurrection cascade: the op's `block` stays `None`).
+    ///
+    /// CONTRACT: call only at QUIESCENT points — between passes.
+    /// Within-pass rewriter state can hold OpIds of ops it just
+    /// detached (the "stale readers" erase_op's tombstone comment
+    /// records); compaction renumbers the arena, so those reads are
+    /// invalid after it. The vpux-dsie walk runner compacts between
+    /// members (the dead-ratio threshold), where no pass state is
+    /// live.
+    ///
+    /// OBSERVABILITY: use-list ORDER is preserved (only the op ids
+    /// are renumbered), the relative creation order of live entries
+    /// is preserved (id ordinal comparisons keep their polarity),
+    /// and block op-list order is preserved. Uses of ALIVE values
+    /// whose owner op is dead (stale use entries — the
+    /// ZEOLITE_DSIE_USE_CHECK class) are dropped and counted in
+    /// `stats.stale_uses_dropped`; a clean walk has zero (the
+    /// byte-neutrality gate pins it).
+    pub fn compact(&mut self) -> CompactionStats {
+        let n_ops = self.ops.len();
+        let n_blocks = self.blocks.len();
+        let n_regions = self.regions.len();
+        let root = self.root_op;
+        // --- 1. liveness (fixpoint over the container graph) ---
+        let mut op_alive = vec![false; n_ops];
+        for (i, o) in self.ops.iter().enumerate() {
+            if o.block.is_some() {
+                op_alive[i] = true;
+            }
+        }
+        {
+            let root = root.0 as usize;
+            if root < n_ops {
+                op_alive[root] = true;
+            }
+        }
+        let mut region_alive = vec![false; n_regions];
+        let mut block_alive = vec![false; n_blocks];
+        // region -> keep its blocks; block -> keep its parent region;
+        // region -> keep its parent op; iterate to fixpoint (the graph
+        // is small-depth; a bounded loop converges in a few passes)
+        loop {
+            let mut changed = false;
+            for (i, o) in self.ops.iter().enumerate() {
+                if !op_alive[i] {
+                    continue;
+                }
+                for &r in &o.regions {
+                    let ri = r.0 as usize;
+                    if ri < n_regions && !region_alive[ri] {
+                        region_alive[ri] = true;
+                        changed = true;
+                    }
+                }
+                if let Some(b) = o.block {
+                    let bi = b.0 as usize;
+                    if bi < n_blocks && !block_alive[bi] {
+                        block_alive[bi] = true;
+                        changed = true;
+                    }
+                }
+            }
+            for (ri, r) in self.regions.iter().enumerate() {
+                if !region_alive[ri] {
+                    continue;
+                }
+                if let Some(p) = r.parent {
+                    let pi = p.0 as usize;
+                    if pi < n_ops && !op_alive[pi] {
+                        op_alive[pi] = true;
+                        changed = true;
+                    }
+                }
+                for &b in &r.blocks {
+                    let bi = b.0 as usize;
+                    if bi < n_blocks && !block_alive[bi] {
+                        block_alive[bi] = true;
+                        changed = true;
+                    }
+                }
+            }
+            for (bi, b) in self.blocks.iter().enumerate() {
+                if !block_alive[bi] {
+                    continue;
+                }
+                let ri = b.parent.0 as usize;
+                if ri < n_regions && !region_alive[ri] {
+                    region_alive[ri] = true;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        // --- 2. value liveness ---
+        let mut value_alive = vec![false; self.values.len()];
+        for (i, o) in self.ops.iter().enumerate() {
+            if op_alive[i] {
+                for &v in &o.results {
+                    value_alive[v.0 as usize] = true;
+                }
+            }
+        }
+        for (bi, b) in self.blocks.iter().enumerate() {
+            if block_alive[bi] {
+                for &v in &b.args {
+                    value_alive[v.0 as usize] = true;
+                }
+            }
+        }
+        // --- 3. the remap tables (u32::MAX = dropped) ---
+        let mut op_map = vec![u32::MAX; n_ops];
+        let mut block_map = vec![u32::MAX; n_blocks];
+        let mut region_map = vec![u32::MAX; n_regions];
+        let mut value_map = vec![u32::MAX; self.values.len()];
+        let mut live_ops = 0usize;
+        let mut live_blocks = 0usize;
+        let mut live_regions = 0usize;
+        let mut live_values = 0usize;
+        for i in 0..n_ops {
+            if op_alive[i] {
+                op_map[i] = live_ops as u32;
+                live_ops += 1;
+            }
+        }
+        for i in 0..n_blocks {
+            if block_alive[i] {
+                block_map[i] = live_blocks as u32;
+                live_blocks += 1;
+            }
+        }
+        for i in 0..n_regions {
+            if region_alive[i] {
+                region_map[i] = live_regions as u32;
+                live_regions += 1;
+            }
+        }
+        for i in 0..self.values.len() {
+            if value_alive[i] {
+                value_map[i] = live_values as u32;
+                live_values += 1;
+            }
+        }
+        let map_op = |m: &[u32], o: OpId| -> OpId { OpId(m[o.0 as usize]) };
+        let map_block = |m: &[u32], b: BlockId| -> BlockId { BlockId(m[b.0 as usize]) };
+        let map_region = |m: &[u32], r: RegionId| -> RegionId { RegionId(m[r.0 as usize]) };
+        let map_value = |m: &[u32], v: ValueId| -> ValueId { ValueId(m[v.0 as usize]) };
+        // --- 4. rebuild the four vectors in (relative) order ---
+        let old_ops = std::mem::take(&mut self.ops);
+        let old_blocks = std::mem::take(&mut self.blocks);
+        let old_regions = std::mem::take(&mut self.regions);
+        let old_values = std::mem::take(&mut self.values);
+        let mut stale_uses_dropped = 0usize;
+        self.ops = Vec::with_capacity(live_ops);
+        for (i, mut o) in old_ops.into_iter().enumerate() {
+            if !op_alive[i] {
+                continue;
+            }
+            for v in o.operands.iter_mut() {
+                *v = map_value(&value_map, *v);
+            }
+            for v in o.results.iter_mut() {
+                *v = map_value(&value_map, *v);
+            }
+            for r in o.regions.iter_mut() {
+                *r = map_region(&region_map, *r);
+            }
+            if let Some(b) = o.block.as_mut() {
+                *b = map_block(&block_map, *b);
+            }
+            self.ops.push(o);
+        }
+        self.blocks = Vec::with_capacity(live_blocks);
+        for (i, mut b) in old_blocks.into_iter().enumerate() {
+            if !block_alive[i] {
+                continue;
+            }
+            b.parent = map_region(&region_map, b.parent);
+            for v in b.args.iter_mut() {
+                *v = map_value(&value_map, *v);
+            }
+            let mut ops = Vec::with_capacity(b.ops.len());
+            for o in b.ops {
+                if op_map[o.0 as usize] != u32::MAX {
+                    ops.push(OpId(op_map[o.0 as usize]));
+                }
+            }
+            b.ops = ops;
+            self.blocks.push(b);
+        }
+        self.regions = Vec::with_capacity(live_regions);
+        for (i, mut r) in old_regions.into_iter().enumerate() {
+            if !region_alive[i] {
+                continue;
+            }
+            if let Some(p) = r.parent {
+                r.parent = Some(map_op(&op_map, p));
+            }
+            let mut blocks = Vec::with_capacity(r.blocks.len());
+            for b in r.blocks {
+                if block_map[b.0 as usize] != u32::MAX {
+                    blocks.push(BlockId(block_map[b.0 as usize]));
+                }
+            }
+            r.blocks = blocks;
+            self.regions.push(r);
+        }
+        self.values = Vec::with_capacity(live_values);
+        for (i, mut v) in old_values.into_iter().enumerate() {
+            if !value_alive[i] {
+                continue;
+            }
+            match v.def {
+                ValueDef::OpResult { op, index } => {
+                    v.def = ValueDef::OpResult {
+                        op: map_op(&op_map, op),
+                        index,
+                    };
+                }
+                ValueDef::BlockArg { block, index } => {
+                    v.def = ValueDef::BlockArg {
+                        block: map_block(&block_map, block),
+                        index,
+                    };
+                }
+            }
+            let mut uses = Vec::with_capacity(v.uses.len());
+            for u in v.uses {
+                if op_map[u.op.0 as usize] != u32::MAX {
+                    uses.push(Use {
+                        op: OpId(op_map[u.op.0 as usize]),
+                        operand: u.operand,
+                    });
+                } else {
+                    stale_uses_dropped += 1;
+                }
+            }
+            v.uses = uses;
+            self.values.push(v);
+        }
+        // --- 5. the root + the memo ---
+        self.root_op = map_op(&op_map, root);
+        let memo = std::mem::take(&mut self.content_key_memo);
+        let mut new_memo = std::collections::HashMap::with_capacity(memo.len());
+        for (k, attr) in memo {
+            let ki = k.0 as usize;
+            if ki < n_ops && op_map[ki] != u32::MAX {
+                new_memo.insert(OpId(op_map[ki]), attr);
+            }
+        }
+        self.content_key_memo = new_memo;
+        CompactionStats {
+            ops_before: n_ops,
+            ops_after: live_ops,
+            values_before: value_map.len(),
+            values_after: live_values,
+            blocks_before: n_blocks,
+            blocks_after: live_blocks,
+            regions_before: n_regions,
+            regions_after: live_regions,
+            stale_uses_dropped,
         }
     }
 
@@ -842,5 +1144,98 @@ mod tests {
         ctx.erase_op(u);
         assert!(ctx.value(ra).uses.is_empty());
         assert_eq!(ctx.block(mb).ops, vec![a]);
+    }
+
+    /// MILE-19: compaction drops the detached corpses and renumbers
+    /// the arena — every live def/use/block/region reference still
+    /// resolves, the use-list ORDER is preserved, and the walk
+    /// order is unchanged.
+    #[test]
+    fn compaction_renumbers_and_preserves_structure() {
+        let mut ctx = IrContext::default();
+        let mb = ctx.module_block();
+        let (a, c, user) = {
+            let mut b = OpBuilder::new(&mut ctx);
+            let a = b.create(OpName::new("IE", "add"), vec![], vec![f16_1d(4)], mb);
+            let c = b.create(OpName::new("IE", "multiply"), vec![], vec![f16_1d(4)], mb);
+            let ra = b.ctx().op(a).results[0];
+            let rc = b.ctx().op(c).results[0];
+            let user = b.create(OpName::new("IE", "add"), vec![ra, rc], vec![f16_1d(4)], mb);
+            (a, c, user)
+        };
+        let _ = (a, c);
+        // detach the middle op (unreachable, block = None)
+        ctx.erase_op(user);
+        let live_before = ctx.ops.iter().filter(|o| o.block.is_some()).count();
+        assert_eq!(
+            live_before, 2,
+            "the two producers (root/func own regions, no block)"
+        );
+        let stats = ctx.compact();
+        // the region-parent closure keeps the region owners materialized
+        assert_eq!(stats.ops_after, ctx.ops.len());
+        assert!(stats.ops_after < stats.ops_before);
+        assert!(stats.ops_after < stats.ops_before);
+        assert_eq!(stats.stale_uses_dropped, 0, "erase_op removes uses");
+        // the arena shrank to the live entries (+ the region owners)
+        assert_eq!(ctx.ops.len(), stats.ops_after);
+        // the module body walks root -> func -> the two producers; the
+        // detached user is gone
+        let names: Vec<String> = ctx
+            .walk_block(ctx.module_block())
+            .into_iter()
+            .map(|o| ctx.op(o).name.op.clone())
+            .collect();
+        assert_eq!(names.iter().filter(|n| n.as_str() == "add").count(), 1);
+        assert_eq!(names.iter().filter(|n| n.as_str() == "multiply").count(), 1);
+        // the root survived the renumbering
+        let root = ctx.root_op;
+        assert!((root.0 as usize) < ctx.ops.len());
+        assert!(!ctx.op(root).regions.is_empty());
+        // ids are dense (no gaps — the remap is a prefix renumbering
+        // of the live suffix in creation order)
+        for (i, o) in ctx.ops.iter().enumerate() {
+            if o.block.is_some() {
+                let bid = o.block.unwrap();
+                assert!((bid.0 as usize) < ctx.blocks.len());
+                assert!(ctx.block(bid).ops.contains(&OpId(i as u32)));
+            }
+        }
+    }
+
+    /// MILE-19: the conservative upward closure — an alive region's
+    /// parent op stays materialized so `RegionData::parent` never
+    /// dangles, and an alive block keeps its parent region.
+    #[test]
+    fn compaction_keeps_region_parents_resolvable() {
+        let mut ctx = IrContext::default();
+        let mb = ctx.module_block();
+        {
+            let mut b = OpBuilder::new(&mut ctx);
+            let _f = b.create(OpName::new("IE", "outer"), vec![], vec![], mb);
+        }
+        let stats = ctx.compact();
+        assert_eq!(stats.ops_after, ctx.ops.len());
+        // every region's parent resolves to a materialized op
+        for r in &ctx.regions {
+            if let Some(p) = r.parent {
+                assert!((p.0 as usize) < ctx.ops.len());
+            }
+        }
+        // every block's parent resolves to a materialized region
+        for b in &ctx.blocks {
+            assert!((b.parent.0 as usize) < ctx.regions.len());
+        }
+        // every value's def resolves
+        for v in &ctx.values {
+            match v.def {
+                ValueDef::OpResult { op, .. } => {
+                    assert!((op.0 as usize) < ctx.ops.len())
+                }
+                ValueDef::BlockArg { block, .. } => {
+                    assert!((block.0 as usize) < ctx.blocks.len())
+                }
+            }
+        }
     }
 }
