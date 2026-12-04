@@ -10,6 +10,7 @@
 //! performant conversion) and `ensure_nce_ops_size_requirements` (the
 //! NCE IC/output-size legality).
 
+pub mod adjust_for_optimized_layers;
 pub mod adjust_memory_space;
 pub mod adjust_memory_space_for_shv_ops;
 pub mod concat_repeating_blocks_outlining;

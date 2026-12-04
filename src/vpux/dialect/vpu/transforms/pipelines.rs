@@ -837,15 +837,18 @@ pub fn build_vpu_default_hw_pipeline_40xx() -> Vec<VpuEntry> {
     v.push(VpuEntry::Pass(Box::new(
         crate::vpux::dialect::vpu::transforms::move_convert_around_viewlike_ops::MoveConvertAroundViewLikeOpsPass,
     )));
-    v.push(noop(
-        "VPU.AdjustForOptimizedLayers",
-        "dialect/VPU/transforms/passes/adjust_for_optimized_layers.cpp (941 l) — patterns root at VPU.SoftMax (:99 AdjustShapeForSoftmax — the axis-0 kernel + multi-shave tile-gather shape adjustments), VPU.Multiply (:369) and AdjustShapeForUnaryMultiShave<Gelu/Convert/Swish> (:914-916, the multi-shave shape adjustment :240-275/:286-343); DUMP-PROVEN no-op on gqa-rot post-DMA; MILE-22: on the LLM graph the member FIRES — the reference adds +112 AffineReshapes (4 per layer x 28, ds22-afol-after.ir vs ds22-afol-entry.ir, census 15747 -> 15859 = docs/data/census/ds-afol-after.txt) — the AdjustShapeForSoftmax family is the next-mile translation owner",
-        NoOpCondition::Predicate(
-            "a SoftMax/Multiply/Gelu/Swish root or a multi-shave-adjustable Convert \
-             is present",
-            no_adjust_for_optimized_layers_firing_form,
-        ),
-    ));
+    // :114 — TRANSLATED (mile-23, the LLM firing member): the
+    // 18-pattern family 1:1 (adjust_for_optimized_layers.rs). On the
+    // LLM graph AdjustShapeForNCEMatMul fires on all 56 MatMuls (the
+    // [G,1,C,H=6,W=1] activations balance 3x2) — +112
+    // AffineReshapes, census 15747 -> 15859 ==
+    // docs/data/census/ds-afol-after.txt. Every ShapeCast-creating
+    // pattern declines there (SoftMax axis == last mem dim + NHCW
+    // order, Swish/Multiply/Convert tiles already shave-sized,
+    // Reduce axis == last mem dim, AveragePool N==1).
+    v.push(VpuEntry::Pass(Box::new(
+        crate::vpux::dialect::vpu::transforms::adjust_for_optimized_layers::AdjustForOptimizedLayersPass,
+    )));
     v.push(noop(
         "VPU.DetectionOutputDecomposition",
         "dialect/VPU/transforms/passes/detection_output_decomposition.cpp:168 — VPU.DetectionOutputOp",
