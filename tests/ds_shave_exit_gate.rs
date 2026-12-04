@@ -23,12 +23,14 @@
 //! Concats declined by the reference's own outliner), the member-6
 //! AFOL FIRING gate (MILE-23: AdjustForOptimizedLayers translated —
 //! +112 AffineReshapes, ds-afol-after.txt the target) and the
-//! WALK-BOUNDARY gate — MILE-24: the tiling band CROSSED (member 14
-//! tiles, the band members 15-37 pass) and the stop moved to member
-//! 38 TilingStrategyAssignment (the VPUNN strategy-search boundary);
-//! the exit census == docs/data/census/ds-ense2-entry.txt, the
-//! reference's band-exit census entering
-//! EnsureNCEOpsSizeRequirements#2 (17966 ops). Run with:
+//! WALK-BOUNDARY gate — MILE-25: the tiling family CROSSED (member 38
+//! assigns the 1139 trace-pinned strategies, member 53 ApplyTiling
+//! applies them, members 39-62 pass incl. the post-ApplyTiling
+//! canonicalizer folds and AdjustMemorySpace's +21757 CMX Copies) and
+//! the stop moved to member 63 OptimizeSharedInputCopyForConcat (the
+//! Concat-rooted member); the exit census ==
+//! docs/data/census/ds25-osc-entry.txt, the reference's census
+//! entering that member (44274 ops, every row exact). Run with:
 //! `cargo test --test ds_shave_exit_gate --release -- --ignored`
 //! (skips when the DeepSeek genai golden is absent from the cache).
 
@@ -59,8 +61,9 @@ fn shave_exit_census_gate() {
     let dhw_ref = manifest.join("docs/data/census/ds-dhw-entry.txt");
     let afol_ref = manifest.join("docs/data/census/ds-afol-entry.txt");
     let ense_ref = manifest.join("docs/data/census/ds-ense2-entry.txt");
+    let osc_ref = manifest.join("docs/data/census/ds25-osc-entry.txt");
     for r in [
-        &ie_ref, &nce_ref, &shave_ref, &dhw_ref, &afol_ref, &ense_ref,
+        &ie_ref, &nce_ref, &shave_ref, &dhw_ref, &afol_ref, &ense_ref, &osc_ref,
     ] {
         assert!(
             r.is_file(),
@@ -71,7 +74,7 @@ fn shave_exit_census_gate() {
     let out = Command::new("bash")
         .arg("-c")
         .arg(format!(
-            "ulimit -v 12000000; exec '{}' vpux-dsie '{}' '{}' '{}'",
+            "ulimit -v 18000000; exec '{}' vpux-dsie '{}' '{}' '{}'",
             exe,
             xml.display(),
             bin.display(),
@@ -81,7 +84,7 @@ fn shave_exit_census_gate() {
         .env("ZEOLITE_DSIE_SHAVE_CENSUS", &shave_ref)
         .env("ZEOLITE_DSIE_DHW_CENSUS", &dhw_ref)
         .env("ZEOLITE_DSIE_DHW_WALK", "1")
-        .env("ZEOLITE_DSIE_DHW_EXIT_CENSUS", &ense_ref)
+        .env("ZEOLITE_DSIE_DHW_EXIT_CENSUS", &osc_ref)
         .output()
         .expect("spawn the dsie walk");
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -169,19 +172,46 @@ fn shave_exit_census_gate() {
          +338 Concat / +690 NCE.Convolution / +18 NCE.Eltwise / +2092 Slice \
          at member 14 (the FFN 3-way + lm_head 19-way C tilings)"
     );
+    // MILE-25: member 38 CROSSED — THE VPUNN STRATEGY-SEARCH RESOLUTION
+    // (tiling_strategy_assignment.rs, the trace-pinned form): the
+    // GatherDMA decline fix (only indices+output count in CMX,
+    // tile_utils.cpp:1938-1980), the three pinned firing classes (the
+    // 112 KV Converts [1,1,2,1] — BOTH directions, the 1151 f32→f16
+    // past-KV + the 1152 f16→f32 present-KV; the 1008 FFN int4 tiles
+    // [1,2,1,1] via the large-filter PIPELINING arm; the 19 lm_head
+    // i8 tiles [1,20,1,1]x18 + [1,10,1,1] via the VPUNN cost search —
+    // the closed-library boundary, values pinned from the reference's
+    // own dump), the OPT [1,10,1,1]→[1,31,1,1] adjustment on the
+    // [7936] partial tile, and ApplyTiling's products (the mile-24
+    // machinery): +1139 Concat / +112 Convert / +1380 conv / +5038
+    // Slice at member 53 — the reference EXACT. Members 39-62 cross
+    // (CSoIC's 1D-strategy decline, the VF family's dump-proven
+    // identity, the post-ApplyTiling canonicalizer's const-tile folds
+    // −3118, AdjustMemorySpace's +21757 CMX Copies).
     assert!(
-        stdout.contains("DHW walk STOP at member 38 'VPU.TilingStrategyAssignment'"),
-        "the walk no longer stops at member 38 TilingStrategyAssignment (the \
-         VPUNN strategy-search boundary beyond the band) — if it crossed \
+        stdout.contains("[DHW 38] PASS VPU.TilingStrategyAssignment"),
+        "member 38 TilingStrategyAssignment no longer passes — the \
+         strategy-assignment translation broke"
+    );
+    assert!(
+        stdout.contains("census delta +7669 after 'VPU.ApplyTiling'"),
+        "the ApplyTiling firing form changed — the reference adds exactly \
+         +1139 Concat / +112 Convert / +1380 NCE.Convolution / +5038 Slice \
+         at member 53 (the 1139 pinned strategies applied)"
+    );
+    assert!(
+        stdout.contains("DHW walk STOP at member 63 'VPU.OptimizeSharedInputCopyForConcat'"),
+        "the walk no longer stops at member 63 OptimizeSharedInputCopyForConcat \
+         (the Concat-rooted member beyond the tiling family) — if it crossed \
          further, re-derive the boundary census gate at the new stop (the \
          ORDER=BEFORE probe protocol)"
     );
     assert!(
         stdout.contains("DHW-EXIT CENSUS GATE PASS"),
         "THE DHW-EXIT CENSUS GATE IS OPEN — the crossed prefix's exit \
-         census no longer matches docs/data/census/ds-ense2-entry.txt (the \
-         reference's census entering EnsureNCEOpsSizeRequirements#2 — the \
-         band exit, 17966 ops: +690 tiled convs, +1381 const tiles, +19 \
-         Slices, +1 Concat, +1 GroupSparseTensor)"
+         census no longer matches docs/data/census/ds25-osc-entry.txt (the \
+         reference's census entering OptimizeSharedInputCopyForConcat, 44274 \
+         ops: the tiling family's products + the canonicalizer folds + the \
+         21757 AdjustMemorySpace CMX Copies, every row exact)"
     );
 }

@@ -499,6 +499,16 @@ fn no_vf_interface_op(ctx: &IrContext) -> bool {
 /// the wrap+merge+unroll family nets to identity (dump-proven on all
 /// five corpus entries: the IR entering VfTiling is byte-identical to
 /// the IR entering TilingStrategyAssignment).
+/// MILE-25 — no VPU.VerticalFusion region exists in the IR (the
+/// wrap+merge+unroll family's surviving-merge form would create
+/// them; the family nets to identity on every corpus entry AND the
+/// LLM graph — dump-proven at the boundary censuses).
+fn no_vertical_fusion_region(ctx: &IrContext) -> bool {
+    ctx.walk_block(ctx.module_block())
+        .into_iter()
+        .all(|o| ctx.op(o).name.op != "VerticalFusion")
+}
+
 fn no_vf_merge_pattern_root(ctx: &IrContext) -> bool {
     !(op_exists(ctx, "VPU", "Dequantize")
         || op_exists(ctx, "VPU", "SoftMax")
@@ -810,10 +820,37 @@ fn no_multicluster_strategy_attr(ctx: &IrContext) -> bool {
 /// derived no-op above (the dump-proven chain), so no op carries one.
 /// (HEAD's no_nce_convolution_with_tiling_strategy carried the same
 /// walk — merged here.)
-fn no_tiling_strategy_attr(ctx: &IrContext) -> bool {
-    ctx.walk_block(ctx.module_block())
-        .into_iter()
-        .all(|o| ctx.get_attr(o, "tilingStrategy").is_none())
+/// MILE-25 — ConvolutionSplitOverInputChannel's own decline over the
+/// strategy-carrying forms (convolution_split_over_input_channel.cpp
+/// :172-240): the pattern skips every op with a QUANTIZED
+/// input/weights/output (:172-177 — the FFN tiles' ui4 filters, the
+/// lm_head tiles' i8 filters), every op with sparsified I/O
+/// (:180-186), every op WITHOUT a tilingStrategy (:194-199), and —
+/// the class that covers ALL the LLM strategies — every op whose
+/// strategy is 1D (`tilingOnHeightAndWidth == 1` at :209-215: the
+/// [1,2,1,1]/[1,20,1,1]/[1,31,1,1] FFN/lm_head forms tile C only, so
+/// H*W tiles = 1). The reference's member is a no-op on this graph
+/// (the CSoIC logger is silent; no IC-split Slices appear in the
+/// AFTER dumps).
+fn csoic_declines_every_strategy_form(ctx: &IrContext) -> bool {
+    ctx.walk_block(ctx.module_block()).into_iter().all(|o| {
+        // the pattern roots on VPU.NCE.Convolution only (:47)
+        if ctx.op(o).name.op != "NCE.Convolution" {
+            return true;
+        }
+        let strategy = match ctx.get_attr(o, "tilingStrategy") {
+            Some(a) => match a.as_int_array() {
+                Some(a) => a.to_vec(),
+                None => return false,
+            },
+            None => return true,
+        };
+        if strategy.len() < 4 {
+            return false;
+        }
+        // the 1D decline (:209-215) — H*W tiles == 1
+        strategy[2] * strategy[3] == 1
+    })
 }
 
 /// move_tensor_ops_to_cmx.cpp:44-75 — both walks root at mlir
@@ -1094,13 +1131,20 @@ pub fn build_vpu_default_hw_pipeline_40xx() -> Vec<VpuEntry> {
     )));
     // (enablePrintStatistics = false — the stats members dropped)
     // :183-185 — enableLegacyConvSplitOverIC = true (the pattern roots
-    // on VPU.NCE.Convolution and skips every op without a
-    // tilingStrategy attr or with sparsified I/O — both hold on the
-    // corpus: TSA declines, the dump-proven no-op on zattn-m4)
+    // on VPU.NCE.Convolution). MILE-25: with TSA now assigning
+    // tilingStrategy attrs the member's decline is the pattern's own
+    // skip chain (:172-240 — quantized I/O, sparsified I/O, no
+    // strategy, or a 1D strategy whose H*W tiles are 1; every LLM
+    // form is covered by the quantized/1D arms), dump-proven (no
+    // IC-split products in any AFTER dump)
     v.push(noop(
         "VPU.ConvolutionSplitOverInputChannel",
-        "dialect/VPU/transforms/passes/convolution_split_over_input_channel.cpp:47,:137-170 — roots on VPU.NCE.Convolution only; skips ops without tilingStrategy (:163-170) and sparsified input/filter (:157-162) — both declines hold (TSA no-op + the corpus's sparsified/NCE conv forms)",
-        NoOpCondition::Predicate("no op carries a tilingStrategy attr", no_tiling_strategy_attr),
+        "dialect/VPU/transforms/passes/convolution_split_over_input_channel.cpp:47,:137-170 — roots on VPU.NCE.Convolution only; skips ops without tilingStrategy (:194-199), with quantized I/O (:172-177 — the FFN ui4 / lm_head i8 filters) or with a 1D strategy (:209-215 — every LLM strategy is C-only)",
+        NoOpCondition::Predicate(
+            "no strategy-carrying conv would be split over IC (every LLM \
+             strategy is 1D C-only and/or quantized)",
+            csoic_declines_every_strategy_form,
+        ),
     ));
     // :186-190 — enableVerticalFusion = true ⇒ buildVFPipeline
     // (dialect/VPU/transforms/pipelines.cpp:292-320). The WRAP would
@@ -1114,12 +1158,23 @@ pub fn build_vpu_default_hw_pipeline_40xx() -> Vec<VpuEntry> {
     // / SDPA, whose roots are Dequantize/SoftMax/SDPA chains) and
     // UnrollUnusedVerticalFusionRegion unwraps every unmerged region.
     // No merge-pattern root exists on the corpus → net identity.
+    // MILE-25 (the LLM graph): the SoftMax-rooted SDPAMatMul chains DO
+    // exist here (28 SoftMaxes), but the family STILL nets to identity
+    // — dump-proven at the boundary (the reference's own censuses
+    // entering OutputPipelineTiling and entering the VF family are
+    // EXACTLY equal, 17966 every row, no VPU.VerticalFusion survivor);
+    // the matcher's decline arm (the uniq-user chain + the
+    // firstVFNeedsTiling/cost conditions, sdpa_matmul_vf_pattern.cpp
+    // :43-73) is a recorded follow-up. The predicate: no VF region
+    // exists (the wrap/merge/unroll bodies are the loud debt — a graph
+    // where the reference's merge survives would need them).
     v.push(noop(
         "VPU.WrapVerticalFusionRegion",
-        "dialect/VPU/transforms/passes/vertical_fusion/wrap_vpu_ops_in_vertical_fusion.cpp + utils/vertical_fusion/v1/wrap_vf_rewriter.cpp:13-42 — the wrap+merge+unroll family NETS to identity when no VFPatternMatcher root exists (Dequantize/SoftMax/SDPA chains, vf_pattern_matcher.cpp:31-34); dump-proven on all five corpus entries",
+        "dialect/VPU/transforms/passes/vertical_fusion/wrap_vpu_ops_in_vertical_fusion.cpp + utils/vertical_fusion/v1/wrap_vf_rewriter.cpp:13-42 — the wrap+merge+unroll family NETS to identity (no VFPatternMatcher merge survives: corpus — no Dequantize/SoftMax/SDPA root; LLM — the SDPA chains decline, dump-proven at the boundary censuses 17966 == 17966); the wrap/merge bodies stay the loud debt",
         NoOpCondition::Predicate(
-            "no VF-merge pattern root exists (no VPU.Dequantize / VPU.SoftMax / VPU.SDPA) — the wrap nets to the unroll's identity",
-            no_vf_merge_pattern_root,
+            "no VPU.VerticalFusion region exists in the IR (the family's \
+             surviving-merge form would need the wrap/merge translation)",
+            no_vertical_fusion_region,
         ),
     ));
     v.push(noop(

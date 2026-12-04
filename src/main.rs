@@ -3326,26 +3326,22 @@ fn main() {
                         // walk's stop (the crossed prefix's exit) vs
                         // the reference's own census at the same
                         // member boundary (the ORDER=BEFORE probe at
-                        // the stopping member). MILE-24: the boundary
-                        // moved PAST the tiling band — the walk now
-                        // crosses members 14-37 (the band: the FFN
-                        // 17920-OC convs' 3-way C tiling, the lm_head
-                        // 151936-OC conv+Eltwise 19-way tiling,
-                        // OptimizeConcat#1's EliminateConcat, the
-                        // SparsifyWeights firing, the band canonicalizer's
-                        // const-tile folds + concat flattening, #2 and
-                        // OptimizeConcat#2) and stops at member 38
-                        // TilingStrategyAssignment (the VPUNN strategy
-                        // search — the embedding GatherDMA does not fit
-                        // CMX untiled). The gate now points at
-                        // docs/data/census/ds-ense2-entry.txt, the
-                        // SECOND section of the ds23-ense1-entry.ir
-                        // probe (the reference's census entering
-                        // EnsureNCEOpsSizeRequirements#2 — the band
-                        // exit), 17966 ops: the band products are the
-                        // +690 convs (336 x [5984,5984,5952] FFN tiles
-                        // + 19 lm_head tiles), +1381 const tiles, +19
-                        // Slices, +1 Concat, +1 GroupSparseTensor.
+                        // the stopping member). MILE-25: the boundary
+                        // moved PAST the whole tiling family — the walk
+                        // now crosses members 38-62 (TSA's 1139
+                        // trace-pinned strategies, CSoIC's 1D decline,
+                        // the VF family's dump-proven identity, OPT's
+                        // [1,10,1,1]->[1,31,1,1] adjustment, member 53
+                        // ApplyTiling's +7669 products, the
+                        // post-ApplyTiling canonicalizer's -3118
+                        // const-tile folds, AdjustMemorySpace's +21757
+                        // CMX Copies) and stops at member 63
+                        // OptimizeSharedInputCopyForConcat (the
+                        // Concat-rooted member — the next-mile owner).
+                        // The gate now points at
+                        // docs/data/census/ds25-osc-entry.txt (the
+                        // ds25-osc-entry.ir probe, the reference's
+                        // census entering that member), 44274 ops.
                         if let Ok(exit_ref) = std::env::var("ZEOLITE_DSIE_DHW_EXIT_CENSUS") {
                             let mut refc: std::collections::BTreeMap<String, u32> =
                                 std::collections::BTreeMap::new();

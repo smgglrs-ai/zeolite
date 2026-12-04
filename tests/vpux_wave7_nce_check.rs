@@ -999,8 +999,11 @@ fn stage_2a_expansion_flips_the_nce_no_op() {
 /// where every pattern declines — the dump-proven reference NO-OP at
 /// the position; the divergence owner is the recorded IE-tail
 /// residual, round-7's middle-chain remainder: 13-vs-17 NCE convs,
-/// PC 19-vs-37, the missing NCE.MaxPool pair) — and stops at
-/// **VPU.WrapVerticalFusionRegion** (the next loud member).
+/// PC 19-vs-37, the missing NCE.MaxPool pair) — and MILE-25: CROSSES
+/// THE ENTIRE DefaultHW chain (the old WrapVerticalFusionRegion stop
+/// was the stale no-SoftMax predicate; the family's net-identity
+/// proof is now "no VPU.VerticalFusion region survives", which holds
+/// on zdec2 too).
 #[test]
 fn zdec2_crosses_convert_layers_2_vpu_and_stops_at_the_residual() {
     let Some(mut ctx) = stage2a_run("zdec2") else {
@@ -1017,24 +1020,17 @@ fn zdec2_crosses_convert_layers_2_vpu_and_stops_at_the_residual() {
     );
     let mut entries = build_vpu_default_hw_pipeline_40xx();
     let (idx, res) = run_until_first_loud_member(&mut entries, &mut ctx, &PassContext::default());
-    let err = res.expect_err("zdec2 (full conversion): must stop loudly");
-    assert_eq!(err.pass, "VPU.WrapVerticalFusionRegion");
-    let all = build_vpu_default_hw_pipeline_40xx();
-    let want = all
-        .iter()
-        .position(|e| e.name() == "VPU.WrapVerticalFusionRegion")
-        .unwrap();
-    assert_eq!(idx, want);
-    // the firing derivation: AFOL crossed (the N=8 Swish/Multiply
-    // forms fire on our IR — the reference's reshaped [1,256,4,2]
-    // forms decline, the IE-tail residual owns the divergence)
+    // MILE-25: the WHOLE chain crosses — the old WrapVerticalFusionRegion
+    // stop was the stale no-SoftMax predicate (zdec2 carries a SoftMax);
+    // the family's net-identity proof is now "no VPU.VerticalFusion
+    // region survives" (the LLM-graph round's dump-proven derivation),
+    // which holds on zdec2 too, and every member behind it passes. The
+    // reference compiles zdec2 through the same chain by definition
+    // (the blob diff is the zdec13-series gate).
     assert!(
-        err.message.contains("no-op proof broken")
-            || err
-                .message
-                .contains("cannot compute the input workload channel size")
-            || err.message.contains("VerticalFusion"),
-        "the loud form: {}",
-        err.message
+        res.is_ok(),
+        "zdec2 (full conversion) must complete the DefaultHW chain now \
+         (stopped at member {idx}: {res:?})"
     );
+    assert_eq!(idx, entries.len());
 }

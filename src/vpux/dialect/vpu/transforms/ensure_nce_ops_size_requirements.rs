@@ -369,19 +369,47 @@ fn apply_c_tiling(
     let out_ty = ctx.value_type(ctx.op(op).results[0]).clone();
     let out_shape = out_ty.shape.raw().to_vec();
     let divisors = tile_counts_for_over_limit_c(&out_shape, out_c)?;
-    if divisors.iter().all(|&d| d <= 1) {
-        // :297-301 — a single tile needs no tiling
-        return Ok(());
-    }
     let alignment = nce_alignment(16);
     let alignment_vec: Vec<i64> = (0..out_shape.len())
         .map(|d| if d == out_c { alignment } else { 1 })
         .collect();
-    let tiles =
-        fill_divided_tiles(&divisors, &out_shape, &alignment_vec).ok_or_else(|| PassError {
-            pass: PASS,
-            message: "fillDividedTiles failed on the final pass".to_string(),
-        })?;
+    apply_tiling(
+        ctx,
+        op,
+        out_c,
+        &divisors,
+        &alignment_vec,
+        operand_tiles,
+        patch_attrs,
+    )
+}
+
+/// The shared application (generate_tiling.cpp:106-254 — reifyTiles +
+/// applyTileStrategy): the tile clones with the verbatim attr carry,
+/// the per-tile operand reification (backInferTileInfo's class arm)
+/// and the reassembly Concat. MILE-25: the tilingStrategy-carrying
+/// form (VPU.ApplyTiling, tiling_general_algorithm.cpp:15-34 — the
+/// attr is REMOVED from the original before the clones are built, so
+/// no tile carries it and the pattern cannot re-fire).
+pub fn apply_tiling(
+    ctx: &mut IrContext,
+    op: OpId,
+    dim: usize,
+    divisors: &[i64],
+    alignment: &[i64],
+    operand_tiles: &dyn Fn(&mut IrContext, &TileInfo) -> Result<Vec<ValueId>, PassError>,
+    patch_attrs: &dyn Fn(&mut IrContext, OpId, &TileInfo),
+) -> Result<(), PassError> {
+    if divisors.iter().all(|&d| d <= 1) {
+        // :297-301 — a single tile needs no tiling
+        return Ok(());
+    }
+    let out_ty = ctx.value_type(ctx.op(op).results[0]).clone();
+    let out_shape = out_ty.shape.raw().to_vec();
+    let tiles = fill_divided_tiles(divisors, &out_shape, alignment).ok_or_else(|| PassError {
+        pass: PASS,
+        message: "fillDividedTiles failed on the final pass".to_string(),
+    })?;
     // reifyTiles (generate_tiling.cpp:106-152) + the Concat
     // (:249-253): ConcatOp::create(rewriter, loc, resultType,
     // tileValues, tileOffsets)
@@ -390,7 +418,7 @@ fn apply_c_tiling(
     for tile in &tiles {
         let operands = operand_tiles(ctx, tile)?;
         let mut tile_shape = out_shape.clone();
-        tile_shape[out_c] = tile.shape[out_c];
+        tile_shape[dim] = tile.shape[dim];
         let tile_ty = crate::vpux::ir::types::NdType::new(
             crate::vpux::ir::types::Shape(tile_shape),
             out_ty.order,
@@ -407,6 +435,10 @@ fn apply_c_tiling(
             crate::vpux::ir::InsertPos::Before(op),
         );
         ctx.op_mut(clone).attrs = ctx.op(op).attrs.clone();
+        // the clones must NOT carry the strategy (the reference removes
+        // it from the original before cloning — applyTileStrategy's
+        // mapper copies the op AFTER the removeAttr)
+        ctx.op_mut(clone).attrs.remove("tilingStrategy");
         patch_attrs(ctx, clone, tile);
         tile_results.push(ctx.op(clone).results[0]);
         tile_offsets.push(tile.offsets.clone());
@@ -442,6 +474,18 @@ fn apply_c_tiling(
 /// biasTable / zeroPoints) is OC-indexed on dim 0
 /// (getWeightsTableTile et al., tile_utils.cpp).
 fn tile_nce_convolution(ctx: &mut IrContext, op: OpId) -> Result<(), PassError> {
+    let out_ty = ctx.value_type(ctx.op(op).results[0]).clone();
+    let divisors = tile_counts_for_over_limit_c(
+        out_ty.shape.raw(),
+        act_channel_dim(out_ty.shape.raw().len())?,
+    )?;
+    conv_c_tiling_with(ctx, op, divisors)
+}
+
+/// The conv C-tiling over explicit divisors (the band's
+/// tile_counts_for_over_limit_c search OR ApplyTiling's
+/// tilingStrategy attr — the same reifyTiles/applyTileStrategy body).
+fn conv_c_tiling_with(ctx: &mut IrContext, op: OpId, divisors: Vec<i64>) -> Result<(), PassError> {
     let strides = ctx
         .get_attr(op, "strides")
         .and_then(|a| a.as_int_array().map(|a| a.to_vec()))
@@ -478,10 +522,15 @@ fn tile_nce_convolution(ctx: &mut IrContext, op: OpId) -> Result<(), PassError> 
     let tables: Vec<ValueId> = ctx.op(op).operands[2..].to_vec();
     let table_tys: Vec<crate::vpux::ir::types::NdType> =
         tables.iter().map(|&v| ctx.value_type(v).clone()).collect();
-    apply_c_tiling(
+    let alignment_vec: Vec<i64> = (0..divisors.len())
+        .map(|d| if d == out_c { nce_alignment(16) } else { 1 })
+        .collect();
+    apply_tiling(
         ctx,
         op,
         out_c,
+        &divisors,
+        &alignment_vec,
         &|ctx, tile| {
             // operand 0: the full activation (makeTile passthrough —
             // the input tile is the whole input for a C-out tiling)
@@ -540,6 +589,53 @@ fn tile_nce_eltwise(ctx: &mut IrContext, op: OpId) -> Result<(), PassError> {
         ctx,
         op,
         out_c,
+        &|ctx, tile| {
+            let mut ops = Vec::new();
+            for &v in &operands {
+                ops.push(make_tile(ctx, op, v, &tile.offsets, &tile.shape)?);
+            }
+            Ok(ops)
+        },
+        &|_ctx, _clone, _tile| {},
+    )
+}
+
+/// MILE-25 — VPU.ApplyTiling's conv arm (tiling_general_algorithm
+/// .cpp:15-34 → applyTileStrategy): apply an explicit tilingStrategy
+/// ([1, n, 1, 1] — the C dim) to an NCE.Convolution. The operand
+/// reification is the same backInferTileInfo conv arm the band uses
+/// (the full activation input, the filter/weights-table operands
+/// OC-sliced on dim 0, adjustAttrs' rawFilterShape patch).
+pub fn apply_strategy_conv_c(ctx: &mut IrContext, op: OpId, n_tiles: i64) -> Result<(), PassError> {
+    let rank = ctx.value_type(ctx.op(op).results[0]).shape.raw().len();
+    let out_c = act_channel_dim(rank)?;
+    let mut divisors = vec![1i64; rank];
+    divisors[out_c] = n_tiles;
+    conv_c_tiling_with(ctx, op, divisors)
+}
+
+/// MILE-25 — VPU.ApplyTiling's eltwise arm: apply an explicit
+/// tilingStrategy to an eltwise-class op (VPU.Convert — every operand
+/// takes the output tile, backInferEltwiseTile, core/tiling.cpp
+/// :3492-3521; the H-dim alignment is 1 — the reference's own tiles
+/// [1,2,576,128]+[1,2,575,128] on the 1151-deep KV converts are
+/// UNALIGNED remainders, apply-tiling's own trace).
+pub fn apply_strategy_eltwise(
+    ctx: &mut IrContext,
+    op: OpId,
+    dim: usize,
+    n_tiles: i64,
+) -> Result<(), PassError> {
+    let operands = ctx.op(op).operands.clone();
+    let mut divisors = vec![1i64; ctx.value_type(ctx.op(op).results[0]).shape.raw().len()];
+    divisors[dim] = n_tiles;
+    let alignment = vec![1i64; divisors.len()];
+    apply_tiling(
+        ctx,
+        op,
+        dim,
+        &divisors,
+        &alignment,
         &|ctx, tile| {
             let mut ops = Vec::new();
             for &v in &operands {
