@@ -272,6 +272,6 @@ fn zdec2_boundary_state_has_no_vertical_fusion() {
         !inv.contains_key("VPU.VerticalFusion"),
         "the boundary state must carry no VerticalFusion (the reference nets the family to identity)"
     );
-    assert_eq!(inv.get("VPU.NCEConvolution"), Some(&17));
-    assert_eq!(inv.get("VPU.NCEEltwise"), Some(&4));
+    assert_eq!(inv.get("VPU.NCE.Convolution"), Some(&17));
+    assert_eq!(inv.get("VPU.NCE.Eltwise"), Some(&4));
 }
