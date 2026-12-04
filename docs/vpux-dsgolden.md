@@ -2394,3 +2394,113 @@ visible in the exit dump's const.Declare rows:
 (c) the non-NCE classes (Slice 3109, PC 847, SC 476, LC 168, Convert
 117, RMS 57, RoPE 28, SoftMax/Swish/MP) are ShapeCastOps/
 LayoutChanges/SHAVE surface.
+
+### (j.23) MILE-18 — THE QK-LHS 28-CLASS CLOSED (the storage-width
+### splat root) + THE ORDER-TAIL ROUND; 12514/3 -> 12430/1
+
+**The method this mile**: the dead predecessor's 933-line WIP
+(/tmp/opencode/mile18-pass-wip.patch — its own root analysis was
+CORRECT and is the mile's commit 1), then a fresh evidence class —
+the exit-IR ORDER diff (ZEOLITE_DSIE_DUMP extended to print result +
+operand orders; the reference's 848 PermuteCasts re-censused by
+(shape, order) against the 692 MB exit dump) — plus the reference C++
+itself (reshape.cpp / affine_reshape.cpp /
+convert_matmul_to_conv_and_permutecast.cpp /
+process_asymmetric_zero_points_for_matmul.cpp / transpose.cpp fetched
+from openvinotoolkit/npu_compiler develop) and the predecessor's
+14.9 GB probe-ds18-canon-after.ir (54 post-canonicalizer sections).
+
+**(1) THE 28-CLASS ROOT (the WIP's analysis, verified)**:
+`is_splat_constant` checked splatness at the DECLARED element width
+while the substrate's folded consts carry the source-width byte
+window under `storage_elem` (the moveBuffer model, ie.rs
+storage_elem_of/materialize_elem_bytes). The 1/sqrt(128) f32 scale —
+12 x 4 bytes under an f16 [12,1,1,1] type — read as alternating f16
+halfwords and DECLINED, so verifyGroupConv's all-of-splat gate
+blocked 207's GroupConvolution arm on every scale_query GC: the qk
+chain never got the reference's dim-major re-expression (the
+reference resolves isSplat through inferFinalTypeAndSplat,
+content.cpp:625-643 — the BASE buffer's splatness at the base width,
+propagated through transforms that all preserve it). FIXED at the
+storage width (+ the stale-stamp validation in
+expand_activation_channels' create_or_fold_expand — numel x storage
+width == bytes.len — and the symbolic pad_with_zero /
+unpadded_content_bytes markers so adjust_input_shape's const-input
+arm can gate + undo the pad as the reference's ContentAttr chain
+does). Effect: exit 12514/3 -> 12430/1 — MP +28 -> 0, SC +56 -> 0,
+only PC -1 left (ours 847 vs ref 848).
+
+**(2) THE ORDER-TAIL ROUND (two 1:1 type-inference bugs, both
+reference-C++-pinned)**. With (1) landed, the (shape, order) PC
+census showed ~450 order-carrying PCs matching the reference EXCEPT
+one tail class. Roots:
+
+- **A — convert-matmul-to-conv** (ie.rs MatMulToConvConverter,
+  convert_matmul_to_conv_and_permutecast.cpp:54-162): our pc_in
+  CLONED the input type (rank-canonical order) while
+  `IE::PermuteCastOp::create` infers the result order from dst_order;
+  our conv used `retyped` (default) while the C++ runs
+  `changeDimsOrder(convOp, DimsOrder::NHWC)` explicitly. FIXED:
+  pc_in NHWC-typed, conv NHWC-typed, pc_out NCHW-typed. This is the
+  rotary position chain's order source (the reference's PC_2903
+  [1,1,1,1] (d0,d2,d3,d1) + conv_2904).
+- **B — ConvertToAffineReshape** (canonicalizer.rs, IE + VPU twins):
+  our AR kept the Reshape's rank-canonical order while
+  `IE::AffineReshapeOp::inferReturnTypeComponents`
+  (affine_reshape.cpp:29-63) types the result with
+  `Const::inferAffineReshapeOutputLayout(inOrder, dimMapping)` —
+  hand-verified: the rule reproduces the reference's position-AR
+  (d0,d2,d3,d1) and cos-AR (d0,d3,d1,d2) orders exactly. FIXED: both
+  variants set the inferred order (the inferability gate unchanged —
+  still a decline when None).
+
+Effect: the full (shape, order) PC multiset now matches the
+reference on every row except the final tail (below). The lm_head
+pazp chain (Multiply -> PC(NHWC) -> Add(NHWC) -> PC(default)) now
+matches the reference's PC_11595/Add_11596/PC_11597 tail exactly.
+
+**(3) THE REMAINDER — ONE PermuteCast (ours 12430 vs ref 12431),
+dump-pinned to the pazp fix-chain's ReduceSum input**:
+- ref: AR(input_reshape) -> PC_11590 [1,1536,1,1] NHWC -> {conv,
+  ReduceSum [1,1,1,1] NHWC} ; ReduceSum -> PC_11592 [1,1,1,1]
+  default -> Multiply.
+- ours: AR -> {PC -> conv, ReduceSum default} ; Multiply(default) ->
+  PC(NHWC) -> Add. (Same op count on the tail except the missing
+  closing PC; the [1,1,64,1]-before-concat + missing [1,1,1,128]
+  cos-PC pair on the rotary side is the same propagation class —
+  net -1.)
+- The reference's own post-pazp canonicalizer state
+  (probe-ds18-canon-after.ir, the section after member 150) shows
+  their ReduceSum ALSO taps the AR directly — the PC redirect is a
+  LATE band effect (member 191 IE.adjust-layouts inserted the NHWC
+  Reorders; the reference's ReduceSum ends NHWC-ordered where ours
+  stays default). Our ReduceSum layout model takes the SW branch
+  (HwReduce -> infer_reduce_layout_info: keep_dims carries the input
+  order) because `canBeExecutedOnNCE` declines at the
+  REDUCE_SUPPORTED default (false) — the recorded 37XX-table
+  citation. The reference here is the NPU4000 DefaultHW pipeline;
+  whether its adjust-layouts takes the reduce's HW branch
+  (FillNhwc) or another requirement-propagation path rewires the
+  ReduceSum through the conv's reorder (CSE-merged) is THE
+  next-mile question — the answer decides the last PermuteCast.
+
+**WALK** (peak RSS with the mile-19 compaction: **6.98 GB** both runs
+— the mile-19 ~6.9-7.1 GB prediction CONFIRMED on the real DeepSeek
+walk; the 12-GB cap holds with 5 GB headroom). Determinism
+double-run: walk tables + exit census byte-equal modulo wall-time.
+
+**GATES**: cargo test --release **1230 pass / 0 fail** (1228 + the
+WIP's 2 new tests), fmt clean, `zeolite blob` sha256
+795525b2f699354495325f8232216045608c064dcd60e1f0627be7401ec46c96
+EXACT (fresh paths /tmp/opencode/m18/blob/gate{1,2}.blob), goldens +
+corpus read-only, every cargo through build-sem.sh, every
+dump-parse + the walks through mem-gate.sh under ulimit -v 12000000,
+nothing over 10 MB in /tmp (the exit dumps are 7.8 MB each).
+
+**The VPU-dialect first stops** (the exit census, unchanged from
+(j.22) + the [1,1,1,1]/[1,1,1,128] tail): MatMul 56, Convolution
+2998, GroupConvolution 28 @ [1,48,1,32], MaxPool 28, AvgPool 224,
+Add 197 against convert_ie_to_vpu_nce.rs's dynamic legality closures
+— (a) the DW GroupConvs vs nce_depth_convolution_is_supported_ie,
+(b) the quantile-LUT i4 weight forms, (c) the SHAVE classes (Slice
+3109, PC 847, SC 420, LC 168, Convert 117, RMS 57, RoPE 28).
