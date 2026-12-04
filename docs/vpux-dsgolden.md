@@ -2648,3 +2648,100 @@ dump-parse + walk through mem-gate.sh (three ~2.5-min reference
 probes: adjlay-before 690 MB / adjlay-after 1.0 GB / mpe-before 700
 MB class, all under ulimit -v 16000000), nothing over 10 MB in /tmp
 (the exit dump 8.9 MB). The five corpus byte gates green in-suite.
+
+### (j.25) MILE-20 — THE VPU DIALECT ON THE LLM GRAPH: THE NCE-EXIT
+### CENSUS GATE CLOSED ON FIRST DRIVE (15877 == 15877, every type exact)
+
+**The method**: ONE fresh reference probe — the (j.17) AFTER-order
+protocol generalized into `scripts/ds-ie-probe.sh` (the `ORDER` env;
+the mile-17 probe-ds17-mpe-after precedent) — capturing
+`~/.cache/zeolite/refdump/ds-ie/ds20-nce-after.ir` (695 MB, the IR at
+the EXIT of ConvertIEToVPUNCE, mem-gated, ~190 s compile), censused by
+the generalized `scripts/ds-ie-census.sh` (dump + out args; the same
+streaming grammar) into `docs/data/census/ds-nce-exit.txt`.
+
+**THE TARGET**: the reference's ConvertIEToVPUNCE exit census —
+**15877 ops**, the IE-exit 12431 plus the conversion products:
+
+| row | count | note |
+|---|---|---|
+| VPU.NCE.Convolution | 2998 | EVERY conv converts (the quantile-LUT weights included) |
+| VPU.NCE.MatMul | 56 | every K-split marshalling MatMul |
+| VPU.NCE.AveragePool | 224 | |
+| VPU.NCE.Eltwise | 197 | every Add |
+| VPU.NCE.DepthConvolution | 28 | the DW GroupConvs — the (j.24)(a) prediction confirmed |
+| VPU.NCE.MaxPool | 28 | |
+| const.Declare | +3110 | the legacy KG weight tables |
+| IE.PermuteCast / AffineReshape / MemPermute | +112 / +168 / +56 | the MatMulToNCE 4D↔5D marshalling chains |
+
+**THE HEADLINE: the gate closed on the first complete drive** —
+`zeolite vpux-dsie` now carries an NCE STAGE
+(`ZEOLITE_DSIE_NCE_CENSUS=<path>`): after the IE-exit census gate it
+runs ConvertIEToVPUNCE (the LowerIE2VPU member,
+conversion/pipelines.cpp:30) over the CLOSED 12,431-op graph
+(~350 ms) and gates the exit census the same way. Ours 15877 == ref
+15877, EVERY type row exact — the first VPU-dialect member crossed on
+the LLM graph. Landed as `tests/ds_nce_exit_gate.rs` (the IE-exit gate
+test's shape: asserts the IE gate PASS first, then the binary's own
+`NCE-EXIT CENSUS GATE PASS` verdict; `#[ignore]` by default,
+`cargo test --test ds_nce_exit_gate --release -- --ignored` ~52 s).
+Determinism: double-run walk tables + censuses byte-equal modulo
+wall-time.
+
+**THE FIRST-STOP TABLE** (each stop named with its owner; the walk's
+NCE-root quant-form census pinned our side first: 2968 convs carry
+PER-AXIS `quant.uniform<quantile<ui4:f16,{0..7,-8..-1}>>` weights, 1
+the per-axis i8:f16 lm_head filter, 29 plain-f16 convs, 28 f16 DW
+GroupConvs, 56 f16 MatMuls, f16 activations throughout):
+
+| # | the stop | the owner | the fix |
+|---|---|---|---|
+| 1 | ConvToNCE: "per-channel zero-point patching ... not translated (no quantized ElemType)" | `nce_sparsity.rs` predated the quant substrate — every quantized branch was loud | the weights-table quant legs TRANSLATED 1:1: `extractScalesOrDefault` + `extractScalesAndZeroPoints` (utils/quantization.cpp:584-607), `broadcast` (vpux_utils algo.hpp:14-31, whole-vector replication), the per-axis zp patch into the 4 MS bits (getWeightsTable:212-242, "Applicable for quantized types with QuantileType storage as well"), the float-input bias division by the filter's per-channel scales (nce_sparsity.cpp:88-96) — threaded through the NdType `quant` decoration (in/out/weights) |
+| 2 | DepthConvToNCE: "const filter without a content window" | the substrate's dual content spelling — imported consts carry the Bytes window under `content_bytes`, `content` is the Opaque print form | `ie::const_payload_bytes` (the reshape.cpp:129-132 convention, ie.rs:604-609) — the align paths + the bias read go through it |
+| 3 | DepthConvToNCE: "filter content size 192 does not match [48,1,1,1]" | the align paths read the byte window at the DECLARED width; folded filters carry STORAGE-width windows (the CastElemTypeAttr moveBuffer model — f32 bytes under an f16 type) | read at `storage_elem` + propagate the stamp to the aligned const; the sub-byte repack stays a recorded loud gap (every LLM quantile filter is already-aligned pass-through) |
+| 4 | DepthConvToNCE: "weights size must be a multiple of 16, got 1" | the table params took the ORIGINAL filter; the reference passes the ALIGNED one (WeightsTableParams(..., maybeAlignedFilter/alignedFilter ...), convert_IE_to_VPU_NCE.cpp:217/:583) | both ConvToNCE and DepthConvToNCE thread the aligned filter's type |
+| 5 | "failed to legalize operation 'IE.MatMul' that was explicitly marked illegal" | MatMulToNCE's head carried an INVERTED legality re-check (`nce_ok && !matmul_sw` → decline) — declining EXACTLY the ops the target marks illegal; absent from the reference (the pattern has no isSupported check at all, :383-391) | removed — the target's dynamic legality decides, the pattern converts |
+| 6 | "failed to legalize unresolved materialization [6,2,1,1152]→[1,2,6,1152] (no materializer)" | our ConversionDriver modeled EVERY pattern as an mlir OpConversionPattern; the reference's ConvertIEToVPUNCE patterns are PLAIN OpRewritePatterns (every matchAndRewrite takes `mlir::PatternRewriter&`, convert_IE_to_VPU_NCE.cpp:92/:383/:497/:615/:694/:798 + the hpp) — plain replaceOp rewires uses DIRECTLY, the type-converter materialization is opted into by the OpConversionPattern base | `is_op_conversion_pattern()` on the pattern trait (default true — the shape-to-4d class keeps its corpus-proven semantics); plain patterns read original operands and rewire directly at commit |
+| 7 | the partial census spelled `VPU.NCEConvolution` vs the reference's `VPU.NCE.Convolution` | the reference mnemonics carry the `NCE.` prefix INSIDE the VPU dialect (dpu.td:139/268/432/539/625/735/814/911/978/1046); our ops.rs constants + 20 files of matchers used the un-dotted form (the registry's op_defs already carried the dotted names — internally inconsistent) | the 254-site mechanical rename (C++-class-safe boundaries; VPUIP's `NCEClusterTask` KEEPS its un-dotted name, VPUIP/ops.td:758); the wave-6 oracle characterization regenerated (name-only diff, verified) |
+| 8 | the 28 DW GCs became `VPU.NCE.Convolution` + an `op_form` marker attr (never read anywhere) | no depthwise creator existed | `create_nce_depth_convolution` (dpu.td:430 VPU_NCEDepthConvolutionOp; the null reduce/multi-cluster/s2dd2s extras, convert_IE_to_VPU_NCE.cpp:601-616) |
+
+Plus one silent-numerics fix found on the way:
+`getWeightPtrStep`'s byte count used `bit_width/8` INTEGER division —
+0 for the ui4 quantile class (every weight pointer would have been 0).
+Now `bits/8` with the vpux Bit→Byte whole-byte gate
+(mem_size.hpp:121-129 — the reference THROWS on a non-multiple-of-8
+total), unit-pinned.
+
+**THE WALK**: peak RSS in the (j.23) 6.98 GB class (the 12-GB cap
+holds — the NCE stage adds ~100 MB of weight-table consts); the NCE
+stage only runs when the IE walk completed (a stop skips it loudly).
+
+**GATES**: cargo test --release **1238 pass / 0 fail** (1233 + 5 new
+nce_sparsity unit tests: broadcast tiling/declines, the scale-form
+extraction, the sub-byte ptr step, the zp patch + per-channel scale
+words, the bias scale division); the IE-exit gate test AND the new
+NCE-exit gate test both PASS (`--ignored`, ~52 s each); fmt clean;
+`zeolite blob` sha256
+795525b2f699354495325f8232216045608c064dcd60e1f0627be7401ec46c96
+EXACT (fresh paths /tmp/opencode/m20/blob/gate{1,2}.blob); goldens +
+corpus read-only; every cargo through build-sem.sh, every probe +
+dump-parse + walk through mem-gate.sh (one ~190 s reference probe +
+one 695 MB census parse, both mem-gated); nothing over 10 MB in /tmp
+(walk logs ~1 MB each).
+
+**THE NEXT-MILE ENTRY POINTS** (the LowerIE2VPU + VPU DefaultHW walk):
+1. **ConvertLayers2VPU + the canonicalizer** (LowerIE2VPU members 3-4):
+   the SHAVE classes (Slice 3109, PC 960, SC 420, LC 168, Convert 117,
+   RMS 57, RoPE 28, Multiply 85, the remaining IE rows) convert to
+   VPU.* ops there — the next census boundary to capture
+   (ConvertLayers2VPU.AFTER).
+2. **The VPU DefaultHW pipeline** (the corpus-proven member chain) over
+   the NCE-exit graph — the mile-3-through-19 discipline continues; the
+   depthwise backend leg (NCE.DepthConvolution through
+   nce_cluster_task / one_shot_bufferize, which currently special-case
+   the other NCE forms) is the first recorded gap on that path.
+3. **The recorded loud gaps** in the weights-table legs: the sub-byte
+   align repack (bit-level content transform chain), the quant-quant
+   `getRescaledBias` (int32-range gate), and the
+   QuantizationApproximation packing (all keyed on a quantized INPUT —
+   unreachable on the f16-activation LLM graph).
