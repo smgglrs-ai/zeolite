@@ -105,7 +105,7 @@ pub fn parse_order_attr(a: &Attribute) -> Option<DimsOrder> {
 /// DimsOrder::fromName — the canonical spellings (dims_order.cpp:324+).
 fn dims_order_from_name(name: &str) -> Option<DimsOrder> {
     use DimsOrder as D;
-    Some(match name {
+    let known = Some(match name {
         "C" => D::C,
         "NC" => D::NC,
         "CN" => D::CN,
@@ -132,8 +132,40 @@ fn dims_order_from_name(name: &str) -> Option<DimsOrder> {
         "HCWN" => D::HCWN,
         "NCDHW" => D::NCDHW,
         "NDHWC" => D::NDHWC,
-        _ => return None,
-    })
+        _ => return dims_order_from_letters(name),
+    });
+    known
+}
+
+/// The general letter-name fallback — the reference spells orders by
+/// alias only (dims_order.cpp:24-67), but its OWN producers emit
+/// unaliased codes printed as letters: the MatMulToNCE output
+/// marshalling mem_perm is `DimsOrder::fromCode(0x13524)` with the
+/// in-tree TODO alias "GCWNH" (convert_IE_to_VPU_NCE.cpp:355-357).
+/// The letter→digit rule, derived from the alias table (each alias's
+/// digit = the letter's 1-based rank among the name's letters in the
+/// canonical dim-letter order G<N<C<D<H<W, G<O<I<Z<Y<X — the two
+/// families never mix within a name): the name reads most-major to
+/// most-minor, digit N sits at nibble (numDims-1-N)
+/// (GNCHW=0x12345, GNHWC=0x12453, GCWNH=0x13524).
+fn dims_order_from_letters(name: &str) -> Option<DimsOrder> {
+    const LETTER_ORDER: &[u8] = b"GNCDHWOIZYX";
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() > 6 || !bytes.iter().all(|&c| LETTER_ORDER.contains(&c)) {
+        return None;
+    }
+    // rank = 1-based position of the letter among the name's DISTINCT
+    // letters, sorted by LETTER_ORDER
+    let mut sorted = bytes.to_vec();
+    sorted.sort_by_key(|&c| LETTER_ORDER.iter().position(|&l| l == c).unwrap());
+    let rank = |c: u8| -> u64 { (sorted.iter().position(|&s| s == c).unwrap() + 1) as u64 };
+    let n = bytes.len() as u64;
+    let mut code: u64 = 0;
+    for (i, &c) in bytes.iter().enumerate() {
+        let nibble = n - 1 - i as u64;
+        code |= rank(c) << (4 * nibble);
+    }
+    DimsOrder::from_code(code).ok()
 }
 
 /// The inverse of a memory permutation (mlir::inversePermutation on the

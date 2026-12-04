@@ -35,6 +35,7 @@
 //! non-overlapping).
 
 use crate::vpux::dialect::ie;
+use crate::vpux::dialect::vpu::ops as vpu_ops;
 use crate::vpux::ir::rewriter::{PatternRewriter, PatternSet, RewritePattern};
 use crate::vpux::ir::types::{DimsOrder, NdType};
 use crate::vpux::ir::{Attribute, InsertPos, IrContext, OpId, OpName, ValueId};
@@ -4436,6 +4437,57 @@ impl RewritePattern for MemPermuteConvertToPermuteCast {
     }
 }
 
+/// VPU/IR/ops/mem_permute.cpp:23-44 `ConvertToPermuteCast` — the
+/// VPU-dialect twin of the IE pattern above: a VPU.MemPermute whose
+/// mem_perm only moves unit memory dims is a VPU.PermuteCast (same
+/// input, same dst_order, same mem_perm; the replacement's result type
+/// is the MemPermute's — the tablegen inference the reference's
+/// replaceOpWithNewOp runs).
+pub struct VpuMemPermuteConvertToPermuteCast;
+impl RewritePattern for VpuMemPermuteConvertToPermuteCast {
+    fn name(&self) -> &'static str {
+        "ConvertToPermuteCast (VPU.MemPermute)"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/VPU/IR/ops/mem_permute.cpp:23-44 + :97-101"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(OpName::new("VPU", "MemPermute"))
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
+        if rw.ctx.op(op).name != OpName::new("VPU", "MemPermute") {
+            return Ok(false);
+        }
+        let input = rw.ctx.op(op).operands[0];
+        let in_ty = rw.ctx.value(input).ty.clone();
+        let Some(mem_perm) =
+            crate::vpux::passes::propagate_mem_permute_through_softmax::mem_permute_mem_perm(
+                rw.ctx, op,
+            )
+        else {
+            return Ok(false);
+        };
+        let perm: Vec<i64> = (0..mem_perm.num_dims())
+            .map(|i| mem_perm.dim_at(i).expect("dim_at").0)
+            .collect();
+        if !is_trivial_permute(&in_ty.mem_shape(), &perm) {
+            return Ok(false);
+        }
+        let out_ty = rw.ctx.value(rw.ctx.op(op).results[0]).ty.clone();
+        let new = rw.create_before(op, vpu_ops::PERMUTE_CAST(), vec![input], vec![out_ty]);
+        for key in ["dst_order", "mem_perm"] {
+            if let Some(v) = rw.ctx.get_attr(op, key).cloned() {
+                rw.ctx.set_attr(new, key, v);
+            }
+        }
+        let res = rw.ctx.op(new).results[0];
+        rw.replace_op(op, &[res]);
+        Ok(true)
+    }
+}
+/// `memPermuteOp.getMemPerm().compose(innerMemPerm)`) on this
+/// substrate's DimsOrder form: the fusePermutations convention
+/// (permute_infer.hpp:37 — total(i) = inner.dim_at(outer.dim_at(i))).
 /// mem_permute.cpp's two `AffineMap::compose` sites (:185, :269 —
 /// `memPermuteOp.getMemPerm().compose(innerMemPerm)`) on this
 /// substrate's DimsOrder form: the fusePermutations convention
@@ -6071,6 +6123,18 @@ impl Pass for CanonicalizerPass {
             set.add(Box::new(FuseMemPermAndPermCast));
             set.add(Box::new(FuseMemPermuteAndPermuteQuantize));
             set.add(Box::new(MemPermuteConvertToPermuteCast));
+            // VPU.MemPermuteOp::getCanonicalizationPatterns
+            // (VPU/IR/ops/mem_permute.cpp:97-101 + the ConvertToPermuteCast
+            // rewrite :23-44) — the VPU-dialect twin of the IE pattern
+            // above (same isTrivialPermute(inMemShape, memPerm) gate —
+            // IE's isTrivialMemPermute is the identical inline check,
+            // IE/utils/permute_utils.cpp:61-66). MILE-21: the default
+            // canonicalizer is dialect-agnostic (every op's
+            // getCanonicalizationPatterns register), so the
+            // LowerIE2VPU member-4 canonicalizer folds the 56 NCE
+            // marshalling VPU.MemPermutes into PermuteCasts on the LLM
+            // graph (the reference's DHW-entry census: PC 1016 / MP 0).
+            set.add(Box::new(VpuMemPermuteConvertToPermuteCast));
             set.add(Box::new(FuseMemPermuteThroughConcat));
             set.add(Box::new(FuseMemPermuteThroughExpand));
             // reorder.td FuseReorders (IE.ReorderOp::getCanonicalizationPatterns
@@ -6745,6 +6809,54 @@ mod fuse_reorders_tests {
         assert_eq!(
             ctx.get_attr(r, "dst_order"),
             Some(&Attribute::Opaque("NCWH".into()))
+        );
+    }
+}
+
+#[cfg(test)]
+mod mile21_tests {
+    use super::*;
+    use crate::vpux::ir::types::{DimsOrder, ElemType, MemoryKind, NdType, Shape};
+    use crate::vpux::ir::{OpBuilder, OpName};
+
+    fn f16(shape: Vec<i64>, order: DimsOrder) -> NdType {
+        NdType::new(Shape(shape), order, ElemType::F16, MemoryKind::DDR)
+    }
+
+    /// VPU/IR/ops/mem_permute.cpp:23-44 — the MatMulToNCE output
+    /// marshalling MP (GNCHW dst + GCWNH mem_perm, the LLM graph's 56)
+    /// folds to a VPU.PermuteCast at the LowerIE2VPU canonicalizer.
+    #[test]
+    fn vpu_mem_permute_marshalling_folds_to_permute_cast() {
+        let mut ctx = IrContext::default();
+        let mb = ctx.module_block();
+        let mut b = OpBuilder::new(&mut ctx);
+        let (_f, body) = b.create_with_body(OpName::new("func", "func"), vec![], vec![], mb);
+        let arg = ctx.add_block_arg(body, f16(vec![2, 1, 1152, 6, 1], DimsOrder::GNHWC));
+        let mut b = OpBuilder::new(&mut ctx);
+        let out_ty = f16(vec![2, 6, 1152, 1, 1], DimsOrder::GNCHW);
+        let mp = b.create(
+            OpName::new("VPU", "MemPermute"),
+            vec![arg],
+            vec![out_ty],
+            body,
+        );
+        b.ctx()
+            .set_attr(mp, "dst_order", Attribute::Opaque("GNCHW".into()));
+        b.ctx()
+            .set_attr(mp, "mem_perm", Attribute::Opaque("GCWNH".into()));
+        let mpv = b.ctx().op(mp).results[0];
+        b.create(OpName::new("func", "return"), vec![mpv], vec![], body);
+        CanonicalizerPass
+            .run(&mut ctx, &PassContext::default())
+            .unwrap();
+        let mut names = std::collections::BTreeMap::new();
+        for op in ctx.walk_block(body) {
+            *names.entry(ctx.op(op).name.to_string()).or_insert(0) += 1;
+        }
+        assert!(
+            names.contains_key("VPU.PermuteCast") && !names.contains_key("VPU.MemPermute"),
+            "expected the marshalling MP to fold to a PermuteCast, got {names:?}"
         );
     }
 }

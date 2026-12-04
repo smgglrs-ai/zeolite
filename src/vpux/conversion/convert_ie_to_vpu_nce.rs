@@ -572,6 +572,10 @@ impl ConversionPattern for MatMulToNCE {
         // setup, NPU50XX/dialect_pipeline_strategy.cpp:42-45; wtGroups =
         // filterShape[G]).
         let ppe = nce::retrieve_ppe_attribute(ctx, op)?;
+        // inferNCEMatmulOutputType (nce_matmul_utils.cpp:24-25): the
+        // output tensor attr comes from INPUT1's type
+        // (createTensorAttrFromType(input1Type)) — its order rides.
+        let input1_ty = ctx.value(input1).ty.clone();
         let input2_ty = ctx.value(input2).ty.clone();
         let fs = input2_ty.shape.raw().to_vec();
         // DimsGroups5D::Filter: G=0, OC=1, KY=2, KX=3, IC=4
@@ -606,7 +610,7 @@ impl ConversionPattern for MatMulToNCE {
         let new_output_shape = vec![i1[0], i1[1], i2[1], i1[3], i1[4]];
         let new_output_ty = NdType::new(
             crate::vpux::ir::types::Shape(new_output_shape),
-            input2_ty.order,
+            input1_ty.order,
             out_ty.elem_type,
             out_ty.mem_kind,
         );
@@ -668,13 +672,19 @@ fn transpose_input(
     );
     ctx.set_attr(reshape_op, "dim_mapping", Attribute::IntArray(dim_mapping));
     ctx.set_attr(reshape_op, "shape_value", Attribute::IntArray(reshape));
-    // :348 — PermuteCast to GNHWC with memPerm.
-    let permute_ty = NdType::new(
-        reshape_ty.shape.clone(),
-        DimsOrder::GNHWC,
-        reshape_ty.elem_type,
-        reshape_ty.mem_kind,
-    );
+    // :348 — PermuteCast to GNHWC with memPerm. IE::PermuteCastOp::create
+    // INFERS the result type (inferPermuteReturnTypes: outMem =
+    // applyPerm(inMem, memPerm), outShape = dstOrder.toLogicalOrder) —
+    // the shape is PERMUTED, not carried (the MILE-21 fix: the cloned
+    // form made the marshalling MemPermute's input non-trivial, so the
+    // reference's LowerIE2VPU canonicalizer folded all 56 marshalling
+    // MPs to PermuteCasts while ours declined them).
+    let permute_ty =
+        crate::vpux::passes::propagate_mem_permute_through_softmax::mem_permute_result_type(
+            &reshape_ty,
+            &DimsOrder::GNHWC,
+            &mem_perm_order,
+        );
     let permute_op = crate::vpux::ir::create_op_at(
         ctx,
         OpName::new("IE", "PermuteCast"),
@@ -718,12 +728,16 @@ fn transpose_output(
     ];
     let loc = loc_of(ctx, anchor);
     let out_ty = ctx.value(output).ty.clone();
-    let permute_ty = NdType::new(
-        out_ty.shape.clone(),
-        DimsOrder::GNCHW,
-        out_ty.elem_type,
-        out_ty.mem_kind,
-    );
+    // :354-381 — IE::MemPermuteOp::create INFERS the result type the
+    // same way (inferPermuteReturnTypes over dst GNCHW + memPerm
+    // GCWNH/fromCode(0x13524)).
+    let gcwnh = DimsOrder::from_code(0x13524)?;
+    let permute_ty =
+        crate::vpux::passes::propagate_mem_permute_through_softmax::mem_permute_result_type(
+            &out_ty,
+            &DimsOrder::GNCHW,
+            &gcwnh,
+        );
     let mem_permute = crate::vpux::ir::create_op_at(
         ctx,
         OpName::new("IE", "MemPermute"),
