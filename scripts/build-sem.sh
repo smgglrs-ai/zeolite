@@ -33,3 +33,10 @@ exec "$@"
 # failing the test loudly, instead of taking the box down.
 # 6 GB virtual — the honest peak is ~1 GB (cargo+rustc); runaways die here.
 ulimit -v 6291456 2>/dev/null || true
+
+# THE PARALLEL-RUSTC FIX (the user-killed-two-rustc incident): the
+# semaphore gates the CARGO PROCESS, but cargo fans out into parallel
+# rustc children (default -j = every core, x 65 test targets — GBs of
+# concurrent compilation). One rustc at a time, host-wide.
+export CARGO_BUILD_JOBS=1
+export CARGO_TERM_COLOR=never
