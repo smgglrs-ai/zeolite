@@ -2874,6 +2874,7 @@ fn main() {
             // as the IE-exit gate. A pattern failure prints as an NCE
             // STOP (the first-stop table's owner) with the partial-state
             // census below it.
+            let mut nce_ok = false;
             if let Ok(nce_ref) = std::env::var("ZEOLITE_DSIE_NCE_CENSUS") {
                 if stopped_at.is_some() {
                     println!("vpux-dsie: NCE stage SKIPPED (the IE walk stopped before the exit)");
@@ -2941,11 +2942,14 @@ fn main() {
                     let mut nce_pass =
                         zeolite::vpux::conversion::convert_ie_to_vpu_nce::ConvertIEToVPUNCEPass;
                     match nce_pass.run(&mut ctx, &zeolite::vpux::passes::PassContext::default()) {
-                        Ok(()) => println!(
-                            "vpux-dsie: [NCE] PASS {:<58} {:>9.1} ms",
-                            "ConvertIEToVPUNCE",
-                            tp.elapsed().as_secs_f64() * 1e3
-                        ),
+                        Ok(()) => {
+                            nce_ok = true;
+                            println!(
+                                "vpux-dsie: [NCE] PASS {:<58} {:>9.1} ms",
+                                "ConvertIEToVPUNCE",
+                                tp.elapsed().as_secs_f64() * 1e3
+                            );
+                        }
                         Err(e) => println!(
                             "vpux-dsie: [NCE] STOP {:<58} FAILED: {}",
                             "ConvertIEToVPUNCE", e.message
@@ -3001,6 +3005,322 @@ fn main() {
                         println!("vpux-dsie: NCE-EXIT CENSUS GATE PASS");
                     } else {
                         println!("vpux-dsie: NCE-EXIT CENSUS GATE OPEN ({diffs} type diffs)",);
+                    }
+                }
+            }
+            // mile-21: ZEOLITE_DSIE_SHAVE_CENSUS=<path> — the SHAVE
+            // stage: run ConvertLayers2VPU (the LowerIE2VPU member 3,
+            // conversion/pipelines.cpp:31) over the NCE-exit graph and
+            // gate the exit census against the reference's own
+            // ConvertLayers2VPU.AFTER dump census — the SHAVE classes'
+            // census boundary (Slice/PC/SC/LC/Convert/RMS/RoPE/...).
+            // A pattern failure prints as a SHAVE STOP (the first-stop
+            // table's owner) with the partial-state census below it.
+            // Member 4 (the default greedy canonicalizer,
+            // pipelines.cpp:32) runs after the gate as walk progress —
+            // its exit census is NOT gated (the reference's own
+            // canonicalizer AFTER is one of 54 sections in a 14.9 GB
+            // dump, the mile-18 canon-after class; capturing the
+            // LowerIE2VPU-canonicalizer section is the next-mile
+            // entry).
+            if let Ok(shave_ref) = std::env::var("ZEOLITE_DSIE_SHAVE_CENSUS") {
+                if !nce_ok {
+                    println!(
+                        "vpux-dsie: SHAVE stage SKIPPED (the NCE stage did not complete — \
+                         set ZEOLITE_DSIE_NCE_CENSUS and close that gate first)"
+                    );
+                } else {
+                    println!(
+                        "vpux-dsie: SHAVE stage — ConvertLayers2VPU (the LowerIE2VPU member 3, \
+                         over the NCE-exit graph):"
+                    );
+                    use zeolite::vpux::passes::Pass as _;
+                    let tp = std::time::Instant::now();
+                    let mut shave_pass =
+                        zeolite::vpux::conversion::convert_layers_to_vpu::ConvertLayers2VPUPass;
+                    let mut shave_ok = false;
+                    match shave_pass.run(&mut ctx, &zeolite::vpux::passes::PassContext::default()) {
+                        Ok(()) => {
+                            shave_ok = true;
+                            println!(
+                                "vpux-dsie: [SHAVE] PASS {:<58} {:>9.1} ms",
+                                "ConvertLayers2VPU",
+                                tp.elapsed().as_secs_f64() * 1e3
+                            );
+                        }
+                        Err(e) => println!(
+                            "vpux-dsie: [SHAVE] STOP {:<58} FAILED: {}",
+                            "ConvertLayers2VPU", e.message
+                        ),
+                    }
+                    let exit = census(&ctx);
+                    let total: u32 = exit.values().sum();
+                    println!("vpux-dsie: SHAVE-exit census ({} ops):", total);
+                    // mile-21: ZEOLITE_DSIE_SHAVE_DUMP=<path> — the
+                    // SHAVE-exit IR dump (the marshalling-chain diff
+                    // surface for the VPU stages; the walk-end dump's
+                    // shape, applied at the ConvertLayers2VPU exit).
+                    if let Ok(path) = std::env::var("ZEOLITE_DSIE_SHAVE_DUMP") {
+                        use std::fmt::Write as _;
+                        let mut out = String::new();
+                        for (i, &op) in ctx.walk_block(ctx.module_block()).iter().enumerate() {
+                            let od = ctx.op(op);
+                            let shapes: Vec<String> = od
+                                .results
+                                .iter()
+                                .map(|&r| {
+                                    format!(
+                                        "{:?} order={:?}",
+                                        ctx.value(r).ty.shape.raw(),
+                                        ctx.value(r).ty.order.to_permutation()
+                                    )
+                                })
+                                .collect();
+                            let _ = writeln!(
+                                out,
+                                "walk#{i:5} {} loc={} res=[{}]",
+                                od.name,
+                                od.loc.clone().unwrap_or_default(),
+                                shapes.join(", ")
+                            );
+                            for (k, &v) in od.operands.iter().enumerate() {
+                                let _ = writeln!(
+                                    out,
+                                    "    op{k}: {:?} order={:?}",
+                                    ctx.value(v).ty.shape.raw(),
+                                    ctx.value(v).ty.order.to_permutation()
+                                );
+                            }
+                            for (k, a) in &od.attrs {
+                                if let Some(s) = a.as_str() {
+                                    let _ = writeln!(out, "    {k}={s:?}");
+                                }
+                            }
+                        }
+                        std::fs::write(&path, out).unwrap();
+                        println!("vpux-dsie: SHAVE-exit IR dump written to {path}");
+                    }
+                    let mut rows: Vec<(String, u32)> = exit.into_iter().collect();
+                    rows.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+                    for (t, n) in &rows {
+                        println!("vpux-dsie:   {t:<34} {n}");
+                    }
+                    let mut refc: std::collections::BTreeMap<String, u32> =
+                        std::collections::BTreeMap::new();
+                    for line in std::fs::read_to_string(&shave_ref)
+                        .unwrap_or_default()
+                        .lines()
+                    {
+                        let mut it = line.split('\t');
+                        if let (Some(t), Some(n)) = (it.next(), it.next()) {
+                            if t.trim() == "TOTAL" {
+                                continue;
+                            }
+                            if let Ok(v) = n.trim().parse() {
+                                refc.insert(t.trim().to_string(), v);
+                            }
+                        }
+                    }
+                    let ref_total: u32 = refc.values().sum();
+                    println!(
+                        "vpux-dsie: census diff vs the reference AFTER dump (ours {total} vs ref {ref_total}):"
+                    );
+                    let ours: std::collections::BTreeMap<String, u32> =
+                        rows.iter().cloned().collect();
+                    let mut types: std::collections::BTreeSet<String> =
+                        ours.keys().chain(refc.keys()).cloned().collect();
+                    let mut diffs = 0usize;
+                    for t in types {
+                        let (a, c) = (
+                            ours.get(&t).copied().unwrap_or(0),
+                            refc.get(&t).copied().unwrap_or(0),
+                        );
+                        if a != c {
+                            println!(
+                                "vpux-dsie:   {t:<34} ours {a:>5}  ref {c:>5}  delta {:+}",
+                                a as i64 - c as i64
+                            );
+                            diffs += 1;
+                        }
+                    }
+                    if diffs == 0 && total == ref_total {
+                        println!("vpux-dsie: SHAVE-EXIT CENSUS GATE PASS");
+                    } else {
+                        println!("vpux-dsie: SHAVE-EXIT CENSUS GATE OPEN ({diffs} type diffs)",);
+                    }
+                    // member 4 — the canonicalizer (walk progress, not
+                    // gated): its census delta vs the SHAVE exit.
+                    let mut dhw_entry_ok = false;
+                    if shave_ok {
+                        let tp = std::time::Instant::now();
+                        let mut canon = zeolite::vpux::passes::canonicalizer::CanonicalizerPass;
+                        match canon.run(&mut ctx, &zeolite::vpux::passes::PassContext::default()) {
+                            Ok(()) => println!(
+                                "vpux-dsie: [SHAVE] PASS {:<58} {:>9.1} ms",
+                                "mlir.canonicalizer",
+                                tp.elapsed().as_secs_f64() * 1e3
+                            ),
+                            Err(e) => println!(
+                                "vpux-dsie: [SHAVE] STOP {:<58} FAILED: {}",
+                                "mlir.canonicalizer", e.message
+                            ),
+                        }
+                        let after = census(&ctx);
+                        let atotal: u32 = after.values().sum();
+                        println!(
+                            "vpux-dsie: post-canonicalizer census ({} ops, delta {:+} vs the SHAVE exit):",
+                            atotal,
+                            atotal as i64 - total as i64
+                        );
+                        let mut arows: Vec<(String, u32)> = after.into_iter().collect();
+                        arows.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+                        for (t, n) in &arows {
+                            let before = ours.get(t).copied().unwrap_or(0);
+                            if *n != before {
+                                println!(
+                                    "vpux-dsie:   {t:<34} {n:>5} (was {before}, delta {:+})",
+                                    *n as i64 - before as i64
+                                );
+                            }
+                        }
+                        dhw_entry_ok = true;
+                    }
+                    // mile-21 part 2: ZEOLITE_DSIE_DHW_WALK=1 — the VPU
+                    // DefaultHW walk over the SHAVE-exit graph (the
+                    // corpus-proven member chain, the same fire analysis:
+                    // Pass / proven NoOp / loud Gap). Runs until the
+                    // first loud member, printing each member's census
+                    // delta — the walk-progress deliverable; a reference
+                    // member-boundary probe gates the next boundary (the
+                    // ORDER=AFTER form, one ~200 s probe per gate).
+                    // mile-21: ZEOLITE_DSIE_DHW_CENSUS=<path> — the
+                    // DHW-ENTRY gate: the post-canonicalizer census
+                    // (the LowerIE2VPU exit = the DefaultHW entry)
+                    // vs the reference's own census at the section
+                    // entering ConcatRepeatingBlocksOutlining (the
+                    // first DHW member that can change the IR —
+                    // docs/data/census/ds-dhw-entry.txt, the
+                    // ds21-dhw-entry.ir probe).
+                    if dhw_entry_ok {
+                        if let Ok(dhw_ref) = std::env::var("ZEOLITE_DSIE_DHW_CENSUS") {
+                            let cur = census(&ctx);
+                            let total: u32 = cur.values().sum();
+                            let mut refc: std::collections::BTreeMap<String, u32> =
+                                std::collections::BTreeMap::new();
+                            for line in std::fs::read_to_string(&dhw_ref)
+                                .unwrap_or_default()
+                                .lines()
+                            {
+                                let mut it = line.split('\t');
+                                if let (Some(t), Some(n)) = (it.next(), it.next()) {
+                                    if t.trim() == "TOTAL" {
+                                        continue;
+                                    }
+                                    if let Ok(v) = n.trim().parse() {
+                                        refc.insert(t.trim().to_string(), v);
+                                    }
+                                }
+                            }
+                            let ref_total: u32 = refc.values().sum();
+                            let mut types: std::collections::BTreeSet<String> =
+                                cur.keys().chain(refc.keys()).cloned().collect();
+                            let mut diffs = 0usize;
+                            for t in types {
+                                let (a, c) = (
+                                    cur.get(&t).copied().unwrap_or(0),
+                                    refc.get(&t).copied().unwrap_or(0),
+                                );
+                                if a != c {
+                                    println!(
+                                        "vpux-dsie:   {t:<34} ours {a:>5}  ref {c:>5}  delta {:+}",
+                                        a as i64 - c as i64
+                                    );
+                                    diffs += 1;
+                                }
+                            }
+                            if diffs == 0 && total == ref_total {
+                                println!("vpux-dsie: DHW-ENTRY CENSUS GATE PASS ({total} ops)");
+                            } else {
+                                println!(
+                                "vpux-dsie: DHW-ENTRY CENSUS GATE OPEN ({diffs} type diffs, ours {total} vs ref {ref_total})"
+                            );
+                            }
+                        }
+                    }
+                    if std::env::var("ZEOLITE_DSIE_DHW_WALK").is_ok() && dhw_entry_ok {
+                        use zeolite::vpux::backend::vpu_pipeline::build_vpu_default_hw_pipeline_40xx;
+                        use zeolite::vpux::passes::Pass as _;
+                        let mut entries = build_vpu_default_hw_pipeline_40xx();
+                        println!(
+                            "vpux-dsie: DHW walk — the VPU DefaultHW pipeline, {} pinned members:",
+                            entries.len()
+                        );
+                        let pc = zeolite::vpux::passes::PassContext::default();
+                        let mut prev = census(&ctx);
+                        let mut stopped: Option<usize> = None;
+                        for (i, e) in entries.iter_mut().enumerate() {
+                            let tp = std::time::Instant::now();
+                            match e.run(&mut ctx, &pc) {
+                                Ok(()) => println!(
+                                    "vpux-dsie: [DHW{:>3}] PASS {:<58} {:>9.1} ms",
+                                    i,
+                                    e.name(),
+                                    tp.elapsed().as_secs_f64() * 1e3
+                                ),
+                                Err(err) => {
+                                    println!(
+                                        "vpux-dsie: [DHW{:>3}] STOP {:<58} {}",
+                                        i,
+                                        e.name(),
+                                        err.message
+                                    );
+                                    stopped = Some(i);
+                                    break;
+                                }
+                            }
+                            let cur = census(&ctx);
+                            let delta = cur.values().sum::<u32>() as i64
+                                - prev.values().sum::<u32>() as i64;
+                            if delta != 0 {
+                                println!(
+                                    "vpux-dsie:         census delta {delta:+} after '{}':",
+                                    e.name()
+                                );
+                                let mut types: std::collections::BTreeSet<String> =
+                                    prev.keys().chain(cur.keys()).cloned().collect();
+                                for t in types {
+                                    let (a, b) = (
+                                        prev.get(&t).copied().unwrap_or(0),
+                                        cur.get(&t).copied().unwrap_or(0),
+                                    );
+                                    if a != b {
+                                        println!(
+                                            "vpux-dsie:   {t:<34} {b:>5} (was {a}, delta {:+})",
+                                            b as i64 - a as i64
+                                        );
+                                    }
+                                }
+                            }
+                            prev = cur;
+                        }
+                        match stopped {
+                            Some(i) => println!(
+                                "vpux-dsie: DHW walk STOP at member {i} '{}' — the next-mile owner",
+                                entries[i].name()
+                            ),
+                            None => println!(
+                                "vpux-dsie: DHW walk COMPLETE ({} members, no loud stop)",
+                                entries.len()
+                            ),
+                        }
+                        let exit = census(&ctx);
+                        let total: u32 = exit.values().sum();
+                        println!("vpux-dsie: DHW-exit census ({} ops):", total);
+                        let mut rows: Vec<(String, u32)> = exit.into_iter().collect();
+                        rows.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+                        for (t, n) in &rows {
+                            println!("vpux-dsie:   {t:<34} {n}");
+                        }
                     }
                 }
             }

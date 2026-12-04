@@ -89,6 +89,42 @@ fn rewrite_rename(
     Ok(true)
 }
 
+/// `rewrite_rename` with an attr-editing hook — the DRR patterns whose
+/// VPU op spells or drops an argument the IE op carried (RewriteRMS's
+/// eps_mode -> epsMode, RewriteReduceSum's dropped padding attrs).
+fn rewrite_rename_with(
+    rw: &mut ConversionDriver,
+    op: OpId,
+    to: OpName,
+    edit_attrs: impl FnOnce(&mut std::collections::BTreeMap<String, Attribute>),
+) -> Result<bool, String> {
+    let operands = rw.remapped_operands(op)?;
+    let result_tys: Vec<NdType> = rw
+        .ctx
+        .op(op)
+        .results
+        .iter()
+        .map(|&r| rw.ctx.value(r).ty.clone())
+        .collect();
+    let (loc, mut attrs) = {
+        let od = rw.ctx.op(op);
+        (od.loc.clone().unwrap_or_default(), od.attrs.clone())
+    };
+    edit_attrs(&mut attrs);
+    let new = vpu::create_vpu_op_at(
+        rw.ctx,
+        to,
+        operands,
+        result_tys,
+        &loc,
+        InsertPos::Before(op),
+        attrs,
+    );
+    let results: Vec<ValueId> = rw.ctx.op(new).results.clone();
+    rw.replace_op(op, &results);
+    Ok(true)
+}
+
 /// The optional-operand null guard the DRR `ShouldBeNull` /
 /// `IsNullAttr` constraints encode (e.g. MatMul's bias/scale/zero_points
 /// at convert_layers_to_VPU.td:1264-1268): the substrate's IE ops carry
@@ -343,6 +379,97 @@ drr_rename!(
     IE_SELECT,
     vpu::SELECT
 );
+
+// MILE-21 (the LLM-graph SHAVE classes — the DeepSeek genai census
+// rows Slice 3109 / PC 960 / SC 420 / LC 168 / Convert 117 / RMS 57 /
+// RoPE 28 / Multiply 85 already crossed; these six close the rest):
+// plain renames with td-cited builders.
+
+// :117-124 — IE.Tile -> VPU.Tile (createTileOp: input, repeats_values)
+const IE_TILE: fn() -> OpName = || OpName::new("IE", "Tile");
+drr_rename!(
+    RewriteTile,
+    "RewriteTile",
+    "conversion/rewriters/convert_layers_to_VPU.td:117-124",
+    IE_TILE,
+    vpu::TILE
+);
+// :287-291 — IE.ReduceSum -> VPU.ReduceSum (createReduceOp<"Sum">:
+// input, axes_value, keep_dims — the IE op's optional output_padding/
+// input_padding attrs are DROPPED, VPU_ReduceSumOp has neither)
+const IE_REDUCE_SUM: fn() -> OpName = || OpName::new("IE", "ReduceSum");
+struct RewriteReduceSum;
+impl ConversionPattern for RewriteReduceSum {
+    fn name(&self) -> &'static str {
+        "RewriteReduceSum"
+    }
+    fn reference(&self) -> &'static str {
+        "conversion/rewriters/convert_layers_to_VPU.td:287-291"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(IE_REDUCE_SUM())
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut ConversionDriver) -> Result<bool, String> {
+        rewrite_rename_with(rw, op, vpu::REDUCE_SUM(), |attrs| {
+            attrs.remove("output_padding");
+            attrs.remove("input_padding");
+        })
+    }
+}
+// :711-719 — IE.Sin -> VPU.Sin (createSinOp: input)
+const IE_SIN: fn() -> OpName = || OpName::new("IE", "Sin");
+drr_rename!(
+    RewriteSin,
+    "RewriteSin",
+    "conversion/rewriters/convert_layers_to_VPU.td:711-719",
+    IE_SIN,
+    vpu::SIN
+);
+// :726-734 — IE.Cos -> VPU.Cos (createCosOp: input)
+const IE_COS: fn() -> OpName = || OpName::new("IE", "Cos");
+drr_rename!(
+    RewriteCos,
+    "RewriteCos",
+    "conversion/rewriters/convert_layers_to_VPU.td:726-734",
+    IE_COS,
+    vpu::COS
+);
+// :1104-1108 — IE.BitwiseAnd -> VPU.BitwiseAnd (createEltwiseOp<
+// "BitwiseAnd">: input1, input2, auto_broadcast — the same rename
+// shape as RewriteGreater)
+const IE_BITWISE_AND: fn() -> OpName = || OpName::new("IE", "BitwiseAnd");
+drr_rename!(
+    RewriteBitwiseAnd,
+    "RewriteBitwiseAnd",
+    "conversion/rewriters/convert_layers_to_VPU.td:1104-1108",
+    IE_BITWISE_AND,
+    vpu::BITWISE_AND
+);
+// :2220-2232 — IE.RMS -> VPU.RMS (createRMSOp: input, gamma, eps,
+// epsMode — NOTE the ATTR RENAME: IE_RMSOp spells the mode attr
+// `eps_mode` (IE/ops/normalization.td:236), VPU_RMSOp spells it
+// `epsMode` (VPU/ops/normalization.td:511); the DRR builder passes
+// the attr VALUE into the VPU op's own argument)
+const IE_RMS: fn() -> OpName = || OpName::new("IE", "RMS");
+struct RewriteRMS;
+impl ConversionPattern for RewriteRMS {
+    fn name(&self) -> &'static str {
+        "RewriteRMS"
+    }
+    fn reference(&self) -> &'static str {
+        "conversion/rewriters/convert_layers_to_VPU.td:2220-2232"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(IE_RMS())
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut ConversionDriver) -> Result<bool, String> {
+        rewrite_rename_with(rw, op, vpu::RMS(), |attrs| {
+            if let Some(v) = attrs.remove("eps_mode") {
+                attrs.insert("epsMode".to_string(), v);
+            }
+        })
+    }
+}
 
 /// convert_layers_to_VPU.cpp:454-471 `ScatterUpdateRewrite` — the
 /// LayerWithDmaInterface gate first (NPU40XX
@@ -725,6 +852,13 @@ impl Pass for ConvertLayers2VPUPass {
                 Box::new(RewriteGreater),
                 Box::new(RewriteSelect),
                 Box::new(ScatterUpdateRewrite),
+                // the LLM-graph SHAVE classes (mile-21)
+                Box::new(RewriteTile),
+                Box::new(RewriteReduceSum),
+                Box::new(RewriteSin),
+                Box::new(RewriteCos),
+                Box::new(RewriteBitwiseAnd),
+                Box::new(RewriteRMS),
             ];
             let mut driver = ConversionDriver::new(
                 module,
@@ -1026,6 +1160,132 @@ mod tests {
         assert_eq!(
             ctx.value(ctx.op(sc).results[0]).ty.shape.raw(),
             &[1, 4, 1, 4]
+        );
+    }
+
+    /// The LLM-graph SHAVE classes (mile-21): Tile/Sin/Cos/BitwiseAnd
+    /// plain renames, ReduceSum's DROPPED padding attrs
+    /// (VPU_ReduceSumOp has neither output_padding nor input_padding),
+    /// RMS's eps_mode -> epsMode ATTR RENAME (IE/ops/normalization.td:236
+    /// vs VPU/ops/normalization.td:511) — the census rows the DeepSeek
+    /// genai graph presents at the SHAVE boundary.
+    #[test]
+    fn shave_class_renames_to_vpu() {
+        let mut ctx = IrContext::default();
+        let body = build_func(&mut ctx);
+        {
+            let arg = ctx.add_block_arg(body, f16(vec![1, 4, 8, 8]));
+            let gamma = ctx.add_block_arg(body, f16(vec![1, 4, 1, 1]));
+            let mut b = OpBuilder::new(&mut ctx);
+            let tile = b.create(
+                N::new("IE", "Tile"),
+                vec![arg],
+                vec![f16(vec![1, 4, 16, 16])],
+                body,
+            );
+            b.ctx().set_attr(
+                tile,
+                "repeats_values",
+                Attribute::IntArray(vec![1, 1, 2, 2]),
+            );
+            let sin = b.create(
+                N::new("IE", "Sin"),
+                vec![arg],
+                vec![f16(vec![1, 4, 8, 8])],
+                body,
+            );
+            let sinv = b.ctx().op(sin).results[0];
+            let cos = b.create(
+                N::new("IE", "Cos"),
+                vec![sinv],
+                vec![f16(vec![1, 4, 8, 8])],
+                body,
+            );
+            let cosv = b.ctx().op(cos).results[0];
+            let band = b.create(
+                N::new("IE", "BitwiseAnd"),
+                vec![cosv, cosv],
+                vec![f16(vec![1, 4, 8, 8])],
+                body,
+            );
+            b.ctx()
+                .set_attr(band, "auto_broadcast", Attribute::Str("NUMPY".into()));
+            let bandv = b.ctx().op(band).results[0];
+            let rsum = b.create(
+                N::new("IE", "ReduceSum"),
+                vec![bandv],
+                vec![f16(vec![1, 4, 1, 1])],
+                body,
+            );
+            b.ctx()
+                .set_attr(rsum, "axes_value", Attribute::IntArray(vec![2, 3]));
+            b.ctx().set_attr(rsum, "keep_dims", Attribute::Bool(true));
+            b.ctx().set_attr(
+                rsum,
+                "output_padding",
+                Attribute::IntArray(vec![0, 0, 0, 0]),
+            );
+            b.ctx()
+                .set_attr(rsum, "input_padding", Attribute::IntArray(vec![0, 0, 0, 0]));
+            let rsumv = b.ctx().op(rsum).results[0];
+            let rms = b.create(
+                N::new("IE", "RMS"),
+                vec![rsumv, gamma],
+                vec![f16(vec![1, 4, 1, 1])],
+                body,
+            );
+            b.ctx().set_attr(rms, "eps", Attribute::Float(1e-5));
+            b.ctx()
+                .set_attr(rms, "eps_mode", Attribute::Str("ADD".into()));
+            let rv = b.ctx().op(rms).results[0];
+            let tv = b.ctx().op(tile).results[0];
+            b.create(N::new("func", "return"), vec![rv, tv], vec![], body);
+        }
+        ConvertLayers2VPUPass
+            .run(&mut ctx, &PassContext::default())
+            .unwrap();
+        let ops = ctx.walk_block(body);
+        let names: Vec<String> = ops.iter().map(|&o| ctx.op(o).name.to_string()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "VPU.Tile".to_string(),
+                "VPU.Sin".to_string(),
+                "VPU.Cos".to_string(),
+                "VPU.BitwiseAnd".to_string(),
+                "VPU.ReduceSum".to_string(),
+                "VPU.RMS".to_string(),
+                "func.return".to_string(),
+            ]
+        );
+        let (tile, band, rsum, rms) = (ops[0], ops[3], ops[4], ops[5]);
+        // the carried attrs
+        assert_eq!(
+            ctx.get_attr(tile, "repeats_values"),
+            Some(&Attribute::IntArray(vec![1, 1, 2, 2]))
+        );
+        assert_eq!(
+            ctx.get_attr(band, "auto_broadcast"),
+            Some(&Attribute::Str("NUMPY".into()))
+        );
+        assert_eq!(
+            ctx.get_attr(rsum, "axes_value"),
+            Some(&Attribute::IntArray(vec![2, 3]))
+        );
+        assert_eq!(
+            ctx.get_attr(rsum, "keep_dims"),
+            Some(&Attribute::Bool(true))
+        );
+        // the DROPPED ReduceSum padding attrs (createReduceOp passes
+        // neither; VPU_ReduceSumOp declares neither)
+        assert_eq!(ctx.get_attr(rsum, "output_padding"), None);
+        assert_eq!(ctx.get_attr(rsum, "input_padding"), None);
+        // RMS: eps carried, eps_mode RENAMED to the VPU spelling
+        assert_eq!(ctx.get_attr(rms, "eps"), Some(&Attribute::Float(1e-5)));
+        assert_eq!(ctx.get_attr(rms, "eps_mode"), None);
+        assert_eq!(
+            ctx.get_attr(rms, "epsMode"),
+            Some(&Attribute::Str("ADD".into()))
         );
     }
 }

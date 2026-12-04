@@ -45,6 +45,15 @@ pub const GREATER: fn() -> OpName = || OpName::new("VPU", "Greater");
 pub const SELECT: fn() -> OpName = || OpName::new("VPU", "Select");
 pub const SCATTER_UPDATE: fn() -> OpName = || OpName::new("VPU", "ScatterUpdate");
 pub const SCATTER_UPDATE_SW_DMA: fn() -> OpName = || OpName::new("VPU", "ScatterUpdateSwDma");
+// The LLM-graph SHAVE classes (convert_layers_to_VPU.td renames):
+// Tile (:117), ReduceSum (:287), Sin (:711), Cos (:726), BitwiseAnd
+// (:1104), RMS (:2220)
+pub const TILE: fn() -> OpName = || OpName::new("VPU", "Tile");
+pub const REDUCE_SUM: fn() -> OpName = || OpName::new("VPU", "ReduceSum");
+pub const SIN: fn() -> OpName = || OpName::new("VPU", "Sin");
+pub const COS: fn() -> OpName = || OpName::new("VPU", "Cos");
+pub const BITWISE_AND: fn() -> OpName = || OpName::new("VPU", "BitwiseAnd");
+pub const RMS: fn() -> OpName = || OpName::new("VPU", "RMS");
 
 /// The NCE op names the ConvertIEToVPUNCE strategy dispatches on
 /// (NPU37XX/conversion/impl/convert_IE_to_VPU_NCE_strategy.cpp:78-85 —
