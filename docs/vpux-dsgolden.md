@@ -3109,3 +3109,151 @@ nothing over 10 MB in /tmp.
 3. **The weights-table loud gaps** (unchanged): the sub-byte align
    repack, the quant-quant getRescaledBias, the
    QuantizationApproximation packing.
+
+### (j.29) MILE-24 — THE TILING BAND CROSSED
+### THE BAND-EXIT CENSUS 17966 == 17966 EVERY ROW (the walk crosses
+### members 14-37 of 80 and stops at member 38 TilingStrategyAssignment
+### — the VPUNN strategy-search boundary)
+
+**The method**: the (j.28) entry points driven in order — the tiling
+rewrite translated 1:1 for the two LLM firing classes, the band's
+downstream members each bisected against the probe's SECOND section
+(the reference's own state entering
+EnsureNCEOpsSizeRequirements#2 — the band exit), the census gate
+extended to the new boundary.
+
+**(1) THE TILING BAND — the reference's products, dump-pinned before
+any translation** (the ds23-ense1-entry.ir section-2 census,
+17,966 ops, landed as docs/data/census/ds-ense2-entry.txt):
+- **336 FFN convs with OC = 17920** — the gate+up fused
+  `MatMulconcat` convs, 12 per layer × 28 (the IE int4 K-split left
+  them IC-split into 128-channel chunks; mile-23's "8960 OC" note was
+  the per-projection size — the conv OC is 2×8960). Each tiles
+  3-ways over C into **[5984, 5984, 5952]**
+  (fillDividedTiles with alignment[C] = NCEInvariant::getAlignment
+  (f16) = 16: alignValUp(divUp(17920,3),16) = 5984, the remainder
+  17920 − 2·5984 = 5952; 2 tiles fail the threshold at 8960 > 8192,
+  so the `while (!isSupportedTileSize(...))` search stops at 3).
+- **the lm_head conv with OC = 151936 and its NCE.Eltwise consumer**
+  — both tiled 19-ways over C into **[8000 × 18, 7936]**
+  (alignValUp(divUp(151936,19),16) = 8000; 18 tiles give 8448 >
+  8192). The conv's tiles are re-concatenated by applyTileStrategy's
+  Concat; the Eltwise tiles slice both operands per tile (the conv's
+  Concat output + the activation input); **OptimizeConcat#1's
+  EliminateConcat** rewrites the Conv-slices onto the tiles directly
+  (each exactly covers one tile) and the Concat dies; **+19
+  surviving Slices** (the activation operand) and **+1 surviving
+  Concat** (the Eltwise's own reassembly).
+- **+1381 const.Declare**: the per-tile weights / weights-table
+  consts (makeTile's VPU.Slice(const) products, folded to
+  `#const.SubView` const.Declares by VPU::SliceOp::fold at the band
+  canonicalizer; the originals die) + the SparsifyWeights products.
+- **+1 GroupSparseTensor**: SparsifyWeights fires ONCE — the
+  near-zero [128,128,1,1] f16 branches-concat weights (1 non-sparse
+  element per OC, ratio 0.9375 over the 0.0625 float threshold).
+
+**(2) THE TRANSLATION** (ensure_nce_ops_size_requirements.rs): the
+EnsureNCEOpSizeRequirements matchAndRewrite (:215-307) for the two
+firing classes — NCE.Convolution (backInferTileInfo's full
+activation input for a C-out tiling, the filter/weights-table
+operands OC-sliced on dim 0, adjustAttrs' rawFilterShape patch) and
+NCE.Eltwise (every operand takes the output tile); fillDividedTiles
+(core/tiling.cpp:88-310) with divideTileSizeAndInterval's aligned
+walk; the tile search (:277-295 — the smallest n with
+alignValUp(divUp(OC,n),16) ≤ 8192; getTileDimOrder's C-first form
+for both classes under the 40XX int4-weights arm,
+isNCEWithInt4WeightsSupported()=false); makeTile
+(ops_interfaces.cpp:222-232 — full tiles pass through, partial
+tiles are VPU.Slice, the const halves fold at the canonicalizer
+where VPU::SliceOp::fold now dispatches for the VPU dialect);
+applyTileStrategy (generate_tiling.cpp:168-254 — the tile clones
+with the verbatim attr carry + the reassembly ConcatOp). Member 14's
+census delta on our walk: **+338 Concat / +690 NCE.Convolution /
++18 NCE.Eltwise / +2092 Slice — exactly the reference's products.**
+
+**(3) THE BAND'S MEMBERS, each bisected to convergence**:
+- **15/36 OptimizeConcat#1/#2 TRANSLATED** (optimize_concat.rs):
+  EliminateConcat (:35-150 — the covered-slice elimination incl. the
+  single-use shape-preserving PermuteCast window, a REAL corpus form
+  the first drive hit) + EliminateSameSiblingConcat (:168-303 — the
+  sibling dedup, byte-equal splat compare); the GatherDMA/scf-rooted
+  patterns error loudly on their firing roots.
+- **16 SparsifyWeights**: the fragmentation-prevention config
+  TRANSLATED (:124-216 — computeOpCount 4352 > 350 on the LLM graph,
+  the first firing: numTiles=1, minWeightsSize=8192 via
+  getAddressAlignmentForSwizzling(KEY_5, NPU40XX)/4,
+  smallOpThreshold=2560); the candidate set narrowed to
+  NCE.Convolution (supportsSparseWeights' SPARSE_WEIGHTS bit —
+  DepthConvolution/Eltwise return SPARSE_OUTPUTS only, so the 56
+  SDPA scale_query depthwise convs decline as in the reference); the
+  localReplacementCache keyed on the SEMANTIC const identity (type +
+  content bytes) — the reference's IR shares ONE CSE'd [128,128]
+  weights const across the 28 branches-concat convs while our
+  materialized twins are 28 census-invisible distinct ops, so the
+  semantic key reproduces the reference's single GroupSparseTensor.
+- **23 the band canonicalizer**: the tiles' Concats flatten
+  (VpuFuseConcatsWithDifferentAxes + VpuFuseConcat —
+  ConcatOp::getCanonicalizationPatterns, concat.cpp:795-798 — the
+  336 per-conv C-axis Concats splice into the pre-existing 12-way
+  layer Concats, 36 direct tile operands each) and the const tiles
+  fold (the fold_const_slice OUTER-SLICE CONTIGUOUS WINDOW —
+  bit-exact for the sub-byte ui4 weights tiles the element-gather
+  cannot express; the weights-table consts' "content"-only byte
+  window read).
+- **17-22, 24-34** the sparsity no-ops, DetectInPlaceEltwise (the
+  tiled Eltwises fit CMX), the absent-root no-ops — pass; **35 #2**
+  passes on the tiled (now-legal) IR; **37 FlashSDPATiling** absent.
+
+**(4) THE STOP — member 38 VPU.TilingStrategyAssignment**: the
+embedding GatherDMA's buffers do not fit CMX untiled — getTilingMode
+returns ISOLATED and the strategy search
+(getHwLayerTilingStrategiesWithCost over the VPUNN LayerCostModel,
+generate_tiling.cpp:157-170; enableVPUNNCostForTiling=true on
+NPU40XX) is the untranslated surface. The LLM graph is the FIRST
+corpus entry to reach the VPUNN boundary (the five small entries
+remain the dump-proven no-op); the stage40-zdec13 decision
+skeleton's loud arm fires honestly.
+
+**THE STOP TABLE (mile-24 state)**:
+
+| # | the member | the state |
+|---|---|---|
+| 0-13 | (the mile-23 prefix) | CROSSED/PASS (unchanged) |
+| 14 | EnsureNCEOpsSizeRequirements#1 | **CROSSED — THE TILING BAND: +3138 census (338 Concat / 690 conv / 18 Eltwise / 2092 Slice), the FFN 3-way + lm_head 19-way C tilings** |
+| 15 | OptimizeConcat#1 | **CROSSED — TRANSLATED: EliminateConcat kills the lm_head conv's Concat, +19 Slices rewritten onto the tiles** |
+| 16 | SparsifyWeights | **CROSSED — the fragmentation config + the candidate-set fix: +1 GroupSparseTensor (the [128,128] near-zero weights)** |
+| 17-22 | the sparsity family | PASS (guards/absent roots) |
+| 23 | mlir.canonicalizer | **CROSSED — the const-tile folds (+1381) + FuseConcatsWithDifferentAxes (−336 Concat)** |
+| 24-34 | LowerSparsityOps ... TileLSTMSequence | PASS (absent roots / declines) |
+| 35 | EnsureNCEOpsSizeRequirements#2 | **CROSSED — the tiled IR is legal** |
+| 36 | OptimizeConcat#2 | CROSSED (declines on the fixed point) |
+| 37 | FlashSDPATiling | PASS (no SDPA) |
+| 38 | TilingStrategyAssignment | **STOP — the VPUNN strategy search: the embedding GatherDMA does not fit CMX untiled (the next-mile owner)** |
+
+**GATES**: cargo test --release **1251/0** (1249 + 2 OptimizeConcat
+unit tests); `ds_shave_exit_gate --ignored` PASS (~33 s, all
+assertion groups incl. the member-14 firing delta +3138, the
+member-38 stop, and the band-exit census 17966 ==
+docs/data/census/ds-ense2-entry.txt every row); fmt clean; `zeolite
+blob` sha256
+795525b2f699354495325f8232216045608c064dcd60e1f0627be7401ec46c96
+EXACT (fresh paths /tmp/opencode/m24/blob/gate{1,2}.blob);
+goldens + corpus read-only; every cargo through build-sem.sh and
+every probe-parse/walk through mem-gate.sh (the existing 1.39-GB
+probe's second section censused; no new reference compile needed —
+the mile-23 probe carried the band-exit target); nothing over 10 MB
+in /tmp.
+
+**THE NEXT-MILE ENTRY POINTS** (mile-25):
+1. **The VPUNN strategy search** (member 38, the current stop):
+   getTilingMode's ISOLATED arm over the LayerCostModel — the
+   strategy enumeration + cost query surface (generate_tiling.cpp
+   :157-170, :549-601), the tilingStrategy attr assignment, then
+   ApplyTiling's fillDividedTiles application (the machinery this
+   mile landed is the direct prerequisite).
+2. **The depthwise backend leg** (the (j.25) recorded gap, now
+   REACHABLE — it sat "behind the band"): the NCE.DepthConvolution
+   path.
+3. **The weights-table loud gaps** (unchanged): the sub-byte align
+   repack, the quant-quant getRescaledBias, the
+   QuantizationApproximation packing.
