@@ -66,18 +66,22 @@ fn is_nce_op(name: &OpName) -> bool {
     name.dialect == "VPU" && NCE_INTERFACE_OPS.contains(&name.op.as_str())
 }
 
-/// nce_invariant.hpp:167-169 — `getActChannelDim(rank)`: C for the 4D
-/// activation layout (Dims4D::Act is NCHW: N=0, C=1, H=2, W=3); the
-/// grouped 5D form has no corpus carrier (loud below).
+/// nce_invariant.hpp:162-169 `getActChannelDim(rank)` —
+/// `isGroupedRank(rank) ? DimsGroups5D::Act::C : Dims4D::Act::C`: C=1
+/// for the 4D activation layout (Dims4D::Act is NCHW: N=0, C=1, H=2,
+/// W=3), C=2 for the grouped 5D form (DimsGroups5D::Act is GNCHW:
+/// G=0, N=1, C=2, H=3, W=4 — the AFOL-balanced NCE.MatMul activations
+/// carry it, mile-23). Any other rank has no reference form (loud).
 fn act_channel_dim(rank: usize) -> Result<usize, PassError> {
     match rank {
         4 => Ok(1),
+        5 => Ok(2),
         _ => Err(PassError {
             pass: PASS,
             message: format!(
-                "a {rank}-D NCE activation — the grouped 5D channel dim \
-                 (DimsGroups5D::Act::C) has no corpus form; the reference \
-                 derivation needs it (nce_invariant.hpp:167-169)"
+                "a {rank}-D NCE activation — no reference channel-dim \
+                 derivation (nce_invariant.hpp:167-169 getActChannelDim \
+                 covers only the 4D and grouped-5D activation ranks)"
             ),
         }),
     }

@@ -991,13 +991,16 @@ fn stage_2a_expansion_flips_the_nce_no_op() {
 /// zdec2's stage-2a chain COMPLETES ConvertLayers2VPU — the
 /// previously-recorded stage-25 blocker (the last unrenamed IE op
 /// class on the zdec2 chain). The DefaultHW chain then crosses the
-/// leading members and stops at **VPU.AdjustForOptimizedLayers** —
-/// fired by OUR IR's [8,256,1,1] N=8 Swish/Multiply forms (the
-/// reference's own IR carries the reshaped [1,256,4,2] NHWC forms
+/// leading members — MILE-23: AdjustForOptimizedLayers is TRANSLATED
+/// and FIRES on OUR IR's [8,256,1,1] N=8 Swish/Multiply forms (the
+/// multi-shave gather: dim N != 1 never declines — the pass's own
+/// Clustering-prevention arm; the reference's own IR carries the
+/// reshaped [1,256,4,2] NHWC forms
 /// where every pattern declines — the dump-proven reference NO-OP at
 /// the position; the divergence owner is the recorded IE-tail
 /// residual, round-7's middle-chain remainder: 13-vs-17 NCE convs,
-/// PC 19-vs-37, the missing NCE.MaxPool pair).
+/// PC 19-vs-37, the missing NCE.MaxPool pair) — and stops at
+/// **VPU.WrapVerticalFusionRegion** (the next loud member).
 #[test]
 fn zdec2_crosses_convert_layers_2_vpu_and_stops_at_the_residual() {
     let Some(mut ctx) = stage2a_run("zdec2") else {
@@ -1015,21 +1018,22 @@ fn zdec2_crosses_convert_layers_2_vpu_and_stops_at_the_residual() {
     let mut entries = build_vpu_default_hw_pipeline_40xx();
     let (idx, res) = run_until_first_loud_member(&mut entries, &mut ctx, &PassContext::default());
     let err = res.expect_err("zdec2 (full conversion): must stop loudly");
-    assert_eq!(err.pass, "VPU.AdjustForOptimizedLayers");
+    assert_eq!(err.pass, "VPU.WrapVerticalFusionRegion");
     let all = build_vpu_default_hw_pipeline_40xx();
     let want = all
         .iter()
-        .position(|e| e.name() == "VPU.AdjustForOptimizedLayers")
+        .position(|e| e.name() == "VPU.WrapVerticalFusionRegion")
         .unwrap();
     assert_eq!(idx, want);
-    // the firing derivation: the N=8 Swish/Multiply forms (the
-    // reference's reshaped [1,256,4,2] forms decline — the IE-tail
-    // residual owns the divergence)
+    // the firing derivation: AFOL crossed (the N=8 Swish/Multiply
+    // forms fire on our IR — the reference's reshaped [1,256,4,2]
+    // forms decline, the IE-tail residual owns the divergence)
     assert!(
         err.message.contains("no-op proof broken")
             || err
                 .message
-                .contains("cannot compute the input workload channel size"),
+                .contains("cannot compute the input workload channel size")
+            || err.message.contains("VerticalFusion"),
         "the loud form: {}",
         err.message
     );

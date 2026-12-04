@@ -20,12 +20,12 @@
 //! DefaultHW entry; 15741 ops, the 56 marshalling MemPermutes folded
 //! to PermuteCasts by the reference's canonicalizer). MILE-22 adds
 //! the WALK assertions: the CRBO decline gate (member 2 — the 170
-//! Concats declined by the reference's own outliner), the walk stop
-//! at member 6 (AdjustForOptimizedLayers — the next-mile owner) and
-//! the WALK-BOUNDARY gate (docs/data/census/ds-afol-entry.txt, the
-//! reference's census entering member 6: 15747 ops, the two Gathers'
-//! GatherDMA conversion with the const indices chain folded into the
-//! const). Run with:
+//! Concats declined by the reference's own outliner), the member-6
+//! AFOL FIRING gate (MILE-23: AdjustForOptimizedLayers translated —
+//! +112 AffineReshapes, ds-afol-after.txt the target) and the
+//! WALK-BOUNDARY gate at the new stop, member 14
+//! EnsureNCEOpsSizeRequirements#1 (the tiling band;
+//! docs/data/census/ds-ense1-entry.txt, 15856 ops). Run with:
 //! `cargo test --test ds_shave_exit_gate --release -- --ignored`
 //! (skips when the DeepSeek genai golden is absent from the cache).
 
@@ -55,7 +55,10 @@ fn shave_exit_census_gate() {
     let shave_ref = manifest.join("docs/data/census/ds-shave-exit.txt");
     let dhw_ref = manifest.join("docs/data/census/ds-dhw-entry.txt");
     let afol_ref = manifest.join("docs/data/census/ds-afol-entry.txt");
-    for r in [&ie_ref, &nce_ref, &shave_ref, &dhw_ref, &afol_ref] {
+    let ense_ref = manifest.join("docs/data/census/ds-ense1-entry.txt");
+    for r in [
+        &ie_ref, &nce_ref, &shave_ref, &dhw_ref, &afol_ref, &ense_ref,
+    ] {
         assert!(
             r.is_file(),
             "the committed reference census is missing: {r:?}"
@@ -75,7 +78,7 @@ fn shave_exit_census_gate() {
         .env("ZEOLITE_DSIE_SHAVE_CENSUS", &shave_ref)
         .env("ZEOLITE_DSIE_DHW_CENSUS", &dhw_ref)
         .env("ZEOLITE_DSIE_DHW_WALK", "1")
-        .env("ZEOLITE_DSIE_DHW_EXIT_CENSUS", &afol_ref)
+        .env("ZEOLITE_DSIE_DHW_EXIT_CENSUS", &ense_ref)
         .output()
         .expect("spawn the dsie walk");
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -115,22 +118,46 @@ fn shave_exit_census_gate() {
          no-op predicate broke: a Concat's repeating input branches would \
          be outlined — concat_repeating_blocks_outlining.rs)"
     );
-    // MILE-22: the walk boundary — members 0-5 crossed, the stop at
-    // member 6 (AdjustForOptimizedLayers, the next-mile owner), and
-    // the crossed prefix's exit census == the reference's own census
-    // entering member 6 (docs/data/census/ds-afol-entry.txt, 15747
-    // ops — the GatherDMA conversion with the const indices chain
-    // folded into the const).
+    // MILE-23: member 6 CROSSED — AdjustForOptimizedLayers translated
+    // (adjust_for_optimized_layers.rs, the 18-pattern family): the
+    // reference's own +112-AffineReshape firing form lands (4 per
+    // layer x 28, AdjustShapeForNCEMatMul balancing the [G,1,C,H=6,W=1]
+    // activations 3x2; ds-afol-after.txt the census target, 15859).
     assert!(
-        stdout.contains("DHW walk STOP at member 6 'VPU.AdjustForOptimizedLayers'"),
-        "the walk no longer stops at member 6 AdjustForOptimizedLayers — \
-         if it crossed further, re-derive the boundary census gate at the \
-         new stop (the ORDER=BEFORE probe protocol)"
+        stdout.contains("[DHW  6] PASS VPU.AdjustForOptimizedLayers"),
+        "member 6 AdjustForOptimizedLayers no longer passes — the AFOL \
+         translation broke"
+    );
+    assert!(
+        stdout.contains("census delta +112 after 'VPU.AdjustForOptimizedLayers'"),
+        "the AFOL firing form changed — the reference adds exactly +112 \
+         AffineReshapes (ds-afol-after.txt: 767 -> 879)"
+    );
+    assert!(
+        stdout.contains("(was 767, delta +112)"),
+        "the AFOL delta is not the AffineReshape row (expected \
+         VPU.AffineReshape 879, was 767)"
+    );
+    // MILE-23: the walk boundary moved to member 14 — members 7-13
+    // crossed (the absent-root no-ops + the member-10 canonicalizer
+    // whose Reshape fold matches the reference: -5 Reshape, +1 AR,
+    // +1 ShapeCast), the stop at the TILING BAND (the FFN convs'
+    // 8960-dim OC over VPU_DIMENSION_LIMIT needs applyTileStrategy —
+    // the TilingStrategyAssignment gap owner), and the crossed
+    // prefix's exit census == the reference's own census entering
+    // EnsureNCEOpsSizeRequirements#1 (docs/data/census/
+    // ds-ense1-entry.txt, 15856 ops).
+    assert!(
+        stdout.contains("DHW walk STOP at member 14 'VPU.EnsureNCEOpsSizeRequirements#1'"),
+        "the walk no longer stops at member 14 EnsureNCEOpsSizeRequirements#1 \
+         (the tiling band) — if it crossed further, re-derive the boundary \
+         census gate at the new stop (the ORDER=BEFORE probe protocol)"
     );
     assert!(
         stdout.contains("DHW-EXIT CENSUS GATE PASS"),
         "THE DHW-EXIT CENSUS GATE IS OPEN — the crossed prefix's exit \
-         census no longer matches docs/data/census/ds-afol-entry.txt (the \
-         reference's census entering AdjustForOptimizedLayers, 15747 ops)"
+         census no longer matches docs/data/census/ds-ense1-entry.txt (the \
+         reference's census entering EnsureNCEOpsSizeRequirements#1, 15856 \
+         ops — the AFOL +112 ARs plus the member-10 canonicalizer fold)"
     );
 }

@@ -3326,13 +3326,15 @@ fn main() {
                         // walk's stop (the crossed prefix's exit) vs
                         // the reference's own census at the same
                         // member boundary (the ORDER=BEFORE probe at
-                        // the stopping member — docs/data/census/
-                        // ds-afol-entry.txt, the section entering
-                        // AdjustForOptimizedLayers, 15747 ops: +1
-                        // Convert +5 Reshape +2 GatherDMA -2 Gather
-                        // over the DHW entry, the two Gathers'
-                        // performant-DMA conversion with the const
-                        // indices chain FOLDED into the const).
+                        // the stopping member). MILE-23: the boundary
+                        // moved to member 14 — docs/data/census/
+                        // ds-ense1-entry.txt, the section entering
+                        // EnsureNCEOpsSizeRequirements#1, 15856 ops:
+                        // the AFOL +112 AffineReshapes (879) plus the
+                        // member-10 canonicalizer's Reshape fold
+                        // (-5 Reshape, +1 AR -> 880, +1 ShapeCast ->
+                        // 533) — the reference's own state at the
+                        // tiling-band stop.
                         if let Ok(exit_ref) = std::env::var("ZEOLITE_DSIE_DHW_EXIT_CENSUS") {
                             let mut refc: std::collections::BTreeMap<String, u32> =
                                 std::collections::BTreeMap::new();

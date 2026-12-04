@@ -3013,8 +3013,16 @@ impl RewritePattern for VpuConvertToShapeCast {
         // :67-71 — the shape_value attr must be present. The substrate
         // encodes IE/VPU Reshape's shape_value under the attr key
         // `shape` (ie.rs create_reshape + the c2V rename — a uniform
-        // substrate encoding, see the IE.ShapeCast `shape` attr)
-        let Some(Attribute::IntArray(shape)) = rw.ctx.get_attr(op, "shape").cloned() else {
+        // substrate encoding, see the IE.ShapeCast `shape` attr) OR
+        // `shape_value` (the ConvertOpToDMA create_vpu_reshape + the
+        // VpuFuseReshapes writers — the two spellings of the same
+        // folded IntAttr, the gather axis_value/axis judgment)
+        let Some(Attribute::IntArray(shape)) = rw
+            .ctx
+            .get_attr(op, "shape")
+            .or_else(|| rw.ctx.get_attr(op, "shape_value"))
+            .cloned()
+        else {
             return Ok(false);
         };
         // :73-75 — VPU.ShapeCast(input, shapeValueAttr)
