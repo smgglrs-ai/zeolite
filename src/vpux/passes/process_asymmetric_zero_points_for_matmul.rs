@@ -641,7 +641,10 @@ fn make_hcnw_transpose(
         .collect();
     let out_ty = NdType::new(
         Shape(out_shape),
-        DimsOrder::from_num_dims(4),
+        // TransposeOp::create's inferred result type keeps the INPUT's
+        // order (transpose.cpp inferReturnTypeComponents: outDesc =
+        // getTensorAttr(inDataType, getOrder(inDataType)))
+        in_ty.order,
         in_ty.elem_type,
         in_ty.mem_kind,
     );

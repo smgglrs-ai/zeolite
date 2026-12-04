@@ -2857,18 +2857,24 @@ impl RewritePattern for ConvertToAffineReshape {
         };
         // :211-217 — a valid output layout must be inferable
         let in_order = rw.ctx.value(input).ty.order;
-        if infer_affine_reshape_output_layout(&in_order.to_permutation(), &reassociation).is_none()
-        {
+        let Some(out_order) =
+            infer_affine_reshape_output_layout(&in_order.to_permutation(), &reassociation)
+        else {
             return Ok(false);
-        }
+        };
         // :219-221 — the AffineReshape (dim_mapping as the StrArray of
         // comma-joined groups — the substrate's array-of-arrays encoding,
-        // recorded judgment)
+        // recorded judgment). replaceOpWithNewOp<IE::AffineReshapeOp>
+        // types the result via AffineReshapeOp::inferReturnTypeComponents
+        // (affine_reshape.cpp:29-63): the output LAYOUT is the inferred
+        // one — NOT the Reshape's rank-canonical order.
+        let mut ar_ty = out_ty.clone();
+        ar_ty.order = out_order;
         let new = rw.create_before(
             op,
             OpName::new("IE", "AffineReshape"),
             vec![input],
-            vec![out_ty],
+            vec![ar_ty],
         );
         // replaceOpWithNewOp carries the original op's loc
         rw.ctx.op_mut(new).loc = rw.ctx.op(op).loc.clone();
@@ -3053,18 +3059,22 @@ impl RewritePattern for VpuConvertToAffineReshape {
         let Some(reassociation) = create_reassociation_map(&in_shape, &out_shape) else {
             return Ok(false);
         };
-        // :134-140 — a valid output layout must be inferable
-        if infer_affine_reshape_output_layout(&in_ty.order.to_permutation(), &reassociation)
-            .is_none()
-        {
+        // :134-140 — a valid output layout must be inferable; the AR's
+        // result type carries it (AffineReshapeOp's type inference — the
+        // VPU twin of affine_reshape.cpp:29-63)
+        let Some(out_order) =
+            infer_affine_reshape_output_layout(&in_ty.order.to_permutation(), &reassociation)
+        else {
             return Ok(false);
-        }
+        };
         // :142-147 — the AffineReshape
+        let mut ar_ty = out_ty.clone();
+        ar_ty.order = out_order;
         let new = rw.create_before(
             op,
             OpName::new("VPU", "AffineReshape"),
             vec![input],
-            vec![out_ty],
+            vec![ar_ty],
         );
         rw.ctx.op_mut(new).loc = rw.ctx.op(op).loc.clone();
         rw.ctx.set_attr(

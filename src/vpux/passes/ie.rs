@@ -10,6 +10,7 @@
 
 use crate::vpux::dialect::ie;
 use crate::vpux::ir::rewriter::{PatternRewriter, PatternSet, RewritePattern};
+use crate::vpux::ir::types::{DimsOrder, NdType, Shape};
 use crate::vpux::ir::{Attribute, BlockId, IrContext, OpId, OpName, ValueId};
 use crate::vpux::passes::adjust_layouts::AdjustLayoutsPass;
 use crate::vpux::passes::canonicalizer::CanonicalizerPass;
@@ -838,9 +839,15 @@ impl RewritePattern for MatMulToConvConverter {
             in_shape.insert(0, 1);
         }
         let conv_input = ie::create_reshape(rw, op, input1, in_shape);
-        // :134-136 — PermuteCast to NHWC (dst) with NCHW mem_perm
+        // :134-136 — PermuteCast to NHWC (dst) with NCHW mem_perm.
+        // PermuteCastOp::create's INFERRED result type: the order is the
+        // dst_order (the cloned-input form left the type at the
+        // rank-canonical order — the order never entered the chain and
+        // the late reorder band had to bolt PCs on; the rotary/lm_head
+        // order-tail of the mile-18 exit census).
         let pc_in = {
-            let ty = rw.ctx.value(conv_input).ty.clone();
+            let mut ty = rw.ctx.value(conv_input).ty.clone();
+            ty.order = DimsOrder::NHWC;
             let o = rw.create_before(op, ie::PERMUTE_CAST(), vec![conv_input], vec![ty]);
             rw.ctx
                 .set_attr(o, "dst_order", Attribute::Opaque("NHWC".into()));
@@ -848,14 +855,22 @@ impl RewritePattern for MatMulToConvConverter {
                 .set_attr(o, "mem_perm", Attribute::Opaque("NCHW".into()));
             rw.ctx.op(o).results[0]
         };
-        // :140-146 — the Convolution itself (strides 1, pads 0, dilations 1)
+        // :140-146 — the Convolution itself (strides 1, pads 0, dilations
+        // 1); ConvolutionOp::create infers the output order from the
+        // input (NHWC) and the C++ then runs changeDimsOrder(convOp,
+        // NHWC) explicitly
         let conv_out = {
             // NHWC conv: [N, H, W, C_in] x [O, H, W, C_in] -> [N, H, W, O]
             let a_shape = rw.ctx.value(pc_in).ty.shape.raw().to_vec();
             let w_sh = rw.ctx.value(weight).ty.shape.raw().to_vec();
             let out_shape = vec![a_shape[0], a_shape[1], a_shape[2], w_sh[0]];
             let elem = rw.ctx.value(pc_in).ty.elem_type;
-            let ty = ie::retyped(out_shape, elem);
+            let ty = NdType::new(
+                Shape(out_shape),
+                DimsOrder::NHWC,
+                elem,
+                rw.ctx.value(pc_in).ty.mem_kind,
+            );
             let o = rw.create_before(op, ie::CONVOLUTION(), vec![pc_in, weight], vec![ty]);
             for (k, v) in [
                 ("strides", Attribute::IntArray(vec![1, 1])),
@@ -867,9 +882,11 @@ impl RewritePattern for MatMulToConvConverter {
             }
             rw.ctx.op(o).results[0]
         };
-        // :150-152 — output PermuteCast back to NCHW
+        // :150-152 — output PermuteCast back to NCHW (the inferred
+        // result order is the dst_order — NCHW)
         let pc_out = {
-            let ty = rw.ctx.value(conv_out).ty.clone();
+            let mut ty = rw.ctx.value(conv_out).ty.clone();
+            ty.order = DimsOrder::NCHW;
             let o = rw.create_before(op, ie::PERMUTE_CAST(), vec![conv_out], vec![ty]);
             rw.ctx
                 .set_attr(o, "dst_order", Attribute::Opaque("NCHW".into()));

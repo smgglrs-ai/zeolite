@@ -2420,13 +2420,36 @@ fn main() {
                     let shapes: Vec<String> = od
                         .results
                         .iter()
-                        .map(|&r| format!("{:?}", ctx.value(r).ty.shape.raw()))
+                        .map(|&r| {
+                            format!(
+                                "{:?} o={:?}",
+                                ctx.value(r).ty.shape.raw(),
+                                ctx.value(r).ty.order.to_permutation()
+                            )
+                        })
+                        .collect();
+                    let ops: Vec<String> = od
+                        .operands
+                        .iter()
+                        .map(|&v| {
+                            let ty = &ctx.value(v).ty;
+                            let prod = ctx
+                                .defining_op(v)
+                                .map(|p| ctx.op(p).name.op.to_string())
+                                .unwrap_or_else(|| "arg".into());
+                            format!(
+                                "{prod} {:?} o={:?}",
+                                ty.shape.raw(),
+                                ty.order.to_permutation()
+                            )
+                        })
                         .collect();
                     println!(
-                        "vpux-dsie: TRACE[{i:3}] {} {} [{}]",
+                        "vpux-dsie: TRACE[{i:3}] {} {} [{}] <- [{}]",
                         od.name,
                         od.loc.clone().unwrap_or_default(),
-                        shapes.join(",")
+                        shapes.join(","),
+                        ops.join(", ")
                     );
                 }
             };
@@ -2796,7 +2819,13 @@ fn main() {
                     let shapes: Vec<String> = od
                         .results
                         .iter()
-                        .map(|&r| format!("{:?}", ctx.value(r).ty.shape.raw()))
+                        .map(|&r| {
+                            format!(
+                                "{:?} order={:?}",
+                                ctx.value(r).ty.shape.raw(),
+                                ctx.value(r).ty.order.to_permutation()
+                            )
+                        })
                         .collect();
                     let _ = writeln!(
                         out,
@@ -2818,8 +2847,9 @@ fn main() {
                             .unwrap_or_else(|| "arg".into());
                         let _ = writeln!(
                             out,
-                            "    op{k}: <- {prod} {:?}",
-                            ctx.value(v).ty.shape.raw()
+                            "    op{k}: <- {prod} {:?} order={:?}",
+                            ctx.value(v).ty.shape.raw(),
+                            ctx.value(v).ty.order.to_permutation()
                         );
                     }
                     for (k, a) in &od.attrs {
