@@ -1991,15 +1991,22 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
     v.push(pass(
         crate::vpux::passes::propagate_mem_permute_through_softmax::PropagateMemPermuteThroughSoftMaxPass,
     )); // MemPermutePositioning:3 (:312) — TRANSLATED (stage 2a)
-    v.push(gap(
-        "IE.optimize-reduce-ops-with-mem-permute",
-        "dialect/IE/transforms/passes/optimize_reduce_ops_with_mem_permute.cpp (MemPermutePositioning:4)",
-    ));
-    // MILE-11 DSIE: IE.move-permute-post-eltwise — TRANSLATED
-    // (move_permute_post_eltwise.cpp 1:1, 914 l; probe-mp11: the
-    // reference fires at this position — +142 PC/+137 SC/-85 PQ in the
-    // :315-321 chain; our walk's MP population feeds ARs, a recorded
-    // no-fire on our composition)
+        // MILE-19 DSIE: IE.optimize-reduce-ops-with-mem-permute — TRANSLATED
+        // (optimize_reduce_ops_with_mem_permute.cpp 1:1, 190 l; THE LAST
+        // PERMUTECAST'S OWNER — probe-ds19-mpe-before: the reference's
+        // pazp ReduceSum enters member 207 as MP(->NHWC) -> ReduceSum(NHWC)
+        // -> MP(->default), the MemPermute pair this pass creates at :46-157;
+        // the input MP CSE-merges with the conv's AR->NHWC cast into the
+        // shared exit PC, the output one becomes the reduce->default PC —
+        // the 12431st IE-exit op)
+    v.push(pass(
+        crate::vpux::passes::optimize_reduce_ops_with_mem_permute::OptimizeReduceOpsWithMemPermutePass,
+    )); // MemPermutePositioning:4 (:313)
+        // MILE-11 DSIE: IE.move-permute-post-eltwise — TRANSLATED
+        // (move_permute_post_eltwise.cpp 1:1, 914 l; probe-mp11: the
+        // reference fires at this position — +142 PC/+137 SC/-85 PQ in the
+        // :315-321 chain; our walk's MP population feeds ARs, a recorded
+        // no-fire on our composition)
     v.push(pass(
         crate::vpux::passes::move_permute_post_eltwise::MovePermutePostEltwisePass,
     )); // MemPermutePositioning:5 (option default TRUE)

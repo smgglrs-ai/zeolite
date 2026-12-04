@@ -94,6 +94,7 @@ pub mod legalize_nd_mempermute;
 pub mod mem_permute_processing;
 pub mod merge_parallel_fully_connected;
 pub mod move_permute_post_eltwise;
+pub mod optimize_reduce_ops_with_mem_permute;
 pub mod optimize_reorders;
 pub mod optimize_slice_expand;
 pub mod process_asymmetric_zero_points_for_matmul;

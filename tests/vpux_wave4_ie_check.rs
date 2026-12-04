@@ -1221,8 +1221,10 @@ fn pinned_pipeline_reaches_the_recorded_gaps_in_order() {
     // owner) + convert-weights-to-i8 (:67, the u8-zp128 -> i8-zp0
     // weight shift) = 115; MILE-16 DSIE: + broadcast-input-for-add
     // (:335 — the SDPA-mask runtime Broadcasts) + convert-broadcast-to-
-    // tile (:412 — the mask Tile) = 117
-    assert_eq!(translated, 117, "the translated subset shrank"); // the pinned prefix order (NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198)
+    // tile (:412 — the mask Tile) = 117;
+    // MILE-19 DSIE: + optimize-reduce-ops-with-mem-permute
+    // (MemPermutePositioning:4 — THE LAST PERMUTECAST'S owner) = 118
+    assert_eq!(translated, 118, "the translated subset shrank"); // the pinned prefix order (NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198)
     assert_eq!(
         &names[..4],
         &[
