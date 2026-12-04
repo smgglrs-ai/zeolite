@@ -2745,3 +2745,115 @@ one 695 MB census parse, both mem-gated); nothing over 10 MB in /tmp
    `getRescaledBias` (int32-range gate), and the
    QuantizationApproximation packing (all keyed on a quantized INPUT —
    unreachable on the f16-activation LLM graph).
+
+### (j.26) MILE-21 — THE SHAVE CLASSES + THE DHW ENTRY: LowerIE2VPU
+### COMPLETE (SHAVE-EXIT 15877 == 15877, DHW-ENTRY 15741 == 15741,
+### every type exact, both landed as tests)
+
+**The method**: two fresh AFTER/BEFORE reference probes through the
+(j.25) protocol — `ds21-shave-after.ir` (695 MB, the
+ConvertLayers2VPU.AFTER boundary, ~175 s compile) and
+`ds21-dhw-entry.ir` (352 MB, the section ENTERING
+ConcatRepeatingBlocksOutlining — the first DefaultHW member that can
+change the IR; that section IS the LowerIE2VPU-canonicalizer exit =
+the DefaultHW entry) — censused into `docs/data/census/
+{ds-shave-exit,ds-dhw-entry}.txt`. Plus a third probe,
+`ds21-crbo-after.ir` (352 MB): the CRBO member's OWN exit — the
+no-op proof for the DHW walk's stop.
+
+**(1) THE SHAVE BOUNDARY IS A PURE RENAME SET**: the reference's
+ConvertLayers2VPU.AFTER census is the NCE-exit 15877 with EVERY IE
+row crossed as IE.X → VPU.X at its count (Slice 3109, PC 960, SC
+420, LC 168, Convert 117, RMS 57, RoPE 28, Multiply 85, BitwiseAnd
+2, Sin/Cos/Select/Tile/ReduceSum 1 each) — no decomposition, no
+marshalling. THE GATE CLOSED ON FIRST DRIVE: the six DRR patterns
+the corpus never exercised were the only missing surface —
+RewriteTile (:117), RewriteReduceSum (:287, the IE op's optional
+output_padding/input_padding attrs DROPPED — VPU_ReduceSumOp
+declares neither), RewriteSin (:711), RewriteCos (:726),
+RewriteBitwiseAnd (:1104, createEltwiseOp), RewriteRMS (:2220, the
+eps_mode → epsMode ATTR RENAME — IE/ops/normalization.td:236 vs
+VPU/ops/normalization.td:511) — plus `rewrite_rename_with` (the
+attr-editing rename core). Landed as the SHAVE stage
+(ZEOLITE_DSIE_SHAVE_CENSUS) + `tests/ds_shave_exit_gate.rs`.
+
+**(2) THE MEMBER-4 CANONICALIZER + THE DHW ENTRY — 15741 == 15741**:
+the reference's LowerIE2VPU canonicalizer folds −136 dead consts,
++112 ShapeCasts (the const-reshape class), and −56 MemPermutes →
++56 PermuteCasts (VPU.MemPermuteOp::getCanonicalizationPatterns —
+VPU/IR/ops/mem_permute.cpp:97-101, the ConvertToPermuteCast rewrite
+:23-44 over isTrivialPermute). TWO OWNERS fixed to match:
+
+| # | the stop | the owner | the fix |
+|---|---|---|---|
+| 1 | the VPU.MemPermute→PermuteCast fold was MISSING entirely (our post-canon census: MP 56 / PC 960 vs ref MP 0 / PC 1016) | the substrate canonicalizer modeled only the IE-dialect getCanonicalizationPatterns; the DEFAULT mlir canonicalizer is dialect-agnostic | `VpuMemPermuteConvertToPermuteCast` in canonicalizer.rs (the IE twin's exact shape, rooted at VPU.MemPermute, VPU.PermuteCast created with the MP's result type + dst_order/mem_perm carried) |
+| 2 | the fold DECLINED on all 56 (isTrivialPermute false on our shapes) | **transpose_input's PermuteCast CLONED the AR's shape** — IE::PermuteCastOp::create INFERS the result (inferPermuteReturnTypes: outMem = applyPerm(inMem, memPerm), outShape = dstOrder.toLogicalOrder); the reference's PC result is shape-PERMUTED ([2,6,128,1,1] → [2,1,128,6,1]), ours was not — the marshalling MP's input mem shape ([2,6,1,1,1152] vs the reference's [2,1,6,1,1152]) made the GCWNH perm non-trivial on OUR graph only | `mem_permute_result_type` (the shared inference) threaded into transpose_input AND transpose_output (the MP result too); the NCE.MatMul output type's order now comes from INPUT1 (createTensorAttrFromType(input1Type), nce_matmul_utils.cpp:24-25 — was input2's; same value on this graph, the 1:1 form) |
+| 3 | the mem_perm attr "GCWNH" could not be PARSED back (dims_order_from_name knows only the aliased spellings; GCWNH is the reference's in-tree TODO alias for fromCode(0x13524), convert_IE_to_VPU_NCE.cpp:355-357) | the order parser's table | `dims_order_from_letters` — the general letter-rank fallback (digit = the letter's 1-based rank among the name's letters in the canonical order G<N<C<D<H<W / G<O<I<Z<Y<X; the name reads most-major→most-minor, digit N at nibble n-1-N; GNCHW=0x12345, GCWNH=0x13524 verified against the alias table) |
+
+Net effect: the post-canonicalizer census is EXACT vs the reference's
+DHW entry — 15741 ops, every row (const 6095, PC 1016, MP 0, SC 532).
+Landed as the DHW-ENTRY gate (ZEOLITE_DSIE_DHW_CENSUS) + the same
+test's fourth assertion.
+
+**(3) THE DEFAULTHW WALK — 2 of 80 members crossed, the honest stop**:
+`ZEOLITE_DSIE_DHW_WALK=1` runs the corpus-proven 80-member chain
+over the DHW-entry graph with per-member census deltas. Members 0-1
+(Shave.MaterializeScratchBuffers, HandleExternalKernelTilingReqs —
+the proven no-ops) PASS; member 2
+(VPU.ConcatRepeatingBlocksOutlining) STOPS: the NoOp proof's
+AbsentOp("VPU","Concat") condition breaks on the LLM graph's 170
+Concats. THE DUMP-PINNED VERDICT: the reference's OWN member is a
+NO-OP on this graph — ds21-crbo-after.ir is byte-identical to
+ds21-dhw-entry.ir except the dump header (census identical, 15741).
+The reference's matcher declines (813 lines of repeating-block
+pattern gates); our proof must encode those decline conditions
+instead of the absent-trigger class — the next-mile translation
+target (the walk then continues into ConvertOpToDMAForPerformantExecution,
+MoveConvertAroundViewLikeOps, AdjustForOptimizedLayers, ...).
+
+**THE WALK TOOLING**: ZEOLITE_DSIE_SHAVE_DUMP (the SHAVE-exit IR
+dump — the marshalling-chain diff surface for the VPU stages; the
+walk-end dump's shape at the ConvertLayers2VPU exit).
+
+**THE CORPUS PIN UPDATES** (the fold's downstream effects, all
+reference-consistent): the wave-5 inventory pin's own "no fold hook
+roots at the VPU dialect YET" comment resolved — zattn-m4's 2 MPs and
+mnist-12's 3-of-4 now fold at the tail canonicalizer (the reference's
+own DHW-entry form per zattn-m4.BEFORE.ir: PC 2 / MP 0; the reference's
+Slice-1 rider is its IE-stage EliminateMemPermuteThroughReshapeSlice
+product, a recorded residual); the wave-7 DefaultHW-check arm allows
+the canonicalizer-slot MP fold alongside the AdjustMemorySpace copies;
+the wave-8 bufferization pins re-derived (m4: 1 SW.Kernel + 4 Copies +
+5 Tasks — the 2 MPs reach bufferization as VPUIP.PermuteCast, not SW
+kernels); the wave-9 tail pins re-derived (m4: 7→6 tasks — the
+marshalling MPs are PermuteCasts now, NOT PermuteDMA tasks, and
+AddStartBarrier's consuming-SyncDMA arm returns as the ZDEC7 inverse;
+queue [FetchDMA, SyncDMA, NNDMA, NNDMA, SW.Kernel, NNDMA]). THE FOUR CORPUS BYTE GATES (rope/mnist/m4/gqa full blob
+diffs) PASS UNCHANGED with the fold active — output-neutral on every
+corpus entry.
+
+**Determinism**: double-run walk tables + censuses byte-equal modulo
+wall-time (all four gates PASS both runs).
+
+**GATES**: cargo test --release green (see the session log for the
+exact count); the IE-exit, NCE-exit, SHAVE-exit AND DHW-entry gate
+tests all PASS (`--ignored`); fmt clean; `zeolite blob` sha256
+795525b2f699354495325f8232216045608c064dcd60e1f0627be7401ec46c96
+EXACT (fresh paths); goldens + corpus read-only; every cargo through
+build-sem.sh, every probe/dump-parse/walk through mem-gate.sh (three
+reference probes ~93-175 s + three census parses); nothing over
+10 MB in /tmp.
+
+**THE NEXT-MILE ENTRY POINTS** (the DefaultHW walk's continuation):
+1. **ConcatRepeatingBlocksOutlining's decline gates** (member 2, the
+   current stop): translate the repeating-block matcher's conditions
+   (concat_repeating_blocks_outlining.cpp, 813 l) so the NoOp proof
+   encodes WHY the reference declines the LLM graph's 170 Concats —
+   or the pattern itself if a future graph fires it.
+2. **The depthwise backend leg** (the (j.25) recorded gap): the
+   NCE.DepthConvolution path through nce_cluster_task /
+   one-shot-bufferize, which currently special-cases the other NCE
+   forms — first reachable after the walk crosses the tiling band.
+3. **The weights-table loud gaps** (unchanged from (j.25)): the
+   sub-byte align repack, the quant-quant getRescaledBias, the
+   QuantizationApproximation packing.
