@@ -796,11 +796,26 @@ pub fn build_vpu_default_hw_pipeline_40xx() -> Vec<VpuEntry> {
         "dialect/Shave/transforms/passes/handle_external_kernel_tiling_requirements.cpp — external kernels only",
         NoOpCondition::AbsentOp("Shave", "ExternalKernel"),
     ));
-    // :105-110 — enableConcatRepeatingBlockOutlining = true
+    // :105-110 — enableConcatRepeatingBlockOutlining = true. MILE-22:
+    // the no-op proof is now the reference's OWN decline — the
+    // ConcatOutliner analysis translated 1:1 (the branch-finder level
+    // walk, the minSeqLength=5 compute-op validity, the SDPA shapes
+    // and the beneficial check's vacuous-all_of backstop;
+    // concat_repeating_blocks_outlining.rs). The old
+    // AbsentOp("VPU","Concat") broke on any graph carrying Concats
+    // (the LLM graph: 170 — all declined by the reference, dump-pinned
+    // ds21-crbo-after.ir == ds21-dhw-entry.ir).
     v.push(noop(
         "VPU.ConcatRepeatingBlocksOutlining",
-        "dialect/VPU/transforms/passes/concat_repeating_blocks_outlining.cpp (813 l) — Concat-input repeating blocks",
-        NoOpCondition::AbsentOp("VPU", "Concat"),
+        "dialect/VPU/transforms/passes/concat_repeating_blocks_outlining.cpp (813 l) — Concat-input \
+         repeating blocks; the outliner's own decline (getOutliningInstances returns empty: every \
+         Concat's branches invalid — <2 branches or <minSeqLength=5 compute ops — or the \
+         all-SDPA beneficial backstop), concat_repeating_blocks_outlining.rs",
+        NoOpCondition::Predicate(
+            "a Concat whose repeating input branches would be outlined is present \
+             (the firing body — createOutliningInstance/wrap/validate — is untranslated)",
+            crate::vpux::dialect::vpu::transforms::concat_repeating_blocks_outlining::crbo_outliner_finds_no_instances,
+        ),
     ));
     v.push(canon()); // :112
                      // :105-110 — TRANSLATED (the zdec2/gqa-rot blocker): the

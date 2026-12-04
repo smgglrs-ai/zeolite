@@ -12,6 +12,7 @@
 
 pub mod adjust_memory_space;
 pub mod adjust_memory_space_for_shv_ops;
+pub mod concat_repeating_blocks_outlining;
 pub mod convert_op_to_dma_for_performant_execution;
 pub mod detect_in_place_eltwise;
 pub mod efficient_ir_order;
