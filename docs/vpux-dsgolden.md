@@ -2963,3 +2963,149 @@ parses + three LLM walks); nothing over 10 MB in /tmp.
 3. **The weights-table loud gaps** (unchanged): the sub-byte align
    repack, the quant-quant getRescaledBias, the
    QuantizationApproximation packing.
+
+### (j.28) MILE-23 — ADJUSTFOROPTIMIZEDLAYERS TRANSLATED + THE WALK
+### INTO THE TILING BAND: 14 of 80 MEMBERS CROSSED, 15856 == 15856 AT
+### THE MEMBER-14 BOUNDARY (the +112 ARs land, the owner re-identified
+### as AdjustShapeForNCEMatMul)
+
+**The method**: the (j.27) entry points driven in order — the
+941-line AFOL family translated 1:1, the walk continuation driven
+member by member with the census deltas bisected, the fresh
+ORDER=BEFORE reference probe at the NEW stop's boundary (member 14).
+
+**(1) THE AFOL TRANSLATION — the owner RE-IDENTIFIED.** The (j.27)
+entry named `AdjustShapeForSoftmax` the firing owner; the census
+arithmetic refutes that: the reference's delta is +112
+**AffineReshapes** with **ShapeCast unchanged (532)**, and the ONLY
+pattern in the 18-pattern set that creates `VPU.AffineReshapeOp`s is
+`AdjustShapeForNCEMatMul` (:673-807) — every other rewrite creates
+ShapeCasts. The LLM graph's 56 NCE.MatMuls (2/layer) all carry the
+5D activation `[G=2, 1, C, H=6, W=1]` (mem order GHNWC, perm
+[0,1,3,4,2]): `getBalanceHW(6)` = 3×2 (VPU_SPATIAL_ALIGNMENT=4 does
+not divide 6; the sqrt(6)=2 factor search finds 2), so every MatMul
+fires — the input AR `[2,1,C,3,2]` + the output AR restoring
+`[2,1,OC,6,1]`, exactly 4 ARs per layer × 28 = **+112, census 15747 →
+15859 == docs/data/census/ds-afol-after.txt, every other row
+unchanged**. THE TRANSLATION
+(src/vpux/dialect/vpu/transforms/adjust_for_optimized_layers.rs):
+the full 18-pattern set in registration order (:908-941 — Softmax,
+UnaryMultiShave<Gelu/Convert/Swish>, Multiply, MVN, Reduce×9,
+NCEPermute, NCEMatMul, NCEAvgPool) over
+`collectOpsAndApplyPatterns` (walk_utils.cpp:65-68 — the root-filtered
+single-round driver + runLocalDCE, the same DCE that erases an
+unused rewrite chain — unit-pinned); every match arm 1:1
+(adjustForAxisZeroOpt :74-93, the softmax multi-shave :129-183, the
+generic gather :240-277, getBalanceHW :687-706, isEltwiseNCEPooling
+nce_utils.cpp:98-129, getFactorsList utils/factors.cpp:10-19); every
+pattern carries its OpRewritePattern root-cast guard (the driver
+visits every collected op with every pattern — the missing guard was
+the first-drive bug: the SoftMax arm read a Convert's attrs and
+panicked on Dim(-1)); the NCEMatMul body builds both ARs with the
+INFERRED layouts (`Const::inferAffineReshapeOutputLayout` — both
+compute back to the input's GHNWC-class perm [0,1,3,4,2], unit-
+pinned), the re-inferred output type
+(inferNCEMatmulOutputType: [i1[0], i1[1], i2[1], i1[3], i1[4]], the
+tensor attr from INPUT1), and the verbatim operand/attr carry. The
+declines verified on the LLM graph: SoftMax's axis IS the last mem
+dim AND its order is NHCW (neither NCHW nor NHWC), Swish/Multiply/
+Convert tiles already carry a ≥2-sized non-N dim, the ReduceSum's
+axis is the last mem dim, AveragePool has N==1 — every ShapeCast-
+creating pattern declines, matching the census. The one LOUD gap arm:
+the SoftMax max-operand reshape chain (no corpus graph carries a max
+operand; the arm errors naming it). 3 unit tests (getBalanceHW's
+reference values incl. the prime decline, the full LLM firing form
+with the literal dim mappings {{G},{N},{C},{H,W},{W}} /
+{{G},{N},{C},{H},{H,W}}, the W≠1/H==1 declines).
+
+**(2) THE WALK CONTINUATION — 8 more members crossed, TWO owners
+fixed.** Members 7-9 pass (absent roots), member 10 (the :121
+canonicalizer) showed a **-3 census delta — bisected against the
+fresh probe (below)**: ours +2 AR/-5 Reshape vs the reference's +1
+AR/+1 ShapeCast/-5 Reshape. THE OWNER: `VpuConvertToShapeCast` read
+the Reshape's shape attr under the key `shape` while the
+GatherDMA-chain reshapes (ConvertOpToDMA's create_vpu_reshape +
+VpuFuseReshapes) write `shape_value` — the two-spelling miss (the
+substrate's own recorded dual-spelling judgment class, the gather
+axis_value/axis precedent). FIXED with the .or_else read: the delta
+is now EXACTLY the reference's (AR 880, ShapeCast 533, Reshape 0).
+Members 11-13 pass; **member 14
+(VPU.EnsureNCEOpsSizeRequirements#1) STOPPED at a translated-pass
+gap, then at the TILING BAND**: first at the 5D activation —
+`act_channel_dim` only modeled the 4D rank; FIXED with the real
+`getActChannelDim` (nce_invariant.hpp:162-169: isGroupedRank →
+DimsGroups5D::Act::C = 2, the AFOL-balanced [G,N,C,H,W] activations
+carry it; the IC legality passes, C=1152 ≤ 8192). The walk then
+stopped HONESTLY at the output-size legality: the FFN
+`MatMulconcat_matmul_0.as_convolution` convs carry OC = 8960 >
+VPU_DIMENSION_LIMIT — the reference tiles them
+(EnsureNCEOpSizeRequirements → applyTileStrategy,
+ensure_nce_ops_size_requirements.cpp:215-307, the
+TilingStrategyAssignment machinery — **the tiling band, exactly the
+(j.27) projected wall**). The stop census is the crossed prefix's
+exit state — see (3).
+
+**(3) THE BOUNDARY GATE — the fresh probe.** One mem-gated ORDER=
+BEFORE reference probe at the new stop
+(ds23-ense1-entry.ir, 1.39 GB, ~185 s, filter
+EnsureNCEOpsSizeRequirements — the FIRST section is member 14's
+entry) censused into **docs/data/census/ds-ense1-entry.txt: 15856
+ops** — the AFOL exit 15859 minus the member-10 canonicalizer's
+Reshape fold (AR 880 / ShapeCast 533 / Reshape 0). OUR walk's stop
+census matches EXACTLY, every row — the DHW-EXIT CENSUS GATE
+(ZEOLITE_DSIE_DHW_EXIT_CENSUS) now points at it; the walk-gate test
+asserts the member-6 crossing (PASS + the +112 delta + the AR row)
+and the member-14 stop. NOTE: the (j.27) "OptimizeConcat#1 next"
+projection was WRONG in index — OptimizeConcat#1 sits at DHW15,
+AFTER the tiling band; the honest next owner is the tiling rewrite
+itself.
+
+**THE STOP TABLE (mile-23 state)**:
+
+| # | the member | the state |
+|---|---|---|
+| 0-1 | MaterializeScratchBuffers, HandleExternalKernelTilingReqs | PASS (proven no-ops) |
+| 2 | ConcatRepeatingBlocksOutlining | CROSSED — the decline predicate (mile-22) |
+| 3 | mlir.canonicalizer | PASS (no delta) |
+| 4 | ConvertOpToDMAForPerformantExecution | CROSSED (mile-22, census-matched) |
+| 5 | MoveConvertAroundViewLikeOps | PASS (no census delta) |
+| 6 | AdjustForOptimizedLayers | **CROSSED — TRANSLATED (this mile): +112 AR, 15747→15859 == ds-afol-after.txt, AdjustShapeForNCEMatMul the firing owner** |
+| 7-9 | DetectionOutputDecomposition, SplitRealDFTOps, AdjustLSTMCellInputs | PASS (absent roots) |
+| 10 | mlir.canonicalizer | CROSSED — the Reshape fold (AR 880/SC 533/Reshape 0, the shape/shape_value fix) |
+| 11-13 | SplitSEOps, LowerOpsToSENCE, FuseConvert | PASS (absent/declined roots) |
+| 14 | EnsureNCEOpsSizeRequirements#1 | **STOP — the TILING BAND: the FFN convs' 8960 OC > VPU_DIMENSION_LIMIT needs applyTileStrategy (the TilingStrategyAssignment machinery, the next-mile owner)** |
+| 15 | OptimizeConcat#1 | (beyond the stop — the next Concat-rooted no-op after the band) |
+
+**THE ZDEC2 RIDER**: with AFOL translated, zdec2's DefaultHW chain
+CROSSES it (the pass FIRES on OUR IR's [8,256,1,1] N=8 Swish/Multiply
+forms — dim N != 1 never declines, the pass's own
+Clustering-prevention arm; the reference's own zdec2 IR carries the
+reshaped [1,256,4,2] forms where it declines — the recorded IE-tail
+residual divergence) and now stops at VPU.WrapVerticalFusionRegion;
+the wave-7 zdec2 test re-pinned to the new stop.
+
+**GATES**: cargo test --release **1249/0** (1246 + 3 new AFOL unit
+tests); `ds_shave_exit_gate --ignored` PASS (~31 s, all seven
+assertion groups: the four census gates + the CRBO decline + the
+member-6 AFOL firing + the member-14 stop/boundary census); fmt
+clean; `zeolite blob` sha256
+795525b2f699354495325f8232216045608c064dcd60e1f0627be7401ec46c96
+EXACT (fresh paths /tmp/opencode/m23/blob/gate{1,2}.blob, both
+identical); goldens + corpus read-only; every cargo through
+build-sem.sh, every probe/dump-parse/walk through mem-gate.sh (one
+~185 s reference probe + one 1.39 GB census parse + the LLM walks);
+nothing over 10 MB in /tmp.
+
+**THE NEXT-MILE ENTRY POINTS** (mile-24):
+1. **The tiling band** (member 14, the current stop): the
+   EnsureNCEOpSizeRequirements tiling rewrite — applyTileStrategy +
+   the TilingStrategyAssignment machinery (the FFN convs' 8960-OC
+   tiles; the same machinery ConvertOpToDMA's adaption patterns and
+   the IC split name as their owner). The reference's member-14 EXIT
+   census (the probe's second section, 17966 ops — the tiled forms)
+   is the target surface.
+2. **The depthwise backend leg** (the (j.25) recorded gap, unchanged):
+   the NCE.DepthConvolution path — behind the tiling band.
+3. **The weights-table loud gaps** (unchanged): the sub-byte align
+   repack, the quant-quant getRescaledBias, the
+   QuantizationApproximation packing.
