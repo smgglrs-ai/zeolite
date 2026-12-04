@@ -177,7 +177,8 @@ type InputBranch = BTreeMap<usize, Vec<OpId>>;
 fn find_parallel_repeating_branches(ctx: &IrContext, concat: OpId) -> Vec<InputBranch> {
     let operands = ctx.op(concat).operands.clone();
     let num_concat_inputs = operands.len();
-    let mut input_branches: Vec<InputBranch> = (0..num_concat_inputs).map(|_| BTreeMap::new()).collect();
+    let mut input_branches: Vec<InputBranch> =
+        (0..num_concat_inputs).map(|_| BTreeMap::new()).collect();
 
     // level 0 — the concat's own operand producers (:193-211). A parent
     // reused by an earlier input is inserted once (the front-equality
@@ -232,10 +233,7 @@ fn find_parallel_repeating_branches(ctx: &IrContext, concat: OpId) -> Vec<InputB
 
         // (:229-232) the first branch's level empty → break, keeping
         // the other branches' entries at this level.
-        if input_branches[0]
-            .get(&level)
-            .is_none_or(|l| l.is_empty())
-        {
+        if input_branches[0].get(&level).is_none_or(|l| l.is_empty()) {
             break;
         }
 
@@ -287,9 +285,10 @@ fn is_sdpa_softmax(ctx: &IrContext, softmax: OpId) -> bool {
 
 /// isSDPAPattern (:119-130): any op of any level is an SDPA SoftMax.
 fn is_sdpa_pattern(ctx: &IrContext, branch: &InputBranch) -> bool {
-    branch.values().flatten().any(|&op| {
-        ctx.op(op).name == OpName::new("VPU", "SoftMax") && is_sdpa_softmax(ctx, op)
-    })
+    branch
+        .values()
+        .flatten()
+        .any(|&op| ctx.op(op).name == OpName::new("VPU", "SoftMax") && is_sdpa_softmax(ctx, op))
 }
 
 /// areInputBranchesValid (:262-286): ≥2 branches and every branch at
@@ -329,9 +328,7 @@ fn are_input_branches_valid(ctx: &IrContext, input_branches: &[InputBranch]) -> 
 fn is_beneficial_for_crbo(ctx: &IrContext, input_branches_vec: &[Vec<InputBranch>]) -> bool {
     let all_concats_match_small_sdpa_pattern = input_branches_vec.iter().all(|branches| {
         branches.len() <= SDPA_HEAD_THRESHOLD
-            && branches
-                .iter()
-                .all(|branch| is_sdpa_pattern(ctx, branch))
+            && branches.iter().all(|branch| is_sdpa_pattern(ctx, branch))
     });
     !all_concats_match_small_sdpa_pattern
 }
@@ -460,12 +457,7 @@ mod tests {
             let arg = b.ctx().add_block_arg(body, src_ty.clone());
             let a = multiply(b, body, arg, arg, &src_ty);
             let c = multiply(b, body, arg, arg, &src_ty);
-            let _concat = b.create(
-                OpName::new("VPU", "Concat"),
-                vec![a, c],
-                vec![src_ty],
-                body,
-            );
+            let _concat = b.create(OpName::new("VPU", "Concat"), vec![a, c], vec![src_ty], body);
         });
         assert!(crbo_outliner_finds_no_instances(&ctx));
     }
@@ -478,12 +470,7 @@ mod tests {
             let src_ty = f16_type(vec![1, 2]);
             let arg = b.ctx().add_block_arg(body, src_ty.clone());
             let m = multiply(b, body, arg, arg, &src_ty);
-            let _concat = b.create(
-                OpName::new("VPU", "Concat"),
-                vec![m],
-                vec![src_ty],
-                body,
-            );
+            let _concat = b.create(OpName::new("VPU", "Concat"), vec![m], vec![src_ty], body);
         });
         assert!(crbo_outliner_finds_no_instances(&ctx));
     }
@@ -505,12 +492,7 @@ mod tests {
             };
             let a = mk_chain(b, arg);
             let c = mk_chain(b, arg);
-            let _concat = b.create(
-                OpName::new("VPU", "Concat"),
-                vec![a, c],
-                vec![src_ty],
-                body,
-            );
+            let _concat = b.create(OpName::new("VPU", "Concat"), vec![a, c], vec![src_ty], body);
         });
         assert!(!crbo_outliner_finds_no_instances(&ctx));
     }
@@ -523,12 +505,7 @@ mod tests {
             let src_ty = f16_type(vec![1, 2]);
             let arg = b.ctx().add_block_arg(body, src_ty.clone());
             let v = multiply(b, body, arg, arg, &src_ty);
-            let _concat = b.create(
-                OpName::new("VPU", "Concat"),
-                vec![v, v],
-                vec![src_ty],
-                body,
-            );
+            let _concat = b.create(OpName::new("VPU", "Concat"), vec![v, v], vec![src_ty], body);
         });
         assert!(crbo_outliner_finds_no_instances(&ctx));
     }

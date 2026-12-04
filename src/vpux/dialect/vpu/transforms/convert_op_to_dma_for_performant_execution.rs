@@ -423,7 +423,9 @@ fn try_fold_const_convert(
     let src = in_ty.elem_type;
     let new_bytes = reencode_const_bytes(&bytes, src, dst)?;
     let out_ty = NdType::new(in_ty.shape.clone(), in_ty.order, dst, in_ty.mem_kind);
-    Some(materialize_folded_const(ctx, anchor, decl, out_ty, new_bytes))
+    Some(materialize_folded_const(
+        ctx, anchor, decl, out_ty, new_bytes,
+    ))
 }
 
 /// The const operand of a fold: a const.Declare with readable content
@@ -535,9 +537,7 @@ fn reencode_const_bytes(bytes: &[u8], src: ElemType, dst: ElemType) -> Option<Ve
         let mut out = Vec::with_capacity(bytes.len() / src_w * dst_w);
         for chunk in bytes.chunks_exact(src_w) {
             let v = match (src, src_w) {
-                (ElemType::F32, 4) => {
-                    f32::from_le_bytes(chunk.try_into().ok()?) as f64
-                }
+                (ElemType::F32, 4) => f32::from_le_bytes(chunk.try_into().ok()?) as f64,
                 (ElemType::F64, 8) => f64::from_le_bytes(chunk.try_into().ok()?),
                 _ => return None,
             };
@@ -1231,7 +1231,8 @@ mod tests {
     /// tiling gates decline) — the Gather is LEFT ALONE by the whole
     /// pass.
     #[test]
-    fn negative_const_pre_axis_gather_is_left_alone() {        let (mut ctx, _g) = gather_module(vec![2, 4, 8], vec![3], 1, vec![2, 3, 8]);
+    fn negative_const_pre_axis_gather_is_left_alone() {
+        let (mut ctx, _g) = gather_module(vec![2, 4, 8], vec![3], 1, vec![2, 3, 8]);
         // replace the dynamic indices producer with a const carrying
         // a negative index
         let body = ctx.exec_body_block(ctx.get_ops_by_name(ctx.module_block(), "func", "func")[0]);
@@ -1276,17 +1277,11 @@ mod tests {
         let mb = ctx.module_block();
         let (body, gather) = {
             let mut b = OpBuilder::new(&mut ctx);
-            let (_f, body) =
-                b.create_with_body(OpName::new("func", "func"), vec![], vec![], mb);
+            let (_f, body) = b.create_with_body(OpName::new("func", "func"), vec![], vec![], mb);
             // the const si32 indices [1,1,1,1152] — 1152 non-negative
             // values (4-byte LE words)
             let idx_ty = ty(vec![1, 1, 1, 1152], ElemType::I32);
-            let cst = b.create(
-                OpName::new("const", "Declare"),
-                vec![],
-                vec![idx_ty],
-                body,
-            );
+            let cst = b.create(OpName::new("const", "Declare"), vec![], vec![idx_ty], body);
             b.ctx().set_attr(
                 cst,
                 "content_bytes",
@@ -1296,9 +1291,7 @@ mod tests {
             );
             let cst_val = b.ctx().op(cst).results[0];
             // the i8 input producer (dynamic — an AffineReshape stand-in)
-            let input_val = b
-                .ctx()
-                .add_block_arg(body, ty(vec![1152, 1], ElemType::I8));
+            let input_val = b.ctx().add_block_arg(body, ty(vec![1152, 1], ElemType::I8));
             let gather = crate::vpux::ir::create_op_at(
                 b.ctx(),
                 OpName::new("VPU", "Gather"),
@@ -1354,14 +1347,8 @@ mod tests {
         match ctx.get_attr(folded, "content_bytes") {
             Some(crate::vpux::ir::Attribute::Bytes(b)) => {
                 assert_eq!(b.len(), 1152 * 8);
-                assert_eq!(
-                    i64::from_le_bytes(b[0..8].try_into().unwrap()),
-                    0
-                );
-                assert_eq!(
-                    i64::from_le_bytes(b[8..16].try_into().unwrap()),
-                    1
-                );
+                assert_eq!(i64::from_le_bytes(b[0..8].try_into().unwrap()), 0);
+                assert_eq!(i64::from_le_bytes(b[8..16].try_into().unwrap()), 1);
             }
             other => panic!("the folded const carries content bytes: {other:?}"),
         }

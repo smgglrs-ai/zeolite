@@ -839,7 +839,7 @@ pub fn build_vpu_default_hw_pipeline_40xx() -> Vec<VpuEntry> {
     )));
     v.push(noop(
         "VPU.AdjustForOptimizedLayers",
-        "dialect/VPU/transforms/passes/adjust_for_optimized_layers.cpp (941 l) — patterns root at VPU.SoftMax (:99), VPU.Multiply (:369) and AdjustShapeForUnaryMultiShave<Gelu/Convert/Swish> (:914-916, the multi-shave shape adjustment :240-275/:286-343); the pass-created Converts decline the adjustment (not 4D, or the highest non-trivial dim already carries the full tensor); DUMP-PROVEN no-op on gqa-rot post-DMA",
+        "dialect/VPU/transforms/passes/adjust_for_optimized_layers.cpp (941 l) — patterns root at VPU.SoftMax (:99 AdjustShapeForSoftmax — the axis-0 kernel + multi-shave tile-gather shape adjustments), VPU.Multiply (:369) and AdjustShapeForUnaryMultiShave<Gelu/Convert/Swish> (:914-916, the multi-shave shape adjustment :240-275/:286-343); DUMP-PROVEN no-op on gqa-rot post-DMA; MILE-22: on the LLM graph the member FIRES — the reference adds +112 AffineReshapes (4 per layer x 28, ds22-afol-after.ir vs ds22-afol-entry.ir, census 15747 -> 15859 = docs/data/census/ds-afol-after.txt) — the AdjustShapeForSoftmax family is the next-mile translation owner",
         NoOpCondition::Predicate(
             "a SoftMax/Multiply/Gelu/Swish root or a multi-shave-adjustable Convert \
              is present",

@@ -2857,3 +2857,109 @@ reference probes ~93-175 s + three census parses); nothing over
 3. **The weights-table loud gaps** (unchanged from (j.25)): the
    sub-byte align repack, the quant-quant getRescaledBias, the
    QuantizationApproximation packing.
+
+### (j.27) MILE-22 — THE CRBO DECLINE GATES + THE WALK BOUNDARY: 6 of 80
+### MEMBERS CROSSED, 15747 == 15747 AT THE MEMBER-6 BOUNDARY (the
+### AFOL firing pinned as the next-mile owner)
+
+**The method**: the mile-21 entry points, driven in order — the CRBO
+decline encoding (member 2's honest stop made precise), then the walk
+continuation with a fresh reference probe at the new stop's boundary,
+then the member-6 firing pinned by a SECOND probe (both ORDER forms of
+AdjustForOptimizedLayers, ~123-165 s each, mem-gated).
+
+**(1) THE CRBO DECLINE GATES — member 2 CROSSED**. The old no-op proof
+(`AbsentOp("VPU","Concat")`) broke on any graph carrying Concats (the
+LLM graph: 170); the proof is now the reference's OWN decline,
+translated 1:1 as a run-time predicate
+(`concat_repeating_blocks_outlining.rs`): `findParallelRepeatingBranches`
+(:152-260 — the level walk with the single-use/single-result/
+non-constant parent filter, the front-equality level-0 dedup, the
+keep-on-empty-first/break + erase-on-differ shapes, `hashOperation` as
+the structural key over name+attrs+result/operand types per
+utils/hash.cpp:12-19), `areInputBranchesValid` (:262-286 — ≥2 branches,
+≥ `minSeqLength`=5 compute ops per branch, the pure-view/constant-like
+exclusions per ops_interfaces.cpp:379-382 + outlining_utils.cpp:38-40),
+the SDPA shapes (:108-130 — SoftMax between NCE.Convolutions;
+`enableSdpaMinSeqLength` = false on NPU40XX, :540) and `isBeneficial`
+(:132-144 — the all-SDPA decline whose VACUOUS `all_of` over the empty
+survivor set is the no-concat-survivors backstop). The outliner's
+empty-exit = getOutliningInstances :86-89/:546-549; the firing body
+(:351-494/:560-656) stays the loud debt. Unit-pinned 5 tests incl. the
+FIRES arm (two identical 5-op chains break the proof) and the
+view-slice decline (the LLM class). The wave-7 corpus fire analysis
+still COMPLETES m4/rope — the decline holds on the corpus Concats too.
+
+**(2) THE MEMBER-4 CONST-FOLD — the first walk-boundary divergence,
+found and fixed**. The walk crossed members 3 (canonicalizer, no
+delta) and 4 (`ConvertOpToDMAForPerformantExecution` FIRES on the two
+LLM Gathers) — but the fresh ORDER=BEFORE probe at member 6
+(`ds22-afol-entry.ir` → `docs/data/census/ds-afol-entry.txt`, 15747)
+showed ours +2 Convert/+7 Reshape vs the reference's +1/+5. THE OWNER:
+the LLM index gather's CONST si32 indices — the reference's
+`createOrFold<VPU::ReshapeOp/ConvertOp>` FOLDS the whole const-fed
+chain (ReshapeOp::fold reshape.cpp:39-46 + ConvertOp::fold
+convert.cpp:16-26, materialized by ConstDialect::materializeConstant
+const/ops.cpp:32-45), leaving ONE folded const (the dump's
+`[#const.Reshape<[1152,1,1,1]>, #const.CastElemType<i64>]` form) with
+the single-use source GONE — net const count 0. THE FIX: the real
+createOrFold semantics in our translation (`try_fold_const_reshape` —
+pure metadata; `try_fold_const_convert` — the byte-level CastElemType
+through i64/f64 words; the pass-end fold-chain sweep — the dead
+sources/intermediates erased, the dump-pinned cleanup whose exact
+internal erase path is not recoverable black-box: the AFTER dump is
+the contract). Result: the crossed prefix's exit census is EXACT vs
+the reference's member-6-entry census — 15747 ops, every row (Convert
+118, Reshape 5, GatherDMA 2, const 6095). Landed as the DHW-EXIT
+CENSUS GATE (`ZEOLITE_DSIE_DHW_EXIT_CENSUS` in main.rs) + the
+extended `tests/ds_shave_exit_gate.rs` (six assertions: IE/NCE/SHAVE/
+DHW-entry gates, the CRBO decline gate, the member-6 stop, the
+walk-boundary census).
+
+**(3) THE MEMBER-6 FIRING PINNED — AdjustForOptimizedLayers is the
+next-mile owner**. The second probe (ORDER=AFTER,
+`ds22-afol-after.ir` → `docs/data/census/ds-afol-after.txt`) proves
+the reference's member 6 FIRES on the LLM graph: **+112
+AffineReshapes** (767→879, exactly 4 per layer × 28), census 15747 →
+15859, every other row unchanged. The owner family:
+`AdjustShapeForSoftmax` (:99 — the axis-0 kernel shape adjustment
+:60-80 + the multi-shave tile-gather :119-175), the `VPU.Multiply`
+pattern (:369) and `AdjustShapeForUnaryMultiShave<Gelu/Convert/Swish>`
+(:914-916) — 941 lines whose translation is mile-23's work. The walk's
+predicate already stops there loudly; the member's citation now
+records the LLM firing form.
+
+**THE STOP TABLE (mile-22 state)**:
+
+| # | the member | the state |
+|---|---|---|
+| 0-1 | MaterializeScratchBuffers, HandleExternalKernelTilingReqs | PASS (proven no-ops) |
+| 2 | ConcatRepeatingBlocksOutlining | **CROSSED** — the decline predicate (the reference's own no-op, dump-pinned) |
+| 3 | mlir.canonicalizer | PASS (no delta) |
+| 4 | ConvertOpToDMAForPerformantExecution | **CROSSED** — the 2 Gathers → GatherDMA, the const indices chain FOLDED (the createOrFold semantics), census-matched |
+| 5 | MoveConvertAroundViewLikeOps | PASS (no census delta) |
+| 6 | AdjustForOptimizedLayers | **STOP** — the reference FIRES (+112 AR, 15747→15859, dump-pinned); the AdjustShapeForSoftmax/MultiShave family is the next-mile translation owner |
+
+**GATES**: cargo test --release **1246/0** (1240 + 6 new: 5 CRBO +
+1 const-fold; one zdec6 compile-perf flake re-run green — load-induced,
+the solo run passes); the four census gate tests + the byte gates all
+PASS (`ds_shave_exit_gate --ignored`, 28.8 s, all six assertions); fmt
+clean; `zeolite blob` sha256
+795525b2f699354495325f8232216045608c064dcd60e1f0627be7401ec46c96
+EXACT (fresh paths /tmp/opencode/m22/blob/gate{1,2}.blob); goldens +
+corpus read-only; every cargo through build-sem.sh, every probe/dump
+parse/walk through mem-gate.sh (two reference probes + two census
+parses + three LLM walks); nothing over 10 MB in /tmp.
+
+**THE NEXT-MILE ENTRY POINTS** (mile-23):
+1. **AdjustForOptimizedLayers** (member 6, the current stop):
+   translate the AdjustShapeForSoftmax family (the +112-AR firing
+   form, ds-afol-after.txt the census target — 15859) — then the walk
+   continues into OptimizeConcat#1 (member 8, the next Concat-rooted
+   no-op proof to re-derive at LLM scale).
+2. **The depthwise backend leg** (the (j.25) recorded gap, unchanged):
+   the NCE.DepthConvolution path — first reachable after the tiling
+   band.
+3. **The weights-table loud gaps** (unchanged): the sub-byte align
+   repack, the quant-quant getRescaledBias, the
+   QuantizationApproximation packing.
