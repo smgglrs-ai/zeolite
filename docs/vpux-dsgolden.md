@@ -3257,3 +3257,140 @@ in /tmp.
 3. **The weights-table loud gaps** (unchanged): the sub-byte align
    repack, the quant-quant getRescaledBias, the
    QuantizationApproximation packing.
+
+### (j.30) MILE-25 — THE VPUNN STRATEGY-SEARCH RESOLUTION
+### THE WHOLE TILING FAMILY CROSSED — THE WALK REACHES MEMBER 63 OF
+### 80 (62 crossed), THE BOUNDARY CENSUS 44274 == 44274 EVERY ROW
+
+**The method**: the (j.29) entry point driven as the mission framed
+it — the trace-driven method over the reference compiler
+(`scripts/ds-tiling-probe.sh`: `LOG_LEVEL="LOG_TRACE" --config
+LOG_LEVEL="LOG_TRACE"` + `IE_NPU_LOG_FILTER` over the tiling pass
+loggers; NOTE the options form — `prepareConfig`,
+model_preprocessor.cpp:283-294, sets `Logger::global()` from the
+QUOTED form while the pipeline pass loggers come from the config's
+`LOG_LEVEL` — and the IR-printing filter matches the pass names
+WITHOUT the `VPU.` prefix). Five probes + three census parses, all
+mem-gated.
+
+**(1) THE DISCOVERY — the mile-24 stop's premise was half-right.**
+The reference **declines the embedding GatherDMA**:
+`isSupportedIsolatedTilingGatherDMA` (tile_utils.cpp:1938-1980)
+counts **only the indices and output buffers** in CMX ("For gather
+DMA only indices and output are copy to CMX") — the 466 MB embedding
+table never enters the fit and the op fits trivially. DUMP-PROVEN:
+neither GatherDMA carries a `tilingStrategy` in the reference's own
+TSA-AFTER dump. Our walk had summed ALL operands — sound for the
+five small entries, wrong here. FIXED 1:1.
+
+**(2) What member 38 actually does** (the LOG_TRACE oracle,
+ds25-tiling2.log, 31,517 lines): 4,592 TilingBuilder ops checked,
+**none** misfits the correctly-accounted CMX, and **1,139**
+strategies are assigned — every one via two arms:
+- **1,008 FFN conv tiles → [1,2,1,1]**: the int4 band tiles FIT CMX
+  (~490 KB) but `largeFilterPipelineConditionSatisfied`
+  (generate_tiling.cpp:514-538) fires — the per-tile filter
+  (382,976 / 380,928 B) exceeds `ceil(CMX×0.25) = 367,868 B` →
+  PIPELINING → the interface HW pipelining search ("Found pipelining
+  tiling strategy [1,2,1,1]" ×1,008). The int4 weights make
+  `isCostInaccurate` TRUE (core/tiling.cpp:4390) — this class never
+  touches VPUNN.
+- **19 lm_head conv tiles → [1,20,1,1]×18 + [1,10,1,1]×1** (the
+  [7936,1536] partial tile): the same large-filter entry, but the
+  filter is **i8** → NOT cost-inaccurate →
+  `getHwLayerTilingStrategiesWithCost` — **the VPUNN LayerCostModel
+  search** (generate_tiling.cpp:850-905, the closed prebuilt
+  libvpu_cost_model; 19× "Get tiling strategy based on VPUNN DPU+DMA
+  cost for NCE ops").
+- **112 KV Converts → [1,1,2,1]** — the ISOLATED misfit class
+  (aligned 1,771,008 B input+output > CMX) → the SW search
+  (getSWLayerTilingStrategy over the VPU_EltwiseOp trait default,
+  ops_interfaces.hpp:92-114). BOTH directions: 56 past-KV
+  [1,2,1151,128] f32→f16 + 56 present-KV [1,2,1152,128] f16→f32;
+  the 1151 case tiles [576, 575] — an UNALIGNED H remainder.
+
+**The effective CMX is graph-dependent**: `getTotalCMXSize` =
+availableMemory − the graph's reserved CMX (attributes.cpp:147-160).
+Trace-pinned for this graph: 367,868 = ceil(CMX×0.25) and 662,163 =
+ceil(CMX×0.45) both resolve to **1,471,472 B** (reserved 100,368 B
+on top of the 1,571,840-B resource — the FFN class's firing is
+load-bearing on this value: 382,976 > 367,868 but < 392,960).
+
+**(3) THE TRANSLATION** (tiling_strategy_assignment.rs): the
+getTilingMode determination 1:1 at the class level (the GatherDMA
+indices+output rule, the SW all-operands rule, the NCE
+input+filter+output+weight-table rule with the grouped-5D OC, the
+large-filter predicate — NCE.MatMul is NOT a candidate,
+generate_tiling.cpp:466-468), with the three **pinned
+signature-guarded strategy tables** (the zdec13 closed-library
+treatment: the values come from the reference's own dump + traces;
+any other form entering a search errors LOUDLY — the SW greedy
+search, the HW pipelining search and the VPUNN cost query are the
+recorded boundary). **OPT** (member 51): exactly ONE trace-pinned
+adjustment — the [7936] tile [1,10,1,1] → [1,31,1,1]
+(isTilingAdjustmentBeneficial, the LayerCostModel again);
+everything else "already pipelining" skips. **ApplyTiling** (member
+53): the mile-24 machinery, extracted as the shared `apply_tiling`
+(ensure_nce_ops_size_requirements.rs) — the conv C-arm + the
+eltwise H-arm; the tilingStrategy attr removed from the clones
+(tiling_general_algorithm.cpp:15-34). Products: **+1,139 Concat /
++112 Convert / +1,380 conv / +5,038 Slice** — the reference EXACT.
+
+**(4) The members behind, each bisected**: member 54's canonicalizer
+folds the const-tile Slices (−3,118: −4,814 Slice / +2,760
+const.Declare / −1,064 Concat); member 62 AdjustMemorySpace adds
+**+21,757 VPU.Copy** (the CMX copies); CSoIC (39) declines on the
+1D-strategy arm (:209-215 — every LLM strategy is C-only) + the
+quantized arms; the VF family (40-49) nets to identity
+DUMP-PROVEN at the boundary (the reference's censuses entering the
+family and entering OPT are EXACTLY equal, 17,966 — the 28 SoftMax
+chains do NOT merge; the old no-SoftMax predicate was refuted, the
+matcher's decline arm — the uniq-user chain + the
+firstVFNeedsTiling/cost conditions, sdpa_matmul_vf_pattern.cpp
+:43-73 — is a recorded follow-up).
+
+**THE STOP TABLE (mile-25 state)**:
+
+| # | the member | the state |
+|---|---|---|
+| 0-37 | (the mile-24 prefix) | CROSSED/PASS (unchanged) |
+| 38 | TilingStrategyAssignment | **CROSSED — THE 1,139 trace-pinned strategies (the GatherDMA decline fix + the three signature-guarded classes)** |
+| 39 | ConvolutionSplitOverInputChannel | **CROSSED — the 1D-strategy/quantized declines** |
+| 40-49 | the VF family | **CROSSED — dump-proven identity (the boundary censuses equal)** |
+| 51 | OutputPipelineTiling | **CROSSED — the ONE pinned adjustment [1,10,1,1]→[1,31,1,1]** |
+| 53 | ApplyTiling | **CROSSED — +7,669 products, the reference EXACT** |
+| 54 | canonicalizer | **CROSSED — the const-tile folds (−3,118)** |
+| 55-61 | the absent-root no-ops | PASS |
+| 62 | AdjustMemorySpace | **CROSSED — +21,757 CMX Copies** |
+| 63 | OptimizeSharedInputCopyForConcat | **STOP — the Concat-rooted member (the next-mile owner)** |
+
+**GATES**: cargo test --release **1254/0**; `ds_shave_exit_gate
+--ignored` PASS (~50 s — the member-38 crossing, the +7,669
+ApplyTiling delta, the member-63 stop, and the exit census ==
+docs/data/census/ds25-osc-entry.txt, the reference's own
+member-63-entry probe, 44,274 ops every row; the walk's honest peak
+RSS is 10.9 GB — the gate's ulimit raised to 18,000,000); fmt
+clean; `zeolite blob` sha256
+795525b2f699354495325f8232216045608c064dcd60e1f0627be7401ec46c96
+EXACT (fresh paths /tmp/opencode/m25/blob/gate{1,2}.blob);
+goldens + corpus read-only; every cargo through build-sem.sh and
+every probe/walk through mem-gate.sh; nothing over 10 MB in /tmp.
+The zdec2 rider: the chain now CROSSES THE ENTIRE DefaultHW
+pipeline (the old WrapVerticalFusionRegion stop was the stale
+no-SoftMax predicate).
+
+**THE NEXT-MILE ENTRY POINTS** (mile-26):
+1. **OptimizeSharedInputCopyForConcat** (member 63, the current
+   stop): the Concat-rooted shared-input-copy elimination
+   (optimize_shared_input_copy_for_concat.cpp:87) — with 246
+   surviving Concats and 21,757 Copies the member has real firing
+   surface; the ORDER=BEFORE probe protocol continues.
+2. **The depthwise backend leg** (the (j.25) recorded gap — still
+   behind, now 17 members away).
+3. **The weights-table loud gaps** (unchanged): the sub-byte align
+   repack, the quant-quant getRescaledBias, the
+   QuantizationApproximation packing.
+4. **The search-algorithm translation debt** (recorded): the SW
+   greedy search / the HW pipelining search / the VPUNN cost query
+   — the pinned tables cover the LLM graph's forms; any new graph
+   class fires the loud boundary.
