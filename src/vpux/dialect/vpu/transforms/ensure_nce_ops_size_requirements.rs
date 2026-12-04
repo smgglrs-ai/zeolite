@@ -6,12 +6,44 @@
 //! rounds — the IC legality (EnsureConvICRequirements:
 //! `inputShape[C] <= computeMaxPipelinableIC`) and the output
 //! ensurance (EnsureNCEOpSizeRequirements: every input/output dim
-//! within the per-dim thresholds, `VPU_DIMENSION_LIMIT` by default).
-//! Illegal ops would be re-derived by the tiling rewrite
-//! (splitNCEConvolutionOverIC / applyTileStrategy) — the same
-//! machinery `VPU.TilingStrategyAssignment` needs; a corpus op that
-//! FAILS a legality check errors loudly naming that machinery (no
-//! corpus form — the live dumps prove it).
+//! within the per-dim thresholds, `VPU_DIMENSION_LIMIT` by default;
+//! an over-limit op is TILED by applyTileStrategy — the tiling band,
+//! MILE-24: the LLM graph is the first corpus entry where it FIRES).
+//!
+//! # The tiling band (MILE-24, the LLM firing forms)
+//!
+//! The reference's member-14 products on the DeepSeek genai graph
+//! (dump-pinned: ds23-ense1-entry.ir section 2, the state entering
+//! the second EnsureNCEOpsSizeRequirements — 17966 ops):
+//! - **336 FFN convs with OC = 17920** (the gate+up fused
+//!   `MatMulconcat` convs, 12 per layer x 28 — the IE int4 K-split
+//!   left them IC-split into 128-channel chunks): tiled 3-ways over
+//!   C into [5984, 5984, 5952] — `fillDividedTiles` with
+//!   alignment[C] = 16 (NCEInvariant::getAlignment(f16)):
+//!   alignValUp(divUp(17920,3),16) = 5984, the remainder
+//!   17920 - 2*5984 = 5952; 2 tiles do not pass (8960 > 8192), so
+//!   the `while (!isSupportedTileSize(...))` search stops at 3.
+//! - **the lm_head conv with OC = 151936** and its NCE.Eltwise
+//!   consumer: both tiled 19-ways over C into [8000 x 18, 7936]
+//!   (alignValUp(divUp(151936,19),16) = 8000; 18 tiles give
+//!   8448 > 8192). The conv's tiles are re-concatenated by
+//!   applyTileStrategy's ConcatOp; the Eltwise tiles slice BOTH its
+//!   operands per tile (the conv's Concat output + the activation
+//!   input).
+//! - The operand tiles: the activation input is FULL for every tile
+//!   (C-out tiling never splits the conv input — backInferConvTile),
+//!   so makeTile passes it through; the weights / weights-table
+//!   operands get VPU.Slice tiles (the const halves fold into
+//!   `#const.SubView` const.Declares at the next canonicalizer —
+//!   VPU::SliceOp::fold, slice.cpp:149-161 — the same class as the
+//!   IE twin).
+//! - The Concat the tiling creates over each tiled op's results is
+//!   absorbed downstream: the FFN tiles' Concat feeds the
+//!   pre-existing 12-way layer Concat (flattened by the ConcatOp
+//!   canonicalization FuseConcatsWithDifferentAxes at the band's
+//!   canonicalizer slot), and the lm_head conv's Concat dies at
+//!   OptimizeConcat#1's EliminateConcat (its only users are the
+//!   Eltwise's operand slices, each exactly covering one tile).
 //!
 //! # The corpus no-op (dump-derived, live evidence)
 //!
@@ -53,7 +85,7 @@
 //!   both call sites (:981-983).
 
 use crate::vpux::dialect::vpu::transforms::pipelines::NCE_INTERFACE_OPS;
-use crate::vpux::ir::{IrContext, OpId, OpName};
+use crate::vpux::ir::{IrContext, OpId, OpName, ValueId};
 use crate::vpux::passes::ie::func_bodies;
 use crate::vpux::passes::{Pass, PassContext, PassError};
 
@@ -106,6 +138,484 @@ fn dims_over_limit(shape: &[i64], thresholds: &[i64]) -> Vec<usize> {
         .filter(|(_, (&d, &t))| d > t)
         .map(|(i, _)| i)
         .collect()
+}
+
+/// `divideTileSizeAndInterval` (core/tiling.cpp:88-148) — the tile
+/// size walk for one dim: with an alignment > 1 the first
+/// `divisor-1` tiles carry `alignValUp(divUp(shape, div), align)`
+/// and the last the remainder (admittedly unaligned); without one the
+/// remainder distributes over the FIRST tiles (ceil for the first
+/// `shape % div`, floor for the rest).
+fn divide_tile_size_and_interval(
+    shape_val: i64,
+    divisor: i64,
+    alignment: i64,
+) -> Option<(i64, i64, usize)> {
+    if divisor < 1 {
+        return None;
+    }
+    if alignment > 1 {
+        let tile_size = (shape_val + divisor - 1) / divisor;
+        let tile_size = (tile_size + alignment - 1) / alignment * alignment;
+        let remainder = shape_val - tile_size * (divisor - 1);
+        if remainder <= 0 {
+            return None;
+        }
+        Some((tile_size, remainder, (divisor - 1) as usize))
+    } else {
+        let mut tile_size = shape_val / divisor;
+        let mut remainder = shape_val % divisor;
+        let interval;
+        if remainder != 0 {
+            interval = remainder as usize;
+            remainder = tile_size;
+            tile_size += 1;
+        } else {
+            interval = divisor as usize;
+        }
+        Some((tile_size, remainder, interval))
+    }
+}
+
+/// One output tile (core/tiling.cpp TileInfo): shape, offsets, and
+/// the per-dim tile count.
+#[derive(Clone, Debug)]
+struct TileInfo {
+    shape: Vec<i64>,
+    offsets: Vec<i64>,
+    axis: Vec<i64>,
+}
+
+/// `divideTiles` (core/tiling.cpp:164-246) — the per-dim recursion.
+/// `unrollSpatialFirst = false` (the EnsureNCEOpSizeRequirements call
+/// passes isSpatialFirstNestedTiling's value; a C-only divisor set
+/// makes the order moot — cited for the general form).
+fn divide_tiles(
+    out: &mut Vec<TileInfo>,
+    divisors: &[i64],
+    shape: &[i64],
+    alignment: &[i64],
+    dim_index: usize,
+    ongoing: &mut TileInfo,
+) -> bool {
+    let (tile_size, remainder, interval) = match divide_tile_size_and_interval(
+        shape[dim_index],
+        divisors[dim_index],
+        alignment[dim_index],
+    ) {
+        Some(t) => t,
+        None => return false,
+    };
+    let total = divisors[dim_index];
+    let mut offset = 0i64;
+    for tile_index in 0..total {
+        let tile_shape = if (tile_index as usize) < interval {
+            tile_size
+        } else {
+            remainder
+        };
+        ongoing.shape[dim_index] = tile_shape;
+        ongoing.offsets[dim_index] = offset;
+        ongoing.axis[dim_index] = total;
+        offset += tile_shape;
+        if dim_index + 1 == divisors.len() {
+            out.push(ongoing.clone());
+        } else if !divide_tiles(out, divisors, shape, alignment, dim_index + 1, ongoing) {
+            return false;
+        }
+    }
+    true
+}
+
+/// `fillDividedTiles` (core/tiling.cpp:269-310).
+fn fill_divided_tiles(divisors: &[i64], shape: &[i64], alignment: &[i64]) -> Option<Vec<TileInfo>> {
+    let mut tiles = Vec::new();
+    let mut ongoing = TileInfo {
+        shape: vec![0; shape.len()],
+        offsets: vec![0; shape.len()],
+        axis: vec![1; shape.len()],
+    };
+    if divide_tiles(&mut tiles, divisors, shape, alignment, 0, &mut ongoing) {
+        Some(tiles)
+    } else {
+        None
+    }
+}
+
+/// `NCEInvariant::getAlignment(elemType)` (nce_invariant.cpp:135-138):
+/// `max(128 / elemSizeBits, 16)` — 16 for every >= 8-bit element type.
+fn nce_alignment(elem_bits: u32) -> i64 {
+    std::cmp::max(128 / elem_bits as i64, 16)
+}
+
+/// `makeTile` (ops_interfaces.cpp:222-232): a FULL tile returns the
+/// original value; a partial tile is a VPU.Slice with the tile's
+/// static offsets/sizes. The const half of VPU::SliceOp::fold
+/// (slice.cpp:153-158, the `#const.SubView` transform) lands at the
+/// next canonicalizer — the tiling itself creates plain Slices.
+fn make_tile(
+    ctx: &mut IrContext,
+    op: OpId,
+    orig: ValueId,
+    offsets: &[i64],
+    sizes: &[i64],
+) -> Result<ValueId, PassError> {
+    let orig_ty = ctx.value_type(orig).clone();
+    if orig_ty.shape.raw() == sizes {
+        return Ok(orig);
+    }
+    let mut tile_shape = orig_ty.shape.raw().to_vec();
+    if tile_shape.len() != sizes.len() {
+        return Err(PassError {
+            pass: PASS,
+            message: format!(
+                "a {}-D operand under a {}-D tile — no reference form \
+                 (makeTile requires matching ranks)",
+                tile_shape.len(),
+                sizes.len()
+            ),
+        });
+    }
+    for (d, &s) in sizes.iter().enumerate() {
+        tile_shape[d] = s;
+    }
+    let tile_ty = crate::vpux::ir::types::NdType::new(
+        crate::vpux::ir::types::Shape(tile_shape),
+        orig_ty.order,
+        orig_ty.elem_type,
+        orig_ty.mem_kind,
+    );
+    let loc = ctx.op(op).loc.clone().unwrap_or_default();
+    let slice = crate::vpux::ir::create_op_at(
+        ctx,
+        OpName::new("VPU", "Slice"),
+        vec![orig],
+        vec![tile_ty],
+        Some(loc),
+        crate::vpux::ir::InsertPos::Before(op),
+    );
+    ctx.set_attr(
+        slice,
+        "static_offsets",
+        crate::vpux::ir::Attribute::IntArray(offsets.to_vec()),
+    );
+    ctx.set_attr(
+        slice,
+        "static_sizes",
+        crate::vpux::ir::Attribute::IntArray(sizes.to_vec()),
+    );
+    Ok(ctx.op(slice).results[0])
+}
+
+/// The tile search (EnsureNCEOpSizeRequirements::matchAndRewrite
+/// :277-295): per dim in tileDimOrder, increment `nTilesOnDim[dim]`
+/// until every tile's dim is within its threshold. On the golden
+/// config `dimThresholds` is VPU_DIMENSION_LIMIT everywhere
+/// (numClusters = 1 kills the SOK C-extension :280-282) and
+/// getTileDimOrder puts C first for both firing classes
+/// (NCEConvolution: isNCEWithInt4Weights && !isNCEWithInt4Weights
+/// Supported (false on NPU40XX — arch37xx's interface is reused,
+/// NPU40XX/interfaces_registry.cpp:61-62) -> getTileDimOrderByShape(
+/// Filter::OC, Act::H), the FFN filter OC 17920 > act H 1 -> {C,H,W};
+/// NCEEltwise: outputShape[C]/16 < outputShape[H] ? {H,C,W} :
+/// {C,H,W} — the lm_head's 151936/16 >> 1 -> {C,H,W}).
+fn tile_counts_for_over_limit_c(out_shape: &[i64], out_c: usize) -> Result<Vec<i64>, PassError> {
+    let oc = out_shape[out_c];
+    let elem_bits = 16; // the f16 activations (every firing form)
+    let alignment = nce_alignment(elem_bits);
+    let mut divisors = vec![1i64; out_shape.len()];
+    let mut n = 1i64;
+    loop {
+        if n > oc {
+            return Err(PassError {
+                pass: PASS,
+                message: format!(
+                    "the tile search exhausted the C dim ({oc}) without a \
+                     legal tile — no reference form"
+                ),
+            });
+        }
+        divisors[out_c] = n;
+        let alignment_vec: Vec<i64> = (0..out_shape.len())
+            .map(|d| if d == out_c { alignment } else { 1 })
+            .collect();
+        let tiles =
+            fill_divided_tiles(&divisors, out_shape, &alignment_vec).ok_or_else(|| PassError {
+                pass: PASS,
+                message: "fillDividedTiles failed (remainder <= 0)".to_string(),
+            })?;
+        // isSupportedTileSize (:258-275): every tile's dimToTile within
+        // the threshold (8192); the backInferred-input check only runs
+        // for dimToTile != outChannelDim (:266-269) — C needs none
+        if tiles.iter().all(|t| t.shape[out_c] <= VPU_DIMENSION_LIMIT) {
+            return Ok(divisors);
+        }
+        n += 1;
+    }
+}
+
+/// `applyTileStrategy` for a single-result NCE op (generate_tiling.cpp
+/// :168-254, corpus-scoped to the C-out tiling of NCE.Convolution /
+/// NCE.Eltwise): per tile, reifyTiles clones the op over tiled
+/// operands (makeTile), then one ConcatOp reassembles the tile
+/// results and replaces the original.
+fn apply_c_tiling(
+    ctx: &mut IrContext,
+    op: OpId,
+    out_c: usize,
+    operand_tiles: &dyn Fn(&mut IrContext, &TileInfo) -> Result<Vec<ValueId>, PassError>,
+    patch_attrs: &dyn Fn(&mut IrContext, OpId, &TileInfo),
+) -> Result<(), PassError> {
+    let out_ty = ctx.value_type(ctx.op(op).results[0]).clone();
+    let out_shape = out_ty.shape.raw().to_vec();
+    let divisors = tile_counts_for_over_limit_c(&out_shape, out_c)?;
+    if divisors.iter().all(|&d| d <= 1) {
+        // :297-301 — a single tile needs no tiling
+        return Ok(());
+    }
+    let alignment = nce_alignment(16);
+    let alignment_vec: Vec<i64> = (0..out_shape.len())
+        .map(|d| if d == out_c { alignment } else { 1 })
+        .collect();
+    let tiles =
+        fill_divided_tiles(&divisors, &out_shape, &alignment_vec).ok_or_else(|| PassError {
+            pass: PASS,
+            message: "fillDividedTiles failed on the final pass".to_string(),
+        })?;
+    // reifyTiles (generate_tiling.cpp:106-152) + the Concat
+    // (:249-253): ConcatOp::create(rewriter, loc, resultType,
+    // tileValues, tileOffsets)
+    let mut tile_results = Vec::new();
+    let mut tile_offsets = Vec::new();
+    for tile in &tiles {
+        let operands = operand_tiles(ctx, tile)?;
+        let mut tile_shape = out_shape.clone();
+        tile_shape[out_c] = tile.shape[out_c];
+        let tile_ty = crate::vpux::ir::types::NdType::new(
+            crate::vpux::ir::types::Shape(tile_shape),
+            out_ty.order,
+            out_ty.elem_type,
+            out_ty.mem_kind,
+        );
+        let loc = ctx.op(op).loc.clone().unwrap_or_default();
+        let clone = crate::vpux::ir::create_op_at(
+            ctx,
+            ctx.op(op).name.clone(),
+            operands,
+            vec![tile_ty],
+            Some(loc),
+            crate::vpux::ir::InsertPos::Before(op),
+        );
+        ctx.op_mut(clone).attrs = ctx.op(op).attrs.clone();
+        patch_attrs(ctx, clone, tile);
+        tile_results.push(ctx.op(clone).results[0]);
+        tile_offsets.push(tile.offsets.clone());
+    }
+    let loc = ctx.op(op).loc.clone().unwrap_or_default();
+    let concat = crate::vpux::ir::create_op_at(
+        ctx,
+        OpName::new("VPU", "Concat"),
+        tile_results,
+        vec![out_ty],
+        Some(loc),
+        crate::vpux::ir::InsertPos::Before(op),
+    );
+    let flat: Vec<i64> = tile_offsets.iter().flatten().copied().collect();
+    ctx.set_attr(
+        concat,
+        "static_offsets",
+        crate::vpux::ir::Attribute::IntArray(flat),
+    );
+    let concat_v = ctx.op(concat).results[0];
+    let orig_v = ctx.op(op).results[0];
+    ctx.replace_all_uses_with(orig_v, concat_v);
+    ctx.erase_op(op);
+    Ok(())
+}
+
+/// The NCE.Convolution arm: backInferTileInfo
+/// (nce_convolution.cpp:324-387) — the activation input tile is FULL
+/// for a C-out tiling (the 1x1/stride-1/no-pad corpus form; a strided
+/// or padded conv has no corpus firing form and errors loudly), the
+/// filter tile is the filter shape with OC := tile C (:379-381), and
+/// every trailing weights-table operand (weightsTable / scaleTable /
+/// biasTable / zeroPoints) is OC-indexed on dim 0
+/// (getWeightsTableTile et al., tile_utils.cpp).
+fn tile_nce_convolution(ctx: &mut IrContext, op: OpId) -> Result<(), PassError> {
+    let strides = ctx
+        .get_attr(op, "strides")
+        .and_then(|a| a.as_int_array().map(|a| a.to_vec()))
+        .unwrap_or_else(|| vec![1, 1]);
+    let pad = ctx
+        .get_attr(op, "pad")
+        .and_then(|a| a.as_int_array().map(|a| a.to_vec()))
+        .unwrap_or_else(|| vec![0, 0, 0, 0]);
+    if strides.iter().any(|&s| s != 1) || pad.iter().any(|&p| p != 0) {
+        return Err(PassError {
+            pass: PASS,
+            message: format!(
+                "a strided/padded NCE.Convolution needs tiling — \
+                 backInferConvTile's window arithmetic (a corpus firing \
+                 form does not exist; the LLM FFN/lm_head convs are \
+                 1x1/stride-1/unpadded)"
+            ),
+        });
+    }
+    let out_c = act_channel_dim(ctx.value_type(ctx.op(op).results[0]).shape.raw().len())?;
+    let input = ctx.op(op).operands[0];
+    let filter = ctx.op(op).operands[1];
+    let filter_ty = ctx.value_type(filter).clone();
+    if filter_ty.shape.raw().len() != 4 {
+        return Err(PassError {
+            pass: PASS,
+            message: format!(
+                "a {}-D filter under the conv tiling — no reference form",
+                filter_ty.shape.raw().len()
+            ),
+        });
+    }
+    let input_sizes = ctx.value_type(input).shape.raw().to_vec();
+    let tables: Vec<ValueId> = ctx.op(op).operands[2..].to_vec();
+    let table_tys: Vec<crate::vpux::ir::types::NdType> =
+        tables.iter().map(|&v| ctx.value_type(v).clone()).collect();
+    apply_c_tiling(
+        ctx,
+        op,
+        out_c,
+        &|ctx, tile| {
+            // operand 0: the full activation (makeTile passthrough —
+            // the input tile is the whole input for a C-out tiling)
+            let input_v = make_tile(ctx, op, input, &tile.offsets.clone(), &input_sizes)?;
+            // operand 1: the filter, OC := tile C (:379-381)
+            let mut f_sizes = filter_ty.shape.raw().to_vec();
+            f_sizes[0] = tile.shape[out_c];
+            let mut f_offsets = vec![0i64; f_sizes.len()];
+            f_offsets[0] = tile.offsets[out_c];
+            let filter_v = make_tile(ctx, op, filter, &f_offsets, &f_sizes)?;
+            let mut operands = vec![input_v, filter_v];
+            // the trailing OC-indexed tables (weightsTable / scale /
+            // bias / zeroPoints — dim 0 is the OC index)
+            for (i, ty) in table_tys.iter().enumerate() {
+                let mut t_sizes = ty.shape.raw().to_vec();
+                if t_sizes.is_empty() {
+                    return Err(PassError {
+                        pass: PASS,
+                        message: "a scalar table operand under the conv \
+                                  tiling — no reference form"
+                            .to_string(),
+                    });
+                }
+                t_sizes[0] = tile.shape[out_c];
+                let mut t_offsets = vec![0i64; t_sizes.len()];
+                t_offsets[0] = tile.offsets[out_c];
+                operands.push(make_tile(ctx, op, tables[i], &t_offsets, &t_sizes)?);
+            }
+            Ok(operands)
+        },
+        &|ctx, clone, tile| {
+            // adjustAttrs: the rawFilterShape's OC follows the tile
+            let mut rfs = ctx
+                .get_attr(clone, "static_raw_filter_shape")
+                .and_then(|a| a.as_int_array().map(|a| a.to_vec()))
+                .unwrap_or_else(|| filter_ty.shape.raw().to_vec());
+            if !rfs.is_empty() {
+                rfs[0] = tile.shape[out_c];
+                ctx.set_attr(
+                    clone,
+                    "static_raw_filter_shape",
+                    crate::vpux::ir::Attribute::IntArray(rfs),
+                );
+            }
+        },
+    )
+}
+
+/// The NCE.Eltwise arm: backInferTileInfo's default — every operand
+/// takes the output tile's shape/offsets (the elementwise identity
+/// mapping).
+fn tile_nce_eltwise(ctx: &mut IrContext, op: OpId) -> Result<(), PassError> {
+    let operands = ctx.op(op).operands.clone();
+    let out_c = act_channel_dim(ctx.value_type(ctx.op(op).results[0]).shape.raw().len())?;
+    apply_c_tiling(
+        ctx,
+        op,
+        out_c,
+        &|ctx, tile| {
+            let mut ops = Vec::new();
+            for &v in &operands {
+                ops.push(make_tile(ctx, op, v, &tile.offsets, &tile.shape)?);
+            }
+            Ok(ops)
+        },
+        &|_ctx, _clone, _tile| {},
+    )
+}
+
+/// The second conversion's tiling (the EnsureNCEOpSizeRequirements
+/// rewrite, :215-307): an over-limit NCE op is tiled over the C dim.
+/// Only the two LLM firing classes are translated (NCE.Convolution /
+/// NCE.Eltwise); any other over-limit form errors loudly.
+fn tile_illegal_nce_op(ctx: &mut IrContext, op: OpId) -> Result<(), PassError> {
+    // the multi-result fused-reduce skip (:224-228)
+    if ctx.op(op).results.len() > 1 {
+        return Ok(());
+    }
+    let name = ctx.op(op).name.op.as_str();
+    let in_ty = ctx.value_type(ctx.op(op).operands[0]);
+    let out_ty = ctx.value_type(ctx.op(op).results[0]);
+    let in_shape = in_ty.shape.raw().to_vec();
+    let out_shape = out_ty.shape.raw().to_vec();
+    let in_c = act_channel_dim(in_shape.len())?;
+    let out_c = act_channel_dim(out_shape.len())?;
+    let mut in_thresholds = vec![VPU_DIMENSION_LIMIT; in_shape.len()];
+    let mut out_thresholds = vec![VPU_DIMENSION_LIMIT; out_shape.len()];
+    if matches!(
+        name,
+        "NCE.DepthConvolution" | "NCE.MaxPool" | "NCE.AveragePool"
+    ) {
+        in_thresholds[in_c] = i64::MAX;
+        out_thresholds[out_c] = i64::MAX;
+    }
+    let over_in = dims_over_limit(&in_shape, &in_thresholds);
+    let over_out = dims_over_limit(&out_shape, &out_thresholds);
+    if over_in.is_empty() && over_out.is_empty() {
+        return Ok(());
+    }
+    // the corpus firing form: the output C dim over its threshold (the
+    // input C may ride along — the Eltwise tiling slices it per tile,
+    // the elementwise identity; a conv's input is never sliced on C,
+    // so a conv with an over-limit input C stays loud)
+    let input_c_ok =
+        over_in.iter().all(|&d| d == in_c) && (name != "NCE.Convolution" || over_in.is_empty());
+    if over_out.len() == 1 && over_out[0] == out_c && input_c_ok {
+        return match name {
+            "NCE.Convolution" => tile_nce_convolution(ctx, op),
+            "NCE.Eltwise" => tile_nce_eltwise(ctx, op),
+            _ => Err(PassError {
+                pass: PASS,
+                message: format!(
+                    "VPU.{} at {:?} is over the output-size limit on C — \
+                     the op class has no translated tiling arm (no corpus \
+                     firing form; the LLM band fires only on NCE.Convolution \
+                     and NCE.Eltwise)",
+                    name,
+                    ctx.op(op).loc
+                ),
+            }),
+        };
+    }
+    Err(PassError {
+        pass: PASS,
+        message: format!(
+            "VPU.{} at {:?} fails the output-size legality on a non-C dim \
+             (or an input dim) — the spatial/input tiling arms of \
+             EnsureNCEOpSizeRequirements (applyTileStrategy over H/W/N, \
+             ensure_nce_ops_size_requirements.cpp:277-295) have no corpus \
+             firing form; the LLM band tiles only over C",
+            name,
+            ctx.op(op).loc
+        ),
+    })
 }
 
 /// The first conversion's legality (safeRunOnFunc :807-831):
@@ -232,22 +742,11 @@ impl Pass for EnsureNCEOpsSizeRequirementsPass {
                     continue;
                 }
                 if !output_ensurance_is_legal(ctx, op)? {
-                    return Err(PassError {
-                        pass: PASS,
-                        message: format!(
-                            "VPU.{} at {:?} fails the output-size legality \
-                             (a dim over VPU_DIMENSION_LIMIT = {}) — the \
-                             tiling rewrite (EnsureNCEOpSizeRequirements -> \
-                             applyTileStrategy, ensure_nce_ops_size_\
-                             requirements.cpp:215-307) is not translated \
-                             (the VPU.TilingStrategyAssignment gap owner); \
-                             no corpus NCE op reaches here (the corpus dims \
-                             are <= 128)",
-                            ctx.op(op).name.op,
-                            ctx.op(op).loc,
-                            VPU_DIMENSION_LIMIT
-                        ),
-                    });
+                    // MILE-24 — the tiling band: the over-limit op is
+                    // tiled by applyTileStrategy (the two LLM firing
+                    // classes translated; anything else errors loudly
+                    // inside)
+                    tile_illegal_nce_op(ctx, op)?;
                 }
             }
         }

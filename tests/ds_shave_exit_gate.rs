@@ -23,9 +23,12 @@
 //! Concats declined by the reference's own outliner), the member-6
 //! AFOL FIRING gate (MILE-23: AdjustForOptimizedLayers translated —
 //! +112 AffineReshapes, ds-afol-after.txt the target) and the
-//! WALK-BOUNDARY gate at the new stop, member 14
-//! EnsureNCEOpsSizeRequirements#1 (the tiling band;
-//! docs/data/census/ds-ense1-entry.txt, 15856 ops). Run with:
+//! WALK-BOUNDARY gate — MILE-24: the tiling band CROSSED (member 14
+//! tiles, the band members 15-37 pass) and the stop moved to member
+//! 38 TilingStrategyAssignment (the VPUNN strategy-search boundary);
+//! the exit census == docs/data/census/ds-ense2-entry.txt, the
+//! reference's band-exit census entering
+//! EnsureNCEOpsSizeRequirements#2 (17966 ops). Run with:
 //! `cargo test --test ds_shave_exit_gate --release -- --ignored`
 //! (skips when the DeepSeek genai golden is absent from the cache).
 
@@ -55,7 +58,7 @@ fn shave_exit_census_gate() {
     let shave_ref = manifest.join("docs/data/census/ds-shave-exit.txt");
     let dhw_ref = manifest.join("docs/data/census/ds-dhw-entry.txt");
     let afol_ref = manifest.join("docs/data/census/ds-afol-entry.txt");
-    let ense_ref = manifest.join("docs/data/census/ds-ense1-entry.txt");
+    let ense_ref = manifest.join("docs/data/census/ds-ense2-entry.txt");
     for r in [
         &ie_ref, &nce_ref, &shave_ref, &dhw_ref, &afol_ref, &ense_ref,
     ] {
@@ -141,23 +144,44 @@ fn shave_exit_census_gate() {
     // MILE-23: the walk boundary moved to member 14 — members 7-13
     // crossed (the absent-root no-ops + the member-10 canonicalizer
     // whose Reshape fold matches the reference: -5 Reshape, +1 AR,
-    // +1 ShapeCast), the stop at the TILING BAND (the FFN convs'
-    // 8960-dim OC over VPU_DIMENSION_LIMIT needs applyTileStrategy —
-    // the TilingStrategyAssignment gap owner), and the crossed
-    // prefix's exit census == the reference's own census entering
-    // EnsureNCEOpsSizeRequirements#1 (docs/data/census/
-    // ds-ense1-entry.txt, 15856 ops).
+    // +1 ShapeCast). MILE-24: member 14 CROSSED — THE TILING BAND
+    // (ensure_nce_ops_size_requirements.rs): the FFN convs' 17920-OC
+    // 3-way C tiling + the lm_head 151936-OC conv/Eltwise 19-way
+    // tiling land (applyTileStrategy: fillDividedTiles with the
+    // 16-alignment, makeTile, the reassembly Concat), the band's
+    // members 15-37 cross (OptimizeConcat#1's EliminateConcat, the
+    // SparsifyWeights firing, the band canonicalizer's const-tile
+    // folds + FuseConcatsWithDifferentAxes flattening, #2 and
+    // OptimizeConcat#2), and the walk stops at member 38
+    // TilingStrategyAssignment — the VPUNN strategy-search boundary
+    // (the embedding GatherDMA does not fit CMX untiled). The exit
+    // census == the reference's own census entering #2 (the band
+    // exit, docs/data/census/ds-ense2-entry.txt, 17966 ops — the
+    // SECOND section of the ds23-ense1-entry.ir probe).
     assert!(
-        stdout.contains("DHW walk STOP at member 14 'VPU.EnsureNCEOpsSizeRequirements#1'"),
-        "the walk no longer stops at member 14 EnsureNCEOpsSizeRequirements#1 \
-         (the tiling band) — if it crossed further, re-derive the boundary \
-         census gate at the new stop (the ORDER=BEFORE probe protocol)"
+        stdout.contains("[DHW 14] PASS VPU.EnsureNCEOpsSizeRequirements#1"),
+        "member 14 EnsureNCEOpsSizeRequirements#1 no longer passes — the \
+         tiling-band translation broke (the C-out tiling arms)"
+    );
+    assert!(
+        stdout.contains("census delta +3138 after 'VPU.EnsureNCEOpsSizeRequirements#1'"),
+        "the tiling band's firing form changed — the reference adds exactly \
+         +338 Concat / +690 NCE.Convolution / +18 NCE.Eltwise / +2092 Slice \
+         at member 14 (the FFN 3-way + lm_head 19-way C tilings)"
+    );
+    assert!(
+        stdout.contains("DHW walk STOP at member 38 'VPU.TilingStrategyAssignment'"),
+        "the walk no longer stops at member 38 TilingStrategyAssignment (the \
+         VPUNN strategy-search boundary beyond the band) — if it crossed \
+         further, re-derive the boundary census gate at the new stop (the \
+         ORDER=BEFORE probe protocol)"
     );
     assert!(
         stdout.contains("DHW-EXIT CENSUS GATE PASS"),
         "THE DHW-EXIT CENSUS GATE IS OPEN — the crossed prefix's exit \
-         census no longer matches docs/data/census/ds-ense1-entry.txt (the \
-         reference's census entering EnsureNCEOpsSizeRequirements#1, 15856 \
-         ops — the AFOL +112 ARs plus the member-10 canonicalizer fold)"
+         census no longer matches docs/data/census/ds-ense2-entry.txt (the \
+         reference's census entering EnsureNCEOpsSizeRequirements#2 — the \
+         band exit, 17966 ops: +690 tiled convs, +1381 const tiles, +19 \
+         Slices, +1 Concat, +1 GroupSparseTensor)"
     );
 }

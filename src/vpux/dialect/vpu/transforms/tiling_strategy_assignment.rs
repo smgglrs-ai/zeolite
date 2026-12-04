@@ -382,10 +382,11 @@ fn walk_declines(ctx: &IrContext) -> Result<(), PassError> {
                          and the strategy search (getHwLayerTilingStrategies\
                          WithCost over the VPUNN LayerCostModel, \
                          generate_tiling.cpp:157-170; enableVPUNNCostForTil\
-                         ing=true on NPU40XX) is not translated. No corpus \
-                         op reaches here (the dump-proven no-op: every \
-                         corpus entry's IR is byte-identical across the \
-                         whole tiling family)",
+                         ing=true on NPU40XX) is not translated. MILE-24: \
+                         the LLM graph is the first corpus entry to reach \
+                         this boundary (the tiling band's exit — the \
+                         embedding GatherDMA's buffers; the five small \
+                         corpus entries are still the dump-proven no-op)",
                         name.op,
                         ctx.op(op).loc,
                         "over-budget",

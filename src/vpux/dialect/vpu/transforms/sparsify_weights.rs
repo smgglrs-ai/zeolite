@@ -22,10 +22,14 @@
 //! - largeConstThreshold = 200 MB — only the multithreaded batching
 //!   set split (:343-398) reads it; irrelevant to the decision;
 //! - computeOpThreshold = 350: `fragmentationPossible = computeOpCount >
-//!   350 && enableWeightSwizzling` (:124-127) — every corpus network is
-//!   far under (m4: 1 NCE op, mnist-12: 5, zdec2: 17), so the whole
-//!   fragmentation-prevention config block (:129-143) is dead and the
-//!   fragmentation gates (:205-218) never fire;
+//!   350 && enableWeightSwizzling` (:124-127) — the five small corpus
+//!   networks are far under (m4: 1 NCE op, mnist-12: 5, zdec2: 17).
+//!   MILE-24: the LLM graph is the first entry OVER (computeOpCount
+//!   4352) — the fragmentation-prevention config block (:129-143) and
+//!   the gates (:205-218) are TRANSLATED (numTiles=1,
+//!   minWeightsSize=8192 — getAddressAlignmentForSwizzling(KEY_5,
+//!   NPU40XX)/4 — and smallOpThreshold=2560; the weight-bound
+//!   under-minWeightsSize skip);
 //! - autoPaddingIDU = false
 //!   (config::hasAutoPaddingIDU, config_option_utils.cpp:47-49 — the
 //!   option defaults false) ⇒ the IDU-autopad skip (:262-270) is dead;
@@ -116,18 +120,19 @@ impl Pass for SparsifyWeightsPass {
             })
             .count() as i64;
         let fragmentation_possible = compute_op_count > COMPUTE_OP_THRESHOLD;
-        if fragmentation_possible {
-            // The minWeightsSize/smallOpThreshold config (:129-143).
-            return Err(PassError {
-                pass: PASS,
-                message: format!(
-                    "computeOpCount {compute_op_count} > {COMPUTE_OP_THRESHOLD}: the \
-                     fragmentation-prevention config (numTiles/minWeightsSize/smallOpThreshold, \
-                     sparsify_weights.cpp:129-143) is not translated — no corpus network \
-                     reaches it"
-                ),
-            });
-        }
+        // The fragmentation-prevention config (:129-143) —
+        // MILE-24: the LLM graph is the first corpus entry where
+        // fragmentationPossible is TRUE (computeOpCount 4352 > 350,
+        // enableWeightSwizzling = true at the createSparsifyWeightsPass
+        // defaults). numTiles = the tile executor count (1 — the
+        // golden config's single NPU tile); minWeightsSize =
+        // getAddressAlignmentForSwizzling(SWIZZLING_KEY_5, NPU40XX) / 4
+        // = (16384 * 2) / 4 = 8192 (swizzling_utils.cpp:25-38 — the
+        // arch multiplier is 2 from NPU40XX up); smallOpThreshold =
+        // 2560 (the experimental number, :145).
+        let frag_num_tiles: i64 = 1;
+        let frag_min_weights_size: i64 = 8192;
+        let frag_small_op_threshold: i64 = 2560;
 
         // The candidate walk (:167-227) + the rewrite (:258-330), fused
         // over the ops in IR order (the DenseMap walk order only affects
@@ -142,7 +147,25 @@ impl Pass for SparsifyWeightsPass {
             let ops: Vec<OpId> = module.block(body).ops.clone();
             for op in ops {
                 let name = module.op(op).name.clone();
-                if name.dialect != "VPU" || !NCE_INTERFACE_OPS.contains(&name.op.as_str()) {
+                // :167-172 supportsSparseWeights — the SparseOpInterface
+                // bit SPARSE_WEIGHTS. The interface implementors on the
+                // NCE family (dpu.td: VPU_NCEConvolutionOp,
+                // NCEDepthConvolutionOp, NCECompressConvolutionOp,
+                // NCEMaxPoolOp, NCEAveragePoolOp, NCEEltwiseOp,
+                // NCEPermuteOp, NCEInterpolateOp); of those only
+                // NCE.Convolution's sparsitySupport carries
+                // SPARSE_WEIGHTS (nce_convolution.cpp:627-636,
+                // FULLY_SUPPORTED_SPARSITY_MODE; DepthConvolution and
+                // Eltwise return SPARSE_OUTPUTS only,
+                // nce_depth_convolution.cpp:573-582 / nce_eltwise.cpp
+                // :331-334; NCE.MatMul does not implement the
+                // interface). MILE-24: the LLM graph's 56 SDPA
+                // scale_query depthwise convs ([48,16,1,1] weights)
+                // are therefore NOT candidates — the reference's own
+                // decline (the dump carries exactly ONE
+                // GroupSparseTensor, the near-zero [128,128,1,1] f16
+                // subtract-reduction weights).
+                if name.dialect != "VPU" || name.op != "NCE.Convolution" {
                     continue;
                 }
                 // :220-223 — NCE.CompressConvolution uses the compressed
@@ -176,6 +199,29 @@ impl Pass for SparsifyWeightsPass {
                 if module.op(weights_op).name != OpName::new("const", "Declare") {
                     continue;
                 }
+                // :203-216 — the fragmentation gates: a WEIGHT-BOUND
+                // compute op (weights + activation over the small-op
+                // threshold, weights larger than the activation) whose
+                // per-tile weights fall under minWeightsSize is skipped
+                // (the swizzling-alignment fragmentation). getSizeInfo
+                // (:81-96) — the weights' total alloc size (the
+                // transform-chain maximum; the substrate's materialized
+                // const carries the FINAL window, the post-fold size)
+                // and input+output alloc sizes.
+                if fragmentation_possible && frag_num_tiles > 0 {
+                    let weights_size = module.value(weights).ty.total_alloc_size() as i64;
+                    let activation_size = (module.value_type(operands[0]).total_alloc_size()
+                        + module
+                            .value_type(module.op(op).results[0])
+                            .total_alloc_size()) as i64;
+                    if weights_size > frag_small_op_threshold
+                        && activation_size > frag_small_op_threshold
+                        && weights_size > activation_size
+                        && weights_size / frag_num_tiles <= frag_min_weights_size
+                    {
+                        continue;
+                    }
+                }
                 try_to_sparsify(module, op, weights_op)?;
             }
         }
@@ -183,9 +229,10 @@ impl Pass for SparsifyWeightsPass {
     }
 }
 
-/// The per-op rewrite (`tryToSparsify`, :258-330) minus the dead gates
-/// (module doc): the IDU-autopad skip (:262-270, autoPaddingIDU=false)
-/// and the fragmentation gates (:205-218).
+/// The per-op rewrite (`tryToSparsify`, :258-330) minus the dead gate
+/// (module doc: the IDU-autopad skip :262-270, autoPaddingIDU=false) —
+/// the fragmentation gates (:205-218) live in the candidate walk
+/// above (MILE-24).
 fn try_to_sparsify(ctx: &mut IrContext, nce_op: OpId, weights_op: OpId) -> Result<(), PassError> {
     let weights = ctx.op(nce_op).operands[1];
     let weights_ty = ctx.value(weights).ty.clone();
@@ -381,6 +428,39 @@ fn find_existing_grouped_view(ctx: &IrContext, weights_op: OpId) -> Option<Value
                     return Some(ctx.op(u.op).results[0]);
                 }
             }
+        }
+    }
+    // MILE-24: the reference's localReplacementCache is keyed by the
+    // Const::DeclareOp itself — and on the reference's IR the 28
+    // branches-concat convs share ONE CSE'd weights const (the IE
+    // mlir.cse product: the dump's single [128,128,1,1] #const.Concat
+    // const under all 28 convs), so ONE GroupSparseTensor serves them
+    // all. The substrate's const identity is finer — the materialized
+    // branch-concat consts are 28 distinct ops with identical bytes (a
+    // census-invisible divergence: every per-name row still matches).
+    // The cache key is therefore extended to the SEMANTIC const
+    // identity (result type + content bytes) — the reference's own CSE
+    // equivalence class.
+    let ty = ctx.value_type(result);
+    let bytes = const_content(ctx, weights_op);
+    let block = ctx.op(weights_op).block?;
+    for op in ctx.walk_block(block) {
+        if ctx.op(op).block.is_none() {
+            continue;
+        }
+        if ctx.op(op).name != OpName::new("VPU", "GroupSparseTensor") {
+            continue;
+        }
+        let Some(Attribute::Int { value, .. }) = ctx.get_attr(op, "sparsity_source") else {
+            continue;
+        };
+        let src = OpId(*value as u32);
+        if ctx.op(src).block.is_none() {
+            continue;
+        }
+        let src_result = ctx.op(src).results[0];
+        if ctx.value_type(src_result) == ty && const_content(ctx, src) == bytes {
+            return Some(ctx.op(op).results[0]);
         }
     }
     None

@@ -3326,15 +3326,26 @@ fn main() {
                         // walk's stop (the crossed prefix's exit) vs
                         // the reference's own census at the same
                         // member boundary (the ORDER=BEFORE probe at
-                        // the stopping member). MILE-23: the boundary
-                        // moved to member 14 — docs/data/census/
-                        // ds-ense1-entry.txt, the section entering
-                        // EnsureNCEOpsSizeRequirements#1, 15856 ops:
-                        // the AFOL +112 AffineReshapes (879) plus the
-                        // member-10 canonicalizer's Reshape fold
-                        // (-5 Reshape, +1 AR -> 880, +1 ShapeCast ->
-                        // 533) — the reference's own state at the
-                        // tiling-band stop.
+                        // the stopping member). MILE-24: the boundary
+                        // moved PAST the tiling band — the walk now
+                        // crosses members 14-37 (the band: the FFN
+                        // 17920-OC convs' 3-way C tiling, the lm_head
+                        // 151936-OC conv+Eltwise 19-way tiling,
+                        // OptimizeConcat#1's EliminateConcat, the
+                        // SparsifyWeights firing, the band canonicalizer's
+                        // const-tile folds + concat flattening, #2 and
+                        // OptimizeConcat#2) and stops at member 38
+                        // TilingStrategyAssignment (the VPUNN strategy
+                        // search — the embedding GatherDMA does not fit
+                        // CMX untiled). The gate now points at
+                        // docs/data/census/ds-ense2-entry.txt, the
+                        // SECOND section of the ds23-ense1-entry.ir
+                        // probe (the reference's census entering
+                        // EnsureNCEOpsSizeRequirements#2 — the band
+                        // exit), 17966 ops: the band products are the
+                        // +690 convs (336 x [5984,5984,5952] FFN tiles
+                        // + 19 lm_head tiles), +1381 const tiles, +19
+                        // Slices, +1 Concat, +1 GroupSparseTensor.
                         if let Ok(exit_ref) = std::env::var("ZEOLITE_DSIE_DHW_EXIT_CENSUS") {
                             let mut refc: std::collections::BTreeMap<String, u32> =
                                 std::collections::BTreeMap::new();

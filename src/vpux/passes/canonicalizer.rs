@@ -219,6 +219,14 @@ pub(crate) fn try_fold(ctx: &mut IrContext, op: OpId) -> Result<bool, String> {
             ("IE", "Multiply") => FoldKind::Multiply,
             ("IE", "ConvertLike") => FoldKind::ConvertLike,
             ("IE", "Slice") => FoldKind::Slice,
+            // VPU::SliceOp::fold (VPU/IR/ops/slice.cpp:149-161) — the
+            // same two arms as the IE twin (identity + the
+            // #const.SubView const half). MILE-24: the tiling band's
+            // makeTile products (the tiled convs' weights/weights-table
+            // Slices and EliminateConcat's full-coverage tile slices)
+            // fold here — the dump-pinned end state carries const tiles
+            // and direct tile feeds
+            ("VPU", "Slice") => FoldKind::Slice,
             ("IE", "ShapeCast") => FoldKind::ShapeCast,
             ("VPU", "ShapeCast") => FoldKind::VpuShapeCast,
             ("IE", "QuantizeCast") => FoldKind::QuantizeCast,
@@ -1790,7 +1798,14 @@ fn const_value_window(
             let ty = ctx.value(ctx.op(def).results[0]).ty.clone();
             match ctx.get_attr(def, "content_bytes") {
                 Some(Attribute::Bytes(b)) => Some((b.as_slice(), ty.elem_type)),
-                _ => None,
+                // MILE-24: the weights-table consts carry their window
+                // under "content" alone (create_tensor_from_table_data,
+                // nce_sparsity.rs:557 — the KG-table builder's
+                // convention); the tiling band's wtbl slices fold on it
+                _ => match ctx.get_attr(def, "content") {
+                    Some(Attribute::Bytes(b)) => Some((b.as_slice(), ty.elem_type)),
+                    _ => None,
+                },
             }
         }
     }
@@ -1932,84 +1947,119 @@ fn fold_const_slice(ctx: &mut IrContext, op: OpId) -> Option<ValueId> {
             strides[i] = strides[i + 1] * src_shape[i + 1];
         }
         let mut w = Vec::with_capacity(count as usize * width);
-        // PERF (the stage41-ds5 mile-5 walk): when the LAST dim is
-        // sliced in full, each outer index selects a CONTIGUOUS run of
-        // sizes[last] elements — gather runs (memcpy) instead of
-        // single elements. The decompression chain's 2968 per-group
-        // [OC,1,Gs] slices are exactly this shape (B's member-66 fold
-        // went from minutes to seconds).
-        let contiguous_tail = sizes.len() > 0
-            && sizes[sizes.len() - 1] == src_shape[src_shape.len() - 1]
-            && src_shape[src_shape.len() - 1] > 1;
-        if contiguous_tail {
-            // The run's bit geometry: a run for the outer multi-index I
-            // starts at element E = Σ (offsets[d]+I[d])·strides[d] and
-            // spans L = sizes[last] elements. BIT-EXACT for the packed
-            // sub-byte types too (si4: the [OC,1,Gs] group slices are
-            // Gs·4-bit = 64 B aligned blocks — the old element-indexed
-            // gather was byte-wrong for them; nobody read the garbage).
+        // OUTER-SLICE CONTIGUOUS WINDOW (MILE-24, the tiling band):
+        // every dim but the first sliced IN FULL at offset 0 — the
+        // selected elements form one contiguous range
+        // [offsets[0]*strides[0], (offsets[0]+sizes[0])*strides[0]).
+        // The reference's ContentAttr SubView works at the bit level
+        // (const/utils/transformations.cpp) — bit-exact here whenever
+        // the range's ends are byte-aligned (the band's ui4 weights
+        // tiles: sizes[0]*strides[0] is a multiple of 2 elements). The
+        // element-indexed gather below cannot express sub-byte widths
+        // (width == 0) — this is the only folding path for them.
+        let outer_contiguous = sizes.len() >= 1
+            && (1..sizes.len()).all(|d| offsets[d] == 0 && sizes[d] == src_shape[d])
+            && sizes[0] > 0;
+        let outer_window: Option<Vec<u8>> = if outer_contiguous {
             let bits = elem.bit_width() as i64;
-            let l = sizes[sizes.len() - 1];
-            if l * bits % 8 != 0 {
-                return None;
-            }
-            let run_bytes = (l * bits / 8) as usize;
-            let base_e: i64 = offsets
-                .iter()
-                .zip(strides.iter())
-                .map(|(&o, &s)| o * s)
-                .sum();
-            if base_e * bits % 8 != 0 {
-                return None;
-            }
-            let outer_sizes = &sizes[..sizes.len() - 1];
-            let mut idx = vec![0i64; outer_sizes.len()];
-            'runs: loop {
-                let e: i64 = base_e
-                    + idx
-                        .iter()
-                        .zip(strides.iter())
-                        .map(|(&i, &s)| i * s)
-                        .sum::<i64>();
-                if e < 0 || e * bits % 8 != 0 {
-                    return None;
+            let start = offsets[0] * strides[0];
+            let len = sizes[0] * strides[0];
+            if start >= 0 && (start * bits) % 8 == 0 && (len * bits) % 8 == 0 {
+                let sb = (start * bits / 8) as usize;
+                let lb = (len * bits / 8) as usize;
+                if sb + lb <= bytes.len() {
+                    Some(bytes[sb..sb + lb].to_vec())
+                } else {
+                    None
                 }
-                let start = (e * bits / 8) as usize;
-                if start + run_bytes > bytes.len() {
-                    return None;
-                }
-                w.extend_from_slice(&bytes[start..start + run_bytes]);
-                for d in (0..outer_sizes.len()).rev() {
-                    idx[d] += 1;
-                    if idx[d] < outer_sizes[d] {
-                        continue 'runs;
-                    }
-                    idx[d] = 0;
-                }
-                break;
+            } else {
+                None
             }
         } else {
-            let mut idx = vec![0i64; sizes.len()];
-            'outer: loop {
-                let linear: i64 = offsets
-                    .iter()
-                    .zip(idx.iter())
-                    .zip(strides.iter())
-                    .map(|((&o, &i), &s)| (o + i) * s)
-                    .sum();
-                if linear < 0 || (linear as usize + 1) * width > bytes.len() {
+            None
+        };
+        if let Some(ow) = outer_window {
+            w = ow;
+        } else {
+            // PERF (the stage41-ds5 mile-5 walk): when the LAST dim is
+            // sliced in full, each outer index selects a CONTIGUOUS run of
+            // sizes[last] elements — gather runs (memcpy) instead of
+            // single elements. The decompression chain's 2968 per-group
+            // [OC,1,Gs] slices are exactly this shape (B's member-66 fold
+            // went from minutes to seconds).
+            let contiguous_tail = sizes.len() > 0
+                && sizes[sizes.len() - 1] == src_shape[src_shape.len() - 1]
+                && src_shape[src_shape.len() - 1] > 1;
+            if contiguous_tail {
+                // The run's bit geometry: a run for the outer multi-index I
+                // starts at element E = Σ (offsets[d]+I[d])·strides[d] and
+                // spans L = sizes[last] elements. BIT-EXACT for the packed
+                // sub-byte types too (si4: the [OC,1,Gs] group slices are
+                // Gs·4-bit = 64 B aligned blocks — the old element-indexed
+                // gather was byte-wrong for them; nobody read the garbage).
+                let bits = elem.bit_width() as i64;
+                let l = sizes[sizes.len() - 1];
+                if l * bits % 8 != 0 {
                     return None;
                 }
-                let start = linear as usize * width;
-                w.extend_from_slice(&bytes[start..start + width]);
-                for d in (0..sizes.len()).rev() {
-                    idx[d] += 1;
-                    if idx[d] < sizes[d] {
-                        continue 'outer;
-                    }
-                    idx[d] = 0;
+                let run_bytes = (l * bits / 8) as usize;
+                let base_e: i64 = offsets
+                    .iter()
+                    .zip(strides.iter())
+                    .map(|(&o, &s)| o * s)
+                    .sum();
+                if base_e * bits % 8 != 0 {
+                    return None;
                 }
-                break;
+                let outer_sizes = &sizes[..sizes.len() - 1];
+                let mut idx = vec![0i64; outer_sizes.len()];
+                'runs: loop {
+                    let e: i64 = base_e
+                        + idx
+                            .iter()
+                            .zip(strides.iter())
+                            .map(|(&i, &s)| i * s)
+                            .sum::<i64>();
+                    if e < 0 || e * bits % 8 != 0 {
+                        return None;
+                    }
+                    let start = (e * bits / 8) as usize;
+                    if start + run_bytes > bytes.len() {
+                        return None;
+                    }
+                    w.extend_from_slice(&bytes[start..start + run_bytes]);
+                    for d in (0..outer_sizes.len()).rev() {
+                        idx[d] += 1;
+                        if idx[d] < outer_sizes[d] {
+                            continue 'runs;
+                        }
+                        idx[d] = 0;
+                    }
+                    break;
+                }
+            } else {
+                let mut idx = vec![0i64; sizes.len()];
+                'outer: loop {
+                    let linear: i64 = offsets
+                        .iter()
+                        .zip(idx.iter())
+                        .zip(strides.iter())
+                        .map(|((&o, &i), &s)| (o + i) * s)
+                        .sum();
+                    if linear < 0 || (linear as usize + 1) * width > bytes.len() {
+                        return None;
+                    }
+                    let start = linear as usize * width;
+                    w.extend_from_slice(&bytes[start..start + width]);
+                    for d in (0..sizes.len()).rev() {
+                        idx[d] += 1;
+                        if idx[d] < sizes[d] {
+                            continue 'outer;
+                        }
+                        idx[d] = 0;
+                    }
+                    break;
+                }
             }
         }
         w
@@ -5621,6 +5671,277 @@ impl RewritePattern for FuseConcat {
     }
 }
 
+/// VPU::ConcatOp::getCanonicalizationPatterns' FuseConcat twin
+/// (VPU/IR/ops/concat.cpp:495-553, registered :795-798, second) — the
+/// same-axis splice over the VPU form. MILE-24 (the tiling band): the
+/// band's canonicalizer slot runs it next to
+/// VpuFuseConcatsWithDifferentAxes — the FFN tiles' C-axis Concats
+/// under the 12-way layer Concats flatten THERE (different axes), so
+/// this same-axis arm declines on the band's products.
+pub struct VpuFuseConcat;
+impl RewritePattern for VpuFuseConcat {
+    fn name(&self) -> &'static str {
+        "VpuFuseConcat"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/VPU/IR/ops/concat.cpp:495-553 (registered :795-798, second)"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(OpName::new("VPU", "Concat"))
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
+        if rw.ctx.get_attr(op, "per_axis").is_some() {
+            return Ok(false);
+        }
+        let out_shape = rw
+            .ctx
+            .value(rw.ctx.op(op).results[0])
+            .ty
+            .shape
+            .raw()
+            .to_vec();
+        let axis_set = get_concat_axes_from_offsets(rw.ctx, op)?;
+        if axis_set.len() != 1 {
+            return Ok(false);
+        }
+        let axis = axis_set[0];
+        // getAllInputOp (:518-538) — splice same-axis sub-concats
+        let mut fuse_inputs: Vec<ValueId> = Vec::new();
+        for &v in &rw.ctx.op(op).operands {
+            if let Some(prod) = rw.ctx.defining_op(v) {
+                if rw.ctx.op(prod).name == OpName::new("VPU", "Concat")
+                    && rw.ctx.get_attr(prod, "static_offsets").is_some()
+                {
+                    let sub_axes = get_concat_axes_from_offsets(rw.ctx, prod)?;
+                    if sub_axes.len() == 1 && sub_axes[0] == axis {
+                        fuse_inputs.extend(rw.ctx.op(prod).operands.iter().copied());
+                        continue;
+                    }
+                }
+            }
+            fuse_inputs.push(v);
+        }
+        if fuse_inputs.len() <= rw.ctx.op(op).operands.len() {
+            return Ok(false);
+        }
+        // :549-553 — replaceOpWithNewOp<ConcatOp>(fuseInputs, axis):
+        // the axis builder's offsets are the running sums
+        // (inferConcatOffsets, concat_utils.cpp:98-110 — what the
+        // per_axis form nets to after ConvertPerAxisToOffsets)
+        let out_ty = rw.ctx.value(rw.ctx.op(op).results[0]).ty.clone();
+        let new = rw.create_before(
+            op,
+            OpName::new("VPU", "Concat"),
+            fuse_inputs.clone(),
+            vec![out_ty],
+        );
+        rw.ctx.op_mut(new).loc = rw.ctx.op(op).loc.clone();
+        let input_shapes: Vec<Vec<i64>> = fuse_inputs
+            .iter()
+            .map(|&v| rw.ctx.value(v).ty.shape.raw().to_vec())
+            .collect();
+        let offsets = crate::vpux::dialect::ie::infer_concat_offsets(&input_shapes, axis);
+        let flat: Vec<i64> = offsets.iter().flatten().copied().collect();
+        rw.ctx
+            .set_attr(new, "static_offsets", Attribute::IntArray(flat));
+        let res = rw.ctx.op(new).results[0];
+        rw.replace_op(op, &[res]);
+        Ok(true)
+    }
+}
+
+/// VPU::ConcatOp::getCanonicalizationPatterns'
+/// FuseConcatsWithDifferentAxes (VPU/IR/ops/concat.cpp:555-790,
+/// registered :795-798, third). THE MILE-24 TILING-BAND FLATTENER: the
+/// FFN conv tiles' per-conv C-axis Concats (applyTileStrategy's
+/// reassembly products) feed the pre-existing 12-way layer Concats —
+/// this pattern splices the tile Concats flat into them (the
+/// recalcuated offsets = the outer row + the producer's rows), the
+/// dead inner Concats erased by the local DCE. The dump-pinned end
+/// state: the layer Concat carries 36 direct tile operands.
+pub struct VpuFuseConcatsWithDifferentAxes;
+impl RewritePattern for VpuFuseConcatsWithDifferentAxes {
+    fn name(&self) -> &'static str {
+        "VpuFuseConcatsWithDifferentAxes"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/VPU/IR/ops/concat.cpp:555-790 (registered :795-798, third)"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(OpName::new("VPU", "Concat"))
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
+        if rw.ctx.get_attr(op, "per_axis").is_some() {
+            return Ok(false);
+        }
+        let out_shape = rw
+            .ctx
+            .value(rw.ctx.op(op).results[0])
+            .ty
+            .shape
+            .raw()
+            .to_vec();
+        let rank = out_shape.len();
+        // :684-686 — strided concats decline
+        if rw.ctx.get_attr(op, "strides").is_some() {
+            return Ok(false);
+        }
+        let Some(offset_rows) = rw
+            .ctx
+            .get_attr(op, "static_offsets")
+            .and_then(|a| a.as_int_array().map(|a| a.to_vec()))
+            .map(|flat| {
+                flat.chunks(rank)
+                    .map(|r| r.to_vec())
+                    .collect::<Vec<Vec<i64>>>()
+            })
+        else {
+            return Ok(false);
+        };
+        let operands = rw.ctx.op(op).operands.clone();
+        // hasConcatProducer (:574-618): the input's producer is a
+        // static_offsets VPU.Concat whose consumers are ALL
+        // Concat/Slice (the E#75133 guard — fusing a multi-consumer
+        // concat breaks scheduling)
+        let has_concat_producer = |ctx: &IrContext, v: ValueId| -> bool {
+            let Some(prod) = rw.ctx.defining_op(v) else {
+                return false;
+            };
+            if rw.ctx.op(prod).name != OpName::new("VPU", "Concat")
+                || rw.ctx.get_attr(prod, "static_offsets").is_none()
+            {
+                return false;
+            }
+            let consumers: Vec<OpId> = rw.ctx.value(v).uses.iter().map(|u| u.op).collect();
+            consumers.iter().all(|&c| {
+                rw.ctx.op(c).name == OpName::new("VPU", "Concat") || {
+                    // isSliceNotOnOuterMostDim (:594-611)
+                    if rw.ctx.op(c).name != OpName::new("VPU", "Slice") {
+                        return false;
+                    }
+                    if rw
+                        .ctx
+                        .value(rw.ctx.op(c).results[0])
+                        .uses
+                        .iter()
+                        .any(|u| rw.ctx.op(u.op).name == OpName::new("VPU", "Concat"))
+                    {
+                        return false;
+                    }
+                    let in_shape = rw
+                        .ctx
+                        .value_type(rw.ctx.op(c).operands[0])
+                        .shape
+                        .raw()
+                        .to_vec();
+                    let out_shape = rw
+                        .ctx
+                        .value_type(rw.ctx.op(c).results[0])
+                        .shape
+                        .raw()
+                        .to_vec();
+                    let order = rw
+                        .ctx
+                        .value_type(rw.ctx.op(c).operands[0])
+                        .order
+                        .to_permutation();
+                    // getHighestNonTrivialDim: the outermost layout dim
+                    // (major-to-min permutation) with size > 1
+                    let highest = order.iter().find_map(|&d| {
+                        if in_shape[d.ind() as usize] > 1 {
+                            Some(d.ind() as usize)
+                        } else {
+                            None
+                        }
+                    });
+                    let Some(highest) = highest else {
+                        return false;
+                    };
+                    // the sliced dims (shape differs) not all on the
+                    // outermost dim
+                    (0..in_shape.len()).any(|d| in_shape[d] != out_shape[d] && d != highest)
+                }
+            })
+        };
+        if !operands.iter().any(|&v| has_concat_producer(rw.ctx, v)) {
+            return Ok(false);
+        }
+        // :735-752 isSlicedForNceOrSwOp — the cmx-concat preservation
+        // guard. A producer with NCE/SW inputs AND multiple branches
+        // AND all-slice-users would keep its fusion; the multi-branch
+        // arm needs the cluster tiling schemes (untranslated) — the
+        // band's producers are single-use (hasMultiBranches false),
+        // and any OTHER form errors loudly
+        for &v in &operands {
+            if !has_concat_producer(rw.ctx, v) {
+                continue;
+            }
+            let prod = rw.ctx.defining_op(v).unwrap();
+            let has_nce_or_sw_input = rw.ctx.op(prod).operands.iter().any(|&i| {
+                rw.ctx.defining_op(i)
+                    .map(|d| {
+                        rw.ctx.op(d).name.dialect == "VPU"
+                            && (rw.ctx.op(d).name.op.starts_with("NCE.")
+                                || crate::vpux::dialect::vpu::transforms::pipelines::NCE_INTERFACE_OPS.contains(&rw.ctx.op(d).name.op.as_str()))
+                    })
+                    .unwrap_or(false)
+            });
+            // hasMultiBranches (generate_tiling.cpp:262-282): not one
+            // result, or multiple users
+            let multi_branch = rw.ctx.op(prod).results.len() != 1
+                || rw.ctx.value(rw.ctx.op(prod).results[0]).uses.len() > 1;
+            if has_nce_or_sw_input && multi_branch {
+                return Err(format!(
+                    "FuseConcatsWithDifferentAxes' cmx-concat guard \
+                     (concat.cpp:735-752) — the multi-branch producer at \
+                     {:?} needs the cluster tiling schemes \
+                     (getActivationTensorNumTiles et al.) that are not \
+                     translated (no corpus firing form)",
+                    rw.ctx.op(prod).loc
+                ));
+            }
+        }
+        // flattenInputs (:620-632) + recalculateOffsets (:656-673)
+        let mut new_inputs: Vec<ValueId> = Vec::new();
+        let mut new_offsets: Vec<Vec<i64>> = Vec::new();
+        for (&v, row) in operands.iter().zip(offset_rows.iter()) {
+            if has_concat_producer(rw.ctx, v) {
+                let prod = rw.ctx.defining_op(v).unwrap();
+                let prod_flat = rw
+                    .ctx
+                    .get_attr(prod, "static_offsets")
+                    .and_then(|a| a.as_int_array().map(|a| a.to_vec()))
+                    .unwrap_or_default();
+                for p_row in prod_flat.chunks(rank) {
+                    if p_row.len() != rank {
+                        return Ok(false);
+                    }
+                    let shifted: Vec<i64> =
+                        p_row.iter().zip(row.iter()).map(|(&p, &o)| p + o).collect();
+                    new_offsets.push(shifted);
+                }
+                new_inputs.extend(rw.ctx.op(prod).operands.iter().copied());
+            } else {
+                new_offsets.push(row.clone());
+                new_inputs.push(v);
+            }
+        }
+        if new_inputs.len() <= operands.len() {
+            return Ok(false);
+        }
+        // :776-783 — ConcatOp::create(outType, newInputs, newOffsets)
+        let out_ty = rw.ctx.value(rw.ctx.op(op).results[0]).ty.clone();
+        let new = rw.create_before(op, OpName::new("VPU", "Concat"), new_inputs, vec![out_ty]);
+        rw.ctx.op_mut(new).loc = rw.ctx.op(op).loc.clone();
+        let flat: Vec<i64> = new_offsets.iter().flatten().copied().collect();
+        rw.ctx
+            .set_attr(new, "static_offsets", Attribute::IntArray(flat));
+        let res = rw.ctx.op(new).results[0];
+        rw.replace_op(op, &[res]);
+        Ok(true)
+    }
+}
+
 /// concat.cpp:509-556 `doSlicesRepresentFullParent` — the slice group
 /// exactly tiles the parent: every offset is 0-or-the-running-size, at
 /// most one offset value exceeds 1, every slice cuts the single axis,
@@ -6173,6 +6494,16 @@ impl Pass for CanonicalizerPass {
             set.add(Box::new(FuseConcat));
             set.add(Box::new(FuseSliceConcat));
             set.add(Box::new(FuseConstConcat));
+            // VPU::ConcatOp::getCanonicalizationPatterns
+            // (VPU/IR/ops/concat.cpp:795-798) — the VPU twins. MILE-24
+            // (the tiling band): the FFN conv tiles' reassembly
+            // Concats flatten into the pre-existing 12-way layer
+            // Concats here (FuseConcatsWithDifferentAxes — the
+            // different-axes splice; the dump-pinned end state carries
+            // the 36 direct tile operands), the same-axis arm
+            // declining on them
+            set.add(Box::new(VpuFuseConcat));
+            set.add(Box::new(VpuFuseConcatsWithDifferentAxes));
             // IE.AffineReshapeOp::getCanonicalizationPatterns
             // (affine_reshape.cpp:245-248) — FuseAffineReshapes +
             // FuseWithReshape, the zdec5 res-chain owner (the q-head

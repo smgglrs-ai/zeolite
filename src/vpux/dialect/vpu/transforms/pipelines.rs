@@ -291,6 +291,54 @@ impl Pass for EnsureNCEOpsSizeRequirementsSlot2 {
     }
 }
 
+/// NPU40XX/dialect/VPU/transforms/pipelines.cpp:134-137 — OptimizeConcat#1
+/// (optimizeOnlyOuterConcat=false), the first slot.
+pub struct OptimizeConcatSlot1;
+
+impl Pass for OptimizeConcatSlot1 {
+    fn name(&self) -> &'static str {
+        "VPU.OptimizeConcat#1"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/VPU/transforms/pipelines.cpp:134-137 -> optimize_concat.cpp:702-742"
+    }
+    fn run(&mut self, ctx: &mut IrContext, pc: &PassContext) -> Result<(), PassError> {
+        crate::vpux::dialect::vpu::transforms::optimize_concat::OptimizeConcatPass.run(ctx, pc)
+    }
+}
+
+/// NPU40XX/dialect/VPU/transforms/pipelines.cpp:41 — OptimizeConcat#2
+/// (optimizeOnlyOuterConcat=false), the NPU40XX incremental slot.
+pub struct OptimizeConcatSlot2;
+
+impl Pass for OptimizeConcatSlot2 {
+    fn name(&self) -> &'static str {
+        "VPU.OptimizeConcat#2"
+    }
+    fn reference(&self) -> &'static str {
+        "NPU40XX/dialect/VPU/transforms/pipelines.cpp:41 -> optimize_concat.cpp:702-742"
+    }
+    fn run(&mut self, ctx: &mut IrContext, pc: &PassContext) -> Result<(), PassError> {
+        crate::vpux::dialect::vpu::transforms::optimize_concat::OptimizeConcatPass.run(ctx, pc)
+    }
+}
+
+/// NPU40XX/dialect/VPU/transforms/pipelines.cpp:163 — OptimizeConcat#3
+/// (optimizeOnlyOuterConcat=false), the nested tail slot.
+pub struct OptimizeConcatSlot3;
+
+impl Pass for OptimizeConcatSlot3 {
+    fn name(&self) -> &'static str {
+        "VPU.OptimizeConcat#3"
+    }
+    fn reference(&self) -> &'static str {
+        "NPU40XX/dialect/VPU/transforms/pipelines.cpp:163 -> optimize_concat.cpp:702-742"
+    }
+    fn run(&mut self, ctx: &mut IrContext, pc: &PassContext) -> Result<(), PassError> {
+        crate::vpux::dialect::vpu::transforms::optimize_concat::OptimizeConcatPass.run(ctx, pc)
+    }
+}
+
 /// The `mlir::createCanonicalizerPass` slots of this pipeline run over
 /// VPU-dialect IR. The substrate canonicalizer
 /// ([`CanonicalizerPass`], wave 4) carries the IE fold hooks; the VPU
@@ -903,11 +951,14 @@ pub fn build_vpu_default_hw_pipeline_40xx() -> Vec<VpuEntry> {
     // is 5010/6010-only); DUMP-PROVEN no-op on mnist-12 AND zdec2 at
     // BOTH occurrences
     v.push(VpuEntry::Pass(Box::new(EnsureNCEOpsSizeRequirementsSlot1)));
-    v.push(noop(
-        "VPU.OptimizeConcat#1",
-        "dialect/VPU/transforms/passes/optimize_concat.cpp (752 l) — VPU.ConcatOp",
-        NoOpCondition::AbsentOp("VPU", "Concat"),
-    ));
+    // :134-137 — OptimizeConcat#1 (optimizeOnlyOuterConcat=false).
+    // MILE-24 (the tiling band): TRANSLATED (optimize_concat.rs) —
+    // EliminateConcat fires on the band's products (the lm_head conv's
+    // reassembly Concat, its users the tiled Eltwise's covering
+    // slices — rewritten onto the conv tiles directly, the Concat
+    // dead); the other three patterns decline on every corpus entry
+    // (their firing roots error loudly)
+    v.push(VpuEntry::Pass(Box::new(OptimizeConcatSlot1)));
     // :137 — enableWeightsSparsity = true: buildWeightsSparsityPipeline
     // (dialect/VPU/transforms/pipelines.cpp:125-133) — TRANSLATED: the
     // per-OC compression decision + the GroupSparseTensor form (the
@@ -1014,11 +1065,10 @@ pub fn build_vpu_default_hw_pipeline_40xx() -> Vec<VpuEntry> {
     // ensurance false here) — TRANSLATED (the same legality; the flag
     // only gates the VPU.Dequantize-filter skip, no corpus producer)
     v.push(VpuEntry::Pass(Box::new(EnsureNCEOpsSizeRequirementsSlot2)));
-    v.push(noop(
-        "VPU.OptimizeConcat#2",
-        "NPU40XX/dialect/VPU/transforms/pipelines.cpp:41 — VPU.ConcatOp",
-        NoOpCondition::AbsentOp("VPU", "Concat"),
-    ));
+    // NPU40XX :41 — OptimizeConcat#2 (optimizeOnlyOuterConcat=false),
+    // the translated pass (the same pattern set; declines on the
+    // post-#1 fixed point)
+    v.push(VpuEntry::Pass(Box::new(OptimizeConcatSlot2)));
     // ---- buildTilingPipeline (dialect/VPU/transforms/pipelines.cpp:171-227) ----
     v.push(noop(
         "VPU.FlashSDPATiling",
@@ -1186,11 +1236,8 @@ pub fn build_vpu_default_hw_pipeline_40xx() -> Vec<VpuEntry> {
         "dialect/VPU/transforms/passes/optimize_shared_input_copy_for_concat.cpp:87 — VPU.ConcatOp",
         NoOpCondition::AbsentOp("VPU", "Concat"),
     ));
-    v.push(noop(
-        "VPU.OptimizeConcat#3",
-        "NPU40XX/dialect/VPU/transforms/pipelines.cpp:163 — VPU.ConcatOp",
-        NoOpCondition::AbsentOp("VPU", "Concat"),
-    ));
+    // NPU40XX :163 — the translated pass (the same pattern set)
+    v.push(VpuEntry::Pass(Box::new(OptimizeConcatSlot3)));
     v.push(canon()); // :164
     v.push(noop(
         "VPU.CMXConcat",
