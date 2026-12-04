@@ -18,7 +18,14 @@
 //! the reference's census at the section entering
 //! ConcatRepeatingBlocksOutlining — the LowerIE2VPU exit IS the
 //! DefaultHW entry; 15741 ops, the 56 marshalling MemPermutes folded
-//! to PermuteCasts by the reference's canonicalizer). Run with:
+//! to PermuteCasts by the reference's canonicalizer). MILE-22 adds
+//! the WALK assertions: the CRBO decline gate (member 2 — the 170
+//! Concats declined by the reference's own outliner), the walk stop
+//! at member 6 (AdjustForOptimizedLayers — the next-mile owner) and
+//! the WALK-BOUNDARY gate (docs/data/census/ds-afol-entry.txt, the
+//! reference's census entering member 6: 15747 ops, the two Gathers'
+//! GatherDMA conversion with the const indices chain folded into the
+//! const). Run with:
 //! `cargo test --test ds_shave_exit_gate --release -- --ignored`
 //! (skips when the DeepSeek genai golden is absent from the cache).
 
@@ -47,7 +54,8 @@ fn shave_exit_census_gate() {
     let nce_ref = manifest.join("docs/data/census/ds-nce-exit.txt");
     let shave_ref = manifest.join("docs/data/census/ds-shave-exit.txt");
     let dhw_ref = manifest.join("docs/data/census/ds-dhw-entry.txt");
-    for r in [&ie_ref, &nce_ref, &shave_ref, &dhw_ref] {
+    let afol_ref = manifest.join("docs/data/census/ds-afol-entry.txt");
+    for r in [&ie_ref, &nce_ref, &shave_ref, &dhw_ref, &afol_ref] {
         assert!(
             r.is_file(),
             "the committed reference census is missing: {r:?}"
@@ -66,6 +74,8 @@ fn shave_exit_census_gate() {
         .env("ZEOLITE_DSIE_NCE_CENSUS", &nce_ref)
         .env("ZEOLITE_DSIE_SHAVE_CENSUS", &shave_ref)
         .env("ZEOLITE_DSIE_DHW_CENSUS", &dhw_ref)
+        .env("ZEOLITE_DSIE_DHW_WALK", "1")
+        .env("ZEOLITE_DSIE_DHW_EXIT_CENSUS", &afol_ref)
         .output()
         .expect("spawn the dsie walk");
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -95,5 +105,32 @@ fn shave_exit_census_gate() {
          (the LowerIE2VPU exit = the DefaultHW entry) no longer matches \
          docs/data/census/ds-dhw-entry.txt (the reference's census entering \
          ConcatRepeatingBlocksOutlining, 15741 ops)"
+    );
+    // MILE-22: the CRBO decline gate holds on the LLM graph (the 170
+    // Concats all declined — the reference's own member no-op,
+    // dump-pinned ds21-crbo-after.ir) and the walk crosses it.
+    assert!(
+        stdout.contains("[DHW  2] PASS VPU.ConcatRepeatingBlocksOutlining"),
+        "THE CRBO DECLINE GATE IS OPEN — member 2 no longer passes (the \
+         no-op predicate broke: a Concat's repeating input branches would \
+         be outlined — concat_repeating_blocks_outlining.rs)"
+    );
+    // MILE-22: the walk boundary — members 0-5 crossed, the stop at
+    // member 6 (AdjustForOptimizedLayers, the next-mile owner), and
+    // the crossed prefix's exit census == the reference's own census
+    // entering member 6 (docs/data/census/ds-afol-entry.txt, 15747
+    // ops — the GatherDMA conversion with the const indices chain
+    // folded into the const).
+    assert!(
+        stdout.contains("DHW walk STOP at member 6 'VPU.AdjustForOptimizedLayers'"),
+        "the walk no longer stops at member 6 AdjustForOptimizedLayers — \
+         if it crossed further, re-derive the boundary census gate at the \
+         new stop (the ORDER=BEFORE probe protocol)"
+    );
+    assert!(
+        stdout.contains("DHW-EXIT CENSUS GATE PASS"),
+        "THE DHW-EXIT CENSUS GATE IS OPEN — the crossed prefix's exit \
+         census no longer matches docs/data/census/ds-afol-entry.txt (the \
+         reference's census entering AdjustForOptimizedLayers, 15747 ops)"
     );
 }

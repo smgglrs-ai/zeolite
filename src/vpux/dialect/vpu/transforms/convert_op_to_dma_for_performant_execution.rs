@@ -302,10 +302,16 @@ fn loc_of(ctx: &IrContext, op: OpId, suffix: &str) -> String {
     crate::vpux::dialect::ie::take_op_loc(ctx, op, suffix)
 }
 
-/// `builder.createOrFold<VPU::ReshapeOp>` — VPU::ReshapeOp::fold
-/// (reshape.cpp:39-46) only folds const-fed ContentAttr inputs, so the
-/// dynamic-input reshaapes are plain creates (the reference's own
-/// output form keeps even the IDENTITY output reshape).
+/// `builder.createOrFold<VPU::ReshapeOp>` — the REAL createOrFold
+/// semantics (mile-22, the LLM-graph divergence owner): a const-fed
+/// Reshape FOLDS (`VPU::ReshapeOp::fold`, reshape.cpp:39-46 —
+/// `ContentAttr.transform().reshape(...)`), materializing a NEW
+/// const.Declare whose type carries the new shape; the single-use
+/// source const is cleaned up with it (the dump-pinned form:
+/// ds22-afol-entry.ir's folded indices const REPLACES the source
+/// `index2FAdd` const, net const count 0). Dynamic-input reshapes
+/// are plain creates (the reference's own output form keeps even the
+/// IDENTITY output reshape).
 fn create_vpu_reshape(
     ctx: &mut IrContext,
     anchor: OpId,
@@ -313,6 +319,9 @@ fn create_vpu_reshape(
     new_shape: &[i64],
     suffix: &str,
 ) -> ValueId {
+    if let Some(v) = try_fold_const_reshape(ctx, anchor, input, new_shape) {
+        return v;
+    }
     let in_ty = ctx.value_type(input).clone();
     let out_ty = NdType::new(
         Shape(new_shape.to_vec()),
@@ -337,10 +346,33 @@ fn create_vpu_reshape(
     ctx.op(op).results[0]
 }
 
-/// `rewriter.createOrFold<VPU::ConvertOp>` — the dstElemType carrier
-/// (the substrate attr spelling follows create_or_fold_convert's
-/// "dst_elem_type" convention; no const-fold path — the corpus
-/// indices are dynamic).
+/// The folded arm of `createOrFold<VPU::ReshapeOp>` — a reshape of
+/// const content is pure metadata (the byte window is unchanged;
+/// ContentAttr's Reshape transform).
+fn try_fold_const_reshape(
+    ctx: &mut IrContext,
+    anchor: OpId,
+    input: ValueId,
+    new_shape: &[i64],
+) -> Option<ValueId> {
+    let (decl, bytes) = const_decl_content(ctx, input)?;
+    let in_ty = ctx.value_type(input).clone();
+    let out_ty = NdType::new(
+        Shape(new_shape.to_vec()),
+        DimsOrder::from_num_dims(new_shape.len()),
+        in_ty.elem_type,
+        in_ty.mem_kind,
+    );
+    Some(materialize_folded_const(ctx, anchor, decl, out_ty, bytes))
+}
+
+/// `builder.createOrFold<VPU::ConvertOp>` — the dstElemType carrier
+/// with the const-fold arm (`VPU::ConvertOp::fold`, convert.cpp:16-26
+/// — `attr.transform().castElemType(dst)`): a const-fed Convert
+/// re-encodes the content bytes at the destination element class and
+/// materializes a NEW const.Declare (the LLM graph's i64 indices
+/// const — the dump's `[#const.CastElemType<i64>]` form). Dynamic
+/// operands take the real op.
 fn create_vpu_convert(
     ctx: &mut IrContext,
     anchor: OpId,
@@ -348,6 +380,9 @@ fn create_vpu_convert(
     dst: ElemType,
     suffix: &str,
 ) -> ValueId {
+    if let Some(v) = try_fold_const_convert(ctx, anchor, input, dst) {
+        return v;
+    }
     let in_ty = ctx.value_type(input).clone();
     let out_ty = NdType::new(in_ty.shape.clone(), in_ty.order, dst, in_ty.mem_kind);
     let loc = if suffix.is_empty() {
@@ -369,6 +404,173 @@ fn create_vpu_convert(
         crate::vpux::ir::Attribute::Str(dst.name().to_string()),
     );
     ctx.op(op).results[0]
+}
+
+/// The folded arm of `createOrFold<VPU::ConvertOp>` — the byte-level
+/// CastElemType. Integer classes re-encode through i64 values, f32
+/// and f64 through f64; the byte-exact classes and the forms this
+/// substrate cannot re-encode (sub-byte packed, f16/bf16) fall back
+/// to the real Convert op (a recorded divergence — no such form fires
+/// today: the corpus indices are dynamic, the LLM graph's are si32).
+fn try_fold_const_convert(
+    ctx: &mut IrContext,
+    anchor: OpId,
+    input: ValueId,
+    dst: ElemType,
+) -> Option<ValueId> {
+    let (decl, bytes) = const_decl_content(ctx, input)?;
+    let in_ty = ctx.value_type(input).clone();
+    let src = in_ty.elem_type;
+    let new_bytes = reencode_const_bytes(&bytes, src, dst)?;
+    let out_ty = NdType::new(in_ty.shape.clone(), in_ty.order, dst, in_ty.mem_kind);
+    Some(materialize_folded_const(ctx, anchor, decl, out_ty, new_bytes))
+}
+
+/// The const operand of a fold: a const.Declare with readable content
+/// bytes (the substrate's `content_bytes` window — the storage-class
+/// bytes of the result type).
+fn const_decl_content(ctx: &IrContext, input: ValueId) -> Option<(OpId, Vec<u8>)> {
+    let decl = ctx.defining_op(input)?;
+    if ctx.op(decl).name != OpName::new("const", "Declare") {
+        return None;
+    }
+    let bytes = match ctx.get_attr(decl, "content_bytes") {
+        Some(crate::vpux::ir::Attribute::Bytes(b)) => b.clone(),
+        _ => match ctx.get_attr(decl, "content") {
+            Some(crate::vpux::ir::Attribute::Bytes(b)) => b.clone(),
+            _ => return None,
+        },
+    };
+    Some((decl, bytes))
+}
+
+/// Materialize the folded constant: the new const.Declare takes the
+/// transformed type + bytes. Both the source and the product join the
+/// pass's fold chain — the pass-end sweep erases the members with no
+/// remaining use (the dump-pinned form: ds22-afol-entry.ir's folded
+/// indices const REPLACES the single-use source `index2FAdd` const
+/// and every intermediate fold product, net const count 0; the
+/// reference's own createOrFold chain nets the same IR — the exact
+/// internal erase path is not recoverable black-box, the AFTER dump
+/// is the contract).
+fn materialize_folded_const(
+    ctx: &mut IrContext,
+    anchor: OpId,
+    source: OpId,
+    ty: NdType,
+    bytes: Vec<u8>,
+) -> ValueId {
+    let loc = ctx.op(source).loc.clone().unwrap_or_default();
+    let new = crate::vpux::ir::create_op_at(
+        ctx,
+        OpName::new("const", "Declare"),
+        vec![],
+        vec![ty],
+        Some(loc),
+        crate::vpux::ir::InsertPos::Before(anchor),
+    );
+    ctx.set_attr(
+        new,
+        "content_bytes",
+        crate::vpux::ir::Attribute::Bytes(bytes),
+    );
+    FOLD_CHAIN.with(|c| c.borrow_mut().extend([source, new]));
+    ctx.op(new).results[0]
+}
+
+thread_local! {
+    /// The consts touched by this pass's createOrFold chain (sources
+    /// + products) — the pass-end sweep's candidate set.
+    static FOLD_CHAIN: std::cell::RefCell<Vec<OpId>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The pass-end fold-chain sweep: erase every chain const whose
+/// result has no remaining use (the rewritten gather released the
+/// source; the superseded intermediates released each other).
+fn sweep_dead_fold_consts(ctx: &mut IrContext) {
+    let chain = FOLD_CHAIN.with(|c| std::mem::take(&mut *c.borrow_mut()));
+    for op in chain {
+        if ctx.op(op).block.is_none() {
+            continue; // already erased
+        }
+        let dead = ctx
+            .op(op)
+            .results
+            .iter()
+            .all(|&r| ctx.value(r).uses.is_empty());
+        if dead {
+            ctx.erase_op(op);
+        }
+    }
+}
+
+/// The byte-level CastElemType: read every element at the source
+/// class, write it at the destination class.
+fn reencode_const_bytes(bytes: &[u8], src: ElemType, dst: ElemType) -> Option<Vec<u8>> {
+    if src == dst {
+        return Some(bytes.to_vec());
+    }
+    if src.is_integer() && dst.is_integer() {
+        let src_w = (src.bit_width() / 8) as usize;
+        let dst_w = (dst.bit_width() / 8) as usize;
+        if src_w == 0 || dst_w == 0 || bytes.len() % src_w != 0 {
+            return None;
+        }
+        let mut out = Vec::with_capacity(bytes.len() / src_w * dst_w);
+        for chunk in bytes.chunks_exact(src_w) {
+            let v = read_int_word(chunk, src)?;
+            out.extend_from_slice(&write_int_word(v, dst)?);
+        }
+        return Some(out);
+    }
+    if src.is_float() && dst.is_float() {
+        let (src_w, dst_w) = (
+            (src.bit_width() / 8) as usize,
+            (dst.bit_width() / 8) as usize,
+        );
+        if src_w == 0 || dst_w == 0 || bytes.len() % src_w != 0 {
+            return None;
+        }
+        let mut out = Vec::with_capacity(bytes.len() / src_w * dst_w);
+        for chunk in bytes.chunks_exact(src_w) {
+            let v = match (src, src_w) {
+                (ElemType::F32, 4) => {
+                    f32::from_le_bytes(chunk.try_into().ok()?) as f64
+                }
+                (ElemType::F64, 8) => f64::from_le_bytes(chunk.try_into().ok()?),
+                _ => return None,
+            };
+            match (dst, dst_w) {
+                (ElemType::F32, 4) => out.extend_from_slice(&(v as f32).to_le_bytes()),
+                (ElemType::F64, 8) => out.extend_from_slice(&v.to_le_bytes()),
+                _ => return None,
+            }
+        }
+        return Some(out);
+    }
+    None
+}
+
+fn read_int_word(chunk: &[u8], ty: ElemType) -> Option<i64> {
+    let raw = match ty.bit_width() {
+        8 => chunk[0] as u64,
+        16 => u16::from_le_bytes(chunk.try_into().ok()?) as u64,
+        32 => u32::from_le_bytes(chunk.try_into().ok()?) as u64,
+        64 => u64::from_le_bytes(chunk.try_into().ok()?),
+        _ => return None,
+    };
+    Some(raw as i64)
+}
+
+fn write_int_word(v: i64, ty: ElemType) -> Option<Vec<u8>> {
+    match ty.bit_width() {
+        8 => Some(vec![v as u8]),
+        16 => Some((v as u16).to_le_bytes().to_vec()),
+        32 => Some((v as u32).to_le_bytes().to_vec()),
+        64 => Some(v.to_le_bytes().to_vec()),
+        _ => None,
+    }
 }
 
 /// `VPU::GatherDMAOp::create` — input, i64 indices, axis_value,
@@ -768,6 +970,7 @@ impl Pass for ConvertOpToDMAForPerformantExecutionPass {
     }
     fn run(&mut self, ctx: &mut IrContext, _pc: &PassContext) -> Result<(), PassError> {
         for body in func_bodies(ctx) {
+            FOLD_CHAIN.with(|c| c.borrow_mut().clear());
             // round 1: splitPatterns — ExpandIndices
             let mut split = crate::vpux::ir::rewriter::PatternSet::new();
             split.add(Box::new(ExpandIndices));
@@ -804,6 +1007,9 @@ impl Pass for ConvertOpToDMAForPerformantExecutionPass {
                 pass: PASS,
                 message: m,
             })?;
+            // the fold-chain sweep — the dead sources/intermediates of
+            // the createOrFold chain (the dump-pinned cleanup)
+            sweep_dead_fold_consts(ctx);
         }
         Ok(())
     }
@@ -1025,8 +1231,7 @@ mod tests {
     /// tiling gates decline) — the Gather is LEFT ALONE by the whole
     /// pass.
     #[test]
-    fn negative_const_pre_axis_gather_is_left_alone() {
-        let (mut ctx, _g) = gather_module(vec![2, 4, 8], vec![3], 1, vec![2, 3, 8]);
+    fn negative_const_pre_axis_gather_is_left_alone() {        let (mut ctx, _g) = gather_module(vec![2, 4, 8], vec![3], 1, vec![2, 3, 8]);
         // replace the dynamic indices producer with a const carrying
         // a negative index
         let body = ctx.exec_body_block(ctx.get_ops_by_name(ctx.module_block(), "func", "func")[0]);
@@ -1056,5 +1261,120 @@ mod tests {
             .run(&mut ctx, &PassContext::default())
             .unwrap();
         assert_eq!(names(&ctx, body)[2], "VPU.Gather");
+    }
+    /// THE LLM-FORM (mile-22, the DeepSeek index gather): input
+    /// [1152,1]i8, CONST si32 indices [1,1,1,1152], axis 0, output
+    /// [1,1,1,1152,1] — the reference's ds22-afol-entry.ir chain:
+    /// MoveToDMAGather's const-fed indices Reshape + i64 Convert FOLD
+    /// into a new const.Declare (the dead single-use source const is
+    /// cleaned), then ConvertGatherDMATo4D reshapes input and output
+    /// for real: Reshape([1152,1,1,1]) + const i64 + GatherDMA +
+    /// Reshape([1152,1]) + Reshape([1,1,1,1152,1]).
+    #[test]
+    fn llm_const_indices_gather_folds_the_convert_chain() {
+        let mut ctx = IrContext::default();
+        let mb = ctx.module_block();
+        let (body, gather) = {
+            let mut b = OpBuilder::new(&mut ctx);
+            let (_f, body) =
+                b.create_with_body(OpName::new("func", "func"), vec![], vec![], mb);
+            // the const si32 indices [1,1,1,1152] — 1152 non-negative
+            // values (4-byte LE words)
+            let idx_ty = ty(vec![1, 1, 1, 1152], ElemType::I32);
+            let cst = b.create(
+                OpName::new("const", "Declare"),
+                vec![],
+                vec![idx_ty],
+                body,
+            );
+            b.ctx().set_attr(
+                cst,
+                "content_bytes",
+                crate::vpux::ir::Attribute::Bytes(
+                    (0..1152i32).flat_map(|v| v.to_le_bytes()).collect(),
+                ),
+            );
+            let cst_val = b.ctx().op(cst).results[0];
+            // the i8 input producer (dynamic — an AffineReshape stand-in)
+            let input_val = b
+                .ctx()
+                .add_block_arg(body, ty(vec![1152, 1], ElemType::I8));
+            let gather = crate::vpux::ir::create_op_at(
+                b.ctx(),
+                OpName::new("VPU", "Gather"),
+                vec![input_val, cst_val],
+                vec![ty(vec![1, 1, 1, 1152, 1], ElemType::I8)],
+                Some("index_gather".to_string()),
+                crate::vpux::ir::InsertPos::BlockEnd(body),
+            );
+            b.ctx().set_attr(
+                gather,
+                "axis_value",
+                crate::vpux::ir::Attribute::Int {
+                    value: 0,
+                    width: 64,
+                },
+            );
+            b.ctx().set_attr(
+                gather,
+                "batch_dims",
+                crate::vpux::ir::Attribute::Int {
+                    value: 0,
+                    width: 64,
+                },
+            );
+            (body, gather)
+        };
+        ConvertOpToDMAForPerformantExecutionPass
+            .run(&mut ctx, &PassContext::default())
+            .unwrap();
+        let ops = names(&ctx, body);
+        assert_eq!(
+            ops,
+            vec![
+                "VPU.Reshape",   // ConvertGatherDMATo4D input -> [1152,1,1,1]
+                "const.Declare", // the FOLDED i64 indices const
+                "VPU.GatherDMA",
+                "VPU.Reshape",   // 4D output -> [1152,1]
+                "VPU.Reshape",   // -> the original [1,1,1,1152,1]
+            ],
+            "the dump's AFTER chain (ds22-afol-entry.ir:6200-6204) — NO              runtime Convert (the const-fed chain folds), the SOURCE const              replaced by the folded one"
+        );
+        // the folded const: [1152,1,1,1] i64, content re-encoded to
+        // 8-byte words
+        let folded = ctx.block(body).ops[1];
+        assert_eq!(
+            ctx.value_type(ctx.op(folded).results[0]).shape.raw(),
+            &[1152, 1, 1, 1][..]
+        );
+        assert_eq!(
+            ctx.value_type(ctx.op(folded).results[0]).elem_type,
+            ElemType::I64
+        );
+        match ctx.get_attr(folded, "content_bytes") {
+            Some(crate::vpux::ir::Attribute::Bytes(b)) => {
+                assert_eq!(b.len(), 1152 * 8);
+                assert_eq!(
+                    i64::from_le_bytes(b[0..8].try_into().unwrap()),
+                    0
+                );
+                assert_eq!(
+                    i64::from_le_bytes(b[8..16].try_into().unwrap()),
+                    1
+                );
+            }
+            other => panic!("the folded const carries content bytes: {other:?}"),
+        }
+        // and the ORIGINAL si32 const is gone (the single-use source
+        // cleaned with the fold — net const count 1)
+        assert_eq!(
+            ctx.block(body)
+                .ops
+                .iter()
+                .filter(|&&o| ctx.op(o).name == OpName::new("const", "Declare"))
+                .count(),
+            1
+        );
+        let _ = gather;
     }
 }

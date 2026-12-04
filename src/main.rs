@@ -3321,6 +3321,64 @@ fn main() {
                         for (t, n) in &rows {
                             println!("vpux-dsie:   {t:<34} {n}");
                         }
+                        // mile-22: ZEOLITE_DSIE_DHW_EXIT_CENSUS=<path> —
+                        // the WALK-BOUNDARY gate: the census at the
+                        // walk's stop (the crossed prefix's exit) vs
+                        // the reference's own census at the same
+                        // member boundary (the ORDER=BEFORE probe at
+                        // the stopping member — docs/data/census/
+                        // ds-afol-entry.txt, the section entering
+                        // AdjustForOptimizedLayers, 15747 ops: +1
+                        // Convert +5 Reshape +2 GatherDMA -2 Gather
+                        // over the DHW entry, the two Gathers'
+                        // performant-DMA conversion with the const
+                        // indices chain FOLDED into the const).
+                        if let Ok(exit_ref) = std::env::var("ZEOLITE_DSIE_DHW_EXIT_CENSUS") {
+                            let mut refc: std::collections::BTreeMap<String, u32> =
+                                std::collections::BTreeMap::new();
+                            for line in std::fs::read_to_string(&exit_ref)
+                                .unwrap_or_default()
+                                .lines()
+                            {
+                                let mut it = line.split('\t');
+                                if let (Some(t), Some(n)) = (it.next(), it.next()) {
+                                    if t.trim() == "TOTAL" {
+                                        continue;
+                                    }
+                                    if let Ok(v) = n.trim().parse() {
+                                        refc.insert(t.trim().to_string(), v);
+                                    }
+                                }
+                            }
+                            let ref_total: u32 = refc.values().sum();
+                            let ours: std::collections::BTreeMap<String, u32> =
+                                rows.iter().cloned().collect();
+                            let mut types: std::collections::BTreeSet<String> =
+                                ours.keys().chain(refc.keys()).cloned().collect();
+                            let mut diffs = 0usize;
+                            for t in types {
+                                let (a, c) = (
+                                    ours.get(&t).copied().unwrap_or(0),
+                                    refc.get(&t).copied().unwrap_or(0),
+                                );
+                                if a != c {
+                                    println!(
+                                        "vpux-dsie:   {t:<34} ours {a:>5}  ref {c:>5}  delta {:+}",
+                                        a as i64 - c as i64
+                                    );
+                                    diffs += 1;
+                                }
+                            }
+                            if diffs == 0 && total == ref_total {
+                                println!(
+                                    "vpux-dsie: DHW-EXIT CENSUS GATE PASS ({total} ops, the walk boundary == the reference's member-boundary census)"
+                                );
+                            } else {
+                                println!(
+                                    "vpux-dsie: DHW-EXIT CENSUS GATE OPEN ({diffs} type diffs, ours {total} vs ref {ref_total})"
+                                );
+                            }
+                        }
                     }
                 }
             }
