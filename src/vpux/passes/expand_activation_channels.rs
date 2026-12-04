@@ -389,6 +389,33 @@ pub fn create_or_fold_expand(
             // convert); the element stride and the propagated storage
             // attr follow it.
             let storage_elem = crate::vpux::dialect::ie::storage_elem_of(rw.ctx, def);
+            // MILE-18 (B1): a folded const can carry a STALE storage_elem
+            // stamp — the byte window already materialized at the FINAL
+            // element width (512 B under a [1,1,1,256]f16 type with an
+            // F32 stamp) while the moveBuffer stamp survived the fold
+            // chain. The reference never hits this (its ContentAttr
+            // chains stay symbolic; ExpandOp::fold pads at
+            // getStorageElemType). The honest substrate equivalent:
+            // validate the stamp against the byte count
+            // (numel x storage width == bytes.len()) and fall back to
+            // the DECLARED width when inconsistent — the QKV bias
+            // consts' own form (the reference's base content is bf16,
+            // 2 B/elem, 512 B — dump-pinned).
+            let const_byte_len =
+                ["content_bytes", "content"]
+                    .iter()
+                    .find_map(|k| match rw.ctx.get_attr(def, k) {
+                        Some(Attribute::Bytes(b)) => Some(b.len()),
+                        _ => None,
+                    });
+            let numel: i64 = in_ty.shape.raw().iter().product();
+            let storage_elem = storage_elem.filter(|e| {
+                let w = ((e.bit_width() as i64) + 7) / 8;
+                match const_byte_len {
+                    Some(n) => w > 0 && numel * w == n as i64,
+                    None => false,
+                }
+            });
             let expand_ty = match storage_elem {
                 Some(e) => {
                     let mut t = in_ty.clone();
@@ -398,7 +425,8 @@ pub fn create_or_fold_expand(
                 None => in_ty.clone(),
             };
             if let Some(Attribute::Bytes(b)) = rw.ctx.get_attr(def, "content_bytes") {
-                if let Some(padded) = expand_content_bytes(&expand_ty, &pads_begin, &pads_end, b) {
+                let b = b.clone();
+                if let Some(padded) = expand_content_bytes(&expand_ty, &pads_begin, &pads_end, &b) {
                     let new = rw.create_before(
                         anchor,
                         OpName::new("const", "Declare"),
@@ -416,10 +444,40 @@ pub fn create_or_fold_expand(
                         rw.ctx
                             .set_attr(new, "storage_elem", Attribute::Str(e.name().to_string()));
                     }
+                    // MILE-18 (B1): the reference keeps the folded expand
+                    // SYMBOLIC — #const.PadWithZero<[pb], [pe]> as the
+                    // LAST transform over the base content (expand.cpp
+                    // :70-78). adjust-input-shape's const-input arm
+                    // (:301-352) gates on exactly that last-transform
+                    // form and its rewrite (:583-587) undoes the pad
+                    // (subview) before reshaping. The substrate
+                    // materializes the pad eagerly, so the marker rides
+                    // as attrs: the pad itself + the UNPADDED source
+                    // window (the subview the reference would take).
+                    rw.ctx.set_attr(
+                        new,
+                        "pad_with_zero",
+                        Attribute::IntArray(
+                            pads_begin.iter().chain(pads_end.iter()).copied().collect(),
+                        ),
+                    );
+                    rw.ctx
+                        .set_attr(new, "unpadded_content_bytes", Attribute::Bytes(b.clone()));
                     return rw.ctx.op(new).results[0];
                 }
+                if std::env::var("ZEOLITE_DSIE_EAC_AUDIT").is_ok() {
+                    eprintln!(
+                        "EAC_AUDIT: expand-decline cb loc={loc} def_loc={} in_ty={:?} \
+                         storage={:?} bytes={} pads_begin={pads_begin:?} pads_end={pads_end:?}",
+                        rw.ctx.op(def).loc.clone().unwrap_or_default(),
+                        in_ty.shape.raw(),
+                        storage_elem,
+                        b.len(),
+                    );
+                }
             } else if let Some(Attribute::Bytes(b)) = rw.ctx.get_attr(def, "content") {
-                if let Some(padded) = expand_content_bytes(&expand_ty, &pads_begin, &pads_end, b) {
+                let b = b.clone();
+                if let Some(padded) = expand_content_bytes(&expand_ty, &pads_begin, &pads_end, &b) {
                     let new = rw.create_before(
                         anchor,
                         OpName::new("const", "Declare"),
@@ -434,6 +492,15 @@ pub fn create_or_fold_expand(
                         rw.ctx
                             .set_attr(new, "storage_elem", Attribute::Str(e.name().to_string()));
                     }
+                    rw.ctx.set_attr(
+                        new,
+                        "pad_with_zero",
+                        Attribute::IntArray(
+                            pads_begin.iter().chain(pads_end.iter()).copied().collect(),
+                        ),
+                    );
+                    rw.ctx
+                        .set_attr(new, "unpadded_content_bytes", Attribute::Bytes(b.clone()));
                     return rw.ctx.op(new).results[0];
                 }
             }

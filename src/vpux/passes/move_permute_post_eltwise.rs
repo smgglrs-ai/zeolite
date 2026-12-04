@@ -185,9 +185,23 @@ fn get_permutes_to_move(permutes: &[Option<OpId>]) -> Vec<OpId> {
 }
 
 /// :188-190 `isSplatConstant` — the const's content is a splat. The
-/// substrate's const byte windows: a splat when every element byte
-/// group is equal (the corpus weight consts are dense; the gate exists
-/// for the GroupConv 1x1 weights form).
+/// reference resolves `ContentAttr::isSplat()` via
+/// `inferFinalTypeAndSplat` (content.cpp:625-643): the BASE buffer's
+/// splatness — checked at the base content's element width, byte-wise
+/// (SplatnessCache::detectSplatManually over the DenseResource blob) —
+/// propagated through the transformation chain, where every transform
+/// the folded-const waves produce PRESERVES splatness (ReorderAttr,
+/// BroadcastAttr, CastElemTypeAttr, AffineReshapeAttr all return
+/// `inputIsSplat` from inferOutputSplat). The substrate's folded consts
+/// carry the raw byte window in `content_bytes` at the SOURCE element
+/// width (`storage_elem`; the moveBuffer model, ie.rs:756-771) with the
+/// declared type already re-typed — so the splat check runs at the
+/// STORAGE width, not the declared width. Checking at the declared
+/// width read the f32 window as 2-byte groups (alternating halfwords
+/// of one f32 scale) and declined every re-typed splat const — the
+/// mile-18 28-class root: our 207 never fired on the scale_query
+/// GroupConvolution (verifyGroupConv's all-of-splat gate), so the qk
+/// chain never got the reference's dim-major re-expression.
 fn is_splat_constant(ctx: &IrContext, op: OpId) -> bool {
     if ctx.op(op).name != OpName::new("const", "Declare") {
         return false;
@@ -201,10 +215,11 @@ fn is_splat_constant(ctx: &IrContext, op: OpId) -> bool {
     if b.is_empty() {
         return true;
     }
-    // the storage element width (bytes per element) — all element
-    // groups must be byte-equal
-    let elem_bits = ctx.value(ctx.op(op).results[0]).ty.elem_type.bit_width() as usize;
-    let elem_bytes = elem_bits.div_ceil(8).max(1);
+    // the splat-check element width: the storage element the bytes are
+    // actually stored in (the base content's width), else the declared
+    let storage = crate::vpux::dialect::ie::storage_elem_of(ctx, op)
+        .unwrap_or(ctx.value(ctx.op(op).results[0]).ty.elem_type);
+    let elem_bytes = (storage.bit_width() as usize).div_ceil(8).max(1);
     if b.len() < elem_bytes {
         return true;
     }
@@ -323,12 +338,52 @@ impl EltwiseKind {
             // verifyGroupConv (:883-896): the eltwise form AND every
             // weight/bias operand (1..) a splat const
             EltwiseKind::GroupConvolution => {
-                is_eltwise_group_convolution(ctx, op)
-                    && (1..ctx.op(op).operands.len()).all(|i| {
-                        ctx.defining_op(ctx.op(op).operands[i])
-                            .map(|d| is_splat_constant(ctx, d))
-                            .unwrap_or(false)
-                    })
+                let eltwise_form = is_eltwise_group_convolution(ctx, op);
+                let splat = (1..ctx.op(op).operands.len()).all(|i| {
+                    ctx.defining_op(ctx.op(op).operands[i])
+                        .map(|d| is_splat_constant(ctx, d))
+                        .unwrap_or(false)
+                });
+                if std::env::var("ZEOLITE_DSIE_MPE_AUDIT").is_ok() && !(eltwise_form && splat) {
+                    let why = if !eltwise_form {
+                        "not-eltwise-form"
+                    } else {
+                        "weights-not-splat"
+                    };
+                    let w_detail: Vec<String> = (1..ctx.op(op).operands.len())
+                        .map(|i| match ctx.defining_op(ctx.op(op).operands[i]) {
+                            Some(d) => {
+                                let keys: Vec<&str> =
+                                    ctx.op(d).attrs.keys().map(|k| k.as_str()).collect();
+                                let bytes = match ctx.op(d).attrs.get("content_bytes") {
+                                    Some(Attribute::Bytes(b)) => {
+                                        format!(" bytes={:?}", &b[..b.len().min(16)])
+                                    }
+                                    _ => String::new(),
+                                };
+                                format!(
+                                    "{}{} ty={} keys={:?}{}",
+                                    ctx.op(d).name.to_string(),
+                                    ctx.op(d).loc.clone().unwrap_or_default(),
+                                    format!(
+                                        "{:?}",
+                                        ctx.value(ctx.op(op).operands[i]).ty.shape.raw()
+                                    ),
+                                    keys,
+                                    bytes
+                                )
+                            }
+                            None => "no-defining-op".into(),
+                        })
+                        .collect();
+                    eprintln!(
+                        "MPE_AUDIT:   GC-VERIFY-DECLINE {} {} ({why}) weights=[{}]",
+                        ctx.op(op).loc.clone().unwrap_or_default(),
+                        format!("{:?}", ctx.value(ctx.op(op).results[0]).ty.shape.raw()),
+                        w_detail.join("; "),
+                    );
+                }
+                eltwise_form && splat
             }
             EltwiseKind::AvgPool => is_eltwise_pooling(ctx, op),
         }
@@ -364,6 +419,12 @@ impl RewritePattern for PermuteEltwiseRewriter {
         // :251-254 — an f32 eltwise is not an NCE target
         let result = rw.ctx.op(op).results[0];
         if rw.ctx.value(result).ty.elem_type == crate::vpux::ir::types::ElemType::F32 {
+            if std::env::var("ZEOLITE_DSIE_MPE_AUDIT").is_ok() {
+                eprintln!(
+                    "MPE_AUDIT:   DECLINE-f32 {}",
+                    rw.ctx.op(op).loc.clone().unwrap_or_default()
+                );
+            }
             return Ok(false);
         }
         // :256-262 — every input must be dominated by a permute
@@ -372,9 +433,22 @@ impl RewritePattern for PermuteEltwiseRewriter {
             .map(|i| get_eltwise_input_permute(rw.ctx, rw.ctx.op(op).operands[i]))
             .collect();
         if !input_permutes.iter().all(|p| p.is_some()) {
+            if std::env::var("ZEOLITE_DSIE_MPE_AUDIT").is_ok() {
+                eprintln!(
+                    "MPE_AUDIT:   DECLINE-no-input-permute {} inputs={:?}",
+                    rw.ctx.op(op).loc.clone().unwrap_or_default(),
+                    input_permutes
+                );
+            }
             return Ok(false);
         }
         if !is_beneficial_to_move_permute(rw.ctx, op) {
+            if std::env::var("ZEOLITE_DSIE_MPE_AUDIT").is_ok() {
+                eprintln!(
+                    "MPE_AUDIT:   DECLINE-not-beneficial {}",
+                    rw.ctx.op(op).loc.clone().unwrap_or_default()
+                );
+            }
             return Ok(false);
         }
         // :268-301 — the permute input types/layouts/mem_perms
@@ -456,24 +530,39 @@ impl RewritePattern for PermuteEltwiseRewriter {
 
         // :348-383 `patternCanBeConverted`
         {
+            let audit_decline = |why: &str| {
+                if std::env::var("ZEOLITE_DSIE_MPE_AUDIT").is_ok() {
+                    eprintln!(
+                        "MPE_AUDIT:   DECLINE-canBeConverted-{} {}",
+                        why,
+                        rw.ctx.op(op).loc.clone().unwrap_or_default()
+                    );
+                }
+            };
             if eltwise_input_shape != eltwise_output_shape {
+                audit_decline("shape");
                 return Ok(false);
             }
             let first = permute_input_layouts[0];
             if !permute_input_layouts.iter().all(|l| *l == first) {
+                audit_decline("permute-input-layouts");
                 return Ok(false);
             }
             if eltwise_input_layout != DimsOrder::NHWC {
+                audit_decline("eltwise-layout");
                 return Ok(false);
             }
             if eltwise_output_layout != eltwise_input_layout {
+                audit_decline("eltwise-out-layout");
                 return Ok(false);
             }
             let first_mp = permute_mem_perm_layouts[0];
             if !permute_mem_perm_layouts.iter().all(|m| *m == first_mp) {
+                audit_decline("mem-perms");
                 return Ok(false);
             }
             if is_permute_elem_type_equals.iter().any(|&e| !e) {
+                audit_decline("elem-type");
                 return Ok(false);
             }
             // :371-381 — a multi-consumer output with a ShapeCast
@@ -483,6 +572,7 @@ impl RewritePattern for PermuteEltwiseRewriter {
                 .iter()
                 .any(|&u| rw.ctx.op(u).name.op == "ShapeCast");
             if out_users.len() > 1 && has_shape_cast_consumer {
+                audit_decline("out-sc-consumer");
                 return Ok(false);
             }
         }
@@ -1680,5 +1770,47 @@ mod tests {
         let in0 = ctx.op(add).operands[0];
         let def = ctx.defining_op(in0).unwrap();
         assert_eq!(ctx.op(def).name.op, "MemPermute");
+    }
+
+    /// MILE-18: `isSplatConstant` resolves through the folded-cast
+    /// STORAGE element (content.cpp:625-643 inferFinalTypeAndSplat —
+    /// the base buffer's splatness at the BASE width, propagated; the
+    /// substrate's moveBuffer consts carry f32-source bytes under an
+    /// f16 type). A [12,1,1,1]f16-typed const whose 48-byte window is
+    /// a 4-byte splat IS a splat — the declared-width check read the
+    /// alternating f16 halfwords and declined (the 28-class root: the
+    /// GroupConvolution arm of 207 never fired).
+    #[test]
+    fn is_splat_constant_resolves_the_storage_element() {
+        let mut ctx = IrContext::default();
+        let body = build_func(&mut ctx);
+        let w;
+        {
+            let mut b = OpBuilder::new(&mut ctx);
+            w = b.create(
+                OpName::new("const", "Declare"),
+                vec![],
+                vec![f16(vec![12, 1, 1, 1], DimsOrder::NCHW)],
+                body,
+            );
+        }
+        let _ = body;
+        // the 1/sqrt(128) f32 scale, 12 x 4 bytes — the dump-pinned form
+        let scale = 0.088388346f32;
+        ctx.set_attr(
+            w,
+            "content_bytes",
+            Attribute::Bytes(
+                (0..12)
+                    .flat_map(|_| scale.to_le_bytes())
+                    .collect::<Vec<u8>>(),
+            ),
+        );
+        ctx.set_attr(w, "storage_elem", Attribute::Str("f32".into()));
+        assert!(is_splat_constant(&ctx, w));
+        // without the stamp the declared f16 width governs: the same
+        // bytes are alternating halfwords — NOT a splat
+        ctx.set_attr(w, "storage_elem", Attribute::Str("f16".into()));
+        assert!(!is_splat_constant(&ctx, w));
     }
 }
