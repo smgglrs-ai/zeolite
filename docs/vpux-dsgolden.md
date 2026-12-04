@@ -2504,3 +2504,147 @@ Add 197 against convert_ie_to_vpu_nce.rs's dynamic legality closures
 — (a) the DW GroupConvs vs nce_depth_convolution_is_supported_ie,
 (b) the quantile-LUT i4 weight forms, (c) the SHAVE classes (Slice
 3109, PC 847, SC 420, LC 168, Convert 117, RMS 57, RoPE 28).
+
+### (j.24) MILE-19 — THE LAST PERMUTECAST: THE IE-EXIT GATE
+### CLOSED (12431 == 12431, every type exact)
+
+**The method**: three fresh reference probes (the ds-ie-probe.sh
+protocol, all mem-gated, dumps under `~/.cache/zeolite/refdump/ds-ie/`)
++ the pinned source (@0ce4ad625) + our own TRACE_LOC walk bisect.
+
+**(1) THE LAYOUT-BRANCH QUESTION RESOLVED — the SW branch on BOTH
+compilers; the missing PC was never a layout divergence.** The
+NPU40XX pipeline reuses the arch37xx layout registry
+(`NPU40XX/interfaces_registry.cpp:42` →
+`arch37xx::registerLayoutInfoOpInterfaces`,
+`NPU37XX/dialect/VPU/IR/layout_info.cpp:891-893`), so `IE::ReduceSumOp`
+DOES carry `LayoutInfoOpModelForHW<ReduceSum,
+ReduceDimsOrderOpModelForSW, SameInOutDimsOrderOpModel_NHWC>` on the
+NPU40XX DefaultHW pipeline — the (j.23) "is it a LayoutInfo op at
+all" doubt is closed. But `canBeExecutedOnNCE`
+(layout_utils.hpp:100-118) does NOT consult the layout table directly:
+it checks CompilationMode (DefaultHW, not ReferenceSW), the SE-ptrs
+gate (N/A), then `VPU::NCEInvariant::isSupported`
+(nce_invariant.cpp:383-385) → `VPU::NCEReduceOp::isSupported`
+(nce_reduce.cpp:79) whose FIRST gate is
+`config::isReduceOpSupportedOnNCE` — the `config.ReduceSupported`
+constraint, written only by SetTargetIndependentPassOptions
+(set_target_independent_pass_options.cpp:50) from the
+`enableIsReduceSupported` option (default FALSE,
+dialect/VPU/transforms/passes.hpp:296-299; only NPU50XX/60XX
+overwrite — both to false). So the reduce runs the SW model
+(`ReduceDimsOrderOpModelForSW` → `VPU::inferReduceLayoutInfo`,
+layout_utils.cpp:42-59: keep_dims → output = input order, NO input
+requirement) and **adjust-layouts leaves the ReduceSum untouched on
+the reference too**. The (j.23) FillNhwc/requirement-propagation
+hypotheses are both REFUTED by the probes:
+
+- `probe-ds19-adjlay-before.ir` (BEFORE AdjustLayouts, 690 MB): the
+  reference's tail is AR_10628 [1,1536,1,1] default → {ReduceSum,
+  Conv} — **exactly our graph** (the (j.23) "member-191 rewires it"
+  guess is dead).
+- `probe-ds19-adjlay-after.ir` (AFTER AdjustLayouts, 1.0 GB): the
+  conv got its Reorder(AR→NHWC) feeding ONLY the conv; the ReduceSum
+  STILL taps the AR directly, default order — **still exactly ours**
+  (ours: `AR → {PC→conv, ReduceSum default}`).
+
+**(2) THE ACTUAL OWNER — member 206
+`IE.optimize-reduce-ops-with-mem-permute`** (a GAP in our walk):
+`probe-ds19-mpe-before.ir` (BEFORE MovePermutePostEltwise = the state
+after 204-206) shows the reference's reduce as
+`MemPermute(AR→NHWC) → ReduceSum(NHWC) → MemPermute(→default) →
+Multiply` — the MemPermute pair inserted by
+`InsertMemPermuteBeforeAndAfterReduceOp`
+(optimize_reduce_ops_with_mem_permute.cpp:46-157, MemPermutePositioning
+member 4, IE/transforms/pipelines.cpp:313): "If the ReduceOp axis is
+not on the inner most memory dimension, the SW.Kernel is inefficient.
+Insert MemPermute before and after ReduceOp". The gates all clear for
+the pazp ReduceSum: NCE-declined (REDUCE_SUPPORTED false — the SAME
+citation (j.23) carried), the arch37xx
+ChannelAxisReductionWithDPUParentChecker is a constant `false`
+(NPU37XX/.../channel_axis_reduction_with_dpu_parent_checker.cpp:13-16,
+reused by NPU40XX), axes=[1], the C axis at mem pos 1 of 4,
+one non-MemPermute user (the Multiply). The pattern computes the
+optimal order (`calculateOptimalOrderMapForReduce` — every other mem
+position then the axis's; default → NHWC), inserts
+`MemPermute(input → NHWC)`, re-creates the reduce over the REMAPPED
+axis with `changeDimsOrder(newReduce, NHWC)`, and closes with
+`MemPermute(reduce → inOrder, inversePermutation)`. Downstream (our
+translated members 207-241) the input MP becomes the AR→NHWC
+PermuteCast the conv's own cast CSE-merges with (the shared exit PC —
+the reference's PC_11590), the output MP the reduce→default PC
+(PC_11592). Our walk's member 150 canonicalizer had folded the pazp
+Transpose(HCNW) into the AR chain identically on both sides — the
+pair is re-introduced HERE, only here.
+
+**TRANSLATED 1:1** (src/vpux/passes/optimize_reduce_ops_with_mem_permute.rs,
+190 l): the five gates, `calculateOptimalOrderMapForReduce` +
+`applyPermutation` (utils/permute_utils.cpp:145-153), the axes remap
+to the dim at the innermost mem position, `new_reduce_out_ty`
+(inferReduceReturnTypeComponents keep_dims form + changeDimsOrder),
+the inversePermutation output MP restoring the input order, BOTH
+Convert arms (the widening-input bypass through
+`ie::create_or_fold_convert`, the narrowing-output close), the
+`input_reorder`/`output_reorder` locs, the four registrations
+(ReduceSum/Mean/Min/Max; only ReduceSum exists in the corpus). The
+!keep_dims arm is a recorded loud gap (changeDimsOrder would
+mis-rank a rank-reduced result — no corpus reduce carries it).
+
+**Effect: exit census 12430/1 → 12431/0 — IE.PermuteCast 847 → 848;
+EVERY census row matches the reference EXACTLY.**
+
+**(3) THE GATE — CLOSED AND LANDED AS A TEST.**
+`tests/ds_ie_exit_gate.rs`: the DeepSeek genai walk
+(`zeolite vpux-dsie <xml> <bin> docs/data/census/ds-ie-exit.txt`)
+asserting the binary's own `IE-EXIT CENSUS GATE PASS` verdict + exit
+status; skips when the golden is absent (the corpus-gate pattern);
+runs under `ulimit -v 12000000` (the walk peaks ~7 GB,
+(j.23)-confirmed); `#[ignore]` by default (the lit-portability-scan
+precedent for heavyweight reference walks) — run with
+`cargo test --test ds_ie_exit_gate --release -- --ignored`
+(~30 s, PASS). Determinism: the gate double-run PASSes with
+walk-table + census byte-equal modulo wall-time; the walk's exit
+trace now shows the ReduceSum consuming the NHWC PermuteCast
+[1,1536,1,1] with an NHWC [1,1,1,1] result — the reference's exit
+structure exactly (PC_11590 → ReduceSum → PC_11592 → Multiply).
+
+**(4) THE VPU-DIALECT FIRST STOPS (mile-20's surface, censused on the
+CLOSED exit IR — ZEOLITE_DSIE_DUMP, 8.9 MB under /tmp/opencode)**:
+- (a) **the 28 DW GroupConvs — UNIFORM and the depthwise legality
+  PASSES at first contact**: every one is act [1,48,1,32] NHWC ×
+  filter [48,1,1,1] groups=48 dilations [1,1]
+  (scale_query.as_scaleshift.expand_act_channels, 28 layers).
+  `NCEDepthConvolutionOp::isSupported`
+  (nce_depth_convolution.cpp:104-163) at the
+  ConvertIEToVPUNCE first-stop shape (checkLayout=false,
+  checkChannelAlignment=false): rank 4 ✓, groups==OC==48 ✓, fIC=1 ✓,
+  KY=KX=1 SY=SX=1 pads 0 → `isAttrsSupported` ✓ — they become
+  VPU.DepthConvolution NCE ops, the first NCE class of the VPU
+  dialect side. The remaining legs (weights table, CMX fit) are
+  later-pipeline, not first stops.
+- (b) **the quantile-LUT weight forms**: the Convolution weights are
+  the convert-to-palletization-lut products (the (j.4)/(j.7) pinned
+  `!quant.uniform<quantile<ui4:f16,{0..7,-8..-1}>>` tables + the
+  per-axis `i8:f16` forms the exit dump carries, e.g. the lm_head
+  [151936,1536,1,1] filter) — the ConvertIEToVPUNCE weight legs and
+  the NCE invariant's sub-byte storage checks
+  (E#127631-class declines) are the second stop family.
+- (c) **the SHAVE classes** (stay IE at the NCE boundary, convert via
+  the SW legs): Slice 3109, PC 848, SC 420, LC 168, Convert 117,
+  RMS 57, RoPE 28 — plus MatMul 56 (the K-split marshalling chains),
+  Add 197, Multiply 85.
+
+**WALK**: peak RSS ~7 GB (the (j.23) 6.98 GB class, 12-GB cap);
+determinism double-run clean.
+
+**GATES**: cargo test --release **1233 pass / 0 fail** (1230 + 3 new
+unit tests: the pair fires / innermost-axis declines / two-users
+declines; the gate test ignored-by-default + passing), fmt clean,
+`zeolite blob` sha256
+795525b2f699354495325f8232216045608c064dcd60e1f0627be7401ec46c96
+EXACT (fresh paths /tmp/opencode/m19/blob/gate{1,2}.blob), goldens +
+corpus read-only, every cargo through build-sem.sh, every probe +
+dump-parse + walk through mem-gate.sh (three ~2.5-min reference
+probes: adjlay-before 690 MB / adjlay-after 1.0 GB / mpe-before 700
+MB class, all under ulimit -v 16000000), nothing over 10 MB in /tmp
+(the exit dump 8.9 MB). The five corpus byte gates green in-suite.
