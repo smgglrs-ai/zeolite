@@ -8,7 +8,9 @@ ConvertIEToVPUNCE, captured by IE_NPU_IR_PRINTING_FILTER with the
 developer-build reference compiler) line-by-line and prints the op-name
 inventory as `name<TAB>count` lines, count-descending. This is THE
 MILE-3 GATE TARGET: our IE-pipeline walk's exit census must match it
-op-for-op.
+op-for-op. The mile-20 NCE-exit target (the ConvertIEToVPUNCE.AFTER
+dump, ds20-nce-after.ir) is censused by the SAME script — the boundary
+differs, the op-name inventory grammar does not.
 
 The op-name regex is the one scripts/vpux-refdump-diff.py pinned against
 the substrate's wave-6 oracle lines. Run via scripts/ds-ie-census.sh

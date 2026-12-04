@@ -14,6 +14,8 @@
 # ~/.cache/zeolite/refdump/ds-ie/ (never /tmp).
 #
 # usage: scripts/ds-ie-probe.sh HandleLargeKernels probe-hlk
+#        ORDER=AFTER scripts/ds-ie-probe.sh ConvertIEToVPUNCE ds20-nce-after
+#            (the AFTER form — the section at the pass's EXIT)
 set -euo pipefail
 
 FILTER=$1
@@ -39,10 +41,13 @@ done
 export LD_LIBRARY_PATH="$OV_LIB:$STAGE${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export ZEOLITE_VCL_LIB="$STAGE/libopenvino_intel_npu_compiler_loader.so"
 export IE_NPU_IR_PRINTING_FILTER="$FILTER"
-export IE_NPU_IR_PRINTING_ORDER="BEFORE"
+# ORDER=AFTER dumps the section at the pass's EXIT (the mile-17
+# probe-ds17-mpe-after precedent); BEFORE (the default, the bisection
+# form) dumps the section ENTERING it.
+export IE_NPU_IR_PRINTING_ORDER="${ORDER:-BEFORE}"
 export IE_NPU_IR_PRINTING_LOCATION="$OUT/$STEM.ir"
 
-echo "=== genai: dumping IR BEFORE passes matching '$FILTER' -> $STEM.ir ==="
+echo "=== genai: dumping IR ${IE_NPU_IR_PRINTING_ORDER} passes matching '$FILTER' -> $STEM.ir ==="
 bash "$(dirname "$0")/mem-gate.sh" bash -c "
     ulimit -v 16000000
     cd '$OUT'
