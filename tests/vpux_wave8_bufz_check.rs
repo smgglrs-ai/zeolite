@@ -284,7 +284,7 @@ fn rope_and_gqa_rot_cross_the_boundary() {
 /// 3. THE SECTION-LEVEL vpux-diff vs the golden blob (the honest form):
 /// the golden's task sections vs our VPURT task classes. The golden
 /// m4 blob has ONE DPU task + TWO DMA tasks and NO shave tasks — the
-/// reference routed the MatMul to the DPU (NCEMatMul) and the IO to
+/// reference routed the MatMul to the DPU (NCE.MatMul) and the IO to
 /// DMA; our chain has the MatMul as a SW.Kernel task. The delta owners
 /// are recorded, not papered over.
 #[test]
@@ -343,7 +343,7 @@ fn the_golden_blob_task_sections_vs_our_vpurt_tasks() {
     assert!(!golden.keys().any(|k| k.starts_with("task.shave")));
 
     // the divergence owners, recorded: the golden's DPU task needs the
-    // FC-route conv NCE-converted (VPU.NCEConvolution — the round-3
+    // FC-route conv NCE-converted (VPU.NCE.Convolution — the round-3
     // composition item; the NCE bufferize pattern that receives it is
     // translated in nce_cluster_task.rs); the golden's 5+1 DMA tasks
     // are the FetchDMA placeholders + the DPU io around the DPU work
@@ -362,7 +362,7 @@ fn the_zattn_m4_divergence_ledger_is_updated() {
             "PINNED + PREFIX-PROVEN + SKIP-RECORDED (wave 8): m4 crosses the translated/no-op prefix (26 members) and the untranslated tail is SKIPPED with every skipped member recorded — TilingStrategyAssignment (the cost-model tiling), ConvertOpToDMAForPerformantExecution (gqa-rot's Gathers would become VPU.GatherDMA there), the VF family, the workloads split own their deltas",
         ),
         (
-            "ConvertIEToVPUNCE (MatMul->NCEMatMul)",
+            "ConvertIEToVPUNCE (MatMul->NCE.MatMul)",
             "conversion/impl/convert_IE_to_VPU_NCE_strategy.cpp",
             "TRANSLATED (wave 7) but a corpus no-op — the NCE divergence is UPSTREAM (the stage-2a IE-tail residual; the golden blob's task.dpu.invariant proves the reference routed m4's MatMul to the DPU)",
         ),

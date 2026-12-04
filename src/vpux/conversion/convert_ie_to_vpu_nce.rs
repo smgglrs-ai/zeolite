@@ -34,12 +34,12 @@
 //! # Corpus outcome (derived, gate-pinned)
 //!
 //! - **zdec2**: the 4 residual Adds ([1,1,8,128] NHWC, 128 channels)
-//!   are NCE-convertible → VPU.NCEEltwise (the only corpus fire — the
+//!   are NCE-convertible → VPU.NCE.Eltwise (the only corpus fire — the
 //!   success signal that flips the DefaultHW no-op proofs).
 //! - **mnist-12**: NOTHING converts — the convs' input channels (1, 8)
 //!   are misaligned to 16 (the NHWC AlignedChannels rule), their 5x5
 //!   kernels cannot be width-padded (adjust_layouts_utils.cpp:274-279),
-//!   NCECompressConvolution demands IC == 4, the Adds broadcast (2) or
+//!   NCE.CompressConvolution demands IC == 4, the Adds broadcast (2) or
 //!   misalign (10 ch), and the MatMul's C=1 ≠ filter IC=256. The
 //!   reference blobs carry mnist/zdec2 DPU tasks (5/23 — the
 //!   task.dpu.invariant sections of the goldens), i.e. the REFERENCE's
@@ -90,7 +90,7 @@ fn read_const_f64s(
         return Ok(None);
     }
     let ty = ctx.value(v).ty.clone();
-    let Some(Attribute::Bytes(bytes)) = ctx.get_attr(def, "content") else {
+    let Some(bytes) = crate::vpux::dialect::ie::const_payload_bytes(ctx, def) else {
         return Ok(None);
     };
     let n = ty.shape.raw().iter().product::<i64>() as usize;
@@ -179,7 +179,7 @@ impl StrategyTargets {
         for d in ["const", "IE", "VPU", "linalg", "math"] {
             target.add_legal_dialect(d);
         }
-        // :31-37 — IE.MatMul legal = !NCEMatMul-supported ||
+        // :31-37 — IE.MatMul legal = !NCE.MatMul-supported ||
         // VPU.MatMulOp::isSupported (the specialized-Shave escape; the
         // config set is empty on NPU40XX so that leg is always false —
         // matmul.cpp:119-127, translated in is_supported).
@@ -317,6 +317,9 @@ impl ConversionPattern for ConvToNCE {
     fn reference(&self) -> &'static str {
         "conversion/passes/IE2VPU/convert_IE_to_VPU_NCE.cpp:92-321"
     }
+    fn is_op_conversion_pattern(&self) -> bool {
+        false
+    }
     fn root_op(&self) -> Option<OpName> {
         Some(IE_CONVOLUTION())
     }
@@ -348,7 +351,7 @@ impl ConversionPattern for ConvToNCE {
             // :110-140 + :233-241): IC==4 filters only — unreachable on
             // the f16 corpus; loud rather than a stand-in.
             return Err(
-                "ConvToNCE compressed-convolution leg (NCECompressConvolution + cmSpPattern) \
+                "ConvToNCE compressed-convolution leg (NCE.CompressConvolution + cmSpPattern) \
                  not translated — no corpus path reaches it (IC must be 4)"
                     .into(),
             );
@@ -389,11 +392,16 @@ impl ConversionPattern for ConvToNCE {
         // static_scale; retrievePPEAttribute folds the SAME value into
         // the op's PPE quantScale independently).
         let const_scale = read_static_scale(ctx, op)?;
-        // :218-229 — the legacy weights table.
+        // :218-229 — the legacy weights table (built over the ALIGNED
+        // filter — WeightsTableParams' weights is maybeAlignedFilter,
+        // convert_IE_to_VPU_NCE.cpp:217).
+        let aligned_filter_ty = ctx.value(maybe_aligned_filter).ty.clone();
         let params = wt::WeightsTableParams {
             in_elem: ctx.value(input).ty.elem_type,
+            in_quant: ctx.value(input).ty.quant.clone(),
             out_elem: out_ty.elem_type,
-            weights: Some(&filter_ty),
+            out_quant: out_ty.quant.clone(),
+            weights: Some(&aligned_filter_ty),
             bias: bias_values.as_deref(),
             oc,
             const_scale,
@@ -467,6 +475,9 @@ impl ConversionPattern for EltwiseToNCE {
     fn reference(&self) -> &'static str {
         "conversion/passes/IE2VPU/convert_IE_to_VPU_NCE.hpp:148-224"
     }
+    fn is_op_conversion_pattern(&self) -> bool {
+        false
+    }
     fn root_op(&self) -> Option<OpName> {
         Some(IE_ADD())
     }
@@ -517,7 +528,7 @@ impl ConversionPattern for EltwiseToNCE {
 }
 
 /// `MatMulToNCE` (convert_IE_to_VPU_NCE.cpp:328-491) — the 4D→5D
-/// transpose chains + NCEMatMul + 5D→4D back.
+/// transpose chains + NCE.MatMul + 5D→4D back.
 struct MatMulToNCE;
 
 impl ConversionPattern for MatMulToNCE {
@@ -527,6 +538,9 @@ impl ConversionPattern for MatMulToNCE {
     fn reference(&self) -> &'static str {
         "conversion/passes/IE2VPU/convert_IE_to_VPU_NCE.cpp:328-491"
     }
+    fn is_op_conversion_pattern(&self) -> bool {
+        false
+    }
     fn root_op(&self) -> Option<OpName> {
         Some(IE_MATMUL())
     }
@@ -535,13 +549,13 @@ impl ConversionPattern for MatMulToNCE {
         op: crate::vpux::ir::OpId,
         rw: &mut ConversionDriver,
     ) -> Result<bool, String> {
-        // the head re-derivation (the loud legality form — the
-        // no-broadcast + GNHWC checks)
-        let nce_ok = vpu_is::nce_matmul_is_supported_ie(rw.ctx, op, 1, false)?;
-        let matmul_sw = vpu_is::matmul_op_is_supported(rw.ctx, op);
-        if nce_ok && !matmul_sw {
-            return Ok(false);
-        }
+        // :376-379 — the scale / zero-points / bias decline (they would
+        // be silently dropped). NO isSupported re-check here: the
+        // conversion target's dynamic legality (StrategyTargets) already
+        // decided this op converts; the pattern trusts it — the earlier
+        // inverted `nce_ok && !matmul_sw` decline here contradicted the
+        // target and stranded every convertible MatMul as an
+        // explicitly-illegal survivor (the LLM graph's 56).
         if rw.ctx.op(op).operands.len() > 2 {
             return Ok(false);
         }
@@ -565,7 +579,9 @@ impl ConversionPattern for MatMulToNCE {
         let out_ty = ctx.value(ctx.op(op).results[0]).ty.clone();
         let params = wt::WeightsTableParams {
             in_elem: ctx.value(operands[0]).ty.elem_type,
+            in_quant: ctx.value(operands[0]).ty.quant.clone(),
             out_elem: out_ty.elem_type,
+            out_quant: out_ty.quant.clone(),
             weights: Some(&input2_ty),
             bias: None,
             oc: groups * oc5,
@@ -759,6 +775,9 @@ impl ConversionPattern for MaxPoolToNCE {
     fn reference(&self) -> &'static str {
         "conversion/passes/IE2VPU/convert_IE_to_VPU_NCE.cpp:615-688 + NPU37XX/conversion/impl/convert_IE_to_VPU_NCE_strategy.cpp:80,120"
     }
+    fn is_op_conversion_pattern(&self) -> bool {
+        false
+    }
     fn root_op(&self) -> Option<OpName> {
         Some(self.root.clone())
     }
@@ -783,6 +802,9 @@ impl ConversionPattern for AveragePoolToNCE {
     }
     fn reference(&self) -> &'static str {
         "conversion/passes/IE2VPU/convert_IE_to_VPU_NCE.cpp:694-792"
+    }
+    fn is_op_conversion_pattern(&self) -> bool {
+        false
     }
     fn root_op(&self) -> Option<OpName> {
         Some(IE_AVG_POOL())
@@ -896,6 +918,9 @@ impl ConversionPattern for PermuteQuantizeToNCEPermute {
     fn reference(&self) -> &'static str {
         "conversion/passes/IE2VPU/convert_IE_to_VPU_NCE.cpp:798-824"
     }
+    fn is_op_conversion_pattern(&self) -> bool {
+        false
+    }
     fn root_op(&self) -> Option<OpName> {
         Some(IE_PERMUTE_QUANTIZE())
     }
@@ -942,6 +967,9 @@ impl ConversionPattern for DepthConvToNCE {
     }
     fn reference(&self) -> &'static str {
         "conversion/passes/IE2VPU/convert_IE_to_VPU_NCE.cpp:497-609"
+    }
+    fn is_op_conversion_pattern(&self) -> bool {
+        false
     }
     fn root_op(&self) -> Option<OpName> {
         Some(IE_GROUP_CONVOLUTION())
@@ -991,10 +1019,15 @@ impl ConversionPattern for DepthConvToNCE {
         // :655 — origOp.getStaticScaleAttr() (the DepthConv twin of the
         // ConvToNCE :220 threading).
         let const_scale = read_static_scale(ctx, op)?;
+        // :583 — the table params take the ALIGNED filter
+        // (WeightsTableParams(..., alignedFilter, ...)).
+        let aligned_filter_ty = ctx.value(aligned_filter).ty.clone();
         let params = wt::WeightsTableParams {
             in_elem: ctx.value(operands[0]).ty.elem_type,
+            in_quant: ctx.value(operands[0]).ty.quant.clone(),
             out_elem: out_ty.elem_type,
-            weights: Some(&filter_ty),
+            out_quant: out_ty.quant.clone(),
+            weights: Some(&aligned_filter_ty),
             bias: bias_values.as_deref(),
             oc,
             const_scale,
@@ -1013,30 +1046,18 @@ impl ConversionPattern for DepthConvToNCE {
         pad.extend(int_array(ctx, op, "pads_end"));
         let strides = int_array(ctx, op, "strides");
         let raw_filter_shape = filter_ty.shape.raw().to_vec();
-        let new = nce::create_nce_convolution(
+        let new = nce::create_nce_depth_convolution(
             ctx,
             InsertPos::Before(op),
             &loc_of(ctx, op),
             operands[0],
             aligned_filter,
             Some(weights_table_v),
-            None,
-            None,
-            None,
             strides,
             pad,
             raw_filter_shape,
             &ppe,
             out_ty,
-        );
-        // (The reference builds VPU::NCEDepthConvolutionOp — same
-        // operand/attr surface as NCEConvolution plus the dataPointer
-        // operand; the depthwise table rides the weightsTable slot on
-        // the legacy format.)
-        ctx.set_attr(
-            new,
-            "op_form",
-            Attribute::Str("NCEDepthConvolution".to_string()),
         );
         let results = ctx.op(new).results.clone();
         rw.replace_op(op, &results);
@@ -1120,7 +1141,7 @@ mod tests {
     }
 
     /// EltwiseToNCE on an ALIGNED Add (the zdec2 class with C=128 —
-    /// [1,128,4,4] NHWC): → VPU.NCEEltwise with the ADD op_type, the
+    /// [1,128,4,4] NHWC): → VPU.NCE.Eltwise with the ADD op_type, the
     /// default PPEIntAttr + quant_scale [1.0], and the SCL MPE engine.
     #[test]
     fn eltwise_add_converts_to_nce() {
@@ -1144,7 +1165,7 @@ mod tests {
             .unwrap();
         let ops = ctx.walk_block(body);
         let nce = ops[0];
-        assert_eq!(ctx.op(nce).name.to_string(), "VPU.NCEEltwise");
+        assert_eq!(ctx.op(nce).name.to_string(), "VPU.NCE.Eltwise");
         assert_eq!(
             ctx.op(nce).operands.len(),
             2,
@@ -1257,7 +1278,7 @@ mod tests {
         assert_eq!(ctx.op(ops[1]).name.to_string(), "IE.Convolution");
     }
 
-    /// An aligned conv (IC=16, OC=16) converts: NCEConvolution + the
+    /// An aligned conv (IC=16, OC=16) converts: NCE.Convolution + the
     /// aligned const filter + the legacy KG weights table const with
     /// the [OC,1,1,4] SI32 shape and the {0, 0xFFFFFF, scale, bias}
     /// words (the dpu-field-derivation KG entry form).
@@ -1310,7 +1331,7 @@ mod tests {
         let names: Vec<String> = ops.iter().map(|&o| ctx.op(o).name.to_string()).collect();
         let conv_pos = names
             .iter()
-            .position(|n| n == "VPU.NCEConvolution")
+            .position(|n| n == "VPU.NCE.Convolution")
             .expect("the aligned conv must convert");
         let nce = ops[conv_pos];
         // the weights-table operand + the KG words

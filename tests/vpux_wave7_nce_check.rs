@@ -213,7 +213,7 @@ fn convert_ie_to_vpu_nce_is_a_corpus_no_op() {
         let mut expected = pre.clone();
         if name == "mnist-12" {
             assert_eq!(
-                post.remove("VPU.NCEMaxPool"),
+                post.remove("VPU.NCE.MaxPool"),
                 Some(1),
                 "{name}: the aligned pool must convert"
             );
@@ -222,7 +222,7 @@ fn convert_ie_to_vpu_nce_is_a_corpus_no_op() {
         }
         if name == "zdec2" {
             assert_eq!(
-                post.remove("VPU.NCEConvolution"),
+                post.remove("VPU.NCE.Convolution"),
                 Some(13),
                 "{name}: the 13 aligned FC-route convs must convert"
             );
@@ -287,14 +287,14 @@ fn the_golden_blobs_carry_reference_dpu_tasks() {
     }
 }
 
-/// 3. THE PROOF-FLIP MECHANISM: a VPU.NCEEltwise on a corpus-shaped
+/// 3. THE PROOF-FLIP MECHANISM: a VPU.NCE.Eltwise on a corpus-shaped
 /// zattn-m4 module (the entry whose DefaultHW prefix is clean — it
 /// crosses 26 members today) breaks the no-op proofs at the FIRST
 /// NCE-facing member. FOUR FLIPS LANDED: the ConvertOpToDMA +
 /// EnsureNCEOpsSizeRequirements session crossed the legality member;
 /// the SparsifyWeights session translated the weights-sparsity member;
 /// the DetectInPlaceEltwise session translated the in-place member (the
-/// probe's own NCEEltwise DECLINES — fitIntoCMX); the tiling-family
+/// probe's own NCE.Eltwise DECLINES — fitIntoCMX); the tiling-family
 /// session translated TilingStrategyAssignment's decision skeleton and
 /// derived the tilingStrategy-attr-absence no-ops — the probe's chain
 /// now advances to the workloads split: **VPU.SplitNCEOpsOntoWorkloads**
@@ -306,7 +306,7 @@ fn the_default_hw_no_op_proofs_flip_when_nce_ops_appear() {
         eprintln!("zattn-m4: corpus absent, skipping");
         return;
     };
-    // Append a VPU.NCEEltwise consuming the module's VPU.MatMul result
+    // Append a VPU.NCE.Eltwise consuming the module's VPU.MatMul result
     // twice (same-type operands; the no-op proofs key on the op NAME,
     // not the shape) and return its result.
     let func_body = {
@@ -384,7 +384,7 @@ fn the_default_hw_no_op_proofs_flip_when_nce_ops_appear() {
         let has = ctx
             .walk_block(ctx.module_block())
             .iter()
-            .any(|&o| ctx.op(o).name.to_string() == "VPU.NCEEltwise");
+            .any(|&o| ctx.op(o).name.to_string() == "VPU.NCE.Eltwise");
         if !has {
             panic!("NCE op gone after member {i} ({})", e.name());
         }
@@ -402,14 +402,14 @@ fn the_default_hw_no_op_proofs_flip_when_nce_ops_appear() {
         "the loud form: {}",
         err.message
     );
-    // THE THIRD FLIP's DERIVATION: the probe's own NCEEltwise crossed
+    // THE THIRD FLIP's DERIVATION: the probe's own NCE.Eltwise crossed
     // VPU.DetectInPlaceEltwise WITHOUT the in-place mark — the
     // fitIntoCMX decline (the reference dump at the zdec2 position is
     // byte-identical BEFORE/AFTER: the same class)
     let probe = ctx
         .walk_block(ctx.module_block())
         .into_iter()
-        .find(|&o| ctx.op(o).name.to_string() == "VPU.NCEEltwise")
+        .find(|&o| ctx.op(o).name.to_string() == "VPU.NCE.Eltwise")
         .expect("the probe eltwise still present");
     assert!(
         ctx.get_attr(probe, "is_inplace").is_none(),
@@ -439,7 +439,7 @@ fn the_default_hw_no_op_proofs_flip_when_nce_ops_appear() {
 ///   **VPU.EfficientIROrder** — mnist's five NCE compute ops trip the
 ///   reorder (the next genuinely-firing untranslated member);/// - **zdec2**: its convs' weights DECLINE the ratio strategy (0
 ///   sparsified — the derivation, not an assumption), the chain crosses
-///   the sparsity pair AND DetectInPlaceEltwise (the 4 NCEEltwise ops
+///   the sparsity pair AND DetectInPlaceEltwise (the 4 NCE.Eltwise ops
 ///   all DECLINE in-place — the fitIntoCMX arm; the dump-proven
 ///   reference no-op: BEFORE/AFTER byte-identical) AND the tiling
 ///   family, and stops at **VPU.EfficientIROrder** (the reference FIRES
@@ -496,7 +496,7 @@ fn zdec2_and_mnist_cross_the_recorded_blockers() {
     // parallel agent's conversion/ tree) — the honest reachable
     // DefaultHW entry today. Both sparsity members cross (the convs'
     // weights decline the ratio strategy — 0 sparsified, the
-    // derivation), DetectInPlaceEltwise crosses (the 4 NCEEltwise ops
+    // derivation), DetectInPlaceEltwise crosses (the 4 NCE.Eltwise ops
     // DECLINE in-place — fitIntoCMX; the dump-proven reference no-op),
     // and the chain stops at TilingStrategyAssignment
     if let Some(mut ctx) = stage2a_run_to_nce("zdec2") {
@@ -504,7 +504,7 @@ fn zdec2_and_mnist_cross_the_recorded_blockers() {
         let mut entries = build_vpu_default_hw_pipeline_40xx();
         let (_idx, res) =
             run_until_first_loud_member(&mut entries, &mut ctx, &PassContext::default());
-        // STAGE28-ZDEC3 FLIP: the NCEEltwise kernel-geometry fix (the
+        // STAGE28-ZDEC3 FLIP: the NCE.Eltwise kernel-geometry fix (the
         // NCEEltwiseOpModel constants — nce_op_interfaces.hpp:71-88,
         // kernel {1,1}/strides {1,1}/zero pads, NEVER an attr) closed
         // SplitNCEOpsOntoWorkloads' loud arm — the run_to_nce state now
@@ -522,16 +522,16 @@ fn zdec2_and_mnist_cross_the_recorded_blockers() {
             0,
             "zdec2's convs decline the ratio strategy"
         );
-        // THE DUMP-PROVEN NO-OP: the 4 NCEEltwise ops are still
+        // THE DUMP-PROVEN NO-OP: the 4 NCE.Eltwise ops are still
         // present, none carrying the in-place mark (the reference's
         // BEFORE/AFTER dumps at the DetectInPlaceEltwise position are
         // byte-identical — the fitIntoCMX decline)
         let eltwise_ops: Vec<_> = ctx
             .walk_block(ctx.module_block())
             .into_iter()
-            .filter(|&o| ctx.op(o).name.to_string() == "VPU.NCEEltwise")
+            .filter(|&o| ctx.op(o).name.to_string() == "VPU.NCE.Eltwise")
             .collect();
-        assert_eq!(eltwise_ops.len(), 4, "zdec2's 4 NCEEltwise ops");
+        assert_eq!(eltwise_ops.len(), 4, "zdec2's 4 NCE.Eltwise ops");
         for op in eltwise_ops {
             assert!(
                 ctx.get_attr(op, "is_inplace").is_none(),
@@ -587,9 +587,9 @@ fn the_zattn_m4_divergence_ledger_stage2_is_translated() {
 /// PINNED positions between convert-to-mem-permute and the conversion,
 /// the corpus's channel-misaligned ops get expanded — and
 /// ConvertIEToVPUNCE stops being a corpus no-op: mnist-12's convs
-/// convert to VPU.NCEConvolution (the channel-alignment checks that
+/// convert to VPU.NCE.Convolution (the channel-alignment checks that
 /// failed in the wave-7 no-op derivation now pass: the expansion pads
-/// IC 1/8 and OC 8 to 16), zdec2's Adds convert to VPU.NCEEltwise
+/// IC 1/8 and OC 8 to 16), zdec2's Adds convert to VPU.NCE.Eltwise
 /// (logical C=1 padded to 16).
 /// the full stage-2a chain + ConvertLayers2VPU (the mnist route).
 fn stage2a_run(name: &str) -> Option<IrContext> {
@@ -747,15 +747,15 @@ fn stage2a_run_to_nce(name: &str) -> Option<IrContext> {
 
 #[test]
 fn stage_2a_expansion_flips_the_nce_no_op() {
-    // mnist-12: the convs convert to VPU.NCEConvolution
+    // mnist-12: the convs convert to VPU.NCE.Convolution
     if let Some(ctx) = stage2a_run("mnist-12") {
         let inv = inventory(&ctx);
-        let nce_conv = inv.get("VPU.NCEConvolution").copied().unwrap_or(0);
+        let nce_conv = inv.get("VPU.NCE.Convolution").copied().unwrap_or(0);
         let conv_left = inv.get("VPU.Convolution").copied().unwrap_or(0);
         eprintln!("mnist-12 after stage 2a: {inv:?}");
         assert!(
             nce_conv >= 1,
-            "mnist-12 carries no VPU.NCEConvolution — the stage-2a expansion did not unlock the convs (left: {inv:?})"
+            "mnist-12 carries no VPU.NCE.Convolution — the stage-2a expansion did not unlock the convs (left: {inv:?})"
         );
         assert_eq!(conv_left, 0, "an unconverted VPU.Convolution remains");
         // DUMP-DERIVED ROUND 2 — THE COMPOSITION GATE (the mission's
@@ -770,15 +770,15 @@ fn stage_2a_expansion_flips_the_nce_no_op() {
         // callback (the arch37xx LayerWithPostOpModel's Relu product —
         // mode=LRELU on non-quantized output) is translated in the
         // shared dialect tree: the two ReLU-fed convs convert to
-        // NCEConvolution with ppe_mode = LRELU, the third (the FC conv,
+        // NCE.Convolution with ppe_mode = LRELU, the third (the FC conv,
         // no ReLU) stays NOOP.
         assert_eq!(
             inv.get("VPU.ReLU").copied().unwrap_or(0),
             0,
             "the ReLUs must be fused as post_op (the dump's member-165 form)"
         );
-        let nce_pool = inv.get("VPU.NCEMaxPool").copied().unwrap_or(0);
-        assert_eq!(nce_pool, 2, "the mnist pools must convert to NCEMaxPool");
+        let nce_pool = inv.get("VPU.NCE.MaxPool").copied().unwrap_or(0);
+        assert_eq!(nce_pool, 2, "the mnist pools must convert to NCE.MaxPool");
         assert_eq!(nce_conv, 3, "the dump's 3-conv composition");
         assert_eq!(
             inv.get("VPU.Add").copied().unwrap_or(0),
@@ -791,7 +791,7 @@ fn stage_2a_expansion_flips_the_nce_no_op() {
             "the FC must be the 3rd conv (the dump's form)"
         );
         assert_eq!(
-            nce_conv + nce_pool + inv.get("VPU.NCEEltwise").copied().unwrap_or(0),
+            nce_conv + nce_pool + inv.get("VPU.NCE.Eltwise").copied().unwrap_or(0),
             5,
             "mnist-12 must carry exactly 5 NCE ops (the golden blob's DPU task count)"
         );
@@ -810,11 +810,11 @@ fn stage_2a_expansion_flips_the_nce_no_op() {
             1,
             "the FC conv output cut is the only surviving Slice (the dump's form)"
         );
-        // every NCEConvolution carries the folded bias operand (the
+        // every NCE.Convolution carries the folded bias operand (the
         // reference's 3-operand conv form)
         let mut lrelu_convs = 0usize;
         for &op in ctx.walk_block(ctx.module_block()).iter() {
-            if ctx.op(op).name == OpName::new("VPU", "NCEConvolution") {
+            if ctx.op(op).name == OpName::new("VPU", "NCE.Convolution") {
                 assert_eq!(
                     ctx.op(op).operands.len(),
                     3,
@@ -840,14 +840,14 @@ fn stage_2a_expansion_flips_the_nce_no_op() {
         );
 
         // THE KG WEIGHT-TABLE BYTE CHECK (the mission's stage-2a gate):
-        // every NCEConvolution carries the legacy KG table — the
+        // every NCE.Convolution carries the legacy KG table — the
         // [align16(OC),1,1,4] SI32 const with the {data_offset,
         // 0xFFFFFF, 0x3F800000, 0} word form and the 32 B word-0
         // stepping (the golden-blob KG form the emitters' decode
         // documents; dpu-field-derivation.md's entry table)
         let mut checked_tables = 0;
         for &op in ctx.walk_block(ctx.module_block()).iter() {
-            if ctx.op(op).name != OpName::new("VPU", "NCEConvolution") {
+            if ctx.op(op).name != OpName::new("VPU", "NCE.Convolution") {
                 continue;
             }
             // the weights table rides as the 3rd operand (after input +
@@ -949,7 +949,7 @@ fn stage_2a_expansion_flips_the_nce_no_op() {
         }
         assert_eq!(
             checked_tables, nce_conv,
-            "every NCEConvolution must carry a KG weights table"
+            "every NCE.Convolution must carry a KG weights table"
         );
     }
 
@@ -958,17 +958,17 @@ fn stage_2a_expansion_flips_the_nce_no_op() {
     // conv — the dump's form), 13 of them NCE-converted at
     // ConvertIEToVPUNCE (the 4 qk/pv convs block on the non-const
     // IC-padding path — the MemPermute-tail residual, see the report),
-    // and the 4 residual Adds convert to VPU.NCEEltwise (the dump's
+    // and the 4 residual Adds convert to VPU.NCE.Eltwise (the dump's
     // Add x4 — the reference's 23 DPU tasks = 17 conv + 4 eltwise +
     // 2 pool, the pools being the softmax-pad machinery our tail has
     // not yet built)
     if let Some(ctx) = stage2a_run_to_nce("zdec2") {
         let inv = inventory(&ctx);
         eprintln!("zdec2 after stage 2a: {inv:?}");
-        let nce_eltwise = inv.get("VPU.NCEEltwise").copied().unwrap_or(0);
+        let nce_eltwise = inv.get("VPU.NCE.Eltwise").copied().unwrap_or(0);
         assert_eq!(
             nce_eltwise, 4,
-            "zdec2's four residual Adds must convert to VPU.NCEEltwise"
+            "zdec2's four residual Adds must convert to VPU.NCE.Eltwise"
         );
         // the 13 LINEAR convs (ex-FC) convert — channel-aligned
         // (IC 128/256, OC 128/256) without needing the expansion. The
@@ -978,7 +978,7 @@ fn stage_2a_expansion_flips_the_nce_no_op() {
         // final inventory (IE.Convolution=17), and its NCE conversion
         // blocks on the non-const IC-padding path the un-collapsed
         // MemPermute tail leaves (the named residual — see the report)
-        let nce_conv = inv.get("VPU.NCEConvolution").copied().unwrap_or(0);
+        let nce_conv = inv.get("VPU.NCE.Convolution").copied().unwrap_or(0);
         let matmul_left = inv.get("IE.MatMul").copied().unwrap_or(0);
         assert_eq!(nce_conv, 13, "the 13 linear convs must convert");
         assert_eq!(matmul_left, 4, "the qk/pv quartet is the named residual");

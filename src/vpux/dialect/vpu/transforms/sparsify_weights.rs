@@ -145,13 +145,13 @@ impl Pass for SparsifyWeightsPass {
                 if name.dialect != "VPU" || !NCE_INTERFACE_OPS.contains(&name.op.as_str()) {
                     continue;
                 }
-                // :220-223 — NCECompressConvolution uses the compressed
+                // :220-223 — NCE.CompressConvolution uses the compressed
                 // convolution feature; skip.
-                if name.op == "NCECompressConvolution" {
+                if name.op == "NCE.CompressConvolution" {
                     continue;
                 }
                 // :175-178 — no weights-table operand ⇒ not a candidate
-                // (NCEEltwise/NCEMaxPool/NCEAveragePool class).
+                // (NCE.Eltwise/NCE.MaxPool/NCE.AveragePool class).
                 let operands = module.op(op).operands.clone();
                 if operands.len() < 3 {
                     continue;

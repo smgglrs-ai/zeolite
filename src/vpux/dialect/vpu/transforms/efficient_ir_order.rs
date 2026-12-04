@@ -42,7 +42,7 @@
 //!      present → loud.
 //! 4. **reordeNCEOpAsWeightScaleTable** (:420-461): requires a
 //!    weightTableScale operand whose producer chain bottom is an
-//!    NCEMaxPool/NCEEltwise BEFORE the consumer — the corpus NCE ops
+//!    NCE.MaxPool/NCE.Eltwise BEFORE the consumer — the corpus NCE ops
 //!    carry no scale operand (the 3-operand input/filter/weightsTable
 //!    form, the dump's own); a >3-operand NCE op errors loudly
 //!    (unclassified operand surface).
@@ -156,7 +156,7 @@ impl Pass for EfficientIROrderPass {
                 // :38-53 — the EltwiseOp multi-input arm: moveAfter the
                 // LAST parent (all operand definers, block-position
                 // order)
-                let is_eltwise = name.op == "NCEEltwise";
+                let is_eltwise = name.op == "NCE.Eltwise";
                 if is_eltwise && operands.len() > 1 {
                     let mut parents: Vec<OpId> = operands
                         .iter()
@@ -236,7 +236,7 @@ mod tests {
         let w_val = ctx.add_block_arg(body, ty(vec![16, 1, 1, 4]));
         let conv = create_op_at(
             &mut ctx,
-            OpName::new("VPU", "NCEConvolution"),
+            OpName::new("VPU", "NCE.Convolution"),
             vec![in_val, f_val, w_val],
             vec![ty(vec![1, 16, 28, 28])],
             Some("conv".into()),
@@ -245,7 +245,7 @@ mod tests {
         let conv_out = ctx.op(conv).results[0];
         let pool = create_op_at(
             &mut ctx,
-            OpName::new("VPU", "NCEMaxPool"),
+            OpName::new("VPU", "NCE.MaxPool"),
             vec![conv_out],
             vec![ty(vec![1, 16, 14, 14])],
             Some("pool".into()),
@@ -277,7 +277,7 @@ mod tests {
         let w_val = ctx.add_block_arg(body, ty(vec![16, 1, 1, 4]));
         let conv = create_op_at(
             &mut ctx,
-            OpName::new("VPU", "NCEConvolution"),
+            OpName::new("VPU", "NCE.Convolution"),
             vec![in_val, f_val, w_val],
             vec![ty(vec![1, 16, 28, 28])],
             Some("conv".into()),
@@ -285,7 +285,7 @@ mod tests {
         );
         let other = create_op_at(
             &mut ctx,
-            OpName::new("VPU", "NCEConvolution"),
+            OpName::new("VPU", "NCE.Convolution"),
             vec![in_val, f_val, w_val],
             vec![ty(vec![1, 16, 28, 28])],
             Some("other".into()),
@@ -295,7 +295,7 @@ mod tests {
         let conv_out = ctx.op(conv).results[0];
         let pool = create_op_at(
             &mut ctx,
-            OpName::new("VPU", "NCEMaxPool"),
+            OpName::new("VPU", "NCE.MaxPool"),
             vec![conv_out],
             vec![ty(vec![1, 16, 14, 14])],
             Some("pool".into()),

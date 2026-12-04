@@ -54,15 +54,16 @@ pub const SCATTER_UPDATE_SW_DMA: fn() -> OpName = || OpName::new("VPU", "Scatter
 /// EltwiseToNCE, ...) are a recorded wave-5 gap (weight tables / PPE /
 /// sparsity machinery); the names are registered so the legality surface
 /// and the registry lookups resolve.
-pub const NCE_CONVOLUTION: fn() -> OpName = || OpName::new("VPU", "NCEConvolution");
+pub const NCE_CONVOLUTION: fn() -> OpName = || OpName::new("VPU", "NCE.Convolution");
+pub const NCE_DEPTH_CONVOLUTION: fn() -> OpName = || OpName::new("VPU", "NCE.DepthConvolution");
 pub const NCE_COMPRESS_CONVOLUTION: fn() -> OpName =
-    || OpName::new("VPU", "NCECompressConvolution");
-pub const NCE_MATMUL: fn() -> OpName = || OpName::new("VPU", "NCEMatMul");
-pub const NCE_ELTWISE: fn() -> OpName = || OpName::new("VPU", "NCEEltwise");
-pub const NCE_PERMUTE: fn() -> OpName = || OpName::new("VPU", "NCEPermute");
-pub const NCE_MAX_POOL: fn() -> OpName = || OpName::new("VPU", "NCEMaxPool");
-pub const NCE_AVERAGE_POOL: fn() -> OpName = || OpName::new("VPU", "NCEAveragePool");
-pub const NCE_INTERPOLATE: fn() -> OpName = || OpName::new("VPU", "NCEInterpolate");
+    || OpName::new("VPU", "NCE.CompressConvolution");
+pub const NCE_MATMUL: fn() -> OpName = || OpName::new("VPU", "NCE.MatMul");
+pub const NCE_ELTWISE: fn() -> OpName = || OpName::new("VPU", "NCE.Eltwise");
+pub const NCE_PERMUTE: fn() -> OpName = || OpName::new("VPU", "NCE.Permute");
+pub const NCE_MAX_POOL: fn() -> OpName = || OpName::new("VPU", "NCE.MaxPool");
+pub const NCE_AVERAGE_POOL: fn() -> OpName = || OpName::new("VPU", "NCE.AveragePool");
+pub const NCE_INTERPOLATE: fn() -> OpName = || OpName::new("VPU", "NCE.Interpolate");
 
 /// VPU::XOp::create at `pos` — the shared builder core: same operands,
 /// explicit result types, the ORIGINAL op's attrs carried (the DRR

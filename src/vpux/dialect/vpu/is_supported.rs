@@ -197,7 +197,7 @@ pub fn is_aligned(ty: &crate::vpux::ir::types::NdType, alignment: i64) -> bool {
 
 /// nce_invariant.cpp:197-218 `isInputActTypeSupported` — the rank-4
 /// non-compressed form (supportsInputActCompression=false: the conv and
-/// eltwise legs; the compressed form is NCECompressConvolution-only).
+/// eltwise legs; the compressed form is NCE.CompressConvolution-only).
 pub fn is_input_act_type_supported(ty: &crate::vpux::ir::types::NdType, alignment: i64) -> bool {
     if ty.shape.rank() == 5 {
         return is_aligned(ty, alignment);
@@ -317,7 +317,7 @@ fn check_layouts_nhwc(tys: &[crate::vpux::ir::types::NdType]) -> bool {
 /// VPU::isSupportedConv (conv_utils.cpp:98-135) → isNCEConvSupported
 /// (:43-96) — NOW with the channel-alignment leg closed. The
 /// supportsInputActCompression=false form (the ConvToNCE probe uses the
-/// NCECompressConvolution form for compression).
+/// NCE.CompressConvolution form for compression).
 pub fn nce_convolution_is_supported_ie(
     ctx: &IrContext,
     op: OpId,

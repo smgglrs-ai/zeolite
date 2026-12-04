@@ -366,7 +366,7 @@ fn the_zattn_m4_divergence_ledger_is_updated() {
             "PINNED + PREFIX-PROVEN (wave 7): 80 members flattened with the corrected option resolution; the corpus crosses the no-op-proven prefix unchanged and stops at the in-stage binding members — VPU.TilingStrategyAssignment (the LayerCostModel/VPUNN tiling decision), VPU.ConvertOpToDMAForPerformantExecution (gqa's Gathers), the VF family (RoPE/Add are VerticalFusionOpInterface), and the post-stage-2 firing set (AdjustMemorySpace TRANSLATED; SparsifyWeights, the NCE workloads split, EnsureNCEOpsSizeRequirements queued)",
         ),
         (
-            "ConvertIEToVPUNCE (MatMul->NCEMatMul)",
+            "ConvertIEToVPUNCE (MatMul->NCE.MatMul)",
             "conversion/impl/convert_IE_to_VPU_NCE_strategy.cpp",
             "GAP — NOW THE BINDING STAGE: landing it flips the stage-1 no-op proofs (NCE ops appear) and turns AdjustMemorySpace/SparsifyWeights/workloads into firing members",
         ),

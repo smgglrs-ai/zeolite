@@ -52,7 +52,7 @@
 //!   workload_splitter.cpp:34-58): fires only on INVALID workloads —
 //!   sparse activations (findInvalidSparseOps over the S0-profile
 //!   sparsity constraint), depthwise (findInvalidDepthwiseOps) or
-//!   NCEPermute (findInvalidNCEPermuteOps) forms. No corpus NCE op is
+//!   NCE.Permute (findInvalidNCEPermuteOps) forms. No corpus NCE op is
 //!   depthwise or permute, and no sparse ACTIVATION exists (the
 //!   corpus's sparsity is weights-only — the WrapOpsInSparsifyDespa
 //!   rsifyPairs no-op) → the pass walks and declines.
@@ -133,15 +133,15 @@ struct KernelGeometry {
 
 fn kernel_geometry(ctx: &IrContext, op: OpId) -> Result<KernelGeometry, PassError> {
     let name = ctx.op(op).name.op.as_str();
-    // GQA/MNIST RECONCILE: the NCEEltwise arm landed with the zdec2
+    // GQA/MNIST RECONCILE: the NCE.Eltwise arm landed with the zdec2
     // session (stage28-zdec3) — the interface-model constants
     // (nce_op_interfaces.hpp:71-88 NCEEltwiseOpModel: kernel {1,1},
     // strides {1,1}, zero pads — NEVER an attr; zdec2's 4
     // res_attn NCEEltwises trip the old attr demand)
-    let kernel = if name == "NCEConvolution"
-        || name == "NCECompressConvolution"
-        || name == "NCEDepthConvolution"
-        || name == "NCEMatMul"
+    let kernel = if name == "NCE.Convolution"
+        || name == "NCE.CompressConvolution"
+        || name == "NCE.DepthConvolution"
+        || name == "NCE.MatMul"
     {
         // the raw filter shape [OC, IC, KY, KX]
         ctx.get_attr(op, "static_raw_filter_shape")
@@ -155,7 +155,7 @@ fn kernel_geometry(ctx: &IrContext, op: OpId) -> Result<KernelGeometry, PassErro
                     ctx.op(op).loc
                 ),
             })?
-    } else if name == "NCEEltwise" || name == "NCEReduce" {
+    } else if name == "NCE.Eltwise" || name == "NCE.Reduce" {
         // NCEEltwiseOpModel / NCEReduceOpModel (:71-88 / :301-318) — the
         // interface constants; the ops carry no kernel attrs
         vec![1, 1]
@@ -296,9 +296,9 @@ impl Pass for SplitNCEOpsOntoWorkloadsPass {
                 let os = out_ty.shape.raw();
                 let mpe_mode = if os.len() == 5 {
                     MPE_CUBOID_16X16
-                } else if name.op == "NCEEltwise" {
+                } else if name.op == "NCE.Eltwise" {
                     MPE_CUBOID_8X16
-                } else if name.op == "NCEConvolution" {
+                } else if name.op == "NCE.Convolution" {
                     get_mpe_mode_for_conv(os[1], os[2], os[3])
                 } else {
                     // MAXPOOL/AveragePool/DepthConvolution/Permute —
@@ -474,14 +474,14 @@ impl Pass for ComputeNCEInputWorkloadsPass {
                 let full_ic = channels(&in_ty)?;
                 let out_c = out_end[2] + 1;
                 let (in_z_begin, in_z_end) = match name.op.as_str() {
-                    "NCEConvolution" | "NCECompressConvolution" | "NCEMatMul" | "NCEReduce" => {
+                    "NCE.Convolution" | "NCE.CompressConvolution" | "NCE.MatMul" | "NCE.Reduce" => {
                         (0, full_ic)
                     }
-                    "NCEMaxPool"
-                    | "NCEAveragePool"
-                    | "NCEDepthConvolution"
-                    | "NCEEltwise"
-                    | "NCEPermute" => {
+                    "NCE.MaxPool"
+                    | "NCE.AveragePool"
+                    | "NCE.DepthConvolution"
+                    | "NCE.Eltwise"
+                    | "NCE.Permute" => {
                         // the aligned-channels rule: the workload z
                         // size is the output size when it aligns, the
                         // full input otherwise
@@ -547,7 +547,7 @@ impl Pass for ComputeNCEInputWorkloadsPass {
 // nce_cluster_task_rewriter.cpp's per-dpuTask createVPUMI40XXVariant).
 //
 // The mechanism: isDepthwiseOp (nce_utils.cpp:63-65) classifies
-// NCEMaxPool/NCEAveragePool/NCEDepthConvolution as depthwise-class;
+// NCE.MaxPool/NCE.AveragePool/NCE.DepthConvolution as depthwise-class;
 // findInvalidDepthwiseOps (workload_splitter.cpp:370-398) flags such an
 // op when a workload's channel count is NOT in supportedChannelsDW =
 // arch37xx::supportedChannelsForNPU37XX = {64, 32, 16}
@@ -563,7 +563,7 @@ impl Pass for ComputeNCEInputWorkloadsPass {
 // The other two invalid arms decline on the corpus (loud records):
 // findInvalidSparseOps requires a SparseTensorType RESULT
 // (workload_splitter.cpp:340-368 — the corpus's sparsity is
-// weights-only); findInvalidNCEPermuteOps requires an NCEPermute op
+// weights-only); findInvalidNCEPermuteOps requires an NCE.Permute op
 // (:400-428 — none exists).
 // ---------------------------------------------------------------------------
 
@@ -572,7 +572,7 @@ fn is_depthwise_op(name: &OpName) -> bool {
     name.dialect == "VPU"
         && matches!(
             name.op.as_str(),
-            "NCEDepthConvolution" | "NCEMaxPool" | "NCEAveragePool"
+            "NCE.DepthConvolution" | "NCE.MaxPool" | "NCE.AveragePool"
         )
 }
 
@@ -719,7 +719,7 @@ mod tests {
     #[test]
     fn mnist_conv1_workloads() {
         let mut ctx = nce_module(
-            "NCEConvolution",
+            "NCE.Convolution",
             vec![1, 16, 28, 28],
             vec![1, 16, 28, 28],
             vec![
@@ -740,7 +740,7 @@ mod tests {
         let op = ctx
             .walk_block(ctx.module_block())
             .into_iter()
-            .find(|&o| ctx.op(o).name.op == "NCEConvolution")
+            .find(|&o| ctx.op(o).name.op == "NCE.Convolution")
             .unwrap();
         assert_eq!(
             ctx.get_attr(op, "workload_out_end")
@@ -765,7 +765,7 @@ mod tests {
     #[test]
     fn mnist_pool1_workloads() {
         let mut ctx = nce_module(
-            "NCEMaxPool",
+            "NCE.MaxPool",
             vec![1, 16, 28, 28],
             vec![1, 16, 14, 14],
             vec![
@@ -783,7 +783,7 @@ mod tests {
         let op = ctx
             .walk_block(ctx.module_block())
             .into_iter()
-            .find(|&o| ctx.op(o).name.op == "NCEMaxPool")
+            .find(|&o| ctx.op(o).name.op == "NCE.MaxPool")
             .unwrap();
         assert_eq!(
             ctx.get_attr(op, "workload_out_end")
@@ -805,7 +805,7 @@ mod tests {
     #[test]
     fn mnist_pool2_workloads() {
         let mut ctx = nce_module(
-            "NCEMaxPool",
+            "NCE.MaxPool",
             vec![1, 16, 14, 14],
             vec![1, 16, 4, 4],
             vec![
@@ -823,7 +823,7 @@ mod tests {
         let op = ctx
             .walk_block(ctx.module_block())
             .into_iter()
-            .find(|&o| ctx.op(o).name.op == "NCEMaxPool")
+            .find(|&o| ctx.op(o).name.op == "NCE.MaxPool")
             .unwrap();
         assert_eq!(
             ctx.get_attr(op, "workload_in_end")
@@ -846,7 +846,7 @@ mod tests {
     #[test]
     fn mnist_fc_conv_workloads() {
         let mut ctx = nce_module(
-            "NCEConvolution",
+            "NCE.Convolution",
             vec![1, 256, 1, 1],
             vec![1, 16, 1, 1],
             vec![
@@ -867,7 +867,7 @@ mod tests {
         let op = ctx
             .walk_block(ctx.module_block())
             .into_iter()
-            .find(|&o| ctx.op(o).name.op == "NCEConvolution")
+            .find(|&o| ctx.op(o).name.op == "NCE.Convolution")
             .unwrap();
         assert_eq!(
             ctx.get_attr(op, "workload_in_end")

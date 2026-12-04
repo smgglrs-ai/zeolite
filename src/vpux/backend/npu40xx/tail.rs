@@ -117,7 +117,7 @@ const ROOT_ABSENT: &[(&str, &[(&str, &str)], &str)] = &[
     ),
     (
         "VPUIP.ConvWeightsCompression",
-        &[("VPUIP", "NCEClusterTask"), ("VPU", "NCEConvolution")],
+        &[("VPUIP", "NCEClusterTask"), ("VPU", "NCE.Convolution")],
         "conv_weights_compression.cpp — roots on NCE conv tasks",
     ),
     (

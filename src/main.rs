@@ -2865,6 +2865,145 @@ fn main() {
                 std::fs::write(&path, out).unwrap();
                 println!("vpux-dsie: walk-end IR dump written to {path}");
             }
+            // mile-20: ZEOLITE_DSIE_NCE_CENSUS=<path> — the NCE stage:
+            // run ConvertIEToVPUNCE (the LowerIE2VPU member,
+            // conversion/pipelines.cpp:30) over the CLOSED IE-exit graph
+            // and gate the exit census against the reference's own
+            // ConvertIEToVPUNCE.AFTER dump census — the first member of
+            // the VPU-dialect walk, the same member-boundary discipline
+            // as the IE-exit gate. A pattern failure prints as an NCE
+            // STOP (the first-stop table's owner) with the partial-state
+            // census below it.
+            if let Ok(nce_ref) = std::env::var("ZEOLITE_DSIE_NCE_CENSUS") {
+                if stopped_at.is_some() {
+                    println!("vpux-dsie: NCE stage SKIPPED (the IE walk stopped before the exit)");
+                } else {
+                    println!(
+                        "vpux-dsie: NCE stage — ConvertIEToVPUNCE (the LowerIE2VPU member, over the IE-exit graph):"
+                    );
+                    use zeolite::vpux::passes::Pass as _;
+                    // The NCE-roots quant-form census (the first-stop
+                    // owner table input): every strategy-target op's
+                    // weight/activation element + quant decoration,
+                    // classified — the substrate side of the reference
+                    // dump's own quant.uniform forms.
+                    {
+                        use std::collections::BTreeMap;
+                        let mut forms: BTreeMap<String, u32> = BTreeMap::new();
+                        for op in ctx.walk_block(ctx.module_block()) {
+                            let od = ctx.op(op);
+                            let is_root = matches!(
+                                od.name.op.as_str(),
+                                "Convolution"
+                                    | "GroupConvolution"
+                                    | "MatMul"
+                                    | "AvgPool"
+                                    | "MaxPool"
+                                    | "MaxPool8"
+                                    | "Add"
+                            ) && od.name.dialect.as_str() == "IE";
+                            if !is_root {
+                                continue;
+                            }
+                            let key = match od.operands.first().and_then(|&v| {
+                                ctx.defining_op(v)
+                                    .filter(|_| ctx.value(v).ty.quant.is_some())
+                            }) {
+                                Some(_) => "act:quant".to_string(),
+                                None => {
+                                    format!("act:{}", ctx.value(od.operands[0]).ty.elem_type.name())
+                                }
+                            };
+                            let wkey = od.operands.get(1).map(|&v| {
+                                let ty = &ctx.value(v).ty;
+                                match &ty.quant {
+                                    Some(q) => {
+                                        let form = match &**q {
+                                            zeolite::vpux::ir::types::QuantizedType::Uniform { .. } => "uniform",
+                                            zeolite::vpux::ir::types::QuantizedType::UniformPerAxis { .. } => "per-axis",
+                                        };
+                                        let storage = q.storage().to_string_form();
+                                        format!("w:{form}:{storage}")
+                                    }
+                                    None => format!("w:{}", ty.elem_type.name()),
+                                }
+                            });
+                            *forms
+                                .entry(format!("{} {} {}", od.name, key, wkey.unwrap_or_default()))
+                                .or_insert(0) += 1;
+                        }
+                        println!("vpux-dsie: NCE-root quant-form census:");
+                        for (k, n) in &forms {
+                            println!("vpux-dsie:   {n:>5} x {k}");
+                        }
+                    }
+                    let tp = std::time::Instant::now();
+                    let mut nce_pass =
+                        zeolite::vpux::conversion::convert_ie_to_vpu_nce::ConvertIEToVPUNCEPass;
+                    match nce_pass.run(&mut ctx, &zeolite::vpux::passes::PassContext::default()) {
+                        Ok(()) => println!(
+                            "vpux-dsie: [NCE] PASS {:<58} {:>9.1} ms",
+                            "ConvertIEToVPUNCE",
+                            tp.elapsed().as_secs_f64() * 1e3
+                        ),
+                        Err(e) => println!(
+                            "vpux-dsie: [NCE] STOP {:<58} FAILED: {}",
+                            "ConvertIEToVPUNCE", e.message
+                        ),
+                    }
+                    let exit = census(&ctx);
+                    let total: u32 = exit.values().sum();
+                    println!("vpux-dsie: NCE-exit census ({} ops):", total);
+                    let mut rows: Vec<(String, u32)> = exit.into_iter().collect();
+                    rows.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+                    for (t, n) in &rows {
+                        println!("vpux-dsie:   {t:<34} {n}");
+                    }
+                    let mut refc: std::collections::BTreeMap<String, u32> =
+                        std::collections::BTreeMap::new();
+                    for line in std::fs::read_to_string(&nce_ref)
+                        .unwrap_or_default()
+                        .lines()
+                    {
+                        let mut it = line.split('\t');
+                        if let (Some(t), Some(n)) = (it.next(), it.next()) {
+                            if t.trim() == "TOTAL" {
+                                continue;
+                            }
+                            if let Ok(v) = n.trim().parse() {
+                                refc.insert(t.trim().to_string(), v);
+                            }
+                        }
+                    }
+                    let ref_total: u32 = refc.values().sum();
+                    println!(
+                        "vpux-dsie: census diff vs the reference AFTER dump (ours {total} vs ref {ref_total}):"
+                    );
+                    let ours: std::collections::BTreeMap<String, u32> =
+                        rows.iter().cloned().collect();
+                    let mut types: std::collections::BTreeSet<String> =
+                        ours.keys().chain(refc.keys()).cloned().collect();
+                    let mut diffs = 0usize;
+                    for t in types {
+                        let (a, c) = (
+                            ours.get(&t).copied().unwrap_or(0),
+                            refc.get(&t).copied().unwrap_or(0),
+                        );
+                        if a != c {
+                            println!(
+                                "vpux-dsie:   {t:<34} ours {a:>5}  ref {c:>5}  delta {:+}",
+                                a as i64 - c as i64
+                            );
+                            diffs += 1;
+                        }
+                    }
+                    if diffs == 0 && total == ref_total {
+                        println!("vpux-dsie: NCE-EXIT CENSUS GATE PASS");
+                    } else {
+                        println!("vpux-dsie: NCE-EXIT CENSUS GATE OPEN ({diffs} type diffs)",);
+                    }
+                }
+            }
         }
         "vpux-walk" => {
             // zeolite vpux-walk <model.xml> <model.bin> — the FIRST-MILE

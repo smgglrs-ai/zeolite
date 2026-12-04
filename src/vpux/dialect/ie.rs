@@ -777,6 +777,28 @@ pub fn storage_elem_of(ctx: &IrContext, op: OpId) -> Option<ElemType> {
     ElemType::from_name(name)
 }
 
+/// A const.Declare's payload byte window — the substrate's dual attr
+/// spelling: pass-materialized consts carry Bytes under BOTH
+/// "content_bytes" and "content"; IMPORTED consts carry the Opaque
+/// print form under "content" with the Bytes window under
+/// "content_bytes" (the reshape.cpp:129-132 convention, ie.rs:604-609).
+/// Readers that need the actual bytes (the KG table builder, the
+/// align paths, the bias folds) must go through here.
+pub fn const_payload_bytes(ctx: &IrContext, op: OpId) -> Option<Vec<u8>> {
+    let od = ctx.op(op);
+    if od.name != OpName::new("const", "Declare") {
+        return None;
+    }
+    match od
+        .attrs
+        .get("content_bytes")
+        .or_else(|| od.attrs.get("content"))
+    {
+        Some(Attribute::Bytes(b)) => Some(b.clone()),
+        _ => None,
+    }
+}
+
 /// `Content::getValues<T>` — convert the storage bytes to the
 /// destination element (the on-the-fly conversion over
 /// getStorageElemType). F32→F16 is the golden mnist's own path (the

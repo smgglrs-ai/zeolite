@@ -218,7 +218,7 @@ mod tests {
 
     #[test]
     fn nce_op_gets_cmx_copies_on_both_sides() {
-        let (mut ctx, body, nce) = one_func_with_nce("NCEConvolution");
+        let (mut ctx, body, nce) = one_func_with_nce("NCE.Convolution");
         AdjustMemorySpacePass::run_over(&mut ctx).unwrap();
         let ops: Vec<OpName> = ctx
             .block(body)
@@ -234,7 +234,7 @@ mod tests {
                 "VPU.Placeholder",
                 "VPU.Copy",
                 "VPU.Copy",
-                "VPU.NCEConvolution",
+                "VPU.NCE.Convolution",
                 "VPU.Copy",
                 "func.return",
             ]
@@ -262,7 +262,7 @@ mod tests {
 
     #[test]
     fn shared_input_is_copied_once() {
-        let (mut ctx, _body, _nce) = one_func_with_nce("NCEConvolution");
+        let (mut ctx, _body, _nce) = one_func_with_nce("NCE.Convolution");
         // make the second operand the same value as the first
         let body = _body;
         let first_input = ctx.op(_nce).operands[0];
@@ -280,7 +280,7 @@ mod tests {
 
     #[test]
     fn non_nce_ops_are_untouched() {
-        let (mut ctx, body, _nce) = one_func_with_nce("NCEConvolution");
+        let (mut ctx, body, _nce) = one_func_with_nce("NCE.Convolution");
         // rename the NCE op to a non-NCE name and re-run
         let nce = _nce;
         ctx.op_mut(nce).name = OpName::new("VPU", "MatMul");

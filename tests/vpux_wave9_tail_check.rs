@@ -551,7 +551,7 @@ fn the_zattn_m4_divergence_ledger_is_updated() {
             "PINNED + PREFIX-PROVEN + SKIP-RECORDED (waves 7-8)",
         ),
         (
-            "ConvertIEToVPUNCE (MatMul->NCEMatMul)",
+            "ConvertIEToVPUNCE (MatMul->NCE.MatMul)",
             "conversion/impl/convert_IE_to_VPU_NCE_strategy.cpp",
             "TRANSLATED (wave 7), corpus no-op — the NCE divergence is UPSTREAM (the stage-2a IE-tail residual; the golden blob's task.dpu.invariant proves the reference routed m4's MatMul to the DPU)",
         ),

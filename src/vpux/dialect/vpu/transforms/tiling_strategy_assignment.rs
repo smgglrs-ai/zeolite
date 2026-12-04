@@ -273,25 +273,25 @@ pub const TILING_BUILDER_OPS: &[&str] = &[
     "TopK",
     "YuvToRgb",
     // the NCE family (dpu.td:137-733 et al.)
-    "NCEAveragePool",
-    "NCECompressConvolution",
-    "NCEConvolution",
-    "NCEDepthConvolution",
-    "NCEEltwise",
-    "NCEInterpolate",
-    "NCEMatMul",
-    "NCEMaxPool",
-    "NCEPermute",
-    "NCEReduce",
+    "NCE.AveragePool",
+    "NCE.CompressConvolution",
+    "NCE.Convolution",
+    "NCE.DepthConvolution",
+    "NCE.Eltwise",
+    "NCE.Interpolate",
+    "NCE.MatMul",
+    "NCE.MaxPool",
+    "NCE.Permute",
+    "NCE.Reduce",
 ];
 
 /// The NCE conv-family ops whose `fitIntoCMX` reserves the per-OC
 /// weight-table buffers (nce_convolution.cpp:68-70 et al.).
 const NCE_CONV_FAMILY: &[&str] = &[
-    "NCEConvolution",
-    "NCECompressConvolution",
-    "NCEDepthConvolution",
-    "NCEMatMul",
+    "NCE.Convolution",
+    "NCE.CompressConvolution",
+    "NCE.DepthConvolution",
+    "NCE.MatMul",
 ];
 
 fn is_tiling_builder(name: &OpName) -> bool {
@@ -522,7 +522,7 @@ mod tests {
         )
     }
 
-    /// one func with a single VPU.NCEConvolution (input, filter,
+    /// one func with a single VPU.NCE.Convolution (input, filter,
     /// weights-table operands as block args — the mnist conv1 shape
     /// family)
     fn conv_module(input: Vec<i64>, filter: Vec<i64>, out: Vec<i64>) -> IrContext {
@@ -539,7 +539,7 @@ mod tests {
         let w_val = ctx.add_block_arg(body, ty(vec![out[1], 1, 1, 4]));
         let conv = create_op_at(
             &mut ctx,
-            OpName::new("VPU", "NCEConvolution"),
+            OpName::new("VPU", "NCE.Convolution"),
             vec![in_val, f_val, w_val],
             vec![ty(out)],
             Some("Conv_test".to_string()),
@@ -604,7 +604,7 @@ mod tests {
     fn tiling_strategy_attr_breaks_the_no_op_loudly() {
         let mut ctx = conv_module(vec![1, 16, 28, 28], vec![16, 16, 5, 5], vec![1, 16, 28, 28]);
         for op in ctx.walk_block(ctx.module_block()) {
-            if ctx.op(op).name.op == "NCEConvolution" {
+            if ctx.op(op).name.op == "NCE.Convolution" {
                 ctx.set_attr(op, "tilingStrategy", Attribute::IntArray(vec![1, 1, 1, 1]));
             }
         }

@@ -458,7 +458,7 @@ fn build_characterization() -> String {
     out.push_str("# corrected to the reference's IE::MaxPoolOp (the CMTO pools are\n");
     out.push_str("# IE.MaxPool; the MaxPool8 twin covers the importer's legacy name;\n");
     out.push_str("# pool_to_nce reads the kernel_size attr spelling) — zdec2's 2 pools\n");
-    out.push_str("# convert at 24 (VPU.NCEMaxPool 2: the DefaultHW-exit NCE composition\n");
+    out.push_str("# convert at 24 (VPU.NCE.MaxPool 2: the DefaultHW-exit NCE composition\n");
     out.push_str("# 17+4+2 = THE REFERENCE'S 23) and gqa-rot's 3 pools convert the same\n");
     out.push_str("# way (the gqa2 session's named next owner, closed by the same fix).\n");
     out.push_str("#\n");
@@ -505,7 +505,7 @@ fn build_characterization() -> String {
     out.push_str("# MP->AR->PQ chains become MP->AR->PC, PQ 2->0 / PC 31->33, the\n");
     out.push_str("# reference's exact member-265 exit numbers (the live pair\n");
     out.push_str("# docs/data/zdec2-PropagateMemPermuteBeforeOp-{BEFORE,AFTER}.ir).\n");
-    out.push_str("# 24 on zdec2 now CONVERTS (15 VPU.NCEConvolution + 4 VPU.NCEEltwise,\n");
+    out.push_str("# 24 on zdec2 now CONVERTS (15 VPU.NCE.Convolution + 4 VPU.NCE.Eltwise,\n");
     out.push_str("# no STAGE-FAILED — the PermuteQuantizeToNCEPermute blocker is\n");
     out.push_str("# dissolved). THE DUMP-DERIVED ROUND 6: the order-annotation\n");
     out.push_str("# divergence is RESOLVED at its root (our own 23j translation\n");
@@ -519,11 +519,11 @@ fn build_characterization() -> String {
     out.push_str("# form MP 2 / PC 37 / PQ 0 / MaxPool 2 (the AR 51-vs-43,\n");
     out.push_str("# SC 16-vs-11, Expand 4-vs-2, Slice 6-vs-0 residuals are owned by\n");
     out.push_str("# the recorded OSE-remainder + baseline gaps; the 15-vs-13\n");
-    out.push_str("# NCEConvolution delta by the same population). mnist-12 GATES\n");
+    out.push_str("# NCE.Convolution delta by the same population). mnist-12 GATES\n");
     out.push_str("# the round-5 over-fire hazard: the executor now fuses its single\n");
     out.push_str("# MP into the pool ODU (the reference's own member-291 mnist\n");
-    out.push_str("# behavior), CMTO takes nothing, and 25 PASSES (3 NCEConvolution\n");
-    out.push_str("# + 2 NCEMaxPool). 25 on zdec2 fails at the IE.MaxPool rename\n");
+    out.push_str("# behavior), CMTO takes nothing, and 25 PASSES (3 NCE.Convolution\n");
+    out.push_str("# + 2 NCE.MaxPool). 25 on zdec2 fails at the IE.MaxPool rename\n");
     out.push_str("# (cross-tree, the conversion/ backend the parallel agent owns).\n");
     out.push_str("#\n");
     out.push_str("# THE DUMP-DERIVED ROUND 7 (the IE residual round): the OSE\n");
@@ -546,9 +546,9 @@ fn build_characterization() -> String {
     out.push_str("# affine_reshape.cpp:130-139); the exit 23r: MP 2 / PC 37 /\n");
     out.push_str("# MaxPool 2 / SC 11 / Expand 2 / Slice 0 — everything but AR\n");
     out.push_str("# (47 vs 43, the +4 middle-chain baseline). 24 CONVERTS ALL 17\n");
-    out.push_str("# convs: 17 VPU.NCEConvolution + 4 VPU.NCEEltwise = the\n");
+    out.push_str("# convs: 17 VPU.NCE.Convolution + 4 VPU.NCE.Eltwise = the\n");
     out.push_str("# reference's LIVE conversion output (the tree's 137_503 file;\n");
-    out.push_str("# the round-5/6 '13 NCEConvolution' gate number was a miscount\n");
+    out.push_str("# the round-5/6 '13 NCE.Convolution' gate number was a miscount\n");
     out.push_str("# of the 23 NCE ops — 17 conv + 4 eltwise + 2 pool — corrected\n");
     out.push_str("# this round); the 2 pv convs previously blocked convert now\n");
     out.push_str("# that the EAC concat/zero-const filter types keep the OYXI\n");

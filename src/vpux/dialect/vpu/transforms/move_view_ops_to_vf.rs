@@ -69,14 +69,14 @@ const VF_INTERFACE_CORPUS_OPS: &[&str] = &[
     "MemPermute",
     "DepthToSpace",
     "SoftMax",
-    "NCEConvolution",
-    "NCECompressConvolution",
-    "NCEDepthConvolution",
-    "NCEMatMul",
-    "NCEEltwise",
-    "NCEMaxPool",
-    "NCEAveragePool",
-    "NCEReduce",
+    "NCE.Convolution",
+    "NCE.CompressConvolution",
+    "NCE.DepthConvolution",
+    "NCE.MatMul",
+    "NCE.Eltwise",
+    "NCE.MaxPool",
+    "NCE.AveragePool",
+    "NCE.Reduce",
     "RoPE",
     // the activation family (activation.td) — none on the corpus today
     "ReLU",
@@ -116,10 +116,10 @@ const TILING_VIEW_LIKE_OPS: &[&str] = &[
 /// The NCE ops carrying a weights operand at index 1 (dpu.td operand
 /// lists; create_nce_convolution's [input, filter, ...] layout).
 const NCE_WEIGHTS_OPS: &[&str] = &[
-    "NCEConvolution",
-    "NCECompressConvolution",
-    "NCEDepthConvolution",
-    "NCEMatMul",
+    "NCE.Convolution",
+    "NCE.CompressConvolution",
+    "NCE.DepthConvolution",
+    "NCE.MatMul",
 ];
 
 pub struct MoveViewOpsToVerticalFusionPass;

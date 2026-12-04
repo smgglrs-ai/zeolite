@@ -73,8 +73,8 @@
 //! Every other bufferizable VPU op (the :905-931 attach list + the SW
 //! attach list :341-547 + the NCE set in
 //! bufferize_vpu_nce_ops_interface.cpp) fails LOUDLY by name with its
-//! pattern file — no stand-ins. The NCE set (VPU.NCEConvolution /
-//! NCEMaxPool / NCEEltwise → VPUIP.NCEClusterTask) is translated in
+//! pattern file — no stand-ins. The NCE set (VPU.NCE.Convolution /
+//! NCE.MaxPool / NCE.Eltwise → VPUIP.NCEClusterTask) is translated in
 //! `nce_cluster_task.rs`.
 
 use crate::vpux::backend::lower_vpu2_vpuip::nce_cluster_task;
@@ -649,13 +649,13 @@ fn bufferize_one(ctx: &mut IrContext, op: OpId) -> Result<(), PassError> {
         }
         // bufferize_vpu_nce_ops_interface.cpp — the NCE members the
         // corpus reaches (translated in nce_cluster_task.rs)
-        ("VPU", "NCEConvolution") => {
+        ("VPU", "NCE.Convolution") => {
             nce_cluster_task::bufferize_nce_convolution(ctx, op, &PassContext::default())
         }
-        ("VPU", "NCEMaxPool") => {
+        ("VPU", "NCE.MaxPool") => {
             nce_cluster_task::bufferize_nce_max_pool(ctx, op, &PassContext::default())
         }
-        ("VPU", "NCEEltwise") => {
+        ("VPU", "NCE.Eltwise") => {
             nce_cluster_task::bufferize_nce_eltwise(ctx, op, &PassContext::default())
         }
         // every other bufferizable VPU op: loud, by name, with its

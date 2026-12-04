@@ -206,14 +206,14 @@ fn the_zattn_m4_divergence_ledger_is_pinned() {
             "PINNED + PREFIX-PROVEN (wave 7, tests/vpux_wave7_vpu_default_hw_check.rs): the corpus crosses the no-op-proven prefix UNCHANGED; the in-stage binding member is VPU.TilingStrategyAssignment (the LayerCostModel/VPUNN tiling decision)",
         ),
         (
-            "ConvertIEToVPUNCE (the MatMul->NCEMatMul strategy)",
+            "ConvertIEToVPUNCE (the MatMul->NCE.MatMul strategy)",
             "conversion/impl/convert_IE_to_VPU_NCE_strategy.cpp — weight tables, PPE",
-            "GAP (wave 5) — zattn-m4's MatMul becomes VPU.NCEMatMul here",
+            "GAP (wave 5) — zattn-m4's MatMul becomes VPU.NCE.MatMul here",
         ),
         (
             "OneShotBufferizeVPU2VPUIP + the bufferize pattern sets",
             "conversion/passes/VPU2VPUIP/bufferize_vpu_*_interface.cpp (3.7k l)",
-            "GAP (wave 6) — VPU.NCEMatMul becomes VPUIP.NCEClusterTask here (the decomposition ledger in lower_vpu2_vpuip.rs)",
+            "GAP (wave 6) — VPU.NCE.MatMul becomes VPUIP.NCEClusterTask here (the decomposition ledger in lower_vpu2_vpuip.rs)",
         ),
         (
             "async scheduling + ConvertAsyncOpsToTasks",
@@ -243,7 +243,7 @@ fn the_zattn_m4_divergence_ledger_is_pinned() {
     assert!(ledger[0].2.contains("wave 7"));
     assert!(ledger[1]
         .2
-        .contains("zattn-m4's MatMul becomes VPU.NCEMatMul"));
+        .contains("zattn-m4's MatMul becomes VPU.NCE.MatMul"));
     // the ELF-side gap notes the proven container
     assert!(ledger[5].2.contains("round-trip"));
 }

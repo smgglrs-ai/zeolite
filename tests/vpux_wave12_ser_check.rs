@@ -457,7 +457,7 @@ fn the_rope_work_item_and_mapped_inference_content() {
 /// the SW attach list, NOT the NCE interface). The chain now completes
 /// to the task graph in the SW form. THE GOLDEN DIVERGENCE, named: the
 /// golden m4 blob carries task.dpu + NO shave sections (1 DPU task) —
-/// the reference NCE-converted the conv (VPU.NCEConvolution →
+/// the reference NCE-converted the conv (VPU.NCE.Convolution →
 /// bufferize_vpu_nce_ops_interface → NCEClusterTask), while our chain's
 /// ConvertIEToVPUNCE declined it (the un-converted fallback). The DPU
 /// form is the round-3 composition dependency (the NCE conversion of

@@ -477,6 +477,49 @@ pub fn create_nce_convolution(
     op
 }
 
+/// dpu.td:430 VPU_NCEDepthConvolutionOp — DepthConvToNCE's target
+/// (convert_IE_to_VPU_NCE.cpp:601-616: NCEDepthConvolutionOp::create
+/// with the null reduce-xy / multi-cluster / s2dd2s extras — the same
+/// operand/attr surface as NCE.Convolution, the depthwise table riding
+/// the weightsTable slot on the legacy format).
+#[allow(clippy::too_many_arguments)]
+pub fn create_nce_depth_convolution(
+    ctx: &mut IrContext,
+    pos: InsertPos,
+    loc: &str,
+    input: ValueId,
+    filter: ValueId,
+    weights_table: Option<ValueId>,
+    strides: Vec<i64>,
+    pad: Vec<i64>,
+    raw_filter_shape: Vec<i64>,
+    ppe: &PpeIntAttr,
+    result_ty: NdType,
+) -> OpId {
+    let mut operands = vec![input, filter];
+    if let Some(v) = weights_table {
+        operands.push(v);
+    }
+    let op = create_nce_op(
+        ctx,
+        crate::vpux::dialect::vpu::ops::NCE_DEPTH_CONVOLUTION(),
+        operands,
+        vec![result_ty],
+        loc,
+        pos,
+    );
+    ctx.set_attr(op, "strides", Attribute::IntArray(strides));
+    ctx.set_attr(op, "pad", Attribute::IntArray(pad));
+    ctx.set_attr(
+        op,
+        "static_raw_filter_shape",
+        Attribute::IntArray(raw_filter_shape),
+    );
+    ppe.set_on(ctx, op);
+    set_mpe_engine_attr(ctx, op);
+    op
+}
+
 /// dpu.td NPU_NCECompressConvolutionOp (the compressed-channel conv —
 /// ConvToNCE's isCompressConvSupported branch, :233-241).
 #[allow(clippy::too_many_arguments)]

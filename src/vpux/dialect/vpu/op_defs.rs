@@ -572,7 +572,7 @@ mod tests {
         // NCEOpInterface itself is NOT a tablegen trait — it is
         // attached at RUNTIME by arch-specific external models
         // (NPU37XX/dialect/VPU/impl/nce_op_interfaces.cpp:101-116;
-        // NCEConvolution/MatMul/Reduce/Interpolate/CompressConvolution/
+        // NCE.Convolution/MatMul/Reduce/Interpolate/CompressConvolution/
         // DepthConvolution/MaxPool/AveragePool/Eltwise/Permute) — the
         // recorded behavioral follow-up (see docs/vpux-opsvpu-report.md).
         let mut nce_count = 0;

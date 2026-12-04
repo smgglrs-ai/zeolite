@@ -601,7 +601,7 @@ fn generate_zero_const(
     // finding: the rank-canonical NCHW here re-typed the EAC-padded
     // pv filters OIYX where the reference keeps OYXI, and the two pv
     // convs then failed ConvertIEToVPUNCE's OYXI layout check — the
-    // 15-vs-17 NCEConvolution delta)
+    // 15-vs-17 NCE.Convolution delta)
     let ty = crate::vpux::ir::types::NdType::new(
         crate::vpux::ir::types::Shape(pad_shape),
         filter_ty.order,

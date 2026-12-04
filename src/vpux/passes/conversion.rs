@@ -309,6 +309,19 @@ pub trait ConversionPattern {
     fn converter_id(&self) -> usize {
         0
     }
+    /// Whether this is an mlir OpConversionPattern (type-converter
+    /// semantics: remapped operands carry CONVERTED types, replacements
+    /// of a different type materialize unresolved casts) or a PLAIN
+    /// OpRewritePattern (PatternRewriter semantics: operands are read
+    /// as-is, replaceOp rewires uses DIRECTLY regardless of type — the
+    /// ConvertIEToVPUNCE family, every matchAndRewrite taking a plain
+    /// mlir::PatternRewriter&). applyPartialConversion drives BOTH
+    /// through the same rewriter; the remap/materialization machinery
+    /// is opted into by the OpConversionPattern base, never by a plain
+    /// pattern.
+    fn is_op_conversion_pattern(&self) -> bool {
+        true
+    }
     fn match_and_rewrite(&self, op: OpId, rw: &mut ConversionDriver) -> Result<bool, String>;
 }
 
@@ -339,6 +352,13 @@ pub struct ConversionDriver<'c> {
     /// (convert_shape_to_4d.cpp:4107-4115).
     mat_counts: HashMap<String, u32>,
     current_converter: usize,
+    /// The current pattern's class (plain vs OpConversion) — set before
+    /// each match_and_rewrite; a plain pattern's replaceOp rewires
+    /// directly (no Source materialization) and its remapped operands
+    /// are the original values.
+    current_plain: bool,
+    /// Ops replaced under PLAIN semantics — direct rewiring at commit.
+    plain_replaced: HashSet<OpId>,
 }
 
 impl<'c> ConversionDriver<'c> {
@@ -354,6 +374,8 @@ impl<'c> ConversionDriver<'c> {
             cast_info: HashMap::new(),
             mat_counts: HashMap::new(),
             current_converter: 0,
+            current_plain: false,
+            plain_replaced: HashSet::new(),
         }
     }
 
@@ -374,6 +396,12 @@ impl<'c> ConversionDriver<'c> {
     /// desired type; a miss builds an unresolved TARGET materialization
     /// right after the current mapped producer.
     pub fn remapped_operands(&mut self, op: OpId) -> Result<Vec<ValueId>, String> {
+        // A PLAIN pattern reads the original operands (mlir: the
+        // OpConversionPattern base is what remaps; commit's
+        // replace_all_uses_with fixes the new ops' operands up).
+        if self.current_plain {
+            return Ok(self.ctx.op(op).operands.clone());
+        }
         let orig: Vec<ValueId> = self.ctx.op(op).operands.clone();
         let root_loc = self.ctx.op(op).loc.clone().unwrap_or_default();
         let mut remapped = Vec::with_capacity(orig.len());
@@ -429,6 +457,9 @@ impl<'c> ConversionDriver<'c> {
         }
         self.replaced.push(op);
         self.replaced_set.insert(op);
+        if self.current_plain {
+            self.plain_replaced.insert(op);
+        }
     }
 
     /// replaceOp on a multi-result op where only the FIRST result has a
@@ -445,6 +476,9 @@ impl<'c> ConversionDriver<'c> {
         self.mapping.map(results[0], vec![new_value]);
         self.replaced.push(op);
         self.replaced_set.insert(op);
+        if self.current_plain {
+            self.plain_replaced.insert(op);
+        }
     }
 
     /// rewriter.eraseOp inside a conversion is a replaceOp with no
@@ -517,7 +551,15 @@ impl<'c> ConversionDriver<'c> {
         &mut self,
         value: ValueId,
         converter_id: usize,
+        direct: bool,
     ) -> Option<ValueId> {
+        if direct {
+            // Plain PatternRewriter::replaceOp — the mapped replacement
+            // rewires every use directly, regardless of type.
+            if let Some(repl) = self.mapping.lookup_or_null(self.ctx, value, None) {
+                return Some(repl[0]);
+            }
+        }
         let orig_ty = self.ctx.value(value).ty.clone();
         if let Some(repl) = self
             .mapping
@@ -611,6 +653,7 @@ impl<'c> ConversionDriver<'c> {
                     }
                 }
                 self.current_converter = p.converter_id();
+                self.current_plain = !p.is_op_conversion_pattern();
                 match p.match_and_rewrite(op, self) {
                     Ok(true) => {
                         converted = true;
@@ -645,11 +688,13 @@ impl<'c> ConversionDriver<'c> {
         // 1. ReplaceOperationRewrite::commit — resolve each replaced op's
         // results to original-typed values, RAIW, then unlink+erase.
         let replaced: Vec<OpId> = std::mem::take(&mut self.replaced);
+        let plain_replaced = std::mem::take(&mut self.plain_replaced);
         for &op in &replaced {
             let results = self.ctx.op(op).results.clone();
             let conv_id = 0;
+            let direct = plain_replaced.contains(&op);
             for r in results {
-                if let Some(repl) = self.find_or_build_replacement_value(r, conv_id) {
+                if let Some(repl) = self.find_or_build_replacement_value(r, conv_id, direct) {
                     self.ctx.replace_all_uses_with(r, repl);
                 }
             }

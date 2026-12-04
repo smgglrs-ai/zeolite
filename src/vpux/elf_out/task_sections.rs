@@ -2339,7 +2339,7 @@ fn emit_dpu_tasks(
             // K-split-combine eltwise (workload_dpu_mm's
             // gen_eltwise_add_* — docs/dpu-field-derivation.md "The
             // eltwise add"), generalized from the dense z-line 1x1-spatial
-            // form to the NCEEltwise task's shapes: operand A = the
+            // form to the NCE.Eltwise task's shapes: operand A = the
             // WEIGHTS-slot input (input2 rides the weight pipeline,
             // nce_cluster_task.rs :810), operand B = the input slot, the
             // spatial words from the memrefs.
@@ -2369,7 +2369,7 @@ fn emit_dpu_tasks(
                 let mut var =
                     crate::workload_dpu_mm::gen_eltwise_add_variant(c, a_addr, &cfg, inv_addr);
                 // the spatial generalization (the matmul form hardcodes the
-                // 1x1 dense z-line; the NCEEltwise task carries its own
+                // 1x1 dense z-line; the NCE.Eltwise task carries its own
                 // H/W — the same word layouts the conv path writes)
                 inv.registers.tensor_size0 = (w as u32) | ((h as u32) << 14);
                 inv.registers.te_dim0 = (oh as u32 - 1) | ((c as u32 - 1) << 13);

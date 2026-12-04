@@ -8,7 +8,7 @@
 //!
 //! # The pattern (:43-102)
 //!
-//! An NCEEltwise is marked in-place only when EVERY gate passes:
+//! An NCE.Eltwise is marked in-place only when EVERY gate passes:
 //! 1. not already `is_inplace` (:47-49);
 //! 2. **it does NOT fit into CMX** (:55-59, #65421) —
 //!    `NCEEltwiseOp::fitIntoCMX(input1, input2, output)`
@@ -39,7 +39,7 @@
 //!   quant/sprLUT-carrying variant, unreachable on this substrate
 //!   (same judgment class as `is_quantized_elem`, nce.rs:360-365).
 //! - **`getReduceOutputBuffers`** (tile_utils.cpp:2378-2434): the
-//!   early return `getNumResults() < 2` covers every corpus NCEEltwise
+//!   early return `getNumResults() < 2` covers every corpus NCE.Eltwise
 //!   (single result); a multi-result op would LOUD-error rather than
 //!   silently skip its reduce buffers.
 //! - **`hasUnboundedDynamicShape`** (types.cpp:432-436): the substrate
@@ -145,8 +145,8 @@ pub(crate) fn aligned_buffers_requirement_40xx(buffers: &[i64]) -> Result<i64, S
 }
 
 /// `NCEInvariant::getWeightsTableSize(op, OC, ...)` (nce_invariant.cpp:
-/// 231-257) over the NCEEltwise operand slots: no `weightsTable` and no
-/// `weightTableDataPointer` operand exist on NCEEltwise (dpu.td:837-842
+/// 231-257) over the NCE.Eltwise operand slots: no `weightsTable` and no
+/// `weightTableDataPointer` operand exist on NCE.Eltwise (dpu.td:837-842
 /// — input1, input2, optional weight_table_scale, optional
 /// weight_table_bias); the two optional table operands each contribute
 /// OC · 4 bytes.
@@ -165,7 +165,7 @@ fn get_weight_table_buffers(ctx: &IrContext, op: OpId, oc: i64) -> Vec<i64> {
 
 /// `getReduceOutputBuffers(op, buffers, outputTileType)`
 /// (tile_utils.cpp:2378-2434) — the `getNumResults() < 2` early return
-/// is the whole corpus surface (single-result NCEEltwise); the
+/// is the whole corpus surface (single-result NCE.Eltwise); the
 /// multi-result reduce arm is LOUD (untranslated), never silently
 /// skipped.
 fn get_reduce_output_buffers(ctx: &IrContext, op: OpId) -> Result<Vec<i64>, String> {
@@ -195,7 +195,7 @@ fn nce_eltwise_fit_into_cmx(
     // Dims4D::Act::C — the logical C dim (index 1)
     let oc = *output_ty.shape.raw().get(1).ok_or_else(|| {
         format!(
-            "NCEEltwise output without a C dim: {:?}",
+            "NCE.Eltwise output without a C dim: {:?}",
             output_ty.shape.raw()
         )
     })?;
@@ -256,7 +256,7 @@ impl crate::vpux::ir::rewriter::RewritePattern for DetectInPlaceEltwisePattern {
     }
 
     fn root_op(&self) -> Option<OpName> {
-        Some(OpName::new("VPU", "NCEEltwise"))
+        Some(OpName::new("VPU", "NCE.Eltwise"))
     }
 
     fn match_and_rewrite(&self, op: OpId, rewriter: &mut PatternRewriter) -> Result<bool, String> {
@@ -278,7 +278,7 @@ impl crate::vpux::ir::rewriter::RewritePattern for DetectInPlaceEltwisePattern {
         let inputs = ctx.op(op).operands.clone();
         if inputs.len() < 2 {
             return Err(format!(
-                "NCEEltwise at '{:?}' without its two activation operands",
+                "NCE.Eltwise at '{:?}' without its two activation operands",
                 ctx.op(op).loc
             ));
         }
@@ -308,7 +308,7 @@ impl crate::vpux::ir::rewriter::RewritePattern for DetectInPlaceEltwisePattern {
             if !is_compatible_for_inplace_op(in_ty, &output_ty) {
                 continue;
             }
-            // :91-94 — NCEOpInterface (NCEEltwise is one by definition)
+            // :91-94 — NCEOpInterface (NCE.Eltwise is one by definition)
 
             // :96-97 — setIsInplaceAttr(true)
             ctx.set_attr(op, "is_inplace", crate::vpux::ir::Attribute::Bool(true));
@@ -455,13 +455,13 @@ mod tests {
         let (decl, big) = {
             let mut b = OpBuilder::new(&mut ctx);
             let decl = b.create(
-                OpName::new("VPU", "NCEEltwise"),
+                OpName::new("VPU", "NCE.Eltwise"),
                 vec![s1, s2],
                 vec![f16(vec![1, 16, 8, 8], nchw)],
                 body,
             );
             let big = b.create(
-                OpName::new("VPU", "NCEEltwise"),
+                OpName::new("VPU", "NCE.Eltwise"),
                 vec![g1, g2],
                 vec![f16(vec![1, 64, 512, 512], nchw)],
                 body,
@@ -521,7 +521,7 @@ mod tests {
         let elt = {
             let mut b = OpBuilder::new(&mut ctx);
             let elt = b.create(
-                OpName::new("VPU", "NCEEltwise"),
+                OpName::new("VPU", "NCE.Eltwise"),
                 vec![g1, g2],
                 vec![ty.clone()],
                 body,
@@ -564,7 +564,7 @@ mod tests {
         let elt = {
             let mut b = OpBuilder::new(&mut ctx);
             let elt = b.create(
-                OpName::new("VPU", "NCEEltwise"),
+                OpName::new("VPU", "NCE.Eltwise"),
                 vec![arg, g2v],
                 vec![ty.clone()],
                 body,

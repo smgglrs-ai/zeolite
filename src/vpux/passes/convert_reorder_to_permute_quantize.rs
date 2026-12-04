@@ -2,7 +2,7 @@
 //! convert_reorder_to_permute_quantize.cpp (218 l): a single
 //! `walkAndApplyPatterns` pass (:210-215) carrying FusePermuteRewrite
 //! (:69-119) — NCHW→NHWC Reorders whose shapes fit the ODU permute
-//! become IE.PermuteQuantize (the NCEPermute DPU form). Runs at
+//! become IE.PermuteQuantize (the NCE.Permute DPU form). Runs at
 //! IE/transforms/pipelines.cpp:264, the head member of
 //! buildOptimizeMemPermuteAndActivationChannelsExpandPipeline, BEFORE
 //! convert-to-mem-permute.

@@ -2,10 +2,10 @@
 //! NCE set: VPU.NCEConvolutionOp (:446-516), VPU.NCEMaxPoolOp
 //! (:522-576), VPU.NCEEltwiseOp (:777-832) — the three members the
 //! corpus chain reaches (the oracle's m4 entry blocks on
-//! VPU.NCEConvolution at '.as_fc.as_convolution'; mnist-12 carries
-//! VPU.NCEMaxPool; zdec2's Adds convert to VPU.NCEEltwise under the
+//! VPU.NCE.Convolution at '.as_fc.as_convolution'; mnist-12 carries
+//! VPU.NCE.MaxPool; zdec2's Adds convert to VPU.NCE.Eltwise under the
 //! aligned form). The remaining overloads (NCEAverageOp, NCEDepthConv,
-//! NCEInterpolate, NCEReduce, NCECompressConvolution, NCEPermute) are
+//! NCE.Interpolate, NCE.Reduce, NCE.CompressConvolution, NCE.Permute) are
 //! loud below — no corpus path reaches them.
 //!
 //! ## The shared machinery (translated with the corpus judgments)
@@ -47,10 +47,10 @@
 //! (NPU40XX/strategies_initializer.cpp:117-119): the NewWeightsTable
 //! tensors resolve all-null (const_utils.cpp:173-176), so on the
 //! corpus the VPU.NCE ops carry EXACTLY:
-//! - NCEConvolution: [input, filter, weightsTable] + the attrs
+//! - NCE.Convolution: [input, filter, weightsTable] + the attrs
 //!   (strides/pad/static_raw_filter_shape/ppe_*/mpe_engine)
-//! - NCEMaxPool: [input] + kernel_size/strides/pad/ppe_*/mpe_engine
-//! - NCEEltwise: [input1, input2] + op_type/ppe_*/mpe_engine
+//! - NCE.MaxPool: [input] + kernel_size/strides/pad/ppe_*/mpe_engine
+//! - NCE.Eltwise: [input1, input2] + op_type/ppe_*/mpe_engine
 //! Any other operand count fails LOUDLY with the layout contract
 //! named (a scale/bias/zp operand would mean the new weight-table
 //! format — not the golden config).
@@ -458,7 +458,7 @@ pub fn bufferize_nce_convolution(
         return Err(PassError {
             pass: PASS,
             message: format!(
-                "VPU.NCEConvolution at '{:?}' carries {} operands — the golden-config \
+                "VPU.NCE.Convolution at '{:?}' carries {} operands — the golden-config \
                  form is [input, filter, weightsTable] (useNewWeightTableFormat=false; a \
                  4th+ operand is the new weight-table format — not the golden config) \
                  (bufferize_vpu_nce_ops_interface.cpp:493-499)",
@@ -475,7 +475,7 @@ pub fn bufferize_nce_convolution(
         .ok_or_else(|| PassError {
             pass: PASS,
             message: format!(
-                "VPU.NCEConvolution at '{:?}' has no static_raw_filter_shape — KY/KX \
+                "VPU.NCE.Convolution at '{:?}' has no static_raw_filter_shape — KY/KX \
                  must be static during bufferization (bufferize_vpu_nce_ops_interface.cpp:455-459)",
                 ctx.op(op).loc
             ),
@@ -490,7 +490,7 @@ pub fn bufferize_nce_convolution(
         return Err(PassError {
             pass: PASS,
             message: format!(
-                "VPU.NCEConvolution at '{:?}': output cannot be sparse and superdense \
+                "VPU.NCE.Convolution at '{:?}': output cannot be sparse and superdense \
                  at the same time (bufferize_vpu_nce_ops_interface.cpp:479-482)",
                 ctx.op(op).loc
             ),
@@ -585,7 +585,7 @@ pub fn bufferize_nce_max_pool(
         return Err(PassError {
             pass: PASS,
             message: format!(
-                "VPU.NCEMaxPool at '{:?}' carries {} operands — the golden-config form \
+                "VPU.NCE.MaxPool at '{:?}' carries {} operands — the golden-config form \
                  is [input] (the scale/bias table tensors are null; \
                  bufferize_vpu_nce_ops_interface.cpp:551-560)",
                 ctx.op(op).loc,
@@ -598,7 +598,7 @@ pub fn bufferize_nce_max_pool(
         return Err(PassError {
             pass: PASS,
             message: format!(
-                "VPU.NCEMaxPool at '{:?}': output cannot be sparse and superdense at \
+                "VPU.NCE.MaxPool at '{:?}': output cannot be sparse and superdense at \
                  the same time (bufferize_vpu_nce_ops_interface.cpp:543-547)",
                 ctx.op(op).loc
             ),
@@ -662,7 +662,7 @@ pub fn bufferize_nce_eltwise(
         return Err(PassError {
             pass: PASS,
             message: format!(
-                "VPU.NCEEltwise at '{:?}' carries {} operands — the golden-config form \
+                "VPU.NCE.Eltwise at '{:?}' carries {} operands — the golden-config form \
                  is [input1, input2] (the scale/bias table tensors are null; \
                  bufferize_vpu_nce_ops_interface.cpp:809-816)",
                 ctx.op(op).loc,
@@ -675,7 +675,7 @@ pub fn bufferize_nce_eltwise(
         return Err(PassError {
             pass: PASS,
             message: format!(
-                "VPU.NCEEltwise at '{:?}': output cannot be sparse and superdense at \
+                "VPU.NCE.Eltwise at '{:?}': output cannot be sparse and superdense at \
                  the same time (bufferize_vpu_nce_ops_interface.cpp:799-804)",
                 ctx.op(op).loc
             ),
@@ -790,7 +790,7 @@ mod tests {
             .collect()
     }
 
-    /// The NCEConvolution form: NCEClusterTask with the CONV task
+    /// The NCE.Convolution form: NCEClusterTask with the CONV task
     /// type, the [KY,KX] kernel size, the operand frame
     /// [input,weights,weightsTable,output_buff] + the 26-slot
     /// segmentation, and the PPE attrs carried over.
@@ -896,7 +896,7 @@ mod tests {
         assert_eq!(ctx.op(t).regions.len(), 2);
         assert!(ctx.get_attr(t, "is_continued").is_some());
         // the conv is erased, the task's result is the replacement
-        assert!(!ops.iter().any(|&o| ctx.op(o).name.op == "NCEConvolution"));
+        assert!(!ops.iter().any(|&o| ctx.op(o).name.op == "NCE.Convolution"));
         // replaceOpWithBufferizedValues: every use of the conv's result
         // now reads the task's result — build a return over the task's
         // result and confirm it resolves
@@ -906,7 +906,7 @@ mod tests {
         assert_eq!(ctx.op(ret2).operands.len(), 1);
     }
 
-    /// The NCEMaxPool form: MAXPOOL task type, the kernel attrs, no
+    /// The NCE.MaxPool form: MAXPOOL task type, the kernel attrs, no
     /// weights/table operands.
     #[test]
     fn nce_max_pool_bufferizes_to_the_cluster_task_form() {
@@ -957,7 +957,7 @@ mod tests {
         );
     }
 
-    /// The NCEEltwise form: ELTWISE task type, input2 on the weights
+    /// The NCE.Eltwise form: ELTWISE task type, input2 on the weights
     /// slot, the op_type carried over, the null kernel frame.
     #[test]
     fn nce_eltwise_bufferizes_to_the_cluster_task_form() {

@@ -85,16 +85,16 @@ use crate::vpux::passes::{Pass, PassContext, PassError, UntranslatedPass};
 /// ops/nce.td + the NCE ops declared under ops/{convolution,pooling,
 /// reduce}.td with the interface. The registry-known corpus set.
 pub const NCE_INTERFACE_OPS: &[&str] = &[
-    "NCEConvolution",
-    "NCECompressConvolution",
-    "NCEDepthConvolution",
-    "NCEMatMul",
-    "NCEEltwise",
-    "NCEPermute",
-    "NCEMaxPool",
-    "NCEAveragePool",
-    "NCEInterpolate",
-    "NCEReduce",
+    "NCE.Convolution",
+    "NCE.CompressConvolution",
+    "NCE.DepthConvolution",
+    "NCE.MatMul",
+    "NCE.Eltwise",
+    "NCE.Permute",
+    "NCE.MaxPool",
+    "NCE.AveragePool",
+    "NCE.Interpolate",
+    "NCE.Reduce",
     "NCEGroupConvolution",
 ];
 
@@ -459,9 +459,9 @@ fn no_vf_merge_pattern_root(ctx: &IrContext) -> bool {
 }
 
 // (correct_nce_workloads.cpp's remaining declined arms — the
-// sparse-activation and NCEPermute forms — are declined INSIDE
+// sparse-activation and NCE.Permute forms — are declined INSIDE
 // CorrectNCEWorkloadsPass's depthwise-class walk: no SparseTensorType
-// results and no VPU.NCEPermute exist on the corpus)
+// results and no VPU.NCE.Permute exist on the corpus)
 
 // ---------------------------------------------------------------------------
 // The Convert-form corpus predicates (the no-op-proof refinements the
@@ -672,9 +672,11 @@ fn no_adjust_for_optimized_layers_firing_form(ctx: &IrContext) -> bool {
                     }
                 }
             }
-            // the remaining roots (MVN/Reduce*/NCEPermute/NCEMatMul/
+            // the remaining roots (MVN/Reduce*/NCE.Permute/NCE.MatMul/
             // NCEAvgPool) are absent from the corpus — presence is loud
-            "MVN" | "NCEPermute" | "NCEMatMul" | "NCEAveragePool" if od.name.dialect == "VPU" => {
+            "MVN" | "NCE.Permute" | "NCE.MatMul" | "NCE.AveragePool"
+                if od.name.dialect == "VPU" =>
+            {
                 return false;
             }
             "ReduceMin" | "ReduceMax" | "ReduceMean" | "ReduceSum" | "ReduceProd" | "ReduceL1"
@@ -937,11 +939,11 @@ pub fn build_vpu_default_hw_pipeline_40xx() -> Vec<VpuEntry> {
     ));
     v.push(noop(
         "VPU.AddExplicitPaddingBeforeNCEPermute",
-        "dialect/VPU/transforms/passes/add_explicit_padding_before_nce_permute.cpp — VPU.NCEPermute",
-        NoOpCondition::AbsentOp("VPU", "NCEPermute"),
+        "dialect/VPU/transforms/passes/add_explicit_padding_before_nce_permute.cpp — VPU.NCE.Permute",
+        NoOpCondition::AbsentOp("VPU", "NCE.Permute"),
     ));
     // TRANSLATED: the in-place detection — a no-op on the whole corpus
-    // (zdec2's 4 NCEEltwise decline via fitIntoCMX: the 2048-B
+    // (zdec2's 4 NCE.Eltwise decline via fitIntoCMX: the 2048-B
     // activations fit the 1.5 MiB CMX — the dump-proven no-op,
     // docs/vpux-zdec2-report.md); the firing arm is lib-tested
     v.push(VpuEntry::Pass(Box::new(
@@ -967,8 +969,8 @@ pub fn build_vpu_default_hw_pipeline_40xx() -> Vec<VpuEntry> {
     ));
     v.push(noop(
         "VPU.ConvertNCEInterpolateToDW",
-        "dialect/VPU/transforms/passes/convert_nce_interpolate_to_dw.cpp — VPU.NCEInterpolate",
-        NoOpCondition::AbsentOp("VPU", "NCEInterpolate"),
+        "dialect/VPU/transforms/passes/convert_nce_interpolate_to_dw.cpp — VPU.NCE.Interpolate",
+        NoOpCondition::AbsentOp("VPU", "NCE.Interpolate"),
     ));
     v.push(noop(
         "VPU.ManualStrategyUtils#1",
@@ -1202,7 +1204,7 @@ pub fn build_vpu_default_hw_pipeline_40xx() -> Vec<VpuEntry> {
     // :84 — CorrectNCEWorkloads (TRANSLATED, the GQA14 session: the
     // DEPTHWISE arm — the mask_add expand NCE.MaxPool's C=128 workload
     // splits into 2x64, the dpu.variant 1344-vs-1568 owner; the
-    // sparse-activation/NCEPermute arms decline on the corpus)
+    // sparse-activation/NCE.Permute arms decline on the corpus)
     v.push(VpuEntry::Pass(Box::new(
         crate::vpux::dialect::vpu::transforms::split_nce_ops_onto_workloads::CorrectNCEWorkloadsPass,
     )));
@@ -1417,11 +1419,11 @@ mod tests {
             crate::vpux::ir::types::ElemType::F16,
             crate::vpux::ir::MemoryKind::DDR,
         );
-        b.create(OpName::new("VPU", "NCEEltwise"), vec![], vec![ty], body);
+        b.create(OpName::new("VPU", "NCE.Eltwise"), vec![], vec![ty], body);
         let p = ProvenNoOpPass {
             id: "VPU.DetectInPlaceEltwise",
             citation: "test",
-            condition: NoOpCondition::AbsentOp("VPU", "NCEEltwise"),
+            condition: NoOpCondition::AbsentOp("VPU", "NCE.Eltwise"),
         };
         assert!(p.verify(&ctx).is_err(), "the proof must break loudly");
         let err = p.verify(&ctx).unwrap_err();

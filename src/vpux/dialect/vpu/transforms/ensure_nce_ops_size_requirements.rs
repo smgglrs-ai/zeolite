@@ -19,10 +19,10 @@
 //! pipelines.cpp:130-133 member and the NPU40XX incremental :36-40
 //! member), BEFORE/AFTER:
 //! - **mnist-12** — byte-identical IR at both occurrences (the 3
-//!   NCEConvolution ICs 16/16/256 and the 2 NCEMaxPool shapes all
+//!   NCE.Convolution ICs 16/16/256 and the 2 NCE.MaxPool shapes all
 //!   pass the legality checks).
 //! - **zdec2** — byte-identical IR at both occurrences (17
-//!   NCEConvolution with IC ≤ 256, 4 NCEEltwise, dims ≤ 128).
+//!   NCE.Convolution with IC ≤ 256, 4 NCE.Eltwise, dims ≤ 128).
 //!
 //! The legality derivation on the 40XX golden config:
 //! - `computeMaxPipelinableIC` (:351-433) returns
@@ -42,7 +42,7 @@
 //!   device descriptor) kills the SOK extension (:280-282, :873-876 —
 //!   `hasSplitOverKernelStrategy` is false anyway: no op carries a
 //!   multiClusterStrategy attr while MultiClusterStrategyAssignment
-//!   is a 1-tile no-op); the per-channel ops (NCEMaxPool) erase C
+//!   is a 1-tile no-op); the per-channel ops (NCE.MaxPool) erase C
 //!   from the wrong-dims check (:923-928); skipConvOC/skipEltwiseOC
 //!   are SKIP_NONE at both call sites (the OC limit is enforced).
 //! - `enableDequantWeightEnsuranceBeforeStrategy`: true at the
@@ -105,12 +105,12 @@ fn dims_over_limit(shape: &[i64], thresholds: &[i64]) -> Vec<usize> {
 }
 
 /// The first conversion's legality (safeRunOnFunc :807-831):
-/// NCEConvolution/NCEMatMul ops are legal iff `inputShape[C] <=
+/// NCE.Convolution/NCE.MatMul ops are legal iff `inputShape[C] <=
 /// maxTileIC` (or the concat-aligned skip — no corpus form, the
 /// weights-Slice chain).
 fn conv_ic_is_legal(ctx: &IrContext, op: OpId) -> Result<bool, PassError> {
     let name = ctx.op(op).name.op.as_str();
-    if name != "NCEConvolution" && name != "NCEMatMul" {
+    if name != "NCE.Convolution" && name != "NCE.MatMul" {
         return Ok(true);
     }
     let in_rank = ctx.value_type(ctx.op(op).operands[0]).shape.raw().len();
@@ -143,7 +143,7 @@ fn output_ensurance_is_legal(ctx: &IrContext, op: OpId) -> Result<bool, PassErro
     // later in the tiling pass)
     if matches!(
         ctx.op(op).name.op.as_str(),
-        "NCEDepthConvolution" | "NCEMaxPool" | "NCEAveragePool"
+        "NCE.DepthConvolution" | "NCE.MaxPool" | "NCE.AveragePool"
     ) {
         in_thresholds[in_c] = i64::MAX;
         out_thresholds[out_c] = i64::MAX;
@@ -215,7 +215,7 @@ impl Pass for EnsureNCEOpsSizeRequirementsPass {
                 if !self.enable_dequant_weight_ensurance_before_strategy {
                     return false;
                 }
-                if ctx.op(op).name.op != "NCEConvolution" {
+                if ctx.op(op).name.op != "NCE.Convolution" {
                     return false;
                 }
                 let filter = ctx.op(op).operands[1];
@@ -266,7 +266,7 @@ mod tests {
         )
     }
 
-    /// one func with a single VPU.NCEConvolution (input, filter,
+    /// one func with a single VPU.NCE.Convolution (input, filter,
     /// weights-table operands; the mnist conv1 shapes by default)
     fn conv_module(input: Vec<i64>, filter: Vec<i64>, out: Vec<i64>) -> IrContext {
         let mut ctx = IrContext::default();
@@ -282,7 +282,7 @@ mod tests {
         let w_val = ctx.add_block_arg(body, ty(vec![out[1], 1, 1, 4]));
         let conv = crate::vpux::ir::create_op_at(
             &mut ctx,
-            OpName::new("VPU", "NCEConvolution"),
+            OpName::new("VPU", "NCE.Convolution"),
             vec![in_val, f_val, w_val],
             vec![ty(out)],
             Some("Conv_test".to_string()),
@@ -311,7 +311,7 @@ mod tests {
         let convs = ctx
             .walk_block(ctx.module_block())
             .iter()
-            .filter(|&&o| ctx.op(o).name == OpName::new("VPU", "NCEConvolution"))
+            .filter(|&&o| ctx.op(o).name == OpName::new("VPU", "NCE.Convolution"))
             .count();
         assert_eq!(convs, 1, "the conv is untouched");
     }
@@ -362,7 +362,7 @@ mod tests {
         );
     }
 
-    /// NCEMaxPool erases the C dim from the check (the per-channel
+    /// NCE.MaxPool erases the C dim from the check (the per-channel
     /// skip, :923-928) — a C-over-limit pool with legal spatial dims
     /// passes.
     #[test]
@@ -378,7 +378,7 @@ mod tests {
         let in_val = ctx.add_block_arg(body, ty(vec![1, 9000, 4, 4]));
         let pool = crate::vpux::ir::create_op_at(
             &mut ctx,
-            OpName::new("VPU", "NCEMaxPool"),
+            OpName::new("VPU", "NCE.MaxPool"),
             vec![in_val],
             vec![ty(vec![1, 9000, 4, 4])],
             Some("Pool_test".to_string()),
@@ -405,7 +405,7 @@ mod tests {
         let conv = ctx
             .walk_block(ctx.module_block())
             .iter()
-            .find(|&&o| ctx.op(o).name == OpName::new("VPU", "NCEConvolution"))
+            .find(|&&o| ctx.op(o).name == OpName::new("VPU", "NCE.Convolution"))
             .copied()
             .unwrap();
         ctx.op_mut(conv).name = OpName::new("VPU", "MatMul");

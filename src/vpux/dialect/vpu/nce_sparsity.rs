@@ -27,14 +27,77 @@
 //!
 //! # Quantized-type branches
 //!
-//! The substrate has no quant::QuantizedType; every branch keyed on
-//! quantized in/out/weights elem types is LOUD (Err) — the per-axis
-//! zero-point patching, the rescaled-bias int32 range gate and the
-//! QuantizationApproximation scale packing become reachable only when a
-//! quantized ElemType lands.
+//! The substrate carries mlir::quant on the NdType (`ty.quant`, the
+//! types.rs quant substrate — the storage element stays `elem_type`).
+//! The quantized branches translated 1:1 (mile-20, the DeepSeek LLM
+//! graph's weight forms): `extractScalesOrDefault` + `broadcast` for
+//! the per-channel scale words, the per-axis zero-point patch into the
+//! 4 MS bits of the weight pointer, and the float-input bias division
+//! by the filter's per-channel scales. Still LOUD (Err): the
+//! quant-quant `getRescaledBias` rescaling (int32-range gate) and the
+//! QuantizationApproximation shift/mult packing — both keyed on a
+//! QUANTIZED INPUT type, which the f16-activation LLM graph never
+//! reaches (arch37xx::getScale/getBias take the float branches).
 
-use crate::vpux::ir::types::{DimsOrder, ElemType, NdType, Shape};
+use crate::vpux::ir::types::{DimsOrder, ElemType, NdType, QuantizedType, Shape};
 use crate::vpux::ir::{create_op_at, Attribute, InsertPos, IrContext, OpId, ValueId};
+
+/// vpux::extractScalesAndZeroPoints (utils/quantization.cpp:584-599):
+/// per-tensor → ([scale], [zero_point]); per-axis → the scale and
+/// zero-point vectors.
+fn extract_scales_and_zero_points(q: &QuantizedType) -> (Vec<f64>, Vec<i64>) {
+    match q {
+        QuantizedType::Uniform {
+            scale, zero_point, ..
+        } => (vec![*scale], vec![*zero_point]),
+        QuantizedType::UniformPerAxis {
+            scales,
+            zero_points,
+            ..
+        } => (scales.clone(), zero_points.clone()),
+    }
+}
+
+/// vpux::extractScalesOrDefault (utils/quantization.cpp:601-607) — the
+/// single default scale for a non-quantized type, else the extracted
+/// scales.
+fn extract_scales_or_default(quant: Option<&QuantizedType>) -> Vec<f64> {
+    match quant {
+        None => vec![1.0],
+        Some(q) => extract_scales_and_zero_points(q).0,
+    }
+}
+
+/// vpux::broadcast (vpux_utils/include/vpux/utils/core/algo.hpp:14-31)
+/// — whole-vector replication (NOT per-element tiling): `size` must be
+/// a multiple of the current length; grouped ops carry N per-channel
+/// values that tile to OC this way.
+fn broadcast<T: Clone>(values: &mut Vec<T>, size: usize) -> Result<(), String> {
+    if values.len() > size {
+        return Err(format!(
+            "cannot broadcast {} values to size {size}",
+            values.len()
+        ));
+    }
+    if values.len() == size {
+        return Ok(());
+    }
+    if values.is_empty() {
+        return Err(format!("cannot broadcast an empty vector to size {size}"));
+    }
+    if size % values.len() != 0 {
+        return Err(format!(
+            "cannot broadcast {} values to size {size}: not a multiple",
+            values.len()
+        ));
+    }
+    let original = values.clone();
+    values.reserve(size);
+    for _ in 1..(size / original.len()) {
+        values.extend_from_slice(&original);
+    }
+    Ok(())
+}
 
 /// nce_sparsity.hpp:31 — the "no sparsity" sparsity-pointer value.
 pub const SPARSITY_PTR_WHEN_NO_SPARSITY: i32 = 0x00FF_FFFF;
@@ -99,7 +162,11 @@ pub fn get_bias_converter_40xx() -> fn(f64, &ElemType) -> Result<i32, String> {
 }
 
 /// nce_sparsity.cpp:120-140 `getWeightPtrStep` — IC*KY*KX*eltSize bytes,
-/// with the multiple-of-alignment assertion.
+/// with the multiple-of-alignment assertion. The byte count is
+/// `Byte(eltSize * IC * KY * KX).count()` — the vpux Bit→Byte conversion
+/// THROWS unless the total bit count is a multiple of 8
+/// (mem_size.hpp:121-129), so sub-byte storages (the ui4 quantile LUT
+/// class) are exact-division, never rounded.
 pub fn get_weight_ptr_step(weights: &NdType) -> Result<i32, String> {
     let fs = weights.shape.raw();
     let (ic, ky, kx) = (fs[1], fs[2], fs[3]);
@@ -110,11 +177,17 @@ pub fn get_weight_ptr_step(weights: &NdType) -> Result<i32, String> {
             "Convolution and Depthwise convolution weights size must be a multiple of {conv_alignment}, got {weights_element_count}"
         ));
     }
-    Ok((weights.elem_type.bit_width() as i64 / 8 * weights_element_count) as i32)
+    let total_bits = weights.elem_type.bit_width() as i64 * weights_element_count;
+    if total_bits % 8 != 0 {
+        return Err(format!(
+            "weight-set size {total_bits} bits is not a whole number of bytes"
+        ));
+    }
+    Ok((total_bits / 8) as i32)
 }
 
 /// nce_sparsity.cpp:916-937 `get5DWeightPtrStep` — the same rule on the
-/// 5D (GOYXIC) filter shape the NCEMatMul path builds.
+/// 5D (GOYXIC) filter shape the NCE.MatMul path builds.
 pub fn get_5d_weight_ptr_step(weights: &NdType) -> Result<i32, String> {
     let fs = weights.shape.raw();
     // DimsGroups5D::Filter: G=0, OC=1, KY=2, KX=3, IC=4
@@ -123,10 +196,16 @@ pub fn get_5d_weight_ptr_step(weights: &NdType) -> Result<i32, String> {
     let weights_element_count = ic * ky * kx;
     if weights_element_count % conv_alignment != 0 {
         return Err(format!(
-            "NCEMatMul weights size must be a multiple of {conv_alignment} but got {weights_element_count}"
+            "NCE.MatMul weights size must be a multiple of {conv_alignment} but got {weights_element_count}"
         ));
     }
-    Ok((weights.elem_type.bit_width() as i64 / 8 * weights_element_count) as i32)
+    let total_bits = weights.elem_type.bit_width() as i64 * weights_element_count;
+    if total_bits % 8 != 0 {
+        return Err(format!(
+            "weight-set size {total_bits} bits is not a whole number of bytes"
+        ));
+    }
+    Ok((total_bits / 8) as i32)
 }
 
 /// nce_sparsity.cpp:142-153 `getExpandedWeightsTable` — pad the table to
@@ -151,43 +230,44 @@ pub fn get_expanded_weights_table(weights_table: &[i32], oc: i64) -> Vec<i32> {
 /// (dead on 40XX — cited, not translated).
 pub fn get_mult_shift(
     in_elem: &ElemType,
+    in_quant: Option<&QuantizedType>,
     out_elem: &ElemType,
-    weights_elem: Option<&ElemType>,
+    out_quant: Option<&QuantizedType>,
+    weights_ty: Option<&NdType>,
     ppe_converter: fn(u8, i16, f64, &ElemType) -> Result<i32, String>,
     oc: usize,
     const_scale: Option<f64>,
 ) -> Result<Vec<i32>, String> {
-    // extractScalesOrDefault — 1.0 for every non-quantized type; the
-    // quantized per-axis extraction is loud (below).
-    let scale_of = |e: Option<&ElemType>, what: &str| -> Result<f64, String> {
-        match e {
-            None => Ok(1.0),
-            Some(t)
-                if matches!(
-                    t,
-                    ElemType::F16 | ElemType::F32 | ElemType::BF16 | ElemType::F64
-                ) =>
-            {
-                Ok(1.0)
-            }
-            Some(_) => Err(format!(
-                "extractScalesOrDefault on {what}: quantized scales not translated"
-            )),
+    // hpp:79-85 — the In/Wt mixed-precision gate: a quantized input
+    // with a non-quantized weight type throws (the fp8-storage input
+    // exception is unreachable on this substrate — no fp8 storage).
+    if let (Some(_), Some(w)) = (in_quant, weights_ty) {
+        if w.quant.is_none() {
+            return Err(
+                "Unsupported In/Wt mixed precision (quantized input, non-quantized weights)".into(),
+            );
         }
-    };
-    let in_s = scale_of(Some(in_elem), "inElemType")?;
-    let w_s = scale_of(weights_elem, "weightsType")?;
-    let out_s = scale_of(Some(out_elem), "outElemType")?;
+    }
+    // extractScalesOrDefault (utils/quantization.cpp:601-607) then
+    // broadcast to OC (algo.hpp:14-31 — grouped ops tile N scales).
+    let mut in_scales = extract_scales_or_default(in_quant);
+    let mut w_scales = extract_scales_or_default(weights_ty.and_then(|w| w.quant.as_deref()));
+    let mut out_scales = extract_scales_or_default(out_quant);
+    broadcast(&mut in_scales, oc)?;
+    broadcast(&mut w_scales, oc)?;
+    broadcast(&mut out_scales, oc)?;
     let const_multiply = const_scale.unwrap_or(1.0);
     let mut rescale = Vec::with_capacity(oc);
-    for _ in 0..oc {
-        rescale.push(w_s * in_s / out_s * const_multiply);
+    for i in 0..oc {
+        // hpp:96-104 — s_in * s_w * static_scale / s_out.
+        rescale.push(w_scales[i] * in_scales[i] / out_scales[i] * const_multiply);
     }
     // QuantizationApproximation (the shift/mult pair) is only needed for
     // quantized inputs — the float path passes the raw rescale through
     // the converter. hpp:111-119: scalesType==nullptr (the legacy
     // format) ⇒ the approximation branch; for float inputs the converter
     // ignores shift/mult, so 0/1 are the pass-through values.
+    let _ = (in_elem, out_elem);
     rescale
         .iter()
         .map(|&r| ppe_converter(0, 1, r, in_elem))
@@ -201,44 +281,56 @@ pub fn get_mult_shift(
 /// gate (loud here).
 pub fn get_bias_words(
     in_elem: &ElemType,
+    in_quant: Option<&QuantizedType>,
     out_elem: &ElemType,
-    weights_elem: Option<&ElemType>,
+    out_quant: Option<&QuantizedType>,
+    weights_ty: Option<&NdType>,
     bias: Option<&[f64]>,
     bias_converter: fn(f64, &ElemType) -> Result<i32, String>,
     oc: usize,
 ) -> Result<Vec<i32>, String> {
-    let is_quant = |e: &ElemType| {
-        !matches!(
-            e,
-            ElemType::F16 | ElemType::F32 | ElemType::BF16 | ElemType::F64
-        )
-    };
+    // nce_sparsity.cpp:50-56 — quantized-ness is a property of the
+    // ELEMENT TYPE (the quant decoration on this substrate), not the
+    // storage class.
+    let is_quant = |q: Option<&QuantizedType>| q.is_some();
     if let Some(b) = bias {
         if b.len() < oc {
             return Err(format!("bias size {} is less than OC {oc}", b.len()));
         }
-        let in_q = is_quant(in_elem);
-        let out_q = is_quant(out_elem);
-        let weights_q = weights_elem.map(is_quant).unwrap_or(false);
+        let weights_quant = weights_ty.and_then(|w| w.quant.as_deref());
+        let in_q = is_quant(in_quant);
+        let out_q = is_quant(out_quant);
+        let weights_q = is_quant(weights_quant);
         let is_quant_pair = in_q && out_q;
         let is_float_pair = !in_q && !out_q;
         if is_quant_pair || (in_q && !is_float_pair) {
             return Err(
-                "getRescaledBias (quant-quant bias rescaling) not translated (no quantized ElemType)".into(),
+                "getRescaledBias (quant-quant bias rescaling) not translated — needs a quantized INPUT type".into(),
             );
         }
         // isFloat || isFloatInQuantOut — the float-input path
-        // (nce_sparsity.cpp:81-101). Quantized weights with float input
-        // divide by the per-channel filter scales — loud.
-        if weights_q {
-            return Err(
-                "per-channel filter-scale bias division not translated (no quantized ElemType)"
-                    .into(),
-            );
+        // (nce_sparsity.cpp:81-101): quantized weights divide the bias
+        // by the filter's per-channel scales.
+        let mut filter_quant_scales = match weights_quant {
+            Some(q) => extract_scales_and_zero_points(q).0,
+            None => vec![1.0],
+        };
+        if filter_quant_scales.len() != 1 {
+            broadcast(&mut filter_quant_scales, oc)?;
         }
         let mut out = Vec::with_capacity(oc);
         for oc_i in 0..oc {
-            out.push(bias_converter(b[oc_i], in_elem)?);
+            let mut bias_val = b[oc_i];
+            if weights_q {
+                // cpp:88-96 — per-axis divides by [oc], per-tensor by
+                // the single scale.
+                if filter_quant_scales.len() != 1 {
+                    bias_val /= filter_quant_scales[oc_i];
+                } else {
+                    bias_val /= filter_quant_scales[0];
+                }
+            }
+            out.push(bias_converter(bias_val, in_elem)?);
         }
         return Ok(out);
     }
@@ -258,44 +350,74 @@ pub fn get_bias_words(
 /// NPU6-consumed and quantized-only (loud).
 pub fn get_weights_table(
     in_elem: &ElemType,
+    in_quant: Option<&QuantizedType>,
     out_elem: &ElemType,
+    out_quant: Option<&QuantizedType>,
     weights_ptr_step: i32,
-    weights_elem: Option<&ElemType>,
+    weights_ty: Option<&NdType>,
     oc: i64,
     bias: Option<&[f64]>,
     const_scale: Option<f64>,
     ppe_converter: fn(u8, i16, f64, &ElemType) -> Result<i32, String>,
     bias_converter: fn(f64, &ElemType) -> Result<i32, String>,
 ) -> Result<Vec<i32>, String> {
-    // hasPerChannelWeights (getWeightsTable:212-224) — quantized
-    // per-axis only; loud.
-    if let Some(w) = weights_elem {
-        if !matches!(
-            w,
-            ElemType::F16 | ElemType::F32 | ElemType::BF16 | ElemType::F64
-        ) {
-            return Err(
-                "per-channel zero-point patching of the weight pointers not translated (no quantized ElemType)"
-                    .into(),
-            );
-        }
+    // hasPerChannelWeights (getWeightsTable:212-224): per-axis uniform
+    // only — "Applicable for quantized types with QuantileType storage
+    // as well". The per-channel zero-points are written into the 4 MS
+    // bits of the weight pointer (DATA_PTR); consumed only by NPU6, but
+    // PATCHED on every arch.
+    let weights_quant = weights_ty.and_then(|w| w.quant.as_deref());
+    let has_per_channel_weights =
+        matches!(weights_quant, Some(QuantizedType::UniformPerAxis { .. }));
+    let mut zero_points: Vec<i64> = Vec::new();
+    if has_per_channel_weights {
+        let Some(QuantizedType::UniformPerAxis {
+            zero_points: zps, ..
+        }) = weights_quant
+        else {
+            unreachable!()
+        };
+        zero_points = zps.clone();
+        // Grouped ops carry N per-channel zero-points that broadcast
+        // across all G groups; tile them to OC so the per-oc indexing
+        // below stays in bounds.
+        broadcast(&mut zero_points, oc as usize)?;
     }
     let oc = oc as usize;
     let mut weights_ptr_offset: i32 = 0;
     let mut sparsity_ptr_offset: i32 = SPARSITY_PTR_WHEN_NO_SPARSITY;
     let scales = get_mult_shift(
         in_elem,
+        in_quant,
         out_elem,
-        weights_elem,
+        out_quant,
+        weights_ty,
         ppe_converter,
         oc,
         const_scale,
     )?;
-    let bias_words = get_bias_words(in_elem, out_elem, weights_elem, bias, bias_converter, oc)?;
+    let bias_words = get_bias_words(
+        in_elem,
+        in_quant,
+        out_elem,
+        out_quant,
+        weights_ty,
+        bias,
+        bias_converter,
+        oc,
+    )?;
     let mut table = Vec::with_capacity(oc * WEIGHT_TABLE_NUM_ELEMENTS_PER_OC as usize);
     for oc_i in 0..oc {
         let weights_ptr = weights_ptr_offset & 0x0FFF_FFFF;
         let sparsity_ptr = sparsity_ptr_offset & 0x0FFF_FFFF;
+        // maybePatchWeightPtrWithZeroPoint (:236-242): zp & 0x0F into
+        // the 4 MS bits.
+        let weights_ptr = if has_per_channel_weights {
+            let zp = zero_points[oc_i] as u8;
+            weights_ptr | (((zp & 0x0F) as i32) << 28)
+        } else {
+            weights_ptr
+        };
         weights_ptr_offset = weights_ptr_offset.wrapping_add(weights_ptr_step);
         sparsity_ptr_offset = sparsity_ptr_offset.wrapping_add(0);
         table.push(weights_ptr);
@@ -361,8 +483,13 @@ pub fn patch_weights_table_sparsity_ptrs(
 pub struct WeightsTableParams<'a> {
     /// params.opInput's element type (the activation feeding the op).
     pub in_elem: ElemType,
+    /// the activation's quant decoration (the substrate side of the
+    /// reference's inElemType quantized-ness).
+    pub in_quant: Option<std::rc::Rc<QuantizedType>>,
     /// params.opOutputElemType (the adapted output element type).
     pub out_elem: ElemType,
+    /// the output's quant decoration.
+    pub out_quant: Option<std::rc::Rc<QuantizedType>>,
     /// params.weights (None for the pool/eltwise legs).
     pub weights: Option<&'a NdType>,
     /// params.bias — the folded per-channel bias values (None ⇒ no bias).
@@ -383,12 +510,13 @@ impl WeightsTableParams<'_> {
             Some(w) if is_5d => get_5d_weight_ptr_step(w)?,
             Some(w) => get_weight_ptr_step(w)?,
         };
-        let weights_elem = self.weights.map(|w| &w.elem_type);
         get_weights_table(
             &self.in_elem,
+            self.in_quant.as_deref(),
             &self.out_elem,
+            self.out_quant.as_deref(),
             weight_ptr_step,
-            weights_elem,
+            self.weights,
             self.oc,
             self.bias,
             self.const_scale,
@@ -486,16 +614,29 @@ pub fn align_conv_weights_tensor(
     let Some(def) = def else {
         return Err("no defining op for the filter".into());
     };
-    let content = ctx
-        .get_attr(def, "content")
-        .and_then(|a| match a {
-            Attribute::Bytes(b) => Some(b.clone()),
-            _ => None,
-        })
+    let content = crate::vpux::dialect::ie::const_payload_bytes(ctx, def)
         .ok_or("const filter without a content window — cannot align")?;
+    // Sub-byte storages (the ui4 quantile LUT class) need a bit-level
+    // repack through the reshape/pad/reorder chain — recorded loud gap
+    // (no corpus or LLM-graph filter fires the pad on a sub-byte
+    // storage: every quantile filter's IC*KY*KX is already aligned).
+    // The byte window is read at the const's STORAGE element (the
+    // CastElemTypeAttr::moveBuffer model — a folded filter can carry
+    // f32-source bytes under an f16 type; the windows move verbatim and
+    // the storage_elem stamp propagates to the aligned const).
+    let store_elem =
+        crate::vpux::dialect::ie::storage_elem_of(ctx, def).unwrap_or(filter_ty.elem_type);
+    if store_elem.bit_width() < 8 {
+        return Err(
+            "alignConvWeightsTensor on a sub-byte storage filter: the bit-level \
+             content repack is not translated (the aligned LLM filters are all \
+             already-aligned pass-throughs)"
+                .into(),
+        );
+    }
     // The flat logical layout is [OC][IC*KY*KX] over the filter's
     // LOGICAL dims (reshape is logical-order preserving). Element size:
-    let elem_bytes = (filter_ty.elem_type.bit_width() / 8) as usize;
+    let elem_bytes = (store_elem.bit_width() / 8) as usize;
     if content.len() != (oc * ic * ky * kx) as usize * elem_bytes {
         return Err(format!(
             "filter content size {} does not match its shape {fs:?}",
@@ -546,12 +687,13 @@ pub fn align_conv_weights_tensor(
             nhwc_bytes.extend(std::iter::repeat(0u8).take(elem_bytes));
         }
     }
-    let out_ty = NdType::new(
+    let mut out_ty = NdType::new(
         Shape(aligned_shape),
         DimsOrder::NHWC,
         filter_ty.elem_type,
         filter_ty.mem_kind,
     );
+    out_ty.quant = filter_ty.quant.clone();
     let new_const = create_op_at(
         ctx,
         crate::vpux::ir::OpName::new("const", "Declare"),
@@ -561,6 +703,7 @@ pub fn align_conv_weights_tensor(
         pos,
     );
     ctx.set_attr(new_const, "content", Attribute::Bytes(nhwc_bytes));
+    crate::vpux::dialect::ie::propagate_storage_elem(ctx, new_const, def);
     Ok(ctx.op(new_const).results[0])
 }
 
@@ -653,14 +796,18 @@ pub fn align_depth_wise_weights_tensor(
     let Some(def) = def else {
         return Err("no defining op for the filter".into());
     };
-    let content = ctx
-        .get_attr(def, "content")
-        .and_then(|a| match a {
-            Attribute::Bytes(b) => Some(b.clone()),
-            _ => None,
-        })
+    let content = crate::vpux::dialect::ie::const_payload_bytes(ctx, def)
         .ok_or("const filter without a content window — cannot align")?;
-    let elem_bytes = (filter_ty.elem_type.bit_width() / 8) as usize;
+    let store_elem =
+        crate::vpux::dialect::ie::storage_elem_of(ctx, def).unwrap_or(filter_ty.elem_type);
+    if store_elem.bit_width() < 8 {
+        return Err(
+            "alignDepthWiseWeightsTensor on a sub-byte storage filter: the bit-level \
+             content repack is not translated"
+                .into(),
+        );
+    }
+    let elem_bytes = (store_elem.bit_width() / 8) as usize;
     let total = (oc * filters_per_in_chan * ky * kx) as usize;
     if content.len() != total * elem_bytes {
         return Err(format!(
@@ -701,12 +848,13 @@ pub fn align_depth_wise_weights_tensor(
             nhwc_bytes.extend(std::iter::repeat(0u8).take(elem_bytes));
         }
     }
-    let out_ty = NdType::new(
+    let mut out_ty = NdType::new(
         Shape(aligned_shape),
         DimsOrder::NHWC,
         filter_ty.elem_type,
         filter_ty.mem_kind,
     );
+    out_ty.quant = filter_ty.quant.clone();
     let new_const = create_op_at(
         ctx,
         crate::vpux::ir::OpName::new("const", "Declare"),
@@ -716,18 +864,178 @@ pub fn align_depth_wise_weights_tensor(
         pos,
     );
     ctx.set_attr(new_const, "content", Attribute::Bytes(nhwc_bytes));
+    crate::vpux::dialect::ie::propagate_storage_elem(ctx, new_const, def);
     Ok(ctx.op(new_const).results[0])
 }
 
 fn retyped(ty: &NdType, shape: &[i64]) -> NdType {
-    NdType::new(
+    // The element type (storage class + quant decoration — the
+    // reference's content transforms preserve the full element type)
+    // carries into every derived tensor type.
+    let mut out = NdType::new(
         Shape(shape.to_vec()),
         DimsOrder::from_num_dims(shape.len()),
         ty.elem_type,
         ty.mem_kind,
-    )
+    );
+    out.quant = ty.quant.clone();
+    out
 }
 
 fn retyped_order(ty: &NdType, order: DimsOrder) -> NdType {
-    NdType::new(ty.shape.clone(), order, ty.elem_type, ty.mem_kind)
+    let mut out = NdType::new(ty.shape.clone(), order, ty.elem_type, ty.mem_kind);
+    out.quant = ty.quant.clone();
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn f16_nhwc(shape: Vec<i64>) -> NdType {
+        NdType::new(
+            Shape(shape),
+            DimsOrder::NHWC,
+            ElemType::F16,
+            crate::vpux::ir::types::MemoryKind::DDR,
+        )
+    }
+
+    fn per_axis_quantile_filter(shape: Vec<i64>, zp: i64) -> NdType {
+        let mut ty = f16_nhwc(shape);
+        ty.elem_type = ElemType::U4;
+        ty.quant = Some(std::rc::Rc::new(QuantizedType::UniformPerAxis {
+            flags: 0,
+            storage: crate::vpux::ir::types::QuantStorage::Quantile(
+                crate::vpux::ir::types::QuantileType {
+                    storage: ElemType::U4,
+                    quantile: ElemType::F16,
+                    quantiles: (0..8)
+                        .map(|i| i as f64)
+                        .chain((-8..0).map(|i| i as f64))
+                        .collect(),
+                    storage_min: None,
+                    storage_max: None,
+                },
+            ),
+            expressed: ElemType::F16,
+            scales: vec![0.5, 0.25],
+            zero_points: vec![zp, zp],
+            quantized_dim: 0,
+            storage_min: 0,
+            storage_max: 15,
+        }));
+        ty
+    }
+
+    /// vpux::broadcast (algo.hpp:14-31): whole-vector replication to a
+    /// multiple; a non-multiple size declines.
+    #[test]
+    fn broadcast_tiles_whole_vectors() {
+        let mut v = vec![1i64, 2];
+        broadcast(&mut v, 6).unwrap();
+        assert_eq!(v, vec![1, 2, 1, 2, 1, 2]);
+        let mut w = vec![0.5f64];
+        broadcast(&mut w, 4).unwrap();
+        assert_eq!(w, vec![0.5; 4]);
+        let mut x = vec![1i64, 2];
+        assert!(broadcast(&mut x, 3).is_err());
+        let mut y = vec![1i64, 2, 3];
+        assert!(broadcast(&mut y, 2).is_err());
+    }
+
+    /// extractScalesOrDefault: per-axis scales extracted verbatim,
+    /// per-tensor the single scale, non-quantized the default.
+    #[test]
+    fn extract_scales_forms() {
+        let filter = per_axis_quantile_filter(vec![4, 128, 1, 1], 3);
+        let q = filter.quant.as_ref().unwrap();
+        assert_eq!(extract_scales_or_default(Some(q)), vec![0.5, 0.25]);
+        let uniform = QuantizedType::Uniform {
+            flags: 0,
+            storage: crate::vpux::ir::types::QuantStorage::Elem(ElemType::I8),
+            expressed: ElemType::F16,
+            scale: 0.125,
+            zero_point: 0,
+            storage_min: -128,
+            storage_max: 127,
+        };
+        assert_eq!(extract_scales_or_default(Some(&uniform)), vec![0.125]);
+        assert_eq!(extract_scales_or_default(None), vec![1.0]);
+    }
+
+    /// getWeightPtrStep on a ui4-quantile filter (the LLM graph's
+    /// weight class): 128 elements x 4 bits = 64 bytes (the old
+    /// bit_width/8 integer division returned 0).
+    #[test]
+    fn weight_ptr_step_sub_byte() {
+        let filter = per_axis_quantile_filter(vec![4, 128, 1, 1], 0);
+        assert_eq!(get_weight_ptr_step(&filter).unwrap(), 64);
+        // a 6-element ui4 filter: 24 bits is not a whole byte — the
+        // vpux Bit->Byte conversion throws (mem_size.hpp:121-129)
+        let odd = per_axis_quantile_filter(vec![4, 6, 1, 1], 0);
+        assert!(get_weight_ptr_step(&odd).is_err());
+    }
+
+    /// The per-axis zero-point patch (getWeightsTable:212-242): zp & 0x0F
+    /// lands in the 4 MS bits of the weight pointer; the scale words
+    /// carry the per-channel rescale through the f16-input float branch
+    /// (arch37xx::getScale = toHex); the 4-entry-per-OC layout.
+    #[test]
+    fn weights_table_patches_zero_points() {
+        let filter = per_axis_quantile_filter(vec![4, 128, 1, 1], 3);
+        let in_ty = f16_nhwc(vec![1, 128, 1, 1]);
+        let out_ty = f16_nhwc(vec![1, 4, 1, 1]);
+        let table = get_weights_table(
+            &in_ty.elem_type,
+            None,
+            &out_ty.elem_type,
+            None,
+            64,
+            Some(&filter),
+            4,
+            None,
+            None,
+            get_ppe_converter_40xx(),
+            get_bias_converter_40xx(),
+        )
+        .unwrap();
+        assert_eq!(table.len(), 16);
+        // oc 0: ptr 0 | (3 << 28); oc 1: ptr 64 | (3 << 28) — the
+        // 2-entry zp vector tiles to OC=4 (whole-vector replication).
+        assert_eq!(table[0], 3 << 28);
+        assert_eq!(table[4], 64 | (3 << 28));
+        assert_eq!(table[8], 128 | (3 << 28));
+        // scale word: toHex(0.5) then toHex(0.25) tiled
+        assert_eq!(table[2], to_hex(0.5));
+        assert_eq!(table[6], to_hex(0.25));
+        assert_eq!(table[10], to_hex(0.5));
+        // no bias: the zero bias word (toHex(0.0) = 0)
+        assert_eq!(table[3], 0);
+    }
+
+    /// The float-input bias division by the filter's per-channel scales
+    /// (nce_sparsity.cpp:88-96): bias[oc] /= scales[oc] per-axis.
+    #[test]
+    fn bias_words_divide_by_filter_scales() {
+        let filter = per_axis_quantile_filter(vec![4, 128, 1, 1], 0);
+        let in_ty = f16_nhwc(vec![1, 128, 1, 1]);
+        let out_ty = f16_nhwc(vec![1, 4, 1, 1]);
+        let bias = [1.0f64, 1.0, 1.0, 1.0];
+        let words = get_bias_words(
+            &in_ty.elem_type,
+            None,
+            &out_ty.elem_type,
+            None,
+            Some(&filter),
+            Some(&bias),
+            get_bias_converter_40xx(),
+            4,
+        )
+        .unwrap();
+        // 1.0/0.5 = 2.0, 1.0/0.25 = 4.0, tiled
+        assert_eq!(words[0], to_hex(2.0));
+        assert_eq!(words[1], to_hex(4.0));
+        assert_eq!(words[2], to_hex(2.0));
+    }
 }
