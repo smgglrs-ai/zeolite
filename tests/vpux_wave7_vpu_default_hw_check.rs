@@ -294,18 +294,29 @@ fn corpus_entries_stop_at_their_named_binding_member() {
                 }
             }
         } else {
-            // m4/rope: the stage's only IR change is the TRANSLATED
+            // m4/rope: the stage's only IR changes are the TRANSLATED
             // AdjustMemorySpace firing (the post-tiling member —
             // before this session the chain stopped at TSA so the
             // copies never appeared here; the member is the
-            // dump-proven DDR→CMX move the stage27 sessions pinned).
-            // The delta is EXACTLY the inserted VPU.Copy ops.
+            // dump-proven DDR→CMX move the stage27 sessions pinned)
+            // and the MILE-21 canonicalizer-slot MP fold: the DHW
+            // canonicalizer carries the VPU.MemPermute→PermuteCast
+            // pattern (the reference's own default-canonicalizer
+            // behavior), so trivial MPs fold here — to_vpu_dialect
+            // stops before the LowerIE2VPU tail canonicalizer, so the
+            // fold surfaces at THIS site on m4.
+            let fold_mp = pre.get("VPU.MemPermute").copied().unwrap_or(0);
+            let mut want = pre.clone();
+            if fold_mp > 0 {
+                *want.entry("VPU.PermuteCast".to_string()).or_insert(0) += fold_mp;
+                want.remove("VPU.MemPermute");
+            }
             assert_eq!(
                 post.keys().filter(|k| *k != "VPU.Copy").collect::<Vec<_>>(),
-                pre.keys().collect::<Vec<_>>(),
-                "{name}: only AdjustMemorySpace copies may appear"
+                want.keys().collect::<Vec<_>>(),
+                "{name}: only AdjustMemorySpace copies + the MP fold may appear"
             );
-            for (k, v) in &pre {
+            for (k, v) in &want {
                 assert_eq!(post.get(k), Some(v), "{name}: key {k} unchanged");
             }
             assert!(

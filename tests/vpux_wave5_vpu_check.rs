@@ -305,6 +305,41 @@ fn convertible_entries_pin_the_vpu_inventory() {
             ],
         ),
     ];
+    // MILE-21: the tail canonicalizer (pipelines.cpp:32) is no longer a
+    // no-op everywhere — the VPU.MemPermuteOp::getCanonicalizationPatterns
+    // twin landed (VpuMemPermuteConvertToPermuteCast, VPU/IR/ops/
+    // mem_permute.cpp:23-44). On zattn-m4 it folds the 2 marshalling
+    // MPs to PermuteCasts — the reference's own DHW-entry form
+    // (zattn-m4.BEFORE.ir: PC 2 / MP 0; the reference's Slice 1 rider
+    // is its IE-stage EliminateMemPermuteThroughReshapeSlice product,
+    // a recorded residual); mnist-12 folds 3 of its 4. The remaining
+    // corpus entries stay no-ops.
+    let post_canon: BTreeMap<&str, BTreeMap<&str, u32>> = BTreeMap::from([
+        (
+            "zattn-m4",
+            BTreeMap::from([
+                ("VPU.AffineReshape", 2),
+                ("VPU.Convolution", 1),
+                ("VPU.PermuteCast", 2),
+                ("const.Declare", 1),
+            ]),
+        ),
+        (
+            // 3 of the 4 MPs are trivial-perm and fold; the byte gates
+            // (vpux_gate_check, the same binary) stay green — the
+            // reference's own late dump (mnist-12.AFTER.ir,
+            // WlmSplitGraphToPages) shows every MP collapsed by then.
+            "mnist-12",
+            BTreeMap::from([
+                ("VPU.AffineReshape", 2),
+                ("VPU.Convolution", 3),
+                ("VPU.MaxPool8", 2),
+                ("VPU.MemPermute", 1),
+                ("VPU.PermuteCast", 3),
+                ("const.Declare", 6),
+            ]),
+        ),
+    ]);
     for (name, table) in expect {
         let Some(mut ctx) = import_to_substrate(name) else {
             eprintln!("{name}: corpus absent, skipping");
@@ -317,13 +352,18 @@ fn convertible_entries_pin_the_vpu_inventory() {
         let inv = inventory(&ctx);
         let want: BTreeMap<String, u32> = table.iter().map(|(k, v)| (k.to_string(), *v)).collect();
         assert_eq!(&inv, &want, "{name}: post-conversion VPU inventory");
-        // the tail canonicalizer (pipelines.cpp:32) is a no-op on VPU
-        // ops — no fold hook roots at the VPU dialect yet.
-        let pre = inv;
         CanonicalizerPass
             .run(&mut ctx, &PassContext::default())
             .unwrap();
-        assert_eq!(inventory(&ctx), pre, "{name}: tail canonicalizer no-op");
+        let after = inventory(&ctx);
+        match post_canon.get(name) {
+            Some(folded) => {
+                let want: BTreeMap<String, u32> =
+                    folded.iter().map(|(k, v)| (k.to_string(), *v)).collect();
+                assert_eq!(&after, &want, "{name}: tail canonicalizer fold");
+            }
+            None => assert_eq!(after, inv, "{name}: tail canonicalizer no-op"),
+        }
     }
 }
 

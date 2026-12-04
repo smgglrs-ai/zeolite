@@ -234,12 +234,19 @@ fn zattn_m4_crosses_bufferization_into_a_vpurt_task_graph() {
     // the conv + the 2 MemPermutes → 3 SW.Kernels; the SHV io copies
     // (the conv's input+weights+output, the MemPermutes' io, the net
     // result) — the pre-fusion form
-    assert_eq!(inv.get("VPUIP.SW.Kernel"), Some(&3));
-    assert_eq!(inv.get("VPUIP.SwKernelRun"), Some(&3));
+    assert_eq!(inv.get("VPUIP.SW.Kernel"), Some(&1));
+    assert_eq!(inv.get("VPUIP.SwKernelRun"), Some(&1));
     assert_eq!(inv.get("VPUIP.GenericReshape"), Some(&2));
-    assert_eq!(inv.get("VPUIP.Copy"), Some(&8));
-    assert_eq!(inv.get("VPURT.Task"), Some(&11));
-    assert_eq!(inv.get("memref.alloc"), Some(&10));
+    // MILE-21: the 2 marshalling MPs fold to PermuteCasts at the
+    // LowerIE2VPU tail canonicalizer (the reference's own default-
+    // canonicalizer pattern, VpuMemPermuteConvertToPermuteCast) —
+    // they reach bufferization as VPUIP.PermuteCast, NOT SW kernels:
+    // 1 kernel (the conv) + 4 copies (the conv io + the net result)
+    // + 5 tasks/5 barriers + 4 allocs.
+    assert_eq!(inv.get("VPUIP.PermuteCast"), Some(&2));
+    assert_eq!(inv.get("VPUIP.Copy"), Some(&4));
+    assert_eq!(inv.get("VPURT.Task"), Some(&5));
+    assert_eq!(inv.get("memref.alloc"), Some(&4));
     assert_eq!(inv.get("VPU.Convolution"), None);
     assert_eq!(inv.get("VPU.MemPermute"), None);
 }
@@ -304,11 +311,14 @@ fn the_golden_blob_task_sections_vs_our_vpurt_tasks() {
             *ours.entry(class).or_insert(0) += 1;
         }
     }
-    // our form: 3 SW.Kernel tasks + 8 Copy tasks (the SHV io copies —
-    // the pre-fusion form; the reference's copy-fusion passes collapse
-    // them)
-    assert_eq!(ours.get("VPUIP.SW.Kernel"), Some(&3));
-    assert_eq!(ours.get("VPUIP.Copy"), Some(&8));
+    // our form: 1 SW.Kernel task (the conv) + 4 Copy tasks — MILE-21:
+    // the 2 marshalling MPs fold to PermuteCasts at the LowerIE2VPU
+    // tail canonicalizer (the reference's own default-canonicalizer
+    // pattern), so they no longer reach bufferization as SW kernels
+    // (the SHV io copies shrink with them; the reference's
+    // copy-fusion passes collapse the rest)
+    assert_eq!(ours.get("VPUIP.SW.Kernel"), Some(&1));
+    assert_eq!(ours.get("VPUIP.Copy"), Some(&4));
 
     // the golden blob's task sections (names + counts)
     let blob = std::fs::read(corpus_dir().join("zattn-m4.blob")).expect("golden blob");

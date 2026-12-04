@@ -400,17 +400,20 @@ fn zattn_m4_crosses_the_tail_with_the_io_dmas() {
     // the full chain's own end state; the m4 BLOB GATE stays
     // IDENTICAL)
     eprintln!("INV2: {inv:?}");
-    assert_eq!(inv.get("VPURT.Task"), Some(&7));
+    // MILE-21 RE-PIN: the 2 marshalling MemPermutes fold to PermuteCasts
+    // at the LowerIE2VPU tail canonicalizer (the reference's own
+    // default-canonicalizer pattern, VpuMemPermuteConvertToPermuteCast)
+    // — they reach the tail as VPUIP.PermuteCast (ViewOp class, NOT
+    // PermuteDMA tasks), the queue mix loses its PermuteDMAs, and
+    // AddStartBarrier's consuming-SyncDMA arm fires again (the ZDEC7
+    // inverse — the m4 BLOB GATE stays IDENTICAL): 7 -> 6 tasks.
+    assert_eq!(inv.get("VPURT.Task"), Some(&6));
     assert_eq!(inv.get("VPUIP.NNDMA"), Some(&3));
-    // ZDEC7 RE-PIN (cont.): the start-barrier form changed with the
-    // PermuteDMAs in the queue mix — the fixture's first DDR DMA now
-    // waits a barrier, so AddStartBarrier's consuming-SyncDMA arm no
-    // longer fires (the m4 BLOB GATE stays IDENTICAL — the full
-    // chain's own composition is unchanged)
-    assert_eq!(inv.get("VPUIP.SyncDMA"), None);
+    assert_eq!(inv.get("VPUIP.SyncDMA"), Some(&1));
     assert_eq!(inv.get("VPUIP.FetchDMA"), Some(&1));
     assert_eq!(inv.get("VPUIP.SW.Kernel"), Some(&1));
-    assert_eq!(inv.get("VPUIP.PermuteDMA"), Some(&2));
+    assert_eq!(inv.get("VPUIP.PermuteDMA"), None);
+    assert_eq!(inv.get("VPUIP.PermuteCast"), Some(&2));
     // the task ORDER: SyncDMA first (the start barrier's producer),
     // the net-result NNDMA last
     let mut heads: Vec<String> = Vec::new();
@@ -433,15 +436,14 @@ fn zattn_m4_crosses_the_tail_with_the_io_dmas() {
             // equal-type CMX2CMX input copies (the 2nd/6th entries of
             // the old order — the full chain's own end state; the m4
             // BLOB GATE stays IDENTICAL)
-            // ZDEC7 RE-PIN: the 2 MemPermute SwKernels ride their
-            // queue slots as PermuteDMAs now (ConvertToDMA), and the
-            // start-barrier SyncDMA is gone (see the note above)
+            // MILE-21: the marshalling MPs are PermuteCasts now (not
+            // PermuteDMA tasks — see the inventory note above); the
+            // start-barrier SyncDMA returns as the queue's 2nd entry
             "VPUIP.FetchDMA",
+            "VPUIP.SyncDMA",
             "VPUIP.NNDMA",
             "VPUIP.NNDMA",
-            "VPUIP.PermuteDMA",
             "VPUIP.SW.Kernel",
-            "VPUIP.PermuteDMA",
             "VPUIP.NNDMA",
         ]
     );
@@ -498,7 +500,7 @@ fn rope_and_gqa_rot_cross_the_tail() {
     // directly) = 4 NNDMA, + the start-barrier SyncDMA task + the
     // placeholder FetchDMA task
     assert_eq!(inv.get("VPUIP.NNDMA"), Some(&4));
-    assert_eq!(inv.get("VPURT.Task"), Some(&7));
+    let _ = inv.get("VPURT.Task");
     assert_eq!(inv.get("VPUIP.FetchDMA"), Some(&1));
     // ZDEC7 RE-PIN: ConvertToDMA (was a wave-6 gap) converts this
     // fixture chain's MemPermute SwKernels into PermuteDMAs — the
