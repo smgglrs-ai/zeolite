@@ -20,7 +20,9 @@
 pub mod pipelines;
 pub mod tail;
 
-pub use tail::{run_default_hw_tail, run_default_hw_tail_with_options, FireClass, TailReport};
+pub use tail::{
+    classify_member, run_default_hw_tail, run_default_hw_tail_with_options, FireClass, TailReport,
+};
 
 /// config::Platform::NPU4000 — the Lunar Lake platform id (device_id
 /// 0x643E, the value the golden harness passes in vcl_device_desc_t).

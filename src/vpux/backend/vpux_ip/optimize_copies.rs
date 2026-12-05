@@ -25,6 +25,7 @@
 //! no corpus chain carries their root forms (the wave-6 corpus
 //! census; each cites its match root below).
 
+use crate::vpux::backend::vpux_ip::ops::is_pure_view_op;
 use crate::vpux::ir::types::NdType;
 use crate::vpux::ir::{IrContext, OpId, OpName, ValueId};
 use crate::vpux::passes::{Pass, PassContext, PassError};
@@ -94,8 +95,40 @@ impl Pass for OptimizeCopiesPass {
     }
 }
 
-/// `CMXToCMXCopy` (:970-1179), the SIMPLE no-SubView arm (:1163-1175):
-/// a CMX→CMX Copy with EQUAL input/output types and a compatible input
+/// getLayerOutputs (ops_interfaces.cpp:244-251) — the trailing
+/// output-buffer operand range (outNum = the result count).
+fn layer_outputs(ctx: &IrContext, layer: OpId) -> Vec<ValueId> {
+    let operands = ctx.op(layer).operands.clone();
+    let out_num = ctx.op(layer).results.len();
+    assert!(
+        operands.len() >= out_num,
+        "Operands are expected to include output buffers"
+    );
+    operands[operands.len() - out_num..].to_vec()
+}
+
+/// mlir Value::setType.
+fn set_value_type(ctx: &mut IrContext, v: ValueId, ty: NdType) {
+    ctx.values[v.0 as usize].ty = ty;
+}
+
+/// isExcludedUser (:801-816): the ConcatView direct user (and the
+/// DistributedCast feeding one) keeps its form.
+fn is_excluded_user(ctx: &IrContext, op: OpId) -> bool {
+    if ctx.op(op).name == OpName::new("VPUIP", "ConcatView") {
+        return true;
+    }
+    if ctx.op(op).name == OpName::new("VPUIP", "DistributedCast") {
+        let r = ctx.op(op).results[0];
+        let users = ctx.users(r);
+        if users.len() == 1 && ctx.op(users[0]).name == OpName::new("VPUIP", "ConcatView") {
+            return true;
+        }
+    }
+    false
+}
+
+/// `CMXToCMXCopy` (:970-1179), the SIMPLE no-SubView arm (:1163-1175):/// a CMX→CMX Copy with EQUAL input/output types and a compatible input
 /// is removed — every user of the copy's output reads the input
 /// directly (`replaceAllUsesWith(copyOp.getOutput(), copyOp.getInput())`
 /// + erase). isInputCompatible (:1028-1067): the SubView-input CMX-OOM
@@ -117,18 +150,14 @@ fn cmx_to_cmx_copy(ctx: &mut IrContext, copy: OpId) -> Result<bool, PassError> {
     if !(in_ty.mem_kind == MemoryKind::CMX_NN && out_ty.mem_kind == MemoryKind::CMX_NN) {
         return Ok(false);
     }
-    // the copySubView arm (:1086) — a SubView output buffer is the
-    // concat form, loud on this substrate
-    if let Some(def) = ctx.defining_op(out_buff) {
-        if ctx.op(def).name == OpName::new("VPUIP", "SubView") {
-            return Err(PassError {
-                pass: PASS,
-                message: format!(
-                    "CMXToCMXCopy's copySubView arm fires at '{:?}' (optimize_copies.cpp:1086-1161) \
-                     — not translated on this substrate",
-                    ctx.op(copy).loc
-                ),
-            });
+    // the copySubView arm (:1086-1161) — the CMX Concat case: the
+    // copy's output_buff is a SubView of the concat master buffer;
+    // the parent NCE writes the window directly and the Copy
+    // disappears (the non-distributed form — the LLM graph's; the
+    // distributed arms stay loud)
+    if let Some(copy_sub_view) = ctx.defining_op(out_buff) {
+        if ctx.op(copy_sub_view).name == OpName::new("VPUIP", "SubView") {
+            return cmx_to_cmx_copy_sub_view(ctx, copy, copy_sub_view);
         }
     }
     // isInputCompatible (:1028-1067): a SubView input needs the CMX-OOM
@@ -165,6 +194,334 @@ fn cmx_to_cmx_copy(ctx: &mut IrContext, copy: OpId) -> Result<bool, PassError> {
     ctx.replace_all_uses_with(old_result, input);
     ctx.erase_op(copy);
     Ok(true)
+}
+
+/// The copySubView arm of `CMXToCMXCopy` (:1086-1186, the
+/// NON-DISTRIBUTED form — the LLM graph's CMX-Concat case; the
+/// distributed/DistributedCast arms stay unmodelled):
+///
+/// ```text
+///     Copy(DDR2CMX)                Copy(DDR2CMX)  SubView
+///          |                                \     /
+///        NCEOp           SubView   =>        NCEOp
+///           \         /
+///          Copy(CMX2CMX)
+/// ```
+///
+/// the parent NCE's output buffer becomes the SubView window (its
+/// result retyped to the window's type), every user of the replaced
+/// output-buffer value reads the SubView result, the Copy's users
+/// read the NCE's result directly, the master buffer hoists, and the
+/// Copy dies. `handleStrideForOtherUsers` (:943-958) then either
+/// inserts the DDR-bounce Copy pair (a non-Copy/non-excluded user of
+/// the now-strided result) or propagates the strides through
+/// QuantizeCast chains.
+fn cmx_to_cmx_copy_sub_view(
+    ctx: &mut IrContext,
+    copy: OpId,
+    copy_sub_view: OpId,
+) -> Result<bool, PassError> {
+    use crate::vpux::ir::types::MemoryKind;
+    let input = ctx.op(copy).operands[0];
+    // :1101-1104 — parentNCE = the copy input's defining op (no
+    // DistributedCast on this substrate)
+    let Some(parent_nce) = ctx.defining_op(input) else {
+        return Ok(false);
+    };
+    // :1106-1109 — non-distributed: the input's producer must be an
+    // NCEClusterTask
+    if ctx.op(parent_nce).name != OpName::new("VPUIP", "NCEClusterTask") {
+        return Ok(false);
+    }
+    // getRootAlloc<memref::AllocOp> (utils.hpp:127-141) over the
+    // SubView's source — the plain-alloc root, or the GroupSparseBuffer
+    // whose data (+ sparsity map) are plain allocs
+    let copy_sub_view_input = ctx.op(copy_sub_view).operands[0];
+    let is_plain_alloc = |v: ValueId| {
+        ctx.defining_op(v)
+            .map(|d| ctx.op(d).name == OpName::new("memref", "alloc"))
+            .unwrap_or(false)
+    };
+    let master_buffer = match ctx.defining_op(copy_sub_view_input) {
+        Some(g) if ctx.op(g).name == OpName::new("VPUIP", "GroupSparseBuffer") => {
+            if !is_plain_alloc(ctx.op(g).operands[0]) {
+                return Ok(false);
+            }
+            if ctx.op(g).operands.len() > 1 && !is_plain_alloc(ctx.op(g).operands[1]) {
+                return Ok(false);
+            }
+            g
+        }
+        Some(a) if ctx.op(a).name == OpName::new("memref", "alloc") => a,
+        _ => return Ok(false), // "source isn't master buffer"
+    };
+    // :1122-1124 — moveRootAllocBefore(copySubView, parentNCE): the
+    // SubView moves before the parent NCE (the grouped-operand hoist
+    // arm is for GroupSparseBuffer ROOTS — copySubView never is one)
+    ctx.move_before(copy_sub_view, parent_nce);
+    // findMatchingResultIndex (:963-968) — the copy input's position
+    // among the parent NCE's results
+    let output_buff_index = ctx
+        .op(parent_nce)
+        .results
+        .iter()
+        .position(|&r| r == input)
+        .expect("the copy input is a parent NCE result");
+    let orig_type = ctx
+        .value(ctx.op(parent_nce).results[output_buff_index])
+        .ty
+        .clone();
+    let mut outs = layer_outputs(ctx, parent_nce);
+    let out_val = outs[output_buff_index];
+    // :1136-1145 — at most one NCEClusterTask user may WRITE this
+    // buffer via its own output_buff
+    let mut unique_nce_users = 0;
+    for &u in &ctx.users(out_val) {
+        if ctx.op(u).name == OpName::new("VPUIP", "NCEClusterTask")
+            && layer_outputs(ctx, u).contains(&out_val)
+        {
+            unique_nce_users += 1;
+        }
+    }
+    if unique_nce_users > 1 {
+        return Ok(false);
+    }
+    // updateParentNCEOp (:1126-1133, :1159-1160): the result retyped
+    // to the SubView's type; the output-buffer value's users (the
+    // parent's own operand slot included — mlir RAUW semantics) read
+    // the SubView result
+    let sv_result = ctx.op(copy_sub_view).results[0];
+    let sv_ty = ctx.value(sv_result).ty.clone();
+    let nce_result = ctx.op(parent_nce).results[output_buff_index];
+    set_value_type(ctx, nce_result, sv_ty.clone());
+    ctx.replace_all_uses_with(out_val, sv_result);
+    // :1163-1165 — the Copy's users read the NCE result; the Copy dies
+    let copy_result = ctx.op(copy).results[0];
+    ctx.replace_all_uses_with(copy_result, nce_result);
+    ctx.erase_op(copy);
+    // rearrangeOperations(masterBuffer, copySubView, false) (:133-151):
+    // a plain alloc root hoists to the front of ITS FUNCTION's entry
+    // block (getParentOfType<func::FuncOp>.getBody().front() — the ops
+    // live inside the net func, NOT the module block); otherwise the
+    // master moves before the SubView when the SubView precedes it
+    let master_block = ctx
+        .parent_block_of_value(ctx.op(master_buffer).results[0])
+        .expect("the master buffer's block");
+    let first_op = ctx.block(master_block).ops[0];
+    if ctx.op(master_buffer).name == OpName::new("memref", "alloc") {
+        ctx.move_before(master_buffer, first_op);
+    } else {
+        // isBeforeInBlock(copySubView, masterBuffer) — the SubView was
+        // just moved before the parent NCE; the master (a
+        // GroupSparseBuffer) hoists before it when it now follows
+        ctx.move_before(master_buffer, copy_sub_view);
+        for &g in &ctx.op(master_buffer).operands.clone() {
+            if let Some(d) = ctx.defining_op(g) {
+                if ctx.op(d).name == OpName::new("memref", "alloc") {
+                    ctx.move_before(d, master_buffer);
+                }
+            }
+        }
+    }
+    // handleStrideForOtherUsers (:943-958) over the retyped result
+    handle_stride_for_other_users(ctx, parent_nce, output_buff_index, orig_type)?;
+    Ok(true)
+}
+
+/// `handleStrideForOtherUsers` (:943-958) — the non-distributed arm:
+/// needInsertCopies decides between the DDR-bounce Copy pair and the
+/// stride propagation through QuantizeCast chains.
+fn handle_stride_for_other_users(
+    ctx: &mut IrContext,
+    parent: OpId,
+    result_index: usize,
+    orig_type: NdType,
+) -> Result<(), PassError> {
+    let result = ctx.op(parent).results[result_index];
+    if need_insert_copies(ctx, result) {
+        // insertCopiesAfterNCETask (:898-917) — NCE result -> DDR ->
+        // CMX, every non-excluded user retargeted to the final Copy
+        use crate::vpux::ir::{create_op_at, InsertPos};
+        let ddr_ty = NdType {
+            mem_kind: crate::vpux::ir::types::MemoryKind::DDR,
+            ..orig_type.clone()
+        };
+        let ddr_alloc = create_op_at(
+            ctx,
+            OpName::new("memref", "alloc"),
+            vec![],
+            vec![ddr_ty.clone()],
+            Some(format!(
+                "{}new_DDR_buffer",
+                ctx.op(parent).loc.clone().unwrap_or_default()
+            )),
+            InsertPos::After(parent),
+        );
+        let copy_to_ddr = create_op_at(
+            ctx,
+            OpName::new("VPUIP", "Copy"),
+            vec![result, ctx.op(ddr_alloc).results[0]],
+            vec![ddr_ty.clone()],
+            Some(format!(
+                "{}stride_to_compact",
+                ctx.op(parent).loc.clone().unwrap_or_default()
+            )),
+            InsertPos::After(ddr_alloc),
+        );
+        let cmx_alloc = create_op_at(
+            ctx,
+            OpName::new("memref", "alloc"),
+            vec![],
+            vec![orig_type.clone()],
+            Some(format!(
+                "{}new_CMX_buffer",
+                ctx.op(parent).loc.clone().unwrap_or_default()
+            )),
+            InsertPos::After(copy_to_ddr),
+        );
+        let copy_to_cmx = create_op_at(
+            ctx,
+            OpName::new("VPUIP", "Copy"),
+            vec![ctx.op(copy_to_ddr).results[0], ctx.op(cmx_alloc).results[0]],
+            vec![orig_type.clone()],
+            ctx.op(parent).loc.clone(),
+            InsertPos::After(cmx_alloc),
+        );
+        // replaceUsesWithIf(result, copyToCMX result): every user but
+        // the first Copy and the excluded users
+        let new_res = ctx.op(copy_to_cmx).results[0];
+        let users: Vec<OpId> = ctx.users(result);
+        for u in users {
+            if u == copy_to_ddr || is_excluded_user(ctx, u) {
+                continue;
+            }
+            // swap this user's operand occurrences of `result`
+            let slots: Vec<usize> = ctx
+                .op(u)
+                .operands
+                .iter()
+                .enumerate()
+                .filter(|(_, &v)| v == result)
+                .map(|(i, _)| i)
+                .collect();
+            for i in slots {
+                ctx.set_operand(u, i, new_res);
+            }
+        }
+    } else {
+        // propagateStrideInfo (:840-894) — the compact-strides exit
+        let ty = ctx.value(result).ty.clone();
+        let mut compact = ty.clone();
+        compact.strides = None;
+        let is_compact = match &ty.strides {
+            Some(st) => *st == compact.get_strides(),
+            None => true,
+        };
+        if !is_compact {
+            let parent_strides = ty.get_strides();
+            let users: Vec<OpId> = ctx.users(result);
+            for u in users {
+                if is_excluded_user(ctx, u) {
+                    continue;
+                }
+                if ctx.op(u).name == OpName::new("VPUIP", "Copy") {
+                    continue;
+                }
+                if ctx.op(u).name == OpName::new("VPUIP", "QuantizeCast") {
+                    let new_ty = NdType {
+                        strides: Some(parent_strides.clone()),
+                        ..ctx.value(ctx.op(u).results[0]).ty.clone()
+                    };
+                    set_value_type(ctx, ctx.op(u).results[0], new_ty);
+                    propagate_stride_info(ctx, u, 0)?;
+                    continue;
+                }
+                return Err(PassError {
+                    pass: PASS,
+                    message: format!(
+                        "propagateStrideInfo: unsupported user {} of the retyped NCE result \
+                         (optimize_copies.cpp:890)",
+                        ctx.op(u).name
+                    ),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `propagateStrideInfo` (:840-894) — the recursive QuantizeCast-arm
+/// body (the top-level dispatch lives in handle_stride_for_other_users).
+fn propagate_stride_info(
+    ctx: &mut IrContext,
+    parent: OpId,
+    result_index: usize,
+) -> Result<(), PassError> {
+    let result = ctx.op(parent).results[result_index];
+    let ty = ctx.value(result).ty.clone();
+    let mut compact = ty.clone();
+    compact.strides = None;
+    let is_compact = match &ty.strides {
+        Some(st) => *st == compact.get_strides(),
+        None => true,
+    };
+    if is_compact {
+        return Ok(());
+    }
+    let parent_strides = ty.get_strides();
+    let users: Vec<OpId> = ctx.users(result);
+    for u in users {
+        if is_excluded_user(ctx, u) {
+            continue;
+        }
+        if ctx.op(u).name == OpName::new("VPUIP", "Copy") {
+            continue;
+        }
+        if ctx.op(u).name == OpName::new("VPUIP", "QuantizeCast") {
+            let new_ty = NdType {
+                strides: Some(parent_strides.clone()),
+                ..ctx.value(ctx.op(u).results[0]).ty.clone()
+            };
+            set_value_type(ctx, ctx.op(u).results[0], new_ty);
+            propagate_stride_info(ctx, u, 0)?;
+            continue;
+        }
+        return Err(PassError {
+            pass: PASS,
+            message: format!(
+                "propagateStrideInfo: unsupported user {} (optimize_copies.cpp:890)",
+                ctx.op(u).name
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// `needInsertCopies` (:823-838): a non-Copy, non-excluded user of the
+/// (view-op-recursive) result forces the Copy pair.
+fn need_insert_copies(ctx: &IrContext, result: ValueId) -> bool {
+    if ctx.users(result).is_empty() {
+        return false;
+    }
+    for u in ctx.users(result) {
+        if is_pure_view_op(ctx, u) {
+            if is_excluded_user(ctx, u) {
+                continue;
+            }
+            // QuantizeCast recurses (the stride passes through)
+            if ctx.op(u).name == OpName::new("VPUIP", "QuantizeCast") {
+                if need_insert_copies(ctx, ctx.op(u).results[0]) {
+                    return true;
+                }
+                continue;
+            }
+            return true;
+        }
+        if ctx.op(u).name != OpName::new("VPUIP", "Copy") {
+            return true;
+        }
+    }
+    false
 }
 
 /// `ConcatViewWithCopy` (:1788-2286), the NON-DISTRIBUTED no-PermuteCast
@@ -443,6 +800,81 @@ fn copy_op_sequence(ctx: &mut IrContext, copy: OpId) -> Result<bool, PassError> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vpux::ir::types::{DimsOrder, ElemType, MemoryKind, Shape};
+    use crate::vpux::ir::{create_op_at, Attribute, InsertPos};
+
+    /// A tiny hand-built CMX-Concat chain: alloc(master), an NCE
+    /// writing a plain CMX alloc, SubView(master) as the Copy's
+    /// output_buff — the copySubView arm must fold the Copy, retype
+    /// the NCE result to the SubView's type, and hoist the master
+    /// alloc to the block front (optimize_copies.cpp:1086-1186).
+    #[test]
+    fn cmx_to_cmx_copy_sub_view_folds_the_concat_window_copy() {
+        let mut ctx = IrContext::default();
+        let block = ctx.module_block();
+        let ty =
+            |kind: MemoryKind| NdType::new(Shape(vec![8, 4]), DimsOrder::C, ElemType::F16, kind);
+        let cmx = ty(MemoryKind::CMX_NN);
+        let mk = |ctx: &mut IrContext, name: (&str, &str), ops: Vec<ValueId>, res: Vec<NdType>| {
+            create_op_at(
+                ctx,
+                OpName::new(name.0, name.1),
+                ops,
+                res,
+                None,
+                InsertPos::BlockEnd(block),
+            )
+        };
+        let master = mk(&mut ctx, ("memref", "alloc"), vec![], vec![cmx.clone()]);
+        let master_res = ctx.op(master).results[0];
+        let nce_out_alloc = mk(&mut ctx, ("memref", "alloc"), vec![], vec![cmx.clone()]);
+        let nce_out_buff = ctx.op(nce_out_alloc).results[0];
+        // NCEClusterTask: one output buffer (the trailing-operand
+        // convention), one result per output buffer
+        let nce = mk(
+            &mut ctx,
+            ("VPUIP", "NCEClusterTask"),
+            vec![nce_out_buff],
+            vec![cmx.clone()],
+        );
+        let nce_result = ctx.op(nce).results[0];
+        let sv = mk(
+            &mut ctx,
+            ("VPUIP", "SubView"),
+            vec![master_res],
+            vec![cmx.clone()],
+        );
+        ctx.set_attr(sv, "static_offsets", Attribute::IntArray(vec![0, 0]));
+        ctx.set_attr(sv, "static_sizes", Attribute::IntArray(vec![8, 4]));
+        let sv_res = ctx.op(sv).results[0];
+        let copy = mk(
+            &mut ctx,
+            ("VPUIP", "Copy"),
+            vec![nce_result, sv_res],
+            vec![cmx.clone()],
+        );
+        let copy_res = ctx.op(copy).results[0];
+        // a user of the copy's result (the concat consumer class)
+        let user = mk(
+            &mut ctx,
+            ("VPUIP", "ConcatView"),
+            vec![copy_res, master_res],
+            vec![cmx.clone()],
+        );
+        let folded = cmx_to_cmx_copy_sub_view(&mut ctx, copy, sv).expect("the arm fires");
+        assert!(folded);
+        // the Copy is gone; its user reads the NCE result, retyped to
+        // the SubView's type; the SubView precedes the NCE; the master
+        // alloc sits at the block front
+        assert_eq!(ctx.op(user).operands[0], nce_result);
+        assert_eq!(ctx.value(nce_result).ty.shape.raw().to_vec(), vec![8, 4]);
+        let ops = ctx.block(block).ops.clone();
+        assert_eq!(ctx.op(ops[0]).name, OpName::new("memref", "alloc"));
+        let sv_pos = ops.iter().position(|&o| o == sv).unwrap();
+        let nce_pos = ops.iter().position(|&o| o == nce).unwrap();
+        assert!(sv_pos < nce_pos, "the SubView must precede the parent NCE");
+        assert!(!ops.contains(&copy));
+    }
 
     #[test]
     fn is_a_named_pass() {
