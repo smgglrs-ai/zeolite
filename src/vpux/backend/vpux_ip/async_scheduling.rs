@@ -240,6 +240,17 @@ fn clone_op_into_block(ctx: &mut IrContext, op: OpId, target: BlockId) -> OpId {
     clone_op_deep(ctx, op, target, &mut vmap)
 }
 
+/// The spilling pass's builder.clone surface (feasible_memory_
+/// scheduler_spilling.cpp) — pub re-export.
+pub fn clone_op_into_block_pub(
+    ctx: &mut IrContext,
+    op: OpId,
+    target: BlockId,
+    vmap: &mut std::collections::HashMap<ValueId, ValueId>,
+) -> OpId {
+    clone_op_deep(ctx, op, target, vmap)
+}
+
 fn clone_op_deep(
     ctx: &mut IrContext,
     op: OpId,

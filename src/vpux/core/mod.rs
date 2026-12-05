@@ -21,6 +21,7 @@ pub mod control_edges;
 pub mod cycle_cost_info;
 pub mod execution_group_analysis;
 pub mod feasible_memory_scheduler;
+pub mod feasible_memory_scheduler_spilling;
 pub mod linear_scan;
 pub mod mem_live_range_info;
 pub mod partitioner;

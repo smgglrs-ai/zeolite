@@ -7,13 +7,21 @@
 //! freeDeadRanges, and the prefetch arms — and the schedulingLoop /
 //! generateSchedule drivers.
 //!
-//! HONEST SCOPE (recorded): the spilling machinery
-//! (feasible_memory_scheduler_spilling.cpp, 1,957 l — eviction candidates,
-//! performEvictionAndScheduling, forceScheduleActiveOpEviction) and the
-//! loop-region scheduling (scheduleLoopRegions/applyIterationSchedule
-//! over ComputeRegion/IterationSchedule) are NOT translated yet — the
-//! loop calls into them at the cited lines and this module records the
-//! call sites as hooks. The IR + VPUNN reads (executor/queue resolution,
+//! HONEST SCOPE (updated mile-29): the IN-LOOP spilling machinery is
+//! now translated (forceScheduleActiveOpEviction /
+//! performEvictionAndScheduling / evictActiveOp /
+//! chooseCandidateForEviction with the candidate cache,
+//! scheduleSpilledOpBuffer + the scheduleDependencies spilled-read
+//! arm, the spill prefetch candidates, and the spill arms of
+//! populateScheduledOps — cpp:376-460, 692-771, 1938-2244, 2266-2337,
+//! 2405-2450). The spill DMA cycle COST is the VPUNN boundary
+//! (getDMACost → libvpu_cost_model, the closed prebuilt library —
+//! the model hook defaults to the unit cost). The spilling POST-PASS
+//! (feasible_memory_scheduler_spilling.cpp — the schedule
+//! optimizers + insertSpillDmaOps) lives in
+//! [`crate::vpux::core::feasible_memory_scheduler_spilling`]. The
+//! loop-region scheduling (scheduleLoopRegions) remains untranslated
+//! (no loop regions on the corpus; the call sites cite it). The IR + VPUNN reads (executor/queue resolution,
 //! cycle costs, buffer sizes, DMA directions) enter through the
 //! [`SchedulerOpModel`] trait — the same interface boundary wave 3
 //! established for cycle_cost_info's VPUNN queries.
@@ -173,6 +181,21 @@ impl OpHeap {
     }
 }
 
+/// feasible_memory_scheduler.hpp:103-110 IntervalInfo — one resource
+/// range a scheduled op reads (input) or writes (output). The spill
+/// optimizers (feasible_memory_scheduler_spilling.cpp) and the control
+/// edges consume these.
+#[derive(Clone, Debug, PartialEq)]
+pub struct IntervalInfo {
+    /// begin_ — the scanned CMX offset.
+    pub begin: usize,
+    /// end_ — begin + size (one PAST the last byte; the C++ stores the
+    /// closed form `begin + size` and consumers subtract 1).
+    pub end: usize,
+    /// buffer_ — the alias-root buffer the range belongs to.
+    pub buffer: ValueId,
+}
+
 /// ScheduledOpInfo (the OUTPUT struct) — reuse of
 /// control_edges::ScheduledOpInfo shape, extended with freeCmx_.
 #[derive(Clone, Debug)]
@@ -185,6 +208,12 @@ pub struct ScheduledOp {
     pub queue_type: TaskQueueType,
     /// freeCmx_ — the CMX free-space snapshot when the op was scheduled.
     pub free_cmx: usize,
+    /// outputResourceInfo_ / inputResourceInfo_ (populateScheduledOps
+    /// cpp:2266-2337). Empty on the pre-spill corpus path (the control
+    /// edges recompute them from the final scan); populated per the C++
+    /// when spill ops appear (the spill arms cpp:2273-2289).
+    pub output_resource_info: Vec<IntervalInfo>,
+    pub input_resource_info: Vec<IntervalInfo>,
     /// isDataOp_ (cpp:2319 `scheduled.isDataOp_ = _isDataOp[scheduledOp.op_]`)
     /// — the scheduler's OWN classification (identifyDataOps, cpp:511-519,
     /// computed over the pre-linearize deps graph), captured at schedule
@@ -231,6 +260,104 @@ pub trait SchedulerOpModel {
     /// alloc ordinal + shape).
     fn buffer_label(&self, _buffer: ValueId) -> String {
         format!("{_buffer:?}")
+    }
+    /// spilledOperationCycleCost (cpp:430-460) — getDMACost over the
+    /// spilled buffer. The reference prices this through VPUNN
+    /// (libvpu_cost_model, the closed prebuilt library — the SAME
+    /// honest boundary CalculateAsyncRegionCycleCost pins). The default
+    /// is the unit cost; the LLM-scale driver records the boundary in
+    /// its diff ledger.
+    fn spill_dma_cycle_cost(&self, _buffer: ValueId, _ddr_to_cmx: bool) -> usize {
+        1
+    }
+    /// evictionPriority's CMX-contactable test (cpp:1963-1968): the
+    /// buffer has a ConcatView user.
+    fn buffer_has_concat_view_user(&self, _buffer: ValueId) -> bool {
+        false
+    }
+    /// areMultipleDmaPortsNeeded (getBufferDemandForExecutorsInstances
+    /// cpp:265-287): SEGMENTED distributed buffers need every DMA port.
+    fn buffer_needs_all_dma_instances(&self, _buffer: ValueId) -> bool {
+        false
+    }
+    /// liveRangeInfo.getInputBuffers (populateScheduledOps's input-arm
+    /// source, cpp:2315).
+    fn input_buffers(&self, op: usize) -> Vec<ValueId>;
+    /// The StaticAlloc fixed-offset arm of getAddress
+    /// (linear_scan_handler.cpp:80-89) — Some(offset) for
+    /// VPUIP.StaticAlloc results, None otherwise (the scanned
+    /// valOffsets address is used then).
+    fn buffer_fixed_address(&self, _buffer: ValueId) -> Option<u64> {
+        None
+    }
+}
+
+/// feasible_memory_scheduler.hpp:301-317 EvictionCandidate — one alive
+/// buffer chosen as a spill target, ordered by EvictionPriority
+/// (hpp:319-352).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EvictionCandidate {
+    /// priority_ — the evictionPriority class (0 concat-contactable,
+    /// 2 compute-op result, 3 data-op result; cpp:1953-1975).
+    pub priority: usize,
+    /// earliestConsumerIdx_ — min unscheduled compute consumer
+    /// (getEarliestConsumerIdx cpp:1993-2006); higher = evicted first.
+    pub earliest_consumer_idx: usize,
+    /// size_ — the buffer's scanned size.
+    pub size: u64,
+    /// bufferWriterIdx_ — the op that produced the buffer.
+    pub buffer_writer_idx: usize,
+    /// outputIdx_ — which output of the writer this buffer is.
+    pub output_idx: usize,
+    /// buffer_.
+    pub buffer: ValueId,
+}
+
+impl EvictionCandidate {
+    /// EvictionPriority::operator() (hpp:320-351) — "less" = placed
+    /// EARLIER in the std::set = evicted FIRST.
+    fn eviction_less(&self, other: &EvictionCandidate) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        // higher eviction priority first
+        if self.priority != other.priority {
+            return other.priority.cmp(&self.priority);
+        }
+        // last first consumer
+        if self.earliest_consumer_idx != other.earliest_consumer_idx {
+            return other.earliest_consumer_idx.cmp(&self.earliest_consumer_idx);
+        }
+        // smaller size (with the extremely-small-buffer guard: avoid
+        // spilling <=512B buffers, they cost more than they free)
+        if self.size != other.size {
+            const EXTREMELY_SMALL_SIZE_THRESHOLD: u64 = 512;
+            if self.size > EXTREMELY_SMALL_SIZE_THRESHOLD
+                && other.size <= EXTREMELY_SMALL_SIZE_THRESHOLD
+            {
+                return Ordering::Less;
+            } else if self.size <= EXTREMELY_SMALL_SIZE_THRESHOLD
+                && other.size > EXTREMELY_SMALL_SIZE_THRESHOLD
+            {
+                return Ordering::Greater;
+            }
+            return self.size.cmp(&other.size);
+        }
+        // place in IR (later writer first)
+        if self.buffer_writer_idx != other.buffer_writer_idx {
+            return other.buffer_writer_idx.cmp(&self.buffer_writer_idx);
+        }
+        // same writer, multiple outputs: later output idx first
+        other.output_idx.cmp(&self.output_idx)
+    }
+}
+
+impl Ord for EvictionCandidate {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.eviction_less(other)
+    }
+}
+impl PartialOrd for EvictionCandidate {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
     }
 }
 
@@ -326,6 +453,18 @@ pub struct FeasibleMemoryScheduler<'m, M: SchedulerOpModel> {
     buffer_producer: BTreeMap<ValueId, usize>,
     buffer_last_cycle_use: BTreeMap<ValueId, usize>,
 
+    /// _readySpilledOps (evictActiveOp cpp:1942) — spilled buffer →
+    /// its writer op (the spill-read candidates).
+    ready_spilled_ops: BTreeMap<ValueId, usize>,
+    /// _spillBufferMap (cpp:1943) — writer op → its spilled buffers.
+    spill_buffer_map: BTreeMap<usize, BTreeSet<ValueId>>,
+    /// _evictionCandidatesCache (chooseCandidateForEviction
+    /// cpp:2094-2125) — the ordered spill-candidate set, drained on
+    /// subsequent spill writes.
+    eviction_candidates_cache: BTreeSet<EvictionCandidate>,
+    /// _spillBufferCycleCost (spilledOperationCycleCost cpp:434-438).
+    spill_buffer_cycle_cost: HashMap<(ValueId, bool), usize>,
+
     /// _scheduledOps — the OUTPUT (ScheduledOpInfoVec).
     scheduled_ops: Vec<ScheduledOp>,
 }
@@ -385,6 +524,10 @@ impl<'m, M: SchedulerOpModel> FeasibleMemoryScheduler<'m, M> {
             op_idx_end_cycle_map: BTreeMap::new(),
             buffer_producer: BTreeMap::new(),
             buffer_last_cycle_use: BTreeMap::new(),
+            ready_spilled_ops: BTreeMap::new(),
+            spill_buffer_map: BTreeMap::new(),
+            eviction_candidates_cache: BTreeSet::new(),
+            spill_buffer_cycle_cost: HashMap::new(),
             scheduled_ops: vec![],
         };
         s.do_init_setup();
@@ -553,6 +696,347 @@ impl<'m, M: SchedulerOpModel> FeasibleMemoryScheduler<'m, M> {
         self.get_executor_instance_mask(demand, queue_type)
     }
 
+    /// getAddress (linear_scan_handler.cpp:80-89) through the model
+    /// boundary: the StaticAlloc fixed-offset override, else the
+    /// scanned valOffsets address.
+    fn buffer_scanned_address(&self, buffer: ValueId) -> u64 {
+        if let Some(fixed) = self.model.buffer_fixed_address(buffer) {
+            return fixed;
+        }
+        match self.scan.handler().get_address_opt(buffer) {
+            Some(a) => a,
+            None => panic!(
+                "linear_scan_handler.cpp:80-89 getAddress: the buffer {:?} was \
+                 never allocated by the scan",
+                buffer
+            ),
+        }
+    }
+
+    /// getExecutorInstanceMaskForBuffer (cpp:352-356) — the spill-DMA
+    /// variant of the instance-mask selection, keyed by the BUFFER's
+    /// port demand instead of an op's.
+    fn get_executor_instance_mask_for_buffer(
+        &self,
+        buffer: ValueId,
+        queue_type: TaskQueueType,
+    ) -> Vec<usize> {
+        // getBufferDemandForExecutorsInstances (cpp:289-307)
+        let num = self.executor_pipelines[&queue_type].len();
+        let demand = if num < 2 {
+            1
+        } else if queue_type.exec_kind == ExecutorKind::DMA_NN
+            && self.model.buffer_needs_all_dma_instances(buffer)
+        {
+            num
+        } else {
+            1
+        };
+        self.get_executor_instance_mask(demand, queue_type)
+    }
+
+    /// getCurrentCycleAndExecutorInstanceMaskForSpill (cpp:376-396) —
+    /// the spill DMA's queue (WRITE on the CMX channel, READ on the
+    /// second-level/DDR channel) + the earliest begin cycle over the
+    /// buffer's dep end and the chosen instances.
+    fn get_current_cycle_and_executor_instance_mask_for_spill(
+        &self,
+        buffer: ValueId,
+        spill_read: bool,
+        dep_end_cycle: usize,
+    ) -> (TaskQueueType, Vec<usize>, usize) {
+        let channel = if spill_read {
+            DmaChannelType::DDR
+        } else {
+            DmaChannelType::CMX
+        };
+        let queue_type =
+            TaskQueueType::new(ExecutorKind::DMA_NN, get_dma_queue_id_encoding(0, channel));
+        let mask = self.get_executor_instance_mask_for_buffer(buffer, queue_type);
+        assert!(!mask.is_empty(), "No executor instance found");
+        let mut earliest_begin_cycle = dep_end_cycle;
+        for &inst in &mask {
+            earliest_begin_cycle =
+                earliest_begin_cycle.max(self.executor_pipelines[&queue_type][inst]);
+        }
+        (queue_type, mask, earliest_begin_cycle)
+    }
+
+    /// spilledOperationCycleCost (cpp:430-460) — the spill DMA's cycle
+    /// cost (cached per (buffer, direction)). NOTE the E#228695
+    /// workaround: a non-multi-cluster buffer is priced CMX_TO_CMX
+    /// regardless of the real direction; only SEGMENTED/OVERLAPPED
+    /// buffers take their real direction. The VPUNN getDMACost is the
+    /// model boundary (the closed libvpu_cost_model).
+    fn spilled_operation_cycle_cost(&mut self, spilled_buffer: ValueId, ddr_to_cmx: bool) -> usize {
+        let pricing_direction = if self.model.buffer_needs_all_dma_instances(spilled_buffer) {
+            ddr_to_cmx
+        } else {
+            // CMX_TO_CMX
+            false
+        };
+        let key = (spilled_buffer, pricing_direction);
+        if let Some(&cost) = self.spill_buffer_cycle_cost.get(&key) {
+            return cost;
+        }
+        let cost = self
+            .model
+            .spill_dma_cycle_cost(spilled_buffer, pricing_direction);
+        self.spill_buffer_cycle_cost.insert(key, cost);
+        cost
+    }
+
+    /// scheduleSpilledOpBuffer (cpp:692-719) — schedule the SPILL_READ
+    /// DMA that brings an evicted buffer back into CMX.
+    fn schedule_spilled_op_buffer(&mut self, op_idx: usize, buffer: ValueId) -> usize {
+        let (queue_type, mask, cycle) =
+            self.get_current_cycle_and_executor_instance_mask_for_spill(buffer, true, 0);
+        strace(&format!(
+            "Scheduling spilled op:'{op_idx}' at cycle {cycle}"
+        ));
+        assert!(
+            self.ready_spilled_ops.contains_key(&buffer),
+            "Failed to find spill buffer"
+        );
+        self.ready_spilled_ops.remove(&buffer);
+        let bufs = self
+            .spill_buffer_map
+            .get_mut(&op_idx)
+            .expect("Failed to find spill opIdx");
+        if bufs.len() > 1 {
+            bufs.remove(&buffer);
+        } else {
+            self.spill_buffer_map.remove(&op_idx);
+        }
+        self.scan.handler_mut().remove_dynamic_spill(buffer);
+        let op_cycle_cost = self.spilled_operation_cycle_cost(buffer, true);
+        let next_available_cycle = cycle + op_cycle_cost;
+        self.update_current_cycle_for_executor(queue_type, &mask, next_available_cycle);
+        self.push_to_cycle_begin_heap(HeapElement {
+            op: op_idx,
+            op_type: EOpType::ImplicitSpillReadOp,
+            cycle_begin: cycle,
+            cycle_end: next_available_cycle,
+            executor_instance_mask: mask,
+            queue_type,
+            spill_buffer: Some(buffer),
+        });
+        next_available_cycle
+    }
+
+    /// evictionPriority (cpp:1953-1975) — (0) CMX-contactable (a
+    /// ConcatView user), (2) compute-op result, (3) data-op result.
+    fn eviction_priority(&self, writer_op_idx: usize, buffer: ValueId) -> usize {
+        if self.model.buffer_has_concat_view_user(buffer) {
+            return 0;
+        }
+        if !self.is_data_op[writer_op_idx] {
+            return 2;
+        }
+        3
+    }
+
+    /// getOpBufferOutputIdx (cpp:1977-1991) — which output of the
+    /// writer the buffer is.
+    fn get_op_buffer_output_idx(&self, op_idx: usize, buffer: ValueId) -> usize {
+        for (i, &out) in self.model.output_buffers(op_idx).iter().enumerate() {
+            if out == buffer {
+                return i;
+            }
+        }
+        panic!("Unable to find async.execOp (opIdx - '{op_idx}') result corresponding to buffer");
+    }
+
+    /// getEarliestConsumerIdx (cpp:1993-2006) — the min UNSCHEDULED
+    /// compute consumer (usize::MAX when none).
+    fn get_earliest_consumer_idx(&self, op_idx: usize) -> usize {
+        let mut earliest = usize::MAX;
+        for &consumer_idx in &self.deps.consumers[op_idx] {
+            if !is_compute_executor_kind(self.model.executor_kind(consumer_idx)) {
+                continue;
+            }
+            if self.op_idx_end_cycle_map.contains_key(&consumer_idx) {
+                continue;
+            }
+            earliest = earliest.min(consumer_idx);
+        }
+        earliest
+    }
+
+    /// chooseCandidateForEviction (cpp:2094-2125) — the ordered
+    /// candidate set over the alive buffers; a subsequent spill write
+    /// drains the cache instead of re-searching.
+    fn choose_candidate_for_eviction(&mut self, alive_buffers: Vec<ValueId>) -> EvictionCandidate {
+        // cpp:2099-2103 — check if the last SCHEDULED op was a
+        // SPILL_WRITE: a direct subsequent spill drains the cache
+        // prepared during the previous search.
+        let last_was_spill_write = self
+            .scheduled_ops
+            .last()
+            .map(|op| {
+                matches!(
+                    op.op_type,
+                    EOpType::ImplicitSpillWriteOp | EOpType::ImplicitSpillWriteFragOp
+                )
+            })
+            .unwrap_or(false);
+        if !self.eviction_candidates_cache.is_empty() && last_was_spill_write {
+            let first = self
+                .eviction_candidates_cache
+                .iter()
+                .next()
+                .cloned()
+                .unwrap();
+            self.eviction_candidates_cache.remove(&first);
+            return first;
+        }
+        // cpp:2104-2117 — (re)build the ordered cache
+        self.eviction_candidates_cache.clear();
+        for buffer in alive_buffers {
+            let execute_op_idx = *self
+                .buffer_producer
+                .get(&buffer)
+                .expect("Buffer not scheduled yet, invalid eviction candidate");
+            let priority = self.eviction_priority(execute_op_idx, buffer);
+            let earliest_consumer_idx = self.get_earliest_consumer_idx(execute_op_idx);
+            let size = self.scan.handler().get_size(buffer);
+            let output_idx = self.get_op_buffer_output_idx(execute_op_idx, buffer);
+            self.eviction_candidates_cache.insert(EvictionCandidate {
+                priority,
+                earliest_consumer_idx,
+                size,
+                buffer_writer_idx: execute_op_idx,
+                output_idx,
+                buffer,
+            });
+        }
+        assert!(
+            !self.eviction_candidates_cache.is_empty(),
+            "no alive buffer produced a eviction candidate"
+        );
+        // cpp:2119-2122 — highest priority first; the rest stays cached
+        let first = self
+            .eviction_candidates_cache
+            .iter()
+            .next()
+            .cloned()
+            .unwrap();
+        self.eviction_candidates_cache.remove(&first);
+        first
+    }
+
+    /// evictActiveOp (cpp:1938-1951) — mark the spilled buffer dead +
+    /// dynamic-spill, free its range.
+    fn evict_active_op(&mut self, eviction_candidate: &EvictionCandidate) {
+        assert!(
+            self.op_idx_end_cycle_map
+                .contains_key(&eviction_candidate.buffer_writer_idx),
+            "Attempt to evict a non-scheduled operation"
+        );
+        self.ready_spilled_ops.insert(
+            eviction_candidate.buffer,
+            eviction_candidate.buffer_writer_idx,
+        );
+        self.spill_buffer_map
+            .entry(eviction_candidate.buffer_writer_idx)
+            .or_default()
+            .insert(eviction_candidate.buffer);
+        strace(&format!(
+            "Mark dynamically spilled buffer as dead, '{}'",
+            self.model.buffer_label(eviction_candidate.buffer)
+        ));
+        self.scan
+            .handler_mut()
+            .mark_as_dead(eviction_candidate.buffer);
+        self.scan
+            .handler_mut()
+            .mark_as_dynamic_spill(eviction_candidate.buffer);
+        strace("Free non alive buffers");
+        self.scan.free_dead_ranges();
+    }
+
+    /// performEvictionAndScheduling (cpp:2127-2194) — evict the
+    /// candidate, then schedule its SPILL_WRITE DMA onto the CMX
+    /// channel.
+    fn perform_eviction_and_scheduling(
+        &mut self,
+        eviction_candidate: &EvictionCandidate,
+        align_executors_flag: bool,
+    ) -> usize {
+        // cpp:2129-2164 — the fragmentation classification
+        // (_enableScheduleStatistics=false on the resolved config, so
+        // the spill type stays IMPLICIT_SPILL_WRITE_OP).
+        let spill_type = EOpType::ImplicitSpillWriteOp;
+
+        strace(&format!(
+            "Candidate selected for eviction '{}' {:?}",
+            eviction_candidate.buffer_writer_idx, eviction_candidate.buffer
+        ));
+        // free the memory space by freeing the op output buffer
+        self.evict_active_op(eviction_candidate);
+        strace("Candidate evicted and spilled");
+
+        // consider spilling operation cycle end
+        let dep_end_cycle = *self
+            .buffer_last_cycle_use
+            .get(&eviction_candidate.buffer)
+            .unwrap_or(&0);
+        let (queue_type, mask, cycle) = self
+            .get_current_cycle_and_executor_instance_mask_for_spill(
+                eviction_candidate.buffer,
+                false,
+                dep_end_cycle,
+            );
+        let op_cycle_cost = self.spilled_operation_cycle_cost(eviction_candidate.buffer, false);
+        let next_available_cycle = cycle + op_cycle_cost;
+
+        // add with a spilled write state
+        self.push_to_cycle_begin_heap(HeapElement {
+            op: eviction_candidate.buffer_writer_idx,
+            op_type: spill_type,
+            cycle_begin: cycle,
+            cycle_end: next_available_cycle,
+            executor_instance_mask: mask.clone(),
+            queue_type,
+            spill_buffer: Some(eviction_candidate.buffer),
+        });
+        // update current cycle directly
+        self.update_current_cycle_for_executor(queue_type, &mask, next_available_cycle);
+
+        // memory resource freed, need to align executors to only
+        // allocate in future cycles
+        if align_executors_flag {
+            self.align_executors(next_available_cycle);
+        }
+
+        next_available_cycle
+    }
+
+    /// forceScheduleActiveOpEviction (cpp:2204-2244) — the scheduling
+    /// loop's step-3 fallback when nothing can be scheduled.
+    fn force_schedule_active_op_eviction(&mut self) {
+        strace("Unable to schedule an operation, forcing dynamic spill");
+
+        // retrieve the alive buffers
+        let alive_buffers = self.scan.handler().alive_values();
+        if alive_buffers.is_empty() {
+            // cpp:2210-2240 — the reference's own failure report: the
+            // next ops, the ready ops with their demands. The honest
+            // stop (no buffer to spill at all).
+            let free_cmx = self.scan.total_free_size();
+            eprintln!(
+                "Scheduler cannot schedule anything and there is no buffer to \
+                 spill (free CMX {free_cmx}); ready compute ops: {:?}; ready DMA \
+                 ops: {:?}",
+                self.ready_compute_ops, self.ready_dma_ops
+            );
+            panic!("Scheduler failure, cannot schedule anything and there is no buffer to spill");
+        }
+
+        let eviction_candidate = self.choose_candidate_for_eviction(alive_buffers);
+        self.perform_eviction_and_scheduling(&eviction_candidate, true);
+    }
+
     /// getCurrentCycleAndExecutorInstanceMask (cpp:358-374).
     fn get_current_cycle_and_executor_instance_mask(
         &self,
@@ -633,7 +1117,8 @@ impl<'m, M: SchedulerOpModel> FeasibleMemoryScheduler<'m, M> {
     }
 
     /// populateScheduledOps (cpp:2266-2337) — the output-vector
-    /// population on heap move.
+    /// population on heap move, WITH the resource intervals (the spill
+    /// arms cpp:2273-2289) and the spill-buffer deallocation.
     fn populate_scheduled_ops(&mut self, elem: &HeapElement) {
         let free_cmx = self.scan.total_free_size() as usize;
         let type_name = match elem.op_type {
@@ -650,6 +1135,71 @@ impl<'m, M: SchedulerOpModel> FeasibleMemoryScheduler<'m, M> {
             "Scheduled op: '{}' during cycles: {} -> {}, of type: {type_name}",
             elem.op, elem.cycle_begin, elem.cycle_end
         ));
+
+        let is_spill_write = matches!(
+            elem.op_type,
+            EOpType::ImplicitSpillWriteOp | EOpType::ImplicitSpillWriteFragOp
+        );
+        let is_spill_read = elem.is_spill_read_op();
+        let mut input_intervals: Vec<IntervalInfo> = vec![];
+        let mut output_intervals: Vec<IntervalInfo> = vec![];
+        if is_spill_write {
+            // cpp:2273-2286 — the spill write has only an input
+            // resource (the spilled buffer's current range); the buffer
+            // is deallocated right after the interval is recorded.
+            let buffer = elem.spill_buffer.expect("spill write carries a buffer");
+            let begin = self.buffer_scanned_address(buffer);
+            let size = self.scan.handler().get_size(buffer);
+            input_intervals.push(IntervalInfo {
+                begin: begin as usize,
+                end: (begin + size) as usize,
+                buffer,
+            });
+            self.scan.handler_mut().deallocate(buffer);
+        } else if is_spill_read {
+            // cpp:2287-2296 — the spill read has only an output
+            // resource.
+            let buffer = elem.spill_buffer.expect("spill read carries a buffer");
+            let begin = self.buffer_scanned_address(buffer);
+            let size = self.scan.handler().get_size(buffer);
+            output_intervals.push(IntervalInfo {
+                begin: begin as usize,
+                end: (begin + size) as usize,
+                buffer,
+            });
+        } else {
+            // cpp:2298-2320 — input intervals only for buffers with a
+            // known producer (function-level buffers stay implicit);
+            // output intervals only for original ops.
+            let mut add_intervals =
+                |is_input: bool, buffers: Vec<ValueId>, intervals: &mut Vec<IntervalInfo>| {
+                    for buffer in buffers {
+                        if (is_input && !self.buffer_producer.contains_key(&buffer))
+                            || (!is_input && !elem.is_original_op())
+                        {
+                            continue;
+                        }
+                        let begin = self.buffer_scanned_address(buffer);
+                        let size = self.scan.handler().get_size(buffer);
+                        intervals.push(IntervalInfo {
+                            begin: begin as usize,
+                            end: (begin + size) as usize,
+                            buffer,
+                        });
+                    }
+                };
+            add_intervals(
+                true,
+                self.model.input_buffers(elem.op),
+                &mut input_intervals,
+            );
+            add_intervals(
+                false,
+                self.model.output_buffers(elem.op),
+                &mut output_intervals,
+            );
+        }
+
         self.scheduled_ops.push(ScheduledOp {
             op: elem.op,
             op_type: elem.op_type,
@@ -658,6 +1208,8 @@ impl<'m, M: SchedulerOpModel> FeasibleMemoryScheduler<'m, M> {
             executor_instance_mask: elem.executor_instance_mask.clone(),
             queue_type: elem.queue_type,
             free_cmx,
+            output_resource_info: output_intervals,
+            input_resource_info: input_intervals,
             is_data_op: self.is_data_op[elem.op],
         });
     }
@@ -685,11 +1237,16 @@ impl<'m, M: SchedulerOpModel> FeasibleMemoryScheduler<'m, M> {
     }
 
     /// freeMemoryResources (cpp:521-537) — the last user of a buffer
-    /// frees it.
+    /// frees it. FIDELITY FIX (mile-29): the buffer list comes from the
+    /// MUTATED live-range map (`_liveRangeInfo.getUsedBuffers(op)`),
+    /// not the static model — a spill element re-unschedules its
+    /// writer op and the already-erased users must not be re-erased
+    /// (the C++ reads the emptied map; the model view diverged the
+    /// moment spill elements appeared).
     fn free_memory_resources(&mut self, elem: &HeapElement) -> bool {
         let mut freed = false;
         let exec_op = self.model.exec_op(elem.op);
-        for buffer in self.model.used_buffers(elem.op) {
+        for buffer in self.live.get_used_buffers(exec_op) {
             if self.live.erase_user(buffer, exec_op) == 0 {
                 strace(&format!(
                     "Mark buffer as dead, '{}'",
@@ -888,11 +1445,22 @@ impl<'m, M: SchedulerOpModel> FeasibleMemoryScheduler<'m, M> {
         buffers
     }
 
-    /// scheduleDependencies (cpp:755-791).
+    /// scheduleDependencies (cpp:755-791) — WITH the spilled-read arm
+    /// (cpp:757-771): a non-alive buffer that was dynamically spilled
+    /// schedules its SPILL_READ DMA before the op can run.
     fn schedule_dependencies(&mut self, op: usize) -> usize {
         for val in self.get_non_alive_buffers_used_by_operation(op) {
             strace(&format!("Mark as alive '{}'", self.model.buffer_label(val)));
             self.scan.handler_mut().mark_as_alive(val);
+            if !self.scan.handler().is_dynamic_spill(val) {
+                continue;
+            }
+            // special case for spilled reads
+            let buffer_producer = *self
+                .buffer_producer
+                .get(&val)
+                .expect("Failed to find buffer producer");
+            self.schedule_spilled_op_buffer(buffer_producer, val);
         }
 
         // sort required deps by earliest cycle then IR order
@@ -968,7 +1536,7 @@ impl<'m, M: SchedulerOpModel> FeasibleMemoryScheduler<'m, M> {
 
     /// getPrefetchCandidates (cpp:893-956) — ready data ops at or before
     /// the last scheduled compute op in IR order, within the level
-    /// window. (The spilled-read arm needs the spilling increment.)
+    /// window, PLUS the spilled-read candidates (cpp:925-955).
     fn get_prefetch_candidates(
         &self,
         last_scheduled_op: usize,
@@ -990,23 +1558,104 @@ impl<'m, M: SchedulerOpModel> FeasibleMemoryScheduler<'m, M> {
                 .or_default()
                 .insert(data_op);
         }
+        // cpp:925-955 — also consider spilled buffer read operations as
+        // prefetch candidates (buffers evicted to DDR that need to come
+        // back into CMX).
+        for (&spill_buffer, &spill_op) in &self.ready_spilled_ops {
+            let _ = spill_buffer;
+            // Respect IR ordering
+            if spill_op > last_scheduled_op {
+                continue;
+            }
+            // For spilled ops the level is the minimum level of
+            // remaining (unscheduled) consumers (isSpilled=true)
+            let op_level = self.get_operation_level(spill_op, true);
+            if op_level > curr_level_limit {
+                continue;
+            }
+            // Skip if the buffer is already alive (already in CMX)
+            if self.scan.handler().is_alive(spill_buffer) {
+                continue;
+            }
+            strace(&format!("Prefetch spill candidate: '{spill_op}'"));
+            sorted_candidates
+                .entry(op_level)
+                .or_default()
+                .insert(spill_op);
+        }
         sorted_candidates
     }
 
-    /// getPrefetchInfo (cpp:958-989) — the data-op arm.
-    fn get_prefetch_info(&self, op_idx: usize) -> (usize, BTreeSet<ValueId>) {
-        let operation_buffers = self.get_buffers_to_allocate_for_op(op_idx);
-        let schedule_cycle = self
-            .get_current_cycle_and_executor_instance_mask(op_idx, 0)
-            .2;
-        (schedule_cycle, operation_buffers)
+    /// getOperationLevel (cpp:2340-2350 region) — the spilled variant
+    /// (isSpilled=true): the minimum level over the op's remaining
+    /// unscheduled consumers.
+    fn get_operation_level(&self, op_idx: usize, is_spilled: bool) -> usize {
+        if !is_spilled {
+            return self.op_level_vec[op_idx];
+        }
+        // original consumer(s) could have been already scheduled
+        let mut min_remaining_consumer_level = usize::MAX;
+        for &consumer in &self.deps.consumers[op_idx] {
+            if self.op_idx_end_cycle_map.contains_key(&consumer) {
+                continue;
+            }
+            min_remaining_consumer_level =
+                min_remaining_consumer_level.min(self.op_level_vec[consumer]);
+        }
+        min_remaining_consumer_level
     }
 
-    /// executePrefetch (cpp:991-1013) — the data-op arm.
+    /// getPrefetchInfo (cpp:958-989) — the data-op arm + the spilled-op
+    /// arm (the spill buffers' earliest read cycles).
+    fn get_prefetch_info(&self, op_idx: usize) -> (usize, BTreeSet<ValueId>) {
+        if self.ready_data_ops.contains(&op_idx) {
+            let operation_buffers = self.get_buffers_to_allocate_for_op(op_idx);
+            let schedule_cycle = self
+                .get_current_cycle_and_executor_instance_mask(op_idx, 0)
+                .2;
+            (schedule_cycle, operation_buffers)
+        } else if let Some(spill_buffers) = self.spill_buffer_map.get(&op_idx) {
+            let mut schedule_cycle = 0;
+            for &val in spill_buffers {
+                let (_, _, cycle) =
+                    self.get_current_cycle_and_executor_instance_mask_for_spill(val, true, 0);
+                schedule_cycle = schedule_cycle.max(cycle);
+            }
+            (schedule_cycle, spill_buffers.clone())
+        } else {
+            // cpp:968-977 — already scheduled (in the cycle begin heap)
+            (0, BTreeSet::new())
+        }
+    }
+
+    /// executePrefetch (cpp:991-1013) — the data-op arm + the
+    /// spilled-buffer arm (mark alive, then schedule every spill read
+    /// in sortUsedBuffers order).
     fn execute_prefetch(&mut self, op_idx: usize) -> usize {
-        self.schedule_op(op_idx, EOpType::OriginalPrefetchedOp);
-        self.ready_data_ops.remove(&op_idx);
-        1
+        if self.ready_data_ops.contains(&op_idx) {
+            strace(&format!("Scheduling prefetch op: '{op_idx}'"));
+            self.schedule_op(op_idx, EOpType::OriginalPrefetchedOp);
+            self.ready_data_ops.remove(&op_idx);
+            1
+        } else {
+            // Spilled buffer read operation (buffer was evicted to
+            // DDR, bring it back)
+            let spilled_buffers: BTreeSet<ValueId> = self
+                .spill_buffer_map
+                .get(&op_idx)
+                .cloned()
+                .unwrap_or_default();
+            let spilled_buffers_vec = self.sort_used_buffers(&spilled_buffers);
+            for val in spilled_buffers_vec.clone() {
+                strace(&format!("Scheduling spill prefetch op: '{op_idx}'"));
+                // mark the spilled buffer as alive in case another
+                // operation scheduled in this prefetch iteration also
+                // depends on it
+                self.scan.handler_mut().mark_as_alive(val);
+                self.schedule_spilled_op_buffer(op_idx, val);
+            }
+            spilled_buffers_vec.len()
+        }
     }
 
     /// prefetchOps (cpp:1015-1105) — the round's prefetch: schedule the
@@ -1257,46 +1906,12 @@ impl<'m, M: SchedulerOpModel> FeasibleMemoryScheduler<'m, M> {
                 strace("2. SCHEDULE OPS TO CYCLE BEGIN HEAP");
                 self.schedule_compute_ops();
 
+                // 3. if no operation was added to cycle begin heap
+                //  after scheduling — unable to schedule an operation,
+                //  perform dynamic spill (cpp:2444-2447)
                 if self.cycle_begin_heap.is_empty() && self.cycle_end_heap.is_empty() {
-                    // MILE-28: the stall diagnostic — the spill-pass entry
-                    // point's inputs (which ready op blocks, its buffer
-                    // demand vs the scan's free space — the reference's
-                    // forceScheduleActiveOpEviction inputs)
-                    let mem_used: u64 = self.scan.handler().max_allocated_size();
-                    let (rc, rd) = (self.ready_compute_ops.len(), self.ready_dma_ops.len());
-                    let biggest_ready = self
-                        .ready_compute_ops
-                        .iter()
-                        .chain(self.ready_dma_ops.iter())
-                        .copied()
-                        .max_by_key(|&op| {
-                            self.get_buffers_to_allocate_for_op(op)
-                                .iter()
-                                .map(|&b| self.scan.handler().get_size(b))
-                                .sum::<u64>()
-                        });
-                    if let Some(op) = biggest_ready {
-                        let demand: u64 = self
-                            .get_buffers_to_allocate_for_op(op)
-                            .iter()
-                            .map(|&b| self.scan.handler().get_size(b))
-                            .sum();
-                        eprintln!(
-                            "feasible-stall: {rc} ready compute + {rd} ready DMA ops, scan \
-                             currently using {mem_used} B; biggest ready op #{op} demands {demand} B \
-                             over {} buffers",
-                            self.get_buffers_to_allocate_for_op(op).len()
-                        );
-                    } else {
-                        eprintln!(
-                            "feasible-stall: NO ready ops at all — a dependency-structure \
-                             stall, not a memory stall ({rc}+{rd})"
-                        );
-                    }
-                    panic!(
-                        "DYNAMIC SPILL REQUIRED: FORCE DYNAMIC SPILL — the spilling pass \
-                         (feasible_memory_scheduler_spilling.cpp) is the recorded next increment"
-                    );
+                    strace("3. DYNAMIC SPILL REQUIRED: FORCE DYNAMIC SPILL");
+                    self.force_schedule_active_op_eviction();
                 }
             }
         }
@@ -1521,6 +2136,23 @@ mod tests {
             }
             (live, scan)
         }
+
+        fn live_and_scan_budget(
+            &self,
+            sizes: &[u64],
+            budget: u64,
+        ) -> (MemLiveRangeInfo, LinearScan<ValueId, LinearScanHandler>) {
+            let aliases = AliasesInfo::new(&self.ctx, self.body());
+            let live =
+                MemLiveRangeInfo::new(&self.ctx, self.body(), &aliases, Some(MemoryKind::CMX_NN));
+            let handler = LinearScanHandler::new(64);
+            let mut scan = LinearScan::new(budget, handler);
+            for (bi, &a) in self.allocs.iter().enumerate() {
+                let v = self.ctx.op(a).results[0];
+                scan.handler_mut().register_size_raw(v, sizes[bi]);
+            }
+            (live, scan)
+        }
     }
 
     impl SchedulerOpModel for ChainModel {
@@ -1545,6 +2177,13 @@ mod tests {
         fn output_buffers(&self, op: usize) -> Vec<ValueId> {
             self.dma_wiring[op]
                 .1
+                .iter()
+                .map(|&b| self.value(b))
+                .collect()
+        }
+        fn input_buffers(&self, op: usize) -> Vec<ValueId> {
+            self.dma_wiring[op]
+                .0
                 .iter()
                 .map(|&b| self.value(b))
                 .collect()
@@ -1697,5 +2336,140 @@ mod tests {
         let g = DepsGraph::from_edge_list(4, &[(0, 1), (1, 2), (0, 2), (2, 3)]);
         assert_eq!(g.in_degree_table().get(&2), Some(&2));
         assert_eq!(g.out_degree_table().get(&0), Some(&2));
+    }
+
+    /// MILE-29: the dynamic-spill in-loop machinery
+    /// (forceScheduleActiveOpEviction, feasible_memory_scheduler.cpp
+    /// :2204-2244 + performEvictionAndScheduling :2127-2194 +
+    /// scheduleSpilledOpBuffer :692-719). The pressure shape: two
+    /// independent DPU chains over a 1.5 MB budget where the second
+    /// chain's DMA cannot be prefetched (its input + the first chain's
+    /// live output exceed the budget), so the scheduler STALLS with
+    /// both heaps empty and must evict (spill) the first chain's
+    /// output, run the second chain, and re-read the spilled buffer at
+    /// the final consumer.
+    #[test]
+    fn dynamic_spill_unblocks_the_stall() {
+        // buffers (bytes): b0=300K b1=500K b2=800K b3=400K b4=100K
+        let sizes: Vec<u64> = vec![300_000, 500_000, 800_000, 400_000, 100_000];
+        let model = ChainModel::build(
+            vec![
+                ExecutorKind::DMA_NN,
+                ExecutorKind::DMA_NN,
+                ExecutorKind::DPU,
+                ExecutorKind::DPU,
+                ExecutorKind::DPU,
+            ],
+            vec![10, 10, 100, 100, 100],
+            vec![true, true, false, false, false],
+            vec![false, false, false, false, true],
+            vec![
+                vec![0],       // op0 uses b0
+                vec![1],       // op1 uses b1
+                vec![0, 2],    // op2 uses b0, b2
+                vec![1, 3],    // op3 uses b1, b3
+                vec![2, 3, 4], // op4 uses b2, b3, b4
+            ],
+            vec![
+                (vec![], vec![0]),
+                (vec![], vec![1]),
+                (vec![0], vec![2]),
+                (vec![1], vec![3]),
+                (vec![2, 3], vec![4]),
+            ],
+            &[(0, 2), (1, 3), (2, 4), (3, 4)],
+        );
+        let (live, mut scan) = model.live_and_scan_budget(&sizes, 1_500_000);
+        let deps = DepsGraph::from_edge_list(5, &[(0, 2), (1, 3), (2, 4), (3, 4)]);
+        let out_degree = vec![1, 1, 1, 1, 0];
+        let mut scheduler =
+            FeasibleMemoryScheduler::new(&model, deps, live, scan.clone(), out_degree, 1);
+        let scheduled = scheduler.generate_schedule();
+        scan = scheduler.into_scan();
+
+        // the schedule COMPLETES (no panic — the pre-mile-29 form
+        // panicked at the stall). TWO spills fire: b2 at the first
+        // stall (op3's round cannot fit beside b2), then b3 at the
+        // second stall (fragmentation: after op3 lands, the remaining
+        // 600K gap cannot hold b2's 800K re-read) — the eviction
+        // machinery unblocks both, and op4's scheduleDependencies
+        // re-reads both spilled buffers.
+        for s in &scheduled {
+            eprintln!(
+                "SCHED op={} type={:?} begin={} end={}",
+                s.op, s.op_type, s.cycle_begin, s.cycle_end
+            );
+        }
+        assert_eq!(
+            scheduled.len(),
+            9,
+            "5 originals + 2 spill writes + 2 spill reads"
+        );
+        let spill_writes: Vec<&ScheduledOp> = scheduled
+            .iter()
+            .filter(|s| s.is_spill_write() || s.op_type == EOpType::OriginalSpillWriteOp)
+            .collect();
+        let spill_reads: Vec<&ScheduledOp> = scheduled
+            .iter()
+            .filter(|s| s.is_spill_read() || s.op_type == EOpType::OriginalSpillReadOp)
+            .collect();
+        assert_eq!(spill_writes.len(), 2, "b2 (op2) + b3 (op3) spilled");
+        assert_eq!(spill_reads.len(), 2, "both re-read at op4");
+        let write_b2 = spill_writes
+            .iter()
+            .find(|s| s.input_resource_info[0].buffer == model.value(2))
+            .expect("b2 spill write");
+        let read_b2 = spill_reads
+            .iter()
+            .find(|s| s.output_resource_info[0].buffer == model.value(2))
+            .expect("b2 spill read");
+        assert_eq!(write_b2.op, 2, "the spilled buffer's writer is op2");
+        assert_eq!(read_b2.op, 2);
+        assert_eq!(
+            write_b2.input_resource_info[0].end - write_b2.input_resource_info[0].begin,
+            800_000
+        );
+
+        // the spill read re-allocated b2 below the budget, and the
+        // read's interval carries the re-allocated address
+        let addr = scan.handler().get_address_opt(model.value(2));
+        assert!(addr.is_some(), "the spill read re-allocated b2");
+        assert!(addr.unwrap() + sizes[2] <= 1_500_000);
+        assert_eq!(read_b2.output_resource_info[0].begin as u64, addr.unwrap());
+
+        // the read happens after the write
+        assert!(read_b2.cycle_end > write_b2.cycle_begin);
+
+        // the final consumer still ran last
+        let last = scheduled.last().unwrap();
+        assert_eq!(last.op, 4);
+    }
+
+    /// The eviction-priority comparator (hpp:319-352): priority class
+    /// dominates, then latest first consumer, then the size rules with
+    /// the extremely-small-buffer guard.
+    #[test]
+    fn eviction_candidate_ordering() {
+        use super::EvictionCandidate;
+        let mk = |priority: usize, consumer: usize, size: u64| -> EvictionCandidate {
+            EvictionCandidate {
+                priority,
+                earliest_consumer_idx: consumer,
+                size,
+                buffer_writer_idx: 1,
+                output_idx: 0,
+                buffer: ValueId(0),
+            }
+        };
+        // priority 3 (data-op result) is evicted FIRST (before 2)
+        assert!(mk(3, 0, 100) < mk(2, 0, 100));
+        // later first consumer first
+        assert!(mk(2, 7, 100) < mk(2, 3, 100));
+        // the <=512B guard: a 600B candidate sorts before a 100B one
+        assert!(mk(2, 3, 600) < mk(2, 3, 100));
+        // ...but among two small buffers the smaller wins
+        assert!(mk(2, 3, 100) < mk(2, 3, 400));
+        // ...and among two large buffers the smaller wins
+        assert!(mk(2, 3, 20_000) < mk(2, 3, 30_000));
     }
 }

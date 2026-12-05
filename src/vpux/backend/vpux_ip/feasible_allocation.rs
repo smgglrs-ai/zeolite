@@ -30,14 +30,23 @@
 //! 9. MemRefAllocRewrite/AllocRewrite — every CMX alloc becomes a
 //!    VPURT.DeclareBuffer at its scanned offset.
 //!
-//! HONEST SCOPE (recorded): the spilling machinery
-//! (FeasibleMemorySchedulerSpilling — optimizeDataOpsSpills /
+//! HONEST SCOPE (updated mile-29): the spilling machinery IS
+//! translated — the in-loop eviction (the scheduler core:
+//! forceScheduleActiveOpEviction etc.) AND the post-pass
+//! (FeasibleMemorySchedulerSpilling in
+//! core/feasible_memory_scheduler_spilling: optimizeDataOpsSpills /
 //! removeComputeOpRelocationSpills / removeRedundantSpillWrites /
-//! insertSpillDmaOps) is not translated — the corpus never spills
-//! (every buffer fits; the run asserts no spill ops appear). The
-//! multi-schedule heuristic (the aggressive-prefetch concurrent task)
-//! is corpus-equivalent to the base task when no fragmentation occurs
-//! (the reference's own comment). Loop regions are absent.
+//! insertSpillDmaOps + SpillUsersUpdate), wired at the pass's C++
+//! step order (:803-830: optimizers → re-order → insertSpillDmaOps →
+//! cycles → control edges → updateAsyncExecuteOpPositionOfSpillOps).
+//! The spill DMA cycle COST is the VPUNN honest boundary
+//! (spilledOperationCycleCost → getDMACost → libvpu_cost_model, the
+//! closed prebuilt library — the model hook defaults to the unit
+//! cost; recorded in the diff ledger).
+//! The multi-schedule heuristic (the aggressive-prefetch concurrent
+//! task) is corpus-equivalent to the base task when no fragmentation
+//! occurs (the reference's own comment; _enableMultiScheduleHeuristic
+//! defaults false). Loop regions are absent.
 //!
 //! Substrate constants (the stage29 derivations, unchanged):
 //! - the reserved CMX head 0x18000 (CMXStackFramesReserveMem +
@@ -220,6 +229,7 @@ struct IrSchedulerModel<'a> {
     output_ops: Vec<bool>,
     used: Vec<Vec<ValueId>>,
     out_bufs: Vec<Vec<ValueId>>,
+    in_bufs: Vec<Vec<ValueId>>,
     buffer_pos: HashMap<ValueId, usize>,
     /// GQA/ZDEC2 RECONCILE (zdec13): the trace labels (alloc ordinal +
     /// dims — the reference prints the alloc's SSA form).
@@ -248,6 +258,7 @@ impl<'a> IrSchedulerModel<'a> {
         let mut output_ops = vec![];
         let mut used = vec![];
         let mut out_bufs = vec![];
+        let mut in_bufs = vec![];
         for (i, &exec) in exec_ops.iter().enumerate() {
             let kind = exec_kind(ctx, exec);
             kinds.push(kind);
@@ -282,6 +293,7 @@ impl<'a> IrSchedulerModel<'a> {
             output_ops.push(deps.get_consumer_ops(i).is_empty());
             used.push(live.get_used_buffers(exec));
             out_bufs.push(live.get_output_buffers(exec));
+            in_bufs.push(live.get_input_buffers(exec));
         }
         // the defining-op IR positions (the sortUsedBuffers tie-break)
         let mut buffer_pos = HashMap::new();
@@ -322,6 +334,7 @@ impl<'a> IrSchedulerModel<'a> {
             output_ops,
             used,
             out_bufs,
+            in_bufs,
             buffer_pos,
             labels,
         }
@@ -355,6 +368,27 @@ impl<'a> SchedulerOpModel for IrSchedulerModel<'a> {
     }
     fn output_buffers(&self, op: usize) -> Vec<ValueId> {
         self.out_bufs[op].clone()
+    }
+    fn input_buffers(&self, op: usize) -> Vec<ValueId> {
+        self.in_bufs[op].clone()
+    }
+    /// The StaticAlloc fixed-offset arm (linear_scan_handler.cpp:80-89).
+    fn buffer_fixed_address(&self, buffer: ValueId) -> Option<u64> {
+        let op = self.ctx.defining_op(buffer)?;
+        if crate::vpux::core::linear_scan::is_static_alloc_op(self.ctx, op) {
+            if let Some(Attribute::Int { value, .. }) = self.ctx.get_attr(op, "offset") {
+                return Some(*value as u64);
+            }
+        }
+        None
+    }
+    /// evictionPriority's CMX-contactable test (cpp:1963-1968): the
+    /// buffer has a VPUIP.ConcatView user.
+    fn buffer_has_concat_view_user(&self, buffer: ValueId) -> bool {
+        self.ctx.users(buffer).iter().any(|&u| {
+            let n = &self.ctx.op(u).name;
+            n.dialect == "VPUIP" && n.op == "ConcatView"
+        })
     }
     fn needs_all_dma_instances(&self, _op: usize) -> bool {
         false
@@ -435,6 +469,8 @@ fn update_async_execute_op_position(
             sched_op.op_type,
             crate::vpux::core::control_edges::EOpType::OriginalOp
                 | crate::vpux::core::control_edges::EOpType::OriginalPrefetchedOp
+                | crate::vpux::core::control_edges::EOpType::OriginalSpillWriteOp
+                | crate::vpux::core::control_edges::EOpType::OriginalSpillReadOp
         ) {
             continue;
         }
@@ -488,6 +524,8 @@ fn insert_schedule_order_deps_for_executor(
             op_it.op_type,
             crate::vpux::core::control_edges::EOpType::OriginalOp
                 | crate::vpux::core::control_edges::EOpType::OriginalPrefetchedOp
+                | crate::vpux::core::control_edges::EOpType::OriginalSpillWriteOp
+                | crate::vpux::core::control_edges::EOpType::OriginalSpillReadOp
         ) {
             continue;
         }
@@ -500,6 +538,8 @@ fn insert_schedule_order_deps_for_executor(
                 next_it.op_type,
                 crate::vpux::core::control_edges::EOpType::OriginalOp
                     | crate::vpux::core::control_edges::EOpType::OriginalPrefetchedOp
+                    | crate::vpux::core::control_edges::EOpType::OriginalSpillWriteOp
+                    | crate::vpux::core::control_edges::EOpType::OriginalSpillReadOp
             ) {
                 continue;
             }
@@ -669,6 +709,130 @@ fn update_cycle_after_all_schedule_optimizations(
     *scheduled = new_order;
 }
 
+/// updateAsyncExecuteOpPositionOfSpillOps (:258-316 + the insertSpillOps
+/// helper) — move each spill op in the schedule vector right after its
+/// last dependency (deps + the previous op on its queue instance),
+/// recursively (a spill depending on a spill).
+fn update_async_execute_op_position_of_spill_ops(
+    deps: &AsyncDepsInfo,
+    scheduled_ops: &mut Vec<ScheduledOp>,
+) {
+    use std::collections::{BTreeMap as Map, BTreeSet as Set};
+    let mut last_exec_op_on_given_queue_instance: Map<(TaskQueueType, usize), usize> = Map::new();
+
+    let mut spill_dep_map: Map<usize, Set<usize>> = Map::new();
+    let mut spill_positions: Map<usize, usize> = Map::new();
+    for (pos, sched_op) in scheduled_ops.iter().enumerate() {
+        if sched_op.queue_type.exec_kind != ExecutorKind::DMA_NN {
+            continue;
+        }
+        let is_spill = matches!(
+            sched_op.op_type,
+            crate::vpux::core::control_edges::EOpType::OriginalSpillWriteOp
+                | crate::vpux::core::control_edges::EOpType::OriginalSpillReadOp
+        );
+        if !is_spill {
+            for &inst_index in &sched_op.executor_instance_mask {
+                last_exec_op_on_given_queue_instance
+                    .insert((sched_op.queue_type, inst_index), sched_op.op);
+            }
+            continue;
+        }
+        // store operation dependencies
+        let op_deps = deps.get_op_deps_unordered(sched_op.op);
+        spill_dep_map
+            .entry(sched_op.op)
+            .or_default()
+            .extend(op_deps.iter().copied());
+        // store previous queue dependency
+        for &inst_index in &sched_op.executor_instance_mask {
+            let queue_key = (sched_op.queue_type, inst_index);
+            if let Some(&prev) = last_exec_op_on_given_queue_instance.get(&queue_key) {
+                spill_dep_map.entry(sched_op.op).or_default().insert(prev);
+            }
+            last_exec_op_on_given_queue_instance.insert(queue_key, sched_op.op);
+        }
+        spill_positions.insert(sched_op.op, pos);
+    }
+
+    // the reversed pass (cpp:285-307)
+    let mut new_order: Vec<ScheduledOp> = vec![];
+    let mut re_scheduled_ops: Set<usize> = Set::new();
+    let mut insert_after_op: Map<usize, Set<usize>> = Map::new();
+    // (the recursion unrolled with an explicit stack — insertSpillOps
+    // cpp:250-263)
+    fn insert_spill_ops(
+        op_ind: usize,
+        insert_after_op: &mut Map<usize, Set<usize>>,
+        spill_positions: &Map<usize, usize>,
+        re_scheduled_ops: &mut Set<usize>,
+        schedule: &mut Vec<ScheduledOp>,
+        all_ops: &[ScheduledOp],
+    ) {
+        let ops_to_insert: Vec<usize> = insert_after_op
+            .get(&op_ind)
+            .map(|s| s.iter().copied().collect())
+            .unwrap_or_default();
+        for op in ops_to_insert {
+            if re_scheduled_ops.contains(&op) {
+                continue;
+            }
+            insert_spill_ops(
+                op,
+                insert_after_op,
+                spill_positions,
+                re_scheduled_ops,
+                schedule,
+                all_ops,
+            );
+            let pos = spill_positions[&op];
+            schedule.push(all_ops[pos].clone());
+            re_scheduled_ops.insert(op);
+        }
+        insert_after_op.remove(&op_ind);
+    }
+    let all_ops = scheduled_ops.clone();
+    for sched_op in all_ops.iter().rev() {
+        if insert_after_op
+            .get(&sched_op.op)
+            .map(|s| !s.is_empty())
+            .unwrap_or(false)
+        {
+            insert_spill_ops(
+                sched_op.op,
+                &mut insert_after_op,
+                &spill_positions,
+                &mut re_scheduled_ops,
+                &mut new_order,
+                &all_ops,
+            );
+        }
+
+        if sched_op.queue_type.exec_kind != ExecutorKind::DMA_NN {
+            new_order.push(sched_op.clone());
+            continue;
+        }
+        let is_spill = matches!(
+            sched_op.op_type,
+            crate::vpux::core::control_edges::EOpType::OriginalSpillWriteOp
+                | crate::vpux::core::control_edges::EOpType::OriginalSpillReadOp
+        );
+        if !is_spill {
+            new_order.push(sched_op.clone());
+            continue;
+        }
+        if let Some(deps_set) = spill_dep_map.get(&sched_op.op) {
+            for &dep in deps_set {
+                insert_after_op.entry(dep).or_default().insert(sched_op.op);
+            }
+        }
+    }
+
+    // use reversed new order (cpp:310-311)
+    new_order.reverse();
+    *scheduled_ops = new_order;
+}
+
 pub struct FeasibleAllocationPass;
 
 impl Pass for FeasibleAllocationPass {
@@ -676,7 +840,7 @@ impl Pass for FeasibleAllocationPass {
         PASS
     }
     fn reference(&self) -> &'static str {
-        "dialect/VPUIP/transforms/passes/feasible_allocation.cpp (corpus-scoped: the two-run FeasibleMemoryScheduler + PrefetchDataOps driver; the spilling arms are the recorded corpus-unreached surface)"
+        "dialect/VPUIP/transforms/passes/feasible_allocation.cpp (the two-run FeasibleMemoryScheduler + PrefetchDataOps driver + the mile-29 spilling post-pass: optimizeDataOpsSpills/removeComputeOpRelocationSpills/removeRedundantSpillWrites/insertSpillDmaOps + updateAsyncExecuteOpPositionOfSpillOps; the spill DMA cycle cost is the VPUNN honest boundary)"
     }
     fn run(&mut self, module: &mut IrContext, _pc: &PassContext) -> Result<(), PassError> {
         let func_block = net_func_block(module).ok_or_else(|| PassError {
@@ -710,7 +874,8 @@ impl Pass for FeasibleAllocationPass {
         AsyncDepsInfo::index_exec_ops(module, func_block);
         let mut deps_info = AsyncDepsInfo::new(module, func_block);
         deps_info.build_cons_map();
-        let aliases_info = AliasesInfo::with_mem_kind(module, func_block, Some(MemoryKind::CMX_NN));
+        let mut aliases_info =
+            AliasesInfo::with_mem_kind(module, func_block, Some(MemoryKind::CMX_NN));
         let live_range_info =
             MemLiveRangeInfo::new(module, func_block, &aliases_info, Some(MemoryKind::CMX_NN));
 
@@ -764,24 +929,46 @@ impl Pass for FeasibleAllocationPass {
         let mut final_scan = scheduler2.into_scan();
         drop(model2);
 
-        // no dynamic spills on the corpus (the recorded spilling
-        // increment would run here — optimize/insert spill DMAs)
-        for op in &scheduled_ops {
-            assert!(
-                matches!(
-                    op.op_type,
-                    crate::vpux::core::control_edges::EOpType::OriginalOp
-                        | crate::vpux::core::control_edges::EOpType::OriginalPrefetchedOp
-                ),
-                "dynamic spill ops reached the untranslated spilling surface"
-            );
-        }
-
         // the second linearization (persists into the control edges)
         linearize_scheduled_compute_ops(&mut deps_info, &scheduled_ops);
 
-        // 6. the IR order becomes the schedule order + the cycle attrs
+        // 3. optimize spills (feasible_allocation.cpp:803-808 —
+        // _optimizeDynamicSpilling defaults true): the three schedule
+        // optimizers over the spill entries
+        let mut spilling =
+            crate::vpux::core::feasible_memory_scheduler_spilling::FeasibleMemorySchedulerSpilling::new(
+                MemoryKind::CMX_NN,
+                MemoryKind::DDR,
+            );
+        spilling.optimize_data_ops_spills(
+            module,
+            &mut deps_info,
+            &mut aliases_info,
+            &mut final_scan,
+            &mut scheduled_ops,
+        );
+        spilling.remove_compute_op_relocation_spills(
+            module,
+            &mut deps_info,
+            &mut aliases_info,
+            &mut final_scan,
+            &mut scheduled_ops,
+        );
+        spilling.remove_redundant_spill_writes(&mut final_scan, &mut scheduled_ops);
+
+        // 3b. re-order IR for spill insertion (:816)
         update_async_execute_op_position(module, func_block, &deps_info, &scheduled_ops);
+
+        // 4. insert spill dmas (:819)
+        spilling.insert_spill_dma_ops(
+            module,
+            &mut deps_info,
+            &mut aliases_info,
+            &mut final_scan,
+            &mut scheduled_ops,
+        );
+
+        // 5. add cycle info to async.execute (:822)
         assign_cycles_to_exec_ops(module, &deps_info, &scheduled_ops);
 
         // 7. the control edges over the FINAL scan's resource ranges
@@ -817,8 +1004,12 @@ impl Pass for FeasibleAllocationPass {
         // the token dependencies in IR
         deps_info.update_token_dependencies(module);
 
-        // 8. the final cycles + order (the per-queue FIFO replay)
+        // 7. update the spill op positions to be close to their
+        // dependencies (:829-830), then the general order
+        update_async_execute_op_position_of_spill_ops(&deps_info, &mut scheduled_ops);
         update_async_execute_op_position(module, func_block, &deps_info, &scheduled_ops);
+
+        // 8. the final cycles + order (the per-queue FIFO replay)
         update_cycle_after_all_schedule_optimizations(module, &deps_info, &mut scheduled_ops);
         update_async_execute_op_position(module, func_block, &deps_info, &scheduled_ops);
 

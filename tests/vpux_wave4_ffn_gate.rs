@@ -359,6 +359,9 @@ impl SchedulerOpModel for FfnModel {
     fn output_buffers(&self, op: usize) -> Vec<zeolite::vpux::ir::ValueId> {
         self.buffers[op].1.iter().map(|&b| self.value(b)).collect()
     }
+    fn input_buffers(&self, op: usize) -> Vec<zeolite::vpux::ir::ValueId> {
+        self.buffers[op].0.iter().map(|&b| self.value(b)).collect()
+    }
     fn needs_all_dma_instances(&self, _op: usize) -> bool {
         false
     }

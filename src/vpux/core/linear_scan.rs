@@ -28,6 +28,7 @@ pub trait ScanHandler<LiveRange> {
 }
 
 /// linear_scan.hpp:53 LinearScan.
+#[derive(Clone)]
 pub struct LinearScan<L: Clone + Eq + Hash, H: ScanHandler<L>> {
     partitioner: Partitioner,
     live_ranges: Vec<L>,
@@ -547,6 +548,25 @@ impl LinearScanHandler {
     /// linear_scan_handler.cpp:91-98 setAddress.
     pub fn set_address(&mut self, val: ValueId, address: AddressType) {
         self.val_offsets.insert(val, address);
+    }
+
+    /// linear_scan_handler.cpp:110-113 deallocate — erase the scanned
+    /// address (the live range itself is freed by markAsDead +
+    /// freeDeadRanges; this drops the offset so a later re-allocation
+    /// of the same value assigns a fresh range).
+    pub fn deallocate(&mut self, val: ValueId) {
+        assert!(
+            self.val_offsets.contains_key(&val),
+            "Value was not allocated"
+        );
+        self.val_offsets.remove(&val);
+    }
+
+    /// The raw valOffsets lookup (getAddress's fallback arm without the
+    /// StaticAlloc ctx walk — the scheduler core's model boundary
+    /// supplies the fixed-address override separately).
+    pub fn get_address_opt(&self, val: ValueId) -> Option<AddressType> {
+        self.val_offsets.get(&val).copied()
     }
 }
 

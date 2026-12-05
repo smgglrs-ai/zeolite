@@ -210,6 +210,12 @@ impl AliasesInfo {
             .unwrap_or_else(|| panic!("value {:?} is not covered by aliases analysis", val))
     }
 
+    /// AliasesInfo::addAlias (cpp:427-460) — the public form the
+    /// spilling pass uses (feasible_memory_scheduler_spilling.cpp).
+    pub fn add_alias(&mut self, ctx: &IrContext, source: ValueId, alias: ValueId) {
+        self.add_alias_raw(ctx, source, alias)
+    }
+
     /// AliasesInfoBase::uniqueAppend (cpp:94-100).
     fn unique_append(
         map: &mut HashMap<ValueId, Vec<Option<ValueId>>>,
