@@ -378,6 +378,18 @@ fn shave_exit_census_gate() {
         .env("ZEOLITE_DSIE_BUFFERIZE_EXIT_CENSUS", &buf_exit_ref)
         .env("ZEOLITE_DSIE_BACKEND", "1")
         .env("ZEOLITE_DSIE_BACKEND_CENSUS", "14")
+        // MILE-29: THE BLOB EMISSION inside the gate (a fresh path in
+        // the refdump cache — NEVER /tmp, the blob is 1.53 GB; the
+        // in-walk staged diff is skipped: blob + golden exceed the
+        // walk's 18 GB cap — the standalone vpux-diff below owns it)
+        .env("ZEOLITE_DSIE_BLOB", {
+            let p = std::path::PathBuf::from(format!(
+                "{}/.cache/zeolite/refdump/ds29-gate-llm.blob",
+                env!("HOME")
+            ));
+            let _ = std::fs::remove_file(&p);
+            p.into_os_string().into_string().unwrap()
+        })
         .output()
         .expect("spawn the dsie backend walk");
     let stdout2 = String::from_utf8_lossy(&out2.stdout);
@@ -440,4 +452,51 @@ fn shave_exit_census_gate() {
         "the backend tail no longer completes — see the walk table for \
          the member that stopped"
     );
+    // MILE-29: THE BLOB — the emission fired and the staged diff ran
+    // standalone (the section-level ledger is the deliverable; the
+    // committed docs/data/census/ds29-blob-diff.txt is the full form)
+    assert!(
+        stdout2.contains("BLOB EMITTED 1532208528 bytes"),
+        "the LLM blob emission changed — expected 1532208528 bytes (the \
+         recorded mile-29 state: ours 1532208528 vs the golden \
+         1530478744, +0.113%)"
+    );
+    let gate_blob = format!("{}/.cache/zeolite/refdump/ds29-gate-llm.blob", env!("HOME"));
+    let golden_blob = format!(
+        "{}/.cache/zeolite/compiler-goldens/deepseek-genai.blob",
+        env!("HOME")
+    );
+    let out3 = Command::new("bash")
+        .arg("-c")
+        .arg(format!(
+            "ulimit -v 12000000; exec '{}' vpux-diff '{}' '{}'",
+            exe, gate_blob, golden_blob
+        ))
+        .output()
+        .expect("spawn the staged blob diff");
+    let stdout3 = String::from_utf8_lossy(&out3.stdout);
+    print!("{stdout3}");
+    assert!(
+        !out3.status.success(),
+        "the blob diff unexpectedly reported IDENTICAL — the recorded \
+         mile-29 state is the 22-section divergence ledger \
+         (docs/data/census/ds29-blob-diff.txt)"
+    );
+    assert!(
+        stdout3.contains("a=1532208528 bytes b=1530478744 bytes"),
+        "the blob diff byte counts changed"
+    );
+    let diff_sections = stdout3
+        .lines()
+        .filter(|l| l.contains("] ") && l.contains(" DIFF "))
+        .count();
+    assert_eq!(
+        diff_sections, 22,
+        "the staged-diff section ledger changed — expected 22 diverging \
+         sections of 158 (docs/data/census/ds29-blob-diff.txt); an owner \
+         closed or a new divergence opened"
+    );
+    // the gate's blob is a fresh-path artifact — clean it up (the
+    // refdump cache keeps the recorded ds29-llm.blob)
+    let _ = std::fs::remove_file(&gate_blob);
 }

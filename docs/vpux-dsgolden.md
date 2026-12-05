@@ -3692,3 +3692,123 @@ build-sem.sh and every probe/walk through mem-gate.sh; nothing over
    toward EXACT before the allocation family runs.
 3. **The weights-table loud gaps + the search-algorithm debt**
    (unchanged, (j.32)).
+
+### (j.34) MILE-29 — THE DYNAMIC-SPILL PASS, THE TAIL, AND THE BLOB
+### THE TWELFTH BOUNDARY CROSSED (FeasibleAllocation), THE 99-MEMBER TAIL COMPLETE, AND THE 1.53 GB EMISSION WITH THE STAGED-DIFF LEDGER
+
+**The mission**: the (j.33) entry points — (1) the dynamic-spill pass
+(feasible_memory_scheduler_spilling.cpp, 1,957 l — the ONLY
+untranslated member between the eleventh boundary and the emission),
+(2) the corpus-proven tail at LLM scale, (3) THE BLOB (the emission +
+the staged vpux-diff against the golden).
+
+**(1) THE SPILL TRANSLATION** (commit 1): BOTH halves.
+- THE IN-LOOP MACHINERY (core/feasible_memory_scheduler.rs):
+  EvictionCandidate + the EvictionPriority ordering (hpp:301-352),
+  chooseCandidateForEviction with the subsequent-spill cache
+  (:2094-2125), evictActiveOp (:1938-1951),
+  performEvictionAndScheduling (:2127-2194),
+  forceScheduleActiveOpEviction (:2204-2244 — the MILE-28 stall now
+  RESOLVES), scheduleSpilledOpBuffer + the scheduleDependencies
+  spilled-read arm (:692-771), the spill prefetch arms (:925-1013),
+  and the spill arms of populateScheduledOps (:2273-2296 — ScheduledOp
+  now carries the input/output IntervalInfo resources + the
+  spill-buffer deallocate). The spill DMA cycle COST is the VPUNN
+  honest boundary (spilledOperationCycleCost → getDMACost →
+  libvpu_cost_model, the closed prebuilt library — the model hook
+  defaults to the unit cost; the E#228695 CMX_TO_CMX pricing
+  workaround translated).
+- THE POST-PASS (core/feasible_memory_scheduler_spilling.rs, the
+  1,957-line file 1:1): optimizeDataOpsSpills (+
+  identifyDataOpsWithInputOverwrite, isStridedSubView/
+  hasSubViewInBody, the re-read arm),
+  removeComputeOpRelocationSpills (the inplace
+  buffer-replacement arm), removeRedundantSpillWrites (the
+  address-restore on no-read writes),
+  insertSpillWriteDmaOp/insertSpillReadDmaOp/insertReReadDmaOp (the
+  two-level CMX/DDR buffer model), SpillUsersUpdate (the view-op
+  chain injection, the replaceAllUsesExcept semantics, the inplace
+  NCE alias arm), createSpillWrite/Read + insertSpillDmaOps, and the
+  pass wiring at the C++ step order (:803-830) incl.
+  updateAsyncExecuteOpPositionOfSpillOps (:258-316 + the
+  insertSpillOps recursion).
+- FIDELITY FIX the spill exposed: freeMemoryResources reads the
+  MUTATED live-range map (`_liveRangeInfo.getUsedBuffers`) — the
+  static model view double-erased users when a spill element
+  re-unscheduled its writer (the walk's first stop past the
+  machinery).
+- UNIT TESTS: the two-chain pressure fixture (the stall → TWO
+  evictions, the second fragmentation-induced → the re-reads →
+  completion, 9 scheduled ops), the eviction ordering table, and the
+  post-pass materialization test (the write/read execs with spillIds,
+  the DDR second-level buffer, the write→read dep, the user rewiring).
+
+**(2) THE TAIL AT LLM SCALE** (commits 2-3): the honest stop table
+from the spill boundary to the emission, each bisected:
+
+| stop | the owner | the fix |
+|---|---|---|
+| the walk's first stop past the spill loop | OUR freeMemoryResources read the STATIC model buffer list | fixed to the mutated live-range map (the C++ reads `_liveRangeInfo.getUsedBuffers` — a spill element re-unschedules its writer) |
+| the rewrite: getAddress on 10162 never-allocated CMX allocs | THE FOLDED-CONSTANTS STAGING POPULATION (the stage29 input-chain divergence at LLM scale: 2 staging allocs per folded Copy site — the reference's pre-OptimizeCopies members removed those copies before ITS FuseConstants; ours folds them here — the TOTAL census converges at 19022 but the composition diverges) | they are UNREFERENCED (the emitter drops unreferenced DeclareBuffers, the stage29 byte-proof): each rewritten at the reserved head (a joint scan allocation is impossible — ~1.3 GB of staging over the 1.5 MB CMX). FeasibleAllocation then PASSES: BT42 +23537 VPURT.DeclareBuffer, 4.9 s |
+| BT87 AddPlaceholderFetchDMAsPWLM: "a queue with 176 execution groups" | THE MULTI-GROUP FETCH-DMA ARM (the ≥3-groups grand-parent/parent barrier wiring, :151-509) | TRANSLATED: the DPU + SHV arms (the shared-HW-FIFO two-last-tasks bracket), the reuse-DMA scan, the sync-task consumer arm, the dummy-barrier planning, realizePlannedInsertions, finalizeBarrierInfo, verifyFetchDmaDependencies. 194 FetchDMAs inserted, 0 new barriers (every ≥3 wiring reused an existing DMA) |
+| the emission: "U8 → F16 not translated" | Content::getValues over the KG tables' u8 payload | the widening arm added |
+| the emission: "nce_task_type 3/1 has no DPU serializer" | THE AVEPOOL + DWCONV DPU SERIALIZERS (the LLM's 224 SDPA-window pools + 28 depthwise convs) | TRANSLATED (lowerToRegIDUWorkloadCfgOp:374-391, pool_wt_data 0x3c00, the AVEPOOL PPE static scale, dw3x3s1OptDisable for DWCONV, the RAW inSizeZ weight sizes, NO wt_offset reloc for AVEPOOL) |
+| the emission: "relocation symbol elfsym.io.NetworkInput.60 not in any symtab" | OUR AddELFSymbolTable heuristic (an arg a result DMA writes at operand 1) missed the LLM's view-mediated result writer — the appended result arg resolved as an input past the 60 real ones | the arg-POSITION rule (the reference's own semantics: importer inputs first, AddBuffersForNetResults outputs appended — updateFuncOp :34-53), read from the func's net_user_input_elems attr |
+
+The per-stage envelope: the whole 99-member DefaultHW tail crosses at
+118k→106k ops, peak RSS 11.1 GB (the mem-gate 16 GB cap holds; the
+reference's own compile peaks 7.09 GB — our arena carries the census
+structures). The heaviest members: Canonicalizer 15-22 s,
+BarrierOptimization 8.0 s, WlmLegalizeSplitGraphToPages 2.6 s,
+UpdateSwKernelParams 2.3 s, FeasibleAllocation 4.9 s.
+
+**(3) THE BLOB STATE — the headline**:
+`zeolite` EMITS the LLM blob — **1,532,208,528 bytes in 137.5 s at
+14.6 GB RSS** (the golden: 1,530,478,744 B — **ours is +0.113%**).
+The staged diff (the section-level ledger — the committed
+docs/data/census/ds29-blob-diff.txt; the in-walk diff OOMs: blob +
+golden exceed the walk's 18 GB cap, the standalone `zeolite vpux-diff`
+owns it): **22 diverging sections of 158**, 136 byte-identical. The
+divergence owners:
+
+| section | ours vs golden | the owner |
+|---|---|---|
+| buffer.Constant.0.constant | +1,207,808 B (+0.08%) | the sparsified-weights KG content — the weights-table loud gaps + the staging-population composition divergence |
+| task.dma.0.0 | +477,792 B (+24%) | the DMA list: the unremoved loud-gap copies (the +6436-alloc class the reference removes before its FuseConstants) + the 194 fetch DMAs |
+| task.dpu.invariant/variant | −19,712 / −12,544 B | the same composition divergence on the DPU side |
+| shave.text/params, task.shave.range/invocation | ±few-KB | the act-kernel resources + the SHV task tiling |
+| program.managedBarrier / workItem / mapped_inference | +2640 / −7936 / same-size-content-diff | the barrier + WLM config (the spill schedule's barrier graph) |
+| MetadataSection | same size, +616976 | the net descriptor (task/barrier counts) |
+| perf.metrics | same size, +16 | THE VPUNN HONEST BOUNDARY (the cost-model session's ticks; the staged emission passes zeros) |
+| the relas | proportional | the sections they patch |
+
+The convergence levers, in impact order: (a) the pre-OptimizeCopies
+LOUD GAPS (SetMemorySpace first — it fires on every buffer; each one
+closed moves the DMA list and the constant section toward the golden),
+(b) the weights-table gaps, (c) the perf ticks pin. The blob is NOT
+identical — the 22-section ledger is the recorded convergence state
+and the gate owns it.
+
+**GATES**: the extended `ds_shave_exit_gate --ignored` — the ELEVEN
+boundary gates + the new assertions (FeasibleAllocation PASSES, BT87
+PASSES, BACKEND tail COMPLETE, THE BLOB EMITTED at 1532208528 B, the
+standalone staged diff's 22-section ledger); cargo test --release ALL
+GREEN (1075+, the spill unit tests + the fetch-DMA corpus form); fmt
+clean; `zeolite blob` sha256
+795525b2f699354495325f8232216045608c064dcd60e1f0627be7401ec46c96
+EXACT (fresh paths); goldens + corpus read-only; every cargo through
+build-sem.sh and every probe/walk through mem-gate.sh; nothing over
+10 MB in /tmp (the blob lives in ~/.cache/zeolite/refdump/).
+
+**THE NEXT-MILE ENTRY POINTS** (mile-30):
+1. **The pre-OptimizeCopies loud gaps** (SetMemorySpace first — it
+   fires on every buffer): each one closed shrinks the task.dma.0.0
+   divergence (the +477,792 B owner) and moves the whole ledger toward
+   IDENTICAL.
+2. **The perf-metrics pin** (the VPUNN boundary): the golden's
+   perf.metrics ticks are the cost-model session's — a reference probe
+   pins them.
+3. **The AVEPOOL/DWCONV register verification**: the new serializer
+   arms are source-derived (the corpus never exercised them — the
+   byte gates cannot arbitrate); a reference DPU-invariant dump of one
+   LLM pool/depthwise task cross-checks the register deltas.
