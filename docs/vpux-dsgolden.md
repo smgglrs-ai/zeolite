@@ -3585,3 +3585,110 @@ probe/walk through mem-gate.sh; nothing over 10 MB in /tmp.
    repack, the quant-quant getRescaledBias, the
    QuantizationApproximation packing.
 3. **The search-algorithm translation debt** (recorded, unchanged).
+
+### (j.33) MILE-28 — THE BACKEND PAST THE BUFFERIZATION
+### THE ELEVENTH-BOUNDARY LEDGER: OptimizeCopies CROSSED, THE ASYNC FAMILY CROSSED, THE HONEST STOP = THE DYNAMIC-SPILL BOUNDARY
+
+**The method**: the (j.32) entry points driven as the mission framed
+them — the new `ZEOLITE_DSIE_BACKEND=1` walk leg (main.rs, the
+bufferize-exit state driven member-wise through
+AddBuffersForNetResults → Canonicalizer → the 100-member VPUIP
+DefaultHW tail: per-member wall time + census delta + VmRSS; the
+FIRST failing translated member prints its stop form and breaks —
+the bisect discipline; loud gaps classified + skipped per the tail
+runner's own fire analysis; `ZEOLITE_DSIE_BACKEND_CENSUS=<i>` prints
+the full member-boundary census; `ZEOLITE_DSIE_BLOB=<path>` (never
+/tmp — the blob is 1.53 GB) + `ZEOLITE_DSIE_GOLDEN` gate the staged
+diff once the emission is reached), plus ONE reference probe
+(ORDER=AFTER OptimizeCopies, `ds28-osc-after.ir` 1.4 GB in
+refdump/ds-ie) pinning the reference's own member-boundary census.
+
+**(1) THE STOP TABLE** (the ladder, each stop bisected):
+
+| stop | the owner | the fix |
+|---|---|---|
+| OptimizeCopies: CMXToCMXCopy's copySubView arm | the CMX-Concat window fold (:1086-1186) | TRANSLATED: the parent NCE's output buffer becomes the SubView window (result retyped, RAUW semantics incl. the NCE's own operand slot), the Copy's users read the NCE result, the master buffer hoists, handleStrideForOtherUsers (needInsertCopies / the DDR-bounce Copy pair / the QuantizeCast stride propagation) carried — the LLM's −10091 Copy / −5994 alloc at the member |
+| the master-alloc hoist corrupted the graph | OUR OWN translation bug | rearrangeOperations' "front of the function" was built against the MODULE block — the ops live inside the net func; the alloc moved OUT of the function (FeasibleAllocation's aliases analysis then hit an uncovered value). Fixed: the hoist targets the master's OWN block (getParentOfType<func::FuncOp> semantics) |
+| FeasibleAllocation: the scheduler stall | GENUINE CMX pressure at LLM scale | the honest stop: 9 ready compute ops, the scan holding 1,528,832 B, the biggest ready op demanding 884,736 B over 2 buffers vs the 0x17FC00 (1,572,096 B) budget — the reference's own schedulingLoop step 3 (forceScheduleActiveOpEviction, feasible_memory_scheduler_spilling.cpp, 1957 lines) is the recorded next increment; the panic carries the C++ call-site citation + a stall diagnostic (the spill-pass entry inputs) |
+
+**(2) THE ELEVENTH-BOUNDARY LEDGER — the OptimizeCopies exit**: the
+member-boundary census vs the reference's OWN OptimizeCopies.AFTER
+dump (ds28-osc-after.ir, the fresh probe):
+
+| type | ours | ref | |
+|---|---|---|---|
+| VPUIP.Copy | 18092 | 18092 | **EXACT** |
+| const.Declare | 10237 | 10237 | **EXACT** |
+| VPUIP.NCEClusterTask | 5619 | 5619 | **EXACT** |
+| VPUIP.PermuteCast | 1184 | 1184 | **EXACT** |
+| VPUIP.GenericReshape | 766 | 766 | **EXACT** |
+| VPUIP.ShapeCast | 533 | 533 | **EXACT** |
+| VPUIP.SW.Kernel | 351 | 351 | **EXACT** |
+| VPUIP.ConvertDMA | 112 | 112 | **EXACT** |
+| VPUIP.GatherDMA | 2 | 2 | **EXACT** |
+| memref.alloc | 25458 | 19022 | +6436 — the loud gaps' unremoved buffers (the SAME population AddCopyBetweenSWKernelsAndNetworkIO cleans at BT25 in our walk) |
+| VPUIP.SubView | 9592 | 9906 | −314 — OptimizeDMACopies/OptimizeSubviewCopies (BT13/18, loud) |
+| VPUIP.ConcatView | 471 | 535 | −64 — OptimizeConcatViewCopies (BT15, loud) |
+
+The committed pair docs/data/census/ds28-osc-{ours,after}.txt is the
+ledger (the gate asserts every ours-row verbatim). The full tail-walk
+table (the scale envelope): the bufferize exit 91092 →
+AddBuffersForNetResults 91149 (17 ms) → Canonicalizer 91035 (14 s) →
+TileActShaveKernelTask 92379 (3.1 s) → OptimizeCopies 78669 (0.71 s)
+→ FuseConstants 97204 (0.84 s) → ConvertTransferOpsToDMAs 87123
+(+12801 NNDMA, 0.43 s) → WrapIntoAsyncRegions 144002 (+18885
+async.execute, 1.3 s) → MoveViewOpsIntoAsyncRegions 146717 (1.5 s) →
+MoveWaitResultToAsyncBlockArgs 127721 (−18996 async.await, 0.30 s) →
+CalculateAsyncRegionCycleCost (25 ms) → **FeasibleAllocation STALL**.
+Peak RSS **11.1 GB** (the mem-gate 16 GB cap holds; the reference's
+own compile peaks 7.09 GB — our arena carries the 1.14 GB const blob
+plus the intermediate census structures). The loud gaps at the LLM
+graph (skipped + recorded, the next-next surface):
+WrapWithPermuteAsNNDMA, OptimizeExpandSubview, SetMemorySpace,
+ComputeSEBasePtrs, ConvertSETablesToConstants, OptimizeDMACopies,
+OptimizeConcatViewCopies, FuseDDRCopiesIntoConcats,
+OptimizeSubviewCopies, ConvertVPUIPCopyToSWCopy, CopyOpTiling,
+ConvWeightsCompression, ComputeSESizes, LegalizeStridedDMAs.
+
+**(3) THE BLOB STATE — the precise remainder**: the emission is NOT
+reached. The chain from the spill stall to the blob: (a) the
+spilling pass (forceScheduleActiveOpEviction + the eviction
+candidates + the spill-write/spill-read DMA pairs +
+forceSpillingForPrefetch), (b) StaticAllocationDDR (translated,
+corpus-proven — runs after the feasible scheduler resolves), (c)
+OptimizeAsyncDeps + the barrier family (translated, corpus-proven),
+(d) ConvertAsyncOpsToTasks + the WLM/barrier machinery (translated,
+corpus-proven), (e) the serializer + `emit_blob` (translated,
+corpus-proven — the five byte gates). The spilling pass is the ONLY
+untranslated member between the current stop and the blob emission;
+everything past it is corpus-proven machinery that has never been
+exercised at 91092-op/29083-alloc scale (the memory/time envelope is
+the recorded risk — MEASURE per stage, the walk leg already does).
+
+**GATES**: the extended `ds_shave_exit_gate --ignored` PASS (~291 s —
+**all ELEVEN boundary gates** incl. the new OptimizeCopies-exit
+census ledger + the async-family crossing + the honest spill-stop
+assertion); cargo test --release green (the new copySubView unit
+test; the five corpus byte gates arbitrate the new arm — Copy 18092
+EXACT at the member boundary is the LLM-side arbitration); fmt clean;
+`zeolite blob` sha256
+795525b2f699354495325f8232216045608c064dcd60e1f0627be7401ec46c96
+EXACT (fresh paths); goldens + corpus read-only; every cargo through
+build-sem.sh and every probe/walk through mem-gate.sh; nothing over
+10 MB in /tmp.
+
+**THE NEXT-MILE ENTRY POINTS** (mile-29):
+1. **The dynamic-spill pass** (feasible_memory_scheduler_spilling.cpp,
+   1957 lines): forceScheduleActiveOpEviction (the eviction-candidate
+   selection over the cycle-end heap), the SPILL_WRITE/SPILL_READ DMA
+   pairs (the two-level CMX/DDR memory model), the buffer-relocation
+   optimization, forceSpillingForPrefetch + the
+   _activelySpillForPrefetching option, and the
+   scheduleLoopRegions arm our loop lacks. The stall diagnostic (the
+   panic's eprintln) prints the entry inputs. LAND IT, extend the
+   gate past FeasibleAllocation, and drive to the blob.
+2. **The pre-OptimizeCopies loud gaps** (SetMemorySpace first — it
+   fires on every buffer): each one closed moves the census ledger
+   toward EXACT before the allocation family runs.
+3. **The weights-table loud gaps + the search-algorithm debt**
+   (unchanged, (j.32)).
