@@ -4370,3 +4370,136 @@ nothing over 10 MB in /tmp (the dumps live in the refdump cache).
    closure landed with the BT15 one (both gate-asserted).
 3. The remaining LOUD copy-class members and the shave/WLM residuals
    (the ±KB band) — unchanged owners.
+
+### (j.39) MILE-34 — THE CONST-CONTENT BAND DECOMPOSED TO THE CONST and CLOSED 98.7% — the reference's per-const composition PINNED (calibration-exact), the patch-product const-CSE translated, buffer.Constant.0.constant +1,207,808 → +15,872 B, the blob +0.081% → +0.0030% of the golden
+
+**The mission**: the (j.38) entry point 1 — the weights-table band
+(the largest single byte-delta remaining), the const CONTENT pipeline.
+
+**(1) THE COMPOSITION PIN — CALIBRATION-EXACT** (the probe
+scripts/ds34-vpuasm-probe.sh → ds34-vpuasm.ir, 375 MB, mem-gated: the
+reference's own IR dump AFTER convert-VPUMI40XX-to-VPUASM, the stage
+where the constant population lives as VPUASM.ConstBuffer bodies):
+- **The section model, 1:1 from source**: buffer.Constant.0.constant =
+  the DataSectionOp body's ConstBufferOps (declare_const_buffer_
+  rewriter.cpp:28-38 symbolizes every surviving const.Declare),
+  serialized at per-op memory offsets assigned by SetOpOffsets
+  (set_op_offsets.cpp:63-82 — the running `tracker = max(tracker,
+  offset+size)`) with HandleAlignmentRequirements padding
+  (handle_alignment_requirements.cpp:70-86 — the 64-B
+  VPUX_DEFAULT_ALIGNMENT between ops, const_buffer.cpp:29-31).
+- **The calibration**: the parsed 5,200-const table (sym, memref type,
+  transform chain, body order) + the align-64 running-offset layout
+  sums to **exactly 1,522,165,632 B = the golden's own section size**
+  (scripts/ds34-const-composition.py — the layout model reproduces
+  the golden's constant section to the byte).
+- **The per-const attr chains ARE the ground truth** (the dump prints
+  them): the golden's fused consts carry
+  `#const.FuseWeights<..., weightsTable = <base, [SubView, RelocateWe
+  ightsTable<weightsPtr, weightsElemBitSize,...>]>, weights = <base,
+  [Concat of SubViews, Reshape, CastElemType<si4>/qElemType chain,
+  AffineReshape, Reorder<#NHWC>]>` — the folded product of the const
+  dialect's transform composition (content.cpp:471-476 fold() = the
+  base wrapped + each transform applied in sequence;
+  fuse_weights_transform.cpp:26-50 = [table][weights][map] folded and
+  appended). OUR side materializes the same windows eagerly
+  (const_bytes_at_type) — the WEIGHTS windows are byte-identical when
+  correctly paired (the sha256 window-matching in
+  scripts/ds34-const-attribute.py: every golden fused const has
+  exactly one ours counterpart with identical weights bytes).
+
+**(2) THE +1,207,808 DECOMPOSED — EXACT** (the size-multiset
+attribution over the golden table vs our ZEOLITE_CONST_MANIFEST
+sidecar — the per-const offset/size manifest our emitter now dumps):
+- ours-extra: 768 B ×28 + 1,536 ×1 + 4,096 ×26 + 6,144 ×26 + 36,864
+  ×25 = **+1,210,880 B** — ALL pristine placeholder weights-table
+  consts (16-B entries {ptr=0, sparsityPtr=0x00ffffff, multShift=1.0,
+  bias=0}) in five per-layer classes: the NCE.MatMul grouped tables
+  [2,128,1,1,4]si32 / [2,1152,1,1,4]si32 (56 tasks — our FuseConstants
+  declines them: the weights chains are runtime-KV-shaped —
+  Copy←PermuteCast←GenericReshape←ConcatView and
+  PermuteCast←GenericReshape←PermuteCast←NCEClusterTask) + the 28 DW
+  [48,16] tables (weights copy multi-use) + 1 [16,16];
+- golden-extra: 1,024 + 2,048 = −3,072 B (2 consts ours lacks);
+- net **+1,207,808 exactly** — the whole band was DUPLICATED
+  weights-table consts, not packing divergence.
+- **The (j.38) verdict CORRECTED**: the "KG-index table where the
+  golden carries packed weights" was the PRISTINE placeholder table
+  (the u32/u64 ramps = the 0-start stride words); the "byte-exact
+  islands at shifted positions" = the correctly-fused consts. The
+  sub-byte repack / swizzle / sparsify packing does NOT diverge.
+
+**(3) THE OWNER — THE PATCH-PRODUCT CONST-CSE** (the closure): the
+reference's PatchWeightsTable creates a NEW const per task
+(patch_weights_table.cpp:129-134 — `Const::DeclareOp::create` +
+`cstLoadOp->setOperand(0, newConstOp)`), carrying a real ContentAttr
+(the source chain + the RelocateWeightsTable transform). Tasks
+patching the SAME shared source with the same parameters produce
+IDENTICAL ContentAttrs, and the hardware-adaptation canonicalizers
+(pipelines.cpp:38-39/:46 — right after PatchWeightsTable at :150)
+MERGE them via the OperationFolder's ConstantLike CSE
+(const/ops.td:36 — DeclareOp is ConstantLike; materializeConstant,
+const/ops.cpp:32-45) — the golden's final state: ONE shared patched
+table const fetched by ~26 per-layer DMAs (@Declare_65 ×26 fetches,
+@Declare_68 ×26, @Declare_70 ×28 — the VPUASM dump's own reference
+counts). OURS: the patch products carried only `content_bytes` —
+NO identity key — so the folder's CSE arm (content_attr_of's
+DENSE-ATTR regime, canonicalizer.rs) never merged them, and the 28
+identical per-layer copies survived to the section. **THE FIX**: the
+patch product now also stamps `content` = the patched bytes (the
+structural fnv key — the substrate's ContentAttr-equality surrogate),
+and the hardware-adaptation canonicalizer merges the identical
+products exactly as the reference's folder does.
+
+**(4) THE RESULT**: ours 1,530,524,208 B (+0.0030% of the golden
+1,530,478,744; was +0.081%) — **−1,191,936 B this mile**;
+buffer.Constant.0.constant +15,872 B (was +1,207,808 — the 106 extra
+pristine tables collapsed to the reference's shared forms: the
+[2,1152] class now carries THREE distinct consts = the golden's own
+3, the [2,128] ONE); the ledger HELD at 22 sections of 158, same
+names (docs/data/census/ds34-blob-diff.txt — task.dma.0.0 +58,240
+unchanged, the copy-class owner).
+
+**(5) THE PRECISE REMAINDER** (the next-mile entry points):
+- const section +15,872 = ours-extra {768×4, 1,536×1, 6,144×3} =
+  23,040 minus golden-extra {1,024, 2,048, 4,096} = 7,168 — the
+  residual table-sharing mismatches: patch products whose BYTES
+  differ per task (the ptr words), because our root_buffer_pointer
+  resolves the runtime-KV weights chains to None → base 0 where the
+  reference's ValueSourceInfo aliases-roots
+  (patch_weights_table.cpp:289-327) resolve a real buffer — the
+  reference's graph carries those chains as VIEW-ONLY (its
+  getRootBufferPointer THROWS on non-view producers, so the
+  reference's MatMul weights chains cannot contain
+  NCEClusterTask/Copy) — an upstream marshalling divergence in the
+  56 NCE.MatMul weights paths (ours computes [2,128,1152]/
+  [2,1152,128] f16 at runtime, the reference views them off a
+  buffer), plus the 28 DW multi-use weights copies (the reference's
+  OptimizeParallelCopies splits them → single-use → fuses);
+- the fused tables' ptr BASE words differ (golden 157,696 vs ours
+  130,304 on the matched Declare_174 pair — same 64-B stride, the
+  weights window byte-identical): the CMX placement of the fused
+  buffers — the FeasibleAllocation cascade, expected to move as the
+  remaining owners close;
+- 3 golden-only consts ours lacks (1,024/2,048/4,096 B).
+
+**TOOLING** (the instruments, committed): scripts/ds34-vpuasm-probe.sh
+(the reference VPUASM-stage dump), scripts/ds34-const-composition.py
+(the composition table + layout calibration + the per-const
+verdicts), scripts/ds34-const-attribute.py (the content-hash joint
+attribution), ZEOLITE_CONST_MANIFEST (our emitter's per-const
+sidecar), ZEOLITE_DEBUG_FUSE / ZEOLITE_DEBUG_PATCH (the decline
+censuses), ZEOLITE_DEBUG_CSE / _CSE2 (the canonicalizer's table-merge
+census).
+
+**GATES**: the extended `ds_shave_exit_gate --ignored` PASS 431.8 s
+(twelve boundaries + BT13/BT15/BT17/BT18/BT87 + THE BLOB at
+1530524208 B + the 22-section ledger with the collapsed magnitudes);
+cargo test --release **1288/0** (69 binaries — the five corpus byte
+gates GREEN with the CSE change); fmt clean; `zeolite blob` sha256
+795525b2f699354495325f8232216045608c064dcd60e1f0627be7401ec46c96
+EXACT (fresh paths, twice); goldens/corpus read-only; every cargo
+through build-sem.sh; every probe/walk/diff through mem-gate.sh /
+heavy-run.sh (the VPUASM probe 7.1 GB RSS, the walks 13.9-14.5 GB
+inside the 16G cgroup); nothing over 10 MB in /tmp (the dumps and
+blobs in the refdump cache).

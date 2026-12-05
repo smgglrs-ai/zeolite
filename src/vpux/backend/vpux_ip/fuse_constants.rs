@@ -44,6 +44,54 @@ const PASS: &str = "VPUIP.FuseConstants";
 const TASK_ELTWISE: i64 = 4;
 const TASK_AVEPOOL: i64 = 3;
 
+/// ZEOLITE_DEBUG_FUSE=1 — the decline census (which task classes the
+/// fusion declines and why — the mile-34 band attribution).
+fn fuse_decline(ctx: &IrContext, task: OpId, why: &str) {
+    if std::env::var("ZEOLITE_DEBUG_FUSE").is_err() {
+        return;
+    }
+    let slots = task_operand_slots(ctx, task);
+    let shape_of = |v: Option<ValueId>| -> String {
+        v.map(|v| {
+            let ty = &ctx.value(v).ty;
+            format!("{:?}x{:?}", ty.shape.0, ty.elem_type)
+        })
+        .unwrap_or_else(|| "-".into())
+    };
+    // the weights operand's defining chain (the first 4 hops) — the
+    // no-pair declines' owner
+    let chain_of = |v: Option<ValueId>| -> String {
+        let Some(mut v) = v else {
+            return "-".into();
+        };
+        let mut out = Vec::new();
+        for _ in 0..4 {
+            let Some(def) = ctx.defining_op(v) else {
+                out.push("arg".into());
+                break;
+            };
+            let n = ctx.op(def).name.to_string();
+            out.push(n);
+            match ctx.op(def).operands.first() {
+                Some(&i) => v = i,
+                None => break,
+            }
+        }
+        out.join(" <- ")
+    };
+    eprintln!(
+        "fuse-decline: task_type={} wt={} w={} map={} why={} wchain={}",
+        ctx.get_attr(task, "nce_task_type")
+            .and_then(|a| a.as_int())
+            .unwrap_or(-1),
+        shape_of(slots.weight_table),
+        shape_of(slots.weights),
+        shape_of(slots.weights_sparsity_map),
+        why,
+        chain_of(slots.weights)
+    );
+}
+
 pub struct FuseConstantsPass;
 
 impl Pass for FuseConstantsPass {
@@ -122,6 +170,7 @@ fn fuse_constants(ctx: &mut IrContext, task: OpId) -> Result<(), PassError> {
     // whole task there; the substrate's loud Err was a pass FAILURE
     // where the reference's matchAndRewrite returns failure.
     let Some(weight_table_piece) = copy_and_declare(ctx, weight_table, "weight table")? else {
+        fuse_decline(ctx, task, "no table copy/declare pair");
         return Ok(());
     };
     pieces.push(Some(weight_table_piece)); // slot 1: the weights (:149-165 — the Copy must have ONE use and a
@@ -129,11 +178,13 @@ fn fuse_constants(ctx: &mut IrContext, task: OpId) -> Result<(), PassError> {
     if let Some(w) = slots.weights {
         if ctx.users(w).len() != 1 {
             // "Weights Copy Op has more than one use" — matchFailed
+            fuse_decline(ctx, task, "weights copy multi-use");
             return Ok(());
         }
         let Some(piece) = copy_and_declare(ctx, w, "weights")? else {
             // "Weights Copy Op missing" / "Non constant layer weights"
             // (:137-139, :149-152) — matchFailed, the task is skipped
+            fuse_decline(ctx, task, "no weights copy/declare pair");
             return Ok(());
         };
         pieces.push(Some(piece));

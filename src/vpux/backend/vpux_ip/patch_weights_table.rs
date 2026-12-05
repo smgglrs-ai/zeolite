@@ -75,6 +75,22 @@ impl Pass for PatchWeightsTablePass {
 }
 
 fn patch_task(ctx: &mut IrContext, task: OpId) -> Result<(), PassError> {
+    // ZEOLITE_DEBUG_PATCH=1 — the decline census (mile-34)
+    fn patch_decline(ctx: &IrContext, task: OpId, wt: ValueId, why: &str) {
+        if std::env::var("ZEOLITE_DEBUG_PATCH").is_err() {
+            return;
+        }
+        let ty = &ctx.value(wt).ty;
+        eprintln!(
+            "patch-decline: task_type={} wt={:?}x{:?} why={}",
+            ctx.get_attr(task, "nce_task_type")
+                .and_then(|a| a.as_int())
+                .unwrap_or(-1),
+            ty.shape.0,
+            ty.elem_type,
+            why
+        );
+    }
     // :105-108 — MAXPOOL has no weights table to patch
     let task_type = ctx
         .get_attr(task, "nce_task_type")
@@ -121,12 +137,18 @@ fn patch_task(ctx: &mut IrContext, task: OpId) -> Result<(), PassError> {
     let (weights, sparsity_map, weight_table) =
         match (slot_operand(3), slot_operand(4), slot_operand(5)) {
             (Some(w), sm, Some(wt)) => (w, sm, wt),
-            _ => return Ok(()),
+            _ => {
+                if std::env::var("ZEOLITE_DEBUG_PATCH").is_ok() {
+                    eprintln!("patch-decline: task_type={} why=no-wt-slot", task_type);
+                }
+                return Ok(());
+            }
         };
 
     // the weights-table loading chain (the fused arm): the operand's
     // view chain → the loading DMA + its const + the root buffer
     let Some((load_dma, table_const, root_offset)) = loading_chain(ctx, weight_table) else {
+        patch_decline(ctx, task, weight_table, "no table loading chain");
         return Ok(());
     };
 
@@ -287,7 +309,19 @@ fn patch_task(ctx: &mut IrContext, task: OpId) -> Result<(), PassError> {
         ctx.op(table_const).loc.clone(),
         InsertPos::Before(table_const),
     );
-    ctx.set_attr(new_const, "content_bytes", Attribute::Bytes(bytes));
+    ctx.set_attr(new_const, "content_bytes", Attribute::Bytes(bytes.clone()));
+    // THE CSE KEY (mile-34): the reference's patch product carries a
+    // real ContentAttr (the source chain + the RelocateWeightsTable
+    // transform) — two tasks patching the SAME shared source with the
+    // same relocate parameters produce IDENTICAL ContentAttrs, and the
+    // hardware-adaptation canonicalizer's OperationFolder MERGES them
+    // (pipelines.cpp:38-39/:46 — the [2,128]/[2,1152] MatMul tables:
+    // the reference's ONE shared patched const fetched by ~26 per-layer
+    // DMAs). This substrate's key is the structural fnv over the
+    // patched bytes (content_attr_of's DENSE-ATTR regime) — stamped
+    // as `content` so the folder sees it; `content_bytes` stays for
+    // the byte-window consumers.
+    ctx.set_attr(new_const, "content", Attribute::Bytes(bytes));
     let old_result = ctx.op(table_const).results[0];
     let new_result = ctx.op(new_const).results[0];
     // cstLoadOp->setOperand(0, newConstOp.getOutput())

@@ -1155,6 +1155,7 @@ fn collect_constant_slots(
     let mut data: Vec<u8> = Vec::new();
     // the emit walk: const.Declare program order (MoveDeclarationsToTop
     // preserves the declare order; the section assembly walks the IR)
+    let mut manifest: Vec<String> = Vec::new();
     for o in ctx.walk_block(ctx.module_block()) {
         if ctx.op(o).name.dialect != "const" || ctx.op(o).name.op != "Declare" {
             continue;
@@ -1172,6 +1173,23 @@ fn collect_constant_slots(
         data.resize(slot, 0);
         data.extend_from_slice(&bytes);
         slots.insert(o, slot as u64);
+        // ZEOLITE_CONST_MANIFEST=<path> (mile-34): our per-const
+        // composition sidecar — offset/size/elem-bits, the boundaries
+        // for the band attribution vs the reference's VPUASM dump table
+        if let Ok(path) = std::env::var("ZEOLITE_CONST_MANIFEST") {
+            use std::io::Write as _;
+            let ty = &ctx.value(ctx.op(o).results[0]).ty;
+            manifest.push(format!(
+                "{slot}\t{}\t{}\n",
+                bytes.len(),
+                ty.elem_type.bit_width()
+            ));
+            if let Ok(mut f) = std::fs::File::create(&path) {
+                for l in &manifest {
+                    let _ = f.write_all(l.as_bytes());
+                }
+            }
+        }
     }
     (slots, data)
 }

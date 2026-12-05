@@ -564,13 +564,15 @@ fn shave_exit_census_gate() {
     // standalone (the section-level ledger is the deliverable; the
     // committed docs/data/census/ds29-blob-diff.txt is the full form)
     assert!(
-        stdout2.contains("BLOB EMITTED 1531716144 bytes"),
-        "the LLM blob emission changed — expected 1531716144 bytes (the \
-         recorded mile-32 state: ours 1531716144 vs the golden \
-         1530478744, +0.081%; the mile-31 state was 1532206160 — the \
-         SubView-parent arm removed the -1708 copy/alloc pairs, \
-         -490,016 B net: task.dma.0.0 gap 436,128 -> 58,240, the spill \
-         composition managedBarrier 24,648 -> 9,168 — see (j.37))"
+        stdout2.contains("BLOB EMITTED 1530524208 bytes"),
+        "the LLM blob emission changed — expected 1530524208 bytes (the \
+         recorded mile-34 state: ours 1530524208 vs the golden \
+         1530478744, +0.0030%; the mile-33 state was 1531716144 — the \
+         patch-product const-CSE (the reference's OperationFolder \
+         merge of the identical RelocateWeightsTable products at the \
+         hardware-adaptation canonicalizer) removed the 106 extra \
+         pristine weights-table consts, -1191936 B: the \
+         buffer.Constant.0.constant gap 1207808 -> 15872 — see (j.39))"
     );
     // MILE-30: perf.metrics is now PINNED from the reference probe
     // (the golden blob's own perf.metrics section — the VPUNN honest
@@ -595,11 +597,11 @@ fn shave_exit_census_gate() {
     assert!(
         !out3.status.success(),
         "the blob diff unexpectedly reported IDENTICAL — the recorded \
-         mile-32 state is the 22-section divergence ledger \
-         (docs/data/census/ds32-blob-diff.txt)"
+         mile-34 state is the 22-section divergence ledger \
+         (docs/data/census/ds34-blob-diff.txt)"
     );
     assert!(
-        stdout3.contains("a=1531716144 bytes b=1530478744 bytes"),
+        stdout3.contains("a=1530524208 bytes b=1530478744 bytes"),
         "the blob diff byte counts changed"
     );
     // MILE-30: perf.metrics FLIPPED to OK (the pinned reference-session
@@ -615,23 +617,21 @@ fn shave_exit_census_gate() {
         .lines()
         .filter(|l| l.contains("] ") && l.contains(" DIFF "))
         .count();
-    // MILE-32: the ledger HELD at 22 sections (same section names as
-    // mile-31) while every copy-class gap SHRANK — the SubView-parent
-    // arm's -1708 copy/alloc removal (docs/data/census/
-    // ds32-blob-diff.txt + (j.37)): task.dma.0.0 436,128 -> 58,240,
-    // rela.task.dma.0.0.symtab 92,976 -> 13,992, managedBarrier
-    // 24,648 -> 9,168 (the (j.36)(3) spill-pressure prediction — the
-    // copy-class buffers leaving the graph relieved the scheduler),
-    // workItem 10,496 -> -4,160, the blob -490,016 B net (now +0.081%
-    // of the golden). The BT42 spill watch fell: async.yield +221 ->
-    // +211.
+    // MILE-34: the ledger HELD at 22 sections (same names) while the
+    // const-content band COLLAPSED — the patch-product const-CSE
+    // (docs/data/census/ds34-blob-diff.txt + (j.39)):
+    // buffer.Constant.0.constant 1207808 -> 15872 (-98.7%, the 106
+    // extra pristine weights-table consts merged per the reference's
+    // OperationFolder semantics), the blob -1191936 B net (now
+    // +0.0030% of the golden). task.dma.0.0 held at 58,240 (the
+    // copy-class owner, unchanged this mile).
     assert_eq!(
         diff_sections, 22,
         "the staged-diff section ledger changed — expected 22 diverging \
-         sections of 158 (docs/data/census/ds32-blob-diff.txt; the \
-         mile-32 state: the SubView-parent arm translated, task.dma.0.0 \
-         gap 436,128 -> 58,240 with the ledger count held); an owner \
-         closed or a new divergence opened"
+         sections of 158 (docs/data/census/ds34-blob-diff.txt; the \
+         mile-34 state: the const band collapsed 1207808 -> 15872 with \
+         the ledger count held); an owner closed or a new divergence \
+         opened"
     );
     // the gate's blob is a fresh-path artifact — clean it up (the
     // refdump cache keeps the recorded ds29-llm.blob)

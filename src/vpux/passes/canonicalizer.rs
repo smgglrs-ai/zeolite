@@ -6528,6 +6528,9 @@ pub(crate) fn folder_insert_known_constants(
     let mut registered: Vec<(Option<Attribute>, NdType, ValueId)> = Vec::new();
     let mut is_owned: Vec<OpId> = Vec::new();
     let mut changed = false;
+    let debug_cse = std::env::var("ZEOLITE_DEBUG_CSE2").is_ok();
+    let mut dbg_seen: std::collections::HashMap<(u64, Vec<i64>, u32), usize> =
+        std::collections::HashMap::new();
     for op in consts {
         if ctx.op(op).block.is_none() {
             continue; // erased by an earlier CSE in this same walk
@@ -6535,6 +6538,23 @@ pub(crate) fn folder_insert_known_constants(
         let result = ctx.op(op).results[0];
         let res_ty = ctx.value(result).ty.clone();
         let key = content_attr_of(ctx, op);
+        if debug_cse {
+            // the [2,*] I32 table-carrying consts: (fnv of content,
+            // shape, elem bits) -> count
+            if let Some(Attribute::Int { value, .. }) = &key {
+                if res_ty.elem_type == crate::vpux::ir::types::ElemType::I32
+                    && res_ty.shape.rank() == 5
+                {
+                    *dbg_seen
+                        .entry((
+                            *value as u64,
+                            res_ty.shape.0.clone(),
+                            res_ty.elem_type as u32,
+                        ))
+                        .or_insert(0) += 1;
+                }
+            }
+        }
         // THE CSE ARM (FoldUtils.cpp:149-153): a constant whose
         // (dialect, ContentAttr, type) is already registered folds
         // ONTO the earlier op — replaceAllUsesWith + erase, no move.
@@ -6561,6 +6581,30 @@ pub(crate) fn folder_insert_known_constants(
                 continue;
             }
         }
+        // ZEOLITE_DEBUG_CSE=1 (mile-34): the unmerged-duplicate census —
+        // same KEY, different TYPE spelling (the type equality is the
+        // remaining gate)
+        if std::env::var("ZEOLITE_DEBUG_CSE").is_ok() {
+            if let Some(k) = &key {
+                if let Some((_, t, _)) = registered.iter().find(|(rk, t, _)| {
+                    rk.as_ref() == Some(k) && {
+                        let a: &NdType = t;
+                        let b: &NdType = &res_ty;
+                        a.shape == b.shape
+                            && a.elem_type == b.elem_type
+                            && a.mem_kind == b.mem_kind
+                            && a.order == b.order
+                            && a.strides == b.strides
+                            && a.quant != b.quant
+                    }
+                }) {
+                    eprintln!(
+                        "cse-blocked: shape={:?} elem={:?} key={:?} quant_a={:?} quant_b={:?}",
+                        res_ty.shape.0, res_ty.elem_type, k, t.quant, res_ty.quant
+                    );
+                }
+            }
+        }
         registered.push((key, res_ty, result));
         is_owned.push(op);
         // the move arm (FoldUtils.cpp:158-165): to the front of the
@@ -6583,6 +6627,14 @@ pub(crate) fn folder_insert_known_constants(
         let o = ops.remove(pos);
         ops.insert(0, o);
         changed = true;
+    }
+    if debug_cse && !dbg_seen.is_empty() {
+        let mut rows: Vec<String> = dbg_seen
+            .iter()
+            .map(|((k, s, e), c)| format!("shape={:?} fnv={:x} x{}", s, k, c))
+            .collect();
+        rows.sort();
+        eprintln!("cse-tables: {}", rows.join(" | "));
     }
     Ok(changed)
 }
