@@ -1057,12 +1057,31 @@ impl Pass for FeasibleAllocationPass {
                 }
             }
             if !dead.is_empty() {
+                // MILE-29 (the LLM-scale form of the stage29 dead-remains
+                // mechanism): the folded-constants' staging buffers —
+                // 10162 dead CMX allocs on the LLM graph (2 per folded
+                // Copy site: the input-1/input-2 weight+bias staging),
+                // the recorded input-chain divergence the pre-
+                // OptimizeCopies LOUD GAPS own (the reference removed
+                // those copies before its own FuseConstants; ours folds
+                // them here, converging the TOTAL alloc census but not
+                // the composition). They are UNREFERENCED — the emitter
+                // drops unreferenced DeclareBuffers (byte-proven by the
+                // stage29 blob's identical buffer.CMX_NN.0) — so any
+                // address serves; a joint scan allocation is impossible
+                // at this scale (the staging population is ~1.3 GB over
+                // a 1.5 MB CMX).
+                eprintln!(
+                    "mile29: {} dead CMX allocs (the folded-constants staging \
+                     population — the loud-gap composition divergence) rewritten \
+                     at the reserved head",
+                    dead.len()
+                );
                 final_scan.handler_mut().mark_all_buffers_as_dead();
                 for &v in &dead {
                     final_scan.handler_mut().mark_as_alive(v);
+                    final_scan.handler_mut().set_address(v, CMX_RESERVED_HEAD);
                 }
-                let _ =
-                    final_scan.alloc(&dead, false, crate::vpux::core::partitioner::Direction::Up);
             }
         }
 

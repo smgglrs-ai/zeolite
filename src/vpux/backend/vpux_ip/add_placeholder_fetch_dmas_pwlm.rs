@@ -141,53 +141,674 @@ fn run_on_func(
     };
 
     // :398-404 — the DPU then SHV group lists; :139-149/:247-257 — the
-    // FIRST-2-GROUPS arm over each queue
-    let mut planned: Vec<(&'static str, usize)> = Vec::new(); // (executor, group idx)
-    for (executor, map) in [
-        ("DPU", groups.get_dpu_execution_groups()),
-        ("SHAVE_ACT", groups.get_act_shv_execution_groups()),
+    // FIRST-2-GROUPS arm over each queue; :151-243 (DPU) / :259-509
+    // (SHV) — the ≥3-groups grand-parent/parent barrier-wiring arms
+    // (the mile-29 increment: the LLM's queues pack 176 groups)
+    let mut planned = PlannedInsertions::default();
+    // :387-393 — the insertion points for the new buffers + barriers:
+    // the first DeclareBuffer / DeclareVirtualBarrier in the func
+    let first_declare_buffer =
+        module.block(func_block).ops.iter().copied().find(|&o| {
+            module.op(o).name.dialect == "VPURT" && module.op(o).name.op == "DeclareBuffer"
+        });
+    let first_declare_barrier = module.block(func_block).ops.iter().copied().find(|&o| {
+        module.op(o).name.dialect == "VPURT" && module.op(o).name.op == "DeclareVirtualBarrier"
+    });
+    planned.buffer_insertion_point = first_declare_buffer;
+    planned.barrier_insertion_point = first_declare_barrier;
+
+    // :395-401 — the block ranges (the control-graph split) to check we
+    // don't add deps between blocks
+    let mut block_range: Vec<(usize, usize)> = vec![];
+    for block_idx in 0..barrier_info.get_control_graph_block_count() {
+        let (start, end) = barrier_info.get_control_graph_block_task_range(block_idx, false, true);
+        block_range.push((start, end));
+    }
+    barrier_info.build_task_queue_type_map(module);
+    let num_barriers_before = barrier_info.get_num_of_barrier_ops();
+
+    let mut dep_cache: Option<(
+        usize,
+        Vec<crate::vpux::core::barrier_info::BitVector>,
+        usize,
+    )> = None;
+
+    for (executor, map, is_shv) in [
+        ("DPU", groups.get_dpu_execution_groups(), false),
+        ("SHAVE_ACT", groups.get_act_shv_execution_groups(), true),
     ] {
-        for (_queue, queue_groups) in map.iter() {
-            if queue_groups.len() > 2 {
-                // the ≥3-groups barrier-wiring arms
-                // (:151-243 DPU / :259-378 SHV) — LOUD gaps
-                return Err(PassError {
-                    pass: PASS,
-                    message: format!(
-                        "{PASS}: a queue with {} execution groups needs the \
-                         grand-parent/parent barrier-wiring arm (:151-243/:259-378) — \
-                         an untranslated gap (the corpus queues pack into ONE group)",
-                        queue_groups.len()
-                    ),
-                });
+        for (queue, queue_groups) in map.iter() {
+            if is_shv {
+                plan_fetch_dma_shv(
+                    module,
+                    &mut barrier_info,
+                    &block_range,
+                    queue_groups,
+                    first_task,
+                    &mut planned,
+                    *queue,
+                    &mut dep_cache,
+                )?;
+            } else {
+                plan_fetch_dma_dpu(
+                    module,
+                    &mut barrier_info,
+                    &block_range,
+                    queue_groups,
+                    first_task,
+                    &mut planned,
+                    *queue,
+                    &mut dep_cache,
+                )?;
             }
-            for group_idx in 0..queue_groups.len() {
-                planned.push((executor, group_idx));
-            }
+            let _ = executor;
         }
     }
-    if planned.is_empty() {
+
+    if planned.fetch_dmas_to_insert.is_empty() {
         // :411-414 — "No FetchDMAs to insert"
+        barrier_info.clear_attributes(module);
         return Ok(());
     }
 
-    // realizePlannedInsertions :113-167 — the dummy buffer pair
-    // (createDummyBuffer: in = DDR, out = CMX_NN) at the func top
+    // realizePlannedInsertions :113-167
+    realize_planned_insertions(module, func_block, &mut barrier_info, &mut planned)?;
+
+    // finalizeBarrierInfo :101-108 — update IR, verify schedules
+    crate::vpux::backend::vpurt::wlm_split_graph_to_pages::order_execution_tasks_and_barriers(
+        module,
+        func,
+        &mut barrier_info,
+        true,
+    )?;
+    assert!(
+        barrier_info.verify_control_graph_split(module),
+        "Encountered split of control graph is incorrect"
+    );
+    barrier_info.clear_attributes(module);
+    crate::vpux::backend::vpux_ip::barrier_optimization::post_process_barrier_ops(
+        module, func_block,
+    );
+
+    // :425-441 — rebuild the analyses and verify the fetch deps
+    let mut barrier_info2 = BarrierInfo::new(module, func);
+    barrier_info2.build_task_queue_type_map(module);
+    let groups2 = ExecutionGroupAnalysis::new_ir(module, func, &mut barrier_info2);
+    verify_fetch_dma_dependencies(
+        module,
+        func_block,
+        &mut barrier_info2,
+        groups2.get_dpu_execution_groups(),
+        "DPU",
+    )?;
+    verify_fetch_dma_dependencies(
+        module,
+        func_block,
+        &mut barrier_info2,
+        groups2.get_act_shv_execution_groups(),
+        "SHAVE_ACT",
+    )?;
+    barrier_info2.clear_attributes(module);
+    let num_barriers_after = barrier_info2.get_num_of_barrier_ops();
+    eprintln!(
+        "{PASS}: inserted {} FetchDMAs, {} barriers (before {num_barriers_before}, after \
+         {num_barriers_after})",
+        planned.fetch_dmas_to_insert.len(),
+        num_barriers_after as i64 - num_barriers_before as i64
+    );
+    Ok(())
+}
+
+/// VPURT::IndexType — (index, Real/Dummy).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+enum Ref {
+    Real(usize),
+    Dummy(usize),
+}
+
+/// FetchDMAData (cpp:49-55) — one planned fetch insertion.
+struct FetchDmaData {
+    /// insertionPoint — a REAL task index (the anchor task).
+    insertion_point: usize,
+    /// consumes / producesIn — barrier refs.
+    consumes: Vec<Ref>,
+    produces_in: Vec<Ref>,
+    /// the FetchDMAAttr substrate form: the group's executor + queue
+    /// id + group idx (getFetchDMAAttr :227-258).
+    executor: String,
+    queue_id: i64,
+    tile_idx: i64,
+    list_idx: i64,
+    group_idx: i64,
+}
+
+#[derive(Default)]
+struct PlannedInsertions {
+    /// newBarrierIndex — the dummy barrier counter.
+    new_barrier_index: usize,
+    buffer_insertion_point: Option<OpId>,
+    barrier_insertion_point: Option<OpId>,
+    fetch_dmas_to_insert: Vec<FetchDmaData>,
+    /// barrierAddConsumerProducerMap — barrier ref → (consumers,
+    /// producers) as REAL task indices.
+    barrier_add_consumer_producer_map: std::collections::BTreeMap<Ref, (Vec<usize>, Vec<usize>)>,
+}
+
+/// getFetchDMAAttr's tile/list derivation (task.cpp:198-222) over the
+/// group-front task.
+fn group_front_tile_list(
+    module: &IrContext,
+    barrier_info: &BarrierInfo,
+    queue: crate::vpux::core::barrier_info::TaskQueueType,
+    front_task: usize,
+) -> (i64, i64) {
+    let task_op = barrier_info.get_task_op_at_index(module, front_task);
+    let inner = crate::vpux::core::barrier_info::get_inner_task_op(module, task_op);
+    if module.op(inner).name.dialect == "VPUIP" && module.op(inner).name.op == "SW.Kernel" {
+        let tile = module
+            .get_attr(inner, "tile_index")
+            .and_then(|a| a.as_int())
+            .unwrap_or(0);
+        let list = module
+            .get_attr(inner, "list_index")
+            .and_then(|a| a.as_int())
+            .unwrap_or(0);
+        (tile, list)
+    } else {
+        // DPU: the queue id is the tile index; all DPU tasks on list 0
+        (queue.id as i64, 0)
+    }
+}
+
+/// inSameTaskBlock (barrier_legalization_utils) — both task indices
+/// inside one [start, end] block range.
+fn in_same_task_block(a: usize, b: usize, block_range: &[(usize, usize)]) -> bool {
+    block_range
+        .iter()
+        .any(|&(start, end)| a >= start && a <= end && b >= start && b <= end)
+}
+
+/// planFetchDMAAndBarriersInsertionPerQueue (:167-243) — the DPU arm.
+#[allow(clippy::too_many_arguments)]
+fn plan_fetch_dma_dpu(
+    module: &IrContext,
+    barrier_info: &mut BarrierInfo,
+    block_range: &[(usize, usize)],
+    execution_groups: &[crate::vpux::core::execution_group_analysis::ExecutionGroup],
+    first_task: OpId,
+    planned: &mut PlannedInsertions,
+    queue: crate::vpux::core::barrier_info::TaskQueueType,
+    dep_cache: &mut Option<(
+        usize,
+        Vec<crate::vpux::core::barrier_info::BitVector>,
+        usize,
+    )>,
+) -> Result<(), PassError> {
+    let fetch_dma_queue_type = crate::vpux::core::barrier_info::TaskQueueType {
+        exec_kind: crate::vpux::core::execution_group_analysis::ExecutorKind::DMA_NN,
+        id: crate::vpux::core::barrier_info::get_dma_queue_id_encoding(
+            0,
+            crate::vpux::core::barrier_info::DmaChannelType::DDR,
+        ),
+    };
+    // Always populate for whatever is available for first 2 groups
+    // (:139-149)
+    let first_task_idx = barrier_info.get_index_of_task(module, first_task) as usize;
+    for group_idx in 0..execution_groups.len().min(2) {
+        let (tile_idx, list_idx) = group_front_tile_list(
+            module,
+            barrier_info,
+            queue,
+            execution_groups[group_idx][0] as usize,
+        );
+        planned.fetch_dmas_to_insert.push(FetchDmaData {
+            insertion_point: first_task_idx,
+            consumes: vec![],
+            produces_in: vec![],
+            executor: "DPU".to_string(),
+            queue_id: queue.id as i64,
+            tile_idx,
+            list_idx,
+            group_idx: group_idx as i64,
+        });
+    }
+    if execution_groups.len() < 3 {
+        return Ok(());
+    }
+
+    let mut group_idx = 2usize;
+    let mut grand_parent_group = &execution_groups[0];
+    let mut parent_group = &execution_groups[1];
+    let mut current_group = &execution_groups[group_idx];
+    while group_idx < execution_groups.len() {
+        assert!(
+            !grand_parent_group.is_empty(),
+            "GrandParent execution group is empty"
+        );
+        assert!(!parent_group.is_empty(), "Parent execution group is empty");
+
+        let first_task_parent_group = parent_group[0] as usize;
+        let last_task_parent_group = *parent_group.last().unwrap() as usize;
+        let last_task_grand_parent_group = *grand_parent_group.last().unwrap() as usize;
+
+        // Find if there is an existing DMA that can be reused as
+        // insertion point (:190-213)
+        let mut reuse_dma: Option<usize> = None;
+        let dma_task1 =
+            barrier_info.get_next_task_on_queue(last_task_grand_parent_group, fetch_dma_queue_type);
+        let dma_task2 =
+            barrier_info.get_prev_task_on_queue(last_task_parent_group, fetch_dma_queue_type);
+        if let (Some(t1), Some(t2)) = (dma_task1, dma_task2) {
+            if t1 <= t2 {
+                let mut current_dma = Some(t1);
+                while let Some(cd) = current_dma {
+                    if cd > t2 {
+                        break;
+                    }
+                    if barrier_info.is_dep_from_task_a_to_task_b(
+                        module,
+                        last_task_grand_parent_group,
+                        cd,
+                        dep_cache,
+                    ) && barrier_info.is_dep_from_task_a_to_task_b(
+                        module,
+                        cd,
+                        last_task_parent_group,
+                        dep_cache,
+                    ) {
+                        reuse_dma = Some(cd);
+                        break;
+                    }
+                    current_dma = barrier_info.get_next_task_on_queue(cd, fetch_dma_queue_type);
+                }
+            }
+        }
+
+        let mut fetch_dma_data = FetchDmaData {
+            insertion_point: 0,
+            consumes: vec![],
+            produces_in: vec![],
+            executor: "DPU".to_string(),
+            queue_id: queue.id as i64,
+            tile_idx: 0,
+            list_idx: 0,
+            group_idx: group_idx as i64,
+        };
+        if let Some(reuse) = reuse_dma {
+            // reuseDmaWaitBar -> FetchDMA -> reuseDMA (:215-221)
+            fetch_dma_data.insertion_point = reuse - 1;
+            for &wait_bar in barrier_info.get_wait_barriers(reuse).iter() {
+                fetch_dma_data.consumes.push(Ref::Real(wait_bar as usize));
+            }
+        } else {
+            let mut dummy_barrier_one_producer = last_task_grand_parent_group;
+            let mut dummy_barrier_two_consumer = last_task_parent_group;
+
+            // the sync-task consumer arm (:223-246)
+            if !in_same_task_block(
+                last_task_parent_group,
+                dummy_barrier_one_producer,
+                block_range,
+            ) {
+                let sync_point = barrier_info
+                    .get_control_graph_sync_point(dummy_barrier_one_producer)
+                    .expect("sync point");
+                if dummy_barrier_one_producer != sync_point {
+                    dummy_barrier_two_consumer = sync_point;
+                } else {
+                    let block_ind1 =
+                        barrier_info.get_control_graph_block_index(dummy_barrier_one_producer);
+                    let block_ind2 =
+                        barrier_info.get_control_graph_block_index(last_task_parent_group);
+                    if block_ind1 + 1 == block_ind2 {
+                        dummy_barrier_two_consumer = last_task_parent_group;
+                    } else {
+                        dummy_barrier_two_consumer = barrier_info
+                            .get_next_block_sync_point(dummy_barrier_one_producer)
+                            .expect("No next block sync point found for FetchDMA consumer");
+                    }
+                }
+            }
+
+            // 1. LastOfGrandParent -> B1 (:248-253)
+            let bar_one_dummy_idx = planned.new_barrier_index;
+            planned.new_barrier_index += 1;
+            planned
+                .barrier_add_consumer_producer_map
+                .entry(Ref::Dummy(bar_one_dummy_idx))
+                .or_default()
+                .1
+                .push(dummy_barrier_one_producer);
+
+            // 2. B1 -> FetchDMA -> B2 (:255-259)
+            fetch_dma_data.insertion_point = dummy_barrier_one_producer;
+            fetch_dma_data.consumes = vec![Ref::Dummy(bar_one_dummy_idx)];
+            let bar_two_dummy_idx = planned.new_barrier_index;
+            planned.new_barrier_index += 1;
+            fetch_dma_data.produces_in = vec![Ref::Dummy(bar_two_dummy_idx)];
+
+            // 3. B2 -> LastOfParent (or syncTask) (:261-266)
+            planned
+                .barrier_add_consumer_producer_map
+                .entry(Ref::Dummy(bar_two_dummy_idx))
+                .or_default()
+                .0
+                .push(dummy_barrier_two_consumer);
+            let _ = first_task_parent_group;
+        }
+
+        let (tile_idx, list_idx) =
+            group_front_tile_list(module, barrier_info, queue, current_group[0] as usize);
+        fetch_dma_data.tile_idx = tile_idx;
+        fetch_dma_data.list_idx = list_idx;
+        planned.fetch_dmas_to_insert.push(fetch_dma_data);
+
+        grand_parent_group = parent_group;
+        parent_group = current_group;
+        group_idx += 1;
+        if group_idx < execution_groups.len() {
+            current_group = &execution_groups[group_idx];
+        }
+    }
+    Ok(())
+}
+
+/// planFetchDMAAndBarriersInsertionPerQueueWithCommonSHVList
+/// (:245-509) — the SHV arm (the shared HW FIFO between SHV engines:
+/// both last and last-1 tasks of a group must bracket the FetchDMA).
+#[allow(clippy::too_many_arguments)]
+fn plan_fetch_dma_shv(
+    module: &IrContext,
+    barrier_info: &mut BarrierInfo,
+    block_range: &[(usize, usize)],
+    execution_groups: &[crate::vpux::core::execution_group_analysis::ExecutionGroup],
+    first_task: OpId,
+    planned: &mut PlannedInsertions,
+    queue: crate::vpux::core::barrier_info::TaskQueueType,
+    dep_cache: &mut Option<(
+        usize,
+        Vec<crate::vpux::core::barrier_info::BitVector>,
+        usize,
+    )>,
+) -> Result<(), PassError> {
+    let fetch_dma_queue_type = crate::vpux::core::barrier_info::TaskQueueType {
+        exec_kind: crate::vpux::core::execution_group_analysis::ExecutorKind::DMA_NN,
+        id: crate::vpux::core::barrier_info::get_dma_queue_id_encoding(
+            0,
+            crate::vpux::core::barrier_info::DmaChannelType::DDR,
+        ),
+    };
+    // Always populate for whatever is available for first 2 groups
+    // (:247-257)
+    let first_task_idx = barrier_info.get_index_of_task(module, first_task) as usize;
+    for group_idx in 0..execution_groups.len().min(2) {
+        let (tile_idx, list_idx) = group_front_tile_list(
+            module,
+            barrier_info,
+            queue,
+            execution_groups[group_idx][0] as usize,
+        );
+        planned.fetch_dmas_to_insert.push(FetchDmaData {
+            insertion_point: first_task_idx,
+            consumes: vec![],
+            produces_in: vec![],
+            executor: "SHAVE_ACT".to_string(),
+            queue_id: queue.id as i64,
+            tile_idx,
+            list_idx,
+            group_idx: group_idx as i64,
+        });
+    }
+    if execution_groups.len() < 3 {
+        return Ok(());
+    }
+
+    let mut group_idx = 2usize;
+    let mut grand_parent_group = &execution_groups[0];
+    let mut parent_group = &execution_groups[1];
+    let mut traveling_group = &execution_groups[group_idx];
+    while group_idx < execution_groups.len() {
+        // If a current group exists we're sure that both grandParent
+        // and parent groups have at least 2 tasks (:267-289)
+        assert!(
+            grand_parent_group.len() >= 2,
+            "For group {group_idx} GrandParent execution group is incomplete"
+        );
+        let second_last_task_grand_parent_group =
+            grand_parent_group[grand_parent_group.len() - 2] as usize;
+        let last_task_grand_parent_group = *grand_parent_group.last().unwrap() as usize;
+        assert!(
+            parent_group.len() >= 2,
+            "For group {group_idx} Parent execution group is incomplete"
+        );
+        let second_last_task_parent_group = parent_group[parent_group.len() - 2] as usize;
+        let last_task_parent_group = *parent_group.last().unwrap() as usize;
+
+        // Find if there is an existing DMA that can be reused (:291-316)
+        let mut reuse_dma: Option<usize> = None;
+        let dma_task1 =
+            barrier_info.get_next_task_on_queue(last_task_grand_parent_group, fetch_dma_queue_type);
+        let dma_task2 = barrier_info
+            .get_prev_task_on_queue(second_last_task_parent_group, fetch_dma_queue_type);
+        if let (Some(t1), Some(t2)) = (dma_task1, dma_task2) {
+            if t1 <= t2 {
+                let mut current_dma = Some(t1);
+                while let Some(cd) = current_dma {
+                    if cd > t2 {
+                        break;
+                    }
+                    if barrier_info.is_dep_from_task_a_to_task_b(
+                        module,
+                        last_task_grand_parent_group,
+                        cd,
+                        dep_cache,
+                    ) && barrier_info.is_dep_from_task_a_to_task_b(
+                        module,
+                        cd,
+                        second_last_task_parent_group,
+                        dep_cache,
+                    ) {
+                        reuse_dma = Some(cd);
+                        break;
+                    }
+                    current_dma = barrier_info.get_next_task_on_queue(cd, fetch_dma_queue_type);
+                }
+            }
+        }
+
+        let mut fetch_dma_data = FetchDmaData {
+            insertion_point: 0,
+            consumes: vec![],
+            produces_in: vec![],
+            executor: "SHAVE_ACT".to_string(),
+            queue_id: queue.id as i64,
+            tile_idx: 0,
+            list_idx: 0,
+            group_idx: group_idx as i64,
+        };
+        if let Some(reuse) = reuse_dma {
+            // reuseDmaWaitBar -> FetchDMA -> reuseDMA (:318-325)
+            fetch_dma_data.insertion_point = reuse - 1;
+            let wait_bars: Vec<usize> = barrier_info
+                .get_wait_barriers(reuse)
+                .iter()
+                .map(|&b| b as usize)
+                .collect();
+            for &wait_bar in &wait_bars {
+                fetch_dma_data.consumes.push(Ref::Real(wait_bar));
+            }
+
+            // the second-last grand-parent dep (:327-341)
+            if !barrier_info.is_dep_from_task_a_to_task_b(
+                module,
+                second_last_task_grand_parent_group,
+                last_task_grand_parent_group,
+                dep_cache,
+            ) && !barrier_info.is_dep_from_task_a_to_task_b(
+                module,
+                second_last_task_grand_parent_group,
+                reuse,
+                dep_cache,
+            ) {
+                let fetch_dma_wait_bar = wait_bars[0];
+                planned
+                    .barrier_add_consumer_producer_map
+                    .entry(Ref::Real(fetch_dma_wait_bar))
+                    .or_default()
+                    .1
+                    .push(second_last_task_grand_parent_group);
+            }
+
+            // the second-last parent dep (:343-360)
+            if !barrier_info.is_dep_from_task_a_to_task_b(
+                module,
+                second_last_task_parent_group,
+                last_task_parent_group,
+                dep_cache,
+            ) && !barrier_info.is_dep_from_task_a_to_task_b(
+                module,
+                reuse,
+                last_task_parent_group,
+                dep_cache,
+            ) {
+                for &wait_bar in barrier_info
+                    .get_wait_barriers(second_last_task_parent_group)
+                    .iter()
+                {
+                    planned
+                        .barrier_add_consumer_producer_map
+                        .entry(Ref::Real(wait_bar as usize))
+                        .or_default()
+                        .0
+                        .push(last_task_parent_group);
+                }
+            }
+        } else {
+            let dummy_barrier_one_producer = last_task_grand_parent_group;
+            let mut dummy_barrier_two_consumer = second_last_task_parent_group;
+
+            // the sync-task consumer arm (:364-398)
+            if !in_same_task_block(
+                dummy_barrier_one_producer,
+                dummy_barrier_two_consumer,
+                block_range,
+            ) {
+                let sync_point = barrier_info
+                    .get_control_graph_sync_point(dummy_barrier_one_producer)
+                    .expect("sync point");
+                if dummy_barrier_one_producer != sync_point {
+                    dummy_barrier_two_consumer = sync_point;
+                } else {
+                    let block_ind1 =
+                        barrier_info.get_control_graph_block_index(dummy_barrier_one_producer);
+                    let block_ind2 =
+                        barrier_info.get_control_graph_block_index(dummy_barrier_two_consumer);
+                    if block_ind1 + 1 == block_ind2 {
+                        dummy_barrier_two_consumer = second_last_task_parent_group;
+                    } else {
+                        dummy_barrier_two_consumer = barrier_info
+                            .get_next_block_sync_point(dummy_barrier_one_producer)
+                            .expect("No next block sync point found for FetchDMA consumer");
+                    }
+                }
+            }
+
+            // 1. LastOfGrandParent -> B1 (+ the second-last producer)
+            // (:400-413)
+            let bar_one_dummy_idx = planned.new_barrier_index;
+            planned.new_barrier_index += 1;
+            let producers = &mut planned
+                .barrier_add_consumer_producer_map
+                .entry(Ref::Dummy(bar_one_dummy_idx))
+                .or_default()
+                .1;
+            producers.push(dummy_barrier_one_producer);
+            if !barrier_info.is_dep_from_task_a_to_task_b(
+                module,
+                second_last_task_grand_parent_group,
+                last_task_grand_parent_group,
+                dep_cache,
+            ) {
+                producers.push(second_last_task_grand_parent_group);
+            }
+
+            // 2. B1 -> FetchDMA -> B2 (:415-419)
+            fetch_dma_data.insertion_point = dummy_barrier_one_producer;
+            fetch_dma_data.consumes = vec![Ref::Dummy(bar_one_dummy_idx)];
+            let bar_two_dummy_idx = planned.new_barrier_index;
+            planned.new_barrier_index += 1;
+            fetch_dma_data.produces_in = vec![Ref::Dummy(bar_two_dummy_idx)];
+
+            // 3. B2 -> SecondLastOfParent (or syncTask) (:421-436)
+            let consumers = &mut planned
+                .barrier_add_consumer_producer_map
+                .entry(Ref::Dummy(bar_two_dummy_idx))
+                .or_default()
+                .0;
+            consumers.push(dummy_barrier_two_consumer);
+            if in_same_task_block(
+                fetch_dma_data.insertion_point + 1,
+                last_task_parent_group,
+                block_range,
+            ) && !barrier_info.is_dep_from_task_a_to_task_b(
+                module,
+                second_last_task_parent_group,
+                last_task_parent_group,
+                dep_cache,
+            ) {
+                consumers.push(last_task_parent_group);
+            }
+        }
+
+        let (tile_idx, list_idx) =
+            group_front_tile_list(module, barrier_info, queue, traveling_group[0] as usize);
+        fetch_dma_data.tile_idx = tile_idx;
+        fetch_dma_data.list_idx = list_idx;
+        planned.fetch_dmas_to_insert.push(fetch_dma_data);
+
+        grand_parent_group = parent_group;
+        parent_group = traveling_group;
+        group_idx += 1;
+        if group_idx < execution_groups.len() {
+            traveling_group = &execution_groups[group_idx];
+        }
+    }
+    Ok(())
+}
+
+/// realizePlannedInsertions (:113-167) — create the dummy barriers +
+/// the fetch tasks, then wire the barrier graph.
+fn realize_planned_insertions(
+    module: &mut IrContext,
+    func_block: crate::vpux::ir::BlockId,
+    barrier_info: &mut BarrierInfo,
+    planned: &mut PlannedInsertions,
+) -> Result<(), PassError> {
+    // the dummy buffer pair (:114-116) — createDummyBuffer
     let dummy_ty = crate::vpux::ir::types::NdType::new(
         crate::vpux::ir::types::Shape(vec![0, 0, 0, 0]),
         crate::vpux::ir::types::DimsOrder::from_num_dims(4),
         crate::vpux::ir::types::ElemType::I32,
         crate::vpux::ir::types::MemoryKind::DDR,
     );
-    let mut dummy = |module: &mut IrContext, section: &str| {
+    let buffer_anchor = planned
+        .buffer_insertion_point
+        .unwrap_or_else(|| module.block(func_block).ops[0]);
+    let make_dummy = |module: &mut IrContext, mem: crate::vpux::ir::types::MemoryKind| -> ValueId {
+        let mut ty = dummy_ty.clone();
+        ty.mem_kind = mem;
         let op = create_op_at(
             module,
             OpName::new("VPURT", "DeclareBuffer"),
             vec![],
-            vec![dummy_ty.clone()],
+            vec![ty.clone()],
             None,
-            InsertPos::BlockStart(func_block),
+            InsertPos::Before(buffer_anchor),
         );
+        let section = match mem {
+            crate::vpux::ir::types::MemoryKind::DDR => "DDR",
+            _ => "CMX_NN",
+        };
         module.set_attr(op, "section", Attribute::Str(section.to_string()));
         module.set_attr(
             op,
@@ -199,51 +820,258 @@ fn run_on_func(
         );
         module.op(op).results[0]
     };
-    let in_val = dummy(module, "DDR");
-    // the out dummy is CMX_NN (realizePlannedInsertions :116-117) —
-    // the type's mem kind carries it
-    let mut out_ty = dummy_ty.clone();
-    out_ty.mem_kind = crate::vpux::ir::types::MemoryKind::CMX_NN;
-    let out_buffer = create_op_at(
-        module,
-        OpName::new("VPURT", "DeclareBuffer"),
-        vec![],
-        vec![out_ty],
-        None,
-        InsertPos::BlockStart(func_block),
-    );
-    module.set_attr(out_buffer, "section", Attribute::Str("CMX_NN".to_string()));
-    module.set_attr(
-        out_buffer,
-        "byte_offset",
-        Attribute::Int {
-            value: 0,
-            width: 64,
-        },
-    );
-    let out_val = module.op(out_buffer).results[0];
+    let in_val = make_dummy(module, crate::vpux::ir::types::MemoryKind::DDR);
+    let out_val = make_dummy(module, crate::vpux::ir::types::MemoryKind::CMX_NN);
 
-    // :169-173 — "Ensure fetch DMAs for first 2 groups are always
-    // first in the list": setInsertionPoint(insertionPointOp) — BEFORE
-    // the first task. Created in order, each lands before `first_task`
-    // (the earlier insertion stays ahead: insert before the anchor in
-    // planning order).
-    for (i, &(executor, group_idx)) in planned.iter().enumerate() {
+    // the dummy barriers (:120-126)
+    let mut dummy_barriers: Vec<usize> = vec![];
+    for _ in 0..planned.new_barrier_index {
+        let idx = barrier_info.add_new_barrier(module, planned.barrier_insertion_point);
+        dummy_barriers.push(idx);
+    }
+
+    // the fetch tasks (:128-135)
+    let mut fetch_dmas: Vec<usize> = vec![];
+    for value in planned.fetch_dmas_to_insert.iter() {
+        let insertion_point_op = barrier_info.get_task_op_at_index(module, value.insertion_point);
         let (task, _body) = create_fetch_dma_task(module, in_val, out_val);
-        module.set_attr(task, "fetch_executor", Attribute::Str(executor.to_string()));
+        module.set_attr(
+            task,
+            "fetch_executor",
+            Attribute::Str(value.executor.clone()),
+        );
+        module.set_attr(
+            task,
+            "fetch_queue_id",
+            Attribute::Int {
+                value: value.queue_id,
+                width: 64,
+            },
+        );
+        module.set_attr(
+            task,
+            "fetch_tile_idx",
+            Attribute::Int {
+                value: value.tile_idx,
+                width: 64,
+            },
+        );
+        module.set_attr(
+            task,
+            "fetch_list_idx",
+            Attribute::Int {
+                value: value.list_idx,
+                width: 64,
+            },
+        );
         module.set_attr(
             task,
             "exec_group_idx",
             Attribute::Int {
-                value: group_idx as i64,
+                value: value.group_idx,
                 width: 64,
             },
         );
-        module.op_mut(task).loc = Some(format!("placeholder_fetch_dma_{i}"));
-        // before the first task; planned order preserved (each new
-        // fetch lands after the previously-inserted fetches, before
-        // the real queue head — move_task_before(anchor=first_task))
-        move_before(module, task, first_task);
+        // :130-133 — the first 2 groups' fetches go BEFORE the anchor;
+        // the rest AFTER it
+        if value.group_idx < 2 {
+            move_before(module, task, insertion_point_op);
+        } else {
+            move_after(module, task, insertion_point_op);
+        }
+        // createFetchDma's barrierInfo.addNewTaskOp (:66-70)
+        let idx = barrier_info.add_new_task_op(module, task);
+        fetch_dmas.push(idx);
+    }
+
+    // adjust dependencies (:138-151) — updateBarriersForDma over the
+    // resolved barrier indices
+    let resolve_bar = |r: Ref| -> usize {
+        match r {
+            Ref::Real(i) => i,
+            Ref::Dummy(i) => dummy_barriers[i],
+        }
+    };
+    let resolve_task = |r: Ref| -> usize {
+        match r {
+            Ref::Real(i) => i,
+            Ref::Dummy(i) => fetch_dmas[i],
+        }
+    };
+    for (i, value) in planned.fetch_dmas_to_insert.iter().enumerate() {
+        let dma_idx = fetch_dmas[i];
+        for &produce in &value.produces_in {
+            barrier_info.add_producer(resolve_bar(produce), dma_idx);
+        }
+        for &consume in &value.consumes {
+            barrier_info.add_consumer(resolve_bar(consume), dma_idx);
+        }
+    }
+
+    // the barrierAddConsumerProducerMap (:153-164)
+    for (&index_type, value) in planned.barrier_add_consumer_producer_map.iter() {
+        let real_barrier_idx = resolve_bar(index_type);
+        for &consumer in &value.0 {
+            barrier_info.add_consumer(real_barrier_idx, resolve_task(Ref::Real(consumer)));
+        }
+        for &producer in &value.1 {
+            barrier_info.add_producer(real_barrier_idx, resolve_task(Ref::Real(producer)));
+        }
+    }
+    Ok(())
+}
+
+/// setInsertionPointAfter(anchor) — land the task right after the
+/// anchor.
+fn move_after(module: &mut IrContext, task: OpId, anchor: OpId) {
+    let block = module.op(anchor).block.expect("anchor in block");
+    if let Some(cur) = module.op(task).block {
+        module.blocks[cur.0 as usize].ops.retain(|&o| o != task);
+    }
+    module.append_to_block(task, block);
+    let ops = &mut module.blocks[block.0 as usize].ops;
+    let appended = ops.len() - 1;
+    let p = ops.iter().position(|&o| o == anchor).unwrap();
+    let o = ops.remove(appended);
+    ops.insert(p + 1, o);
+}
+
+/// verifyFetchDmaDependencies (wlm_legalization_utils.cpp:279-378) —
+/// FetchDMA for GroupN starts only after Group[N-2] finished and
+/// before Group[N-1]'s last task.
+fn verify_fetch_dma_dependencies(
+    module: &IrContext,
+    func_block: crate::vpux::ir::BlockId,
+    barrier_info: &mut BarrierInfo,
+    execution_group_list_map: &crate::vpux::core::execution_group_analysis::ExecutionGroupListMap,
+    executor_name: &str,
+) -> Result<(), PassError> {
+    // the fetch tasks by (executor, queue, tile, list, group) — the
+    // FetchDMAAttr key (getFetchDMAAttr :227-258)
+    let mut fetch_task_map: std::collections::BTreeMap<(String, i64, i64, i64, i64), usize> =
+        std::collections::BTreeMap::new();
+    for &op in &module.block(func_block).ops {
+        if !(module.op(op).name.dialect == "VPURT" && module.op(op).name.op == "Task") {
+            continue;
+        }
+        let body = module.exec_body_block(op);
+        let is_fetch =
+            module.block(body).ops.iter().any(|&o| {
+                module.op(o).name.dialect == "VPUIP" && module.op(o).name.op == "FetchDMA"
+            });
+        if !is_fetch {
+            continue;
+        }
+        let key = (
+            module
+                .get_attr(op, "fetch_executor")
+                .and_then(|a| a.as_str().map(|s| s.to_string()))
+                .unwrap_or_default(),
+            module
+                .get_attr(op, "fetch_queue_id")
+                .and_then(|a| a.as_int())
+                .unwrap_or(0),
+            module
+                .get_attr(op, "fetch_tile_idx")
+                .and_then(|a| a.as_int())
+                .unwrap_or(0),
+            module
+                .get_attr(op, "fetch_list_idx")
+                .and_then(|a| a.as_int())
+                .unwrap_or(0),
+            module
+                .get_attr(op, "exec_group_idx")
+                .and_then(|a| a.as_int())
+                .unwrap_or(0),
+        );
+        let idx = barrier_info.get_index_of_task(module, op) as usize;
+        fetch_task_map.insert(key, idx);
+    }
+
+    let mut dep_cache: Option<(
+        usize,
+        Vec<crate::vpux::core::barrier_info::BitVector>,
+        usize,
+    )> = None;
+    for (queue, execution_groups) in execution_group_list_map.iter() {
+        // 0 and 1 can be fetch simultaneously
+        if execution_groups.len() < 3 {
+            continue;
+        }
+        // SHV with the shared FIFO: check the last TWO tasks
+        let num_of_group_last_tasks_to_check = if queue.exec_kind
+            == crate::vpux::core::execution_group_analysis::ExecutorKind::SHAVE_ACT
+        {
+            2
+        } else {
+            1
+        };
+        for group_idx in 2..execution_groups.len() {
+            let grand_parent_group = &execution_groups[group_idx - 2];
+            let parent_group = &execution_groups[group_idx - 1];
+            let traveling_group = &execution_groups[group_idx];
+
+            let (tile_idx, list_idx) =
+                group_front_tile_list(module, barrier_info, *queue, traveling_group[0] as usize);
+            let key = (
+                executor_name.to_string(),
+                queue.id as i64,
+                tile_idx,
+                list_idx,
+                group_idx as i64,
+            );
+            let Some(&fetch_task) = fetch_task_map.get(&key) else {
+                return Err(PassError {
+                    pass: PASS,
+                    message: format!(
+                        "{PASS}: verifyFetchDmaDependencies — no fetch task for {key:?}"
+                    ),
+                });
+            };
+            // Is FetchTask for Group N dependent on the last task(s) of
+            // Group N-2
+            let grand_parent_group_size = grand_parent_group.len();
+            let num_to_check = num_of_group_last_tasks_to_check.min(grand_parent_group_size);
+            for task_from_back in 0..num_to_check {
+                let index = grand_parent_group_size - 1 - task_from_back;
+                let gp_task = grand_parent_group[index] as usize;
+                if !barrier_info.is_dep_from_task_a_to_task_b(
+                    module,
+                    gp_task,
+                    fetch_task,
+                    &mut dep_cache,
+                ) {
+                    return Err(PassError {
+                        pass: PASS,
+                        message: format!(
+                            "{PASS}: Fetch task {fetch_task} is not dependent on last task \
+                             of Group N-2 {gp_task} (verifyFetchDmaDependencies)"
+                        ),
+                    });
+                }
+            }
+            // Is last task(s) of Group N-1 dependent on the FetchTask
+            let parent_group_size = parent_group.len();
+            let num_to_check = num_of_group_last_tasks_to_check.min(parent_group_size);
+            for task_from_back in 0..num_to_check {
+                let index = parent_group_size - 1 - task_from_back;
+                let p_task = parent_group[index] as usize;
+                if !barrier_info.is_dep_from_task_a_to_task_b(
+                    module,
+                    fetch_task,
+                    p_task,
+                    &mut dep_cache,
+                ) {
+                    return Err(PassError {
+                        pass: PASS,
+                        message: format!(
+                            "{PASS}: Last task of Group N-1 {p_task} is not dependent on \
+                             fetch task {fetch_task} (verifyFetchDmaDependencies)"
+                        ),
+                    });
+                }
+            }
+        }
     }
     Ok(())
 }
