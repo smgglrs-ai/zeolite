@@ -3394,3 +3394,115 @@ no-SoftMax predicate).
    greedy search / the HW pipelining search / the VPUNN cost query
    — the pinned tables cover the LLM graph's forms; any new graph
    class fires the loud boundary.
+
+### (j.31) MILE-26 — THE DEFAULTHW EXIT
+### THE LAST 17 MEMBERS CROSSED (63-79 OF 80) — THE WALK COMPLETE,
+### THE NINTH BOUNDARY: THE EXIT CENSUS 41885 == 41885 EVERY ROW
+
+**The method**: the (j.30) entry points driven as the mission framed
+them — twelve reference probes + census parses (all mem-gated): the
+member-63 AFTER dump (ds26-osc-after.ir), the multi-section
+"Concat"-filter dump (ds26-concat-after.ir, 12.9 GB — every
+Concat-named pass's AFTER section in ONE compile), the per-member
+BEFORE/AFTER probes for CMXConcat, the ToCMX pair, the Workloads
+family, AdjustDynamicOpsBeforeBufferization,
+LegalizeDynamicShapeConcatForSWLayers, AdjustMemorySpaceForSHVOps and
+OutlineEntireMainContent (ds26-oemc-after.ir — THE EXIT DUMP), plus
+the zdec2/gqa-rot reference dumps for the corpus side.
+
+**(1) THE MEMBER-63 ANSWER — the mission's first entry point**:
+`OptimizeSharedInputCopyForConcat` is an **IDENTITY on the LLM graph**
+— the reference's own ORDER=AFTER dump censuses row-for-row equal to
+the member-63 entry (44,274 ops). No Concat carries the
+Copy(CMX→DDR)-input + ≥2-Concat-user shape (the 246 surviving Concats
+are tiling-reassembly/FOV-extension roots whose users are compute ops
+and viewlike chains). TRANSLATED 1:1 anyway
+(optimize_shared_input_copy_for_concat.rs — the full
+SharedCopyInputRewriter: `meetConcatPattern`, the overlap computation,
+the new Slice/Copy/Concat chain, the loud distributed-arm and
+empty-input guards; unit tests cover the :131-143 firing form + the
+LLM decline).
+
+**(2) THE BAND'S FIRING FORMS, each stop bisected + reference-gated**:
+
+| # | the member | the state |
+|---|---|---|
+| 63 | OptimizeSharedInputCopyForConcat | **CROSSED — translated + dump-proven identity** |
+| 64 | OptimizeConcat#3 | **CROSSED — identity** |
+| 65 | canonicalizer | **CROSSED — −335 EXACT** (the VPU.Copy canonicalizations) |
+| 66 | CMXConcat | **CROSSED — +84 EXACT** (103 of 246 Concats retyped CMX) |
+| 67 | canonicalizer | **CROSSED — −3042 EXACT** (the dead-copy erasure) |
+| 68-69 | MoveReflectPadToCMX / MoveTensorOpsToCMX | **CROSSED — identities** (the full reflect-pad match as the checked predicate) |
+| 70-73 | the workloads family | **CROSSED — census identities** (the 5-D grouped arm LANDED) |
+| 74-77 | canon + the dynamic/external-kernel guards | **CROSSED — identities** |
+| 78 | AdjustMemorySpaceForSHVOps | **CROSSED — +904 EXACT** |
+| 79 | OutlineEntireMainContent | **CROSSED — identity** |
+| EXIT | **THE DEFAULTHW EXIT** | **41,885 ops == ds26-oemc-after.ir EVERY ROW (the ninth boundary)** |
+
+- **Member 65/67 — the VPU.Copy canonicalizations LANDED**
+  (copy.cpp:258-262: the identity fold + `FuseCopies` +
+  `EliminateCopyPairs`). Member 65's −335 = the 195 direct
+  CMX→DDR→CMX NCE-chain pairs (the AdjustMemorySpace products). THE
+  DRIVER BUG these exposed: `apply_patterns` collects ops for ANY
+  pattern's root — a pattern must confirm its OWN root before
+  matching; the un-guarded Copy patterns fired on VPU.Concat ops and
+  collapsed the graph (−37,897). REFERENCE-VERIFIED on zdec2: the
+  reference's own DefaultHW-exit dump
+  (zdec2-OutlineEntireMainContent-AFTER.ir) carries VPU.Copy=117 —
+  the exact post-fold count (the wave-6 oracle re-pinned with the
+  note).
+- **Member 66 — CMXConcat TRANSLATED** (cmx_concat.rs, the full
+  1698-line form: `getInputPattern`/`getOutputPattern`/the CMX fit
+  over the trace-pinned 1,471,472 B/the DPU-split check/the
+  `isInputConcatOnly` viewlike-target walk + the outer-mem-dim rule).
+  84 Concats via the input-only arm (the q_proj-style FOV extensions:
+  the Concat retyped CMX + ONE inserted Copy(CMX→DDR) after it, the
+  input copies left DEAD), 19 via the full output pattern (the output
+  copy bypassed) — net +84, the reference EXACT. The dead copies die
+  at member 67 (the reference pass never erases — the canonicalizer
+  DCE does, −3042). The 1-tile distributed + VF arms documented; the
+  identity-AveragePool `insertNCEOperation` is the loud boundary
+  (dump-proven absent: the exit census's AveragePool count unchanged).
+- **Member 72 — the 5-D grouped workload arm LANDED**
+  (`DimsGroups5D::Act` G/N/C/H/W indices in `backInferWorkload` and
+  the split's output tile — the AFOL grouped-5D activations reach the
+  workload back-inference on the LLM graph).
+- **Member 78 — SHVOps +904 EXACT**: the attach-list members the LLM
+  graph carries (RMS/BitwiseAnd/Sin/Cos/Tile/ReduceSum —
+  VPUIP/IR/ops.cpp:795-905) + the Convert `dstElemType` read as the
+  TypeAttr-or-result-type (the tiling-created Converts carry the type
+  in the result only).
+
+**(3) THE BUFFERIZATION BOUNDARY — the mission's second entry point,
+characterized** (tests/ds26_bufferize_boundary.rs, --ignored): the
+LLM graph through the FULL front chain (the ngraph preprocessing +
+the IE pipeline + both conversions + the COMPLETE DefaultHW pipeline
+— the 41,885-op exit state) into `OneShotBufferizeVPU2VPUIP`. **THE
+FIRST STOP: VPU.RMS** — bufferizable in the reference
+(bufferize_vpu_ops_interface.cpp:905-931 /
+bufferize_sw_ops_interface.cpp:341-547 /
+bufferize_vpu_nce_ops_interface.cpp) but the pattern is not
+translated. THE MILE-27 ENTRY POINT.
+
+**GATES**: cargo test --release **1258/0** (the 4 new unit tests);
+`ds_shave_exit_gate --ignored` PASS (~95 s — the walk COMPLETE over
+80 members, the member-63/65/66/67/78 delta assertions, and the exit
+census == docs/data/census/ds26-dhw-exit.txt, 41,885 ops — THE NINTH
+BOUNDARY); the wave-6 oracle re-pinned REFERENCE-VERIFIED; fmt clean;
+`zeolite blob` sha256
+795525b2f699354495325f8232216045608c064dcd60e1f0627be7401ec46c96
+EXACT (fresh paths /tmp/opencode/m26/blob/gate{1,2}.blob); goldens +
+corpus read-only; every cargo through build-sem.sh and every
+probe/walk through mem-gate.sh; nothing over 10 MB in /tmp.
+
+**THE NEXT-MILE ENTRY POINTS** (mile-27):
+1. **The bufferization boundary → the backend**: the SW-layer
+   bufferization patterns (RMS first — the 57 ops), then the NCE
+   ones (bufferize_vpu_nce_ops_interface.cpp), toward the blob.
+2. **The depthwise backend leg** (the (j.25) recorded gap — now the
+   NEXT stage's work: the 28 NCE.DepthConvolution ops cross DefaultHW
+   untouched; their VPUIP lowering is untested on the LLM graph).
+3. **The weights-table loud gaps** (unchanged): the sub-byte align
+   repack, the quant-quant getRescaledBias, the
+   QuantizationApproximation packing.
+4. **The search-algorithm translation debt** (recorded, unchanged).
