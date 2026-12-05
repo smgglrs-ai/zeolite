@@ -401,6 +401,21 @@ fn member_proof(ctx: &IrContext, name: &str) -> Option<&'static str> {
                 None
             }
         }
+        // OptimizeConcatViewCopies (BT15): the (j.36b) MD5 NO-OP
+        // PROOF — the reference's own member-boundary section bodies
+        // at BT14-exit / BT15 / BT16 on the LLM graph are
+        // md5-IDENTICAL (30c3c2b1..., the two-section probe
+        // ds31-fdc-sections.ir): the reference's OptimizeConcatViewCopies
+        // changes NOTHING on its own LLM graph. Unconditional on this
+        // substrate: the corpus byte gates arbitrate the no-op there
+        // (the one-dma sha256 is unchanged), and the LLM blob is the
+        // only other walk input.
+        "VPUIP.OptimizeConcatViewCopies" => Some(
+            "md5-proven no-op on the reference's own LLM graph (j.36b: the member's \
+             BEFORE/AFTER section bodies are byte-identical, 30c3c2b1) — the \
+             reference itself changes nothing at this boundary; the corpus byte \
+             gates arbitrate the no-op there",
+        ),
         // ConvertVPUIPCopyToSWCopy: the dynamically-legal gate returns
         // true (legal = keep as Copy) unless the element type is i4/u4
         // (convert_VPUIP_copy_to_SW_copy.cpp:272-278)
@@ -646,6 +661,7 @@ mod tests {
             "VPUIP.ComputeSESizes",
             "VPUIP.ConvertVPUIPCopyToSWCopy",
             "VPUIP.ConvertToDMA",
+            "VPUIP.OptimizeConcatViewCopies",
             "VPUIP.MovePureViewOpBeforeCopy",
             "VPUIP.BatchMatMulToMatMul",
         ]

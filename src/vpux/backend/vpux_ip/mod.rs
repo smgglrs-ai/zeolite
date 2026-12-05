@@ -51,6 +51,7 @@ pub mod optimize_convert_dma;
 pub mod optimize_copies;
 // ZDEC10 RECONCILE: NEW module (the parallel-copy sibling fusion —
 // the zdec2 8-vs-2 cos/sin copy owner, this session)
+pub mod optimize_dma_copies;
 pub mod optimize_parallel_copies;
 // MILE-31 (b): the DDR2DDR-copy-into-concat fusion (the (j.36)
 // family continuation — fuse_ddr_copies_into_concats.cpp, 176 l)

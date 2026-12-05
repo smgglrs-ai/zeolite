@@ -416,6 +416,26 @@ fn shave_exit_census_gate() {
         "member BT14 OptimizeCopies no longer passes — the copySubView arm \
          (the CMX Concat window fold) regressed"
     );
+    // MILE-33: OptimizeDMACopies TRANSLATED — the edge-collector /
+    // copy-reuse-planner / edit-plan machinery. The LLM arbiter (the
+    // reference's own member-boundary dumps ds33-odc-{before,after}):
+    // the member is a NO-OP on the DeepSeek graph (the census rows
+    // byte-identical, TOTAL 86541) — the approval gate's
+    // zero-offset-weights-table guard cannot fire (113 weight_table
+    // operands, ZERO is_zero_offset_weights_table props) — so our
+    // member must pass with ZERO census delta at the same boundary
+    for row in stdout2.lines().filter(|l| l.contains("[BT 13]")) {
+        assert!(
+            row.contains("[BT 13] PASS VPUIP.OptimizeDMACopies"),
+            "the OptimizeDMACopies member no longer passes: {row:?}"
+        );
+        assert!(
+            !row.contains('['),
+            "the OptimizeDMACopies member must be a ZERO-delta no-op on \
+             the LLM (the reference's own member delta is empty — \
+             docs/vpux-dsgolden.md (j.38)): {row:?}"
+        );
+    }
     // the OptimizeCopies-exit census ledger: every row of the committed
     // census file must appear verbatim in the walk's member-14 census
     let census_rows: Vec<String> = std::fs::read_to_string(&osc_ours)
@@ -505,6 +525,19 @@ fn shave_exit_census_gate() {
             row.contains("no-op-proven"),
             "the classification closure regressed: {closed} is no longer \
              no-op-proven ({row:?})"
+        );
+    }
+    // MILE-33: BT15's classification closure — OptimizeConcatViewCopies
+    // is md5-proven a no-op on the reference's own LLM graph ((j.36b):
+    // the member's BEFORE/AFTER section bodies byte-identical)
+    {
+        let row = stdout2
+            .lines()
+            .find(|l| l.contains("[BT 15]"))
+            .unwrap_or("");
+        assert!(
+            row.contains("no-op-proven"),
+            "the BT15 classification closure regressed ({row:?})"
         );
     }
     assert!(

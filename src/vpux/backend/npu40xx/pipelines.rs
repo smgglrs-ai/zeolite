@@ -245,11 +245,19 @@ pub fn build_vpuip_default_hw_pipeline_40xx(
     v.push(BackendEntry::Pass(Box::new(
         crate::vpux::backend::vpux_ip::ungroup_sparse_buffers::UngroupSparseBuffersPass,
     )));
-    // :97-100 — OptimizeDMACopies + the optimize-copies sub-pipeline
-    v.push(gap(
-        "VPUIP.OptimizeDMACopies",
-        "dialect/VPUIP/transforms/passes/optimize_dma_copies.cpp",
-    ));
+    // :97-100 — OptimizeDMACopies + the optimize-copies sub-pipeline.
+    // TRANSLATED (the stage46-ds33 session): the edge-collector /
+    // copy-reuse-planner / edit-plan machinery, 1:1. THE LLM ARBITER
+    // (the reference's own member dumps ds33-odc-{before,after}.ir):
+    // the member is a NO-OP on the DeepSeek graph — the census rows
+    // are byte-identical (TOTAL 86541) — the approval gate's
+    // zero-offset-weights-table guard cannot fire (113 weight_table
+    // operands, ZERO is_zero_offset_weights_table props on the LLM's
+    // AVEPOOL/CONV NCEClusterTasks). The corpus byte gates arbitrate
+    // the no-op there.
+    v.push(BackendEntry::Pass(Box::new(
+        crate::vpux::backend::vpux_ip::optimize_dma_copies::OptimizeDmacopiesPass,
+    )));
     v.extend(vpip::build_optimize_copies_pipeline(
         options.enable_ops_as_dma,
     ));
