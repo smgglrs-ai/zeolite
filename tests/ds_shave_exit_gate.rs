@@ -42,9 +42,10 @@
 //! crossed with its exit census ledger-pinned
 //! (docs/data/census/ds28-osc-ours.txt vs the reference's own
 //! OptimizeCopies.AFTER census ds28-osc-after.txt), the async family
-//! crossed, and the honest stop is FeasibleAllocation's DYNAMIC SPILL
-//! boundary (genuine CMX pressure at LLM scale — the spilling pass is
-//! the recorded next increment). Run with:
+//! crossed, and (MILE-29) the DYNAMIC-SPILL pass landed: the
+//! FeasibleAllocation boundary CROSSES (the twelfth boundary — the
+//! spill schedule materialized), the whole 99-member DefaultHW tail
+//! completes (the multi-group FetchDMA arm included). Run with:
 //! `cargo test --test ds_shave_exit_gate --release -- --ignored`
 //! (skips when the DeepSeek genai golden is absent from the cache).
 
@@ -419,10 +420,24 @@ fn shave_exit_census_gate() {
         "the async family no longer crosses — a member between BT15 and \
          BT41 regressed (the census deltas in the walk table name the owner)"
     );
+    // MILE-29: the spilling pass LANDED — the walk no longer stops at
+    // the spill boundary. The twelfth boundary: FeasibleAllocation
+    // passes (the spill schedule materialized as DeclareBuffers), the
+    // whole DefaultHW tail crosses (the multi-group FetchDMA arm at
+    // BT87 included), and the walk's backend leg completes.
     assert!(
-        stderr2.contains("DYNAMIC SPILL REQUIRED"),
-        "the backend walk no longer stops at the recorded spill boundary — \
-         it either regressed earlier (see the walk table) or the spilling \
-         pass landed (extend this gate to the next boundary)"
+        stdout2.contains("[BT 42] PASS VPUIP.FeasibleAllocation"),
+        "FeasibleAllocation no longer passes — the dynamic-spill \
+         machinery regressed (the in-loop eviction or the post-pass)"
+    );
+    assert!(
+        stdout2.contains("[BT 87] PASS VPURT.AddPlaceholderFetchDMAsPWLM"),
+        "the multi-group FetchDMA arm regressed (the ≥3-execution-group \
+         barrier wiring)"
+    );
+    assert!(
+        stdout2.contains("BACKEND tail COMPLETE"),
+        "the backend tail no longer completes — see the walk table for \
+         the member that stopped"
     );
 }

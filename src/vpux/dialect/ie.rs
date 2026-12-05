@@ -834,6 +834,20 @@ pub fn materialize_elem_bytes(bytes: &[u8], from: ElemType, to: ElemType) -> Vec
                     .to_le_bytes()
             })
             .collect(),
+        // MILE-29 (the LLM blob emission): getValues<f16> over a U8
+        // storage — the sparsified-weights KG tables' u8 payload read
+        // as f16 (each byte widened)
+        (ElemType::U8, ElemType::F16) => bytes
+            .iter()
+            .flat_map(|&b| {
+                crate::vpux::passes::convert_precision_to_fp::f32_to_f16_bits(b as f32)
+                    .to_le_bytes()
+            })
+            .collect(),
+        (ElemType::U8, ElemType::F32) => bytes
+            .iter()
+            .flat_map(|&b| (b as f32).to_le_bytes())
+            .collect(),
         _ => unimplemented!("Content::getValues conversion {from:?} -> {to:?} not translated"),
     }
 }

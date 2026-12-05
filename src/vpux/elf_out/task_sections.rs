@@ -498,6 +498,40 @@ fn resolve_addr_raw(
     match ctx.value(v).def {
         ValueDef::BlockArg { block, index } => {
             if Some(block) == net_block {
+                // MILE-29 (the LLM emission): the AddELFSymbolTable
+                // numbering — io.NetworkInput.N over the func's INPUT
+                // args (the importer-created parameters, in order) and
+                // io.NetworkOutput.N over the RESULT args AddBuffers
+                // ForNetResults APPENDED (updateFuncOp :34-53 — the
+                // outputs sit AFTER the inputs in the block-arg order).
+                // The net func's net_user_input_elems attr (the
+                // MNIST2 substrate form of net.NetworkInfo) carries the
+                // input count; when absent (hand-built fixtures) fall
+                // back to the writer heuristic (the arg a result DMA
+                // writes at operand 1 — the corpus form where the final
+                // copy addresses the arg directly; the LLM's result
+                // writer goes through views, which the heuristic
+                // missed: arg 60 resolved as io.NetworkInput.60).
+                let func = ctx.region(ctx.block(block).parent).parent;
+                let input_count = func
+                    .and_then(|f| ctx.get_attr(f, "net_user_input_elems"))
+                    .and_then(|a| match a {
+                        crate::vpux::ir::Attribute::StrArray(v) => Some(v.len()),
+                        _ => None,
+                    })
+                    .or_else(|| {
+                        func.and_then(|f| ctx.get_attr(f, "net_user_input_count"))
+                            .and_then(|a| a.as_int())
+                            .map(|v| v as usize)
+                    });
+                if let Some(n_in) = input_count {
+                    if index >= n_in {
+                        return AddrSymbol::Reloc {
+                            symbol: format!("io.NetworkOutput.{}", index - n_in),
+                            addend: 0,
+                        };
+                    }
+                }
                 // the network-output args (the appended result buffers)
                 // resolve to io.NetworkOutput.N; the rest are the
                 // io.NetworkInput.N entries
@@ -2057,7 +2091,9 @@ fn emit_dpu_tasks(
             .unwrap_or(0);
         let dpu_task = match task_type {
             0 | 4 => DpuTaskType::Conv,
+            1 => DpuTaskType::DwConv,
             2 => DpuTaskType::MaxPool,
+            3 => DpuTaskType::AvePool,
             4 => DpuTaskType::Conv, // the ELTWISE arm branches on task_type below
             other => {
                 return Err(format!(

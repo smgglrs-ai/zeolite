@@ -79,6 +79,22 @@ pub enum DpuTaskType {
     /// the pool window exactly like a conv (NCEMaxPoolOp::isSupported
     /// reuses NCEInvariant::isAttrsSupported, nce_max_pool.cpp:104-108).
     MaxPool,
+    /// NCETaskType::AVEPOOL = 3: the IDU workload selects the MPE
+    /// average reduction (lowerToRegIDUWorkloadCfgOp:374-381 — the
+    /// same bit set as MAXPOOL minus workload_operation; the pool
+    /// weight data is the static 1.0 constant,
+    /// expand_dpu_config_invariant_idu.cpp:121-135 — 0x3c00 for f16);
+    /// wtSparse stays FALSE (only MAXPOOL forces it, :131) and NO
+    /// wt_offset reloc fires (dpu.cpp:110-115 — the (weights &&
+    /// !ELTWISE) || MAXPOOL condition misses AVEPOOL).
+    AvePool,
+    /// NCETaskType::DWCONV = 1: the depthwise conv (lowerToRegIDUWorkload
+    /// CfgOp:385-391 — workload_operation 0 + zm_input + dw_input +
+    /// dw_wt_sp_ins + dynamic_bw_en; dw3x3s1OptDisable when the small-
+    /// kernel optimization is off, expand_dpu_config_invariant_idu.cpp:
+    /// 232-240 — dump-pinned OFF on the LLM graph). Weights present (the
+    /// wt_offset reloc + the KG weight table both fire, dpu.cpp:110-115).
+    DwConv,
     /// The z=K MULTI-LINE MATMUL (workload_dpu_mm): a [1,K]x[K,N] GEMV
     /// as a 1x1-kernel conv over a 1x1 spatial tensor with c_in = K —
     /// the real compiler's own "trivial 1x1 convolution" framing
@@ -833,6 +849,17 @@ pub fn gen_conv_invariant(
         kpc &= !(1 << 16); // wt_dense = 0 (wtSparse forced for MAXPOOL)
         kpc |= 1 << 22; // dw_wt_sp_ins (MAXPOOL arm)
     }
+    // AVEPOOL: dw_wt_sp_ins SET (lowerToRegIDUWorkloadCfgOp:379) but
+    // wt_dense STAYS (configureWeights forces wtSparse only for
+    // MAXPOOL, expand_dpu_config_invariant_idu.cpp:131)
+    if spec.task == DpuTaskType::AvePool {
+        kpc |= 1 << 22;
+    }
+    // DWCONV: dw_wt_sp_ins SET (lowerToRegIDUWorkloadCfgOp:390); the
+    // weights are real (wt_dense from the task's own sparsity)
+    if spec.task == DpuTaskType::DwConv {
+        kpc |= 1 << 22;
+    }
     r.kernel_pad_cfg = kpc;
     // tensor_size: x=W_in, y=H_in of the input the IDU reads — the
     // task's input operand dims (IDUInActivationsOp over the task's
@@ -857,11 +884,30 @@ pub fn gen_conv_invariant(
     if spec.task == DpuTaskType::MaxPool {
         r.tensor_mode |= 0b10 << 14 | 1 << 12;
     }
+    // AVEPOOL: workload_operation = 0 (like CONV,
+    // lowerToRegIDUWorkloadCfgOp:375) + dw_input = 1 (bit 12, :377)
+    if spec.task == DpuTaskType::AvePool {
+        r.tensor_mode |= 1 << 12;
+    }
+    // DWCONV: workload_operation = 0 + dw_input = 1 (bit 12, :387)
+    if spec.task == DpuTaskType::DwConv {
+        r.tensor_mode |= 1 << 12;
+    }
     // elops_wload stays 0 (CONV; lower_to_registers.hpp:398 ELTWISE-only).
     // MAXPOOL: pool_wt_rd_dis = 1 (bit 26 — the pool reads no weight data,
     // lowerToRegIDUWorkloadCfgOp:369).
     if spec.task == DpuTaskType::MaxPool {
         r.elops_wload = 1 << 26;
+    }
+    // AVEPOOL: pool_wt_rd_dis = 1 (bit 26, :378) + pool_wt_data = the
+    // static 1.0 in the input's base type (bits 4-19 — 0x3c00 fp16 1,
+    // expand_dpu_config_invariant_idu.cpp:121-135;
+    // lowerToRegCommonIDUWeightsOp:286-289)
+    if spec.task == DpuTaskType::AvePool {
+        // the input's base type selects the constant — the corpus and
+        // the LLM pools are f16 (0x3c00); u8 takes 0x0101
+        let pool_wt_data: u32 = 0x3c00;
+        r.elops_wload = 1 << 26 | (pool_wt_data << 4);
     }
     // act_offset[0..3] = the SLAB's activation base (dpu.cpp:57-75,
     // R_VPU_LO_21 x4): the layer's act region + the slab's first input
@@ -900,6 +946,20 @@ pub fn gen_conv_invariant(
         // (hardware-probed 2026-11-28: pool-last passed by luck, the
         // chained pool read garbage).
         r.wt_offset = (slab_act & 0x1F_FFFF) as u32;
+    }
+    // AVEPOOL: NO wt_offset reloc fires at all (dpu.cpp:110-115 — the
+    // (weights && !ELTWISE) || MAXPOOL condition misses AVEPOOL: the
+    // pool has no weights operand), so the static field stays 0 and
+    // the weight pipeline reads the static pool_wt_data instead.
+    if spec.task == DpuTaskType::AvePool {
+        r.wt_offset = 0;
+    }
+    // DWCONV: dw_3x3s1_opt_dis = 1 (configureDepthWiseCfg :233-235 —
+    // DWCONV without the small-kernel optimization; the predicate is
+    // dump-pinned FALSE on the LLM graph,
+    // npu40xx/small_kernel_optimization.cpp:14-19)
+    if spec.task == DpuTaskType::DwConv {
+        r.base_offset_b = 1 << 25;
     }
     // odu_cfg: dtype=4 (VpuOutputTensorDType::FP16, vpu_nce_hw_40xx.h:594),
     // write_ac bit 17 (lower_to_registers.hpp:690), mode=0 (MODE_DENSE —
@@ -942,6 +1002,13 @@ pub fn gen_conv_invariant(
         r.ppe_misc = 0;
         r.ppe_fp_cfg = 1 << 3; // ppe_fp_bypass
         r.ppe_fp_scale = 0;
+    }
+    // AVEPOOL: the PPE is ACTIVE (f16 in/out — FP_FP, bypass OFF) with
+    // the STATIC FP scale written (configureFpPPE:88-91 — the
+    // ELTWISE/AVEPOOL-only arm: biasStatic 0, scaleStatic =
+    // fpScaleData = 1.0f, expand_dpu_config_invariant_ppe.hpp:24)
+    if spec.task == DpuTaskType::AvePool {
+        r.ppe_fp_scale = 0x3f80_0000; // f32 bits of 1.0
     }
     // Fused Relu (PPE post-op). The compiler chain:
     // IE::attributizePostOp maps ReLUOp -> ReluAttr
@@ -1100,6 +1167,11 @@ pub fn gen_conv_variant(
     // full-C words.
     r.weight_size = if spec.is_cm_compressed() {
         spec.weight_size()
+    } else if matches!(spec.task, DpuTaskType::AvePool | DpuTaskType::DwConv) {
+        // buildIDUWeightSet :60-62 — the AVEPOOL/MAXPOOL/DWCONV weight
+        // size is KY*KX*inSizeZ (the workload's RAW input-z range, NOT
+        // align16 — the CONV-only form above)
+        (spec.kernel_w * spec.kernel_h * tile.in_c.max(1)) as u32
     } else {
         (spec.kernel_w * spec.kernel_h * align_up(tile.in_c.max(1), 16)) as u32
     };
@@ -1111,6 +1183,11 @@ pub fn gen_conv_variant(
     // carry the pool geometry (KY*KX*inSizeZ / align16(outSizeZ),
     // :60-62, :41). weight_size() already branches on the task.
     if spec.task == DpuTaskType::MaxPool {
+        r.weight_start = 0;
+    }
+    // AVEPOOL: no weight table either (pool_wt_rd_dis — the pool reads
+    // the static 1.0, never the KG table)
+    if spec.task == DpuTaskType::AvePool {
         r.weight_start = 0;
     }
 
