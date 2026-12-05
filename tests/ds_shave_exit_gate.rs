@@ -429,8 +429,10 @@ fn shave_exit_census_gate() {
             row.contains("[BT 13] PASS VPUIP.OptimizeDMACopies"),
             "the OptimizeDMACopies member no longer passes: {row:?}"
         );
+        // the census-delta suffix is "  [+N op, ...]" after the rss
+        // column — a zero-delta member has none
         assert!(
-            !row.contains('['),
+            !row.contains("  ["),
             "the OptimizeDMACopies member must be a ZERO-delta no-op on \
              the LLM (the reference's own member delta is empty — \
              docs/vpux-dsgolden.md (j.38)): {row:?}"
@@ -538,6 +540,19 @@ fn shave_exit_census_gate() {
         assert!(
             row.contains("no-op-proven"),
             "the BT15 classification closure regressed ({row:?})"
+        );
+    }
+    // MILE-33: BT3's classification closure — WrapWithPermuteAsNNDMA
+    // is a member-probe no-op on the reference's own LLM graph ((j.38):
+    // the ds33-wwp-{before,after}.ir censuses byte-identical)
+    {
+        let row = stdout2
+            .lines()
+            .find(|l| l.contains("[BT  3]"))
+            .unwrap_or("");
+        assert!(
+            row.contains("no-op-proven"),
+            "the BT3 classification closure regressed ({row:?})"
         );
     }
     assert!(

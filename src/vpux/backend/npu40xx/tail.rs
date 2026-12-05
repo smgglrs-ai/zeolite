@@ -401,6 +401,21 @@ fn member_proof(ctx: &IrContext, name: &str) -> Option<&'static str> {
                 None
             }
         }
+        // WrapWithPermuteAsNNDMA (BT3): the (j.38) member probe — the
+        // reference's own BEFORE/AFTER dumps (ds33-wwp-{before,after}.
+        // ir) have BYTE-IDENTICAL censuses (TOTAL 86565): the member
+        // is a no-op on the reference's own LLM graph. Supporting
+        // per-graph facts: the pattern set roots on MemPermute/
+        // PerAxisTile/SpaceToDepth/DepthToSpace SW kernels and Expand
+        // ops — the BT3-entry population carries NONE of those kernels
+        // and a single Expand that matches no fuse pattern.
+        "VPUIP.WrapWithPermuteAsNNDMA" => Some(
+            "member-probe no-op on the reference's own LLM graph (j.38: the \
+             ds33-wwp-{before,after}.ir censuses byte-identical, TOTAL 86565) — \
+             no MemPermute/PerAxisTile/SpaceToDepth/DepthToSpace SW kernel and \
+             no matching Expand fuse pattern at BT3-entry \
+             (wrap_with_permute_as_nndma.cpp)",
+        ),
         // OptimizeConcatViewCopies (BT15): the (j.36b) MD5 NO-OP
         // PROOF — the reference's own member-boundary section bodies
         // at BT14-exit / BT15 / BT16 on the LLM graph are
@@ -662,6 +677,7 @@ mod tests {
             "VPUIP.ConvertVPUIPCopyToSWCopy",
             "VPUIP.ConvertToDMA",
             "VPUIP.OptimizeConcatViewCopies",
+            "VPUIP.WrapWithPermuteAsNNDMA",
             "VPUIP.MovePureViewOpBeforeCopy",
             "VPUIP.BatchMatMulToMatMul",
         ]

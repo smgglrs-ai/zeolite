@@ -4227,3 +4227,146 @@ build-sem.sh; every walk/diff through heavy-run.sh; nothing over
    the LLM) is the cheap ledger-hygiene item.
 4. The spill-composition watch continues (BT42 async.yield
    13 → 221 → 211 → ?) — OptimizeDMACopies is now the relief valve.
+
+### (j.38) MILE-33 — OPTIMIZEDMACOPIES TRANSLATED (the 2,703-l machinery) + THE MEMBER ARBITRATED A NO-OP ON THE REFERENCE'S OWN LLM DUMPS + the BT15 closure + the weights-table band DECOMPOSED (a content divergence, not an ordering one)
+
+**The mission**: the (j.37) entry points — OptimizeDMACopies (the
+largest surviving copy-class owner, expected to be the spill relief
+valve), the weights-table band (+1,207,808 B), the smaller owners.
+
+**(1) THE TRANSLATION**
+(src/vpux/backend/vpux_ip/optimize_dma_copies.rs, 1:1 vs
+optimize_dma.cpp 93 l + the dma_optimization/ machinery — edge_model
+457 l, edge_collector 1044 l,
+copy_reuse_candidate_collection 127 l,
+copy_reuse_approval_window 158 l, copy_reuse_planner 100 l,
+edit_plan 58 l, edit_plan_applier 36 l):
+- **EdgeCollector** (edge_collector.cpp:811-1031): the read-only
+  union-find grouping of Copy/SubView/ConcatView/view-like "edge ops"
+  into N-to-M Edges between compute/const/alloc/arg/return boundaries
+  — Step 1 (adjacent edge ops merged through data-in operands),
+  Step 1b (sibling edge ops reading the same EXTERNAL source merged —
+  the FanOut maker), Step 2/3 (IR-order component materialization
+  with the sentinel-encoded DAG, registerBoundary dedup,
+  fillBoundaryEntryNodes/ExitNodes, fillInputViewChains). The C++'s
+  DenseMap iteration in Step 1b is order-independent in OUTCOME
+  (union-into-smaller-index ⇒ each component's root is its minimum
+  member index; Step 2 re-walks in IR order) — the substrate iterates
+  insertion order.
+- **isDataInOperand** (:195-229) + the NCE operand-frame segment
+  check (input=0, weights=3, weight_table=5 — the
+  operandSegmentSizes walk) + the LayerOpInterface arm
+  (getLayerInOpOperands = getLastMemRefPosition slicing; every value
+  is buffer-typed at BT13 — the VPUIP.Barrier values appear only
+  after the VPURT phase).
+- **The candidate collection** (copy_reuse_candidate_collection.cpp):
+  getCopyReuseDirection (DDR→CMX_NN ONLY, E-172883), the FanOut scan,
+  buildDdrToCmxFanOutCandidate's view-chain walk to compute
+  boundaries.
+- **The approval window** (copy_reuse_approval_window.cpp):
+  areCopyTransfersCompatible (result types +
+  hasEquivalentInputViewChain — OperationEquivalence with
+  ignoreValueEquivalence/IgnoreLocations = name + 1-operand/1-result
+  + no-regions + attr-dict equality on this substrate),
+  **checkWeightTableGuards** (:51-65 — THE approval gate: every
+  candidate a single-use copy feeding a zero-offset NCEClusterTask
+  WEIGHT TABLE, its view chain rooted at a Const::DeclareOp),
+  getErasableSiblingCopyOutputBufferOwner (roots==[value], aliases ⊆
+  {value, copy.result}) over the 1:1 AliasesInfo.
+- **The planner + EditPlan/EditPlanApplier**: collectDeadInputViews
+  (the dead-view fixpoint + the leaf-first erase order — the C++
+  SmallPtrSet order only affects erase ORDER, never surviving-op
+  order, so the bytes are identical), replacements-then-erases, the
+  use-empty erase assert.
+- **SCOPE (recorded)**: LoopRegionBuilder (723 l) is NOT exercised by
+  this pass — collect()'s ONLY call site (optimize_dma.cpp:49) passes
+  the default-empty LoopRegionBoundaryInfo; the LoopRegionInfo MODEL
+  is translated, the resolver resolves over the empty maps.
+- 5 unit tests: the FanOut weights-table reuse APPLY (sibling copy +
+  private alloc + dead view erased, the weight_table slot re-pointed
+  at the kept result), the no-zero-offset no-op decline, FanOut
+  topology + Edge::validate, the direction gate, EditPlan
+  dedup/verify.
+
+**(2) THE ARBITER — THE MEMBER IS A NO-OP ON THE LLM** (the honest
+headline, contra the (j.37) hypothesis): the reference's own member
+dumps (ds33-odc-{before,after}.ir, 1.4 GB each, mem-gated) have
+BYTE-IDENTICAL census rows — every class, TOTAL 86541 both sides.
+The root cause is structural: the LLM graph entering BT13 carries 113
+weight_table operands but ZERO is_zero_offset_weights_table unit
+props (the AVEPOOL/CONV NCEClusterTasks never stamp it), so
+checkWeightTableGuards fails for every candidate and the pass breaks
+at round 0 with an empty plan. **Our walk: [BT 13] PASS
+VPUIP.OptimizeDMACopies, ZERO census delta** (605 ms — one edge
+collection over 94,754 ops, no edits), the gate asserts both the PASS
+and the zero-delta row. The copy-class relief-valve hypothesis is
+REFUTED for this graph: the reference's own spill composition at BT42
+is not influenced by this member. The corpus byte gates arbitrate the
+no-op there (the one-dma sha256 795525b2…c96 EXACT, fresh path).
+
+**(3) THE BLOB — UNCHANGED**: 1,531,716,144 B (byte-identical to
+mile-32; the emission ran in both gate rounds), the ledger HELD at 22
+diverging sections of 158, same names
+(docs/data/census/ds32-blob-diff.txt stands).
+
+**(4) THE BT15 CLOSURE**: OptimizeConcatViewCopies classified
+no-op-proven — the (j.36b) MD5 proof (the reference's own member
+bodies byte-identical, 30c3c2b1) — the walk row now reads
+"no-op-proven (…)" instead of LOUD; the gate asserts it.
+
+**(5) THE WEIGHTS-TABLE BAND DECOMPOSED** (the +1,207,808 B in
+buffer.Constant.0.constant — scripts/ds33-const-band.py + the probe
+series, mem-gated, our mile-31 blob vs the golden — the const section
+is unchanged since mile-29):
+- common prefix 176,960 B, common suffix 393,228 B; the delta is
+  exactly +1,207,808 at the tail (stable from ~1.33 GB on).
+- **NOT an ordering permutation**: ours[176,960..~400,000] is absent
+  from the golden ENTIRELY (4 KB and 64 KB needles, full-section
+  search), and golden's next const after its first divergent segment
+  is likewise absent from ours. The two sections carry genuinely
+  DIFFERENT content after the prefix.
+- **byte-exact islands exist**: golden's first divergent const
+  (303,872 B) sits byte-exact in ours at +466,747,392 — the same
+  weight material DOES appear on both sides, at different positions.
+- **the smoking gun**: at ours +467,228,224 (immediately after such
+  an island) ours carries a KG-INDEX TABLE (u32 0,1,2,3,5,6,7… — the
+  weights-table/sparsity index structure) where golden carries packed
+  weight data — the per-task const composition
+  [weights][KG table][sparsity map] is laid out differently.
+- VERDICT: the band is a **content/packing divergence in the
+  sparsified-weights const family** — the sub-byte (i4) packing, the
+  KG-table placement, and the sparsity-map layout differ across the
+  quantized-weights corpus, with individual weight segments matching
+  byte-exact where the layouts coincide. The net +1,207,808 B is the
+  padding/composition sum. The translation surface is the const
+  CONTENT pipeline (dialect/const/attributes/{content,quantize,
+  swizzle_transform}.cpp + the sparsify family + the FuseConstants
+  composition order), NOT a pass in the walk.
+
+**GATES**: the extended `ds_shave_exit_gate --ignored` PASS in
+427.7 s (twelve boundaries + BT13 PASS zero-delta + BT15
+no-op-proven + BT17 −1708 + BT18 −364 + BT87 + THE BLOB at
+1531716144 B + the 22-section ledger); cargo test --release ALL GREEN
+(**1288/0**, 69 binaries, +5); fmt clean; `zeolite blob` sha256
+795525b2…c96 EXACT (fresh path); goldens + corpus read-only; every
+cargo through build-sem.sh; every probe/census through mem-gate.sh;
+nothing over 10 MB in /tmp (the dumps live in the refdump cache).
+
+**THE NEXT-MILE ENTRY POINTS (mile-34)**:
+1. **The weights-table band** (the largest single byte-delta): the
+   const CONTENT pipeline — pin the reference's per-const composition
+   at the FuseConstants exit (a reference probe at the
+   ConvertWeightsToSpatialForm/ConvWeightsCompression boundary), then
+   the sub-byte align repack + the KG-table layout + the
+   sparsity-map packing in dialect/const/attributes/. The
+   decomposition method (ds33-const-band.py + the needle probes) is
+   committed.
+2. **WrapWithPermuteAsNNDMA (BT3, 1992 l)**: CLOSED THIS SESSION —
+   the probe pair (ds33-wwp-{before,after}.ir) arbitrated the member
+   a NO-OP on the reference's own LLM graph (the censuses
+   byte-identical, TOTAL 86565; the BT3-entry population carries no
+   MemPermute/PerAxisTile/SpaceToDepth/DepthToSpace kernel and a
+   single Expand that matches no fuse pattern) — the classification
+   closure landed with the BT15 one (both gate-asserted).
+3. The remaining LOUD copy-class members and the shave/WLM residuals
+   (the ±KB band) — unchanged owners.
