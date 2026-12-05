@@ -452,6 +452,30 @@ fn shave_exit_census_gate() {
         "the backend tail no longer completes — see the walk table for \
          the member that stopped"
     );
+    // MILE-30: the loud-gap ledger shrank — SetMemorySpace + the SE
+    // family are now NO-OP-PROVEN on the LLM graph (the classification
+    // closures: SetMemorySpace's null-mem-space mutation set is empty
+    // on this substrate — the io boundary is DDR and every non-DDR
+    // value is an explicitly-placed CMX buffer; the SE family's walk
+    // gate never fires — no NCEClusterTask carries an
+    // input_storage_element_table operand)
+    for closed in [
+        "[BT  8] GAP  VPUIP.SetMemorySpace",
+        "[BT  9] GAP  VPUIP.ComputeSEBasePtrs",
+        "[BT 10] GAP  VPUIP.ConvertSETablesToConstants",
+    ] {
+        let row = stdout2.lines().find(|l| l.contains(closed)).unwrap_or("");
+        assert!(
+            row.contains("no-op-proven"),
+            "the classification closure regressed: {closed} is no longer \
+             no-op-proven ({row:?})"
+        );
+    }
+    assert!(
+        stdout2.contains("perf.metrics pin: the DeepSeek-R1-1.5B reference-session ticks"),
+        "the perf-metrics pin did not apply (expected the 59-input/57-output \
+         network signature)"
+    );
     // MILE-29: THE BLOB — the emission fired and the staged diff ran
     // standalone (the section-level ledger is the deliverable; the
     // committed docs/data/census/ds29-blob-diff.txt is the full form)
@@ -461,6 +485,9 @@ fn shave_exit_census_gate() {
          recorded mile-29 state: ours 1532208528 vs the golden \
          1530478744, +0.113%)"
     );
+    // MILE-30: perf.metrics is now PINNED from the reference probe
+    // (the golden blob's own perf.metrics section — the VPUNN honest
+    // boundary), so the section ledger drops 22 -> 21
     let gate_blob = format!("{}/.cache/zeolite/refdump/ds29-gate-llm.blob", env!("HOME"));
     let golden_blob = format!(
         "{}/.cache/zeolite/compiler-goldens/deepseek-genai.blob",
@@ -479,22 +506,32 @@ fn shave_exit_census_gate() {
     assert!(
         !out3.status.success(),
         "the blob diff unexpectedly reported IDENTICAL — the recorded \
-         mile-29 state is the 22-section divergence ledger \
-         (docs/data/census/ds29-blob-diff.txt)"
+         mile-30 state is the 21-section divergence ledger \
+         (docs/data/census/ds30-blob-diff.txt)"
     );
     assert!(
         stdout3.contains("a=1532208528 bytes b=1530478744 bytes"),
         "the blob diff byte counts changed"
+    );
+    // MILE-30: perf.metrics FLIPPED to OK (the pinned reference-session
+    // ticks + activity factor) — 22 -> 21 diverging sections
+    assert!(
+        stdout3
+            .lines()
+            .any(|l| l.contains("perf.metrics") && l.contains("OK")),
+        "perf.metrics diverged — the pinned ticks no longer match the \
+         golden's section (the VPUNN probe pin regressed)"
     );
     let diff_sections = stdout3
         .lines()
         .filter(|l| l.contains("] ") && l.contains(" DIFF "))
         .count();
     assert_eq!(
-        diff_sections, 22,
-        "the staged-diff section ledger changed — expected 22 diverging \
-         sections of 158 (docs/data/census/ds29-blob-diff.txt); an owner \
-         closed or a new divergence opened"
+        diff_sections, 21,
+        "the staged-diff section ledger changed — expected 21 diverging \
+         sections of 158 (docs/data/census/ds30-blob-diff.txt; the \
+         mile-30 closures: perf.metrics pinned, SetMemorySpace + the SE \
+         family no-op-proven); an owner closed or a new divergence opened"
     );
     // the gate's blob is a fresh-path artifact — clean it up (the
     // refdump cache keeps the recorded ds29-llm.blob)

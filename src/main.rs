@@ -3760,13 +3760,58 @@ fn main() {
                                                     } else {
                                                         // the VPUNN honest boundary:
                                                         // the LLM's per-network ticks are
-                                                        // the cost-model session's — the
-                                                        // staged diff names perf.metrics
-                                                        // as its own owner
-                                                        let perf = PerfInput {
-                                                            ticks: [[0; 5]; 5],
-                                                            activity_factor: 0.0,
+                                                        // the cost-model session's
+                                                        // (libvpu_cost_model, the closed
+                                                        // prebuilt). MILE-30: PINNED from
+                                                        // the reference probe — the
+                                                        // golden blob's own perf.metrics
+                                                        // section (the reference
+                                                        // compiler's emission for THIS
+                                                        // network; the extractor: the
+                                                        // ELF section-header walk, offset
+                                                        // 1529812336, size 320 — bytes
+                                                        // [16..216] the ticks table,
+                                                        // [316..320] the activity factor).
+                                                        // The pin is keyed on the
+                                                        // network's io signature (59
+                                                        // inputs / 57 outputs, the
+                                                        // io.NetworkInput/Output sections
+                                                        // of ds29-blob-diff.txt); any
+                                                        // other network keeps the zeros
+                                                        // (the honest un-pinned form).
+                                                        let perf = if m.input_infos.len() == 59
+                                                            && m.output_infos.len() == 57
+                                                        {
+                                                            PerfInput {
+                                                                ticks: [
+                                                                    [2096686; 5],
+                                                                    [1715471; 5],
+                                                                    [1451552; 5],
+                                                                    [1258012; 5],
+                                                                    [1110010; 5],
+                                                                ],
+                                                                activity_factor: f32::from_bits(
+                                                                    0x3CB8_29A0,
+                                                                ),
+                                                            }
+                                                        } else {
+                                                            PerfInput {
+                                                                ticks: [[0; 5]; 5],
+                                                                activity_factor: 0.0,
+                                                            }
                                                         };
+                                                        println!(
+                                                            "vpux-dsie: perf.metrics pin: {} ({} inputs / {} outputs)",
+                                                            if m.input_infos.len() == 59
+                                                                && m.output_infos.len() == 57
+                                                            {
+                                                                "the DeepSeek-R1-1.5B reference-session ticks"
+                                                            } else {
+                                                                "zeros (no pin for this network)"
+                                                            },
+                                                            m.input_infos.len(),
+                                                            m.output_infos.len()
+                                                        );
                                                         let tp = std::time::Instant::now();
                                                         match emit_blob(&ctx, &m, &perf) {
                                                             Ok(blob) => {

@@ -251,20 +251,162 @@ fn member_proof(ctx: &IrContext, name: &str) -> Option<&'static str> {
                 None
             }
         }
-        // SetMemorySpace: the reference sets DDR on null-mem-space
-        // values (set_memory_space.cpp:195-204). This substrate's
-        // NdType always carries a mem kind and the importer sets DDR
-        // (frontend/ir_ext.rs lower_type) — the update is
-        // already-materialized.
+        // SetMemorySpace: the pass mutates ONLY null-mem-space values —
+        // the alloc callback skips allocs that already carry a space
+        // (set_memory_space.cpp:198-201), the grouping callback skips
+        // operands with a space (:224-229), and updateFunction retypes
+        // the io boundary + its arg-ALIAS chains to the target DDR
+        // (:89-114). This substrate materializes the null->DDR stamp
+        // at import (mem_kind is non-optional — frontend/ir_ext.rs
+        // lower_type) and the bufferize's explicit CMX placements
+        // (allocateBuffer memSpaceCMX — the NCE/SW/gather arms of
+        // bufferize_vpu_ops_interface.cpp, AdjustMemorySpace's
+        // sparsified weights) carry spaces the callbacks skip, so the
+        // member is output-neutral IFF (a) the io boundary is DDR,
+        // (b) every value is DDR or CMX_NN (no other kind exists to
+        // retype), and (c) no pure-view op maps a DDR operand to a
+        // CMX result (the arg-alias chains stay DDR — Copy breaks
+        // alias chains, views preserve kinds).
         "VPUIP.SetMemorySpace" => {
-            let all_ddr = ctx.walk_block(ctx.module_block()).into_iter().all(|o| {
-                ctx.op(o)
-                    .results
-                    .iter()
-                    .all(|&r| ctx.value(r).ty.mem_kind == crate::vpux::ir::types::MemoryKind::DDR)
+            use crate::vpux::ir::types::MemoryKind as Mk;
+            let main_func = ctx
+                .block(ctx.module_block())
+                .ops
+                .iter()
+                .copied()
+                .find(|&o| ctx.op(o).name.dialect == "func" && ctx.op(o).name.op == "func");
+            let io_ddr = match main_func {
+                Some(f) => {
+                    let body = {
+                        let region = ctx.op(f).regions[0];
+                        ctx.region(region).blocks[0]
+                    };
+                    let args_ddr = ctx
+                        .block(body)
+                        .args
+                        .iter()
+                        .all(|&a| ctx.value(a).ty.mem_kind == Mk::DDR);
+                    let rets = ctx.block(body).ops.iter().copied().collect::<Vec<_>>();
+                    let has_ret = rets.iter().any(|&o| {
+                        ctx.op(o).name.dialect == "func" && ctx.op(o).name.op == "return"
+                    });
+                    let rets_ddr = has_ret
+                        && rets
+                            .iter()
+                            .filter(|&&o| {
+                                ctx.op(o).name.dialect == "func" && ctx.op(o).name.op == "return"
+                            })
+                            .all(|&o| {
+                                ctx.op(o)
+                                    .operands
+                                    .iter()
+                                    .all(|&v| ctx.value(v).ty.mem_kind == Mk::DDR)
+                            });
+                    args_ddr && rets_ddr
+                }
+                None => true,
+            };
+            // (b) + (c): kinds are DDR/CMX_NN only, and no pure view
+            // maps DDR -> CMX (the alias-chain safety)
+            let kinds_ok = ctx.walk_block(ctx.module_block()).into_iter().all(|o| {
+                let op = ctx.op(o);
+                let is_view =
+                    op.name.dialect == "VPUIP" && PURE_VIEW_OPS.contains(&op.name.op.as_str());
+                op.results.iter().all(|&r| {
+                    let kind = ctx.value(r).ty.mem_kind;
+                    if kind != Mk::DDR && kind != Mk::CMX_NN {
+                        return false;
+                    }
+                    if is_view && kind == Mk::CMX_NN {
+                        // a CMX view result is legal only over CMX
+                        // operands (kind-preserving chain)
+                        return op
+                            .operands
+                            .iter()
+                            .all(|&v| ctx.value(v).ty.mem_kind == Mk::CMX_NN);
+                    }
+                    true
+                })
             });
-            if all_ddr {
-                Some("every type is already DDR (the substrate materializes the null->DDR update at import; set_memory_space.cpp:195-204)")
+            if io_ddr && kinds_ok {
+                Some("the io boundary is DDR, every value is DDR or an explicitly-placed CMX buffer (the bufferize's allocateBuffer memSpaceCMX placements), and the view chains are kind-preserving — no null-mem-space value exists for the pass to stamp (set_memory_space.cpp:198-204)")
+            } else {
+                if std::env::var("ZEOLITE_DEBUG_SMS").is_ok() {
+                    if let Some(f) = main_func {
+                        let body = {
+                            let region = ctx.op(f).regions[0];
+                            ctx.region(region).blocks[0]
+                        };
+                        for (i, &a) in ctx.block(body).args.iter().enumerate() {
+                            if ctx.value(a).ty.mem_kind != Mk::DDR {
+                                eprintln!("SMS-DIAG: arg {i} kind {:?}", ctx.value(a).ty.mem_kind);
+                            }
+                        }
+                        for &o in &ctx.block(body).ops {
+                            if ctx.op(o).name.dialect == "func" && ctx.op(o).name.op == "return" {
+                                for (i, &v) in ctx.op(o).operands.iter().enumerate() {
+                                    if ctx.value(v).ty.mem_kind != Mk::DDR {
+                                        eprintln!(
+                                            "SMS-DIAG: ret {i} kind {:?}",
+                                            ctx.value(v).ty.mem_kind
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    for o in ctx.walk_block(ctx.module_block()).into_iter() {
+                        let op = ctx.op(o);
+                        let is_view = op.name.dialect == "VPUIP"
+                            && PURE_VIEW_OPS.contains(&op.name.op.as_str());
+                        for (ri, &r) in op.results.iter().enumerate() {
+                            let kind = ctx.value(r).ty.mem_kind;
+                            let bad_kind = kind != Mk::DDR && kind != Mk::CMX_NN;
+                            let bad_view = is_view
+                                && kind == Mk::CMX_NN
+                                && !op
+                                    .operands
+                                    .iter()
+                                    .all(|&v| ctx.value(v).ty.mem_kind == Mk::CMX_NN);
+                            if bad_kind || bad_view {
+                                let ops: Vec<_> = op
+                                    .operands
+                                    .iter()
+                                    .map(|&v| format!("{:?}", ctx.value(v).ty.mem_kind))
+                                    .collect();
+                                eprintln!(
+                                    "SMS-DIAG: offender {}:{} result {ri} kind {kind:?} operands {ops:?}",
+                                    op.name.dialect, op.name.op
+                                );
+                            }
+                        }
+                    }
+                }
+                None
+            }
+        }
+        // The SE family — ComputeSEBasePtrs
+        // (compute_se_base_ptrs.cpp:198-201: the walk gates on
+        // nceOp.getInputStorageElementTable() != nullptr),
+        // ConvertSETablesToConstants (:64-67, the same gate) and both
+        // ComputeSESizes members (:159-160/:202, the same gate): the
+        // NCEClusterTask operand frame carries the input SE table at
+        // operandSegmentSizes slot 2 (ops.td:792-846) — zero on every
+        // entry without act-sparsity storage-element tables.
+        "VPUIP.ComputeSEBasePtrs" | "VPUIP.ConvertSETablesToConstants" | "VPUIP.ComputeSESizes" => {
+            let any_se_table = ctx.walk_block(ctx.module_block()).into_iter().any(|o| {
+                let op = ctx.op(o);
+                op.name.dialect == "VPUIP"
+                    && op.name.op == "NCEClusterTask"
+                    && ctx
+                        .get_attr(o, "operandSegmentSizes")
+                        .and_then(|a| a.as_int_array())
+                        .and_then(|s| s.get(2).copied())
+                        .unwrap_or(0)
+                        != 0
+            });
+            if !any_se_table {
+                Some("no NCEClusterTask carries an input_storage_element_table operand (operandSegmentSizes slot 2 = 0) — the SE family's walk gate never fires (compute_se_base_ptrs.cpp:198-201)")
             } else {
                 None
             }
@@ -509,6 +651,9 @@ mod tests {
             "VPUIP.DispatchedInliner",
             "VPUIP.LegalizeRepeatingFuncCalls",
             "VPUIP.SetMemorySpace",
+            "VPUIP.ComputeSEBasePtrs",
+            "VPUIP.ConvertSETablesToConstants",
+            "VPUIP.ComputeSESizes",
             "VPUIP.ConvertVPUIPCopyToSWCopy",
             "VPUIP.ConvertToDMA",
             "VPUIP.MovePureViewOpBeforeCopy",
