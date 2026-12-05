@@ -438,9 +438,12 @@ fn shave_exit_census_gate() {
         );
     }
     assert!(
-        stdout2.contains("[BT 17] PASS VPUIP.OptimizeParallelCopies"),
-        "OptimizeParallelCopies no longer passes (the parallel-copy \
-         sibling fusion regressed)"
+        stdout2.contains("[BT 17] PASS VPUIP.OptimizeParallelCopies")
+            && stdout2.contains("[-1708 memref.alloc, -1708 VPUIP.Copy]"),
+        "OptimizeParallelCopies no longer passes with the reference-exact \
+         Copy -1708 delta (the SubView-parent arm regressed — the \
+         reference's own member boundary removes -1708 copies AND \
+         -1708 allocs, 18092 -> 16384)"
     );
     // MILE-31: OptimizeSubviewCopies TRANSLATED — the copy-removal
     // family's first real owner. The LLM arbiter (the reference's own
@@ -513,13 +516,13 @@ fn shave_exit_census_gate() {
     // standalone (the section-level ledger is the deliverable; the
     // committed docs/data/census/ds29-blob-diff.txt is the full form)
     assert!(
-        stdout2.contains("BLOB EMITTED 1532206160 bytes"),
-        "the LLM blob emission changed — expected 1532206160 bytes (the \
-         recorded mile-31 state: ours 1532206160 vs the golden \
-         1530478744, +0.113%; the mile-30 state was 1532208528 — \
-         OptimizeSubviewCopies removed the 336 child copies + 28 parent \
-         copies, -2368 B net: task.dma.0.0 -41,664 B, the spill \
-         composition +22,008 B managedBarrier — see (j.36))"
+        stdout2.contains("BLOB EMITTED 1531716144 bytes"),
+        "the LLM blob emission changed — expected 1531716144 bytes (the \
+         recorded mile-32 state: ours 1531716144 vs the golden \
+         1530478744, +0.081%; the mile-31 state was 1532206160 — the \
+         SubView-parent arm removed the -1708 copy/alloc pairs, \
+         -490,016 B net: task.dma.0.0 gap 436,128 -> 58,240, the spill \
+         composition managedBarrier 24,648 -> 9,168 — see (j.37))"
     );
     // MILE-30: perf.metrics is now PINNED from the reference probe
     // (the golden blob's own perf.metrics section — the VPUNN honest
@@ -544,11 +547,11 @@ fn shave_exit_census_gate() {
     assert!(
         !out3.status.success(),
         "the blob diff unexpectedly reported IDENTICAL — the recorded \
-         mile-31 state is the 22-section divergence ledger \
-         (docs/data/census/ds31-blob-diff.txt)"
+         mile-32 state is the 22-section divergence ledger \
+         (docs/data/census/ds32-blob-diff.txt)"
     );
     assert!(
-        stdout3.contains("a=1532206160 bytes b=1530478744 bytes"),
+        stdout3.contains("a=1531716144 bytes b=1530478744 bytes"),
         "the blob diff byte counts changed"
     );
     // MILE-30: perf.metrics FLIPPED to OK (the pinned reference-session
@@ -564,24 +567,23 @@ fn shave_exit_census_gate() {
         .lines()
         .filter(|l| l.contains("] ") && l.contains(" DIFF "))
         .count();
-    // MILE-31: the ledger moved 21 -> 22 sections — a MIXED round,
-    // honestly recorded (docs/data/census/ds31-blob-diff.txt + (j.36)):
-    // task.dma.0.0 SHRANK -41,664 B (the copy-removal win — the section
-    // gap to the golden 477,792 -> 436,128), but the spill scheduler's
-    // composition flipped program.bootstrap to DIFF (a barrier/worklist
-    // count word) and grew managedBarrier/workItem — the 28 parent CMX
-    // buffers now stay live across their 12 head-slice convs, and our
-    // FeasibleAllocation (with the BT13/15/16 copy-class buffers still
-    // un-removed) materializes +221 spill cells where the m30 state had
-    // +13. The member's own census delta is reference-EXACT (-364 Copy)
-    // — the growth is the composition through the still-open gaps.
+    // MILE-32: the ledger HELD at 22 sections (same section names as
+    // mile-31) while every copy-class gap SHRANK — the SubView-parent
+    // arm's -1708 copy/alloc removal (docs/data/census/
+    // ds32-blob-diff.txt + (j.37)): task.dma.0.0 436,128 -> 58,240,
+    // rela.task.dma.0.0.symtab 92,976 -> 13,992, managedBarrier
+    // 24,648 -> 9,168 (the (j.36)(3) spill-pressure prediction — the
+    // copy-class buffers leaving the graph relieved the scheduler),
+    // workItem 10,496 -> -4,160, the blob -490,016 B net (now +0.081%
+    // of the golden). The BT42 spill watch fell: async.yield +221 ->
+    // +211.
     assert_eq!(
         diff_sections, 22,
         "the staged-diff section ledger changed — expected 22 diverging \
-         sections of 158 (docs/data/census/ds31-blob-diff.txt; the \
-         mile-31 state: OptimizeSubviewCopies translated, task.dma.0.0 \
-         -41,664 B, program.bootstrap flipped DIFF via the spill \
-         composition); an owner closed or a new divergence opened"
+         sections of 158 (docs/data/census/ds32-blob-diff.txt; the \
+         mile-32 state: the SubView-parent arm translated, task.dma.0.0 \
+         gap 436,128 -> 58,240 with the ledger count held); an owner \
+         closed or a new divergence opened"
     );
     // the gate's blob is a fresh-path artifact — clean it up (the
     // refdump cache keeps the recorded ds29-llm.blob)

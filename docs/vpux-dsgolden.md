@@ -4105,3 +4105,125 @@ build-sem.sh, the probe + walks through mem-gate/heavy-run.
    or translate for parity — it cannot shrink the ledger either way.
 4. The weights-table loud gaps (unchanged) + the spill-composition
    watch ((j.36)(3)).
+
+### (j.37) MILE-32 — THE SUBVIEW-PARENT ARM TRANSLATED: the −1708 copy/alloc delta REFERENCE-EXACT on the first arbiter run, task.dma.0.0's gap −86.6% (436,128 → 58,240 B), the blob −490,016 B, the ledger HELD at 22 sections
+
+**The mission**: the (j.36b) re-ranked #1 —
+OptimizeParallelCopies' SubView-parent arm, the −1,676-copy
+residual (the largest copy-class owner; the arm the corpus-scoped
+translation declined: "no corpus copy at this position has a
+SubView-defined input" — the LLM's sliced/tiled weights DO).
+
+**(1) THE TRANSLATION**
+(src/vpux/backend/vpux_ip/optimize_parallel_copies.rs, 1:1 vs
+optimize_parallel_copies.cpp at the pinned checkout 0ce4ad625,
+1460 l — the pre-mile-32 header's line citations carried a ~23-line
+drift from a near-revision, re-verified against the checkout):
+- `isCopyFusable`'s SubView branch :407-425 — the sibling census
+  over the SubView SOURCE (`hasSiblingCopyFusable` with the E#116963
+  SubView-sibling arm :261-282: the sibling SubView's LAST child a
+  Copy, static offsets+sizes equal — strides are NOT compared in
+  that arm) + the `isBeneficialToKeepCopy` decline, memoized per
+  source value (`_fullBufferReloadCopyCache` :89).
+- `isBeneficialToKeepCopy` :126-251 — the full heuristic: sort by IR
+  order, one-use SubView→Copy pairs only (any other user shape
+  declines), the adjacent-duplicate rejection :194-199, the
+  commonRangeLengths suffix DP :201-215, the repeated-cycle scan
+  :224-248 (A-B-A-B), `repeatedRangeExceedsCmx` :176-192 (every
+  cycle copy CMX_NN; the aligned requirement ≥ the 1,471,472-B
+  effective CMX). Supports
+  `calculateAlignedBuffersMemoryRequirement` (const_utils.cpp:475-483
+  → swizzling_utils.cpp:47-88) in the NPU40XX arm: 32,768-B offset
+  packing (getAddressAlignmentForSwizzling(KEY_5, NPU40XX) = 16384×2)
+  with 1,024-B size rounding (SWIZZLING_SIZE_ALIGNMENT_VPUX40XX),
+  largest-alignment-gap-first.
+- The rewrite's "SharedBuffer -> ParentOp(SubView) -> CopyOp" arm
+  :884-925 — the sibling SubViews with the same static ranges
+  (`isSubViewSameFunc` :463-471), the sibling copy (the SubView
+  result's FIRST user), `areEquivalentCopies` + the cost gates +
+  `isIdenticalCopyOp` (the && chain ORDER preserved — the equivalent
+  check reads the root BEFORE the cost gate can reassign it at
+  :816-818), `updateSiblingCopyOutputBuff`, the SubView/copy result
+  RAUWs, the double erasure, the three moveBefore fixup loops.
+- **THE COST-DISTANCE GATES** (the (j.36) recorded gap — LIVE on the
+  LLM, whose copy users are NCE CONVs, not the corpus's SW.Kernel
+  RoPE runs): `getDistanceMap` :997-1021 (NCEClusterTask/SW.Kernel
+  IR-order positions, built once per pass as the reference does),
+  `getComputeOpPosition` :94-114, `getSiblingEltwise` :519-557
+  (hasEltwiseUser), `isWithinCostDistance` :794-856 (the
+  COMPUTE_OP_DISTANCE_COST=3 eltwise gate with the
+  newRootCopyOp/prevCopyOp reassignment, the two-axis gate with the
+  distance-cost ladder), `isTilingOnTwoAxis` :757-789 +
+  `checkSiblingCopies` :589-755 (`arePositionsConsecutive` :558-587
+  — NPU40XX is not VPUX3XXX, ratio ≥ 0.9 — and the
+  DynamicDequantConvVF weights-tiling matcher :614-676), and the
+  tiled-sibling machinery `getTiledSiblingOps` :1024-1143 +
+  `getNearestDistanceForTiledOps` :1145-1192 (IR-position-sorted for
+  determinism, the coverage assertion :1187-1190).
+  `_twoAxisTilingCache` :88 persists across rewrites. 5 unit tests
+  (the plain arm, THE SubView-parent arm fusion, the
+  full-buffer-reload A-B-A-B decline, the NPU40XX alignment
+  arithmetic, pass identity).
+- ORDERING MODEL (recorded): MLIR iterates a value's uses
+  most-recent-first; our uses Vec is append-ordered. Every
+  `*users.begin()` reads users()[0] and `to_vector(users).back()`
+  reads users().last() — the established precedent; the census
+  arbitrated it (see (2)).
+
+**(2) THE ARBITER — FIRST-RUN EXACT**: our walk
+**[BT 17] PASS VPUIP.OptimizeParallelCopies 431.5 ms
+[-1708 memref.alloc, -1708 VPUIP.Copy]** — the reference's own
+member delta (18092 → 16384 both classes, (j.36b)(3)) EXACTLY, on
+the first run after the translation, with ZERO iteration on the
+begin/back picks or the gate arms. BT18 still −364 (16384 → 16020,
+the reference's own BT18 delta): the copy-removal family's member
+boundaries are now reference-exact through OptimizeSubviewCopies.
+The whole walk completed (BT87 + BACKEND tail COMPLETE, twelve
+boundaries + the emission).
+
+**(3) THE BLOB — THE CONVERGENCE ROUND** (ours 1,531,716,144 B =
++0.081% of the golden 1,530,478,744, **−490,016 B** vs mile-31; the
+emission 109.7 s at 14.1 GB RSS inside the 16G cgroup):
+- **task.dma.0.0 gap 436,128 → 58,240 B (−86.6%)** — the 1,708
+  sibling-copy DMA descriptors gone; the section is now within
+  2.9% of the golden's own 1,972,768 B.
+- **rela.task.dma.0.0.symtab 92,976 → 13,992 B**,
+  task.dma.0.1 12,768 → 12,096, workItem 10,496 → −4,160 (now
+  SMALLER than the golden), rela.program.workItem.symtab
+  6,024 → 1,680; task.dma.0.1.symtab −120 → +2,208 (+2,208, the one
+  slightly-worse row).
+- **the spill-composition watch FELL, as (j.36)(3) predicted**:
+  managedBarrier gap 24,648 → 9,168 B, the BT42 async.yield spill
+  cells +221 → +211 — the copy-class buffers leaving the graph
+  relieved the FeasibleAllocation pressure (the 12 head-slice convs'
+  parent CMX buffers no longer compete with the BT13-class copy
+  buffers).
+- **the ledger HELD at 22 diverging sections of 158, the SAME
+  section names as mile-31** (docs/data/census/ds32-blob-diff.txt):
+  the gaps shrank inside the recorded owners; nothing closed, nothing
+  opened.
+
+**GATES**: the extended `ds_shave_exit_gate --ignored` PASS in 392 s
+(twelve boundaries + BT17 with the NEW −1708 delta assertion + BT18
+−364 + THE BLOB at **1531716144 B** + the 22-section ledger + the
+heavy-run routing); cargo test --release ALL GREEN (**1279/0**, 69
+test binaries); fmt clean; `zeolite blob` sha256 unchanged
+795525b2…c96 on the corpus (fresh path — the corpus no-op
+arbitrated); goldens + corpus read-only; every cargo through
+build-sem.sh; every walk/diff through heavy-run.sh; nothing over
+10 MB in /tmp (the walk logs + ledgers in the refdump cache).
+
+**THE NEXT-MILE ENTRY POINTS (mile-33)**:
+1. **OptimizeDMACopies** (BT13, the 2703-l dma_optimization
+   machinery — edge_collector/copy_reuse_planner/edit_plan_applier):
+   the largest SURVIVING copy-class owner after this round; the
+   remaining task.dma.0.0 gap (58,240 B) + the weights-table band
+   (buffer.Constant.0 +1,207,808 B, unchanged) are the headline
+   residuals.
+2. **WrapWithPermuteAsNNDMA** (1992 l) — the other surviving
+   copy-class member.
+3. **OptimizeConcatViewCopies (BT15)** — md5-proven no-op in the
+   reference ((j.36b)); the classification closure (no-op-proven on
+   the LLM) is the cheap ledger-hygiene item.
+4. The spill-composition watch continues (BT42 async.yield
+   13 → 221 → 211 → ?) — OptimizeDMACopies is now the relief valve.
