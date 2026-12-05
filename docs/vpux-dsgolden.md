@@ -3506,3 +3506,82 @@ probe/walk through mem-gate.sh; nothing over 10 MB in /tmp.
    repack, the quant-quant getRescaledBias, the
    QuantizationApproximation packing.
 4. **The search-algorithm translation debt** (recorded, unchanged).
+
+### (j.32) MILE-27 — THE BUFFERIZATION EXIT
+### THE TENTH BOUNDARY: 41885 -> 91092 OPS, EVERY PRODUCT CENSUS-EXACT
+
+**The method**: the (j.31) entry points driven as the mission framed
+them — ONE reference probe (scripts/ds27-bufferize-probe.sh, the
+ORDER=AFTER OneShotBufferizeVPU2VPUIP dump `ds27-bufferize.ir`,
+380 MB in refdump/ds-ie) capturing the WHOLE tenth-boundary target at
+once (the census + every per-class form pin: the RMS kernel entry, the
+Swish run args, the task-type spellings, the sparse-group rows), then
+each stop translated and bisected live through the new
+`ZEOLITE_DSIE_BUFFERIZE` walk leg (the stop prints the stopping op's
+full attr/shape form — the owner table).
+
+**(1) THE STOP TABLE** (the ladder, each stop bisected against the
+reference dump):
+
+| stop | the owner | the fix |
+|---|---|---|
+| VPU.RMS (57) | the SW-layer pattern (:3196-3210) | getKernelInfo RMS + getKernelImpl :1068-1082 — [eps, epsMode] args, the plain rms_norm pair (W=1536 declines the p00 arm — dump-pinned: ONE @builtin_RMS, entry "rms_norm") |
+| VPU.Convert i64→boolean | OUR OWN over-translation | the reference's isConfigSupported (:800-880) is DEAD CODE upstream (zero call sites) — the gate removed; the LLM's attention-mask Convert takes the generic "convert" kernel (the dump's 118 builtin_Convert) |
+| VPU.Tile | the substrate attr spelling | the repeats ride as `repeats_value` (convert_broadcast_to_tile's spelling) — both spellings read |
+| VPU.Swish (no beta_value) | a census-invisible FRONT-CHAIN gap | IE.Swish's ConvertConstToAttr canonicalization (swish.cpp:39-67) TRANSLATED — the 28 silu Swishes stamp beta_value=1.0 (the dump pin: attrs=[1.000000e+00]) |
+| VPU.LayoutCast (168) | the view pattern (:607-628) | → VPUIP.PermuteCast with the `is_layout_cast` unit marker + mem_perm = the OUTPUT order's affine map |
+| NCE.AveragePool (224) | the NCE pattern (:579-635) | AVEPOOL task; the small-kernel predicate (small_kernel_optimization.cpp:14-19) translated — dump-pinned false everywhere |
+| NCE.MatMul (56) | the NCE pattern (:1165-1224) | task type CONV; the KY/KX read over the substrate's [OC,IC,KY,KX] convention + the DimsGroups5D arm |
+| NCE.DepthConvolution (28) | the NCE pattern (:637-706) | DWCONV task (the (j.25) depthwise leg — its VPUIP lowering now LANDED and census-gated) |
+| the sparse Copies | allocateBuffers' sparse arm (allocate_buffers.cpp:76-91) | a Copy over a grouped value allocates data+map in the COPY RESULT's memory space and targets a GroupSparseBuffer |
+| — | the tail's aliases analysis | the GroupedViewOpInterface arm (aliases_info.cpp:150-167, getViewSources = getOperands) — the m4 pad_filter chain exposed it |
+
+Plus the SW stragglers BitwiseAnd (:1803-1810 +
+getBitwiseKernelImpl :1140-1158 — the LLM's innermost broadcast takes
+the plain pair), Sin (:2585), Cos (:2588), ReduceSum (:1171-1186
+CASE_REDUCE — the reverse-mem-dim axes).
+
+**(2) THE CENSUS CONVERGENCE — THE TENTH BOUNDARY**: the bufferization
+CROSSES on the LLM graph (41885 -> 91092 ops) and the exit census ==
+docs/data/census/ds27-bufferize-exit.txt, every row exact:
+memref.alloc 29083, VPUIP.Copy 28066, const.Declare 10236,
+VPUIP.SubView 8694, VPUIP.DPUTask 5675, VPUIP.NCEClusterTask 5619
+(= 5068 CONV + 224 AVEPOOL + 56 MatMul-CONV + 28 DWCONV + 215 ELTWISE
++ 28 MAXPOOL), VPUIP.PermuteCast 1184 (= 1016 + the 168 LayoutCasts),
+VPUIP.GenericReshape 880, VPUIP.ShapeCast 533, VPUIP.SW.Kernel 351
+(= 118 Convert + 85 Multiply + 57 RMS + 28 Swish + 28 SoftMax + 28
+RoPE + 2 BitwiseAnd + Tile/Sin/Select/ReduceSum/Cos 1 each),
+ConcatView 246, ConvertDMA 112, GroupSparseBuffer 29 /
+UngroupSparseBuffer 28 (the sparse-Copy arm — the reference EXACT),
+GatherDMA 2, Expand 1. The 91092 = the reference census script's
+85064 regex-visible rows + the 6028 the result-binding regex cannot
+see (5675 region-nested DPUTasks + 351 SwKernelRuns + the SWRuntime +
+the VPU.SW module — all counted from the dump directly).
+
+**(3) THE CORPUS RECONCILE**: the sparse-Copy arm changes the zdec2/m4
+inventories (+1/+3 GroupSparseBuffer) — the wave-6 oracle re-pinned
+with the blob gates arbitrating (m4/rope/mnist/gqa byte gates GREEN
+with the new form: the emitter serializes the Copy DMA task from the
+root components either way; the grouped form is the reference's own).
+
+**GATES**: cargo test --release **1268/0** (10 new unit tests);
+`ds_shave_exit_gate --ignored` PASS (~103 s — **all TEN boundary
+gates** incl. the new BUFFERIZE-EXIT census gate); the boundary
+characterization CROSSED; fmt clean; `zeolite blob` sha256
+795525b2f699354495325f8232216045608c064dcd60e1f0627be7401ec46c96
+EXACT (fresh paths /tmp/opencode/m27/blob/gate{1,2}.blob); goldens +
+corpus read-only; every cargo through build-sem.sh and every
+probe/walk through mem-gate.sh; nothing over 10 MB in /tmp.
+
+**THE NEXT-MILE ENTRY POINTS** (mile-28):
+1. **The backend past the bufferization**: the walk's exit state is
+   now VPUIP-shaped — the next members (AddBuffersForNetResults, the
+   canonicalizer, async scheduling, the allocation family) drive
+   toward the blob; the corpus machinery (the wave-6/8 chain) already
+   covers them on the small entries — the LLM-specific products
+   (the 29083 allocs' feasible allocation, the DPUTask serialization)
+   are the surface.
+2. **The weights-table loud gaps** (unchanged): the sub-byte align
+   repack, the quant-quant getRescaledBias, the
+   QuantizationApproximation packing.
+3. **The search-algorithm translation debt** (recorded, unchanged).
