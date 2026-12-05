@@ -212,11 +212,14 @@ pub fn build_optimize_copies_pipeline(enable_ops_as_dma: bool) -> Vec<BackendEnt
             "dialect/VPUIP/transforms/passes/optimize_concat_view_copies.cpp",
             6,
         ),
-        gap(
-            "VPUIP.FuseDDRCopiesIntoConcats",
-            "dialect/VPUIP/transforms/passes/fuse_ddr_copies_into_concats.cpp",
-            6,
-        ),
+        // pipelines.cpp:77 — FuseDDRCopiesIntoConcats (TRANSLATED, the
+        // mile-31 (b) round: the DDR2DDR-copy pair into a concat fuses
+        // to one copy reading the inner copy's input; corpus no-op —
+        // the byte gates arbitrate; the LLM arbiter is the reference's
+        // own two-section member-boundary dump ds31-fdc-sections.ir)
+        BackendEntry::Pass(Box::new(
+            crate::vpux::backend::vpux_ip::fuse_ddr_copies_into_concats::FuseDDRCopiesIntoConcatsPass,
+        )),
         // ZDEC10 RECONCILE: TRANSLATED (this session) — the
         // parallel-copy sibling fusion (the zdec2 8-vs-2 cos/sin
         // copy owner: the reference's 197_664→665 dump dedups the

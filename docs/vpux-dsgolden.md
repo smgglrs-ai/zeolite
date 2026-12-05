@@ -4041,3 +4041,67 @@ refdump cache).
    copy-class buffers leave the graph; if it does not, the spill
    scheduler's eviction policy needs a second look.
 4. The weights-table loud gaps (unchanged, (j.25)).
+
+### (j.36b) MILE-31 (b) — FUSEDDRCOPIESINTOCONCATS TRANSLATED + THE MD5 NO-OP PROOF: TWO OF THE FIVE "COPY-REMOVAL OWNERS" ARE REFUTED, AND THE REAL -1708 OWNER IS OUR OWN OPTIMIZEPARALLELCOPIES GAP
+
+**(1) THE TRANSLATION**
+(src/vpux/backend/vpux_ip/fuse_ddr_copies_into_concats.rs, 1:1 vs
+fuse_ddr_copies_into_concats.cpp, 176 l): `isInputEligibleFor
+Conversion` :27-63 (the concat input defined by a DDR2DDR Copy
+(isCopyToDDR && isCopyFromDDR, utils.cpp:2100-2107) whose input is
+another Copy writing a memref.alloc; no distributed operands on the
+substrate) + `FuseCopies::matchAndRewrite` :90-151 (the pair fuses to
+ONE copy reading the inner copy's input into the outer copy's
+buffer; the dead inner copy + its alloc die when unused) +
+`safeRunOnFunc` :167-174 (the greedy fixpoint). 2 unit tests.
+
+**(2) THE MD5 NO-OP PROOF — the owner list CORRECTED**: the fresh
+two-section reference probe (ds31-fdc-sections.ir, 2.8 GB, filter
+`OptimizeConcatViewCopies|FuseDDRCopiesIntoConcats` ORDER=AFTER; the
+compile itself died at vclExecutableCreate std::bad_alloc under the
+6-GB ulimit — the dump had already streamed, both sections intact)
+censuses **Copy 18092 / ConcatView 535 / SubView 9906 / alloc 19022
+at BOTH exits** — and the SECTION BODIES of ds28-osc-after (BT14
+OptimizeCopies.AFTER), ds31-cvc-after (BT15 OptimizeConcatViewCopies
+.AFTER) and ds31-fdc-after (BT16 FuseDDRCopiesIntoConcats.AFTER) are
+**md5-IDENTICAL (30c3c2b1…)**: on the reference's own LLM graph,
+BOTH members are byte-identical NO-OPS. The (j.34)/(j.35) owner
+attribution is REFUTED for two of the five members —
+OptimizeConcatViewCopies (6752 l) and FuseDDRCopiesIntoConcats (176
+l) cannot own the task.dma.0.0 divergence. OUR walk: [BT 16] PASS
+with ZERO census delta (78669 -> 78669) — the same no-op, the blob
+UNCHANGED at 1532206160 B / 22 sections (the whole gate re-ran green
+without touching a single assertion). BT15 (OptimizeConcatViewCopies)
+stays a loud gap but is now PROVABLY benign — the classification
+candidate for the next mile.
+
+**(3) THE REAL -1708 OWNER — OUR OWN OptimizeParallelCopies GAP**
+(found by the same dumps): the reference's copy counts run 18092
+(BT14) = 18092 (BT15) = 18092 (BT16) -> **16384 (BT17,
+OptimizeParallelCopies: −1708 copies AND −1708 allocs)** -> 16020
+(BT18). OUR BT17 removes only **−28** (18092 -> 18064): our
+translation's recorded gaps are live on the LLM — the prime suspect
+is the **SubView-parent arm (:441-452, isSubViewFusable +
+isBeneficialToKeepCopy)**, recorded as a hard decline in the zdec10
+session ("no corpus copy at this position has a SubView-defined
+input" — the LLM's sliced/tiled weights DO), with the SwKernel-arm
+decline (:398-402) the second candidate. This −1676-copy residual is
+now the LARGEST known copy-class gap ahead of OptimizeDMACopies.
+
+**GATES**: ds_shave_exit_gate --ignored PASS 409 s (BT16 PASS +
+zero-delta + the blob/ledger assertions all unchanged); cargo test
+--release **1279/0** (+2); fmt clean; `zeolite blob` sha256
+795525b2…c96 EXACT (unchanged from (j.36)); every cargo through
+build-sem.sh, the probe + walks through mem-gate/heavy-run.
+
+**THE NEXT-MILE ENTRY POINTS (mile-32, re-ranked by (2)+(3))**:
+1. **OptimizeParallelCopies' SubView-parent arm** (:441-452 — the
+   −1676-copy gap, the new LARGEST owner; isSubViewFusable +
+   isBeneficialToKeepCopy translated against the LLM's form).
+2. **OptimizeDMACopies** (BT13, 2703 l) + **WrapWithPermuteAsNNDMA**
+   (1992 l) — the surviving copy-class owners after the refutations.
+3. **OptimizeConcatViewCopies (BT15)** — md5-proven no-op in the
+   reference; close it as a classification (no-op-proven on the LLM)
+   or translate for parity — it cannot shrink the ledger either way.
+4. The weights-table loud gaps (unchanged) + the spill-composition
+   watch ((j.36)(3)).
