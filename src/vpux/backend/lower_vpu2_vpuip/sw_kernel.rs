@@ -331,82 +331,17 @@ pub fn get_kernel_info(ctx: &IrContext, op: OpId) -> Result<KernelInfo, PassErro
         }
         // :1928-1932 — ConvertOp: NO kernel attrs; the entry is
         // getKernelImpl's (sw_kernel.cpp:926-985) and the layer name is
-        // "convert"
+        // "convert". NOTE: the reference's isConfigSupported
+        // (:800-880, the supportedModes table) is DEAD CODE upstream —
+        // defined, never called (grep: zero call sites); the LLM
+        // graph's i64->boolean attention-mask Convert bufferizes as
+        // the generic convert kernel (dump-pinned: ds27-bufferize.ir
+        // counts 118 builtin_Convert kernels). MILE-27: the gate this
+        // case carried (rejected i64->boolean) was our own
+        // over-translation — removed.
         ("VPU", "Convert") => {
             let in_ty = ctx.value_type(ctx.op(op).operands[0]).elem_type;
             let out_ty = ctx.value_type(ctx.op(op).results[0]).elem_type;
-            // isConfigSupported (:800-880) — the supportedModes table
-            // over the substrate ElemType universe (the NN_* types with
-            // no substrate member — BF8/HF8/NF4/U4/F8 — are
-            // unreachable)
-            let supported = matches!(
-                (in_ty, out_ty),
-                (ElemType::F16, ElemType::F32)
-                    | (ElemType::F32, ElemType::F16)
-                    | (ElemType::I4, ElemType::F16)
-                    | (ElemType::F16, ElemType::I32)
-                    | (ElemType::I32, ElemType::F16)
-                    | (ElemType::U8, ElemType::F16)
-                    | (ElemType::I8, ElemType::F16)
-                    | (ElemType::I32, ElemType::F32)
-                    | (ElemType::I8, ElemType::I32)
-                    | (ElemType::U8, ElemType::I32)
-                    | (ElemType::U8, ElemType::U32)
-                    | (ElemType::I8, ElemType::U32)
-                    | (ElemType::F16, ElemType::U8)
-                    | (ElemType::U8, ElemType::F32)
-                    | (ElemType::F32, ElemType::U32)
-                    | (ElemType::F16, ElemType::U32)
-                    | (ElemType::U32, ElemType::U8)
-                    | (ElemType::U32, ElemType::I8)
-                    | (ElemType::U32, ElemType::I32)
-                    | (ElemType::U32, ElemType::F16)
-                    | (ElemType::U32, ElemType::F32)
-                    | (ElemType::U32, ElemType::I64)
-                    | (ElemType::I8, ElemType::F32)
-                    | (ElemType::I32, ElemType::U8)
-                    | (ElemType::I32, ElemType::I8)
-                    | (ElemType::I32, ElemType::U64)
-                    | (ElemType::I32, ElemType::I64)
-                    | (ElemType::F16, ElemType::I8)
-                    | (ElemType::F32, ElemType::U8)
-                    | (ElemType::F32, ElemType::I8)
-                    | (ElemType::F32, ElemType::I32)
-                    | (ElemType::U16, ElemType::F16)
-                    | (ElemType::F16, ElemType::U16)
-                    | (ElemType::I8, ElemType::I64)
-                    | (ElemType::F16, ElemType::I64)
-                    | (ElemType::F32, ElemType::I64)
-                    | (ElemType::U8, ElemType::I64)
-                    | (ElemType::I64, ElemType::I8)
-                    | (ElemType::I64, ElemType::F32)
-                    | (ElemType::I64, ElemType::U8)
-                    | (ElemType::I64, ElemType::U32)
-                    | (ElemType::I64, ElemType::F16)
-                    | (ElemType::I64, ElemType::I32)
-                    | (ElemType::U64, ElemType::U32)
-                    | (ElemType::U32, ElemType::U64)
-                    | (ElemType::I4, ElemType::I8)
-                    | (ElemType::BF16, ElemType::F16)
-                    | (ElemType::I64, ElemType::F64)
-                    | (ElemType::F64, ElemType::I64)
-                    | (ElemType::I8, ElemType::U8)
-                    | (ElemType::U8, ElemType::I8)
-                    | (ElemType::F64, ElemType::F16)
-                    | (ElemType::F16, ElemType::F64)
-                    | (ElemType::I16, ElemType::F16)
-                    | (ElemType::F16, ElemType::I16)
-            );
-            if !supported {
-                return Err(PassError {
-                    pass: PASS,
-                    message: format!(
-                        "Unsupported ConvertOp configuration: {} -> {} (sw_kernel.cpp:880)",
-                        in_ty.name(),
-                        out_ty.name()
-                    ),
-                });
-            }
             // getKernelImpl's 40XX arm (:926-985): f16->f32
             // convert_p00; <=1-byte -> f16 convert_p01; the fp64 pairs
             // convert_p02; else the generic "convert"
@@ -893,6 +828,213 @@ pub fn get_kernel_info(ctx: &IrContext, op: OpId) -> Result<KernelInfo, PassErro
                 },
             ))
         }
+        // :3196-3210 + getKernelImpl :1068-1082 — VPU.RMSOp:
+        // {epsilonAttr, epsModeAttr}, the impl pair from getKernelImpl,
+        // the layer name "rms_norm". MILE-27 (the LLM graph's 57 RMS
+        // ops — the bufferization boundary's first stop).
+        ("VPU", "RMS") => {
+            let input = ctx.op(op).operands[0];
+            let i_ty = ctx.value(input).ty.clone();
+            // VPUX_THROW_UNLESS(iType.getRank() <= 4, "Supporting only
+            // 3D and 4D input")
+            if i_ty.shape.rank() > 4 {
+                return Err(PassError {
+                    pass: PASS,
+                    message: format!(
+                        "Supporting only 3D and 4D input, got {} (sw_kernel.cpp:3199)",
+                        i_ty.shape.rank()
+                    ),
+                });
+            }
+            // op.getEpsAttr() — the F64Attr carried verbatim
+            let eps = ctx.get_attr(op, "eps").cloned().ok_or_else(|| PassError {
+                pass: PASS,
+                message: format!("VPU.RMS at '{loc:?}' has no eps attr (sw_kernel.cpp:3201)"),
+            })?;
+            // static_cast<int64_t>(op.getEpsModeAttr().getValue()) — the
+            // IE.EpsMode enum (IE/attributes.td:76-81: ADD=0, MAX=1,
+            // CONDITIONAL_EPS=2, ADD_SUM=3, MAX_SUM=4,
+            // CONDITIONAL_EPS_SUM=5); the substrate attr rides as the
+            // Opaque "#IE.eps_mode<SYM>" spelling (fuse_rms_norm's
+            // createRMSOp convention)
+            let eps_mode = match ctx.get_attr(op, "epsMode") {
+                Some(Attribute::Opaque(s)) | Some(Attribute::Str(s)) => {
+                    let sym = s.trim_start_matches("#IE.eps_mode<").trim_end_matches('>');
+                    match sym {
+                        "ADD" => 0,
+                        "MAX" => 1,
+                        "CONDITIONAL_EPS" => 2,
+                        "ADD_SUM" => 3,
+                        "MAX_SUM" => 4,
+                        "CONDITIONAL_EPS_SUM" => 5,
+                        other => {
+                            return Err(PassError {
+                                pass: PASS,
+                                message: format!(
+                                    "VPU.RMS at '{loc:?}' carries an unrecognized epsMode \
+                                     form ({other}) — the IE.EpsMode enum value does not \
+                                     resolve (sw_kernel.cpp:3203)"
+                                ),
+                            })
+                        }
+                    }
+                }
+                _ => {
+                    return Err(PassError {
+                        pass: PASS,
+                        message: format!(
+                            "VPU.RMS at '{loc:?}' has no parsable epsMode attr (sw_kernel.cpp:3203)"
+                        ),
+                    })
+                }
+            };
+            // getKernelImpl :1068-1082 — the arch is NPU40XX (this
+            // substrate's only target) and the substrate NdType is
+            // always static, so the arm reduces to: F16 input in NCHW
+            // with W in {64,128,256} → rms_norm_p00. DUMP-PINNED on the
+            // LLM graph: every RMS input is [1,1,1,1536] f16 — W=1536
+            // ∉ the set, so all 57 take the plain rms_norm pair
+            // (ds27-bufferize.ir's @builtin_RMS carries kernel_entry
+            // "rms_norm")
+            let shape = i_ty.shape.raw();
+            let w = shape.get(3).copied().unwrap_or(0);
+            let (entry, src) = if i_ty.elem_type == ElemType::F16
+                && i_ty.order == crate::vpux::ir::DimsOrder::NCHW
+                && matches!(w, 64 | 128 | 256)
+            {
+                ("rms_norm_p00", "rms_norm_p00.cpp")
+            } else {
+                ("rms_norm", "rms_norm.cpp")
+            };
+            Ok(KernelInfo::with_entry_src_layer(
+                vec![
+                    eps,
+                    Attribute::Int {
+                        value: eps_mode,
+                        width: 64,
+                    },
+                ],
+                entry,
+                src,
+                "rms_norm",
+            ))
+        }
+        // :1803-1810 + getKernelImpl :1113-1158 — VPU.BitwiseAndOp: no
+        // attrs, the impl pair from getBitwiseKernelImpl (the broadcast
+        // shape check), the layer name "eltwise_bitwise_and"
+        ("VPU", "BitwiseAnd") => {
+            // getBitwiseKernelImpl :1140-1158 — differing input shapes
+            // with a NON-INNER broadcast dim select the p00 variant
+            let i1 = ctx.op(op).operands[0];
+            let i2 = ctx.op(op).operands[1];
+            let out = ctx.op(op).results[0];
+            let s1 = ctx.value(i1).ty.shape.raw().to_vec();
+            let s2 = ctx.value(i2).ty.shape.raw().to_vec();
+            // IE::getDiffInOutSizeDims (slice_utils.cpp:14-26): the
+            // dims where the sizes differ
+            let mut has_non_inner_broadcast = false;
+            if s1 != s2 && s1.len() == s2.len() {
+                for d in 0..s1.len() {
+                    if s1[d] == s2[d] {
+                        continue;
+                    }
+                    let is_broadcast_dim = (s1[d] == 1 && s2[d] > 1) || (s2[d] == 1 && s1[d] > 1);
+                    if is_broadcast_dim && compute_reverse_mem_dim(ctx, out, d as i64) != 0 {
+                        has_non_inner_broadcast = true;
+                    }
+                }
+            }
+            // BitwiseKernelNames<BitwiseAndOp> (:1116-1121)
+            let (entry, src) = if has_non_inner_broadcast {
+                ("eltwise_bitwise_and_p00", "eltwise_bitwise_and_p00.cpp")
+            } else {
+                ("eltwise_bitwise_and", "eltwise_bitwise_and.cpp")
+            };
+            Ok(KernelInfo::with_entry_src_layer(
+                Vec::new(),
+                entry,
+                src,
+                "eltwise_bitwise_and",
+            ))
+        }
+        // :2585-2587 — VPU.SinOp: no attrs, entry "activation_sin"
+        ("VPU", "Sin") => Ok(KernelInfo::with_entry(vec![], "activation_sin")),
+        // :2588-2590 — VPU.CosOp: no attrs, entry "activation_cos"
+        ("VPU", "Cos") => Ok(KernelInfo::with_entry(vec![], "activation_cos")),
+        // :2603-2608 — VPU.TileOp: {repeats_size, repeatsValues}, the
+        // entry "tile". Substrate judgment: the repeats ride as
+        // `repeats_value` (the convert_broadcast_to_tile spelling —
+        // the SDPA mask_add broadcast's product) or the td spelling
+        // `repeats_values` — the two spellings of the same I64ArrayAttr
+        ("VPU", "Tile") => {
+            let repeats = ctx
+                .get_attr(op, "repeats_value")
+                .or_else(|| ctx.get_attr(op, "repeats_values"))
+                .and_then(|a| a.as_int_array())
+                .map(|a| a.to_vec())
+                .ok_or_else(|| PassError {
+                    pass: PASS,
+                    message: format!(
+                        "VPU.Tile at '{loc:?}' has no repeats attr (sw_kernel.cpp:2604)"
+                    ),
+                })?;
+            let repeats_size = repeats.len() as i64;
+            Ok(KernelInfo::with_entry(
+                vec![
+                    Attribute::Int {
+                        value: repeats_size,
+                        width: 64,
+                    },
+                    Attribute::IntArray(repeats),
+                ],
+                "tile",
+            ))
+        }
+        // CASE_REDUCE (VPU::ReduceSumOp, "reduce_sum") :1171-1186 +
+        // :2577 — {keepDims, axesValueSize, axesValue} with each axis
+        // mapped through computeReverseMemDim
+        ("VPU", "ReduceSum") => {
+            const MAX_AXES_DIMS: usize = 4; // sw_kernel.cpp:58
+            let keep_dims = ctx.get_attr(op, "keep_dims").is_some() as i64;
+            let mut axes = ctx
+                .get_attr(op, "axes_value")
+                .and_then(|a| a.as_int_array())
+                .map(|a| a.to_vec())
+                .ok_or_else(|| PassError {
+                    pass: PASS,
+                    message: format!(
+                        "VPU.ReduceSum at '{loc:?}' has no axes_value attr (sw_kernel.cpp:1174)"
+                    ),
+                })?;
+            if axes.len() > MAX_AXES_DIMS {
+                return Err(PassError {
+                    pass: PASS,
+                    message: format!(
+                        "Axes size {} bigger than max axis size {MAX_AXES_DIMS} (sw_kernel.cpp:1176)",
+                        axes.len()
+                    ),
+                });
+            }
+            let input = ctx.op(op).operands[0];
+            for a in axes.iter_mut() {
+                *a = compute_reverse_mem_dim(ctx, input, *a);
+            }
+            let axes_value_size = axes.len() as i64;
+            Ok(KernelInfo::with_entry(
+                vec![
+                    Attribute::Int {
+                        value: keep_dims,
+                        width: 64,
+                    },
+                    Attribute::Int {
+                        value: axes_value_size,
+                        width: 64,
+                    },
+                    Attribute::IntArray(axes),
+                ],
+                "reduce_sum",
+            ))
+        }
         other => Err(PassError {
             pass: PASS,
             message: format!(
@@ -1120,6 +1262,10 @@ fn create_builtin_function(
         arg_spellings.push(match a {
             Attribute::Int { .. } => "i32".into(),
             Attribute::IntArray(_) => "i64[]".into(),
+            // the F64Attr's TypedAttr type (the RMS epsilon — the
+            // reference's func type spells it f64, ds27-bufferize.ir's
+            // @builtin_RMS(..., f64, i64))
+            Attribute::Float(_) => "f64".into(),
             _ => "none".into(),
         });
     }
@@ -1381,4 +1527,218 @@ pub fn bufferize_sw_layer_op(
     }
     ctx.erase_op(op);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vpux::ir::types::{DimsOrder, ElemType, MemoryKind, NdType, Shape};
+    use crate::vpux::ir::{OpBuilder, OpName};
+
+    fn f16(shape: Vec<i64>, order: DimsOrder) -> NdType {
+        NdType::new(Shape(shape), order, ElemType::F16, MemoryKind::DDR)
+    }
+
+    fn i8(shape: Vec<i64>, order: DimsOrder) -> NdType {
+        NdType::new(Shape(shape), order, ElemType::I8, MemoryKind::DDR)
+    }
+
+    fn build_func(ctx: &mut IrContext) -> crate::vpux::ir::BlockId {
+        let mb = ctx.module_block();
+        let mut b = OpBuilder::new(ctx);
+        let (_f, body) = b.create_with_body(OpName::new("func", "func"), vec![], vec![], mb);
+        body
+    }
+
+    /// sw_kernel.cpp:3196-3210 + getKernelImpl :1068-1082 — the LLM
+    /// form: [1,1,1,1536] f16 NCHW (W=1536 ∉ {64,128,256}) takes the
+    /// plain rms_norm pair; the args are [eps, epsMode=ADD(0)].
+    #[test]
+    fn rms_kernel_info_the_llm_form() {
+        let mut ctx = IrContext::default();
+        let body = build_func(&mut ctx);
+        let arg = ctx.add_block_arg(body, f16(vec![1, 1, 1, 1536], DimsOrder::NCHW));
+        let gamma = ctx.add_block_arg(body, f16(vec![1536], DimsOrder::C));
+        let mut b = OpBuilder::new(&mut ctx);
+        let rms = b.create(
+            OpName::new("VPU", "RMS"),
+            vec![arg, gamma],
+            vec![f16(vec![1, 1, 1, 1536], DimsOrder::NCHW)],
+            body,
+        );
+        b.ctx()
+            .set_attr(rms, "eps", crate::vpux::ir::Attribute::Float(1e-6));
+        b.ctx().set_attr(
+            rms,
+            "epsMode",
+            crate::vpux::ir::Attribute::Opaque("#IE.eps_mode<ADD>".into()),
+        );
+        let info = get_kernel_info(&ctx, rms).unwrap();
+        assert_eq!(info.entry_name, "rms_norm");
+        assert_eq!(info.source_file_name, "rms_norm.cpp");
+        assert_eq!(info.layer_name, "rms_norm");
+        assert_eq!(info.args.len(), 2);
+        assert_eq!(
+            info.args[0],
+            crate::vpux::ir::Attribute::Float(1e-6),
+            "the epsilon attr carried verbatim"
+        );
+        assert_eq!(
+            info.args[1],
+            crate::vpux::ir::Attribute::Int {
+                value: 0,
+                width: 64
+            },
+            "epsMode ADD = 0 (IE/attributes.td:76)"
+        );
+    }
+
+    /// getKernelImpl :1075-1080 — F16 + NCHW + W in {64,128,256}
+    /// selects rms_norm_p00 (not fired on the LLM graph — W=1536).
+    #[test]
+    fn rms_kernel_info_the_p00_arm() {
+        let mut ctx = IrContext::default();
+        let body = build_func(&mut ctx);
+        let arg = ctx.add_block_arg(body, f16(vec![1, 8, 1, 128], DimsOrder::NCHW));
+        let gamma = ctx.add_block_arg(body, f16(vec![128], DimsOrder::C));
+        let mut b = OpBuilder::new(&mut ctx);
+        let rms = b.create(
+            OpName::new("VPU", "RMS"),
+            vec![arg, gamma],
+            vec![f16(vec![1, 8, 1, 128], DimsOrder::NCHW)],
+            body,
+        );
+        b.ctx()
+            .set_attr(rms, "eps", crate::vpux::ir::Attribute::Float(1e-6));
+        b.ctx().set_attr(
+            rms,
+            "epsMode",
+            crate::vpux::ir::Attribute::Opaque("#IE.eps_mode<ADD>".into()),
+        );
+        let info = get_kernel_info(&ctx, rms).unwrap();
+        assert_eq!(info.entry_name, "rms_norm_p00");
+        assert_eq!(info.source_file_name, "rms_norm_p00.cpp");
+    }
+
+    /// getBitwiseKernelImpl :1140-1158 — the LLM form: [1,1,1,1] vs
+    /// [1,1,1,1152] with the broadcast on the INNERMOST dim takes the
+    /// plain eltwise_bitwise_and pair.
+    #[test]
+    fn bitwise_and_kernel_info_the_llm_form() {
+        let mut ctx = IrContext::default();
+        let body = build_func(&mut ctx);
+        let i1 = ctx.add_block_arg(body, i8(vec![1, 1, 1, 1], DimsOrder::NCHW));
+        let i2 = ctx.add_block_arg(body, i8(vec![1, 1, 1, 1152], DimsOrder::NCHW));
+        let mut b = OpBuilder::new(&mut ctx);
+        let and = b.create(
+            OpName::new("VPU", "BitwiseAnd"),
+            vec![i1, i2],
+            vec![i8(vec![1, 1, 1, 1152], DimsOrder::NCHW)],
+            body,
+        );
+        let info = get_kernel_info(&ctx, and).unwrap();
+        assert_eq!(info.entry_name, "eltwise_bitwise_and");
+        assert_eq!(info.source_file_name, "eltwise_bitwise_and.cpp");
+        assert_eq!(info.layer_name, "eltwise_bitwise_and");
+        assert!(info.args.is_empty());
+    }
+
+    /// Sin/Cos (:2585-2590), Tile (:2603-2608 — the repeats_value
+    /// substrate spelling), ReduceSum (CASE_REDUCE :1171-1186 — the
+    /// axes mapped through computeReverseMemDim).
+    #[test]
+    fn sin_cos_tile_reduce_sum_kernel_info() {
+        let mut ctx = IrContext::default();
+        let body = build_func(&mut ctx);
+        let arg = ctx.add_block_arg(body, f16(vec![1, 1, 1, 128], DimsOrder::NCHW));
+        let mut b = OpBuilder::new(&mut ctx);
+        let sin = b.create(
+            OpName::new("VPU", "Sin"),
+            vec![arg],
+            vec![f16(vec![1, 1, 1, 128], DimsOrder::NCHW)],
+            body,
+        );
+        let info = get_kernel_info(b.ctx(), sin).unwrap();
+        assert_eq!(info.entry_name, "activation_sin");
+        assert_eq!(info.layer_name, "activation_sin");
+        assert_eq!(info.source_file_name, "activation_sin.cpp");
+
+        let cos = b.create(
+            OpName::new("VPU", "Cos"),
+            vec![arg],
+            vec![f16(vec![1, 1, 1, 128], DimsOrder::NCHW)],
+            body,
+        );
+        let info = get_kernel_info(b.ctx(), cos).unwrap();
+        assert_eq!(info.entry_name, "activation_cos");
+
+        // Tile: input [1,1,1,1152] -> [1,12,1,1152] with repeats
+        // [1,12,1,1] (the SDPA mask_add broadcast's product)
+        let mut b = OpBuilder::new(&mut ctx);
+        let tile = b.create(
+            OpName::new("VPU", "Tile"),
+            vec![arg],
+            vec![f16(vec![1, 12, 1, 1152], DimsOrder::NCHW)],
+            body,
+        );
+        b.ctx().set_attr(
+            tile,
+            "repeats_value",
+            crate::vpux::ir::Attribute::IntArray(vec![1, 12, 1, 1]),
+        );
+        let info = get_kernel_info(b.ctx(), tile).unwrap();
+        assert_eq!(info.entry_name, "tile");
+        assert_eq!(
+            info.args[0],
+            crate::vpux::ir::Attribute::Int {
+                value: 4,
+                width: 64
+            },
+            "repeats_size = 4"
+        );
+        assert_eq!(
+            info.args[1],
+            crate::vpux::ir::Attribute::IntArray(vec![1, 12, 1, 1])
+        );
+
+        // ReduceSum over axis 2 of an NCHW input: computeReverseMemDim
+        // (logical 2 = H = mem position 2 of NCHW) -> 4-1-2 = 1
+        let mut b = OpBuilder::new(&mut ctx);
+        let rs = b.create(
+            OpName::new("VPU", "ReduceSum"),
+            vec![arg],
+            vec![f16(vec![1, 1, 1, 128], DimsOrder::NCHW)],
+            body,
+        );
+        b.ctx()
+            .set_attr(rs, "keep_dims", crate::vpux::ir::Attribute::Bool(true));
+        b.ctx().set_attr(
+            rs,
+            "axes_value",
+            crate::vpux::ir::Attribute::IntArray(vec![2]),
+        );
+        let info = get_kernel_info(b.ctx(), rs).unwrap();
+        assert_eq!(info.entry_name, "reduce_sum");
+        assert_eq!(
+            info.args[0],
+            crate::vpux::ir::Attribute::Int {
+                value: 1,
+                width: 64
+            },
+            "keepDims"
+        );
+        assert_eq!(
+            info.args[1],
+            crate::vpux::ir::Attribute::Int {
+                value: 1,
+                width: 64
+            },
+            "axesValueSize"
+        );
+        assert_eq!(
+            info.args[2],
+            crate::vpux::ir::Attribute::IntArray(vec![1]),
+            "the reverse-mem-dim mapped axis"
+        );
+    }
 }

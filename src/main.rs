@@ -3384,6 +3384,135 @@ fn main() {
                                 );
                             }
                         }
+                        // MILE-27: ZEOLITE_DSIE_BUFFERIZE=1 — the
+                        // bufferization boundary leg: the DefaultHW-exit
+                        // state (the ninth boundary) driven into
+                        // OneShotBufferizeVPU2VPUIP (the first backend
+                        // member past the DefaultHW exit). The stop
+                        // prints with the stopping op's full form (the
+                        // attrs + the operand/result shapes — the
+                        // next-stop owner table); the crossing gates
+                        // the exit census against
+                        // ZEOLITE_DSIE_BUFFERIZE_EXIT_CENSUS (the
+                        // reference's own OneShotBufferize.AFTER
+                        // census — the TENTH boundary).
+                        if std::env::var("ZEOLITE_DSIE_BUFFERIZE").is_ok() {
+                            use zeolite::vpux::backend::lower_vpu2_vpuip::OneShotBufferizeVPU2VPUIPPass;
+                            let pre: u32 = census(&ctx).values().sum();
+                            match OneShotBufferizeVPU2VPUIPPass.run(&mut ctx, &pc) {
+                                Ok(()) => {
+                                    let exit = census(&ctx);
+                                    let total: u32 = exit.values().sum();
+                                    println!(
+                                        "vpux-dsie: BUFFERIZE CROSSED ({pre} -> {total} ops) — \
+                                         the boundary is OPEN to the next VPUIP member"
+                                    );
+                                    let mut rows: Vec<(String, u32)> = exit.into_iter().collect();
+                                    rows.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+                                    for (t, n) in &rows {
+                                        println!("vpux-dsie:   {t:<34} {n}");
+                                    }
+                                    if let Ok(exit_ref) =
+                                        std::env::var("ZEOLITE_DSIE_BUFFERIZE_EXIT_CENSUS")
+                                    {
+                                        let mut refc: std::collections::BTreeMap<String, u32> =
+                                            std::collections::BTreeMap::new();
+                                        for line in std::fs::read_to_string(&exit_ref)
+                                            .unwrap_or_default()
+                                            .lines()
+                                        {
+                                            let mut it = line.split('\t');
+                                            if let (Some(t), Some(n)) = (it.next(), it.next()) {
+                                                if t.trim() == "TOTAL" {
+                                                    continue;
+                                                }
+                                                if let Ok(v) = n.trim().parse() {
+                                                    refc.insert(t.trim().to_string(), v);
+                                                }
+                                            }
+                                        }
+                                        let ref_total: u32 = refc.values().sum();
+                                        let ours: std::collections::BTreeMap<String, u32> =
+                                            rows.iter().cloned().collect();
+                                        let mut types: std::collections::BTreeSet<String> =
+                                            ours.keys().chain(refc.keys()).cloned().collect();
+                                        let mut diffs = 0usize;
+                                        for t in types {
+                                            let (a, c) = (
+                                                ours.get(&t).copied().unwrap_or(0),
+                                                refc.get(&t).copied().unwrap_or(0),
+                                            );
+                                            if a != c {
+                                                println!(
+                                                    "vpux-dsie:   {t:<34} ours {a:>5}  ref {c:>5}  delta {:+}",
+                                                    a as i64 - c as i64
+                                                );
+                                                diffs += 1;
+                                            }
+                                        }
+                                        if diffs == 0 && total == ref_total {
+                                            println!(
+                                                "vpux-dsie: BUFFERIZE-EXIT CENSUS GATE PASS ({total} ops — the TENTH BOUNDARY: the bufferization exit == the reference's own OneShotBufferize.AFTER census)"
+                                            );
+                                        } else {
+                                            println!(
+                                                "vpux-dsie: BUFFERIZE-EXIT CENSUS GATE OPEN ({diffs} type diffs, ours {total} vs ref {ref_total})"
+                                            );
+                                        }
+                                    }
+                                }
+                                Err(err) => {
+                                    println!(
+                                        "vpux-dsie: BUFFERIZE STOP on the {pre}-op \
+                                         DefaultHW-exit state: [{}] {}",
+                                        err.pass, err.message
+                                    );
+                                    // the stopping op's form: the first op
+                                    // of the named dialect.op, its attrs +
+                                    // the operand/result types (the owner
+                                    // table for the pattern translation)
+                                    let want = err
+                                        .message
+                                        .split(" at ")
+                                        .next()
+                                        .and_then(|head| head.trim().strip_prefix("VPU."))
+                                        .map(|s| s.to_string());
+                                    if let Some(op_name) = want {
+                                        for op in ctx.walk_block(ctx.module_block()) {
+                                            let n = ctx.op(op).name.clone();
+                                            if n.dialect != "VPU" || n.op != op_name {
+                                                continue;
+                                            }
+                                            println!("vpux-dsie: BUFFERIZE STOP FORM {n}:");
+                                            for (k, v) in &ctx.op(op).attrs {
+                                                println!("vpux-dsie:   attr {k} = {v:?}");
+                                            }
+                                            for (i, &vin) in ctx.op(op).operands.iter().enumerate()
+                                            {
+                                                let t = ctx.value(vin).ty.clone();
+                                                println!(
+                                                    "vpux-dsie:   operand {i}: {:?} {} {:?}",
+                                                    t.shape.raw(),
+                                                    t.order.canonical_name(),
+                                                    t.elem_type
+                                                );
+                                            }
+                                            for (i, &vout) in ctx.op(op).results.iter().enumerate()
+                                            {
+                                                let t = ctx.value(vout).ty.clone();
+                                                println!(
+                                                    "vpux-dsie:   result {i}: {:?} {} {:?}",
+                                                    t.shape.raw(),
+                                                    t.order.canonical_name(),
+                                                    t.elem_type
+                                                );
+                                            }
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }

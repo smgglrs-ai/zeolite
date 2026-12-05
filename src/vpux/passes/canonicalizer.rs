@@ -201,6 +201,7 @@ pub(crate) fn try_fold(ctx: &mut IrContext, op: OpId) -> Result<bool, String> {
         VpuShapeCast,
         QuantizeCast,
         LayoutCast,
+        IeSwish,
         VpuCopy,
         Other,
     }
@@ -232,6 +233,14 @@ pub(crate) fn try_fold(ctx: &mut IrContext, op: OpId) -> Result<bool, String> {
             ("VPU", "ShapeCast") => FoldKind::VpuShapeCast,
             ("IE", "QuantizeCast") => FoldKind::QuantizeCast,
             ("IE", "LayoutCast") => FoldKind::LayoutCast,
+            // IE::SwishOp::getCanonicalizationPatterns — ConvertConstToAttr
+            // (IE/IR/ops/swish.cpp:39-67): a Swish without beta_value is
+            // re-created with the const-splat beta (or the 1.0 default)
+            // folded into the F64Attr. MILE-27: the LLM graph's 28 silu
+            // Swishes carry neither beta input nor attr — the pattern
+            // stamps beta_value = 1.0 (the dump pin: every builtin_Swish
+            // run carries attrs = [1.000000e+00], ds27-bufferize.ir)
+            ("IE", "Swish") => FoldKind::IeSwish,
             // VPU::CopyOp::fold (VPU/IR/ops/copy.cpp:155-161) — the
             // identity fold; the FuseCopies/EliminateCopyPairs
             // canonicalization patterns are registered in the pattern
@@ -652,6 +661,59 @@ pub(crate) fn try_fold(ctx: &mut IrContext, op: OpId) -> Result<bool, String> {
                 return Ok(true);
             }
             Ok(false)
+        }
+        // IE/IR/ops/swish.cpp:39-67 ConvertConstToAttr — a Swish whose
+        // beta_value attr is absent is re-created with the attr: the
+        // const-splat beta operand's value, or the 1.0 default. (The
+        // rewrite keeps the input operand and drops the beta operand —
+        // rewriter.replaceOpWithNewOp<IE::SwishOp>(type, input, nullptr,
+        // F64Attr(betaValue)).)
+        FoldKind::IeSwish => {
+            if ctx.get_attr(op, "beta_value").is_some() {
+                return Ok(false); // :42-44 — already stamped
+            }
+            let mut beta_value = 1.0f64; // :50
+            let operands = ctx.op(op).operands.clone();
+            if operands.len() > 1 {
+                // :52-58 — the beta operand must be a splat const
+                let Some(def) = ctx.defining_op(operands[1]) else {
+                    return Ok(false);
+                };
+                if ctx.op(def).name != OpName::new("const", "Declare") {
+                    return Ok(false);
+                }
+                let Some(crate::vpux::ir::Attribute::Bytes(content)) =
+                    ctx.get_attr(def, "content_bytes")
+                else {
+                    return Ok(false);
+                };
+                if content.len() != 4 {
+                    return Ok(false); // a non-splat (or non-f32) beta
+                                      // content — matchFailed
+                }
+                beta_value =
+                    f32::from_le_bytes([content[0], content[1], content[2], content[3]]) as f64;
+            }
+            let input = operands[0];
+            let out_ty = ctx.value(results[0]).ty.clone();
+            let loc = ctx.op(op).loc.clone();
+            let stamped = crate::vpux::ir::create_op_at(
+                ctx,
+                OpName::new("IE", "Swish"),
+                vec![input],
+                vec![out_ty],
+                loc,
+                InsertPos::Before(op),
+            );
+            ctx.set_attr(
+                stamped,
+                "beta_value",
+                crate::vpux::ir::Attribute::Float(beta_value),
+            );
+            let new_v = ctx.op(stamped).results[0];
+            ctx.replace_all_uses_with(results[0], new_v);
+            ctx.erase_op(op);
+            Ok(true)
         }
         FoldKind::QuantizeCast => {
             let input = ctx.op(op).operands[0];
@@ -7337,6 +7399,49 @@ mod mile21_tests {
         assert!(
             names.contains_key("VPU.PermuteCast") && !names.contains_key("VPU.MemPermute"),
             "expected the marshalling MP to fold to a PermuteCast, got {names:?}"
+        );
+    }
+
+    /// IE/IR/ops/swish.cpp:39-67 ConvertConstToAttr — a Swish without
+    /// beta_value is re-created with the 1.0 default stamped (MILE-27:
+    /// the LLM graph's 28 silu Swishes — the dump pin attrs =
+    /// [1.000000e+00]); the beta operand drops, the attr fires.
+    #[test]
+    fn swish_convert_const_to_attr_stamps_the_default() {
+        let mut ctx = IrContext::default();
+        let mb = ctx.module_block();
+        let mut b = OpBuilder::new(&mut ctx);
+        let (_f, body) = b.create_with_body(OpName::new("func", "func"), vec![], vec![], mb);
+        let arg = ctx.add_block_arg(body, f16(vec![1, 1, 1, 8960], DimsOrder::NCHW));
+        let mut b = OpBuilder::new(&mut ctx);
+        let sw = b.create(
+            OpName::new("IE", "Swish"),
+            vec![arg],
+            vec![f16(vec![1, 1, 1, 8960], DimsOrder::NCHW)],
+            body,
+        );
+        // NO beta_value attr — the silu import form
+        let swv = b.ctx().op(sw).results[0];
+        b.create(OpName::new("func", "return"), vec![swv], vec![], body);
+        CanonicalizerPass
+            .run(&mut ctx, &PassContext::default())
+            .unwrap();
+        let swishes: Vec<_> = ctx
+            .walk_block(body)
+            .into_iter()
+            .filter(|&o| ctx.op(o).name == OpName::new("IE", "Swish"))
+            .collect();
+        assert_eq!(swishes.len(), 1, "the rewrite replaces in place");
+        let stamped = swishes[0];
+        assert_eq!(
+            ctx.get_attr(stamped, "beta_value"),
+            Some(&Attribute::Float(1.0)),
+            "the 1.0 default stamped (swish.cpp:50)"
+        );
+        assert_eq!(
+            ctx.op(stamped).operands.len(),
+            1,
+            "the beta operand dropped (replaceOpWithNewOp input, nullptr, attr)"
         );
     }
 }
