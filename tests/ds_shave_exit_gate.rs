@@ -31,7 +31,11 @@
 //! pipeline's 5-D grouped arm, member 78 SHVOps +904) and the exit
 //! census == docs/data/census/ds26-dhw-exit.txt (the reference's own
 //! OutlineEntireMainContent-AFTER census, 41885 ops — THE NINTH
-//! BOUNDARY: the DefaultHW exit). Run with:
+//! BOUNDARY: the DefaultHW exit). MILE-27 adds THE TENTH BOUNDARY: the
+//! bufferization exit — the walk's exit state CROSSES
+//! OneShotBufferizeVPU2VPUIP and the exit census ==
+//! docs/data/census/ds27-bufferize-exit.txt (the reference's own
+//! OneShotBufferize.AFTER census, 91092 ops). Run with:
 //! `cargo test --test ds_shave_exit_gate --release -- --ignored`
 //! (skips when the DeepSeek genai golden is absent from the cache).
 
@@ -64,6 +68,7 @@ fn shave_exit_census_gate() {
     let ense_ref = manifest.join("docs/data/census/ds-ense2-entry.txt");
     let osc_ref = manifest.join("docs/data/census/ds25-osc-entry.txt");
     let dhw_exit_ref = manifest.join("docs/data/census/ds26-dhw-exit.txt");
+    let buf_exit_ref = manifest.join("docs/data/census/ds27-bufferize-exit.txt");
     for r in [
         &ie_ref,
         &nce_ref,
@@ -73,6 +78,7 @@ fn shave_exit_census_gate() {
         &ense_ref,
         &osc_ref,
         &dhw_exit_ref,
+        &buf_exit_ref,
     ] {
         assert!(
             r.is_file(),
@@ -94,6 +100,8 @@ fn shave_exit_census_gate() {
         .env("ZEOLITE_DSIE_DHW_CENSUS", &dhw_ref)
         .env("ZEOLITE_DSIE_DHW_WALK", "1")
         .env("ZEOLITE_DSIE_DHW_EXIT_CENSUS", &dhw_exit_ref)
+        .env("ZEOLITE_DSIE_BUFFERIZE", "1")
+        .env("ZEOLITE_DSIE_BUFFERIZE_EXIT_CENSUS", &buf_exit_ref)
         .output()
         .expect("spawn the dsie walk");
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -288,5 +296,29 @@ fn shave_exit_census_gate() {
          docs/data/census/ds26-dhw-exit.txt (the reference's own \
          OutlineEntireMainContent-AFTER census, 41885 ops: the ninth \
          boundary — every row exact)"
+    );
+    // MILE-27: THE TENTH BOUNDARY — the bufferization exit. The LLM
+    // graph's DefaultHW-exit state CROSSES OneShotBufferizeVPU2VPUIP
+    // (the first backend member): the SW-layer patterns for the LLM's
+    // own classes (RMS/BitwiseAnd/Sin/Cos/Tile/ReduceSum), the
+    // LayoutCast→PermuteCast-with-marker form, the NCE trio
+    // (AVEPOOL/DWCONV/MatMul), and the sparse-Copy grouping — every
+    // product census-exact vs the reference's own
+    // OneShotBufferize.AFTER dump (ds27-bufferize.ir, 91092 ops: the
+    // 85064 regex-visible rows + the 5675 region-nested DPUTasks +
+    // the 351 SwKernelRuns + the SWRuntime + the VPU.SW module).
+    assert!(
+        stdout.contains("BUFFERIZE CROSSED (41885 -> 91092 ops)"),
+        "the bufferization no longer CROSSES on the LLM graph — a \
+         bufferization pattern regressed (the SW classes / LayoutCast / \
+         the NCE trio / the sparse Copy arm)"
+    );
+    assert!(
+        stdout.contains("BUFFERIZE-EXIT CENSUS GATE PASS"),
+        "THE BUFFERIZE-EXIT CENSUS GATE IS OPEN — the bufferization \
+         exit census no longer matches \
+         docs/data/census/ds27-bufferize-exit.txt (the reference's own \
+         OneShotBufferize.AFTER census, 91092 ops: the tenth boundary — \
+         every row exact)"
     );
 }

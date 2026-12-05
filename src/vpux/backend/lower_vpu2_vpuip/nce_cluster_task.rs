@@ -64,7 +64,9 @@ const PASS: &str = "OneShotBufferizeVPU2VPUIP";
 
 /// NCETaskType (VPUIP/attributes.td:62-79).
 const TASK_CONV: i64 = 0;
+const TASK_DWCONV: i64 = 1;
 const TASK_MAXPOOL: i64 = 2;
+const TASK_AVEPOOL: i64 = 3;
 const TASK_ELTWISE: i64 = 4;
 
 /// VPU::NCEInvariant::VPU_CHANNEL_ALIGNMENT (nce_invariant.cpp) — the
@@ -713,6 +715,333 @@ pub fn bufferize_nce_eltwise(
             ctx.get_attr(op, "is_inplace"),
             Some(Attribute::Bool(true))
         )),
+        output_ty,
+    );
+    assert_no_workloads(ctx, op)?;
+    replace_with_task(ctx, op, task);
+    Ok(())
+}
+
+/// The KY/KX extraction — VPU::getKernelSize (nce_op_interfaces.hpp:
+/// 21-28) over the raw filter shape. Substrate judgment: the
+/// substrate's static_raw_filter_shape rides the FILTER TYPE's shape
+/// — the 4-D [OC, IC, KY, KX] form (the same read the corpus
+/// NCE.Convolution bufferizer makes, :483) or the 5-D grouped
+/// [G, OC, IC, KY, KX] (DimsGroups5D::Filter: G=0, OC=1, IC=2, KY=3,
+/// KX=4 — layers.hpp:254-258). The reference's own attr is OYXI
+/// ([OC, KY, KX, IC]); the dump-pinned products agree: the LLM's
+/// [48,16,1,1] dwconv and [2048,128,1,1] MatMul filters both yield
+/// kernel_size [1,1] (ds27-bufferize.ir).
+fn kernel_size_of(raw_filter_shape: &[i64]) -> (i64, i64) {
+    if raw_filter_shape.len() == 5 {
+        (raw_filter_shape[3], raw_filter_shape[4])
+    } else {
+        (raw_filter_shape[2], raw_filter_shape[3])
+    }
+}
+
+/// The static KY/KX read (the shared front of the NCEConvolution /
+/// NCEDepthConvolution / NCEMatMul bufferizers): the
+/// static_raw_filter_shape attr must be present and static
+/// (bufferize_vpu_nce_ops_interface.cpp:455-459 / :651-655 / :1173-1177).
+fn static_kernel_size(ctx: &IrContext, op: OpId) -> Result<(i64, i64), PassError> {
+    let shape = ctx
+        .get_attr(op, "static_raw_filter_shape")
+        .and_then(|a| a.as_int_array())
+        .map(|a| a.to_vec())
+        .ok_or_else(|| PassError {
+            pass: PASS,
+            message: format!(
+                "VPU.{} at '{:?}' has no static_raw_filter_shape — KY/KX must \
+                 be static during bufferization (bufferize_vpu_nce_ops_interface.cpp)",
+                ctx.op(op).name.op,
+                ctx.op(op).loc
+            ),
+        })?;
+    let (ky, kx) = kernel_size_of(&shape);
+    if ky < 0 || kx < 0 {
+        return Err(PassError {
+            pass: PASS,
+            message: format!(
+                "VPU.{} at '{:?}' requires static KY/KX during bufferization \
+                 (bufferize_vpu_nce_ops_interface.cpp)",
+                ctx.op(op).name.op,
+                ctx.op(op).loc
+            ),
+        });
+    }
+    Ok((ky, kx))
+}
+
+/// isSmallKernelOptimizationSupported (NPU40XX,
+/// small_kernel_optimization.cpp:14-19): every workload's output
+/// sizes[1] == 16 (VPU_CHANNEL_SIZE_FOR_L1OPT16) or == 32
+/// (VPU_CHANNEL_SIZE_FOR_L1OPT32). DUMP-PINNED on the LLM graph: ZERO
+/// tasks carry is_small_kernel_optimized (ds27-bufferize.ir — the
+/// AVEPOOL/DWCONV workloads' index-1 sizes are 2/12/1, never 16/32).
+fn is_small_kernel_optimization_supported(ctx: &IrContext, op: OpId) -> bool {
+    let Some(end) = ctx
+        .get_attr(op, "workload_out_end")
+        .and_then(|a| a.as_int_array())
+    else {
+        return false;
+    };
+    let start = ctx
+        .get_attr(op, "workload_out_start")
+        .and_then(|a| a.as_int_array());
+    end.chunks(3).enumerate().all(|(i, e)| {
+        let s = start
+            .as_ref()
+            .map(|s| s.chunks(3).nth(i).unwrap_or(&[0, 0, 0]))
+            .unwrap_or(&[0, 0, 0]);
+        // the workload's output SIZES (getConstOutputSizes — the
+        // inclusive end/start coordinates difference)
+        let ch = e.get(1).copied().unwrap_or(0) - s.get(1).copied().unwrap_or(0) + 1;
+        ch == 16 || ch == 32
+    })
+}
+
+/// bufferizeOp(VPU::NCEAveragePoolOp) (:579-635). MILE-27 — the LLM
+/// graph's 224 AVEPOOLs (the SDPA decomposition's attention-window
+/// pooling).
+pub fn bufferize_nce_average_pool(
+    ctx: &mut IrContext,
+    op: OpId,
+    _pc: &PassContext,
+) -> Result<(), PassError> {
+    // the operand contract (create_nce_average_pool's optional tail):
+    // [input] or [input, weightTableScale, weightTableBias]
+    let operands = ctx.op(op).operands.clone();
+    if operands.is_empty() || operands.len() > 3 {
+        return Err(PassError {
+            pass: PASS,
+            message: format!(
+                "VPU.NCE.AveragePool at '{:?}' carries {} operands — the form is \
+                 [input] or [input, weightTableScale, weightTableBias] \
+                 (bufferize_vpu_nce_ops_interface.cpp:603-611)",
+                ctx.op(op).loc,
+                operands.len()
+            ),
+        });
+    }
+    let weight_table_scale = operands.get(1).copied();
+    let weight_table_bias = operands.get(2).copied();
+    let output_buff = allocate_output_buffer(ctx, op);
+    if !superdense_predication_holds(ctx, op)? {
+        return Err(PassError {
+            pass: PASS,
+            message: format!(
+                "VPU.NCE.AveragePool at '{:?}': output cannot be sparse and \
+                 superdense at the same time (bufferize_vpu_nce_ops_interface.cpp:604-608)",
+                ctx.op(op).loc
+            ),
+        });
+    }
+    let kernel = ctx
+        .get_attr(op, "kernel_size")
+        .and_then(|a| a.as_int_array())
+        .map(|a| a.to_vec())
+        .unwrap_or_default();
+    let strides = ctx
+        .get_attr(op, "strides")
+        .and_then(|a| a.as_int_array())
+        .map(|a| a.to_vec())
+        .unwrap_or_default();
+    let pad = ctx
+        .get_attr(op, "pad")
+        .and_then(|a| a.as_int_array())
+        .map(|a| a.to_vec())
+        .unwrap_or_default();
+    let output_ty = ctx.value(ctx.op(op).results[0]).ty.clone();
+    let task = create_nce_cluster_task(
+        ctx,
+        op,
+        TaskOperands {
+            input: operands[0],
+            weights: None,
+            weights_sparsity_map: None,
+            weight_table: None,
+            weight_table_scale,
+            weight_table_bias,
+            weight_zero_points: None,
+            output_buff,
+        },
+        TASK_AVEPOOL,
+        KernelFrame {
+            kernel_size: Some(kernel),
+            kernel_strides: strides,
+            kernel_padding: pad,
+        },
+        ppe_attrs_of(ctx, op),
+        is_superdense_op(ctx, op)?,
+        None,
+        None,
+        None,
+        output_ty,
+    );
+    // params.smallKernelOptimization (:623) — the unit prop
+    if is_small_kernel_optimization_supported(ctx, op) {
+        ctx.set_attr(task, "is_small_kernel_optimized", Attribute::Bool(true));
+    }
+    assert_no_workloads(ctx, op)?;
+    replace_with_task(ctx, op, task);
+    Ok(())
+}
+
+/// bufferizeOp(VPU::NCEDepthConvolutionOp) (:637-706). MILE-27 — the
+/// LLM graph's 28 DWCONVs (the SDPA decomposition's depthwise
+/// attention "convolution").
+pub fn bufferize_nce_depth_convolution(
+    ctx: &mut IrContext,
+    op: OpId,
+    _pc: &PassContext,
+) -> Result<(), PassError> {
+    // the operand contract (create_nce_depth_convolution's optional
+    // tail): [input, filter] or [input, filter, weightsTable]
+    let operands = ctx.op(op).operands.clone();
+    if operands.len() < 2 || operands.len() > 3 {
+        return Err(PassError {
+            pass: PASS,
+            message: format!(
+                "VPU.NCE.DepthConvolution at '{:?}' carries {} operands — the \
+                 form is [input, filter] or [input, filter, weightsTable] \
+                 (bufferize_vpu_nce_ops_interface.cpp:683-691)",
+                ctx.op(op).loc,
+                operands.len()
+            ),
+        });
+    }
+    let (ky, kx) = static_kernel_size(ctx, op)?;
+    let output_buff = allocate_output_buffer(ctx, op);
+    if !superdense_predication_holds(ctx, op)? {
+        return Err(PassError {
+            pass: PASS,
+            message: format!(
+                "VPU.NCE.DepthConvolution at '{:?}': output cannot be sparse \
+                 and superdense at the same time (bufferize_vpu_nce_ops_interface.cpp:667-671)",
+                ctx.op(op).loc
+            ),
+        });
+    }
+    let strides = ctx
+        .get_attr(op, "strides")
+        .and_then(|a| a.as_int_array())
+        .map(|a| a.to_vec())
+        .unwrap_or_default();
+    let pad = ctx
+        .get_attr(op, "pad")
+        .and_then(|a| a.as_int_array())
+        .map(|a| a.to_vec())
+        .unwrap_or_default();
+    let output_ty = ctx.value(ctx.op(op).results[0]).ty.clone();
+    let (weights, weights_sparsity_map) = ungroup_sparse_weights(ctx, operands[1]);
+    let task = create_nce_cluster_task(
+        ctx,
+        op,
+        TaskOperands {
+            input: operands[0],
+            weights,
+            weights_sparsity_map,
+            weight_table: operands.get(2).copied(),
+            weight_table_scale: None,
+            weight_table_bias: None,
+            weight_zero_points: None,
+            output_buff,
+        },
+        TASK_DWCONV,
+        KernelFrame {
+            kernel_size: Some(vec![ky, kx]),
+            kernel_strides: strides,
+            kernel_padding: pad,
+        },
+        ppe_attrs_of(ctx, op),
+        is_superdense_op(ctx, op)?,
+        cm_sp_pattern_of(ctx, operands[0]),
+        None,
+        None,
+        output_ty,
+    );
+    if is_small_kernel_optimization_supported(ctx, op) {
+        ctx.set_attr(task, "is_small_kernel_optimized", Attribute::Bool(true));
+    }
+    assert_no_workloads(ctx, op)?;
+    replace_with_task(ctx, op, task);
+    Ok(())
+}
+
+/// bufferizeOp(VPU::NCEMatMulOp) (:1165-1224). MILE-27 — the LLM
+/// graph's 56 NCE.MatMuls (the q/k/v/o projections as FC convs).
+pub fn bufferize_nce_mat_mul(
+    ctx: &mut IrContext,
+    op: OpId,
+    _pc: &PassContext,
+) -> Result<(), PassError> {
+    // the operand contract (create_nce_matmul's optional tail, in
+    // order): [input, weights] + optional [weightsTable,
+    // weightTableScale, weightTableBias, weightZeroPoints]
+    let operands = ctx.op(op).operands.clone();
+    if operands.len() < 2 || operands.len() > 6 {
+        return Err(PassError {
+            pass: PASS,
+            message: format!(
+                "VPU.NCE.MatMul at '{:?}' carries {} operands — the form is \
+                 [input, weights] + optional [weightsTable, weightTableScale, \
+                 weightTableBias, weightZeroPoints] (bufferize_vpu_nce_ops_interface.cpp:1184-1194)",
+                ctx.op(op).loc,
+                operands.len()
+            ),
+        });
+    }
+    // :1173-1177 — static KY/KX over the DimsGroups5D filter shape
+    let (ky, kx) = static_kernel_size(ctx, op)?;
+    let output_buff = allocate_output_buffer(ctx, op);
+    if !superdense_predication_holds(ctx, op)? {
+        return Err(PassError {
+            pass: PASS,
+            message: format!(
+                "VPU.NCE.MatMul at '{:?}': output cannot be sparse and \
+                 superdense at the same time (bufferize_vpu_nce_ops_interface.cpp:1190-1194)",
+                ctx.op(op).loc
+            ),
+        });
+    }
+    let strides = ctx
+        .get_attr(op, "strides")
+        .and_then(|a| a.as_int_array())
+        .map(|a| a.to_vec())
+        .unwrap_or_default();
+    let pad = ctx
+        .get_attr(op, "pad")
+        .and_then(|a| a.as_int_array())
+        .map(|a| a.to_vec())
+        .unwrap_or_default();
+    let output_ty = ctx.value(ctx.op(op).results[0]).ty.clone();
+    let (weights, weights_sparsity_map) = ungroup_sparse_weights(ctx, operands[1]);
+    let task = create_nce_cluster_task(
+        ctx,
+        op,
+        TaskOperands {
+            input: operands[0],
+            weights,
+            weights_sparsity_map,
+            weight_table: operands.get(2).copied(),
+            weight_table_scale: operands.get(3).copied(),
+            weight_table_bias: operands.get(4).copied(),
+            weight_zero_points: operands.get(5).copied(),
+            output_buff,
+        },
+        // :1183 — the MatMul task type is CONV
+        TASK_CONV,
+        KernelFrame {
+            kernel_size: Some(vec![ky, kx]),
+            kernel_strides: strides,
+            kernel_padding: pad,
+        },
+        ppe_attrs_of(ctx, op),
+        is_superdense_op(ctx, op)?,
+        cm_sp_pattern_of(ctx, operands[0]),
+        None,
+        None,
         output_ty,
     );
     assert_no_workloads(ctx, op)?;

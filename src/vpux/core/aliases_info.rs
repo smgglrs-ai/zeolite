@@ -276,6 +276,22 @@ impl AliasesInfo {
             if is_bufferized_type(ctx, result) {
                 self.add_alias_raw(ctx, operand, result);
             }
+        } else if name.dialect == "VPUIP" && name.op == "GroupSparseBuffer" {
+            // GroupedViewOpInterface (ops.td:2012 + the cpp:150-167
+            // arm): getViewSources() = getOperands()
+            // (group_sparse_buffer.cpp:40-42) — result(0) aliases EVERY
+            // source (the data buffer AND the sparsity map). MILE-27:
+            // the sparse arm of allocateBuffers at Copy bufferization
+            // creates these on the grouped-copy path (the LLM's 28
+            // per-layer filter placements + m4's pad_filter chain)
+            let result = ctx.op(op).results[0];
+            if is_bufferized_type(ctx, result) {
+                for &source in &ctx.op(op).operands {
+                    if is_bufferized_type(ctx, source) {
+                        self.add_alias_raw(ctx, source, result);
+                    }
+                }
+            }
         } else if name.dialect == "VPUIP" && name.op == "SW.Kernel" {
             // MultiViewOpInterface (ops.td:1135) — getViewSource(i) is
             // the i-th output_buff (cpp:137-154); a null source (the

@@ -334,6 +334,20 @@ fn stages() -> Vec<(&'static str, Box<dyn Pass>)> {
 fn build_characterization() -> String {
     let mut out = String::new();
     out.push_str("# vpux wave-6 oracle — per-op-class inventory at each pinned pipeline\n");
+    out.push_str("# STAGE46-DS27 (2026-12-05): the MILE-27 bufferization patterns — the\n");
+    out.push_str("# SPARSE arm of allocateBuffers at Copy bufferization\n");
+    out.push_str("# (allocate_buffers.cpp:76-91) LANDED: a Copy over a grouped value\n");
+    out.push_str("# allocates data+map buffers and targets a GroupSparseBuffer (the\n");
+    out.push_str("# outputs live in the COPY RESULT's memory space — the CMX\n");
+    out.push_str("# placement). The zdec2/m4 inventories gain +1/+3 GroupSparseBuffer\n");
+    out.push_str("# (+ the matching allocs) at the one-shot-bufferize stage and every\n");
+    out.push_str("# later stage. THE BLOB GATES ARBITRATE: m4/rope/mnist/gqa byte gates\n");
+    out.push_str("# GREEN with the new form (the emitter serializes the Copy DMA task\n");
+    out.push_str("# from the root components either way — the grouped form is the\n");
+    out.push_str("# reference's own, dump-pinned on the LLM graph at GroupSparseBuffer\n");
+    out.push_str("# 29 / UngroupSparseBuffer 28, ds27-bufferize.ir). The aliases\n");
+    out.push_str("# analysis gained the GroupedViewOpInterface arm\n");
+    out.push_str("# (aliases_info.cpp:150-167 — getViewSources = getOperands).\n");
     // STAGE45-DS26: VPU::CopyOp::getCanonicalizationPatterns LANDED
     // (VPU/IR/ops/copy.cpp:258-262 — FuseCopies + EliminateCopyPairs
     // + the identity fold, the MILE-26 member-65/67 owner).

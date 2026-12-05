@@ -4,10 +4,11 @@
 //! IE pipeline + ConvertIEToVPUNCE + ConvertLayers2VPU + the COMPLETE
 //! 80-member DefaultHW pipeline — the mile-26 exit state, gated at
 //! 41885 ops) and into `OneShotBufferizeVPU2VPUIP`, recording the
-//! FIRST STOP (the honest characterization: which bufferizable-op
-//! model or bufferization pattern the LLM graph hits first — the
-//! next-mile owner table). Not a gate: a characterization (exit 0
-//! either way; the stop prints as `ds26-bufferize:`).
+//! first stop or the crossing. MILE-27: the boundary is CROSSED
+//! (41885 -> 91092 ops, every product census-exact — the tenth
+//! boundary; the gate lives in ds_shave_exit_gate + the
+//! ZEOLITE_DSIE_BUFFERIZE walk leg). Not a gate: a characterization
+//! (exit 0 either way; the stop prints as `ds26-bufferize:`).
 //!
 //! Run with `cargo test --test ds26_bufferize_boundary --release -- --ignored`
 //! (skips when the DeepSeek genai golden is absent from the cache).

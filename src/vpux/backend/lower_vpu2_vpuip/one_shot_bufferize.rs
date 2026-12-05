@@ -76,9 +76,35 @@
 //! pattern file — no stand-ins. The NCE set (VPU.NCE.Convolution /
 //! NCE.MaxPool / NCE.Eltwise → VPUIP.NCEClusterTask) is translated in
 //! `nce_cluster_task.rs`.
+//!
+//! ## MILE-27 — the LLM graph's own classes (the tenth boundary)
+//!
+//! The DeepSeek genai graph's DefaultHW-exit state (41885 ops) CROSSES
+//! the bufferization with every product census-exact vs the
+//! reference's own OneShotBufferize.AFTER dump
+//! (ds27-bufferize.ir — 91092 ops, docs/data/census/
+//! ds27-bufferize-exit.txt):
+//! - the SW-layer members: RMS (:533, the 57 ops — [eps, epsMode] with
+//!   the plain rms_norm pair, W=1536 declines the p00 arm),
+//!   BitwiseAnd (:459, the broadcast-shape kernel selection), Sin
+//!   (:399) / Cos (:400), Tile (:436, the repeats_size+repeatsValues
+//!   pair), ReduceSum (:471, the CASE_REDUCE form with the
+//!   reverse-mem-dim axes);
+//! - LayoutCast (:607-628) → VPUIP.PermuteCast with the
+//!   `is_layout_cast` unit marker + mem_perm = the output order's
+//!   affine map (the 168 KV-cache reorder products);
+//! - the NCE trio: AveragePool (:579-635, AVEPOOL), DepthConvolution
+//!   (:637-706, DWCONV), MatMul (:1165-1224, task type CONV);
+//! - the SPARSE arm of allocateBuffers at Copy bufferization
+//!   (allocate_buffers.cpp:76-91): a Copy over a grouped value
+//!   allocates data+map and targets a GroupSparseBuffer (the 28
+//!   per-layer CMX placements of the sparsified branches-concat
+//!   filter — the dump's GroupSparseBuffer 29 / UngroupSparseBuffer
+//!   28 rows, matched EXACTLY).
 
 use crate::vpux::backend::lower_vpu2_vpuip::nce_cluster_task;
 use crate::vpux::backend::lower_vpu2_vpuip::sw_kernel::bufferize_sw_layer_op;
+use crate::vpux::ir::types::NdType;
 use crate::vpux::ir::{IrContext, OpId, OpName, ValueId};
 use crate::vpux::passes::{Pass, PassContext, PassError};
 
@@ -186,6 +212,26 @@ fn get_buffer(ctx: &IrContext, v: ValueId) -> Result<ValueId, PassError> {
             ctx.op(def).loc
         ),
     })
+}
+
+/// The producer chain rooting a copied value at a (bufferized) sparse
+/// group: a VPUIP.GroupSparseBuffer reached through VPUIP.Copy/NNDMA
+/// chains — the substrate form of `isa<SparseBufferType>(value.
+/// getType())` (the reference's Copy of a sparse value keeps the
+/// grouped type; this substrate keeps the producer chain).
+fn copy_sparse_group_root(ctx: &IrContext, mut v: ValueId) -> Option<OpId> {
+    loop {
+        let def = ctx.defining_op(v)?;
+        let n = &ctx.op(def).name;
+        if n.dialect == "VPUIP" && n.op == "GroupSparseBuffer" {
+            return Some(def);
+        }
+        if n.dialect == "VPUIP" && (n.op == "Copy" || n.op == "NNDMA") {
+            v = ctx.op(def).operands[0];
+            continue;
+        }
+        return None;
+    }
 }
 
 /// The per-op dispatch: `VpuGenericOneShotBufferizeModel::bufferize` →
@@ -473,6 +519,14 @@ fn bufferize_one(ctx: &mut IrContext, op: OpId) -> Result<(), PassError> {
         ("VPU", "MatMul" | "RoPE" | "Add" | "Gather" | "AttentionDMA") => {
             bufferize_sw_layer_op(ctx, op, &PassContext::default())
         }
+        // MILE-27 (the LLM graph's own SW classes — the bufferization
+        // boundary's stop ladder): RMS :533 (the 57 ops, the first
+        // stop), BitwiseAnd :459, Sin :399, Cos :400, Tile :436,
+        // ReduceSum :471 — the SoftwareLayerOpBufferizeModel attach
+        // list; their getKernelInfo cases live in sw_kernel.rs
+        ("VPU", "RMS" | "BitwiseAnd" | "Sin" | "Cos" | "Tile" | "ReduceSum") => {
+            bufferize_sw_layer_op(ctx, op, &PassContext::default())
+        }
         // the SoftwareLayerOpBufferizeModel members the corpus carries
         // (bufferize_sw_ops_interface.cpp:415 MemPermute / :518
         // Convolution / SoftMax :352 / Swish :413 / Multiply :373 — the
@@ -491,7 +545,17 @@ fn bufferize_one(ctx: &mut IrContext, op: OpId) -> Result<(), PassError> {
             bufferize_sw_layer_op(ctx, op, &PassContext::default())
         }
         // bufferize_vpu_ops_interface.cpp:137-147 — VPU.CopyOp: one
-        // output buffer, VPUIP.Copy over the bufferized input
+        // output buffer, VPUIP.Copy over the bufferized input.
+        // allocateBuffers' SPARSE arm (allocate_buffers.cpp:76-91,
+        // individualBuffers=false): when the copied value is
+        // SparseTensor-typed (the AdjustMemorySpace CMX placement of
+        // the sparsified weights — the LLM graph's 28 per-layer copies
+        // of the branches-concat filter), the output "buffer" is a
+        // data alloc + a sparsity-map alloc + a GroupSparseBuffer over
+        // them — the Copy targets the GROUPED value. On this substrate
+        // the sparse-ness rides the producer chain (a value whose
+        // chain roots at a GroupSparseTensor/GroupSparseBuffer — the
+        // same convention ungroup_sparse_weights walks).
         ("VPU", "Copy") => {
             let result_tys: Vec<_> = ctx
                 .op(op)
@@ -500,6 +564,76 @@ fn bufferize_one(ctx: &mut IrContext, op: OpId) -> Result<(), PassError> {
                 .map(|&r| ctx.value(r).ty.clone())
                 .collect();
             let input = ctx.op(op).operands[0];
+            // the sparse arm: the input chain roots at a (bufferized)
+            // group — allocate data+map in the COPY RESULT's memory
+            // space (the CMX placement) and group them
+            if let Some(group) = copy_sparse_group_root(ctx, input) {
+                let loc = ctx.op(op).loc.clone();
+                // the output buffers live in the COPY RESULT's memory
+                // space (the CMX placement the Copy exists for) —
+                // getBufferType(copy result) carries it
+                let res_ty = result_tys[0].clone();
+                let data_ty = NdType {
+                    mem_kind: res_ty.mem_kind,
+                    ..ctx.value(ctx.op(group).operands[0]).ty.clone()
+                };
+                let map_ty = NdType {
+                    mem_kind: res_ty.mem_kind,
+                    ..ctx.value(ctx.op(group).operands[1]).ty.clone()
+                };
+                let data_alloc = crate::vpux::ir::create_op_at(
+                    ctx,
+                    OpName::new("memref", "alloc"),
+                    vec![],
+                    vec![data_ty],
+                    loc.clone(),
+                    crate::vpux::ir::InsertPos::Before(op),
+                );
+                let data_buff = ctx.op(data_alloc).results[0];
+                let map_alloc = crate::vpux::ir::create_op_at(
+                    ctx,
+                    OpName::new("memref", "alloc"),
+                    vec![],
+                    vec![map_ty],
+                    loc.clone(),
+                    crate::vpux::ir::InsertPos::Before(op),
+                );
+                let map_buff = ctx.op(map_alloc).results[0];
+                let grouped = crate::vpux::ir::create_op_at(
+                    ctx,
+                    OpName::new("VPUIP", "GroupSparseBuffer"),
+                    vec![data_buff, map_buff],
+                    vec![res_ty.clone()],
+                    loc,
+                    crate::vpux::ir::InsertPos::Before(op),
+                );
+                for key in [
+                    "is_weights",
+                    "sparsity_compression_axis",
+                    "sparsity_compression_num_elems",
+                    "sparsity_compression_alignment",
+                ] {
+                    if let Some(a) = ctx.get_attr(group, key) {
+                        ctx.set_attr(grouped, key, a.clone());
+                    }
+                }
+                let grouped_buff = ctx.op(grouped).results[0];
+                let new_op = crate::vpux::ir::create_op_at(
+                    ctx,
+                    OpName::new("VPUIP", "Copy"),
+                    vec![input, grouped_buff],
+                    result_tys,
+                    ctx.op(op).loc.clone(),
+                    crate::vpux::ir::InsertPos::Before(op),
+                );
+                let old_results = ctx.op(op).results.clone();
+                let new_results = ctx.op(new_op).results.clone();
+                for (i, &old) in old_results.iter().enumerate() {
+                    ctx.replace_all_uses_with(old, new_results[i]);
+                }
+                ctx.erase_op(op);
+                return Ok(());
+            }
             let alloc = crate::vpux::ir::create_op_at(
                 ctx,
                 OpName::new("memref", "alloc"),
@@ -561,6 +695,61 @@ fn bufferize_one(ctx: &mut IrContext, op: OpId) -> Result<(), PassError> {
         // SubView of the bufferized input at the op's static offsets/
         // sizes + a Copy into the allocated output buffer
         // (createSubviewOp :60-76 + createCopyResult :34-56)
+        // bufferize_vpu_ops_interface.cpp:607-628 — VPU.LayoutCastOp:
+        // "VPUIP has no dedicated LayoutCastOp, so lower it to
+        // PermuteCast with a marker. Back-inference and folding use the
+        // marker to preserve LayoutCast semantics: logical shape is
+        // unchanged and only dims order is reinterpreted." The
+        // PermuteCast carries the op's dstOrder attr, mem_perm =
+        // outOrder.toAffineMap() (the OUTPUT's order — spelled as the
+        // order whose map it is), and the `is_layout_cast` unit marker.
+        // DUMP-PINNED (ds27-bufferize.ir): `VPUIP.PermuteCast
+        // {dst_order = #NCHW, is_layout_cast, mem_perm = #NCHW}` — the
+        // LLM graph's 168 LayoutCasts (the KV-cache reorder products)
+        // MILE-27
+        ("VPU", "LayoutCast") => {
+            let result_tys: Vec<_> = ctx
+                .op(op)
+                .results
+                .iter()
+                .map(|&r| ctx.value(r).ty.clone())
+                .collect();
+            let input = ctx.op(op).operands[0];
+            let new_op = crate::vpux::ir::create_op_at(
+                ctx,
+                OpName::new("VPUIP", "PermuteCast"),
+                vec![input],
+                result_tys,
+                ctx.op(op).loc.clone(),
+                crate::vpux::ir::InsertPos::Before(op),
+            );
+            // dstOrder verbatim
+            if let Some(a) = ctx.get_attr(op, "dst_order") {
+                ctx.set_attr(new_op, "dst_order", a.clone());
+            }
+            // mem_perm = the output order's affine map — the substrate
+            // spelling is the order name (the same Opaque form the
+            // VPU.PermuteCast arm carries over)
+            let out_order = ctx.value(ctx.op(op).results[0]).ty.order;
+            ctx.set_attr(
+                new_op,
+                "mem_perm",
+                crate::vpux::ir::Attribute::Opaque(out_order.canonical_name().to_string()),
+            );
+            // rewriter.getUnitAttr() — the LayoutCast-semantics marker
+            ctx.set_attr(
+                new_op,
+                "is_layout_cast",
+                crate::vpux::ir::Attribute::Bool(true),
+            );
+            let old_results = ctx.op(op).results.clone();
+            let new_results = ctx.op(new_op).results.clone();
+            for (i, &old) in old_results.iter().enumerate() {
+                ctx.replace_all_uses_with(old, new_results[i]);
+            }
+            ctx.erase_op(op);
+            Ok(())
+        }
         ("VPU", "Slice") => bufferize_slice(ctx, op),
         // bufferize_vpu_ops_interface.cpp:168-182 — VPU.ExpandOp: one
         // output buffer + a VPUIP.Expand over the bufferized input
@@ -657,6 +846,20 @@ fn bufferize_one(ctx: &mut IrContext, op: OpId) -> Result<(), PassError> {
         }
         ("VPU", "NCE.Eltwise") => {
             nce_cluster_task::bufferize_nce_eltwise(ctx, op, &PassContext::default())
+        }
+        // MILE-27 (the LLM graph's own NCE classes — the
+        // bufferization boundary's stop ladder): AveragePool :579-635
+        // (the 224 SDPA-window pools), DepthConvolution :637-706 (the
+        // 28 SDPA depthwise convs), MatMul :1165-1224 (the 56
+        // q/k/v/o projections — task type CONV)
+        ("VPU", "NCE.AveragePool") => {
+            nce_cluster_task::bufferize_nce_average_pool(ctx, op, &PassContext::default())
+        }
+        ("VPU", "NCE.DepthConvolution") => {
+            nce_cluster_task::bufferize_nce_depth_convolution(ctx, op, &PassContext::default())
+        }
+        ("VPU", "NCE.MatMul") => {
+            nce_cluster_task::bufferize_nce_mat_mul(ctx, op, &PassContext::default())
         }
         // every other bufferizable VPU op: loud, by name, with its
         // pattern file (no stand-ins)
@@ -1530,5 +1733,355 @@ mod tests {
             [1, 16, 2, 8]
         );
         assert!(ops.iter().all(|&o| ctx.op(o).name.op != "GenericReshape"));
+    }
+
+    /// MILE-27 — bufferize_vpu_ops_interface.cpp:607-628: the
+    /// LayoutCast lowers to a VPUIP.PermuteCast carrying dst_order,
+    /// mem_perm (the OUTPUT order's affine map), and the
+    /// is_layout_cast unit marker (ds27-bufferize.ir: `VPUIP.PermuteCast
+    /// {dst_order = #NCHW, is_layout_cast, mem_perm = #NCHW}`).
+    #[test]
+    fn layout_cast_bufferizes_to_the_marked_permute_cast() {
+        let mut ctx = IrContext::default();
+        let body = build_func(&mut ctx);
+        {
+            let arg = ctx.add_block_arg(body, f16(vec![1, 1, 1, 1536], DimsOrder::NHWC));
+            let mut b = OpBuilder::new(&mut ctx);
+            let mut out_ty = f16(vec![1, 1, 1, 1536], DimsOrder::NCHW);
+            out_ty.order = DimsOrder::NCHW;
+            let lc = b.create(
+                OpName::new("VPU", "LayoutCast"),
+                vec![arg],
+                vec![f16(vec![1, 1, 1, 1536], DimsOrder::NCHW)],
+                body,
+            );
+            b.ctx()
+                .set_attr(lc, "dst_order", Attribute::Opaque("NCHW".into()));
+            let lv = b.ctx().op(lc).results[0];
+            b.create(OpName::new("func", "return"), vec![lv], vec![], body);
+        }
+        OneShotBufferizeVPU2VPUIPPass
+            .run(&mut ctx, &PassContext::default())
+            .unwrap();
+        let ops = ctx.walk_block(body);
+        assert!(ops.iter().all(|&o| ctx.op(o).name.op != "LayoutCast"));
+        let pc = ops
+            .iter()
+            .copied()
+            .find(|&o| ctx.op(o).name == OpName::new("VPUIP", "PermuteCast"))
+            .expect("the VPUIP.PermuteCast");
+        assert_eq!(
+            ctx.get_attr(pc, "dst_order"),
+            Some(&Attribute::Opaque("NCHW".into())),
+            "dstOrder verbatim"
+        );
+        assert_eq!(
+            ctx.get_attr(pc, "mem_perm"),
+            Some(&Attribute::Opaque("NCHW".into())),
+            "mem_perm = the output order's affine map"
+        );
+        assert_eq!(
+            ctx.get_attr(pc, "is_layout_cast"),
+            Some(&Attribute::Bool(true)),
+            "the LayoutCast-semantics unit marker"
+        );
+    }
+
+    /// MILE-27 — bufferize_vpu_nce_ops_interface.cpp:579-635: the
+    /// AveragePool becomes an AVEPOOL NCEClusterTask with the kernel
+    /// attrs and NO weights/table operands.
+    #[test]
+    fn nce_average_pool_bufferizes_to_the_cluster_task_form() {
+        let mut ctx = IrContext::default();
+        let body = build_func(&mut ctx);
+        let pool = {
+            let arg = ctx.add_block_arg(body, f16(vec![1, 16, 12, 128], DimsOrder::NHWC));
+            let mut b = OpBuilder::new(&mut ctx);
+            let ret = b.create(OpName::new("func", "return"), vec![], vec![], body);
+            let p = b.create(
+                OpName::new("VPU", "NCE.AveragePool"),
+                vec![arg],
+                vec![f16(vec![1, 16, 2, 128], DimsOrder::NHWC)],
+                body,
+            );
+            b.ctx()
+                .set_attr(p, "kernel_size", Attribute::IntArray(vec![6, 1]));
+            b.ctx()
+                .set_attr(p, "strides", Attribute::IntArray(vec![6, 1]));
+            b.ctx()
+                .set_attr(p, "pad", Attribute::IntArray(vec![0, 0, 0, 0]));
+            b.ctx()
+                .set_attr(p, "ppe_quant_scale", Attribute::FloatArray(vec![1.0 / 6.0]));
+            let _ = ret;
+            p
+        };
+        crate::vpux::backend::lower_vpu2_vpuip::nce_cluster_task::bufferize_nce_average_pool(
+            &mut ctx,
+            pool,
+            &PassContext::default(),
+        )
+        .unwrap();
+        let ops = ctx.walk_block(body);
+        let t = ops
+            .iter()
+            .copied()
+            .find(|&o| ctx.op(o).name.op == "NCEClusterTask")
+            .expect("the NCEClusterTask");
+        assert_eq!(
+            ctx.get_attr(t, "nce_task_type").and_then(|a| a.as_int()),
+            Some(3),
+            "NCETaskType::AVEPOOL = 3 (VPUIP/attributes.td:70)"
+        );
+        assert_eq!(
+            ctx.get_attr(t, "kernel_size")
+                .and_then(|a| a.as_int_array()),
+            Some(&[6i64, 1][..]),
+            "the [KY, KX] kernel size"
+        );
+        // input + parent_in + parent_out + output_buff — no weights
+        assert_eq!(ctx.op(t).operands.len(), 4);
+        assert!(
+            ctx.get_attr(t, "ppe_quant_scale").is_some(),
+            "the average's quant scale rides the PPE"
+        );
+    }
+
+    /// MILE-27 — bufferize_vpu_nce_ops_interface.cpp:637-706: the
+    /// DepthConvolution becomes a DWCONV NCEClusterTask with the
+    /// [KY,KX] kernel size from static_raw_filter_shape.
+    #[test]
+    fn nce_depth_convolution_bufferizes_to_the_cluster_task_form() {
+        let mut ctx = IrContext::default();
+        let body = build_func(&mut ctx);
+        let dwconv = {
+            let arg = ctx.add_block_arg(body, f16(vec![1, 48, 1, 32], DimsOrder::NHWC));
+            let mut b = OpBuilder::new(&mut ctx);
+            let w = b.create(
+                OpName::new("const", "Declare"),
+                vec![],
+                vec![f16(vec![48, 16, 1, 1], DimsOrder::OYXI)],
+                body,
+            );
+            let wt = b.create(
+                OpName::new("const", "Declare"),
+                vec![],
+                vec![NdType::new(
+                    crate::vpux::ir::types::Shape(vec![48, 1, 1, 4]),
+                    DimsOrder::OYXI,
+                    crate::vpux::ir::types::ElemType::I32,
+                    crate::vpux::ir::types::MemoryKind::DDR,
+                )],
+                body,
+            );
+            let wv = b.ctx().op(w).results[0];
+            let wtv = b.ctx().op(wt).results[0];
+            let d = b.create(
+                OpName::new("VPU", "NCE.DepthConvolution"),
+                vec![arg, wv, wtv],
+                vec![f16(vec![1, 48, 1, 32], DimsOrder::NHWC)],
+                body,
+            );
+            b.ctx()
+                .set_attr(d, "strides", Attribute::IntArray(vec![1, 1]));
+            b.ctx()
+                .set_attr(d, "pad", Attribute::IntArray(vec![0, 0, 0, 0]));
+            b.ctx().set_attr(
+                d,
+                "static_raw_filter_shape",
+                Attribute::IntArray(vec![48, 16, 1, 1]),
+            );
+            d
+        };
+        crate::vpux::backend::lower_vpu2_vpuip::nce_cluster_task::bufferize_nce_depth_convolution(
+            &mut ctx,
+            dwconv,
+            &PassContext::default(),
+        )
+        .unwrap();
+        let ops = ctx.walk_block(body);
+        let t = ops
+            .iter()
+            .copied()
+            .find(|&o| ctx.op(o).name.op == "NCEClusterTask")
+            .expect("the NCEClusterTask");
+        assert_eq!(
+            ctx.get_attr(t, "nce_task_type").and_then(|a| a.as_int()),
+            Some(1),
+            "NCETaskType::DWCONV = 1 (VPUIP/attributes.td:68)"
+        );
+        assert_eq!(
+            ctx.get_attr(t, "kernel_size")
+                .and_then(|a| a.as_int_array()),
+            Some(&[1i64, 1][..]),
+            "the 4-D OYXI raw filter shape: KY=1, KX=2"
+        );
+        // input + weights + table + parent_in + parent_out + output
+        assert_eq!(ctx.op(t).operands.len(), 6);
+    }
+
+    /// MILE-27 — bufferize_vpu_nce_ops_interface.cpp:1165-1224: the
+    /// MatMul becomes a CONV NCEClusterTask; the 5-D grouped raw
+    /// filter shape reads KY/KX at DimsGroups5D::Filter indices 3/4.
+    #[test]
+    fn nce_mat_mul_bufferizes_to_the_conv_task_form() {
+        let mut ctx = IrContext::default();
+        let body = build_func(&mut ctx);
+        let mm = {
+            let arg = ctx.add_block_arg(body, f16(vec![1, 128, 1, 1], DimsOrder::NHWC));
+            let mut b = OpBuilder::new(&mut ctx);
+            let w = b.create(
+                OpName::new("const", "Declare"),
+                vec![],
+                vec![f16(vec![2048, 128, 1, 1], DimsOrder::OYXI)],
+                body,
+            );
+            let wt = b.create(
+                OpName::new("const", "Declare"),
+                vec![],
+                vec![NdType::new(
+                    crate::vpux::ir::types::Shape(vec![2048, 1, 1, 4]),
+                    DimsOrder::OYXI,
+                    crate::vpux::ir::types::ElemType::I32,
+                    crate::vpux::ir::types::MemoryKind::DDR,
+                )],
+                body,
+            );
+            let wv = b.ctx().op(w).results[0];
+            let wtv = b.ctx().op(wt).results[0];
+            let m = b.create(
+                OpName::new("VPU", "NCE.MatMul"),
+                vec![arg, wv, wtv],
+                vec![f16(vec![1, 2048, 1, 1], DimsOrder::NHWC)],
+                body,
+            );
+            b.ctx()
+                .set_attr(m, "strides", Attribute::IntArray(vec![1, 1]));
+            b.ctx()
+                .set_attr(m, "pad", Attribute::IntArray(vec![0, 0, 0, 0]));
+            b.ctx().set_attr(
+                m,
+                "static_raw_filter_shape",
+                Attribute::IntArray(vec![1, 2048, 128, 1, 1]),
+            );
+            m
+        };
+        crate::vpux::backend::lower_vpu2_vpuip::nce_cluster_task::bufferize_nce_mat_mul(
+            &mut ctx,
+            mm,
+            &PassContext::default(),
+        )
+        .unwrap();
+        let ops = ctx.walk_block(body);
+        let t = ops
+            .iter()
+            .copied()
+            .find(|&o| ctx.op(o).name.op == "NCEClusterTask")
+            .expect("the NCEClusterTask");
+        assert_eq!(
+            ctx.get_attr(t, "nce_task_type").and_then(|a| a.as_int()),
+            Some(0),
+            "the MatMul task type is CONV (:1183)"
+        );
+        assert_eq!(
+            ctx.get_attr(t, "kernel_size")
+                .and_then(|a| a.as_int_array()),
+            Some(&[1i64, 1][..]),
+            "the 5-D grouped shape [G,OC,IC,KY,KX]: KY=3, KX=4"
+        );
+    }
+
+    /// MILE-27 — allocateBuffers' sparse arm at Copy bufferization
+    /// (allocate_buffers.cpp:76-91): a Copy over a (bufferized) grouped
+    /// value allocates data+map buffers and targets a GroupSparseBuffer
+    /// — the LLM graph's 28 per-layer CMX placements of the sparsified
+    /// branches-concat filter (the dump's GroupSparseBuffer 29 /
+    /// UngroupSparseBuffer 28 rows).
+    #[test]
+    fn copy_of_a_grouped_value_groups_the_output_buffer() {
+        let mut ctx = IrContext::default();
+        let body = build_func(&mut ctx);
+        {
+            let arg = ctx.add_block_arg(body, f16(vec![128, 128, 1, 1], DimsOrder::NHWC));
+            let mut b = OpBuilder::new(&mut ctx);
+            // the bufferized group (what the VPU.GroupSparseTensor
+            // bufferization leaves behind): data + map operands
+            let data = b.create(
+                OpName::new("memref", "alloc"),
+                vec![],
+                vec![f16(vec![128, 128, 1, 1], DimsOrder::NHWC)],
+                body,
+            );
+            let map = b.create(
+                OpName::new("const", "Declare"),
+                vec![],
+                vec![NdType::new(
+                    crate::vpux::ir::types::Shape(vec![128, 1, 1, 128]),
+                    DimsOrder::NHWC,
+                    crate::vpux::ir::types::ElemType::I1,
+                    crate::vpux::ir::types::MemoryKind::DDR,
+                )],
+                body,
+            );
+            let dv = b.ctx().op(data).results[0];
+            let mv = b.ctx().op(map).results[0];
+            let group = b.create(
+                OpName::new("VPUIP", "GroupSparseBuffer"),
+                vec![dv, mv],
+                vec![f16(vec![128, 128, 1, 1], DimsOrder::NHWC)],
+                body,
+            );
+            b.ctx().set_attr(group, "is_weights", Attribute::Bool(true));
+            let gv = b.ctx().op(group).results[0];
+            let cp = b.create(
+                OpName::new("VPU", "Copy"),
+                vec![gv],
+                vec![f16(vec![128, 128, 1, 1], DimsOrder::NHWC)],
+                body,
+            );
+            let cv = b.ctx().op(cp).results[0];
+            b.create(OpName::new("func", "return"), vec![cv], vec![], body);
+        }
+        OneShotBufferizeVPU2VPUIPPass
+            .run(&mut ctx, &PassContext::default())
+            .unwrap();
+        let ops = ctx.walk_block(body);
+        // the new GroupSparseBuffer (over the fresh data+map allocs)
+        let groups: Vec<_> = ops
+            .iter()
+            .copied()
+            .filter(|&o| ctx.op(o).name == OpName::new("VPUIP", "GroupSparseBuffer"))
+            .collect();
+        assert_eq!(
+            groups.len(),
+            2,
+            "the source group + the copy's grouped output"
+        );
+        // the Copy's own output group: its operands are memref.allocs
+        // (the data + sparsity-map buffers), not the source group's
+        let copy_group = groups
+            .into_iter()
+            .find(|&g| {
+                ctx.op(g).operands.iter().all(|&v| {
+                    ctx.defining_op(v)
+                        .is_some_and(|d| ctx.op(d).name.op == "alloc")
+                })
+            })
+            .expect("the copy's grouped output buffer");
+        assert_eq!(
+            ctx.get_attr(copy_group, "is_weights"),
+            Some(&Attribute::Bool(true)),
+            "the group's is_weights carried over"
+        );
+        // the VPUIP.Copy targets the grouped buffer
+        let copy = ops
+            .iter()
+            .copied()
+            .find(|&o| ctx.op(o).name == OpName::new("VPUIP", "Copy"))
+            .expect("the VPUIP.Copy");
+        assert_eq!(
+            ctx.defining_op(ctx.op(copy).operands[1]),
+            Some(copy_group),
+            "the Copy's output operand is the GroupSparseBuffer"
+        );
     }
 }
