@@ -35,7 +35,16 @@
 //! bufferization exit — the walk's exit state CROSSES
 //! OneShotBufferizeVPU2VPUIP and the exit census ==
 //! docs/data/census/ds27-bufferize-exit.txt (the reference's own
-//! OneShotBufferize.AFTER census, 91092 ops). Run with:
+//! OneShotBufferize.AFTER census, 91092 ops). MILE-28 adds THE
+//! ELEVENTH-BOUNDARY LEDGER: the backend past the bufferization
+//! (AddBuffersForNetResults → Canonicalizer → the 100-member VPUIP
+//! DefaultHW tail, member-wise) — OptimizeCopies' copySubView arm
+//! crossed with its exit census ledger-pinned
+//! (docs/data/census/ds28-osc-ours.txt vs the reference's own
+//! OptimizeCopies.AFTER census ds28-osc-after.txt), the async family
+//! crossed, and the honest stop is FeasibleAllocation's DYNAMIC SPILL
+//! boundary (genuine CMX pressure at LLM scale — the spilling pass is
+//! the recorded next increment). Run with:
 //! `cargo test --test ds_shave_exit_gate --release -- --ignored`
 //! (skips when the DeepSeek genai golden is absent from the cache).
 
@@ -320,5 +329,100 @@ fn shave_exit_census_gate() {
          docs/data/census/ds27-bufferize-exit.txt (the reference's own \
          OneShotBufferize.AFTER census, 91092 ops: the tenth boundary — \
          every row exact)"
+    );
+
+    // MILE-28: THE ELEVENTH-BOUNDARY LEDGER — the backend past the
+    // bufferization, member-wise (ZEOLITE_DSIE_BACKEND=1: the stop
+    // ladder bisected at the first failing translated member; the
+    // loud gaps classified + skipped, the tail runner's own
+    // discipline). THE LANDED FORM: AddBuffersForNetResults +
+    // Canonicalizer cross, OptimizeCopies' copySubView arm (the CMX
+    // Concat window fold, optimize_copies.cpp:1086-1186) CROSSES with
+    // its exit census LEDGER-EXACT vs the reference's own
+    // OptimizeCopies.AFTER dump (ds28-osc-after.ir — VPUIP.Copy 18092,
+    // NCEClusterTask 5619, PermuteCast 1184, GenericReshape 766,
+    // ShapeCast 533, SW.Kernel 351, ConvertDMA 112, GatherDMA 2, all
+    // EXACT; the +6436 memref.alloc / -314 SubView / -64 ConcatView
+    // residuals are the pre-OptimizeCopies LOUD GAPS' products —
+    // recorded owners, docs/data/census/ds28-osc-{ours,after}.txt),
+    // and the async family (WrapIntoAsyncRegions through
+    // CalculateAsyncRegionCycleCost) crosses. THE HONEST STOP:
+    // FeasibleAllocation's feasible-memory scheduler stalls on
+    // genuine CMX pressure (1.53 MB in use + an 885 KB op demand vs
+    // the 1.57 MB budget) — the DYNAMIC SPILL pass
+    // (feasible_memory_scheduler_spilling.cpp, 1957 lines) is the
+    // recorded next increment. The walk PANICS there by design (the
+    // C++ call-site citation), so the backend run's exit status is
+    // expected non-zero.
+    let osc_ours = manifest.join("docs/data/census/ds28-osc-ours.txt");
+    assert!(
+        osc_ours.is_file(),
+        "the committed OptimizeCopies-exit census ledger is missing: {osc_ours:?}"
+    );
+    let out2 = Command::new("bash")
+        .arg("-c")
+        .arg(format!(
+            "ulimit -v 18000000; exec '{}' vpux-dsie '{}' '{}' '{}'",
+            exe,
+            xml.display(),
+            bin.display(),
+            ie_ref.display()
+        ))
+        .env("ZEOLITE_DSIE_NCE_CENSUS", &nce_ref)
+        .env("ZEOLITE_DSIE_SHAVE_CENSUS", &shave_ref)
+        .env("ZEOLITE_DSIE_DHW_CENSUS", &dhw_ref)
+        .env("ZEOLITE_DSIE_DHW_WALK", "1")
+        .env("ZEOLITE_DSIE_DHW_EXIT_CENSUS", &dhw_exit_ref)
+        .env("ZEOLITE_DSIE_BUFFERIZE", "1")
+        .env("ZEOLITE_DSIE_BUFFERIZE_EXIT_CENSUS", &buf_exit_ref)
+        .env("ZEOLITE_DSIE_BACKEND", "1")
+        .env("ZEOLITE_DSIE_BACKEND_CENSUS", "14")
+        .output()
+        .expect("spawn the dsie backend walk");
+    let stdout2 = String::from_utf8_lossy(&out2.stdout);
+    let stderr2 = String::from_utf8_lossy(&out2.stderr);
+    print!("{stdout2}{stderr2}");
+    assert!(
+        stdout2.contains("[BE-AddBuffersForNetResults] PASS")
+            && stdout2.contains("[BE-Canonicalizer] PASS"),
+        "the backend prefix (AddBuffersForNetResults + Canonicalizer) no \
+         longer passes on the LLM graph"
+    );
+    assert!(
+        stdout2.contains("[BT 14] PASS VPUIP.OptimizeCopies"),
+        "member BT14 OptimizeCopies no longer passes — the copySubView arm \
+         (the CMX Concat window fold) regressed"
+    );
+    // the OptimizeCopies-exit census ledger: every row of the committed
+    // census file must appear verbatim in the walk's member-14 census
+    let census_rows: Vec<String> = std::fs::read_to_string(&osc_ours)
+        .expect("read the committed census")
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| l.to_string())
+        .collect();
+    assert!(
+        !census_rows.is_empty(),
+        "the committed OptimizeCopies-exit census is empty"
+    );
+    for row in &census_rows {
+        assert!(
+            stdout2.contains(row),
+            "THE OPTIMIZECOPIES-EXIT CENSUS LEDGER IS OPEN — the row '{row}' \
+             no longer matches (docs/data/census/ds28-osc-ours.txt; the \
+             reference's own boundary census is ds28-osc-after.txt — the \
+             loud-gap owners are recorded in docs/vpux-dsgolden.md (j.33))"
+        );
+    }
+    assert!(
+        stdout2.contains("[BT 41] PASS VPUIP.CalculateAsyncRegionCycleCost"),
+        "the async family no longer crosses — a member between BT15 and \
+         BT41 regressed (the census deltas in the walk table name the owner)"
+    );
+    assert!(
+        stderr2.contains("DYNAMIC SPILL REQUIRED"),
+        "the backend walk no longer stops at the recorded spill boundary — \
+         it either regressed earlier (see the walk table) or the spilling \
+         pass landed (extend this gate to the next boundary)"
     );
 }

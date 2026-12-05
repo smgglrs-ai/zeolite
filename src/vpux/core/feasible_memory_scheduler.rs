@@ -1258,6 +1258,41 @@ impl<'m, M: SchedulerOpModel> FeasibleMemoryScheduler<'m, M> {
                 self.schedule_compute_ops();
 
                 if self.cycle_begin_heap.is_empty() && self.cycle_end_heap.is_empty() {
+                    // MILE-28: the stall diagnostic — the spill-pass entry
+                    // point's inputs (which ready op blocks, its buffer
+                    // demand vs the scan's free space — the reference's
+                    // forceScheduleActiveOpEviction inputs)
+                    let mem_used: u64 = self.scan.handler().max_allocated_size();
+                    let (rc, rd) = (self.ready_compute_ops.len(), self.ready_dma_ops.len());
+                    let biggest_ready = self
+                        .ready_compute_ops
+                        .iter()
+                        .chain(self.ready_dma_ops.iter())
+                        .copied()
+                        .max_by_key(|&op| {
+                            self.get_buffers_to_allocate_for_op(op)
+                                .iter()
+                                .map(|&b| self.scan.handler().get_size(b))
+                                .sum::<u64>()
+                        });
+                    if let Some(op) = biggest_ready {
+                        let demand: u64 = self
+                            .get_buffers_to_allocate_for_op(op)
+                            .iter()
+                            .map(|&b| self.scan.handler().get_size(b))
+                            .sum();
+                        eprintln!(
+                            "feasible-stall: {rc} ready compute + {rd} ready DMA ops, scan \
+                             currently using {mem_used} B; biggest ready op #{op} demands {demand} B \
+                             over {} buffers",
+                            self.get_buffers_to_allocate_for_op(op).len()
+                        );
+                    } else {
+                        eprintln!(
+                            "feasible-stall: NO ready ops at all — a dependency-structure \
+                             stall, not a memory stall ({rc}+{rd})"
+                        );
+                    }
                     panic!(
                         "DYNAMIC SPILL REQUIRED: FORCE DYNAMIC SPILL — the spilling pass \
                          (feasible_memory_scheduler_spilling.cpp) is the recorded next increment"

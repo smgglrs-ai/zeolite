@@ -1,0 +1,12 @@
+memref.alloc	19022
+VPUIP.Copy	18092
+const.Declare	10237
+VPUIP.SubView	9906
+VPUIP.NCEClusterTask	5619
+VPUIP.PermuteCast	1184
+VPUIP.GenericReshape	766
+VPUIP.ConcatView	535
+VPUIP.ShapeCast	533
+VPUIP.SW.Kernel	351
+VPUIP.ConvertDMA	112
+VPUIP.GatherDMA	2

@@ -3460,6 +3460,365 @@ fn main() {
                                             );
                                         }
                                     }
+                                    // MILE-28: ZEOLITE_DSIE_BACKEND=1 — the
+                                    // backend past the bufferization (the
+                                    // eleventh-boundary ladder toward the
+                                    // blob): AddBuffersForNetResults ->
+                                    // Canonicalizer -> the 100-member VPUIP
+                                    // DefaultHW tail, MEMBER-WISE (wall time
+                                    // + census delta + VmRSS per member; the
+                                    // FIRST failing translated member prints
+                                    // its stop form and BREAKS — the bisect
+                                    // discipline; run_default_hw_tail's own
+                                    // panic is right for the corpus gate but
+                                    // not for the LLM walk). With
+                                    // ZEOLITE_DSIE_BLOB=<path> (NEVER /tmp —
+                                    // the blob is 1.53 GB; use the refdump
+                                    // cache) the tail's exit state emits the
+                                    // blob, and ZEOLITE_DSIE_GOLDEN=<path>
+                                    // runs the staged diff (the section
+                                    // ledger is the deliverable).
+                                    if std::env::var("ZEOLITE_DSIE_BACKEND").is_ok() {
+                                        use zeolite::vpux::backend::lower_vpu2_vpuip::AddBuffersForNetResultsPass;
+                                        use zeolite::vpux::backend::npu40xx::classify_member;
+                                        use zeolite::vpux::backend::npu40xx::pipelines::{
+                                            build_vpuip_default_hw_pipeline_40xx,
+                                            Arch40xxDefaultHwOptions,
+                                        };
+                                        let rss_mb = || -> f64 {
+                                            std::fs::read_to_string("/proc/self/status")
+                                                .ok()
+                                                .and_then(|s| {
+                                                    s.lines()
+                                                        .find(|l| l.starts_with("VmHWM:"))
+                                                        .and_then(|l| {
+                                                            l.split_whitespace()
+                                                                .nth(1)
+                                                                .and_then(|v| v.parse::<f64>().ok())
+                                                        })
+                                                })
+                                                .map(|kb| kb / 1024.0)
+                                                .unwrap_or(0.0)
+                                        };
+                                        println!(
+                                            "vpux-dsie: BACKEND leg — AddBuffersForNetResults -> Canonicalizer -> the {}-member VPUIP DefaultHW tail (member-wise, bisect-on-first-stop)",
+                                            build_vpuip_default_hw_pipeline_40xx(
+                                                &Arch40xxDefaultHwOptions::default()
+                                            )
+                                            .len()
+                                        );
+                                        let backend_stop_form =
+                                            |ctx: &zeolite::vpux::ir::IrContext, msg: &str| {
+                                                // the stopping op's form (the
+                                                // same owner-table print as the
+                                                // bufferize stop; the backend
+                                                // dialect is VPUIP)
+                                                let head = msg.split(" at ").next().unwrap_or("");
+                                                let want = head
+                                                    .strip_prefix("VPUIP.")
+                                                    .or_else(|| head.strip_prefix("VPU."))
+                                                    .map(|s| s.to_string());
+                                                if let Some(op_name) = want {
+                                                    for op in ctx
+                                                        .walk_block(ctx.module_block())
+                                                        .into_iter()
+                                                    {
+                                                        let n = ctx.op(op).name.clone();
+                                                        if n.op != op_name
+                                                            || !n.dialect.starts_with("VPU")
+                                                        {
+                                                            continue;
+                                                        }
+                                                        println!(
+                                                            "vpux-dsie:   BACKEND STOP FORM {n}:"
+                                                        );
+                                                        for (k, v) in &ctx.op(op).attrs {
+                                                            println!(
+                                                                "vpux-dsie:     attr {k} = {v:?}"
+                                                            );
+                                                        }
+                                                        for (i, &vin) in
+                                                            ctx.op(op).operands.iter().enumerate()
+                                                        {
+                                                            let t = ctx.value(vin).ty.clone();
+                                                            println!(
+                                                                "vpux-dsie:     operand {i}: {:?} {} {:?}",
+                                                                t.shape.raw(),
+                                                                t.order.canonical_name(),
+                                                                t.elem_type
+                                                            );
+                                                        }
+                                                        for (i, &vout) in
+                                                            ctx.op(op).results.iter().enumerate()
+                                                        {
+                                                            let t = ctx.value(vout).ty.clone();
+                                                            println!(
+                                                                "vpux-dsie:     result {i}: {:?} {} {:?}",
+                                                                t.shape.raw(),
+                                                                t.order.canonical_name(),
+                                                                t.elem_type
+                                                            );
+                                                        }
+                                                        break;
+                                                    }
+                                                }
+                                            };
+                                        let mut backend_ok = true;
+                                        // MILE-28:
+                                        // ZEOLITE_DSIE_BACKEND_CENSUS=<bt-index>
+                                        // — print the FULL type census
+                                        // after that tail member (the
+                                        // member-boundary ledger tool,
+                                        // the same class as the IE walk's
+                                        // FULL_CENSUS)
+                                        let bt_census: Option<usize> =
+                                            std::env::var("ZEOLITE_DSIE_BACKEND_CENSUS")
+                                                .ok()
+                                                .and_then(|v| v.parse().ok());
+                                        let mut bpre = census(&ctx);
+                                        for (step, mut bpass) in [
+                                            ("AddBuffersForNetResults", Box::new(
+                                                AddBuffersForNetResultsPass::default(),
+                                            )
+                                                as Box<dyn zeolite::vpux::passes::Pass>),
+                                            ("Canonicalizer", Box::new(
+                                                zeolite::vpux::passes::canonicalizer::CanonicalizerPass,
+                                            )
+                                                as Box<dyn zeolite::vpux::passes::Pass>),
+                                        ]
+                                        .into_iter()
+                                        {
+                                            let tp = std::time::Instant::now();
+                                            match bpass.run(&mut ctx, &pc) {
+                                                Ok(()) => {
+                                                    let post = census(&ctx);
+                                                    let total: u32 = post.values().sum();
+                                                    println!(
+                                                        "vpux-dsie: [BE-{step}] PASS {:<9.1} ms  {:>6} ops  rss {:>7.0} MB",
+                                                        tp.elapsed().as_secs_f64() * 1e3,
+                                                        total,
+                                                        rss_mb()
+                                                    );
+                                                    bpre = post;
+                                                }
+                                                Err(err) => {
+                                                    println!(
+                                                        "vpux-dsie: [BE-{step}] STOP: [{}] {}",
+                                                        err.pass, err.message
+                                                    );
+                                                    backend_stop_form(&ctx, &err.message);
+                                                    backend_ok = false;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        if backend_ok {
+                                            let entries = build_vpuip_default_hw_pipeline_40xx(
+                                                &Arch40xxDefaultHwOptions::default(),
+                                            );
+                                            println!(
+                                                "vpux-dsie: BACKEND tail walk — {} pinned members:",
+                                                entries.len()
+                                            );
+                                            for (i, mut e) in entries.into_iter().enumerate() {
+                                                let name = e.name();
+                                                let is_gap = matches!(
+                                                    &e,
+                                                    zeolite::vpux::backend::BackendEntry::Gap(_)
+                                                );
+                                                let tp = std::time::Instant::now();
+                                                match e.run(&mut ctx, &pc) {
+                                                    Ok(()) => {
+                                                        let post = census(&ctx);
+                                                        let total: u32 = post.values().sum();
+                                                        let mut deltas: Vec<(String, i64)> =
+                                                            Vec::new();
+                                                        for t in bpre
+                                                            .keys()
+                                                            .chain(post.keys())
+                                                            .cloned()
+                                                            .collect::<std::collections::BTreeSet<String>>()
+                                                        {
+                                                            let (a, b) = (
+                                                                bpre.get(&t).copied().unwrap_or(0)
+                                                                    as i64,
+                                                                post.get(&t).copied().unwrap_or(0)
+                                                                    as i64,
+                                                            );
+                                                            if a != b {
+                                                                deltas.push((t, b - a));
+                                                            }
+                                                        }
+                                                        deltas.sort_by_key(|(_, d)| d.abs());
+                                                        let d = if deltas.is_empty() {
+                                                            String::new()
+                                                        } else {
+                                                            let top: Vec<String> = deltas
+                                                                .iter()
+                                                                .rev()
+                                                                .take(3)
+                                                                .map(|(t, d)| format!("{d:+} {t}"))
+                                                                .collect();
+                                                            format!("  [{}]", top.join(", "))
+                                                        };
+                                                        println!(
+                                                            "vpux-dsie: [BT{i:>3}] PASS {:<58} {:>9.1} ms  {:>6} ops  rss {:>7.0} MB{}",
+                                                            name,
+                                                            tp.elapsed().as_secs_f64() * 1e3,
+                                                            total,
+                                                            rss_mb(),
+                                                            d
+                                                        );
+                                                        bpre = post.clone();
+                                                        if bt_census == Some(i) {
+                                                            let mut rows: Vec<(String, u32)> =
+                                                                post.into_iter().collect();
+                                                            rows.sort_by_key(|(_, n)| {
+                                                                std::cmp::Reverse(*n)
+                                                            });
+                                                            println!(
+                                                                "vpux-dsie: BACKEND census after member {i} ({name}):"
+                                                            );
+                                                            for (t, n) in &rows {
+                                                                println!(
+                                                                    "vpux-dsie:   {t:<34} {n}"
+                                                                );
+                                                            }
+                                                        }
+                                                    }
+                                                    Err(err) if is_gap => {
+                                                        // the tail's own discipline: gaps
+                                                        // are classified (proven no-op /
+                                                        // analysis / option-off) and
+                                                        // SKIPPED — a loud gap is
+                                                        // recorded, never a walk stop
+                                                        let class = match classify_member(&ctx, name)
+                                                        {
+                                                            zeolite::vpux::backend::npu40xx::FireClass::NoOpProven(r) => format!("no-op-proven ({r})"),
+                                                            zeolite::vpux::backend::npu40xx::FireClass::NoOpAnalysis(r) => format!("no-op-analysis ({r})"),
+                                                            zeolite::vpux::backend::npu40xx::FireClass::OptionOff(r) => format!("option-off ({r})"),
+                                                            _ => "LOUD (skipped+recorded)".into(),
+                                                        };
+                                                        println!(
+                                                            "vpux-dsie: [BT{i:>3}] GAP  {:<58} {:>9.1} ms  {}",
+                                                            name,
+                                                            tp.elapsed().as_secs_f64() * 1e3,
+                                                            class
+                                                        );
+                                                    }
+                                                    Err(err) => {
+                                                        println!(
+                                                            "vpux-dsie: [BT{i:>3}] STOP {:<58} FAILED: {}",
+                                                            name, err.message
+                                                        );
+                                                        backend_stop_form(&ctx, &err.message);
+                                                        backend_ok = false;
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                            // the gaps' fire classes (the tail
+                                            // runner's own classification, for
+                                            // the loud-gap ledger at scale)
+                                            if backend_ok {
+                                                let mut classes: std::collections::BTreeMap<
+                                                    &'static str,
+                                                    usize,
+                                                > = std::collections::BTreeMap::new();
+                                                for e in build_vpuip_default_hw_pipeline_40xx(
+                                                    &Arch40xxDefaultHwOptions::default(),
+                                                ) {
+                                                    if let zeolite::vpux::backend::BackendEntry::Gap(_) = &e
+                                                    {
+                                                        let c = match classify_member(&ctx, e.name())
+                                                        {
+                                                            zeolite::vpux::backend::npu40xx::FireClass::NoOpProven(_) => "no-op-proven",
+                                                            zeolite::vpux::backend::npu40xx::FireClass::NoOpAnalysis(_) => "no-op-analysis",
+                                                            zeolite::vpux::backend::npu40xx::FireClass::OptionOff(_) => "option-off",
+                                                            _ => "LOUD",
+                                                        };
+                                                        *classes.entry(c).or_insert(0) += 1;
+                                                    }
+                                                }
+                                                println!(
+                                                    "vpux-dsie: BACKEND tail COMPLETE — the gap fire classes at the exit state: {classes:?}"
+                                                );
+                                                // THE BLOB EMISSION (ZEOLITE_DSIE_BLOB
+                                                // — an OUTPUT path, NEVER /tmp: the
+                                                // LLM blob is 1.53 GB; the refdump
+                                                // cache is the right home)
+                                                if let Ok(blob_path) =
+                                                    std::env::var("ZEOLITE_DSIE_BLOB")
+                                                {
+                                                    use zeolite::vpux::elf_out::blob::{
+                                                        emit_blob, PerfInput,
+                                                    };
+                                                    if std::path::Path::new(&blob_path).exists() {
+                                                        println!(
+                                                            "vpux-dsie: BLOB REFUSED: {blob_path} already exists (fresh paths only)"
+                                                        );
+                                                    } else {
+                                                        // the VPUNN honest boundary:
+                                                        // the LLM's per-network ticks are
+                                                        // the cost-model session's — the
+                                                        // staged diff names perf.metrics
+                                                        // as its own owner
+                                                        let perf = PerfInput {
+                                                            ticks: [[0; 5]; 5],
+                                                            activity_factor: 0.0,
+                                                        };
+                                                        let tp = std::time::Instant::now();
+                                                        match emit_blob(&ctx, &m, &perf) {
+                                                            Ok(blob) => {
+                                                                std::fs::write(&blob_path, &blob)
+                                                                    .unwrap_or_else(|e| {
+                                                                        panic!("write {blob_path}: {e}")
+                                                                    });
+                                                                println!(
+                                                                    "vpux-dsie: BLOB EMITTED {} bytes ({:.1} s, rss {:.0} MB) -> {blob_path}",
+                                                                    blob.len(),
+                                                                    tp.elapsed().as_secs_f64(),
+                                                                    rss_mb()
+                                                                );
+                                                                if let Ok(golden_path) =
+                                                                    std::env::var(
+                                                                        "ZEOLITE_DSIE_GOLDEN",
+                                                                    )
+                                                                {
+                                                                    let golden = std::fs::read(
+                                                                        &golden_path)
+                                                                    .unwrap_or_else(|e| {
+                                                                        panic!("read {golden_path}: {e}")
+                                                                    });
+                                                                    let report =
+                                                                        zeolite::vpux::diff::diff_blobs(
+                                                                            &blob, &golden,
+                                                                        );
+                                                                    let rendered = zeolite::vpux::diff::render_report(&report);
+                                                                    println!("{rendered}");
+                                                                    let rpt = format!(
+                                                                        "{blob_path}.diff.txt"
+                                                                    );
+                                                                    std::fs::write(&rpt, &rendered)
+                                                                        .unwrap_or_else(|e| {
+                                                                            panic!(
+                                                                                "write {rpt}: {e}"
+                                                                            )
+                                                                        });
+                                                                    println!(
+                                                                        "vpux-dsie: BLOB DIFF LEDGER -> {rpt}"
+                                                                    );
+                                                                }
+                                                            }
+                                                            Err(e) => println!(
+                                                                "vpux-dsie: BLOB EMISSION STOP: {e}"
+                                                            ),
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                                 Err(err) => {
                                     println!(
