@@ -3326,22 +3326,18 @@ fn main() {
                         // walk's stop (the crossed prefix's exit) vs
                         // the reference's own census at the same
                         // member boundary (the ORDER=BEFORE probe at
-                        // the stopping member). MILE-25: the boundary
-                        // moved PAST the whole tiling family — the walk
-                        // now crosses members 38-62 (TSA's 1139
-                        // trace-pinned strategies, CSoIC's 1D decline,
-                        // the VF family's dump-proven identity, OPT's
-                        // [1,10,1,1]->[1,31,1,1] adjustment, member 53
-                        // ApplyTiling's +7669 products, the
-                        // post-ApplyTiling canonicalizer's -3118
-                        // const-tile folds, AdjustMemorySpace's +21757
-                        // CMX Copies) and stops at member 63
-                        // OptimizeSharedInputCopyForConcat (the
-                        // Concat-rooted member — the next-mile owner).
-                        // The gate now points at
-                        // docs/data/census/ds25-osc-entry.txt (the
-                        // ds25-osc-entry.ir probe, the reference's
-                        // census entering that member), 44274 ops.
+                        // the stopping member). MILE-26: THE WALK IS
+                        // COMPLETE — all 80 DefaultHW members cross
+                        // (member 63 OSC's dump-proven identity, the
+                        // member-65 Copy-pair folds -335, member 66
+                        // CMXConcat's +84 (103 Concats retyped CMX),
+                        // the member-67 dead-copy erasure -3042, the
+                        // workloads pipeline's 5-D grouped arm, member
+                        // 78 SHVOps' +904). The gate now points at
+                        // docs/data/census/ds26-dhw-exit.txt (the
+                        // ds26-oemc-after.ir probe, the reference's
+                        // census at the DefaultHW EXIT — after
+                        // OutlineEntireMainContent), 41885 ops.
                         if let Ok(exit_ref) = std::env::var("ZEOLITE_DSIE_DHW_EXIT_CENSUS") {
                             let mut refc: std::collections::BTreeMap<String, u32> =
                                 std::collections::BTreeMap::new();

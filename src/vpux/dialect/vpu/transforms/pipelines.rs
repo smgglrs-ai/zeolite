@@ -75,9 +75,10 @@
 use crate::vpux::dialect::vpu::transforms::adjust_memory_space::AdjustMemorySpacePass;
 use crate::vpux::dialect::vpu::transforms::convert_op_to_dma_for_performant_execution::ConvertOpToDMAForPerformantExecutionPass;
 use crate::vpux::dialect::vpu::transforms::ensure_nce_ops_size_requirements::EnsureNCEOpsSizeRequirementsPass;
-use crate::vpux::ir::types::DimsOrder;
-use crate::vpux::ir::{IrContext, OpName};
+use crate::vpux::ir::types::{DimsOrder, MemoryKind};
+use crate::vpux::ir::{IrContext, OpId, OpName, ValueId};
 use crate::vpux::passes::canonicalizer::CanonicalizerPass;
+use crate::vpux::passes::ie::func_bodies;
 use crate::vpux::passes::{Pass, PassContext, PassError, UntranslatedPass};
 
 /// VPU ops implementing `VPU::NCEOpInterface` (the AdjustMemorySpace /
@@ -1286,25 +1287,17 @@ pub fn build_vpu_default_hw_pipeline_40xx() -> Vec<VpuEntry> {
     ));
     // ---- back in buildDefaultHWPipeline :161-184 ----
     v.push(VpuEntry::Pass(Box::new(AdjustMemorySpacePass)));
-    v.push(noop(
-        "VPU.OptimizeSharedInputCopyForConcat",
-        "dialect/VPU/transforms/passes/optimize_shared_input_copy_for_concat.cpp:87 — VPU.ConcatOp",
-        NoOpCondition::AbsentOp("VPU", "Concat"),
-    ));
+    v.push(VpuEntry::Pass(Box::new(
+        crate::vpux::dialect::vpu::transforms::optimize_shared_input_copy_for_concat::OptimizeSharedInputCopyForConcatPass,
+    )));
     // NPU40XX :163 — the translated pass (the same pattern set)
     v.push(VpuEntry::Pass(Box::new(OptimizeConcatSlot3)));
     v.push(canon()); // :164
-    v.push(noop(
-        "VPU.CMXConcat",
-        "dialect/VPU/transforms/passes/cmx_concat.cpp:1628 — walks VPU.ConcatOp",
-        NoOpCondition::AbsentOp("VPU", "Concat"),
-    ));
+    v.push(VpuEntry::Pass(Box::new(
+        crate::vpux::dialect::vpu::transforms::cmx_concat::CMXConcatPass,
+    )));
     v.push(canon()); // :167
-    v.push(noop(
-        "VPU.MoveReflectPadToCMX",
-        "dialect/VPU/transforms/passes/move_reflect_pad_to_cmx.cpp:365 — walks VPU.ConcatOp (reflect-pad concat patterns)",
-        NoOpCondition::AbsentOp("VPU", "Concat"),
-    ));
+    v.push(VpuEntry::Pass(Box::new(MoveReflectPadToCMXNoOpOrGap)));
     v.push(noop(
         "VPU.MoveTensorOpsToCMX",
         "dialect/VPU/transforms/passes/move_tensor_ops_to_cmx.cpp:44-75 — BOTH walks root at mlir tensor-dialect ops (the NCE arm requires the input Copy's producer to be a tensor::PadOp :53-56; the second walk roots at tensor::InsertSliceOp :66) — the substrate has no tensor-dialect ops, and AdjustMemorySpace's CMX copies always have layer-op producers",
@@ -1350,8 +1343,8 @@ pub fn build_vpu_default_hw_pipeline_40xx() -> Vec<VpuEntry> {
     ));
     v.push(noop(
         "VPU.LegalizeDynamicShapeConcatForSWLayers",
-        "dialect/VPU/transforms/passes/legalize_dynamic_shape_concat_for_sw_layers.cpp:23,95 — VPU.ConcatOp (dynamic shapes)",
-        NoOpCondition::AbsentOp("VPU", "Concat"),
+        "dialect/VPU/transforms/passes/legalize_dynamic_shape_concat_for_sw_layers.cpp:37-77 — the ConcatViewRewriter root requires a Core::BoundedTensorType output (the dynamic-shape bounded form); the substrate's NdType is static-only and no bounded type exists in this compile — the pattern declines on every Concat by construction (dump-proven: the reference's own BEFORE/AFTER sections are census-identical, 40981 ops)",
+        NoOpCondition::ConfigGuard,
     ));
     v.push(noop(
         "Shave.ExternalKernelMemSpaceAdjustment",
@@ -1378,6 +1371,214 @@ pub fn build_vpu_default_hw_pipeline_40xx() -> Vec<VpuEntry> {
         ),
     ));
     v
+}
+
+// ---------------------------------------------------------------------------
+// MoveReflectPadToCMX — the no-op-or-gap member (mile-26)
+// ---------------------------------------------------------------------------
+
+/// move_reflect_pad_to_cmx.cpp:365-460 `matchReflectPadPatterns` —
+/// the FULL match, as a checked predicate (the rewrite behind it is
+/// un-translated; a match errors loudly). Dump-proven absent on the
+/// LLM graph (the reference's own BEFORE/AFTER sections are
+/// census-identical, ds26-tocmx-{before,after}.ir, 40981 ops): no
+/// Concat carries the reflect-pad Slice-of-QuantizeCast/ShapeCast
+/// input form.
+fn reflect_pad_pattern_matches(ctx: &IrContext, concat: OpId) -> bool {
+    // :365-369 — the concat output must be in DDR
+    if ctx.value_type(ctx.op(concat).results[0]).mem_kind != MemoryKind::DDR {
+        return false;
+    }
+    // :72-115 `checkInputTypes` — exactly ONE Copy/QuantizeCast/
+    // ShapeCast input def, all inputs Slice|QuantizeCast or all
+    // PermuteCast|Copy
+    let inputs = ctx.op(concat).operands.clone();
+    let mut found_copy_op: Option<OpId> = None;
+    let mut copy_op_count = 0usize;
+    let mut all_slice_or_quantize = true;
+    let mut all_permute_or_copy = true;
+    for &input in &inputs {
+        let Some(def) = ctx.defining_op(input) else {
+            all_slice_or_quantize = false;
+            all_permute_or_copy = false;
+            continue;
+        };
+        let n = &ctx.op(def).name;
+        let is_qc_sc =
+            *n == OpName::new("VPU", "QuantizeCast") || *n == OpName::new("VPU", "ShapeCast");
+        let is_copy = *n == OpName::new("VPU", "Copy");
+        let is_slice = *n == OpName::new("VPU", "Slice");
+        let is_pc = *n == OpName::new("VPU", "PermuteCast");
+        if is_qc_sc || is_copy {
+            copy_op_count += 1;
+            if found_copy_op.is_none() {
+                found_copy_op = Some(def);
+            }
+        }
+        if !is_slice && !is_qc_sc {
+            all_slice_or_quantize = false;
+        }
+        if !is_pc && !is_copy {
+            all_permute_or_copy = false;
+        }
+    }
+    if copy_op_count != 1 {
+        return false;
+    }
+    let Some(input_copy) = found_copy_op else {
+        return false;
+    };
+    if !(all_slice_or_quantize || all_permute_or_copy) {
+        return false;
+    }
+    // :377-391 — the padding is on exactly one dimension
+    let input_shape = ctx
+        .value_type(ctx.op(input_copy).results[0])
+        .shape
+        .raw()
+        .to_vec();
+    let output_shape = ctx
+        .value_type(ctx.op(concat).results[0])
+        .shape
+        .raw()
+        .to_vec();
+    let mut dim_to_pad: i64 = -1;
+    for (i, (a, b)) in input_shape.iter().zip(output_shape.iter()).enumerate() {
+        if a != b {
+            if dim_to_pad != -1 {
+                return false;
+            }
+            dim_to_pad = i as i64;
+        }
+    }
+    if dim_to_pad == -1 {
+        return false;
+    }
+    // :394-447 — the input pattern loop
+    let mut cmx_to_ddr_copy: Option<ValueId> = None;
+    let mut has_permute_cast_input = false;
+    for &input in &inputs {
+        let Some(input_op) = ctx.defining_op(input) else {
+            return false;
+        };
+        let n = ctx.op(input_op).name.clone();
+        if n == OpName::new("VPU", "Slice") {
+            // arm 1: Slice of a QuantizeCast/ShapeCast fed by a Copy
+            let source = ctx.op(input_op).operands[0];
+            let Some(src_def) = ctx.defining_op(source) else {
+                return false;
+            };
+            let src_name = ctx.op(src_def).name.clone();
+            if src_name != OpName::new("VPU", "QuantizeCast")
+                && src_name != OpName::new("VPU", "ShapeCast")
+            {
+                return false;
+            }
+            let slice_out = ctx
+                .value_type(ctx.op(input_op).results[0])
+                .shape
+                .raw()
+                .to_vec();
+            if slice_out.get(dim_to_pad as usize).copied().unwrap_or(0) != 1 {
+                return false;
+            }
+            cmx_to_ddr_copy = Some(ctx.op(src_def).operands[0]);
+        } else if n == OpName::new("VPU", "PermuteCast") {
+            // arm 2: PermuteCast of a Slice
+            let pc_src = ctx.op(input_op).operands[0];
+            let Some(slice) = ctx.defining_op(pc_src) else {
+                return false;
+            };
+            if ctx.op(slice).name != OpName::new("VPU", "Slice") {
+                return false;
+            }
+            let pc_out = ctx
+                .value_type(ctx.op(input_op).results[0])
+                .shape
+                .raw()
+                .to_vec();
+            if pc_out.get(dim_to_pad as usize).copied().unwrap_or(0) != 1 {
+                return false;
+            }
+            cmx_to_ddr_copy = Some(ctx.op(slice).operands[0]);
+            has_permute_cast_input = true;
+        } else if n == OpName::new("VPU", "Copy")
+            || n == OpName::new("VPU", "QuantizeCast")
+            || n == OpName::new("VPU", "PermuteCast")
+            || n == OpName::new("VPU", "ShapeCast")
+        {
+            continue;
+        } else {
+            return false;
+        }
+    }
+    // :449-461 — the head copy must be CMX→DDR
+    let Some(c2d) = cmx_to_ddr_copy else {
+        return false;
+    };
+    let Some(c2d) = ctx.defining_op(c2d) else {
+        return false;
+    };
+    if ctx.op(c2d).name != OpName::new("VPU", "Copy") {
+        return false;
+    }
+    let from_cmx = ctx.value_type(ctx.op(c2d).operands[0]).mem_kind == MemoryKind::CMX_NN;
+    let to_ddr = ctx.value_type(ctx.op(c2d).results[0]).mem_kind == MemoryKind::DDR;
+    if !(from_cmx && to_ddr) {
+        return false;
+    }
+    // :463-476 — the inputCopy-is-Copy tail
+    if ctx.op(input_copy).name == OpName::new("VPU", "Copy") {
+        if !has_permute_cast_input {
+            return false;
+        }
+        let fc = ctx.value_type(ctx.op(input_copy).operands[0]).mem_kind == MemoryKind::CMX_NN;
+        let td = ctx.value_type(ctx.op(input_copy).results[0]).mem_kind == MemoryKind::DDR;
+        if !(fc && td) {
+            return false;
+        }
+    }
+    true
+}
+
+/// `MoveReflectPadToCMXPass` — the walk with the loud-gap form: the
+/// match is checked per Concat; a firing form (the reflect-pad
+/// concat) errors LOUDLY (the VPUNN-cost-beneficial move + the type
+/// propagation of the rewrite are the recorded un-translated surface).
+pub struct MoveReflectPadToCMXNoOpOrGap;
+
+impl Pass for MoveReflectPadToCMXNoOpOrGap {
+    fn name(&self) -> &'static str {
+        "VPU.MoveReflectPadToCMX"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/VPU/transforms/passes/move_reflect_pad_to_cmx.cpp:343-460 (matchReflectPadPatterns + checkInputTypes)"
+    }
+    fn run(&mut self, ctx: &mut IrContext, _pc: &PassContext) -> Result<(), PassError> {
+        for body in func_bodies(ctx) {
+            for op in ctx.walk_block(body) {
+                if ctx.op(op).block.is_none() {
+                    continue;
+                }
+                if ctx.op(op).name == OpName::new("VPU", "Concat")
+                    && reflect_pad_pattern_matches(ctx, op)
+                {
+                    return Err(PassError {
+                        pass: "VPU.MoveReflectPadToCMX",
+                        message: format!(
+                            "the reflect-pad concat pattern matched at {:?} — the \
+                             rewrite (the CMX move + return-type propagation, \
+                             move_reflect_pad_to_cmx.cpp:377-520) is untranslated; \
+                             reference: {}",
+                            ctx.op(op).loc,
+                            self.reference()
+                        ),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------------------

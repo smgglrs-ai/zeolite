@@ -17,7 +17,9 @@ import sys
 from collections import Counter
 
 OP_RE = re.compile(r"=\s+([A-Za-z_][\w.]*\.[A-Za-z_]\w*)[\s(<]")
-HDR_RE = re.compile(r"^// -----// IR Dump Before (.+?) //-----")
+# MILE-26: ORDER=AFTER dumps carry "IR Dump After <Pass>" headers —
+# both orders parse (the section name carries the side)
+HDR_RE = re.compile(r"^// -----// IR Dump (Before|After) (.+?) //-----")
 
 
 def main(path: str) -> None:
@@ -30,7 +32,7 @@ def main(path: str) -> None:
                 if m:
                     if sec is not None:
                         emit(sec, counts)
-                    sec = m.group(1)
+                    sec = f"{m.group(2)} [{m.group(1)}]"
                     counts = Counter()
                 continue
             if line.startswith("loc("):

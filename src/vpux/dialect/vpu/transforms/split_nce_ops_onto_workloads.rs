@@ -227,21 +227,31 @@ fn input_for_output_dim(
     Ok((begin, end))
 }
 
-/// The 4D activation channel count of a type.
-fn channels(ty: &crate::vpux::ir::types::NdType) -> Result<i64, PassError> {
-    let shape = ty.shape.raw();
-    if shape.len() != 4 {
-        return Err(PassError {
+/// The activation channel count of a type — `DimsGroups5D::Act` for
+/// the grouped 5-D form (dims.hpp:229-246: G=0, N=1, C=2, H=3, W=4),
+/// `Dims4D::Act` otherwise (N=0, C=1, H=2, W=3). MILE-26: the LLM
+/// graph's grouped-5D NCE activations (the AFOL
+/// AdjustShapeForNCEMatMul products) reach the workload back-inference
+/// — the 5-D arm of backInferWorkload (workload_split_utils.cpp
+/// :917-921).
+fn act_dims(shape: &[i64]) -> Result<(usize, usize, usize), PassError> {
+    match shape.len() {
+        4 => Ok((1, 2, 3)), // (C, H, W)
+        5 => Ok((2, 3, 4)), // DimsGroups5D::Act
+        other => Err(PassError {
             pass: PASS,
             message: format!(
-                "a {}-D NCE activation — the grouped 5D workload form has no \
-                 corpus carrier (generateWorkloads' 5-D arm, \
-                 workload_split_utils.cpp:216-231)",
-                shape.len()
+                "a {other}-D NCE activation — not a classified activation \
+                 form (Dims4D::Act / DimsGroups5D::Act)"
             ),
-        });
+        }),
     }
-    Ok(shape[1])
+}
+
+fn channels(ty: &crate::vpux::ir::types::NdType) -> Result<i64, PassError> {
+    let shape = ty.shape.raw();
+    let (c, _, _) = act_dims(shape)?;
+    Ok(shape[c])
 }
 
 /// `VPU.SplitNCEOpsOntoWorkloadsPass` — the 1-DPU/1-cluster
@@ -294,12 +304,15 @@ impl Pass for SplitNCEOpsOntoWorkloadsPass {
                     });
                 }
                 let os = out_ty.shape.raw();
+                let (oc, oh, ow) = act_dims(os)?;
                 let mpe_mode = if os.len() == 5 {
+                    // workload_split_utils.cpp:163-166 — the 5-D
+                    // (grouped-matmul) output shape forces CUBOID_16x16
                     MPE_CUBOID_16X16
                 } else if name.op == "NCE.Eltwise" {
                     MPE_CUBOID_8X16
                 } else if name.op == "NCE.Convolution" {
-                    get_mpe_mode_for_conv(os[1], os[2], os[3])
+                    get_mpe_mode_for_conv(os[oc], os[oh], os[ow])
                 } else {
                     // MAXPOOL/AveragePool/DepthConvolution/Permute —
                     // Cuboid16MpeModeModel (nce_op_interfaces.cpp:71-73, 95)
@@ -307,8 +320,9 @@ impl Pass for SplitNCEOpsOntoWorkloadsPass {
                 };
                 // the output tile: the full extent, W/H/C coords (the
                 // DPUTask's print order — the dump's own [W-1, H-1,
-                // OC-1])
-                let out_end = [os[3] - 1, os[2] - 1, os[1] - 1];
+                // OC-1]; the 5-D grouped form's C/H/W at
+                // DimsGroups5D::Act indices)
+                let out_end = [os[ow] - 1, os[oh] - 1, os[oc] - 1];
                 ctx.set_attr(
                     op,
                     "workload_out_start",
@@ -380,12 +394,13 @@ impl Pass for ComputeNCEInputWorkloadsPass {
                     let geom = kernel_geometry(ctx, op)?;
                     let in_ty = ctx.value(ctx.op(op).operands[0]).ty.clone();
                     let is_ = in_ty.shape.raw();
+                    let (_, ih, iw) = act_dims(is_)?;
                     let (in_y_begin, in_y_end) = input_for_output_dim(
                         0,
                         out_end[1] + 1,
                         geom.ky,
                         geom.sy,
-                        is_[2],
+                        is_[ih],
                         geom.pad_top,
                         geom.pad_bottom,
                     )?;
@@ -394,7 +409,7 @@ impl Pass for ComputeNCEInputWorkloadsPass {
                         out_end[0] + 1,
                         geom.kx,
                         geom.sx,
-                        is_[3],
+                        is_[iw],
                         geom.pad_left,
                         geom.pad_right,
                     )?;
@@ -451,13 +466,16 @@ impl Pass for ComputeNCEInputWorkloadsPass {
                 let geom = kernel_geometry(ctx, op)?;
                 let in_ty = ctx.value(ctx.op(op).operands[0]).ty.clone();
                 let is_ = in_ty.shape.raw();
-                // the W/H input windows (backInferWorkload :985-999)
+                let (_, ih, iw) = act_dims(is_)?;
+                // the W/H input windows (backInferWorkload :985-999,
+                // the dimH/dimW selection :918-920 — DimsGroups5D for
+                // the grouped form)
                 let (in_y_begin, in_y_end) = input_for_output_dim(
                     0,
                     out_end[1] + 1,
                     geom.ky,
                     geom.sy,
-                    is_[2],
+                    is_[ih],
                     geom.pad_top,
                     geom.pad_bottom,
                 )?;
@@ -466,7 +484,7 @@ impl Pass for ComputeNCEInputWorkloadsPass {
                     out_end[0] + 1,
                     geom.kx,
                     geom.sx,
-                    is_[3],
+                    is_[iw],
                     geom.pad_left,
                     geom.pad_right,
                 )?;

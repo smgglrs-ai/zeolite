@@ -13,6 +13,7 @@
 pub mod adjust_for_optimized_layers;
 pub mod adjust_memory_space;
 pub mod adjust_memory_space_for_shv_ops;
+pub mod cmx_concat;
 pub mod concat_repeating_blocks_outlining;
 pub mod convert_op_to_dma_for_performant_execution;
 pub mod detect_in_place_eltwise;
@@ -22,6 +23,7 @@ pub mod ensure_nce_ops_size_requirements;
 pub mod move_convert_around_viewlike_ops;
 pub mod move_view_ops_to_vf;
 pub mod optimize_concat;
+pub mod optimize_shared_input_copy_for_concat;
 pub mod pipelines;
 pub mod recompute_sparsity_ptrs;
 pub mod sparsify_weights;

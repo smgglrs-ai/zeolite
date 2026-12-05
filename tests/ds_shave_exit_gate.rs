@@ -23,14 +23,15 @@
 //! Concats declined by the reference's own outliner), the member-6
 //! AFOL FIRING gate (MILE-23: AdjustForOptimizedLayers translated —
 //! +112 AffineReshapes, ds-afol-after.txt the target) and the
-//! WALK-BOUNDARY gate — MILE-25: the tiling family CROSSED (member 38
-//! assigns the 1139 trace-pinned strategies, member 53 ApplyTiling
-//! applies them, members 39-62 pass incl. the post-ApplyTiling
-//! canonicalizer folds and AdjustMemorySpace's +21757 CMX Copies) and
-//! the stop moved to member 63 OptimizeSharedInputCopyForConcat (the
-//! Concat-rooted member); the exit census ==
-//! docs/data/census/ds25-osc-entry.txt, the reference's census
-//! entering that member (44274 ops, every row exact). Run with:
+//! WALK-BOUNDARY gate — MILE-26: THE DEFAULTHW WALK IS COMPLETE (all
+//! 80 members, no loud stop): the members 63-78 crossed (member 63
+//! OSC translated + dump-proven identity, the member-65 Copy-pair
+//! folds −335, member 66 CMXConcat translated +84 (103 Concats
+//! retyped CMX), the member-67 dead-copy erasure −3042, the workloads
+//! pipeline's 5-D grouped arm, member 78 SHVOps +904) and the exit
+//! census == docs/data/census/ds26-dhw-exit.txt (the reference's own
+//! OutlineEntireMainContent-AFTER census, 41885 ops — THE NINTH
+//! BOUNDARY: the DefaultHW exit). Run with:
 //! `cargo test --test ds_shave_exit_gate --release -- --ignored`
 //! (skips when the DeepSeek genai golden is absent from the cache).
 
@@ -62,8 +63,16 @@ fn shave_exit_census_gate() {
     let afol_ref = manifest.join("docs/data/census/ds-afol-entry.txt");
     let ense_ref = manifest.join("docs/data/census/ds-ense2-entry.txt");
     let osc_ref = manifest.join("docs/data/census/ds25-osc-entry.txt");
+    let dhw_exit_ref = manifest.join("docs/data/census/ds26-dhw-exit.txt");
     for r in [
-        &ie_ref, &nce_ref, &shave_ref, &dhw_ref, &afol_ref, &ense_ref, &osc_ref,
+        &ie_ref,
+        &nce_ref,
+        &shave_ref,
+        &dhw_ref,
+        &afol_ref,
+        &ense_ref,
+        &osc_ref,
+        &dhw_exit_ref,
     ] {
         assert!(
             r.is_file(),
@@ -84,7 +93,7 @@ fn shave_exit_census_gate() {
         .env("ZEOLITE_DSIE_SHAVE_CENSUS", &shave_ref)
         .env("ZEOLITE_DSIE_DHW_CENSUS", &dhw_ref)
         .env("ZEOLITE_DSIE_DHW_WALK", "1")
-        .env("ZEOLITE_DSIE_DHW_EXIT_CENSUS", &osc_ref)
+        .env("ZEOLITE_DSIE_DHW_EXIT_CENSUS", &dhw_exit_ref)
         .output()
         .expect("spawn the dsie walk");
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -172,6 +181,34 @@ fn shave_exit_census_gate() {
          +338 Concat / +690 NCE.Convolution / +18 NCE.Eltwise / +2092 Slice \
          at member 14 (the FFN 3-way + lm_head 19-way C tilings)"
     );
+    // MILE-25: the walk boundary moved to member 14 — members 7-13
+    // crossed (the absent-root no-ops + the member-10 canonicalizer
+    // whose Reshape fold matches the reference: -5 Reshape, +1 AR,
+    // +1 ShapeCast). MILE-24: member 14 CROSSED — THE TILING BAND
+    // (ensure_nce_ops_size_requirements.rs): the FFN convs' 17920-OC
+    // 3-way C tiling + the lm_head 151936-OC conv/Eltwise 19-way
+    // tiling land (applyTileStrategy: fillDividedTiles with the
+    // 16-alignment, makeTile, the reassembly Concat), the band's
+    // members 15-37 cross (OptimizeConcat#1's EliminateConcat, the
+    // SparsifyWeights firing, the band canonicalizer's const-tile
+    // folds + FuseConcatsWithDifferentAxes flattening, #2 and
+    // OptimizeConcat#2), and the walk stops at member 38
+    // TilingStrategyAssignment — the VPUNN strategy-search boundary
+    // (the embedding GatherDMA does not fit CMX untiled). The exit
+    // census == the reference's own census entering #2 (the band
+    // exit, docs/data/census/ds-ense2-entry.txt, 17966 ops — the
+    // SECOND section of the ds23-ense1-entry.ir probe).
+    assert!(
+        stdout.contains("[DHW 14] PASS VPU.EnsureNCEOpsSizeRequirements#1"),
+        "member 14 EnsureNCEOpsSizeRequirements#1 no longer passes — the \
+         tiling-band translation broke (the C-out tiling arms)"
+    );
+    assert!(
+        stdout.contains("census delta +3138 after 'VPU.EnsureNCEOpsSizeRequirements#1'"),
+        "the tiling band's firing form changed — the reference adds exactly \
+         +338 Concat / +690 NCE.Convolution / +18 NCE.Eltwise / +2092 Slice \
+         at member 14 (the FFN 3-way + lm_head 19-way C tilings)"
+    );
     // MILE-25: member 38 CROSSED — THE VPUNN STRATEGY-SEARCH RESOLUTION
     // (tiling_strategy_assignment.rs, the trace-pinned form): the
     // GatherDMA decline fix (only indices+output count in CMX,
@@ -199,19 +236,57 @@ fn shave_exit_census_gate() {
          +1139 Concat / +112 Convert / +1380 NCE.Convolution / +5038 Slice \
          at member 53 (the 1139 pinned strategies applied)"
     );
+    // MILE-26: THE LAST 17 MEMBERS (63-79) CROSSED — THE DEFAULTHW
+    // WALK IS COMPLETE (80 members, no loud stop). The member-63
+    // identity (OptimizeSharedInputCopyForConcat translated, the
+    // pattern declines everywhere — no Concat carries the
+    // Copy(CMX→DDR)-input + ≥2-Concat-user shape; the reference's own
+    // AFTER dump censuses equal to the member-63 entry, 44274 ops),
+    // the member-65 canonicalizer's −335 (the VPU.Copy
+    // FuseCopies/EliminateCopyPairs canonicalizations, the 195 direct
+    // CMX→DDR→CMX NCE-chain pairs), member 66 CMXConcat TRANSLATED
+    // (103 of 246 Concats retyped CMX: 84 input-only-arm inserts +
+    // 19 output-pattern bypasses, net +84), the member-67 −3042
+    // (the dead-copy erasure), the census identities 68-77 (the
+    // reflect-pad match predicate, the workloads pipeline with the
+    // DimsGroups5D 5-D grouped arm, the bounded-type guards), and
+    // member 78 AdjustMemorySpaceForSHVOps' +904 (the RMS/
+    // BitwiseAnd/Sin/Cos/Tile/ReduceSum attach-list members).
     assert!(
-        stdout.contains("DHW walk STOP at member 63 'VPU.OptimizeSharedInputCopyForConcat'"),
-        "the walk no longer stops at member 63 OptimizeSharedInputCopyForConcat \
-         (the Concat-rooted member beyond the tiling family) — if it crossed \
-         further, re-derive the boundary census gate at the new stop (the \
+        stdout.contains("[DHW 63] PASS VPU.OptimizeSharedInputCopyForConcat"),
+        "member 63 OptimizeSharedInputCopyForConcat no longer passes — the \
+         shared-input-copy translation broke"
+    );
+    assert!(
+        stdout.contains("census delta -335 after 'mlir.canonicalizer'")
+            && stdout.contains("census delta +84 after 'VPU.CMXConcat'")
+            && stdout.contains("census delta -3042 after 'mlir.canonicalizer'"),
+        "the member-65/66/67 firing forms changed — the reference's own \
+         probes pin -335 (the Copy pairs) / +84 (CMXConcat's 103 retyped \
+         Concats) / -3042 (the dead-copy erasure)"
+    );
+    assert!(
+        stdout.contains("[DHW 78] PASS VPU.AdjustMemorySpaceForSHVOps"),
+        "member 78 AdjustMemorySpaceForSHVOps no longer passes — the SHV \
+         CMX-placement translation broke"
+    );
+    assert!(
+        stdout.contains("census delta +904 after 'VPU.AdjustMemorySpaceForSHVOps'"),
+        "the SHVOps firing form changed — the reference adds exactly +904 \
+         Copies at member 78 (ds26-shvops-after.txt, 19368)"
+    );
+    assert!(
+        stdout.contains("DHW walk COMPLETE (80 members, no loud stop)"),
+        "the walk no longer COMPLETES — a DefaultHW member beyond 79 \
+         became loud (re-derive the boundary at the new stop, the \
          ORDER=BEFORE probe protocol)"
     );
     assert!(
         stdout.contains("DHW-EXIT CENSUS GATE PASS"),
-        "THE DHW-EXIT CENSUS GATE IS OPEN — the crossed prefix's exit \
-         census no longer matches docs/data/census/ds25-osc-entry.txt (the \
-         reference's census entering OptimizeSharedInputCopyForConcat, 44274 \
-         ops: the tiling family's products + the canonicalizer folds + the \
-         21757 AdjustMemorySpace CMX Copies, every row exact)"
+        "THE DHW-EXIT CENSUS GATE IS OPEN — the DefaultHW-exit census \
+         (the walk's completion state) no longer matches \
+         docs/data/census/ds26-dhw-exit.txt (the reference's own \
+         OutlineEntireMainContent-AFTER census, 41885 ops: the ninth \
+         boundary — every row exact)"
     );
 }

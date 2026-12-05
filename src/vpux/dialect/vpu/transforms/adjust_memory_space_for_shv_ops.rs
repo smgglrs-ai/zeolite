@@ -87,6 +87,17 @@ const SOFTWARE_LAYER_OPS: &[&str] = &[
     // the converted_to_f16 chains keep their DDR round trips.
     "Greater",
     "Select",
+    // MILE-26 (the LLM graph's member-78 firing): the attach list
+    // members the DeepSeek graph carries — RMS (57), BitwiseAnd (2),
+    // Sin/Cos/Tile/ReduceSum (1 each). Without them member 78 inserts
+    // +719 copies instead of the reference's +904 (the RMS io pairs
+    // and the singleton SW ops stay DDR-rooted)
+    "RMS",
+    "BitwiseAnd",
+    "Sin",
+    "Cos",
+    "Tile",
+    "ReduceSum",
 ];
 
 /// The SwIoDmaOpInterface members (VPU/ops/base.td:60-72; the corpus
@@ -162,23 +173,25 @@ fn strided_slice_can_be_copies(ctx: &IrContext, op: OpId) -> bool {
 /// inputElementType.isF32() && (dst.isBF16() || dst.isF16()).
 fn is_convert_supported_on_dma(ctx: &IrContext, op: OpId) -> Result<bool, PassError> {
     let od = ctx.op(op);
-    let dst = od
-        .attrs
-        .get("dst_elem_type")
-        .and_then(|a| a.as_str())
-        .ok_or_else(|| PassError {
-            pass: "VPU.AdjustMemorySpaceForSHVOps",
-            message: format!(
-                "VPU.Convert at '{:?}' carries no dst_elem_type attr — the per-axis \
-                 Convert form is not translated (adjust_memory_space_for_shv_ops.cpp:98)",
-                od.loc
-            ),
-        })?;
+    // VPU_ConvertOp's `dstElemType` is a TypeAttr op argument
+    // (data_type.td:39-40 — MANDATORY in the reference; getDstElemType
+    // reads it). The substrate stamps `dst_elem_type` as a Str attr at
+    // Convert creation (ie.rs/nce.rs) — but the LLM graph's tiling-
+    // created Converts (ApplyTiling's KV arms) carry the type in the
+    // RESULT only. The result's element type IS the dstElemType
+    // (inferReturnTypes, convert.cpp:35-52) — the faithful fallback.
+    let dst_f16 = match od.attrs.get("dst_elem_type").and_then(|a| a.as_str()) {
+        Some(dst) => matches!(dst.to_lowercase().as_str(), "f16" | "bf16"),
+        None => {
+            let out = ctx.value_type(od.results[0]).elem_type;
+            matches!(
+                out,
+                crate::vpux::ir::types::ElemType::F16 | crate::vpux::ir::types::ElemType::BF16
+            )
+        }
+    };
     let in_f32 = ctx.value_type(od.operands[0]).elem_type == crate::vpux::ir::types::ElemType::F32;
-    // the attr is stamped by the Convert creation (ie.rs/nce.rs) —
-    // accept both spellings the substrate carries
-    let out_dma = matches!(dst.to_lowercase().as_str(), "f16" | "bf16");
-    Ok(in_f32 && out_dma)
+    Ok(in_f32 && dst_f16)
 }
 
 /// willBeBufferizedToShave (:93-101).

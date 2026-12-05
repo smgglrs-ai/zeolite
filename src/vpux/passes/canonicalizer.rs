@@ -201,6 +201,7 @@ pub(crate) fn try_fold(ctx: &mut IrContext, op: OpId) -> Result<bool, String> {
         VpuShapeCast,
         QuantizeCast,
         LayoutCast,
+        VpuCopy,
         Other,
     }
     let kind = {
@@ -231,6 +232,11 @@ pub(crate) fn try_fold(ctx: &mut IrContext, op: OpId) -> Result<bool, String> {
             ("VPU", "ShapeCast") => FoldKind::VpuShapeCast,
             ("IE", "QuantizeCast") => FoldKind::QuantizeCast,
             ("IE", "LayoutCast") => FoldKind::LayoutCast,
+            // VPU::CopyOp::fold (VPU/IR/ops/copy.cpp:155-161) — the
+            // identity fold; the FuseCopies/EliminateCopyPairs
+            // canonicalization patterns are registered in the pattern
+            // set below (copy.cpp:258-262)
+            ("VPU", "Copy") => FoldKind::VpuCopy,
             _ => FoldKind::Other,
         }
     };
@@ -685,6 +691,23 @@ pub(crate) fn try_fold(ctx: &mut IrContext, op: OpId) -> Result<bool, String> {
             let out_ty = ctx.value(results[0]).ty.clone();
             if let Some(folded) = fold_const_quantize_cast(ctx, op, out_ty) {
                 ctx.replace_all_uses_with(results[0], folded);
+                ctx.erase_op(op);
+                return Ok(true);
+            }
+            Ok(false)
+        }
+        FoldKind::VpuCopy => {
+            // VPU/IR/ops/copy.cpp:155-161 `CopyOp::fold` — a copy whose
+            // input and output types are EQUAL folds to its input.
+            // MILE-26 (the member-65/67 canonicalizers): AdjustMemorySpace
+            // leaves Copy(CMX→DDR)→Copy(DDR→CMX) pairs around the NCE
+            // chains — FuseCopies/EliminateCopyPairs (the patterns
+            // below, registered :258-262) collapse them here: −335 at
+            // member 65, the −3042 dead-copy erasure at member 67 (the
+            // CMXConcat bypasses of member 66)
+            let input = ctx.op(op).operands[0];
+            if ctx.value(input).ty == ctx.value(results[0]).ty {
+                ctx.replace_all_uses_with(results[0], input);
                 ctx.erase_op(op);
                 return Ok(true);
             }
@@ -5678,6 +5701,117 @@ impl RewritePattern for FuseConcat {
 /// VpuFuseConcatsWithDifferentAxes — the FFN tiles' C-axis Concats
 /// under the 12-way layer Concats flatten THERE (different axes), so
 /// this same-axis arm declines on the band's products.
+// ---------------------------------------------------------------------------
+// VPU.CopyOp::getCanonicalizationPatterns (VPU/IR/ops/copy.cpp:258-262)
+// — FuseCopies then EliminateCopyPairs, the registration order.
+// MILE-26: the member-65 canonicalizer's −335 Copy owner (the LLM
+// graph's AdjustMemorySpace NCE chains carry Copy(CMX→DDR)→Copy(DDR→CMX)
+// pairs; EliminateCopyPairs removes both, FuseCopies collapses the rest)
+// and the member-67 −3042 erasure's enabler (CMXConcat's bypassed
+// copies die through these + the trivially-dead DCE).
+// ---------------------------------------------------------------------------
+
+/// copy.cpp:171-187 `FuseCopies` — Copy(Copy(x, m1), m2) → Copy(x, m2).
+pub struct VpuFuseCopies;
+impl RewritePattern for VpuFuseCopies {
+    fn name(&self) -> &'static str {
+        "VpuFuseCopies"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/VPU/IR/ops/copy.cpp:171-187 (registered :258-262, first)"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(OpName::new("VPU", "Copy"))
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
+        // the driver's collect is name-UNION across the pattern set —
+        // a pattern must confirm its own root before matching
+        if rw.ctx.op(op).name != OpName::new("VPU", "Copy") {
+            return Ok(false);
+        }
+        let input = rw.ctx.op(op).operands[0];
+        let Some(prod) = rw.ctx.defining_op(input) else {
+            return Ok(false);
+        };
+        if rw.ctx.op(prod).name != OpName::new("VPU", "Copy") {
+            return Ok(false);
+        }
+        // the distributed-type decline (:176-186) — no distributed
+        // types exist at 1 tile (MultiClusterStrategyAssignment no-op)
+        let producer_input = rw.ctx.op(prod).operands[0];
+        // replaceOpWithNewOp<CopyOp>(origOp, producerInput, origOutMemSpace)
+        // — the new copy reads the producer's input at ORIG's output
+        // memory space
+        let out_ty = rw.ctx.value(rw.ctx.op(op).results[0]).ty.clone();
+        let in_ty = rw.ctx.value(producer_input).ty.clone();
+        let new_ty = crate::vpux::ir::types::NdType::new(
+            crate::vpux::ir::types::Shape(in_ty.shape.0.clone()),
+            in_ty.order,
+            in_ty.elem_type,
+            out_ty.mem_kind,
+        );
+        let loc = rw.ctx.op(op).loc.clone().unwrap_or_default();
+        let collapsed = crate::vpux::ir::create_op_at(
+            rw.ctx,
+            OpName::new("VPU", "Copy"),
+            vec![producer_input],
+            vec![new_ty],
+            Some(loc),
+            crate::vpux::ir::InsertPos::Before(op),
+        );
+        let new_v = rw.ctx.op(collapsed).results[0];
+        let old_v = rw.ctx.op(op).results[0];
+        rw.ctx.replace_all_uses_with(old_v, new_v);
+        rw.ctx.erase_op(op);
+        Ok(true)
+    }
+}
+
+/// copy.cpp:196-249 `EliminateCopyPairs` — Copy(Copy(x)) with the
+/// producer's input type equal to the consumer's output type: BOTH
+/// copies go (RAUW to the producer's input; the producer dies via the
+/// trivially-dead DCE). The DistributedCast arm (:220-243) is the
+/// 1-tile unreachable (no distributed types — the same judgment as the
+/// FuseCopies decline).
+pub struct VpuEliminateCopyPairs;
+impl RewritePattern for VpuEliminateCopyPairs {
+    fn name(&self) -> &'static str {
+        "VpuEliminateCopyPairs"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/VPU/IR/ops/copy.cpp:196-249 (registered :258-262, second)"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(OpName::new("VPU", "Copy"))
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
+        // the driver's collect is name-UNION across the pattern set —
+        // a pattern must confirm its own root before matching
+        if rw.ctx.op(op).name != OpName::new("VPU", "Copy") {
+            return Ok(false);
+        }
+        let input = rw.ctx.op(op).operands[0];
+        let Some(prod) = rw.ctx.defining_op(input) else {
+            return Ok(false);
+        };
+        if rw.ctx.op(prod).name != OpName::new("VPU", "Copy") {
+            return Ok(false);
+        }
+        let producer_input = rw.ctx.op(prod).operands[0];
+        let output = rw.ctx.op(op).results[0];
+        // :218 — the pair is eliminable only when the producer's input
+        // type equals the consumer's output type
+        if rw.ctx.value(producer_input).ty != rw.ctx.value(output).ty {
+            return Ok(false);
+        }
+        // :245-247 — replaceAllUsesWith(origOp.getOutput(),
+        // producerCopyOp.getInput())
+        rw.ctx.replace_all_uses_with(output, producer_input);
+        rw.ctx.erase_op(op);
+        Ok(true)
+    }
+}
+
 pub struct VpuFuseConcat;
 impl RewritePattern for VpuFuseConcat {
     fn name(&self) -> &'static str {
@@ -6526,6 +6660,13 @@ impl Pass for CanonicalizerPass {
             // ComposeSlice, the registration order
             set.add(Box::new(ProcessNegativeOffset));
             set.add(Box::new(ComposeSlice));
+            // VPU::CopyOp::getCanonicalizationPatterns
+            // (VPU/IR/ops/copy.cpp:258-262) — FuseCopies +
+            // EliminateCopyPairs, the registration order. MILE-26: the
+            // member-65 −335 owner (the AdjustMemorySpace NCE-chain
+            // Copy pairs)
+            set.add(Box::new(VpuFuseCopies));
+            set.add(Box::new(VpuEliminateCopyPairs));
             // fold + patterns to fixpoint (the greedy driver's outer
             // loop), with the trivially-dead erasure after each round.
             // Each iteration opens with the WORKLIST-POPULATION walk

@@ -334,6 +334,24 @@ fn stages() -> Vec<(&'static str, Box<dyn Pass>)> {
 fn build_characterization() -> String {
     let mut out = String::new();
     out.push_str("# vpux wave-6 oracle — per-op-class inventory at each pinned pipeline\n");
+    // STAGE45-DS26: VPU::CopyOp::getCanonicalizationPatterns LANDED
+    // (VPU/IR/ops/copy.cpp:258-262 — FuseCopies + EliminateCopyPairs
+    // + the identity fold, the MILE-26 member-65/67 owner).
+    // REFERENCE-VERIFIED on zdec2: the reference's own DefaultHW-exit
+    // dump (refdump zdec2-OutlineEntireMainContent-AFTER.ir) carries
+    // VPU.Copy=117 — the exact post-fold count (the pre-fold pin was
+    // 120; the pairs are the CMX→DDR→CMX chains around the
+    // expand_act_channels input copies). The DeepSeek LLM graph's own
+    // member-65/67 gates pin the same folds at -335/-3042.
+    out.push_str("# STAGE45-DS26 (2026-12-05): VPU::CopyOp::getCanonicalizationPatterns\n");
+    out.push_str("# LANDED (VPU/IR/ops/copy.cpp:258-262 — FuseCopies + EliminateCopyPairs\n");
+    out.push_str("# + the identity fold, the MILE-26 member-65/67 owner).\n");
+    out.push_str("# REFERENCE-VERIFIED on zdec2: the reference's own DefaultHW-exit\n");
+    out.push_str("# dump (zdec2-OutlineEntireMainContent-AFTER.ir) carries VPU.Copy=117\n");
+    out.push_str("# — the exact post-fold count (the pre-fold pin was 120; the pairs\n");
+    out.push_str("# are the CMX→DDR→CMX chains around the expand_act_channels input\n");
+    out.push_str("# copies). The DeepSeek LLM graph's member-65/67 gates pin the same\n");
+    out.push_str("# folds at -335/-3042.\n");
     out.push_str("# STAGE36-GQA15 (2026-12-01): VPU::ReshapeOp::getCanonicalizationPatterns\n");
     out.push_str("# LANDED (VPU/IR/ops/reshape.cpp:159-165 — VpuFuseReshapes +\n");
     out.push_str("# VpuConvertToShapeCast + VpuConvertToAffineReshape) + the MISSING\n");
