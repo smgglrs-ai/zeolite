@@ -75,7 +75,13 @@ fn section_of(blob: &[u8], name: &str) -> Option<Vec<u8>> {
 #[test]
 fn gqa7_params_probe() {
     let blob = emit_gqa_blob();
-    std::fs::write("/tmp/opencode/gqa7.blob", &blob).unwrap();
+    // (ds31: 311 KB, staged in the refdump cache — /tmp is wiped on
+    // reboots and the /tmp rule caps artifacts at 10 MB)
+    std::fs::write(
+        format!("{}/.cache/zeolite/refdump/gqa7.blob", env!("HOME")),
+        &blob,
+    )
+    .unwrap();
     let golden = std::fs::read(corpus_dir().join("zattn-gqa-rot.blob")).unwrap();
     let ours = section_of(&blob, "shave.params").unwrap();
     let gold = section_of(&golden, "shave.params").unwrap();
@@ -160,7 +166,14 @@ fn gqa7_alloc_slot_map() {
         println!("OUR  off={off:7} {ty:24} {name}");
     }
     println!("--- reference (feasible-AFTER.ir, golden build) ---");
-    let refir = std::fs::read_to_string("/tmp/opencode/gqa7/feasible-AFTER.ir").unwrap();
+    // (ds31: the reference dump moved out of /tmp — the 2026-12-05
+    // reboot wiped it; regenerated into the refdump cache via
+    // `mem-gate vpux-refdump.sh zattn-gqa-rot FeasibleAllocation AFTER`)
+    let refir = std::fs::read_to_string(format!(
+        "{}/.cache/zeolite/refdump/zattn-gqa-rot.AFTER.ir",
+        env!("HOME")
+    ))
+    .unwrap();
     for line in refir.lines() {
         if line.contains("DeclareBuffer <CMX_NN>") {
             println!("REF  {line}");

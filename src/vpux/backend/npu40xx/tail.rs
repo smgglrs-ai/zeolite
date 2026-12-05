@@ -106,11 +106,6 @@ const ROOT_ABSENT: &[(&str, &[(&str, &str)], &str)] = &[
         "fuse_ddr_copies_into_concats.cpp — roots on concat views",
     ),
     (
-        "VPUIP.OptimizeSubviewCopies",
-        &[("VPUIP", "SubView")],
-        "optimize_subview_copies.cpp — roots on SubView-copy chains",
-    ),
-    (
         "VPUIP.OptimizeTileOpAsNNDMA",
         &[("VPUIP", "PerAxisTileDMA"), ("VPU", "Tile")],
         "optimize_tile_op_as_nn_dma.cpp — roots on Tile ops",

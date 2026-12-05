@@ -96,7 +96,15 @@ fn shave_exit_census_gate() {
         );
     }
     let exe = env!("CARGO_BIN_EXE_zeolite");
-    let out = Command::new("bash")
+    // MILE-31: every heavy walk/diff spawn routes through the cgroup
+    // runner (scripts/heavy-run.sh — the 2026-12-05 reboot post-mortem:
+    // ulimit caps virtual memory but the 14.6-GB-RSS walk + the box
+    // baseline froze the host through swap thrash; MemoryMax makes the
+    // kernel stop the process loudly instead)
+    let heavy = manifest.join("scripts/heavy-run.sh");
+    let out = Command::new(&heavy)
+        .arg("16G")
+        .arg("bash")
         .arg("-c")
         .arg(format!(
             "ulimit -v 18000000; exec '{}' vpux-dsie '{}' '{}' '{}'",
@@ -360,7 +368,9 @@ fn shave_exit_census_gate() {
         osc_ours.is_file(),
         "the committed OptimizeCopies-exit census ledger is missing: {osc_ours:?}"
     );
-    let out2 = Command::new("bash")
+    let out2 = Command::new(&heavy)
+        .arg("16G")
+        .arg("bash")
         .arg("-c")
         .arg(format!(
             "ulimit -v 18000000; exec '{}' vpux-dsie '{}' '{}' '{}'",
@@ -428,8 +438,31 @@ fn shave_exit_census_gate() {
         );
     }
     assert!(
+        stdout2.contains("[BT 17] PASS VPUIP.OptimizeParallelCopies"),
+        "OptimizeParallelCopies no longer passes (the parallel-copy \
+         sibling fusion regressed)"
+    );
+    // MILE-31: OptimizeSubviewCopies TRANSLATED — the copy-removal
+    // family's first real owner. The LLM arbiter (the reference's own
+    // member-boundary dumps ds31-opc-after.ir / ds31-osc-after.ir):
+    // the member's delta is EXACTLY Copy -364 (336 child copies + 28
+    // parent copies), SubView total unchanged (336 DDR->CMX moves),
+    // memref.alloc unchanged — the reference's own delta at the same
+    // boundary
+    assert!(
+        stdout2.contains("[BT 18] PASS VPUIP.OptimizeSubviewCopies")
+            && stdout2.contains("[-364 VPUIP.Copy]"),
+        "OptimizeSubviewCopies no longer passes with the reference-exact \
+         Copy -364 delta (the channel-slicing SubView move regressed)"
+    );
+    assert!(
+        stdout2.contains("[BT 19] PASS VPUIP.FuseLastCopy"),
+        "FuseLastCopy no longer passes (the pre-fusion output-chain fold \
+         regressed)"
+    );
+    assert!(
         stdout2.contains("[BT 41] PASS VPUIP.CalculateAsyncRegionCycleCost"),
-        "the async family no longer crosses — a member between BT15 and \
+        "the async family no longer crosses — a member between BT20 and \
          BT41 regressed (the census deltas in the walk table name the owner)"
     );
     // MILE-29: the spilling pass LANDED — the walk no longer stops at
@@ -480,10 +513,13 @@ fn shave_exit_census_gate() {
     // standalone (the section-level ledger is the deliverable; the
     // committed docs/data/census/ds29-blob-diff.txt is the full form)
     assert!(
-        stdout2.contains("BLOB EMITTED 1532208528 bytes"),
-        "the LLM blob emission changed — expected 1532208528 bytes (the \
-         recorded mile-29 state: ours 1532208528 vs the golden \
-         1530478744, +0.113%)"
+        stdout2.contains("BLOB EMITTED 1532206160 bytes"),
+        "the LLM blob emission changed — expected 1532206160 bytes (the \
+         recorded mile-31 state: ours 1532206160 vs the golden \
+         1530478744, +0.113%; the mile-30 state was 1532208528 — \
+         OptimizeSubviewCopies removed the 336 child copies + 28 parent \
+         copies, -2368 B net: task.dma.0.0 -41,664 B, the spill \
+         composition +22,008 B managedBarrier — see (j.36))"
     );
     // MILE-30: perf.metrics is now PINNED from the reference probe
     // (the golden blob's own perf.metrics section — the VPUNN honest
@@ -493,7 +529,9 @@ fn shave_exit_census_gate() {
         "{}/.cache/zeolite/compiler-goldens/deepseek-genai.blob",
         env!("HOME")
     );
-    let out3 = Command::new("bash")
+    let out3 = Command::new(&heavy)
+        .arg("12G")
+        .arg("bash")
         .arg("-c")
         .arg(format!(
             "ulimit -v 12000000; exec '{}' vpux-diff '{}' '{}'",
@@ -506,11 +544,11 @@ fn shave_exit_census_gate() {
     assert!(
         !out3.status.success(),
         "the blob diff unexpectedly reported IDENTICAL — the recorded \
-         mile-30 state is the 21-section divergence ledger \
-         (docs/data/census/ds30-blob-diff.txt)"
+         mile-31 state is the 22-section divergence ledger \
+         (docs/data/census/ds31-blob-diff.txt)"
     );
     assert!(
-        stdout3.contains("a=1532208528 bytes b=1530478744 bytes"),
+        stdout3.contains("a=1532206160 bytes b=1530478744 bytes"),
         "the blob diff byte counts changed"
     );
     // MILE-30: perf.metrics FLIPPED to OK (the pinned reference-session
@@ -526,12 +564,24 @@ fn shave_exit_census_gate() {
         .lines()
         .filter(|l| l.contains("] ") && l.contains(" DIFF "))
         .count();
+    // MILE-31: the ledger moved 21 -> 22 sections — a MIXED round,
+    // honestly recorded (docs/data/census/ds31-blob-diff.txt + (j.36)):
+    // task.dma.0.0 SHRANK -41,664 B (the copy-removal win — the section
+    // gap to the golden 477,792 -> 436,128), but the spill scheduler's
+    // composition flipped program.bootstrap to DIFF (a barrier/worklist
+    // count word) and grew managedBarrier/workItem — the 28 parent CMX
+    // buffers now stay live across their 12 head-slice convs, and our
+    // FeasibleAllocation (with the BT13/15/16 copy-class buffers still
+    // un-removed) materializes +221 spill cells where the m30 state had
+    // +13. The member's own census delta is reference-EXACT (-364 Copy)
+    // — the growth is the composition through the still-open gaps.
     assert_eq!(
-        diff_sections, 21,
-        "the staged-diff section ledger changed — expected 21 diverging \
-         sections of 158 (docs/data/census/ds30-blob-diff.txt; the \
-         mile-30 closures: perf.metrics pinned, SetMemorySpace + the SE \
-         family no-op-proven); an owner closed or a new divergence opened"
+        diff_sections, 22,
+        "the staged-diff section ledger changed — expected 22 diverging \
+         sections of 158 (docs/data/census/ds31-blob-diff.txt; the \
+         mile-31 state: OptimizeSubviewCopies translated, task.dma.0.0 \
+         -41,664 B, program.bootstrap flipped DIFF via the spill \
+         composition); an owner closed or a new divergence opened"
     );
     // the gate's blob is a fresh-path artifact — clean it up (the
     // refdump cache keeps the recorded ds29-llm.blob)

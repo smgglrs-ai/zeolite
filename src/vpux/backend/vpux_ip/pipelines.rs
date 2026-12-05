@@ -225,11 +225,15 @@ pub fn build_optimize_copies_pipeline(enable_ops_as_dma: bool) -> Vec<BackendEnt
         BackendEntry::Pass(Box::new(
             crate::vpux::backend::vpux_ip::optimize_parallel_copies::OptimizeParallelCopiesPass,
         )),
-        gap(
-            "VPUIP.OptimizeSubviewCopies",
-            "dialect/VPUIP/transforms/passes/optimize_subview_copies.cpp",
-            6,
-        ),
+        // pipelines.cpp:76 — OptimizeSubviewCopies (TRANSLATED, the
+        // mile-31 session: the channel-slicing SubView moves after the
+        // Copy into CMX; the LLM arbiter = the reference's own
+        // member-boundary dumps — Copy -364 = 336 child copies + 28
+        // parent copies, 336 subviews DDR->CMX, alloc/subview totals
+        // unchanged; corpus no-op, the byte gates arbitrate)
+        BackendEntry::Pass(Box::new(
+            crate::vpux::backend::vpux_ip::optimize_subview_copies::OptimizeSubviewCopiesPass,
+        )),
         // :78 — TRANSLATED (the fin session): the copy-fusion family
         // member that folds the pre-fusion output chain — the ncebuf
         // session's +1-barrier owner (the copy-back's output_buff is

@@ -3918,3 +3918,126 @@ live in refdump/m30/).
    align repack, the quant-quant getRescaledBias, the
    QuantizationApproximation packing — each shrinks the
    buffer.Constant band.
+
+### (j.36) MILE-31 — OPTIMIZESUBVIEWCOPIES TRANSLATED (the copy-removal family's first real owner; the member delta reference-EXACT) + THE MEMORY-ENFORCEMENT HARD LAYER — an HONEST MIXED round at the blob: task.dma.0.0 −41,664 B, the ledger 21 -> 22 sections
+
+**The mission**: the (j.35) ranked entry — OptimizeSubviewCopies
+(optimize_subview_copies.cpp, 405 l, the smallest real copy-removal
+owner), then the family's rising members.
+
+**(1) THE TRANSLATION**
+(src/vpux/backend/vpux_ip/optimize_subview_copies.rs, 1:1):
+`safeRunOnFunc` :334-395 (the walk + SubviewConsumersMap grouping +
+the per-group rewrite: the producer-Copy optimization, the move, the
+old-subview/producer erases), `isOptimizableSubview` :69-124 (the
+not-already-CMX + 4D + data-only-on-C + VPU_DIMENSION_LIMIT +
+actually-slicing-C + getRequiredCMXSize({input})-fits gates, the
+RMS-clustering exclusion :106-121 — the parent Copy's input chain
+through PermuteCast/GenericReshape to a `builtin_RMS` SwKernel),
+`areSubviewConsumersCompatible` :126-200 (every child a Copy-to-NNCMX,
+every grandchild a CONV NCEClusterTask reading it as operand 0 — the
+topbuf->Slice skip — the per-conv CMX fit
+getRequiredCMXSize(conv) − copyOut + subviewSource, the distributed/
+non-distributed MIX check :194-197), `isParentCopyOptimizable`
+:281-328 (users-exactly-the-group's-subviews, copy-from-NNCMX, the
+input-larger-than-output CMX fit), `getNewCMXType` :217-237 +
+`createNewCopyOp` :202-215 (the top_buf alloc + Copy) +
+`moveSubviewsAfterCopy` :239-279 (the per-old-subview CMX subview at
+Before(subviews[0]), the child copies RAIUW'd + erased early-inc).
+Supports: `getRequiredCMXSize(NCEClusterTask)` (utils/utils.cpp:2359
+-2385 — the deduplicated CMX operands each mapped through
+`returnNonViewLikeType` :2344-2352, summed as total alloc sizes) and
+`getTotalCMXSize` (the trace-pinned 1,471,472 B effective CMX). The
+distributed arms are unreachable on the substrate (no value is
+distributed — the 1-tile oracle); the corpus is a NO-OP (the (j.28)
+wave-6 census — no corpus chain carries the
+SubView-with-Copy-consumers root; the five corpus byte gates
+arbitrate). 5 unit tests (the move + RMS exclusion + the non-CONV
+block + the extra-parent-user arm + the DDR-source top_buf arm).
+
+**(2) THE ARBITER — the reference's own member-boundary dumps**
+(ds31-opc-after.ir / ds31-osc-after.ir, ORDER=AFTER
+OptimizeParallelCopies / OptimizeSubviewCopies, 1.4 GB each — the
+reboot-survived predecessors' probes): the reference's delta at the
+member is Copy 16384 -> 16020 (**−364 = 336 child copies + 28 parent
+copies**), SubView-in-DDR 5672 -> 5336 / SubView-in-CMX 4234 -> 4570
+(**336 moved, total 9906 unchanged — subview-for-subview**),
+memref.alloc 17314 UNCHANGED. OUR walk: **[BT 18] PASS
+VPUIP.OptimizeSubviewCopies 35.4 ms [-364 VPUIP.Copy]** — the delta
+EXACT; SubView total and allocs unchanged (the walk's census-delta
+row is empty beyond Copy). The fire classes: LOUD 29 -> 28.
+
+**(3) THE BLOB — AN HONEST MIXED ROUND** (ours 1,532,206,160 B =
++0.113% of the golden 1,530,478,744, −2,368 B net vs mile-30; the
+emission 142 s at 13.9 GB RSS under the NEW cgroup bound — see (5)):
+- **task.dma.0.0 −41,664 B** (the section's gap to the golden
+  477,792 -> 436,128 — the 336 child-copy DMAs gone): THE EXPECTED
+  WIN, the first task.dma shrink of the convergence.
+- **the spill composition grew**: program.managedBarrier 161,184 ->
+  183,192 (+22,008 B), program.workItem +18,432 B,
+  program.bootstrap FLIPPED OK -> DIFF (a barrier/worklist count
+  word at +60) — **the ledger 21 -> 22 sections**
+  (docs/data/census/ds31-blob-diff.txt). ROOT (walk-table-pinned):
+  FeasibleAllocation's spill scheduler materializes **+221
+  async.yield spill cells (vs +13 at mile-30)** — the 28 parent CMX
+  buffers now stay LIVE across their 12 head-slice convs (the convs
+  read the parent's CMX input directly instead of per-slice 256-B
+  copy outputs), and with the BT13/15/16 copy-class buffers still
+  un-removed (the reference removed 1,708 copies BEFORE its own
+  OptimizeSubviewCopies) our CMX allocation graph crossed a spill
+  cliff. The member's own census delta is reference-EXACT — the
+  growth is the composition through the still-open gaps, and the
+  golden's own managedBarrier (158,544 — SMALLER than our mile-30
+  161,184) confirms the reference's trajectory removes barriers
+  through the family. VERDICT: keep the translation (the member is
+  dump-exact; un-doing it would be suppressing a correct owner to
+  game the section count), record the composition honestly, and
+  close the next family members — OptimizeDMACopies (BT13) /
+  OptimizeConcatViewCopies (BT15) / FuseDDRCopiesIntoConcats (BT16)
+  are now ALSO the path to relieving the spill pressure.
+
+**(4) THE REBOOT FALLOUT** (three stale-/tmp-artifact test failures,
+not regressions): gqa14_dbg3 read /tmp/opencode/gqa7.blob and
+gqa7_alloc_slot_map read /tmp/opencode/gqa7/feasible-AFTER.ir (both
+wiped; the reference dump REGENERATED via mem-gated
+`vpux-refdump.sh zattn-gqa-rot FeasibleAllocation AFTER` into the
+refdump cache, the tests re-pointed); mnist2/3/4 needed
+/tmp/opencode/mnist-dumps/ re-created (the writers don't mkdir).
+
+**(5) THE MEMORY-ENFORCEMENT HARD LAYER** (master 29e5301 pulled in;
+two gaps found and fixed on this branch): (a) build-sem.sh's
+`ulimit -v 6291456` + `CARGO_BUILD_JOBS=1` were DEAD CODE — both
+`exec` calls preceded them; moved before the execs. (b) the ulimit
+must be SOFT-only (`ulimit -Sv`): a hard 6-GB cap blocks the gate
+test's sanctioned heavy children (they raise to 18 GB inside
+heavy-run.sh) — the first gate run after (a) died exactly there.
+The gate test's two walk spawns + the diff spawn now route through
+`scripts/heavy-run.sh` (16G/12G cgroup MemoryMax); the emission ran
+at 13.9 GB RSS INSIDE the 16G cgroup — the enforcement holds.
+
+**GATES**: the extended `ds_shave_exit_gate --ignored` PASS in 428 s
+(the twelve boundary gates + THE BLOB at **1532206160 B** + the NEW
+BT18 assertion (PASS + the −364 delta) + the **22-section** ledger +
+the heavy-run routing); cargo test --release ALL GREEN (**1277**, +
+5); fmt clean; `zeolite blob` sha256
+795525b2f699354495325f8232216045608c064dcd60e1f0627be7401ec46c96
+EXACT (fresh path, the corpus no-op arbitrated); goldens + corpus
+read-only; every cargo through build-sem.sh; every walk/diff through
+heavy-run.sh; nothing over 10 MB in /tmp (the blob + ledgers in the
+refdump cache).
+
+**THE NEXT-MILE ENTRY POINTS** (mile-32):
+1. **OptimizeDMACopies** (BT13, the 2703-l dma_optimization machinery
+   — edge_collector/copy_reuse_planner/edit_plan_applier): the
+   largest pre-OptimizeCopies copy-class owner; with (3)'s finding it
+   is ALSO the spill-pressure relief valve (every removed
+   copy-class buffer frees CMX live ranges at FeasibleAllocation).
+2. **OptimizeConcatViewCopies** (6752 l) / **FuseDDRCopiesIntoConcats
+   (176 l) / WrapWithPermuteAsNNDMA (1992 l)** — the same class, in
+   the (j.35) ranking.
+3. **The spill-composition regression watch**: after each family
+   member lands, check the BT42 async.yield delta (13 -> 221 ->
+   ?) — it should FALL back toward the reference's trajectory as the
+   copy-class buffers leave the graph; if it does not, the spill
+   scheduler's eviction policy needs a second look.
+4. The weights-table loud gaps (unchanged, (j.25)).
