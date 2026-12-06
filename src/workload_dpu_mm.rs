@@ -195,6 +195,7 @@ impl DpuMatMulSpec {
             in_h: self.m.max(1),
             in_w: 1,
             post_op: DpuPostOp::None,
+            pallet: None,
         }
     }
 }

@@ -132,6 +132,14 @@ pub struct DpuConvSpec {
     /// Fused PPE post-op (Relu). None keeps the byte-exact golden
     /// reproduction (the golden conv is PPE-NOOP).
     pub post_op: DpuPostOp,
+    /// configurePalletization (expand_dpu_config_invariant_idu.cpp:60-91):
+    /// the weights' `!quant.quantile` storage — the pallet MODE (the
+    /// storage-bitwidth map {1: ONE_BIT_PLT, 2: TWO_BIT_PLT, 4:
+    /// FOUR_BIT_PLT}, lower_to_registers.hpp:278-284) + the 16-entry
+    /// quantile LUT (zero-padded), lowered 1:1 into the invariant's
+    /// wt_plt_cfg bits + pallet[8] words (:295-331). None = NO_PLT (the
+    /// plain/f16 weights — the majority class on the small corpora).
+    pub pallet: Option<(u32, [f64; 16])>,
 }
 
 impl DpuConvSpec {
@@ -153,6 +161,7 @@ impl DpuConvSpec {
             in_h: 2,
             in_w: 2,
             post_op: DpuPostOp::None,
+            pallet: None,
         }
     }
 
@@ -178,6 +187,7 @@ impl DpuConvSpec {
             in_h: 8,
             in_w: 8,
             post_op: DpuPostOp::None,
+            pallet: None,
         }
     }
 
@@ -200,6 +210,7 @@ impl DpuConvSpec {
             in_h: 8,
             in_w: 8,
             post_op: Default::default(),
+            pallet: None,
         }
     }
 
@@ -823,9 +834,16 @@ pub fn gen_conv_invariant(
         kpc |= 1 << 4;
     }
     kpc |= 1 << 15; // act_dense
-                    // wt_dense (:276) — SET only when the weights are dense; a
-                    // sparsity-compressed weights set (wtSparse) CLEARS it (the
-                    // golden m4's 0x40208220)
+                    // wt_plt_cfg (:278-284, the palletConfigMap) — the
+                    // weights' quantile-storage pallet mode (NONE=0,
+                    // ONE_BIT=1, TWO_BIT=2, FOUR_BIT=3); None (plain
+                    // weights) leaves NO_PLT=0
+    if let Some((mode, _)) = spec.pallet {
+        kpc |= mode << 13;
+    }
+    // wt_dense (:276) — SET only when the weights are dense; a
+    // sparsity-compressed weights set (wtSparse) CLEARS it (the
+    // golden m4's 0x40208220)
     if !plan.wt_sparse {
         kpc |= 1 << 16; // wt_dense
     }
@@ -861,6 +879,23 @@ pub fn gen_conv_invariant(
         kpc |= 1 << 22;
     }
     r.kernel_pad_cfg = kpc;
+    // lowerToRegIDUWeightsOp (:295-331): the 16 quantile LUT entries as
+    // wmode-typed values — FP16 bits here (the LLM's f16-expressed
+    // quantile weights; the U8/I8/BF16/FP8 arms of
+    // getPalletModeBitValue are the other storage classes) — zero-
+    // padded to 16 and packed two-per-u32 into pallet[8]
+    // (plt_idx_{2k} = the low half, pinned on the golden's record 0:
+    // {0,1,2,3,4,5,6,7,-8..-1} = 0x3c000000/0x42004000/...)
+    if let Some((_, lut)) = spec.pallet {
+        for k in 0..8 {
+            // the generic converter (round to nearest even) — the LUT
+            // entries are arbitrary f16 values incl. negatives
+            // (vpux::type::float16(value).to_bits())
+            let lo = crate::workload_dpu::f32_to_f16_bits_generic_pub(lut[2 * k] as f32) as u32;
+            let hi = crate::workload_dpu::f32_to_f16_bits_generic_pub(lut[2 * k + 1] as f32) as u32;
+            r.pallet[k] = lo | (hi << 16);
+        }
+    }
     // tensor_size: x=W_in, y=H_in of the input the IDU reads — the
     // task's input operand dims (IDUInActivationsOp over the task's
     // input TYPE, lower_to_registers.hpp:218-219): the slab view when
@@ -2660,6 +2695,7 @@ mod tests {
             in_h: 28,
             in_w: 28,
             post_op: DpuPostOp::Relu,
+            pallet: None,
         };
         let tiles = mnist.tiles();
         assert_eq!(tiles.len(), 1);
@@ -2707,6 +2743,7 @@ mod tests {
             in_h: 520,
             in_w: 16,
             post_op: DpuPostOp::None,
+            pallet: None,
         };
         let tiles = tall.tiles();
         assert_eq!(tiles.len(), 2);
@@ -2754,6 +2791,7 @@ mod tests {
             in_h: 1030,
             in_w: 16,
             post_op: DpuPostOp::None,
+            pallet: None,
         };
         let tiles = pool.tiles();
         assert_eq!(tiles.len(), 2);
@@ -2783,6 +2821,7 @@ mod tests {
             in_h: 520,
             in_w: 16,
             post_op: DpuPostOp::None,
+            pallet: None,
         };
         let plan = DpuCmxPlan::for_spec(&tall, 1, 1);
         let tiles = tall.tiles();
@@ -3314,6 +3353,7 @@ mod maxpool_tests {
             in_h: 8,
             in_w: 8,
             post_op: DpuPostOp::None,
+            pallet: None,
         }
     }
 
@@ -3480,5 +3520,83 @@ mod maxpool_tests {
         assert_eq!(plans[1].kg_table_addr, 0);
         assert_eq!(plans[1].wt_base, 0);
         assert!(end > 0);
+    }
+
+    /// MILE-44: the weight-table palletization LUT — the weights'
+    /// quantile storage sets wt_plt_cfg (FOUR_BIT_PLT = 3) and the 16
+    /// LUT entries land in pallet[8] as f16 pairs, pinned against the
+    /// golden deepseek-genai's task.dpu.invariant record 0 (the LUT
+    /// {0,1,2,3,4,5,6,7,-8..-1} — the type-shifted table of
+    /// convert_to_palletization_lut_strategy.cpp:41-58 at zp=0).
+    #[test]
+    fn pallet_lut_words() {
+        let spec = DpuConvSpec {
+            task: DpuTaskType::Conv,
+            c_in: 16,
+            c_out: 16,
+            kernel_h: 1,
+            kernel_w: 1,
+            stride_y: 1,
+            stride_x: 1,
+            pad_top: 0,
+            pad_bottom: 0,
+            pad_left: 0,
+            pad_right: 0,
+            in_h: 1,
+            in_w: 1,
+            post_op: DpuPostOp::None,
+            pallet: Some((
+                3,
+                [
+                    0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, -8.0, -7.0, -6.0, -5.0, -4.0, -3.0,
+                    -2.0, -1.0,
+                ],
+            )),
+        };
+        let plan = DpuCmxPlan::for_spec(&spec, 1, 1);
+        let task = DpuTaskCfg {
+            own_variant_addr: plan.variant_addr,
+            inv_idx: 0,
+            workload_id: 0,
+            wait_mask_lo: 0x2,
+            post_mask_lo: 0x4,
+            deprecated_pad: 0x401,
+            next_variant_addr: None,
+            is_last_variant: false,
+        };
+        let inv = gen_conv_invariant(&spec, &plan, &task, &spec.tiles()[0]);
+        let (kpc, pallet) = {
+            let r = &inv.registers;
+            (r.kernel_pad_cfg, r.pallet)
+        };
+        // wt_plt_cfg = FOUR_BIT_PLT (3) at bits 13-14 on top of the
+        // plain-weights form
+        assert_eq!(kpc & (3 << 13), 3 << 13);
+        // the golden record-0 pallet words (plt_idx_{2k} = the low half)
+        assert_eq!(
+            pallet,
+            [
+                0x3c00_0000,
+                0x4200_4000,
+                0x4500_4400,
+                0x4700_4600,
+                0xc700_c800,
+                0xc500_c600,
+                0xc200_c400,
+                0xbc00_c000,
+            ]
+        );
+        // a plain-weights spec keeps NO_PLT and the zero pallet
+        let plain = DpuConvSpec {
+            pallet: None,
+            ..spec
+        };
+        let inv2 = gen_conv_invariant(&plain, &plan, &task, &plain.tiles()[0]);
+        let (kpc2, pallet2) = {
+            let r = &inv2.registers;
+            (r.kernel_pad_cfg, r.pallet)
+        };
+        assert_eq!(kpc2 & (3 << 13), 0);
+        assert_eq!(pallet2, [0u32; 8]);
     }
 }

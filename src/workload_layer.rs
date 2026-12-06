@@ -2147,6 +2147,7 @@ pub fn build_layer_blob_w(
                             in_h: 1,
                             in_w: 1,
                             post_op: crate::workload_dpu_gen::DpuPostOp::None,
+                            pallet: None,
                         };
                         let mut inv = gen_conv_invariant(&cs, &pp.chunks[f], &task, &cs.tiles()[0]);
                         // te_dim z = the pane width - 1 (the pane is the

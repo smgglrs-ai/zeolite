@@ -2289,6 +2289,33 @@ fn emit_dpu_tasks(
             } else {
                 DpuPostOp::None
             },
+            // configurePalletization (expand_dpu_config_invariant_idu.
+            // cpp:60-91): the weights' !quant.quantile storage sets the
+            // pallet mode (the bitwidth map {1:ONE,2:TWO,4:FOUR}_BIT_PLT)
+            // and carries the 16-entry LUT (zero-padded) — lowered into
+            // wt_plt_cfg + pallet[8] by the invariant gen
+            // (lower_to_registers.hpp:278-331). MAXPOOL/AVEPOOL carry no
+            // weights — NO_PLT stays.
+            pallet: weights_v.and_then(|w| {
+                let ty = ctx.value_type(w);
+                let q = ty.quant.as_ref()?;
+                match q.storage() {
+                    crate::vpux::ir::types::QuantStorage::Quantile(qt) => {
+                        let mode = match qt.storage.bit_width() {
+                            1 => 1,
+                            2 => 2,
+                            4 => 3,
+                            _ => return None,
+                        };
+                        let mut lut = [0f64; 16];
+                        for (dst, src) in lut.iter_mut().zip(qt.quantiles.iter()) {
+                            *dst = *src;
+                        }
+                        Some((mode, lut))
+                    }
+                    _ => None,
+                }
+            }),
         };
         // the CMX plan: the operand buffers + the task locations (the
         // slot_operand frame above — the MAXPOOL tasks carry no

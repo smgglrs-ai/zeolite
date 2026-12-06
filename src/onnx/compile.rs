@@ -582,6 +582,7 @@ pub fn lower_opt(ir: &ModelIr, npu_head: bool) -> Result<CompiledModel, CompileE
             } else {
                 DpuPostOp::None
             },
+            pallet: None,
         };
 
         // Workload-split slab count (output tiling): a conv whose output
@@ -703,6 +704,7 @@ pub fn lower_opt(ir: &ModelIr, npu_head: bool) -> Result<CompiledModel, CompileE
                 in_h: out_shape[2] as usize,
                 in_w: out_shape[3] as usize,
                 post_op: DpuPostOp::None,
+                pallet: None,
             });
             dims = vec![1, c, pool_out_h, pool_out_w];
 
@@ -1005,6 +1007,7 @@ fn lower_npu_head_layer(
             in_h: h as usize,
             in_w: w as usize,
             post_op: DpuPostOp::None,
+            pallet: None,
         },
         pool: None,
         weight_table,
