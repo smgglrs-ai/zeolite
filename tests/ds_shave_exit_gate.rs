@@ -621,20 +621,26 @@ fn shave_exit_census_gate() {
         .lines()
         .filter(|l| l.contains("] ") && l.contains(" DIFF "))
         .count();
-    // MILE-34: the ledger HELD at 22 sections (same names) while the
-    // const-content band COLLAPSED — the patch-product const-CSE
-    // (docs/data/census/ds34-blob-diff.txt + (j.39)):
-    // buffer.Constant.0.constant 1207808 -> 15872 (-98.7%, the 106
-    // extra pristine weights-table consts merged per the reference's
-    // OperationFolder semantics), the blob -1191936 B net (now
-    // +0.0030% of the golden). task.dma.0.0 held at 58,240 (the
-    // copy-class owner, unchanged this mile).
+    // MILE-42: the ledger 22 -> 21 — THE METADATASECTION CLOSED (the
+    // Result tensor-name UNION: the OVResult tensor_names are the
+    // sorted producer-port names ∪ the Result layer's output_names —
+    // xml_deserialize_util.cpp:1346-1348 + :1410-1416; golden-pinned
+    // 57/57 on the ['447','448','hidden_states.9','present.0.key']
+    // chains where ours carried ['present.0.key'] alone; the section
+    // is now byte-identical, first divergence at +616976 GONE — see
+    // docs/data/census/ds42-blob-diff.txt + (j.47))
+    assert!(
+        stdout3
+            .lines()
+            .any(|l| l.contains("MetadataSection") && l.contains("OK")),
+        "MetadataSection diverged — the Result tensor-name union regressed"
+    );
     assert_eq!(
-        diff_sections, 22,
-        "the staged-diff section ledger changed — expected 22 diverging \
-         sections of 158 (docs/data/census/ds34-blob-diff.txt; the \
-         mile-34 state: the const band collapsed 1207808 -> 15872 with \
-         the ledger count held); an owner closed or a new divergence \
+        diff_sections, 21,
+        "the staged-diff section ledger changed — expected 21 diverging \
+         sections of 158 (docs/data/census/ds42-blob-diff.txt; the \
+         mile-42 state: MetadataSection flipped to OK with the Result \
+         tensor-name union); an owner closed or a new divergence \
          opened"
     );
     // the gate's blob is a fresh-path artifact — clean it up (the

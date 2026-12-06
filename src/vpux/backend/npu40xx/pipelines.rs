@@ -390,10 +390,13 @@ pub fn build_vpuip_default_hw_pipeline_40xx(
         "VPUIP.UnrollDistributedOps",
         "dialect/VPUIP/transforms/passes/unroll_distributed_ops.cpp",
     ));
-    v.push(gap(
-        "VPUIP.BatchMatMulToMatMul",
-        "dialect/VPUIP/transforms/passes/batch_matmul_to_matmul.cpp",
-    ));
+    // :166 — BatchMatMulToMatMul (TRANSLATED; the 5-d NCE task unroll
+    // — the SDPA batch-matmul forms, MILE-42: the old no-op proof
+    // rooted on BatchMatMul layers, but the pass roots on 5-d task
+    // OUTPUTS)
+    v.push(BackendEntry::Pass(Box::new(
+        crate::vpux::backend::vpux_ip::batch_matmul_to_matmul::BatchMatMulToMatMulPass,
+    )));
     // :208-210 — ShaveCodeGen VPUIP (off)
     v.push(gap(
         "VPUIP.DetectDMASplitCandidate",

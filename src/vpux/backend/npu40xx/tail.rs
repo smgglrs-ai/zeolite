@@ -121,11 +121,6 @@ const ROOT_ABSENT: &[(&str, &[(&str, &str)], &str)] = &[
         "unroll_distributed_ops.cpp — roots on distributed ops (the 1-tile oracle descriptor carries none)",
     ),
     (
-        "VPUIP.BatchMatMulToMatMul",
-        &[("VPU", "BatchMatMul"), ("VPUIP", "SW.Kernel")],
-        "batch_matmul_to_matmul.cpp — roots on BatchMatMul layers (the SW.Kernel scan re-checks the builtin name below)",
-    ),
-    (
         "VPUIP.SegmentHalos",
         &[("VPUIP", "NCEClusterTask")],
         "segment_halos.cpp — roots on DPU tasks (SW path has none)",
@@ -499,26 +494,10 @@ fn member_proof(ctx: &IrContext, name: &str) -> Option<&'static str> {
                 None
             }
         }
-        // BatchMatMulToMatMul: re-checks the SW.Kernel builtin names
-        // (the root scan above allows SW.Kernel through)
-        "VPUIP.BatchMatMulToMatMul" => {
-            let batch_kernel = ctx.walk_block(ctx.module_block()).into_iter().any(|o| {
-                ctx.op(o).name.dialect == "VPUIP"
-                    && ctx.op(o).name.op == "SW.Kernel"
-                    && ctx
-                        .get_attr(o, "kernel_function")
-                        .and_then(|a| a.as_str())
-                        .map(|s| s.contains("BatchMatMul"))
-                        .unwrap_or(false)
-            });
-            if !batch_kernel {
-                Some(
-                    "no BatchMatMul layer or builtin_BatchMatMul kernel — the pattern cannot match",
-                )
-            } else {
-                None
-            }
-        }
+        // (BatchMatMulToMatMul retired from the no-op proofs by
+        // MILE-42: the pass is TRANSLATED — its old proof rooted on
+        // BatchMatMul layers, but the pass roots on 5-d NCE task
+        // outputs)
         _ => None,
     }
 }
@@ -682,7 +661,6 @@ mod tests {
             "VPUIP.OptimizeConcatViewCopies",
             "VPUIP.WrapWithPermuteAsNNDMA",
             "VPUIP.MovePureViewOpBeforeCopy",
-            "VPUIP.BatchMatMulToMatMul",
         ]
     }
 }
