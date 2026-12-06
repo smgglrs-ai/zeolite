@@ -179,6 +179,14 @@ pub struct DataInfo {
     /// name (friendly name + ".i" when multi-output), else friendly name
     /// (IE.cpp:6366-6372).
     pub primary_name: String,
+    /// createLayerLocation(node.get_friendly_name(), …) — the DataInfo
+    /// op's OWN loc (IE.cpp:6402-6422): for a Result the RESULT layer's
+    /// friendly name (NOT the producer's — the primary-name half), for a
+    /// Parameter the parameter's. The AddBuffersForNetResults location
+    /// provider and UseUserPrecision's result Converts read it
+    /// (allocate_buffers_for_net_results.cpp:57-97,
+    /// utils/rewriter.cpp:411-416).
+    pub loc_name: String,
     /// importUserTensor — the user-facing tensor type.
     pub user_type: TensorType,
     pub original_shape: Option<TensorType>,
@@ -284,6 +292,23 @@ impl IeModule<'_> {
                 func,
                 "net_user_output_elems",
                 crate::vpux::ir::Attribute::StrArray(output_elems),
+            );
+            // the DataInfo LOCS (IE.cpp:6402-6422 createDataInfoOp —
+            // createLayerLocation(node.get_friendly_name(), …)): for a
+            // Result the RESULT layer's friendly name. Read by
+            // UseUserPrecision's result Converts (utils/rewriter.cpp:
+            // 411-416 cvtLoc = outputsInfo[i]->getLoc()) and the
+            // AddBuffersForNetResults location provider
+            // (allocate_buffers_for_net_results.cpp:57-97).
+            let output_locs: Vec<String> = self
+                .output_infos
+                .iter()
+                .map(|i| i.loc_name.clone())
+                .collect();
+            ctx.set_attr(
+                func,
+                "net_output_locs",
+                crate::vpux::ir::Attribute::StrArray(output_locs),
             );
         }
         let mut result_ids: Vec<Vec<crate::vpux::ir::ValueId>> = Vec::new();

@@ -289,6 +289,7 @@ mod tests {
     fn rope_input() -> (Vec<DataInfo>, Vec<DataInfo>) {
         let mk = |name: &str, n: i64, friendly: Option<String>| DataInfo {
             primary_name: name.to_string(),
+            loc_name: name.to_string(),
             user_type: f16(vec![1, 1, 1, n]),
             original_shape: None,
             friendly_name: friendly,

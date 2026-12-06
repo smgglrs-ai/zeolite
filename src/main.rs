@@ -3614,6 +3614,21 @@ fn main() {
                                                 .and_then(|v| v.parse().ok());
                                         let bt_dump_path =
                                             std::env::var("ZEOLITE_DSIE_BACKEND_DUMP").ok();
+                                        // MILE-40: ZEOLITE_DSIE_BACKEND_IR_BT=<i> +
+                                        // ZEOLITE_DSIE_BACKEND_IR=<path> — the
+                                        // full-IR dump after tail member i (the
+                                        // net func, nested regions walked) — the
+                                        // structural diff surface against the
+                                        // reference's own ORDER=BEFORE member
+                                        // dumps (ds36-fa-before.ir class). Zero
+                                        // behavior change: an output path,
+                                        // never /tmp.
+                                        let bt_ir_bt: Option<usize> =
+                                            std::env::var("ZEOLITE_DSIE_BACKEND_IR_BT")
+                                                .ok()
+                                                .and_then(|v| v.parse().ok());
+                                        let bt_ir_path =
+                                            std::env::var("ZEOLITE_DSIE_BACKEND_IR").ok();
                                         let mut bpre = census(&ctx);
                                         for (step, mut bpass) in [
                                             ("AddBuffersForNetResults", Box::new(
@@ -3779,6 +3794,121 @@ fn main() {
                                                             for (t, n) in &rows {
                                                                 println!(
                                                                     "vpux-dsie:   {t:<34} {n}"
+                                                                );
+                                                            }
+                                                        }
+                                                        if bt_ir_bt == Some(i) {
+                                                            if let Some(path) = bt_ir_path.clone() {
+                                                                // the net-func block, nested
+                                                                // regions walked depth-first
+                                                                // (the reference printer's
+                                                                // form: op head + operands +
+                                                                // regions)
+                                                                fn dump_block(
+                                                                    ctx: &zeolite::vpux::ir::IrContext,
+                                                                    block: zeolite::vpux::ir::BlockId,
+                                                                    depth: usize,
+                                                                    out: &mut String,
+                                                                )
+                                                                {
+                                                                    use std::fmt::Write as _;
+                                                                    let pad = "  ".repeat(depth);
+                                                                    for &op in &ctx.block(block).ops
+                                                                    {
+                                                                        let od = ctx.op(op);
+                                                                        let res: Vec<String> = od
+                                                                            .results
+                                                                            .iter()
+                                                                            .map(|&r| {
+                                                                                let t = &ctx.value(r).ty;
+                                                                                format!(
+                                                                                    "{:?}|{:?}|{:?}|{:?}",
+                                                                                    t.shape.raw(),
+                                                                                    t.order.to_permutation(),
+                                                                                    t.elem_type,
+                                                                                    t.mem_kind
+                                                                                )
+                                                                            })
+                                                                            .collect();
+                                                                        let _ = writeln!(
+                                                                            out,
+                                                                            "{pad}{} loc=[{}] res=[{}]",
+                                                                            od.name,
+                                                                            od.loc.clone().unwrap_or_default(),
+                                                                            res.join(", ")
+                                                                        );
+                                                                        for (k, &v) in od
+                                                                            .operands
+                                                                            .iter()
+                                                                            .enumerate()
+                                                                        {
+                                                                            let prod = ctx
+                                                                                .defining_op(v)
+                                                                                .map(|p| {
+                                                                                    format!(
+                                                                                        "{}@{}",
+                                                                                        ctx.op(p).name.op,
+                                                                                        ctx.op(p).loc.clone().unwrap_or_default()
+                                                                                    )
+                                                                                })
+                                                                                .unwrap_or_else(|| "arg".into());
+                                                                            let t =
+                                                                                &ctx.value(v).ty;
+                                                                            let _ = writeln!(
+                                                                                out,
+                                                                                "{pad}  op{k}: <- {prod} {:?}|{:?}|{:?}|{:?}",
+                                                                                t.shape.raw(),
+                                                                                t.order.to_permutation(),
+                                                                                t.elem_type,
+                                                                                t.mem_kind
+                                                                            );
+                                                                        }
+                                                                        for (k, a) in &od.attrs {
+                                                                            if let Some(arr) = a.as_int_array() {
+                                                                                let _ = writeln!(
+                                                                                    out,
+                                                                                    "{pad}  {k}={arr:?}"
+                                                                                );
+                                                                            } else if let zeolite::vpux::ir::Attribute::Int { value, .. } = a {
+                                                                                let _ = writeln!(
+                                                                                    out,
+                                                                                    "{pad}  {k}={value}"
+                                                                                );
+                                                                            } else if let Some(s) = a.as_str() {
+                                                                                let _ = writeln!(
+                                                                                    out,
+                                                                                    "{pad}  {k}={s:?}"
+                                                                                );
+                                                                            }
+                                                                        }
+                                                                        for &r in &od.regions {
+                                                                            for &b in &ctx
+                                                                                .region(r)
+                                                                                .blocks
+                                                                            {
+                                                                                dump_block(
+                                                                                    ctx,
+                                                                                    b,
+                                                                                    depth + 1,
+                                                                                    out,
+                                                                                );
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                }
+                                                                let mut out = String::new();
+                                                                if let Some(fb) =
+                                                                    net_func_block_for_dump(&ctx)
+                                                                {
+                                                                    dump_block(
+                                                                        &ctx, fb, 0, &mut out,
+                                                                    );
+                                                                }
+                                                                std::fs::write(&path, out).expect(
+                                                                    "write the backend IR dump",
+                                                                );
+                                                                println!(
+                                                                    "vpux-dsie: BACKEND IR dump after member {i} -> {path}"
                                                                 );
                                                             }
                                                         }

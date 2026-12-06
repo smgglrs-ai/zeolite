@@ -316,7 +316,12 @@ const GQA_CYCLE_COSTS: &[(&str, &str, i64)] = &[
     ("attn.sdpa.attention_full.output_matmul.as_fc.as_convolution.expand_act_channels.input-1-CMX", "DMA_NN", 1849),
     ("attn.sdpa.attention_full.output_matmul.as_fc.as_convolution.expand_act_channels.input-2-CMX", "DMA_NN", 1681),
     ("attn.sdpa.attention_full.output_matmul.as_fc.as_convolution.expand_act_channels", "DPU", 285),
-    ("", "DMA_NN", 1681),
+    // MILE-40 re-pin: the net-result writeback exec — the loc was ""
+    // before the DataInfo-loc restoration (the AddBuffersForNetResults
+    // location provider, allocate_buffers_for_net_results.cpp:57-97);
+    // the gqa Result layer's name is "output" (the reference's own
+    // DataInfo loc — IE.cpp:6402-6422). Cost/kind unchanged.
+    ("output", "DMA_NN", 1681),
 ];
 
 pub struct CalculateAsyncRegionCycleCostPass;

@@ -140,6 +140,23 @@ fn update_func_boundaries_for_net_results(
         }
         let ret = returns[0];
         let ret_operands: Vec<ValueId> = ctx.op(ret).operands.clone();
+
+        // getResultLocationProvider (:57-97): for the ENTRY-POINT func
+        // the provider reads the net.NetworkInfo outputs' DataInfo locs
+        // — outputsInfo[operand.getOperandNumber()]->getLoc() — and
+        // updateReturnOps (:109-125) uses it as the Copy's loc when
+        // present (the return op's own loc otherwise, :114-117). The
+        // DataInfo locs ride the func as `net_output_locs` (to_substrate
+        // stamps them — IE.cpp:6402-6422); empty = the net info absent
+        // (the reference's test arm).
+        let out_locs: Vec<String> = ctx
+            .get_attr(func, "net_output_locs")
+            .and_then(|a| match a {
+                crate::vpux::ir::Attribute::StrArray(v) => Some(v.clone()),
+                _ => None,
+            })
+            .unwrap_or_default();
+
         let mut appended: Vec<ValueId> = Vec::with_capacity(ret_operands.len());
         for &v in &ret_operands {
             let ty = ctx.value(v).ty.clone();
@@ -148,17 +165,21 @@ fn update_func_boundaries_for_net_results(
 
         // updateReturnOps<VPUIP::CopyOp> (:109-125): a Copy before the
         // return, the operand becomes the copy's output. The location
-        // provider (:57-97) reads the NetworkInfo outputs' locations —
-        // not modeled on this substrate; the copy carries the return
-        // op's (empty) loc, recorded.
+        // provider (:57-97) supplies the NetworkInfo output's loc
+        // (outputsInfo[idx]->getLoc()); with the net info absent the
+        // copy keeps the return op's loc (the empty test arm).
         for (idx, &v) in ret_operands.iter().enumerate() {
             let out_ty = ctx.value(appended[idx]).ty.clone();
+            let copy_loc = match out_locs.get(idx) {
+                Some(name) => Some(name.clone()),
+                None => ctx.op(ret).loc.clone(),
+            };
             let copy = crate::vpux::ir::create_op_at(
                 ctx,
                 OpName::new("VPUIP", "Copy"),
                 vec![v, appended[idx]],
                 vec![out_ty],
-                ctx.op(ret).loc.clone(),
+                copy_loc,
                 InsertPos::Before(ret),
             );
             let copy_out = ctx.op(copy).results[0];

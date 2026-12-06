@@ -82,6 +82,19 @@ fn user_elems(ctx: &IrContext, func: OpId, key: &str) -> Vec<ElemType> {
         .collect()
 }
 
+/// The net.DataInfo output LOCS (to_substrate's `net_output_locs` —
+/// IE.cpp:6402-6422: createLayerLocation over the RESULT node's
+/// friendly name). Empty when the net info is absent (the reference's
+/// test arm, utils/rewriter.cpp:377-381).
+fn output_locs(ctx: &IrContext, func: OpId) -> Vec<String> {
+    ctx.get_attr(func, "net_output_locs")
+        .and_then(|a| match a {
+            crate::vpux::ir::Attribute::StrArray(v) => Some(v.clone()),
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
 impl Pass for UseUserPrecisionPass {
     fn name(&self) -> &'static str {
         PASS
@@ -175,8 +188,12 @@ impl Pass for UseUserPrecisionPass {
                 module.values[arg.0 as usize].uses.clear();
             }
             // the result loop (:370-403): before every return, an
-            // IE.Convert onto the user elem (loc = UnknownLoc on this
-            // substrate — the output DataInfo locs are not carried)
+            // IE.Convert onto the user elem — the loc is the output
+            // DataInfo's location (utils/rewriter.cpp:411-416
+            // `cvtLoc = outputsInfo[p.index()]->getLoc()`), with the
+            // appendLoc(valueLoc, "out_{i}") fallback when the net
+            // info is absent (the test arm)
+            let out_locs = output_locs(module, func);
             let rets: Vec<OpId> = module
                 .block(body)
                 .ops
@@ -202,12 +219,30 @@ impl Pass for UseUserPrecisionPass {
                         strides: None,
                         quant: None,
                     };
+                    // utils/rewriter.cpp:411-416 — outputsInfo[i]'s loc,
+                    // else appendLoc(getValueLocation(val), "out_{i}")
+                    let cvt_loc = match out_locs.get(ind) {
+                        Some(name) => Some(name.clone()),
+                        None => {
+                            // appendLoc(getValueLocation(val), "out_{i}")
+                            // — the empty-base form drops the dot
+                            // (append_loc_str's convention)
+                            let base = module
+                                .defining_op(val)
+                                .and_then(|p| module.op(p).loc.clone())
+                                .unwrap_or_default();
+                            Some(crate::vpux::dialect::ie::append_loc_str(
+                                &base,
+                                &format!("out_{ind}"),
+                            ))
+                        }
+                    };
                     let cvt = crate::vpux::ir::create_op_at(
                         module,
                         OpName::new("IE", "Convert"),
                         vec![val],
                         vec![new_ty],
-                        None, // UnknownLoc (:386-392)
+                        cvt_loc,
                         crate::vpux::ir::InsertPos::Before(ret),
                     );
                     module.set_attr(

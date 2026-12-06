@@ -280,6 +280,7 @@ impl<'m, 'a> Importer<'m, 'a> {
                 .unwrap_or_default();
             self.input_infos.push(DataInfo {
                 primary_name,
+                loc_name: param.friendly_name.clone(),
                 user_type,
                 original_shape: None,
                 friendly_name: None,
@@ -324,6 +325,10 @@ impl<'m, 'a> Importer<'m, 'a> {
             tensor_names.sort();
             self.output_infos.push(DataInfo {
                 primary_name,
+                // IE.cpp:6402-6422 — the DataInfo loc is the RESULT
+                // node's friendly name (the xml Result layer's name),
+                // not the producer's
+                loc_name: result.friendly_name.clone(),
                 user_type,
                 original_shape: None,
                 friendly_name,
