@@ -4610,8 +4610,25 @@ points — all residual const classes now carry REAL ptrs):
   resident buffer 27 extra times), the ptr VALUE (98304 vs 131072 —
   the placement cascade), and the patch-product swizzle form (our
   raw 768 B vs the golden's 1024-B SwizzleConstant);
-- task.dma.0.0 +58,240 (the copy-class owner, unchanged), the
-  shave/WLM ±KB, the golden-only {1024, 2048} consts.
+- task.dma.0.0 +58,240 (the copy-class owner — the 27 extra DW DMAs
+  from the BT42 duplication are ~55 KB of DMA descriptors, the likely
+  bulk of it), the shave/WLM ±KB, the golden-only {1024, 2048} consts;
+- THE SWIZZLE WEIGHTS-ARM (the next-mile entry point, pinned): the
+  golden's DW consts carry the swizzled forms — Declare_70 =
+  RelocateWeightsTable + SwizzleConstant<5,4> stored as 1024 B (the
+  768-B table swizzled + size-aligned), the [48,16] weights const
+  swizzled 1536 -> 2048 B — ours carries both RAW (the ours-extra
+  1536×1 + the 768-B raw tables). The translation surface:
+  swizzling.cpp:264-416 canSwizzleWeights (the non-fused arm: the
+  weights AND weightTable must be Copy-from-const — the KV classes
+  decline, only the DW class + the [16,16] straggler qualify), the
+  two-walk + the multi-user consistency loop :808-836,
+  constantBufferSwizzling :472-540 + updateConstantTypeForSwizzling
+  :448-468 (the const re-typed + re-created), and the BYTE math —
+  const/attributes/swizzle_transform.cpp's AddressTransform (the
+  ram-cut/stagger physical-address remap, NPU40XX arm). Our
+  swizzling.rs is activation-arm-only (the weights arm was recorded
+  corpus-unreached — the LLM reaches it).
 
 **GATES**: cargo test --release 1291/0 (the five corpus byte gates
 GREEN — `zeolite blob` sha256 795525b2..c96 EXACT on fresh paths,
