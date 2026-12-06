@@ -2353,6 +2353,31 @@ fn main() {
                 }
                 counts
             }
+            // MILE-36: the net-func block for the FA-entry exec-table
+            // dump (feasible_allocation.rs net_func_block's shape —
+            // the block with the allocs + execs).
+            fn net_func_block_for_dump(
+                ctx: &zeolite::vpux::ir::IrContext,
+            ) -> Option<zeolite::vpux::ir::BlockId> {
+                let mut best: Option<(usize, zeolite::vpux::ir::BlockId)> = None;
+                for f in ctx.get_ops_by_name(ctx.module_block(), "func", "func") {
+                    let region = ctx.op(f).regions[0];
+                    let block = ctx.regions[region.0 as usize].blocks[0];
+                    let execs = ctx
+                        .block(block)
+                        .ops
+                        .iter()
+                        .filter(|&&o| {
+                            let od = ctx.op(o);
+                            od.name.dialect == "async" && od.name.op == "execute"
+                        })
+                        .count();
+                    if execs > 0 && best.map(|(s, _)| execs > s).unwrap_or(true) {
+                        best = Some((execs, block));
+                    }
+                }
+                best.map(|(_, b)| b)
+            }
             let entries = zeolite::vpux::passes::ie::build_ie_pipeline_40xx(
                 &zeolite::vpux::passes::ie::IEPipelineOptions::default(),
             );
@@ -3575,6 +3600,20 @@ fn main() {
                                             std::env::var("ZEOLITE_DSIE_BACKEND_CENSUS")
                                                 .ok()
                                                 .and_then(|v| v.parse().ok());
+                                        // MILE-36: ZEOLITE_DSIE_BACKEND_DUMP_BT=<i>
+                                        // + ZEOLITE_DSIE_BACKEND_DUMP=<path> — the
+                                        // FA-entry exec table (index, loc, executor
+                                        // kind, cycleCost attr) after tail member i:
+                                        // the guard surface for the pinned LLM
+                                        // VPUNN cost vector (the zdec13 method
+                                        // extended to the LLM — see
+                                        // calculate_async_region_cycle_cost.rs).
+                                        let bt_dump_bt: Option<usize> =
+                                            std::env::var("ZEOLITE_DSIE_BACKEND_DUMP_BT")
+                                                .ok()
+                                                .and_then(|v| v.parse().ok());
+                                        let bt_dump_path =
+                                            std::env::var("ZEOLITE_DSIE_BACKEND_DUMP").ok();
                                         let mut bpre = census(&ctx);
                                         for (step, mut bpass) in [
                                             ("AddBuffersForNetResults", Box::new(
@@ -3741,6 +3780,104 @@ fn main() {
                                                                 println!(
                                                                     "vpux-dsie:   {t:<34} {n}"
                                                                 );
+                                                            }
+                                                        }
+                                                        if bt_dump_bt == Some(i) {
+                                                            if let Some(path) = bt_dump_path.clone()
+                                                            {
+                                                                // the net-func block (the
+                                                                // FA driver's own home —
+                                                                // feasible_allocation.rs
+                                                                // net_func_block)
+                                                                let mut table = String::new();
+                                                                if let Some(fb) =
+                                                                    net_func_block_for_dump(&ctx)
+                                                                {
+                                                                    for (idx, &op) in ctx
+                                                                        .block(fb)
+                                                                        .ops
+                                                                        .iter()
+                                                                        .enumerate()
+                                                                    {
+                                                                        let od = ctx.op(op);
+                                                                        if od.name.dialect
+                                                                            != "async"
+                                                                            || od.name.op
+                                                                                != "execute"
+                                                                        {
+                                                                            continue;
+                                                                        }
+                                                                        let kind = ctx
+                                                                        .get_attr(
+                                                                            op, "VPUIP.executor",
+                                                                        )
+                                                                        .and_then(|a| {
+                                                                            a.as_str()
+                                                                        })
+                                                                        .map(|s| {
+                                                                            s.trim_start_matches(
+                                                                                '@',
+                                                                            )
+                                                                            .to_string()
+                                                                        })
+                                                                        .unwrap_or_else(
+                                                                                            || {
+                                                                                                // exec_kind's
+                                                                                                // inner-op
+                                                                                                // fallback
+                                                                                                // (feasible_allocation.rs
+                                                                                                // :202-206;
+                                                                                                // exec_layer_op
+                                                                                                // skips
+                                                                                                // the
+                                                                                                // pure
+                                                                                                // views)
+                                                                                                let body = ctx.exec_body_block(op);
+                                                                                                let inner = ctx.block(body).ops.iter().copied().find(|&io| {
+                                                                                                    let n = &ctx.op(io).name;
+                                                                                                    !(n.dialect == "VPUIP" && matches!(n.op.as_str(), "View" | "SubView" | "PermuteCast" | "GenericReshape" | "ShapeCast" | "QuantizeCast" | "DistributedCast" | "NonDistributedCast"))
+                                                                                                });
+                                                                                                match inner
+                                                                                                    .map(|io| ctx.op(io).name.op.clone())
+                                                                                                {
+                                                                                                    Some(t) if t == "NCEClusterTask" => "DPU".to_string(),
+                                                                                                    Some(t) if t == "SW.Kernel" => "SHAVE_ACT".to_string(),
+                                                                                                    // exec_kind's fallback (:205-206): every
+                                                                                                    // other layer op (the DMA family,
+                                                                                                    // ConcatView, ...) is DMA_NN
+                                                                                                    _ => "DMA_NN".to_string(),
+                                                                                                }
+                                                                                            },
+                                                                                        );
+                                                                        let cost = ctx
+                                                                            .get_attr(
+                                                                                op,
+                                                                                "cycleCost",
+                                                                            )
+                                                                            .and_then(|a| {
+                                                                                a.as_int()
+                                                                            })
+                                                                            .map(|v| v.to_string())
+                                                                            .unwrap_or_else(|| {
+                                                                                "-".to_string()
+                                                                            });
+                                                                        use std::fmt::Write as _;
+                                                                        let _ = writeln!(
+                                                                        table,
+                                                                        "{idx}\t{kind}\t{cost}\t{}",
+                                                                        od.loc
+                                                                            .clone()
+                                                                            .unwrap_or_default()
+                                                                    );
+                                                                    }
+                                                                }
+                                                                std::fs::write(&path, table)
+                                                                    .expect(
+                                                                        "write the backend dump",
+                                                                    );
+                                                                println!(
+                                                                "vpux-dsie: BACKEND dump after member {i} -> {path}"
+                                                            );
                                                             }
                                                         }
                                                     }
