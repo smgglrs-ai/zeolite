@@ -71,6 +71,23 @@ fn fuse_decline(ctx: &IrContext, task: OpId, why: &str) {
                 break;
             };
             let n = ctx.op(def).name.to_string();
+            // ZEOLITE_DEBUG_FUSE (mile-35): the multi-use census — the
+            // first producer's user count + user op names (the DW
+            // [48,16] copy-split owner hunt)
+            if out.is_empty() && std::env::var("ZEOLITE_DEBUG_FUSE").is_ok() {
+                let users: Vec<String> = ctx
+                    .users(v)
+                    .iter()
+                    .map(|&u| ctx.op(u).name.to_string())
+                    .collect();
+                out.push(format!("{n} users={}", users.len()));
+                out.push(format!("[{}]", users.join(",")));
+                match ctx.op(def).operands.first() {
+                    Some(&i) => v = i,
+                    None => break,
+                }
+                continue;
+            }
             out.push(n);
             match ctx.op(def).operands.first() {
                 Some(&i) => v = i,

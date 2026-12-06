@@ -154,6 +154,94 @@ fn patch_task(ctx: &mut IrContext, task: OpId) -> Result<(), PassError> {
 
     // getWeightsAndSparsityPointers (:152-170)
     let weights_ptr = root_buffer_pointer(ctx, weights);
+    // ZEOLITE_DEBUG_PATCH=1 (mile-35): the aliases-root census — the
+    // weights operand whose root is NOT a DeclareBuffer resolves the
+    // DEFAULT 0 (the reference's getRootBufferPointer :292-297 arm);
+    // this is the runtime-KV marshalling class (the 56 NCE.MatMul
+    // chains) whose ptr words then read base-0
+    if weights_ptr.is_none() && std::env::var("ZEOLITE_DEBUG_PATCH").is_ok() {
+        let ty = &ctx.value(weights).ty;
+        // the full aliases-walk trace (root_buffer_pointer's own hops,
+        // the arg/await/exec resolution included) — where the chain dies
+        let mut chain = Vec::new();
+        let mut v = weights;
+        'walk: for _ in 0..10 {
+            match ctx.value(v).def {
+                crate::vpux::ir::ValueDef::OpResult { op, index } => {
+                    let n = ctx.op(op).name.clone();
+                    if n.dialect == "VPURT" && n.op == "DeclareBuffer" {
+                        chain.push(format!(
+                            "DeclareBuffer@{}",
+                            ctx.get_attr(op, "byte_offset")
+                                .and_then(|a| a.as_int())
+                                .unwrap_or(-1)
+                        ));
+                        break 'walk;
+                    }
+                    chain.push(n.to_string());
+                    if n.dialect == "async" && (n.op == "await" || n.op == "execute") {
+                        let (exec, ridx) = if n.op == "await" {
+                            match ctx.value(ctx.op(op).operands[0]).def {
+                                crate::vpux::ir::ValueDef::OpResult { op: e, index: r } => (e, r),
+                                _ => {
+                                    chain.push("non-exec-future".into());
+                                    break 'walk;
+                                }
+                            }
+                        } else {
+                            (op, index)
+                        };
+                        match exec_yielded(ctx, exec, ridx) {
+                            Some(y) => v = y,
+                            None => {
+                                chain.push("no-yield".into());
+                                break 'walk;
+                            }
+                        }
+                    } else if is_view_like(&n) {
+                        v = view_source(ctx, op);
+                    } else {
+                        chain.push("NON-VIEW (the throw arm)".into());
+                        break 'walk;
+                    }
+                }
+                crate::vpux::ir::ValueDef::BlockArg { block, index } => {
+                    chain.push(format!("arg{index}"));
+                    // the exec-operand resolution (root_buffer_pointer's
+                    // BlockArg arm) — continue through the region boundary
+                    let region = ctx.block(block).parent;
+                    match ctx.region(region).parent {
+                        Some(exec) => {
+                            let deps = ctx
+                                .get_attr(exec, "async-deps-count")
+                                .and_then(|a| a.as_int())
+                                .unwrap_or(0) as usize;
+                            match ctx.op(exec).operands.get(deps + index) {
+                                Some(&i) => v = i,
+                                None => {
+                                    chain.push("exec-operand-missing".into());
+                                    break 'walk;
+                                }
+                            }
+                        }
+                        None => {
+                            chain.push("no-parent-exec".into());
+                            break 'walk;
+                        }
+                    }
+                }
+            }
+        }
+        eprintln!(
+            "patch-root0: task_type={} wt={:?}x{:?} w={:?}x{:?} wchain={}",
+            task_type,
+            ctx.value(weight_table).ty.shape.0,
+            ctx.value(weight_table).ty.elem_type,
+            ty.shape.0,
+            ty.elem_type,
+            chain.join(" <- ")
+        );
+    }
     let sparsity_ptr: i32 = sparsity_map
         .and_then(|m| root_buffer_pointer(ctx, m))
         .map(|p| p as i32)
@@ -336,81 +424,58 @@ fn patch_task(ctx: &mut IrContext, task: OpId) -> Result<(), PassError> {
 /// `getWeightsTableLoadingChainOps` (the fused arm,
 /// `ConstantFusing::getConstAndDma` + `getConstAndDmaRecImpl`
 /// :33-90): the operand's view chain → (the loading DMA, the const it
-/// copies, the root buffer's byte offset).
+/// copies, the root buffer's byte offset). The chain resolver here is
+/// the aliases walk restricted to the DMA arm: the table operand
+/// traces through the views/async forms to the NNDMA that carries the
+/// table const into CMX (a non-DMA root declines — the runtime-KV
+/// marshalling tables never enter this arm).
 fn loading_chain(ctx: &IrContext, v: ValueId) -> Option<(OpId, OpId, i64)> {
-    let (dma, _off) = resolve_to_dma(ctx, v)?;
+    let dma = resolve_to_loading_dma(ctx, v)?;
     let src = ctx.op(dma).operands[0];
     let c = ctx.defining_op(src)?;
     if ctx.op(c).name != OpName::new("const", "Declare") {
         return None;
     }
     // the root buffer: the DMA's output buffer
-    let out = ctx.op(dma).operands[1];
-    let root = root_buffer_offset(ctx, out)?;
+    let out = *ctx.op(dma).operands.last().expect("the output operand");
+    let def = ctx.defining_op(out)?;
+    if ctx.op(def).name != OpName::new("VPURT", "DeclareBuffer") {
+        return None;
+    }
+    let root = ctx.get_attr(def, "byte_offset").and_then(|a| a.as_int())?;
     Some((dma, c, root))
 }
 
-/// `getRootBufferPointer` (:289-327): the root buffer's byte offset +
-/// the SubView byte offsets on the chain (CMX-relative).
-fn root_buffer_pointer(ctx: &IrContext, v: ValueId) -> Option<i64> {
-    let (dma, off) = resolve_to_dma(ctx, v)?;
-    let out = ctx.op(dma).operands[1];
-    root_buffer_offset(ctx, out).map(|b| b + off)
-}
-
-/// The async-aware value resolver: a weight-path operand traces
-/// through the view chain (SubViews contributing byte offsets), the
-/// async.await / async.execute / exec-body-block-arg forms
-/// (getConstAndDmaRecImpl :33-90 — the block-arg index adjusted by
-/// the dependencies size, the exec searched for its loading DMA), to
-/// the NNDMA that carries the constant into CMX. Returns (the DMA,
-/// the accumulated view byte offset).
-fn resolve_to_dma(ctx: &IrContext, start: ValueId) -> Option<(OpId, i64)> {
+/// The DMA-arm chain resolver (getConstAndDmaRecImpl :33-90): the
+/// views and async forms walked to the NNDMA loading the constant.
+fn resolve_to_loading_dma(ctx: &IrContext, start: ValueId) -> Option<OpId> {
     let mut v = start;
-    let mut view_offset: i64 = 0;
-    for _ in 0..16 {
+    for _ in 0..32 {
         match ctx.value(v).def {
             crate::vpux::ir::ValueDef::OpResult { op, index } => {
-                let n = &ctx.op(op).name;
-                if n.dialect == "VPUIP" && (n.op == "View" || n.op == "ViewOp" || n.op == "SubView")
-                {
-                    if n.op == "SubView" {
-                        view_offset += subview_byte_offset(ctx, op);
-                    }
-                    v = ctx.op(op).operands[0];
-                } else if n.dialect == "VPUIP" && n.op == "NNDMA" {
-                    return Some((op, view_offset));
+                let n = ctx.op(op).name.clone();
+                if n.dialect == "VPUIP" && n.op == "NNDMA" {
+                    return Some(op);
+                } else if is_view_like(&n) {
+                    v = view_source(ctx, op);
                 } else if n.dialect == "async" && n.op == "await" {
-                    // the awaited exec result → the exec's yielded value
                     let exec_result = ctx.op(op).operands[0];
                     if let crate::vpux::ir::ValueDef::OpResult {
                         op: exec,
                         index: ridx,
                     } = ctx.value(exec_result).def
                     {
-                        let body = ctx.exec_body_block(exec);
-                        let yield_op = ctx.block(body).ops.iter().copied().find(|&o| {
-                            ctx.op(o).name.dialect == "async" && ctx.op(o).name.op == "yield"
-                        })?;
-                        // results = [token, values...]; yield = values
-                        v = *ctx.op(yield_op).operands.get(ridx.checked_sub(1)?)?;
+                        v = exec_yielded(ctx, exec, ridx)?;
                     } else {
                         return None;
                     }
                 } else if n.dialect == "async" && n.op == "execute" {
-                    // an exec result read directly → the yielded value
-                    let body = ctx.exec_body_block(op);
-                    let yield_op = ctx.block(body).ops.iter().copied().find(|&o| {
-                        ctx.op(o).name.dialect == "async" && ctx.op(o).name.op == "yield"
-                    })?;
-                    v = *ctx.op(yield_op).operands.get(index.checked_sub(1)?)?;
+                    v = exec_yielded(ctx, op, index)?;
                 } else {
                     return None;
                 }
             }
             crate::vpux::ir::ValueDef::BlockArg { block, index } => {
-                // getConstAndDmaRecImpl :40-47 — the arg number adjusted
-                // by the parent exec's dependencies size
                 let region = ctx.block(block).parent;
                 let exec = ctx.region(region).parent?;
                 let deps = ctx
@@ -424,13 +489,207 @@ fn resolve_to_dma(ctx: &IrContext, start: ValueId) -> Option<(OpId, i64)> {
     None
 }
 
-/// The DeclareBuffer byte offset a buffer value roots at.
-fn root_buffer_offset(ctx: &IrContext, v: ValueId) -> Option<i64> {
-    let def = ctx.defining_op(v)?;
-    if ctx.op(def).name == OpName::new("VPURT", "DeclareBuffer") {
-        return ctx.get_attr(def, "byte_offset").and_then(|a| a.as_int());
+/// `getRootBufferPointer` (:289-327), 1:1 with the reference's alias
+/// semantics (mile-35 — the NCE.MatMul runtime-weights marshalling
+/// chains): the base from the aliases-ROOT plus the SubView byte
+/// offsets on the operand chain. The reference resolves the root via
+/// `ValueSourceInfo` (core/aliases_info.cpp:285-377 — the BFS over the
+/// ViewLike/MultiView/GroupedView/RegionBranchOpInterface/await alias
+/// edges) and walks the chain separately; on this substrate every
+/// alias edge IS a chain-walk edge, so one traversal resolves both:
+/// - the ViewLike ops (the `isa<ViewLikeOpInterface>` walk :305-318)
+///   read their view source — `getViewSource()`. For the plain views
+///   (View/SubView/PermuteCast/GenericReshape/QuantizeCast/ShapeCast)
+///   that is operand 0 (view.cpp:16, subview.cpp:66,
+///   permute_cast.cpp:39, generic_reshape.cpp:67); for ConcatView and
+///   the LayerOp tasks (NNDMA) the LayerOpInterface trait's
+///   `getViewSource` = `getLayerViewSource` = the LAST memref operand
+///   (ops_interfaces.td:82-84, ops_interfaces.cpp:266-274 — the
+///   output buffer: ConcatViewOp's own inline form returns
+///   getOutputBuff(), ops.td:1684). ONLY SubViewOp contributes byte
+///   offsets (:309-312).
+/// - the async forms (getConstAndDmaRecImpl :33-90): the exec-body
+///   block arg resolves through the parent exec's operands (the arg
+///   index adjusted by the dependencies size :40-47), the awaited /
+///   directly-read exec result through the exec's yield.
+/// - a DeclareBuffer ends the chain (:318-319) — its byte offset is
+///   the base; a non-view producer would THROW in the reference
+///   (:321-323 — `VPUX_THROW("Illegal op found during patching")`);
+///   on this substrate those are the runtime-computed roots (the
+///   func args, the raw NCEClusterTask outputs) and resolve the
+///   DEFAULT VALUE 0 (:292-297 — the root-not-a-DeclareBuffer arm).
+///
+/// THE MILE-35 CLASS this fixes: the 28 PV marshalling chains
+/// ([2,128,1152] f16 — PermuteCast ← GenericReshape ← PermuteCast ←
+/// the ConcatView output) previously resolved None → base-0 table
+/// words because the walk only accepted View/SubView; the reference
+/// walks the SAME PermuteCast/GenericReshape/ConcatView chain (all
+/// ViewLike) to the ConcatView's output DeclareBuffer — the real CMX
+/// offset the golden's [2,128] table consts carry (0xb9800/0xb0800).
+fn root_buffer_pointer(ctx: &IrContext, v: ValueId) -> Option<i64> {
+    // PHASE A — the chain walk :303-318: ViewLike getViewSource edges,
+    // ONLY SubViewOp accumulating byte offsets. Stops at a DeclareBuffer
+    // (:318-319, the root itself), a block/func arg (getDefiningOp() ==
+    // null — the loop exits) or a non-view producer (the THROW arm
+    // :321-323 — on this substrate the runtime-computed roots).
+    let mut value = v;
+    let mut view_offset: i64 = 0;
+    let stop;
+    let mut hops = 0;
+    loop {
+        hops += 1;
+        if hops > 32 {
+            return None;
+        }
+        match ctx.value(value).def {
+            crate::vpux::ir::ValueDef::OpResult { op, .. } => {
+                let n = ctx.op(op).name.clone();
+                if n.dialect == "VPURT" && n.op == "DeclareBuffer" {
+                    // :318-319 — the chain roots at the buffer itself
+                    let base = ctx.get_attr(op, "byte_offset").and_then(|a| a.as_int())?;
+                    return Some(base + view_offset);
+                } else if is_view_like(&n) {
+                    if n.op == "SubView" {
+                        view_offset += subview_byte_offset(ctx, op);
+                    }
+                    value = view_source(ctx, op);
+                } else {
+                    // the THROW arm — phase B decides the defaultValue
+                    stop = value;
+                    break;
+                }
+            }
+            crate::vpux::ir::ValueDef::BlockArg { .. } => {
+                // the loop exits on the null defining op
+                stop = value;
+                break;
+            }
+        }
+    }
+    // PHASE B — the aliases-ROOT (ValueSourceInfo::getRoots,
+    // core/aliases_info.cpp:285-377): from the chain's stop value the
+    // alias forest resolves the root buffer. The edges phase A cannot
+    // walk: the RegionBranchOpInterface aliasing (async.execute — the
+    // region args alias the exec operands :173-197, the results alias
+    // the yields :199-226), async.await (:230-251), and the
+    // MultiViewOpInterface tasks (NCEClusterTask — EACH result
+    // aliases its output buffer, getViewSource(resultInd) =
+    // getLayerViewSource = the LAST memref operand, ops.cpp:762-772 +
+    // ops_interfaces.cpp:266-274). No byte offsets accumulate here —
+    // the reference's viewOffset is phase A's alone.
+    let root = aliases_root(ctx, stop)?;
+    let base = ctx.get_attr(root, "byte_offset").and_then(|a| a.as_int())?;
+    Some(base + view_offset)
+}
+
+/// The aliases-forest root resolution (phase B): the DeclareBuffer a
+/// stopped chain roots at, through the async-region and MultiView
+/// alias edges; None = the defaultValue-0 class (a func arg or a root
+/// that is not a DeclareBuffer).
+fn aliases_root(ctx: &IrContext, start: ValueId) -> Option<OpId> {
+    let mut value = start;
+    for _ in 0..32 {
+        match ctx.value(value).def {
+            crate::vpux::ir::ValueDef::OpResult { op, index } => {
+                let n = ctx.op(op).name.clone();
+                if n.dialect == "VPURT" && n.op == "DeclareBuffer" {
+                    return Some(op);
+                } else if is_view_like(&n) {
+                    value = view_source(ctx, op);
+                } else if n.dialect == "VPUIP" && n.op == "NCEClusterTask" {
+                    // MultiViewOpInterface (ops.td:762): the result
+                    // aliases the task's output buffer — the LAST memref
+                    // operand (getLayerViewSource, resultInd 0)
+                    value = *ctx.op(op).operands.last().expect("the output operand");
+                } else if n.dialect == "async" && n.op == "await" {
+                    value = ctx.op(op).operands[0];
+                } else if n.dialect == "async" && n.op == "execute" {
+                    value = exec_yielded(ctx, op, index)?;
+                } else {
+                    // a root that is not a DeclareBuffer — the
+                    // defaultValue arm (:292-297)
+                    return None;
+                }
+            }
+            crate::vpux::ir::ValueDef::BlockArg { block, index } => {
+                // the RegionBranch aliasing: the region arg aliases the
+                // exec's operand (getConstAndDmaRecImpl :40-47 — the
+                // arg index adjusted by the dependencies size)
+                let region = ctx.block(block).parent;
+                let exec = ctx.region(region).parent?;
+                let deps = ctx
+                    .get_attr(exec, "async-deps-count")
+                    .and_then(|a| a.as_int())
+                    .unwrap_or(0) as usize;
+                value = *ctx.op(exec).operands.get(deps + index)?;
+            }
+        }
     }
     None
+}
+
+/// The ViewLike walk's op set — `isa<mlir::ViewLikeOpInterface>`
+/// (:305) over the NPU40XX ops.td surface: the plain views
+/// (View/ViewOp :2250, SubView :1578, PermuteCast :1694,
+/// GenericReshape :1795, ShapeCast :1951, QuantizeCast,
+/// DistributedCast :1516, NonDistributedCast :1549) read operand 0;
+/// the LayerOp tasks with ViewLike (NNDMA :70, PermuteDMA :169,
+/// GatherDMA :235, ConvertDMA :331, the compress/decompress/sync/
+/// read-only/STD/PAT/D2S DMA family, ConcatView :1656) read their
+/// OUTPUT buffer — the LayerOpInterface trait's getViewSource =
+/// getLayerViewSource = the LAST memref operand (ops_interfaces.td:
+/// 82-84, ops_interfaces.cpp:266-274). GroupSparseBuffer/
+/// UngroupSparseBuffer (the sparse group casts) are outside the
+/// weights-path chains — not walked (the pre-mile-35 behavior,
+/// recorded scope).
+fn is_view_like(n: &OpName) -> bool {
+    n.dialect == "VPUIP"
+        && matches!(
+            n.op.as_str(),
+            "View"
+                | "ViewOp"
+                | "SubView"
+                | "PermuteCast"
+                | "GenericReshape"
+                | "QuantizeCast"
+                | "ShapeCast"
+                | "DistributedCast"
+                | "NonDistributedCast"
+                | "NNDMA"
+                | "PermuteDMA"
+                | "GatherDMA"
+                | "ConvertDMA"
+                | "ConcatView"
+        )
+}
+
+/// `getViewSource()` per op class: the plain views read operand 0;
+/// the LayerOp tasks (the DMA family, ConcatView) read their OUTPUT
+/// buffer (the last operand — getLayerViewSource,
+/// ops_interfaces.cpp:266-274).
+fn view_source(ctx: &IrContext, op: OpId) -> ValueId {
+    let n = &ctx.op(op).name;
+    if matches!(
+        n.op.as_str(),
+        "ConcatView" | "NNDMA" | "PermuteDMA" | "GatherDMA" | "ConvertDMA"
+    ) {
+        *ctx.op(op).operands.last().expect("the output operand")
+    } else {
+        ctx.op(op).operands[0]
+    }
+}
+
+/// The exec's yielded value for result index `ridx` (results =
+/// [token, values...]; the yield carries the values).
+fn exec_yielded(ctx: &IrContext, exec: OpId, ridx: usize) -> Option<ValueId> {
+    let body = ctx.exec_body_block(exec);
+    let yield_op = ctx
+        .block(body)
+        .ops
+        .iter()
+        .copied()
+        .find(|&o| ctx.op(o).name.dialect == "async" && ctx.op(o).name.op == "yield")?;
+    ctx.op(yield_op).operands.get(ridx.checked_sub(1)?).copied()
 }
 
 /// The SubView's byte offset (the static offsets in the SubView's own
@@ -492,5 +751,155 @@ mod tests {
         assert_eq!(words[15 * 4], 0x188b0);
         assert_eq!(words[1], 0x188b0);
         assert_eq!(words[15 * 4 + 1], 0x188b0 + 15 * 16);
+    }
+
+    // ---- the mile-35 aliases-root resolver ----
+
+    use crate::vpux::ir::types::{DimsOrder, ElemType, MemoryKind, NdType, Shape};
+
+    fn buf(n: i64) -> NdType {
+        NdType::new(
+            Shape(vec![n]),
+            DimsOrder::C,
+            ElemType::F16,
+            MemoryKind::CMX_NN,
+        )
+    }
+
+    fn module_with_func() -> (IrContext, crate::vpux::ir::BlockId) {
+        let mut ctx = IrContext::default();
+        let mb = ctx.module_block();
+        let mut b = crate::vpux::ir::OpBuilder::new(&mut ctx);
+        let (_f, body) = b.create_with_body(OpName::new("func", "func"), vec![], vec![], mb);
+        (ctx, body)
+    }
+
+    fn declare_buffer(
+        b: &mut crate::vpux::ir::OpBuilder,
+        body: crate::vpux::ir::BlockId,
+        offset: i64,
+        ty: NdType,
+    ) -> crate::vpux::ir::OpId {
+        let db = b.create(
+            OpName::new("VPURT", "DeclareBuffer"),
+            vec![],
+            vec![ty],
+            body,
+        );
+        b.ctx().set_attr(
+            db,
+            "byte_offset",
+            crate::vpux::ir::Attribute::Int {
+                value: offset,
+                width: 64,
+            },
+        );
+        db
+    }
+
+    /// THE MILE-35 FIXTURE — the PV marshalling class: the weights
+    /// operand is a PermuteCast/GenericReshape chain over an async
+    /// exec's yielded NCEClusterTask result; the aliases-root resolves
+    /// through the MultiView edge (the task's output DeclareBuffer).
+    #[test]
+    fn the_marshalling_chain_resolves_the_task_output_buffer() {
+        let (mut ctx, body) = module_with_func();
+        let pc_val = {
+            let mut b = crate::vpux::ir::OpBuilder::new(&mut ctx);
+            // use a fresh immutable context handle for the resolver
+            let db = declare_buffer(&mut b, body, 133_120, buf(4));
+            let db_val = b.ctx().op(db).results[0];
+            // the NCEClusterTask: [.. , output buffer] (the LAST operand is
+            // the MultiView getViewSource)
+            let task = b.create(
+                OpName::new("VPUIP", "NCEClusterTask"),
+                vec![db_val],
+                vec![buf(4)],
+                body,
+            );
+            let task_result = b.ctx().op(task).results[0];
+            // async.execute yielding the task result: [token, value]
+            let token_ty =
+                NdType::new(Shape(vec![1]), DimsOrder::C, ElemType::I32, MemoryKind::DDR);
+            let (exec, ebody) = b.create_with_body(
+                OpName::new("async", "execute"),
+                vec![],
+                vec![token_ty, buf(4)],
+                body,
+            );
+            b.create(
+                OpName::new("async", "yield"),
+                vec![task_result],
+                vec![],
+                ebody,
+            );
+            // the marshalling views over the exec's value result
+            let exec_val = b.ctx().op(exec).results[1];
+            let gr = b.create(
+                OpName::new("VPUIP", "GenericReshape"),
+                vec![exec_val],
+                vec![buf(4)],
+                body,
+            );
+            let gr_val = b.ctx().op(gr).results[0];
+            let pc = b.create(
+                OpName::new("VPUIP", "PermuteCast"),
+                vec![gr_val],
+                vec![buf(4)],
+                body,
+            );
+            b.ctx().op(pc).results[0]
+        };
+        assert_eq!(root_buffer_pointer(&ctx, pc_val), Some(133_120));
+    }
+
+    /// ConcatView and the DMA family read their OUTPUT buffer
+    /// (getLayerViewSource — the last operand), not their inputs.
+    #[test]
+    fn the_concatview_and_dma_sources_read_the_output_buffer() {
+        let (mut ctx, body) = module_with_func();
+        let (cv_val, dma_val) = {
+            let mut b = crate::vpux::ir::OpBuilder::new(&mut ctx);
+            let db = declare_buffer(&mut b, body, 7_000, buf(4));
+            let db_val = b.ctx().op(db).results[0];
+            let cv = b.create(
+                OpName::new("VPUIP", "ConcatView"),
+                vec![db_val, db_val, db_val],
+                vec![buf(4)],
+                body,
+            );
+            let cv_val = b.ctx().op(cv).results[0];
+            let dma = b.create(
+                OpName::new("VPUIP", "NNDMA"),
+                vec![cv_val, db_val],
+                vec![buf(4)],
+                body,
+            );
+            (cv_val, b.ctx().op(dma).results[0])
+        };
+        assert_eq!(root_buffer_pointer(&ctx, cv_val), Some(7_000));
+        assert_eq!(root_buffer_pointer(&ctx, dma_val), Some(7_000));
+    }
+
+    /// A root that is not a DeclareBuffer resolves None (the
+    /// defaultValue-0 arm :292-297) — the pre-mile-35 behavior for the
+    /// func-arg-rooted chains.
+    #[test]
+    fn a_non_buffer_root_resolves_none() {
+        let (mut ctx, body) = module_with_func();
+        let pc_val = {
+            let mut b = crate::vpux::ir::OpBuilder::new(&mut ctx);
+            // a memref.alloc producer (not a DeclareBuffer, not view-like)
+            let alloc = b.create(OpName::new("memref", "alloc"), vec![], vec![buf(4)], body);
+            let alloc_result = b.ctx().op(alloc).results[0];
+            let pc = b.create(
+                OpName::new("VPUIP", "PermuteCast"),
+                vec![alloc_result],
+                vec![buf(4)],
+                body,
+            );
+            b.ctx().op(pc).results[0]
+        };
+        assert_eq!(root_buffer_pointer(&ctx, pc_val), None);
     }
 }

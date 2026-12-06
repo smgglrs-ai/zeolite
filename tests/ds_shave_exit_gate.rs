@@ -564,15 +564,15 @@ fn shave_exit_census_gate() {
     // standalone (the section-level ledger is the deliverable; the
     // committed docs/data/census/ds29-blob-diff.txt is the full form)
     assert!(
-        stdout2.contains("BLOB EMITTED 1530524208 bytes"),
-        "the LLM blob emission changed — expected 1530524208 bytes (the \
-         recorded mile-34 state: ours 1530524208 vs the golden \
-         1530478744, +0.0030%; the mile-33 state was 1531716144 — the \
-         patch-product const-CSE (the reference's OperationFolder \
-         merge of the identical RelocateWeightsTable products at the \
-         hardware-adaptation canonicalizer) removed the 106 extra \
-         pristine weights-table consts, -1191936 B: the \
-         buffer.Constant.0.constant gap 1207808 -> 15872 — see (j.39))"
+        stdout2.contains("BLOB EMITTED 1530532400 bytes"),
+        "the LLM blob emission changed — expected 1530532400 bytes (the \
+         recorded mile-35 state: ours 1530532400 vs the golden \
+         1530478744, +0.0035%; the marshalling-chain resolution \
+         (root_buffer_pointer's aliases-root — the 56 NCE.MatMul \
+         runtime-weights chains now resolve REAL buffer pointers as \
+         the reference's getRootBufferPointer does, vs the mile-34 \
+         base-0 arm) moved the residual from merged base-0 products \
+         to real-ptr placement divergence — see (j.40))"
     );
     // MILE-30: perf.metrics is now PINNED from the reference probe
     // (the golden blob's own perf.metrics section — the VPUNN honest
@@ -601,7 +601,7 @@ fn shave_exit_census_gate() {
          (docs/data/census/ds34-blob-diff.txt)"
     );
     assert!(
-        stdout3.contains("a=1530524208 bytes b=1530478744 bytes"),
+        stdout3.contains("a=1530532400 bytes b=1530478744 bytes"),
         "the blob diff byte counts changed"
     );
     // MILE-30: perf.metrics FLIPPED to OK (the pinned reference-session

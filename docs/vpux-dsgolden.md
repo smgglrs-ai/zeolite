@@ -4503,3 +4503,104 @@ through build-sem.sh; every probe/walk/diff through mem-gate.sh /
 heavy-run.sh (the VPUASM probe 7.1 GB RSS, the walks 13.9-14.5 GB
 inside the 16G cgroup); nothing over 10 MB in /tmp (the dumps and
 blobs in the refdump cache).
+
+### (j.40) MILE-35 — THE MARSHALLING CHAINS RESOLVED: root_buffer_pointer's aliases-root translated 1:1 (the two-phase walk + the MultiView/RegionBranch edges), ALL 56 NCE.MatMul runtime-weights chains now resolve REAL buffer pointers, the [2,1152] const class count EXACT (3=3), the residual RECHARACTERIZED from base-0 placeholder merges to real-ptr placement divergence
+
+**The mission**: the (j.39) entry point 1 — the runtime-KV marshalling
+divergence (the 56 chains whose patch products read base-0 ptr words).
+
+**(1) THE REFERENCE SEMANTICS PINNED** (the probe
+`ORDER=BEFORE ds-ie-probe.sh PatchWeightsTable` → ds35-pwt-before.ir,
+744 MB, mem-gated — the reference's OWN graph entering
+PatchWeightsTable, the ground truth the (j.39) entry point lacked):
+- `getRootBufferPointer` (patch_weights_table.cpp:289-327) is TWO
+  mechanisms, not one: the BASE from the aliases-ROOT
+  (`ValueSourceInfo::getRoots`, core/aliases_info.cpp:285-377 — the
+  BFS over the ViewLike/MultiView/GroupedView/RegionBranch/await
+  alias edges) plus the SubView byte offsets from a SEPARATE chain
+  walk that traverses ONLY ViewLike ops (:303-318) and would THROW on
+  any other producer (:321-323).
+- The ViewLike surface (ops.td: the `isa<ViewLikeOpInterface>` test):
+  the plain views (View :2250, SubView :1578, PermuteCast :1694,
+  GenericReshape :1795, ShapeCast :1951, QuantizeCast,
+  Distributed/NonDistributedCast :1516/:1549) read operand 0; the
+  LayerOp tasks (NNDMA :70, PermuteDMA :169, GatherDMA :235,
+  ConvertDMA :331, ConcatView :1656) read their OUTPUT buffer — the
+  LayerOpInterface trait's `getViewSource` = `getLayerViewSource` =
+  the LAST memref operand (ops_interfaces.td:82-84 +
+  ops_interfaces.cpp:266-274; ConcatView's own inline form returns
+  getOutputBuff(), the generated ops.hpp.inc:1416).
+- The chains the old resolver could not walk: the reference's PV
+  marshalling at patch time = `GR ← PC ← <region arg>` where the arg
+  resolves through the RegionBranch aliasing (async.execute — the
+  region args alias the exec operands, the results alias the yields)
+  to the YIELDED NCEClusterTask result, and the task's result aliases
+  its OUTPUT DeclareBuffer via the MultiViewOpInterface edge
+  (NCEClusterTask ops.td:757-766, getViewSource(resultInd) =
+  getLayerViewSource — ops.cpp:762-772). The QK^T class likewise:
+  the arg ← the DMA exec's yield ← the NNDMA (ViewLike!) ← its output
+  DeclareBuffer.
+- **THE GOLDEN'S OWN WORDS CONFIRM IT**: the [2,1152] table consts
+  (Declare_67/68/69) carry word0 = 0x1b000/0x29800/0x20800 — REAL CMX
+  offsets (0x20800 = 133120 = the layer-0 K-weights DeclareBuffer's
+  own byte_offset in ds35-pwt-before.ir); the [2,128] class
+  (Declare_65/66) 0xb9800/0xb0800.
+
+**(2) THE FIX** (patch_weights_table.rs, `root_buffer_pointer`
+rewritten 1:1): PHASE A — the chain walk through the full ViewLike
+set (only SubViewOp accumulating byte offsets; stops at a
+DeclareBuffer/block-arg/non-view producer); PHASE B — the aliases-root
+from the stopped value through the async-region edges (the block-arg →
+exec-operand resolution with the deps adjustment, the await/exec-result
+→ yield) and the MultiView edge (NCEClusterTask result → its LAST
+operand, the output buffer); no offsets accumulate in phase B (the
+reference's viewOffset is phase A's alone — the faithful split).
+`loading_chain` (getWeightsTableLoadingChainOps' getConstAndDma arm)
+kept its own DMA-restricted resolver (`resolve_to_loading_dma`) — the
+table-const chain must reach an NNDMA loading a const.Declare.
+
+**(3) THE RESULT** (the census walk scripts/ds35-ours-census.sh, the
+ZEOLITE_DEBUG_PATCH patch-root0 census — was 29 base-0 lines, now
+ZERO): all 56 chains resolve; the [2,1152] const class = THREE consts
+at the GOLDEN'S OWN OFFSETS (467245632/467282496/467319360), the
+[2,128] class = THREE (the golden has two — see (5)); every residual
+table const now carries real ptr words (the 6144-B class word0/word1
+paired CMX offsets, the 768-B DW tables real word0s). The blob
+1530524208 → 1530532400 (+8,192: the merged base-0 products replaced
+by real-ptr products that merge only where the PLACEMENT agrees);
+buffer.Constant.0.constant +15,872 → +24,064. The LEDGER HELD at 22
+sections of 158, same names (docs/data/census/ds35-blob-diff.txt).
+
+**(4) THE INSTRUMENTS** (committed): scripts/ds35-ours-census.sh (the
+census walk — the gate's own invocation shape + the
+ZEOLITE_DEBUG_FUSE/_PATCH censuses + the manifest), the patch-root0
+census with the full aliases-walk trace, the fuse-decline multi-use
+census (the DW [48,16] copy-split owner hunt), the reference patch-time
+dump ds35-pwt-before.ir (the refdump cache).
+
+**(5) THE PRECISE REMAINDER** (the recharacterized next-mile entry
+points — all residual const classes now carry REAL ptrs):
+- the CMX PLACEMENT CASCADE: ours places the marshalling buffers at
+  MORE DISTINCT offsets than the reference (the [2,128] class 3 consts
+  vs the golden's 2 — word0s 0xa8600/0xa8000/0xb0c00 vs
+  0xb9800/0xb0800; the 6144-B class 5 vs 2; the 768-B DW class 4 vs
+  the golden's FUSED form) — the FeasibleAllocation slot assignment,
+  the owner of the +8,192 growth;
+- the DW copy-split (the (j.39) entry point 2, unchanged): the 28
+  [48,16] weights copies are multi-use in ours (the fuse-decline
+  census now prints the user sets) where the reference carries
+  per-layer single-use copies entering FuseConstants (ds33-odc-after
+  :10674-10679 — one Copy + one alloc per layer) — the golden's DW
+  tables are FUSED (Declare_70, the 1024-B FuseWeights const ours
+  lacks);
+- task.dma.0.0 +58,240 (the copy-class owner, unchanged), the
+  shave/WLM ±KB, the golden-only {1024, 2048} consts.
+
+**GATES**: cargo test --release 1291/0 (the five corpus byte gates
+GREEN — `zeolite blob` sha256 795525b2..c96 EXACT on fresh paths,
+twice); the ds_shave_exit_gate --ignored PASS with the blob pin
+advanced to 1530532400 (the 22-section ledger held); fmt clean;
+goldens/corpus read-only; every cargo through build-sem.sh; every
+walk/diff through heavy-run.sh (the emission 12.7-14.2 GB RSS inside
+the 16G cgroup); the reference probe through mem-gate.sh (7.1 GB);
+nothing over 10 MB in /tmp.
