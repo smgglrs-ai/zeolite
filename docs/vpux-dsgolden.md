@@ -4947,3 +4947,132 @@ byte gates GREEN); the instrumented walk's blob EXACTLY the
 clean; goldens/corpus read-only; every cargo through build-sem.sh,
 every walk/diff/probe through heavy-run.sh/mem-gate.sh; nothing over
 10 MB in /tmp (the tree probe's ~9 GB lives under refdump).
+
+### (j.43) MILE-38 — THE ROTATION ROOT FIXED (the missing BatchTransformation tail: the canonicalizer that folds the rotary `transpose_output` roundtrip before AdjustLayout, tree-probe-bracketed at the reference's own 25/26_canonicalize pair), the use-list semantics corrected to MLIR's, and the ConcatView-vs-DPU class DECOMPOSED into its precise (kind,loc) ledger — the DPU/SHAVE task sections now REFERENCE-EXACT; `vpux-diff` NOT IDENTICAL with the DMA/Constant remainder
+
+**The mission**: the rotation fix → the ConcatView-vs-DPU class →
+the cost-vector application → `vpux-diff` IDENTICAL.
+
+**(0) THE MILE-37 FRAME CORRECTED (the honest retraction)**: the
+(j.42) four-layer chain — "the matmul→conv 4D shape arithmetic picks
+[64,1,1,1] where the reference picks [1,1,64,1]" — is WRONG at its
+root claim. The tree probe shows the REFERENCE's rotary conv at the
+convert-batched-layer-to-1n entry carries **[64,1,1,1]** TOO (the
+`12_6_swap-operations.mlir:11462` state: `Convolution(... tensor<
+64x1x1x1xf16, ... 1x1x1x1xf16> -> tensor<64x1x1x1xf16>)`): BOTH
+graphs run the FC-route conv at N=64, BOTH fire
+convert-batched-layer-to-1n (the reference's wrapper: the const-folded
+inTranspose `#const.Reshape<[64,1,1,1]→[1,1,64,1]>` + the
+`transpose_output` Transpose at `24_7:3195`), and the reference then
+FOLDS the wrapper away. The 4D shape arithmetic of the matmul→conv
+wrapper matches 1:1 (both [64,1,1,1] pre-wrap, [1,1,64,1] post-wrap).
+The divergence is one of PASS SLOTS, not shapes.
+
+**(1) THE FIX — the missing BatchTransformation tail
+(pipelines.cpp:63-75)**: our walk ran `IE.convert-batched-layer-to-1n`
+(member 182) and then went STRAIGHT to the AdjustLayout head
+(swap-mvn-with-transpose) — the four members between them were
+missing: `convert-broadcast-to-tile` (:68, the 2nd site),
+`unroll-batch` (:69-71, gated on batchUnrollOptions — absent,
+recorded gap), `upstream-slice` (:72, untranslated, recorded gap),
+`convert-branches-concat-to-conv` (:73, the 2nd site) and **the
+pipeline's trailing canonicalizer (:74)**. The fold owner is that
+canonicalizer, tree-bracketed by the reference's own module-level
+`25_canonicalize`/`26_canonicalize` pair (the module-level counter —
+canonicalizers print into `builtin_module_Model0/`, NOT the func
+tree; the func-level M-numbering skips them, which is what mislead
+(j.42) into "the reference declines"): `25_canonicalize:9327-9329`
+carries `Conv [1,1x64x1] → Transpose [64x1x1x1] → AR [1x1x64x1] →
+cat Concat`; `26_canonicalize:9303-9304` carries `Conv → Concat
+DIRECTLY`. The fold chain (all already-translated canonicalizer
+patterns): `ConvertTrivialTransposeToReshape` (the
+[1,1,64,1]→[64,1,1,1] permute IS trivial — one non-trivial dim,
+`permute_utils.cpp:12-37`) → `FuseWithReshape`
+(affine_reshape.cpp:208-239) → the identity `ReshapeOp::fold`. With
+the members restored, our member 187 folds `[-2 IE.Transpose, -1
+IE.AffineReshape]` and the cascade lands 1:1: adjust-layouts
+NHWC-propagates `Conv (0,2,3,1) → Concat (0,2,3,1) → AR (0,3,1,2)`
+into Sin/Cos (the (j.42) reference chain EXACTLY), and the 2nd
+uniquify-branches fires `MoveReorderBeforeEltwiseOp` — the shared
+Reorder after the AR, the Sin/Cos pair cloned right after it (the
+`29_14_convert-to-mem-permute.mlir:3180-3187` state).
+
+**(2) THE USE-LIST SEMANTICS (the clone-order root)**: the
+reference's clone order is [Sin, Cos] — the getUsers() iteration
+order. Our substrate documents head-insertion use lists
+(IRObjectWithUseList::addUse, ir/mod.rs's module doc) but
+`set_operand` APPENDED (violating its own convention) and
+`replace_all_uses_with` preserved the moved block's order where
+MLIR's RAUW (walk head-first, re-register each on the new head)
+REVERSES it. Both corrected; the RAUW unit test's expectation
+flipped with the citation. The corpus byte gates are INVISIBLE to
+both changes (1298/0) — the corpus never exercises the order
+difference; the LLM walk does.
+
+**(3) THE LEDGER (before → after, ours vs the reference blob)**:
+the blob 1530384096 → **1530547344**; the 22-section ledger
+(docs/data/census/ds38-blob-diff.txt):
+
+| section | ref | before | after |
+|---|---|---|---|
+| task.dpu.invariant.0.0 | 1977888 | +19712 | **0 (EXACT)** |
+| task.dpu.variant.0.0 | 1271200 | +12544 | **0 (EXACT)** |
+| task.shave.range.0.0 | 23000 | +2520 | **0 (EXACT)** |
+| task.shave.invocation.0.0 | 55200 | +6048 | **0 (EXACT)** |
+| shave.params | 150640 | +16256 | **0 (EXACT)** |
+| program.managedBarrier | 167016 | −8472 | +984 |
+| program.workItem | 165760 | −6272 | −4416 |
+| task.dma.0.0 | 1972768 | −1792 | +32256 |
+| task.dma.0.1 | 526400 | −224 | +11648 |
+| shave.text | 149312 | 0 (EXACT) | +6144 |
+| buffer.Constant.0.constant | 1522165632 | −31744 | +72704 |
+
+**The rotation fix KILLED the DPU/SHAVE task-section divergence**
+(five sections now reference-exact; the mile-36 "the exec CONTENT
+diverges" DPU component is gone) and MOVED the remainder into the
+DMA/Constant band — the ConcatView content class now runs in OUR
+direction of excess.
+
+**(4) THE CONCATVIEW-VS-DPU CLASS — DECOMPOSED (the precise
+remainder, docs/data/census/ds38-fa-classes.txt + the extractor
+scripts/ds38-ref-fa-table.py)**: the FA-entry (kind,loc) class diff,
+ours {DMA 10,919 / DPU 5,459 / SHAVE 351} vs the reference {10,759 /
+5,619 / 350 / ConcatView 757 — the ConcatViews classify DMA_NN in
+our dump}: (a) **lm_head** — ref 431 DMA + 410 DPU at the bare
+`lm_head/MatMul` loc vs ours 391+391 at `.as_convolution.conv_in*`
+(the loc-suffix class + 59 missing execs); (b) **mlp
+gate_proj/down_proj** — ref 158 DMA + 74 DPU + 1 ConcatView at the
+bare `MatMul` loc vs ours 72 DMA at `…MatMulconcat_reshape_0concat.
+concat_in.concat_out` + 72 DPU at `…MatMulconcat_matmul_N.
+as_convolution` (per layer) — the int4-K-split chain runs with
+HEAVILY-suffixed locs in ours and a different DMA/DPU split;
+(c) **the rotary tail** — ref: 56+56 ConcatView at the Sin/Cos locs
++ the exec pair [sin, cos]; ours: 1 SHAVE each, [cos, sin] order,
+and the conv chain under LOST locs (the member-11 FC loc-loss —
+our `collapse_batch`-created FC/reshape_out do not carry the
+MatMul loc the reference's `FullyConnectedOp::create(builder,
+origOp.getLoc(), …)` keeps, reshape_matmul_inputs.cpp:212); (d)
+~170 SHAVE + ~113 DMA at empty locs. THE NEXT-MILE LADDER: (1) the
+member-11 loc restoration (the FC/reshape_out locs — kills (c)'s
+loc half + part of (d)); (2) the int4-K-split concat
+materialization (the reference fuses the per-group outputs into
+DPU tasks + 158 fetch DMAs where ours runs 72 ConcatView DMAs);
+(3) the lm_head count class (782 vs 841 execs); (4) THEN the
+cost-vector application (still pinned-not-applied — the content
+class remains the blocker); (5) the Sin/Cos exec order + the
+shave/WLM residuals.
+
+**(5) THE DIFF STATE**: `vpux-diff` **NOT IDENTICAL** (first file
+divergence at offset 353; MetadataSection diverges at +616976;
+11 DIFF sections — see the ledger above and
+docs/data/census/ds38-blob-diff.txt). The mile-37 ladder's item 1
+(the rotation) is CLOSED; the gate now rests on the content class.
+
+**GATES**: cargo test --release **1298/0** (the five corpus byte
+gates GREEN — `zeolite blob` sha256 795525b2…c96 EXACT, fresh
+paths, twice); the LLM walk's SIX census gates PASS (IE-exit
+12431/12431, NCE-exit, SHAVE-exit, DHW-entry 15741, DHW-exit
+41885, BUFFERIZE-exit 91092); the walk DETERMINISTIC (two
+independent full walks byte-identical); fmt clean; goldens/corpus
+read-only; every cargo through build-sem.sh, every walk/diff/probe
+through heavy-run.sh/mem-gate.sh; nothing over 10 MB in /tmp.
