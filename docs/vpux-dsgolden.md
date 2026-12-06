@@ -4828,3 +4828,122 @@ ds_shave_exit_gate --ignored with the blob pin advanced to
 1530384096 (the 22-section ledger held); fmt clean; goldens/corpus
 read-only; every cargo through build-sem.sh; every walk/diff/probe
 through heavy-run.sh/mem-gate.sh; nothing over 10 MB in /tmp.
+
+### (j.42) MILE-37 — THE ROTATION ROOT PINNED TO THE FIRING GUARD OF IE.convert-batched-layer-to-1n (three layers deep, every step dump-arbitrated), and THE COST-VECTOR APPLICATION RETIRED AS THE SOLE NEXT STEP: the exec-table kind CONTENT diverges beyond the rotation (+159 DMA / −160 DPU / +1 SHAVE — ours runs ~160 execs as VPUIP.ConcatView DMA where the reference runs NCEClusterTask DPU, the mlp int4-K-split class)
+
+**The mission**: the Concat-branch rotation fix → the cost-vector
+application (the expected kill shot for the placement cascade) →
+`vpux-diff` IDENTICAL.
+
+**(0) THE NEW INSTRUMENTS (committed)**: `scripts/ds37-tree-probe.sh`
+— ONE reference compile of the genai entry under MLIR's
+`enableIRPrintingToFileTree` (developer_config.cpp:271-273,
+IE_NPU_IR_PRINT_TO_FILE_TREE=1 + ORDER=BEFORE + a multi-pass filter):
+every matching pass boundary gets its own IR file under
+`~/.cache/zeolite/refdump/ds-ie/ds37-tree/` (~9 GB, the per-member
+bisection oracle for the whole IE walk — the func-level files
+`N_M_<pass>.mlir` map onto our walk members by neighbor order). Plus
+the FA-entry dump instrument gained the inner layer-op name column
+(`ZEOLITE_DSIE_BACKEND_DUMP`): the mile-36 dump's 499 `?` kind rows
+are **VPUIP.ConcatView execs** (classified DMA_NN by exec_kind's
+inner-op fallback — the `?` was a stale-binary artifact of the ds36
+worktree, not a real executor string; the current tree's dump yields
+zero `?` rows and the walk's blob is byte-identical to the
+1530384096 pin).
+
+**(1) THE ROTATION ROOT — THE CAUSAL CHAIN (each step pinned on the
+reference's own dumps)**:
+- **The rotation itself** = the reference hoisting the rotary Sin/Cos
+  (SHAVE) ABOVE every layer's cat-branch [DMA, DPU] chain: ours
+  [.. Cos, Multiply, cat-branch, Sin, Multiply_1] vs the reference's
+  [Sin, Cos, Multiply, cat-branch, Multiply_1] (the IE-exit dumps:
+  ours `ds37-ours-ie-exit.txt` vs
+  `deepseek-genai.ConvertIEToVPUNCE.BEFORE.ir:3179-3199`).
+- **The hoist mechanism** = IE.uniquify-branches (the SECOND site, our
+  walk member 197) pattern **MoveReorderBeforeEltwiseOp**
+  (uniquify_branches.cpp:873-948, "the Sin/Cos diagram"): the
+  reference enters that pass with
+  `[AR (0,3,1,2), Cos (0,3,1,2) + Reorder→NCHW, Sin (0,3,1,2) +
+  Reorder→NCHW]` (tree file `28_13_uniquify-branches.mlir:3190-3198`)
+  and the pattern inserts ONE shared Reorder after the AR and CLONES
+  Sin/Cos right after it — above the cat branch
+  (`29_14_convert-to-mem-permute.mlir:3179-3183`). OURS enters member
+  197 with the chain already NCHW and NO reorder pair (traced per
+  member via ZEOLITE_DSIE_TRACE_LOC) — the pattern cannot fire.
+- **Why ours lacks the reorder pair** = the reference's adjust-layouts
+  (member 191) NHWC-ified the rotary matmul-conv AND the NHWC
+  PROPAGATED through `[Conv (0,2,3,1), Concat (0,2,3,1), AR
+  (0,3,1,2)]` into Sin/Cos, with the revert-to-NCHW reorders sitting
+  AFTER the eltwise pair. OURS also NHWC'd the conv (reorder_in +
+  Convolution (0,2,3,1) — member 191 trace) but inserted the revert
+  (`reorder_out`) IMMEDIATELY after the conv — because ours carries an
+  EXTRA AffineReshape the reference does not have at all:
+  `as_convolution.transpose_output.as_reshape` ([1,1,64,1] →
+  [64,1,1,1], member-190 trace; the reference's 26_11-entry chain is
+  conv → Concat DIRECTLY).
+- **The extra AR's owner — SHARPENED TO THE 4D SHAPE ARITHMETIC**:
+  OUR IE.convert-batched-layer-to-1n (member 182, census +2
+  IE.Transpose) fired on the rotary conv because OUR
+  matmul→conv-converted rotary conv carries input/output
+  **[64,1,1,1]** (the inv_freq const's 64 in the N slot — a "batch" of
+  64; isLegalGeneric's N==1 legality fails), wrapping it with
+  `inTranspose0` ([64,1,1,1]→[1,1,64,1]) + `transpose_output`
+  ([1,1,64,1]→[64,1,1,1]). The REFERENCE's rotary conv at the same
+  boundary carries **[1,1,64,1]** (the 64 in the H slot — N==1 →
+  isLegalGeneric LEGAL, the pass declines; its const carries the
+  equivalent #const.Reshape<[64,1,1,1]→[1,1,64,1]> inside the
+  Declare). Both guards were re-derived 1:1 this mile
+  (convert_batched_layer_to_1n.cpp:499-518 + :63-80 vs
+  convert_batched_layer_to_1n.rs:63-130) — the guards MATCH; the
+  SHAPES entering member 182 differ. **THE FIX POINT (the next-mile
+  entry point)**: the 4D shape our matmul→conv conversion (members
+  84/85, convert_matmul_to_conv/convert_fc_to_conv) picked for the
+  rotary MatMul [1,64,1] — ours [64,1,1,1] vs the reference's
+  [1,1,64,1] (the shape arithmetic of the conv wrapper, pinned
+  against the tree dump's member-84/85-entry state).
+
+  Also CLEARED this mile: the import order (IE.cpp:885
+  `_netGraph->get_ordered_ops()`, ov::topological_sort,
+  graph_util.hpp:240-287) — simulated 1:1 on the genai XML, it
+  reproduces the XML order in the rotary region (the DFS post-order
+  coincides with the file order there), so the rotation enters in the
+  PASSES, not at import.
+
+**(2) THE COST-VECTOR APPLICATION — RETIRED AS THE SOLE REMAINING
+BLOCKER (the honest negative)**: with the `?` classifier fixed, our
+FA-entry kind multiset is **{DMA 10,919, DPU 5,459, SHAVE 351}** vs
+the reference's **{10,760, 5,619, 350}** — +159 DMA / −160 DPU / +1
+SHAVE. The positional guard CANNOT hold even with the rotation fixed:
+ours runs ~160 execs as **VPUIP.ConcatView DMA** where the reference
+runs **NCEClusterTask DPU** — concentrated in the mlp
+gate_proj/down_proj int4-K-split class (ours: 72 ConcatView DMA + 84
+concat_matmul DPU per layer; the reference: 158+74 DPU rows per
+layer) and the lm_head (ours 391+391 `as_convolution.conv_in` rows vs
+the reference's 410+431 plain-MatMul rows — a loc-suffix divergence
+on top). The mile-36 expectation "the rotation fix makes the
+positional guard hold" is therefore RETIRED: the exec CONTENT (which
+op runs on which executor), not just the order, diverges. The
+16,729-row vector stays pinned-but-not-applied
+(DS36_CYCLE_COSTS + the shape-pin test); the apply now needs BOTH (a)
+the rotation fix (the convert-batched-layer-to-1n guard) AND (b) the
+ConcatView-vs-DPU content convergence — (b) is the larger, unentered
+surface (the int4 K-split decomposition's tail behavior).
+
+**(3) THE DIFF STATE (the precise remainder)**: `vpux-diff` NOT
+IDENTICAL. The ladder, re-ordered by this mile's pins:
+1. the convert-batched-layer-to-1n firing guard (the rotation's root,
+   pinned this mile) — kills the extra transposes → the adjust-layouts
+   NHWC propagation → the uniquify-branches Sin/Cos hoist → the 737
+   kind-sequence mismatches' rotation component;
+2. the ConcatView-vs-DPU content class (~160 execs, the mlp/lm_head
+   int4-K-split tail) — the NEWLY-PINNED blocker for the cost-vector
+   apply;
+3. the [16,16] swizzle decline-arm straggler + the shave/WLM ±KB
+   (unchanged this mile; downstream of the timing model).
+
+**GATES**: cargo test --release via the semaphore (the five corpus
+byte gates GREEN); the instrumented walk's blob EXACTLY the
+1530384096 pin (the dump-instrument change is zero-behavior); fmt
+clean; goldens/corpus read-only; every cargo through build-sem.sh,
+every walk/diff/probe through heavy-run.sh/mem-gate.sh; nothing over
+10 MB in /tmp (the tree probe's ~9 GB lives under refdump).

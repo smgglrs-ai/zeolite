@@ -3861,10 +3861,27 @@ fn main() {
                                                                             .unwrap_or_else(|| {
                                                                                 "-".to_string()
                                                                             });
+                                                                        // MILE-37: the
+                                                                        // inner layer-op
+                                                                        // name — the '?'
+                                                                        // executor-attr
+                                                                        // rows' classifier
+                                                                        // (the kind guard's
+                                                                        // ambiguity check)
+                                                                        let inner_name = {
+                                                                            let body = ctx
+                                                                                .exec_body_block(
+                                                                                    op,
+                                                                                );
+                                                                            ctx.block(body).ops.iter().copied().find(|&io| {
+                                                                                let n = &ctx.op(io).name;
+                                                                                !(n.dialect == "VPUIP" && matches!(n.op.as_str(), "View" | "SubView" | "PermuteCast" | "GenericReshape" | "ShapeCast" | "QuantizeCast" | "DistributedCast" | "NonDistributedCast"))
+                                                                            }).map(|io| ctx.op(io).name.to_string()).unwrap_or_default()
+                                                                        };
                                                                         use std::fmt::Write as _;
                                                                         let _ = writeln!(
                                                                         table,
-                                                                        "{idx}\t{kind}\t{cost}\t{}",
+                                                                        "{idx}\t{kind}\t{cost}\t{}\t{inner_name}",
                                                                         od.loc
                                                                             .clone()
                                                                             .unwrap_or_default()
