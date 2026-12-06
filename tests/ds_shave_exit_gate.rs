@@ -564,15 +564,15 @@ fn shave_exit_census_gate() {
     // standalone (the section-level ledger is the deliverable; the
     // committed docs/data/census/ds29-blob-diff.txt is the full form)
     assert!(
-        stdout2.contains("BLOB EMITTED 1530417760 bytes"),
-        "the LLM blob emission changed — expected 1530417760 bytes (the \
-         recorded mile-35 state: ours 1530417760 vs the golden \
-         1530478744; the marshalling-chain resolution + the swizzle \
-         weights arm (Const.ApplySwizzling + ResolveDMAWithSwizzling, \
-         the :187-190 members now ON as in the reference) — the DW \
-         table product byte-exact vs the golden's Declare_70 modulo \
-         the ptr word, the [48,16] weights swizzled 2048 B, \
-         task.dma.0.0 +58,240 -> +23,296 — see (j.40))"
+        stdout2.contains("BLOB EMITTED 1530384096 bytes"),
+        "the LLM blob emission changed — expected 1530384096 bytes (the \
+         recorded mile-36 state: ours 1530384096 vs the golden \
+         1530478744; the CopyConvertDMA translation (optimize_convert_\
+         dma.cpp:169-232 — the second -112 Copy class the reference's \
+         own pattern trace pins: 112 firings, ConvertDMASubViewCopy 0) \
+         closed the +112 FA-entry exec divergence (16,841 -> 16,729 = \
+         the reference exactly; BT23 -112 -> -224 Copy, NNDMA 10,757 \
+         -> 10,645), task.dma.0.0 +23,296 -> +1,792 — see (j.41))"
     );
     // MILE-30: perf.metrics is now PINNED from the reference probe
     // (the golden blob's own perf.metrics section — the VPUNN honest
@@ -601,7 +601,7 @@ fn shave_exit_census_gate() {
          (docs/data/census/ds34-blob-diff.txt)"
     );
     assert!(
-        stdout3.contains("a=1530417760 bytes b=1530478744 bytes"),
+        stdout3.contains("a=1530384096 bytes b=1530478744 bytes"),
         "the blob diff byte counts changed"
     );
     // MILE-30: perf.metrics FLIPPED to OK (the pinned reference-session

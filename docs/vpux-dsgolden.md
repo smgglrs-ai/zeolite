@@ -4698,3 +4698,133 @@ shave/WLM ±KB.
 **GATES**: cargo test --release 1294/0 (the five corpus byte gates
 GREEN — `zeolite blob` sha256 795525b2..c96 EXACT), the tail's
 member-count pin 100 → 102, fmt clean.
+
+### (j.41) MILE-36 — THE +112 EXEC DIVERGENCE CLOSED (CopyConvertDMA translated, reference-exact censuses at BT23/BT35/BT38: 16,841 → 16,729 execs = the reference EXACTLY), task.dma.0.0 +23,296 → +1,792 (−92%), THE SPILL-DUPLICATION ENTRY POINT RETIRED (already dead — the (j.40b) swizzle landing killed it), and THE PLACEMENT-CASCADE ROOT PINNED: the unit-cost VPUNN timing model — all 33,700 scheduled ops cost 1 in ours vs the reference's real 1..17,634,305 — with the LLM cost vector EXTRACTED AND PINNED (16,729 rows, docs/data/census/ds36-cycle-costs.tsv) and its apply-blocker pinned precisely (the Concat-branch exec-order rotation, 737 kind-sequence mismatches)
+
+**The mission**: the (j.40b) remainder — the spill duplication, the
+placement cascade, the [16,16] straggler, the shave/WLM ±KB, toward
+`vpux-diff` IDENTICAL.
+
+**(0) THE SPILL-DUPLICATION ENTRY POINT RETIRED (already dead)**: the
+fresh census (scripts/ds36-spill-census.sh — the copyuse instrument +
+the full scheduler trace, zero behavior change: the blob
+byte-identical to the pinned ds35-swz2) shows **dw48x16 ndma 1 at
+BT41 → 1 at BT42** — the 1→28 duplication the mission targeted was
+ALREADY killed by the (j.40b) swizzle-arm landing (the Copy output's
+32768-B address alignment changed the allocation so the shared DW
+buffer no longer cycles through the eviction path). The scheduler
+trace shows only 9 residual evictions in the whole walk (5 in run 1,
+4 in run 2 — the [48,16] once per run, [1x1536xf16],
+[1,1,1,128xf16]×2, [1x128x2x1152xf16] in run 1; [1,2x576x128xf16]×3
+in run 2, clustered around compute op 105's allocation stalls).
+
+**(1) THE +112 EXEC DIVERGENCE — THE REAL PRE-FA STRUCTURAL GAP**:
+the FA-entry exec-table dump (the NEW walk instrument
+`ZEOLITE_DSIE_BACKEND_DUMP_BT=<i>` + `ZEOLITE_DSIE_BACKEND_DUMP=<path>`
+— the FA driver's own net-func block, index/kind/loc/cycleCost per
+exec) vs the reference's OWN FA-entry dump (ds36-fa-before.ir, the
+ORDER=BEFORE FeasibleAllocation probe, 742 MB): ours **16,841** execs
+vs the reference's **16,729 (+112)**, ours 10,757 NNDMA vs the
+reference's 10,645 (+112), ConvertDMA/GatherDMA/NCEClusterTask/SHAVE
+all equal. Bisected against the reference's own member dumps
+(ds36-ocd-before.ir, 1.4 GB — BEFORE OptimizeConvertDMAOp): BOTH
+graphs enter BT23 with 15,964 Copy + 112 ConvertDMA EXACTLY, but the
+reference exits with −224 Copy where ours exited −112. THE OWNER:
+the reference's OptimizeConvertDMAOp registers THREE patterns
+(optimize_convert_dma.cpp:485-487) — ConvertDMAViewLikeCopy (:76-166,
+the translated one), **CopyConvertDMA (:169-232, UNTRANSLATED — the
+"no corpus member carries them" LOUD note was an LLM-blind spot)**,
+and ConvertDMASubViewCopy (:236-467). The reference's own pattern
+trace (scripts/ds36-ocd-trace.sh — LOG_TRACE, filter
+optimize-convert-dma): **CopyConvertDMA fired 112×,
+ConvertDMASubViewCopy 0×** (declined by structure — no translation
+needed, recorded).
+
+**(2) THE TRANSLATION** (optimize_convert_dma.rs): CopyConvertDMA
+1:1 — a single-result single-use `VPUIP.Copy` whose ONLY user is a
+`VPUIP.ConvertDMA` (getConvertDMAOp's direct dyn_cast :30-35 — no
+view chain) rewrites to `ConvertDMA(copy.input → convert.outputBuff)`
+inserted after the old ConvertDMA (replaceOpWithNewConvertDMAOp keeps
+the replaced op's loc — NO appendLoc, unlike ViewLikeCopy's
+.fused_dma), the old ConvertDMA replaced, the Copy erased when
+use-empty (it always is — its single user was the convert), the
+Copy's output alloc dead-code-eliminated (the same end state the
+greedy driver reaches). The pass now loops the two patterns to a
+shared fixpoint (ViewLikeCopy first — the greedy driver's seeding
+order). 2 new unit tests (the fusion + the non-convert-user decline).
+**THE RESULT (reference-exact)**: BT23 [-112 → -224 Copy/alloc], BT35
+[+10,757 → +10,645 NNDMA], BT38 [16,841 → 16,729 async.execute], the
+blob 1530417760 → 1530384096, **task.dma.0.0 +23,296 → +1,792
+(−92%)**; the LEDGER HELD at 22 sections
+(docs/data/census/ds36-blob-diff.txt, refreshed).
+
+**(3) THE PLACEMENT-CASCADE ROOT PINNED — THE UNIT-COST TIMING
+MODEL**: the scheduler trace's cycle histogram shows **ALL 33,700
+scheduled ops cost exactly 1** in ours; the reference's own LOG_TRACE
+run (ds36-ref-sched2.log — the feasible-memory-scheduler filter, the
+zdec13 oracle extended to the LLM; run at 33 min CPU, killed at the
+40-min timeout mid-run-1 at op ~1965) shows real VPUNN costs
+(1,627/1,644/12,767/17.6M...) and **ZERO evictions** through op
+~1965. The libvpu_cost_model HONEST BOUNDARY applies to the LLM as
+it did to zdec2: the zdec2 cost vector (704 execs) was the only
+pinned table — the LLM fell to the UNIT_COST default, and the timing
+model drives the liveness/allocation divergence (the 9 stalls → the
+spill DMAs → the CMX placement cascade → the ptr words → the
+task.dma/managedBarrier/workItem/shave sections).
+**THE VECTOR PINNED**: scripts/ds36-cost-vector.py extracts the
+reference's per-exec (kind, cycleCost) from ds36-fa-before.ir →
+**docs/data/census/ds36-cycle-costs.tsv (16,729 rows: DMA_NN 10,760,
+DPU 5,619, SHAVE_ACT 350; costs 1..17,634,305; 207 unit)** — carried
+in calculate_async_region_cycle_cost.rs as `DS36_CYCLE_COSTS` with a
+shape-pin unit test (NOT applied — see the blocker).
+
+**(4) THE APPLY-BLOCKER (the next-mile entry point)**: the positional
+zdec13 guard (count + kind-sequence + loc match) FAILS on our side —
+our FA-entry kind sequence carries **737 mismatches** vs the
+reference's: the Concat-branch exec-order rotation (ours
+[DMA, DPU, SHAVE] where the reference has [SHAVE, DMA, DPU] — ~119
+displaced execs of 16,729, e.g. positions 63-65: the layer-0
+self_attn cat/Concat branch), present in the reference's OWN
+BT23-entry dump (ds36-ocd-before.ir:10630-10680 — the Multiply
+SW.Kernel precedes the cat branch's Copies/NCEClusterTask there), so
+the rotation is a FRONT-CHAIN order divergence, upstream of the
+backend tail. A loc-keyed (order-independent) mapping was probed and
+DECLINED (our loc strings and the reference's SSA names carry
+different pass-suffix histories; prefix matching is ambiguous — the
+q_proj chain alone matches 95 ref rows). Fixing the rotation (or
+finding the pass that orders the concat branches) is the prerequisite
+for applying the cost vector under the guard discipline.
+
+**(5) THE REMAINDER** (the precise next-mile ladder):
+- THE CONCAT-BRANCH ORDER ROTATION (737 kind-sequence mismatches,
+  ~119 displaced execs) — blocks the cost vector;
+- THE COST VECTOR APPLICATION (the pinned 16,729-row table + the
+  zdec13 guard) — expected to kill the 9 residual evictions (the
+  reference spills ZERO) and close the placement cascade;
+- the [16,16] straggler (ours swizzled 1024 B vs the golden's raw
+  [1,16,16,4]f16 2048-B Declare_73 — the swizzle decline-arm
+  divergence; the const multiset residual {ours-extra 1024×1,
+  6144×1} − {golden-extra 2048×1, 36864×1} unchanged this mile);
+- the shave/WLM ±KB (downstream of the timing model);
+- task.dma.0.0 +1,792, task.dma.0.1 −224, managedBarrier +8,472.
+
+**TOOLING (committed)**: scripts/ds36-spill-census.sh (the copyuse +
+full-sched-trace census), scripts/ds36-ref-sched-trace.sh (the
+reference LOG_TRACE oracle), scripts/ds36-ocd-trace.sh (the
+OptimizeConvertDMAOp pattern-trace oracle), scripts/ds36-cost-vector.py
+(the vector extractor), scripts/ds36-ours-fa-entry.sh (the FA-entry
+exec-table dump walk), the ZEOLITE_DSIE_BACKEND_DUMP_BT walk
+instrument, docs/data/census/ds36-cycle-costs.tsv (the pinned
+vector), docs/data/census/ds36-blob-diff.txt (the refreshed ledger).
+Reference probes (refdump, not committed): ds36-fa-before.ir,
+ds36-wrap-before.ir, ds36-ocd-before.ir, ds36-ocd-trace.log,
+ds36-ref-sched.log, ds36-ref-sched2.log.
+
+**GATES**: cargo test --release (the five corpus byte gates GREEN —
+`zeolite blob` sha256 795525b2..c96 EXACT, fresh paths, twice; the
+CopyConvertDMA pattern does not fire on the mnist/gqa corpus — the
+reference's own behavior there, the byte pins arbitrate); the
+ds_shave_exit_gate --ignored with the blob pin advanced to
+1530384096 (the 22-section ledger held); fmt clean; goldens/corpus
+read-only; every cargo through build-sem.sh; every walk/diff/probe
+through heavy-run.sh/mem-gate.sh; nothing over 10 MB in /tmp.
