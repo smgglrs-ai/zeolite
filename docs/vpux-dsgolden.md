@@ -5076,3 +5076,125 @@ paths, twice); the LLM walk's SIX census gates PASS (IE-exit
 independent full walks byte-identical); fmt clean; goldens/corpus
 read-only; every cargo through build-sem.sh, every walk/diff/probe
 through heavy-run.sh/mem-gate.sh; nothing over 10 MB in /tmp.
+
+### (j.44) MILE-39 — THE MEMBER-11 LOC RESTORATION (clone_matmul keeps the loc like mlir::Operation::clone; the RMMI builder locs), THE GQA COST-SIGNATURE ROOT it unmasked (closed), and THE FUSEDLOC PRIMARY-NAME DECOMPOSITION — the loc half of the (j.43) ConcatView-vs-DPU ledger is a name-surface projection artifact; the blob remainder re-quantified as pure exec-COUNT classes
+
+**The mission**: the (j.43) ladder — (1) the member-11 loc restoration,
+(2) the int4-K-split concat materialization, (3) the lm_head count
+class, (4) the cost-vector application, (5) the Sin/Cos exec order.
+
+**(1) THE LOC RESTORATION — LANDED**: `clone_matmul`
+(dialect/ie.rs) now copies the original op's loc — the
+`mlir::Operation::clone` semantics the reference's
+`details::cloneMatMulOp` (IE/utils/matmul.hpp:19-25) relies on; the
+callers that need a different loc already override it
+(matmul_inputs_to_2d.cpp:541 `slice_{0}`, shrink_matmul_groups.cpp:233
+`new_group_mul`). The RMMI-created transposes/reshapes now carry the
+builder locs the reference's create calls carry
+(reshape_matmul_inputs.cpp:126 `input_1`/`input_2`, :87-93
+`reshape_lhs`/`reshape_rhs`/`reshape_out`, :395-405
+`reshape_in`/`reshape_out` + the cloned SoftMax keeping
+`origOp->getLoc()`). Walk effect: the rotary chain's FC/conv products
+now carry `…aten::matmul/MatMul…` loc bases (the `as_convolution`-bare
+empty-base rows are GONE; the rotary-matMul DMA class closes −6).
+
+**(2) THE GQA COST-SIGNATURE ROOT (the restoration's unmasked
+divergence — the first corpus-byte-gate red in 38 miles, root-caused
+and closed)**: with the true locs restored, `the_gqa_full_blob_diff`
+FAILED. Per-stage op-order fingerprints (a throwaway probe replicating
+the gate chain, loc-insensitive hash per stage) prove EVERY stage
+through `VPUIP.CalculateAsyncRegionCycleCost` is order-identical; the
+divergence enters exactly at `VPUIP.FeasibleAllocation` — via the
+pinned-cost table's exact loc-signature guard
+(calculate_async_region_cycle_cost.rs): its 14 affected keys still
+carried the empty-base pre-restoration spellings
+(`.as_fc.as_convolution…`), the guard DECLINED, the regions scheduled
+under UNIT costs, two async regions swapped (SW.Kernel before/after
+PermuteDMA), and the const-window order shifted through the whole
+tail. The 14 keys re-pinned position-for-position from the walk's own
+FA-boundary dump (kinds/costs unchanged — the reference's own values
+from zattn-gqa-rot.BEFORE.ir); the gate is GREEN again. LESSON: the
+loc-keyed VPUNN stand-in tables are calibrated against a loc spelling;
+any loc-semantics change must re-pin them (the LLM's DS36 table is not
+applied, so the LLM blob is unaffected — measured: sha fe20543d, the
+(j.43) pin, unchanged).
+
+**(3) THE FUSEDLOC PRIMARY-NAME DECOMPOSITION (the (j.43) ledger's loc
+half RETIRED as a name-surface artifact)**: the reference's op locs
+are MLIR **FusedLocs** (utils/rewriter.cpp:450-461 `appendLoc`), and
+every name-deriving surface projects to the PRIMARY part — the origin
+friendly name: the debug IR printer's mangled SSA names (the
+ds36-fa-before dump contains ZERO pass-suffix names — no
+`as_convolution`, no `slice_`, no `matmul_`, no `input-0-CMX`
+anywhere in 742 MB), and the profiling task-name encode
+(strings.cpp:99-110 `stringifyPrimaryLocation` — "keeping the first
+(primary) layer name"). OUR substrate models locs as flat strings, so
+our FA dump prints the full suffix chains. THE DEMONSTRATION
+(scripts/ds39-fa-class-diff.py, docs/data/census/
+ds39-fa-classes.txt): under longest-prefix projection onto the
+reference's own name set, the ENTIRE mlp int4-K-split class matches
+EXACTLY — gate_proj over the 28 layers: DMA_NN 4424 = 4424, DPU 2072 =
+2072; down_proj likewise — the (j.43) item-2 "158 DMA + 74 DPU + 1
+ConcatView vs 72 ConcatView + 72 DPU" is (a) the loc half a
+projection artifact and (b) the count half ONE missing ConcatView per
+layer (28 total), NOT a form/materialization divergence. The (j.43)
+lm_head "loc-suffix class" likewise reduces to count deltas.
+
+**(4) THE (j.43) LEDGER CORRECTION (honest)**: the (j.43) table's five
+"REFERENCE-EXACT" task sections were misread — the ds38 diff file's
+argument order was (golden, ours) and the b column (OURS) was taken as
+the reference. Directly measured (the ELF section headers of the
+pinned golden 27e67e8c… vs ours): task.dpu.invariant 1977888 vs
+1997600 (−19712), task.dpu.variant 1271200 vs 1283744 (−12544),
+task.shave.range 23000 vs 25520 (−2520), task.shave.invocation 55200
+vs 61248 (−6048), shave.params 150640 vs 166896 (−16256) — ours is
+SMALLER by the missing-exec mass on every one; ours NEVER matched the
+golden on these sections (ds36-ocd-fix2 carried the same values). The
+full ours−golden ledger: dma.0.0 +32256, dma.0.1 +11648, Constant
++72704, shave.text +6144, managedBarrier +9456, workItem −4416; blob
+1530547344 vs 1530478744 (+68600 = +0.0045%).
+
+**(5) THE TRUE REMAINDER (the count classes — the blob-blocking
+ladder, re-quantified under the projection)**: the FA-entry exec-kind
+table ours vs ref {NNDMA 10306/10645 (−339), NCEClusterTask 5459/5619
+(−160), ConcatView 499/757 (−258), SW 351/350 (+1)} = 756 missing
+execs, decomposed by class: (a) **the present.\* output-writeback
+chain** — the reference runs 4 DMA + 2 SHAVE + 3 ConcatView per
+present-KV output (112 keys, ~1008 execs) at the `present.K.{key,
+value}` locs; ours runs the region at EMPTY/`input-0-CMX` locs with
+fewer execs (the empty-loc class 170 SHAVE + 113 DMA + the
+`converted_to_f16.fused_dma` 112 + `input-0-CMX` 112 + `input-1-CMX`
+58 + `output-DDR` 56) — the single largest bucket, a loc AND count
+divergence in the AddBuffersForNetResults/output-pipeline leg;
+(b) **the per-layer ConcatViews** (28 gate_proj-class + the rotary
+cat/Sin/Cos 112 + lm_head 21 ≈ the −258 ConcatView class);
+(c) **lm_head** +19 DMA / −19 DPU / −21 ConcatView (431+410+21 ref vs
+450+391+0 ours — 19 execs run DMA-class in ours where the reference
+runs DPU); (d) the Sin/Cos exec order ([cos,sin] vs [sin,cos], the
+(j.43) item 5); (e) v_proj layer-27 −25/−14. The cost vector
+(item 4) stays pinned-not-applied — the positional apply guard needs
+the exec ORDER to converge first (the (j.41) rotation is closed; the
+remaining order questions ride the count classes).
+
+**THE DIFF STATE**: `vpux-diff` **NOT IDENTICAL** — 1530547344 vs
+1530478744 B, first divergence at offset 353, MetadataSection first
+payload divergence +616976, 16 DIFF sections
+(docs/data/census/ds39-blob-diff.txt); the walk DETERMINISTIC (two
+independent full walks byte-identical, sha fe20543d — the (j.43)
+pin).
+
+**GATES**: cargo test --release **1298/0** (the five corpus byte gates
+GREEN — gqa re-verified after the cost-key re-pin); the LLM walk's SIX
+census gates PASS (IE-exit 12431/12431, NCE-exit, SHAVE-exit,
+DHW-entry 15741, DHW-exit 41885, BUFFERIZE-exit 91092); `zeolite blob`
+sha256 795525b2…c96 EXACT (fresh paths, twice); fmt clean;
+goldens/corpus read-only; every cargo through build-sem.sh, every
+walk/diff through heavy-run.sh, nothing over 10 MB in /tmp.
+
+**NEXT-MILE LADDER (re-ranked on the count classes)**: (1) the
+present.\* output-writeback chain (the biggest single bucket — the
+loc restoration of the AddBuffersForNetResults/output leg + the
+missing execs); (2) the per-layer ConcatView materialization class
+(−258); (3) the lm_head executor flip (+19 DMA/−19 DPU) + 21
+ConcatViews; (4) the Sin/Cos order + the shave/WLM residuals; (5) the
+cost-vector application once the order converges.

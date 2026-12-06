@@ -1,0 +1,63 @@
+# ds39 FA-entry (kind,primary-loc) class diff — ours 16729 execs vs ref 17485
+# ours multiset {'DMA_NN': 10919, 'SHAVE_ACT': 351, 'DPU': 5459} vs ref {'DMA_NN': 10759, 'SHAVE_ACT': 350, 'DPU': 5619, 'ConcatView': 757}
+# 1348 differing classes; the top 60 by |delta|:
+ +170  ref=     0 ours=   170  SHAVE_ACT  
+ +113  ref=     0 ours=   113  DMA_NN     
+ +112  ref=     0 ours=   112  DMA_NN     converted_to_f16.fused_dma
+ +112  ref=     0 ours=   112  DMA_NN     input-0-CMX
+ +58  ref=     0 ours=    58  DMA_NN     input-1-CMX
+ -56  ref=    56 ours=     0  ConcatView __module.model.rotary_emb/aten::sin/Sin
+ -56  ref=    56 ours=     0  ConcatView __module.model.rotary_emb/aten::cos/Cos
+ +56  ref=     0 ours=    56  DMA_NN     output-DDR
+ +28  ref=     0 ours=    28  DMA_NN     .to_maxpool.input-0-CMX
+ +28  ref=     0 ours=    28  DPU        .to_maxpool
+ -25  ref=    25 ours=     0  DMA_NN     __module.model.layers.27.self_attn.v_proj/ov_ext::linear/MatMul
+ -21  ref=    21 ours=     0  ConcatView __module.lm_head/ov_ext::linear/MatMul
+ -19  ref=   410 ours=   391  DPU        __module.lm_head/ov_ext::linear/MatMul
+ +19  ref=   431 ours=   450  DMA_NN     __module.lm_head/ov_ext::linear/MatMul
+ -14  ref=    14 ours=     0  DPU        __module.model.layers.27.self_attn.v_proj/ov_ext::linear/MatMul
+ -4  ref=     4 ours=     0  DMA_NN     present.5.key
+ -4  ref=     4 ours=     0  DMA_NN     present.11.value
+ -4  ref=     4 ours=     0  DMA_NN     present.3.key
+ -4  ref=     4 ours=     0  DMA_NN     present.25.value
+ -4  ref=     4 ours=     0  DMA_NN     present.7.value
+ -4  ref=     4 ours=     0  DMA_NN     present.9.key
+ -4  ref=     4 ours=     0  DMA_NN     present.0.value
+ -4  ref=     4 ours=     0  DMA_NN     present.1.value
+ -4  ref=     4 ours=     0  DMA_NN     present.18.key
+ -4  ref=     4 ours=     0  DMA_NN     present.7.key
+ -4  ref=     4 ours=     0  DMA_NN     present.4.value
+ -4  ref=     4 ours=     0  DMA_NN     present.22.value
+ -4  ref=     4 ours=     0  DMA_NN     present.8.key
+ -4  ref=     4 ours=     0  DMA_NN     present.19.value
+ -4  ref=     4 ours=     0  DMA_NN     present.17.value
+ -4  ref=     4 ours=     0  DMA_NN     present.12.key
+ -4  ref=     4 ours=     0  DMA_NN     present.20.key
+ -4  ref=     4 ours=     0  DMA_NN     present.1.key
+ -4  ref=     4 ours=     0  DMA_NN     present.6.key
+ -4  ref=     4 ours=     0  DMA_NN     present.6.value
+ -4  ref=     4 ours=     0  DMA_NN     present.26.key
+ -4  ref=     4 ours=     0  DMA_NN     present.21.value
+ -4  ref=     4 ours=     0  DMA_NN     present.13.key
+ -4  ref=     4 ours=     0  DMA_NN     present.20.value
+ -4  ref=     4 ours=     0  DMA_NN     present.26.value
+ -4  ref=     4 ours=     0  DMA_NN     present.0.key
+ -4  ref=     4 ours=     0  DMA_NN     present.18.value
+ -4  ref=     4 ours=     0  DMA_NN     present.22.key
+ -4  ref=     4 ours=     0  DMA_NN     present.5.value
+ -4  ref=     4 ours=     0  DMA_NN     present.2.value
+ -4  ref=     4 ours=     0  DMA_NN     present.21.key
+ -4  ref=     4 ours=     0  DMA_NN     present.13.value
+ -4  ref=     4 ours=     0  DMA_NN     present.8.value
+ -4  ref=     4 ours=     0  DMA_NN     present.12.value
+ -4  ref=     4 ours=     0  DMA_NN     present.11.key
+ -4  ref=     4 ours=     0  DMA_NN     present.4.key
+ -4  ref=     4 ours=     0  DMA_NN     present.23.value
+ -4  ref=     4 ours=     0  DMA_NN     present.23.key
+ -4  ref=     4 ours=     0  DMA_NN     present.2.key
+ -4  ref=     4 ours=     0  DMA_NN     present.19.key
+ -4  ref=     4 ours=     0  DMA_NN     present.15.value
+ -4  ref=     4 ours=     0  DMA_NN     present.16.value
+ -4  ref=     4 ours=     0  DMA_NN     present.3.value
+ -4  ref=     4 ours=     0  DMA_NN     present.10.key
+ -4  ref=     4 ours=     0  DMA_NN     present.25.key
