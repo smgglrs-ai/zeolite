@@ -5198,3 +5198,97 @@ missing execs); (2) the per-layer ConcatView materialization class
 (−258); (3) the lm_head executor flip (+19 DMA/−19 DPU) + 21
 ConcatViews; (4) the Sin/Cos order + the shave/WLM residuals; (5) the
 cost-vector application once the order converges.
+
+### (j.45) MILE-40 — THE PRESENT.\* OUTPUT-WRITEBACK LOC CHAIN RESTORED (the net.DataInfo locs), THE (j.44) "756 MISSING EXECS" RETIRED AS A MEASUREMENT ARTIFACT, and the blob remainder re-quantified as pure exec-KIND classes
+
+**The mission**: the (j.44) re-ranked ladder — (1) the present.\*
+output-writeback chain (the biggest bucket), (2) the per-layer
+ConcatView class, (3) the lm_head flip, (4) Sin/Cos, (5) the cost
+vector.
+
+**(1) THE PRESENT.\* CHAIN — ROOT-CAUSED AND LANDED (the loc half;
+the count half was never missing)**. The reference's writeback ops
+carry the loc of the **net.DataInfo output** — `createDataInfoOp`
+(IE.cpp:6402-6422) builds it with `createLayerLocation(node.
+get_friendly_name(), …)` over the **RESULT node** (the xml Result
+layer's name: `present.N.key`, `Result_32222`), NOT the producer's
+primary name. Two consumers read it: `getResultLocationProvider`
+(allocate_buffers_for_net_results.cpp:57-97 → the Copy's loc in
+updateReturnOps :109-125) and `convertFunc`'s result loop
+(utils/rewriter.cpp:411-416 `cvtLoc = outputsInfo[p.index()]->getLoc()`
+— UseUserPrecision's tail Convert). OURS dropped both to empty locs
+("not carried", recorded). Three surfaces landed: `DataInfo.loc_name`
++ the func's `net_output_locs` attr (to_substrate), the UseUserPrecision
+result-Convert loc (+ the appendLoc(valueLoc, "out_{i}") test fallback),
+and the AddBuffersForNetResults Copy loc. Every derived op inherits:
+the writeback chain in our FA dump (2 in-NNDMA + 2 SW converts + 2
+out-NNDMA + 3 ConcatViews per output, plus the trailing joins —
+structurally IDENTICAL to the reference all along) moves from
+empty/`input-0-CMX`/`converted_to_f16.fused_dma` locs onto
+`present.N.key` bases (1848 ops; the `.input-0-CMX`/`.output-DDR`
+FusedLoc chains survive as flat-string suffixes exactly like every
+other pass-suffix loc in our model). The FA class diff's present.\*
+classes close: **ConcatView 168 = 168 EXACT** (3 per output), the
+empty-loc SHAVE/DMA classes gone.
+
+**(2) THE (j.44) "756 MISSING EXECS" — RETIRED (a measurement
+asymmetry, honestly recorded)**. Our `ZEOLITE_DSIE_BACKEND_DUMP_BT`
+tsv enumerates **async.execute ops only** (16729); ds38-ref-fa-table.py
+counts **layer-op lines** (17485 — execs + inner ops + function-level
+ops). Under the same op-line measure (the new
+`ZEOLITE_DSIE_BACKEND_IR_BT=41` full-IR dump in main.rs, zero behavior
+change): ours DMA_NN **10759 = 10759 EXACT**, DPU **5619 = 5619
+EXACT**, SHAVE_ACT 351 vs 350 (+1), ConcatView 583 vs 757 (−174).
+docs/data/census/ds40-fa-oplines.txt. The (j.44) "ours runs the region
+with fewer execs" claim was wrong — the writeback execs existed; only
+their locs (and the tsv's op-visibility) were off.
+
+**(3) THE TRUE BLOB REMAINDER — pure exec-KIND classes**. The LLM blob
+is **byte-identical to the fe20543d pin** through the loc restoration
+(the names never reached the blob's bytes — same as gqa's writeback
+loc, which the golden gate proves is blob-neutral). The blob's
+section-size ledger is therefore unchanged and its causes are now
+exactly the kind flips: ours runs **+160 DMA-class / −160 DPU** execs
+(the mlp int4-K-split class — the ref's per-layer
+`Multiply`-half K-split ConcatView ([1,4480]+[1,4480] → [1,8960] CMX,
+one per layer = the −56 ConcatView op-line deficit at mlp
+mul/silu locs) and the lm_head flip (+19 DMA/−19 DPU)), −112 Sin/Cos
+ConcatViews (the rotary tail), −5 one-offs (BitwiseAnd ×2, Convert,
+Select, v_proj-27), +1 q_proj-27 extra, SHAVE +1. Section deltas
+(golden − ours): task.dpu.invariant +19712, task.dpu.variant +12544,
+shave.params +16256, task.shave.range +2520, task.shave.invocation
++6048, task.dma.0.0 −32256, task.dma.0.1 −11648, shave.text −6144,
+managedBarrier −9456, workItem +4416, Constant −72704.
+
+**(4) THE GQA COST KEY RE-PINNED** (the mile-39 lesson, applied
+prophylactically): the restoration changed the gqa writeback exec's
+pinned signature key `""` → `"output"` (the gqa Result layer's name —
+the reference's own DataInfo loc); the guard declined,
+`the_gqa_full_blob_diff` went RED (the second corpus-byte-gate red,
+same class as mile-39's); the last GQA_CYCLE_COSTS key re-pinned
+(kinds/costs unchanged); GREEN again.
+
+**THE DIFF STATE**: `vpux-diff` **NOT IDENTICAL** — 1530547344 vs
+1530478744 B, first divergence at offset 353, MetadataSection payload
+divergence at +616976, 16 DIFF sections
+(docs/data/census/ds40-blob-diff.txt); the walk DETERMINISTIC (the
+ds40 blob sha fe20543d = the (j.43)/(j.44) pin, byte-identical).
+
+**GATES**: cargo test --release **1298/0** (the five corpus byte gates
+GREEN — gqa re-verified after the re-pin); the LLM walk's SIX census
+gates PASS (IE-exit 12431/12431, NCE-exit, SHAVE-exit, DHW-entry
+15741, DHW-exit 41885, BUFFERIZE-exit 91092); `zeolite blob` sha256
+795525b2…c96 EXACT (fresh paths, twice); fmt clean; goldens/corpus
+read-only; every cargo through build-sem.sh, every walk/diff through
+heavy-run.sh, nothing over 10 MB in /tmp.
+
+**NEXT-MILE LADDER (the blob blockers, re-quantified as kind flips)**:
+(1) **the mlp int4-K-split K-half class** — the reference splits the
+down_proj input into two [1,4480] CMX halves (Multiply per half, ONE
+ConcatView per layer feeding the full-K NCEClusterTask; the CMXConcat
+pass family) where ours runs the unsplit multiply + the
+concat_in/concat_out DMA chain — the −56 ConcatView / −160 DPU /
++160 DMA mass; (2) **the lm_head executor flip** (+19 DMA/−19 DPU/
+−21 CV); (3) **the Sin/Cos rotary tail** (−112 CV, the [cos,sin]
+order); (4) the SHAVE +1 and the one-offs; (5) the cost-vector
+application once the kinds converge.

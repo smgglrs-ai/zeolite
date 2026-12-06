@@ -1,0 +1,11 @@
+# ds40 FA-entry op-line census — OURS under the ds38-ref-fa-table.py measure
+# (every VPUIP layer-op line in the net func at BT=41, ours via the
+#  ZEOLITE_DSIE_BACKEND_IR_BT=41 dump; ref = the ds38 table's own counts)
+# ours {'ConcatView': 583, 'DMA_NN': 10759, 'DPU': 5619, 'SHAVE_ACT': 351} total 17312
+# ref  {'ConcatView': 757, 'DMA_NN': 10759, 'DPU': 5619, 'SHAVE_ACT': 350} total 17485
+# => DMA_NN 10759 = 10759 EXACT, DPU 5619 = 5619 EXACT, SHAVE_ACT 351 vs 350 (+1),
+#    ConcatView 583 vs 757 (-174: -112 Sin/Cos, -56 mlp K-split, -5 one-offs, +1 q_proj-27 extra)
+# NOTE: the (j.44) '756 missing execs' was the tsv-vs-opline measurement asymmetry:
+# our ZEOLITE_DSIE_BACKEND_DUMP_BT=41 tsv enumerates async.execute ops ONLY (16729),
+# while ds38-ref-fa-table.py counts layer-op LINES (17485). Under the same measure
+# the exec-kind counts were already converged before this mile.
