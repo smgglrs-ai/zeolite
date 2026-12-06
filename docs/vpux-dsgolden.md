@@ -5521,3 +5521,183 @@ assertion); `zeolite blob` sha256 795525b2…c96 EXACT (twice); fmt
 clean; goldens + corpus read-only; every cargo through
 build-sem.sh, every walk/diff through heavy-run.sh; nothing over
 10 MB in /tmp.
+### (j.48) MILE-43 — THE VIEW→DECLARATION WORLD (BT48/49/53/54 TRANSLATED) + BatchMatMulToMatMul FIRES (the dpu −56 CLOSED: both sections SIZE-EXACT) + the corpus const-order parity chain (the OperationFolder toggles) pinned with the reference's own tree probes
+
+**The mission**: the (j.47) ladder — (1) the view→declaration
+conversion, (2) the cascade (the dpu −56), (3) the cost-vector apply
++ the rotary rotation, (4) THE GATE, (5) no-regression.
+
+**(1) THE CONVERSION — FOUR passes, translated 1:1, wired at their
+pinned pipeline slots** (the hardware-adaptation sub-pipeline,
+pipelines.cpp:33-48):
+
+- **`VPUIP.BreakDataFlow` (BT48)** — `break_data_flow.rs`
+  (break_data_flow.cpp:40-88): every LayerOpInterface result is
+  replaced by its OUTPUT BUFFER (`res.replaceAllUsesWith(
+  op.getOutputs()[ind])`, the per-class operand frame: Copy/NNDMA/
+  ConvertDMA/SyncDMA/ReadOnlyDMA/Decompress/Compress/tiled-DMA kinds
+  → operands[1], GatherDMA → operands[2], SW.Kernel/NCEClusterTask →
+  the last n_results), and every ConcatView dies (its single-use
+  async.await inputs dropped, the result replaced by the output_buff
+  — the pass's own :62-86 comment: the ConcatView logic lives HERE,
+  ConvertViewOpsToDeclarations leaves it illegal as a sanity check).
+  THE ORDER PRECONDITION: BreakDataFlow runs BEFORE
+  ConvertAsyncOpsToTasks — in the reference the async.yield operands
+  become the OUTER output buffers, so the exec results alias
+  func-level values and the post-task-conversion world has NO
+  region-escaping values (our old walk's pre-mile-43 shape — the
+  views hoisted out of exec regions referencing region-local task
+  results — was exactly the missing member).
+- **`VPUIP.ConvertAllocationsToDeclarations` (BT49)** —
+  `convert_allocations_to_declarations.rs` (the .td:44/:53 patterns):
+  StaticAlloc → `VPURT.DeclareBuffer` (section DDR, byteOffset=the
+  alloc's `offset`); the CMX_NN arm (which needs the type's mem-space
+  index — not modeled on this substrate) errors loudly, and is
+  DDR-only on every corpus entry by construction
+  (StaticAllocationDDR's product).
+- **`VPUIP.ConvertFuncArgsToDeclarations` (BT53)** —
+  `convert_func_args_to_declarations.rs`
+  (convert_func_args_to_declarations.cpp:83-259): the net func's
+  block args become `<NetworkInput>[i]`/`<NetworkOutput>[i]`
+  declarations at offset 0 (inserted before the ORIGINAL first op,
+  each at `p.index()` within its slice — :145-146's take_front/
+  drop_front indexed ranges), uses replaced EXCEPT the return (the
+  bufferized contract the io.NetworkInput.N/Output.N relocations
+  read). The CallOp half (:152-259) is a loud error — no call sites
+  exist on this substrate's networks (the LinearizeCallOps no-op
+  proof's own census; the AddBuffersForNetResults precedent).
+- **`VPUIP.ConvertViewOpsToDeclarations` (BT54)** —
+  `convert_view_ops_to_declarations.rs`
+  (convert_view_ops_to_declarations.cpp:39-330): the ViewLikeRewrite
+  over {ReinterpretCast, GenericReshape, SubView, PermuteCast,
+  QuantizeCast, DistributedCast, NonDistributedCast, ShapeCast, Stub,
+  View, ExtractFlatSlice} — `calculateOffset` (:58-87, the ALIAS-
+  SOURCE chain through the pass-entry AliasesInfo snapshot: the root
+  DeclareBuffer's byteOffset + every SubView/ExtractFlatSlice byte
+  offset on the way down; the substrate's `subview_byte_offset_of` is
+  the same math, now shared), the root must be a DeclareBuffer
+  (:193-194's THROW — a loud PassError), the replacement carries the
+  VIEW's result type + the root's section/sectionIndex + the
+  accumulated offset (:217-218). THE STALE-ANALYSIS DISCIPLINE: the
+  reference consults the pass-entry AliasesInfo while the rewriter
+  mutates; the arena's operand fields mutate under RAUW, so the
+  translation SNAPSHOTS every view's (offset, root) against the
+  pre-pass graph first, then rewrites — same values, same math.
+  ConcatView survival fails the conversion (the :312-314 sanity
+  check); views inside SW.Kernel regions are recursively legal
+  (:318-321). Substrate judgments (recorded): the swizzlingKey
+  propagates from the root declare (the reference reads the TYPE's
+  scheme — our NdType carries no encoding; the attr IS the
+  substrate's type-level carry), and the `sparsity_compression_*`
+  attrs ride the new declaration (the reference's new declaration
+  carries the view's result TYPE verbatim, and the compression scheme
+  rides that type — propagate_compression_scheme.cpp:111-112's
+  reinferOutputType; without the carry the DPU invariant's wt_dense
+  bit flipped — the m4 gate's single-bit divergence, root-caused and
+  fixed the same session). `isArgStrided` (:275) is uniformly false —
+  the substrate's net-info model has no dynamicStrides producer.
+
+**THE WALK'S VIEW WORLD AT THE EXIT: ZERO view ops** — the reference's
+own post-BT54 census (j.47: View 10162→0, GenericReshape 1803→0,
+ShapeCast 587→0, PermuteCast 2246→0; SubView only inside SW) — and
+the (j.47)-predicted fire: **BatchMatMulToMatMul FIRES at BT60**
+(`+56 VPURT.Task, +56 VPUIP.NCEClusterTask` — 5675 NCE tasks = the
+reference's own pre-NNDMATiling count, pinned by the (j.47) tree
+probes). THE UNIT FIX en route: the unroll's operand-segment
+construction dropped the slot-19 entry when the ITI count was 0 —
+a 25-entry seg shifted every slot past 19 and the emitter's
+output_buff read (slot 20) found nothing (112 unrolled tasks
+skipped, dpu −39424); fixed (the entry is always pushed, the
+trailing slots ride the original's seg length).
+
+**(1b) THE CORPUS PARITY CHAIN — the OperationFolder const-order
+toggles, pinned with the reference's own tree probes.** The first
+wiring of the four passes turned three corpus byte gates red (m4 one
+bit, mnist/gqa const-order). The root hunt (three fresh
+`enableIRPrintingToFileTree` probes on gqa + m4: ds43-gqa-tree{-,
+-after,-elf,-conv}, ds43-m4-tree-conv under refdump/ds-ie) pinned the
+WHOLE chain in the reference:
+- the consts enter the hardware adaptation in the [creation] order;
+  ConvertFuncArgs' declarations (atBlockBegin) land BEFORE the const
+  run, so the :46 canonicalizer's OperationFolder hoist
+  (GPRD.cpp:845-855 insertKnownConstant → FoldUtils.cpp:158-165: a
+  constant whose prev op is not folder-owned moves to the block
+  front) REVERSES the run (each const moves to the front in walk
+  order) — the reference's 51_4 dump shows exactly this;
+- the :309 canonicalizer (post-UpdateSwKernelParams, consts behind
+  the postProcessBarrierOps-moved barriers) flips them BACK — the
+  reference's 52-after dump shows the [creation] order restored at
+  the func front;
+- ONE MORE flip sits in the ELF lowering: ConvertVPUIP2VPUMI40XX +
+  the :48 canonicalizer — SetupProfiling's `dmaHwpScratch`
+  VPURT.DeclareBuffer lands at the FUNCTION TOP before the const run
+  (the MappedInference's dmaHwpBase, present on every entry — pinned
+  on both gqa and m4), so the :48 folder hoist reverses the run ONE
+  final time. The golden's constant-section order IS that final state
+  (gqa: [2,2,16,8,16,3072,4,256,2048,3072,96] = the reverse of the
+  post-:309 order [96,3072,2048,256,4,3072,16,8,16,2,2]).
+Our substrate modeled NONE of the ELF-lowering flip (the emitter
+walked the IR order) — pre-mile-43 the missing BT53/54 flips made the
+parities line up by luck; with the passes wired the off-by-one
+surfaced. LANDED (the emitter's content model, cited):
+- `elf_lowering_const_order` (task_sections.rs): the OperationFolder
+  hoist simulation with the dmaHwpScratch sentinel at the simulated
+  front — the section order is the reference's post-:48 state;
+- the DDR extent excludes the NetworkInput/NetworkOutput sections
+  (blob.rs — the golden m4/mnist carry buffer.DDR.0 size 0 with the
+  io windows riding their own sections; our BT53 declarations carry
+  the args' DDR TYPES and were feeding the extent).
+THE CORPUS BYTE GATES: all five IDENTICAL again (m4 — single const,
+order-immune; rope untouched; the wave9 m4 tail pin re-pinned: the
+two marshalling PermuteCasts now convert to declarations at BT54 —
+the reference's own post-BT54 census class).
+
+**(2) THE CASCADE — the dpu −56 CLOSED.** The (j.47) quantified root
+is gone: `task.dpu.invariant` 1997600 = 1997600 EXACT and
+`task.dpu.variant` 1283744 = 1283744 EXACT (sizes; the content
+differs at +37/+30 — the address/placement words inside the unrolled
+tasks' invariants, the next-ranked class). The blob moved
+1530497120 → **1530531104** (the golden 1530478744 — +0.0034%); the
+walk DETERMINISTIC (two independent full walks byte-identical, sha
+`ad972bcf…c859`).
+
+**THE LEDGER, before → after**:
+
+| row | ds42 | ds43 | reference |
+|---|---|---|---|
+| MetadataSection | OK | OK | — |
+| DIFF sections | 21 | 21 (dpu sizes EXACT) | — |
+| blob bytes | 1530497120 | 1530531104 | 1530478744 |
+| dpu.invariant size | −19712 | **0 (1997600)** | — |
+| dpu.variant size | −12544 | **0 (1283744)** | — |
+| BatchMatMulToMatMul | DECLINED 56/56 | **FIRED +56/+56** | — |
+| view ops at the tail exit | ~35k | **0** | 0 |
+| NCE tasks | 5619 | **5675** | 5675 |
+
+**THE DIFF STATE**: `vpux-diff` **NOT IDENTICAL** — 1530531104 vs
+1530478744 B, first divergence at offset 353, **21 DIFF sections**
+(docs/data/census/ds43-blob-diff.txt): the dpu sections SIZE-EXACT
+with content deltas (the unrolled tasks' address words), task.dma
++12320/+6048, managedBarrier +10248, workItem −2944, Constant
++15360, shave.text +6144 / params +192 / range +40 / invocation +96,
+mapped_inference/bootstrap content, and the rela sections mirroring
+them — the (j.47) view-world compositions, now the quantified
+remainder. NEXT-MILE LADDER: (1) the dpu invariant/variant CONTENT
+deltas (the per-group slice addresses — the batch-matmul unroll's
+BufferSlicer offsets vs the reference's placement); (2) the
+cost-vector application (the 237 positional kind-sequence mismatches
+— the rotary rotation, unchanged this mile); (3) the DMA/barrier/
+workItem/Constant/shave residuals re-attributed in the new world.
+
+**GATES**: cargo test --release **1315/0** (1307 + 8 new unit tests —
+the four passes' fixtures; the wave9 m4 tail pin re-pinned); the five
+corpus byte gates IDENTICAL; the ds_shave_exit_gate --ignored PASS
+391 s (the six census gates + THE BLOB re-pinned 1530531104 + the
+21-section ledger); `zeolite blob` sha256 795525b2…c96 EXACT (twice,
+fresh paths); fmt clean; goldens + corpus read-only; every cargo
+through build-sem.sh, every walk/diff through heavy-run.sh; the
+reference tree probes through mem-gate.sh; nothing over 10 MB in
+/tmp. DEBUG SURFACE (emission-neutral, env-gated):
+ZEOLITE_DEBUG_CVTD (the view-like census at BT54-entry),
+ZEOLITE_DEBUG_DPUSKIP (the emitter's skipped-NCE-task census),
+ZEOLITE_DEBUG_BMM (the 5-d task frames).

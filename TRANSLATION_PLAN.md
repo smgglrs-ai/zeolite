@@ -4837,3 +4837,48 @@ the highest-value); (3) the portability worklist — region forms
 ## stage47-ds41 (2026-12-06, worktree stage47-ds41) — MILE-41: THE K-HALF CLASS CLOSED — the TileActShaveKernelTask ALIGNED fillDividedTiles arm (core/tiling.cpp:99-111 divideTileSizeAndInterval's aligned branch: tileSize = alignValUp(divUp(shapeVal,divisor),alignmentVal), remainderTileSize = shapeVal − tileSize×(divisor−1), fail on ≤0 — the LLM Swish/Multiply [1,1,1,8960] f16 into two [1,4480] halves at offsets 0/4480, the rotary sin/cos pair [1,1,1,128] into two [1,1,1,64]; the arm was the recorded loud gap our sw_kernel_output_tiling declined at alignmentVal 16) + THE WRAPINTOASYNCREGIONS EXECUTOR-ATTR FIDELITY (dialect.cpp:80 executorAttrName is "VPUIP.executor" — our EXECUTOR_ATTR_NAME was "executor", making the wrap's attrs invisible to exec_kind; and the kind derivation: getTaskOpExecutor ops_interfaces.cpp:313-321 = stringifyEnum(getExecutorKind()) per op — NCEClusterTask→DPU ops.td:757/1094, SW.Kernel→SHAVE_ACT ops.td:1134/1296, the TaskOp DMA family→DMA_NN — task_op_executor_symbol in ops.rs as wrap_one_into_async_region's fallback; the reference anchors the attr on the LAYER op at wrap time, wrap_into_async_regions.cpp:50, and the ConcatViews move in afterwards, move_view_ops_into_async_regions.cpp:36-53 — so the ConcatView-headed tiled regions keep @SHAVE_ACT where our attr-less fallback misread DMA). THE LEDGER: the FA-entry op-line census ConcatView 757 = 757 EXACT (was 583), DMA_NN 10759 = 10759, DPU 5619 = 5619, SHAVE 351 vs 350; the exec-kind tsv DMA/DPU 10759/5619 = EXACT (was 10919/5459 — the +160/−160 flip CLOSED); the ConcatView (kind,loc) class diff 1344 → 4 classes (the one-offs); the OptimizeCopies-exit census SubView 9906 = 9906 (was 9592) and ConcatView 535 = 535 (was 471) — every reference-listed row EXACT (memref.alloc 25456 vs 19022 remains the loud-gap buffer population). THE BLOB: 1530497120 B sha256 d05de1bd..cc7 (the fe20543d pin RETIRED with cause — real executor-decomposition changes; two independent walks byte-identical); section deltas toward the golden: Constant −72704→−15360, shave.range −2520→−40, shave.invocation −6048→−96, shave.params +16256→−192, task.dma.0.0 −32256→−11424, task.dma.0.1 −11648→−6048, workItem +4416→−2944, managedBarrier −9456→−10248 (overshoot); dpu.invariant +19712 / dpu.variant +12544 UNCHANGED = the lm_head executor flip (the next-ranked class). STATE: vpux-diff NOT IDENTICAL (22 DIFF sections — docs/data/census/ds41-blob-diff.txt). GATES: cargo test --release 1303/0 (5 new aligned-arm unit tests; the five corpus byte gates GREEN — the attr fix is corpus-neutral, the fallback coincided with the true kind there), the SIX census gates PASS (the OptimizeCopies-exit ledger re-pinned to the converged rows; the gate's blob-size/diff-count pins updated), zeolite blob 795525b2..c96 EXACT (fresh paths, twice), fmt clean. Report: docs/vpux-dsgolden.md (j.46). NEXT: (1) the lm_head executor flip (+19 DMA/−19 DPU/−21 CV), (2) the managedBarrier overshoot + workItem, (3) the four ConcatView one-offs (v_proj-27, Select, q_proj-27, empty-loc), (4) the cost-vector application + the MetadataSection +616976 source (instrumentable now that the kinds converge), (5) the SHAVE +1.
 
 ## stage47-ds42 (2026-12-06, worktree stage47-ds42) — MILE-42: THE METADATASECTION CLOSED (the Result tensor-name UNION — sorted(producer output-port `names` ∪ the Result layer's `output_names`, xml_deserialize_util.cpp:1346-1348 + :1410-1416 over the SHARED output tensor + IE.cpp:6388-6397's sort; golden-pinned 57/57 on the ['447','448','hidden_states.9','present.0.key'] chains where ours carried ['present.0.key'] alone — the section is now BYTE-IDENTICAL, the +616976 first-divergence offset GONE, the staged-diff ledger 22 → 21) + THE lm_head-flip ROOT-CAUSED AND TRANSLATED: the dpu.invariant −19712 / dpu.variant −12544 = exactly +56 NCE tasks / +56 DPUTasks the reference gains between UnrollSwKernel and NNDMATiling (three fresh tree probes: refdump/ds42-tree-{late,mid,halo,scg}) — BatchMatMulToMatMul (NPU40XX VPUIP pipelines.cpp:166) unrolls every 5-d-output NCE task (the SDPA batch matmuls [2,1,1152,3,2]/[2,1,128,3,2], 2/layer = 56) into one task per group; OUR WALK SKIPPED IT under a WRONG no-op proof ("no BatchMatMul layer or builtin_BatchMatMul kernel" — the pass roots on 5-d NCE task OUTPUTS, both graphs carry the 56). TRANSLATED 1:1 (batch_matmul_to_matmul.rs: the BufferSlicer per-group slices at byteOffset + step×pos with the reversed insert order, typeTo4D's permutation shift, the shared G=1 tables, the original erased; 3 unit tests) — but it DECLINES loudly (56/56) because its reference precondition is missing: ConvertViewOpsToDeclarations (BT54) runs BEFORE it in the reference and leaves ZERO view ops (SubView 25108→5039 all-inside-SW, View 10162→0, GenericReshape 1803→0, ShapeCast 587→0, PermuteCast 2246→0; DeclareBuffers 11575→32407 — the reference's post-BT54 graph is declaration-based, so the unrolled tasks' results are dead and the erase is legal; ours still carries the views, e.g. the GenericReshape at qk_matmul.new_group_mul consuming the 5-d result). THE (j.46) "executor-kind derivation edge" frame RETIRED — the FA-entry (kind,loc) ledger is exact; the flip is purely this post-FA unroll. THE REMAINDER RE-ATTRIBUTED TO THE SAME VIEW→DECLARATION ROOT: task.dma +78 tasks (+27 Constant relas, +27 DDR relas), managedBarrier +427 entries (7033 vs 6606 ConfigureBarriers), workItem −46, Constant +15360, shave.text +6144/params +192/range +40/invocation +96 (the +1 SW = the converted_to_i32 DMA+SW pair at our walk's front), the ConcatView one-offs' blob mass. STATE: vpux-diff NOT IDENTICAL (21 DIFF sections — docs/data/census/ds42-blob-diff.txt; MetadataSection OK; the blob 1530497120 B unchanged, sha256 ee2aedec..93725 — the d05de1bd pin retired with cause, two independent walks byte-identical). GATES: cargo test --release 1307/0 (3 batch_matmul unit tests + 1 result-tensor-names test; the five corpus byte gates GREEN), the SIX census gates PASS (the staged-diff ledger re-pinned 22 → 21 with the MetadataSection-OK assertion), zeolite blob 795525b2..c96 EXACT (fresh paths, twice), fmt clean. Report: docs/vpux-dsgolden.md (j.47). NEXT: (1) ConvertViewOpsToDeclarations + ConvertFuncArgsToDeclarations (BT53/54 — the ViewLikeRewrite over SubView/GenericReshape/PermuteCast/ShapeCast/View with the AliasesInfo offset chain; our emitter's resolve_addr_with_offset/subview_byte_offset_of is the same math, reusable), (2) then BatchMatMulToMatMul fires (closes dpu −56 = −32256 B), (3) the converted_to_i32 SHAVE +1, (4) the cost-vector application (237 positional kind mismatches remain — the rotary exec-order rotation), (5) the barrier/DMA/workItem residuals re-measured in the declaration world.
+
+## Stage 47-ds43 — THE VIEW→DECLARATION WORLD (MILE-43)
+
+**LANDED (2026-12-06, worktree stage47-ds43 — the (j.48) report in
+docs/vpux-dsgolden.md).** The (j.47) root translated 1:1 at its
+pinned pipeline slots — the hardware-adaptation sub-pipeline
+(VPUIP pipelines.cpp:33-48) is now FULLY translated:
+- `VPUIP.BreakDataFlow` (BT48) — break_data_flow.rs (:40-88): the
+  layer-op results → output buffers + the ConcatView erase (the pass
+  that arms the whole declaration world — the async.yield operands
+  become outer values so ConvertAsyncOpsToTasks produces no
+  region-escaping values);
+- `VPUIP.ConvertAllocationsToDeclarations` (BT49) —
+  convert_allocations_to_declarations.rs (the .td:44/:53 patterns):
+  StaticAlloc → DeclareBuffer(DDR, offset);
+- `VPUIP.ConvertFuncArgsToDeclarations` (BT53) —
+  convert_func_args_to_declarations.rs (:83-259): the net func's args
+  → NetworkInput/NetworkOutput declarations (the CallOp half is a
+  loud error — no call sites on this substrate's networks);
+- `VPUIP.ConvertViewOpsToDeclarations` (BT54) —
+  convert_view_ops_to_declarations.rs (:39-330): the ViewLikeRewrite
+  with the AliasesInfo offset chains (the stale-analysis discipline:
+  the (offset, root) snapshot against the pre-pass graph), the
+  ConcatView sanity check, the SwKernel recursive legality, the
+  compression-attr carry (the substrate's form of the type-level
+  SparsityMetadata — without it the DPU wt_dense bit flips).
+THE CASCADE: BatchMatMulToMatMul FIRES at BT60 (+56 tasks, 5675 NCE =
+the reference's own count) — with the unroll's operand-seg fix (the
+dropped slot-19 entry shifted every later slot; 112 unrolled tasks
+were skipped by the emitter) — and the dpu sections are SIZE-EXACT
+(1997600/1283744, the (j.47) −56 CLOSED). THE CORPUS PARITY CHAIN:
+the OperationFolder const-order toggles pinned with the reference's
+own tree probes (the :46/:309/:48 canonicalizer flips + the
+dmaHwpScratch-at-top layout) — the emitter's const order now models
+the reference's post-ELF-lowering state (elf_lowering_const_order)
+and the DDR extent excludes the NetworkInput/Output sections; all
+five corpus byte gates IDENTICAL. THE BLOB: 1530531104 B (determin-
+istic, two walks byte-identical, sha ad972bcf…c859), 21 DIFF
+sections (the dpu CONTENT deltas + the DMA/barrier/workItem/
+Constant/shave view-world compositions — the quantified remainder).
+GATES: cargo test --release 1315/0 (+8 unit tests, the wave9 m4 tail
+pin re-pinned), the five corpus byte gates + the six census gates +
+the ds_shave_exit_gate --ignored (the blob re-pinned 1530531104, the
+21-section ledger) ALL GREEN, zeolite blob sha256 795525b2…c96 EXACT
+(twice), fmt clean.
