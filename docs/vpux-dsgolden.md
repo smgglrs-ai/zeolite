@@ -5411,3 +5411,113 @@ ConcatView one-offs (v_proj-27 −25 DMA/−14 DPU, Select, q_proj-27,
 empty-loc); (4) the cost-vector application + the MetadataSection
 +616976 source (the exec-count/name tables — now instrumentable
 with the kinds converged); (5) the SHAVE +1.
+
+### (j.47) MILE-42 — THE METADATASECTION CLOSED (the Result tensor-name UNION) + THE lm_head-flip ROOT = BatchMatMulToMatMul (TRANSLATED, order-blocked on the view→declaration world) + THE WHOLE REMAINDER RE-ATTRIBUTED TO ONE ROOT
+
+**The mission**: the (j.46) ladder — (1) the lm_head flip, (2) the
+barrier overshoot + one-offs, (3) the cost vector + the
+MetadataSection source, (4) THE GATE.
+
+**(1) THE METADATASECTION +616976 — CLOSED.** The payload divergence
+decoded against the golden blob's own mOVResults: the reference's
+OVResult nodes carry `tensor_names_count = 4` with the FULL name
+chain — `['447','448','hidden_states.9','present.0.key']` — where
+ours carried `['present.0.key']` alone. The rule (verified 57/57
+results against the XML): **sorted(producer output-port `names`
+attr ∪ the Result layer's `output_names`)** — the deserializer puts
+the producer port's names on the shared output tensor
+(xml_deserialize_util.cpp:1346-1348) and the Result layer's
+output_names adds on top (:1410-1416 — the absent arm's
+add_not_parameter_names is the same union); IE.cpp:6388-6397 sorts
+(createTensorNamesAttr). Ours kept only the Result's own attr. The
+fix (ie.rs build_network_info) is corpus-neutral by construction
+(the corpus Results' output_names == the producer's single port
+name). LANDED: the section is BYTE-IDENTICAL (1108880 = 1108880,
+the first-divergence offset +616976 GONE; all 2856 differing bytes
+were the 56 result nodes' name slots + their count words; node 0
+logits and all 59 mOVParameters were already identical).
+
+**(2) THE lm_head-flip / dpu −56 — THE ROOT, PINNED BY THE
+REFERENCE'S OWN TREE DUMPS.** The blob arithmetic: the golden has
+5675 dpu invariants / 5731 variants (352/224 B each) vs our
+5619/5675 — exactly **+56 NCE tasks and +56 DPUTasks**, while BOTH
+sides carry 5619 NCE / 5675 DPUTask at the FeasibleAllocation
+boundary. Three fresh tree probes (FILTER-scoped
+enableIRPrintingToFileTree runs under refdump/ds42-tree-{late,mid,
+halo,scg}) bracket the growth: 5619 before UnrollSwKernel, **5675
+before NNDMATiling** — the owner is **BatchMatMulToMatMul**
+(NPU40XX VPUIP pipelines.cpp:166), which unrolls every NCE task
+with a **5-d output** (the SDPA batch-matmul forms:
+`[2,1,1152,3,2]`/`[2,1,128,3,2]`, 2 per layer = 56) into one task
+per group (+2 SDPA-loc NCE per layer: one ELTWISE ADD + one
+DWCONV with 2 DPUTasks). OUR WALK SKIPPED IT under a WRONG no-op
+proof ("no BatchMatMul layer or builtin_BatchMatMul kernel" — the
+pass roots on 5-d NCE task OUTPUTS, not on BatchMatMul ops; both
+graphs carry the 56 tasks). **TRANSLATED 1:1**
+(batch_matmul_to_matmul.rs: unrollBatchMatMul :185-283 — the
+per-group BufferSlicer slices at `byteOffset + step × pos` with
+the reversed insert order, typeTo4D :59-143, the shared G=1
+tables, the original erased; 3 unit tests). THE ORDER BLOCKER
+(root-caused, not a workaround): the reference runs
+ConvertViewOpsToDeclarations (BT54) BEFORE it — the ref's post-BT54
+graph has **ZERO view ops** (SubView 25108→5039 all-inside-SW,
+View 10162→0, GenericReshape 1803→0, ShapeCast 587→0, PermuteCast
+2246→0; DeclareBuffers 11575→32407), so the unrolled tasks'
+results are DEAD and `deadTasks->erase()` is legal. Ours still
+carries the views (the GenericReshape at
+`qk_matmul.new_group_mul` consumes the 5-d result) — the pass
+DECLINES loudly (56/56, a recorded stderr line) until the view
+world lands. The (j.46) "executor-kind derivation edge" frame is
+RETIRED: the FA-entry (kind,loc) ledger is exact; the flip is
+purely this post-FA unroll.
+
+**(3) THE REST OF THE (j.46) LADDER — RE-ATTRIBUTED TO THE SAME
+VIEW→DECLARATION ROOT.** The remaining section deltas compose from
+the view world (the reference's post-BT54 declaration-based graph
+vs our view-carrying one): task.dma +78 tasks ours (+27
+Constant-symbol relas, +27 DDR relas — the weight-fetch/output
+DMA chains through views), program.managedBarrier +427 entries
+(ours 7033 vs ref 6606 ConfigureBarriers), program.workItem −46,
+buffer.Constant +15360, shave.text +6144 / shave.params +192 /
+range +40 / invocation +96 (the +1 SW task — the
+`converted_to_i32` DMA+SW pair at our walk's front, which the
+reference's own FA table does not carry at that position), and
+the four ConcatView one-offs' blob-side mass. THE NEXT-MILE
+LADDER: (1) **ConvertViewOpsToDeclarations + ConvertFuncArgsToDeclarations
+(BT53/54)** — the ViewLikeRewrite over
+SubView/GenericReshape/PermuteCast/ShapeCast/View with the
+AliasesInfo offset chain (convert_view_ops_to_declarations.cpp:340
+l; our emitter's resolve_addr_with_offset/subview_byte_offset_of
+is the same math, reusable); (2) then BatchMatMulToMatMul fires
+(closes dpu −56 = −32256 B); (3) the converted_to_i32 SHAVE +1;
+(4) the cost-vector application (237 positional kind-sequence
+mismatches remain — the rotary-region exec-order rotation);
+(5) the barrier/DMA/workItem residuals re-measured in the
+declaration world.
+
+**THE LEDGER, before → after**:
+
+| row | ds41 | ds42 | reference |
+|---|---|---|---|
+| MetadataSection | DIFF (+616976 payload) | **OK (byte-identical)** | — |
+| DIFF sections | 22 | **21** | — |
+| blob bytes | 1530497120 | 1530497120 (unchanged) | 1530478744 |
+| dpu.invariant/variant | −19712/−12544 | unchanged (BatchMatMul DECLINED, order-blocked) | — |
+
+**THE BLOB**: 1530497120 B (unchanged — the MetadataSection fix is
+same-size content), sha256 **ee2aedec…93725** (the d05de1bd pin
+RETIRED with cause — the Result tensor-name union); the walk
+DETERMINISTIC (two independent full walks byte-identical).
+
+**THE DIFF STATE**: `vpux-diff` **NOT IDENTICAL** — 1530497120 vs
+1530478744 B, first divergence at offset 353, **21 DIFF sections**
+(docs/data/census/ds42-blob-diff.txt).
+
+**GATES**: cargo test --release **1307/0** (1303 + 3
+batch_matmul unit tests + 1 result-tensor-names test; the five
+corpus byte gates GREEN); the SIX census gates PASS (the
+staged-diff ledger re-pinned 22 → 21 with the MetadataSection-OK
+assertion); `zeolite blob` sha256 795525b2…c96 EXACT (twice); fmt
+clean; goldens + corpus read-only; every cargo through
+build-sem.sh, every walk/diff through heavy-run.sh; nothing over
+10 MB in /tmp.
