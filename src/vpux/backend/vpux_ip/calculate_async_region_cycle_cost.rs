@@ -238,6 +238,22 @@ const ZDEC2_CYCLE_COSTS: &[(&str, &str, i64)] = &[
     ("", "DMA_NN", 1709),
 ];
 
+/// The pinned DEEPSEEK-LLM VPUNN cost vector (MILE-36) — 16,729 execs,
+/// extracted from the reference's OWN FA-entry dump
+/// (ds36-fa-before.ir via scripts/ds-ie-probe.sh ORDER=BEFORE
+/// FeasibleAllocation; scripts/ds36-cost-vector.py) into
+/// docs/data/census/ds36-cycle-costs.tsv (idx, kind, cost, the
+/// loc-derived SSA base). NOT APPLIED: the positional apply-guard
+/// fails on our side — the FA-entry exec KIND SEQUENCE carries 737
+/// mismatches vs the reference's (the Concat-branch exec-order
+/// rotation: ours [DMA, DPU, SHAVE] where the reference has
+/// [SHAVE, DMA, DPU], ~119 displaced execs of 16,729) — the recorded
+/// next-mile entry point (see (j.41)). With our exec count now
+/// reference-exact (16,729 — the CopyConvertDMA translation closed
+/// the +112), the rotation is the last blocker before this table can
+/// be applied under the zdec13 guard discipline.
+const DS36_CYCLE_COSTS: &str = include_str!("../../../../docs/data/census/ds36-cycle-costs.tsv");
+
 /// The pinned gqa-rot VPUNN cost vector — (exec loc, executor-kind tag,
 /// cycleCost) per pipeline position (the FA-entry body order; the
 /// signature column is the apply guard). GQA16: the costs are the
@@ -404,5 +420,43 @@ impl Pass for CalculateAsyncRegionCycleCostPass {
             );
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The pinned DeepSeek-LLM cost vector's shape (MILE-36): 16,729
+    /// rows, the kind multiset, the cost bounds — the next-mile apply
+    /// surface (the positional guard is blocked by the Concat-branch
+    /// exec-order rotation, see (j.41)).
+    #[test]
+    fn ds36_cycle_cost_table_shape() {
+        let rows: Vec<&str> = DS36_CYCLE_COSTS.lines().collect();
+        assert_eq!(rows.len(), 16729, "the pinned LLM cost vector row count");
+        let mut dma = 0usize;
+        let mut dpu = 0usize;
+        let mut shave = 0usize;
+        let mut min_cost = i64::MAX;
+        let mut max_cost = i64::MIN;
+        for (i, row) in rows.iter().enumerate() {
+            let cols: Vec<&str> = row.split('\t').collect();
+            assert_eq!(cols.len(), 4, "row {i}");
+            assert_eq!(cols[0].parse::<usize>().unwrap(), i, "positional idx");
+            match cols[1] {
+                "DMA_NN" => dma += 1,
+                "DPU" => dpu += 1,
+                "SHAVE_ACT" => shave += 1,
+                other => panic!("unexpected executor kind {other} at row {i}"),
+            }
+            let cost: i64 = cols[2].parse().unwrap();
+            assert!(cost >= 1, "cost at row {i}");
+            min_cost = min_cost.min(cost);
+            max_cost = max_cost.max(cost);
+        }
+        assert_eq!((dma, dpu, shave), (10760, 5619, 350));
+        assert_eq!(min_cost, 1);
+        assert_eq!(max_cost, 17634305);
     }
 }
