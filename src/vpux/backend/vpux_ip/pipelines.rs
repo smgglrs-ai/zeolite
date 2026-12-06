@@ -96,28 +96,28 @@ pub fn build_async_scheduling_pipeline() -> Vec<BackendEntry> {
 /// blob encodes.
 pub fn build_hardware_adaptation_pipeline() -> Vec<BackendEntry> {
     vec![
-        gap(
-            "VPUIP.BreakDataFlow",
-            "dialect/VPUIP/transforms/passes/break_data_flow.cpp",
-            6,
-        ),
-        gap(
-            "VPUIP.ConvertAllocationsToDeclarations",
-            "dialect/VPUIP/transforms/passes/convert_allocations_to_declarations.cpp",
-            6,
-        ),
+        // :34 — MILE-43: TRANSLATED (break_data_flow.rs). The layer-op
+        // results → output_buff replacement + the ConcatView erase —
+        // the precondition the whole declaration world stands on.
+        BackendEntry::Pass(Box::new(
+            crate::vpux::backend::vpux_ip::break_data_flow::BreakDataFlowPass,
+        )),
+        // :36 — MILE-43: TRANSLATED
+        // (convert_allocations_to_declarations.rs): StaticAlloc →
+        // DeclareBuffer (the .td:44/:53 patterns).
+        BackendEntry::Pass(Box::new(
+            crate::vpux::backend::vpux_ip::convert_allocations_to_declarations::ConvertAllocationsToDeclarationsPass,
+        )),
         gap(
             "VPUIP.LinearizeCallOps",
             "dialect/VPUIP/transforms/passes/linearize_call_ops.cpp",
             6,
         ),
-        // :36 — TRANSLATED (wave 6). Wave 9 note: the two loud members
-        // before it (BreakDataFlow, ConvertAllocationsToDeclarations)
-        // are SKIPPED by the tail runner — the translated
-        // ConvertAsyncOpsToTasks runs on the alloc form, exactly the
-        // wave-8 chain's proven shape.
+        // :38-39 — TRANSLATED (wave 6). Wave 9 note: BreakDataFlow and
+        // ConvertAllocationsToDeclarations before it are now
+        // TRANSLATED too (MILE-43) — the reference's own order.
         BackendEntry::Pass(Box::new(ConvertAsyncOpsToTasksPass)),
-        // :38-39 — canonicalize BEFORE the declaration insertion (the
+        // :41-43 — canonicalize BEFORE the declaration insertion (the
         // boundary casts on function outputs must fold first — the
         // reference's own comment). The WAVE-11 form: the substrate
         // canonicalizer + the trivially-dead erasure over the VPURT Pure
@@ -128,16 +128,19 @@ pub fn build_hardware_adaptation_pipeline() -> Vec<BackendEntry> {
         // AssignPhysicalBarriers — the erasure that keeps the golden's
         // managedBarrier table at 4 entries (see the pass's module doc).
         BackendEntry::Pass(Box::new(HardwareAdaptationCanonicalizerPass)),
-        gap(
-            "VPUIP.ConvertFuncArgsToDeclarations",
-            "dialect/VPUIP/transforms/passes/convert_func_args_to_declarations.cpp",
-            6,
-        ),
-        gap(
-            "VPUIP.ConvertViewOpsToDeclarations",
-            "dialect/VPUIP/transforms/passes/convert_view_ops_to_declarations.cpp",
-            6,
-        ),
+        // :44 — MILE-43: TRANSLATED
+        // (convert_func_args_to_declarations.rs): the net func's block
+        // args → NetworkInput/NetworkOutput declarations.
+        BackendEntry::Pass(Box::new(
+            crate::vpux::backend::vpux_ip::convert_func_args_to_declarations::ConvertFuncArgsToDeclarationsPass,
+        )),
+        // :45 — MILE-43: TRANSLATED
+        // (convert_view_ops_to_declarations.rs): THE view→declaration
+        // world (the (j.47) root — the reference's post-BT54 graph
+        // carries ZERO view ops outside SW kernels).
+        BackendEntry::Pass(Box::new(
+            crate::vpux::backend::vpux_ip::convert_view_ops_to_declarations::ConvertViewOpsToDeclarationsPass,
+        )),
         BackendEntry::Pass(Box::new(HardwareAdaptationCanonicalizerPass)),
         BackendEntry::Pass(Box::new(MoveDeclarationsToTopPass)), // Core, :47
     ]

@@ -179,6 +179,14 @@ impl AliasesInfo {
             .unwrap_or_else(|| panic!("value {:?} is not covered by aliases analysis", val))
     }
 
+    /// The non-panicking form (MILE-43: ConvertViewOpsToDeclarations
+    /// errors loudly as a PassError instead — the walk's member loop
+    /// catches Err, not panics): None = the value was never visited
+    /// (defined in a region the analysis does not enter).
+    pub fn try_get_sources(&self, val: ValueId) -> Option<&[Option<ValueId>]> {
+        self.sources.get(&val).map(|v| v.as_slice())
+    }
+
     /// AliasesInfoBase::getSource (cpp:68-73) — exactly one source.
     pub fn get_root_source(&self, val: ValueId) -> ValueId {
         let srcs = self
@@ -194,6 +202,11 @@ impl AliasesInfo {
         self.roots
             .get(&val)
             .unwrap_or_else(|| panic!("value {:?} is not covered by aliases analysis", val))
+    }
+
+    /// The non-panicking form (MILE-43 — see try_get_sources).
+    pub fn try_get_roots(&self, val: ValueId) -> Option<&[ValueId]> {
+        self.roots.get(&val).map(|v| v.as_slice())
     }
 
     /// AliasesInfoBase::getRoot (cpp:87-92) — exactly one root.

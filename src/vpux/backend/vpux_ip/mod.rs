@@ -29,9 +29,15 @@ pub mod add_start_barrier;
 pub mod async_scheduling;
 pub mod barrier_optimization;
 pub mod batch_matmul_to_matmul;
+// MILE-43: the hardware-adaptation view→declaration world (BT48/49/
+// 53/54 — the (j.47) root of the whole remaining blob diff)
+pub mod break_data_flow;
 pub mod calculate_async_region_cycle_cost;
+pub mod convert_allocations_to_declarations;
 pub mod convert_async_ops_to_tasks;
 pub mod convert_copy_to_dma;
+pub mod convert_func_args_to_declarations;
+pub mod convert_view_ops_to_declarations;
 // MNIST/GQA RECONCILE: the MemPermute SwKernel -> PermuteDMA
 // conversion (the zdec7 session — the 40XX arm + the
 // isLegalAndBeneficialConvertToDMA gate, corpus-scoped)
