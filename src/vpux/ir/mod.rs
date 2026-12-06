@@ -458,7 +458,16 @@ impl IrContext {
         for u in &old_uses {
             self.ops[u.op.0 as usize].operands[u.operand] = to;
         }
+        // mlir::Value::replaceAllUsesWith walks the old use list HEAD-FIRST
+        // and each OpOperand::set re-registers on the new value's list HEAD
+        // (IRObjectWithUseList::addUse) — the moved block lands on the new
+        // list REVERSED, ahead of the target's existing uses. The MILE-38
+        // pin: the rotary Sin/Cos clone order in MoveReorderBeforeEltwiseOp
+        // (uniquify_branches.cpp:880 — `for (auto eltwiseUser :
+        // parentOp->getUsers())`) is the use-list order; ours kept the block
+        // order and cloned [Cos, Sin] where the reference clones [Sin, Cos].
         let mut new_uses: Vec<Use> = old_uses;
+        new_uses.reverse();
         new_uses.extend(self.values[to.0 as usize].uses.iter().copied());
         self.values[to.0 as usize].uses = new_uses;
     }
@@ -472,9 +481,11 @@ impl IrContext {
             .uses
             .retain(|u| !(u.op == op && u.operand == index));
         self.ops[op.0 as usize].operands[index] = v;
+        // head insertion — IRObjectWithUseList::addUse (the same convention
+        // as create_op below; OpOperand::set re-registers at the list head)
         self.values[v.0 as usize]
             .uses
-            .push(Use { op, operand: index });
+            .insert(0, Use { op, operand: index });
     }
 
     /// mlir::Operation::erase — remove from its block and drop uses.
@@ -1079,9 +1090,13 @@ mod tests {
         assert!(ctx.value(ra).uses.is_empty());
         assert_eq!(ctx.op(u1).operands, vec![rc]);
         assert_eq!(ctx.op(u2).operands, vec![rc]);
-        // the moved uses are at the FRONT of rc's list, in old order
+        // the moved uses are at the FRONT of rc's list, REVERSED: MLIR's
+        // replaceAllUsesWith walks the old list head-first and every
+        // OpOperand::set re-registers on the new head (addUse), so the
+        // last-walked use lands first. The pre-walk order here is
+        // [u2, u1] (head insertion), so the moved block is [u1, u2].
         let uses: Vec<OpId> = ctx.value(rc).uses.iter().map(|u| u.op).collect();
-        assert_eq!(uses, vec![u2, u1]);
+        assert_eq!(uses, vec![u1, u2]);
     }
 
     #[test]

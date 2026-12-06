@@ -1223,8 +1223,12 @@ fn pinned_pipeline_reaches_the_recorded_gaps_in_order() {
     // (:335 — the SDPA-mask runtime Broadcasts) + convert-broadcast-to-
     // tile (:412 — the mask Tile) = 117;
     // MILE-19 DSIE: + optimize-reduce-ops-with-mem-permute
-    // (MemPermutePositioning:4 — THE LAST PERMUTECAST'S owner) = 118
-    assert_eq!(translated, 118, "the translated subset shrank"); // the pinned prefix order (NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198)
+    // (MemPermutePositioning:4 — THE LAST PERMUTECAST'S owner) = 118;
+    // MILE-38 DSIE: + the BatchTransformation tail (convert-broadcast-
+    // to-tile :68 2nd site, convert-branches-concat-to-conv :73 2nd
+    // site, the pipeline canonicalizer :74 — the rotary
+    // transpose_output roundtrip fold owner) = 121
+    assert_eq!(translated, 121, "the translated subset shrank"); // the pinned prefix order (NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198)
     assert_eq!(
         &names[..4],
         &[
@@ -1255,6 +1259,34 @@ fn pinned_pipeline_reaches_the_recorded_gaps_in_order() {
     // the AdjustLayout stage: propagate-* BEFORE the canonicalizer BEFORE
     // transpose-to-permute-cast BEFORE adjust-layouts, then the
     // optimize-reorders family (pipelines.cpp:212-241)
+    // MILE-38: the BatchTransformation tail sits between batched-to-1n
+    // and the AdjustLayout head — broadcast-to-tile(:68) ->
+    // branches-concat(:73) -> the canonicalizer(:74, the rotary fold)
+    // -> swap-mvn (pipelines.cpp:63-75 + 213-218)
+    assert!(
+        at("IE.convert-batched-layer-to-1n")
+            < names
+                .iter()
+                .rposition(|x| *x == "IE.convert-broadcast-to-tile")
+                .unwrap()
+    );
+    assert!(
+        names
+            .iter()
+            .rposition(|x| *x == "IE.convert-broadcast-to-tile")
+            .unwrap()
+            < names
+                .iter()
+                .rposition(|x| *x == "IE.convert-branches-concat-to-conv")
+                .unwrap()
+    );
+    assert!(
+        names
+            .iter()
+            .rposition(|x| *x == "IE.convert-branches-concat-to-conv")
+            .unwrap()
+            < at("IE.swap-mvn-with-transpose")
+    );
     assert!(at("IE.propagate-affine-reshape") < at("IE.propagate-transpose"));
     assert!(at("IE.propagate-transpose") < at("IE.uniquify-branches"));
     assert!(at("IE.uniquify-branches") < at("IE.transpose-to-permute-cast"));

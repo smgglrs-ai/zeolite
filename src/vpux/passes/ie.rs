@@ -1906,7 +1906,41 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
     v.push(pass(
         crate::vpux::passes::convert_batched_layer_to_1n::ConvertBatchedLayerTo1NPass,
     )); // member 232 — TRANSLATED (round 4)
-        // ---- buildAdjustLayoutPipeline (IE/transforms/pipelines.cpp:212-241) ----
+        // buildBatchTransformationPipeline TAIL (pipelines.cpp:68-74) — the
+        // MILE-38 tree-probe pin (ds37-tree: the module-level
+        // 25_canonicalize/26_canonicalize pair brackets the fold): the
+        // rotary transpose_output roundtrip (Conv [1,1,64,1] ->
+        // Transpose [64,1,1,1] -> AR [1,1,64,1] -> cat Concat, the
+        // convert-batched-layer-to-1n wrapper) is folded HERE by the
+        // pipeline's trailing canonicalizer (ConvertTrivialTransposeToReshape
+        // — the single-non-trivial-dim permute — then FuseWithReshape ->
+        // the identity Reshape fold), leaving Conv -> Concat DIRECTLY
+        // (the reference's 26_canonicalize state, our old walk kept the
+        // wrapper through propagate-affine-reshape which reshaped it
+        // into the non-folding .concat_in form — the mile-37 rotation
+        // root). The head members of the pipeline (batched-to-1n above,
+        // broadcast-to-tile/unroll-batch/upstream-slice/
+        // branches-concat/canonicalizer below) run in this order.
+    v.push(pass(
+        crate::vpux::passes::convert_broadcast_to_tile::ConvertBroadcastToTilePass,
+    )); // :68 — the BatchTransformation site (the 2nd; the ScaleShift
+        // site runs earlier at :412)
+    v.push(gap(
+        "IE.unroll-batch",
+        "dialect/IE/transforms/pipelines.cpp:69-71 (gated on batchUnrollOptions — absent in the DefaultHW config; the graph is batch-1)",
+    ));
+    v.push(gap(
+        "IE.upstream-slice",
+        "dialect/IE/transforms/passes/upstream_slice.cpp (pipelines.cpp:72; untranslated — the recorded registry debt)",
+    ));
+    v.push(pass(
+        crate::vpux::passes::convert_branches_concat_to_conv::ConvertBranchesConcatToConvPass,
+    )); // :73 — the BatchTransformation site (the 2nd; the
+        // ConvertToEfficientOps site runs earlier at :487)
+    v.push(pass(CanonicalizerPass)); // :74 — THE fold owner (the rotary
+                                     // transpose_output+AR roundtrip dies here, before
+                                     // AdjustLayout's propagate-affine-reshape can reshape it)
+                                     // ---- buildAdjustLayoutPipeline (IE/transforms/pipelines.cpp:212-241) ----
     v.push(gap(
         "IE.swap-mvn-with-transpose",
         "dialect/IE/transforms/passes/swap_mvn_with_transopose.cpp (no MVN in the corpus)",
