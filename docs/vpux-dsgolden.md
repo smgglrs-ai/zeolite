@@ -5292,3 +5292,122 @@ concat_in/concat_out DMA chain — the −56 ConcatView / −160 DPU /
 −21 CV); (3) **the Sin/Cos rotary tail** (−112 CV, the [cos,sin]
 order); (4) the SHAVE +1 and the one-offs; (5) the cost-vector
 application once the kinds converge.
+
+### (j.46) MILE-41 — THE K-HALF CLASS CLOSED: the TileActShaveKernelTask ALIGNED fillDividedTiles arm + the WrapIntoAsyncRegions executor-attr fidelity — the exec-KIND ledger and the ConcatView ledger BOTH EXACT
+
+**The mission**: the (j.45) ladder — (1) the mlp int4-K-split
+K-half class (the largest exec-KIND divergence), (2) the lm_head
+flip, (3) the Sin/Cos tail, (4) the cost vector + the
+MetadataSection source.
+
+**(1) THE K-HALF CLASS — ROOT-CAUSED AND LANDED.** The stage bisect
+over the reference's own dumps: the two-result `SW.Kernel`
+(`resultSegmentSizes = array<i32: 2`) form is ABSENT at
+ds27-bufferize (0) and PRESENT at ds28-osc-after (288) — the
+producer is **TileActShaveKernelTask** (the only member between the
+two probes). Our translation of the pass had the ENTIRE rewrite
+machinery (the per-tile SubView operands, the per-tile
+SwKernelRun body, the ConcatView result replacement) — but
+`sw_kernel_output_tiling` DECLINED exactly the LLM's firing form:
+the insertSubview address-alignment arm computed `alignmentVal =
+lcm(byteStrideOnTilingDim, 256/16)/byteStrideOnTilingDim = 16` on
+the stride-1 f16 W-dim activations and bailed ("the aligned
+fillDividedTiles arm is the loud gap"). LANDED, 1:1 from
+core/tiling.cpp:99-111: `tileSize = alignValUp(divUp(shapeVal,
+divisor), alignmentVal)`, `remainderTileSize = shapeVal − tileSize
+× (divisor−1)` (fail on ≤ 0), `tileSizeInterval = divisor−1` — the
+N−1 leading tiles round UP, the last tile is admitted unaligned.
+The LLM Swish/Multiply `[1,1,1,8960]` f16 → two `[1,4480]` halves
+at W offsets 0/4480 (the reference's own ds36-fa-before form);
+**the Sin/Cos rotary pair kernel ALSO tiles** (`[1,1,1,128]` → two
+`[1,1,1,64]` at offsets 0/64 — the reference's form, line 17206+).
+Unit tests pin the aligned arm (8960→4480+4480, the round-up
+17@8→[16,1], the starved-remainder decline 8@8, and the
+no-alignment arm unchanged 17@4→[5,4,4,4]).
+
+**(2) THE EXECUTOR-ATTR FIDELITY (the +160 DMA/−160 DPU flip's
+second half).** The tiling exposed a LATENT translation bug: the
+reference's `WrapIntoAsyncRegions` anchors the region's
+`VPUIP.executor` attr on the LAYER op it wraps
+(wrap_into_async_regions.cpp:50 `setExecutor(execOp, op->getExecutor())`)
+— the ConcatViews/SubViews move into the region AFTERWARDS
+(move_view_ops_into_async_regions.cpp:36-53 clones pure-view deps
+in), so the attr survives; OURS read a (never-set) attr and left
+the execs unattributed, relying on downstream's first-non-view-op
+fallback — which misclassifies the ConcatView-headed tiled regions
+as DMA. TWO fixes: (a) `EXECUTOR_ATTR_NAME` was `"executor"` — the
+reference's constant is **"VPUIP.executor"** (dialect.cpp:80; our
+own comment misquoted it) — so the wrap's attrs were invisible to
+exec_kind/the tsv; (b) the kind derivation at wrap time:
+`getTaskOpExecutor` (ops_interfaces.cpp:313-321) =
+`stringifyEnum(getExecutorKind())` per op kind — NCEClusterTask →
+DPU (ops.td:757/:1094), SW.Kernel → SHAVE_ACT (ops.td:1134/:1296),
+the TaskOp DMA family → DMA_NN — `task_op_executor_symbol` in
+ops.rs, used as the attr fallback in `wrap_one_into_async_region`.
+
+**THE LEDGER, before → after** (the op-line measure,
+docs/data/census/ds41-fa-oplines.txt):
+
+| row | ds40 (ours) | ds41 (ours) | reference |
+|---|---|---|---|
+| ConcatView op-lines | 583 | **757** | **757 EXACT** |
+| DMA_NN op-lines | 10759 | 10759 | 10759 EXACT |
+| DPU op-lines | 5619 | 5619 | 5619 EXACT |
+| SHAVE_ACT op-lines | 351 | 351 | 350 (+1) |
+| exec-kind tsv DMA/DPU | 10919/5459 | **10759/5619** | 10759/5619 EXACT |
+| ConcatView (kind,loc) classes | 1344 differing | **4** (−1 v_proj-27, −1 Select, +1 q_proj-27, +1 empty) | — |
+| OptimizeCopies-exit SubView | 9592 | **9906** | **9906 EXACT** |
+| OptimizeCopies-exit ConcatView | 471 | **535** | **535 EXACT** |
+| OptimizeCopies-exit Copy/const/NCE/Permute/GenericReshape/ShapeCast/SW.Kernel/ConvertDMA/GatherDMA | — | all EXACT | — |
+
+The remaining OptimizeCopies-exit delta: memref.alloc 25456 vs the
+reference's 19022 (the KNOWN loud-gap unremoved-buffer population,
+unchanged) + our-only census rows (DPUTask 5675, SwKernelRun
+639 = 575 + the 64 new tiled runs, VPURT.SWRunTime).
+
+**THE BLOB**: 1530497120 B (was 1530547344), sha256
+**d05de1bd…cc7** (the fe20543d pin RETIRED with cause — these are
+real executor-decomposition changes, not loc restorations); the
+walk DETERMINISTIC (two independent full walks byte-identical).
+Section deltas (golden − ours), before → after:
+task.dma.0.0 −32256 → −11424, task.dma.0.1 −11648 → −6048,
+Constant −72704 → −15360, shave.range −2520 → −40,
+shave.invocation −6048 → −96, shave.params +16256 → −192,
+workItem +4416 → −2944, managedBarrier −9456 → −10248 (overshot —
+the barrier count moved past the reference),
+dpu.invariant +19712 and dpu.variant +12544 UNCHANGED (the
+**lm_head executor flip** — the reference's 410 vs our 391 DPU
+lm_head tasks — the remaining ranked class), shave.text −6144
+unchanged, MetadataSection same size with the payload divergence
+still at +616976 (the exec-count/name tables riding the kind
+classes — now that the kinds converge, the cost-vector application
+is the next instrument against it).
+
+**THE DIFF STATE**: `vpux-diff` **NOT IDENTICAL** — 1530497120 vs
+1530478744 B, first divergence at offset 353, MetadataSection
+payload divergence at +616976, **22 DIFF sections**
+(docs/data/census/ds41-blob-diff.txt; the count held at the
+mile-34 ledger while every tracked section moved toward the
+golden).
+
+**GATES**: cargo test --release **1303/0** (1298 + 5 new
+aligned-arm unit tests; the five corpus byte gates GREEN — the
+attr-name fix is corpus-neutral because the fallback coincided
+with the true kind on every corpus region); the SIX census gates
+PASS (IE-exit 12431/12431, NCE-exit, SHAVE-exit — the
+OptimizeCopies-exit census ledger RE-PINNED to the converged rows,
+the blob-size and diff-count pins updated to the mile-41 state);
+`zeolite blob` sha256 795525b2…c96 EXACT (fresh paths, twice); fmt
+clean; goldens + corpus read-only; every cargo through
+build-sem.sh, every walk/diff through heavy-run.sh; nothing over
+10 MB in /tmp.
+
+**NEXT-MILE LADDER (re-quantified)**: (1) **the lm_head executor
+flip** (+19 DMA/−19 DPU/−21 CV; the dpu.invariant +19712 /
+dpu.variant +12544 / task.dma residuals are its byte mass); (2)
+the managedBarrier overshoot (+10248) + workItem −2944 (likely the
+same lm_head class's barrier/work-item side); (3) the four
+ConcatView one-offs (v_proj-27 −25 DMA/−14 DPU, Select, q_proj-27,
+empty-loc); (4) the cost-vector application + the MetadataSection
++616976 source (the exec-count/name tables — now instrumentable
+with the kinds converged); (5) the SHAVE +1.

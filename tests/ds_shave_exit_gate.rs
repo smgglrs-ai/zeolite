@@ -560,19 +560,23 @@ fn shave_exit_census_gate() {
         "the perf-metrics pin did not apply (expected the 59-input/57-output \
          network signature)"
     );
-    // MILE-29: THE BLOB — the emission fired and the staged diff ran
+    // MILE-41: THE BLOB — the emission fired and the staged diff ran
     // standalone (the section-level ledger is the deliverable; the
-    // committed docs/data/census/ds29-blob-diff.txt is the full form)
+    // committed docs/data/census/ds41-blob-diff.txt is the full form)
     assert!(
-        stdout2.contains("BLOB EMITTED 1530384096 bytes"),
-        "the LLM blob emission changed — expected 1530384096 bytes (the \
-         recorded mile-36 state: ours 1530384096 vs the golden \
-         1530478744; the CopyConvertDMA translation (optimize_convert_\
-         dma.cpp:169-232 — the second -112 Copy class the reference's \
-         own pattern trace pins: 112 firings, ConvertDMASubViewCopy 0) \
-         closed the +112 FA-entry exec divergence (16,841 -> 16,729 = \
-         the reference exactly; BT23 -112 -> -224 Copy, NNDMA 10,757 \
-         -> 10,645), task.dma.0.0 +23,296 -> +1,792 — see (j.41))"
+        stdout2.contains("BLOB EMITTED 1530497120 bytes"),
+        "the LLM blob emission changed — expected 1530497120 bytes (the \
+         recorded mile-41 state: the TileActShaveKernelTask ALIGNED \
+         fillDividedTiles arm (core/tiling.cpp:99-111 — the K-half \
+         class: the LLM Swish/Multiply [1,1,1,8960] f16 into two \
+         [1,4480] halves, the rotary sin/cos pair into two [1,1,1,64] \
+         halves) + the WrapIntoAsyncRegions executor-attr fidelity \
+         (dialect.cpp:80 'VPUIP.executor' + getTaskOpExecutor kind \
+         derivation, ops_interfaces.cpp:313-321) landed: the FA-entry \
+         exec-kind ledger is EXACT (DMA 10759 = 10759, DPU 5619 = 5619, \
+         SHAVE 351 vs 350), the op-line ConcatView ledger 757 = 757 \
+         EXACT, the OptimizeCopies-exit census SubView 9906 = 9906 and \
+         ConcatView 535 = 535 — see (j.46))"
     );
     // MILE-30: perf.metrics is now PINNED from the reference probe
     // (the golden blob's own perf.metrics section — the VPUNN honest
@@ -601,7 +605,7 @@ fn shave_exit_census_gate() {
          (docs/data/census/ds34-blob-diff.txt)"
     );
     assert!(
-        stdout3.contains("a=1530384096 bytes b=1530478744 bytes"),
+        stdout3.contains("a=1530497120 bytes b=1530478744 bytes"),
         "the blob diff byte counts changed"
     );
     // MILE-30: perf.metrics FLIPPED to OK (the pinned reference-session

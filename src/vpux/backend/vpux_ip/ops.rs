@@ -105,11 +105,39 @@ pub fn is_async_layer_op(ctx: &IrContext, op: OpId) -> bool {
     n.dialect == "VPUIP" && ASYNC_LAYER_OPS.contains(&n.op.as_str())
 }
 
-/// VPUIPDialect::getExecutorAttrName (dialect.cpp:116-118 —
-/// `llvm::StringLiteral executorAttrName = "executor"`): the attr name
-/// both the layer op's `getExecutor()` and the async.execute
+/// VPUIPDialect::getExecutorAttrName (dialect.cpp:80,116-118 —
+/// `constexpr StringLiteral executorAttrName = "VPUIP.executor"`): the
+/// attr name both the layer op's `getExecutor()` and the async.execute
 /// `setExecutor` read/write.
-pub const EXECUTOR_ATTR_NAME: &str = "executor";
+pub const EXECUTOR_ATTR_NAME: &str = "VPUIP.executor";
+
+/// getTaskOpExecutor (ops_interfaces.cpp:313-321) — the layer op's
+/// executor symbol = `stringifyEnum(task.getExecutorKind())`, the
+/// per-op-kind constant each VPUIP_TaskOp class member declares
+/// (ops.td `getExecutorKind` arms). This is what WrapIntoAsyncRegions
+/// copies onto the wrapping async.execute — and what the scheduler's
+/// attr-first exec_kind then reads (the ConcatView-headed tiled
+/// regions: the attr, anchored at wrap time on the LAYER op, survives
+/// the view ops MoveViewOpsIntoAsyncRegions moves in afterwards —
+/// move_view_ops_into_async_regions.cpp:36-53 only clones pure view
+/// deps INTO the region).
+pub fn task_op_executor_symbol(ctx: &IrContext, op: OpId) -> Option<&'static str> {
+    let n = &ctx.op(op).name;
+    if n.dialect != "VPUIP" {
+        return None;
+    }
+    Some(match n.op.as_str() {
+        // ops.td:757/:1094 (VPUIP_NCEClusterTaskOp)
+        "NCEClusterTask" => "DPU",
+        // ops.td:1134/:1296 (VPUIP_SwKernelOp)
+        "SW.Kernel" => "SHAVE_ACT",
+        // the VPUIP_TaskOp DMA family (ops.td:141/:207/:303/... — every
+        // *DMA member + the Copy/Timestamp/Expand redirects, ops.cpp:
+        // 746-757) returns ExecutorKind::DMA_NN
+        _ if ASYNC_LAYER_OPS.contains(&n.op.as_str()) => "DMA_NN",
+        _ => return None,
+    })
+}
 
 /// VPUIPDialect::setExecutor (dialect.cpp:85-89) — copy the layer's
 /// executor symbol onto the wrapping async.execute op.

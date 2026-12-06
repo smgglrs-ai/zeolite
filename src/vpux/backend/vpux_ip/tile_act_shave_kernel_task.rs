@@ -651,30 +651,56 @@ fn need_insert_subview_only(ctx: &IrContext, op: OpId) -> bool {
     }
 }
 
-/// divideTileSizeAndInterval (core/tiling.cpp:95-131) — the
-/// no-alignment arm: the remainder distributed across the FIRST tiles.
-fn divide_tile_size(shape_val: i64, divisor: i64) -> Option<(i64, i64, usize)> {
+/// divideTileSizeAndInterval (core/tiling.cpp:95-131) — BOTH arms.
+/// The no-alignment arm distributes the remainder across the FIRST
+/// tiles; the ALIGNED arm (:99-111) rounds the N-1 leading tiles UP
+/// to the alignment and admits an unaligned LAST tile — the
+/// mlp int4-K-split K-half class (the LLM Swish/Multiply [1,1,1,8960]
+/// f16, tile dim W stride 1, NPU40XX 32-B shave address alignment =>
+/// alignmentVal 16, giving the reference's two [1,4480] halves at
+/// offsets 0/4480).
+fn divide_tile_size(shape_val: i64, divisor: i64, alignment_val: i64) -> Option<(i64, i64, usize)> {
     if shape_val < divisor {
         return None;
     }
-    let tile_size = shape_val / divisor;
-    let mut remainder = shape_val % divisor;
-    if remainder != 0 {
-        let interval = remainder as usize;
-        remainder = tile_size;
-        Some((tile_size + 1, remainder, interval))
+    if alignment_val > 1 {
+        // (:102-106) tileSize = alignValUp(divUp(shapeVal, divisor), align)
+        let tile_size = div_up(div_up(shape_val, divisor), alignment_val) * alignment_val;
+        let remainder_tile_size = shape_val - tile_size * (divisor - 1);
+        if remainder_tile_size <= 0 {
+            return None;
+        }
+        Some((tile_size, remainder_tile_size, (divisor - 1) as usize))
     } else {
-        Some((tile_size, remainder, divisor as usize))
+        let tile_size = shape_val / divisor;
+        let mut remainder = shape_val % divisor;
+        if remainder != 0 {
+            let interval = remainder as usize;
+            remainder = tile_size;
+            Some((tile_size + 1, remainder, interval))
+        } else {
+            Some((tile_size, remainder, divisor as usize))
+        }
     }
+}
+
+fn div_up(a: i64, b: i64) -> i64 {
+    (a + b - 1) / b
 }
 
 /// fillDividedTiles over ONE tiled dim (divisors all 1 except
 /// divisors[tile_dim]) — divideTiles (core/tiling.cpp:153-195), the
-/// single-dim specialization.
-fn fill_divided_tiles(shape: &[i64], tile_dim: i64, max_tiles: i64) -> Option<Vec<TileInfo>> {
+/// single-dim specialization, alignment carried on the tile dim only
+/// (the reference's alignment array is neutral on every other dim).
+fn fill_divided_tiles(
+    shape: &[i64],
+    tile_dim: i64,
+    max_tiles: i64,
+    alignment_val: i64,
+) -> Option<Vec<TileInfo>> {
     let divisor = max_tiles.min(shape[tile_dim as usize]);
     let (tile_size, remainder_size, interval) =
-        divide_tile_size(shape[tile_dim as usize], divisor)?;
+        divide_tile_size(shape[tile_dim as usize], divisor, alignment_val)?;
     let mut tiles = Vec::with_capacity(divisor as usize);
     let mut offset = 0i64;
     for tile_index in 0..divisor {
@@ -692,12 +718,13 @@ fn fill_divided_tiles(shape: &[i64], tile_dim: i64, max_tiles: i64) -> Option<Ve
     Some(tiles)
 }
 
-/// getSwKernelOutputTiling (:896-1025), the corpus-reachable arms: no
-/// alignment resolves on the corpus kernels (the 32-B address
-/// alignment arm computes alignmentVal == 1 — byteStrideOnTilingDim is
-/// a multiple of bitsPerAddrAlign/elemSizeBits for every f16 corpus
-/// tensor; the depth_to_space/nv12/reorder/group_quant arms are loud
-/// gaps that never fire).
+/// getSwKernelOutputTiling (:896-1025), the corpus-reachable arms: the
+/// 32-B address alignment resolves as alignmentVal == 1 on every
+/// corpus kernel (byteStrideOnTilingDim is a multiple of
+/// bitsPerAddrAlign/elemSizeBits for every f16 corpus tensor) and as
+/// 16 on the LLM's stride-1 f16 W-dim activations (the K-half class);
+/// the depth_to_space/nv12/reorder/group_quant arms are loud gaps that
+/// never fire).
 fn sw_kernel_output_tiling(
     ctx: &IrContext,
     op: OpId,
@@ -728,7 +755,7 @@ fn sw_kernel_output_tiling(
         }
     }
     // the insertSubview address-alignment arm (:984-1022)
-    if insert_subview {
+    let alignment_val = if insert_subview {
         let entry = kernel_entry_name(ctx, op).unwrap_or_default();
         let addr_align = if SW_KERNELS_NEED_TILING_ALIGNMENT.contains(&entry.as_str()) {
             NPU40XX_SW_KERNEL_ADDRESS_ALIGNMENT
@@ -755,14 +782,15 @@ fn sw_kernel_output_tiling(
         if addr_alignment_val > 0 && addr_alignment_val < shape[tile_dim as usize] {
             alignment_val = lcm(alignment_val, addr_alignment_val);
         }
-        if alignment_val > 1 && alignment_val < shape[tile_dim as usize] {
-            // an aligned split — none of the corpus kernels resolves
-            // here (recorded by the byte-probe test); the aligned
-            // fillDividedTiles arm is the loud gap
-            return None;
-        }
-    }
-    let tiles = fill_divided_tiles(&shape, tile_dim, MAX_SHAVES_PER_TILE_2)?;
+        // (:1018-1023) the alignment rides the fillDividedTiles
+        // optionalAlignment — the ALIGNED split arm (core/tiling.cpp:
+        // 99-111), landed for the mlp int4-K-split K-half class (the
+        // LLM Swish/Multiply 8960-wide f16 halves)
+        alignment_val
+    } else {
+        1
+    };
+    let tiles = fill_divided_tiles(&shape, tile_dim, MAX_SHAVES_PER_TILE_2, alignment_val)?;
     if tiles.len() == 1 {
         return None;
     }
@@ -1081,4 +1109,73 @@ fn rewrite_sw_kernel(ctx: &mut IrContext, op: OpId) -> Result<(), PassError> {
     }
     ctx.erase_op(op);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// core/tiling.cpp:99-111 — the ALIGNED divideTileSizeAndInterval
+    /// arm (the mlp int4-K-split K-half class: the LLM Swish/Multiply
+    /// [1,1,1,8960] f16 tiles into two [1,4480] halves at offsets
+    /// 0/4480 under alignmentVal 16, matching the reference's
+    /// ds36-fa-before.ir form).
+    #[test]
+    fn aligned_divide_tile_size_8960() {
+        // divUp(8960,2)=4480, alignValUp(4480,16)=4480 (already
+        // aligned); remainder = 8960 - 4480*1 = 4480
+        let (tile, rem, interval) = divide_tile_size(8960, 2, 16).unwrap();
+        assert_eq!((tile, rem, interval), (4480, 4480, 1));
+    }
+
+    /// The aligned arm rounds the N-1 leading tiles UP: 17 tiled 2 ways
+    /// under alignment 8 -> [16, 1] (not the no-alignment [9, 8]).
+    #[test]
+    fn aligned_divide_tile_size_rounds_leading_tiles_up() {
+        let (tile, rem, interval) = divide_tile_size(17, 2, 8).unwrap();
+        assert_eq!((tile, rem, interval), (16, 1, 1));
+        // 12 tiled 2 ways under alignment 8 -> alignValUp(6,8)=8,
+        // remainder 12-8=4 -> [8, 4] (the last tile admitted unaligned)
+        let (tile, rem, _) = divide_tile_size(12, 2, 8).unwrap();
+        assert_eq!((tile, rem), (8, 4));
+    }
+
+    /// The aligned arm FAILS when the leading tiles would starve the
+    /// remainder (:112-118 — tile_act_shave_kernel_task declines).
+    #[test]
+    fn aligned_divide_tile_size_declines_on_starved_remainder() {
+        // divUp(9,2)=5 -> alignValUp(5,8)=8; remainder 9-8=1 ok;
+        // divUp(15,2)=8 -> 8; remainder 15-8=7 ok; but 8 tiled 2 ways
+        // under 8: alignValUp(4,8)=8, remainder 8-8=0 -> decline
+        assert!(divide_tile_size(8, 2, 8).is_none());
+        // shape < divisor still declines
+        assert!(divide_tile_size(1, 2, 16).is_none());
+    }
+
+    /// The no-alignment arm is unchanged: 17 tiled 4 ways -> [5,4,4,4].
+    #[test]
+    fn unaligned_divide_tile_size_unchanged() {
+        let (tile, rem, interval) = divide_tile_size(17, 4, 1).unwrap();
+        // tileSize 4 with remainder 1 distributed onto the first tile:
+        // (5, 4, 1) — the first `interval`=1 tile gets 5, the rest 4
+        assert_eq!((tile, rem, interval), (5, 4, 1));
+        let tiles = fill_divided_tiles(&[1, 1, 1, 17], 3, 4, 1).unwrap();
+        let ws: Vec<i64> = tiles.iter().map(|t| t.shape[3]).collect();
+        let offs: Vec<i64> = tiles.iter().map(|t| t.offsets[3]).collect();
+        assert_eq!(ws, vec![5, 4, 4, 4]);
+        assert_eq!(offs, vec![0, 5, 9, 13]);
+    }
+
+    /// fill_divided_tiles carries the alignment on the tile dim only:
+    /// the LLM Swish shape [1,1,1,8960] -> two [1,1,1,4480] tiles at
+    /// W offsets 0/4480.
+    #[test]
+    fn fill_divided_tiles_aligned_llm_swish() {
+        let tiles = fill_divided_tiles(&[1, 1, 1, 8960], 3, MAX_SHAVES_PER_TILE_2, 16).unwrap();
+        assert_eq!(tiles.len(), 2);
+        assert_eq!(tiles[0].shape, vec![1, 1, 1, 4480]);
+        assert_eq!(tiles[0].offsets, vec![0, 0, 0, 0]);
+        assert_eq!(tiles[1].shape, vec![1, 1, 1, 4480]);
+        assert_eq!(tiles[1].offsets, vec![0, 0, 0, 4480]);
+    }
 }

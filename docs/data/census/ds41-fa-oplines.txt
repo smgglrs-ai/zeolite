@@ -1,0 +1,17 @@
+# ds41 FA-entry op-line census — OURS (mile-41, post aligned-tiling +
+# executor-attr landings) vs the reference under the ds38-ref-fa-table.py
+# measure (every layer-op line; ours via ZEOLITE_DSIE_BACKEND_IR_BT=41).
+# ours {'ConcatView': 757, 'DMA_NN': 10759, 'DPU': 5619, 'SHAVE_ACT': 351} total 17386
+# ref  {'ConcatView': 757, 'DMA_NN': 10759, 'DPU': 5619, 'SHAVE_ACT': 350} total 17485
+# => ConcatView 757 = 757 EXACT (was 583: +112 Sin/Cos rotary pair, +56 mlp
+#    K-split, +5 one-offs, -1 q_proj-27 extra), DMA_NN 10759 = 10759 EXACT,
+#    DPU 5619 = 5619 EXACT (the +160 DMA / -160 DPU exec-KIND flip CLOSED),
+#    SHAVE_ACT 351 vs 350 (+1).
+# The (kind,primary-loc) ConcatView class diff: 4 differing classes (the
+#    one-offs: -1 v_proj-27, -1 Select, +1 q_proj-27, +1 empty-loc).
+# The exec-kind (tsv) ledger: DMA_NN 10759 = 10759, DPU 5619 = 5619,
+#    SHAVE_ACT 351 (the WrapIntoAsyncRegions executor-attr fidelity:
+#    dialect.cpp:80 "VPUIP.executor" + getTaskOpExecutor kind derivation).
+# The OptimizeCopies-exit census: SubView 9906 = 9906 EXACT (was 9592),
+#    ConcatView 535 = 535 EXACT (was 471), every reference-listed row EXACT
+#    (memref.alloc 25456 vs 19022 remains the loud-gap buffer population).

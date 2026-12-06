@@ -22,7 +22,8 @@
 //!   first (same effect).
 
 use crate::vpux::backend::vpux_ip::ops::{
-    is_async_layer_op, is_declaration_op, is_pure_view_op, set_executor, EXECUTOR_ATTR_NAME,
+    is_async_layer_op, is_declaration_op, is_pure_view_op, set_executor, task_op_executor_symbol,
+    EXECUTOR_ATTR_NAME,
 };
 use crate::vpux::ir::{Attribute, BlockId, InsertPos, IrContext, OpId, OpName, ValueId};
 use crate::vpux::passes::{Pass, PassContext, PassError};
@@ -144,7 +145,15 @@ fn wrap_into_async_regions(ctx: &mut IrContext, func_block: BlockId) {
 
 /// wrap_into_async_regions.cpp:52-66.
 fn wrap_one_into_async_region(ctx: &mut IrContext, op: OpId) {
-    let executor = ctx.get_attr(op, EXECUTOR_ATTR_NAME).cloned();
+    // warpIntoAsyncRegion (:38-40): `op.getExecutor()` — the
+    // AsyncLayerOpInterface method. On this substrate it is
+    // getTaskOpExecutor (ops_interfaces.cpp:313-321): the layer op's
+    // kind constant, not a stored attr; the attr read stays as the
+    // override surface (tests use it).
+    let executor = ctx
+        .get_attr(op, EXECUTOR_ATTR_NAME)
+        .cloned()
+        .or_else(|| task_op_executor_symbol(ctx, op).map(|s| Attribute::Str(s.to_string())));
     let result_types: Vec<_> = ctx
         .op(op)
         .results
