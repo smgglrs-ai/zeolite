@@ -413,7 +413,12 @@ fn zattn_m4_crosses_the_tail_with_the_io_dmas() {
     assert_eq!(inv.get("VPUIP.FetchDMA"), Some(&1));
     assert_eq!(inv.get("VPUIP.SW.Kernel"), Some(&1));
     assert_eq!(inv.get("VPUIP.PermuteDMA"), None);
-    assert_eq!(inv.get("VPUIP.PermuteCast"), Some(&2));
+    // MILE-43 RE-PIN: the two marshalling PermuteCasts reach the tail
+    // as before, but ConvertViewOpsToDeclarations (BT54, translated
+    // this session) converts them to VPURT.DeclareBuffer declarations
+    // — the view→declaration world (the reference's own post-BT54
+    // census: PermuteCast 2246→0). The m4 BLOB GATE stays IDENTICAL.
+    assert_eq!(inv.get("VPUIP.PermuteCast"), None);
     // the task ORDER: SyncDMA first (the start barrier's producer),
     // the net-result NNDMA last
     let mut heads: Vec<String> = Vec::new();

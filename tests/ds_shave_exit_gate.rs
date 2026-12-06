@@ -564,9 +564,9 @@ fn shave_exit_census_gate() {
     // standalone (the section-level ledger is the deliverable; the
     // committed docs/data/census/ds41-blob-diff.txt is the full form)
     assert!(
-        stdout2.contains("BLOB EMITTED 1530497120 bytes"),
-        "the LLM blob emission changed — expected 1530497120 bytes (the \
-         recorded mile-41 state: the TileActShaveKernelTask ALIGNED \
+        stdout2.contains("BLOB EMITTED 1530531104 bytes"),
+        "the LLM blob emission changed — expected 1530531104 bytes (the \
+         recorded mile-43 state: the TileActShaveKernelTask ALIGNED \
          fillDividedTiles arm (core/tiling.cpp:99-111 — the K-half \
          class: the LLM Swish/Multiply [1,1,1,8960] f16 into two \
          [1,4480] halves, the rotary sin/cos pair into two [1,1,1,64] \
@@ -601,11 +601,11 @@ fn shave_exit_census_gate() {
     assert!(
         !out3.status.success(),
         "the blob diff unexpectedly reported IDENTICAL — the recorded \
-         mile-34 state is the 22-section divergence ledger \
-         (docs/data/census/ds34-blob-diff.txt)"
+         recorded state is the 21-section divergence ledger \
+         (docs/data/census/ds43-blob-diff.txt)"
     );
     assert!(
-        stdout3.contains("a=1530497120 bytes b=1530478744 bytes"),
+        stdout3.contains("a=1530531104 bytes b=1530478744 bytes"),
         "the blob diff byte counts changed"
     );
     // MILE-30: perf.metrics FLIPPED to OK (the pinned reference-session
@@ -621,6 +621,16 @@ fn shave_exit_census_gate() {
         .lines()
         .filter(|l| l.contains("] ") && l.contains(" DIFF "))
         .count();
+    // MILE-43 RE-PIN: the blob 1530497120 -> 1530531104 (the
+    // view→declaration world: BreakDataFlow + ConvertAllocations-
+    // ToDeclarations + ConvertFuncArgsToDeclarations + ConvertView-
+    // OpsToDeclarations translated 1:1 at BT48/49/53/54 — the
+    // reference's post-BT54 zero-view world; BatchMatMulToMatMul
+    // FIRES at BT60 (+56/+56, 5675 NCE tasks = the reference count)
+    // and the dpu sections are SIZE-EXACT (1997600/1283744 — the
+    // (j.47) −56 unroll divergence CLOSED); the ledger stays 21 with
+    // the dpu CONTENT diffs the next-ranked class — see
+    // docs/data/census/ds43-blob-diff.txt + (j.48))
     // MILE-42: the ledger 22 -> 21 — THE METADATASECTION CLOSED (the
     // Result tensor-name UNION: the OVResult tensor_names are the
     // sorted producer-port names ∪ the Result layer's output_names —
@@ -638,9 +648,9 @@ fn shave_exit_census_gate() {
     assert_eq!(
         diff_sections, 21,
         "the staged-diff section ledger changed — expected 21 diverging \
-         sections of 158 (docs/data/census/ds42-blob-diff.txt; the \
-         mile-42 state: MetadataSection flipped to OK with the Result \
-         tensor-name union); an owner closed or a new divergence \
+         sections of 158 (docs/data/census/ds43-blob-diff.txt; the \
+         mile-43 state: the view→declaration world landed and the dpu \
+         sections are size-exact); an owner closed or a new divergence \
          opened"
     );
     // the gate's blob is a fresh-path artifact — clean it up (the

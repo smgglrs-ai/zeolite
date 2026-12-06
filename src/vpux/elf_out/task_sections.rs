@@ -466,7 +466,10 @@ fn resolve_addr_with_offset(ctx: &IrContext, v: ValueId) -> (AddrSymbol, u64) {
 /// [0,1,0,0] over the [1,16,28,28] NHWC buffer offsets by ONE CHANNEL
 /// (2 B), not one H-plane — the golden's zero-pad DMA dst
 /// 0x40218002).
-fn subview_byte_offset_of(ctx: &IrContext, op: OpId) -> u64 {
+/// MILE-43: pub(crate) — ConvertViewOpsToDeclarations'
+/// `calculateOffset` is the same math (convert_view_ops_to_
+/// declarations.cpp:69-81, SubviewLikeOpInterface::computeOffset).
+pub(crate) fn subview_byte_offset_of(ctx: &IrContext, op: OpId) -> u64 {
     let base_ty = ctx.value(ctx.op(op).operands[0]).ty.clone();
     let elem_bits = base_ty.elem_type.bit_width() as u64;
     let elem_bytes = elem_bits.div_ceil(8);
@@ -628,6 +631,12 @@ fn resolve_addr_raw(
                 // 0x40218000-class, no relocations); the DDR form is
                 // buffer.DDR.0 + offset (createAllocOp's section/offset
                 // model, static_allocation.cpp:88-96).
+                // MILE-43: the NetworkInput/NetworkOutput sections —
+                // ConvertFuncArgsToDeclarations' declarations (BT53),
+                // the same io.NetworkInput.N / io.NetworkOutput.N
+                // relocations the block-arg arm below resolves (the
+                // declaration replaces the arg; the section_index IS
+                // the arg index).
                 let section = ctx
                     .get_attr(op, "section")
                     .and_then(|a| a.as_str())
@@ -641,6 +650,16 @@ fn resolve_addr_raw(
                     AddrSymbol::Direct(
                         crate::vpux::backend::vpux_ip::feasible_allocation::CMX_BASE + off as u64,
                     )
+                } else if section == "NetworkInput" || section == "NetworkOutput" {
+                    let index = ctx
+                        .get_attr(op, "section_index")
+                        .and_then(|a| a.as_int_array())
+                        .and_then(|a| a.first().copied())
+                        .unwrap_or(0);
+                    AddrSymbol::Reloc {
+                        symbol: format!("io.{section}.{index}"),
+                        addend: off,
+                    }
                 } else {
                     AddrSymbol::Reloc {
                         symbol: "buffer.DDR.0".into(),
@@ -1153,10 +1172,29 @@ fn collect_constant_slots(
     }
     let mut slots = std::collections::HashMap::new();
     let mut data: Vec<u8> = Vec::new();
-    // the emit walk: const.Declare program order (MoveDeclarationsToTop
-    // preserves the declare order; the section assembly walks the IR)
+    // the emit walk: the consts in the ELF-LOWERING CANONICALIZER'S
+    // order — MILE-43 (pinned on the reference's own gqa/m4 tree
+    // dumps, ds43-{gqa,m4}-tree-conv): the section order is NOT the
+    // DefaultHW-exit block order. Between our tail's exit state and
+    // the ELF subset, the reference runs ConvertVPUIP2VPUMI40XX +
+    // the buildLowerVPUIP2ELFPipeline canonicalizer (:48) — and
+    // SetupProfiling's `dmaHwpScratch` VPURT.DeclareBuffer lands at
+    // the FUNCTION TOP, BEFORE the const run (the MappedInference's
+    // dmaHwpBase, present on every entry), so the canonicalizer's
+    // OperationFolder hoist (GPRD.cpp:845-855 insertKnownConstant ->
+    // FoldUtils.cpp:158-165: "we move the constant to the insertion
+    // block [front]" unless at the front or preceded by a
+    // folder-owned constant) REVERSES the const run: each const's
+    // prev is the non-owned scratch declaration, so each moves to
+    // the block front in walk order. gqa: the reference's post-:309
+    // order [96,3072,2048,256,4,3072,16,8,16,2,2] becomes the
+    // golden's [2,2,16,8,16,3072,4,256,2048,3072,96]; m4's single
+    // const is order-immune. Simulated here over our final IR with
+    // the scratch declaration modeled at the front (the only
+    // keep-arm left: a const preceded by another registered const).
     let mut manifest: Vec<String> = Vec::new();
-    for o in ctx.walk_block(ctx.module_block()) {
+    let ordered_consts = elf_lowering_const_order(ctx);
+    for o in ordered_consts {
         if ctx.op(o).name.dialect != "const" || ctx.op(o).name.op != "Declare" {
             continue;
         }
@@ -1192,6 +1230,48 @@ fn collect_constant_slots(
         }
     }
     (slots, data)
+}
+
+/// The ELF-lowering const order — the OperationFolder hoist simulation
+/// (MILE-43; see collect_constant_slots' doc for the full derivation
+/// and the reference tree-dump pins). The `dmaHwpScratch` declaration
+/// is modeled as the sentinel at the simulated block front: moved
+/// constants land before it (moveBefore(&insertBlock->front())), and
+/// a const is kept in place only when preceded by another registered
+/// constant (FoldUtils.cpp:158-165).
+fn elf_lowering_const_order(ctx: &IrContext) -> Vec<OpId> {
+    let Some(block) = net_func_block(ctx) else {
+        return ctx.walk_block(ctx.module_block());
+    };
+    let mut sim: Vec<Option<OpId>> = Vec::with_capacity(ctx.block(block).ops.len() + 1);
+    sim.push(None); // the dmaHwpScratch sentinel
+    sim.extend(ctx.block(block).ops.iter().copied().map(Some));
+    let mut registered: std::collections::HashSet<OpId> = std::collections::HashSet::new();
+    let consts: Vec<OpId> = ctx
+        .block(block)
+        .ops
+        .iter()
+        .copied()
+        .filter(|&o| ctx.op(o).name.dialect == "const" && ctx.op(o).name.op == "Declare")
+        .collect();
+    for c in consts {
+        let pos = sim
+            .iter()
+            .position(|&o| o == Some(c))
+            .expect("the const in the simulated block");
+        let prev_owned = pos > 0
+            && sim[pos - 1]
+                .map(|p| registered.contains(&p))
+                .unwrap_or(false);
+        if prev_owned {
+            registered.insert(c);
+            continue;
+        }
+        sim.remove(pos);
+        sim.insert(0, Some(c));
+        registered.insert(c);
+    }
+    sim.into_iter().flatten().collect()
 }
 
 pub fn emit_task_sections(ctx: &IrContext) -> Result<TaskSections, String> {
@@ -2092,9 +2172,28 @@ fn emit_dpu_tasks(
             None
         };
         let Some(input_v) = slot_operand(0) else {
+            // MILE-43 debug: the skipped-task census (the unrolled
+            // batch-matmul tasks' operand frames)
+            if std::env::var("ZEOLITE_DEBUG_DPUSKIP").is_ok() {
+                eprintln!(
+                    "dpuskip: NCEClusterTask at {:?} (task_type {:?}) has no input slot — seg {:?}",
+                    ctx.op(inner).loc,
+                    ctx.get_attr(inner, "nce_task_type")
+                        .and_then(|a| a.as_int()),
+                    seg
+                );
+            }
             continue;
         };
         let Some(output_v) = slot_operand(20) else {
+            if std::env::var("ZEOLITE_DEBUG_DPUSKIP").is_ok() {
+                eprintln!(
+                    "dpuskip: NCEClusterTask at {:?} (task_type {:?}) has no output slot — seg {:?}",
+                    ctx.op(inner).loc,
+                    ctx.get_attr(inner, "nce_task_type").and_then(|a| a.as_int()),
+                    seg
+                );
+            }
             continue;
         };
         let weights_v = slot_operand(3);

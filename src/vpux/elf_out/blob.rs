@@ -462,6 +462,17 @@ pub fn emit_blob(ctx: &IrContext, module: &IeModule, perf: &PerfInput) -> Result
             {
                 continue;
             }
+            // MILE-43: the NetworkInput/NetworkOutput declarations
+            // (ConvertFuncArgsToDeclarations' products) carry the io
+            // args' DDR TYPES but live in their own buffer sections —
+            // the reference's DDR extent covers only the DDR-section
+            // allocations (the golden m4/mnist: buffer.DDR.0 size 0
+            // with the io windows riding io.NetworkInput/Output)
+            if let Some(section) = op.attrs.get("section").and_then(|a| a.as_str()) {
+                if section == "NetworkInput" || section == "NetworkOutput" {
+                    continue;
+                }
+            }
             let off = op
                 .attrs
                 .get("offset")
