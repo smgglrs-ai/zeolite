@@ -238,6 +238,22 @@ impl Pass for BatchMatMulToMatMulPass {
             );
             return Ok(());
         }
+        if std::env::var("ZEOLITE_DEBUG_BMM").is_ok() {
+            for &task in candidates.iter().take(2) {
+                let inner = inner_of(ctx, task);
+                let seg = ctx
+                    .get_attr(inner, "operandSegmentSizes")
+                    .and_then(|a| a.as_int_array())
+                    .map(|a| a.to_vec())
+                    .unwrap_or_default();
+                eprintln!(
+                    "bmm: orig task {:?} seg {:?} loc {:?}",
+                    task,
+                    seg,
+                    ctx.op(inner).loc
+                );
+            }
+        }
         for task in candidates {
             let inner = inner_of(ctx, task);
             let out_val = ctx.op(inner).results[0];
@@ -373,9 +389,24 @@ impl Pass for BatchMatMulToMatMulPass {
                     f
                 };
                 let mut ops: Vec<ValueId> = Vec::new();
+                // the original frame's ITI count + slot count ride the
+                // original seg
+                let orig_seg = slicer
+                    .ctx
+                    .get_attr(inner, "operandSegmentSizes")
+                    .and_then(|a| a.as_int_array())
+                    .map(|a| a.to_vec())
+                    .unwrap_or_default();
                 let mut seg: Vec<i64> = Vec::new();
                 for (slot, v) in frame_slots.iter().enumerate() {
                     if slot == 19 {
+                        // the ITI variadic's size is set below from the
+                        // ORIGINAL frame (MILE-43 fix: the entry is
+                        // ALWAYS pushed — a skipped push left the seg
+                        // one entry short and shifted every later slot
+                        // past 19, dropping the emitter's output_buff
+                        // at slot 20)
+                        seg.push(0);
                         continue;
                     }
                     match v {
@@ -386,13 +417,12 @@ impl Pass for BatchMatMulToMatMulPass {
                         None => seg.push(0),
                     }
                 }
-                // the original frame's ITI count rides the original seg
-                let orig_seg = slicer
-                    .ctx
-                    .get_attr(inner, "operandSegmentSizes")
-                    .and_then(|a| a.as_int_array())
-                    .map(|a| a.to_vec())
-                    .unwrap_or_default();
+                // the original frame's slot count rides the original
+                // seg (the 26-slot ODS frame + the trailing slots the
+                // original carries — all zero on this corpus)
+                while seg.len() < orig_seg.len() {
+                    seg.push(0);
+                }
                 let n_iti = orig_seg.get(19).copied().unwrap_or(0);
                 if n_iti > 0 {
                     // insert the ITI group at slot 19 (after slot 18)
