@@ -4586,13 +4586,30 @@ points — all residual const classes now carry REAL ptrs):
   0xb9800/0xb0800; the 6144-B class 5 vs 2; the 768-B DW class 4 vs
   the golden's FUSED form) — the FeasibleAllocation slot assignment,
   the owner of the +8,192 growth;
-- the DW copy-split (the (j.39) entry point 2, unchanged): the 28
-  [48,16] weights copies are multi-use in ours (the fuse-decline
-  census now prints the user sets) where the reference carries
-  per-layer single-use copies entering FuseConstants (ds33-odc-after
-  :10674-10679 — one Copy + one alloc per layer) — the golden's DW
-  tables are FUSED (Declare_70, the 1024-B FuseWeights const ours
-  lacks);
+- THE DW CLASS DECOMPOSED (the (j.39) entry point 2 — the owner
+  pinned, NOT the copy-split the mission guessed): BOTH graphs merge
+  the 28 per-layer [48,16] weights copies into ONE shared 28-user
+  Copy at OptimizeParallelCopies (the reference's OWN fuse-entry dump
+  ds35-fuse-before.ir: ONE `VPUIP.Copy inputs(%cst_2608` remains,
+  layer 1's task reads layer 0's copy — the -1708 delta includes
+  these merges), and BOTH FuseConstants then decline the whole class
+  (the hasOneUse check, fuse_constants.cpp:143-147 — the reference
+  declines too; the golden's DW tables are NOT fused). THE REAL
+  DIVERGENCE: our FeasibleAllocation (BT42) DUPLICATES the shared
+  [48,16] NNDMA 1 -> 28 (the ZEOLITE_DEBUG_COPYUSE census: dw48x16
+  ndma 1 at BT41 -> 28 at BT42 — the spill machinery's per-use
+  reload) where the reference keeps ONE shared DMA (ds35-pwt-before:
+  exec 16507 loads %cst_4984 into the 131072 buffer, all 28 tasks
+  depend on it) — our 28 DMAs land on 4 distinct CMX slots (the
+  patch-dw census: 25x 98304 + 98560/1281024/1346560) -> 4 distinct
+  patched table products (the 768-B x4 ours-extra) where the golden
+  carries ONE (Declare_70: the [48,1,1,4]si32 table with
+  RelocateWeightsTable<weightsPtr=131072> + SwizzleConstant<5,4>,
+  stored as the 1024-B swizzled form). THE REMAINING DW SUB-GAPS:
+  the spill-eviction divergence (why our scheduler reloads a 1.5-KB
+  resident buffer 27 extra times), the ptr VALUE (98304 vs 131072 —
+  the placement cascade), and the patch-product swizzle form (our
+  raw 768 B vs the golden's 1024-B SwizzleConstant);
 - task.dma.0.0 +58,240 (the copy-class owner, unchanged), the
   shave/WLM ±KB, the golden-only {1024, 2048} consts.
 

@@ -158,8 +158,19 @@ fn patch_task(ctx: &mut IrContext, task: OpId) -> Result<(), PassError> {
     // weights operand whose root is NOT a DeclareBuffer resolves the
     // DEFAULT 0 (the reference's getRootBufferPointer :292-297 arm);
     // this is the runtime-KV marshalling class (the 56 NCE.MatMul
-    // chains) whose ptr words then read base-0
-    if weights_ptr.is_none() && std::env::var("ZEOLITE_DEBUG_PATCH").is_ok() {
+    // chains) whose ptr words then read base-0. The DW [48,16] class
+    // prints its RESOLVED ptr (the 4-distinct-products owner hunt).
+    let dw_census = std::env::var("ZEOLITE_DEBUG_PATCH").is_ok()
+        && ctx.value(weights).ty.shape.raw() == [48, 16, 1, 1];
+    if dw_census {
+        eprintln!(
+            "patch-dw: task_type={} weights_ptr={:?} loc={:?}",
+            task_type,
+            weights_ptr,
+            ctx.op(task).loc
+        );
+    }
+    if (weights_ptr.is_none() || dw_census) && std::env::var("ZEOLITE_DEBUG_PATCH").is_ok() {
         let ty = &ctx.value(weights).ty;
         // the full aliases-walk trace (root_buffer_pointer's own hops,
         // the arg/await/exec resolution included) — where the chain dies

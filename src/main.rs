@@ -3630,6 +3630,64 @@ fn main() {
                                                 match e.run(&mut ctx, &pc) {
                                                     Ok(()) => {
                                                         let post = census(&ctx);
+                                                        // ZEOLITE_DEBUG_COPYUSE (mile-35): the
+                                                        // multi-use Copy census after every backend
+                                                        // member — the DW [48,16] copy-split owner
+                                                        // hunt (when the 28 per-layer copies merge
+                                                        // into one shared Copy)
+                                                        if std::env::var("ZEOLITE_DEBUG_COPYUSE")
+                                                            .is_ok()
+                                                        {
+                                                            let mut multi = 0usize;
+                                                            let mut top_users = 0usize;
+                                                            let mut dw_multi = 0usize;
+                                                            let mut dw_ndma = 0usize;
+                                                            for &o in ctx
+                                                                .walk_block(ctx.module_block())
+                                                                .iter()
+                                                            {
+                                                                let od = ctx.op(o);
+                                                                if od.name.dialect == "VPUIP"
+                                                                    && od.name.op == "Copy"
+                                                                {
+                                                                    let u = ctx
+                                                                        .users(od.results[0])
+                                                                        .len();
+                                                                    if u > 1 {
+                                                                        multi += 1;
+                                                                        top_users =
+                                                                            top_users.max(u);
+                                                                        if ctx
+                                                                            .value(od.results[0])
+                                                                            .ty
+                                                                            .shape
+                                                                            .raw()
+                                                                            == [48, 16, 1, 1]
+                                                                        {
+                                                                            dw_multi += 1;
+                                                                        }
+                                                                    }
+                                                                }
+                                                                if od.name.dialect == "VPUIP"
+                                                                    && od.name.op == "NNDMA"
+                                                                    && od.results.len() == 1
+                                                                    && ctx
+                                                                        .value(od.results[0])
+                                                                        .ty
+                                                                        .shape
+                                                                        .raw()
+                                                                        == [48, 16, 1, 1]
+                                                                {
+                                                                    dw_ndma += 1;
+                                                                }
+                                                            }
+                                                            if multi > 0 || dw_ndma > 0 {
+                                                                eprintln!(
+                                                                    "copyuse[{i:>3}] {name}: multi-use copies {multi} (max users {top_users}), dw48x16 multi {dw_multi}, dw48x16 ndma {dw_ndma}"
+                                                                );
+                                                            }
+                                                        }
+                                                        let total: u32 = post.values().sum();
                                                         let total: u32 = post.values().sum();
                                                         let mut deltas: Vec<(String, i64)> =
                                                             Vec::new();
