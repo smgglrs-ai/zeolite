@@ -430,8 +430,21 @@ pub fn build_vpuip_default_hw_pipeline_40xx(
     ));
     // :224-239 — sparsity/SE/swizzling resolve/DMA unrolling
     v.extend(vpip::build_dma_unrolling_pipeline());
-    // :241-244 — ApplySwizzling/ResolveDMAWithSwizzling (off),
-    // CompressWeightsBTC (off)
+    // :187-190 (the NPU40XX pipeline, right after
+    // buildDMAUnrollingPipeline) — Const.ApplySwizzling +
+    // VPUIP.ResolveDMAWithSwizzling, ON in the reference
+    // (`enableWeightsSwizzling || enableActivationSwizzling` — the
+    // latter defaults TRUE, the stage29-mnist4 config correction;
+    // the old "(off)" resolution was the same config-error class).
+    // MILE-35: TRANSLATED (the swizzle weights arm's downstream —
+    // the DW class consts' SwizzleConstant materialization + the
+    // flat DMA form)
+    v.push(BackendEntry::Pass(Box::new(
+        crate::vpux::backend::vpux_ip::apply_swizzling::ApplySwizzlingPass,
+    )));
+    v.push(BackendEntry::Pass(Box::new(
+        crate::vpux::backend::vpux_ip::resolve_dma_with_swizzling::ResolveDMAWithSwizzlingPass,
+    )));
     v.push(gap(
         "VPUIP.SplitDMAToBalanceLoad",
         "dialect/VPUIP/transforms/passes/split_dma_to_balance_load.cpp",

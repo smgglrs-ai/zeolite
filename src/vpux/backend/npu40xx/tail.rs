@@ -650,7 +650,10 @@ mod tests {
         // +1 FlattenSparseWeightsTypes, +1 ComputeSESizes (post),
         // +1 AdjustInputDataForExplicitSETable,
         // +1 Swizzling (the stage29-mnist4 config correction)
-        assert_eq!(members.len(), 100);
+        // MILE-35: +2 — Const.ApplySwizzling + VPUIP.ResolveDMAWith
+        // Swizzling (the :187-190 members, ON with
+        // enableActivationSwizzling defaulting true)
+        assert_eq!(members.len(), 102);
         // the two io-DMA members are TRANSLATED (no longer gaps)
         let io_dma: Vec<&str> = members
             .iter()

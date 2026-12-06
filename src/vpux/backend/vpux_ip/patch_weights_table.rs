@@ -409,6 +409,15 @@ fn patch_task(ctx: &mut IrContext, task: OpId) -> Result<(), PassError> {
         InsertPos::Before(table_const),
     );
     ctx.set_attr(new_const, "content_bytes", Attribute::Bytes(bytes.clone()));
+    // MILE-35: the swizzlingKey propagation — the reference's patch
+    // product inherits the SOURCE const's type (DeclareOp::create with
+    // cstOp.getOutput().getType() — the type carries the swizzling
+    // scheme the Swizzling pass's weights arm stamped), so
+    // Const.ApplySwizzling later materializes the product's
+    // SwizzleConstant (the golden's Declare_70 form)
+    if let Some(key) = ctx.get_attr(table_const, "swizzlingKey").cloned() {
+        ctx.set_attr(new_const, "swizzlingKey", key);
+    }
     // THE CSE KEY (mile-34): the reference's patch product carries a
     // real ContentAttr (the source chain + the RelocateWeightsTable
     // transform) — two tasks patching the SAME shared source with the

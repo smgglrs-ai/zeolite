@@ -4638,3 +4638,63 @@ goldens/corpus read-only; every cargo through build-sem.sh; every
 walk/diff through heavy-run.sh (the emission 12.7-14.2 GB RSS inside
 the 16G cgroup); the reference probe through mem-gate.sh (7.1 GB);
 nothing over 10 MB in /tmp.
+
+### (j.40b) MILE-35 (4) — THE SWIZZLE WEIGHTS-ARM LANDED: Const.ApplySwizzling + VPUIP.ResolveDMAWithSwizzling translated (the :187-190 members the old config resolution wrongly marked off), the Swizzling weights arm (canSwizzleWeights) fired on the DW class, the golden's Declare_70 form REPRODUCED byte-exact modulo the ptr word, task.dma.0.0 +58,240 → +23,296
+
+**(1) THE CONFIG CORRECTION**: the reference's
+`if (options.enableWeightsSwizzling || options.enableActivationSwizzling)`
+at NPU40XX pipelines.cpp:186-190 gates Const.ApplySwizzling +
+VPUIP.ResolveDMAWithSwizzling — and enableActivationSwizzling
+DEFAULTS TRUE (the stage29-mnist4 pin). The old "(off)" resolution
+was the same config-error class. The corpus byte gates arbitrate the
+no-op there (the mnist fused consts decline the weights arm; the
+swizzled activation DMAs are the already-aligned early-return class).
+
+**(2) THE TRANSLATION** (three pieces):
+- Swizzling's weights arm (swizzling.rs): canSwizzleWeights :264-416
+  — the NON-FUSED arm (the LLM's DW class: the weights AND
+  weightTable must be Copy-of-const; the KV classes' PermuteCast
+  chains and the fused convs decline), the two-walk + the
+  multi-user consistency loop :808-836, constantBufferSwizzling's
+  stamps (:448-468 updateConstantTypeForSwizzling — the const's
+  `swizzlingKey` attr surrogate; :505-540 the Copy's output
+  allocation gets the key + the 32768-B address alignment), and
+  checkCMXUsage :194-258 (the permutation fit check).
+- Const.ApplySwizzling (apply_swizzling.rs, new): the
+  SwizzleConstant CONTENT materialization — the derived closed form
+  of BufferSwizzleTransform's per-block getPhysicalAddress loop
+  (utils/swizzle_transform.hpp, the NPU40XX arm: 32-B blocks,
+  1024-B pages, the in-page blocks ROTATED by (page & 31) — page 0
+  identity) + the flat retype (inferOutputType :127-152 — F16 keeps
+  its element at [aligned/2], the rest flatten to U8 [aligned]).
+- VPUIP.ResolveDMAWithSwizzling (resolve_dma_with_swizzling.rs,
+  new): the swizzled-buffer flat-DMA conversion (:93-152 — the
+  real-vs-alloc check, the flat retype of both sides; the reference's
+  new-op form lands as in-place retypes on this substrate, recorded).
+- PatchWeightsTable propagates the source const's swizzlingKey to
+  the patch product (the reference's product inherits the TYPE with
+  the scheme — the golden's Declare_70 = RelocateWeightsTable +
+  SwizzleConstant).
+
+**(3) THE RESULT** (the census walk ds35-swz2): the blob 1530532400
+→ 1530417760; buffer.Constant.0.constant +24,064 → −31,744 (UNDER
+the golden now); the const multiset residual {ours-extra 1536×1,
+6144×1} − {golden-extra 2048×1, 36864×1}; THE DW TABLE PRODUCT
+BYTE-EXACT vs the golden's Declare_70 except the 48 ptr-word bytes
+(ours 0x28000 vs 0x20000 — the placement cascade; the swizzled form,
+the words, the padding all identical); the [48,16] weights swizzled
+2048 B ✓; the DW table products collapsed 4×768 → ONE 1024 (the
+alignment shuffle made the ptrs coincide); task.dma.0.0 +58,240 →
++23,296 (-60%); the LEDGER HELD at 22 sections
+(docs/data/census/ds35-blob-diff.txt, refreshed).
+
+**(4) THE REMAINDER**: the placement cascade (the DW ptr 0x28000 vs
+0x20000; ONE [2,1152] product merged 3→2 by the alignment shuffle;
+the 6144-B class 3-vs-2), the [16,16] form (ours a swizzled 1024-B
+class where the golden carries the raw unswizzled [1,16,16,4]f16
+2048-B Declare_73 — the straggler's own chain divergence), the
+shave/WLM ±KB.
+
+**GATES**: cargo test --release 1294/0 (the five corpus byte gates
+GREEN — `zeolite blob` sha256 795525b2..c96 EXACT), the tail's
+member-count pin 100 → 102, fmt clean.

@@ -58,8 +58,15 @@ pub mod optimize_parallel_copies;
 pub mod fuse_ddr_copies_into_concats;
 pub mod optimize_subview_copies;
 pub mod patch_weights_table;
+// MILE-35: the late const-content swizzle materialization
+// (Const.ApplySwizzling — the reference's pipelines.cpp:187 member,
+// ON with enableActivationSwizzling defaulting true)
+pub mod apply_swizzling;
+// MILE-35: the swizzled-buffer flat-DMA conversion
+// (VPUIP.ResolveDMAWithSwizzling — pipelines.cpp:188)
 pub mod pipelines;
 pub mod propagate_sparsity_compression;
+pub mod resolve_dma_with_swizzling;
 pub mod static_allocation;
 pub mod swizzling;
 pub mod tile_act_shave_kernel;
