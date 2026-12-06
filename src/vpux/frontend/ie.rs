@@ -308,21 +308,28 @@ impl<'m, 'a> Importer<'m, 'a> {
             let friendly_name =
                 (result.friendly_name != primary_name).then(|| result.friendly_name.clone());
             // createTensorNamesAttr (IE.cpp:6388-6397): the node's
-            // output-tensor names, SORTED. For a Result the deserializer
-            // put the layer's output_names on the output tensor
-            // (xml_deserialize_util.cpp:1411-1419); when the attr is
-            // absent the input tensor's names are inherited
-            // (add_not_parameter_names — the producer's output-port
-            // names).
-            let mut tensor_names = match &result.output_names {
-                Some(n) => n.clone(),
-                None => producer
-                    .output_ports
-                    .get(out_ordinal)
-                    .and_then(|p| p.names.clone())
-                    .unwrap_or_default(),
-            };
+            // output-tensor names, SORTED. For a Result the output
+            // tensor ALIASES the producer's output tensor, which the
+            // deserializer already named from the producer port's
+            // `names` attr (xml_deserialize_util.cpp:1346-1348
+            // ovNode->get_output_tensor(i).set_names(port names)); the
+            // Result layer's own output_names attr adds its names on
+            // top (xml_deserialize_util.cpp:1410-1416 — the
+            // output_names-present arm set_names on the SAME shared
+            // tensor, the absent arm add_not_parameter_names copies the
+            // producer's). The Result's tensor-name set is therefore
+            // the UNION — golden-pinned on the DeepSeek genai entry:
+            // OVResult['447','448','hidden_states.9','present.0.key']
+            // = sorted(producer port names ∪ Result output_names),
+            // 57/57 results.
+            let mut tensor_names: Vec<String> = result.output_names.clone().unwrap_or_default();
+            if let Some(p) = producer.output_ports.get(out_ordinal) {
+                if let Some(n) = &p.names {
+                    tensor_names.extend(n.iter().cloned());
+                }
+            }
             tensor_names.sort();
+            tensor_names.dedup();
             self.output_infos.push(DataInfo {
                 primary_name,
                 // IE.cpp:6402-6422 — the DataInfo loc is the RESULT
@@ -1927,6 +1934,63 @@ mod tests {
 	<rt_info />
 </net>
 "#;
+
+    /// The Result tensor-name UNION (mile-42): the producer port's
+    /// `names` attr survives onto the Result's output tensor next to
+    /// the Result layer's own `output_names` — golden-pinned on the
+    /// DeepSeek genai entry's OVResult
+    /// ['447','448','hidden_states.9','present.0.key'] (57/57 results).
+    #[test]
+    fn result_tensor_names_are_the_producer_union() {
+        let xml: &[u8] = br#"<?xml version="1.0"?>
+<net name="Model0" version="11">
+	<layers>
+		<layer id="0" name="input" type="Parameter" version="opset1">
+			<data shape="4,128" element_type="f16" />
+			<output><port id="0" precision="FP16"><dim>4</dim><dim>128</dim></port></output>
+		</layer>
+		<layer id="1" name="Constant_2" type="Const" version="opset1">
+			<data element_type="f16" shape="128, 8" offset="0" size="2048" />
+			<output><port id="0" precision="FP16"><dim>128</dim><dim>8</dim></port></output>
+		</layer>
+		<layer id="2" name="mm" type="MatMul" version="opset1">
+			<data transpose_a="false" transpose_b="false" />
+			<input>
+				<port id="0" precision="FP16"><dim>4</dim><dim>128</dim></port>
+				<port id="1" precision="FP16"><dim>128</dim><dim>8</dim></port>
+			</input>
+			<output>
+				<port id="2" precision="FP16" names="447,448,hidden_states.9,present.0.key"><dim>4</dim><dim>8</dim></port>
+			</output>
+		</layer>
+		<layer id="3" name="present.0.key" type="Result" version="opset1" output_names="present.0.key">
+			<input><port id="0" precision="FP16"><dim>4</dim><dim>8</dim></port></input>
+		</layer>
+	</layers>
+	<edges>
+		<edge from-layer="0" from-port="0" to-layer="2" to-port="0" />
+		<edge from-layer="1" from-port="0" to-layer="2" to-port="1" />
+		<edge from-layer="2" from-port="2" to-layer="3" to-port="0" />
+	</edges>
+	<rt_info />
+</net>
+"#;
+        let bin = vec![0xCDu8; 2048];
+        let m = import(xml, &bin);
+        assert_eq!(m.output_infos.len(), 1);
+        assert_eq!(
+            m.output_infos[0].tensor_names,
+            vec![
+                "447".to_string(),
+                "448".to_string(),
+                "hidden_states.9".to_string(),
+                "present.0.key".to_string()
+            ]
+        );
+        // the single-name form (output_names == the producer's only
+        // name) stays a singleton — the corpus entries' shape
+        assert_eq!(m.output_infos[0].primary_name, "mm");
+    }
 
     #[test]
     fn m4_import() {
