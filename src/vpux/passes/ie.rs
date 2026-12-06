@@ -193,12 +193,17 @@ fn inputs_to_2d(rw: &mut PatternRewriter, op: OpId) -> Result<bool, String> {
     };
     // reshape_matmul_inputs.cpp:85-97 — createOrFold<IE::ReshapeOp> (the
     // fold path is const-dialect canonicalization, recorded gap; create
-    // is the non-fold behavior) + cloneMatMulOp + reshape_out.
+    // is the non-fold behavior) + cloneMatMulOp + reshape_out. The
+    // reshape locs are appendLoc on the VALUE locs (:87-88 lhs/rhs, :93
+    // out = the origOp itself).
     let reshape_lhs = ie::create_reshape(rw, op, lhs, new_lhs);
+    set_value_created_loc(rw, reshape_lhs, lhs, "reshape_lhs");
     let reshape_rhs = ie::create_reshape(rw, op, rhs, new_rhs);
+    set_value_created_loc(rw, reshape_rhs, rhs, "reshape_rhs");
     let new_mm = ie::clone_matmul(rw, op, reshape_lhs, reshape_rhs, None, None);
     let new_out = rw.ctx.op(new_mm).results[0];
     let reshape_out = ie::create_reshape(rw, op, new_out, out_shape);
+    set_created_loc(rw, reshape_out, op, "reshape_out");
     rw.replace_op(op, &[reshape_out]);
     Ok(true)
 }
@@ -247,10 +252,14 @@ fn softmax_to_4d(rw: &mut PatternRewriter, op: OpId) -> Result<bool, String> {
     let in_batch: i64 = in_shape[..in_rank - 2].iter().product();
     let new_in_shape = vec![1, in_batch, in_shape[in_rank - 2], in_shape[in_rank - 1]];
     axis += (new_in_shape.len() as i64) - (in_rank as i64);
-    // reshape_matmul_inputs.cpp:393-405
+    // reshape_matmul_inputs.cpp:395-405 — createOrFold reshapes (the
+    // fold path is the recorded const gap; create is the non-fold
+    // behavior) + SoftMaxOp::create(builder, origOp->getLoc(), ...)
     let reshape_in = ie::create_reshape(rw, op, input, new_in_shape);
+    set_value_created_loc(rw, reshape_in, input, "reshape_in");
     let ty = rw.ctx.value(reshape_in).ty.clone();
     let new_softmax = rw.create_before(op, ie::SOFTMAX(), vec![reshape_in], vec![ty]);
+    rw.ctx.op_mut(new_softmax).loc = Some(rw.ctx.op(op).loc.clone().unwrap_or_default());
     rw.ctx.set_attr(
         new_softmax,
         "axis",
@@ -261,6 +270,7 @@ fn softmax_to_4d(rw: &mut PatternRewriter, op: OpId) -> Result<bool, String> {
     );
     let new_out = rw.ctx.op(new_softmax).results[0];
     let reshape_out = ie::create_reshape(rw, op, new_out, out_shape);
+    set_value_created_loc(rw, reshape_out, out, "reshape_out");
     rw.replace_op(op, &[reshape_out]);
     Ok(true)
 }
@@ -293,7 +303,10 @@ fn rmmi_transpose_inputs(rw: &mut PatternRewriter, op: OpId) -> Result<bool, Str
         let Some(perm) = swapped_order(rank) else {
             return Ok(false);
         };
-        ie::create_transpose(rw, op, input1, perm)
+        let v = ie::create_transpose(rw, op, input1, perm);
+        // :126 — appendLoc(matmulOp->getLoc(), locSuffix)
+        set_created_loc(rw, v, op, "input_1");
+        v
     } else {
         input1
     };
@@ -304,6 +317,7 @@ fn rmmi_transpose_inputs(rw: &mut PatternRewriter, op: OpId) -> Result<bool, Str
         return Ok(false);
     };
     let input2 = ie::create_transpose(rw, op, input2, perm);
+    set_created_loc(rw, input2, op, "input_2");
     // :146-148 — cloneMatMulOp(ta=false, tb=true) replaces the op
     let new_mm = ie::clone_matmul(rw, op, input1, input2, Some(false), Some(true));
     let out = rw.ctx.op(new_mm).results[0];
@@ -319,6 +333,28 @@ fn value_loc(ctx: &IrContext, v: ValueId, suffix: &str) -> String {
         .and_then(|d| ctx.op(d).loc.clone())
         .unwrap_or_default();
     ie::append_loc_str(&base, suffix)
+}
+
+/// appendLoc(anchor->getLoc(), suffix) on the just-created producer of
+/// `value` (the builder-created transposes/reshapes of this pass —
+/// reshape_matmul_inputs.cpp's builder.create calls all carry the
+/// rewritten op's loc base).
+fn set_created_loc(rw: &mut PatternRewriter, value: ValueId, anchor: OpId, suffix: &str) {
+    let loc = ie::append_loc_str(&rw.ctx.op(anchor).loc.clone().unwrap_or_default(), suffix);
+    if let Some(def) = rw.ctx.defining_op(value) {
+        rw.ctx.op_mut(def).loc = Some(loc);
+    }
+}
+
+/// appendLoc(base.getLoc(), suffix) — same, with the loc base taken from
+/// the VALUE the new op was built on (reshape_matmul_inputs.cpp:87-88:
+/// the reshape_lhs/reshape_rhs locs ride the operand values' locs, not
+/// the rewritten op's).
+fn set_value_created_loc(rw: &mut PatternRewriter, value: ValueId, base: ValueId, suffix: &str) {
+    let loc = value_loc(rw.ctx, base, suffix);
+    if let Some(def) = rw.ctx.defining_op(value) {
+        rw.ctx.op_mut(def).loc = Some(loc);
+    }
 }
 
 /// reshape_matmul_inputs.cpp:150-218 `CollapseBatch` — a tb=true MatMul

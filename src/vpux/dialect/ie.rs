@@ -169,6 +169,15 @@ pub fn clone_matmul(
     for (k, v) in rw.ctx.op(orig).attrs.clone() {
         rw.ctx.set_attr(new, &k, v);
     }
+    // mlir::Operation::clone keeps the original's loc (utils/matmul.hpp:
+    // 19-25 details::cloneMatMulOp clones the op wholesale); callers that
+    // need a different loc override it afterwards (e.g. takeOpLoc
+    // slice_{0} in matmul_inputs_to_2d.cpp:541)
+    // mlir::Operation::clone keeps the original's loc (utils/matmul.hpp:
+    // 19-25 details::cloneMatMulOp clones the op wholesale); callers that
+    // need a different loc override it afterwards (e.g. takeOpLoc
+    // slice_{0} in matmul_inputs_to_2d.cpp:541)
+    rw.ctx.op_mut(new).loc = rw.ctx.op(orig).loc.clone();
     if let Some(ta) = transpose_a {
         rw.ctx.set_attr(new, "transpose_a", Attribute::Bool(ta));
     }
