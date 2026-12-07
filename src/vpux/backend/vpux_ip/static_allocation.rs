@@ -229,7 +229,7 @@ impl Pass for StaticAllocationDDRPass {
                     let is_dma = n.dialect == "VPUIP"
                         && matches!(
                             n.op.as_str(),
-                            "NNDMA" | "PermuteDMA" | "GatherDMA" | "ConvertDMA" | "SyncDMA"
+                            "NNDMA" | "PermuteDMA" | "GatherDMA" | "ConvertDMA" | "SyncDMA" | "PerAxisTileDMA"
                         );
                     if is_dma && module.get_attr(inner, "port").is_none() {
                         module.set_attr(

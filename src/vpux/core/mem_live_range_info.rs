@@ -175,7 +175,8 @@ fn is_dma_task(ctx: &IrContext, op: OpId) -> bool {
     }
     matches!(
         n.op.as_str(),
-        "NNDMA" | "PermuteDMA" | "GatherDMA" | "ConvertDMA" | "SyncDMA" | "ReadOnlyDMA"
+        "NNDMA" | "PermuteDMA" | "GatherDMA" | "ConvertDMA" | "SyncDMA" | "PerAxisTileDMA" | "ReadOnlyDMA"
+                | "PerAxisTileDMA"
     )
 }
 

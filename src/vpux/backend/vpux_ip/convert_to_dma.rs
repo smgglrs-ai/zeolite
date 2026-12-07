@@ -355,27 +355,47 @@ pub(crate) fn is_beneficial_for_using_permute_dma(
     !compute_dma_sub_shape(&new_input_shape, num_plane_dim, DMA_PORT_COUNT).is_empty()
 }
 
+/// `isTileSwKernel` (convert_to_dma_utils.cpp:1132-1145): the kernel
+/// function's VPU.kernel_entry == "tile".
+fn is_tile_sw_kernel(ctx: &IrContext, op: OpId) -> bool {
+    let Some(entry) = kernel_entry_name(ctx, op) else {
+        return false;
+    };
+    entry == "tile"
+}
+
 /// `isLegalAndBeneficialConvertToDMA` (:892-920), the SwKernel arms —
 /// corpus-scoped: the MemPermute arm is translated; the
-/// DepthToSpace/SpaceToDepth/PerAxisTile arms error loudly (none
-/// reaches the pass on the corpus — their bufferization forms are the
-/// sw_kernel.rs recorded gaps).
+/// DepthToSpace/SpaceToDepth arms error loudly (none reaches the pass
+/// on the corpus — their bufferization forms are the sw_kernel.rs
+/// recorded gaps); the Tile arm (:854-866) is translated (the
+/// SwKernelPerAxisTileConverter — the SDPA mask broadcast's
+/// PerAxisTileDMA, the (j.49) layer-0 residual).
 fn is_legal_and_beneficial(ctx: &IrContext, op: OpId) -> Result<bool, PassError> {
     if !is_mem_perm_sw_kernel(ctx, op) {
         let entry = kernel_entry_name(ctx, op).unwrap_or_default();
-        if matches!(
-            entry.as_str(),
-            "depth_to_space" | "space_to_depth" | "per_axis_tile"
-        ) {
+        if matches!(entry.as_str(), "depth_to_space" | "space_to_depth") {
             return Err(PassError {
                 pass: PASS,
                 message: format!(
                     "SW.Kernel with entry '{entry}' at '{:?}' — the ConvertToDMA \
-                     DepthToSpace/SpaceToDepth/PerAxisTile arms are not translated \
-                     (convert_to_dma.cpp:556-780)",
+                     DepthToSpace/SpaceToDepth arms are not translated \
+                     (convert_to_dma.cpp:616-780)",
                     ctx.op(op).loc
                 ),
             });
+        }
+        if is_tile_sw_kernel(ctx, op) {
+            // :854-866 — the rank gate
+            let d = ctx.op(op);
+            let in_rank = ctx.value(d.operands[0]).ty.shape.raw().len();
+            let out_rank = ctx
+                .value(d.results[0])
+                .ty
+                .shape
+                .raw()
+                .len();
+            return Ok(in_rank == out_rank);
         }
         return Ok(false);
     }
@@ -411,6 +431,158 @@ fn kernel_entry_name(ctx: &IrContext, op: OpId) -> Option<String> {
 
 pub struct ConvertToDMAPass;
 
+/// `ConvertToDMAPass::SwKernelPerAxisTileConverter::matchAndRewrite`
+/// (convert_to_dma.cpp:782-965): the Tile SW kernel becomes a chain of
+/// PerAxisTileDMA ops, one per repeated axis, each writing a fresh
+/// memref.alloc; the last DMA's result replaces the kernel.
+fn convert_tile_sw_kernel(ctx: &mut IrContext, op: OpId) {
+    let d = ctx.op(op);
+    let in_ty = ctx.value(d.operands[0]).ty.clone();
+    let out_ty = ctx.value(d.results[0]).ty.clone();
+    let in_shape = in_ty.shape.raw().to_vec();
+    let out_shape = out_ty.shape.raw().to_vec();
+    let loc = d.loc.clone();
+    let results = d.results.clone();
+
+    // :826-828 — the dims where in/out differ
+    let diff_dims: Vec<usize> = (0..in_shape.len())
+        .filter(|&i| in_shape[i] != out_shape[i])
+        .collect();
+
+    // adjustDimsOrder (:862-902): sort the diff dims — smaller
+    // intermediate tensor first when either exceeds the 100000-element
+    // threshold, else the INNER dimension first (higher memory
+    // position), else the smaller output dim.
+    const INTERMEDIATE_SIZE_THRESHOLD: usize = 100000;
+    let intermediate_size = |dim: usize| -> usize {
+        // the tensor size if `dim` is tiled first (the rest stay at the
+        // input shape)
+        in_shape
+            .iter()
+            .enumerate()
+            .map(|(dd, &s)| if dd == dim { out_shape[dim] } else { s })
+            .product::<i64>() as usize
+    };
+    let mut dims_order = diff_dims;
+    dims_order.sort_by(|&lhs, &rhs| {
+        let lhs_size = intermediate_size(lhs);
+        let rhs_size = intermediate_size(rhs);
+        if lhs_size > INTERMEDIATE_SIZE_THRESHOLD || rhs_size > INTERMEDIATE_SIZE_THRESHOLD {
+            return lhs_size.cmp(&rhs_size);
+        }
+        let lhs_pos = in_ty
+            .order
+            .dim_pos(crate::vpux::ir::types::Dim(lhs as i64))
+            .unwrap_or(0);
+        let rhs_pos = in_ty
+            .order
+            .dim_pos(crate::vpux::ir::types::Dim(rhs as i64))
+            .unwrap_or(0);
+        if lhs_pos != rhs_pos {
+            return rhs_pos.cmp(&lhs_pos);
+        }
+        out_shape[lhs].cmp(&out_shape[rhs])
+    });
+
+    // calculateRequiredCMX (:830-839)
+    let alloc_size = |ty: &crate::vpux::ir::types::NdType| -> i64 {
+        let elem_bytes = match ty.elem_type {
+            crate::vpux::ir::types::ElemType::F16
+            | crate::vpux::ir::types::ElemType::BF16 => 2,
+            crate::vpux::ir::types::ElemType::F32 => 4,
+            _ => 1,
+        };
+        ty.shape.raw().iter().product::<i64>() * elem_bytes
+    };
+    let required_cmx = |in_t: &crate::vpux::ir::types::NdType,
+                        out_t: &crate::vpux::ir::types::NdType|
+     -> i64 {
+        let mut b = 0;
+        if in_t.mem_kind == crate::vpux::ir::types::MemoryKind::CMX_NN {
+            b += alloc_size(in_t);
+        }
+        if out_t.mem_kind == crate::vpux::ir::types::MemoryKind::CMX_NN {
+            b += alloc_size(out_t);
+        }
+        b
+    };
+
+    // :918-963 — the DMA chain
+    let mut last_result = d.operands[0];
+    let mut last_shape = in_shape.clone();
+    for (i, &dim) in dims_order.iter().enumerate() {
+        let mut new_shape = last_shape.clone();
+        new_shape[dim] = out_shape[dim];
+        last_shape = new_shape.clone();
+        let mut new_out_ty = out_ty.clone();
+        new_out_ty.shape = crate::vpux::ir::types::Shape(new_shape.clone());
+        if i < dims_order.len() - 1 {
+            // :933-950 — if the NEXT PerAxisTile cannot fit in CMX, the
+            // current one's output goes to DDR
+            let mut next_shape = new_shape.clone();
+            let next_dim = dims_order[i + 1];
+            next_shape[next_dim] = out_shape[next_dim];
+            let mut next_out_ty = out_ty.clone();
+            next_out_ty.shape = crate::vpux::ir::types::Shape(next_shape.clone());
+            if required_cmx(&new_out_ty, &next_out_ty)
+                > crate::vpux::dialect::ie::NPU4000_TOTAL_CMX_BYTES
+            {
+                new_out_ty.mem_kind = crate::vpux::ir::types::MemoryKind::DDR;
+            }
+        }
+        let output_buffer = crate::vpux::ir::create_op_at(
+            ctx,
+            OpName::new("memref", "alloc"),
+            vec![],
+            vec![new_out_ty.clone()],
+            loc.clone(),
+            crate::vpux::ir::InsertPos::Before(op),
+        );
+        let output_value = ctx.op(output_buffer).results[0];
+        assert!(
+            out_shape[dim] % in_shape[dim] == 0 && out_shape[dim] / in_shape[dim] > 1,
+            "Unexpect Tile Op inshape '{:?}' outShape '{:?}' rank",
+            in_shape,
+            out_shape
+        );
+        let repeats = out_shape[dim] / in_shape[dim];
+        let dma = crate::vpux::ir::create_op_at(
+            ctx,
+            OpName::new("VPUIP", "PerAxisTileDMA"),
+            vec![last_result, output_value],
+            vec![new_out_ty],
+            loc.clone(),
+            crate::vpux::ir::InsertPos::Before(op),
+        );
+        ctx.set_attr(
+            dma,
+            "axis",
+            Attribute::Int {
+                value: dim as i64,
+                width: 64,
+            },
+        );
+        ctx.set_attr(
+            dma,
+            "tiles",
+            Attribute::Int {
+                value: repeats,
+                width: 64,
+            },
+        );
+        last_result = ctx.op(dma).results[0];
+    }
+    assert!(
+        dims_order.len() > 0,
+        "Unexpected Tile Op at '{:?}', not find repeats Axis",
+        loc
+    );
+    for &old in results.iter() {
+        ctx.replace_all_uses_with(old, last_result);
+    }
+    ctx.erase_op(op);
+}
+
 impl Pass for ConvertToDMAPass {
     fn name(&self) -> &'static str {
         PASS
@@ -432,9 +604,12 @@ impl Pass for ConvertToDMAPass {
                 continue;
             }
             if !is_mem_perm_sw_kernel(ctx, op) {
-                // isLegalAndBeneficial's non-MemPermute TRUE arms —
-                // the d2s/s2t/tile SW kernels error inside the gate;
-                // nothing else can reach here
+                // SwKernelPerAxisTileConverter (:782-965) — the Tile SW
+                // kernel becomes a PerAxisTileDMA chain, ONE DMA per
+                // repeated axis (inner-to-outer under adjustDimsOrder;
+                // a single-axis Tile — the SDPA mask broadcast — is ONE
+                // PerAxisTileDMA)
+                convert_tile_sw_kernel(ctx, op);
                 continue;
             }
             // SwKernelMemPermuteConverter :546-551 — arch > NPU37XX:

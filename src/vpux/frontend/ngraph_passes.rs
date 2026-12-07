@@ -1229,7 +1229,20 @@ fn apply_replacements(model: &mut OvModel<'_>, f: impl Fn(usize, &OvLayer) -> Op
     debug_assert_eq!(new_layers.len(), next);
     model.owned_weights = owned;
     model.layers = new_layers;
-    reindex(model);
+    // the layer's OWN new position: kept layers at base[i], a Layer
+    // replacement after its const inputs (params/results are never
+    // replaced with Constants/Alias forms)
+    let mut own_pos = vec![usize::MAX; n];
+    for (i, rep) in reps.iter().enumerate() {
+        match rep {
+            None => own_pos[i] = base[i],
+            Some(Replacement::Layer { const_inputs, .. }) => {
+                own_pos[i] = base[i] + const_inputs.len();
+            }
+            _ => {}
+        }
+    }
+    reindex(model, &own_pos);
 }
 
 fn synth_constant(
@@ -1263,18 +1276,27 @@ fn synth_constant(
 }
 
 /// Recompute parameter/result/sink indices + validate all references.
-fn reindex(model: &mut OvModel<'_>) {
-    model.parameter_idxs.clear();
-    model.result_idxs.clear();
-    model.sink_idxs.clear();
-    for (i, l) in model.layers.iter().enumerate() {
-        match l.type_name.as_str() {
-            "Parameter" => model.parameter_idxs.push(i),
-            "Result" => model.result_idxs.push(i),
-            "Assign" => model.sink_idxs.push(i),
-            _ => {}
+/// Remap the parameter/result/sink index lists through a rebuild's
+/// old→new layer map, PRESERVING LIST ORDER — m_results/m_parameters
+/// (model.cpp:283-320's get_results()/get_parameters()) are append-only
+/// vectors that keep their construction order regardless of the node
+/// positions in `layers`; re-scanning by position would sort them (the
+/// (j.49) net-result-tail order bug: the present.* output chains
+/// reversed when get_ordered_ops reordered the layers).
+fn reindex(model: &mut OvModel<'_>, map: &[usize]) {
+    let mut remap_list = |list: &mut Vec<usize>| {
+        let old = std::mem::take(list);
+        for o in old {
+            if let Some(&nw) = map.get(o) {
+                if nw != usize::MAX {
+                    list.push(nw);
+                }
+            }
         }
-    }
+    };
+    remap_list(&mut model.parameter_idxs);
+    remap_list(&mut model.result_idxs);
+    remap_list(&mut model.sink_idxs);
     for l in model.layers.iter() {
         for i in &l.inputs {
             if let Some((li, oo)) = i {
@@ -1866,7 +1888,22 @@ fn grouped_slice_to_vsplit(
     debug_assert_eq!(new_layers.len(), next);
     model.owned_weights = owned;
     model.layers = new_layers;
-    reindex(model);
+    // the layer's OWN new position: the group host's VariadicSplit sits
+    // at base[i]+2 (after its two const inputs), non-slice layers at
+    // base[i], non-host members dropped
+    let mut own_pos = vec![usize::MAX; n];
+    for (i, l) in old.iter().enumerate() {
+        if plan_by_slice.contains_key(&i) {
+            own_pos[i] = if base[i] == usize::MAX {
+                usize::MAX
+            } else {
+                base[i] + 2
+            };
+        } else {
+            own_pos[i] = base[i];
+        }
+    }
+    reindex(model, &own_pos);
     Ok(())
 }
 
@@ -2019,7 +2056,7 @@ fn align_eltwise_input_ranks(model: &mut OvModel<'_>, report: &mut NGraphPassRep
         new_layers[map[ci]].inputs[port] = Some((cn, 0));
     }
     model.layers = new_layers;
-    reindex(model);
+    reindex(model, &map);
 }
 
 // ---------------------------------------------------------------------
@@ -2216,7 +2253,7 @@ fn compact(model: &mut OvModel<'_>, keep: &[bool]) {
         new_layers.push(l);
     }
     model.layers = new_layers;
-    reindex(model);
+    reindex(model, &new_idx);
 }
 
 #[cfg(test)]

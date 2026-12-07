@@ -272,14 +272,18 @@ pub struct OvModel<'a> {
     /// model rt_info string entries (read_meta_data,
     /// xml_deserialize_util.cpp:1091-1111).
     pub rt_info: BTreeMap<String, String>,
-    /// Layers in import order: parameters first (xml order), then the DFS
-    /// post-order from the outputs (xml_deserialize_util.cpp:976-1065).
+    /// Layers in the `get_ordered_ops()` order (model.cpp:283-320 — the
+    /// second topological sort with roots [results, sinks, parameters];
+    /// see the sort at the end of `parse`): the order IE.cpp:895-911
+    /// iterates and every ov::pass walks.
     pub layers: Vec<OvLayer>,
-    /// Indices into `layers` of the Parameter ops, xml order.
+    /// Indices into `layers` of the Parameter ops, get_parameters()
+    /// order (the xml order).
     pub parameter_idxs: Vec<usize>,
-    /// Indices into `layers` of the Result ops, xml order.
+    /// Indices into `layers` of the Result ops, get_results() order
+    /// (the xml output order).
     pub result_idxs: Vec<usize>,
-    /// Indices into `layers` of the sink (Assign) ops, xml order.
+    /// Indices into `layers` of the sink (Assign) ops.
     pub sink_idxs: Vec<usize>,
     /// The `.bin` bytes (the weights tensor, xml_deserializer.cpp:157-160).
     pub weights: &'a [u8],
@@ -701,6 +705,96 @@ pub fn read_model<'a>(xml: &'a [u8], bin: &'a [u8]) -> Result<OvModel<'a>, Strin
             sink_idxs.push(layers.len());
         }
         layers.push(layer);
+    }
+
+    // ov::Model::get_ordered_ops (model.cpp:283-320): the ordered-op
+    // vector IE.cpp:895-911 iterates is NOT the xml_deserialize
+    // creation order — it is a SECOND topological sort with the roots
+    // pushed as [results (m_results order), sinks, parameters]
+    // (model.cpp:297-305), so the LAST network result sits on top of
+    // the traversal stack and its producer chain is emitted FIRST.
+    // On the DeepSeek genai graph this is the layer-27 network-result
+    // boundary order: past_key_values.27.value (the last result) hoists
+    // the v_proj chain before k/q — the (j.49) layer-27 boundary
+    // rotation, position-for-position the reference FA-entry order.
+    // The sort itself is ov::topological_sort (graph_util.hpp:240-286):
+    // an iterative stack DFS that re-scans the node's inputs (in
+    // REVERSE input order) every time it is topped, emits a node only
+    // when every input is done, and throws on a node topped more than
+    // twice (the loop detector).
+    {
+        let n = layers.len();
+        let mut stack: Vec<usize> = Vec::with_capacity(n);
+        for &r in &result_idxs {
+            stack.push(r);
+        }
+        for &s in &sink_idxs {
+            stack.push(s);
+        }
+        for &p in &parameter_idxs {
+            stack.push(p);
+        }
+        let mut done = vec![false; n];
+        let mut visited = vec![0u8; n];
+        let mut order: Vec<usize> = Vec::with_capacity(n);
+        while let Some(&node) = stack.last() {
+            if !done[node] {
+                visited[node] += 1;
+                if visited[node] > 2 {
+                    // graph_util.hpp:256-262 — a node topped more than
+                    // twice before completion is a loop
+                    return Err(format!(
+                        "Loop detected during topological sort starting from '{}' node.",
+                        layers[node].friendly_name
+                    ));
+                }
+                let mut can_add = true;
+                let arg_count = layers[node].inputs.len();
+                for i in 0..arg_count {
+                    // graph_util.hpp:266-272 — inputs scanned in reverse
+                    let dep = layers[node].inputs[arg_count - i - 1];
+                    if let Some((from, _)) = dep {
+                        if !done[from] {
+                            can_add = false;
+                            stack.push(from);
+                        }
+                    }
+                }
+                // control dependencies (graph_util.hpp:273-278): a
+                // deserialized model carries none
+                if can_add {
+                    order.push(node);
+                    done[node] = true;
+                    stack.pop();
+                }
+            } else {
+                stack.pop();
+            }
+        }
+        debug_assert_eq!(order.len(), n, "get_ordered_ops left nodes unemitted");
+
+        // Permute the layer list into the ordered-op order; the
+        // producer indices in `inputs` and the parameter/result/sink
+        // index lists remap through the same permutation (their LIST
+        // order — get_parameters()/get_results() order — is preserved:
+        // only the values move).
+        let mut pos_of = vec![0usize; n];
+        for (new_pos, &old) in order.iter().enumerate() {
+            pos_of[old] = new_pos;
+        }
+        layers = order.iter().map(|&old| layers[old].clone()).collect();
+        for l in layers.iter_mut() {
+            for inp in l.inputs.iter_mut() {
+                if let Some((from, port)) = inp {
+                    *inp = Some((pos_of[*from], *port));
+                }
+            }
+        }
+        for idxs in [&mut parameter_idxs, &mut result_idxs, &mut sink_idxs] {
+            for idx in idxs.iter_mut() {
+                *idx = pos_of[*idx];
+            }
+        }
     }
 
     // read_meta_data (xml_deserialize_util.cpp:1077-1086 + 1091-1111).

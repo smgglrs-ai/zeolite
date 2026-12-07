@@ -403,11 +403,14 @@ impl<'d> PrefetchDataOps<'d> {
         let mut work = self.prefetch_pipeline_stalls.clone();
         let mut range_end = usize::MAX;
         let mut i = work.len();
+        // the termination bound counts against the ORIGINAL stall count
+        // — `work` shrinks on every erase
+        let stall_budget = 2 * work.len() + 1;
         let mut guard = 0usize;
         while i > last_stall {
             guard += 1;
             assert!(
-                guard <= 2 * work.len() + 1,
+                guard <= stall_budget,
                 "stall-reduce did not terminate (each stall is at most twice)"
             );
             let idx = i - 1;

@@ -288,7 +288,8 @@ pub fn update_scheduled_ops_resources_for_control_edge(
         let is_layer = (n.dialect == "VPUIP"
             && matches!(
                 n.op.as_str(),
-                "NNDMA" | "PermuteDMA" | "GatherDMA" | "ConvertDMA" | "SyncDMA" | "ReadOnlyDMA"
+                "NNDMA" | "PermuteDMA" | "GatherDMA" | "ConvertDMA" | "SyncDMA" | "PerAxisTileDMA" | "ReadOnlyDMA"
+                | "PerAxisTileDMA"
             ))
             || (n.dialect == "VPUIP" && n.op == "SW.Kernel")
             || (n.dialect == "VPUIP" && n.op == "NCEClusterTask");
