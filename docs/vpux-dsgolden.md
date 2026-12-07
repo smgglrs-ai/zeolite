@@ -5835,3 +5835,152 @@ census over the DefaultHW + backend tails), ZEOLITE_DEBUG_COSTVEC
 (the cost-decline diagnostics), the BT IR dump's quant column.
 TOOLS (committed): scripts/ds44-dpu-record-diff.py,
 scripts/ds44-kind-seq-check.py, scripts/ds44-rotation-bisect.py.
+
+### (j.50) MILE-45 — THE 15 KIND MISMATCHES CLOSED (kind-sequence 0 of 16729 — ALL 28 LAYERS EXACT) + THE COST VECTOR APPLIES + THE PLACEMENT CASCADE CONVERGES (blob gap +34056 → +7960, +0.0005%; MetadataSection OK, the dpu/dma/shave sections SIZE-EXACT) + THE PALLET GAP CLOSED (4648 of 4675 LUT records, EXACTLY the golden's 4648)
+
+**The mission**: the (j.49) ladder — (1) the 15 residual kind
+mismatches (layer-0's mask-broadcast class + the layer-27
+network-result boundary order), (2) the cost-vector apply, (3) the
+placement cascade + the residuals, (4) THE GATE, (5) no-regression.
+
+**(1) THE LAYER-27 BOUNDARY ORDER — `get_ordered_ops` TRANSLATED.**
+The reference's layer-27 attention block runs v→k→q (v-first) while
+every mid-layer runs q→k→v — pinned by the reference's own tree dump
+at EVERY boundary including the raw import. ROOT: IE.cpp:895-911
+iterates NOT the xml_deserialize creation order (what we used — a
+single DFS post-order from the outputs, which agrees with the
+reference everywhere EXCEPT the last layer's boundary) but
+`ov::Model::get_ordered_ops()` (model.cpp:283-320) — a SECOND
+topological sort (`ov::topological_sort`, graph_util.hpp:240-286:
+the iterative stack DFS that re-scans the node's inputs in REVERSE
+order every time it is topped, emits only when every input is done,
+and throws on a node topped more than twice) whose roots are pushed
+as **[results (m_results order), sinks, parameters]** — so the LAST
+network result (`past_key_values.27.value`) sits on top of the
+traversal stack and its producer chain (the v_proj chain) is emitted
+BEFORE k/q: the network-result boundary order, position-for-position
+the reference FA-entry. TRANSLATED into `read_model`
+(ov_ir.rs — the sort runs after the creation pass; the layer list,
+the producer indices, and the parameter/result/sink index lists
+remap through the permutation, the LIST ORDER — get_parameters()/
+get_results() order — preserved).
+**THE 112-MISMATCH REGRESSION the kind gate caught**: ngraph
+`reindex` rebuilt the parameter/result/sink lists by POSITION
+(sorted) — with the layers reordered, the position re-scan REVERSED
+the present.* net-result tail (m_results is an append-only vector
+that keeps its construction order regardless of node positions).
+reindex now REMAPS the index lists through each rebuild's old→new
+map order-preservingly (apply_replacements' own_pos, the
+grouped-slice host's vsplit slot, the rank-align map, the DCE
+new_idx).
+**THE LAYER-0 MASK BROADCAST — the SwKernelPerAxisTileConverter
+TRANSLATED** (convert_to_dma.cpp:782-965 + isTileSwKernel
+convert_to_dma_utils.cpp:1132-1145 + the :854-866 rank gate): the
+SDPA mask Tile SW kernel becomes the PerAxisTileDMA (axis=1
+tiles=12 — the reference FA-entry exec 103's exact form: the
+ConcatView of the two 576 halves + the PerAxisTileDMA, structurally
+identical to ours which had the SHAVE builtin_Tile kernel). The
+loud-gap keying was WRONG (the tile entry is "tile", not
+"per_axis_tile" — the DeepSeek walk silently passed the gate).
+PerAxisTileDMA added to the DMA-family executor-kind lists
+(VPUIP_DMATypeOpInterface, ops.td:1382-1388: add_final_barrier,
+feasible_allocation ×2, static_allocation, allocation_info,
+mem_live_range_info). **THE STALL-REDUCE GUARD**: pinned against the
+ORIGINAL stall count (`work` shrinks on erase — the real cost
+vector's first walk tripped the shrinking-budget assert).
+
+**(2) THE COST VECTOR APPLIES.** The (j.41) discipline held: with the
+kind sequence EXACT (0 of 16729 — the DS36 16,729-row VPUNN vector's
+positional guard passes), the vector applies: the FA-entry table now
+carries REAL cycle costs (12767/12747-class exactly matching the
+reference's past_key_values DMAs; 207 rows unmatched — the recorded
+follow-up).
+
+**(3) THE PLACEMENT CASCADE + THE PALLET.** The blob
+1530512800 → **1530470784** (golden 1530478744; the gap +34056 →
+**+7960, +0.0005%**): MetadataSection OK, task.dpu.invariant/variant
+(1997600/1283744) + task.dma.0.0/0.1 (1972768/526400) +
+shave.text/params + task.shave.range/invocation SIZE-EXACT.
+**THE PALLET GAP CLOSED** (found with the new per-class quantile
+census `ZEOLITE_DSIE_QUANT_CENSUS_CLASSES` over every DHW/BE/BUF/BT
+boundary): ours carried the quantile[4]x16 LUT on 2632 invariant
+records, the golden on **4648** — the missing class = the fused
+gate_up weights (336 K-split consts × 6 tasks = the 2016 records).
+ROOT: the tile/reshape type builders rebuilt via `NdType::new`,
+DROPPING the quant decoration — (a) AdjustForOptimizedLayers'
+create_vpu_affine_reshape (the weights' 2D→4D reshape; the reference's
+AffineReshapeOp::create → changeTypeComponents, affine_reshape.cpp:
+96-116, carries the element type incl. quant VERBATIM); (b)
+EnsureNCEOpsSizeRequirements' makeTile Slice (slice.cpp:61-88
+SliceOp::inferReturnTypes — the input type changeShape'd); (c) the
+tiled-op clone. All three now struct-update from the input type —
+the K-split weight tiles keep !quant.quantile through
+AdjustMemorySpace → the bufferize → FuseWeights → the task's weights
+View → the DPU serializer's pallet words. **4648 = 4648 EXACT.**
+NOTE: the walk now peaks ~19.2 GB RSS in the DHW-54 canonicalizer
+(the quant-matching Slice folds materialize more const windows) —
+scripts/ds45-ours-fa-entry.sh (the ds36 protocol + DS45_HEAVY,
+default 16G, this session ran 19G under the host's free window;
+ulimit -v 24000000); the gate's walk budget re-pinned to match.
+
+**THE LEDGER, before → after**:
+
+| row | ds44 | ds45 | reference |
+|---|---|---|---|
+| blob bytes | 1530512800 | **1530470784** | 1530478744 |
+| blob gap | +34056 (+0.0022%) | **+7960 (+0.0005%)** | — |
+| DIFF sections | 21 | **16** (13 + the 3 rela) | — |
+| FA kind-seq mismatches | 15 | **0** | 0 |
+| the cost vector | ARMED (declined) | **APPLIES** | — |
+| dpu pallet LUT records | 2632 (golden 4648) | **4648 = EXACT** | 4648 |
+| MetadataSection | OK | OK | — |
+| dpu invariant/variant | size-exact, content diff | **size-exact** | — |
+| task.dma.0.0 / 0.1 | +9184 / +2912 | **SIZE-EXACT** | — |
+| buffer.Constant | +4096 | **+3072** | — |
+| program.workItem | −2496 | −11008 | — |
+| program.managedBarrier | +10704 | **−24** (6605 vs 6606) | — |
+
+**THE DIFF STATE**: `vpux-diff` **NOT IDENTICAL** — 1530470784 vs
+1530478744 B, 16 DIFF sections of 158
+(docs/data/census/ds45-blob-diff.txt). THE PRECISE REMAINDER (the
+next-mile ladder):
+1. **THE BARRIER GRAPH** — ours 6605 ConfigureBarrier vs the golden's
+   6606 (managedBarrier −24 B = one record); the record-level diff
+   shows broad producer/consumer-count + real_id + next_same deltas
+   (2892 records differ in the real_id alone, 1348 in prod/cons
+   counts) — the async-dependency → barrier wiring diverges
+   structurally (NOT an off-by-one; the first divergence at record
+   15);
+2. **THE WORK ITEMS** — program.workItem −11008 B (2418 vs 2590
+   64-B entries): the enqueue-op model's barrier-group runs follow
+   the barrier graph — behind (1);
+3. **THE PPE STATIC_SCALE FOLD CLASS** — 224 dpu records (the K-split
+   conv + reduceSum avgpool pairs, e.g. records 12-13: the golden
+   folds fp_scale 1/6 into the conv and 6.0 into the avgpool — a
+   product-1 pair): the reference's FuseScale folds the
+   reduction-count Multiply into the AvgPool's static_scale EARLY
+   (the reference's own tree shows static_scale = 12.0/70.0 on the
+   avgpools at the mid-IE boundary); our convert_reduce_to_pooling
+   creates the AvgPool + Multiply LATE (after FuseScale's IE member
+   139) so the fold never fires — the multiply's const is also the
+   leading candidate for Constant +3072;
+4. **THE ADDRESS WORDS** — the CMX act_offsets/odu_ac_base and the
+   WLM slot addresses in the size-exact task sections (behind (1)
+   and the Constant delta).
+
+**GATES**: cargo test --release **1316/0** (the five corpus byte
+gates GREEN — single-output corpus models keep the identical
+get_ordered_ops order; no corpus const carries quant); the
+ds_shave_exit_gate --ignored PASS 460 s (the six census gates HELD —
+the IE/NCE/SHAVE/DHW/bufferize/exit censuses unchanged through the
+reorder; THE BLOB re-pinned 1530470784 + the 16-section ledger); the
+walk DETERMINISTIC (two independent full walks byte-identical);
+`zeolite blob` sha256 795525b2…c96 EXACT (twice, fresh paths); fmt
+clean; goldens + corpus read-only; every cargo through build-sem.sh,
+every walk/diff/probe through heavy-run.sh; nothing over 10 MB in
+/tmp. DEBUG SURFACE (emission-neutral, env-gated):
+ZEOLITE_DSIE_QUANT_CENSUS_CLASSES (the per-class quantile-const
+tally at every DHW/BE/BUF/BT boundary — the pallet-loss locator).
+TOOLS (committed): scripts/ds45-ours-fa-entry.sh (the ds36 protocol
++ DS45_HEAVY), scripts/ds45-ours-fa-ir.sh, scripts/ds45-ours-bt-ir.sh,
+tests/ds45_import_order.rs (the L27 v-first pin).

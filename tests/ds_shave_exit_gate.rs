@@ -107,7 +107,7 @@ fn shave_exit_census_gate() {
         .arg("bash")
         .arg("-c")
         .arg(format!(
-            "ulimit -v 18000000; exec '{}' vpux-dsie '{}' '{}' '{}'",
+            "ulimit -v 24000000; exec '{}' vpux-dsie '{}' '{}' '{}'",
             exe,
             xml.display(),
             bin.display(),
@@ -369,11 +369,11 @@ fn shave_exit_census_gate() {
         "the committed OptimizeCopies-exit census ledger is missing: {osc_ours:?}"
     );
     let out2 = Command::new(&heavy)
-        .arg("16G")
+        .arg("19G")
         .arg("bash")
         .arg("-c")
         .arg(format!(
-            "ulimit -v 18000000; exec '{}' vpux-dsie '{}' '{}' '{}'",
+            "ulimit -v 24000000; exec '{}' vpux-dsie '{}' '{}' '{}'",
             exe,
             xml.display(),
             bin.display(),
@@ -563,20 +563,27 @@ fn shave_exit_census_gate() {
     // MILE-41: THE BLOB — the emission fired and the staged diff ran
     // standalone (the section-level ledger is the deliverable; the
     // committed docs/data/census/ds41-blob-diff.txt is the full form)
+    // MILE-45 RE-PIN: the blob 1530512800 -> 1530470784 (THE 15 KIND
+    // MISMATCHES CLOSED — get_ordered_ops translated (the second
+    // topological sort, roots [results, sinks, parameters] — the
+    // layer-27 network-result boundary order) + the
+    // SwKernelPerAxisTileConverter (the layer-0 mask broadcast's
+    // PerAxisTileDMA) + the reindex order-preservation: the FA-entry
+    // kind-sequence 15 -> 0 of 16729, the DS36 cost vector APPLIES,
+    // the placement cascade converges (MetadataSection OK, the dpu/
+    // dma/shave sections SIZE-EXACT) + THE PALLET GAP CLOSED (the
+    // tile/reshape type builders keep the quant decoration — 4648 of
+    // 4675 invariant records carry the quantile[4]x16 LUT, EXACTLY
+    // the golden's 4648) — see (j.50). The walk now peaks ~19.2 GB
+    // RSS in the DHW-54 canonicalizer (the quant-matching Slice folds
+    // materialize more const windows) — the gate's walk budget
+    // 16G/18G -> 19G/24G.
     assert!(
-        stdout2.contains("BLOB EMITTED 1530512800 bytes"),
-        "the LLM blob emission changed — expected 1530512800 bytes (the \
-         recorded mile-44 state: the rotary ROTATION ROOT fixed (the \
-         forced scale arm of IE.decompose-attention :451-481 — the \
-         scale_query Multiply inserted AFTER ITS OPERAND'S PRODUCER \
-         when qBatch>1, forceScaleOnResult=true on NPU40XX) + the \
-         weight-table PALLETIZATION LUT landed (wt_plt_cfg + \
-         pallet[8] from the weights' !quant.quantile type — the \
-         quant decoration preserved through AdjustMemorySpace's \
-         changeMemSpace and the ungroup component types): the FA-entry \
-         kind-sequence 237 -> 15 mismatches (all 26 mid-layers EXACT), \
-         the dpu sections' pallet words matching the golden in every \
-         record — see (j.49))"
+        stdout2.contains("BLOB EMITTED 1530470784 bytes"),
+        "the LLM blob emission changed — expected 1530470784 bytes (the \
+         recorded mile-45 state: the \
+         15 kind mismatches closed + the cost vector applies + the \
+         placement cascade converges + the pallet gap closed — see (j.50))"
     );
     // MILE-30: perf.metrics is now PINNED from the reference probe
     // (the golden blob's own perf.metrics section — the VPUNN honest
@@ -605,7 +612,7 @@ fn shave_exit_census_gate() {
          (docs/data/census/ds43-blob-diff.txt)"
     );
     assert!(
-        stdout3.contains("a=1530512800 bytes b=1530478744 bytes"),
+        stdout3.contains("a=1530470784 bytes b=1530478744 bytes"),
         "the blob diff byte counts changed"
     );
     // MILE-30: perf.metrics FLIPPED to OK (the pinned reference-session
@@ -621,6 +628,13 @@ fn shave_exit_census_gate() {
         .lines()
         .filter(|l| l.contains("] ") && l.contains(" DIFF "))
         .count();
+    // MILE-45 RE-PIN: the ledger 21 -> 16 (the cost vector applies —
+    // the placement cascade converges: MetadataSection OK, the dpu
+    // invariant/variant + dma.0.0/0.1 + shave.text/params +
+    // task.shave.* sections SIZE-EXACT; the remaining 13 = Constant
+    // +3072, managedBarrier -24, workItem -11008 + the size-exact
+    // content deltas — the barrier-graph structure, the ppe
+    // static_scale fold class, and the address words behind them).
     // MILE-44 RE-PIN: the blob 1530531104 -> 1530512800 (the rotary
     // ROTATION ROOT fixed — the forced scale arm of decompose-attention
     // inserts the scale_query Multiply after its operand's producer
@@ -630,10 +644,7 @@ fn shave_exit_census_gate() {
     // preserved through AdjustMemorySpace's changeMemSpace +
     // ungroup_sparse_buffers' component types, wt_plt_cfg + pallet[8]
     // matching the golden in every dpu record, 2632 tasks carrying the
-    // quantile[4]x16 LUT) — the dpu sections' remaining deltas are the
-    // pure ADDRESS/BARRIER class (the placement cascade — the
-    // cost-vector apply, still gated by the 15 residual kind
-    // mismatches); see docs/data/census/ds44-blob-diff.txt + (j.49)
+    // quantile[4]x16 LUT) — see docs/data/census/ds44-blob-diff.txt + (j.49)
     // MILE-43 RE-PIN: the blob 1530497120 -> 1530531104 (the
     // view→declaration world: BreakDataFlow + ConvertAllocations-
     // ToDeclarations + ConvertFuncArgsToDeclarations + ConvertView-
@@ -659,12 +670,12 @@ fn shave_exit_census_gate() {
         "MetadataSection diverged — the Result tensor-name union regressed"
     );
     assert_eq!(
-        diff_sections, 21,
-        "the staged-diff section ledger changed — expected 21 diverging \
-         sections of 158 (docs/data/census/ds44-blob-diff.txt; the \
-         mile-44 state: the rotation root fixed + the palletization LUT \
-         landed, the dpu sections' pallet words matching); an owner \
-         closed or a new divergence opened"
+        diff_sections, 16,
+        "the staged-diff section ledger changed — expected 16 diverging \
+         sections of 158 (the mile-45 state: the kind sequence EXACT, the \
+         cost vector applied, the placement cascade converged, the pallet \
+         gap closed — 4648/4675 LUT records); an owner closed or a new \
+         divergence opened"
     );
     // the gate's blob is a fresh-path artifact — clean it up (the
     // refdump cache keeps the recorded ds29-llm.blob)

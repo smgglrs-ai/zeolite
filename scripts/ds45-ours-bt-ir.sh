@@ -7,4 +7,4 @@ STEM=${2:-ds45-bt$BT}
 HERE=$(cd "$(dirname "$0")" && pwd)
 export ZEOLITE_DSIE_BACKEND_IR_BT="$BT"
 export ZEOLITE_DSIE_BACKEND_IR="$HOME/.cache/zeolite/refdump/ds-ie/$STEM-bt$BT.ir"
-exec bash "$HERE/ds36-ours-fa-entry.sh" "$STEM"
+exec bash "$HERE/ds45-ours-fa-entry.sh" "$STEM"
