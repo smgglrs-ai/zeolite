@@ -101,4 +101,17 @@ pub(crate) static PROPAGATE_AFFINE_RESHAPE_TABLE: &[(&str, Status)] = &[
     ("propagate_affine_reshape.mlir@MoveLUTQuantizeCastThroughAffineReshape", Status::Pass),
     ("propagate_affine_reshape.mlir@DoNotMoveLUTQuantizeCastWithoutUpstreamQuantizeCast", Status::Pass),
     ("propagate_affine_reshape.mlir@DoNotPropagateAffineReshapeWithODUPermute", Status::Pass),
+    // the 50XX+ variant (round-6 port): the NCE-HW-consumer decline
+    (
+        "propagate_affine_reshape_50XX+.mlir@DoNotSwapAffineReshapeMultiplyAlignedWithHWConsumer",
+        Status::Finding("pattern-divergence:the 50XX+ NCE-HW-consumer decline — our Multiply swap fires where the reference declines (the aligned-with-HW-consumer check)"),
+    ),
+    (
+        "propagate_affine_reshape_50XX+.mlir@SwapAffineReshapeMultiplyWhenSpatialNotAligned",
+        Status::Pass,
+    ),
+    (
+        "propagate_affine_reshape_50XX+.mlir@SwapAffineReshapeMultiplyAlignedWithSWConsumer",
+        Status::Pass,
+    ),
 ];

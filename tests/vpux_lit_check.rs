@@ -60,6 +60,18 @@ include!("lit/ie_canonicalize_table.rs");
 /// against the family's status table (Pass rows are the regression
 /// net; Finding rows assert the recorded divergence still fails).
 fn family_gate(dir: &str, table: &[(&str, Status)], passes: &mut [&mut dyn Pass]) {
+    family_gate_min(dir, table, passes, 20)
+}
+
+/// family_gate with an explicit minimum-case floor (the small
+/// sibling families — e.g. the 7-case transpose variant — legitimately
+/// sit under the default 20).
+fn family_gate_min(
+    dir: &str,
+    table: &[(&str, Status)],
+    passes: &mut [&mut dyn Pass],
+    min_cases: usize,
+) {
     let data = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/lit/data")
         .join(dir);
@@ -162,7 +174,10 @@ fn family_gate(dir: &str, table: &[(&str, Status)], passes: &mut [&mut dyn Pass]
     );
     // the family must stay non-empty on both sides
     assert!(npass > 0, "no passing cases — harness regression");
-    assert!(npass + nfind >= 20, "family too small: {npass}+{nfind}");
+    assert!(
+        npass + nfind >= min_cases,
+        "family too small: {npass}+{nfind}"
+    );
 }
 
 #[test]
@@ -315,6 +330,7 @@ fn lit_tree_portability_scan() {
 
 include!("lit/convert_to_scale_shift_table.rs");
 include!("lit/propagate_affine_reshape_table.rs");
+include!("lit/propagate_affine_reshape_transpose_table.rs");
 include!("lit/fuse_rms_norm_table.rs");
 
 #[test]
@@ -332,6 +348,22 @@ fn propagate_affine_reshape_family() {
         "propagate-affine-reshape",
         PROPAGATE_AFFINE_RESHAPE_TABLE,
         &mut [&mut zeolite::vpux::passes::propagate_affine_reshape::PropagateAffineReshapePass],
+    );
+}
+
+#[test]
+fn propagate_affine_reshape_transpose_family() {
+    // the reference RUN line:
+    // --propagate-affine-reshape --propagate-transpose --canonicalize
+    family_gate_min(
+        "propagate-affine-reshape-transpose",
+        PROPAGATE_AFFINE_RESHAPE_TRANSPOSE_TABLE,
+        &mut [
+            &mut zeolite::vpux::passes::propagate_affine_reshape::PropagateAffineReshapePass,
+            &mut zeolite::vpux::passes::propagate_transpose::PropagateTransposePass,
+            &mut CanonicalizerPass,
+        ],
+        7,
     );
 }
 
