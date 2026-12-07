@@ -2154,7 +2154,16 @@ pub fn print_split(split: &LitSplit) -> String {
     // affine_map aliases collected while printing (first-use order,
     // reusing input-declared names)
     let mut used_aliases: Vec<(String, String)> = Vec::new();
-    let elem_aliases = split.elem_aliases.clone();
+    // The GENERATED element-type alias table (IE/IR/dialect.cpp:72-84
+    // — the IE Asm hooks name every quant type): `qElemType` for a
+    // QuantizedType, `quantileType` for the standalone QuantileType,
+    // index-suffixed by FIRST VISIT (the output order: func args, the
+    // return types, then ops in order — per op the attr types, the
+    // operand types, the result types; mlir's AliasInitializer walks
+    // the printed stream). The input-declared names are NOT reused —
+    // [94]'s own CHECK pins a !storageType-declared arg printing
+    // !qElemType.
+    let elem_aliases = generate_elem_aliases(split);
     let elem_spellings = split.elem_spellings.clone();
 
     for f in ctx.get_ops_by_name(ctx.module_block(), "func", "func") {
@@ -2511,6 +2520,124 @@ pub fn print_split(split: &LitSplit) -> String {
     } else {
         out
     }
+}
+
+/// The generated element-type alias table — the IE Asm hooks' naming
+/// (IE/IR/dialect.cpp:72-84) assigned by first visit in the printed
+/// stream. See print_split.
+fn generate_elem_aliases(
+    split: &LitSplit,
+) -> Vec<(String, std::rc::Rc<crate::vpux::ir::types::QuantizedType>)> {
+    let ctx = &split.ctx;
+    let mut table: Vec<(String, std::rc::Rc<crate::vpux::ir::types::QuantizedType>)> = Vec::new();
+    let mut counts: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+    let mut register =
+        |q: &Option<std::rc::Rc<crate::vpux::ir::types::QuantizedType>>,
+         table: &mut Vec<(String, std::rc::Rc<crate::vpux::ir::types::QuantizedType>)>| {
+            let Some(q) = q else { return };
+            if table.iter().any(|(_, aq)| **aq == **q) {
+                return;
+            }
+            let base = if matches!(&**q, crate::vpux::ir::types::QuantizedType::Quantile { .. }) {
+                "quantileType"
+            } else {
+                "qElemType"
+            };
+            let n = counts.entry(base.to_string()).or_insert(0);
+            let name = if *n == 0 {
+                format!("!{base}")
+            } else {
+                format!("!{base}{n}")
+            };
+            *n += 1;
+            table.push((name, q.clone()));
+        };
+    // resolve an attr's type spelling (dstElemType) to its QuantizedType
+    let resolve = |text: &str| -> Option<std::rc::Rc<crate::vpux::ir::types::QuantizedType>> {
+        let t = text.trim().trim_start_matches('!');
+        if let Some(q) = crate::vpux::ir::types::parse_quantized_type(t).ok() {
+            return Some(std::rc::Rc::new(q));
+        }
+        split
+            .elem_aliases
+            .iter()
+            .find(|(n, _)| n.trim_start_matches('!') == t)
+            .map(|(_, q)| q.clone())
+    };
+    for f in ctx.get_ops_by_name(ctx.module_block(), "func", "func") {
+        let body = ctx.op(f).regions[0];
+        let block = ctx.region(body).blocks[0];
+        for &v in &ctx.block(block).args {
+            register(&ctx.value(v).ty.quant.clone(), &mut table);
+        }
+        if let Some(ret) = ctx
+            .get_ops_by_name(block, "func", "return")
+            .into_iter()
+            .next()
+        {
+            for &v in &ctx.op(ret).operands {
+                register(&ctx.value(v).ty.quant.clone(), &mut table);
+            }
+        }
+        for &op in &ctx.block(block).ops {
+            if ctx.op(op).name == OpName::new("const", "Declare") {
+                // const.Declare's custom assembly prints the RESULT
+                // TYPE before the content attr (`const.Declare ty =
+                // dense<..>, [transforms]`) — the result type visits
+                // first, then the transform chain's embedded spellings
+                for &r in &ctx.op(op).results {
+                    register(&ctx.value(r).ty.quant.clone(), &mut table);
+                }
+                if let Some(crate::vpux::ir::Attribute::Opaque(t)) =
+                    ctx.get_attr(op, "lit_transforms")
+                {
+                    let mut rest = t.as_str();
+                    while let Some(pos) = rest.find("!quant.") {
+                        let start = &rest[pos..];
+                        let mut depth = 0i32;
+                        let mut end = start.len();
+                        for (i, c) in start.char_indices() {
+                            match c {
+                                '<' => depth += 1,
+                                '>' => {
+                                    depth -= 1;
+                                    if depth == 0 {
+                                        end = i + 1;
+                                        break;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        let spelling = &start[..end];
+                        if let Ok(q) = crate::vpux::ir::types::parse_quantized_type(spelling) {
+                            register(&Some(std::rc::Rc::new(q)), &mut table);
+                        }
+                        rest = &start[end..];
+                    }
+                }
+                continue;
+            }
+            // the attr-dict types (dstElemType) — BTreeMap order, the
+            // printed attr order
+            for (k, v) in &ctx.op(op).attrs {
+                if k == "dst_elem_type" || k == "dstElemType" {
+                    if let crate::vpux::ir::Attribute::Str(s)
+                    | crate::vpux::ir::Attribute::Opaque(s) = v
+                    {
+                        register(&resolve(s), &mut table);
+                    }
+                }
+            }
+            for &v in &ctx.op(op).operands {
+                register(&ctx.value(v).ty.quant.clone(), &mut table);
+            }
+            for &r in &ctx.op(op).results {
+                register(&ctx.value(r).ty.quant.clone(), &mut table);
+            }
+        }
+    }
+    table
 }
 
 fn name_of(v: ValueId, names: &HashMap<ValueId, String>) -> String {

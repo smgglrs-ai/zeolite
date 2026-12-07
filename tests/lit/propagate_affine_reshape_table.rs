@@ -99,6 +99,6 @@ pub(crate) static PROPAGATE_AFFINE_RESHAPE_TABLE: &[(&str, Status)] = &[
     ("propagate_affine_reshape.mlir@NotSwapTransWithAffineReshapeWhenNotSorted", Status::Pass),
     ("propagate_affine_reshape.mlir@NotPropagateThroughRankReducingGather", Status::Pass),
     ("propagate_affine_reshape.mlir@MoveLUTQuantizeCastThroughAffineReshape", Status::Pass),
-    ("propagate_affine_reshape.mlir@DoNotMoveLUTQuantizeCastWithoutUpstreamQuantizeCast", Status::Finding("pattern-gap:quant-io (the LUT QuantizeCast no-move gate)")),
+    ("propagate_affine_reshape.mlir@DoNotMoveLUTQuantizeCastWithoutUpstreamQuantizeCast", Status::Pass),
     ("propagate_affine_reshape.mlir@DoNotPropagateAffineReshapeWithODUPermute", Status::Pass),
 ];
