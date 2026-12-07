@@ -104,7 +104,9 @@ fn is_nce_op(name: &OpName) -> bool {
 
 fn value_users(ctx: &IrContext, v: ValueId) -> Vec<OpId> {
     let mut ops: Vec<OpId> = ctx.value(v).uses.iter().map(|u| u.op).collect();
-    ops.sort_by_key(|o| o.0);
+    // LEVER 3: sort by the creation ordinal, not the slot id — the
+    // id-order determinism shim must survive arena slot recycling
+    ops.sort_by_key(|o| ctx.op_serial(*o));
     ops.dedup();
     ops
 }

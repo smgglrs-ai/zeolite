@@ -2376,6 +2376,26 @@ fn main() {
             /// 41,885 -> 91,092 ops + the DHW-54 canonicalizer) is
             /// where the walk's peak RSS builds.
             fn maybe_compact(ctx: &mut zeolite::vpux::ir::IrContext) {
+                // LEVER 3 (the arena free-list): the recycling
+                // observability line (stderr — stdout stays
+                // byte-comparable). Cumulative counters over the walk;
+                // `pending` = tombstoned slots awaiting the fence.
+                // Printed BEFORE the NO_COMPACTION early-return so the
+                // bisect arms carry it too.
+                {
+                    let fs = ctx.freelist_stats();
+                    eprintln!(
+                        "vpux-dsie:      free-list: recycled ops {} values {} \
+                         (skipped-used {}) pending ops {} values {} arena {} ops / {} values",
+                        fs.recycled_ops,
+                        fs.recycled_values,
+                        fs.skipped_used_results,
+                        fs.pending_ops,
+                        fs.pending_values,
+                        ctx.ops.len(),
+                        ctx.values.len()
+                    );
+                }
                 if std::env::var("ZEOLITE_DSIE_NO_COMPACTION").is_ok() {
                     return;
                 }
@@ -2659,6 +2679,12 @@ fn main() {
                 match e {
                     IEPipelineEntry::Pass(mut p) => {
                         let tp = std::time::Instant::now();
+                        // LEVER 3: advance the recycling fence — slots
+                        // tombstoned by EARLIER members are reusable
+                        // from this member on (within-member reuse
+                        // stays off: the pattern drivers' snapshots
+                        // rely on the append-only discipline)
+                        ctx.recycle_fence();
                         match p.run(&mut ctx, &zeolite::vpux::passes::PassContext::default()) {
                             Ok(()) => {
                                 let ms = tp.elapsed().as_secs_f64() * 1e3;
@@ -3088,6 +3114,7 @@ fn main() {
                     let tp = std::time::Instant::now();
                     let mut nce_pass =
                         zeolite::vpux::conversion::convert_ie_to_vpu_nce::ConvertIEToVPUNCEPass;
+                    ctx.recycle_fence(); // LEVER 3: the between-member recycling fence
                     match nce_pass.run(&mut ctx, &zeolite::vpux::passes::PassContext::default()) {
                         Ok(()) => {
                             nce_ok = true;
@@ -3187,6 +3214,7 @@ fn main() {
                     let mut shave_pass =
                         zeolite::vpux::conversion::convert_layers_to_vpu::ConvertLayers2VPUPass;
                     let mut shave_ok = false;
+                    ctx.recycle_fence(); // LEVER 3: the between-member recycling fence
                     match shave_pass.run(&mut ctx, &zeolite::vpux::passes::PassContext::default()) {
                         Ok(()) => {
                             shave_ok = true;
@@ -3303,6 +3331,7 @@ fn main() {
                     if shave_ok {
                         let tp = std::time::Instant::now();
                         let mut canon = zeolite::vpux::passes::canonicalizer::CanonicalizerPass;
+                        ctx.recycle_fence(); // LEVER 3: the between-member recycling fence
                         match canon.run(&mut ctx, &zeolite::vpux::passes::PassContext::default()) {
                             Ok(()) => println!(
                                 "vpux-dsie: [SHAVE] PASS {:<58} {:>9.1} ms  rss {:>7.0} MB",
@@ -3410,6 +3439,7 @@ fn main() {
                         let mut stopped: Option<usize> = None;
                         for (i, e) in entries.iter_mut().enumerate() {
                             let tp = std::time::Instant::now();
+                            ctx.recycle_fence(); // LEVER 3: the between-member recycling fence
                             match e.run(&mut ctx, &pc) {
                                 Ok(()) => {
                                     println!(
@@ -3578,6 +3608,7 @@ fn main() {
                         if std::env::var("ZEOLITE_DSIE_BUFFERIZE").is_ok() {
                             use zeolite::vpux::backend::lower_vpu2_vpuip::OneShotBufferizeVPU2VPUIPPass;
                             let pre: u32 = census(&ctx).values().sum();
+                            ctx.recycle_fence(); // LEVER 3: the between-member recycling fence
                             match OneShotBufferizeVPU2VPUIPPass.run(&mut ctx, &pc) {
                                 Ok(()) => {
                                     if std::env::var("ZEOLITE_DSIE_QUANT_CENSUS_CLASSES").is_ok() {
@@ -3803,6 +3834,7 @@ fn main() {
                                         .into_iter()
                                         {
                                             let tp = std::time::Instant::now();
+                                            ctx.recycle_fence(); // LEVER 3: the between-member recycling fence
                                             match bpass.run(&mut ctx, &pc) {
                                                 Ok(()) => {
                                                     if std::env::var(
@@ -3851,6 +3883,7 @@ fn main() {
                                                     zeolite::vpux::backend::BackendEntry::Gap(_)
                                                 );
                                                 let tp = std::time::Instant::now();
+                                                ctx.recycle_fence(); // LEVER 3: the between-member recycling fence
                                                 match e.run(&mut ctx, &pc) {
                                                     Ok(()) => {
                                                         let post = census(&ctx);

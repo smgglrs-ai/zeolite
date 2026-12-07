@@ -64,6 +64,18 @@ pub fn run_chain_with_module(name: &str) -> (IrContext, IeModule<'static>) {
 /// stop_before_fwlm: skip the FindWlmEnqueueBarrierWithPages entry of
 /// the tail pipeline (the zdec18 pre/post-FWLM delta probe).
 pub fn run_chain_opt(name: &str, stop_before_fwlm: bool) -> (IrContext, IeModule<'static>) {
+    run_chain_fenced(name, stop_before_fwlm, false)
+}
+
+/// LEVER 3 (the arena free-list): the same chain with the recycling
+/// fence bumped before EVERY member — the vpux-dsie walk's discipline.
+/// The emitted blob must be byte-identical to the unfenced run (the
+/// ds46_freelist_pin gate); `fence: false` is the historical path.
+pub fn run_chain_fenced(
+    name: &str,
+    stop_before_fwlm: bool,
+    fence: bool,
+) -> (IrContext, IeModule<'static>) {
     let dir = corpus_dir().join("corpus");
     let xml = std::fs::read(dir.join(format!("{name}.xml"))).expect("xml");
     let bin = std::fs::read(dir.join(format!("{name}.bin"))).expect("bin");
@@ -138,10 +150,19 @@ pub fn run_chain_opt(name: &str, stop_before_fwlm: bool) -> (IrContext, IeModule
         Box::new(ConvertLayers2VPUPass),
     ];
     for mut s in stages.drain(..) {
+        if fence {
+            ctx.recycle_fence();
+        }
         s.run(&mut ctx, &pc).unwrap();
     }
     for mut e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
+        if fence {
+            ctx.recycle_fence();
+        }
         let _ = e.run(&mut ctx, &pc);
+    }
+    if fence {
+        ctx.recycle_fence();
     }
     OneShotBufferizeVPU2VPUIPPass.run(&mut ctx, &pc).unwrap();
     AddBuffersForNetResultsPass::default()
@@ -153,6 +174,9 @@ pub fn run_chain_opt(name: &str, stop_before_fwlm: bool) -> (IrContext, IeModule
         let mut e = entry;
         if stop_before_fwlm && e.name().contains("FindWlmEnqueueBarrier") {
             continue;
+        }
+        if fence {
+            ctx.recycle_fence();
         }
         if let Err(err) = e.run(&mut ctx, &pc) {
             skipped.push(format!(

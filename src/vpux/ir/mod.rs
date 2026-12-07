@@ -102,6 +102,14 @@ pub struct OpData {
     pub name: OpName,
     pub operands: Vec<ValueId>,
     pub results: Vec<ValueId>,
+    /// MILE-46 lever 3 (the arena free-list): the CREATION ordinal —
+    /// monotone across every op ever created, never reused. OpId slot
+    /// recycling makes `OpId.0` order diverge from creation order; the
+    /// two determinism shims that sort live ops by id (the `value_users`
+    /// helpers) sort by `serial` instead, which is identical to id
+    /// order on an append-only arena and stays creation-ordered under
+    /// recycling.
+    pub serial: u64,
     /// Result types are carried by the ValueData of each result; kept here
     /// only for op construction.
     pub regions: Vec<RegionId>,
@@ -215,6 +223,53 @@ pub struct IrContext {
     // DSGOLDEN RECONCILE: additive field, no existing construction
     // sites outside Default.
     pub(crate) content_key_memo: std::collections::HashMap<OpId, Attribute>,
+    /// MILE-46 LEVER 3 — THE ARENA FREE-LIST (erased-op recycling).
+    /// `erase_op` pushes tombstoned slots here; `create_op` pops them
+    /// for the next op. RECYCLING IS FENCED (see `recycle_epoch`): a
+    /// slot pushed at epoch E is only handed out once the epoch has
+    /// ADVANCED past E — the walk runner bumps the fence between
+    /// members. Within a member the arena behaves exactly append-only,
+    /// which is what every pattern driver's snapshot discipline
+    /// (collect-then-apply with the lazy `block.is_none()` skip)
+    /// requires: a slot reused mid-member would alias a dead op still
+    /// sitting in an in-flight snapshot, and the driver would apply
+    /// patterns to the NEW op at the stale entry — a rewrite the
+    /// append-only semantics (and the pinned goldens) never perform.
+    /// Between members no pass-local state survives, so reuse there is
+    /// invisible by construction. THE PUSH INVARIANT: an op slot (and
+    /// its result value slots) is pushed ONLY when every result's
+    /// use-list is empty — the mlir eraseOp discipline (an op is
+    /// erasable when its results have no uses), which also keeps the
+    /// recycled slots free of stale use entries; ops whose results
+    /// still carry (possibly stale) uses stay corpses for `compact()`.
+    /// `op_free_mask` guards the double-erase hazard (a second
+    /// `erase_op` on the same tombstone must not push the slot twice —
+    /// two live ops on one slot is unrecoverable corruption).
+    /// ZEOLITE_NO_FREELIST=1 disables both directions (the bisect).
+    pub(crate) op_free: Vec<(u32, u64)>,
+    pub(crate) value_free: Vec<(u32, u64)>,
+    pub(crate) op_free_mask: Vec<bool>,
+    /// The recycling fence epoch — bumped by the walk runner between
+    /// members (`recycle_fence`); pushes record it, pops require
+    /// `push_epoch < recycle_epoch`.
+    pub(crate) recycle_epoch: u64,
+    /// The creation ordinal source for `OpData::serial`.
+    pub(crate) create_serial: u64,
+    /// Observability (the walk's stderr free-list line).
+    pub(crate) free_recycled_ops: usize,
+    pub(crate) free_recycled_values: usize,
+    pub(crate) free_skipped_used_results: usize,
+    pub(crate) no_freelist: bool,
+}
+
+/// MILE-46 lever 3: the free-list counters for the walk's stderr line.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FreeListStats {
+    pub recycled_ops: usize,
+    pub recycled_values: usize,
+    pub skipped_used_results: usize,
+    pub pending_ops: usize,
+    pub pending_values: usize,
 }
 
 impl Default for IrContext {
@@ -226,6 +281,15 @@ impl Default for IrContext {
             values: Vec::new(),
             root_op: OpId(0),
             content_key_memo: std::collections::HashMap::new(),
+            op_free: Vec::new(),
+            value_free: Vec::new(),
+            op_free_mask: Vec::new(),
+            recycle_epoch: 0,
+            create_serial: 0,
+            free_recycled_ops: 0,
+            free_recycled_values: 0,
+            free_skipped_used_results: 0,
+            no_freelist: std::env::var("ZEOLITE_NO_FREELIST").is_ok(),
         };
         ctx.root_op = ctx.create_op(OpName::new("builtin", "module"), vec![], vec![]);
         let region = ctx.create_region(Some(ctx.root_op));
@@ -259,21 +323,33 @@ impl IrContext {
         operands: Vec<ValueId>,
         result_types: Vec<NdType>,
     ) -> OpId {
-        let id = OpId(self.ops.len() as u32);
+        // LEVER 3: the creation ordinal (monotone, never recycled) and
+        // the slot acquisition (fresh append, or a fenced free-list pop
+        // that recycles a tombstoned slot from an EARLIER epoch).
+        self.create_serial += 1;
+        let serial = self.create_serial;
+        let id = self.acquire_op_slot();
         let uses: Vec<_> = operands
             .iter()
             .enumerate()
             .map(|(i, &v)| Use { op: id, operand: i })
             .collect();
-        self.ops.push(OpData {
+        let od = OpData {
             name,
             operands,
             results: Vec::with_capacity(result_types.len()),
+            serial,
             regions: Vec::new(),
             block: None,
             attrs: BTreeMap::new(),
             loc: None,
-        });
+        };
+        if id.0 as usize == self.ops.len() {
+            self.ops.push(od);
+            self.op_free_mask.push(false);
+        } else {
+            self.ops[id.0 as usize] = od;
+        }
         // create the result values, wiring use-lists for the operands
         for (i, u) in uses.into_iter().enumerate() {
             let v = self.ops[id.0 as usize].operands[i];
@@ -281,15 +357,98 @@ impl IrContext {
             self.values[v.0 as usize].uses.insert(0, u);
         }
         for (i, ty) in result_types.into_iter().enumerate() {
-            let vid = ValueId(self.values.len() as u32);
-            self.values.push(ValueData {
+            let vid = self.acquire_value_slot();
+            let vd = ValueData {
                 def: ValueDef::OpResult { op: id, index: i },
                 ty,
                 uses: Vec::new(),
-            });
+            };
+            if vid.0 as usize == self.values.len() {
+                self.values.push(vd);
+            } else {
+                self.values[vid.0 as usize] = vd;
+            }
             self.ops[id.0 as usize].results.push(vid);
         }
         id
+    }
+
+    /// LEVER 3: pick the OpData slot for the next op — the arena tail
+    /// (fresh append) or, when the free list's TAIL entry was pushed at
+    /// an earlier epoch (the fence), that recycled slot. The tail-only
+    /// pop keeps eligibility checking O(1): pushes record nondecreasing
+    /// epochs, so the first earlier-epoch entry from the end is the
+    /// last poppable one and everything above it is this-member churn
+    /// that must stay unrecycled.
+    fn acquire_op_slot(&mut self) -> OpId {
+        if !self.no_freelist {
+            let eligible = matches!(
+                self.op_free.last(),
+                Some(&(_, e)) if e < self.recycle_epoch
+            );
+            if eligible {
+                let (slot, _) = *self.op_free.last().unwrap();
+                let idx = slot as usize;
+                if self.op_free_mask.get(idx).copied().unwrap_or(false)
+                    && self.ops[idx].block.is_none()
+                {
+                    self.op_free.pop();
+                    self.op_free_mask[idx] = false;
+                    self.free_recycled_ops += 1;
+                    return OpId(slot);
+                }
+            }
+        }
+        OpId(self.ops.len() as u32)
+    }
+
+    /// LEVER 3: the ValueData slot twin of `acquire_op_slot`, with the
+    /// belt-and-braces use-list re-check at pop time (the push required
+    /// an empty use-list; if anything re-referenced the corpse value
+    /// since — a class no current path exercises — the slot stays
+    /// dead rather than corrupting the new value's bookkeeping).
+    fn acquire_value_slot(&mut self) -> ValueId {
+        if !self.no_freelist {
+            let eligible = matches!(
+                self.value_free.last(),
+                Some(&(_, e)) if e < self.recycle_epoch
+            );
+            if eligible {
+                let (slot, _) = *self.value_free.last().unwrap();
+                let idx = slot as usize;
+                if self.values[idx].uses.is_empty() {
+                    self.value_free.pop();
+                    self.free_recycled_values += 1;
+                    return ValueId(slot);
+                }
+            }
+        }
+        ValueId(self.values.len() as u32)
+    }
+
+    /// LEVER 3: advance the recycling fence — slots pushed at earlier
+    /// epochs become reusable for the member that is about to run. The
+    /// WALK RUNNER calls this between members (the vpux-dsie member
+    /// loops on every leg); direct pass drivers in tests may too.
+    pub fn recycle_fence(&mut self) {
+        self.recycle_epoch += 1;
+    }
+
+    /// LEVER 3: the observability snapshot (the walk's stderr line).
+    pub fn freelist_stats(&self) -> FreeListStats {
+        FreeListStats {
+            recycled_ops: self.free_recycled_ops,
+            recycled_values: self.free_recycled_values,
+            skipped_used_results: self.free_skipped_used_results,
+            pending_ops: self.op_free.len(),
+            pending_values: self.value_free.len(),
+        }
+    }
+
+    /// LEVER 3: the creation ordinal of `op` (the id-order-preserving
+    /// sort key under slot recycling).
+    pub fn op_serial(&self, op: OpId) -> u64 {
+        self.ops[op.0 as usize].serial
     }
 
     pub(crate) fn create_region(&mut self, parent: Option<OpId>) -> RegionId {
@@ -521,6 +680,42 @@ impl IrContext {
         // load-bearing (a detached op's operand/result reads still
         // resolve — see the mile-5 (3) post-mortem in the docs)
         self.ops[op.0 as usize].attrs = Default::default();
+        // LEVER 3 (the arena free-list): push the tombstoned slot for
+        // FENCED recycling — the next member's `create_op` may reuse
+        // it. THE INVARIANT (the mlir eraseOp discipline): the push
+        // happens only when every result's use-list is EMPTY (no live
+        // op — and no use entry at all — references the slot's old
+        // references); an op whose results still carry uses (the
+        // stale-use class) stays a corpse for `compact()`. The
+        // content-key memo entry dies with the slot: a recycled OpId
+        // must not inherit the dead op's cached `content` key. The
+        // op_free_mask guards the double-erase hazard.
+        if !self.no_freelist {
+            let idx = op.0 as usize;
+            if self.op_free_mask.get(idx).copied().unwrap_or(false) {
+                // already freed (a second erase_op on the same
+                // tombstone) — nothing to push
+            } else {
+                let all_unused = self.ops[idx]
+                    .results
+                    .iter()
+                    .all(|&v| self.values[v.0 as usize].uses.is_empty());
+                if all_unused {
+                    let epoch = self.recycle_epoch;
+                    for &v in &self.ops[idx].results {
+                        self.value_free.push((v.0, epoch));
+                    }
+                    self.op_free.push((op.0, epoch));
+                    if self.op_free_mask.len() <= idx {
+                        self.op_free_mask.resize(idx + 1, false);
+                    }
+                    self.op_free_mask[idx] = true;
+                    self.content_key_memo.remove(&op);
+                } else {
+                    self.free_skipped_used_results += 1;
+                }
+            }
+        }
     }
 
     fn erase_region(&mut self, region: RegionId) {
@@ -806,6 +1001,14 @@ impl IrContext {
             }
         }
         self.content_key_memo = new_memo;
+        // LEVER 3: compaction renumbers the arena — every free-list
+        // entry references pre-compaction numbering, so the lists
+        // reset to empty (the corpses they tracked are gone; new
+        // pushes arrive with the new numbering). The mask rebuild is
+        // all-false: nothing is free in the compacted arena.
+        self.op_free.clear();
+        self.value_free.clear();
+        self.op_free_mask = vec![false; self.ops.len()];
         CompactionStats {
             ops_before: n_ops,
             ops_after: live_ops,
@@ -1048,6 +1251,170 @@ mod tests {
 
     fn f16_1d(n: i64) -> NdType {
         NdType::new(Shape(vec![n]), DimsOrder::C, ElemType::F16, MemoryKind::DDR)
+    }
+
+    // LEVER 3 — the arena free-list. The invariant battery: the fence
+    // gate, the used-result skip, the double-erase guard, the compaction
+    // reset, and the serial ordering discipline under reuse.
+
+    #[test]
+    fn freelist_recycles_only_across_the_fence() {
+        let mut ctx = IrContext::default();
+        let mb = ctx.module_block();
+        let (a, b) = {
+            let mut bd = OpBuilder::new(&mut ctx);
+            let a = bd.create(OpName::new("IE", "add"), vec![], vec![f16_1d(4)], mb);
+            let b = bd.create(OpName::new("IE", "add"), vec![], vec![f16_1d(4)], mb);
+            (a, b)
+        };
+        let n_before = ctx.ops.len();
+        ctx.erase_op(a); // results unused -> pushed at epoch 0
+                         // SAME epoch: the fence has not advanced — no pop (the pattern
+                         // drivers' snapshots rely on the append-only discipline)
+        let c = {
+            let mut bd = OpBuilder::new(&mut ctx);
+            bd.create(OpName::new("IE", "add"), vec![], vec![f16_1d(4)], mb)
+        };
+        assert_eq!(ctx.ops.len(), n_before + 1, "no same-epoch recycling");
+        assert_ne!(c, a);
+        // FENCE: the next member may reuse the tombstoned slot
+        ctx.recycle_fence();
+        let d = {
+            let mut bd = OpBuilder::new(&mut ctx);
+            bd.create(OpName::new("IE", "add"), vec![], vec![f16_1d(4)], mb)
+        };
+        assert_eq!(d, a, "the tombstoned slot is recycled after the fence");
+        assert_eq!(ctx.ops.len(), n_before + 1);
+        // the recycled op is a fully new op: live, its own serial
+        assert!(ctx.op(d).block.is_some());
+        assert!(ctx.op_serial(d) > ctx.op_serial(b));
+        assert_eq!(ctx.op(d).name, OpName::new("IE", "add"));
+        assert_eq!(ctx.op(d).results.len(), 1);
+        assert_eq!(
+            ctx.value(ctx.op(d).results[0]).def,
+            ValueDef::OpResult { op: d, index: 0 }
+        );
+        // the value slot is recycled too
+        let fs = ctx.freelist_stats();
+        assert_eq!(fs.recycled_ops, 1);
+        assert_eq!(fs.recycled_values, 1);
+    }
+
+    #[test]
+    fn freelist_skips_ops_with_used_results() {
+        let mut ctx = IrContext::default();
+        let mb = ctx.module_block();
+        let (a, user) = {
+            let mut bd = OpBuilder::new(&mut ctx);
+            let a = bd.create(OpName::new("IE", "add"), vec![], vec![f16_1d(4)], mb);
+            let ra = bd.ctx().op(a).results[0];
+            let user = bd.create(OpName::new("IE", "relu"), vec![ra], vec![f16_1d(4)], mb);
+            (a, user)
+        };
+        let n_before = ctx.ops.len();
+        // erasing an op whose result is USED leaves the whole slot
+        // unpushed (the mlir eraseOp discipline; the use entries would
+        // otherwise claim the slot's next tenant)
+        ctx.erase_op(a);
+        assert_eq!(ctx.freelist_stats().skipped_used_results, 1);
+        assert!(ctx.freelist_stats().pending_ops == 0);
+        ctx.recycle_fence();
+        let _ = {
+            let mut bd = OpBuilder::new(&mut ctx);
+            bd.create(OpName::new("IE", "add"), vec![], vec![f16_1d(4)], mb)
+        };
+        assert_eq!(
+            ctx.ops.len(),
+            n_before + 1,
+            "the used-result slot stays dead"
+        );
+        assert_eq!(ctx.op(user).operands.len(), 1);
+    }
+
+    #[test]
+    fn freelist_double_erase_never_double_pushes() {
+        let mut ctx = IrContext::default();
+        let mb = ctx.module_block();
+        let a = {
+            let mut bd = OpBuilder::new(&mut ctx);
+            bd.create(OpName::new("IE", "add"), vec![], vec![f16_1d(4)], mb)
+        };
+        ctx.erase_op(a);
+        ctx.erase_op(a); // the tombstone re-erase: idempotent
+        assert_eq!(ctx.freelist_stats().pending_ops, 1);
+        ctx.recycle_fence();
+        let b = {
+            let mut bd = OpBuilder::new(&mut ctx);
+            bd.create(OpName::new("IE", "add"), vec![], vec![f16_1d(4)], mb)
+        };
+        assert_eq!(a, b, "exactly one live tenant");
+        let c = {
+            let mut bd = OpBuilder::new(&mut ctx);
+            bd.create(OpName::new("IE", "add"), vec![], vec![f16_1d(4)], mb)
+        };
+        assert_ne!(b, c, "no second handout of the same slot");
+    }
+
+    #[test]
+    fn freelist_compaction_resets_the_lists() {
+        let mut ctx = IrContext::default();
+        let mb = ctx.module_block();
+        let a = {
+            let mut bd = OpBuilder::new(&mut ctx);
+            bd.create(OpName::new("IE", "add"), vec![], vec![f16_1d(4)], mb)
+        };
+        ctx.erase_op(a);
+        assert!(ctx.freelist_stats().pending_ops > 0);
+        ctx.compact();
+        let fs = ctx.freelist_stats();
+        assert_eq!(fs.pending_ops, 0);
+        assert_eq!(fs.pending_values, 0);
+        // post-compact creation appends (renumbered arena, empty lists)
+        ctx.recycle_fence();
+        let b = {
+            let mut bd = OpBuilder::new(&mut ctx);
+            bd.create(OpName::new("IE", "add"), vec![], vec![f16_1d(4)], mb)
+        };
+        assert_eq!(b.0 as usize, ctx.ops.len() - 1);
+    }
+
+    #[test]
+    fn freelist_recycled_slots_never_alias_live_values() {
+        // two live values never share a slot, across any amount of
+        // churn + fenced recycling (the CSE operand-identity contract)
+        let mut ctx = IrContext::default();
+        let mb = ctx.module_block();
+        for round in 0..8 {
+            let mut dead = Vec::new();
+            {
+                let mut bd = OpBuilder::new(&mut ctx);
+                for _ in 0..4 {
+                    let t = bd.create(OpName::new("IE", "add"), vec![], vec![f16_1d(4)], mb);
+                    dead.push(t);
+                }
+            }
+            for (i, t) in dead.iter().enumerate() {
+                if i % 2 == 0 {
+                    ctx.erase_op(*t);
+                }
+            }
+            ctx.recycle_fence();
+            let mut live = Vec::new();
+            {
+                let mut bd = OpBuilder::new(&mut ctx);
+                for _ in 0..2 {
+                    live.push(bd.create(OpName::new("IE", "add"), vec![], vec![f16_1d(4)], mb));
+                }
+            }
+            let mut slots: Vec<usize> = live.iter().map(|&o| o.0 as usize).collect();
+            slots.sort();
+            slots.dedup();
+            assert_eq!(slots.len(), live.len(), "round {round}: no slot aliasing");
+            for &o in &live {
+                assert!(ctx.op(o).block.is_some());
+                assert!(ctx.value(ctx.op(o).results[0]).uses.is_empty());
+            }
+        }
     }
 
     #[test]

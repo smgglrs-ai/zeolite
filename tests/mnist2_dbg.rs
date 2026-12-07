@@ -123,6 +123,7 @@ fn clone_ctx(ctx: &IrContext) -> IrContext {
             name: o.name.clone(),
             operands: o.operands.clone(),
             results: o.results.clone(),
+            serial: o.serial,
             regions: o.regions.clone(),
             block: o.block,
             attrs: o.attrs.clone(),
