@@ -560,6 +560,13 @@ impl IrContext {
         &self.values[id.0 as usize].ty
     }
 
+    /// Retype a value in place (the in-place const-fold composition:
+    /// `cst.transform().X()` retypes the DECLARING const's result —
+    /// Const::ContentAttr folds that reuse the declaration).
+    pub fn set_value_type(&mut self, id: ValueId, ty: NdType) {
+        self.values[id.0 as usize].ty = ty;
+    }
+
     /// mlir::Value::getDefiningOp.
     pub fn defining_op(&self, v: ValueId) -> Option<OpId> {
         match self.values[v.0 as usize].def {

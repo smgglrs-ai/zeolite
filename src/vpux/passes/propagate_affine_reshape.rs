@@ -1456,6 +1456,10 @@ impl RewritePattern for MoveThroughAdd {
         };
         let mut new_ty = rw.ctx.value(ar_input).ty.clone();
         new_ty.elem_type = rw.ctx.value(rw.ctx.op(op).results[0]).ty.elem_type;
+        // :1360-1363 — newOutputType = origOutputType.changeShape: the
+        // ORIGINAL OUTPUT's element type INCLUDING its quant decoration
+        // (the mixed-precision swap's Add prints !qElemType)
+        new_ty.quant = rw.ctx.value(rw.ctx.op(op).results[0]).ty.quant.clone();
         let new_add = clone_layer(rw, op, vec![new_in1, new_in2], new_ty);
         let new_out = rw.ctx.op(new_add).results[0];
         let out_shape = shape_of(rw.ctx, rw.ctx.op(op).results[0]);

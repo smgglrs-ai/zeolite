@@ -2193,6 +2193,27 @@ pub fn print_split(split: &LitSplit) -> String {
                 );
                 continue;
             }
+            if ctx.op(op).name == OpName::new("IE", "ShapeCast") {
+                // the custom assembly (shape_manipulation.td:102-124
+                // IE_ShapeCastOp): {shape = [...]} inputs(%x : ty) -> ty
+                let input = name_of(ctx.op(op).operands[0], &names);
+                let shape = int_array_text(ctx.get_attr(op, "shape_value"));
+                let in_ty = print_type_in(
+                    &ctx.value(ctx.op(op).operands[0]).ty,
+                    &elem_aliases,
+                    &elem_spellings,
+                );
+                let out_ty = print_type_in(
+                    &ctx.value(ctx.op(op).results[0]).ty,
+                    &elem_aliases,
+                    &elem_spellings,
+                );
+                let _ = writeln!(
+                    out,
+                    "  {res}IE.ShapeCast {{shape = {shape}}} inputs({input} : {in_ty}) -> {out_ty}"
+                );
+                continue;
+            }
             let operands: Vec<String> = ctx
                 .op(op)
                 .operands

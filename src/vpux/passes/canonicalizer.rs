@@ -598,6 +598,42 @@ pub(crate) fn try_fold(ctx: &mut IrContext, op: OpId) -> Result<bool, String> {
                 ctx.erase_op(op);
                 return Ok(true);
             }
+            // shape_cast.cpp:60-70 — the const arm: the cast folds into
+            // the const with a #const.Reshape transform appended
+            // (transform().reshape(output shape) — the same ContentAttr
+            // fold the ReshapeOp const arm uses). A declaring const
+            // whose ONLY use is this cast takes the fold IN PLACE —
+            // retyped, transform appended, at its ORIGINAL position
+            // (the reference's own AddToCloseToAdd output keeps the
+            // const above the ops the pattern created). The per-axis
+            // non-NHWC decline is corpus-absent (recorded).
+            let out_ty = ctx.value(results[0]).ty.clone();
+            let single_use_decl = ctx
+                .defining_op(input)
+                .filter(|&d| ctx.op(d).name == OpName::new("const", "Declare"))
+                .filter(|_| {
+                    let uses = ctx.value(input).uses.clone();
+                    uses.len() == 1 && uses[0].op == op
+                });
+            if let Some(def) = single_use_decl {
+                let shape_text = out_ty
+                    .shape
+                    .raw()
+                    .iter()
+                    .map(|d| d.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                stamp_const_transform(ctx, def, def, format!("#const.Reshape<[{shape_text}]>"));
+                ctx.set_value_type(ctx.op(def).results[0], out_ty);
+                ctx.replace_all_uses_with(results[0], input);
+                ctx.erase_op(op);
+                return Ok(true);
+            }
+            if let Some(folded) = fold_const_declare(ctx, op, out_ty, "reshape") {
+                ctx.replace_all_uses_with(results[0], folded);
+                ctx.erase_op(op);
+                return Ok(true);
+            }
             Ok(false)
         }
         // VPU/IR/ops/shape_cast.cpp:288-294 VPU::ShapeCastOp::fold —
