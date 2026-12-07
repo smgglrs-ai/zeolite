@@ -264,12 +264,18 @@ fn create_vpu_affine_reshape(
         dim_mapping,
     )
     .expect("VPU::AffineReshapeOp::create: no inferable output layout");
-    let out_ty = NdType::new(
-        Shape(out_shape.to_vec()),
-        out_order,
-        in_ty.elem_type,
-        in_ty.mem_kind,
-    );
+    let out_ty = NdType {
+        shape: Shape(out_shape.to_vec()),
+        order: out_order,
+        strides: None,
+        // changeTypeComponents (affine_reshape.cpp:112-116): the
+        // element type — incl. the quant decoration — comes from the
+        // INPUT verbatim (inferElemType's non-quantized arm); the
+        // weights' !quant.quantile type must survive the 2D->4D
+        // reshape or the DPU serializer cannot derive the
+        // palletization LUT (the (j.50) gate_up pallet loss)
+        ..in_ty.clone()
+    };
     let op = crate::vpux::ir::create_op_at(
         ctx,
         OpName::new("VPU", "AffineReshape"),

@@ -279,12 +279,15 @@ fn make_tile(
     for (d, &s) in sizes.iter().enumerate() {
         tile_shape[d] = s;
     }
-    let tile_ty = crate::vpux::ir::types::NdType::new(
-        crate::vpux::ir::types::Shape(tile_shape),
-        orig_ty.order,
-        orig_ty.elem_type,
-        orig_ty.mem_kind,
-    );
+    let tile_ty = crate::vpux::ir::types::NdType {
+        shape: crate::vpux::ir::types::Shape(tile_shape),
+        strides: None,
+        // SliceOp::inferReturnTypes (slice.cpp:61-88) — the tile type
+        // is the INPUT type changeShape'd: order/mem/elem — incl. the
+        // quant decoration — VERBATIM (the (j.50) gate_up pallet loss:
+        // the K-split weight tiles dropped !quant.quantile here)
+        ..orig_ty.clone()
+    };
     let loc = ctx.op(op).loc.clone().unwrap_or_default();
     let slice = crate::vpux::ir::create_op_at(
         ctx,
@@ -419,12 +422,13 @@ pub fn apply_tiling(
         let operands = operand_tiles(ctx, tile)?;
         let mut tile_shape = out_shape.clone();
         tile_shape[dim] = tile.shape[dim];
-        let tile_ty = crate::vpux::ir::types::NdType::new(
-            crate::vpux::ir::types::Shape(tile_shape),
-            out_ty.order,
-            out_ty.elem_type,
-            out_ty.mem_kind,
-        );
+        let tile_ty = crate::vpux::ir::types::NdType {
+            shape: crate::vpux::ir::types::Shape(tile_shape),
+            strides: None,
+            // the tiled op clone keeps the output type's components
+            // verbatim (the quant decoration included)
+            ..out_ty.clone()
+        };
         let loc = ctx.op(op).loc.clone().unwrap_or_default();
         let clone = crate::vpux::ir::create_op_at(
             ctx,

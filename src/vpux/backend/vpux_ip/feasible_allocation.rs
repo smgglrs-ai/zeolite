@@ -162,8 +162,14 @@ fn exec_layer_op(ctx: &IrContext, exec: OpId) -> Option<OpId> {
         n.dialect == "VPUIP"
             && (matches!(
                 n.op.as_str(),
-                "NNDMA" | "PermuteDMA" | "GatherDMA" | "ConvertDMA" | "SyncDMA" | "PerAxisTileDMA" | "ReadOnlyDMA"
-                | "PerAxisTileDMA"
+                "NNDMA"
+                    | "PermuteDMA"
+                    | "GatherDMA"
+                    | "ConvertDMA"
+                    | "SyncDMA"
+                    | "PerAxisTileDMA"
+                    | "ReadOnlyDMA"
+                    | "PerAxisTileDMA"
             ) || n.op == "SW.Kernel"
                 || n.op == "NCEClusterTask")
     })
@@ -176,7 +182,13 @@ fn exec_dma_op(ctx: &IrContext, exec: OpId) -> Option<OpId> {
     if n.dialect == "VPUIP"
         && matches!(
             n.op.as_str(),
-            "NNDMA" | "PermuteDMA" | "GatherDMA" | "ConvertDMA" | "SyncDMA" | "PerAxisTileDMA" | "ReadOnlyDMA"
+            "NNDMA"
+                | "PermuteDMA"
+                | "GatherDMA"
+                | "ConvertDMA"
+                | "SyncDMA"
+                | "PerAxisTileDMA"
+                | "ReadOnlyDMA"
                 | "PerAxisTileDMA"
         )
     {

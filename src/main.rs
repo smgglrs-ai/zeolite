@@ -2353,6 +2353,57 @@ fn main() {
                 }
                 counts
             }
+            // MILE-45: the per-class quantile-const tally (the gate_up
+            // pallet-loss locator — which weight class carries the
+            // quantile type at each member boundary)
+            fn quant_class_census(ctx: &zeolite::vpux::ir::IrContext) -> String {
+                use std::fmt::Write as _;
+                let mut classes: std::collections::BTreeMap<String, usize> =
+                    std::collections::BTreeMap::new();
+                for &o in ctx.walk_block(ctx.module_block()).iter() {
+                    let od = ctx.op(o);
+                    if od.name.dialect != "const" || od.name.op != "Declare" {
+                        continue;
+                    }
+                    let Some(q) = ctx.value(od.results[0]).ty.quant.as_ref() else {
+                        continue;
+                    };
+                    if !matches!(
+                        q.storage(),
+                        zeolite::vpux::ir::types::QuantStorage::Quantile(_)
+                    ) {
+                        continue;
+                    }
+                    let loc = od.loc.clone().unwrap_or_default();
+                    let class = if loc.contains("gate_proj") {
+                        "gate_proj"
+                    } else if loc.contains("up_proj") {
+                        "up_proj"
+                    } else if loc.contains("down_proj") {
+                        "down_proj"
+                    } else if loc.contains("q_proj") {
+                        "q_proj"
+                    } else if loc.contains("k_proj") {
+                        "k_proj"
+                    } else if loc.contains("v_proj") {
+                        "v_proj"
+                    } else if loc.contains("o_proj") {
+                        "o_proj"
+                    } else if loc.contains("lm_head") {
+                        "lm_head"
+                    } else if loc.contains("embed") {
+                        "embed"
+                    } else {
+                        "other"
+                    };
+                    *classes.entry(class.to_string()).or_default() += 1;
+                }
+                let mut line = String::new();
+                for (k, v) in &classes {
+                    let _ = write!(line, " {k}={v}");
+                }
+                line
+            }
             // MILE-36: the net-func block for the FA-entry exec-table
             // dump (feasible_allocation.rs net_func_block's shape —
             // the block with the allocs + execs).
@@ -3307,6 +3358,14 @@ fn main() {
                                             "vpux-dsie: quantcensus[DHW{i:>3}] {}: {n_quant} quant values",
                                             e.name()
                                         );
+                                        if std::env::var("ZEOLITE_DSIE_QUANT_CENSUS_CLASSES")
+                                            .is_ok()
+                                        {
+                                            println!(
+                                                "vpux-dsie: quantclass[DHW{i:>3}]{}",
+                                                quant_class_census(&ctx)
+                                            );
+                                        }
                                     }
                                 }
                                 Err(err) => {
@@ -3443,6 +3502,12 @@ fn main() {
                             let pre: u32 = census(&ctx).values().sum();
                             match OneShotBufferizeVPU2VPUIPPass.run(&mut ctx, &pc) {
                                 Ok(()) => {
+                                    if std::env::var("ZEOLITE_DSIE_QUANT_CENSUS_CLASSES").is_ok() {
+                                        println!(
+                                            "vpux-dsie: quantclass[BUF]{}",
+                                            quant_class_census(&ctx)
+                                        );
+                                    }
                                     let exit = census(&ctx);
                                     let total: u32 = exit.values().sum();
                                     println!(
@@ -3662,6 +3727,16 @@ fn main() {
                                             let tp = std::time::Instant::now();
                                             match bpass.run(&mut ctx, &pc) {
                                                 Ok(()) => {
+                                                    if std::env::var(
+                                                        "ZEOLITE_DSIE_QUANT_CENSUS_CLASSES",
+                                                    )
+                                                    .is_ok()
+                                                    {
+                                                        println!(
+                                                            "vpux-dsie: quantclass[BE-{step}]{}",
+                                                            quant_class_census(&ctx)
+                                                        );
+                                                    }
                                                     let post = census(&ctx);
                                                     let total: u32 = post.values().sum();
                                                     println!(
@@ -3820,6 +3895,16 @@ fn main() {
                                                             println!(
                                                                 "vpux-dsie: quantcensus[{i:>3}] {name}: {n_quant} quant values"
                                                             );
+                                                            if std::env::var(
+                                                                "ZEOLITE_DSIE_QUANT_CENSUS_CLASSES",
+                                                            )
+                                                            .is_ok()
+                                                            {
+                                                                println!(
+                                                                    "vpux-dsie: quantclass[BT{i:>3}]{}",
+                                                                    quant_class_census(&ctx)
+                                                                );
+                                                            }
                                                         }
                                                         if bt_census == Some(i) {
                                                             let mut rows: Vec<(String, u32)> =

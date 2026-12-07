@@ -32,5 +32,8 @@ fn layer27_v_before_q() {
     // the reference's layer-27 network-result boundary order
     let q27 = pos("layers.27.self_attn.q_proj");
     let v27 = pos("layers.27.self_attn.v_proj");
-    assert!(v27 < q27, "layer-27 v_proj must precede q_proj after the get_ordered_ops sort (got v@{v27} q@{q27})");
+    assert!(
+        v27 < q27,
+        "layer-27 v_proj must precede q_proj after the get_ordered_ops sort (got v@{v27} q@{q27})"
+    );
 }

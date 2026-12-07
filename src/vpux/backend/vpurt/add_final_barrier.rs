@@ -43,7 +43,12 @@ fn task_executor_kind(ctx: &IrContext, task: OpId) -> Result<&'static str, PassE
         "NCEClusterTask" => Ok("DPU"),
         op if matches!(
             op,
-            "NNDMA" | "PermuteDMA" | "GatherDMA" | "ConvertDMA" | "SyncDMA" | "FetchDMA"
+            "NNDMA"
+                | "PermuteDMA"
+                | "GatherDMA"
+                | "ConvertDMA"
+                | "SyncDMA"
+                | "FetchDMA"
                 | "PerAxisTileDMA"
         ) =>
         {

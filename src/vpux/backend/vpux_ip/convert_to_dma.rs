@@ -389,12 +389,7 @@ fn is_legal_and_beneficial(ctx: &IrContext, op: OpId) -> Result<bool, PassError>
             // :854-866 — the rank gate
             let d = ctx.op(op);
             let in_rank = ctx.value(d.operands[0]).ty.shape.raw().len();
-            let out_rank = ctx
-                .value(d.results[0])
-                .ty
-                .shape
-                .raw()
-                .len();
+            let out_rank = ctx.value(d.results[0]).ty.shape.raw().len();
             return Ok(in_rank == out_rank);
         }
         return Ok(false);
@@ -487,25 +482,23 @@ fn convert_tile_sw_kernel(ctx: &mut IrContext, op: OpId) {
     // calculateRequiredCMX (:830-839)
     let alloc_size = |ty: &crate::vpux::ir::types::NdType| -> i64 {
         let elem_bytes = match ty.elem_type {
-            crate::vpux::ir::types::ElemType::F16
-            | crate::vpux::ir::types::ElemType::BF16 => 2,
+            crate::vpux::ir::types::ElemType::F16 | crate::vpux::ir::types::ElemType::BF16 => 2,
             crate::vpux::ir::types::ElemType::F32 => 4,
             _ => 1,
         };
         ty.shape.raw().iter().product::<i64>() * elem_bytes
     };
-    let required_cmx = |in_t: &crate::vpux::ir::types::NdType,
-                        out_t: &crate::vpux::ir::types::NdType|
-     -> i64 {
-        let mut b = 0;
-        if in_t.mem_kind == crate::vpux::ir::types::MemoryKind::CMX_NN {
-            b += alloc_size(in_t);
-        }
-        if out_t.mem_kind == crate::vpux::ir::types::MemoryKind::CMX_NN {
-            b += alloc_size(out_t);
-        }
-        b
-    };
+    let required_cmx =
+        |in_t: &crate::vpux::ir::types::NdType, out_t: &crate::vpux::ir::types::NdType| -> i64 {
+            let mut b = 0;
+            if in_t.mem_kind == crate::vpux::ir::types::MemoryKind::CMX_NN {
+                b += alloc_size(in_t);
+            }
+            if out_t.mem_kind == crate::vpux::ir::types::MemoryKind::CMX_NN {
+                b += alloc_size(out_t);
+            }
+            b
+        };
 
     // :918-963 — the DMA chain
     let mut last_result = d.operands[0];
