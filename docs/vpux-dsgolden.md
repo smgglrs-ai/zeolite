@@ -5701,3 +5701,137 @@ reference tree probes through mem-gate.sh; nothing over 10 MB in
 ZEOLITE_DEBUG_CVTD (the view-like census at BT54-entry),
 ZEOLITE_DEBUG_DPUSKIP (the emitter's skipped-NCE-task census),
 ZEOLITE_DEBUG_BMM (the 5-d task frames).
+
+### (j.49) MILE-44 — THE ROTATION ROOT FIXED (the forced scale arm of decompose-attention: the scale_query Multiply inserted AFTER ITS OPERAND'S PRODUCER — 237 → 15 kind-sequence mismatches, all 26 mid-layers EXACT) + THE WEIGHT-TABLE PALLETIZATION LUT LANDED (wt_plt_cfg + pallet[8] matching the golden in EVERY dpu record — the quant decoration preserved through changeMemSpace and the ungroup component types) + the cost-vector apply ARMED under the positional kind guard
+
+**The mission**: the (j.48) ladder — (1) the unrolled tasks'
+address words, (2) the rotation check + the cost-vector apply,
+(3) THE GATE, (4) no-regression.
+
+**(0) THE EMPIRICAL DECOMPOSITION — the record-level dpu differ**
+(scripts/ds44-dpu-record-diff.py, NEW: the 352/224-B record split
+of task.dpu.invariant/variant with the VpuDPUInvariant/
+VpuDPUVariant field map). The (j.48) hypothesis ("the unrolled
+tasks' address words") was WRONG at its root claim: **5674 of 5675
+invariant records differ** — three distinct classes, none of them
+the unroll:
+- **THE PALLET CLASS** (every quantile-weights task): the pallet[8]
+  words ZERO in ours vs the golden's 16-entry f16 LUT
+  ({0,1,2,3,4,5,6,7,−8..−1} = the type-shifted table at zp=0), +
+  wt_plt_cfg 0 vs 3 (FOUR_BIT_PLT, kernel_pad_cfg bits 13-14);
+- **THE PLACEMENT CLASS**: act_offset[0..4]/odu_ac_base shifted by
+  constant deltas (the whole CMX layout displaced), the barrier
+  masks at different ids, the variant chain words (var_cfg/
+  dpu_cfg) at different WLM slot addresses;
+- **THE ORDER CLASS**: the record 15-25 zone shows task-order
+  rotation (the scheduler output — the unit-cost timing model).
+
+**(1) THE PALLET — configurePalletization translated into the DPU
+serializer** (expand_dpu_config_invariant_idu.cpp:60-91 + lower_to_
+registers.hpp:278-331): the weights' `!quant.quantile<ui4:f16,
+{...}>` storage sets the pallet mode (the bitwidth map {1:ONE_BIT,
+2:TWO_BIT, 4:FOUR_BIT}) and the 16 LUT entries land in pallet[8]
+as f16 pairs (plt_idx_{2k} = the LOW half — pinned on the golden's
+record 0; the generic round-to-nearest converter for the negative
+entries). DpuConvSpec gains `pallet: Option<(u32, [f64; 16])>`
+(Copy-preserving); 16 constructor sites updated; the unit test
+pinned to the golden's record-0 words.
+**THE TWO QUANT DROPPERS** (the LUT never reached the emitter —
+ZEOLITE_DEBUG_PALLET: `elem I4 quant NO-QUANT`):
+- **AdjustMemorySpace's `with_mem_kind`** rebuilt the type via
+  NdType::new — quant ERASED on every one of the +21757 CMX
+  Copies; changeMemSpace preserves the element type VERBATIM;
+- **ungroup_sparse_buffers' `component_type`** forced quant:None —
+  the reference's individualResultTypes carry the data field's
+  element type verbatim (ungroup_sparse_buffers.cpp:58-66).
+RESULT: 2632 tasks carry the quantile[4]x16 LUT; **wt_plt_cfg +
+pallet[8] match the golden in every record** (the record diff's
+remaining deltas are the pure ADDRESS/BARRIER class).
+
+**(2) THE ROTATION — the forced scale arm (:451-481), root-caused
+with the reference's own tree probe.** The fresh ds44-tree
+file-tree probe (scripts/ds37-tree-probe.sh, the reorder-family
+filter) + the bisect instrument (scripts/ds44-rotation-bisect.py,
+NEW — the result-SSA-anchored, const/view-excluding probe; the
+naive line probes were operand-polluted and produced THREE false
+attributions en route: the bufferization, WrapIntoAsyncRegions,
+AdjustMemorySpace) pin the flip EXACTLY at the decompose-attention
+boundary (2_0_decompose-attention → 3_cse.mlir): the reference's
+scale_query Multiply sits between the q-rope Add and the k_proj
+chain (3_cse.mlir:1300 — IE.Multiply(rope_add, scale_const)).
+THE MECHANISM (decompose_attention.cpp:451-481): NPU40XX runs
+with **forceScaleOnResult = TRUE** (forceAttentionDecomposition =
+true, dialect_pipeline_strategy.cpp:47/:69 — "NPU40XX has no
+native SDPA execution, so every Attention op is decomposed"; our
+old comment claimed false — THE BUG), so the early OnQuery/OnKey
+block is SKIPPED and the operand scale is inserted **AFTER THE
+OPERAND'S PRODUCER when batched** (:464-476 — "insert after the
+producer so FuseScale folds it in", qBatch > 1) after the
+QK-MatMul re-derivation (:455-462 — willUnrollPerHead =
+isGroupedMatMulBeneficial, seqMisaligned, groupedHeadAligned/16).
+TRANSLATED 1:1 (decompose_attention.rs). RESULT: **237 → 15
+kind-sequence mismatches** — all 26 mid-layers EXACT position-for-
+position; the residue = layer-0's mask-broadcast class (position
+102: ours a SHAVE broadcast_rhs exec where the reference carries a
+DMA(781)) + the layer-27 boundary order (the LAST layer's
+past-KV-value block hoisted before k_proj in the reference — the
+network-result boundary effect; positions 15036-15055).
+**THE COST-VECTOR APPLY ARMED** (calculate_async_region_cycle_
+cost.rs): the DS36 16,729-row vector now applies under the
+POSITIONAL KIND-SEQUENCE guard (count + executor kind per
+position; the loc columns are diagnostics-only per (j.41)) — the
+15 residual mismatches keep it OFF (ZEOLITE_DEBUG_COSTVEC prints
+the decline), exactly the (j.41) discipline: no attr is stamped
+until the order converges.
+
+**THE LEDGER, before → after**:
+
+| row | ds43 | ds44 | reference |
+|---|---|---|---|
+| blob bytes | 1530531104 | **1530512800** | 1530478744 |
+| blob gap | +52360 (+0.0034%) | **+34056 (+0.0022%)** | — |
+| DIFF sections | 21 | 21 | — |
+| FA kind-seq mismatches | 237 | **15** | 0 |
+| dpu pallet words | zero vs LUT | **MATCH (every record)** | — |
+| dpu wt_plt_cfg | 0 vs 3 | **MATCH** | — |
+| task.dma.0.0 | +12320 | +9184 | — |
+| task.dma.0.1 | +6048 | +2912 | — |
+| buffer.Constant | +15360 | **+4096** | — |
+| program.workItem | −2944 | −2496 | — |
+| dpu invariant/variant | size-exact, content diff | size-exact, **pallet+wt_plt_cfg MATCH**, address/barrier class | — |
+
+**THE DIFF STATE**: `vpux-diff` **NOT IDENTICAL** — 1530512800 vs
+1530478744 B, first divergence at offset 353, **21 DIFF sections**
+(docs/data/census/ds44-blob-diff.txt). THE PRECISE REMAINDER (the
+next-mile ladder):
+1. **THE 15 RESIDUAL KIND MISMATCHES** — layer-0's mask-broadcast
+   class (the broadcast_rhs SHAVE vs the reference's DMA(781)) +
+   the layer-27 network-result boundary order (the past-KV-value
+   block before k_proj) — the cost-vector apply's last blocker;
+2. **THE PLACEMENT CASCADE** — with the costs applied, the
+   scheduler should converge the CMX addresses (act_offset/
+   odu_ac_base), the barrier ids, the variant chain words and the
+   record order (the zdec13-proven scheduler translation);
+3. the DMA/barrier/workItem/Constant/shave section-size residuals
+   (Constant +4096, workItem −2496 — the view-world compositions
+   re-measured after (2)).
+
+**GATES**: cargo test --release **1316/0** (the five corpus byte
+gates GREEN throughout — the corpus entries are qBatch=1, the
+forced arm's setInsertionPoint(qkMatMul) fallback keeps the
+multiply at the matmul position, byte-identical; +1 pallet unit
+test); the ds_shave_exit_gate --ignored PASS 376 s (the six census
+gates + THE BLOB re-pinned 1530512800 + the 21-section ledger);
+the walk DETERMINISTIC (two independent full walks byte-identical);
+`zeolite blob` sha256 795525b2…c96 EXACT (twice, fresh paths); fmt
+clean; goldens + corpus read-only; every cargo through
+build-sem.sh, every walk/diff/probe through heavy-run.sh; the
+reference tree probe under mem-gate; nothing over 10 MB in /tmp
+(the 22 GB ds44-tree probe under refdump — pruned after the
+bisect). DEBUG SURFACE (emission-neutral, env-gated):
+ZEOLITE_DEBUG_PALLET (the task-weights quant census + producer
+chain), ZEOLITE_DSIE_QUANT_CENSUS (the per-member quant-value
+census over the DefaultHW + backend tails), ZEOLITE_DEBUG_COSTVEC
+(the cost-decline diagnostics), the BT IR dump's quant column.
+TOOLS (committed): scripts/ds44-dpu-record-diff.py,
+scripts/ds44-kind-seq-check.py, scripts/ds44-rotation-bisect.py.

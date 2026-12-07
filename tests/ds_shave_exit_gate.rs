@@ -564,19 +564,19 @@ fn shave_exit_census_gate() {
     // standalone (the section-level ledger is the deliverable; the
     // committed docs/data/census/ds41-blob-diff.txt is the full form)
     assert!(
-        stdout2.contains("BLOB EMITTED 1530531104 bytes"),
-        "the LLM blob emission changed — expected 1530531104 bytes (the \
-         recorded mile-43 state: the TileActShaveKernelTask ALIGNED \
-         fillDividedTiles arm (core/tiling.cpp:99-111 — the K-half \
-         class: the LLM Swish/Multiply [1,1,1,8960] f16 into two \
-         [1,4480] halves, the rotary sin/cos pair into two [1,1,1,64] \
-         halves) + the WrapIntoAsyncRegions executor-attr fidelity \
-         (dialect.cpp:80 'VPUIP.executor' + getTaskOpExecutor kind \
-         derivation, ops_interfaces.cpp:313-321) landed: the FA-entry \
-         exec-kind ledger is EXACT (DMA 10759 = 10759, DPU 5619 = 5619, \
-         SHAVE 351 vs 350), the op-line ConcatView ledger 757 = 757 \
-         EXACT, the OptimizeCopies-exit census SubView 9906 = 9906 and \
-         ConcatView 535 = 535 — see (j.46))"
+        stdout2.contains("BLOB EMITTED 1530512800 bytes"),
+        "the LLM blob emission changed — expected 1530512800 bytes (the \
+         recorded mile-44 state: the rotary ROTATION ROOT fixed (the \
+         forced scale arm of IE.decompose-attention :451-481 — the \
+         scale_query Multiply inserted AFTER ITS OPERAND'S PRODUCER \
+         when qBatch>1, forceScaleOnResult=true on NPU40XX) + the \
+         weight-table PALLETIZATION LUT landed (wt_plt_cfg + \
+         pallet[8] from the weights' !quant.quantile type — the \
+         quant decoration preserved through AdjustMemorySpace's \
+         changeMemSpace and the ungroup component types): the FA-entry \
+         kind-sequence 237 -> 15 mismatches (all 26 mid-layers EXACT), \
+         the dpu sections' pallet words matching the golden in every \
+         record — see (j.49))"
     );
     // MILE-30: perf.metrics is now PINNED from the reference probe
     // (the golden blob's own perf.metrics section — the VPUNN honest
@@ -605,7 +605,7 @@ fn shave_exit_census_gate() {
          (docs/data/census/ds43-blob-diff.txt)"
     );
     assert!(
-        stdout3.contains("a=1530531104 bytes b=1530478744 bytes"),
+        stdout3.contains("a=1530512800 bytes b=1530478744 bytes"),
         "the blob diff byte counts changed"
     );
     // MILE-30: perf.metrics FLIPPED to OK (the pinned reference-session
@@ -621,6 +621,19 @@ fn shave_exit_census_gate() {
         .lines()
         .filter(|l| l.contains("] ") && l.contains(" DIFF "))
         .count();
+    // MILE-44 RE-PIN: the blob 1530531104 -> 1530512800 (the rotary
+    // ROTATION ROOT fixed — the forced scale arm of decompose-attention
+    // inserts the scale_query Multiply after its operand's producer
+    // (qBatch>1, forceScaleOnResult=true on NPU40XX, :451-481): the
+    // FA-entry kind-sequence 237 -> 15 mismatches, all 26 mid-layers
+    // EXACT; THE PALLETIZATION LUT landed — the quant decoration
+    // preserved through AdjustMemorySpace's changeMemSpace +
+    // ungroup_sparse_buffers' component types, wt_plt_cfg + pallet[8]
+    // matching the golden in every dpu record, 2632 tasks carrying the
+    // quantile[4]x16 LUT) — the dpu sections' remaining deltas are the
+    // pure ADDRESS/BARRIER class (the placement cascade — the
+    // cost-vector apply, still gated by the 15 residual kind
+    // mismatches); see docs/data/census/ds44-blob-diff.txt + (j.49)
     // MILE-43 RE-PIN: the blob 1530497120 -> 1530531104 (the
     // view→declaration world: BreakDataFlow + ConvertAllocations-
     // ToDeclarations + ConvertFuncArgsToDeclarations + ConvertView-
@@ -648,10 +661,10 @@ fn shave_exit_census_gate() {
     assert_eq!(
         diff_sections, 21,
         "the staged-diff section ledger changed — expected 21 diverging \
-         sections of 158 (docs/data/census/ds43-blob-diff.txt; the \
-         mile-43 state: the view→declaration world landed and the dpu \
-         sections are size-exact); an owner closed or a new divergence \
-         opened"
+         sections of 158 (docs/data/census/ds44-blob-diff.txt; the \
+         mile-44 state: the rotation root fixed + the palletization LUT \
+         landed, the dpu sections' pallet words matching); an owner \
+         closed or a new divergence opened"
     );
     // the gate's blob is a fresh-path artifact — clean it up (the
     // refdump cache keeps the recorded ds29-llm.blob)
