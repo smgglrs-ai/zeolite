@@ -199,7 +199,7 @@ mod tests {
         // re-emit byte-identically through the 1:1 reader -> writer chain.
         // This proves the emit substrate reproduces the real compiler's
         // ELF container exactly — the contract the backend waves build on.
-        let blob = std::fs::read("model.blob").expect("model.blob fixture");
+        let blob = std::fs::read("tests/data/golden-conv.blob").expect("model.blob fixture");
         let out = roundtrip_emit(&blob).expect("roundtrip");
         assert_eq!(blob, out, "golden blob round-trip must be byte-identical");
     }
