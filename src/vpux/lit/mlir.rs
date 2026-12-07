@@ -1173,7 +1173,9 @@ fn parse_space_form_op(
         .split_once('.')
         .ok_or_else(|| LitError::Malformed(format!("op name: {name_str}")))?;
     // the rider: everything after the name up to the top-level ':'
-    // (a ':' inside <>/[]/()/{} does not end it)
+    // (a ':' inside <>/[]/()/{} does not end it) — or, when there is
+    // no ':', up to the top-level '->' (`VPU.StorageElementTable
+    // {attrs} -> ty` — the rider is the attr dict)
     let after_name = &rest[rest.find(name_str).unwrap() + name_str.len()..];
     let mut depth = 0i32;
     let mut prev = '\0';
@@ -1187,14 +1189,27 @@ fn parse_space_form_op(
                 colon = Some(i);
                 break;
             }
+            '-' if depth == 0 && after_name[i..].starts_with("->") => {
+                colon = Some(i);
+                break;
+            }
             _ => {}
         }
         prev = ch;
     }
-    let (rider, sig) = match colon {
-        Some(i) => (after_name[..i].trim(), after_name[i + 1..].trim()),
-        None => (after_name.trim(), ""),
+    let (rider, sig, arrow_split) = match colon {
+        Some(i) => {
+            let arrow = after_name[i..].starts_with("->");
+            (after_name[..i].trim(), after_name[i..].trim(), arrow)
+        }
+        None => (after_name.trim(), "", false),
     };
+    // strip the separator the colon-scan split on (':' or '->')
+    let sig = sig
+        .strip_prefix("->")
+        .or_else(|| sig.strip_prefix(':'))
+        .unwrap_or(sig)
+        .trim();
     // result type: `X to Y` takes Y; a plain type is the result; no
     // sig = no results
     let res_ty = if sig.is_empty() {
@@ -1240,7 +1255,14 @@ fn parse_space_form_op(
         );
     }
     if !sig.is_empty() {
-        ctx.set_attr(created, "lit_sig", Attribute::Opaque(sig.to_string()));
+        // the print re-emits the ORIGINAL separator ('->' for the
+        // StorageElementTable-class forms, ':' otherwise)
+        let sep = if arrow_split { "->" } else { ":" };
+        ctx.set_attr(
+            created,
+            "lit_sig",
+            Attribute::Opaque(format!("{sep} {sig}")),
+        );
     }
     if let Some(r) = results {
         let vid = ctx.op(created).results[0];
@@ -2850,7 +2872,7 @@ pub fn print_split(split: &LitSplit) -> String {
             // : ty to ty`, `VPU.Empty : ty`)
             if let Some(Attribute::Opaque(rider)) = ctx.get_attr(op, "lit_rider") {
                 let sig = match ctx.get_attr(op, "lit_sig") {
-                    Some(Attribute::Opaque(s)) => format!(" : {s}"),
+                    Some(Attribute::Opaque(s)) => format!(" {s}"),
                     _ => String::new(),
                 };
                 // the rider's SSA references renumber (MLIR printer

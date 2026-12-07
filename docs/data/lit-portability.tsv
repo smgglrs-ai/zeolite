@@ -5,7 +5,7 @@ NPU/conversion/passes/AddELFRelocations	15	0	13	2	top-level formx13
 NPU/conversion/passes/Hostcode2Bytecode	70	3	50	17	region opx7, top-level formx11, typex32
 NPU/conversion/passes/IE2VPU	284	190	87	7	alias formx1, const content formx38, const tailx2
 NPU/conversion/passes/ShaveCodeGen	198	0	198	0	region opx44, top-level formx152, typex2
-NPU/conversion/passes/VPU2VPUIP	255	117	126	12	dense storage for elem type U32x1, dimx1, element typex2
+NPU/conversion/passes/VPU2VPUIP	255	118	126	11	dense storage for elem type U32x1, dimx1, element typex2
 NPU/conversion/passes/VPUASM2NPUReg40XX	22	0	22	0	top-level formx22
 NPU/conversion/passes/VPUASM2NPUReg50XX	21	0	21	0	top-level formx21
 NPU/conversion/passes/VPUASM2NPUReg60xx	14	0	14	0	top-level formx14
@@ -35,22 +35,22 @@ NPU/dialect/NPUReg40XX	10	0	10	0	top-level formx10
 NPU/dialect/NPUReg60XX	5	0	4	1	top-level formx4
 NPU/dialect/Shave/ops	7	0	7	0	region opx4, typex3
 NPU/dialect/Shave/passes	50	0	31	19	multiple resultsx3, top-level formx28
-NPU/dialect/VPU/ops	155	79	61	15	alias formx10, const content formx1, dense storage for elem type I1x3
-NPU/dialect/VPU/passes	3552	1707	1616	229	alias formx85, const content formx20, dense storage for elem type I4x9
+NPU/dialect/VPU/ops	155	80	61	14	alias formx10, const content formx1, dense storage for elem type I1x3
+NPU/dialect/VPU/passes	3552	1712	1617	223	alias formx85, const content formx20, dense storage for elem type I4x9
 NPU/dialect/VPU/passes/init_compiler	1	0	0	1	
 NPU/dialect/VPU/pipelines	382	318	55	9	element-type alias !DistributedTensor0 x2, element-type alias !PreConcatType x2, element-type alias !qElemType x1
 NPU/dialect/VPUASM	6	0	5	1	top-level formx5
 NPU/dialect/VPUIP	1	0	1	0	typex1
-NPU/dialect/VPUIP/ops	53	0	51	2	element-type alias !DistributedBuffer x1, element-type alias !InputDistributed x22, element-type alias !MemRef1 x1
-NPU/dialect/VPUIP/passes	1675	1	1364	310	alias formx13, element-type alias !AuxDistributed x2, element-type alias !BoundedBuff1 x4
+NPU/dialect/VPUIP/ops	53	0	52	1	element-type alias !DistributedBuffer x1, element-type alias !InputDistributed x22, element-type alias !MemRef1 x1
+NPU/dialect/VPUIP/passes	1675	1	1470	204	alias formx13, element-type alias !AuxDistributed x2, element-type alias !BoundedBuff1 x4
 NPU/dialect/VPUIP/pipelines	42	0	39	3	alias formx1, element-type alias !DistBufferCmx x1, element-type alias !DistributedBuffer x5
 NPU/dialect/VPUIP/types	1	0	1	0	element-type alias !ITIOutput0 x1
 NPU/dialect/VPUIPDPU/passes	176	0	176	0	element-type alias !qElemType x15, element-type alias !wqElemType x1, top-level formx160
 NPU/dialect/VPUIPDPU/roundtrip	18	0	13	5	top-level formx13
 NPU/dialect/VPUMI37XX/passes	2	0	2	0	top-level formx2
-NPU/dialect/VPUMI40XX	57	0	53	4	top-level formx53
-NPU/dialect/VPURT	34	0	15	19	element-type alias !type_DDR x1, top-level formx13, typex1
-NPU/dialect/VPURT/ops	3	0	1	2	typex1
+NPU/dialect/VPUMI40XX	57	0	55	2	top-level formx53, typex2
+NPU/dialect/VPURT	34	0	31	3	element-type alias !type_DDR x1, top-level formx13, typex17
+NPU/dialect/VPURT/ops	3	0	3	0	typex3
 NPU/dialect/VPURegMapped	7	0	0	7	
 NPU/dialect/bytecode	5	0	5	0	top-level formx5
 NPU/dialect/bytecode/ops	31	0	31	0	top-level formx31
