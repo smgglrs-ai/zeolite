@@ -2420,7 +2420,8 @@ fn main() {
                         .iter()
                         .filter(|&&o| {
                             let od = ctx.op(o);
-                            od.name.dialect == "async" && od.name.op == "execute"
+                            (od.name.dialect == "async" && od.name.op == "execute")
+                                || (od.name.dialect == "VPURT" && od.name.op == "Task")
                         })
                         .count();
                     if execs > 0 && best.map(|(s, _)| execs > s).unwrap_or(true) {
@@ -3933,12 +3934,22 @@ fn main() {
                                                                     block: zeolite::vpux::ir::BlockId,
                                                                     depth: usize,
                                                                     out: &mut String,
+                                                                    ordinals: &mut std::collections::HashMap<
+                                                                        zeolite::vpux::ir::OpId,
+                                                                        usize,
+                                                                    >,
                                                                 )
                                                                 {
                                                                     use std::fmt::Write as _;
                                                                     let pad = "  ".repeat(depth);
                                                                     for &op in &ctx.block(block).ops
                                                                     {
+                                                                        // the dump ordinal — the
+                                                                        // producer disambiguator
+                                                                        // (multiple ConfigureBarriers
+                                                                        // share locs)
+                                                                        let ord = ordinals.len();
+                                                                        ordinals.insert(op, ord);
                                                                         let od = ctx.op(op);
                                                                         let res: Vec<String> = od
                                                                             .results
@@ -3976,8 +3987,9 @@ fn main() {
                                                                                 .defining_op(v)
                                                                                 .map(|p| {
                                                                                     format!(
-                                                                                        "{}@{}",
+                                                                                        "{}#{}@{}",
                                                                                         ctx.op(p).name.op,
+                                                                                        ordinals.get(&p).copied().unwrap_or(usize::MAX),
                                                                                         ctx.op(p).loc.clone().unwrap_or_default()
                                                                                     )
                                                                                 })
@@ -4009,6 +4021,14 @@ fn main() {
                                                                                     out,
                                                                                     "{pad}  {k}={s:?}"
                                                                                 );
+                                                                            } else if matches!(
+                                                                                a,
+                                                                                zeolite::vpux::ir::Attribute::Unit
+                                                                            ) {
+                                                                                let _ = writeln!(
+                                                                                    out,
+                                                                                    "{pad}  {k}=unit"
+                                                                                );
                                                                             }
                                                                         }
                                                                         for &r in &od.regions {
@@ -4021,6 +4041,7 @@ fn main() {
                                                                                     b,
                                                                                     depth + 1,
                                                                                     out,
+                                                                                    ordinals,
                                                                                 );
                                                                             }
                                                                         }
@@ -4031,7 +4052,11 @@ fn main() {
                                                                     net_func_block_for_dump(&ctx)
                                                                 {
                                                                     dump_block(
-                                                                        &ctx, fb, 0, &mut out,
+                                                                        &ctx,
+                                                                        fb,
+                                                                        0,
+                                                                        &mut out,
+                                                                        &mut Default::default(),
                                                                     );
                                                                 }
                                                                 std::fs::write(&path, out).expect(

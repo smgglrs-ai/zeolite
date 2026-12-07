@@ -26,6 +26,7 @@
 pub mod add_copy_between_swkernels_and_network_io;
 pub mod add_placeholder_fetch_dmas_pwlm;
 pub mod add_start_barrier;
+pub mod assign_shv_logical_task_index;
 pub mod async_scheduling;
 pub mod barrier_optimization;
 pub mod batch_matmul_to_matmul;

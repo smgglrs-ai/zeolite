@@ -375,10 +375,11 @@ pub fn build_vpuip_default_hw_pipeline_40xx(
     // :181 — the hardware-adaptation sub-pipeline
     v.extend(vpip::build_hardware_adaptation_pipeline());
     // "Level 1 : VPU RunTime"
-    v.push(gap(
-        "VPUIP.AssignShvLogicalTaskIndex",
-        "dialect/VPUIP/transforms/passes/assign_shv_logical_task_index.cpp",
-    ));
+    // TRANSLATED (mile-46): the logical_task stamping — the
+    // SplitControlGraph excluded-range input
+    v.push(BackendEntry::Pass(Box::new(
+        crate::vpux::backend::vpux_ip::assign_shv_logical_task_index::AssignShvLogicalTaskIndexPass,
+    )));
     // :158 — UnrollSwKernel (TRANSLATED; the per-run task split of the
     // tiled multi-run SW.Kernels + the listIndex stamping — the
     // fifo-per-shave flag is ON for NPU40XX; the gqa6 session's module
@@ -474,10 +475,14 @@ pub fn build_vpuip_default_hw_pipeline_40xx(
         "dialect/VPUIP/transforms/passes/split_large_invariants.cpp",
     ));
     // :276-281 — DPU/SW profiling (off)
-    v.push(gap(
-        "VPURT.SplitControlGraph",
-        "dialect/VPURT/transforms/passes/split_control_graph.cpp",
-    ));
+    // TRANSLATED (mile-46): the control-graph split at the 5000-task
+    // block size (the LLM carries ~33,700 tasks — the corpus models
+    // all sit under the limit, which is why the gap was recorded
+    // no-op). Runs over the translated splitControlGraphToBlocks core
+    // + orderExecutionTasksAndBarriers(orderByConsumption=false).
+    v.push(BackendEntry::Pass(Box::new(
+        crate::vpux::backend::vpurt::split_control_graph::SplitControlGraphPass,
+    )));
     // :284-285 — BarrierOptimization (linearizeSchedule = false ⇒ RUNS)
     // TRANSLATED (wave 11, corpus-scoped): the barrier MERGE — the rope
     // golden's single input-region barrier owner (mergeBarriers +

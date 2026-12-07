@@ -211,7 +211,7 @@ fn task_barrier_segments(ctx: &IrContext, task: OpId) -> (Vec<ValueId>, Vec<Valu
 }
 
 /// TaskOp::getExecutorKind via the inner op (task.cpp:43-49).
-fn task_executor_kind(ctx: &IrContext, task: OpId) -> ExecutorKind {
+pub(crate) fn task_executor_kind(ctx: &IrContext, task: OpId) -> ExecutorKind {
     let body = ctx.exec_body_block(task);
     let inner = ctx.block(body).ops[0];
     match ctx.op(inner).name.op.as_str() {

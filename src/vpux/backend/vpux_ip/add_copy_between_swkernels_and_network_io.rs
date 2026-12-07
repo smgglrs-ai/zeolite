@@ -177,19 +177,18 @@ fn sw_kernel_segments(
 /// the builtin func's `VPU.kernel_entry` attr (createBuiltInFunction,
 /// sw_utils.cpp:66-175 — already carried by this substrate's
 /// @VPU.SW table).
-fn is_io_dma_sw_kernel(ctx: &IrContext, sw_kernel: OpId) -> Result<bool, PassError> {
+pub(crate) fn is_io_dma_sw_kernel(ctx: &IrContext, sw_kernel: OpId) -> Result<bool, PassError> {
     if ctx.get_attr(sw_kernel, "uses_dma").is_some() {
         return Ok(true);
     }
-    let sym = ctx
+    let Some(sym) = ctx
         .get_attr(sw_kernel, "kernel_function")
         .and_then(|a| a.as_str())
-        .ok_or_else(|| PassError {
-            pass: PASS,
-            message: "SwKernel without kernel_function — getSwKernelEntryNameOpt \
-                      (sw_utils.cpp:503-516) found no entry"
-                .into(),
-        })?;
+    else {
+        // getSwKernelEntryNameOpt nullopt — the expected case for
+        // cache_flush/invalidate ops or phony SW ops (sw_utils.cpp:522-525)
+        return Ok(false);
+    };
     // "@VPU.SW::@builtin_MatMul" -> the builtin func -> its kernel_entry
     let func_name = sym.rsplit("::@").next().unwrap_or("");
     let mb = ctx.module_block();

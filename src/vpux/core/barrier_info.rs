@@ -1848,7 +1848,12 @@ impl BarrierInfo {
             }
         }
 
-        // The queue-passage verification (cpp:1570-1683)
+        // The queue-passage verification (cpp:1570-1683) — the reference
+        // rebuilds the queue map from the IR first (cpp:1556-1566,
+        // _func != nullptr: save orig, clear, build, throw when empty)
+        let _orig = std::mem::take(&mut self.task_queue_type_map);
+        self.clear_task_queue_type_map();
+        self.build_task_queue_type_map(ctx);
         assert!(
             !self.task_queue_type_map.is_empty(),
             "Task queue map not initialized"
