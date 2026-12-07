@@ -89,6 +89,13 @@ pub struct LitSplit {
     /// round-trips the split's own spelling (no lit split mixes
     /// spellings of one width; a learned table is exact).
     pub elem_spellings: Vec<(crate::vpux::ir::types::ElemType, String)>,
+    /// The verbatim `module [(@sym)] [attributes {...}] {` header when
+    /// the split wraps its contents in a module (the reference lit
+    /// tree's dominant top-level form); None = bare top-level funcs.
+    /// The wrapper is TRANSPARENT to the parse (its items parse as
+    /// top-level items); the printer re-emits it verbatim so the
+    /// reference's module-wrapped CHECK forms gate our output.
+    pub module_header: Option<String>,
 }
 
 /// Parse one split's text (comments stripped by the caller is NOT
@@ -177,6 +184,11 @@ pub fn parse_split(text: &str) -> Result<LitSplit, LitError> {
     // pass 2: the funcs
     let mut func: Option<(OpId, crate::vpux::ir::BlockId)> = None;
     let mut ssa_map: HashMap<String, ValueId> = HashMap::new();
+    // the module wrapper: `module [(@sym)] [attributes {...}] {` —
+    // transparent (the contents parse as top-level items; the closing
+    // `}` at module depth is consumed). Nested modules nest.
+    let mut module_depth = 0usize;
+    let mut module_header: Option<String> = None;
 
     let mut lines = text.lines().peekable();
     while let Some(raw) = lines.next() {
@@ -186,6 +198,34 @@ pub fn parse_split(text: &str) -> Result<LitSplit, LitError> {
         }
         if line.starts_with('!') || line.starts_with('#') {
             continue; // already collected in pass 1
+        }
+        if module_depth > 0 && line == "}" {
+            module_depth -= 1;
+            continue;
+        }
+        if line.starts_with("module") {
+            // join continuation lines until ONLY the body '{' remains
+            // open and the header ends with it (the attributes dict
+            // can span lines: `module @sym attributes {` ... `} {`)
+            let mut header = line.to_string();
+            while !module_header_complete(&header) {
+                match lines.next() {
+                    Some(cont) => {
+                        let cont = cont.trim();
+                        if cont.is_empty() || cont.starts_with("//") {
+                            continue;
+                        }
+                        header.push(' ');
+                        header.push_str(cont);
+                    }
+                    None => return Err(LitError::Malformed("unterminated module header".into())),
+                }
+            }
+            module_depth += 1;
+            if module_header.is_none() {
+                module_header = Some(header);
+            }
+            continue;
         }
         if line.starts_with("func.func") {
             // the header can span lines (args on continuation lines) —
@@ -225,6 +265,7 @@ pub fn parse_split(text: &str) -> Result<LitSplit, LitError> {
         aliases,
         elem_aliases,
         elem_spellings: learn_elem_spellings(text),
+        module_header,
     })
 }
 
@@ -279,7 +320,10 @@ fn parse_func(
     let mut raw_iter = lines.peekable();
     while let Some(raw) = raw_iter.next() {
         let line = raw.trim();
-        if line == "}" {
+        if line == "}" && (stmt.is_empty() || balanced(&stmt)) {
+            // a '}' line closes the func ONLY when no statement is
+            // mid-join — a region-carrying op's closing brace (the
+            // stmt still unbalanced) belongs to the statement
             closed = true;
             break;
         }
@@ -325,6 +369,94 @@ fn parse_func(
     Ok((f, body))
 }
 
+/// Split a trailing top-level region `{ ... }` off a type signature:
+/// the region's '{' sits at zero angle/paren/bracket depth (type
+/// layout dicts nest inside `<>`; `->` is not a closing angle).
+/// Returns (sig, Some(region-with-braces)) only when the region is
+/// balanced and runs to the end.
+fn split_trailing_region(sig: &str) -> (&str, Option<String>) {
+    let mut depth = 0i32;
+    let mut prev = '\0';
+    for (i, ch) in sig.char_indices() {
+        match ch {
+            '<' | '(' | '[' => depth += 1,
+            '>' if prev != '-' => depth -= 1,
+            ')' | ']' => depth -= 1,
+            '{' if depth == 0 => {
+                if let Some(end) = matching_brace(&sig[i..], 0) {
+                    if sig[i + end + 1..].trim().is_empty() {
+                        return (&sig[..i], Some(sig[i..i + end + 1].to_string()));
+                    }
+                }
+                return (sig, None);
+            }
+            _ => {}
+        }
+        prev = ch;
+    }
+    (sig, None)
+}
+
+/// Does a statement carry a REGION body (statements inside braces)?
+/// The first top-level '{' (outside <>, (), []) opens either an attr
+/// dict or a region; a region body names SSAs (`%x = `, `^bb`,
+/// `...yield...`) — attr dict values never contain '%'.
+fn stmt_has_region_body(s: &str) -> bool {
+    let mut depth = 0i32;
+    let mut prev = '\0';
+    for (i, ch) in s.char_indices() {
+        match ch {
+            '<' | '(' | '[' => depth += 1,
+            '>' if prev != '-' => depth -= 1,
+            ')' | ']' => depth -= 1,
+            '{' if depth == 0 => {
+                // only the brace-delimited body itself (a following
+                // `inputs(%x : ty)` clause is not part of it)
+                let Some(end) = matching_brace(s, i) else {
+                    return false;
+                };
+                let body = &s[i..=end];
+                return body.contains('%')
+                    && (body.contains(" = ") || body.contains("yield") || body.contains("^bb"));
+            }
+            _ => {}
+        }
+        prev = ch;
+    }
+    false
+}
+
+/// A module header is complete when only the body '{' remains open
+/// (brace depth exactly 1) and the text ends with it; every other
+/// delimiter pair must be closed. `module {`, `module @sym {`,
+/// `module attributes {...} {` (possibly spanning lines).
+fn module_header_complete(s: &str) -> bool {
+    let mut p = 0i32;
+    let mut b = 0i32;
+    let mut c = 0i32;
+    let mut a = 0i32;
+    let mut prev = '\0';
+    for ch in s.chars() {
+        match ch {
+            '(' => p += 1,
+            ')' => p -= 1,
+            '[' => b += 1,
+            ']' => b -= 1,
+            '{' => c += 1,
+            '}' => c -= 1,
+            '<' => a += 1,
+            '>' => {
+                if prev != '-' {
+                    a -= 1;
+                }
+            }
+            _ => {}
+        }
+        prev = ch;
+    }
+    p == 0 && b == 0 && a == 0 && c == 1 && s.trim_end().ends_with('{')
+}
+
 /// Delimiter balance ((), [], {}, <>) — a statement is complete when
 /// all four are zero.
 fn balanced(s: &str) -> bool {
@@ -363,6 +495,20 @@ fn parse_stmt(
     aliases: &[(String, String)],
     elem_aliases: &[(String, std::rc::Rc<crate::vpux::ir::types::QuantizedType>)],
 ) -> Result<(), LitError> {
+    // region-carrying statements (IE.If then_branch : { ^bb0.. },
+    // scf.for iter_args, linalg.generic bodies, IE.CodeGenCapsule):
+    // valid mlir the substrate does not model — recorded as
+    // UNSUPPORTED, never malformed (the classification is the
+    // portability ladder's next-rung map)
+    if stmt.contains("^bb") || stmt_has_region_body(stmt) {
+        let op_tok = stmt
+            .trim_start_matches('%')
+            .split_once('=')
+            .map(|(_, r)| r.trim().split(|c: char| c == '(' || c == ' ').next())
+            .flatten()
+            .unwrap_or("?");
+        return Err(LitError::Unsupported(format!("region op: {op_tok}")));
+    }
     // return %x : T   |   return %x, %y : T, T
     if let Some(rest) = stmt.strip_prefix("return ") {
         let rest = rest.trim();
@@ -413,34 +559,100 @@ fn parse_stmt(
         return Ok(());
     }
 
-    // Dialect.Op(operands) {attrs} : types -> types
-    let (name_str, after) = rest
-        .split_once('(')
+    // IE/VPU.ShapeCast custom assembly (shape_manipulation.td
+    // IE_ShapeCastOp): `{shape = [...]} inputs(%x : ty) -> ty` — the
+    // attr dict LEADS, the operand is typed in-place (the same form
+    // the printer emits; the round-5 print arm's mirror)
+    if rest.starts_with("IE.ShapeCast {") || rest.starts_with("VPU.ShapeCast {") {
+        parse_shape_cast(ctx, body, rest, results, ssa_map, aliases, elem_aliases)?;
+        return Ok(());
+    }
+
+    // Dialect.Op(operands) [extra] {attrs} [: types] -> types [ {region} ]
+    let paren_pos = rest
+        .find('(')
         .ok_or_else(|| LitError::Malformed(format!("op stmt: {stmt}")))?;
-    let name_str = name_str.trim();
+    let name_str = rest[..paren_pos].trim();
     let (dialect, op) = name_str
         .split_once('.')
         .ok_or_else(|| LitError::Malformed(format!("op name: {name_str}")))?;
     // operand list up to the matching ')'
-    let close = matching_paren(rest, name_str.len())
+    let close = matching_paren(rest, paren_pos)
         .ok_or_else(|| LitError::Malformed(format!("operands: {stmt}")))?;
-    let operand_str = &rest[name_str.len() + 1..close];
+    let operand_str = &rest[paren_pos + 1..close];
     let after_paren = rest[close + 1..].trim_start();
 
-    // optional attr dict
-    let (attrs_raw, after_attrs) = if after_paren.starts_with('{') {
-        let end = matching_brace(after_paren, 0)
-            .ok_or_else(|| LitError::Malformed(format!("attrs: {stmt}")))?;
-        (&after_paren[1..end], after_paren[end + 1..].trim_start())
+    // pretty assemblies can carry EXTRA printed operands between the
+    // operand list and the attr dict (`VPU.NCE.Convolution(..)
+    // rawFilterShape [16, 16, 1, 1] {..} : ..`) — verbatim, re-emitted
+    // on print (the passes never read them)
+    let (extra, after_extra) = if !after_paren.starts_with('{')
+        && !after_paren.starts_with(':')
+        && !after_paren.starts_with("->")
+        && !after_paren.is_empty()
+    {
+        // capture up to the top-level '{' (attr dict) / ':' / "->"
+        let bytes = after_paren.as_bytes();
+        let mut depth = 0i32;
+        let mut end = after_paren.len();
+        let mut prev = '\0';
+        for (i, ch) in after_paren.char_indices() {
+            match ch {
+                '<' | '(' | '[' => depth += 1,
+                '>' | ')' | ']' => depth -= 1,
+                '{' if depth == 0 => {
+                    end = i;
+                    break;
+                }
+                ':' if depth == 0 && prev != '>' => {
+                    end = i;
+                    break;
+                }
+                '-' if depth == 0 && after_paren[i..].starts_with("->") => {
+                    end = i;
+                    break;
+                }
+                _ => {}
+            }
+            prev = ch;
+        }
+        let _ = bytes;
+        (
+            after_paren[..end].trim().to_string(),
+            after_paren[end..].trim_start(),
+        )
     } else {
-        ("", after_paren)
+        (String::new(), after_paren)
     };
 
-    // type signature: ': t1, t2 -> t3' (operand types derivable — parse
-    // and DISCARD them, they must equal the value types)
-    let sig = after_attrs
-        .strip_prefix(':')
-        .ok_or_else(|| LitError::Malformed(format!("missing type sig: {stmt}")))?;
+    // optional attr dict
+    let (attrs_raw, after_attrs) = if after_extra.starts_with('{') {
+        let end = matching_brace(after_extra, 0)
+            .ok_or_else(|| LitError::Malformed(format!("attrs: {stmt}")))?;
+        (&after_extra[1..end], after_extra[end + 1..].trim_start())
+    } else {
+        ("", after_extra)
+    };
+
+    // type signature: '[: t1, t2] -> t3 [ {region} ]' (operand types
+    // derivable — parse and DISCARD them, they must equal the value
+    // types; pretty assemblies omit them and lead with '->')
+    let sig = if let Some(s) = after_attrs.strip_prefix(':') {
+        s
+    } else if after_attrs.starts_with("->") {
+        after_attrs
+    } else {
+        return Err(LitError::Malformed(format!("missing type sig: {stmt}")));
+    };
+    // a trailing region `{ ... }` rides AFTER the result types at
+    // top level (VPU.NCE.* workloads, IE.CodeGenCapsule bodies) — the
+    // type layout dicts nest inside <>, so a '{' at zero angle depth
+    // is the region start. Captured verbatim (the passes we run never
+    // walk these regions; the printer re-emits it byte-for-byte).
+    let (sig, region) = split_trailing_region(sig);
+    if std::env::var("ZEOLITE_LIT_DEBUG_SIG").is_ok() && sig.contains("DPU") {
+        eprintln!("SIG: {sig:?}\nREGION: {region:?}\nAFTER_ATTRS: {after_attrs:?}");
+    }
     let result_tys: Vec<NdType> = if let Some((_, res)) = sig.split_once("->") {
         let mut tys = Vec::new();
         for t in split_commas(res.trim())? {
@@ -460,8 +672,20 @@ fn parse_stmt(
     if !operand_str.trim().is_empty() {
         for o in split_commas(operand_str)? {
             let o = o.trim();
+            // pretty assemblies annotate operands with their types /
+            // region captures (`%x : ty`, `%x as %y: ty`) — the type is
+            // derivable from the value, the capture binds inside a
+            // region we do not model; both ride verbatim on print only
+            let base = match o.find(" : ") {
+                Some(p) => &o[..p],
+                None => o,
+            };
+            let base = match base.find(" as ") {
+                Some(p) => &base[..p],
+                None => base,
+            };
             let v = *ssa_map
-                .get(o.trim_start_matches('%'))
+                .get(base.trim_start_matches('%'))
                 .ok_or_else(|| LitError::Malformed(format!("unknown ssa {o}")))?;
             operands.push(v);
         }
@@ -470,6 +694,14 @@ fn parse_stmt(
     let name = OpName::new(dialect, op);
     let mut b = OpBuilder::new(ctx);
     let created = b.create(name.clone(), operands, result_tys, body);
+    // the verbatim pretty-assembly riders (print fidelity; the passes
+    // never read them)
+    if !extra.is_empty() {
+        ctx.set_attr(created, "lit_extra", Attribute::Opaque(extra));
+    }
+    if let Some(region) = region {
+        ctx.set_attr(created, "lit_region", Attribute::Opaque(region));
+    }
     // attrs
     if !attrs_raw.trim().is_empty() {
         for (k, v) in parse_attr_dict(attrs_raw)? {
@@ -745,6 +977,75 @@ fn parse_ie_slice(
         for (k, v) in parse_attr_dict(attrs_raw)? {
             ctx.set_attr(created, &storage_key(&k), v);
         }
+    }
+    if let Some(r) = results {
+        let vid = ctx.op(created).results[0];
+        ssa_map.insert(r, vid);
+    }
+    Ok(())
+}
+
+/// `IE/VPU.ShapeCast {shape = [...]} inputs(%x : ty) -> ty`
+/// (shape_manipulation.td IE_ShapeCastOp's assemblyFormat — the attr
+/// dict leads, the operand is typed in-place; the printer's round-5
+/// arm is the mirror).
+#[allow(clippy::too_many_arguments)]
+fn parse_shape_cast(
+    ctx: &mut IrContext,
+    body: crate::vpux::ir::BlockId,
+    stmt: &str,
+    results: Option<String>,
+    ssa_map: &mut HashMap<String, ValueId>,
+    aliases: &[(String, String)],
+    elem_aliases: &[(String, std::rc::Rc<crate::vpux::ir::types::QuantizedType>)],
+) -> Result<(), LitError> {
+    let (dialect, after_op) = if let Some(a) = stmt.strip_prefix("IE.ShapeCast") {
+        ("IE", a)
+    } else {
+        ("VPU", stmt.strip_prefix("VPU.ShapeCast").unwrap())
+    };
+    let after_op = after_op.trim_start();
+    let attrs_end = matching_brace(after_op, 0)
+        .ok_or_else(|| LitError::Malformed(format!("ShapeCast attrs: {stmt}")))?;
+    let attrs_raw = &after_op[1..attrs_end];
+    let after_attrs = after_op[attrs_end + 1..].trim_start();
+    // inputs(%x : ty)
+    let inp_open = after_attrs
+        .find('(')
+        .ok_or_else(|| LitError::Malformed(format!("ShapeCast inputs: {stmt}")))?;
+    let inp_close = matching_paren(after_attrs, inp_open)
+        .ok_or_else(|| LitError::Malformed("ShapeCast inputs paren".into()))?;
+    let operand_txt = after_attrs[inp_open + 1..inp_close].trim();
+    let (name, _ty) = operand_txt
+        .split_once(" : ")
+        .ok_or_else(|| LitError::Malformed(format!("ShapeCast operand: {operand_txt}")))?;
+    let input = *ssa_map
+        .get(name.trim().trim_start_matches('%'))
+        .ok_or_else(|| LitError::Malformed(format!("unknown ssa {name}")))?;
+    let after_inp = after_attrs[inp_close + 1..].trim_start();
+    let res_ty_text = after_inp
+        .strip_prefix("->")
+        .ok_or_else(|| LitError::Malformed(format!("ShapeCast sig: {stmt}")))?
+        .trim();
+    let res_ty = parse_type_with_aliases(res_ty_text, aliases, elem_aliases)?;
+    let created = {
+        let mut b = OpBuilder::new(ctx);
+        b.create(
+            OpName::new(dialect, "ShapeCast"),
+            vec![input],
+            vec![res_ty],
+            body,
+        )
+    };
+    for (k, v) in parse_attr_dict(attrs_raw)? {
+        // `shape` is the .td pretty name; the substrate key is
+        // shape_value (the same key create_shape_cast stamps)
+        let key = if k == "shape" {
+            "shape_value".to_string()
+        } else {
+            k
+        };
+        ctx.set_attr(created, &key, v);
     }
     if let Some(r) = results {
         let vid = ctx.op(created).results[0];
@@ -2137,7 +2438,10 @@ fn split_commas(s: &str) -> Result<Vec<&str>, LitError> {
     }
     out.push(&s[start..]);
     if depth_p != 0 || depth_b != 0 || depth_c != 0 || depth_a != 0 {
-        return Err(LitError::Malformed("unbalanced attr dict".into()));
+        let snippet: String = s.chars().take(200).collect();
+        return Err(LitError::Malformed(format!(
+            "unbalanced attr dict: {snippet}"
+        )));
     }
     Ok(out)
 }
@@ -2165,6 +2469,13 @@ pub fn print_split(split: &LitSplit) -> String {
     // !qElemType.
     let elem_aliases = generate_elem_aliases(split);
     let elem_spellings = split.elem_spellings.clone();
+
+    // the module wrapper re-emits verbatim (the reference's own output
+    // for a module-wrapped input is module-wrapped)
+    if let Some(header) = &split.module_header {
+        let _ = writeln!(out, "{header}");
+    }
+    let module_wrapped = split.module_header.is_some();
 
     for f in ctx.get_ops_by_name(ctx.module_block(), "func", "func") {
         let sym = match ctx.get_attr(f, "sym_name") {
@@ -2298,7 +2609,9 @@ pub fn print_split(split: &LitSplit) -> String {
                 );
                 continue;
             }
-            if ctx.op(op).name == OpName::new("IE", "ShapeCast") {
+            if ctx.op(op).name == OpName::new("IE", "ShapeCast")
+                || ctx.op(op).name == OpName::new("VPU", "ShapeCast")
+            {
                 // the custom assembly (shape_manipulation.td:102-124
                 // IE_ShapeCastOp): {shape = [...]} inputs(%x : ty) -> ty
                 let input = name_of(ctx.op(op).operands[0], &names);
@@ -2315,7 +2628,8 @@ pub fn print_split(split: &LitSplit) -> String {
                 );
                 let _ = writeln!(
                     out,
-                    "  {res}IE.ShapeCast {{shape = {shape}}} inputs({input} : {in_ty}) -> {out_ty}"
+                    "  {res}{}.ShapeCast {{shape = {shape}}} inputs({input} : {in_ty}) -> {out_ty}",
+                    ctx.op(op).name.dialect
                 );
                 continue;
             }
@@ -2498,20 +2812,31 @@ pub fn print_split(split: &LitSplit) -> String {
             } else {
                 format!(": {} -> {}", opnd_tys.join(", "), res_tys.join(", "))
             };
+            // the verbatim pretty-assembly riders re-emitted in place
+            let extra = match ctx.get_attr(op, "lit_extra") {
+                Some(Attribute::Opaque(s)) => format!(" {s}"),
+                _ => String::new(),
+            };
+            let region = match ctx.get_attr(op, "lit_region") {
+                Some(Attribute::Opaque(s)) => format!(" {s}"),
+                _ => String::new(),
+            };
             let _ = writeln!(
                 out,
-                "  {res}{}({}){} {}",
+                "  {res}{}({}){}{} {}{}",
                 ctx.op(op).name,
                 operands.join(", "),
+                extra,
                 attr_s,
-                sig
+                sig,
+                region
             );
         }
         let _ = writeln!(out, "}}");
     }
     // alias declarations at top (the reference pretty printers emit the
     // DimsOrderAttr aliases before the first use)
-    if !used_aliases.is_empty() {
+    let mut out = if !used_aliases.is_empty() {
         let mut header = String::new();
         for (name, text) in &used_aliases {
             let _ = writeln!(header, "{name} = {text}");
@@ -2519,7 +2844,12 @@ pub fn print_split(split: &LitSplit) -> String {
         format!("{header}\n{out}")
     } else {
         out
+    };
+    // the module wrapper's closing brace
+    if module_wrapped {
+        out.push_str("}\n");
     }
+    out
 }
 
 /// The generated element-type alias table — the IE Asm hooks' naming
@@ -3142,6 +3472,116 @@ func.func @f(%arg0: tensor<2x3x4xf16>, %arg1: tensor<1x3x1xf16>) -> tensor<2x3x4
             order_name_of_map("affine_map<(d0, d1) -> (d1, d0)>"),
             Some("CN")
         );
+    }
+
+    #[test]
+    fn split_trailing_region_forms() {
+        let (sig, r) = split_trailing_region(" tensor<1x2xf16> -> tensor<1x2xf16> { VPU.DPU.Workload pad [0, 1] #VPU.mpe_mode<CUBOID_16x16> }");
+        assert!(r.is_some(), "{sig}");
+        assert!(sig.trim_end().ends_with("tensor<1x2xf16>"));
+        // layout dicts inside <> are not regions
+        let (sig, r) = split_trailing_region(" tensor<1x2xf16, {order = #NCHW}>");
+        assert!(r.is_none());
+        assert!(sig.contains("{order"));
+        // -> arrow does not open depth
+        let (_, r) = split_trailing_region(" -> tensor<1x2xf16> { x }");
+        assert!(r.is_some());
+    }
+
+    #[test]
+    fn module_wrapper_transparent() {
+        let t = r#"
+module {
+  func.func @f(%arg0: tensor<1x2xf16>) -> tensor<1x2xf16> {
+    %0 = IE.Identity(%arg0) : tensor<1x2xf16> -> tensor<1x2xf16>
+    return %0 : tensor<1x2xf16>
+  }
+}
+"#;
+        let split = parse_split(t).unwrap();
+        assert_eq!(split.module_header.as_deref(), Some("module {"));
+        let out = print_split(&split);
+        assert!(out.starts_with("module {\n"), "{out}");
+        assert!(out.trim_end().ends_with('}'), "{out}");
+        assert!(out.contains("%0 = IE.Identity(%arg0)"), "{out}");
+    }
+
+    #[test]
+    fn module_header_with_attributes() {
+        let t = r#"
+module @Convolution attributes {config.compilationMode = #config.compilation_mode<DefaultHW>} {
+  func.func @f(%arg0: tensor<1x2xf16>) -> tensor<1x2xf16> {
+    return %arg0 : tensor<1x2xf16>
+  }
+}
+"#;
+        let split = parse_split(t).unwrap();
+        assert!(split.module_header.is_some());
+        let out = print_split(&split);
+        assert!(
+            out.contains("module @Convolution attributes {config.compilationMode"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn space_before_paren_and_region_riders() {
+        // space before '(' + rawFilterShape extra + trailing region
+        let t = r#"
+func.func @f(%arg0: tensor<1x16x15x15xf16>, %arg1: tensor<16x16x1x1xf16>, %arg2: tensor<16x1x1x4xsi32>) -> tensor<1x16x15x15xf16> {
+    %0 = VPU.NCE.Convolution(%arg0, %arg1, %arg2) rawFilterShape [16, 16, 1, 1] {strides = [1, 1] } : tensor<1x16x15x15xf16>, tensor<16x16x1x1xf16>, tensor<16x1x1x4xsi32> -> tensor<1x16x15x15xf16> {
+        VPU.DPU.Workload outOffsets [0, 0, 0, 0] outSizes [1, 16, 15, 15] pad [0, 0, 0, 13] #VPU.mpe_mode<CUBOID_16x16>
+    }
+    return %0 : tensor<1x16x15x15xf16>
+}
+"#;
+        let split = parse_split(t).unwrap();
+        let out = print_split(&split);
+        assert!(out.contains("VPU.NCE.Convolution(%arg0, %arg1, %arg2) rawFilterShape [16, 16, 1, 1] {strides = [1, 1]}"), "{out}");
+        assert!(out.contains("-> tensor<1x16x15x15xf16> {"), "{out}");
+        assert!(out.contains("VPU.DPU.Workload"), "{out}");
+        assert!(out.contains("CUBOID_16x16>"), "{out}");
+        assert!(out.contains("}"), "{out}");
+    }
+
+    #[test]
+    fn shape_cast_input_form() {
+        let t = r#"
+func.func @f(%arg0: tensor<1x3x32x32xf16>) -> tensor<1x16x16x12xf16> {
+    %0 = IE.ShapeCast {shape = [1, 16, 16, 12]} inputs(%arg0 : tensor<1x3x32x32xf16>) -> tensor<1x16x16x12xf16>
+    return %0 : tensor<1x16x16x12xf16>
+}
+"#;
+        let split = parse_split(t).unwrap();
+        let out = print_split(&split);
+        assert!(
+            out.contains(
+                "%0 = IE.ShapeCast {shape = [1, 16, 16, 12]} inputs(%arg0 : tensor<1x3x32x32xf16>) -> tensor<1x16x16x12xf16>"
+            ),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn region_ops_are_unsupported_not_malformed() {
+        let t = r#"
+func.func @f(%arg0: tensor<1x1x4x4xf32>) -> (tensor<1x1x4x4xf32>, tensor<1x1x4x4xf32>) {
+    %ifOp:2 = IE.If then_branch : {
+    ^bb0(%a: tensor<1x1x4x4xf16>, %b: tensor<1x1x4x4xf16>):
+      %pow = IE.Power(%a, %b) : tensor<1x1x4x4xf16>, tensor<1x1x4x4xf16> -> tensor<1x1x4x4xf16>
+      "IE.Yield"(%pow, %pow) : (tensor<1x1x4x4xf16>, tensor<1x1x4x4xf16>) -> ()
+    } else_branch : {
+    ^bb0(%a: tensor<1x1x4x4xf16>):
+      "IE.Yield"(%a, %a) : (tensor<1x1x4x4xf16>, tensor<1x1x4x4xf16>) -> ()
+    }
+    return %ifOp#0, %ifOp#1 : tensor<1x1x4x4xf32>, tensor<1x1x4x4xf32>
+}
+"#;
+        match parse_split(t) {
+            Err(LitError::Unsupported(w)) => assert!(w.starts_with("region op"), "{w}"),
+            Ok(_) => panic!("expected Unsupported, got Ok"),
+            Err(e) => panic!("expected Unsupported, got {e}"),
+        }
     }
 
     #[test]

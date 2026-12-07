@@ -180,6 +180,12 @@ use std::fmt::Write as _;
 #[test]
 #[ignore]
 fn lit_tree_portability_scan() {
+    // The malformed-reason histogram counter (kept as a struct so the
+    // match arm below can mutate through the map entry).
+    struct MalformedCount {
+        count: u64,
+        example: Option<String>,
+    }
     let root = std::path::PathBuf::from(format!(
         "{}/Code/github.com/openvinotoolkit/npu_compiler/tests/lit",
         env!("HOME")
@@ -205,6 +211,7 @@ fn lit_tree_portability_scan() {
     }
     files.sort();
     let mut n_skipped_big = 0u64;
+    let mut malformed_hist: BTreeMap<String, MalformedCount> = BTreeMap::new();
     for f in files {
         // guard: the bytecode-dialect fixtures carry multi-MB dense
         // payloads; parse-cost there is not the question this scan asks
@@ -234,7 +241,36 @@ fn lit_tree_portability_scan() {
                         let key = what.split(':').next().unwrap_or("?").to_string();
                         *e.4.entry(key).or_insert(0) += 1;
                     }
-                    zeolite::vpux::lit::mlir::LitError::Malformed(_) => e.3 += 1,
+                    zeolite::vpux::lit::mlir::LitError::Malformed(m) => {
+                        e.3 += 1;
+                        // key: the reason class +, for stmt-shaped
+                        // messages, the op name after `%r = `
+                        let head = m.split(':').next().unwrap_or("?").to_string();
+                        let key = match m.find(" = ") {
+                            Some(p)
+                                if m[..p].starts_with("missing type sig")
+                                    || m[..p].starts_with("op stmt")
+                                    || m[..p].starts_with("op name") =>
+                            {
+                                let rhs = &m[p + 3..];
+                                let tok = rhs
+                                    .split(|c: char| c == '(' || c == ' ' || c == '{')
+                                    .next()
+                                    .unwrap_or("?")
+                                    .to_string();
+                                format!("{head}:{tok}")
+                            }
+                            _ => head,
+                        };
+                        let ent = malformed_hist.entry(key).or_insert(MalformedCount {
+                            count: 0,
+                            example: None,
+                        });
+                        ent.count += 1;
+                        if ent.example.is_none() {
+                            ent.example = Some(format!("{} | {}", f.display(), m));
+                        }
+                    }
                 },
             }
         }
@@ -257,6 +293,18 @@ fn lit_tree_portability_scan() {
     let out =
         std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("docs/data/lit-portability.tsv");
     std::fs::write(&out, tsv).expect("write tsv");
+    if std::env::var("ZEOLITE_LIT_MALFORMED").is_ok() {
+        let mut hist: Vec<(&String, &MalformedCount)> = malformed_hist.iter().collect();
+        hist.sort_by_key(|(_, c)| std::cmp::Reverse(c.count));
+        eprintln!("MALFORMED reasons (first token):");
+        for (k, ent) in hist.iter().take(30) {
+            eprintln!(
+                "  {k}x{}  e.g. {}",
+                ent.count,
+                ent.example.as_deref().unwrap_or("")
+            );
+        }
+    }
     eprintln!(
         "TOTAL cases {tc}: parse-ok {to} ({:.1}%), unsupported {tu} ({:.1}%), malformed {tm} ({:.1}%), files-skipped->1MB {n_skipped_big} -> {out:?}",
         100.0 * to as f64 / tc as f64,
