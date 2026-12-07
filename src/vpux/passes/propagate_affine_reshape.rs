@@ -1077,9 +1077,12 @@ fn move_through_generic_layer(rw: &mut PatternRewriter, op: OpId) -> Result<bool
         return Ok(false);
     }
     // the clone keeps the AR input's layout (the manual output-order fix
-    // :1004-1010) and the layer's own element type
+    // :1004-1010) and the layer's own element type (INCLUDING its quant
+    // decoration — the quantized-output swap carries !qElemType)
     let mut new_ty = rw.ctx.value(ar_input).ty.clone();
-    new_ty.elem_type = rw.ctx.value(rw.ctx.op(op).results[0]).ty.elem_type;
+    let layer_out_ty = rw.ctx.value(rw.ctx.op(op).results[0]).ty.clone();
+    new_ty.elem_type = layer_out_ty.elem_type;
+    new_ty.quant = layer_out_ty.quant.clone();
     let new_op = clone_layer(rw, op, vec![ar_input], new_ty);
     let new_out = rw.ctx.op(new_op).results[0];
     let out_shape = shape_of(rw.ctx, rw.ctx.op(op).results[0]);
@@ -1145,7 +1148,10 @@ impl RewritePattern for MoveThroughMultiply {
         let ar1_input = rw.ctx.op(ar1).operands[0];
         let ar2_input = rw.ctx.op(ar2).operands[0];
         let mut new_ty = rw.ctx.value(ar1_input).ty.clone();
-        new_ty.elem_type = rw.ctx.value(rw.ctx.op(op).results[0]).ty.elem_type;
+        let mul_out_ty = rw.ctx.value(rw.ctx.op(op).results[0]).ty.clone();
+        new_ty.elem_type = mul_out_ty.elem_type;
+        // the quantized-output swap carries the quant decoration
+        new_ty.quant = mul_out_ty.quant.clone();
         let new_mul = clone_layer(rw, op, vec![ar1_input, ar2_input], new_ty);
         let new_out = rw.ctx.op(new_mul).results[0];
         let out_shape = shape_of(rw.ctx, rw.ctx.op(op).results[0]);
@@ -1232,8 +1238,47 @@ fn process_multiply_with_broadcast_const_input(
             InsertPos::Before(op),
             &loc,
             const_input_val,
-            new_const_shape,
+            new_const_shape.clone(),
         );
+        // the folded const's SYMBOLIC print form: base content at the
+        // ORIGINAL const's type + #const.Reshape (the reference's own
+        // output — the reshape folds into the ContentAttr)
+        if let Some(new_decl) = rw.ctx.defining_op(reshaped) {
+            if rw.ctx.op(new_decl).name == OpName::new("const", "Declare") {
+                if let Some(orig_decl) = rw.ctx.defining_op(const_input_val) {
+                    if rw.ctx.op(orig_decl).name == OpName::new("const", "Declare")
+                        && orig_decl != new_decl
+                    {
+                        let base_ty =
+                            crate::vpux::lit::mlir::print_type(&rw.ctx.value(const_input_val).ty);
+                        rw.ctx
+                            .set_attr(new_decl, "lit_base_type", Attribute::Opaque(base_ty));
+                        if let Some(b) = rw
+                            .ctx
+                            .get_attr(orig_decl, "content_bytes")
+                            .and_then(|a| a.as_byte_arc())
+                        {
+                            rw.ctx
+                                .set_attr(new_decl, "lit_base_bytes", Attribute::Bytes(b));
+                        }
+                        let shape_text = new_const_shape
+                            .iter()
+                            .map(|d| d.to_string())
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        let transforms = match rw.ctx.get_attr(new_decl, "lit_transforms") {
+                            Some(Attribute::Opaque(t)) if !t.trim().is_empty() => {
+                                let inner = t.trim().trim_start_matches('[').trim_end_matches(']');
+                                format!("[{}, #const.Reshape<[{shape_text}]>]", inner.trim())
+                            }
+                            _ => format!("[#const.Reshape<[{shape_text}]>]"),
+                        };
+                        rw.ctx
+                            .set_attr(new_decl, "lit_transforms", Attribute::Opaque(transforms));
+                    }
+                }
+            }
+        }
         // createOrFold<IE::ReorderOp> to the AR input's order
         let ar_in_order = rw.ctx.value(ar_input).ty.order;
         let cur_order = rw.ctx.value(reshaped).ty.order;
@@ -1248,7 +1293,10 @@ fn process_multiply_with_broadcast_const_input(
     // :1207-1229 — the new Multiply: output = the AR input type with the
     // original output's element type
     let mut new_ty = rw.ctx.value(ar_input).ty.clone();
-    new_ty.elem_type = rw.ctx.value(rw.ctx.op(op).results[0]).ty.elem_type;
+    let mul_out_ty = rw.ctx.value(rw.ctx.op(op).results[0]).ty.clone();
+    new_ty.elem_type = mul_out_ty.elem_type;
+    // the quantized-output swap carries the quant decoration
+    new_ty.quant = mul_out_ty.quant.clone();
     let new_mul = clone_layer(rw, op, vec![ar_input, const_input], new_ty);
     let new_out = rw.ctx.op(new_mul).results[0];
     let out_shape = shape_of(rw.ctx, rw.ctx.op(op).results[0]);
