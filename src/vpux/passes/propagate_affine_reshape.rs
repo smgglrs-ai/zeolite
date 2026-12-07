@@ -880,7 +880,10 @@ fn get_new_softmax_axis_after_swapping_with_affine_reshape(
     if strip(&affine_in_shape) == strip(&affine_out_shape) {
         return Some(new_axis);
     }
-    let has_pad = int_array_attr(ctx, softmax, "pad_size").is_some();
+    let has_pad = int_array_attr(ctx, softmax, "pad_size").is_some()
+        || int_array_attr(ctx, softmax, "padSize").is_some()
+        || ctx.get_attr(softmax, "padSize").is_some()
+        || ctx.get_attr(softmax, "pad_size").is_some();
     if has_pad && new_axis != softmax_axis {
         return None;
     }
@@ -922,15 +925,23 @@ impl RewritePattern for MoveThroughSoftmax {
         for (k, v) in rw.ctx.op(op).attrs.clone() {
             rw.ctx.set_attr(new_sm, &k, v);
         }
+        let sm_out = rw.ctx.op(new_sm).results[0];
+        // SoftMaxOp::create's axis arg — written under the pretty
+        // spelling the source op carried (axisInd for imported IR,
+        // axis for the builder form), replacing the stale value
+        let axis_key = if rw.ctx.get_attr(new_sm, "axisInd").is_some() {
+            "axisInd"
+        } else {
+            "axis"
+        };
         rw.ctx.set_attr(
             new_sm,
-            "axis",
+            axis_key,
             Attribute::Int {
                 value: new_axis,
                 width: 64,
             },
         );
-        let sm_out = rw.ctx.op(new_sm).results[0];
         let out_shape = shape_of(rw.ctx, rw.ctx.op(op).results[0]);
         move_through_tail(rw, op, sm_out, ar, &out_shape)
     }

@@ -33,7 +33,7 @@ fn main() {
                 }
             };
             use zeolite::vpux::passes::Pass;
-            let mut p0 = zeolite::vpux::passes::fuse_rms_norm::FuseRMSNormPass;
+            let mut p0 = zeolite::vpux::passes::convert_to_scale_shift::ConvertToScaleShiftPass;
             let mut p1 = zeolite::vpux::passes::canonicalizer::CanonicalizerPass;
             let mut chain: Vec<&mut dyn Pass> = vec![&mut p0, &mut p1];
             for p in chain.iter_mut() {

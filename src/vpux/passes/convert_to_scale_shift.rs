@@ -81,37 +81,149 @@ fn is_scale_shift_adaptation_supported(ctx: &IrContext, op: OpId) -> bool {
     )
 }
 
+/// Stamp the reference's SYMBOLIC const print form onto a
+/// pass-created const (the materialized window stays under
+/// content_bytes for the substrate; the print reads lit_base_bytes at
+/// lit_base_type with the lit_transforms list appended). Composes
+/// over the base const's own chain.
+fn stamp_lit_transform(ctx: &mut IrContext, new: OpId, base: OpId, transform: String) {
+    let base_ty_text = match ctx.get_attr(base, "lit_base_type") {
+        Some(Attribute::Opaque(s)) => s.clone(),
+        _ => crate::vpux::lit::mlir::print_type(&ctx.value(ctx.op(base).results[0]).ty),
+    };
+    if let Some(w) = ctx
+        .get_attr(base, "lit_base_bytes")
+        .or_else(|| ctx.get_attr(base, "content_bytes"))
+    {
+        ctx.set_attr(new, "lit_base_bytes", w.clone());
+    }
+    ctx.set_attr(new, "lit_base_type", Attribute::Opaque(base_ty_text));
+    let transforms = match ctx.get_attr(base, "lit_transforms") {
+        Some(Attribute::Opaque(t)) if !t.trim().is_empty() => {
+            let inner = t.trim().trim_start_matches('[').trim_end_matches(']');
+            format!("[{}, {transform}]", inner.trim())
+        }
+        _ => format!("[{transform}]"),
+    };
+    ctx.set_attr(new, "lit_transforms", Attribute::Opaque(transforms));
+}
+
 /// convert_to_scale_shift.cpp:187-285 `verifyAndBroadcastInput` — the
 /// non-broadcast path: both shapes rank 4, the input [1, C, 1, 1] with
-/// C matching the output's C (or the broadcast arm — loud below).
-/// The mlir `success`/`failure` contract: Ok(true) = proceed with the
-/// conversion, Ok(false) = the pattern DECLINES (verifyAndBroadcastInput
-/// failed — MILE-12: the [1,1,1,1536] W-form bias Adds hit the W != 1
-/// decline; returning "proceed" there was the ScaleShift +84 row's bug).
-fn verify_and_broadcast_input(
-    ctx: &IrContext,
+/// C matching the output's C. The scalar-broadcast arm (:225-273):
+/// a [1,1,1,1] bias const re-declared at [1, C, 1, 1] via
+/// transformContentAttr().broadcast (the Reshape/FQ op-chain clone
+/// cases stay loud). Returns the bias VALUE to use (the broadcast
+/// const on the scalar arm, the original otherwise); None = decline.
+fn verify_and_broadcast_bias(
+    rw: &mut PatternRewriter,
     op: OpId,
-    input_shape: &[i64],
+    bias_input: ValueId,
     output_shape: &[i64],
-) -> Result<bool, String> {
+) -> Result<Option<ValueId>, String> {
+    let input_shape = rw.ctx.value(bias_input).ty.shape.raw().to_vec();
     if input_shape.len() != 4 || output_shape.len() != 4 {
-        return Ok(false);
+        return Ok(None);
     }
     if input_shape[0] != 1 || input_shape[2] != 1 || input_shape[3] != 1 {
-        return Ok(false);
+        return Ok(None);
     }
     if input_shape[1] != output_shape[1] && input_shape[1] != 1 {
-        return Ok(false);
+        return Ok(None);
     }
-    if input_shape[1] != output_shape[1] && input_shape[1] == 1 {
-        return Err(format!(
-            "ConvertToScaleShift: the scalar-broadcast arm (convert_to_scale_shift.cpp:225-273, \
-             transformContentAttr().broadcast + checkIfNeedToCloneOpChain) is not translated — \
-             the bias at '{:?}' is a [1,1,1,1] scalar needing a C broadcast",
-            ctx.op(op).loc
-        ));
+    if input_shape[1] == output_shape[1] {
+        return Ok(Some(bias_input));
     }
-    Ok(true)
+    // (:240-258) — the [Const] -> [Reshapes] -> [FQ] -> [Reshapes]
+    // chain walk to the base const
+    let mut ops_vec: Vec<OpId> = Vec::new();
+    let mut input2_const: Option<OpId> = None;
+    let mut operation = rw.ctx.defining_op(bias_input);
+    while let Some(cur) = operation {
+        let name = rw.ctx.op(cur).name.to_string();
+        if name == "IE.Reshape" || name == "IE.FakeQuantize" {
+            ops_vec.insert(0, cur);
+            operation = rw.ctx.defining_op(rw.ctx.op(cur).operands[0]);
+            continue;
+        }
+        if name == "const.Declare" {
+            input2_const = Some(cur);
+            break;
+        }
+        break;
+    }
+    let Some(input2_const) = input2_const else {
+        return Ok(None);
+    };
+    if !ops_vec.is_empty() {
+        return Err(
+            "ConvertToScaleShift: the [Const]->[Reshape/FQ]->[Add/Subtract] clone arm \
+             (convert_to_scale_shift.cpp:287-310) is not translated — no corpus path \
+             reaches it"
+                .into(),
+        );
+    }
+    // transformContentAttr().broadcast(C, outC) — the materialized
+    // window for the substrate, the symbolic print form for the
+    // reference's own output
+    let out_c = output_shape[1] as usize;
+    let src_ty = rw.ctx.value(rw.ctx.op(input2_const).results[0]).ty.clone();
+    let bytes = rw
+        .ctx
+        .get_attr(input2_const, "content_bytes")
+        .and_then(|a| a.as_byte_arc())
+        .ok_or("ConvertToScaleShift: the bias const has no readable content")?;
+    let storage = crate::vpux::dialect::ie::storage_elem_of(rw.ctx, input2_const);
+    let per = match storage.unwrap_or(src_ty.elem_type) {
+        crate::vpux::ir::types::ElemType::F16 => 2usize,
+        crate::vpux::ir::types::ElemType::F32 => 4usize,
+        other => return Err(format!("ConvertToScaleShift: broadcast on {other:?} const")),
+    };
+    if bytes.len() != per {
+        return Err("ConvertToScaleShift: the bias const is not a single value".into());
+    }
+    let mut broadcast_bytes = Vec::with_capacity(per * out_c);
+    for _ in 0..out_c {
+        broadcast_bytes.extend_from_slice(&bytes);
+    }
+    let mut bc_shape = input_shape.clone();
+    bc_shape[1] = output_shape[1];
+    let bc_ty = NdType::new(
+        Shape(bc_shape),
+        src_ty.order,
+        src_ty.elem_type,
+        src_ty.mem_kind,
+    );
+    let data_const = rw.create_before(op, OpName::new("const", "Declare"), vec![], vec![bc_ty]);
+    rw.ctx.op_mut(data_const).loc = rw.ctx.op(op).loc.clone();
+    let shared: std::sync::Arc<[u8]> = broadcast_bytes.into();
+    rw.ctx.set_attr(
+        data_const,
+        "content_bytes",
+        Attribute::Bytes(shared.clone()),
+    );
+    rw.ctx
+        .set_attr(data_const, "content", Attribute::Bytes(shared));
+    crate::vpux::dialect::ie::propagate_storage_elem(rw.ctx, data_const, input2_const);
+    stamp_lit_transform(
+        rw.ctx,
+        data_const,
+        input2_const,
+        format!("#const.Broadcast<1 : i64, {} : i64>", output_shape[1]),
+    );
+    // (:266-273) — needToClone only decides the multiply form's input
+    // rebind; the bias form uses the broadcast either way
+    let _ = check_if_need_to_clone_op_chain(
+        rw.ctx,
+        input2_const,
+        &rw.ctx
+            .value(rw.ctx.op(data_const).results[0])
+            .ty
+            .shape
+            .raw()
+            .to_vec(),
+    );
+    Ok(Some(rw.ctx.op(data_const).results[0]))
 }
 
 /// convert_to_scale_shift.cpp:73-88 `needsSpatialTranspose` — the
@@ -345,20 +457,18 @@ fn verify_and_broadcast_multiply_input(
         );
         let data_const = rw.create_before(op, OpName::new("const", "Declare"), vec![], vec![bc_ty]);
         rw.ctx.op_mut(data_const).loc = rw.ctx.op(op).loc.clone();
-        rw.ctx.set_attr(
-            data_const,
-            "content",
-            Attribute::Opaque(format!(
-                "Content(Content({} bytes @ 0))",
-                broadcast_bytes.len()
-            )),
-        );
-        rw.ctx.set_attr(
-            data_const,
-            "content_bytes",
-            Attribute::Bytes(broadcast_bytes.into()),
-        );
+        let shared_bc: std::sync::Arc<[u8]> = broadcast_bytes.into();
+        rw.ctx
+            .set_attr(data_const, "content", Attribute::Bytes(shared_bc.clone()));
+        rw.ctx
+            .set_attr(data_const, "content_bytes", Attribute::Bytes(shared_bc));
         crate::vpux::dialect::ie::propagate_storage_elem(rw.ctx, data_const, input2_const);
+        stamp_lit_transform(
+            rw.ctx,
+            data_const,
+            input2_const,
+            format!("#const.Broadcast<1 : i64, {} : i64>", new_output_shape[1]),
+        );
         let data_const_out = rw.ctx.op(data_const).results[0];
         // :277-286 — the clone check (the opsVec-empty arm): both
         // branches hand the pattern the broadcast const as newInput —
@@ -510,8 +620,7 @@ impl RewritePattern for ConvertBiasToScaleShift {
         if rw.ctx.op(op).name != self.root {
             return Ok(false);
         }
-        let od = rw.ctx.op(op);
-        if od.operands.len() != 2 {
+        if rw.ctx.op(op).operands.len() != 2 {
             return Ok(false);
         }
         // :337-341 — ScaleShift supports F16 only
@@ -523,29 +632,63 @@ impl RewritePattern for ConvertBiasToScaleShift {
             return Ok(false);
         }
         // :349-352 — the in/out element types must match
-        let in_elem = rw.ctx.value(od.operands[1]).ty.elem_type;
-        let out_elem = rw.ctx.value(od.results[0]).ty.elem_type;
+        let in_elem = rw.ctx.value(rw.ctx.op(op).operands[1]).ty.elem_type;
+        let out_elem = rw.ctx.value(rw.ctx.op(op).results[0]).ty.elem_type;
         if in_elem != out_elem {
             return Ok(false);
         }
+        // :354-358 — the activation is the non-const side, the bias the
+        // const one
+        let (input1, input2) = (rw.ctx.op(op).operands[0], rw.ctx.op(op).operands[1]);
+        let lhs_is_activation = get_const_parent(rw.ctx, input1).is_none();
+        let (activation_input, bias_input) = if lhs_is_activation {
+            (input1, input2)
+        } else {
+            (input2, input1)
+        };
+        if get_const_parent(rw.ctx, bias_input).is_none() {
+            return Ok(false);
+        }
+        // :360-376 — verifyAndBroadcastInput (the scalar-broadcast arm
+        // lands here; the spatial-transpose arms stay loud)
+        let mul_out_shape = rw
+            .ctx
+            .value(rw.ctx.op(op).results[0])
+            .ty
+            .shape
+            .raw()
+            .to_vec();
+        let Some(bias_value) = verify_and_broadcast_bias(rw, op, bias_input, &mul_out_shape)?
+        else {
+            return Ok(false);
+        };
+        // :429-437 — the Negative/Subtract bias negation: no corpus path
+        if rw
+            .ctx
+            .defining_op(bias_input)
+            .map(|d| rw.ctx.op(d).name.to_string())
+            .is_some_and(|n| n == "IE.Negative")
+        {
+            return Err(
+                "ConvertToScaleShift: the Negative-bias negation (convert_to_scale_shift.cpp:\
+                 429-437) is not translated — no corpus path reaches it"
+                    .into(),
+            );
+        }
         if self.root.op == "Subtract" {
-            // MILE-3 DSIE2: the LLM mask chain's Subtracts reach the
-            // pass — both arms translated.
             let operands: Vec<ValueId> = rw.ctx.op(op).operands.clone();
-            let out_result = od.results[0];
+            let out_result = rw.ctx.op(op).results[0];
             // (:401-416) — Subtract(const, activation) =>
-            // ScaleShift(activation, scale=-1, bias=const); the
-            // equal-shape form declines.
+            // ScaleShift(activation, scale=-1, bias=const-broadcast);
+            // the equal-shape form declines
             if get_const_parent(rw.ctx, operands[0]).is_some() {
-                // (const, activation) — the reversed form below
                 let (i1, i2) = (operands[0], operands[1]);
                 if rw.ctx.value(i1).ty.shape.raw() == rw.ctx.value(i2).ty.shape.raw() {
                     return Ok(false);
                 }
-                let mul_out_shape = rw.ctx.value(out_result).ty.shape.raw().to_vec();
-                let activation_input = i1;
-                let bias_const_val = i2;
-                let out_channels = mul_out_shape[1];
+                let activation_input = i2;
+                let mul_out_shape2 = rw.ctx.value(out_result).ty.shape.raw().to_vec();
+                let out_channels = mul_out_shape2[1];
                 let elem_type = rw.ctx.value(out_result).ty.elem_type;
                 let scale_ty = NdType::new(
                     Shape(vec![1, out_channels, 1, 1]),
@@ -569,7 +712,7 @@ impl RewritePattern for ConvertBiasToScaleShift {
                 let new = rw.create_before(
                     op,
                     OpName::new("IE", "ScaleShift"),
-                    vec![activation_input, scale_val, bias_const_val],
+                    vec![activation_input, scale_val, bias_value],
                     vec![out_ty],
                 );
                 rw.ctx.set_attr(
@@ -582,19 +725,8 @@ impl RewritePattern for ConvertBiasToScaleShift {
                 return Ok(true);
             }
             // (:429-437) — Subtract(activation, const): the bias const
-            // is rescaled by -1
-            let (activation_input, bias_input) = {
-                let (i1, i2) = (operands[0], operands[1]);
-                if get_const_parent(rw.ctx, i1).is_none() {
-                    (i1, i2)
-                } else {
-                    (i2, i1)
-                }
-            };
-            if get_const_parent(rw.ctx, bias_input).is_none() {
-                return Ok(false);
-            }
-            let Some(bias_const) = get_const_parent(rw.ctx, bias_input) else {
+            // (already broadcast) is rescaled by -1
+            let Some(bias_const) = get_const_parent(rw.ctx, bias_value) else {
                 return Ok(false);
             };
             let negated = rescale_const(rw.ctx, InsertPos::Before(op), bias_const, -1.0)?;
@@ -615,45 +747,13 @@ impl RewritePattern for ConvertBiasToScaleShift {
             rw.replace_op(op, &[out]);
             return Ok(true);
         }
-        // :354-358 — the activation is the non-const side, the bias the
-        // const one
-        let (input1, input2) = (od.operands[0], od.operands[1]);
-        let lhs_is_activation = get_const_parent(rw.ctx, input1).is_none();
-        let (activation_input, bias_input) = if lhs_is_activation {
-            (input1, input2)
-        } else {
-            (input2, input1)
-        };
-        if get_const_parent(rw.ctx, bias_input).is_none() {
-            return Ok(false);
-        }
-        // :360-376 — verifyAndBroadcastInput (the non-broadcast path; the
-        // broadcast/spatial-transpose arms are loud)
-        let mul_out_shape = rw.ctx.value(od.results[0]).ty.shape.raw().to_vec();
-        let biases_shape = rw.ctx.value(bias_input).ty.shape.raw().to_vec();
-        if !verify_and_broadcast_input(rw.ctx, op, &biases_shape, &mul_out_shape)? {
-            return Ok(false);
-        }
-        // :429-437 — the Negative/Subtract bias negation: no corpus path
-        if rw
-            .ctx
-            .defining_op(bias_input)
-            .map(|d| rw.ctx.op(d).name.to_string())
-            .is_some_and(|n| n == "IE.Negative")
-        {
-            return Err(
-                "ConvertToScaleShift: the Negative-bias negation (convert_to_scale_shift.cpp:\
-                 429-437) is not translated — no corpus path reaches it"
-                    .into(),
-            );
-        }
         // :464-465 — replaceOpWithNewOp<IE::ScaleShiftOp>(type, activation,
         // /*weights=*/nullptr, biases)
-        let out_ty = rw.ctx.value(od.results[0]).ty.clone();
+        let out_ty = rw.ctx.value(rw.ctx.op(op).results[0]).ty.clone();
         let new = rw.create_before(
             op,
             OpName::new("IE", "ScaleShift"),
-            vec![activation_input, bias_input],
+            vec![activation_input, bias_value],
             vec![out_ty],
         );
         rw.ctx.set_attr(
@@ -744,6 +844,17 @@ fn rescale_const(
     );
     ctx.set_attr(new, "content_bytes", Attribute::Bytes(new_bytes.into()));
     crate::vpux::dialect::ie::propagate_storage_elem(ctx, new, decl);
+    // the reference keeps the fold SYMBOLIC (ContentAttr::rescale) —
+    // base window + the #const.Rescale transform carry the print form
+    stamp_lit_transform(
+        ctx,
+        new,
+        decl,
+        format!(
+            "#const.Rescale<{} : f64>",
+            crate::vpux::lit::mlir::fmt_f64(factor as f64)
+        ),
+    );
     Ok(new)
 }
 

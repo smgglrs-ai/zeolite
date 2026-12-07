@@ -475,9 +475,23 @@ pub fn matmul_result_shape(s1: &[i64], s2: &[i64], ta: bool, tb: bool) -> Vec<i6
 // ---- IE.SoftMaxOp (activation.td): attr axis (I64). ----
 
 pub fn softmax_axis(ctx: &IrContext, op: OpId) -> i64 {
-    ctx.get_attr(op, "axis")
-        .and_then(|a| a.as_int())
-        .unwrap_or(-1)
+    // SoftMaxOp::getAxisIndAttr — the .td pretty spelling `axisInd`;
+    // the substrate builder form uses `axis` (checked first)
+    for key in ["axis", "axisInd"] {
+        if let Some(a) = ctx.get_attr(op, key) {
+            if let Some(v) = a.as_int() {
+                return v;
+            }
+            if let Attribute::Opaque(text) = a {
+                if let Some(num) = text.trim().strip_suffix(": i64") {
+                    if let Ok(v) = num.trim().parse::<i64>() {
+                        return v;
+                    }
+                }
+            }
+        }
+    }
+    -1
 }
 
 // ---- IE.ReshapeOp (shape_manipulation.td): operand input + the

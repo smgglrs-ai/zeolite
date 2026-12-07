@@ -960,11 +960,7 @@ pub fn print_type_in(
     // 'tensor<1x2xf16, {order = #NHWC}>' (NDTypeInterface's print)
     let default = DimsOrder::from_num_dims(t.shape.rank());
     if t.order != default {
-        if let Some((name, _)) = ORDER_NAMES.iter().find(|(n, c)| {
-            DimsOrder::from_code(*c)
-                .map(|o| o == t.order)
-                .unwrap_or(false)
-        }) {
+        if let Some(name) = canonical_order_code(t.order.code()) {
             inner.push_str(&format!(", {{order = #{name}}}"));
         }
     }
@@ -1159,7 +1155,7 @@ fn f16_bits_to_f32(h: u16) -> f32 {
 
 /// The mlir float spelling (%.6e with a 2-digit signed exponent —
 /// AsmWriter::printFloat's f64 form).
-fn fmt_f64(v: f64) -> String {
+pub(crate) fn fmt_f64(v: f64) -> String {
     if v == v.trunc() && v.abs() < 1e16 && (v == 0.0 || v.is_normal()) {
         // integers still print in scientific form: 1.000000e+00
     }
@@ -2350,21 +2346,61 @@ const ORDER_NAMES: &[(&str, u64)] = &[
 
 fn alias_name_for(
     map_text: &str,
-    input_aliases: &[(String, String)],
+    _input_aliases: &[(String, String)],
     used: &mut Vec<(String, String)>,
 ) -> String {
     if let Some((name, _)) = used.iter().find(|(_, t)| t == map_text) {
         return name.clone();
     }
-    let name = if let Some((name, _)) = input_aliases.iter().find(|(_, t)| *t == map_text) {
-        name.clone()
-    } else if let Some(name) = order_name_of_map(map_text) {
+    // the output's alias table is rebuilt from scratch: canonical
+    // orders print their DimsOrder name, everything else gets a
+    // GENERATED affine_map alias (#map, #map1, ... — mlir AsmState's
+    // numbering over the map aliases only)
+    let name = if let Some(name) = order_name_of_map(map_text) {
         format!("#{name}")
     } else {
-        format!("#map{}", used.len())
+        let n = used.iter().filter(|(nm, _)| nm.starts_with("#map")).count();
+        if n == 0 {
+            "#map".to_string()
+        } else {
+            format!("#map{n}")
+        }
     };
     used.push((name.clone(), map_text.to_string()));
     name
+}
+
+/// DimsOrder::getCanonicalName's set (core/attributes/dims_order.cpp:
+/// 324-369) — the ONLY orders that print as `#NAME` aliases. Every
+/// other permutation (CNHW, WHC, ...) prints a GENERATED affine_map
+/// alias (`#map`, `#map1`, ...) — the reference's own outputs do this
+/// (NoChangesShiftReshape keeps its #CNHW input order but the
+/// re-printed attr is `#map`). ORDER_NAMES above stays the PARSE
+/// table (input files declare the wider set as top-level aliases).
+const CANONICAL_ORDER_NAMES: &[(&str, u64)] = &[
+    ("C", 0x1),
+    ("NC", 0x12),
+    ("CN", 0x21),
+    ("CHW", 0x123),
+    ("HWC", 0x231),
+    ("HCW", 0x213),
+    ("NCHW", 0x1234),
+    ("NHWC", 0x1342),
+    ("NHCW", 0x1324),
+    ("NWHC", 0x1432),
+    ("NWCH", 0x1423),
+    ("NCWH", 0x1243),
+    ("NCDHW", 0x12345),
+    ("NDHWC", 0x13452),
+    ("GNHWC", 0x12453),
+    ("YXOI", 0x3412),
+];
+
+fn canonical_order_code(code: u64) -> Option<&'static str> {
+    CANONICAL_ORDER_NAMES
+        .iter()
+        .find(|(_, c)| *c == code)
+        .map(|(n, _)| *n)
 }
 
 fn order_name_of_map(map_text: &str) -> Option<&'static str> {
@@ -2376,10 +2412,7 @@ fn order_name_of_map(map_text: &str) -> Option<&'static str> {
     for &d in perm.iter() {
         code = code * 16 + (d + 1);
     }
-    ORDER_NAMES
-        .iter()
-        .find(|(_, c)| *c == code)
-        .map(|(n, _)| *n)
+    canonical_order_code(code)
 }
 
 // ---------------------------------------------------------------------------
