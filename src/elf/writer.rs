@@ -851,6 +851,123 @@ impl Writer {
         Ok(())
     }
 
+    /// MILE-46 (memory): generateELF without the storage vector — the
+    /// same bytes written directly to a `std::io::Write`, the
+    /// caller-owned payloads (the big PROGBITS sections) streamed at
+    /// their append positions and DROPPED as written. Byte-identical to
+    /// generate_elf + set_sections_start_addr + the appendData loop by
+    /// construction: identical offsets, the gaps zero-filled exactly as
+    /// the Vec path's `vec![0u8; total]` pre-zeroing.
+    pub fn generate_elf_streaming<W: std::io::Write>(
+        &mut self,
+        payloads: Vec<(usize, Vec<u8>)>,
+        w: &mut W,
+    ) -> Result<(), ElfError> {
+        if !check_elf_magic_hdr(&self.elf_header) {
+            return Err(ElfError::implausible_state(
+                "Can't generateELF without previous call to prepareWriter!",
+            ));
+        }
+        if self.total_binary_size == 0 {
+            return Err(ElfError::range(
+                "Unknown size for blob storage. Check if you called Writer::prepareWriter",
+            ));
+        }
+        let _ = self.get_total_size();
+
+        // the write plan: (offset, payload index) — the writer-internal
+        // finalized sections (strtab/symtab/rela, the KB-class data
+        // generate_elf writes from `sections[i].data`) and the caller
+        // payloads at their per-section append positions
+        let mut small: Vec<(u64, Vec<u8>)> = Vec::new();
+        for i in 0..self.sections.len() {
+            if !self.sections[i].data.is_empty() {
+                small.push((
+                    self.sections[i].header.sh_offset,
+                    self.sections[i].data.clone(),
+                ));
+            }
+        }
+        // the ELF header at 0 and the section headers at e_shoff ride the
+        // same offset-sorted plan (the file order: ehdr, headers block,
+        // then the data sections)
+        small.push((0u64, struct_bytes(&self.elf_header).to_vec()));
+        let headers: Vec<u8> = self
+            .section_headers
+            .iter()
+            .flat_map(|h| struct_bytes(h).iter().copied())
+            .collect();
+        small.push((self.elf_header.e_shoff, headers));
+        let mut running: std::collections::HashMap<usize, u64> = std::collections::HashMap::new();
+        let mut plan: Vec<(u64, usize)> = Vec::with_capacity(payloads.len());
+        for (k, (index, data)) in payloads.iter().enumerate() {
+            let base = self.sections[*index].header.sh_offset;
+            let off = base + *running.entry(*index).or_insert(0);
+            *running.get_mut(index).unwrap() += data.len() as u64;
+            plan.push((off, k));
+        }
+        // ascending offset, stable (the Vec path's writes are
+        // order-independent; sorting keeps the gaps explicit)
+        plan.sort_by_key(|&(off, _)| off);
+        small.sort_by_key(|&(off, _)| off);
+
+        // stream: the ELF header at 0, then the interleaved small/payload
+        // writes with zero-filled gaps, then the section headers
+        let mut cursor: u64 = 0;
+        let mut write_gap = |cursor: &mut u64, target: u64, w: &mut W| -> Result<(), ElfError> {
+            if target < *cursor {
+                return Err(ElfError::runtime("overlapping blob sections"));
+            }
+            let gap = (target - *cursor) as usize;
+            if gap > 0 {
+                const ZEROS: [u8; 4096] = [0u8; 4096];
+                let mut left = gap;
+                while left > 0 {
+                    let n = left.min(ZEROS.len());
+                    w.write_all(&ZEROS[..n])
+                        .map_err(|e| ElfError::runtime(e.to_string()))?;
+                    left -= n;
+                }
+            }
+            *cursor = target;
+            Ok(())
+        };
+        let mut si = 0;
+        let mut pi = 0;
+        let mut payloads = payloads;
+        while si < small.len() || pi < plan.len() {
+            let next_small = small.get(si).map(|&(off, _)| off);
+            let next_payload = plan.get(pi).map(|&(off, _)| off);
+            let take_small = match (next_small, next_payload) {
+                (Some(a), Some(b)) => a <= b,
+                (Some(_), None) => true,
+                (None, _) => false,
+            };
+            if take_small {
+                let (off, data) = &small[si];
+                write_gap(&mut cursor, *off, w)?;
+                w.write_all(data)
+                    .map_err(|e| ElfError::runtime(e.to_string()))?;
+                cursor += data.len() as u64;
+                si += 1;
+            } else {
+                let (off, k) = plan[pi];
+                write_gap(&mut cursor, off, w)?;
+                // take ownership so the payload frees on write
+                let data = std::mem::take(&mut payloads[k].1);
+                w.write_all(&data)
+                    .map_err(|e| ElfError::runtime(e.to_string()))?;
+                cursor += data.len() as u64;
+                pi += 1;
+            }
+        }
+        // trailing padding to the prepared total (the Vec path's
+        // pre-zeroed tail)
+        write_gap(&mut cursor, self.get_total_size() as u64, w)?;
+        w.flush().map_err(|e| ElfError::runtime(e.to_string()))?;
+        Ok(())
+    }
+
     /// Writer::getTotalSize (writer.cpp:114-116).
     pub fn get_total_size(&self) -> usize {
         self.total_binary_size

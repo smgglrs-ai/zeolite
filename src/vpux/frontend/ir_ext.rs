@@ -351,7 +351,7 @@ impl IeModule<'_> {
                             b.ctx().set_attr(
                                 sop,
                                 "content_bytes",
-                                crate::vpux::ir::Attribute::Bytes(c.as_slice().to_vec()),
+                                crate::vpux::ir::Attribute::Bytes(c.as_slice().to_vec().into()),
                             );
                             // keep the pre-Bytes print form
                             // ("Content(Content(N bytes @ off))")
@@ -373,7 +373,7 @@ impl IeModule<'_> {
                     b.ctx().set_attr(
                         sop,
                         "content_bytes",
-                        crate::vpux::ir::Attribute::Bytes(bytes.clone()),
+                        crate::vpux::ir::Attribute::Bytes(bytes.clone().into()),
                     );
                 }
                 let bctx = b.ctx();

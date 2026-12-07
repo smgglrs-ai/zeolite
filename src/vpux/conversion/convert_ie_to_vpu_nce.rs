@@ -1319,7 +1319,8 @@ mod tests {
                 )],
                 body,
             );
-            b.ctx().set_attr(w, "content", Attribute::Bytes(bytes));
+            b.ctx()
+                .set_attr(w, "content", Attribute::Bytes(bytes.into()));
             let wv = b.ctx().op(w).results[0];
             let conv = b.create(
                 OpName::new("IE", "Convolution"),

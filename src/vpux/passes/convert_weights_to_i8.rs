@@ -135,8 +135,11 @@ fn replace_const_declare(
         "content",
         Attribute::Opaque(format!("Content({} bytes)", new_bytes.len())),
     );
-    rw.ctx
-        .set_attr(new_const, "content_bytes", Attribute::Bytes(new_bytes));
+    rw.ctx.set_attr(
+        new_const,
+        "content_bytes",
+        Attribute::Bytes(new_bytes.into()),
+    );
     // carry the storage-elem stamp if the source carried one
     if let Some(Attribute::Str(s)) = rw.ctx.get_attr(orig, "storage_elem").cloned() {
         rw.ctx
@@ -382,8 +385,11 @@ mod tests {
         .with_quant(std::rc::Rc::new(q));
         let weight = b.create(DECLARE(), vec![], vec![ty.clone()], body);
         let bytes: Vec<u8> = (0u32..32).map(|i| (200 + i) as u8).collect();
-        b.ctx()
-            .set_attr(weight, "content_bytes", Attribute::Bytes(bytes.clone()));
+        b.ctx().set_attr(
+            weight,
+            "content_bytes",
+            Attribute::Bytes(bytes.clone().into()),
+        );
         // the f16 activation const + the conv over the weight
         let act = b.create(
             DECLARE(),

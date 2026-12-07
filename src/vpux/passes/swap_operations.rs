@@ -434,7 +434,7 @@ fn align_constant(
                     ctx.set_attr(
                         new_const,
                         "content_bytes",
-                        crate::vpux::ir::Attribute::Bytes(new_bytes),
+                        crate::vpux::ir::Attribute::Bytes(new_bytes.into()),
                     );
                     ie::propagate_storage_elem(ctx, new_const, decl);
                     return Ok(Some(ctx.op(new_const).results[0]));
@@ -534,7 +534,7 @@ mod tests {
             block,
         );
         b.ctx()
-            .set_attr(c, "content_bytes", Attribute::Bytes(bytes));
+            .set_attr(c, "content_bytes", Attribute::Bytes(bytes.into()));
         b.ctx().op(c).results[0]
     }
 

@@ -630,7 +630,7 @@ mod tests {
         b.ctx().set_attr(
             w,
             "content_bytes",
-            Attribute::Bytes(vec![0u8; 2048 * 12 * 128 / 2]),
+            Attribute::Bytes(vec![0u8; 2048 * 12 * 128 / 2].into()),
         );
         let s = b.create(
             DECLARE(),
@@ -641,7 +641,7 @@ mod tests {
         b.ctx().set_attr(
             s,
             "content_bytes",
-            Attribute::Bytes(vec![0u8; 2048 * 12 * 2]),
+            Attribute::Bytes(vec![0u8; 2048 * 12 * 2].into()),
         );
         let wv = b.ctx().op(w).results[0];
         let sv = b.ctx().op(s).results[0];
@@ -673,8 +673,11 @@ mod tests {
             .set_attr(ar, "shape_value", Attribute::IntArray(vec![2048, 1536]));
         let arv = b.ctx().op(ar).results[0];
         let lhs = b.create(DECLARE(), vec![], vec![ty(&[1, 1536], ElemType::F16)], body);
-        b.ctx()
-            .set_attr(lhs, "content_bytes", Attribute::Bytes(vec![0u8; 1536 * 2]));
+        b.ctx().set_attr(
+            lhs,
+            "content_bytes",
+            Attribute::Bytes(vec![0u8; 1536 * 2].into()),
+        );
         let lhsv = b.ctx().op(lhs).results[0];
         let fc = b.create(
             FULLY_CONNECTED(),

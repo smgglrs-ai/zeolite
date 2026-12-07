@@ -480,9 +480,9 @@ fn handle_pool_with_padding_avg(rw: &mut PatternRewriter, orig: OpId) -> Result<
     };
     let bytes: Vec<u8> = one_elem.repeat(weight_shape.iter().product::<i64>() as usize);
     rw.ctx
-        .set_attr(weights, "content", Attribute::Bytes(bytes.clone()));
+        .set_attr(weights, "content", Attribute::Bytes(bytes.clone().into()));
     rw.ctx
-        .set_attr(weights, "content_bytes", Attribute::Bytes(bytes));
+        .set_attr(weights, "content_bytes", Attribute::Bytes(bytes.into()));
     // :541-561 — the GroupConvolution with groups = C
     let out_ty = rw.ctx.value(rw.ctx.op(orig).results[0]).ty.clone();
     let gconv = rw.create_before(
@@ -800,9 +800,9 @@ fn get_extended_activation(rw: &mut PatternRewriter, orig: OpId) -> Result<Value
         };
         let bytes = vec![0u8; n * per];
         rw.ctx
-            .set_attr(cst, "content", Attribute::Bytes(bytes.clone()));
+            .set_attr(cst, "content", Attribute::Bytes(bytes.clone().into()));
         rw.ctx
-            .set_attr(cst, "content_bytes", Attribute::Bytes(bytes));
+            .set_attr(cst, "content_bytes", Attribute::Bytes(bytes.into()));
         rw.ctx.op(cst).results[0]
     };
 

@@ -308,7 +308,7 @@ fn patch_task(ctx: &mut IrContext, task: OpId) -> Result<(), PassError> {
         .get_attr(table_const, "content_bytes")
         .or_else(|| ctx.get_attr(table_const, "content"))
     {
-        Some(Attribute::Bytes(b)) => b.clone(),
+        Some(Attribute::Bytes(b)) => b.to_vec(),
         _ => {
             return Err(PassError {
                 pass: PASS,
@@ -408,7 +408,11 @@ fn patch_task(ctx: &mut IrContext, task: OpId) -> Result<(), PassError> {
         ctx.op(table_const).loc.clone(),
         InsertPos::Before(table_const),
     );
-    ctx.set_attr(new_const, "content_bytes", Attribute::Bytes(bytes.clone()));
+    ctx.set_attr(
+        new_const,
+        "content_bytes",
+        Attribute::Bytes(bytes.clone().into()),
+    );
     // MILE-35: the swizzlingKey propagation — the reference's patch
     // product inherits the SOURCE const's type (DeclareOp::create with
     // cstOp.getOutput().getType() — the type carries the swizzling
@@ -429,7 +433,7 @@ fn patch_task(ctx: &mut IrContext, task: OpId) -> Result<(), PassError> {
     // patched bytes (content_attr_of's DENSE-ATTR regime) — stamped
     // as `content` so the folder sees it; `content_bytes` stays for
     // the byte-window consumers.
-    ctx.set_attr(new_const, "content", Attribute::Bytes(bytes));
+    ctx.set_attr(new_const, "content", Attribute::Bytes(bytes.into()));
     let old_result = ctx.op(table_const).results[0];
     let new_result = ctx.op(new_const).results[0];
     // cstLoadOp->setOperand(0, newConstOp.getOutput())

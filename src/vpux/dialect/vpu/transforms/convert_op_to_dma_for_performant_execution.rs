@@ -170,9 +170,9 @@ fn handle_negative_indices(
         return indices;
     }
     let content: Option<Vec<u8>> = match ctx.get_attr(decl, "content_bytes") {
-        Some(crate::vpux::ir::Attribute::Bytes(b)) => Some(b.clone()),
+        Some(crate::vpux::ir::Attribute::Bytes(b)) => Some(b.to_vec()),
         _ => match ctx.get_attr(decl, "content") {
-            Some(crate::vpux::ir::Attribute::Bytes(b)) => Some(b.clone()),
+            Some(crate::vpux::ir::Attribute::Bytes(b)) => Some(b.to_vec()),
             _ => None,
         },
     };
@@ -219,7 +219,7 @@ fn handle_negative_indices(
     ctx.set_attr(
         new,
         "content_bytes",
-        crate::vpux::ir::Attribute::Bytes(new_bytes),
+        crate::vpux::ir::Attribute::Bytes(new_bytes.into()),
     );
     ctx.op(new).results[0]
 }
@@ -443,7 +443,7 @@ fn const_decl_content(ctx: &IrContext, input: ValueId) -> Option<(OpId, Vec<u8>)
             _ => return None,
         },
     };
-    Some((decl, bytes))
+    Some((decl, bytes.to_vec()))
 }
 
 /// Materialize the folded constant: the new const.Declare takes the
@@ -474,7 +474,7 @@ fn materialize_folded_const(
     ctx.set_attr(
         new,
         "content_bytes",
-        crate::vpux::ir::Attribute::Bytes(bytes),
+        crate::vpux::ir::Attribute::Bytes(bytes.into()),
     );
     FOLD_CHAIN.with(|c| c.borrow_mut().extend([source, new]));
     ctx.op(new).results[0]
@@ -1254,7 +1254,7 @@ mod tests {
         ctx.set_attr(
             cst,
             "content_bytes",
-            crate::vpux::ir::Attribute::Bytes((-1i32).to_le_bytes().to_vec()),
+            crate::vpux::ir::Attribute::Bytes((-1i32).to_le_bytes().to_vec().into()),
         );
         let cst_val = ctx.op(cst).results[0];
         crate::vpux::dialect::ie::set_operand(&mut ctx, gather, 1, cst_val);

@@ -97,7 +97,7 @@ fn create_const_i32(
         "content",
         Attribute::Opaque(format!("Content(Content({} bytes @ 0))", bytes.len())),
     );
-    ctx.set_attr(op, "content_bytes", Attribute::Bytes(bytes));
+    ctx.set_attr(op, "content_bytes", Attribute::Bytes(bytes.into()));
     ctx.op(op).results[0]
 }
 
@@ -126,7 +126,7 @@ fn create_float_const_f16(
         "content",
         Attribute::Opaque(format!("Content(Content({} bytes @ 0))", bytes.len())),
     );
-    ctx.set_attr(op, "content_bytes", Attribute::Bytes(bytes));
+    ctx.set_attr(op, "content_bytes", Attribute::Bytes(bytes.into()));
     ctx.op(op).results[0]
 }
 

@@ -318,7 +318,11 @@ fn try_to_sparsify(ctx: &mut IrContext, nce_op: OpId, weights_op: OpId) -> Resul
                 Some(format!("{loc}")),
                 InsertPos::Before(weights_op),
             );
-            ctx.set_attr(sparsified_const, "content", Attribute::Bytes(sparsified));
+            ctx.set_attr(
+                sparsified_const,
+                "content",
+                Attribute::Bytes(sparsified.into()),
+            );
             // The sparsity map type: inferWeightsSparsityMapShape
             // (nce_sparsity.cpp:342-349) — [OC, 1, 1,
             // alignValUp(workloadSize, 128) BITS] of i1; the substrate
@@ -340,7 +344,7 @@ fn try_to_sparsify(ctx: &mut IrContext, nce_op: OpId, weights_op: OpId) -> Resul
                 Some(format!("{loc}")),
                 InsertPos::Before(weights_op),
             );
-            ctx.set_attr(map_const, "content", Attribute::Bytes(sparsity_map));
+            ctx.set_attr(map_const, "content", Attribute::Bytes(sparsity_map.into()));
             let data_v = ctx.op(sparsified_const).results[0];
             let map_v = ctx.op(map_const).results[0];
             let grouped = create_op_at(
@@ -475,7 +479,7 @@ fn const_content(ctx: &IrContext, op: OpId) -> Option<Vec<u8>> {
         ctx.get_attr(op, "content")
             .or_else(|| ctx.get_attr(op, "content_bytes"))
             .and_then(|a| match a {
-                Attribute::Bytes(b) => Some(b.clone()),
+                Attribute::Bytes(b) => Some(b.to_vec()),
                 _ => None,
             })
     })

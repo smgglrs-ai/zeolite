@@ -295,7 +295,11 @@ fn fuse_constants(ctx: &mut IrContext, task: OpId) -> Result<(), PassError> {
         )),
         InsertPos::Before(anchor),
     );
-    ctx.set_attr(fused_const, "content_bytes", Attribute::Bytes(content));
+    ctx.set_attr(
+        fused_const,
+        "content_bytes",
+        Attribute::Bytes(content.into()),
+    );
 
     // createAllocOp (:36-53, the non-distributed arm): the memref.alloc
     // in CMX_NN carrying the fused type

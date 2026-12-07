@@ -123,7 +123,7 @@ impl RewritePattern for TileAddUnsqueeze {
                 Attribute::Opaque(format!("Content(Content({} bytes @ 0))", bytes.len())),
             );
             rw.ctx
-                .set_attr(cst, "content_bytes", Attribute::Bytes(bytes));
+                .set_attr(cst, "content_bytes", Attribute::Bytes(bytes.into()));
             let axes_val = rw.ctx.op(cst).results[0];
             // the unsqueezed input type: the leading 1-dims inserted
             let in_ty = rw.ctx.value(input).ty.clone();

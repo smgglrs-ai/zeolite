@@ -10,7 +10,7 @@ use zeolite::vpux::backend::lower_vpu2_vpuip::{
 use zeolite::vpux::backend::npu40xx::run_default_hw_tail;
 use zeolite::vpux::backend::vpu_pipeline::build_vpu_default_hw_pipeline_40xx;
 use zeolite::vpux::conversion::convert_layers_to_vpu::ConvertLayers2VPUPass;
-use zeolite::vpux::elf_out::blob::{emit_blob, PerfInput};
+use zeolite::vpux::elf_out::blob::{emit_blob, emit_blob_to_file, PerfInput};
 use zeolite::vpux::frontend::ie::{import_network, ImportNetworkConfig};
 use zeolite::vpux::frontend::ir_ext::IeModule;
 use zeolite::vpux::frontend::ov_ir::read_model;
@@ -201,6 +201,46 @@ fn the_rope_full_blob_diff() {
     // the deliverable; assert the blob is at least well-formed
     assert!(!blob.is_empty());
     assert_eq!(blob[..4], [0x7f, b'E', b'L', b'F']);
+}
+
+/// MILE-46 (memory): THE STREAMING-vs-VEC BYTE-IDENTITY GATE —
+/// `emit_blob_to_file` (the payloads freed as written, no whole-blob
+/// Vec) must produce BYTE-IDENTICAL output to the in-memory
+/// `emit_blob` on the rope chain (the LLM emission's memory lever).
+#[test]
+fn the_streaming_emission_is_byte_identical() {
+    let (ctx, module) = run_chain_with_module("zattn-rope");
+    let perf = PerfInput {
+        ticks: [[175; 5], [143; 5], [121; 5], [105; 5], [92; 5]],
+        activity_factor: 0.0,
+    };
+    let vec_blob = emit_blob(&ctx, &module, &perf).expect("the rope blob emission");
+    std::fs::create_dir_all("/tmp/opencode").ok();
+    let path = std::path::PathBuf::from("/tmp/opencode/zeolite-m46-stream-rope.blob");
+    let _ = std::fs::remove_file(&path);
+    emit_blob_to_file(&ctx, &module, &perf, &path).expect("the streaming emission");
+    let file_blob = std::fs::read(&path).expect("read the streamed blob back");
+    assert_eq!(vec_blob.len(), file_blob.len(), "streamed size mismatch");
+    assert_eq!(vec_blob, file_blob, "streamed bytes mismatch");
+}
+
+/// MILE-46 (memory): the streaming gate on the DPU form (the
+/// buffer.Constant payload sections — the heavy-payload class the LLM
+/// emission streams).
+#[test]
+fn the_streaming_emission_is_byte_identical_dpu_form() {
+    let (ctx, module) = run_chain_with_module("zattn-m4");
+    let perf = PerfInput {
+        ticks: [[148; 5], [121; 5], [102; 5], [89; 5], [78; 5]],
+        activity_factor: 0.0006349662435241044,
+    };
+    let vec_blob = emit_blob(&ctx, &module, &perf).expect("the m4 blob emission");
+    std::fs::create_dir_all("/tmp/opencode").ok();
+    let path = std::path::PathBuf::from("/tmp/opencode/zeolite-m46-stream-m4.blob");
+    let _ = std::fs::remove_file(&path);
+    emit_blob_to_file(&ctx, &module, &perf, &path).expect("the streaming emission");
+    let file_blob = std::fs::read(&path).expect("read the streamed blob back");
+    assert_eq!(vec_blob, file_blob, "streamed bytes mismatch (DPU form)");
 }
 
 /// THE COMPILE-PERF PROTOCOL (scripts/vpux-perf.sh): warm page cache,

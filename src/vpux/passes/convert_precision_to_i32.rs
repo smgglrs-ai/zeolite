@@ -188,7 +188,7 @@ mod tests {
             b.ctx().set_attr(
                 konst,
                 "content_bytes",
-                Attribute::Bytes(vec![0xFD, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]),
+                Attribute::Bytes(vec![0xFD, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF].into()),
             );
             let kv = b.ctx().op(konst).results[0];
             let add = b.create(
@@ -236,7 +236,7 @@ mod tests {
         );
         assert_eq!(
             ctx.get_attr(konst, "content_bytes"),
-            Some(&Attribute::Bytes(vec![0xFD, 0xFF, 0xFF, 0xFF])),
+            Some(&Attribute::Bytes(vec![0xFD, 0xFF, 0xFF, 0xFF].into())),
             "the i64->i32 const fold casts the bytes (the low LE word)"
         );
     }

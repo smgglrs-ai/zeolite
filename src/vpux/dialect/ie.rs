@@ -682,13 +682,13 @@ pub fn create_or_fold_convert(
         let content_bytes = ctx.op(decl).attrs.get("content_bytes").cloned();
         // the baked byte cast (see the doc comment above): i64 -> i32
         // re-windows each 8-byte LE element to its 4-byte LE low word
-        let cast_bytes = |b: &Vec<u8>| -> Vec<u8> {
+        let cast_bytes = |b: &[u8]| -> Vec<u8> {
             if in_ty.elem_type == ElemType::I64 && dst_elem == ElemType::I32 {
                 b.chunks_exact(8)
                     .flat_map(|w| w[..4].to_vec())
                     .collect::<Vec<u8>>()
             } else {
-                b.clone()
+                b.to_vec()
             }
         };
         let new = crate::vpux::ir::create_op_at(
@@ -702,7 +702,7 @@ pub fn create_or_fold_convert(
         if let Some(c) = content {
             let c = match &c {
                 crate::vpux::ir::Attribute::Bytes(b) => {
-                    crate::vpux::ir::Attribute::Bytes(cast_bytes(b))
+                    crate::vpux::ir::Attribute::Bytes(cast_bytes(b).into())
                 }
                 other => other.clone(),
             };
@@ -711,7 +711,7 @@ pub fn create_or_fold_convert(
         if let Some(cb) = content_bytes {
             let cb = match &cb {
                 crate::vpux::ir::Attribute::Bytes(b) => {
-                    crate::vpux::ir::Attribute::Bytes(cast_bytes(b))
+                    crate::vpux::ir::Attribute::Bytes(cast_bytes(b).into())
                 }
                 other => other.clone(),
             };
@@ -803,7 +803,7 @@ pub fn const_payload_bytes(ctx: &IrContext, op: OpId) -> Option<Vec<u8>> {
         .get("content_bytes")
         .or_else(|| od.attrs.get("content"))
     {
-        Some(Attribute::Bytes(b)) => Some(b.clone()),
+        Some(Attribute::Bytes(b)) => Some(b.to_vec()),
         _ => None,
     }
 }

@@ -259,12 +259,12 @@ mod tests {
             b.ctx().set_attr(
                 w,
                 "content",
-                crate::vpux::ir::Attribute::Bytes(vec![0u8; 10 * 256 * 2]),
+                crate::vpux::ir::Attribute::Bytes(vec![0u8; 10 * 256 * 2].into()),
             );
             b.ctx().set_attr(
                 bi,
                 "content",
-                crate::vpux::ir::Attribute::Bytes(vec![0u8; 10 * 2]),
+                crate::vpux::ir::Attribute::Bytes(vec![0u8; 10 * 2].into()),
             );
             input = b.ctx().op(i).results[0];
             weights = b.ctx().op(w).results[0];

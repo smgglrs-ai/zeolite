@@ -275,7 +275,7 @@ impl EliminateSameSiblingConcat {
         if bytes.is_empty() || !bytes[1..].iter().all(|&b| b == bytes[0]) {
             return None;
         }
-        Some(bytes)
+        Some(bytes.to_vec())
     }
 }
 

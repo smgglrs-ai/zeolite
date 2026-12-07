@@ -554,7 +554,7 @@ pub fn create_tensor_from_table_data(
         Some(loc.to_string()),
         pos,
     );
-    ctx.set_attr(op, "content", Attribute::Bytes(bytes));
+    ctx.set_attr(op, "content", Attribute::Bytes(bytes.into()));
     op
 }
 
@@ -702,7 +702,7 @@ pub fn align_conv_weights_tensor(
         Some(format!("{loc}.aligned")),
         pos,
     );
-    ctx.set_attr(new_const, "content", Attribute::Bytes(nhwc_bytes));
+    ctx.set_attr(new_const, "content", Attribute::Bytes(nhwc_bytes.into()));
     crate::vpux::dialect::ie::propagate_storage_elem(ctx, new_const, def);
     Ok(ctx.op(new_const).results[0])
 }
@@ -863,7 +863,7 @@ pub fn align_depth_wise_weights_tensor(
         Some(format!("{loc}.aligned")),
         pos,
     );
-    ctx.set_attr(new_const, "content", Attribute::Bytes(nhwc_bytes));
+    ctx.set_attr(new_const, "content", Attribute::Bytes(nhwc_bytes.into()));
     crate::vpux::dialect::ie::propagate_storage_elem(ctx, new_const, def);
     Ok(ctx.op(new_const).results[0])
 }

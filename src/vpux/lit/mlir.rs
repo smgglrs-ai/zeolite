@@ -548,8 +548,8 @@ fn parse_const_declare(
         let mut b = OpBuilder::new(ctx);
         b.create(OpName::new("const", "Declare"), vec![], vec![res_ty], body)
     };
-    ctx.set_attr(created, "content", Attribute::Bytes(bytes.clone()));
-    ctx.set_attr(created, "content_bytes", Attribute::Bytes(bytes));
+    ctx.set_attr(created, "content", Attribute::Bytes(bytes.clone().into()));
+    ctx.set_attr(created, "content_bytes", Attribute::Bytes(bytes.into()));
     if let Some(count) = splat_count {
         ctx.set_attr(
             created,
@@ -1863,12 +1863,12 @@ fn const_print_parts(ctx: &IrContext, op: OpId) -> (String, String, String) {
     };
     let base_ty = parse_type(&base_text).unwrap_or_else(|_| res_ty.clone());
     let window: Option<Vec<u8>> = match ctx.get_attr(op, "lit_base_bytes") {
-        Some(Attribute::Bytes(b)) => Some(b.clone()),
+        Some(Attribute::Bytes(b)) => Some(b.to_vec()),
         _ => match ctx
             .get_attr(op, "content_bytes")
             .or_else(|| ctx.get_attr(op, "content"))
         {
-            Some(Attribute::Bytes(b)) => Some(b.clone()),
+            Some(Attribute::Bytes(b)) => Some(b.to_vec()),
             _ => None,
         },
     };

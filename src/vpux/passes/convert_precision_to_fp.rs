@@ -427,7 +427,7 @@ impl Pass for ConvertPrecisionToFPPass {
                 } else {
                     (clamped as f32).to_le_bytes().to_vec()
                 };
-                module.set_attr(op, "content_bytes", Attribute::Bytes(new_bytes));
+                module.set_attr(op, "content_bytes", Attribute::Bytes(new_bytes.into()));
             }
         }
 

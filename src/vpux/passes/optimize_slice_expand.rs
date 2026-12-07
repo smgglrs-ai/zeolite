@@ -1081,9 +1081,13 @@ impl RewritePattern for OptimizeSliceLayoutCastChainExpandPattern {
                     vec![out_ty],
                 );
                 rw.ctx.op_mut(new).loc = loc;
+                rw.ctx.set_attr(
+                    new,
+                    "content_bytes",
+                    Attribute::Bytes(padded.clone().into()),
+                );
                 rw.ctx
-                    .set_attr(new, "content_bytes", Attribute::Bytes(padded.clone()));
-                rw.ctx.set_attr(new, "content", Attribute::Bytes(padded));
+                    .set_attr(new, "content", Attribute::Bytes(padded.into()));
                 rw.ctx.op(new).results[0]
             };
 

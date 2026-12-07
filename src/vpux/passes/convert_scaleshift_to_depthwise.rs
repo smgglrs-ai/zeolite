@@ -300,7 +300,7 @@ mod tests {
             b.ctx().set_attr(
                 w,
                 "content_bytes",
-                Attribute::Bytes(vec![bits.to_le_bytes(); 12].concat()),
+                Attribute::Bytes(vec![bits.to_le_bytes(); 12].concat().into()),
             );
             let (av, wv) = (b.ctx().op(act).results[0], b.ctx().op(w).results[0]);
             ss = b.create(

@@ -174,7 +174,11 @@ fn replace_mask_fp16_min_with_inf(ctx: &mut IrContext, op: OpId) -> bool {
             "content",
             Attribute::Opaque(format!("Content(Content({} bytes @ 0))", inf_bytes.len())),
         );
-        ctx.set_attr(new_const, "content_bytes", Attribute::Bytes(inf_bytes));
+        ctx.set_attr(
+            new_const,
+            "content_bytes",
+            Attribute::Bytes(inf_bytes.into()),
+        );
         let new_val = ctx.op(new_const).results[0];
         // selectOp->setOperand(operandIdx, minusInfConst) — through the
         // use-tracked API
@@ -286,7 +290,7 @@ fn create_i32_shape_const(
         "content",
         Attribute::Opaque(format!("Content(Content({} bytes @ 0))", bytes.len())),
     );
-    ctx.set_attr(op, "content_bytes", Attribute::Bytes(bytes));
+    ctx.set_attr(op, "content_bytes", Attribute::Bytes(bytes.into()));
     ctx.op(op).results[0]
 }
 

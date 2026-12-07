@@ -1113,7 +1113,7 @@ fn fold_const_subview(ctx: &mut IrContext, op: OpId) -> Option<ValueId> {
             ctx.set_attr(
                 new,
                 "content_bytes",
-                crate::vpux::ir::Attribute::Bytes(b[start..end].to_vec()),
+                crate::vpux::ir::Attribute::Bytes(b[start..end].to_vec().into()),
             );
         }
     }
@@ -1627,7 +1627,7 @@ fn fold_const_declare(
             }
             _ => None,
         };
-        let value = permuted.map(Attribute::Bytes).unwrap_or(cb);
+        let value = permuted.map(|v| Attribute::Bytes(v.into())).unwrap_or(cb);
         ctx.set_attr(new, "content_bytes", value.clone());
         if same_as_content {
             ctx.set_attr(new, "content", value);
@@ -1647,7 +1647,11 @@ fn fold_const_declare(
             }
             _ => None,
         };
-        ctx.set_attr(new, "content", permuted.map(Attribute::Bytes).unwrap_or(c));
+        ctx.set_attr(
+            new,
+            "content",
+            permuted.map(|v| Attribute::Bytes(v.into())).unwrap_or(c),
+        );
     }
     let key = derived_content_attr(ctx, def, format!("{kind}::{out_ty_for_perm:?}"));
     ctx.set_attr(new, "content_attr", key);
@@ -1794,7 +1798,7 @@ fn fold_const_declare_transpose(
                 }
                 _ => None,
             };
-            let value = permuted.map(Attribute::Bytes).unwrap_or(c);
+            let value = permuted.map(|v| Attribute::Bytes(v.into())).unwrap_or(c);
             ctx.set_attr(new, key, value.clone());
             if both_windows_equal {
                 ctx.set_attr(new, "content", value);
@@ -1871,9 +1875,9 @@ fn const_value_window(
         Some(Attribute::Opaque(t)) => {
             let ty = crate::vpux::lit::mlir::parse_type(t).ok()?;
             let bytes = match ctx.get_attr(def, "lit_base_bytes") {
-                Some(Attribute::Bytes(b)) => b.as_slice(),
+                Some(Attribute::Bytes(b)) => &b[..],
                 _ => match ctx.get_attr(def, "content_bytes") {
-                    Some(Attribute::Bytes(b)) => b.as_slice(),
+                    Some(Attribute::Bytes(b)) => &b[..],
                     _ => return None,
                 },
             };
@@ -1882,13 +1886,13 @@ fn const_value_window(
         _ => {
             let ty = ctx.value(ctx.op(def).results[0]).ty.clone();
             match ctx.get_attr(def, "content_bytes") {
-                Some(Attribute::Bytes(b)) => Some((b.as_slice(), ty.elem_type)),
+                Some(Attribute::Bytes(b)) => Some((&b[..], ty.elem_type)),
                 // MILE-24: the weights-table consts carry their window
                 // under "content" alone (create_tensor_from_table_data,
                 // nce_sparsity.rs:557 — the KG-table builder's
                 // convention); the tiling band's wtbl slices fold on it
                 _ => match ctx.get_attr(def, "content") {
-                    Some(Attribute::Bytes(b)) => Some((b.as_slice(), ty.elem_type)),
+                    Some(Attribute::Bytes(b)) => Some((&b[..], ty.elem_type)),
                     _ => None,
                 },
             }
@@ -1956,9 +1960,13 @@ fn fold_const_multiply(ctx: &mut IrContext, op: OpId) -> Option<ValueId> {
         Some(format!("{base_loc}.multiply")),
         InsertPos::Before(op),
     );
-    ctx.set_attr(new, "content_bytes", Attribute::Bytes(product.clone()));
+    ctx.set_attr(
+        new,
+        "content_bytes",
+        Attribute::Bytes(product.clone().into()),
+    );
     if ctx.op(ldef).attrs.get("content_bytes") == ctx.op(ldef).attrs.get("content") {
-        ctx.set_attr(new, "content", Attribute::Bytes(product));
+        ctx.set_attr(new, "content", Attribute::Bytes(product.into()));
     }
     let rhs_key = content_attr_of(ctx, rdef)
         .map(|k| format!("{k:?}"))
@@ -2158,9 +2166,13 @@ fn fold_const_slice(ctx: &mut IrContext, op: OpId) -> Option<ValueId> {
         Some(format!("{base_loc}.subview")),
         InsertPos::Before(op),
     );
-    ctx.set_attr(new, "content_bytes", Attribute::Bytes(window.clone()));
+    ctx.set_attr(
+        new,
+        "content_bytes",
+        Attribute::Bytes(window.clone().into()),
+    );
     if ctx.op(def).attrs.get("content_bytes") == ctx.op(def).attrs.get("content") {
-        ctx.set_attr(new, "content", Attribute::Bytes(window));
+        ctx.set_attr(new, "content", Attribute::Bytes(window.into()));
     }
     let key = derived_content_attr(ctx, def, format!("subview::{offsets:?}::{out_ty:?}"));
     ctx.set_attr(new, "content_attr", key);
@@ -6471,7 +6483,7 @@ impl RewritePattern for FuseConstConcat {
         rw.ctx.set_attr(
             new,
             "content_bytes",
-            crate::vpux::ir::Attribute::Bytes(out_bytes),
+            crate::vpux::ir::Attribute::Bytes(out_bytes.into()),
         );
         let new_res = rw.ctx.op(new).results[0];
         rw.replace_op(op, &[new_res]);
@@ -7040,7 +7052,7 @@ mod tests {
             b.ctx().set_attr(
                 c,
                 "content_bytes",
-                Attribute::Bytes(vec![0u8, 1, 2, 3, 4, 5]),
+                Attribute::Bytes(vec![0u8, 1, 2, 3, 4, 5].into()),
             );
             let cv = b.ctx().op(c).results[0];
             let ro = b.create(
@@ -7066,7 +7078,7 @@ mod tests {
         // enumeration (d1,d0) → 0,3,1,4,2,5
         assert_eq!(
             ctx.get_attr(folded, "content_bytes"),
-            Some(&Attribute::Bytes(vec![0u8, 3, 1, 4, 2, 5]))
+            Some(&Attribute::Bytes(vec![0u8, 3, 1, 4, 2, 5].into()))
         );
     }
 

@@ -866,10 +866,10 @@ fn stage_2a_expansion_flips_the_nce_no_op() {
                     continue;
                 }
                 let b: Vec<u8> = match ctx.get_attr(def, "content_bytes") {
-                    Some(zeolite::vpux::ir::Attribute::Bytes(b)) => b.clone(),
+                    Some(zeolite::vpux::ir::Attribute::Bytes(b)) => b.to_vec(),
                     _ => match ctx.get_attr(def, "content") {
                         // create_tensor_from_table_data writes the "content" form
-                        Some(zeolite::vpux::ir::Attribute::Bytes(b)) => b.clone(),
+                        Some(zeolite::vpux::ir::Attribute::Bytes(b)) => b.to_vec(),
                         _ => panic!("KG table const without content"),
                     },
                 };

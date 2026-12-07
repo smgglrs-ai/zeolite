@@ -98,8 +98,12 @@ impl Pass for ApplySwizzlingPass {
             };
             let result = ctx.op(c).results[0];
             ctx.values[result.0 as usize].ty = new_ty;
-            ctx.set_attr(c, "content_bytes", Attribute::Bytes(swizzled.clone()));
-            ctx.set_attr(c, "content", Attribute::Bytes(swizzled));
+            ctx.set_attr(
+                c,
+                "content_bytes",
+                Attribute::Bytes(swizzled.clone().into()),
+            );
+            ctx.set_attr(c, "content", Attribute::Bytes(swizzled.into()));
         }
         Ok(())
     }

@@ -161,7 +161,11 @@ pub enum Attribute {
     Array(Vec<Attribute>),
     /// Raw const-content bytes (Const::ContentAttr's data window) — the
     /// payload the const-folding paths (isSplat, clamp checks) read.
-    Bytes(Vec<u8>),
+    /// MILE-46 (memory): Arc-backed — the const population is cloned
+    /// through the tiling/unroll/canonicalizer members (the K-split
+    /// weight tiles alone re-clone every base window); a Vec here
+    /// duplicated the multi-GB payload per clone. Clone now shares.
+    Bytes(std::sync::Arc<[u8]>),
     /// Attributes not yet modeled by a typed form — carried without loss.
     Opaque(String),
 }

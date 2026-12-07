@@ -1723,7 +1723,7 @@ mod tests {
                     body,
                 );
                 b.ctx()
-                    .set_attr(c, "content_bytes", Attribute::Bytes(vec![0u8; 2]));
+                    .set_attr(c, "content_bytes", Attribute::Bytes(vec![0u8; 2].into()));
                 c
             };
             let mp1_out = b.ctx().op(mp1).results[0];

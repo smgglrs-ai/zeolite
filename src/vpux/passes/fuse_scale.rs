@@ -410,7 +410,7 @@ mod tests {
             b.ctx().set_attr(
                 konst,
                 "content_bytes",
-                Attribute::Bytes(vec![243, 4, 181, 61]),
+                Attribute::Bytes(vec![243, 4, 181, 61].into()),
             );
             let kv = b.ctx().op(konst).results[0];
             let mm = b.create(
@@ -499,7 +499,7 @@ mod tests {
             b.ctx().set_attr(
                 konst,
                 "content_bytes",
-                Attribute::Bytes(vec![243, 4, 181, 61]),
+                Attribute::Bytes(vec![243, 4, 181, 61].into()),
             );
             let kv = b.ctx().op(konst).results[0];
             let mm = b.create(

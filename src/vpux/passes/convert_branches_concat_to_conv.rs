@@ -265,7 +265,7 @@ fn create_weights_for_scale(
         Attribute::Opaque(format!("Content(Content({} bytes @ 0))", bytes.len())),
     );
     rw.ctx
-        .set_attr(op, "content_bytes", Attribute::Bytes(bytes));
+        .set_attr(op, "content_bytes", Attribute::Bytes(bytes.into()));
     Ok(rw.ctx.op(op).results[0])
 }
 
@@ -517,7 +517,7 @@ mod tests {
         b.ctx().set_attr(
             c,
             "content_bytes",
-            Attribute::Bytes(bits.to_le_bytes().to_vec()),
+            Attribute::Bytes(bits.to_le_bytes().to_vec().into()),
         );
         c
     }
@@ -602,7 +602,7 @@ mod tests {
         let const_bytes = |i: usize| -> Vec<u8> {
             let c = ctx.defining_op(ctx.op(w_concat).operands[i]).unwrap();
             match ctx.get_attr(c, "content_bytes") {
-                Some(crate::vpux::ir::Attribute::Bytes(b)) => b.clone(),
+                Some(crate::vpux::ir::Attribute::Bytes(b)) => b.to_vec(),
                 _ => panic!("weights const bytes"),
             }
         };

@@ -123,7 +123,7 @@ fn concat_const(
         in_shapes.push(shape_of(rw.ctx, result));
         let bytes = rw.ctx.get_attr(op, "content_bytes").cloned()?;
         windows.push(match bytes {
-            Attribute::Bytes(b) => b,
+            Attribute::Bytes(b) => b.to_vec(),
             _ => return None,
         });
     }
@@ -219,7 +219,7 @@ fn concat_const(
         Attribute::Opaque("Content(concat)".to_string()),
     );
     rw.ctx
-        .set_attr(new, "content_bytes", Attribute::Bytes(bytes));
+        .set_attr(new, "content_bytes", Attribute::Bytes(bytes.into()));
     Some(result_of(rw.ctx, new))
 }
 

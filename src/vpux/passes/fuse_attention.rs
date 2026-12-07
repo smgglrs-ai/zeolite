@@ -611,7 +611,7 @@ fn create_attention_from_sdpa(
                 "content",
                 Attribute::Opaque(format!("Content(Content({} bytes @ 0))", bytes.len())),
             );
-            ctx.set_attr(op, "content_bytes", Attribute::Bytes(bytes));
+            ctx.set_attr(op, "content_bytes", Attribute::Bytes(bytes.into()));
             ctx.op(op).results[0]
         }
     };

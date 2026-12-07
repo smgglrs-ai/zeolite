@@ -109,7 +109,11 @@ fn zero_const_for(ctx: &mut IrContext, func: OpId, elem: ElemType) -> Result<OpI
         "content",
         Attribute::Opaque(format!("Content({byte_len} bytes @ 0)")),
     );
-    ctx.set_attr(decl, "content_bytes", Attribute::Bytes(vec![0u8; byte_len]));
+    ctx.set_attr(
+        decl,
+        "content_bytes",
+        Attribute::Bytes(vec![0u8; byte_len].into()),
+    );
     Ok(decl)
 }
 

@@ -857,9 +857,9 @@ fn create_implicit_unit_scale(
     let new = rw.create_before(anchor, DECLARE(), vec![], vec![new_ty]);
     rw.ctx.op_mut(new).loc = Some(format!("{loc}.ddq_scale"));
     rw.ctx
-        .set_attr(new, "content", Attribute::Bytes(bytes.clone()));
+        .set_attr(new, "content", Attribute::Bytes(bytes.clone().into()));
     rw.ctx
-        .set_attr(new, "content_bytes", Attribute::Bytes(bytes));
+        .set_attr(new, "content_bytes", Attribute::Bytes(bytes.into()));
     result_of(rw.ctx, new)
 }
 
@@ -1467,12 +1467,12 @@ mod tests {
             body,
         );
         b.ctx()
-            .set_attr(w, "content_bytes", Attribute::Bytes(vec![0u8; 64]));
+            .set_attr(w, "content_bytes", Attribute::Bytes(vec![0u8; 64].into()));
         b.ctx()
             .set_attr(w, "storage_elem", Attribute::Str("i4".into()));
         let s = b.create(DECLARE(), vec![], vec![ty(&[8, 2, 1], ElemType::F16)], body);
         b.ctx()
-            .set_attr(s, "content_bytes", Attribute::Bytes(vec![0u8; 16]));
+            .set_attr(s, "content_bytes", Attribute::Bytes(vec![0u8; 16].into()));
         let wv = b.ctx().op(w).results[0];
         let sv = b.ctx().op(s).results[0];
         let m = b.create(
@@ -1491,7 +1491,7 @@ mod tests {
         let arv = b.ctx().op(ar).results[0];
         let lhs = b.create(DECLARE(), vec![], vec![ty(&[1, 32], ElemType::F16)], body);
         b.ctx()
-            .set_attr(lhs, "content_bytes", Attribute::Bytes(vec![0u8; 32]));
+            .set_attr(lhs, "content_bytes", Attribute::Bytes(vec![0u8; 32].into()));
         let lhsv = b.ctx().op(lhs).results[0];
         let mm = b.create(
             MATMUL(),
@@ -1565,12 +1565,12 @@ mod tests {
 
         let w = b.create(DECLARE(), vec![], vec![ty(&[8, 4], ElemType::F16)], body);
         b.ctx()
-            .set_attr(w, "content_bytes", Attribute::Bytes(vec![0u8; 16]));
+            .set_attr(w, "content_bytes", Attribute::Bytes(vec![0u8; 16].into()));
         b.ctx()
             .set_attr(w, "storage_elem", Attribute::Str("u8".into()));
         let zp = b.create(DECLARE(), vec![], vec![ty(&[8, 1], ElemType::F16)], body);
         b.ctx()
-            .set_attr(zp, "content_bytes", Attribute::Bytes(vec![0u8; 8]));
+            .set_attr(zp, "content_bytes", Attribute::Bytes(vec![0u8; 8].into()));
         let wv = b.ctx().op(w).results[0];
         let zpv = b.ctx().op(zp).results[0];
         let sub = b.create(
@@ -1582,7 +1582,7 @@ mod tests {
         let subv = b.ctx().op(sub).results[0];
         let lhs = b.create(DECLARE(), vec![], vec![ty(&[1, 4], ElemType::F16)], body);
         b.ctx()
-            .set_attr(lhs, "content_bytes", Attribute::Bytes(vec![0u8; 4]));
+            .set_attr(lhs, "content_bytes", Attribute::Bytes(vec![0u8; 4].into()));
         let lhsv = b.ctx().op(lhs).results[0];
         let mm = b.create(
             MATMUL(),
@@ -1633,12 +1633,12 @@ mod tests {
         let (_func, body) = b.create_with_body(OpName::new("func", "func"), vec![], vec![], mb);
         let w = b.create(DECLARE(), vec![], vec![ty(&[4, 4], ElemType::F16)], body);
         b.ctx()
-            .set_attr(w, "content_bytes", Attribute::Bytes(vec![0u8; 32]));
+            .set_attr(w, "content_bytes", Attribute::Bytes(vec![0u8; 32].into()));
         b.ctx()
             .set_attr(w, "storage_elem", Attribute::Str("f32".into()));
         let s = b.create(DECLARE(), vec![], vec![ty(&[4, 1], ElemType::F16)], body);
         b.ctx()
-            .set_attr(s, "content_bytes", Attribute::Bytes(vec![0u8; 8]));
+            .set_attr(s, "content_bytes", Attribute::Bytes(vec![0u8; 8].into()));
         let wv = b.ctx().op(w).results[0];
         let sv = b.ctx().op(s).results[0];
         let m = b.create(

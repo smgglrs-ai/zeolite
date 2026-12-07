@@ -562,8 +562,8 @@ mod tests {
             None,
             InsertPos::BlockEnd(block),
         );
-        ctx.set_attr(op, "content", Attribute::Bytes(bytes.clone()));
-        ctx.set_attr(op, "content_bytes", Attribute::Bytes(bytes));
+        ctx.set_attr(op, "content", Attribute::Bytes(bytes.clone().into()));
+        ctx.set_attr(op, "content_bytes", Attribute::Bytes(bytes.into()));
         ctx.op(op).results[0]
     }
 

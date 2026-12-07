@@ -860,10 +860,13 @@ impl RewritePattern for UseConstDequant {
         rw.ctx.set_attr(
             scale_const,
             "content",
-            Attribute::Bytes(scale_bytes.clone()),
+            Attribute::Bytes(scale_bytes.clone().into()),
         );
-        rw.ctx
-            .set_attr(scale_const, "content_bytes", Attribute::Bytes(scale_bytes));
+        rw.ctx.set_attr(
+            scale_const,
+            "content_bytes",
+            Attribute::Bytes(scale_bytes.into()),
+        );
 
         let mut ddq_operands = vec![result_of(rw.ctx, raw_const), result_of(rw.ctx, scale_const)];
         if zero_points.iter().any(|&zp| zp != 0) {
@@ -887,10 +890,13 @@ impl RewritePattern for UseConstDequant {
             );
             let zp_const = rw.create_before(op, DECLARE(), vec![], vec![zp_ty]);
             rw.ctx.op_mut(zp_const).loc = Some(format!("{loc}.zp_out"));
+            rw.ctx.set_attr(
+                zp_const,
+                "content",
+                Attribute::Bytes(zp_bytes.clone().into()),
+            );
             rw.ctx
-                .set_attr(zp_const, "content", Attribute::Bytes(zp_bytes.clone()));
-            rw.ctx
-                .set_attr(zp_const, "content_bytes", Attribute::Bytes(zp_bytes));
+                .set_attr(zp_const, "content_bytes", Attribute::Bytes(zp_bytes.into()));
             ddq_operands.push(result_of(rw.ctx, zp_const));
         }
 
@@ -965,8 +971,8 @@ mod tests {
             None,
             InsertPos::BlockEnd(block),
         );
-        ctx.set_attr(op, "content", Attribute::Bytes(bytes.clone()));
-        ctx.set_attr(op, "content_bytes", Attribute::Bytes(bytes));
+        ctx.set_attr(op, "content", Attribute::Bytes(bytes.clone().into()));
+        ctx.set_attr(op, "content_bytes", Attribute::Bytes(bytes.into()));
         ctx.op(op).results[0]
     }
 
@@ -1038,8 +1044,8 @@ mod tests {
             None,
             InsertPos::BlockEnd(blk),
         );
-        ctx.set_attr(w, "content", Attribute::Bytes(vec![0u8; 4]));
-        ctx.set_attr(w, "content_bytes", Attribute::Bytes(vec![0u8; 4]));
+        ctx.set_attr(w, "content", Attribute::Bytes(vec![0u8; 4].into()));
+        ctx.set_attr(w, "content_bytes", Attribute::Bytes(vec![0u8; 4].into()));
         ctx.set_attr(w, "storage_elem", Attribute::Str("i4".into()));
         let w_val = ctx.op(w).results[0];
         // in bounds [-8, 7] splat; out bounds per-channel (2 channels)
@@ -1090,7 +1096,7 @@ mod tests {
             None,
             InsertPos::BlockEnd(blk),
         );
-        ctx.set_attr(w, "content", Attribute::Bytes(vec![0u8; 8]));
+        ctx.set_attr(w, "content", Attribute::Bytes(vec![0u8; 8].into()));
         ctx.set_attr(w, "storage_elem", Attribute::Str("i8".into()));
         let w_val = ctx.op(w).results[0];
         let il = const_f32(&mut ctx, blk, vec![1], &[0.0]);

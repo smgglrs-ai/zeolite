@@ -359,7 +359,7 @@ fn verify_and_broadcast_multiply_input(
         rw.ctx.set_attr(
             data_const,
             "content_bytes",
-            Attribute::Bytes(broadcast_bytes),
+            Attribute::Bytes(broadcast_bytes.into()),
         );
         crate::vpux::dialect::ie::propagate_storage_elem(rw.ctx, data_const, input2_const);
         let data_const_out = rw.ctx.op(data_const).results[0];
@@ -565,7 +565,7 @@ impl RewritePattern for ConvertBiasToScaleShift {
                 ));
                 if let Some(bytes) = neg_bytes {
                     rw.ctx
-                        .set_attr(scale_const, "content_bytes", Attribute::Bytes(bytes));
+                        .set_attr(scale_const, "content_bytes", Attribute::Bytes(bytes.into()));
                 }
                 let scale_val = rw.ctx.op(scale_const).results[0];
                 let out_ty = rw.ctx.value(out_result).ty.clone();
@@ -743,7 +743,7 @@ fn rescale_const(
         )),
         pos,
     );
-    ctx.set_attr(new, "content_bytes", Attribute::Bytes(new_bytes));
+    ctx.set_attr(new, "content_bytes", Attribute::Bytes(new_bytes.into()));
     crate::vpux::dialect::ie::propagate_storage_elem(ctx, new, decl);
     Ok(new)
 }
@@ -835,7 +835,7 @@ mod tests {
                 body,
             );
             b.ctx()
-                .set_attr(bias, "content", Attribute::Bytes(vec![0u8; 8 * 2]));
+                .set_attr(bias, "content", Attribute::Bytes(vec![0u8; 8 * 2].into()));
             let (av, bv) = (b.ctx().op(act).results[0], b.ctx().op(bias).results[0]);
             let add = b.create(
                 OpName::new("IE", "Add"),

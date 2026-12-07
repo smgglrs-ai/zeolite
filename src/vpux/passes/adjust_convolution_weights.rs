@@ -501,7 +501,11 @@ mod tests {
                 Some("w3".into()),
                 InsertPos::BlockEnd(blk),
             );
-            ctx.set_attr(op, "content_bytes", Attribute::Bytes(vec![0u8; 8 * 32 * 2]));
+            ctx.set_attr(
+                op,
+                "content_bytes",
+                Attribute::Bytes(vec![0u8; 8 * 32 * 2].into()),
+            );
             op
         };
         let w3_out = ctx.op(w3).results[0];

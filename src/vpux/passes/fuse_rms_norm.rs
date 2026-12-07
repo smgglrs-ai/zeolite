@@ -406,7 +406,7 @@ fn create_const_f32(
         pos,
     );
     let n_bytes = bytes.len();
-    ctx.set_attr(op, "content_bytes", Attribute::Bytes(bytes));
+    ctx.set_attr(op, "content_bytes", Attribute::Bytes(bytes.into()));
     ctx.set_attr(
         op,
         "content",
@@ -596,7 +596,7 @@ fn get_validated_gamma(
         Some(append_loc_str(&loc_of(ctx, multiply), "gamma_broadcast")),
         pos,
     );
-    ctx.set_attr(op, "content_bytes", Attribute::Bytes(broadcast));
+    ctx.set_attr(op, "content_bytes", Attribute::Bytes(broadcast.into()));
     crate::vpux::dialect::ie::propagate_storage_elem(ctx, op, gamma_const);
     Ok(Some(ctx.op(op).results[0]))
 }

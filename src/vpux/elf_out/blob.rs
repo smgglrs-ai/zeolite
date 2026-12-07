@@ -98,6 +98,29 @@ fn io_byte_size(info: &crate::vpux::frontend::ir_ext::DataInfo) -> u64 {
 
 /// Assemble the full NPU blob ELF for a chain + its imported module.
 pub fn emit_blob(ctx: &IrContext, module: &IeModule, perf: &PerfInput) -> Result<Vec<u8>, String> {
+    emit_blob_inner(ctx, module, perf, None).map(|b| b.expect("the in-memory render"))
+}
+
+/// MILE-46 (memory): the streaming emission — the same section graph,
+/// rendered directly to `path` (the payloads freed as they are written,
+/// no whole-blob Vec). Byte-identical to `emit_blob` (the render paths
+/// share the writer layout; the streaming-vs-Vec identity is pinned by
+/// test).
+pub fn emit_blob_to_file(
+    ctx: &IrContext,
+    module: &IeModule,
+    perf: &PerfInput,
+    path: &std::path::Path,
+) -> Result<(), String> {
+    emit_blob_inner(ctx, module, perf, Some(path)).map(|_| ())
+}
+
+fn emit_blob_inner(
+    ctx: &IrContext,
+    module: &IeModule,
+    perf: &PerfInput,
+    to_file: Option<&std::path::Path>,
+) -> Result<Option<Vec<u8>>, String> {
     // ---- the chain's section content --------------------------------
     // THE FORM: SHV (the SW.Kernel compute — rope), DPU (the
     // NCEClusterTask compute — m4), or the MIXED form (mnist: the 5
@@ -891,6 +914,16 @@ pub fn emit_blob(ctx: &IrContext, module: &IeModule, perf: &PerfInput) -> Result
     writer
         .prepare_writer()
         .map_err(|e| format!("prepareWriter: {e}"))?;
+    if let Some(path) = to_file {
+        let file = std::fs::File::create(path).map_err(|e| format!("create {path:?}: {e}"))?;
+        let mut bw = std::io::BufWriter::with_capacity(1 << 20, file);
+        writer
+            .generate_elf_streaming(payloads, &mut bw)
+            .map_err(|e| format!("generateELF(streaming): {e}"))?;
+        use std::io::Write as _;
+        bw.flush().map_err(|e| format!("flush {path:?}: {e}"))?;
+        return Ok(None);
+    }
     let mut out = vec![0u8; writer.get_total_size()];
     writer
         .generate_elf(&mut out)
@@ -902,5 +935,5 @@ pub fn emit_blob(ctx: &IrContext, module: &IeModule, perf: &PerfInput) -> Result
             .append_data_bytes(&data)
             .map_err(|e| format!("appendData[{index}]: {e}"))?;
     }
-    Ok(out)
+    Ok(Some(out))
 }

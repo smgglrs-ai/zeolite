@@ -443,7 +443,7 @@ fn rewrite_fq_output_params(rw: &mut PatternRewriter, fq: OpId) -> Result<Vec<f6
             Attribute::Opaque(format!("Content({} bytes)", bytes.len())),
         );
         rw.ctx
-            .set_attr(new_const, "content_bytes", Attribute::Bytes(bytes));
+            .set_attr(new_const, "content_bytes", Attribute::Bytes(bytes.into()));
         if let Some(s) = storage {
             if s != ty.elem_type {
                 rw.ctx.set_attr(
@@ -562,8 +562,11 @@ fn create_ops_to_calculate_fix(
         "content",
         Attribute::Opaque(format!("Content({} bytes)", new_scales.len())),
     );
-    rw.ctx
-        .set_attr(scales_const, "content_bytes", Attribute::Bytes(new_scales));
+    rw.ctx.set_attr(
+        scales_const,
+        "content_bytes",
+        Attribute::Bytes(new_scales.into()),
+    );
     let scales_val = result_of(rw.ctx, scales_const);
 
     // Multiply(reduced, scales)
@@ -822,7 +825,7 @@ mod tests {
         let c = b.create(DECLARE(), vec![], vec![ty], body);
         let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
         b.ctx()
-            .set_attr(c, "content_bytes", Attribute::Bytes(bytes));
+            .set_attr(c, "content_bytes", Attribute::Bytes(bytes.into()));
         b.ctx().op_mut(c).loc = Some(loc.to_string());
         c
     }

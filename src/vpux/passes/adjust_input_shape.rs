@@ -337,7 +337,7 @@ fn expand_eltwise_init(ctx: &IrContext, op: OpId) -> Option<ExpandEltwiseMatch> 
             match ctx.get_attr(c, "unpadded_content_bytes") {
                 Some(Attribute::Bytes(b)) => {
                     let elem_bits = ctx.value(ctx.op(c).results[0]).ty.elem_type.bit_width() as i64;
-                    (Some(b.clone()), (b.len() as i64 * 8) / elem_bits.max(1))
+                    (Some(b.to_vec()), (b.len() as i64 * 8) / elem_bits.max(1))
                 }
                 _ => (
                     None,
@@ -670,9 +670,13 @@ fn expand_eltwise_rewrite(
             let new = rw.create_before(op, OpName::new("const", "Declare"), vec![], vec![new_ty]);
             let base = rw.ctx.op(op).loc.clone().unwrap_or_default();
             rw.ctx.op_mut(new).loc = Some(format!("{base}.const_in_{idx}"));
+            rw.ctx.set_attr(
+                new,
+                "content_bytes",
+                Attribute::Bytes(reshaped.clone().into()),
+            );
             rw.ctx
-                .set_attr(new, "content_bytes", Attribute::Bytes(reshaped.clone()));
-            rw.ctx.set_attr(new, "content", Attribute::Bytes(reshaped));
+                .set_attr(new, "content", Attribute::Bytes(reshaped.into()));
             crate::vpux::dialect::ie::propagate_storage_elem(rw.ctx, new, c);
             let const_out = rw.ctx.op(c).results[0];
             let new_out = rw.ctx.op(new).results[0];
@@ -1240,8 +1244,11 @@ mod tests {
                 vec![f16(vec![48, 1, 1, 1], DimsOrder::NHWC)],
                 body,
             );
-            b.ctx()
-                .set_attr(w, "content_bytes", Attribute::Bytes(vec![0u8; 48 * 2]));
+            b.ctx().set_attr(
+                w,
+                "content_bytes",
+                Attribute::Bytes(vec![0u8; 48 * 2].into()),
+            );
             let wv = b.ctx().op(w).results[0];
             let gc = b.create(
                 OpName::new("IE", "GroupConvolution"),

@@ -1803,7 +1803,8 @@ mod tests {
             Attribute::Bytes(
                 (0..12)
                     .flat_map(|_| scale.to_le_bytes())
-                    .collect::<Vec<u8>>(),
+                    .collect::<Vec<u8>>()
+                    .into(),
             ),
         );
         ctx.set_attr(w, "storage_elem", Attribute::Str("f32".into()));

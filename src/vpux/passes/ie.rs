@@ -596,7 +596,7 @@ pub fn create_broadcast_value(
         Attribute::Opaque(format!("Content(Content({} bytes @ 0))", bytes.len())),
     );
     rw.ctx
-        .set_attr(cst, "content_bytes", Attribute::Bytes(bytes));
+        .set_attr(cst, "content_bytes", Attribute::Bytes(bytes.into()));
     let shape_val = rw.ctx.op(cst).results[0];
     let b = rw.create_before(
         anchor,

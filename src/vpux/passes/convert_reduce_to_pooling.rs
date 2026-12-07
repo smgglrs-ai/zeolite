@@ -494,9 +494,9 @@ fn reduce_sum_make_pool(
         .to_vec(),
     };
     rw.ctx
-        .set_attr(cst, "content", Attribute::Bytes(bytes.clone()));
+        .set_attr(cst, "content", Attribute::Bytes(bytes.clone().into()));
     rw.ctx
-        .set_attr(cst, "content_bytes", Attribute::Bytes(bytes));
+        .set_attr(cst, "content_bytes", Attribute::Bytes(bytes.into()));
     let cst_val = rw.ctx.op(cst).results[0];
 
     let mul_ty = rw.ctx.value(pooled).ty.clone();

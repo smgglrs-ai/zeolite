@@ -97,9 +97,9 @@ fn build_const(
     let new = rw.create_before(anchor, DECLARE(), vec![], vec![ty.clone()]);
     rw.ctx.op_mut(new).loc = Some(loc.to_string());
     rw.ctx
-        .set_attr(new, "content", Attribute::Bytes(bytes.clone()));
+        .set_attr(new, "content", Attribute::Bytes(bytes.clone().into()));
     rw.ctx
-        .set_attr(new, "content_bytes", Attribute::Bytes(bytes));
+        .set_attr(new, "content_bytes", Attribute::Bytes(bytes.into()));
     if let Some(s) = storage {
         if s != ty.elem_type {
             rw.ctx
@@ -290,7 +290,7 @@ impl RewritePattern for ConvertDynamicDequantizeToFakeQuantize {
                 .get_attr(base, "content_bytes")
                 .or_else(|| rw.ctx.get_attr(base, "content"))
             {
-                Some(Attribute::Bytes(b)) => b.clone(),
+                Some(Attribute::Bytes(b)) => b.to_vec(),
                 _ => return Err("weights const without a content window".to_string()),
             };
             let storage = crate::vpux::dialect::ie::storage_elem_of(rw.ctx, base)
@@ -537,8 +537,8 @@ mod tests {
             None,
             InsertPos::BlockEnd(block),
         );
-        ctx.set_attr(op, "content", Attribute::Bytes(bytes.clone()));
-        ctx.set_attr(op, "content_bytes", Attribute::Bytes(bytes));
+        ctx.set_attr(op, "content", Attribute::Bytes(bytes.clone().into()));
+        ctx.set_attr(op, "content_bytes", Attribute::Bytes(bytes.into()));
         ctx.op(op).results[0]
     }
 
@@ -563,8 +563,8 @@ mod tests {
             None,
             InsertPos::BlockEnd(blk),
         );
-        ctx.set_attr(w, "content", Attribute::Bytes(vec![0u8; 4]));
-        ctx.set_attr(w, "content_bytes", Attribute::Bytes(vec![0u8; 4]));
+        ctx.set_attr(w, "content", Attribute::Bytes(vec![0u8; 4].into()));
+        ctx.set_attr(w, "content_bytes", Attribute::Bytes(vec![0u8; 4].into()));
         let w_val = ctx.op(w).results[0];
         let scale = const_f32(&mut ctx, blk, &[0.5]);
         let ddq_op = ddq(&mut ctx, blk, w_val, scale);
@@ -621,7 +621,7 @@ mod tests {
             None,
             InsertPos::BlockEnd(blk),
         );
-        ctx.set_attr(w, "content", Attribute::Bytes(vec![0u8; 4]));
+        ctx.set_attr(w, "content", Attribute::Bytes(vec![0u8; 4].into()));
         let w_val = ctx.op(w).results[0];
         let scale = const_f32(&mut ctx, blk, &[0.5]);
         let ddq_op = ddq(&mut ctx, blk, w_val, scale);

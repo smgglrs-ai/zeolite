@@ -157,7 +157,7 @@ fn broadcast_const(
         Attribute::Opaque(format!("Content(Content({} bytes @ 0))", new_bytes.len())),
     );
     rw.ctx
-        .set_attr(new, "content_bytes", Attribute::Bytes(new_bytes));
+        .set_attr(new, "content_bytes", Attribute::Bytes(new_bytes.into()));
     ie::propagate_storage_elem(rw.ctx, new, decl);
     Ok(rw.ctx.op(new).results[0])
 }
@@ -471,7 +471,7 @@ mod tests {
             b.ctx().set_attr(
                 w,
                 "content_bytes",
-                Attribute::Bytes(vec![bits.to_le_bytes(); 12].concat()),
+                Attribute::Bytes(vec![bits.to_le_bytes(); 12].concat().into()),
             );
             let (av, wv) = (b.ctx().op(act).results[0], b.ctx().op(w).results[0]);
             gc = b.create(

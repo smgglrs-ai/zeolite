@@ -2340,6 +2340,67 @@ fn main() {
                 t0.elapsed().as_secs_f64()
             );
             let mut ctx = m.to_substrate();
+            // MILE-46 (memory): the model-retention drop — the OvModel,
+            // the IE module, the raw xml text and the FULL .bin Vec are
+            // dead once the substrate carries its own content_bytes
+            // copies (to_substrate copies every const window); the
+            // reference destroys its ngraph model after the MLIR
+            // conversion. Frees ~1.3 GB on the 1.5B entry (the bin is
+            // 1.14 GB). ZEOLITE_DSIE_KEEP_MODEL=1 retains them for the
+            // census/re-derivation tooling.
+            // the emission needs only the net name + the IO infos
+            // (emit_blob: blob_name/inputs/outputs) — carry them on a
+            // light module and drop the borrowed heavy state
+            let m_emit = if std::env::var("ZEOLITE_DSIE_KEEP_MODEL").is_ok() {
+                m.clone()
+            } else {
+                let m_light = zeolite::vpux::frontend::ir_ext::IeModule {
+                    net_name: m.net_name.clone(),
+                    input_infos: m.input_infos.clone(),
+                    output_infos: m.output_infos.clone(),
+                    ..Default::default()
+                };
+                drop(m);
+                drop(model);
+                drop(xml);
+                drop(bin);
+                m_light
+            };
+            // MILE-46 (memory): the per-member CURRENT rss + the VmHWM
+            // high-water mark — the walk profile instrument (the backend
+            // tail's VmHWM-only print predates this; the IE/DHW/bufferize
+            // legs had no memory column at all).
+            let rss_now = || -> f64 {
+                std::fs::read_to_string("/proc/self/status")
+                    .ok()
+                    .and_then(|s| {
+                        s.lines().find(|l| l.starts_with("VmRSS:")).and_then(|l| {
+                            l.split_whitespace()
+                                .nth(1)
+                                .and_then(|v| v.parse::<f64>().ok())
+                        })
+                    })
+                    .map(|kb| kb / 1024.0)
+                    .unwrap_or(0.0)
+            };
+            let rss_hwm = || -> f64 {
+                std::fs::read_to_string("/proc/self/status")
+                    .ok()
+                    .and_then(|s| {
+                        s.lines().find(|l| l.starts_with("VmHWM:")).and_then(|l| {
+                            l.split_whitespace()
+                                .nth(1)
+                                .and_then(|v| v.parse::<f64>().ok())
+                        })
+                    })
+                    .map(|kb| kb / 1024.0)
+                    .unwrap_or(0.0)
+            };
+            println!(
+                "vpux-dsie: post-import rss {:.0} MB (hwm {:.0} MB)",
+                rss_now(),
+                rss_hwm()
+            );
             fn census(
                 ctx: &zeolite::vpux::ir::IrContext,
             ) -> std::collections::BTreeMap<String, u32> {
@@ -2606,10 +2667,11 @@ fn main() {
                                 }
                                 .to_string();
                                 println!(
-                                    "vpux-dsie: [{i:>3}] PASS {:<58} {:>9.1} ms  {:>5} ops{}",
+                                    "vpux-dsie: [{i:>3}] PASS {:<58} {:>9.1} ms  {:>5} ops  rss {:>7.0} MB{}",
                                     p.name(),
                                     ms,
                                     total,
+                                    rss_now(),
                                     d
                                 );
                                 pre = post;
@@ -3022,9 +3084,10 @@ fn main() {
                         Ok(()) => {
                             nce_ok = true;
                             println!(
-                                "vpux-dsie: [NCE] PASS {:<58} {:>9.1} ms",
+                                "vpux-dsie: [NCE] PASS {:<58} {:>9.1} ms  rss {:>7.0} MB",
                                 "ConvertIEToVPUNCE",
-                                tp.elapsed().as_secs_f64() * 1e3
+                                tp.elapsed().as_secs_f64() * 1e3,
+                                rss_now()
                             );
                         }
                         Err(e) => println!(
@@ -3120,9 +3183,10 @@ fn main() {
                         Ok(()) => {
                             shave_ok = true;
                             println!(
-                                "vpux-dsie: [SHAVE] PASS {:<58} {:>9.1} ms",
+                                "vpux-dsie: [SHAVE] PASS {:<58} {:>9.1} ms  rss {:>7.0} MB",
                                 "ConvertLayers2VPU",
-                                tp.elapsed().as_secs_f64() * 1e3
+                                tp.elapsed().as_secs_f64() * 1e3,
+                                rss_now()
                             );
                         }
                         Err(e) => println!(
@@ -3233,9 +3297,10 @@ fn main() {
                         let mut canon = zeolite::vpux::passes::canonicalizer::CanonicalizerPass;
                         match canon.run(&mut ctx, &zeolite::vpux::passes::PassContext::default()) {
                             Ok(()) => println!(
-                                "vpux-dsie: [SHAVE] PASS {:<58} {:>9.1} ms",
+                                "vpux-dsie: [SHAVE] PASS {:<58} {:>9.1} ms  rss {:>7.0} MB",
                                 "mlir.canonicalizer",
-                                tp.elapsed().as_secs_f64() * 1e3
+                                tp.elapsed().as_secs_f64() * 1e3,
+                                rss_now()
                             ),
                             Err(e) => println!(
                                 "vpux-dsie: [SHAVE] STOP {:<58} FAILED: {}",
@@ -3340,10 +3405,11 @@ fn main() {
                             match e.run(&mut ctx, &pc) {
                                 Ok(()) => {
                                     println!(
-                                        "vpux-dsie: [DHW{:>3}] PASS {:<58} {:>9.1} ms",
+                                        "vpux-dsie: [DHW{:>3}] PASS {:<58} {:>9.1} ms  rss {:>7.0} MB",
                                         i,
                                         e.name(),
-                                        tp.elapsed().as_secs_f64() * 1e3
+                                        tp.elapsed().as_secs_f64() * 1e3,
+                                        rss_now()
                                     );
                                     // MILE-44: the quant-decoration census
                                     // over the DefaultHW members (the
@@ -4248,7 +4314,7 @@ fn main() {
                                                     std::env::var("ZEOLITE_DSIE_BLOB")
                                                 {
                                                     use zeolite::vpux::elf_out::blob::{
-                                                        emit_blob, PerfInput,
+                                                        emit_blob, emit_blob_to_file, PerfInput,
                                                     };
                                                     if std::path::Path::new(&blob_path).exists() {
                                                         println!(
@@ -4276,8 +4342,8 @@ fn main() {
                                                         // of ds29-blob-diff.txt); any
                                                         // other network keeps the zeros
                                                         // (the honest un-pinned form).
-                                                        let perf = if m.input_infos.len() == 59
-                                                            && m.output_infos.len() == 57
+                                                        let perf = if m_emit.input_infos.len() == 59
+                                                            && m_emit.output_infos.len() == 57
                                                         {
                                                             PerfInput {
                                                                 ticks: [
@@ -4299,26 +4365,34 @@ fn main() {
                                                         };
                                                         println!(
                                                             "vpux-dsie: perf.metrics pin: {} ({} inputs / {} outputs)",
-                                                            if m.input_infos.len() == 59
-                                                                && m.output_infos.len() == 57
+                                                            if m_emit.input_infos.len() == 59
+                                                                && m_emit.output_infos.len() == 57
                                                             {
                                                                 "the DeepSeek-R1-1.5B reference-session ticks"
                                                             } else {
                                                                 "zeros (no pin for this network)"
                                                             },
-                                                            m.input_infos.len(),
-                                                            m.output_infos.len()
+                                                            m_emit.input_infos.len(),
+                                                            m_emit.output_infos.len()
                                                         );
                                                         let tp = std::time::Instant::now();
-                                                        match emit_blob(&ctx, &m, &perf) {
-                                                            Ok(blob) => {
-                                                                std::fs::write(&blob_path, &blob)
-                                                                    .unwrap_or_else(|e| {
-                                                                        panic!("write {blob_path}: {e}")
-                                                                    });
+                                                        match emit_blob_to_file(
+                                                            &ctx,
+                                                            &m_emit,
+                                                            &perf,
+                                                            std::path::Path::new(&blob_path),
+                                                        ) {
+                                                            Ok(()) => {
+                                                                let blob_len = std::fs::metadata(
+                                                                    &blob_path,
+                                                                )
+                                                                .unwrap_or_else(|e| {
+                                                                    panic!("stat {blob_path}: {e}")
+                                                                })
+                                                                .len();
                                                                 println!(
                                                                     "vpux-dsie: BLOB EMITTED {} bytes ({:.1} s, rss {:.0} MB) -> {blob_path}",
-                                                                    blob.len(),
+                                                                    blob_len,
                                                                     tp.elapsed().as_secs_f64(),
                                                                     rss_mb()
                                                                 );
@@ -4327,6 +4401,11 @@ fn main() {
                                                                         "ZEOLITE_DSIE_GOLDEN",
                                                                     )
                                                                 {
+                                                                    let blob = std::fs::read(
+                                                                        &blob_path)
+                                                                    .unwrap_or_else(|e| {
+                                                                        panic!("re-read {blob_path}: {e}")
+                                                                    });
                                                                     let golden = std::fs::read(
                                                                         &golden_path)
                                                                     .unwrap_or_else(|e| {

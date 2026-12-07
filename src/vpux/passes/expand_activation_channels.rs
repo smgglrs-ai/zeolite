@@ -437,9 +437,13 @@ pub fn create_or_fold_expand(
                     // the pass-materialized-const convention: the padded
                     // payload rides as Bytes under both attr spellings
                     // (see create_tensor_from_table_data)
+                    rw.ctx.set_attr(
+                        new,
+                        "content_bytes",
+                        Attribute::Bytes(padded.clone().into()),
+                    );
                     rw.ctx
-                        .set_attr(new, "content_bytes", Attribute::Bytes(padded.clone()));
-                    rw.ctx.set_attr(new, "content", Attribute::Bytes(padded));
+                        .set_attr(new, "content", Attribute::Bytes(padded.into()));
                     if let Some(e) = storage_elem {
                         rw.ctx
                             .set_attr(new, "storage_elem", Attribute::Str(e.name().to_string()));
@@ -485,9 +489,13 @@ pub fn create_or_fold_expand(
                         vec![out_ty],
                     );
                     rw.ctx.op_mut(new).loc = Some(loc.to_string());
+                    rw.ctx.set_attr(
+                        new,
+                        "content_bytes",
+                        Attribute::Bytes(padded.clone().into()),
+                    );
                     rw.ctx
-                        .set_attr(new, "content_bytes", Attribute::Bytes(padded.clone()));
-                    rw.ctx.set_attr(new, "content", Attribute::Bytes(padded));
+                        .set_attr(new, "content", Attribute::Bytes(padded.into()));
                     if let Some(e) = storage_elem {
                         rw.ctx
                             .set_attr(new, "storage_elem", Attribute::Str(e.name().to_string()));
@@ -614,9 +622,9 @@ fn generate_zero_const(
     let new = rw.create_before(anchor, OpName::new("const", "Declare"), vec![], vec![ty]);
     rw.ctx.op_mut(new).loc = Some(loc.to_string());
     rw.ctx
-        .set_attr(new, "content", Attribute::Bytes(zero_bytes.clone()));
+        .set_attr(new, "content", Attribute::Bytes(zero_bytes.clone().into()));
     rw.ctx
-        .set_attr(new, "content_bytes", Attribute::Bytes(zero_bytes));
+        .set_attr(new, "content_bytes", Attribute::Bytes(zero_bytes.into()));
     rw.ctx.op(new).results[0]
 }
 
@@ -1298,7 +1306,7 @@ mod tests {
                 body,
             );
             b.ctx()
-                .set_attr(w, "content_bytes", Attribute::Bytes(bytes));
+                .set_attr(w, "content_bytes", Attribute::Bytes(bytes.into()));
             let wv = b.ctx().op(w).results[0];
             let conv = b.create(
                 ie_name("Convolution"),
@@ -1501,7 +1509,7 @@ mod tests {
                 body,
             );
             b.ctx()
-                .set_attr(w, "content_bytes", Attribute::Bytes(bytes));
+                .set_attr(w, "content_bytes", Attribute::Bytes(bytes.into()));
             let wv = b.ctx().op(w).results[0];
             let mm = b.create(
                 ie_name("MatMul"),

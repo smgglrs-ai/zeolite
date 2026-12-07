@@ -1074,8 +1074,11 @@ impl ConversionPattern for BroadcastConverter {
                 &rw.ctx.op(op).loc.clone().unwrap_or_default(),
                 "shape",
             ));
-            rw.ctx
-                .set_attr(shape_const, "content_bytes", Attribute::Bytes(shape_bytes));
+            rw.ctx.set_attr(
+                shape_const,
+                "content_bytes",
+                Attribute::Bytes(shape_bytes.into()),
+            );
             let out_ty = NdType::new(
                 Shape(new_output_shape.clone()),
                 DimsOrder::from_num_dims(new_output_shape.len()),
