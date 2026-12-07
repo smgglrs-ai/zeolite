@@ -493,10 +493,12 @@ fn reduce_sum_make_pool(
         .to_le_bytes()
         .to_vec(),
     };
+    // MILE-46 (memory): ONE Arc, two attr references
+    let shared: std::sync::Arc<[u8]> = bytes.into();
     rw.ctx
-        .set_attr(cst, "content", Attribute::Bytes(bytes.clone().into()));
+        .set_attr(cst, "content", Attribute::Bytes(shared.clone()));
     rw.ctx
-        .set_attr(cst, "content_bytes", Attribute::Bytes(bytes.into()));
+        .set_attr(cst, "content_bytes", Attribute::Bytes(shared));
     let cst_val = rw.ctx.op(cst).results[0];
 
     let mul_ty = rw.ctx.value(pooled).ty.clone();

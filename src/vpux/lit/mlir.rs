@@ -548,8 +548,10 @@ fn parse_const_declare(
         let mut b = OpBuilder::new(ctx);
         b.create(OpName::new("const", "Declare"), vec![], vec![res_ty], body)
     };
-    ctx.set_attr(created, "content", Attribute::Bytes(bytes.clone().into()));
-    ctx.set_attr(created, "content_bytes", Attribute::Bytes(bytes.into()));
+    // MILE-46 (memory): ONE Arc, two attr references
+    let shared: std::sync::Arc<[u8]> = bytes.into();
+    ctx.set_attr(created, "content", Attribute::Bytes(shared.clone()));
+    ctx.set_attr(created, "content_bytes", Attribute::Bytes(shared));
     if let Some(count) = splat_count {
         ctx.set_attr(
             created,

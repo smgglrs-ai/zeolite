@@ -1960,13 +1960,11 @@ fn fold_const_multiply(ctx: &mut IrContext, op: OpId) -> Option<ValueId> {
         Some(format!("{base_loc}.multiply")),
         InsertPos::Before(op),
     );
-    ctx.set_attr(
-        new,
-        "content_bytes",
-        Attribute::Bytes(product.clone().into()),
-    );
+    // MILE-46 (memory): ONE Arc, two attr references
+    let shared: std::sync::Arc<[u8]> = product.into();
+    ctx.set_attr(new, "content_bytes", Attribute::Bytes(shared.clone()));
     if ctx.op(ldef).attrs.get("content_bytes") == ctx.op(ldef).attrs.get("content") {
-        ctx.set_attr(new, "content", Attribute::Bytes(product.into()));
+        ctx.set_attr(new, "content", Attribute::Bytes(shared));
     }
     let rhs_key = content_attr_of(ctx, rdef)
         .map(|k| format!("{k:?}"))
@@ -2166,13 +2164,11 @@ fn fold_const_slice(ctx: &mut IrContext, op: OpId) -> Option<ValueId> {
         Some(format!("{base_loc}.subview")),
         InsertPos::Before(op),
     );
-    ctx.set_attr(
-        new,
-        "content_bytes",
-        Attribute::Bytes(window.clone().into()),
-    );
+    // MILE-46 (memory): ONE Arc, two attr references
+    let shared: std::sync::Arc<[u8]> = window.into();
+    ctx.set_attr(new, "content_bytes", Attribute::Bytes(shared.clone()));
     if ctx.op(def).attrs.get("content_bytes") == ctx.op(def).attrs.get("content") {
-        ctx.set_attr(new, "content", Attribute::Bytes(window.into()));
+        ctx.set_attr(new, "content", Attribute::Bytes(shared));
     }
     let key = derived_content_attr(ctx, def, format!("subview::{offsets:?}::{out_ty:?}"));
     ctx.set_attr(new, "content_attr", key);

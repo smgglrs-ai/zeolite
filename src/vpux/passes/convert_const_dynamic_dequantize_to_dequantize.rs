@@ -562,8 +562,10 @@ mod tests {
             None,
             InsertPos::BlockEnd(block),
         );
-        ctx.set_attr(op, "content", Attribute::Bytes(bytes.clone().into()));
-        ctx.set_attr(op, "content_bytes", Attribute::Bytes(bytes.into()));
+        // MILE-46 (memory): ONE Arc, two attr references
+        let shared: std::sync::Arc<[u8]> = bytes.into();
+        ctx.set_attr(op, "content", Attribute::Bytes(shared.clone()));
+        ctx.set_attr(op, "content_bytes", Attribute::Bytes(shared));
         ctx.op(op).results[0]
     }
 

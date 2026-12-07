@@ -98,12 +98,11 @@ impl Pass for ApplySwizzlingPass {
             };
             let result = ctx.op(c).results[0];
             ctx.values[result.0 as usize].ty = new_ty;
-            ctx.set_attr(
-                c,
-                "content_bytes",
-                Attribute::Bytes(swizzled.clone().into()),
-            );
-            ctx.set_attr(c, "content", Attribute::Bytes(swizzled.into()));
+            // MILE-46 (memory): ONE Arc, two attr references — the
+            // clone-the-Vec form held two separate window copies
+            let shared: std::sync::Arc<[u8]> = swizzled.into();
+            ctx.set_attr(c, "content_bytes", Attribute::Bytes(shared.clone()));
+            ctx.set_attr(c, "content", Attribute::Bytes(shared));
         }
         Ok(())
     }

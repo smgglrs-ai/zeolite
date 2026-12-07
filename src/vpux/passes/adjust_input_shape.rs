@@ -670,13 +670,11 @@ fn expand_eltwise_rewrite(
             let new = rw.create_before(op, OpName::new("const", "Declare"), vec![], vec![new_ty]);
             let base = rw.ctx.op(op).loc.clone().unwrap_or_default();
             rw.ctx.op_mut(new).loc = Some(format!("{base}.const_in_{idx}"));
-            rw.ctx.set_attr(
-                new,
-                "content_bytes",
-                Attribute::Bytes(reshaped.clone().into()),
-            );
+            // MILE-46 (memory): ONE Arc, two attr references
+            let shared: std::sync::Arc<[u8]> = reshaped.into();
             rw.ctx
-                .set_attr(new, "content", Attribute::Bytes(reshaped.into()));
+                .set_attr(new, "content_bytes", Attribute::Bytes(shared.clone()));
+            rw.ctx.set_attr(new, "content", Attribute::Bytes(shared));
             crate::vpux::dialect::ie::propagate_storage_elem(rw.ctx, new, c);
             let const_out = rw.ctx.op(c).results[0];
             let new_out = rw.ctx.op(new).results[0];

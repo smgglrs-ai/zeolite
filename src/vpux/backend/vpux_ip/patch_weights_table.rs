@@ -408,11 +408,9 @@ fn patch_task(ctx: &mut IrContext, task: OpId) -> Result<(), PassError> {
         ctx.op(table_const).loc.clone(),
         InsertPos::Before(table_const),
     );
-    ctx.set_attr(
-        new_const,
-        "content_bytes",
-        Attribute::Bytes(bytes.clone().into()),
-    );
+    // MILE-46 (memory): ONE Arc, two attr references
+    let shared: std::sync::Arc<[u8]> = bytes.into();
+    ctx.set_attr(new_const, "content_bytes", Attribute::Bytes(shared.clone()));
     // MILE-35: the swizzlingKey propagation — the reference's patch
     // product inherits the SOURCE const's type (DeclareOp::create with
     // cstOp.getOutput().getType() — the type carries the swizzling
@@ -433,7 +431,7 @@ fn patch_task(ctx: &mut IrContext, task: OpId) -> Result<(), PassError> {
     // patched bytes (content_attr_of's DENSE-ATTR regime) — stamped
     // as `content` so the folder sees it; `content_bytes` stays for
     // the byte-window consumers.
-    ctx.set_attr(new_const, "content", Attribute::Bytes(bytes.into()));
+    ctx.set_attr(new_const, "content", Attribute::Bytes(shared));
     let old_result = ctx.op(table_const).results[0];
     let new_result = ctx.op(new_const).results[0];
     // cstLoadOp->setOperand(0, newConstOp.getOutput())
