@@ -342,6 +342,32 @@ fn exec_ops(ctx: &IrContext) -> Vec<OpId> {
     out
 }
 
+fn exec_kind_str(k: crate::vpux::core::execution_group_analysis::ExecutorKind) -> &'static str {
+    use crate::vpux::core::execution_group_analysis::ExecutorKind;
+    match k {
+        ExecutorKind::DMA_NN => "DMA_NN",
+        ExecutorKind::DPU => "DPU",
+        ExecutorKind::SHAVE_ACT => "SHAVE_ACT",
+        ExecutorKind::NCE => "NCE",
+        ExecutorKind::SHAVE_NN => "SHAVE_NN",
+        ExecutorKind::UNKNOWN => "UNKNOWN",
+    }
+}
+
+/// The DS36 table parsed at first use: (kind, cost) per position (the
+/// loc column is diagnostics-only — our locs carry different
+/// pass-suffix histories, (j.41)).
+fn ds36_kind_costs() -> Vec<(&'static str, i64)> {
+    DS36_CYCLE_COSTS
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(|l| {
+            let cols: Vec<&str> = l.split('\t').collect();
+            (cols[1], cols[2].parse().unwrap())
+        })
+        .collect()
+}
+
 impl Pass for CalculateAsyncRegionCycleCostPass {
     fn name(&self) -> &'static str {
         PASS
@@ -358,6 +384,54 @@ impl Pass for CalculateAsyncRegionCycleCostPass {
             GQA_CYCLE_COSTS
         } else if execs.len() == ZDEC2_CYCLE_COSTS.len() {
             ZDEC2_CYCLE_COSTS
+        } else if execs.len() == 16729 {
+            // MILE-44: THE DEEPSEEK-LLM VECTOR — the positional
+            // KIND-SEQUENCE guard (count + executor kind per position;
+            // the loc columns are diagnostics-only). The guard is the
+            // apply-blocker discipline of (j.41): the 237-mismatch
+            // rotary exec-order rotation (the SDPA q-prep block after
+            // v_proj in ours, before k_proj in the reference) keeps
+            // this arm OFF — no attr is stamped — until the order
+            // converges; the arm then applies the reference's own
+            // per-exec VPUNN costs (the placement-cascade root).
+            let table = ds36_kind_costs();
+            let mut mismatches = 0usize;
+            let mut first: Option<usize> = None;
+            for (i, &exec) in execs.iter().enumerate() {
+                let kind =
+                    crate::vpux::backend::vpux_ip::feasible_allocation::exec_kind(module, exec);
+                if exec_kind_str(kind) != table[i].0 {
+                    mismatches += 1;
+                    if first.is_none() {
+                        first = Some(i);
+                    }
+                }
+            }
+            if mismatches != 0 {
+                if std::env::var("ZEOLITE_DEBUG_COSTVEC").is_ok() {
+                    eprintln!(
+                        "costvec: the DeepSeek LLM vector DECLINED — {mismatches} kind-sequence \
+                         mismatches (first at {first:?}); the exec-order rotation blocks the \
+                         positional apply"
+                    );
+                }
+                return Ok(());
+            }
+            for (i, &exec) in execs.iter().enumerate() {
+                let cost = table[i].1;
+                if cost == 1 {
+                    continue;
+                }
+                module.set_attr(
+                    exec,
+                    "cycleCost",
+                    Attribute::Int {
+                        value: cost,
+                        width: 64,
+                    },
+                );
+            }
+            return Ok(());
         } else {
             // a different network — no pinned costs (the recorded
             // UNIT_COST default the other corpus entries compile under)

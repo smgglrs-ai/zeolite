@@ -186,7 +186,7 @@ fn exec_dma_op(ctx: &IrContext, exec: OpId) -> Option<OpId> {
 
 /// VPUIP::getExecutorKind over the exec's inner op (dialect.cpp:130-137
 /// — the wrapped layer op's TaskOpInterface executor).
-fn exec_kind(ctx: &IrContext, exec: OpId) -> ExecutorKind {
+pub(crate) fn exec_kind(ctx: &IrContext, exec: OpId) -> ExecutorKind {
     // the VPUIP.executor symbol attr when present (getExecutorType's
     // primary source), else the inner-op mapping
     if let Some(Attribute::Str(sym)) = ctx.get_attr(exec, "VPUIP.executor") {

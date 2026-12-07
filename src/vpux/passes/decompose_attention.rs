@@ -731,64 +731,142 @@ fn decompose_attention(ctx: &mut IrContext, op: OpId, mask_aware: bool) -> Resul
         )?;
     }
 
-    // The scale placement (:437-448; forceScaleOnResult is false on the
-    // 40XX default config)
+    // The scale placement (:437-448). NPU40XX runs with
+    // forceScaleOnResult = TRUE — forceAttentionDecomposition = true
+    // (dialect_pipeline_strategy.cpp:47/:69 — "NPU40XX has no native
+    // SDPA execution, so every Attention op is decomposed") — so the
+    // early OnQuery/OnKey block (:437-448) is SKIPPED and the placement
+    // is re-derived over the created QK MatMul below (:451-481).
+    const FORCE_SCALE_ON_RESULT: bool = true;
     let scale_placement = match scale {
         Some(_) => determine_scale_placement(l, s, e),
         None => ScalePlacement::None,
     };
     let scale = scale.unwrap();
+    let mut scale_placement = scale_placement;
 
     // (:437-448) the OnQuery/OnKey placement scales the operand BEFORE
-    // the QK MatMul (the !forceScaleOnResult path)
+    // the QK MatMul (the !forceScaleOnResult path — dead on NPU40XX,
+    // kept 1:1)
     let mut query_val = query_val;
     let mut key_val = key_val;
-    match scale_placement {
-        ScalePlacement::OnQuery => {
-            let out = shape_of(ctx, query_val);
-            let elem = elem_of(ctx, query_val);
-            let multiply = create_op_at(
-                ctx,
-                OpName::new("IE", "Multiply"),
-                vec![query_val, scale],
-                vec![ty(out, elem)],
-                Some(crate::vpux::dialect::ie::append_loc_str(
-                    &loc,
-                    "scale_query",
-                )),
-                before,
-            );
-            ctx.set_attr(
-                multiply,
-                "auto_broadcast",
-                Attribute::Opaque("NUMPY".into()),
-            );
-            query_val = ctx.op(multiply).results[0];
+    if !FORCE_SCALE_ON_RESULT {
+        match scale_placement {
+            ScalePlacement::OnQuery => {
+                let out = shape_of(ctx, query_val);
+                let elem = elem_of(ctx, query_val);
+                let multiply = create_op_at(
+                    ctx,
+                    OpName::new("IE", "Multiply"),
+                    vec![query_val, scale],
+                    vec![ty(out, elem)],
+                    Some(crate::vpux::dialect::ie::append_loc_str(
+                        &loc,
+                        "scale_query",
+                    )),
+                    before,
+                );
+                ctx.set_attr(
+                    multiply,
+                    "auto_broadcast",
+                    Attribute::Opaque("NUMPY".into()),
+                );
+                query_val = ctx.op(multiply).results[0];
+            }
+            ScalePlacement::OnKey => {
+                let out = shape_of(ctx, key_val);
+                let elem = elem_of(ctx, key_val);
+                let multiply = create_op_at(
+                    ctx,
+                    OpName::new("IE", "Multiply"),
+                    vec![key_val, scale],
+                    vec![ty(out, elem)],
+                    Some(crate::vpux::dialect::ie::append_loc_str(&loc, "scale_key")),
+                    before,
+                );
+                ctx.set_attr(
+                    multiply,
+                    "auto_broadcast",
+                    Attribute::Opaque("NUMPY".into()),
+                );
+                key_val = ctx.op(multiply).results[0];
+            }
+            _ => {}
         }
-        ScalePlacement::OnKey => {
-            let out = shape_of(ctx, key_val);
-            let elem = elem_of(ctx, key_val);
-            let multiply = create_op_at(
-                ctx,
-                OpName::new("IE", "Multiply"),
-                vec![key_val, scale],
-                vec![ty(out, elem)],
-                Some(crate::vpux::dialect::ie::append_loc_str(&loc, "scale_key")),
-                before,
-            );
-            ctx.set_attr(
-                multiply,
-                "auto_broadcast",
-                Attribute::Opaque("NUMPY".into()),
-            );
-            key_val = ctx.op(multiply).results[0];
-        }
-        _ => {}
     }
 
     // Step 1: Q * K^T
     let (mut attention_scores, _) =
         create_mat_mul(ctx, before, &loc, query_val, key_val, "qk_matmul");
+
+    // THE FORCED SCALE ARM (:451-481) — forceScaleOnResult (NPU40XX):
+    // the placement is re-derived over the created QK MatMul; an
+    // OnQuery/OnKey placement inserts the multiply AFTER THE OPERAND'S
+    // PRODUCER when batched (:464-476 — "insert after the producer so
+    // FuseScale folds it in"). THE ROTATION ROOT (mile-44): the
+    // attention-position insert kept the scale_query Multiply ~24 execs
+    // later than the reference's — the 237 FA-entry kind-sequence
+    // mismatches (the SDPA q-prep block after v_proj in ours, between
+    // the q-rope Add and k_proj in the reference, pinned by the
+    // ds44-tree probe: the flip appears exactly at the
+    // decompose-attention boundary, 2_0_decompose-attention ->
+    // 3_cse.mlir).
+    if FORCE_SCALE_ON_RESULT {
+        let qk_op = ctx
+            .defining_op(attention_scores)
+            .expect("the qk MatMul just created");
+        // (:455-457) the per-head unroll + misalignment re-derivation
+        let seq_misaligned = s % 16 != 0 || l % 16 != 0;
+        let q_shape = shape_of(ctx, query_val);
+        let k_shape = shape_of(ctx, key_val);
+        let will_unroll_per_head =
+            !crate::vpux::dialect::ie::is_grouped_matmul_beneficial(ctx, qk_op, &q_shape, &k_shape);
+        let total_q_heads = q_batch * q_heads;
+        // VPU::NCEInvariant::VPU_CHANNEL_ALIGNMENT = 16
+        let grouped_head_aligned = !will_unroll_per_head && q_batch > 1 && total_q_heads >= 16;
+        if (will_unroll_per_head && seq_misaligned) || (l == 1 && grouped_head_aligned) {
+            scale_placement = ScalePlacement::OnResult;
+        }
+        // (:459-481) the operand scale — after the producer when
+        // batched, before the MatMul otherwise (the block-arg fallback)
+        if matches!(
+            scale_placement,
+            ScalePlacement::OnQuery | ScalePlacement::OnKey
+        ) {
+            let on_query = scale_placement == ScalePlacement::OnQuery;
+            let operand_val = if on_query { query_val } else { key_val };
+            let pos = match (ctx.defining_op(operand_val), q_batch > 1) {
+                (Some(def), true) => InsertPos::After(def),
+                _ => InsertPos::Before(qk_op),
+            };
+            let out = shape_of(ctx, operand_val);
+            let elem = elem_of(ctx, operand_val);
+            let multiply = create_op_at(
+                ctx,
+                OpName::new("IE", "Multiply"),
+                vec![operand_val, scale],
+                vec![ty(out, elem)],
+                Some(crate::vpux::dialect::ie::append_loc_str(
+                    &loc,
+                    if on_query { "scale_query" } else { "scale_key" },
+                )),
+                pos,
+            );
+            ctx.set_attr(
+                multiply,
+                "auto_broadcast",
+                Attribute::Opaque("NUMPY".into()),
+            );
+            let scaled = ctx.op(multiply).results[0];
+            let idx = if on_query { 0 } else { 1 };
+            ctx.set_operand(qk_op, idx, scaled);
+            if on_query {
+                query_val = scaled;
+            } else {
+                key_val = scaled;
+            }
+        }
+    }
 
     // Step 2: the scale on the result (:486-492)
     if scale_placement == ScalePlacement::OnResult {
