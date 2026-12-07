@@ -310,6 +310,7 @@ fn fuse_constants(ctx: &mut IrContext, task: OpId) -> Result<(), PassError> {
     // in CMX_NN carrying the fused type
     let cmx_ty = NdType {
         bounds: None,
+        order_explicit: false,
         mem_kind: MemoryKind::CMX_NN,
         ..fused_ty.clone()
     };
@@ -344,6 +345,7 @@ fn fuse_constants(ctx: &mut IrContext, task: OpId) -> Result<(), PassError> {
             vec![copy_out],
             vec![NdType {
                 bounds: None,
+                order_explicit: false,
                 mem_kind: MemoryKind::CMX_NN,
                 ..fused_ty.clone()
             }],

@@ -1581,6 +1581,12 @@ pub struct NdType {
     /// Core::BoundedTensorType's dim bounds (the `?` dims' upper
     /// bounds; the LIT print form only — the corpus is static).
     pub bounds: Option<Vec<i64>>,
+    /// The parsed type DECLARED its order explicitly
+    /// (`tensor<.., {order = #NCDHW}>`): the encoding is a distinct
+    /// mlir type from the bare form (core/IR/tensor_attr.cpp:162 —
+    /// getTensorAttr ELIDES identity orders, so derived types drop the
+    /// flag; only the parse sets it).
+    pub order_explicit: bool,
 }
 
 impl NdType {
@@ -1598,6 +1604,7 @@ impl NdType {
             strides: None,
             quant: None,
             bounds: None,
+            order_explicit: false,
         }
     }
 
@@ -1607,6 +1614,7 @@ impl NdType {
     pub fn with_quant(&self, quant: std::rc::Rc<QuantizedType>) -> NdType {
         NdType {
             bounds: None,
+            order_explicit: false,
             quant: Some(quant),
             ..self.clone()
         }

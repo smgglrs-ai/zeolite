@@ -686,6 +686,7 @@ mod tests {
         use crate::vpux::ir::types::DimsOrder;
         let in_ty = crate::vpux::ir::NdType {
             bounds: None,
+            order_explicit: false,
             quant: None,
             shape: crate::vpux::ir::types::Shape::new(vec![1, 8, 2, 64]),
             order: DimsOrder::NCHW,
@@ -713,6 +714,7 @@ mod tests {
         use crate::vpux::ir::types::{DimsOrder, ElemType, MemoryKind, Shape};
         let in_ty = crate::vpux::ir::NdType {
             bounds: None,
+            order_explicit: false,
             quant: None,
             shape: Shape::new(vec![1, 8, 2, 64]),
             order: DimsOrder::NCHW,
@@ -722,6 +724,7 @@ mod tests {
         };
         let out_ty = crate::vpux::ir::NdType {
             bounds: None,
+            order_explicit: false,
             quant: None,
             shape: Shape::new(vec![1, 2, 8, 64]),
             order: DimsOrder::NCHW,

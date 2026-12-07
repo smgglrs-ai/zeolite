@@ -344,6 +344,7 @@ fn handle_stride_for_other_users(
         use crate::vpux::ir::{create_op_at, InsertPos};
         let ddr_ty = NdType {
             bounds: None,
+            order_explicit: false,
             mem_kind: crate::vpux::ir::types::MemoryKind::DDR,
             ..orig_type.clone()
         };
@@ -431,6 +432,7 @@ fn handle_stride_for_other_users(
                 if ctx.op(u).name == OpName::new("VPUIP", "QuantizeCast") {
                     let new_ty = NdType {
                         bounds: None,
+                        order_explicit: false,
                         strides: Some(parent_strides.clone()),
                         ..ctx.value(ctx.op(u).results[0]).ty.clone()
                     };
@@ -482,6 +484,7 @@ fn propagate_stride_info(
         if ctx.op(u).name == OpName::new("VPUIP", "QuantizeCast") {
             let new_ty = NdType {
                 bounds: None,
+                order_explicit: false,
                 strides: Some(parent_strides.clone()),
                 ..ctx.value(ctx.op(u).results[0]).ty.clone()
             };
@@ -623,6 +626,7 @@ fn concat_view_with_copy(ctx: &mut IrContext, cv: OpId) -> Result<bool, PassErro
         let src_ty = ctx.value(user_out_buff).ty.clone();
         let sv_ty = NdType {
             bounds: None,
+            order_explicit: false,
             strides: Some(src_ty.get_strides()),
             mem_kind: src_ty.mem_kind,
             ..ctx.value(ic_out_buff).ty.clone()

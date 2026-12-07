@@ -258,6 +258,7 @@ fn resolve_plain_groups(ctx: &mut IrContext) -> bool {
 fn component_type(ctx: &IrContext, v: ValueId, kind: MemoryKind) -> crate::vpux::ir::types::NdType {
     crate::vpux::ir::types::NdType {
         bounds: None,
+        order_explicit: false,
         mem_kind: kind,
         ..ctx.value(v).ty.clone()
     }

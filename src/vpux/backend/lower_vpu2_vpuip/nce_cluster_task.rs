@@ -166,11 +166,13 @@ fn ungroup_sparse_weights(
         let map_ty = ctx.value(ctx.op(group).operands[1]).ty.clone();
         let data_ty = NdType {
             bounds: None,
+            order_explicit: false,
             mem_kind: val_ty.mem_kind,
             ..data_ty
         };
         let map_ty = NdType {
             bounds: None,
+            order_explicit: false,
             mem_kind: val_ty.mem_kind,
             ..map_ty
         };

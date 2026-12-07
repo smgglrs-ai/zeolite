@@ -362,6 +362,7 @@ fn get_new_cmx_type(input: ValueId, copy_type: &NdType, ctx: &IrContext) -> NdTy
     let input_shape = ctx.value_type(input).shape.raw().to_vec();
     NdType {
         bounds: None,
+        order_explicit: false,
         shape: crate::vpux::ir::types::Shape(input_shape),
         ..copy_type.clone()
     }
@@ -430,6 +431,7 @@ fn move_subviews_after_copy(
         // the substrate)
         new_type = NdType {
             bounds: None,
+            order_explicit: false,
             strides: Some(input_ty.get_strides()),
             ..new_type
         };
@@ -456,6 +458,7 @@ fn move_subviews_after_copy(
         let src_ty = ctx.value_type(subview_input).clone();
         let cmx_sv_ty = NdType {
             bounds: None,
+            order_explicit: false,
             strides: Some(src_ty.get_strides()),
             mem_kind: src_ty.mem_kind,
             ..old_ty
@@ -500,6 +503,7 @@ mod tests {
         let mb = ctx.module_block();
         let mk = |shape: &[i64], mem: MemoryKind| NdType {
             bounds: None,
+            order_explicit: false,
             shape: Shape(shape.to_vec()),
             order: DimsOrder::from_num_dims(4),
             elem_type: ElemType::F16,
@@ -552,6 +556,7 @@ mod tests {
         let mb = ctx.module_block();
         let mk = |shape: &[i64], mem: MemoryKind| NdType {
             bounds: None,
+            order_explicit: false,
             shape: Shape(shape.to_vec()),
             order: DimsOrder::from_num_dims(4),
             elem_type: ElemType::F16,

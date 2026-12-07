@@ -114,6 +114,7 @@ pub fn is_pure_view_op(name: &OpName) -> bool {
 fn change_shape(ty: &NdType, shape: Vec<i64>) -> NdType {
     NdType {
         bounds: None,
+        order_explicit: false,
         quant: None,
         shape: crate::vpux::ir::types::Shape(shape),
         order: ty.order,
@@ -143,6 +144,7 @@ fn affine_reshape_out_type(
     .ok_or_else(|| "AffineReshape layout inference failed".to_string())?;
     Ok(NdType {
         bounds: None,
+        order_explicit: false,
         shape: crate::vpux::ir::types::Shape(out_shape.to_vec()),
         order: out_order,
         elem_type: in_ty.elem_type,

@@ -795,6 +795,7 @@ fn parse_type_with_aliases(
         }
         None => (body, None),
     };
+    let order_explicit = layout.is_some();
     let (order_name, bounds) = match layout {
         Some((o, b)) => (o, b),
         None => (None, None),
@@ -847,6 +848,9 @@ fn parse_type_with_aliases(
     ty.quant = quant;
     // Core::BoundedTensorType's dim bounds (`?` dims' upper bounds)
     ty.bounds = bounds;
+    // a DECLARED order is a distinct mlir type from the bare form (the
+    // encoding print — even an identity order like 5-D #NCDHW prints)
+    ty.order_explicit = order_explicit;
     Ok(ty)
 }
 
@@ -1118,10 +1122,12 @@ pub fn print_type_in(
             bounds.len()
         ));
     } else {
-        // non-default layouts print INSIDE the brackets:
-        // 'tensor<1x2xf16, {order = #NHWC}>' (NDTypeInterface's print)
+        // the encoding print: a DECLARED order prints even when it is
+        // the rank identity (tensor_attr.cpp:162 — getTensorAttr elides
+        // identity orders, the PARSED encoding does not; the derived
+        // types carry no flag and print bare)
         let default = DimsOrder::from_num_dims(t.shape.rank());
-        if t.order != default {
+        if t.order != default || t.order_explicit {
             if let Some(name) = canonical_order_code(t.order.code()) {
                 inner.push_str(&format!(", {{order = #{name}}}"));
             }

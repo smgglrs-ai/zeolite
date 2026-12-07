@@ -50,7 +50,7 @@ pub(crate) static PROPAGATE_AFFINE_RESHAPE_TABLE: &[(&str, Status)] = &[
     ("propagate_affine_reshape.mlir@NotSwapAffineReshapeMultiplyWithNonBroadCastDimChanged", Status::Pass),
     ("propagate_affine_reshape.mlir@NotSwapAffineReshapeMultiplyForReshapeDifferentInTypes", Status::Pass),
     ("propagate_affine_reshape.mlir@NotSwapAffineReshapeMultiplyForReshapeDifferentDimMapping", Status::Pass),
-    ("propagate_affine_reshape.mlir@SwapConcatAffineReshape", Status::Finding("divergence:CHECK unmatched (see ZEOLITE_LIT_REPORT)")),
+    ("propagate_affine_reshape.mlir@SwapConcatAffineReshape", Status::Pass),
     ("propagate_affine_reshape.mlir@ConcatAndCollapseReshape", Status::Pass),
     ("propagate_affine_reshape.mlir@ConcatAndExtendReshape", Status::Pass),
     ("propagate_affine_reshape.mlir@ConcatAndShiftReshape", Status::Pass),

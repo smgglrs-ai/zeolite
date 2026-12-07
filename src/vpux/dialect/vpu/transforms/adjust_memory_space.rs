@@ -51,6 +51,7 @@ fn with_mem_kind(ty: &NdType, kind: MemoryKind) -> NdType {
     // + pallet[8] words; MILE-44)
     NdType {
         bounds: None,
+        order_explicit: false,
         mem_kind: kind,
         ..ty.clone()
     }
