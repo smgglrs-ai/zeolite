@@ -17,6 +17,16 @@ python3 "$HERE/ds46-mem-profile.py" "$OUT/ds46-mem1.log"
 echo "=== (2) THE BLOB PIN RE-CHECK (the levers must be byte-neutral) ==="
 stat -c '%s bytes' "$OUT/ds46-mem1.blob"   # expect 1530470976 (the sc2 value)
 
+echo "=== (2b) THE FREE-LIST BISECT ARM (lever 3 attribution) ==="
+# the arena free-list (stage49-mem1) is fenced between members; its LLM
+# value is the between-member regrowth, NOT the DHW-54 in-member peak.
+# This arm measures its marginal contribution: same walk, recycling off.
+# Compare: the TOTAL PEAK lines + the final 'free-list:' stderr line of
+# the main walk (recycled ops/values at LLM scale) vs this arm's peak.
+DS45_HEAVY=19G ZEOLITE_NO_FREELIST=1 bash "$HERE/ds45-ours-fa-entry.sh" ds46-mem1-nofree
+python3 "$HERE/ds46-mem-profile.py" "$OUT/ds46-mem1-nofree.log" | tail -2
+stat -c '%s bytes' "$OUT/ds46-mem1-nofree.blob"  # must EQUAL ds46-mem1.blob (byte-neutral)
+
 echo "=== (3) THE BARRIER-ORDER INVESTIGATION (ours at BT84-entry) ==="
 BT=83 STEM=ds46-bt83 DS45_HEAVY=19G bash "$HERE/ds45-ours-bt-ir.sh" 83 ds46-bt83
 ZEOLITE_DS46_SC_DEBUG=1 DS45_HEAVY=19G bash "$HERE/ds45-ours-fa-entry.sh" ds46-sc3
