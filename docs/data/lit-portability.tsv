@@ -18,7 +18,7 @@ NPU/conversion/passes/VPUIPDPU2NPUReg50XX	7	0	7	0	top-level formx7
 NPU/conversion/passes/VPUIPDPU2NPUReg60XX	57	0	57	0	top-level formx57
 NPU/conversion/passes/VPUMI37XX2ELFNPU37XX	15	0	15	0	element-type alias !SMapDistributed x1, top-level formx14
 NPU/conversion/passes/VPUMI37XX2ELFNPU37XX/act_shave	6	0	6	0	top-level formx6
-NPU/conversion/passes/VPUMI40XX2VPUASM	33	0	33	0	element-type alias !quantileType x1, top-level formx32
+NPU/conversion/passes/VPUMI40XX2VPUASM	33	0	33	0	top-level formx33
 NPU/conversion/pipelines	33	7	18	8	const content formx1, element-type alias !InputDistributed x1, element-type alias !VPU.SparseTensor<datax2
 NPU/conversion/pipelines/VPUIP2ELF	3	0	3	0	top-level formx3
 NPU/core/passes	5	0	5	0	top-level formx5
@@ -26,17 +26,17 @@ NPU/dialect/ELF	23	0	16	7	top-level formx16
 NPU/dialect/ELFNPU37XX	4	0	4	0	top-level formx4
 NPU/dialect/HostExec/passes	41	0	41	0	element-type alias !NonZeroOut x1, top-level formx26, typex14
 NPU/dialect/IE	14	4	10	0	top-level formx10
-NPU/dialect/IE/ops	445	359	53	33	alias formx5, const content formx1, element typex1
-NPU/dialect/IE/passes	5194	4027	909	258	alias formx7, const content formx68, const tailx4
+NPU/dialect/IE/ops	445	360	52	33	alias formx5, const content formx1, element typex1
+NPU/dialect/IE/passes	5194	4044	889	261	alias formx7, const content formx68, const tailx4
 NPU/dialect/IE/pipelines	238	99	136	3	alias formx4, dense storage for elem type I4x1, element typex4
 NPU/dialect/IE/rewriters	90	89	1	0	const content formx1
 NPU/dialect/NPU50XX	12	0	12	0	top-level formx12
-NPU/dialect/NPUReg40XX	10	0	10	0	element-type alias !quantileType x1, top-level formx9
+NPU/dialect/NPUReg40XX	10	0	10	0	top-level formx10
 NPU/dialect/NPUReg60XX	5	0	5	0	top-level formx5
 NPU/dialect/Shave/ops	7	0	5	2	typex5
 NPU/dialect/Shave/passes	50	0	30	20	multiple resultsx2, top-level formx28
 NPU/dialect/VPU/ops	155	50	67	38	alias formx10, const content formx1, dense storage for elem type I1x3
-NPU/dialect/VPU/passes	3552	1039	1584	929	alias formx85, const content formx20, dense storage for elem type I4x9
+NPU/dialect/VPU/passes	3552	1041	1582	929	alias formx85, const content formx20, dense storage for elem type I4x9
 NPU/dialect/VPU/passes/init_compiler	1	0	1	0	top-level formx1
 NPU/dialect/VPU/pipelines	382	246	49	87	element-type alias !DistributedTensor0 x2, element-type alias !PreConcatType x2, element-type alias !qElemType x1
 NPU/dialect/VPUASM	6	0	6	0	top-level formx6
@@ -56,7 +56,7 @@ NPU/dialect/bytecode	5	0	5	0	top-level formx5
 NPU/dialect/bytecode/ops	31	0	31	0	top-level formx31
 NPU/dialect/bytecode/passes	50	0	50	0	top-level formx50
 NPU/dialect/const/ops	15	2	11	2	top-level formx8, typex3
-NPU/dialect/const/passes	85	18	25	42	alias formx2, const tailx3, element-type alias !BufferDdr x4
+NPU/dialect/const/passes	85	18	24	43	alias formx2, const tailx3, element-type alias !BufferDdr x4
 NPU/dialect/core/ops	9	5	4	0	top-level formx2, typex2
 NPU/dialect/core/passes	38	0	38	0	top-level formx38
 NPU/large_memory	5	0	5	0	top-level formx5

@@ -86,7 +86,7 @@ pub(crate) static PROPAGATE_AFFINE_RESHAPE_TABLE: &[(&str, Status)] = &[
     ("propagate_affine_reshape.mlir@PropagateAffineReshapeThroughConvert", Status::Finding("divergence:CHECK unmatched (see ZEOLITE_LIT_REPORT)")),
     ("propagate_affine_reshape.mlir@PropagateAffineReshapeThroughConvertWithOrderChanged", Status::Finding("divergence:CHECK unmatched (see ZEOLITE_LIT_REPORT)")),
     ("propagate_affine_reshape.mlir@NotPropagateAffineReshapeThroughAddWithODUPermute", Status::Pass),
-    ("propagate_affine_reshape.mlir@split#80", Status::Finding("parser-gap:standalone !quant.quantile element-type alias (the quantile type OUTSIDE a !quant.uniform wrapper — the NF4 !inQuantizeType form)")),
+    ("propagate_affine_reshape.mlir@PropagateAffineReshapeThroughQuantizeCast", Status::Pass),
     ("propagate_affine_reshape.mlir@NotPropagateAffineReshapeThroughPerChannelQuantizeCast", Status::Pass),
     ("propagate_affine_reshape.mlir@PropagateThroughAffineReshape", Status::Finding("pattern-gap:quant-io (the Gather propagation with quant-typed IO)")),
     ("propagate_affine_reshape.mlir@PropagateThroughAffineReshapeAxis1", Status::Finding("pattern-gap:quant-io (the Gather propagation with quant-typed IO)")),

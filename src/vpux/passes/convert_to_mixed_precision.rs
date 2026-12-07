@@ -153,6 +153,7 @@ pub(crate) fn is_symmetric_quant_type(q: &QuantizedType) -> bool {
         QuantizedType::UniformPerAxis { zero_points, .. } => {
             zero_points.iter().all(|&zp| zp == target_zero_point)
         }
+        QuantizedType::Quantile { .. } => false,
     }
 }
 
@@ -161,6 +162,7 @@ pub(crate) fn has_negative_scales(q: &QuantizedType) -> bool {
     match q {
         QuantizedType::UniformPerAxis { scales, .. } => scales.iter().any(|&s| s < 0.0),
         QuantizedType::Uniform { scale, .. } => *scale < 0.0,
+        QuantizedType::Quantile { .. } => false,
     }
 }
 
@@ -178,6 +180,7 @@ fn extract_scales_or_default(ty: &NdType, default_scale: f64) -> Vec<f64> {
     match ty.quant.as_deref() {
         Some(QuantizedType::Uniform { scale, .. }) => vec![*scale],
         Some(QuantizedType::UniformPerAxis { scales, .. }) => scales.clone(),
+        Some(QuantizedType::Quantile { .. }) => vec![],
         None => vec![default_scale],
     }
 }

@@ -256,6 +256,7 @@ fn check_fq(ctx: &IrContext, fq: OpId) -> bool {
         QuantizedType::Uniform {
             flags, zero_point, ..
         } => *flags & crate::vpux::ir::types::QUANT_FLAG_SIGNED == 0 && *zero_point != 128,
+        QuantizedType::Quantile { .. } => false,
         QuantizedType::UniformPerAxis {
             flags, zero_points, ..
         } => {
@@ -384,6 +385,7 @@ fn rewrite_fq_output_params(rw: &mut PatternRewriter, fq: OpId) -> Result<Vec<f6
         .ok_or_else(|| "ProcessAsymmetric: the FQ quantized type vanished".to_string())?;
     use crate::vpux::ir::types::QuantizedType;
     let (scales, zps): (Vec<f64>, Vec<i64>) = match &qt {
+        QuantizedType::Quantile { .. } => (Vec::new(), Vec::new()),
         QuantizedType::Uniform {
             scale, zero_point, ..
         } => (vec![*scale], vec![*zero_point]),

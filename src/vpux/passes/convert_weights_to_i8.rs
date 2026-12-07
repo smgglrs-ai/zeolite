@@ -48,6 +48,7 @@ fn is_legal_tensor(ty: &NdType) -> bool {
         QuantizedType::UniformPerAxis { zero_points, .. } => {
             zero_points.iter().all(|&zp| zp == 128)
         }
+        QuantizedType::Quantile { .. } => false,
     };
     let is_conversion_required = match q.storage() {
         QuantStorage::Quantile(_) => {
@@ -69,6 +70,11 @@ fn change_storage_type_to_i8(q: &QuantizedType) -> Result<QuantizedType, String>
     let new_storage = QuantStorage::Elem(ElemType::I8);
     let flags = QUANT_FLAG_SIGNED;
     match q {
+        QuantizedType::Quantile { .. } => Err(
+            "ConvertWeightsToI8: a standalone quantile weight type is outside the translated \
+             subset"
+                .into(),
+        ),
         QuantizedType::Uniform {
             expressed,
             scale,

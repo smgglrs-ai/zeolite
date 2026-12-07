@@ -402,6 +402,9 @@ impl MoveLayerBeforeSlice {
                         } => {
                             Some(storage)
                         }
+                        crate::vpux::ir::types::QuantizedType::Quantile { storage, .. } => {
+                            Some(storage.clone())
+                        }
                     }),
                     Some(QuantStorage::Quantile(_))
                 ))

@@ -668,6 +668,9 @@ impl RewritePattern for UseConstDequant {
                     .to_string()
             })?;
             let (scales_q, zps_q, quant_dim) = match &q_elem_type {
+                QuantizedType::Quantile { .. } => {
+                    return Err("SplitFakeQuant: a standalone quantile dst".into())
+                }
                 QuantizedType::Uniform {
                     scale, zero_point, ..
                 } => (vec![*scale], vec![*zero_point], 0usize),

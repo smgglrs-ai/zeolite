@@ -951,6 +951,19 @@ pub enum QuantizedType {
         storage_min: i64,
         storage_max: i64,
     },
+    /// mlir::quant::QuantileType STANDALONE (QuantTypes.h:558-660 — the
+    /// type IS a QuantizedType subclass, no uniform wrapper): the
+    /// NF4-LUT element type outside a !quant.uniform wrapper,
+    /// `!quant.quantile<ui4:f16, {…}>`. Distinct from the
+    /// uniform-WRAPPED quantile storage (Uniform/UniformPerAxis with
+    /// QuantStorage::Quantile) — mlir treats the two spellings as
+    /// different types and so does the alias-equality printer.
+    Quantile {
+        qt: QuantileType,
+        /// getStorageType — the plain storage integer (ui4), kept
+        /// materialized so storage() can borrow it
+        storage: QuantStorage,
+    },
 }
 
 impl QuantizedType {
@@ -960,6 +973,11 @@ impl QuantizedType {
             QuantizedType::Uniform { flags, .. } | QuantizedType::UniformPerAxis { flags, .. } => {
                 *flags
             }
+            // QuantileType::getFlags — shouldDefaultToSigned's carrier
+            QuantizedType::Quantile { qt, .. } if qt.should_default_to_signed() => {
+                QUANT_FLAG_SIGNED
+            }
+            QuantizedType::Quantile { .. } => 0,
         }
     }
 
@@ -973,6 +991,7 @@ impl QuantizedType {
         match self {
             QuantizedType::Uniform { storage, .. }
             | QuantizedType::UniformPerAxis { storage, .. } => storage,
+            QuantizedType::Quantile { storage, .. } => storage,
         }
     }
 
@@ -981,6 +1000,8 @@ impl QuantizedType {
         match self {
             QuantizedType::Uniform { expressed, .. }
             | QuantizedType::UniformPerAxis { expressed, .. } => *expressed,
+            // the LUT entries' own element type (getQuantileType)
+            QuantizedType::Quantile { qt, .. } => qt.quantile,
         }
     }
 
@@ -989,6 +1010,7 @@ impl QuantizedType {
         match self {
             QuantizedType::Uniform { storage_min, .. }
             | QuantizedType::UniformPerAxis { storage_min, .. } => *storage_min,
+            QuantizedType::Quantile { qt, .. } => qt.storage_min.unwrap_or(0),
         }
     }
 
@@ -997,6 +1019,7 @@ impl QuantizedType {
         match self {
             QuantizedType::Uniform { storage_max, .. }
             | QuantizedType::UniformPerAxis { storage_max, .. } => *storage_max,
+            QuantizedType::Quantile { qt, .. } => qt.storage_max.unwrap_or(0),
         }
     }
 
@@ -1013,6 +1036,7 @@ impl QuantizedType {
             QuantizedType::UniformPerAxis { zero_points, .. } => {
                 self.is_signed() && !zero_points.iter().any(|&zp| zp == 0)
             }
+            QuantizedType::Quantile { .. } => false,
         }
     }
 
@@ -1021,11 +1045,24 @@ impl QuantizedType {
     /// explicitly (hasStorageTypeBounds); per-axis zps print only when
     /// some zp != 0 (the reference's own fixtures omit all-zero lists).
     pub fn to_mlir_string(&self) -> String {
+        // the standalone quantile spelling (QuantTypes.h:558-660 — no
+        // uniform wrapper; the LUT prints comma-separated, no spaces)
+        if let QuantizedType::Quantile { qt, .. } = self {
+            let luts: Vec<String> = qt.quantiles.iter().map(|q| format!("{q}")).collect();
+            return format!(
+                "!quant.quantile<{}:{}, {{{}}}>",
+                qt.storage.name(),
+                qt.quantile.name(),
+                luts.join(",")
+            );
+        }
         let mut storage = self.storage().to_string_form();
         if self.has_storage_bounds() {
             storage = format!("{}<{}:{}>", storage, self.storage_min(), self.storage_max());
         }
         match self {
+            // (the standalone quantile early-returned above)
+            QuantizedType::Quantile { .. } => unreachable!(),
             QuantizedType::Uniform {
                 expressed,
                 scale,
@@ -1120,6 +1157,7 @@ impl QuantizedType {
             Ok(())
         };
         match self {
+            QuantizedType::Quantile { .. } => {}
             QuantizedType::Uniform { scale, .. } => {
                 check_scale(scale)?;
             }
@@ -1170,6 +1208,23 @@ impl fmt::Display for QuantizedType {
 /// form the palletization LUT uses: `!quant.uniform<quantile<ui4>>`).
 pub fn parse_quantized_type(text: &str) -> Result<QuantizedType, String> {
     let s = text.trim();
+    // the STANDALONE quantile element type (QuantTypes.h:558-660): the
+    // NF4-LUT type OUTSIDE a !quant.uniform wrapper — its own
+    // QuantizedType subclass (`!quant.quantile<ui4:f16, {…}>`)
+    if let Some(qbody) = s
+        .strip_prefix("!quant.quantile<")
+        .and_then(|r| r.strip_suffix('>'))
+    {
+        let storage = parse_quant_storage(&format!("quantile<{qbody}>"))?;
+        let QuantStorage::Quantile(qt) = storage else {
+            return Err(format!("not a quantile type: {text}"));
+        };
+        let qt_storage = qt.storage;
+        return Ok(QuantizedType::Quantile {
+            qt,
+            storage: QuantStorage::Elem(qt_storage),
+        });
+    }
     let body = s
         .strip_prefix("!quant.uniform<")
         .and_then(|r| r.strip_suffix('>'))

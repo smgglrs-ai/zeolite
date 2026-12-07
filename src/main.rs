@@ -3143,6 +3143,7 @@ fn main() {
                                         let form = match &**q {
                                             zeolite::vpux::ir::types::QuantizedType::Uniform { .. } => "uniform",
                                             zeolite::vpux::ir::types::QuantizedType::UniformPerAxis { .. } => "per-axis",
+                                            zeolite::vpux::ir::types::QuantizedType::Quantile { .. } => "quantile",
                                         };
                                         let storage = q.storage().to_string_form();
                                         format!("w:{form}:{storage}")

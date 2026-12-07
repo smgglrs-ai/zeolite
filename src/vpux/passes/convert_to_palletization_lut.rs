@@ -78,6 +78,7 @@ fn quantized_type_zero_points(q: &QuantizedType) -> Vec<i64> {
     match q {
         QuantizedType::Uniform { zero_point, .. } => vec![*zero_point],
         QuantizedType::UniformPerAxis { zero_points, .. } => zero_points.clone(),
+        QuantizedType::Quantile { .. } => Vec::new(),
     }
 }
 
@@ -91,6 +92,7 @@ fn is_symmetric_zero_point(q: &QuantizedType) -> bool {
 /// per-axis type with all-equal zero points collapses to that value.
 fn get_single_zero_point_or_fail(q: &QuantizedType) -> Option<i64> {
     match q {
+        QuantizedType::Quantile { .. } => None,
         QuantizedType::Uniform { zero_point, .. } => Some(*zero_point),
         QuantizedType::UniformPerAxis { zero_points, .. } => {
             let front = *zero_points.first()?;
@@ -202,6 +204,8 @@ pub(crate) fn change_weight_type_to_lut(
     let new_min = 0i64;
     let new_max = lut_elem_num - 1;
     match origin {
+        // a standalone quantile dst has no uniform form to rebuild
+        QuantizedType::Quantile { .. } => None,
         QuantizedType::Uniform {
             expressed, scale, ..
         } => Some(QuantizedType::Uniform {

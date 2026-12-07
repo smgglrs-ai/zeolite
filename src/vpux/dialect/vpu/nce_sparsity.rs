@@ -55,6 +55,8 @@ fn extract_scales_and_zero_points(q: &QuantizedType) -> (Vec<f64>, Vec<i64>) {
             zero_points,
             ..
         } => (scales.clone(), zero_points.clone()),
+        // the standalone quantile carries no scale/zp pair
+        QuantizedType::Quantile { .. } => (Vec::new(), Vec::new()),
     }
 }
 
