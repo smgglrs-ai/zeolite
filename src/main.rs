@@ -2406,6 +2406,15 @@ fn main() {
                 // (window dedup/materialization vs slot classes).
                 if std::env::var("ZEOLITE_DSIE_CONST_BYTES").is_ok() {
                     let (mut n_win, mut n_bytes, mut n_ops) = (0usize, 0usize, 0usize);
+                    // round 3: the lazy-window census — Window attrs,
+                    // their summed (virtual) bytes, and the UNIQUE
+                    // base Arcs behind them (the dedup win: what the
+                    // materializing form would have copied vs what the
+                    // arenas actually hold)
+                    let (mut n_lazy, mut lazy_bytes) = (0usize, 0usize);
+                    let mut uniq: std::collections::HashSet<usize> =
+                        std::collections::HashSet::new();
+                    let mut uniq_bytes = 0usize;
                     for op in ctx.walk_block(ctx.module_block()) {
                         let od = ctx.op(op);
                         let mut op_bytes = 0usize;
@@ -2413,6 +2422,13 @@ fn main() {
                             if let Some(l) = a.byte_len() {
                                 n_win += 1;
                                 op_bytes += l;
+                            }
+                            if let zeolite::vpux::ir::Attribute::Window { base, len, .. } = a {
+                                n_lazy += 1;
+                                lazy_bytes += *len;
+                                if uniq.insert(std::sync::Arc::as_ptr(base) as *const u8 as usize) {
+                                    uniq_bytes += base.len();
+                                }
                             }
                         }
                         if op_bytes > 0 {
@@ -2422,6 +2438,10 @@ fn main() {
                     }
                     eprintln!(
                         "vpux-dsie:      const-bytes: {n_ops} const ops / {n_win} windows / {n_bytes} bytes live"
+                    );
+                    eprintln!(
+                        "vpux-dsie:      lazy-windows: {n_lazy} windows / {lazy_bytes} virtual bytes / {} unique bases / {uniq_bytes} base bytes",
+                        uniq.len()
                     );
                 }
                 if std::env::var("ZEOLITE_DSIE_NO_COMPACTION").is_ok() {

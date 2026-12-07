@@ -1102,10 +1102,48 @@ fn fold_const_subview(ctx: &mut IrContext, op: OpId) -> Option<ValueId> {
         InsertPos::Before(op),
     );
     if let Some(cb) = content_bytes {
-        if let crate::vpux::ir::Attribute::Bytes(b) = &cb {
-            let elem_bytes = (elem_bits / 8) as usize;
-            let start = (linear as usize) * elem_bytes;
-            let end = start + (count as usize) * elem_bytes;
+        // MILE-46 round 3 (lever 5): THE LAZY WINDOW — the contiguous
+        // subview's payload as (base Arc, byte range) instead of a
+        // materialized copy (the reference's ContentAttr keeps SubView
+        // transforms symbolic; the consumers materialize at read).
+        // Composition: a Window base folds into the SHIFTED range of
+        // the same base Arc (slice-of-slice chains never copy).
+        // ZEOLITE_NO_LAZY_WINDOW=1 restores the materializing form.
+        let elem_bytes = (elem_bits / 8) as usize;
+        let start = (linear as usize) * elem_bytes;
+        let end = start + (count as usize) * elem_bytes;
+        let lazy = if std::env::var("ZEOLITE_NO_LAZY_WINDOW").is_err() {
+            match &cb {
+                crate::vpux::ir::Attribute::Bytes(b) => {
+                    (end <= b.len()).then(|| crate::vpux::ir::Attribute::Window {
+                        base: b.clone(),
+                        start,
+                        len: end - start,
+                    })
+                }
+                crate::vpux::ir::Attribute::Window {
+                    base,
+                    start: bs,
+                    len: bl,
+                } => {
+                    if end > *bl {
+                        ctx.erase_op(new);
+                        return None;
+                    }
+                    Some(crate::vpux::ir::Attribute::Window {
+                        base: base.clone(),
+                        start: bs + start,
+                        len: end - start,
+                    })
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(attr) = lazy {
+            ctx.set_attr(new, "content_bytes", attr);
+        } else if let crate::vpux::ir::Attribute::Bytes(b) = &cb {
             if end > b.len() {
                 ctx.erase_op(new);
                 return None;
@@ -1843,10 +1881,84 @@ fn const_splat_f64(ctx: &IrContext, def: OpId) -> Option<f64> {
 /// the same splat through each, reshape_utils' inferOutputSplat);
 /// value-changing transforms (CastElemType/Rescale/Clamp/...)
 /// decline except the scalar Add, whose bias the readers apply.
+/// MILE-46 round 3: the const's effective payload as (base Arc, byte
+/// offset, byte len) — the form a LAZY window product composes from
+/// (a Window attr contributes its base + shifted range; a Bytes attr
+/// is the base at offset 0). `const_value_window` below lends the same
+/// payload as a slice.
+pub(crate) fn const_value_window_parts(
+    ctx: &IrContext,
+    def: OpId,
+) -> Option<(
+    std::sync::Arc<[u8]>,
+    usize,
+    usize,
+    crate::vpux::ir::types::ElemType,
+)> {
+    const VALUE_NEUTRAL: &[&str] = &[
+        "#const.Add",
+        "#const.Reshape",
+        "#const.AffineReshape",
+        "#const.SubView",
+        "#const.Transpose",
+        "#const.Reorder",
+        "#const.Broadcast",
+        "#const.Expand",
+    ];
+    if let Some(Attribute::Opaque(t)) = ctx.get_attr(def, "lit_transforms") {
+        let mut rest = t.as_str();
+        while let Some(pos) = rest.find("#const.") {
+            rest = &rest[pos..];
+            let end = rest.find('>').unwrap_or(rest.len());
+            let head = &rest[..end];
+            let name_end = head.find('<').unwrap_or(head.len());
+            let name = &head[..name_end];
+            if !VALUE_NEUTRAL.contains(&name) {
+                return None;
+            }
+            rest = &rest[end..];
+        }
+    }
+    fn parts_of(a: &Attribute) -> Option<(std::sync::Arc<[u8]>, usize, usize)> {
+        match a {
+            Attribute::Bytes(b) => Some((b.clone(), 0, b.len())),
+            Attribute::Window { base, start, len } => Some((base.clone(), *start, *len)),
+            _ => None,
+        }
+    }
+    let pick = |ctx: &IrContext, keys: &[&str]| -> Option<(std::sync::Arc<[u8]>, usize, usize)> {
+        for k in keys {
+            if let Some(a) = ctx.get_attr(def, k) {
+                if let Some(p) = parts_of(a) {
+                    return Some(p);
+                }
+            }
+        }
+        None
+    };
+    match ctx.get_attr(def, "lit_base_type") {
+        Some(Attribute::Opaque(t)) => {
+            let ty = crate::vpux::lit::mlir::parse_type(t).ok()?;
+            let (arc, off, len) = pick(ctx, &["lit_base_bytes", "content_bytes"])?;
+            Some((arc, off, len, ty.elem_type))
+        }
+        _ => {
+            let ty = ctx.value(ctx.op(def).results[0]).ty.clone();
+            // MILE-24: the weights-table consts carry their window
+            // under "content" alone (create_tensor_from_table_data,
+            // nce_sparsity.rs:557 — the KG-table builder's convention)
+            let (arc, off, len) = pick(ctx, &["content_bytes", "content"])?;
+            Some((arc, off, len, ty.elem_type))
+        }
+    }
+}
+
 fn const_value_window(
     ctx: &IrContext,
     def: OpId,
 ) -> Option<(&[u8], crate::vpux::ir::types::ElemType)> {
+    // lends from the ctx attrs (a parts delegation would dangle the
+    // local Arc — the gate + key order mirror const_value_window_parts)
     const VALUE_NEUTRAL: &[&str] = &[
         "#const.Add",
         "#const.Reshape",
@@ -1999,7 +2111,11 @@ fn fold_const_slice(ctx: &mut IrContext, op: OpId) -> Option<ValueId> {
     let sizes = ctx.get_attr(op, "static_sizes")?.as_int_array()?.to_vec();
     let src_ty = ctx.value(input).ty.clone();
     let out_ty = ctx.value(ctx.op(op).results[0]).ty.clone();
-    let (bytes, elem) = const_value_window(ctx, def)?;
+    // MILE-46 round 3: the parts form (base Arc + offset) — the
+    // outer-contiguous arm composes a LAZY window on it instead of
+    // copying the tile out of the base
+    let (base_arc, base_off, base_len, elem) = const_value_window_parts(ctx, def)?;
+    let bytes: &[u8] = &base_arc[base_off..base_off + base_len];
     let width = (elem.bit_width() / 8).max(1) as usize;
     if bytes.is_empty() || bytes.len() % width != 0 {
         return None;
@@ -2022,6 +2138,9 @@ fn fold_const_slice(ctx: &mut IrContext, op: OpId) -> Option<ValueId> {
     } else {
         bytes.chunks_exact(width).all(|c| c == first)
     };
+    // MILE-46 round 3: the lazy window (outer-contiguous arm) — hoisted
+    // so the fold tail can stamp it as the product's payload
+    let mut lazy_window: Option<Attribute> = None;
     let window: Vec<u8> = if is_splat {
         let mut w = Vec::with_capacity(count as usize * width);
         for _ in 0..count {
@@ -2051,7 +2170,35 @@ fn fold_const_slice(ctx: &mut IrContext, op: OpId) -> Option<ValueId> {
         let outer_contiguous = sizes.len() >= 1
             && (1..sizes.len()).all(|d| offsets[d] == 0 && sizes[d] == src_shape[d])
             && sizes[0] > 0;
-        let outer_window: Option<Vec<u8>> = if outer_contiguous {
+        // MILE-46 round 3 (lever 5): the outer-contiguous tile — THE
+        // K-split/quant-matching Slice-fold class the DHW-54 peak is
+        // made of — carries (base Arc, range) instead of the copied
+        // tile (the reference's symbolic ContentAttr SubView; the
+        // consumers materialize at read through as_byte_slice). The
+        // composition shifts a Window base's range (chains never
+        // copy). ZEOLITE_NO_LAZY_WINDOW=1 restores the copy.
+        if outer_contiguous
+            && lazy_window.is_none()
+            && std::env::var("ZEOLITE_NO_LAZY_WINDOW").is_err()
+        {
+            let bits = elem.bit_width() as i64;
+            let start = offsets[0] * strides[0];
+            let len = sizes[0] * strides[0];
+            if start >= 0 && (start * bits) % 8 == 0 && (len * bits) % 8 == 0 {
+                let sb = (start * bits / 8) as usize;
+                let lb = (len * bits / 8) as usize;
+                if sb + lb <= bytes.len() {
+                    lazy_window = Some(Attribute::Window {
+                        base: base_arc.clone(),
+                        start: base_off + sb,
+                        len: lb,
+                    });
+                }
+            }
+        }
+        let outer_window: Option<Vec<u8>> = if lazy_window.is_some() {
+            None
+        } else if outer_contiguous {
             let bits = elem.bit_width() as i64;
             let start = offsets[0] * strides[0];
             let len = sizes[0] * strides[0];
@@ -2071,7 +2218,7 @@ fn fold_const_slice(ctx: &mut IrContext, op: OpId) -> Option<ValueId> {
         };
         if let Some(ow) = outer_window {
             w = ow;
-        } else {
+        } else if lazy_window.is_none() {
             // PERF (the stage41-ds5 mile-5 walk): when the LAST dim is
             // sliced in full, each outer index selects a CONTIGUOUS run of
             // sizes[last] elements — gather runs (memcpy) instead of
@@ -2164,11 +2311,18 @@ fn fold_const_slice(ctx: &mut IrContext, op: OpId) -> Option<ValueId> {
         Some(format!("{base_loc}.subview")),
         InsertPos::Before(op),
     );
-    // MILE-46 (memory): ONE Arc, two attr references
-    let shared: std::sync::Arc<[u8]> = window.into();
-    ctx.set_attr(new, "content_bytes", Attribute::Bytes(shared.clone()));
+    // MILE-46 (memory): ONE Arc, two attr references — round 3: the
+    // lazy arm carries the SAME Window value under both keys (the
+    // attr-pair equality the downstream same_as_content checks read)
+    let cb_value = if let Some(attr) = lazy_window {
+        attr
+    } else {
+        let shared: std::sync::Arc<[u8]> = window.into();
+        Attribute::Bytes(shared)
+    };
+    ctx.set_attr(new, "content_bytes", cb_value.clone());
     if ctx.op(def).attrs.get("content_bytes") == ctx.op(def).attrs.get("content") {
-        ctx.set_attr(new, "content", Attribute::Bytes(shared));
+        ctx.set_attr(new, "content", cb_value);
     }
     let key = derived_content_attr(ctx, def, format!("subview::{offsets:?}::{out_ty:?}"));
     ctx.set_attr(new, "content_attr", key);
@@ -7333,6 +7487,173 @@ mod tests {
             create_reassociation_map(&[2, 3, 4], &[2, 12, 1, 1]).unwrap(),
             vec![vec![0], vec![1], vec![1, 2, 3]]
         );
+    }
+    /// MILE-46 round 3 (lever 5): THE LAZY CONTIGUOUS WINDOW — an
+    /// IE.Slice over a const in the outer-contiguous geometry (the
+    /// K-split tile class the DHW-54 canonicalizer's peak is made of)
+    /// folds to a const whose `content_bytes` is a Window (base Arc +
+    /// byte range), reads materialize to EXACTLY the copied tile's
+    /// bytes, and a slice-of-slice COMPOSES the ranges (zero copies in
+    /// the chain).
+    #[test]
+    fn lazy_window_slice_fold_and_composition() {
+        let mut ctx = IrContext::default();
+        let body = build_func(&mut ctx);
+        let payload: Vec<u8> = (0u16..32).flat_map(|v| v.to_le_bytes()).collect();
+        let sliced;
+        {
+            let mut b = OpBuilder::new(&mut ctx);
+            let c = b.create(
+                OpName::new("const", "Declare"),
+                vec![],
+                vec![f16(vec![8, 4])],
+                body,
+            );
+            b.ctx()
+                .set_attr(c, "content_bytes", Attribute::Bytes(payload.clone().into()));
+            let cv = b.ctx().op(c).results[0];
+            // offsets [3,0] sizes [2,4]: the outer-slice contiguous
+            // tile — elements [12..20) of the flat window (bytes 24..40)
+            let s = b.create(
+                OpName::new("IE", "Slice"),
+                vec![cv],
+                vec![f16(vec![2, 4])],
+                body,
+            );
+            b.ctx()
+                .set_attr(s, "static_offsets", Attribute::IntArray(vec![3, 0]));
+            b.ctx()
+                .set_attr(s, "static_sizes", Attribute::IntArray(vec![2, 4]));
+            b.ctx().op_mut(s).loc = Some("w0".into());
+            sliced = b.ctx().op(s).results[0];
+            b.create(OpName::new("func", "return"), vec![sliced], vec![], body);
+        }
+        CanonicalizerPass
+            .run(&mut ctx, &PassContext::default())
+            .unwrap();
+        // the folded const (loc w0.subview) carries the LAZY window
+        let folded = ctx
+            .walk_block(body)
+            .into_iter()
+            .find(|o| ctx.op(*o).loc.as_deref() == Some("w0.subview"))
+            .expect("the slice folded");
+        match ctx.get_attr(folded, "content_bytes") {
+            Some(Attribute::Window { base, start, len }) => {
+                assert_eq!(*start, 24);
+                assert_eq!(*len, 16);
+                // the base carries the source const's payload (the Arc
+                // is shared with the source, never copied)
+                assert_eq!(&base[..], &payload[..]);
+                // reads materialize to the exact tile bytes
+                let got = ctx.get_attr(folded, "content_bytes").unwrap();
+                assert_eq!(
+                    got.as_byte_slice().unwrap(),
+                    &payload[24..40],
+                    "the lazy window reads as the copied tile"
+                );
+            }
+            other => panic!("expected a lazy Window, got {other:?}"),
+        }
+        // SLICE-OF-SLICE: compose over the folded product's value
+        let folded_v = ctx.op(folded).results[0];
+        {
+            let mut b = OpBuilder::new(&mut ctx);
+            let s2 = b.create(
+                OpName::new("IE", "Slice"),
+                vec![folded_v],
+                vec![f16(vec![1, 4])],
+                body,
+            );
+            b.ctx()
+                .set_attr(s2, "static_offsets", Attribute::IntArray(vec![1, 0]));
+            b.ctx()
+                .set_attr(s2, "static_sizes", Attribute::IntArray(vec![1, 4]));
+            b.ctx().op_mut(s2).loc = Some("w1".into());
+            let s2v = b.ctx().op(s2).results[0];
+            b.create(OpName::new("func", "return"), vec![s2v], vec![], body);
+        }
+        CanonicalizerPass
+            .run(&mut ctx, &PassContext::default())
+            .unwrap();
+        let folded2 = ctx
+            .walk_block(body)
+            .into_iter()
+            .find(|o| ctx.op(*o).loc.as_deref() == Some("w1.subview"))
+            .expect("the second slice folded");
+        match ctx.get_attr(folded2, "content_bytes") {
+            Some(Attribute::Window { base, start, len }) => {
+                // the composed range: base 24 + 1 row (8 bytes)
+                assert_eq!(*start, 32);
+                assert_eq!(*len, 8);
+                assert_eq!(
+                    ctx.get_attr(folded2, "content_bytes")
+                        .unwrap()
+                        .as_byte_slice()
+                        .unwrap(),
+                    &payload[32..40]
+                );
+                let _ = base;
+            }
+            other => panic!("expected the composed Window, got {other:?}"),
+        }
+    }
+
+    /// The VPUIP.SubView const fold's lazy arm: the product window is
+    /// the (base, range) form; the out-of-bounds geometry still
+    /// declines (erases) exactly like the materializing form.
+    #[test]
+    fn lazy_window_subview_fold() {
+        let mut ctx = IrContext::default();
+        let body = build_func(&mut ctx);
+        let payload: Vec<u8> = (0u16..16).flat_map(|v| v.to_le_bytes()).collect();
+        let sub;
+        {
+            let mut b = OpBuilder::new(&mut ctx);
+            let c = b.create(
+                OpName::new("const", "Declare"),
+                vec![],
+                vec![f16(vec![4, 4])],
+                body,
+            );
+            b.ctx()
+                .set_attr(c, "content_bytes", Attribute::Bytes(payload.clone().into()));
+            let cv = b.ctx().op(c).results[0];
+            let sv = b.create(
+                OpName::new("VPUIP", "SubView"),
+                vec![cv],
+                vec![f16(vec![2, 4])],
+                body,
+            );
+            b.ctx()
+                .set_attr(sv, "static_offsets", Attribute::IntArray(vec![1, 0]));
+            b.ctx()
+                .set_attr(sv, "static_sizes", Attribute::IntArray(vec![2, 4]));
+            b.ctx().op_mut(sv).loc = Some("sv0".into());
+            sub = b.ctx().op(sv).results[0];
+            b.create(OpName::new("func", "return"), vec![sub], vec![], body);
+        }
+        CanonicalizerPass
+            .run(&mut ctx, &PassContext::default())
+            .unwrap();
+        let folded = ctx
+            .walk_block(body)
+            .into_iter()
+            .find(|o| ctx.op(*o).loc.as_deref() == Some("sv0.subview"))
+            .expect("the subview folded");
+        match ctx.get_attr(folded, "content_bytes") {
+            Some(Attribute::Window { start, len, .. }) => {
+                assert_eq!(*start, 8);
+                assert_eq!(*len, 16);
+                assert_eq!(
+                    ctx.get_attr(folded, "content_bytes")
+                        .unwrap()
+                        .as_byte_slice()
+                        .unwrap(),
+                    &payload[8..24]
+                );
+            }
+            other => panic!("expected a lazy Window, got {other:?}"),
+        }
     }
 }
 
