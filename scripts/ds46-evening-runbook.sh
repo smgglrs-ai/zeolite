@@ -14,6 +14,15 @@ echo "=== (1) THE MEMORY MEASUREMENT WALK (the levers' before/after) ==="
 DS45_HEAVY=19G ZEOLITE_DSIE_CONST_BYTES=1 bash "$HERE/ds45-ours-fa-entry.sh" ds46-mem1
 python3 "$HERE/ds46-mem-profile.py" "$OUT/ds46-mem1.log"
 grep "const-bytes:" "$OUT/ds46-mem1.log" | sort -t/ -k3 -n | tail -5  # the live-window curve's top
+# MILE-46 round 3 (lever 5): the lazy-window census — the Window count,
+# the summed VIRTUAL bytes (what the materializing form would hold),
+# and the UNIQUE base Arcs behind them (what the arenas actually hold).
+# THE FORK: if virtual >> unique at the DHW-54 peak, the lazy window is
+# carrying real mass (the dedup/laziness win scales with the gap); if
+# the rss peak builds where the census is flat, the mass is the
+# in-member transients (the fold working state) and phase 2 (the
+# strided/splat arms + the reorder products) is the follow-up.
+grep "lazy-windows:" "$OUT/ds46-mem1.log" | sort -t/ -k2 -n | tail -5
 
 echo "=== (2) THE BLOB PIN RE-CHECK (the levers must be byte-neutral) ==="
 stat -c '%s bytes' "$OUT/ds46-mem1.blob"   # expect 1530470976 (the sc2 value)
@@ -27,6 +36,21 @@ echo "=== (2b) THE FREE-LIST BISECT ARM (lever 3 attribution) ==="
 DS45_HEAVY=19G ZEOLITE_NO_FREELIST=1 bash "$HERE/ds45-ours-fa-entry.sh" ds46-mem1-nofree
 python3 "$HERE/ds46-mem-profile.py" "$OUT/ds46-mem1-nofree.log" | tail -2
 stat -c '%s bytes' "$OUT/ds46-mem1-nofree.blob"  # must EQUAL ds46-mem1.blob (byte-neutral)
+
+echo "=== (2c) THE LAZY-WINDOW BISECT ARM (lever 5 attribution) ==="
+# MILE-46 round 3: the DHW-54 Slice folds' contiguous tile products now
+# carry (base Arc, range) instead of materialized windows. This arm
+# turns the laziness OFF (the materializing form) for the peak
+# attribution: the TOTAL PEAK of the main walk (lazy, default) vs this
+# arm's, at the SAME blob. The lazy-windows census line of the main
+# walk gives the virtual-vs-unique split; the peak delta is the lever's
+# measured value. Byte-neutrality: the blobs must be IDENTICAL.
+DS45_HEAVY=19G ZEOLITE_NO_LAZY_WINDOW=1 bash "$HERE/ds45-ours-fa-entry.sh" ds46-mem1-nolazy
+python3 "$HERE/ds46-mem-profile.py" "$OUT/ds46-mem1-nolazy.log" | tail -2
+stat -c '%s bytes' "$OUT/ds46-mem1-nolazy.blob"  # must EQUAL ds46-mem1.blob (byte-neutral)
+cmp "$OUT/ds46-mem1.blob" "$OUT/ds46-mem1-nolazy.blob" \
+    && echo "lazy-vs-materialized blobs IDENTICAL" \
+    || echo "LAZY-WINDOW BLOB MISMATCH — STOP, the lever is not byte-neutral"
 
 echo "=== (3) THE BARRIER-ORDER INVESTIGATION (ours at BT84-entry) ==="
 BT=83 STEM=ds46-bt83 DS45_HEAVY=19G bash "$HERE/ds45-ours-bt-ir.sh" 83 ds46-bt83
