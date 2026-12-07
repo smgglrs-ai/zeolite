@@ -2366,6 +2366,34 @@ fn main() {
                 drop(bin);
                 m_light
             };
+            /// MILE-19 + MILE-46 (memory): ARENA COMPACTION between
+            /// members — the dead-ratio threshold (more dead ops than
+            /// live ones), ZEOLITE_DSIE_FORCE_COMPACTION for every
+            /// member, ZEOLITE_DSIE_NO_COMPACTION to disable. MILE-46:
+            /// now called after EVERY walk member (IE, NCE/SHAVE stage,
+            /// DHW, backend tail) — the DHW/backend legs previously
+            /// NEVER compacted, and the DHW leg (the bufferize crossing
+            /// 41,885 -> 91,092 ops + the DHW-54 canonicalizer) is
+            /// where the walk's peak RSS builds.
+            fn maybe_compact(ctx: &mut zeolite::vpux::ir::IrContext) {
+                if std::env::var("ZEOLITE_DSIE_NO_COMPACTION").is_ok() {
+                    return;
+                }
+                let live = ctx.ops.iter().filter(|o| o.block.is_some()).count();
+                let force = std::env::var("ZEOLITE_DSIE_FORCE_COMPACTION").is_ok();
+                if force || ctx.ops.len() - live > live {
+                    let stats = ctx.compact();
+                    eprintln!(
+                        "vpux-dsie:      compact: ops {} -> {} \
+                         values {} -> {} (stale uses dropped: {})",
+                        stats.ops_before,
+                        stats.ops_after,
+                        stats.values_before,
+                        stats.values_after,
+                        stats.stale_uses_dropped
+                    );
+                }
+            }
             // MILE-46 (memory): the per-member CURRENT rss + the VmHWM
             // high-water mark — the walk profile instrument (the backend
             // tail's VmHWM-only print predates this; the IE/DHW/bufferize
@@ -2844,27 +2872,7 @@ fn main() {
                                 // goes to STDERR so the stdout census
                                 // stays byte-comparable across the
                                 // ZEOLITE_DSIE_NO_COMPACTION bisect.
-                                if std::env::var("ZEOLITE_DSIE_NO_COMPACTION").is_err() {
-                                    let live = ctx.ops.iter().filter(|o| o.block.is_some()).count();
-                                    // ZEOLITE_DSIE_FORCE_COMPACTION: compact
-                                    // after EVERY member (the byte-neutrality
-                                    // test arm — the small corpora never
-                                    // cross the dead-ratio threshold)
-                                    let force =
-                                        std::env::var("ZEOLITE_DSIE_FORCE_COMPACTION").is_ok();
-                                    if force || ctx.ops.len() - live > live {
-                                        let stats = ctx.compact();
-                                        eprintln!(
-                                            "vpux-dsie:      compact: ops {} -> {} \
-                                             values {} -> {} (stale uses dropped: {})",
-                                            stats.ops_before,
-                                            stats.ops_after,
-                                            stats.values_before,
-                                            stats.values_after,
-                                            stats.stale_uses_dropped
-                                        );
-                                    }
-                                }
+                                maybe_compact(&mut ctx);
                             }
                             Err(err) => {
                                 println!(
@@ -3434,6 +3442,9 @@ fn main() {
                                             );
                                         }
                                     }
+                                    // MILE-46 (memory): the between-member
+                                    // compaction (the DHW leg's first)
+                                    maybe_compact(&mut ctx);
                                 }
                                 Err(err) => {
                                     println!(
@@ -4133,6 +4144,10 @@ fn main() {
                                                                 );
                                                             }
                                                         }
+                                                        // MILE-46 (memory): the
+                                                        // between-member compaction
+                                                        // (the backend tail's first)
+                                                        maybe_compact(&mut ctx);
                                                         if bt_dump_bt == Some(i) {
                                                             if let Some(path) = bt_dump_path.clone()
                                                             {
