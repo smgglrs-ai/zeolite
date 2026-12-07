@@ -8,7 +8,7 @@
 pub(crate) static CONVERT_TO_SCALE_SHIFT_TABLE: &[(&str, Status)] = &[
     ("convert_to_scale_shift.mlir@ConvertAddToScaleShift", Status::Pass),
     ("convert_to_scale_shift.mlir@ConvertAddToScaleShiftWithReshape", Status::Pass),
-    ("convert_to_scale_shift.mlir@ConvertAddWithNegativeConstToScaleShift", Status::Finding("pattern-gap:the pass arm declines/errors — ConvertToScaleShift: the Negative-bias negation (convert_to_scale_shift.cpp:429-437) is not translated — no co")),
+    ("convert_to_scale_shift.mlir@ConvertAddWithNegativeConstToScaleShift", Status::Pass),
     ("convert_to_scale_shift.mlir@ConvertAddToScaleShiftBroadcastChannels", Status::Pass),
     ("convert_to_scale_shift.mlir@ConvertAddWithConstFQToScaleShiftBroadcastChannels", Status::Pass),
     ("convert_to_scale_shift.mlir@ConvertAddToScaleShiftReversedInputs", Status::Pass),
@@ -41,7 +41,7 @@ pub(crate) static CONVERT_TO_SCALE_SHIFT_TABLE: &[(&str, Status)] = &[
     ("convert_to_scale_shift.mlir@NoConvertMultiplyToScaleShiftWithHExpanded", Status::Pass),
     ("convert_to_scale_shift.mlir@ConvertMultiplyToScaleShiftWithWExpanded", Status::Pass),
     ("convert_to_scale_shift.mlir@ConvertMultiplyToScaleShiftWithWExpandedAndTransposeInput", Status::Pass),
-    ("convert_to_scale_shift.mlir@NoConvertMultiplyToScaleShiftWithDynamicShape", Status::Finding("divergence:CHECK unmatched (see ZEOLITE_LIT_REPORT)")),
+    ("convert_to_scale_shift.mlir@NoConvertMultiplyToScaleShiftWithDynamicShape", Status::Pass),
     ("convert_to_scale_shift.mlir@ConvertCOnlyMultiplyToScaleShift", Status::Pass),
     ("convert_to_scale_shift.mlir@ConvertReversedSubtractToScaleShift", Status::Pass),
 ];

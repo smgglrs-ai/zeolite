@@ -212,6 +212,7 @@ impl Pass for UseUserPrecisionPass {
                         continue; // "Nothing to change"
                     }
                     let new_ty = NdType {
+                        bounds: None,
                         shape: orig_ty.shape.clone(),
                         order: orig_ty.order,
                         elem_type: user_elem,

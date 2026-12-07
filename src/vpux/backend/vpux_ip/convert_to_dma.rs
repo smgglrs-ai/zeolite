@@ -685,6 +685,7 @@ mod tests {
     fn permute_dma_input_shape_the_qk_pair() {
         use crate::vpux::ir::types::DimsOrder;
         let in_ty = crate::vpux::ir::NdType {
+            bounds: None,
             quant: None,
             shape: crate::vpux::ir::types::Shape::new(vec![1, 8, 2, 64]),
             order: DimsOrder::NCHW,
@@ -711,6 +712,7 @@ mod tests {
     fn the_qk_pair_is_beneficial_for_permute_dma() {
         use crate::vpux::ir::types::{DimsOrder, ElemType, MemoryKind, Shape};
         let in_ty = crate::vpux::ir::NdType {
+            bounds: None,
             quant: None,
             shape: Shape::new(vec![1, 8, 2, 64]),
             order: DimsOrder::NCHW,
@@ -719,6 +721,7 @@ mod tests {
             strides: None,
         };
         let out_ty = crate::vpux::ir::NdType {
+            bounds: None,
             quant: None,
             shape: Shape::new(vec![1, 2, 8, 64]),
             order: DimsOrder::NCHW,

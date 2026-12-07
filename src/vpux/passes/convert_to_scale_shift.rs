@@ -847,6 +847,15 @@ impl RewritePattern for ConvertMultiplyToScaleShift {
         } else {
             (od.operands[1], od.operands[0])
         };
+        // :605-612 — the dynamic-shape decline (DefaultHW mode: a
+        // non-static output shape stays a Multiply; isHostCompileMode
+        // is false at every site this substrate runs)
+        if mul_out_shape
+            .iter()
+            .any(|&d| d == crate::vpux::ir::types::DYNAMIC_DIM)
+        {
+            return Ok(false);
+        }
         // :620-627
         let activation_shape = rw.ctx.value(activation_input).ty.shape.raw().to_vec();
         if activation_shape != mul_out_shape {
@@ -968,18 +977,21 @@ impl RewritePattern for ConvertBiasToScaleShift {
         else {
             return Ok(false);
         };
-        // :429-437 — the Negative/Subtract bias negation: no corpus path
+        // :429-437 — the Negative-bias negation: `newInput` defined by an
+        // IE.Negative over the bias const => the const rescaled by -1.0
+        // (transformContentAttr().rescale(-1.0) — the negated const
+        // replaces the bias; the Negative op dies with the Add)
+        let mut bias_value = bias_value;
         if rw
             .ctx
-            .defining_op(bias_input)
+            .defining_op(bias_value)
             .map(|d| rw.ctx.op(d).name.to_string())
             .is_some_and(|n| n == "IE.Negative")
         {
-            return Err(
-                "ConvertToScaleShift: the Negative-bias negation (convert_to_scale_shift.cpp:\
-                 429-437) is not translated — no corpus path reaches it"
-                    .into(),
-            );
+            let bias_const = get_const_parent(rw.ctx, bias_value)
+                .ok_or("ConvertToScaleShift: the Negative bias has no const parent")?;
+            let negated = rescale_const(rw.ctx, InsertPos::Before(op), bias_const, -1.0)?;
+            bias_value = rw.ctx.op(negated).results[0];
         }
         if self.root.op == "Subtract" {
             let operands: Vec<ValueId> = rw.ctx.op(op).operands.clone();

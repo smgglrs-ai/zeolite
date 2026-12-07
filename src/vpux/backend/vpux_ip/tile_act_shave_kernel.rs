@@ -556,6 +556,7 @@ fn create_sub_view(
 ) -> ValueId {
     let parent = ctx.value(operand).ty.clone();
     let sub_ty = NdType {
+        bounds: None,
         shape: crate::vpux::ir::types::Shape(sizes.to_vec()),
         strides: Some(parent.get_strides()),
         ..parent

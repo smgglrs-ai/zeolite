@@ -1578,6 +1578,9 @@ pub struct NdType {
     /// mlir::quant::QuantizedType element type (NDTypeInterface::
     /// getElementType isa<quant::QuantizedType>).
     pub quant: Option<std::rc::Rc<QuantizedType>>,
+    /// Core::BoundedTensorType's dim bounds (the `?` dims' upper
+    /// bounds; the LIT print form only — the corpus is static).
+    pub bounds: Option<Vec<i64>>,
 }
 
 impl NdType {
@@ -1594,6 +1597,7 @@ impl NdType {
             mem_kind,
             strides: None,
             quant: None,
+            bounds: None,
         }
     }
 
@@ -1602,6 +1606,7 @@ impl NdType {
     /// storage-class tensor re-typed at the quant type).
     pub fn with_quant(&self, quant: std::rc::Rc<QuantizedType>) -> NdType {
         NdType {
+            bounds: None,
             quant: Some(quant),
             ..self.clone()
         }

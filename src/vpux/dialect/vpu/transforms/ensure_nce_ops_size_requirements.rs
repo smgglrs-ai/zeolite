@@ -280,6 +280,7 @@ fn make_tile(
         tile_shape[d] = s;
     }
     let tile_ty = crate::vpux::ir::types::NdType {
+        bounds: None,
         shape: crate::vpux::ir::types::Shape(tile_shape),
         strides: None,
         // SliceOp::inferReturnTypes (slice.cpp:61-88) — the tile type
@@ -423,6 +424,7 @@ pub fn apply_tiling(
         let mut tile_shape = out_shape.clone();
         tile_shape[dim] = tile.shape[dim];
         let tile_ty = crate::vpux::ir::types::NdType {
+            bounds: None,
             shape: crate::vpux::ir::types::Shape(tile_shape),
             strides: None,
             // the tiled op clone keeps the output type's components

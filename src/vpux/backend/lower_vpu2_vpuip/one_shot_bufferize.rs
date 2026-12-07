@@ -574,10 +574,12 @@ fn bufferize_one(ctx: &mut IrContext, op: OpId) -> Result<(), PassError> {
                 // getBufferType(copy result) carries it
                 let res_ty = result_tys[0].clone();
                 let data_ty = NdType {
+                    bounds: None,
                     mem_kind: res_ty.mem_kind,
                     ..ctx.value(ctx.op(group).operands[0]).ty.clone()
                 };
                 let map_ty = NdType {
+                    bounds: None,
                     mem_kind: res_ty.mem_kind,
                     ..ctx.value(ctx.op(group).operands[1]).ty.clone()
                 };
@@ -925,6 +927,7 @@ fn bufferize_slice(ctx: &mut IrContext, op: OpId) -> Result<(), PassError> {
     // reduceDimsForDma reads them).
     let src_strides = ctx.value(input).ty.get_strides();
     let sub_ty = crate::vpux::ir::types::NdType {
+        bounds: None,
         strides: Some(src_strides),
         ..result_ty.clone()
     };
@@ -1077,6 +1080,7 @@ fn bufferize_split(ctx: &mut IrContext, op: OpId) -> Result<(), PassError> {
         // reads in the zdec2 blob.
         let src_strides = ctx.value(input).ty.get_strides();
         let sv_ty = crate::vpux::ir::types::NdType {
+            bounds: None,
             strides: Some(src_strides),
             ..ty.clone()
         };
@@ -1227,6 +1231,7 @@ fn bufferize_concat(ctx: &mut IrContext, op: OpId) -> Result<(), PassError> {
         // SubView carries the input's shape/order over the output buffer
         // with the base's strides
         let sub_ty = crate::vpux::ir::types::NdType {
+            bounds: None,
             strides: Some(base_strides.clone()),
             ..in_ty.clone()
         };

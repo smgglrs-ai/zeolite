@@ -265,6 +265,7 @@ fn create_vpu_affine_reshape(
     )
     .expect("VPU::AffineReshapeOp::create: no inferable output layout");
     let out_ty = NdType {
+        bounds: None,
         shape: Shape(out_shape.to_vec()),
         order: out_order,
         strides: None,
@@ -300,6 +301,7 @@ fn create_vpu_affine_reshape(
 /// NDTypeInterface::changeShape — same type, new shape.
 fn change_shape(ty: &NdType, shape: &[i64]) -> NdType {
     NdType {
+        bounds: None,
         shape: Shape(shape.to_vec()),
         ..ty.clone()
     }
@@ -966,6 +968,7 @@ impl RewritePattern for AdjustShapeForNCEMatMul {
             input1_ty.shape.raw()[4],
         ];
         let output_ty = NdType {
+            bounds: None,
             shape: Shape(output_shape),
             order: input1_ty.order,
             elem_type: orig_output_ty.elem_type,

@@ -309,6 +309,7 @@ fn fuse_constants(ctx: &mut IrContext, task: OpId) -> Result<(), PassError> {
     // createAllocOp (:36-53, the non-distributed arm): the memref.alloc
     // in CMX_NN carrying the fused type
     let cmx_ty = NdType {
+        bounds: None,
         mem_kind: MemoryKind::CMX_NN,
         ..fused_ty.clone()
     };
@@ -342,6 +343,7 @@ fn fuse_constants(ctx: &mut IrContext, task: OpId) -> Result<(), PassError> {
             OpName::new("VPUIP", "SubView"),
             vec![copy_out],
             vec![NdType {
+                bounds: None,
                 mem_kind: MemoryKind::CMX_NN,
                 ..fused_ty.clone()
             }],

@@ -92,6 +92,7 @@ fn input_channel_alignment(_ctx: &IrContext, _op: OpId) -> i64 {
 /// NDTypeInterface::changeShape — order/elem/mem kept.
 fn change_shape(ty: &NdType, shape: &[i64]) -> NdType {
     NdType {
+        bounds: None,
         quant: None,
         shape: Shape(shape.to_vec()),
         order: ty.order,

@@ -50,6 +50,7 @@ fn with_mem_kind(ty: &NdType, kind: MemoryKind) -> NdType {
     // cannot derive the palletization LUT — the golden's wt_plt_cfg=3
     // + pallet[8] words; MILE-44)
     NdType {
+        bounds: None,
         mem_kind: kind,
         ..ty.clone()
     }

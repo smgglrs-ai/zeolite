@@ -147,6 +147,7 @@ fn move_subview_to_the_front_of_copy(ctx: &mut IrContext, copy: OpId) -> Result<
     let window_ty = ctx.value(ctx.op(sub_view).results[0]).ty.clone();
     let parent_in_ty = ctx.value(parent_in).ty.clone();
     let new_sv_ty = NdType {
+        bounds: None,
         strides: Some(parent_in_ty.get_strides()),
         mem_kind: parent_in_ty.mem_kind,
         ..window_ty.clone()
@@ -165,6 +166,7 @@ fn move_subview_to_the_front_of_copy(ctx: &mut IrContext, copy: OpId) -> Result<
     // shape/elem (changeShapeElemType)
     let window_shape = window_ty.shape.raw().to_vec();
     let alloc_ty = NdType {
+        bounds: None,
         shape: crate::vpux::ir::types::Shape(window_shape),
         elem_type: window_ty.elem_type,
         strides: None,
@@ -233,6 +235,7 @@ fn move_view_op_to_the_front_of_copy(ctx: &mut IrContext, cast: OpId) -> Result<
     };
     let new_ty = if !in_strided {
         NdType {
+            bounds: None,
             quant: None,
             mem_kind: copy_in_ty.mem_kind,
             ..view_out_ty.clone()
@@ -270,6 +273,7 @@ fn move_view_op_to_the_front_of_copy(ctx: &mut IrContext, cast: OpId) -> Result<
                 }
             }
             "QuantizeCast" => NdType {
+                bounds: None,
                 strides: Some(copy_in_ty.get_strides()),
                 mem_kind: copy_in_ty.mem_kind,
                 ..view_out_ty.clone()
@@ -285,6 +289,7 @@ fn move_view_op_to_the_front_of_copy(ctx: &mut IrContext, cast: OpId) -> Result<
     // :397-400 — a NEW alloc of the cast's OLD output type in the copy
     // OUTPUT's memory space
     let new_alloc_ty = NdType {
+        bounds: None,
         mem_kind: copy_out_ty.mem_kind,
         strides: None,
         ..view_out_ty.clone()
@@ -358,6 +363,7 @@ fn permuted_strides_type(
         logical[d.0 as usize] = out_mem_strides[pos];
     }
     Ok(NdType {
+        bounds: None,
         strides: Some(logical),
         mem_kind: src_ty.mem_kind,
         ..out_ty.clone()
@@ -431,6 +437,7 @@ fn reshaped_strides_type(src_ty: &NdType, out_ty: &NdType) -> Result<NdType, Pas
         logical
     };
     let with_strides = |strides: Vec<i64>| NdType {
+        bounds: None,
         strides: Some(strides),
         mem_kind: src_ty.mem_kind,
         ..out_ty.clone()

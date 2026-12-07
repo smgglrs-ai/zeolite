@@ -361,6 +361,7 @@ fn is_parent_copy_optimizable(
 fn get_new_cmx_type(input: ValueId, copy_type: &NdType, ctx: &IrContext) -> NdType {
     let input_shape = ctx.value_type(input).shape.raw().to_vec();
     NdType {
+        bounds: None,
         shape: crate::vpux::ir::types::Shape(input_shape),
         ..copy_type.clone()
     }
@@ -428,6 +429,7 @@ fn move_subviews_after_copy(
         // input's strides (the DistributedCast arm is unreachable on
         // the substrate)
         new_type = NdType {
+            bounds: None,
             strides: Some(input_ty.get_strides()),
             ..new_type
         };
@@ -453,6 +455,7 @@ fn move_subviews_after_copy(
         // the source
         let src_ty = ctx.value_type(subview_input).clone();
         let cmx_sv_ty = NdType {
+            bounds: None,
             strides: Some(src_ty.get_strides()),
             mem_kind: src_ty.mem_kind,
             ..old_ty
@@ -496,6 +499,7 @@ mod tests {
     fn ddr_cmx_pair(ctx: &mut IrContext, c: i64, c_slice: i64) -> (OpId, OpId, OpId) {
         let mb = ctx.module_block();
         let mk = |shape: &[i64], mem: MemoryKind| NdType {
+            bounds: None,
             shape: Shape(shape.to_vec()),
             order: DimsOrder::from_num_dims(4),
             elem_type: ElemType::F16,
@@ -547,6 +551,7 @@ mod tests {
     fn child_copy_and_conv(ctx: &mut IrContext, sv: OpId, c_slice: i64) -> (OpId, OpId) {
         let mb = ctx.module_block();
         let mk = |shape: &[i64], mem: MemoryKind| NdType {
+            bounds: None,
             shape: Shape(shape.to_vec()),
             order: DimsOrder::from_num_dims(4),
             elem_type: ElemType::F16,

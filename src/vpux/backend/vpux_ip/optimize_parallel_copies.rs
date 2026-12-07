@@ -1683,6 +1683,7 @@ mod tests {
 
     fn mk(shape: &[i64], mem: MemoryKind) -> NdType {
         NdType {
+            bounds: None,
             shape: Shape(shape.to_vec()),
             order: DimsOrder::from_num_dims(shape.len()),
             elem_type: ElemType::F16,

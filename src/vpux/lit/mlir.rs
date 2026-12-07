@@ -749,13 +749,17 @@ fn parse_type_with_aliases(
         .ok_or_else(|| LitError::Unsupported(format!("type: {s}")))?;
     // the layout attr rides INSIDE the brackets:
     // 'tensor<1x2x3xf16, {order = #NHWC}>' (NDTypeInterface's print)
-    let (inner, order_name) = match find_top_level(body, ", {") {
+    let (inner, layout) = match find_top_level(body, ", {") {
         Some(pos) => {
             let dims_part = &body[..pos];
             let attr_part = &body[pos + 1..];
             (dims_part, Some(parse_layout_attr(attr_part)?))
         }
         None => (body, None),
+    };
+    let (order_name, bounds) = match layout {
+        Some((o, b)) => (o, b),
+        None => (None, None),
     };
     let mut parts = inner.split('x').collect::<Vec<_>>();
     if parts.is_empty() {
@@ -803,6 +807,8 @@ fn parse_type_with_aliases(
     };
     let mut ty = NdType::new(Shape::new(shape), order, elem, MemoryKind::DDR);
     ty.quant = quant;
+    // Core::BoundedTensorType's dim bounds (`?` dims' upper bounds)
+    ty.bounds = bounds;
     Ok(ty)
 }
 
@@ -837,8 +843,9 @@ fn find_top_level(s: &str, needle: &str) -> Option<usize> {
 }
 
 /// The `{order = #NHWC}` layout attr (NDTypeInterface's print) — keep
-/// the DimsOrder it names.
-fn parse_layout_attr(t: &str) -> Result<String, LitError> {
+/// the DimsOrder it names and the Core::BoundedTensorType dim bounds
+/// (`bounds = #const.OpaqueI64Elements<[..]> : tensor<Nxsi64>`).
+fn parse_layout_attr(t: &str) -> Result<(Option<String>, Option<Vec<i64>>), LitError> {
     let t = t.trim().trim_start_matches(',');
     let t = t
         .trim()
@@ -848,16 +855,43 @@ fn parse_layout_attr(t: &str) -> Result<String, LitError> {
     // 'order = #X' (or 'order=#X'); the dict can carry other entries
     // too (bounds = ...) — scan the comma-separated entries
     let entries = t.replace("order=", "order = ");
+    let mut order = None;
+    let mut bounds = None;
     for entry in split_commas(&entries)? {
         let entry = entry.trim();
         if let Some(rest) = entry.strip_prefix("order") {
             let rest = rest.trim().trim_start_matches('=').trim();
             if let Some(name) = rest.strip_prefix('#') {
-                return Ok(name.to_string());
+                order = Some(name.to_string());
+                continue;
+            }
+        }
+        if let Some(rest) = entry.strip_prefix("bounds = #const.OpaqueI64Elements<") {
+            // the value tail ': tensor<Nxsi64>' follows the array
+            let arr = rest.split(':').next().unwrap_or(rest);
+            let arr = arr
+                .trim()
+                .trim_end_matches('>')
+                .trim()
+                .trim_start_matches('[')
+                .trim_end_matches(']');
+            if !arr.is_empty() {
+                let mut vals = Vec::new();
+                for v in split_commas(arr)? {
+                    vals.push(
+                        v.trim()
+                            .parse::<i64>()
+                            .map_err(|_| LitError::Malformed(format!("bound: {v}")))?,
+                    );
+                }
+                bounds = Some(vals);
             }
         }
     }
-    Err(LitError::Unsupported(format!("layout attr: {t}")))
+    if order.is_none() {
+        return Err(LitError::Unsupported(format!("layout attr: {t}")));
+    }
+    Ok((order, bounds))
 }
 
 /// The RHS permutation of an affine_map text
@@ -1029,12 +1063,30 @@ pub fn print_type_in(
     } else {
         format!("{}x{}", dims.join("x"), elem_part)
     };
-    // non-default layouts print INSIDE the brackets:
-    // 'tensor<1x2xf16, {order = #NHWC}>' (NDTypeInterface's print)
-    let default = DimsOrder::from_num_dims(t.shape.rank());
-    if t.order != default {
-        if let Some(name) = canonical_order_code(t.order.code()) {
-            inner.push_str(&format!(", {{order = #{name}}}"));
+    // Core::BoundedTensorType's print: the bounds decoration carries
+    // the dim bounds AND the order ALWAYS named (the encoding print,
+    // even when the order is the rank default)
+    if let Some(bounds) = &t.bounds {
+        let b = bounds
+            .iter()
+            .map(|d| d.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let rank = t.shape.rank();
+        let name = canonical_order_code(t.order.code()).unwrap_or("NCHW");
+        let _ = rank;
+        inner.push_str(&format!(
+            ", {{bounds = #const.OpaqueI64Elements<[{b}]> : tensor<{}xsi64>, order = #{name}}}",
+            bounds.len()
+        ));
+    } else {
+        // non-default layouts print INSIDE the brackets:
+        // 'tensor<1x2xf16, {order = #NHWC}>' (NDTypeInterface's print)
+        let default = DimsOrder::from_num_dims(t.shape.rank());
+        if t.order != default {
+            if let Some(name) = canonical_order_code(t.order.code()) {
+                inner.push_str(&format!(", {{order = #{name}}}"));
+            }
         }
     }
     format!("tensor<{inner}>")
