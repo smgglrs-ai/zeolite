@@ -1211,7 +1211,7 @@ fn fold_const_subview(ctx: &mut IrContext, op: OpId) -> Option<ValueId> {
 /// clone their windows here (the stage38-opt round's memo exists
 /// precisely because re-hashing/cloning those windows per fold
 /// dominated the zdec2 compile).
-fn stamp_const_transform(ctx: &mut IrContext, new: OpId, base: OpId, transform: String) {
+pub(crate) fn stamp_const_transform(ctx: &mut IrContext, new: OpId, base: OpId, transform: String) {
     if ctx.get_attr(base, "lit_base_type").is_none()
         && ctx.get_attr(base, "lit_transforms").is_none()
     {

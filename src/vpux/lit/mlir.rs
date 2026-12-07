@@ -2156,9 +2156,15 @@ pub fn print_split(split: &LitSplit) -> String {
                 let mut line =
                     format!("  {res}const.Declare {ty} = dense<{dense_text}> : {base_text}");
                 if !transforms.is_empty() {
+                    // the elem aliases and the affine-map aliases both
+                    // apply (the reference's AsmState aliases every
+                    // quant element type and affine map the ContentAttr
+                    // print mentions — ONE numbering shared with the
+                    // ops' order attrs)
+                    let aliased = apply_map_aliases(&transforms, &split.aliases, &mut used_aliases);
                     line.push_str(&format!(
                         ", {}",
-                        apply_elem_aliases(&transforms, &elem_aliases)
+                        apply_elem_aliases(&aliased, &elem_aliases)
                     ));
                 }
                 let _ = writeln!(out, "{line}");
@@ -2514,6 +2520,146 @@ pub fn transpose_transform_text(order: &[i64]) -> String {
         Some(name) => format!("#const.Transpose<#{name}>"),
         None => format!("#const.Transpose<{map_text}>"),
     }
+}
+
+/// Parse `affine_map<(d0, ...) -> (dX, ...)>` to its permutation (the
+/// target dim indices) — the canonicalizer for alias-text comparison
+/// (input spellings and perm_to_affine_map agree once normalized).
+fn affine_map_perm(text: &str) -> Option<Vec<i64>> {
+    let rest = text.trim().strip_prefix("affine_map<")?.strip_suffix('>')?;
+    let (lhs, rhs) = rest.split_once("->")?;
+    let parse_dims = |s: &str| -> Option<Vec<i64>> {
+        let s = s.trim().strip_prefix('(')?.strip_suffix(')')?;
+        let mut out = Vec::new();
+        for part in s.split(',') {
+            let d = part.trim().strip_prefix('d')?;
+            out.push(d.parse::<i64>().ok()?);
+        }
+        Some(out)
+    };
+    let src = parse_dims(lhs)?;
+    let dst = parse_dims(rhs)?;
+    // the perm maps output position -> input dim; validate it's a
+    // permutation of [0, src.len())
+    if src.len() != dst.len() || src.is_empty() {
+        return None;
+    }
+    let mut seen = vec![false; src.len()];
+    for &d in &dst {
+        if d < 0 || d as usize >= src.len() || seen[d as usize] {
+            return None;
+        }
+        seen[d as usize] = true;
+    }
+    Some(dst)
+}
+
+/// Rewrite the affine_map spellings inside a transform-list text (and
+/// the input-declared `#alias` references that resolve to maps) to the
+/// AsmState alias names — the reference's printer aliases every
+/// affine map attr it prints, numbering by first use (the const's
+/// transform list and the ops' order attrs share ONE numbering).
+pub fn apply_map_aliases(
+    text: &str,
+    input_aliases: &[(String, String)],
+    used: &mut Vec<(String, String)>,
+) -> String {
+    if !text.contains("affine_map<") && input_aliases.is_empty() {
+        return text.to_string();
+    }
+    let mut out = String::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        // the next candidate position: an inline affine_map<...> or an
+        // input-declared #alias reference (longest name wins — #map1
+        // must not resolve as #map)
+        let map_pos = rest.find("affine_map<");
+        let alias_pos = input_aliases
+            .iter()
+            .filter_map(|(n, _)| rest.find(n.as_str()))
+            .min();
+        let alias_at = |p: usize| -> Option<usize> {
+            input_aliases
+                .iter()
+                .filter(|(n, _)| rest[p..].starts_with(n.as_str()))
+                .map(|(n, _)| n.len())
+                .max()
+        };
+        match (map_pos, alias_pos) {
+            (None, None) => break,
+            (Some(m), Some(a)) if a <= m => {
+                let name_len = alias_at(a).unwrap_or(0);
+                let target = &rest[a..a + name_len];
+                let resolved = input_aliases
+                    .iter()
+                    .find(|(n, _)| n == target)
+                    .map(|(_, t)| t.clone())
+                    .unwrap_or_default();
+                let canonical = affine_map_perm(&resolved)
+                    .map(|p| perm_to_affine_map(&p))
+                    .unwrap_or(resolved);
+                out.push_str(&rest[..a]);
+                if canonical.is_empty() {
+                    out.push_str(target);
+                } else {
+                    out.push_str(&alias_name_for(&canonical, input_aliases, used));
+                }
+                rest = &rest[a + name_len..];
+            }
+            (Some(m), _) => {
+                out.push_str(&rest[..m]);
+                // bracket-match the affine_map<...> spelling — the '->'
+                // arrow inside the map body is not a closing bracket
+                let mut depth = 0i32;
+                let mut end = rest.len();
+                let chars: Vec<char> = rest[m..].chars().collect();
+                let mut i = 0usize;
+                while i < chars.len() {
+                    match chars[i] {
+                        '<' => depth += 1,
+                        '-' if i + 1 < chars.len() && chars[i + 1] == '>' => i += 1,
+                        '>' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                // byte offset: chars are ASCII here
+                                end = m + i + 1;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    i += 1;
+                }
+                let spelling = &rest[m..end];
+                let canonical = affine_map_perm(spelling)
+                    .map(|p| perm_to_affine_map(&p))
+                    .unwrap_or_else(|| spelling.to_string());
+                out.push_str(&alias_name_for(&canonical, input_aliases, used));
+                rest = &rest[end..];
+            }
+            (None, Some(a)) => {
+                let name_len = alias_at(a).unwrap_or(0);
+                let target = &rest[a..a + name_len];
+                let resolved = input_aliases
+                    .iter()
+                    .find(|(n, _)| n == target)
+                    .map(|(_, t)| t.clone())
+                    .unwrap_or_default();
+                let canonical = affine_map_perm(&resolved)
+                    .map(|p| perm_to_affine_map(&p))
+                    .unwrap_or(resolved);
+                out.push_str(&rest[..a]);
+                if canonical.is_empty() {
+                    out.push_str(target);
+                } else {
+                    out.push_str(&alias_name_for(&canonical, input_aliases, used));
+                }
+                rest = &rest[a + name_len..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// The mlir element-type spelling (the CastElemType transform arg and

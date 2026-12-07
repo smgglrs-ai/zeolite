@@ -614,33 +614,47 @@ pub fn create_or_fold_reshape(
     shape: Vec<i64>,
 ) -> ValueId {
     let in_ty = ctx.value(input).ty.clone();
-    let out_ty = retyped(shape, in_ty.elem_type);
-    // reshape.cpp:125-127
+    let out_ty = retyped(shape.clone(), in_ty.elem_type);
+    // reshape.cpp:125-127 — the identity fold compares the input type
+    // against the RESHAPE OP's inferred type (reshape.cpp:95-115:
+    // DimsOrder::fromNumDims). A const whose order differs from the
+    // canonical rank order FAILS this check on the order alone and
+    // takes the const fold below even at an unchanged shape — the
+    // reference's own ReorderedConstBroadCastOnOneDim output pins it
+    // (a #const.Reshape<[same shape]> appended to a same-shaped const).
     if in_ty == out_ty {
         return input;
     }
     if let Some(decl) = const_declare_result(ctx, input) {
-        // reshape.cpp:129-132 — the folded const carries the same content
-        // window with the reshaped type (materializeConstant at `loc`).
-        // The substrate convention for pass-materialized consts: the
-        // payload rides as Bytes under BOTH attr spellings (the import's
-        // "content" is the Opaque print form; the pass readers — the KG
-        // table builder, the conversion's const content reads — read the
-        // Bytes form, see create_tensor_from_table_data).
+        // reshape.cpp:129-132 — the folded const takes the CONTENT's
+        // type (const/attributes/reshape.cpp inferOutputType:
+        // changeShape on the content type — the source const's ORDER
+        // and elem with the new shape), NOT the op's fromNumDims type;
+        // the ContentAttr print keeps base content + the appended
+        // #const.Reshape transform (the substrate's window semantics
+        // ride content_bytes unchanged, base+transforms on the lit
+        // attrs — stamp_const_transform).
+        let mut content_ty = in_ty.clone();
+        content_ty.shape = Shape(shape.clone());
+        // a rank change cannot keep the input's order (a 4-D order on a
+        // 2-D type is invalid) — fromNumDims, the op-form order
+        if shape.len() != in_ty.shape.rank() {
+            content_ty.order = DimsOrder::from_num_dims(shape.len());
+        }
+        let new = crate::vpux::ir::create_op_at(
+            ctx,
+            OpName::new("const", "Declare"),
+            vec![],
+            vec![content_ty],
+            Some(loc.to_string()),
+            pos,
+        );
         let payload = ctx
             .op(decl)
             .attrs
             .get("content_bytes")
             .cloned()
             .or_else(|| ctx.op(decl).attrs.get("content").cloned());
-        let new = crate::vpux::ir::create_op_at(
-            ctx,
-            OpName::new("const", "Declare"),
-            vec![],
-            vec![out_ty],
-            Some(loc.to_string()),
-            pos,
-        );
         if let Some(c) = payload {
             ctx.set_attr(new, "content", c.clone());
             ctx.set_attr(new, "content_bytes", c);
@@ -650,6 +664,21 @@ pub fn create_or_fold_reshape(
         if let Some(a) = ctx.op(decl).attrs.get("storage_elem").cloned() {
             ctx.set_attr(new, "storage_elem", a);
         }
+        // the base window's splat count survives a reshape unchanged
+        if let Some(a) = ctx.op(decl).attrs.get("lit_splat_count").cloned() {
+            ctx.set_attr(new, "lit_splat_count", a);
+        }
+        let shape_text = shape
+            .iter()
+            .map(|d| d.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        crate::vpux::passes::canonicalizer::stamp_const_transform(
+            ctx,
+            new,
+            decl,
+            format!("#const.Reshape<[{shape_text}]>"),
+        );
         return ctx.op(new).results[0];
     }
     let shape_attr = out_ty.shape.raw().to_vec();

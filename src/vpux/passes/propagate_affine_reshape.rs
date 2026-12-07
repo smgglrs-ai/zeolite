@@ -1240,45 +1240,9 @@ fn process_multiply_with_broadcast_const_input(
             const_input_val,
             new_const_shape.clone(),
         );
-        // the folded const's SYMBOLIC print form: base content at the
-        // ORIGINAL const's type + #const.Reshape (the reference's own
-        // output — the reshape folds into the ContentAttr)
-        if let Some(new_decl) = rw.ctx.defining_op(reshaped) {
-            if rw.ctx.op(new_decl).name == OpName::new("const", "Declare") {
-                if let Some(orig_decl) = rw.ctx.defining_op(const_input_val) {
-                    if rw.ctx.op(orig_decl).name == OpName::new("const", "Declare")
-                        && orig_decl != new_decl
-                    {
-                        let base_ty =
-                            crate::vpux::lit::mlir::print_type(&rw.ctx.value(const_input_val).ty);
-                        rw.ctx
-                            .set_attr(new_decl, "lit_base_type", Attribute::Opaque(base_ty));
-                        if let Some(b) = rw
-                            .ctx
-                            .get_attr(orig_decl, "content_bytes")
-                            .and_then(|a| a.as_byte_arc())
-                        {
-                            rw.ctx
-                                .set_attr(new_decl, "lit_base_bytes", Attribute::Bytes(b));
-                        }
-                        let shape_text = new_const_shape
-                            .iter()
-                            .map(|d| d.to_string())
-                            .collect::<Vec<_>>()
-                            .join(", ");
-                        let transforms = match rw.ctx.get_attr(new_decl, "lit_transforms") {
-                            Some(Attribute::Opaque(t)) if !t.trim().is_empty() => {
-                                let inner = t.trim().trim_start_matches('[').trim_end_matches(']');
-                                format!("[{}, #const.Reshape<[{shape_text}]>]", inner.trim())
-                            }
-                            _ => format!("[#const.Reshape<[{shape_text}]>]"),
-                        };
-                        rw.ctx
-                            .set_attr(new_decl, "lit_transforms", Attribute::Opaque(transforms));
-                    }
-                }
-            }
-        }
+        // the folded const's ContentAttr print form (base window +
+        // appended #const.Reshape) is stamped by create_or_fold_reshape
+        // itself — the centralized ReshapeOp::fold translation
         // createOrFold<IE::ReorderOp> to the AR input's order
         let ar_in_order = rw.ctx.value(ar_input).ty.order;
         let cur_order = rw.ctx.value(reshaped).ty.order;
