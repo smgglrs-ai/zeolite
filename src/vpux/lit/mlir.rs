@@ -547,6 +547,44 @@ fn parse_stmt(
             }
         }
     }
+    // IE.PermuteCast's `dst_order`/`mem_perm` (`#NCHW` or an
+    // input-declared `#map` alias): the verbatim spelling rides for the
+    // print; the resolved permutation IntArray rides the *_value shadow
+    // the substrate's patterns read (the same twin-key discipline the
+    // Gather axis/axis_value pair uses)
+    if name == OpName::new("IE", "PermuteCast") {
+        for (key, shadow) in [
+            ("mem_perm", "mem_perm_value"),
+            ("dst_order", "dst_order_value"),
+        ] {
+            if let Some(Attribute::Opaque(raw)) = ctx.get_attr(created, key) {
+                let perm = raw
+                    .trim()
+                    .strip_prefix('#')
+                    .and_then(|alias| {
+                        dims_order_from_alias(alias)
+                            .map(|o| o.to_permutation().iter().map(|d| d.0 as i64).collect())
+                            .or_else(|| {
+                                aliases
+                                    .iter()
+                                    .find(|(n, _)| n.trim_start_matches('#') == alias)
+                                    .and_then(|(_, text)| map_perm(text))
+                            })
+                    })
+                    .or_else(|| {
+                        let t = raw.trim();
+                        if t.starts_with("affine_map<") {
+                            map_perm(t)
+                        } else {
+                            None
+                        }
+                    });
+                if let Some(perm) = perm {
+                    ctx.set_attr(created, shadow, Attribute::IntArray(perm));
+                }
+            }
+        }
+    }
     if let Some(r) = results {
         let vid = ctx.op(created).results[0];
         ssa_map.insert(r, vid);
@@ -2278,6 +2316,28 @@ pub fn print_split(split: &LitSplit) -> String {
                 if k.starts_with("lit_") || k == "content" || k == "content_bytes" {
                     continue;
                 }
+                // the resolved-permutation shadows never print (the
+                // verbatim pretty spelling above them does)
+                if k == "mem_perm_value" || k == "dst_order_value" {
+                    continue;
+                }
+                // IE.PermuteCast's order attrs print as DimsOrderAttr
+                // aliases (`#NCHW`) — a created op's canonical-name
+                // value gains the '#'; the parsed verbatim forms
+                // already carry it
+                if ctx.op(op).name == OpName::new("IE", "PermuteCast")
+                    && (k == "dst_order" || k == "mem_perm")
+                {
+                    if let Attribute::Opaque(s) = v {
+                        let txt = if s.trim().starts_with('#') {
+                            s.trim().to_string()
+                        } else {
+                            format!("#{s}")
+                        };
+                        attr_parts.push(format!("{k} = {txt}"));
+                        continue;
+                    }
+                }
                 // default-valued attrs are OMITTED from the printed
                 // dict (mlir's elide behavior): IE.RMS's eps_mode
                 // defaults to ADD (IE/ops/layer_norm.td
@@ -2347,6 +2407,27 @@ pub fn print_split(split: &LitSplit) -> String {
                 }
                 // IE.Concat's per-input offset rows print nested
                 // (static_offsets = [[..], [..]], one row per operand)
+                if k == "static_offsets"
+                    && ctx.op(op).name == OpName::new("IE", "Concat")
+                    && ctx.get_attr(op, "per_axis").is_some()
+                {
+                    // the per_axis form subsumes the offsets (the
+                    // reference prints ONLY per_axis when present)
+                    continue;
+                }
+                if k == "per_axis" && ctx.op(op).name == OpName::new("IE", "Concat") {
+                    match v {
+                        Attribute::Int { value, .. } => {
+                            attr_parts.push(format!("per_axis = #IE.Concat<axis = {value} : i64>"));
+                            continue;
+                        }
+                        Attribute::Opaque(s) => {
+                            attr_parts.push(format!("per_axis = {s}"));
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
                 if k == "static_offsets"
                     && ctx.op(op).name == OpName::new("IE", "Concat")
                     && ctx.op(op).operands.len() > 1

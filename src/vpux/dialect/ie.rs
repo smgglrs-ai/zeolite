@@ -1080,6 +1080,13 @@ pub fn create_permute_cast(
         Attribute::Opaque(order_attr_str(&dst_order)),
     );
     ctx.set_attr(op, "mem_perm", Attribute::Opaque(order_attr_str(&mem_perm)));
+    // the resolved-permutation shadows (the parse stamps the same pair
+    // — the patterns read the IntArray form)
+    let perm_of = |o: &DimsOrder| {
+        Attribute::IntArray(o.to_permutation().iter().map(|d| d.0 as i64).collect())
+    };
+    ctx.set_attr(op, "dst_order_value", perm_of(&dst_order));
+    ctx.set_attr(op, "mem_perm_value", perm_of(&mem_perm));
     Ok(op)
 }
 

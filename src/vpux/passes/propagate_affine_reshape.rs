@@ -643,6 +643,36 @@ fn create_concat(
     rw.ctx.op(op).results[0]
 }
 
+/// `IE::ConcatOp::create(rewriter, loc, inputs, axis)` — the AXIS form
+/// (concat_utils.cpp: the per_axis attr carries the axis; the offsets
+/// derive from it). The print form is `per_axis = #IE.Concat<axis =
+/// N : i64>` (the static_offsets form prints only when per_axis is
+/// absent).
+fn create_concat_axis(
+    rw: &mut PatternRewriter,
+    anchor: OpId,
+    loc_suffix: &str,
+    inputs: &[ValueId],
+    axis: usize,
+) -> ValueId {
+    let shapes: Vec<Vec<i64>> = inputs
+        .iter()
+        .map(|&v| rw.ctx.value(v).ty.shape.raw().to_vec())
+        .collect();
+    let offsets = ie::infer_concat_offsets(&shapes, axis as i64);
+    let val = create_concat(rw, anchor, loc_suffix, inputs, &offsets);
+    let op = rw.ctx.defining_op(val).unwrap();
+    rw.ctx.set_attr(
+        op,
+        "per_axis",
+        Attribute::Int {
+            value: axis as i64,
+            width: 64,
+        },
+    );
+    val
+}
+
 /// propagate_affine_reshape.cpp:524-587 `getConcatOffsetsParameters`.
 fn get_concat_offsets_parameters(
     old_offsets: &[Vec<i64>],
@@ -2089,19 +2119,9 @@ impl RewritePattern for MoveAffineReshapePermuteCastThroughConcat {
         // :394-421 — the rewrite
         let concat_output_shape = shape_of(rw.ctx, rw.ctx.op(op).results[0]);
         let reshape1_out_shape = shape_of(rw.ctx, rw.ctx.op(first_ar).results[0]);
-        let new_concat = create_concat(
-            rw,
-            op,
-            "concat_in",
-            &new_concat_inputs,
-            &ie::infer_concat_offsets(
-                &new_concat_inputs
-                    .iter()
-                    .map(|&v| shape_of(rw.ctx, v))
-                    .collect::<Vec<_>>(),
-                0,
-            ),
-        );
+        // IE::ConcatOp::create(rewriter, .., newConcatInputs, Dims4D::Act::N)
+        // — the AXIS form (per_axis, not static_offsets)
+        let new_concat = create_concat_axis(rw, op, "concat_in", &new_concat_inputs, 0);
         let dim_mapping = ie::ar_dim_mapping(rw.ctx, first_ar)?;
         let mut new_shape1 = vec![
             concat_output_shape[1],
@@ -2158,8 +2178,20 @@ impl RewritePattern for MoveAffineReshapePermuteCastThroughConcat {
     }
 }
 
-/// The PermuteCast `mem_perm` attr read back as a DimsOrder.
+/// The PermuteCast `mem_perm` attr read back as a DimsOrder — the
+/// resolved `mem_perm_value` IntArray shadow first (the parse resolves
+/// the `#map` alias spellings), the legacy string spellings after.
 fn permute_cast_mem_perm(ctx: &IrContext, pc: OpId) -> DimsOrder {
+    if let Some(Attribute::IntArray(perm)) = ctx.get_attr(pc, "mem_perm_value") {
+        if let Ok(o) = DimsOrder::from_permutation(
+            &perm
+                .iter()
+                .map(|&d| crate::vpux::ir::types::Dim::unchecked(d))
+                .collect::<Vec<_>>(),
+        ) {
+            return o;
+        }
+    }
     let s = ctx
         .get_attr(pc, "mem_perm")
         .and_then(|a| a.as_str().map(|s| s.to_string()))
