@@ -1466,6 +1466,11 @@ fn print_attr_value(op: &crate::vpux::ir::OpData, key: &str, a: &Attribute) -> O
             // const content attrs are printed by the const.Declare arm
             return None;
         }
+        Attribute::Window { .. } => {
+            // the lazy form of the same payload — the const.Declare arm
+            // prints it identically
+            return None;
+        }
         other => {
             let _ = (op, key);
             format!("{other:?}")
@@ -1865,12 +1870,12 @@ fn const_print_parts(ctx: &IrContext, op: OpId) -> (String, String, String) {
     };
     let base_ty = parse_type(&base_text).unwrap_or_else(|_| res_ty.clone());
     let window: Option<Vec<u8>> = match ctx.get_attr(op, "lit_base_bytes") {
-        Some(Attribute::Bytes(b)) => Some(b.to_vec()),
+        Some(a) => a.as_byte_slice().map(|b| b.to_vec()),
         _ => match ctx
             .get_attr(op, "content_bytes")
             .or_else(|| ctx.get_attr(op, "content"))
         {
-            Some(Attribute::Bytes(b)) => Some(b.to_vec()),
+            Some(a) => a.as_byte_slice().map(|b| b.to_vec()),
             _ => None,
         },
     };

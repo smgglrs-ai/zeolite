@@ -401,13 +401,9 @@ pub fn create_or_fold_expand(
             // the DECLARED width when inconsistent — the QKV bias
             // consts' own form (the reference's base content is bf16,
             // 2 B/elem, 512 B — dump-pinned).
-            let const_byte_len =
-                ["content_bytes", "content"]
-                    .iter()
-                    .find_map(|k| match rw.ctx.get_attr(def, k) {
-                        Some(Attribute::Bytes(b)) => Some(b.len()),
-                        _ => None,
-                    });
+            let const_byte_len = ["content_bytes", "content"]
+                .iter()
+                .find_map(|k| rw.ctx.get_attr(def, k).and_then(|a| a.byte_len()));
             let numel: i64 = in_ty.shape.raw().iter().product();
             let storage_elem = storage_elem.filter(|e| {
                 let w = ((e.bit_width() as i64) + 7) / 8;
@@ -424,8 +420,11 @@ pub fn create_or_fold_expand(
                 }
                 None => in_ty.clone(),
             };
-            if let Some(Attribute::Bytes(b)) = rw.ctx.get_attr(def, "content_bytes") {
-                let b = b.clone();
+            if let Some(b) = rw
+                .ctx
+                .get_attr(def, "content_bytes")
+                .and_then(|a| a.as_byte_arc())
+            {
                 if let Some(padded) = expand_content_bytes(&expand_ty, &pads_begin, &pads_end, &b) {
                     let new = rw.create_before(
                         anchor,
@@ -479,8 +478,11 @@ pub fn create_or_fold_expand(
                         b.len(),
                     );
                 }
-            } else if let Some(Attribute::Bytes(b)) = rw.ctx.get_attr(def, "content") {
-                let b = b.clone();
+            } else if let Some(b) = rw
+                .ctx
+                .get_attr(def, "content")
+                .and_then(|a| a.as_byte_arc())
+            {
                 if let Some(padded) = expand_content_bytes(&expand_ty, &pads_begin, &pads_end, &b) {
                     let new = rw.create_before(
                         anchor,
@@ -1360,7 +1362,10 @@ mod tests {
         );
         // the padded filter content: 16*16*25 elements, the original
         // bytes at their old positions, zeros in the padded regions
-        if let Some(Attribute::Bytes(b)) = ctx.get_attr(w, "content_bytes") {
+        if let Some(b) = ctx
+            .get_attr(w, "content_bytes")
+            .and_then(|a| a.as_byte_slice())
+        {
             assert_eq!(b.len(), 16 * 16 * 25 * 2);
             // the [0,0,0,0] filter element is preserved
             assert_eq!(&b[0..4], &0u16.to_le_bytes().repeat(2));
@@ -1546,7 +1551,10 @@ mod tests {
             ctx.value(ctx.op(padded_w).results[0]).ty.shape.raw(),
             vec![1, 1, 128, 16]
         );
-        if let Some(Attribute::Bytes(b)) = ctx.get_attr(padded_w, "content_bytes") {
+        if let Some(b) = ctx
+            .get_attr(padded_w, "content_bytes")
+            .and_then(|a| a.as_byte_slice())
+        {
             assert_eq!(b.len(), 128 * 16 * 2);
             // the pad tail (element [0,0,0,8]) is zero
             assert_eq!(&b[8 * 2..8 * 2 + 2], &0u16.to_le_bytes());

@@ -335,8 +335,8 @@ fn align_constant(
     let is_splat_const = const_decl
         .map(|d| {
             ctx.get_attr(d, "content_bytes")
-                .map(|b| match b {
-                    crate::vpux::ir::Attribute::Bytes(bytes) => {
+                .map(|b| match b.as_byte_slice() {
+                    Some(bytes) => {
                         let ty = &ctx.value(ctx.op(d).results[0]).ty;
                         let elems = ty.shape.total_size().unwrap_or(1).max(1) as usize;
                         if elems == 0 || bytes.is_empty() || bytes.len() % elems != 0 {
@@ -345,7 +345,7 @@ fn align_constant(
                         let per = bytes.len() / elems;
                         bytes.chunks(per).all(|c| c == &bytes[..per])
                     }
-                    _ => true,
+                    None => true,
                 })
                 .unwrap_or(true)
         })
@@ -400,9 +400,11 @@ fn align_constant(
                         | crate::vpux::ir::types::ElemType::F64
                 ) {
                     // the splat value at the const's own element width
-                    let bytes = match ctx.get_attr(decl, "content_bytes") {
-                        Some(crate::vpux::ir::Attribute::Bytes(b)) => b.clone(),
-                        _ => return Ok(None),
+                    let Some(bytes) = ctx
+                        .get_attr(decl, "content_bytes")
+                        .and_then(|a| a.as_byte_arc())
+                    else {
+                        return Ok(None);
                     };
                     let elems = ty.shape.total_size().unwrap_or(1).max(1) as usize;
                     let per = if bytes.len() % elems == 0 {

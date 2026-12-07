@@ -121,11 +121,12 @@ fn concat_const(
     for &op in const_ops {
         let result = result_of(rw.ctx, op);
         in_shapes.push(shape_of(rw.ctx, result));
-        let bytes = rw.ctx.get_attr(op, "content_bytes").cloned()?;
-        windows.push(match bytes {
-            Attribute::Bytes(b) => b.to_vec(),
-            _ => return None,
-        });
+        windows.push(
+            rw.ctx
+                .get_attr(op, "content_bytes")?
+                .as_byte_arc()?
+                .to_vec(),
+        );
     }
     // inferConcatOffsets (:105-109 of concat_utils — the running offsets)
     let mut offsets = Vec::with_capacity(in_shapes.len());
@@ -533,9 +534,11 @@ fn create_merged_dyn_dq(
 }
 
 fn const_is_splat(ctx: &IrContext, op: OpId) -> bool {
-    let bytes = match ctx.get_attr(op, "content_bytes") {
-        Some(Attribute::Bytes(b)) => b.clone(),
-        _ => return false,
+    let Some(bytes) = ctx
+        .get_attr(op, "content_bytes")
+        .and_then(|a| a.as_byte_arc())
+    else {
+        return false;
     };
     let elem_bits = ctx.value(result_of(ctx, op)).ty.elem_type.bit_width() as usize;
     let stride = elem_bits / 8;
@@ -546,9 +549,11 @@ fn const_is_splat(ctx: &IrContext, op: OpId) -> bool {
 }
 
 fn splat_f32(ctx: &IrContext, op: OpId) -> Option<f32> {
-    let bytes = match ctx.get_attr(op, "content_bytes") {
-        Some(Attribute::Bytes(b)) => b.clone(),
-        _ => return None,
+    let Some(bytes) = ctx
+        .get_attr(op, "content_bytes")
+        .and_then(|a| a.as_byte_arc())
+    else {
+        return None;
     };
     match ctx.value(result_of(ctx, op)).ty.elem_type {
         ElemType::F32 => Some(f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])),

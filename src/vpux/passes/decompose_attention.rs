@@ -143,9 +143,11 @@ fn replace_mask_fp16_min_with_inf(ctx: &mut IrContext, op: OpId) -> bool {
             continue;
         }
         // the splat check: the corpus branches are scalar splats
-        let bytes = match ctx.get_attr(const_op, "content_bytes") {
-            Some(Attribute::Bytes(b)) => b.clone(),
-            _ => continue,
+        let Some(bytes) = ctx
+            .get_attr(const_op, "content_bytes")
+            .and_then(|a| a.as_byte_arc())
+        else {
+            continue;
         };
         if bytes.len() != 2 {
             continue;

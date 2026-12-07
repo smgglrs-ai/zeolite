@@ -142,6 +142,17 @@ struct Piece {
     bytes: i64,
 }
 
+fn no_materialized_content(ctx: &IrContext, declare: OpId) -> Result<(), PassError> {
+    Err(PassError {
+        pass: PASS,
+        message: format!(
+            "{PASS}: the const at '{:?}' carries no materialized content — \
+             the FuseWeights concatenation needs the byte window",
+            ctx.op(declare).loc
+        ),
+    })
+}
+
 fn fuse_constants(ctx: &mut IrContext, task: OpId) -> Result<(), PassError> {
     // :177-180 — the weight table must exist
     // :182-184 — the fusion is not re-run (constantsFused)
@@ -266,17 +277,11 @@ fn fuse_constants(ctx: &mut IrContext, task: OpId) -> Result<(), PassError> {
             .get_attr(p.declare, "content_bytes")
             .or_else(|| ctx.get_attr(p.declare, "content"))
         {
-            Some(Attribute::Bytes(b)) => content.extend_from_slice(b),
-            _ => {
-                return Err(PassError {
-                    pass: PASS,
-                    message: format!(
-                        "{PASS}: the const at '{:?}' carries no materialized content — \
-                         the FuseWeights concatenation needs the byte window",
-                        ctx.op(p.declare).loc
-                    ),
-                })
-            }
+            Some(a) => match a.as_byte_slice() {
+                Some(b) => content.extend_from_slice(b),
+                None => return no_materialized_content(ctx, p.declare),
+            },
+            None => return no_materialized_content(ctx, p.declare),
         }
     }
     // the rewriter's insertion point is the NCE op — the fused const /

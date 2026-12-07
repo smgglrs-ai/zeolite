@@ -975,10 +975,10 @@ mod tests {
                 ctx.op(o).loc.as_deref() == Some("out_low.out_low") && ctx.op(o).name == DECLARE()
             })
             .expect("the shifted out_low const");
-        let bytes = match ctx.get_attr(new_low, "content_bytes") {
-            Some(Attribute::Bytes(b)) => b.clone(),
-            _ => panic!("no payload"),
-        };
+        let bytes = ctx
+            .get_attr(new_low, "content_bytes")
+            .and_then(|a| a.as_byte_arc())
+            .expect("no payload");
         let v = f32::from_le_bytes(bytes[0..4].try_into().unwrap());
         assert!((v as f64 - want).abs() < 1e-9, "{v} vs {want}");
         // the precise attrs cleared

@@ -311,14 +311,11 @@ fn verify_and_broadcast_multiply_input(
         // readers materialize at the declared type on the fly)
         let out_c = new_output_shape[1] as usize;
         let src_ty = rw.ctx.value(rw.ctx.op(input2_const).results[0]).ty.clone();
-        let bytes = match rw.ctx.get_attr(input2_const, "content_bytes") {
-            Some(Attribute::Bytes(b)) => b.clone(),
-            _ => {
-                return Err(
-                    "ConvertMultiplyToScaleShift: the scale const has no readable content".into(),
-                )
-            }
-        };
+        let bytes = rw
+            .ctx
+            .get_attr(input2_const, "content_bytes")
+            .and_then(|a| a.as_byte_arc())
+            .ok_or("ConvertMultiplyToScaleShift: the scale const has no readable content")?;
         let storage = crate::vpux::dialect::ie::storage_elem_of(rw.ctx, input2_const);
         let per = match storage.unwrap_or(src_ty.elem_type) {
             crate::vpux::ir::types::ElemType::F16 => 2usize,
@@ -700,9 +697,11 @@ fn rescale_const(
     decl: OpId,
     factor: f32,
 ) -> Result<OpId, String> {
-    let bytes = match ctx.get_attr(decl, "content_bytes") {
-        Some(Attribute::Bytes(b)) => b.clone(),
-        _ => return Err("ConvertToScaleShift: bias const without content".into()),
+    let Some(bytes) = ctx
+        .get_attr(decl, "content_bytes")
+        .and_then(|a| a.as_byte_arc())
+    else {
+        return Err("ConvertToScaleShift: bias const without content".into());
     };
     let ty = ctx.value(ctx.op(decl).results[0]).ty.clone();
     let per = match ty.elem_type {

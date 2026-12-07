@@ -118,10 +118,7 @@ fn replace_const_declare(
     ]
     .into_iter()
     .flatten()
-    .find_map(|a| match a {
-        Attribute::Bytes(b) => Some(b.clone()),
-        _ => None,
-    })
+    .find_map(crate::vpux::ir::Attribute::as_byte_arc)
     .ok_or_else(|| "ConvertWeightsToI8: the weight const has no payload".to_string())?;
     // convertElemType over an 8-bit storage: each byte shifts by -128
     // (mod 256) — u8 v maps to i8 v-128, the same real value at the
@@ -448,10 +445,10 @@ mod tests {
             }
             other => panic!("unexpected quant type {other:?}"),
         }
-        let new_bytes = match ctx.get_attr(new_weight, "content_bytes") {
-            Some(Attribute::Bytes(b)) => b.clone(),
-            _ => panic!("no payload"),
-        };
+        let new_bytes = ctx
+            .get_attr(new_weight, "content_bytes")
+            .and_then(|a| a.as_byte_arc())
+            .expect("no payload");
         assert_eq!(new_bytes[0], 200u8.wrapping_sub(128));
         assert_eq!(new_bytes[31], 231u8.wrapping_sub(128));
         // the conv now reads the converted const

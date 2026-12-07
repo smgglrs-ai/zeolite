@@ -174,11 +174,64 @@ pub enum Attribute {
     /// weight tiles alone re-clone every base window); a Vec here
     /// duplicated the multi-GB payload per clone. Clone now shares.
     Bytes(std::sync::Arc<[u8]>),
+    /// MILE-46 round 3 (memory, lever 5): the LAZY CONTIGUOUS WINDOW —
+    /// a const fold product's payload as (base Arc, byte range) instead
+    /// of a materialized copy. The reference's ContentAttr keeps the
+    /// SubView transform chain SYMBOLIC (const/attributes/content.cpp:
+    /// `transform().subview(...)` appends; bytes materialize once at
+    /// the consumer) — this is the substrate's split of the same seam.
+    /// A Window is ONLY ever produced where the fold's product bytes
+    /// are a CONTIGUOUS range of the base's (the outer-slice/K-split
+    /// tile class — the DHW-54 quant-matching Slice folds); strided/
+    /// splat/gather products keep materializing `Bytes`. Reads BORROW
+    /// the range from the base (zero copy); owned reads materialize the
+    /// range once. Byte-neutrality: the range is exactly the slice the
+    /// fold would have copied — every consumer sees identical bytes.
+    Window {
+        base: std::sync::Arc<[u8]>,
+        start: usize,
+        len: usize,
+    },
     /// Attributes not yet modeled by a typed form — carried without loss.
     Opaque(String),
 }
 
 impl Attribute {
+    /// MILE-46 round 3: the byte view of a `Bytes`/`Window` attr —
+    /// `Bytes` lends its Arc, a `Window` lends its RANGE of the base
+    /// (zero copy on both). The accessor every const-payload read goes
+    /// through; `None` for every non-byte attr (the pre-Window
+    /// `Attribute::Bytes` match arm, exactly).
+    pub fn as_byte_slice(&self) -> Option<&[u8]> {
+        match self {
+            Attribute::Bytes(b) => Some(&b[..]),
+            Attribute::Window { base, start, len } => Some(&base[*start..*start + *len]),
+            _ => None,
+        }
+    }
+
+    /// The owned form — `Bytes` clones the Arc (shared), a `Window`
+    /// materializes its range ONCE (the consumer-owned copy the fold
+    /// no longer pays at production time).
+    pub fn as_byte_arc(&self) -> Option<std::sync::Arc<[u8]>> {
+        match self {
+            Attribute::Bytes(b) => Some(b.clone()),
+            Attribute::Window { base, start, len } => {
+                Some(base[*start..*start + *len].to_vec().into())
+            }
+            _ => None,
+        }
+    }
+
+    /// The payload length in bytes (either form).
+    pub fn byte_len(&self) -> Option<usize> {
+        match self {
+            Attribute::Bytes(b) => Some(b.len()),
+            Attribute::Window { len, .. } => Some(*len),
+            _ => None,
+        }
+    }
+
     pub fn as_int(&self) -> Option<i64> {
         match self {
             Attribute::Int { value, .. } => Some(*value),

@@ -84,9 +84,12 @@ impl RewritePattern for ScatterUpdateConvertConstToAttr {
             return Ok(false);
         }
         // :56-58 — only splat axis constants
-        let bytes = match rw.ctx.get_attr(axis_const, "content_bytes") {
-            Some(Attribute::Bytes(b)) => b,
-            _ => return Ok(false),
+        let Some(bytes) = rw
+            .ctx
+            .get_attr(axis_const, "content_bytes")
+            .and_then(|a| a.as_byte_slice())
+        else {
+            return Ok(false);
         };
         if bytes.len() != 8 {
             return Ok(false);
@@ -682,8 +685,9 @@ pub(crate) fn try_fold(ctx: &mut IrContext, op: OpId) -> Result<bool, String> {
                 if ctx.op(def).name != OpName::new("const", "Declare") {
                     return Ok(false);
                 }
-                let Some(crate::vpux::ir::Attribute::Bytes(content)) =
-                    ctx.get_attr(def, "content_bytes")
+                let Some(content) = ctx
+                    .get_attr(def, "content_bytes")
+                    .and_then(|a| a.as_byte_slice())
                 else {
                     return Ok(false);
                 };
@@ -972,7 +976,7 @@ pub(crate) fn content_attr_of(ctx: &mut IrContext, op: OpId) -> Option<Attribute
         return Some(k);
     }
     let key = match ctx.op(op).attrs.get("content") {
-        Some(Attribute::Bytes(b)) => Some(Attribute::Int {
+        Some(a) => a.as_byte_slice().map(|b| Attribute::Int {
             value: fnv1a(b) as i64,
             width: 64,
         }),
@@ -1019,11 +1023,7 @@ fn fold_const_declare_splat_permute(ctx: &mut IrContext, op: OpId) -> Option<Val
     if ctx.op(def).name != OpName::new("const", "Declare") {
         return None;
     }
-    let cb = ctx.op(def).attrs.get("content_bytes")?.clone();
-    let bytes = match &cb {
-        crate::vpux::ir::Attribute::Bytes(b) => b.clone(),
-        _ => return None,
-    };
+    let bytes = ctx.op(def).attrs.get("content_bytes")?.as_byte_arc()?;
     // the splat gate: every element-sized window identical
     let elem_bits = ctx.value(input).ty.elem_type.bit_width() as usize;
     let elem_bytes = elem_bits / 8;
@@ -1620,11 +1620,11 @@ fn fold_const_declare(
         // the m4/rope/mnist byte gates pin it).
         let same_as_content = content.as_ref() == Some(&cb);
         let permuted = match (&cb, kind) {
-            (Attribute::Bytes(b), "reorder") => {
+            (a, "reorder") => a.as_byte_slice().and_then(|b| {
                 let in_ty = ctx.value(input).ty.clone();
                 let storage = crate::vpux::dialect::ie::storage_elem_of(ctx, def);
                 reorder_content_bytes(&in_ty, &out_ty_for_perm, b, storage)
-            }
+            }),
             _ => None,
         };
         let value = permuted.map(|v| Attribute::Bytes(v.into())).unwrap_or(cb);
@@ -1640,11 +1640,11 @@ fn fold_const_declare(
     }
     if let Some(c) = content {
         let permuted = match (&c, kind) {
-            (Attribute::Bytes(b), "reorder") => {
+            (a, "reorder") => a.as_byte_slice().and_then(|b| {
                 let in_ty = ctx.value(input).ty.clone();
                 let storage = crate::vpux::dialect::ie::storage_elem_of(ctx, def);
                 reorder_content_bytes(&in_ty, &out_ty_for_perm, b, storage)
-            }
+            }),
             _ => None,
         };
         ctx.set_attr(
@@ -1793,9 +1793,9 @@ fn fold_const_declare_transpose(
     for key in keys {
         if let Some(c) = ctx.op(def).attrs.get(key).cloned() {
             let permuted = match &c {
-                Attribute::Bytes(b) => {
+                a if a.as_byte_slice().is_some() => a.as_byte_slice().and_then(|b| {
                     transpose_content_bytes(&ctx.value(input).ty.clone(), &out_ty, order, b)
-                }
+                }),
                 _ => None,
             };
             let value = permuted.map(|v| Attribute::Bytes(v.into())).unwrap_or(c);
@@ -1875,9 +1875,9 @@ fn const_value_window(
         Some(Attribute::Opaque(t)) => {
             let ty = crate::vpux::lit::mlir::parse_type(t).ok()?;
             let bytes = match ctx.get_attr(def, "lit_base_bytes") {
-                Some(Attribute::Bytes(b)) => &b[..],
+                Some(a) => a.as_byte_slice()?,
                 _ => match ctx.get_attr(def, "content_bytes") {
-                    Some(Attribute::Bytes(b)) => &b[..],
+                    Some(a) => a.as_byte_slice()?,
                     _ => return None,
                 },
             };
@@ -1886,13 +1886,13 @@ fn const_value_window(
         _ => {
             let ty = ctx.value(ctx.op(def).results[0]).ty.clone();
             match ctx.get_attr(def, "content_bytes") {
-                Some(Attribute::Bytes(b)) => Some((&b[..], ty.elem_type)),
+                Some(a) => a.as_byte_slice().map(|b| (b, ty.elem_type)),
                 // MILE-24: the weights-table consts carry their window
                 // under "content" alone (create_tensor_from_table_data,
                 // nce_sparsity.rs:557 — the KG-table builder's
                 // convention); the tiling band's wtbl slices fold on it
                 _ => match ctx.get_attr(def, "content") {
-                    Some(Attribute::Bytes(b)) => Some((&b[..], ty.elem_type)),
+                    Some(a) => a.as_byte_slice().map(|b| (b, ty.elem_type)),
                     _ => None,
                 },
             }
@@ -6369,10 +6369,7 @@ impl RewritePattern for FuseConstConcat {
                 .op(c)
                 .attrs
                 .get("content_bytes")
-                .and_then(|a| match a {
-                    crate::vpux::ir::Attribute::Bytes(b) => Some(b.clone()),
-                    _ => None,
-                });
+                .and_then(|a| a.as_byte_arc());
             let Some(bytes) = bytes else {
                 return Ok(false);
             };

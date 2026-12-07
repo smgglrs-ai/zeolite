@@ -686,10 +686,7 @@ impl RewritePattern for UseConstDequant {
             ]
             .into_iter()
             .flatten()
-            .find_map(|a| match a {
-                Attribute::Bytes(b) => Some(b.clone()),
-                _ => None,
-            })
+            .find_map(crate::vpux::ir::Attribute::as_byte_arc)
             .ok_or_else(|| "SplitFakeQuant: no byte window on the FQ input const".to_string())?;
             let storage_vals = None::<Vec<i64>>; // symbolic form — see below
             let _ = storage_vals;
@@ -746,10 +743,7 @@ impl RewritePattern for UseConstDequant {
         ]
         .into_iter()
         .flatten()
-        .find_map(|a| match a {
-            Attribute::Bytes(b) => Some(b.clone()),
-            _ => None,
-        })
+        .find_map(crate::vpux::ir::Attribute::as_byte_arc)
         .ok_or_else(|| "SplitFakeQuant: the FQ input const has no byte window".to_string())?;
         let raw_ty = NdType::new(
             real_ty.shape.clone(),

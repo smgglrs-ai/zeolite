@@ -89,10 +89,7 @@ impl Pass for RecomputeSparsityPtrsPass {
                 let table: Vec<i32> = module
                     .get_attr(wt_const, "content")
                     .or_else(|| module.get_attr(wt_const, "content_bytes"))
-                    .and_then(|a| match a {
-                        crate::vpux::ir::Attribute::Bytes(b) => Some(b),
-                        _ => None,
-                    })
+                    .and_then(|a| a.as_byte_slice())
                     .map(|b| {
                         b.chunks_exact(4)
                             .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]))

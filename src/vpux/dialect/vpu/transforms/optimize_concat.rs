@@ -268,10 +268,11 @@ struct EliminateSameSiblingConcat;
 impl EliminateSameSiblingConcat {
     /// :184-186 — a non-splat const input declines the pattern.
     fn const_splat_bytes(ctx: &IrContext, def: OpId) -> Option<Vec<u8>> {
-        let bytes = match ctx.op(def).attrs.get("content_bytes") {
-            Some(crate::vpux::ir::Attribute::Bytes(b)) => b.clone(),
-            _ => return None,
-        };
+        let bytes = ctx
+            .op(def)
+            .attrs
+            .get("content_bytes")
+            .and_then(|a| a.as_byte_arc())?;
         if bytes.is_empty() || !bytes[1..].iter().all(|&b| b == bytes[0]) {
             return None;
         }

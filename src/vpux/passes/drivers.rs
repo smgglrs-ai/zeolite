@@ -342,8 +342,18 @@ fn bytes_fingerprint(b: &[u8]) -> u64 {
 
 fn attr_key(v: &crate::vpux::ir::Attribute) -> String {
     match v {
+        // MILE-46 round 3: a lazy Window fingerprints its RANGE — the
+        // same bytes the materialized copy would carry, so the pattern
+        // drivers' key partitions are byte-identical under laziness.
         crate::vpux::ir::Attribute::Bytes(b) => {
             format!("Bytes#{:016x}#{}", bytes_fingerprint(b), b.len())
+        }
+        crate::vpux::ir::Attribute::Window { base, start, len } => {
+            format!(
+                "Bytes#{:016x}#{}",
+                bytes_fingerprint(&base[*start..*start + *len]),
+                *len
+            )
         }
         crate::vpux::ir::Attribute::Array(items) => {
             let inner: Vec<String> = items.iter().map(attr_key).collect();

@@ -1360,9 +1360,11 @@ mod tests {
         assert_eq!(wt_ty.shape.raw(), &[16, 1, 1, 4], "inferWeightsTableShape");
         assert_eq!(wt_ty.elem_type, ElemType::I32);
         let wt_def = ctx.defining_op(wt_v).unwrap();
-        let Attribute::Bytes(bytes) = ctx.get_attr(wt_def, "content").unwrap() else {
-            panic!("no content");
-        };
+        let bytes = ctx
+            .get_attr(wt_def, "content")
+            .unwrap()
+            .as_byte_slice()
+            .unwrap();
         let word = |i: usize| {
             i32::from_le_bytes([
                 bytes[4 * i],

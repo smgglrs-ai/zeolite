@@ -700,21 +700,17 @@ pub fn create_or_fold_convert(
             pos,
         );
         if let Some(c) = content {
-            let c = match &c {
-                crate::vpux::ir::Attribute::Bytes(b) => {
-                    crate::vpux::ir::Attribute::Bytes(cast_bytes(b).into())
-                }
-                other => other.clone(),
-            };
+            let c = c
+                .as_byte_arc()
+                .map(|b| crate::vpux::ir::Attribute::Bytes(cast_bytes(&b).into()))
+                .unwrap_or(c);
             ctx.set_attr(new, "content", c);
         }
         if let Some(cb) = content_bytes {
-            let cb = match &cb {
-                crate::vpux::ir::Attribute::Bytes(b) => {
-                    crate::vpux::ir::Attribute::Bytes(cast_bytes(b).into())
-                }
-                other => other.clone(),
-            };
+            let cb = cb
+                .as_byte_arc()
+                .map(|b| crate::vpux::ir::Attribute::Bytes(cast_bytes(&b).into()))
+                .unwrap_or(cb);
             ctx.set_attr(new, "content_bytes", cb);
         }
         // CastElemTypeAttr::transform = Content::moveBuffer
@@ -803,7 +799,7 @@ pub fn const_payload_bytes(ctx: &IrContext, op: OpId) -> Option<Vec<u8>> {
         .get("content_bytes")
         .or_else(|| od.attrs.get("content"))
     {
-        Some(Attribute::Bytes(b)) => Some(b.to_vec()),
+        Some(a) => a.as_byte_slice().map(|b| b.to_vec()),
         _ => None,
     }
 }
@@ -902,11 +898,8 @@ pub fn propagate_storage_elem(ctx: &mut IrContext, new: OpId, from: OpId) {
 pub fn const_bytes_at_type(ctx: &IrContext, op: OpId) -> Option<Vec<u8>> {
     let bytes = ctx
         .get_attr(op, "content_bytes")
-        .or_else(|| ctx.get_attr(op, "content"))?;
-    let bytes = match bytes {
-        crate::vpux::ir::Attribute::Bytes(b) => b,
-        _ => return None,
-    };
+        .or_else(|| ctx.get_attr(op, "content"))?
+        .as_byte_slice()?;
     let to = ctx.value(ctx.op(op).results[0]).ty.elem_type;
     match storage_elem_of(ctx, op) {
         Some(from) if from != to => Some(materialize_elem_bytes(&bytes, from, to)),
@@ -1107,10 +1100,11 @@ pub fn transpose_order(ctx: &IrContext, op: OpId) -> Option<Vec<i64>> {
             return None;
         }
         // the raw const content window, read as the const's element type
-        let bytes = match ctx.op(def).attrs.get("content_bytes") {
-            Some(crate::vpux::ir::Attribute::Bytes(b)) => b,
-            _ => return None,
-        };
+        let bytes = ctx
+            .op(def)
+            .attrs
+            .get("content_bytes")
+            .and_then(|a| a.as_byte_slice())?;
         let elem = ctx.value(v).ty.elem_type;
         let width = (elem.bit_width() / 8) as usize;
         if bytes.len() % width != 0 {

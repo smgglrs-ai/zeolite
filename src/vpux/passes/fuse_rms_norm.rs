@@ -126,10 +126,9 @@ fn const_splat_f32(ctx: &IrContext, op: OpId) -> Option<f32> {
     if !is_a(ctx, op, OpName::new("const", "Declare")) {
         return None;
     }
-    let bytes = match ctx.get_attr(op, "content_bytes") {
-        Some(Attribute::Bytes(b)) => b,
-        _ => None?,
-    };
+    let bytes = ctx
+        .get_attr(op, "content_bytes")
+        .and_then(|a| a.as_byte_slice())?;
     let ty = &ctx.value(ctx.op(op).results[0]).ty;
     let elems = ty.shape.total_size().ok()? as usize;
     if elems == 0 || bytes.len() % elems != 0 {

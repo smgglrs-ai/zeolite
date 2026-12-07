@@ -206,7 +206,10 @@ fn is_splat_constant(ctx: &IrContext, op: OpId) -> bool {
     if ctx.op(op).name != OpName::new("const", "Declare") {
         return false;
     }
-    let Some(Attribute::Bytes(b)) = ctx.get_attr(op, "content_bytes") else {
+    let Some(b) = ctx
+        .get_attr(op, "content_bytes")
+        .and_then(|a| a.as_byte_slice())
+    else {
         // a content attr without a materialized window — the symbolic
         // const form: not provably splat, decline (the reference's own
         // isSplat on a ContentAttr resolves the transform chain)
@@ -355,12 +358,13 @@ impl EltwiseKind {
                             Some(d) => {
                                 let keys: Vec<&str> =
                                     ctx.op(d).attrs.keys().map(|k| k.as_str()).collect();
-                                let bytes = match ctx.op(d).attrs.get("content_bytes") {
-                                    Some(Attribute::Bytes(b)) => {
-                                        format!(" bytes={:?}", &b[..b.len().min(16)])
-                                    }
-                                    _ => String::new(),
-                                };
+                                let bytes = ctx
+                                    .op(d)
+                                    .attrs
+                                    .get("content_bytes")
+                                    .and_then(|a| a.as_byte_slice())
+                                    .map(|b| format!(" bytes={:?}", &b[..b.len().min(16)]))
+                                    .unwrap_or_default();
                                 format!(
                                     "{}{} ty={} keys={:?}{}",
                                     ctx.op(d).name.to_string(),

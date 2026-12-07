@@ -602,7 +602,7 @@ mod tests {
         let const_bytes = |i: usize| -> Vec<u8> {
             let c = ctx.defining_op(ctx.op(w_concat).operands[i]).unwrap();
             match ctx.get_attr(c, "content_bytes") {
-                Some(crate::vpux::ir::Attribute::Bytes(b)) => b.to_vec(),
+                Some(a) => a.as_byte_slice().map(|b| b.to_vec()).unwrap(),
                 _ => panic!("weights const bytes"),
             }
         };

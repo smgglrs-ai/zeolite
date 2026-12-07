@@ -1047,10 +1047,7 @@ impl RewritePattern for OptimizeSliceLayoutCastChainExpandPattern {
                 let bytes = rw
                     .ctx
                     .get_attr(const_op, "content_bytes")
-                    .and_then(|a| match a {
-                        Attribute::Bytes(b) => Some(b.clone()),
-                        _ => None,
-                    });
+                    .and_then(|a| a.as_byte_arc());
                 let Some(bytes) = bytes else {
                     return rw.ctx.op(const_op).results[0];
                 };

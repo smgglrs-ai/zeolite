@@ -313,9 +313,11 @@ fn is_mask_sentinel_splat(ctx: &IrContext, v: ValueId) -> bool {
     if ctx.op(def).name != OpName::new("const", "Declare") {
         return false;
     }
-    let bytes = match ctx.get_attr(def, "content_bytes") {
-        Some(Attribute::Bytes(b)) => b,
-        _ => return false,
+    let Some(bytes) = ctx
+        .get_attr(def, "content_bytes")
+        .and_then(|a| a.as_byte_slice())
+    else {
+        return false;
     };
     let ty_ = &ctx.value(v).ty;
     if !matches!(ty_.elem_type, ElemType::F16 | ElemType::F32 | ElemType::F64) {

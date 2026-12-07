@@ -99,9 +99,11 @@ fn find_unfused_producer(ctx: &IrContext, mut current: OpId, want: &OpName) -> O
 /// 4 bytes/elem reads f32, 2 bytes/elem reads f16 (upcast), anything
 /// else declines.
 fn const_splat_f32(ctx: &IrContext, decl: OpId) -> Option<f32> {
-    let bytes = match ctx.get_attr(decl, "content_bytes") {
-        Some(Attribute::Bytes(b)) => b,
-        _ => return None,
+    let Some(bytes) = ctx
+        .get_attr(decl, "content_bytes")
+        .and_then(|a| a.as_byte_slice())
+    else {
+        return None;
     };
     let ty = &ctx.value(ctx.op(decl).results[0]).ty;
     let elems = ty.shape.total_size().ok()? as usize;

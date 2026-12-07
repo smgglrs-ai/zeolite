@@ -120,10 +120,11 @@ fn broadcast_const(
         crate::vpux::ir::types::ElemType::F32 => 4usize,
         other => return Err(format!("broadcastConst: {other:?} filter const")),
     };
-    let bytes = match rw.ctx.get_attr(decl, "content_bytes") {
-        Some(Attribute::Bytes(b)) => b.clone(),
-        _ => return Err("broadcastConst: the filter const has no content".into()),
-    };
+    let bytes = rw
+        .ctx
+        .get_attr(decl, "content_bytes")
+        .and_then(|a| a.as_byte_arc())
+        .ok_or("broadcastConst: the filter const has no content")?;
     if bytes.is_empty() || bytes.len() % per != 0 {
         return Err("broadcastConst: the filter const content is malformed".into());
     }

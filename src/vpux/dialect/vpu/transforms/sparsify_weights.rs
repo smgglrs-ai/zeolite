@@ -478,10 +478,7 @@ fn const_content(ctx: &IrContext, op: OpId) -> Option<Vec<u8>> {
     crate::vpux::dialect::ie::const_bytes_at_type(ctx, op).or_else(|| {
         ctx.get_attr(op, "content")
             .or_else(|| ctx.get_attr(op, "content_bytes"))
-            .and_then(|a| match a {
-                Attribute::Bytes(b) => Some(b.to_vec()),
-                _ => None,
-            })
+            .and_then(|a| a.as_byte_arc().map(|b| b.to_vec()))
     })
 }
 

@@ -335,9 +335,11 @@ fn expand_eltwise_init(ctx: &IrContext, op: OpId) -> Option<ExpandEltwiseMatch> 
         // const is an expand-folded one, else the const's own count
         let (unpadded_bytes, base_num): (Option<Vec<u8>>, i64) =
             match ctx.get_attr(c, "unpadded_content_bytes") {
-                Some(Attribute::Bytes(b)) => {
+                Some(a) => {
                     let elem_bits = ctx.value(ctx.op(c).results[0]).ty.elem_type.bit_width() as i64;
-                    (Some(b.to_vec()), (b.len() as i64 * 8) / elem_bits.max(1))
+                    let b = a.as_byte_arc()?;
+                    let n = b.len();
+                    (Some(b.to_vec()), (n as i64 * 8) / elem_bits.max(1))
                 }
                 _ => (
                     None,
@@ -627,7 +629,10 @@ fn expand_eltwise_rewrite(
     ) && rw.ctx.op(op).name.dialect.as_str() == "IE";
     if is_add_like {
         for (idx, &c) in const_inputs.iter().enumerate() {
-            let Some(Attribute::Bytes(unpadded)) = rw.ctx.get_attr(c, "unpadded_content_bytes")
+            let Some(unpadded) = rw
+                .ctx
+                .get_attr(c, "unpadded_content_bytes")
+                .and_then(|a| a.as_byte_slice())
             else {
                 // a const without the expand-fold marker and with a
                 // base count of 1 (the init gate's splat/broadcast

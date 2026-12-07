@@ -302,9 +302,11 @@ pub fn f32_to_f16_bits(v: f32) -> u16 {
 /// Const::ContentAttr::isSplat — all elements bit-equal (read off the
 /// content_bytes window + the result type).
 fn is_splat(ctx: &IrContext, op: OpId) -> Option<bool> {
-    let bytes = match ctx.get_attr(op, "content_bytes") {
-        Some(Attribute::Bytes(b)) => b,
-        _ => return None,
+    let Some(bytes) = ctx
+        .get_attr(op, "content_bytes")
+        .and_then(|a| a.as_byte_slice())
+    else {
+        return None;
     };
     let ty = &ctx.value(ctx.op(op).results[0]).ty;
     let elem_size = (ty.elem_type.bit_width() as usize + 7) / 8;
@@ -320,9 +322,11 @@ fn is_splat(ctx: &IrContext, op: OpId) -> Option<bool> {
 
 /// The f32 splat value of a const (little-endian f32 window).
 fn splat_f32(ctx: &IrContext, op: OpId) -> Option<f32> {
-    let bytes = match ctx.get_attr(op, "content_bytes") {
-        Some(Attribute::Bytes(b)) => b,
-        _ => return None,
+    let Some(bytes) = ctx
+        .get_attr(op, "content_bytes")
+        .and_then(|a| a.as_byte_slice())
+    else {
+        return None;
     };
     if bytes.len() < 4 {
         return None;
@@ -400,9 +404,11 @@ impl Pass for ConvertPrecisionToFPPass {
                 // clampF16 (:57-62): the splat fast path — clamp only
                 // when the f16 conversion overflows to ±inf (isinf; NaN
                 // is not inf)
-                let bytes = match module.get_attr(op, "content_bytes") {
-                    Some(Attribute::Bytes(b)) => b.clone(),
-                    _ => continue,
+                let Some(bytes) = module
+                    .get_attr(op, "content_bytes")
+                    .and_then(|a| a.as_byte_arc())
+                else {
+                    continue;
                 };
                 let (v, is_f64): (f64, bool) = match (elem, bytes.len()) {
                     (ElemType::F32, 4) => (
@@ -663,9 +669,11 @@ fn exponent_splat_val(ctx: &IrContext, power: OpId) -> Option<f64> {
     if ctx.op(def).name != OpName::new("const", "Declare") {
         return None;
     }
-    let bytes = match ctx.get_attr(def, "content_bytes") {
-        Some(Attribute::Bytes(b)) => b,
-        _ => return None,
+    let Some(bytes) = ctx
+        .get_attr(def, "content_bytes")
+        .and_then(|a| a.as_byte_slice())
+    else {
+        return None;
     };
     let ty = &ctx.value(exp_val).ty;
     let elems = ty.shape.total_size().ok()?;
@@ -710,7 +718,10 @@ fn insert_epsilon_clamp(
             if let Some(&zv) = zeros_op {
                 if let Some(zd) = module.defining_op(zv) {
                     if module.op(zd).name == OpName::new("const", "Declare") {
-                        if let Some(Attribute::Bytes(b)) = module.get_attr(zd, "content_bytes") {
+                        if let Some(b) = module
+                            .get_attr(zd, "content_bytes")
+                            .and_then(|a| a.as_byte_slice())
+                        {
                             if !b.is_empty() && b.iter().all(|&x| x == 0) {
                                 return Ok(());
                             }

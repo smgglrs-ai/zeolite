@@ -290,7 +290,10 @@ impl RewritePattern for ConvertDynamicDequantizeToFakeQuantize {
                 .get_attr(base, "content_bytes")
                 .or_else(|| rw.ctx.get_attr(base, "content"))
             {
-                Some(Attribute::Bytes(b)) => b.to_vec(),
+                Some(a) => match a.as_byte_slice() {
+                    Some(b) => b.to_vec(),
+                    None => return Err("weights const without a content window".to_string()),
+                },
                 _ => return Err("weights const without a content window".to_string()),
             };
             let storage = crate::vpux::dialect::ie::storage_elem_of(rw.ctx, base)

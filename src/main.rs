@@ -2410,9 +2410,9 @@ fn main() {
                         let od = ctx.op(op);
                         let mut op_bytes = 0usize;
                         for a in od.attrs.values() {
-                            if let zeolite::vpux::ir::Attribute::Bytes(b) = a {
+                            if let Some(l) = a.byte_len() {
                                 n_win += 1;
-                                op_bytes += b.len();
+                                op_bytes += l;
                             }
                         }
                         if op_bytes > 0 {

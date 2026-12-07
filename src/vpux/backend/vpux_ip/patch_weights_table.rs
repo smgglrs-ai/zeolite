@@ -304,11 +304,23 @@ fn patch_task(ctx: &mut IrContext, task: OpId) -> Result<(), PassError> {
         .unwrap_or(WEIGHT_SET_BYTE_ALIGNMENT);
 
     // the original table words (the const's byte window)
-    let orig = match ctx
+    let mut window = match ctx
         .get_attr(table_const, "content_bytes")
         .or_else(|| ctx.get_attr(table_const, "content"))
     {
-        Some(Attribute::Bytes(b)) => b.to_vec(),
+        Some(a) => match a.as_byte_slice() {
+            Some(b) => b.to_vec(),
+            None => {
+                return Err(PassError {
+                    pass: PASS,
+                    message: format!(
+                        "{PASS}: the weights-table const at '{:?}' carries no materialized \
+                         content bytes",
+                        ctx.op(table_const).loc
+                    ),
+                })
+            }
+        },
         _ => {
             return Err(PassError {
                 pass: PASS,
@@ -324,7 +336,6 @@ fn patch_task(ctx: &mut IrContext, task: OpId) -> Result<(), PassError> {
     // patches the TABLE WINDOW in place on the single byte copy —
     // the old form materialized the whole fused window twice more
     // (the full i32 words Vec + its clone) per task
-    let mut window = orig;
     let rd = |v: &[u8], i: usize| -> i32 {
         i32::from_le_bytes([v[i * 4], v[i * 4 + 1], v[i * 4 + 2], v[i * 4 + 3]])
     };

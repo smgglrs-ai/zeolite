@@ -170,9 +170,9 @@ fn handle_negative_indices(
         return indices;
     }
     let content: Option<Vec<u8>> = match ctx.get_attr(decl, "content_bytes") {
-        Some(crate::vpux::ir::Attribute::Bytes(b)) => Some(b.to_vec()),
+        Some(a) => a.as_byte_slice().map(|b| b.to_vec()),
         _ => match ctx.get_attr(decl, "content") {
-            Some(crate::vpux::ir::Attribute::Bytes(b)) => Some(b.to_vec()),
+            Some(a) => a.as_byte_slice().map(|b| b.to_vec()),
             _ => None,
         },
     };
@@ -437,9 +437,9 @@ fn const_decl_content(ctx: &IrContext, input: ValueId) -> Option<(OpId, Vec<u8>)
         return None;
     }
     let bytes = match ctx.get_attr(decl, "content_bytes") {
-        Some(crate::vpux::ir::Attribute::Bytes(b)) => b.clone(),
+        Some(a) => a.as_byte_arc()?,
         _ => match ctx.get_attr(decl, "content") {
-            Some(crate::vpux::ir::Attribute::Bytes(b)) => b.clone(),
+            Some(a) => a.as_byte_arc()?,
             _ => return None,
         },
     };
@@ -673,9 +673,10 @@ impl RewritePattern for ExpandIndices {
         let indices = ctx.op(op).operands[1];
         if let Some(decl) = ctx.defining_op(indices) {
             if ctx.op(decl).name == OpName::new("const", "Declare") {
-                if let Some(crate::vpux::ir::Attribute::Bytes(b)) = ctx
+                if let Some(b) = ctx
                     .get_attr(decl, "content_bytes")
                     .or_else(|| ctx.get_attr(decl, "content"))
+                    .and_then(|a| a.as_byte_slice())
                 {
                     if b.chunks_exact(4)
                         .any(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]) < 0)
@@ -1345,7 +1346,8 @@ mod tests {
             ElemType::I64
         );
         match ctx.get_attr(folded, "content_bytes") {
-            Some(crate::vpux::ir::Attribute::Bytes(b)) => {
+            Some(a) => {
+                let b = a.as_byte_slice().unwrap();
                 assert_eq!(b.len(), 1152 * 8);
                 assert_eq!(i64::from_le_bytes(b[0..8].try_into().unwrap()), 0);
                 assert_eq!(i64::from_le_bytes(b[8..16].try_into().unwrap()), 1);

@@ -74,10 +74,7 @@ pub(crate) fn read_const_as_doubles(
     ]
     .into_iter()
     .flatten()
-    .find_map(|a| match a {
-        Attribute::Bytes(b) => Some(b.clone()),
-        _ => None,
-    });
+    .find_map(crate::vpux::ir::Attribute::as_byte_arc);
     let bytes = match bytes {
         Some(b) => b,
         None => return Ok(None),
@@ -149,10 +146,7 @@ pub(crate) fn read_const_as_u64(ctx: &IrContext, v: ValueId) -> Result<Option<Ve
     ]
     .into_iter()
     .flatten()
-    .find_map(|a| match a {
-        Attribute::Bytes(b) => Some(b.clone()),
-        _ => None,
-    });
+    .find_map(crate::vpux::ir::Attribute::as_byte_arc);
     let bytes = match bytes {
         Some(b) => b,
         None => return Ok(None),

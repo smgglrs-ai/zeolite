@@ -1006,7 +1006,7 @@ fn bufferize_split(ctx: &mut IrContext, op: OpId) -> Result<(), PassError> {
                 ),
             })?;
             let content: Option<Vec<u8>> = match ctx.get_attr(def, "content_bytes") {
-                Some(crate::vpux::ir::Attribute::Bytes(b)) => Some(b.to_vec()),
+                Some(a) => a.as_byte_slice().map(|b| b.to_vec()),
                 _ => None,
             };
             match content.as_deref() {
