@@ -19,20 +19,22 @@
 //!   Multiply forms;
 //! - getSqrtAndDivideOps (:156-188) — the ReLU skip, the Sqrt→Divide
 //!   (1/sqrt) and the Power(-0.5) forms;
-//! - getEpsilon (:204-289) — the Clamp and the Add/Maximum const-splat
-//!   arms (the LLM's `Constant_74402` [1,1,1] f32 eps);
+//! - getEpsilon (:204-289) — the Clamp, Add/Maximum const-splat, the
+//!   Select (Equal+Select) and the Multiply(Cst_Scale)+Add arms;
+//! - isReduceSumPattern (:350-633) — the ReduceSum-based normalization
+//!   form: the gamma-scale/eps-sum algebra (toSumEpsMode :325-334),
+//!   the FakeQuantize/DynamicDequantize dequant skip (:461-471), the
+//!   DivideOp+AffineReshape in/out-reshape arm (:547-571), and the
+//!   scale-Multiply folding (splat / non-splat vector / non-const
+//!   gamma, :577-626);
+//! - getValidatedGamma (:652-712) incl. the trailing-broadcast arm;
+//! - getTransposeRMSNormInfo (:808-907) + the Transpose-arm rewrite
+//!   (:1092-1114) — the pre-normalization Transpose (and the optional
+//!   AffineReshape over it), with getGammaInfo (:765-784);
 //! - the main safeRunOnFunc walk (:944-1191): the reciprocal-Divide
 //!   path with the optional trailing gamma Multiply (Multiply_1) and
 //!   the Convert-wrapped gamma variant (:1149-1161), the default-gamma
-//!   `matchPatternEndsWithDivideOp` arm (:1079-1090), and
-//!   getValidatedGamma (:652-712) incl. the trailing-broadcast arm.
-//!
-//! LOUD on reach (recorded gaps, the no-silent-skip rule): the
-//! ReduceSum pattern (isReduceSumPattern :350-633 — needs the
-//! gamma-scale/eps-sum algebra), the TransposeRMSNormInfo arm
-//! (:808-907 — the pre-normalization Transpose), the Select/Equal and
-//! Multiply+Add epsilon arms (:230-287), and the Clamp epsilon arm's
-//! f16-max bound is translated (type::float16 max = 65504).
+//!   `matchPatternEndsWithDivideOp` arm (:1079-1090).
 
 use crate::vpux::dialect::ie::append_loc_str;
 use crate::vpux::ir::types::{DimsOrder, ElemType, MemoryKind, NdType, Shape};
@@ -55,7 +57,15 @@ const MAXIMUM: fn() -> OpName = || OpName::new("IE", "Maximum");
 const SELECT: fn() -> OpName = || OpName::new("IE", "Select");
 const EQUAL: fn() -> OpName = || OpName::new("IE", "Equal");
 const RESHAPE: fn() -> OpName = || OpName::new("IE", "Reshape");
+const TRANSPOSE: fn() -> OpName = || OpName::new("IE", "Transpose");
 const RMS: fn() -> OpName = || OpName::new("IE", "RMS");
+const FAKE_QUANTIZE: fn() -> OpName = || OpName::new("IE", "FakeQuantize");
+const DYNAMIC_DEQUANTIZE: fn() -> OpName = || OpName::new("IE", "DynamicDequantize");
+
+/// std::numeric_limits<type::float16>::smallest_mixed_precision_eps
+/// (vpux_utils float16.hpp:243: 0.000000001f) — the default epsilon,
+/// carried exactly as the f32 the reference widens into its double.
+const SMALLEST_MIXED_PRECISION_EPS: f64 = 1e-9f32 as f64;
 
 /// vpux::isFloatEqual (utils/core/numeric.hpp:56-58).
 fn is_float_equal(a: f64, b: f64) -> bool {
@@ -231,32 +241,24 @@ fn get_sqrt_and_divide_ops(ctx: &IrContext, op: OpId) -> Result<Option<OpId>, St
 }
 
 /// getEpsilon (:204-289) — the epsilon value carried by the
-/// prevent-div-by-zero op. Translated: the Clamp single-sided arm and
-/// the Add/Maximum const-splat arm (the LLM's own form). The Select
-/// (Equal+Select) and Multiply(+Add) arms are loud (not translated).
+/// prevent-div-by-zero op. All four arms translated: the Clamp
+/// single-sided arm, the Add/Maximum const-splat arm, the Select
+/// (Equal+Select) arm (:230-259) and the Multiply(Cst_Scale)+Add arm
+/// (:260-287). Every arm returns an exactly-f32-widened value (the
+/// reference's `float` return widened into the `double` epsilon).
 fn get_epsilon(ctx: &IrContext, op: OpId) -> Result<Option<f64>, String> {
     if is_a(ctx, op, CLAMP()) {
         // :205-216 — single-sided with positive low end: the f16 max
         // bound (0.9 * 65504) and min >= 0.
-        let min = ctx
-            .get_attr(op, "min")
-            .and_then(|a| match a {
-                Attribute::Float(f) => Some(*f),
-                _ => None,
-            })
+        let min = attr_f64(ctx, op, "min")
             .ok_or_else(|| "FuseRMSNorm: Clamp without a float min attr".to_string())?;
-        let max = ctx
-            .get_attr(op, "max")
-            .and_then(|a| match a {
-                Attribute::Float(f) => Some(*f),
-                _ => None,
-            })
+        let max = attr_f64(ctx, op, "max")
             .ok_or_else(|| "FuseRMSNorm: Clamp without a float max attr".to_string())?;
         let almost_max = 0.9 * 65504.0;
         if max < almost_max || min < 0.0 {
             return Ok(None);
         }
-        return Ok(Some(min));
+        return Ok(Some(min as f32 as f64));
     }
     if is_a(ctx, op, ADD()) || is_a(ctx, op, MAXIMUM()) {
         // :217-229 — one operand is a splat const
@@ -269,16 +271,127 @@ fn get_epsilon(ctx: &IrContext, op: OpId) -> Result<Option<f64>, String> {
         }
         return Ok(None);
     }
-    if is_a(ctx, op, SELECT()) || is_a(ctx, op, MULTIPLY()) {
-        return Err(format!(
-            "FuseRMSNorm at '{}': the {} epsilon arm (fuse_rms_norm.cpp:{}-{}) is not translated",
-            loc_of(ctx, op),
-            name_str(ctx, op),
-            if is_a(ctx, op, SELECT()) { 230 } else { 260 },
-            if is_a(ctx, op, SELECT()) { 259 } else { 287 }
-        ));
+    if is_a(ctx, op, SELECT()) {
+        // :230-259 — Select(Equal(x, 0), epsilon, x): the condition is
+        // an Equal, "then" is the epsilon const, "else" is the
+        // ReduceMean/ReduceSum output.
+        let ops = ctx.op(op).operands.clone();
+        let Some(equal) = ctx.defining_op(ops[0]).filter(|&d| is_a(ctx, d, EQUAL())) else {
+            return Ok(None);
+        };
+        debug_assert!(is_a(ctx, equal, EQUAL()));
+        let Some(eps_const) = ctx.defining_op(ops[1]) else {
+            return Ok(None);
+        };
+        if !is_a(ctx, eps_const, OpName::new("const", "Declare")) {
+            return Ok(None);
+        }
+        let else_defines_reduce = ctx
+            .defining_op(ops[2])
+            .map(|d| is_a(ctx, d, REDUCE_MEAN()) || is_a(ctx, d, REDUCE_SUM()))
+            .unwrap_or(false);
+        if !else_defines_reduce {
+            return Ok(None);
+        }
+        return Ok(const_splat_f32(ctx, eps_const).map(|v| v as f64));
+    }
+    if is_a(ctx, op, MULTIPLY()) {
+        // :260-287 — Multiply(Cst_Scale) with an Add user carrying the
+        // epsilon const: eps / scale.
+        if !has_one_use(ctx, ctx.op(op).results[0]) {
+            return Ok(None);
+        }
+        let Some(multiply_const) = get_multiply_const_operand(ctx, op) else {
+            return Ok(None);
+        };
+        let Some(scale) = const_splat_f32(ctx, multiply_const) else {
+            return Ok(None);
+        };
+        let Some(user) = first_user(ctx, ctx.op(op).results[0]) else {
+            return Ok(None);
+        };
+        if !is_a(ctx, user, ADD()) {
+            return Ok(None);
+        }
+        for &operand in &ctx.op(user).operands {
+            if let Some(def) = ctx.defining_op(operand) {
+                if let Some(v) = const_splat_f32(ctx, def) {
+                    return Ok(Some((v / scale) as f64));
+                }
+            }
+        }
+        return Ok(None);
     }
     Ok(None)
+}
+
+/// A float-typed op attr in either substrate form: the parsed
+/// `Attribute::Float` or the lit parser's opaque `x : f64`/`x : f32`
+/// text (the generic attr-dict parse keeps undecorated floats opaque).
+fn attr_f64(ctx: &IrContext, op: OpId, key: &str) -> Option<f64> {
+    match ctx.get_attr(op, key) {
+        Some(Attribute::Float(f)) => Some(*f),
+        Some(Attribute::Opaque(text)) => {
+            let num = text
+                .trim()
+                .strip_suffix(": f64")
+                .or_else(|| text.trim().strip_suffix(": f32"))?
+                .trim();
+            num.parse::<f64>().ok()
+        }
+        _ => None,
+    }
+}
+
+/// getMultiplyConstOperand (:107-111): the const.Declare operand of a
+/// two-input op (operand 0 preferred).
+fn get_multiply_const_operand(ctx: &IrContext, op: OpId) -> Option<OpId> {
+    let ops = ctx.op(op).operands.clone();
+    for v in ops {
+        if let Some(def) = ctx.defining_op(v) {
+            if is_a(ctx, def, OpName::new("const", "Declare")) {
+                return Some(def);
+            }
+        }
+    }
+    None
+}
+
+/// getMultiplyScale (:291-308): a single-use Multiply with a splat
+/// const operand — the splat value.
+fn get_multiply_scale(ctx: &IrContext, op: OpId) -> Option<f32> {
+    if !is_a(ctx, op, MULTIPLY()) || !has_one_use(ctx, ctx.op(op).results[0]) {
+        return None;
+    }
+    let const_op = get_multiply_const_operand(ctx, op)?;
+    const_splat_f32(ctx, const_op)
+}
+
+/// A const.Declare's full f32 element vector (Content::getValues
+/// over the materialized window).
+fn const_f32_values(ctx: &IrContext, op: OpId) -> Option<Vec<f32>> {
+    let bytes = crate::vpux::dialect::ie::const_bytes_at_type(ctx, op)?;
+    let ty = &ctx.value(ctx.op(op).results[0]).ty;
+    let n = ty.shape.total_size().ok()? as usize;
+    if n == 0 || bytes.len() < n * 4 {
+        return None;
+    }
+    Some(
+        (0..n)
+            .map(|i| f32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap()))
+            .collect(),
+    )
+}
+
+/// toSumEpsMode (:325-334): the RMS kernel's "_SUM" variants skip the
+/// divide-by-N (rsqrt(Sum(x^2)+eps)) — what the ReduceSum pattern
+/// needs, since its gamma and eps are not pre-scaled by N.
+fn to_sum_eps_mode(mode: &str) -> &'static str {
+    match mode {
+        "MAX" => "MAX_SUM",
+        "CONDITIONAL_EPS" => "CONDITIONAL_EPS_SUM",
+        _ => "ADD_SUM",
+    }
 }
 
 /// getEpsModeFromOp (:311-319).
@@ -396,6 +509,7 @@ fn create_const_f32(
         MemoryKind::DDR,
     );
     let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let base_ty_text = crate::vpux::lit::mlir::print_type(&ty);
     let op = create_op_at(
         ctx,
         OpName::new("const", "Declare"),
@@ -405,12 +519,19 @@ fn create_const_f32(
         pos,
     );
     let n_bytes = bytes.len();
-    ctx.set_attr(op, "content_bytes", Attribute::Bytes(bytes.into()));
-    ctx.set_attr(
-        op,
-        "content",
-        Attribute::Opaque(format!("Content({n_bytes} bytes)")),
-    );
+    // ONE Arc, two attr references (the parser's form) — and the
+    // byte-valued `content` gives the const STRUCTURAL identity
+    // (ContentAttr::get(DenseElementsAttr), what Const::createConst
+    // builds): OperationFolder's constant CSE merges two identical
+    // pass-created gammas exactly as the reference's canonicalize
+    // does (GreedyPatternRewriteDriver.cpp:843-866)
+    let shared: std::sync::Arc<[u8]> = bytes.into();
+    ctx.set_attr(op, "content_bytes", Attribute::Bytes(shared.clone()));
+    ctx.set_attr(op, "content", Attribute::Bytes(shared));
+    let _ = n_bytes;
+    // print fidelity (the reference's Const::createConst prints the
+    // base type + transform list): this const IS its own base
+    ctx.set_attr(op, "lit_base_type", Attribute::Opaque(base_ty_text));
     ctx.op(op).results[0]
 }
 
@@ -595,9 +716,600 @@ fn get_validated_gamma(
         Some(append_loc_str(&loc_of(ctx, multiply), "gamma_broadcast")),
         pos,
     );
+    // the substrate reads the MATERIALIZED window; the reference's
+    // print keeps the fold SYMBOLIC (`transformContentAttr().broadcast(
+    // Dim, inputWidth)`, const/attributes/broadcast.cpp) — base shape
+    // + window + the #const.Broadcast transform carry the print form
     ctx.set_attr(op, "content_bytes", Attribute::Bytes(broadcast.into()));
+    ctx.set_attr(op, "lit_base_bytes", Attribute::Bytes(bytes.into()));
+    ctx.set_attr(
+        op,
+        "lit_base_type",
+        Attribute::Opaque(format!(
+            "tensor<{}x{}>",
+            gamma_shape
+                .iter()
+                .map(|d| d.to_string())
+                .collect::<Vec<_>>()
+                .join("x"),
+            crate::vpux::lit::mlir::print_elem_spelling(ctx.value(gamma).ty.elem_type)
+        )),
+    );
+    ctx.set_attr(
+        op,
+        "lit_transforms",
+        Attribute::Opaque(format!(
+            "[#const.Broadcast<{} : i64, {} : i64>]",
+            gamma_shape.len() as i64 - 1,
+            input_width
+        )),
+    );
     crate::vpux::dialect::ie::propagate_storage_elem(ctx, op, gamma_const);
     Ok(Some(ctx.op(op).results[0]))
+}
+
+/// isReduceSumPattern (:350-633) — the ReduceSum-based normalization
+/// form. The RMS kernel's "_SUM" eps modes skip the divide-by-N, so
+/// gamma carries the scale algebra directly: a trailing
+/// Multiply(Cst_Scale) folds into gamma as Cst_Scale/sqrt(N) (or the
+/// plain 1/sqrt(N) when absent); a 1/N scale that already computes
+/// the mean keeps the STANDARD modes with eps pre-divided by N.
+fn is_reduce_sum_pattern(ctx: &mut IrContext, power: OpId, reduce_sum: OpId) -> Result<(), String> {
+    // (:359-378) — 1 user, or exactly the Equal+Select pair
+    let rs_result = ctx.op(reduce_sum).results[0];
+    let users = users_of(ctx, rs_result);
+    if users.len() > 2 {
+        return Ok(());
+    }
+    let has_equal = users.iter().any(|&u| is_a(ctx, u, EQUAL()));
+    let has_select = users.iter().any(|&u| is_a(ctx, u, SELECT()));
+    if users.len() == 2 && !(has_equal && has_select) {
+        return Ok(());
+    }
+    if users.is_empty() {
+        return Ok(());
+    }
+
+    let power_input = ctx.op(power).operands[0];
+    let power_input_shape = shape_of(ctx, power_input);
+    let mut epsilon: f64 = SMALLEST_MIXED_PRECISION_EPS;
+    let mut eps_mode = "ADD";
+    let mut divide_op: Option<OpId> = None;
+    let mut multiply_scale: Option<f32> = None;
+
+    // (:388-396) — findReduceSumUser: prefer Select over Equal
+    let reduce_sum_user = users
+        .iter()
+        .copied()
+        .find(|&u| is_a(ctx, u, SELECT()))
+        .unwrap_or(users[0]);
+
+    // (:399) — both Sqrt->Divide and Power(-0.5) forms
+    divide_op = get_sqrt_and_divide_ops(ctx, reduce_sum_user)?;
+
+    // (:402-431) — tryGetSqrtAndDivideOps: through the epsilon op
+    // (with dim-expansion skips), then through one more Add
+    fn try_get_sqrt_and_divide(
+        ctx: &IrContext,
+        op: OpId,
+        divide_op: &mut Option<OpId>,
+    ) -> Result<bool, String> {
+        let Some(mut next) = first_user(ctx, ctx.op(op).results[0]) else {
+            return Ok(false);
+        };
+        if is_dim_expansion_op(ctx, next) {
+            if !has_one_use(ctx, ctx.op(next).results[0]) {
+                return Ok(false);
+            }
+            let Some(n) = first_user(ctx, ctx.op(next).results[0]) else {
+                return Ok(false);
+            };
+            next = n;
+        }
+        *divide_op = get_sqrt_and_divide_ops(ctx, next)?;
+        if divide_op.is_none() {
+            if !is_a(ctx, next, ADD()) || !has_one_use(ctx, ctx.op(next).results[0]) {
+                return Ok(false);
+            }
+            let Some(mut n2) = first_user(ctx, ctx.op(next).results[0]) else {
+                return Ok(false);
+            };
+            if is_dim_expansion_op(ctx, n2) {
+                if !has_one_use(ctx, ctx.op(n2).results[0]) {
+                    return Ok(false);
+                }
+                let Some(n3) = first_user(ctx, ctx.op(n2).results[0]) else {
+                    return Ok(false);
+                };
+                n2 = n3;
+            }
+            *divide_op = get_sqrt_and_divide_ops(ctx, n2)?;
+            return Ok(divide_op.is_some());
+        }
+        Ok(true)
+    }
+
+    if divide_op.is_none() {
+        let prevent = reduce_sum_user;
+        if !has_one_use(ctx, ctx.op(prevent).results[0]) {
+            return Ok(());
+        }
+        let Some(e) = get_epsilon(ctx, prevent)? else {
+            return Ok(());
+        };
+        epsilon = e;
+        eps_mode = get_eps_mode_from_op(ctx, prevent);
+        if is_a(ctx, prevent, MULTIPLY()) {
+            let Some(s) = get_multiply_scale(ctx, prevent) else {
+                return Ok(());
+            };
+            multiply_scale = Some(s);
+        }
+        if !try_get_sqrt_and_divide(ctx, prevent, &mut divide_op)? {
+            return Ok(());
+        }
+    }
+    let Some(divide) = divide_op else {
+        return Ok(());
+    };
+
+    // (:461-480) — skipDequantOpIfPresent / skipReshapeIfPresent
+    let skip_dequant = |ctx: &IrContext, op: OpId| -> Option<OpId> {
+        if !is_a(ctx, op, FAKE_QUANTIZE()) && !is_a(ctx, op, DYNAMIC_DEQUANTIZE()) {
+            return Some(op);
+        }
+        if !has_one_use(ctx, ctx.op(op).results[0]) {
+            return None;
+        }
+        let u = first_user(ctx, ctx.op(op).results[0])?;
+        if is_a(ctx, u, MULTIPLY()) && get_multiply_const_operand(ctx, u).is_some() {
+            Some(u)
+        } else {
+            None
+        }
+    };
+    let skip_reshape = |ctx: &IrContext, op: OpId| -> Option<OpId> {
+        if !is_a(ctx, op, AFFINE_RESHAPE()) {
+            return Some(op);
+        }
+        if !has_one_use(ctx, ctx.op(op).results[0]) {
+            return None;
+        }
+        first_user(ctx, ctx.op(op).results[0])
+    };
+
+    // (:482-503) — the reduced size + the gamma/eps algebra
+    let axes: Vec<i64> = ctx
+        .get_attr(reduce_sum, "axes_value")
+        .or_else(|| ctx.get_attr(reduce_sum, "axes"))
+        .and_then(|a| a.as_int_array())
+        .map(|a| a.to_vec())
+        .unwrap_or_default();
+    let rs_input = ctx.op(reduce_sum).operands[0];
+    let rs_input_shape = shape_of(ctx, rs_input);
+    let Some(reduce_size) = get_reduced_size(&axes, &rs_input_shape) else {
+        return Ok(());
+    };
+    let computes_mean = multiply_scale
+        .map(|s| is_float_equal((s * reduce_size as f32) as f64, 1.0))
+        .unwrap_or(false);
+    let (gamma_scale, epsilon_value, eps_mode_value) = if computes_mean {
+        (
+            1.0f32,
+            (epsilon * multiply_scale.unwrap() as f64) as f32,
+            eps_mode,
+        )
+    } else {
+        (
+            multiply_scale.unwrap_or(1.0).sqrt(),
+            epsilon as f32,
+            to_sum_eps_mode(eps_mode),
+        )
+    };
+
+    // (:507-538) — opBeforeScale: the Divide's 1/sqrt form (first
+    // input the splat-1 const) and the Power(-0.5) form both continue
+    // through their self-normalize Multiply (past one AffineReshape)
+    let mut op_before_scale = divide;
+    if is_a(ctx, divide, DIVIDE()) {
+        if let Some(def) = ctx.defining_op(ctx.op(divide).operands[0]) {
+            if is_a(ctx, def, OpName::new("const", "Declare")) {
+                if let Some(v) = const_splat_f32(ctx, def) {
+                    if v as i64 == 1 {
+                        if !has_one_use(ctx, ctx.op(divide).results[0]) {
+                            return Ok(());
+                        }
+                        let Some(u) = first_user(ctx, ctx.op(divide).results[0]) else {
+                            return Ok(());
+                        };
+                        let Some(sk) = skip_reshape(ctx, u) else {
+                            return Ok(());
+                        };
+                        if !is_a(ctx, sk, MULTIPLY()) {
+                            return Ok(());
+                        }
+                        op_before_scale = sk;
+                    }
+                }
+            }
+        }
+    } else if is_a(ctx, divide, POWER()) {
+        if !has_one_use(ctx, ctx.op(divide).results[0]) {
+            return Ok(());
+        }
+        let Some(u) = first_user(ctx, ctx.op(divide).results[0]) else {
+            return Ok(());
+        };
+        let Some(sk) = skip_reshape(ctx, u) else {
+            return Ok(());
+        };
+        if !is_a(ctx, sk, MULTIPLY()) {
+            return Ok(());
+        }
+        op_before_scale = sk;
+    }
+    if ctx.op(op_before_scale).operands[0] != power_input
+        && ctx.op(op_before_scale).operands[1] != power_input
+    {
+        return Ok(());
+    }
+
+    // (:542-545) — the trailing scale Multiply (past a dequant op)
+    let scale_multiply_op: Option<OpId> = if has_one_use(ctx, ctx.op(op_before_scale).results[0]) {
+        match first_user(ctx, ctx.op(op_before_scale).results[0]) {
+            Some(u) => match skip_dequant(ctx, u) {
+                Some(m) if is_a(ctx, m, MULTIPLY()) => Some(m),
+                _ => None,
+            },
+            None => None,
+        }
+    } else {
+        None
+    };
+
+    // (:547-571) — the "DivideOp + AffineReshape" arm: the Divide's
+    // user is an AffineReshape (keep_dims=false form) — reshape the
+    // input to [1,1,N,C], RMS, reshape back
+    if has_one_use(ctx, ctx.op(divide).results[0]) {
+        if let Some(u) = first_user(ctx, ctx.op(divide).results[0]) {
+            if is_a(ctx, u, AFFINE_RESHAPE()) && scale_multiply_op.is_none() {
+                let pos = InsertPos::Before(op_before_scale);
+                let gamma = create_gamma_splat(
+                    ctx,
+                    pos,
+                    &loc_of(ctx, op_before_scale),
+                    reduce_size,
+                    gamma_scale as f64,
+                )?;
+                let rs_out_shape = shape_of(ctx, rs_result);
+                let new_in_shape = vec![1, 1, *rs_out_shape.last().unwrap(), reduce_size];
+                let in_ty = NdType::new(
+                    Shape(new_in_shape.clone()),
+                    DimsOrder::from_num_dims(4),
+                    ty_of(ctx, power_input).elem_type,
+                    MemoryKind::DDR,
+                );
+                let rms_out_ty = in_ty.clone();
+                let in_reshape = create_op_at(
+                    ctx,
+                    RESHAPE(),
+                    vec![power_input],
+                    vec![in_ty],
+                    Some(append_loc_str(&loc_of(ctx, power), "in_reshape")),
+                    pos,
+                );
+                ctx.set_attr(in_reshape, "shape", Attribute::IntArray(new_in_shape));
+                let in_reshape_res = ctx.op(in_reshape).results[0];
+                let rms = create_op_at(
+                    ctx,
+                    RMS(),
+                    vec![in_reshape_res, gamma],
+                    vec![rms_out_ty],
+                    Some(append_loc_str(&loc_of(ctx, power), "rms")),
+                    pos,
+                );
+                ctx.set_attr(rms, "eps", Attribute::Float(epsilon_value as f64));
+                ctx.set_attr(
+                    rms,
+                    "eps_mode",
+                    Attribute::Opaque(format!("#IE.eps_mode<{eps_mode_value}>")),
+                );
+                let out_ty = ty_of(ctx, power_input);
+                let out_reshape = create_op_at(
+                    ctx,
+                    RESHAPE(),
+                    vec![ctx.op(rms).results[0]],
+                    vec![out_ty],
+                    Some(append_loc_str(&loc_of(ctx, power), "out_reshape")),
+                    pos,
+                );
+                ctx.set_attr(
+                    out_reshape,
+                    "shape",
+                    Attribute::IntArray(power_input_shape.clone()),
+                );
+                let old = ctx.op(op_before_scale).results[0];
+                let new = ctx.op(out_reshape).results[0];
+                ctx.replace_all_uses_with(old, new);
+                return Ok(());
+            }
+        }
+    }
+
+    // (:573-575) — the scale-folding arms need a single reduce axis
+    if axes.len() > 1 {
+        return Ok(());
+    }
+
+    // (:577-626) — fold the scale Multiply into gamma
+    let mut replace_op = op_before_scale;
+    let mut scaled_values: Vec<f32> = Vec::new();
+    let mut non_const_gamma: Option<ValueId> = None;
+    let mut gamma_scale = gamma_scale;
+    if let Some(sm) = scale_multiply_op {
+        if let Some(const_op) = get_multiply_const_operand(ctx, sm) {
+            let values = const_f32_values(ctx, const_op).unwrap_or_default();
+            let splat = const_splat_f32(ctx, const_op);
+            let match_splat = splat.map(|v| v != 0.0).unwrap_or(false);
+            let n_elems = shape_of(ctx, ctx.op(const_op).results[0])
+                .iter()
+                .product::<i64>();
+            let match_vec = !match_splat && gamma_scale != 0.0 && n_elems == reduce_size;
+            if match_splat || match_vec {
+                if match_splat {
+                    gamma_scale /= splat.unwrap();
+                } else {
+                    // :590-594 — non-splat vector gamma: each element
+                    // scaled by 1/gammaScale
+                    scaled_values = values.iter().map(|v| v / gamma_scale).collect();
+                }
+                replace_op = sm;
+            }
+        } else if is_float_equal(gamma_scale as f64, 1.0) {
+            // :600-621 — a non-constant gamma fuses when the selected
+            // mode needs no gamma correction
+            let ops = ctx.op(sm).operands.clone();
+            let candidate = if ops[0] == ctx.op(op_before_scale).results[0] {
+                ops[1]
+            } else {
+                ops[0]
+            };
+            let gamma_shape = shape_of(ctx, candidate);
+            let non_one = non_one_dims(&gamma_shape);
+            let is_trailing_vector = !gamma_shape.is_empty()
+                && gamma_shape.len() <= power_input_shape.len()
+                && non_one.len() <= 1
+                && (non_one.is_empty() || non_one[non_one.len() - 1] == gamma_shape.len() - 1);
+            let elem_ok = ctx.value(candidate).ty.elem_type == ty_of(ctx, power_input).elem_type;
+            if is_trailing_vector && *gamma_shape.last().unwrap() == reduce_size && elem_ok {
+                non_const_gamma = Some(candidate);
+                replace_op = sm;
+            }
+        }
+    }
+
+    // (:624-632) — the RMS replaces the pattern endpoint
+    let pos = InsertPos::Before(replace_op);
+    let gamma = if let Some(g) = non_const_gamma {
+        g
+    } else if !scaled_values.is_empty() {
+        create_const_f32(
+            ctx,
+            pos,
+            &append_loc_str(&loc_of(ctx, replace_op), "const"),
+            vec![reduce_size],
+            &scaled_values,
+        )
+    } else {
+        create_gamma_splat(
+            ctx,
+            pos,
+            &loc_of(ctx, replace_op),
+            reduce_size,
+            gamma_scale as f64,
+        )?
+    };
+    let out_ty = ty_of(ctx, power_input);
+    let rms = create_op_at(
+        ctx,
+        RMS(),
+        vec![power_input, gamma],
+        vec![out_ty],
+        Some(append_loc_str(&loc_of(ctx, power), "rms")),
+        pos,
+    );
+    ctx.set_attr(rms, "eps", Attribute::Float(epsilon_value as f64));
+    ctx.set_attr(
+        rms,
+        "eps_mode",
+        Attribute::Opaque(format!("#IE.eps_mode<{eps_mode_value}>")),
+    );
+    let old = ctx.op(replace_op).results[0];
+    let new = ctx.op(rms).results[0];
+    ctx.replace_all_uses_with(old, new);
+    Ok(())
+}
+
+/// getTransposeRMSNormInfo (:815-907) — the layout chain that moves the
+/// reduction axis to the inner dimension: x -> Transpose ->
+/// [AffineReshape] -> square op -> ReduceMean(keep_dims). The reduced
+/// output axis must map one-to-one through the reshape and then to the
+/// LAST input axis of the Transpose (RMS normalizes the inner dim).
+struct TransposeRmsNormInfo {
+    transpose: OpId,
+    affine_reshape: Option<OpId>,
+    reduce_size: i64,
+    reduce_axis: i64,
+}
+
+/// The Transpose's order perm (out dim j <- in dim perm[j]).
+fn transpose_perm(ctx: &IrContext, op: OpId) -> Option<Vec<i64>> {
+    match ctx.get_attr(op, "order") {
+        Some(Attribute::IntArray(p)) => Some(p.to_vec()),
+        _ => None,
+    }
+}
+
+fn get_transpose_rms_norm_info(
+    ctx: &IrContext,
+    square: OpId,
+    divide: OpId,
+    reduce_axes: &[i64],
+) -> Option<TransposeRmsNormInfo> {
+    if reduce_axes.len() != 1 {
+        return None;
+    }
+    if !is_a(ctx, divide, DIVIDE()) {
+        return None;
+    }
+    // (:826-843) — the square op's operand chain whose Transpose (or
+    // AffineReshape-over-Transpose) output IS the Divide's numerator
+    let numerator = ctx.op(divide).operands[0];
+    let mut transpose: Option<OpId> = None;
+    let mut affine: Option<OpId> = None;
+    let mut normalized_input: Option<ValueId> = None;
+    for &operand in &ctx.op(square).operands {
+        let def = ctx.defining_op(operand);
+        let (cand_affine, cand_transpose) = match def.filter(|&d| is_a(ctx, d, AFFINE_RESHAPE())) {
+            Some(a) => (
+                Some(a),
+                ctx.defining_op(ctx.op(a).operands[0])
+                    .filter(|&t| is_a(ctx, t, TRANSPOSE())),
+            ),
+            None => (None, def.filter(|&t| is_a(ctx, t, TRANSPOSE()))),
+        };
+        if let Some(t) = cand_transpose {
+            let chain_out = match cand_affine {
+                Some(a) => ctx.op(a).results[0],
+                None => ctx.op(t).results[0],
+            };
+            if chain_out == numerator {
+                normalized_input = Some(operand);
+                transpose = Some(t);
+                affine = cand_affine;
+                break;
+            }
+        }
+    }
+    let transpose = transpose?;
+    // (:844-851) — the order must be a permutation
+    let perm = transpose_perm(ctx, transpose)?;
+    let mut seen = vec![false; perm.len()];
+    for &p in &perm {
+        if p < 0 || p as usize >= perm.len() || seen[p as usize] {
+            return None;
+        }
+        seen[p as usize] = true;
+    }
+
+    let reduce_axis = reduce_axes[0];
+    let normalized_input = normalized_input?;
+    let normalized_input_shape = shape_of(ctx, normalized_input);
+    if reduce_axis < 0 || reduce_axis >= normalized_input_shape.len() as i64 {
+        return None;
+    }
+
+    // (:859-886) — map the reduced axis through the AffineReshape
+    let mut transpose_axis = reduce_axis;
+    if let Some(a) = affine {
+        let affine_in_shape = shape_of(ctx, ctx.op(a).operands[0]);
+        let affine_out_shape = shape_of(ctx, ctx.op(a).results[0]);
+        let dim_mapping = crate::vpux::dialect::ie::ar_dim_mapping(ctx, a).ok()?;
+        if dim_mapping.len() != affine_in_shape.len()
+            || reduce_axis >= affine_out_shape.len() as i64
+        {
+            return None;
+        }
+        let modified = [reduce_axis]
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>();
+        if crate::vpux::dialect::ie::are_modified_axes_split_or_merged(
+            &dim_mapping,
+            &affine_in_shape,
+            &affine_out_shape,
+            &modified,
+            false,
+        ) {
+            return None;
+        }
+        let inverted = crate::vpux::dialect::ie::invert_dim_mapping_with_axes_not_split_or_merged(
+            &dim_mapping,
+            &affine_in_shape,
+            &affine_out_shape,
+        );
+        if reduce_axis >= inverted.len() as i64 {
+            return None;
+        }
+        transpose_axis = inverted[reduce_axis as usize];
+        if transpose_axis < 0
+            || transpose_axis >= affine_in_shape.len() as i64
+            || dim_mapping[transpose_axis as usize].len() != 1
+            || dim_mapping[transpose_axis as usize][0] != reduce_axis
+            || affine_in_shape[transpose_axis as usize] != affine_out_shape[reduce_axis as usize]
+        {
+            return None;
+        }
+    }
+
+    // (:888-905) — the Transpose must move that axis to the LAST input
+    // dim; the reduce size is over the mapped input axis
+    let transpose_in_shape = shape_of(ctx, ctx.op(transpose).operands[0]);
+    if transpose_axis < 0 || transpose_axis >= perm.len() as i64 {
+        return None;
+    }
+    let mapped_axis = perm[transpose_axis as usize];
+    if mapped_axis != transpose_in_shape.len() as i64 - 1 {
+        return None;
+    }
+    let reduce_size = get_reduced_size(&[mapped_axis], &transpose_in_shape)?;
+    Some(TransposeRmsNormInfo {
+        transpose,
+        affine_reshape: affine,
+        reduce_size,
+        reduce_axis,
+    })
+}
+/// getGammaInfo (:765-784): the Divide's own trailing gamma multiply
+/// when single-use, else the synthesized unit gamma.
+fn get_gamma_info(
+    ctx: &mut IrContext,
+    normalized_op: OpId,
+    reduce_size: i64,
+    reduce_axis: i64,
+) -> Result<(ValueId, OpId), String> {
+    let default_gamma = |ctx: &mut IrContext| -> Result<(ValueId, OpId), String> {
+        let pos = InsertPos::Before(normalized_op);
+        let g = create_const_f32(
+            ctx,
+            pos,
+            &append_loc_str(&loc_of(ctx, normalized_op), "const"),
+            vec![reduce_size],
+            &[1.0],
+        );
+        Ok((g, normalized_op))
+    };
+    if !has_one_use(ctx, ctx.op(normalized_op).results[0]) {
+        return default_gamma(ctx);
+    }
+    let Some(user) = first_user(ctx, ctx.op(normalized_op).results[0]) else {
+        return default_gamma(ctx);
+    };
+    if !is_a(ctx, user, MULTIPLY()) {
+        return default_gamma(ctx);
+    }
+    let pos = InsertPos::Before(user);
+    match get_validated_gamma(
+        ctx,
+        pos,
+        user,
+        ctx.op(normalized_op).results[0],
+        reduce_size,
+        reduce_axis,
+        reduce_size,
+    )? {
+        Some(g) => Ok((g, user)),
+        None => default_gamma(ctx),
+    }
 }
 
 /// FuseRMSNormPass — safeRunOnFunc (:944-1191): the greedy walk over
@@ -649,13 +1361,9 @@ fn fuse_rms_norm_site(ctx: &mut IrContext, op: OpId) -> Result<(), String> {
     };
     if !is_a(ctx, first_user_of_power, REDUCE_MEAN()) {
         if is_a(ctx, first_user_of_power, REDUCE_SUM()) {
-            // isReduceSumPattern (:350-633) — the ReduceSum-based
-            // normalization form (the gamma-scale/eps-sum algebra).
-            return Err(format!(
-                "FuseRMSNorm at '{}': the ReduceSum pattern (isReduceSumPattern, \
-                 fuse_rms_norm.cpp:350-633) is not translated",
-                loc_of(ctx, power)
-            ));
+            // (:998-1001) — hasValidReduceMeanUsers failed: the first
+            // user is a ReduceSum → the ReduceSum pattern
+            return is_reduce_sum_pattern(ctx, power, first_user_of_power);
         }
         return Ok(());
     }
@@ -669,7 +1377,7 @@ fn fuse_rms_norm_site(ctx: &mut IrContext, op: OpId) -> Result<(), String> {
         .ok_or_else(|| "FuseRMSNorm: ReduceMean without users".to_string())?;
     let mut divide_op = get_sqrt_and_divide_ops(ctx, first)?;
     // std::numeric_limits<float16>::smallest_mixed_precision_eps
-    let mut epsilon: f64 = 0.000000001;
+    let mut epsilon: f64 = SMALLEST_MIXED_PRECISION_EPS;
     let eps_mode = get_eps_mode_from_op(ctx, first);
     if divide_op.is_none() {
         let prevent = first;
@@ -701,7 +1409,7 @@ fn fuse_rms_norm_site(ctx: &mut IrContext, op: OpId) -> Result<(), String> {
     let divide = divide_op.unwrap();
 
     // :1052-1075 — the reduced size (the trailing-axes gate; the
-    // non-trailing TransposeRMSNormInfo arm is loud)
+    // non-trailing axis goes through the TransposeRMSNormInfo arm)
     let axes: Vec<i64> = ctx
         .get_attr(reduce_mean, "axes_value")
         .or_else(|| ctx.get_attr(reduce_mean, "axes"))
@@ -710,14 +1418,81 @@ fn fuse_rms_norm_site(ctx: &mut IrContext, op: OpId) -> Result<(), String> {
         .unwrap_or_default();
     let rm_input = ctx.op(reduce_mean).operands[0];
     let rm_input_shape = shape_of(ctx, rm_input);
-    let Some(reduce_size) = get_reduced_size(&axes, &rm_input_shape) else {
-        return Err(format!(
-            "FuseRMSNorm at '{}': the TransposeRMSNormInfo arm (the non-trailing \
-             reduction axis, fuse_rms_norm.cpp:808-907) is not translated",
-            loc_of(ctx, power)
-        ));
+    let transpose_info = match get_reduced_size(&axes, &rm_input_shape) {
+        Some(rs) => {
+            if layer_size != rs {
+                return Ok(());
+            }
+            None
+        }
+        None => {
+            // (:1056-1070) — the layout chain must be able to move the
+            // axis to the inner dimension, and ReduceMean must keep dims
+            let Some(info) = get_transpose_rms_norm_info(ctx, power, divide, &axes) else {
+                return Ok(());
+            };
+            if !matches!(
+                ctx.get_attr(reduce_mean, "keep_dims"),
+                None | Some(Attribute::Bool(false))
+            ) {
+                // keep_dims — the unit-attr form prints bare
+            } else {
+                return Ok(());
+            }
+            Some(info)
+        }
     };
-    if layer_size != reduce_size {
+    let reduce_size = match (&transpose_info, get_reduced_size(&axes, &rm_input_shape)) {
+        (Some(info), _) => info.reduce_size,
+        (None, Some(rs)) => rs,
+        (None, None) => return Ok(()),
+    };
+
+    // :1092-1114 — the Transpose arm: RMS(transpose_input) ->
+    // Transpose -> [AffineReshape] replaces the gamma endpoint
+    if let Some(info) = &transpose_info {
+        let (gamma, output_op) = get_gamma_info(ctx, divide, info.reduce_size, info.reduce_axis)?;
+        let pos = InsertPos::Before(output_op);
+        let rms = create_rms_op(
+            ctx,
+            pos,
+            info.transpose,
+            gamma,
+            info.reduce_size,
+            epsilon,
+            eps_mode,
+        );
+        // the output Transpose (the original order)
+        let trans_out_ty = ty_of(ctx, ctx.op(info.transpose).results[0]);
+        let out_transpose = create_op_at(
+            ctx,
+            TRANSPOSE(),
+            vec![ctx.op(rms).results[0]],
+            vec![trans_out_ty],
+            Some(append_loc_str(&loc_of(ctx, power), "transpose")),
+            pos,
+        );
+        let perm = transpose_perm(ctx, info.transpose).unwrap_or_default();
+        ctx.set_attr(out_transpose, "order", Attribute::IntArray(perm));
+        let mut fused_output = ctx.op(out_transpose).results[0];
+        // the optional output AffineReshape (the input reshape's
+        // mapping + shape)
+        if let Some(a) = info.affine_reshape {
+            let dim_mapping = crate::vpux::dialect::ie::ar_dim_mapping(ctx, a).map_err(|e| e)?;
+            let out_shape = shape_of(ctx, ctx.op(a).results[0]);
+            let reshape = crate::vpux::dialect::ie::create_affine_reshape(
+                ctx,
+                pos,
+                &append_loc_str(&loc_of(ctx, power), "reshape"),
+                fused_output,
+                &dim_mapping,
+                &out_shape,
+                DimsOrder::from_num_dims(out_shape.len()),
+            );
+            fused_output = ctx.op(reshape).results[0];
+        }
+        let old = ctx.op(output_op).results[0];
+        ctx.replace_all_uses_with(old, fused_output);
         return Ok(());
     }
 

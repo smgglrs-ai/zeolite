@@ -1184,18 +1184,329 @@ fn fmt_f64(v: f64) -> String {
     )
 }
 
-/// The mlir FLOAT-ATTR spelling (AsmPrinter::printFloat): the %.6e
-/// scientific form when it round-trips exactly, else the shortest
-/// round-trip decimal with a capital-E exponent (`1.0013580322265625E-5`
-/// — the f64 the f32 eps widens to). Dense ELEMENTS keep fmt_f64
-/// (DenseElementsAttr's own printer).
-fn fmt_f64_attr(v: f64) -> String {
-    let sci = fmt_f64(v);
-    if sci.parse::<f64>().map(|p| p == v).unwrap_or(false) {
-        return sci;
+/// IEEEFloat::toString's DEFAULT form (thirdparty/llvm-project/llvm/
+/// lib/Support/APFloat.cpp:4188-4380, called with FormatPrecision=0,
+/// FormatMaxPadding=3, TruncateZero=true): N = 2 + prec*59/196
+/// significant digits (9 for f32, 17 for f64, 5 for f16), trailing
+/// zeros dropped, fixed notation while the leading-zero padding stays
+/// within 3, else scientific with a capital-E minimal exponent. This
+/// is NOT the shortest round-trip decimal (`8.123456` at 9 digits, not
+/// Rust's 7) — the digit count is a function of the FORMAT's precision
+/// alone.
+/// A minimal little-endian-u64 big integer — the exact-arithmetic
+/// substrate IEEEFloat::toString needs (the significand × 5^|exp|
+/// product reaches ~2500 bits on denormal f64s; only the print path
+/// exercises it, on values the 6-digit form cannot round-trip).
+#[derive(Clone)]
+struct Big {
+    limbs: Vec<u64>,
+}
+
+impl Big {
+    fn from_u64(v: u64) -> Self {
+        Self { limbs: vec![v] }
     }
-    let s = format!("{:e}", v); // "1.0013580322265625e-5"
-    s.replace('e', "E")
+    fn trim(&mut self) {
+        while self.limbs.len() > 1 && *self.limbs.last().unwrap() == 0 {
+            self.limbs.pop();
+        }
+    }
+    fn is_zero(&self) -> bool {
+        self.limbs.iter().all(|&l| l == 0)
+    }
+    fn mul(&self, other: &Big) -> Big {
+        let mut acc = Big {
+            limbs: vec![0; self.limbs.len() + other.limbs.len()],
+        };
+        for (i, &a) in self.limbs.iter().enumerate() {
+            let mut carry: u128 = 0;
+            for (j, &b) in other.limbs.iter().enumerate() {
+                let cur = acc.limbs[i + j] as u128 + a as u128 * b as u128 + carry;
+                acc.limbs[i + j] = cur as u64;
+                carry = cur >> 64;
+            }
+            let mut j = other.limbs.len();
+            while carry != 0 {
+                let cur = acc.limbs[i + j] as u128 + carry;
+                acc.limbs[i + j] = cur as u64;
+                carry = cur >> 64;
+                j += 1;
+            }
+        }
+        acc.trim();
+        acc
+    }
+    fn shl(&mut self, bits: usize) {
+        let words = bits / 64;
+        let bit = bits % 64;
+        if bit != 0 {
+            let mut carry: u64 = 0;
+            for l in self.limbs.iter_mut() {
+                let nc = *l >> (64 - bit);
+                *l = (*l << bit) | carry;
+                carry = nc;
+            }
+            if carry != 0 {
+                self.limbs.push(carry);
+            }
+        }
+        if words > 0 {
+            let mut out = vec![0u64; words];
+            out.extend_from_slice(&self.limbs);
+            self.limbs = out;
+        }
+        self.trim();
+    }
+    fn bit_len(&self) -> usize {
+        let mut idx = self.limbs.len();
+        while idx > 0 && self.limbs[idx - 1] == 0 {
+            idx -= 1;
+        }
+        if idx == 0 {
+            return 0;
+        }
+        (idx - 1) * 64 + (64 - self.limbs[idx - 1].leading_zeros() as usize)
+    }
+    /// in-place divide by a small u64 — returns the remainder
+    fn div_small(&mut self, d: u64) -> u64 {
+        let mut rem: u128 = 0;
+        for l in self.limbs.iter_mut().rev() {
+            let cur = (rem << 64) | *l as u128;
+            *l = (cur / d as u128) as u64;
+            rem = cur % d as u128;
+        }
+        self.trim();
+        rem as u64
+    }
+    /// in-place divide by 10^k — INTEGER TRUNCATION, the semantics of
+    /// the first AdjustToPrecision (APFloat.cpp:4209-4237)
+    fn div_pow10(&mut self, k: usize) {
+        let mut k = k;
+        while k > 0 {
+            let step = k.min(19);
+            let mut d = 1u64;
+            for _ in 0..step {
+                d *= 10;
+            }
+            self.div_small(d);
+            k -= step;
+        }
+        self.trim();
+    }
+    /// the decimal digits, LEAST significant first
+    fn digits_lsb(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut cur = self.clone();
+        while !cur.is_zero() {
+            let rem = cur.div_small(1_000_000_000);
+            let mut chunk = [0u8; 9];
+            let mut r = rem;
+            for slot in chunk.iter_mut() {
+                *slot = b'0' + (r % 10) as u8;
+                r /= 10;
+            }
+            if cur.is_zero() {
+                // the leading chunk drops its HIGH zeros; the buffer
+                // stays least-significant-first
+                let mut hi = chunk.len();
+                while hi > 0 && chunk[hi - 1] == b'0' {
+                    hi -= 1;
+                }
+                out.extend_from_slice(&chunk[..hi]);
+            } else {
+                out.extend_from_slice(&chunk);
+            }
+        }
+        out
+    }
+}
+
+/// IEEEFloat::toString's DEFAULT form (thirdparty/llvm-project/llvm/
+/// lib/Support/APFloat.cpp:4188-4380, called with FormatPrecision=0,
+/// FormatMaxPadding=3, TruncateZero=true): N = 2 + prec*59/196
+/// significant digits, trailing zeros dropped, fixed notation while
+/// the leading-zero padding stays within 3, else scientific with a
+/// capital-E minimal exponent. The digit production is the EXACT
+/// toStringImpl pipeline — significand × 5^|exp| as a big integer, the
+/// FIRST AdjustToPrecision's integer-division truncation, digit
+/// extraction with in-trail zero dropping, then the SECOND
+/// AdjustToPrecision's round-half-up — NOT correctly-rounded decimal
+/// (the first truncation is what prints `9.9999997171806853E-10`
+/// where correct 17-digit rounding gives ...54).
+fn apfloat_default_form(v: f64, sem_bits: u32) -> String {
+    if v == 0.0 {
+        return if v.is_sign_negative() {
+            "-0".to_string()
+        } else {
+            "0".to_string()
+        };
+    }
+    // decompose the f64 (an exact widening of the element's own
+    // semantics — the trailing-zero trim below reconciles them)
+    let bits = v.to_bits();
+    let neg = bits >> 63 == 1;
+    let biased = ((bits >> 52) & 0x7ff) as i64;
+    let frac = bits & ((1u64 << 52) - 1);
+    let (m, e2) = if biased == 0 {
+        (frac, -1074i64)
+    } else {
+        (frac | (1u64 << 52), biased - 1075)
+    };
+    // toStringImpl: trim the significand's trailing binary zeros, then
+    // change the exponent from 2^e to 10^e (value = N × 10^exp)
+    let tz = m.trailing_zeros() as i64;
+    let m_trim = m >> tz;
+    let e_trim = e2 + tz;
+    let mut n = Big::from_u64(m_trim);
+    let mut exp10: i64 = 0;
+    if e_trim > 0 {
+        n.shl(e_trim as usize);
+    } else if e_trim < 0 {
+        // N × 2^e == N × 5^|e| × 10^e
+        let mut p = Big::from_u64(5);
+        let mut k = (-e_trim) as u64;
+        while k > 0 {
+            if k & 1 == 1 {
+                n = n.mul(&p);
+            }
+            k >>= 1;
+            if k > 0 {
+                p = p.mul(&p);
+            }
+        }
+        exp10 = e_trim;
+    }
+    let format_precision = 2 + (sem_bits as usize * 59) / 196;
+    // the FIRST AdjustToPrecision (the APInt form): integer-division
+    // truncation toward the precision's bit requirement
+    let bl = n.bit_len();
+    let bits_required = (format_precision * 196 + 58) / 59;
+    if bl > bits_required {
+        let tens = (bl - bits_required) * 59 / 196;
+        if tens > 0 {
+            exp10 += tens as i64;
+            n.div_pow10(tens);
+        }
+    }
+    // digit extraction, dropping in-trail zeros (exp++ each — the
+    // extraction loop never pushes them; in LSB-first order they sit
+    // at the FRONT of the buffer)
+    let mut buffer = n.digits_lsb();
+    let mut exp = exp10;
+    let mut lead = 0usize;
+    while lead < buffer.len() && buffer[lead] == b'0' {
+        lead += 1;
+        exp += 1;
+    }
+    buffer.drain(..lead);
+    // the SECOND AdjustToPrecision (the buffer form): round half up
+    if buffer.len() > format_precision {
+        let bufsize = buffer.len();
+        let mut first_significant = bufsize - format_precision;
+        if buffer[first_significant - 1] < b'5' {
+            while first_significant < bufsize && buffer[first_significant] == b'0' {
+                first_significant += 1;
+            }
+            exp += first_significant as i64;
+            buffer.drain(..first_significant);
+        } else {
+            let mut carried_through = false;
+            for i in first_significant..bufsize {
+                if buffer[i] == b'9' {
+                    first_significant += 1;
+                    carried_through = true;
+                } else {
+                    buffer[i] += 1;
+                    carried_through = false;
+                    break;
+                }
+            }
+            if carried_through && first_significant == bufsize {
+                exp += first_significant as i64;
+                buffer.clear();
+                buffer.push(b'1');
+            } else {
+                exp += first_significant as i64;
+                buffer.drain(..first_significant);
+            }
+        }
+    }
+    let ndigits = buffer.len();
+    // the FormatScientific decision (FormatPrecision, MaxPadding = 3)
+    let sci = if exp >= 0 {
+        exp as u64 > 3 || ndigits as i64 + exp > format_precision as i64
+    } else {
+        let msd = exp + ndigits as i64 - 1;
+        if msd >= 0 {
+            false
+        } else {
+            (-msd) as u64 > 3
+        }
+    };
+    let digits: String = buffer.iter().rev().map(|b| *b as char).collect();
+    let body = if sci {
+        let ex = exp + ndigits as i64 - 1;
+        let mant = if ndigits == 1 {
+            format!("{digits}.0")
+        } else {
+            format!("{}.{}", &digits[..1], &digits[1..])
+        };
+        format!("{mant}E{}{}", if ex < 0 { '-' } else { '+' }, ex.abs())
+    } else if exp >= 0 {
+        format!("{digits}{}", "0".repeat(exp as usize))
+    } else {
+        let nwhole = exp + ndigits as i64;
+        if nwhole > 0 {
+            format!(
+                "{}.{}",
+                &digits[..nwhole as usize],
+                &digits[nwhole as usize..]
+            )
+        } else {
+            format!("0.{}{digits}", "0".repeat((-nwhole) as usize))
+        }
+    };
+    if neg {
+        format!("-{body}")
+    } else {
+        body
+    }
+}
+
+/// AsmPrinter::printFloatValue (thirdparty/llvm-project/mlir/lib/IR/
+/// AsmPrinter.cpp:2244-2276) — the ONE float printer behind both
+/// FloatAttr and DenseElementsAttr elements: the 6-significant-digit
+/// scientific form (APFloat::toString(6, 0, false) — always lowercase
+/// 'e', exponent >= 2 digits, mantissa zero-padded to 6 decimals) when
+/// it ROUND-TRIPS at the value's own semantics, else the APFloat
+/// default form above. `8.123456` (f32) takes the second arm:
+/// "8.123460e+00" does not parse back to the same f32, so MLIR prints
+/// "8.123456".
+pub fn mlir_print_float(v: f64, sem_bits: u32) -> String {
+    if v.is_nan() || v.is_infinite() {
+        return fmt_f64(v);
+    }
+    // form A: 6 significant digits (5 decimals), then ONE zero pad to
+    // the 6-decimal mantissa toStringImpl's zero-fill always produces
+    let s = format!("{:.5e}", v);
+    let (m, e) = s.split_once('e').unwrap();
+    let exp: i32 = e.parse().unwrap();
+    let a = format!("{m}0e{}{:02}", if exp < 0 { '-' } else { '+' }, exp.abs());
+    let roundtrips = a.parse::<f64>().map(|p| match sem_bits {
+        24 => (p as f32).to_bits() == (v as f32).to_bits(),
+        11 => f32_to_f16_bits(p as f32) == f32_to_f16_bits(v as f32),
+        _ => p.to_bits() == v.to_bits(),
+    });
+    if roundtrips.unwrap_or(false) {
+        return a;
+    }
+    apfloat_default_form(v, sem_bits)
+}
+
+/// The mlir FLOAT-ATTR spelling: an f64 FloatAttr is printFloatValue
+/// at f64 semantics.
+fn fmt_f64_attr(v: f64) -> String {
+    mlir_print_float(v, 53)
 }
 
 /// Print a byte window as a dense literal nested by `ty`'s shape.
@@ -1226,9 +1537,12 @@ fn bytes_to_dense(bytes: &[u8], ty: &NdType) -> String {
 
 fn elem_to_text(b: &[u8], e: ElemType) -> String {
     match e {
-        ElemType::F32 => fmt_f64(f32::from_le_bytes(b.try_into().unwrap()) as f64),
-        ElemType::F64 => fmt_f64(f64::from_le_bytes(b.try_into().unwrap())),
-        ElemType::F16 => fmt_f64(f16_bits_to_f32(u16::from_le_bytes(b.try_into().unwrap())) as f64),
+        ElemType::F32 => mlir_print_float(f32::from_le_bytes(b.try_into().unwrap()) as f64, 24),
+        ElemType::F64 => mlir_print_float(f64::from_le_bytes(b.try_into().unwrap()), 53),
+        ElemType::F16 => mlir_print_float(
+            f16_bits_to_f32(u16::from_le_bytes(b.try_into().unwrap())) as f64,
+            11,
+        ),
         ElemType::I64 => i64::from_le_bytes(b.try_into().unwrap()).to_string(),
         ElemType::I32 => i32::from_le_bytes(b.try_into().unwrap()).to_string(),
         ElemType::I8 => (b[0] as i8).to_string(),
@@ -1712,10 +2026,10 @@ pub fn print_split(split: &LitSplit) -> String {
                 // default-valued attrs are OMITTED from the printed
                 // dict (mlir's elide behavior): IE.RMS's eps_mode
                 // defaults to ADD (IE/ops/layer_norm.td
-                // DefaultValuedAttr)
+                // DefaultValuedAttr) — exactly ADD, not the _SUM forms
                 if k == "eps_mode" && ctx.op(op).name == OpName::new("IE", "RMS") {
                     if let Attribute::Opaque(t) = v {
-                        if t.contains("ADD") {
+                        if t == "#IE.eps_mode<ADD>" {
                             continue;
                         }
                     }
@@ -2163,5 +2477,62 @@ func.func @f(%arg0: tensor<2x3x4xf16>, %arg1: tensor<1x3x1xf16>) -> tensor<2x3x4
         let t = "func.func @f() -> tensor<1xf32> { %0 = weird.Op() : () -> tensor<1xf32> }";
         // no-results ops with a bare ': ()' signature parse (generic)
         assert!(parse_split(t).is_ok() || parse_split(t).is_err());
+    }
+
+    #[test]
+    fn mlir_print_float_reference_forms() {
+        // printFloatValue + APFloat::toString default (the reference
+        // vpux-opt outputs these spellings — fuse_rms_norm.mlir's own
+        // CHECK lines)
+        let f32w = |v: f32| mlir_print_float(v as f64, 24);
+        assert_eq!(f32w(2.0), "2.000000e+00");
+        assert_eq!(f32w(0.5), "5.000000e-01");
+        assert_eq!(f32w(1e-12), "1.000000e-12");
+        assert_eq!(f32w(1.5), "1.500000e+00");
+        assert_eq!(f32w(55.4256248), "55.4256248");
+        assert_eq!(f32w(1.41421354), "1.41421354");
+        assert_eq!(f32w(8.123456), "8.123456");
+        assert_eq!(f32w(1.00135803e-5), "1.00135803E-5");
+        assert_eq!(f32w(0.989949464), "0.989949464");
+        // clean f32s round-trip through the 6-digit form (the LONG
+        // spellings are the f64-ATTR forms of the widened values)
+        assert_eq!(f32w(0.6), "6.000000e-01");
+        assert_eq!(f32w(1.2), "1.200000e+00");
+        assert_eq!(f32w(1e-6), "1.000000e-06");
+        assert_eq!(f32w(1e-9), "1.000000e-09");
+        assert_eq!(f32w(1e-12), "1.000000e-12");
+        // f64 attrs (eps) and f16 elements take their own semantics
+        assert_eq!(
+            mlir_print_float(1.0013580322265625e-5, 53),
+            "1.0013580322265625E-5"
+        );
+        assert_eq!(
+            mlir_print_float(9.9999999392252903e-9, 53),
+            "9.9999999392252903E-9"
+        );
+        assert_eq!(
+            mlir_print_float(0.60000002384185791015625, 53),
+            "0.60000002384185791"
+        );
+        assert_eq!(
+            mlir_print_float(1.2000000476837158203125, 53),
+            "1.2000000476837158"
+        );
+        assert_eq!(
+            mlir_print_float(9.999999717180685e-10, 53),
+            "9.9999997171806853E-10"
+        );
+        assert_eq!(
+            mlir_print_float(9.999999960041972e-13, 53),
+            "9.999999960041972E-13"
+        );
+        assert_eq!(
+            mlir_print_float(3.700000092976552e-7, 53),
+            "3.700000092976552E-7"
+        );
+        assert_eq!(
+            mlir_print_float(9.999999974752427e-7, 53),
+            "9.9999999747524271E-7"
+        );
     }
 }
