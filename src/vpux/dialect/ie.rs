@@ -537,12 +537,15 @@ pub fn create_transpose(
         .map(|&p| in_ty.shape.raw()[p as usize])
         .collect();
     let rank = out_shape.len();
-    let ty = NdType::new(
+    let mut ty = NdType::new(
         Shape(out_shape),
         DimsOrder::from_num_dims(rank),
         in_ty.elem_type,
         MemoryKind::DDR,
     );
+    // the transpose preserves the element type INCLUDING its quant
+    // decoration (the quantized-output swap chains through it)
+    ty.quant = in_ty.quant.clone();
     let op = rw.create_before(anchor, TRANSPOSE(), vec![input], vec![ty]);
     rw.ctx.set_attr(op, "order", Attribute::IntArray(perm));
     rw.ctx.op(op).results[0]

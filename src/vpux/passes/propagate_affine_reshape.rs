@@ -1788,7 +1788,13 @@ impl RewritePattern for MoveUpThroughGather {
         if shape_of(rw.ctx, input).len() != shape_of(rw.ctx, rw.ctx.op(op).results[0]).len() {
             return Ok(false);
         }
-        if rw.ctx.get_attr(op, "axis").is_none() {
+        // the lit pretty spelling is axis_value (the .td attr name);
+        // both keys accepted
+        let axis_attr = rw
+            .ctx
+            .get_attr(op, "axis_value")
+            .or_else(|| rw.ctx.get_attr(op, "axis"));
+        if axis_attr.is_none() {
             return Ok(false);
         }
         // :1840-1843 — the single user is an AffineReshape
@@ -1807,10 +1813,7 @@ impl RewritePattern for MoveUpThroughGather {
             return Ok(false);
         };
         let orig_axis = positive_axis_ind(
-            rw.ctx
-                .get_attr(op, "axis")
-                .and_then(|a| a.as_int())
-                .unwrap_or(0),
+            axis_attr.and_then(|a| a.as_int()).unwrap_or(0),
             shape_of(rw.ctx, input).len(),
         );
         let mut new_axis = orig_axis;
@@ -1887,9 +1890,20 @@ impl RewritePattern for MoveUpThroughGather {
         for (k, v) in rw.ctx.op(op).attrs.clone() {
             rw.ctx.set_attr(new_gather, &k, v);
         }
+        // the remapped axis under BOTH spellings (the substrate key
+        // `axis` the readers use; the lit pretty key `axis_value` the
+        // re-print carries)
         rw.ctx.set_attr(
             new_gather,
             "axis",
+            Attribute::Int {
+                value: new_axis,
+                width: 64,
+            },
+        );
+        rw.ctx.set_attr(
+            new_gather,
+            "axis_value",
             Attribute::Int {
                 value: new_axis,
                 width: 64,
@@ -2326,6 +2340,8 @@ impl RewritePattern for MoveTransposeAffineReshapeThroughAdd {
             orig_out_ty.mem_kind,
         );
         new_add_ty.order = orig_out_ty.order;
+        // the quantized Add's output carries its quant decoration
+        new_add_ty.quant = orig_out_ty.quant.clone();
         let add_loc = ie::take_op_loc(rw.ctx, op, "as_add");
         let new_add = rw.create_before(
             op,
@@ -2350,9 +2366,10 @@ impl RewritePattern for MoveTransposeAffineReshapeThroughAdd {
                 && single_use(rw.ctx, rw.ctx.op(op).results[0])
         });
         if let Some(qc) = post_qc {
-            let out_elem = rw.ctx.value(rw.ctx.op(qc).results[0]).ty.elem_type;
+            let qc_out_ty = rw.ctx.value(rw.ctx.op(qc).results[0]).ty.clone();
             let mut ty = rw.ctx.value(output_val).ty.clone();
-            ty.elem_type = out_elem;
+            ty.elem_type = qc_out_ty.elem_type;
+            ty.quant = qc_out_ty.quant.clone();
             let qloc = ie::take_op_loc(rw.ctx, op, "qcast");
             let new_qc = rw.create_before(
                 op,

@@ -516,21 +516,34 @@ fn parse_stmt(
     // patterns read (ConvertConstToAttr's IntArray form — the same
     // values the const-operand form folds to). The alias is either a
     // canonical DimsOrder name (#NCHW) or an input-declared
-    // affine_map alias (#map = affine_map<(d0..) -> (..)>).
+    // affine_map alias (#map = affine_map<(d0..) -> (..)>); an
+    // INLINE `order_value = affine_map<...>` spelling resolves the
+    // same way.
     if name == OpName::new("IE", "Transpose") {
         if let Some(Attribute::Opaque(raw)) = ctx.get_attr(created, "order") {
-            if let Some(alias) = raw.trim().strip_prefix('#') {
-                let perm = dims_order_from_alias(alias)
-                    .map(|o| o.to_permutation().iter().map(|d| d.0 as i64).collect())
-                    .or_else(|| {
-                        aliases
-                            .iter()
-                            .find(|(n, _)| n.trim_start_matches('#') == alias)
-                            .and_then(|(_, text)| map_perm(text))
-                    });
-                if let Some(perm) = perm {
-                    ctx.set_attr(created, "order", Attribute::IntArray(perm));
-                }
+            let perm = raw
+                .trim()
+                .strip_prefix('#')
+                .and_then(|alias| {
+                    dims_order_from_alias(alias)
+                        .map(|o| o.to_permutation().iter().map(|d| d.0 as i64).collect())
+                        .or_else(|| {
+                            aliases
+                                .iter()
+                                .find(|(n, _)| n.trim_start_matches('#') == alias)
+                                .and_then(|(_, text)| map_perm(text))
+                        })
+                })
+                .or_else(|| {
+                    let t = raw.trim();
+                    if t.starts_with("affine_map<") {
+                        map_perm(t)
+                    } else {
+                        None
+                    }
+                });
+            if let Some(perm) = perm {
+                ctx.set_attr(created, "order", Attribute::IntArray(perm));
             }
         }
     }
@@ -1881,6 +1894,7 @@ fn split_kv(part: &str) -> Option<(String, String)> {
 fn print_attr_value(op: &crate::vpux::ir::OpData, key: &str, a: &Attribute) -> Option<String> {
     Some(match a {
         Attribute::Bool(b) => b.to_string(),
+        Attribute::Str(s) => s.clone(),
         Attribute::Int { value, width } => format!("{value} : i{width}"),
         Attribute::IntArray(v) => format!(
             "[{}]",
@@ -2215,6 +2229,20 @@ pub fn print_split(split: &LitSplit) -> String {
                     if let Some(map_text) = map_text {
                         let alias = alias_name_for(&map_text, &split.aliases, &mut used_aliases);
                         attr_parts.push(format!("order_value = {alias}"));
+                        continue;
+                    }
+                }
+                // IE.Gather prints its axis attr as `axis_value` (the
+                // .td pretty name — gather.td:IE_GatherOp); the pretty
+                // key itself wins when both spellings ride along
+                if k == "axis" && ctx.op(op).name == OpName::new("IE", "Gather") {
+                    if ctx.get_attr(op, "axis_value").is_some() {
+                        // the pretty spelling rides along — the substrate
+                        // key does not print
+                        continue;
+                    }
+                    if let Some(txt) = print_attr_value(ctx.op(op), k, v) {
+                        attr_parts.push(format!("axis_value = {txt}"));
                         continue;
                     }
                 }
