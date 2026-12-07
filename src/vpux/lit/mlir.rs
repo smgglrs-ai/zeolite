@@ -96,6 +96,11 @@ pub struct LitSplit {
     /// top-level items); the printer re-emits it verbatim so the
     /// reference's module-wrapped CHECK forms gate our output.
     pub module_header: Option<String>,
+    /// BARE scalar spellings learned from the source (`: index`,
+    /// `-> i32` — the rank-0 type positions): a SEPARATE table from
+    /// elem_spellings so a split using both `tensor<..xi64>` and
+    /// `index` prints each form with its own spelling.
+    pub scalar_spellings: Vec<(crate::vpux::ir::types::ElemType, String)>,
 }
 
 /// Parse one split's text (comments stripped by the caller is NOT
@@ -228,10 +233,11 @@ pub fn parse_split(text: &str) -> Result<LitSplit, LitError> {
             continue;
         }
         if line.starts_with("func.func") {
-            // the header can span lines (args on continuation lines) —
-            // join until one ends with '{'
+            // the header can span lines (args on continuation lines,
+            // an `attributes {...}` dict before the body brace) — join
+            // until only the body '{' remains open
             let mut header = line.to_string();
-            while !header.trim_end().ends_with('{') {
+            while !module_header_complete(&header) {
                 match lines.next() {
                     Some(cont) => {
                         header.push(' ');
@@ -266,7 +272,34 @@ pub fn parse_split(text: &str) -> Result<LitSplit, LitError> {
         elem_aliases,
         elem_spellings: learn_elem_spellings(text),
         module_header,
+        scalar_spellings: learn_scalar_spellings(text),
     })
+}
+
+/// Learn the BARE scalar type spellings from `: TYPE` positions
+/// (`%arg0: index`, `-> (i32, i32)`, `arith.constant 1 : i32` — the
+/// rank-0 type sites; attr-dict typed values `0 : i64` ride along,
+/// same spelling class).
+fn learn_scalar_spellings(text: &str) -> Vec<(crate::vpux::ir::types::ElemType, String)> {
+    let mut out: Vec<(crate::vpux::ir::types::ElemType, String)> = Vec::new();
+    let mut i = 0usize;
+    while let Some(rel) = text[i..].find(": ") {
+        let start = i + rel + 2;
+        // the word after ': '
+        let word: String = text[start..]
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric())
+            .collect();
+        if !word.is_empty() {
+            if let Ok((e, _)) = parse_elem_full(&word, &[]) {
+                if !out.iter().any(|(k, _)| *k == e) {
+                    out.push((e, word));
+                }
+            }
+        }
+        i = start;
+    }
+    out
 }
 
 fn parse_func(
@@ -280,18 +313,29 @@ fn parse_func(
 ) -> Result<(OpId, crate::vpux::ir::BlockId), LitError> {
     // func.func @sym(%arg0: T, ...) -> T {
     let header = header.trim();
+    let is_decl = !header.trim_end().ends_with('{');
     let header = header
         .strip_suffix('{')
-        .ok_or_else(|| LitError::Malformed("func header missing {".into()))?
-        .trim();
+        .map(|h| h.trim())
+        .unwrap_or(header)
+        .to_string();
     let after = header
         .strip_prefix("func.func")
         .ok_or_else(|| LitError::Malformed("not a func.func".into()))?
         .trim();
+    // `func.func nested @sym` — the nested keyword (ShaveCodeGen's
+    // generated shape funcs) precedes the symbol
+    let after = after.strip_prefix("nested").unwrap_or(after).trim();
     let (sym, sig) = split_top_level(after, '(', ')')
         .ok_or_else(|| LitError::Malformed("func header args".into()))?;
     let sym = sym.trim().trim_start_matches('@').to_string();
     let arg_list = sig.trim();
+    // the DECLARATION tail: everything after the args close paren
+    // (` -> ty attributes {...}`) rides verbatim
+    let decl_tail = after
+        .rsplit_once(')')
+        .map(|(_, tail)| tail.trim().to_string())
+        .unwrap_or_default();
     let ret_ty_text = after.rsplit("->").next().unwrap_or("").trim().to_string();
 
     let (f, body) = {
@@ -305,13 +349,22 @@ fn parse_func(
     if !arg_list.is_empty() {
         for arg in split_commas(arg_list)? {
             let arg = arg.trim();
-            let (name, ty) = arg
-                .split_once(':')
-                .ok_or_else(|| LitError::Malformed(format!("arg: {arg}")))?;
+            let (name, ty) = arg.split_once(':').ok_or_else(|| {
+                let ctx: String = arg_list.chars().take(160).collect();
+                LitError::Malformed(format!("arg: {arg} (in: {ctx})"))
+            })?;
             let ty = parse_type_with_aliases(ty.trim(), aliases, elem_aliases)?;
             let vid = ctx.add_block_arg(body, ty);
             ssa_map.insert(name.trim().trim_start_matches('%').to_string(), vid);
         }
+    }
+    if is_decl {
+        // the DECLARATION form (`func.func @f(args) -> ty attributes
+        // {...}` — no body): the tail rides verbatim, the print emits
+        // the declaration
+        ctx.set_attr(f, "lit_is_decl", Attribute::Bool(true));
+        ctx.set_attr(f, "lit_decl_tail", Attribute::Opaque(decl_tail));
+        return Ok((f, body));
     }
 
     // body statements (joined across continuation lines)
@@ -343,7 +396,11 @@ fn parse_func(
         // line starting with '{', ':' or '->' belongs to it (the mlir
         // pretty syntax puts attr dicts / type signatures on their own
         // lines), and a trailing ':' or ',' is never a statement end
-        let mut cont = stmt.trim_end().ends_with(':') || stmt.trim_end().ends_with(',');
+        let mut cont = stmt.trim_end().ends_with(':')
+            || stmt.trim_end().ends_with(',')
+            // a bare `return` continues (the operand list spans lines —
+            // the ShaveCodeGen shape funcs' 16-tuple returns)
+            || stmt.trim() == "return";
         if let Some(peek) = raw_iter.peek() {
             let p = peek.trim();
             if !p.is_empty()
@@ -454,7 +511,27 @@ fn module_header_complete(s: &str) -> bool {
         }
         prev = ch;
     }
-    p == 0 && b == 0 && a == 0 && c == 1 && s.trim_end().ends_with('{')
+    if p != 0 || b != 0 || a != 0 {
+        return false;
+    }
+    let t = s.trim_end();
+    if c == 1 && t.ends_with('{') {
+        // the body brace — UNLESS it opens an `attributes {` dict
+        // (the dict spans lines; the body '{' comes after its close)
+        let before = t[..t.len() - 1].trim_end();
+        return !before.ends_with("attributes");
+    }
+    // fully balanced, no body brace: the DECLARATION form (a func
+    // whose `attributes {...}` closed with no body following) —
+    // complete only when the return type is PRESENT (a mid-join
+    // header whose `->` rides a continuation line keeps joining)
+    c == 0 && {
+        let t2 = s.trim_end();
+        match t2.rsplit_once("->") {
+            Some((_, ret)) => !ret.trim().is_empty(),
+            None => false,
+        }
+    }
 }
 
 /// Delimiter balance ((), [], {}, <>) — a statement is complete when
@@ -568,6 +645,17 @@ fn parse_stmt(
         return Ok(());
     }
 
+    // SPACE-FORM custom assemblies (no operand parens):
+    // `%c = arith.constant 1 : i32`, `%sc = VPU.Empty : tensor<64xui8>`,
+    // `%s = VPU.Slice %input [offs] [sizes] : ty to ty`,
+    // `%r = Shave.ExternalKernel "name"` — the rider between the name
+    // and the ':' rides VERBATIM (lit_rider/lit_sig; the SSA operands
+    // it names bind to the arena values), the sig after ':' is the
+    // result type (`X to Y` = the Y)
+    if !rest.contains('(') {
+        return parse_space_form_op(ctx, body, rest, results, ssa_map, aliases, elem_aliases);
+    }
+
     // Dialect.Op(operands) [extra] {attrs} [: types] -> types [ {region} ]
     let paren_pos = rest
         .find('(')
@@ -656,6 +744,14 @@ fn parse_stmt(
     let result_tys: Vec<NdType> = if let Some((_, res)) = sig.split_once("->") {
         let mut tys = Vec::new();
         for t in split_commas(res.trim())? {
+            tys.push(parse_type_with_aliases(t.trim(), aliases, elem_aliases)?);
+        }
+        tys
+    } else if results.is_some() {
+        // result-only custom assemblies (`tensor.empty() : ty`,
+        // `VPU.Empty(...) : ty`) — the sig types are the RESULTS
+        let mut tys = Vec::new();
+        for t in split_commas(sig.trim())? {
             tys.push(parse_type_with_aliases(t.trim(), aliases, elem_aliases)?);
         }
         tys
@@ -1054,6 +1150,105 @@ fn parse_shape_cast(
     Ok(())
 }
 
+/// A space-form custom assembly op (no operand parens):
+/// `%r = dialect.op RIDER : SIG` — the rider's SSA tokens bind to the
+/// arena values, everything rides verbatim on lit_rider/lit_sig and
+/// the printer re-emits the statement byte-for-byte. The sig is the
+/// result type (`X to Y` — the cast/slice form — takes Y).
+#[allow(clippy::too_many_arguments)]
+fn parse_space_form_op(
+    ctx: &mut IrContext,
+    body: crate::vpux::ir::BlockId,
+    rest: &str,
+    results: Option<String>,
+    ssa_map: &mut HashMap<String, ValueId>,
+    aliases: &[(String, String)],
+    elem_aliases: &[(String, std::rc::Rc<crate::vpux::ir::types::QuantizedType>)],
+) -> Result<(), LitError> {
+    let mut toks = rest.split_whitespace();
+    let name_str = toks
+        .next()
+        .ok_or_else(|| LitError::Malformed(format!("op name: {rest}")))?;
+    let (dialect, op) = name_str
+        .split_once('.')
+        .ok_or_else(|| LitError::Malformed(format!("op name: {name_str}")))?;
+    // the rider: everything after the name up to the top-level ':'
+    // (a ':' inside <>/[]/()/{} does not end it)
+    let after_name = &rest[rest.find(name_str).unwrap() + name_str.len()..];
+    let mut depth = 0i32;
+    let mut prev = '\0';
+    let mut colon = None;
+    for (i, ch) in after_name.char_indices() {
+        match ch {
+            '<' | '(' | '[' | '{' => depth += 1,
+            '>' if prev != '-' => depth -= 1,
+            ')' | ']' | '}' => depth -= 1,
+            ':' if depth == 0 => {
+                colon = Some(i);
+                break;
+            }
+            _ => {}
+        }
+        prev = ch;
+    }
+    let (rider, sig) = match colon {
+        Some(i) => (after_name[..i].trim(), after_name[i + 1..].trim()),
+        None => (after_name.trim(), ""),
+    };
+    // result type: `X to Y` takes Y; a plain type is the result; no
+    // sig = no results
+    let res_ty = if sig.is_empty() {
+        None
+    } else if let Some((_, out)) = sig.split_once(" to ") {
+        Some(parse_type_with_aliases(out.trim(), aliases, elem_aliases)?)
+    } else {
+        Some(parse_type_with_aliases(sig, aliases, elem_aliases)?)
+    };
+    // the rider's leading SSA tokens are the operands (their ORIGINAL
+    // names ride in order — the printer renumbers them)
+    let mut operands = Vec::new();
+    let mut operand_names = Vec::new();
+    for tok in rider.split(|c: char| c == ',' || c == ' ') {
+        let tok = tok.trim();
+        if let Some(name) = tok.strip_prefix('%') {
+            if let Some(&v) = ssa_map.get(name) {
+                operands.push(v);
+                operand_names.push(name.to_string());
+            }
+        }
+    }
+    if results.is_some() && res_ty.is_none() {
+        return Err(LitError::Malformed(format!(
+            "space-form op has results but no type: {rest}"
+        )));
+    }
+    let created = {
+        let mut b = OpBuilder::new(ctx);
+        b.create(
+            OpName::new(dialect, op),
+            operands,
+            res_ty.into_iter().collect(),
+            body,
+        )
+    };
+    ctx.set_attr(created, "lit_rider", Attribute::Opaque(rider.to_string()));
+    if !operand_names.is_empty() {
+        ctx.set_attr(
+            created,
+            "lit_rider_names",
+            Attribute::Opaque(operand_names.join(",")),
+        );
+    }
+    if !sig.is_empty() {
+        ctx.set_attr(created, "lit_sig", Attribute::Opaque(sig.to_string()));
+    }
+    if let Some(r) = results {
+        let vid = ctx.op(created).results[0];
+        ssa_map.insert(r, vid);
+    }
+    Ok(())
+}
+
 /// `[0, 1, 2]` -> [0, 1, 2]
 fn parseInt_list(bracketed: &str) -> Result<Vec<i64>, LitError> {
     let t = bracketed.trim();
@@ -1082,6 +1277,24 @@ fn parse_type_with_aliases(
     elem_aliases: &[(String, std::rc::Rc<crate::vpux::ir::types::QuantizedType>)],
 ) -> Result<NdType, LitError> {
     let s = s.trim();
+    // BARE SCALAR TYPES (`index`, `i32`, `f16` — the shape-computation
+    // funcs' args/rets, arith constants): a rank-0 tensor on the
+    // substrate; the print round-trips the split's own scalar
+    // spelling (scalar_spellings — a SEPARATE table from the tensor
+    // spellings, so a split using both `tensor<..xi64>` and `index`
+    // prints each correctly)
+    if !s.starts_with("tensor<") && !s.starts_with('!') {
+        if let Ok((elem, quant)) = parse_elem_full(s, elem_aliases) {
+            let mut ty = NdType::new(
+                Shape::new(vec![]),
+                DimsOrder::from_num_dims(0),
+                elem,
+                MemoryKind::DDR,
+            );
+            ty.quant = quant;
+            return Ok(ty);
+        }
+    }
     let body = s
         .strip_prefix("tensor<")
         .and_then(|r| r.strip_suffix('>'))
@@ -1328,6 +1541,10 @@ fn parse_elem_full(
         "i16" | "si16" => ElemType::I16,
         "i32" | "si32" => ElemType::I32,
         "i64" | "si64" => ElemType::I64,
+        // mlir's index type (shape-func args/rets, arith constants) —
+        // sized as i64 on the substrate; the scalar spelling table
+        // round-trips the `index` spelling
+        "index" => ElemType::I64,
         "ui8" | "u8" => ElemType::U8,
         "ui16" | "u16" => ElemType::U16,
         "ui32" | "u32" => ElemType::U32,
@@ -1368,16 +1585,20 @@ fn print_elem(e: ElemType) -> &'static str {
 }
 
 pub fn print_type(t: &NdType) -> String {
-    print_type_in(t, &[], &[])
+    print_type_in(t, &[], &[], &[])
 }
 
 /// print_type with the split's element-type alias table: a quantized
 /// element type that parse-equals a declared `!qElemType` alias prints
 /// as the alias name (mlir's printer reuses declared type aliases).
+/// `scalar_spellings` spells RANK-0 types (the bare `index`/`i32`
+/// class — separate from the tensor spellings so a split mixing
+/// `tensor<..xi64>` and `index` prints each correctly).
 pub fn print_type_in(
     t: &NdType,
     elem_aliases: &[(String, std::rc::Rc<crate::vpux::ir::types::QuantizedType>)],
     elem_spellings: &[(crate::vpux::ir::types::ElemType, String)],
+    scalar_spellings: &[(crate::vpux::ir::types::ElemType, String)],
 ) -> String {
     let dims: Vec<String> = t
         .shape
@@ -1399,13 +1620,20 @@ pub fn print_type_in(
                 None => spelling,
             }
         }
-        None => print_elem_in(t.elem_type, elem_spellings),
+        None => {
+            if dims.is_empty() {
+                print_elem_in(t.elem_type, scalar_spellings)
+            } else {
+                print_elem_in(t.elem_type, elem_spellings)
+            }
+        }
     };
-    let mut inner = if dims.is_empty() {
-        elem_part
-    } else {
-        format!("{}x{}", dims.join("x"), elem_part)
-    };
+    // rank-0 = the bare scalar class (`index`, `i32`) — no tensor
+    // wrapper, no order encoding
+    if dims.is_empty() {
+        return elem_part;
+    }
+    let mut inner = format!("{}x{}", dims.join("x"), elem_part);
     // Core::BoundedTensorType's print: the bounds decoration carries
     // the dim bounds AND the order ALWAYS named (the encoding print,
     // even when the order is the rank default)
@@ -2469,6 +2697,7 @@ pub fn print_split(split: &LitSplit) -> String {
     // !qElemType.
     let elem_aliases = generate_elem_aliases(split);
     let elem_spellings = split.elem_spellings.clone();
+    let scalar_spellings = split.scalar_spellings.clone();
 
     // the module wrapper re-emits verbatim (the reference's own output
     // for a module-wrapped input is module-wrapped)
@@ -2493,7 +2722,12 @@ pub fn print_split(split: &LitSplit) -> String {
             .map(|(i, &v)| {
                 format!(
                     "%arg{i}: {}",
-                    print_type_in(&ctx.value(v).ty, &elem_aliases, &elem_spellings)
+                    print_type_in(
+                        &ctx.value(v).ty,
+                        &elem_aliases,
+                        &elem_spellings,
+                        &scalar_spellings
+                    )
                 )
             })
             .collect();
@@ -2507,10 +2741,27 @@ pub fn print_split(split: &LitSplit) -> String {
                 ctx.op(r)
                     .operands
                     .iter()
-                    .map(|&v| print_type_in(&ctx.value(v).ty, &elem_aliases, &elem_spellings))
+                    .map(|&v| {
+                        print_type_in(
+                            &ctx.value(v).ty,
+                            &elem_aliases,
+                            &elem_spellings,
+                            &scalar_spellings,
+                        )
+                    })
                     .collect()
             })
             .unwrap_or_default();
+        // the DECLARATION form: no body, the tail (` -> ty attributes
+        // {...}`) rides verbatim
+        if ctx.get_attr(f, "lit_is_decl") == Some(&Attribute::Bool(true)) {
+            let tail = match ctx.get_attr(f, "lit_decl_tail") {
+                Some(Attribute::Opaque(t)) => t.clone(),
+                _ => String::new(),
+            };
+            let _ = writeln!(out, "func.func @{}({}) {}", sym, args.join(", "), tail);
+            continue;
+        }
         let _ = writeln!(
             out,
             "func.func @{}({}) -> {} {{",
@@ -2541,7 +2792,14 @@ pub fn print_split(split: &LitSplit) -> String {
                     .op(op)
                     .operands
                     .iter()
-                    .map(|&v| print_type_in(&ctx.value(v).ty, &elem_aliases, &elem_spellings))
+                    .map(|&v| {
+                        print_type_in(
+                            &ctx.value(v).ty,
+                            &elem_aliases,
+                            &elem_spellings,
+                            &scalar_spellings,
+                        )
+                    })
                     .collect();
                 let _ = writeln!(out, "  return {} : {}", ops.join(", "), tys.join(", "));
                 continue;
@@ -2567,6 +2825,7 @@ pub fn print_split(split: &LitSplit) -> String {
                     &ctx.value(ctx.op(op).results[0]).ty,
                     &elem_aliases,
                     &elem_spellings,
+                    &scalar_spellings,
                 );
                 let (dense_text, base_text, transforms) = const_print_parts(ctx, op);
                 let mut line =
@@ -2586,6 +2845,53 @@ pub fn print_split(split: &LitSplit) -> String {
                 let _ = writeln!(out, "{line}");
                 continue;
             }
+            // space-form custom assemblies: the rider + sig re-emit
+            // verbatim (`arith.constant 1 : i32`, `VPU.Slice %x [o] [s]
+            // : ty to ty`, `VPU.Empty : ty`)
+            if let Some(Attribute::Opaque(rider)) = ctx.get_attr(op, "lit_rider") {
+                let sig = match ctx.get_attr(op, "lit_sig") {
+                    Some(Attribute::Opaque(s)) => format!(" : {s}"),
+                    _ => String::new(),
+                };
+                // the rider's SSA references renumber (MLIR printer
+                // semantics): the parse recorded the operand tokens'
+                // ORIGINAL names in order (lit_rider_names) — walk the
+                // rider's %-tokens, substituting each recorded name
+                // with its operand's renumbered name
+                let orig_names: Vec<&str> = match ctx.get_attr(op, "lit_rider_names") {
+                    Some(Attribute::Opaque(s)) => s.split(',').collect(),
+                    _ => Vec::new(),
+                };
+                let mut next_orig = 0usize;
+                let mut rider_s = String::new();
+                let mut rest = rider.as_str();
+                while let Some(p) = rest.find('%') {
+                    rider_s.push_str(&rest[..p]);
+                    let after_pct = &rest[p + 1..];
+                    let end = after_pct
+                        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.'))
+                        .unwrap_or(after_pct.len());
+                    let name = &after_pct[..end];
+                    let sub = if orig_names.get(next_orig) == Some(&name) {
+                        next_orig += 1;
+                        let v = ctx.op(op).operands.get(next_orig - 1).copied();
+                        v.map(|v| name_of(v, &names))
+                            .unwrap_or_else(|| format!("%{name}"))
+                    } else {
+                        format!("%{name}")
+                    };
+                    rider_s.push_str(&sub);
+                    rest = &after_pct[end..];
+                }
+                rider_s.push_str(rest);
+                let rider_s = if rider_s.is_empty() {
+                    String::new()
+                } else {
+                    format!(" {rider_s}")
+                };
+                let _ = writeln!(out, "  {res}{}{rider_s}{sig}", ctx.op(op).name);
+                continue;
+            }
             if ctx.op(op).name == OpName::new("IE", "Slice") {
                 // the custom assembly: $input $offsets $sizes : ty to ty
                 let input = name_of(ctx.op(op).operands[0], &names);
@@ -2597,11 +2903,13 @@ pub fn print_split(split: &LitSplit) -> String {
                     &ctx.value(ctx.op(op).operands[0]).ty,
                     &elem_aliases,
                     &elem_spellings,
+                    &scalar_spellings,
                 );
                 let out_ty = print_type_in(
                     &ctx.value(ctx.op(op).results[0]).ty,
                     &elem_aliases,
                     &elem_spellings,
+                    &scalar_spellings,
                 );
                 let _ = writeln!(
                     out,
@@ -2620,11 +2928,13 @@ pub fn print_split(split: &LitSplit) -> String {
                     &ctx.value(ctx.op(op).operands[0]).ty,
                     &elem_aliases,
                     &elem_spellings,
+                    &scalar_spellings,
                 );
                 let out_ty = print_type_in(
                     &ctx.value(ctx.op(op).results[0]).ty,
                     &elem_aliases,
                     &elem_spellings,
+                    &scalar_spellings,
                 );
                 let _ = writeln!(
                     out,
@@ -2799,13 +3109,27 @@ pub fn print_split(split: &LitSplit) -> String {
                 .op(op)
                 .operands
                 .iter()
-                .map(|&v| print_type_in(&ctx.value(v).ty, &elem_aliases, &elem_spellings))
+                .map(|&v| {
+                    print_type_in(
+                        &ctx.value(v).ty,
+                        &elem_aliases,
+                        &elem_spellings,
+                        &scalar_spellings,
+                    )
+                })
                 .collect();
             let res_tys: Vec<String> = ctx
                 .op(op)
                 .results
                 .iter()
-                .map(|&r| print_type_in(&ctx.value(r).ty, &elem_aliases, &elem_spellings))
+                .map(|&r| {
+                    print_type_in(
+                        &ctx.value(r).ty,
+                        &elem_aliases,
+                        &elem_spellings,
+                        &scalar_spellings,
+                    )
+                })
                 .collect();
             let sig = if res_tys.is_empty() {
                 format!(": {}", opnd_tys.join(", "))
@@ -3486,6 +3810,88 @@ func.func @f(%arg0: tensor<2x3x4xf16>, %arg1: tensor<1x3x1xf16>) -> tensor<2x3x4
         // -> arrow does not open depth
         let (_, r) = split_trailing_region(" -> tensor<1x2xf16> { x }");
         assert!(r.is_some());
+    }
+
+    #[test]
+    fn scalar_type_forms() {
+        // bare scalar types (index/i32/f16) as args, rets, and the
+        // return operand types — rank-0 on the substrate, the scalar
+        // spelling table round-trips them; the nested module symbol
+        // form (@VPU.SW) rides along
+        let t = r#"
+module @BroadcastH {
+  module @VPU.SW {
+    func.func @generated_info_0(%arg0: index, %arg1: index, %arg2: index) -> (index, index) {
+      %c1 = arith.constant 1 : index
+      %c0 = arith.constant 0 : index
+      return %arg0, %arg1 : index, index
+    }
+  }
+}
+"#;
+        let r = parse_split(t);
+        let msg = match &r {
+            Ok(_) => "Ok".to_string(),
+            Err(e) => format!("{e}"),
+        };
+        eprintln!("nested-module scalar repro: {msg}");
+        let split = r.unwrap();
+        let out = print_split(&split);
+        assert!(out.contains("%arg0: index"), "{out}");
+        assert!(out.contains("-> (index, index)"), "{out}");
+    }
+
+    #[test]
+    fn space_form_ops_and_decls() {
+        // arith.constant (space-form + literal rider), VPU.Empty,
+        // the multi-line return, the nested module symbols, and the
+        // DECLARATION form (attributes dict, no body)
+        let t = r#"
+module @BroadcastH {
+  module @VPU.SW {
+    func.func @generated_info_0(%arg0: index, %arg1: index) -> (index, index, index, index) {
+      %c1 = arith.constant 1 : index
+      %c0 = arith.constant 0 : index
+      return
+        %c1, %arg0,
+          %c0, %arg1 : index, index
+    }
+    func.func nested @generated_0(%arg0: tensor<1x?x?x?xf16>, %arg1: index) -> tensor<1x?x?x?xf16> attributes {
+      kernelInfo = #VPU.KernelInfo<
+        tilingInfoFunc = @generated_info_0,
+        tilingAxes = [1, 2, 3]>
+    }
+  }
+}
+"#;
+        let split = parse_split(t).unwrap();
+        let out = print_split(&split);
+        assert!(out.contains("%0 = arith.constant 1 : index"), "{out}");
+        assert!(out.contains("%1 = arith.constant 0 : index"), "{out}");
+        assert!(
+            out.contains("return %0, %arg0, %1, %arg1 : index, index"),
+            "{out}"
+        );
+        assert!(
+            out.contains("attributes { kernelInfo = #VPU.KernelInfo< tilingInfoFunc = @generated_info_0, tilingAxes = [1, 2, 3]> }"),
+            "{out}"
+        );
+        // VPU.Slice / VPU.Empty space forms round-trip verbatim
+        let t2 = r#"
+func.func @f(%input: tensor<1x8x60x60xf16>) -> tensor<1x4x60x60xf16> {
+    %slice0 = VPU.Slice %input [0, 2, 0, 0] [1, 4, 60, 60] : tensor<1x8x60x60xf16> to tensor<1x4x60x60xf16>
+    %sc = VPU.Empty : tensor<64xui8>
+    return %slice0 : tensor<1x4x60x60xf16>
+}
+"#;
+        let split2 = parse_split(t2).unwrap();
+        let out2 = print_split(&split2);
+        assert!(
+            out2.contains("%slice0 = VPU.Slice %arg0 [0, 2, 0, 0] [1, 4, 60, 60] : tensor<1x8x60x60xf16> to tensor<1x4x60x60xf16>")
+                || out2.contains("%0 = VPU.Slice %arg0 [0, 2, 0, 0] [1, 4, 60, 60] : tensor<1x8x60x60xf16> to tensor<1x4x60x60xf16>"),
+            "{out2}"
+        );
+        assert!(out2.contains("VPU.Empty : tensor<64xui8>"), "{out2}");
     }
 
     #[test]
