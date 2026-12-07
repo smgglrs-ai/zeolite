@@ -124,6 +124,58 @@ impl RewritePattern for ScatterUpdateConvertConstToAttr {
 // IE.TransposeOp::ConvertConstToAttr (transpose.cpp:120-152)
 // ---------------------------------------------------------------------------
 
+/// quantize_cast.cpp:69-96 `FuseQuantizeCasts` — a CANONICALIZATION
+/// PATTERN (registered through IE::QuantizeCastOp::getCanonicalization
+/// Patterns): QC(QC(x, t2), t3) -> QC(x, t3), no type guard. Distinct
+/// from the FOLD hook (try_fold's QuantizeCast arm): the greedy
+/// pattern drivers only run op->fold, so a pass like
+/// propagate-affine-reshape leaves adjacent QuantizeCast pairs for the
+/// LATER canonicalizer to fuse (MoveLUTQuantizeCast's own CHECKed
+/// output).
+struct FuseQuantizeCasts;
+
+impl RewritePattern for FuseQuantizeCasts {
+    fn name(&self) -> &'static str {
+        "FuseQuantizeCasts"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/IE/IR/ops/quantize_cast.cpp:69-96"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(OpName::new("IE", "QuantizeCast"))
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
+        if rw.ctx.op(op).name != OpName::new("IE", "QuantizeCast") {
+            return Ok(false);
+        }
+        let input = rw.ctx.op(op).operands[0];
+        let Some(def) = rw.ctx.defining_op(input) else {
+            return Ok(false);
+        };
+        if rw.ctx.op(def).name != OpName::new("IE", "QuantizeCast") {
+            return Ok(false);
+        }
+        let inner_input = rw.ctx.op(def).operands[0];
+        let dst = rw.ctx.get_attr(op, "dst_elem_type").cloned();
+        let out_ty = rw.ctx.value(rw.ctx.op(op).results[0]).ty.clone();
+        let loc = rw.ctx.op(op).loc.clone().unwrap_or_default();
+        let collapsed = crate::vpux::ir::create_op_at(
+            rw.ctx,
+            OpName::new("IE", "QuantizeCast"),
+            vec![inner_input],
+            vec![out_ty],
+            Some(loc),
+            crate::vpux::ir::InsertPos::Before(op),
+        );
+        if let Some(d) = dst {
+            rw.ctx.set_attr(collapsed, "dst_elem_type", d);
+        }
+        let new_v = rw.ctx.op(collapsed).results[0];
+        rw.replace_op(op, &[new_v]);
+        Ok(true)
+    }
+}
+
 struct ConvertConstToAttr;
 
 impl RewritePattern for ConvertConstToAttr {
@@ -727,31 +779,11 @@ pub(crate) fn try_fold(ctx: &mut IrContext, op: OpId) -> Result<bool, String> {
                 ctx.erase_op(op);
                 return Ok(true);
             }
-            // FuseQuantizeCasts (:69-96): QC(QC(x, t2), t3) -> QC(x, t3)
-            // (the canonicalization pattern's own form, no type guard)
-            if let Some(def) = ctx.defining_op(input) {
-                if ctx.op(def).name == OpName::new("IE", "QuantizeCast") {
-                    let inner_input = ctx.op(def).operands[0];
-                    let dst = ctx.get_attr(op, "dst_elem_type").cloned();
-                    let out_ty = ctx.value(results[0]).ty.clone();
-                    let loc = ctx.op(op).loc.clone().unwrap_or_default();
-                    let collapsed = crate::vpux::ir::create_op_at(
-                        ctx,
-                        OpName::new("IE", "QuantizeCast"),
-                        vec![inner_input],
-                        vec![out_ty],
-                        Some(loc),
-                        InsertPos::Before(op),
-                    );
-                    if let Some(d) = dst {
-                        ctx.set_attr(collapsed, "dst_elem_type", d);
-                    }
-                    let new_v = ctx.op(collapsed).results[0];
-                    ctx.replace_all_uses_with(results[0], new_v);
-                    ctx.erase_op(op);
-                    return Ok(true);
-                }
-            }
+            // FuseQuantizeCasts (:69-96) is a CANONICALIZATION
+            // PATTERN, not a fold hook — the greedy driver's op->fold
+            // never runs it (MoveLUTQuantizeCast's own output keeps the
+            // adjacent QC pair for the LATER canonicalizer); it runs in
+            // the pattern set below (FuseQuantizeCasts)
             // :60-62 — the const arm: CastElemType at the quant type
             // (the QuantizeCast-into-the-weight-const fold)
             let out_ty = ctx.value(results[0]).ty.clone();
@@ -6814,6 +6846,9 @@ impl Pass for CanonicalizerPass {
             // (transpose.cpp:393-398) then ReshapeOp's (reshape.cpp:230-233)
             let mut set = PatternSet::new();
             set.add(Box::new(ConvertConstToAttr));
+            // IE.QuantizeCastOp::getCanonicalizationPatterns
+            // (quantize_cast.cpp:99-103) — FuseQuantizeCasts
+            set.add(Box::new(FuseQuantizeCasts));
             set.add(Box::new(ScatterUpdateConvertConstToAttr));
             // IE.ScatterElementsUpdateOp::getCanonicalizationPatterns
             // (scatter_elements_update.cpp:117-121) — ConvertConstToAttr

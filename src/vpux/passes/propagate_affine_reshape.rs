@@ -34,6 +34,16 @@ fn shape_of(ctx: &IrContext, v: ValueId) -> Vec<i64> {
     ctx.value(v).ty.shape.raw().to_vec()
 }
 
+/// IE::isPerAxisQuant (quantization.cpp:29-33) — the value's element
+/// type is a UniformQuantizedPerAxisType (on this substrate: the
+/// NdType's quant decoration is the UniformPerAxis form).
+fn is_per_axis_quant(ctx: &IrContext, v: ValueId) -> bool {
+    matches!(
+        ctx.value(v).ty.quant.as_deref(),
+        Some(crate::vpux::ir::types::QuantizedType::UniformPerAxis { .. })
+    )
+}
+
 /// utils/shape_utils.cpp `getPositiveAxisInd`.
 fn positive_axis_ind(axis: i64, rank: usize) -> i64 {
     if axis < 0 {
@@ -1366,6 +1376,10 @@ impl RewritePattern for MoveThroughAdd {
         if rw.ctx.value(in1).ty != rw.ctx.value(in2).ty {
             return Ok(false);
         }
+        // :1287 — per-axis quant IO bars the swap
+        if is_per_axis_quant(rw.ctx, rw.ctx.op(op).results[0]) || is_per_axis_quant(rw.ctx, in1) {
+            return Ok(false);
+        }
         // per-axis quant is corpus-absent (f16); the gate
         let (input_order, output_order) = (
             rw.ctx.value(in1).ty.order,
@@ -1466,6 +1480,10 @@ impl RewritePattern for MoveThroughOneInputEltwise {
         let Some(ar) = single_use_ar_def(rw.ctx, input) else {
             return Ok(false);
         };
+        // :1596 — per-axis quant IO bars the swap
+        if is_per_axis_quant(rw.ctx, input) || is_per_axis_quant(rw.ctx, rw.ctx.op(op).results[0]) {
+            return Ok(false);
+        }
         // :1592-1596 — per-axis quant gate (corpus f16)
         // :1598-1604 — ConvertShapeTo4D's 2D->4D->2D sandwich stays
         if ie::does_affine_reshape_change_rank(rw.ctx, ar) {
@@ -1606,6 +1624,10 @@ impl RewritePattern for MoveThroughQuantizeCast {
         if !single_use(rw.ctx, rw.ctx.op(op).results[0]) {
             return Ok(false);
         }
+        // :1777 — per-axis quant IO bars the swap
+        if is_per_axis_quant(rw.ctx, input) || is_per_axis_quant(rw.ctx, rw.ctx.op(op).results[0]) {
+            return Ok(false);
+        }
         // :1784-1796 — the swap fires when the cast feeds an AR or closes
         // a QuantizeCast -> AR(s) -> QuantizeCast chain
         let users: Vec<OpId> = rw
@@ -1622,11 +1644,14 @@ impl RewritePattern for MoveThroughQuantizeCast {
         if !user_is_ar && !enables_quantize_cast_pair_fusion(rw.ctx, op, ar) {
             return Ok(false);
         }
-        // :1798-1805
-        let out_elem = rw.ctx.value(rw.ctx.op(op).results[0]).ty.elem_type;
+        // :1798-1805 — the moved cast keeps its QUANT decoration (the
+        // dst elem type is the quantized type; the result = the AR
+        // input's shape with the cast's own elem/quant)
+        let qc_res_ty = rw.ctx.value(rw.ctx.op(op).results[0]).ty.clone();
         let ar_input = rw.ctx.op(ar).operands[0];
         let mut out_ty = rw.ctx.value(ar_input).ty.clone();
-        out_ty.elem_type = out_elem;
+        out_ty.elem_type = qc_res_ty.elem_type;
+        out_ty.quant = qc_res_ty.quant.clone();
         let loc = ie::take_op_loc(rw.ctx, op, "quantize_in");
         let new_qc = rw.create_before(
             op,
@@ -1644,16 +1669,37 @@ impl RewritePattern for MoveThroughQuantizeCast {
     }
 }
 
-/// :1723-1743 `enablesQuantizeCastPairFusion` — the dst must be a
-/// QuantileType (never on the f16 corpus; the reference gate preserved
-/// as false-carrying) and the upstream chain must close on a single-use
-/// QuantizeCast.
-fn enables_quantize_cast_pair_fusion(ctx: &IrContext, _qc: OpId, ar: OpId) -> bool {
-    // the quantile check: the substrate's f16 corpus never carries
-    // quant::QuantileType dst elem types — the reference's own gate
-    // returns false before the chain walk for every non-quantile cast
-    let _ = (ctx, ar);
-    false
+/// :1723-1743 `enablesQuantizeCastPairFusion` — the cast's dst quant
+/// type has a QUANTILE storage (the LUT form), and its AffineReshape
+/// producer chain (single-use reshapes) terminates in a single-use
+/// upstream QuantizeCast: lifting places the pair adjacent for the
+/// FuseQuantizeCasts canonicalization.
+fn enables_quantize_cast_pair_fusion(ctx: &IrContext, qc: OpId, ar: OpId) -> bool {
+    let dst_quant = match ctx.value(ctx.op(qc).results[0]).ty.quant.as_deref() {
+        Some(q) => q.clone(),
+        None => return false,
+    };
+    if !matches!(
+        dst_quant.storage(),
+        crate::vpux::ir::types::QuantStorage::Quantile(_)
+    ) {
+        return false;
+    }
+    let mut chain_src = ctx.op(ar).operands[0];
+    loop {
+        match ctx.defining_op(chain_src) {
+            Some(up) if ctx.op(up).name == OpName::new("IE", "AffineReshape") => {
+                if !single_use(ctx, ctx.op(up).results[0]) {
+                    return false;
+                }
+                chain_src = ctx.op(up).operands[0];
+            }
+            Some(up) if ctx.op(up).name == OpName::new("IE", "QuantizeCast") => {
+                return single_use(ctx, ctx.op(up).results[0]);
+            }
+            _ => return false,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

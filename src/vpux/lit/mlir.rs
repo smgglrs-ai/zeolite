@@ -83,11 +83,60 @@ pub struct LitSplit {
     /// printer reuses the name when the same quant type is re-emitted
     /// — mlir's own alias table behavior).
     pub elem_aliases: Vec<(String, std::rc::Rc<crate::vpux::ir::types::QuantizedType>)>,
+    /// The element-type SPELLINGS learned from the source: mlir
+    /// distinguishes signless `i64`/`i4` from signed `si64`/`si4` —
+    /// the substrate's ElemType merges them, so the printer
+    /// round-trips the split's own spelling (no lit split mixes
+    /// spellings of one width; a learned table is exact).
+    pub elem_spellings: Vec<(crate::vpux::ir::types::ElemType, String)>,
 }
 
 /// Parse one split's text (comments stripped by the caller is NOT
 /// required — comment lines are skipped here; CHECK directives are
 /// comments and are ignored by the IR parser).
+/// Scan a split's source for plain element-type spellings inside
+/// `tensor<...>` types (the last 'x'-separated component of the dims
+/// part, followed by '>' or the layout-attr comma). Quant alias elems
+/// (`!qElemType`) and nested quant bodies are skipped — only the
+/// signless/signed integer and float spellings are learned.
+fn learn_elem_spellings(text: &str) -> Vec<(crate::vpux::ir::types::ElemType, String)> {
+    let b = text.as_bytes();
+    let mut out: Vec<(crate::vpux::ir::types::ElemType, String)> = Vec::new();
+    let mut i = 0usize;
+    while let Some(rel) = text[i..].find("tensor<") {
+        let start = i + rel + "tensor<".len();
+        // scan to the matching '>' (quant bodies nest <>)
+        let mut depth = 1i32;
+        let mut j = start;
+        while j < b.len() && depth > 0 {
+            match b[j] {
+                b'<' => depth += 1,
+                b'>' => depth -= 1,
+                _ => {}
+            }
+            j += 1;
+        }
+        let inner = &text[start..j.saturating_sub(1)];
+        // the dims part: up to the top-level ', {'
+        let dims = match inner.find(", {") {
+            Some(p) => &inner[..p],
+            None => inner,
+        };
+        if let Some(xpos) = dims.rfind('x') {
+            let elem = dims[xpos + 1..].trim();
+            if !elem.starts_with('!') && !elem.is_empty() {
+                if let Ok((e, _)) = parse_elem_full(elem, &[]) {
+                    if !out.iter().any(|(k, _)| *k == e) {
+                        out.push((e, elem.to_string()));
+                    }
+                }
+            }
+        }
+        i = j;
+    }
+    out
+}
+
 pub fn parse_split(text: &str) -> Result<LitSplit, LitError> {
     let mut ctx = IrContext::default();
     let module_block = ctx.module_block();
@@ -175,6 +224,7 @@ pub fn parse_split(text: &str) -> Result<LitSplit, LitError> {
         func,
         aliases,
         elem_aliases,
+        elem_spellings: learn_elem_spellings(text),
     })
 }
 
@@ -897,6 +947,15 @@ fn parse_elem_full(
     Ok((e, None))
 }
 
+/// The mlir pretty spelling (transposed from parse_elem); the split's
+/// learned spelling table overrides (signless i64 vs signed si64).
+fn print_elem_in(e: ElemType, spellings: &[(ElemType, String)]) -> String {
+    if let Some((_, s)) = spellings.iter().find(|(k, _)| *k == e) {
+        return s.clone();
+    }
+    print_elem(e).to_string()
+}
+
 /// The mlir pretty spelling (transposed from parse_elem).
 fn print_elem(e: ElemType) -> &'static str {
     match e {
@@ -919,7 +978,7 @@ fn print_elem(e: ElemType) -> &'static str {
 }
 
 pub fn print_type(t: &NdType) -> String {
-    print_type_in(t, &[])
+    print_type_in(t, &[], &[])
 }
 
 /// print_type with the split's element-type alias table: a quantized
@@ -928,6 +987,7 @@ pub fn print_type(t: &NdType) -> String {
 pub fn print_type_in(
     t: &NdType,
     elem_aliases: &[(String, std::rc::Rc<crate::vpux::ir::types::QuantizedType>)],
+    elem_spellings: &[(crate::vpux::ir::types::ElemType, String)],
 ) -> String {
     let dims: Vec<String> = t
         .shape
@@ -949,7 +1009,7 @@ pub fn print_type_in(
                 None => spelling,
             }
         }
-        None => print_elem(t.elem_type).to_string(),
+        None => print_elem_in(t.elem_type, elem_spellings),
     };
     let mut inner = if dims.is_empty() {
         elem_part
@@ -1985,6 +2045,7 @@ pub fn print_split(split: &LitSplit) -> String {
     // reusing input-declared names)
     let mut used_aliases: Vec<(String, String)> = Vec::new();
     let elem_aliases = split.elem_aliases.clone();
+    let elem_spellings = split.elem_spellings.clone();
 
     for f in ctx.get_ops_by_name(ctx.module_block(), "func", "func") {
         let sym = match ctx.get_attr(f, "sym_name") {
@@ -2002,7 +2063,7 @@ pub fn print_split(split: &LitSplit) -> String {
             .map(|(i, &v)| {
                 format!(
                     "%arg{i}: {}",
-                    print_type_in(&ctx.value(v).ty, &elem_aliases)
+                    print_type_in(&ctx.value(v).ty, &elem_aliases, &elem_spellings)
                 )
             })
             .collect();
@@ -2016,7 +2077,7 @@ pub fn print_split(split: &LitSplit) -> String {
                 ctx.op(r)
                     .operands
                     .iter()
-                    .map(|&v| print_type_in(&ctx.value(v).ty, &elem_aliases))
+                    .map(|&v| print_type_in(&ctx.value(v).ty, &elem_aliases, &elem_spellings))
                     .collect()
             })
             .unwrap_or_default();
@@ -2050,7 +2111,7 @@ pub fn print_split(split: &LitSplit) -> String {
                     .op(op)
                     .operands
                     .iter()
-                    .map(|&v| print_type_in(&ctx.value(v).ty, &elem_aliases))
+                    .map(|&v| print_type_in(&ctx.value(v).ty, &elem_aliases, &elem_spellings))
                     .collect();
                 let _ = writeln!(out, "  return {} : {}", ops.join(", "), tys.join(", "));
                 continue;
@@ -2072,7 +2133,11 @@ pub fn print_split(split: &LitSplit) -> String {
                 format!("{} = ", res_names.join(", "))
             };
             if ctx.op(op).name == OpName::new("const", "Declare") {
-                let ty = print_type_in(&ctx.value(ctx.op(op).results[0]).ty, &elem_aliases);
+                let ty = print_type_in(
+                    &ctx.value(ctx.op(op).results[0]).ty,
+                    &elem_aliases,
+                    &elem_spellings,
+                );
                 let (dense_text, base_text, transforms) = const_print_parts(ctx, op);
                 let mut line =
                     format!("  {res}const.Declare {ty} = dense<{dense_text}> : {base_text}");
@@ -2092,8 +2157,16 @@ pub fn print_split(split: &LitSplit) -> String {
                     int_array_text(ctx.get_attr(op, "static_offsets")),
                     int_array_text(ctx.get_attr(op, "static_sizes")),
                 );
-                let in_ty = print_type_in(&ctx.value(ctx.op(op).operands[0]).ty, &elem_aliases);
-                let out_ty = print_type_in(&ctx.value(ctx.op(op).results[0]).ty, &elem_aliases);
+                let in_ty = print_type_in(
+                    &ctx.value(ctx.op(op).operands[0]).ty,
+                    &elem_aliases,
+                    &elem_spellings,
+                );
+                let out_ty = print_type_in(
+                    &ctx.value(ctx.op(op).results[0]).ty,
+                    &elem_aliases,
+                    &elem_spellings,
+                );
                 let _ = writeln!(
                     out,
                     "  {res}IE.Slice {input} {offs} {sizes} : {in_ty} to {out_ty}"
@@ -2209,13 +2282,13 @@ pub fn print_split(split: &LitSplit) -> String {
                 .op(op)
                 .operands
                 .iter()
-                .map(|&v| print_type_in(&ctx.value(v).ty, &elem_aliases))
+                .map(|&v| print_type_in(&ctx.value(v).ty, &elem_aliases, &elem_spellings))
                 .collect();
             let res_tys: Vec<String> = ctx
                 .op(op)
                 .results
                 .iter()
-                .map(|&r| print_type_in(&ctx.value(r).ty, &elem_aliases))
+                .map(|&r| print_type_in(&ctx.value(r).ty, &elem_aliases, &elem_spellings))
                 .collect();
             let sig = if res_tys.is_empty() {
                 format!(": {}", opnd_tys.join(", "))

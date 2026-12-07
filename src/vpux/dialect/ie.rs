@@ -1237,12 +1237,16 @@ pub fn create_affine_reshape(
     out_order: DimsOrder,
 ) -> OpId {
     let elem = ctx.value(input).ty.elem_type;
-    let out_ty = NdType::new(
+    let mut out_ty = NdType::new(
         Shape(out_shape.to_vec()),
         out_order,
         elem,
         ctx.value(input).ty.mem_kind,
     );
+    // the AR preserves the element type INCLUDING its quant decoration
+    // (the quantized-element reshape case — MoveLUTQuantizeCast's
+    // product carries !lutType through the moved reshape)
+    out_ty.quant = ctx.value(input).ty.quant.clone();
     let op = crate::vpux::ir::create_op_at(
         ctx,
         OpName::new("IE", "AffineReshape"),
