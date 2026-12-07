@@ -2396,6 +2396,34 @@ fn main() {
                         ctx.values.len()
                     );
                 }
+                // MILE-46 round 2 (the peak-attribution instrument):
+                // the LIVE const-window census — every block-linked
+                // op's Bytes attrs (content/content_bytes class), the
+                // count + the summed byte total. ZEOLITE_DSIE_CONST_BYTES
+                // gates the line (stderr, diagnostic-only); the evening
+                // walk runs with it to attribute the peak: live window
+                // bytes vs the arena vs the rest is the lever-5 fork
+                // (window dedup/materialization vs slot classes).
+                if std::env::var("ZEOLITE_DSIE_CONST_BYTES").is_ok() {
+                    let (mut n_win, mut n_bytes, mut n_ops) = (0usize, 0usize, 0usize);
+                    for op in ctx.walk_block(ctx.module_block()) {
+                        let od = ctx.op(op);
+                        let mut op_bytes = 0usize;
+                        for a in od.attrs.values() {
+                            if let zeolite::vpux::ir::Attribute::Bytes(b) = a {
+                                n_win += 1;
+                                op_bytes += b.len();
+                            }
+                        }
+                        if op_bytes > 0 {
+                            n_ops += 1;
+                        }
+                        n_bytes += op_bytes;
+                    }
+                    eprintln!(
+                        "vpux-dsie:      const-bytes: {n_ops} const ops / {n_win} windows / {n_bytes} bytes live"
+                    );
+                }
                 if std::env::var("ZEOLITE_DSIE_NO_COMPACTION").is_ok() {
                     return;
                 }

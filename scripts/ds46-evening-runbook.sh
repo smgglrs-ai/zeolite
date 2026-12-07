@@ -11,8 +11,9 @@ echo "=== (1) THE MEMORY MEASUREMENT WALK (the levers' before/after) ==="
 # the profile: per-member VmRSS on every leg + the post-import print +
 # the streamed emission. Compare vs the mile-45 baseline peak ~19.2 GB
 # (the ds46-sc2 walk's 18601 MB) and the reference's 7.09 GB.
-DS45_HEAVY=19G bash "$HERE/ds45-ours-fa-entry.sh" ds46-mem1
+DS45_HEAVY=19G ZEOLITE_DSIE_CONST_BYTES=1 bash "$HERE/ds45-ours-fa-entry.sh" ds46-mem1
 python3 "$HERE/ds46-mem-profile.py" "$OUT/ds46-mem1.log"
+grep "const-bytes:" "$OUT/ds46-mem1.log" | sort -t/ -k3 -n | tail -5  # the live-window curve's top
 
 echo "=== (2) THE BLOB PIN RE-CHECK (the levers must be byte-neutral) ==="
 stat -c '%s bytes' "$OUT/ds46-mem1.blob"   # expect 1530470976 (the sc2 value)
