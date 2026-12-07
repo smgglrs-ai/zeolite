@@ -44,7 +44,15 @@ fn is_nce_op(name: &OpName) -> bool {
 
 /// `changeMemSpace` — the same type with the memory kind replaced.
 fn with_mem_kind(ty: &NdType, kind: MemoryKind) -> NdType {
-    NdType::new(Shape(ty.shape.0.clone()), ty.order, ty.elem_type, kind)
+    // NDTypeInterface::changeMemSpace — the element type is preserved
+    // VERBATIM incl. the quant decoration (the weights' !quant.quantile
+    // type must ride the +21757 CMX Copies or the DPU serializer
+    // cannot derive the palletization LUT — the golden's wt_plt_cfg=3
+    // + pallet[8] words; MILE-44)
+    NdType {
+        mem_kind: kind,
+        ..ty.clone()
+    }
 }
 
 /// adjust_memory_space.cpp:40-78 `insertCmxCopies` — the input side:

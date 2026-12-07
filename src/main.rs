@@ -3286,12 +3286,29 @@ fn main() {
                         for (i, e) in entries.iter_mut().enumerate() {
                             let tp = std::time::Instant::now();
                             match e.run(&mut ctx, &pc) {
-                                Ok(()) => println!(
-                                    "vpux-dsie: [DHW{:>3}] PASS {:<58} {:>9.1} ms",
-                                    i,
-                                    e.name(),
-                                    tp.elapsed().as_secs_f64() * 1e3
-                                ),
+                                Ok(()) => {
+                                    println!(
+                                        "vpux-dsie: [DHW{:>3}] PASS {:<58} {:>9.1} ms",
+                                        i,
+                                        e.name(),
+                                        tp.elapsed().as_secs_f64() * 1e3
+                                    );
+                                    // MILE-44: the quant-decoration census
+                                    // over the DefaultHW members (the
+                                    // weights' !quant.quantile type's
+                                    // front-chain death point)
+                                    if std::env::var("ZEOLITE_DSIE_QUANT_CENSUS").is_ok() {
+                                        let n_quant = ctx
+                                            .values
+                                            .iter()
+                                            .filter(|v| v.ty.quant.is_some())
+                                            .count();
+                                        println!(
+                                            "vpux-dsie: quantcensus[DHW{i:>3}] {}: {n_quant} quant values",
+                                            e.name()
+                                        );
+                                    }
+                                }
                                 Err(err) => {
                                     println!(
                                         "vpux-dsie: [DHW{:>3}] STOP {:<58} {}",
@@ -3782,6 +3799,28 @@ fn main() {
                                                             d
                                                         );
                                                         bpre = post.clone();
+                                                        // MILE-44: the quant-
+                                                        // decoration census —
+                                                        // where the weights'
+                                                        // !quant.quantile type
+                                                        // dies on the way to
+                                                        // the DPU emitter (the
+                                                        // palletization LUT's
+                                                        // source)
+                                                        if std::env::var(
+                                                            "ZEOLITE_DSIE_QUANT_CENSUS",
+                                                        )
+                                                        .is_ok()
+                                                        {
+                                                            let n_quant = ctx
+                                                                .values
+                                                                .iter()
+                                                                .filter(|v| v.ty.quant.is_some())
+                                                                .count();
+                                                            println!(
+                                                                "vpux-dsie: quantcensus[{i:>3}] {name}: {n_quant} quant values"
+                                                            );
+                                                        }
                                                         if bt_census == Some(i) {
                                                             let mut rows: Vec<(String, u32)> =
                                                                 post.into_iter().collect();
@@ -3822,11 +3861,17 @@ fn main() {
                                                                             .map(|&r| {
                                                                                 let t = &ctx.value(r).ty;
                                                                                 format!(
-                                                                                    "{:?}|{:?}|{:?}|{:?}",
+                                                                                    "{:?}|{:?}|{:?}|{:?}|{}",
                                                                                     t.shape.raw(),
                                                                                     t.order.to_permutation(),
                                                                                     t.elem_type,
-                                                                                    t.mem_kind
+                                                                                    t.mem_kind,
+                                                                                    match &t.quant {
+                                                                                        Some(q) => q
+                                                                                            .to_mlir_string(),
+                                                                                        None =>
+                                                                                            "-".to_string(),
+                                                                                    }
                                                                                 )
                                                                             })
                                                                             .collect();

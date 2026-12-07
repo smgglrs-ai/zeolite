@@ -2317,6 +2317,61 @@ fn emit_dpu_tasks(
                 }
             }),
         };
+        // MILE-44 debug: the pallet-decline census (the quant decoration
+        // dropped upstream would show here — elem + the quant storage
+        // class of the task's weights operand)
+        if std::env::var("ZEOLITE_DEBUG_PALLET").is_ok() && weights_v.is_some() {
+            let ty = ctx.value_type(weights_v.unwrap());
+            let qdesc = match &ty.quant {
+                None => "NO-QUANT".to_string(),
+                Some(q) => match q.storage() {
+                    crate::vpux::ir::types::QuantStorage::Quantile(qt) => {
+                        format!(
+                            "quantile[{}]x{}",
+                            qt.storage.bit_width(),
+                            qt.quantiles.len()
+                        )
+                    }
+                    crate::vpux::ir::types::QuantStorage::Elem(e) => {
+                        format!("elem{}", e.bit_width())
+                    }
+                },
+            };
+            eprintln!(
+                "pallet: task {:?} elem {:?} quant {} -> {:?}",
+                ctx.op(inner).loc,
+                ty.elem_type,
+                qdesc,
+                spec.pallet.is_some()
+            );
+            // the producer chain — where the quant decoration dies
+            let mut v = weights_v.unwrap();
+            for _ in 0..7 {
+                let def = match ctx.defining_op(v) {
+                    Some(d) => d,
+                    None => break,
+                };
+                let d = ctx.op(def);
+                let dty = match d
+                    .results
+                    .iter()
+                    .find(|&&r| ctx.value(r).ty.elem_type == ty.elem_type)
+                {
+                    Some(&r) => ctx.value(r).ty.clone(),
+                    None => ctx.value(d.results[0]).ty.clone(),
+                };
+                eprintln!(
+                    "  chain: {} -> elem {:?} quant {}",
+                    d.name.to_string(),
+                    dty.elem_type,
+                    dty.quant.is_some()
+                );
+                v = match d.operands.first().copied() {
+                    Some(v) => v,
+                    None => break,
+                };
+            }
+        }
         // the CMX plan: the operand buffers + the task locations (the
         // slot_operand frame above — the MAXPOOL tasks carry no
         // weights/weight_table, their wt/kg fields resolve to the CMX

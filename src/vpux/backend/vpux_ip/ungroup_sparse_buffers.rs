@@ -247,10 +247,16 @@ fn resolve_plain_groups(ctx: &mut IrContext) -> bool {
 }
 
 /// The component type of a grouped operand in the target memory kind
-/// (the SparseBufferType's component field, substrate form).
+/// (the SparseBufferType's component field, substrate form). MILE-44:
+/// the DATA component keeps the element type VERBATIM — including the
+/// quant decoration (the reference's individualResultTypes,
+/// ungroup_sparse_buffers.cpp:58-66 — the group output type's
+/// data/sparsity_map fields; the weights' !quant.quantile type must
+/// survive into the NCE task's weights operand or the DPU serializer
+/// cannot derive the palletization LUT — the golden's wt_plt_cfg=3 +
+/// pallet[8] words).
 fn component_type(ctx: &IrContext, v: ValueId, kind: MemoryKind) -> crate::vpux::ir::types::NdType {
     crate::vpux::ir::types::NdType {
-        quant: None,
         mem_kind: kind,
         ..ctx.value(v).ty.clone()
     }
