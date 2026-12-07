@@ -707,8 +707,44 @@ pub(crate) fn try_fold(ctx: &mut IrContext, op: OpId) -> Result<bool, String> {
                     return Ok(true);
                 }
                 // :368-371 — constant inputs fold into transposed
-                // const.Declares (ContentAttr.transform().transpose)
+                // const.Declares (ContentAttr.transform().transpose).
+                // A declaring const whose ONLY use is this transpose
+                // takes the fold IN PLACE — retyped at its ORIGINAL
+                // position, transform appended (the reference's own
+                // WExpanded output keeps the weights const ABOVE the
+                // activation transpose the pattern created)
                 let out_ty = ctx.value(results[0]).ty.clone();
+                // IN PLACE only for LIT consts (lit_base_type present —
+                // the ContentAttr-chain model): the reference's own
+                // WExpanded output keeps the weights const ABOVE the
+                // activation transpose the pattern created. CORPUS
+                // consts keep the materialize-at-the-transpose form —
+                // the byte goldens pin the emission order (the in-place
+                // form moves the const's section slot; the m4/mnist
+                // Constant.0 divergence, this round)
+                let single_use_decl = ctx
+                    .defining_op(input)
+                    .filter(|&d| ctx.op(d).name == OpName::new("const", "Declare"))
+                    .filter(|&d| ctx.get_attr(d, "lit_base_type").is_some())
+                    .filter(|_| {
+                        let uses = ctx.value(input).uses.clone();
+                        uses.len() == 1 && uses[0].op == op
+                    });
+                if let Some(def) = single_use_decl {
+                    // a lit const's window stays at its BASE type — the
+                    // readers walk the transform chain (const_value_
+                    // window); no permutation needed
+                    stamp_const_transform(
+                        ctx,
+                        def,
+                        def,
+                        crate::vpux::lit::mlir::transpose_transform_text(&order),
+                    );
+                    ctx.set_value_type(ctx.op(def).results[0], out_ty);
+                    ctx.replace_all_uses_with(results[0], input);
+                    ctx.erase_op(op);
+                    return Ok(true);
+                }
                 if let Some(folded) = fold_const_declare_transpose(ctx, op, out_ty.clone(), &order)
                 {
                     ctx.replace_all_uses_with(results[0], folded);

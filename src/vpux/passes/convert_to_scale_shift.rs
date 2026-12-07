@@ -35,7 +35,7 @@
 //! no corpus bias needs them.
 
 use crate::vpux::ir::rewriter::{PatternRewriter, RewritePattern};
-use crate::vpux::ir::types::{DimsOrder, NdType, Shape};
+use crate::vpux::ir::types::{DimsOrder, ElemType, NdType, Shape};
 use crate::vpux::ir::{Attribute, InsertPos, IrContext, OpId, OpName, ValueId};
 use crate::vpux::passes::ie::func_bodies;
 use crate::vpux::passes::{drivers, Pass, PassContext, PassError};
@@ -561,18 +561,19 @@ fn check_if_need_to_clone_op_chain(
 
 /// convert_to_scale_shift.cpp:192-336 `verifyAndBroadcastInput` — the
 /// MULTIPLY call form (activationInput + transposedActivation +
-/// transposeInfo): returns the new weights value (the broadcast const
-/// when the C-scalar arm fires), or None on the mlir-failure declines.
-/// The spatial-transpose CREATION arms (:313-333) and the opsVec /
-/// clone arms (:287-310) are loud — no corpus path reaches them (the
-/// scale consts are direct const.Declares with single users).
+/// transposeInfo): returns (the new weights value, the transposed
+/// activation) — the broadcast const when the C-scalar arm fires, the
+/// spatial-transpose pair when the H/W-expanded form demands it
+/// (:313-333 — BOTH transposes created here, the const one folding
+/// into the ContentAttr chain in the driver) — or None on the
+/// mlir-failure declines.
 fn verify_and_broadcast_multiply_input(
     rw: &mut PatternRewriter,
     op: OpId,
     input: ValueId,
     output_shape: &[i64],
     activation_input: ValueId,
-) -> Result<Option<ValueId>, String> {
+) -> Result<Option<(ValueId, ValueId)>, String> {
     let mut new_input_shape = rw.ctx.value(input).ty.shape.raw().to_vec();
     let mut new_output_shape = output_shape.to_vec();
     let transpose_info = needs_spatial_transpose(&new_input_shape.clone());
@@ -623,16 +624,24 @@ fn verify_and_broadcast_multiply_input(
         return Ok(None);
     }
     // :241-311 — the scalar-broadcast arm
+    let mut input = input;
     if new_input_shape[1] != new_output_shape[1] && new_input_shape[1] == 1 {
-        if transpose_info.is_some() {
-            return Err(TRANSPOSE_ARMS_LOUD.into());
-        }
-        return rebias_input_chain(rw, op, input, &new_input_shape, &new_output_shape);
+        input = match rebias_input_chain(rw, op, input, &new_input_shape, &new_output_shape)? {
+            Some(v) => v,
+            None => return Ok(None),
+        };
     }
-    if transpose_info.is_some() {
-        return Err(TRANSPOSE_ARMS_LOUD.into());
+    // :313-333 — the spatial-transpose creation arms: transposes of the
+    // activation and the (possibly rebased) weights at the permutation,
+    // output types = computeTransposedShape (inputType.clone(shape))
+    if let Some(info) = &transpose_info {
+        let perm: Vec<i64> = info.permutation.iter().map(|&p| p as i64).collect();
+        let transposed_activation =
+            crate::vpux::dialect::ie::create_transpose(rw, op, activation_input, perm.clone());
+        input = crate::vpux::dialect::ie::create_transpose(rw, op, input, perm);
+        return Ok(Some((input, transposed_activation)));
     }
-    Ok(Some(input))
+    Ok(Some((input, activation_input)))
 }
 
 /// convert_to_scale_shift.cpp:545-580
@@ -647,11 +656,146 @@ fn is_beneficial_to_convert_multiply_to_scale_shift(output_shape: &[i64]) -> boo
     output_shape[1] <= VPU_DIMENSION_LIMIT
 }
 
-/// The spatial-transpose creation arms (:313-333, :646-658) and the
-/// clone arms (:281-310) — loud, no corpus path reaches them.
-const TRANSPOSE_ARMS_LOUD: &str = "ConvertMultiplyToScaleShift: the spatial-transpose creation \
-    arms (convert_to_scale_shift.cpp:313-333, 646-658) are not translated — no corpus path \
-    reaches them";
+/// convert_to_scale_shift.cpp:665-748 `FoldMultiplyHWSplatWeights` —
+/// benefit level [0], FIRST in the set: a [1,1,H,1]/[1,1,1,W] SPLAT
+/// weights const subviews to [1,1,1,1] (the H/W splat collapses to the
+/// single C scalar; the SubView transform appends to the ContentAttr
+/// chain) and ONLY the multiply's own operand is rewired
+/// (replaceUsesWithIf owner == mulOp).
+struct FoldMultiplyHWSplatWeights;
+
+impl RewritePattern for FoldMultiplyHWSplatWeights {
+    fn name(&self) -> &'static str {
+        "ConvertToScaleShiftPass::FoldMultiplyHWSplatWeights"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/IE/transforms/passes/convert_to_scale_shift.cpp:665-748"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(crate::vpux::dialect::ie::MULTIPLY())
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
+        if rw.ctx.op(op).name != crate::vpux::dialect::ie::MULTIPLY() {
+            return Ok(false);
+        }
+        let od = rw.ctx.op(op);
+        if od.operands.len() != 2 {
+            return Ok(false);
+        }
+        let out_shape = rw.ctx.value(od.results[0]).ty.shape.raw().to_vec();
+        let lhs_shape = rw.ctx.value(od.operands[0]).ty.shape.raw().to_vec();
+        let rhs_shape = rw.ctx.value(od.operands[1]).ty.shape.raw().to_vec();
+        // :692-696 — the input matching the output is the activation
+        let w_i = if lhs_shape == out_shape {
+            1usize
+        } else if rhs_shape == out_shape {
+            0usize
+        } else {
+            return Ok(false);
+        };
+        let weights_input = od.operands[w_i];
+        let weights_shape = rw.ctx.value(weights_input).ty.shape.raw().to_vec();
+        // :698-709 — <1x1xHx1> / <1x1x1xW>
+        if weights_shape.len() != 4 || out_shape.len() != 4 {
+            return Ok(false);
+        }
+        if !(weights_shape[0] == 1
+            && weights_shape[1] == 1
+            && ((weights_shape[3] == 1 && weights_shape[2] != 1)
+                || (weights_shape[2] == 1 && weights_shape[3] != 1)))
+        {
+            return Ok(false);
+        }
+        // :711-715 — the weights must be a splat const
+        let Some(decl) = rw
+            .ctx
+            .defining_op(weights_input)
+            .filter(|&d| rw.ctx.op(d).name == OpName::new("const", "Declare"))
+        else {
+            return Ok(false);
+        };
+        let is_splat = match rw.ctx.get_attr(decl, "lit_splat_count") {
+            Some(_) => true,
+            None => {
+                // a materialized window: splat iff every element chunk
+                // equals the first (ContentAttr::isSplat)
+                let (bytes, elem) = match rw.ctx.get_attr(decl, "lit_base_type") {
+                    Some(Attribute::Opaque(t)) => {
+                        let ty = crate::vpux::lit::mlir::parse_type(&t).ok();
+                        let w = rw
+                            .ctx
+                            .get_attr(decl, "lit_base_bytes")
+                            .or_else(|| rw.ctx.get_attr(decl, "content_bytes"))
+                            .and_then(|a| a.as_byte_arc());
+                        match (w, ty) {
+                            (Some(w), Some(ty)) => (w, ty.elem_type),
+                            _ => (std::sync::Arc::from([]), ElemType::F16),
+                        }
+                    }
+                    _ => {
+                        let ty = rw.ctx.value(weights_input).ty.clone();
+                        let w = rw
+                            .ctx
+                            .get_attr(decl, "content_bytes")
+                            .or_else(|| rw.ctx.get_attr(decl, "content"))
+                            .and_then(|a| a.as_byte_arc());
+                        match w {
+                            Some(w) => (w, ty.elem_type),
+                            None => (std::sync::Arc::from([]), ElemType::F16),
+                        }
+                    }
+                };
+                let per = (elem.bit_width() / 8).max(1) as usize;
+                !bytes.is_empty()
+                    && bytes.len() % per == 0
+                    && bytes.chunks_exact(per).all(|c| c == &bytes[..per])
+            }
+        };
+        if !is_splat {
+            return Ok(false);
+        }
+        // :717-723 — subview(offset 0, shape all-ones): the splat window
+        // rides unchanged, the ContentAttr chain appends #const.SubView
+        let ones = vec![1i64; weights_shape.len()];
+        let sv_ty = {
+            let t = rw.ctx.value(weights_input).ty.clone();
+            NdType::new(Shape(ones.clone()), t.order, t.elem_type, t.mem_kind)
+        };
+        let new = crate::vpux::ir::create_op_at(
+            rw.ctx,
+            OpName::new("const", "Declare"),
+            vec![],
+            vec![sv_ty],
+            rw.ctx.op(op).loc.clone(),
+            crate::vpux::ir::InsertPos::Before(op),
+        );
+        for key in ["content", "content_bytes"] {
+            if let Some(a) = rw.ctx.get_attr(decl, key) {
+                rw.ctx.set_attr(new, key, a.clone());
+            }
+        }
+        crate::vpux::dialect::ie::propagate_storage_elem(rw.ctx, new, decl);
+        rw.ctx.set_attr(
+            new,
+            "lit_splat_count",
+            Attribute::Int {
+                value: 1,
+                width: 64,
+            },
+        );
+        let off_text = vec!["0"; ones.len()].join(", ");
+        let size_text = vec!["1"; ones.len()].join(", ");
+        stamp_lit_transform(
+            rw.ctx,
+            new,
+            decl,
+            format!("#const.SubView<[{off_text}], [{size_text}]>"),
+        );
+        // :725-729 — ONLY this multiply's operand (replaceUsesWithIf)
+        rw.ctx.set_operand(op, w_i, rw.ctx.op(new).results[0]);
+        Ok(true)
+    }
+}
 
 /// convert_to_scale_shift.cpp:524-543 + 582-662
 /// `ConvertMultiplyToScaleShift` — THE MILE-13 Multiply(scale) ROW
@@ -712,7 +856,7 @@ impl RewritePattern for ConvertMultiplyToScaleShift {
             return Ok(false);
         }
         // :629-638 — verifyAndBroadcastInput (the multiply call form)
-        let Some(new_input) = verify_and_broadcast_multiply_input(
+        let Some((new_input, transposed_activation)) = verify_and_broadcast_multiply_input(
             rw,
             op,
             weights_input,
@@ -722,12 +866,13 @@ impl RewritePattern for ConvertMultiplyToScaleShift {
         else {
             return Ok(false);
         };
-        // :640-644 — the ScaleShift (no transpose on the corpus path)
-        let out_ty = rw.ctx.value(out_result).ty.clone();
+        // :640-644 — the ScaleShift over the (possibly transposed)
+        // activation, typed at ITS type (the transposed form)
+        let out_ty = rw.ctx.value(transposed_activation).ty.clone();
         let new = rw.create_before(
             op,
             OpName::new("IE", "ScaleShift"),
-            vec![activation_input, new_input],
+            vec![transposed_activation, new_input],
             vec![out_ty],
         );
         rw.ctx.op_mut(new).loc = Some(crate::vpux::dialect::ie::take_op_loc(
@@ -740,8 +885,23 @@ impl RewritePattern for ConvertMultiplyToScaleShift {
             "operandSegmentSizes",
             Attribute::IntArray(vec![1, 1, 0]),
         );
-        let out = rw.ctx.op(new).results[0];
-        rw.replace_op(op, &[out]);
+        let mut final_out = rw.ctx.op(new).results[0];
+        // :646-658 — the inverse transpose restores the original layout
+        if let Some(info) =
+            needs_spatial_transpose(&rw.ctx.value(weights_input).ty.shape.raw().to_vec())
+        {
+            let inverse: Vec<i64> = info.inverse.iter().map(|&p| p as i64).collect();
+            let restore_ty = rw.ctx.value(out_result).ty.clone();
+            let inv = rw.create_before(
+                op,
+                crate::vpux::dialect::ie::TRANSPOSE(),
+                vec![final_out],
+                vec![restore_ty],
+            );
+            rw.ctx.set_attr(inv, "order", Attribute::IntArray(inverse));
+            final_out = rw.ctx.op(inv).results[0];
+        }
+        rw.replace_op(op, &[final_out]);
         Ok(true)
     }
 }
@@ -1023,6 +1183,10 @@ impl Pass for ConvertToScaleShiftPass {
     fn run(&mut self, module: &mut IrContext, _ctx: &PassContext) -> Result<(), PassError> {
         for body in func_bodies(module) {
             let mut set = crate::vpux::ir::rewriter::PatternSet::new();
+            // :837 — benefit level [0]: the H/W-splat fold runs BEFORE the
+            // convert patterns (the [1,1,H,1] splat weights collapse to
+            // [1,1,1,1] so the C-scalar broadcast arm owns the product)
+            set.add(Box::new(FoldMultiplyHWSplatWeights));
             set.add(Box::new(ConvertBiasToScaleShift {
                 root: OpName::new("IE", "Add"),
             }));
