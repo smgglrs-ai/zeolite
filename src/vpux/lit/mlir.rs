@@ -1735,6 +1735,89 @@ fn pretty_key(storage: &str) -> String {
     }
 }
 
+/// Whether `key` is declared a SCALAR integer attribute for this op in
+/// the transcribed .td registry (IntAttr / I64Attr / SI64Attr /
+/// I32Attr, incl. the OptionalAttr and AnyAttrOf<IntAttr,...> forms).
+/// mlir's IntegerAttr prints `N : i64` (the .td type decides), so a
+/// bare-int source spelling reprints typed — the round-trip fidelity
+/// rule for the lit surface.
+fn is_scalar_int_attr(op_name: &crate::vpux::ir::OpName, key: &str) -> bool {
+    use std::sync::OnceLock;
+    static TABLE: OnceLock<std::collections::HashSet<(String, String, String)>> = OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        let reg = crate::vpux::ir::registry::wave3_registry();
+        let mut out = std::collections::HashSet::new();
+        for def in &reg.ops {
+            // the attributes string is 'k1:T1, k2:T2, ...'; the types
+            // may contain commas inside <...> — split at depth 0
+            for (k, t) in split_td_attrs(def.attributes) {
+                out.insert((
+                    def.name.dialect.to_string(),
+                    def.name.op.to_string(),
+                    format!("{k}\x00{t}"),
+                ));
+            }
+        }
+        out
+    });
+    // any declaration of this (dialect, op, key) with a scalar-int type
+    let ty = table
+        .iter()
+        .find(|(d, o, kt)| {
+            d.as_str() == op_name.dialect
+                && o.as_str() == op_name.op
+                && kt.starts_with(&format!("{key}\x00"))
+        })
+        .map(|(_, _, kt)| kt.split('\x00').nth(1).unwrap_or("").to_string())
+        .unwrap_or_default();
+    let t = ty.trim();
+    t == "IntAttr"
+        || t == "I64Attr"
+        || t == "SI64Attr"
+        || t == "I32Attr"
+        || t == "SI32Attr"
+        || t.starts_with("OptionalAttr<IntAttr>")
+        || t.starts_with("OptionalAttr<I64Attr>")
+        || t.starts_with("OptionalAttr<SI64Attr>")
+        || (t.starts_with("AnyAttrOf<") && t.contains("IntAttr"))
+}
+
+/// Split a .td attribute-declaration string at depth-0 commas
+/// ('k1:T1, k2:AnyAttrOf<[A, B]>' -> [(k1, T1), (k2, ...)]).
+fn split_td_attrs(s: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0usize;
+    let b = s.as_bytes();
+    for i in 0..b.len() {
+        match b[i] {
+            b'<' | b'[' | b'(' => depth += 1,
+            b'>' | b']' | b')' => depth -= 1,
+            b',' if depth <= 0 => {
+                if let Some((k, t)) = split_kv(&s[start..i]) {
+                    out.push((k, t));
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    if let Some((k, t)) = split_kv(&s[start..]) {
+        out.push((k, t));
+    }
+    out
+}
+
+fn split_kv(part: &str) -> Option<(String, String)> {
+    let part = part.trim();
+    let (k, t) = part.split_once(':')?;
+    let k = k.trim();
+    if k.is_empty() {
+        return None;
+    }
+    Some((k.to_string(), t.trim().to_string()))
+}
+
 fn print_attr_value(op: &crate::vpux::ir::OpData, key: &str, a: &Attribute) -> Option<String> {
     Some(match a {
         Attribute::Bool(b) => b.to_string(),
@@ -1769,6 +1852,16 @@ fn print_attr_value(op: &crate::vpux::ir::OpData, key: &str, a: &Attribute) -> O
             if raw == "unit" {
                 // the UnitAttr: prints as the bare key
                 return Some(String::new());
+            }
+            // mlir prints SCALAR-INTEGER attributes typed (`256 : i64`)
+            // whatever the source spelling — the value round-trips
+            // through the .td-declared attribute type. Only the pure
+            // integers under scalar-int keys (IntAttr / I64Attr /
+            // SI64Attr / the AnyAttrOf<IntAttr,...> unions); array
+            // attrs ([1, 1]) and enum/float spellings stay verbatim.
+            if !raw.contains(':') && raw.parse::<i64>().is_ok() && is_scalar_int_attr(&op.name, key)
+            {
+                return Some(format!("{raw} : i64"));
             }
             raw.clone()
         }
@@ -2030,10 +2123,23 @@ pub fn print_split(split: &LitSplit) -> String {
                         }
                     }
                 }
-                // Transpose order -> affine_map alias
+                // Transpose order -> affine_map alias (a CANONICAL
+                // order name prints #NAME and DECLARES the alias —
+                // DimsOrder::getCanonicalName, dims_order.cpp:324-369;
+                // alias_name_for's name table does both)
                 if k == "order" && ctx.op(op).name == OpName::new("IE", "Transpose") {
-                    if let Attribute::IntArray(perm) = v {
-                        let map_text = perm_to_affine_map(perm);
+                    let map_text = match v {
+                        Attribute::IntArray(perm) => Some(perm_to_affine_map(perm)),
+                        // an INLINE `order_value = affine_map<...>` input
+                        // spelling stays opaque — same map, same handling
+                        Attribute::Opaque(raw)
+                            if raw.trim_start_matches('#').starts_with("affine_map<") =>
+                        {
+                            Some(raw.trim().to_string())
+                        }
+                        _ => None,
+                    };
+                    if let Some(map_text) = map_text {
                         let alias = alias_name_for(&map_text, &split.aliases, &mut used_aliases);
                         attr_parts.push(format!("order_value = {alias}"));
                         continue;

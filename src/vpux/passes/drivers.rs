@@ -219,7 +219,21 @@ pub fn apply_patterns_greedily(
     patterns: PatternSet,
     max_iterations: usize,
 ) -> Result<bool, String> {
-    apply_patterns_greedily_impl(ctx, block, patterns, max_iterations, true)
+    apply_patterns_greedily_impl(ctx, block, patterns, max_iterations, true, false)
+}
+
+/// The OperationFolder-carrying variant (GreedyPatternRewriteDriver's
+/// RegionPatternRewriteDriver::simplify — the driver that populates
+/// its worklist through the OperationFolder, CSE-ing duplicate
+/// constants). The reference's convert-to-scale-shift runs on this
+/// driver (its own lit outputs merge the duplicate FQ bound consts).
+pub fn apply_patterns_greedily_cse_consts(
+    ctx: &mut IrContext,
+    block: crate::vpux::ir::BlockId,
+    patterns: PatternSet,
+    max_iterations: usize,
+) -> Result<bool, String> {
+    apply_patterns_greedily_impl(ctx, block, patterns, max_iterations, true, true)
 }
 
 /// MILE-5 DSIE (A): the fold-on-entry variant for rewriter executors
@@ -239,7 +253,7 @@ pub fn apply_patterns_greedily_fold_on_change(
     patterns: PatternSet,
     max_iterations: usize,
 ) -> Result<bool, String> {
-    apply_patterns_greedily_impl(ctx, block, patterns, max_iterations, false)
+    apply_patterns_greedily_impl(ctx, block, patterns, max_iterations, false, false)
 }
 
 fn apply_patterns_greedily_impl(
@@ -248,10 +262,24 @@ fn apply_patterns_greedily_impl(
     patterns: PatternSet,
     max_iterations: usize,
     fold_on_entry: bool,
+    const_cse: bool,
 ) -> Result<bool, String> {
     let mut changed_any = false;
     let debug_rounds = std::env::var("ZEOLITE_DEBUG_GREEDY_ROUNDS").is_ok();
     for round in 0..max_iterations {
+        // the OperationFolder's constant CSE (GreedyPatternRewrite
+        // Driver.cpp:845-858 — insertKnownConstant at worklist
+        // population: a duplicate constant's uses are replaced with
+        // the existing one, the duplicate dies). CONST-ONLY — the
+        // folder never touches non-ConstantLike ops. SITE-SCOPED: the
+        // reference's drivers are NOT uniform here (the zdec2 stage
+        // deltas pin batch-op-processing's site keeping duplicate
+        // scalar consts alive where the css site's own lit output
+        // merges the FQ bound consts) — only the sites whose
+        // reference driver demonstrably merges pass const_cse=true
+        if const_cse {
+            changed_any |= cse_constants(ctx, block);
+        }
         let relevant = collect_ops_for_patterns(ctx, block, &patterns);
         let changed = apply_patterns(ctx, &patterns, &relevant)?;
         if !changed && !fold_on_entry {
@@ -377,6 +405,48 @@ fn cse_key(ctx: &IrContext, op: OpId) -> String {
         let _ = write!(key, "|{:?}", ctx.value(r).ty);
     }
     key
+}
+
+/// The greedy driver's OperationFolder constant CSE: walk pre-order,
+/// replace uses of later DUPLICATE const.Declares with the first
+/// equivalent one (same content, same type — ops_equivalent), local
+/// DCE for the orphans. Only ConstantLike ops (const.Declare on this
+/// substrate); non-constant CSE is the separate CSE pipeline pass.
+fn cse_constants(ctx: &mut IrContext, block: crate::vpux::ir::BlockId) -> bool {
+    use std::collections::HashMap;
+    let mut map: HashMap<String, OpId> = HashMap::new();
+    let ops = ctx.walk_block(block);
+    let mut changed = false;
+    for op in ops {
+        if ctx.op(op).name != OpName::new("const", "Declare") {
+            continue;
+        }
+        let key = cse_key(ctx, op);
+        match map.get(&key) {
+            Some(&first) => {
+                if ops_equivalent(ctx, first, op) {
+                    let pairs: Vec<(crate::vpux::ir::ValueId, crate::vpux::ir::ValueId)> = ctx
+                        .op(op)
+                        .results
+                        .iter()
+                        .zip(ctx.op(first).results.iter())
+                        .map(|(a, b)| (*a, *b))
+                        .collect();
+                    for (old, new) in pairs {
+                        ctx.replace_all_uses_with(old, new);
+                    }
+                    changed = true;
+                }
+            }
+            None => {
+                map.insert(key, op);
+            }
+        }
+    }
+    if changed {
+        run_local_dce(ctx, block);
+    }
+    changed
 }
 
 /// mlir::CSEPass::runOnOperation for the single-block function body: walk

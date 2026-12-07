@@ -33,9 +33,16 @@ fn main() {
                 }
             };
             use zeolite::vpux::passes::Pass;
-            let mut p0 = zeolite::vpux::passes::convert_to_scale_shift::ConvertToScaleShiftPass;
-            let mut p1 = zeolite::vpux::passes::canonicalizer::CanonicalizerPass;
-            let mut chain: Vec<&mut dyn Pass> = vec![&mut p0, &mut p1];
+            let mut css = zeolite::vpux::passes::convert_to_scale_shift::ConvertToScaleShiftPass;
+            let mut par =
+                zeolite::vpux::passes::propagate_affine_reshape::PropagateAffineReshapePass;
+            let mut rms = zeolite::vpux::passes::fuse_rms_norm::FuseRMSNormPass;
+            let mut can = zeolite::vpux::passes::canonicalizer::CanonicalizerPass;
+            let mut chain: Vec<&mut dyn Pass> = match dir.as_str() {
+                "propagate-affine-reshape" => vec![&mut par],
+                "fuse-rms-norm" => vec![&mut rms, &mut can],
+                _ => vec![&mut css],
+            };
             for p in chain.iter_mut() {
                 if let Err(e) = p.run(&mut sp.ctx, &Default::default()) {
                     println!("PASS ERROR: {}", e.message);

@@ -108,13 +108,329 @@ fn stamp_lit_transform(ctx: &mut IrContext, new: OpId, base: OpId, transform: St
     ctx.set_attr(new, "lit_transforms", Attribute::Opaque(transforms));
 }
 
+/// The NUMPY broadcast of a set of shapes (right-aligned, 1s expand).
+fn numpy_broadcast_shapes(shapes: &[&[i64]]) -> Option<Vec<i64>> {
+    let rank = shapes.iter().map(|s| s.len()).max()?;
+    let mut out = vec![1i64; rank];
+    for s in shapes {
+        for (i, &d) in s.iter().rev().enumerate() {
+            let cur = &mut out[rank - 1 - i];
+            if *cur == 1 {
+                *cur = d;
+            } else if d != 1 && d != *cur {
+                return None;
+            }
+        }
+    }
+    Some(out)
+}
+
+/// IE.ReshapeOp::inferReturnTypeComponents (reshape.cpp:96-118): the
+/// shape_value reinterpretation (a single -1 resolves by element
+/// count), the layout from DimsOrder::fromNumDims, the element type
+/// and quant decoration preserved.
+fn infer_reshape_type(ctx: &IrContext, o: OpId) -> Option<NdType> {
+    let sv = match ctx.get_attr(o, "shape_value") {
+        Some(Attribute::IntArray(v)) => v.to_vec(),
+        _ => return None,
+    };
+    let in_ty = ctx.value(ctx.op(o).operands[0]).ty.clone();
+    let in_elems: i64 = in_ty.shape.raw().iter().product();
+    let mut new_shape = sv;
+    if let Some(pos) = new_shape.iter().position(|&d| d == -1) {
+        let others: i64 = new_shape.iter().filter(|&&d| d != -1).product();
+        if others == 0 || in_elems % others != 0 {
+            return None;
+        }
+        new_shape[pos] = in_elems / others;
+    }
+    let mut ty = NdType::new(
+        Shape(new_shape.clone()),
+        DimsOrder::from_num_dims(new_shape.len()),
+        in_ty.elem_type,
+        in_ty.mem_kind,
+    );
+    ty.quant = in_ty.quant;
+    Some(ty)
+}
+
+/// IE.FakeQuantizeOp::inferReturnTypeComponents: the broadcast of the
+/// five operand shapes (eltwise.pyd semantics — the input dominates
+/// the [1,1,1,1] bounds), element type and layout from the input.
+fn infer_fake_quantize_type(ctx: &IrContext, o: OpId) -> Option<NdType> {
+    let shapes: Vec<Vec<i64>> = ctx
+        .op(o)
+        .operands
+        .iter()
+        .map(|&v| ctx.value(v).ty.shape.raw().to_vec())
+        .collect();
+    let refs: Vec<&[i64]> = shapes.iter().map(|s| s.as_slice()).collect();
+    let bc = numpy_broadcast_shapes(&refs)?;
+    let in_ty = ctx.value(ctx.op(o).operands[0]).ty.clone();
+    let mut ty = NdType::new(
+        Shape(bc),
+        DimsOrder::from_num_dims(shapes[0].len().max(shapes.iter().map(|s| s.len()).max()?)),
+        in_ty.elem_type,
+        in_ty.mem_kind,
+    );
+    ty.quant = in_ty.quant;
+    Some(ty)
+}
+
+/// convert_to_scale_shift.cpp:241-310 — the [Const] -> [Reshapes] ->
+/// [FQ] -> [Reshapes] -> eltwise input chain, SHARED by the bias and
+/// multiply forms (the rank/NHW/C gates already ran on the eltwise
+/// input's shape; reaching here means the C-scalar broadcast arm).
+///
+/// The walk collects the Reshape/FQ ops between the eltwise input and
+/// the base const (const-first order). The const-adjacent Reshape
+/// PREFIX folds into the const's ContentAttr as ONE composed
+/// #const.Reshape (ReshapeOp::fold, reshape.cpp:123-141 — the
+/// reference's greedy driver folds, GreedyRewriteConfig fold=true by
+/// default; the CHECKed product carries the composed stamp on BOTH
+/// the converted and the surviving paths). The broadcast const is
+/// inserted at the BASE CONST's position (the reference's products
+/// stack there LIFO — CopyInputChainWhenUserHasAutoBroadcast's
+/// [1,16] const prints before the earlier-created [1,8] one). Then
+/// checkIfNeedToCloneOpChain picks the arm: the clone arm clones the
+/// FRONT (const-closest) live op onto the broadcast const (the
+/// reference's `opsVecCopy.front()->getResult(0)` — the deeper
+/// clones dangle and DCE, CopyInputChainWhenUserDoesNotHaveAuto
+/// Broadcast's single FQ_COPY); the re-base arm rewires the live
+/// chain's head and re-infers every live op's shape
+/// (ConvertMultiplyWithConstFQ*'s FQ->Reshape->Reshape chain).
+fn rebias_input_chain(
+    rw: &mut PatternRewriter,
+    op: OpId,
+    input: ValueId,
+    input_shape: &[i64],
+    output_shape: &[i64],
+) -> Result<Option<ValueId>, String> {
+    // (:241-258) — the walk, const-first
+    let mut ops_vec: Vec<OpId> = Vec::new();
+    let mut input2_const: Option<OpId> = None;
+    let mut walk = rw.ctx.defining_op(input);
+    while let Some(cur) = walk {
+        let name = rw.ctx.op(cur).name.clone();
+        if name == OpName::new("IE", "Reshape") || name == OpName::new("IE", "FakeQuantize") {
+            ops_vec.insert(0, cur);
+            walk = rw.ctx.defining_op(rw.ctx.op(cur).operands[0]);
+            continue;
+        }
+        if name == OpName::new("const", "Declare") {
+            input2_const = Some(cur);
+        }
+        break;
+    }
+    let Some(mut base_const) = input2_const else {
+        return Ok(None);
+    };
+    // the const-adjacent Reshape prefix folds (everything before the
+    // first FQ; an all-Reshape chain folds whole)
+    let live_from = ops_vec
+        .iter()
+        .position(|o| rw.ctx.op(*o).name == OpName::new("IE", "FakeQuantize"))
+        .unwrap_or(ops_vec.len());
+    if live_from > 0 {
+        let last_prefix = ops_vec[live_from - 1];
+        let folded_ty = rw.ctx.value(rw.ctx.op(last_prefix).results[0]).ty.clone();
+        let folded = crate::vpux::ir::create_op_at(
+            rw.ctx,
+            OpName::new("const", "Declare"),
+            vec![],
+            vec![folded_ty.clone()],
+            rw.ctx.op(op).loc.clone(),
+            crate::vpux::ir::InsertPos::After(base_const),
+        );
+        for key in ["content", "content_bytes"] {
+            if let Some(a) = rw.ctx.get_attr(base_const, key) {
+                rw.ctx.set_attr(folded, key, a.clone());
+            }
+        }
+        crate::vpux::dialect::ie::propagate_storage_elem(rw.ctx, folded, base_const);
+        let shape_text = folded_ty
+            .shape
+            .raw()
+            .iter()
+            .map(|d| d.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        stamp_lit_transform(
+            rw.ctx,
+            folded,
+            base_const,
+            format!("#const.Reshape<[{shape_text}]>"),
+        );
+        let folded_out = rw.ctx.op(folded).results[0];
+        rw.ctx
+            .replace_all_uses_with(rw.ctx.op(last_prefix).results[0], folded_out);
+        base_const = folded;
+        ops_vec.drain(..live_from);
+    }
+    // transformContentAttr().broadcast(C, outC) — the materialized
+    // window for the substrate, the symbolic print form for the
+    // reference's own output
+    let out_c = output_shape[1] as usize;
+    let src_ty = rw.ctx.value(rw.ctx.op(base_const).results[0]).ty.clone();
+    let bytes = rw
+        .ctx
+        .get_attr(base_const, "content_bytes")
+        .and_then(|a| a.as_byte_arc())
+        .ok_or("ConvertToScaleShift: the bias const has no readable content")?;
+    let storage = crate::vpux::dialect::ie::storage_elem_of(rw.ctx, base_const);
+    let per = match storage.unwrap_or(src_ty.elem_type) {
+        crate::vpux::ir::types::ElemType::F16 => 2usize,
+        crate::vpux::ir::types::ElemType::F32 => 4usize,
+        other => return Err(format!("ConvertToScaleShift: broadcast on {other:?} const")),
+    };
+    if bytes.len() != per {
+        return Err("ConvertToScaleShift: the bias const is not a single value".into());
+    }
+    let mut broadcast_bytes = Vec::with_capacity(per * out_c);
+    for _ in 0..out_c {
+        broadcast_bytes.extend_from_slice(&bytes);
+    }
+    let mut bc_shape = input_shape.to_vec();
+    bc_shape[1] = output_shape[1];
+    let bc_ty = NdType::new(
+        Shape(bc_shape),
+        src_ty.order,
+        src_ty.elem_type,
+        src_ty.mem_kind,
+    );
+    let data_const = crate::vpux::ir::create_op_at(
+        rw.ctx,
+        OpName::new("const", "Declare"),
+        vec![],
+        vec![bc_ty],
+        rw.ctx.op(op).loc.clone(),
+        crate::vpux::ir::InsertPos::After(base_const),
+    );
+    let shared: std::sync::Arc<[u8]> = broadcast_bytes.into();
+    rw.ctx.set_attr(
+        data_const,
+        "content_bytes",
+        Attribute::Bytes(shared.clone()),
+    );
+    rw.ctx
+        .set_attr(data_const, "content", Attribute::Bytes(shared));
+    crate::vpux::dialect::ie::propagate_storage_elem(rw.ctx, data_const, base_const);
+    stamp_lit_transform(
+        rw.ctx,
+        data_const,
+        base_const,
+        format!("#const.Broadcast<1 : i64, {} : i64>", output_shape[1]),
+    );
+    let data_const_out = rw.ctx.op(data_const).results[0];
+    if ops_vec.is_empty() {
+        // (:277-286) — no live chain: the broadcast const IS the input
+        return Ok(Some(data_const_out));
+    }
+    let data_const_shape = rw.ctx.value(data_const_out).ty.shape.raw().to_vec();
+    let needs_clone = check_if_need_to_clone_op_chain(rw.ctx, base_const, &data_const_shape);
+    if needs_clone {
+        // (:288-301) — the clone arm: the FRONT (const-closest) live op
+        // cloned onto the broadcast const (rewriter.clone +
+        // front()->getOpOperand(0).set + front()->getResult(0); the
+        // deeper clones dangle and the driver's local DCE removes
+        // them — the reference's own CHECKed output carries ONE
+        // copied op)
+        let front = ops_vec[0];
+        let name = rw.ctx.op(front).name.clone();
+        let mut operands = rw.ctx.op(front).operands.clone();
+        operands[0] = data_const_out;
+        // the clone's inferred type: FQ = the broadcast of ITS
+        // operands (the broadcast const head included); Reshape =
+        // the shape_value reinterpretation over the broadcast
+        // const's element count
+        let out_ty = if name == OpName::new("IE", "FakeQuantize") {
+            let shapes: Vec<Vec<i64>> = operands
+                .iter()
+                .map(|&v| rw.ctx.value(v).ty.shape.raw().to_vec())
+                .collect();
+            let refs: Vec<&[i64]> = shapes.iter().map(|s| s.as_slice()).collect();
+            let bc = numpy_broadcast_shapes(&refs)
+                .ok_or("ConvertToScaleShift: the clone arm cannot broadcast")?;
+            let in_ty = rw.ctx.value(operands[0]).ty.clone();
+            let mut ty = NdType::new(
+                Shape(bc.clone()),
+                DimsOrder::from_num_dims(bc.len()),
+                in_ty.elem_type,
+                in_ty.mem_kind,
+            );
+            ty.quant = in_ty.quant;
+            ty
+        } else {
+            let sv = match rw.ctx.get_attr(front, "shape_value") {
+                Some(Attribute::IntArray(v)) => v.to_vec(),
+                _ => {
+                    return Err(
+                        "ConvertToScaleShift: the clone arm's Reshape has no shape_value".into(),
+                    )
+                }
+            };
+            let in_ty = rw.ctx.value(data_const_out).ty.clone();
+            let in_elems: i64 = in_ty.shape.raw().iter().product();
+            let mut new_shape = sv;
+            if let Some(pos) = new_shape.iter().position(|&d| d == -1) {
+                let others: i64 = new_shape.iter().filter(|&&d| d != -1).product();
+                if others == 0 || in_elems % others != 0 {
+                    return Err(
+                        "ConvertToScaleShift: the clone arm cannot resolve shape_value -1".into(),
+                    );
+                }
+                new_shape[pos] = in_elems / others;
+            }
+            let mut ty = NdType::new(
+                Shape(new_shape.clone()),
+                DimsOrder::from_num_dims(new_shape.len()),
+                in_ty.elem_type,
+                in_ty.mem_kind,
+            );
+            ty.quant = in_ty.quant;
+            ty
+        };
+        let clone = crate::vpux::ir::create_op_at(
+            rw.ctx,
+            name,
+            operands,
+            vec![out_ty],
+            Some(crate::vpux::dialect::ie::append_loc_str(
+                &rw.ctx.op(op).loc.clone().unwrap_or_default(),
+                "copy_scale_shift",
+            )),
+            crate::vpux::ir::InsertPos::Before(op),
+        );
+        for (k, v) in rw.ctx.op(front).attrs.clone() {
+            rw.ctx.set_attr(clone, &k, v);
+        }
+        return Ok(Some(rw.ctx.op(clone).results[0]));
+    }
+    // (:302-310) — the re-base arm: the live chain's head reads the
+    // broadcast const, every live op re-inferred
+    rw.ctx.set_operand(ops_vec[0], 0, data_const_out);
+    for &live in &ops_vec {
+        let name = rw.ctx.op(live).name.clone();
+        let inferred = if name == OpName::new("IE", "Reshape") {
+            infer_reshape_type(rw.ctx, live)
+        } else {
+            infer_fake_quantize_type(rw.ctx, live)
+        };
+        if let Some(ty) = inferred {
+            let res = rw.ctx.op(live).results[0];
+            rw.ctx.values[res.0 as usize].ty = ty;
+        }
+    }
+    Ok(Some(input))
+}
+
 /// convert_to_scale_shift.cpp:187-285 `verifyAndBroadcastInput` — the
 /// non-broadcast path: both shapes rank 4, the input [1, C, 1, 1] with
 /// C matching the output's C. The scalar-broadcast arm (:225-273):
 /// a [1,1,1,1] bias const re-declared at [1, C, 1, 1] via
-/// transformContentAttr().broadcast (the Reshape/FQ op-chain clone
-/// cases stay loud). Returns the bias VALUE to use (the broadcast
-/// const on the scalar arm, the original otherwise); None = decline.
+/// transformContentAttr().broadcast. Returns the bias VALUE to use
+/// (the broadcast const on the scalar arm, the original otherwise);
+/// None = decline.
 fn verify_and_broadcast_bias(
     rw: &mut PatternRewriter,
     op: OpId,
@@ -134,96 +450,7 @@ fn verify_and_broadcast_bias(
     if input_shape[1] == output_shape[1] {
         return Ok(Some(bias_input));
     }
-    // (:240-258) — the [Const] -> [Reshapes] -> [FQ] -> [Reshapes]
-    // chain walk to the base const
-    let mut ops_vec: Vec<OpId> = Vec::new();
-    let mut input2_const: Option<OpId> = None;
-    let mut operation = rw.ctx.defining_op(bias_input);
-    while let Some(cur) = operation {
-        let name = rw.ctx.op(cur).name.to_string();
-        if name == "IE.Reshape" || name == "IE.FakeQuantize" {
-            ops_vec.insert(0, cur);
-            operation = rw.ctx.defining_op(rw.ctx.op(cur).operands[0]);
-            continue;
-        }
-        if name == "const.Declare" {
-            input2_const = Some(cur);
-            break;
-        }
-        break;
-    }
-    let Some(input2_const) = input2_const else {
-        return Ok(None);
-    };
-    if !ops_vec.is_empty() {
-        return Err(
-            "ConvertToScaleShift: the [Const]->[Reshape/FQ]->[Add/Subtract] clone arm \
-             (convert_to_scale_shift.cpp:287-310) is not translated — no corpus path \
-             reaches it"
-                .into(),
-        );
-    }
-    // transformContentAttr().broadcast(C, outC) — the materialized
-    // window for the substrate, the symbolic print form for the
-    // reference's own output
-    let out_c = output_shape[1] as usize;
-    let src_ty = rw.ctx.value(rw.ctx.op(input2_const).results[0]).ty.clone();
-    let bytes = rw
-        .ctx
-        .get_attr(input2_const, "content_bytes")
-        .and_then(|a| a.as_byte_arc())
-        .ok_or("ConvertToScaleShift: the bias const has no readable content")?;
-    let storage = crate::vpux::dialect::ie::storage_elem_of(rw.ctx, input2_const);
-    let per = match storage.unwrap_or(src_ty.elem_type) {
-        crate::vpux::ir::types::ElemType::F16 => 2usize,
-        crate::vpux::ir::types::ElemType::F32 => 4usize,
-        other => return Err(format!("ConvertToScaleShift: broadcast on {other:?} const")),
-    };
-    if bytes.len() != per {
-        return Err("ConvertToScaleShift: the bias const is not a single value".into());
-    }
-    let mut broadcast_bytes = Vec::with_capacity(per * out_c);
-    for _ in 0..out_c {
-        broadcast_bytes.extend_from_slice(&bytes);
-    }
-    let mut bc_shape = input_shape.clone();
-    bc_shape[1] = output_shape[1];
-    let bc_ty = NdType::new(
-        Shape(bc_shape),
-        src_ty.order,
-        src_ty.elem_type,
-        src_ty.mem_kind,
-    );
-    let data_const = rw.create_before(op, OpName::new("const", "Declare"), vec![], vec![bc_ty]);
-    rw.ctx.op_mut(data_const).loc = rw.ctx.op(op).loc.clone();
-    let shared: std::sync::Arc<[u8]> = broadcast_bytes.into();
-    rw.ctx.set_attr(
-        data_const,
-        "content_bytes",
-        Attribute::Bytes(shared.clone()),
-    );
-    rw.ctx
-        .set_attr(data_const, "content", Attribute::Bytes(shared));
-    crate::vpux::dialect::ie::propagate_storage_elem(rw.ctx, data_const, input2_const);
-    stamp_lit_transform(
-        rw.ctx,
-        data_const,
-        input2_const,
-        format!("#const.Broadcast<1 : i64, {} : i64>", output_shape[1]),
-    );
-    // (:266-273) — needToClone only decides the multiply form's input
-    // rebind; the bias form uses the broadcast either way
-    let _ = check_if_need_to_clone_op_chain(
-        rw.ctx,
-        input2_const,
-        &rw.ctx
-            .value(rw.ctx.op(data_const).results[0])
-            .ty
-            .shape
-            .raw()
-            .to_vec(),
-    );
-    Ok(Some(rw.ctx.op(data_const).results[0]))
+    rebias_input_chain(rw, op, bias_input, &input_shape, output_shape)
 }
 
 /// convert_to_scale_shift.cpp:73-88 `needsSpatialTranspose` — the
@@ -296,8 +523,18 @@ fn check_if_need_to_clone_op_chain(
         let out_shape = ctx.value(ctx.op(user).results[0]).ty.shape.raw().to_vec();
         let broadcast_type = ctx
             .get_attr(user, "auto_broadcast")
-            .and_then(|a| a.as_str());
-        match broadcast_type {
+            .and_then(|a| match a {
+                Attribute::Str(s) => Some(s.clone()),
+                Attribute::Opaque(s) => Some(s.clone()),
+                _ => None,
+            })
+            .map(|s| {
+                s.trim()
+                    .trim_start_matches("#IE.auto_broadcast_type<")
+                    .trim_end_matches('>')
+                    .to_string()
+            });
+        match broadcast_type.as_deref() {
             Some(bt) => {
                 let numpy = bt == "NUMPY";
                 if !check_if_shapes_are_broadcastable(&out_shape, data_const_shape, numpy) {
@@ -387,101 +624,10 @@ fn verify_and_broadcast_multiply_input(
     }
     // :241-311 — the scalar-broadcast arm
     if new_input_shape[1] != new_output_shape[1] && new_input_shape[1] == 1 {
-        // the [Const] -> [Reshapes] -> [FQ] -> [Reshapes] chain walk
-        let mut ops_vec: Vec<OpId> = Vec::new();
-        let mut input2_const: Option<OpId> = None;
-        let mut operation = rw.ctx.defining_op(input);
-        while let Some(cur) = operation {
-            let name = rw.ctx.op(cur).name.to_string();
-            if name == "IE.Reshape" || name == "IE.FakeQuantize" {
-                ops_vec.insert(0, cur);
-                operation = rw.ctx.defining_op(rw.ctx.op(cur).operands[0]);
-                continue;
-            }
-            if name == "const.Declare" {
-                input2_const = Some(cur);
-                break;
-            }
-            break;
-        }
-        let Some(input2_const) = input2_const else {
-            return Ok(None);
-        };
-        if !ops_vec.is_empty() {
-            return Err(
-                "ConvertMultiplyToScaleShift: the [Const]->[Reshape/FQ]->[Multiply] clone arm \
-                 (convert_to_scale_shift.cpp:287-310) is not translated — no corpus path \
-                 reaches it"
-                    .into(),
-            );
-        }
-        // transformContentAttr().broadcast(C, outC) — the splat const
-        // re-declared at [1, C, 1, 1]. The ContentAttr transform
-        // composes over the const's ORIGINAL content (the f32 storage
-        // under a CastElemType<f16> header) — the broadcast repeats the
-        // STORAGE element window and keeps the storage_elem stamp (the
-        // readers materialize at the declared type on the fly)
-        let out_c = new_output_shape[1] as usize;
-        let src_ty = rw.ctx.value(rw.ctx.op(input2_const).results[0]).ty.clone();
-        let bytes = rw
-            .ctx
-            .get_attr(input2_const, "content_bytes")
-            .and_then(|a| a.as_byte_arc())
-            .ok_or("ConvertMultiplyToScaleShift: the scale const has no readable content")?;
-        let storage = crate::vpux::dialect::ie::storage_elem_of(rw.ctx, input2_const);
-        let per = match storage.unwrap_or(src_ty.elem_type) {
-            crate::vpux::ir::types::ElemType::F16 => 2usize,
-            crate::vpux::ir::types::ElemType::F32 => 4usize,
-            other => {
-                return Err(format!(
-                    "ConvertMultiplyToScaleShift: broadcast on {other:?} const"
-                ))
-            }
-        };
-        if bytes.len() != per {
-            return Err(
-                "ConvertMultiplyToScaleShift: the scale const is not a single value".into(),
-            );
-        }
-        let mut broadcast_bytes = Vec::with_capacity(per * out_c);
-        for _ in 0..out_c {
-            broadcast_bytes.extend_from_slice(&bytes);
-        }
-        let mut bc_shape = new_input_shape.clone();
-        bc_shape[1] = new_output_shape[1];
-        let bc_ty = crate::vpux::ir::types::NdType::new(
-            Shape(bc_shape),
-            src_ty.order,
-            src_ty.elem_type,
-            src_ty.mem_kind,
-        );
-        let data_const = rw.create_before(op, OpName::new("const", "Declare"), vec![], vec![bc_ty]);
-        rw.ctx.op_mut(data_const).loc = rw.ctx.op(op).loc.clone();
-        let shared_bc: std::sync::Arc<[u8]> = broadcast_bytes.into();
-        rw.ctx
-            .set_attr(data_const, "content", Attribute::Bytes(shared_bc.clone()));
-        rw.ctx
-            .set_attr(data_const, "content_bytes", Attribute::Bytes(shared_bc));
-        crate::vpux::dialect::ie::propagate_storage_elem(rw.ctx, data_const, input2_const);
-        stamp_lit_transform(
-            rw.ctx,
-            data_const,
-            input2_const,
-            format!("#const.Broadcast<1 : i64, {} : i64>", new_output_shape[1]),
-        );
-        let data_const_out = rw.ctx.op(data_const).results[0];
-        // :277-286 — the clone check (the opsVec-empty arm): both
-        // branches hand the pattern the broadcast const as newInput —
-        // needToClone only decides whether the ORIGINAL const's other
-        // users would need the chain cloned (the opsVec-nonempty arm
-        // below); the `input = dataConstOp.getOutput()` rebind never
-        // touches the use list
-        let data_const_shape = rw.ctx.value(data_const_out).ty.shape.raw().to_vec();
-        let _needs_clone = check_if_need_to_clone_op_chain(rw.ctx, input2_const, &data_const_shape);
         if transpose_info.is_some() {
             return Err(TRANSPOSE_ARMS_LOUD.into());
         }
-        return Ok(Some(data_const_out));
+        return rebias_input_chain(rw, op, input, &new_input_shape, &new_output_shape);
     }
     if transpose_info.is_some() {
         return Err(TRANSPOSE_ARMS_LOUD.into());
@@ -891,9 +1037,11 @@ impl Pass for ConvertToScaleShiftPass {
             // site — pipelines.cpp:495 passes enableNCEEltwiseMultiply
             // = false)
             set.add(Box::new(ConvertMultiplyToScaleShift));
-            drivers::apply_patterns_greedily(module, body, set, 10).map_err(|e| PassError {
-                pass: "IE.convert-to-scale-shift",
-                message: e,
+            drivers::apply_patterns_greedily_cse_consts(module, body, set, 10).map_err(|e| {
+                PassError {
+                    pass: "IE.convert-to-scale-shift",
+                    message: e,
+                }
             })?;
         }
         Ok(())
