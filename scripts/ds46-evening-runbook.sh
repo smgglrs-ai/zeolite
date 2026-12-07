@@ -25,6 +25,17 @@ grep "SC split sync" "$OUT/ds46-sc3.log"
 echo "=== (4) THE REFERENCE'S PRE-SPLIT TASK ORDER (BEFORE SplitControlGraph) ==="
 bash "$HERE/ds46-ref-ir.sh" ds46-ref-sc "SplitControlGraph" BEFORE
 
+echo "=== (5) THE PPE STATIC_SCALE PROVENANCE (the j.50 remainder 3) ==="
+# the reference's FuseScale boundary: BEFORE shows the pool+multiply
+# pairs, AFTER shows the folds into AvgPool static_scale (12.0/70.0)
+bash "$HERE/ds46-ref-ir.sh" ds46-ref-fsb "FuseScale" BEFORE
+bash "$HERE/ds46-ref-ir.sh" ds46-ref-fsa "FuseScale" AFTER
+# then: grep -c 'static_scale' both dumps; grep the Multiply users of the
+# as_avgpool chains; our side: ZEOLITE_DSIE_DUMP over the IE walk +
+# the same grep (the ds37-ours-ie-exit.txt is STALE — 448 AvgPool from
+# before a later fix; the census pins the current count at 224).
+
 echo "=== runbook complete — the analysis: ==="
 echo "  python3 scripts/ds46-task-order-diff.py (ours bt83 vs ref BEFORE-sc)"
 echo "  the sync-choice comparison: ours' SC print vs the ref's 5059/10115/15172"
+echo "  the static_scale comparison: ref fsa vs our IE-exit dump"
