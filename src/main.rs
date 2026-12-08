@@ -2585,6 +2585,23 @@ fn main() {
                         best = Some((execs, block));
                     }
                 }
+                // MILE-48: pre-BT38 fallback — before WrapIntoAsyncRegions
+                // no func carries async.execute/VPURT.Task ops and the
+                // dump came out EMPTY (the ds48-bt5 walk); the net func
+                // is then the LARGEST block. Post-BT38 behavior is
+                // unchanged (the execs>0 arm wins first).
+                if best.is_none() {
+                    let mut big: Option<(usize, zeolite::vpux::ir::BlockId)> = None;
+                    for f in ctx.get_ops_by_name(ctx.module_block(), "func", "func") {
+                        let region = ctx.op(f).regions[0];
+                        let block = ctx.regions[region.0 as usize].blocks[0];
+                        let n = ctx.block(block).ops.len();
+                        if big.map(|(s, _)| n > s).unwrap_or(true) {
+                            big = Some((n, block));
+                        }
+                    }
+                    return big.map(|(_, b)| b);
+                }
                 best.map(|(_, b)| b)
             }
             let entries = zeolite::vpux::passes::ie::build_ie_pipeline_40xx(

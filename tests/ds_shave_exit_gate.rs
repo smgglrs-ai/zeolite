@@ -563,6 +563,20 @@ fn shave_exit_census_gate() {
     // MILE-41: THE BLOB — the emission fired and the staged diff ran
     // standalone (the section-level ledger is the deliverable; the
     // committed docs/data/census/ds41-blob-diff.txt is the full form)
+    // MILE-48 RE-PIN: the blob 1530470976 -> 1530471000 (THE
+    // DDRToDDRCopy GAP CLOSED — optimize_copies.cpp:1210-1786,
+    // isDDR2DDRConcatInput + removeDDR2DDRConcatInput: the rotary
+    // pad_filter cluster's Expand input-copy now folds the way the
+    // reference folds it (the parent concat's buffer dies in favor of
+    // a SubView of the child expanded buffer, the outer DDR->CMX Copy
+    // survives as ONE DMA) instead of ConcatViewWithCopy retargeting
+    // the copies into the CMX conv-input — the scheduler head rotation
+    // GONE: the pre-split task order 63 -> 30 kind mismatches (the
+    // head [0..191] EXACT, first mismatch now at 192), the
+    // FeasibleMemoryScheduler trace's scheduled-op event stream and
+    // cycle table EXACTLY the reference's own LOG_TRACE over the whole
+    // captured window (2091/2091 cycle records), the section ledger
+    // 16 -> 15).
     // MILE-45 RE-PIN: the blob 1530512800 -> 1530470784 (THE 15 KIND
     // MISMATCHES CLOSED — get_ordered_ops translated (the second
     // topological sort, roots [results, sinks, parameters] — the
@@ -579,8 +593,8 @@ fn shave_exit_census_gate() {
     // materialize more const windows) — the gate's walk budget
     // 16G/18G -> 19G/24G.
     assert!(
-        stdout2.contains("BLOB EMITTED 1530470784 bytes"),
-        "the LLM blob emission changed — expected 1530470784 bytes (the \
+        stdout2.contains("BLOB EMITTED 1530471000 bytes"),
+        "the LLM blob emission changed — expected 1530471000 bytes (the \
          recorded mile-45 state: the \
          15 kind mismatches closed + the cost vector applies + the \
          placement cascade converges + the pallet gap closed — see (j.50))"
@@ -612,7 +626,7 @@ fn shave_exit_census_gate() {
          (docs/data/census/ds43-blob-diff.txt)"
     );
     assert!(
-        stdout3.contains("a=1530470784 bytes b=1530478744 bytes"),
+        stdout3.contains("a=1530471000 bytes b=1530478744 bytes"),
         "the blob diff byte counts changed"
     );
     // MILE-30: perf.metrics FLIPPED to OK (the pinned reference-session
@@ -670,9 +684,10 @@ fn shave_exit_census_gate() {
         "MetadataSection diverged — the Result tensor-name union regressed"
     );
     assert_eq!(
-        diff_sections, 16,
-        "the staged-diff section ledger changed — expected 16 diverging \
-         sections of 158 (the mile-45 state: the kind sequence EXACT, the \
+        diff_sections, 15,
+        "the staged-diff section ledger changed — expected 15 diverging \
+         sections of 158 (the mile-48 state: the DDRToDDRCopy gap closed, \
+         the scheduler head rotation gone, the kind sequence EXACT, the \
          cost vector applied, the placement cascade converged, the pallet \
          gap closed — 4648/4675 LUT records); an owner closed or a new \
          divergence opened"

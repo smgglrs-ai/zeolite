@@ -1,8 +1,8 @@
-//! OptimizeCopies — translated 1:1, corpus-scoped
+//! OptimizeCopies — translated 1:1
 //! (dialect/VPUIP/transforms/passes/optimize_copies.cpp, 4034 l; the
 //! first member of the optimize-copies sub-pipeline,
 //! dialect/VPUIP/transforms/pipelines.cpp:72). This module carries the
-//! two patterns the corpus result chains exercise:
+//! patterns the result chains exercise:
 //!
 //! - `CopyOpSequence` (:401-578): a Copy whose input is another
 //!   Copy's result (the parent's output buffer an allocation) folds to
@@ -17,9 +17,18 @@
 //! - `RemoveUnusedCopyOp` (:341-399): a Copy whose result has no uses
 //!   and whose output buffer is a private allocation dies with its
 //!   alloc.
+//! - `DDRToDDRCopy` (:1210-1786, MILE-48): the DDR2DDR copy family —
+//!   `isDDR2DDRCopyInput`/`removeDDR2DDRCopyInput` and
+//!   `isDDR2DDRConcatInput`/`removeDDR2DDRConcatInput` (benefit [2],
+//!   between CMXToCMXCopy and ConcatViewWithCopy). THE LLM ROOT: the
+//!   rotary pad_filter cluster's Expand input-copy — without it,
+//!   ConcatViewWithCopy fires on the Expand's outer ConcatView and
+//!   the cluster's DMA decomposition diverges from the reference (the
+//!   scheduler head rotation). The distributed arms
+//!   (isDDR2DDROutput/isParallelDDR2DDROutput) decline on this
+//!   substrate (no distributed operand).
 //!
-//! The remaining twelve patterns (CMXToCMXCopy, DDRToDDRCopy,
-//! ConcatViewWithCopy, the distributed fuse family,
+//! The remaining patterns (the distributed fuse family,
 //! FuseCopyThroughReshape, SubViewWithCopy,
 //! CopyOpSequenceWithSubview, GatherDMAWithSubview) are LOUD gaps —
 //! no corpus chain carries their root forms (the wave-6 corpus
@@ -39,7 +48,7 @@ impl Pass for OptimizeCopiesPass {
         PASS
     }
     fn reference(&self) -> &'static str {
-        "dialect/VPUIP/transforms/passes/optimize_copies.cpp:341-399 (RemoveUnusedCopyOp) + :401-726 (CopyOpSequence, the non-distributed reduce arm :532-538) + :970-1179 (CMXToCMXCopy, the simple no-SubView arm :1163-1175)"
+        "dialect/VPUIP/transforms/passes/optimize_copies.cpp:341-399 (RemoveUnusedCopyOp) + :401-726 (CopyOpSequence, the non-distributed reduce arm :532-538) + :970-1179 (CMXToCMXCopy, the simple no-SubView arm :1163-1175) + :1210-1786 (DDRToDDRCopy: isDDR2DDRCopyInput :1222-1263 / removeDDR2DDRCopyInput :1505-1519 + isDDR2DDRConcatInput :1427-1517 / removeDDR2DDRConcatInput :1704-1753)"
     }
     fn run(&mut self, ctx: &mut IrContext, _pc: &PassContext) -> Result<(), PassError> {
         // the greedy fixpoint (applyPatternsAndFoldGreedily)
@@ -75,6 +84,15 @@ impl Pass for OptimizeCopiesPass {
                     continue;
                 }
                 changed |= cmx_to_cmx_copy(ctx, c)?;
+            }
+            // DDRToDDRCopy — benefit [2], between CMXToCMXCopy [1] and
+            // ConcatViewWithCopy [3] (safeRunOnFunc :3963-3980): the
+            // priority that shapes the rotary pad_filter cluster
+            for &c in &copies {
+                if !live(ctx, c) {
+                    continue;
+                }
+                changed |= ddr_to_ddr_copy(ctx, c)?;
             }
             let concats: Vec<OpId> = ctx
                 .walk_block(ctx.module_block())
@@ -530,6 +548,439 @@ fn need_insert_copies(ctx: &IrContext, result: ValueId) -> bool {
     false
 }
 
+/// `DDRToDDRCopy` (:1210-1208, matchAndRewrite :1746-1786) — the
+/// DDR2DDR copy family, benefit [2] (safeRunOnFunc :3963-3980: between
+/// CMXToCMXCopy [1] and ConcatViewWithCopy [3] — the priority that
+/// decides the rotary pad_filter cluster's shape). THE MILE-48 ROOT:
+/// without this pattern, `ConcatViewWithCopy` fires on the Expand's
+/// outer ConcatView (each input copy retargeted onto a SubView of the
+/// NCE-input CMX buffer — the zeros straight into CMX, the inner
+/// concat DMA'd separately), where the reference runs
+/// `isDDR2DDRConcatInput` + `removeDDR2DDRConcatInput` FIRST (the
+/// concat's own buffer dies, the concat writes the expanded buffer's
+/// window, the outer DDR→CMX Copy survives as ONE DMA) — the
+/// one-op head rotation the whole barrier cascade inherits.
+///
+/// The two distributed arms (`isDDR2DDROutput` :1354-1371,
+/// `isParallelDDR2DDROutput` :1373-1400) require the input's producer
+/// to carry a distributed operand — nothing is distributed on this
+/// substrate (the 1-tile oracle descriptor), both decline (recorded).
+fn ddr_to_ddr_copy(ctx: &mut IrContext, copy: OpId) -> Result<bool, PassError> {
+    use crate::vpux::ir::types::MemoryKind;
+    // hasDistributedOperand(copyOp) (:1748-1750) — no distributed
+    // operand exists on this substrate
+    let input = ctx.op(copy).operands[0];
+    let out_buff = ctx.op(copy).operands[1];
+    if ctx.value(input).ty.mem_kind != MemoryKind::DDR
+        || ctx.value(out_buff).ty.mem_kind != MemoryKind::DDR
+    {
+        return Ok(false);
+    }
+    if is_ddr2ddr_copy_input(ctx, copy) {
+        return remove_ddr2ddr_copy_input(ctx, copy);
+    }
+    // isDDR2DDROutput / isParallelDDR2DDROutput (:1768-1772): both
+    // gate on the input producer being a DISTRIBUTED copy —
+    // structurally dead here (cited above)
+    if let Some((parent_concat, child_concat)) = is_ddr2ddr_concat_input(ctx, copy) {
+        return remove_ddr2ddr_concat_input(ctx, copy, parent_concat, child_concat);
+    }
+    Ok(false)
+}
+
+/// `isStridedCopy` (:1402-1424) — the output buffer's actual strides
+/// vs the compact strides of its own shape+order, dims 1.. (logical).
+fn is_strided_copy(ctx: &IrContext, copy: OpId) -> bool {
+    let out_ty = ctx.value(ctx.op(copy).operands[1]).ty.clone();
+    let actual = out_ty.get_strides();
+    let mut compact_ty = out_ty.clone();
+    compact_ty.strides = None;
+    let compact = compact_ty.get_strides();
+    for i in 1..actual.len() {
+        if actual[i] != compact[i] {
+            return true;
+        }
+    }
+    false
+}
+
+/// `getRootConst` (utils.cpp:1739-1750) — the value's defining op is
+/// a const.Declare (the GroupSparseBuffer arm has no substrate
+/// member).
+fn get_root_const(ctx: &IrContext, v: ValueId) -> Option<OpId> {
+    let def = ctx.defining_op(v)?;
+    if ctx.op(def).name == OpName::new("const", "Declare") {
+        Some(def)
+    } else {
+        None
+    }
+}
+
+/// `getRootAlloc<memref::AllocOp>` (utils.hpp:127-141) — walk the
+/// SubView chain up to the plain memref.alloc root.
+fn get_root_alloc(ctx: &IrContext, v: ValueId) -> Option<OpId> {
+    let mut cur = v;
+    loop {
+        let def = ctx.defining_op(cur)?;
+        if ctx.op(def).name == OpName::new("memref", "alloc") {
+            return Some(def);
+        }
+        if ctx.op(def).name == OpName::new("VPUIP", "SubView") {
+            cur = ctx.op(def).operands[0];
+            continue;
+        }
+        return None;
+    }
+}
+
+/// `isDDR2DDRCopyInput` (:1222-1263) — every user of the copy's
+/// output is a DDR2CMX copy, directly or through one
+/// ShapeCast/SubView whose own users are all DDR2CMX copies.
+fn is_ddr2ddr_copy_input(ctx: &IrContext, copy: OpId) -> bool {
+    use crate::vpux::ir::types::MemoryKind;
+    let output = ctx.op(copy).results[0];
+    let users = ctx.users(output);
+    if users.is_empty() {
+        return false;
+    }
+    let input = ctx.op(copy).operands[0];
+    let is_ddr2cmx_copy = |op: OpId| {
+        if ctx.op(op).name != OpName::new("VPUIP", "Copy") {
+            return false;
+        }
+        let in_ty = ctx.value(ctx.op(op).operands[0]).ty.clone();
+        let out_ty = ctx.value(ctx.op(op).operands[1]).ty.clone();
+        in_ty.mem_kind == MemoryKind::DDR && out_ty.mem_kind != MemoryKind::DDR
+    };
+    for &u in &users {
+        let name = &ctx.op(u).name;
+        if name.dialect == "VPUIP" && (name.op == "ShapeCast" || name.op == "SubView") {
+            // isLegalUpdateViewLikeInType (:1235-1245): the view's
+            // result type must re-infer against the copy's input —
+            // the rank match (the copy is shape-preserving; the
+            // SubView's sizes rank must equal the input's rank)
+            if ctx.value(input).ty.shape.rank() != ctx.value(ctx.op(u).operands[0]).ty.shape.rank()
+            {
+                return false;
+            }
+            for &vu in &ctx.users(ctx.op(u).results[0]) {
+                if !is_ddr2cmx_copy(vu) {
+                    return false;
+                }
+            }
+        } else if !is_ddr2cmx_copy(u) {
+            return false;
+        }
+    }
+    true
+}
+
+/// `removeDDR2DDRCopyInput` (:1505-1519) — the output reads the input
+/// directly; the copy dies; the input's ShapeCast/SubView users
+/// re-infer their result types.
+fn remove_ddr2ddr_copy_input(ctx: &mut IrContext, copy: OpId) -> Result<bool, PassError> {
+    let input = ctx.op(copy).operands[0];
+    let output = ctx.op(copy).results[0];
+    ctx.replace_all_uses_with(output, input);
+    // the view-like users of the (now shared) input re-infer
+    // (:1510-1517) — only the SubView form is carried (a ShapeCast
+    // re-rank against a new source is not a substrate form)
+    let users = ctx.users(input);
+    for u in users {
+        let name = ctx.op(u).name.clone();
+        if name.dialect == "VPUIP" && name.op == "SubView" {
+            reinfer_sub_view(ctx, u);
+        }
+    }
+    ctx.erase_op(copy);
+    Ok(true)
+}
+
+/// A SubView's inferred result type (slice.cpp semantics — the window
+/// keeps the source's strides, order/elem/mem verbatim).
+fn reinfer_sub_view(ctx: &mut IrContext, sv: OpId) {
+    let source = ctx.op(sv).operands[0];
+    let src_ty = ctx.value(source).ty.clone();
+    let sizes = ctx
+        .get_attr(sv, "static_sizes")
+        .and_then(|a| a.as_int_array())
+        .map(|a| a.to_vec())
+        .unwrap_or_default();
+    let sub_ty = NdType {
+        strides: Some(src_ty.get_strides()),
+        ..NdType::new(
+            crate::vpux::ir::types::Shape::new(sizes),
+            src_ty.order,
+            src_ty.elem_type,
+            src_ty.mem_kind,
+        )
+    };
+    set_value_type(ctx, ctx.op(sv).results[0], sub_ty);
+}
+
+/// `isDDR2DDRConcatInput` (:1427-1517) — the copy's input is a
+/// ConcatView (the parent), its single-use output feeds another
+/// ConcatView (the child) whose every input is a Copy either tracing
+/// back to the parent concat (directly or through a one-use
+/// SubView-of-the-concat) or const-rooted, and the non-const child
+/// inputs cover the parent's users. Returns the (parent, child)
+/// pair.
+fn is_ddr2ddr_concat_input(ctx: &IrContext, copy: OpId) -> Option<(OpId, OpId)> {
+    let input = ctx.op(copy).operands[0];
+    let parent_concat = ctx.defining_op(input)?;
+    if ctx.op(parent_concat).name != OpName::new("VPUIP", "ConcatView") {
+        return None;
+    }
+    let output = ctx.op(copy).results[0];
+    let users = ctx.users(output);
+    if users.len() != 1 {
+        return None;
+    }
+    let child_concat = users[0];
+    if ctx.op(child_concat).name != OpName::new("VPUIP", "ConcatView") {
+        return None;
+    }
+    let child_operands = ctx.op(child_concat).operands.clone();
+    let child_inputs = &child_operands[..child_operands.len() - 1];
+    let mut const_copy_cnt = 0usize;
+    for &op in child_inputs {
+        let copy_def = ctx.defining_op(op)?;
+        if ctx.op(copy_def).name != OpName::new("VPUIP", "Copy") || is_strided_copy(ctx, copy_def) {
+            return None;
+        }
+        // hasDistributedOperand(copy) — none on this substrate
+        let copy_in = ctx.op(copy_def).operands[0];
+        let mut concat = ctx
+            .defining_op(copy_in)
+            .filter(|&d| ctx.op(d).name == OpName::new("VPUIP", "ConcatView"));
+        if concat.is_none() {
+            let sub_view = ctx
+                .defining_op(copy_in)
+                .filter(|&d| ctx.op(d).name == OpName::new("VPUIP", "SubView"));
+            match sub_view {
+                None => {
+                    if get_root_const(ctx, copy_in).is_some() {
+                        const_copy_cnt += 1;
+                        continue;
+                    }
+                    return None;
+                }
+                Some(sv) => {
+                    if ctx.users(ctx.op(sv).results[0]).len() != 1 {
+                        return None;
+                    }
+                    concat = ctx
+                        .defining_op(ctx.op(sv).operands[0])
+                        .filter(|&d| ctx.op(d).name == OpName::new("VPUIP", "ConcatView"));
+                }
+            }
+        }
+        if concat != Some(parent_concat) {
+            return None;
+        }
+    }
+    let parent_users = ctx.users(ctx.op(parent_concat).results[0]).len();
+    if child_inputs.len() - const_copy_cnt == parent_users {
+        Some((parent_concat, child_concat))
+    } else {
+        None
+    }
+}
+
+/// `checkOpsSupportInferType` (:1646-1663) — every op strictly between
+/// the two anchors (IR order) must re-infer its type: the alloc skip +
+/// the SubView/Copy/ConcatView re-inference rules below. The ref's
+/// InferTypeOpInterface also covers the GenericReshape/PermuteCast/
+/// ShapeCast/View/QuantizeCast view family — a member of that family
+/// inside the range declines here (not the LLM/corpus form: the
+/// between-range carries only SubView/Copy/ConcatView/alloc).
+fn check_ops_support_infer_type(ctx: &IrContext, start: OpId, end: OpId) -> bool {
+    let block = block_of_op(ctx, start).expect("the op lives in a block");
+    let ops = ctx.block(block).ops.clone();
+    let mut it = ops.iter().skip_while(|&&o| o != start);
+    it.next(); // skip the start anchor
+    for &o in it {
+        if o == end {
+            return true;
+        }
+        let name = ctx.op(o).name.clone();
+        let ok = (name.dialect == "memref" && name.op == "alloc")
+            || (name.dialect == "VPUIP"
+                && matches!(name.op.as_str(), "SubView" | "Copy" | "ConcatView"));
+        if !ok {
+            return false;
+        }
+    }
+    false
+}
+
+/// `removeDDR2DDRConcatInput` (:1704-1753) — the parent concat's
+/// buffer dies in favor of a fresh SubView at the matched copy's own
+/// window of the CHILD buffer (the concat chain writes the expanded
+/// buffer's window), the between ops re-infer, and the matched copy's
+/// output reads its input (the parent concat's result) — so the child
+/// concat's first input is no longer a Copy and
+/// `ConcatViewWithCopy`'s isLegalConcatViewPattern declines on it
+/// (the outer DDR→CMX Copy survives as ONE DMA — the reference's
+/// rotary-cluster form).
+fn remove_ddr2ddr_concat_input(
+    ctx: &mut IrContext,
+    copy: OpId,
+    parent_concat: OpId,
+    child_concat: OpId,
+) -> Result<bool, PassError> {
+    // the two buffers must be plain alloc roots (:1705-1717)
+    let parent_out_buff = *ctx.op(parent_concat).operands.last().unwrap();
+    let parent_mem_alloc = match get_root_alloc(ctx, parent_out_buff) {
+        Some(a) => a,
+        None => return Ok(false), // "parentConcatOp output isn't master buffer"
+    };
+    let child_out_buff = *ctx.op(child_concat).operands.last().unwrap();
+    let child_mem_alloc = match get_root_alloc(ctx, child_out_buff) {
+        Some(a) => a,
+        None => return Ok(false), // "childConcatOp output isn't master buffer"
+    };
+    // :1719-1725 — the child buffer must be strictly larger
+    let parent_size = ctx
+        .value(ctx.op(parent_mem_alloc).results[0])
+        .ty
+        .total_alloc_size();
+    let child_size = ctx
+        .value(ctx.op(child_mem_alloc).results[0])
+        .ty
+        .total_alloc_size();
+    if child_size <= parent_size {
+        return Ok(false);
+    }
+    // checkOpsSupportInferType(parentMemAlloc, childConcatOp) (:1727-1730)
+    if !check_ops_support_infer_type(ctx, parent_mem_alloc, child_concat) {
+        return Ok(false);
+    }
+    // childCopySubview = copyOp.getOutputBuff().getDefiningOp<SubViewOp>
+    // (:1733-1734) — the matched copy's window into the child buffer
+    let out_buff = ctx.op(copy).operands[1];
+    let child_copy_subview = match ctx.defining_op(out_buff) {
+        Some(d) if ctx.op(d).name == OpName::new("VPUIP", "SubView") => d,
+        _ => return Ok(false),
+    };
+    // SubViewOp::create(parentMemAlloc->getLoc(), childCopySubview
+    // .getSource(), offsets, sizes) (:1736-1738) — a FRESH SubView at
+    // the same window, at the parent alloc's loc
+    let source = ctx.op(child_copy_subview).operands[0];
+    let offsets = ctx
+        .get_attr(child_copy_subview, "static_offsets")
+        .and_then(|a| a.as_int_array())
+        .map(|a| a.to_vec())
+        .unwrap_or_default();
+    let sizes = ctx
+        .get_attr(child_copy_subview, "static_sizes")
+        .and_then(|a| a.as_int_array())
+        .map(|a| a.to_vec())
+        .unwrap_or_default();
+    let new_sub_view = crate::vpux::ir::create_op_at(
+        ctx,
+        OpName::new("VPUIP", "SubView"),
+        vec![source],
+        vec![ctx.value(out_buff).ty.clone()],
+        ctx.op(parent_mem_alloc).loc.clone(),
+        crate::vpux::ir::InsertPos::Before(copy),
+    );
+    ctx.set_attr(
+        new_sub_view,
+        "static_offsets",
+        crate::vpux::ir::Attribute::IntArray(offsets),
+    );
+    ctx.set_attr(
+        new_sub_view,
+        "static_sizes",
+        crate::vpux::ir::Attribute::IntArray(sizes),
+    );
+    // the two ordering fixups (:1740-1747): the new SubView hoists
+    // before the parent alloc, then the child alloc hoists before the
+    // new SubView (dominance: the SubView reads the child buffer)
+    if is_before_in_block(ctx, parent_mem_alloc, new_sub_view) {
+        ctx.move_before(new_sub_view, parent_mem_alloc);
+    }
+    if is_before_in_block(ctx, new_sub_view, child_mem_alloc) {
+        ctx.move_before(child_mem_alloc, new_sub_view);
+    }
+    // replaceAllUsesWith(parentMemAlloc, newSubView) + the erase
+    // (:1749-1751) — the parent concat's chain now writes the window
+    ctx.replace_all_uses_with(
+        ctx.op(parent_mem_alloc).results[0],
+        ctx.op(new_sub_view).results[0],
+    );
+    ctx.erase_op(parent_mem_alloc);
+    // inferOpsTypeBetween(newSubViewOp, childConcatOp) (:1753) — the
+    // between ops re-infer (SubView from source+attrs, Copy/
+    // ConcatView from their output buffer)
+    reinfer_ops_between(ctx, new_sub_view, child_concat);
+    // replaceAllUsesWith(copyOp.getOutput(), copyOp.getInput()) +
+    // erase (:1755-1756)
+    ctx.replace_all_uses_with(ctx.op(copy).results[0], ctx.op(copy).operands[0]);
+    ctx.erase_op(copy);
+    // the matched copy's output window (childCopySubview) is now
+    // use-free — the ref's greedy driver folds the pure op away
+    // (tryToFold on a side-effect-free op with no users); erase it here
+    if ctx.users(ctx.op(child_copy_subview).results[0]).is_empty() {
+        ctx.erase_op(child_copy_subview);
+    }
+    Ok(true)
+}
+
+/// mlir Operation::getBlock — the block holding the op (its first
+/// result's block; ops with no results live in the block whose op
+/// list contains them).
+fn block_of_op(ctx: &IrContext, op: OpId) -> Option<crate::vpux::ir::BlockId> {
+    if let Some(&r) = ctx.op(op).results.first() {
+        return ctx.parent_block_of_value(r);
+    }
+    // a resultless op: find the block whose op list contains it
+    for bi in 0..ctx.blocks.len() {
+        if ctx.blocks[bi].ops.contains(&op) {
+            return Some(crate::vpux::ir::BlockId(bi as u32));
+        }
+    }
+    None
+}
+
+/// mlir Operation::isBeforeInBlock over the shared parent block.
+fn is_before_in_block(ctx: &IrContext, a: OpId, b: OpId) -> bool {
+    let block = block_of_op(ctx, a).expect("the op lives in a block");
+    let ops = ctx.block(block).ops.clone();
+    let pa = ops.iter().position(|&o| o == a);
+    let pb = ops.iter().position(|&o| o == b);
+    match (pa, pb) {
+        (Some(pa), Some(pb)) => pa < pb,
+        _ => false,
+    }
+}
+
+/// `inferOpsTypeBetween` (:1665-1694) — walk the ops from `start`
+/// (inclusive) to `end` (exclusive) in IR order, re-inferring each:
+/// allocs skip, SubViews from source+attrs, Copy/ConcatView from
+/// their output-buffer operand.
+fn reinfer_ops_between(ctx: &mut IrContext, start: OpId, end: OpId) {
+    let block = block_of_op(ctx, start).expect("the op lives in a block");
+    let ops = ctx.block(block).ops.clone();
+    for o in ops.iter().skip_while(|&&o| o != start).copied() {
+        if o == end {
+            break;
+        }
+        let name = ctx.op(o).name.clone();
+        if name.dialect == "memref" && name.op == "alloc" {
+            continue;
+        }
+        if name.dialect == "VPUIP" && name.op == "SubView" {
+            reinfer_sub_view(ctx, o);
+        } else if name.dialect == "VPUIP" && (name.op == "Copy" || name.op == "ConcatView") {
+            let out_buff = *ctx.op(o).operands.last().unwrap();
+            let ty = ctx.value(out_buff).ty.clone();
+            set_value_type(ctx, ctx.op(o).results[0], ty);
+        }
+    }
+}
+
 /// `ConcatViewWithCopy` (:1788-2286), the NON-DISTRIBUTED no-PermuteCast
 /// arm — the MNIST2 input chain's owner:
 ///
@@ -887,5 +1338,214 @@ mod tests {
     #[test]
     fn is_a_named_pass() {
         assert_eq!(OptimizeCopiesPass.name(), PASS);
+    }
+
+    /// The MILE-48 root form (the rotary pad_filter cluster's Expand
+    /// input-copy, 2-D analog): the parent concat's own buffer dies in
+    /// favor of a fresh SubView at the matched copy's window of the
+    /// child buffer, the matched Copy disappears (the child concat's
+    /// first input becomes the parent concat's result — blocking
+    /// ConcatViewWithCopy on it), and the outer DDR→CMX Copy survives
+    /// (optimize_copies.cpp:1704-1753).
+    #[test]
+    fn ddr2ddr_concat_input_moves_the_concat_into_the_child_buffer() {
+        use crate::vpux::ir::types::{DimsOrder, ElemType, MemoryKind, Shape};
+        let mk_ty = |n: i64, kind: MemoryKind| {
+            NdType::new(
+                Shape(vec![n]),
+                DimsOrder::from_num_dims(1),
+                ElemType::F16,
+                kind,
+            )
+        };
+        let mut ctx = IrContext::default();
+        let block = ctx.module_block();
+        let mk = |ctx: &mut IrContext, name: (&str, &str), ops: Vec<ValueId>, res: Vec<NdType>| {
+            create_op_at(
+                ctx,
+                OpName::new(name.0, name.1),
+                ops,
+                res,
+                None,
+                InsertPos::BlockEnd(block),
+            )
+        };
+        let sv_at = |ctx: &mut IrContext, src: ValueId, off: i64, size: i64, ty: &NdType| {
+            let sv = mk(ctx, ("VPUIP", "SubView"), vec![src], vec![ty.clone()]);
+            ctx.set_attr(sv, "static_offsets", Attribute::IntArray(vec![off]));
+            ctx.set_attr(sv, "static_sizes", Attribute::IntArray(vec![size]));
+            ctx.op(sv).results[0]
+        };
+        let ddr16 = mk_ty(16, MemoryKind::DDR);
+        let ddr256 = mk_ty(256, MemoryKind::DDR);
+        let ddr240 = mk_ty(240, MemoryKind::DDR);
+        let ddr1 = mk_ty(1, MemoryKind::DDR);
+        let ddr15 = mk_ty(15, MemoryKind::DDR);
+        let cmx256 = mk_ty(256, MemoryKind::CMX_NN);
+        // the consts sit at the func top in the real graph (outside
+        // the between-range checkOpsSupportInferType walks)
+        let decl1 = mk(&mut ctx, ("const", "Declare"), vec![], vec![ddr1.clone()]);
+        let decl15 = mk(&mut ctx, ("const", "Declare"), vec![], vec![ddr15.clone()]);
+        let decl240 = mk(&mut ctx, ("const", "Declare"), vec![], vec![ddr240.clone()]);
+        let decl1_res = ctx.op(decl1).results[0];
+        let decl15_res = ctx.op(decl15).results[0];
+        let decl240_res = ctx.op(decl240).results[0];
+        // the parent concat's own buffer + its two staged inputs
+        let a1 = mk(&mut ctx, ("memref", "alloc"), vec![], vec![ddr16.clone()]);
+        let a1_res = ctx.op(a1).results[0];
+        let sv1 = sv_at(&mut ctx, a1_res, 0, 1, &ddr1);
+        let c1 = mk(
+            &mut ctx,
+            ("VPUIP", "Copy"),
+            vec![decl1_res, sv1],
+            vec![ddr1.clone()],
+        );
+        let sv2 = sv_at(&mut ctx, a1_res, 1, 15, &ddr15);
+        let c2 = mk(
+            &mut ctx,
+            ("VPUIP", "Copy"),
+            vec![decl15_res, sv2],
+            vec![ddr15.clone()],
+        );
+        let c1_res = ctx.op(c1).results[0];
+        let c2_res = ctx.op(c2).results[0];
+        // the parent concat over its own buffer
+        let cv1 = mk(
+            &mut ctx,
+            ("VPUIP", "ConcatView"),
+            vec![c1_res, c2_res, a1_res],
+            vec![ddr16.clone()],
+        );
+        let cv1_res = ctx.op(cv1).results[0];
+        // the child (expanded) buffer + the matched DDR2DDR copy
+        let a2 = mk(&mut ctx, ("memref", "alloc"), vec![], vec![ddr256.clone()]);
+        let a2_res = ctx.op(a2).results[0];
+        let sv3 = sv_at(&mut ctx, a2_res, 0, 16, &ddr16);
+        let c3 = mk(
+            &mut ctx,
+            ("VPUIP", "Copy"),
+            vec![cv1_res, sv3],
+            vec![ddr16.clone()],
+        );
+        // the const-rooted zeros pad copy
+        let sv4 = sv_at(&mut ctx, a2_res, 16, 240, &ddr240);
+        let c4 = mk(
+            &mut ctx,
+            ("VPUIP", "Copy"),
+            vec![decl240_res, sv4],
+            vec![ddr240.clone()],
+        );
+        let c3_res = ctx.op(c3).results[0];
+        let c4_res = ctx.op(c4).results[0];
+        // the child concat + the outer DDR->CMX copy
+        let cv2 = mk(
+            &mut ctx,
+            ("VPUIP", "ConcatView"),
+            vec![c3_res, c4_res, a2_res],
+            vec![ddr256.clone()],
+        );
+        let cv2_res = ctx.op(cv2).results[0];
+        let cmx_alloc = mk(&mut ctx, ("memref", "alloc"), vec![], vec![cmx256.clone()]);
+        let cmx_alloc_res = ctx.op(cmx_alloc).results[0];
+        let outer = mk(
+            &mut ctx,
+            ("VPUIP", "Copy"),
+            vec![cv2_res, cmx_alloc_res],
+            vec![cmx256],
+        );
+        let fired = ddr_to_ddr_copy(&mut ctx, c3).expect("the pattern runs");
+        assert!(fired);
+        // the matched Copy is gone; the child concat's first input is
+        // the parent concat's result (NOT a Copy)
+        let ops = ctx.block(block).ops.clone();
+        assert!(!ops.contains(&c3));
+        assert_eq!(ctx.op(cv2).operands[0], cv1_res);
+        assert!(
+            ctx.defining_op(ctx.op(cv2).operands[0])
+                .map(|d| ctx.op(d).name == OpName::new("VPUIP", "ConcatView"))
+                == Some(true)
+        );
+        // the parent alloc is gone; a fresh SubView of the child
+        // buffer at the copy's window replaced it
+        assert!(!ops.contains(&a1));
+        let new_svs: Vec<OpId> = ops
+            .iter()
+            .copied()
+            .filter(|&o| {
+                ctx.op(o).name == OpName::new("VPUIP", "SubView")
+                    && ctx.op(o).operands.first() == Some(&a2_res)
+                    && ctx
+                        .get_attr(o, "static_sizes")
+                        .and_then(|a| a.as_int_array())
+                        .map(|s| s.to_vec() == vec![16])
+                        .unwrap_or(false)
+            })
+            .collect();
+        assert_eq!(new_svs.len(), 1, "exactly one fresh [16] SubView of A2");
+        let new_sv_res = ctx.op(new_svs[0]).results[0];
+        // the parent concat now writes the window (its output buffer
+        // operand), and the staged SubViews read it
+        assert_eq!(*ctx.op(cv1).operands.last().unwrap(), new_sv_res);
+        for sv_res in [sv1, sv2] {
+            let sv_op = ctx.defining_op(sv_res).unwrap();
+            assert_eq!(ctx.op(sv_op).operands[0], new_sv_res);
+        }
+        // the outer DDR->CMX copy survives unchanged
+        assert!(ops.contains(&outer));
+        assert_eq!(ctx.op(outer).operands[0], cv2_res);
+    }
+
+    /// `isDDR2DDRCopyInput` (:1222-1263 + :1505-1519) — a DDR2DDR
+    /// copy whose output feeds a DDR2CMX copy dies; the CMX copy
+    /// reads the DDR value directly.
+    #[test]
+    fn ddr2ddr_copy_input_removed() {
+        use crate::vpux::ir::types::{DimsOrder, ElemType, MemoryKind, Shape};
+        let mk_ty = |n: i64, kind: MemoryKind| {
+            NdType::new(
+                Shape(vec![n]),
+                DimsOrder::from_num_dims(1),
+                ElemType::F16,
+                kind,
+            )
+        };
+        let mut ctx = IrContext::default();
+        let block = ctx.module_block();
+        let mk = |ctx: &mut IrContext, name: (&str, &str), ops: Vec<ValueId>, res: Vec<NdType>| {
+            create_op_at(
+                ctx,
+                OpName::new(name.0, name.1),
+                ops,
+                res,
+                None,
+                InsertPos::BlockEnd(block),
+            )
+        };
+        let ddr = mk_ty(8, MemoryKind::DDR);
+        let cmx = mk_ty(8, MemoryKind::CMX_NN);
+        let decl = mk(&mut ctx, ("const", "Declare"), vec![], vec![ddr.clone()]);
+        let decl_res = ctx.op(decl).results[0];
+        let mid_alloc = mk(&mut ctx, ("memref", "alloc"), vec![], vec![ddr.clone()]);
+        let mid_alloc_res = ctx.op(mid_alloc).results[0];
+        let mid = mk(
+            &mut ctx,
+            ("VPUIP", "Copy"),
+            vec![decl_res, mid_alloc_res],
+            vec![ddr.clone()],
+        );
+        let cmx_alloc = mk(&mut ctx, ("memref", "alloc"), vec![], vec![cmx.clone()]);
+        let mid_res = ctx.op(mid).results[0];
+        let cmx_alloc_res = ctx.op(cmx_alloc).results[0];
+        let cmx_copy = mk(
+            &mut ctx,
+            ("VPUIP", "Copy"),
+            vec![mid_res, cmx_alloc_res],
+            vec![cmx],
+        );
+        let fired = ddr_to_ddr_copy(&mut ctx, mid).expect("the pattern runs");
+        assert!(fired);
+        // the DDR2DDR copy is gone; the CMX copy reads the const
+        assert!(!ctx.block(block).ops.contains(&mid));
+        assert_eq!(ctx.op(cmx_copy).operands[0], decl_res);
     }
 }

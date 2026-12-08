@@ -6067,3 +6067,72 @@ clean; goldens + corpus read-only; every cargo through build-sem.sh,
 every walk/diff through heavy-run.sh; nothing over 10 MB in /tmp.
 TOOLS (committed): scripts/ds46-task-order-diff.py,
 scripts/ds47-barrier-record-diff.py, docs/vpux-ds47-report.md.
+
+### (j.52) MILE-48 — THE SCHEDULER ROOT FOUND OUTSIDE THE SCHEDULER: the DDRToDDRCopy gap closed, our FeasibleMemoryScheduler reproduces the reference's own trace bit-for-bit (the blob 1530470976 → 1530471000, the ledger 16 → 15 sections, the pre-split order 63 → 30)
+
+**The mission**: the FeasibleMemoryScheduler's round assignment for
+the second rotary weight DMA — the one-op head rotation — and its
+cascade.
+
+**(1) THE HYPOTHESIS RETIRED.** Mile-47 recorded the divergence as a
+scheduler-internals issue (heap discipline / tie-break / ready
+condition) because the cost vector was pinned and "the dependency
+graph (exact, the kind sequence is 0-mismatch)". BOTH premises were
+half-wrong: the (kind, cost) SEQUENCES match position-for-position
+while the rotary cluster's OPS are a permutation — the ref's idx-53
+is the zeros 15×16 DDR→DDR staging DMA (not a data op → round 1,
+cycles 3255→4899), ours is the input-0 activation DDR→CMX DMA (a
+data op → deferred). The scheduler itself is faithful.
+
+**(2) THE ROOT — OptimizeCopies' DDRToDDRCopy, a recorded LOUD gap.**
+At BT5-exit both clusters are identical (verified with the new
+pre-BT38 net-func dump fallback); the flip is inside BT14: the
+reference's DDRToDDRCopy (optimize_copies.cpp:1210, benefit [2] —
+BETWEEN CMXToCMXCopy [1] and ConcatViewWithCopy [3],
+safeRunOnFunc :3963-3980) runs isDDR2DDRConcatInput (:1427-1517) +
+removeDDR2DDRConcatInput (:1704-1753) on the Expand's input copy:
+the parent concat's buffer dies in favor of a SubView of the child
+expanded buffer, the child concat's first input becomes a
+ConcatView result (not a Copy) so ConcatViewWithCopy's
+isLegalConcatViewPattern (:2082-2110) declines, and the outer
+DDR→CMX Copy survives as ONE DMA (the ref's op 55, 1653). Ours let
+ConcatViewWithCopy fire instead — the input/zeros copies retargeted
+into the CMX conv-input, the outer Copy dead: a different DMA
+decomposition (ours: 1737+1653, ref: 1644+1653), a different dep
+graph, different isDataOp bits, the head rotation. TRANSLATED 1:1
+(both non-distributed arms, isStridedCopy, getRootConst/
+getRootAlloc, checkOpsSupportInferType, inferOpsTypeBetween, the
+ordering fixups, the dead-window erase; the distributed arms decline
+on the substrate; 2 unit tests).
+
+**(3) THE PROOF.** scripts/ds48-ours-sched-trace.sh (the LLM walk
+under ZDEC13_SCHED_TRACE) vs the reference's own captured LOG_TRACE:
+the scheduling event stream 3,222/3,222 EXACT and the cycle table
+**2,091/2,091 EXACT — zero differences** (the reference's log
+truncates at op ~1965). The pre-split task order: **63 → 30 kind
+mismatches, the head [0..191] position-for-position EXACT** (the
+rotary pair restored at [9,10]; the first mismatch moved 10 → 192).
+
+**THE LEDGER**: the blob 1530470976 → 1530471000 (gap +7768 →
++7744); DIFF sections 16 → 15 (docs/data/census/
+ds48-blob-diff.txt); the dpu invariant record diff 5658 → 5657 (the
+field classes now the barrier-word shifts); the barrier record diff
+UNCHANGED (6608 vs 6606, 6259 differing) — behind the remaining 30.
+
+**THE DIFF STATE**: `vpux-diff` NOT IDENTICAL — the precise
+remainder: (1) **THE SIN/COS TWIN ORDER at FA-entry** — the ref's
+async-deps 60-62 = [sin-DMA, sin-SW, cos-SW], ours = [cos-DMA,
+cos-SW, sin-SW]; the model XML is cos-first, the ref's own mid-IE
+dump is cos-first, but the ref FLIPS to sin-first between mid-IE and
+BT41-entry where ours does not — the FA sort's op-index tie-break
+(the twins tie on cycles) rotates the layer-0/1 SDPA block (the 30
+mismatches at [192..282] + [725..766]); (2) the barrier cascade
+behind it (real_id/next_same/workItem/addresses, the +2 count);
+(3) the shave/Constant payloads behind (1).
+
+GATES: cargo test --release **1342/0** (the five corpus byte gates
+GREEN — the reference runs the same pattern on the corpus); the
+`ds_shave_exit_gate --ignored` PASS 557 s (re-pinned: the blob
+1530471000, the 15-section ledger); the walk deterministic;
+`zeolite blob` sha256 795525b2…c96 EXACT (twice, fresh paths); fmt
+clean.
