@@ -48,6 +48,13 @@ mkdir -p "$GOLDENS"
 entry() { # name xml bin [ulimit_kb] [timeout_s]
     local name=$1 xml=$2 bin=$3
     local ulim=${4:-6000000} tlim=${5:-300}
+    # REGULATORY HALT (2026-12-08): the deepseek* entries are DORMANT —
+    # never run them (their goldens stay pinned on disk, read-only).
+    # Explicit opt-in is refused too; the campaign target is qwen-genai.
+    case "$name" in deepseek*)
+        echo "=== $name === SKIPPED (dormant — 2026-12-08 regulatory halt)"
+        return ;;
+    esac
     if [ -n "$ONLY" ] && [ "$ONLY" != "$name" ]; then return; fi
     echo "=== $name ==="
     local t_xml t_bin
@@ -102,6 +109,12 @@ entry deepseek-r1-1.5b ~/.cache/zeolite/deepseek-r1-1.5b/openvino_model.xml \
 # caps; the 6 GB default fails with std::bad_alloc.
 entry deepseek-genai  ~/.cache/zeolite/deepseek-r1-1.5b-genai/openvino_model.xml \
                        ~/.cache/zeolite/deepseek-r1-1.5b-genai/openvino_model.bin \
+                       16000000 900
+# DORMANT (2026-12-08 regulatory halt): the deepseek entries above stay
+# pinned but are NOT run — do not invoke them. The campaign's live LLM
+# entry is the QWEN replacement target (same class, Apache-2.0):
+entry qwen-genai      ~/.cache/zeolite/qwen25-1.5b/genai/openvino_model.xml \
+                       ~/.cache/zeolite/qwen25-1.5b/genai/openvino_model.bin \
                        16000000 900
 
 # Roll up the manifest.
