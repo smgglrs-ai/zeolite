@@ -196,6 +196,7 @@ impl DpuMatMulSpec {
             in_w: 1,
             post_op: DpuPostOp::None,
             pallet: None,
+            fp_scale: None,
         }
     }
 }

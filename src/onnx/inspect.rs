@@ -721,6 +721,7 @@ pub fn conv_envelope_failures(m: &InspModel, node: &InspNode) -> Vec<String> {
                                 in_w: input_dims[3] as usize,
                                 post_op: crate::workload_dpu_gen::DpuPostOp::None,
                                 pallet: None,
+                                fp_scale: None,
                             }
                             .tiles()
                             .len();

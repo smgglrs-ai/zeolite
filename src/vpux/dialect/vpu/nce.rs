@@ -298,18 +298,90 @@ fn retrieve_non_eltwise_ppe_attribute(
     if is_quantized_elem(ctx.value(ctx.op(op).results[0]).ty.elem_type) {
         return Err("quantized-output PPE clamping not translated (no quantized ElemType)".into());
     }
-    // configureAttrForAvgPool (the IE::AvgPoolOp kernel-scale path) and
-    // calculateFpPReluAlpha (the mixed-precision rescales) — the avg-pool
-    // pattern carries the kernel scale through NewWeightsTableTensors'
-    // constScale instead on non-quantized types; the mixed-precision
-    // alpha rescale needs quant types (loud below if ever reached).
+    // configureAttrForAvgPool (ppe_factory.cpp:70-93) — MILE-47: the
+    // IE.AvgPool kernel-scale path. For a NON-QUANTIZED pool,
+    // `builder.quantScale = {computeAvgPoolQuantScale(nullptr, out,
+    // kernel) * staticScale}` — the avgFactor (1 / prod(kernel)) times
+    // the FuseScale-folded static_scale. The earlier corpus-era
+    // judgment ("the kernel scale rides NewWeightsTableTensors'
+    // constScale instead") misread the arm: getScaleAndBias's
+    // constScale path (convert_IE_to_VPU_NCE.cpp:734-757) is
+    // new-format-only AND per-axis-gated — the f16 pools take the
+    // early return at :711-713 and the ONLY scale the golden's pool
+    // records carry IS this quantScale (the DeepSeek decompression
+    // chains: [6,1] -> 1/6, [2,1]{static 12.0} -> 6.0 — the 224-record
+    // PPE class of the ds45/ds46 ledger). calculateFpPReluAlpha
+    // (:95-133) needs quant types — unreachable here (loud below if
+    // ever reached).
+    configure_attr_for_avg_pool(ctx, op, &mut builder)?;
     let _ = &mut builder;
     Ok(builder)
 }
 
+/// `PpeFactory::configureAttrForAvgPool` (NPU37XX/dialect/VPU/impl/
+/// ppe_factory.cpp:70-93).
+fn configure_attr_for_avg_pool(
+    ctx: &IrContext,
+    op: OpId,
+    builder: &mut PpeIntAttr,
+) -> Result<(), String> {
+    if ctx.op(op).name != OpName::new("IE", "AvgPool") {
+        return Ok(());
+    }
+    // parseIntArrayAttr<IE.AvgPoolOp::getKernelSizeAttr> — both the
+    // convert-reduce-to-pooling spelling ("kernel") and the .td pretty
+    // form ("kernel_size") appear on the substrate
+    let mut kernel = ctx
+        .get_attr(op, "kernel_size")
+        .and_then(|a| a.as_int_array())
+        .map(|a| a.to_vec())
+        .unwrap_or_default();
+    if kernel.is_empty() {
+        kernel = ctx
+            .get_attr(op, "kernel")
+            .and_then(|a| a.as_int_array())
+            .map(|a| a.to_vec())
+            .unwrap_or_default();
+    }
+    if kernel.is_empty() {
+        return Err("IE.AvgPool without a kernel attr in the PPE retrieval".into());
+    }
+    let static_scale = match ctx.get_attr(op, "static_scale") {
+        Some(Attribute::Float(f)) => *f,
+        Some(other) => return Err(format!("static_scale attr of unexpected form: {other:?}")),
+        None => 1.0,
+    };
+    let input_quantized = is_quantized_elem(ctx.value(ctx.op(op).operands[0]).ty.elem_type);
+    // computeAvgPoolQuantScale (ppe_utils.cpp:203-210): avgFactor =
+    // 1 / prod(kernel), times computeQuantScale (1.0 non-quantized)
+    let mut factor = 1.0f64;
+    for &k in &kernel {
+        factor /= k as f64;
+    }
+    let scale = compute_quant_scale(input_quantized, false)? * factor * static_scale;
+    if input_quantized {
+        // the QuantizationApproximation arm (:87-92) — quant types are
+        // a recorded substrate gap
+        return Err(
+            "configureAttrForAvgPool: QuantizationApproximation (the quantized pool PPE) \
+             is not translated (no quantized ElemType)"
+                .into(),
+        );
+    }
+    builder.quant_scale = Some(vec![scale]);
+    Ok(())
+}
+
 /// `PpeFactory::applyStaticScale` (:53-70) — Convolution/Add carry an
-/// optional static_scale FloatAttr folded into quantScale.
+/// optional static_scale FloatAttr folded into quantScale. MILE-47: the
+/// dyn_cast set is Conv/Add ONLY (:53-58) — the AvgPool's staticScale
+/// is already inside configureAttrForAvgPool's product, and an
+/// ungated multiply would double-count it.
 fn apply_static_scale(ctx: &IrContext, op: OpId, builder: &mut PpeIntAttr) -> Result<(), String> {
+    let name = ctx.op(op).name.to_string();
+    if name != "IE.Convolution" && name != "IE.Add" {
+        return Ok(());
+    }
     let static_scale = match ctx.get_attr(op, "static_scale") {
         Some(Attribute::Float(f)) => *f,
         Some(_) => return Err("static_scale attr of unexpected form".into()),

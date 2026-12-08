@@ -463,6 +463,83 @@ mod tests {
         );
     }
 
+    /// THE LLM DECOMPRESSION CHAIN (MILE-47, the j.50 remainder (3)):
+    /// AvgPool[6,1] -> AvgPool[2,1] -> Multiply(const 12.0) — the
+    /// reduction-count correction convert-reduce-to-pooling E creates
+    /// and handle-large-kernels F splits. FuseStaticScaleToPpeBackward
+    /// <AvgPool> (:783/:829) must fold it into the LAST pool's
+    /// static_scale (the reference's own FuseScale AFTER dump: the
+    /// [2,1] pools carry static_scale = 1.2e+01, 84 records + 7.0e+01
+    /// x 28 — ds46-ref-fsa-AFTER.ir).
+    #[test]
+    fn reduction_count_multiply_folds_into_last_avgpool_static_scale() {
+        let mut ctx = IrContext::default();
+        let body = build_func(&mut ctx);
+        let (pool2, _mm) = {
+            let arg = ctx.add_block_arg(body, f16(vec![1, 16, 12, 128]));
+            let mut b = OpBuilder::new(&mut ctx);
+            let p1 = b.create(
+                N::new("IE", "AvgPool"),
+                vec![arg],
+                vec![f16(vec![1, 16, 2, 128])],
+                body,
+            );
+            b.ctx()
+                .set_attr(p1, "kernel", Attribute::IntArray(vec![6, 1]));
+            b.ctx()
+                .set_attr(p1, "strides", Attribute::IntArray(vec![6, 1]));
+            let p1v = b.ctx().op(p1).results[0];
+            let p2 = b.create(
+                N::new("IE", "AvgPool"),
+                vec![p1v],
+                vec![f16(vec![1, 16, 1, 128])],
+                body,
+            );
+            b.ctx()
+                .set_attr(p2, "kernel", Attribute::IntArray(vec![2, 1]));
+            b.ctx()
+                .set_attr(p2, "strides", Attribute::IntArray(vec![1, 1]));
+            let p2v = b.ctx().op(p2).results[0];
+            // the reduction-count const: 12.0 f32 storage under the f16
+            // type (convert_reduce_to_pooling's create form)
+            let konst = b.create(N::new("const", "Declare"), vec![], vec![f16(vec![1])], body);
+            b.ctx().set_attr(
+                konst,
+                "content_bytes",
+                Attribute::Bytes(vec![0, 0, 64, 65].into()),
+            );
+            let kv = b.ctx().op(konst).results[0];
+            let mm = b.create(
+                N::new("IE", "Multiply"),
+                vec![p2v, kv],
+                vec![f16(vec![1, 16, 1, 128])],
+                body,
+            );
+            b.ctx()
+                .set_attr(mm, "auto_broadcast", Attribute::Str("NUMPY".into()));
+            let mv = b.ctx().op(mm).results[0];
+            b.create(N::new("func", "return"), vec![mv], vec![], body);
+            (p2, mm)
+        };
+        FuseScalePass
+            .run(&mut ctx, &PassContext::default())
+            .unwrap();
+        let names: Vec<String> = ctx
+            .walk_block(body)
+            .iter()
+            .map(|&o| ctx.op(o).name.to_string())
+            .collect();
+        assert!(!names.contains(&"IE.Multiply".to_string()));
+        // 12.0f32 = 0x41400000 = [0, 0, 64, 65] LE
+        match ctx.get_attr(pool2, "static_scale") {
+            Some(Attribute::Float(v)) => assert!(
+                (v - 12.0).abs() < 1e-12,
+                "the LAST pool carries the reduction count: {v}"
+            ),
+            other => panic!("no static_scale on the last pool: {other:?}"),
+        }
+    }
+
     /// The decline: a MemPermute between the conv and the Multiply is
     /// NOT a pure view op (isPureViewOp is the ViewLike interface —
     /// mem_permute.cpp's op is not on it) — no fusion.

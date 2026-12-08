@@ -2091,6 +2091,7 @@ pub fn build_ffn_blob(layers: &[FfnLayer], cfg: &FfnConfig) -> Vec<u8> {
                         in_w: 1,
                         post_op: DpuPostOp::None,
                         pallet: None,
+                        fp_scale: None,
                     };
                     // The 128-bit barrier masks (ids up to 110 on the
                     // full-width FFN chain — the DpuTaskCfg/gen path

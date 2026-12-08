@@ -140,6 +140,17 @@ pub struct DpuConvSpec {
     /// wt_plt_cfg bits + pallet[8] words (:295-331). None = NO_PLT (the
     /// plain/f16 weights — the majority class on the small corpora).
     pub pallet: Option<(u32, [f64; 16])>,
+    /// MILE-47 (the 224-record PPE class): the PPE attr's
+    /// ppe_quant_scale[0] — buildPPETask's fpScaleData
+    /// (expand_dpu_config_invariant_ppe.cpp:438-441:
+    /// `ppeTask.fpScaleData = (float)quantScale[0]`), written by
+    /// configureFpPPE's ELTWISE/AVEPOOL-only static-scale arm (:88-91)
+    /// into ppe_fp_scale with ppe_scale_ctrl = 3. The AvgPool value is
+    /// configureAttrForAvgPool's avgFactor × staticScale product (the
+    /// decompression chains: [6,1] → 1/6, [2,1]{static 12.0} → 6.0);
+    /// ELTWISE keeps computeQuantScale's 1.0 on non-quantized types;
+    /// CONV is table-driven (the register stays at the golden default).
+    pub fp_scale: Option<f32>,
 }
 
 impl DpuConvSpec {
@@ -162,6 +173,7 @@ impl DpuConvSpec {
             in_w: 2,
             post_op: DpuPostOp::None,
             pallet: None,
+            fp_scale: None,
         }
     }
 
@@ -188,6 +200,7 @@ impl DpuConvSpec {
             in_w: 8,
             post_op: DpuPostOp::None,
             pallet: None,
+            fp_scale: None,
         }
     }
 
@@ -211,6 +224,7 @@ impl DpuConvSpec {
             in_w: 8,
             post_op: Default::default(),
             pallet: None,
+            fp_scale: None,
         }
     }
 
@@ -878,6 +892,18 @@ pub fn gen_conv_invariant(
     if spec.task == DpuTaskType::DwConv {
         kpc |= 1 << 22;
     }
+    // MILE-47 (the 112-record stride class): lowerToRegIDUStrideOp
+    // (lower_to_registers.hpp:187-196) — when strideY != strideX the
+    // Y stride rides kernel_pad_cfg: stride_y_en (bit 17) + stride_y =
+    // strideY - 1 (bits 18-20). The decompression pools' FIRST stage
+    // is [6,1]-strides-[6,1] (strideY 6 != strideX 1 → 0x5 into bits
+    // 18-20, the golden's 0x407782C0 vs our former 0x406182C0); the
+    // equal-stride forms (every conv, the [2,1] stage) leave both
+    // clear.
+    if spec.stride_y != spec.stride_x {
+        kpc |= 1 << 17; // stride_y_en
+        kpc |= ((spec.stride_y as u32 - 1) & 0x7) << 18; // stride_y
+    }
     r.kernel_pad_cfg = kpc;
     // lowerToRegIDUWeightsOp (:295-331): the 16 quantile LUT entries as
     // wmode-typed values — FP16 bits here (the LLM's f16-expressed
@@ -1041,9 +1067,17 @@ pub fn gen_conv_invariant(
     // AVEPOOL: the PPE is ACTIVE (f16 in/out — FP_FP, bypass OFF) with
     // the STATIC FP scale written (configureFpPPE:88-91 — the
     // ELTWISE/AVEPOOL-only arm: biasStatic 0, scaleStatic =
-    // fpScaleData = 1.0f, expand_dpu_config_invariant_ppe.hpp:24)
+    // fpScaleData, expand_dpu_config_invariant_ppe.hpp:24). MILE-47:
+    // fpScaleData is the PPE attr's quantScale[0]
+    // (expand_dpu_config_invariant_ppe.cpp:438-441) — the AvgPool's
+    // configureAttrForAvgPool product avgFactor × staticScale (the
+    // golden's decompression chains: [6,1] -> 1/6, [2,1]{static 12.0}
+    // -> 6.0), and ppe_scale_ctrl = 3 (the STATIC FP-scale mode —
+    // configureFpPPE's write, the same word the golden eltwise's 0x3
+    // carries). fp_scale None = the pre-MILE-47 corpus default (1.0f).
     if spec.task == DpuTaskType::AvePool {
-        r.ppe_fp_scale = 0x3f80_0000; // f32 bits of 1.0
+        r.ppe_scale_ctrl = 3;
+        r.ppe_fp_scale = spec.fp_scale.unwrap_or(1.0f32).to_bits();
     }
     // Fused Relu (PPE post-op). The compiler chain:
     // IE::attributizePostOp maps ReLUOp -> ReluAttr
@@ -2696,6 +2730,7 @@ mod tests {
             in_w: 28,
             post_op: DpuPostOp::Relu,
             pallet: None,
+            fp_scale: None,
         };
         let tiles = mnist.tiles();
         assert_eq!(tiles.len(), 1);
@@ -2744,6 +2779,7 @@ mod tests {
             in_w: 16,
             post_op: DpuPostOp::None,
             pallet: None,
+            fp_scale: None,
         };
         let tiles = tall.tiles();
         assert_eq!(tiles.len(), 2);
@@ -2792,6 +2828,7 @@ mod tests {
             in_w: 16,
             post_op: DpuPostOp::None,
             pallet: None,
+            fp_scale: None,
         };
         let tiles = pool.tiles();
         assert_eq!(tiles.len(), 2);
@@ -2822,6 +2859,7 @@ mod tests {
             in_w: 16,
             post_op: DpuPostOp::None,
             pallet: None,
+            fp_scale: None,
         };
         let plan = DpuCmxPlan::for_spec(&tall, 1, 1);
         let tiles = tall.tiles();
@@ -3354,6 +3392,7 @@ mod maxpool_tests {
             in_w: 8,
             post_op: DpuPostOp::None,
             pallet: None,
+            fp_scale: None,
         }
     }
 
@@ -3552,6 +3591,7 @@ mod maxpool_tests {
                     -2.0, -1.0,
                 ],
             )),
+            fp_scale: None,
         };
         let plan = DpuCmxPlan::for_spec(&spec, 1, 1);
         let task = DpuTaskCfg {
@@ -3589,6 +3629,7 @@ mod maxpool_tests {
         // a plain-weights spec keeps NO_PLT and the zero pallet
         let plain = DpuConvSpec {
             pallet: None,
+            fp_scale: None,
             ..spec
         };
         let inv2 = gen_conv_invariant(&plain, &plan, &task, &plain.tiles()[0]);

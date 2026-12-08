@@ -2270,6 +2270,17 @@ fn emit_dpu_tasks(
             .get_attr(inner, "ppe_mode")
             .and_then(|a| a.as_int())
             .unwrap_or(3);
+        // MILE-47: buildPPETask's fpScaleData (expand_dpu_config_invariant
+        // _ppe.cpp:438-441) — the PPE attr's quantScale[0] as f32. The
+        // AVEPOOL tasks carry configureAttrForAvgPool's avgFactor ×
+        // staticScale product (the 224-record PPE class); absent on the
+        // conv/eltwise forms (None = the golden's default register
+        // values — conv is table-driven, eltwise's computeQuantScale is
+        // 1.0 non-quantized).
+        let fp_scale = match ctx.get_attr(inner, "ppe_quant_scale") {
+            Some(crate::vpux::ir::Attribute::FloatArray(v)) => v.first().copied().map(|f| f as f32),
+            _ => None,
+        };
         let spec = DpuConvSpec {
             task: dpu_task,
             c_in: is_[1] as usize,
@@ -2316,6 +2327,7 @@ fn emit_dpu_tasks(
                     _ => None,
                 }
             }),
+            fp_scale,
         };
         // MILE-44 debug: the pallet-decline census (the quant decoration
         // dropped upstream would show here — elem + the quant storage
