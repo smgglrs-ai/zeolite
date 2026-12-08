@@ -577,6 +577,15 @@ fn shave_exit_census_gate() {
     // cycle table EXACTLY the reference's own LOG_TRACE over the whole
     // captured window (2091/2091 cycle records), the section ledger
     // 16 -> 15).
+    // MILE-49 RE-PIN: the ledger 15 -> 13 (THE SIN/COS TWIN ORDER
+    // FIXED — MoveReorderBeforeEltwiseOp's clone emission in
+    // uniquify-branches site 2: the rewriter's insertion point ADVANCES
+    // past each created op, so the cloned twins land in use-list order
+    // [Sin, Cos] where our fixed insertion point reversed them; the
+    // FA-entry exec table now position-EXACT at [58..62] and the
+    // shave.text / task.shave.range.0.0 / rela.shave.params sections
+    // went byte-OK — the blob SIZE holds at 1530471000, the order fix
+    // is content-level inside size-exact sections).
     // MILE-45 RE-PIN: the blob 1530512800 -> 1530470784 (THE 15 KIND
     // MISMATCHES CLOSED — get_ordered_ops translated (the second
     // topological sort, roots [results, sinks, parameters] — the
@@ -684,13 +693,15 @@ fn shave_exit_census_gate() {
         "MetadataSection diverged — the Result tensor-name union regressed"
     );
     assert_eq!(
-        diff_sections, 15,
-        "the staged-diff section ledger changed — expected 15 diverging \
-         sections of 158 (the mile-48 state: the DDRToDDRCopy gap closed, \
-         the scheduler head rotation gone, the kind sequence EXACT, the \
-         cost vector applied, the placement cascade converged, the pallet \
-         gap closed — 4648/4675 LUT records); an owner closed or a new \
-         divergence opened"
+        diff_sections, 13,
+        "the staged-diff section ledger changed — expected 13 diverging \
+         sections of 158 (the mile-49 state: the sin/cos twin order fixed \
+         — MoveReorderBeforeEltwiseOp's clone emission advances its \
+         insertion point, the FA-entry exec table EXACT at [58..62] = \
+         [cat, cat, sin-DMA, sin-SW, cos-SW], shave.text + \
+         task.shave.range.0.0 + rela.shave.params now OK; the remainder = \
+         the layer-0 attention-mask chain + the two barrier +1 deficits); \
+         an owner closed or a new divergence opened"
     );
     // the gate's blob is a fresh-path artifact — clean it up (the
     // refdump cache keeps the recorded ds29-llm.blob)
