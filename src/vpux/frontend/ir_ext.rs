@@ -224,7 +224,18 @@ impl IeModule<'_> {
 
         fn lower_type(t: &TensorType) -> NdType {
             let elem = match t.elem {
-                ElemType::Boolean => IrElem::I1,
+                // IE.cpp:646-647 + utils/types.cpp:142-146: OV `boolean`
+                // imports as Bool8 — a SIGNLESS 8-BIT integer (one byte per
+                // element), not a packed 1-bit type. The MILE-50 root: the
+                // layer-0 attention-mask chain (LessEqual/BitwiseAnd/
+                // Convert/Select) carried I1 on this substrate — 1152-bit
+                // (144-B) buffers where the reference carries 1152-B i8
+                // buffers — which moved the mask DMAs' CMX ranges, their
+                // feasible-scheduler control edges (Add_1.rope instead of
+                // Multiply_1 as the overlap partner) and the whole
+                // pre-split task order (the 30 [192..282]+[725..766]
+                // mismatches).
+                ElemType::Boolean => IrElem::I8,
                 ElemType::Bf16 => IrElem::BF16,
                 ElemType::F16 => IrElem::F16,
                 ElemType::F32 => IrElem::F32,
