@@ -393,7 +393,8 @@ impl<'m, 'a> Importer<'m, 'a> {
             // The binary elementwise family — every member takes
             // (input, input, auto_broadcast) and differs only in the IE op
             // name and the error-string spelling.
-            "Add" | "Multiply" | "Power" | "Divide" | "Subtract" | "LessEqual" | "BitwiseAnd" => {
+            "Add" | "Multiply" | "Power" | "Divide" | "Subtract" | "LessEqual" | "BitwiseAnd"
+            | "Maximum" | "Equal" | "Greater" | "GreaterEqual" => {
                 self.parse_binary_elementwise(layer)
             }
             // The single-input elementwise family (Relu IE.cpp:1366-1378,
@@ -423,6 +424,7 @@ impl<'m, 'a> Importer<'m, 'a> {
             "Broadcast" => self.parse_broadcast(layer),
             "Swish" => self.parse_swish(layer),
             "Select" => self.parse_select(layer),
+            "ScatterNDUpdate" => self.parse_scatternd_update(layer),
             "ScaledDotProductAttention" => self.parse_sdpa(layer),
             "ReduceMean" => self.parse_reduce(layer, OpName::new("IE", "ReduceMean"), "ReduceMean"),
             "ReduceProd" => self.parse_reduce(layer, OpName::new("IE", "ReduceProd"), "ReduceProd"),
@@ -508,7 +510,8 @@ impl<'m, 'a> Importer<'m, 'a> {
     /// `parseNode(ov::opset1::Multiply)` (IE.cpp:1414-1430) and the other
     /// binary elementwise members the corpus uses: Power (IE.cpp:1398-1414),
     /// Divide (1752-1768), Subtract (3701-3717), LessEqual (4134-4150),
-    /// BitwiseAnd (4221-4237). Every member is
+    /// BitwiseAnd (4221-4237), Maximum (2256-2267), Equal (3749-3764),
+    /// Greater (4152-4167), GreaterEqual (4169-4185). Every member is
     /// `IE::<Op>Op::create(loc, in0, in1, importBroadcastType(autob))` —
     /// only the op name and the error-string spelling differ.
     fn parse_binary_elementwise(&mut self, layer: &'m OvLayer) -> Result<(), String> {
@@ -520,6 +523,10 @@ impl<'m, 'a> Importer<'m, 'a> {
             "Subtract" => (OpName::new("IE", "Subtract"), ""),
             "LessEqual" => (OpName::new("IE", "LessEqual"), "LessEqual"),
             "BitwiseAnd" => (OpName::new("IE", "BitwiseAnd"), "BitwiseAnd"),
+            "Maximum" => (OpName::new("IE", "Maximum"), "Maximum"),
+            "Equal" => (OpName::new("IE", "Equal"), ""),
+            "Greater" => (OpName::new("IE", "Greater"), "Greater"),
+            "GreaterEqual" => (OpName::new("IE", "GreaterEqual"), "GreaterEqual"),
             _ => unreachable!("dispatch"),
         };
         if layer.inputs.len() != 2 {
@@ -1369,6 +1376,49 @@ impl<'m, 'a> Importer<'m, 'a> {
             vec![a, b, c],
             self.result_types(layer),
             vec![("auto_broadcast", IeAttr::Enum(broadcast))],
+        );
+        Ok(())
+    }
+
+    /// `parseNode(ov::opset4::ScatterNDUpdate)` (IE.cpp:2093-2105) and
+    /// `parseNode(ov::opset15::ScatterNDUpdate)` (IE.cpp:2107-2126): a
+    /// plain 3-input op; opset15 carries a reduction attr that must be
+    /// NONE (the reference throws with the reduction as an int).
+    fn parse_scatternd_update(&mut self, layer: &'m OvLayer) -> Result<(), String> {
+        if layer.inputs.len() != 3 {
+            return Err(format!(
+                "nGraph ScatterNDUpdate node '{}' has unsupported number of inputs '{}'",
+                layer.friendly_name,
+                layer.inputs.len()
+            ));
+        }
+        if layer.version == "opset15" {
+            let reduction = layer.data_attr("reduction").unwrap_or("none");
+            if reduction != "none" {
+                // the reference prints the ov enum's integer value; "none"
+                // is the only spelling the deserializer emits for value 0
+                let code = match reduction {
+                    "sum" => 1,
+                    "prod" => 2,
+                    "min" => 3,
+                    "max" => 4,
+                    _ => 0,
+                };
+                return Err(format!(
+                    "nGraph ScatterNDUpdate node '{}' has unsupported reduction type '{}'",
+                    layer.friendly_name, code
+                ));
+            }
+        }
+        let a = self.operand(layer, 0)?;
+        let b = self.operand(layer, 1)?;
+        let c = self.operand(layer, 2)?;
+        self.push_op(
+            layer,
+            OpName::new("IE", "ScatterNDUpdate"),
+            vec![a, b, c],
+            self.result_types(layer),
+            Vec::new(),
         );
         Ok(())
     }

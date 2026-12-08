@@ -108,6 +108,7 @@ pub fn run_ngraph_passes(model: &mut OvModel<'_>) -> Result<NGraphPassReport, St
     // marking passes inside MOC; keeping the marks fresh is the faithful
     // composition)
     constant_folding(model, &mut report)?;
+    cf_round_debug(model, 1);
 
     // ---- 3b: UselessSliceEraser (optimize_strided_slice.cpp:31-56) ---
     // a Slice with input shape == output shape and non-negative constant
@@ -126,6 +127,7 @@ pub fn run_ngraph_passes(model: &mut OvModel<'_>) -> Result<NGraphPassReport, St
 
     // ---- 3 (round 2): ConstantFolding over the rewritten chains --------
     constant_folding(model, &mut report)?;
+    cf_round_debug(model, 2);
 
     // ---- 3c: AlignEltwiseInputRanks (MOC member) ------------------------
     // (inside CommonOptimizations AFTER the CF sweeps that fold the
@@ -139,6 +141,34 @@ pub fn run_ngraph_passes(model: &mut OvModel<'_>) -> Result<NGraphPassReport, St
     dce(model, &mut report);
 
     Ok(report)
+}
+
+/// ZEOLITE_CF_TRACE=1: after each ConstantFolding round, report the
+/// surviving mask-chain ops by name (the qwen round-1 attribution
+/// instrument — which round the GreaterEqual/Maximum/Select cascade
+/// lands in, and what the eraser therefore sees).
+fn cf_round_debug(model: &OvModel<'_>, round: u32) {
+    if std::env::var("ZEOLITE_CF_TRACE").is_err() {
+        return;
+    }
+    let watch = [
+        "__module.model/aten::triu/GreaterEqual",
+        "__module.model/aten::gt/Greater",
+        "Maximum_62074",
+        "__module.model/aten::triu/Select",
+        "__module.model/aten::expand/Broadcast",
+        "__module.model/aten::slice/Slice_5",
+        "SliceAssign_488/Reshape_3",
+        "__module.model/aten::mul_/Multiply",
+    ];
+    for l in &model.layers {
+        if watch.contains(&l.friendly_name.as_str()) {
+            eprintln!(
+                "cf round {round}: [{}] {} SURVIVES",
+                l.type_name, l.friendly_name
+            );
+        }
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -582,7 +612,7 @@ fn fold_eval(layer: &OvLayer, inputs: &[EvalTensor]) -> Result<Vec<EvalTensor>, 
         "Add" | "Subtract" | "Multiply" | "Divide" | "Power" => {
             out(arith(&inputs[0], &inputs[1], layer.type_name.as_str())?)
         }
-        "LessEqual" => {
+        "LessEqual" | "Equal" | "Greater" | "GreaterEqual" => {
             let (a, b) = (&inputs[0], &inputs[1]);
             let shape = broadcast_shapes(&a.shape, &b.shape)?;
             let a = broadcast_to(a, &shape)?;
@@ -591,9 +621,83 @@ fn fold_eval(layer: &OvLayer, inputs: &[EvalTensor]) -> Result<Vec<EvalTensor>, 
             let mut bv = Vec::new();
             a.as_f64s(&mut av)?;
             b.as_f64s(&mut bv)?;
+            let cmp = |x: f64, y: f64| match layer.type_name.as_str() {
+                "LessEqual" => x <= y,
+                "Equal" => x == y,
+                "Greater" => x > y,
+                "GreaterEqual" => x >= y,
+                _ => unreachable!(),
+            };
             out(EvalTensor {
                 shape,
-                data: EvalData::Ints(av.iter().zip(&bv).map(|(&x, &y)| (x <= y) as i64).collect()),
+                data: EvalData::Ints(
+                    av.iter()
+                        .zip(&bv)
+                        .map(|(&x, &y)| cmp(x, y) as i64)
+                        .collect(),
+                ),
+            })
+        }
+        // Maximum (opset1) has evaluate() (maximum.cpp:45-52) — folds like
+        // the arithmetic family, elementwise max over the broadcast shape.
+        // Int-ness is preserved: the qwen mask chain maxes i64 shape
+        // indices (the write-back type check rejects a float fold of an
+        // integer-typed op).
+        "Maximum" => {
+            let (a, b) = (&inputs[0], &inputs[1]);
+            let shape = broadcast_shapes(&a.shape, &b.shape)?;
+            let a = broadcast_to(a, &shape)?;
+            let b = broadcast_to(b, &shape)?;
+            match (&a.data, &b.data) {
+                (EvalData::Ints(_), EvalData::Ints(_)) => {
+                    let av = a.as_ints()?;
+                    let bv = b.as_ints()?;
+                    out(EvalTensor {
+                        shape,
+                        data: EvalData::Ints(
+                            av.iter().zip(bv.iter()).map(|(&x, &y)| x.max(y)).collect(),
+                        ),
+                    })
+                }
+                _ => {
+                    let mut av = Vec::new();
+                    let mut bv = Vec::new();
+                    a.as_f64s(&mut av)?;
+                    b.as_f64s(&mut bv)?;
+                    out(EvalTensor {
+                        shape,
+                        data: EvalData::Floats(
+                            av.iter().zip(&bv).map(|(&x, &y)| x.max(y)).collect(),
+                        ),
+                    })
+                }
+            }
+        }
+        // Select (opset1) has evaluate() (select.cpp:89-107, the
+        // reference_bound_evaluate with the auto_broadcast spec): the
+        // numpy-broadcast of cond/then/else, elementwise choose.
+        "Select" => {
+            let (c, t, e) = (&inputs[0], &inputs[1], &inputs[2]);
+            let shape = broadcast_shapes(&c.shape, &t.shape)?;
+            let shape = broadcast_shapes(&shape, &e.shape)?;
+            let c = broadcast_to(c, &shape)?;
+            let t = broadcast_to(t, &shape)?;
+            let e = broadcast_to(e, &shape)?;
+            let mut cv = Vec::new();
+            let mut tv = Vec::new();
+            let mut ev = Vec::new();
+            c.as_f64s(&mut cv)?;
+            t.as_f64s(&mut tv)?;
+            e.as_f64s(&mut ev)?;
+            out(EvalTensor {
+                shape,
+                data: EvalData::Floats(
+                    cv.iter()
+                        .zip(&tv)
+                        .zip(&ev)
+                        .map(|((&x, &y), &z)| if x != 0.0 { y } else { z })
+                        .collect(),
+                ),
             })
         }
         // NB: BitwiseAnd (opset13) has NO ov evaluate()
@@ -616,6 +720,113 @@ fn fold_eval(layer: &OvLayer, inputs: &[EvalTensor]) -> Result<Vec<EvalTensor>, 
             out(t)
         }
         "Gather" => out(gather(layer, inputs)?),
+        // Slice (opset8) has evaluate() (slice.cpp:124-145, the
+        // reference::slice coordinate walk): begin/end/stride over the
+        // (possibly explicit) axes, torch-style negative-wrap
+        // normalization. The qwen mask slice (`data[0:kvlen:1, axis 3]`)
+        // folds to a full-range Constant BEFORE UselessSliceEraser runs —
+        // the canonical keeps it as a folded Constant under its own name.
+        "Slice" => {
+            const PORT_BEGIN: usize = 1;
+            const PORT_END: usize = 2;
+            const PORT_STRIDE: usize = 3;
+            const PORT_AXES: usize = 4;
+            let data = &inputs[0];
+            let begin = inputs[PORT_BEGIN]
+                .as_ints()?
+                .first()
+                .copied()
+                .ok_or("Slice without begin")?;
+            let end = inputs[PORT_END]
+                .as_ints()?
+                .first()
+                .copied()
+                .ok_or("Slice without end")?;
+            let stride = inputs[PORT_STRIDE]
+                .as_ints()?
+                .first()
+                .copied()
+                .ok_or("Slice without stride")?;
+            if stride == 0 {
+                return Err("Slice with zero stride".into());
+            }
+            let rank = data.shape.len();
+            let axis = match inputs.get(PORT_AXES) {
+                Some(t) if !t.as_ints()?.is_empty() => {
+                    let a = t.as_ints()?[0];
+                    if a < 0 {
+                        a + rank as i64
+                    } else {
+                        a
+                    }
+                }
+                _ => 0,
+            } as usize;
+            let dim = data.shape[axis];
+            // torch-style normalization: negative wraps, then clamps
+            let mut b = begin;
+            let mut e = end;
+            if b < 0 {
+                b += dim;
+            }
+            if e < 0 {
+                e += dim;
+            }
+            if stride > 0 {
+                b = b.clamp(0, dim);
+                e = e.clamp(0, dim);
+            } else {
+                b = b.clamp(-1, dim - 1);
+                e = e.clamp(-1, dim - 1);
+            }
+            let count = if stride > 0 {
+                ((e - b) + stride - 1) / stride
+            } else {
+                ((b - e) - stride - 1) / (-stride)
+            }
+            .max(0);
+            let mut shape = data.shape.clone();
+            shape[axis] = count;
+            // the coordinate walk: out flat index -> in flat index
+            let outer: usize = data.shape[..axis].iter().product::<i64>() as usize;
+            let inner: usize = data.shape[axis + 1..].iter().product::<i64>() as usize;
+            let src_len = data.shape.iter().product::<i64>() as usize;
+            let index = |oi: usize, k: usize| -> usize {
+                let i = b as usize + oi;
+                i * inner + k
+            };
+            let pick = |get: &dyn Fn(usize) -> i64| -> Vec<i64> {
+                let mut o = Vec::with_capacity(outer * count as usize * inner);
+                for _o in 0..outer {
+                    for oi in 0..count as usize {
+                        for k in 0..inner {
+                            o.push(get(index(oi, k)));
+                        }
+                    }
+                }
+                o
+            };
+            match &data.data {
+                EvalData::Ints(v) => {
+                    debug_assert_eq!(v.len(), src_len);
+                    let got = pick(&|i| v[i]);
+                    out(EvalTensor {
+                        shape,
+                        data: EvalData::Ints(got),
+                    })
+                }
+                EvalData::Floats(v) => {
+                    debug_assert_eq!(v.len(), src_len);
+                    let got = pick(&|i| v[i].to_bits() as i64);
+                    out(EvalTensor {
+                        shape,
+                        data: EvalData::Floats(
+                            got.iter().map(|&b| f64::from_bits(b as u64)).collect(),
+                        ),
+                    })
+                }
+            }
+        }
         "Broadcast" => out(eval_broadcast(layer, inputs)?),
         "Range" => {
             // calRangeOutputAttr (cal_range_data.hpp:19-31 — the loop)

@@ -1987,6 +1987,17 @@ fn main() {
             for (t, n) in &hist {
                 println!("vpux-ngraph:   {t:<28} {n}");
             }
+            // ZEOLITE_NGRAPH_NAMES=<type,type,...>: print the surviving
+            // layer names for the given types (the qwen campaign's
+            // census-delta attribution instrument).
+            if let Ok(want) = std::env::var("ZEOLITE_NGRAPH_NAMES") {
+                let want: Vec<&str> = want.split(',').map(|s| s.trim()).collect();
+                for l in &model.layers {
+                    if want.contains(&l.type_name.as_str()) {
+                        println!("vpux-ngraph: name: [{}] {}", l.type_name, l.friendly_name);
+                    }
+                }
+            }
             // (b) the post-pass module must still import COMPLETE
             match zeolite::vpux::frontend::ie::import_network(
                 &model,
