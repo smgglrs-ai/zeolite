@@ -6136,3 +6136,77 @@ GREEN — the reference runs the same pattern on the corpus); the
 1530471000, the 15-section ledger); the walk deterministic;
 `zeolite blob` sha256 795525b2…c96 EXACT (twice, fresh paths); fmt
 clean.
+
+### (j.53) MILE-50 — THE LAYER-0 MASK-CHAIN ROOT: the OV `boolean` import (Bool8, not I1); the scheduler-fidelity layer exposed
+
+The mile-49 attribution ("the mask DMA's creation path: ours
+`.input-0-CMX`-suffixed + tiled BitwiseAnd kernels vs the ref's
+plain-named early NNDMA + untiled SW pair") was DIRECTIONALLY right
+but the mechanism is entirely different — the mask chain's copies,
+locs and tiling all match the reference's own semantics; what diverged
+is the ELEMENT TYPE of the whole chain.
+
+**(a) THE ROOT (cited; the evidence chain in
+docs/vpux-ds50-report.md)**: `IE.cpp:646-647` — `case
+ov::element::Type_t::boolean: return getBool8Type(ctx);` +
+`utils/types.cpp:142-146` — Bool8 is a SIGNLESS 8-BIT integer (one
+byte per element, "to distinguish it from U8"). The reference imports
+every BOOL-precision port as i8 from the front of the pipeline. OUR
+`frontend/ir_ext.rs:227` lowered `ElemType::Boolean => IrElem::I1` —
+a packed 1-bit type — while our own `expected_buffer_size`
+(ir_ext.rs:68-77) already documented "boolean is ONE BYTE per
+element". The layer-0 attention-mask chain (LessEqual const →
+BitwiseAnd → to/Convert → where/Select) therefore carried 1152-BIT
+(144-B) buffers where the reference carries 1152-B i8 buffers
+(confirmed at THREE reference boundaries: ConvertIEToVPUNCE.BEFORE
+`tensor<1x1x1x1152xi8>` + `IE.Convert{dstElemType=f16}`, the pre-tail
+`DeclareBuffer <101376> memref<...xi8>`, the schedule attrs). The 8x
+size error moved the mask DMA's CMX range ([1419008,1419151] vs the
+ref's [101376,102527]), its feasible-scheduler memory-control-edge
+partner (ours `{v_proj, Add_1.rope}` vs ref `{constDMA, Multiply_1}`
+— feasible_allocation.cpp:827-835 insertMemoryControlEdges), its
+scheduled start (cb 19288003 vs 19286555) and with it the pre-split
+task order — the 30 [192..282]+[725..766] mismatches. THE FIX:
+`Boolean => IrElem::I8` (13 lines with the citation).
+
+**(b) THE EXPOSED LAYER (the honest remainder — the blob gap WIDENED,
++7744 → +50808; 13 → 21 DIFF sections,
+docs/data/census/ds50-blob-diff.txt)**: with the CORRECT 1152-B
+buffers, the divergence moves into the FeasibleMemoryScheduler
+fidelity surface: our scan places the mask buffer at [1420032,1421183]
+(the high region) where the ref reuses [101376,102527]; the address is
+a function of the step-2 list-schedule order + the scan free-list, so
+the whole scheduler must match op-for-op (the ready-heap tie-break is
+the async-deps INDEX = the wrap-time IR order —
+compareHeapOrderWhenCycleMatch, feasible_memory_scheduler.cpp:116-143);
+the wrong address keeps the wrong control edge (the mask DMA still
+cb=19288003) AND now pushes our scan over the CMX budget → the
+spilling machinery fires — **131 spill write/read DMAs + 132 spill
+barriers, the ENTIRE task-population delta (+131 NNDMA, +1 SW)**. The
+two barrier +1 deficits (BarrierOptimization merge,
+WlmLegalizeSplitGraphToPages removal) are submerged in the +132 and
+not independently resolvable until this surface lands. The schedules
+otherwise match cycle-for-cycle (every op in the band except the mask
+DMA — scripts/ds50-sched-diff.py over the ref's own
+ConvertAsyncOpsToTasks-BEFORE attrs).
+
+**(c) THE INSTRUMENTS (the next session's entry points)**:
+`ZEOLITE_DS50_CE_TRACE` (the control-edge input table + edge set),
+`scripts/ds50-sched-diff.py` (the order/cycle/deps diff at the CAT
+entry), `scripts/ds50-cat-diff.py`, `scripts/ds50-band-dump.py`,
+`scripts/ds50-ce-replay.py` (the Python replay scaffold — the io
+resolution through async block args + SubView chains is its recorded
+follow-up), `scripts/ds50-ref-trace.sh` (NEGATIVE: the reference's
+scheduler trace is compiled out — vpux_utils logger.hpp
+`#if BUILD_LOG_LEVEL >= 6`; a reference rebuild with BUILD_LOG_LEVEL=6
+is the only trace path). Fresh reference dumps under
+refdump/ds-ie/: ds50-cat-AFTER (ConvertAsyncOpsToTasks AFTER),
+ds50-catb-BEFORE (the ref's own schedule attrs at the CAT entry),
+ds50-ttsk-BEFORE (the pre-tail graph).
+
+GATES: cargo test --release **1342/0** (the five corpus byte gates
+GREEN — no corpus blob changes; no corpus model carries BOOL on any
+blob-visible path); the LLM walk deterministic (two fresh runs, sha256
+3eecd224734233d609550f4992f670e60d2d88f74ea06e50046fc8f91bda6486);
+`zeolite blob` sha256 795525b2…c96 EXACT (twice, fresh paths); fmt
+clean. The blob: 1530529552 (ref 1530478744).
