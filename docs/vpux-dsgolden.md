@@ -5984,3 +5984,86 @@ tally at every DHW/BE/BUF/BT boundary — the pallet-loss locator).
 TOOLS (committed): scripts/ds45-ours-fa-entry.sh (the ds36 protocol
 + DS45_HEAVY), scripts/ds45-ours-fa-ir.sh, scripts/ds45-ours-bt-ir.sh,
 tests/ds45_import_order.rs (the L27 v-first pin).
+
+### (j.51) MILE-47 — THE TASK-ORDER ROOT PROVEN + THE PPE STATIC_SCALE FOLD CLASS CLOSED + THE STRIDE CLASS CLOSED (the DPU record diff 5660 → 5658; records 12/13 exact)
+
+**The mission**: the 911 task-order mismatches (first at 13), the
+6608-vs-6606 barrier count, the PPE static_scale fold, the gate.
+
+**(1) THE SYNC-CHOICE MISREAD RETIRED.** The stage48 claim that the
+reference's sync tasks sit at 5059/10115/15172 was a post-APB-position
+misread: by CONST IDENTITY (the layer-8 sync task's input const is the
+const at BEFORE-sc line 1601 — SSA-masked md5 `31e72908…`, unique among
+the 70 sibling K-split consts) the reference syncs at **pre-split index
+4999 — the RAW getInitialSyncTaskIndices position**. The excluded-range
+adjustment never fires on this model (no IO-DMA SW kernels: the model's
+638 SW kernels are Convert/Multiply/RMS/Swish/SoftMax/RoPE/... — none in
+SW_KERNELS_IO_DMA). Our 4999/9999/14999 were always right.
+
+**(2) THE 911's FIRST CAUSE — the pre-BT84 order** (the reorder arm
+exonerated). scripts/ds46-task-order-diff.py: the reference's
+BEFORE-SplitControlGraph dump vs OUR BT84-entry IR
+(ZEOLITE_DSIE_BACKEND_IR_BT=78; members 79-83 are skipped GAPs, so
+post-78 IS BT84-entry — the bt83 dump never fired because the IR-dump
+trigger sits in the PASS arm only, a recorded instrument gap). 17,073 =
+17,073 tasks, identical kind counts, **63 kind mismatches all in the
+model head (< 766) — layers 1-27 position-for-position EXACT**. The
+rotation is ONE op: the reference runs TWO rotary-matmul weight NNDMAs
+at head [9,10]; ours runs ONE at [9], the second at [131]. At the FA
+boundary BOTH sides carry the cluster at ~[51-56] — the 0/16729 FA kind
+gate was blind to same-kind head swaps. The hoist is in members 42-45
+(the reference's own AFTER-OptimizeAsyncDeps dump already shows the
+pair at the head): the reorderer is
+`FeasibleAllocationPass::updateAsyncExecuteOpPosition`
+(feasible_allocation.cpp:306-337) — the IR order after BT42 IS the
+FeasibleMemoryScheduler's list schedule. **The recorded next root: our
+scheduler's round assignment for the second rotary weight DMA.**
+
+**(3) THE PPE STATIC_SCALE FOLD CLASS — CLOSED (224 records).** The
+chain (all cited): FuseScale's FuseStaticScaleToPpeBackward<AvgPool>
+(fuse_scale.cpp:278-313) folds the reduction-count Multiply into the
+last pool's static_scale (ours already fired — the j.50 "never fires"
+note was stale; pinned by the new unit test);
+`configureAttrForAvgPool` (NPU37XX ppe_factory.cpp:70-93) sets
+quantScale = {avgFactor × staticScale} for non-quantized pools (ours
+had skipped it on a wrong corpus-era "constScale instead" judgment);
+`applyStaticScale`'s Conv/Add-only gate (:45-67 — the ungated form
+would double-count); the emission's `fpScaleData = quantScale[0]`
+(expand_dpu_config_invariant_ppe.cpp:438-441) + configureFpPPE's
+ELTWISE/AVEPOOL write (:85-94, ppe_scale_ctrl=3). Golden values
+reproduced exactly: [6,1] pool → 1/6, [2,1]{static 12.0} → 6.0.
+
+**(4) THE STRIDE CLASS — CLOSED (112 records, found under (3)).**
+`lowerToRegIDUStrideOp` (lower_to_registers.hpp:187-196): strideY !=
+strideX writes stride_y_en (kernel_pad_cfg bit 17) + stride_y =
+strideY−1 (bits 18-20). The [6,1]-strides-[6,1] decompression pools'
+first stage carried 0 in ours (golden 5) — fixed in gen_conv_invariant.
+
+**(5) THE SwKernel NAME BUG.** assign_shv_logical_task_index.rs +
+split_control_graph.rs matched "VPUIP.SwKernel" — the substrate name is
+"VPUIP.SW.Kernel"; both passes were silent no-ops with vacuous
+self-consistent unit tests. Fixed; proven INERT on the LLM (the final
+walk's blob cmp-identical to the pre-fix walk's).
+
+**THE LEDGER, before → after**: blob 1530470976 (size-neutral, the gap
++7768); dpu invariant records differing 5660 → **5658** (records 12/13
+exact); the 224-record PPE class CLOSED; the 112-record stride class
+CLOSED; barrier records 6259 differ (real_id on 5931 — behind the
+scheduler order, scripts/ds47-barrier-record-diff.py); 16 DIFF sections
+of 158.
+
+**THE DIFF STATE**: `vpux-diff` **NOT IDENTICAL** — the precise
+remainder: (1) THE FA LIST-SCHEDULER ORDER (the one-DMA head rotation —
+everything downstream inherits it: the barrier pid assignment, the
+workItem/enqueue words, the act_offset/odu_ac_base addresses, the
+wait/start_after masks), (2) the 6608-vs-6606 barrier count (behind
+(1)), (3) the shave.text/params + Constant payload deltas (behind (1)).
+
+**GATES**: cargo test --release **1340/0** (the five corpus byte gates
+GREEN — no corpus AVEPOOL DPU task exists, the PPE/stride changes are
+LLM-only); the sync choices re-verified 4999/9999/14999 on every walk;
+`zeolite blob` sha256 795525b2…c96 EXACT (twice, fresh paths); fmt
+clean; goldens + corpus read-only; every cargo through build-sem.sh,
+every walk/diff through heavy-run.sh; nothing over 10 MB in /tmp.
+TOOLS (committed): scripts/ds46-task-order-diff.py,
+scripts/ds47-barrier-record-diff.py, docs/vpux-ds47-report.md.
