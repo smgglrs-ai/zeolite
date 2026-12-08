@@ -2376,6 +2376,28 @@ fn main() {
             /// 41,885 -> 91,092 ops + the DHW-54 canonicalizer) is
             /// where the walk's peak RSS builds.
             fn maybe_compact(ctx: &mut zeolite::vpux::ir::IrContext) {
+                // STAGE51-MEM3 (phase 1): the allocation-profile dump point —
+                // maybe_compact runs after EVERY member on every leg, so the
+                // summary line lands per member (the curve) and the full
+                // site table lands at =2 (or once at the walk end, =1).
+                // stderr — stdout stays byte-comparable; observation only.
+                if zeolite::alloc_profile::enabled() {
+                    zeolite::alloc_profile::dump_summary("member");
+                    if std::env::var("ZEOLITE_ALLOC_PROFILE").ok().as_deref() == Some("2") {
+                        zeolite::alloc_profile::dump_full("member");
+                    }
+                }
+                // STAGE51-MEM3 (phase 1): THE IR DEEP CENSUS — the arena's
+                // structural mass table (slabs, per-op vec fields, attr
+                // BTreeMaps by variant, key strings, unique Arc payloads,
+                // value uses/types, the content-key memo) at this member
+                // boundary. Answers "per-op structs vs attr maps vs strings
+                // vs slack" directly; the malloc-side profile attributes
+                // everything else. Diagnostic-only, stderr.
+                if std::env::var("ZEOLITE_DSIE_IR_CENSUS").is_ok() {
+                    let c = ctx.memory_census();
+                    c.print_stderr();
+                }
                 // LEVER 3 (the arena free-list): the recycling
                 // observability line (stderr — stdout stays
                 // byte-comparable). Cumulative counters over the walk;
@@ -4609,6 +4631,12 @@ fn main() {
                         }
                     }
                 }
+            }
+            // STAGE51-MEM3 (phase 1): the FINAL full dump — the walk-end
+            // site table (the peak's callsite attribution; the per-member
+            // summaries carry the curve).
+            if zeolite::alloc_profile::enabled() {
+                zeolite::alloc_profile::dump_full("walk-end");
             }
         }
         "vpux-walk" => {

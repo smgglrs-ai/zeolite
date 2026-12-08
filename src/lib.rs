@@ -2,6 +2,7 @@
 //! `zeolite-l0` cdylib (tools/zeolite-l0) can link the translated L0 API
 //! layer. src/main.rs is the CLI consumer of this library.
 
+pub mod alloc_profile;
 pub mod bench;
 pub mod bo;
 pub mod bookend;

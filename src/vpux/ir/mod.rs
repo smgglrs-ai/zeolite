@@ -308,6 +308,20 @@ pub struct IrContext {
     pub(crate) recycle_epoch: u64,
     /// The creation ordinal source for `OpData::serial`.
     pub(crate) create_serial: u64,
+    /// STAGE51-MEM3 (phase 2, the giant-key fix): the NdType INTERN
+    /// POOL — one insertion-ordered slot per DISTINCT type (equality
+    /// by NdType's own PartialEq, the same equality the CSE type gate
+    /// uses). `type_token` is INJECTIVE on distinct NdType values by
+    /// construction (a value is only pushed when no equal value is
+    /// present), so embedding the token in a derived content_attr key
+    /// preserves the key's equality partition EXACTLY where the old
+    /// form embedded the full `{ty:?}` Debug string — the LLM walk's
+    /// ~14 GB unexplained mass was those Debug strings (per-axis
+    /// quant types Debug at ~200 KB; each fold's key embeds its
+    /// parent's whole key, compounding to ~1 MB × 7.4k keys =
+    /// 7.3 GB persistent + up to 11 GB of in-fold clones — the
+    /// phase-1 allocation table's #1 and #2 classes).
+    pub(crate) type_intern: Vec<NdType>,
     /// Observability (the walk's stderr free-list line).
     pub(crate) free_recycled_ops: usize,
     pub(crate) free_recycled_values: usize,
@@ -339,6 +353,7 @@ impl Default for IrContext {
             op_free_mask: Vec::new(),
             recycle_epoch: 0,
             create_serial: 0,
+            type_intern: Vec::new(),
             free_recycled_ops: 0,
             free_recycled_values: 0,
             free_skipped_used_results: 0,
@@ -370,6 +385,17 @@ pub struct CompactionStats {
 }
 
 impl IrContext {
+    /// STAGE51-MEM3 (phase 2): the injective intern token for an NdType
+    /// (see `type_intern`). Linear scan — the distinct-type population
+    /// is a few thousand; equality is NdType's own PartialEq.
+    pub(crate) fn type_token(&mut self, ty: &NdType) -> usize {
+        if let Some(i) = self.type_intern.iter().position(|t| t == ty) {
+            return i;
+        }
+        self.type_intern.push(ty.clone());
+        self.type_intern.len() - 1
+    }
+
     pub(crate) fn create_op(
         &mut self,
         name: OpName,
@@ -1303,6 +1329,335 @@ pub fn create_op_at(
         }
     }
     op
+}
+
+/// STAGE51-MEM3 (phase 1): THE IR DEEP CENSUS — where the arena's bytes
+/// live, structurally. Complements the malloc-side allocation profile
+/// (src/alloc_profile.rs): that one attributes every heap allocation by
+/// callsite; this one decomposes the arena itself into its classes so a
+/// peak's site table can be read as "per-op structs / attr BTreeMaps /
+/// String keys / Vec slack / const Arc payloads / ...". Diagnostic-only
+/// (ZEOLITE_DSIE_IR_CENSUS, printed at member boundaries by the walk);
+/// no pass logic reads it.
+///
+/// Conventions:
+///   - `*_cap_bytes` are the heap bytes of the Vec's CAPACITY (slack =
+///     cap - len is the compaction/shrink target);
+///   - Arc'd const payloads (Bytes / Window bases) are counted ONCE per
+///     unique pointer across the whole census (attrs + memo share bases);
+///   - the BTreeMap node estimate uses Rust std's b-tree geometry
+///     (BTREE_B = 6: up to 5 KV pairs per node + the node header).
+#[derive(Default, Debug, Clone)]
+pub struct MemoryCensus {
+    // arena slabs (capacity bytes of the four Vecs)
+    pub ops_slots: usize,
+    pub ops_cap_bytes: usize,
+    pub values_slots: usize,
+    pub values_cap_bytes: usize,
+    pub blocks_slots: usize,
+    pub blocks_cap_bytes: usize,
+    pub regions_slots: usize,
+    pub regions_cap_bytes: usize,
+    /// block-linked (live) ops at census time
+    pub live_ops: usize,
+    // per-op field classes (every slot, corpses included — the Vec holds
+    // them until compact())
+    pub opdata_inline_bytes: usize,
+    pub operands_cap_bytes: usize,
+    pub operands_len: usize,
+    pub results_cap_bytes: usize,
+    pub results_len: usize,
+    pub op_regions_cap_bytes: usize,
+    pub name_heap_bytes: usize,
+    pub loc_count: usize,
+    pub loc_heap_bytes: usize,
+    // attrs
+    pub attr_entries: usize,
+    pub attr_btree_nodes: usize,
+    pub attr_btree_bytes: usize,
+    pub attr_key_heap_bytes: usize,
+    pub attr_str_bytes: usize,
+    pub attr_int_array_bytes: usize,
+    pub attr_float_array_bytes: usize,
+    pub attr_str_array_bytes: usize,
+    pub attr_array_bytes: usize,
+    pub attr_opaque_bytes: usize,
+    pub attr_int_count: usize,
+    pub attr_bytes_count: usize,
+    pub attr_bytes_unique_bytes: usize,
+    pub attr_window_count: usize,
+    pub attr_window_virtual_bytes: usize,
+    pub attr_window_unique_base_bytes: usize,
+    /// attr key name -> (count, summed per-entry bytes incl key + node
+    /// share) — the interning decision's raw material (phase 2)
+    pub attr_key_hist: std::collections::BTreeMap<String, (usize, usize)>,
+    // values
+    pub valuedata_inline_bytes: usize,
+    pub uses_cap_bytes: usize,
+    pub uses_len: usize,
+    pub ty_shape_bytes: usize,
+    pub ty_strides_bytes: usize,
+    pub ty_bounds_bytes: usize,
+    pub ty_quant_unique: usize,
+    pub ty_quant_bytes: usize,
+    // blocks / regions
+    pub block_args_cap_bytes: usize,
+    pub block_ops_cap_bytes: usize,
+    pub region_blocks_cap_bytes: usize,
+    // the canonicalizer's content-key memo
+    pub memo_entries: usize,
+    pub memo_heap_bytes: usize,
+}
+
+impl MemoryCensus {
+    /// The stderr rendering (the walk's census line block).
+    pub fn print_stderr(&self) {
+        let mb = |b: usize| format!("{:.1} MB", b as f64 / 1048576.0);
+        eprintln!(
+            "ir-census: slabs ops {} slots/{} values {}/{} blocks {}/{} regions {}/{} (live ops {})",
+            self.ops_slots,
+            mb(self.ops_cap_bytes),
+            self.values_slots,
+            mb(self.values_cap_bytes),
+            self.blocks_slots,
+            mb(self.blocks_cap_bytes),
+            self.regions_slots,
+            mb(self.regions_cap_bytes),
+            self.live_ops,
+        );
+        eprintln!(
+            "ir-census: opdata inline {} name {} loc {}/{} operands {} (len {}) results {} (len {}) op-regions {}",
+            mb(self.opdata_inline_bytes),
+            mb(self.name_heap_bytes),
+            self.loc_count,
+            mb(self.loc_heap_bytes),
+            mb(self.operands_cap_bytes),
+            self.operands_len,
+            mb(self.results_cap_bytes),
+            self.results_len,
+            mb(self.op_regions_cap_bytes),
+        );
+        eprintln!(
+            "ir-census: attrs entries {} nodes {}/{} keys {} str {} intarr {} fltarr {} strarr {} arr {} opaque {} bytes {} unique {} window {} virt {} uniqbase {}",
+            self.attr_entries,
+            self.attr_btree_nodes,
+            mb(self.attr_btree_bytes),
+            mb(self.attr_key_heap_bytes),
+            mb(self.attr_str_bytes),
+            mb(self.attr_int_array_bytes),
+            mb(self.attr_float_array_bytes),
+            mb(self.attr_str_array_bytes),
+            mb(self.attr_array_bytes),
+            mb(self.attr_opaque_bytes),
+            self.attr_bytes_count,
+            mb(self.attr_bytes_unique_bytes),
+            self.attr_window_count,
+            mb(self.attr_window_virtual_bytes),
+            mb(self.attr_window_unique_base_bytes),
+        );
+        eprintln!(
+            "ir-census: valuedata inline {} uses {} (len {}) ty shape {} strides {} bounds {} quant {} unique/{}",
+            mb(self.valuedata_inline_bytes),
+            mb(self.uses_cap_bytes),
+            self.uses_len,
+            mb(self.ty_shape_bytes),
+            mb(self.ty_strides_bytes),
+            mb(self.ty_bounds_bytes),
+            self.ty_quant_unique,
+            mb(self.ty_quant_bytes),
+        );
+        eprintln!(
+            "ir-census: block args {} block ops {} region blocks {} memo {}/{}",
+            mb(self.block_args_cap_bytes),
+            mb(self.block_ops_cap_bytes),
+            mb(self.region_blocks_cap_bytes),
+            self.memo_entries,
+            mb(self.memo_heap_bytes),
+        );
+        // the interning decision's table: attr keys by (entries, bytes)
+        let mut keys: Vec<(&String, &(usize, usize))> = self.attr_key_hist.iter().collect();
+        keys.sort_by_key(|(_, (n, _))| std::cmp::Reverse(*n));
+        eprintln!(
+            "ir-census: attr-key top-15 by count (count, per-entry bytes incl key+node share):"
+        );
+        for (k, (n, b)) in keys.iter().take(15) {
+            eprintln!("ir-census:   {k:<28} {n:>7}  {}", mb(*b));
+        }
+        let total = self.ops_cap_bytes
+            + self.values_cap_bytes
+            + self.blocks_cap_bytes
+            + self.regions_cap_bytes
+            + self.opdata_inline_bytes
+            + self.name_heap_bytes
+            + self.loc_heap_bytes
+            + self.operands_cap_bytes
+            + self.results_cap_bytes
+            + self.op_regions_cap_bytes
+            + self.attr_btree_bytes
+            + self.attr_key_heap_bytes
+            + self.attr_str_bytes
+            + self.attr_int_array_bytes
+            + self.attr_float_array_bytes
+            + self.attr_str_array_bytes
+            + self.attr_array_bytes
+            + self.attr_opaque_bytes
+            + self.attr_bytes_unique_bytes
+            + self.attr_window_unique_base_bytes
+            + self.valuedata_inline_bytes
+            + self.uses_cap_bytes
+            + self.ty_shape_bytes
+            + self.ty_strides_bytes
+            + self.ty_bounds_bytes
+            + self.ty_quant_bytes
+            + self.block_args_cap_bytes
+            + self.block_ops_cap_bytes
+            + self.region_blocks_cap_bytes
+            + self.memo_heap_bytes;
+        eprintln!("ir-census: TOTAL (deep, unique-Arc) {}", mb(total));
+    }
+}
+
+impl IrContext {
+    /// STAGE51-MEM3 (phase 1): the deep structural census (see
+    /// MemoryCensus). O(arena); runs at member boundaries when
+    /// ZEOLITE_DSIE_IR_CENSUS is set.
+    pub fn memory_census(&self) -> MemoryCensus {
+        use std::collections::HashSet;
+        let mut c = MemoryCensus::default();
+        let mut arcs: HashSet<usize> = HashSet::new();
+        let kv = std::mem::size_of::<String>() + std::mem::size_of::<Attribute>();
+        let node_sz = 24 + (crate::alloc_profile::BTREE_B - 1) * kv;
+        c.ops_slots = self.ops.len();
+        c.ops_cap_bytes = self.ops.capacity() * std::mem::size_of::<OpData>();
+        c.values_slots = self.values.len();
+        c.values_cap_bytes = self.values.capacity() * std::mem::size_of::<ValueData>();
+        c.blocks_slots = self.blocks.len();
+        c.blocks_cap_bytes = self.blocks.capacity() * std::mem::size_of::<BlockData>();
+        c.regions_slots = self.regions.len();
+        c.regions_cap_bytes = self.regions.capacity() * std::mem::size_of::<RegionData>();
+        c.opdata_inline_bytes = self.ops.len() * std::mem::size_of::<OpData>();
+        c.valuedata_inline_bytes = self.values.len() * std::mem::size_of::<ValueData>();
+        c.live_ops = self.walk_block(self.module_block()).len();
+
+        // the value-side deep size; Bytes/Window payloads credit the
+        // shared unique-Arc set, everything else its own heap
+        fn attr_deep(a: &Attribute, c: &mut MemoryCensus, arcs: &mut HashSet<usize>) -> usize {
+            let mut b = 0usize;
+            match a {
+                Attribute::Str(s) => b += s.capacity(),
+                Attribute::StrArray(v) => {
+                    b += v.capacity() * std::mem::size_of::<String>();
+                    for s in v {
+                        b += s.capacity();
+                    }
+                }
+                Attribute::IntArray(v) => b += v.capacity() * 8,
+                Attribute::FloatArray(v) => b += v.capacity() * 8,
+                Attribute::Int { .. } | Attribute::Bool(_) | Attribute::Unit => {}
+                Attribute::Float(_) => {}
+                Attribute::Array(v) => {
+                    b += v.capacity() * std::mem::size_of::<Attribute>();
+                    for x in v {
+                        b += attr_deep(x, c, arcs);
+                    }
+                }
+                Attribute::Opaque(s) => b += s.capacity(),
+                Attribute::Bytes(p) => {
+                    c.attr_bytes_count += 1;
+                    if arcs.insert(std::sync::Arc::as_ptr(p) as *const u8 as usize) {
+                        c.attr_bytes_unique_bytes += p.len();
+                    }
+                    b += p.len();
+                }
+                Attribute::Window { base, len, .. } => {
+                    c.attr_window_count += 1;
+                    c.attr_window_virtual_bytes += *len;
+                    if arcs.insert(std::sync::Arc::as_ptr(base) as *const u8 as usize) {
+                        c.attr_window_unique_base_bytes += base.len();
+                    }
+                    b += *len;
+                }
+            }
+            b
+        }
+
+        for od in &self.ops {
+            c.operands_cap_bytes += od.operands.capacity() * std::mem::size_of::<ValueId>();
+            c.operands_len += od.operands.len();
+            c.results_cap_bytes += od.results.capacity() * std::mem::size_of::<ValueId>();
+            c.results_len += od.results.len();
+            c.op_regions_cap_bytes += od.regions.capacity() * std::mem::size_of::<RegionId>();
+            c.name_heap_bytes += od.name.dialect.capacity() + od.name.op.capacity();
+            if let Some(l) = &od.loc {
+                c.loc_count += 1;
+                c.loc_heap_bytes += l.capacity();
+            }
+            // the attr map: node estimate (>= 1 node per map,
+            // ceil(n/5) total), key heap, value deep by variant
+            let n = od.attrs.len();
+            c.attr_entries += n;
+            c.attr_btree_nodes += n.div_ceil(crate::alloc_profile::BTREE_B - 1).max(1);
+            for (k, v) in &od.attrs {
+                c.attr_key_heap_bytes += k.capacity();
+                let deep = attr_deep(v, &mut c, &mut arcs);
+                let e = c.attr_key_hist.entry(k.clone()).or_insert((0, 0));
+                e.0 += 1;
+                e.1 += deep + k.capacity() + node_sz / crate::alloc_profile::BTREE_B;
+                match v {
+                    Attribute::Str(_) => c.attr_str_bytes += deep,
+                    Attribute::IntArray(_) => c.attr_int_array_bytes += deep,
+                    Attribute::FloatArray(_) => c.attr_float_array_bytes += deep,
+                    Attribute::StrArray(_) => c.attr_str_array_bytes += deep,
+                    Attribute::Array(_) => c.attr_array_bytes += deep,
+                    Attribute::Opaque(_) => c.attr_opaque_bytes += deep,
+                    Attribute::Int { .. } => c.attr_int_count += 1,
+                    _ => {}
+                }
+            }
+        }
+        c.attr_btree_bytes = c.attr_btree_nodes * node_sz;
+
+        for vd in &self.values {
+            c.uses_cap_bytes += vd.uses.capacity() * std::mem::size_of::<Use>();
+            c.uses_len += vd.uses.len();
+            c.ty_shape_bytes += vd.ty.shape.0.capacity() * 8;
+            if let Some(s) = &vd.ty.strides {
+                c.ty_strides_bytes += s.capacity() * 8;
+            }
+            if let Some(b) = &vd.ty.bounds {
+                c.ty_bounds_bytes += b.capacity() * 8;
+            }
+            if let Some(q) = &vd.ty.quant {
+                if arcs.insert(std::rc::Rc::as_ptr(q) as *const u8 as usize) {
+                    c.ty_quant_unique += 1;
+                    let mut qb = std::mem::size_of::<crate::vpux::ir::types::QuantizedType>();
+                    if let crate::vpux::ir::types::QuantizedType::UniformPerAxis {
+                        scales,
+                        zero_points,
+                        ..
+                    } = &**q
+                    {
+                        qb += scales.capacity() * 8 + zero_points.capacity() * 8;
+                    }
+                    c.ty_quant_bytes += qb;
+                }
+            }
+        }
+        for bd in &self.blocks {
+            c.block_args_cap_bytes += bd.args.capacity() * std::mem::size_of::<ValueId>();
+            c.block_ops_cap_bytes += bd.ops.capacity() * std::mem::size_of::<OpId>();
+        }
+        for rd in &self.regions {
+            c.region_blocks_cap_bytes += rd.blocks.capacity() * std::mem::size_of::<BlockId>();
+        }
+        // the content-key memo: HashMap<OpId, Attribute> — the map
+        // structure only (Arc payloads already credited once via the
+        // shared unique set above)
+        c.memo_entries = self.content_key_memo.len();
+        let entry = std::mem::size_of::<OpId>() + std::mem::size_of::<Attribute>() + 16;
+        c.memo_heap_bytes = self.content_key_memo.capacity() * entry;
+        c
+    }
 }
 
 #[cfg(test)]
