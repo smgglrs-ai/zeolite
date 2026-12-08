@@ -1055,6 +1055,14 @@ impl RewritePattern for MoveReorderBeforeEltwiseOp {
             dst_order,
         );
         let new_reorder_out = rw.ctx.op(new_reorder).results[0];
+        // cpp:946-958 — the rewriter's insertion point was pinned AFTER
+        // the parent's result and ADVANCES past every created op: the
+        // shared reorder first, then each eltwise clone after the
+        // previous one. The clones therefore land in getUsers()
+        // iteration order (the use list, most-recently-added first —
+        // the Sin/Cos twin order the reference emits); inserting them
+        // all at a fixed After(new_reorder) reverses that order.
+        let mut insert_after = new_reorder;
         for (i, (name, eloc, attrs, new_out_ty)) in clones.into_iter().enumerate() {
             let reorder_op = reorder_ops[i];
             let new_op = crate::vpux::ir::create_op_at(
@@ -1063,8 +1071,9 @@ impl RewritePattern for MoveReorderBeforeEltwiseOp {
                 vec![new_reorder_out],
                 vec![new_out_ty],
                 Some(eloc),
-                InsertPos::After(new_reorder),
+                InsertPos::After(insert_after),
             );
+            insert_after = new_op;
             for (attr_name, value) in attrs {
                 rw.ctx.set_attr(new_op, &attr_name, value);
             }
@@ -1516,6 +1525,26 @@ mod tests {
         assert_eq!(
             ctx.value(ctx.op(hoisted).results[0]).ty.order,
             DimsOrder::NHWC
+        );
+        // cpp:946-958 — the clones land in getUsers() order (the use
+        // list is most-recently-added-first): Sin was created first, so
+        // Cos's use is the most recent and the group reads [Cos, Sin].
+        // A fixed insertion point (every clone right after the hoisted
+        // reorder) reverses this — the sin/cos twin-order bug.
+        let names: Vec<String> = ctx
+            .block(blk)
+            .ops
+            .iter()
+            .map(|&o| ctx.op(o).name.op.clone())
+            .collect();
+        let hoisted_pos = names
+            .iter()
+            .position(|n| n == "Reorder")
+            .expect("hoisted reorder in the block");
+        assert_eq!(
+            &names[hoisted_pos + 1..hoisted_pos + 3],
+            &["Cos".to_string(), "Sin".to_string()],
+            "the clones must follow the use-list order [Cos, Sin]"
         );
         let group: Vec<OpId> = ctx
             .users(ctx.op(hoisted).results[0])
