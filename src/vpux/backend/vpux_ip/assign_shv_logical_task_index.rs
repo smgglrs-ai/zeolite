@@ -28,11 +28,15 @@ impl Pass for AssignShvLogicalTaskIndexPass {
     }
     fn run(&mut self, module: &mut IrContext, _pc: &PassContext) -> Result<(), PassError> {
         // safeRunOnModule — moduleOp->walk over every SwKernel, the walk
-        // order (pre-order) is the reference's own
+        // order (pre-order) is the reference's own. MILE-47: the
+        // substrate op name is "VPUIP.SW.Kernel" (the .td pretty form —
+        // the former "SwKernel" spelling matched NOTHING, so no
+        // logical_task attr was ever stamped and the pass was a silent
+        // no-op).
         let sw_kernels: Vec<crate::vpux::ir::OpId> = module
             .walk_block(module.module_block())
             .into_iter()
-            .filter(|&o| module.op(o).name == OpName::new("VPUIP", "SwKernel"))
+            .filter(|&o| module.op(o).name == OpName::new("VPUIP", "SW.Kernel"))
             .collect();
         let mut logical_task_index: i64 = 0;
         for op in sw_kernels {
@@ -66,7 +70,9 @@ mod tests {
 
     /// Two IO-DMA kernels (uses_dma) and one compute kernel: only the
     /// IO-DMA ones carry logical_task 0, 1 (assign_shv_logical_task_index
-    /// .cpp:34-41).
+    /// .cpp:34-41). MILE-47: the ops carry the REAL substrate name
+    /// "VPUIP.SW.Kernel" — the former "SwKernel" spelling made the walk
+    /// filter (and the pass) a silent no-op.
     #[test]
     fn io_dma_kernels_get_monotonic_logical_task_indices() {
         let mut ctx = IrContext::default();
@@ -78,7 +84,7 @@ mod tests {
         {
             let mut b = OpBuilder::new(&mut ctx);
             for uses_dma in [true, false, true] {
-                let k = b.create(OpName::new("VPUIP", "SwKernel"), vec![], vec![], body);
+                let k = b.create(OpName::new("VPUIP", "SW.Kernel"), vec![], vec![], body);
                 if uses_dma {
                     b.ctx().set_attr(k, "uses_dma", Attribute::Unit);
                 }

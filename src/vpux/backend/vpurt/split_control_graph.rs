@@ -62,7 +62,11 @@ fn get_logical_task_idx_for_shv_dma_task(ctx: &IrContext, task_op: OpId) -> Opti
     }
     let body = ctx.exec_body_block(task_op);
     let sw_kernel = *ctx.block(body).ops.first()?;
-    if ctx.op(sw_kernel).name != OpName::new("VPUIP", "SwKernel") {
+    // the substrate op name is "VPUIP.SW.Kernel" (the .td pretty form —
+    // SwKernelOp prints "SW.Kernel"; MILE-47: the former "SwKernel"
+    // spelling matched NOTHING, the task bodies' first ops are named
+    // SW.Kernel on every walk)
+    if ctx.op(sw_kernel).name != OpName::new("VPUIP", "SW.Kernel") {
         return None;
     }
     if !crate::vpux::backend::vpux_ip::add_copy_between_swkernels_and_network_io::is_io_dma_sw_kernel(ctx, sw_kernel).unwrap_or(false) {
