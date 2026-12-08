@@ -19,7 +19,7 @@ from collections import Counter
 REF = os.path.expanduser(
     "~/.cache/zeolite/refdump/ds-ie/ds46-ref-sc-BEFORE.ir")
 OURS = os.path.expanduser(
-    "~/.cache/zeolite/refdump/ds-ie/ds47-bt78-bt78.ir")
+    "~/.cache/zeolite/refdump/ds-ie/ds50-bt78-bt78.ir")
 
 
 def demangle(name):

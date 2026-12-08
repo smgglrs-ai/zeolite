@@ -1002,7 +1002,39 @@ impl Pass for FeasibleAllocationPass {
         }
         let mut control_edges = ControlEdgeSet::new();
         let mut control_edge_generator = ControlEdgeGenerator::new();
+        // MILE-50 diagnostic (env-gated, stderr): the control-edge
+        // input table (per scheduled op: the io address ranges) and the
+        // generated edge set — the layer-0 mask-chain schedule diff
+        // surface against the reference's own final deps.
+        let ce_trace = std::env::var("ZEOLITE_DS50_CE_TRACE").is_ok();
+        if ce_trace {
+            for r in &scheduled_ops_resources {
+                let exec = deps_info.get_execute_op_at_index(r.op);
+                eprintln!(
+                    "ce-res op={} {} [{},{}] {}",
+                    r.op,
+                    module.op(exec).loc.clone().unwrap_or_default(),
+                    r.address_start,
+                    r.address_end,
+                    if r.is_producer() { "PROD" } else { "CONS" }
+                );
+            }
+        }
         control_edge_generator.generate_control_edges(&scheduled_ops_resources, &mut control_edges);
+        if ce_trace {
+            for e in control_edges.edges() {
+                if e.source == e.sink {
+                    continue;
+                }
+                let s = deps_info.get_execute_op_at_index(e.source);
+                let k = deps_info.get_execute_op_at_index(e.sink);
+                eprintln!(
+                    "ce-edge {} -> {}",
+                    module.op(s).loc.clone().unwrap_or_default(),
+                    module.op(k).loc.clone().unwrap_or_default()
+                );
+            }
+        }
         for edge in control_edges.edges() {
             if edge.source == edge.sink {
                 continue;
