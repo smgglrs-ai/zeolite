@@ -1105,6 +1105,12 @@ fn fnv1a(b: &[u8]) -> u64 {
 /// The derived key a const-materializing fold stamps: the base's
 /// identity (its recorded chain, or — for a chainless base — the base
 /// op's own unique id, the base RESOURCE) + the transform descriptor.
+/// STAGE51-MEM3 (phase 2): every ingredient is BOUNDED — the callers
+/// embed the type's intern TOKEN (not its Debug; per-axis quant types
+/// Debug at ~200 KB) and the base key is itself bounded, so a fold
+/// chain's key grows ~30 B per level instead of compounding into the
+/// megabyte-scale Opaque strings that were the LLM walk's dominant
+/// memory class (7.3 GB persistent + 11 GB of in-fold clones).
 pub(crate) fn derived_content_attr(
     ctx: &mut IrContext,
     base: OpId,
@@ -1140,7 +1146,13 @@ fn fold_const_declare_splat_permute(ctx: &mut IrContext, op: OpId) -> Option<Val
     }
     let out_ty = ctx.value(ctx.op(op).results[0]).ty.clone();
     let content = ctx.op(def).attrs.get("content").cloned();
-    let derived_key = derived_content_attr(ctx, def, format!("reorder::{out_ty:?}"));
+    // STAGE51-MEM3 (phase 2): the transform embeds the type's INTERN
+    // TOKEN, not its Debug — the per-axis quant types Debug at ~200 KB
+    // and the key compounds through fold chains (the phase-1 table's
+    // #1 mass class). The token is injective on distinct types, so the
+    // key's equality partition is UNCHANGED.
+    let tok = ctx.type_token(&out_ty);
+    let derived_key = derived_content_attr(ctx, def, format!("reorder::t{tok}"));
     let base_loc = ctx.op(op).loc.clone().unwrap_or_default();
     let new = crate::vpux::ir::create_op_at(
         ctx,
@@ -1773,7 +1785,8 @@ fn fold_const_declare(
         ctx.set_attr(new, "content_bytes", value.clone());
         if same_as_content {
             ctx.set_attr(new, "content", value);
-            let key = derived_content_attr(ctx, def, format!("{kind}::{out_ty_for_perm:?}"));
+            let tok = ctx.type_token(&out_ty_for_perm);
+            let key = derived_content_attr(ctx, def, format!("{kind}::t{tok}"));
             ctx.set_attr(new, "content_attr", key);
             crate::vpux::dialect::ie::propagate_storage_elem(ctx, new, def);
             stamp_folded_cast_storage(ctx, new, input, &out_ty_for_perm, kind);
@@ -1795,7 +1808,8 @@ fn fold_const_declare(
             permuted.map(|v| Attribute::Bytes(v.into())).unwrap_or(c),
         );
     }
-    let key = derived_content_attr(ctx, def, format!("{kind}::{out_ty_for_perm:?}"));
+    let tok = ctx.type_token(&out_ty_for_perm);
+    let key = derived_content_attr(ctx, def, format!("{kind}::t{tok}"));
     ctx.set_attr(new, "content_attr", key);
     crate::vpux::dialect::ie::propagate_storage_elem(ctx, new, def);
     stamp_folded_cast_storage(ctx, new, input, &out_ty_for_perm, kind);
@@ -1947,7 +1961,8 @@ fn fold_const_declare_transpose(
             }
         }
     }
-    let key = derived_content_attr(ctx, def, format!("transpose::{order:?}::{out_ty:?}"));
+    let tok = ctx.type_token(&out_ty);
+    let key = derived_content_attr(ctx, def, format!("transpose::{order:?}::t{tok}"));
     ctx.set_attr(new, "content_attr", key);
     crate::vpux::dialect::ie::propagate_storage_elem(ctx, new, def);
     Some(ctx.op(new).results[0])
@@ -2428,7 +2443,8 @@ fn fold_const_slice(ctx: &mut IrContext, op: OpId) -> Option<ValueId> {
     if ctx.op(def).attrs.get("content_bytes") == ctx.op(def).attrs.get("content") {
         ctx.set_attr(new, "content", cb_value);
     }
-    let key = derived_content_attr(ctx, def, format!("subview::{offsets:?}::{out_ty:?}"));
+    let tok = ctx.type_token(&out_ty);
+    let key = derived_content_attr(ctx, def, format!("subview::{offsets:?}::t{tok}"));
     ctx.set_attr(new, "content_attr", key);
     crate::vpux::dialect::ie::propagate_storage_elem(ctx, new, def);
     let fmt = |v: &[i64]| {
@@ -2592,7 +2608,8 @@ fn fold_const_affine_reshape(ctx: &mut IrContext, op: OpId) -> Option<ValueId> {
     if ctx.op(def).attrs.get("content_bytes") == ctx.op(def).attrs.get("content") {
         ctx.set_attr(new, "content", bytes);
     }
-    let key = derived_content_attr(ctx, def, format!("affine_reshape::{mapping:?}::{out_ty:?}"));
+    let tok = ctx.type_token(&out_ty);
+    let key = derived_content_attr(ctx, def, format!("affine_reshape::{mapping:?}::t{tok}"));
     ctx.set_attr(new, "content_attr", key);
     crate::vpux::dialect::ie::propagate_storage_elem(ctx, new, def);
     let mapping_text = mapping

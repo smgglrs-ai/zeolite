@@ -308,6 +308,20 @@ pub struct IrContext {
     pub(crate) recycle_epoch: u64,
     /// The creation ordinal source for `OpData::serial`.
     pub(crate) create_serial: u64,
+    /// STAGE51-MEM3 (phase 2, the giant-key fix): the NdType INTERN
+    /// POOL — one insertion-ordered slot per DISTINCT type (equality
+    /// by NdType's own PartialEq, the same equality the CSE type gate
+    /// uses). `type_token` is INJECTIVE on distinct NdType values by
+    /// construction (a value is only pushed when no equal value is
+    /// present), so embedding the token in a derived content_attr key
+    /// preserves the key's equality partition EXACTLY where the old
+    /// form embedded the full `{ty:?}` Debug string — the LLM walk's
+    /// ~14 GB unexplained mass was those Debug strings (per-axis
+    /// quant types Debug at ~200 KB; each fold's key embeds its
+    /// parent's whole key, compounding to ~1 MB × 7.4k keys =
+    /// 7.3 GB persistent + up to 11 GB of in-fold clones — the
+    /// phase-1 allocation table's #1 and #2 classes).
+    pub(crate) type_intern: Vec<NdType>,
     /// Observability (the walk's stderr free-list line).
     pub(crate) free_recycled_ops: usize,
     pub(crate) free_recycled_values: usize,
@@ -339,6 +353,7 @@ impl Default for IrContext {
             op_free_mask: Vec::new(),
             recycle_epoch: 0,
             create_serial: 0,
+            type_intern: Vec::new(),
             free_recycled_ops: 0,
             free_recycled_values: 0,
             free_skipped_used_results: 0,
@@ -370,6 +385,17 @@ pub struct CompactionStats {
 }
 
 impl IrContext {
+    /// STAGE51-MEM3 (phase 2): the injective intern token for an NdType
+    /// (see `type_intern`). Linear scan — the distinct-type population
+    /// is a few thousand; equality is NdType's own PartialEq.
+    pub(crate) fn type_token(&mut self, ty: &NdType) -> usize {
+        if let Some(i) = self.type_intern.iter().position(|t| t == ty) {
+            return i;
+        }
+        self.type_intern.push(ty.clone());
+        self.type_intern.len() - 1
+    }
+
     pub(crate) fn create_op(
         &mut self,
         name: OpName,
