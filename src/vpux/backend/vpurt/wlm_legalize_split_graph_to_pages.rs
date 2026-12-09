@@ -48,6 +48,32 @@ use crate::vpux::passes::{Pass, PassContext, PassError};
 
 const PASS: &str = "VPURT.WlmLegalizeSplitGraphToPages";
 
+/// ZEOLITE_DEBUG_WLML — the round-9 boundary-task attribution probe
+/// (read-only, zero behavior): the reference's own wlm-legalize
+/// LOG_TRACE lines (q8-ref-wlml.log) re-emitted at the same decision
+/// points, timestamp/whitespace-normalized by
+/// scripts/q9-wlml-trace-diff.py — the instrument that pins WHICH
+/// legalization member diverges on the page-crossing update barriers.
+pub(crate) fn wlml_probe(line: &str) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| std::env::var("ZEOLITE_DEBUG_WLML").is_ok()) {
+        eprintln!("[wlm-legalize-split-graph-to-pages] {line}");
+    }
+}
+
+/// stringifyEnum(ExecutorKind) — the trace spelling
+/// ("DMA_NN"/"DPU"/"SHAVE_ACT"/…).
+pub(crate) fn wlml_kind_name(k: ExecutorKind) -> &'static str {
+    match k {
+        ExecutorKind::DMA_NN => "DMA_NN",
+        ExecutorKind::NCE => "NCE",
+        ExecutorKind::DPU => "DPU",
+        ExecutorKind::SHAVE_NN => "SHAVE_NN",
+        ExecutorKind::SHAVE_ACT => "SHAVE_ACT",
+        ExecutorKind::UNKNOWN => "UNKNOWN",
+    }
+}
+
 /// barrier_pages_split.cpp:23-31 — numPhysBarriers (16, the NPU40XX
 /// 1-tile platform table) / 2 = the page size.
 const NUM_AVAILABLE_BARRIERS: usize = 16;
@@ -108,6 +134,7 @@ impl PageSplitHandler {
             + 1;
 
         // readTaskPageAssignmentFromIr (:698-713)
+        wlml_probe("  Retrieve task to pages assignment from IR");
         let num_tasks = barrier_info.get_num_of_tasks();
         let mut task_page = vec![0usize; num_tasks];
         for task_ind in 0..num_tasks {
@@ -151,6 +178,28 @@ impl PageSplitHandler {
         handler.initialize_boundary_tasks_data(ctx);
         handler.ensure_boundary_tasks_have_update_barriers();
         handler
+    }
+
+    /// The reference's bare `BarrierPagesSplitHandler{func, barrierInfo,
+    /// …}` re-creation after postProcessBarrierOps
+    /// (wlm_legalize_split_graph_to_pages.cpp:99/:140 — a raw
+    /// BarrierInfo{func} re-analysis, NOT an initializeForLegalization:
+    /// the driver orders on it and only THEN re-creates the full
+    /// handler).
+    fn raw(ctx: &mut IrContext, func: OpId) -> PageSplitHandler {
+        let mut barrier_info = BarrierInfo::new(ctx, func);
+        barrier_info.build_task_queue_type_map(ctx);
+        PageSplitHandler {
+            barrier_info,
+            task_queue_type_map: BTreeMap::new(),
+            barrier_to_page: Vec::new(),
+            task_page: Vec::new(),
+            first_barrier_in_page: Vec::new(),
+            page_count: 0,
+            allow_deps_change: true,
+            boundary_per_page_per_fifo: Vec::new(),
+            first_last_task_per_page: Vec::new(),
+        }
     }
 
     /// getBarrierPage (:247-251).
@@ -263,10 +312,17 @@ impl PageSplitHandler {
                     .1 = task_ind;
             }
         }
+        // barrier_pages_split.cpp:410
+        wlml_probe(&format!(
+            "    Task {task_ind} is boundary task for page {task_page}, queue type {}:{}",
+            wlml_kind_name(queue_type.exec_kind),
+            queue_type.id
+        ));
     }
 
     /// initializeBoundaryTasksData (:501-546).
     fn initialize_boundary_tasks_data(&mut self, ctx: &IrContext) {
+        wlml_probe("  Initializing boundary tasks data");
         self.boundary_per_page_per_fifo = (0..self.page_count).map(|_| BTreeMap::new()).collect();
         self.first_last_task_per_page = (0..self.page_count).map(|_| None).collect();
         let num_tasks = self.barrier_info.get_num_of_tasks();
@@ -281,9 +337,12 @@ impl PageSplitHandler {
 
         // the empty-page arm (:522-545)
         for page_ind in 0..self.page_count - 1 {
+            let mut page_boundary_tasks = self.first_and_last_boundary_tasks_for_page(page_ind);
             if !self.boundary_per_page_per_fifo[page_ind].is_empty() {
+                wlml_probe(&format!("  Page {page_ind} boundary tasks: {page_boundary_tasks:?}"));
                 continue;
             }
+            wlml_probe(&format!("  No boundary tasks for page {page_ind}"));
             assert!(
                 self.allow_deps_change,
                 "Boundary tasks for page {page_ind} not found and dependencies are not allowed to change"
@@ -294,9 +353,16 @@ impl PageSplitHandler {
             let next_page_barrier = self.first_barrier_in_page[page_ind + 1];
             self.barrier_info
                 .add_producer(next_page_barrier, last_task_on_page);
+            wlml_probe(&format!(
+                "    Add producer {last_task_on_page}(page {page_ind}) to barrier {next_page_barrier}\
+                 (page {})",
+                self.barrier_page(next_page_barrier)
+            ));
             let qt = self.task_queue_type_with_explicit_fifo(ctx, last_task_on_page);
             self.boundary_per_page_per_fifo[page_ind]
                 .insert(qt, (last_task_on_page, last_task_on_page));
+            page_boundary_tasks.push(last_task_on_page);
+            wlml_probe(&format!("  Page {page_ind} boundary tasks: {page_boundary_tasks:?}"));
         }
     }
 
@@ -378,6 +444,9 @@ impl PageSplitHandler {
             if !update_bars.is_empty() {
                 continue;
             }
+            wlml_probe(&format!(
+                "    Boundary task {boundary_task} from page {page_ind} does not have update barrier on next pages"
+            ));
 
             // search the update barrier of a previous task on the same
             // FIFO, still on this page
@@ -405,11 +474,15 @@ impl PageSplitHandler {
             let new_update_bar = *update_bars.iter().min().unwrap();
             self.barrier_info
                 .add_producer(new_update_bar, boundary_task);
+            wlml_probe(&format!(
+                "    Add producer {boundary_task} to barrier {new_update_bar}"
+            ));
         }
     }
 
-    /// updateBoundaryTasksDataForPage (:548-570).
+    /// Update boundary tasks data for page (:548-570).
     fn update_boundary_tasks_data_for_page(&mut self, ctx: &IrContext, page_ind: usize) {
+        wlml_probe(&format!("  Update boundary tasks data for page {page_ind}"));
         assert!(page_ind < self.page_count, "Page index out of range");
         if page_ind == self.page_count - 1 {
             return;
@@ -425,6 +498,10 @@ impl PageSplitHandler {
         for task_ind in first..=last {
             self.update_boundary_tasks_data_for_task(ctx, task_ind);
         }
+        wlml_probe(&format!(
+            "  Page {page_ind} boundary tasks: {:?}",
+            self.first_and_last_boundary_tasks_for_page(page_ind)
+        ));
         self.enforce_boundary_task_has_update_barrier(page_ind);
     }
 
@@ -446,8 +523,10 @@ impl PageSplitHandler {
 
     /// areNoDepsGoingBeyondNeighborPage (:762-775).
     pub fn are_no_deps_going_beyond_neighbor_page(&self) -> bool {
+        wlml_probe("  Checking if no deps going beyond neighbor page");
         for task_ind in 0..self.barrier_info.get_num_of_tasks() {
             if self.is_task_with_non_adjacent_page_dependency(task_ind) {
+                wlml_probe(&format!("  Task {task_ind} has deps going beyond neighbor page"));
                 return false;
             }
         }
@@ -456,9 +535,12 @@ impl PageSplitHandler {
 
     /// getTasksWithNonAdjacentPageDependencyToLegalize (:777-790).
     fn tasks_with_non_adjacent_page_dependency_to_legalize(&self) -> Vec<usize> {
-        (0..self.barrier_info.get_num_of_tasks())
+        wlml_probe("  Getting tasks with long bar deps to legalize");
+        let tasks: Vec<usize> = (0..self.barrier_info.get_num_of_tasks())
             .filter(|&t| self.is_task_with_non_adjacent_page_dependency(t))
-            .collect()
+            .collect();
+        wlml_probe(&format!("  Number of tasks with long bar deps: {}", tasks.len()));
+        tasks
     }
 
     /// isDepFromTaskAToTaskB (:1100-1102).
@@ -698,8 +780,13 @@ impl PageSplitHandler {
 
     /// legalizeNonAdjacentPageDependencies (:1063-1098).
     fn legalize_non_adjacent_page_dependencies(&mut self, ctx: &IrContext, tasks: &[usize]) {
+        wlml_probe("  Legalizing long deps beyond next page");
         let mut cache: DepCache = None;
         for &task_ind in tasks {
+            let task_page = self.task_page[task_ind];
+            wlml_probe(&format!(
+                "    Task {task_ind}(page {task_page}) with long dep needs to be legalized"
+            ));
             let task_queue_type = self.task_queue_type_with_explicit_fifo(ctx, task_ind);
             let wait_bars: Vec<usize> = self
                 .barrier_info
@@ -707,6 +794,7 @@ impl PageSplitHandler {
                 .iter()
                 .copied()
                 .collect();
+            wlml_probe("      Checking wait barriers");
             for bar_ind in wait_bars {
                 self.legalize_wait_barrier_dependency(
                     ctx,
@@ -722,6 +810,7 @@ impl PageSplitHandler {
                 .iter()
                 .copied()
                 .collect();
+            wlml_probe("      Checking update barriers");
             for bar_ind in update_bars {
                 self.legalize_update_barrier_dependency(
                     ctx,
@@ -742,9 +831,14 @@ impl PageSplitHandler {
 
     /// cleanupRedundantBarriers (:3572-3589).
     pub fn cleanup_redundant_barriers(&mut self) -> bool {
+        wlml_probe("  Cleaning up redundant barriers");
         let mut found = false;
         for bar_ind in 0..self.barrier_info.get_num_of_barrier_ops().saturating_sub(1) {
             if self.barrier_info.get_barrier_consumers(bar_ind).is_empty() {
+                wlml_probe(&format!(
+                    "  No consumers for barrier {bar_ind}(page {})",
+                    self.barrier_page(bar_ind)
+                ));
                 found = true;
                 let producers: Vec<usize> = self
                     .barrier_info
@@ -753,6 +847,11 @@ impl PageSplitHandler {
                     .copied()
                     .collect();
                 for bar_prod_task in producers {
+                    wlml_probe(&format!(
+                        "  Remove producer {bar_prod_task}(page {}) from barrier {bar_ind}(page {})",
+                        self.task_page[bar_prod_task],
+                        self.barrier_page(bar_ind)
+                    ));
                     self.barrier_info.remove_producer(bar_ind, bar_prod_task);
                 }
             }
@@ -762,6 +861,7 @@ impl PageSplitHandler {
 
     /// ensureBarrierHasProducer (:3590-3610).
     pub fn ensure_barrier_has_producer(&mut self) {
+        wlml_probe("  Make sure barrier has producer");
         for bar_ind in 0..self.barrier_info.get_num_of_barrier_ops().saturating_sub(1) {
             if self.barrier_info.get_barrier_producers(bar_ind).is_empty() {
                 let bar_page = self.barrier_page(bar_ind);
@@ -846,6 +946,7 @@ impl PageSplitHandler {
         if tasks.is_empty() || self.page_count <= 2 {
             return;
         }
+        wlml_probe("  Add update barriers for last task on FIFO in each page");
 
         let mut update_barrier_to_use_on_page: Vec<Option<usize>> =
             (0..self.page_count).map(|_| None).collect();
@@ -901,6 +1002,10 @@ impl PageSplitHandler {
             let mut update_bars: TaskSet = TaskSet::new();
 
             if self.is_dep_from_barrier_to_task(ctx, update_bar, task_ind, &mut cache) {
+                wlml_probe(&format!(
+                    "  Task {task_ind} already depends on update barrier {update_bar} on page {page_ind}. \
+                     Pick next barrier from next page"
+                ));
                 while self.barrier_page(update_bar) == page_ind {
                     update_bar += 1;
                 }
@@ -917,8 +1022,15 @@ impl PageSplitHandler {
                 }
             }
             update_bars.insert(update_bar);
+            let qt = self.task_queue_type_with_explicit_fifo(ctx, task_ind);
+            wlml_probe(&format!(
+                "  Add update barrier for task {task_ind} on queue {}:{} in page {page_ind}",
+                wlml_kind_name(qt.exec_kind),
+                qt.id
+            ));
 
             for bar in update_bars {
+                wlml_probe(&format!("    Add update barrier {bar} for task {task_ind}"));
                 self.barrier_info.add_producer(bar, task_ind);
             }
         }
@@ -1144,26 +1256,36 @@ impl Pass for WlmLegalizeSplitGraphToPagesPass {
             let mut handler = PageSplitHandler::initialize_for_legalization(ctx, func, true);
 
             // :85-105 — the long-dependency legalization
+            wlml_probe("  Check and legalize schedule for barrier page split");
             if !handler.are_no_deps_going_beyond_neighbor_page() {
+                wlml_probe("  Legalize long dependencies");
                 handler.legalize_long_dependencies_for_barrier_pages_split(ctx);
                 handler.ensure_barrier_has_producer();
                 let found_redundant_barriers = handler.cleanup_redundant_barriers();
 
-                handler.barrier_info.update_ir(ctx);
+                // :92-103 — updateIR + postProcessBarrierOps + a raw
+                // BarrierInfo{func} re-analysis ONLY when redundant
+                // barriers were found; the ORDER call is UNCONDITIONAL
+                // in the reference (ours used to skip it under
+                // found_redundant_barriers — the unreordered graph then
+                // fed the order-sensitive last-task/boundary families,
+                // which added the page-crossing update barriers to the
+                // WRONG tasks: ours crossed at 195/238 where the
+                // reference crosses at 183).
                 if found_redundant_barriers {
+                    handler.barrier_info.update_ir(ctx);
                     crate::vpux::backend::vpux_ip::barrier_optimization::post_process_barrier_ops(
                         ctx, func_block,
                     );
-                    handler = PageSplitHandler::initialize_for_legalization(ctx, func, true);
-                } else {
-                    super::wlm_split_graph_to_pages::order_execution_tasks_and_barriers(
-                        ctx,
-                        func,
-                        &mut handler.barrier_info,
-                        true,
-                    )?;
-                    handler = PageSplitHandler::initialize_for_legalization(ctx, func, true);
+                    handler = PageSplitHandler::raw(ctx, func);
                 }
+                super::wlm_split_graph_to_pages::order_execution_tasks_and_barriers(
+                    ctx,
+                    func,
+                    &mut handler.barrier_info,
+                    true,
+                )?;
+                handler = PageSplitHandler::initialize_for_legalization(ctx, func, true);
             }
 
             // :106-112 — reflect the boundary-task deps in the IR
@@ -1172,8 +1294,11 @@ impl Pass for WlmLegalizeSplitGraphToPagesPass {
             // :113-126 — the last-task-without-update-barrier family
             let last_tasks = handler.get_last_tasks_on_fifo_per_page_with_no_upd_bar(ctx);
             if !last_tasks.is_empty() {
+                wlml_probe("  Legalize last task on page with no update barrier");
                 handler.add_update_barriers_for_last_task_on_fifo_in_page(ctx, &last_tasks);
-                handler.barrier_info.update_ir(ctx);
+                // :117-121 — the reference passes the updated in-memory
+                // BarrierInfo straight to the order call (its own
+                // internal updateIR is the IR sync)
                 super::wlm_split_graph_to_pages::order_execution_tasks_and_barriers(
                     ctx,
                     func,
@@ -1185,25 +1310,28 @@ impl Pass for WlmLegalizeSplitGraphToPagesPass {
 
             // :127-146 — the boundary-task dependency family
             if !handler.are_boundary_tasks_from_neighbor_pages_dependent(ctx) {
+                wlml_probe("  Legalize dependency for boundary tasks");
                 handler.legalize_boundary_tasks_for_barrier_pages_split();
                 handler.ensure_barrier_has_producer();
                 let found_redundant_barriers = handler.cleanup_redundant_barriers();
 
-                handler.barrier_info.update_ir(ctx);
+                // :134-143 — the same unconditional-order shape as the
+                // long-dep arm: postProcess + raw BarrierInfo{func} only
+                // under found_redundant_barriers, the order call always
                 if found_redundant_barriers {
+                    handler.barrier_info.update_ir(ctx);
                     crate::vpux::backend::vpux_ip::barrier_optimization::post_process_barrier_ops(
                         ctx, func_block,
                     );
-                    handler = PageSplitHandler::initialize_for_legalization(ctx, func, false);
-                } else {
-                    super::wlm_split_graph_to_pages::order_execution_tasks_and_barriers(
-                        ctx,
-                        func,
-                        &mut handler.barrier_info,
-                        true,
-                    )?;
-                    handler = PageSplitHandler::initialize_for_legalization(ctx, func, false);
+                    handler = PageSplitHandler::raw(ctx, func);
                 }
+                super::wlm_split_graph_to_pages::order_execution_tasks_and_barriers(
+                    ctx,
+                    func,
+                    &mut handler.barrier_info,
+                    true,
+                )?;
+                handler = PageSplitHandler::initialize_for_legalization(ctx, func, false);
             }
 
             // :148-150 — the final control-graph check

@@ -68,6 +68,9 @@ pub fn order_execution_tasks_and_barriers(
     barrier_info: &mut BarrierInfo,
     order_by_consumption: bool,
 ) -> Result<(), PassError> {
+    crate::vpux::backend::vpurt::wlm_legalize_split_graph_to_pages::wlml_probe(
+        "  Ordering tasks and barriers",
+    );
     barrier_info.update_ir(ctx);
 
     let func_block = ctx.exec_body_block(func);
@@ -222,6 +225,9 @@ pub fn order_execution_tasks_and_barriers(
         // by order of becoming fully produced (orderByConsumption=true
         // — the WLM call), reset it
         for ready_op in ready_ops {
+            crate::vpux::backend::vpurt::wlm_legalize_split_graph_to_pages::wlml_probe(&format!(
+                "    Task '{ready_op}' is ready"
+            ));
             new_task_order.push(ready_op);
             let update_barriers: Vec<usize> = barrier_info
                 .get_update_barriers(ready_op)
@@ -230,6 +236,10 @@ pub fn order_execution_tasks_and_barriers(
                 .collect();
             for update_barrier in update_barriers {
                 barrier_info.remove_producer(update_barrier, ready_op);
+                crate::vpux::backend::vpurt::wlm_legalize_split_graph_to_pages::wlml_probe(&format!(
+                    "    Decrement producer count for barrier '{update_barrier}' to '{}'",
+                    barrier_info.get_barrier_producers(update_barrier).len()
+                ));
                 // :190-197 — orderByConsumption=false: order the barrier
                 // at its FIRST producer (the runtime-hang WA,
                 // E#109198/E#104375); true: at its last
@@ -245,6 +255,9 @@ pub fn order_execution_tasks_and_barriers(
                         new_barrier_order.push(update_barrier);
                         new_barrier_order_set.insert(update_barrier);
                     }
+                    crate::vpux::backend::vpurt::wlm_legalize_split_graph_to_pages::wlml_probe(
+                        &format!("    Reset barrier '{update_barrier}'"),
+                    );
                     barrier_info.reset_barrier(update_barrier);
                 }
             }
@@ -403,6 +416,9 @@ impl Pass for WlmSplitGraphToPagesPass {
             // initializeBarrierToPageAssignment (:253-300) — pack
             // barriers into pages of numBarriers/2, breaking at sync
             // producers
+            crate::vpux::backend::vpurt::wlm_legalize_split_graph_to_pages::wlml_probe(
+                "  Initializing barrier to page assignment",
+            );
             let page_size = num_barriers / 2;
             let mut barrier_to_page: Vec<usize> = vec![0; barrier_info.get_num_of_barrier_ops()];
             let mut page_ind = 0usize;
@@ -439,6 +455,9 @@ impl Pass for WlmSplitGraphToPagesPass {
             // initializeTaskToPageAssignment (:302-341) — task page =
             // max(wait-barrier page, previous task's page on the same
             // FIFO)
+            crate::vpux::backend::vpurt::wlm_legalize_split_graph_to_pages::wlml_probe(
+                "  Initializing task to page assignment",
+            );
             let task_op_queues = get_task_op_queues(module, func_block, 1, None);
             let mut task_page: Vec<usize> = vec![0; barrier_info.get_num_of_tasks()];
             for (queue_type, task_vec) in &task_op_queues {
@@ -461,12 +480,21 @@ impl Pass for WlmSplitGraphToPagesPass {
                         page = page.max(task_page[prev]);
                     }
                     task_page[task_ind] = page;
+                    crate::vpux::backend::vpurt::wlm_legalize_split_graph_to_pages::wlml_probe(
+                        &format!("    Task {task_ind}: page {page}"),
+                    );
                 }
             }
 
             // assignPagesToBarriersInIr (:617-629)
+            crate::vpux::backend::vpurt::wlm_legalize_split_graph_to_pages::wlml_probe(
+                "  Assigning pages to barriers",
+            );
             for bar_ind in 0..barrier_info.get_num_of_barrier_ops() {
                 let bar_op = barrier_info.get_barrier_op_at_index(bar_ind);
+                crate::vpux::backend::vpurt::wlm_legalize_split_graph_to_pages::wlml_probe(
+                    &format!("    Barrier {bar_ind} assigned to page {}", barrier_to_page[bar_ind]),
+                );
                 module.set_attr(
                     bar_op,
                     "wlmPage",
@@ -478,6 +506,9 @@ impl Pass for WlmSplitGraphToPagesPass {
             }
 
             // assignPagesToTasksInIr (:630-636)
+            crate::vpux::backend::vpurt::wlm_legalize_split_graph_to_pages::wlml_probe(
+                "  Assigning pages to tasks",
+            );
             for task_ind in 0..barrier_info.get_num_of_tasks() {
                 let task_op = barrier_info.get_task_op_at_index(module, task_ind);
                 module.set_attr(
