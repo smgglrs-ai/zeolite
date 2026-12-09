@@ -353,6 +353,66 @@ shave.params stayed closed; the band moved entirely into
 buffer.Constant +150,528, the task records, and the barrier
 topology).
 
+## (f.7) THE ROUND-4 REPORT — THE SWIZZLE storage_elem BUG CLOSED; THE DUPLICATION ATTRIBUTED TO THE CMX SLOT ROTATION
+
+Round 4 (the ranked round-4 entry, dump-first with three new
+env-gated censuses — `ZEOLITE_DEBUG_PATCH`'s per-task patch record,
+`ZEOLITE_DEBUG_CMX`'s final DeclareBuffer + per-const slot census at
+blob-emit):
+
+**THE −1×2048 ROOT (FIXED)**: our `[1024]f16` swizzled DW-weights
+const (the SDPA `scale_query` `[48,16,1,1]` product — the scale
+`1/√128` broadcast over 48 rows + the IC-15 pad) emitted **1024 B of
+garbage** where the golden carries the 2048-B swizzled splat. The
+const carried the expand pass's `storage_elem` marker (the
+f32-storage convention over an f16-typed const) PAST
+`Const.ApplySwizzling`, so `const_bytes_at_type` re-applied the
+f32→f16 conversion to the ALREADY-converted swizzled bytes at every
+later read (2048→1024, values corrupted). FIXED 1:1: the swizzle
+product drops the marker — the reference's `SwizzleConstantAttr::
+transform` (swizzle_transform.cpp:157-216) allocates the temp buffer
+at `inferOutputType`'s elem; no storage duality survives the
+materialization. PINNED: the fixed const is BYTE-IDENTICAL to the
+golden's (the value `0x2DA8` at every 32-B block head, the page-1
+block rotation, the 512-B zero tail — the full 2048-B compare TRUE),
+and the ds34 sequence alignment now MATCHES golden
+Declare_69/70/72. (A detour recorded for the method: the golden's
+const was first "found" 256 B into its slot by a content-pattern
+scan — the window-alignment artifact; the model swizzle itself is
+EXACT, re-derived from the reference's `getPhysicalAddress`:
+rotation = page&31 at 32-B blocks over 1024-B pages, NPU40XX arm.)
+
+**THE DUPLICATION ROOT (the remaining 13 extras — attributed, the
+round-5 entry)**: the golden groups the 28 per-layer marshalling/DW
+tasks into ONE shared CMX slot per class — the patch-task census on
+the reference dump: `[2,128]`/`[2,1152]` tables `{26,1,1}` (one
+const fetched by 26 per-layer DMAs), the swizzled `[48,1,1,4]`
+tables `{28}`, the fused-DW 6144-B consts `{27,1}` — so the patched
+table bytes fall into 3/1/2 byte-classes and the hardware-adaptation
+canonicalizer's OperationFolder MERGES them (pipelines.cpp:38-39/:46
++ patch_weights_table.cpp:129-134 — the reference's ONE shared
+patched const; our mile-34 CSE key is the byte-equivalent). OURS
+rotates the same buffers over a **period-3 slot cycle** (layers 2..26
+at three CMX offsets, multiset `{9,8,8}` + 3 singletons per class —
+the r4b patch census), so the patch products fall into 6 byte-classes
+and every class duplicates: `+3×36,864 +3×4,096` (the marshalling
+tables), `+4×6,144` (the fused DW), `+4×1,024` (the swizzled
+`[48,1,1,4]` tables). The rotation means the live ranges our
+`FeasibleMemoryScheduler`/`LinearScan` sees overlap 3-deep where the
+reference's serialize — the recorded scheduler-fidelity surface (the
+DS miles-46-50 playbook; the VPUNN cycle-cost honest boundary is the
+first suspect for the schedule divergence). NOT a marshalling/CSE
+bug: the census at every graph boundary is EXACT and the merge
+machinery is corpus-proven.
+
+**THE LEDGER, before/after** (`docs/data/census/q4-blob-diff.txt`):
+ours 1,530,716,032 → **1,530,717,056 B** vs the frozen golden
+1,530,556,736 — the byte gap +159,296 → **+160,320 B** (the fix's own
+1024-B slot growth: the malformed 1024-B const became the correct
+2048-B one); the section ledger **17 DIFF / 141 OK** (the same
+section set — the fix is band-internal). The 14-const band is now
+**13 ours-extra consts**, all the slot-rotation class.
+
 ## (g) THE DIFF STATE — NOT IDENTICAL, the remainder downstream
 
 The IE-exit census is **EXACT (12,433 = 12,433)**; the NCE/SHAVE/
@@ -360,41 +420,35 @@ DHW-entry censuses are **EXACT modulo the ±2 LayoutCast/PermuteCast
 kind-swap** (the IE-exit residue at the layer-0 q/k/v Adds,
 loc-skew-adjacent); the **bufferize-exit census is EXACT (the tenth
 boundary, 91,113 ops)**; the DHW-exit census is EXACT modulo the
-same ±2. The blob is NOT IDENTICAL: 1,530,716,032 vs the golden
-1,530,556,736 (+159,296 B, **17 DIFF / 141 OK**) — with every graph
+same ±2. The blob is NOT IDENTICAL: 1,530,717,056 vs the golden
+1,530,556,736 (+160,320 B, **17 DIFF / 141 OK**) — with every graph
 census closed, the divergence lives fully DOWNSTREAM in the
 const-marshalling band and the task/scheduler records:
 
-- **buffer.Constant +150,528 B** — decomposed EXACTLY to 14
-  ours-extra consts (+3×36,864 +4×6,144 +3×4,096 +5×1,024 −1×2,048)
-  + the tail-ordering divergence from const #66 + the
-  offset-embedding ripple inside the 4-K tables (see (f.6)).
+- **buffer.Constant +151,552 B** — decomposed EXACTLY to 13
+  ours-extra consts (+3×36,864 +4×6,144 +3×4,096 +4×1,024 — the
+  round-3 14-const band minus the −1×2,048, closed round 4) + the
+  tail-ordering divergence from const #66 + the
+  offset-embedding ripple inside the 4-K tables (see (f.6)/(f.7)).
 - the task records (task.dma +10,080/+4,256 B, task.dpu.invariant
   −352 B, workItem +11,712 B ours-smaller, the barrier topology
   +2,880 B) — the DS campaign's own last surface (miles 43-50).
 
-**The round-4 entry points (ranked)**:
-1. **The 14-const band** — the 3 extra 36,864-B consts are
-   **weights tables** (blob-pinned: every row is the
-   `ptr / 0xffffff / 1.0f / 0` sparsity-table form; the golden's
-   three are `memref<2x1152x1x1x4xsi32>` + RelocateWeightsTable —
-   the member-97/148 DW-GroupConv product class: 2×1152 = the
-   model-root mask channel count, 2×128 = head_dim), and ours
-   carries SIX where the golden carries THREE (the 2×128 class
-   doubles the same way: 6 vs 3) — a DW-GroupConv weights-table
-   DUPLICATION in our marshalling chain + the 11 small extras
-   (+4×6,144 +5×1,024 −1×2,048) + the #66-on ordering divergence
-   (our `elf_lowering_const_order` — the OperationFolder hoist
-   simulation — vs the reference's, at the post-weights population).
-   Instruments: `q3-vpuasm.ir` (kept), `qwen-ours-r3c-manifest.txt`,
-   the sequence-diff method of (f.6).
-2. **The scheduler-fidelity surface** (the DS miles-46-50 playbook) —
-   task.dma/workItem/managedBarrier, fresh instances; the
-   ±62-Copy tail block-ordering difference (count-neutral) found by
-   q3-seq-diff is the first member of this class.
-3. The ±2 LayoutCast/PermuteCast kind-swap + the loc-naming skew
+**The round-5 entry points (ranked)**:
+1. **The CMX slot rotation** (round 4's attribution, (f.7)) — the
+   per-layer marshalling/DW buffers rotate over a period-3 slot
+   cycle where the reference serializes them into ONE shared slot
+   per class; the 13 ours-extra consts are ALL its downstream
+   patch-product/fuse/swizzle duplication. The lever: the
+   `FeasibleMemoryScheduler`/`LinearScan` live ranges — the schedule
+   divergence itself (task order, DMA prefetch depth, the VPUNN
+   cycle-cost honest boundary) is the DS miles-46-50 playbook.
+   Instruments: the r4b patch census (`ZEOLITE_DEBUG_PATCH`) + the
+   r4f CMX/const-slot census (`ZEOLITE_DEBUG_CMX`) + `q3-vpuasm.ir`
+   + `qwen-ours-r4f-manifest.txt`.
+2. The ±2 LayoutCast/PermuteCast kind-swap + the loc-naming skew
    (the `lcast_in1`/`reorder_out` base-loc spellings).
-4. The three tail GAP members (247/248/249) — census-neutral on
+3. The three tail GAP members (247/248/249) — census-neutral on
    qwen (proven round 2); translate for completeness or record
    the no-fire proofs.
 
@@ -474,3 +528,30 @@ Gates round 3: `cargo test --release` **1352/0** (the five corpus
 byte gates green; the ds_* tests untouched/dormant; +1 test: the
 Equal arm's `equal_io_moves_into_cmx`), fmt clean, `zeolite blob`
 sha256 `795525b2…c96` EXACT (twice, fresh paths).
+
+## (k) Reproduce (round 4)
+
+```
+# the attribution censuses (all mem-gated, serialized — never two walks)
+ZEOLITE_DEBUG_PATCH=1 scripts/qg-walk.sh qwen-ours-r4b   # the per-task
+        # relocate-parameter multiset (the r4b log: the [2,128]/[2,1152]/
+        # [48,16]/[128,128] classes at {9,8,8,1,1,1} vs the golden's
+        # {26,1,1}/{28}/{27,1} — the period-3 CMX slot rotation)
+ZEOLITE_DEBUG_CMX=1   scripts/qg-walk.sh qwen-ours-r4f   # the fixed walk:
+        # the final DeclareBuffer census + the per-const slot records
+        # (the [1024]f16 const at slot 467480192, 2048 B, head 0x2DA8)
+python3 -home/fdupont/Code/github.com/smgglrs-ai/zeolite-q4/scripts/ds34-const-attribute.py \
+    q3-vpuasm.ir …/qwen-genai.blob qwen-ours-r4f.blob qwen-ours-r4f-manifest.txt
+        # the sequence alignment: golden Declare_69/70/72 MATCH post-fix
+python3 -  # the byte-identity pin: golden file 468479104..+2048 (the
+        # section base 1125888 + the golden's own slot) == ours
+        # 1125888+467480192..+2048 — TRUE
+zeolite vpux-diff ~/.cache/zeolite/refdump/qwen/qwen-ours-r4f.blob \
+    ~/.cache/zeolite/qwen25-1.5b/genai/qwen-genai.blob   # 17 DIFF/141 OK
+```
+
+Gates round 4: `cargo test --release` **1353/0** (the five corpus
+byte gates green; the ds_* tests untouched/dormant; +1 test: the
+swizzle product's `the_swizzle_product_drops_the_storage_elem_marker`),
+fmt clean, `zeolite blob` sha256 `795525b2…c96` EXACT (twice, fresh
+paths).
