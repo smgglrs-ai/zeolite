@@ -1,0 +1,1385 @@
+diff --git a/src/main.rs b/src/main.rs
+index 4a84fa0..0f4d0dc 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -2674,6 +2674,39 @@ fn main() {
+                                         println!("vpux-dsie:   {c:>4} x {k}");
+                                     }
+                                 }
++                                // MILE-19: ARENA COMPACTION between
++                                // members (the mile-9 debt; the walk's
++                                // 6-9 GB peak was ~99% detached corpses).
++                                // Trigger: the dead-ratio threshold —
++                                // more dead ops than live ones. The note
++                                // goes to STDERR so the stdout census
++                                // stays byte-comparable across the
++                                // ZEOLITE_DSIE_NO_COMPACTION bisect.
++                                if std::env::var("ZEOLITE_DSIE_NO_COMPACTION").is_err() {
++                                    let live = ctx
++                                        .ops
++                                        .iter()
++                                        .filter(|o| o.block.is_some())
++                                        .count();
++                                    // ZEOLITE_DSIE_FORCE_COMPACTION: compact
++                                    // after EVERY member (the byte-neutrality
++                                    // test arm — the small corpora never
++                                    // cross the dead-ratio threshold)
++                                    let force = std::env::var("ZEOLITE_DSIE_FORCE_COMPACTION")
++                                        .is_ok();
++                                    if force || ctx.ops.len() - live > live {
++                                        let stats = ctx.compact();
++                                        eprintln!(
++                                            "vpux-dsie:      compact: ops {} -> {} \
++                                             values {} -> {} (stale uses dropped: {})",
++                                            stats.ops_before,
++                                            stats.ops_after,
++                                            stats.values_before,
++                                            stats.values_after,
++                                            stats.stale_uses_dropped
++                                        );
++                                    }
++                                }
+                             }
+                             Err(err) => {
+                                 println!(
+diff --git a/src/vpux/ir/mod.rs b/src/vpux/ir/mod.rs
+index e75bd25..2917c8c 100644
+--- a/src/vpux/ir/mod.rs
++++ b/src/vpux/ir/mod.rs
+@@ -232,6 +232,23 @@ impl Default for IrContext {
+     }
+ }
+ 
++/// MILE-19 (the mile-9 debt paid): the `IrContext::compact` report —
++/// the before/after arena occupancies and the stale-use count (a clean
++/// walk drops ZERO uses of alive values; the byte-neutrality gate
++/// pins it).
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct CompactionStats {
++    pub ops_before: usize,
++    pub ops_after: usize,
++    pub values_before: usize,
++    pub values_after: usize,
++    pub blocks_before: usize,
++    pub blocks_after: usize,
++    pub regions_before: usize,
++    pub regions_after: usize,
++    pub stale_uses_dropped: usize,
++}
++
+ impl IrContext {
+     pub(crate) fn create_op(
+         &mut self,
+@@ -502,6 +519,294 @@ impl IrContext {
+         }
+     }
+ 
++    /// MILE-19 (the mile-9 debt paid): ARENA COMPACTION. The arena is
++    /// append-only — 184 IE-pipeline members of rewriting append new
++    /// ops/values and detach old ones (`block = None`), but the four
++    /// storage vectors never shrink: a long walk's peak RSS is ~99%
++    /// corpses (tombstoned OpData with empty attrs but live
++    /// name/operands/results Vecs, ValueData use-lists, and the `Vec`
++    /// slack itself). `compact()` rebuilds the four vectors dropping
++    /// every dead entry and remaps EVERY id reference: op
++    /// operands/results/regions/block, value defs and use-lists,
++    /// block parent/args/ops, region parent/blocks, `root_op`, and
++    /// the canonicalizer's `content_key_memo` (a pure OpId-keyed
++    /// cache — remapped, dead entries dropped).
++    ///
++    /// LIVENESS is the substrate's own `op_is_live` predicate
++    /// (`block.is_some()`), closed over the container graph: a region
++    /// is alive when an alive op (or the root) lists it; a block is
++    /// alive when an alive region lists it or an alive op owns it;
++    /// the closure is conservative upward too (an alive block keeps
++    /// its parent region alive, an alive region keeps its parent
++    /// op's OpData alive so `RegionData::parent` never dangles — the
++    /// rare detached-owner case costs one OpData, not a resurrection
++    /// cascade: the op's `block` stays `None`).
++    ///
++    /// CONTRACT: call only at QUIESCENT points — between passes.
++    /// Within-pass rewriter state can hold OpIds of ops it just
++    /// detached (the "stale readers" erase_op's tombstone comment
++    /// records); compaction renumbers the arena, so those reads are
++    /// invalid after it. The vpux-dsie walk runner compacts between
++    /// members (the dead-ratio threshold), where no pass state is
++    /// live.
++    ///
++    /// OBSERVABILITY: use-list ORDER is preserved (only the op ids
++    /// are renumbered), the relative creation order of live entries
++    /// is preserved (id ordinal comparisons keep their polarity), and
++    /// block op-list order is preserved. Uses of ALIVE values whose
++    /// owner op is dead (stale use entries — the
++    /// ZEOLITE_DSIE_USE_CHECK class) are dropped and counted in
++    /// `stats.stale_uses_dropped`; a clean walk has zero (the
++    /// byte-neutrality gate pins it).
++    pub fn compact(&mut self) -> CompactionStats {
++        let n_ops = self.ops.len();
++        let n_blocks = self.blocks.len();
++        let n_regions = self.regions.len();
++        let root = self.root_op;
++        // --- 1. liveness (fixpoint over the container graph) ---
++        let mut op_alive = vec![false; n_ops];
++        for (i, o) in self.ops.iter().enumerate() {
++            if o.block.is_some() {
++                op_alive[i] = true;
++            }
++        }
++        {
++            let root = root.0 as usize;
++            if root < n_ops {
++                op_alive[root] = true;
++            }
++        }
++        let mut region_alive = vec![false; n_regions];
++        let mut block_alive = vec![false; n_blocks];
++        // region -> keep its blocks; block -> keep its parent region;
++        // region -> keep its parent op; iterate to fixpoint (the graph
++        // is small-depth; a bounded loop converges in a few passes)
++        loop {
++            let mut changed = false;
++            for (i, o) in self.ops.iter().enumerate() {
++                if !op_alive[i] {
++                    continue;
++                }
++                for &r in &o.regions {
++                    let ri = r.0 as usize;
++                    if ri < n_regions && !region_alive[ri] {
++                        region_alive[ri] = true;
++                        changed = true;
++                    }
++                }
++                if let Some(b) = o.block {
++                    let bi = b.0 as usize;
++                    if bi < n_blocks && !block_alive[bi] {
++                        block_alive[bi] = true;
++                        changed = true;
++                    }
++                }
++            }
++            for (ri, r) in self.regions.iter().enumerate() {
++                if !region_alive[ri] {
++                    continue;
++                }
++                if let Some(p) = r.parent {
++                    let pi = p.0 as usize;
++                    if pi < n_ops && !op_alive[pi] {
++                        op_alive[pi] = true;
++                        changed = true;
++                    }
++                }
++                for &b in &r.blocks {
++                    let bi = b.0 as usize;
++                    if bi < n_blocks && !block_alive[bi] {
++                        block_alive[bi] = true;
++                        changed = true;
++                    }
++                }
++            }
++            for (bi, b) in self.blocks.iter().enumerate() {
++                if !block_alive[bi] {
++                    continue;
++                }
++                let ri = b.parent.0 as usize;
++                if ri < n_regions && !region_alive[ri] {
++                    region_alive[ri] = true;
++                    changed = true;
++                }
++            }
++            if !changed {
++                break;
++            }
++        }
++        // --- 2. value liveness ---
++        let mut value_alive = vec![false; self.values.len()];
++        for (i, o) in self.ops.iter().enumerate() {
++            if op_alive[i] {
++                for &v in &o.results {
++                    value_alive[v.0 as usize] = true;
++                }
++            }
++        }
++        for (bi, b) in self.blocks.iter().enumerate() {
++            if block_alive[bi] {
++                for &v in &b.args {
++                    value_alive[v.0 as usize] = true;
++                }
++            }
++        }
++        // --- 3. the remap tables (u32::MAX = dropped) ---
++        let mut op_map = vec![u32::MAX; n_ops];
++        let mut block_map = vec![u32::MAX; n_blocks];
++        let mut region_map = vec![u32::MAX; n_regions];
++        let mut value_map = vec![u32::MAX; self.values.len()];
++        let mut live_ops = 0usize;
++        let mut live_blocks = 0usize;
++        let mut live_regions = 0usize;
++        let mut live_values = 0usize;
++        for i in 0..n_ops {
++            if op_alive[i] {
++                op_map[i] = live_ops as u32;
++                live_ops += 1;
++            }
++        }
++        for i in 0..n_blocks {
++            if block_alive[i] {
++                block_map[i] = live_blocks as u32;
++                live_blocks += 1;
++            }
++        }
++        for i in 0..n_regions {
++            if region_alive[i] {
++                region_map[i] = live_regions as u32;
++                live_regions += 1;
++            }
++        }
++        for i in 0..self.values.len() {
++            if value_alive[i] {
++                value_map[i] = live_values as u32;
++                live_values += 1;
++            }
++        }
++        let map_op = |m: &[u32], o: OpId| -> OpId { OpId(m[o.0 as usize]) };
++        let map_block = |m: &[u32], b: BlockId| -> BlockId { BlockId(m[b.0 as usize]) };
++        let map_region =
++            |m: &[u32], r: RegionId| -> RegionId { RegionId(m[r.0 as usize]) };
++        let map_value =
++            |m: &[u32], v: ValueId| -> ValueId { ValueId(m[v.0 as usize]) };
++        // --- 4. rebuild the four vectors in (relative) order ---
++        let old_ops = std::mem::take(&mut self.ops);
++        let old_blocks = std::mem::take(&mut self.blocks);
++        let old_regions = std::mem::take(&mut self.regions);
++        let old_values = std::mem::take(&mut self.values);
++        let mut stale_uses_dropped = 0usize;
++        self.ops = Vec::with_capacity(live_ops);
++        for (i, mut o) in old_ops.into_iter().enumerate() {
++            if !op_alive[i] {
++                continue;
++            }
++            for v in o.operands.iter_mut() {
++                *v = map_value(&value_map, *v);
++            }
++            for v in o.results.iter_mut() {
++                *v = map_value(&value_map, *v);
++            }
++            for r in o.regions.iter_mut() {
++                *r = map_region(&region_map, *r);
++            }
++            if let Some(b) = o.block.as_mut() {
++                *b = map_block(&block_map, *b);
++            }
++            self.ops.push(o);
++        }
++        self.blocks = Vec::with_capacity(live_blocks);
++        for (i, mut b) in old_blocks.into_iter().enumerate() {
++            if !block_alive[i] {
++                continue;
++            }
++            b.parent = map_region(&region_map, b.parent);
++            for v in b.args.iter_mut() {
++                *v = map_value(&value_map, *v);
++            }
++            let mut ops = Vec::with_capacity(b.ops.len());
++            for o in b.ops {
++                if op_map[o.0 as usize] != u32::MAX {
++                    ops.push(OpId(op_map[o.0 as usize]));
++                }
++            }
++            b.ops = ops;
++            self.blocks.push(b);
++        }
++        self.regions = Vec::with_capacity(live_regions);
++        for (i, mut r) in old_regions.into_iter().enumerate() {
++            if !region_alive[i] {
++                continue;
++            }
++            if let Some(p) = r.parent {
++                r.parent = Some(map_op(&op_map, p));
++            }
++            let mut blocks = Vec::with_capacity(r.blocks.len());
++            for b in r.blocks {
++                if block_map[b.0 as usize] != u32::MAX {
++                    blocks.push(BlockId(block_map[b.0 as usize]));
++                }
++            }
++            r.blocks = blocks;
++            self.regions.push(r);
++        }
++        self.values = Vec::with_capacity(live_values);
++        for (i, mut v) in old_values.into_iter().enumerate() {
++            if !value_alive[i] {
++                continue;
++            }
++            match v.def {
++                ValueDef::OpResult { op, index } => {
++                    v.def = ValueDef::OpResult {
++                        op: map_op(&op_map, op),
++                        index,
++                    };
++                }
++                ValueDef::BlockArg { block, index } => {
++                    v.def = ValueDef::BlockArg {
++                        block: map_block(&block_map, block),
++                        index,
++                    };
++                }
++            }
++            let mut uses = Vec::with_capacity(v.uses.len());
++            for u in v.uses {
++                if op_map[u.op.0 as usize] != u32::MAX {
++                    uses.push(Use {
++                        op: OpId(op_map[u.op.0 as usize]),
++                        operand: u.operand,
++                    });
++                } else {
++                    stale_uses_dropped += 1;
++                }
++            }
++            v.uses = uses;
++            self.values.push(v);
++        }
++        // --- 5. the root + the memo ---
++        self.root_op = map_op(&op_map, root);
++        let memo = std::mem::take(&mut self.content_key_memo);
++        let mut new_memo = std::collections::HashMap::with_capacity(memo.len());
++        for (k, attr) in memo {
++            let ki = k.0 as usize;
++            if ki < n_ops && op_map[ki] != u32::MAX {
++                new_memo.insert(OpId(op_map[ki]), attr);
++            }
++        }
++        self.content_key_memo = new_memo;
++        CompactionStats {
++            ops_before: n_ops,
++            ops_after: live_ops,
++            values_before: value_map.len(),
++            values_after: live_values,
++            blocks_before: n_blocks,
++            blocks_after: live_blocks,
++            regions_before: n_regions,
++            regions_after: live_regions,
++            stale_uses_dropped,
++        }
++    }
++
+     /// mlir::Operation::moveBefore/moveAfter is expressed by the rewriter;
+     /// the raw splice used by async.execute insertion:
+     /// insert `op` into `block` at the end.
+@@ -843,4 +1148,91 @@ mod tests {
+         assert!(ctx.value(ra).uses.is_empty());
+         assert_eq!(ctx.block(mb).ops, vec![a]);
+     }
++
++    /// MILE-19: compaction drops the detached corpses and renumbers
++    /// the arena — every live def/use/block/region reference still
++    /// resolves, the use-list ORDER is preserved, and the walk order
++    /// is unchanged.
++    #[test]
++    fn compaction_renumbers_and_preserves_structure() {
++        let mut ctx = IrContext::default();
++        let mb = ctx.module_block();
++        let (a, c, user) = {
++            let mut b = OpBuilder::new(&mut ctx);
++            let a = b.create(OpName::new("IE", "add"), vec![], vec![f16_1d(4)], mb);
++            let c = b.create(OpName::new("IE", "multiply"), vec![], vec![f16_1d(4)], mb);
++            let ra = b.ctx().op(a).results[0];
++            let rc = b.ctx().op(c).results[0];
++            let user = b.create(OpName::new("IE", "add"), vec![ra, rc], vec![f16_1d(4)], mb);
++            (a, c, user)
++        };
++        let _ = (a, c);
++        // detach the middle op (unreachable, block = None)
++        ctx.erase_op(user);
++        let live_before = ctx.ops.iter().filter(|o| o.block.is_some()).count();
++        assert_eq!(live_before, 2, "the two producers (root/func own regions, no block)");
++        let stats = ctx.compact();
++        // the region-parent closure keeps the region owners materialized
++        assert_eq!(stats.ops_after, ctx.ops.len());
++        assert!(stats.ops_after < stats.ops_before);
++        assert_eq!(stats.stale_uses_dropped, 0, "erase_op removes uses");
++        // the arena shrank to the live entries (+ the region owners)
++        assert_eq!(ctx.ops.len(), stats.ops_after);
++        // the module body walks the two producers; the detached user
++        // is gone
++        let names: Vec<String> = ctx
++            .walk_block(ctx.module_block())
++            .into_iter()
++            .map(|o| ctx.op(o).name.op.clone())
++            .collect();
++        assert_eq!(names.iter().filter(|n| n.as_str() == "add").count(), 1);
++        assert_eq!(names.iter().filter(|n| n.as_str() == "multiply").count(), 1);
++        // the root survived the renumbering
++        let root = ctx.root_op;
++        assert!((root.0 as usize) < ctx.ops.len());
++        assert!(!ctx.op(root).regions.is_empty());
++        // every live op's block reference resolves back into the block
++        for (i, o) in ctx.ops.iter().enumerate() {
++            if let Some(bid) = o.block {
++                assert!((bid.0 as usize) < ctx.blocks.len());
++                assert!(ctx.block(bid).ops.contains(&OpId(i as u32)));
++            }
++        }
++    }
++
++    /// MILE-19: the conservative upward closure — an alive region's
++    /// parent op stays materialized so `RegionData::parent` never
++    /// dangles, and an alive block keeps its parent region.
++    #[test]
++    fn compaction_keeps_region_parents_resolvable() {
++        let mut ctx = IrContext::default();
++        let mb = ctx.module_block();
++        {
++            let mut b = OpBuilder::new(&mut ctx);
++            let _f = b.create(OpName::new("IE", "outer"), vec![], vec![], mb);
++        }
++        let stats = ctx.compact();
++        assert_eq!(stats.ops_after, ctx.ops.len());
++        // every region's parent resolves to a materialized op
++        for r in &ctx.regions {
++            if let Some(p) = r.parent {
++                assert!((p.0 as usize) < ctx.ops.len());
++            }
++        }
++        // every block's parent resolves to a materialized region
++        for b in &ctx.blocks {
++            assert!((b.parent.0 as usize) < ctx.regions.len());
++        }
++        // every value's def resolves
++        for v in &ctx.values {
++            match v.def {
++                ValueDef::OpResult { op, .. } => {
++                    assert!((op.0 as usize) < ctx.ops.len())
++                }
++                ValueDef::BlockArg { block, .. } => {
++                    assert!((block.0 as usize) < ctx.blocks.len())
++                }
++            }
++        }
++    }
+ }
+diff --git a/src/vpux/passes/adjust_input_shape.rs b/src/vpux/passes/adjust_input_shape.rs
+index efdcdbe..c875672 100644
+--- a/src/vpux/passes/adjust_input_shape.rs
++++ b/src/vpux/passes/adjust_input_shape.rs
+@@ -101,6 +101,87 @@ fn change_shape(ty: &NdType, shape: &[i64]) -> NdType {
+     }
+ }
+ 
++/// A logical-index-preserving const byte reshape (the substrate form
++/// of `Const::ReshapeAttr::transform` / the subview+reshape the
++/// const-input arm of ExpandEltwisePattern takes,
++/// adjust_input_shape.cpp:583-587): output logical element (o0..on)
++/// maps to the flat logical index, which maps back to the input's
++/// logical index and its memory offset under the input's order. The
++/// element width comes from the byte count over the element count.
++fn reshape_content_bytes(
++    in_order: &DimsOrder,
++    in_shape: &[i64],
++    out_ty: &NdType,
++    bytes: &[u8],
++) -> Option<Vec<u8>> {
++    let in_numel: i64 = in_shape.iter().product();
++    let out_shape = out_ty.shape.raw();
++    let out_numel: i64 = out_shape.iter().product();
++    if in_numel != out_numel || in_numel == 0 {
++        return None;
++    }
++    let elem_bytes = ((bytes.len() as i64) / in_numel.max(1)) as usize;
++    if elem_bytes == 0 || bytes.len() != elem_bytes * in_numel as usize {
++        return None;
++    }
++    let rank = in_shape.len();
++    let in_mem_shape = in_order.to_memory_order(&Shape(in_shape.to_vec()));
++    let out_mem_shape = out_ty.order.to_memory_order(&Shape(out_shape.to_vec()));
++    // memory strides (elements) per memory position
++    let strides = |mem: &[i64]| -> Vec<i64> {
++        let mut s = vec![1i64; mem.len()];
++        for i in (0..mem.len() - 1).rev() {
++            s[i] = s[i + 1] * mem[i + 1];
++        }
++        s
++    };
++    let in_strides = strides(&in_mem_shape);
++    let out_strides = strides(&out_mem_shape);
++    let mut out = vec![0u8; bytes.len()];
++    // iterate the OUTPUT logical index in memory order of the output
++    let mut oidx = vec![0i64; out_shape.len()];
++    for _ in 0..out_numel {
++        // flat logical index of the output position
++        let mut flat = 0i64;
++        let mut mul = 1i64;
++        for d in (0..out_shape.len()).rev() {
++            flat += oidx[d] * mul;
++            mul *= out_shape[d];
++        }
++        // the input logical index from the flat index
++        let mut iidx = vec![0i64; rank];
++        let mut f = flat;
++        for d in (0..rank).rev() {
++            iidx[d] = f % in_shape[d];
++            f /= in_shape[d];
++        }
++        // memory offsets: logical -> memory position via the orders
++        let in_off: i64 = (0..rank)
++            .map(|p| {
++                let d = in_order.dim_at(p).unwrap().0 as usize;
++                iidx[d] * in_strides[p]
++            })
++            .sum();
++        let out_off: i64 = (0..out_shape.len())
++            .map(|p| {
++                let d = out_ty.order.dim_at(p).unwrap().0 as usize;
++                oidx[d] * out_strides[p]
++            })
++            .sum();
++        let (s, t) = (in_off as usize * elem_bytes, out_off as usize * elem_bytes);
++        out[t..t + elem_bytes].copy_from_slice(&bytes[s..s + elem_bytes]);
++        // next output logical index (row-major over the logical dims)
++        for d in (0..out_shape.len()).rev() {
++            oidx[d] += 1;
++            if oidx[d] < out_shape[d] {
++                break;
++            }
++            oidx[d] = 0;
++        }
++    }
++    Some(out)
++}
++
+ /// :526-539 `getOwnerIgnoreQuantizeCast` — the op that consumes the
+ /// operand, walking through single-user QuantizeCast chains (the
+ /// substrate has no IE.QuantizeCast on the corpus; the walk is
+@@ -122,6 +203,7 @@ fn owner_ignore_quantize_cast(ctx: &IrContext, op: OpId) -> OpId {
+ struct ExpandEltwiseMatch {
+     expand_inputs: Vec<OpId>,
+     non_expand_inputs: Vec<OpId>,
++    const_inputs: Vec<OpId>,
+     non_slice_outputs: Vec<OpId>,
+     unexpanded_shape: Vec<i64>,
+     new_expanded_shape: Vec<i64>,
+@@ -150,7 +232,7 @@ fn expand_eltwise_init(ctx: &IrContext, op: OpId) -> Option<ExpandEltwiseMatch>
+     // :219-238 — match input expands / non-expands
+     let mut expand_inputs: Vec<OpId> = Vec::new();
+     let mut non_expand_inputs: Vec<OpId> = Vec::new();
+-    let mut has_const_input = false;
++    let mut const_inputs: Vec<OpId> = Vec::new();
+     for &operand in &od.operands {
+         if let Some(def) = ctx.defining_op(operand) {
+             if ctx.op(def).name == OpName::new("IE", "Expand") {
+@@ -170,7 +252,7 @@ fn expand_eltwise_init(ctx: &IrContext, op: OpId) -> Option<ExpandEltwiseMatch>
+                 continue;
+             }
+             if ctx.op(def).name.dialect.as_str() == "const" {
+-                has_const_input = true;
++                const_inputs.push(def);
+                 continue;
+             }
+             non_expand_inputs.push(def);
+@@ -221,11 +303,79 @@ fn expand_eltwise_init(ctx: &IrContext, op: OpId) -> Option<ExpandEltwiseMatch>
+             return None;
+         }
+     }
+-    // :301-352 — the const-input support checks; the ContentAttr
+-    // subview/broadcast rewrite bodies are the recorded gap — the
+-    // corpus Adds carry no const input, decline loudly
+-    if has_const_input {
+-        return None;
++    // :301-352 — the const-input support checks. The reference's
++    // getBaseContentNumElements resolves the ContentAttr down to its
++    // BASE content; the substrate's expand-folded consts carry the
++    // UNPADDED source window under `unpadded_content_bytes` (the
++    // subview the reference's subview-undo would take) — that window's
++    // element count is the base-content count for the folded class.
++    // For Add/Multiply/Subtract with baseContentNum != 1 the const's
++    // LAST transform must be a PadWithZero whose pads equal the
++    // expand's (the `pad_with_zero` marker expand_activation_channels
++    // stamps); for GroupConvolution the base content must be splat
++    // (isBaseContentSplat — the storage-width-aware byte check).
++    let is_group_conv = od.name == OpName::new("IE", "GroupConvolution");
++    let is_add_like = matches!(od.name.op.as_str(), "Add" | "Multiply" | "Subtract")
++        && od.name.dialect.as_str() == "IE";
++    let first_expand_pads = {
++        let e = ctx.op(expand_inputs[0]);
++        let pb = ctx
++            .get_attr(expand_inputs[0], "pads_begin")
++            .and_then(|a| a.as_int_array())
++            .unwrap_or_default();
++        let pe = ctx
++            .get_attr(expand_inputs[0], "pads_end")
++            .and_then(|a| a.as_int_array())
++            .unwrap_or_default();
++        let _ = e;
++        pb.iter().chain(pe.iter()).copied().collect::<Vec<i64>>()
++    };
++    for &c in &const_inputs {
++        // the base-content element count: the unpadded window when the
++        // const is an expand-folded one, else the const's own count
++        let (unpadded_bytes, base_num): (Option<Vec<u8>>, i64) =
++            match ctx.get_attr(c, "unpadded_content_bytes") {
++                Some(Attribute::Bytes(b)) => {
++                    let elem_bits = ctx.value(ctx.op(c).results[0]).ty.elem_type.bit_width() as i64;
++                    (Some(b.clone()), (b.len() as i64 * 8) / elem_bits.max(1))
++                }
++                _ => (
++                    None,
++                    ctx.value(ctx.op(c).results[0])
++                        .ty
++                        .shape
++                        .raw()
++                        .iter()
++                        .product(),
++                ),
++            };
++        if is_add_like && base_num != 1 {
++            // the last-transform PadWithZero check: the marker pads must
++            // equal the first expand input's pads
++            let marker = ctx
++                .get_attr(c, "pad_with_zero")
++                .and_then(|a| a.as_int_array());
++            match marker {
++                Some(pads) if pads == first_expand_pads => {}
++                _ => return None,
++            }
++        }
++        if is_group_conv {
++            // isBaseContentSplat — the base window is a single-value
++            // splat (the storage-width-aware byte check)
++            let splat = match &unpadded_bytes {
++                Some(b) => {
++                    let storage = crate::vpux::dialect::ie::storage_elem_of(ctx, c)
++                        .unwrap_or(ctx.value(ctx.op(c).results[0]).ty.elem_type);
++                    let w = ((storage.bit_width() as usize) + 7) / 8;
++                    b.len() >= w && b.chunks(w).all(|g| g == &b[..w])
++                }
++                None => false,
++            };
++            if !splat {
++                return None;
++            }
++        }
+     }
+     // :354-362 — onlyExpandOnDimC
+     let expanded_shape = ctx.value(od.operands[0]).ty.shape.raw().to_vec();
+@@ -330,6 +480,7 @@ fn expand_eltwise_init(ctx: &IrContext, op: OpId) -> Option<ExpandEltwiseMatch>
+     Some(ExpandEltwiseMatch {
+         expand_inputs,
+         non_expand_inputs,
++        const_inputs,
+         non_slice_outputs,
+         unexpanded_shape,
+         new_expanded_shape,
+@@ -377,6 +528,7 @@ fn expand_eltwise_rewrite(
+     let ExpandEltwiseMatch {
+         expand_inputs,
+         non_expand_inputs,
++        const_inputs,
+         non_slice_outputs: _,
+         unexpanded_shape,
+         new_expanded_shape,
+@@ -459,6 +611,82 @@ fn expand_eltwise_rewrite(
+             inner = rw.ctx.value(out).uses.first().map(|u| u.op);
+         }
+     }
++    // :565-592 — the const-input rewrites (Add/Multiply/Subtract arm):
++    // `contentAttr.transform().subview(0, unExpandedShape).reshape(
++    // newExpandedShape)` — undo the expand's pad (the subview back to
++    // the UNPADDED window) and reshape to the new expanded shape. The
++    // substrate's expand-folded consts carry the unpadded window under
++    // `unpadded_content_bytes`; the reshaped bytes follow the
++    // logical-index-preserving reshape over the two orders.
++    // (The GroupConvolution arm's broadcast forms stay the recorded
++    // gap — no corpus GroupConvolution enters this pattern with a
++    // const input.)
++    let is_add_like = matches!(rw.ctx.op(op).name.op.as_str(), "Add" | "Multiply" | "Subtract")
++        && rw.ctx.op(op).name.dialect.as_str() == "IE";
++    if is_add_like {
++        for (idx, &c) in const_inputs.iter().enumerate() {
++            let Some(Attribute::Bytes(unpadded)) = rw.ctx.get_attr(c, "unpadded_content_bytes")
++            else {
++                // a const without the expand-fold marker and with a
++                // base count of 1 (the init gate's splat/broadcast
++                // class): the reference's broadcast+reshape — not
++                // reached on this corpus, decline loudly
++                return Err(
++                    "AdjustInputShape: the const-input broadcast arm (:594-625) is not \
++                     translated — the corpus consts carry the expand-fold marker"
++                        .into(),
++                );
++            };
++            let cur_ty = rw.ctx.value(rw.ctx.op(c).results[0]).ty.clone();
++            // the unpadded (subview) shape: the pad marker's begin/end
++            // removed from the folded const's shape
++            let pads = rw
++                .ctx
++                .get_attr(c, "pad_with_zero")
++                .and_then(|a| a.as_int_array())
++                .unwrap_or_default();
++            let half = pads.len() / 2;
++            let unpadded_shape: Vec<i64> = cur_ty
++                .shape
++                .raw()
++                .iter()
++                .enumerate()
++                .map(|(d, &s)| {
++                    s - pads.get(d).copied().unwrap_or(0)
++                        - pads.get(half + d).copied().unwrap_or(0)
++                })
++                .collect();
++            let mut new_ty = cur_ty.clone();
++            new_ty.shape = Shape(new_expanded_shape.clone());
++            let reshaped = reshape_content_bytes(
++                &cur_ty.order,
++                &unpadded_shape,
++                &new_ty,
++                &unpadded,
++            )
++            .ok_or_else(|| {
++                format!(
++                    "AdjustInputShape: the const reshape {unpadded_shape:?} -> \
++                     {new_expanded_shape:?} is not element-size consistent"
++                )
++            })?;
++            let new = rw.create_before(
++                op,
++                OpName::new("const", "Declare"),
++                vec![],
++                vec![new_ty],
++            );
++            let base = rw.ctx.op(op).loc.clone().unwrap_or_default();
++            rw.ctx.op_mut(new).loc = Some(format!("{base}.const_in_{idx}"));
++            rw.ctx
++                .set_attr(new, "content_bytes", Attribute::Bytes(reshaped.clone()));
++            rw.ctx.set_attr(new, "content", Attribute::Bytes(reshaped));
++            crate::vpux::dialect::ie::propagate_storage_elem(rw.ctx, new, c);
++            let const_out = rw.ctx.op(c).results[0];
++            let new_out = rw.ctx.op(new).results[0];
++            replace_uses_where_owner_is(rw.ctx, const_out, new_out, op);
++        }
++    }
+     // :627-633 — checkAndCorrectGroupConv: no IE.GroupConvolution on
+     // the corpus (the recorded gap)
+     // :635-645 — the in-place result retype + the output chain
+@@ -615,11 +843,146 @@ impl RewritePattern for ExpandEltwiseRewriter {
+     }
+ }
+ 
++/// :1722-1903 `EltwiseShapeRewriter<IE::AddOp>` — the closing greedy
++/// sweep (maxIterations x20, :1926-1934). THE MILE-18 (B2) OWNER: the
++/// rope Add's [1,48,1,32] re-expression. SHAPE_OP_BEFORE_NCE —
++/// Eltwise(QuantizeCast)? -> ShapeCast/AffineReshape -> NCE: the
++/// ShapeCast is cloned onto each eltwise input and the eltwise is
++/// retyped to the SC's output shape (making the eltwise and the NCE
++/// op adjacent, avoiding the output spilling). SHAPE_OP_AFTER_NCE —
++/// the same-input inverse (move the shape op below); requires
++/// hasInputsFromSameOp, no corpus site (recorded).
++struct EltwiseShapeRewriter;
++
++impl RewritePattern for EltwiseShapeRewriter {
++    fn name(&self) -> &'static str {
++        "EltwiseShapeRewriter"
++    }
++    fn reference(&self) -> &'static str {
++        "dialect/IE/transforms/passes/adjust_input_shape.cpp:1722-1903"
++    }
++    fn root_op(&self) -> Option<OpName> {
++        Some(OpName::new("IE", "Add"))
++    }
++    fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
++        if rw.ctx.op(op).name != OpName::new("IE", "Add") {
++            return Ok(false);
++        }
++        let od = rw.ctx.op(op);
++        // :1741-1747 — two operands, no input/output padding
++        if od.operands.len() != 2 {
++            return Ok(false);
++        }
++        if rw.ctx.get_attr(op, "input_padding").is_some()
++            || rw.ctx.get_attr(op, "output_padding").is_some()
++        {
++            return Ok(false);
++        }
++        // :1752-1760 — the (no-corpus) QuantizeCast hop, then the first
++        // user must be the ShapeCast/AffineReshape
++        let result = od.results[0];
++        let mut current = op;
++        {
++            let users = rw.ctx.users(result);
++            if users.len() == 1 && rw.ctx.op(users[0]).name.op == "QuantizeCast" {
++                current = users[0];
++            }
++        }
++        let users = rw.ctx.users(rw.ctx.op(current).results[0]);
++        let Some(&shape_op) = users.first() else {
++            return Ok(false);
++        };
++        let shape_name = rw.ctx.op(shape_op).name.op.as_str();
++        if shape_name != "ShapeCast" && shape_name != "AffineReshape" {
++            return Ok(false);
++        }
++        // :1761-1774 — every user of the shape op must be NCE-supported
++        // (and the eltwise single-branch, and the eltwise's output
++        // channel alignment holds at the shape op's result shape)
++        let input_op1 = rw.ctx.defining_op(od.operands[0]);
++        let input_op2 = rw.ctx.defining_op(od.operands[1]);
++        let has_inputs_from_same_op =
++            input_op1.is_some() && input_op1 == input_op2;
++        let has_shape_op_before = input_op1
++            .map(|p| {
++                matches!(rw.ctx.op(p).name.op.as_str(), "ShapeCast" | "AffineReshape")
++            })
++            .unwrap_or(false);
++        let shape_out = rw.ctx.op(shape_op).results[0];
++        let shape_out_shape = rw.ctx.value(shape_out).ty.shape.raw().to_vec();
++        let output_aligned = shape_out_shape.get(1).copied().unwrap_or(1) % 16 == 0;
++        let shape_users = rw.ctx.users(shape_out);
++        let all_ok = !shape_users.is_empty()
++            && shape_users.iter().all(|&u| {
++                crate::vpux::dialect::layout_info::nce::is_supported(rw.ctx, u)
++                    .map(|ok| {
++                        ok && (!has_inputs_from_same_op || has_shape_op_before)
++                            && !crate::vpux::passes::move_permute_post_eltwise::has_multi_branches(
++                                rw.ctx, Some(op),
++                            )
++                    })
++                    .unwrap_or(false)
++            })
++            && output_aligned;
++        if !all_ok {
++            return Ok(false);
++        }
++        // :1808-1821 — the no-broadcast gate (the SHAPE_OP_AFTER_NCE
++        // arm needs hasInputsFromSameOp — no corpus site, recorded)
++        let out_shape = rw.ctx.value(result).ty.shape.raw().to_vec();
++        for &input in &od.operands {
++            if rw.ctx.value(input).ty.shape.raw().to_vec() != out_shape {
++                return Ok(false);
++            }
++        }
++        // :1826-1843 — clone the shape op onto each input
++        let shape_in = rw.ctx.op(shape_op).operands[0];
++        let add_operands = od.operands.clone();
++        let mut new_inputs: Vec<ValueId> = Vec::new();
++        for (idx, &input) in add_operands.iter().enumerate() {
++            let cloned = crate::vpux::ir::create_op_at(
++                rw.ctx,
++                rw.ctx.op(shape_op).name.clone(),
++                vec![input],
++                vec![change_shape(&rw.ctx.value(input).ty.clone(), &shape_out_shape)],
++                Some(format!(
++                    "{}.in{idx}",
++                    rw.ctx.op(shape_op).loc.clone().unwrap_or_default()
++                )),
++                crate::vpux::ir::InsertPos::Before(op),
++            );
++            for (k, v) in rw.ctx.op(shape_op).attrs.clone() {
++                rw.ctx.set_attr(cloned, &k, v);
++            }
++            let _ = shape_in;
++            new_inputs.push(rw.ctx.op(cloned).results[0]);
++        }
++        // :1845-1852 — the retyped eltwise ("shape_in")
++        let mut new_ty = rw.ctx.value(result).ty.clone();
++        new_ty.shape = Shape(shape_out_shape);
++        let new_add = crate::vpux::ir::create_op_at(
++            rw.ctx,
++            OpName::new("IE", "Add"),
++            new_inputs,
++            vec![new_ty],
++            Some(crate::vpux::dialect::ie::take_op_loc(rw.ctx, op, "shape_in")),
++            crate::vpux::ir::InsertPos::Before(op),
++        );
++        for (k, v) in rw.ctx.op(op).attrs.clone() {
++            rw.ctx.set_attr(new_add, &k, v);
++        }
++        // :1853-1860 — replaceAllUsesWith(origShapeOp result, new output)
++        let new_out = rw.ctx.op(new_add).results[0];
++        rw.ctx.replace_all_uses_with(shape_out, new_out);
++        Ok(true)
++    }
++}
++
+ /// :1906-1936 `AdjustInputShapePass::safeRunOnFunc` — the
+ /// collectOpsAndApplyPatterns run over the three eltwise rewriters
+-/// (the remaining registrations are the recorded scoped gaps; the
+-/// closing EltwiseShapeRewriter greedy sweep adds no op on the corpus
+-/// — the 438->439 diff).
++/// (the remaining registrations are the recorded scoped gaps) + the
++/// closing EltwiseShapeRewriter greedy sweep (maxIterations x20 — the
++/// mile-18 (B2) owner, the rope Add's [1,48,1,32] re-expression).
+ pub struct AdjustInputShapePass;
+ 
+ impl Pass for AdjustInputShapePass {
+@@ -645,6 +1008,13 @@ impl Pass for AdjustInputShapePass {
+                 pass: "IE.adjust-input-shape",
+                 message: e,
+             })?;
++            // :1925-1934 — the x20 greedy tail
++            let mut tail = PatternSet::new();
++            tail.add(Box::new(EltwiseShapeRewriter));
++            drivers::apply_patterns_greedily(module, body, tail, 200).map_err(|e| PassError {
++                pass: "IE.adjust-input-shape",
++                message: e,
++            })?;
+         }
+         Ok(())
+     }
+@@ -823,4 +1193,120 @@ mod tests {
+             .count();
+         assert_eq!(adds, 3, "no rewrite without expand inputs");
+     }
++
++    /// MILE-18 (B2): EltwiseShapeRewriter's SHAPE_OP_BEFORE_NCE arm —
++    /// Add -> ShapeCast -> (NCE) GroupConvolution: the ShapeCast is
++    /// cloned onto both Add inputs and the Add is retyped to the SC's
++    /// output shape (the rope Add's [1,48,1,32] re-expression, pinned
++    /// against probe-ds18-ais-after.ir).
++    #[test]
++    fn eltwise_shape_rewriter_pushes_the_shapecast_through_the_add() {
++        let mut ctx = IrContext::default();
++        let body = body_of(&mut ctx);
++        {
++            let mut b = OpBuilder::new(&mut ctx);
++            // two distinct PC producers (the no-same-input form)
++            let p0 = b.create(
++                OpName::new("IE", "PermuteCast"),
++                vec![],
++                vec![f16(vec![1, 128, 12, 1], DimsOrder::NHWC)],
++                body,
++            );
++            let p1 = b.create(
++                OpName::new("IE", "PermuteCast"),
++                vec![],
++                vec![f16(vec![1, 128, 12, 1], DimsOrder::NHWC)],
++                body,
++            );
++            let (v0, v1) = (b.ctx().op(p0).results[0], b.ctx().op(p1).results[0]);
++            let add = b.create(
++                OpName::new("IE", "Add"),
++                vec![v0, v1],
++                vec![f16(vec![1, 128, 12, 1], DimsOrder::NHWC)],
++                body,
++            );
++            b.ctx()
++                .set_attr(add, "auto_broadcast", Attribute::Opaque("numpy".into()));
++            let add_out = b.ctx().op(add).results[0];
++            let sc = b.create(
++                OpName::new("IE", "ShapeCast"),
++                vec![add_out],
++                vec![f16(vec![1, 48, 1, 32], DimsOrder::NHWC)],
++                body,
++            );
++            b.ctx()
++                .set_attr(sc, "shape", Attribute::IntArray(vec![1, 48, 1, 32]));
++            let sc_out = b.ctx().op(sc).results[0];
++            // the NCE user: a 1x1 stride-1 depthwise GroupConvolution
++            // with a splat filter
++            let w = b.create(
++                OpName::new("const", "Declare"),
++                vec![],
++                vec![f16(vec![48, 1, 1, 1], DimsOrder::NHWC)],
++                body,
++            );
++            b.ctx().set_attr(
++                w,
++                "content_bytes",
++                Attribute::Bytes(vec![0u8; 48 * 2]),
++            );
++            let wv = b.ctx().op(w).results[0];
++            let gc = b.create(
++                OpName::new("IE", "GroupConvolution"),
++                vec![sc_out, wv],
++                vec![f16(vec![1, 48, 1, 32], DimsOrder::NHWC)],
++                body,
++            );
++            for (k, v) in [
++                ("strides", Attribute::IntArray(vec![1, 1])),
++                ("dilations", Attribute::IntArray(vec![1, 1])),
++                ("pads_begin", Attribute::IntArray(vec![0, 0])),
++                ("pads_end", Attribute::IntArray(vec![0, 0])),
++                ("groups", Attribute::Int { value: 48, width: 64 }),
++            ] {
++                b.ctx().set_attr(gc, k, v);
++            }
++            let gc_out = b.ctx().op(gc).results[0];
++            let _ret = b.create(OpName::new("func", "return"), vec![gc_out], vec![], body);
++        }
++        let add = ctx
++            .walk_block(body)
++            .into_iter()
++            .find(|&o| ctx.op(o).name.op == "Add")
++            .unwrap();
++        let mut rw = PatternRewriter::new(&mut ctx);
++        let fired = EltwiseShapeRewriter
++            .match_and_rewrite(add, &mut rw)
++            .unwrap();
++        assert!(fired);
++        // the NEW "shape_in" Add is typed [1,48,1,32] and reads the two
++        // cloned SCs; the GC reads it directly (the original Add and
++        // the original SC are dead)
++        let new_add = ctx
++            .walk_block(body)
++            .into_iter()
++            .find(|&o| {
++                ctx.op(o).name.op == "Add"
++                    && ctx.op(o).loc.as_deref().map(|l| l.ends_with("shape_in")) == Some(true)
++            })
++            .expect("the shape_in Add");
++        let add_ty = ctx.value(ctx.op(new_add).results[0]).ty.shape.raw().to_vec();
++        assert_eq!(add_ty, vec![1, 48, 1, 32]);
++        let add_operands = ctx.op(new_add).operands.clone();
++        for &operand in &add_operands {
++            let def = ctx.defining_op(operand).unwrap();
++            assert_eq!(ctx.op(def).name.op, "ShapeCast");
++            assert_eq!(
++                ctx.value(operand).ty.shape.raw().to_vec(),
++                vec![1, 48, 1, 32]
++            );
++        }
++        let gc = ctx
++            .walk_block(body)
++            .into_iter()
++            .find(|&o| ctx.op(o).name.op == "GroupConvolution")
++            .unwrap();
++        let gc_in = ctx.defining_op(ctx.op(gc).operands[0]).unwrap();
++        assert_eq!(gc_in, new_add, "the GC reads the retyped Add directly");
++    }
+ }
+diff --git a/src/vpux/passes/expand_activation_channels.rs b/src/vpux/passes/expand_activation_channels.rs
+index eef63d1..d9cafa7 100644
+--- a/src/vpux/passes/expand_activation_channels.rs
++++ b/src/vpux/passes/expand_activation_channels.rs
+@@ -389,6 +389,32 @@ pub fn create_or_fold_expand(
+             // convert); the element stride and the propagated storage
+             // attr follow it.
+             let storage_elem = crate::vpux::dialect::ie::storage_elem_of(rw.ctx, def);
++            // MILE-18 (B1): a folded const can carry a STALE storage_elem
++            // stamp — the byte window already materialized at the FINAL
++            // element width (512 B under a [1,1,1,256]f16 type with an
++            // F32 stamp) while the moveBuffer stamp survived the fold
++            // chain. The reference never hits this (its ContentAttr
++            // chains stay symbolic; ExpandOp::fold pads at
++            // getStorageElemType). The honest substrate equivalent:
++            // validate the stamp against the byte count
++            // (numel x storage width == bytes.len()) and fall back to
++            // the DECLARED width when inconsistent — the QKV bias
++            // consts' own form (the reference's base content is bf16,
++            // 2 B/elem, 512 B — dump-pinned).
++            let const_byte_len = ["content_bytes", "content"]
++                .iter()
++                .find_map(|k| match rw.ctx.get_attr(def, k) {
++                    Some(Attribute::Bytes(b)) => Some(b.len()),
++                    _ => None,
++                });
++            let numel: i64 = in_ty.shape.raw().iter().product();
++            let storage_elem = storage_elem.filter(|e| {
++                let w = ((e.bit_width() as i64) + 7) / 8;
++                match const_byte_len {
++                    Some(n) => w > 0 && numel * w == n as i64,
++                    None => false,
++                }
++            });
+             let expand_ty = match storage_elem {
+                 Some(e) => {
+                     let mut t = in_ty.clone();
+@@ -398,7 +424,8 @@ pub fn create_or_fold_expand(
+                 None => in_ty.clone(),
+             };
+             if let Some(Attribute::Bytes(b)) = rw.ctx.get_attr(def, "content_bytes") {
+-                if let Some(padded) = expand_content_bytes(&expand_ty, &pads_begin, &pads_end, b) {
++                let b = b.clone();
++                if let Some(padded) = expand_content_bytes(&expand_ty, &pads_begin, &pads_end, &b) {
+                     let new = rw.create_before(
+                         anchor,
+                         OpName::new("const", "Declare"),
+@@ -416,10 +443,40 @@ pub fn create_or_fold_expand(
+                         rw.ctx
+                             .set_attr(new, "storage_elem", Attribute::Str(e.name().to_string()));
+                     }
++                    // MILE-18 (B1): the reference keeps the folded expand
++                    // SYMBOLIC — #const.PadWithZero<[pb], [pe]> as the
++                    // LAST transform over the base content (expand.cpp
++                    // :70-78). adjust-input-shape's const-input arm
++                    // (:301-352) gates on exactly that last-transform
++                    // form and its rewrite (:583-587) undoes the pad
++                    // (subview) before reshaping. The substrate
++                    // materializes the pad eagerly, so the marker rides
++                    // as attrs: the pad itself + the UNPADDED source
++                    // window (the subview the reference would take).
++                    rw.ctx.set_attr(
++                        new,
++                        "pad_with_zero",
++                        Attribute::IntArray(
++                            pads_begin.iter().chain(pads_end.iter()).copied().collect(),
++                        ),
++                    );
++                    rw.ctx
++                        .set_attr(new, "unpadded_content_bytes", Attribute::Bytes(b.clone()));
+                     return rw.ctx.op(new).results[0];
+                 }
++                if std::env::var("ZEOLITE_DSIE_EAC_AUDIT").is_ok() {
++                    eprintln!(
++                        "EAC_AUDIT: expand-decline cb loc={loc} def_loc={} in_ty={:?} \
++                         storage={:?} bytes={} pads_begin={pads_begin:?} pads_end={pads_end:?}",
++                        rw.ctx.op(def).loc.clone().unwrap_or_default(),
++                        in_ty.shape.raw(),
++                        storage_elem,
++                        b.len(),
++                    );
++                }
+             } else if let Some(Attribute::Bytes(b)) = rw.ctx.get_attr(def, "content") {
+-                if let Some(padded) = expand_content_bytes(&expand_ty, &pads_begin, &pads_end, b) {
++                let b = b.clone();
++                if let Some(padded) = expand_content_bytes(&expand_ty, &pads_begin, &pads_end, &b) {
+                     let new = rw.create_before(
+                         anchor,
+                         OpName::new("const", "Declare"),
+@@ -434,6 +491,15 @@ pub fn create_or_fold_expand(
+                         rw.ctx
+                             .set_attr(new, "storage_elem", Attribute::Str(e.name().to_string()));
+                     }
++                    rw.ctx.set_attr(
++                        new,
++                        "pad_with_zero",
++                        Attribute::IntArray(
++                            pads_begin.iter().chain(pads_end.iter()).copied().collect(),
++                        ),
++                    );
++                    rw.ctx
++                        .set_attr(new, "unpadded_content_bytes", Attribute::Bytes(b.clone()));
+                     return rw.ctx.op(new).results[0];
+                 }
+             }
+diff --git a/src/vpux/passes/move_permute_post_eltwise.rs b/src/vpux/passes/move_permute_post_eltwise.rs
+index f67d78c..2a98024 100644
+--- a/src/vpux/passes/move_permute_post_eltwise.rs
++++ b/src/vpux/passes/move_permute_post_eltwise.rs
+@@ -185,9 +185,23 @@ fn get_permutes_to_move(permutes: &[Option<OpId>]) -> Vec<OpId> {
+ }
+ 
+ /// :188-190 `isSplatConstant` — the const's content is a splat. The
+-/// substrate's const byte windows: a splat when every element byte
+-/// group is equal (the corpus weight consts are dense; the gate exists
+-/// for the GroupConv 1x1 weights form).
++/// reference resolves `ContentAttr::isSplat()` via
++/// `inferFinalTypeAndSplat` (content.cpp:625-643): the BASE buffer's
++/// splatness — checked at the base content's element width, byte-wise
++/// (SplatnessCache::detectSplatManually over the DenseResource blob) —
++/// propagated through the transformation chain, where every transform
++/// the folded-const waves produce PRESERVES splatness (ReorderAttr,
++/// BroadcastAttr, CastElemTypeAttr, AffineReshapeAttr all return
++/// `inputIsSplat` from inferOutputSplat). The substrate's folded consts
++/// carry the raw byte window in `content_bytes` at the SOURCE element
++/// width (`storage_elem`; the moveBuffer model, ie.rs:756-771) with the
++/// declared type already re-typed — so the splat check runs at the
++/// STORAGE width, not the declared width. Checking at the declared
++/// width read the f32 window as 2-byte groups (alternating halfwords
++/// of one f32 scale) and declined every re-typed splat const — the
++/// mile-18 28-class root: our 207 never fired on the scale_query
++/// GroupConvolution (verifyGroupConv's all-of-splat gate), so the qk
++/// chain never got the reference's dim-major re-expression.
+ fn is_splat_constant(ctx: &IrContext, op: OpId) -> bool {
+     if ctx.op(op).name != OpName::new("const", "Declare") {
+         return false;
+@@ -201,10 +215,11 @@ fn is_splat_constant(ctx: &IrContext, op: OpId) -> bool {
+     if b.is_empty() {
+         return true;
+     }
+-    // the storage element width (bytes per element) — all element
+-    // groups must be byte-equal
+-    let elem_bits = ctx.value(ctx.op(op).results[0]).ty.elem_type.bit_width() as usize;
+-    let elem_bytes = elem_bits.div_ceil(8).max(1);
++    // the splat-check element width: the storage element the bytes are
++    // actually stored in (the base content's width), else the declared
++    let storage = crate::vpux::dialect::ie::storage_elem_of(ctx, op)
++        .unwrap_or(ctx.value(ctx.op(op).results[0]).ty.elem_type);
++    let elem_bytes = (storage.bit_width() as usize).div_ceil(8).max(1);
+     if b.len() < elem_bytes {
+         return true;
+     }
+@@ -323,12 +338,51 @@ impl EltwiseKind {
+             // verifyGroupConv (:883-896): the eltwise form AND every
+             // weight/bias operand (1..) a splat const
+             EltwiseKind::GroupConvolution => {
+-                is_eltwise_group_convolution(ctx, op)
+-                    && (1..ctx.op(op).operands.len()).all(|i| {
+-                        ctx.defining_op(ctx.op(op).operands[i])
+-                            .map(|d| is_splat_constant(ctx, d))
+-                            .unwrap_or(false)
+-                    })
++                let eltwise_form = is_eltwise_group_convolution(ctx, op);
++                let splat = (1..ctx.op(op).operands.len()).all(|i| {
++                    ctx.defining_op(ctx.op(op).operands[i])
++                        .map(|d| is_splat_constant(ctx, d))
++                        .unwrap_or(false)
++                });
++                if std::env::var("ZEOLITE_DSIE_MPE_AUDIT").is_ok() && !(eltwise_form && splat) {
++                    let why = if !eltwise_form {
++                        "not-eltwise-form"
++                    } else {
++                        "weights-not-splat"
++                    };
++                    let w_detail: Vec<String> = (1..ctx.op(op).operands.len())
++                        .map(|i| {
++                            match ctx.defining_op(ctx.op(op).operands[i]) {
++                                Some(d) => {
++                                    let keys: Vec<&str> =
++                                        ctx.op(d).attrs.keys().map(|k| k.as_str()).collect();
++                                    let bytes = match ctx.op(d).attrs.get("content_bytes") {
++                                        Some(Attribute::Bytes(b)) => {
++                                            format!(" bytes={:?}", &b[..b.len().min(16)])
++                                        }
++                                        _ => String::new(),
++                                    };
++                                    format!(
++                                        "{}{} ty={} keys={:?}{}",
++                                        ctx.op(d).name.to_string(),
++                                        ctx.op(d).loc.clone().unwrap_or_default(),
++                                        format!("{:?}", ctx.value(ctx.op(op).operands[i]).ty.shape.raw()),
++                                        keys,
++                                        bytes
++                                    )
++                                }
++                                None => "no-defining-op".into(),
++                            }
++                        })
++                        .collect();
++                    eprintln!(
++                        "MPE_AUDIT:   GC-VERIFY-DECLINE {} {} ({why}) weights=[{}]",
++                        ctx.op(op).loc.clone().unwrap_or_default(),
++                        format!("{:?}", ctx.value(ctx.op(op).results[0]).ty.shape.raw()),
++                        w_detail.join("; "),
++                    );
++                }
++                eltwise_form && splat
+             }
+             EltwiseKind::AvgPool => is_eltwise_pooling(ctx, op),
+         }
+@@ -364,6 +418,12 @@ impl RewritePattern for PermuteEltwiseRewriter {
+         // :251-254 — an f32 eltwise is not an NCE target
+         let result = rw.ctx.op(op).results[0];
+         if rw.ctx.value(result).ty.elem_type == crate::vpux::ir::types::ElemType::F32 {
++            if std::env::var("ZEOLITE_DSIE_MPE_AUDIT").is_ok() {
++                eprintln!(
++                    "MPE_AUDIT:   DECLINE-f32 {}",
++                    rw.ctx.op(op).loc.clone().unwrap_or_default()
++                );
++            }
+             return Ok(false);
+         }
+         // :256-262 — every input must be dominated by a permute
+@@ -372,9 +432,22 @@ impl RewritePattern for PermuteEltwiseRewriter {
+             .map(|i| get_eltwise_input_permute(rw.ctx, rw.ctx.op(op).operands[i]))
+             .collect();
+         if !input_permutes.iter().all(|p| p.is_some()) {
++            if std::env::var("ZEOLITE_DSIE_MPE_AUDIT").is_ok() {
++                eprintln!(
++                    "MPE_AUDIT:   DECLINE-no-input-permute {} inputs={:?}",
++                    rw.ctx.op(op).loc.clone().unwrap_or_default(),
++                    input_permutes
++                );
++            }
+             return Ok(false);
+         }
+         if !is_beneficial_to_move_permute(rw.ctx, op) {
++            if std::env::var("ZEOLITE_DSIE_MPE_AUDIT").is_ok() {
++                eprintln!(
++                    "MPE_AUDIT:   DECLINE-not-beneficial {}",
++                    rw.ctx.op(op).loc.clone().unwrap_or_default()
++                );
++            }
+             return Ok(false);
+         }
+         // :268-301 — the permute input types/layouts/mem_perms
+@@ -456,24 +529,39 @@ impl RewritePattern for PermuteEltwiseRewriter {
+ 
+         // :348-383 `patternCanBeConverted`
+         {
++            let audit_decline = |why: &str| {
++                if std::env::var("ZEOLITE_DSIE_MPE_AUDIT").is_ok() {
++                    eprintln!(
++                        "MPE_AUDIT:   DECLINE-canBeConverted-{} {}",
++                        why,
++                        rw.ctx.op(op).loc.clone().unwrap_or_default()
++                    );
++                }
++            };
+             if eltwise_input_shape != eltwise_output_shape {
++                audit_decline("shape");
+                 return Ok(false);
+             }
+             let first = permute_input_layouts[0];
+             if !permute_input_layouts.iter().all(|l| *l == first) {
++                audit_decline("permute-input-layouts");
+                 return Ok(false);
+             }
+             if eltwise_input_layout != DimsOrder::NHWC {
++                audit_decline("eltwise-layout");
+                 return Ok(false);
+             }
+             if eltwise_output_layout != eltwise_input_layout {
++                audit_decline("eltwise-out-layout");
+                 return Ok(false);
+             }
+             let first_mp = permute_mem_perm_layouts[0];
+             if !permute_mem_perm_layouts.iter().all(|m| *m == first_mp) {
++                audit_decline("mem-perms");
+                 return Ok(false);
+             }
+             if is_permute_elem_type_equals.iter().any(|&e| !e) {
++                audit_decline("elem-type");
+                 return Ok(false);
+             }
+             // :371-381 — a multi-consumer output with a ShapeCast
+@@ -483,6 +571,7 @@ impl RewritePattern for PermuteEltwiseRewriter {
+                 .iter()
+                 .any(|&u| rw.ctx.op(u).name.op == "ShapeCast");
+             if out_users.len() > 1 && has_shape_cast_consumer {
++                audit_decline("out-sc-consumer");
+                 return Ok(false);
+             }
+         }
+@@ -1681,4 +1770,44 @@ mod tests {
+         let def = ctx.defining_op(in0).unwrap();
+         assert_eq!(ctx.op(def).name.op, "MemPermute");
+     }
++
++    /// MILE-18: `isSplatConstant` resolves through the folded-cast
++    /// STORAGE element (content.cpp:625-643 inferFinalTypeAndSplat —
++    /// the base buffer's splatness at the BASE width, propagated; the
++    /// substrate's moveBuffer consts carry f32-source bytes under an
++    /// f16 type). A [12,1,1,1]f16-typed const whose 48-byte window is
++    /// a 4-byte splat IS a splat — the declared-width check read the
++    /// alternating f16 halfwords and declined (the 28-class root: the
++    /// GroupConvolution arm of 207 never fired).
++    #[test]
++    fn is_splat_constant_resolves_the_storage_element() {
++        let mut ctx = IrContext::default();
++        let body = build_func(&mut ctx);
++        let w;
++        {
++            let mut b = OpBuilder::new(&mut ctx);
++            w = b.create(
++                OpName::new("const", "Declare"),
++                vec![],
++                vec![f16(vec![12, 1, 1, 1], DimsOrder::NCHW)],
++                body,
++            );
++        }
++        let _ = body;
++        // the 1/sqrt(128) f32 scale, 12 x 4 bytes — the dump-pinned form
++        let scale = 0.088388346f32;
++        ctx.set_attr(
++            w,
++            "content_bytes",
++            Attribute::Bytes(
++                (0..12).flat_map(|_| scale.to_le_bytes()).collect::<Vec<u8>>(),
++            ),
++        );
++        ctx.set_attr(w, "storage_elem", Attribute::Str("f32".into()));
++        assert!(is_splat_constant(&ctx, w));
++        // without the stamp the declared f16 width governs: the same
++        // bytes are alternating halfwords — NOT a splat
++        ctx.set_attr(w, "storage_elem", Attribute::Str("f16".into()));
++        assert!(!is_splat_constant(&ctx, w));
++    }
+ }

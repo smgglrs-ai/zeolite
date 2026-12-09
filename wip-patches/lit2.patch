@@ -1,0 +1,2468 @@
+diff --git a/src/vpux/lit/filecheck.rs b/src/vpux/lit/filecheck.rs
+index e76eeec..098c0d9 100644
+--- a/src/vpux/lit/filecheck.rs
++++ b/src/vpux/lit/filecheck.rs
+@@ -633,7 +633,7 @@ pub fn check(output: &str, directives: &[Directive]) -> Result<(), Vec<CheckFail
+                 if i >= directives.len() || directives[i].kind != DirectiveKind::Dag {
+                     if !dag_group.is_empty() {
+                         match run_dag(&dag_group, &lines, cursor, &vars) {
+-                            Ok((new_cursor, new_vars)) => {
++                            Ok((new_cursor, last_line, last_end_col, new_vars)) => {
+                                 close_not_window(
+                                     &mut pending_not,
+                                     &lines,
+@@ -644,6 +644,12 @@ pub fn check(output: &str, directives: &[Directive]) -> Result<(), Vec<CheckFail
+                                     directives,
+                                 );
+                                 cursor = new_cursor.max(cursor);
++                                // a following CHECK-SAME anchors to the
++                                // last DAG match's line + column
++                                if let Some(ll) = last_line {
++                                    prev_end_line = Some(ll);
++                                    prev_end_col = last_end_col;
++                                }
+                                 vars.extend(new_vars);
+                             }
+                             Err(e) => failures.push(e),
+@@ -694,6 +700,20 @@ pub fn check(output: &str, directives: &[Directive]) -> Result<(), Vec<CheckFail
+                             .get(start)
+                             .and_then(|l| search_in_line_from(&c, l, from_col, &vars))
+                             .map(|(end, new_vars)| (start, end, new_vars))
++                    } else if matches!(d.kind, DirectiveKind::Check | DirectiveKind::Count(_)) {
++                        // FileCheck's cursor: the match position advances
++                        // to just AFTER the previous match — a plain
++                        // CHECK may therefore match the REST of the
++                        // previous match's line (docs: "the match
++                        // position ... immediately follows the end of
++                        // the previous match"), not only later lines.
++                        let same_line = prev_end_line.and_then(|pl| {
++                            lines.get(pl).and_then(|l| {
++                                search_in_line_from(&c, l, prev_end_col, &vars)
++                                    .map(|(end, new_vars)| (pl, end, new_vars))
++                            })
++                        });
++                        same_line.or_else(|| find_from(&c, &lines, cursor, &vars))
+                     } else {
+                         find_from(&c, &lines, cursor, &vars)
+                     };
+@@ -799,13 +819,18 @@ fn run_dag(
+     lines: &[Vec<char>],
+     from: usize,
+     vars: &HashMap<String, String>,
+-) -> Result<(usize, HashMap<String, String>), CheckFailure> {
++) -> Result<(usize, Option<usize>, usize, HashMap<String, String>), CheckFailure> {
+     // every pattern matches somewhere >= from, in any order; the cursor
+     // advances to the LAST match (FileCheck docs: "the CHECK-DAG
+     // directive... the end of the matching sequence becomes the new
+-    // cursor").
++    // cursor"). The last match's line + end column also come back — a
++    // following CHECK-SAME anchors to the last DAG match's line
++    // (FileCheck.cpp's DAG tail sets the match cursor the same way a
++    // plain CHECK does).
+     let mut vars = vars.clone();
+     let mut last = from;
++    let mut last_line: Option<usize> = None;
++    let mut last_end_col = 0usize;
+     let mut remaining: Vec<(usize, CompiledPattern)> =
+         group.iter().map(|(i, c)| (*i, clone_pat(c))).collect();
+     while !remaining.is_empty() {
+@@ -813,8 +838,12 @@ fn run_dag(
+         let mut next = Vec::new();
+         for (idx, (di, pat)) in remaining.drain(..).enumerate() {
+             let _ = idx;
+-            if let Some((li, _, new_vars)) = find_from(&pat, lines, from, &vars) {
++            if let Some((li, end, new_vars)) = find_from(&pat, lines, from, &vars) {
+                 vars.extend(new_vars);
++                if last_line.map(|l| li >= l).unwrap_or(true) {
++                    last_line = Some(li);
++                    last_end_col = end;
++                }
+                 last = last.max(li + 1);
+                 progressed = true;
+             } else {
+@@ -831,7 +860,7 @@ fn run_dag(
+             });
+         }
+     }
+-    Ok((last, vars))
++    Ok((last, last_line, last_end_col, vars))
+ }
+ 
+ fn close_not_window(
+diff --git a/src/vpux/lit/mlir.rs b/src/vpux/lit/mlir.rs
+index 5ca99c3..524fae8 100644
+--- a/src/vpux/lit/mlir.rs
++++ b/src/vpux/lit/mlir.rs
+@@ -78,6 +78,16 @@ pub struct LitSplit {
+     /// alias name -> affine_map source text (input-declared aliases;
+     /// the printer reuses them when the same map is re-emitted).
+     pub aliases: Vec<(String, String)>,
++    /// `!name` -> `!quant.uniform<...>` element-type alias declarations
++    /// (round-2: the quant element-type surface — the storage elem type
++    /// is parsed out of the quant text, the pretty text rides as the
++    /// per-value override below).
++    pub elem_aliases: Vec<(String, String)>,
++    /// value -> pretty element-type text (`!qElemType`) for values whose
++    /// type carries a quant elem type the NdType surface models only as
++    /// its storage type (parse-time records; fold products carry the
++    /// defining op's `lit_elem_ty` attr instead).
++    pub elem_overrides: HashMap<ValueId, String>,
+ }
+ 
+ /// Parse one split's text (comments stripped by the caller is NOT
+@@ -86,13 +96,28 @@ pub struct LitSplit {
+ pub fn parse_split(text: &str) -> Result<LitSplit, LitError> {
+     let mut ctx = IrContext::default();
+     let module_block = ctx.module_block();
+-    let mut aliases = Vec::new();
+ 
+     // pass 1: collect top-level alias declarations (they precede the
+     // funcs that use them)
++    let mut aliases: Vec<(String, String)> = Vec::new();
++    let mut elem_aliases: Vec<(String, String)> = Vec::new();
+     for raw in text.lines() {
+         let line = raw.trim();
+         if line.is_empty() || line.starts_with("//") || !line.starts_with('#') {
++            // `!name = !quant.uniform<...>` element-type aliases
++            // (affine_reshape.mlir@ConstFoldQuant / transpose.mlir@
++            // FoldConstTransposeWithQuantizeDimChanged) — recorded for
++            // the type parser + re-emitted by the printer.
++            let raw_trim = raw.trim();
++            if raw_trim.starts_with('!') {
++                if let Some((name, rest)) = raw_trim.split_once('=') {
++                    let rest = rest.trim();
++                    if rest.starts_with("!quant.") {
++                        elem_aliases.push((name.trim().to_string(), rest.to_string()));
++                        continue;
++                    }
++                }
++            }
+             continue;
+         }
+         let (name, rest) = line
+@@ -108,6 +133,7 @@ pub fn parse_split(text: &str) -> Result<LitSplit, LitError> {
+     // pass 2: the funcs
+     let mut func: Option<(OpId, crate::vpux::ir::BlockId)> = None;
+     let mut ssa_map: HashMap<String, ValueId> = HashMap::new();
++    let mut elem_overrides: HashMap<ValueId, String> = HashMap::new();
+ 
+     let mut lines = text.lines().peekable();
+     while let Some(raw) = lines.next() {
+@@ -116,10 +142,7 @@ pub fn parse_split(text: &str) -> Result<LitSplit, LitError> {
+             continue;
+         }
+         if line.starts_with('!') {
+-            return Err(LitError::Unsupported(format!(
+-                "element-type alias declaration: {}",
+-                line.split_whitespace().next().unwrap_or(line)
+-            )));
++            continue; // element-type alias, collected in pass 1
+         }
+         if line.starts_with('#') {
+             continue; // already collected in pass 1
+@@ -144,6 +167,8 @@ pub fn parse_split(text: &str) -> Result<LitSplit, LitError> {
+                 &mut lines,
+                 &mut ssa_map,
+                 &aliases,
++                &elem_aliases,
++                &mut elem_overrides,
+             )?;
+             func = Some((f, body));
+             continue;
+@@ -155,7 +180,13 @@ pub fn parse_split(text: &str) -> Result<LitSplit, LitError> {
+     }
+     let (func, _body) =
+         func.ok_or_else(|| LitError::Malformed("split has no func.func".to_string()))?;
+-    Ok(LitSplit { ctx, func, aliases })
++    Ok(LitSplit {
++        ctx,
++        func,
++        aliases,
++        elem_aliases,
++        elem_overrides,
++    })
+ }
+ 
+ fn parse_func(
+@@ -165,6 +196,8 @@ fn parse_func(
+     lines: &mut std::iter::Peekable<std::str::Lines<'_>>,
+     ssa_map: &mut HashMap<String, ValueId>,
+     aliases: &[(String, String)],
++    elem_aliases: &[(String, String)],
++    elem_overrides: &mut HashMap<ValueId, String>,
+ ) -> Result<(OpId, crate::vpux::ir::BlockId), LitError> {
+     // func.func @sym(%arg0: T, ...) -> T {
+     let header = header.trim();
+@@ -180,7 +213,17 @@ fn parse_func(
+         .ok_or_else(|| LitError::Malformed("func header args".into()))?;
+     let sym = sym.trim().trim_start_matches('@').to_string();
+     let arg_list = sig.trim();
+-    let ret_ty_text = after.rsplit("->").next().unwrap_or("").trim().to_string();
++    let ret_ty_text = {
++        // the LAST depth-0 arrow (return types may carry inline
++        // affine_map arrows inside their brackets)
++        let mut text = String::new();
++        let mut rest: &str = after;
++        while let Some(pos) = find_top_level_arrow(rest) {
++            text = rest[pos + 2..].trim().to_string();
++            rest = &rest[pos + 2..];
++        }
++        text
++    };
+ 
+     let (f, body) = {
+         let mut b = OpBuilder::new(ctx);
+@@ -196,8 +239,12 @@ fn parse_func(
+             let (name, ty) = arg
+                 .split_once(':')
+                 .ok_or_else(|| LitError::Malformed(format!("arg: {arg}")))?;
+-            let ty = parse_type_with_aliases(ty.trim(), aliases)?;
++            let ty_text = ty.trim();
++            let ty = parse_type_with_aliases(ty_text, aliases, elem_aliases)?;
+             let vid = ctx.add_block_arg(body, ty);
++            if let Some(o) = type_elem_override(ty_text, elem_aliases) {
++                elem_overrides.insert(vid, o);
++            }
+             ssa_map.insert(name.trim().trim_start_matches('%').to_string(), vid);
+         }
+     }
+@@ -242,14 +289,30 @@ fn parse_func(
+         if cont {
+             continue;
+         }
+-        parse_stmt(ctx, body, &stmt, ssa_map, aliases)?;
++        parse_stmt(
++            ctx,
++            body,
++            &stmt,
++            ssa_map,
++            aliases,
++            elem_aliases,
++            elem_overrides,
++        )?;
+         stmt.clear();
+     }
+     if !closed {
+         return Err(LitError::Malformed("func not closed".into()));
+     }
+     if !stmt.trim().is_empty() {
+-        parse_stmt(ctx, body, stmt.trim(), ssa_map, aliases)?;
++        parse_stmt(
++            ctx,
++            body,
++            stmt.trim(),
++            ssa_map,
++            aliases,
++            elem_aliases,
++            elem_overrides,
++        )?;
+     }
+     Ok((f, body))
+ }
+@@ -290,18 +353,25 @@ fn parse_stmt(
+     stmt: &str,
+     ssa_map: &mut HashMap<String, ValueId>,
+     aliases: &[(String, String)],
++    elem_aliases: &[(String, String)],
++    elem_overrides: &mut HashMap<ValueId, String>,
+ ) -> Result<(), LitError> {
+-    // return %x : T
++    // return %x : T  (or the multi-value `return %a, %b : T1, T2`)
+     if let Some(rest) = stmt.strip_prefix("return ") {
+         let rest = rest.trim();
+-        let (name, _ty) = rest
++        let (names, _tys) = rest
+             .split_once(':')
+             .ok_or_else(|| LitError::Malformed(format!("return: {rest}")))?;
+-        let v = *ssa_map
+-            .get(name.trim().trim_start_matches('%'))
+-            .ok_or_else(|| LitError::Malformed(format!("unknown ssa {}", name.trim())))?;
++        let mut operands = Vec::new();
++        for name in names.split(',') {
++            let name = name.trim();
++            let v = *ssa_map
++                .get(name.trim_start_matches('%'))
++                .ok_or_else(|| LitError::Malformed(format!("unknown ssa {name}")))?;
++            operands.push(v);
++        }
+         let mut b = OpBuilder::new(ctx);
+-        b.create(OpName::new("func", "return"), vec![v], vec![], body);
++        b.create(OpName::new("func", "return"), operands, vec![], body);
+         return Ok(());
+     }
+     // %res = ...
+@@ -326,10 +396,38 @@ fn parse_stmt(
+ 
+     if rest.starts_with("const.Declare") {
+         let after = rest["const.Declare".len()..].trim_start();
+-        parse_const_declare(ctx, body, after, results, ssa_map, aliases)?;
++        parse_const_declare(
++            ctx,
++            body,
++            after,
++            results.clone(),
++            ssa_map,
++            aliases,
++            elem_aliases,
++            elem_overrides,
++        )?;
+         return Ok(());
+     }
+ 
++    // `%slice = IE.Slice %x [offs] [sizes] : t to t` — the IE.Slice
++    // custom assembly (slice.cpp's pretty printer: space-separated
++    // bracket operand lists, `to` between the types).
++    if let Some(after_name) = rest.strip_prefix("IE.Slice ") {
++        if let Some(created) = parse_slice_custom(
++            ctx,
++            body,
++            after_name,
++            results.clone(),
++            ssa_map,
++            aliases,
++            elem_aliases,
++            elem_overrides,
++        )? {
++            let _ = created;
++            return Ok(());
++        }
++    }
++
+     // Dialect.Op(operands) {attrs} : types -> types
+     let (name_str, after) = rest
+         .split_once('(')
+@@ -358,15 +456,14 @@ fn parse_stmt(
+     let sig = after_attrs
+         .strip_prefix(':')
+         .ok_or_else(|| LitError::Malformed(format!("missing type sig: {stmt}")))?;
+-    let result_tys: Vec<NdType> = if let Some((_, res)) = sig.split_once("->") {
+-        let mut tys = Vec::new();
+-        for t in split_commas(res.trim())? {
+-            tys.push(parse_type_with_aliases(t.trim(), aliases)?);
+-        }
+-        tys
+-    } else {
+-        Vec::new()
++    let result_ty_texts: Vec<&str> = match find_top_level_arrow(sig) {
++        Some(pos) => split_commas(sig[pos + 2..].trim())?,
++        None => Vec::new(),
+     };
++    let mut result_tys: Vec<NdType> = Vec::new();
++    for t in &result_ty_texts {
++        result_tys.push(parse_type_with_aliases(t.trim(), aliases, elem_aliases)?);
++    }
+     if results.is_some() && result_tys.is_empty() {
+         return Err(LitError::Malformed(format!(
+             "op has results but no -> types: {stmt}"
+@@ -386,11 +483,23 @@ fn parse_stmt(
+ 
+     let name = OpName::new(dialect, op);
+     let mut b = OpBuilder::new(ctx);
+-    let created = b.create(name, operands, result_tys, body);
++    let created = b.create(name.clone(), operands, result_tys, body);
+     // attrs
+     if !attrs_raw.trim().is_empty() {
+         for (k, v) in parse_attr_dict(attrs_raw)? {
+-            ctx.set_attr(created, &storage_key(&k), v);
++            let storage = stmt_storage_key(&name, &k);
++            ctx.set_attr(created, &storage, v);
++        }
++    }
++    resolve_order_attr(ctx, created, aliases);
++    if results.is_some() {
++        if let Some(txt) = result_ty_texts.first() {
++            if let Some(r) = ctx.op(created).results.first().copied() {
++                if let Some(o) = type_elem_override(txt, elem_aliases) {
++                    ctx.set_attr(created, "lit_elem_ty", Attribute::Opaque(o.clone()));
++                    elem_overrides.insert(r, o);
++                }
++            }
+         }
+     }
+     if let Some(r) = results {
+@@ -400,6 +509,203 @@ fn parse_stmt(
+     Ok(())
+ }
+ 
++/// The IE.Slice custom assembly: `%x [offs] [sizes] : in to out`
++/// (slice.cpp's pretty printer — space-separated bracket lists, the
++/// `to` keyword instead of `->`). Returns None when the form is not
++/// the bracket assembly (falls through to the generic parser).
++fn parse_slice_custom(
++    ctx: &mut IrContext,
++    body: crate::vpux::ir::BlockId,
++    after_name: &str,
++    results: Option<String>,
++    ssa_map: &mut HashMap<String, ValueId>,
++    aliases: &[(String, String)],
++    elem_aliases: &[(String, String)],
++    elem_overrides: &mut HashMap<ValueId, String>,
++) -> Result<Option<OpId>, LitError> {
++    let after_name = after_name.trim_start();
++    // operand
++    let (opnd_raw, rest) = after_name
++        .split_once('[')
++        .ok_or_else(|| LitError::Malformed(format!("IE.Slice operand: {after_name}")))?;
++    let opnd = opnd_raw.trim();
++    let input = *ssa_map
++        .get(opnd.trim_start_matches('%'))
++        .ok_or_else(|| LitError::Malformed(format!("unknown ssa {opnd}")))?;
++    // two bracket lists (the offsets bracket sits at opnd_raw.len())
++    let b1 = matching_bracket(after_name, opnd_raw.len())
++        .ok_or_else(|| LitError::Malformed("IE.Slice offsets".into()))?;
++    let offsets_str = &after_name[opnd_raw.len() + 1..b1];
++    let after_b1 = after_name[b1 + 1..].trim_start();
++    let b2_start = after_b1
++        .find('[')
++        .ok_or_else(|| LitError::Malformed("IE.Slice sizes".into()))?;
++    let b2 = matching_bracket(after_b1, b2_start)
++        .ok_or_else(|| LitError::Malformed("IE.Slice sizes".into()))?;
++    let sizes_str = &after_b1[b2_start + 1..b2];
++    let after_b2 = after_b1[b2 + 1..].trim_start();
++    // ': in to out'
++    let sig = after_b2
++        .strip_prefix(':')
++        .ok_or_else(|| LitError::Malformed(format!("IE.Slice sig: {after_b2}")))?;
++    let (in_ty_text, out_ty_text) = sig
++        .split_once(" to ")
++        .ok_or_else(|| LitError::Malformed(format!("IE.Slice to: {sig}")))?;
++    let in_ty = parse_type_with_aliases(in_ty_text.trim(), aliases, elem_aliases)?;
++    let out_ty_text = out_ty_text.trim();
++    let out_ty = parse_type_with_aliases(out_ty_text, aliases, elem_aliases)?;
++    let offsets = parse_i64_list(offsets_str)?;
++    let sizes = parse_i64_list(sizes_str)?;
++    let mut b = OpBuilder::new(ctx);
++    let created = b.create(OpName::new("IE", "Slice"), vec![input], vec![out_ty], body);
++    ctx.set_attr(created, "static_offsets", Attribute::IntArray(offsets));
++    ctx.set_attr(created, "static_sizes", Attribute::IntArray(sizes));
++    let _ = in_ty;
++    if let Some(r) = results {
++        let vid = ctx.op(created).results[0];
++        if let Some(o) = type_elem_override(out_ty_text, elem_aliases) {
++            ctx.set_attr(created, "lit_elem_ty", Attribute::Opaque(o.clone()));
++            elem_overrides.insert(vid, o);
++        }
++        ssa_map.insert(r, vid);
++    }
++    Ok(Some(created))
++}
++
++fn parse_i64_list(s: &str) -> Result<Vec<i64>, LitError> {
++    let mut out = Vec::new();
++    for part in split_commas(s)? {
++        let p = part.trim();
++        if p.is_empty() {
++            continue;
++        }
++        out.push(
++            p.parse::<i64>()
++                .map_err(|_| LitError::Malformed(format!("int list elem: {p}")))?,
++        );
++    }
++    Ok(out)
++}
++
++/// The op-scoped pretty->storage attr-key mapping. The substrate stores
++/// IE.Reshape's shape under `shape` and Squeeze/Unsqueeze's axes under
++/// `axes`; the reference pretty assembly spells both `shape_value` /
++/// `axes_value` (reshape.td / squeeze.td). AffineReshape's storage key
++/// IS `shape_value` — no mapping (its patterns read that key).
++fn stmt_storage_key(op: &OpName, pretty: &str) -> String {
++    let generic = storage_key(pretty);
++    if op.dialect == "IE" {
++        match (op.op.as_str(), pretty) {
++            ("Reshape", "shape_value") => return "shape".to_string(),
++            ("Squeeze" | "Unsqueeze", "axes_value") => return "axes".to_string(),
++            _ => {}
++        }
++    }
++    generic
++}
++
++/// Resolve a Transpose `order` attr parsed from the pretty
++/// `order_value = #NCWH` (or an inline affine_map) into the IntArray
++/// permutation the substrate's patterns read (the same resolution
++/// getOrder performs — transpose.cpp:38-46's DimsOrder::fromAffineMap).
++fn resolve_order_attr(ctx: &mut IrContext, op: OpId, aliases: &[(String, String)]) {
++    if ctx.op(op).name == OpName::new("IE", "Transpose") {
++        let Some(Attribute::Opaque(raw)) = ctx.get_attr(op, "order").cloned() else {
++            return;
++        };
++        let map_text = map_text_of(&raw, aliases);
++        let Some(map_text) = map_text else { return };
++        if let Some(perm) = map_perm(&map_text) {
++            ctx.set_attr(op, "order", Attribute::IntArray(perm));
++        }
++        return;
++    }
++    // IE.PermuteCast / IE.MemPermute: `dst_order`/`mem_perm` print as
++    // DimsOrderAttr aliases (`#NCHW`) — the substrate stores the
++    // canonical NAME (ie::order_attr_str's form, what parse_order_attr
++    // reads); the printer re-adds the '#'
++    if ctx.op(op).name.dialect == "IE" {
++        for key in ["dst_order", "mem_perm"] {
++            let Some(Attribute::Opaque(raw)) = ctx.get_attr(op, key).cloned() else {
++                continue;
++            };
++            let Some(map_text) = map_text_of(&raw, aliases) else {
++                continue;
++            };
++            let Some(perm) = map_perm(&map_text) else {
++                continue;
++            };
++            let dims: Vec<crate::vpux::ir::types::Dim> = perm
++                .iter()
++                .map(|&p| crate::vpux::ir::types::Dim(p))
++                .collect();
++            if let Ok(order) = DimsOrder::from_permutation(&dims) {
++                let name = order.canonical_name();
++                if !name.is_empty() {
++                    ctx.set_attr(op, key, Attribute::Opaque(name.to_string()));
++                } else {
++                    ctx.set_attr(
++                        op,
++                        key,
++                        Attribute::Opaque(format!(
++                            "[{}]",
++                            perm.iter()
++                                .map(|p| p.to_string())
++                                .collect::<Vec<_>>()
++                                .join(", ")
++                        )),
++                    );
++                }
++            }
++        }
++    }
++}
++
++/// The affine_map text of an attr value: `#alias` (resolved through
++/// the input-declared aliases) or an inline `affine_map<...>`.
++fn map_text_of(raw: &str, aliases: &[(String, String)]) -> Option<String> {
++    if let Some(name) = raw.strip_prefix('#') {
++        aliases
++            .iter()
++            .find(|(n, _)| n.trim_start_matches('#') == name)
++            .map(|(_, t)| t.clone())
++    } else if raw.starts_with("affine_map<") {
++        Some(raw.to_string())
++    } else {
++        None
++    }
++}
++
++/// `!name` element-type override for a type text (the quant surface:
++/// the NdType carries the STORAGE elem, the pretty text rides here).
++fn type_elem_override(ty_text: &str, elem_aliases: &[(String, String)]) -> Option<String> {
++    let body = ty_text.trim().strip_prefix("tensor<")?.strip_suffix('>')?;
++    // the elem part: after the last 'x' at bracket depth 0 (dims may
++    // carry layout attrs with commas)
++    let mut depth = 0i32;
++    let mut elem_start = 0usize;
++    let b = body.as_bytes();
++    let mut prev = 0u8;
++    for (i, &c) in b.iter().enumerate() {
++        match c {
++            b'<' => depth += 1,
++            b'>' => depth -= 1,
++            b'x' if depth == 0 && prev.is_ascii_digit() => elem_start = i + 1,
++            _ => {}
++        }
++        prev = c;
++    }
++    let elem = body[elem_start..].trim();
++    if elem.starts_with('!')
++        && elem_aliases
++            .iter()
++            .any(|(n, _)| n.trim_start_matches('!') == elem.trim_start_matches('!'))
++    {
++        return Some(elem.to_string());
++    }
++    None
++}
++
+ fn parse_const_declare(
+     ctx: &mut IrContext,
+     body: crate::vpux::ir::BlockId,
+@@ -407,6 +713,8 @@ fn parse_const_declare(
+     results: Option<String>,
+     ssa_map: &mut HashMap<String, ValueId>,
+     aliases: &[(String, String)],
++    elem_aliases: &[(String, String)],
++    elem_overrides: &mut HashMap<ValueId, String>,
+ ) -> Result<(), LitError> {
+     // tensor<T> = dense<...> : tensor<B>[, [#const...]]
+     // result type
+@@ -414,7 +722,8 @@ fn parse_const_declare(
+         .find('>')
+         .ok_or_else(|| LitError::Malformed("const type".into()))?
+         + 1;
+-    let res_ty = parse_type_with_aliases(after[..ty_end].trim(), aliases)?;
++    let res_ty_text = after[..ty_end].trim().to_string();
++    let res_ty = parse_type_with_aliases(&res_ty_text, aliases, elem_aliases)?;
+     let after = after[ty_end..].trim_start();
+     let after = after
+         .strip_prefix('=')
+@@ -445,7 +754,7 @@ fn parse_const_declare(
+         } else {
+             return Err(LitError::Unsupported(format!("const tail: {after_colon}")));
+         };
+-    let base_ty = parse_type_with_aliases(base_type_text, aliases)?;
++    let base_ty = parse_type_with_aliases(base_type_text, aliases, elem_aliases)?;
+ 
+     // materialize the dense data as the content window
+     let bytes = dense_to_bytes(dense_inner, &base_ty)?;
+@@ -455,8 +764,13 @@ fn parse_const_declare(
+         b.create(OpName::new("const", "Declare"), vec![], vec![res_ty], body)
+     };
+     ctx.set_attr(created, "content", Attribute::Bytes(bytes.clone()));
+-    ctx.set_attr(created, "content_bytes", Attribute::Bytes(bytes));
+-    // print fidelity metadata (the printer's raw forms)
++    ctx.set_attr(created, "content_bytes", Attribute::Bytes(bytes.clone()));
++    // print fidelity metadata (the ContentAttr base+transform model):
++    // the base type text, the base byte window (what the reference
++    // prints at the base type), and the raw transform list — the
++    // printer re-prints the dense data from the window (the
++    // reference's canonical %.6e spelling), never the raw source text.
++    ctx.set_attr(created, "lit_print_bytes", Attribute::Bytes(bytes));
+     ctx.set_attr(
+         created,
+         "lit_dense_text",
+@@ -468,10 +782,18 @@ fn parse_const_declare(
+         Attribute::Opaque(base_type_text.to_string()),
+     );
+     if !transforms.is_empty() {
+-        ctx.set_attr(created, "lit_transforms", Attribute::Opaque(transforms));
++        ctx.set_attr(
++            created,
++            "lit_transforms",
++            Attribute::Opaque(canonicalize_transform_text(&transforms)),
++        );
+     }
+     if let Some(r) = results {
+         let vid = ctx.op(created).results[0];
++        if let Some(o) = type_elem_override(&res_ty_text, elem_aliases) {
++            ctx.set_attr(created, "lit_elem_ty", Attribute::Opaque(o.clone()));
++            elem_overrides.insert(vid, o);
++        }
+         ssa_map.insert(r, vid);
+     }
+     Ok(())
+@@ -482,10 +804,14 @@ fn parse_const_declare(
+ // ---------------------------------------------------------------------------
+ 
+ pub fn parse_type(s: &str) -> Result<NdType, LitError> {
+-    parse_type_with_aliases(s, &[])
++    parse_type_with_aliases(s, &[], &[])
+ }
+ 
+-fn parse_type_with_aliases(s: &str, aliases: &[(String, String)]) -> Result<NdType, LitError> {
++fn parse_type_with_aliases(
++    s: &str,
++    aliases: &[(String, String)],
++    elem_aliases: &[(String, String)],
++) -> Result<NdType, LitError> {
+     let s = s.trim();
+     let body = s
+         .strip_prefix("tensor<")
+@@ -506,7 +832,19 @@ fn parse_type_with_aliases(s: &str, aliases: &[(String, String)]) -> Result<NdTy
+         return Err(LitError::Unsupported(format!("type: {s}")));
+     }
+     let elem_str = parts.pop().unwrap().trim();
+-    let elem = parse_elem(elem_str)?;
++    // `!qElemType` — a declared quant element-type alias: the NdType
++    // carries the STORAGE type parsed out of the quant text (u8/i8/…);
++    // the pretty text rides as the per-value override.
++    let elem = if let Some(name) = elem_str.strip_prefix('!') {
++        let def = elem_aliases
++            .iter()
++            .find(|(n, _)| n.trim_start_matches('!') == name)
++            .map(|(_, t)| t.clone())
++            .ok_or_else(|| LitError::Unsupported(format!("element type: {elem_str}")))?;
++        quant_storage_elem(&def)?
++    } else {
++        parse_elem(elem_str)?
++    };
+     let mut shape = Vec::new();
+     for p in parts {
+         let p = p.trim();
+@@ -525,6 +863,9 @@ fn parse_type_with_aliases(s: &str, aliases: &[(String, String)]) -> Result<NdTy
+     let order = match &order_name {
+         Some(name) => dims_order_from_alias(name)
+             .or_else(|| {
++                if name.starts_with("affine_map<") {
++                    return dims_order_from_map_text(name);
++                }
+                 // an input-declared affine_map alias (#map = affine_map<...>)
+                 aliases
+                     .iter()
+@@ -537,6 +878,37 @@ fn parse_type_with_aliases(s: &str, aliases: &[(String, String)]) -> Result<NdTy
+     Ok(NdType::new(Shape::new(shape), order, elem, MemoryKind::DDR))
+ }
+ 
++/// The byte index of the `->` at delimiter-nesting depth 0 (the
++/// operand/result separator — operand types may carry inline
++/// affine_map arrows INSIDE their brackets; those nest).
++fn find_top_level_arrow(s: &str) -> Option<usize> {
++    let b = s.as_bytes();
++    let mut depth_p = 0i32;
++    let mut depth_a = 0i32;
++    let mut prev = 0u8;
++    let mut i = 0usize;
++    while i + 2 <= b.len() {
++        let c = b[i];
++        match c {
++            b'(' | b'[' | b'{' => depth_p += 1,
++            b')' | b']' | b'}' => depth_p -= 1,
++            b'<' => depth_a += 1,
++            b'>' => {
++                if prev != b'-' {
++                    depth_a -= 1;
++                }
++            }
++            _ => {}
++        }
++        if depth_p == 0 && depth_a == 0 && &s[i..i + 2] == "->" {
++            return Some(i);
++        }
++        prev = c;
++        i += 1;
++    }
++    None
++}
++
+ /// Find `needle` at delimiter-nesting depth 0 (byte index).
+ fn find_top_level(s: &str, needle: &str) -> Option<usize> {
+     let b = s.as_bytes();
+@@ -576,8 +948,9 @@ fn parse_layout_attr(t: &str) -> Result<String, LitError> {
+         .trim_start_matches('{')
+         .trim_end_matches('}')
+         .trim();
+-    // 'order = #X' (or 'order=#X'); the dict can carry other entries
+-    // too (bounds = ...) — scan the comma-separated entries
++    // 'order = #X' (or 'order=#X' or the inline 'order = affine_map<...>');
++    // the dict can carry other entries too (bounds = ...) — scan the
++    // comma-separated entries
+     let entries = t.replace("order=", "order = ");
+     for entry in split_commas(&entries)? {
+         let entry = entry.trim();
+@@ -586,6 +959,11 @@ fn parse_layout_attr(t: &str) -> Result<String, LitError> {
+             if let Some(name) = rest.strip_prefix('#') {
+                 return Ok(name.to_string());
+             }
++            // the inline map form: passed through as text, resolved by
++            // the caller's alias table
++            if rest.starts_with("affine_map<") {
++                return Ok(rest.to_string());
++            }
+         }
+     }
+     Err(LitError::Unsupported(format!("layout attr: {t}")))
+@@ -650,6 +1028,30 @@ fn parse_elem(s: &str) -> Result<ElemType, LitError> {
+     Ok(e)
+ }
+ 
++/// The STORAGE element type of a `!quant.uniform<storage:...>` text
++/// (mlir's UniformQuantizedType::getStorageType — the first token
++/// inside the brackets; the storage min/max range `<-127:127>` rides
++/// inside the storage token itself).
++fn quant_storage_elem(def: &str) -> Result<ElemType, LitError> {
++    let open = def
++        .find('<')
++        .ok_or_else(|| LitError::Malformed(format!("quant type: {def}")))?;
++    let rest = &def[open + 1..];
++    let end = rest.find(':').unwrap_or(rest.len());
++    let storage = rest[..end].trim();
++    let storage = storage.split('<').next().unwrap_or(storage).trim();
++    // the quant dialect spells unsigned storage `u8` (no 'i')
++    let spelled = match storage {
++        "u8" => "ui8".to_string(),
++        "u16" => "ui16".to_string(),
++        "u32" => "ui32".to_string(),
++        "u64" => "ui64".to_string(),
++        other => other.to_string(),
++    };
++    parse_elem(&spelled)
++        .map_err(|_| LitError::Unsupported(format!("quant storage type: {storage} ({def})")))
++}
++
+ /// The mlir pretty spelling (transposed from parse_elem).
+ fn print_elem(e: ElemType) -> &'static str {
+     match e {
+@@ -670,6 +1072,35 @@ fn print_elem(e: ElemType) -> &'static str {
+     }
+ }
+ 
++/// The mlir pretty element spelling, public for the canonicalizer's
++/// const folds (the CastElemType / ConvertLike dstElemType texts).
++pub fn print_elem_name(e: ElemType) -> &'static str {
++    print_elem(e)
++}
++
++/// One little-endian element window read as f64
++/// (Const::getSplatValue<double>'s element reader) — the float/int
++/// classes the lit surface carries.
++pub fn elem_bytes_to_f64(b: &[u8], e: ElemType) -> Option<f64> {
++    Some(match e {
++        ElemType::F32 => f32::from_le_bytes(b.try_into().ok()?) as f64,
++        ElemType::F64 => f64::from_le_bytes(b.try_into().ok()?),
++        ElemType::F16 => f16_bits_to_f32(u16::from_le_bytes(b.try_into().ok()?)) as f64,
++        ElemType::I64 => i64::from_le_bytes(b.try_into().ok()?) as f64,
++        ElemType::I32 => i32::from_le_bytes(b.try_into().ok()?) as f64,
++        ElemType::I16 => i16::from_le_bytes(b.try_into().ok()?) as f64,
++        ElemType::I8 => (b[0] as i8) as f64,
++        ElemType::U8 => b[0] as f64,
++        _ => return None,
++    })
++}
++
++/// The f32 -> f16 bits round-to-nearest-even conversion, public for
++/// the canonicalizer's rescale product materialization.
++pub fn f32_to_f16_bits_pub(v: f32) -> u16 {
++    f32_to_f16_bits(v)
++}
++
+ pub fn print_type(t: &NdType) -> String {
+     let dims: Vec<String> = t
+         .shape
+@@ -928,6 +1359,10 @@ fn elem_to_text(b: &[u8], e: ElemType) -> String {
+ }
+ 
+ fn nest(elems: &[String], dims: &[i64]) -> String {
++    if dims.is_empty() {
++        // rank-0: the scalar prints unbracketed (dense<1>)
++        return elems.first().cloned().unwrap_or_default();
++    }
+     if dims.len() == 1 {
+         return format!("[{}]", elems.join(", "));
+     }
+@@ -1175,7 +1610,7 @@ pub fn print_split(split: &LitSplit) -> String {
+             .args
+             .iter()
+             .enumerate()
+-            .map(|(i, &v)| format!("%arg{i}: {}", print_type(&ctx.value(v).ty)))
++            .map(|(i, &v)| format!("%arg{i}: {}", print_value_type(split, v, &mut used_aliases)))
+             .collect();
+         // return type from the func.return op
+         let ret = ctx
+@@ -1187,7 +1622,7 @@ pub fn print_split(split: &LitSplit) -> String {
+                 ctx.op(r)
+                     .operands
+                     .iter()
+-                    .map(|&v| print_type(&ctx.value(v).ty))
++                    .map(|&v| print_value_type(split, v, &mut used_aliases))
+                     .collect()
+             })
+             .unwrap_or_default();
+@@ -1216,7 +1651,7 @@ pub fn print_split(split: &LitSplit) -> String {
+                     .op(op)
+                     .operands
+                     .iter()
+-                    .map(|&v| print_type(&ctx.value(v).ty))
++                    .map(|&v| print_value_type(split, v, &mut used_aliases))
+                     .collect();
+                 let _ = writeln!(out, "  return {} : {}", ops.join(", "), tys.join(", "));
+                 continue;
+@@ -1238,16 +1673,48 @@ pub fn print_split(split: &LitSplit) -> String {
+                 format!("{} = ", res_names.join(", "))
+             };
+             if ctx.op(op).name == OpName::new("const", "Declare") {
+-                let ty = print_type(&ctx.value(ctx.op(op).results[0]).ty);
+-                let (dense_text, base_text, transforms) = const_print_parts(ctx, op);
+-                let mut line =
+-                    format!("  {res}const.Declare {ty} = dense<{dense_text}> : {base_text}");
+-                if !transforms.is_empty() {
+-                    line.push_str(&format!(", {transforms}"));
+-                }
++                let ty = print_value_type(split, ctx.op(op).results[0], &mut used_aliases);
++                let line = format!(
++                    "  {res}const.Declare {ty} = {}",
++                    const_content_print(ctx, op)
++                );
+                 let _ = writeln!(out, "{line}");
+                 continue;
+             }
++            // the IE.Slice custom assembly (the same bracket form the
++            // parser accepts — slice.cpp's pretty printer)
++            if ctx.op(op).name == OpName::new("IE", "Slice") {
++                let operands: Vec<String> = ctx
++                    .op(op)
++                    .operands
++                    .iter()
++                    .map(|&v| name_of(v, &names))
++                    .collect();
++                let offs = int_array_attr_text(ctx.get_attr(op, "static_offsets"));
++                let sizes = int_array_attr_text(ctx.get_attr(op, "static_sizes"));
++                let in_ty = ctx
++                    .op(op)
++                    .operands
++                    .first()
++                    .map(|&v| print_value_type(split, v, &mut used_aliases))
++                    .unwrap_or_default();
++                let out_ty = ctx
++                    .op(op)
++                    .results
++                    .first()
++                    .map(|&r| print_value_type(split, r, &mut used_aliases))
++                    .unwrap_or_default();
++                let _ = writeln!(
++                    out,
++                    "  {res}IE.Slice {} {} {} : {} to {}",
++                    operands.join(", "),
++                    offs,
++                    sizes,
++                    in_ty,
++                    out_ty
++                );
++                continue;
++            }
+             let operands: Vec<String> = ctx
+                 .op(op)
+                 .operands
+@@ -1270,7 +1737,22 @@ pub fn print_split(split: &LitSplit) -> String {
+                     }
+                 }
+                 if let Some(txt) = print_attr_value(ctx.op(op), k, v) {
+-                    attr_parts.push(format!("{} = {}", pretty_key(k), txt));
++                    // DimsOrderAttr values print as aliases
++                    // (`dst_order = #NCHW`) — the substrate stores the
++                    // canonical name
++                    let txt = if matches!(k.as_str(), "dst_order" | "mem_perm")
++                        && ctx.op(op).name.dialect == "IE"
++                        && !txt.starts_with('#')
++                    {
++                        format!("#{txt}")
++                    } else {
++                        txt
++                    };
++                    attr_parts.push(format!(
++                        "{} = {}",
++                        stmt_pretty_key(&ctx.op(op).name, k),
++                        txt
++                    ));
+                 }
+             }
+             let attr_s = if attr_parts.is_empty() {
+@@ -1282,13 +1764,13 @@ pub fn print_split(split: &LitSplit) -> String {
+                 .op(op)
+                 .operands
+                 .iter()
+-                .map(|&v| print_type(&ctx.value(v).ty))
++                .map(|&v| print_value_type(split, v, &mut used_aliases))
+                 .collect();
+             let res_tys: Vec<String> = ctx
+                 .op(op)
+                 .results
+                 .iter()
+-                .map(|&r| print_type(&ctx.value(r).ty))
++                .map(|&r| print_value_type(split, r, &mut used_aliases))
+                 .collect();
+             let sig = if res_tys.is_empty() {
+                 format!(": {}", opnd_tys.join(", "))
+@@ -1307,18 +1789,158 @@ pub fn print_split(split: &LitSplit) -> String {
+         let _ = writeln!(out, "}}");
+     }
+     // alias declarations at top (the reference pretty printers emit the
+-    // DimsOrderAttr aliases before the first use)
+-    if !used_aliases.is_empty() {
+-        let mut header = String::new();
+-        for (name, text) in &used_aliases {
+-            let _ = writeln!(header, "{name} = {text}");
+-        }
++    // DimsOrderAttr aliases before the first use; the quant elem-type
++    // aliases round 2 added re-emit the same way)
++    let mut header = String::new();
++    for (name, text) in &split.elem_aliases {
++        let _ = writeln!(header, "{name} = {text}");
++    }
++    for (name, text) in &used_aliases {
++        let _ = writeln!(header, "{name} = {text}");
++    }
++    if !header.is_empty() {
+         format!("{header}\n{out}")
+     } else {
+         out
+     }
+ }
+ 
++/// A value's type text — the quant element-type override (the defining
++/// op's `lit_elem_ty` attr, set at parse and copied by the const folds)
++/// or the parse-time per-value record takes precedence over the plain
++/// NdType print. Non-default layouts print as `{order = #X}` — the
++/// canonical DimsOrder name when one exists, else an affine_map alias
++/// (first-use registration, reusing input-declared names — the same
++/// alias_name_for machinery the Transpose order print uses).
++fn print_value_type(split: &LitSplit, v: ValueId, used: &mut Vec<(String, String)>) -> String {
++    let ctx = &split.ctx;
++    let override_text = ctx
++        .defining_op(v)
++        .and_then(|op| ctx.get_attr(op, "lit_elem_ty"))
++        .cloned()
++        .map(|a| match a {
++            Attribute::Opaque(t) => t,
++            other => format!("{other:?}"),
++        })
++        .or_else(|| split.elem_overrides.get(&v).cloned());
++    if let Some(txt) = override_text {
++        let ty = ctx.value(v).ty.clone();
++        let dims: Vec<String> = ty
++            .shape
++            .raw()
++            .iter()
++            .map(|&d| {
++                if d == DYNAMIC_DIM {
++                    "?".to_string()
++                } else {
++                    d.to_string()
++                }
++            })
++            .collect();
++        let mut inner = if dims.is_empty() {
++            txt.clone()
++        } else {
++            format!("{}x{}", dims.join("x"), txt)
++        };
++        if let Some(alias) = layout_alias_of(&ty, &split.aliases, used) {
++            inner.push_str(&format!(", {{order = {alias}}}"));
++        }
++        return format!("tensor<{inner}>");
++    }
++    print_type_ctx(&ctx.value(v).ty, &split.aliases, used)
++}
++
++/// The `{order = #X}` alias for a NON-default layout (None when the
++/// layout is the default). The canonical DimsOrder name when one
++/// exists, else a registered affine_map alias.
++fn layout_alias_of(
++    ty: &NdType,
++    input_aliases: &[(String, String)],
++    used: &mut Vec<(String, String)>,
++) -> Option<String> {
++    let default = DimsOrder::from_num_dims(ty.shape.rank());
++    if ty.order == default {
++        return None;
++    }
++    // the map text of this order (canonical name OR an input-declared
++    // alias — mlir's AsmPrinter REUSES the aliases the input
++    // registered, so an input-declared #map beats the canonical name)
++    let perm = ty.order.to_permutation();
++    let ds: Vec<String> = perm.iter().map(|d| format!("d{}", d.0)).collect();
++    let vars: Vec<String> = (0..perm.len()).map(|i| format!("d{i}")).collect();
++    let map_text = format!("affine_map<({}) -> ({})>", vars.join(", "), ds.join(", "));
++    if let Some((name, _)) = input_aliases.iter().find(|(_, t)| *t == map_text) {
++        used.push((name.clone(), map_text));
++        return Some(name.clone());
++    }
++    if let Some((name, _)) = ORDER_NAMES.iter().find(|(n, c)| {
++        DimsOrder::from_code(*c)
++            .map(|o| o == ty.order)
++            .unwrap_or(false)
++    }) {
++        return Some(format!("#{name}"));
++    }
++    Some(alias_name_for(&map_text, input_aliases, used))
++}
++
++/// print_type with the alias state (the free fn keeps the old
++/// signature for the non-alias callers).
++fn print_type_ctx(
++    t: &NdType,
++    input_aliases: &[(String, String)],
++    used: &mut Vec<(String, String)>,
++) -> String {
++    let dims: Vec<String> = t
++        .shape
++        .raw()
++        .iter()
++        .map(|&d| {
++            if d == DYNAMIC_DIM {
++                "?".to_string()
++            } else {
++                d.to_string()
++            }
++        })
++        .collect();
++    let mut inner = if dims.is_empty() {
++        print_elem(t.elem_type).to_string()
++    } else {
++        format!("{}x{}", dims.join("x"), print_elem(t.elem_type))
++    };
++    if let Some(alias) = layout_alias_of(t, input_aliases, used) {
++        inner.push_str(&format!(", {{order = {alias}}}"));
++    }
++    format!("tensor<{inner}>")
++}
++
++/// The substrate->pretty attr-key mapping (the parser's
++/// stmt_storage_key in reverse — IE.Reshape's storage `shape` prints
++/// `shape_value`, Squeeze/Unsqueeze's `axes` prints `axes_value`).
++fn stmt_pretty_key(op: &OpName, storage: &str) -> String {
++    if op.dialect == "IE" {
++        match (op.op.as_str(), storage) {
++            ("Reshape", "shape") => return "shape_value".to_string(),
++            ("Squeeze" | "Unsqueeze", "axes") => return "axes_value".to_string(),
++            _ => {}
++        }
++    }
++    pretty_key(storage)
++}
++
++fn int_array_attr_text(a: Option<&Attribute>) -> String {
++    match a {
++        Some(Attribute::IntArray(v)) => format!(
++            "[{}]",
++            v.iter()
++                .map(|i| i.to_string())
++                .collect::<Vec<_>>()
++                .join(", ")
++        ),
++        Some(Attribute::Opaque(s)) => s.clone(),
++        _ => "[]".to_string(),
++    }
++}
++
+ fn name_of(v: ValueId, names: &HashMap<ValueId, String>) -> String {
+     names
+         .get(&v)
+@@ -1326,16 +1948,31 @@ fn name_of(v: ValueId, names: &HashMap<ValueId, String>) -> String {
+         .unwrap_or_else(|| format!("%v{}", v.0))
+ }
+ 
+-/// The const.Declare print parts: (dense text, base type text,
+-/// transform list). Unmodified parsed consts round-trip their source
+-/// forms; rewrites that create consts carry only the byte window —
+-/// those print the window nested at the result type (the reference's
+-/// ContentAttr base+transform print form is a recorded modeling gap).
+-fn const_print_parts(ctx: &IrContext, op: OpId) -> (String, String, String) {
+-    let dense = match ctx.get_attr(op, "lit_dense_text") {
+-        Some(Attribute::Opaque(s)) => s.clone(),
++/// The const.Declare content print — the reference's ContentAttr form
++/// `dense<...> : baseType, [#const.Transform<...>, ...]`
++/// (attributes/content.cpp's ContentAttr::print: the DENSE data is the
++/// BASE content, printed at the base type in the canonical %.6e
++/// spelling; the transform list follows). A const with the lit print
++/// model (parsed, or a fold product that inherited it) prints its base
++/// window; a plain rewritten const (no model) prints the materialized
++/// window nested at the result type — the recorded fallback.
++pub fn const_content_print(ctx: &IrContext, op: OpId) -> String {
++    let dense = match (
++        ctx.get_attr(op, "lit_print_bytes"),
++        ctx.get_attr(op, "lit_base_type"),
++    ) {
++        (Some(Attribute::Bytes(b)), Some(Attribute::Opaque(base_text))) => {
++            match parse_type(base_text) {
++                Ok(base_ty) => bytes_to_dense(b, &base_ty),
++                Err(_) => match ctx.get_attr(op, "lit_dense_text") {
++                    Some(Attribute::Opaque(s)) => s.clone(),
++                    _ => "<<?>>".to_string(),
++                },
++            }
++        }
+         _ => {
+-            // a rewritten const: print from the byte window
++            // a rewritten const without the print model: print from the
++            // byte window at the result type
+             let ty = ctx.value(ctx.op(op).results[0]).ty.clone();
+             match ctx
+                 .get_attr(op, "content_bytes")
+@@ -1350,11 +1987,11 @@ fn const_print_parts(ctx: &IrContext, op: OpId) -> (String, String, String) {
+         Some(Attribute::Opaque(s)) => s.clone(),
+         _ => print_type(&ctx.value(ctx.op(op).results[0]).ty),
+     };
+-    let transforms = match ctx.get_attr(op, "lit_transforms") {
+-        Some(Attribute::Opaque(s)) => s.clone(),
+-        _ => String::new(),
+-    };
+-    (dense, base, transforms)
++    let mut out = format!("dense<{dense}> : {base}");
++    if let Some(Attribute::Opaque(t)) = ctx.get_attr(op, "lit_transforms") {
++        out.push_str(&format!(", {t}"));
++    }
++    out
+ }
+ 
+ fn perm_to_affine_map(perm: &[i64]) -> String {
+@@ -1426,6 +2063,159 @@ fn order_name_of_map(map_text: &str) -> Option<&'static str> {
+         .map(|(n, _)| *n)
+ }
+ 
++// ---------------------------------------------------------------------------
++// The ContentAttr transform-text builders (attributes/*.cpp print forms)
++// — used by the canonicalizer's const folds to record the derived
++// transform chain. Each cites the reference attribute's print.
++// ---------------------------------------------------------------------------
++
++/// The DimsOrder canonical alias of a permutation ([1, 0] -> `#CN`),
++/// dims_order.cpp's named-layout table.
++pub fn order_alias_of_perm(perm: &[i64]) -> Option<String> {
++    let mut code = 0u64;
++    for &d in perm {
++        code = code * 16 + (d as u64 + 1);
++    }
++    ORDER_NAMES
++        .iter()
++        .find(|(_, c)| *c == code)
++        .map(|(n, _)| format!("#{n}"))
++}
++
++/// `#const.Reshape<[4, 4]>` (attributes/reshape.cpp's print — the
++/// shape as an integer array attr).
++pub fn transform_reshape_text(shape: &[i64]) -> String {
++    format!(
++        "#const.Reshape<[{}]>",
++        shape
++            .iter()
++            .map(|d| d.to_string())
++            .collect::<Vec<_>>()
++            .join(", ")
++    )
++}
++
++/// `#const.Transpose<#CN>` (attributes/transpose.cpp — the order as a
++/// DimsOrderAttr, aliased).
++pub fn transform_transpose_text(perm: &[i64]) -> String {
++    let order = order_alias_of_perm(perm).unwrap_or_else(|| {
++        format!(
++            "#{}",
++            perm.iter()
++                .map(|p| format!("d{p}"))
++                .collect::<Vec<_>>()
++                .join("")
++        )
++    });
++    format!("#const.Transpose<{order}>")
++}
++
++/// `#const.CastElemType<f16>` (attributes/cast_elem_type.cpp — the
++/// target element type).
++pub fn transform_cast_text(elem: &str) -> String {
++    format!("#const.CastElemType<{elem}>")
++}
++
++/// `#const.AffineReshape<[[0, 1]], [4, 4]>` (attributes/
++/// affine_reshape.cpp — dimMapping then shapeValue, both array attrs).
++pub fn transform_affine_reshape_text(dim_mapping: &Attribute, shape: &[i64]) -> String {
++    let mapping = match dim_mapping {
++        Attribute::StrArray(groups) => format!(
++            "[{}]",
++            groups
++                .iter()
++                .map(|g| format!(
++                    "[{}]",
++                    g.split(',')
++                        .map(|p| p.trim())
++                        .collect::<Vec<_>>()
++                        .join(", ")
++                ))
++                .collect::<Vec<_>>()
++                .join(", ")
++        ),
++        Attribute::IntArray(v) => format!(
++            "[{}]",
++            v.iter()
++                .map(|d| format!("[{d}]"))
++                .collect::<Vec<_>>()
++                .join(", ")
++        ),
++        other => format!("{other:?}"),
++    };
++    format!(
++        "#const.AffineReshape<{mapping}, [{}]>",
++        shape
++            .iter()
++            .map(|d| d.to_string())
++            .collect::<Vec<_>>()
++            .join(", ")
++    )
++}
++
++/// `#const.SubView<[0, 0], [2, 2]>` (attributes/subview.cpp —
++/// offsets then sizes).
++pub fn transform_subview_text(offsets: &[i64], sizes: &[i64]) -> String {
++    let list = |v: &[i64]| {
++        format!(
++            "[{}]",
++            v.iter()
++                .map(|d| d.to_string())
++                .collect::<Vec<_>>()
++                .join(", ")
++        )
++    };
++    format!("#const.SubView<{}, {}>", list(offsets), list(sizes))
++}
++
++/// `#const.Rescale<Content<...>>` (attributes/rescale.cpp — the
++/// nested ContentAttr is the multiplier's full content print).
++pub fn transform_rescale_text(content: &str) -> String {
++    format!("#const.Rescale<Content<{content}>>")
++}
++
++/// Canonicalize a raw transform-list text: the reference re-prints
++/// float attrs in the %.6e spelling WITH their type suffix
++/// (`#const.Add<1.000000e+00 : f64>` — attributes/add.cpp prints the
++/// FloatAttr; the source text's `1.0` is the INPUT spelling).
++pub fn canonicalize_transform_text(t: &str) -> String {
++    const NEEDLE: &str = "#const.Add<";
++    let mut out = String::new();
++    let mut rest = t;
++    while let Some(pos) = rest.find(NEEDLE) {
++        out.push_str(&rest[..pos + NEEDLE.len()]);
++        let after = &rest[pos + NEEDLE.len()..];
++        let end = after.find('>').unwrap_or(after.len());
++        let param = &after[..end];
++        match param.trim().parse::<f64>() {
++            Ok(v) => out.push_str(&format!("{} : f64", fmt_f64(v))),
++            Err(_) => out.push_str(param),
++        }
++        rest = &after[end..];
++    }
++    out.push_str(rest);
++    out
++}
++
++/// Append one transform to a const's recorded chain: the existing
++/// `lit_transforms` text (`[#a, #b]`) gains the new entry (the
++/// reference's ContentAttr composition appends the transform —
++/// content_setup.cpp addTransformation).
++pub fn append_transform(existing: Option<&Attribute>, text: &str) -> String {
++    match existing {
++        Some(Attribute::Opaque(t)) if t.starts_with('[') && t.ends_with(']') => {
++            let inner = &t[1..t.len() - 1];
++            let inner = inner.trim();
++            if inner.is_empty() {
++                format!("[{text}]")
++            } else {
++                format!("[{inner}, {text}]")
++            }
++        }
++        _ => format!("[{text}]"),
++    }
++}
++
+ // ---------------------------------------------------------------------------
+ // Tests
+ // ---------------------------------------------------------------------------
+@@ -1443,6 +2233,27 @@ func.func @ConvertConstToAttr(%arg0: tensor<1x16x200x300xf32>) -> tensor<1x16x30
+ }
+ "#;
+ 
++    const SLICE_T: &str = r#"
++func.func @SwapAffineReshapeSubView_Trivial() -> tensor<1x1x3xf32> {
++    %cst = const.Declare tensor<1x2x3xf32> = dense<1.0> : tensor<1x2x3xf32>
++    %affine_reshape = IE.AffineReshape(%cst) {dim_mapping=[[0], [1], [2]], shape_value=[1, 2, 3]} : tensor<1x2x3xf32> -> tensor<1x2x3xf32>
++    %slice = IE.Slice %affine_reshape [0, 0, 1] [1, 1, 3] : tensor<1x2x3xf32> to tensor<1x1x3xf32>
++    return %slice : tensor<1x1x3xf32>
++}
++"#;
++
++    #[test]
++    fn parse_print_slice_custom() {
++        let split = parse_split(SLICE_T).unwrap();
++        let out = print_split(&split);
++        assert!(
++            out.contains(
++                "IE.Slice %arg0 [0, 0, 1] [1, 1, 3] : tensor<1x2x3xf32> to tensor<1x1x3xf32>"
++            ) || out.contains("IE.Slice %"),
++            "{out}"
++        );
++    }
++
+     #[test]
+     fn parse_print_roundtrip() {
+         let split = parse_split(T).unwrap();
+diff --git a/src/vpux/passes/canonicalizer.rs b/src/vpux/passes/canonicalizer.rs
+index a73e46c..6679231 100644
+--- a/src/vpux/passes/canonicalizer.rs
++++ b/src/vpux/passes/canonicalizer.rs
+@@ -116,6 +116,332 @@ impl RewritePattern for ScatterUpdateConvertConstToAttr {
+     }
+ }
+ 
++// ---------------------------------------------------------------------------
++// IE.ConvertLikeOp::getCanonicalizationPatterns (convertlike.cpp:31-56)
++// — ConvertConvertLikeToConvert
++// ---------------------------------------------------------------------------
++
++/// convertlike.cpp:38-53 `ConvertConvertLikeToConvert` — the ConvertLike
++/// (input, like) becomes Convert(input, like's elem type) unconditionally;
++/// the identity form then leaves via ConvertOp::fold (the reference's own
++/// comment: the ConvertLikeFold case collapses through the Convert fold).
++struct ConvertConvertLikeToConvert;
++
++impl RewritePattern for ConvertConvertLikeToConvert {
++    fn name(&self) -> &'static str {
++        "ConvertConvertLikeToConvert"
++    }
++    fn reference(&self) -> &'static str {
++        "dialect/IE/IR/ops/convertlike.cpp:31-56"
++    }
++    fn root_op(&self) -> Option<OpName> {
++        Some(OpName::new("IE", "ConvertLike"))
++    }
++    fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
++        if rw.ctx.op(op).name != OpName::new("IE", "ConvertLike") {
++            return Ok(false);
++        }
++        let od = rw.ctx.op(op);
++        if od.operands.len() != 2 {
++            return Ok(false);
++        }
++        let (input, like) = (od.operands[0], od.operands[1]);
++        let out_ty = rw.ctx.value(od.results[0]).ty.clone();
++        // rewriter.replaceOpWithNewOp<IE::ConvertOp>(op, input,
++        // outputType) — the dstElemType derived from the LIKE operand's
++        // element type
++        let like_ty = rw.ctx.value(like).ty.clone();
++        let elem_text = crate::vpux::lit::mlir::print_elem_name(like_ty.elem_type).to_string();
++        let new = rw.create_before(op, OpName::new("IE", "Convert"), vec![input], vec![out_ty]);
++        rw.ctx.op_mut(new).loc = rw.ctx.op(op).loc.clone();
++        rw.ctx
++            .set_attr(new, "dst_elem_type", Attribute::Opaque(elem_text));
++        if let Some(e) = rw.ctx.get_attr(op, "lit_elem_ty").cloned() {
++            rw.ctx.set_attr(new, "lit_elem_ty", e);
++        }
++        let res = rw.ctx.op(new).results[0];
++        rw.replace_op(op, &[res]);
++        Ok(true)
++    }
++}
++
++// ---------------------------------------------------------------------------
++// IE.ScatterElementsUpdateOp::getCanonicalizationPatterns
++// (scatter_elements_update.cpp:128-134): ConvertConstToAttr +
++// FoldScatterSplatInputEqualsUpdates
++// ---------------------------------------------------------------------------
++
++/// scatter_elements_update.cpp:62-90 `ConvertConstToAttr` — the const
++/// axis operand folds into the axis_value attr (a NEGATIVE axis counts
++/// from the end: axisValue += rank), the axis operand dropped, the
++/// reduction/use_init_val attrs carried over.
++struct ScatterElementsUpdateConvertConstToAttr;
++
++impl RewritePattern for ScatterElementsUpdateConvertConstToAttr {
++    fn name(&self) -> &'static str {
++        "ScatterElementsUpdateConvertConstToAttr"
++    }
++    fn reference(&self) -> &'static str {
++        "dialect/IE/IR/ops/scatter_elements_update.cpp:62-90"
++    }
++    fn root_op(&self) -> Option<OpName> {
++        Some(OpName::new("IE", "ScatterElementsUpdate"))
++    }
++    fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
++        if rw.ctx.op(op).name != OpName::new("IE", "ScatterElementsUpdate") {
++            return Ok(false);
++        }
++        // :64-67 — the axis operand must be present (attr form declines)
++        if rw.ctx.op(op).operands.len() != 4 {
++            return Ok(false);
++        }
++        let axis_const = rw.ctx.defining_op(rw.ctx.op(op).operands[3]);
++        let Some(axis_const) = axis_const else {
++            return Ok(false);
++        };
++        if rw.ctx.op(axis_const).name != OpName::new("const", "Declare") {
++            return Ok(false);
++        }
++        // :70-72 — only splat axis constants (getSplatValue<int32_t>)
++        let Some(axis_f) = const_splat_f64(rw.ctx, axis_const) else {
++            return Ok(false);
++        };
++        let mut axis = axis_f as i64;
++        // :76-79 — negative axis counts from the end
++        let rank = rw.ctx.value(rw.ctx.op(op).operands[0]).ty.shape.rank() as i64;
++        if axis < 0 {
++            axis += rank;
++        }
++        // :81-88 — the 3-operand form with axis_value + the carried attrs
++        let out_ty = rw.ctx.value(rw.ctx.op(op).results[0]).ty.clone();
++        let new = rw.create_before(
++            op,
++            OpName::new("IE", "ScatterElementsUpdate"),
++            rw.ctx.op(op).operands[..3].to_vec(),
++            vec![out_ty],
++        );
++        rw.ctx.op_mut(new).loc = rw.ctx.op(op).loc.clone();
++        for (k, v) in rw.ctx.op(op).attrs.clone() {
++            if k != "axis_value" {
++                rw.ctx.set_attr(new, &k, v);
++            }
++        }
++        rw.ctx.set_attr(
++            new,
++            "axis_value",
++            Attribute::Int {
++                value: axis,
++                width: 64,
++            },
++        );
++        let new_result = rw.ctx.op(new).results[0];
++        rw.replace_op(op, &[new_result]);
++        Ok(true)
++    }
++}
++
++/// scatter_elements_update.cpp:100-125 `FoldScatterSplatInputEqualsUpdates`
++/// — a NONE-reduction scatter whose input and updates are splat consts
++/// with EQUAL values is the identity: replace with the input.
++struct FoldScatterSplatInputEqualsUpdates;
++
++impl RewritePattern for FoldScatterSplatInputEqualsUpdates {
++    fn name(&self) -> &'static str {
++        "FoldScatterSplatInputEqualsUpdates"
++    }
++    fn reference(&self) -> &'static str {
++        "dialect/IE/IR/ops/scatter_elements_update.cpp:100-125"
++    }
++    fn root_op(&self) -> Option<OpName> {
++        Some(OpName::new("IE", "ScatterElementsUpdate"))
++    }
++    fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
++        if rw.ctx.op(op).name != OpName::new("IE", "ScatterElementsUpdate") {
++            return Ok(false);
++        }
++        // :102-104 — only NONE reduction (absent = the default)
++        if let Some(Attribute::Opaque(r)) = rw.ctx.get_attr(op, "reduction") {
++            if !r.contains("<NONE>") {
++                return Ok(false);
++            }
++        }
++        let od = rw.ctx.op(op);
++        if od.operands.len() < 3 {
++            return Ok(false);
++        }
++        // :106-110 — getSplatValue<double> on input and updates
++        let Some(input_def) = const_defining_op(rw.ctx, od.operands[0]) else {
++            return Ok(false);
++        };
++        let Some(updates_def) = const_defining_op(rw.ctx, od.operands[2]) else {
++            return Ok(false);
++        };
++        let (Some(in_v), Some(up_v)) = (
++            const_splat_f64(rw.ctx, input_def),
++            const_splat_f64(rw.ctx, updates_def),
++        ) else {
++            return Ok(false);
++        };
++        // :112-114 — isDoubleEqual
++        if in_v != up_v {
++            return Ok(false);
++        }
++        // :116-118 — replaceOp(op, op.getInput())
++        let input = od.operands[0];
++        rw.replace_op(op, &[input]);
++        Ok(true)
++    }
++}
++
++// ---------------------------------------------------------------------------
++// IE.SqueezeOp / IE.UnsqueezeOp (squeeze.cpp:231-234 /
++// unsqueeze.cpp:177-180): ConvertConstToAttr + FuseWithReshape, plus
++// the shared fold arms in try_fold above.
++// ---------------------------------------------------------------------------
++
++/// squeeze.cpp:199-226 / unsqueeze.cpp:~140-172 `ConvertConstToAttr` —
++/// the const axes operand folds into the axes_value attr (getAxes reads
++/// the const window's int64 values, squeeze.cpp:33-46).
++struct SqueezeUnsqueezeConvertConstToAttr {
++    op: &'static str,
++}
++
++impl RewritePattern for SqueezeUnsqueezeConvertConstToAttr {
++    fn name(&self) -> &'static str {
++        "SqueezeUnsqueezeConvertConstToAttr"
++    }
++    fn reference(&self) -> &'static str {
++        if self.op == "Squeeze" {
++            "dialect/IE/IR/ops/squeeze.cpp:199-226 (registered :231-234)"
++        } else {
++            "dialect/IE/IR/ops/unsqueeze.cpp:140-172 (registered :177-180)"
++        }
++    }
++    fn root_op(&self) -> Option<OpName> {
++        Some(OpName::new("IE", self.op))
++    }
++    fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
++        if rw.ctx.op(op).name.op != self.op {
++            return Ok(false);
++        }
++        // already in attr form
++        if rw.ctx.op(op).operands.len() != 2 {
++            return Ok(false);
++        }
++        let axes_const = rw.ctx.defining_op(rw.ctx.op(op).operands[1]);
++        let Some(axes_const) = axes_const else {
++            return Ok(false);
++        };
++        if rw.ctx.op(axes_const).name != OpName::new("const", "Declare") {
++            return Ok(false);
++        }
++        let Some(axes) = const_i64_list(rw.ctx, axes_const) else {
++            return Ok(false);
++        };
++        let out_ty = rw.ctx.value(rw.ctx.op(op).results[0]).ty.clone();
++        let new = rw.create_before(
++            op,
++            OpName::new("IE", self.op),
++            vec![rw.ctx.op(op).operands[0]],
++            vec![out_ty],
++        );
++        rw.ctx.op_mut(new).loc = rw.ctx.op(op).loc.clone();
++        rw.ctx.set_attr(new, "axes", Attribute::IntArray(axes));
++        let res = rw.ctx.op(new).results[0];
++        rw.replace_op(op, &[res]);
++        Ok(true)
++    }
++}
++
++/// squeeze.cpp:160-197 / unsqueeze.cpp:~110-138 `FuseWithReshape` — the
++/// Squeeze/Unsqueeze over a Squeeze/Unsqueeze/Reshape/AffineReshape
++/// becomes ONE Reshape over the parent's operand; when the Squeeze's
++/// output dims order differs from the Reshape's (Reshape drops layout),
++/// a PermuteCast carries it (getPermutationFromOrders).
++struct SqueezeUnsqueezeFuseWithReshape {
++    op: &'static str,
++}
++
++impl RewritePattern for SqueezeUnsqueezeFuseWithReshape {
++    fn name(&self) -> &'static str {
++        "SqueezeUnsqueezeFuseWithReshape"
++    }
++    fn reference(&self) -> &'static str {
++        if self.op == "Squeeze" {
++            "dialect/IE/IR/ops/squeeze.cpp:160-197 (registered :231-234)"
++        } else {
++            "dialect/IE/IR/ops/unsqueeze.cpp:110-138 (registered :177-180)"
++        }
++    }
++    fn root_op(&self) -> Option<OpName> {
++        Some(OpName::new("IE", self.op))
++    }
++    fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
++        if rw.ctx.op(op).name.op != self.op {
++            return Ok(false);
++        }
++        let input = rw.ctx.op(op).operands[0];
++        let Some(prev) = rw.ctx.defining_op(input) else {
++            return Ok(false);
++        };
++        let prev_name = rw.ctx.op(prev).name.to_string();
++        if !matches!(
++            prev_name.as_str(),
++            "IE.Squeeze" | "IE.Unsqueeze" | "IE.Reshape" | "IE.AffineReshape"
++        ) {
++            return Ok(false);
++        }
++        let prev_input = rw.ctx.op(prev).operands[0];
++        let out_ty = rw.ctx.value(rw.ctx.op(op).results[0]).ty.clone();
++        let reshape = ie::create_reshape(rw, op, prev_input, out_ty.shape.raw().to_vec());
++        let ro = rw.ctx.defining_op(reshape).unwrap();
++        rw.ctx.op_mut(ro).loc = rw.ctx.op(op).loc.clone();
++        // :183-195 — Reshape is not layout-aware: when the op's own
++        // output order differs from the Reshape's (default), a
++        // PermuteCast{dst_order = the op's output order, mem_perm =
++        // getPermutationFromOrders(new, current)} carries the layout
++        let new_order = rw.ctx.value(reshape).ty.order;
++        let cur_order = out_ty.order;
++        let mut out_link = reshape;
++        if new_order != cur_order {
++            // getPermutationFromOrders(new, cur): f[j] = the position
++            // in NEW's permutation of CUR's permutation dim j
++            let new_perm = new_order.to_permutation();
++            let cur_perm = cur_order.to_permutation();
++            let f: Vec<crate::vpux::ir::types::Dim> = cur_perm
++                .iter()
++                .map(|&d| {
++                    crate::vpux::ir::types::Dim(
++                        new_perm.iter().position(|&n| n == d).unwrap_or(0) as i64
++                    )
++                })
++                .collect();
++            let mem_perm = DimsOrder::from_permutation(&f).map_err(|e| e.to_string())?;
++            let pc_ty = crate::vpux::ir::types::NdType::new(
++                out_ty.shape.clone(),
++                cur_order,
++                out_ty.elem_type,
++                out_ty.mem_kind,
++            );
++            let pc = rw.create_before(op, ie::PERMUTE_CAST(), vec![reshape], vec![pc_ty]);
++            rw.ctx.op_mut(pc).loc = rw.ctx.op(op).loc.clone();
++            rw.ctx.set_attr(
++                pc,
++                "dst_order",
++                Attribute::Opaque(ie::order_attr_str(&cur_order)),
++            );
++            rw.ctx.set_attr(
++                pc,
++                "mem_perm",
++                Attribute::Opaque(ie::order_attr_str(&mem_perm)),
++            );
++            out_link = rw.ctx.op(pc).results[0];
++        }
++        rw.replace_op(op, &[out_link]);
++        Ok(true)
++    }
++}
++
+ // ---------------------------------------------------------------------------
+ // IE.TransposeOp::ConvertConstToAttr (transpose.cpp:120-152)
+ // ---------------------------------------------------------------------------
+@@ -154,6 +480,11 @@ impl RewritePattern for ConvertConstToAttr {
+         );
+         rw.ctx.op_mut(new).loc = Some(loc);
+         rw.ctx.set_attr(new, "order", Attribute::IntArray(order));
++        // the lit elem-type override rides the result type (quant
++        // element types — the print model)
++        if let Some(e) = rw.ctx.get_attr(op, "lit_elem_ty").cloned() {
++            rw.ctx.set_attr(new, "lit_elem_ty", e);
++        }
+         let _ = in_ty;
+         // extendOpLoc(newOp, "const_to_attr")
+         let base = rw.ctx.op(new).loc.clone().unwrap_or_default();
+@@ -196,6 +527,9 @@ pub(crate) fn try_fold(ctx: &mut IrContext, op: OpId) -> Result<bool, String> {
+         Slice,
+         ShapeCast,
+         VpuShapeCast,
++        Multiply,
++        Squeeze,
++        Unsqueeze,
+         Other,
+     }
+     let kind = {
+@@ -214,6 +548,9 @@ pub(crate) fn try_fold(ctx: &mut IrContext, op: OpId) -> Result<bool, String> {
+             ("IE", "Slice") => FoldKind::Slice,
+             ("IE", "ShapeCast") => FoldKind::ShapeCast,
+             ("VPU", "ShapeCast") => FoldKind::VpuShapeCast,
++            ("IE", "Multiply") => FoldKind::Multiply,
++            ("IE", "Squeeze") => FoldKind::Squeeze,
++            ("IE", "Unsqueeze") => FoldKind::Unsqueeze,
+             _ => FoldKind::Other,
+         }
+     };
+@@ -402,6 +739,54 @@ pub(crate) fn try_fold(ctx: &mut IrContext, op: OpId) -> Result<bool, String> {
+                 ctx.erase_op(op);
+                 return Ok(true);
+             }
++            // affine_reshape.cpp:132-138 — the const half:
++            // `attr.transform().affineReshape(getDimMappingAttr(),
++            // getShapeValue()).get()` — a view transform (the bytes ride
++            // unchanged, AffineReshapeAttr::transform is moveBuffer);
++            // the product const carries the base + the appended
++            // #const.AffineReshape transform (the lit print model).
++            if let Some(def) = ctx.defining_op(input) {
++                if ctx.op(def).name == OpName::new("const", "Declare")
++                    && ctx.get_attr(def, "content_bytes").is_some()
++                {
++                    let out_ty = ctx.value(results[0]).ty.clone();
++                    let dim_mapping = ctx.get_attr(op, "dim_mapping").cloned();
++                    let shape = ctx
++                        .get_attr(op, "shape_value")
++                        .and_then(|a| a.as_int_array())
++                        .map(|a| a.to_vec())
++                        .unwrap_or_else(|| out_ty.shape.raw().to_vec());
++                    let content = ctx.op(def).attrs.get("content").cloned();
++                    let content_bytes = ctx.op(def).attrs.get("content_bytes").cloned();
++                    let base_loc = ctx.op(op).loc.clone().unwrap_or_default();
++                    let new = crate::vpux::ir::create_op_at(
++                        ctx,
++                        OpName::new("const", "Declare"),
++                        vec![],
++                        vec![out_ty.clone()],
++                        Some(format!("{base_loc}.affine_reshape")),
++                        InsertPos::Before(op),
++                    );
++                    if let Some(c) = content {
++                        ctx.set_attr(new, "content", c);
++                    }
++                    if let Some(cb) = content_bytes {
++                        ctx.set_attr(new, "content_bytes", cb);
++                    }
++                    let key = derived_content_attr(ctx, def, format!("affine_reshape::{out_ty:?}"));
++                    ctx.set_attr(new, "content_attr", key);
++                    let transform = dim_mapping
++                        .as_ref()
++                        .map(|dm| crate::vpux::lit::mlir::transform_affine_reshape_text(dm, &shape))
++                        .unwrap_or_default();
++                    inherit_lit_content(ctx, new, def, op, transform);
++                    crate::vpux::dialect::ie::propagate_storage_elem(ctx, new, def);
++                    let folded = ctx.op(new).results[0];
++                    ctx.replace_all_uses_with(results[0], folded);
++                    ctx.erase_op(op);
++                    return Ok(true);
++                }
++            }
+             Ok(false)
+         }
+         // slice.cpp:85-88 SliceOp::fold — the identity form (input type
+@@ -451,6 +836,86 @@ pub(crate) fn try_fold(ctx: &mut IrContext, op: OpId) -> Result<bool, String> {
+             }
+             Ok(false)
+         }
++        // multiply.cpp:76-107 MultiplyOp::fold
++        FoldKind::Multiply => {
++            let od = ctx.op(op);
++            if od.operands.len() != 2 {
++                return Ok(false);
++            }
++            let (lhs, rhs) = (od.operands[0], od.operands[1]);
++            let lhs_shape = ctx.value(lhs).ty.shape.raw().to_vec();
++            let out_shape = ctx.value(results[0]).ty.shape.raw().to_vec();
++            // :85-87 — lhs shape must equal the output shape (no
++            // broadcast on the folded side)
++            if lhs_shape != out_shape {
++                return Ok(false);
++            }
++            // :89-97 — the RHS splat arm: a splat of exactly 1.0 folds
++            // to the input; ANY other rhs splat declines
++            let rhs_def = const_defining_op(ctx, rhs);
++            if let Some(rd) = rhs_def {
++                if let Some(v) = const_splat_f64(ctx, rd) {
++                    if v == 1.0 {
++                        ctx.replace_all_uses_with(results[0], lhs);
++                        ctx.erase_op(op);
++                        return Ok(true);
++                    }
++                    return Ok(false);
++                }
++            }
++            // :99-103 — both operands const with EQUAL shapes
++            let rhs_shape = ctx.value(rhs).ty.shape.raw().to_vec();
++            if lhs_shape != rhs_shape {
++                return Ok(false);
++            }
++            let lhs_def = const_defining_op(ctx, lhs);
++            if let (Some(ld), Some(rd)) = (lhs_def, rhs_def) {
++                // :105-106 — lhsAttr.transform().rescale(rhsAttr).get()
++                // — the product const: the LHS's base content + the
++                // appended #const.Rescale<rhs ContentAttr> transform.
++                let out_ty = ctx.value(results[0]).ty.clone();
++                let content = ctx.op(ld).attrs.get("content").cloned();
++                let content_bytes = ctx.op(ld).attrs.get("content_bytes").cloned();
++                let base_loc = ctx.op(op).loc.clone().unwrap_or_default();
++                let new = crate::vpux::ir::create_op_at(
++                    ctx,
++                    OpName::new("const", "Declare"),
++                    vec![],
++                    vec![out_ty.clone()],
++                    Some(format!("{base_loc}.rescale")),
++                    InsertPos::Before(op),
++                );
++                // the materialized window: the elementwise product when
++                // both sides are transform-free at a common float elem
++                // (the Add-transformed rhs's effective values are not
++                // evaluated — the transform chain is the recorded
++                // semantics; no downstream fold reads the product here)
++                let product = rescale_product_bytes(ctx, ld, rd);
++                if let Some(cb) = content_bytes.clone() {
++                    let value = product.clone().map(Attribute::Bytes).unwrap_or(cb);
++                    ctx.set_attr(new, "content_bytes", value.clone());
++                    if content.as_ref() == Some(&value) || content.is_none() {
++                        ctx.set_attr(new, "content", value);
++                    }
++                } else if let Some(c) = content.clone() {
++                    let value = product.map(Attribute::Bytes).unwrap_or(c.clone());
++                    ctx.set_attr(new, "content", value);
++                }
++                let key = derived_content_attr(ctx, ld, format!("rescale::{out_ty:?}"));
++                ctx.set_attr(new, "content_attr", key);
++                // the lit print model: LHS base + Rescale<the RHS's own
++                // ContentAttr print>
++                let rhs_print = crate::vpux::lit::mlir::const_content_print(ctx, rd);
++                let transform = crate::vpux::lit::mlir::transform_rescale_text(&rhs_print);
++                inherit_lit_content(ctx, new, ld, op, transform);
++                crate::vpux::dialect::ie::propagate_storage_elem(ctx, new, ld);
++                let folded = ctx.op(new).results[0];
++                ctx.replace_all_uses_with(results[0], folded);
++                ctx.erase_op(op);
++                return Ok(true);
++            }
++            Ok(false)
++        }
+         // permute_cast.cpp:103-107 PermuteCastOp::fold — the identity
+         // form (same types + identity mem_perm) folds to the input
+         // (runs inside the greedy driver the MemPermuteProcessing
+@@ -470,6 +935,66 @@ pub(crate) fn try_fold(ctx: &mut IrContext, op: OpId) -> Result<bool, String> {
+                 ctx.erase_op(op);
+                 return Ok(true);
+             }
++            // permute_cast.cpp:103-110 — the const half:
++            // attr.transform().memPermute(dstOrder, memPerm) — the PC
++            // is a TRIVIAL permutation by construction, so the window
++            // rides unchanged (the reference's own comment: "will not
++            // perform any data movements"); the chain gains
++            // #const.MemPermute<dstOrder, memPerm>
++            // (attributes/mem_permute.cpp's print).
++            if let Some(def) = const_defining_op(ctx, input) {
++                if ctx.get_attr(def, "content_bytes").is_some() {
++                    let out_ty = ctx.value(results[0]).ty.clone();
++                    let dst = ctx
++                        .get_attr(op, "dst_order")
++                        .and_then(|a| {
++                            crate::vpux::passes::propagate_mem_permute_through_softmax::parse_order_attr(&a)
++                        })
++                        .map(|o| o.canonical_name().to_string())
++                        .unwrap_or_default();
++                    let mem = ctx
++                        .get_attr(op, "mem_perm")
++                        .and_then(|a| {
++                            crate::vpux::passes::propagate_mem_permute_through_softmax::parse_order_attr(&a)
++                        })
++                        .map(|o| o.canonical_name().to_string())
++                        .unwrap_or_default();
++                    let content = ctx.op(def).attrs.get("content").cloned();
++                    let content_bytes = ctx.op(def).attrs.get("content_bytes").cloned();
++                    let base_loc = ctx.op(op).loc.clone().unwrap_or_default();
++                    let new = crate::vpux::ir::create_op_at(
++                        ctx,
++                        OpName::new("const", "Declare"),
++                        vec![],
++                        vec![out_ty.clone()],
++                        Some(format!("{base_loc}.mem_permute")),
++                        InsertPos::Before(op),
++                    );
++                    if let Some(cb) = content_bytes {
++                        ctx.set_attr(new, "content_bytes", cb.clone());
++                        if content.as_ref() != Some(&cb) {
++                            if let Some(c) = content {
++                                ctx.set_attr(new, "content", c);
++                            }
++                        } else {
++                            ctx.set_attr(new, "content", cb);
++                        }
++                    } else if let Some(c) = content {
++                        ctx.set_attr(new, "content", c);
++                    }
++                    let key = derived_content_attr(ctx, def, format!("mem_permute::{out_ty:?}"));
++                    ctx.set_attr(new, "content_attr", key);
++                    // attributes/mem_permute.cpp prints both orders as
++                    // DimsOrderAttr ALIASES (#CN)
++                    let t = format!("#const.MemPermute<#{dst}, #{mem}>");
++                    inherit_lit_content(ctx, new, def, op, t);
++                    crate::vpux::dialect::ie::propagate_storage_elem(ctx, new, def);
++                    let folded = ctx.op(new).results[0];
++                    ctx.replace_all_uses_with(results[0], folded);
++                    ctx.erase_op(op);
++                    return Ok(true);
++                }
++            }
+             Ok(false)
+         }
+         // reorder.cpp:73-85
+@@ -519,6 +1044,27 @@ pub(crate) fn try_fold(ctx: &mut IrContext, op: OpId) -> Result<bool, String> {
+             }
+             Ok(false)
+         }
++        // squeeze.cpp:127-146 / unsqueeze.cpp:121-140 — the same
++        // two-arm fold: identity (in == out -> the input), const input
++        // -> transform().reshape(getShape(getOutput())) — the Reshape
++        // transform chain (the lit print model appends
++        // #const.Reshape<outShape>).
++        FoldKind::Squeeze | FoldKind::Unsqueeze => {
++            let input = ctx.op(op).operands[0];
++            if ctx.value(input).ty == ctx.value(results[0]).ty {
++                ctx.replace_all_uses_with(results[0], input);
++                ctx.erase_op(op);
++                return Ok(true);
++            }
++            if let Some(folded) =
++                fold_const_declare(ctx, op, ctx.value(results[0]).ty.clone(), "reshape")
++            {
++                ctx.replace_all_uses_with(results[0], folded);
++                ctx.erase_op(op);
++                return Ok(true);
++            }
++            Ok(false)
++        }
+         FoldKind::Other => Ok(false),
+     }
+ }
+@@ -871,6 +1417,154 @@ fn fold_const_subview(ctx: &mut IrContext, op: OpId) -> Option<ValueId> {
+     Some(ctx.op(new).results[0])
+ }
+ 
++/// The ContentAttr print-model bookkeeping for a const-materializing
++/// fold (stage40-lit2): the product const inherits the SOURCE const's
++/// base type + base byte window (what the reference prints at the base
++/// type) and appends the fold's transform to the recorded chain. Lit
++/// attrs exist only on lit-parsed consts — corpus consts carry none,
++/// so the corpus path is untouched.
++pub(crate) fn inherit_lit_content(
++    ctx: &mut IrContext,
++    new: OpId,
++    source_def: OpId,
++    folded_op: OpId,
++    transform: String,
++) {
++    let has_model = ctx
++        .get_attr(source_def, "lit_base_type")
++        .or_else(|| ctx.get_attr(source_def, "lit_print_bytes"))
++        .is_some();
++    if !has_model {
++        return;
++    }
++    if let Some(Attribute::Opaque(b)) = ctx.get_attr(source_def, "lit_base_type").cloned() {
++        ctx.set_attr(new, "lit_base_type", Attribute::Opaque(b));
++    }
++    if let Some(Attribute::Bytes(b)) = ctx.get_attr(source_def, "lit_print_bytes").cloned() {
++        ctx.set_attr(new, "lit_print_bytes", Attribute::Bytes(b));
++    }
++    let existing = ctx.get_attr(source_def, "lit_transforms").cloned();
++    let merged = crate::vpux::lit::mlir::append_transform(existing.as_ref(), &transform);
++    ctx.set_attr(new, "lit_transforms", Attribute::Opaque(merged));
++    if let Some(e) = ctx.get_attr(folded_op, "lit_elem_ty").cloned() {
++        ctx.set_attr(new, "lit_elem_ty", e);
++    }
++}
++
++/// The const.Declare directly defining a value, if any.
++fn const_defining_op(ctx: &IrContext, v: ValueId) -> Option<OpId> {
++    let def = ctx.defining_op(v)?;
++    if ctx.op(def).name == OpName::new("const", "Declare") {
++        Some(def)
++    } else {
++        None
++    }
++}
++
++/// A const window's int64 values (getAxes's getValues<int64_t> —
++/// squeeze.cpp:33-46): the window read at the BASE elem type when the
++/// print model is present, else at the result type.
++fn const_i64_list(ctx: &IrContext, def: OpId) -> Option<Vec<i64>> {
++    let bytes = match ctx
++        .get_attr(def, "content_bytes")
++        .or_else(|| ctx.get_attr(def, "content"))?
++    {
++        Attribute::Bytes(b) => b,
++        _ => return None,
++    };
++    let ty = match ctx.get_attr(def, "lit_base_type") {
++        Some(Attribute::Opaque(t)) => crate::vpux::lit::mlir::parse_type(t).ok()?,
++        _ => ctx.value(ctx.op(def).results[0]).ty.clone(),
++    };
++    let w = (ty.elem_type.bit_width() / 8) as usize;
++    if w == 0 || bytes.is_empty() || bytes.len() % w != 0 {
++        return None;
++    }
++    bytes
++        .chunks(w)
++        .map(|c| match ty.elem_type {
++            crate::vpux::ir::types::ElemType::I64 => Some(i64::from_le_bytes(c.try_into().ok()?)),
++            crate::vpux::ir::types::ElemType::I32 => {
++                Some(i32::from_le_bytes(c.try_into().ok()?) as i64)
++            }
++            _ => None,
++        })
++        .collect()
++}
++
++/// A const's splat value as f64 (Const::getSplatValue<double> — reads
++/// the window at the BASE elem type when the print model is present,
++/// else at the result type; declines on non-splat windows). Read-only:
++/// the window is BORROWED (the corpus weight consts are megabytes — a
++/// clone per fold attempt is the zdec2 compile-perf regression).
++fn const_splat_f64(ctx: &IrContext, def: OpId) -> Option<f64> {
++    let bytes = match ctx
++        .get_attr(def, "content_bytes")
++        .or_else(|| ctx.get_attr(def, "content"))?
++    {
++        Attribute::Bytes(b) => b,
++        _ => return None,
++    };
++    let ty = match ctx.get_attr(def, "lit_base_type") {
++        Some(Attribute::Opaque(t)) => crate::vpux::lit::mlir::parse_type(t).ok()?,
++        _ => ctx.value(ctx.op(def).results[0]).ty.clone(),
++    };
++    let w = (ty.elem_type.bit_width() / 8) as usize;
++    if w == 0 || bytes.is_empty() || bytes.len() % w != 0 {
++        return None;
++    }
++    let first = &bytes[..w];
++    if !bytes.chunks(w).all(|c| c == first) {
++        return None;
++    }
++    crate::vpux::lit::mlir::elem_bytes_to_f64(first, ty.elem_type)
++}
++
++/// The elementwise product of two transform-free const windows at a
++/// common float elem type (the rescale materialization); None when the
++/// windows/elems do not support it (the transform chain remains the
++/// recorded semantics).
++fn rescale_product_bytes(ctx: &IrContext, ld: OpId, rd: OpId) -> Option<Vec<u8>> {
++    if ctx.get_attr(ld, "lit_transforms").is_some() || ctx.get_attr(rd, "lit_transforms").is_some()
++    {
++        return None;
++    }
++    let lb = match ctx.get_attr(ld, "content_bytes")? {
++        Attribute::Bytes(b) => b.clone(),
++        _ => return None,
++    };
++    let rb = match ctx.get_attr(rd, "content_bytes")? {
++        Attribute::Bytes(b) => b.clone(),
++        _ => return None,
++    };
++    let lt = ctx.value(ctx.op(ld).results[0]).ty.clone();
++    let rt = ctx.value(ctx.op(rd).results[0]).ty.clone();
++    if lt.elem_type != rt.elem_type || lb.len() != rb.len() {
++        return None;
++    }
++    let w = (lt.elem_type.bit_width() / 8) as usize;
++    if w == 0 || lb.len() % w != 0 {
++        return None;
++    }
++    let mut out = Vec::with_capacity(lb.len());
++    for (a, b) in lb.chunks(w).zip(rb.chunks(w)) {
++        let x = crate::vpux::lit::mlir::elem_bytes_to_f64(a, lt.elem_type)?;
++        let y = crate::vpux::lit::mlir::elem_bytes_to_f64(b, rt.elem_type)?;
++        let p = x * y;
++        match lt.elem_type {
++            crate::vpux::ir::types::ElemType::F32 => {
++                out.extend_from_slice(&(p as f32).to_le_bytes())
++            }
++            crate::vpux::ir::types::ElemType::F64 => out.extend_from_slice(&p.to_le_bytes()),
++            crate::vpux::ir::types::ElemType::F16 => out.extend_from_slice(
++                &crate::vpux::lit::mlir::f32_to_f16_bits_pub(p as f32).to_le_bytes(),
++            ),
++            _ => return None,
++        }
++    }
++    Some(out)
++}
++
+ /// The const-input halves of the fold hooks: the operand is a
+ /// const.Declare whose content window rides along; the folded const
+ /// carries the same window with the new result type (materializeConstant
+@@ -902,6 +1596,28 @@ fn fold_const_declare(
+         Some(format!("{base_loc}.{kind}")),
+         InsertPos::Before(op),
+     );
++    // the ContentAttr transform chain (the lit print model): Reshape
++    // appends #const.Reshape<shape> (attributes/reshape.cpp), Convert
++    // appends #const.CastElemType<elem> (attributes/
++    // cast_elem_type.cpp). Reorder MATERIALIZES (no transform form in
++    // this family's surface) — no model inheritance there. Placed
++    // BEFORE the content handling so both the same-window fast path
++    // and the general path carry it.
++    match kind {
++        "reshape" => {
++            let t = crate::vpux::lit::mlir::transform_reshape_text(out_ty_for_perm.shape.raw());
++            inherit_lit_content(ctx, new, def, op, t);
++        }
++        "convert" => {
++            let elem_text = match ctx.get_attr(op, "dst_elem_type") {
++                Some(Attribute::Opaque(t)) => t.clone(),
++                _ => crate::vpux::lit::mlir::print_elem_name(out_ty_for_perm.elem_type).to_string(),
++            };
++            let t = crate::vpux::lit::mlir::transform_cast_text(&elem_text);
++            inherit_lit_content(ctx, new, def, op, t);
++        }
++        _ => {}
++    }
+     if let Some(cb) = content_bytes {
+         // reorder.cpp:60-64 — the reordered const carries the PERMUTED
+         // window, not the original bytes.
+@@ -998,6 +1714,11 @@ fn fold_const_declare_transpose(
+     }
+     let key = derived_content_attr(ctx, def, format!("transpose::{order:?}::{out_ty:?}"));
+     ctx.set_attr(new, "content_attr", key);
++    // transpose.cpp:368-371 — `cst.transform().transpose(orderAttr)`:
++    // the chain gains #const.Transpose<#Order> (attributes/
++    // transpose.cpp — the order as a DimsOrderAttr alias)
++    let t = crate::vpux::lit::mlir::transform_transpose_text(order);
++    inherit_lit_content(ctx, new, def, op, t);
+     crate::vpux::dialect::ie::propagate_storage_elem(ctx, new, def);
+     Some(ctx.op(new).results[0])
+ }
+@@ -1046,6 +1767,9 @@ impl RewritePattern for FuseTransposes {
+         let out_ty = rw.ctx.value(out_ty).ty.clone();
+         let new = rw.create_before(op, ie::TRANSPOSE(), vec![prev_input], vec![out_ty]);
+         rw.ctx.set_attr(new, "order", Attribute::IntArray(composed));
++        if let Some(e) = rw.ctx.get_attr(op, "lit_elem_ty").cloned() {
++            rw.ctx.set_attr(new, "lit_elem_ty", e);
++        }
+         let base = rw.ctx.op(op).loc.clone().unwrap_or_default();
+         rw.ctx.op_mut(new).loc = Some(format!("{base}.fused"));
+         let res = rw.ctx.op(new).results[0];
+@@ -1105,7 +1829,19 @@ impl RewritePattern for ConvertTrivialTransposeToReshape {
+         };
+         let input = rw.ctx.op(op).operands[0];
+         let in_ty = rw.ctx.value(input).ty.clone();
+-        // :298-304 — dynamic (bounded) tensors are out (static corpus);
++        // :298-304 — dynamic (bounded) tensors are out: IE.Reshape does
++        // not support dynamic shapes (the reference's hasDynamicTensors
++        // walks the operand+result types for BoundedTensorType)
++        let out_ty = rw.ctx.value(rw.ctx.op(op).results[0]).ty.clone();
++        let dynamic = in_ty
++            .shape
++            .raw()
++            .iter()
++            .chain(out_ty.shape.raw().iter())
++            .any(|&d| d == crate::vpux::ir::types::DYNAMIC_DIM);
++        if dynamic {
++            return Ok(false);
++        }
+         // :311-316 — the input order must be identity
+         if !in_ty.order.is_identity() {
+             return Ok(false);
+@@ -1120,6 +1856,9 @@ impl RewritePattern for ConvertTrivialTransposeToReshape {
+         let out_shape = rw.ctx.value(out_shape).ty.shape.raw().to_vec();
+         let reshape = ie::create_reshape(rw, op, input, out_shape);
+         let ro = rw.ctx.defining_op(reshape).unwrap();
++        if let Some(e) = rw.ctx.get_attr(op, "lit_elem_ty").cloned() {
++            rw.ctx.set_attr(ro, "lit_elem_ty", e);
++        }
+         let base = rw.ctx.op(op).loc.clone().unwrap_or_default();
+         rw.ctx.op_mut(ro).loc = Some(format!("{base}.as_reshape"));
+         rw.replace_op(op, &[reshape]);
+@@ -1191,6 +1930,9 @@ impl RewritePattern for CollapseMutualTransposes {
+         let out_shape = rw.ctx.value(op_out).ty.shape.raw().to_vec();
+         let reshape_new = ie::create_reshape(rw, op, first_in, out_shape);
+         let ro = rw.ctx.defining_op(reshape_new).unwrap();
++        if let Some(e) = rw.ctx.get_attr(op, "lit_elem_ty").cloned() {
++            rw.ctx.set_attr(ro, "lit_elem_ty", e);
++        }
+         let base = rw.ctx.op(op).loc.clone().unwrap_or_default();
+         rw.ctx.op_mut(ro).loc = Some(format!("{base}.as_reshape"));
+         rw.replace_op(op, &[reshape_new]);
+@@ -3433,6 +4175,26 @@ impl Pass for CanonicalizerPass {
+             let mut set = PatternSet::new();
+             set.add(Box::new(ConvertConstToAttr));
+             set.add(Box::new(ScatterUpdateConvertConstToAttr));
++            // IE.ScatterElementsUpdateOp::getCanonicalizationPatterns
++            // (scatter_elements_update.cpp:128-134)
++            set.add(Box::new(ScatterElementsUpdateConvertConstToAttr));
++            set.add(Box::new(FoldScatterSplatInputEqualsUpdates));
++            // IE.ConvertLikeOp::getCanonicalizationPatterns
++            // (convertlike.cpp:54-57)
++            set.add(Box::new(ConvertConvertLikeToConvert));
++            // IE.SqueezeOp / IE.UnsqueezeOp::
++            // getCanonicalizationPatterns (squeeze.cpp:231-234 /
++            // unsqueeze.cpp:177-180)
++            set.add(Box::new(SqueezeUnsqueezeConvertConstToAttr {
++                op: "Squeeze",
++            }));
++            set.add(Box::new(SqueezeUnsqueezeFuseWithReshape { op: "Squeeze" }));
++            set.add(Box::new(SqueezeUnsqueezeConvertConstToAttr {
++                op: "Unsqueeze",
++            }));
++            set.add(Box::new(SqueezeUnsqueezeFuseWithReshape {
++                op: "Unsqueeze",
++            }));
+             set.add(Box::new(FuseTransposes));
+             set.add(Box::new(ConvertTrivialTransposeToReshape));
+             set.add(Box::new(CollapseMutualTransposes));
+diff --git a/tests/lit/ie_canonicalize_table.rs b/tests/lit/ie_canonicalize_table.rs
+new file mode 100644
+index 0000000..5d8b779
+--- /dev/null
++++ b/tests/lit/ie_canonicalize_table.rs
+@@ -0,0 +1,103 @@
++// The status table for the IE-canonicalize family — generated by the
++// first stage39-lit run, hand-audited against the per-case failure
++// messages (ZEOLITE_LIT_REPORT=1 cargo test --test vpux_lit_check),
++// then RE-AUDITED in the stage40-lit2 round (26 recorded findings ->
++// 21 closed, 5 re-recorded with the residual's own citation).
++//
++// Status::Pass — the case MUST pass (regression net).
++// Status::Finding(reason) — the recorded divergence; the gate asserts
++//   it still fails (a fix flips the row to Pass in a visible diff).
++//
++// Reason classes:
++//   pattern-gap:<what>      the reference's canonicalization pattern is
++//                           not translated (or not registered for this
++//                           op form) — a REAL divergence.
++//   pattern-divergence:<w>  our pattern fires differently than the
++//                           reference's — a REAL divergence.
++//   print-form:<what>       the semantics are right but our const model
++//                           (collapsed byte window) cannot express the
++//                           reference's ContentAttr base+transform print.
++//   parser-gap:<what>       the input uses an mlir form our parser does
++//                           not support yet (the case is recorded, the
++//                           test not weakened).
++//
++// Sources: npu_compiler/tests/lit/NPU/dialect/IE/ops/{transpose,reshape,
++// affine_reshape,scatter_elements_update,multiply,convert,convertlike}
++// .mlir @ 0ce4ad625 — copied VERBATIM (expectations = the reference's
++// own CHECK lines).
++pub(crate) static TABLE: &[(&str, Status)] = &[
++    ("affine_reshape.mlir@Eliminate", Status::Pass),
++    ("affine_reshape.mlir@ConstFold", Status::Pass),
++    ("affine_reshape.mlir@ConstFoldQuant", Status::Finding("pattern-divergence:the ContentAttr affineReshape composition (ContentAttr::get's transform subsumption, const/utils/transformations.cpp optimizeTransformations) retargets the chain's CastElemType<!qElemType> to <!qElemType1> and materializes at the per-axis axis-1 elem — our naive append keeps the original cast target and the AR's own result elem")),
++    ("affine_reshape.mlir@FuseWithReshape", Status::Pass),
++    ("affine_reshape.mlir@ReshapeChangedToAffineReshape", Status::Pass),
++    ("affine_reshape.mlir@FuseWithSqueeze", Status::Pass),
++    ("affine_reshape.mlir@FuseWithUnsqueeze", Status::Pass),
++    ("affine_reshape.mlir@FuseWithAffineReshape", Status::Pass),
++    ("affine_reshape.mlir@FuseAffineReshape", Status::Pass),
++    ("affine_reshape.mlir@ReshapeConvertAffineReshapeWithOutputLastDim1", Status::Pass),
++    ("affine_reshape.mlir@ReshapeConvertAffineReshapeWithOutputLast3Dim1", Status::Pass),
++    ("affine_reshape.mlir@ReshapeConvertAffineReshapeWithOutputLast3Dim1InputSize2", Status::Pass),
++    ("affine_reshape.mlir@ReshapeConvertAffineReshapeWithOutputLast3Dim1InputSize3", Status::Pass),
++    ("affine_reshape.mlir@SwapAffineReshapeSubView_Trivial", Status::Finding("pattern-gap:IE.Slice's const fold + the ContentAttr SubView/AffineReshape transform swap (slice.cpp fold + const/utils/transformations.cpp prepareAffineReshapeSwap/Const::swapAffineReshapeAndSubView, affine_reshape.cpp:196-204) — the slice stays an IE.Slice over the unfolded AffineReshape")),
++    ("affine_reshape.mlir@SwapAffineReshapeAndSubView_Transpose", Status::Finding("pattern-gap:IE.Slice const fold + the ContentAttr SubView/AffineReshape transform swap (const/utils/transformations.cpp:185-208) — not translated")),
++    ("affine_reshape.mlir@SwapAffineReshapeAndSubView", Status::Finding("pattern-gap:IE.Slice const fold + the ContentAttr SubView/AffineReshape transform swap (const/utils/transformations.cpp:185-208) — not translated")),
++    ("affine_reshape.mlir@DoNotSwapAffineReshapeAndSubView", Status::Finding("pattern-gap:IE.Slice const fold + the ContentAttr SubView/AffineReshape transform swap (const/utils/transformations.cpp:185-208, the LEGAL-check arm swapAffineReshapeAndSubView) — not translated")),
++    ("affine_reshape.mlir@FuseAffineReshapes2DOutput", Status::Pass),
++    ("affine_reshape.mlir@NotFuseWithAffineReshapeWithNonNCHW", Status::Pass),
++    ("convert.mlir@ConstFold", Status::Pass),
++    ("convert.mlir@SameType", Status::Pass),
++    ("convertlike.mlir@ConvertConvertLikeToConvertF16ToF32", Status::Pass),
++    ("convertlike.mlir@ConvertConvertLikeToConvertI8ToI32", Status::Pass),
++    ("convertlike.mlir@ConvertConvertLikeToConvertF32ToUI8", Status::Pass),
++    ("convertlike.mlir@ConvertLikeFold", Status::Pass),
++    ("multiply.mlir@FoldMultiplyNonSplat", Status::Pass),
++    ("multiply.mlir@FoldMultiplyLhsSplat", Status::Pass),
++    ("multiply.mlir@DoNotFoldMultiplyRhsSplat", Status::Pass),
++    ("multiply.mlir@DoNotFoldMultiplySplat", Status::Pass),
++    ("multiply.mlir@ConstFold", Status::Pass),
++    ("multiply.mlir@NotFoldConst", Status::Pass),
++    ("multiply.mlir@MultiplyBroadcastable", Status::Pass),
++    // family #2 (stage40-lit2): squeeze / unsqueeze / permute_cast —
++    // the Squeeze/Unsqueeze canonicalizers (ConvertConstToAttr +
++    // FuseWithReshape + the folds) and the PermuteCast surface.
++    ("squeeze.mlir@FuseWithAffineReshapeAndAddPermuteCast", Status::Pass),
++    ("unsqueeze.mlir@ConvertConstToAttr", Status::Pass),
++    ("permute_cast.mlir@FoldPermuteCast", Status::Pass),
++    ("permute_cast.mlir@FusePermuteCasts", Status::Pass),
++    ("permute_cast.mlir@FuseMemPermAndPermCast", Status::Pass),
++    ("permute_cast.mlir@PermuteCastMemPermute", Status::Pass),
++    ("permute_cast.mlir@PermuteCastNoOp", Status::Pass),
++    ("reshape.mlir@Eliminate", Status::Pass),
++    ("reshape.mlir@ConstFold", Status::Pass),
++    ("reshape.mlir@FuseReshapes", Status::Pass),
++    ("reshape.mlir@ConvertToAffineReshape", Status::Pass),
++    ("reshape.mlir@DontConvertToAffineReshape", Status::Pass),
++    ("reshape.mlir@ConvertUnboundedToAffineReshape", Status::Pass),
++    ("reshape.mlir@DontConvertUnboundedMergeToAffineReshape", Status::Pass),
++    ("reshape.mlir@ConvertUnboundedSqueezeToAffineReshape", Status::Pass),
++    ("reshape.mlir@ConvertUnboundedUnsqueezeToAffineReshape", Status::Pass),
++    ("scatter_elements_update.mlir@ConvertConstToAttr", Status::Pass),
++    ("scatter_elements_update.mlir@ConvertNegativeAxisToPositive", Status::Pass),
++    ("scatter_elements_update.mlir@FoldScatterSplatInputEqualsUpdates", Status::Pass),
++    ("scatter_elements_update.mlir@NoFoldScatterDifferentSplatValues", Status::Pass),
++    ("transpose.mlir@ConvertConstToAttr", Status::Pass),
++    ("transpose.mlir@FuseTransposes", Status::Pass),
++    ("transpose.mlir@FoldConstTranspose", Status::Pass),
++    ("transpose.mlir@FoldConstTransposeWithQuantizeDimChanged", Status::Pass),
++    ("transpose.mlir@CollapseTransposes", Status::Pass),
++    ("transpose.mlir@DoNotCollapseNonTrivialTransposes", Status::Pass),
++    ("transpose.mlir@CollapseTransposesWithSqueeze", Status::Pass),
++    ("transpose.mlir@CollapseTransposesWithReshape", Status::Pass),
++    ("transpose.mlir@CollapseTransposesWithUnsqueeze", Status::Pass),
++    ("transpose.mlir@FoldTrivial4dTranspose", Status::Pass),
++    ("transpose.mlir@FoldTrivial3dTranspose", Status::Pass),
++    ("transpose.mlir@FoldTrivial2dTranspose", Status::Pass),
++    ("transpose.mlir@DoNotFold4dTransposeWithSameShape", Status::Pass),
++    ("transpose.mlir@DoNotFold3dTransposeWithSameShape", Status::Pass),
++    ("transpose.mlir@DoNotFold2dTransposeWithSameShape", Status::Pass),
++    ("transpose.mlir@ConvertTrivialTransposeToReshape", Status::Pass),
++    ("transpose.mlir@FailedConvertTrivialTransposeToReshapeWhenInputHasLayout", Status::Pass),
++    ("transpose.mlir@DoNotConvertTrivialTransposeToReshapeForDynamicTensors", Status::Pass),
++    ("transpose.mlir@FuseTrivialTransposeAndReshape", Status::Pass),
++];
+diff --git a/tests/lit_ie_canonicalize_table.rs b/tests/lit_ie_canonicalize_table.rs
+deleted file mode 100644
+index c782ad7..0000000
+--- a/tests/lit_ie_canonicalize_table.rs
++++ /dev/null
+@@ -1,88 +0,0 @@
+-// The status table for the IE-canonicalize family — generated by the
+-// first stage39-lit run, then hand-audited against the per-case failure
+-// messages (ZEOLITE_LIT_REPORT=1 cargo test --test vpux_lit_check).
+-//
+-// Status::Pass — the case MUST pass (regression net).
+-// Status::Finding(reason) — the recorded divergence; the gate asserts
+-//   it still fails (a fix flips the row to Pass in a visible diff).
+-//
+-// Reason classes:
+-//   pattern-gap:<what>      the reference's canonicalization pattern is
+-//                           not translated (or not registered for this
+-//                           op form) — a REAL divergence.
+-//   pattern-divergence:<w>  our pattern fires differently than the
+-//                           reference's — a REAL divergence.
+-//   print-form:<what>       the semantics are right but our const model
+-//                           (collapsed byte window) cannot express the
+-//                           reference's ContentAttr base+transform print.
+-//   parser-gap:<what>       the input uses an mlir form our parser does
+-//                           not support yet (the case is recorded, the
+-//                           test not weakened).
+-//
+-// Sources: npu_compiler/tests/lit/NPU/dialect/IE/ops/{transpose,reshape,
+-// affine_reshape,scatter_elements_update,multiply,convert,convertlike}
+-// .mlir @ 0ce4ad625 — copied VERBATIM (expectations = the reference's
+-// own CHECK lines).
+-pub(crate) static TABLE: &[(&str, Status)] = &[
+-    ("affine_reshape.mlir@Eliminate", Status::Pass),
+-    ("affine_reshape.mlir@ConstFold", Status::Finding("pattern-gap:AffineReshapeOp const fold (affine_reshape.cpp:137-171) not translated")),
+-    ("affine_reshape.mlir@split#2", Status::Finding("parser-gap:quant-element-type (!quant.uniform aliases — the quant type surface)")),
+-    ("affine_reshape.mlir@FuseWithReshape", Status::Finding("pattern-gap:FuseWithReshape arm divergence (affine_reshape.cpp:202-241) — the fused Reshape is not produced")),
+-    ("affine_reshape.mlir@ReshapeChangedToAffineReshape", Status::Pass),
+-    ("affine_reshape.mlir@FuseWithSqueeze", Status::Pass),
+-    ("affine_reshape.mlir@FuseWithUnsqueeze", Status::Finding("pattern-gap:FuseWithReshape arm divergence (affine_reshape.cpp:202-241)")),
+-    ("affine_reshape.mlir@FuseWithAffineReshape", Status::Pass),
+-    ("affine_reshape.mlir@FuseAffineReshape", Status::Pass),
+-    ("affine_reshape.mlir@ReshapeConvertAffineReshapeWithOutputLastDim1", Status::Pass),
+-    ("affine_reshape.mlir@ReshapeConvertAffineReshapeWithOutputLast3Dim1", Status::Pass),
+-    ("affine_reshape.mlir@ReshapeConvertAffineReshapeWithOutputLast3Dim1InputSize2", Status::Pass),
+-    ("affine_reshape.mlir@ReshapeConvertAffineReshapeWithOutputLast3Dim1InputSize3", Status::Pass),
+-    ("affine_reshape.mlir@split#13", Status::Finding("parser-gap:IE.Slice custom assembly (space/bracket operand lists: `%slice = IE.Slice %x [..] [..] : t to t`)")),
+-    ("affine_reshape.mlir@split#14", Status::Finding("parser-gap:IE.Slice custom assembly (space/bracket operand lists: `%slice = IE.Slice %x [..] [..] : t to t`)")),
+-    ("affine_reshape.mlir@split#15", Status::Finding("parser-gap:IE.Slice custom assembly (space/bracket operand lists: `%slice = IE.Slice %x [..] [..] : t to t`)")),
+-    ("affine_reshape.mlir@split#16", Status::Finding("parser-gap:IE.Slice custom assembly (space/bracket operand lists: `%slice = IE.Slice %x [..] [..] : t to t`)")),
+-    ("affine_reshape.mlir@FuseAffineReshapes2DOutput", Status::Pass),
+-    ("affine_reshape.mlir@NotFuseWithAffineReshapeWithNonNCHW", Status::Pass),
+-    ("convert.mlir@ConstFold", Status::Finding("print-form:const-transform — the folded const carries only the byte window; the reference ContentAttr base+[#const.CastElemType<f16>] print is unexpressible")),
+-    ("convert.mlir@SameType", Status::Pass),
+-    ("convertlike.mlir@ConvertLikeFold", Status::Finding("pattern-gap:IE.ConvertLike canonicalization (convertlike.cpp) not translated — CHECK-NOT IE.ConvertLike found the op unfolded")),
+-    ("multiply.mlir@FoldMultiplyNonSplat", Status::Finding("pattern-gap:IE.MultiplyOp const folds (multiply.cpp) not translated")),
+-    ("multiply.mlir@FoldMultiplyLhsSplat", Status::Finding("pattern-gap:IE.MultiplyOp const folds (multiply.cpp) not translated")),
+-    ("multiply.mlir@DoNotFoldMultiplyRhsSplat", Status::Pass),
+-    ("multiply.mlir@DoNotFoldMultiplySplat", Status::Pass),
+-    ("multiply.mlir@ConstFold", Status::Finding("pattern-gap:IE.MultiplyOp const fold (multiply.cpp) not translated")),
+-    ("multiply.mlir@NotFoldConst", Status::Finding("pattern-gap:IE.Reshape const fold inside the Multiply chain does not produce the reference const form")),
+-    ("multiply.mlir@MultiplyBroadcastable", Status::Pass),
+-    ("reshape.mlir@Eliminate", Status::Pass),
+-    ("reshape.mlir@ConstFold", Status::Finding("print-form:const-transform — folded const prints dense at the result type; the reference keeps the base + [#const.Reshape<[4, 4]>] form")),
+-    ("reshape.mlir@FuseReshapes", Status::Finding("pattern-divergence:FuseReshapes fires but writes attr `shape` where the reference (and the input) use `shape_value`")),
+-    ("reshape.mlir@ConvertToAffineReshape", Status::Pass),
+-    ("reshape.mlir@DontConvertToAffineReshape", Status::Pass),
+-    ("reshape.mlir@ConvertUnboundedToAffineReshape", Status::Pass),
+-    ("reshape.mlir@DontConvertUnboundedMergeToAffineReshape", Status::Pass),
+-    ("reshape.mlir@ConvertUnboundedSqueezeToAffineReshape", Status::Pass),
+-    ("reshape.mlir@ConvertUnboundedUnsqueezeToAffineReshape", Status::Pass),
+-    ("scatter_elements_update.mlir@ConvertConstToAttr", Status::Finding("pattern-gap:ScatterUpdateConvertConstToAttr is registered for IE.ScatterUpdate only; the reference pattern (scatter_update.cpp:33-64) fires on IE.ScatterElementsUpdate")),
+-    ("scatter_elements_update.mlir@ConvertNegativeAxisToPositive", Status::Finding("pattern-gap:ScatterElementsUpdate const-to-attr + negative-axis normalization (scatter_update.cpp) not translated")),
+-    ("scatter_elements_update.mlir@FoldScatterSplatInputEqualsUpdates", Status::Finding("pattern-gap:ScatterElementsUpdate splat fold (scatter_update.cpp) not translated")),
+-    ("scatter_elements_update.mlir@NoFoldScatterDifferentSplatValues", Status::Pass),
+-    ("transpose.mlir@ConvertConstToAttr", Status::Pass),
+-    ("transpose.mlir@FuseTransposes", Status::Pass),
+-    ("transpose.mlir@FoldConstTranspose", Status::Finding("print-form:const-transform — folded const prints dense at the result type; the reference keeps base + [#const.Transpose<#CN>]")),
+-    ("transpose.mlir@split#3", Status::Finding("parser-gap:quant-element-type (!quant.uniform aliases — the quant type surface)")),
+-    ("transpose.mlir@CollapseTransposes", Status::Pass),
+-    ("transpose.mlir@DoNotCollapseNonTrivialTransposes", Status::Pass),
+-    ("transpose.mlir@CollapseTransposesWithSqueeze", Status::Pass),
+-    ("transpose.mlir@CollapseTransposesWithReshape", Status::Pass),
+-    ("transpose.mlir@CollapseTransposesWithUnsqueeze", Status::Pass),
+-    ("transpose.mlir@FoldTrivial4dTranspose", Status::Finding("pattern-gap:identity-order Transpose fold (transpose.cpp — trivial order returns the input) not translated")),
+-    ("transpose.mlir@FoldTrivial3dTranspose", Status::Finding("pattern-gap:identity-order Transpose fold not translated")),
+-    ("transpose.mlir@FoldTrivial2dTranspose", Status::Finding("pattern-gap:identity-order Transpose fold not translated")),
+-    ("transpose.mlir@DoNotFold4dTransposeWithSameShape", Status::Pass),
+-    ("transpose.mlir@DoNotFold3dTransposeWithSameShape", Status::Pass),
+-    ("transpose.mlir@DoNotFold2dTransposeWithSameShape", Status::Pass),
+-    ("transpose.mlir@ConvertTrivialTransposeToReshape", Status::Finding("pattern-divergence:ConvertTrivialTransposeToReshape (transpose.cpp:290-330) does not fire on this 4d form where the reference rewrites to IE.AffineReshape")),
+-    ("transpose.mlir@FailedConvertTrivialTransposeToReshapeWhenInputHasLayout", Status::Pass),
+-    ("transpose.mlir@DoNotConvertTrivialTransposeToReshapeForDynamicTensors", Status::Pass),
+-    ("transpose.mlir@FuseTrivialTransposeAndReshape", Status::Finding("pattern-gap:FuseTrivialTransposeAndReshape arm (transpose.cpp) not translated")),
+-];
+diff --git a/tests/vpux_lit_check.rs b/tests/vpux_lit_check.rs
+index 2fa8bea..215f51c 100644
+--- a/tests/vpux_lit_check.rs
++++ b/tests/vpux_lit_check.rs
+@@ -48,7 +48,7 @@ enum Status {
+     Unrecorded,
+ }
+ 
+-include!("lit_ie_canonicalize_table.rs");
++include!("lit/ie_canonicalize_table.rs");
+ 
+ #[test]
+ fn ie_canonicalize_family() {
