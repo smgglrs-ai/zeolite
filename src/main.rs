@@ -2287,16 +2287,18 @@ fn main() {
                 std::process::exit(1);
             }
         }
-        "vpux-dsie" => {
-            // zeolite vpux-dsie <model.xml> <model.bin> [ref-census.txt]
-            // — THE THIRD-MILE WALK: the full default chain over the LLM
-            // graph (deserialize → nGraph passes → IE import → the IE
+        "vpux-ie-walk" | "vpux-dsie" => {
+            // zeolite vpux-ie-walk <model.xml> <model.bin> [ref-census.txt]
+            // — THE IE-PIPELINE WALK (model-agnostic; historically named
+            // "vpux-dsie" from the campaign that built it — the alias is
+            // kept for the recorded scripts): the full default chain over
+            // an LLM graph (deserialize → nGraph passes → IE import → the IE
             // DefaultHW pipeline at the PINNED member order), recording
             // per-member wall time + census delta — the scale-fitness
-            // check at 4787-op scale — and the final IE-exit census,
-            // diffed against the reference dump's own census at the
-            // ConvertIEToVPUNCE entry (scripts/ds-ie-census.sh, the
-            // committed docs/data/census/ds-ie-exit.txt). Translated
+            // check — and the final IE-exit census, diffed against the
+            // reference dump's own census at the ConvertIEToVPUNCE entry
+            // (scripts/ds-ie-census.sh, the committed
+            // docs/data/census/ds-ie-exit.txt). Translated
             // members run at their pinned positions; gap members are
             // recorded loudly in the walk table (never silently
             // skipped); a translated member FAILING stops the walk (the
@@ -2304,7 +2306,7 @@ fn main() {
             let (x, b, rc) = match (args.get(2), args.get(3), args.get(4)) {
                 (Some(x), Some(b), c) => (x.clone(), b.clone(), c.cloned()),
                 _ => {
-                    eprintln!("usage: zeolite vpux-dsie <model.xml> <model.bin> [ref-census.txt]");
+                    eprintln!("usage: zeolite vpux-ie-walk <model.xml> <model.bin> [ref-census.txt]");
                     std::process::exit(2);
                 }
             };
