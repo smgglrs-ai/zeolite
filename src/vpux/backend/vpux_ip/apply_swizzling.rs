@@ -98,6 +98,18 @@ impl Pass for ApplySwizzlingPass {
             };
             let result = ctx.op(c).results[0];
             ctx.values[result.0 as usize].ty = new_ty;
+            // ROUND-4 (qwen): the swizzle product's content IS the
+            // final form at the output elem (the reference's
+            // SwizzleConstantAttr::transform allocates the temp buffer
+            // at inferOutputType's elem — no storage duality survives).
+            // The expand pass's storage_elem marker (the f32-storage
+            // convention over an f16-typed const) must NOT survive the
+            // materialization: const_bytes_at_type would re-apply the
+            // f32->f16 conversion to the already-converted bytes at
+            // every later read (the [48,16] DW weights const emitted
+            // 1024 B of garbage where the golden carries the 2048-B
+            // swizzled splat).
+            ctx.remove_attr(c, "storage_elem");
             // MILE-46 (memory): ONE Arc, two attr references — the
             // clone-the-Vec form held two separate window copies
             let shared: std::sync::Arc<[u8]> = swizzled.into();
@@ -164,5 +176,61 @@ mod tests {
         let mut padded = data.clone();
         padded.resize(1024, 0);
         assert_eq!(swizzle_bytes(&padded), padded);
+    }
+
+    /// ROUND-4 (qwen): the swizzle product must NOT keep the expand
+    /// pass's storage_elem marker — the reference's
+    /// SwizzleConstantAttr::transform materializes the final content at
+    /// the output elem (no storage duality). With the marker left on,
+    /// const_bytes_at_type re-applies the f32->f16 conversion to the
+    /// already-converted bytes at every later read (the [48,16] DW
+    /// weights const emitted 1024 B of garbage where the golden
+    /// carries the 2048-B swizzled splat).
+    #[test]
+    fn the_swizzle_product_drops_the_storage_elem_marker() {
+        use crate::vpux::ir::types::{DimsOrder, ElemType, MemoryKind, NdType, Shape};
+        use crate::vpux::ir::{Attribute, OpBuilder, OpName};
+
+        let mut ctx = IrContext::default();
+        let mb = ctx.module_block();
+        let mut b = OpBuilder::new(&mut ctx);
+        // an f16-typed const whose payload rides the f32 storage-elem
+        // convention (the expand pass's product): [48,16,1,1]f16 = the
+        // (v, 0x15) splat rows, stored as 1536 f16 bytes
+        let ty = NdType::new(
+            Shape(vec![48, 16, 1, 1]),
+            DimsOrder::NCHW,
+            ElemType::F16,
+            MemoryKind::DDR,
+        );
+        let c = b.create(OpName::new("const", "Declare"), vec![], vec![ty], mb);
+        // the payload rides the f32-storage convention (the expand
+        // pass's product): each f16 elem stored as f32, 3072 B total
+        let mut payload = Vec::with_capacity(3072);
+        for _ in 0..48 {
+            payload.extend_from_slice(&0.0883883476f32.to_le_bytes());
+            payload.extend_from_slice(&[0f32.to_le_bytes(); 15].concat());
+        }
+        let shared: std::sync::Arc<[u8]> = payload.into();
+        ctx.set_attr(c, "content_bytes", Attribute::Bytes(shared.clone()));
+        ctx.set_attr(c, "content", Attribute::Bytes(shared));
+        ctx.set_attr(c, "storage_elem", Attribute::Str("f32".into()));
+        ctx.set_attr(c, "swizzlingKey", Attribute::Str("5".into()));
+
+        let pc = PassContext::default();
+        ApplySwizzlingPass.run(&mut ctx, &pc).unwrap();
+
+        // the marker is GONE and the materialized bytes are the full
+        // 2048-B swizzled product (the type [1024]f16 == 2048 B)
+        assert!(
+            ctx.get_attr(c, "storage_elem").is_none(),
+            "the swizzle product must drop the storage_elem marker"
+        );
+        let bytes = crate::vpux::dialect::ie::const_bytes_at_type(&ctx, c).unwrap();
+        assert_eq!(bytes.len(), 2048, "the aligned swizzle product size");
+        assert_eq!(&bytes[0..2], &0x2DA8u16.to_le_bytes());
+        // page 0 is the identity: the first 32 rows keep the
+        // (v, 0x15) form
+        assert_eq!(&bytes[32..34], &0x2DA8u16.to_le_bytes());
     }
 }
