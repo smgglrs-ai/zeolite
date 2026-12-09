@@ -452,6 +452,12 @@ pub fn get_kernel_info(ctx: &IrContext, op: OpId) -> Result<KernelInfo, PassErro
         // :1773-1775 — GreaterOp: no attrs, the entry
         // "eltwise_greater"
         ("VPU", "Greater") => Ok(KernelInfo::with_entry(Vec::new(), "eltwise_greater")),
+        // :1764-1766 — EqualOp: no attrs, the entry "eltwise_equal"
+        // (the qwen mask chain's Equal)
+        ("VPU", "Equal") => Ok(KernelInfo::with_entry(Vec::new(), "eltwise_equal")),
+        // :1604-1606 — ScatterNDUpdateOp: no attrs, the entry
+        // "scatter_nd_update" (the qwen KV-window position gating)
+        ("VPU", "ScatterNDUpdate") => Ok(KernelInfo::with_entry(Vec::new(), "scatter_nd_update")),
         // :2870-2873 — SelectOp: getKernelImpl (sw_kernel.cpp:1102-1110)
         // — si32 outputs eltwise_select_p01, the f16 default
         // eltwise_select_p00; the layer name "eltwise_select"

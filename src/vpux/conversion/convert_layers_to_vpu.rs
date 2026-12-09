@@ -380,6 +380,76 @@ drr_rename!(
     vpu::SELECT
 );
 
+// THE QWEN MASK-CHAIN COMPARISON FAMILY (the createEltwiseOp renames
+// the DeepSeek graph never reached — its mask was BitwiseAnd; the
+// qwen2 idiom is Equal over the attention-mask chain):
+// :1063-1067 — IE.Less -> VPU.Less
+const IE_LESS: fn() -> OpName = || OpName::new("IE", "Less");
+drr_rename!(
+    RewriteLess,
+    "RewriteLess",
+    "conversion/rewriters/convert_layers_to_VPU.td:1063-1067",
+    IE_LESS,
+    vpu::LESS
+);
+// :1068-1071 — IE.LessEqual -> VPU.LessEqual
+const IE_LESS_EQUAL: fn() -> OpName = || OpName::new("IE", "LessEqual");
+drr_rename!(
+    RewriteLessEqual,
+    "RewriteLessEqual",
+    "conversion/rewriters/convert_layers_to_VPU.td:1068-1071",
+    IE_LESS_EQUAL,
+    vpu::LESS_EQUAL
+);
+// :1080-1084 — IE.GreaterEqual -> VPU.GreaterEqual
+const IE_GREATER_EQUAL: fn() -> OpName = || OpName::new("IE", "GreaterEqual");
+drr_rename!(
+    RewriteGreaterEqual,
+    "RewriteGreaterEqual",
+    "conversion/rewriters/convert_layers_to_VPU.td:1080-1084",
+    IE_GREATER_EQUAL,
+    vpu::GREATER_EQUAL
+);
+// :1140-1144 — IE.Maximum -> VPU.Maximum
+const IE_MAXIMUM: fn() -> OpName = || OpName::new("IE", "Maximum");
+drr_rename!(
+    RewriteMaximum,
+    "RewriteMaximum",
+    "conversion/rewriters/convert_layers_to_VPU.td:1140-1144",
+    IE_MAXIMUM,
+    vpu::MAXIMUM
+);
+// :1145-1149 — IE.Equal -> VPU.Equal (the qwen fire: the masked_fill
+// mask Equal crossing ConvertLayers2VPU)
+const IE_EQUAL: fn() -> OpName = || OpName::new("IE", "Equal");
+drr_rename!(
+    RewriteEqual,
+    "RewriteEqual",
+    "conversion/rewriters/convert_layers_to_VPU.td:1145-1149",
+    IE_EQUAL,
+    vpu::EQUAL
+);
+// :1151-1155 — IE.NotEqual -> VPU.NotEqual
+const IE_NOT_EQUAL: fn() -> OpName = || OpName::new("IE", "NotEqual");
+drr_rename!(
+    RewriteNotEqual,
+    "RewriteNotEqual",
+    "conversion/rewriters/convert_layers_to_VPU.td:1151-1155",
+    IE_NOT_EQUAL,
+    vpu::NOT_EQUAL
+);
+// :1777-1781 — IE.ScatterNDUpdate -> VPU.ScatterNDUpdate
+// (createScatterNDUpdateOp: input, indices, updates — a plain rename;
+// the qwen KV-window position-gating ScatterND's crossing)
+const IE_SCATTER_ND_UPDATE: fn() -> OpName = || OpName::new("IE", "ScatterNDUpdate");
+drr_rename!(
+    RewriteScatterNDUpdate,
+    "RewriteScatterNDUpdate",
+    "conversion/rewriters/convert_layers_to_VPU.td:1777-1781",
+    IE_SCATTER_ND_UPDATE,
+    vpu::SCATTER_ND_UPDATE
+);
+
 // MILE-21 (the LLM-graph SHAVE classes — the DeepSeek genai census
 // rows Slice 3109 / PC 960 / SC 420 / LC 168 / Convert 117 / RMS 57 /
 // RoPE 28 / Multiply 85 already crossed; these six close the rest):
@@ -850,6 +920,13 @@ impl Pass for ConvertLayers2VPUPass {
                 Box::new(RewritePermuteQuantize),
                 Box::new(RewriteLayoutCast),
                 Box::new(RewriteGreater),
+                Box::new(RewriteLess),
+                Box::new(RewriteLessEqual),
+                Box::new(RewriteGreaterEqual),
+                Box::new(RewriteMaximum),
+                Box::new(RewriteEqual),
+                Box::new(RewriteNotEqual),
+                Box::new(RewriteScatterNDUpdate),
                 Box::new(RewriteSelect),
                 Box::new(ScatterUpdateRewrite),
                 // the LLM-graph SHAVE classes (mile-21)

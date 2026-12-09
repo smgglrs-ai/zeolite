@@ -54,6 +54,7 @@ pub mod convert_const_dynamic_dequantize_to_dequantize;
 pub mod convert_dq_raw_data_type_to_quantized;
 pub mod convert_dynamic_dequantize_to_fakequantize;
 pub mod convert_precision_to_i32;
+pub mod dequantize_const;
 // MILE-9 DSIE: the Dequantize absorption pair — the ui4 palletization
 // LUT (:70) + the MixedFloatInQuantWeights mixed-precision arm (:72)
 pub mod convert_scaleshift_to_depthwise;

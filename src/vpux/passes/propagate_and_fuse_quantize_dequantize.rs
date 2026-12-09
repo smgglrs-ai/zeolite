@@ -139,15 +139,72 @@ impl RewritePattern for PropagateDequantize {
         // weight Dequantize feeds one AffineReshape)
         let users: Vec<OpId> = rw.ctx.users(deq_out);
         if users.len() != 1 {
-            // the multi-user form propagates one hop per user
-            // (hpp:250-258); the corpus has none — decline loudly
-            // rather than approximate
             if users.len() > 1 {
-                return Err(format!(
-                    "PropagateDequantize: {}-user Dequantize (the multi-user arm is not \
-                     translated — no corpus Dequantize has it)",
-                    users.len()
-                ));
+                // :236-243 + :250-310 — the MULTI-user form: every user
+                // passing isValidToPropagateDequantize is an INDEPENDENT
+                // propagation; lastUser stays null, so isToInsert is
+                // always true — the new Dequantize lands ONE hop after
+                // each user (no chain walk). Users failing the check keep
+                // consuming the original Dequantize.
+                let base_loc = rw.ctx.op(op).loc.clone().unwrap_or_default();
+                let mut any = false;
+                for u in users {
+                    if rw.ctx.op(u).name != AFFINE_RESHAPE() {
+                        continue;
+                    }
+                    if !is_valid_propagation_hop_ar(rw.ctx, u) {
+                        continue;
+                    }
+                    // :256-262 — rewire this user's dequantize-fed
+                    // operands to the quantized input
+                    let operands = rw.ctx.op(u).operands.clone();
+                    for (idx, &o) in operands.iter().enumerate() {
+                        if o == deq_out {
+                            rw.ctx.set_operand(u, idx, deq_in);
+                        }
+                    }
+                    // :264-268 — re-infer the user's type (now quantized)
+                    let hop_ty = reinfer_ar_type(rw.ctx, u)?;
+                    let result = rw.ctx.op(u).results[0];
+                    rw.ctx.values[result.0 as usize].ty = hop_ty;
+                    // the new Dequantize right after the user
+                    let last_ty = rw.ctx.value(result).ty.clone();
+                    let mut new_deq_ty = last_ty;
+                    new_deq_ty.quant = None;
+                    new_deq_ty.elem_type = ElemType::from_name(&deq_dst)
+                        .ok_or_else(|| format!("PropagateDequantize: dst elem {deq_dst}"))?;
+                    new_deq_ty.strides = None;
+                    let new_deq = rw.create_before(
+                        next_op_anchor(rw.ctx, u),
+                        DEQUANTIZE(),
+                        vec![result],
+                        vec![new_deq_ty],
+                    );
+                    rw.ctx.set_attr(
+                        new_deq,
+                        "dst_elem_type",
+                        crate::vpux::ir::Attribute::Str(deq_dst.clone()),
+                    );
+                    rw.ctx.op_mut(new_deq).loc = Some(format!("{base_loc}.propagated_dequant_0"));
+                    let new_out = rw.ctx.op(new_deq).results[0];
+                    let replacement_users: Vec<OpId> = rw
+                        .ctx
+                        .users(result)
+                        .into_iter()
+                        .filter(|&x| x != new_deq)
+                        .collect();
+                    for ru in replacement_users {
+                        let roperands = rw.ctx.op(ru).operands.clone();
+                        for (idx, &o) in roperands.iter().enumerate() {
+                            if o == result {
+                                rw.ctx.set_operand(ru, idx, new_out);
+                            }
+                        }
+                    }
+                    any = true;
+                }
+                // :244-246 — origUsers empty: plain decline
+                return Ok(any);
             }
             return Ok(false);
         }

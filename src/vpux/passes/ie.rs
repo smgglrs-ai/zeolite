@@ -1887,11 +1887,13 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
         "dialect/IE/transforms/passes/fuse_outstanding_quant.cpp + NPU37XX impl/fuse_outstanding_quant_strategy.cpp (:95, default TRUE)",
     ));
     v.push(pass(CanonicalizerPass)); // :97
-    v.push(gap(
-        "IE.dequantize-const",
-        "dialect/IE/transforms/passes/dequantize_const.cpp (:99 — the remaining Dequantize-on-const materializer; runtimeDequantizationLimit 512KB / enableRuntimeDequant default FALSE)",
-    ));
-    // :101-102 — enableLogDynamicQuant defaults FALSE
+    v.push(pass(
+        crate::vpux::passes::dequantize_const::DequantizeConstPass,
+    )); // :99 — the Dequantize-on-const materializer (the runtime-
+        // dequantization keep-arm is option-off: enableRuntimeDequant
+        // default FALSE; the qwen TIED lm_head/embed residual Deq is
+        // its first fire)
+        // :101-102 — enableLogDynamicQuant defaults FALSE
     v.push(gap(
         "IE.optimize-precision-across-function-calls",
         "dialect/IE/transforms/passes/optimize_precision_across_function_calls.cpp (:104; no function calls on the corpus)",

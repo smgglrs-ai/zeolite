@@ -393,12 +393,39 @@ impl Pass for ConvertPrecisionToFPPass {
             }
             let splat = is_splat(module, op).unwrap_or(false);
             if !splat && is_overflow_sensitive_data_input(module, op) {
-                return Err(PassError {
-                    pass,
-                    message: "clampF16 non-splat overflow-sensitive const not translated \
-                              (convert_precision_to_fp.cpp:71-90 + :55-67)"
-                        .to_string(),
-                });
+                // clampF16 (:63-66) on a non-splat overflow-sensitive const
+                // (a Select data input / GatherElements data operand — the
+                // qwen mask chain's folded f32 mask): the clamp applies
+                // UNCONDITIONALLY (the isinf skip is the splat fast path
+                // only), elementwise in the f64 domain — the realized-value
+                // form of input.transform().clamp(f16Lowest, f16Max).
+                const F16_LOWEST: f64 = -65504.0;
+                const F16_MAX: f64 = 65504.0;
+                let Some(bytes) = module
+                    .get_attr(op, "content_bytes")
+                    .and_then(|a| a.as_byte_arc())
+                else {
+                    continue;
+                };
+                let new_bytes: Vec<u8> = match (elem, bytes.len()) {
+                    (ElemType::F32, n) if n % 4 == 0 => bytes
+                        .chunks_exact(4)
+                        .flat_map(|c| {
+                            let v = f32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f64;
+                            ((v.clamp(F16_LOWEST, F16_MAX)) as f32).to_le_bytes()
+                        })
+                        .collect(),
+                    (ElemType::F64, n) if n % 8 == 0 => bytes
+                        .chunks_exact(8)
+                        .flat_map(|c| {
+                            let v = f64::from_le_bytes(c.try_into().unwrap());
+                            (v.clamp(F16_LOWEST, F16_MAX)).to_le_bytes()
+                        })
+                        .collect(),
+                    _ => continue,
+                };
+                module.set_attr(op, "content_bytes", Attribute::Bytes(new_bytes.into()));
+                continue;
             }
             if splat {
                 // clampF16 (:57-62): the splat fast path — clamp only

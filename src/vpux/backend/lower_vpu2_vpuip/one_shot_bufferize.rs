@@ -540,8 +540,9 @@ fn bufferize_one(ctx: &mut IrContext, op: OpId) -> Result<(), PassError> {
         // GQA2 RECONCILE: bufferize_sw_ops_interface.cpp:443 —
         // VPU::ScatterUpdateOp::attachInterface<SoftwareLayerOpBuffer
         //izeModel> (the builtin_ScatterUpdate SW kernel); :452 Greater,
-        // :492 Select (the mask chain's SW kernels)
-        ("VPU", "ScatterUpdate" | "Greater" | "Select") => {
+        // :492 Select (the mask chain's SW kernels); :451 Equal, :361
+        // ScatterNDUpdate (the qwen mask-chain members)
+        ("VPU", "ScatterUpdate" | "Greater" | "Select" | "Equal" | "ScatterNDUpdate") => {
             bufferize_sw_layer_op(ctx, op, &PassContext::default())
         }
         // bufferize_vpu_ops_interface.cpp:137-147 — VPU.CopyOp: one

@@ -1227,8 +1227,11 @@ fn pinned_pipeline_reaches_the_recorded_gaps_in_order() {
     // MILE-38 DSIE: + the BatchTransformation tail (convert-broadcast-
     // to-tile :68 2nd site, convert-branches-concat-to-conv :73 2nd
     // site, the pipeline canonicalizer :74 — the rotary
-    // transpose_output roundtrip fold owner) = 121
-    assert_eq!(translated, 121, "the translated subset shrank"); // the pinned prefix order (NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198)
+    // transpose_output roundtrip fold owner) = 121;
+    // QWEN ROUND-1: + IE.dequantize-const (:99 — the tied
+    // lm_head/embedding residual Deq's const fold, the qwen
+    // mask-chain's first fire) = 122
+    assert_eq!(translated, 122, "the translated subset shrank"); // the pinned prefix order (NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198)
     assert_eq!(
         &names[..4],
         &[

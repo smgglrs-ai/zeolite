@@ -54,6 +54,18 @@ pub const SIN: fn() -> OpName = || OpName::new("VPU", "Sin");
 pub const COS: fn() -> OpName = || OpName::new("VPU", "Cos");
 pub const BITWISE_AND: fn() -> OpName = || OpName::new("VPU", "BitwiseAnd");
 pub const RMS: fn() -> OpName = || OpName::new("VPU", "RMS");
+// The comparison/eltwise family the qwen mask chain needs
+// (convert_layers_to_VPU.td createEltwiseOp renames):
+// Less (:1063), LessEqual (:1068), GreaterEqual (:1080), Maximum
+// (:1140), Equal (:1145), NotEqual (:1151)
+pub const LESS: fn() -> OpName = || OpName::new("VPU", "Less");
+pub const LESS_EQUAL: fn() -> OpName = || OpName::new("VPU", "LessEqual");
+pub const GREATER_EQUAL: fn() -> OpName = || OpName::new("VPU", "GreaterEqual");
+pub const MAXIMUM: fn() -> OpName = || OpName::new("VPU", "Maximum");
+pub const EQUAL: fn() -> OpName = || OpName::new("VPU", "Equal");
+pub const NOT_EQUAL: fn() -> OpName = || OpName::new("VPU", "NotEqual");
+// :1777-1781 — the qwen mask-chain ScatterND rename
+pub const SCATTER_ND_UPDATE: fn() -> OpName = || OpName::new("VPU", "ScatterNDUpdate");
 
 /// The NCE op names the ConvertIEToVPUNCE strategy dispatches on
 /// (NPU37XX/conversion/impl/convert_IE_to_VPU_NCE_strategy.cpp:78-85 —
