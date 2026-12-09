@@ -308,6 +308,11 @@ impl<'a> IrSchedulerModel<'a> {
             used.push(live.get_used_buffers(exec));
             out_bufs.push(live.get_output_buffers(exec));
             in_bufs.push(live.get_input_buffers(exec));
+            // QWEN round-6 (probe-only): the exec-index correlation for
+            // the ZEOLITE_DEBUG_LIVE liveness probe.
+            if std::env::var("ZEOLITE_DEBUG_LIVE").is_ok() {
+                eprintln!("live-exec: i={i} op={exec:?} kind={kind:?}");
+            }
         }
         // the defining-op IR positions (the sortUsedBuffers tie-break)
         let mut buffer_pos = HashMap::new();
@@ -339,6 +344,11 @@ impl<'a> IrSchedulerModel<'a> {
                     // its own trace (buf<...> alone cannot distinguish the
                     // 26 same-typed per-layer marshalling buffers).
                     labels.insert(r, format!("buf#{pos}<{dims}x{elem}>"));
+                    // QWEN round-6 (probe-only): the buffer identity map
+                    // for the ZEOLITE_DEBUG_LIVE liveness probe.
+                    if std::env::var("ZEOLITE_DEBUG_LIVE").is_ok() {
+                        eprintln!("live-label: val={r:?} buf#{pos}<{dims}x{elem}>");
+                    }
                 }
             }
         }
@@ -894,6 +904,42 @@ impl Pass for FeasibleAllocationPass {
         deps_info.build_cons_map();
         let mut aliases_info =
             AliasesInfo::with_mem_kind(module, func_block, Some(MemoryKind::CMX_NN));
+        // QWEN round-6 (probe-only): the alias-chain dump for the tiled
+        // attention-mask allocs (the [1,12,1,1152] f16 class — the
+        // reference keeps them alive across all 28 SDPA consumers; ours
+        // dropped every consumer edge).
+        if std::env::var("ZEOLITE_DEBUG_LIVE").is_ok() {
+            for &op in &module.block(func_block).ops.clone() {
+                let is_alloc =
+                    module.op(op).name.dialect == "memref" && module.op(op).name.op == "alloc";
+                if !is_alloc {
+                    continue;
+                }
+                for &r in &module.op(op).results {
+                    let ty = module.value_type(r);
+                    if ty.shape.raw() != [1, 12, 1, 1152] {
+                        continue;
+                    }
+                    eprintln!("live-chain: alloc={r:?} type_ok");
+                    for alias in aliases_info.get_all_aliases(r) {
+                        let def = module.defining_op(*alias);
+                        let def_name = def
+                            .map(|d| {
+                                format!("{}.{}", module.op(d).name.dialect, module.op(d).name.op)
+                            })
+                            .unwrap_or_else(|| "<blockarg>".into());
+                        let users: Vec<String> = module
+                            .users(*alias)
+                            .into_iter()
+                            .map(|u| {
+                                format!("{}.{}", module.op(u).name.dialect, module.op(u).name.op)
+                            })
+                            .collect();
+                        eprintln!("live-chain:   alias={alias:?} def={def_name} users={users:?}");
+                    }
+                }
+            }
+        }
         let live_range_info =
             MemLiveRangeInfo::new(module, func_block, &aliases_info, Some(MemoryKind::CMX_NN));
 
