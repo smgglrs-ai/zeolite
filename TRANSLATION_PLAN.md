@@ -3165,6 +3165,53 @@ AdjustMemorySpaceForSHVOps, the same owner gqa-rot blocks on).
   795525b2..c96 unchanged, goldens untouched. ALSO: the unresolved
   conflict markers the stage28-zdec2 merge left in this file removed
   (both stage entries kept).
+## stage29-zdec4 (2026-12-01, branch stage29-zdec4) — THE pv MemPermute CHAIN ROOT CLOSED (the AR layout model + the NHCW-benefit gate + MaxPoolToNCE's IE.MaxPool root): zdec2's DefaultHW-exit NCE composition = THE REFERENCE'S OWN 17+4+2=23; the SHV-copy family's hidden-abort root (isConvertSupportedOnDMA) closed — Copy 84→120 vs the ref's 117 (docs/vpux-zdec4-report.md, written retroactively at lineage completeness — the session host died mid-increment-3)
+
+- **THE pv BISECT** (tests/zdec4_dbg.rs — the per-stage our-N.ir dump
+  harness vs the reference tree-r6): our OptimizeReorders-entry state
+  matched the reference's 101_394 BEFORE exactly; the AFTER's
+  AR(PC-input)+fused-Reorder form is ReorderWithLayer on the
+  filter_reshape AR — declined on our substrate because
+  IE.AffineReshape sat in SPECIALIZED_MODELS_NOT_TRANSLATED.
+- **AffineReshapeDimsOrderOpModelForSW TRANSLATED**
+  (layout_utils.hpp:427-440 + layout_utils.cpp:403-416 +
+  Const::inferAffineReshapeOutputLayout const/utils/
+  affine_reshape.cpp:130-171): OpLayoutModel::AffineReshape wired
+  into ie_op_layout_model; the AR→MemPermute rank guard
+  (optimize_reorders.cpp:1604-1611) with it.
+- **THE NHCW-BENEFIT GATE** (permute_to_pool_utils.cpp:203-211,
+  PERMUTE_TO_POOLING_THRESHOLD 32·16·224): the rope_q MemPermutes
+  ([1,8,2,64], NHCW, 1024 elems) stay MemPermute as the reference
+  keeps them (the old "vacuous on this corpus" note pre-dated the pv
+  flip).
+- **MaxPoolToNCE's ROOT** corrected to IE::MaxPoolOp (the CMTO pools
+  are IE.MaxPool; the MaxPool8 twin covers the importer's legacy
+  name; pool_to_nce reads kernel_size): the 2 pools convert at 24 —
+  NCE composition 17+4+2 = the reference's 23 (gqa-rot's 3 pools the
+  same way); the pool the reference's [1,64,8,1] NHWC form (was
+  [1,64,8,2] NWHC rank-2); our 23q exit = the reference's own
+  CMTO-AFTER counts (tree 123_459: pool 2/MP 2/PC 41).
+- **THE SHV-COPY HIDDEN ABORT**: AdjustMemorySpaceForSHVOps died at
+  zdec2's graph head (the embedding si32→i64 Convert hit the loud
+  isConvertSupportedOnDMA arm; the 26-line oracle convention swallowed
+  the error — the whole RoPE/softmax/Multiply/Gather/MemPermute copy
+  family was missing, not scattered). THE ARM TRANSLATED
+  (NPU40XX/utils.hpp:18-32: DMA iff f32→bf16/f16): Copy 84→120 vs
+  the ref's 117 (classes 36/27/21/36 vs 33/27/21/36); the reference's
+  copy creation pinned per member (adjust-memory-space 610/611:
+  0→84 the NCE IO; adjust-memory-space-for-shv-ops 634/635: 84→117
+  the SHV family).
+- **THE REMAINDER named** (closed by zdec5-18, the blob gate IDENTICAL
+  at stage36-zdec18): Copy +3 / AR +3 / PC +4 / SC −2 — the res-chain
+  Adds' input-0 copies + the post-CMTO PC+PC fusions (attribution
+  corrected by zdec5: the members 460-501 are no-op pairs; the owners
+  are two un-dumped canonicalizer slots). The session's in-flight
+  FusePermuteCasts translation was lost with the worktree; the
+  identical translation landed via stage29-gqa3 (9bec3f9).
+- Gates at both commits: all 943 tests green (wave-4 deltas + zdec3
+  NCE pin + wave-6 oracle re-pinned with derivation notes), fmt
+  clean, m4 + rope FULL-BLOB BYTE GATES IDENTICAL, zeolite blob
+  sha256 795525b2..c96 unchanged, goldens untouched.
 ## stage29-zdec5 (2026-12-01, branch stage29-zdec5) — the res-chain collapse: zdec2's ConvertIEToVPUNCE-entry state is FORM-IDENTICAL to the reference; the emission probe reaches the DPU serializer (docs/vpux-zdec5-report.md)
 
 - **THE MISSION'S BISECT CORRECTION**: every dumped member 460-501
@@ -8066,6 +8113,53 @@ AdjustMemorySpaceForSHVOps, the same owner gqa-rot blocks on).
   795525b2..c96 unchanged, goldens untouched. ALSO: the unresolved
   conflict markers the stage28-zdec2 merge left in this file removed
   (both stage entries kept).
+## stage29-zdec4 (2026-12-01, branch stage29-zdec4) — THE pv MemPermute CHAIN ROOT CLOSED (the AR layout model + the NHCW-benefit gate + MaxPoolToNCE's IE.MaxPool root): zdec2's DefaultHW-exit NCE composition = THE REFERENCE'S OWN 17+4+2=23; the SHV-copy family's hidden-abort root (isConvertSupportedOnDMA) closed — Copy 84→120 vs the ref's 117 (docs/vpux-zdec4-report.md, written retroactively at lineage completeness — the session host died mid-increment-3)
+
+- **THE pv BISECT** (tests/zdec4_dbg.rs — the per-stage our-N.ir dump
+  harness vs the reference tree-r6): our OptimizeReorders-entry state
+  matched the reference's 101_394 BEFORE exactly; the AFTER's
+  AR(PC-input)+fused-Reorder form is ReorderWithLayer on the
+  filter_reshape AR — declined on our substrate because
+  IE.AffineReshape sat in SPECIALIZED_MODELS_NOT_TRANSLATED.
+- **AffineReshapeDimsOrderOpModelForSW TRANSLATED**
+  (layout_utils.hpp:427-440 + layout_utils.cpp:403-416 +
+  Const::inferAffineReshapeOutputLayout const/utils/
+  affine_reshape.cpp:130-171): OpLayoutModel::AffineReshape wired
+  into ie_op_layout_model; the AR→MemPermute rank guard
+  (optimize_reorders.cpp:1604-1611) with it.
+- **THE NHCW-BENEFIT GATE** (permute_to_pool_utils.cpp:203-211,
+  PERMUTE_TO_POOLING_THRESHOLD 32·16·224): the rope_q MemPermutes
+  ([1,8,2,64], NHCW, 1024 elems) stay MemPermute as the reference
+  keeps them (the old "vacuous on this corpus" note pre-dated the pv
+  flip).
+- **MaxPoolToNCE's ROOT** corrected to IE::MaxPoolOp (the CMTO pools
+  are IE.MaxPool; the MaxPool8 twin covers the importer's legacy
+  name; pool_to_nce reads kernel_size): the 2 pools convert at 24 —
+  NCE composition 17+4+2 = the reference's 23 (gqa-rot's 3 pools the
+  same way); the pool the reference's [1,64,8,1] NHWC form (was
+  [1,64,8,2] NWHC rank-2); our 23q exit = the reference's own
+  CMTO-AFTER counts (tree 123_459: pool 2/MP 2/PC 41).
+- **THE SHV-COPY HIDDEN ABORT**: AdjustMemorySpaceForSHVOps died at
+  zdec2's graph head (the embedding si32→i64 Convert hit the loud
+  isConvertSupportedOnDMA arm; the 26-line oracle convention swallowed
+  the error — the whole RoPE/softmax/Multiply/Gather/MemPermute copy
+  family was missing, not scattered). THE ARM TRANSLATED
+  (NPU40XX/utils.hpp:18-32: DMA iff f32→bf16/f16): Copy 84→120 vs
+  the ref's 117 (classes 36/27/21/36 vs 33/27/21/36); the reference's
+  copy creation pinned per member (adjust-memory-space 610/611:
+  0→84 the NCE IO; adjust-memory-space-for-shv-ops 634/635: 84→117
+  the SHV family).
+- **THE REMAINDER named** (closed by zdec5-18, the blob gate IDENTICAL
+  at stage36-zdec18): Copy +3 / AR +3 / PC +4 / SC −2 — the res-chain
+  Adds' input-0 copies + the post-CMTO PC+PC fusions (attribution
+  corrected by zdec5: the members 460-501 are no-op pairs; the owners
+  are two un-dumped canonicalizer slots). The session's in-flight
+  FusePermuteCasts translation was lost with the worktree; the
+  identical translation landed via stage29-gqa3 (9bec3f9).
+- Gates at both commits: all 943 tests green (wave-4 deltas + zdec3
+  NCE pin + wave-6 oracle re-pinned with derivation notes), fmt
+  clean, m4 + rope FULL-BLOB BYTE GATES IDENTICAL, zeolite blob
+  sha256 795525b2..c96 unchanged, goldens untouched.
 ## stage29-zdec5 (2026-12-01, branch stage29-zdec5) — the res-chain collapse: zdec2's ConvertIEToVPUNCE-entry state is FORM-IDENTICAL to the reference; the emission probe reaches the DPU serializer (docs/vpux-zdec5-report.md)
 
 - **THE MISSION'S BISECT CORRECTION**: every dumped member 460-501
