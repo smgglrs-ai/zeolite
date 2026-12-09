@@ -540,7 +540,7 @@ ZEOLITE_DEBUG_PATCH=1 scripts/qg-walk.sh qwen-ours-r4b   # the per-task
 ZEOLITE_DEBUG_CMX=1   scripts/qg-walk.sh qwen-ours-r4f   # the fixed walk:
         # the final DeclareBuffer census + the per-const slot records
         # (the [1024]f16 const at slot 467480192, 2048 B, head 0x2DA8)
-python3 -home/fdupont/Code/github.com/smgglrs-ai/zeolite-q4/scripts/ds34-const-attribute.py \
+python3 scripts/ds34-const-attribute.py \
     q3-vpuasm.ir …/qwen-genai.blob qwen-ours-r4f.blob qwen-ours-r4f-manifest.txt
         # the sequence alignment: golden Declare_69/70/72 MATCH post-fix
 python3 -  # the byte-identity pin: golden file 468479104..+2048 (the
