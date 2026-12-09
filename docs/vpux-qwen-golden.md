@@ -636,33 +636,119 @@ cascade; and the workItem −10,240 / managedBarrier −360 /
 dpu.invariant −352 residuals, expected to be placement-cascade
 ripples but NOT yet verified).
 
+## (f.10) THE ROUND-7 REPORT — THE SEVERED EDGE FIXED; THE [2,1152] CLASS CONVERGED EXACTLY; THE workItem/dpu.invariant RESIDUALS ARE INDEPENDENT ROOTS
+
+**THE ROOT, FOUND IN THE SOURCE (not in either round-6 candidate).**
+Both round-6 named suspects are REFUTED by citation:
+
+- (a) *the "yield carries a fresh DMA-result ValueId" hypothesis* — the
+  reference does the SAME: `warpIntoAsyncRegion`'s bodyBuilder
+  (wrap_into_async_regions.cpp:37-40) is
+  `builder.clone(*op)` + `async::YieldOp::create(builder, loc,
+  newOp->getResults())` — the C++ yield also hands the future a FRESH
+  clone-result SSA value, exactly like our
+  `wrap_one_into_async_region` (async_scheduling.rs:194-209). The
+  reference connects the fresh result to the output-buffer alloc
+  through `AliasesInfo`'s ViewLikeOpInterface arm
+  (aliases_info.cpp:121-136: `addAlias(viewOp.getViewSource(),
+  result)`).
+- (b) *the async::ValueType memKind unwrap* (aliases_info.cpp:403-422)*
+  — immaterial on this substrate: futures carry their underlying NdType
+  (the wave-6/8 modeling), and the fixed chain connects through the
+  CMX-filtered instantiation without any unwrap change.
+
+**THE ACTUAL ROOT**: `PerAxisTileDMA` was MISSING from our name-keyed
+`DMA_VIEW_OPS` dispatch list (aliases_info.rs) — the op carries
+`ViewLikeOpInterface` (ops.td:1382-1387, a `VPUIP_TaskOp` with
+ViewLikeOpInterface + VPUIP_DMATypeOpInterface and the
+(input, output_buff) operand layout, output_buff LAST — same as NNDMA
+ops.td:68-84). Without the list entry the exec-body clone fell to the
+DEFAULT arm (result self-aliases), the async.yield→future edge rooted
+at nothing, and the shared tiled mask died at its producing DMA — the
+round-6 severed edge, exactly. The wave-6 list carried 12 of the 17
+ViewLike+DMA ops; the fix adds all five missing members:
+`SpaceToDepthDMA` (ops.td:1318), `PerAxisTileDMA` (:1382),
+`DepthToSpaceDMA` (:1445), `ExpandDMA` (:2316), `UpsamplingDMA`
+(:2380). The non-DMA ViewLike layer ops (Copy :1861, Timestamp :1904,
+Stub :2216, Upsampling :2607) hit the same C++ arm but never reach the
+analysis on this substrate (ConvertTransferOpsToDMAs rewrites Copy
+before FA; the others are absent from every corpus gate).
+
+**VERIFICATION.** (1) A unit test pins the exact severed-edge shape
+(`the_per_axis_tile_dma_future_chain_roots_at_the_alloc`: alloc →
+PerAxisTileDMA(alloc,alloc) in the exec body → yield → future →
+consumer exec blockarg → SW.Kernel operand, both the unfiltered and
+the CMX-filtered instantiation; MUTATION-CHECKED — removing the list
+entry fails it, restoring passes). (2) The probe rerun (r7a,
+`ZEOLITE_DEBUG_LIVE=1`): the shared mask `ValueId(54769)` now carries
+**n=29 users** — the PerAxisTileDMA exec + all 28 SDPA consumers — and
+its alias chain is complete (PermuteCast/ShapeCast/NCEClusterTask
+members), where round 6 measured n=1. (3) The walk is deterministic:
+the r7a probe blob == the r7b census blob byte-identical (sha256
+91b8aa8e65fe38bb…; the censuses are byte-neutral).
+
+**THE [2,1152] CLASS CONVERGED EXACTLY** (the round-6 prediction,
+confirmed to the byte): run 2's marshalling tables moved
+118272 → **145920** (26×, buf#6154..24154), the class singleton
+114688 → **142336** (buf#24874), the layer-0 singleton **1360384**
+held (buf#5433) — the golden's 26×145920+142336+1360384 form
+(r7b sched trace; the mask's live range now occupies
+[114688,142336) through every table round, as in the reference).
+
+**THE RESIDUALS — PARTIAL, HONESTLY SPLIT.** Collapsed or closed by
+the fix: `shave.params` DIFF → OK (was a content diff at +5825);
+`rela.task.dma.0.0.symtab` size-equal (was −72);
+`program.managedBarrier` −360 → **−24**; `rela.program.workItem.symtab`
+−120 → −24. NOT collapsed (and therefore NOT placement ripples of the
+mask — the round-6 expectation was wrong here):
+- **`program.workItem` −10,240 → −10,624** (ours 2593 vs the golden's
+  2759 records at 64 B — ours-SMALLER by 166; ours LOST 6 records
+  (−384 B) with the fix). The workItem population is the WLM
+  enqueue-barrier → work-item chain (work_items.rs,
+  AddBootstrapWorkItems/UnrollEnqueueOps) — an independent divergence,
+  now the ranked round-8 root. NOT spill volume: the sched traces are
+  event-count-identical pre/post-fix (68064 alive-marks, 22691
+  allocations).
+- **`task.dpu.invariant` −352** — byte-for-byte unchanged by the fix
+  (ours 1997952 vs 1998304): a DPU record-count divergence wholly
+  independent of the placement shift.
+- `program.managedBarrier` −24 (one record) and the content ripples
+  (`task.dma.*`, `dpu.variant`, `shave.invocation` — order + embedded
+  addresses at small offsets), `buffer.Constant` (first divergence
+  moved +126,207 with the placement shift), `bootstrap`/
+  `mapped_inference`/`perf.metrics` (embedded counts/addresses).
+
 ## (g) THE DIFF STATE — NOT IDENTICAL, the remainder ranked
 
 The IE-exit census is **EXACT (12,433 = 12,433)**; the NCE/SHAVE/
 DHW-entry censuses are EXACT modulo the ±2 LayoutCast/PermuteCast
 kind-swap; the bufferize-exit census is EXACT (91,113 ops); the DHW
 exit is EXACT modulo the ±2. The blob is NOT IDENTICAL:
-1,530,546,496 vs the golden 1,530,556,736 (−10,240 B, **16 DIFF /
-142 OK**), and every remaining DIFF section is size-equal or
+1,530,546,112 vs the golden 1,530,556,736 (−10,624 B, **14 DIFF /
+144 OK** sections — the round-6 state was 15 DIFF/143 OK counting
+sections; the historical "16/142" tallies counted the DIFFER header
+line), and every remaining DIFF section is size-equal or
 nearly so — the divergence is now CONTENT (order + embedded
 addresses), not mass:
 
-- **THE −27,648 PLACEMENT SHIFT (ROOT PINNED round 6 — see (f.9); the
-  FIX is the ranked round-7 entry)**: the [2,1152] marshalling class's
-  shared slot + one singleton sit exactly 27,648 B below the golden's
-  because OUR liveness model kills the layer-0 tiled attention mask
-  (27,648 B) at its producing PerAxisTileDMA where the reference keeps
-  it alive across all 28 SDPA consumers — the reference's low window
-  [114688,142336) stays occupied and its tables land at 145920. The
-  broken edge: the exec's async.yield hands the future a fresh DMA-result
-  ValueId instead of the output-buffer value, so the alias chain never
-  reaches the consumer execs. Behind it, cascade-wise: `buffer.Constant`'s
+- **THE −27,648 PLACEMENT SHIFT (CLOSED round 7 — see (f.10))**: the
+  severed async.yield→future edge is fixed (the five missing ViewLike
+  DMA ops in `DMA_VIEW_OPS`); the [2,1152] class sits at the golden's
+  EXACT 26×145920+142336+1360384. The remaining −10,624-blob delta is
+  NO LONGER placement: it is the workItem/dpu.invariant record-count
+  population below.
+- **THE RANKED ROUND-8 ENTRY — the workItem −10,624 root** (166
+  missing 64-B work items, ours-smaller; the delta moved −6 with the
+  mask fix so part is entangled with the low-window occupancy): compare
+  our WLM enqueue-barrier/task-pages population against the golden's
+  (the ZEOLITE_DEBUG_PATCH census machinery + q5-catb.ir + the r7b
+  sched trace are the instruments), then `task.dpu.invariant` −352
+  (DPU record counts), `managedBarrier` −24, and the content ripples.
+  Behind them, cascade-wise: `buffer.Constant`'s
   content (the patched weights-table consts embed the CMX weightsPtr —
-  sizes now equal, the pointers shifted), `program.workItem` −10,240 /
-  `managedBarrier` −360 / `dpu.invariant` −352 (ours-smaller record
-  counts), and the size-equal task-record payloads (`task.dma`,
-  `dpu.variant`, `shave.*`) whose first divergences sit at small
-  offsets (order/ID ripples of the same placement shift).
+  sizes now equal, the pointers shifted), and the size-equal
+  task-record payloads (`task.dma`, `dpu.variant`, `shave.*`) whose
+  first divergences sit at small offsets (order/ID ripples).
 - **THE ±2 LayoutCast/PermuteCast kind-swap** + the loc-naming skew
   (the `lcast_in1`/`reorder_out` base-loc spellings) — unchanged.
 - The three tail GAP members (247/248/249) — census-neutral on qwen
@@ -850,3 +936,36 @@ blobs were deleted after verification). Round-6 gates NOT re-run
 no code beyond the env-gated probes; the blob is byte-identical to
 round-5's, so the standing gate state carries: 1353/0, fmt clean,
 sha `795525b2…c96`).
+
+## (p) Reproduce (round 7)
+
+```
+# the severed-edge fix (src/vpux/core/aliases_info.rs DMA_VIEW_OPS):
+#  +SpaceToDepthDMA/+PerAxisTileDMA/+DepthToSpaceDMA/+ExpandDMA/
+#  +UpsamplingDMA — the complete ViewLike+DMATypeOpInterface set
+#  (ops.td:1318/1382/1445/2316/2380)
+bash scripts/build-sem.sh cargo test --release --lib -- the_per_axis_tile
+        # the severed-edge unit test (mutation-checked)
+# the probe rerun — n=29 users on the shared mask (was n=1):
+ZEOLITE_DEBUG_LIVE=1 scripts/qg-walk.sh qwen-ours-r7a
+        # r7a log kept: live-users val=ValueId(54769) n=29 (the DMA +
+        # all 28 SDPA consumers); blob byte-identical to r7b's (the
+        # probe is neutral), deleted after verification
+# the fixed walk + the placement census:
+ZDEC13_SCHED_TRACE=…/qwen-ours-r7b-sched.trace ZEOLITE_DEBUG_CMX=1 \
+    scripts/qg-walk.sh qwen-ours-r7b
+        # the [2,1152] class: 26x145920 + 142336 + 1360384 — the
+        # golden's form EXACTLY (was 26x118272 + 114688 + 1360384)
+zeolite vpux-diff ~/.cache/zeolite/refdump/qwen/qwen-ours-r7b.blob \
+    ~/.cache/zeolite/qwen25-1.5b/genai/qwen-genai.blob   # 14 DIFF/144 OK
+```
+
+Gates round 7: `cargo test --release` **1355/0** (the five corpus
+byte gates green; the ds_* tests untouched/dormant; +1 test: the
+severed-edge pin; the two known compile-perf flakes — gqa4_dbg and
+zdec7_dbg — fail only under parallel box load, both pass isolated),
+fmt clean, `zeolite blob` sha256 `795525b2…c96` EXACT (twice, fresh
+paths). Instruments kept under `refdump/qwen/`: the r7b
+blob/log/sched-trace (the fixed walk) + the r7a log (the n=29 probe);
+the regenerable r3b/r4f/r5e blobs deleted for disk hygiene. The
+round-8 entry is ranked in (g): the workItem −10,624 root first.
