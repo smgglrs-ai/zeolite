@@ -1231,7 +1231,11 @@ fn pinned_pipeline_reaches_the_recorded_gaps_in_order() {
     // QWEN ROUND-1: + IE.dequantize-const (:99 — the tied
     // lm_head/embedding residual Deq's const fold, the qwen
     // mask-chain's first fire) = 122
-    assert_eq!(translated, 122, "the translated subset shrank"); // the pinned prefix order (NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198)
+    // QWEN ROUND-2: + IE.adapt-shapes-for-scale-shift (the AdjustShape
+    // tail — the model-root mask Add's W-broadcast transpose chain) +
+    // IE.convert-scatter (AdjustForVPU :387 — the mask ScatterNDUpdate's
+    // full-coverage identity passthrough) = 124
+    assert_eq!(translated, 124, "the translated subset shrank"); // the pinned prefix order (NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198)
     assert_eq!(
         &names[..4],
         &[

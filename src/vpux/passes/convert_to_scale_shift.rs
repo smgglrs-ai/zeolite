@@ -1380,4 +1380,75 @@ mod tests {
             .unwrap();
         assert_eq!(ctx.walk_block(body).len(), before, "no conversion");
     }
+
+    /// QWEN ROUND-2 repro: the member-97 product — Add(Transpose(Convert)
+    /// [1,1152,1,1], const [1,1152,1,1]) — must become ScaleShift.
+    #[test]
+    fn add_qwen_member97_product_becomes_scale_shift() {
+        let mut ctx = IrContext::default();
+        let body = build_func(&mut ctx);
+        let arg = ctx.add_block_arg(body, f16(vec![1, 1, 1, 1152]));
+        let cvt = {
+            let mut b = OpBuilder::new(&mut ctx);
+            b.create(
+                OpName::new("IE", "Convert"),
+                vec![arg],
+                vec![f16(vec![1, 1, 1, 1152])],
+                body,
+            )
+        };
+        let cvt_v = ctx.op(cvt).results[0];
+        let tr = {
+            let mut b = OpBuilder::new(&mut ctx);
+            b.create(
+                OpName::new("IE", "Transpose"),
+                vec![cvt_v],
+                vec![f16(vec![1, 1152, 1, 1])],
+                body,
+            )
+        };
+        ctx.set_attr(tr, "order", Attribute::IntArray(vec![0, 3, 1, 2]));
+        let tr_v = ctx.op(tr).results[0];
+        let cst = {
+            let mut b = OpBuilder::new(&mut ctx);
+            b.create(
+                OpName::new("const", "Declare"),
+                vec![],
+                vec![f16(vec![1, 1152, 1, 1])],
+                body,
+            )
+        };
+        ctx.set_attr(
+            cst,
+            "content_bytes",
+            Attribute::Bytes(vec![0u8; 1152 * 2].into()),
+        );
+        let cst_v = ctx.op(cst).results[0];
+        let add = {
+            let mut b = OpBuilder::new(&mut ctx);
+            b.create(
+                OpName::new("IE", "Add"),
+                vec![tr_v, cst_v],
+                vec![f16(vec![1, 1152, 1, 1])],
+                body,
+            )
+        };
+        let ret_v = ctx.op(add).results[0];
+        {
+            let mut b = OpBuilder::new(&mut ctx);
+            b.create(OpName::new("func", "return"), vec![ret_v], vec![], body);
+        }
+        let mut pass = ConvertToScaleShiftPass;
+        pass.run(&mut ctx, &PassContext::default()).unwrap();
+        let names: Vec<String> = ctx
+            .walk_block(body)
+            .into_iter()
+            .map(|o| ctx.op(o).name.to_string())
+            .collect();
+        eprintln!("ops: {names:?}");
+        assert!(
+            names.iter().any(|n| n == "IE.ScaleShift"),
+            "the Add did not convert: {names:?}"
+        );
+    }
 }

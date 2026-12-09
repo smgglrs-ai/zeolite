@@ -1515,13 +1515,17 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
             "IE.adjust-maxpool-input-shape",
             "dialect/IE/transforms/passes/adjust_maxpool_input_shape.cpp",
         ),
-        (
-            "IE.adapt-shapes-for-scale-shift",
-            "dialect/IE/transforms/passes/adapt_shapes_for_scale_shift.cpp",
-        ),
     ] {
         v.push(gap(id, cite));
     }
+    // QWEN ROUND-2: TRANSLATED (adapt-shapes-for-scale-shift) — the
+    // model-root attention-mask Add's W-broadcast transpose chain
+    // (probe q2-asfss-after: +2 IE.Transpose, +1 const.Declare), the
+    // prerequisite for member 118's ScaleShift and member 141's DW
+    // GroupConvolution (the round-1 ledger's GroupConvolution −1 row)
+    v.push(pass(
+        crate::vpux::passes::adapt_shapes_for_scale_shift::AdaptShapesForScaleShiftPass,
+    ));
     // MILE-13: TRANSLATED (resolve-strided-slice, site 3)
     v.push(pass(
         crate::vpux::passes::resolve_strided_slice::ResolveStridedSlicePass,
@@ -1671,8 +1675,19 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
     // become post_op = #IE.Relu<> on the convs (verified against the
     // member-165 reference dump).
     v.push(gap(
-        "IE.adjust-for-vpu.legalizations",
-        "dialect/IE/transforms/pipelines.cpp:380-393 (trace members 150-164: LegalizeDilatedConvolution x2, ConvertPaddingsToFloorMode, ConvertNearest/Bilinear/Broadcast/Scatter/TransposedConv/GroupTransposedConv/GroupConv/Upsampling/NegativePad/NonConstantPad — no legalized class exists on the corpus)",
+        "IE.adjust-for-vpu.legalizations<a>",
+        "dialect/IE/transforms/pipelines.cpp:380-384 (trace members 150-154: LegalizeDilatedConvolution, ConvertPaddingsToFloorMode, ConvertNearestToBroadCastOrStridedConcat, ConvertBilinearToStridedConcatAndConv, ConvertBroadcastToTile — no legalized class exists on the corpus)",
+    ));
+    // QWEN ROUND-2: TRANSLATED (convert-scatter, :387 — the 6th of the
+    // legalizations) — the stateless-export mask ScatterNDUpdate's
+    // full-coverage identity passthrough (the round-1 ledger's
+    // ScatterNDUpdate +1 row; probe q2-scatter-{before,after})
+    v.push(pass(
+        crate::vpux::passes::convert_scatter::ConvertScatterPass,
+    ));
+    v.push(gap(
+        "IE.adjust-for-vpu.legalizations<b>",
+        "dialect/IE/transforms/pipelines.cpp:388-393 (trace members 156-164: ConvertTransposedConv2DToConv2D, LegalizeDilatedConvolution-2nd, ConvertGroupTransposedConvToGroupConv, ConvertGroupConvToConv, ConvertUpsamplingToStridedConcat, ConvertNegativePadToSlice, ConvertNonConstantPadToSliceAndConcat — no legalized class exists on the corpus)",
     ));
     v.push(pass(
         crate::vpux::passes::fuse_activation_ops::FuseActivationOpsPass,

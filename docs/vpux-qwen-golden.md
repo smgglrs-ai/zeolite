@@ -147,7 +147,7 @@ campaign discipline):
 
 | section | delta | owner (the round-2 entry) |
 |---|---|---|
-| `buffer.Constant.0.constant` | **+9,747,992 B** (0.64%) | the const-marshalling class: our realized dequantize-const + the three tail GAP members (the 6-op IE-exit census delta ripples into the constant pool) — the biggest single lever |
+| `buffer.Constant.0.constant` | **+97,472 B** (0.0064%; the round-2 (f) correction — this row originally read "+9,747,992 B (0.64%)", a 100× misprint) | the const-marshalling class: our realized dequantize-const + the un-translated members (the op-census delta ripples into the constant pool) — the biggest single lever |
 | `task.dpu.invariant/variant.0.0` | −352 / −3,808 B | the DPU task records downstream of the tail-gap task-graph divergence |
 | `task.dma.0.0/0.1` | +10,304 / +4,704 B | the DMA task set (the same tail-gap ripple + the DS campaign's known scheduler-fidelity surface) |
 | `program.workItem` | **−11,200 B** (ours SMALLER) | fewer work items — the un-translated tail members' task generation |
@@ -156,26 +156,126 @@ campaign discipline):
 | `program.bootstrap/mapped_inference/perf.metrics` | bit-level | the entry-point structures + the perf counter block (fields of the above) |
 | the 8 `rela.*` mirrors | small | relocations of the above sections |
 
-## (f) The round-2 entry points (ranked)
+## (f) The round-2 report — THE CENSUS CONVERGES TO −1 (the attribution REVERSED, dump-first)
 
-1. **The three tail GAP members** — `IE.optimize-slice-op`,
-   `IE.dimension-alignment`, `IE.final-transformation` (the 6-op
-   IE-exit census delta + the workItem/DMA/const mass): the census
-   gate at the IE exit closes when they land.
-2. **The qwen boundary-dump census stubs** — fill
-   `refdump/qwen/census/*.txt` from fresh dev-build boundary dumps
-   (the same `IE_NPU_IR_PRINTING_FILTER` bisection the DS campaign
-   used) so the NCE/SHAVE/DHW/bufferize legs gate against the
-   reference's own counts.
-3. **The buffer.Constant ledger decomposition** — per-const diff of
-   the marshalled pool (the DS `ds33-const-band`-class instrument)
-   over the qwen blob pair.
-4. **The full-filter tree probe** (disk permitting — prune the
-   27-GB minimal tree first).
+Round 2 (`q2-*` probes under `~/.cache/zeolite/refdump/qwen/`, all
+mem-gated): the round-1 attribution of the 6-op IE-exit census delta to
+the three tail GAP members was **WRONG** — the per-(op,loc) census
+(`scripts/q2-loc-census.py`, our `ZEOLITE_DSIE_DUMP` walk vs the
+reference `qwen-ie-exit.BEFORE.ir`) + single-pass reference probes
+(`scripts/q2-probe.sh`, the ds-ie-probe instrument pointed at the qwen
+namespace) decomposed the delta to TWO un-translated members, neither
+of them in the tail:
+
+1. **`IE.adapt-shapes-for-scale-shift` (member 97, AdjustShape tail)**
+   — the model-root attention-mask Add
+   (`__module.model/aten::add/Add_1`). The reference's
+   `TransposeEltwiseRewriter<Add>` (adapt_shapes_for_scale_shift.cpp
+   :324-433) fires on `Add(Convert[1,1,1,1152], const[1,1,1,1152])` —
+   the const's one non-one dim is W and matches the activation's W
+   (isPotentialScaleShift :404-430): both inputs transposed (0,3,1,2)
+   to [1,1152,1,1], the Add retyped in place, the output transposed
+   back (0,2,3,1). Probe `q2-asfss-{before,after}`: exactly **+2
+   IE.Transpose, +1 const.Declare** (the const-side transpose folds
+   into the const as #const.Transpose). Downstream this is the
+   prerequisite for member 118's ScaleShift conversion and member
+   141's DW GroupConvolution — the round-1 ledger's
+   `IE.GroupConvolution −1` row. TRANSLATED 1:1
+   (`src/vpux/passes/adapt_shapes_for_scale_shift.rs`: the
+   Transpose/MultiNonTrivialDim/Broadcast rewriter set + the
+   partial-conversion driver; our member 97 fires the probe-exact
+   `[+2 IE.Transpose, +1 const.Declare]`).
+2. **`IE.convert-scatter` (inside member 124's
+   adjust-for-vpu.legalizations, pipelines.cpp:387 — the 6th of the
+   flattened legalizations block)** — the stateless-export mask
+   `ScatterNDUpdate` (`SliceAssign_488/ScatterNDUpdate`): const base
+   [1152], const identity indices [1152,1] si32, updates [1152].
+   `ConvertScatterNDUpdateToStridedConcat` (convert_scatter.cpp
+   :92-338) in its FULL-COVERAGE IDENTITY arm — dimsToScale EMPTY, the
+   `for (axisIndex : dimsToScale)` loop never runs,
+   `replaceOp(origOp, origOp.getUpdates())` is a pure passthrough.
+   Probe `q2-scatter-{before,after}`: ScatterNDUpdate 1→0, Reshape_6
+   rewired to Reshape_5, the two dead consts DCE'd; the reference's IE
+   exit carries ZERO ScatterNDUpdate. TRANSLATED 1:1 on the firing
+   surface (`src/vpux/passes/convert_scatter.rs`: the full ToStrided-
+   Concat guard chain + the passthrough arm; the non-empty dimsToScale
+   Upsampling/StridedSlice/Concat arms and the seven sibling patterns
+   are LOUD — no such shape exists on the corpus). Our member 125
+   fires `[-2 const.Declare, -1 IE.ScatterNDUpdate]`.
+
+**THE LEDGER, before/after** (`docs/data/census/q2-blob-diff.txt`):
+ours 1,530,664,728 → **1,530,659,120 B** vs the frozen golden
+1,530,556,736 B — the byte gap +107,992 → **+102,384 B**; the section
+ledger **23 DIFF / 136 OK → 18 DIFF / 138 OK** (five sections closed:
+`shave.text` — the ScatterNDUpdate/Equal SW-kernel population,
+`task.shave.range.0.0`, and three `rela.*` mirrors). The IE-exit census
+**12,439 → 12,432 vs the reference's 12,433** (the live post-round-1
+delta was +4 op-units: ScatterNDUpdate +1, Add +1, ShapeCast +2,
+const.Declare +1, GroupConvolution −1; both translated members fired
+their probe-pinned deltas on the real walk).
+
+**A round-1 correction**: the ledger table's `buffer.Constant` row
+read "+9,747,992 B (0.64%)" — a 100× misprint. The actual section
+delta is **+97,472 B** (1,522,314,368 − 1,522,216,896, 0.0064%). The
+`ds33-const-band` decomposition on the r2 pair: common prefix 515 B,
+common suffix 393,228 B, the whole 1.52-GB window byte-divergent at
+4-KB granularity — an early-pool INSERTION class (the tail realigns
+only from the section end), i.e. the const-side ripple of the
+remaining graph divergence, not a packing/alignment/marshalling-form
+bug. The per-const attribution instrument (the ds34 vpuasm-probe +
+manifest port) is the round-3 tool.
+
+## (g) THE DIFF STATE — NOT IDENTICAL, the precise remainder
+
+The remaining census delta is **−1 op** (ours 12,432 vs ref 12,433),
+one family, fully attributed: the model-root Add_1's ScaleShift/DW-
+GroupConv chain. Our member 113 `IE.swap-operations` (SwapWithBias,
+swap_operations.cpp :284-430) FIRES on the member-97 product
+(Add with a Transpose parent, [1,1152,1,1] both operands) — creating
+the `Add_1.add_0` form at [1,1,1,1152] with the transposes re-wrapped
+around it (trace `qwen-trace-add1.log`, members 97→113) — where the
+REFERENCE DECLINES: the tree probe proves the member-97 transposes
+SURVIVE the reference's :486 swap site intact (tree `7_canonicalize`
+carries the two `IE.Transpose` ops; they become the AR chain at the
+:487 canonicalizer; the AR-parent form then declines the :492 swap
+PROVABLY — alignConstant's AffineReshape backtrace,
+swap_operations.cpp :97-137, `candidates.front() != C` for the
+dim_mapping [[0],[0],[0],[1,2,3]]). The reference's declining guard
+for the TRANSPOSE-parent form at :486 is NOT yet pinned (every guard
+in the C++ reads as passing: the orders are both default-NCHW, the
+parent implements ElemTypeInfoOpInterface via the arch37xx external
+model, alignConstant's Transpose arm succeeds) — the recorded round-3
+question. The ripple: ours keeps `IE.Add` at
+`Add_1.add_0.expand_act_channels` (member 224 re-expands it) where
+the reference carries the 29th `IE.GroupConvolution` — the
+Add +1 / GroupConvolution −1 / AffineReshape −2 / PermuteCast −2 /
+LayoutCast +2 / ShapeCast +2 / const.Declare −1 census rows and the
+bulk of the +102,384-B const band.
+
+**The round-3 entry points (ranked)**:
+1. **The swap-operations fidelity surface** — pin the reference's
+   declining guard for the Transpose-parent/[1,C,1,1]-bias Add at the
+   :486 site (a dev-build debug-log probe of the reference's
+   SwapWithBias, or the layout-inference semantics of
+   `DimsOrder::fromValue` on the member-97 transpose products); our
+   member 113 must decline the same site. Also missing from our
+   pinned member list: the :487 canonicalizer and the :492 SECOND
+   swap-operations site (our list has ONE swap where the reference
+   runs TWO + a canonicalizer — a pipeline-fidelity debt recorded
+   here).
+2. **The per-const band instrument** — the ds34 vpuasm-probe +
+   const-manifest port to qwen (the +97,472-B insertion band's
+   per-const owners; converges with entry 1).
+3. **The qwen boundary-dump census stubs** (round-1 entry 2, unfilled)
+   — fresh dev-build NCE/SHAVE/DHW/bufferize boundary dumps so the
+   walk's legs gate against the reference's own counts.
+4. The three tail GAP members (247/248/249) — now KNOWN census-neutral
+   on qwen (the census delta decomposed entirely to members 97/124);
+   translate for completeness or record the no-fire proofs.
 5. The barrier/workItem scheduler-fidelity surface (the DS
    miles-46-50 playbook, fresh instances).
 
-## (g) Reproduce
+## (h) Reproduce (round 1)
 
 ```
 scripts/qwen-export.py                                   # the export (frozen)
@@ -188,6 +288,29 @@ zeolite vpux-diff ~/.cache/zeolite/refdump/qwen/qwen-ours-r1.blob \
     ~/.cache/zeolite/qwen25-1.5b/genai/qwen-genai.blob   # the ledger (23 DIFF)
 ```
 
-Gates this round: `cargo test --release` **1343/0** (the five corpus
+Gates round 1: `cargo test --release` **1343/0** (the five corpus
 byte gates green; the ds_* tests untouched/dormant), fmt clean,
 `zeolite blob` sha256 `795525b2…c96` EXACT (twice, fresh paths).
+
+## (i) Reproduce (round 2)
+
+```
+# the attribution instruments (all mem-gated)
+scripts/q2-probe.sh AdaptShapesForScaleShift q2-asfss-before   # + ORDER=AFTER …after
+scripts/q2-probe.sh ConvertScatter q2-scatter-before          # + ORDER=AFTER …after
+python3 scripts/q2-loc-census.py <our ZEOLITE_DSIE_DUMP> \
+    ~/.cache/zeolite/refdump/qwen/qwen-ie-exit.BEFORE.ir       # the per-(op,loc) delta
+ZEOLITE_DSIE_TRACE_LOC=model/aten::add/Add_1 … vpux-dsie …     # the Add_1 chain trace
+scripts/qg-walk.sh qwen-ours-r2                               # the walk (fires both members)
+zeolite vpux-diff ~/.cache/zeolite/refdump/qwen/qwen-ours-r2.blob \
+    ~/.cache/zeolite/qwen25-1.5b/genai/qwen-genai.blob         # the ledger (18 DIFF)
+```
+
+Gates round 2: `cargo test --release` **1350/0** (the five corpus
+byte gates green; the ds_* tests untouched/dormant; +7 tests: the two
+new passes' unit suites + the member-97-product ScaleShift repro),
+fmt clean, `zeolite blob` sha256 `795525b2…c96` EXACT (twice, fresh
+paths), `docs/data/census/demand-passes.tsv` regenerated (the
+round-1 entries had not been re-committed; now 231 translated rows
+incl. `IE.adapt-shapes-for-scale-shift` at member 97 and
+`IE.convert-scatter` at member 125).

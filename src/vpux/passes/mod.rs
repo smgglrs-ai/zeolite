@@ -32,6 +32,7 @@
 
 use crate::vpux::ir::{IrContext, OpName};
 
+pub mod adapt_shapes_for_scale_shift;
 pub mod adjust_convolution_input_shape;
 pub mod adjust_convolution_weights;
 pub mod adjust_groupconv_shape;
@@ -58,6 +59,7 @@ pub mod dequantize_const;
 // MILE-9 DSIE: the Dequantize absorption pair — the ui4 palletization
 // LUT (:70) + the MixedFloatInQuantWeights mixed-precision arm (:72)
 pub mod convert_scaleshift_to_depthwise;
+pub mod convert_scatter;
 pub mod convert_to_mixed_precision;
 pub mod convert_to_palletization_lut;
 pub mod convert_weights_to_i8;
