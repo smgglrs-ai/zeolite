@@ -102,7 +102,9 @@ mod tests {
 pub mod add_final_barrier;
 pub mod assign_physical_barriers;
 pub mod find_wlm_enqueue_barrier_with_pages;
+pub mod insert_barrier_marking_end_of_descriptor_groups;
 pub mod optimize_barriers_slots_usage;
+pub mod simplify_schedule;
 pub mod split_control_graph;
 pub mod wlm_legalize_split_graph_to_pages;
 pub mod wlm_split_graph_to_pages;

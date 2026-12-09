@@ -2306,7 +2306,9 @@ fn main() {
             let (x, b, rc) = match (args.get(2), args.get(3), args.get(4)) {
                 (Some(x), Some(b), c) => (x.clone(), b.clone(), c.cloned()),
                 _ => {
-                    eprintln!("usage: zeolite vpux-ie-walk <model.xml> <model.bin> [ref-census.txt]");
+                    eprintln!(
+                        "usage: zeolite vpux-ie-walk <model.xml> <model.bin> [ref-census.txt]"
+                    );
                     std::process::exit(2);
                 }
             };

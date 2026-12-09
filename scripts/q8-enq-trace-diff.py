@@ -20,6 +20,13 @@ ref_enq = {}
 set_re = re.compile(r"Set enqueue barrier (\d+) for task (\d+)")
 boot_re = re.compile(r"Enqueue task (\d+) at bootstrap")
 page_re = re.compile(r"Get enqueue barrier for task (\d+)\(page (\d+)\) on queue (\S+)")
+# the per-task decision lines (the proposal/adjust/start/bootstrap
+# spellings — each follows its task's "Get enqueue barrier" line)
+cur_task = None
+proposal_re = re.compile(r"Enqueue barrier proposal - (\d+)")
+adjust_re = re.compile(r"Adjust enqueue barrier from (\d+) to previous (\d+)")
+start_re = re.compile(r"task can be enqueued after start barrier (\d+)")
+kdma_re = re.compile(r"can be enqueued at bootstrap")
 
 with open(ref_log, errors="replace") as f:
     for line in f:
@@ -33,7 +40,25 @@ with open(ref_log, errors="replace") as f:
             continue
         m = page_re.search(line)
         if m:
+            cur_task = int(m.group(1))
             ref_page[int(m.group(1))] = (int(m.group(2)), m.group(3))
+            continue
+        if cur_task is not None:
+            m = adjust_re.search(line)
+            if m:
+                ref_enq[cur_task] = int(m.group(2))
+                continue
+            m = proposal_re.search(line)
+            if m:
+                ref_enq[cur_task] = int(m.group(1))
+                continue
+            m = start_re.search(line)
+            if m:
+                ref_enq[cur_task] = int(m.group(1))
+                continue
+            if kdma_re.search(line):
+                ref_enq[cur_task] = None
+                continue
 
 our_page = {}
 our_enq = {}

@@ -435,9 +435,9 @@ VPUIP	82	gap	VPUIP.LegalizeNNDMADimSizes	dialect/VPUIP/transforms/passes/legaliz
 VPUIP	83	noop-root-absent	VPUIP.SplitLargeInvariants	dialect/VPUIP/transforms/passes/split_large_invariants.cpp
 VPUIP	84	translated	VPURT.SplitControlGraph	dialect/VPURT/transforms/passes/split_control_graph.cpp (over core/barrier_info.cpp:980-1409 splitControlGraphToBlocks + barrier_legalization_utils.cpp:163-320 orderExecutionTasksAndBarriers + :113-137 postProcessBarrierOps — both translated)
 VPUIP	85	translated	VPUIP.BarrierOptimization	dialect/VPUIP/transforms/passes/barrier_optimization.cpp (239 l, corpus-scoped over the translated BarrierInfo core)
-VPUIP	86	gap	VPURT.SimplifySchedule	dialect/VPURT/transforms/passes/simplify_schedule.cpp
+VPUIP	86	translated	VPURT.SimplifySchedule	dialect/VPURT/transforms/passes/simplify_schedule.cpp + interfaces/inference_execution_simulator.cpp (the VPUNN costs pinned from the reference trace — qwen round 9)
 VPUIP	87	gap	VPUIP.AddSwKernelInstructionPrefetch	dialect/VPUIP/transforms/passes/add_sw_kernel_instruction_prefetch.cpp
-VPUIP	88	gap	VPURT.InsertBarrierToMarkTheEndOfDescriptorGroup	dialect/VPURT/transforms/passes/insert_barrier_to_mark_the_end_of_descriptor_group.cpp
+VPUIP	88	translated	VPURT.InsertBarrierToMarkTheEndOfDescriptorGroup	dialect/VPURT/transforms/passes/insert_barrier_marking_end_of_descriptor_groups.cpp (qwen round 9)
 VPUIP	89	translated	VPURT.AddPlaceholderFetchDMAsPWLM	dialect/VPUIP/transforms/passes/add_placeholder_fetch_dmas_pwlm.cpp (481 l) — the compute task-section descriptor-group fetches (the wave-12 named residual)
 VPUIP	90	translated	VPURT.AddFinalBarrier	dialect/VPURT/transforms/passes/add_final_barrier.cpp:37-45 + dialect/VPURT/utils/barrier_legalization_utils.cpp:341-427
 VPUIP	91	translated	VPUIP.AddStartBarrier	dialect/VPUIP/transforms/passes/add_start_barrier.cpp (translated + WIRED, wave 11 — the synthesize arm is the golden-proven form; see the module doc)

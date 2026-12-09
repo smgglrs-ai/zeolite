@@ -44,7 +44,183 @@ pub use crate::vpux::core::execution_group_analysis::TaskQueueType;
 /// SmallSet iterates in sorted order; BTreeSet is the same observable
 /// behavior (the C++ dump code re-sorts "because SmallSet order is not
 /// specified", sorted covers both).
-pub type TaskSet = BTreeSet<usize>;
+/// llvm::SmallSet<size_t, 16> — the reference's BarrierInfo::TaskSet
+/// (llvm/ADT/SmallSet.h:150-265 at the npu_compiler thirdparty
+/// checkout; barrier_info.hpp:45 `using TaskSet = llvm::SmallSet<size_t,
+/// 16>`): up to 16 inline elements stored as a PUSH-BACK VECTOR —
+/// iteration in INSERTION order, erase shifts the vector — and the
+/// 17th distinct insert GROWS the container into a std::set, after
+/// which iteration is sorted and the big mode is permanent (clear()
+/// resets it).
+///
+/// THE QWEN ROUND-9 SUBSTRATE ROOT: ours was a plain BTreeSet (always
+/// sorted). In orderExecutionTasksAndBarriers' decrement loop the
+/// same-step barrier depletion TIES break by iteration order — the
+/// reference's insertion order vs ours' sorted order — which reordered
+/// the whole downstream barrier op sequence (pinned on the simplify
+/// order#4 stream: task 230 decrements [63, 60] in the reference,
+/// [60, 63] in ours, the sets otherwise identical).
+#[derive(Clone, Debug, Default)]
+pub struct TaskSet {
+    vector: Vec<usize>,
+    set: std::collections::BTreeSet<usize>,
+}
+
+/// SmallSet's inline capacity (the template N).
+const SMALL_SET_INLINE: usize = 16;
+
+impl TaskSet {
+    pub fn new() -> TaskSet {
+        TaskSet::default()
+    }
+
+    /// insertImpl (:236-257) — dedup, push-back while small, grow on
+    /// the (N+1)-th distinct element.
+    pub fn insert(&mut self, v: usize) -> bool {
+        if !self.set.is_empty() {
+            return self.set.insert(v);
+        }
+        if self.vector.contains(&v) {
+            return false;
+        }
+        if self.vector.len() < SMALL_SET_INLINE {
+            self.vector.push(v);
+            return true;
+        }
+        self.set.extend(self.vector.drain(..));
+        self.set.insert(v)
+    }
+
+    /// erase (:200-208) — the big-set arm erases from std::set, the
+    /// small arm shifts the vector.
+    pub fn remove(&mut self, v: &usize) -> bool {
+        if !self.set.is_empty() {
+            return self.set.remove(v);
+        }
+        match self.vector.iter().position(|x| x == v) {
+            Some(p) => {
+                self.vector.remove(p);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// contains (:227-230).
+    pub fn contains(&self, v: &usize) -> bool {
+        if !self.set.is_empty() {
+            self.set.contains(v)
+        } else {
+            self.vector.contains(v)
+        }
+    }
+
+    /// size (:172) / empty (:169).
+    pub fn len(&self) -> usize {
+        if !self.set.is_empty() {
+            self.set.len()
+        } else {
+            self.vector.len()
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.vector.is_empty() && self.set.is_empty()
+    }
+
+    /// clear (:210-213).
+    pub fn clear(&mut self) {
+        self.vector.clear();
+        self.set.clear();
+    }
+
+    /// begin/end (:215-222) — INSERTION order while small, sorted once
+    /// grown.
+    pub fn iter(&self) -> TaskSetIter<'_> {
+        if !self.set.is_empty() {
+            TaskSetIter::Big(self.set.iter())
+        } else {
+            TaskSetIter::Small(self.vector.iter())
+        }
+    }
+}
+
+/// set equality (the same membership), independent of iteration order.
+impl PartialEq for TaskSet {
+    fn eq(&self, other: &TaskSet) -> bool {
+        self.len() == other.len() && self.iter().all(|v| other.contains(v))
+    }
+}
+impl Eq for TaskSet {}
+
+pub enum TaskSetIter<'a> {
+    Small(std::slice::Iter<'a, usize>),
+    Big(std::collections::btree_set::Iter<'a, usize>),
+}
+
+impl<'a> Iterator for TaskSetIter<'a> {
+    type Item = &'a usize;
+    fn next(&mut self) -> Option<&'a usize> {
+        match self {
+            TaskSetIter::Small(it) => it.next(),
+            TaskSetIter::Big(it) => it.next(),
+        }
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            TaskSetIter::Small(it) => it.size_hint(),
+            TaskSetIter::Big(it) => it.size_hint(),
+        }
+    }
+}
+
+impl<'a> ExactSizeIterator for TaskSetIter<'a> {}
+
+impl std::iter::Extend<usize> for TaskSet {
+    fn extend<I: IntoIterator<Item = usize>>(&mut self, it: I) {
+        for v in it {
+            self.insert(v);
+        }
+    }
+}
+
+impl std::iter::FromIterator<usize> for TaskSet {
+    fn from_iter<I: IntoIterator<Item = usize>>(it: I) -> TaskSet {
+        let mut s = TaskSet::new();
+        s.extend(it);
+        s
+    }
+}
+
+impl<'a> IntoIterator for &'a TaskSet {
+    type Item = &'a usize;
+    type IntoIter = TaskSetIter<'a>;
+    fn into_iter(self) -> TaskSetIter<'a> {
+        self.iter()
+    }
+}
+
+/// by-value iteration (the C++ range-for copy semantics).
+impl IntoIterator for TaskSet {
+    type Item = usize;
+    type IntoIter = std::vec::IntoIter<usize>;
+    fn into_iter(mut self) -> std::vec::IntoIter<usize> {
+        if !self.set.is_empty() {
+            let v: Vec<usize> = self.set.iter().copied().collect();
+            v.into_iter()
+        } else {
+            std::mem::take(&mut self.vector).into_iter()
+        }
+    }
+}
+
+impl TaskSet {
+    /// set difference (self - other), the BTreeSet::difference shape
+    /// used by the diff tests.
+    pub fn difference<'a>(&'a self, other: &'a TaskSet) -> impl Iterator<Item = usize> + 'a {
+        self.iter().copied().filter(move |v| !other.contains(&v))
+    }
+}
 
 /// barrier_info.hpp:39-47 BarrierInfoMaps — the low-level map bundle the
 /// test surface (BarrierInfoTest) reads/writes.
@@ -3775,7 +3951,6 @@ impl BarrierInfo {
         // 1. producers of A control consumers of B not present in A
         let diff_b: TaskSet = barrier_consumers_b
             .difference(barrier_consumers_a)
-            .copied()
             .collect();
         if !self.can_bar_producers_control_bar_consumers(
             ctx,
@@ -3788,7 +3963,6 @@ impl BarrierInfo {
         // 2. producers of B control consumers of A not present in B
         let diff_a: TaskSet = barrier_consumers_a
             .difference(barrier_consumers_b)
-            .copied()
             .collect();
         if !self.can_bar_producers_control_bar_consumers(
             ctx,

@@ -495,20 +495,32 @@ pub fn build_vpuip_default_hw_pipeline_40xx(
             crate::vpux::backend::vpux_ip::barrier_optimization::BarrierOptimizationPass,
         )));
     }
-    v.push(gap(
-        "VPURT.SimplifySchedule",
-        "dialect/VPURT/transforms/passes/simplify_schedule.cpp",
-    ));
+    // :233-235 — SimplifySchedule (reduceParallelControlFlows defaults
+    // TRUE, shareWaitAndUpdateBarriers=false) — QWEN ROUND 9:
+    // TRANSLATED (was a GAP assumed no-op — the corpus graphs are
+    // fully barrier-linked so the pass is provably a no-op there, but
+    // qwen FIRES it: resolveOutOfOrderDependencies +30 wait-less-DMA
+    // barrier links, the reduce arm +280 update links + the wait-side
+    // links, optimizeBarriers −60 collapses — the round-9 missing
+    // split-entry topology; the VPUNN costs pinned from the
+    // reference's own simulator trace)
+    v.push(BackendEntry::Pass(Box::new(
+        crate::vpux::backend::vpurt::simplify_schedule::SimplifySchedulePass,
+    )));
     // :291-293 — ComputeTaskStripping (dpuDryRun/shaveDryRun off)
     v.push(gap(
         "VPUIP.AddSwKernelInstructionPrefetch",
         "dialect/VPUIP/transforms/passes/add_sw_kernel_instruction_prefetch.cpp",
     ));
     // :297-298 — PrepareShaveSubmitDMAs (FWLM_V1 only)
-    v.push(gap(
-        "VPURT.InsertBarrierToMarkTheEndOfDescriptorGroup",
-        "dialect/VPURT/transforms/passes/insert_barrier_to_mark_the_end_of_descriptor_group.cpp",
-    ));
+    // QWEN ROUND 9: TRANSLATED (was a GAP assumed no-op — on qwen it
+    // inserts '0' barriers (its own INFO line) but its two
+    // orderExecutionTasksAndBarriers calls + postProcessBarrierOps
+    // shape the graph the WLM chain reads; proven by
+    // refdump/qwen/q9-ref-insbar.log)
+    v.push(BackendEntry::Pass(Box::new(
+        crate::vpux::backend::vpurt::insert_barrier_marking_end_of_descriptor_groups::InsertBarrierToMarkTheEndOfDescriptorGroupPass,
+    )));
     // :300-305 — placeholder fetch DMAs (page modes only... PWLM_V0_1
     // branch: AddPlaceholderFetchDMAsPWLM) — TRANSLATED (the fin
     // session): the compute task-section descriptor-group fetches

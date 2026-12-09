@@ -19,18 +19,16 @@
 //!   untouched — the corpus arm of finalizeBarrierInfo :101-108).
 //! - `planFetchDMAAndBarriersInsertionPerQueue` :136-243 (DPU) and
 //!   `planFetchDMAAndBarriersInsertionPerQueueWithCommonSHVList`
-//!   :245-378 (SHV) — the FIRST-2-GROUPS arm :139-149 / :247-257:
-//!   `for groupIdx in 0..min(2, groups)`: one placeholder FetchDMA per
-//!   (queue, group), inserted BEFORE the first task on the DDR DMA
-//!   queue (firstTaskOp :369-377 — "Ensure fetch DMAs for first 2
-//!   groups are always first in the list", realizePlannedInsertions
-//!   :169-173), with NO wait/update barriers (consumes/producesIn stay
-//!   empty — the golden's fetch descriptors carry no barrier masks).
-//!   The ≥3-groups barrier-wiring arms (the grand-parent/parent
-//!   dependency construction :151-243 / :259-378) are LOUD gaps: the
-//!   corpus networks pack every queue into ONE execution group (the
-//!   budget is 32 SW kernels / 32 invariants per group,
-//!   execution_group_analysis.cpp :52-95 — rope 1, zdec2 21, gqa 6).
+//!   :245-378 (SHV) — the FULL driver: the FIRST-2-GROUPS arm one
+//!   placeholder FetchDMA per (queue, group) at the queue head with
+//!   NO wait/update barriers (the golden's fetch descriptors carry no
+//!   barrier masks), then the ≥3-groups
+//!   grand-parent/parent barrier-wiring arms (the reuse arm + the
+//!   new-B1/B2 arm) — the mile-29 increment over the original
+//!   first-2-groups translation (the header previously recorded the
+//!   ≥3 arms as loud gaps; that note was stale — on qwen the pass
+//!   takes the REUSE arm for all 194 groups, 198 FetchDMAs, 0 new
+//!   barriers, matching the reference's own trace — qwen round 9).
 //! - `createFetchDma` :66-70 → `VPURT::createFetchDMA`
 //!   (wlm_legalization_utils.cpp:198-211): a VPURT.Task wrapping
 //!   VPUIP.FetchDMA(dummy DDR in, dummy CMX_NN out, port 0,
@@ -322,7 +320,7 @@ fn group_front_tile_list(
 
 /// inSameTaskBlock (barrier_legalization_utils) — both task indices
 /// inside one [start, end] block range.
-fn in_same_task_block(a: usize, b: usize, block_range: &[(usize, usize)]) -> bool {
+pub(crate) fn in_same_task_block(a: usize, b: usize, block_range: &[(usize, usize)]) -> bool {
     block_range
         .iter()
         .any(|&(start, end)| a >= start && a <= end && b >= start && b <= end)

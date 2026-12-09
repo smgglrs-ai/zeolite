@@ -236,10 +236,12 @@ pub fn order_execution_tasks_and_barriers(
                 .collect();
             for update_barrier in update_barriers {
                 barrier_info.remove_producer(update_barrier, ready_op);
-                crate::vpux::backend::vpurt::wlm_legalize_split_graph_to_pages::wlml_probe(&format!(
-                    "    Decrement producer count for barrier '{update_barrier}' to '{}'",
-                    barrier_info.get_barrier_producers(update_barrier).len()
-                ));
+                crate::vpux::backend::vpurt::wlm_legalize_split_graph_to_pages::wlml_probe(
+                    &format!(
+                        "    Decrement producer count for barrier '{update_barrier}' to '{}'",
+                        barrier_info.get_barrier_producers(update_barrier).len()
+                    ),
+                );
                 // :190-197 — orderByConsumption=false: order the barrier
                 // at its FIRST producer (the runtime-hang WA,
                 // E#109198/E#104375); true: at its last
@@ -493,7 +495,10 @@ impl Pass for WlmSplitGraphToPagesPass {
             for bar_ind in 0..barrier_info.get_num_of_barrier_ops() {
                 let bar_op = barrier_info.get_barrier_op_at_index(bar_ind);
                 crate::vpux::backend::vpurt::wlm_legalize_split_graph_to_pages::wlml_probe(
-                    &format!("    Barrier {bar_ind} assigned to page {}", barrier_to_page[bar_ind]),
+                    &format!(
+                        "    Barrier {bar_ind} assigned to page {}",
+                        barrier_to_page[bar_ind]
+                    ),
                 );
                 module.set_attr(
                     bar_op,

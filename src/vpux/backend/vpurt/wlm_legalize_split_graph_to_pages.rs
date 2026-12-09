@@ -339,7 +339,9 @@ impl PageSplitHandler {
         for page_ind in 0..self.page_count - 1 {
             let mut page_boundary_tasks = self.first_and_last_boundary_tasks_for_page(page_ind);
             if !self.boundary_per_page_per_fifo[page_ind].is_empty() {
-                wlml_probe(&format!("  Page {page_ind} boundary tasks: {page_boundary_tasks:?}"));
+                wlml_probe(&format!(
+                    "  Page {page_ind} boundary tasks: {page_boundary_tasks:?}"
+                ));
                 continue;
             }
             wlml_probe(&format!("  No boundary tasks for page {page_ind}"));
@@ -362,7 +364,9 @@ impl PageSplitHandler {
             self.boundary_per_page_per_fifo[page_ind]
                 .insert(qt, (last_task_on_page, last_task_on_page));
             page_boundary_tasks.push(last_task_on_page);
-            wlml_probe(&format!("  Page {page_ind} boundary tasks: {page_boundary_tasks:?}"));
+            wlml_probe(&format!(
+                "  Page {page_ind} boundary tasks: {page_boundary_tasks:?}"
+            ));
         }
     }
 
@@ -526,7 +530,9 @@ impl PageSplitHandler {
         wlml_probe("  Checking if no deps going beyond neighbor page");
         for task_ind in 0..self.barrier_info.get_num_of_tasks() {
             if self.is_task_with_non_adjacent_page_dependency(task_ind) {
-                wlml_probe(&format!("  Task {task_ind} has deps going beyond neighbor page"));
+                wlml_probe(&format!(
+                    "  Task {task_ind} has deps going beyond neighbor page"
+                ));
                 return false;
             }
         }
@@ -539,7 +545,10 @@ impl PageSplitHandler {
         let tasks: Vec<usize> = (0..self.barrier_info.get_num_of_tasks())
             .filter(|&t| self.is_task_with_non_adjacent_page_dependency(t))
             .collect();
-        wlml_probe(&format!("  Number of tasks with long bar deps: {}", tasks.len()));
+        wlml_probe(&format!(
+            "  Number of tasks with long bar deps: {}",
+            tasks.len()
+        ));
         tasks
     }
 
@@ -599,6 +608,9 @@ impl PageSplitHandler {
         if task_page == bar_page {
             return;
         }
+        wlml_probe(&format!(
+            "      Wait bar {bar_ind}(page {bar_page}) needs to be legalized"
+        ));
 
         // find a wait barrier of this task (or a previous task on the
         // FIFO) that is on the task's page
@@ -623,6 +635,10 @@ impl PageSplitHandler {
         let wait_bar_on_same_page_ind =
             wait_bar_on_same_page.expect("No wait bar on same page for task");
         let task_with_wait_bar_on_same_page = task_with_wait_bar_on_same_page.unwrap();
+        wlml_probe(&format!(
+            "      Prev task {task_with_wait_bar_on_same_page} on same FIFO has wait bar \
+             {wait_bar_on_same_page_ind}(page {task_page})"
+        ));
 
         let bar_prod_tasks: Vec<usize> = self
             .barrier_info
@@ -633,9 +649,19 @@ impl PageSplitHandler {
         for bar_prod_task in bar_prod_tasks {
             let bar_prod_task_page = self.task_page[bar_prod_task];
             let bar_prod_queue_type = self.task_queue_type_with_explicit_fifo(ctx, bar_prod_task);
+            wlml_probe(&format!(
+                "        Bar {bar_ind} producer: {bar_prod_task}(page {bar_prod_task_page})"
+            ));
 
             if task_queue_type == bar_prod_queue_type {
                 // same HW FIFO — the FIFO order already orders them
+                wlml_probe(&format!(
+                    "        Task and producer are on the same FIFO {}:{}{} No need to insert \
+                     dependency from barProdTask",
+                    wlml_kind_name(task_queue_type.exec_kind),
+                    task_queue_type.id,
+                    ".".to_string()
+                ));
                 continue;
             }
 
@@ -650,6 +676,13 @@ impl PageSplitHandler {
                         cache,
                     )
                 {
+                    wlml_probe(&format!(
+                        "          Add producer {bar_prod_task}(page {bar_prod_task_page}) to \
+                         barrier {wait_bar_on_same_page_ind}(page {task_page}) which is wait \
+                         barrier of task {task_with_wait_bar_on_same_page}(page {}) on same \
+                         FIFO as task {task_ind}(page {task_page})",
+                        self.task_page[task_with_wait_bar_on_same_page]
+                    ));
                     self.barrier_info
                         .add_producer(wait_bar_on_same_page_ind, bar_prod_task);
                 }
@@ -663,7 +696,15 @@ impl PageSplitHandler {
                     .copied();
                 if let Some((_, last)) = same_fifo {
                     page_boundary_task = last;
+                    wlml_probe(&format!(
+                        "          Page boundary task exists on same HW FIFO. No need to insert \
+                         dependency from task {bar_prod_task}(page {bar_prod_task_page})"
+                    ));
                 } else {
+                    wlml_probe(&format!(
+                        "          Page boundary task: {page_boundary_task}(page {})",
+                        bar_prod_task_page + 1
+                    ));
                     let mut page_boundary_task_wait_bars: Vec<usize> = self
                         .barrier_info
                         .get_wait_barriers(page_boundary_task)
@@ -685,12 +726,21 @@ impl PageSplitHandler {
                         }
                     }
                     let boundary_task_wait_bar_ind = *page_boundary_task_wait_bars.first().unwrap();
+                    wlml_probe(&format!(
+                        "          Boundary task {page_boundary_task} closest wait bar: \
+                         {boundary_task_wait_bar_ind}"
+                    ));
                     if !self.is_dep_from_task_a_to_task_b(
                         ctx,
                         bar_prod_task,
                         page_boundary_task_with_wait_bar,
                         cache,
                     ) {
+                        wlml_probe(&format!(
+                            "          Add producer {bar_prod_task}(page {bar_prod_task_page}) to \
+                             barrier {boundary_task_wait_bar_ind}(page {})",
+                            self.barrier_page(boundary_task_wait_bar_ind)
+                        ));
                         self.barrier_info
                             .add_producer(boundary_task_wait_bar_ind, bar_prod_task);
                     }
@@ -698,11 +748,20 @@ impl PageSplitHandler {
                 if self.task_page[page_boundary_task] + 1 == task_page
                     && !self.is_dep_from_task_a_to_task_b(ctx, page_boundary_task, task_ind, cache)
                 {
+                    wlml_probe(&format!(
+                        "          Add dependency from boundary task {page_boundary_task}(page {}) \
+                         to task wait barrier {wait_bar_on_same_page_ind}(page {})",
+                        self.task_page[page_boundary_task],
+                        task_page
+                    ));
                     self.barrier_info
                         .add_producer(wait_bar_on_same_page_ind, page_boundary_task);
                 }
             }
         }
+        wlml_probe(&format!(
+            "      Remove consumer {task_ind}(page {task_page}) from barrier {bar_ind}(page {bar_page})"
+        ));
         self.barrier_info.remove_consumer(bar_ind, task_ind);
     }
 

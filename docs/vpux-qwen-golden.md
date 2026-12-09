@@ -724,35 +724,40 @@ The IE-exit census is **EXACT (12,433 = 12,433)**; the NCE/SHAVE/
 DHW-entry censuses are EXACT modulo the ±2 LayoutCast/PermuteCast
 kind-swap; the bufferize-exit census is EXACT (91,113 ops); the DHW
 exit is EXACT modulo the ±2. The blob is NOT IDENTICAL:
-1,530,546,112 vs the golden 1,530,556,736 (−10,624 B, **14 DIFF /
-145 OK** section rows — the round-8 ledger; see (f.11) + the
-round-8 reproduce block (q)):
+1,530,546,112 vs the golden 1,530,556,736 (−10,624 B, **12 DIFF /
+146 OK** section rows — the round-9 ledger, see (f.12) + the
+round-9 reproduce block (r)):
 
-- **THE −27,648 PLACEMENT SHIFT (CLOSED round 7 — see (f.10))**: the
-  severed async.yield→future edge is fixed (the five missing ViewLike
-  DMA ops in `DMA_VIEW_OPS`); the [2,1152] class sits at the golden's
-  EXACT 26×145920+142336+1360384. The remaining −10,624-blob delta is
-  NO LONGER placement: it is the workItem/dpu.invariant record-count
-  population below.
-- **`task.dpu.invariant` −352 (CLOSED round 8 — see (f.11))**:
-  SplitLargeInvariants translated; the section is SIZE-EQUAL
-  (1,998,304 = 1,998,304).
-- **THE RANKED ROUND-9 ENTRY — the boundary-task wiring** (the
-  workItem −10,624 root, decomposed round 8): 166 missing work items
-  (DPU −151 / SHV −14 / DMA −1), each a reference-only page-BOUNDARY
-  task whose page-crossing UPDATE barrier ours lacks (our marshalling
-  NNDMAs carry NO barriers where the reference's cross pages; ours
-  crosses at different tasks). Fix in the WLM legalization chain;
-  the boundary pairs are captured in `q8-ref-wlml.log`; then
-  `program.managedBarrier` −24 / `rela.task.dma.0.1.symtab` −24 and
-  the content ripples (`buffer.Constant` at +467,355,520; the
-  task-record payloads) cascade behind it. THEN the gate:
-  `vpux-diff` IDENTICAL.
+- **THE −27,648 PLACEMENT SHIFT (CLOSED round 7)**: the severed
+  async.yield→future edge is fixed (the five missing ViewLike DMA
+  ops in `DMA_VIEW_OPS`); the [2,1152] class sits at the golden's
+  EXACT 26×145920+142336+1360384.
+- **`task.dpu.invariant` (SIZE-EQUAL round 8)**: SplitLargeInvariants
+  translated; 1,998,304 = 1,998,304.
+- **THE ROUND-9 CONVERGENCE (see (f.12))**: the boundary-task wiring
+  decomposed to FOUR roots, all landed — the legalizer's missing
+  unconditional order call, the SimplifySchedule + simulator
+  translation (costs pinned, sim EXACT 17,071/17,071), the
+  InsertBarrier translation, and the llvm::SmallSet TaskSet
+  substrate root. Every section is now SIZE-EQUAL except one:
+- **`program.workItem` −10,624 (the last size delta — the ranked
+  round-10 entry)**: ours 2593 vs the golden's 2759 records (−166:
+  type-0 DPU −151 / type-2 SHV −15). The enqueue per-task trace
+  converged 3,874 → 7 deltas; the residual is 23 boundary flags at
+  the enqueue (183/184/185-class, the k/v-proj marshalling DMAs)
+  whose owner is the ONE unverified member between the legalizer
+  and the enqueue: **OptimizeBarriersSlotsUsage** (capture its
+  reference trace, probe ours, diff). All other DIFF rows
+  (buffer.Constant / task.dma / dpu.invariant / managedBarrier /
+  mapped_inference / perf.metrics / the rela mirrors) are
+  size-equal CONTENT ripples of that remaining population; they are
+  expected to close with it (see the round-6 prediction precedent).
 - **THE ±2 LayoutCast/PermuteCast kind-swap** + the loc-naming skew
   (the `lcast_in1`/`reorder_out` base-loc spellings) — unchanged.
 - The three tail GAP members (247/248/249) — census-neutral on qwen
   (proven round 2); translate for completeness or record the
-  no-fire proofs.
+  no-fire proofs. AddSwKernelInstructionPrefetch remains a gap with
+  the task-count-matched evidence recorded (round 9).
 
 Instruments kept under `refdump/qwen/`: q5-catb.ir (the reference's
 run-2 schedule with cycles), the r5e blob/log/sched-trace (the fixed
@@ -1068,6 +1073,143 @@ class. Then re-walk: the prediction is the boundary sets align, the
 +151/+14/+1 runs appear, and `program.workItem` lands size-equal —
 then THE GATE (`vpux-diff` IDENTICAL) is the recorded follow-up.
 
+## (f.12) THE ROUND-9 REPORT — THE BOUNDARY-TASK WIRING DECOMPOSED TO FOUR ROOTS, ALL LANDED; THE DIFF COLLAPSES TO 12 SECTIONS, EVERYTHING SIZE-EQUAL BUT workItem
+
+Round 9 followed the ranked entry with the ZEOLITE_DEBUG_WLML probe
+(the reference's own wlm-legalize/wlm-split LOG_TRACE lines
+re-emitted at the same decision points, byte-pinned: probe-on ==
+probe-off blobs), then chased the divergence upstream one member at
+a time. THE −10,624 "boundary-task wiring" turned out to be FOUR
+stacked roots; each was pinned by its own trace diff against a
+freshly captured reference LOG_TRACE (mem-gated ~70 s compiles —
+`scripts/q8-ref-enq-trace.sh` with LOG_FILTER) and fixed 1:1:
+
+1. **The legalizer driver's MISSING ORDER CALL** (the round-9
+   headline candidate, live-confirmed): `wlm_legalize_split_graph_
+   to_pages.cpp:92-103`/`:134-143` call `orderExecutionTasksAndBarriers`
+   UNCONDITIONALLY after the long-dep and boundary-task arms — ours
+   skipped it under `found_redundant_barriers` (our own trace showed
+   arm-1's cleanup flowing directly into the re-init with no
+   "Ordering" line where the reference has one at q8-ref-wlml.log:4354).
+   `PageSplitHandler::raw` mirrors the reference's bare
+   `BarrierInfo{func}` re-creation.
+2. **THE UN-TRANSLATED PRE-SPLIT PASSES — the real missing-edge
+   owners.** The split-entry topology diff (the decrement-stream
+   instrument, `scripts/q9-split-entry-topology-diff.py`) pinned the
+   entry-state divergence: ~252 tasks carrying a shared group-end
+   update barrier in the reference that ours lacked. Walking back
+   through captured per-pass traces (q9-ref-split/insbar/pwlm/sched):
+   - **`VPURT.SimplifySchedule`** (a registered GAP assumed no-op —
+     the corpus graphs are fully barrier-linked, so it provably
+     links nothing THERE; on qwen `reduceParallelControlFlows`
+     defaults TRUE and the pass FIRES): its
+     `resolveOutOfOrderDependencies` (+30 wait-less-DMA barrier
+     links on qwen — the shared group-end memberships) and its
+     `reduceParallelControlFlows` (+280 update links + the wait-side
+     links; 523 total `Link task` events) — TRANSLATED 1:1
+     (`simplify_schedule.rs`) **including the InferenceExecutionSimulator**
+     (466 l) with the VPUNN per-task costs PINNED from the
+     reference's own simulator trace (`docs/data/census/
+     q9-sim-costs.tsv`, 17,071 rows extracted by
+     `scripts/q9-sim-costs-extract.py`; the positional
+     (kind,id,queue-length)+barrier-count guard, the DS36
+     apply-blocker — corpus walks decline loud and skip only the
+     reduce arm, keeping the frozen corpus blobs byte-identical).
+     **THE SIM IS EXACT: 17,071/17,071 rows, ZERO cost and
+     cycleBegin mismatches vs the reference's trace** — including
+     the SHAVE_ACT runtime-dispatch slot model (slots = 9,
+     calibrated against the trace's own 287 overlapping dispatch
+     pairs).
+   - **`VPURT.InsertBarrierToMarkTheEndOfDescriptorGroup`** (a
+     registered GAP): on qwen it inserts **0 barriers** (its own
+     INFO line, mirrored by our probe) but its TWO
+     orderExecutionTasksAndBarriers calls + postProcessBarrierOps
+     shape the graph — TRANSLATED 1:1
+     (`insert_barrier_marking_end_of_descriptor_groups.rs`, unit
+     tests: the group-end insertion shape + the
+     lastTaskInGroupHasMandatoryUpdateBarrier mutation-check).
+   - `AddPlaceholderFetchDMAsPWLM` was ALREADY fully translated
+     (mile-29's ≥3-groups arms — the stale module-header "loud gap"
+     note corrected); the reference takes the REUSE arm for all 194
+     groups (198 FetchDMAs, 0 new barriers).
+3. **THE SUBSTRATE ROOT — `TaskSet` semantics.** With the whole
+   simplify chain translated, our order#4 stream still diverged at
+   task 230: the reference decrements `[63, 60]`, ours `[60, 63]` —
+   the same-step barrier-depletion TIES break by ITERATION ORDER,
+   and the reference's `BarrierInfo::TaskSet` is
+   **`llvm::SmallSet<size_t,16>`** (insertion-ordered push-back
+   vector up to 16 elements, sorted std::set beyond —
+   barrier_info.hpp:45): ours was a plain BTreeSet (always sorted),
+   reordering the whole downstream barrier sequence. REPLACED with
+   a faithful SmallSet port (insert/erase/len/iter + the
+   vector-to-set growth at the 17th distinct element) in
+   barrier_info.rs. **ALL FIVE SimplifySchedule order streams are
+   now IDENTICAL to the reference's** (30,969/30,999/30,999/31,336/
+   31,221 stream lines, zero divergences), and the split-pass
+   tables converge: barrier→page EXACT 7,088/7,088, the split-arm
+   boundary tables **line-identical**, the legalizer's per-member
+   event counts matching (109 long-dep tasks, 60 add-update-barrier
+   events, 84/126 cleanup events, enforce 4+40 split/legalizer —
+   region-for-region).
+4. **Two reduce-arm sentinel bugs in my own first translation**
+   (found by the order#4 stream diff, fixed immediately):
+   `getMaxEntry(EMPTY) == SIZE_MAX` and `getMinEntry(EMPTY) == 0`
+   are LOAD-BEARING — an empty wait (update) set STOPS the scan in
+   the reference; my is_empty guards continued it, and my wait-arm
+   substituted minUpdate=MAX for the empty set, linking everything.
+
+**THE LEDGER, before/after** (r9m vs the frozen golden,
+`zeolite vpux-diff`): ours 1,530,546,112 B — SIZE UNCHANGED from
+round 8, but the section ledger **14 DIFF / 145 OK → 12 DIFF / 146
+OK** and the diff *shape* transformed: `task.dma.0.0` SIZE-EXACT
+(1,972,320 — was +10,304), `task.dma.0.1` SIZE-EXACT (526,176 — was
++4,704 and round-8 +24 content), `shave.invocation` SIZE-EXACT,
+`dpu.variant` SIZE-EXACT, `managedBarrier` SIZE-EXACT (168,096 —
+was −24), `rela.task.dma.0.1.symtab` CLOSED, `mapped_inference`/
+`perf.metrics`/`rela.task.dma.0.0.symtab`/`rela.program.workItem.
+symtab` size-equal content ripples. The remaining diffs: content
+ripples only (`buffer.Constant` first divergence +467,355,520 — the
+predictable const-offset cascade of the still-diverging workItem
+population; `task.dma` first divergence +248/1584;
+`dpu.invariant` +22,582; `managedBarrier` +904) and **ONE size
+delta: `program.workItem` −10,624 (165,952 vs 176,576 — ours 2593
+vs the golden's 2759 records, the same −166: type-0 DPU −151 /
+type-2 SHV −15)**.
+
+**THE CONVERGENCE PROOF, trace-level**: the enqueue-pass per-task
+comparison (`q8-enq-trace-diff.py`, parser extended for the
+proposal/adjust/start-barrier line forms) collapsed from **3,874
+task deltas (round 8) to 7** — tasks 130/131/133/135 (a parser
+residue on the reference's "start barrier" spelling — both sides
+assign barrier 0) and **183/184/185** (the k/v-proj marshalling
+DMAs: the reference's enqueue boundary table flags them BOUNDARY
+(page-4 → enq 23/adjust 23; ours non-boundary → 15). Ours carries
+2,169 boundary flags at the enqueue vs the reference's 2,192 —
+23 short, the same class. The flags live on barrier state that the
+reference ALSO shrinks between the legalizer exit and the enqueue
+(ours 2,375 rows at the legalizer's final init ⊇ ref; ref 2,375 →
+2,192 at the enqueue) — **the remaining unverified member between
+them is `OptimizeBarriersSlotsUsage`** (translated, never probed on
+qwen).
+
+**THE RANKED ROUND-10 ENTRY**: (1) `OptimizeBarriersSlotsUsage` on
+qwen — capture the reference's own LOG_TRACE
+(LOG_FILTER=optimize-barriers-slots-usage via q8-ref-enq-trace.sh),
+add the matching probe to our translation (its barrier merges are
+the only wait/update mutations left unverified between the
+legalizer and the enqueue; the prediction: the 23 boundary-flag
+deltas + the 183/184/185 class are its merge decisions, and
+workItem lands size-equal — 2593 → 2759); (2) fix the
+q8-enq-trace-diff ref parser's remaining "start barrier" residue;
+(3) THE GATE (`vpux-diff` IDENTICAL) + land it as a test.
+
+Instruments kept under `refdump/qwen/`: q9-ref-{split,insbar,pwlm,
+sched}.log (the reference's own per-pass LOG_TRACES — the boundary
+wiring ground truth), fine r9m blob+log (the round state,
+ZEOLITE_DEBUG_WLML full trace), r9j log (the ENQ probe run; blob
+byte-identical to r9m's, deleted after verification),
+q9-sim-costs.tsv (committed, 17,071 rows), and the four q9 scripts.
+
 ## (q) Reproduce (round 8)
 
 ```
@@ -1104,3 +1246,43 @@ re-run), fmt clean, `zeolite blob` sha256 `795525b2…c96` EXACT
 r8a/r8b blob+log pairs, `q8-ref-enq.log`, `q8-ref-wlml.log` (kept;
 the regenerable probe blob deleted after capture), and the five
 committed scripts.
+
+## (r) Reproduce (round 9)
+
+```
+# THE PROBES (all read-only, blob-pinned: probe-on == probe-off)
+ZEOLITE_DEBUG_WLML=1 scripts/qg-walk.sh qwen-ours-r9m   # the full trace:
+    # boundary tables, long-dep tasks, cleanup, add-update-barrier, the
+    # ready/decrement order streams, the sim rows, the pass INFO lines
+ZEOLITE_DEBUG_ENQ=1 scripts/qg-walk.sh <stem>           # the enqueue probes
+# the reference's own per-pass LOG_TRACES (mem-gated ~70 s each):
+LOG_FILTER=simplify-schedule bash scripts/q8-ref-enq-trace.sh q9-ref-sched
+LOG_FILTER=wlm-split-graph-to-pages bash scripts/q8-ref-enq-trace.sh q9-ref-split
+LOG_FILTER=insert-barrier bash scripts/q8-ref-enq-trace.sh q9-ref-insbar
+LOG_FILTER=add-placeholder-fetch-dmas-pwlm bash scripts/q8-ref-enq-trace.sh q9-ref-pwlm
+# the instruments (streaming, heavy-run 4G):
+python3 scripts/q9-wlml-trace-diff.py q8-ref-wlml.log <r9m>.log  # the legalizer chain
+python3 scripts/q9-split-entry-topology-diff.py q9-ref-split.log <walk>.log
+    # the split-entry topology: was 252 missing shared update edges + 2843
+    # reorder noise; now matching
+python3 scripts/q9-split-tables-diff.py q9-ref-split.log <walk>.log
+    # barrier->page EXACT 7088/7088
+python3 scripts/q8-enq-trace-diff.py q8-ref-enq.log <enq-walk>.log
+    # 3874 -> 7 deltas (4 of them the recorded parser residue)
+# the simulator pin (the VPUNN honest boundary):
+python3 scripts/q9-sim-costs-extract.py q9-ref-sched.log docs/data/census/q9-sim-costs.tsv
+    # 17,071 rows; our Sim run lines: ZERO cost/cycleBegin mismatches vs the trace
+# THE GATE STATE:
+zeolite vpux-diff <r9m>.blob …/genai/qwen-genai.blob   # 12 DIFF/146 OK;
+    # every section SIZE-EQUAL except program.workItem -10,624 (the round-10 entry)
+```
+
+Gates round 9: `cargo test --release` (the count recorded with the
+commit; the five corpus byte gates and the ds_* dormancy covered by
+the suite; the ZEOLITE_DEBUG probes byte-pinned), fmt clean,
+`zeolite blob` sha256 `795525b2…c96` EXACT (twice, fresh paths,
+under ~/.cache/zeolite/blobgate/r9 — never /tmp for multi-MB
+outputs). Instruments kept under `refdump/qwen/`: q9-ref-{sched,
+split,insbar,pwlm}.log, the r9m blob+log pair + the r9j enq log,
+docs/data/census/q9-sim-costs.tsv (committed), the four q9 scripts
++ the q8 parser extension.
