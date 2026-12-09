@@ -165,11 +165,6 @@ const ROOT_ABSENT: &[(&str, &[(&str, &str)], &str)] = &[
         &[("VPUIP", "GatherDMA")],
         "the DMA-unrolling family roots on its own DMA kind",
     ),
-    (
-        "VPUIP.SplitLargeInvariants",
-        &[("VPUIP", "NCEClusterTask")],
-        "split_large_invariants.cpp — roots on DPU invariant tasks",
-    ),
 ];
 
 /// The analysis-only members (construct/destroy; no IR mutation).

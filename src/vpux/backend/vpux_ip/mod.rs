@@ -75,6 +75,7 @@ pub mod apply_swizzling;
 pub mod pipelines;
 pub mod propagate_sparsity_compression;
 pub mod resolve_dma_with_swizzling;
+pub mod split_large_invariants;
 pub mod static_allocation;
 pub mod swizzling;
 pub mod tile_act_shave_kernel;

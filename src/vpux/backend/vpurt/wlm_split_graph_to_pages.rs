@@ -121,11 +121,101 @@ pub fn order_execution_tasks_and_barriers(
             }
         }
         if ready_ops.is_empty() {
+            // the stuck fronts: which queue index each front sits at and
+            // the raw wait-barrier op indices it still waits on (the
+            // barrier_info indices — cross-reference getBarrierOpAtIndex),
+            // plus each stuck barrier's producers: task index, its queue
+            // position, its loc (the producer-behind-front cycle or the
+            // producerless barrier is the deadlock signature)
+            let stuck: Vec<String> = front
+                .iter()
+                .filter_map(|(t, i)| {
+                    let q = task_op_queues.get(t)?;
+                    (*i < q.len()).then(|| {
+                        format!(
+                            "{t:?}[{i}/{}] waits {:?}",
+                            q.len(),
+                            barrier_info.get_wait_barriers(q[*i] as usize)
+                        )
+                    })
+                })
+                .collect();
+            let mut prod_dump: Vec<String> = Vec::new();
+            let ordered_set: std::collections::BTreeSet<usize> =
+                new_task_order.iter().copied().collect();
+            for (t, i) in front.iter() {
+                let q = match task_op_queues.get(t) {
+                    Some(q) => q,
+                    None => continue,
+                };
+                if *i >= q.len() {
+                    continue;
+                }
+                // a window around the stuck front of this queue: idx,
+                // loc, waits, updates (the inversion signature)
+                let lo = i.saturating_sub(3);
+                let hi = (*i + 6).min(q.len());
+                let win: Vec<String> = (lo..hi)
+                    .map(|p| {
+                        let ti = q[p] as usize;
+                        format!(
+                            "[{p}] {} {:?} w{:?} u{:?} loc {:?}",
+                            if p == *i { "FRONT" } else { "     " },
+                            ti,
+                            barrier_info.get_wait_barriers(ti),
+                            barrier_info.get_update_barriers(ti),
+                            ctx.op(barrier_info.get_task_op_at_index(ctx, ti)).loc
+                        )
+                    })
+                    .collect();
+                prod_dump.push(format!("{t:?} window {lo}..{hi}: {}", win.join(" | ")));
+            }
+            for (t, i) in front.iter() {
+                let q = match task_op_queues.get(t) {
+                    Some(q) => q,
+                    None => continue,
+                };
+                if *i >= q.len() {
+                    continue;
+                }
+                for &b in barrier_info.get_wait_barriers(q[*i] as usize) {
+                    let producers = barrier_info.get_barrier_producers(b);
+                    let pins: Vec<String> = producers
+                        .iter()
+                        .map(|&p| {
+                            let (qt, qi) = task_op_queues
+                                .iter()
+                                .find_map(|(qt, qv)| {
+                                    qv.iter().position(|&x| x as usize == p).map(|qi| (qt, qi))
+                                })
+                                .unwrap_or((t, usize::MAX));
+                            format!(
+                                "task {p} {:?}[{qi}] {} loc {:?}",
+                                qt,
+                                if ordered_set.contains(&p) {
+                                    "RAN"
+                                } else {
+                                    "PENDING"
+                                },
+                                ctx.op(barrier_info.get_task_op_at_index(ctx, p)).loc
+                            )
+                        })
+                        .collect();
+                    prod_dump.push(format!(
+                        "barrier {b}: {} producers [{}]",
+                        producers.len(),
+                        pins.join("; ")
+                    ));
+                }
+            }
             return Err(PassError {
                 pass: PASS,
-                message:
-                    "Failed to simulate execution. Possible deadlock or barrier misconfiguration"
-                        .into(),
+                message: format!(
+                    "Failed to simulate execution. Possible deadlock or barrier misconfiguration (stuck fronts: {stuck:?}; producers: {prod_dump:?}; ordered {} of {} tasks, {} barriers)",
+                    new_task_order.len(),
+                    barrier_info.get_num_of_tasks(),
+                    new_barrier_order.len()
+                ),
             });
         }
         // the removeBarrierProducer lambda (:179-202): order the barrier
