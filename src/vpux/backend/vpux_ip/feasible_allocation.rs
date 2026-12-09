@@ -334,7 +334,11 @@ impl<'a> IrSchedulerModel<'a> {
                         crate::vpux::ir::types::ElemType::BF16 => "bf16",
                         _ => "?",
                     };
-                    labels.insert(r, format!("buf<{dims}x{elem}>"));
+                    // QWEN round-5: the alloc's defining-op IR position —
+                    // the unique identity the reference's SSA names give
+                    // its own trace (buf<...> alone cannot distinguish the
+                    // 26 same-typed per-layer marshalling buffers).
+                    labels.insert(r, format!("buf#{pos}<{dims}x{elem}>"));
                 }
             }
         }

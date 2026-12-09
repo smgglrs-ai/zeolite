@@ -48,7 +48,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use crate::vpux::core::barrier_info::{get_dma_queue_id_encoding, DmaChannelType};
 pub use crate::vpux::core::control_edges::EOpType;
 pub use crate::vpux::core::execution_group_analysis::{ExecutorKind, TaskQueueType};
-use crate::vpux::core::linear_scan::{LinearScan, LinearScanHandler};
+use crate::vpux::core::linear_scan::{LinearScan, LinearScanHandler, ScanHandler};
 use crate::vpux::core::mem_live_range_info::MemLiveRangeInfo;
 // GQA/ZDEC2 RECONCILE (zdec13): env-gated probe-only trace (sched_trace) —
 // zero behavior change when ZDEC13_SCHED_TRACE is unset.
@@ -1422,6 +1422,20 @@ impl<'m, M: SchedulerOpModel> FeasibleMemoryScheduler<'m, M> {
             self.scan.alloc(&sorted, false, Direction::Up),
             "Failed to statically allocate memory"
         );
+        // QWEN round-5 (the slot-rotation attribution): the per-buffer
+        // address the scan just committed — the partitioner-event replay
+        // instrument (the reference's own final offsets come from the
+        // DeclareBuffer replacement log / q3-vpuasm.ir).
+        if crate::vpux::core::sched_trace::enabled() {
+            for &val in &sorted {
+                strace(&format!(
+                    "Allocated '{}' at {} size {}",
+                    self.model.buffer_label(val),
+                    ScanHandler::get_address(self.scan.handler(), &val),
+                    ScanHandler::get_size(self.scan.handler(), &val)
+                ));
+            }
+        }
     }
 
     /// getBuffersToAllocateForOp (cpp:735-753) — the op's non-alive
