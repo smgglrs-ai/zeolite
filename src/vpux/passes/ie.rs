@@ -1580,7 +1580,16 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
         "dialect/IE/transforms/passes/reassociate_multiply.cpp",
     ));
     v.push(pass(ConvertShapeTo4DPass::default())); // :477 — FIRES on every corpus entry
-                                                   // The remaining M members after convert-shape-to-4d (:478-507)
+                                                   // QWEN ROUND-2 (pipeline-fidelity debt, all citation-pinned from
+                                                   // buildConvertToEfficientOpsPipeline :474-500 — five members the
+                                                   // pinned list lacked): the :479 canonicalizer is LOAD-BEARING on
+                                                   // qwen — ConvertTrivialTransposeToReshape (transpose.cpp:290-330)
+                                                   // + the Reshape->AR fold turn the member-97 transposes into the
+                                                   // AR chain BEFORE the :486 swap, whose alignConstant
+                                                   // AffineReshape backtrace (:97-137, candidates.front() != C)
+                                                   // then declines the model-root Add — the reference's own path
+    v.push(pass(CanonicalizerPass)); // :479 — "Canonicalizer required after ConvertShapeTo4DPass"
+                                     // The remaining M members after convert-shape-to-4d (:478-507)
     for (id, cite) in [
         (
             "IE.convert-gather-elements",
@@ -1617,16 +1626,21 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
     // chain at this position, dump-pinned member 289)
     v.push(pass(
         crate::vpux::passes::swap_operations::SwapOperationsPass,
-    ));
+    )); // :486 — the first of the pipeline's THREE swap sites
+    v.push(pass(CanonicalizerPass)); // :487 — the post-swap canonicalizer
     for (id, cite) in [("IE.swap-pad", "dialect/IE/transforms/passes/swap_pad.cpp")] {
         v.push(gap(id, cite));
     }
     // stage38-regdebt FLIP: IE.fuse-scale — TRANSLATED (same
     // registry-debt class; runs in the gqa corpus chain)
     v.push(pass(crate::vpux::passes::fuse_scale::FuseScalePass));
-    // MILE-16: broadcast-input-for-add TRANSLATED — the embed/broadcast
-    // class owner (the SDPA-mask runtime Broadcasts the reference
-    // carries into convert-to-scale-shift, ds15-mid-census Broadcast 28)
+    v.push(pass(
+        crate::vpux::passes::swap_operations::SwapOperationsPass,
+    )); // :492 — the second swap site ("apply FuseScale ... to increase
+        // the applicability")
+        // MILE-16: broadcast-input-for-add TRANSLATED — the embed/broadcast
+        // class owner (the SDPA-mask runtime Broadcasts the reference
+        // carries into convert-to-scale-shift, ds15-mid-census Broadcast 28)
     v.push(pass(
         crate::vpux::passes::broadcast_input_for_add::BroadcastInputForAddPass,
     ));
@@ -1642,16 +1656,24 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
     v.push(pass(
         crate::vpux::passes::convert_to_scale_shift::ConvertToScaleShiftPass,
     ));
-    // stage38-regdebt FLIP: IE.resolve-scatter-update-by-transpose —
-    // TRANSLATED (registry debt; runs in the gqa corpus chain)
+    v.push(pass(CanonicalizerPass)); // :496 — the post-ScaleShift canonicalizer
+                                     // stage38-regdebt FLIP: IE.resolve-scatter-update-by-transpose —
+                                     // TRANSLATED (registry debt; runs in the gqa corpus chain)
     v.push(pass(
         crate::vpux::passes::resolve_scatter_update_by_transpose::ResolveScatterUpdateByTransposePass,
     ));
+    for (id, cite) in [(
+        "IE.convert-groupconv-to-conv",
+        "dialect/IE/transforms/passes/convert_groupconv_to_conv.cpp",
+    )] {
+        v.push(gap(id, cite));
+    }
+    v.push(pass(
+        crate::vpux::passes::swap_operations::SwapOperationsPass,
+    )); // :500 — the third swap site ("Required to avoid performance
+        // regression related to AddOp"), between ConvertGroupConvToConv
+        // and the D2S block
     for (id, cite) in [
-        (
-            "IE.convert-groupconv-to-conv",
-            "dialect/IE/transforms/passes/convert_groupconv_to_conv.cpp",
-        ),
         (
             "IE.convert-d2s-to-transposed-conv",
             "dialect/IE/transforms/passes/convert_d2s_to_transpose_conv.cpp",

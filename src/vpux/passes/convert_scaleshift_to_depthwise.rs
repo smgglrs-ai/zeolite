@@ -28,16 +28,21 @@ use crate::vpux::passes::{drivers, Pass, PassContext, PassError};
 /// (both branches return success — the reference's own dead check,
 /// translated 1:1 with the note).
 fn is_beneficial_convert_scale_shift_to_dw(ctx: &IrContext, op: OpId) -> Result<bool, String> {
-    // the biases operand position: operandSegmentSizes [1, w, b]
+    // the biases operand position: operandSegmentSizes [1, w, b] — the
+    // ELIDED-weights form [1, 0, 1] puts the biases at operand 1 (the
+    // reference's getBiases() is segment-aware; the qwen round-2's 29th
+    // ScaleShift — the model-root mask Add's product — is [1, 0, 1])
     let segments = ctx
         .get_attr(op, "operandSegmentSizes")
         .and_then(|a| a.as_int_array())
         .map(|v| v.to_vec())
         .unwrap_or_else(|| vec![1, 1, 0]);
     if segments.len() == 3 && segments[2] == 1 {
-        let biases = ctx.op(op).operands[2];
-        if super::convert_to_scale_shift::get_const_parent_pub(ctx, biases).is_none() {
-            return Ok(false);
+        let biases_idx = 1 + segments[1] as usize;
+        if let Some(&biases) = ctx.op(op).operands.get(biases_idx) {
+            if super::convert_to_scale_shift::get_const_parent_pub(ctx, biases).is_none() {
+                return Ok(false);
+            }
         }
     }
     Ok(true)
@@ -162,22 +167,79 @@ impl RewritePattern for ScaleShiftToDwConverter {
                 weight_shape,
             )
         } else {
-            // createConstOp(1.0) + the input-FQ wrapping — the
-            // weights-less ScaleShift form (the Add-bias route) never
-            // reaches this member on the DS walk (the ConvertToScaleShift
-            // Add pattern declines the whole graph); loud on reach
-            return Err(
-                "ConvertScaleShiftToDW: the weights-less arm (convert_scaleshift_to_depthwise.\
-                 cpp:107-123, the splat-1.0 const + the input-FQ wrap) is not translated — no \
-                 corpus path reaches it at this member"
-                    .into(),
+            // :107-123 — createConstOp(1.0): the [C,1,1,1] splat-1.0
+            // weights (the reference's [1,1,1,1] const with the
+            // per-dim ContentAttr broadcasts — realized values on this
+            // substrate, the dequantize-const precedent), and the
+            // artificial input-FQ wrap when the ScaleShift's input is
+            // FakeQuantize-defined (levels 255 / the low-FP type, the
+            // input FQ's auto_broadcast — qwen's model-root product is
+            // Transpose-defined, the wrap skips)
+            let elem = out_ty.elem_type;
+            let weight_elems: usize = weight_shape.iter().product::<i64>() as usize;
+            let bytes = crate::vpux::passes::convert_to_scale_shift::splat_bytes_pub(
+                elem,
+                1.0,
+                weight_elems,
+            )
+            .ok_or_else(|| {
+                "ConvertScaleShiftToDW: the splat-1.0 weights const needs an \
+                     f16/f32/f64 element type"
+                    .to_string()
+            })?;
+            let w_ty = NdType::new(
+                crate::vpux::ir::types::Shape(weight_shape.clone()),
+                out_ty.order,
+                elem,
+                out_ty.mem_kind,
             );
+            let cst = rw.create_before(op, OpName::new("const", "Declare"), vec![], vec![w_ty]);
+            rw.ctx.op_mut(cst).loc = rw.ctx.op(op).loc.clone();
+            rw.ctx
+                .set_attr(cst, "content_bytes", Attribute::Bytes(bytes.into()));
+            let mut weights = rw.ctx.op(cst).results[0];
+            let input_fq = rw
+                .ctx
+                .defining_op(rw.ctx.op(op).operands[0])
+                .filter(|&p| rw.ctx.op(p).name == OpName::new("IE", "FakeQuantize"));
+            if let Some(fq) = input_fq {
+                let fq_out_ty = rw.ctx.value(weights).ty.clone();
+                let new_fq = rw.create_before(
+                    op,
+                    OpName::new("IE", "FakeQuantize"),
+                    vec![weights; 5],
+                    vec![fq_out_ty],
+                );
+                rw.ctx.op_mut(new_fq).loc = rw.ctx.op(op).loc.clone();
+                for key in ["low_fp_type", "levels", "auto_broadcast"] {
+                    if let Some(a) = rw.ctx.get_attr(fq, key).cloned() {
+                        rw.ctx.set_attr(new_fq, key, a);
+                    }
+                }
+                if rw.ctx.get_attr(new_fq, "levels").is_none()
+                    && rw.ctx.get_attr(new_fq, "low_fp_type").is_none()
+                {
+                    rw.ctx.set_attr(
+                        new_fq,
+                        "levels",
+                        Attribute::Int {
+                            value: 255,
+                            width: 32,
+                        },
+                    );
+                }
+                weights = rw.ctx.op(new_fq).results[0];
+            }
+            weights
         };
 
         // :125-135 — the [1,1,1,1]-bias expansion to output channels
         let mut operands = vec![rw.ctx.op(op).operands[0], weights];
         if has_biases {
-            let biases = rw.ctx.op(op).operands[2];
+            // the ELIDED-weights form [1, 0, 1] puts the biases at
+            // operand 1 (getBiases() is segment-aware in the reference)
+            let biases_idx = 1 + segments[1] as usize;
+            let biases = rw.ctx.op(op).operands[biases_idx];
             let bias_shape = rw.ctx.value(biases).ty.shape.raw().to_vec();
             if bias_shape[1] == 1 {
                 let expanded = ie::create_or_fold_reshape(
@@ -375,5 +437,75 @@ mod tests {
         assert!(!AdjustScaleShiftForDwConverter
             .match_and_rewrite(ss, &mut rw)
             .unwrap());
+    }
+
+    /// QWEN ROUND-2: the weights-less ScaleShift ([1, 0, 1] segments —
+    /// the model-root mask Add's product) becomes the DW GroupConvolution
+    /// with the splat-1.0 [C,1,1,1] weights (the 29th).
+    #[test]
+    fn weights_less_scaleshift_becomes_dw_groupconv() {
+        let mut ctx = IrContext::default();
+        let body = build_func(&mut ctx);
+        let arg = ctx.add_block_arg(body, f16(vec![1, 1152, 1, 1]));
+        let cst = {
+            let mut b = OpBuilder::new(&mut ctx);
+            b.create(
+                OpName::new("const", "Declare"),
+                vec![],
+                vec![f16(vec![1, 1152, 1, 1])],
+                body,
+            )
+        };
+        ctx.set_attr(
+            cst,
+            "content_bytes",
+            Attribute::Bytes(vec![0u8; 1152 * 2].into()),
+        );
+        let cst_v = ctx.op(cst).results[0];
+        let ss = {
+            let mut b = OpBuilder::new(&mut ctx);
+            b.create(
+                OpName::new("IE", "ScaleShift"),
+                vec![arg, cst_v],
+                vec![f16(vec![1, 1152, 1, 1])],
+                body,
+            )
+        };
+        ctx.set_attr(
+            ss,
+            "operandSegmentSizes",
+            Attribute::IntArray(vec![1, 0, 1]),
+        );
+        let out = ctx.op(ss).results[0];
+        {
+            let mut b = OpBuilder::new(&mut ctx);
+            b.create(OpName::new("func", "return"), vec![out], vec![], body);
+        }
+        let mut pass = ConvertScaleShiftToDWPass;
+        pass.run(&mut ctx, &PassContext::default()).unwrap();
+        let conv = ctx
+            .walk_block(body)
+            .into_iter()
+            .find(|&o| ctx.op(o).name == OpName::new("IE", "GroupConvolution"))
+            .expect("the DW GroupConvolution was not created");
+        assert_eq!(
+            ctx.value(ctx.op(conv).results[0]).ty.shape.raw(),
+            &vec![1, 1152, 1, 1][..]
+        );
+        assert_eq!(
+            ctx.get_attr(conv, "groups").and_then(|a| match a {
+                Attribute::Int { value, .. } => Some(*value),
+                _ => None,
+            }),
+            Some(1152)
+        );
+        // the weights operand is the splat-1.0 const [1152,1,1,1]
+        let w = ctx.op(conv).operands[1];
+        assert_eq!(ctx.value(w).ty.shape.raw(), &vec![1152, 1, 1, 1][..]);
+        assert_eq!(
+            ctx.defining_op(w).map(|d| ctx.op(d).name.clone()),
+            Some(OpName::new("const", "Declare"))
+        );
+        let _ = ss;
     }
 }

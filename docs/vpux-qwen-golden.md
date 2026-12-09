@@ -214,6 +214,44 @@ delta was +4 op-units: ScatterNDUpdate +1, Add +1, ShapeCast +2,
 const.Declare +1, GroupConvolution −1; both translated members fired
 their probe-pinned deltas on the real walk).
 
+## (f.5) THE ROUND-2 SECOND HALF — THE IE-EXIT CENSUS EXACT (12,433 = 12,433)
+
+The −1 remainder's root landed the same night: **our pinned member
+list was missing FIVE members of
+`buildConvertToEfficientOpsPipeline`** (pipelines.cpp:474-500,
+citation-pinned): the **:479 canonicalizer** ("Canonicalizer required
+after ConvertShapeTo4DPass" — THE load-bearing one: its
+`ConvertTrivialTransposeToReshape` (transpose.cpp:290-330) + the
+Reshape→AR fold turn the member-97 transposes into the AR chain
+BEFORE the first swap), the :487 + :496 canonicalizers, and the :492
++ :500 second/third swap-operations sites (we ran ONE swap where the
+reference runs THREE). With the AR-parent form, the :486 swap
+DECLINES provably — alignConstant's AffineReshape backtrace
+(swap_operations.cpp:97-137, `candidates.front() != C` for the
+dim_mapping [[0],[0],[0],[1,2,3]]) — the reference's own path.
+Two more qwen-fresh stops landed behind it:
+- **the ScaleShift segment bug** (convert_scaleshift_to_depthwise.rs):
+  the biases operand read `operands[2]` blindly — the ELIDED-weights
+  form [1, 0, 1] (the Add-bias route's product) puts the biases at
+  operand 1 (the reference's getBiases() is segment-aware); index
+  panic on the 29th ScaleShift.
+- **the weights-less DW arm TRANSLATED**
+  (convert_scaleshift_to_depthwise.cpp:107-123 — the [C,1,1,1]
+  splat-1.0 weights const + the artificial input-FQ wrap; a recorded
+  loud no-corpus-path gap that qwen's model-root product now reaches).
+**THE RESULT**: the IE-exit census is **EXACT — 12,433 = 12,433**,
+every type row closed (member 148 fires `[-29 IE.ScaleShift, +29
+IE.GroupConvolution]` — the 29th DW GroupConv is the model-root
+Add's); the only residue is a ±2 LayoutCast/PermuteCast KIND-swap at
+the layer-0 q/k/v Adds (mixed with loc-skew — the ref spells the
+`lcast_in1`/`reorder_out` products at the base `linear/Add` loc).
+The blob: 1,530,680,288 B (**17 DIFF / 139 OK** — `task.shave.range`
+and `shave.params` closed; the gap +123,552 B — the census-exact
+graph's DOWNSTREAM task/const mass now diverges more than the
+pre-fix form: the divergence has moved fully into the
+scheduler/task-graph + const-marshalling surface, the DS campaign's
+own recorded last surface). The walk log `qwen-ours-r2b.log`.
+
 **A round-1 correction**: the ledger table's `buffer.Constant` row
 read "+9,747,992 B (0.64%)" — a 100× misprint. The actual section
 delta is **+97,472 B** (1,522,314,368 − 1,522,216,896, 0.0064%). The
@@ -225,55 +263,34 @@ remaining graph divergence, not a packing/alignment/marshalling-form
 bug. The per-const attribution instrument (the ds34 vpuasm-probe +
 manifest port) is the round-3 tool.
 
-## (g) THE DIFF STATE — NOT IDENTICAL, the precise remainder
+## (g) THE DIFF STATE — NOT IDENTICAL, the remainder downstream
 
-The remaining census delta is **−1 op** (ours 12,432 vs ref 12,433),
-one family, fully attributed: the model-root Add_1's ScaleShift/DW-
-GroupConv chain. Our member 113 `IE.swap-operations` (SwapWithBias,
-swap_operations.cpp :284-430) FIRES on the member-97 product
-(Add with a Transpose parent, [1,1152,1,1] both operands) — creating
-the `Add_1.add_0` form at [1,1,1,1152] with the transposes re-wrapped
-around it (trace `qwen-trace-add1.log`, members 97→113) — where the
-REFERENCE DECLINES: the tree probe proves the member-97 transposes
-SURVIVE the reference's :486 swap site intact (tree `7_canonicalize`
-carries the two `IE.Transpose` ops; they become the AR chain at the
-:487 canonicalizer; the AR-parent form then declines the :492 swap
-PROVABLY — alignConstant's AffineReshape backtrace,
-swap_operations.cpp :97-137, `candidates.front() != C` for the
-dim_mapping [[0],[0],[0],[1,2,3]]). The reference's declining guard
-for the TRANSPOSE-parent form at :486 is NOT yet pinned (every guard
-in the C++ reads as passing: the orders are both default-NCHW, the
-parent implements ElemTypeInfoOpInterface via the arch37xx external
-model, alignConstant's Transpose arm succeeds) — the recorded round-3
-question. The ripple: ours keeps `IE.Add` at
-`Add_1.add_0.expand_act_channels` (member 224 re-expands it) where
-the reference carries the 29th `IE.GroupConvolution` — the
-Add +1 / GroupConvolution −1 / AffineReshape −2 / PermuteCast −2 /
-LayoutCast +2 / ShapeCast +2 / const.Declare −1 census rows and the
-bulk of the +102,384-B const band.
+The IE-exit census is **EXACT (12,433 = 12,433, every type row)**;
+the remaining census residue is a ±2 LayoutCast/PermuteCast kind-swap
+at the layer-0 q/k/v Adds (loc-skew-adjacent). The blob is NOT
+IDENTICAL: 1,530,680,288 vs the golden 1,530,556,736 (+123,552 B,
+**17 DIFF / 139 OK**) — with the graph census closed, the divergence
+lives fully DOWNSTREAM: the task-graph/scheduler surface (task.dma
++10,304/+4,480 B, workItem −11,712 B, the barrier topology) and the
+const-marshalling band (buffer.Constant +114,624 B — the
+early-pool insertion class, see (f)).
 
 **The round-3 entry points (ranked)**:
-1. **The swap-operations fidelity surface** — pin the reference's
-   declining guard for the Transpose-parent/[1,C,1,1]-bias Add at the
-   :486 site (a dev-build debug-log probe of the reference's
-   SwapWithBias, or the layout-inference semantics of
-   `DimsOrder::fromValue` on the member-97 transpose products); our
-   member 113 must decline the same site. Also missing from our
-   pinned member list: the :487 canonicalizer and the :492 SECOND
-   swap-operations site (our list has ONE swap where the reference
-   runs TWO + a canonicalizer — a pipeline-fidelity debt recorded
-   here).
+1. **The NCE/SHAVE/DHW boundary censuses** — with the IE exit EXACT,
+   the next boundary dumps (the reference's own
+   ConvertIEToVPUNCE.AFTER + the SHAVE/DHW legs) localize where the
+   task mass diverges; the qwen census stubs
+   (`refdump/qwen/census/*.txt`) get filled here.
 2. **The per-const band instrument** — the ds34 vpuasm-probe +
-   const-manifest port to qwen (the +97,472-B insertion band's
-   per-const owners; converges with entry 1).
-3. **The qwen boundary-dump census stubs** (round-1 entry 2, unfilled)
-   — fresh dev-build NCE/SHAVE/DHW/bufferize boundary dumps so the
-   walk's legs gate against the reference's own counts.
-4. The three tail GAP members (247/248/249) — now KNOWN census-neutral
-   on qwen (the census delta decomposed entirely to members 97/124);
-   translate for completeness or record the no-fire proofs.
-5. The barrier/workItem scheduler-fidelity surface (the DS
-   miles-46-50 playbook, fresh instances).
+   const-manifest port to qwen (the +114,624-B insertion band's
+   per-const owners).
+3. **The scheduler-fidelity surface** (the DS miles-46-50 playbook,
+   fresh instances — task.dma/workItem/managedBarrier).
+4. The ±2 LayoutCast/PermuteCast kind-swap + the loc-naming skew
+   (the `lcast_in1`/`reorder_out` base-loc spellings).
+5. The three tail GAP members (247/248/249) — census-neutral on
+   qwen (proven this round); translate for completeness or record
+   the no-fire proofs.
 
 ## (h) Reproduce (round 1)
 
@@ -304,13 +321,18 @@ ZEOLITE_DSIE_TRACE_LOC=model/aten::add/Add_1 … vpux-dsie …     # the Add_1 c
 scripts/qg-walk.sh qwen-ours-r2                               # the walk (fires both members)
 zeolite vpux-diff ~/.cache/zeolite/refdump/qwen/qwen-ours-r2.blob \
     ~/.cache/zeolite/qwen25-1.5b/genai/qwen-genai.blob         # the ledger (18 DIFF)
+# the second half (the five ConvertToEfficientOps members + the DW arm)
+scripts/qg-walk.sh qwen-ours-r2b                              # the IE-exit census EXACT (12,433)
+zeolite vpux-diff ~/.cache/zeolite/refdump/qwen/qwen-ours-r2b.blob \
+    ~/.cache/zeolite/qwen25-1.5b/genai/qwen-genai.blob         # the ledger (17 DIFF)
 ```
 
-Gates round 2: `cargo test --release` **1350/0** (the five corpus
-byte gates green; the ds_* tests untouched/dormant; +7 tests: the two
-new passes' unit suites + the member-97-product ScaleShift repro),
-fmt clean, `zeolite blob` sha256 `795525b2…c96` EXACT (twice, fresh
-paths), `docs/data/census/demand-passes.tsv` regenerated (the
-round-1 entries had not been re-committed; now 231 translated rows
-incl. `IE.adapt-shapes-for-scale-shift` at member 97 and
-`IE.convert-scatter` at member 125).
+Gates round 2: `cargo test --release` **1350+/0** (the five corpus
+byte gates green; the ds_* tests untouched/dormant; +8 tests: the two
+new passes' unit suites, the member-97-product ScaleShift repro, and
+the weights-less DW GroupConv repro), fmt clean, `zeolite blob`
+sha256 `795525b2…c96` EXACT (twice, fresh paths),
+`docs/data/census/demand-passes.tsv` regenerated (the round-1 entries
+had not been re-committed; the translated rows now include
+`IE.adapt-shapes-for-scale-shift` at member 97, `IE.convert-scatter`
+at member 125, and the five ConvertToEfficientOps fidelity members).

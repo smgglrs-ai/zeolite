@@ -1235,7 +1235,14 @@ fn pinned_pipeline_reaches_the_recorded_gaps_in_order() {
     // tail — the model-root mask Add's W-broadcast transpose chain) +
     // IE.convert-scatter (AdjustForVPU :387 — the mask ScatterNDUpdate's
     // full-coverage identity passthrough) = 124
-    assert_eq!(translated, 124, "the translated subset shrank"); // the pinned prefix order (NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198)
+    // QWEN ROUND-2 (2): + the FIVE ConvertToEfficientOps pipeline-fidelity
+    // members the pinned list lacked — the :479 canonicalizer (the
+    // load-bearing one: ConvertTrivialTransposeToReshape turns the
+    // member-97 transposes into the AR chain before the :486 swap, whose
+    // AR-backtrace guard then declines the model-root Add — the
+    // reference's own path), the :487 + :496 canonicalizers, and the
+    // :492 + :500 second/third swap-operations sites = 129
+    assert_eq!(translated, 129, "the translated subset shrank"); // the pinned prefix order (NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198)
     assert_eq!(
         &names[..4],
         &[

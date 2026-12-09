@@ -1014,7 +1014,7 @@ impl RewritePattern for ConvertBiasToScaleShift {
                     elem_type,
                     rw.ctx.value(out_result).ty.mem_kind,
                 );
-                let neg_bytes = splat_bytes(elem_type, -1.0, out_channels as usize);
+                let neg_bytes = splat_bytes_pub(elem_type, -1.0, out_channels as usize);
                 let scale_const =
                     rw.create_before(op, OpName::new("const", "Declare"), vec![], vec![scale_ty]);
                 rw.ctx.op_mut(scale_const).loc = Some(crate::vpux::dialect::ie::append_loc_str(
@@ -1087,7 +1087,7 @@ impl RewritePattern for ConvertBiasToScaleShift {
 
 /// Const::createFloatConst — the splat byte window at the element type
 /// (f16/f32/f64; bf16 not produced by the corpus paths).
-fn splat_bytes(
+pub(crate) fn splat_bytes_pub(
     elem: crate::vpux::ir::types::ElemType,
     value: f32,
     count: usize,

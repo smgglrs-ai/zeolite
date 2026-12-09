@@ -106,153 +106,158 @@ IE	103	translated	IE.convert-dynamic-dequantize-to-fake-quantize	dialect/IE/tran
 IE	104	gap	IE.convert-divide-to-multiply	dialect/IE/transforms/passes/convert_divide_to_multiply.cpp
 IE	105	gap	IE.reassociate-multiply	dialect/IE/transforms/passes/reassociate_multiply.cpp
 IE	106	translated	IE.convert-shape-to-4d	dialect/IE/transforms/passes/convert_shape_to_4d.cpp:4200-4953 (safeRunOnFunc)
-IE	107	gap	IE.convert-gather-elements	dialect/IE/transforms/passes/convert_gather_elements_to_gather.cpp
-IE	108	gap	IE.convert-to-spatial-op	dialect/IE/transforms/passes/convert_to_spatial_op.cpp
-IE	109	gap	IE.convert-subtract-to-add	dialect/IE/transforms/passes/convert_subtract_to_add.cpp
-IE	110	gap	IE.swap-transpose-concat	dialect/IE/transforms/passes/swap_transpose_with_concat.cpp
-IE	111	gap	IE.convert-split-concat-to-affinereshape	dialect/IE/transforms/passes/convert_split_concat_to_affinereshape.cpp
-IE	112	translated	IE.convert-branches-concat-to-conv	dialect/IE/transforms/passes/convert_branches_concat_to_conv.cpp:1174-1191
-IE	113	translated	IE.swap-operations	dialect/IE/transforms/rewriters/swap_operations.cpp:1244-1266 (via NPU40XX/dialect/IE/transforms/pipelines.cpp:136)
-IE	114	gap	IE.swap-pad	dialect/IE/transforms/passes/swap_pad.cpp
-IE	115	translated	FuseScale	dialect/IE/transforms/passes/fuse_scale.cpp:774-834
-IE	116	translated	IE.broadcast-input-for-add	dialect/IE/transforms/passes/broadcast_input_for_add.cpp:168-189 (safeRunOnFunc)
-IE	117	gap	IE.convert-grn-to-normalize-l2	dialect/IE/transforms/passes/convert_grn_to_normalize_l2.cpp
-IE	118	translated	IE.convert-to-scale-shift	dialect/IE/transforms/passes/convert_to_scale_shift.cpp:833-845
-IE	119	translated	ResolveScatterUpdateByTranspose	dialect/IE/transforms/passes/resolve_scatter_update_by_transpose.cpp:42-171
-IE	120	gap	IE.convert-groupconv-to-conv	dialect/IE/transforms/passes/convert_groupconv_to_conv.cpp
-IE	121	gap	IE.convert-d2s-to-transposed-conv	dialect/IE/transforms/passes/convert_d2s_to_transpose_conv.cpp
-IE	122	gap	IE.swap-d2s-scale-shift	dialect/IE/transforms/passes/swap_d2s_scale_shift.cpp
-IE	123	gap	IE.convert-reverse-to-dw-conv	dialect/IE/transforms/passes/convert_reverse_to_dw_conv.cpp
-IE	124	gap	IE.adjust-for-vpu.legalizations<a>	dialect/IE/transforms/pipelines.cpp:380-384 (trace members 150-154: LegalizeDilatedConvolution, ConvertPaddingsToFloorMode, ConvertNearestToBroadCastOrStridedConcat, ConvertBilinearToStridedConcatAndConv, ConvertBroadcastToTile — no legalized class exists on the corpus)
-IE	125	translated	IE.convert-scatter	dialect/IE/transforms/passes/convert_scatter.cpp:1511-1537 + pipelines.cpp:387
-IE	126	gap	IE.adjust-for-vpu.legalizations<b>	dialect/IE/transforms/pipelines.cpp:388-393 (trace members 156-164: ConvertTransposedConv2DToConv2D, LegalizeDilatedConvolution-2nd, ConvertGroupTransposedConvToGroupConv, ConvertGroupConvToConv, ConvertUpsamplingToStridedConcat, ConvertNegativePadToSlice, ConvertNonConstantPadToSliceAndConcat — no legalized class exists on the corpus)
-IE	127	translated	IE.fuse-activation-ops	dialect/IE/transforms/rewriters/fuse_activation_ops.cpp:275-288 (the AdjustForVU rewriter executor's fuse-activation-ops set, member 165)
-IE	128	gap	IE.adjust-for-vpu.tail	dialect/IE/transforms/pipelines.cpp:397-405 (trace members 166-168+170: ConvertPadToConcat, ConvertDepth2SpaceLayer, ConvertSpace2DepthLayer, OptimizeOpSlice — no Pad/Depth2Space/Space2Depth on the corpus)
-IE	129	translated	mlir.canonicalizer	llvm mlir/lib/Transforms/Canonicalizer.cpp + GreedyPatternRewriteDriver.cpp (the IE fold/canonicalization hooks — see HOOK_GAPS for the unwired surface)
-IE	130	translated	mlir.canonicalizer	llvm mlir/lib/Transforms/Canonicalizer.cpp + GreedyPatternRewriteDriver.cpp (the IE fold/canonicalization hooks — see HOOK_GAPS for the unwired surface)
-IE	131	translated	mlir.cse	llvm mlir/lib/Transforms/CSE.cpp (pipeline member: IE/transforms/pipelines.cpp:26,153,...)
-IE	132	gap	IE.handle-exclude-pad-for-avgpool	dialect/IE/transforms/passes/handle_exclude_pad_for_avg_pool.cpp (:510; the corpus AvgPools carry no pads)
-IE	133	translated	IE.resolve-strided-slice	dialect/IE/transforms/passes/resolve_strided_slice.cpp:238-245
+IE	107	translated	mlir.canonicalizer	llvm mlir/lib/Transforms/Canonicalizer.cpp + GreedyPatternRewriteDriver.cpp (the IE fold/canonicalization hooks — see HOOK_GAPS for the unwired surface)
+IE	108	gap	IE.convert-gather-elements	dialect/IE/transforms/passes/convert_gather_elements_to_gather.cpp
+IE	109	gap	IE.convert-to-spatial-op	dialect/IE/transforms/passes/convert_to_spatial_op.cpp
+IE	110	gap	IE.convert-subtract-to-add	dialect/IE/transforms/passes/convert_subtract_to_add.cpp
+IE	111	gap	IE.swap-transpose-concat	dialect/IE/transforms/passes/swap_transpose_with_concat.cpp
+IE	112	gap	IE.convert-split-concat-to-affinereshape	dialect/IE/transforms/passes/convert_split_concat_to_affinereshape.cpp
+IE	113	translated	IE.convert-branches-concat-to-conv	dialect/IE/transforms/passes/convert_branches_concat_to_conv.cpp:1174-1191
+IE	114	translated	IE.swap-operations	dialect/IE/transforms/rewriters/swap_operations.cpp:1244-1266 (via NPU40XX/dialect/IE/transforms/pipelines.cpp:136)
+IE	115	translated	mlir.canonicalizer	llvm mlir/lib/Transforms/Canonicalizer.cpp + GreedyPatternRewriteDriver.cpp (the IE fold/canonicalization hooks — see HOOK_GAPS for the unwired surface)
+IE	116	gap	IE.swap-pad	dialect/IE/transforms/passes/swap_pad.cpp
+IE	117	translated	FuseScale	dialect/IE/transforms/passes/fuse_scale.cpp:774-834
+IE	118	translated	IE.swap-operations	dialect/IE/transforms/rewriters/swap_operations.cpp:1244-1266 (via NPU40XX/dialect/IE/transforms/pipelines.cpp:136)
+IE	119	translated	IE.broadcast-input-for-add	dialect/IE/transforms/passes/broadcast_input_for_add.cpp:168-189 (safeRunOnFunc)
+IE	120	gap	IE.convert-grn-to-normalize-l2	dialect/IE/transforms/passes/convert_grn_to_normalize_l2.cpp
+IE	121	translated	IE.convert-to-scale-shift	dialect/IE/transforms/passes/convert_to_scale_shift.cpp:833-845
+IE	122	translated	mlir.canonicalizer	llvm mlir/lib/Transforms/Canonicalizer.cpp + GreedyPatternRewriteDriver.cpp (the IE fold/canonicalization hooks — see HOOK_GAPS for the unwired surface)
+IE	123	translated	ResolveScatterUpdateByTranspose	dialect/IE/transforms/passes/resolve_scatter_update_by_transpose.cpp:42-171
+IE	124	gap	IE.convert-groupconv-to-conv	dialect/IE/transforms/passes/convert_groupconv_to_conv.cpp
+IE	125	translated	IE.swap-operations	dialect/IE/transforms/rewriters/swap_operations.cpp:1244-1266 (via NPU40XX/dialect/IE/transforms/pipelines.cpp:136)
+IE	126	gap	IE.convert-d2s-to-transposed-conv	dialect/IE/transforms/passes/convert_d2s_to_transpose_conv.cpp
+IE	127	gap	IE.swap-d2s-scale-shift	dialect/IE/transforms/passes/swap_d2s_scale_shift.cpp
+IE	128	gap	IE.convert-reverse-to-dw-conv	dialect/IE/transforms/passes/convert_reverse_to_dw_conv.cpp
+IE	129	gap	IE.adjust-for-vpu.legalizations<a>	dialect/IE/transforms/pipelines.cpp:380-384 (trace members 150-154: LegalizeDilatedConvolution, ConvertPaddingsToFloorMode, ConvertNearestToBroadCastOrStridedConcat, ConvertBilinearToStridedConcatAndConv, ConvertBroadcastToTile — no legalized class exists on the corpus)
+IE	130	translated	IE.convert-scatter	dialect/IE/transforms/passes/convert_scatter.cpp:1511-1537 + pipelines.cpp:387
+IE	131	gap	IE.adjust-for-vpu.legalizations<b>	dialect/IE/transforms/pipelines.cpp:388-393 (trace members 156-164: ConvertTransposedConv2DToConv2D, LegalizeDilatedConvolution-2nd, ConvertGroupTransposedConvToGroupConv, ConvertGroupConvToConv, ConvertUpsamplingToStridedConcat, ConvertNegativePadToSlice, ConvertNonConstantPadToSliceAndConcat — no legalized class exists on the corpus)
+IE	132	translated	IE.fuse-activation-ops	dialect/IE/transforms/rewriters/fuse_activation_ops.cpp:275-288 (the AdjustForVU rewriter executor's fuse-activation-ops set, member 165)
+IE	133	gap	IE.adjust-for-vpu.tail	dialect/IE/transforms/pipelines.cpp:397-405 (trace members 166-168+170: ConvertPadToConcat, ConvertDepth2SpaceLayer, ConvertSpace2DepthLayer, OptimizeOpSlice — no Pad/Depth2Space/Space2Depth on the corpus)
 IE	134	translated	mlir.canonicalizer	llvm mlir/lib/Transforms/Canonicalizer.cpp + GreedyPatternRewriteDriver.cpp (the IE fold/canonicalization hooks — see HOOK_GAPS for the unwired surface)
-IE	135	translated	IE.handle-large-kernels	dialect/IE/transforms/passes/handle_large_kernels.cpp:2069-2101 (safeRunOnFunc)
-IE	136	gap	IE.handle-large-strides	dialect/IE/transforms/passes/handle_large_strides.cpp (:514)
-IE	137	gap	IE.handle-large-pads	dialect/IE/transforms/passes/handle_large_pads.cpp (:515)
-IE	138	gap	IE.convert-to-convolution	dialect/IE/transforms/pipelines.cpp:528-531 (convert-groupconv-to-conv + convert-strided-slice-2-conv)
-IE	139	gap	IE.reorder-fake-quantize	dialect/IE/transforms/pipelines.cpp:520-526 (no FQ in the corpus)
-IE	140	translated	mlir.canonicalizer	llvm mlir/lib/Transforms/Canonicalizer.cpp + GreedyPatternRewriteDriver.cpp (the IE fold/canonicalization hooks — see HOOK_GAPS for the unwired surface)
-IE	141	translated	IE.adjust-scale-shift-for-dw	dialect/IE/transforms/passes/adjust_scale_shift_for_dw_conv.cpp:139-148
-IE	142	translated	IE.convert-broadcast-to-tile	dialect/IE/transforms/passes/convert_broadcast_to_tile.cpp:138-152 (safeRunOnFunc)
-IE	143	translated	IE.convert-scaleshift-to-dw	dialect/IE/transforms/passes/convert_scaleshift_to_depthwise.cpp:148-157
-IE	144	translated	mlir.canonicalizer	llvm mlir/lib/Transforms/Canonicalizer.cpp + GreedyPatternRewriteDriver.cpp (the IE fold/canonicalization hooks — see HOOK_GAPS for the unwired surface)
-IE	145	gap	IE.optimize-unaligned-qdq-seq	dialect/IE/transforms/passes/optimize_unaligned_qdq_seq.cpp (:29, the LowPrecision head)
-IE	146	gap	IE.swap-fake-quant-with-reshape-and-strided-slice	dialect/IE/transforms/passes/swap_fq_with_reshape_and_strided_slice.cpp (:30)
-IE	147	gap	IE.swap-convert-with-reshape-kind-ops	dialect/IE/transforms/passes/swap_convert_with_reshape_kind_ops.cpp (:31)
-IE	148	gap	IE.align-scales	dialect/IE/transforms/passes/align_scales.cpp (:33, enableAlignScales default TRUE)
-IE	149	gap	IE.adjust-non-zero-fake-quant	dialect/IE/transforms/passes/adjust_non_zero_fake_quant.cpp (:36, default TRUE)
-IE	150	translated	IE.process-asymmetric-zero-points-for-matmul	dialect/IE/transforms/passes/process_asymmetric_zero_points_for_matmul.cpp (NPU40XX pipelines.cpp:38-40)
-IE	151	translated	IE.split-fake-quant	dialect/IE/transforms/passes/split_fake_quant.cpp:712-735
-IE	152	translated	mlir.canonicalizer	llvm mlir/lib/Transforms/Canonicalizer.cpp + GreedyPatternRewriteDriver.cpp (the IE fold/canonicalization hooks — see HOOK_GAPS for the unwired surface)
-IE	153	translated	IE.convert-dq-raw-data-type-to-quantized	dialect/IE/transforms/passes/convert_dynamic_dequantize_raw_data_type_to_quantized.cpp:100-108
-IE	154	translated	IE.convert-constant-dynamic-dequantize-to-dequantize	dialect/IE/transforms/passes/convert_const_dynamic_dequantize_to_dequantize.cpp:275-283
-IE	155	translated	mlir.canonicalizer	llvm mlir/lib/Transforms/Canonicalizer.cpp + GreedyPatternRewriteDriver.cpp (the IE fold/canonicalization hooks — see HOOK_GAPS for the unwired surface)
-IE	156	gap	IE.convert-to-quantized-ops	dialect/IE/transforms/passes/convert_to_quantized_ops.cpp (:51, 312 lines — the Convert->QuantizeCast->Dequantize bridge arms)
+IE	135	translated	mlir.canonicalizer	llvm mlir/lib/Transforms/Canonicalizer.cpp + GreedyPatternRewriteDriver.cpp (the IE fold/canonicalization hooks — see HOOK_GAPS for the unwired surface)
+IE	136	translated	mlir.cse	llvm mlir/lib/Transforms/CSE.cpp (pipeline member: IE/transforms/pipelines.cpp:26,153,...)
+IE	137	gap	IE.handle-exclude-pad-for-avgpool	dialect/IE/transforms/passes/handle_exclude_pad_for_avg_pool.cpp (:510; the corpus AvgPools carry no pads)
+IE	138	translated	IE.resolve-strided-slice	dialect/IE/transforms/passes/resolve_strided_slice.cpp:238-245
+IE	139	translated	mlir.canonicalizer	llvm mlir/lib/Transforms/Canonicalizer.cpp + GreedyPatternRewriteDriver.cpp (the IE fold/canonicalization hooks — see HOOK_GAPS for the unwired surface)
+IE	140	translated	IE.handle-large-kernels	dialect/IE/transforms/passes/handle_large_kernels.cpp:2069-2101 (safeRunOnFunc)
+IE	141	gap	IE.handle-large-strides	dialect/IE/transforms/passes/handle_large_strides.cpp (:514)
+IE	142	gap	IE.handle-large-pads	dialect/IE/transforms/passes/handle_large_pads.cpp (:515)
+IE	143	gap	IE.convert-to-convolution	dialect/IE/transforms/pipelines.cpp:528-531 (convert-groupconv-to-conv + convert-strided-slice-2-conv)
+IE	144	gap	IE.reorder-fake-quantize	dialect/IE/transforms/pipelines.cpp:520-526 (no FQ in the corpus)
+IE	145	translated	mlir.canonicalizer	llvm mlir/lib/Transforms/Canonicalizer.cpp + GreedyPatternRewriteDriver.cpp (the IE fold/canonicalization hooks — see HOOK_GAPS for the unwired surface)
+IE	146	translated	IE.adjust-scale-shift-for-dw	dialect/IE/transforms/passes/adjust_scale_shift_for_dw_conv.cpp:139-148
+IE	147	translated	IE.convert-broadcast-to-tile	dialect/IE/transforms/passes/convert_broadcast_to_tile.cpp:138-152 (safeRunOnFunc)
+IE	148	translated	IE.convert-scaleshift-to-dw	dialect/IE/transforms/passes/convert_scaleshift_to_depthwise.cpp:148-157
+IE	149	translated	mlir.canonicalizer	llvm mlir/lib/Transforms/Canonicalizer.cpp + GreedyPatternRewriteDriver.cpp (the IE fold/canonicalization hooks — see HOOK_GAPS for the unwired surface)
+IE	150	gap	IE.optimize-unaligned-qdq-seq	dialect/IE/transforms/passes/optimize_unaligned_qdq_seq.cpp (:29, the LowPrecision head)
+IE	151	gap	IE.swap-fake-quant-with-reshape-and-strided-slice	dialect/IE/transforms/passes/swap_fq_with_reshape_and_strided_slice.cpp (:30)
+IE	152	gap	IE.swap-convert-with-reshape-kind-ops	dialect/IE/transforms/passes/swap_convert_with_reshape_kind_ops.cpp (:31)
+IE	153	gap	IE.align-scales	dialect/IE/transforms/passes/align_scales.cpp (:33, enableAlignScales default TRUE)
+IE	154	gap	IE.adjust-non-zero-fake-quant	dialect/IE/transforms/passes/adjust_non_zero_fake_quant.cpp (:36, default TRUE)
+IE	155	translated	IE.process-asymmetric-zero-points-for-matmul	dialect/IE/transforms/passes/process_asymmetric_zero_points_for_matmul.cpp (NPU40XX pipelines.cpp:38-40)
+IE	156	translated	IE.split-fake-quant	dialect/IE/transforms/passes/split_fake_quant.cpp:712-735
 IE	157	translated	mlir.canonicalizer	llvm mlir/lib/Transforms/Canonicalizer.cpp + GreedyPatternRewriteDriver.cpp (the IE fold/canonicalization hooks — see HOOK_GAPS for the unwired surface)
-IE	158	translated	IE.propagate-and-fuse-quantize-dequantize	dialect/IE/transforms/passes/propagate_and_fuse_quantize_dequantize.cpp:478-505 + NPU37XX impl/propagate_and_fuse_quantize_dequantize_strategy.cpp:11-18
-IE	159	gap	IE.fuse-convert-with-qdq	dialect/IE/transforms/passes/fuse_convert_with_qdq.cpp (:54)
-IE	160	gap	IE.swap-transpose-with-fq	dialect/IE/transforms/passes/swap_transpose_with_fq.cpp (:55, enableSwapTransposeWithFQ default TRUE)
-IE	161	gap	IE.propagate-dequant-through-concat	dialect/IE/transforms/passes/propagate_dequant_through_concat.cpp (:57)
-IE	162	gap	IE.convert-weights-to-unsigned	dialect/IE/transforms/passes/convert_weights_to_unsigned.cpp (:58)
-IE	163	gap	IE.fuse-quantized-ops	dialect/IE/transforms/passes/fuse_quantized_ops.cpp (:59, 59 lines) + NPU37XX impl/fuse_quantized_ops_strategy.cpp (the FuseWith{Conv,GroupConv,Add,Slice,MaxPool,Tile,AveragePool,Concat,Depth2Space,MatMul,PostOp} set)
-IE	164	translated	IE.fuse-activation-ops	dialect/IE/transforms/rewriters/fuse_activation_ops.cpp:275-288 (the AdjustForVU rewriter executor's fuse-activation-ops set, member 165)
-IE	165	translated	IE.convert-weights-to-i8	dialect/IE/transforms/passes/convert_weights_to_i8.cpp:341-406
-IE	166	translated	IE.convert-to-palletization-lut	dialect/IE/transforms/passes/convert_to_palletization_lut.cpp:35-56 + NPU40XX impl/convert_to_palletization_lut_strategy.cpp:102-155
-IE	167	translated	IE.convert-to-mixed-precision	dialect/IE/transforms/passes/convert_to_mixed_precision.cpp:651-664 + NPU37XX impl/convert_to_mixed_precision_strategy.cpp:11-29
-IE	168	gap	IE.remove-quant-dequant-seq	dialect/IE/transforms/passes/remove_quant_dequant_seq.cpp (:74, enableQuantDequantRemoval default TRUE)
-IE	169	gap	IE.convert-weights-to-unsigned+convert-weights-to-i4	dialect/IE/transforms/passes/convert_weights_to_{unsigned,i4}.cpp (:77-79, the second U8I4 site)
-IE	170	gap	IE.fuse-quantized-ops#2	dialect/IE/transforms/passes/fuse_quantized_ops.cpp (:83, the second site — the ConvertWeightsToUnsigned follow-up)
-IE	171	gap	IE.fuse-outstanding-dequant	dialect/IE/transforms/passes/fuse_outstanding_dequant.cpp + NPU37XX impl/fuse_outstanding_dequant_strategy.cpp (:87, default TRUE)
+IE	158	translated	IE.convert-dq-raw-data-type-to-quantized	dialect/IE/transforms/passes/convert_dynamic_dequantize_raw_data_type_to_quantized.cpp:100-108
+IE	159	translated	IE.convert-constant-dynamic-dequantize-to-dequantize	dialect/IE/transforms/passes/convert_const_dynamic_dequantize_to_dequantize.cpp:275-283
+IE	160	translated	mlir.canonicalizer	llvm mlir/lib/Transforms/Canonicalizer.cpp + GreedyPatternRewriteDriver.cpp (the IE fold/canonicalization hooks — see HOOK_GAPS for the unwired surface)
+IE	161	gap	IE.convert-to-quantized-ops	dialect/IE/transforms/passes/convert_to_quantized_ops.cpp (:51, 312 lines — the Convert->QuantizeCast->Dequantize bridge arms)
+IE	162	translated	mlir.canonicalizer	llvm mlir/lib/Transforms/Canonicalizer.cpp + GreedyPatternRewriteDriver.cpp (the IE fold/canonicalization hooks — see HOOK_GAPS for the unwired surface)
+IE	163	translated	IE.propagate-and-fuse-quantize-dequantize	dialect/IE/transforms/passes/propagate_and_fuse_quantize_dequantize.cpp:478-505 + NPU37XX impl/propagate_and_fuse_quantize_dequantize_strategy.cpp:11-18
+IE	164	gap	IE.fuse-convert-with-qdq	dialect/IE/transforms/passes/fuse_convert_with_qdq.cpp (:54)
+IE	165	gap	IE.swap-transpose-with-fq	dialect/IE/transforms/passes/swap_transpose_with_fq.cpp (:55, enableSwapTransposeWithFQ default TRUE)
+IE	166	gap	IE.propagate-dequant-through-concat	dialect/IE/transforms/passes/propagate_dequant_through_concat.cpp (:57)
+IE	167	gap	IE.convert-weights-to-unsigned	dialect/IE/transforms/passes/convert_weights_to_unsigned.cpp (:58)
+IE	168	gap	IE.fuse-quantized-ops	dialect/IE/transforms/passes/fuse_quantized_ops.cpp (:59, 59 lines) + NPU37XX impl/fuse_quantized_ops_strategy.cpp (the FuseWith{Conv,GroupConv,Add,Slice,MaxPool,Tile,AveragePool,Concat,Depth2Space,MatMul,PostOp} set)
+IE	169	translated	IE.fuse-activation-ops	dialect/IE/transforms/rewriters/fuse_activation_ops.cpp:275-288 (the AdjustForVU rewriter executor's fuse-activation-ops set, member 165)
+IE	170	translated	IE.convert-weights-to-i8	dialect/IE/transforms/passes/convert_weights_to_i8.cpp:341-406
+IE	171	translated	IE.convert-to-palletization-lut	dialect/IE/transforms/passes/convert_to_palletization_lut.cpp:35-56 + NPU40XX impl/convert_to_palletization_lut_strategy.cpp:102-155
 IE	172	translated	IE.convert-to-mixed-precision	dialect/IE/transforms/passes/convert_to_mixed_precision.cpp:651-664 + NPU37XX impl/convert_to_mixed_precision_strategy.cpp:11-29
-IE	173	gap	IE.fuse-outstanding-quant	dialect/IE/transforms/passes/fuse_outstanding_quant.cpp + NPU37XX impl/fuse_outstanding_quant_strategy.cpp (:95, default TRUE)
-IE	174	translated	mlir.canonicalizer	llvm mlir/lib/Transforms/Canonicalizer.cpp + GreedyPatternRewriteDriver.cpp (the IE fold/canonicalization hooks — see HOOK_GAPS for the unwired surface)
-IE	175	translated	IE.dequantize-const	dialect/IE/transforms/passes/dequantize_const.cpp:126-152 + NPU40XX/dialect/IE/transforms/pipelines.cpp:99
-IE	176	gap	IE.optimize-precision-across-function-calls	dialect/IE/transforms/passes/optimize_precision_across_function_calls.cpp (:104; no function calls on the corpus)
-IE	177	gap	IE.convert-quantize-ops-to-nce	dialect/IE/transforms/passes/convert_quantize_ops_to_nce_ops.cpp + NPU37XX impl (:113, enableConvertQuantizeOpsToNceOps default TRUE)
-IE	178	gap	IE.merge-fake-quant	dialect/IE/transforms/passes/merge_fake_quant.cpp (:116)
+IE	173	gap	IE.remove-quant-dequant-seq	dialect/IE/transforms/passes/remove_quant_dequant_seq.cpp (:74, enableQuantDequantRemoval default TRUE)
+IE	174	gap	IE.convert-weights-to-unsigned+convert-weights-to-i4	dialect/IE/transforms/passes/convert_weights_to_{unsigned,i4}.cpp (:77-79, the second U8I4 site)
+IE	175	gap	IE.fuse-quantized-ops#2	dialect/IE/transforms/passes/fuse_quantized_ops.cpp (:83, the second site — the ConvertWeightsToUnsigned follow-up)
+IE	176	gap	IE.fuse-outstanding-dequant	dialect/IE/transforms/passes/fuse_outstanding_dequant.cpp + NPU37XX impl/fuse_outstanding_dequant_strategy.cpp (:87, default TRUE)
+IE	177	translated	IE.convert-to-mixed-precision	dialect/IE/transforms/passes/convert_to_mixed_precision.cpp:651-664 + NPU37XX impl/convert_to_mixed_precision_strategy.cpp:11-29
+IE	178	gap	IE.fuse-outstanding-quant	dialect/IE/transforms/passes/fuse_outstanding_quant.cpp + NPU37XX impl/fuse_outstanding_quant_strategy.cpp (:95, default TRUE)
 IE	179	translated	mlir.canonicalizer	llvm mlir/lib/Transforms/Canonicalizer.cpp + GreedyPatternRewriteDriver.cpp (the IE fold/canonicalization hooks — see HOOK_GAPS for the unwired surface)
-IE	180	translated	IE.convert-shape-to-4d	dialect/IE/transforms/passes/convert_shape_to_4d.cpp:4200-4953 (safeRunOnFunc)
-IE	181	translated	IE.SwapViewOpAndClamp	dialect/IE/transforms/passes/swap_viewop_and_clamp.cpp (safeRunOnFunc :186-197 — collectOpsAndApplyPatterns)
-IE	182	gap	IE.optimize-activations	dialect/IE/transforms/pipelines.cpp:129-141 (swap-convert-with-sw-op, run-f16-f32-convert-on-dpu, the activation rewriter executor, optimize-tile-op)
-IE	183	gap	IE.split-and-map-bilinear-interpolate-on-dpu	dialect/IE/transforms/pipelines.cpp (no interpolate in the corpus)
-IE	184	translated	IE.convert-batched-layer-to-1n	dialect/IE/transforms/passes/convert_batched_layer_to_1n.cpp:687-741
-IE	185	translated	IE.convert-broadcast-to-tile	dialect/IE/transforms/passes/convert_broadcast_to_tile.cpp:138-152 (safeRunOnFunc)
-IE	186	gap	IE.unroll-batch	dialect/IE/transforms/pipelines.cpp:69-71 (gated on batchUnrollOptions — absent in the DefaultHW config; the graph is batch-1)
-IE	187	gap	IE.upstream-slice	dialect/IE/transforms/passes/upstream_slice.cpp (pipelines.cpp:72; untranslated — the recorded registry debt)
-IE	188	translated	IE.convert-branches-concat-to-conv	dialect/IE/transforms/passes/convert_branches_concat_to_conv.cpp:1174-1191
-IE	189	translated	mlir.canonicalizer	llvm mlir/lib/Transforms/Canonicalizer.cpp + GreedyPatternRewriteDriver.cpp (the IE fold/canonicalization hooks — see HOOK_GAPS for the unwired surface)
-IE	190	gap	IE.swap-mvn-with-transpose	dialect/IE/transforms/passes/swap_mvn_with_transopose.cpp (no MVN in the corpus)
-IE	191	gap	IE.insert-reorder-between-layer-and-concat	dialect/IE/transforms/passes/insert_reorder_before_concat.cpp (enableForceZMajorConcat=true, passes.hpp:72-74; no Concat in the corpus)
-IE	192	translated	IE.propagate-affine-reshape	dialect/IE/transforms/passes/propagate_affine_reshape.cpp:1927-1959 (safeRunOnFunc)
-IE	193	translated	IE.propagate-transpose	dialect/IE/transforms/passes/propagate_transpose.cpp:946-987 (safeRunOnFunc)
-IE	194	translated	IE.uniquify-branches	dialect/IE/transforms/passes/uniquify_branches.cpp:1070-1091 (UniquifyBranches::safeRunOnFunc)
-IE	195	translated	mlir.canonicalizer	llvm mlir/lib/Transforms/Canonicalizer.cpp + GreedyPatternRewriteDriver.cpp (the IE fold/canonicalization hooks — see HOOK_GAPS for the unwired surface)
-IE	196	gap	IE.swap-transpose-concat	dialect/IE/transforms/passes/swap_transpose_with_concat.cpp (no Concat in the corpus)
-IE	197	translated	IE.transpose-to-permute-cast	dialect/IE/transforms/passes/transpose_to_permute_cast.cpp:88-106
-IE	198	translated	IE.adjust-layouts	dialect/IE/transforms/passes/adjust_layouts.cpp:90-136
-IE	199	translated	mlir.canonicalizer	llvm mlir/lib/Transforms/Canonicalizer.cpp + GreedyPatternRewriteDriver.cpp (the IE fold/canonicalization hooks — see HOOK_GAPS for the unwired surface)
-IE	200	translated	IE.optimize-reorders	dialect/IE/transforms/passes/optimize_reorders.cpp:2427-2476 (safeRunOnFunc)
-IE	201	translated	mlir.cse	llvm mlir/lib/Transforms/CSE.cpp (pipeline member: IE/transforms/pipelines.cpp:26,153,...)
-IE	202	gap	IE.fuse-reshape-mvn	dialect/IE/transforms/passes/fuse_reshape_mvn.cpp (no MVN)
-IE	203	gap	IE.optimize-reorders-across-function-calls	dialect/IE/transforms/passes/optimize_reorders_across_function_calls.cpp (no function calls)
-IE	204	translated	IE.uniquify-branches	dialect/IE/transforms/passes/uniquify_branches.cpp:1070-1091 (UniquifyBranches::safeRunOnFunc)
-IE	205	gap	IE.propagate-reorder-to-nce	dialect/IE/transforms/passes/propagate_reorder_to_nce.cpp
-IE	206	gap	IE.fuse-reorders	dialect/IE/transforms/passes/fuse_reorders.cpp
-IE	207	translated	mlir.canonicalizer	llvm mlir/lib/Transforms/Canonicalizer.cpp + GreedyPatternRewriteDriver.cpp (the IE fold/canonicalization hooks — see HOOK_GAPS for the unwired surface)
-IE	208	gap	IE.fuse-permute-quantize	dialect/IE/transforms/passes/fuse_permute_quantize.cpp (:263; needs quantized PermuteQuantize chains — the f16 corpus carries none)
-IE	209	translated	IE.convert-reorder-to-permute-quantize	dialect/IE/transforms/passes/convert_reorder_to_permute_quantize.cpp:199-215 (safeRunOnFunc)
-IE	210	translated	IE.convert-to-mem-permute	dialect/IE/transforms/passes/convert_to_mem_permute.cpp:122-136 (safeRunOnFunc)
-IE	211	translated	mlir.canonicalizer	llvm mlir/lib/Transforms/Canonicalizer.cpp + GreedyPatternRewriteDriver.cpp (the IE fold/canonicalization hooks — see HOOK_GAPS for the unwired surface)
-IE	212	translated	IE.propagate-mem-permute-through-softmax	dialect/IE/transforms/passes/propagate_mem_permute_through_softmax.cpp:196-214
-IE	213	translated	IE.optimize-reduce-ops-with-mem-permute	dialect/IE/transforms/passes/optimize_reduce_ops_with_mem_permute.cpp:163-184 (safeRunOnFunc)
-IE	214	translated	IE.move-permute-post-eltwise	dialect/IE/transforms/passes/move_permute_post_eltwise.cpp:873-908
-IE	215	translated	mlir.canonicalizer	llvm mlir/lib/Transforms/Canonicalizer.cpp + GreedyPatternRewriteDriver.cpp (the IE fold/canonicalization hooks — see HOOK_GAPS for the unwired surface)
-IE	216	translated	IE.legalize-nd-mem-permute	dialect/IE/transforms/passes/legalize_nd_mempermute.cpp:213-228 (LegalizeNDMemPermutePass::safeRunOnFunc)
-IE	217	translated	IE.propagate-mem-permute-before-op	dialect/IE/transforms/rewriters/propagate_mem_permute_before_op.cpp:1647-1686
-IE	218	translated	mlir.canonicalizer	llvm mlir/lib/Transforms/Canonicalizer.cpp + GreedyPatternRewriteDriver.cpp (the IE fold/canonicalization hooks — see HOOK_GAPS for the unwired surface)
-IE	219	translated	IE.propagate-mem-permute-through-eltwise	dialect/IE/transforms/passes/propagate_mem_permute_through_eltwise.cpp:1240-1278
-IE	220	translated	mlir.cse	llvm mlir/lib/Transforms/CSE.cpp (pipeline member: IE/transforms/pipelines.cpp:26,153,...)
-IE	221	translated	IE.uniquify-similar-ops	dialect/IE/transforms/passes/uniquify_similar_ops.cpp:151-165 (safeRunOnFunc)
-IE	222	gap	IE.adjust-mem-permute-around-op	dialect/IE/transforms/passes/adjust_mem_permute_around_op.cpp (MemPermutePositioning:16; option default TRUE)
-IE	223	gap	IE.optimize-avg-pool-with-unaligned-channels	dialect/IE/transforms/passes/optimize_avg_pool_with_unaligned_channels.cpp (:99)
-IE	224	gap	IE.adjust-convolution-shape	dialect/IE/transforms/rewriters/adjust_convolution_shape.cpp (:100/member 272 + :303; PROVEN CORPUS NO-OP by the round-3 live before/after dumps at BOTH sites: mnist-12 and zdec2 carry IR-identical before/after — only the dump headers differ)
-IE	225	translated	IE.adjust-group-conv-shape	dialect/IE/transforms/passes/adjust_groupconv_shape.cpp:396-424
-IE	226	translated	IE.expand-activation-channels	dialect/IE/transforms/passes/expand_activation_channels.cpp:810-837
-IE	227	translated	mlir.canonicalizer	llvm mlir/lib/Transforms/Canonicalizer.cpp + GreedyPatternRewriteDriver.cpp (the IE fold/canonicalization hooks — see HOOK_GAPS for the unwired surface)
-IE	228	translated	IE.optimize-slice-expand	dialect/IE/transforms/passes/optimize_slice_expand.cpp:1986-2024 (the trace's members 276/281/308)
-IE	229	translated	IE.adjust-convolution-weights	dialect/IE/transforms/passes/adjust_convolution_weights.cpp:239-265 (AdjustConvolutionWeightsPass::safeRunOnFunc)
-IE	230	translated	IE.adjust-convolution-input-shape	dialect/IE/transforms/passes/adjust_convolution_input_shape.cpp:1491-1538
-IE	231	translated	IE.adjust-input-shape	dialect/IE/transforms/passes/adjust_input_shape.cpp:1906-1936
+IE	180	translated	IE.dequantize-const	dialect/IE/transforms/passes/dequantize_const.cpp:126-152 + NPU40XX/dialect/IE/transforms/pipelines.cpp:99
+IE	181	gap	IE.optimize-precision-across-function-calls	dialect/IE/transforms/passes/optimize_precision_across_function_calls.cpp (:104; no function calls on the corpus)
+IE	182	gap	IE.convert-quantize-ops-to-nce	dialect/IE/transforms/passes/convert_quantize_ops_to_nce_ops.cpp + NPU37XX impl (:113, enableConvertQuantizeOpsToNceOps default TRUE)
+IE	183	gap	IE.merge-fake-quant	dialect/IE/transforms/passes/merge_fake_quant.cpp (:116)
+IE	184	translated	mlir.canonicalizer	llvm mlir/lib/Transforms/Canonicalizer.cpp + GreedyPatternRewriteDriver.cpp (the IE fold/canonicalization hooks — see HOOK_GAPS for the unwired surface)
+IE	185	translated	IE.convert-shape-to-4d	dialect/IE/transforms/passes/convert_shape_to_4d.cpp:4200-4953 (safeRunOnFunc)
+IE	186	translated	IE.SwapViewOpAndClamp	dialect/IE/transforms/passes/swap_viewop_and_clamp.cpp (safeRunOnFunc :186-197 — collectOpsAndApplyPatterns)
+IE	187	gap	IE.optimize-activations	dialect/IE/transforms/pipelines.cpp:129-141 (swap-convert-with-sw-op, run-f16-f32-convert-on-dpu, the activation rewriter executor, optimize-tile-op)
+IE	188	gap	IE.split-and-map-bilinear-interpolate-on-dpu	dialect/IE/transforms/pipelines.cpp (no interpolate in the corpus)
+IE	189	translated	IE.convert-batched-layer-to-1n	dialect/IE/transforms/passes/convert_batched_layer_to_1n.cpp:687-741
+IE	190	translated	IE.convert-broadcast-to-tile	dialect/IE/transforms/passes/convert_broadcast_to_tile.cpp:138-152 (safeRunOnFunc)
+IE	191	gap	IE.unroll-batch	dialect/IE/transforms/pipelines.cpp:69-71 (gated on batchUnrollOptions — absent in the DefaultHW config; the graph is batch-1)
+IE	192	gap	IE.upstream-slice	dialect/IE/transforms/passes/upstream_slice.cpp (pipelines.cpp:72; untranslated — the recorded registry debt)
+IE	193	translated	IE.convert-branches-concat-to-conv	dialect/IE/transforms/passes/convert_branches_concat_to_conv.cpp:1174-1191
+IE	194	translated	mlir.canonicalizer	llvm mlir/lib/Transforms/Canonicalizer.cpp + GreedyPatternRewriteDriver.cpp (the IE fold/canonicalization hooks — see HOOK_GAPS for the unwired surface)
+IE	195	gap	IE.swap-mvn-with-transpose	dialect/IE/transforms/passes/swap_mvn_with_transopose.cpp (no MVN in the corpus)
+IE	196	gap	IE.insert-reorder-between-layer-and-concat	dialect/IE/transforms/passes/insert_reorder_before_concat.cpp (enableForceZMajorConcat=true, passes.hpp:72-74; no Concat in the corpus)
+IE	197	translated	IE.propagate-affine-reshape	dialect/IE/transforms/passes/propagate_affine_reshape.cpp:1927-1959 (safeRunOnFunc)
+IE	198	translated	IE.propagate-transpose	dialect/IE/transforms/passes/propagate_transpose.cpp:946-987 (safeRunOnFunc)
+IE	199	translated	IE.uniquify-branches	dialect/IE/transforms/passes/uniquify_branches.cpp:1070-1091 (UniquifyBranches::safeRunOnFunc)
+IE	200	translated	mlir.canonicalizer	llvm mlir/lib/Transforms/Canonicalizer.cpp + GreedyPatternRewriteDriver.cpp (the IE fold/canonicalization hooks — see HOOK_GAPS for the unwired surface)
+IE	201	gap	IE.swap-transpose-concat	dialect/IE/transforms/passes/swap_transpose_with_concat.cpp (no Concat in the corpus)
+IE	202	translated	IE.transpose-to-permute-cast	dialect/IE/transforms/passes/transpose_to_permute_cast.cpp:88-106
+IE	203	translated	IE.adjust-layouts	dialect/IE/transforms/passes/adjust_layouts.cpp:90-136
+IE	204	translated	mlir.canonicalizer	llvm mlir/lib/Transforms/Canonicalizer.cpp + GreedyPatternRewriteDriver.cpp (the IE fold/canonicalization hooks — see HOOK_GAPS for the unwired surface)
+IE	205	translated	IE.optimize-reorders	dialect/IE/transforms/passes/optimize_reorders.cpp:2427-2476 (safeRunOnFunc)
+IE	206	translated	mlir.cse	llvm mlir/lib/Transforms/CSE.cpp (pipeline member: IE/transforms/pipelines.cpp:26,153,...)
+IE	207	gap	IE.fuse-reshape-mvn	dialect/IE/transforms/passes/fuse_reshape_mvn.cpp (no MVN)
+IE	208	gap	IE.optimize-reorders-across-function-calls	dialect/IE/transforms/passes/optimize_reorders_across_function_calls.cpp (no function calls)
+IE	209	translated	IE.uniquify-branches	dialect/IE/transforms/passes/uniquify_branches.cpp:1070-1091 (UniquifyBranches::safeRunOnFunc)
+IE	210	gap	IE.propagate-reorder-to-nce	dialect/IE/transforms/passes/propagate_reorder_to_nce.cpp
+IE	211	gap	IE.fuse-reorders	dialect/IE/transforms/passes/fuse_reorders.cpp
+IE	212	translated	mlir.canonicalizer	llvm mlir/lib/Transforms/Canonicalizer.cpp + GreedyPatternRewriteDriver.cpp (the IE fold/canonicalization hooks — see HOOK_GAPS for the unwired surface)
+IE	213	gap	IE.fuse-permute-quantize	dialect/IE/transforms/passes/fuse_permute_quantize.cpp (:263; needs quantized PermuteQuantize chains — the f16 corpus carries none)
+IE	214	translated	IE.convert-reorder-to-permute-quantize	dialect/IE/transforms/passes/convert_reorder_to_permute_quantize.cpp:199-215 (safeRunOnFunc)
+IE	215	translated	IE.convert-to-mem-permute	dialect/IE/transforms/passes/convert_to_mem_permute.cpp:122-136 (safeRunOnFunc)
+IE	216	translated	mlir.canonicalizer	llvm mlir/lib/Transforms/Canonicalizer.cpp + GreedyPatternRewriteDriver.cpp (the IE fold/canonicalization hooks — see HOOK_GAPS for the unwired surface)
+IE	217	translated	IE.propagate-mem-permute-through-softmax	dialect/IE/transforms/passes/propagate_mem_permute_through_softmax.cpp:196-214
+IE	218	translated	IE.optimize-reduce-ops-with-mem-permute	dialect/IE/transforms/passes/optimize_reduce_ops_with_mem_permute.cpp:163-184 (safeRunOnFunc)
+IE	219	translated	IE.move-permute-post-eltwise	dialect/IE/transforms/passes/move_permute_post_eltwise.cpp:873-908
+IE	220	translated	mlir.canonicalizer	llvm mlir/lib/Transforms/Canonicalizer.cpp + GreedyPatternRewriteDriver.cpp (the IE fold/canonicalization hooks — see HOOK_GAPS for the unwired surface)
+IE	221	translated	IE.legalize-nd-mem-permute	dialect/IE/transforms/passes/legalize_nd_mempermute.cpp:213-228 (LegalizeNDMemPermutePass::safeRunOnFunc)
+IE	222	translated	IE.propagate-mem-permute-before-op	dialect/IE/transforms/rewriters/propagate_mem_permute_before_op.cpp:1647-1686
+IE	223	translated	mlir.canonicalizer	llvm mlir/lib/Transforms/Canonicalizer.cpp + GreedyPatternRewriteDriver.cpp (the IE fold/canonicalization hooks — see HOOK_GAPS for the unwired surface)
+IE	224	translated	IE.propagate-mem-permute-through-eltwise	dialect/IE/transforms/passes/propagate_mem_permute_through_eltwise.cpp:1240-1278
+IE	225	translated	mlir.cse	llvm mlir/lib/Transforms/CSE.cpp (pipeline member: IE/transforms/pipelines.cpp:26,153,...)
+IE	226	translated	IE.uniquify-similar-ops	dialect/IE/transforms/passes/uniquify_similar_ops.cpp:151-165 (safeRunOnFunc)
+IE	227	gap	IE.adjust-mem-permute-around-op	dialect/IE/transforms/passes/adjust_mem_permute_around_op.cpp (MemPermutePositioning:16; option default TRUE)
+IE	228	gap	IE.optimize-avg-pool-with-unaligned-channels	dialect/IE/transforms/passes/optimize_avg_pool_with_unaligned_channels.cpp (:99)
+IE	229	gap	IE.adjust-convolution-shape	dialect/IE/transforms/rewriters/adjust_convolution_shape.cpp (:100/member 272 + :303; PROVEN CORPUS NO-OP by the round-3 live before/after dumps at BOTH sites: mnist-12 and zdec2 carry IR-identical before/after — only the dump headers differ)
+IE	230	translated	IE.adjust-group-conv-shape	dialect/IE/transforms/passes/adjust_groupconv_shape.cpp:396-424
+IE	231	translated	IE.expand-activation-channels	dialect/IE/transforms/passes/expand_activation_channels.cpp:810-837
 IE	232	translated	mlir.canonicalizer	llvm mlir/lib/Transforms/Canonicalizer.cpp + GreedyPatternRewriteDriver.cpp (the IE fold/canonicalization hooks — see HOOK_GAPS for the unwired surface)
 IE	233	translated	IE.optimize-slice-expand	dialect/IE/transforms/passes/optimize_slice_expand.cpp:1986-2024 (the trace's members 276/281/308)
-IE	234	translated	mlir.cse	llvm mlir/lib/Transforms/CSE.cpp (pipeline member: IE/transforms/pipelines.cpp:26,153,...)
-IE	235	translated	IE.uniquify-similar-ops	dialect/IE/transforms/passes/uniquify_similar_ops.cpp:151-165 (safeRunOnFunc)
-IE	236	gap	IE.handle-eltwise-with-small-height	dialect/IE/transforms/passes/handle_eltwise_with_small_height.cpp (:114)
-IE	237	translated	IE.propagate-affine-reshape	dialect/IE/transforms/passes/propagate_affine_reshape.cpp:1927-1959 (safeRunOnFunc)
-IE	238	translated	IE.uniquify-branches	dialect/IE/transforms/passes/uniquify_branches.cpp:1070-1091 (UniquifyBranches::safeRunOnFunc)
-IE	239	gap	IE.propagate-expand	dialect/IE/transforms/passes/propagate_expand.cpp (:118)
-IE	240	gap	IE.fuse-permute-quantize-expand	dialect/IE/transforms/passes/fuse_permute_quantize_expand.cpp (:119)
-IE	241	translated	IE.swap-operations	dialect/IE/transforms/rewriters/swap_operations.cpp:1244-1266 (via NPU40XX/dialect/IE/transforms/pipelines.cpp:136)
-IE	242	translated	mlir.canonicalizer	llvm mlir/lib/Transforms/Canonicalizer.cpp + GreedyPatternRewriteDriver.cpp (the IE fold/canonicalization hooks — see HOOK_GAPS for the unwired surface)
-IE	243	translated	IE.run-mem-permute-processing-rewriters	dialect/IE/transforms/passes/mem_permute_processing_pipeline_rewriter_executor.cpp:59-74 + factories/mem_permute_processing_pipeline_strategy_getter.cpp:12-27 + dynamic_rewriter/dynamic_rewriter_factory.cpp:199-242
-IE	244	translated	IE.convert-mem-permute-to-op	dialect/IE/transforms/passes/convert_mem_permute_to_op.cpp:562-589
-IE	245	translated	mlir.canonicalizer	llvm mlir/lib/Transforms/Canonicalizer.cpp + GreedyPatternRewriteDriver.cpp (the IE fold/canonicalization hooks — see HOOK_GAPS for the unwired surface)
-IE	246	translated	IE.remove-view-like-ops-chain	dialect/IE/transforms/passes/remove_view_like_ops_chain.cpp:107-129 (the optimize-view-like-ops block head, pipelines.cpp:25)
-IE	247	translated	mlir.cse	llvm mlir/lib/Transforms/CSE.cpp (pipeline member: IE/transforms/pipelines.cpp:26,153,...)
-IE	248	translated	IE.uniquify-similar-ops	dialect/IE/transforms/passes/uniquify_similar_ops.cpp:151-165 (safeRunOnFunc)
-IE	249	gap	IE.optimize-slice-op	dialect/IE/transforms/pipelines.cpp:48-57
-IE	250	gap	IE.dimension-alignment	dialect/IE/transforms/pipelines.cpp:33-44 (AlignDimensionsForDPU, AdjustInputShape-2nd site, canonicalizer, THE 3RD propagate-affine-reshape site :39, OptimizeSliceExpand, canonicalizer)
-IE	251	gap	IE.final-transformation	NPU40XX/dialect/IE/transforms/pipelines.cpp:121-140 (adapt-odu-permute, fuse-inefficient-tile-for-add, optimize-identity-pool, propagate-shape-cast/permute-cast)
-IE	252	gap	Shave.apply-external-kernel-configs	dialect/Shave/transforms/passes/apply_external_kernel_configs.cpp (no custom kernels)
-IE	253	gap	IE.<remaining-stages>	NPU40XX/dialect/IE/transforms/pipelines.cpp:289+ (ShaveCodeGen wave 7, the log/dump/locverif tails)
+IE	234	translated	IE.adjust-convolution-weights	dialect/IE/transforms/passes/adjust_convolution_weights.cpp:239-265 (AdjustConvolutionWeightsPass::safeRunOnFunc)
+IE	235	translated	IE.adjust-convolution-input-shape	dialect/IE/transforms/passes/adjust_convolution_input_shape.cpp:1491-1538
+IE	236	translated	IE.adjust-input-shape	dialect/IE/transforms/passes/adjust_input_shape.cpp:1906-1936
+IE	237	translated	mlir.canonicalizer	llvm mlir/lib/Transforms/Canonicalizer.cpp + GreedyPatternRewriteDriver.cpp (the IE fold/canonicalization hooks — see HOOK_GAPS for the unwired surface)
+IE	238	translated	IE.optimize-slice-expand	dialect/IE/transforms/passes/optimize_slice_expand.cpp:1986-2024 (the trace's members 276/281/308)
+IE	239	translated	mlir.cse	llvm mlir/lib/Transforms/CSE.cpp (pipeline member: IE/transforms/pipelines.cpp:26,153,...)
+IE	240	translated	IE.uniquify-similar-ops	dialect/IE/transforms/passes/uniquify_similar_ops.cpp:151-165 (safeRunOnFunc)
+IE	241	gap	IE.handle-eltwise-with-small-height	dialect/IE/transforms/passes/handle_eltwise_with_small_height.cpp (:114)
+IE	242	translated	IE.propagate-affine-reshape	dialect/IE/transforms/passes/propagate_affine_reshape.cpp:1927-1959 (safeRunOnFunc)
+IE	243	translated	IE.uniquify-branches	dialect/IE/transforms/passes/uniquify_branches.cpp:1070-1091 (UniquifyBranches::safeRunOnFunc)
+IE	244	gap	IE.propagate-expand	dialect/IE/transforms/passes/propagate_expand.cpp (:118)
+IE	245	gap	IE.fuse-permute-quantize-expand	dialect/IE/transforms/passes/fuse_permute_quantize_expand.cpp (:119)
+IE	246	translated	IE.swap-operations	dialect/IE/transforms/rewriters/swap_operations.cpp:1244-1266 (via NPU40XX/dialect/IE/transforms/pipelines.cpp:136)
+IE	247	translated	mlir.canonicalizer	llvm mlir/lib/Transforms/Canonicalizer.cpp + GreedyPatternRewriteDriver.cpp (the IE fold/canonicalization hooks — see HOOK_GAPS for the unwired surface)
+IE	248	translated	IE.run-mem-permute-processing-rewriters	dialect/IE/transforms/passes/mem_permute_processing_pipeline_rewriter_executor.cpp:59-74 + factories/mem_permute_processing_pipeline_strategy_getter.cpp:12-27 + dynamic_rewriter/dynamic_rewriter_factory.cpp:199-242
+IE	249	translated	IE.convert-mem-permute-to-op	dialect/IE/transforms/passes/convert_mem_permute_to_op.cpp:562-589
+IE	250	translated	mlir.canonicalizer	llvm mlir/lib/Transforms/Canonicalizer.cpp + GreedyPatternRewriteDriver.cpp (the IE fold/canonicalization hooks — see HOOK_GAPS for the unwired surface)
+IE	251	translated	IE.remove-view-like-ops-chain	dialect/IE/transforms/passes/remove_view_like_ops_chain.cpp:107-129 (the optimize-view-like-ops block head, pipelines.cpp:25)
+IE	252	translated	mlir.cse	llvm mlir/lib/Transforms/CSE.cpp (pipeline member: IE/transforms/pipelines.cpp:26,153,...)
+IE	253	translated	IE.uniquify-similar-ops	dialect/IE/transforms/passes/uniquify_similar_ops.cpp:151-165 (safeRunOnFunc)
+IE	254	gap	IE.optimize-slice-op	dialect/IE/transforms/pipelines.cpp:48-57
+IE	255	gap	IE.dimension-alignment	dialect/IE/transforms/pipelines.cpp:33-44 (AlignDimensionsForDPU, AdjustInputShape-2nd site, canonicalizer, THE 3RD propagate-affine-reshape site :39, OptimizeSliceExpand, canonicalizer)
+IE	256	gap	IE.final-transformation	NPU40XX/dialect/IE/transforms/pipelines.cpp:121-140 (adapt-odu-permute, fuse-inefficient-tile-for-add, optimize-identity-pool, propagate-shape-cast/permute-cast)
+IE	257	gap	Shave.apply-external-kernel-configs	dialect/Shave/transforms/passes/apply_external_kernel_configs.cpp (no custom kernels)
+IE	258	gap	IE.<remaining-stages>	NPU40XX/dialect/IE/transforms/pipelines.cpp:289+ (ShaveCodeGen wave 7, the log/dump/locverif tails)
 LowerIE2VPU	0	gap	ConvertDynamicQuantToVPUNCE	conversion/passes/IE2VPU/convert_dynamic_quant_to_vpu_nce.cpp (139 l)
 LowerIE2VPU	1	translated	ConvertIEToVPUNCE	conversion/passes/IE2VPU/convert_IE_to_VPU_NCE.cpp:830-870 + NPU37XX/conversion/impl/convert_IE_to_VPU_NCE_strategy.cpp:24-86
 LowerIE2VPU	2	translated	ConvertLayers2VPU	conversion/passes/IE2VPU/convert_layers_to_VPU.cpp:881-955
