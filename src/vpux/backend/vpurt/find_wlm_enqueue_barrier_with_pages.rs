@@ -155,21 +155,24 @@ impl Pass for FindWlmEnqueueBarrierWithPagesPass {
             // GQA RECONCILE (zdec18): additive — the fallback only
             // changes SHV tasks the map does not know.
             let fifo_per_shave_engine = false;
-            let handler_queue_type = |t: usize| {
-                let q = barrier_info.get_task_queue_type(t);
-                if barrier_info.is_task_queue_type_initialized(q) {
-                    return q;
-                }
-                let task_op = barrier_info.get_task_op_at_index(module, t);
-                crate::vpux::core::barrier_info::get_task_queue_type(
-                    module,
-                    task_op,
-                    false,
-                    barrier_info.queue_config.num_tiles,
-                )
-            };
+            let handler_queue_type =
+                |t: usize,
+                 barrier_info: &BarrierInfo|
+                 -> crate::vpux::core::barrier_info::TaskQueueType {
+                    let q = barrier_info.get_task_queue_type(t);
+                    if barrier_info.is_task_queue_type_initialized(q) {
+                        return q;
+                    }
+                    let task_op = barrier_info.get_task_op_at_index(module, t);
+                    crate::vpux::core::barrier_info::get_task_queue_type(
+                        module,
+                        task_op,
+                        false,
+                        barrier_info.queue_config.num_tiles,
+                    )
+                };
             let explicit_fifo = |t: usize| {
-                let q = handler_queue_type(t);
+                let q = handler_queue_type(t, &barrier_info);
                 if fifo_per_shave_engine || q.exec_kind != ExecutorKind::SHAVE_ACT {
                     q
                 } else {
@@ -290,6 +293,18 @@ impl Pass for FindWlmEnqueueBarrierWithPagesPass {
             // the per-task assignment (:3513-3557) — task-index order
             // (the reference's taskInd loop), the queue lookup via the
             // analysis map
+            //
+            // ZEOLITE_DEBUG_ENQ — the round-8 workItem attribution
+            // probe (read-only): the per-task decision trace in the
+            // reference's own LOG_TRACE form + the per-page enqueue
+            // barriers (diffed vs q8-ref-enq.log)
+            let debug_enq = std::env::var("ZEOLITE_DEBUG_ENQ").is_ok();
+            if debug_enq {
+                eprintln!(
+                    "ENQ-PROBE start barrier {start_barrier_idx} pages {page_count} enq_per_page {:?} first_in_page {:?}",
+                    enq_barrier_per_page, first_barrier_in_page
+                );
+            }
             let mut prev_enq_per_queue: std::collections::BTreeMap<
                 crate::vpux::core::barrier_info::TaskQueueType,
                 Option<usize>,
@@ -297,14 +312,24 @@ impl Pass for FindWlmEnqueueBarrierWithPagesPass {
             let mut enqueue_barrier_per_task: Vec<Option<usize>> = Vec::with_capacity(num_tasks);
             for task_ind in 0..num_tasks {
                 let task_op = barrier_info.get_task_op_at_index(module, task_ind);
-                let queue_type = barrier_info.get_task_queue_type(task_ind);
+                // :3511 — the handler's getTaskQueueType (:344-352): the
+                // BarrierInfo MAP lookup FIRST, and when the map does not
+                // know the queue (SHAVE_ACT with fifo-per-engine off, or
+                // the list-1 marshalling DMA) the DIRECT op query
+                // (VPURT::getTaskQueueType(taskOp, false), task.cpp:83-121).
+                // The raw map lookup mis-classifies those as UNKNOWN:0 —
+                // a list-1 task then takes the START barrier instead of
+                // BOOTSTRAP (the round-8 -1 DMA/list-1 work item) and the
+                // prev-task-on-queue adjustment keys collapse SHV chains.
+                let queue_type = handler_queue_type(task_ind, &barrier_info);
                 let task_page = task_to_page[task_ind];
 
                 let mut enq_bar =
                     if task_page == 0 || (task_page == 1 && !boundary_task_flags[task_ind]) {
                         // :3521-3531 — Page 0 / Page 1 non-boundary:
                         // bootstrap for DMA, the start barrier otherwise
-                        if get_executor_kind(module, task_op) == ExecutorKind::DMA_NN {
+                        // (the reference tests the QUEUE type here, :3526)
+                        if queue_type.exec_kind == ExecutorKind::DMA_NN {
                             None
                         } else {
                             Some(start_barrier_idx)
@@ -321,10 +346,51 @@ impl Pass for FindWlmEnqueueBarrierWithPagesPass {
                 // the prev-task-on-queue monotonic rule (:3546-3557)
                 if let Some(Some(prev)) = prev_enq_per_queue.get(&queue_type) {
                     match enq_bar {
-                        Some(cur) if cur < *prev => enq_bar = Some(*prev),
-                        None => enq_bar = Some(*prev),
+                        Some(cur) if cur < *prev => {
+                            enq_bar = Some(*prev);
+                            if debug_enq {
+                                eprintln!(
+                                    "ENQ-PROBE task {task_ind}(page {task_page}) q {:?} boundary {} ADJUST {:?}",
+                                    queue_type, boundary_task_flags[task_ind], enq_bar
+                                );
+                            }
+                        }
+                        None => {
+                            enq_bar = Some(*prev);
+                            if debug_enq {
+                                eprintln!(
+                                    "ENQ-PROBE task {task_ind}(page {task_page}) q {:?} boundary {} SET-PREV {prev}",
+                                    queue_type, boundary_task_flags[task_ind]
+                                );
+                            }
+                        }
                         _ => {}
                     }
+                }
+                if debug_enq {
+                    let u_pages: Vec<(usize, usize)> = barrier_info
+                        .get_update_barriers(task_ind)
+                        .iter()
+                        .map(|&b| (b, barrier_to_page[b]))
+                        .collect();
+                    let w_pages: Vec<(usize, usize)> = barrier_info
+                        .get_wait_barriers(task_ind)
+                        .iter()
+                        .map(|&b| (b, barrier_to_page[b]))
+                        .collect();
+                    let tu = barrier_info.get_task_op_at_index(module, task_ind);
+                    let inner = {
+                        let body = module.exec_body_block(tu);
+                        module.block(body).ops.first().copied()
+                    };
+                    eprintln!(
+                        "ENQ-PROBE task {task_ind}(page {task_page}) q {:?} boundary {} enq {:?} u_pages {u_pages:?} w_pages {w_pages:?} inner {:?} loc {:?}",
+                        queue_type,
+                        boundary_task_flags[task_ind],
+                        enq_bar,
+                        inner.map(|o| module.op(o).name.clone()),
+                        module.op(tu).loc
+                    );
                 }
                 prev_enq_per_queue.insert(queue_type, enq_bar);
                 enqueue_barrier_per_task.push(enq_bar);

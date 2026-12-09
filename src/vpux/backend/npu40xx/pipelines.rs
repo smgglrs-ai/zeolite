@@ -470,10 +470,12 @@ pub fn build_vpuip_default_hw_pipeline_40xx(
         "dialect/VPUIP/transforms/passes/legalize_nn_dma_dim_sizes.cpp",
     ));
     // :269-271 — DMATaskProfilingHwDdr (profiling off)
-    v.push(gap(
-        "VPUIP.SplitLargeInvariants",
-        "dialect/VPUIP/transforms/passes/split_large_invariants.cpp",
-    ));
+    // QWEN ROUND 8: TRANSLATED — the golden fires it (one NCE task
+    // with >16 variants splits into chained chunks; the threshold is
+    // getDpuVariantLimit NPU40XX = 1024/32 = 16, profiling off)
+    v.push(BackendEntry::Pass(Box::new(
+        crate::vpux::backend::vpux_ip::split_large_invariants::SplitLargeInvariantsPass,
+    )));
     // :276-281 — DPU/SW profiling (off)
     // TRANSLATED (mile-46): the control-graph split at the 5000-task
     // block size (the LLM carries ~33,700 tasks — the corpus models

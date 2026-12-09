@@ -401,7 +401,18 @@ pub fn get_task_queue_type(
         | ("VPUIP", "ReadOnlyDMA")
         | ("VPUIP", "BarProgDMA")
         | ("VPUIP", "DecompressDMA")
-        | ("VPUIP", "CompressDMA") => {
+        | ("VPUIP", "CompressDMA")
+        | ("VPUIP", "PerAxisTileDMA")
+        | ("VPUIP", "SpaceToDepthDMA")
+        | ("VPUIP", "DepthToSpaceDMA")
+        | ("VPUIP", "ExpandDMA")
+        | ("VPUIP", "UpsamplingDMA") => {
+            // task.cpp:113-117 dyn_cast<VPUIP::DMATypeOpInterface> — ANY
+            // interface carrier classifies DMA_NN; the five ViewLike DMA
+            // ops (ops.td:1318/1382/1445/2316/2380 — the round-7
+            // DMA_VIEW_OPS members) were missing, leaving the layer-0
+            // shared tiled-mask PerAxisTileDMA UNKNOWN in the handler's
+            // direct-query fallback (the reference: DMA_NN:1 — CMX src)
             // task.cpp:122-125 (FetchDMAOp carries the same
             // DMATypeOpInterface — ops.td:2698-2712, getExecutorKind()
             // = DMA_NN)

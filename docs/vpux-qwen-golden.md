@@ -725,11 +725,8 @@ DHW-entry censuses are EXACT modulo the ±2 LayoutCast/PermuteCast
 kind-swap; the bufferize-exit census is EXACT (91,113 ops); the DHW
 exit is EXACT modulo the ±2. The blob is NOT IDENTICAL:
 1,530,546,112 vs the golden 1,530,556,736 (−10,624 B, **14 DIFF /
-144 OK** sections — the round-6 state was 15 DIFF/143 OK counting
-sections; the historical "16/142" tallies counted the DIFFER header
-line), and every remaining DIFF section is size-equal or
-nearly so — the divergence is now CONTENT (order + embedded
-addresses), not mass:
+145 OK** section rows — the round-8 ledger; see (f.11) + the
+round-8 reproduce block (q)):
 
 - **THE −27,648 PLACEMENT SHIFT (CLOSED round 7 — see (f.10))**: the
   severed async.yield→future edge is fixed (the five missing ViewLike
@@ -737,18 +734,20 @@ addresses), not mass:
   EXACT 26×145920+142336+1360384. The remaining −10,624-blob delta is
   NO LONGER placement: it is the workItem/dpu.invariant record-count
   population below.
-- **THE RANKED ROUND-8 ENTRY — the workItem −10,624 root** (166
-  missing 64-B work items, ours-smaller; the delta moved −6 with the
-  mask fix so part is entangled with the low-window occupancy): compare
-  our WLM enqueue-barrier/task-pages population against the golden's
-  (the ZEOLITE_DEBUG_PATCH census machinery + q5-catb.ir + the r7b
-  sched trace are the instruments), then `task.dpu.invariant` −352
-  (DPU record counts), `managedBarrier` −24, and the content ripples.
-  Behind them, cascade-wise: `buffer.Constant`'s
-  content (the patched weights-table consts embed the CMX weightsPtr —
-  sizes now equal, the pointers shifted), and the size-equal
-  task-record payloads (`task.dma`, `dpu.variant`, `shave.*`) whose
-  first divergences sit at small offsets (order/ID ripples).
+- **`task.dpu.invariant` −352 (CLOSED round 8 — see (f.11))**:
+  SplitLargeInvariants translated; the section is SIZE-EQUAL
+  (1,998,304 = 1,998,304).
+- **THE RANKED ROUND-9 ENTRY — the boundary-task wiring** (the
+  workItem −10,624 root, decomposed round 8): 166 missing work items
+  (DPU −151 / SHV −14 / DMA −1), each a reference-only page-BOUNDARY
+  task whose page-crossing UPDATE barrier ours lacks (our marshalling
+  NNDMAs carry NO barriers where the reference's cross pages; ours
+  crosses at different tasks). Fix in the WLM legalization chain;
+  the boundary pairs are captured in `q8-ref-wlml.log`; then
+  `program.managedBarrier` −24 / `rela.task.dma.0.1.symtab` −24 and
+  the content ripples (`buffer.Constant` at +467,355,520; the
+  task-record payloads) cascade behind it. THEN the gate:
+  `vpux-diff` IDENTICAL.
 - **THE ±2 LayoutCast/PermuteCast kind-swap** + the loc-naming skew
   (the `lcast_in1`/`reorder_out` base-loc spellings) — unchanged.
 - The three tail GAP members (247/248/249) — census-neutral on qwen
@@ -969,3 +968,139 @@ paths). Instruments kept under `refdump/qwen/`: the r7b
 blob/log/sched-trace (the fixed walk) + the r7a log (the n=29 probe);
 the regenerable r3b/r4f/r5e blobs deleted for disk hygiene. The
 round-8 entry is ranked in (g): the workItem −10,624 root first.
+
+## (f.11) THE ROUND-8 REPORT — THE dpu.invariant −352 ROOT CLOSED (SplitLargeInvariants TRANSLATED); THE workItem −10,624 DECOMPOSED AND ATTRIBUTED TO THE BOUNDARY-TASK WIRING (the round-9 fix entry)
+
+**THE dpu.invariant −352 ROOT (CLOSED, the headline).** The LOUD gap
+`VPUIP.SplitLargeInvariants` (pipelines.cpp NPU40XX :217) was NOT a
+no-op on qwen: the golden FIRES it — the layer-0
+`.expand_act_channels` NCE invariant carries **18 DPUTask variants**
+(the threshold is getDpuVariantLimit(NPU40XX) = 1024/32 = **16**,
+utils.hpp:44-45; the split subject probe-pinned with operands
+[4 waits, 1 update], seg [4,1,0]) and splits into two chained chunk
+tasks (first waits the original waits, last updates the original
+updates, one fresh DeclareVirtualBarrier between, clone locs
+`::part_N`). Ours emitted the ONE 18-variant invariant; the golden
+emits the split pair — the record-count difference in
+`task.dpu.invariant` is exactly **−352 B**: with the pass translated
+the section lands **1,998,304 = 1,998,304 SIZE-EQUAL** (was
+1,997,952 vs 1,998,304; content ripples remain, first divergence
++22,582). The managedBarrier record diff also collapsed with it:
+**6,887 differing records → 2,606** (the real_id/physical-id rotation
+converged; pids 16 = 16, per-pid counts ±1 at pids 0/15), and
+`program.managedBarrier` −360 → **−24** (one record).
+
+The translation itself needed THREE walk-blocker fixes, all
+unit-pinned (`split_large_invariants.rs`, mutation-visible): (1) the
+variant op name — `DUTask` matched NOTHING on the real graph (the
+MLIR name is **DPUTask**, ops.td:655-660; the symptom was the census
+leak `[+18 VPUIP.DPUTask]` = both clones kept all 18 variants); (2)
+the chunk barrier assignment used a raw `operands =` field write —
+the use lists never registered the chain barriers,
+`count_unused_barriers` counted them, and BarrierOptimization's order
+check failed (fixed with the substrate's `set_operand`; MLIR's
+OpOperand::set owns this); (3) the shrunk operand window must be
+TRUNCATED (MutableOperandRange::assign erases the tail; a leftover
+5-operand chunk task deadlocked SplitControlGraph's FIFO simulation —
+pinned by the widened 2-waits/2-updates test asserting the chunk
+operand counts). The deadlock error itself now dumps the stuck queue
+fronts + their wait-barrier producers + a queue window (the
+permanent diagnostic hardening that pinned (3) in one walk).
+
+**THE workItem −10,624 ROOT (decomposed, attributed, the fix is the
+ranked round-9 entry).** The 166-missing-records census
+(`scripts/q8-wi-census.py`, streaming/4G): **DPU −151, SHV −14,
+DMA −1**. The per-barrier attribution
+(`scripts/q8-wi-barrier-attribution.py`): 543 barriers where the
+golden's managedBarrier `enqueue_count` exceeds ours, at the recurring
+sites the golden enqueues a SECOND DPU run where ours merged one.
+Both sides' own traces then answer the mechanism — the reference's
+`FindWlmEnqueueBarrierWithPages` LOG_TRACE captured
+(`scripts/q8-ref-enq-trace.sh`, mem-gated reference compile;
+`q8-ref-enq.log`, 17,270 tasks) + our `ZEOLITE_DEBUG_ENQ` probe
+(read-only, blob-pinned):
+
+- **What MATCHES**: task pages (17,268/17,270), task order, the
+  per-page enqueue-barrier table (1, 8, 15, 23, … identical), the
+  page-count (887), the start barrier — and, after the two fixes
+  below, the QUEUE classification census exactly (DMA_NN:0 8607 /
+  DMA_NN:1 2349 / DPU:0 5677 / SHAVE_ACT:0 637).
+- **What DIFFERS**: the **boundary-task class**. Ours flags 2,236
+  boundary tasks vs the reference's 2,171 — and the SETS differ:
+  reference task 183 (a page-4 marshalling DMA) is BOUNDARY (updates
+  a page-5 barrier) where ours carries **NO barriers at all**
+  (w=[] u=[], the k/v-proj `.input-*-CMX` NNDMAs), while ours places
+  the same page crossing at tasks 195/238. Every reference-only
+  boundary task starts a NEW enqueue run at the LATER
+  page−1 enqueue barrier (Vec[page−1] via the per-queue monotone
+  adjustment, :3546-3557) — one more work item per site = the missing
+  166. The same missing/shifted page-crossing update edges are the
+  root class behind `task.dma`'s content divergence (+248) and the
+  managedBarrier producers/consumers record diffs (599/699): the
+  BOUNDARY WIRING upstream of the enqueue pass — in the WLM
+  legalization chain (`wlm_legalize_split_graph_to_pages` /
+  `ensureBoundaryTasksHaveUpdateBarriers` + the update-barrier
+  removal/insertion family), where ours and the reference's graph
+  already disagree BEFORE FindWlmEnqueueBarrier runs.
+
+TWO 1:1 classification fixes LANDED on the way (citation-pinned,
+both verified on the walk): (a) our enqueue loop used the raw
+BarrierInfo map lookup where the reference uses the HANDLER's
+`getTaskQueueType` (:344-352, called at :3511/:3526) — the map +
+DIRECT-op-query fallback; ours classified every map-miss as
+UNKNOWN:0 (b) the direct query's DMA name list lacked the five
+ViewLike DMA ops (task.cpp:113-117 dyn_cast<DMATypeOpInterface>;
+ops.td:1318/1382/1445/2316/2380 — the round-7 DMA_VIEW_OPS set) —
+the layer-0 shared tiled-mask **PerAxisTileDMA** classified UNKNOWN
+where the reference says DMA_NN:1 (CMX src). Post-fix the queue
+census is reference-EXACT; the −166 itself does not move (the
+boundary wiring is the remaining input).
+
+**THE RANKED ROUND-9 ENTRY — the boundary-task wiring.** The
+reference's own wlm-legalize LOG_TRACE is captured
+(`q8-ref-wlml.log`: the per-page DMA+DPU boundary task pairs —
+"Task 165 is boundary task for page 2, queue type DPU:0", … — and
+the same-FIFO producer removals). The next session: add the
+matching probe to our legalizer, diff the two traces, and pin WHICH
+legalization member (or its INPUT at the barrier-optimization trim)
+drops/moves the page-crossing update edges on the marshalling DMA
+class. Then re-walk: the prediction is the boundary sets align, the
++151/+14/+1 runs appear, and `program.workItem` lands size-equal —
+then THE GATE (`vpux-diff` IDENTICAL) is the recorded follow-up.
+
+## (q) Reproduce (round 8)
+
+```
+# the split-pass walk (the dpu.invariant -352 fix)
+scripts/qg-walk.sh qwen-ours-r8a
+zeolite vpux-diff ~/.cache/zeolite/refdump/qwen/qwen-ours-r8a.blob \
+    ~/.cache/zeolite/qwen25-1.5b/genai/qwen-genai.blob   # 14 DIFF/145 OK,
+        # task.dpu.invariant SIZE-EQUAL 1998304
+# the workItem census (streaming, 4G)
+python3 scripts/q8-wi-census.py \
+    ~/.cache/zeolite/refdump/qwen/qwen-ours-r8b.blob \
+    ~/.cache/zeolite/qwen25-1.5b/genai/qwen-genai.blob   # -166: DPU -151/SHV -14/DMA -1
+python3 scripts/q8-wi-barrier-attribution.py <ours> <golden>  # the per-barrier enqueue deltas
+# the reference's OWN enqueue trace (mem-gated; the task-level ground truth)
+scripts/q8-ref-enq-trace.sh q8-ref-enq        # q8-ref-enq.log (17,270 tasks)
+LOG_FILTER=wlm-legalize scripts/q8-ref-enq-trace.sh q8-ref-wlml   # the boundary pairs
+ZEOLITE_DEBUG_ENQ=1 scripts/qg-walk.sh qwen-ours-r8b           # our probe
+python3 scripts/q8-enq-trace-diff.py \
+    ~/.cache/zeolite/refdump/qwen/q8-ref-enq.log \
+    ~/.cache/zeolite/refdump/qwen/qwen-ours-r8b.log            # 3874 enqueue deltas,
+        # boundary sets differ (ours 2236 vs ref 2171)
+# the split-subject probe
+ZEOLITE_DEBUG_SPLIT=1 scripts/qg-walk.sh qwen-ours-r8b  # the '.expand_act_channels'
+        # 18-variant invariant, operands [4 waits,1 update], seg [4,1,0]
+```
+
+Gates round 8: `cargo test --release` **1358/0** (the five corpus
+byte gates green — SplitLargeInvariants fires on NO corpus model, as
+the frozen corpus blobs prove; the ds_* tests untouched/dormant; +3
+tests: the split-pass suite incl. the truncate pin; the one failure
+seen in a first pass was the known gqa4 compile-perf flake, clean on
+re-run), fmt clean, `zeolite blob` sha256 `795525b2…c96` EXACT
+(twice, fresh paths). Instruments kept under `refdump/qwen/`: the
+r8a/r8b blob+log pairs, `q8-ref-enq.log`, `q8-ref-wlml.log` (kept;
+the regenerable probe blob deleted after capture), and the five
+committed scripts.
