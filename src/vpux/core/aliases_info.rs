@@ -94,7 +94,18 @@ impl<T: Copy + Eq + std::hash::Hash> OrderedSet<T> {
 /// NNDMA ops.td:73; the same trait is on the whole DMATypeOp family).
 /// getViewSource = the output_buff operand — the LAST operand (the
 /// optional dynamic_sequence_length_buff sits between input and
-/// output_buff and is absent when unset).
+/// output_buff and is absent when unset). The complete ViewLike+DMA
+/// set from ops.td (round 7): the wave-6 list carried 12; the qwen
+/// round-6/7 severed-edge root was the missing `PerAxisTileDMA`
+/// (ops.td:1382 — the layer-0 tiled attention mask's producing
+/// DMA), plus its four siblings SpaceToDepthDMA (:1318), DepthToSpace
+/// DMA (:1445), ExpandDMA (:2316) and UpsamplingDMA (:2380) — every
+/// member carries ViewLikeOpInterface + VPUIP_DMATypeOpInterface with
+/// the (input, output_buff) operand layout. The non-DMA ViewLike
+/// layer ops (Copy ops.td:1861, Timestamp :1904, Stub :2216,
+/// Upsampling :2607) hit the same C++ arm but never reach the
+/// analysis on this substrate (ConvertTransferOpsToDMAs rewrites
+/// Copy first; the others are absent from every corpus gate).
 const DMA_VIEW_OPS: &[&str] = &[
     "NNDMA",
     "PermuteDMA",
@@ -108,6 +119,11 @@ const DMA_VIEW_OPS: &[&str] = &[
     "BarProgDMA",
     "DecompressDMA",
     "CompressDMA",
+    "SpaceToDepthDMA",
+    "PerAxisTileDMA",
+    "DepthToSpaceDMA",
+    "ExpandDMA",
+    "UpsamplingDMA",
 ];
 
 /// aliases_info.hpp: AliasesInfoBase members + the AliasesInfo
@@ -559,6 +575,101 @@ mod tests {
         assert_eq!(info.get_root(dma_result), ctx.op(alloc).results[0]);
         // the region arg roots at the alloc through the future chain
         assert_eq!(info.get_root(kernel_operand), ctx.op(alloc).results[0]);
+    }
+
+    /// The qwen round-7 severed edge, pinned: the shared tiled mask's
+    /// producing `PerAxisTileDMA` (ops.td:1382 carries
+    /// ViewLikeOpInterface) — before the fix its result fell to the
+    /// Default arm (self-alias), the async.yield→future edge never
+    /// rooted at the alloc, and the mask's live range died at its
+    /// producing DMA (n=1 user where the reference carries ~29).
+    #[test]
+    fn the_per_axis_tile_dma_future_chain_roots_at_the_alloc() {
+        let mut ctx = IrContext::default();
+        let mb = ctx.module_block();
+        let (_func, body) = {
+            let mut b = OpBuilder::new(&mut ctx);
+            b.create_with_body(OpName::new("func", "func"), vec![], vec![], mb)
+        };
+        let (alloc, dma_result, kernel_operand) = {
+            let mut b = OpBuilder::new(&mut ctx);
+            let alloc = b.create(
+                OpName::new("memref", "alloc"),
+                vec![],
+                vec![buf(64, MemoryKind::CMX_NN)],
+                body,
+            );
+            let alloc_v = b.ctx().op(alloc).results[0];
+            let (exec, _) = b.create_with_body(
+                OpName::new("async", "execute"),
+                vec![],
+                vec![
+                    crate::vpux::backend::vpux_ip::convert_async_ops_to_tasks::placeholder_barrier_type(),
+                    buf(64, MemoryKind::CMX_NN),
+                ],
+                body,
+            );
+            b.ctx().set_attr(
+                exec,
+                "async-deps-count",
+                crate::vpux::ir::Attribute::Int {
+                    value: 0,
+                    width: 32,
+                },
+            );
+            let exec_body = b.ctx().exec_body_block(exec);
+            let dma = b.create(
+                OpName::new("VPUIP", "PerAxisTileDMA"),
+                vec![alloc_v, alloc_v],
+                vec![buf(64, MemoryKind::CMX_NN)],
+                exec_body,
+            );
+            let dma_v = b.ctx().op(dma).results[0];
+            let y = b.create(
+                OpName::new("async", "yield"),
+                vec![dma_v],
+                vec![],
+                exec_body,
+            );
+            let _ = y;
+            let exec_future = b.ctx().op(exec).results[1];
+            let (exec2, _) = b.create_with_body(
+                OpName::new("async", "execute"),
+                vec![exec_future],
+                vec![
+                    crate::vpux::backend::vpux_ip::convert_async_ops_to_tasks::placeholder_barrier_type(),
+                    buf(64, MemoryKind::CMX_NN),
+                ],
+                body,
+            );
+            b.ctx().set_attr(
+                exec2,
+                "async-deps-count",
+                crate::vpux::ir::Attribute::Int {
+                    value: 0,
+                    width: 32,
+                },
+            );
+            let exec2_body = b.ctx().exec_body_block(exec2);
+            let region_arg = b
+                .ctx()
+                .add_block_arg(exec2_body, buf(64, MemoryKind::CMX_NN));
+            let kernel = b.create(
+                OpName::new("VPUIP", "SW.Kernel"),
+                vec![region_arg],
+                vec![],
+                exec2_body,
+            );
+            let _ = kernel;
+            (alloc, dma_v, region_arg)
+        };
+        let info = AliasesInfo::new(&ctx, body);
+        assert_eq!(info.get_root(dma_result), ctx.op(alloc).results[0]);
+        assert_eq!(info.get_root(kernel_operand), ctx.op(alloc).results[0]);
+        // the CMX-filtered form must carry the same chain (the tiled
+        // mask is a CMX buffer; the memKind filter must not sever it)
+        let cmx = AliasesInfo::with_mem_kind(&ctx, body, Some(MemoryKind::CMX_NN));
+        assert_eq!(cmx.get_root(kernel_operand), ctx.op(alloc).results[0]);
     }
 
     /// The memKind filter: CMX-typed aliases are invisible to the DDR
