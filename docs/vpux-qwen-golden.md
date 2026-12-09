@@ -819,3 +819,34 @@ pinned vector's `q5_cycle_cost_table_shape`; the known
 `gqa4_dbg_compile_perf` flake fails only under parallel load and
 passes isolated), fmt clean, `zeolite blob` sha256 `795525b2…c96`
 EXACT (twice, fresh paths).
+
+## (o) Reproduce (round 6, interim — halted at the box emergency)
+
+```
+# all dump-first on the KEPT round-5 instruments (no reference compiles):
+#  the hole inventory at the table's run-2 allocation (the replay):
+python3  # replay qwen-ours-r5e-sched.trace Allocated/dead events to
+         # line 382796 — the alive set ends at 118272 (the golden's
+         # table at 145920 = +27,648 B more live)
+grep -n 'alloc_5373\|Scheduled DMA op' q5-ref-sched2.log
+         # the reference's OWN run-1 trace: at Unschedule '100' only
+         # 1x1x1x1152 dies — the tiled mask (alloc_5373, 27,648 B)
+         # STAYS ALIVE (ours kills buf#5435 at the same event)
+grep -n '_16683\|_47354' q5-catb.ir
+         # the tiled-mask exec is a dep of every layer-1+ SDPA; the
+         # 620800-blob DMA runs at 81.6M on BOTH sides
+# the liveness probe (NEW, probe-only, committed):
+ZEOLITE_DEBUG_LIVE=1 scripts/qg-walk.sh qwen-ours-r6c
+         # r6c log kept: the 1x12x1x1152 alias chains — the 28
+         # per-layer masks carry full 14-alias chains; the SHARED
+         # layer-0 mask (ValueId 54769) has ONE alias, n=1 user
+         # (the PerAxisTileDMA) where the reference has ~29
+```
+
+Byte-neutrality of the probe: the r6a probe walk's blob sha
+`1826cc8f48a7c2f0` == r5e's (the probe is read-only; the r6a/r6b
+blobs were deleted after verification). Round-6 gates NOT re-run
+(the round halted at the box emergency before any behavior change —
+no code beyond the env-gated probes; the blob is byte-identical to
+round-5's, so the standing gate state carries: 1353/0, fmt clean,
+sha `795525b2…c96`).
