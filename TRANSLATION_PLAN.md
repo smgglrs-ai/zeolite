@@ -29,6 +29,13 @@ Reference checkouts (read-only):
 
 ## Hard rules (each one is a bug we already paid for)
 
+0. **NO LOCAL KANI/CBMC — ABSOLUTE (user directive 2026-12-09).** `cargo kani`,
+   `cbmc`, `kani-driver` NEVER run on this laptop — not under a ulimit, not under
+   a cgroup, not "just one harness". A local run OOM-killed the user's terminals
+   on 2026-12-09 (ulimit caps VIRTUAL memory, not physical — the box dies in
+   swap while the ulimit happily reports compliance). Local verification is
+   `cargo test` + proptest ONLY. If a proof need can't be met locally, record
+   it as a fishtank task and move on.
 1. **No stand-ins.** If a 1:1 translation exists, USE IT. Never re-implement
    inside another module. (The vpux_hpi internal loader stand-in cost us the
    final bug hunt.)
@@ -4977,6 +4984,13 @@ Reference checkouts (read-only):
 
 ## Hard rules (each one is a bug we already paid for)
 
+0. **NO LOCAL KANI/CBMC — ABSOLUTE (user directive 2026-12-09).** `cargo kani`,
+   `cbmc`, `kani-driver` NEVER run on this laptop — not under a ulimit, not under
+   a cgroup, not "just one harness". A local run OOM-killed the user's terminals
+   on 2026-12-09 (ulimit caps VIRTUAL memory, not physical — the box dies in
+   swap while the ulimit happily reports compliance). Local verification is
+   `cargo test` + proptest ONLY. If a proof need can't be met locally, record
+   it as a fishtank task and move on.
 1. **No stand-ins.** If a 1:1 translation exists, USE IT. Never re-implement
    inside another module. (The vpux_hpi internal loader stand-in cost us the
    final bug hunt.)
