@@ -1159,21 +1159,27 @@ freshly captured reference LOG_TRACE (mem-gated ~70 s compiles —
    substituted minUpdate=MAX for the empty set, linking everything.
 
 **THE LEDGER, before/after** (r9m vs the frozen golden,
-`zeolite vpux-diff`): ours 1,530,546,112 B — SIZE UNCHANGED from
-round 8, but the section ledger **14 DIFF / 145 OK → 12 DIFF / 146
-OK** and the diff *shape* transformed: `task.dma.0.0` SIZE-EXACT
-(1,972,320 — was +10,304), `task.dma.0.1` SIZE-EXACT (526,176 — was
-+4,704 and round-8 +24 content), `shave.invocation` SIZE-EXACT,
-`dpu.variant` SIZE-EXACT, `managedBarrier` SIZE-EXACT (168,096 —
-was −24), `rela.task.dma.0.1.symtab` CLOSED, `mapped_inference`/
-`perf.metrics`/`rela.task.dma.0.0.symtab`/`rela.program.workItem.
-symtab` size-equal content ripples. The remaining diffs: content
-ripples only (`buffer.Constant` first divergence +467,355,520 — the
-predictable const-offset cascade of the still-diverging workItem
-population; `task.dma` first divergence +248/1584;
-`dpu.invariant` +22,582; `managedBarrier` +904) and **ONE size
-delta: `program.workItem` −10,624 (165,952 vs 176,576 — ours 2593
-vs the golden's 2759 records, the same −166: type-0 DPU −151 /
+`zeolite vpux-diff`, machine-verified over the 158 section rows):
+ours 1,530,546,112 B — SIZE UNCHANGED from round 8, but the section
+ledger **14 DIFF → 12 DIFF / 146 OK** (`rela.task.dma.0.1.symtab`
+CLOSED; the remaining 12 = `buffer.Constant`,
+`program.managedBarrier`, `task.shave.invocation.0.0`,
+`task.dpu.invariant.0.0`, `task.dpu.variant.0.0`, `task.dma.0.0`,
+`task.dma.0.1`, `program.workItem`, `program.mapped_inference`,
+`perf.metrics`, `rela.task.dma.0.0.symtab`,
+`rela.program.workItem.symtab`) and the diff *shape* transformed:
+`task.dma.0.0` SIZE-EXACT (1,972,320 — was +10,304), `task.dma.0.1`
+SIZE-EXACT (526,176 — was +4,704 and round-8 +24 content),
+`shave.invocation` SIZE-EXACT, `dpu.variant` SIZE-EXACT,
+`managedBarrier` SIZE-EXACT (168,096 — was −24),
+`mapped_inference`/`perf.metrics`/`rela.task.dma.0.0.symtab`/
+`rela.program.workItem.symtab` size-equal content ripples. The
+remaining diffs: content ripples only (`buffer.Constant` first
+divergence +467,355,520 — the predictable const-offset cascade of
+the still-diverging workItem population; `task.dma` first divergence
++248/1584; `dpu.invariant` +22,582; `managedBarrier` +904) and **ONE
+size delta: `program.workItem` −10,624 (165,952 vs 176,576 — ours
+2593 vs the golden's 2759 records, the same −166: type-0 DPU −151 /
 type-2 SHV −15)**.
 
 **THE CONVERGENCE PROOF, trace-level**: the enqueue-pass per-task
