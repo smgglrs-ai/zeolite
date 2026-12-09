@@ -253,6 +253,58 @@ fn patch_task(ctx: &mut IrContext, task: OpId) -> Result<(), PassError> {
             chain.join(" <- ")
         );
     }
+    // ROUND-4 (qwen): ZEOLITE_DEBUG_PATCH=1 also prints EVERY patched
+    // task's relocate parameters — the (class -> weightsPtr) multiset
+    // the OperationFolder merge groups on (the 6-vs-3 weights-table
+    // duplication attribution: ours 6 distinct patched-byte classes
+    // per table shape where the golden carries 3, one shared by 26
+    // per-layer DMAs).
+    if std::env::var("ZEOLITE_DEBUG_PATCH").is_ok() {
+        // the resolved ROOT DeclareBuffer (shape/offset/bytes) — the
+        // physical-feasibility check for the slot-rotation attribution
+        let root_info = |v: ValueId| -> String {
+            let mut v = v;
+            for _ in 0..32 {
+                match ctx.value(v).def {
+                    crate::vpux::ir::ValueDef::OpResult { op, .. } => {
+                        let n = ctx.op(op).name.clone();
+                        if n.dialect == "VPURT" && n.op == "DeclareBuffer" {
+                            let ty = ctx.value(v).ty.clone();
+                            let off = ctx
+                                .get_attr(op, "byte_offset")
+                                .and_then(|a| a.as_int())
+                                .unwrap_or(-1);
+                            let bytes = ty.shape.total_size().unwrap_or(0)
+                                * (ty.elem_type.bit_width() as i64)
+                                / 8;
+                            return format!("root@{off}+{bytes}B{:?}", ty.shape.0);
+                        }
+                        if is_view_like(&n) {
+                            if n.op == "SubView" {
+                                v = view_source(ctx, op);
+                                continue;
+                            }
+                            v = view_source(ctx, op);
+                            continue;
+                        }
+                        return "no-root".into();
+                    }
+                    _ => return "arg".into(),
+                }
+            }
+            "deep".into()
+        };
+        eprintln!(
+            "patch-task: loc={:?} wt={:?} w={:?}x{:?} wptr={:?} sptr_map={:?} wroot={}",
+            ctx.op(task).loc,
+            ctx.value(weight_table).ty.shape.0,
+            ctx.value(weights).ty.shape.0,
+            ctx.value(weights).ty.elem_type,
+            weights_ptr,
+            sparsity_map.is_some(),
+            root_info(weights)
+        );
+    }
     let sparsity_ptr: i32 = sparsity_map
         .and_then(|m| root_buffer_pointer(ctx, m))
         .map(|p| p as i32)

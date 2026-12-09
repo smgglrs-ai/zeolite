@@ -1211,6 +1211,31 @@ fn collect_constant_slots(
         data.resize(slot, 0);
         data.extend_from_slice(&bytes);
         slots.insert(o, slot as u64);
+        // ROUND-4 (qwen): ZEOLITE_DEBUG_CMX=1 — the per-const slot
+        // record (offset/size/elem/shape + the 16-B head), the golden
+        // Declare_63..72 comparison surface
+        if std::env::var("ZEOLITE_DEBUG_CMX").is_ok() {
+            let ty = &ctx.value(ctx.op(o).results[0]).ty;
+            let head: Vec<String> = bytes.iter().take(16).map(|b| format!("{b:02x}")).collect();
+            let attrs: Vec<String> = ctx
+                .op(o)
+                .attrs
+                .iter()
+                .map(|(k, a)| {
+                    let len = a.byte_len().map(|n| format!(":{n}B")).unwrap_or_default();
+                    format!("{k}{len}")
+                })
+                .collect();
+            eprintln!(
+                "const-slot: off={slot} size={} {:?}x{:?} head={} attrs=[{}] loc={:?}",
+                bytes.len(),
+                ty.shape.0,
+                ty.elem_type,
+                head.join(""),
+                attrs.join(","),
+                ctx.op(o).loc
+            );
+        }
         // ZEOLITE_CONST_MANIFEST=<path> (mile-34): our per-const
         // composition sidecar — offset/size/elem-bits, the boundaries
         // for the band attribution vs the reference's VPUASM dump table
@@ -1275,6 +1300,24 @@ fn elf_lowering_const_order(ctx: &IrContext) -> Vec<OpId> {
 }
 
 pub fn emit_task_sections(ctx: &IrContext) -> Result<TaskSections, String> {
+    // ROUND-4 (qwen): ZEOLITE_DEBUG_CMX=1 — the final DeclareBuffer
+    // census (offset/shape/elem) at blob-emit time, the CMX slot
+    // assignment ground truth for the weights-table duplication
+    // attribution (golden: the 26 per-layer marshalling buffers at ONE
+    // offset; ours: a 3-slot rotation).
+    if std::env::var("ZEOLITE_DEBUG_CMX").is_ok() {
+        for &o in ctx.walk_block(ctx.module_block()).iter() {
+            let od = ctx.op(o);
+            if od.name.dialect == "VPURT" && od.name.op == "DeclareBuffer" {
+                let off = ctx
+                    .get_attr(o, "byte_offset")
+                    .and_then(|a| a.as_int())
+                    .unwrap_or(-1);
+                let ty = ctx.value(od.results[0]).ty.clone();
+                eprintln!("cmx-buf: off={off} {:?}x{:?}", ty.shape.0, ty.elem_type);
+            }
+        }
+    }
     let all = tasks(ctx);
     let dma_tasks: Vec<OpId> = all
         .iter()
